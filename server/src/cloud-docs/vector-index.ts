@@ -22,6 +22,7 @@ import {
   CLOUD_DOC_EFFECTIVE_SEARCH_MODES,
   CLOUD_DOC_MAX_CHUNKS_PER_DOC,
   CLOUD_DOC_MAX_INDEX_CHARS,
+  CLOUD_DOC_REINDEX_OUTCOME_STATUSES,
   CLOUD_DOC_ROOT_FOLDER_KEY,
   CLOUD_DOC_RRF_K,
   CLOUD_DOC_SEARCH_DEFAULT_LIMIT,
@@ -35,6 +36,7 @@ import {
   CLOUD_DOC_SEARCH_VISIBILITY,
   CLOUD_DOC_VECTOR_INDEX_CONCURRENCY,
   CLOUD_DOC_VECTOR_INDEX_STATUSES,
+  createEmptyCloudDocVectorIndexCounts,
   type CloudDocEffectiveSearchMode,
   type CloudDocIndexStatusSummary,
   type CloudDocReindexOutcomeStatus,
@@ -318,10 +320,10 @@ export async function indexCloudDocBytes(
     [params.docId],
   );
   if (!currentRow) {
-    return { docId: params.docId, status: 'not_found', chunksIndexed: 0 };
+    return { docId: params.docId, status: CLOUD_DOC_REINDEX_OUTCOME_STATUSES.NOT_FOUND, chunksIndexed: 0 };
   }
   if (currentRow.content_sha256 !== params.contentSha256) {
-    return { docId: params.docId, status: 'skipped_stale', chunksIndexed: 0 };
+    return { docId: params.docId, status: CLOUD_DOC_REINDEX_OUTCOME_STATUSES.SKIPPED_STALE, chunksIndexed: 0 };
   }
 
   const existingStatus = isValidVectorIndexStatus(currentRow.vector_index_status)
@@ -336,14 +338,14 @@ export async function indexCloudDocBytes(
     ) {
       return {
         docId: params.docId,
-        status: 'skipped_current',
+        status: CLOUD_DOC_REINDEX_OUTCOME_STATUSES.SKIPPED_CURRENT,
         chunksIndexed: Number(currentRow.vector_indexed_chunks ?? 0),
       };
     }
     if (existingStatus === CLOUD_DOC_VECTOR_INDEX_STATUSES.LEXICAL_ONLY && !isEmbeddingPoolAvailable()) {
       return {
         docId: params.docId,
-        status: 'skipped_current',
+        status: CLOUD_DOC_REINDEX_OUTCOME_STATUSES.SKIPPED_CURRENT,
         chunksIndexed: Number(currentRow.vector_indexed_chunks ?? 0),
       };
     }
@@ -364,7 +366,7 @@ export async function indexCloudDocBytes(
       });
       return {
         docId: params.docId,
-        status: committed ? CLOUD_DOC_VECTOR_INDEX_STATUSES.UNSUPPORTED : 'skipped_stale',
+        status: committed ? CLOUD_DOC_VECTOR_INDEX_STATUSES.UNSUPPORTED : CLOUD_DOC_REINDEX_OUTCOME_STATUSES.SKIPPED_STALE,
         chunksIndexed: 0,
       };
     }
@@ -379,7 +381,7 @@ export async function indexCloudDocBytes(
     });
     return {
       docId: params.docId,
-      status: committed ? CLOUD_DOC_VECTOR_INDEX_STATUSES.FAILED : 'skipped_stale',
+      status: committed ? CLOUD_DOC_VECTOR_INDEX_STATUSES.FAILED : CLOUD_DOC_REINDEX_OUTCOME_STATUSES.SKIPPED_STALE,
       chunksIndexed: 0,
       error: errMsg,
     };
@@ -400,7 +402,7 @@ export async function indexCloudDocBytes(
     });
     return {
       docId: params.docId,
-      status: committed ? CLOUD_DOC_VECTOR_INDEX_STATUSES.EMPTY : 'skipped_stale',
+      status: committed ? CLOUD_DOC_VECTOR_INDEX_STATUSES.EMPTY : CLOUD_DOC_REINDEX_OUTCOME_STATUSES.SKIPPED_STALE,
       chunksIndexed: 0,
       truncated: chunked.truncated,
     };
@@ -461,7 +463,7 @@ export async function indexCloudDocBytes(
   ) {
     return {
       docId: params.docId,
-      status: 'skipped_current',
+      status: CLOUD_DOC_REINDEX_OUTCOME_STATUSES.SKIPPED_CURRENT,
       chunksIndexed: Number(currentRow.vector_indexed_chunks ?? preparedChunks.length),
       truncated: chunked.truncated,
     };
@@ -474,7 +476,7 @@ export async function indexCloudDocBytes(
       [params.docId],
     );
     if (!locked || locked.content_sha256 !== params.contentSha256) {
-      return 'skipped_stale';
+      return CLOUD_DOC_REINDEX_OUTCOME_STATUSES.SKIPPED_STALE;
     }
 
     await exec.execute('DELETE FROM cloud_doc_chunks WHERE doc_id = $1', [params.docId]);
@@ -528,7 +530,7 @@ export async function indexCloudDocBytes(
     return {
       docId: params.docId,
       status: outcome,
-      chunksIndexed: outcome === 'skipped_stale' ? 0 : preparedChunks.length,
+      chunksIndexed: outcome === CLOUD_DOC_REINDEX_OUTCOME_STATUSES.SKIPPED_STALE ? 0 : preparedChunks.length,
       truncated: chunked.truncated,
     };
   } catch (err) {
@@ -564,7 +566,7 @@ export async function indexCloudDocById(
     [docId],
   );
   if (!row) {
-    return { docId, status: 'not_found', chunksIndexed: 0 };
+    return { docId, status: CLOUD_DOC_REINDEX_OUTCOME_STATUSES.NOT_FOUND, chunksIndexed: 0 };
   }
 
   const existingStatus = isValidVectorIndexStatus(row.vector_index_status)
@@ -579,14 +581,14 @@ export async function indexCloudDocById(
     ) {
       return {
         docId,
-        status: 'skipped_current',
+        status: CLOUD_DOC_REINDEX_OUTCOME_STATUSES.SKIPPED_CURRENT,
         chunksIndexed: Number(row.vector_indexed_chunks ?? 0),
       };
     }
     if (existingStatus === CLOUD_DOC_VECTOR_INDEX_STATUSES.LEXICAL_ONLY && !isEmbeddingPoolAvailable()) {
       return {
         docId,
-        status: 'skipped_current',
+        status: CLOUD_DOC_REINDEX_OUTCOME_STATUSES.SKIPPED_CURRENT,
         chunksIndexed: Number(row.vector_indexed_chunks ?? 0),
       };
     }
@@ -1391,14 +1393,7 @@ export async function getCloudDocIndexStatus(
     sharedAudience: params.sharedAudience,
   });
 
-  const counts: Record<CloudDocVectorIndexStatus, number> = {
-    pending: 0,
-    indexed: 0,
-    lexical_only: 0,
-    unsupported: 0,
-    empty: 0,
-    failed: 0,
-  };
+  const counts = createEmptyCloudDocVectorIndexCounts();
   let totalChunks = 0;
 
   for (const doc of accessible.docs) {

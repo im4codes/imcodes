@@ -28,6 +28,7 @@ import {
   CLOUD_DOC_VECTOR_INDEX_STATUSES,
   CLOUD_DOC_WIKI_ACTIONS,
   CLOUD_DOC_WIKI_INDEX_SUBPATH,
+  createEmptyCloudDocVectorIndexCounts,
   type CloudDocReindexResponse,
   type CloudDocReindexResult,
 } from '../../../shared/cloud-doc-search.js';
@@ -227,14 +228,7 @@ export function createCloudDocSearchRoutes(storage: CloudDocStorage) {
       return c.json({
         totalDocs: 0,
         totalChunks: 0,
-        counts: {
-          [CLOUD_DOC_VECTOR_INDEX_STATUSES.PENDING]: 0,
-          [CLOUD_DOC_VECTOR_INDEX_STATUSES.INDEXED]: 0,
-          [CLOUD_DOC_VECTOR_INDEX_STATUSES.LEXICAL_ONLY]: 0,
-          [CLOUD_DOC_VECTOR_INDEX_STATUSES.UNSUPPORTED]: 0,
-          [CLOUD_DOC_VECTOR_INDEX_STATUSES.EMPTY]: 0,
-          [CLOUD_DOC_VECTOR_INDEX_STATUSES.FAILED]: 0,
-        },
+        counts: createEmptyCloudDocVectorIndexCounts(),
         embeddingAvailable: false,
         visibility: CLOUD_DOC_SEARCH_VISIBILITY.SHARED_COMMON,
         audienceDigest: CLOUD_DOC_AUDIENCE_DIGEST_FAIL_CLOSED,

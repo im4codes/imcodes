@@ -53,9 +53,7 @@ export const CLOUD_DOC_SEARCH_MODE_VALUES = [
 ] as const;
 
 export const CLOUD_DOC_EFFECTIVE_SEARCH_MODES = {
-  HYBRID: 'hybrid',
-  VECTOR: 'vector',
-  LEXICAL: 'lexical',
+  ...CLOUD_DOC_SEARCH_MODES,
   LEXICAL_FALLBACK: 'lexical_fallback',
 } as const;
 
@@ -186,11 +184,26 @@ export interface CloudDocIndexStatusSummary {
   folderId: string | null;
 }
 
+export const CLOUD_DOC_REINDEX_OUTCOME_STATUSES = {
+  ...CLOUD_DOC_VECTOR_INDEX_STATUSES,
+  SKIPPED_CURRENT: 'skipped_current',
+  SKIPPED_STALE: 'skipped_stale',
+  NOT_FOUND: 'not_found',
+} as const;
+
 export type CloudDocReindexOutcomeStatus =
-  | CloudDocVectorIndexStatus
-  | 'skipped_current'
-  | 'skipped_stale'
-  | 'not_found';
+  (typeof CLOUD_DOC_REINDEX_OUTCOME_STATUSES)[keyof typeof CLOUD_DOC_REINDEX_OUTCOME_STATUSES];
+
+export function createEmptyCloudDocVectorIndexCounts(): Record<CloudDocVectorIndexStatus, number> {
+  return {
+    [CLOUD_DOC_VECTOR_INDEX_STATUSES.PENDING]: 0,
+    [CLOUD_DOC_VECTOR_INDEX_STATUSES.INDEXED]: 0,
+    [CLOUD_DOC_VECTOR_INDEX_STATUSES.LEXICAL_ONLY]: 0,
+    [CLOUD_DOC_VECTOR_INDEX_STATUSES.UNSUPPORTED]: 0,
+    [CLOUD_DOC_VECTOR_INDEX_STATUSES.EMPTY]: 0,
+    [CLOUD_DOC_VECTOR_INDEX_STATUSES.FAILED]: 0,
+  };
+}
 
 export interface CloudDocReindexResult {
   docId: string;

@@ -11,8 +11,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   CLOUD_DOC_AUDIENCE_DIGEST_FAIL_CLOSED,
   CLOUD_DOC_DEFAULT_WIKI_NAME,
+  CLOUD_DOC_EFFECTIVE_SEARCH_MODES,
   CLOUD_DOC_INDEX_STATUS_API_PATH,
   CLOUD_DOC_MAX_CHUNKS_PER_DOC,
+  CLOUD_DOC_REINDEX_OUTCOME_STATUSES,
+  CLOUD_DOC_ROOT_FOLDER_KEY,
   CLOUD_DOC_SEARCH_API_PATH,
   CLOUD_DOC_SEARCH_ERROR_CODES,
   CLOUD_DOC_VECTOR_INDEX_STATUSES,
@@ -20,6 +23,7 @@ import {
   buildCloudDocFolderReindexPath,
   buildCloudDocFolderWikiIndexPath,
   buildCloudDocReindexPath,
+  createEmptyCloudDocVectorIndexCounts,
 } from '../../shared/cloud-doc-search.js';
 import {
   CLOUD_DOCS_HISTORY_ISOLATED_HEADER,
@@ -185,6 +189,8 @@ function createFakeEnv() {
   const shares = new Map<string, FakeShare>();
   const blobs = new Map<string, Buffer>();
   const pinnedKeys = new Set<string>();
+  const advisoryLocks = new Map<string, Promise<void>>();
+  const advisoryLockCalls: string[] = [];
 
   const storage: CloudDocStorage = {
     async write(key, bytes) {
@@ -569,10 +575,46 @@ function createFakeEnv() {
       return rows[0] ?? null;
     }),
     execute: vi.fn((sql: string, params?: unknown[]) => runExecute(sql, params)),
-    transaction: vi.fn(async (fn: (tx: Database) => Promise<unknown>) => fn(db as unknown as Database)),
+    transaction: vi.fn(async (fn: (tx: Database) => Promise<unknown>) => {
+      const releases: Array<() => void> = [];
+      const txDb = {
+        query: vi.fn((sql: string, params?: unknown[]) => runQuery(sql, params)),
+        queryOne: vi.fn(async (sql: string, params?: unknown[]) => {
+          if (sql.includes('pg_advisory_xact_lock')) {
+            const key = String(params?.[0] ?? '');
+            advisoryLockCalls.push(key);
+            const prev = advisoryLocks.get(key) ?? Promise.resolve();
+            let releaseFn: () => void = () => {};
+            const current = new Promise<void>((res) => {
+              releaseFn = res;
+            });
+            const tail = prev.then(() => current);
+            advisoryLocks.set(key, tail);
+            await prev;
+            releases.push(() => {
+              releaseFn();
+              if (advisoryLocks.get(key) === tail) {
+                advisoryLocks.delete(key);
+              }
+            });
+            return { locked: true };
+          }
+          const rows = await runQuery(sql, params);
+          return rows[0] ?? null;
+        }),
+        execute: vi.fn((sql: string, params?: unknown[]) => runExecute(sql, params)),
+      } as unknown as Database;
+      try {
+        return await fn(txDb);
+      } finally {
+        while (releases.length > 0) {
+          releases.pop()!();
+        }
+      }
+    }),
   } as unknown as Database;
 
-  return { db, storage, folders, docs, chunks, shares, blobs, pinnedKeys, addDoc, deleteDocCascade };
+  return { db, storage, folders, docs, chunks, shares, blobs, pinnedKeys, advisoryLockCalls, addDoc, deleteDocCascade };
 }
 
 describe('migration 176 lint', () => {
@@ -1421,5 +1463,195 @@ describe('Round 2 P0 counterexample regressions', () => {
     expect(chunked.chunks[1]!.text).toContain('部门\t金额');
     expect(chunked.chunks[chunked.chunks.length - 1]!.locationLabel).toBe('Sheet:预算 R200');
     expect(chunked.chunks[chunked.chunks.length - 1]!.text).toContain('部门\t金额');
+  });
+});
+
+describe('Round 3 P0 counterexample regressions', () => {
+  beforeEach(() => {
+    mockEmbeddingAvailable = true;
+    mockGenerateEmbedding.mockReset();
+    mockGenerateEmbedding.mockImplementation(async (text) => (
+      mockEmbeddingAvailable ? makeNormalizedVector(text) : null
+    ));
+    mockResolveAuth.mockReset();
+    mockListAudience.mockReset();
+  });
+
+  it('root Wiki via daemon request includes subdirectory docs (owner-only & shared common-visible vs private)', async () => {
+    const env = createFakeEnv();
+    env.folders.set('fld_sub_shared', {
+      id: 'fld_sub_shared',
+      user_id: 'u_alice',
+      parent_id: null,
+      name: '共享子目录',
+      ai_index_mode: 'auto',
+      ai_summary: '',
+      created_at: 1000,
+      updated_at: 1000,
+    });
+    env.folders.set('fld_sub_priv', {
+      id: 'fld_sub_priv',
+      user_id: 'u_alice',
+      parent_id: null,
+      name: '私有子目录',
+      ai_index_mode: 'auto',
+      ai_summary: '',
+      created_at: 1000,
+      updated_at: 1000,
+    });
+    const dShared = env.addDoc({
+      id: 'cdoc_root_sub_shared',
+      userId: 'u_alice',
+      folderId: 'fld_sub_shared',
+      name: '共同可见文档.md',
+      content: '# 共享内容\n团队可查阅。',
+    });
+    const dPriv = env.addDoc({
+      id: 'cdoc_root_sub_priv',
+      userId: 'u_alice',
+      folderId: 'fld_sub_priv',
+      name: '仅所有者私有.md',
+      content: '# 机密\n不应出现在共享根Wiki。',
+    });
+    env.shares.set('sh_sub_bob', {
+      id: 'sh_sub_bob',
+      target_kind: 'doc',
+      target_id: dShared.doc.id,
+      share_mode: 'user',
+      target_user_id: 'u_bob',
+      target_team_id: null,
+      role: 'viewer',
+      allow_download: true,
+      created_by: 'u_alice',
+      created_at: 1000,
+      updated_at: 1000,
+      revoked_at: null,
+    });
+
+    const app = new Hono<{ Bindings: Env }>();
+    app.route('/api', createCloudDocSearchRoutes(env.storage));
+    const appEnv = { DB: env.db } as unknown as Env;
+
+    // 1. Daemon request with empty collaborators (owner-only sharedAudience) MUST include BOTH subdirectory docs.
+    mockResolveAuth.mockResolvedValue({ userId: 'u_alice', serverId: 'srv-1' });
+    mockListAudience.mockResolvedValue({ ownerUserId: 'u_alice', collaboratorUserIds: [] });
+    const ownerRes = await app.request(
+      buildCloudDocFolderWikiIndexPath(CLOUD_DOC_ROOT_FOLDER_KEY),
+      { method: 'POST', headers: { [CLOUD_DOCS_SESSION_NAME_HEADER]: 'deck_owner_brain' } },
+      appEnv,
+    );
+    expect(ownerRes.status).toBe(201);
+    const ownerBody = await ownerRes.json() as { doc: { id: string }; folderCount: number; docCount: number };
+    expect(ownerBody.folderCount).toBe(2);
+    expect(ownerBody.docCount).toBe(2);
+    const ownerMd = (await env.storage.read(env.docs.get(ownerBody.doc.id)!.storage_key)).toString('utf8');
+    expect(ownerMd).toContain(formatCloudDocCitation('共同可见文档.md', dShared.doc.id));
+    expect(ownerMd).toContain(formatCloudDocCitation('仅所有者私有.md', dPriv.doc.id));
+    expect(ownerMd).toContain('| 文档总数 | 2 |');
+
+    // 2. Daemon request with collaborator Bob:
+    //    - Refuses (403) to overwrite Alice's unshared private root Wiki doc.
+    mockListAudience.mockResolvedValue({ ownerUserId: 'u_alice', collaboratorUserIds: ['u_bob'] });
+    const deniedOverwrite = await app.request(
+      buildCloudDocFolderWikiIndexPath(CLOUD_DOC_ROOT_FOLDER_KEY),
+      { method: 'POST', headers: { [CLOUD_DOCS_SESSION_NAME_HEADER]: 'deck_shared_brain' } },
+      appEnv,
+    );
+    expect(deniedOverwrite.status).toBe(403);
+
+    //    - Creating a dedicated shared root Wiki MUST include only commonly visible subdirectory doc (body + stats).
+    const sharedRes = await app.request(
+      buildCloudDocFolderWikiIndexPath(CLOUD_DOC_ROOT_FOLDER_KEY),
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          [CLOUD_DOCS_SESSION_NAME_HEADER]: 'deck_shared_brain',
+        },
+        body: JSON.stringify({ name: '共享根索引.md' }),
+      },
+      appEnv,
+    );
+    expect(sharedRes.status).toBe(201);
+    const sharedBody = await sharedRes.json() as { doc: { id: string }; docCount: number };
+    expect(sharedBody.doc.id).not.toBe(ownerBody.doc.id);
+    expect(sharedBody.docCount).toBe(1);
+    const sharedMd = (await env.storage.read(env.docs.get(sharedBody.doc.id)!.storage_key)).toString('utf8');
+    expect(sharedMd).toContain(formatCloudDocCitation('共同可见文档.md', dShared.doc.id));
+    expect(sharedMd).not.toContain(dPriv.doc.id);
+    expect(sharedMd).not.toContain('仅所有者私有.md');
+    expect(sharedMd).toContain('| 文档总数 | 1 |');
+  });
+
+  it('deduplicates concurrent first-time Wiki creation across two independent module instances via pg_advisory_xact_lock', async () => {
+    const env = createFakeEnv();
+    env.addDoc({
+      id: 'cdoc_cross_pod_src',
+      userId: 'u_alice',
+      name: '规范.md',
+      content: '# 跨进程\n只允许生成一篇根Wiki。',
+    });
+
+    // Capture a second independent wiki-index module instance (fresh in-process lockCloudDocCommit Map).
+    const firstGen = generateFolderWikiIndex;
+    vi.resetModules();
+    const secondMod = await import('../src/cloud-docs/wiki-index.js');
+    const secondGen = secondMod.generateFolderWikiIndex;
+
+    const origWrite = env.storage.write.bind(env.storage);
+    let writeArrivals = 0;
+    let releaseWrites: () => void = () => {};
+    const bothWrote = new Promise<void>((res) => {
+      releaseWrites = res;
+    });
+    const barrierStorage: CloudDocStorage = {
+      ...env.storage,
+      async write(key, bytes) {
+        const res = await origWrite(key, bytes);
+        writeArrivals += 1;
+        if (writeArrivals === 2) {
+          releaseWrites();
+        } else {
+          await bothWrote;
+        }
+        return res;
+      },
+    };
+
+    const [res1, res2] = await Promise.all([
+      firstGen(env.db, barrierStorage, { userId: 'u_alice', folderId: null }),
+      secondGen(env.db, barrierStorage, { userId: 'u_alice', folderId: null }),
+    ]);
+
+    expect(res1.ok && res2.ok).toBe(true);
+    if (!res1.ok || !res2.ok) return;
+    expect(res1.doc.id).toBe(res2.doc.id);
+    expect([res1.action, res2.action].sort()).toEqual([
+      CLOUD_DOC_WIKI_ACTIONS.CREATED,
+      CLOUD_DOC_WIKI_ACTIONS.UPDATED,
+    ]);
+    const wikiDocs = Array.from(env.docs.values()).filter((d) => d.name === CLOUD_DOC_DEFAULT_WIKI_NAME);
+    expect(wikiDocs).toHaveLength(1);
+    expect(env.advisoryLockCalls).toHaveLength(2);
+    expect(env.advisoryLockCalls[0]).toBe(env.advisoryLockCalls[1]);
+    expect(env.blobs.size).toBe(2); // source doc blob + single winning wiki blob (loser temp blob cleaned)
+  });
+
+  it('exposes canonical reindex outcome statuses, effective search modes, and empty index counts helper', () => {
+    expect(CLOUD_DOC_EFFECTIVE_SEARCH_MODES.HYBRID).toBe('hybrid');
+    expect(CLOUD_DOC_EFFECTIVE_SEARCH_MODES.VECTOR).toBe('vector');
+    expect(CLOUD_DOC_EFFECTIVE_SEARCH_MODES.LEXICAL).toBe('lexical');
+    expect(CLOUD_DOC_EFFECTIVE_SEARCH_MODES.LEXICAL_FALLBACK).toBe('lexical_fallback');
+    expect(CLOUD_DOC_REINDEX_OUTCOME_STATUSES.SKIPPED_CURRENT).toBe('skipped_current');
+    expect(CLOUD_DOC_REINDEX_OUTCOME_STATUSES.SKIPPED_STALE).toBe('skipped_stale');
+    expect(CLOUD_DOC_REINDEX_OUTCOME_STATUSES.NOT_FOUND).toBe('not_found');
+    expect(createEmptyCloudDocVectorIndexCounts()).toEqual({
+      [CLOUD_DOC_VECTOR_INDEX_STATUSES.PENDING]: 0,
+      [CLOUD_DOC_VECTOR_INDEX_STATUSES.INDEXED]: 0,
+      [CLOUD_DOC_VECTOR_INDEX_STATUSES.LEXICAL_ONLY]: 0,
+      [CLOUD_DOC_VECTOR_INDEX_STATUSES.UNSUPPORTED]: 0,
+      [CLOUD_DOC_VECTOR_INDEX_STATUSES.EMPTY]: 0,
+      [CLOUD_DOC_VECTOR_INDEX_STATUSES.FAILED]: 0,
+    });
   });
 });

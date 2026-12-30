@@ -149,7 +149,7 @@ export async function generateFolderWikiIndex(
       ? new Set(
           (await resolveAccessibleCloudDocsForSearch(db, {
             userId: params.userId,
-            folderId: targetFolderId ?? CLOUD_DOC_ROOT_FOLDER_KEY,
+            ...(targetFolderId !== null ? { folderId: targetFolderId } : {}),
             sharedAudience: params.sharedAudience,
           })).docs.map((d) => d.id),
         )
@@ -411,19 +411,43 @@ export async function generateFolderWikiIndex(
     const bytes = Buffer.from(markdown, 'utf8');
     const wikiSummary = `目录「${folderName}」的轻量 Wiki 索引，共 ${docList.length} 篇文档、${folderCount} 个子目录。`;
 
-    if (existingWiki) {
-      const expectedVersion = Number(existingWiki.doc_version) || 1;
-      const expectedSaveSeq = Number(existingWiki.save_seq ?? 0);
-      const expectedStorageKey = existingWiki.storage_key;
+    const commitWikiUpdate = async (
+      target: CloudDocRow,
+      opts?: { refreshSharedVisibility?: boolean },
+    ): Promise<GenerateFolderWikiIndexResult> => {
+      if (target.ext.toLowerCase() !== '.md') {
+        return { ok: false, status: 409, error: CLOUD_DOC_SEARCH_ERROR_CODES.WIKI_TARGET_NOT_MARKDOWN };
+      }
+      const docAccess = await resolveCloudDocAccess(db, target.id, params.userId);
+      if (!docAccess.allowed || (!docAccess.isOwner && docAccess.role !== 'editor')) {
+        return { ok: false, status: 403, error: CLOUD_DOC_SEARCH_ERROR_CODES.FORBIDDEN };
+      }
+      if (params.sharedAudience) {
+        const visibleIds = opts?.refreshSharedVisibility
+          ? new Set(
+              (await resolveAccessibleCloudDocsForSearch(db, {
+                userId: params.userId,
+                ...(targetFolderId !== null ? { folderId: targetFolderId } : {}),
+                sharedAudience: params.sharedAudience,
+              })).docs.map((d) => d.id),
+            )
+          : sharedVisibleIds;
+        if (visibleIds && !visibleIds.has(target.id)) {
+          return { ok: false, status: 403, error: CLOUD_DOC_SEARCH_ERROR_CODES.FORBIDDEN };
+        }
+      }
+      const expectedVersion = Number(target.doc_version) || 1;
+      const expectedSaveSeq = Number(target.save_seq ?? 0);
+      const expectedStorageKey = target.storage_key;
       const newStorageKey = buildCloudDocStorageKey(
-        existingWiki.user_id,
-        existingWiki.id,
+        target.user_id,
+        target.id,
         expectedVersion + 1,
       );
       const writeResult = await storage.write(newStorageKey, bytes);
-      const commitOutcome = await lockCloudDocCommit(existingWiki.id, async () => (
+      const commitOutcome = await lockCloudDocCommit(target.id, async () => (
         runWithCloudDocTx(db, async (tx) => {
-          const latest = await getCloudDocByIdForUpdate(tx, existingWiki.id);
+          const latest = await getCloudDocByIdForUpdate(tx, target.id);
           if (!latest) return { status: 'missing' as const };
           if (
             (Number(latest.doc_version) || 1) !== expectedVersion
@@ -461,7 +485,7 @@ export async function generateFolderWikiIndex(
         await deletePreviousStorageKeyIfNotPinned(
           db,
           storage,
-          existingWiki.id,
+          target.id,
           expectedStorageKey,
           newStorageKey,
         ).catch(() => {});
@@ -486,46 +510,51 @@ export async function generateFolderWikiIndex(
         docCount: docList.length,
         folderCount,
       };
+    };
+
+    if (existingWiki) {
+      return commitWikiUpdate(existingWiki);
     }
 
     const docId = `cdoc_${randomUUID().replace(/-/g, '').slice(0, 20)}`;
     const storageKey = buildCloudDocStorageKey(folderOwnerId, docId, 1);
     const writeResult = await storage.write(storageKey, bytes);
 
+    let createOutcome:
+      | { kind: 'created'; doc: CloudDocRow }
+      | { kind: 'race_winner'; doc: CloudDocRow };
     try {
-      const inserted = await insertCloudDoc(db, {
-        id: docId,
-        userId: folderOwnerId,
-        folderId: targetFolderId,
-        name: wikiName,
-        ext: '.md',
-        mimeType: MARKDOWN_MIME_TYPE,
-        sizeBytes: writeResult.sizeBytes,
-        contentSha256: writeResult.sha256,
-        storageKey,
-        aiSummary: wikiSummary,
-        aiSummarySource: 'auto',
+      // Cross-process / multi-pod serialization via PostgreSQL transaction-scoped advisory lock.
+      createOutcome = await runWithCloudDocTx(db, async (tx) => {
+        await tx.queryOne('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [wikiScopeKey]);
+        const freshRows = await tx.query<CloudDocRow>(
+          `SELECT id, user_id, folder_id, name, ext, mime_type, size_bytes, content_sha256,
+                  storage_key, doc_version, save_seq, ai_index_mode, ai_summary, ai_summary_source,
+                  ai_summary_content_sha256, created_at, updated_at, last_opened_at
+             FROM cloud_docs
+            WHERE user_id = $1
+              AND ${targetFolderId === null ? 'folder_id IS NULL' : 'folder_id = $2'}`,
+          targetFolderId === null ? [folderOwnerId] : [folderOwnerId, targetFolderId],
+        );
+        const winner = freshRows.find((r) => r.name.toLowerCase() === wikiName.toLowerCase());
+        if (winner) {
+          return { kind: 'race_winner' as const, doc: winner };
+        }
+        const inserted = await insertCloudDoc(tx, {
+          id: docId,
+          userId: folderOwnerId,
+          folderId: targetFolderId,
+          name: wikiName,
+          ext: '.md',
+          mimeType: MARKDOWN_MIME_TYPE,
+          sizeBytes: writeResult.sizeBytes,
+          contentSha256: writeResult.sha256,
+          storageKey,
+          aiSummary: wikiSummary,
+          aiSummarySource: 'auto',
+        });
+        return { kind: 'created' as const, doc: inserted };
       });
-
-      scheduleCloudDocVectorIndex({
-        db,
-        docId: inserted.id,
-        ext: inserted.ext,
-        contentSha256: writeResult.sha256,
-        bytes,
-      });
-
-      const dto = rowToCloudDocItem(inserted);
-      return {
-        ok: true,
-        action: CLOUD_DOC_WIKI_ACTIONS.CREATED,
-        doc: dto,
-        citation: formatCloudDocCitation(dto.name, dto.id),
-        folderId: targetFolderId,
-        folderName,
-        docCount: docList.length,
-        folderCount,
-      };
     } catch (err) {
       await storage.delete(storageKey).catch(() => {});
       return {
@@ -536,5 +565,31 @@ export async function generateFolderWikiIndex(
           : CLOUD_DOC_SEARCH_ERROR_CODES.WIKI_INDEX_CREATE_FAILED,
       };
     }
+
+    if (createOutcome.kind === 'race_winner') {
+      await storage.delete(storageKey).catch(() => {});
+      return commitWikiUpdate(createOutcome.doc, { refreshSharedVisibility: true });
+    }
+
+    const inserted = createOutcome.doc;
+    scheduleCloudDocVectorIndex({
+      db,
+      docId: inserted.id,
+      ext: inserted.ext,
+      contentSha256: writeResult.sha256,
+      bytes,
+    });
+
+    const dto = rowToCloudDocItem(inserted);
+    return {
+      ok: true,
+      action: CLOUD_DOC_WIKI_ACTIONS.CREATED,
+      doc: dto,
+      citation: formatCloudDocCitation(dto.name, dto.id),
+      folderId: targetFolderId,
+      folderName,
+      docCount: docList.length,
+      folderCount,
+    };
   });
 }
