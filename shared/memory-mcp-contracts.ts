@@ -1633,7 +1633,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   [MEMORY_MCP_TOOL_NAMES.LIST_MACHINES]: {
     name: MEMORY_MCP_TOOL_NAMES.LIST_MACHINES,
     description:
-      'Discover canonical controlled-node nodeIds, availability, controlMode (aikvm|remote_desktop|headless), and kvmFeatures; do not call it as a preflight if nodeId known. CLI: `imcodes machines --json`. FULL only.',
+      'Discover controlled-node nodeIds, controlMode, kvmFeatures; skip if nodeId known. CLI: `imcodes machines --json`. FULL only.',
     inputSchema: objectSchema({
       includeOffline: booleanSchema('Include offline/exec-disabled machines (default false).'),
     }),

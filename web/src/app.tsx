@@ -9019,7 +9019,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (!scope) return undefined;
     return authoritativeQuestionsRef.current.get(scope);
   }, []);
-  const getResolvedRecordsForServer = useCallback((
+  const getResolvedRecordsForServer = useStableCallback((
     serverId: string | null | undefined,
     accountUserId?: string | null,
   ): ReadonlyMap<string, AskQuestionResolvedRecord> | undefined => {
@@ -9034,7 +9034,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       resolvedRecordsRef.current.set(scope, map);
     }
     return map;
-  }, [getDismissedQuestionsForServer]);
+  });
   const getBlockingSuppressedForServer = useCallback((
     serverId: string | null | undefined,
     accountUserId?: string | null,
@@ -9085,7 +9085,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // turned out refused/lost — shown with the user's text so it is never silent.
   const [askAnswerFailure, setAskAnswerFailure] = useState<AskAnswerFailure | null>(null);
   const rollbackAnsweredQuestionRef = useRef<(failure: AskAnswerFailure) => void>(() => {});
-  const isQuestionAuthoritative = useCallback((
+  const isQuestionAuthoritative = useStableCallback((
     serverId: string | null | undefined,
     sessionName: string,
     toolUseId: string,
@@ -9111,7 +9111,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       return true;
     }
     return isPendingQuestionInSet(authSet, sessionName, toolUseId, eventId);
-  }, [getResolvedRecordsForServer]);
+  });
   const markAuthoritativeQuestion = useCallback((
     serverId: string | null | undefined,
     sessionName: string,
@@ -13577,7 +13577,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     return { map: workingMap, changed: changed || recordsChanged };
   });
 
-  const recordSubmittedQuestionAnswer = useCallback((
+  const recordSubmittedQuestionAnswer = useStableCallback((
     serverId: string | null | undefined,
     sessionName: string,
     toolUseId: string,
@@ -13665,7 +13665,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     } else {
       setDismissedQuestionsRev((rev) => rev + 1);
     }
-  }, [getResolvedRecordsForServer]);
+  });
 
   const rollbackAnsweredQuestion = useStableCallback((
     serverId: string | null | undefined,
@@ -26994,7 +26994,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, [activateServerFromNav, activateWorkspaceAggregateFromNav, handleToggleSidebar, isMobile, markPinchHintUsed, navigateServerByStep, navigateTabByStep, trans]);
 
   const pendingOpenLocalAutomationRef = useRef(false);
-  const tryConsumePendingLocalAutomationOpen = useCallback(() => {
+  const tryConsumePendingLocalAutomationOpen = useStableCallback(() => {
     const win = window as Window & Partial<Record<typeof LOCAL_AUTOMATION_OPEN_PENDING_KEY, boolean>>;
     if (win[LOCAL_AUTOMATION_OPEN_PENDING_KEY]) {
       pendingOpenLocalAutomationRef.current = true;
@@ -27005,7 +27005,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     delete win[LOCAL_AUTOMATION_OPEN_PENDING_KEY];
     markPendingLocalAutomationTab();
     openSettingsPage();
-  }, [openSettingsPage]);
+  });
 
   useEffect(() => {
     tryConsumePendingLocalAutomationOpen();

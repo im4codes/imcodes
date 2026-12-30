@@ -5389,7 +5389,7 @@
     },
     {
       "name": "list_machines",
-      "description": "Discover canonical controlled-node nodeIds, availability, controlMode (aikvm|remote_desktop|headless), and kvmFeatures; do not call it as a preflight if nodeId known. CLI: `imcodes machines --json`. FULL only.",
+      "description": "Discover controlled-node nodeIds, controlMode, kvmFeatures; skip if nodeId known. CLI: `imcodes machines --json`. FULL only.",
       "inputSchema": {
         "type": "object",
         "properties": {

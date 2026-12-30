@@ -1,4 +1,5 @@
 import { normalizeRelayOrigin } from '../multi-relay.js';
+import { FS_READ_ERROR_CODES } from '@shared/fs-read-error-codes.js';
 
 /** Exact error message thrown by `WsClient.serializeOutboundMessage` / `sendUrgent`. */
 export const WS_OUTBOUND_MESSAGE_TOO_LARGE = 'Message too large';
@@ -20,7 +21,7 @@ export const TERMINAL_SESSION_SEND_ERROR_CODES = new Set<string>([
   'unauthorized',
   'forbidden',
   'message_too_large',
-  'invalid_request',
+  FS_READ_ERROR_CODES.INVALID_REQUEST,
   'invalid_payload',
   'payload_too_large',
   'unsupported_command',
