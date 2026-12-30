@@ -6,6 +6,9 @@ import {
 export interface PendingOpenWindowLike {
   isDestroyed(): boolean;
   webContents: {
+    mainFrame?: {
+      executeJavaScript?: (code: string, userGesture?: boolean) => Promise<unknown>;
+    } | null;
     executeJavaScript?: (code: string, userGesture?: boolean) => Promise<unknown>;
   };
 }
@@ -19,28 +22,47 @@ export type PendingOpenClearReason =
 
 export interface PendingOpenLocalAutomationController {
   request(win: PendingOpenWindowLike | null, origin: string | null): 'dispatched' | 'queued' | 'ignored';
+  onDidStartNavigation(
+    win: PendingOpenWindowLike,
+    url: string | null,
+    isInPlace?: boolean,
+    isMainFrame?: boolean,
+  ): void;
   onDidFinishLoad(win: PendingOpenWindowLike, origin: string | null): boolean;
   onDidNavigate(win: PendingOpenWindowLike, origin: string | null): void;
   clear(reason?: PendingOpenClearReason, win?: PendingOpenWindowLike): void;
   hasPending(): boolean;
 }
 
+function extractHttpOrigin(rawUrl: string | null | undefined): string | null {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return null;
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.origin : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Build the renderer snippet that sets a pending flag before dispatching
- * `LOCAL_AUTOMATION_OPEN_EVENT`, so cold-start clicks survive even when the
- * web app's `useEffect` listener or auth state finishes after `did-finish-load`.
+ * Build the renderer snippet that guards execution by `expectedOrigin`, sets a
+ * pending flag, and dispatches `LOCAL_AUTOMATION_OPEN_EVENT`, so:
+ * - cold-start clicks survive when the web listener or auth settles after `did-finish-load`;
+ * - deferred `executeJavaScript` calls from an older server never leak onto a switched origin.
  */
 export function buildOpenLocalAutomationScript(
+  expectedOrigin: string,
   eventName: string = LOCAL_AUTOMATION_OPEN_EVENT,
   pendingKey: string = LOCAL_AUTOMATION_OPEN_PENDING_KEY,
 ): string {
-  return `window[${JSON.stringify(pendingKey)}] = true; window.dispatchEvent(new CustomEvent(${JSON.stringify(eventName)}));`;
+  return `if (window.location && window.location.origin === ${JSON.stringify(expectedOrigin)}) { window[${JSON.stringify(pendingKey)}] = true; window.dispatchEvent(new CustomEvent(${JSON.stringify(eventName)})); }`;
 }
 
 /**
  * Retain a single pending "open Local Automation" request scoped to the exact
- * `(window, trustedOrigin)` pair until `did-finish-load` fires, and clear it on
- * server switch, cross-origin navigation, renderer crash, window close, or dispose.
+ * `(window, trustedOrigin)` pair until `did-finish-load` fires, invalidate it
+ * as soon as main-frame navigation starts or switches origins, and bind script
+ * execution to the expected origin (and `mainFrame` when exposed).
  */
 export function createPendingOpenLocalAutomationController(
   getMainWindow: () => PendingOpenWindowLike | null,
@@ -49,10 +71,18 @@ export function createPendingOpenLocalAutomationController(
   let pending: { win: PendingOpenWindowLike; origin: string } | null = null;
   let loadedFor: { win: PendingOpenWindowLike; origin: string } | null = null;
 
-  const dispatch = (win: PendingOpenWindowLike): void => {
-    void win.webContents
-      .executeJavaScript?.(buildOpenLocalAutomationScript(), true)
-      ?.catch(() => {});
+  const dispatch = (win: PendingOpenWindowLike, origin: string): void => {
+    const script = buildOpenLocalAutomationScript(origin);
+    try {
+      const mainFrame = win.webContents.mainFrame;
+      if (mainFrame && typeof mainFrame.executeJavaScript === 'function') {
+        void mainFrame.executeJavaScript(script, true)?.catch(() => {});
+        return;
+      }
+      void win.webContents.executeJavaScript?.(script, true)?.catch(() => {});
+    } catch {
+      // Ignore disposed frame/window edge cases.
+    }
   };
 
   return {
@@ -68,11 +98,21 @@ export function createPendingOpenLocalAutomationController(
       }
       if (loadedFor?.win === win && loadedFor.origin === origin) {
         pending = null;
-        dispatch(win);
+        dispatch(win, origin);
         return 'dispatched';
       }
       pending = { win, origin };
       return 'queued';
+    },
+
+    onDidStartNavigation(_win, url, isInPlace, isMainFrame) {
+      if (isMainFrame === false || isInPlace === true) return;
+      loadedFor = null;
+      if (!pending) return;
+      const nextOrigin = extractHttpOrigin(url);
+      if (nextOrigin !== pending.origin) {
+        pending = null;
+      }
     },
 
     onDidFinishLoad(win, origin) {
@@ -91,7 +131,7 @@ export function createPendingOpenLocalAutomationController(
       }
       const target = pending;
       pending = null;
-      dispatch(target.win);
+      dispatch(target.win, target.origin);
       return true;
     },
 

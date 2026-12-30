@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   buildOpenLocalAutomationScript,
@@ -101,7 +102,7 @@ describe('Pending open Local Automation readiness coordination', () => {
     expect(ctrl.hasPending()).toBe(false);
     expect(winA.webContents.executeJavaScript).toHaveBeenCalledTimes(1);
     const script = winA.webContents.executeJavaScript.mock.calls[0]?.[0] as string;
-    expect(script).toBe(buildOpenLocalAutomationScript());
+    expect(script).toBe(buildOpenLocalAutomationScript('https://a.im.codes'));
     expect(script.indexOf(JSON.stringify(LOCAL_AUTOMATION_OPEN_PENDING_KEY))).toBeLessThan(
       script.indexOf(`CustomEvent(${JSON.stringify(LOCAL_AUTOMATION_OPEN_EVENT)})`),
     );
@@ -215,5 +216,88 @@ describe('Pending open Local Automation readiness coordination', () => {
     expect(windows[0]!.executeJavaScript).not.toHaveBeenCalled();
 
     await shell.dispose();
+  });
+
+  it('prevents a deferred dispatched script from firing after switching from origin A to origin B, while firing normally on origin A', () => {
+    const win = createFakeWin();
+    let mainWin: PendingOpenWindowLike | null = win;
+    let origin: string | null = 'https://a.im.codes';
+    const deferredScripts: string[] = [];
+    win.webContents.executeJavaScript.mockImplementation(async (code: string) => {
+      deferredScripts.push(code);
+    });
+    const ctrl = createPendingOpenLocalAutomationController(() => mainWin, () => origin);
+
+    expect(ctrl.onDidFinishLoad(win, 'https://a.im.codes')).toBe(false);
+    expect(ctrl.request(win, 'https://a.im.codes')).toBe('dispatched');
+    expect(deferredScripts).toHaveLength(1);
+
+    // Switch to server B and finish loading B before the host releases the deferred script.
+    ctrl.clear('server_selected');
+    origin = 'https://b.im.codes';
+    ctrl.onDidFinishLoad(win, 'https://b.im.codes');
+
+    const dispatchedOnB: string[] = [];
+    const winBEnv: Record<string, unknown> = {
+      location: { origin: 'https://b.im.codes' },
+      dispatchEvent: (ev: { type: string }) => {
+        dispatchedOnB.push(ev.type);
+      },
+    };
+    class FakeCustomEvent {
+      type: string;
+      constructor(type: string) {
+        this.type = type;
+      }
+    }
+    vm.runInNewContext(deferredScripts[0]!, { window: winBEnv, CustomEvent: FakeCustomEvent });
+    expect(winBEnv[LOCAL_AUTOMATION_OPEN_PENDING_KEY]).toBeUndefined();
+    expect(dispatchedOnB).toEqual([]);
+
+    // Same script released while still on origin A sets pending flag and dispatches once.
+    const dispatchedOnA: string[] = [];
+    const winAEnv: Record<string, unknown> = {
+      location: { origin: 'https://a.im.codes' },
+      dispatchEvent: (ev: { type: string }) => {
+        dispatchedOnA.push(ev.type);
+      },
+    };
+    vm.runInNewContext(deferredScripts[0]!, { window: winAEnv, CustomEvent: FakeCustomEvent });
+    expect(winAEnv[LOCAL_AUTOMATION_OPEN_PENDING_KEY]).toBe(true);
+    expect(dispatchedOnA).toEqual([LOCAL_AUTOMATION_OPEN_EVENT]);
+  });
+
+  it('invalidates loadedFor on main-frame navigation start while ignoring subframe/same-document navigations, and targets mainFrame when available', () => {
+    const mainFrameExec = vi.fn(async () => undefined);
+    const winExec = vi.fn(async () => undefined);
+    const win: PendingOpenWindowLike = {
+      isDestroyed: () => false,
+      webContents: {
+        mainFrame: { executeJavaScript: mainFrameExec },
+        executeJavaScript: winExec,
+      },
+    };
+    let origin: string | null = 'https://a.im.codes';
+    const ctrl = createPendingOpenLocalAutomationController(() => win, () => origin);
+
+    ctrl.onDidFinishLoad(win, 'https://a.im.codes');
+    // Subframe and same-document navigations keep loadedFor intact.
+    ctrl.onDidStartNavigation(win, 'https://other.example/frame', false, false);
+    ctrl.onDidStartNavigation(win, 'https://a.im.codes/#section', true, true);
+    expect(ctrl.request(win, 'https://a.im.codes')).toBe('dispatched');
+    expect(mainFrameExec).toHaveBeenCalledTimes(1);
+    expect(winExec).not.toHaveBeenCalled();
+
+    // Main-frame navigation start invalidates loadedFor immediately so next request queues.
+    ctrl.onDidStartNavigation(win, 'https://a.im.codes/next', false, true);
+    expect(ctrl.request(win, 'https://a.im.codes')).toBe('queued');
+    expect(ctrl.hasPending()).toBe(true);
+
+    // Cross-origin main-frame navigation start cancels the pending request.
+    ctrl.onDidStartNavigation(win, 'https://b.im.codes/', false, true);
+    expect(ctrl.hasPending()).toBe(false);
+    origin = 'https://b.im.codes';
+    expect(ctrl.onDidFinishLoad(win, 'https://b.im.codes')).toBe(false);
+    expect(mainFrameExec).toHaveBeenCalledTimes(1);
   });
 });

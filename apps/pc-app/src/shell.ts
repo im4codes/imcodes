@@ -2250,6 +2250,28 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     });
 
     const mainAltGraphTracker = createAltGraphStateTracker();
+    (win.webContents as { on?: (event: string, listener: (...args: unknown[]) => void) => unknown }).on?.(
+      'did-start-navigation',
+      (eventOrDetails, rawUrl, isInPlace, isMainFrame) => {
+        const details = eventOrDetails as { url?: unknown; isSameDocument?: unknown; isMainFrame?: unknown } | undefined;
+        const navUrl = typeof rawUrl === 'string'
+          ? rawUrl
+          : typeof details?.url === 'string'
+            ? details.url
+            : null;
+        const navInPlace = typeof isInPlace === 'boolean'
+          ? isInPlace
+          : typeof details?.isSameDocument === 'boolean'
+            ? details.isSameDocument
+            : false;
+        const navIsMain = typeof isMainFrame === 'boolean'
+          ? isMainFrame
+          : typeof details?.isMainFrame === 'boolean'
+            ? details.isMainFrame
+            : true;
+        pendingOpenLocalAutomation.onDidStartNavigation(win, navUrl, navInPlace, navIsMain);
+      },
+    );
     win.webContents.on('did-navigate', () => {
       mainAltGraphTracker.reset();
       controller.notifyDidNavigate();
