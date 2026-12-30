@@ -32,6 +32,7 @@ import {
   buildAutomationWebhookPath,
   buildBoundedAutomationWebhookDaemonPayload,
   extractAutomationWebhookEvent,
+  getAutomationWebhookProviderSpec,
   listAutomationWebhookProviderCatalog,
   matchesAutomationWebhookFilter,
   normalizeAutomationWebhookFilters,
@@ -44,6 +45,7 @@ import {
   extractInboundDeliveryId,
   extractInboundEventName,
   hasExplicitFeishuAuthHeader,
+  unwrapFeishuEncryptedPayload,
   verifyFeishuChallengeToken,
   verifyInboundSignature,
 } from './automation-webhook-verify.js';
@@ -81,6 +83,13 @@ const filtersSchema = z.object({
 }).strict();
 
 const AUTOMATION_WEBHOOK_MAX_SESSION_NAME_CHARS = 128;
+const AUTOMATION_WEBHOOK_MAX_CUSTOM_SECRET_CHARS = 512;
+
+const customSecretSchema = z.string().trim().min(1).max(AUTOMATION_WEBHOOK_MAX_CUSTOM_SECRET_CHARS);
+
+function supportsCustomSecret(provider: AutomationWebhookProvider): boolean {
+  return Boolean(getAutomationWebhookProviderSpec(provider).supportsCustomSecret);
+}
 
 const createWebhookSchema = z.object({
   serverId: z.string().trim().min(1).max(128),
@@ -90,6 +99,7 @@ const createWebhookSchema = z.object({
   filters: filtersSchema.optional(),
   promptTemplate: z.string().max(AUTOMATION_WEBHOOK_MAX_TEMPLATE_CHARS).optional(),
   enabled: z.boolean().optional(),
+  secret: customSecretSchema.optional(),
 }).strict();
 
 const updateWebhookSchema = z.object({
@@ -98,6 +108,11 @@ const updateWebhookSchema = z.object({
   filters: filtersSchema.optional(),
   promptTemplate: z.string().max(AUTOMATION_WEBHOOK_MAX_TEMPLATE_CHARS).optional(),
   enabled: z.boolean().optional(),
+  secret: customSecretSchema.optional(),
+}).strict();
+
+const rotateSecretSchema = z.object({
+  secret: customSecretSchema.optional(),
 }).strict();
 
 const RAW_EXECUTOR_AGENT_TYPES = new Set(['shell', 'script']);
@@ -257,7 +272,10 @@ automationWebhookApiRoutes.post('/', async (c) => {
     return c.json({ error: 'invalid_payload', details: parsed.error.flatten() }, 400);
   }
 
-  const { serverId, sessionName, name, provider, promptTemplate, enabled } = parsed.data;
+  const { serverId, sessionName, name, provider, promptTemplate, enabled, secret: suppliedSecret } = parsed.data;
+  if (suppliedSecret !== undefined && !supportsCustomSecret(provider)) {
+    return c.json({ error: 'custom_secret_not_supported' }, 400);
+  }
   const filters = normalizeAutomationWebhookFilters(parsed.data.filters ?? {});
 
   // Owner check: prevent binding triggers to another user's server.
@@ -273,7 +291,7 @@ automationWebhookApiRoutes.post('/', async (c) => {
   }
 
   const id = `awh_${randomHex(16)}`;
-  const secret = randomHex(32);
+  const secret = suppliedSecret ?? randomHex(32);
   const secretEncrypted = encryptSecret(secret, encryptionKey, automationWebhookSecretAad(userId, id));
   const now = Date.now();
   const isEnabled = enabled ?? true;
@@ -362,18 +380,37 @@ automationWebhookApiRoutes.patch('/:id', async (c) => {
     return `$${params.length}`;
   };
 
-  if (parsed.data.sessionName !== undefined) {
-    const owned = await c.env.DB.queryOne<{ server_id: string }>(
-      'SELECT server_id FROM automation_webhooks WHERE id = $1 AND user_id = $2',
+  let owned: { server_id: string; provider: AutomationWebhookProvider } | null = null;
+  if (parsed.data.sessionName !== undefined || parsed.data.secret !== undefined) {
+    owned = await c.env.DB.queryOne<{ server_id: string; provider: AutomationWebhookProvider }>(
+      'SELECT server_id, provider FROM automation_webhooks WHERE id = $1 AND user_id = $2',
       [triggerId, userId],
     );
     if (!owned) {
       return c.json({ error: 'webhook_not_found' }, 404);
     }
-    if (await isUnsupportedRawExecutorTarget(c.env.DB, owned.server_id, parsed.data.sessionName)) {
+  }
+
+  if (parsed.data.sessionName !== undefined) {
+    if (await isUnsupportedRawExecutorTarget(c.env.DB, owned!.server_id, parsed.data.sessionName)) {
       return c.json({ error: 'unsupported_target_session' }, 400);
     }
     setClauses.push(`session_name = ${pushParam(parsed.data.sessionName)}`);
+  }
+  if (parsed.data.secret !== undefined) {
+    const encryptionKey = c.env.BOT_ENCRYPTION_KEY;
+    if (!encryptionKey || !encryptionKey.trim()) {
+      return c.json({ error: 'server_misconfigured' }, 500);
+    }
+    if (!supportsCustomSecret(owned!.provider)) {
+      return c.json({ error: 'custom_secret_not_supported' }, 400);
+    }
+    const encrypted = encryptSecret(
+      parsed.data.secret,
+      encryptionKey,
+      automationWebhookSecretAad(userId, triggerId),
+    );
+    setClauses.push(`secret_encrypted = ${pushParam(encrypted)}`);
   }
   if (parsed.data.name !== undefined) {
     setClauses.push(`name = ${pushParam(parsed.data.name)}`);
@@ -433,15 +470,34 @@ automationWebhookApiRoutes.post('/:id/rotate-secret', async (c) => {
     return c.json({ error: 'server_misconfigured' }, 500);
   }
 
-  const existing = await c.env.DB.queryOne<{ id: string; server_id: string }>(
-    'SELECT id, server_id FROM automation_webhooks WHERE id = $1 AND user_id = $2',
+  const existing = await c.env.DB.queryOne<{ id: string; server_id: string; provider: AutomationWebhookProvider }>(
+    'SELECT id, server_id, provider FROM automation_webhooks WHERE id = $1 AND user_id = $2',
     [triggerId, userId],
   );
   if (!existing) {
     return c.json({ error: 'webhook_not_found' }, 404);
   }
 
-  const newSecret = randomHex(32);
+  let suppliedSecret: string | undefined;
+  const rawBodyText = await c.req.text();
+  if (rawBodyText.trim().length > 0) {
+    let body: unknown;
+    try {
+      body = JSON.parse(rawBodyText);
+    } catch {
+      return c.json({ error: 'invalid_json' }, 400);
+    }
+    const parsed = rotateSecretSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'invalid_payload', details: parsed.error.flatten() }, 400);
+    }
+    if (parsed.data.secret !== undefined && !supportsCustomSecret(existing.provider)) {
+      return c.json({ error: 'custom_secret_not_supported' }, 400);
+    }
+    suppliedSecret = parsed.data.secret;
+  }
+
+  const newSecret = suppliedSecret ?? randomHex(32);
   const encrypted = encryptSecret(newSecret, encryptionKey, automationWebhookSecretAad(userId, triggerId));
   const now = Date.now();
 
@@ -587,13 +643,19 @@ automationWebhookInboundRoutes.post('/:triggerId', async (c) => {
   }
 
   if (row.provider === AUTOMATION_WEBHOOK_PROVIDERS.FEISHU_BITABLE) {
+    const unwrapped = unwrapFeishuEncryptedPayload(payload, secret);
+    if (!unwrapped.ok) {
+      logger.warn({ triggerId, provider: row.provider }, 'Failed to unwrap encrypted Feishu webhook payload');
+      return c.json({ error: 'invalid_encrypted_payload' }, 400);
+    }
+    payload = unwrapped.payload;
     const challenge = extractFeishuChallenge(payload);
     if (challenge !== null) {
       return c.json({ challenge });
     }
   }
 
-  const deliveryId = extractInboundDeliveryId(row.provider, c.req.raw.headers, payload);
+  const deliveryId = extractInboundDeliveryId(row.provider, c.req.raw.headers, payload, rawBody, eventHeader);
 
   const now = Date.now();
   if (deliveryId) {

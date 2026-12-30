@@ -3,7 +3,7 @@
  * and inbound event/delivery extraction for Automation Webhook Triggers.
  */
 
-import { createHash, createHmac, timingSafeEqual as nodeTimingSafeEqual } from 'node:crypto';
+import { createDecipheriv, createHash, createHmac, timingSafeEqual as nodeTimingSafeEqual } from 'node:crypto';
 import { AUTHORIZATION_HEADER } from '../../../shared/http-header-names.js';
 import {
   AUTOMATION_WEBHOOK_FEISHU_EVENT_NAMES,
@@ -87,19 +87,15 @@ function verifyGiteeAuth(secret: string, headers: Headers, nowMs: number): boole
   return timingSafeEqualSecret(secret, token);
 }
 
-function verifyFeishuLarkSignature(
+function verifyFeishuDigest(
   rawBody: Buffer,
   secret: string,
-  headers: Headers,
+  signature: string | undefined,
+  timestamp: string | undefined,
+  nonce: string | undefined,
   nowMs: number,
+  mode: 'request_header' | 'official_header',
 ): boolean {
-  const signature = (
-    headers.get(AUTOMATION_WEBHOOK_HEADERS.LARK_SIGNATURE)
-    ?? headers.get(AUTOMATION_WEBHOOK_HEADERS.LARK_ALT_SIGNATURE)
-  )?.trim();
-  const timestamp = headers.get(AUTOMATION_WEBHOOK_HEADERS.LARK_TIMESTAMP)?.trim();
-  const nonce = headers.get(AUTOMATION_WEBHOOK_HEADERS.LARK_NONCE)?.trim();
-
   if (!signature || !timestamp || !nonce) return false;
   if (!DIGITS_ONLY_RE.test(timestamp)) return false;
   if (!HEX_64_RE.test(signature)) return false;
@@ -110,16 +106,94 @@ function verifyFeishuLarkSignature(
     return false;
   }
 
-  // Feishu signature formula: SHA-256(secret + timestamp + nonce + body)
-  const expected = createHash('sha256')
-    .update(secret, 'utf8')
-    .update(timestamp, 'utf8')
-    .update(nonce, 'utf8')
-    .update(rawBody)
-    .digest();
+  // Task-specified `X-Lark-Request-Signature`: SHA-256(secret + timestamp + nonce + body).
+  // Official Feishu/Lark `X-Lark-Signature`:  SHA-256(timestamp + nonce + encrypt_key + body).
+  const hasher = createHash('sha256');
+  if (mode === 'request_header') {
+    hasher.update(secret, 'utf8').update(timestamp, 'utf8').update(nonce, 'utf8');
+  } else {
+    hasher.update(timestamp, 'utf8').update(nonce, 'utf8').update(secret, 'utf8');
+  }
+  const expected = hasher.update(rawBody).digest();
   const actual = Buffer.from(signature, 'hex');
   if (expected.length !== actual.length) return false;
   return nodeTimingSafeEqual(expected, actual);
+}
+
+function verifyFeishuLarkSignature(
+  rawBody: Buffer,
+  secret: string,
+  headers: Headers,
+  nowMs: number,
+): boolean {
+  const timestamp = headers.get(AUTOMATION_WEBHOOK_HEADERS.LARK_TIMESTAMP)?.trim();
+  const nonce = headers.get(AUTOMATION_WEBHOOK_HEADERS.LARK_NONCE)?.trim();
+
+  if (headers.has(AUTOMATION_WEBHOOK_HEADERS.LARK_SIGNATURE)) {
+    return verifyFeishuDigest(
+      rawBody,
+      secret,
+      headers.get(AUTOMATION_WEBHOOK_HEADERS.LARK_SIGNATURE)?.trim(),
+      timestamp,
+      nonce,
+      nowMs,
+      'request_header',
+    );
+  }
+
+  if (headers.has(AUTOMATION_WEBHOOK_HEADERS.LARK_ALT_SIGNATURE)) {
+    return verifyFeishuDigest(
+      rawBody,
+      secret,
+      headers.get(AUTOMATION_WEBHOOK_HEADERS.LARK_ALT_SIGNATURE)?.trim(),
+      timestamp,
+      nonce,
+      nowMs,
+      'official_header',
+    );
+  }
+
+  return false;
+}
+
+/**
+ * Unwrap an official Feishu/Lark AES-256-CBC encrypted callback envelope
+ * (`{ "encrypt": "<base64>" }`) strictly AFTER signature verification succeeds.
+ */
+export function unwrapFeishuEncryptedPayload(
+  payload: Record<string, unknown>,
+  secret: string,
+): { ok: true; payload: Record<string, unknown> } | { ok: false } {
+  if (typeof payload.encrypt !== 'string') {
+    return { ok: true, payload };
+  }
+  const encoded = payload.encrypt.trim();
+  if (!encoded) return { ok: false };
+
+  let decoded: Buffer;
+  try {
+    decoded = Buffer.from(encoded, 'base64');
+  } catch {
+    return { ok: false };
+  }
+  // Must contain a 16-byte IV plus at least one 16-byte AES block.
+  if (decoded.byteLength < 32 || (decoded.byteLength - 16) % 16 !== 0) {
+    return { ok: false };
+  }
+
+  try {
+    const key = createHash('sha256').update(secret, 'utf8').digest();
+    const iv = decoded.subarray(0, 16);
+    const ciphertext = decoded.subarray(16);
+    const decipher = createDecipheriv('aes-256-cbc', key, iv);
+    const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+    const parsed: unknown = JSON.parse(plaintext);
+    const obj = asRecord(parsed);
+    if (!obj) return { ok: false };
+    return { ok: true, payload: obj };
+  } catch {
+    return { ok: false };
+  }
 }
 
 export function hasExplicitFeishuAuthHeader(headers: Headers): boolean {
@@ -247,6 +321,8 @@ export function extractInboundDeliveryId(
   provider: AutomationWebhookProvider,
   headers: Headers,
   payload: Record<string, unknown>,
+  rawBody: Buffer = Buffer.alloc(0),
+  eventName?: string,
 ): string | undefined {
   let raw: string | undefined;
   switch (provider) {
@@ -258,12 +334,28 @@ export function extractInboundDeliveryId(
         ?? headers.get(AUTOMATION_WEBHOOK_HEADERS.IMCODES_DELIVERY)
         ?? undefined;
       break;
-    case AUTOMATION_WEBHOOK_PROVIDERS.GITEE:
-      raw = headers.get(AUTOMATION_WEBHOOK_HEADERS.GITEE_EVENT_UUID)
+    case AUTOMATION_WEBHOOK_PROVIDERS.GITEE: {
+      const explicit = headers.get(AUTOMATION_WEBHOOK_HEADERS.GITEE_EVENT_UUID)
         ?? headers.get(AUTOMATION_WEBHOOK_HEADERS.IMCODES_DELIVERY)
-        ?? headers.get(AUTOMATION_WEBHOOK_HEADERS.GITEE_TIMESTAMP)
         ?? undefined;
+      if (explicit) {
+        raw = explicit;
+      } else {
+        const ts = headers.get(AUTOMATION_WEBHOOK_HEADERS.GITEE_TIMESTAMP)?.trim();
+        if (ts) {
+          const digest = createHash('sha256')
+            .update(ts, 'utf8')
+            .update('\0', 'utf8')
+            .update((eventName ?? '').trim(), 'utf8')
+            .update('\0', 'utf8')
+            .update(rawBody)
+            .digest('hex')
+            .slice(0, 32);
+          raw = `gitee:${ts}:${digest}`;
+        }
+      }
       break;
+    }
     case AUTOMATION_WEBHOOK_PROVIDERS.JIRA:
       raw = headers.get(AUTOMATION_WEBHOOK_HEADERS.ATLASSIAN_WEBHOOK_ID)
         ?? headers.get(AUTOMATION_WEBHOOK_HEADERS.IMCODES_DELIVERY)
@@ -276,7 +368,10 @@ export function extractInboundDeliveryId(
       break;
     case AUTOMATION_WEBHOOK_PROVIDERS.FEISHU_BITABLE: {
       const headerObj = asRecord(payload.header);
+      // v2 uses `header.event_id`; v1 uses top-level `uuid`; flat custom payloads may send `event_id`.
       raw = asTrimmedString(headerObj?.event_id, AUTOMATION_WEBHOOK_MAX_DELIVERY_ID_CHARS)
+        ?? asTrimmedString(payload.uuid, AUTOMATION_WEBHOOK_MAX_DELIVERY_ID_CHARS)
+        ?? asTrimmedString(payload.event_id, AUTOMATION_WEBHOOK_MAX_DELIVERY_ID_CHARS)
         ?? headers.get(AUTOMATION_WEBHOOK_HEADERS.LARK_NONCE)
         ?? headers.get(AUTOMATION_WEBHOOK_HEADERS.IMCODES_DELIVERY)
         ?? undefined;

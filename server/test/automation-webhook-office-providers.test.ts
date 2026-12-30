@@ -9,7 +9,7 @@
  * - `GET /api/automation-webhooks/providers` catalog metadata
  * - Migration lint for `175_automation_webhook_office_providers.sql`
  */
-import { createHash, createHmac } from 'node:crypto';
+import { createCipheriv, createHash, createHmac, randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
@@ -144,6 +144,11 @@ function createFakeDb() {
         }
         return { ...row, secret_encrypted: '' };
       }
+      if (sql.includes('FROM automation_webhooks') && sql.includes('WHERE id = $1 AND user_id = $2')) {
+        const row = rows.get(String(params[0]));
+        if (!row || row.user_id !== params[1]) return null;
+        return { ...row, secret_encrypted: '' };
+      }
       if (sql.includes('FROM automation_webhooks') && sql.includes('WHERE id = $1')) {
         const row = rows.get(String(params[0]));
         return row ? { ...row } : null;
@@ -186,6 +191,14 @@ function createFakeDb() {
       }
       if (sql.startsWith('DELETE FROM automation_webhook_deliveries')) {
         return { changes: 0 };
+      }
+      if (sql.includes('SET secret_encrypted = $1')) {
+        const [secret_encrypted, updated_at, id, user_id] = params;
+        const row = rows.get(String(id));
+        if (!row || row.user_id !== user_id) return { changes: 0 };
+        row.secret_encrypted = String(secret_encrypted);
+        row.updated_at = Number(updated_at);
+        return { changes: 1 };
       }
       if (sql.includes('SET last_status = $1')) {
         const [last_status, deliveryId, updated_at, id] = params;
@@ -260,6 +273,26 @@ function signLarkSha256(secret: string, timestamp: string, nonce: string, rawBod
     .digest('hex');
 }
 
+function signOfficialLarkSha256(timestamp: string, nonce: string, encryptKey: string, rawBody: string): string {
+  return createHash('sha256')
+    .update(timestamp, 'utf8')
+    .update(nonce, 'utf8')
+    .update(encryptKey, 'utf8')
+    .update(rawBody, 'utf8')
+    .digest('hex');
+}
+
+function encryptFeishuBody(payload: Record<string, unknown>, encryptKey: string): string {
+  const key = createHash('sha256').update(encryptKey, 'utf8').digest();
+  const iv = randomBytes(16);
+  const cipher = createCipheriv('aes-256-cbc', key, iv);
+  const encrypted = Buffer.concat([
+    cipher.update(JSON.stringify(payload), 'utf8'),
+    cipher.final(),
+  ]);
+  return JSON.stringify({ encrypt: Buffer.concat([iv, encrypted]).toString('base64') });
+}
+
 function dispatchedText(callIndex = 0): string {
   const rawWire = mockDispatchClusterWithAck.mock.calls[callIndex]![1];
   const parsed = JSON.parse(rawWire) as { text: string };
@@ -308,6 +341,135 @@ describe('migration 175 lint & provider catalog API', () => {
     expect(feishu?.supportsReplayProtection).toBe(true);
     const gitee = json.providers.find((p) => p.id === AUTOMATION_WEBHOOK_PROVIDERS.GITEE);
     expect(gitee?.supportsReplayProtection).toBe(true);
+    const sentry = json.providers.find((p) => p.id === AUTOMATION_WEBHOOK_PROVIDERS.SENTRY);
+    expect(sentry?.supportsCustomSecret).toBe(true);
+    const github = json.providers.find((p) => p.id === AUTOMATION_WEBHOOK_PROVIDERS.GITHUB);
+    expect(github?.supportsCustomSecret).toBeFalsy();
+  });
+
+  it('supports configuring and updating Sentry external Client Secret while isolating other providers', async () => {
+    const { db, rows } = createFakeDb();
+    const app = buildApp({ DB: db, BOT_ENCRYPTION_KEY: TEST_ENC_KEY } as unknown as Env);
+    mockLogAudit.mockClear();
+
+    // Create Sentry trigger first to obtain URL, then configure external Client Secret via PATCH.
+    const { trigger, secret: generatedSecret, webhookPath } = await createTrigger(app, AUTOMATION_WEBHOOK_PROVIDERS.SENTRY);
+    const externalSecret = 'sentry_client_secret_external_99887766';
+    const patchRes = await app.request(`${AUTOMATION_WEBHOOK_API_PATH}/${trigger.id}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ secret: externalSecret }),
+    });
+    expect(patchRes.status).toBe(200);
+    const patchText = await patchRes.text();
+    expect(patchText).not.toContain(externalSecret);
+    expect(patchText).not.toContain('secret_encrypted');
+    expect(rows.get(trigger.id)?.secret_encrypted).not.toContain(externalSecret);
+
+    const listText = await (await app.request(AUTOMATION_WEBHOOK_API_PATH)).text();
+    expect(listText).not.toContain(externalSecret);
+    expect(listText).not.toContain('secret_encrypted');
+    expect(JSON.stringify(mockLogAudit.mock.calls)).not.toContain(externalSecret);
+
+    const sentryBody = '{"action":"created","data":{"error":{"project":1,"level":"error","title":"Boom","web_url":"https://sentry.io/e/1"}}}';
+    // Old creation secret must now be rejected.
+    expect((await app.request(webhookPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [AUTOMATION_WEBHOOK_HEADERS.SENTRY_SIGNATURE]: signHmacSha256Hex(sentryBody, generatedSecret),
+        [AUTOMATION_WEBHOOK_HEADERS.SENTRY_RESOURCE]: 'error',
+      },
+      body: sentryBody,
+    })).status).toBe(401);
+
+    // External Sentry Client Secret must verify cleanly.
+    expect((await app.request(webhookPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [AUTOMATION_WEBHOOK_HEADERS.SENTRY_SIGNATURE]: signHmacSha256Hex(sentryBody, externalSecret),
+        [AUTOMATION_WEBHOOK_HEADERS.SENTRY_RESOURCE]: 'error',
+      },
+      body: sentryBody,
+    })).status).toBe(202);
+
+    // Cross-tenant PATCH of Sentry secret returns 404.
+    mockAuthUserId = 'user-2';
+    expect((await app.request(`${AUTOMATION_WEBHOOK_API_PATH}/${trigger.id}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ secret: 'attacker-secret-value' }),
+    })).status).toBe(404);
+    mockAuthUserId = 'user-1';
+
+    // Replace Sentry secret via rotate-secret endpoint with explicit secret.
+    const rotatedExtSecret = 'sentry_rotated_ext_secret_55443322';
+    const rotRes = await app.request(`${AUTOMATION_WEBHOOK_API_PATH}/${trigger.id}/rotate-secret`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ secret: rotatedExtSecret }),
+    });
+    expect(rotRes.status).toBe(200);
+    expect(JSON.stringify(mockLogAudit.mock.calls)).not.toContain(rotatedExtSecret);
+    expect((await app.request(webhookPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [AUTOMATION_WEBHOOK_HEADERS.SENTRY_SIGNATURE]: signHmacSha256Hex(sentryBody, rotatedExtSecret),
+        [AUTOMATION_WEBHOOK_HEADERS.SENTRY_RESOURCE]: 'error',
+      },
+      body: sentryBody,
+    })).status).toBe(202);
+
+    // Creating Sentry trigger directly with external secret also works.
+    const directSecret = 'sentry_direct_create_secret_11223344';
+    const directCreate = await app.request(AUTOMATION_WEBHOOK_API_PATH, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        serverId: 'srv-1',
+        sessionName: 'deck_office_brain',
+        name: 'Sentry direct',
+        provider: AUTOMATION_WEBHOOK_PROVIDERS.SENTRY,
+        secret: directSecret,
+      }),
+    });
+    expect(directCreate.status).toBe(201);
+    const directJson = await directCreate.json() as { webhookPath: string };
+    expect((await app.request(directJson.webhookPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [AUTOMATION_WEBHOOK_HEADERS.SENTRY_SIGNATURE]: signHmacSha256Hex(sentryBody, directSecret),
+        [AUTOMATION_WEBHOOK_HEADERS.SENTRY_RESOURCE]: 'error',
+      },
+      body: sentryBody,
+    })).status).toBe(202);
+
+    // Non-Sentry providers reject custom secrets across POST, PATCH, and rotate-secret.
+    const gh = await createTrigger(app, AUTOMATION_WEBHOOK_PROVIDERS.GITHUB);
+    expect((await app.request(AUTOMATION_WEBHOOK_API_PATH, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        serverId: 'srv-1',
+        sessionName: 'deck_office_brain',
+        name: 'GH custom',
+        provider: AUTOMATION_WEBHOOK_PROVIDERS.GITHUB,
+        secret: 'should-be-rejected',
+      }),
+    })).status).toBe(400);
+    expect((await app.request(`${AUTOMATION_WEBHOOK_API_PATH}/${gh.trigger.id}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ secret: 'should-be-rejected' }),
+    })).status).toBe(400);
+    expect((await app.request(`${AUTOMATION_WEBHOOK_API_PATH}/${gh.trigger.id}/rotate-secret`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ secret: 'should-be-rejected' }),
+    })).status).toBe(400);
   });
 });
 
@@ -515,6 +677,80 @@ describe('office/dev provider event extraction', () => {
     expect(sentry.summary).toContain('culprit=src/auth.ts in verify');
     expect(sentry.summary).toContain('level=error');
 
+    const sentryError = extractAutomationWebhookEvent(
+      AUTOMATION_WEBHOOK_PROVIDERS.SENTRY,
+      AUTOMATION_WEBHOOK_SENTRY_RESOURCES.ERROR,
+      {
+        action: 'created',
+        data: {
+          error: {
+            project: 1,
+            level: 'error',
+            title: 'ZeroDivisionError: division by zero',
+            culprit: 'app/calc.py in divide',
+            web_url: 'https://sentry.io/organizations/org/issues/1/events/abc/',
+          },
+        },
+      },
+    );
+    expect(sentryError).toMatchObject({
+      event: 'error',
+      action: 'created',
+      repository: '1',
+      workflowName: 'error',
+      conclusion: 'error',
+      title: 'ZeroDivisionError: division by zero',
+      runUrl: 'https://sentry.io/organizations/org/issues/1/events/abc/',
+    });
+    expect(sentryError.summary).toContain('project=1');
+    expect(sentryError.summary).toContain('level=error');
+    expect(sentryError.summary).toContain('culprit=app/calc.py in divide');
+    expect(matchesAutomationWebhookFilter({ events: ['error'] }, sentryError)).toBe(true);
+    expect(matchesAutomationWebhookFilter({ events: ['issue'] }, sentryError)).toBe(false);
+
+    const sentryEventAlert = extractAutomationWebhookEvent(
+      AUTOMATION_WEBHOOK_PROVIDERS.SENTRY,
+      AUTOMATION_WEBHOOK_SENTRY_RESOURCES.EVENT_ALERT,
+      {
+        action: 'triggered',
+        data: {
+          triggered_rule: 'Prod 5xx spike',
+          event: {
+            project: 42,
+            level: 'fatal',
+            title: 'Gateway timeout',
+            culprit: 'proxy.ts',
+            web_url: 'https://sentry.io/events/42/',
+          },
+        },
+      },
+    );
+    expect(sentryEventAlert.repository).toBe('42');
+    expect(sentryEventAlert.workflowName).toBe('fatal');
+    expect(sentryEventAlert.summary).toContain('project=42');
+    expect(sentryEventAlert.summary).toContain('rule=Prod 5xx spike');
+
+    const sentryMetricAlert = extractAutomationWebhookEvent(
+      AUTOMATION_WEBHOOK_PROVIDERS.SENTRY,
+      AUTOMATION_WEBHOOK_SENTRY_RESOURCES.METRIC_ALERT,
+      {
+        action: 'critical',
+        data: {
+          description_title: 'P95 latency > 2s',
+          metric_alert: {
+            title: 'API latency',
+            status: 2,
+            projects: ['web-app', 'api-svc'],
+            web_url: 'https://sentry.io/alerts/9/',
+          },
+        },
+      },
+    );
+    expect(sentryMetricAlert.repository).toBe('web-app');
+    expect(sentryMetricAlert.title).toBe('API latency');
+    expect(sentryMetricAlert.summary).toContain('projects=web-app, api-svc');
+    expect(sentryMetricAlert.runUrl).toBe('https://sentry.io/alerts/9/');
+
     const feishuBitable = extractAutomationWebhookEvent(
       AUTOMATION_WEBHOOK_PROVIDERS.FEISHU_BITABLE,
       undefined,
@@ -542,21 +778,58 @@ describe('office/dev provider event extraction', () => {
     expect(feishuBitable.summary).toContain('action=record_added');
     expect(feishuBitable.summary).toContain('operator=ou_operator_1');
 
-    const feishuApproval = extractAutomationWebhookEvent(
+    // v1 event_callback wrapper must classify as inner `event.type` (`approval_instance`), not `event_callback`.
+    const feishuApprovalV1 = extractAutomationWebhookEvent(
       AUTOMATION_WEBHOOK_PROVIDERS.FEISHU_BITABLE,
       undefined,
       {
-        header: { event_id: 'evt_app_1', event_type: AUTOMATION_WEBHOOK_FEISHU_EVENT_NAMES.APPROVAL_INSTANCE },
+        uuid: 'v1-uuid-001',
+        token: 'vtok',
+        ts: '1700000000.123',
+        type: 'event_callback',
         event: {
+          type: AUTOMATION_WEBHOOK_FEISHU_EVENT_NAMES.APPROVAL_INSTANCE,
           instance_code: 'inst_001',
+          approval_code: 'app_001',
           approval_name: 'Deploy Approval',
           status: 'APPROVED',
           user_id: 'u_approver',
         },
       },
     );
-    expect(feishuApproval.conclusion).toBe('APPROVED');
-    expect(feishuApproval.summary).toContain('record_id=inst_001');
+    expect(feishuApprovalV1.event).toBe(AUTOMATION_WEBHOOK_FEISHU_EVENT_NAMES.APPROVAL_INSTANCE);
+    expect(feishuApprovalV1.conclusion).toBe('APPROVED');
+    expect(feishuApprovalV1.summary).toContain('record_id=inst_001');
+    expect(matchesAutomationWebhookFilter({ events: [AUTOMATION_WEBHOOK_FEISHU_EVENT_NAMES.APPROVAL_INSTANCE] }, feishuApprovalV1)).toBe(true);
+  });
+
+  it('preserves baseline GitHub and Generic label/push-title semantics while supporting GitLab title labels', () => {
+    const labelPayload = {
+      labels: [{ title: 'urgent' }, { name: 'bug' }, 'ops'],
+      issue: { title: 'x', labels: [{ title: 'urgent' }, { name: 'bug' }, 'ops'] },
+      object_kind: 'issue',
+      object_attributes: { iid: 1, title: 'x' },
+    };
+
+    const ghIssue = extractAutomationWebhookEvent(AUTOMATION_WEBHOOK_PROVIDERS.GITHUB, 'issues', labelPayload);
+    const genericEvt = extractAutomationWebhookEvent(AUTOMATION_WEBHOOK_PROVIDERS.GENERIC, 'alert', labelPayload);
+    const glIssue = extractAutomationWebhookEvent(AUTOMATION_WEBHOOK_PROVIDERS.GITLAB, 'Issue Hook', labelPayload);
+
+    expect(ghIssue.labels).toEqual(['bug', 'ops']);
+    expect(genericEvt.labels).toEqual(['bug', 'ops']);
+    expect(glIssue.labels).toEqual(['urgent', 'bug', 'ops']);
+
+    expect(matchesAutomationWebhookFilter({ labels: ['urgent'] }, ghIssue)).toBe(false);
+    expect(matchesAutomationWebhookFilter({ labels: ['urgent'] }, genericEvt)).toBe(false);
+    expect(matchesAutomationWebhookFilter({ labels: ['urgent'] }, glIssue)).toBe(true);
+
+    // GitHub push preserves baseline `asTrimmedString(headCommit?.message, 300)?.split('\n')[0]`.
+    const longFirstLine = `${'a'.repeat(320)}\nsecond line`;
+    const ghPush = extractAutomationWebhookEvent(AUTOMATION_WEBHOOK_PROVIDERS.GITHUB, 'push', {
+      ref: 'refs/heads/main',
+      head_commit: { id: '123', message: longFirstLine },
+    });
+    expect(ghPush.title).toBe('a'.repeat(300));
   });
 
   it('escapes trigger breakout tags and truncates oversized fields safely without secret leaks', () => {
@@ -711,7 +984,7 @@ describe('office/dev provider inbound verification, replay protection, dedup, an
       body,
     })).status).toBe(202);
 
-    // Duplicate delivery via X-Gitee-Timestamp fallback
+    // Duplicate delivery via composite (timestamp + event + rawBody) key
     const dup = await app.request(webhookPath, {
       method: 'POST',
       headers: {
@@ -724,6 +997,59 @@ describe('office/dev provider inbound verification, replay protection, dedup, an
     });
     expect(dup.status).toBe(200);
     expect(await dup.json()).toEqual({ ok: true, duplicate: true });
+
+    // Distinct branch payload with the EXACT SAME timestamp MUST NOT be dropped as duplicate.
+    const bodyDev = JSON.stringify({
+      hook_name: 'push_hooks',
+      ref: 'refs/heads/dev',
+      after: 'def456',
+      repository: { full_name: 'org/repo' },
+    });
+    expect((await app.request(webhookPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [AUTOMATION_WEBHOOK_HEADERS.GITEE_TIMESTAMP]: nowTs,
+        [AUTOMATION_WEBHOOK_HEADERS.GITEE_TOKEN]: signGiteeHmac(nowTs, secret),
+        [AUTOMATION_WEBHOOK_HEADERS.GITEE_EVENT]: 'Push Hook',
+      },
+      body: bodyDev,
+    })).status).toBe(202);
+
+    // Filtered-first event followed by matching event at the SAME timestamp must still dispatch.
+    const filteredGitee = await createTrigger(app, AUTOMATION_WEBHOOK_PROVIDERS.GITEE, {
+      events: ['Push Hook'],
+      branches: ['main'],
+    });
+    const sharedTs = String(Date.now());
+    const featureBody = JSON.stringify({
+      hook_name: 'push_hooks',
+      ref: 'refs/heads/feature',
+      after: '111',
+      repository: { full_name: 'org/repo' },
+    });
+    const filtRes = await app.request(filteredGitee.webhookPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [AUTOMATION_WEBHOOK_HEADERS.GITEE_TIMESTAMP]: sharedTs,
+        [AUTOMATION_WEBHOOK_HEADERS.GITEE_TOKEN]: signGiteeHmac(sharedTs, filteredGitee.secret),
+        [AUTOMATION_WEBHOOK_HEADERS.GITEE_EVENT]: 'Push Hook',
+      },
+      body: featureBody,
+    });
+    expect(await filtRes.json()).toEqual({ ok: true, ignored: true, reason: AUTOMATION_WEBHOOK_STATUS.FILTERED });
+    const matchRes = await app.request(filteredGitee.webhookPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [AUTOMATION_WEBHOOK_HEADERS.GITEE_TIMESTAMP]: sharedTs,
+        [AUTOMATION_WEBHOOK_HEADERS.GITEE_TOKEN]: signGiteeHmac(sharedTs, filteredGitee.secret),
+        [AUTOMATION_WEBHOOK_HEADERS.GITEE_EVENT]: 'Push Hook',
+      },
+      body,
+    });
+    expect(matchRes.status).toBe(202);
 
     // Stale (>5 min) & future (>5 min) timestamps rejected
     const staleTs = String(Date.now() - 6 * 60_000);
@@ -1034,5 +1360,125 @@ describe('office/dev provider inbound verification, replay protection, dedup, an
       },
       body: '{"event":"custom"}',
     })).status).toBe(202);
+  });
+
+  it('handles official Feishu X-Lark-Signature, encrypted envelopes, and v1 approval_instance uuid dedup', async () => {
+    const { db, rows } = createFakeDb();
+    const app = buildApp({ DB: db, BOT_ENCRYPTION_KEY: TEST_ENC_KEY } as unknown as Env);
+    const { trigger, secret, webhookPath } = await createTrigger(
+      app,
+      AUTOMATION_WEBHOOK_PROVIDERS.FEISHU_BITABLE,
+      { events: [AUTOMATION_WEBHOOK_FEISHU_EVENT_NAMES.APPROVAL_INSTANCE] },
+    );
+    const ts = String(Math.floor(Date.now() / 1000));
+
+    // Official encrypted url_verification handshake with X-Lark-Signature.
+    const encChallenge = encryptFeishuBody({ type: 'url_verification', challenge: 'official-ch-1', token: 'vtok' }, secret);
+    const wrongOrderSig = signLarkSha256(secret, ts, 'n-ch-bad', encChallenge);
+    expect((await app.request(webhookPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_TIMESTAMP]: ts,
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_NONCE]: 'n-ch-bad',
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_ALT_SIGNATURE]: wrongOrderSig,
+      },
+      body: encChallenge,
+    })).status).toBe(401);
+
+    const chRes = await app.request(webhookPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_TIMESTAMP]: ts,
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_NONCE]: 'n-ch-ok',
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_ALT_SIGNATURE]: signOfficialLarkSha256(ts, 'n-ch-ok', secret, encChallenge),
+      },
+      body: encChallenge,
+    });
+    expect(chRes.status).toBe(200);
+    expect(await chRes.json()).toEqual({ challenge: 'official-ch-1' });
+    expect(rows.get(trigger.id)?.trigger_count).toBe(0);
+    expect(mockDispatchClusterWithAck).not.toHaveBeenCalled();
+
+    // Official encrypted payload with corrupt ciphertext -> 400 after valid signature, 0 dispatch.
+    const corruptEnc = JSON.stringify({ encrypt: Buffer.alloc(32, 0xaa).toString('base64') });
+    expect((await app.request(webhookPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_TIMESTAMP]: ts,
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_NONCE]: 'n-corrupt',
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_ALT_SIGNATURE]: signOfficialLarkSha256(ts, 'n-corrupt', secret, corruptEnc),
+      },
+      body: corruptEnc,
+    })).status).toBe(400);
+    expect(mockDispatchClusterWithAck).not.toHaveBeenCalled();
+
+    // Encrypted v1 approval_instance wrapped in `type: "event_callback"` matches filter `approval_instance`.
+    const approvalPending = encryptFeishuBody({
+      uuid: 'approval-uuid-1',
+      type: 'event_callback',
+      event: {
+        type: AUTOMATION_WEBHOOK_FEISHU_EVENT_NAMES.APPROVAL_INSTANCE,
+        instance_code: 'inst_shared_1',
+        approval_code: 'app_deploy',
+        status: 'PENDING',
+        user_id: 'u_req',
+      },
+    }, secret);
+    const firstRes = await app.request(webhookPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_TIMESTAMP]: ts,
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_NONCE]: 'nonce-1',
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_ALT_SIGNATURE]: signOfficialLarkSha256(ts, 'nonce-1', secret, approvalPending),
+      },
+      body: approvalPending,
+    });
+    expect(firstRes.status).toBe(202);
+    expect(dispatchedText(0)).toContain('event: approval_instance');
+    expect(dispatchedText(0)).toContain('record_id=inst_shared_1');
+
+    // Same v1 `uuid` with a DIFFERENT `X-Lark-Request-Nonce` MUST deduplicate.
+    const dupRes = await app.request(webhookPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_TIMESTAMP]: ts,
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_NONCE]: 'nonce-2',
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_ALT_SIGNATURE]: signOfficialLarkSha256(ts, 'nonce-2', secret, approvalPending),
+      },
+      body: approvalPending,
+    });
+    expect(dupRes.status).toBe(200);
+    expect(await dupRes.json()).toEqual({ ok: true, duplicate: true });
+
+    // Same `instance_code` with a NEW `uuid` (status transition) MUST dispatch cleanly.
+    const approvalApproved = encryptFeishuBody({
+      uuid: 'approval-uuid-2',
+      type: 'event_callback',
+      event: {
+        type: AUTOMATION_WEBHOOK_FEISHU_EVENT_NAMES.APPROVAL_INSTANCE,
+        instance_code: 'inst_shared_1',
+        approval_code: 'app_deploy',
+        status: 'APPROVED',
+        user_id: 'u_boss',
+      },
+    }, secret);
+    const secondRes = await app.request(webhookPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_TIMESTAMP]: ts,
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_NONCE]: 'nonce-3',
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_ALT_SIGNATURE]: signOfficialLarkSha256(ts, 'nonce-3', secret, approvalApproved),
+      },
+      body: approvalApproved,
+    });
+    expect(secondRes.status).toBe(202);
+    expect(mockDispatchClusterWithAck).toHaveBeenCalledTimes(2);
+    expect(dispatchedText(1)).toContain('APPROVED');
   });
 });

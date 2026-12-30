@@ -113,6 +113,7 @@ export const AUTOMATION_WEBHOOK_SENTRY_RESOURCES = {
 
 export const AUTOMATION_WEBHOOK_FEISHU_EVENT_NAMES = {
   URL_VERIFICATION: 'url_verification',
+  EVENT_CALLBACK: 'event_callback',
   BITABLE_RECORD_CHANGED: 'drive.file.bitable_record_changed_v1',
   APPROVAL_INSTANCE: 'approval_instance',
 } as const;
@@ -150,6 +151,7 @@ export interface AutomationWebhookProviderCatalogEntry {
   deliveryHeader?: string;
   supportsChallenge?: boolean;
   supportsReplayProtection?: boolean;
+  supportsCustomSecret?: boolean;
 }
 
 export interface AutomationWebhookExtractContext {
@@ -190,8 +192,12 @@ export function normalizeBranchRef(branch: string | undefined): string | undefin
   return trimmed.startsWith('refs/heads/') ? trimmed.slice('refs/heads/'.length) : trimmed;
 }
 
-export function extractLabels(raw: unknown): string[] | undefined {
+export function extractLabels(
+  raw: unknown,
+  options?: { includeTitle?: boolean },
+): string[] | undefined {
   if (!Array.isArray(raw)) return undefined;
+  const includeTitle = options?.includeTitle ?? false;
   const out: string[] = [];
   for (const item of raw) {
     if (typeof item === 'string') {
@@ -199,7 +205,8 @@ export function extractLabels(raw: unknown): string[] | undefined {
       if (s) out.push(s);
     } else {
       const obj = asRecord(item);
-      const name = asTrimmedString(obj?.name ?? obj?.title, AUTOMATION_WEBHOOK_MAX_FILTER_ITEM_CHARS);
+      const rawLabel = includeTitle ? (obj?.name ?? obj?.title) : obj?.name;
+      const name = asTrimmedString(rawLabel, AUTOMATION_WEBHOOK_MAX_FILTER_ITEM_CHARS);
       if (name) out.push(name);
     }
     if (out.length >= 50) break;
@@ -364,7 +371,7 @@ function extractGitHubEvent(
       branch: normalizeBranchRef(asTrimmedString(payload.ref, 200)),
       commitSha: asTrimmedString(payload.after ?? headCommit?.id, 64),
       runUrl: asTrimmedString(payload.compare ?? headCommit?.url, 500),
-      title: firstLine(headCommit?.message, 300),
+      title: asTrimmedString(headCommit?.message, 300)?.split('\n')[0],
       author: asTrimmedString(asRecord(payload.pusher)?.name, 100) ?? senderLogin,
       excerpt: formatCommitList(payload.commits)
         ?? asTrimmedString(headCommit?.message, AUTOMATION_WEBHOOK_MAX_PAYLOAD_EXCERPT_CHARS),
@@ -415,7 +422,7 @@ function extractGitLabEvent(
     200,
   );
   const author = asTrimmedString(user?.username ?? user?.name ?? payload.user_username ?? payload.user_name, 100);
-  const labels = extractLabels(payload.labels ?? obj?.labels);
+  const labels = extractLabels(payload.labels ?? obj?.labels, { includeTitle: true });
 
   if (event === AUTOMATION_WEBHOOK_GITLAB_EVENT_NAMES.PIPELINE || payload.object_kind === 'pipeline') {
     const commit = asRecord(payload.commit);
@@ -670,6 +677,41 @@ function extractJiraEvent(
   };
 }
 
+function normalizeSentryProjectValue(raw: unknown): string | undefined {
+  if (typeof raw === 'string') return asTrimmedString(raw, 200);
+  if (typeof raw === 'number' && Number.isFinite(raw)) return String(raw);
+  const obj = asRecord(raw);
+  if (!obj) return undefined;
+  const slugOrName = asTrimmedString(obj.slug ?? obj.name, 200);
+  if (slugOrName) return slugOrName;
+  const id = asFiniteNumber(obj.id);
+  return id !== undefined ? String(id) : asTrimmedString(obj.id, 120);
+}
+
+function extractSentryProjects(candidates: unknown[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (value: string | undefined) => {
+    if (!value) return;
+    const key = value.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(value);
+  };
+  for (const candidate of candidates) {
+    if (Array.isArray(candidate)) {
+      for (const item of candidate) {
+        add(normalizeSentryProjectValue(item));
+        if (out.length >= 20) break;
+      }
+    } else {
+      add(normalizeSentryProjectValue(candidate));
+    }
+    if (out.length > 0) break;
+  }
+  return out;
+}
+
 function extractSentryEvent(
   eventName: string | undefined,
   payload: Record<string, unknown>,
@@ -680,34 +722,80 @@ function extractSentryEvent(
   const data = asRecord(payload.data);
   const issue = asRecord(data?.issue);
   const evt = asRecord(data?.event);
+  const errorObj = asRecord(data?.error);
   const metricAlert = asRecord(data?.metric_alert);
-  const projectObj = asRecord(issue?.project ?? evt?.project ?? payload.project);
-  const project = typeof payload.project === 'string'
-    ? asTrimmedString(payload.project, 200)
-    : asTrimmedString(projectObj?.slug ?? projectObj?.name, 200);
-  const level = asTrimmedString(evt?.level ?? issue?.level ?? data?.level, 64);
-  const culprit = asTrimmedString(issue?.culprit ?? evt?.culprit ?? data?.culprit, 240);
-  const shortId = asTrimmedString(issue?.shortId, 64);
-  const title = asTrimmedString(
-    issue?.title ?? evt?.title ?? metricAlert?.title ?? data?.description_title ?? evt?.message,
-    300,
-  );
+
+  // Select the primary object matching `Sentry-Hook-Resource` before cross-resource fallbacks.
+  let orderedResources: Array<Record<string, unknown> | undefined>;
+  switch (event) {
+    case AUTOMATION_WEBHOOK_SENTRY_RESOURCES.ERROR:
+      orderedResources = [errorObj, evt, issue, metricAlert];
+      break;
+    case AUTOMATION_WEBHOOK_SENTRY_RESOURCES.EVENT_ALERT:
+      orderedResources = [evt, issue, errorObj, metricAlert];
+      break;
+    case AUTOMATION_WEBHOOK_SENTRY_RESOURCES.METRIC_ALERT:
+      orderedResources = [metricAlert, issue, evt, errorObj];
+      break;
+    case AUTOMATION_WEBHOOK_SENTRY_RESOURCES.ISSUE:
+    default:
+      orderedResources = [issue, errorObj, evt, metricAlert];
+      break;
+  }
+  const primary = orderedResources.find((r) => r !== undefined);
+
+  const projects = extractSentryProjects([
+    primary?.projects,
+    primary?.project,
+    data?.projects,
+    data?.project,
+    errorObj?.project,
+    evt?.project,
+    issue?.project,
+    metricAlert?.projects,
+    metricAlert?.project,
+    payload.projects,
+    payload.project,
+  ]);
+  const project = projects.length > 0 ? projects[0] : undefined;
+  const projectsLabel = projects.length > 1 ? truncateText(projects.join(', '), 200) : project;
+
+  const pickString = (key: string, maxLen: number): string | undefined => {
+    for (const res of orderedResources) {
+      const val = asTrimmedString(res?.[key], maxLen);
+      if (val) return val;
+    }
+    return undefined;
+  };
+
+  const level = pickString('level', 64) ?? asTrimmedString(data?.level, 64);
+  const culprit = pickString('culprit', 240) ?? asTrimmedString(data?.culprit, 240);
+  const shortId = asTrimmedString(issue?.shortId ?? primary?.shortId, 64);
+  const triggeredRule = asTrimmedString(data?.triggered_rule, 200);
+  const title = pickString('title', 300)
+    ?? asTrimmedString(data?.description_title, 300)
+    ?? pickString('message', 300);
   const actorObj = asRecord(payload.actor);
   const assignedObj = asRecord(issue?.assignedTo);
-  const runUrl = asTrimmedString(
-    issue?.permalink ?? evt?.web_url ?? metricAlert?.web_url ?? data?.web_url ?? payload.url,
-    500,
+  const runUrl = pickString('web_url', 500)
+    ?? pickString('permalink', 500)
+    ?? asTrimmedString(data?.web_url ?? payload.url, 500);
+  const status = asTrimmedString(
+    issue?.status ?? data?.status ?? metricAlert?.status ?? primary?.status,
+    64,
   );
 
-  const excerptText = asTrimmedString(
-    data?.description_text ?? asRecord(issue?.metadata)?.value ?? evt?.message,
-    AUTOMATION_WEBHOOK_MAX_PAYLOAD_EXCERPT_CHARS,
-  ) ?? safeRedactedJsonExcerpt(data ?? payload, ctx);
+  const primaryMetaValue = asTrimmedString(asRecord(primary?.metadata)?.value, AUTOMATION_WEBHOOK_MAX_PAYLOAD_EXCERPT_CHARS);
+  const excerptText = asTrimmedString(data?.description_text, AUTOMATION_WEBHOOK_MAX_PAYLOAD_EXCERPT_CHARS)
+    ?? primaryMetaValue
+    ?? pickString('message', AUTOMATION_WEBHOOK_MAX_PAYLOAD_EXCERPT_CHARS)
+    ?? asTrimmedString(asRecord(issue?.metadata)?.value, AUTOMATION_WEBHOOK_MAX_PAYLOAD_EXCERPT_CHARS)
+    ?? safeRedactedJsonExcerpt(data ?? payload, ctx);
 
   return {
     event,
     action,
-    conclusion: asTrimmedString(issue?.status ?? data?.status ?? level, 64),
+    conclusion: status ?? level,
     repository: project,
     workflowName: level,
     runUrl,
@@ -715,10 +803,11 @@ function extractSentryEvent(
     author: asTrimmedString(actorObj?.name ?? assignedObj?.name ?? actorObj?.type, 100),
     labels: extractLabels(payload.labels),
     summary: joinParts([
-      project ? `project=${project}` : undefined,
+      projectsLabel ? (projects.length > 1 ? `projects=${projectsLabel}` : `project=${projectsLabel}`) : undefined,
       shortId ? `shortId=${shortId}` : undefined,
       level ? `level=${level}` : undefined,
       culprit ? `culprit=${culprit}` : undefined,
+      triggeredRule ? `rule=${triggeredRule}` : undefined,
       action ? `action=${action}` : undefined,
     ]),
     excerpt: excerptText,
@@ -735,9 +824,15 @@ function extractFeishuBitableEvent(
   const actionList = Array.isArray(evt?.action_list) ? evt.action_list : [];
   const firstAction = asRecord(actionList[0]);
   const operatorObj = asRecord(evt?.operator_id ?? payload.operator_id);
+  const topLevelType = asTrimmedString(payload.type, 100);
 
+  // v2 uses `header.event_type`; v1 wraps inner `event.type` inside `type: "event_callback"`.
   const event = asTrimmedString(
-    header?.event_type ?? eventName ?? payload.event_type ?? payload.type ?? evt?.type,
+    header?.event_type
+    ?? eventName
+    ?? payload.event_type
+    ?? evt?.type
+    ?? (topLevelType !== AUTOMATION_WEBHOOK_FEISHU_EVENT_NAMES.EVENT_CALLBACK ? topLevelType : undefined),
     100,
   ) ?? AUTOMATION_WEBHOOK_FEISHU_EVENT_NAMES.BITABLE_RECORD_CHANGED;
 
@@ -864,6 +959,7 @@ export const AUTOMATION_WEBHOOK_PROVIDER_SPECS: Readonly<Record<AutomationWebhoo
     deliveryHeader: AUTOMATION_WEBHOOK_HEADERS.SENTRY_REQUEST_ID,
     supportsChallenge: false,
     supportsReplayProtection: false,
+    supportsCustomSecret: true,
     extractEvent: extractSentryEvent,
   },
   [AUTOMATION_WEBHOOK_PROVIDERS.FEISHU_BITABLE]: {
