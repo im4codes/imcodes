@@ -1,4 +1,6 @@
 import { CloudDocsGlyphIcon } from './CloudDocsGlyphIcon.js';
+import { CloudDocsKnowledgeSearch } from './CloudDocsKnowledgeSearch.js';
+import { runCloudDocFolderWikiWithNotice, runCloudDocReindexWithNotice } from '../cloud-docs-search-api.js';
 export { CloudDocsGlyphIcon };
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { lazy, Suspense } from 'preact/compat';
@@ -1297,6 +1299,7 @@ export function CloudDocsPanel({
     setPendingDocRequest((prev) => (prev ? prev : { key: `init:${initialDocId}`, docId: initialDocId }));
   }, [initialDocId]);
 
+  const [knowledgeTick, setKnowledgeTick] = useState(0);
   const handleOpenDocFromMiniChat = useCallback((docId: string) => {
     const trimmed = docId.trim();
     if (!trimmed) return;
@@ -2851,6 +2854,10 @@ export function CloudDocsPanel({
           <SparklesIcon />
           <span>{t('cloud_docs.ai_summary.generate_doc', 'Generate / Update AI Summary')}</span>
         </button>
+        <button type="button" role="menuitem" class="cloud-docs-popover-item" data-testid="cloud-docs-ctx-reindex-doc" disabled={busy} onClick={() => runAction(() => { void runCloudDocReindexWithNotice(doc.id, t, setSummaryNotice, () => setKnowledgeTick((n) => n + 1)); })}>
+          <RefreshIcon />
+          <span>{t('cloud_docs.knowledge_search.reindex_doc', 'Rebuild Vector Index')}</span>
+        </button>
         <button
           type="button"
           role="menuitem"
@@ -2934,6 +2941,10 @@ export function CloudDocsPanel({
         >
           <SparklesIcon />
           <span>{t('cloud_docs.ai_summary.generate_folder', 'Generate / Update Folder Summaries')}</span>
+        </button>
+        <button type="button" role="menuitem" class="cloud-docs-popover-item" data-testid="cloud-docs-ctx-generate-wiki" disabled={busy} onClick={() => runAction(() => { void runCloudDocFolderWikiWithNotice(folder.id, t, setSummaryNotice, async (id) => { setKnowledgeTick((n) => n + 1); await refreshData(); handleOpenDocFromMiniChat(id); }); })}>
+          <OpenDocIcon />
+          <span>{t('cloud_docs.knowledge_search.generate_wiki', 'Generate Folder Wiki')}</span>
         </button>
         <div class="cloud-docs-context-divider" role="separator" />
         <button
@@ -4349,6 +4360,19 @@ export function CloudDocsPanel({
             </button>
           </div>
         </div>
+      )}
+
+      {!isAccountScopeTransitionPending && (activeTab === 'my_docs' || activeTab === 'shared') && (
+        <CloudDocsKnowledgeSearch
+          folderId={activeTab === 'shared' ? sharedCurrentFolderId : currentFolderId}
+          canWrite={activeTab === 'my_docs' || canEditActiveSharedFolder}
+          canReindexFolder={activeTab === 'my_docs'}
+          disabled={loading || busy || isAccountScopeTransitionPending}
+          refreshToken={knowledgeTick + docs.length + folders.length}
+          onOpenDoc={handleOpenDocFromMiniChat}
+          onRefreshDocs={refreshData}
+          onNotice={setSummaryNotice}
+        />
       )}
 
       <div

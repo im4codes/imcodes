@@ -46,6 +46,7 @@
 @import "./styles/21-chat-ref-capsules.css";
 @import "./styles/22-local-automation.css";
 @import "./styles/23-screen-capture.css";
+@import "./styles/25-cloud-doc-search.css";
 /* Feature modules must be imported above this line, before the Global Apple Liquid Glass Shell section in 15-node-terminal-mobile-part2.css. */
 @import "./styles/15-node-terminal-mobile-part1.css";
 @import "./styles/15-node-terminal-mobile-part2.css";

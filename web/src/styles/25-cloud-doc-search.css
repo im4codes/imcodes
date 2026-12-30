@@ -1,0 +1,281 @@
+/* Cloud Docs knowledge hybrid search, index status bar, and Wiki index trigger (dark theme) */
+
+.cdoc-ksearch {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 14px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.cdoc-ksearch-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cdoc-ksearch-mode-switch {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  flex-shrink: 0;
+}
+
+.cdoc-ksearch-pill-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.7);
+  font-size: 12px;
+  line-height: 1.2;
+  padding: 4px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.cdoc-ksearch-pill-btn.is-active {
+  background: rgba(99, 102, 241, 0.28);
+  color: #eef2ff;
+  font-weight: 600;
+}
+
+.cdoc-ksearch-status {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.65);
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.cdoc-ksearch-status-summary {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.cdoc-ksearch-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.cdoc-ksearch-action-btn {
+  font-size: 12px;
+  padding: 4px 9px;
+  white-space: nowrap;
+}
+
+.cdoc-ksearch-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cdoc-ksearch-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.cdoc-ksearch-input {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.cdoc-ksearch-select {
+  flex: 0 0 auto;
+}
+
+.cdoc-ksearch-scope {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.72);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.cdoc-ksearch-submit {
+  flex: 0 0 auto;
+}
+
+.cdoc-ksearch-badge {
+  display: inline-flex;
+  align-items: center;
+  font-size: 11px;
+  line-height: 1.2;
+  padding: 2px 6px;
+  border-radius: 999px;
+  white-space: nowrap;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.cdoc-ksearch-badge.is-hybrid {
+  background: rgba(99, 102, 241, 0.2);
+  color: #c7d2fe;
+}
+
+.cdoc-ksearch-badge.is-vector {
+  background: rgba(16, 185, 129, 0.18);
+  color: #a7f3d0;
+}
+
+.cdoc-ksearch-badge.is-lexical,
+.cdoc-ksearch-badge.is-pending {
+  background: rgba(245, 158, 11, 0.18);
+  color: #fde68a;
+}
+
+.cdoc-ksearch-badge.is-failed {
+  background: rgba(239, 68, 68, 0.2);
+  color: #fecaca;
+}
+
+.cdoc-ksearch-notice {
+  font-size: 12px;
+  padding: 6px 10px;
+  border-radius: 8px;
+}
+
+.cdoc-ksearch-notice.is-fallback {
+  background: rgba(245, 158, 11, 0.14);
+  color: #fde68a;
+  border: 1px solid rgba(245, 158, 11, 0.25);
+}
+
+.cdoc-ksearch-notice.is-error {
+  background: rgba(239, 68, 68, 0.16);
+  color: #fecaca;
+  border: 1px solid rgba(239, 68, 68, 0.28);
+}
+
+.cdoc-ksearch-empty {
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.58);
+  padding: 10px 4px;
+}
+
+.cdoc-ksearch-results {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.cdoc-ksearch-card {
+  width: 100%;
+  text-align: left;
+  appearance: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.035);
+  color: inherit;
+  cursor: pointer;
+}
+
+.cdoc-ksearch-card:hover {
+  background: rgba(255, 255, 255, 0.07);
+  border-color: rgba(129, 140, 248, 0.45);
+}
+
+.cdoc-ksearch-card-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cdoc-ksearch-ext {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.1);
+  color: rgba(255, 255, 255, 0.85);
+  flex-shrink: 0;
+}
+
+.cdoc-ksearch-title {
+  font-size: 13px;
+  font-weight: 600;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cdoc-ksearch-score {
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.62);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.cdoc-ksearch-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.56);
+}
+
+.cdoc-ksearch-location {
+  color: #a5b4fc;
+}
+
+.cdoc-ksearch-excerpt {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: rgba(255, 255, 255, 0.78);
+  word-break: break-word;
+}
+
+.cdoc-search-mark {
+  background: rgba(250, 204, 21, 0.28);
+  color: #fef08a;
+  padding: 0 2px;
+  border-radius: 3px;
+}
+
+@media (max-width: 480px) {
+  .cdoc-ksearch {
+    padding: 8px 10px;
+  }
+
+  .cdoc-ksearch-actions {
+    margin-left: 0;
+    width: 100%;
+  }
+
+  .cdoc-ksearch-action-btn {
+    flex: 1 1 auto;
+    justify-content: center;
+  }
+
+  .cdoc-ksearch-input {
+    flex: 1 1 100%;
+  }
+}
