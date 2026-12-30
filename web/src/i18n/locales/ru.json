@@ -8238,7 +8238,20 @@
     "field_email_allowed_senders": "Разрешённые отправители (необязательно)",
     "field_email_poll_interval": "Интервал IMAP (сек)",
     "field_tls_verify": "Проверять сертификат TLS",
-    "edit": "Изменить"
+    "edit": "Изменить",
+    "field_host_server": "Хост-сервер",
+    "field_host_server_placeholder": "Выберите хост-сервер...",
+    "host_server_long_conn_hint": "Обязательно при включении: этот daemon держит соединение.",
+    "host_server_optional_hint": "Необязательный сервер по умолчанию для webhook/исходящих.",
+    "error_host_server_required": "Для включённого бота с длинным соединением нужен хост-сервер.",
+    "error_binding_no_host": "Сначала укажите хост-сервер для этого бота.",
+    "error_binding_wrong_host": "Привязка должна указывать на сессию на хост-сервере бота.",
+    "binding_host_mismatch_warn": "Другой хост (игнорируется)",
+    "binding_legacy_project_note": "Устаревшая привязка проекта",
+    "option_keep_current": "Оставить текущее значение",
+    "option_select_placeholder": "Выберите вариант...",
+    "boolean_true": "Да / Включено",
+    "boolean_false": "Нет / Выключено"
   },
   "automation_webhooks": {
     "providers": {

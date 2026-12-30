@@ -1,5 +1,5 @@
 import { createPortal } from 'preact/compat';
-import { useEffect, useMemo, useState } from 'preact/hooks';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import {
   CHANNEL_FIELD_TYPES,
@@ -15,6 +15,7 @@ import {
   testChannelBot,
   updateChannelBot,
   type ChannelBotTestResult,
+  type ChannelServerSummary,
 } from '../api/channels.js';
 import type { WorkPlanSessionOption } from '../api/work-plans.js';
 import {
@@ -23,6 +24,7 @@ import {
   hasOpenAgentSessionPicker,
 } from './AgentSessionPicker.js';
 import {
+  applyTransportFieldDefaults,
   buildBotConfigPayload,
   buildInitialFieldDraft,
   copyTextToClipboard,
@@ -45,6 +47,7 @@ export interface ChannelBotEditorModalProps {
   mode: 'create' | 'edit';
   manifest: ChannelPluginManifest | null;
   bot?: ChannelBotDto | null;
+  servers: ChannelServerSummary[];
   serverUrl?: string | null;
   serverNamesById?: Record<string, string> | null;
   availableSessions: WorkPlanSessionOption[];
@@ -57,6 +60,7 @@ export function ChannelBotEditorModal({
   mode,
   manifest,
   bot = null,
+  servers,
   serverUrl = null,
   serverNamesById = null,
   availableSessions,
@@ -77,7 +81,10 @@ export function ChannelBotEditorModal({
   const [enabled, setEnabled] = useState(true);
   const [fieldValues, setFieldValues] = useState<Record<string, string>>({});
   const [dirtyKeys, setDirtyKeys] = useState<Set<string>>(() => new Set());
+  const [hostServerId, setHostServerId] = useState('');
+  const [hostServerDirty, setHostServerDirty] = useState(false);
   const [selectedSession, setSelectedSession] = useState<WorkPlanSessionOption | null>(null);
+  const [sessionDirty, setSessionDirty] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
 
   const [askQuestion, setAskQuestion] = useState(false);
@@ -92,32 +99,42 @@ export function ChannelBotEditorModal({
   const [testResult, setTestResult] = useState<ChannelBotTestResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copiedWebhook, setCopiedWebhook] = useState(false);
+  const lastInitKeyRef = useRef<string | null>(null);
 
-  useEffect(() => {
-    if (!open || !manifest) return;
-    setLabel(mode === 'edit' ? (bot?.label ?? '') : '');
-    setTransport(initialTransport);
-    setEnabled(mode === 'edit' ? (bot?.enabled ?? true) : true);
-    setFieldValues(buildInitialFieldDraft(manifest, mode));
-    setDirtyKeys(new Set());
-    setSelectedSession(
-      mode === 'edit' && bot
-        ? resolveSelectedSessionOption(bot.defaultServerId, bot.defaultSessionName, availableSessions, serverNamesById)
-        : null,
-    );
-    setPickerOpen(false);
-    setAskQuestion(mode === 'edit' ? Boolean(bot?.notifyConfig?.askQuestion) : Boolean(manifest.supportsApprovalCards));
-    setWorkReports(mode === 'edit' ? Boolean(bot?.notifyConfig?.workReports) : false);
-    setCronAlerts(mode === 'edit' ? Boolean(bot?.notifyConfig?.cronAlerts) : false);
-    setTargetChannelId(mode === 'edit' ? (bot?.notifyConfig?.targetChannelId ?? '') : '');
-    setAllowedChannelsText(mode === 'edit' ? formatListInput(bot?.allowedChannels) : '');
-    setAllowedUsersText(mode === 'edit' ? formatListInput(bot?.allowedUsers) : '');
-    setSaving(false);
-    setTesting(false);
-    setTestResult(null);
-    setError(null);
-    setCopiedWebhook(false);
-  }, [open, mode, manifest, bot, initialTransport]);
+  const initKey = open && manifest
+    ? `${mode}\0${manifest.id}\0${bot?.botId ?? ''}\0${bot?.updatedAt ?? ''}\0${initialTransport}`
+    : null;
+
+  if (initKey !== lastInitKeyRef.current) {
+    lastInitKeyRef.current = initKey;
+    if (initKey && manifest) {
+      setLabel(mode === 'edit' ? (bot?.label ?? '') : '');
+      setTransport(initialTransport);
+      setEnabled(mode === 'edit' ? (bot?.enabled ?? true) : true);
+      setFieldValues(buildInitialFieldDraft(manifest, mode, initialTransport));
+      setDirtyKeys(new Set());
+      setHostServerId(mode === 'edit' ? (bot?.defaultServerId ?? '') : '');
+      setHostServerDirty(false);
+      setSelectedSession(
+        mode === 'edit' && bot
+          ? resolveSelectedSessionOption(bot.defaultServerId, bot.defaultSessionName, availableSessions, serverNamesById)
+          : null,
+      );
+      setSessionDirty(false);
+      setPickerOpen(false);
+      setAskQuestion(mode === 'edit' ? Boolean(bot?.notifyConfig?.askQuestion) : Boolean(manifest.supportsApprovalCards));
+      setWorkReports(mode === 'edit' ? Boolean(bot?.notifyConfig?.workReports) : false);
+      setCronAlerts(mode === 'edit' ? Boolean(bot?.notifyConfig?.cronAlerts) : false);
+      setTargetChannelId(mode === 'edit' ? (bot?.notifyConfig?.targetChannelId ?? '') : '');
+      setAllowedChannelsText(mode === 'edit' ? formatListInput(bot?.allowedChannels) : '');
+      setAllowedUsersText(mode === 'edit' ? formatListInput(bot?.allowedUsers) : '');
+      setSaving(false);
+      setTesting(false);
+      setTestResult(null);
+      setError(null);
+      setCopiedWebhook(false);
+    }
+  }
 
   useEffect(() => {
     if (!open) return;
@@ -174,9 +191,23 @@ export function ChannelBotEditorModal({
     }
   };
 
+  const isLongConn = transport === CHANNEL_TRANSPORTS.LONG_CONN;
+  const effectiveHostServerId = hostServerId.trim() || selectedSession?.serverId || '';
+  const pickerSessions = isLongConn && hostServerId.trim()
+    ? availableSessions.filter((s) => s.serverId === hostServerId.trim())
+    : availableSessions;
+  const hostServerOptions = servers.some((s) => s.id === hostServerId) || !hostServerId
+    ? servers
+    : [{ id: hostServerId, name: serverNamesById?.[hostServerId] || hostServerId, online: false }, ...servers];
+
   const handleSubmit = async (e: Event) => {
     e.preventDefault();
     if (saving) return;
+
+    if (isLongConn && enabled && !effectiveHostServerId) {
+      setError(t('channels.error_host_server_required'));
+      return;
+    }
 
     const missing = findMissingRequiredFields(
       manifest,
@@ -213,7 +244,7 @@ export function ChannelBotEditorModal({
             transport,
             enabled,
             config: configPayload,
-            defaultServerId: selectedSession?.serverId ?? null,
+            defaultServerId: effectiveHostServerId || null,
             defaultSessionName: selectedSession?.sessionName ?? null,
             allowedChannels,
             allowedUsers,
@@ -224,8 +255,8 @@ export function ChannelBotEditorModal({
             transport,
             enabled,
             ...(Object.keys(configPayload).length > 0 ? { config: configPayload } : {}),
-            defaultServerId: selectedSession?.serverId ?? null,
-            defaultSessionName: selectedSession?.sessionName ?? null,
+            ...(hostServerDirty ? { defaultServerId: effectiveHostServerId || null } : {}),
+            ...(sessionDirty ? { defaultSessionName: selectedSession?.sessionName ?? null } : {}),
             allowedChannels,
             allowedUsers,
             notifyConfig,
@@ -250,6 +281,38 @@ export function ChannelBotEditorModal({
     const inputId = `cp-field-${manifest.id}-${field.key}`;
 
     if (field.type === CHANNEL_FIELD_TYPES.BOOLEAN) {
+      if (mode === 'edit') {
+        return (
+          <div key={field.key} class="cp-field">
+            <label class="cp-label" for={inputId}>
+              <span>
+                {fieldLabel}
+                {isRequired && <span class="cp-required"> *</span>}
+              </span>
+              {alreadyConfigured && (
+                <span class="cp-pill is-configured" data-testid={`cp-configured-${field.key}`}>
+                  {t('channels.field_configured_badge')}
+                </span>
+              )}
+            </label>
+            <select
+              id={inputId}
+              class="cp-input"
+              data-testid={`cp-field-${field.key}`}
+              value={value}
+              onInput={(e) => handleFieldChange(field.key, (e.currentTarget as HTMLSelectElement).value)}
+              onChange={(e) => handleFieldChange(field.key, (e.currentTarget as HTMLSelectElement).value)}
+            >
+              <option value="">
+                {alreadyConfigured ? t('channels.option_keep_current') : t('channels.option_default')}
+              </option>
+              <option value="true">{t('channels.boolean_true')}</option>
+              <option value="false">{t('channels.boolean_false')}</option>
+            </select>
+            {fieldHelp && <p class="cp-field-help">{fieldHelp}</p>}
+          </div>
+        );
+      }
       const checked = value === 'true';
       return (
         <div key={field.key} class="cp-field cp-field-toggle">
@@ -272,20 +335,32 @@ export function ChannelBotEditorModal({
     }
 
     if (field.type === CHANNEL_FIELD_TYPES.SELECT) {
+      const showEmptyOption = mode === 'edit' || !isRequired || value === '';
+      const emptyLabel = mode === 'edit' && alreadyConfigured
+        ? t('channels.option_keep_current')
+        : (isRequired && mode === 'create' ? t('channels.option_select_placeholder') : t('channels.option_default'));
       return (
         <div key={field.key} class="cp-field">
           <label class="cp-label" for={inputId}>
-            {fieldLabel}
-            {isRequired && <span class="cp-required"> *</span>}
+            <span>
+              {fieldLabel}
+              {isRequired && <span class="cp-required"> *</span>}
+            </span>
+            {alreadyConfigured && (
+              <span class="cp-pill is-configured" data-testid={`cp-configured-${field.key}`}>
+                {t('channels.field_configured_badge')}
+              </span>
+            )}
           </label>
           <select
             id={inputId}
             class="cp-input"
             data-testid={`cp-field-${field.key}`}
             value={value}
+            onInput={(e) => handleFieldChange(field.key, (e.currentTarget as HTMLSelectElement).value)}
             onChange={(e) => handleFieldChange(field.key, (e.currentTarget as HTMLSelectElement).value)}
           >
-            {!isRequired && <option value="">{t('channels.option_default')}</option>}
+            {showEmptyOption && <option value="">{emptyLabel}</option>}
             {(field.options ?? []).map((opt) => (
               <option key={opt.value} value={opt.value}>
                 {resolveLocalizedFieldText(t, opt.labelKey, opt.labelFallback)}
@@ -415,6 +490,7 @@ export function ChannelBotEditorModal({
                     class={`cp-transport-option${active ? ' is-active' : ''}`}
                     onClick={() => {
                       setTransport(tr);
+                      setFieldValues((prev) => applyTransportFieldDefaults(manifest, tr, prev, mode));
                       if (error) setError(null);
                     }}
                   >
@@ -466,6 +542,48 @@ export function ChannelBotEditorModal({
 
           <div class="cp-section">
             <h3 class="cp-section-title">{t('channels.section_default_session')}</h3>
+            <div class="cp-field">
+              <label class="cp-label" for="cp-host-server">
+                <span>
+                  {t('channels.field_host_server')}
+                  {isLongConn && enabled && <span class="cp-required"> *</span>}
+                </span>
+              </label>
+              <select
+                id="cp-host-server"
+                class="cp-input"
+                data-testid="cp-host-server-select"
+                value={hostServerId}
+                onInput={(e) => {
+                  const nextServerId = (e.currentTarget as HTMLSelectElement).value;
+                  setHostServerId(nextServerId);
+                  setHostServerDirty(true);
+                  if (selectedSession && selectedSession.serverId !== nextServerId) {
+                    setSelectedSession(null);
+                    setSessionDirty(true);
+                  }
+                  if (error) setError(null);
+                }}
+                onChange={(e) => {
+                  const nextServerId = (e.currentTarget as HTMLSelectElement).value;
+                  setHostServerId(nextServerId);
+                  setHostServerDirty(true);
+                  if (selectedSession && selectedSession.serverId !== nextServerId) {
+                    setSelectedSession(null);
+                    setSessionDirty(true);
+                  }
+                  if (error) setError(null);
+                }}
+              >
+                <option value="">{t('channels.field_host_server_placeholder')}</option>
+                {hostServerOptions.map((srv) => (
+                  <option key={srv.id} value={srv.id}>{srv.name}</option>
+                ))}
+              </select>
+              <p class="cp-field-help">
+                {isLongConn ? t('channels.host_server_long_conn_hint') : t('channels.host_server_optional_hint')}
+              </p>
+            </div>
             <p class="cp-field-help">{t('channels.default_session_hint')}</p>
             <AgentSessionPickerTrigger
               selected={selectedSession}
@@ -474,7 +592,10 @@ export function ChannelBotEditorModal({
               testId="cp-default-session-trigger"
               clearTestId="cp-default-session-clear"
               onOpen={() => setPickerOpen(true)}
-              onClear={() => setSelectedSession(null)}
+              onClear={() => {
+                setSelectedSession(null);
+                setSessionDirty(true);
+              }}
             />
           </div>
 
@@ -608,11 +729,19 @@ export function ChannelBotEditorModal({
       <AgentSessionPickerModal
         open={pickerOpen}
         title={t('channels.pick_session_title')}
-        availableSessions={availableSessions}
+        availableSessions={pickerSessions}
         selectedTarget={selectedSession}
         allowClear
         testIdPrefix="cp-session-picker"
-        onSelect={(next) => setSelectedSession(next)}
+        onSelect={(next) => {
+          setSelectedSession(next);
+          setSessionDirty(true);
+          if (next && next.serverId !== hostServerId) {
+            setHostServerId(next.serverId);
+            setHostServerDirty(true);
+          }
+          if (error) setError(null);
+        }}
         onClose={() => setPickerOpen(false)}
       />
     </div>

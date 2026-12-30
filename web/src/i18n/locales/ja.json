@@ -8238,7 +8238,20 @@
     "field_email_allowed_senders": "許可する送信者（任意）",
     "field_email_poll_interval": "IMAP ポーリング間隔（秒）",
     "field_tls_verify": "TLS 証明書を検証",
-    "edit": "編集"
+    "edit": "編集",
+    "field_host_server": "ホストサーバー",
+    "field_host_server_placeholder": "ホストサーバーを選択...",
+    "host_server_long_conn_hint": "有効時は必須：この daemon が常時接続を実行します。",
+    "host_server_optional_hint": "Webhook / 送信専用の任意のデフォルトサーバー。",
+    "error_host_server_required": "有効な常時接続ボットにはホストサーバーが必要です。",
+    "error_binding_no_host": "バインドを追加する前にホストサーバーを設定してください。",
+    "error_binding_wrong_host": "常時接続ボットのバインドはホストサーバー上のセッションのみ指定できます。",
+    "binding_host_mismatch_warn": "ホスト不一致（無視されます）",
+    "binding_legacy_project_note": "旧プロジェクトバインド",
+    "option_keep_current": "現在の値を維持",
+    "option_select_placeholder": "選択してください...",
+    "boolean_true": "はい / 有効",
+    "boolean_false": "いいえ / 無効"
   },
   "automation_webhooks": {
     "providers": {

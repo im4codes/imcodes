@@ -52,7 +52,7 @@ export interface ChannelBotTestResult {
 export interface CreateChannelBotBindingInput {
   serverId: string;
   channelId: string;
-  bindingType: 'session' | 'project';
+  bindingType: 'session';
   target: string;
 }
 

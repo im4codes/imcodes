@@ -1,7 +1,7 @@
 import { createPortal } from 'preact/compat';
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
-import type { ChannelBindingDto, ChannelBotDto } from '@shared/channel-plugins.js';
+import { CHANNEL_TRANSPORTS, type ChannelBindingDto, type ChannelBotDto } from '@shared/channel-plugins.js';
 import {
   createChannelBotBinding,
   deleteChannelBotBinding,
@@ -40,10 +40,7 @@ export function ChannelBotBindingsModal({
   const [error, setError] = useState<string | null>(null);
 
   const [channelId, setChannelId] = useState('');
-  const [bindingType, setBindingType] = useState<'session' | 'project'>('session');
   const [selectedSession, setSelectedSession] = useState<WorkPlanSessionOption | null>(null);
-  const [projectServerId, setProjectServerId] = useState('');
-  const [projectTarget, setProjectTarget] = useState('');
   const [pickerOpen, setPickerOpen] = useState(false);
 
   const tRef = useRef(t);
@@ -64,18 +61,14 @@ export function ChannelBotBindingsModal({
 
   const botId = bot?.botId ?? null;
   const botDefaultServerId = bot?.defaultServerId ?? null;
-  const fallbackServerId = servers[0]?.id ?? '';
 
   useEffect(() => {
     if (!open || !botId) return;
     setChannelId('');
-    setBindingType('session');
     setSelectedSession(null);
-    setProjectServerId(botDefaultServerId || fallbackServerId);
-    setProjectTarget('');
     setPickerOpen(false);
     void loadBindings(botId);
-  }, [open, botId, botDefaultServerId, fallbackServerId, loadBindings]);
+  }, [open, botId, botDefaultServerId, loadBindings]);
 
   useEffect(() => {
     if (!open) return;
@@ -91,14 +84,29 @@ export function ChannelBotBindingsModal({
 
   if (!open || !bot) return null;
 
+  const isLongConn = bot.transport === CHANNEL_TRANSPORTS.LONG_CONN;
+  const hostServerId = bot.defaultServerId?.trim() || '';
+  const longConnMissingHost = isLongConn && !hostServerId;
+  const pickerSessions = isLongConn
+    ? availableSessions.filter((s) => s.serverId === hostServerId)
+    : availableSessions;
+
   const handleAdd = async (e: Event) => {
     e.preventDefault();
+    if (longConnMissingHost) {
+      setError(t('channels.error_binding_no_host'));
+      return;
+    }
     const cleanChannel = channelId.trim();
-    const targetServerId = bindingType === 'session' ? (selectedSession?.serverId ?? '') : projectServerId.trim();
-    const target = bindingType === 'session' ? (selectedSession?.sessionName ?? '') : projectTarget.trim();
+    const targetServerId = selectedSession?.serverId ?? '';
+    const target = selectedSession?.sessionName ?? '';
 
     if (!cleanChannel || !targetServerId || !target) {
       setError(t('channels.error_binding_incomplete'));
+      return;
+    }
+    if (isLongConn && targetServerId !== hostServerId) {
+      setError(t('channels.error_binding_wrong_host'));
       return;
     }
 
@@ -108,13 +116,12 @@ export function ChannelBotBindingsModal({
       const updated = await createChannelBotBinding(bot.botId, {
         serverId: targetServerId,
         channelId: cleanChannel,
-        bindingType,
+        bindingType: 'session',
         target,
       });
       setBindings(updated);
       setChannelId('');
-      if (bindingType === 'project') setProjectTarget('');
-      else setSelectedSession(null);
+      setSelectedSession(null);
     } catch (err) {
       setError(extractApiErrorMessage(err, t('channels.error_save_binding')));
     } finally {
@@ -172,103 +179,87 @@ export function ChannelBotBindingsModal({
             <p class="cp-empty-text" data-testid="cp-bindings-empty">{t('channels.bindings_empty')}</p>
           ) : (
             <div class="cp-bindings-list">
-              {bindings.map((b) => (
-                <div key={b.id} class="cp-binding-row" data-testid={`cp-binding-row-${b.id}`}>
-                  <div class="cp-binding-info">
-                    <code class="cp-inline-code">{b.channelId}</code>
-                    <span class="cp-arrow">→</span>
-                    <span class="cp-binding-target">
-                      {serverNameFor(b.serverId)} · {b.target}
-                    </span>
-                    <span class="cp-pill">{b.bindingType === 'project' ? t('channels.binding_type_project') : t('channels.binding_type_session')}</span>
+              {bindings.map((b) => {
+                const wrongHost = isLongConn && hostServerId && b.serverId !== hostServerId;
+                const isLegacyProject = b.bindingType === 'project';
+                return (
+                  <div key={b.id} class="cp-binding-row" data-testid={`cp-binding-row-${b.id}`}>
+                    <div class="cp-binding-info">
+                      <code class="cp-inline-code">{b.channelId}</code>
+                      <span class="cp-arrow">→</span>
+                      <span class="cp-binding-target">
+                        {serverNameFor(b.serverId)} · {b.target}
+                      </span>
+                      <span class="cp-pill">{isLegacyProject ? t('channels.binding_type_project') : t('channels.binding_type_session')}</span>
+                      {wrongHost && (
+                        <span class="cp-pill is-warn" data-testid={`cp-binding-mismatch-${b.id}`}>
+                          {t('channels.binding_host_mismatch_warn')}
+                        </span>
+                      )}
+                      {isLegacyProject && (
+                        <span class="cp-pill is-warn" data-testid={`cp-binding-legacy-project-${b.id}`}>
+                          {t('channels.binding_legacy_project_note')}
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      class="cp-btn-sm is-danger"
+                      data-testid={`cp-binding-delete-${b.id}`}
+                      onClick={() => { void handleDelete(b.id); }}
+                    >
+                      {t('common.delete')}
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    class="cp-btn-sm is-danger"
-                    data-testid={`cp-binding-delete-${b.id}`}
-                    onClick={() => { void handleDelete(b.id); }}
-                  >
-                    {t('common.delete')}
-                  </button>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
 
           <form class="cp-section cp-binding-form" onSubmit={handleAdd}>
             <h3 class="cp-section-title">{t('channels.bindings_add_title')}</h3>
-            <div class="cp-fields-grid">
-              <div class="cp-field">
-                <label class="cp-label" for="cp-binding-channel">{t('channels.field_binding_channel_id')}</label>
-                <input
-                  id="cp-binding-channel"
-                  type="text"
-                  class="cp-input"
-                  data-testid="cp-binding-channel-input"
-                  value={channelId}
-                  placeholder={t('channels.field_binding_channel_placeholder')}
-                  onInput={(e) => setChannelId((e.currentTarget as HTMLInputElement).value)}
-                />
-              </div>
-              <div class="cp-field">
-                <label class="cp-label" for="cp-binding-type">{t('channels.field_binding_type')}</label>
-                <select
-                  id="cp-binding-type"
-                  class="cp-input"
-                  value={bindingType}
-                  onChange={(e) => setBindingType((e.currentTarget as HTMLSelectElement).value as 'session' | 'project')}
-                >
-                  <option value="session">{t('channels.binding_type_session')}</option>
-                  <option value="project">{t('channels.binding_type_project')}</option>
-                </select>
-              </div>
-            </div>
-
-            {bindingType === 'session' ? (
-              <div class="cp-field cp-mt-8">
-                <label class="cp-label">{t('channels.field_binding_target')}</label>
-                <AgentSessionPickerTrigger
-                  selected={selectedSession}
-                  placeholder={t('channels.pick_session_placeholder')}
-                  allowClear
-                  testId="cp-binding-session-trigger"
-                  onOpen={() => setPickerOpen(true)}
-                  onClear={() => setSelectedSession(null)}
-                />
-              </div>
-            ) : (
-              <div class="cp-fields-grid cp-mt-8">
-                <div class="cp-field">
-                  <label class="cp-label" for="cp-binding-server">{t('channels.field_server')}</label>
-                  <select
-                    id="cp-binding-server"
-                    class="cp-input"
-                    value={projectServerId}
-                    onChange={(e) => setProjectServerId((e.currentTarget as HTMLSelectElement).value)}
-                  >
-                    {servers.map((s) => (
-                      <option key={s.id} value={s.id}>{s.name}</option>
-                    ))}
-                  </select>
-                </div>
-                <div class="cp-field">
-                  <label class="cp-label" for="cp-binding-project">{t('channels.field_binding_project')}</label>
-                  <input
-                    id="cp-binding-project"
-                    type="text"
-                    class="cp-input"
-                    value={projectTarget}
-                    onInput={(e) => setProjectTarget((e.currentTarget as HTMLInputElement).value)}
-                  />
-                </div>
+            {longConnMissingHost && (
+              <div class="cp-banner is-warn" data-testid="cp-binding-no-host-warn" role="status">
+                {t('channels.error_binding_no_host')}
               </div>
             )}
+            <div class="cp-field">
+              <label class="cp-label" for="cp-binding-channel">{t('channels.field_binding_channel_id')}</label>
+              <input
+                id="cp-binding-channel"
+                type="text"
+                class="cp-input"
+                data-testid="cp-binding-channel-input"
+                disabled={longConnMissingHost}
+                value={channelId}
+                placeholder={t('channels.field_binding_channel_placeholder')}
+                onInput={(e) => setChannelId((e.currentTarget as HTMLInputElement).value)}
+              />
+            </div>
+
+            <div class="cp-field cp-mt-8">
+              <label class="cp-label">{t('channels.field_binding_target')}</label>
+              <AgentSessionPickerTrigger
+                selected={selectedSession}
+                placeholder={t('channels.pick_session_placeholder')}
+                disabled={longConnMissingHost}
+                allowClear
+                testId="cp-binding-session-trigger"
+                onOpen={() => setPickerOpen(true)}
+                onClear={() => setSelectedSession(null)}
+              />
+            </div>
 
             {error && <div class="cp-banner is-err cp-mt-8" role="alert">{error}</div>}
 
             <div class="cp-modal-footer">
               <div class="cp-modal-footer-spacer" />
-              <button type="submit" class="settings-btn-primary" data-testid="cp-binding-add-btn" disabled={saving}>
+              <button
+                type="submit"
+                class="settings-btn-primary"
+                data-testid="cp-binding-add-btn"
+                disabled={saving || longConnMissingHost}
+              >
                 {saving ? t('channels.saving') : t('channels.bindings_add_btn')}
               </button>
             </div>
@@ -279,11 +270,14 @@ export function ChannelBotBindingsModal({
       <AgentSessionPickerModal
         open={pickerOpen}
         title={t('channels.pick_session_title')}
-        availableSessions={availableSessions}
+        availableSessions={pickerSessions}
         selectedTarget={selectedSession}
         allowClear
         testIdPrefix="cp-binding-session-picker"
-        onSelect={(next) => setSelectedSession(next)}
+        onSelect={(next) => {
+          setSelectedSession(next);
+          if (error) setError(null);
+        }}
         onClose={() => setPickerOpen(false)}
       />
     </div>

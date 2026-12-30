@@ -8238,7 +8238,20 @@
     "field_email_allowed_senders": "Remitentes permitidos (opcional)",
     "field_email_poll_interval": "Intervalo IMAP (seg)",
     "field_tls_verify": "Verificar certificado TLS",
-    "edit": "Editar"
+    "edit": "Editar",
+    "field_host_server": "Servidor anfitrión",
+    "field_host_server_placeholder": "Seleccionar servidor anfitrión...",
+    "host_server_long_conn_hint": "Obligatorio al habilitar: este daemon ejecuta la conexión persistente.",
+    "host_server_optional_hint": "Servidor predeterminado opcional para rutas webhook/salientes.",
+    "error_host_server_required": "Los bots de conexión persistente habilitados requieren un servidor anfitrión.",
+    "error_binding_no_host": "Configura un servidor anfitrión para este bot antes de añadir vínculos.",
+    "error_binding_wrong_host": "Los vínculos de conexión persistente deben apuntar al servidor anfitrión del bot.",
+    "binding_host_mismatch_warn": "Servidor distinto (ignorado)",
+    "binding_legacy_project_note": "Vínculo de proyecto heredado",
+    "option_keep_current": "Mantener valor actual",
+    "option_select_placeholder": "Seleccionar opción...",
+    "boolean_true": "Sí / Activado",
+    "boolean_false": "No / Desactivado"
   },
   "automation_webhooks": {
     "providers": {

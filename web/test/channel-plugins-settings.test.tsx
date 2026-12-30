@@ -25,7 +25,9 @@ import zhCNLocale from '../src/i18n/locales/zh-CN.json';
 import { ChannelPluginsSettings } from '../src/components/ChannelPluginsSettings.js';
 import { SettingsPage } from '../src/pages/SettingsPage.js';
 import {
+  applyTransportFieldDefaults,
   buildBotConfigPayload,
+  buildInitialFieldDraft,
   findMissingRequiredFields,
   isFieldVisibleForTransport,
 } from '../src/util/channel-plugins-ui.js';
@@ -177,6 +179,58 @@ const EXTERNAL_MANIFEST: ChannelPluginManifest = {
     },
   ],
 };
+
+const EXTERNAL_SELECT_BOOL_MANIFEST: ChannelPluginManifest = {
+  id: 'ext_single_select',
+  name: 'External Single Select',
+  category: CHANNEL_CATEGORIES.BRIDGE,
+  transports: [CHANNEL_TRANSPORTS.WEBHOOK],
+  defaultTransport: CHANNEL_TRANSPORTS.WEBHOOK,
+  builtin: false,
+  maxMessageLength: 4000,
+  supportsThreadedReplies: false,
+  supportsMarkdown: false,
+  supportsApprovalCards: false,
+  supportsAttachments: false,
+  configFields: [
+    {
+      key: 'mode',
+      labelKey: 'channels.ext_mode',
+      labelFallback: 'Delivery Mode',
+      type: CHANNEL_FIELD_TYPES.SELECT,
+      required: true,
+      options: [
+        { value: 'strict', labelKey: 'channels.ext_mode_strict', labelFallback: 'Strict Only' },
+      ],
+    },
+    {
+      key: 'verifySsl',
+      labelKey: 'channels.ext_verify_ssl',
+      labelFallback: 'Verify SSL',
+      type: CHANNEL_FIELD_TYPES.BOOLEAN,
+      required: true,
+    },
+  ],
+};
+
+const MULTI_SERVER_SESSIONS = [
+  {
+    serverId: 'srv-1',
+    serverName: 'Host Server A',
+    sessionName: 'deck_app_brain',
+    sessionLabel: 'App Brain',
+    projectName: 'app',
+    online: true,
+  },
+  {
+    serverId: 'srv-2',
+    serverName: 'Other Server B',
+    sessionName: 'deck_other_brain',
+    sessionLabel: 'Other Brain',
+    projectName: 'other',
+    online: true,
+  },
+];
 
 const EXISTING_FEISHU_BOT: ChannelBotDto = {
   botId: 'bot_feishu_1',
@@ -391,6 +445,66 @@ describe('channel-plugins-ui helpers', () => {
       'edit',
     );
     expect(missingOnEdit).toEqual([]);
+  });
+
+  it('initializes required single-option SELECT and BOOLEAN consistently in create mode and preserves keep-current in edit mode', () => {
+    const createDraft = buildInitialFieldDraft(EXTERNAL_SELECT_BOOL_MANIFEST, 'create');
+    expect(createDraft).toEqual({ mode: 'strict', verifySsl: 'false' });
+    expect(
+      findMissingRequiredFields(EXTERNAL_SELECT_BOOL_MANIFEST, CHANNEL_TRANSPORTS.WEBHOOK, createDraft, [], 'create'),
+    ).toEqual([]);
+    expect(
+      buildBotConfigPayload(EXTERNAL_SELECT_BOOL_MANIFEST, CHANNEL_TRANSPORTS.WEBHOOK, createDraft, new Set(), 'create'),
+    ).toEqual({ mode: 'strict', verifySsl: 'false' });
+
+    const editDraft = buildInitialFieldDraft(EXTERNAL_SELECT_BOOL_MANIFEST, 'edit');
+    expect(editDraft).toEqual({ mode: '', verifySsl: '' });
+    expect(
+      buildBotConfigPayload(
+        EXTERNAL_SELECT_BOOL_MANIFEST,
+        CHANNEL_TRANSPORTS.WEBHOOK,
+        { mode: '', verifySsl: '' },
+        new Set(['mode', 'verifySsl']),
+        'edit',
+      ),
+    ).toEqual({});
+    expect(
+      buildBotConfigPayload(
+        EXTERNAL_SELECT_BOOL_MANIFEST,
+        CHANNEL_TRANSPORTS.WEBHOOK,
+        { mode: 'strict', verifySsl: 'true' },
+        new Set(['mode', 'verifySsl']),
+        'edit',
+      ),
+    ).toEqual({ mode: 'strict', verifySsl: 'true' });
+
+    const nextDraft = applyTransportFieldDefaults(
+      {
+        ...EXTERNAL_SELECT_BOOL_MANIFEST,
+        transports: [CHANNEL_TRANSPORTS.LONG_CONN, CHANNEL_TRANSPORTS.WEBHOOK],
+        configFields: [
+          {
+            key: 'webhookMode',
+            labelKey: 'channels.ext_wh_mode',
+            labelFallback: 'Webhook Mode',
+            type: CHANNEL_FIELD_TYPES.SELECT,
+            requiredForTransports: [CHANNEL_TRANSPORTS.WEBHOOK],
+            options: [{ value: 'signed', labelKey: 'channels.ext_signed', labelFallback: 'Signed' }],
+          },
+          {
+            key: 'enableRetry',
+            labelKey: 'channels.ext_retry',
+            labelFallback: 'Enable Retry',
+            type: CHANNEL_FIELD_TYPES.BOOLEAN,
+            requiredForTransports: [CHANNEL_TRANSPORTS.WEBHOOK],
+          },
+        ],
+      },
+      CHANNEL_TRANSPORTS.WEBHOOK,
+      { webhookMode: '', enableRetry: '' },
+      'create',
+    );
+    expect(nextDraft).toEqual({ webhookMode: 'signed', enableRetry: 'false' });
   });
 });
 
@@ -629,5 +743,240 @@ describe('ChannelPluginsSettings & SettingsPage integration', () => {
     expect(mobileIdx).toBeGreaterThan(cpIdx);
     expect(lightCss).toContain('./styles/light/15-channel-plugins.css');
     expect(cpCss).toMatch(/\.quick-collab-modal-backdrop\.cp-modal-backdrop\s*\{[^}]*z-index:\s*10025/);
+  });
+
+  it('decouples host server from default session and requires host server for enabled long_conn bots', async () => {
+    const hostOnlyBot: ChannelBotDto = {
+      ...EXISTING_FEISHU_BOT,
+      botId: 'bot_lc_host_only',
+      label: 'Host Only LC',
+      transport: CHANNEL_TRANSPORTS.LONG_CONN,
+      defaultServerId: 'srv-1',
+      defaultSessionName: null,
+    };
+    const hostlessDisabledBot: ChannelBotDto = {
+      ...EXISTING_FEISHU_BOT,
+      botId: 'bot_lc_no_host',
+      label: 'No Host LC',
+      transport: CHANNEL_TRANSPORTS.LONG_CONN,
+      enabled: false,
+      defaultServerId: null,
+      defaultSessionName: null,
+    };
+    installDefaultApiMock({ bots: [hostOnlyBot, hostlessDisabledBot, EXISTING_FEISHU_BOT] });
+    render(
+      <ChannelPluginsSettings
+        serverUrl="https://im.example.com"
+        availableSessions={MULTI_SERVER_SESSIONS}
+      />,
+    );
+
+    await waitFor(() => expect(screen.getByTestId('cp-bot-toggle-bot_lc_no_host')).toBeTruthy());
+    fireEvent.click(screen.getByTestId('cp-bot-toggle-bot_lc_no_host'));
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toContain('宿主服务器');
+    });
+    expect(apiFetchMock.mock.calls.some(
+      ([url, opts]) => url === '/api/channel-plugins/bots/bot_lc_no_host' && opts?.method === 'PATCH',
+    )).toBe(false);
+
+    fireEvent.click(screen.getByTestId('cp-bot-edit-bot_lc_host_only'));
+    const hostSelect = screen.getByTestId('cp-host-server-select') as HTMLSelectElement;
+    expect(hostSelect.value).toBe('srv-1');
+    fireEvent.input(screen.getByTestId('cp-bot-label-input'), { target: { value: 'Host Only Renamed' } });
+    fireEvent.click(screen.getByTestId('cp-editor-save-btn'));
+
+    await waitFor(() => {
+      const patchCall = apiFetchMock.mock.calls.find(
+        ([url, opts]) => url === '/api/channel-plugins/bots/bot_lc_host_only' && opts?.method === 'PATCH',
+      );
+      expect(patchCall).toBeTruthy();
+      const body = JSON.parse(patchCall![1].body) as Record<string, unknown>;
+      expect(body.label).toBe('Host Only Renamed');
+      expect('defaultServerId' in body).toBe(false);
+      expect('defaultSessionName' in body).toBe(false);
+    });
+
+    fireEvent.click(screen.getByTestId('cp-bot-edit-bot_feishu_1'));
+    fireEvent.click(screen.getByTestId('cp-default-session-clear'));
+    fireEvent.click(screen.getByTestId('cp-editor-save-btn'));
+
+    await waitFor(() => {
+      const patchCall = apiFetchMock.mock.calls.find(
+        ([url, opts]) => url === '/api/channel-plugins/bots/bot_feishu_1' && opts?.method === 'PATCH',
+      );
+      expect(patchCall).toBeTruthy();
+      const body = JSON.parse(patchCall![1].body) as Record<string, unknown>;
+      expect(body.defaultSessionName).toBeNull();
+      expect('defaultServerId' in body).toBe(false);
+    });
+
+    fireEvent.click(screen.getByTestId('cp-plugin-connect-feishu'));
+    fireEvent.input(screen.getByTestId('cp-field-appId'), { target: { value: 'cli_123' } });
+    fireEvent.input(screen.getByTestId('cp-field-appSecret'), { target: { value: 'sec_123' } });
+    fireEvent.click(screen.getByTestId('cp-editor-save-btn'));
+    await waitFor(() => {
+      expect(screen.getByTestId('cp-editor-error').textContent).toContain('宿主服务器');
+    });
+    expect(apiFetchMock.mock.calls.some(
+      ([url, opts]) => url === '/api/channel-plugins/bots' && opts?.method === 'POST',
+    )).toBe(false);
+  });
+
+  it('restricts long_conn bindings to host server sessions, preserves cross-host webhook bindings, and warns on legacy project rows', async () => {
+    const longConnBot: ChannelBotDto = {
+      ...EXISTING_FEISHU_BOT,
+      botId: 'bot_lc_1',
+      transport: CHANNEL_TRANSPORTS.LONG_CONN,
+      defaultServerId: 'srv-1',
+    };
+    const webhookBot: ChannelBotDto = {
+      ...EXISTING_FEISHU_BOT,
+      botId: 'bot_wh_1',
+      transport: CHANNEL_TRANSPORTS.WEBHOOK,
+      defaultServerId: 'srv-1',
+    };
+    installDefaultApiMock({
+      bots: [longConnBot, webhookBot],
+      bindings: [
+        {
+          id: 'bind_mismatch',
+          serverId: 'srv-2',
+          platform: 'feishu',
+          channelId: 'oc_wrong',
+          bindingType: 'session',
+          target: 'deck_other_brain',
+          botId: 'bot_lc_1',
+          createdAt: Date.now(),
+        },
+        {
+          id: 'bind_legacy_proj',
+          serverId: 'srv-1',
+          platform: 'feishu',
+          channelId: 'oc_legacy',
+          bindingType: 'project',
+          target: 'my-proj',
+          botId: 'bot_lc_1',
+          createdAt: Date.now(),
+        },
+      ],
+    });
+    render(
+      <ChannelPluginsSettings
+        serverUrl="https://im.example.com"
+        availableSessions={MULTI_SERVER_SESSIONS}
+      />,
+    );
+
+    await waitFor(() => expect(screen.getByTestId('cp-bot-bindings-bot_lc_1')).toBeTruthy());
+    fireEvent.click(screen.getByTestId('cp-bot-bindings-bot_lc_1'));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('cp-binding-mismatch-bind_mismatch')).toBeTruthy();
+      expect(screen.getByTestId('cp-binding-legacy-project-bind_legacy_proj')).toBeTruthy();
+    });
+    expect(screen.queryByRole('option', { name: '项目' })).toBeNull();
+
+    fireEvent.click(screen.getByTestId('cp-binding-session-trigger'));
+    await waitFor(() => expect(screen.getByTestId('cp-binding-session-picker-modal')).toBeTruthy());
+    expect(screen.getByTestId('cp-binding-session-picker-option-srv-1-deck_app_brain')).toBeTruthy();
+    expect(screen.queryByTestId('cp-binding-session-picker-option-srv-2-deck_other_brain')).toBeNull();
+    fireEvent.click(screen.getByTestId('cp-binding-session-picker-close'));
+
+    fireEvent.click(screen.getByTestId('cp-binding-delete-bind_legacy_proj'));
+    await waitFor(() => expect(screen.queryByTestId('cp-binding-row-bind_legacy_proj')).toBeNull());
+    fireEvent.click(screen.getByLabelText('关闭'));
+
+    fireEvent.click(screen.getByTestId('cp-bot-bindings-bot_wh_1'));
+    await waitFor(() => expect(screen.getByTestId('cp-binding-channel-input')).toBeTruthy());
+    fireEvent.input(screen.getByTestId('cp-binding-channel-input'), { target: { value: 'oc_cross' } });
+    fireEvent.click(screen.getByTestId('cp-binding-session-trigger'));
+    await waitFor(() => expect(screen.getByTestId('cp-binding-session-picker-modal')).toBeTruthy());
+    fireEvent.click(screen.getByTestId('cp-binding-session-picker-option-srv-2-deck_other_brain'));
+    fireEvent.click(screen.getByTestId('cp-binding-add-btn'));
+
+    await waitFor(() => {
+      const postCall = apiFetchMock.mock.calls.find(
+        ([url, opts]) => url === '/api/channel-plugins/bots/bot_wh_1/bindings' && opts?.method === 'POST',
+      );
+      expect(postCall).toBeTruthy();
+      expect(JSON.parse(postCall![1].body)).toEqual({
+        serverId: 'srv-2',
+        channelId: 'oc_cross',
+        bindingType: 'session',
+        target: 'deck_other_brain',
+      });
+    });
+  });
+
+  it('creates external plugin with single-option required SELECT and BOOLEAN=false, and edits with explicit keep-current/override', async () => {
+    const existingExtBot: ChannelBotDto = {
+      ...EXISTING_FEISHU_BOT,
+      botId: 'bot_ext_1',
+      pluginId: 'ext_single_select',
+      label: 'Existing Ext',
+      transport: CHANNEL_TRANSPORTS.WEBHOOK,
+      configuredKeys: ['mode', 'verifySsl'],
+    };
+    installDefaultApiMock({
+      catalog: [EXTERNAL_SELECT_BOOL_MANIFEST],
+      bots: [existingExtBot],
+    });
+    render(
+      <ChannelPluginsSettings
+        serverUrl="https://im.example.com"
+        availableSessions={MULTI_SERVER_SESSIONS}
+      />,
+    );
+
+    await waitFor(() => expect(screen.getByTestId('cp-plugin-connect-ext_single_select')).toBeTruthy());
+    fireEvent.click(screen.getByTestId('cp-plugin-connect-ext_single_select'));
+    expect((screen.getByTestId('cp-field-mode') as HTMLSelectElement).value).toBe('strict');
+    expect((screen.getByTestId('cp-field-verifySsl') as HTMLInputElement).checked).toBe(false);
+    fireEvent.click(screen.getByTestId('cp-editor-save-btn'));
+
+    await waitFor(() => {
+      const postCall = apiFetchMock.mock.calls.find(
+        ([url, opts]) => url === '/api/channel-plugins/bots' && opts?.method === 'POST',
+      );
+      expect(postCall).toBeTruthy();
+      const body = JSON.parse(postCall![1].body) as Record<string, unknown>;
+      expect(body.config).toEqual({ mode: 'strict', verifySsl: 'false' });
+    });
+
+    await waitFor(() => expect(screen.getByTestId('cp-bot-edit-bot_ext_1')).toBeTruthy());
+    fireEvent.click(screen.getByTestId('cp-bot-edit-bot_ext_1'));
+    const editModeSelect = screen.getByTestId('cp-field-mode') as HTMLSelectElement;
+    const editBoolSelect = screen.getByTestId('cp-field-verifySsl') as HTMLSelectElement;
+    expect(editModeSelect.value).toBe('');
+    expect(editBoolSelect.value).toBe('');
+    expect(editBoolSelect.tagName).toBe('SELECT');
+
+    fireEvent.input(screen.getByTestId('cp-bot-label-input'), { target: { value: 'Existing Ext Keep' } });
+    fireEvent.click(screen.getByTestId('cp-editor-save-btn'));
+
+    await waitFor(() => {
+      const patchCall = apiFetchMock.mock.calls.find(
+        ([url, opts]) => url === '/api/channel-plugins/bots/bot_ext_1' && opts?.method === 'PATCH',
+      );
+      expect(patchCall).toBeTruthy();
+      const body = JSON.parse(patchCall![1].body) as Record<string, unknown>;
+      expect(body.config).toBeUndefined();
+      expect(screen.queryByTestId('cp-bot-editor-modal')).toBeNull();
+    });
+
+    fireEvent.click(screen.getByTestId('cp-bot-edit-bot_ext_1'));
+    await waitFor(() => expect(screen.getByTestId('cp-field-verifySsl')).toBeTruthy());
+    fireEvent.change(screen.getByTestId('cp-field-verifySsl'), { target: { value: 'true' } });
+    fireEvent.click(screen.getByTestId('cp-editor-save-btn'));
+
+    await waitFor(() => {
+      const patchCalls = apiFetchMock.mock.calls.filter(
+        ([url, opts]) => url === '/api/channel-plugins/bots/bot_ext_1' && opts?.method === 'PATCH',
+      );
+      expect(patchCalls.length).toBe(2);
+      const body = JSON.parse(patchCalls[1]![1].body) as Record<string, unknown>;
+      expect(body.config).toEqual({ verifySsl: 'true' });
+    });
   });
 });

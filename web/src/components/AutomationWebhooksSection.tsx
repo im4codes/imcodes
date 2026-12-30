@@ -515,6 +515,7 @@ export function AutomationWebhooksSection({
                     data-testid="cp-wh-provider-select"
                     value={provider}
                     disabled={editorMode === 'edit'}
+                    onInput={(e) => setProvider((e.currentTarget as HTMLSelectElement).value as AutomationWebhookProvider)}
                     onChange={(e) => setProvider((e.currentTarget as HTMLSelectElement).value as AutomationWebhookProvider)}
                   >
                     {displayProviders.map((entry) => (

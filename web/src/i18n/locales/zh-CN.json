@@ -8238,7 +8238,20 @@
     "field_email_allowed_senders": "允许的发件人（可选）",
     "field_email_poll_interval": "IMAP 轮询间隔（秒）",
     "field_tls_verify": "校验证书 (TLS)",
-    "edit": "编辑"
+    "edit": "编辑",
+    "field_host_server": "宿主服务器",
+    "field_host_server_placeholder": "选择宿主服务器...",
+    "host_server_long_conn_hint": "启用长连接时必选：由该机器的 Daemon 托管长连接。",
+    "host_server_optional_hint": "Webhook / 推送模式可选默认路由服务器。",
+    "error_host_server_required": "启用的长连接机器人必须选择宿主服务器。",
+    "error_binding_no_host": "请先为该长连接机器人设置宿主服务器，再添加频道绑定。",
+    "error_binding_wrong_host": "长连接机器人的频道绑定只能指向其宿主服务器上的会话。",
+    "binding_host_mismatch_warn": "非宿主机器（运行端会忽略）",
+    "binding_legacy_project_note": "旧版项目绑定",
+    "option_keep_current": "保持原值（不修改）",
+    "option_select_placeholder": "请选择...",
+    "boolean_true": "是 / 开启",
+    "boolean_false": "否 / 关闭"
   },
   "automation_webhooks": {
     "providers": {

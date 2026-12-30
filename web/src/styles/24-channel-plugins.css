@@ -172,6 +172,12 @@
   color: #94a3b8;
 }
 
+.cp-pill.is-warn {
+  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.14);
+  color: #fcd34d;
+}
+
 .cp-transport-badge.is-long_conn {
   border-color: rgba(52, 211, 153, 0.38);
   background: rgba(52, 211, 153, 0.12);

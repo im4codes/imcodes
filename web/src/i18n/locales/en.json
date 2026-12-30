@@ -8238,7 +8238,20 @@
     "field_email_allowed_senders": "Allowed Senders (optional)",
     "field_email_poll_interval": "IMAP Poll Interval (seconds)",
     "field_tls_verify": "Verify TLS Certificate",
-    "edit": "Edit"
+    "edit": "Edit",
+    "field_host_server": "Host Server",
+    "field_host_server_placeholder": "Select a host server...",
+    "host_server_long_conn_hint": "Required when enabled: this daemon runs the long-connection bot.",
+    "host_server_optional_hint": "Optional default server for webhook/outbound routing.",
+    "error_host_server_required": "Enabled long-connection bots require a host server.",
+    "error_binding_no_host": "Configure a host server for this long-connection bot before adding bindings.",
+    "error_binding_wrong_host": "Long-connection bindings must target a session on the bot host server.",
+    "binding_host_mismatch_warn": "Host mismatch (ignored by daemon)",
+    "binding_legacy_project_note": "Legacy project binding",
+    "option_keep_current": "Keep current value",
+    "option_select_placeholder": "Select an option...",
+    "boolean_true": "True / Enabled",
+    "boolean_false": "False / Disabled"
   },
   "automation_webhooks": {
     "providers": {

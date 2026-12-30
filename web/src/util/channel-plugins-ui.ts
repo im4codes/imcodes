@@ -31,19 +31,68 @@ export function isFieldRequiredForTransport(field: ChannelFieldSchema, transport
 export function buildInitialFieldDraft(
   manifest: ChannelPluginManifest,
   mode: 'create' | 'edit',
+  transport: ChannelTransport = manifest.defaultTransport,
 ): Record<string, string> {
   const draft: Record<string, string> = {};
   for (const field of manifest.configFields) {
     if (field.type === CHANNEL_FIELD_TYPES.SECRET) {
       // Never pre-fill or echo secrets in create or edit mode.
       draft[field.key] = '';
-    } else if (mode === 'create' && field.defaultValue !== undefined) {
+    } else if (mode === 'edit') {
+      // In edit mode, empty string explicitly represents "keep existing value"
+      // across text, select, and boolean fields (never misrepresented as false).
+      draft[field.key] = '';
+    } else if (field.type === CHANNEL_FIELD_TYPES.BOOLEAN) {
+      draft[field.key] = field.defaultValue === 'true' ? 'true' : 'false';
+    } else if (field.type === CHANNEL_FIELD_TYPES.SELECT) {
+      if (field.defaultValue !== undefined) {
+        draft[field.key] = field.defaultValue;
+      } else if (
+        isFieldRequiredForTransport(field, transport)
+        && field.options
+        && field.options.length > 0
+      ) {
+        draft[field.key] = field.options[0]!.value;
+      } else {
+        draft[field.key] = '';
+      }
+    } else if (field.defaultValue !== undefined) {
       draft[field.key] = field.defaultValue;
     } else {
       draft[field.key] = '';
     }
   }
   return draft;
+}
+
+export function applyTransportFieldDefaults(
+  manifest: ChannelPluginManifest,
+  transport: ChannelTransport,
+  currentDraft: Record<string, string>,
+  mode: 'create' | 'edit',
+): Record<string, string> {
+  if (mode !== 'create') return currentDraft;
+  let changed = false;
+  const next = { ...currentDraft };
+  for (const field of manifest.configFields) {
+    if (!isFieldVisibleForTransport(field, transport)) continue;
+    const cur = next[field.key] ?? '';
+    if (cur !== '') continue;
+    if (field.type === CHANNEL_FIELD_TYPES.BOOLEAN) {
+      next[field.key] = field.defaultValue === 'true' ? 'true' : 'false';
+      changed = true;
+    } else if (
+      field.type === CHANNEL_FIELD_TYPES.SELECT
+      && field.defaultValue === undefined
+      && isFieldRequiredForTransport(field, transport)
+      && field.options
+      && field.options.length > 0
+    ) {
+      next[field.key] = field.options[0]!.value;
+      changed = true;
+    }
+  }
+  return changed ? next : currentDraft;
 }
 
 export function buildBotConfigPayload(
@@ -57,14 +106,24 @@ export function buildBotConfigPayload(
   for (const field of manifest.configFields) {
     if (!isFieldVisibleForTransport(field, transport)) continue;
     const raw = draftValues[field.key] ?? '';
-    const trimmed = field.type === CHANNEL_FIELD_TYPES.SECRET ? raw.trim() : raw.trim();
+    const trimmed = raw.trim();
     if (mode === 'create') {
       if (trimmed !== '') out[field.key] = trimmed;
       continue;
     }
-    // Edit mode: never send untouched fields, and never send empty secret strings.
+    // Edit mode: never send untouched fields, never send empty secret strings,
+    // and treat empty select/boolean values as "keep current".
     if (!dirtyKeys.has(field.key)) continue;
-    if (field.type === CHANNEL_FIELD_TYPES.SECRET && trimmed === '') continue;
+    if (
+      trimmed === ''
+      && (
+        field.type === CHANNEL_FIELD_TYPES.SECRET
+        || field.type === CHANNEL_FIELD_TYPES.BOOLEAN
+        || field.type === CHANNEL_FIELD_TYPES.SELECT
+      )
+    ) {
+      continue;
+    }
     out[field.key] = trimmed;
   }
   return out;
@@ -201,6 +260,27 @@ export function parseListInput(raw: string): string[] {
 
 export function formatListInput(list: readonly string[] | undefined): string {
   return list && list.length > 0 ? list.join(', ') : '';
+}
+
+export function mergeServerSummaries(
+  apiServers: ReadonlyArray<{ id: string; name: string; online: boolean }>,
+  sessions: readonly WorkPlanSessionOption[],
+  serverNamesById?: Record<string, string> | null,
+): Array<{ id: string; name: string; online: boolean }> {
+  const map = new Map<string, { id: string; name: string; online: boolean }>();
+  for (const srv of apiServers) {
+    if (!srv.id) continue;
+    map.set(srv.id, srv);
+  }
+  for (const s of sessions) {
+    if (!s.serverId || map.has(s.serverId)) continue;
+    map.set(s.serverId, {
+      id: s.serverId,
+      name: s.serverName?.trim() || serverNamesById?.[s.serverId]?.trim() || s.serverId,
+      online: s.online === true,
+    });
+  }
+  return [...map.values()];
 }
 
 export function resolveSelectedSessionOption(

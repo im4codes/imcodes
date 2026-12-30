@@ -8238,7 +8238,20 @@
     "field_email_allowed_senders": "허용 발신자 (선택)",
     "field_email_poll_interval": "IMAP 폴링 간격 (초)",
     "field_tls_verify": "TLS 인증서 검증",
-    "edit": "편집"
+    "edit": "편집",
+    "field_host_server": "호스트 서버",
+    "field_host_server_placeholder": "호스트 서버 선택...",
+    "host_server_long_conn_hint": "사용 시 필수: 이 daemon이 상시 연결을 실행합니다.",
+    "host_server_optional_hint": "Webhook / 발신 전용의 선택적 기본 서버.",
+    "error_host_server_required": "활성화된 상시 연결 봇에는 호스트 서버가 필요합니다.",
+    "error_binding_no_host": "바인딩을 추가하기 전에 호스트 서버를 설정하세요.",
+    "error_binding_wrong_host": "상시 연결 봇 바인딩은 호스트 서버의 세션만 지정할 수 있습니다.",
+    "binding_host_mismatch_warn": "호스트 불일치 (무시됨)",
+    "binding_legacy_project_note": "기존 프로젝트 바인딩",
+    "option_keep_current": "현재 값 유지",
+    "option_select_placeholder": "선택하세요...",
+    "boolean_true": "예 / 켜짐",
+    "boolean_false": "아니요 / 꺼짐"
   },
   "automation_webhooks": {
     "providers": {

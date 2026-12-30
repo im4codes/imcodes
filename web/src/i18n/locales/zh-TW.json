@@ -8238,7 +8238,20 @@
     "field_email_allowed_senders": "允許的寄件者（可選）",
     "field_email_poll_interval": "IMAP 輪詢間隔（秒）",
     "field_tls_verify": "驗證 TLS 憑證",
-    "edit": "編輯"
+    "edit": "編輯",
+    "field_host_server": "宿主伺服器",
+    "field_host_server_placeholder": "選擇宿主伺服器...",
+    "host_server_long_conn_hint": "啟用長連線時必選：由該主機的 Daemon 託管長連線。",
+    "host_server_optional_hint": "Webhook / 推播模式可選預設路由伺服器。",
+    "error_host_server_required": "啟用的長連線機器人必須選擇宿主伺服器。",
+    "error_binding_no_host": "請先為該長連線機器人設定宿主伺服器，再新增頻道綁定。",
+    "error_binding_wrong_host": "長連線機器人的頻道綁定只能指向其宿主伺服器上的會話。",
+    "binding_host_mismatch_warn": "非宿主主機（執行端會忽略）",
+    "binding_legacy_project_note": "舊版專案綁定",
+    "option_keep_current": "保持原值（不修改）",
+    "option_select_placeholder": "請選擇...",
+    "boolean_true": "是 / 開啟",
+    "boolean_false": "否 / 關閉"
   },
   "automation_webhooks": {
     "providers": {

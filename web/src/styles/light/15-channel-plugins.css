@@ -58,6 +58,12 @@ html[data-theme="light"] .cp-pill.is-muted {
   color: #64748b;
 }
 
+html[data-theme="light"] .cp-pill.is-warn {
+  background: rgba(217, 119, 6, 0.12);
+  border-color: rgba(217, 119, 6, 0.35);
+  color: #b45309;
+}
+
 html[data-theme="light"] .cp-transport-badge.is-long_conn {
   background: rgba(5, 150, 105, 0.1);
   border-color: rgba(5, 150, 105, 0.3);

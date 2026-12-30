@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
-import type {
-  ChannelBotDto,
-  ChannelPluginManifest,
-  ChannelRuntimeStatus,
+import {
+  CHANNEL_TRANSPORTS,
+  type ChannelBotDto,
+  type ChannelPluginManifest,
+  type ChannelRuntimeStatus,
 } from '@shared/channel-plugins.js';
 import {
   deleteChannelBot,
@@ -26,6 +27,7 @@ import {
   getCategoryLabelKey,
   getTransportLabelKey,
   groupManifestsByCategory,
+  mergeServerSummaries,
   resolveWebhookDisplayUrl,
 } from '../util/channel-plugins-ui.js';
 
@@ -129,7 +131,16 @@ export function ChannelPluginsSettings({
     return out;
   }, [serverNamesById, servers]);
 
+  const mergedServers = useMemo(
+    () => mergeServerSummaries(servers, availableSessions, mergedServerNames),
+    [servers, availableSessions, mergedServerNames],
+  );
+
   const handleToggleEnabled = async (bot: ChannelBotDto) => {
+    if (!bot.enabled && bot.transport === CHANNEL_TRANSPORTS.LONG_CONN && !bot.defaultServerId?.trim()) {
+      setError(t('channels.error_host_server_required'));
+      return;
+    }
     setError(null);
     try {
       const updated = await updateChannelBot(bot.botId, { enabled: !bot.enabled });
@@ -246,7 +257,9 @@ export function ChannelPluginsSettings({
                     : '';
                   const targetLabel = bot.defaultSessionName
                     ? `${mergedServerNames[bot.defaultServerId ?? ''] || bot.defaultServerId || ''} · ${bot.defaultSessionName}`
-                    : null;
+                    : (bot.defaultServerId
+                        ? (mergedServerNames[bot.defaultServerId] || bot.defaultServerId)
+                        : null);
 
                   return (
                     <article key={bot.botId} class="cp-card" data-testid={`cp-bot-card-${bot.botId}`}>
@@ -438,6 +451,7 @@ export function ChannelPluginsSettings({
         mode={editorState.mode}
         manifest={editorState.manifest}
         bot={editorState.bot}
+        servers={mergedServers}
         serverUrl={serverUrl}
         serverNamesById={mergedServerNames}
         availableSessions={availableSessions}
@@ -449,7 +463,7 @@ export function ChannelPluginsSettings({
         open={Boolean(bindingsBot)}
         bot={bindingsBot}
         pluginName={bindingsBot ? (manifestMap.get(bindingsBot.pluginId)?.name ?? bindingsBot.pluginId) : ''}
-        servers={servers}
+        servers={mergedServers}
         availableSessions={availableSessions}
         onClose={() => setBindingsBot(null)}
       />
