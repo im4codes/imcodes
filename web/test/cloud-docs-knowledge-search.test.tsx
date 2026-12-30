@@ -22,15 +22,14 @@ import {
   type CloudDocWikiIndexResponse,
 } from '@shared/cloud-doc-search.js';
 
+const mockT = (key: string, fallback?: string | Record<string, unknown>, vars?: Record<string, unknown>) => {
+  const tpl = typeof fallback === 'string' ? fallback : key;
+  const params = typeof fallback === 'object' && fallback !== null ? fallback : vars;
+  if (!params) return tpl;
+  return tpl.replace(/\{\{(\w+)\}\}/g, (_m, k) => String(params[k] ?? ''));
+};
 vi.mock('react-i18next', () => ({
-  useTranslation: () => ({
-    t: (key: string, fallback?: string | Record<string, unknown>, vars?: Record<string, unknown>) => {
-      const tpl = typeof fallback === 'string' ? fallback : key;
-      const params = typeof fallback === 'object' && fallback !== null ? fallback : vars;
-      if (!params) return tpl;
-      return tpl.replace(/\{\{(\w+)\}\}/g, (_m, k) => String(params[k] ?? ''));
-    },
-  }),
+  useTranslation: () => ({ t: mockT }),
 }));
 
 const apiFetchMock = vi.fn();
@@ -41,8 +40,11 @@ vi.mock('../src/api.js', () => ({
 import {
   generateCloudDocFolderWikiIndex,
   getCloudDocIndexStatus,
+  isCloudDocKnowledgeActionInFlight,
   reindexCloudDoc,
   reindexCloudDocFolder,
+  runCloudDocFolderWikiWithNotice,
+  runCloudDocReindexWithNotice,
   searchCloudDocs,
 } from '../src/cloud-docs-search-api.js';
 import {
@@ -370,5 +372,149 @@ describe('CloudDocsKnowledgeSearch component', () => {
     fireEvent.click(getByTestId('cdoc-generate-wiki-btn'));
     expect(reindexCalls).toBe(1);
     expect(wikiCalls).toBe(1);
+  });
+
+  it('drops stale responses during 220ms debounce, on folder switch, and after delayed reindex', async () => {
+    let resolveSearchA!: (val: CloudDocSearchResponse) => void;
+    let resolveReindex!: (val: unknown) => void;
+    let resolveStatus1!: (val: CloudDocIndexStatusSummary) => void;
+    const searchedQueries: string[] = [];
+
+    apiFetchMock.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path.startsWith(CLOUD_DOC_INDEX_STATUS_API_PATH)) {
+        if (path.includes('folderId=fld-1')) {
+          return new Promise<CloudDocIndexStatusSummary>((resolve) => { resolveStatus1 = resolve; });
+        }
+        return makeStatus({ totalDocs: 2, totalChunks: 4, counts: { ...makeStatus().counts, indexed: 2, pending: 0, lexical_only: 0, failed: 0 } });
+      }
+      if (path === buildCloudDocFolderReindexPath('fld-1')) {
+        return new Promise((resolve) => { resolveReindex = resolve; });
+      }
+      if (path === CLOUD_DOC_SEARCH_API_PATH) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { query: string };
+        searchedQueries.push(body.query);
+        if (body.query === 'alpha' && searchedQueries.length === 1) {
+          return new Promise<CloudDocSearchResponse>((resolve) => { resolveSearchA = resolve; });
+        }
+        return makeSearchResponse({
+          query: body.query,
+          hits: [{ ...makeSearchResponse().hits[0]!, docId: `doc-${body.query}`, name: `Result-${body.query}.md` }],
+        });
+      }
+      throw new Error(`Unexpected path: ${path}`);
+    });
+
+    const { getByTestId, queryByTestId, rerender } = render(
+      <CloudDocsKnowledgeSearch folderId="fld-1" canWrite onOpenDoc={vi.fn()} onRefreshDocs={vi.fn()} />,
+    );
+
+    // 1. Folder switch invalidates slow status for fld-1
+    rerender(<CloudDocsKnowledgeSearch folderId="fld-2" canWrite onOpenDoc={vi.fn()} onRefreshDocs={vi.fn()} />);
+    await waitFor(() => expect(getByTestId('cdoc-index-status-bar').textContent).toContain('2/2'));
+    resolveStatus1(makeStatus({ totalDocs: 99, totalChunks: 999, counts: { ...makeStatus().counts, indexed: 99 } }));
+    await new Promise((r) => setTimeout(r, 15));
+    expect(getByTestId('cdoc-index-status-bar').textContent).toContain('2/2');
+    expect(getByTestId('cdoc-index-status-bar').textContent).not.toContain('99/99');
+
+    // 2. Typing beta immediately invalidates slow in-flight alpha BEFORE the 220ms debounce fires
+    fireEvent.click(getByTestId('cdoc-ksearch-tab-content'));
+    const input = getByTestId('cdoc-ksearch-input') as HTMLInputElement;
+    fireEvent.input(input, { target: { value: 'alpha' } });
+    fireEvent.submit(input.closest('form')!);
+    await waitFor(() => expect(searchedQueries).toContain('alpha'));
+
+    fireEvent.input(input, { target: { value: 'beta' } });
+    resolveSearchA(makeSearchResponse({
+      query: 'alpha',
+      hits: [{ ...makeSearchResponse().hits[0]!, docId: 'doc-alpha', name: 'StaleAlpha.md' }],
+    }));
+    await new Promise((r) => setTimeout(r, 15));
+    expect(queryByTestId('cdoc-ksearch-hit-doc-alpha')).toBeNull();
+
+    // 3. Reindex started while query was alpha, user switches to beta before reindex settles -> refresh MUST re-query beta (NEVER alpha!)
+    rerender(<CloudDocsKnowledgeSearch folderId="fld-1" canWrite onOpenDoc={vi.fn()} onRefreshDocs={vi.fn()} />);
+    fireEvent.input(input, { target: { value: 'alpha' } });
+    fireEvent.submit(input.closest('form')!);
+    await waitFor(() => expect(getByTestId('cdoc-ksearch-hit-doc-alpha')).toBeTruthy());
+
+    fireEvent.click(getByTestId('cdoc-reindex-folder-btn'));
+    fireEvent.input(input, { target: { value: 'beta' } });
+    fireEvent.submit(input.closest('form')!);
+    await waitFor(() => expect(getByTestId('cdoc-ksearch-hit-doc-beta')).toBeTruthy());
+    const countBeforeReindexDone = searchedQueries.length;
+
+    resolveReindex({ ok: true, results: [], indexed: 1, lexicalOnly: 0, skipped: 0, failed: 0 });
+    await waitFor(() => expect(searchedQueries.length).toBeGreaterThan(countBeforeReindexDone));
+    expect(searchedQueries.at(-1)).toBe('beta');
+    await waitFor(() => expect(getByTestId('cdoc-ksearch-hit-doc-beta')).toBeTruthy());
+  });
+
+  it('shares re-entrancy locks across toolbar and context menu, releases on error for retry, and isolates per account', async () => {
+    let resolveWiki!: (val: CloudDocWikiIndexResponse) => void;
+    let rejectWiki!: (err: Error) => void;
+    let wikiCalls = 0;
+    let docReindexCalls = 0;
+    let rejectDoc!: (err: Error) => void;
+
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path.startsWith(CLOUD_DOC_INDEX_STATUS_API_PATH)) return makeStatus();
+      if (path === buildCloudDocFolderWikiIndexPath('fld-lock')) {
+        wikiCalls += 1;
+        return new Promise<CloudDocWikiIndexResponse>((resolve, reject) => {
+          resolveWiki = resolve;
+          rejectWiki = reject;
+        });
+      }
+      if (path === buildCloudDocReindexPath('doc-lock')) {
+        docReindexCalls += 1;
+        if (docReindexCalls === 1) {
+          return new Promise((_resolve, reject) => { rejectDoc = reject; });
+        }
+        return { ok: true, results: [], indexed: 1, lexicalOnly: 0, skipped: 0, failed: 0 };
+      }
+      throw new Error(`Unexpected path: ${path}`);
+    });
+
+    const tMock = (_k: string, fallback: string) => fallback;
+    const onNotice = vi.fn();
+    const { getByTestId } = render(
+      <CloudDocsKnowledgeSearch folderId="fld-lock" accountScopeKey="acct-A" canWrite onOpenDoc={vi.fn()} onRefreshDocs={vi.fn()} />,
+    );
+
+    // Menu launches wiki generation -> toolbar button immediately disables and shares lock
+    const p1 = runCloudDocFolderWikiWithNotice('fld-lock', tMock, onNotice, vi.fn(), 'acct-A');
+    await waitFor(() => expect((getByTestId('cdoc-generate-wiki-btn') as HTMLButtonElement).disabled).toBe(true));
+    expect(isCloudDocKnowledgeActionInFlight('folder_wiki', 'fld-lock', 'acct-A')).toBe(true);
+    expect(isCloudDocKnowledgeActionInFlight('folder_wiki', 'fld-lock', 'acct-B')).toBe(false);
+
+    // Duplicate calls from toolbar & menu are blocked
+    fireEvent.click(getByTestId('cdoc-generate-wiki-btn'));
+    const p2 = runCloudDocFolderWikiWithNotice('fld-lock', tMock, onNotice, vi.fn(), 'acct-A');
+    expect(await p2).toBe(false);
+    expect(wikiCalls).toBe(1);
+
+    // Failure releases lock so retry succeeds
+    rejectWiki(new Error('boom'));
+    await p1;
+    await waitFor(() => expect((getByTestId('cdoc-generate-wiki-btn') as HTMLButtonElement).disabled).toBe(false));
+
+    const pRetry = runCloudDocFolderWikiWithNotice('fld-lock', tMock, onNotice, vi.fn(), 'acct-A');
+    expect(wikiCalls).toBe(2);
+    resolveWiki({
+      ok: true,
+      action: CLOUD_DOC_WIKI_ACTIONS.CREATED,
+      doc: { id: 'w2', userId: 'u1', folderId: 'fld-lock', name: CLOUD_DOC_DEFAULT_WIKI_NAME, mimeType: 'text/markdown', sizeBytes: 10, createdAt: 1, updatedAt: 1 },
+      citation: 'c', folderId: 'fld-lock', folderName: 'Lock', docCount: 1, folderCount: 0,
+    });
+    expect(await pRetry).toBe(true);
+
+    // Single-doc context menu reindex lock + failure retry
+    const d1 = runCloudDocReindexWithNotice('doc-lock', tMock, onNotice, vi.fn(), 'acct-A');
+    expect(await runCloudDocReindexWithNotice('doc-lock', tMock, onNotice, vi.fn(), 'acct-A')).toBe(false);
+    expect(docReindexCalls).toBe(1);
+    rejectDoc(new Error('transient'));
+    await d1;
+    expect(await runCloudDocReindexWithNotice('doc-lock', tMock, onNotice, vi.fn(), 'acct-A')).toBe(true);
+    expect(docReindexCalls).toBe(2);
   });
 });

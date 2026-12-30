@@ -23,8 +23,11 @@ import {
 import {
   generateCloudDocFolderWikiIndex,
   getCloudDocIndexStatus,
+  isCloudDocKnowledgeActionInFlight,
   reindexCloudDocFolder,
+  runCloudDocKnowledgeActionLocked,
   searchCloudDocs,
+  subscribeCloudDocKnowledgeActionLocks,
 } from '../cloud-docs-search-api.js';
 
 export type CloudDocsSearchUiMode = 'filename' | 'content';
@@ -36,6 +39,7 @@ export interface CloudDocsKnowledgeNotice {
 
 export interface CloudDocsKnowledgeSearchProps {
   folderId: string | null;
+  accountScopeKey?: string;
   canWrite: boolean;
   /** Optional stricter override for folder reindex (server requires folder ownership). */
   canReindexFolder?: boolean;
@@ -131,6 +135,7 @@ function isAbortError(err: unknown): boolean {
 
 export function CloudDocsKnowledgeSearch({
   folderId,
+  accountScopeKey = 'primary',
   canWrite,
   canReindexFolder,
   disabled = false,
@@ -151,20 +156,31 @@ export function CloudDocsKnowledgeSearch({
 
   const [status, setStatus] = useState<CloudDocIndexStatusSummary | null>(null);
   const [statusLoading, setStatusLoading] = useState(false);
-  const [reindexing, setReindexing] = useState(false);
-  const [generatingWiki, setGeneratingWiki] = useState(false);
+  const [, setLockTick] = useState(0);
+  const [statusRefreshNonce, setStatusRefreshNonce] = useState(0);
+  const [searchRefreshNonce, setSearchRefreshNonce] = useState(0);
 
   const searchReqSeqRef = useRef(0);
   const searchAbortRef = useRef<AbortController | null>(null);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const statusReqSeqRef = useRef(0);
   const statusAbortRef = useRef<AbortController | null>(null);
-  const reindexLockRef = useRef(false);
-  const wikiLockRef = useRef(false);
+  const lastSearchRefreshNonceRef = useRef(0);
+  const lastManualSubmitKeyRef = useRef<string | null>(null);
+  const tRef = useRef(t);
+  tRef.current = t;
   const mountedRef = useRef(true);
+  const activeScopeRef = useRef(`${accountScopeKey}\0${folderId ?? ''}`);
+  activeScopeRef.current = `${accountScopeKey}\0${folderId ?? ''}`;
 
   const effectiveCanReindex = canWrite && (canReindexFolder ?? canWrite);
   const effectiveCanWiki = canWrite;
+  const reindexing = isCloudDocKnowledgeActionInFlight('folder_reindex', folderId, accountScopeKey);
+  const generatingWiki = isCloudDocKnowledgeActionInFlight('folder_wiki', folderId, accountScopeKey);
+
+  useEffect(() => subscribeCloudDocKnowledgeActionLocks(() => {
+    if (mountedRef.current) setLockTick((n) => n + 1);
+  }), []);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -197,10 +213,18 @@ export function CloudDocsKnowledgeSearch({
     }
   }, [disabled, folderId]);
 
+  // Immediately invalidate stale status when folder or account changes.
+  useEffect(() => {
+    statusAbortRef.current?.abort();
+    statusReqSeqRef.current += 1;
+    setStatus(null);
+    setStatusLoading(false);
+  }, [accountScopeKey, folderId]);
+
   useEffect(() => {
     if (disabled) return;
     void fetchIndexStatus();
-  }, [disabled, fetchIndexStatus, refreshToken]);
+  }, [disabled, fetchIndexStatus, refreshToken, statusRefreshNonce, accountScopeKey]);
 
   const executeSearch = useCallback(async (rawQuery: string, mode: CloudDocSearchMode, onlyCurrent: boolean) => {
     const trimmed = rawQuery.trim();
@@ -228,25 +252,45 @@ export function CloudDocsKnowledgeSearch({
       setResponse(res);
     } catch (err) {
       if (!mountedRef.current || seq !== searchReqSeqRef.current || isAbortError(err)) return;
-      setSearchError(err instanceof Error ? err.message : t('cloud_docs.knowledge_search.search_failed', 'Search failed'));
+      setSearchError(err instanceof Error ? err.message : tRef.current('cloud_docs.knowledge_search.search_failed', 'Search failed'));
       setResponse(null);
     } finally {
       if (mountedRef.current && seq === searchReqSeqRef.current) {
         setSearching(false);
       }
     }
-  }, [folderId, t]);
+  }, [folderId]);
 
   useEffect(() => {
-    if (uiMode !== 'content') return;
-    if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+    const isRefreshTrigger = searchRefreshNonce !== lastSearchRefreshNonceRef.current;
+    lastSearchRefreshNonceRef.current = searchRefreshNonce;
     const trimmed = query.trim();
-    if (!trimmed) {
-      searchAbortRef.current?.abort();
-      searchReqSeqRef.current += 1;
-      setResponse(null);
-      setSearchError(null);
+    const effectKey = `${uiMode}\0${trimmed}\0${searchMode}\0${scopeCurrentFolder}\0${folderId ?? ''}`;
+
+    // Preserve a request just submitted via Enter/Submit before this effect flushed.
+    if (!isRefreshTrigger && lastManualSubmitKeyRef.current === effectKey) {
+      lastManualSubmitKeyRef.current = null;
+      return;
+    }
+    lastManualSubmitKeyRef.current = null;
+
+    // Immediately invalidate any in-flight search & clear stale hits BEFORE the debounce timer fires.
+    searchAbortRef.current?.abort();
+    searchReqSeqRef.current += 1;
+    if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+    setSearchError(null);
+    setResponse(null);
+
+    if (uiMode !== 'content') {
       setSearching(false);
+      return;
+    }
+    if (!trimmed) {
+      setSearching(false);
+      return;
+    }
+    if (isRefreshTrigger) {
+      void executeSearch(trimmed, searchMode, scopeCurrentFolder);
       return;
     }
     debounceTimerRef.current = setTimeout(() => {
@@ -255,69 +299,70 @@ export function CloudDocsKnowledgeSearch({
     return () => {
       if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
     };
-  }, [uiMode, query, searchMode, scopeCurrentFolder, executeSearch]);
+  }, [uiMode, query, searchMode, scopeCurrentFolder, folderId, executeSearch, searchRefreshNonce, accountScopeKey]);
 
   const handleSearchSubmit = (e: Event) => {
     e.preventDefault();
     if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+    lastManualSubmitKeyRef.current = `${uiMode}\0${query.trim()}\0${searchMode}\0${scopeCurrentFolder}\0${folderId ?? ''}`;
     void executeSearch(query, searchMode, scopeCurrentFolder);
   };
 
   const handleReindexFolder = async () => {
-    if (disabled || !effectiveCanReindex || reindexLockRef.current) return;
-    reindexLockRef.current = true;
-    setReindexing(true);
-    try {
-      const res = await reindexCloudDocFolder(folderId, { force: true });
-      if (!mountedRef.current) return;
-      onNotice?.({
-        kind: res.failed > 0 ? 'warn' : 'info',
-        text: t('cloud_docs.knowledge_search.reindex_done', 'Indexed {{indexed}}, lexical-only {{lexicalOnly}}, failed {{failed}}', {
-          indexed: res.indexed,
-          lexicalOnly: res.lexicalOnly,
-          failed: res.failed,
-        }),
-      });
-      await fetchIndexStatus();
-      if (uiMode === 'content' && query.trim()) {
-        await executeSearch(query, searchMode, scopeCurrentFolder);
+    if (disabled || !effectiveCanReindex) return;
+    const targetFolderId = folderId;
+    const targetScopeKey = accountScopeKey;
+    await runCloudDocKnowledgeActionLocked('folder_reindex', targetFolderId, targetScopeKey, async () => {
+      try {
+        const res = await reindexCloudDocFolder(targetFolderId, { force: true });
+        if (!mountedRef.current) return;
+        onNotice?.({
+          kind: res.failed > 0 ? 'warn' : 'info',
+          text: t('cloud_docs.knowledge_search.reindex_done', 'Indexed {{indexed}}, lexical-only {{lexicalOnly}}, failed {{failed}}', {
+            indexed: res.indexed,
+            lexicalOnly: res.lexicalOnly,
+            failed: res.failed,
+          }),
+        });
+        // Bump nonces only — never invoke executeSearch/fetchIndexStatus from stale closure values.
+        setStatusRefreshNonce((n) => n + 1);
+        setSearchRefreshNonce((n) => n + 1);
+      } catch (err) {
+        if (!mountedRef.current) return;
+        onNotice?.({
+          kind: 'error',
+          text: err instanceof Error ? err.message : t('cloud_docs.knowledge_search.reindex_failed', 'Failed to rebuild vector index'),
+        });
       }
-    } catch (err) {
-      if (!mountedRef.current) return;
-      onNotice?.({
-        kind: 'error',
-        text: err instanceof Error ? err.message : t('cloud_docs.knowledge_search.reindex_failed', 'Failed to rebuild vector index'),
-      });
-    } finally {
-      reindexLockRef.current = false;
-      if (mountedRef.current) setReindexing(false);
-    }
+    });
   };
 
   const handleGenerateWiki = async () => {
-    if (disabled || !effectiveCanWiki || wikiLockRef.current) return;
-    wikiLockRef.current = true;
-    setGeneratingWiki(true);
-    try {
-      const res = await generateCloudDocFolderWikiIndex(folderId);
-      if (!mountedRef.current) return;
-      const actionText = res.action === CLOUD_DOC_WIKI_ACTIONS.CREATED
-        ? t('cloud_docs.knowledge_search.wiki_created', 'Created folder Wiki index "{{name}}"', { name: res.doc.name })
-        : t('cloud_docs.knowledge_search.wiki_updated', 'Updated folder Wiki index "{{name}}"', { name: res.doc.name });
-      onNotice?.({ kind: 'info', text: actionText });
-      await Promise.resolve(onRefreshDocs());
-      await fetchIndexStatus();
-      onOpenDoc(res.doc.id);
-    } catch (err) {
-      if (!mountedRef.current) return;
-      onNotice?.({
-        kind: 'error',
-        text: err instanceof Error ? err.message : t('cloud_docs.knowledge_search.wiki_failed', 'Failed to generate folder Wiki index'),
-      });
-    } finally {
-      wikiLockRef.current = false;
-      if (mountedRef.current) setGeneratingWiki(false);
-    }
+    if (disabled || !effectiveCanWiki) return;
+    const targetFolderId = folderId;
+    const targetScopeKey = accountScopeKey;
+    const capturedScope = `${targetScopeKey}\0${targetFolderId ?? ''}`;
+    await runCloudDocKnowledgeActionLocked('folder_wiki', targetFolderId, targetScopeKey, async () => {
+      try {
+        const res = await generateCloudDocFolderWikiIndex(targetFolderId);
+        if (!mountedRef.current) return;
+        const actionText = res.action === CLOUD_DOC_WIKI_ACTIONS.CREATED
+          ? t('cloud_docs.knowledge_search.wiki_created', 'Created folder Wiki index "{{name}}"', { name: res.doc.name })
+          : t('cloud_docs.knowledge_search.wiki_updated', 'Updated folder Wiki index "{{name}}"', { name: res.doc.name });
+        onNotice?.({ kind: 'info', text: actionText });
+        await Promise.resolve(onRefreshDocs());
+        if (!mountedRef.current || activeScopeRef.current !== capturedScope) return;
+        setStatusRefreshNonce((n) => n + 1);
+        setSearchRefreshNonce((n) => n + 1);
+        onOpenDoc(res.doc.id);
+      } catch (err) {
+        if (!mountedRef.current) return;
+        onNotice?.({
+          kind: 'error',
+          text: err instanceof Error ? err.message : t('cloud_docs.knowledge_search.wiki_failed', 'Failed to generate folder Wiki index'),
+        });
+      }
+    });
   };
 
   const indexedCount = status?.counts[CLOUD_DOC_VECTOR_INDEX_STATUSES.INDEXED] ?? 0;

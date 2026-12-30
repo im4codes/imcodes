@@ -6,6 +6,7 @@
  */
 
 import { apiFetch } from './api.js';
+import { registerTestCacheReset } from './test-cache-reset-registry.js';
 import {
   CLOUD_DOC_INDEX_STATUS_API_PATH,
   CLOUD_DOC_ROOT_FOLDER_KEY,
@@ -24,6 +25,70 @@ import {
   type CloudDocWikiIndexRequest,
   type CloudDocWikiIndexResponse,
 } from '@shared/cloud-doc-search.js';
+
+export type CloudDocKnowledgeActionKind = 'doc_reindex' | 'folder_reindex' | 'folder_wiki';
+
+const inFlightKnowledgeLocks = new Set<string>();
+const knowledgeLockListeners = new Set<() => void>();
+
+function notifyKnowledgeLockListeners(): void {
+  for (const listener of [...knowledgeLockListeners]) {
+    listener();
+  }
+}
+
+function buildKnowledgeLockKey(
+  kind: CloudDocKnowledgeActionKind,
+  targetId: string | null | undefined,
+  scopeKey?: string | null,
+): string {
+  const scope = scopeKey && scopeKey.trim() ? scopeKey.trim() : 'primary';
+  const target = targetId && targetId.trim() ? targetId.trim() : CLOUD_DOC_ROOT_FOLDER_KEY;
+  return `${scope}\0${kind}\0${target}`;
+}
+
+export function isCloudDocKnowledgeActionInFlight(
+  kind: CloudDocKnowledgeActionKind,
+  targetId: string | null | undefined,
+  scopeKey?: string | null,
+): boolean {
+  return inFlightKnowledgeLocks.has(buildKnowledgeLockKey(kind, targetId, scopeKey));
+}
+
+export function subscribeCloudDocKnowledgeActionLocks(listener: () => void): () => void {
+  knowledgeLockListeners.add(listener);
+  return () => {
+    knowledgeLockListeners.delete(listener);
+  };
+}
+
+export async function runCloudDocKnowledgeActionLocked<T>(
+  kind: CloudDocKnowledgeActionKind,
+  targetId: string | null | undefined,
+  scopeKey: string | null | undefined,
+  fn: () => Promise<T>,
+): Promise<{ skipped: true } | { skipped: false; value: T }> {
+  const key = buildKnowledgeLockKey(kind, targetId, scopeKey);
+  if (inFlightKnowledgeLocks.has(key)) {
+    return { skipped: true };
+  }
+  inFlightKnowledgeLocks.add(key);
+  notifyKnowledgeLockListeners();
+  try {
+    const value = await fn();
+    return { skipped: false, value };
+  } finally {
+    inFlightKnowledgeLocks.delete(key);
+    notifyKnowledgeLockListeners();
+  }
+}
+
+export function resetCloudDocKnowledgeLocksForTests(): void {
+  inFlightKnowledgeLocks.clear();
+  knowledgeLockListeners.clear();
+}
+
+registerTestCacheReset('cloud-docs-knowledge-locks', resetCloudDocKnowledgeLocksForTests);
 
 export interface SearchCloudDocsParams {
   query: string;
@@ -105,14 +170,18 @@ export async function runCloudDocReindexWithNotice(
   t: (key: string, fallback: string, vars?: Record<string, unknown>) => string,
   onNotice: (notice: { kind: 'info' | 'warn' | 'error'; text: string }) => void,
   onDone?: () => void,
-): Promise<void> {
-  try {
-    const res = await reindexCloudDoc(docId, { force: true });
-    onDone?.();
-    onNotice({ kind: res.failed > 0 ? 'warn' : 'info', text: t('cloud_docs.knowledge_search.reindex_done', 'Indexed {{indexed}}, lexical-only {{lexicalOnly}}, failed {{failed}}', { indexed: res.indexed, lexicalOnly: res.lexicalOnly, failed: res.failed }) });
-  } catch (err) {
-    onNotice({ kind: 'error', text: err instanceof Error ? err.message : t('cloud_docs.knowledge_search.reindex_failed', 'Failed to rebuild vector index') });
-  }
+  scopeKey?: string | null,
+): Promise<boolean> {
+  const locked = await runCloudDocKnowledgeActionLocked('doc_reindex', docId, scopeKey, async () => {
+    try {
+      const res = await reindexCloudDoc(docId, { force: true });
+      onDone?.();
+      onNotice({ kind: res.failed > 0 ? 'warn' : 'info', text: t('cloud_docs.knowledge_search.reindex_done', 'Indexed {{indexed}}, lexical-only {{lexicalOnly}}, failed {{failed}}', { indexed: res.indexed, lexicalOnly: res.lexicalOnly, failed: res.failed }) });
+    } catch (err) {
+      onNotice({ kind: 'error', text: err instanceof Error ? err.message : t('cloud_docs.knowledge_search.reindex_failed', 'Failed to rebuild vector index') });
+    }
+  });
+  return !locked.skipped;
 }
 
 export async function runCloudDocFolderWikiWithNotice(
@@ -120,12 +189,16 @@ export async function runCloudDocFolderWikiWithNotice(
   t: (key: string, fallback: string, vars?: Record<string, unknown>) => string,
   onNotice: (notice: { kind: 'info' | 'warn' | 'error'; text: string }) => void,
   onAfter: (docId: string) => Promise<void> | void,
-): Promise<void> {
-  try {
-    const res = await generateCloudDocFolderWikiIndex(folderId);
-    onNotice({ kind: 'info', text: t(res.action === CLOUD_DOC_WIKI_ACTIONS.CREATED ? 'cloud_docs.knowledge_search.wiki_created' : 'cloud_docs.knowledge_search.wiki_updated', res.doc.name, { name: res.doc.name }) });
-    await onAfter(res.doc.id);
-  } catch (err) {
-    onNotice({ kind: 'error', text: err instanceof Error ? err.message : t('cloud_docs.knowledge_search.wiki_failed', 'Failed to generate folder Wiki index') });
-  }
+  scopeKey?: string | null,
+): Promise<boolean> {
+  const locked = await runCloudDocKnowledgeActionLocked('folder_wiki', folderId, scopeKey, async () => {
+    try {
+      const res = await generateCloudDocFolderWikiIndex(folderId);
+      onNotice({ kind: 'info', text: t(res.action === CLOUD_DOC_WIKI_ACTIONS.CREATED ? 'cloud_docs.knowledge_search.wiki_created' : 'cloud_docs.knowledge_search.wiki_updated', res.doc.name, { name: res.doc.name }) });
+      await onAfter(res.doc.id);
+    } catch (err) {
+      onNotice({ kind: 'error', text: err instanceof Error ? err.message : t('cloud_docs.knowledge_search.wiki_failed', 'Failed to generate folder Wiki index') });
+    }
+  });
+  return !locked.skipped;
 }
