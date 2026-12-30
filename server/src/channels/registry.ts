@@ -8,6 +8,10 @@ import { feishuChannelPlugin } from './plugins/feishu.js';
 import { dingtalkChannelPlugin } from './plugins/dingtalk.js';
 import { wecomChannelPlugin } from './plugins/wecom.js';
 import { slackChannelPlugin } from './plugins/slack.js';
+import { emailChannelPlugin } from './plugins/email.js';
+import { teamsChannelPlugin } from './plugins/teams.js';
+import { mattermostChannelPlugin } from './plugins/mattermost.js';
+import { matrixChannelPlugin } from './plugins/matrix.js';
 
 const builtins: readonly ServerChannelPlugin[] = [
   telegramChannelPlugin,
@@ -16,6 +20,10 @@ const builtins: readonly ServerChannelPlugin[] = [
   dingtalkChannelPlugin,
   wecomChannelPlugin,
   slackChannelPlugin,
+  emailChannelPlugin,
+  teamsChannelPlugin,
+  mattermostChannelPlugin,
+  matrixChannelPlugin,
   customBridgePlugin,
   genericWebhookPlugin,
 ];

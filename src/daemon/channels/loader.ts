@@ -9,6 +9,9 @@ import { discordLongConnPlugin } from './plugins/discord-long-conn.js';
 import { feishuLongConnPlugin } from './plugins/feishu.js';
 import { dingtalkLongConnPlugin } from './plugins/dingtalk.js';
 import { slackLongConnPlugin } from './plugins/slack.js';
+import { emailLongConnPlugin } from './plugins/email.js';
+import { mattermostLongConnPlugin } from './plugins/mattermost.js';
+import { matrixLongConnPlugin } from './plugins/matrix.js';
 import logger from '../../util/logger.js';
 
 const builtins: readonly DaemonChannelPlugin[] = [
@@ -17,6 +20,9 @@ const builtins: readonly DaemonChannelPlugin[] = [
   feishuLongConnPlugin,
   dingtalkLongConnPlugin,
   slackLongConnPlugin,
+  emailLongConnPlugin,
+  mattermostLongConnPlugin,
+  matrixLongConnPlugin,
 ];
 
 const BUILTIN_IDS = new Set<string>([
