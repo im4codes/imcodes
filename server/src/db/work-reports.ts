@@ -51,7 +51,9 @@ import {
 import {
   acquireWorkReportCoalesceLock,
   findCoalesceWorkReportCandidate,
+  normalizeAutoCoalesceReportedAt,
   normalizeWorkReportTitleForCoalesce,
+  shouldAttemptWorkReportCoalesce,
 } from '../work-reports/submission-guard.js';
 import type { Database } from './client.js';
 
@@ -1040,9 +1042,11 @@ export async function createOrUpsertWorkReport(
           starred ? WORK_REPORT_REVIEW_STATUSES.STARRED : WORK_REPORT_REVIEW_STATUSES.UNREAD
         );
         const userNote = input.userNote?.trim() ?? '';
-        const reportedAt = typeof input.reportedAt === 'number' && Number.isFinite(input.reportedAt)
-          ? Math.trunc(input.reportedAt)
-          : now;
+        const reportedAt = shouldAttemptWorkReportCoalesce(input)
+          ? normalizeAutoCoalesceReportedAt(input.reportedAt, now)
+          : (typeof input.reportedAt === 'number' && Number.isFinite(input.reportedAt)
+              ? Math.trunc(input.reportedAt)
+              : now);
         const inserted = await tx.queryOne<WorkReportRow>(
           `INSERT INTO work_reports (
              id, user_id, server_id, server_name, session_name, session_label,
@@ -1138,9 +1142,11 @@ export async function createOrUpsertWorkReport(
       }
       const reviewChanged = nextReviewStatus !== existing.review_status;
 
-      const incomingReportedAt = typeof input.reportedAt === 'number' && Number.isFinite(input.reportedAt)
-        ? Math.trunc(input.reportedAt)
-        : now;
+      const incomingReportedAt = coalesced
+        ? normalizeAutoCoalesceReportedAt(input.reportedAt, now)
+        : (typeof input.reportedAt === 'number' && Number.isFinite(input.reportedAt)
+            ? Math.trunc(input.reportedAt)
+            : now);
       // Ignore delayed out-of-order reports inside the 24h window so older payloads never overwrite newer cards.
       if (coalesced && incomingReportedAt < toNumber(existing.reported_at)) {
         const [hydrated] = await hydrateRows(tx, userId, [existing], emptyExtra);

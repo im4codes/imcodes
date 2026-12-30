@@ -329,6 +329,14 @@ describe('work-reports submission guard', () => {
         summary: '二期设备已上架，等待割接窗口',
       },
       {
+        sourceKind: WORK_REPORT_SOURCE_KINDS.CRON_JOB,
+        category: WORK_REPORT_CATEGORIES.DIGEST,
+        outcome: WORK_REPORT_OUTCOMES.SUCCESS,
+        title: '每日支付队列健康简报',
+        summary: '支付处理正常，积压已清零',
+        dedupKey: 'supervision-payments-queue',
+      },
+      {
         sourceKind: WORK_REPORT_SOURCE_KINDS.MCP,
         category: WORK_REPORT_CATEGORIES.PUBLISH_REPORT,
         outcome: WORK_REPORT_OUTCOMES.SUCCESS,
@@ -410,6 +418,30 @@ describe('work-reports submission guard', () => {
         outcome: WORK_REPORT_OUTCOMES.SUCCESS,
         title: '上海上线完成',
         dedupKey: 'delivery-execution-bbb222222222',
+      },
+    )).toBeNull();
+
+    // An incident_alert must NEVER overwrite a completed task_result milestone sharing a volatile stem.
+    expect(findCoalesceCandidate(
+      [{ dedup_key: 'delivery-execution-aaaaaaaa', title: '广州上线完成', category: 'task_result', outcome: 'success' }],
+      {
+        sourceKind: WORK_REPORT_SOURCE_KINDS.CRON_JOB,
+        category: WORK_REPORT_CATEGORIES.INCIDENT_ALERT,
+        outcome: WORK_REPORT_OUTCOMES.BLOCKED,
+        title: '上海发布阻塞',
+        dedupKey: 'delivery-execution-bbbbbbbb',
+      },
+    )).toBeNull();
+
+    // Reverse direction: a completed task_result must NOT overwrite an incident_alert with a different title.
+    expect(findCoalesceCandidate(
+      [{ dedup_key: 'delivery-execution-aaaaaaaa', title: '上海发布阻塞', category: 'incident_alert', outcome: 'blocked' }],
+      {
+        sourceKind: WORK_REPORT_SOURCE_KINDS.CRON_JOB,
+        category: WORK_REPORT_CATEGORIES.TASK_RESULT,
+        outcome: WORK_REPORT_OUTCOMES.SUCCESS,
+        title: '广州上线完成',
+        dedupKey: 'delivery-execution-bbbbbbbb',
       },
     )).toBeNull();
   });
@@ -751,6 +783,49 @@ describe('work-reports submission guard', () => {
       expect(rows).toHaveLength(2);
       expect(currentCard.reported_at).toBe(t30);
       expect(currentCard.review_status).toBe('read');
+
+      // 6) Client clock +6m ahead must be clamped to server now so a normal report 1s later
+      //    still finds the same card instead of spawning a duplicate and re-notifying.
+      const tSkewNow = t30 + 10_000;
+      vi.setSystemTime(tSkewNow);
+      const rFast = await app.request(WORK_REPORTS_API_PATH, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          serverId: 'srv-gz',
+          sessionName: 'deck_ops_brain',
+          sourceKind: 'cron_job',
+          category: 'incident_alert',
+          outcome: 'blocked',
+          title: '广州节点带宽跌落',
+          summary: '快时钟上报',
+          reportedAt: tSkewNow + 6 * 60_000,
+        }),
+      });
+      expect(rFast.status).toBe(200);
+      expect(currentCard.reported_at).toBe(tSkewNow);
+      expect(rows).toHaveLength(2);
+
+      vi.setSystemTime(tSkewNow + 1000);
+      const rAfterFast = await app.request(WORK_REPORTS_API_PATH, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          serverId: 'srv-gz',
+          sessionName: 'deck_ops_brain',
+          sourceKind: 'cron_job',
+          category: 'incident_alert',
+          outcome: 'blocked',
+          title: '广州节点带宽跌落',
+          summary: '正常时钟续报',
+          reportedAt: tSkewNow + 1000,
+        }),
+      });
+      expect(rAfterFast.status).toBe(200);
+      expect(rows).toHaveLength(2);
+      expect(currentCard.summary).toBe('正常时钟续报');
+      expect(currentCard.reported_at).toBe(tSkewNow + 1000);
+      expect(dispatchMock).toHaveBeenCalledTimes(2); // initial + historical backfill only
     } finally {
       vi.useRealTimers();
     }

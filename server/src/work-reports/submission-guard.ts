@@ -34,7 +34,7 @@ const AMBIGUOUS_SUPERVISION_PREFIXES: readonly string[] = [
 ];
 
 const AMBIGUOUS_SUPERVISION_CUE_RE =
-  /phase|census|heartbeat|keepalive|(?:^|[:\-_])hb(?:$|[:\-_])|queue|普查|巡检|心跳|并发|排队|阶段推进|任务监督|配对|pair_list|awaiting_brain_decision|execution_pool/i;
+  /census|heartbeat|keepalive|(?:^|[:\-_])hb(?:$|[:\-_])|phase|pair[\s_-]*(?:census|queue)|pair_list|awaiting_brain_decision|execution_pool|配对|任务对|任务监督|监督心跳|监督巡检|运行任务监督/i;
 
 const PROTECTED_BUSINESS_CATEGORIES: ReadonlySet<string> = new Set([
   WORK_REPORT_CATEGORIES.INCIDENT_ALERT,
@@ -123,8 +123,7 @@ export function classifyInternalSupervisionReportNoise(
     const cueText = `${rawDedup}\n${text}`;
     if (
       AMBIGUOUS_SUPERVISION_CUE_RE.test(cueText)
-      || INTERNAL_ORCHESTRATION_SUBJECT_RE.test(text)
-      || INTERNAL_ORCHESTRATION_STATE_RE.test(text)
+      || (INTERNAL_ORCHESTRATION_SUBJECT_RE.test(text) && INTERNAL_ORCHESTRATION_STATE_RE.test(text))
     ) {
       return { blocked: true, reason: INTERNAL_WORK_REPORT_NOISE_REASON };
     }
@@ -221,16 +220,18 @@ export function findCoalesceCandidate<T extends CoalesceCandidateRow>(
     for (const row of candidates) {
       const rowStem = extractDedupKeyStem(row.dedup_key);
       if (rowStem && rowStem === incomingVolatileStem) {
-        const isNonAlertMilestone =
-          !ALERT_OUTCOMES.has(nextOutcome)
-          && !ALERT_OUTCOMES.has(row.outcome)
-          && (
-            nextCategory === WORK_REPORT_CATEGORIES.TASK_RESULT
-            || row.category === WORK_REPORT_CATEGORIES.TASK_RESULT
-            || nextCategory === WORK_REPORT_CATEGORIES.PUBLISH_REPORT
-            || row.category === WORK_REPORT_CATEGORIES.PUBLISH_REPORT
-          );
-        if (isNonAlertMilestone) {
+        const categoryMatches =
+          row.category === nextCategory
+          || (PERIODIC_CATEGORIES.has(row.category) && PERIODIC_CATEGORIES.has(nextCategory));
+        if (!categoryMatches) continue;
+        const involvesCompletedMilestone =
+          (!ALERT_OUTCOMES.has(row.outcome)
+            && (row.category === WORK_REPORT_CATEGORIES.TASK_RESULT
+              || row.category === WORK_REPORT_CATEGORIES.PUBLISH_REPORT))
+          || (!ALERT_OUTCOMES.has(nextOutcome)
+            && (nextCategory === WORK_REPORT_CATEGORIES.TASK_RESULT
+              || nextCategory === WORK_REPORT_CATEGORIES.PUBLISH_REPORT));
+        if (involvesCompletedMilestone) {
           const rowTitle = normalizeWorkReportTitleForCoalesce(row.title);
           if (!normalizedTitle || rowTitle !== normalizedTitle) continue;
         }
@@ -262,6 +263,20 @@ export function findCoalesceCandidate<T extends CoalesceCandidateRow>(
 }
 
 const FUTURE_CLOCK_SKEW_SLACK_MS = 5 * 60 * 1000;
+
+/**
+ * Normalizes event timestamps on the auto-coalesce path: preserves historical timestamps
+ * (`<= now`) for ordering and backfill detection while clamping future-skewed timestamps
+ * (`> now`) to server `now` so a fast client clock can never push a card out of the 24h window.
+ */
+export function normalizeAutoCoalesceReportedAt(
+  rawReportedAt: number | undefined,
+  now: number,
+): number {
+  if (typeof rawReportedAt !== 'number' || !Number.isFinite(rawReportedAt)) return now;
+  const truncated = Math.trunc(rawReportedAt);
+  return truncated > now ? now : truncated;
+}
 
 export function buildWorkReportCoalesceLockKey(
   userId: string,
