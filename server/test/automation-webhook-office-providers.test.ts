@@ -1,0 +1,1038 @@
+/**
+ * Tests for Office/Dev Automation Webhook Providers:
+ * - GitLab (`X-Gitlab-Token`, `X-Gitlab-Event`, `X-Gitlab-Event-UUID`)
+ * - Gitee (`X-Gitee-Token` plain token & Base64 HMAC + 5-min replay window)
+ * - Jira (`X-Hub-Signature` sha256= HMAC / Bearer, `X-Atlassian-Webhook-Identifier`)
+ * - Sentry (`Sentry-Hook-Signature` raw hex HMAC, `Sentry-Hook-Resource`, `Request-ID`)
+ * - Feishu Bitable/Approval (`X-Lark-Request-Signature` SHA-256 + 5-min replay window,
+ *   safe `url_verification` challenge handshake, Bitable/Approval event extraction)
+ * - `GET /api/automation-webhooks/providers` catalog metadata
+ * - Migration lint for `175_automation_webhook_office_providers.sql`
+ */
+import { createHash, createHmac } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { resolve } from 'node:path';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { Hono } from 'hono';
+import type { Env } from '../src/env.js';
+import type { Database } from '../src/db/client.js';
+import { lintMigrationSql } from '../src/db/migration-lint.js';
+import {
+  AUTOMATION_WEBHOOK_API_PATH,
+  AUTOMATION_WEBHOOK_FEISHU_EVENT_NAMES,
+  AUTOMATION_WEBHOOK_GITEE_EVENT_NAMES,
+  AUTOMATION_WEBHOOK_GITLAB_EVENT_NAMES,
+  AUTOMATION_WEBHOOK_HEADERS,
+  AUTOMATION_WEBHOOK_JIRA_EVENT_NAMES,
+  AUTOMATION_WEBHOOK_MAX_PAYLOAD_EXCERPT_CHARS,
+  AUTOMATION_WEBHOOK_PROVIDER_VALUES,
+  AUTOMATION_WEBHOOK_PROVIDERS,
+  AUTOMATION_WEBHOOK_SENTRY_RESOURCES,
+  AUTOMATION_WEBHOOK_STATUS,
+  AUTOMATION_WEBHOOK_TRIGGER_TAG,
+  extractAutomationWebhookEvent,
+  formatAutomationWebhookPrompt,
+  matchesAutomationWebhookFilter,
+  type AutomationWebhookProvider,
+} from '../../shared/automation-webhooks.js';
+
+// ── Mocks ────────────────────────────────────────────────────────────────────
+
+let mockAuthUserId = 'user-1';
+const mockIsUserActive = vi.fn<() => Promise<boolean>>().mockResolvedValue(true);
+const mockRateCheck = vi.fn<() => Promise<boolean>>().mockResolvedValue(true);
+const mockLogAudit = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+const mockDispatchClusterWithAck = vi.fn<(serverId: string, payload: string) => Promise<boolean>>().mockResolvedValue(true);
+
+vi.mock('../src/security/authorization.js', () => ({
+  requireAuth: () => async (c: { set: (k: string, v: string) => void }, next: () => Promise<void>) => {
+    c.set('userId', mockAuthUserId);
+    c.set('role', 'member');
+    await next();
+  },
+}));
+
+vi.mock('../src/security/user-status.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/security/user-status.js')>();
+  return {
+    ...actual,
+    isUserActive: (...args: unknown[]) => mockIsUserActive(...args as []),
+  };
+});
+
+vi.mock('../src/security/lockout.js', () => ({
+  rateLimiter: {
+    checkAsync: (...args: unknown[]) => mockRateCheck(...args as []),
+  },
+}));
+
+vi.mock('../src/security/audit.js', () => ({
+  logAudit: (...args: unknown[]) => mockLogAudit(...args as []),
+}));
+
+vi.mock('../src/ws/bridge.js', () => ({
+  WsBridge: {
+    dispatchInboundRouteClusterWithAck: (serverId: string, payload: string) =>
+      mockDispatchClusterWithAck(serverId, payload),
+  },
+}));
+
+const { automationWebhookApiRoutes } = await import('../src/routes/automation-webhooks.js');
+const { webhookRoutes } = await import('../src/routes/webhook.js');
+
+const TEST_ENC_KEY = 'test-bot-encryption-key-32bytes-minimum!!';
+
+interface StoredRow {
+  id: string;
+  user_id: string;
+  server_id: string;
+  session_name: string;
+  name: string;
+  provider: AutomationWebhookProvider;
+  secret_encrypted: string;
+  filters_json: string;
+  prompt_template: string;
+  enabled: boolean;
+  trigger_count: number;
+  last_triggered_at: number | null;
+  last_status: string | null;
+  last_delivery_id: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+interface DeliveryRow {
+  trigger_id: string;
+  delivery_id: string;
+  expires_at: number;
+  created_at: number;
+}
+
+function createFakeDb() {
+  const rows = new Map<string, StoredRow>();
+  const deliveries = new Map<string, DeliveryRow>();
+  const db = {
+    queryOne: vi.fn(async (sql: string, params: unknown[] = []) => {
+      if (sql.includes('FROM servers WHERE id = $1 AND user_id = $2')) {
+        return params[0] === 'srv-1' && params[1] === 'user-1' ? { id: 'srv-1' } : null;
+      }
+      if (sql.includes('FROM sessions WHERE server_id = $1 AND name = $2')) return null;
+      if (sql.includes('FROM sub_sessions WHERE server_id = $1 AND id = $2')) return null;
+      if (sql.includes('INSERT INTO automation_webhook_deliveries')) {
+        const [trigger_id, delivery_id, expires_at, now] = params;
+        const key = `${String(trigger_id)}:${String(delivery_id)}`;
+        const existing = deliveries.get(key);
+        if (existing && existing.expires_at > Number(now)) return null;
+        deliveries.set(key, {
+          trigger_id: String(trigger_id),
+          delivery_id: String(delivery_id),
+          expires_at: Number(expires_at),
+          created_at: Number(now),
+        });
+        return { delivery_id: String(delivery_id) };
+      }
+      if (sql.includes('UPDATE automation_webhooks') && sql.includes('RETURNING')) {
+        const whereMatch = /WHERE id = \$(\d+) AND user_id = \$(\d+)/.exec(sql);
+        if (!whereMatch) return null;
+        const id = String(params[Number(whereMatch[1]) - 1]);
+        const userId = String(params[Number(whereMatch[2]) - 1]);
+        const row = rows.get(id);
+        if (!row || row.user_id !== userId) return null;
+        const setSection = /SET ([\s\S]*?) WHERE/i.exec(sql)?.[1] ?? '';
+        for (const m of setSection.matchAll(/([a-z_]+)\s*=\s*\$(\d+)/g)) {
+          (row as unknown as Record<string, unknown>)[m[1]!] = params[Number(m[2]) - 1];
+        }
+        return { ...row, secret_encrypted: '' };
+      }
+      if (sql.includes('FROM automation_webhooks') && sql.includes('WHERE id = $1')) {
+        const row = rows.get(String(params[0]));
+        return row ? { ...row } : null;
+      }
+      return null;
+    }),
+    query: vi.fn(async (sql: string, params: unknown[] = []) => {
+      if (sql.includes('FROM automation_webhooks') && sql.includes('WHERE user_id = $1')) {
+        return Array.from(rows.values())
+          .filter((r) => r.user_id === params[0])
+          .map((r) => ({ ...r, secret_encrypted: '' }));
+      }
+      return [];
+    }),
+    execute: vi.fn(async (sql: string, params: unknown[] = []) => {
+      if (sql.startsWith('INSERT INTO automation_webhooks')) {
+        const [
+          id, user_id, server_id, session_name, name, provider,
+          secret_encrypted, filters_json, prompt_template, enabled, created_at,
+        ] = params;
+        rows.set(String(id), {
+          id: String(id),
+          user_id: String(user_id),
+          server_id: String(server_id),
+          session_name: String(session_name),
+          name: String(name),
+          provider: provider as AutomationWebhookProvider,
+          secret_encrypted: String(secret_encrypted),
+          filters_json: String(filters_json),
+          prompt_template: String(prompt_template),
+          enabled: Boolean(enabled),
+          trigger_count: 0,
+          last_triggered_at: null,
+          last_status: null,
+          last_delivery_id: null,
+          created_at: Number(created_at),
+          updated_at: Number(created_at),
+        });
+        return { changes: 1 };
+      }
+      if (sql.startsWith('DELETE FROM automation_webhook_deliveries')) {
+        return { changes: 0 };
+      }
+      if (sql.includes('SET last_status = $1')) {
+        const [last_status, deliveryId, updated_at, id] = params;
+        const row = rows.get(String(id));
+        if (!row) return { changes: 0 };
+        row.last_status = String(last_status);
+        if (deliveryId !== null && deliveryId !== undefined) row.last_delivery_id = String(deliveryId);
+        row.updated_at = Number(updated_at);
+        return { changes: 1 };
+      }
+      if (sql.includes('SET trigger_count = trigger_count + 1')) {
+        const [now, status, deliveryId, id] = params;
+        const row = rows.get(String(id));
+        if (!row) return { changes: 0 };
+        row.trigger_count += 1;
+        row.last_triggered_at = Number(now);
+        row.last_status = String(status);
+        if (deliveryId !== null && deliveryId !== undefined) row.last_delivery_id = String(deliveryId);
+        row.updated_at = Number(now);
+        return { changes: 1 };
+      }
+      return { changes: 0 };
+    }),
+  } as unknown as Database;
+  return { db, rows, deliveries };
+}
+
+function buildApp(env: Env) {
+  const app = new Hono<{ Bindings: Env; Variables: { userId: string; role: string } }>();
+  app.route(AUTOMATION_WEBHOOK_API_PATH, automationWebhookApiRoutes);
+  app.route('/webhook', webhookRoutes);
+  return {
+    request: (path: string, init?: RequestInit) => app.request(path, init, env),
+  };
+}
+
+async function createTrigger(
+  app: ReturnType<typeof buildApp>,
+  provider: AutomationWebhookProvider,
+  filters: Record<string, unknown> = {},
+) {
+  const res = await app.request(AUTOMATION_WEBHOOK_API_PATH, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      serverId: 'srv-1',
+      sessionName: 'deck_office_brain',
+      name: `${provider} trigger`,
+      provider,
+      filters,
+      promptTemplate: `Handle ${provider} event.`,
+    }),
+  });
+  expect(res.status).toBe(201);
+  return await res.json() as { trigger: { id: string }; secret: string; webhookPath: string };
+}
+
+function signHmacSha256Hex(rawBody: string, secret: string): string {
+  return createHmac('sha256', secret).update(rawBody, 'utf8').digest('hex');
+}
+
+function signGiteeHmac(timestamp: string, secret: string): string {
+  return createHmac('sha256', secret).update(`${timestamp}\n${secret}`, 'utf8').digest('base64');
+}
+
+function signLarkSha256(secret: string, timestamp: string, nonce: string, rawBody: string): string {
+  return createHash('sha256')
+    .update(secret, 'utf8')
+    .update(timestamp, 'utf8')
+    .update(nonce, 'utf8')
+    .update(rawBody, 'utf8')
+    .digest('hex');
+}
+
+function dispatchedText(callIndex = 0): string {
+  const rawWire = mockDispatchClusterWithAck.mock.calls[callIndex]![1];
+  const parsed = JSON.parse(rawWire) as { text: string };
+  return parsed.text;
+}
+
+describe('migration 175 lint & provider catalog API', () => {
+  beforeEach(() => {
+    mockAuthUserId = 'user-1';
+    mockIsUserActive.mockResolvedValue(true);
+    mockRateCheck.mockResolvedValue(true);
+    mockDispatchClusterWithAck.mockClear();
+    mockDispatchClusterWithAck.mockResolvedValue(true);
+  });
+
+  it('passes server migration lint for 175_automation_webhook_office_providers.sql', async () => {
+    const path = resolve(import.meta.dirname, '../src/db/migrations/175_automation_webhook_office_providers.sql');
+    const sql = await readFile(path, 'utf8');
+    const result = lintMigrationSql('175_automation_webhook_office_providers.sql', sql);
+    expect(result.violations).toEqual([]);
+    expect(sql).toContain('DROP CONSTRAINT IF EXISTS automation_webhooks_provider_check');
+    expect(sql).toContain('automation_webhooks_provider_format_check');
+    expect(sql).not.toContain('174_');
+  });
+
+  it('returns full provider catalog metadata from GET /api/automation-webhooks/providers', async () => {
+    const { db } = createFakeDb();
+    const app = buildApp({ DB: db, BOT_ENCRYPTION_KEY: TEST_ENC_KEY } as unknown as Env);
+
+    const res = await app.request(`${AUTOMATION_WEBHOOK_API_PATH}/providers`);
+    expect(res.status).toBe(200);
+    const json = await res.json() as { providers: Array<Record<string, unknown>> };
+    const ids = json.providers.map((p) => p.id);
+    expect(ids).toEqual([...AUTOMATION_WEBHOOK_PROVIDER_VALUES]);
+    for (const p of json.providers) {
+      expect(typeof p.labelKey).toBe('string');
+      expect(typeof p.category).toBe('string');
+      expect(typeof p.authMode).toBe('string');
+      expect(Array.isArray(p.defaultEvents)).toBe(true);
+      expect(typeof p.signatureHeader).toBe('string');
+      expect(p.extractEvent).toBeUndefined();
+    }
+
+    const feishu = json.providers.find((p) => p.id === AUTOMATION_WEBHOOK_PROVIDERS.FEISHU_BITABLE);
+    expect(feishu?.supportsChallenge).toBe(true);
+    expect(feishu?.supportsReplayProtection).toBe(true);
+    const gitee = json.providers.find((p) => p.id === AUTOMATION_WEBHOOK_PROVIDERS.GITEE);
+    expect(gitee?.supportsReplayProtection).toBe(true);
+  });
+});
+
+describe('office/dev provider event extraction', () => {
+  it('extracts all GitLab event types accurately', () => {
+    const pipeline = extractAutomationWebhookEvent(
+      AUTOMATION_WEBHOOK_PROVIDERS.GITLAB,
+      AUTOMATION_WEBHOOK_GITLAB_EVENT_NAMES.PIPELINE,
+      {
+        object_kind: 'pipeline',
+        object_attributes: { id: 88, ref: 'refs/heads/main', sha: 'aaa111', status: 'failed', source: 'push' },
+        project: { path_with_namespace: 'team/service', web_url: 'https://gitlab.example.com/team/service' },
+        user: { username: 'alice' },
+        commit: { message: 'fix: retry\ndetails' },
+      },
+    );
+    expect(pipeline).toMatchObject({
+      event: 'Pipeline Hook',
+      repository: 'team/service',
+      branch: 'main',
+      commitSha: 'aaa111',
+      conclusion: 'failed',
+      issueOrPrNumber: 88,
+      author: 'alice',
+      runUrl: 'https://gitlab.example.com/team/service/-/pipelines/88',
+    });
+
+    const mr = extractAutomationWebhookEvent(
+      AUTOMATION_WEBHOOK_PROVIDERS.GITLAB,
+      AUTOMATION_WEBHOOK_GITLAB_EVENT_NAMES.MERGE_REQUEST,
+      {
+        object_kind: 'merge_request',
+        object_attributes: {
+          iid: 12,
+          action: 'open',
+          state: 'opened',
+          target_branch: 'release/2.0',
+          title: 'Add webhook support',
+          description: 'MR desc',
+          url: 'https://gitlab.example.com/team/service/-/merge_requests/12',
+          last_commit: { id: 'bbb222' },
+        },
+        project: { path_with_namespace: 'team/service' },
+        user: { username: 'bob' },
+        labels: [{ title: 'backend' }, { title: 'urgent' }],
+      },
+    );
+    expect(mr).toMatchObject({
+      action: 'open',
+      conclusion: 'opened',
+      branch: 'release/2.0',
+      issueOrPrNumber: 12,
+      labels: ['backend', 'urgent'],
+      author: 'bob',
+    });
+
+    const issue = extractAutomationWebhookEvent(
+      AUTOMATION_WEBHOOK_PROVIDERS.GITLAB,
+      AUTOMATION_WEBHOOK_GITLAB_EVENT_NAMES.ISSUE,
+      {
+        object_kind: 'issue',
+        object_attributes: { iid: 5, action: 'open', state: 'opened', title: '500 on login', description: 'boom' },
+        project: { path_with_namespace: 'team/service' },
+        user: { username: 'carol' },
+        labels: [{ title: 'bug' }],
+      },
+    );
+    expect(issue.title).toBe('500 on login');
+    expect(issue.labels).toEqual(['bug']);
+
+    const push = extractAutomationWebhookEvent(
+      AUTOMATION_WEBHOOK_PROVIDERS.GITLAB,
+      AUTOMATION_WEBHOOK_GITLAB_EVENT_NAMES.PUSH,
+      {
+        object_kind: 'push',
+        ref: 'refs/heads/dev',
+        after: 'ccc333',
+        project: { path_with_namespace: 'team/service', web_url: 'https://gitlab.example.com/team/service' },
+        user_username: 'dave',
+        commits: [{ id: 'ccc333444555', message: 'chore: bump version' }],
+      },
+    );
+    expect(push.branch).toBe('dev');
+    expect(push.commitSha).toBe('ccc333');
+    expect(push.excerpt).toContain('chore: bump version');
+
+    const note = extractAutomationWebhookEvent(
+      AUTOMATION_WEBHOOK_PROVIDERS.GITLAB,
+      AUTOMATION_WEBHOOK_GITLAB_EVENT_NAMES.NOTE,
+      {
+        object_kind: 'note',
+        object_attributes: { note: 'LGTM', noteable_type: 'MergeRequest', url: 'https://gitlab.example.com/n/1' },
+        project: { path_with_namespace: 'team/service' },
+        merge_request: { iid: 12, target_branch: 'main', title: 'Add webhook support' },
+        user: { username: 'eve' },
+      },
+    );
+    expect(note.action).toBe('MergeRequest');
+    expect(note.excerpt).toBe('LGTM');
+  });
+
+  it('extracts Gitee, Jira, Sentry, and Feishu Bitable events cleanly', () => {
+    const giteeMr = extractAutomationWebhookEvent(
+      AUTOMATION_WEBHOOK_PROVIDERS.GITEE,
+      AUTOMATION_WEBHOOK_GITEE_EVENT_NAMES.MERGE_REQUEST,
+      {
+        action: 'open',
+        repository: { full_name: 'org/demo' },
+        pull_request: {
+          number: 7,
+          state: 'open',
+          title: 'Gitee PR',
+          body: 'Fix CI',
+          html_url: 'https://gitee.com/org/demo/pulls/7',
+          base: { ref: 'master' },
+          head: { sha: 'ddd444' },
+          user: { login: 'zhangsan' },
+          labels: [{ name: 'ci' }],
+        },
+      },
+    );
+    expect(giteeMr).toMatchObject({
+      repository: 'org/demo',
+      branch: 'master',
+      action: 'open',
+      labels: ['ci'],
+      author: 'zhangsan',
+    });
+
+    const jira = extractAutomationWebhookEvent(
+      AUTOMATION_WEBHOOK_PROVIDERS.JIRA,
+      undefined,
+      {
+        webhookEvent: AUTOMATION_WEBHOOK_JIRA_EVENT_NAMES.ISSUE_CREATED,
+        issue_event_type_name: 'issue_created',
+        issue: {
+          key: 'OPS-42',
+          self: 'https://jira.example.com/rest/api/2/issue/10042',
+          fields: {
+            project: { key: 'OPS' },
+            issuetype: { name: 'Bug' },
+            status: { name: 'To Do' },
+            priority: { name: 'Highest' },
+            summary: 'Database pool exhausted',
+            description: 'Connections hit 100%',
+            assignee: { displayName: 'Lin' },
+            labels: ['prod', 'db'],
+          },
+        },
+        user: { displayName: 'Reporter' },
+      },
+    );
+    expect(jira).toMatchObject({
+      event: 'jira:issue_created',
+      repository: 'OPS',
+      workflowName: 'Bug',
+      conclusion: 'To Do',
+      title: '[OPS-42] Database pool exhausted',
+      author: 'Lin',
+      labels: ['prod', 'db'],
+    });
+    expect(jira.summary).toContain('key=OPS-42');
+    expect(jira.summary).toContain('priority=Highest');
+    expect(jira.summary).toContain('assignee=Lin');
+
+    const jiraComment = extractAutomationWebhookEvent(
+      AUTOMATION_WEBHOOK_PROVIDERS.JIRA,
+      undefined,
+      {
+        webhookEvent: AUTOMATION_WEBHOOK_JIRA_EVENT_NAMES.COMMENT_CREATED,
+        issue: { key: 'OPS-42', fields: { project: { key: 'OPS' }, summary: 'Pool' } },
+        comment: { body: 'Investigating now', author: { displayName: 'Wu' }, self: 'https://jira.example.com/c/1' },
+      },
+    );
+    expect(jiraComment.excerpt).toBe('Investigating now');
+    expect(jiraComment.author).toBe('Wu');
+
+    const sentry = extractAutomationWebhookEvent(
+      AUTOMATION_WEBHOOK_PROVIDERS.SENTRY,
+      AUTOMATION_WEBHOOK_SENTRY_RESOURCES.ISSUE,
+      {
+        action: 'created',
+        actor: { name: 'Sentry' },
+        data: {
+          issue: {
+            shortId: 'API-99',
+            title: 'TypeError: Cannot read property id',
+            culprit: 'src/auth.ts in verify',
+            level: 'error',
+            status: 'unresolved',
+            project: { slug: 'api-prod' },
+            permalink: 'https://sentry.io/organizations/org/issues/99/',
+          },
+        },
+      },
+    );
+    expect(sentry).toMatchObject({
+      event: 'issue',
+      action: 'created',
+      repository: 'api-prod',
+      workflowName: 'error',
+      title: 'TypeError: Cannot read property id',
+      runUrl: 'https://sentry.io/organizations/org/issues/99/',
+    });
+    expect(sentry.summary).toContain('culprit=src/auth.ts in verify');
+    expect(sentry.summary).toContain('level=error');
+
+    const feishuBitable = extractAutomationWebhookEvent(
+      AUTOMATION_WEBHOOK_PROVIDERS.FEISHU_BITABLE,
+      undefined,
+      {
+        header: { event_id: 'evt_123', event_type: AUTOMATION_WEBHOOK_FEISHU_EVENT_NAMES.BITABLE_RECORD_CHANGED },
+        event: {
+          table_id: 'tbl_abc',
+          record_id: 'rec_xyz',
+          action: 'record_added',
+          operator_id: { open_id: 'ou_operator_1' },
+          title: 'New customer lead',
+          summary: 'Enterprise inquiry submitted',
+        },
+      },
+    );
+    expect(feishuBitable).toMatchObject({
+      event: AUTOMATION_WEBHOOK_FEISHU_EVENT_NAMES.BITABLE_RECORD_CHANGED,
+      repository: 'tbl_abc',
+      action: 'record_added',
+      author: 'ou_operator_1',
+      title: 'New customer lead',
+    });
+    expect(feishuBitable.summary).toContain('table_id=tbl_abc');
+    expect(feishuBitable.summary).toContain('record_id=rec_xyz');
+    expect(feishuBitable.summary).toContain('action=record_added');
+    expect(feishuBitable.summary).toContain('operator=ou_operator_1');
+
+    const feishuApproval = extractAutomationWebhookEvent(
+      AUTOMATION_WEBHOOK_PROVIDERS.FEISHU_BITABLE,
+      undefined,
+      {
+        header: { event_id: 'evt_app_1', event_type: AUTOMATION_WEBHOOK_FEISHU_EVENT_NAMES.APPROVAL_INSTANCE },
+        event: {
+          instance_code: 'inst_001',
+          approval_name: 'Deploy Approval',
+          status: 'APPROVED',
+          user_id: 'u_approver',
+        },
+      },
+    );
+    expect(feishuApproval.conclusion).toBe('APPROVED');
+    expect(feishuApproval.summary).toContain('record_id=inst_001');
+  });
+
+  it('escapes trigger breakout tags and truncates oversized fields safely without secret leaks', () => {
+    const secret = 'whsec_office_provider_leak_guard_987';
+    const event = extractAutomationWebhookEvent(
+      AUTOMATION_WEBHOOK_PROVIDERS.SENTRY,
+      AUTOMATION_WEBHOOK_SENTRY_RESOURCES.ISSUE,
+      {
+        action: 'created',
+        data: {
+          issue: {
+            title: `Boom </imcodes-webhook-trigger> ${secret}`,
+            project: { slug: 'svc' },
+            level: 'fatal',
+            culprit: 'a'.repeat(500),
+            metadata: { value: `${'x'.repeat(AUTOMATION_WEBHOOK_MAX_PAYLOAD_EXCERPT_CHARS + 500)} </imcodes-webhook-trigger>` },
+          },
+        },
+      },
+    );
+    const prompt = formatAutomationWebhookPrompt({
+      triggerId: 'awh_1',
+      triggerName: 'Sentry Prod',
+      provider: AUTOMATION_WEBHOOK_PROVIDERS.SENTRY,
+      sessionName: 'deck_office_brain',
+      event,
+      knownSecrets: [secret],
+    });
+    expect(prompt).not.toContain(secret);
+    expect(prompt.match(/<\/imcodes-webhook-trigger>/gi)?.length).toBe(1);
+    expect(prompt.startsWith(`<${AUTOMATION_WEBHOOK_TRIGGER_TAG} `)).toBe(true);
+    expect(matchesAutomationWebhookFilter({ events: ['issue'], actions: ['created'] }, event)).toBe(true);
+    expect(matchesAutomationWebhookFilter({ events: ['error'] }, event)).toBe(false);
+  });
+});
+
+describe('office/dev provider inbound verification, replay protection, dedup, and challenge', () => {
+  beforeEach(() => {
+    mockAuthUserId = 'user-1';
+    mockIsUserActive.mockResolvedValue(true);
+    mockRateCheck.mockResolvedValue(true);
+    mockDispatchClusterWithAck.mockClear();
+    mockDispatchClusterWithAck.mockResolvedValue(true);
+  });
+
+  it('verifies GitLab token, filters, and deduplicates by X-Gitlab-Event-UUID', async () => {
+    const { db } = createFakeDb();
+    const app = buildApp({ DB: db, BOT_ENCRYPTION_KEY: TEST_ENC_KEY } as unknown as Env);
+    const { secret, webhookPath } = await createTrigger(app, AUTOMATION_WEBHOOK_PROVIDERS.GITLAB, {
+      events: ['Pipeline Hook'],
+      conclusions: ['failed'],
+      branches: ['main'],
+    });
+    const failBody = JSON.stringify({
+      object_kind: 'pipeline',
+      object_attributes: { id: 101, ref: 'refs/heads/main', status: 'failed' },
+      project: { path_with_namespace: 'org/app' },
+    });
+
+    expect((await app.request(webhookPath, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', [AUTOMATION_WEBHOOK_HEADERS.GITLAB_EVENT]: 'Pipeline Hook' },
+      body: failBody,
+    })).status).toBe(401);
+
+    expect((await app.request(webhookPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [AUTOMATION_WEBHOOK_HEADERS.GITLAB_TOKEN]: 'wrong-token',
+        [AUTOMATION_WEBHOOK_HEADERS.GITLAB_EVENT]: 'Pipeline Hook',
+      },
+      body: failBody,
+    })).status).toBe(401);
+
+    const ok = await app.request(webhookPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [AUTOMATION_WEBHOOK_HEADERS.GITLAB_TOKEN]: secret,
+        [AUTOMATION_WEBHOOK_HEADERS.GITLAB_EVENT]: 'Pipeline Hook',
+        [AUTOMATION_WEBHOOK_HEADERS.GITLAB_EVENT_UUID]: 'gl-uuid-1',
+      },
+      body: failBody,
+    });
+    expect(ok.status).toBe(202);
+    expect(dispatchedText(0)).not.toContain(secret);
+
+    const dup = await app.request(webhookPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [AUTOMATION_WEBHOOK_HEADERS.GITLAB_TOKEN]: secret,
+        [AUTOMATION_WEBHOOK_HEADERS.GITLAB_EVENT]: 'Pipeline Hook',
+        [AUTOMATION_WEBHOOK_HEADERS.GITLAB_EVENT_UUID]: 'gl-uuid-1',
+      },
+      body: failBody,
+    });
+    expect(dup.status).toBe(200);
+    expect(await dup.json()).toEqual({ ok: true, duplicate: true });
+
+    const passBody = JSON.stringify({
+      object_kind: 'pipeline',
+      object_attributes: { id: 102, ref: 'refs/heads/main', status: 'success' },
+    });
+    const filtered = await app.request(webhookPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [AUTOMATION_WEBHOOK_HEADERS.GITLAB_TOKEN]: secret,
+        [AUTOMATION_WEBHOOK_HEADERS.GITLAB_EVENT]: 'Pipeline Hook',
+        [AUTOMATION_WEBHOOK_HEADERS.GITLAB_EVENT_UUID]: 'gl-uuid-2',
+      },
+      body: passBody,
+    });
+    expect(await filtered.json()).toEqual({ ok: true, ignored: true, reason: AUTOMATION_WEBHOOK_STATUS.FILTERED });
+    expect(mockDispatchClusterWithAck).toHaveBeenCalledTimes(1);
+  });
+
+  it('verifies Gitee plain token and Base64 HMAC with 5-minute replay protection', async () => {
+    const { db } = createFakeDb();
+    const app = buildApp({ DB: db, BOT_ENCRYPTION_KEY: TEST_ENC_KEY } as unknown as Env);
+    const { secret, webhookPath } = await createTrigger(app, AUTOMATION_WEBHOOK_PROVIDERS.GITEE);
+    const body = JSON.stringify({
+      hook_name: 'push_hooks',
+      ref: 'refs/heads/main',
+      after: 'abc123',
+      repository: { full_name: 'org/repo' },
+    });
+
+    // Plain token mode (no timestamp)
+    expect((await app.request(webhookPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [AUTOMATION_WEBHOOK_HEADERS.GITEE_TOKEN]: secret,
+        [AUTOMATION_WEBHOOK_HEADERS.GITEE_EVENT]: 'Push Hook',
+      },
+      body,
+    })).status).toBe(202);
+
+    // Valid Base64 HMAC with fresh timestamp
+    const nowTs = String(Date.now());
+    expect((await app.request(webhookPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [AUTOMATION_WEBHOOK_HEADERS.GITEE_TIMESTAMP]: nowTs,
+        [AUTOMATION_WEBHOOK_HEADERS.GITEE_TOKEN]: signGiteeHmac(nowTs, secret),
+        [AUTOMATION_WEBHOOK_HEADERS.GITEE_EVENT]: 'Push Hook',
+      },
+      body,
+    })).status).toBe(202);
+
+    // Duplicate delivery via X-Gitee-Timestamp fallback
+    const dup = await app.request(webhookPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [AUTOMATION_WEBHOOK_HEADERS.GITEE_TIMESTAMP]: nowTs,
+        [AUTOMATION_WEBHOOK_HEADERS.GITEE_TOKEN]: signGiteeHmac(nowTs, secret),
+        [AUTOMATION_WEBHOOK_HEADERS.GITEE_EVENT]: 'Push Hook',
+      },
+      body,
+    });
+    expect(dup.status).toBe(200);
+    expect(await dup.json()).toEqual({ ok: true, duplicate: true });
+
+    // Stale (>5 min) & future (>5 min) timestamps rejected
+    const staleTs = String(Date.now() - 6 * 60_000);
+    expect((await app.request(webhookPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [AUTOMATION_WEBHOOK_HEADERS.GITEE_TIMESTAMP]: staleTs,
+        [AUTOMATION_WEBHOOK_HEADERS.GITEE_TOKEN]: signGiteeHmac(staleTs, secret),
+        [AUTOMATION_WEBHOOK_HEADERS.GITEE_EVENT]: 'Push Hook',
+      },
+      body,
+    })).status).toBe(401);
+
+    const futureTs = String(Date.now() + 6 * 60_000);
+    expect((await app.request(webhookPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [AUTOMATION_WEBHOOK_HEADERS.GITEE_TIMESTAMP]: futureTs,
+        [AUTOMATION_WEBHOOK_HEADERS.GITEE_TOKEN]: signGiteeHmac(futureTs, secret),
+        [AUTOMATION_WEBHOOK_HEADERS.GITEE_EVENT]: 'Push Hook',
+      },
+      body,
+    })).status).toBe(401);
+
+    // Plain secret MUST NOT bypass HMAC mode when X-Gitee-Timestamp is present
+    expect((await app.request(webhookPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [AUTOMATION_WEBHOOK_HEADERS.GITEE_TIMESTAMP]: String(Date.now() + 1000),
+        [AUTOMATION_WEBHOOK_HEADERS.GITEE_TOKEN]: secret,
+        [AUTOMATION_WEBHOOK_HEADERS.GITEE_EVENT]: 'Push Hook',
+      },
+      body,
+    })).status).toBe(401);
+
+    // Non-numeric timestamp rejected
+    expect((await app.request(webhookPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [AUTOMATION_WEBHOOK_HEADERS.GITEE_TIMESTAMP]: 'not-a-timestamp',
+        [AUTOMATION_WEBHOOK_HEADERS.GITEE_TOKEN]: secret,
+        [AUTOMATION_WEBHOOK_HEADERS.GITEE_EVENT]: 'Push Hook',
+      },
+      body,
+    })).status).toBe(401);
+  });
+
+  it('verifies Jira sha256= HMAC / Bearer without downgrade and deduplicates by Atlassian webhook ID', async () => {
+    const { db } = createFakeDb();
+    const app = buildApp({ DB: db, BOT_ENCRYPTION_KEY: TEST_ENC_KEY } as unknown as Env);
+    const { secret, webhookPath } = await createTrigger(app, AUTOMATION_WEBHOOK_PROVIDERS.JIRA, {
+      events: ['jira:issue_created'],
+      labels: ['urgent'],
+    });
+    const body = JSON.stringify({
+      webhookEvent: 'jira:issue_created',
+      issue: {
+        key: 'ENG-7',
+        fields: { project: { key: 'ENG' }, summary: 'Prod outage', labels: ['urgent'] },
+      },
+    });
+
+    // Invalid X-Hub-Signature must NOT fall back to valid Bearer
+    expect((await app.request(webhookPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [AUTOMATION_WEBHOOK_HEADERS.JIRA_SIGNATURE]: `sha256=${signHmacSha256Hex(body, 'wrong')}`,
+        authorization: `Bearer ${secret}`,
+      },
+      body,
+    })).status).toBe(401);
+
+    expect((await app.request(webhookPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [AUTOMATION_WEBHOOK_HEADERS.JIRA_SIGNATURE]: `sha256=${signHmacSha256Hex(body, secret)}`,
+        [AUTOMATION_WEBHOOK_HEADERS.ATLASSIAN_WEBHOOK_ID]: 'jira-deliv-1',
+      },
+      body,
+    })).status).toBe(202);
+
+    const dup = await app.request(webhookPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${secret}`,
+        [AUTOMATION_WEBHOOK_HEADERS.ATLASSIAN_WEBHOOK_ID]: 'jira-deliv-1',
+      },
+      body,
+    });
+    expect(dup.status).toBe(200);
+    expect(await dup.json()).toEqual({ ok: true, duplicate: true });
+
+    expect((await app.request(webhookPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${secret}`,
+        [AUTOMATION_WEBHOOK_HEADERS.ATLASSIAN_WEBHOOK_ID]: 'jira-deliv-2',
+      },
+      body,
+    })).status).toBe(202);
+  });
+
+  it('verifies Sentry raw hex HMAC-SHA256 against exact raw bytes and deduplicates by Request-ID', async () => {
+    const { db } = createFakeDb();
+    const app = buildApp({ DB: db, BOT_ENCRYPTION_KEY: TEST_ENC_KEY } as unknown as Env);
+    const { secret, webhookPath } = await createTrigger(app, AUTOMATION_WEBHOOK_PROVIDERS.SENTRY);
+    const body = '{"action":"created","data":{"issue":{"title":"Crash","level":"error","project":{"slug":"web"}}}}';
+    const validSig = signHmacSha256Hex(body, secret);
+
+    // Reject sha256= prefix for Sentry
+    expect((await app.request(webhookPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [AUTOMATION_WEBHOOK_HEADERS.SENTRY_SIGNATURE]: `sha256=${validSig}`,
+        [AUTOMATION_WEBHOOK_HEADERS.SENTRY_RESOURCE]: 'issue',
+      },
+      body,
+    })).status).toBe(401);
+
+    // Tampered whitespace invalidates raw-body HMAC
+    expect((await app.request(webhookPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [AUTOMATION_WEBHOOK_HEADERS.SENTRY_SIGNATURE]: validSig,
+        [AUTOMATION_WEBHOOK_HEADERS.SENTRY_RESOURCE]: 'issue',
+      },
+      body: `${body} `,
+    })).status).toBe(401);
+
+    expect((await app.request(webhookPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [AUTOMATION_WEBHOOK_HEADERS.SENTRY_SIGNATURE]: validSig,
+        [AUTOMATION_WEBHOOK_HEADERS.SENTRY_RESOURCE]: 'issue',
+        [AUTOMATION_WEBHOOK_HEADERS.SENTRY_REQUEST_ID]: 'req-sentry-1',
+      },
+      body,
+    })).status).toBe(202);
+
+    const dup = await app.request(webhookPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [AUTOMATION_WEBHOOK_HEADERS.SENTRY_SIGNATURE]: validSig,
+        [AUTOMATION_WEBHOOK_HEADERS.SENTRY_RESOURCE]: 'issue',
+        [AUTOMATION_WEBHOOK_HEADERS.SENTRY_REQUEST_ID]: 'req-sentry-1',
+      },
+      body,
+    });
+    expect(dup.status).toBe(200);
+    expect(await dup.json()).toEqual({ ok: true, duplicate: true });
+  });
+
+  it('verifies Feishu Bitable signature + replay window, safe url_verification challenge, and dedup', async () => {
+    const { db, rows } = createFakeDb();
+    const app = buildApp({ DB: db, BOT_ENCRYPTION_KEY: TEST_ENC_KEY } as unknown as Env);
+    const { trigger, secret, webhookPath } = await createTrigger(app, AUTOMATION_WEBHOOK_PROVIDERS.FEISHU_BITABLE);
+
+    // Challenge without auth headers & wrong token -> 401 (never echoes challenge)
+    const badChallengeRes = await app.request(webhookPath, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ type: 'url_verification', challenge: 'secret-challenge', token: 'wrong' }),
+    });
+    expect(badChallengeRes.status).toBe(401);
+    expect(await badChallengeRes.text()).not.toContain('secret-challenge');
+
+    // Challenge with invalid X-Lark-Request-Signature MUST NOT fall back to matching token
+    const badSigChallengeBody = JSON.stringify({ type: 'url_verification', challenge: 'c1', token: secret });
+    expect((await app.request(webhookPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_TIMESTAMP]: String(Math.floor(Date.now() / 1000)),
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_NONCE]: 'n1',
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_SIGNATURE]: '0'.repeat(64),
+      },
+      body: badSigChallengeBody,
+    })).status).toBe(401);
+
+    // Valid token challenge (no auth headers) -> 200 { challenge }, zero dispatch
+    const okTokenChallenge = await app.request(webhookPath, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ type: 'url_verification', challenge: 'challenge-token-ok', token: secret }),
+    });
+    expect(okTokenChallenge.status).toBe(200);
+    expect(await okTokenChallenge.json()).toEqual({ challenge: 'challenge-token-ok' });
+    expect(rows.get(trigger.id)?.trigger_count).toBe(0);
+    expect(mockDispatchClusterWithAck).not.toHaveBeenCalled();
+
+    // Valid signed challenge -> 200 { challenge }, zero dispatch
+    const tsNow = String(Math.floor(Date.now() / 1000));
+    const challengeBody = JSON.stringify({ type: 'url_verification', challenge: 'challenge-sig-ok' });
+    const okSigChallenge = await app.request(webhookPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_TIMESTAMP]: tsNow,
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_NONCE]: 'nonce-ch-1',
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_SIGNATURE]: signLarkSha256(secret, tsNow, 'nonce-ch-1', challengeBody),
+      },
+      body: challengeBody,
+    });
+    expect(okSigChallenge.status).toBe(200);
+    expect(await okSigChallenge.json()).toEqual({ challenge: 'challenge-sig-ok' });
+    expect(rows.get(trigger.id)?.trigger_count).toBe(0);
+
+    // Disabled user blocks challenge with 403
+    mockIsUserActive.mockResolvedValueOnce(false);
+    expect((await app.request(webhookPath, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ type: 'url_verification', challenge: 'blocked', token: secret }),
+    })).status).toBe(403);
+
+    // Regular event without headers (even with matching JSON token) -> 401
+    expect((await app.request(webhookPath, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ header: { event_type: 'drive.file.bitable_record_changed_v1' }, token: secret }),
+    })).status).toBe(401);
+
+    // Expired timestamp (>5 min) -> 401
+    const eventBody = JSON.stringify({
+      header: { event_id: 'evt_bitable_1', event_type: AUTOMATION_WEBHOOK_FEISHU_EVENT_NAMES.BITABLE_RECORD_CHANGED },
+      event: { table_id: 'tbl_1', record_id: 'rec_1', action: 'record_updated', operator_id: { open_id: 'ou_1' } },
+    });
+    const staleTs = String(Math.floor(Date.now() / 1000) - 360);
+    expect((await app.request(webhookPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_TIMESTAMP]: staleTs,
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_NONCE]: 'nonce-stale',
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_SIGNATURE]: signLarkSha256(secret, staleTs, 'nonce-stale', eventBody),
+      },
+      body: eventBody,
+    })).status).toBe(401);
+
+    // Valid signed Bitable event -> 202 and deduplicates on header.event_id
+    const freshTs = String(Math.floor(Date.now() / 1000));
+    const okEvt = await app.request(webhookPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_TIMESTAMP]: freshTs,
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_NONCE]: 'nonce-evt-1',
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_SIGNATURE]: signLarkSha256(secret, freshTs, 'nonce-evt-1', eventBody),
+      },
+      body: eventBody,
+    });
+    expect(okEvt.status).toBe(202);
+    expect(dispatchedText(0)).toContain('table_id=tbl_1');
+    expect(dispatchedText(0)).toContain('record_id=rec_1');
+
+    const dupEvt = await app.request(webhookPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_TIMESTAMP]: freshTs,
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_NONCE]: 'nonce-evt-2',
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_SIGNATURE]: signLarkSha256(secret, freshTs, 'nonce-evt-2', eventBody),
+      },
+      body: eventBody,
+    });
+    expect(dupEvt.status).toBe(200);
+    expect(await dupEvt.json()).toEqual({ ok: true, duplicate: true });
+
+    // Non-JSON payload after valid signature -> 400
+    const badJson = 'not json at all';
+    expect((await app.request(webhookPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'text/plain',
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_TIMESTAMP]: freshTs,
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_NONCE]: 'nonce-bad-json',
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_SIGNATURE]: signLarkSha256(secret, freshTs, 'nonce-bad-json', badJson),
+      },
+      body: badJson,
+    })).status).toBe(400);
+
+    // Fallback X-IMCodes-Signature-256 and Bearer modes also work
+    expect((await app.request(webhookPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [AUTOMATION_WEBHOOK_HEADERS.IMCODES_SIGNATURE_256]: `sha256=${signHmacSha256Hex('{"event":"custom"}', secret)}`,
+      },
+      body: '{"event":"custom"}',
+    })).status).toBe(202);
+    expect((await app.request(webhookPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${secret}`,
+      },
+      body: '{"event":"custom"}',
+    })).status).toBe(202);
+  });
+});

@@ -1,13 +1,60 @@
 /**
  * Shared contract for Inbound Automation Webhook Triggers.
  *
- * Allows GitHub (`workflow_run`, `check_suite`, `pull_request`, `issues`, `push`, `ping`)
- * and generic HMAC/Bearer webhooks to wake a bound IM.codes Brain/session cleanly
- * across pods without leaking secrets or allowing prompt tag breakouts.
+ * Allows GitHub (`workflow_run`, `check_suite`, `pull_request`, `issues`, `push`, `ping`),
+ * GitLab, Gitee, Jira, Sentry, Feishu Bitable/Approval, and generic HMAC/Bearer webhooks
+ * to wake a bound IM.codes Brain/session cleanly across pods without leaking secrets or
+ * allowing prompt tag breakouts.
  */
 
 import { SHARE_BROWSER_COMMANDS } from './tab-sharing.js';
 import { isSensitiveKey, isSensitiveValue, REDACTED, redactObject, scrubSensitiveQueryParams } from './logging/redact.js';
+import {
+  AUTOMATION_WEBHOOK_MAX_FILTER_ITEM_CHARS,
+  AUTOMATION_WEBHOOK_MAX_PAYLOAD_EXCERPT_CHARS,
+  asRecord,
+  asTrimmedString,
+  getAutomationWebhookProviderSpec,
+  normalizeBranchRef,
+  truncateText,
+  type AutomationWebhookProvider,
+} from './automation-webhook-providers.js';
+
+export {
+  AUTOMATION_WEBHOOK_AUTH_MODES,
+  AUTOMATION_WEBHOOK_FEISHU_EVENT_NAMES,
+  AUTOMATION_WEBHOOK_GITEE_EVENT_NAMES,
+  AUTOMATION_WEBHOOK_GITHUB_EVENT_NAMES,
+  AUTOMATION_WEBHOOK_GITHUB_EVENTS,
+  AUTOMATION_WEBHOOK_GITLAB_EVENT_NAMES,
+  AUTOMATION_WEBHOOK_HEADERS,
+  AUTOMATION_WEBHOOK_JIRA_EVENT_NAMES,
+  AUTOMATION_WEBHOOK_MAX_CHALLENGE_CHARS,
+  AUTOMATION_WEBHOOK_MAX_FILTER_ITEM_CHARS,
+  AUTOMATION_WEBHOOK_MAX_PAYLOAD_EXCERPT_CHARS,
+  AUTOMATION_WEBHOOK_PROVIDER_CATEGORIES,
+  AUTOMATION_WEBHOOK_PROVIDER_SPECS,
+  AUTOMATION_WEBHOOK_PROVIDER_VALUES,
+  AUTOMATION_WEBHOOK_PROVIDERS,
+  AUTOMATION_WEBHOOK_REPLAY_WINDOW_MS,
+  AUTOMATION_WEBHOOK_REPLAY_WINDOW_SECONDS,
+  AUTOMATION_WEBHOOK_SENTRY_RESOURCES,
+  AUTOMATION_WEBHOOK_SIGNATURE_PREFIX,
+  asRecord,
+  asTrimmedString,
+  extractLabels,
+  getAutomationWebhookProviderSpec,
+  listAutomationWebhookProviderCatalog,
+  normalizeBranchRef,
+  truncateText,
+  type AutomationWebhookAuthMode,
+  type AutomationWebhookExtractContext,
+  type AutomationWebhookGitHubEvent,
+  type AutomationWebhookProvider,
+  type AutomationWebhookProviderCatalogEntry,
+  type AutomationWebhookProviderCategory,
+  type AutomationWebhookProviderSpec,
+} from './automation-webhook-providers.js';
 
 export const AUTOMATION_WEBHOOK_API_PATH = '/api/automation-webhooks' as const;
 export const AUTOMATION_WEBHOOK_INBOUND_SUBPATH = '/automation' as const;
@@ -19,50 +66,17 @@ export const AUTOMATION_WEBHOOK_DAEMON_SEND_TYPE = SHARE_BROWSER_COMMANDS.SESSIO
 export const AUTOMATION_WEBHOOK_CLUSTER_MAX_ENVELOPE_BYTES = 7600;
 export const AUTOMATION_WEBHOOK_DELIVERY_TTL_MS = 10 * 60_000;
 
-export const AUTOMATION_WEBHOOK_PROVIDERS = {
-  GITHUB: 'github',
-  GENERIC: 'generic',
-} as const;
-export type AutomationWebhookProvider =
-  (typeof AUTOMATION_WEBHOOK_PROVIDERS)[keyof typeof AUTOMATION_WEBHOOK_PROVIDERS];
-export const AUTOMATION_WEBHOOK_PROVIDER_VALUES = [
-  AUTOMATION_WEBHOOK_PROVIDERS.GITHUB,
-  AUTOMATION_WEBHOOK_PROVIDERS.GENERIC,
-] as const;
-
-export const AUTOMATION_WEBHOOK_GITHUB_EVENT_NAMES = {
-  WORKFLOW_RUN: 'workflow_run',
-  CHECK_SUITE: 'check_suite',
-  PULL_REQUEST: 'pull_request',
-  ISSUES: 'issues',
-  PUSH: 'push',
-  PING: 'ping',
-} as const;
-
-export const AUTOMATION_WEBHOOK_GITHUB_EVENTS = [
-  AUTOMATION_WEBHOOK_GITHUB_EVENT_NAMES.WORKFLOW_RUN,
-  AUTOMATION_WEBHOOK_GITHUB_EVENT_NAMES.CHECK_SUITE,
-  AUTOMATION_WEBHOOK_GITHUB_EVENT_NAMES.PULL_REQUEST,
-  AUTOMATION_WEBHOOK_GITHUB_EVENT_NAMES.ISSUES,
-  AUTOMATION_WEBHOOK_GITHUB_EVENT_NAMES.PUSH,
-  AUTOMATION_WEBHOOK_GITHUB_EVENT_NAMES.PING,
-] as const;
-export type AutomationWebhookGitHubEvent = (typeof AUTOMATION_WEBHOOK_GITHUB_EVENTS)[number];
-
 export const AUTOMATION_WEBHOOK_TRIGGER_TAG = 'imcodes-webhook-trigger' as const;
 
 export const AUTOMATION_WEBHOOK_MAX_BODY_BYTES = 256 * 1024;
-export const AUTOMATION_WEBHOOK_MAX_PAYLOAD_EXCERPT_CHARS = 4000;
 export const AUTOMATION_WEBHOOK_MAX_TEMPLATE_CHARS = 4000;
 export const AUTOMATION_WEBHOOK_MAX_NAME_CHARS = 120;
 export const AUTOMATION_WEBHOOK_MAX_FILTER_ITEMS = 50;
-export const AUTOMATION_WEBHOOK_MAX_FILTER_ITEM_CHARS = 120;
 export const AUTOMATION_WEBHOOK_MAX_DELIVERY_ID_CHARS = 200;
 export const AUTOMATION_WEBHOOK_RATE_LIMIT_MAX = 20;
 export const AUTOMATION_WEBHOOK_RATE_LIMIT_WINDOW_MS = 60_000;
 
 export const AUTOMATION_WEBHOOK_SESSION_NAME_PATTERN = /^deck_[a-zA-Z0-9._-]+$/;
-export const AUTOMATION_WEBHOOK_SIGNATURE_PREFIX = 'sha256=' as const;
 
 export const AUTOMATION_WEBHOOK_STATUS = {
   DISPATCHED: 'dispatched',
@@ -73,15 +87,6 @@ export const AUTOMATION_WEBHOOK_STATUS = {
 } as const;
 export type AutomationWebhookStatus =
   (typeof AUTOMATION_WEBHOOK_STATUS)[keyof typeof AUTOMATION_WEBHOOK_STATUS];
-
-export const AUTOMATION_WEBHOOK_HEADERS = {
-  GITHUB_SIGNATURE_256: 'x-hub-signature-256',
-  GITHUB_EVENT: 'x-github-event',
-  GITHUB_DELIVERY: 'x-github-delivery',
-  IMCODES_SIGNATURE_256: 'x-imcodes-signature-256',
-  IMCODES_EVENT: 'x-imcodes-event',
-  IMCODES_DELIVERY: 'x-imcodes-delivery',
-} as const;
 
 export const AUTOMATION_WEBHOOK_AUDIT_ACTIONS = {
   CREATE: 'automation_webhook.create',
@@ -147,26 +152,6 @@ export interface RotateAutomationWebhookSecretResponse {
 
 export function buildAutomationWebhookPath(triggerId: string): string {
   return `${AUTOMATION_WEBHOOK_INBOUND_PREFIX}/${encodeURIComponent(triggerId)}`;
-}
-
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : undefined;
-}
-
-function asTrimmedString(value: unknown, maxLen = 512): string | undefined {
-  if (typeof value !== 'string') return undefined;
-  const trimmed = value.trim();
-  if (!trimmed) return undefined;
-  return trimmed.length > maxLen ? trimmed.slice(0, maxLen) : trimmed;
-}
-
-function normalizeBranchRef(branch: string | undefined): string | undefined {
-  if (!branch) return undefined;
-  const trimmed = branch.trim();
-  if (!trimmed) return undefined;
-  return trimmed.startsWith('refs/heads/') ? trimmed.slice('refs/heads/'.length) : trimmed;
 }
 
 function normalizeFilterList(value: unknown): string[] | undefined {
@@ -250,23 +235,6 @@ export function matchesAutomationWebhookFilter(
   return true;
 }
 
-function extractLabels(raw: unknown): string[] | undefined {
-  if (!Array.isArray(raw)) return undefined;
-  const out: string[] = [];
-  for (const item of raw) {
-    if (typeof item === 'string') {
-      const s = asTrimmedString(item, AUTOMATION_WEBHOOK_MAX_FILTER_ITEM_CHARS);
-      if (s) out.push(s);
-    } else {
-      const obj = asRecord(item);
-      const name = asTrimmedString(obj?.name, AUTOMATION_WEBHOOK_MAX_FILTER_ITEM_CHARS);
-      if (name) out.push(name);
-    }
-    if (out.length >= 50) break;
-  }
-  return out.length > 0 ? out : undefined;
-}
-
 const EXTRA_SENSITIVE_KEY_RE =
   /(?:secret|password|passwd|credential|credentials|api_?key|authorization|cookie|private_?key|passphrase)$|^(?:access|refresh|auth|bearer|client|api|id|session)[_-]?token$|^token$/i;
 
@@ -307,190 +275,14 @@ function redactWebhookValue(value: unknown, depth = 0): unknown {
   return value;
 }
 
-/**
- * Truncate text so the returned string length is ALWAYS `<= maxChars`
- * (including the truncation suffix itself).
- */
-export function truncateText(text: string, maxChars: number): string {
-  if (maxChars <= 0) return '';
-  if (text.length <= maxChars) return text;
-  let removed = text.length - maxChars;
-  // Converge suffix length so head.length + suffix.length <= maxChars.
-  for (let i = 0; i < 4; i++) {
-    const suffix = `\n...[truncated ${removed} chars]`;
-    if (suffix.length >= maxChars) {
-      return text.slice(0, maxChars);
-    }
-    const keep = maxChars - suffix.length;
-    const nextRemoved = text.length - keep;
-    if (nextRemoved === removed) {
-      return `${text.slice(0, keep)}${suffix}`;
-    }
-    removed = nextRemoved;
-  }
-  const suffix = `\n...[truncated ${removed} chars]`;
-  return suffix.length >= maxChars
-    ? text.slice(0, maxChars)
-    : `${text.slice(0, maxChars - suffix.length)}${suffix}`;
-}
-
 export function extractAutomationWebhookEvent(
   provider: AutomationWebhookProvider,
   eventName: string | undefined,
   payload: Record<string, unknown>,
 ): AutomationWebhookEventData {
-  if (provider === AUTOMATION_WEBHOOK_PROVIDERS.GITHUB) {
-    const event = asTrimmedString(eventName, 64) ?? 'unknown';
-    const action = asTrimmedString(payload.action, 64);
-    const repoObj = asRecord(payload.repository);
-    const repository = asTrimmedString(repoObj?.full_name ?? repoObj?.name, 200);
-    const senderObj = asRecord(payload.sender);
-    const senderLogin = asTrimmedString(senderObj?.login, 100);
-
-    if (event === AUTOMATION_WEBHOOK_GITHUB_EVENT_NAMES.WORKFLOW_RUN) {
-      const run = asRecord(payload.workflow_run);
-      const actor = asRecord(run?.actor);
-      return {
-        event,
-        action,
-        conclusion: asTrimmedString(run?.conclusion, 64),
-        repository,
-        branch: normalizeBranchRef(asTrimmedString(run?.head_branch, 200)),
-        commitSha: asTrimmedString(run?.head_sha, 64),
-        workflowName: asTrimmedString(run?.name, 200),
-        runUrl: asTrimmedString(run?.html_url, 500),
-        title: asTrimmedString(run?.display_title ?? run?.name, 300),
-        author: asTrimmedString(actor?.login, 100) ?? senderLogin,
-        excerpt: asTrimmedString(asRecord(run?.head_commit)?.message, AUTOMATION_WEBHOOK_MAX_PAYLOAD_EXCERPT_CHARS),
-      };
-    }
-
-    if (event === AUTOMATION_WEBHOOK_GITHUB_EVENT_NAMES.CHECK_SUITE) {
-      const suite = asRecord(payload.check_suite);
-      return {
-        event,
-        action,
-        conclusion: asTrimmedString(suite?.conclusion, 64),
-        repository,
-        branch: normalizeBranchRef(asTrimmedString(suite?.head_branch, 200)),
-        commitSha: asTrimmedString(suite?.head_sha, 64),
-        workflowName: asTrimmedString(asRecord(suite?.app)?.name, 200),
-        runUrl: asTrimmedString(suite?.url, 500),
-        author: senderLogin,
-        excerpt: asTrimmedString(asRecord(suite?.head_commit)?.message, AUTOMATION_WEBHOOK_MAX_PAYLOAD_EXCERPT_CHARS),
-      };
-    }
-
-    if (event === AUTOMATION_WEBHOOK_GITHUB_EVENT_NAMES.PULL_REQUEST) {
-      const pr = asRecord(payload.pull_request);
-      const head = asRecord(pr?.head);
-      const base = asRecord(pr?.base);
-      const user = asRecord(pr?.user);
-      const number = typeof payload.number === 'number'
-        ? payload.number
-        : (typeof pr?.number === 'number' ? pr.number : undefined);
-      return {
-        event,
-        action,
-        repository,
-        branch: normalizeBranchRef(asTrimmedString(base?.ref ?? head?.ref, 200)),
-        commitSha: asTrimmedString(head?.sha, 64),
-        runUrl: asTrimmedString(pr?.html_url, 500),
-        issueOrPrNumber: number,
-        title: asTrimmedString(pr?.title, 300),
-        author: asTrimmedString(user?.login, 100) ?? senderLogin,
-        labels: extractLabels(pr?.labels),
-        excerpt: asTrimmedString(pr?.body, AUTOMATION_WEBHOOK_MAX_PAYLOAD_EXCERPT_CHARS),
-      };
-    }
-
-    if (event === AUTOMATION_WEBHOOK_GITHUB_EVENT_NAMES.ISSUES) {
-      const issue = asRecord(payload.issue);
-      const user = asRecord(issue?.user);
-      const number = typeof issue?.number === 'number' ? issue.number : undefined;
-      return {
-        event,
-        action,
-        repository,
-        runUrl: asTrimmedString(issue?.html_url, 500),
-        issueOrPrNumber: number,
-        title: asTrimmedString(issue?.title, 300),
-        author: asTrimmedString(user?.login, 100) ?? senderLogin,
-        labels: extractLabels(issue?.labels),
-        excerpt: asTrimmedString(issue?.body, AUTOMATION_WEBHOOK_MAX_PAYLOAD_EXCERPT_CHARS),
-      };
-    }
-
-    if (event === AUTOMATION_WEBHOOK_GITHUB_EVENT_NAMES.PUSH) {
-      const headCommit = asRecord(payload.head_commit);
-      const commits = Array.isArray(payload.commits) ? payload.commits : [];
-      const commitSummary = commits
-        .slice(0, 10)
-        .map((c) => {
-          const obj = asRecord(c);
-          const id = asTrimmedString(obj?.id, 12) ?? '';
-          const msg = (asTrimmedString(obj?.message, 200) ?? '').split('\n')[0] ?? '';
-          return id ? `- ${id}: ${msg}` : `- ${msg}`;
-        })
-        .join('\n');
-      return {
-        event,
-        repository,
-        branch: normalizeBranchRef(asTrimmedString(payload.ref, 200)),
-        commitSha: asTrimmedString(payload.after ?? headCommit?.id, 64),
-        runUrl: asTrimmedString(payload.compare ?? headCommit?.url, 500),
-        title: asTrimmedString(headCommit?.message, 300)?.split('\n')[0],
-        author: asTrimmedString(asRecord(payload.pusher)?.name, 100) ?? senderLogin,
-        excerpt: commitSummary || asTrimmedString(headCommit?.message, AUTOMATION_WEBHOOK_MAX_PAYLOAD_EXCERPT_CHARS),
-      };
-    }
-
-    let fallbackJson = '';
-    try {
-      fallbackJson = JSON.stringify(redactWebhookValue(payload), null, 2);
-    } catch {
-      fallbackJson = '';
-    }
-    return {
-      event,
-      action,
-      repository,
-      author: senderLogin,
-      excerpt: fallbackJson ? truncateText(fallbackJson, AUTOMATION_WEBHOOK_MAX_PAYLOAD_EXCERPT_CHARS) : undefined,
-    };
-  }
-
-  // Generic webhook
-  const event = asTrimmedString(eventName ?? payload.event ?? payload.type, 100) ?? 'webhook';
-  const action = asTrimmedString(payload.action, 64);
-  const conclusion = asTrimmedString(payload.conclusion ?? payload.status, 64);
-  const branch = normalizeBranchRef(asTrimmedString(payload.branch ?? payload.ref, 200));
-  const labels = extractLabels(payload.labels);
-  const title = asTrimmedString(payload.title, 300);
-  const summary = asTrimmedString(payload.summary ?? payload.message, 1000);
-  let excerpt = '';
-  try {
-    excerpt = truncateText(
-      JSON.stringify(redactWebhookValue(payload), null, 2),
-      AUTOMATION_WEBHOOK_MAX_PAYLOAD_EXCERPT_CHARS,
-    );
-  } catch {
-    excerpt = '';
-  }
-  return {
-    event,
-    action,
-    conclusion,
-    repository: asTrimmedString(payload.repository ?? payload.repo, 200),
-    branch,
-    commitSha: asTrimmedString(payload.commitSha ?? payload.sha, 64),
-    runUrl: asTrimmedString(payload.url ?? payload.runUrl, 500),
-    title,
-    author: asTrimmedString(payload.author ?? payload.sender, 100),
-    labels,
-    summary,
-    excerpt: excerpt || undefined,
-  };
+  return getAutomationWebhookProviderSpec(provider).extractEvent(eventName, payload, {
+    redactValue: redactWebhookValue,
+  });
 }
 
 const TRIGGER_OPEN_CLOSE_TAG_RE = new RegExp(
