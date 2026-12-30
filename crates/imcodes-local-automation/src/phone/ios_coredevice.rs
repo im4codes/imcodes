@@ -151,12 +151,23 @@ impl IdeviceProvider for IosProvider {
 
 const RSD_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(6);
 const RSD_OP_TIMEOUT: Duration = Duration::from_secs(12);
+const INDIGO_BUTTON_TIMEOUT: Duration = Duration::from_secs(4);
 const DEVICEINFO_TIMEOUT: Duration = Duration::from_secs(3);
 const STREAM_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 const IDLE_SESSION_TTL: Duration = Duration::from_secs(60);
 const ORIENTATION_CACHE_TTL: Duration = Duration::from_secs(5);
 const SWIPE_STEPS: u32 = 16;
 const SWIPE_STEP_DELAY_MS: u64 = 12;
+
+async fn run_with_timeout<T>(
+    timeout: Duration,
+    timeout_err: &str,
+    fut: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    tokio::time::timeout(timeout, fut)
+        .await
+        .map_err(|_| timeout_err.to_string())?
+}
 
 const SVC_SCREENCAPTURE: &str = "com.apple.coredevice.screencaptureservice";
 const SVC_HID_UNIVERSAL: &str = "com.apple.coredevice.hid.universalhidservice";
@@ -233,9 +244,9 @@ impl CoreDeviceTunnelLink {
     async fn bind_udp(&mut self) -> Result<(RtpUdpSocket, u16), String> {
         match self {
             Self::Userspace(adapter) => {
-                let udp = adapter
-                    .bind_udp(0)
+                let udp = tokio::time::timeout(RSD_OP_TIMEOUT, adapter.bind_udp(0))
                     .await
+                    .map_err(|_| "ios_coredevice_udp_bind_timeout".to_string())?
                     .map_err(|e| format!("ios_coredevice_udp_bind_failed: {e}"))?;
                 let port = udp.local_port();
                 Ok((RtpUdpSocket::Userspace(udp), port))
@@ -256,7 +267,7 @@ impl CoreDeviceTunnelLink {
     async fn shutdown(self) {
         match self {
             Self::Userspace(mut adapter) => {
-                let _ = adapter.close().await;
+                let _ = tokio::time::timeout(STREAM_STOP_TIMEOUT, adapter.close()).await;
             }
             Self::NativeKernel { handle, .. } => {
                 if let Some(h) = handle {
@@ -295,8 +306,9 @@ async fn connect_xpc(
     service_name: &str,
 ) -> Result<RemoteXpcClient<RsdStream>, String> {
     let stream = open_service_stream(link, handshake, service_name).await?;
-    let mut xpc = RemoteXpcClient::new(stream)
+    let mut xpc = tokio::time::timeout(RSD_OP_TIMEOUT, RemoteXpcClient::new(stream))
         .await
+        .map_err(|_| format!("ios_coredevice_xpc_init_timeout: {service_name}"))?
         .map_err(|e| format!("ios_coredevice_xpc_init_failed ({service_name}): {e}"))?;
     tokio::time::timeout(RSD_OP_TIMEOUT, xpc.do_handshake())
         .await
@@ -778,27 +790,37 @@ impl CoreDeviceSession {
 
         if gesture == PhoneGestureKind::KeyHome {
             if self.caps.has_hid_indigo {
-                if let Ok(xpc) = connect_xpc(&mut self.link, &self.handshake, SVC_HID_INDIGO).await
-                {
-                    let mut indigo = IndigoHidClient::new(xpc);
-                    let down = indigo
-                        .send_button(
-                            HID_USAGE_PAGE_CONSUMER,
-                            HID_USAGE_CONSUMER_MENU,
-                            ButtonState::Down,
-                        )
-                        .await;
-                    tokio::time::sleep(Duration::from_millis(60)).await;
-                    let up = indigo
-                        .send_button(
-                            HID_USAGE_PAGE_CONSUMER,
-                            HID_USAGE_CONSUMER_MENU,
-                            ButtonState::Up,
-                        )
-                        .await;
-                    if down.is_ok() && up.is_ok() {
-                        return Ok(());
-                    }
+                let link = &mut self.link;
+                let handshake = &self.handshake;
+                let home_res = run_with_timeout(
+                    INDIGO_BUTTON_TIMEOUT,
+                    "ios_coredevice_indigo_home_timeout",
+                    async {
+                        let xpc = connect_xpc(link, handshake, SVC_HID_INDIGO).await?;
+                        let mut indigo = IndigoHidClient::new(xpc);
+                        indigo
+                            .send_button(
+                                HID_USAGE_PAGE_CONSUMER,
+                                HID_USAGE_CONSUMER_MENU,
+                                ButtonState::Down,
+                            )
+                            .await
+                            .map_err(|e| format!("ios_coredevice_home_down_failed: {e}"))?;
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        indigo
+                            .send_button(
+                                HID_USAGE_PAGE_CONSUMER,
+                                HID_USAGE_CONSUMER_MENU,
+                                ButtonState::Up,
+                            )
+                            .await
+                            .map_err(|e| format!("ios_coredevice_home_up_failed: {e}"))?;
+                        Ok(())
+                    },
+                )
+                .await;
+                if home_res.is_ok() {
+                    return Ok(());
                 }
             }
             // Fallback: home-bar swipe up from the visual bottom edge.
@@ -862,43 +884,46 @@ impl CoreDeviceSession {
         let ex = px2 as f64 * pw;
         let ey = py2 as f64 * ph;
 
-        indigo
-            .send_digitizer(
-                (sx, sy),
-                None,
-                DigitizerEventType::Start,
-                DigitizerEdge::None,
-                DigitizerTarget::MainScreen,
-            )
-            .await
-            .map_err(|e| format!("ios_coredevice_indigo_start_failed: {e}"))?;
-        for i in 1..=SWIPE_STEPS {
-            tokio::time::sleep(Duration::from_millis(SWIPE_STEP_DELAY_MS)).await;
-            let t = i as f64 / SWIPE_STEPS as f64;
-            let x = sx + (ex - sx) * t;
-            let y = sy + (ey - sy) * t;
+        run_with_timeout(RSD_OP_TIMEOUT, "ios_coredevice_indigo_swipe_timeout", async {
             indigo
                 .send_digitizer(
-                    (x, y),
+                    (sx, sy),
                     None,
-                    DigitizerEventType::Position,
+                    DigitizerEventType::Start,
                     DigitizerEdge::None,
                     DigitizerTarget::MainScreen,
                 )
                 .await
-                .map_err(|e| format!("ios_coredevice_indigo_move_failed: {e}"))?;
-        }
-        indigo
-            .send_digitizer(
-                (ex, ey),
-                None,
-                DigitizerEventType::End,
-                DigitizerEdge::None,
-                DigitizerTarget::MainScreen,
-            )
-            .await
-            .map_err(|e| format!("ios_coredevice_indigo_end_failed: {e}"))?;
-        Ok(())
+                .map_err(|e| format!("ios_coredevice_indigo_start_failed: {e}"))?;
+            for i in 1..=SWIPE_STEPS {
+                tokio::time::sleep(Duration::from_millis(SWIPE_STEP_DELAY_MS)).await;
+                let t = i as f64 / SWIPE_STEPS as f64;
+                let x = sx + (ex - sx) * t;
+                let y = sy + (ey - sy) * t;
+                indigo
+                    .send_digitizer(
+                        (x, y),
+                        None,
+                        DigitizerEventType::Position,
+                        DigitizerEdge::None,
+                        DigitizerTarget::MainScreen,
+                    )
+                    .await
+                    .map_err(|e| format!("ios_coredevice_indigo_move_failed: {e}"))?;
+            }
+            indigo
+                .send_digitizer(
+                    (ex, ey),
+                    None,
+                    DigitizerEventType::End,
+                    DigitizerEdge::None,
+                    DigitizerTarget::MainScreen,
+                )
+                .await
+                .map_err(|e| format!("ios_coredevice_indigo_end_failed: {e}"))?;
+            Ok(())
+        })
+        .await
     }
 
     async fn perform_tap_norm(
@@ -925,28 +950,31 @@ impl CoreDeviceSession {
         let xpc = connect_xpc(&mut self.link, &self.handshake, SVC_HID_INDIGO).await?;
         let mut indigo = IndigoHidClient::new(xpc);
         let pt = (px as f64 * portrait_size.0 as f64, py as f64 * portrait_size.1 as f64);
-        indigo
-            .send_digitizer(
-                pt,
-                None,
-                DigitizerEventType::Start,
-                DigitizerEdge::None,
-                DigitizerTarget::MainScreen,
-            )
-            .await
-            .map_err(|e| format!("ios_coredevice_indigo_tap_failed: {e}"))?;
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        indigo
-            .send_digitizer(
-                pt,
-                None,
-                DigitizerEventType::End,
-                DigitizerEdge::None,
-                DigitizerTarget::MainScreen,
-            )
-            .await
-            .map_err(|e| format!("ios_coredevice_indigo_tap_end_failed: {e}"))?;
-        Ok(())
+        run_with_timeout(RSD_OP_TIMEOUT, "ios_coredevice_indigo_tap_timeout", async {
+            indigo
+                .send_digitizer(
+                    pt,
+                    None,
+                    DigitizerEventType::Start,
+                    DigitizerEdge::None,
+                    DigitizerTarget::MainScreen,
+                )
+                .await
+                .map_err(|e| format!("ios_coredevice_indigo_tap_failed: {e}"))?;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            indigo
+                .send_digitizer(
+                    pt,
+                    None,
+                    DigitizerEventType::End,
+                    DigitizerEdge::None,
+                    DigitizerTarget::MainScreen,
+                )
+                .await
+                .map_err(|e| format!("ios_coredevice_indigo_tap_end_failed: {e}"))?;
+            Ok(())
+        })
+        .await
     }
 
     async fn press_power_button(&mut self) -> Result<(), String> {
@@ -956,23 +984,27 @@ impl CoreDeviceSession {
         self.ensure_auth_gate().await?;
         let xpc = connect_xpc(&mut self.link, &self.handshake, SVC_HID_INDIGO).await?;
         let mut indigo = IndigoHidClient::new(xpc);
-        indigo
-            .send_button(
-                HID_USAGE_PAGE_CONSUMER,
-                HID_USAGE_CONSUMER_POWER,
-                ButtonState::Down,
-            )
-            .await
-            .map_err(|e| format!("ios_coredevice_power_down_failed: {e}"))?;
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        indigo
-            .send_button(
-                HID_USAGE_PAGE_CONSUMER,
-                HID_USAGE_CONSUMER_POWER,
-                ButtonState::Up,
-            )
-            .await
-            .map_err(|e| format!("ios_coredevice_power_up_failed: {e}"))?;
+        run_with_timeout(RSD_OP_TIMEOUT, "ios_coredevice_power_timeout", async {
+            indigo
+                .send_button(
+                    HID_USAGE_PAGE_CONSUMER,
+                    HID_USAGE_CONSUMER_POWER,
+                    ButtonState::Down,
+                )
+                .await
+                .map_err(|e| format!("ios_coredevice_power_down_failed: {e}"))?;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            indigo
+                .send_button(
+                    HID_USAGE_PAGE_CONSUMER,
+                    HID_USAGE_CONSUMER_POWER,
+                    ButtonState::Up,
+                )
+                .await
+                .map_err(|e| format!("ios_coredevice_power_up_failed: {e}"))?;
+            Ok(())
+        })
+        .await?;
         self.touch();
         Ok(())
     }
@@ -985,10 +1017,92 @@ impl CoreDeviceSession {
     }
 }
 
-/// Thread-safe cache of CoreDevice RSD sessions keyed by device UDID.
+type DeviceSlot<S> = Arc<Mutex<Option<S>>>;
+
+/// Per-UDID single-flight slot map so concurrent operations on the same device share one
+/// warm session while operations on different devices run in parallel.
+struct DeviceSlotMap<S> {
+    slots: Arc<Mutex<HashMap<String, DeviceSlot<S>>>>,
+}
+
+impl<S> Clone for DeviceSlotMap<S> {
+    fn clone(&self) -> Self {
+        Self {
+            slots: self.slots.clone(),
+        }
+    }
+}
+
+impl<S> Default for DeviceSlotMap<S> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<S> DeviceSlotMap<S> {
+    fn new() -> Self {
+        Self {
+            slots: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    async fn slot(&self, udid: &str) -> DeviceSlot<S> {
+        let mut map = self.slots.lock().await;
+        map.entry(udid.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(None)))
+            .clone()
+    }
+
+    async fn snapshot_slots(&self) -> Vec<(String, DeviceSlot<S>)> {
+        let map = self.slots.lock().await;
+        map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
+
+    async fn drain_slots(&self) -> Vec<(String, DeviceSlot<S>)> {
+        let mut map = self.slots.lock().await;
+        map.drain().collect()
+    }
+
+    /// Remove empty slots that have no external waiters or holders.
+    ///
+    /// A slot with `Arc::strong_count > 1` is actively referenced by another task (even if
+    /// its inner `Option<S>` is temporarily `None` during connect/retry) and MUST stay so
+    /// per-UDID serialization is preserved.
+    async fn prune_unused_empty_slots(&self) {
+        let mut map = self.slots.lock().await;
+        map.retain(|_, slot| {
+            if Arc::strong_count(slot) != 1 {
+                return true;
+            }
+            match slot.try_lock() {
+                Ok(guard) => guard.is_some(),
+                Err(_) => true,
+            }
+        });
+    }
+
+    async fn take_expired(&self, is_expired: impl Fn(&S) -> bool) -> Vec<S> {
+        let snapshot = self.snapshot_slots().await;
+        let mut expired = Vec::new();
+        for (_, slot) in &snapshot {
+            if let Ok(mut guard) = slot.try_lock() {
+                if guard.as_ref().is_some_and(&is_expired) {
+                    if let Some(session) = guard.take() {
+                        expired.push(session);
+                    }
+                }
+            }
+        }
+        drop(snapshot);
+        self.prune_unused_empty_slots().await;
+        expired
+    }
+}
+
+/// Thread-safe cache of CoreDevice RSD sessions serialized per device UDID.
 #[derive(Clone, Default)]
 pub struct CoreDeviceSessionManager {
-    sessions: Arc<Mutex<HashMap<String, CoreDeviceSession>>>,
+    device_slots: DeviceSlotMap<CoreDeviceSession>,
     last_orientations: Arc<std::sync::Mutex<HashMap<String, ScreenOrientation>>>,
 }
 
@@ -1019,10 +1133,16 @@ impl CoreDeviceSessionManager {
 
     /// Shut down and remove any cached CoreDevice session for `udid` (e.g. on Wi-Fi drop/IP change).
     pub async fn evict_session(&self, udid: &str) {
-        let removed = self.sessions.lock().await.remove(udid);
+        let slot = self.device_slots.slot(udid).await;
+        let removed = {
+            let mut guard = slot.lock().await;
+            guard.take()
+        };
+        drop(slot);
         if let Some(session) = removed {
             session.shutdown().await;
         }
+        self.device_slots.prune_unused_empty_slots().await;
     }
 
     fn record_orientation(&self, udid: &str, session: &CoreDeviceSession) {
@@ -1034,44 +1154,32 @@ impl CoreDeviceSessionManager {
     }
 
     async fn evict_expired(&self) {
-        let expired: Vec<CoreDeviceSession> = {
-            let mut map = self.sessions.lock().await;
-            let now = Instant::now();
-            let stale_keys: Vec<String> = map
-                .iter()
-                .filter(|(_, s)| now.saturating_duration_since(s.last_used) >= IDLE_SESSION_TTL)
-                .map(|(k, _)| k.clone())
-                .collect();
-            stale_keys.into_iter().filter_map(|k| map.remove(&k)).collect()
-        };
+        let now = Instant::now();
+        let expired = self
+            .device_slots
+            .take_expired(|s| now.saturating_duration_since(s.last_used) >= IDLE_SESSION_TTL)
+            .await;
         for session in expired {
             session.shutdown().await;
         }
     }
 
-    async fn checkout_or_connect(
-        &self,
-        udid: &str,
-        transport: CoreDeviceTransport,
-    ) -> Result<CoreDeviceSession, String> {
+    async fn ensure_slot_session<'a>(
+        guard: &'a mut Option<CoreDeviceSession>,
+        transport: &CoreDeviceTransport,
+    ) -> Result<&'a mut CoreDeviceSession, String> {
         let wanted_endpoint = transport.endpoint_key();
-        let existing = self.sessions.lock().await.remove(udid);
-        if let Some(mut s) = existing {
-            if s.endpoint_key == wanted_endpoint {
-                s.touch();
-                return Ok(s);
+        if guard.as_ref().is_some_and(|s| s.endpoint_key != wanted_endpoint) {
+            if let Some(old) = guard.take() {
+                old.shutdown().await;
             }
-            s.shutdown().await;
         }
-        CoreDeviceSession::connect(transport).await
-    }
-
-    async fn checkin(&self, udid: String, session: CoreDeviceSession) {
-        self.record_orientation(&udid, &session);
-        let previous = self.sessions.lock().await.insert(udid, session);
-        if let Some(old) = previous {
-            old.shutdown().await;
+        if guard.is_none() {
+            *guard = Some(CoreDeviceSession::connect(transport.clone()).await?);
+        } else if let Some(s) = guard.as_mut() {
+            s.touch();
         }
+        Ok(guard.as_mut().expect("session inserted above"))
     }
 
     /// Return the CoreDevice capabilities for a USB or Wi-Fi RemotePairing device,
@@ -1082,23 +1190,11 @@ impl CoreDeviceSessionManager {
         transport: CoreDeviceTransport,
     ) -> Result<CoreDeviceCaps, String> {
         self.evict_expired().await;
-        let wanted_endpoint = transport.endpoint_key();
-        let stale = {
-            let mut map = self.sessions.lock().await;
-            if let Some(session) = map.get_mut(udid) {
-                if session.endpoint_key == wanted_endpoint {
-                    session.touch();
-                    return Ok(session.caps.clone());
-                }
-            }
-            map.remove(udid)
-        };
-        if let Some(old) = stale {
-            old.shutdown().await;
-        }
-        let session = CoreDeviceSession::connect(transport).await?;
+        let slot = self.device_slots.slot(udid).await;
+        let mut guard = slot.lock().await;
+        let session = Self::ensure_slot_session(&mut guard, &transport).await?;
         let caps = session.caps.clone();
-        self.checkin(udid.to_string(), session).await;
+        self.record_orientation(udid, session);
         Ok(caps)
     }
 
@@ -1120,24 +1216,34 @@ impl CoreDeviceSessionManager {
         transport: CoreDeviceTransport,
     ) -> Result<Vec<u8>, String> {
         self.evict_expired().await;
+        let slot = self.device_slots.slot(&udid).await;
+        let mut guard = slot.lock().await;
         for attempt in 0..2 {
-            let mut session = self.checkout_or_connect(&udid, transport.clone()).await?;
-            match session.capture_screenshot().await {
-                Ok(png) => {
-                    self.checkin(udid, session).await;
-                    return Ok(png);
+            let res = {
+                let session = Self::ensure_slot_session(&mut guard, &transport).await?;
+                let capture = session.capture_screenshot().await;
+                if capture.is_ok() {
+                    self.record_orientation(&udid, session);
                 }
+                capture
+            };
+            match res {
+                Ok(png) => return Ok(png),
                 Err(err)
                     if attempt == 0
                         && !err.contains("unavailable")
                         && !err.starts_with("ios_wifi_remote_pairing_rejected")
                         && !err.starts_with(MACOS_LOCAL_NETWORK_PERMISSION_ERR) =>
                 {
-                    session.shutdown().await;
+                    if let Some(old) = guard.take() {
+                        old.shutdown().await;
+                    }
                     continue;
                 }
                 Err(err) => {
-                    session.shutdown().await;
+                    if let Some(old) = guard.take() {
+                        old.shutdown().await;
+                    }
                     return Err(err);
                 }
             }
@@ -1154,24 +1260,34 @@ impl CoreDeviceSessionManager {
         coords: Option<(f32, f32)>,
     ) -> Result<(), String> {
         self.evict_expired().await;
+        let slot = self.device_slots.slot(&udid).await;
+        let mut guard = slot.lock().await;
         for attempt in 0..2 {
-            let mut session = self.checkout_or_connect(&udid, transport.clone()).await?;
-            match session.perform_gesture(gesture, coords).await {
-                Ok(()) => {
-                    self.checkin(udid, session).await;
-                    return Ok(());
+            let res = {
+                let session = Self::ensure_slot_session(&mut guard, &transport).await?;
+                let action = session.perform_gesture(gesture, coords).await;
+                if action.is_ok() {
+                    self.record_orientation(&udid, session);
                 }
+                action
+            };
+            match res {
+                Ok(()) => return Ok(()),
                 Err(err)
                     if attempt == 0
                         && !err.starts_with("ios_wda_or_rsd_required")
                         && !err.starts_with("ios_wifi_remote_pairing_rejected")
                         && !err.starts_with(MACOS_LOCAL_NETWORK_PERMISSION_ERR) =>
                 {
-                    session.shutdown().await;
+                    if let Some(old) = guard.take() {
+                        old.shutdown().await;
+                    }
                     continue;
                 }
                 Err(err) => {
-                    session.shutdown().await;
+                    if let Some(old) = guard.take() {
+                        old.shutdown().await;
+                    }
                     return Err(err);
                 }
             }
@@ -1186,14 +1302,22 @@ impl CoreDeviceSessionManager {
         transport: CoreDeviceTransport,
     ) -> Result<(), String> {
         self.evict_expired().await;
-        let mut session = self.checkout_or_connect(&udid, transport).await?;
-        match session.press_power_button().await {
-            Ok(()) => {
-                self.checkin(udid, session).await;
-                Ok(())
+        let slot = self.device_slots.slot(&udid).await;
+        let mut guard = slot.lock().await;
+        let res = {
+            let session = Self::ensure_slot_session(&mut guard, &transport).await?;
+            let action = session.press_power_button().await;
+            if action.is_ok() {
+                self.record_orientation(&udid, session);
             }
+            action
+        };
+        match res {
+            Ok(()) => Ok(()),
             Err(err) => {
-                session.shutdown().await;
+                if let Some(old) = guard.take() {
+                    old.shutdown().await;
+                }
                 Err(err)
             }
         }
@@ -1201,136 +1325,19 @@ impl CoreDeviceSessionManager {
 
     /// Shut down and clear all cached CoreDevice sessions.
     pub async fn shutdown_all(&self) {
-        let sessions: Vec<CoreDeviceSession> = {
-            let mut map = self.sessions.lock().await;
-            map.drain().map(|(_, s)| s).collect()
-        };
-        for session in sessions {
-            session.shutdown().await;
+        let drained = self.device_slots.drain_slots().await;
+        for (_, slot) in drained {
+            let removed = {
+                let mut guard = slot.lock().await;
+                guard.take()
+            };
+            if let Some(session) = removed {
+                session.shutdown().await;
+            }
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn capability_mapping_reports_coredevice_screenshot_and_hid() {
-        let full = CoreDeviceCaps {
-            has_screencapture: true,
-            has_hid_universal: true,
-            has_hid_indigo: true,
-            has_display_service: true,
-            has_orientation_service: true,
-            has_device_info: true,
-        };
-        let list = full.to_capability_strings();
-        assert!(list.contains(&"ocr".to_string()));
-        assert!(list.contains(&"coredevice_screenshot".to_string()));
-        assert!(list.contains(&"coredevice_hid".to_string()));
-        assert!(list.contains(&"swipe".to_string()));
-        assert!(list.contains(&"tap".to_string()));
-
-        let indigo_only = CoreDeviceCaps {
-            has_hid_indigo: true,
-            ..Default::default()
-        };
-        assert!(indigo_only.has_hid());
-        assert_eq!(
-            indigo_only.to_capability_strings(),
-            vec!["coredevice_hid", "swipe", "tap"]
-        );
-
-        let empty = CoreDeviceCaps::default();
-        assert!(!empty.has_hid());
-        assert!(empty.to_capability_strings().is_empty());
-    }
-
-    #[test]
-    fn parses_four_way_deviceinfo_orientation_tokens() {
-        let cases = [
-            ("rot0", ScreenOrientation::Portrait),
-            ("portrait", ScreenOrientation::Portrait),
-            ("rot90", ScreenOrientation::LandscapeRight),
-            ("landscapeRight", ScreenOrientation::LandscapeRight),
-            ("rot180", ScreenOrientation::PortraitUpsideDown),
-            ("portraitUpsideDown", ScreenOrientation::PortraitUpsideDown),
-            ("rot270", ScreenOrientation::LandscapeLeft),
-            ("landscapeLeft", ScreenOrientation::LandscapeLeft),
-        ];
-        for (token, expected) in cases {
-            let payload = serde_json::json!({
-                "displays": [
-                    { "primary": false, "currentOrientation": "rot0" },
-                    { "primary": true, "currentOrientation": token }
-                ]
-            });
-            assert_eq!(
-                parse_deviceinfo_orientation_json(&payload),
-                Some(expected),
-                "token={token}"
-            );
-        }
-
-        let fallback = serde_json::json!({
-            "displays": [],
-            "orientation": {
-                "currentDeviceNonFlatOrientation": "landscapeRight",
-                "currentDeviceOrientation": "portrait"
-            }
-        });
-        assert_eq!(
-            parse_deviceinfo_orientation_json(&fallback),
-            Some(ScreenOrientation::LandscapeRight)
-        );
-        let fallback_second = serde_json::json!({
-            "orientation": {
-                "currentDeviceNonFlatOrientation": "faceUp",
-                "currentDeviceOrientation": "portraitUpsideDown"
-            }
-        });
-        assert_eq!(
-            parse_deviceinfo_orientation_json(&fallback_second),
-            Some(ScreenOrientation::PortraitUpsideDown)
-        );
-        assert_eq!(parse_deviceinfo_orientation_json(&serde_json::json!({})), None);
-    }
-
-    #[test]
-    fn orientation_cache_prevents_png_from_starving_four_way_deviceinfo() {
-        let t0 = Instant::now();
-        let ttl = Duration::from_secs(5);
-
-        // Coarse PNG-only cache must NOT satisfy gesture resolution when deviceinfo is advertised.
-        let mut cache = OrientationCache {
-            orientation: ScreenOrientation::LandscapeLeft,
-            portrait_size: (390, 844),
-            exact_four_way: false,
-            updated_at: t0,
-        };
-        assert!(!cache.is_fresh_for_gesture(true, t0 + Duration::from_secs(1), ttl));
-        assert!(cache.is_fresh_for_gesture(false, t0 + Duration::from_secs(1), ttl));
-
-        // Exact 4-way reading IS fresh within TTL, and a matching PNG capture must NOT refresh TTL
-        // or overwrite LandscapeRight with coarse LandscapeLeft.
-        cache.orientation = ScreenOrientation::LandscapeRight;
-        cache.exact_four_way = true;
-        cache.updated_at = t0;
-        let t3 = t0 + Duration::from_secs(3);
-        cache.record_png(2532, 1170, t3, ttl);
-        assert_eq!(cache.orientation, ScreenOrientation::LandscapeRight);
-        assert!(cache.exact_four_way);
-        assert_eq!(cache.updated_at, t0);
-        assert!(cache.is_fresh_for_gesture(true, t0 + Duration::from_secs(4), ttl));
-        assert!(!cache.is_fresh_for_gesture(true, t0 + Duration::from_secs(6), ttl));
-
-        // A portrait/landscape flip invalidates the stale exact 4-way orientation immediately.
-        let t2 = t0 + Duration::from_secs(2);
-        cache.record_png(1170, 2532, t2, ttl);
-        assert_eq!(cache.orientation, ScreenOrientation::Portrait);
-        assert!(!cache.exact_four_way);
-        assert_eq!(cache.updated_at, t2);
-        assert!(!cache.is_fresh_for_gesture(true, t2 + Duration::from_millis(500), ttl));
-    }
-}
+#[path = "ios_coredevice_tests.rs"]
+mod tests;

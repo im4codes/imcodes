@@ -465,6 +465,9 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
 
     loop {
         tokio::select! {
+            // Prioritize interactive RPC commands and pairing completions over background
+            // polling ticks so slow OCR scans (> checkIntervalSec) never starve gestures.
+            biased;
             maybe_line = cmd_rx.recv() => {
                 let Some(line) = maybe_line else {
                     break;
