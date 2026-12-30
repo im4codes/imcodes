@@ -3421,4 +3421,71 @@ describe('ask.question timeline card option clickability & indicators', () => {
     expect(docked.map((el) => el.getAttribute('data-event-id'))).toEqual(['evt-hist-q2']);
     expect(docked[0]!.getAttribute('data-ask-state')).toBe('pending');
   });
+
+  it('keeps q1 retired and only q2 docked over a >130 event tail for both tool-only legacy replies and native answered tool.results', () => {
+    const t0 = 1_797_196_700_000;
+    const filler = Array.from({ length: 130 }, (_, idx) => ({
+      eventId: `evt-r4-tail-${idx}`,
+      type: 'assistant.text' as const,
+      sessionId: 'deck_proj_brain',
+      ts: t0 + 10_000 + idx * 10,
+      payload: { text: `filler ${idx}`, streaming: false },
+    }));
+    const q1: TimelineEvent = {
+      eventId: 'evt-r4-q1',
+      type: 'ask.question',
+      sessionId: 'deck_proj_brain',
+      ts: t0,
+      payload: {
+        toolUseId: 'tu-r4-shared',
+        nonBlocking: true,
+        questions: [{ question: 'First?', options: [{ label: 'Yes' }, { label: 'No' }] }],
+      },
+    };
+    const q2: TimelineEvent = {
+      eventId: 'evt-r4-q2',
+      type: 'ask.question',
+      sessionId: 'deck_proj_brain',
+      ts: t0 + 2000,
+      payload: {
+        toolUseId: 'tu-r4-shared',
+        nonBlocking: true,
+        questions: [{ question: 'Second?', options: [{ label: 'Alpha' }, { label: 'Beta' }] }],
+      },
+    };
+    const cases: TimelineEvent[] = [
+      {
+        eventId: 'evt-r4-tool-only-reply',
+        type: 'user.message',
+        sessionId: 'deck_proj_brain',
+        ts: t0 + 1000,
+        payload: { text: 'Yes', askToolUseId: 'tu-r4-shared' },
+      },
+      {
+        eventId: 'evt-r4-native-res',
+        type: 'tool.result',
+        sessionId: 'deck_proj_brain',
+        ts: t0 + 1000,
+        payload: { toolCallId: 'tu-r4-shared', output: 'User has answered your questions: "First?"="Yes"' },
+      },
+    ];
+    for (const settlement of cases) {
+      const { container, unmount } = render(
+        <ChatView
+          events={[q1, settlement, q2, ...filler]}
+          loading={false}
+          sessionState="idle"
+          sessionId="deck_proj_brain"
+          serverId="srv-a"
+          sessions={[]}
+          ws={null}
+          onAskAnswer={() => true}
+        />,
+      );
+      const docked = Array.from(container.querySelectorAll('[data-testid="chat-pending-ask-dock"] [data-event-id]'));
+      expect(docked.map((el) => el.getAttribute('data-event-id'))).toEqual(['evt-r4-q2']);
+      expect(docked[0]!.getAttribute('data-ask-state')).toBe('pending');
+      unmount();
+    }
+  });
 });

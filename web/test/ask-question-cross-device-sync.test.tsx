@@ -1929,4 +1929,60 @@ describe('AskQuestion cross-server & secondary-pane sync', () => {
       expect(dismissCtxRef.current?.resolvedRecords?.has(authIdKey)).toBe(true);
     });
   });
+
+  it('R4: keeps live tool.result & history answeredIdentities canonical, matches immediate local cancel for pipe/201B, and forwards both IDs on send-as-message', async () => {
+    const { ASK_QUESTION_DISMISS_STORAGE_KEY, buildResolvedRecordsFromPersistedClosures, buildAskQuestionDismissScope, getPendingQuestionIdentityKey, loadPersistedAskDismissals } = await import('../src/ask-question-dismiss.js');
+    localStorage.removeItem(ASK_QUESTION_DISMISS_STORAGE_KEY);
+    const { App } = await import('../src/app.js');
+    render(<App />);
+    await waitFor(() => expect(wsInstances.length).toBeGreaterThan(0));
+    await waitFor(() => expect(dismissCtxRef.current?.resolveForServer).toBeTypeOf('function'));
+    const ws = wsInstances[wsInstances.length - 1]!;
+    const scopeA = buildAskQuestionDismissScope('user-a', 'srv-a')!;
+    const scopeB = buildAskQuestionDismissScope('user-a', 'srv-b')!;
+
+    // 1. Live tool.result on (tu-live-tr, evt-live-1) persists canonical pair only (no bare tool: key).
+    act(() => {
+      ws.emitMessage({ type: 'timeline.event', event: { eventId: 'evt-live-1', sessionId: 'deck_b_brain', type: 'ask.question', ts: Date.now(), payload: { toolUseId: 'tu-live-tr', nonBlocking: true, questions: [{ question: 'Live TR?', options: [{ label: 'Yes' }] }] } } });
+      ws.emitMessage({ type: 'timeline.event', event: { eventId: 'tr-live-1', sessionId: 'deck_b_brain', type: 'tool.result', ts: Date.now() + 1, payload: { toolCallId: 'tu-live-tr', output: 'User has answered your questions: "Live TR?"="Yes"' } } });
+    });
+    await waitFor(() => {
+      const persisted = loadPersistedAskDismissals(scopeA);
+      expect(persisted.get(getPendingQuestionIdentityKey('deck_b_brain', 'tu-live-tr', 'evt-live-1'))).toBe('answered');
+      expect(persisted.has('deck_b_brain\0tool:tu-live-tr')).toBe(false);
+    });
+    // 2. reconcilePendingQuestionsFromHistory persists answeredIdentities only, leaving sibling evt-h2 pending after reload.
+    act(() => {
+      dismissCtxRef.current?.reconcile?.('deck_b_brain', { trailing: null, asyncQuestions: [], seenIdentities: new Set(), answeredToolIds: new Set(['tu-hist-r4']), answeredIdentities: [{ toolUseId: 'tu-hist-r4', eventId: 'evt-h1' }], completedToolIds: new Set(), latestHumanTerminalTs: null, latestAssistantTerminalTs: null });
+    });
+    await waitFor(() => {
+      const persisted = loadPersistedAskDismissals(scopeA);
+      expect(persisted.get(getPendingQuestionIdentityKey('deck_b_brain', 'tu-hist-r4', 'evt-h1'))).toBe('answered');
+      expect(persisted.has('deck_b_brain\0tool:tu-hist-r4')).toBe(false);
+      expect(getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-hist-r4', 'evt-h2', buildResolvedRecordsFromPersistedClosures(persisted))).toBeUndefined();
+    });
+    // 3. Immediate local cancel (before reload) for pipe & 201B on primary and secondary servers.
+    const long201 = 'e'.repeat(201);
+    act(() => {
+      dismissCtxRef.current?.dismissInline?.('deck_b_brain', 'tu-pipe-r4', 'q|1');
+      dismissCtxRef.current?.resolveForServer?.('srv-b', 'user-a')?.dismissInline?.('deck_b_brain', 'tu-201-r4', long201);
+    });
+    await waitFor(() => {
+      expect(getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-pipe-r4', 'q|1', dismissCtxRef.current?.resolvedRecords as never)).toBe('inline_dismissed');
+      expect(getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-pipe-r4', 'q|2', dismissCtxRef.current?.resolvedRecords as never)).toBeUndefined();
+      const sec = dismissCtxRef.current?.resolveForServer?.('srv-b', 'user-a');
+      expect(getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-201-r4', long201, sec?.resolvedRecords as never)).toBe('inline_dismissed');
+      expect(getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-201-r4', 'f'.repeat(201), loadPersistedAskDismissals(scopeB) as never)).toBeUndefined();
+    });
+    // 4. AskAnswerFailedDialog send-as-message forwards BOTH askToolUseId and askQuestionEventId.
+    ws.sendSessionMessage.mockClear();
+    ws.askAnswer.mockReturnValueOnce({ ok: true, commandId: 'cmd-sam-1' });
+    act(() => { ws.emitMessage({ type: 'timeline.event', event: { eventId: 'evt-sam-1', sessionId: 'deck_b_brain', type: 'ask.question', ts: Date.now(), payload: { toolUseId: 'tu-sam-1', questions: [{ question: 'SAM?', options: [{ label: 'Go' }] }] } } }); });
+    await waitFor(() => expect(screen.getByTestId('ask-card-tu-sam-1')).toBeTruthy());
+    act(() => { fireEvent.click(screen.getByTestId('answer-btn-tu-sam-1')); });
+    act(() => { ws.emitMessage({ type: 'command.ack', commandId: 'cmd-sam-1', session: 'deck_b_brain', status: 'error', error: 'ask_answer_delivery_failed' }); });
+    await waitFor(() => expect(screen.getByText('askQuestion.answerFailed.sendAsMessage')).toBeTruthy());
+    act(() => { fireEvent.click(screen.getByText('askQuestion.answerFailed.sendAsMessage')); });
+    expect(ws.sendSessionMessage).toHaveBeenCalledWith('deck_b_brain', 'Pick A', { askToolUseId: 'tu-sam-1', askQuestionEventId: 'evt-sam-1' });
+  });
 });

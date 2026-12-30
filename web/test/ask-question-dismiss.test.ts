@@ -21,6 +21,7 @@ import {
   shouldDismissBlockingQuestionOnUserMessage,
   shouldDismissPendingQuestion,
   upsertAskQuestionResolvedRecord,
+  upsertAskQuestionResolvedRecordByTrackKey,
   ASK_QUESTION_STALE_GRACE_MS,
 } from '../src/ask-question-dismiss.js';
 
@@ -350,6 +351,31 @@ describe('getPendingQuestionKey & hasPendingQuestionIdentity', () => {
         disposition: 'answered',
       }).map;
       expect(findAskQuestionResolvedRecord(wireHashOnly, 'deck_rt', 'tu-x', 'q-short')).toBeUndefined();
+    });
+
+    it('matches immediate local closures via upsertAskQuestionResolvedRecordByTrackKey before reload for pipe, 201B, 512B, 513B, and long toolUseIds', () => {
+      const cases = [
+        { toolUseId: 'tu-imm-pipe', eventId: 'q|1', siblingEventId: 'q|2' },
+        { toolUseId: 'tu-imm-201', eventId: 'e'.repeat(201), siblingEventId: 'f'.repeat(201) },
+        { toolUseId: 'tu-imm-512', eventId: 'e'.repeat(512), siblingEventId: 'f'.repeat(512) },
+        { toolUseId: 'tu-imm-513', eventId: 'e'.repeat(513), siblingEventId: 'f'.repeat(513) },
+        { toolUseId: 't'.repeat(201), eventId: 'evt-imm-lt', siblingToolUseId: 'u'.repeat(201) },
+        { toolUseId: 'w'.repeat(513), eventId: undefined, siblingToolUseId: 'x'.repeat(513) },
+      ];
+      let liveMap: Map<string, import('../src/ask-question-dismiss.js').AskQuestionResolvedRecord> | undefined;
+      for (const tc of cases) {
+        const key = getPendingQuestionIdentityKey('deck_imm', tc.toolUseId, tc.eventId);
+        const res = upsertAskQuestionResolvedRecordByTrackKey(liveMap, key, 'inline_dismissed');
+        expect(res.changed).toBe(true);
+        liveMap = res.map;
+        expect(getPendingQuestionClosureDisposition(undefined, 'deck_imm', tc.toolUseId, tc.eventId, liveMap)).toBe('inline_dismissed');
+        if (tc.siblingEventId) {
+          expect(getPendingQuestionClosureDisposition(undefined, 'deck_imm', tc.toolUseId, tc.siblingEventId, liveMap)).toBeUndefined();
+        }
+        if (tc.siblingToolUseId) {
+          expect(getPendingQuestionClosureDisposition(undefined, 'deck_imm', tc.siblingToolUseId, tc.eventId, liveMap)).toBeUndefined();
+        }
+      }
     });
   });
 });

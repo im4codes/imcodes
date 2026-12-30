@@ -297,6 +297,7 @@ export function upsertAskQuestionResolvedRecord(
     answer?: string;
     disposition?: AskQuestionDisposition;
     authoritative?: boolean;
+    persistedKey?: string;
   },
   maxEntries: number = MAX_PERSISTED_ASK_DISMISSALS,
 ): { map: Map<string, AskQuestionResolvedRecord>; key: string; changed: boolean } {
@@ -305,7 +306,8 @@ export function upsertAskQuestionResolvedRecord(
   const eventId = patch.eventId?.trim() || undefined;
   const questionEventIdHash = patch.questionEventIdHash?.trim()
     || (eventId && isOversizedAskQuestionEventId(eventId) ? hashAskQuestionEventIdSync(eventId) : undefined);
-  const key = getPendingQuestionIdentityKey(sessionName, toolUseId ?? '', eventId, questionEventIdHash);
+  const key = patch.persistedKey?.trim()
+    || getPendingQuestionIdentityKey(sessionName, toolUseId ?? '', eventId, questionEventIdHash);
   const next = new Map(records);
   const existing = next.get(key);
   const prevDisp = existing?.disposition;
@@ -322,6 +324,7 @@ export function upsertAskQuestionResolvedRecord(
     : undefined;
   const nextAnswer = incomingAnswer ?? existing?.answer;
   const nextAuth = Boolean(existing?.authoritative || patch.authoritative);
+  const nextPersistedKey = patch.persistedKey?.trim() || existing?.persistedKey;
   const nextRecord: AskQuestionResolvedRecord = {
     sessionName,
     ...(toolUseId ?? existing?.toolUseId ? { toolUseId: toolUseId ?? existing?.toolUseId } : {}),
@@ -330,6 +333,7 @@ export function upsertAskQuestionResolvedRecord(
     ...(nextAnswer !== undefined ? { answer: nextAnswer } : {}),
     ...(nextDisp !== undefined ? { disposition: nextDisp } : {}),
     ...(nextAuth ? { authoritative: true } : {}),
+    ...(nextPersistedKey ? { persistedKey: nextPersistedKey } : {}),
   };
   const changed = !existing
     || existing.disposition !== nextRecord.disposition
@@ -337,7 +341,8 @@ export function upsertAskQuestionResolvedRecord(
     || existing.authoritative !== nextRecord.authoritative
     || existing.toolUseId !== nextRecord.toolUseId
     || existing.eventId !== nextRecord.eventId
-    || existing.questionEventIdHash !== nextRecord.questionEventIdHash;
+    || existing.questionEventIdHash !== nextRecord.questionEventIdHash
+    || existing.persistedKey !== nextRecord.persistedKey;
   if (!changed) return { map: next, key, changed: false };
   next.delete(key);
   next.set(key, nextRecord);
@@ -349,41 +354,49 @@ export function upsertAskQuestionResolvedRecord(
   return { map: next, key, changed: true };
 }
 
+/**
+ * Insert or merge a trusted canonical storage key directly (preserving `persistedKey`,
+ * hashed `pair:` segments, and `toolHash:` keys without losing segments through re-parsing).
+ */
+export function upsertAskQuestionResolvedRecordByTrackKey(
+  records: ReadonlyMap<string, AskQuestionResolvedRecord> | undefined,
+  rawKey: string,
+  disposition: AskQuestionDisposition,
+  maxEntries: number = MAX_PERSISTED_ASK_DISMISSALS,
+): { map: Map<string, AskQuestionResolvedRecord>; key: string; changed: boolean } {
+  const sep = rawKey.indexOf('\0');
+  if (sep <= 0) {
+    return { map: new Map(records), key: rawKey, changed: false };
+  }
+  const sessionName = rawKey.slice(0, sep);
+  const trackPart = rawKey.slice(sep + 1);
+  if (!trackPart || trackPart === 'no-id') {
+    return { map: new Map(records), key: rawKey, changed: false };
+  }
+  const parsed = parsePendingQuestionRecordKey(rawKey);
+  return upsertAskQuestionResolvedRecord(
+    records,
+    {
+      sessionName,
+      ...(parsed?.toolUseId ? { toolUseId: parsed.toolUseId } : {}),
+      ...(parsed?.eventId ? { eventId: parsed.eventId } : {}),
+      ...(parsed?.questionEventIdHash ? { questionEventIdHash: parsed.questionEventIdHash } : {}),
+      disposition,
+      persistedKey: rawKey,
+    },
+    maxEntries,
+  );
+}
+
 /** Hydrate event-aware `AskQuestionResolvedRecord` entries from persisted `localStorage` closures. */
 export function buildResolvedRecordsFromPersistedClosures(
   closures: ReadonlyMap<string, AskQuestionDisposition>,
   maxEntries: number = MAX_PERSISTED_ASK_DISMISSALS,
 ): Map<string, AskQuestionResolvedRecord> {
-  const out = new Map<string, AskQuestionResolvedRecord>();
+  let out = new Map<string, AskQuestionResolvedRecord>();
   for (const [rawKey, disposition] of closures.entries()) {
-    const sep = rawKey.indexOf('\0');
-    if (sep <= 0) continue;
-    const sessionName = rawKey.slice(0, sep);
-    const trackPart = rawKey.slice(sep + 1);
-    if (!trackPart || trackPart === 'no-id') continue;
-    const parsed = parsePendingQuestionRecordKey(rawKey);
-    const existing = out.get(rawKey);
-    const prevDisp = existing?.disposition;
-    const nextDisp: AskQuestionDisposition = prevDisp === 'answered' || disposition === 'answered'
-      ? 'answered'
-      : prevDisp === 'inline_dismissed' || disposition === 'inline_dismissed'
-        ? 'inline_dismissed'
-        : 'dismissed';
-    const nextRecord: AskQuestionResolvedRecord = {
-      sessionName,
-      ...(parsed?.toolUseId ? { toolUseId: parsed.toolUseId } : {}),
-      ...(parsed?.eventId ? { eventId: parsed.eventId } : {}),
-      ...(parsed?.questionEventIdHash ? { questionEventIdHash: parsed.questionEventIdHash } : {}),
-      disposition: nextDisp,
-      persistedKey: rawKey,
-    };
-    out.delete(rawKey);
-    out.set(rawKey, nextRecord);
-    while (out.size > maxEntries) {
-      const oldest = out.keys().next().value;
-      if (oldest === undefined) break;
-      out.delete(oldest);
-    }
+    const res = upsertAskQuestionResolvedRecordByTrackKey(out, rawKey, disposition, maxEntries);
+    if (res.changed) out = res.map;
   }
   return out;
 }
