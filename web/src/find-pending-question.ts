@@ -551,14 +551,18 @@ export function resolveSnapshotAskKind(
   const map = snapshot.askKindsByIdentity;
   if (!map) return undefined;
   const trimmedTool = toolUseId.trim();
-  if (trimmedTool) {
-    const byTool = map.get(`tool:${trimmedTool}`);
-    if (byTool) return byTool;
-  }
   const trimmedEvent = typeof eventId === 'string' ? eventId.trim() : '';
+  if (trimmedTool && trimmedEvent) {
+    const byPair = map.get(`pair:${trimmedTool}\0${trimmedEvent}`);
+    if (byPair) return byPair;
+  }
   if (trimmedEvent) {
     const byEvent = map.get(`event:${trimmedEvent}`);
     if (byEvent) return byEvent;
+  }
+  if (trimmedTool) {
+    const byTool = map.get(`tool:${trimmedTool}`);
+    if (byTool) return byTool;
   }
   return undefined;
 }
@@ -571,14 +575,18 @@ export function resolveSnapshotAskEventTs(
   const map = snapshot.askEventTsByIdentity;
   if (!map) return undefined;
   const trimmedTool = toolUseId.trim();
-  if (trimmedTool) {
-    const byTool = map.get(`tool:${trimmedTool}`);
-    if (typeof byTool === 'number' && Number.isFinite(byTool)) return byTool;
-  }
   const trimmedEvent = typeof eventId === 'string' ? eventId.trim() : '';
+  if (trimmedTool && trimmedEvent) {
+    const byPair = map.get(`pair:${trimmedTool}\0${trimmedEvent}`);
+    if (typeof byPair === 'number' && Number.isFinite(byPair)) return byPair;
+  }
   if (trimmedEvent) {
     const byEvent = map.get(`event:${trimmedEvent}`);
     if (typeof byEvent === 'number' && Number.isFinite(byEvent)) return byEvent;
+  }
+  if (trimmedTool) {
+    const byTool = map.get(`tool:${trimmedTool}`);
+    if (typeof byTool === 'number' && Number.isFinite(byTool)) return byTool;
   }
   return undefined;
 }
@@ -614,6 +622,11 @@ function addSeenAskIdentity(
     seen.add(token);
     if (ts !== undefined) askEventTsByIdentity?.set(token, ts);
     askKindsByIdentity?.set(token, kind);
+  }
+  if (toolUseId && eventId) {
+    const pairToken = `pair:${toolUseId}\0${eventId}`;
+    if (ts !== undefined) askEventTsByIdentity?.set(pairToken, ts);
+    askKindsByIdentity?.set(pairToken, kind);
   }
 }
 

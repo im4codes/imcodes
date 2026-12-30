@@ -14479,14 +14479,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       ...(snapshot.trailing ? [snapshot.trailing] : []),
       ...snapshot.asyncQuestions,
     ];
-    const desiredByKey = new Map<string, TrailingAskQuestion>();
+    // Deduplicate raw snapshot candidates by canonical (toolUseId, eventId) identity
+    // BEFORE card-key collapsing so sibling events sharing a `toolUseId` are preserved
+    // for staged legacy attribution and an already-closed `q1` never hides open `q2`.
+    const desiredByIdentity = new Map<string, TrailingAskQuestion>();
     for (const q of desiredList) {
       if (typeof q.toolUseId !== 'string') continue;
       const eventId = typeof q.eventId === 'string' && q.eventId.trim().length > 0 ? q.eventId.trim() : undefined;
-      const cardKey = getPendingQuestionKey(sessionName, q.toolUseId, eventId);
-      const existing = desiredByKey.get(cardKey);
+      const identityKey = getPendingQuestionIdentityKey(sessionName, q.toolUseId, eventId);
+      const existing = desiredByIdentity.get(identityKey);
       if (!existing || (!existing.nonBlocking && q.nonBlocking)) {
-        desiredByKey.set(cardKey, q);
+        desiredByIdentity.set(identityKey, q);
       }
     }
     const answeredIdentities = snapshot.answeredIdentities;
@@ -14599,7 +14602,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     let resolvedRecordsMap = getResolvedRecordsForServer(selectedServerIdRef.current);
     const reconcileScope = buildAskQuestionDismissScope(activeAskAccountUserIdRef.current, selectedServerIdRef.current);
     const reconcileCandidates: StagedLegacyQuestionCandidate[] = [];
-    for (const q of desiredByKey.values()) {
+    for (const q of desiredByIdentity.values()) {
       const qEventId = typeof q.eventId === 'string' && q.eventId.trim().length > 0 ? q.eventId.trim() : undefined;
       if (!q.toolUseId.trim() || !qEventId) continue;
       reconcileCandidates.push({
@@ -14628,6 +14631,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
       dismissedMap = getDismissedQuestionsForServer(selectedServerIdRef.current);
       resolvedRecordsMap = getResolvedRecordsForServer(selectedServerIdRef.current);
+    }
+    const desiredByKey = new Map<string, TrailingAskQuestion>();
+    for (const q of desiredByIdentity.values()) {
+      const qEventId = typeof q.eventId === 'string' && q.eventId.trim().length > 0 ? q.eventId.trim() : undefined;
+      if (getPendingQuestionClosureDisposition(dismissedMap, sessionName, q.toolUseId, qEventId, resolvedRecordsMap)) continue;
+      const cardKey = getPendingQuestionKey(sessionName, q.toolUseId, qEventId);
+      const existing = desiredByKey.get(cardKey);
+      if (!existing || (!existing.nonBlocking && q.nonBlocking)) {
+        desiredByKey.set(cardKey, q);
+      }
     }
     for (const [cardKey, q] of desiredByKey) {
       const qEventId = typeof q.eventId === 'string' && q.eventId.trim().length > 0 ? q.eventId.trim() : undefined;

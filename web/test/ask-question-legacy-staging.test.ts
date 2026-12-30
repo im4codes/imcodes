@@ -9,6 +9,11 @@ import {
   type PendingLegacyToolResolutionStore,
 } from '../src/ask-question-legacy-staging.js';
 import { upsertAskQuestionResolvedRecord } from '../src/ask-question-dismiss.js';
+import {
+  collectHistoryAskQuestionSnapshot,
+  resolveSnapshotAskEventTs,
+  resolveSnapshotAskKind,
+} from '../src/find-pending-question.js';
 
 describe('ask-question-legacy-staging', () => {
   it('stages, merges (answered wins), enforces bounded LRU cap, and deletes per scope', () => {
@@ -134,5 +139,40 @@ describe('ask-question-legacy-staging', () => {
       staged: { sessionName: 'deck_a', toolUseId: 't-amb', answer: 'Old', disposition: 'answered', resolvedAt: 5_000 },
     }]);
     expect(peekLegacyToolResolution(store, scope, 'deck_a', 't-amb')).toBeUndefined();
+  });
+
+  it('prefers per-event ts and kind over tool-level entries in multi-event snapshots', () => {
+    const snap = collectHistoryAskQuestionSnapshot([
+      {
+        eventId: 'q1',
+        sessionId: 'deck_a',
+        type: 'ask.question',
+        ts: 1_000,
+        payload: { toolUseId: 't-shared', nonBlocking: true, mcpAskUser: true, questions: [{ question: 'Q1?' }] },
+      },
+      {
+        eventId: 'q2',
+        sessionId: 'deck_a',
+        type: 'ask.question',
+        ts: 3_000,
+        payload: { toolUseId: 't-shared', nonBlocking: true, questions: [{ question: 'Q2?' }] },
+      },
+      {
+        eventId: 'q2',
+        sessionId: 'deck_a',
+        type: 'ask.question',
+        ts: 1_500,
+        payload: { toolUseId: 't-other', nonBlocking: true, mcpAskUser: true, questions: [{ question: 'OtherQ2?' }] },
+      },
+    ]);
+    expect(resolveSnapshotAskEventTs(snap, 't-shared', 'q1')).toBe(1_000);
+    expect(resolveSnapshotAskEventTs(snap, 't-shared', 'q2')).toBe(3_000);
+    expect(resolveSnapshotAskEventTs(snap, 't-other', 'q2')).toBe(1_500);
+    expect(resolveSnapshotAskKind(snap, 't-shared', 'q1')).toBe('mcp');
+    expect(resolveSnapshotAskKind(snap, 't-shared', 'q2')).toBe('native');
+    expect(resolveSnapshotAskKind(snap, 't-other', 'q2')).toBe('mcp');
+    // Fallback to tool-level entry when eventId is omitted.
+    expect(resolveSnapshotAskEventTs(snap, 't-shared')).toBe(3_000);
+    expect(resolveSnapshotAskKind(snap, 't-shared')).toBe('native');
   });
 });
