@@ -22,6 +22,7 @@ import {
   type ChannelSendToSessionOptions,
 } from './bridge.js';
 import { getDaemonChannelPlugin, loadExternalDaemonChannelPlugins } from './loader.js';
+import { attachBase64ToLocalAttachments } from './upload-helper.js';
 import type { DaemonChannelInstance, DaemonChannelPluginDeps } from './types.js';
 
 export interface ChannelPluginManagerConfig {
@@ -193,7 +194,7 @@ export class ChannelPluginManager {
             },
             onStatus: (status, error) => this.reportStatus(bot.botId, status, error),
           },
-          this.cfg.pluginDeps,
+          { serverUrl: this.cfg.workerUrl, ...this.cfg.pluginDeps },
         );
         this.running.set(bot.botId, { record: bot, instance, boundSessions });
       } catch (err) {
@@ -216,6 +217,7 @@ export class ChannelPluginManager {
       return;
     }
     // Fallback for webhook-transport plugins: relay through server daemon outbound endpoint.
+    const relayAttachments = attachBase64ToLocalAttachments(msg.attachments);
     const url = `${this.cfg.workerUrl.replace(/\/+$/, '')}/api/server/${this.cfg.serverId}${CHANNEL_DAEMON_BOTS_SUBPATH}/${encodeURIComponent(msg.botId)}/outbound`;
     await this.fetchImpl(url, {
       method: 'POST',
@@ -226,7 +228,7 @@ export class ChannelPluginManager {
         markdown: msg.markdown,
         threadId: msg.threadId,
         replyToId: msg.replyToId,
-        ...(msg.attachments?.length ? { attachments: msg.attachments } : {}),
+        ...(relayAttachments?.length ? { attachments: relayAttachments } : {}),
       }),
       signal: AbortSignal.timeout(15_000),
     }).catch((err) => {

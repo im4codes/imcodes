@@ -797,6 +797,65 @@ describe('channel webhook, approval atomic claim, and notifications', () => {
       serverUrl: 'https://im.test',
     });
     expect(String(fetchSpy.mock.calls.at(-1)?.[0])).toContain('/channels/88888888888888888/messages');
+
+    // Round 5 regression: server webhook plugins upload contentBase64 multipart files, link CloudDocs, and fail closed on unreadable localPath
+    const tgServerResFail = await tg.sendOutbound(
+      { pluginId: 'telegram', botId: 'b-tg', channelId: '42', text: '', attachments: [{ name: 'sample.bin', localPath: '/example/sample' }] },
+      tgCtx,
+    );
+    expect(tgServerResFail).toEqual({ ok: false, error: 'attachment_unavailable' });
+
+    const dcServerResFail = await dc.sendOutbound(
+      { pluginId: 'discord', botId: 'b-dc', channelId: '99999999999999999', text: '', attachments: [{ name: 'sample.bin', localPath: '/example/sample' }] },
+      {
+        bot: {
+          botId: 'b-dc', userId: 'u1', platform: 'discord',
+          config: { botToken: 'dc-tok' },
+          transport: CHANNEL_TRANSPORTS.WEBHOOK, enabled: true, label: null,
+          defaultServerId: null, defaultSessionName: null, allowedChannels: [], allowedUsers: [], notifyConfig: {},
+        },
+        serverUrl: 'https://im.test',
+      },
+    );
+    expect(dcServerResFail).toEqual({ ok: false, error: 'attachment_unavailable' });
+
+    const b64 = Buffer.from('server-relay-bytes').toString('base64');
+    fetchSpy.mockResolvedValueOnce(new Response(JSON.stringify({ ok: true, result: { message_id: 88 } }), { status: 200 }));
+    const tgUploadOk = await tg.sendOutbound(
+      { pluginId: 'telegram', botId: 'b-tg', channelId: '42', text: '', attachments: [{ name: 'relay.txt', contentBase64: b64, mimeType: 'text/plain' }] },
+      tgCtx,
+    );
+    expect(tgUploadOk.ok).toBe(true);
+    const tgLastCall = fetchSpy.mock.calls.at(-1)!;
+    expect(String(tgLastCall[0])).toContain('/sendDocument');
+    expect(tgLastCall[1]?.body).toBeInstanceOf(FormData);
+    expect(await ((tgLastCall[1]?.body as FormData).get('document') as Blob).text()).toBe('server-relay-bytes');
+
+    fetchSpy.mockResolvedValueOnce(new Response(JSON.stringify({ id: 'dc-88' }), { status: 200 }));
+    const dcUploadOk = await dc.sendOutbound(
+      { pluginId: 'discord', botId: 'b-dc', channelId: '99999999999999999', text: '', attachments: [{ name: 'relay.txt', contentBase64: b64, mimeType: 'text/plain' }] },
+      {
+        bot: {
+          botId: 'b-dc', userId: 'u1', platform: 'discord',
+          config: { botToken: 'dc-tok' },
+          transport: CHANNEL_TRANSPORTS.WEBHOOK, enabled: true, label: null,
+          defaultServerId: null, defaultSessionName: null, allowedChannels: [], allowedUsers: [], notifyConfig: {},
+        },
+        serverUrl: 'https://im.test',
+      },
+    );
+    expect(dcUploadOk.ok).toBe(true);
+    const dcLastCall = fetchSpy.mock.calls.at(-1)!;
+    expect(dcLastCall[1]?.body).toBeInstanceOf(FormData);
+    expect(await ((dcLastCall[1]?.body as FormData).get('files[0]') as Blob).text()).toBe('server-relay-bytes');
+
+    fetchSpy.mockResolvedValueOnce(new Response(JSON.stringify({ ok: true, result: { message_id: 89 } }), { status: 200 }));
+    const tgDocLink = await tg.sendOutbound(
+      { pluginId: 'telegram', botId: 'b-tg', channelId: '42', text: '', attachments: [{ name: 'Plan.docx', cloudDocId: 'cdoc_77' }] },
+      tgCtx,
+    );
+    expect(tgDocLink.ok).toBe(true);
+    expect(String(fetchSpy.mock.calls.at(-1)?.[1]?.body)).toContain('https://im.test/cloud-docs/cdoc_77');
   });
 
   it('Round 2 regressions: cross-pod ask RPC, offline token release, scope isolation, multi-group TG dedup, expired dedup reuse, legacy registry, and long_conn bot test', async () => {

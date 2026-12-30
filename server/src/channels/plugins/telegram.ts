@@ -2,6 +2,7 @@ import {
   CHANNEL_BUILTIN_IDS,
   CHANNEL_CATEGORIES,
   CHANNEL_FIELD_TYPES,
+  CHANNEL_LIMITS,
   CHANNEL_TRANSPORTS,
   formatChannelApprovalCardText,
   formatChannelAttachmentLines,
@@ -215,11 +216,54 @@ export const telegramChannelPlugin: ServerChannelPlugin = {
     const botToken = (ctx.bot.config.botToken ?? '').trim();
     if (!botToken) return { ok: false, error: 'missing_bot_token' };
     const fetchImpl = ctx.fetchImpl ?? fetch;
-    const attachmentLines = formatChannelAttachmentLines(msg.attachments);
-    const fullText = attachmentLines ? `${msg.text || ''}\n\n${attachmentLines}`.trim() : msg.text;
-    const chunks = splitChannelMessage(fullText, 4096);
+    const rawAttachments = msg.attachments ?? [];
+    const uploadables: Array<{ name: string; bytes: Buffer; mimeType: string }> = [];
+    const linkable: ChannelAttachment[] = [];
+    let hadUnreadableLocal = false;
+    for (const att of rawAttachments.slice(0, CHANNEL_LIMITS.MAX_ATTACHMENTS)) {
+      if (att.contentBase64) {
+        const bytes = Buffer.from(att.contentBase64, 'base64');
+        if (bytes.byteLength > 0 && bytes.byteLength <= CHANNEL_LIMITS.MAX_ATTACHMENT_BYTES) {
+          uploadables.push({ name: att.name || 'attachment', bytes, mimeType: att.mimeType || 'application/octet-stream' });
+          continue;
+        }
+        hadUnreadableLocal = true;
+      } else if (att.url && (att.url.startsWith('http://') || att.url.startsWith('https://'))) {
+        linkable.push(att);
+      } else if (att.cloudDocId && ctx.serverUrl) {
+        linkable.push(att);
+      } else if (att.localPath) {
+        hadUnreadableLocal = true;
+      }
+    }
+    const attachmentLines = formatChannelAttachmentLines(linkable, { serverUrl: ctx.serverUrl });
+    const fullText = attachmentLines ? `${msg.text || ''}\n\n${attachmentLines}`.trim() : (msg.text || '').trim();
+    if (!fullText && uploadables.length === 0) {
+      return { ok: false, error: hadUnreadableLocal ? 'attachment_unavailable' : 'empty_outbound_message' };
+    }
     let lastId: string | undefined;
     try {
+      if (uploadables.length > 0) {
+        for (let i = 0; i < uploadables.length; i++) {
+          const file = uploadables[i]!;
+          const form = new FormData();
+          form.append('chat_id', msg.channelId);
+          if (i === 0 && fullText) form.append('caption', fullText.slice(0, 1024));
+          if (msg.replyToId && /^\d+$/.test(msg.replyToId)) form.append('reply_to_message_id', msg.replyToId);
+          if (msg.threadId && /^\d+$/.test(msg.threadId)) form.append('message_thread_id', msg.threadId);
+          form.append('document', new Blob([new Uint8Array(file.bytes)], { type: file.mimeType }), file.name);
+          const res = await fetchImpl(`https://api.telegram.org/bot${botToken}/sendDocument`, {
+            method: 'POST',
+            body: form,
+            signal: AbortSignal.timeout(20_000),
+          });
+          if (!res.ok) return { ok: false, error: `telegram_http_${res.status}` };
+          const json = await res.json().catch(() => null) as { result?: { message_id?: number } } | null;
+          if (json?.result?.message_id !== undefined) lastId = String(json.result.message_id);
+        }
+        return { ok: true, ...(lastId ? { externalMessageId: lastId } : {}) };
+      }
+      const chunks = splitChannelMessage(fullText, 4096);
       for (const chunk of chunks) {
         const payload: Record<string, unknown> = {
           chat_id: msg.channelId,

@@ -37,6 +37,8 @@ export interface DaemonChannelPluginDeps {
   fetchImpl?: typeof fetch;
   /** Optional gateway override for deterministic local mock Gateway tests. */
   gatewayUrl?: string;
+  /** Public server base URL used to build authorized CloudDoc links. */
+  serverUrl?: string;
 }
 
 export interface DaemonChannelPlugin {

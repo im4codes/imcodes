@@ -19,6 +19,7 @@ import type {
   DaemonChannelRuntimeCallbacks,
   DaemonChannelSendResult,
 } from '../types.js';
+import { prepareChannelAttachments } from '../upload-helper.js';
 
 const DISCORD_API = 'https://discord.com/api/v10';
 const DISCORD_GATEWAY = 'wss://gateway.discord.gg/?v=10&encoding=json';
@@ -250,12 +251,43 @@ export const discordLongConnPlugin: DaemonChannelPlugin = {
 
     return {
       async sendOutbound(msg: ChannelOutboundMessage): Promise<DaemonChannelSendResult> {
-        const attachmentLines = formatChannelAttachmentLines(msg.attachments);
-        const fullText = attachmentLines ? `${msg.text || ''}\n\n${attachmentLines}`.trim() : (msg.text || '');
-        const chunks = splitChannelMessage(fullText, 1950);
+        const prepared = prepareChannelAttachments(msg.attachments);
+        const attachmentLines = formatChannelAttachmentLines(prepared.links, { serverUrl: deps?.serverUrl });
+        const fullText = attachmentLines ? `${msg.text || ''}\n\n${attachmentLines}`.trim() : (msg.text || '').trim();
+        if (!fullText && prepared.uploads.length === 0) {
+          return {
+            ok: false,
+            error: prepared.unreadable.length > 0 ? 'attachment_unavailable' : 'empty_outbound_message',
+          };
+        }
         const targetChannel = msg.threadId && /^\d{15,25}$/.test(msg.threadId) ? msg.threadId : msg.channelId;
-        let lastId: string | undefined;
         const validReplyTo = msg.replyToId && /^\d{15,25}$/.test(msg.replyToId) ? msg.replyToId : undefined;
+        if (prepared.uploads.length > 0) {
+          const form = new FormData();
+          form.append('payload_json', JSON.stringify({
+            ...(fullText ? { content: fullText.slice(0, 2000) } : {}),
+            ...(validReplyTo ? { message_reference: { message_id: validReplyTo } } : {}),
+            attachments: prepared.uploads.map((f, i) => ({ id: i, filename: f.name })),
+          }));
+          prepared.uploads.forEach((f, i) => {
+            form.append(`files[${i}]`, new Blob([new Uint8Array(f.bytes)], { type: f.mimeType }), f.name);
+          });
+          try {
+            const res = await fetchImpl(`${DISCORD_API}/channels/${targetChannel}/messages`, {
+              method: 'POST',
+              headers: { Authorization: `Bot ${token}` },
+              body: form,
+              signal: AbortSignal.timeout(20_000),
+            });
+            const json = (await res.json().catch(() => ({}))) as { id?: string; message?: string };
+            if (!res.ok) return { ok: false, error: redactBotToken(json.message ?? `http_${res.status}`, token) };
+            return { ok: true, externalMessageId: json.id };
+          } catch (err) {
+            return { ok: false, error: redactBotToken(err, token) };
+          }
+        }
+        const chunks = splitChannelMessage(fullText, 1950);
+        let lastId: string | undefined;
         for (const chunk of chunks) {
           const res = await postMessage(targetChannel, {
             content: chunk,

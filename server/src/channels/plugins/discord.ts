@@ -2,6 +2,7 @@ import {
   CHANNEL_BUILTIN_IDS,
   CHANNEL_CATEGORIES,
   CHANNEL_FIELD_TYPES,
+  CHANNEL_LIMITS,
   CHANNEL_TRANSPORTS,
   formatChannelApprovalCardText,
   formatChannelAttachmentLines,
@@ -254,12 +255,54 @@ export const discordChannelPlugin: ServerChannelPlugin = {
     if (!botToken) return { ok: false, error: 'missing_bot_token' };
     if (!channelId) return { ok: false, error: 'invalid_discord_channel_id' };
     const fetchImpl = ctx.fetchImpl ?? fetch;
-    const attachmentLines = formatChannelAttachmentLines(msg.attachments);
-    const fullText = attachmentLines ? `${msg.text || ''}\n\n${attachmentLines}`.trim() : msg.text;
-    const chunks = splitChannelMessage(fullText, 2000);
-    let lastId: string | undefined;
+    const uploadables: Array<{ name: string; bytes: Buffer; mimeType: string }> = [];
+    const linkable: ChannelAttachment[] = [];
+    let hadUnreadableLocal = false;
+    for (const att of (msg.attachments ?? []).slice(0, CHANNEL_LIMITS.MAX_ATTACHMENTS)) {
+      if (att.contentBase64) {
+        const bytes = Buffer.from(att.contentBase64, 'base64');
+        if (bytes.byteLength > 0 && bytes.byteLength <= CHANNEL_LIMITS.MAX_ATTACHMENT_BYTES) {
+          uploadables.push({ name: att.name || 'attachment', bytes, mimeType: att.mimeType || 'application/octet-stream' });
+          continue;
+        }
+        hadUnreadableLocal = true;
+      } else if (att.url && (att.url.startsWith('http://') || att.url.startsWith('https://'))) {
+        linkable.push(att);
+      } else if (att.cloudDocId && ctx.serverUrl) {
+        linkable.push(att);
+      } else if (att.localPath) {
+        hadUnreadableLocal = true;
+      }
+    }
+    const attachmentLines = formatChannelAttachmentLines(linkable, { serverUrl: ctx.serverUrl });
+    const fullText = attachmentLines ? `${msg.text || ''}\n\n${attachmentLines}`.trim() : (msg.text || '').trim();
+    if (!fullText && uploadables.length === 0) {
+      return { ok: false, error: hadUnreadableLocal ? 'attachment_unavailable' : 'empty_outbound_message' };
+    }
     const validReplyTo = msg.replyToId && /^\d{15,25}$/.test(msg.replyToId) ? msg.replyToId : undefined;
     try {
+      if (uploadables.length > 0) {
+        const form = new FormData();
+        form.append('payload_json', JSON.stringify({
+          ...(fullText ? { content: fullText.slice(0, 2000) } : {}),
+          ...(validReplyTo ? { message_reference: { message_id: validReplyTo } } : {}),
+          attachments: uploadables.map((f, i) => ({ id: i, filename: f.name })),
+        }));
+        uploadables.forEach((f, i) => {
+          form.append(`files[${i}]`, new Blob([new Uint8Array(f.bytes)], { type: f.mimeType }), f.name);
+        });
+        const res = await fetchImpl(`https://discord.com/api/v10/channels/${channelId}/messages`, {
+          method: 'POST',
+          headers: { Authorization: `Bot ${botToken}` },
+          body: form,
+          signal: AbortSignal.timeout(20_000),
+        });
+        if (!res.ok) return { ok: false, error: `discord_http_${res.status}` };
+        const data = await res.json().catch(() => null) as { id?: string } | null;
+        return { ok: true, ...(typeof data?.id === 'string' ? { externalMessageId: data.id } : {}) };
+      }
+      const chunks = splitChannelMessage(fullText, 2000);
+      let lastId: string | undefined;
       for (const chunk of chunks) {
         const payload: Record<string, unknown> = { content: chunk };
         if (validReplyTo) payload.message_reference = { message_id: validReplyTo };

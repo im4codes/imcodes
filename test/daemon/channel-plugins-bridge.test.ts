@@ -187,11 +187,87 @@ describe('daemon channel reply-watcher', () => {
         { name: 'Spec.docx', cloudDocId: 'cdoc_abc123' },
       ],
     }]);
-    const formatted = formatChannelAttachmentLines(replies[0]!.attachments);
+    const formatted = formatChannelAttachmentLines(replies[0]!.attachments, { serverUrl: 'https://im.test' });
     expect(formatted).toContain('https://cdn.test/report.pdf');
-    expect(formatted).toContain('/tmp/out/local.bin');
-    expect(formatted).toContain('[CloudDoc: Spec.docx | id=cdoc_abc123]');
+    expect(formatted).not.toContain('/tmp/out/local.bin');
+    expect(formatted).toContain('https://im.test/cloud-docs/cdoc_abc123');
     expect(getActiveChannelReplyWatcherCount()).toBe(0);
+
+    // Real multipart file upload & fail-closed checks on Telegram & Discord long-conn plugins
+    const uploadDir = mkdtempSync(join(tmpdir(), 'imcodes-chan-upload-'));
+    try {
+      const samplePath = join(uploadDir, 'sample.txt');
+      writeFileSync(samplePath, 'hello-real-file-bytes');
+      const captured: Array<{ url: string; body: unknown }> = [];
+      const uploadFetch = vi.fn(async (url: string, init?: RequestInit) => {
+        captured.push({ url, body: init?.body });
+        if (url.includes('/getUpdates')) {
+          return new Response(JSON.stringify({ ok: true, result: [] }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 77 }, id: 'dc-77' }), { status: 200 });
+      }) as unknown as typeof fetch;
+
+      const tgInst = await telegramLongConnPlugin.start(
+        {
+          botId: 'tg-up', pluginId: 'telegram', label: null, transport: CHANNEL_TRANSPORTS.LONG_CONN,
+          enabled: true, defaultServerId: 's1', defaultSessionName: null, allowedChannels: [], allowedUsers: [],
+          notifyConfig: {}, config: { botToken: '12345:UP_TOK' }, bindings: [], configHash: 'h', updatedAt: 1,
+        },
+        { onInbound: async () => {}, onApprovalAction: async () => {}, onStatus: () => {} },
+        { fetchImpl: uploadFetch, serverUrl: 'https://im.test' },
+      );
+      const tgUpRes = await tgInst.sendOutbound({
+        pluginId: 'telegram', botId: 'tg-up', channelId: '100', text: '',
+        attachments: [{ name: 'sample.txt', localPath: samplePath, mimeType: 'text/plain' }],
+      });
+      expect(tgUpRes.ok).toBe(true);
+      const tgDocCall = captured.find((c) => c.url.includes('/sendDocument'));
+      expect(tgDocCall?.body).toBeInstanceOf(FormData);
+      const tgFile = (tgDocCall!.body as FormData).get('document') as Blob;
+      expect(await tgFile.text()).toBe('hello-real-file-bytes');
+
+      const tgMissing = await tgInst.sendOutbound({
+        pluginId: 'telegram', botId: 'tg-up', channelId: '100', text: '',
+        attachments: [{ name: 'ghost.bin', localPath: '/nonexistent/ghost.bin' }],
+      });
+      expect(tgMissing).toEqual({ ok: false, error: 'attachment_unavailable' });
+
+      await tgInst.sendOutbound({
+        pluginId: 'telegram', botId: 'tg-up', channelId: '100', text: '',
+        attachments: [{ name: 'Spec.docx', cloudDocId: 'cdoc_99' }],
+      });
+      const tgDocLinkCall = captured.filter((c) => c.url.includes('/sendMessage')).at(-1);
+      expect(String(tgDocLinkCall?.body)).toContain('https://im.test/cloud-docs/cdoc_99');
+      await tgInst.stop();
+
+      const dcInst = await discordLongConnPlugin.start(
+        {
+          botId: 'dc-up', pluginId: 'discord', label: null, transport: CHANNEL_TRANSPORTS.LONG_CONN,
+          enabled: true, defaultServerId: 's1', defaultSessionName: null, allowedChannels: [], allowedUsers: [],
+          notifyConfig: {}, config: { botToken: 'dc-up-tok' }, bindings: [], configHash: 'h', updatedAt: 1,
+        },
+        { onInbound: async () => {}, onApprovalAction: async () => {}, onStatus: () => {} },
+        { fetchImpl: uploadFetch, serverUrl: 'https://im.test', gatewayUrl: 'ws://127.0.0.1:1' },
+      );
+      const dcUpRes = await dcInst.sendOutbound({
+        pluginId: 'discord', botId: 'dc-up', channelId: '12345678901234567', text: '',
+        attachments: [{ name: 'sample.txt', localPath: samplePath, mimeType: 'text/plain' }],
+      });
+      expect(dcUpRes.ok).toBe(true);
+      const dcFormCall = captured.find((c) => c.url.includes('/channels/12345678901234567/messages') && c.body instanceof FormData);
+      expect(dcFormCall).toBeDefined();
+      const dcFile = (dcFormCall!.body as FormData).get('files[0]') as Blob;
+      expect(await dcFile.text()).toBe('hello-real-file-bytes');
+
+      const dcMissing = await dcInst.sendOutbound({
+        pluginId: 'discord', botId: 'dc-up', channelId: '12345678901234567', text: '',
+        attachments: [{ name: 'ghost.bin', localPath: '/nonexistent/ghost.bin' }],
+      });
+      expect(dcMissing).toEqual({ ok: false, error: 'attachment_unavailable' });
+      await dcInst.stop();
+    } finally {
+      rmSync(uploadDir, { recursive: true, force: true });
+    }
 
     // Full bridge end-to-end over real global timelineEmitter (pure-attachment + text+attachment)
     const sentOut: Array<{ text: string; attachments?: Array<{ name: string; url?: string; localPath?: string }> }> = [];

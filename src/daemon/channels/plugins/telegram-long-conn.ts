@@ -18,6 +18,7 @@ import type {
   DaemonChannelRuntimeCallbacks,
   DaemonChannelSendResult,
 } from '../types.js';
+import { prepareChannelAttachments } from '../upload-helper.js';
 
 const TELEGRAM_API = 'https://api.telegram.org';
 const APPROVAL_PREFIX = 'imca:';
@@ -227,10 +228,45 @@ export const telegramLongConnPlugin: DaemonChannelPlugin = {
 
     return {
       async sendOutbound(msg: ChannelOutboundMessage): Promise<DaemonChannelSendResult> {
-        const attachmentLines = formatChannelAttachmentLines(msg.attachments);
-        const fullText = attachmentLines ? `${msg.text || ''}\n\n${attachmentLines}`.trim() : (msg.text || '');
-        const chunks = splitChannelMessage(fullText, 4000);
+        const prepared = prepareChannelAttachments(msg.attachments);
+        const attachmentLines = formatChannelAttachmentLines(prepared.links, { serverUrl: deps?.serverUrl });
+        const fullText = attachmentLines ? `${msg.text || ''}\n\n${attachmentLines}`.trim() : (msg.text || '').trim();
+        if (!fullText && prepared.uploads.length === 0) {
+          return {
+            ok: false,
+            error: prepared.unreadable.length > 0 ? 'attachment_unavailable' : 'empty_outbound_message',
+          };
+        }
         let lastId: string | undefined;
+        if (prepared.uploads.length > 0) {
+          for (let i = 0; i < prepared.uploads.length; i++) {
+            const file = prepared.uploads[i]!;
+            const form = new FormData();
+            form.append('chat_id', msg.channelId);
+            if (i === 0 && fullText) form.append('caption', fullText.slice(0, 1024));
+            if (msg.replyToId && /^\d+$/.test(msg.replyToId)) form.append('reply_to_message_id', msg.replyToId);
+            if (msg.threadId && /^\d+$/.test(msg.threadId)) form.append('message_thread_id', msg.threadId);
+            form.append('document', new Blob([new Uint8Array(file.bytes)], { type: file.mimeType }), file.name);
+            try {
+              const res = await fetchImpl(`${TELEGRAM_API}/bot${token}/sendDocument`, {
+                method: 'POST',
+                body: form,
+                signal: AbortSignal.timeout(20_000),
+              });
+              const data = (await res.json().catch(() => ({ ok: false, description: `http_${res.status}` }))) as {
+                ok: boolean;
+                result?: { message_id?: number };
+                description?: string;
+              };
+              if (!data.ok) return { ok: false, error: redactToken(data.description ?? 'send_document_failed', token) };
+              if (data.result?.message_id !== undefined) lastId = String(data.result.message_id);
+            } catch (err) {
+              return { ok: false, error: redactToken(err, token) };
+            }
+          }
+          return { ok: true, externalMessageId: lastId };
+        }
+        const chunks = splitChannelMessage(fullText, 4000);
         for (const chunk of chunks) {
           try {
             const data = await callTelegram(token, 'sendMessage', {

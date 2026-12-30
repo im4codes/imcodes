@@ -137,6 +137,8 @@ export interface ChannelAttachment {
   cloudDocId?: string;
   mimeType?: string;
   sizeBytes?: number;
+  /** Optional raw file payload for server-side multipart upload (webhook relay; never logged/persisted). */
+  contentBase64?: string;
   /** Optional download auth header (never serialized to client DTOs or logs). */
   authHeader?: string;
 }
@@ -389,15 +391,29 @@ export function sanitizeChannelInboundTagValue(value: string | undefined, maxLen
   return value.replace(/[\r\n\t"<>]/g, ' ').trim().slice(0, maxLen);
 }
 
-export function formatChannelAttachmentLines(attachments?: readonly ChannelAttachment[]): string {
+export function resolveChannelCloudDocUrl(cloudDocId: string, serverUrl?: string): string | null {
+  const base = (serverUrl ?? '').trim().replace(/\/+$/, '');
+  if (!base || (!base.startsWith('http://') && !base.startsWith('https://'))) return null;
+  return `${base}/cloud-docs/${encodeURIComponent(cloudDocId)}`;
+}
+
+export function formatChannelAttachmentLines(
+  attachments?: readonly ChannelAttachment[],
+  opts?: { serverUrl?: string },
+): string {
   if (!attachments || attachments.length === 0) return '';
   return attachments
     .map((a) => {
-      if (a.url) return `- ${a.name}: ${a.url}`;
-      if (a.cloudDocId) return `- [CloudDoc: ${a.name} | id=${a.cloudDocId}]`;
-      if (a.localPath) return `- ${a.name} (${a.localPath})`;
-      return `- ${a.name}`;
+      if (a.url && (a.url.startsWith('http://') || a.url.startsWith('https://'))) {
+        return `- ${a.name}: ${a.url}`;
+      }
+      if (a.cloudDocId) {
+        const docUrl = resolveChannelCloudDocUrl(a.cloudDocId, opts?.serverUrl);
+        return docUrl ? `- ${a.name}: ${docUrl}` : '';
+      }
+      return '';
     })
+    .filter(Boolean)
     .join('\n');
 }
 
