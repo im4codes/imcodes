@@ -15,9 +15,23 @@ export const BUNDLED_UPGRADE_EXCEPTION_RETRY_REASON = 'bundled-exception';
 
 /** Format an arbitrary thrown value into a non-empty, single-line, bounded detail string. */
 export function formatBundledUpgradeErrorDetail(err: unknown): string {
-  const raw = err instanceof Error
+  const errObj = err && typeof err === 'object'
+    ? (err as { code?: unknown; stderr?: unknown; message?: unknown; name?: unknown })
+    : null;
+  const stderr = typeof errObj?.stderr === 'string'
+    ? errObj.stderr.replace(/[\r\n\t\0-\x1f\x7f]+/gu, ' ').trim()
+    : '';
+  const rawMessage = err instanceof Error
     ? (err.message || err.name || 'unknown_error')
     : String(err ?? 'unknown_error');
+  const shouldPreferStderr = Boolean(
+    stderr
+    && (rawMessage.startsWith('Command failed:') || rawMessage.length > BUNDLED_UPGRADE_EXCEPTION_DETAIL_MAX_CHARS),
+  );
+  const exitPrefix = (typeof errObj?.code === 'number' || typeof errObj?.code === 'string')
+    ? `exit ${String(errObj.code)}: `
+    : '';
+  const raw = shouldPreferStderr ? `${exitPrefix}${stderr}` : rawMessage;
   const collapsed = raw.replace(/[\r\n\t\0-\x1f\x7f]+/gu, ' ').trim();
   if (!collapsed) return 'unknown_error';
   return collapsed.length > BUNDLED_UPGRADE_EXCEPTION_DETAIL_MAX_CHARS

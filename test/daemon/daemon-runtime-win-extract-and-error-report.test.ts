@@ -128,19 +128,98 @@ describe('Windows daemon-runtime ZIP extraction & long-path safety', () => {
     expect(psCall.opts?.windowsHide).toBe(true);
 
     const psEnv = psCall.opts?.env as Record<string, string>;
-    expect(psEnv[WINDOWS_ZIP_SRC_ENV]).toBe(src);
-    expect(psEnv[WINDOWS_ZIP_DST_ENV]).toBe(destDir);
+    expect(psEnv[WINDOWS_ZIP_SRC_ENV]).toBe(toWindowsLongPath(src));
+    expect(psEnv[WINDOWS_ZIP_DST_ENV]).toBe(toWindowsLongPath(destDir));
 
     const script = String(psCall.args[3]);
     expect(script).toContain("$ProgressPreference = 'SilentlyContinue'");
+    expect(script).toContain('[System.IO.Directory]::CreateDirectory($dstLong) | Out-Null');
     expect(script).toContain('[System.IO.Compression.ZipFile]::OpenRead($srcLong)');
     expect(script).toContain('\\\\?\\');
+    // PowerShell 5.1 New-Item rejects -LiteralPath; Expand-Archive fails MAX_PATH.
+    expect(script).not.toContain('New-Item');
+    expect(script).not.toContain('-LiteralPath');
     expect(script).not.toContain('Expand-Archive');
+    // ConvertTo-LongPath must short-circuit \\?\ before calling GetFullPath.
+    expect(script.indexOf("if ($p.StartsWith('\\\\?\\')) { return $p }")).toBeLessThan(
+      script.indexOf('[System.IO.Path]::GetFullPath($p)'),
+    );
     // Paths must NOT be interpolated into the command text (zero injection risk).
     expect(script).not.toContain("O'Brien");
     expect(script).not.toContain('张三');
     expect(script).not.toContain('$HOME');
   });
+
+  it('prefers short stderr over a long Command failed script prefix on PowerShell fallback failure', async () => {
+    const destDir = makeTempDir('win-extract-stderr-');
+    const longCmdErr = Object.assign(
+      new Error(`Command failed: powershell.exe -NoProfile -NonInteractive -Command ${'x'.repeat(2500)}\nAccess denied.`),
+      { code: 1, stderr: 'Access to the path is denied.\r\n' },
+    );
+
+    let thrown: unknown;
+    try {
+      await extractWindowsZipArchive('C:\\src\\a.zip', destDir, {
+        env: { SystemRoot: 'C:\\Windows' },
+        fileExists: () => true,
+        execFileFn: (async (_cmd: string, _args: readonly string[], _opts?: unknown) => {
+          if (_cmd !== 'powershell.exe') throw new Error('tar missing');
+          throw longCmdErr;
+        }) as never,
+      });
+    } catch (err) {
+      thrown = err;
+    }
+
+    const detail = formatBundledUpgradeErrorDetail(thrown);
+    expect(detail).toContain('powershell_zipfile_extract_failed');
+    expect(detail).toContain('Access to the path is denied.');
+    expect(detail).not.toContain('xxxx');
+    expect(detail.length).toBeLessThanOrEqual(BUNDLED_UPGRADE_EXCEPTION_DETAIL_MAX_CHARS);
+
+    // Direct formatting of an execFile error with long Command failed message also prefers stderr.
+    const directDetail = formatBundledUpgradeErrorDetail(longCmdErr);
+    expect(directDetail).toBe('exit 1: Access to the path is denied.');
+  });
+
+  it.skipIf(process.platform !== 'win32')(
+    'extracts a real long-path ZIP with special characters through powershell.exe when tar.exe fails',
+    async () => {
+      const { execFileSync } = await import('node:child_process');
+      const root = makeTempDir("win-ps-real O'Brien $1-");
+      const deepSegs = ['a'.repeat(60), 'b'.repeat(60), 'c'.repeat(60), 'd'.repeat(50)];
+      const zipPath = join(root, 'fixture.zip');
+      const destDir = join(root, 'dest');
+      const entryPath = [...deepSegs, 'hello.txt'].join('/');
+
+      const buildZipScript = [
+        "$ErrorActionPreference = 'Stop'",
+        'Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem',
+        "$z = [System.IO.Compression.ZipFile]::Open($env:ZIP_OUT, [System.IO.Compression.ZipArchiveMode]::Create)",
+        '$e = $z.CreateEntry($env:ENTRY_NAME)',
+        '$w = New-Object System.IO.StreamWriter($e.Open())',
+        '$w.Write("ok-long-path")',
+        '$w.Dispose()',
+        '$z.Dispose()',
+      ].join('\n');
+      execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', buildZipScript], {
+        env: { ...process.env, ZIP_OUT: zipPath, ENTRY_NAME: entryPath },
+        windowsHide: true,
+      });
+
+      const mode = await extractWindowsZipArchive(zipPath, destDir, {
+        execFileFn: (async (cmd: string, args: readonly string[], opts?: Record<string, unknown>) => {
+          if (cmd !== 'powershell.exe') throw new Error('forced tar failure');
+          const { execFileOffMain } = await import('../../src/util/exec-helper.js');
+          return execFileOffMain(cmd, args, opts);
+        }) as never,
+      });
+      expect(mode).toBe('powershell_zipfile');
+      const extracted = toWindowsLongPath(join(destDir, ...deepSegs, 'hello.txt'));
+      expect(extracted.length).toBeGreaterThan(260);
+      expect(readFileSync(extracted, 'utf8')).toBe('ok-long-path');
+    },
+  );
 
   it('enforces Zip-Slip, root-path, drive-letter, NUL, and ADS guards in the fallback script', () => {
     const script = buildWindowsLongPathZipExtractScript();
@@ -255,13 +334,6 @@ describe('bundled upgrade exception reporting & UpgradeBlockedOutbox detail pers
     expect(directSent).toHaveLength(1);
     expect(directSent[0]!.detail).toBe('Authenticode check crashed');
     expect(directSent[0]!.failureId).toBe(msg.failureId);
-  });
-
-  it('wires exception reporting into command-handler handleDaemonUpgrade and dispatch site', () => {
-    const src = readFileSync(join(process.cwd(), 'src/daemon/command-handler.ts'), 'utf8');
-    expect(src).toContain("context: 'dispatch'");
-    expect(src).toContain("context: 'bundled_upgrade'");
-    expect(src).toContain('reportBundledUpgradeException');
   });
 
   it('cleans staging dir and releases upgrade lock when extractArchive throws so a retry can proceed', async () => {

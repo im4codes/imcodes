@@ -55,6 +55,8 @@ export function buildWindowsLongPathZipExtractScript(): string {
     "$ErrorActionPreference = 'Stop'",
     "$ProgressPreference = 'SilentlyContinue'",
     'function ConvertTo-LongPath([string]$p) {',
+    "  if ($p.StartsWith('\\\\?\\')) { return $p }",
+    "  if ($p.StartsWith('\\\\')) { return '\\\\?\\UNC\\' + $p.Substring(2) }",
     '  $full = [System.IO.Path]::GetFullPath($p)',
     "  if ($full.StartsWith('\\\\?\\')) { return $full }",
     "  if ($full.StartsWith('\\\\')) { return '\\\\?\\UNC\\' + $full.Substring(2) }",
@@ -66,7 +68,7 @@ export function buildWindowsLongPathZipExtractScript(): string {
     '$srcLong = ConvertTo-LongPath $src',
     '$dstLong = ConvertTo-LongPath $dst',
     "$dstWithSep = $dstLong.TrimEnd('\\', '/') + '\\'",
-    'New-Item -ItemType Directory -Force -LiteralPath $dstLong | Out-Null',
+    '[System.IO.Directory]::CreateDirectory($dstLong) | Out-Null',
     'Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem',
     '$zip = $null',
     'try {',
@@ -155,19 +157,38 @@ export async function extractWindowsZipArchive(
   }
 
   resetDir(destDir);
-  await execFileFn(
-    'powershell.exe',
-    ['-NoProfile', '-NonInteractive', '-Command', buildWindowsLongPathZipExtractScript()],
-    {
-      env: {
-        ...env,
-        [WINDOWS_ZIP_SRC_ENV]: archivePath,
-        [WINDOWS_ZIP_DST_ENV]: destDir,
+  const srcLong = toWindowsLongPath(archivePath);
+  const dstLong = toWindowsLongPath(destDir);
+  try {
+    await execFileFn(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', buildWindowsLongPathZipExtractScript()],
+      {
+        env: {
+          ...env,
+          [WINDOWS_ZIP_SRC_ENV]: srcLong,
+          [WINDOWS_ZIP_DST_ENV]: dstLong,
+        },
+        maxBuffer: WINDOWS_EXTRACT_MAX_BUFFER_BYTES,
+        timeout: WINDOWS_EXTRACT_TIMEOUT_MS,
+        windowsHide: true,
       },
-      maxBuffer: WINDOWS_EXTRACT_MAX_BUFFER_BYTES,
-      timeout: WINDOWS_EXTRACT_TIMEOUT_MS,
-      windowsHide: true,
-    },
-  );
+    );
+  } catch (psErr) {
+    const errObj = psErr as { code?: unknown; stderr?: unknown; message?: unknown } | null;
+    const stderrText = typeof errObj?.stderr === 'string'
+      ? errObj.stderr.replace(/[\r\n\t]+/gu, ' ').trim()
+      : '';
+    const exitPart = (typeof errObj?.code === 'number' || typeof errObj?.code === 'string')
+      ? ` (exit ${String(errObj.code)})`
+      : '';
+    const reason = stderrText
+      || (psErr instanceof Error ? psErr.message : String(psErr ?? 'unknown_error'));
+    const wrapped = new Error(`powershell_zipfile_extract_failed${exitPart}: ${reason}`, { cause: psErr });
+    if (stderrText) {
+      (wrapped as Error & { stderr?: string }).stderr = stderrText;
+    }
+    throw wrapped;
+  }
   return 'powershell_zipfile';
 }
