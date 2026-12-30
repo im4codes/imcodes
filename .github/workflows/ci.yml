@@ -1548,13 +1548,24 @@ jobs:
       - name: Verify thin-node dependency boundary
         run: npm run check:node-exe-deps
       - name: Restore Node SEA runtime cache
+        if: runner.environment != 'self-hosted'
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/imcodes-node-exe-cache
           key: node-exe-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-node-exe.mjs', 'scripts/build-daemon-runtime.mjs', 'shared/controlled-node-abi-profiles.json') }}-v1
       - name: Configure Node SEA runtime cache directory
         shell: bash
-        run: echo "NODE_EXE_CACHE=${{ runner.temp }}/imcodes-node-exe-cache" >> "$GITHUB_ENV"
+        run: |
+          set -euo pipefail
+          if [ "${{ runner.environment }}" = "self-hosted" ]; then
+            SAFE_RUNNER="$(printf '%s' "${RUNNER_NAME:-default}" | LC_ALL=C tr -c 'A-Za-z0-9_-' '_')"
+            [ -n "$SAFE_RUNNER" ] || SAFE_RUNNER="default"
+            CACHE_DIR="$HOME/.ci-cache/imcodes-node-exe-cache/$SAFE_RUNNER"
+            mkdir -p "$CACHE_DIR"
+            echo "NODE_EXE_CACHE=$CACHE_DIR" >> "$GITHUB_ENV"
+          else
+            echo "NODE_EXE_CACHE=${{ runner.temp }}/imcodes-node-exe-cache" >> "$GITHUB_ENV"
+          fi
       - name: Setup Azure Artifact Signing
         if: runner.os == 'Windows'
         uses: ./.github/actions/setup-azure-artifact-signing
@@ -1603,7 +1614,7 @@ jobs:
           azure-signing-metadata-path: ${{ env.IMCODES_AZURE_SIGNING_METADATA_PATH }}
       - name: Restore macOS 12+ legacy OpenComputerUse helper cache
         id: ocu_legacy_cache
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && runner.environment != 'self-hosted'
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/ocu-legacy
@@ -1612,11 +1623,33 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           set -euo pipefail
-          LEGACY_BIN="$RUNNER_TEMP/ocu-legacy/OpenComputerUseLegacy"
-          if [ ! -x "$LEGACY_BIN" ]; then
-            node scripts/build-macos-legacy-open-computer-use.mjs --out "$LEGACY_BIN"
+          if [ "${{ runner.environment }}" = "self-hosted" ]; then
+            OCU_HASH="${{ hashFiles('native/macos-open-computer-use/**', 'scripts/build-macos-legacy-open-computer-use.mjs') }}"
+            if [ -n "$OCU_HASH" ]; then
+              LEGACY_DIR="$HOME/.ci-cache/ocu-legacy/${{ runner.os }}-${{ runner.arch }}-$OCU_HASH"
+              mkdir -p "$LEGACY_DIR"
+              LEGACY_BIN="$LEGACY_DIR/OpenComputerUseLegacy"
+              if [ ! -x "$LEGACY_BIN" ]; then
+                TMP_BIN="$(mktemp "$LEGACY_DIR/.OpenComputerUseLegacy.tmp.XXXXXX")"
+                trap 'rm -f "$TMP_BIN"' EXIT
+                node scripts/build-macos-legacy-open-computer-use.mjs --out "$TMP_BIN"
+                chmod +x "$TMP_BIN"
+                mv -f "$TMP_BIN" "$LEGACY_BIN"
+                trap - EXIT
+              else
+                echo "Using cached OpenComputerUseLegacy: $LEGACY_BIN"
+              fi
+            else
+              LEGACY_BIN="$RUNNER_TEMP/ocu-legacy/OpenComputerUseLegacy"
+              node scripts/build-macos-legacy-open-computer-use.mjs --out "$LEGACY_BIN"
+            fi
           else
-            echo "Using cached OpenComputerUseLegacy: $LEGACY_BIN"
+            LEGACY_BIN="$RUNNER_TEMP/ocu-legacy/OpenComputerUseLegacy"
+            if [ ! -x "$LEGACY_BIN" ]; then
+              node scripts/build-macos-legacy-open-computer-use.mjs --out "$LEGACY_BIN"
+            else
+              echo "Using cached OpenComputerUseLegacy: $LEGACY_BIN"
+            fi
           fi
           echo "IMCODES_MACOS_LEGACY_OCU_BINARY=$LEGACY_BIN" >> "$GITHUB_ENV"
           echo "IMCODES_REQUIRE_MACOS_LEGACY_OCU=1" >> "$GITHUB_ENV"
@@ -1693,7 +1726,7 @@ jobs:
       # pulls ~470MB twice from release assets -- which is both slow and the
       # step most likely to fail on a transient network error.
       - name: Restore the locked macOS libwebrtc SDK archives
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && runner.environment != 'self-hosted'
         id: macos_libwebrtc_sdk_cache
         uses: actions/cache@v4
         with:

@@ -35,13 +35,24 @@ function isGhaTruthy(value: GhaValue): boolean {
   return true;
 }
 
+type RunnerContext = {
+  environment: 'self-hosted' | 'github-hosted';
+  os?: 'macOS' | 'Linux' | 'Windows';
+};
+
 /**
  * Evaluate a GitHub Actions boolean/ternary expression subset using actual
  * GitHub Actions short-circuit semantics (where '' is falsy, unlike a real
- * ternary operator). Supports: string literals, runner.environment, ==, !=,
- * parentheses, &&, ||.
+ * ternary operator). Supports: string literals, runner.environment, runner.os,
+ * ==, !=, parentheses, &&, ||.
  */
-function evalRunnerEnvExpression(raw: string, runnerEnvironment: 'self-hosted' | 'github-hosted'): GhaValue {
+function evalRunnerEnvExpression(
+  raw: string,
+  runnerContext: 'self-hosted' | 'github-hosted' | RunnerContext,
+): GhaValue {
+  const ctx: RunnerContext = typeof runnerContext === 'string'
+    ? { environment: runnerContext, os: 'macOS' }
+    : runnerContext;
   const trimmed = raw.trim();
   const inner = trimmed.startsWith('${{') && trimmed.endsWith('}}')
     ? trimmed.slice(3, -2).trim()
@@ -110,7 +121,8 @@ function evalRunnerEnvExpression(raw: string, runnerEnvironment: 'self-hosted' |
     if (tok.startsWith("'") && tok.endsWith("'")) {
       return tok.slice(1, -1).replace(/''/g, "'");
     }
-    if (tok === 'runner.environment') return runnerEnvironment;
+    if (tok === 'runner.environment') return ctx.environment;
+    if (tok === 'runner.os') return ctx.os ?? 'macOS';
     if (tok === 'true') return true;
     if (tok === 'false') return false;
     if (tok === 'null') return null;
@@ -189,12 +201,12 @@ function isValidSelfHostedCacheInput(cacheValue: unknown): boolean {
   }
 }
 
-function isValidSelfHostedSkipIf(ifValue: unknown): boolean {
+function isValidSelfHostedSkipIf(ifValue: unknown, os: 'macOS' | 'Linux' | 'Windows' = 'macOS'): boolean {
   if (typeof ifValue !== 'string') return false;
   try {
     return (
-      isGhaTruthy(evalRunnerEnvExpression(ifValue, 'self-hosted')) === false
-      && isGhaTruthy(evalRunnerEnvExpression(ifValue, 'github-hosted')) === true
+      isGhaTruthy(evalRunnerEnvExpression(ifValue, { environment: 'self-hosted', os })) === false
+      && isGhaTruthy(evalRunnerEnvExpression(ifValue, { environment: 'github-hosted', os })) === true
     );
   } catch {
     return false;
@@ -305,5 +317,56 @@ describe('self-hosted macOS CI cloud cache guards', () => {
     const mobileSpeech = parseYaml(readFileSync(join(WORKFLOWS_DIR, 'mobile-speech.yml'), 'utf8')) as WorkflowDoc;
     const iosSetupNode = mobileSpeech.jobs?.['ios-simulator']?.steps?.find((s) => s.uses?.startsWith('actions/setup-node@'));
     expect(iosSetupNode?.with?.cache).toBe('npm');
+  });
+
+  it('skips large Node SEA, ocu-legacy, and macOS libwebrtc cloud caches on self-hosted runners while keeping hosted caches and safe local paths', () => {
+    const ci = parseYaml(readFileSync(join(WORKFLOWS_DIR, 'ci.yml'), 'utf8')) as WorkflowDoc;
+    const cneSteps = ci.jobs?.['controlled-node-executables']?.steps ?? [];
+
+    const nodeSeaCache = cneSteps.find((s) => s.name === 'Restore Node SEA runtime cache');
+    expect(nodeSeaCache?.uses).toBe('actions/cache@v4');
+    expect(nodeSeaCache?.if).toBe("runner.environment != 'self-hosted'");
+    expect(isValidSelfHostedSkipIf(nodeSeaCache?.if, 'macOS')).toBe(true);
+    expect(isValidSelfHostedSkipIf(nodeSeaCache?.if, 'Linux')).toBe(true);
+    expect(isValidSelfHostedSkipIf(nodeSeaCache?.if, 'Windows')).toBe(true);
+    expect(nodeSeaCache?.with?.path).toBe('${{ runner.temp }}/imcodes-node-exe-cache');
+
+    const nodeSeaConfig = cneSteps.find((s) => s.name === 'Configure Node SEA runtime cache directory');
+    expect(nodeSeaConfig?.run).toContain('$HOME/.ci-cache/imcodes-node-exe-cache/$SAFE_RUNNER');
+    expect(nodeSeaConfig?.run).toContain('${{ runner.temp }}/imcodes-node-exe-cache');
+    expect(nodeSeaConfig?.run).toContain('LC_ALL=C tr -c');
+
+    const ocuCache = cneSteps.find((s) => s.name === 'Restore macOS 12+ legacy OpenComputerUse helper cache');
+    expect(ocuCache?.uses).toBe('actions/cache@v4');
+    expect(ocuCache?.if).toBe("runner.os == 'macOS' && runner.environment != 'self-hosted'");
+    expect(isGhaTruthy(evalRunnerEnvExpression(ocuCache!.if!, { environment: 'self-hosted', os: 'macOS' }))).toBe(false);
+    expect(isGhaTruthy(evalRunnerEnvExpression(ocuCache!.if!, { environment: 'github-hosted', os: 'macOS' }))).toBe(true);
+    expect(isGhaTruthy(evalRunnerEnvExpression(ocuCache!.if!, { environment: 'github-hosted', os: 'Linux' }))).toBe(false);
+    expect(isGhaTruthy(evalRunnerEnvExpression(ocuCache!.if!, { environment: 'github-hosted', os: 'Windows' }))).toBe(false);
+    expect(ocuCache?.with?.path).toBe('${{ runner.temp }}/ocu-legacy');
+
+    const ocuBuild = cneSteps.find((s) => s.name === 'Build macOS 12+ legacy OpenComputerUse helper');
+    expect(ocuBuild?.run).toContain("$HOME/.ci-cache/ocu-legacy/${{ runner.os }}-${{ runner.arch }}-$OCU_HASH");
+    expect(ocuBuild?.run).toContain('mktemp "$LEGACY_DIR/.OpenComputerUseLegacy.tmp.XXXXXX"');
+    expect(ocuBuild?.run).toContain('mv -f "$TMP_BIN" "$LEGACY_BIN"');
+    expect(ocuBuild?.run).toContain('if [ -n "$OCU_HASH" ]');
+    expect(ocuBuild?.run).toContain('$RUNNER_TEMP/ocu-legacy/OpenComputerUseLegacy');
+
+    const libwebrtcMacCache = cneSteps.find((s) => s.name === 'Restore the locked macOS libwebrtc SDK archives');
+    expect(libwebrtcMacCache?.uses).toBe('actions/cache@v4');
+    expect(libwebrtcMacCache?.if).toBe("runner.os == 'macOS' && runner.environment != 'self-hosted'");
+    expect(isGhaTruthy(evalRunnerEnvExpression(libwebrtcMacCache!.if!, { environment: 'self-hosted', os: 'macOS' }))).toBe(false);
+    expect(isGhaTruthy(evalRunnerEnvExpression(libwebrtcMacCache!.if!, { environment: 'github-hosted', os: 'macOS' }))).toBe(true);
+    expect(isGhaTruthy(evalRunnerEnvExpression(libwebrtcMacCache!.if!, { environment: 'github-hosted', os: 'Linux' }))).toBe(false);
+    expect(isGhaTruthy(evalRunnerEnvExpression(libwebrtcMacCache!.if!, { environment: 'github-hosted', os: 'Windows' }))).toBe(false);
+    expect(libwebrtcMacCache?.with?.path).toBe('${{ runner.temp }}/libwebrtc-sdk-archives');
+
+    // Hosted-only compat job stays completely unchanged.
+    const compatSteps = ci.jobs?.['controlled-node-compat-executable']?.steps ?? [];
+    const compatCache = compatSteps.find((s) => s.name === 'Restore Node SEA runtime cache');
+    expect(compatCache?.if).toBeUndefined();
+    expect(compatCache?.with?.path).toBe('${{ runner.temp }}/imcodes-node-exe-cache');
+    const compatConfig = compatSteps.find((s) => s.name === 'Configure Node SEA runtime cache directory');
+    expect(compatConfig?.run).toBe('echo "NODE_EXE_CACHE=${{ runner.temp }}/imcodes-node-exe-cache" >> "$GITHUB_ENV"');
   });
 });
