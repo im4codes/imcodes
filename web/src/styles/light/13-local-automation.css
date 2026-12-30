@@ -481,3 +481,40 @@ html[data-theme="light"] .la-prox-alert.is-err {
   background: #fef2f2;
   color: #991b1b;
 }
+
+/* iOS pure Wi-Fi RemotePairing */
+html[data-theme="light"] .la-phone-cap.is-wifi {
+  border-color: rgba(2, 132, 199, 0.28);
+  background: #e0f2fe;
+  color: #0369a1;
+}
+
+html[data-theme="light"] .la-wifi-pair-banner {
+  border-color: rgba(2, 132, 199, 0.28);
+  background: #f0f9ff;
+  color: #0c4a6e;
+}
+
+html[data-theme="light"] .la-wifi-pair-banner.is-ok {
+  border-color: rgba(5, 150, 105, 0.32);
+  background: #ecfdf5;
+  color: #065f46;
+}
+
+html[data-theme="light"] .la-wifi-pair-banner.is-err {
+  border-color: rgba(220, 38, 38, 0.32);
+  background: #fef2f2;
+  color: #991b1b;
+}
+
+html[data-theme="light"] .la-wifi-pair-pin {
+  border-color: rgba(2, 132, 199, 0.38);
+  background: #ffffff;
+  color: #0f172a;
+}
+
+html[data-theme="light"] .la-inline-hint.is-warn {
+  border-color: rgba(217, 119, 6, 0.34);
+  background: #fffbeb;
+  color: #92400e;
+}

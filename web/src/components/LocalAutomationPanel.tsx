@@ -9,6 +9,7 @@ import {
   type LocalAutomationConfig,
   type LocalAutomationDetectionMode,
   type LocalAutomationMatchMode,
+  type LocalAutomationPairIosWifiOptions,
   type LocalAutomationPhoneKeywordRule,
   type LocalAutomationPhonePlatform,
   type LocalAutomationRuleStatus,
@@ -22,6 +23,11 @@ import { buildQrMatrixPath } from '../util/qr-svg.js';
 import { LocalAutomationProximityInspector } from './LocalAutomationProximityInspector.js';
 import { LocalAutomationRuleInspector } from './LocalAutomationRuleInspector.js';
 import { ActionListEditor } from './local-automation/ActionListEditor.js';
+import {
+  PhoneDeviceList,
+  RuleTargetPhoneHint,
+  phoneLacksUiText,
+} from './local-automation/PhoneDeviceList.js';
 import { ScanRegionEditor } from './local-automation/ScanRegionEditor.js';
 import {
   enqueueBridgeConfigMutation,
@@ -110,12 +116,14 @@ export function LocalAutomationPanel({
   const [copiedCli, setCopiedCli] = useState(false);
   const [pairQr, setPairQr] = useState<{ uri: string; pcId: string; pcName: string } | null>(null);
   const [pairBusy, setPairBusy] = useState(false);
+  const [wifiPairStarting, setWifiPairStarting] = useState(false);
   const [configReady, setConfigReady] = useState<boolean>(() => Boolean(bridge && getSharedConfigMutationState(bridge).confirmedConfig));
   const mountedRef = useRef(true);
   const draftDirtyRef = useRef(false);
   const initialConfigLoadedRef = useRef(false);
   const savedConfigRef = useRef<LocalAutomationConfig | null>(null);
   const proximityUnlockEnabledRef = useRef(false);
+  const latestWifiPairRef = useRef<LocalAutomationState['iosWifiPairing']>(null);
 
   const enqueueConfigMutation = useCallback((task: (shared: SharedConfigMutationState) => Promise<void>): Promise<void> => {
     if (!bridge) return Promise.resolve();
@@ -149,8 +157,12 @@ export function LocalAutomationPanel({
     );
     savedConfigRef.current = effectiveConfig;
     proximityUnlockEnabledRef.current = effectiveProxEnabled;
+    const prevPair = latestWifiPairRef.current;
+    const nextPair = next.iosWifiPairing ?? null;
+    const effectivePair = prevPair && (!nextPair || nextPair.updatedAtMs < prevPair.updatedAtMs) ? prevPair : nextPair;
+    latestWifiPairRef.current = effectivePair;
     if (!mountedRef.current) return;
-    setState({ ...next, config: effectiveConfig, proximityUnlockEnabled: effectiveProxEnabled });
+    setState({ ...next, config: effectiveConfig, proximityUnlockEnabled: effectiveProxEnabled, iosWifiPairing: effectivePair });
     setConfigReady(true);
     if (opts?.forceConfig || !initialConfigLoadedRef.current || !draftDirtyRef.current) {
       setDraftConfig(effectiveConfig);
@@ -243,19 +255,6 @@ export function LocalAutomationPanel({
   const pairedBtDevices = (state?.bluetoothDevices ?? []).filter((d) => d.paired);
   const ruleStatusMap = new Map<string, LocalAutomationRuleStatus>(
     (state?.ruleStatuses ?? []).map((s) => [s.ruleId, s]),
-  );
-
-  const phoneLacksUiText = (phone: LocalAutomationState['phoneDevices'][number] | null | undefined): boolean => (
-    Boolean(phone && phone.platform === 'ios' && !(phone.capabilities ?? []).includes('ui_text'))
-  );
-
-  const phoneNeedsUsb = (phone: LocalAutomationState['phoneDevices'][number] | null | undefined): boolean => (
-    Boolean(
-      phone
-      && phone.platform === 'ios'
-      && !phone.connected
-      && (phone.status === 'usb_required_for_touch' || (phone.capabilities ?? []).includes('usb_required_for_touch')),
-    )
   );
 
   const resolveRuleTargetPhone = (rule: LocalAutomationPhoneKeywordRule) => {
@@ -505,6 +504,30 @@ export function LocalAutomationPanel({
       }
     } finally {
       setPairBusy(false);
+    }
+  };
+
+  const handlePairIosWifi = async (options: LocalAutomationPairIosWifiOptions) => {
+    if (!bridge.pairIosWifi || state?.iosWifiPairing?.active || wifiPairStarting) return;
+    setWifiPairStarting(true);
+    setStatusMsg(null);
+    try {
+      const res = await bridge.pairIosWifi(options);
+      if (res.ok && res.state) {
+        applyIncomingState(res.state);
+      } else if (!res.ok && !mountedRef.current) {
+        return;
+      } else if (!res.ok && res.error === 'ios_wifi_pairing_in_progress') {
+        setStatusMsg({ type: 'err', text: t('local_automation.ios_wifi_pair_error_ios_wifi_pairing_in_progress') });
+      } else if (!res.ok && latestWifiPairRef.current?.status !== 'failed') {
+        setStatusMsg({ type: 'err', text: res.error });
+      }
+    } catch (error) {
+      if (mountedRef.current) {
+        setStatusMsg({ type: 'err', text: error instanceof Error ? error.message : 'ios_wifi_pairing_failed' });
+      }
+    } finally {
+      if (mountedRef.current) setWifiPairStarting(false);
     }
   };
 
@@ -1101,35 +1124,14 @@ export function LocalAutomationPanel({
           </div>
         </div>
 
-        <div class="la-phone-list">
-          {(state?.phoneDevices ?? []).length === 0 ? (
-            <div class="la-empty-inline">
-              <span>{t('local_automation.no_phones')}</span>
-            </div>
-          ) : (
-            (state?.phoneDevices ?? []).map((phone) => {
-              const needsUsb = phoneNeedsUsb(phone);
-              const badgeText = phone.status === 'wda_ready'
-                ? t('local_automation.status_wda_ready')
-                : phone.status === 'coredevice_ready'
-                  ? t('local_automation.status_coredevice_ready')
-                  : needsUsb
-                    ? t('local_automation.status_usb_required')
-                    : null;
-              return (
-                <span
-                  key={`${phone.platform}-${phone.id}`}
-                  class={`la-phone-chip ${phone.connected ? 'is-online' : needsUsb ? 'is-warn' : ''}`}
-                >
-                  <span class={`la-status-dot ${phone.connected ? 'is-online' : needsUsb ? 'is-warn' : ''}`} aria-hidden="true" />
-                  <span class="la-phone-platform">{phone.platform.toUpperCase()}</span>
-                  <span class="la-phone-name">{phone.name || phone.id}</span>
-                  {badgeText && <span class="la-phone-cap">{badgeText}</span>}
-                </span>
-              );
-            })
-          )}
-        </div>
+        <PhoneDeviceList
+          phones={state?.phoneDevices ?? []}
+          pairing={state?.iosWifiPairing ?? null}
+          canPairIosWifi={Boolean(bridge.pairIosWifi)}
+          pairingBusy={wifiPairStarting}
+          onPairIosWifi={(opts) => void handlePairIosWifi(opts)}
+          t={t}
+        />
 
         {draftConfig.phoneKeywordRules.length === 0 && !editingRule ? (
           <div class="la-empty-state">
@@ -1331,25 +1333,14 @@ export function LocalAutomationPanel({
                 </label>
               </div>
 
-              {(() => {
-                const targetPhone = resolveRuleTargetPhone(editingRule);
-                if (phoneNeedsUsb(targetPhone)) {
-                  return (
-                    <div class="la-inline-hint is-err la-mt-sm" data-testid="la-ios-usb-hint">
-                      <WarningIcon size={13} />
-                      <span>{t('local_automation.ios_usb_required_hint')}</span>
-                    </div>
-                  );
-                }
-                if (editingRule.detectionMode === 'ui_text' && phoneLacksUiText(targetPhone)) {
-                  return (
-                    <div class="la-inline-hint is-info la-mt-sm" data-testid="la-ios-ocr-fallback-hint">
-                      <span>{t('local_automation.ios_ocr_fallback_hint')}</span>
-                    </div>
-                  );
-                }
-                return null;
-              })()}
+              <RuleTargetPhoneHint
+                targetPhone={resolveRuleTargetPhone(editingRule)}
+                detectionMode={editingRule.detectionMode}
+                canPairIosWifi={Boolean(bridge.pairIosWifi)}
+                pairingDisabled={Boolean(state?.iosWifiPairing?.active || wifiPairStarting)}
+                onPairIosWifi={(opts) => void handlePairIosWifi(opts)}
+                t={t}
+              />
 
               <ScanRegionEditor
                 scanRegion={editingRule.scanRegion}

@@ -9,6 +9,7 @@ import type {
   LocalAutomationCommandResult,
   LocalAutomationConfig,
   LocalAutomationNotifySessionEvent,
+  LocalAutomationPairIosWifiOptions,
   LocalAutomationPhoneKeywordRule,
   LocalAutomationProximityPairQrResult,
   LocalAutomationState,
@@ -242,6 +243,7 @@ export interface PcAppLocalAutomationBridge {
   clearProximityPairSecret?: () => Promise<LocalAutomationCommandResult>;
   openBluetoothSettings?: () => Promise<{ ok: boolean; error?: string }>;
   testAction?: (actions: LocalAutomationAction[]) => Promise<LocalAutomationCommandResult>;
+  pairIosWifi?: (options?: LocalAutomationPairIosWifiOptions) => Promise<LocalAutomationCommandResult>;
   onChanged?: (listener: (state: LocalAutomationState) => void) => () => void;
   onNotifySession?: (listener: (payload: LocalAutomationNotifySessionEvent) => void) => () => void;
 }

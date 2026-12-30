@@ -1,11 +1,22 @@
-import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { chmod, mkdtemp, rm } from 'node:fs/promises';
+import { chmod } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createInterface, type Interface as ReadlineInterface } from 'node:readline';
 import {
+  defaultRunElevatedGrant,
+  mapEdgeProximityError,
+  resolveEdgeBinaryPath,
+  resolveEdgeStateDir,
+  resolveLocalAutomationBinaryPath,
+  resolveVisionOcrBinaryPath,
+  type LocalAutomationGrantRunner,
+} from './local-automation-paths.js';
+import {
+  LOCAL_AUTOMATION_DEFAULTS,
+  LOCAL_AUTOMATION_IOS_WIFI_PAIR_MODES,
   PC_APP_LOCAL_AUTOMATION_CHANNELS,
   createDefaultLocalAutomationConfig,
   type ConnectedPhoneDeviceInfo,
@@ -13,7 +24,11 @@ import {
   type LocalAutomationActionResult,
   type LocalAutomationCommandResult,
   type LocalAutomationConfig,
+  type LocalAutomationIosWifiPairMode,
+  type LocalAutomationIosWifiPairingPhase,
+  type LocalAutomationIosWifiPairingState,
   type LocalAutomationNotifySessionEvent,
+  type LocalAutomationPairIosWifiOptions,
   type LocalAutomationPhoneKeywordRule,
   type LocalAutomationProximityErrorCode,
   type LocalAutomationProximityPairQrResult,
@@ -27,7 +42,14 @@ import {
 } from './shared-local-automation.js';
 import type { PcAppIpcInvokeEventLike, PcAppIpcMainLike } from './voice-ipc.js';
 
-export { PC_APP_LOCAL_AUTOMATION_CHANNELS };
+export {
+  PC_APP_LOCAL_AUTOMATION_CHANNELS,
+  resolveEdgeBinaryPath,
+  resolveEdgeStateDir,
+  resolveLocalAutomationBinaryPath,
+  resolveVisionOcrBinaryPath,
+  type LocalAutomationGrantRunner,
+};
 
 const DEFAULT_LOCAL_PANEL_BASE_URL = 'http://127.0.0.1:43751';
 const LOCAL_PANEL_COOKIE_NAME = 'aidesk-local-session';
@@ -47,8 +69,6 @@ const PROOF_SECRET_BYTE_LEN = 32;
 const PROXIMITY_PAIR_URI_SCHEME = 'imcodes://proximity-pair';
 const RESTART_BACKOFF_MS = [1_000, 2_000, 5_000, 15_000] as const;
 const MAX_CONSECUTIVE_CRASHES = 5;
-const OSASCRIPT = '/usr/bin/osascript';
-const PKEXEC = '/usr/bin/pkexec';
 
 export interface SafeStorageLike {
   isEncryptionAvailable: () => boolean;
@@ -71,12 +91,6 @@ export type LocalAutomationSpawnFn = (
   args: readonly string[],
   options: { env: NodeJS.ProcessEnv; stdio: ['pipe', 'pipe', 'pipe'] },
 ) => LocalAutomationChildProcessLike;
-
-export type LocalAutomationGrantRunner = (
-  edgeBin: string,
-  args: readonly string[],
-  timeoutMs: number,
-) => Promise<{ ok: true; stdout: string } | { ok: false; error: LocalAutomationProximityErrorCode }>;
 
 export interface PcAppLocalAutomationControllerDeps {
   isTrustedSender: (event: PcAppIpcInvokeEventLike) => boolean;
@@ -114,6 +128,7 @@ export interface PcAppLocalAutomationController {
   clearProximityPairSecret: () => Promise<LocalAutomationCommandResult>;
   openBluetoothSettings: () => Promise<{ ok: boolean; error?: string }>;
   testAction: (actions: LocalAutomationAction[]) => Promise<LocalAutomationCommandResult>;
+  pairIosWifi: (options?: LocalAutomationPairIosWifiOptions) => Promise<LocalAutomationCommandResult>;
   notifyPcLockState: (locked: boolean) => void;
   registerIpc: (ipcMain: PcAppIpcMainLike) => void;
   unregisterIpc: (ipcMain: PcAppIpcMainLike) => void;
@@ -135,8 +150,11 @@ interface RpcIncomingEvent {
   bluetoothDevices?: PairedBluetoothDeviceInfo[];
   phoneDevices?: ConnectedPhoneDeviceInfo[];
   ruleStatuses?: LocalAutomationRuleStatus[];
-  status?: LocalAutomationRuleStatus | LocalAutomationProximityStatus;
+  status?: LocalAutomationRuleStatus | LocalAutomationProximityStatus | string;
   proximityStatus?: LocalAutomationProximityStatus | null;
+  udid?: string | null;
+  mode?: string;
+  pin?: string | null;
   devices?: unknown[];
   results?: LocalAutomationActionResult[];
   payload?: LocalAutomationNotifySessionEvent;
@@ -247,262 +265,6 @@ function extractLocalPanelCsrf(html: string): string | null {
   }
 }
 
-function escapeAppleScriptString(value: string): string {
-  return value.replaceAll('\\', '\\\\').replaceAll('"', '\\"');
-}
-
-function quoteSh(value: string): string {
-  return `'${value.replaceAll("'", "'\\''")}'`;
-}
-
-function quotePsSingle(value: string): string {
-  return `'${value.replaceAll("'", "''")}'`;
-}
-
-export function resolveLocalAutomationBinaryPath({
-  explicitPath,
-  env = process.env,
-  platform = process.platform,
-  resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath ?? null,
-}: {
-  explicitPath?: string | null;
-  env?: NodeJS.ProcessEnv;
-  platform?: NodeJS.Platform;
-  resourcesPath?: string | null;
-} = {}): string | null {
-  const exeName = platform === 'win32' ? 'imcodes-local-automation.exe' : 'imcodes-local-automation';
-  const candidates: string[] = [];
-  if (explicitPath?.trim()) candidates.push(explicitPath.trim());
-  if (env.IMCODES_LOCAL_AUTOMATION_BIN?.trim()) candidates.push(env.IMCODES_LOCAL_AUTOMATION_BIN.trim());
-  if (resourcesPath?.trim()) {
-    candidates.push(path.join(resourcesPath.trim(), exeName));
-  }
-  candidates.push(
-    path.resolve(process.cwd(), 'target', 'release', exeName),
-    path.resolve(process.cwd(), 'target', 'debug', exeName),
-  );
-  return candidates.find((c) => existsSync(c)) ?? null;
-}
-
-export function resolveVisionOcrBinaryPath({
-  explicitPath,
-  env = process.env,
-  platform = process.platform,
-  resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath ?? null,
-}: {
-  explicitPath?: string | null;
-  env?: NodeJS.ProcessEnv;
-  platform?: NodeJS.Platform;
-  resourcesPath?: string | null;
-} = {}): string | null {
-  if (platform !== 'darwin') return null;
-  const candidates: string[] = [];
-  if (explicitPath?.trim()) candidates.push(explicitPath.trim());
-  if (env.IMCODES_VISION_OCR_BIN?.trim()) candidates.push(env.IMCODES_VISION_OCR_BIN.trim());
-  if (resourcesPath?.trim()) {
-    candidates.push(path.join(resourcesPath.trim(), 'imcodes-vision-ocr'));
-  }
-  return candidates.find((c) => existsSync(c)) ?? null;
-}
-
-export function resolveEdgeBinaryPath({
-  explicitPath,
-  env = process.env,
-  platform = process.platform,
-  existsFn = existsSync,
-}: {
-  explicitPath?: string | null;
-  env?: NodeJS.ProcessEnv;
-  platform?: NodeJS.Platform;
-  existsFn?: (p: string) => boolean;
-} = {}): string | null {
-  const candidates: string[] = [];
-  if (explicitPath?.trim()) candidates.push(explicitPath.trim());
-  if (env.IMCODES_EDGE_BIN?.trim()) candidates.push(env.IMCODES_EDGE_BIN.trim());
-  if (platform === 'darwin') {
-    candidates.push(
-      '/Library/Application Support/imcodes-node/IM.codes Node.app/Contents/MacOS/imcodes-node-macos',
-      '/Library/Application Support/imcodes-node/imcodes-node-macos',
-      '/Library/Application Support/imcodes-node/imcodes-edge',
-      '/usr/local/bin/imcodes-node-macos',
-      '/usr/local/bin/imcodes-edge',
-      '/opt/homebrew/bin/imcodes-edge',
-    );
-  } else if (platform === 'win32') {
-    const programFiles = env.ProgramFiles?.trim() || 'C:\\Program Files';
-    const programData = env.ProgramData?.trim() || 'C:\\ProgramData';
-    candidates.push(
-      path.join(programFiles, 'IM.codes', 'node', 'imcodes-edge.exe'),
-      path.join(programFiles, 'IM.codes', 'node', 'imcodes-node.exe'),
-      path.join(programData, 'IM.codes', 'node', 'imcodes-edge.exe'),
-      path.join(programData, 'imcodes-node', 'imcodes-node.exe'),
-      path.join(programData, 'IM.codes', 'imcodes-edge.exe'),
-    );
-  } else if (platform === 'linux') {
-    candidates.push(
-      '/usr/local/bin/imcodes-edge',
-      '/opt/imcodes-node/imcodes-edge',
-      '/var/lib/imcodes-node/imcodes-node',
-    );
-  }
-  return candidates.find((c) => existsFn(c)) ?? null;
-}
-
-export function resolveEdgeStateDir({
-  explicitStateDir,
-  env = process.env,
-  platform = process.platform,
-  isRoot = typeof process.getuid === 'function' && process.getuid() === 0,
-  existsFn = existsSync,
-}: {
-  explicitStateDir?: string | null;
-  env?: NodeJS.ProcessEnv;
-  platform?: NodeJS.Platform;
-  isRoot?: boolean;
-  existsFn?: (p: string) => boolean;
-} = {}): string | null {
-  if (explicitStateDir?.trim()) return explicitStateDir.trim();
-  if (env.IMCODES_EDGE_STATE_DIR?.trim()) return env.IMCODES_EDGE_STATE_DIR.trim();
-
-  const hasMarker = (dir: string): boolean => (
-    existsFn(path.join(dir, 'credential.json'))
-    || existsFn(path.join(dir, 'public-identity.json'))
-  );
-
-  if (platform === 'win32') {
-    const programData = env.ProgramData?.trim() || 'C:\\ProgramData';
-    const rustDefault = path.join(programData, 'IM.codes', 'node');
-    const legacyDir = path.join(programData, 'imcodes-node');
-    if (hasMarker(rustDefault)) return rustDefault;
-    if (hasMarker(legacyDir)) return legacyDir;
-    return null;
-  }
-
-  const rootDefault = '/etc/imcodes/node';
-  const legacyDir = platform === 'darwin'
-    ? '/Library/Application Support/imcodes-node'
-    : '/var/lib/imcodes-node';
-  const candidates: string[] = [];
-  if (isRoot) {
-    candidates.push(rootDefault);
-  } else {
-    candidates.push(rootDefault);
-    if (env.HOME?.trim()) {
-      candidates.push(path.join(env.HOME.trim(), '.imcodes', 'node'));
-    }
-  }
-  candidates.push(legacyDir);
-
-  return candidates.find((dir) => hasMarker(dir)) ?? null;
-}
-
-function execFileAsync(file: string, args: readonly string[], timeoutMs: number): Promise<string> {
-  return new Promise((resolve, reject) => {
-    execFile(
-      file,
-      [...args],
-      { timeout: timeoutMs, windowsHide: true, maxBuffer: 64 * 1024 },
-      (err, stdout) => {
-        if (err) reject(err);
-        else resolve(String(stdout ?? ''));
-      },
-    );
-  });
-}
-
-async function defaultRunElevatedGrant(
-  edgeBin: string,
-  args: readonly string[],
-  timeoutMs: number,
-  platform: NodeJS.Platform,
-  isRoot: boolean,
-): Promise<{ ok: true; stdout: string } | { ok: false; error: LocalAutomationProximityErrorCode }> {
-  if (isRoot) {
-    try {
-      const stdout = await execFileAsync(edgeBin, args, timeoutMs);
-      return { ok: true, stdout };
-    } catch {
-      return { ok: false, error: 'grant_failed' };
-    }
-  }
-  if (platform === 'darwin') {
-    const shellCmd = [edgeBin, ...args].map(quoteSh).join(' ');
-    const script = `do shell script "${escapeAppleScriptString(shellCmd)}" with administrator privileges`;
-    try {
-      const stdout = await execFileAsync(OSASCRIPT, ['-e', script], timeoutMs);
-      return { ok: true, stdout };
-    } catch (error) {
-      const err = error as { message?: string; stderr?: string; code?: unknown };
-      const text = `${err?.stderr ?? ''} ${err?.message ?? ''}`;
-      if (/user canceled|-128|cancelled/i.test(text)) {
-        return { ok: false, error: 'elevation_declined' };
-      }
-      if (err?.code === 'ENOENT') return { ok: false, error: 'admin_required' };
-      return { ok: false, error: 'grant_failed' };
-    }
-  }
-  if (platform === 'win32') {
-    const tempDir = await mkdtemp(path.join(os.tmpdir(), 'imcodes-prox-grant-'));
-    const outFile = path.join(tempDir, 'out.json');
-    try {
-      const argListPs = args.map(quotePsSingle).join(', ');
-      const psScript = [
-        `$p = Start-Process -FilePath ${quotePsSingle(edgeBin)} -ArgumentList @(${argListPs}) -Verb RunAs -Wait -PassThru -RedirectStandardOutput ${quotePsSingle(outFile)}`,
-        'if ($null -eq $p) { exit 2 }',
-        'exit $p.ExitCode',
-      ].join('; ');
-      await execFileAsync(
-        'powershell.exe',
-        ['-NoProfile', '-NonInteractive', '-Command', psScript],
-        timeoutMs,
-      );
-      if (!existsSync(outFile)) return { ok: false, error: 'grant_failed' };
-      const stdout = readFileSync(outFile, 'utf8');
-      return { ok: true, stdout };
-    } catch (error) {
-      const err = error as { message?: string; stderr?: string };
-      const text = `${err?.stderr ?? ''} ${err?.message ?? ''}`;
-      if (/canceled|cancelled|1223|operation was canceled/i.test(text)) {
-        return { ok: false, error: 'elevation_declined' };
-      }
-      return { ok: false, error: 'grant_failed' };
-    } finally {
-      await rm(tempDir, { recursive: true, force: true }).catch(() => {});
-    }
-  }
-  if (platform === 'linux') {
-    try {
-      const stdout = await execFileAsync(PKEXEC, [edgeBin, ...args], timeoutMs);
-      return { ok: true, stdout };
-    } catch (error) {
-      const err = error as { code?: unknown; status?: number; stderr?: string; message?: string };
-      if (err?.code === 'ENOENT') return { ok: false, error: 'admin_required' };
-      if (err?.status === 126 || err?.status === 127 || /dismissed|cancel/i.test(`${err?.stderr ?? ''} ${err?.message ?? ''}`)) {
-        return { ok: false, error: 'elevation_declined' };
-      }
-      return { ok: false, error: 'grant_failed' };
-    }
-  }
-  return { ok: false, error: 'unsupported_platform' };
-}
-
-function mapEdgeProximityError(raw: unknown): LocalAutomationProximityErrorCode {
-  switch (String(raw ?? '').trim()) {
-    case 'screen_locked':
-      return 'screen_locked';
-    case 'remote_control_locked':
-      return 'remote_control_locked';
-    case 'proximity_authorization_required':
-      return 'proximity_authorization_required';
-    case 'unsupported_platform':
-      return 'unsupported_platform';
-    case 'auto_unlock_not_configured':
-      return 'auto_unlock_not_configured';
-    default:
-      return 'request_failed';
-  }
-}
-
 export function createPcAppLocalAutomationController(
   deps: PcAppLocalAutomationControllerDeps,
 ): PcAppLocalAutomationController {
@@ -559,6 +321,7 @@ export function createPcAppLocalAutomationController(
   let pcLocked = false;
   let bluetoothDevices: PairedBluetoothDeviceInfo[] = [];
   let phoneDevices: ConnectedPhoneDeviceInfo[] = [];
+  let iosWifiPairing: LocalAutomationIosWifiPairingState | null = null;
   let ruleStatuses: LocalAutomationRuleStatus[] = [];
   let proximityStatus: LocalAutomationProximityStatus | null = null;
   let lastError: string | null = null;
@@ -644,6 +407,7 @@ export function createPcAppLocalAutomationController(
     pcLocked,
     bluetoothDevices,
     phoneDevices,
+    iosWifiPairing: iosWifiPairing ? { ...iosWifiPairing } : null,
     ruleStatuses: [...ruleStatuses],
     proximityStatus: proximityStatus ? { ...proximityStatus, devices: [...proximityStatus.devices] } : null,
     proximityUnlockEnabled: cachedReadiness.enabled && Boolean(loadStoredToken()),
@@ -696,7 +460,43 @@ export function createPcAppLocalAutomationController(
     });
   };
 
+  const nowMs = deps.now ?? Date.now;
+
+  const markActiveIosWifiPairingFailed = (error: string): boolean => {
+    if (!iosWifiPairing?.active) return false;
+    iosWifiPairing = {
+      ...iosWifiPairing,
+      active: false,
+      status: 'failed',
+      error: sanitizeTextBound(error) ?? 'ios_wifi_pairing_failed',
+      updatedAtMs: nowMs(),
+    };
+    return true;
+  };
+
+  const normalizeIosWifiPairPhase = (raw: unknown): LocalAutomationIosWifiPairingPhase => {
+    if (raw === 'started' || raw === 'pin_ready' || raw === 'paired' || raw === 'failed') return raw;
+    return 'failed';
+  };
+
   const handleIncomingEvent = (ev: RpcIncomingEvent): void => {
+    if (ev.event === 'ios_wifi_pairing_status') {
+      const phase = normalizeIosWifiPairPhase(ev.status);
+      const active = phase === 'started' || phase === 'pin_ready';
+      iosWifiPairing = {
+        active,
+        udid: sanitizeTextBound(ev.udid, 128),
+        mode: sanitizeTextBound(ev.mode, 32) ?? 'auto',
+        status: phase,
+        pin: sanitizeTextBound(ev.pin, 32),
+        error: sanitizeTextBound(ev.error),
+        updatedAtMs: nowMs(),
+      };
+      emitChanged();
+      // Intermediate ios_wifi_pairing_status events share the RPC id with the terminal ack;
+      // never resolve pendingRpcs until the final ack arrives.
+      return;
+    }
     if (ev.event === 'state_snapshot') {
       consecutiveCrashes = 0;
       if (ev.config) {
@@ -777,6 +577,7 @@ export function createPcAppLocalAutomationController(
     child = null;
     running = false;
     configLoadedFromHelper = false;
+    markActiveIosWifiPairingFailed('helper_stopped');
     if (active) {
       try {
         active.stdin?.write(`${JSON.stringify({ cmd: 'shutdown' })}\n`);
@@ -857,8 +658,12 @@ export function createPcAppLocalAutomationController(
         rl = null;
         child = null;
         running = false;
+        const failedPairing = markActiveIosWifiPairingFailed('helper_exited');
         rejectAllPending('helper_exited');
-        if (stopping) return;
+        if (stopping) {
+          if (failedPairing) emitChanged();
+          return;
+        }
         unavailableReason = 'helper_exited';
         consecutiveCrashes += 1;
         emitChanged();
@@ -878,6 +683,7 @@ export function createPcAppLocalAutomationController(
         child = null;
         running = false;
         unavailableReason = 'spawn_failed';
+        markActiveIosWifiPairingFailed('spawn_failed');
         rejectAllPending('spawn_failed');
         emitChanged();
       });
@@ -1299,6 +1105,56 @@ export function createPcAppLocalAutomationController(
     }
   };
 
+  const pairIosWifi = async (options?: LocalAutomationPairIosWifiOptions): Promise<LocalAutomationCommandResult> => {
+    const rawMode = options?.mode ?? 'auto';
+    if (!LOCAL_AUTOMATION_IOS_WIFI_PAIR_MODES.includes(rawMode as LocalAutomationIosWifiPairMode)) {
+      return { ok: false, error: 'invalid_ios_wifi_pair_mode' };
+    }
+    const mode = rawMode as LocalAutomationIosWifiPairMode;
+    const minSec = LOCAL_AUTOMATION_DEFAULTS.iosWifiPairMinTimeoutSec;
+    const maxSec = LOCAL_AUTOMATION_DEFAULTS.iosWifiPairMaxTimeoutSec;
+    const defaultSec = LOCAL_AUTOMATION_DEFAULTS.iosWifiPairDefaultTimeoutSec;
+    const bufferSec = LOCAL_AUTOMATION_DEFAULTS.iosWifiPairRpcTimeoutBufferSec;
+    const rawTimeout = Number(options?.timeoutSec);
+    const timeoutSec = Number.isFinite(rawTimeout) && rawTimeout > 0
+      ? Math.max(minSec, Math.min(maxSec, Math.round(rawTimeout)))
+      : defaultSec;
+    const deviceId = sanitizeTextBound(options?.deviceId, 128);
+    const hostName = sanitizeTextBound(options?.hostName, 128);
+    if (!running) {
+      return { ok: false, error: unavailableReason ?? 'helper_not_running' };
+    }
+    const rpcTimeoutMs = Math.max(
+      (minSec + bufferSec) * 1000,
+      Math.min((maxSec + bufferSec) * 1000, (timeoutSec + bufferSec) * 1000),
+    );
+    const payload: Record<string, unknown> = {
+      cmd: 'pair_ios_wifi',
+      mode,
+      timeoutSec,
+    };
+    if (deviceId) payload.deviceId = deviceId;
+    if (hostName) payload.hostName = hostName;
+
+    try {
+      const res = await sendRpc(payload, rpcTimeoutMs);
+      if (res.ok === false) {
+        const err = res.error ?? 'ios_wifi_pairing_failed';
+        if (err !== 'ios_wifi_pairing_in_progress' && markActiveIosWifiPairingFailed(err)) {
+          emitChanged();
+        }
+        return { ok: false, error: err };
+      }
+      return { ok: true, state: buildSnapshot() };
+    } catch (error) {
+      const err = error instanceof Error ? error.message : 'ios_wifi_pairing_failed';
+      if (err !== 'ios_wifi_pairing_in_progress' && markActiveIosWifiPairingFailed(err)) {
+        emitChanged();
+      }
+      return { ok: false, error: err };
+    }
+  };
+
   const notifyPcLockState = (locked: boolean): void => {
     pcLocked = Boolean(locked);
     if (running) {
@@ -1327,6 +1183,7 @@ export function createPcAppLocalAutomationController(
       PC_APP_LOCAL_AUTOMATION_CHANNELS.clearProximityPairSecret,
       PC_APP_LOCAL_AUTOMATION_CHANNELS.openBluetoothSettings,
       PC_APP_LOCAL_AUTOMATION_CHANNELS.testAction,
+      PC_APP_LOCAL_AUTOMATION_CHANNELS.pairIosWifi,
     ]) {
       ipcMain.removeHandler?.(ch);
     }
@@ -1370,6 +1227,13 @@ export function createPcAppLocalAutomationController(
       assertTrusted(event);
       return testAction(Array.isArray(actions) ? (actions as LocalAutomationAction[]) : []);
     });
+    ipcMain.handle(PC_APP_LOCAL_AUTOMATION_CHANNELS.pairIosWifi, async (event, options) => {
+      assertTrusted(event);
+      const raw = options && typeof options === 'object' && !Array.isArray(options)
+        ? (options as LocalAutomationPairIosWifiOptions)
+        : undefined;
+      return pairIosWifi(raw);
+    });
     registeredIpc = ipcMain;
   };
 
@@ -1385,6 +1249,7 @@ export function createPcAppLocalAutomationController(
       PC_APP_LOCAL_AUTOMATION_CHANNELS.clearProximityPairSecret,
       PC_APP_LOCAL_AUTOMATION_CHANNELS.openBluetoothSettings,
       PC_APP_LOCAL_AUTOMATION_CHANNELS.testAction,
+      PC_APP_LOCAL_AUTOMATION_CHANNELS.pairIosWifi,
     ]) {
       ipcMain.removeHandler?.(ch);
     }
@@ -1418,6 +1283,7 @@ export function createPcAppLocalAutomationController(
     clearProximityPairSecret,
     openBluetoothSettings,
     testAction,
+    pairIosWifi,
     notifyPcLockState,
     registerIpc,
     unregisterIpc,

@@ -1,0 +1,131 @@
+/* iOS pure Wi-Fi RemotePairing controls and live status/PIN banner */
+.la-phone-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.la-phone-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.la-phone-toolbar .la-phone-list {
+  flex: 1 1 280px;
+}
+
+.la-phone-pair-btn {
+  padding: 2px 8px;
+  font-size: 11px;
+  line-height: 1.5;
+  margin-left: 2px;
+}
+
+.la-phone-wireless-btn {
+  flex-shrink: 0;
+}
+
+.la-phone-cap.is-wifi {
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  background: rgba(14, 116, 144, 0.2);
+  color: #bae6fd;
+}
+
+.la-phone-chip.is-muted {
+  opacity: 0.78;
+}
+
+.la-wifi-pair-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(56, 189, 248, 0.3);
+  background: rgba(14, 116, 144, 0.14);
+  color: #e0f2fe;
+}
+
+.la-wifi-pair-banner.is-ok {
+  border-color: rgba(34, 197, 94, 0.35);
+  background: rgba(22, 163, 74, 0.14);
+  color: #bbf7d0;
+}
+
+.la-wifi-pair-banner.is-err {
+  border-color: rgba(248, 113, 113, 0.38);
+  background: rgba(220, 38, 38, 0.14);
+  color: #fecaca;
+}
+
+.la-wifi-pair-banner-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+
+.la-wifi-pair-banner-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-top: 1px;
+  flex-shrink: 0;
+}
+
+.la-wifi-pair-banner-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12px;
+  line-height: 1.45;
+  min-width: 0;
+}
+
+.la-wifi-pair-banner-copy p {
+  margin: 0;
+  opacity: 0.9;
+  word-break: break-word;
+}
+
+.la-wifi-pair-pin-box {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.la-wifi-pair-pin {
+  padding: 5px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  background: rgba(15, 23, 42, 0.65);
+  color: #f8fafc;
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: 0.18em;
+}
+
+.la-wifi-pair-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.la-inline-hint.is-warn {
+  border: 1px solid rgba(251, 191, 36, 0.35);
+  background: rgba(217, 119, 6, 0.14);
+  color: #fde68a;
+}
+
+.la-inline-hint-action {
+  margin-left: auto;
+  flex-shrink: 0;
+}

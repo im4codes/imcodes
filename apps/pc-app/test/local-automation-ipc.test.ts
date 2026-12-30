@@ -228,8 +228,9 @@ describe('PC App local-automation IPC controller', () => {
       PC_APP_LOCAL_AUTOMATION_CHANNELS.clearProximityPairSecret,
       PC_APP_LOCAL_AUTOMATION_CHANNELS.openBluetoothSettings,
       PC_APP_LOCAL_AUTOMATION_CHANNELS.testAction,
+      PC_APP_LOCAL_AUTOMATION_CHANNELS.pairIosWifi,
     ];
-    expect(handlers.size).toBe(10);
+    expect(handlers.size).toBe(11);
     for (const ch of channels) {
       await expect(handlers.get(ch)!({ senderFrame: null } as PcAppIpcInvokeEventLike)).rejects.toThrow(
         'untrusted_local_automation_ipc_sender',
