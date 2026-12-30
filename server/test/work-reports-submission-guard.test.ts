@@ -337,6 +337,22 @@ describe('work-reports submission guard', () => {
         dedupKey: 'supervision-payments-queue',
       },
       {
+        sourceKind: WORK_REPORT_SOURCE_KINDS.CRON_JOB,
+        category: WORK_REPORT_CATEGORIES.DIGEST,
+        outcome: WORK_REPORT_OUTCOMES.SUCCESS,
+        title: '每日机房链路心跳简报',
+        summary: '骨干链路心跳正常',
+        dedupKey: 'supervision-network-heartbeat',
+      },
+      {
+        sourceKind: WORK_REPORT_SOURCE_KINDS.CRON_JOB,
+        category: WORK_REPORT_CATEGORIES.DIGEST,
+        outcome: WORK_REPORT_OUTCOMES.SUCCESS,
+        title: '二期割接计划进展',
+        summary: '切换窗口已确认',
+        dedupKey: 'supervision-dc-migration-phase-2',
+      },
+      {
         sourceKind: WORK_REPORT_SOURCE_KINDS.MCP,
         category: WORK_REPORT_CATEGORIES.PUBLISH_REPORT,
         outcome: WORK_REPORT_OUTCOMES.SUCCESS,
@@ -826,6 +842,70 @@ describe('work-reports submission guard', () => {
       expect(currentCard.summary).toBe('正常时钟续报');
       expect(currentCard.reported_at).toBe(tSkewNow + 1000);
       expect(dispatchMock).toHaveBeenCalledTimes(2); // initial + historical backfill only
+
+      // 7) Exact volatile-key hit with fast clock (+6m) must also clamp reportedAt to server now
+      //    so the next run with a new volatile suffix still finds the same card (1 ID, 1 push).
+      const tExactBase = tSkewNow + 10_000;
+      vi.setSystemTime(tExactBase);
+      const rVol1 = await app.request(WORK_REPORTS_API_PATH, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          serverId: 'srv-vol',
+          sessionName: 'deck_vol_brain',
+          sourceKind: 'cron_job',
+          category: 'incident_alert',
+          outcome: 'blocked',
+          title: '深圳链路抖动',
+          summary: '首报',
+          dedupKey: 'sz-flap-execution-aaa111111111',
+          reportedAt: tExactBase,
+        }),
+      });
+      expect(rVol1.status).toBe(201);
+      const volId = ((await rVol1.json()) as { report: { id: string } }).report.id;
+      expect(dispatchMock).toHaveBeenCalledTimes(3);
+
+      vi.setSystemTime(tExactBase + 1000);
+      const rVolSameFast = await app.request(WORK_REPORTS_API_PATH, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          serverId: 'srv-vol',
+          sessionName: 'deck_vol_brain',
+          sourceKind: 'cron_job',
+          category: 'incident_alert',
+          outcome: 'blocked',
+          title: '深圳链路抖动',
+          summary: '同 key 快时钟更新',
+          dedupKey: 'sz-flap-execution-aaa111111111',
+          reportedAt: tExactBase + 6 * 60_000,
+        }),
+      });
+      expect(rVolSameFast.status).toBe(200);
+      const volRow = rows.find((r) => r.id === volId)!;
+      expect(volRow.reported_at).toBe(tExactBase + 1000);
+
+      vi.setSystemTime(tExactBase + 2000);
+      const rVolNext = await app.request(WORK_REPORTS_API_PATH, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          serverId: 'srv-vol',
+          sessionName: 'deck_vol_brain',
+          sourceKind: 'cron_job',
+          category: 'incident_alert',
+          outcome: 'blocked',
+          title: '深圳链路抖动',
+          summary: '新 key 正常续报',
+          dedupKey: 'sz-flap-execution-bbb222222222',
+          reportedAt: tExactBase + 2000,
+        }),
+      });
+      expect(rVolNext.status).toBe(200);
+      expect(((await rVolNext.json()) as { report: { id: string } }).report.id).toBe(volId);
+      expect(volRow.summary).toBe('新 key 正常续报');
+      expect(dispatchMock).toHaveBeenCalledTimes(3);
     } finally {
       vi.useRealTimers();
     }

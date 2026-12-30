@@ -895,6 +895,7 @@ export async function createOrUpsertWorkReport(
     db.transaction(async (tx) => {
       let existing: WorkReportRow | null = null;
       let coalesced = false;
+      const autoCoalescable = shouldAttemptWorkReportCoalesce(input);
       const now = Date.now();
       await acquireWorkReportCoalesceLock(tx, { userId, input });
       if (input.reportId) {
@@ -1042,7 +1043,7 @@ export async function createOrUpsertWorkReport(
           starred ? WORK_REPORT_REVIEW_STATUSES.STARRED : WORK_REPORT_REVIEW_STATUSES.UNREAD
         );
         const userNote = input.userNote?.trim() ?? '';
-        const reportedAt = shouldAttemptWorkReportCoalesce(input)
+        const reportedAt = autoCoalescable
           ? normalizeAutoCoalesceReportedAt(input.reportedAt, now)
           : (typeof input.reportedAt === 'number' && Number.isFinite(input.reportedAt)
               ? Math.trunc(input.reportedAt)
@@ -1142,7 +1143,7 @@ export async function createOrUpsertWorkReport(
       }
       const reviewChanged = nextReviewStatus !== existing.review_status;
 
-      const incomingReportedAt = coalesced
+      const incomingReportedAt = autoCoalescable
         ? normalizeAutoCoalesceReportedAt(input.reportedAt, now)
         : (typeof input.reportedAt === 'number' && Number.isFinite(input.reportedAt)
             ? Math.trunc(input.reportedAt)
