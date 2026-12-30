@@ -244,6 +244,14 @@ import {
 } from '@shared/quick-collab-votes.js';
 import { QuickCollabVoteCard } from './QuickCollabVoteCard.js';
 import { setQuickCollabVoteUpdate } from '../stores/quick-collab-vote-store.js';
+import {
+  QUICK_COLLAB_ADD_APPROVAL_TIMELINE_EVENT,
+  QUICK_COLLAB_ADD_APPROVAL_WS_MSG,
+  hasRenderableQuickCollabAddApprovalPayload,
+  type QuickCollabAddApprovalUpdatedFrame,
+} from '@shared/quick-collab-approvals.js';
+import { QuickCollabAddApprovalCard } from './QuickCollabAddApprovalCard.js';
+import { setQuickCollabAddApprovalUpdate } from '../stores/quick-collab-add-approval-store.js';
 import { closeQuickCollabThread } from '../api/quick-collab.js';
 import {
   markQuickCollabThreadClosed,
@@ -1302,6 +1310,7 @@ function isVisibleChatTimelineEvent(event: TimelineEvent, showToolCalls: boolean
     event.type !== 'terminal.snapshot' &&
     (event.type !== 'session.state' || isVisibleSessionStatePayload(event.payload)) &&
     (event.type !== QUICK_COLLAB_VOTE_TIMELINE_EVENT || hasRenderableQuickCollabVotePayload(event.payload)) &&
+    (event.type !== QUICK_COLLAB_ADD_APPROVAL_TIMELINE_EVENT || hasRenderableQuickCollabAddApprovalPayload(event.payload)) &&
     (showToolCalls || !TOOL_LIKE_EVENT_TYPES.has(event.type) || isAskQuestionToolCallEvent(event))
   );
 }
@@ -5092,6 +5101,16 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         if (vote && typeof vote.id === 'string') {
           setQuickCollabVoteUpdate(vote, {
             serverId: serverId ?? vote.hostServerId,
+            relayOrigin: normalizedPropRelayOrigin,
+          });
+        }
+        return;
+      }
+      if ((msg as { type?: unknown }).type === QUICK_COLLAB_ADD_APPROVAL_WS_MSG) {
+        const approval = (msg as unknown as Partial<QuickCollabAddApprovalUpdatedFrame>).approval;
+        if (approval && typeof approval.id === 'string') {
+          setQuickCollabAddApprovalUpdate(approval, {
+            serverId: serverId ?? approval.hostServerId,
             relayOrigin: normalizedPropRelayOrigin,
           });
         }
@@ -12592,6 +12611,20 @@ const ChatEvent = memo(function ChatEvent({
           serverId={serverId ?? vote.hostServerId}
           relayOrigin={externalRelayOrigin ?? null}
           currentUserId={getCurrentAuthUserId()}
+          ts={event.ts}
+        />
+      );
+    }
+
+    case QUICK_COLLAB_ADD_APPROVAL_TIMELINE_EVENT: {
+      if (!hasRenderableQuickCollabAddApprovalPayload(event.payload)) return null;
+      const { approval } = event.payload;
+      return (
+        <QuickCollabAddApprovalCard
+          eventId={event.eventId}
+          initialApproval={approval}
+          serverId={serverId ?? approval.hostServerId}
+          relayOrigin={externalRelayOrigin ?? null}
           ts={event.ts}
         />
       );

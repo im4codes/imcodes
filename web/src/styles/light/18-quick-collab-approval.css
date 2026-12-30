@@ -1,0 +1,134 @@
+/* Light theme overrides for Quick-Collab external-session human approval card */
+html[data-theme="light"] .chat-quick-collab-approval-card {
+  border-color: rgba(217, 119, 6, 0.34);
+  background: rgba(254, 243, 199, 0.52);
+}
+
+html[data-theme="light"] .chat-quick-collab-approval-card.is-approved {
+  border-color: rgba(5, 150, 105, 0.32);
+  background: rgba(209, 250, 229, 0.52);
+}
+
+html[data-theme="light"] .chat-quick-collab-approval-card.is-rejected {
+  border-color: rgba(220, 38, 38, 0.28);
+  background: rgba(254, 226, 226, 0.48);
+}
+
+html[data-theme="light"] .chat-quick-collab-approval-card.is-expired {
+  border-color: rgba(100, 116, 139, 0.28);
+  background: rgba(241, 245, 249, 0.85);
+}
+
+html[data-theme="light"] .chat-quick-collab-card-badge.is-approval {
+  background: rgba(217, 119, 6, 0.16);
+  color: #92400e;
+}
+
+html[data-theme="light"] .chat-quick-collab-card-badge.is-approval.is-approved {
+  background: rgba(5, 150, 105, 0.16);
+  color: #065f46;
+}
+
+html[data-theme="light"] .chat-quick-collab-card-badge.is-approval.is-rejected {
+  background: rgba(220, 38, 38, 0.14);
+  color: #991b1b;
+}
+
+html[data-theme="light"] .chat-quick-collab-card-badge.is-approval.is-expired {
+  background: rgba(100, 116, 139, 0.16);
+  color: #334155;
+}
+
+html[data-theme="light"] .chat-quick-collab-approval-status {
+  background: rgba(217, 119, 6, 0.14);
+  color: #92400e;
+}
+
+html[data-theme="light"] .chat-quick-collab-approval-status.is-approved {
+  background: rgba(5, 150, 105, 0.14);
+  color: #065f46;
+}
+
+html[data-theme="light"] .chat-quick-collab-approval-status.is-rejected {
+  background: rgba(220, 38, 38, 0.14);
+  color: #991b1b;
+}
+
+html[data-theme="light"] .chat-quick-collab-approval-status.is-expired {
+  background: rgba(100, 116, 139, 0.16);
+  color: #334155;
+}
+
+html[data-theme="light"] .chat-quick-collab-approval-title {
+  color: #0f172a;
+}
+
+html[data-theme="light"] .chat-quick-collab-approval-details {
+  border-color: rgba(100, 116, 139, 0.24);
+  background: rgba(255, 255, 255, 0.88);
+}
+
+html[data-theme="light"] .chat-quick-collab-approval-label {
+  color: #475569;
+}
+
+html[data-theme="light"] .chat-quick-collab-approval-value {
+  color: #0f172a;
+}
+
+html[data-theme="light"] .chat-quick-collab-approval-code {
+  background: rgba(148, 163, 184, 0.2);
+  color: #1e293b;
+}
+
+html[data-theme="light"] .chat-quick-collab-approval-kind {
+  background: rgba(2, 132, 199, 0.14);
+  color: #075985;
+}
+
+html[data-theme="light"] .chat-quick-collab-approval-kind.is-sub {
+  background: rgba(124, 58, 237, 0.14);
+  color: #5b21b6;
+}
+
+html[data-theme="light"] .chat-quick-collab-approval-reason {
+  color: #334155;
+}
+
+html[data-theme="light"] .chat-quick-collab-approval-btn.is-approve {
+  background: #059669;
+  border-color: #047857;
+  color: #ffffff;
+}
+
+html[data-theme="light"] .chat-quick-collab-approval-btn.is-approve:hover:not(:disabled) {
+  background: #047857;
+}
+
+html[data-theme="light"] .chat-quick-collab-approval-btn.is-reject {
+  background: rgba(255, 255, 255, 0.92);
+  border-color: rgba(100, 116, 139, 0.34);
+  color: #1e293b;
+}
+
+html[data-theme="light"] .chat-quick-collab-approval-btn.is-reject:hover:not(:disabled) {
+  background: rgba(254, 226, 226, 0.85);
+  border-color: rgba(220, 38, 38, 0.42);
+  color: #991b1b;
+}
+
+html[data-theme="light"] .chat-quick-collab-approval-terminal {
+  color: #475569;
+}
+
+html[data-theme="light"] .chat-quick-collab-approval-terminal.is-approved {
+  color: #065f46;
+}
+
+html[data-theme="light"] .chat-quick-collab-approval-terminal.is-rejected {
+  color: #991b1b;
+}
+
+html[data-theme="light"] .chat-quick-collab-approval-error {
+  color: #b91c1c;
+}

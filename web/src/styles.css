@@ -49,6 +49,7 @@
 @import "./styles/24-channel-plugins.css";
 @import "./styles/25-cloud-doc-search.css";
 @import "./styles/26-recent-topics.css";
+@import "./styles/27-quick-collab-approval.css";
 /* Feature modules must be imported above this line, before the Global Apple Liquid Glass Shell section in 15-node-terminal-mobile-part2.css. */
 @import "./styles/15-node-terminal-mobile-part1.css";
 @import "./styles/15-node-terminal-mobile-part2.css";
