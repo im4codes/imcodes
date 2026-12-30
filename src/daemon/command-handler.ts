@@ -403,6 +403,7 @@ import {
 } from '../util/posix-upgrade-layout-recovery.js';
 import { warnOncePerHour } from '../util/rate-limited-warn.js';
 import { getDefaultUpgradeBlockedOutbox } from './upgrade-blocked-outbox.js';
+import { reportBundledUpgradeException } from './daemon-upgrade-error-report.js';
 import { registerTempFile, removeTrackedTempFile } from '../store/temp-file-store.js';
 import { sanitizeProjectName } from '../../shared/sanitize-project-name.js';
 import { isTemplatePrompt, isTemplateOriginSummary, isImperativeCommand } from '../../shared/template-prompt-patterns.js';
@@ -3652,14 +3653,27 @@ function dispatchWebCommand(cmd: Record<string, unknown>, serverLink: ServerLink
           ? cmd.upgradeId
           : undefined;
         const source = resolveDaemonUpgradeSource(cmd.source);
+      const targetVersion = normalizedTarget === DAEMON_UPGRADE_TARGET_LATEST ? undefined : normalizedTarget;
       void handleDaemonUpgrade(
-          normalizedTarget === DAEMON_UPGRADE_TARGET_LATEST ? undefined : normalizedTarget,
+          targetVersion,
           serverLink,
           upgradeId,
           typeof cmd.registry === 'string' ? cmd.registry : undefined,
           source,
           resolveDaemonUpgradeForce(cmd[DAEMON_UPGRADE_FORCE_FIELD], source),
-        );
+        ).catch((err) => {
+          void import('../util/version.js')
+            .then(({ DAEMON_VERSION }) => DAEMON_VERSION, () => 'unknown')
+            .then((fromVersion) => reportBundledUpgradeException({
+              err,
+              fromVersion,
+              targetVersion,
+              upgradeId,
+              outbox: getDefaultUpgradeBlockedOutbox(),
+              send: (message) => serverLink?.trySend?.(message) ?? false,
+              context: 'dispatch',
+            }));
+        });
       } catch {
         logger.warn({ targetVersion: cmd.targetVersion }, 'daemon.upgrade rejected invalid targetVersion');
       }
@@ -13280,11 +13294,25 @@ async function handleDaemonUpgrade(
   };
 
   if (runtimeMode.mode === 'bundled' || runtimeMode.mode === 'legacy_cli') {
-    const bundledResult = runtimeMode.mode === 'bundled'
-      ? await runBundledUpgradeAttempt(false)
-      : { status: 'fallback_legacy_cli' as const, reason: runtimeMode.reason };
-    if (bundledResult.status !== 'fallback_legacy_cli') {
-      handleBundledUpgradeOutcome(bundledResult);
+    let bundledResult: Awaited<ReturnType<typeof upgradeBundledDaemonRuntime>>;
+    try {
+      bundledResult = runtimeMode.mode === 'bundled'
+        ? await runBundledUpgradeAttempt(false)
+        : { status: 'fallback_legacy_cli' as const, reason: runtimeMode.reason };
+      if (bundledResult.status !== 'fallback_legacy_cli') {
+        handleBundledUpgradeOutcome(bundledResult);
+        return;
+      }
+    } catch (err) {
+      await reportBundledUpgradeException({
+        err,
+        fromVersion: DAEMON_VERSION,
+        targetVersion,
+        upgradeId,
+        outbox: getDefaultUpgradeBlockedOutbox(),
+        send: (message) => serverLink?.trySend?.(message) ?? false,
+        context: 'bundled_upgrade',
+      });
       return;
     }
     const fallback = resolveLegacyNpmCliFallback({
@@ -13299,7 +13327,21 @@ async function handleDaemonUpgrade(
       if (canMigrateLegacyCliToUserRuntime({ bundledReason: bundledResult.reason, fallback })) {
         logger.info({ bundledReason: bundledResult.reason },
           'daemon.upgrade: legacy_npm_cli_missing detected; attempting migration into user daemon-runtime');
-        const migrationResult = await runBundledUpgradeAttempt(true);
+        let migrationResult: Awaited<ReturnType<typeof upgradeBundledDaemonRuntime>>;
+        try {
+          migrationResult = await runBundledUpgradeAttempt(true);
+        } catch (err) {
+          await reportBundledUpgradeException({
+            err,
+            fromVersion: DAEMON_VERSION,
+            targetVersion,
+            upgradeId,
+            outbox: getDefaultUpgradeBlockedOutbox(),
+            send: (message) => serverLink?.trySend?.(message) ?? false,
+            context: 'bundled_upgrade',
+          });
+          return;
+        }
         if (migrationResult.status === 'fallback_legacy_cli') {
           sendUpgradeBlockedFallback(
             fallback,
