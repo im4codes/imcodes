@@ -314,7 +314,7 @@ describe('ask.question timeline card in ChatView', () => {
     fireEvent.click(submitBtn!);
 
     expect(onAskAnswer).toHaveBeenCalledTimes(1);
-    expect(onAskAnswer).toHaveBeenCalledWith('tu-live', '[Mode] Full');
+    expect(onAskAnswer).toHaveBeenCalledWith('tu-live', '[Mode] Full', 'ask-live');
     // Transitions cleanly to read-only after successful submit
     expect(container.querySelector('[data-event-id="ask-live"] button.ask-btn-submit')).toBeNull();
   });
@@ -361,7 +361,7 @@ describe('ask.question timeline card in ChatView', () => {
 
     const submitBtn = card.querySelector('button.ask-btn-submit') as HTMLButtonElement;
     fireEvent.click(submitBtn);
-    expect(onAskAnswer).toHaveBeenLastCalledWith('tu-m', '[Targets] Web, CLI, urgent\n[Notes] ship tonight');
+    expect(onAskAnswer).toHaveBeenLastCalledWith('tu-m', '[Targets] Web, CLI, urgent\n[Notes] ship tonight', 'ask-m');
     // Returning false keeps the inline selector open with selections intact for retry
     expect(card.querySelector('button.ask-btn-submit')).not.toBeNull();
 
@@ -478,7 +478,7 @@ describe('ask.question timeline card in ChatView', () => {
       fireEvent.click(checkboxes[1]!);
       fireEvent.click(rawCard!.querySelector('button.ask-btn-submit')!);
 
-      expect(onAskAnswer).toHaveBeenCalledWith('tc-agy-1', '[Deploy] Staging, Production');
+      expect(onAskAnswer).toHaveBeenCalledWith('tc-agy-1', '[Deploy] Staging, Production', 'tc-agy');
     } finally {
       localStorage.removeItem('imcodes_chat_show_tool_calls');
     }
@@ -630,7 +630,7 @@ describe('ask.question timeline card in ChatView', () => {
       expect(radios.length).toBe(2);
       fireEvent.click(radios[1]!);
       fireEvent.click(liveCard!.querySelector('button.ask-btn-submit')!);
-      expect(onAskAnswer).toHaveBeenCalledWith('tc-run-inline-1', 'Remote');
+      expect(onAskAnswer).toHaveBeenCalledWith('tc-run-inline-1', 'Remote', 'tc-run-inline');
     } finally {
       localStorage.removeItem('imcodes_chat_show_tool_calls');
     }
@@ -690,7 +690,7 @@ describe('ask.question timeline card in ChatView', () => {
     const activeCard = document.querySelector('[data-event-id="ask-canonical"]')!;
     fireEvent.click(activeCard.querySelectorAll('input[type="radio"]')[1]!);
     fireEvent.click(activeCard.querySelector('button.ask-btn-submit')!);
-    expect(onAskAnswer).toHaveBeenCalledWith('tu-shared', '[Env] Prod');
+    expect(onAskAnswer).toHaveBeenCalledWith('tu-shared', '[Env] Prod', 'ask-canonical');
   });
 
   it('renders unanswered ask.question in-flow at the bottom of .chat-view with interactive highlight border, keeps single instance on delayed pre-ask text / non-answer events, and restores inline read-only after submit', () => {
@@ -750,7 +750,7 @@ describe('ask.question timeline card in ChatView', () => {
     fireEvent.click(radios[0]!);
     fireEvent.click(dockedCard!.querySelector('button.ask-btn-submit')!);
 
-    expect(onAskAnswer).toHaveBeenCalledWith('tu-docked', '[Choice] Canary');
+    expect(onAskAnswer).toHaveBeenCalledWith('tu-docked', '[Choice] Canary', 'ask-docked');
     // Dock disappears and the card transitions to compact non-interactive answered card with submitted text
     expect(container.querySelector('.chat-pending-ask-dock')).toBeNull();
     const settledCard = container.querySelector('.chat-view [data-event-id="ask-docked"].ask-question-timeline-card');
@@ -1053,7 +1053,7 @@ describe('ask.question timeline card option clickability & indicators', () => {
     expect(options[3]!.classList.contains('ask-option-selected')).toBe(true);
 
     fireEvent.click(card.querySelector('button.ask-btn-submit') as HTMLButtonElement);
-    expect(onAskAnswer).toHaveBeenCalledWith('tu-click', '[Engine] Bun\n[Flags] Verbose');
+    expect(onAskAnswer).toHaveBeenCalledWith('tu-click', '[Engine] Bun\n[Flags] Verbose', 'ask-click');
   });
 
   it('keeps answered/read-only cards strictly compact and non-interactive without options, labels, indicators, or inputs', () => {
@@ -1237,7 +1237,7 @@ describe('ask.question timeline card option clickability & indicators', () => {
     expect(radios2.map((r) => r.checked)).toEqual([true, false]);
 
     fireEvent.click(card2.querySelector('button.ask-btn-submit') as HTMLButtonElement);
-    expect(onAskAnswer).toHaveBeenCalledWith('tu-rec-inline-2', '[Restart] Restart now');
+    expect(onAskAnswer).toHaveBeenCalledWith('tu-rec-inline-2', '[Restart] Restart now', 'ask-rec-2');
 
     // P0 #1: Single-select recommended option can be cleared so custom text submits alone in AskQuestionTimelineCard
     const eventsClear = [
@@ -1271,7 +1271,7 @@ describe('ask.question timeline card option clickability & indicators', () => {
       target: { value: 'Only my custom answer' },
     });
     fireEvent.click(cardClear.querySelector('button.ask-btn-submit') as HTMLButtonElement);
-    expect(onAskAnswer).toHaveBeenLastCalledWith('tu-rec-clear', '[Choice] Only my custom answer');
+    expect(onAskAnswer).toHaveBeenLastCalledWith('tu-rec-clear', '[Choice] Only my custom answer', 'ask-rec-clear');
 
     // P0 #2: Same eventId and question count with updated/moved recommended options resets selection cleanly
     const eventsSameId1 = [
@@ -1322,7 +1322,7 @@ describe('ask.question timeline card option clickability & indicators', () => {
       Array.from(sameCard2.querySelectorAll('input[type="radio"]')).map((r) => (r as HTMLInputElement).checked),
     ).toEqual([false, true]);
     fireEvent.click(sameCard2.querySelector('button.ask-btn-submit') as HTMLButtonElement);
-    expect(onAskAnswer).toHaveBeenLastCalledWith('tu-same-inline', '[Env] (Recommended) Staging');
+    expect(onAskAnswer).toHaveBeenLastCalledWith('tu-same-inline', '[Env] (Recommended) Staging', 'ask-same-id');
 
     // Same eventId transitioning from unrecommended -> recommended also applies recommendation cleanly
     rerender(
@@ -1413,7 +1413,7 @@ describe('ask.question timeline card option clickability & indicators', () => {
       const submitBtn = card.querySelector('button.ask-btn-submit') as HTMLButtonElement;
       submitBtn.click();
       expect(onAskAnswer).toHaveBeenCalledTimes(1);
-      expect(onAskAnswer).toHaveBeenCalledWith('tu-pre-inline', '[Mode] (Recommended) Safe');
+      expect(onAskAnswer).toHaveBeenCalledWith('tu-pre-inline', '[Mode] (Recommended) Safe', 'ask-pre-effect');
     } finally {
       preactRender(null, host);
       host.remove();
@@ -1479,7 +1479,7 @@ describe('ask.question timeline card option clickability & indicators', () => {
 
       (cardAfter.querySelector('button.ask-btn-submit') as HTMLButtonElement).click();
       expect(onAskAnswer).toHaveBeenCalledTimes(1);
-      expect(onAskAnswer).toHaveBeenCalledWith('tu-pre-clear-inline', '[Mode] inline custom only');
+      expect(onAskAnswer).toHaveBeenCalledWith('tu-pre-clear-inline', '[Mode] inline custom only', 'ask-pre-clear');
     } finally {
       preactRender(null, host);
       host.remove();
@@ -1535,6 +1535,7 @@ describe('ask.question timeline card option clickability & indicators', () => {
     expect(onAskAnswer).toHaveBeenCalledWith(
       'tu-multi-inline',
       '[Storage] Local\n[Region] ap-east-1\n[Mode] (Recommended) Async',
+      'ask-multi-inline',
     );
   });
 
@@ -1603,7 +1604,7 @@ describe('ask.question timeline card option clickability & indicators', () => {
     const asyncCard = container.querySelector('.chat-pending-ask-dock [data-event-id="ask-reopen-async"]') as HTMLElement;
     fireEvent.click(asyncCard.querySelectorAll('label.ask-option')[1]!);
     fireEvent.click(asyncCard.querySelector('button.ask-btn-submit') as HTMLButtonElement);
-    expect(onAskAnswer).toHaveBeenCalledWith('tu-reopen-async', 'C');
+    expect(onAskAnswer).toHaveBeenCalledWith('tu-reopen-async', 'C', 'ask-reopen-async');
     const settledAsyncCard = container.querySelector('.chat-view [data-event-id="ask-reopen-async"]') as HTMLElement;
     expect(settledAsyncCard).not.toBeNull();
     expect(settledAsyncCard.getAttribute('data-ask-state')).toBe('answered');
@@ -1614,7 +1615,7 @@ describe('ask.question timeline card option clickability & indicators', () => {
     const dock = screen.getByTestId('chat-pending-ask-dock');
     fireEvent.click(dock.querySelectorAll('label.ask-option')[0]!);
     fireEvent.click(dock.querySelector('button.ask-btn-submit') as HTMLButtonElement);
-    expect(onAskAnswer).toHaveBeenCalledWith('tu-reopen-block', 'A');
+    expect(onAskAnswer).toHaveBeenCalledWith('tu-reopen-block', 'A', 'ask-reopen-block');
     expect(screen.queryByTestId('chat-pending-ask-dock')).toBeNull();
 
     // When closedQuestions has 'answered', inline card cleanly renders compact non-interactive
@@ -2148,7 +2149,7 @@ describe('ask.question timeline card option clickability & indicators', () => {
     const firstSubmit = askCards[0]!.querySelector('button.ask-btn-submit') as HTMLButtonElement;
     fireEvent.click(firstSubmit);
 
-    expect(onAskAnswer).toHaveBeenCalledWith('call_9564134334035137910', 'Plan A (Recommended)');
+    expect(onAskAnswer).toHaveBeenCalledWith('call_9564134334035137910', 'Plan A (Recommended)', 'aq-mcp-nonblocking');
     expect(container.querySelector('[data-event-id="aq-mcp-nonblocking"]')?.getAttribute('data-ask-state')).toBe('answered');
     expect(container.querySelector('[data-event-id="tc-mcp-fallback-nonblocking"]')?.getAttribute('data-ask-state')).toBe('pending');
   });
@@ -2430,7 +2431,7 @@ describe('ask.question timeline card option clickability & indicators', () => {
     const card1 = dock.querySelector('[data-event-id="ask-multi-nb-1"]') as HTMLElement;
     fireEvent.click(card1.querySelector('label.ask-option')!);
     fireEvent.click(card1.querySelector('button.ask-btn-submit') as HTMLButtonElement);
-    expect(onAskAnswer).toHaveBeenCalledWith('tu-multi-1', '[Q1] Opt1');
+    expect(onAskAnswer).toHaveBeenCalledWith('tu-multi-1', '[Q1] Opt1', 'ask-multi-nb-1');
 
     expect(dock.querySelectorAll('.ask-question-timeline-card')).toHaveLength(1);
     expect(dock.querySelector('[data-event-id="ask-multi-nb-2"]')).not.toBeNull();
@@ -3355,6 +3356,69 @@ describe('ask.question timeline card option clickability & indicators', () => {
 
     const docked = Array.from(container.querySelectorAll('[data-testid="chat-pending-ask-dock"] [data-event-id]'));
     expect(docked.map((el) => el.getAttribute('data-event-id'))).toEqual(['evt-dual-2']);
+    expect(docked[0]!.getAttribute('data-ask-state')).toBe('pending');
+  });
+
+  it('retires only the explicitly answered dual-ID (toolUseId, eventId) question over a >100 event tail while keeping the sibling sharing toolUseId docked', () => {
+    const t0 = 1_797_196_500_000;
+    const events: TimelineEvent[] = [
+      {
+        eventId: 'evt-hist-q1',
+        type: 'ask.question',
+        sessionId: 'deck_proj_brain',
+        ts: t0,
+        payload: {
+          toolUseId: 'tu-reused-hist',
+          nonBlocking: true,
+          questions: [{ question: 'First?', options: [{ label: 'Yes' }, { label: 'No' }] }],
+        },
+      },
+      {
+        eventId: 'evt-hist-reply-q1',
+        type: 'user.message',
+        sessionId: 'deck_proj_brain',
+        ts: t0 + 1000,
+        payload: {
+          text: 'Yes',
+          askToolUseId: 'tu-reused-hist',
+          askQuestionEventId: 'evt-hist-q1',
+        },
+      },
+      {
+        eventId: 'evt-hist-q2',
+        type: 'ask.question',
+        sessionId: 'deck_proj_brain',
+        ts: t0 + 2000,
+        payload: {
+          toolUseId: 'tu-reused-hist',
+          nonBlocking: true,
+          questions: [{ question: 'Second?', options: [{ label: 'Alpha' }, { label: 'Beta' }] }],
+        },
+      },
+      ...Array.from({ length: 130 }, (_, idx) => ({
+        eventId: `evt-tail-${idx}`,
+        type: 'assistant.text' as const,
+        sessionId: 'deck_proj_brain',
+        ts: t0 + 10_000 + idx * 10,
+        payload: { text: `filler ${idx}`, streaming: false },
+      })),
+    ];
+
+    const { container } = render(
+      <ChatView
+        events={events}
+        loading={false}
+        sessionState="idle"
+        sessionId="deck_proj_brain"
+        serverId="srv-a"
+        sessions={[]}
+        ws={null}
+        onAskAnswer={() => true}
+      />,
+    );
+
+    const docked = Array.from(container.querySelectorAll('[data-testid="chat-pending-ask-dock"] [data-event-id]'));
+    expect(docked.map((el) => el.getAttribute('data-event-id'))).toEqual(['evt-hist-q2']);
     expect(docked[0]!.getAttribute('data-ask-state')).toBe('pending');
   });
 });

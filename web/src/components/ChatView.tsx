@@ -486,8 +486,8 @@ function parseMessagePinPreviewMode(raw: unknown): MessagePinPreviewMode | null 
 }
 
 /**
- * Invokes an upstream inline answer handler, forwarding `eventId` whenever `toolUseId` is empty
- * while preserving the legacy 2-argument `(toolUseId, answer)` call shape for non-empty IDs.
+ * Invokes an upstream inline answer handler, always forwarding a non-empty `eventId`
+ * so dual-ID `(toolUseId, eventId)` submissions preserve exact question identity.
  */
 function forwardAskAnswer(
   onAskAnswer: (toolUseId: string, answer: string, eventId?: string) => boolean | void,
@@ -496,7 +496,7 @@ function forwardAskAnswer(
   eventId?: string,
 ): boolean | void {
   const trimmedEventId = typeof eventId === 'string' ? eventId.trim() : '';
-  return toolUseId.trim().length === 0 && trimmedEventId.length > 0
+  return trimmedEventId.length > 0
     ? onAskAnswer(toolUseId, answer, trimmedEventId)
     : onAskAnswer(toolUseId, answer);
 }

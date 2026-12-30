@@ -7940,6 +7940,7 @@ describe('App Workspace Aggregate integration', () => {
     const {
       ASK_QUESTION_DISMISS_STORAGE_KEY,
       buildAskQuestionDismissScope,
+      getPendingQuestionIdentityKey,
       getPendingQuestionKey,
       loadPersistedAskDismissals,
     } = await import('../src/ask-question-dismiss.js');
@@ -7948,11 +7949,14 @@ describe('App Workspace Aggregate integration', () => {
     const companionScopeSrv1 = buildAskQuestionDismissScope('companion-u2', 'srv-1');
     const primaryScopeSrv2 = buildAskQuestionDismissScope('user-ws-1', 'srv-2');
     const cardKey = getPendingQuestionKey('deck_cd_brain', 'tu-p03', 'ev-p03');
+    const identityKey = getPendingQuestionIdentityKey('deck_cd_brain', 'tu-p03', 'ev-p03');
     expect(primaryScopeSrv1).toBe('user-ws-1\0srv-1');
     const rawPersisted = JSON.parse(localStorage.getItem(ASK_QUESTION_DISMISS_STORAGE_KEY) ?? '[]') as Array<[string, string, string]>;
-    expect(rawPersisted.some(([scope, key, code]) => scope === primaryScopeSrv1 && key === cardKey && code === 'a')).toBe(true);
+    expect(rawPersisted.some(([scope, key, code]) => scope === primaryScopeSrv1 && key === identityKey && code === 'a')).toBe(true);
+    expect(rawPersisted.some(([scope, key]) => scope === primaryScopeSrv1 && key === cardKey)).toBe(false);
     expect(rawPersisted.some(([scope]) => scope === defaultScopeSrv1)).toBe(false);
-    expect(loadPersistedAskDismissals(primaryScopeSrv1).get(cardKey)).toBe('answered');
+    expect(loadPersistedAskDismissals(primaryScopeSrv1).get(identityKey)).toBe('answered');
+    expect(loadPersistedAskDismissals(primaryScopeSrv1).has(cardKey)).toBe(false);
     expect(loadPersistedAskDismissals(defaultScopeSrv1).size).toBe(0);
     expect(loadPersistedAskDismissals(companionScopeSrv1).size).toBe(0);
     expect(loadPersistedAskDismissals(primaryScopeSrv2).size).toBe(0);

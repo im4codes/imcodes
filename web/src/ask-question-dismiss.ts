@@ -74,6 +74,8 @@ export interface AskQuestionResolvedRecord {
   answer?: string;
   disposition?: AskQuestionDisposition;
   authoritative?: boolean;
+  /** Original canonical storage key when hydrated from persisted `localStorage` closures (handles >200B / `|` / `toolHash:` segments without weakening wire hash-only checks). */
+  persistedKey?: string;
 }
 
 export interface ScopedAskQuestionDismissal {
@@ -250,7 +252,7 @@ export function findAskQuestionResolvedRecord(
   // O(1) exact canonical key hit.
   const exactKey = getPendingQuestionIdentityKey(sessionName, trimmedToolId, trimmedEventId || undefined, eventHash);
   const exact = records.get(exactKey);
-  if (exact && matchesAskQuestionIdentity(candidate, exact)) {
+  if (exact && (exact.persistedKey === exactKey || matchesAskQuestionIdentity(candidate, exact))) {
     return exact;
   }
 
@@ -264,7 +266,8 @@ export function findAskQuestionResolvedRecord(
     }
   }
   if (trimmedToolId) {
-    const byToolOnly = records.get(`${sessionName}\0${trimmedToolId}`);
+    const byToolOnly = records.get(`${sessionName}\0${trimmedToolId}`)
+      ?? records.get(`${sessionName}\0tool:${trimmedToolId}`);
     if (byToolOnly && matchesAskQuestionIdentity(candidate, byToolOnly)) return byToolOnly;
   }
 
@@ -349,16 +352,38 @@ export function upsertAskQuestionResolvedRecord(
 /** Hydrate event-aware `AskQuestionResolvedRecord` entries from persisted `localStorage` closures. */
 export function buildResolvedRecordsFromPersistedClosures(
   closures: ReadonlyMap<string, AskQuestionDisposition>,
+  maxEntries: number = MAX_PERSISTED_ASK_DISMISSALS,
 ): Map<string, AskQuestionResolvedRecord> {
   const out = new Map<string, AskQuestionResolvedRecord>();
   for (const [rawKey, disposition] of closures.entries()) {
+    const sep = rawKey.indexOf('\0');
+    if (sep <= 0) continue;
+    const sessionName = rawKey.slice(0, sep);
+    const trackPart = rawKey.slice(sep + 1);
+    if (!trackPart || trackPart === 'no-id') continue;
     const parsed = parsePendingQuestionRecordKey(rawKey);
-    if (!parsed) continue;
-    const { key, map } = upsertAskQuestionResolvedRecord(out, {
-      ...parsed,
-      disposition,
-    });
-    out.set(key, map.get(key)!);
+    const existing = out.get(rawKey);
+    const prevDisp = existing?.disposition;
+    const nextDisp: AskQuestionDisposition = prevDisp === 'answered' || disposition === 'answered'
+      ? 'answered'
+      : prevDisp === 'inline_dismissed' || disposition === 'inline_dismissed'
+        ? 'inline_dismissed'
+        : 'dismissed';
+    const nextRecord: AskQuestionResolvedRecord = {
+      sessionName,
+      ...(parsed?.toolUseId ? { toolUseId: parsed.toolUseId } : {}),
+      ...(parsed?.eventId ? { eventId: parsed.eventId } : {}),
+      ...(parsed?.questionEventIdHash ? { questionEventIdHash: parsed.questionEventIdHash } : {}),
+      disposition: nextDisp,
+      persistedKey: rawKey,
+    };
+    out.delete(rawKey);
+    out.set(rawKey, nextRecord);
+    while (out.size > maxEntries) {
+      const oldest = out.keys().next().value;
+      if (oldest === undefined) break;
+      out.delete(oldest);
+    }
   }
   return out;
 }
@@ -378,6 +403,22 @@ export function getPendingQuestionClosureDisposition(
     return findAskQuestionResolvedRecord(resolvedRecords, sessionName, toolUseId, eventId)?.disposition;
   }
   return getPendingQuestionMapValue(closedQuestions, sessionName, toolUseId, eventId);
+}
+
+/** True when `records` contains a different question record under the same `sessionName` + `toolUseId`. */
+export function hasOtherAskRecordForTool(
+  records: ReadonlyMap<string, AskQuestionResolvedRecord> | undefined,
+  sessionName: string,
+  toolUseId: string,
+  excludeKeys: ReadonlyArray<string>,
+): boolean {
+  const tid = toolUseId.trim();
+  if (!records || !tid) return false;
+  for (const [key, rec] of records.entries()) {
+    if (excludeKeys.includes(key)) continue;
+    if (rec.sessionName === sessionName && rec.toolUseId === tid) return true;
+  }
+  return false;
 }
 
 /** True when `set` contains the question's direct cardKey, event key, or oversized eventId `eventHash:` key. */

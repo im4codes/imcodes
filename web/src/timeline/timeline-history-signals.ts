@@ -276,7 +276,7 @@ function derivePendingAsyncAskEntries(
       const entry = entries[i]!;
       const ev = mergedEvents[i]!;
       if (resolveAskQuestionEventToolUseId(ev) !== question.toolUseId) continue;
-      if (!question.toolUseId.trim() && question.eventId && ev.eventId !== question.eventId) continue;
+      if (question.eventId && ev.eventId !== question.eventId) continue;
       if (ev.type === 'ask.question' && normalizeAskQuestionsPayload(ev.payload?.questions).length > 0) {
         resolved.push({ index: entry.index, event: ev });
         fallbackEntry = null;
@@ -303,12 +303,27 @@ function resolveCanonicalTrailingAskEntry(
   fallbackEvent: TimelineEvent | null,
   fallbackIndex: number,
 ): { event: TimelineEvent | null; index: number } {
+  let askCountForTool = 0;
+  if (question.toolUseId.trim()) {
+    for (let i = 0; i < askLifecycleEntries.length; i += 1) {
+      const ev = askLifecycleEntries[i]!.event;
+      if (ev.type === 'ask.question' && resolveAskQuestionEventToolUseId(ev) === question.toolUseId) {
+        askCountForTool += 1;
+        if (askCountForTool > 1) break;
+      }
+    }
+  }
   for (let i = askLifecycleEntries.length - 1; i >= 0; i -= 1) {
     const entry = askLifecycleEntries[i]!;
     const ev = entry.event;
     if (ev.type !== 'ask.question') continue;
     if (resolveAskQuestionEventToolUseId(ev) !== question.toolUseId) continue;
-    if (!question.toolUseId.trim() && question.eventId && ev.eventId !== question.eventId) continue;
+    const sameEvent = Boolean(question.eventId && ev.eventId === question.eventId);
+    const canUpgradePlaceholder = Boolean(
+      fallbackEvent?.type === 'tool.call'
+      && askCountForTool === 1,
+    );
+    if (question.eventId && !sameEvent && !canUpgradePlaceholder) continue;
     if (normalizeAskQuestionsPayload(ev.payload?.questions).length > 0) {
       return { event: ev, index: entry.index };
     }

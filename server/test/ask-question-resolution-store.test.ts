@@ -617,6 +617,138 @@ describe('ask-question-resolution-store & migration 180', () => {
     expect(items.find((i) => i.eventId === 'evt-2')?.answer).toBeUndefined();
   });
 
+  it('merges placeholder tool.call and canonical ask.question in either arrival order so tool-only tool.result settles & persists, while keeping distinct ask.question events ambiguous', async () => {
+    for (const order of ['tool-then-ask', 'ask-then-tool'] as const) {
+      WsBridge.getAll().clear();
+      const db = new InMemoryResolutionDb();
+      const { bridge, daemonWs: daemon } = await setupBridge(`srv-merge-${order}`, db);
+      const browser = new MockWs();
+      bridge.handleBrowserConnection(browser as never, 'user-1', db as never, false);
+      await new Promise((r) => setTimeout(r, 20));
+      browser.sent = [];
+
+      const toolCallEvent = {
+        type: 'timeline.event',
+        event: {
+          eventId: `tc-${order}`,
+          sessionId: 'deck_merge_brain',
+          type: 'tool.call',
+          ts: 1_700_000_001_000,
+          payload: {
+            tool: 'AskUserQuestion',
+            toolCallId: `tu-merge-${order}`,
+            input: { questions: [{ question: 'Pick?', options: [{ label: 'A' }, { label: 'B' }] }] },
+          },
+        },
+      };
+      const askQuestionEvent = {
+        type: 'timeline.event',
+        event: {
+          eventId: `aq-${order}`,
+          sessionId: 'deck_merge_brain',
+          type: 'ask.question',
+          ts: 1_700_000_001_010,
+          payload: {
+            toolUseId: `tu-merge-${order}`,
+            questions: [{ question: 'Pick?', options: [{ label: 'A' }, { label: 'B' }] }],
+          },
+        },
+      };
+
+      if (order === 'tool-then-ask') {
+        daemon.emit('message', JSON.stringify(toolCallEvent));
+        daemon.emit('message', JSON.stringify(askQuestionEvent));
+      } else {
+        daemon.emit('message', JSON.stringify(askQuestionEvent));
+        daemon.emit('message', JSON.stringify(toolCallEvent));
+      }
+      daemon.emit('message', JSON.stringify({
+        type: 'timeline.event',
+        event: {
+          eventId: `tr-${order}`,
+          sessionId: 'deck_merge_brain',
+          type: 'tool.result',
+          ts: 1_700_000_001_020,
+          payload: {
+            toolCallId: `tu-merge-${order}`,
+            output: 'User has answered your questions: "Pick?"="A"',
+          },
+        },
+      }));
+      await new Promise((r) => setTimeout(r, 25));
+
+      const resolvedBroadcasts = browser.parsedMessages().filter((m) => m.type === ASK_ANSWER_RESOLVED_MSG);
+      expect(resolvedBroadcasts).toHaveLength(1);
+      expect(resolvedBroadcasts[0]).toMatchObject({
+        sessionName: 'deck_merge_brain',
+        toolUseId: `tu-merge-${order}`,
+        eventId: `aq-${order}`,
+        answer: 'User has answered your questions: "Pick?"="A"',
+        disposition: 'answered',
+      });
+
+      // Restart hydration returns the persisted canonical dual-ID resolution.
+      WsBridge.getAll().clear();
+      const { bridge: restarted } = await setupBridge(`srv-merge-${order}`, db);
+      const deviceB = new MockWs();
+      restarted.handleBrowserConnection(deviceB as never, 'user-1', db as never, false);
+      await new Promise((r) => setTimeout(r, 25));
+      const snap = deviceB.parsedMessages().find((m) => m.type === ASK_ANSWER_RESOLVED_SNAPSHOT_MSG);
+      expect(snap?.items).toEqual([
+        expect.objectContaining({
+          sessionName: 'deck_merge_brain',
+          toolUseId: `tu-merge-${order}`,
+          eventId: `aq-${order}`,
+          answer: 'User has answered your questions: "Pick?"="A"',
+          disposition: 'answered',
+        }),
+      ]);
+    }
+
+    // Two genuinely distinct ask.question events sharing one toolUseId MUST remain separate and unguessed on a tool-only tool.result.
+    WsBridge.getAll().clear();
+    const db2 = new InMemoryResolutionDb();
+    const { bridge: bAmb, daemonWs: dAmb } = await setupBridge('srv-amb-two-asks', db2);
+    const browserAmb = new MockWs();
+    bAmb.handleBrowserConnection(browserAmb as never, 'user-1', db2 as never, false);
+    await new Promise((r) => setTimeout(r, 20));
+    browserAmb.sent = [];
+
+    dAmb.emit('message', JSON.stringify({
+      type: 'timeline.event',
+      event: {
+        eventId: 'aq-amb-1',
+        sessionId: 'deck_amb_brain',
+        type: 'ask.question',
+        ts: 1_700_000_002_000,
+        payload: { toolUseId: 'tu-amb', questions: [{ question: 'First?', options: [{ label: 'One' }] }] },
+      },
+    }));
+    dAmb.emit('message', JSON.stringify({
+      type: 'timeline.event',
+      event: {
+        eventId: 'aq-amb-2',
+        sessionId: 'deck_amb_brain',
+        type: 'ask.question',
+        ts: 1_700_000_002_010,
+        payload: { toolUseId: 'tu-amb', questions: [{ question: 'Second?', options: [{ label: 'Two' }] }] },
+      },
+    }));
+    dAmb.emit('message', JSON.stringify({
+      type: 'timeline.event',
+      event: {
+        eventId: 'tr-amb',
+        sessionId: 'deck_amb_brain',
+        type: 'tool.result',
+        ts: 1_700_000_002_020,
+        payload: { toolCallId: 'tu-amb', output: 'User has answered your questions: "First?"="One"' },
+      },
+    }));
+    await new Promise((r) => setTimeout(r, 25));
+    expect(browserAmb.parsedMessages().filter((m) => m.type === ASK_ANSWER_RESOLVED_MSG)).toEqual([]);
+    expect(db2.rows.size).toBe(0);
+  });
+
   const pgBinDir = [
     '/usr/lib/postgresql/16/bin',
     '/usr/lib/postgresql/17/bin',

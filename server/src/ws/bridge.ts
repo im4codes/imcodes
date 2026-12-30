@@ -4546,6 +4546,7 @@ export class WsBridge {
     createdAt: number;
   }>();
   private readonly knownAskQuestionsBySession = new Map<string, Map<string, {
+    source: 'tool.call' | 'ask.question';
     askKind: 'native' | 'mcp' | 'mcp_fallback';
     toolUseId?: string;
     eventId?: string;
@@ -13369,6 +13370,7 @@ export class WsBridge {
   ): {
     trackKey: string;
     known: {
+      source: 'tool.call' | 'ask.question';
       askKind: 'native' | 'mcp' | 'mcp_fallback';
       toolUseId?: string;
       eventId?: string;
@@ -13387,9 +13389,10 @@ export class WsBridge {
         return { trackKey: directKey, known: direct };
       }
     }
-    let matched: {
+    const matches: Array<{
       trackKey: string;
       known: {
+        source: 'tool.call' | 'ask.question';
         askKind: 'native' | 'mcp' | 'mcp_fallback';
         toolUseId?: string;
         eventId?: string;
@@ -13398,13 +13401,17 @@ export class WsBridge {
         sawPostAskIdle?: boolean;
         updatedAt: number;
       };
-    } | undefined;
+    }> = [];
     for (const [trackKey, known] of sessionMap.entries()) {
       if (!matchesAskQuestionIdentity(candidate, known)) continue;
-      if (matched) return undefined;
-      matched = { trackKey, known };
+      matches.push({ trackKey, known });
     }
-    return matched;
+    if (matches.length === 1) return matches[0];
+    if (matches.length > 1) {
+      const unresolved = matches.filter((entry) => !this.isAskQuestionAlreadyResolved(sessionName, entry.known));
+      if (unresolved.length === 1) return unresolved[0];
+    }
+    return undefined;
   }
 
   private findResolvedAskQuestionMatch(
@@ -13519,10 +13526,40 @@ export class WsBridge {
       sessionMap = new Map();
       this.knownAskQuestionsBySession.set(sessionName, sessionMap);
     }
+    const source: 'tool.call' | 'ask.question' = type === 'ask.question' ? 'ask.question' : 'tool.call';
     const eventTs = typeof rawEvent.ts === 'number' && Number.isFinite(rawEvent.ts) ? rawEvent.ts : undefined;
     const nonBlocking = askKind === 'mcp_fallback'
       || isNonBlockingAskQuestion({ type, payload })
       || (type === 'ask.question' && isCodexAsyncQuestionId(toolUseId));
+    let mergedEventTs = eventTs;
+    if (toolUseId && !sessionMap.has(trackKey)) {
+      if (source === 'tool.call') {
+        const canonicalPartners = [...sessionMap.values()].filter(
+          (entry) => entry.source === 'ask.question'
+            && entry.toolUseId === toolUseId
+            && !this.isAskQuestionAlreadyResolved(sessionName, entry),
+        );
+        if (canonicalPartners.length === 1) {
+          const partner = canonicalPartners[0]!;
+          if (partner.eventTs === undefined && eventTs !== undefined) {
+            partner.eventTs = eventTs;
+          }
+          partner.updatedAt = Date.now();
+          return;
+        }
+      } else {
+        const placeholderPartners = [...sessionMap.entries()].filter(
+          ([, entry]) => entry.source === 'tool.call'
+            && entry.toolUseId === toolUseId
+            && !this.isAskQuestionAlreadyResolved(sessionName, entry),
+        );
+        if (placeholderPartners.length === 1) {
+          const [oldKey, oldEntry] = placeholderPartners[0]!;
+          sessionMap.delete(oldKey);
+          mergedEventTs = eventTs ?? oldEntry.eventTs;
+        }
+      }
+    }
     const encodedEventId = encodeAskQuestionEventIdFields(eventId);
     const resolvedMatch = this.findResolvedAskQuestionMatch(sessionName, {
       ...(toolUseId ? { toolUseId } : {}),
@@ -13532,10 +13569,11 @@ export class WsBridge {
         : {}),
     });
     sessionMap.set(trackKey, {
+      source,
       askKind,
       ...(toolUseId ? { toolUseId } : {}),
       ...(eventId ? { eventId } : {}),
-      ...(eventTs !== undefined ? { eventTs } : {}),
+      ...(mergedEventTs !== undefined ? { eventTs: mergedEventTs } : {}),
       ...(nonBlocking ? { nonBlocking: true } : {}),
       updatedAt: Date.now(),
     });

@@ -428,6 +428,49 @@ describe('timeline-history-meta & timeline-history-signals', () => {
     expect(signals.pendingAsyncAskEntries).toEqual([]);
   });
 
+  it('keeps sibling non-blocking question sharing toolUseId pending on incremental dual-ID reply', () => {
+    const q1 = makeEvent(0, {
+      eventId: 'evt-inc-q1',
+      type: 'ask.question',
+      payload: {
+        toolUseId: 'tu-inc-shared',
+        nonBlocking: true,
+        questions: [{ question: 'First?', options: [{ label: 'Yes' }, { label: 'No' }] }],
+      },
+    });
+    const replyQ1 = makeEvent(1, {
+      eventId: 'u-inc-q1',
+      type: 'user.message',
+      source: 'user',
+      payload: {
+        text: 'Yes',
+        askToolUseId: 'tu-inc-shared',
+        askQuestionEventId: 'evt-inc-q1',
+      },
+    });
+    const q2 = makeEvent(2, {
+      eventId: 'evt-inc-q2',
+      type: 'ask.question',
+      payload: {
+        toolUseId: 'tu-inc-shared',
+        nonBlocking: true,
+        questions: [{ question: 'Second?', options: [{ label: 'Alpha' }, { label: 'Beta' }] }],
+      },
+    });
+
+    let timeline = markTimelineHistoryReset([q1]);
+    let signals = evaluateTimelineHistorySignals(null, 'deck_signals', timeline);
+    expect(signals.pendingAsyncAskEntries.map((e) => e.event.eventId)).toEqual(['evt-inc-q1']);
+
+    timeline = markTimelineTailUpdate(timeline, [...timeline, replyQ1], timeline.length);
+    signals = evaluateTimelineHistorySignals(signals, 'deck_signals', timeline);
+    expect(signals.pendingAsyncAskEntries).toEqual([]);
+
+    timeline = markTimelineTailUpdate(timeline, [...timeline, q2], timeline.length);
+    signals = evaluateTimelineHistorySignals(signals, 'deck_signals', timeline);
+    expect(signals.pendingAsyncAskEntries.map((e) => e.event.eventId)).toEqual(['evt-inc-q2']);
+  });
+
   it('keeps 5,000-event streaming tail updates O(1) with zero prefix/lifecycle scans and stabilizes mergedSubmittedAskAnswers reference', () => {
     const seed = Array.from({ length: 5_000 }, (_, i) => (
       i === 10

@@ -1892,4 +1892,54 @@ describe('resolveAskQuestionAnswerMap', () => {
       ),
     ).toEqual([]);
   });
+
+  it('keeps explicit dual-ID (toolUseId, eventId) answers scoped to the exact eventId and never closes or fills a sibling sharing toolUseId', () => {
+    const t0 = 1_797_196_400_000;
+    const q1 = {
+      eventId: 'q1',
+      type: 'ask.question',
+      ts: t0,
+      payload: {
+        toolUseId: 't-shared',
+        nonBlocking: true,
+        questions: [{ question: 'First?', options: [{ label: 'Yes' }, { label: 'No' }] }],
+      },
+    };
+    const replyQ1 = {
+      eventId: 'u-q1',
+      type: 'user.message',
+      ts: t0 + 1000,
+      payload: {
+        text: 'Yes',
+        askToolUseId: 't-shared',
+        askQuestionEventId: 'q1',
+      },
+    };
+    const q2 = {
+      eventId: 'q2',
+      type: 'ask.question',
+      ts: t0 + 2000,
+      payload: {
+        toolUseId: 't-shared',
+        nonBlocking: true,
+        questions: [{ question: 'Second?', options: [{ label: 'Yes' }, { label: 'No' }] }],
+      },
+    };
+    const events = [q1, replyQ1, q2];
+    const pending = findPendingAsyncQuestions(events, { includeExpiredAndSuppressed: true });
+    expect(pending.map((q) => q.eventId)).toEqual(['q2']);
+
+    const answers = resolveAskQuestionAnswerMap(events);
+    expect(answers.get('q1')).toBe('Yes');
+    expect(answers.has('q2')).toBe(false);
+
+    const snapshot = collectHistoryAskQuestionSnapshot(events, { includeExpiredAndSuppressed: true });
+    expect(snapshot.answeredToolIds.has('t-shared')).toBe(false);
+    expect(snapshot.asyncQuestions.map((q) => q.eventId)).toEqual(['q2']);
+
+    // Blocking trailing sibling (t-shared, q2) also stays pending after dual-ID reply to (t-shared, q1).
+    const blockingQ1 = { ...q1, payload: { ...q1.payload, nonBlocking: false } };
+    const blockingQ2 = { ...q2, payload: { ...q2.payload, nonBlocking: false } };
+    expect(findTrailingAskQuestion([blockingQ1, replyQ1, blockingQ2])?.eventId).toBe('q2');
+  });
 });

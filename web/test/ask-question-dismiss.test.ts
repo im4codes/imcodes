@@ -5,9 +5,11 @@ import {
   ASK_QUESTION_DISMISS_STORAGE_KEY,
   MAX_PERSISTED_ASK_DISMISSALS,
   buildAskQuestionDismissScope,
+  buildResolvedRecordsFromPersistedClosures,
   clearPersistedAskDismissals,
   findAskQuestionResolvedRecord,
   getPendingQuestionClosureDisposition,
+  getPendingQuestionIdentityKey,
   getPendingQuestionKey,
   hasPendingQuestionIdentity,
   hashAskQuestionEventIdSync,
@@ -299,6 +301,55 @@ describe('getPendingQuestionKey & hasPendingQuestionIdentity', () => {
 
       // Genuine tool-only legacy receipt still matches dual-ID card
       expect(findAskQuestionResolvedRecord(records, 'deck_s', 'tu-legacy', 'evt-leg-1')?.answer).toBe('legacy');
+    });
+
+    it('round-trips alias-free canonical persisted keys across 200B, 201B, 512B, 513B, pipe delimiter, multibyte UTF-8, and long toolUseIds', () => {
+      const scope = buildAskQuestionDismissScope('user-rt', 'srv-rt')!;
+      const cases = [
+        { label: '200B eventId', toolUseId: 'tu-200', eventId: 'e'.repeat(200), siblingEventId: 'f'.repeat(200) },
+        { label: '201B eventId', toolUseId: 'tu-201', eventId: 'e'.repeat(201), siblingEventId: 'f'.repeat(201) },
+        { label: '512B eventId', toolUseId: 'tu-512', eventId: 'e'.repeat(512), siblingEventId: 'f'.repeat(512) },
+        { label: '513B eventId', toolUseId: 'tu-513', eventId: 'e'.repeat(513), siblingEventId: 'f'.repeat(513) },
+        { label: 'pipe delimiter eventId', toolUseId: 'tu-pipe', eventId: 'q|1', siblingEventId: 'q|2' },
+        { label: 'multibyte UTF-8 >200B eventId', toolUseId: 'tu-utf8', eventId: '测'.repeat(80), siblingEventId: '试'.repeat(80) },
+        { label: '201B toolUseId + eventId', toolUseId: 't'.repeat(201), eventId: 'evt-lt1', siblingToolUseId: 'u'.repeat(201) },
+        { label: '513B toolUseId + eventId', toolUseId: 't'.repeat(513), eventId: 'evt-lt2', siblingToolUseId: 'u'.repeat(513) },
+        { label: '513B toolUseId only (toolHash)', toolUseId: 'w'.repeat(513), eventId: undefined, siblingToolUseId: 'x'.repeat(513) },
+      ];
+
+      localStorage.removeItem(ASK_QUESTION_DISMISS_STORAGE_KEY);
+      for (const tc of cases) {
+        const key = getPendingQuestionIdentityKey('deck_rt', tc.toolUseId, tc.eventId);
+        expect(persistAskQuestionDismissal(scope, key, 'answered')).toBe(true);
+      }
+
+      const reloaded = buildResolvedRecordsFromPersistedClosures(loadPersistedAskDismissals(scope));
+      for (const tc of cases) {
+        expect(
+          getPendingQuestionClosureDisposition(undefined, 'deck_rt', tc.toolUseId, tc.eventId, reloaded),
+          tc.label,
+        ).toBe('answered');
+        if (tc.siblingEventId) {
+          expect(
+            getPendingQuestionClosureDisposition(undefined, 'deck_rt', tc.toolUseId, tc.siblingEventId, reloaded),
+            `${tc.label} sibling event`,
+          ).toBeUndefined();
+        }
+        if (tc.siblingToolUseId) {
+          expect(
+            getPendingQuestionClosureDisposition(undefined, 'deck_rt', tc.siblingToolUseId, tc.eventId, reloaded),
+            `${tc.label} sibling tool`,
+          ).toBeUndefined();
+        }
+      }
+      // Wire short-event vs foreign hash-only isolation remains strict.
+      const shortHash = hashAskQuestionEventIdSync('q-short');
+      const wireHashOnly = upsertAskQuestionResolvedRecord(undefined, {
+        sessionName: 'deck_rt',
+        questionEventIdHash: shortHash,
+        disposition: 'answered',
+      }).map;
+      expect(findAskQuestionResolvedRecord(wireHashOnly, 'deck_rt', 'tu-x', 'q-short')).toBeUndefined();
     });
   });
 });
