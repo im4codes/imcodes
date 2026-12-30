@@ -45,7 +45,70 @@ export interface ToggleDeliverableBookmarkOptions {
   t: (key: string, opts?: Record<string, unknown>) => string;
 }
 
+interface SessionToggleQueueEntry {
+  tail: Promise<void>;
+  pendingCount: number;
+  overrides: Map<string, DeliverableRecord | null>;
+}
+
 const inflightBookmarkToggles = new Set<string>();
+const sessionToggleQueues = new Map<string, SessionToggleQueueEntry>();
+
+function applyRecordOverrides(
+  base: readonly DeliverableRecord[],
+  overrides: ReadonlyMap<string, DeliverableRecord | null>,
+): DeliverableRecord[] {
+  if (overrides.size === 0) return [...base];
+  const seen = new Set<string>();
+  const out: DeliverableRecord[] = [];
+  for (const rec of base) {
+    seen.add(rec.id);
+    if (overrides.has(rec.id)) {
+      const next = overrides.get(rec.id);
+      if (next) out.push(next);
+    } else {
+      out.push(rec);
+    }
+  }
+  for (const [id, rec] of overrides) {
+    if (!seen.has(id) && rec) out.push(rec);
+  }
+  return out;
+}
+
+function enqueueSessionToggle(
+  sessionQueueKey: string,
+  task: (overrides: Map<string, DeliverableRecord | null>) => Promise<void>,
+): Promise<void> {
+  let entry = sessionToggleQueues.get(sessionQueueKey);
+  const isIdle = !entry;
+  if (!entry) {
+    entry = { tail: Promise.resolve(), pendingCount: 0, overrides: new Map() };
+    sessionToggleQueues.set(sessionQueueKey, entry);
+  }
+  entry.pendingCount += 1;
+  const currentEntry = entry;
+  let run: Promise<void>;
+  if (isIdle) {
+    try {
+      run = Promise.resolve(task(currentEntry.overrides));
+    } catch (err) {
+      run = Promise.reject(err);
+    }
+  } else {
+    run = currentEntry.tail
+      .catch(() => undefined)
+      .then(() => task(currentEntry.overrides));
+  }
+  const wrapped = run.finally(() => {
+    currentEntry.pendingCount -= 1;
+    if (currentEntry.pendingCount <= 0 && sessionToggleQueues.get(sessionQueueKey) === currentEntry) {
+      sessionToggleQueues.delete(sessionQueueKey);
+    }
+  });
+  currentEntry.tail = wrapped;
+  return wrapped;
+}
 
 export function matchesDeliverableBookmarkItem(
   item: Pick<DeliverableItem, 'kind' | 'serverId' | 'targetPath' | 'cloudDocId'>,
@@ -161,92 +224,97 @@ export async function toggleDeliverableBookmarkFromMessage({
 
   if (inflightBookmarkToggles.has(flightKey)) return;
   inflightBookmarkToggles.add(flightKey);
+  const sessionQueueKey = `${serverId}\0${sessionId}`;
   try {
-    // Check existing bookmarks BEFORE calling daemon stat so offline machines or
-    // deleted source files can always be unbookmarked cleanly.
-    const removalActions = planDeliverableBookmarkRemoval(deliverables.sessionDeliverables, lookup);
-    if (removalActions.length > 0) {
-      let succeededCount = 0;
-      let allOk = true;
-      for (const action of removalActions) {
-        let ok = false;
-        if (action.kind === 'delete') {
-          ok = await deliverables.remove(action.id);
-        } else {
-          const updated = await deliverables.update(action.id, { items: action.items });
-          ok = Boolean(updated);
+    await enqueueSessionToggle(sessionQueueKey, async (overrides) => {
+      // Check existing bookmarks BEFORE calling daemon stat so offline machines or
+      // deleted source files can always be unbookmarked cleanly. Overlay latest records
+      // returned by earlier queued toggles in the same session so concurrent removals
+      // from a shared bundle never resurrect an item from a stale render snapshot.
+      const effectiveDeliverables = applyRecordOverrides(deliverables.sessionDeliverables, overrides);
+      const removalActions = planDeliverableBookmarkRemoval(effectiveDeliverables, lookup);
+      if (removalActions.length > 0) {
+        let allOk = true;
+        for (const action of removalActions) {
+          let ok = false;
+          if (action.kind === 'delete') {
+            ok = await deliverables.remove(action.id);
+            if (ok) overrides.set(action.id, null);
+          } else {
+            const updated = await deliverables.update(action.id, { items: action.items });
+            ok = Boolean(updated);
+            if (updated) overrides.set(updated.id, updated);
+          }
+          if (!ok) {
+            allOk = false;
+          }
         }
-        if (ok) {
-          succeededCount += 1;
+        if (allOk) {
+          showNotice(t('deliverables.removedToast', { title: target.name }), 'info');
         } else {
-          allOk = false;
-        }
-      }
-      if (allOk) {
-        showNotice(t('deliverables.removedToast', { title: target.name }), 'info');
-      } else {
-        showNotice(t('deliverables.requestFailed'), 'error');
-        if (succeededCount > 0) {
+          showNotice(t('deliverables.requestFailed'), 'error');
           void deliverables.refresh();
         }
-      }
-      return;
-    }
-
-    let resolvedKind: DeliverableItem['kind'] = lookup.kind === 'cloud_doc'
-      ? DELIVERABLE_ITEM_KINDS.CLOUD_DOC
-      : DELIVERABLE_ITEM_KINDS.LOCAL_FILE;
-    let resolvedPath: string | undefined = lookup.kind === 'local' ? lookup.resolvedPath : undefined;
-    let resolvedSizeBytes: number | undefined;
-
-    if (lookup.kind === 'local') {
-      if (!ws) {
-        showNotice(t('deliverables.serverOffline', { server: serverId }), 'error');
         return;
       }
-      try {
-        const meta = await inspectLocalPathMetadata(ws, lookup.resolvedPath, fileScopeSessionName ?? undefined);
-        if (!meta.exists) {
-          showNotice(t('deliverables.fileMissing'), 'error');
+
+      let resolvedKind: DeliverableItem['kind'] = lookup.kind === 'cloud_doc'
+        ? DELIVERABLE_ITEM_KINDS.CLOUD_DOC
+        : DELIVERABLE_ITEM_KINDS.LOCAL_FILE;
+      let resolvedPath: string | undefined = lookup.kind === 'local' ? lookup.resolvedPath : undefined;
+      let resolvedSizeBytes: number | undefined;
+
+      if (lookup.kind === 'local') {
+        if (!ws) {
+          showNotice(t('deliverables.serverOffline', { server: serverId }), 'error');
           return;
         }
-        resolvedKind = meta.isDir ? DELIVERABLE_ITEM_KINDS.LOCAL_DIR : DELIVERABLE_ITEM_KINDS.LOCAL_FILE;
-        resolvedPath = meta.resolvedPath || lookup.resolvedPath;
-        resolvedSizeBytes = meta.sizeBytes;
-      } catch {
-        showNotice(t('deliverables.saveStatFailed'), 'error');
-        return;
+        try {
+          const meta = await inspectLocalPathMetadata(ws, lookup.resolvedPath, fileScopeSessionName ?? undefined);
+          if (!meta.exists) {
+            showNotice(t('deliverables.fileMissing'), 'error');
+            return;
+          }
+          resolvedKind = meta.isDir ? DELIVERABLE_ITEM_KINDS.LOCAL_DIR : DELIVERABLE_ITEM_KINDS.LOCAL_FILE;
+          resolvedPath = meta.resolvedPath || lookup.resolvedPath;
+          resolvedSizeBytes = meta.sizeBytes;
+        } catch {
+          showNotice(t('deliverables.saveStatFailed'), 'error');
+          return;
+        }
       }
-    }
 
-    const itemInput: DeliverableItemInput = {
-      kind: resolvedKind,
-      name: target.name,
-      serverId,
-      ...(lookup.kind === 'local' && resolvedPath ? { targetPath: resolvedPath } : {}),
-      ...(lookup.kind === 'local' && typeof resolvedSizeBytes === 'number' ? { sizeBytes: resolvedSizeBytes } : {}),
-      ...(lookup.kind === 'cloud_doc' ? { cloudDocId: lookup.cloudDocId } : {}),
-      mediaCategory: classifyDeliverableMediaCategory(resolvedKind, resolvedPath ?? target.name),
-    };
-    const dedupKey = computeDeliverableSingleDedupKey(itemInput, serverId);
-    const saved = await deliverables.record({
-      title: target.name,
-      ...(dedupKey ? { dedupKey } : {}),
-      source: DELIVERABLE_SOURCES.MANUAL,
-      serverId,
-      sessionName: sessionId,
-      ...(workdir ? { projectDir: workdir } : {}),
-      ...(sourceEventId ? { sourceEventId } : {}),
-      ...(typeof sourceEventTs === 'number' && Number.isFinite(sourceEventTs) && sourceEventTs > 0
-        ? { sourceEventTs: Math.floor(sourceEventTs) }
-        : {}),
-      items: [itemInput],
+      const itemInput: DeliverableItemInput = {
+        kind: resolvedKind,
+        name: target.name,
+        serverId,
+        ...(lookup.kind === 'local' && resolvedPath ? { targetPath: resolvedPath } : {}),
+        ...(lookup.kind === 'local' && typeof resolvedSizeBytes === 'number' ? { sizeBytes: resolvedSizeBytes } : {}),
+        ...(lookup.kind === 'cloud_doc' ? { cloudDocId: lookup.cloudDocId } : {}),
+        mediaCategory: classifyDeliverableMediaCategory(resolvedKind, resolvedPath ?? target.name),
+      };
+      const dedupKey = computeDeliverableSingleDedupKey(itemInput, serverId);
+      const saved = await deliverables.record({
+        title: target.name,
+        ...(dedupKey ? { dedupKey } : {}),
+        source: DELIVERABLE_SOURCES.MANUAL,
+        serverId,
+        sessionName: sessionId,
+        ...(workdir ? { projectDir: workdir } : {}),
+        ...(sourceEventId ? { sourceEventId } : {}),
+        ...(typeof sourceEventTs === 'number' && Number.isFinite(sourceEventTs) && sourceEventTs > 0
+          ? { sourceEventTs: Math.floor(sourceEventTs) }
+          : {}),
+        items: [itemInput],
+      });
+      if (saved) {
+        overrides.set(saved.id, saved);
+        showNotice(t('deliverables.savedToast', { title: saved.title }), 'info');
+      } else {
+        showNotice(t('deliverables.requestFailed'), 'error');
+        void deliverables.refresh();
+      }
     });
-    if (saved) {
-      showNotice(t('deliverables.savedToast', { title: saved.title }), 'info');
-    } else {
-      showNotice(t('deliverables.requestFailed'), 'error');
-    }
   } finally {
     inflightBookmarkToggles.delete(flightKey);
   }

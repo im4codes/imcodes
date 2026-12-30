@@ -441,8 +441,11 @@ describe('deliverable bookmark toggle', () => {
     });
 
     // Second concurrent call ignored while first is in-flight
-    expect(store.removeMock).toHaveBeenCalledTimes(1);
-    resolveFirst(true);
+    try {
+      expect(store.removeMock).toHaveBeenCalledTimes(1);
+    } finally {
+      resolveFirst(true);
+    }
     await Promise.all([p1, p2]);
 
     await waitFor(() => {
@@ -450,6 +453,232 @@ describe('deliverable bookmark toggle', () => {
     });
     expect(showNotice).toHaveBeenCalledWith('deliverables.requestFailed', 'error');
     expect(store.refreshMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('serializes concurrent removals of different items from the same bundle using latest returned items (no lost update)', async () => {
+    const itemA = makeItem({ id: 'di_a', deliverableId: 'dlv_shared', name: 'A.pdf', targetPath: '/work/A.pdf' });
+    const itemB = makeItem({ id: 'di_b', deliverableId: 'dlv_shared', name: 'B.pdf', targetPath: '/work/B.pdf' });
+    const itemC = makeItem({ id: 'di_c', deliverableId: 'dlv_shared', name: 'C.pdf', targetPath: '/work/C.pdf', serverId: null, serverName: 'Old Box' });
+    const initialBundle = makeRecord({ id: 'dlv_shared', items: [itemA, itemB, itemC] });
+
+    // Server-side simulated full-replace store with 10ms network latency
+    let serverBundle: DeliverableRecord | null = initialBundle;
+    const updateMock = vi.fn(async (_id: string, patch: { items?: Array<Partial<DeliverableItem>> }) => {
+      await new Promise((res) => setTimeout(res, 10));
+      serverBundle = {
+        ...initialBundle,
+        items: (patch.items ?? []).map((it, idx) => makeItem({ ...it, id: `di_srv_${idx}`, deliverableId: 'dlv_shared' })),
+      };
+      return serverBundle;
+    });
+    const removeMock = vi.fn(async () => {
+      await new Promise((res) => setTimeout(res, 10));
+      serverBundle = null;
+      return true;
+    });
+    const refreshMock = vi.fn(async () => {});
+    // Intentionally pass the SAME stale closure snapshot [A, B, C] to both concurrent calls!
+    const staleStore: DeliverableBookmarkStore = {
+      sessionDeliverables: [initialBundle],
+      record: vi.fn(async () => null),
+      update: updateMock,
+      remove: removeMock,
+      refresh: refreshMock,
+    };
+    const showNotice = vi.fn();
+
+    await Promise.all([
+      toggleDeliverableBookmarkFromMessage({
+        target: { kind: 'local_auto', name: 'A.pdf', targetPath: '/work/A.pdf' },
+        deliverablesEnabled: true,
+        serverId: 'srv-1',
+        sessionId: 'deck_app_brain',
+        ws: null,
+        deliverables: staleStore,
+        resolvePath: (p) => p,
+        showNotice,
+        t: mockT,
+      }),
+      toggleDeliverableBookmarkFromMessage({
+        target: { kind: 'local_auto', name: 'B.pdf', targetPath: '/work/B.pdf' },
+        deliverablesEnabled: true,
+        serverId: 'srv-1',
+        sessionId: 'deck_app_brain',
+        ws: null,
+        deliverables: staleStore,
+        resolvePath: (p) => p,
+        showNotice,
+        t: mockT,
+      }),
+    ]);
+
+    expect(updateMock).toHaveBeenCalledTimes(2);
+    expect(removeMock).not.toHaveBeenCalled();
+    expect(serverBundle!.items.map((it) => it.targetPath)).toEqual(['/work/C.pdf']);
+    expect(serverBundle!.items[0]!.serverId).toBeNull();
+    expect(showNotice).toHaveBeenCalledWith('deliverables.removedToast:A.pdf', 'info');
+    expect(showNotice).toHaveBeenCalledWith('deliverables.removedToast:B.pdf', 'info');
+  });
+
+  it('deletes a 2-item bundle cleanly when both items are unbookmarked concurrently', async () => {
+    const itemA = makeItem({ id: 'di_a', deliverableId: 'dlv_pair', name: 'A.pdf', targetPath: '/work/A.pdf' });
+    const itemB = makeItem({ id: 'di_b', deliverableId: 'dlv_pair', name: 'B.pdf', targetPath: '/work/B.pdf' });
+    const initialBundle = makeRecord({ id: 'dlv_pair', items: [itemA, itemB] });
+
+    let serverBundle: DeliverableRecord | null = initialBundle;
+    const updateMock = vi.fn(async (_id: string, patch: { items?: Array<Partial<DeliverableItem>> }) => {
+      await new Promise((res) => setTimeout(res, 10));
+      serverBundle = {
+        ...initialBundle,
+        items: (patch.items ?? []).map((it, idx) => makeItem({ ...it, id: `di_pair_${idx}`, deliverableId: 'dlv_pair' })),
+      };
+      return serverBundle;
+    });
+    const removeMock = vi.fn(async () => {
+      await new Promise((res) => setTimeout(res, 10));
+      serverBundle = null;
+      return true;
+    });
+    const staleStore: DeliverableBookmarkStore = {
+      sessionDeliverables: [initialBundle],
+      record: vi.fn(async () => null),
+      update: updateMock,
+      remove: removeMock,
+      refresh: vi.fn(async () => {}),
+    };
+    const showNotice = vi.fn();
+
+    await Promise.all([
+      toggleDeliverableBookmarkFromMessage({
+        target: { kind: 'local_auto', name: 'A.pdf', targetPath: '/work/A.pdf' },
+        deliverablesEnabled: true,
+        serverId: 'srv-1',
+        sessionId: 'deck_app_brain',
+        ws: null,
+        deliverables: staleStore,
+        resolvePath: (p) => p,
+        showNotice,
+        t: mockT,
+      }),
+      toggleDeliverableBookmarkFromMessage({
+        target: { kind: 'local_auto', name: 'B.pdf', targetPath: '/work/B.pdf' },
+        deliverablesEnabled: true,
+        serverId: 'srv-1',
+        sessionId: 'deck_app_brain',
+        ws: null,
+        deliverables: staleStore,
+        resolvePath: (p) => p,
+        showNotice,
+        t: mockT,
+      }),
+    ]);
+
+    expect(updateMock).toHaveBeenCalledTimes(1);
+    expect(removeMock).toHaveBeenCalledTimes(1);
+    expect(removeMock).toHaveBeenCalledWith('dlv_pair');
+    expect(serverBundle).toBeNull();
+  });
+
+  it('always refreshes on single remove=false, single update=null, or failed record=null and recovers queue after thrown error', async () => {
+    // 1. Single remove returns false -> error toast + refresh once
+    const storeRemoveFail = makeStore([
+      makeRecord({ id: 'dlv_rm_fail', items: [makeItem({ id: 'di_1', deliverableId: 'dlv_rm_fail', targetPath: '/work/rm.pdf' })] }),
+    ]);
+    storeRemoveFail.removeMock.mockResolvedValueOnce(false);
+    const notice1 = vi.fn();
+    await toggleDeliverableBookmarkFromMessage({
+      target: { kind: 'local_auto', name: 'rm.pdf', targetPath: '/work/rm.pdf' },
+      deliverablesEnabled: true,
+      serverId: 'srv-1',
+      sessionId: 'deck_app_brain',
+      ws: null,
+      deliverables: storeRemoveFail,
+      resolvePath: (p) => p,
+      showNotice: notice1,
+      t: mockT,
+    });
+    expect(notice1).toHaveBeenCalledWith('deliverables.requestFailed', 'error');
+    expect(storeRemoveFail.refreshMock).toHaveBeenCalledTimes(1);
+
+    // 2. Single bundle update returns null -> error toast + refresh once
+    const storeUpdateFail = makeStore([
+      makeRecord({
+        id: 'dlv_up_fail',
+        items: [
+          makeItem({ id: 'di_1', deliverableId: 'dlv_up_fail', targetPath: '/work/a.pdf' }),
+          makeItem({ id: 'di_2', deliverableId: 'dlv_up_fail', targetPath: '/work/b.pdf' }),
+        ],
+      }),
+    ]);
+    storeUpdateFail.updateMock.mockResolvedValueOnce(null);
+    const notice2 = vi.fn();
+    await toggleDeliverableBookmarkFromMessage({
+      target: { kind: 'local_auto', name: 'a.pdf', targetPath: '/work/a.pdf' },
+      deliverablesEnabled: true,
+      serverId: 'srv-1',
+      sessionId: 'deck_app_brain',
+      ws: null,
+      deliverables: storeUpdateFail,
+      resolvePath: (p) => p,
+      showNotice: notice2,
+      t: mockT,
+    });
+    expect(notice2).toHaveBeenCalledWith('deliverables.requestFailed', 'error');
+    expect(storeUpdateFail.refreshMock).toHaveBeenCalledTimes(1);
+
+    // 3. Record returns null -> error toast + refresh once
+    const storeRecordFail = makeStore([]);
+    storeRecordFail.recordMock.mockResolvedValueOnce(null);
+    const notice3 = vi.fn();
+    await toggleDeliverableBookmarkFromMessage({
+      target: { kind: DELIVERABLE_ITEM_KINDS.CLOUD_DOC, name: 'Spec.docx', cloudDocId: 'cdoc_fail' },
+      deliverablesEnabled: true,
+      serverId: 'srv-1',
+      sessionId: 'deck_app_brain',
+      ws: null,
+      deliverables: storeRecordFail,
+      resolvePath: (p) => p,
+      showNotice: notice3,
+      t: mockT,
+    });
+    expect(notice3).toHaveBeenCalledWith('deliverables.requestFailed', 'error');
+    expect(storeRecordFail.refreshMock).toHaveBeenCalledTimes(1);
+
+    // 4. Thrown error in first queued op does not wedge subsequent op on same session
+    const storeThrow = makeStore([
+      makeRecord({ id: 'dlv_t1', items: [makeItem({ id: 'di_t1', deliverableId: 'dlv_t1', targetPath: '/work/t1.pdf' })] }),
+      makeRecord({ id: 'dlv_t2', items: [makeItem({ id: 'di_t2', deliverableId: 'dlv_t2', targetPath: '/work/t2.pdf' })] }),
+    ]);
+    storeThrow.removeMock.mockRejectedValueOnce(new Error('boom'));
+    const notice4 = vi.fn();
+    const [r1, r2] = await Promise.allSettled([
+      toggleDeliverableBookmarkFromMessage({
+        target: { kind: 'local_auto', name: 't1.pdf', targetPath: '/work/t1.pdf' },
+        deliverablesEnabled: true,
+        serverId: 'srv-1',
+        sessionId: 'deck_app_brain',
+        ws: null,
+        deliverables: storeThrow,
+        resolvePath: (p) => p,
+        showNotice: notice4,
+        t: mockT,
+      }),
+      toggleDeliverableBookmarkFromMessage({
+        target: { kind: 'local_auto', name: 't2.pdf', targetPath: '/work/t2.pdf' },
+        deliverablesEnabled: true,
+        serverId: 'srv-1',
+        sessionId: 'deck_app_brain',
+        ws: null,
+        deliverables: storeThrow,
+        resolvePath: (p) => p,
+        showNotice: notice4,
+        t: mockT,
+      }),
+    ]);
+    expect(r1.status).toBe('rejected');
+    expect(r2.status).toBe('fulfilled');
+    expect(storeThrow.removeMock).toHaveBeenCalledWith('dlv_t2');
+    expect(notice4).toHaveBeenCalledWith('deliverables.removedToast:t2.pdf', 'info');
   });
 
   it('shows removeLabel when saved=true and falls back to savedLabel when removeLabel is omitted', () => {
