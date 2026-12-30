@@ -138,7 +138,7 @@ export interface MaterializationCoordinatorOptions {
   /** Gate self-learning durable extraction/classification; defaults to the shared feature flag (default off). */
   selfLearningEnabled?: boolean | (() => boolean);
   /** Optional active-usage resolver for `'auto'` model adaptation on each materialization run. */
-  resolveUsageContext?: (target: ContextTargetRef) => SharedContextUsageContext | undefined;
+  resolveUsageContext?: (target: ContextTargetRef) => SharedContextUsageContext | undefined | Promise<SharedContextUsageContext | undefined>;
 }
 
 export interface MaterializationResult {
@@ -565,7 +565,12 @@ export class MaterializationCoordinator {
     // DISCARD that fallback text entirely. The coordinator never persists
     // non-SDK summaries, so the "⚠️ Structured summary unavailable" warning
     // can no longer leak into durable memory.
-    const usageContext = this._resolveUsageContext?.(target);
+    const usageContext = await this._resolveUsageContext?.(target);
+    if (!isMemoryDaemonEnabled() || isCancelled?.()) {
+      return isCancelled?.()
+        ? this.releaseClaimedJobNow(job.id, claimOwner, Date.now())
+        : this.pauseClaimedMaterializationJob(job.id, claimOwner);
+    }
     const effectiveModelConfig = resolveEffectiveSharedContextRuntimeConfig(
       this.modelConfig,
       usageContext,

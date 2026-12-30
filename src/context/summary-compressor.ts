@@ -35,10 +35,16 @@ import { ensurePinnedNotesSection, redactSummaryPreservingPinned } from '../util
 import { incrementCounter } from '../util/metrics.js';
 import { warnOncePerHour } from '../util/rate-limited-warn.js';
 import { getContextModelConfig } from './context-model-config.js';
+import { OPENCODE_SDK_AGENT_TYPE } from '../../shared/agent-types.js';
 import {
   DEFAULT_CONTEXT_MODEL_BY_BACKEND,
+  isStrictServerProxyOnlyContextConfig,
   type CompressionRuntimeTier,
 } from '../../shared/shared-context-runtime-config.js';
+import {
+  OPENCODE_EXCLUDED_FREE_MODELS,
+  selectOpenCodeFreeModel,
+} from '../agent/opencode-free-model.js';
 import { selectLightestCompressionModel } from '../../shared/supervision-execution-pool.js';
 import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
 import {
@@ -244,6 +250,8 @@ function classifyCompressionError(err: unknown): CompressionErrorClassification 
     || errCode === 'authentication_failed'
     || errCode === 'oauth_org_not_allowed'
     || errCode === 'account_on_hold'
+    || msg.includes('account is on hold')
+    || msg.includes('account on hold')
     || errCode === 'verification_required'
     || errCode === 'cloud_credential_error'
     || errCode === 'unauthorized'
@@ -371,6 +379,13 @@ function selectFallbackCompressionModel(
   if (!catalog || catalog.modelCatalogSource === 'static-fallback' || !catalog.models?.length) {
     return null;
   }
+  if (backend === OPENCODE_SDK_AGENT_TYPE) {
+    const freePick = selectOpenCodeFreeModel(catalog, { excludedModels: failedModels });
+    if (freePick) return freePick;
+  }
+  const excludedModels = backend === OPENCODE_SDK_AGENT_TYPE
+    ? new Set<string>([...failedModels, ...OPENCODE_EXCLUDED_FREE_MODELS])
+    : failedModels;
   const preferredModel = DEFAULT_CONTEXT_MODEL_BY_BACKEND[backend as SharedContextRuntimeBackend];
   return selectLightestCompressionModel(
     backend,
@@ -378,7 +393,7 @@ function selectFallbackCompressionModel(
     {
       preferredModel,
       defaultModel: catalog.defaultModel,
-      excludedModels: failedModels,
+      excludedModels,
       modelCatalogSource: catalog.modelCatalogSource,
     },
   ) ?? null;
@@ -413,14 +428,19 @@ function buildCompressionExecutionTiers(
     });
   }
 
-  for (const fallback of autoFallbackTiers ?? []) {
-    if (!fallback?.backend || !fallback?.model) continue;
-    pushDistinct({
-      backend: fallback.backend,
-      model: fallback.model,
-      preset: fallback.preset,
-      usedBackup: true,
-    });
+  if (!isStrictServerProxyOnlyContextConfig(modelConfig)) {
+    const seenBackends = new Set<string>(tiers.map((tier) => tier.backend));
+    for (const fallback of autoFallbackTiers ?? []) {
+      if (!fallback?.backend || !fallback?.model) continue;
+      if (seenBackends.has(fallback.backend)) continue;
+      seenBackends.add(fallback.backend);
+      tiers.push({
+        backend: fallback.backend,
+        model: fallback.model,
+        preset: fallback.preset,
+        usedBackup: true,
+      });
+    }
   }
 
   return tiers;
@@ -682,6 +702,7 @@ export const __testing__ = {
   canCall,
   recordSuccess,
   recordFailure,
+  buildCompressionExecutionTiers,
   classifyCompressionError,
   isModelUnavailableForFallback,
   selectFallbackCompressionModel,

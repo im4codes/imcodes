@@ -539,6 +539,7 @@ import {
   normalizeSharedContextRuntimeBackend,
   SHARED_CONTEXT_RUNTIME_CONFIG_MSG,
 } from '../../shared/shared-context-runtime-config.js';
+import { resolveDaemonCompressionUsageContext } from '../context/compression-fallback.js';
 import { getContextModelConfig } from '../context/context-model-config.js';
 import {
   searchLocalMemoryAuthorizedForManagement,
@@ -663,7 +664,7 @@ import {
   MCP_FEATURE_FLAGS_BY_NAME,
   isMcpFeatureEnabled,
 } from '../../shared/memory-mcp-feature-flags.js';
-import { ensureProviderConnected, getProvider, listConnectedProviderIds } from '../agent/provider-registry.js';
+import { ensureProviderConnected, getProvider } from '../agent/provider-registry.js';
 import { handleRepoCommand } from './repo-handler.js';
 import {
   handleFileUpload,
@@ -20247,17 +20248,18 @@ async function runCloudDocSummaryJob(job: CloudDocSummaryJob): Promise<boolean> 
   const summarizeFn = job.deps?.summarize ?? summarizeTextWithCompressionModel;
   const usesRealCompressor = summarizeFn === summarizeTextWithCompressionModel;
   const autoFallbackTiers = usesRealCompressor
-    ? buildAutoFallbackCompressionTiers({
-        activeSessionAgentTypes: listSessions()
-          .filter((record) => (
-            record.state !== 'stopped'
-            && !isKnownTestSessionLike(record)
-            && !record.executionCloneMetadata
-          ))
-          .sort((a, b) => (b.updatedAt ?? b.createdAt ?? 0) - (a.updatedAt ?? a.createdAt ?? 0))
-          .map((record) => record.agentType),
-        availableBackends: listConnectedProviderIds(),
-      })
+    ? buildAutoFallbackCompressionTiers(
+        await resolveDaemonCompressionUsageContext({
+          activeSessionAgentTypes: listSessions()
+            .filter((record) => (
+              record.state !== 'stopped'
+              && !isKnownTestSessionLike(record)
+              && !record.executionCloneMetadata
+            ))
+            .sort((a, b) => (b.updatedAt ?? b.createdAt ?? 0) - (a.updatedAt ?? a.createdAt ?? 0))
+            .map((record) => record.agentType),
+        }),
+      )
     : [];
 
   // Explicit legacy v1 compatibility branch (baseline pods without /start, /heartbeat, /fail, or v2 protocol marker).

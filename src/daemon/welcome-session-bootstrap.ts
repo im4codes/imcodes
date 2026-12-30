@@ -38,78 +38,17 @@ export {
   type WelcomePrimarySdkId,
 };
 
+import {
+  selectOpenCodeFreeModel,
+} from '../agent/opencode-free-model.js';
+export { selectOpenCodeFreeModel };
+
 export const WELCOME_PROJECT_NAME = 'welcome' as const;
 export const WELCOME_SESSION_LABEL = 'Welcome' as const;
 
 export const DEFAULT_PROBE_TIMEOUT_MS = 12_000;
 export const DEFAULT_FALLBACK_PROBE_TIMEOUT_MS = 30_000;
 export const DEFAULT_CLI_INSTALL_WAIT_MS = 45_000;
-const OPENCODE_PROVIDER_PREFIX = 'opencode/';
-const OPENCODE_BIG_PICKLE_ID = 'opencode/big-pickle';
-const OPENCODE_EXCLUDED_FREE_MODELS = new Set<string>([
-  'opencode/beam-free',
-  'opencode/inkling-2-small-free',
-  'opencode/longcat-2.5-free',
-]);
-const OPENCODE_DEPRIORITIZED_FREE_MODELS = new Set<string>([
-  'opencode/glm-5.3-flash-free',
-]);
-
-function isOpenCodeFreeSuffix(id: string): boolean {
-  return /free/i.test(id.slice(OPENCODE_PROVIDER_PREFIX.length));
-}
-
-function isReliableOpenCodeFreeCandidate(id: string): boolean {
-  if (!id.startsWith(OPENCODE_PROVIDER_PREFIX)) return false;
-  if (OPENCODE_EXCLUDED_FREE_MODELS.has(id)) return false;
-  return id === OPENCODE_BIG_PICKLE_ID || isOpenCodeFreeSuffix(id);
-}
-
-/**
- * Pick a live keyless OpenCode free model while strictly rejecting non-free and known geo-blocked/deprecated IDs:
- * 1. Confirmed OpenCode `defaultModel` (free or `opencode/big-pickle`, non-excluded & non-deprioritized)
- * 2. `opencode/big-pickle`
- * 3. Reliable verified free models (`*deepseek*free*`, `*nemotron*lightning*free*`, `*mimo*free*`)
- * 4. Other verified non-excluded `opencode/*free*` (deprioritizing slow/flaky IDs)
- * Returns `null` when no verified free OpenCode model is available.
- */
-export function selectOpenCodeFreeModel(modelList: ProviderModelList): string | null {
-  if (modelList.isAuthenticated !== true || !Array.isArray(modelList.models) || modelList.models.length === 0) {
-    return null;
-  }
-  const verifiedFreeCandidates = modelList.models.filter(
-    (m) => typeof m.id === 'string' && isReliableOpenCodeFreeCandidate(m.id),
-  );
-  if (verifiedFreeCandidates.length === 0) return null;
-
-  if (
-    typeof modelList.defaultModel === 'string'
-    && verifiedFreeCandidates.some((m) => m.id === modelList.defaultModel)
-    && !OPENCODE_DEPRIORITIZED_FREE_MODELS.has(modelList.defaultModel)
-  ) {
-    return modelList.defaultModel;
-  }
-
-  const bigPickle = verifiedFreeCandidates.find((m) => m.id === OPENCODE_BIG_PICKLE_ID);
-  if (bigPickle) return bigPickle.id;
-
-  const preferredPatterns: RegExp[] = [
-    /^opencode\/.*deepseek.*free/i,
-    /^opencode\/.*nemotron.*lightning.*free/i,
-    /^opencode\/.*mimo.*free/i,
-  ];
-  for (const pattern of preferredPatterns) {
-    const match = verifiedFreeCandidates.find((m) => pattern.test(m.id));
-    if (match) return match.id;
-  }
-
-  const otherFree = verifiedFreeCandidates.find(
-    (m) => !OPENCODE_DEPRIORITIZED_FREE_MODELS.has(m.id),
-  );
-  if (otherFree) return otherFree.id;
-
-  return verifiedFreeCandidates[0]?.id ?? null;
-}
 
 export interface WelcomeWorkerSyncOutcomeLike {
   status: WorkerSessionSyncStatus;
