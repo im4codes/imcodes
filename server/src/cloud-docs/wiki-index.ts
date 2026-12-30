@@ -25,6 +25,7 @@ import {
   commitCloudDocContent,
   getCloudDocByIdForUpdate,
   insertCloudDoc,
+  isDefinitelyUncommittedDbError,
   listCloudDocFolders,
   listCloudDocs,
   listSharedCloudItemsForUser,
@@ -445,32 +446,43 @@ export async function generateFolderWikiIndex(
         expectedVersion + 1,
       );
       const writeResult = await storage.write(newStorageKey, bytes);
-      const commitOutcome = await lockCloudDocCommit(target.id, async () => (
-        runWithCloudDocTx(db, async (tx) => {
-          const latest = await getCloudDocByIdForUpdate(tx, target.id);
-          if (!latest) return { status: 'missing' as const };
-          if (
-            (Number(latest.doc_version) || 1) !== expectedVersion
-            || Number(latest.save_seq ?? 0) !== expectedSaveSeq
-            || latest.storage_key !== expectedStorageKey
-          ) {
-            return { status: 'conflict' as const };
-          }
-          return commitCloudDocContent(tx, {
-            docId: latest.id,
-            userId: latest.user_id,
-            expectedVersion,
-            bumpVersion: true,
-            newStorageKey,
-            sizeBytes: writeResult.sizeBytes,
-            contentSha256: writeResult.sha256,
-            name: wikiName,
-            ext: '.md',
-            mimeType: MARKDOWN_MIME_TYPE,
-            autoAiSummary: wikiSummary,
-          });
-        })
-      ));
+      let commitOutcome:
+        | { status: 'missing' }
+        | { status: 'conflict' }
+        | { status: 'committed'; doc: CloudDocRow };
+      try {
+        commitOutcome = await lockCloudDocCommit(target.id, async () => (
+          runWithCloudDocTx(db, async (tx) => {
+            const latest = await getCloudDocByIdForUpdate(tx, target.id);
+            if (!latest) return { status: 'missing' as const };
+            if (
+              (Number(latest.doc_version) || 1) !== expectedVersion
+              || Number(latest.save_seq ?? 0) !== expectedSaveSeq
+              || latest.storage_key !== expectedStorageKey
+            ) {
+              return { status: 'conflict' as const };
+            }
+            return commitCloudDocContent(tx, {
+              docId: latest.id,
+              userId: latest.user_id,
+              expectedVersion,
+              bumpVersion: true,
+              newStorageKey,
+              sizeBytes: writeResult.sizeBytes,
+              contentSha256: writeResult.sha256,
+              name: wikiName,
+              ext: '.md',
+              mimeType: MARKDOWN_MIME_TYPE,
+              autoAiSummary: wikiSummary,
+            });
+          })
+        ));
+      } catch (err) {
+        if (isDefinitelyUncommittedDbError(err)) {
+          await storage.delete(newStorageKey).catch(() => {});
+        }
+        return { ok: false, status: 500, error: CLOUD_DOC_SEARCH_ERROR_CODES.WIKI_INDEX_COMMIT_FAILED };
+      }
 
       if (commitOutcome.status === 'conflict') {
         await storage.delete(newStorageKey).catch(() => {});
@@ -556,7 +568,11 @@ export async function generateFolderWikiIndex(
         return { kind: 'created' as const, doc: inserted };
       });
     } catch (err) {
-      await storage.delete(storageKey).catch(() => {});
+      // Only delete the staged blob when the DB error proves the INSERT never committed.
+      // Ambiguous errors (e.g. lost COMMIT ack / ECONNRESET) may follow a persisted row.
+      if (isDefinitelyUncommittedDbError(err)) {
+        await storage.delete(storageKey).catch(() => {});
+      }
       return {
         ok: false,
         status: 500,

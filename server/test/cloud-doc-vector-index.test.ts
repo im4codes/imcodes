@@ -1654,4 +1654,66 @@ describe('Round 3 P0 counterexample regressions', () => {
       [CLOUD_DOC_VECTOR_INDEX_STATUSES.FAILED]: 0,
     });
   });
+
+  it('preserves committed Wiki blobs on ambiguous COMMIT errors (create & update) and cleans staged blobs on definitely-uncommitted errors', async () => {
+    const env = createFakeEnv();
+    env.addDoc({
+      id: 'cdoc_ack_src',
+      userId: 'u_alice',
+      name: '回执测试.md',
+      content: '# 主题\n提交回执丢失保护。',
+    });
+
+    const origTx = env.db.transaction;
+    // 1. Ambiguous ECONNRESET after INSERT committed -> MUST keep blob readable!
+    (env.db as unknown as { transaction: typeof origTx }).transaction = vi.fn(async (fn) => {
+      const res = await origTx(fn) as { kind?: string };
+      if (res?.kind === 'created') {
+        const err = new Error('read ECONNRESET') as Error & { code?: string };
+        err.code = 'ECONNRESET';
+        throw err;
+      }
+      return res;
+    });
+    const lostCreateAck = await generateFolderWikiIndex(env.db, env.storage, { userId: 'u_alice', folderId: null });
+    expect(lostCreateAck).toMatchObject({ ok: false, status: 500 });
+    const createdWikis = Array.from(env.docs.values()).filter((d) => d.name === CLOUD_DOC_DEFAULT_WIKI_NAME);
+    expect(createdWikis).toHaveLength(1);
+    const createdWiki = createdWikis[0]!;
+    expect(env.blobs.has(createdWiki.storage_key)).toBe(true);
+    expect((await env.storage.read(createdWiki.storage_key)).toString('utf8')).toContain('回执测试.md');
+
+    // 2. Ambiguous ECONNRESET after UPDATE committed -> MUST return 500 (not unhandled) and keep new blob readable!
+    (env.db as unknown as { transaction: typeof origTx }).transaction = vi.fn(async (fn) => {
+      const res = await origTx(fn) as { status?: string };
+      if (res?.status === 'committed') {
+        const err = new Error('read ECONNRESET') as Error & { code?: string };
+        err.code = 'ECONNRESET';
+        throw err;
+      }
+      return res;
+    });
+    const lostUpdateAck = await generateFolderWikiIndex(env.db, env.storage, { userId: 'u_alice', folderId: null });
+    expect(lostUpdateAck).toMatchObject({ ok: false, status: 500, error: CLOUD_DOC_SEARCH_ERROR_CODES.WIKI_INDEX_COMMIT_FAILED });
+    expect(env.blobs.has(createdWiki.storage_key)).toBe(true);
+    expect((await env.storage.read(createdWiki.storage_key)).toString('utf8')).toContain('回执测试.md');
+
+    // 3. Definitely-uncommitted PG error (23505) on create -> MUST delete unreferenced staged blob!
+    const blobsBeforeFail = env.blobs.size;
+    (env.db as unknown as { transaction: typeof origTx }).transaction = vi.fn(async () => {
+      const err = new Error('duplicate key value violates unique constraint') as Error & { code?: string };
+      err.code = '23505';
+      throw err;
+    });
+    const preCommitFail = await generateFolderWikiIndex(env.db, env.storage, {
+      userId: 'u_alice',
+      folderId: null,
+      name: '未提交索引.md',
+    });
+    expect(preCommitFail).toMatchObject({ ok: false, status: 500 });
+    expect(Array.from(env.docs.values()).some((d) => d.name === '未提交索引.md')).toBe(false);
+    expect(env.blobs.size).toBe(blobsBeforeFail);
+
+    (env.db as unknown as { transaction: typeof origTx }).transaction = origTx;
+  });
 });
