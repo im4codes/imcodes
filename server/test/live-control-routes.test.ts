@@ -5,6 +5,7 @@ import type { Env } from '../src/env.js';
 import { buildApp } from '../src/index.js';
 import { sha256Hex, signJwt } from '../src/security/crypto.js';
 import { resetMachineActionGateForTests } from '../src/security/machine-action-gate.js';
+import { flushMachineExecAuditBuffer } from '../src/security/machine-exec-audit.js';
 import { createLiveControlRoutes } from '../src/routes/live-control.js';
 import type { ComputerUseDispatcher } from '../src/services/computer-use-dispatch.js';
 import {
@@ -252,7 +253,11 @@ function createFakeDb() {
       prefs.set(`${String(params[0])}\0${String(params[1])}`, String(params[2]));
       return [] as T[];
     }
-    if (s.startsWith('INSERT INTO machine_exec_audit') || s.startsWith('UPDATE machine_exec_audit') || s.startsWith('INSERT INTO audit_log')) {
+    if (s.startsWith('INSERT INTO machine_exec_audit')) {
+      auditInserts.push({ sql: s, params });
+      return [{ id: 'audit-1' }] as T[];
+    }
+    if (s.startsWith('UPDATE machine_exec_audit') || s.startsWith('INSERT INTO audit_log')) {
       auditInserts.push({ sql: s, params });
       return [{ id: 'audit-1' }] as T[];
     }
@@ -478,8 +483,43 @@ describe('live-control routes (/api/live-control)', () => {
     expect(ownerExec.status).toBe(200);
     expect(dispatched).toHaveLength(1);
     expect(dispatched[0]?.targetServerId).toBe('srv-owned-local');
-    // Verify staged execute audit row exists and uses LIVE_CONTROL_AUDIT_SOURCE_ID.
-    expect(fake.auditInserts.some((a) => a.params.includes(LIVE_CONTROL_AUDIT_SOURCE_ID))).toBe(false); // staged async batch (flushed periodically)
+    // Flush the staged async audit buffer and verify the persisted row fields causally.
+    await flushMachineExecAuditBuffer(fake.db, { includePending: true });
+    const parseAuditRows = () => {
+      const rows: Array<{
+        correlationId: string;
+        userId: string;
+        sourceServerId: string;
+        targetServerId: string;
+        outcome: string;
+        decision: string;
+        reason: string | null;
+      }> = [];
+      for (const entry of fake.auditInserts) {
+        if (!entry.sql.startsWith('INSERT INTO machine_exec_audit')) continue;
+        for (let i = 0; i + 17 < entry.params.length; i += 18) {
+          rows.push({
+            correlationId: String(entry.params[i]),
+            userId: String(entry.params[i + 1]),
+            sourceServerId: String(entry.params[i + 2]),
+            targetServerId: String(entry.params[i + 3]),
+            outcome: String(entry.params[i + 7]),
+            decision: String(entry.params[i + 14]),
+            reason: entry.params[i + 15] == null ? null : String(entry.params[i + 15]),
+          });
+        }
+      }
+      return rows;
+    };
+    const ownerExecRows = parseAuditRows();
+    expect(ownerExecRows).toContainEqual(expect.objectContaining({
+      correlationId: dispatched[0]!.frame.correlationId,
+      userId: 'u-owner',
+      sourceServerId: LIVE_CONTROL_AUDIT_SOURCE_ID,
+      targetServerId: 'srv-owned-local',
+      outcome: 'completed',
+      decision: 'allowed',
+    }));
 
     // Legacy node without UI-tree blocklist capability downgrades returnStateAfter to 'none'.
     const legacy = createHarness({ botEncryptionKey: encKey });
@@ -558,6 +598,22 @@ describe('live-control routes (/api/live-control)', () => {
       expect(unlockRes.status).toBe(403);
     }
     expect(dispatched).toHaveLength(countBefore);
+
+    // Flush and verify denial audit rows for both participant (no exec grant) and unlock_screen.
+    await flushMachineExecAuditBuffer(fake.db, { includePending: true });
+    const allAuditRows = parseAuditRows();
+    expect(allAuditRows.some((r) => (
+      r.userId === 'u-part-no-exec'
+      && r.sourceServerId === LIVE_CONTROL_AUDIT_SOURCE_ID
+      && r.targetServerId === 'srv-owned-local'
+      && r.decision === 'denied'
+    ))).toBe(true);
+    expect(allAuditRows.filter((r) => (
+      r.sourceServerId === LIVE_CONTROL_AUDIT_SOURCE_ID
+      && r.targetServerId === 'srv-owned-local'
+      && r.decision === 'denied'
+      && (r.userId === 'u-owner' || r.userId === 'u-part-exec')
+    )).length).toBeGreaterThanOrEqual(2);
   });
 
   it('applies UI-tree blocklist preflight, handles offline nodes cleanly, and rate-limits runaway actors', async () => {

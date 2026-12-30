@@ -199,6 +199,10 @@ export function buildLiveControlToolSchemas(): LiveControlToolSchema[] {
         type: 'object',
         additionalProperties: false,
         required: ['targets'],
+        oneOf: [
+          { required: ['action'], not: { required: ['batch_steps'] } },
+          { required: ['batch_steps'], not: { required: ['action'] } },
+        ],
         properties: {
           targets: {
             oneOf: [

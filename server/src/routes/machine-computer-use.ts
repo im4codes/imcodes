@@ -5,29 +5,18 @@ import type { Database } from '../db/client.js';
 import { resolveAuth } from '../security/authorization.js';
 import { daemonScopeFailure, resolveDaemonCallerAuthority } from '../security/daemon-scope.js';
 import { daemonPodRebalancer } from '../ws/daemon-pod-rebalance.js';
-import { DAEMON_COMMAND_TYPES } from '../../../shared/daemon-command-types.js';
 import {
   COMPUTER_USE_HTTP_REASON,
-  COMPUTER_USE_MAX_ARGUMENT_BYTES,
-  COMPUTER_USE_MIN_TIMEOUT_MS,
   COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY,
   COMPUTER_USE_UNLOCK_SCREEN_TOOL,
   DEFAULT_UI_TREE_BLOCKLIST_APPS,
   UI_TREE_BLOCKLIST_ACTION_LIST,
   applyUiTreeBlocklistMutation,
-  computerUseMaxTimeoutMs,
-  encodeComputerUseHttpEnvelope,
-  isUiTreeBatchPreflightCandidate,
   parseStoredUiTreeBlocklistPref,
   parseUnlockScreenResult,
   serializeUiTreeBlocklistPref,
-  utf8ByteLength,
-  validateComputerUseFrame,
-  validateComputerUseResultFrame,
-  type ComputerUseResult,
   type UiTreeBlocklistAction,
 } from '../../../shared/computer-use.js';
-import { isSessionResourceOwnerIdentity } from '../../../shared/session-resource-lifecycle.js';
 import { getUserPref, setUserPref } from '../db/queries.js';
 import {
   allocateUiTreeBlocklistRevision,
@@ -38,7 +27,6 @@ import {
 } from '../util/supervision-defaults-sync.js';
 import { CONTROLLED_NODE_AUTO_UNLOCK_CAPABILITY } from '../../../shared/controlled-node-auto-unlock.js';
 import { validateControlledNodeCapabilities } from '../../../shared/controlled-node-capabilities.js';
-import { DAEMON_MSG } from '../../../shared/daemon-events.js';
 import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import {
   AUTHORITY_DENIAL_HEADER,
@@ -65,9 +53,9 @@ import {
   applyUiTreeBlocklistPreflight,
   computerUsePre as pre,
   computerUseRelayDeadlineMs,
-  dispatchComputerUseToTarget,
+  dispatchAndSettleComputerUse,
   isPlainObjectRecord as isPlainRecord,
-  outcomeFor,
+  parseComputerUseInboundRequest,
   recordActionDenialSafe,
   settleExecAuditResultSafe,
   type ComputerUseDispatchContext,
@@ -190,30 +178,11 @@ export function createMachineComputerUseRoutes(dispatcher?: ComputerUseDispatche
     }
 
     const correlationId = randomBytes(16).toString('hex');
-    const v = validateComputerUseFrame({ type: DAEMON_COMMAND_TYPES.COMPUTER_USE, ...(body ?? {}), correlationId });
-    const rawTool = body?.tool;
-    const rawArgs = isPlainRecord(body?.arguments) ? body.arguments : undefined;
-    const rawTimeoutMs = body?.timeoutMs;
-    const rawResourceOwner = body?.resourceOwner;
-    const preflightBatchCandidate = !v.ok
-      && rawTool === 'action_batch'
-      && rawArgs !== undefined
-      && Array.isArray(rawArgs.steps)
-      && utf8ByteLength(JSON.stringify(rawArgs)) <= COMPUTER_USE_MAX_ARGUMENT_BYTES
-      && (rawTimeoutMs === undefined || (
-        typeof rawTimeoutMs === 'number'
-        && Number.isInteger(rawTimeoutMs)
-        && rawTimeoutMs >= COMPUTER_USE_MIN_TIMEOUT_MS
-        && rawTimeoutMs <= computerUseMaxTimeoutMs('action_batch')
-      ))
-      && (rawResourceOwner === undefined || isSessionResourceOwnerIdentity(rawResourceOwner))
-      && isUiTreeBatchPreflightCandidate(rawTool, rawArgs);
-    if (!v.ok && !preflightBatchCandidate) {
+    const parsed = parseComputerUseInboundRequest(body, correlationId);
+    if (!parsed.ok) {
       return c.json(pre(COMPUTER_USE_HTTP_REASON.INVALID_REQUEST), 400);
     }
-
-    const effectiveTool = v.ok ? v.value.tool : 'action_batch';
-    const effectiveArgs = v.ok ? v.value.arguments : rawArgs;
+    const { effectiveTool, effectiveArgs, validatedFrame } = parsed;
     const now = Date.now();
     const isUnlockScreen = effectiveTool === COMPUTER_USE_UNLOCK_SCREEN_TOOL;
     const payloadSummary = describeActionPayload(
@@ -312,7 +281,7 @@ export function createMachineComputerUseRoutes(dispatcher?: ComputerUseDispatche
       effectiveArgs,
       correlationId,
       isUnlockScreen,
-      validatedFrame: v.ok ? v.value : null,
+      validatedFrame,
     });
     if (preflight.blocked) {
       return c.json(preflight.envelope);
@@ -413,66 +382,22 @@ export function createMachineComputerUseRoutes(dispatcher?: ComputerUseDispatche
       }
     }
 
-    let dispatch: { online: boolean; result?: ComputerUseResult };
-    try {
-      const dispatchToTarget = dispatcher ?? ((tId, frame, deadlineMs) => dispatchComputerUseToTarget(
-        c.env.DB,
-        {
-          userId: auth.userId,
-          ...(operational.delegatedActorUserId ? { actorUserId: operational.delegatedActorUserId } : {}),
-          isDaemon: true,
-          sourceServerId,
-        },
-        tId,
-        frame,
-        deadlineMs,
-      ));
-      dispatch = await dispatchToTarget(targetId, outboundFrame, computerUseRelayDeadlineMs(outboundFrame));
-    } catch {
-      if (requiresExecuteAudit) {
-        settleExecAuditResultSafe(c.env.DB, targetId, correlationId, {
-          outcome: 'dispatched_no_result',
-          exitCode: null,
-          timedOut: false,
-          durationMs: 0,
-          now: Date.now(),
-        }, auditHandle);
-      }
-      return c.json(encodeComputerUseHttpEnvelope('dispatched_no_result', undefined, COMPUTER_USE_HTTP_REASON.INVALID_RESULT));
-    }
-
-    if (dispatch.result) {
-      const normalized = validateComputerUseResultFrame({ type: DAEMON_MSG.COMPUTER_USE_RESULT, ...dispatch.result });
-      if (!normalized.ok) {
-        if (requiresExecuteAudit) {
-          settleExecAuditResultSafe(c.env.DB, targetId, correlationId, {
-            outcome: 'dispatched_no_result',
-            exitCode: null,
-            timedOut: false,
-            durationMs: 0,
-            now: Date.now(),
-          }, auditHandle);
-        }
-        return c.json(encodeComputerUseHttpEnvelope('dispatched_no_result', undefined, COMPUTER_USE_HTTP_REASON.INVALID_RESULT));
-      }
-    }
-    const outcome = outcomeFor(dispatch);
-    if (requiresExecuteAudit) {
-      const mappedOutcome = outcome === 'completed'
-        ? 'completed'
-        : outcome === 'tool_error'
-          ? (dispatch.result?.timedOut ? 'node_timeout' : 'spawn_error')
-          : outcome;
-      settleExecAuditResultSafe(c.env.DB, targetId, correlationId, {
-        outcome: mappedOutcome,
-        exitCode: null,
-        timedOut: Boolean(dispatch.result?.timedOut),
-        durationMs: dispatch.result?.durationMs ?? 0,
-        now: Date.now(),
-      }, auditHandle);
-    }
-    if (isUnlockScreen && outcome === 'completed' && dispatch.result) {
-      const unlockOutcome = parseUnlockScreenResult(dispatch.result);
+    const settled = await dispatchAndSettleComputerUse(c.env.DB, {
+      targetId,
+      correlationId,
+      outboundFrame,
+      dispatchContext: {
+        userId: auth.userId,
+        ...(operational.delegatedActorUserId ? { actorUserId: operational.delegatedActorUserId } : {}),
+        isDaemon: true,
+        sourceServerId,
+      },
+      dispatcher,
+      requiresExecuteAudit,
+      auditHandle,
+    });
+    if (isUnlockScreen && settled.outcome === 'completed' && settled.result) {
+      const unlockOutcome = parseUnlockScreenResult(settled.result);
       const ip = (c.get('clientIp' as never) as string | undefined) ?? 'unknown';
       if (unlockOutcome?.unlocked === true && !unlockOutcome.alreadyUnlocked) {
         await notifyMcpAutoUnlock(c.env.DB, c.env, {
@@ -496,11 +421,7 @@ export function createMachineComputerUseRoutes(dispatcher?: ComputerUseDispatche
         }, c.env.DB).catch(() => {});
       }
     }
-    return c.json(encodeComputerUseHttpEnvelope(
-      outcome,
-      dispatch.result,
-      outcome === 'not_dispatched' ? COMPUTER_USE_HTTP_REASON.TARGET_UNAVAILABLE : undefined,
-    ));
+    return c.json(settled.envelope);
   });
 
   return routes;

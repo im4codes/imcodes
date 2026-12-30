@@ -37,19 +37,8 @@ import {
 import { logAudit } from '../security/audit.js';
 import {
   COMPUTER_USE_HTTP_REASON,
-  COMPUTER_USE_MAX_ARGUMENT_BYTES,
-  COMPUTER_USE_MIN_TIMEOUT_MS,
   COMPUTER_USE_UNLOCK_SCREEN_TOOL,
-  computerUseMaxTimeoutMs,
-  encodeComputerUseHttpEnvelope,
-  isUiTreeBatchPreflightCandidate,
-  utf8ByteLength,
-  validateComputerUseFrame,
-  validateComputerUseResultFrame,
-  type ComputerUseResult,
 } from '../../../shared/computer-use.js';
-import { DAEMON_COMMAND_TYPES } from '../../../shared/daemon-command-types.js';
-import { DAEMON_MSG } from '../../../shared/daemon-events.js';
 import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import {
   MACHINE_ACTION_RATE_LIMIT,
@@ -57,7 +46,6 @@ import {
   machineActionForComputerUseTool,
   machineActionRequiresExecute,
 } from '../../../shared/machine-access-policy.js';
-import { isSessionResourceOwnerIdentity } from '../../../shared/session-resource-lifecycle.js';
 import {
   LIVE_CONTROL_AUDIT_SOURCE_ID,
   LIVE_CONTROL_CONFIG_ERRORS,
@@ -74,12 +62,9 @@ import {
 import {
   applyUiTreeBlocklistPreflight,
   computerUsePre as pre,
-  computerUseRelayDeadlineMs,
-  dispatchComputerUseToTarget,
-  isPlainObjectRecord,
-  outcomeFor,
+  dispatchAndSettleComputerUse,
+  parseComputerUseInboundRequest,
   recordActionDenialSafe,
-  settleExecAuditResultSafe,
   type ComputerUseDispatcher,
 } from '../services/computer-use-dispatch.js';
 
@@ -247,30 +232,11 @@ export function createLiveControlRoutes(dispatcher?: ComputerUseDispatcher) {
     }
 
     const correlationId = randomBytes(16).toString('hex');
-    const v = validateComputerUseFrame({ type: DAEMON_COMMAND_TYPES.COMPUTER_USE, ...(body ?? {}), correlationId });
-    const rawTool = body?.tool;
-    const rawArgs = isPlainObjectRecord(body?.arguments) ? body.arguments : undefined;
-    const rawTimeoutMs = body?.timeoutMs;
-    const rawResourceOwner = body?.resourceOwner;
-    const preflightBatchCandidate = !v.ok
-      && rawTool === 'action_batch'
-      && rawArgs !== undefined
-      && Array.isArray(rawArgs.steps)
-      && utf8ByteLength(JSON.stringify(rawArgs)) <= COMPUTER_USE_MAX_ARGUMENT_BYTES
-      && (rawTimeoutMs === undefined || (
-        typeof rawTimeoutMs === 'number'
-        && Number.isInteger(rawTimeoutMs)
-        && rawTimeoutMs >= COMPUTER_USE_MIN_TIMEOUT_MS
-        && rawTimeoutMs <= computerUseMaxTimeoutMs('action_batch')
-      ))
-      && (rawResourceOwner === undefined || isSessionResourceOwnerIdentity(rawResourceOwner))
-      && isUiTreeBatchPreflightCandidate(rawTool, rawArgs);
-    if (!v.ok && !preflightBatchCandidate) {
+    const parsed = parseComputerUseInboundRequest(body, correlationId);
+    if (!parsed.ok) {
       return c.json(pre(COMPUTER_USE_HTTP_REASON.INVALID_REQUEST), 400);
     }
-
-    const effectiveTool = v.ok ? v.value.tool : 'action_batch';
-    const effectiveArgs = v.ok ? v.value.arguments : rawArgs;
+    const { effectiveTool, effectiveArgs, validatedFrame } = parsed;
     const now = Date.now();
     const action = machineActionForComputerUseTool(effectiveTool);
     const requiresExecute = machineActionRequiresExecute(action);
@@ -373,7 +339,7 @@ export function createLiveControlRoutes(dispatcher?: ComputerUseDispatcher) {
       effectiveTool,
       effectiveArgs,
       correlationId,
-      validatedFrame: v.ok ? v.value : null,
+      validatedFrame,
     });
     if (preflight.blocked) {
       return c.json(preflight.envelope);
@@ -398,70 +364,20 @@ export function createLiveControlRoutes(dispatcher?: ComputerUseDispatcher) {
       });
     }
 
-    let dispatch: { online: boolean; result?: ComputerUseResult };
-    try {
-      const dispatchToTarget = dispatcher ?? ((tId, frame, deadlineMs) => dispatchComputerUseToTarget(
-        c.env.DB,
-        {
-          userId: auth.userId,
-          isDaemon: false,
-          sourceServerId: LIVE_CONTROL_AUDIT_SOURCE_ID,
-        },
-        tId,
-        frame,
-        deadlineMs,
-      ));
-      dispatch = await dispatchToTarget(targetId, outboundFrame, computerUseRelayDeadlineMs(outboundFrame));
-    } catch {
-      if (requiresExecute) {
-        settleExecAuditResultSafe(c.env.DB, targetId, correlationId, {
-          outcome: 'dispatched_no_result',
-          exitCode: null,
-          timedOut: false,
-          durationMs: 0,
-          now: Date.now(),
-        }, auditHandle);
-      }
-      return c.json(encodeComputerUseHttpEnvelope('dispatched_no_result', undefined, COMPUTER_USE_HTTP_REASON.INVALID_RESULT));
-    }
-
-    if (dispatch.result) {
-      const normalized = validateComputerUseResultFrame({ type: DAEMON_MSG.COMPUTER_USE_RESULT, ...dispatch.result });
-      if (!normalized.ok) {
-        if (requiresExecute) {
-          settleExecAuditResultSafe(c.env.DB, targetId, correlationId, {
-            outcome: 'dispatched_no_result',
-            exitCode: null,
-            timedOut: false,
-            durationMs: 0,
-            now: Date.now(),
-          }, auditHandle);
-        }
-        return c.json(encodeComputerUseHttpEnvelope('dispatched_no_result', undefined, COMPUTER_USE_HTTP_REASON.INVALID_RESULT));
-      }
-    }
-
-    const outcome = outcomeFor(dispatch);
-    if (requiresExecute) {
-      const mappedOutcome = outcome === 'completed'
-        ? 'completed'
-        : outcome === 'tool_error'
-          ? (dispatch.result?.timedOut ? 'node_timeout' : 'spawn_error')
-          : outcome;
-      settleExecAuditResultSafe(c.env.DB, targetId, correlationId, {
-        outcome: mappedOutcome,
-        exitCode: null,
-        timedOut: Boolean(dispatch.result?.timedOut),
-        durationMs: dispatch.result?.durationMs ?? 0,
-        now: Date.now(),
-      }, auditHandle);
-    }
-
-    return c.json(encodeComputerUseHttpEnvelope(
-      outcome,
-      dispatch.result,
-      outcome === 'not_dispatched' ? COMPUTER_USE_HTTP_REASON.TARGET_UNAVAILABLE : undefined,
-    ));
+    const settled = await dispatchAndSettleComputerUse(c.env.DB, {
+      targetId,
+      correlationId,
+      outboundFrame,
+      dispatchContext: {
+        userId: auth.userId,
+        isDaemon: false,
+        sourceServerId: LIVE_CONTROL_AUDIT_SOURCE_ID,
+      },
+      dispatcher,
+      requiresExecuteAudit: requiresExecute,
+      auditHandle,
+    });
+    return c.json(settled.envelope);
   });
 
   return routes;

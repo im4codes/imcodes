@@ -60,10 +60,46 @@ describe('shared/live-control contracts and pure helpers', () => {
     expect(props.end_y).toMatchObject({ minimum: 0, maximum: 1000 });
 
     const fleet = schemas.find((s) => s.name === LIVE_CONTROL_TOOLS.OPERATE_FLEET)!;
-    const fleetProps = (fleet.parameters as { properties: Record<string, unknown> }).properties;
-    expect(fleetProps.targets).toBeTruthy();
-    expect(fleetProps.batch_steps).toBeTruthy();
-    expect(fleetProps.confirm_token).toBeTruthy();
+    const fleetParams = fleet.parameters as {
+      required?: string[];
+      oneOf?: Array<{ required?: string[]; not?: { required?: string[] } }>;
+      properties: {
+        batch_steps?: { minItems?: number };
+        targets?: unknown;
+        confirm_token?: unknown;
+      };
+    };
+    expect(fleetParams.required).toEqual(['targets']);
+    expect(fleetParams.properties.targets).toBeTruthy();
+    expect(fleetParams.properties.batch_steps?.minItems).toBe(1);
+    expect(fleetParams.properties.confirm_token).toBeTruthy();
+    expect(fleetParams.oneOf).toEqual([
+      { required: ['action'], not: { required: ['batch_steps'] } },
+      { required: ['batch_steps'], not: { required: ['action'] } },
+    ]);
+
+    // Causal schema evaluator for the operate_fleet contract:
+    const matchesFleetSchema = (payload: Record<string, unknown>): boolean => {
+      if (!('targets' in payload)) return false;
+      const branches = fleetParams.oneOf ?? [];
+      const matched = branches.filter((branch) => {
+        const hasAllReq = (branch.required ?? []).every((k) => payload[k] !== undefined);
+        const hasNoForbidden = !(branch.not?.required ?? []).some((k) => payload[k] !== undefined);
+        return hasAllReq && hasNoForbidden;
+      });
+      if (matched.length !== 1) return false;
+      if (payload.batch_steps !== undefined) {
+        if (!Array.isArray(payload.batch_steps) || payload.batch_steps.length < (fleetParams.properties.batch_steps?.minItems ?? 1)) {
+          return false;
+        }
+      }
+      return true;
+    };
+    expect(matchesFleetSchema({ targets: 'all' })).toBe(false);
+    expect(matchesFleetSchema({ targets: 'all', action: 'click', batch_steps: [{ action: 'click' }] })).toBe(false);
+    expect(matchesFleetSchema({ targets: 'all', batch_steps: [] })).toBe(false);
+    expect(matchesFleetSchema({ targets: 'all', action: 'click', x: 100, y: 200 })).toBe(true);
+    expect(matchesFleetSchema({ targets: ['local'], batch_steps: [{ action: 'press_key', key: 'Enter' }] })).toBe(true);
   });
 
   it('converts coordinates bidirectionally across 4K, HiDPI, 1x1, and clamps extreme/non-finite inputs', () => {

@@ -11,6 +11,9 @@ import { getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
 import { registerPendingComputerUse, cancelPendingComputerUse } from '../ws/computer-use-registry.js';
 import {
   COMPUTER_USE_ACCESSIBILITY_TREE_TOOL,
+  COMPUTER_USE_HTTP_REASON,
+  COMPUTER_USE_MAX_ARGUMENT_BYTES,
+  COMPUTER_USE_MIN_TIMEOUT_MS,
   COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY,
   CONTROLLED_NODE_UI_TREE_BLOCKLIST_CAPABILITY,
   computerUseDefaultTimeoutMs,
@@ -18,14 +21,21 @@ import {
   encodeComputerUseHttpEnvelope,
   formatUiTreeAppBlockedError,
   formatUiTreeAppBlockedMessage,
+  isUiTreeBatchPreflightCandidate,
   matchBlockedUiTreeApp,
   parseStoredUiTreeBlocklistPref,
+  utf8ByteLength,
+  validateComputerUseFrame,
+  validateComputerUseResultFrame,
   type ComputerUseFrame,
   type ComputerUseHttpEnvelope,
   type ComputerUseOutcome,
   type ComputerUseResult,
   type ComputerUseToolName,
 } from '../../../shared/computer-use.js';
+import { DAEMON_COMMAND_TYPES } from '../../../shared/daemon-command-types.js';
+import { DAEMON_MSG } from '../../../shared/daemon-events.js';
+import { isSessionResourceOwnerIdentity } from '../../../shared/session-resource-lifecycle.js';
 import { validateControlledNodeCapabilities } from '../../../shared/controlled-node-capabilities.js';
 import { KVM_CAPABILITY, KVM_OCU_TOOLS } from '../../../shared/kvm.js';
 import { REMOTE_DESKTOP_CAPABILITY } from '../../../shared/remote-desktop.js';
@@ -80,6 +90,156 @@ export function computerUseRelayDeadlineMs(frame: Pick<ComputerUseFrame, 'tool' 
     computerUseMaxTimeoutMs(frame.tool),
   );
   return nodeTimeout + DEFAULT_COMPUTER_USE_RELAY_DEADLINE_BUFFER_MS;
+}
+
+export type ParsedComputerUseInbound =
+  | { ok: false }
+  | {
+      ok: true;
+      validatedFrame: ComputerUseFrame | null;
+      effectiveTool: ComputerUseToolName;
+      effectiveArgs: Record<string, unknown> | undefined;
+    };
+
+/**
+ * Validate an inbound computer-use HTTP payload (including the UI-tree
+ * blocklist preflight exemption for `action_batch` frames) so daemon and
+ * human live-control routes share one exact parsing rule.
+ */
+export function parseComputerUseInboundRequest(
+  body: Record<string, unknown> | null,
+  correlationId: string,
+): ParsedComputerUseInbound {
+  const v = validateComputerUseFrame({ type: DAEMON_COMMAND_TYPES.COMPUTER_USE, ...(body ?? {}), correlationId });
+  const rawTool = body?.tool;
+  const rawArgs = isPlainObjectRecord(body?.arguments) ? body.arguments : undefined;
+  const rawTimeoutMs = body?.timeoutMs;
+  const rawResourceOwner = body?.resourceOwner;
+  const preflightBatchCandidate = !v.ok
+    && rawTool === 'action_batch'
+    && rawArgs !== undefined
+    && Array.isArray(rawArgs.steps)
+    && utf8ByteLength(JSON.stringify(rawArgs)) <= COMPUTER_USE_MAX_ARGUMENT_BYTES
+    && (rawTimeoutMs === undefined || (
+      typeof rawTimeoutMs === 'number'
+      && Number.isInteger(rawTimeoutMs)
+      && rawTimeoutMs >= COMPUTER_USE_MIN_TIMEOUT_MS
+      && rawTimeoutMs <= computerUseMaxTimeoutMs('action_batch')
+    ))
+    && (rawResourceOwner === undefined || isSessionResourceOwnerIdentity(rawResourceOwner))
+    && isUiTreeBatchPreflightCandidate(rawTool, rawArgs);
+  if (!v.ok && !preflightBatchCandidate) {
+    return { ok: false };
+  }
+  return {
+    ok: true,
+    validatedFrame: v.ok ? v.value : null,
+    effectiveTool: v.ok ? v.value.tool : 'action_batch',
+    effectiveArgs: v.ok ? v.value.arguments : rawArgs,
+  };
+}
+
+/**
+ * Dispatch a validated computer-use frame to the target node, validate the
+ * returned result frame, map outcome/timeouts, and settle execute audit state.
+ */
+export async function dispatchAndSettleComputerUse(
+  db: Database,
+  input: {
+    targetId: string;
+    correlationId: string;
+    outboundFrame: ComputerUseFrame;
+    dispatchContext: ComputerUseDispatchContext;
+    dispatcher?: ComputerUseDispatcher;
+    requiresExecuteAudit: boolean;
+    auditHandle?: MachineExecAuditHandle;
+  },
+): Promise<{
+  envelope: ComputerUseHttpEnvelope;
+  outcome: ComputerUseOutcome;
+  result?: ComputerUseResult;
+}> {
+  let dispatch: { online: boolean; result?: ComputerUseResult };
+  try {
+    const dispatchToTarget = input.dispatcher ?? ((tId, frame, deadlineMs) => dispatchComputerUseToTarget(
+      db,
+      input.dispatchContext,
+      tId,
+      frame,
+      deadlineMs,
+    ));
+    dispatch = await dispatchToTarget(
+      input.targetId,
+      input.outboundFrame,
+      computerUseRelayDeadlineMs(input.outboundFrame),
+    );
+  } catch {
+    if (input.requiresExecuteAudit) {
+      settleExecAuditResultSafe(db, input.targetId, input.correlationId, {
+        outcome: 'dispatched_no_result',
+        exitCode: null,
+        timedOut: false,
+        durationMs: 0,
+        now: Date.now(),
+      }, input.auditHandle);
+    }
+    return {
+      outcome: 'dispatched_no_result',
+      envelope: encodeComputerUseHttpEnvelope(
+        'dispatched_no_result',
+        undefined,
+        COMPUTER_USE_HTTP_REASON.INVALID_RESULT,
+      ),
+    };
+  }
+
+  if (dispatch.result) {
+    const normalized = validateComputerUseResultFrame({ type: DAEMON_MSG.COMPUTER_USE_RESULT, ...dispatch.result });
+    if (!normalized.ok) {
+      if (input.requiresExecuteAudit) {
+        settleExecAuditResultSafe(db, input.targetId, input.correlationId, {
+          outcome: 'dispatched_no_result',
+          exitCode: null,
+          timedOut: false,
+          durationMs: 0,
+          now: Date.now(),
+        }, input.auditHandle);
+      }
+      return {
+        outcome: 'dispatched_no_result',
+        envelope: encodeComputerUseHttpEnvelope(
+          'dispatched_no_result',
+          undefined,
+          COMPUTER_USE_HTTP_REASON.INVALID_RESULT,
+        ),
+      };
+    }
+  }
+
+  const outcome = outcomeFor(dispatch);
+  if (input.requiresExecuteAudit) {
+    const mappedOutcome = outcome === 'completed'
+      ? 'completed'
+      : outcome === 'tool_error'
+        ? (dispatch.result?.timedOut ? 'node_timeout' : 'spawn_error')
+        : outcome;
+    settleExecAuditResultSafe(db, input.targetId, input.correlationId, {
+      outcome: mappedOutcome,
+      exitCode: null,
+      timedOut: Boolean(dispatch.result?.timedOut),
+      durationMs: dispatch.result?.durationMs ?? 0,
+      now: Date.now(),
+    }, input.auditHandle);
+  }
+  return {
+    outcome,
+    ...(dispatch.result ? { result: dispatch.result } : {}),
+    envelope: encodeComputerUseHttpEnvelope(
+      outcome,
+      dispatch.result,
+      outcome === 'not_dispatched' ? COMPUTER_USE_HTTP_REASON.TARGET_UNAVAILABLE : undefined,
+    ),
+  };
 }
 
 export async function dispatchComputerUseToTarget(
