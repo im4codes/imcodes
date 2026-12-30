@@ -7416,6 +7416,8 @@
     "saveToDeliverables": "收藏到交付物",
     "savedToDeliverables": "已收藏到交付物",
     "savedToast": "已將「{{title}}」收藏到交付物",
+    "removeFromDeliverables": "取消收藏（從交付物移除）",
+    "removedToast": "已從交付物移除「{{title}}」",
     "serverMissing": "原所屬機器已移除，無法存取",
     "serverUnavailable": "無法使用",
     "focusCardTitle": "目前選取的交付物",

@@ -7416,6 +7416,8 @@
     "saveToDeliverables": "В результаты",
     "savedToDeliverables": "Сохранено в результаты",
     "savedToast": "«{{title}}» сохранено в результаты",
+    "removeFromDeliverables": "Убрать из результатов",
+    "removedToast": "«{{title}}» удалено из результатов",
     "serverMissing": "Исходная машина больше недоступна",
     "serverUnavailable": "Недоступно",
     "focusCardTitle": "Выбранный результат",

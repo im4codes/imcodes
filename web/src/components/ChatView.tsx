@@ -253,8 +253,6 @@ import { resolveDeliverableRevealPaths } from '../util/deliverable-file-reveal.j
 import {
   DELIVERABLE_ITEM_KINDS,
   DELIVERABLE_SOURCES,
-  classifyDeliverableMediaCategory,
-  computeDeliverableSingleDedupKey,
   isSafeDeliverableUrl,
   type DeliverableItem,
   type DeliverableRecord,
@@ -277,7 +275,7 @@ import {
   subscribeDeliverableActionNotice,
   subscribeDeliverableSourceJump,
 } from '../deliverable-navigation.js';
-import { inspectLocalPathMetadata } from '../util/deliverable-file-download.js';
+import { toggleDeliverableBookmarkFromMessage } from '../util/deliverable-bookmark-toggle.js';
 import {
   formatDeliverableItemQuote,
   formatDeliverableQuote,
@@ -6451,71 +6449,21 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     target: ChatDeliverableBookmarkTarget,
     sourceEventId: string | undefined,
     sourceEventTs: number | undefined,
-  ) => {
-    if (!deliverablesEnabled || !serverId || !sessionId) return;
-    const isLocal = target.kind === 'local_auto'
-      || target.kind === DELIVERABLE_ITEM_KINDS.LOCAL_FILE
-      || target.kind === DELIVERABLE_ITEM_KINDS.LOCAL_DIR;
-    let resolvedKind: DeliverableItem['kind'] = target.kind === DELIVERABLE_ITEM_KINDS.CLOUD_DOC
-      ? DELIVERABLE_ITEM_KINDS.CLOUD_DOC
-      : DELIVERABLE_ITEM_KINDS.LOCAL_FILE;
-    let resolvedPath: string | undefined;
-    let resolvedSizeBytes: number | undefined;
-    if (isLocal) {
-      if (!target.targetPath) {
-        showDeliverableNotice(t('deliverables.fileMissing'), 'error');
-        return;
-      }
-      resolvedPath = resolvePreviewPath(target.targetPath, workdir);
-      if (!ws) {
-        showDeliverableNotice(t('deliverables.serverOffline', { server: serverId }), 'error');
-        return;
-      }
-      try {
-        const meta = await inspectLocalPathMetadata(ws, resolvedPath, fileScopeSessionName);
-        if (!meta.exists) {
-          showDeliverableNotice(t('deliverables.fileMissing'), 'error');
-          return;
-        }
-        resolvedKind = meta.isDir ? DELIVERABLE_ITEM_KINDS.LOCAL_DIR : DELIVERABLE_ITEM_KINDS.LOCAL_FILE;
-        resolvedPath = meta.resolvedPath || resolvedPath;
-        resolvedSizeBytes = meta.sizeBytes;
-      } catch {
-        showDeliverableNotice(t('deliverables.saveStatFailed'), 'error');
-        return;
-      }
-    }
-    const itemInput = {
-      kind: resolvedKind,
-      name: target.name,
-      serverId,
-      ...(isLocal && resolvedPath ? { targetPath: resolvedPath } : {}),
-      ...(isLocal && typeof resolvedSizeBytes === 'number' ? { sizeBytes: resolvedSizeBytes } : {}),
-      ...(resolvedKind === DELIVERABLE_ITEM_KINDS.CLOUD_DOC && target.cloudDocId
-        ? { cloudDocId: target.cloudDocId }
-        : {}),
-      mediaCategory: classifyDeliverableMediaCategory(resolvedKind, resolvedPath ?? target.name),
-    };
-    const dedupKey = computeDeliverableSingleDedupKey(itemInput, serverId);
-    const saved = await deliverables.record({
-      title: target.name,
-      ...(dedupKey ? { dedupKey } : {}),
-      source: DELIVERABLE_SOURCES.MANUAL,
-      serverId,
-      sessionName: sessionId,
-      ...(workdir ? { projectDir: workdir } : {}),
-      ...(sourceEventId ? { sourceEventId } : {}),
-      ...(typeof sourceEventTs === 'number' && Number.isFinite(sourceEventTs) && sourceEventTs > 0
-        ? { sourceEventTs: Math.floor(sourceEventTs) }
-        : {}),
-      items: [itemInput],
-    });
-    if (saved) {
-      showDeliverableNotice(t('deliverables.savedToast', { title: saved.title }), 'info');
-    } else {
-      showDeliverableNotice(t('deliverables.requestFailed'), 'error');
-    }
-  }, [deliverables, deliverablesEnabled, fileScopeSessionName, serverId, sessionId, showDeliverableNotice, t, workdir, ws]);
+  ) => toggleDeliverableBookmarkFromMessage({
+    target,
+    sourceEventId,
+    sourceEventTs,
+    deliverablesEnabled,
+    serverId,
+    sessionId,
+    workdir,
+    fileScopeSessionName,
+    ws,
+    deliverables,
+    resolvePath: resolveDeliverablePath,
+    showNotice: showDeliverableNotice,
+    t,
+  }), [deliverables, deliverablesEnabled, fileScopeSessionName, resolveDeliverablePath, serverId, sessionId, showDeliverableNotice, t, workdir, ws]);
   const handleOpenDeliverableItem = useCallback((
     item: DeliverableItem,
     rec: DeliverableRecord,
@@ -9974,6 +9922,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                 resolvePath: resolveDeliverablePath,
                 saveLabel: t('deliverables.saveToDeliverables'),
                 savedLabel: t('deliverables.savedToDeliverables'),
+                removeLabel: t('deliverables.removeFromDeliverables'),
                 onSaveDeliverable: (target: ChatDeliverableBookmarkTarget) =>
                   handleSaveDeliverableFromMessage(target, blockId, item.lastTs ?? item.ts),
               } : null;
@@ -10058,6 +10007,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                 resolvePath: resolveDeliverablePath,
                 saveLabel: t('deliverables.saveToDeliverables'),
                 savedLabel: t('deliverables.savedToDeliverables'),
+                removeLabel: t('deliverables.removeFromDeliverables'),
                 onSaveDeliverable: (target: ChatDeliverableBookmarkTarget) =>
                   handleSaveDeliverableFromMessage(target, item.event!.eventId, item.event!.ts),
               } : null;
@@ -10114,6 +10064,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               resolvePath: resolveDeliverablePath,
               saveLabel: t('deliverables.saveToDeliverables'),
               savedLabel: t('deliverables.savedToDeliverables'),
+              removeLabel: t('deliverables.removeFromDeliverables'),
               onSaveDeliverable: (target: ChatDeliverableBookmarkTarget) =>
                 handleSaveDeliverableFromMessage(target, item.event!.eventId, item.event!.ts),
             } : null;

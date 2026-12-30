@@ -42,6 +42,7 @@ export interface ChatDeliverableBookmarkContextValue {
   resolvePath?: (path: string) => string;
   saveLabel: string;
   savedLabel: string;
+  removeLabel?: string;
   onSaveDeliverable: (target: ChatDeliverableBookmarkTarget) => void | Promise<unknown>;
 }
 
@@ -144,16 +145,18 @@ export function DeliverableSaveButton({
   saved,
   saveLabel,
   savedLabel,
+  removeLabel,
   onSave,
 }: {
   target: ChatDeliverableBookmarkTarget;
   saved: boolean;
   saveLabel: string;
   savedLabel: string;
+  removeLabel?: string;
   onSave: (target: ChatDeliverableBookmarkTarget) => void | Promise<unknown>;
 }): h.JSX.Element {
   const [busy, setBusy] = useState(false);
-  const title = saved ? savedLabel : saveLabel;
+  const title = saved ? (removeLabel ?? savedLabel) : saveLabel;
   return (
     <button
       type="button"
@@ -194,6 +197,7 @@ export function CloudDocSaveBookmarkButton({ docId, name }: { docId: string; nam
       saved={saved}
       saveLabel={ctx.saveLabel}
       savedLabel={ctx.savedLabel}
+      removeLabel={ctx.removeLabel}
       onSave={ctx.onSaveDeliverable}
     />
   );
@@ -527,6 +531,7 @@ export function ChatFileCapsule({
               saved={saved}
               saveLabel={deliverableCtx.saveLabel}
               savedLabel={deliverableCtx.savedLabel}
+              removeLabel={deliverableCtx.removeLabel}
               onSave={deliverableCtx.onSaveDeliverable}
             />
           );

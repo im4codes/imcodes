@@ -7416,6 +7416,8 @@
     "saveToDeliverables": "Guardar en Entregables",
     "savedToDeliverables": "Guardado en Entregables",
     "savedToast": "Se guardó «{{title}}» en Entregables",
+    "removeFromDeliverables": "Quitar de Entregables",
+    "removedToast": "Se quitó «{{title}}» de Entregables",
     "serverMissing": "La máquina original ya no está disponible",
     "serverUnavailable": "No disponible",
     "focusCardTitle": "Entregable seleccionado",

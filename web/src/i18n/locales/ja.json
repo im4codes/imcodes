@@ -7416,6 +7416,8 @@
     "saveToDeliverables": "成果物に保存",
     "savedToDeliverables": "成果物に保存済み",
     "savedToast": "「{{title}}」を成果物に保存しました",
+    "removeFromDeliverables": "成果物から削除",
+    "removedToast": "「{{title}}」を成果物から削除しました",
     "serverMissing": "元のマシンは利用できなくなりました",
     "serverUnavailable": "利用不可",
     "focusCardTitle": "選択中の成果物",

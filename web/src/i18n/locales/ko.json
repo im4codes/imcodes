@@ -7416,6 +7416,8 @@
     "saveToDeliverables": "결과물에 저장",
     "savedToDeliverables": "결과물에 저장됨",
     "savedToast": "'{{title}}'을(를) 결과물에 저장했습니다",
+    "removeFromDeliverables": "결과물에서 제거",
+    "removedToast": "'{{title}}'을(를) 결과물에서 제거했습니다",
     "serverMissing": "원래 머신을 더 이상 사용할 수 없습니다",
     "serverUnavailable": "사용 불가",
     "focusCardTitle": "선택한 산출물",

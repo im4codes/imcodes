@@ -7416,6 +7416,8 @@
     "saveToDeliverables": "Save to Deliverables",
     "savedToDeliverables": "Saved to Deliverables",
     "savedToast": "Saved \"{{title}}\" to Deliverables",
+    "removeFromDeliverables": "Remove from Deliverables",
+    "removedToast": "Removed \"{{title}}\" from Deliverables",
     "serverMissing": "Original machine is no longer available",
     "serverUnavailable": "Unavailable",
     "focusCardTitle": "Selected deliverable",
