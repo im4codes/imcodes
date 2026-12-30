@@ -312,8 +312,20 @@ describe('shared/chat-local-path domain, version, and file filtering', () => {
       findChatFileReferencesInText(' /12/30.00 /tmp/a.txt').map((m) => m.path),
     ).toEqual(['/tmp/a.txt']);
     expect(
+      findChatFileReferencesInText(' /stop 文件：/tmp/a.txt').map((m) => m.path),
+    ).toEqual(['/tmp/a.txt']);
+    expect(
+      findChatFileReferencesInText(' /30预付，文件：/tmp/a.txt').map((m) => m.path),
+    ).toEqual(['/tmp/a.txt']);
+    expect(
       findChatFileReferencesInText('（/home/k1/app/a.ts）').map((m) => m.path),
     ).toEqual(['/home/k1/app/a.ts']);
     expect(extractChatFileReferences(' /stop /tmp/a.txt')).toEqual(['/tmp/a.txt']);
+    expect(extractChatFileReferences(' /stop 文件：/tmp/a.txt')).toEqual(['/tmp/a.txt']);
+    // Surrogate-pair inputs with rejected numeric extensions must terminate cleanly without looping.
+    expect(findChatFileReferencesInText('𠮷/30.00')).toEqual([]);
+    expect(findChatFileReferencesInText('𠮷.00')).toEqual([]);
+    expect(findChatFileReferencesInText('𠮷/30.00 /tmp/a.txt').map((m) => m.path)).toEqual(['/tmp/a.txt']);
+    expect(findChatFileReferencesInText('𠮷.00 /tmp/a.txt').map((m) => m.path)).toEqual(['/tmp/a.txt']);
   });
 });

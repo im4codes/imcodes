@@ -176,13 +176,15 @@ describe('ChatView date and slash-number plain text regression', () => {
       '把各平台收益合并到最新（平台出账截止 12/29，12/30） /tmp/a.txt',
       '00（已剔12/30预付 7,142） /var/log/app.log',
       ' /stop /tmp/b.txt',
+      ' /stop 文件：/tmp/c.txt',
+      ' /30预付，文件：/tmp/d.txt',
     ].join('\n');
     const mixed = render(<ChatMarkdown text={mixedMd} onPathClick={onPathClick} />);
     const links = Array.from(mixed.container.querySelectorAll('.chat-path-link'));
-    expect(links.map((n) => n.textContent)).toEqual(['/tmp/a.txt', '/var/log/app.log', '/tmp/b.txt']);
+    expect(links.map((n) => n.textContent)).toEqual(['/tmp/a.txt', '/var/log/app.log', '/tmp/b.txt', '/tmp/c.txt', '/tmp/d.txt']);
     for (const link of links) {
       fireEvent.click(link);
     }
-    expect(onPathClick.mock.calls.map((args) => args[0])).toEqual(['/tmp/a.txt', '/var/log/app.log', '/tmp/b.txt']);
+    expect(onPathClick.mock.calls.map((args) => args[0])).toEqual(['/tmp/a.txt', '/var/log/app.log', '/tmp/b.txt', '/tmp/c.txt', '/tmp/d.txt']);
   });
 });
