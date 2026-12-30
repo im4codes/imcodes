@@ -491,11 +491,20 @@ describe('LocalAutomationPanel', () => {
     const lightCss = readFileSync(path.resolve(__dirname, '../../src/styles/light/13-local-automation.css'), 'utf8');
     expect(darkCss).toContain('.la-switch-label input[type="checkbox"]');
     expect(darkCss).toContain('.la-pair-qr-frame');
+    expect(darkCss).toContain('container-name: la-table');
+    expect(darkCss).toContain('@container la-table (max-width: 540px)');
+    expect(darkCss).toContain('@container la-panel (max-width: 540px)');
     expect(darkCss).toContain('@media (max-width: 640px)');
     expect(darkCss).not.toMatch(/\.la-rule-card:hover\s*\{\s*border-color:/);
+    // Long diagnostic wrapping & WCAG AA contrast guards
+    expect(darkCss).toMatch(/\.la-inspector-alert\s*\{[^}]*overflow-wrap:\s*anywhere/s);
+    expect(darkCss).toMatch(/\.la-pill\.is-err\s*\{[^}]*white-space:\s*normal/s);
+    expect(darkCss).toMatch(/\.la-pill\.is-warn\s*\{[^}]*white-space:\s*normal/s);
+    expect(darkCss).toMatch(/\.la-inspector-empty\s*\{[^}]*color:\s*#94a3b8/s);
     expect(lightCss).toContain('html[data-theme="light"] .la-card');
     expect(lightCss).toContain('html[data-theme="light"] .la-inspector-body');
     expect(lightCss).toContain('html[data-theme="light"] .la-pair-qr-frame');
+    expect(lightCss).toMatch(/\.la-inspector-empty\s*\{[^}]*color:\s*#475569/s);
     expect(lightCss).not.toMatch(/\.la-rule-card:hover\s*\{\s*border-color:/);
 
     const bridge = makeMockBridge(makeBaseState());

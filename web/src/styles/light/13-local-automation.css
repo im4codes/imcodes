@@ -324,7 +324,7 @@ html[data-theme="light"] .la-empty-state,
 html[data-theme="light"] .la-empty-inline {
   background: #f8fafc;
   border-color: rgba(15, 23, 42, 0.16);
-  color: #64748b;
+  color: #475569;
 }
 
 html[data-theme="light"] .la-inline-hint.is-err {
@@ -400,7 +400,7 @@ html[data-theme="light"] .la-inspector-truncated {
 
 html[data-theme="light"] .la-inspector-empty {
   border-color: rgba(15, 23, 42, 0.16);
-  color: #64748b;
+  color: #475569;
 }
 
 html[data-theme="light"] .la-inspector-item {
