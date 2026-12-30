@@ -414,6 +414,8 @@ import {
   renderSessionIdentityProfiles,
   SESSION_IDENTITY_SCOPE_PARAM_DESCRIPTION,
   SESSION_IDENTITY_SET_ALL_PARAM_DESCRIPTION,
+  SESSION_IDENTITY_SET_APPEND_DISABLED_MESSAGE,
+  hasDisallowedSessionIdentityAppendArg,
   sessionIdentityContentError,
   sessionIdentityLocalProjectOverrideKey,
   sessionIdentityProjectKey,
@@ -2415,7 +2417,7 @@ function renderCollabTopologyMarkdown(nodes: readonly PairCollabNodeSummary[]): 
     ...ordered.map((node) => (
       `- ${node.serverName} (\`serverId=${node.serverId}\`) | brain: \`${node.brainSession ?? 'none'}\` | dir: \`${node.projectDir ?? 'unknown'}\``
     )),
-    'Multi-machine 7d-quota balance: ordering on one machine authorizes only that machine by default. Inspect live `7d` usage (`pair_create.collabPeers` / `collab_list_targets`); if cross-machine/cross-account participation is not yet authorized in `project` identity (or new unconfirmed peers appear), ask the user once to confirm which scanned servers/accounts may participate, save the approved list into `project` identity via clean deduplicated, conflict-pruned compact overwrite (no append; preserve unrelated user rules and marked blocks), and give a brief notice; once authorized, automatically route parallel/independent/heavy workstreams to lower-7d-usage authorized machines without asking again (`5h` is short-term burst only).',
+    'Multi-machine 7d-quota balance: ordering on one machine authorizes only that machine by default. Inspect live `7d` usage (`pair_create.collabPeers` / `collab_list_targets`); if cross-machine/cross-account participation is not yet authorized in `project` identity (or new unconfirmed peers appear), ask the user once to confirm which scanned servers/accounts may participate, save the approved list into `project` identity via clean deduplicated, conflict-pruned compact overwrite (no append; preserve unrelated user rules and marked blocks; if `localOverride` may mask the synced `project` profile, call `session_identity_get` once before overwriting synced), and give a brief notice; once authorized, automatically route parallel/independent/heavy workstreams to lower-7d-usage authorized machines without asking again (`5h` is short-term burst only).',
   ].join('\n');
 }
 
@@ -5320,14 +5322,11 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       };
     },
     [MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]: async (input) => {
-      if (input && typeof input === 'object' && !Array.isArray(input) && 'append' in input) {
-        const appendValue = (input as Record<string, unknown>).append;
-        if (appendValue !== undefined && appendValue !== false) {
-          return error(
-            MCP_ERROR_REASONS.VALIDATION_FAILED,
-            'append is disabled on session_identity_set: merge directly with the active <imcodes-agent-identity> already in context, deduplicate, drop superseded/conflicting old rules, preserve unrelated user rules and marked blocks, compact concisely, and overwrite cleanly via content or filePath.',
-          );
-        }
+      if (hasDisallowedSessionIdentityAppendArg(input)) {
+        return error(
+          MCP_ERROR_REASONS.VALIDATION_FAILED,
+          SESSION_IDENTITY_SET_APPEND_DISABLED_MESSAGE,
+        );
       }
       const args = pickAllowedMcpArgs(input, ['identityScope', 'target', 'taskId', 'content', 'filePath', 'expectedRevision', 'all', 'localOverride']);
       const scopeValue = stringArg(args, 'identityScope');

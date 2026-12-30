@@ -1219,8 +1219,10 @@ describe('multi-machine 7d quota, identity guidance contracts, and collab topolo
     expect(contract).toContain('send_im_message');
     expect(contract).toContain('`append` is FORBIDDEN');
     expect(contract).not.toMatch(/append\s*[:=]\s*true/i);
-    expect(contract).toMatch(/do NOT call `session_identity_get` redundantly/);
-    expect(contract).toMatch(/deduplicate semantically overlapping items, drop\/replace outdated or conflicting old rules/);
+    expect(contract).toMatch(/do NOT call `session_identity_get` redundantly for a clearly visible target/);
+    expect(contract).toMatch(/localOverride/);
+    expect(contract).toMatch(/call `session_identity_get` once first when editing the hidden synced `project` profile/);
+    expect(contract).toMatch(/deduplicate semantically overlapping items, drop\/replace outdated or conflicting old rules/i);
     expect(contract).toMatch(/IMCODES_COLLAB_TOPOLOGY_START/);
     expect(contract).toContain('save_observation');
     expect(contract).toContain('search_memory');

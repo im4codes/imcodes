@@ -27,6 +27,10 @@ import {
   RETIRED_SUPERVISION_MCP_MESSAGE,
   RETIRED_SUPERVISION_MCP_TOOL_SET,
 } from '../../shared/memory-mcp-contracts.js';
+import {
+  SESSION_IDENTITY_MCP_TOOLS,
+  SESSION_IDENTITY_SET_APPEND_DISABLED_MESSAGE,
+} from '../../shared/session-identity.js';
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
 import { sanitizeMcpErrorMessage } from '../../shared/mcp-error-sanitize.js';
 import { WORK_REPORT_MCP_TOOL_NAME_LIST } from '../../shared/work-reports.js';
@@ -756,6 +760,24 @@ export function registerMcpToolDiscovery(
             ? `${parsed.error.issues[0].path.length > 0 ? `${parsed.error.issues[0].path.join('.')}: ` : ''}${parsed.error.issues[0].message}`
             : String(parsed.error))
           : 'Invalid arguments';
+        if (
+          name === SESSION_IDENTITY_MCP_TOOLS.SET
+          && rawArgs
+          && typeof rawArgs === 'object'
+          && !Array.isArray(rawArgs)
+          && Object.prototype.hasOwnProperty.call(rawArgs, 'append')
+        ) {
+          const appendErr = {
+            status: MCP_TOOL_DISCOVERY_STATUS.ERROR,
+            reason: MCP_ERROR_REASONS.VALIDATION_FAILED,
+            message: SESSION_IDENTITY_SET_APPEND_DISABLED_MESSAGE,
+          };
+          return {
+            structuredContent: appendErr,
+            content: [{ type: 'text' as const, text: JSON.stringify(appendErr) }],
+            isError: true,
+          };
+        }
         if (WORK_REPORT_TOOL_NAME_SET.has(name)) {
           const result = {
             status: MCP_TOOL_DISCOVERY_STATUS.ERROR,

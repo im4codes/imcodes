@@ -54,7 +54,9 @@ describe('project vs session identity inheritance boundary', () => {
     expect(brainPrompt).toMatch(/never `all: true`/i);
     expect(brainPrompt).toMatch(/\*\*No append\*\*/i);
     expect(brainPrompt).toMatch(/deduplicate, drop superseded\/conflicting old rules/i);
-    expect(brainPrompt).toMatch(/skip redundant `session_identity_get`/i);
+    expect(brainPrompt).toMatch(/skip redundant `session_identity_get` only for a clearly visible target/i);
+    expect(brainPrompt).toMatch(/localOverride.*hides the synced profile/i);
+    expect(brainPrompt).toMatch(/call `session_identity_get` once first when editing the hidden synced `project` profile/i);
     expect(brainPrompt).not.toMatch(/append\s*[:=]\s*true/i);
   });
 

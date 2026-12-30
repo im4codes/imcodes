@@ -79,6 +79,17 @@ export const SESSION_IDENTITY_MCP_TOOLS = {
   REFRESH: 'session_identity_refresh',
 } as const;
 
+export const SESSION_IDENTITY_SET_APPEND_DISABLED_MESSAGE =
+  'append is disabled on session_identity_set: when the exact target storage profile is clearly visible in context, merge directly (skip redundant session_identity_get); if a localOverride may mask the synced project profile or the target is hidden, call session_identity_get once first. Deduplicate, drop superseded/conflicting old rules, preserve unrelated user rules and marked blocks, compact concisely, and overwrite cleanly via content or filePath.' as const;
+
+export function hasDisallowedSessionIdentityAppendArg(input: unknown): boolean {
+  if (!input || typeof input !== 'object' || Array.isArray(input) || !('append' in input)) {
+    return false;
+  }
+  const value = (input as Record<string, unknown>).append;
+  return value !== undefined && value !== false;
+}
+
 export type SessionIdentityMcpToolName =
   typeof SESSION_IDENTITY_MCP_TOOLS[keyof typeof SESSION_IDENTITY_MCP_TOOLS];
 
