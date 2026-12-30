@@ -341,8 +341,9 @@ describe('reconnect-send-outbox', () => {
       ws,
       initialNextRetryAtMs: Number.POSITIVE_INFINITY,
     });
+    const scopeDup = { serverId: 'srv-bg', accountUserId: null, sessionName: 'deck_bg_DUP' };
     enqueueReconnectOutboxEntry({
-      scope: scopeA,
+      scope: scopeDup,
       commandId: 'cmd-bg-dup',
       text: 'dup',
       ws,
@@ -350,7 +351,9 @@ describe('reconnect-send-outbox', () => {
       lastTransport: 'ws',
       onRequestBackfill: onBackfill,
     });
-    markReconnectOutboxEntryHttpAccepted(scopeA, 'cmd-bg-dup', ws);
+    // Perform a real 2nd write attempt (HTTP fallback) in its own scope so dispatchedCount === 2.
+    sendSessionViaHttpMock.mockResolvedValueOnce(undefined);
+    await flushReconnectOutboxForScope(scopeDup, { force: true, preferHttp: true, ws });
     expect(ws.listenerCount()).toBe(1);
 
     // Accepted ack settles cmd-bg-ok immediately.
@@ -364,8 +367,8 @@ describe('reconnect-send-outbox', () => {
     expect(bgErrors[0]?.commandId).toBe('cmd-bg-403');
 
     // duplicate_command_id on an already-dispatched entry stops retry & fires backfill without terminal error!
-    ws.emit({ type: 'command.ack', session: 'deck_bg_A', commandId: 'cmd-bg-dup', status: 'error', error: COMMAND_ACK_ERROR_DUPLICATE_COMMAND_ID });
-    expect(hasReconnectOutboxEntry(scopeA, 'cmd-bg-dup', ws)).toBe(false);
+    ws.emit({ type: 'command.ack', session: 'deck_bg_DUP', commandId: 'cmd-bg-dup', status: 'error', error: COMMAND_ACK_ERROR_DUPLICATE_COMMAND_ID });
+    expect(hasReconnectOutboxEntry(scopeDup, 'cmd-bg-dup', ws)).toBe(false);
     expect(onBackfill).toHaveBeenCalledTimes(1);
     expect(bgErrors).toHaveLength(1);
 
@@ -507,8 +510,10 @@ describe('reconnect-send-outbox', () => {
       });
       expect(shouldTreatDuplicateAckAsAccepted(scope, 'cmd-first-dup', ws)).toBe(false);
 
-      // 4. Retried entry receiving dual duplicate_command_id stays idempotently accepted on BOTH frames!
-      markReconnectOutboxEntryHttpAccepted(scope, 'cmd-live-drop', ws);
+      // 4. Retried entry (2 actual writes) receiving dual duplicate_command_id stays idempotently accepted on BOTH frames!
+      sendSessionViaHttpMock.mockResolvedValueOnce(undefined);
+      await flushReconnectOutboxForScope(scope, { force: true, preferHttp: true, ws });
+      await flushReconnectOutboxForScope(scope, { force: true, preferHttp: true, ws });
       expect(shouldTreatDuplicateAckAsAccepted(scope, 'cmd-live-drop', ws)).toBe(true);
       settleReconnectOutboxEntry(scope, 'cmd-live-drop', ws, 'duplicate_retried');
       // 2nd identical frame after outbox entry was deleted STILL returns true!

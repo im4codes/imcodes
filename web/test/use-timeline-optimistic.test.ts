@@ -1873,6 +1873,7 @@ describe('useTimeline optimistic send flow', () => {
     expect(sendSessionViaHttpMock).toHaveBeenCalledWith(
       'srv',
       expect.objectContaining({ commandId: 'cmd-retry-http', text: 'http please' }),
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
     // HTTP succeeded → bubble still pending, NOT failed.
     expect(ref.current!.events[0].payload.pending).toBe(true);
@@ -2417,7 +2418,7 @@ describe('useTimeline send spinner ends on the daemon receipt (tsk_cd_send_spinn
         text: 'silent lost',
         commandId: 'cmd-silent-fail',
         p2pAtTargets: [{ session: 'deck_sub_w1', mode: 'audit' }],
-      });
+      }, expect.objectContaining({ signal: expect.any(AbortSignal) }));
       expect(getBubble()?.payload.failed).toBeFalsy();
       expect(getBubble()?.payload.pending).toBe(true);
     });
@@ -2615,6 +2616,8 @@ describe('useTimeline send spinner ends on the daemon receipt (tsk_cd_send_spinn
         text: 'too old',
         commandId: 'cmd-expired',
       });
+      // Disconnect WS before accepting cmd-expired so cmd-fresh falls back to HTTP via outbox.
+      (ws as { connected: boolean }).connected = false;
       act(() => {
         handlerBox.fn?.({
           type: 'command.ack',
@@ -2623,15 +2626,6 @@ describe('useTimeline send spinner ends on the daemon receipt (tsk_cd_send_spinn
           status: 'accepted',
         } as unknown as ServerMessage);
       });
-      await act(async () => { await vi.advanceTimersByTimeAsync(6_100); });
-      expect(sendSpy).toHaveBeenCalledWith('send', {
-        sessionName: sessionId,
-        text: 'still pending',
-        commandId: 'cmd-fresh',
-      });
-
-      // When WS drops before ack, HTTP fallback fires and stays pending on transient failure.
-      (ws as { connected: boolean }).connected = false;
       await act(async () => { await vi.advanceTimersByTimeAsync(8_100); });
       expect(sendSessionViaHttpMock).toHaveBeenCalled();
       const freshAfterTransient = ref.current!.events.find((e) => e.payload.commandId === 'cmd-fresh');
@@ -2950,5 +2944,137 @@ describe('useTimeline send spinner ends on the daemon receipt (tsk_cd_send_spinn
     expect(bAfterRemount?.payload.acked).toBe(true);
     expect(bAfterRemount?.payload.failed).not.toBe(true);
     expect(sendSpy.mock.calls.filter((c) => (c[1] as { commandId?: string })?.commandId === 'cmd-r3-b')).toHaveLength(0);
+  });
+
+  it('keeps single-flight HTTP fallback under outbox (blocks online WS race), freezes implicit account scope A->B->A, blocks unresolved memory.context, and counts real writes for duplicate_command_id', async () => {
+    // 1. P0 #1: Online 6s WS silence + 8s wedged HTTP POST -> window online MUST NOT fire competing WS write!
+    let capturedSignal: AbortSignal | undefined;
+    sendSessionViaHttpMock.mockImplementationOnce((_srv: string, _payload: Record<string, unknown>, opts?: { signal?: AbortSignal }) => {
+      capturedSignal = opts?.signal;
+      return new Promise<void>(() => { /* intentionally wedged */ });
+    });
+    const ref1 = { current: null as HookRef };
+    const hb1 = { fn: null as ((msg: ServerMessage) => void) | null };
+    const { ws: ws1, Probe: Probe1 } = captureHookRef(ref1, hb1);
+    const sendSpy1 = ws1.sendSessionCommand as ReturnType<typeof vi.fn>;
+    render(h(Probe1, { sessionId: 'deck_opt_r4_singleflight' }));
+    act(() => { ref1.current!.addOptimisticUserMessage('silence http', 'cmd-r4-http'); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(14_100); });
+    expect(sendSessionViaHttpMock).toHaveBeenCalledTimes(1);
+    expect(capturedSignal).toBeInstanceOf(AbortSignal);
+    const wsCallsBeforeOnline = sendSpy1.mock.calls.length;
+    act(() => { window.dispatchEvent(new Event('online')); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    expect(sendSpy1.mock.calls.length).toBe(wsCallsBeforeOnline);
+
+    // 2. P0 #2: Implicit account switch A -> B -> A inside real hook never sends A's message over B!
+    let activeAccount: string | null = 'acct-A';
+    const ref2 = { current: null as HookRef };
+    const hb2 = { fn: null as ((msg: ServerMessage) => void) | null };
+    const { ws: ws2, Probe: Probe2 } = captureHookRef(ref2, hb2);
+    const sendSpy2 = ws2.sendSessionCommand as ReturnType<typeof vi.fn>;
+    (ws2 as unknown as { getExplicitAccountUserId: () => undefined }).getExplicitAccountUserId = () => undefined;
+    (ws2 as unknown as { getAccountUserId: () => string | null }).getAccountUserId = () => activeAccount;
+    (ws2 as { connected: boolean }).connected = false;
+    render(h(Probe2, { sessionId: 'deck_opt_r4_acct' }));
+    act(() => { ref2.current!.addOptimisticUserMessage('only for A', 'cmd-r4-acct-a'); });
+    // Switch implicit account to B and reconnect WS
+    activeAccount = 'acct-B';
+    (ws2 as { connected: boolean }).connected = true;
+    await act(async () => { await vi.advanceTimersByTimeAsync(6_100); });
+    expect(sendSpy2.mock.calls.filter((c) => (c[1] as { commandId?: string })?.commandId === 'cmd-r4-acct-a')).toHaveLength(0);
+    // Switch back to A -> reconnect delivers to A (outbox backoff and reconnect replay both strictly target A, 0 to B)
+    activeAccount = 'acct-A';
+    act(() => { hb2.fn?.({ type: 'daemon.reconnected' } as unknown as ServerMessage); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_600); });
+    expect(sendSpy2.mock.calls.filter((c) => (c[1] as { commandId?: string })?.commandId === 'cmd-r4-acct-a').length).toBeGreaterThanOrEqual(1);
+
+    // 3. P0 #3: Unresolved memory.context & un-ID'd user.message must NOT settle offline message!
+    const ref3 = { current: null as HookRef };
+    const hb3 = { fn: null as ((msg: ServerMessage) => void) | null };
+    const { ws: ws3, Probe: Probe3 } = captureHookRef(ref3, hb3);
+    (ws3 as { connected: boolean }).connected = false;
+    render(h(Probe3, { sessionId: 'deck_opt_r4_mem' }));
+    act(() => { ref3.current!.addOptimisticUserMessage('offline mem test', 'cmd-r4-mem'); });
+    (ws3 as { connected: boolean }).connected = true;
+    act(() => {
+      hb3.fn?.({
+        type: 'timeline.event',
+        event: {
+          eventId: 'evt-old-noid',
+          sessionId: 'deck_opt_r4_mem',
+          ts: Date.now() - 10,
+          epoch: 1,
+          seq: 1,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'user.message',
+          payload: { text: 'old without id' },
+        },
+      } as unknown as ServerMessage);
+      hb3.fn?.({
+        type: 'timeline.event',
+        event: {
+          eventId: 'evt-mem-missing',
+          sessionId: 'deck_opt_r4_mem',
+          ts: Date.now() + 10,
+          epoch: 1,
+          seq: 2,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'memory.context',
+          payload: { relatedToEventId: 'evt-outside-window', items: [] },
+        },
+      } as unknown as ServerMessage);
+      hb3.fn?.({
+        type: 'timeline.event',
+        event: {
+          eventId: 'evt-mem-noid',
+          sessionId: 'deck_opt_r4_mem',
+          ts: Date.now() + 20,
+          epoch: 1,
+          seq: 3,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'memory.context',
+          payload: { relatedToEventId: 'evt-old-noid', items: [] },
+        },
+      } as unknown as ServerMessage);
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+    expect(ref3.current!.events.find((e) => e.payload.commandId === 'cmd-r4-mem')?.payload.pending).toBe(true);
+
+    // 4. P0 #4: Real write counts for duplicate_command_id!
+    // Case A: Online initial (1) + 6s silence retry (2) -> dual duplicate_command_id acks stay acked/non-failed!
+    const ref4a = { current: null as HookRef };
+    const hb4a = { fn: null as ((msg: ServerMessage) => void) | null };
+    const { Probe: Probe4a } = captureHookRef(ref4a, hb4a);
+    render(h(Probe4a, { sessionId: 'deck_opt_r4_dup_retry' }));
+    act(() => { ref4a.current!.addOptimisticUserMessage('online retried', 'cmd-r4-dup-2'); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(6_100); });
+    act(() => {
+      hb4a.fn?.({ type: 'command.ack', session: 'deck_opt_r4_dup_retry', commandId: 'cmd-r4-dup-2', status: 'error', error: 'duplicate_command_id' } as unknown as ServerMessage);
+      hb4a.fn?.({ type: 'command.ack', session: 'deck_opt_r4_dup_retry', commandId: 'cmd-r4-dup-2', status: 'error', error: 'duplicate_command_id' } as unknown as ServerMessage);
+    });
+    const dup2 = ref4a.current!.events.find((e) => e.payload.commandId === 'cmd-r4-dup-2');
+    expect(dup2?.payload.acked).toBe(true);
+    expect(dup2?.payload.failed).toBeFalsy();
+
+    // Case B: Offline add (0) -> reconnect 1st write (1) -> duplicate_command_id MUST fail as first-time collision!
+    const ref4b = { current: null as HookRef };
+    const hb4b = { fn: null as ((msg: ServerMessage) => void) | null };
+    const { ws: ws4b, Probe: Probe4b } = captureHookRef(ref4b, hb4b);
+    (ws4b as { connected: boolean }).connected = false;
+    render(h(Probe4b, { sessionId: 'deck_opt_r4_dup_first' }));
+    act(() => { ref4b.current!.addOptimisticUserMessage('offline first', 'cmd-r4-dup-1'); });
+    (ws4b as { connected: boolean }).connected = true;
+    act(() => { hb4b.fn?.({ type: 'daemon.reconnected' } as unknown as ServerMessage); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_600); });
+    act(() => {
+      hb4b.fn?.({ type: 'command.ack', session: 'deck_opt_r4_dup_first', commandId: 'cmd-r4-dup-1', status: 'error', error: 'duplicate_command_id' } as unknown as ServerMessage);
+    });
+    const dup1 = ref4b.current!.events.find((e) => e.payload.commandId === 'cmd-r4-dup-1');
+    expect(dup1?.payload.failed).toBe(true);
+    expect(dup1?.payload.failureReason).toBe('duplicate_command_id');
   });
 });

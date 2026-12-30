@@ -112,6 +112,10 @@ export interface ReconnectOutboxFlushOptions {
   force?: boolean;
   /** Skip HTTP fallback when waiting specifically for WS. */
   wsOnly?: boolean;
+  /** Prefer HTTP fallback for this dispatch pass (e.g. half-open WS silence or exhausted WS retries), strictly respecting FIFO & inFlight. */
+  preferHttp?: boolean;
+  /** Keep `parkedByTimeline: true` after a WS write when a mounted `useTimeline` owns the retry/HTTP timer cadence. */
+  keepParked?: boolean;
   /** Optional explicit WS override; otherwise uses the registered target WS. */
   ws?: ReconnectOutboxWsClient | null;
 }

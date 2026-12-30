@@ -534,7 +534,10 @@ function unregisterScopeTargetIndexIfEmpty(scopeKey: string, targetKey: string):
 }
 
 function isEntryRetriedOrAccepted(entry: ReconnectOutboxEntry): boolean {
-  return Boolean(entry.retryAttempted || entry.dispatchedCount > 1 || entry.httpAccepted);
+  // Count ONLY actual write attempts (>= 2 means at least one real resend/retry
+  // occurred after the initial dispatch). Offline history or retry scheduling
+  // alone must never turn a first-time collision into a fake acceptance.
+  return entry.dispatchedCount >= 2;
 }
 
 function settleEntryByKey(entryKey: string, outcome?: ReconnectOutboxSettledOutcome): boolean {
@@ -578,7 +581,6 @@ function markEntryRetryableByKey(entryKey: string, options?: { delayMs?: number 
     parkedByTimeline: false,
     awaitingLiveAck: false,
     everOfflineOrFailed: true,
-    retryAttempted: true,
     attempts: nextAttempts,
     nextRetryAtMs: Date.now() + Math.max(0, delayMs),
   });
@@ -999,7 +1001,6 @@ export function markReconnectOutboxEntryHttpAccepted(
     ...entry,
     inFlight: false,
     inFlightStartedAtMs: undefined,
-    dispatchedCount: Math.max(1, entry.dispatchedCount),
     httpAccepted: true,
     parkedByTimeline: false,
     lastTransport: 'http',
@@ -1150,14 +1151,14 @@ export async function flushReconnectOutboxForScopeKey(
       const entryCallbacks = callbacksByKey.get(key);
 
       // 1. Connected WebSocket matching exact (relay, account, server): send FIFO in bounded batches.
-      if (wsMatches && candidateWs) {
+      if (!options?.preferHttp && wsMatches && candidateWs) {
         const myGen = entry.attemptGen + 1;
-        const isRetry = entry.dispatchedCount > 0 || entry.everOfflineOrFailed === true;
+        const nextDispatchedCount = entry.dispatchedCount + 1;
         entriesByKey.set(key, {
           ...entry,
           attemptGen: myGen,
-          dispatchedCount: entry.dispatchedCount + 1,
-          ...(isRetry ? { retryAttempted: true } : {}),
+          dispatchedCount: nextDispatchedCount,
+          ...(nextDispatchedCount >= 2 ? { retryAttempted: true } : {}),
           inFlight: true,
           inFlightStartedAtMs: Date.now(),
           lastTransport: 'ws',
@@ -1174,7 +1175,10 @@ export async function flushReconnectOutboxForScopeKey(
               inFlightStartedAtMs: undefined,
               httpAccepted: false,
               attempts: current.attempts + 1,
-              nextRetryAtMs: Date.now() + backoffDelayForAttempt(current.attempts),
+              parkedByTimeline: options?.keepParked === true ? true : false,
+              nextRetryAtMs: options?.keepParked === true
+                ? Number.POSITIVE_INFINITY
+                : (Date.now() + backoffDelayForAttempt(current.attempts)),
             });
           }
           invalidateScopeSnapshot(scopeKey);
@@ -1210,12 +1214,12 @@ export async function flushReconnectOutboxForScopeKey(
       }
 
       const myGen = entry.attemptGen + 1;
-      const isRetryHttp = entry.dispatchedCount > 0 || entry.everOfflineOrFailed === true;
+      const nextDispatchedCountHttp = entry.dispatchedCount + 1;
       entriesByKey.set(key, {
         ...entry,
         attemptGen: myGen,
-        dispatchedCount: entry.dispatchedCount + 1,
-        ...(isRetryHttp ? { retryAttempted: true } : {}),
+        dispatchedCount: nextDispatchedCountHttp,
+        ...(nextDispatchedCountHttp >= 2 ? { retryAttempted: true } : {}),
         inFlight: true,
         inFlightStartedAtMs: Date.now(),
         lastTransport: 'http',
