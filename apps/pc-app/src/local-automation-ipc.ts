@@ -17,6 +17,7 @@ import {
   type LocalAutomationPhoneKeywordRule,
   type LocalAutomationProximityErrorCode,
   type LocalAutomationProximityPairQrResult,
+  type LocalAutomationProximityStatus,
   type LocalAutomationRuleStatus,
   type LocalAutomationState,
   type LocalAutomationUnavailableReason,
@@ -93,6 +94,7 @@ export interface PcAppLocalAutomationControllerDeps {
   spawnImpl?: LocalAutomationSpawnFn;
   safeStorage?: SafeStorageLike | null;
   runElevatedGrant?: LocalAutomationGrantRunner;
+  openExternalUrl?: (url: string) => Promise<void> | void;
   isRoot?: () => boolean;
   autoStart?: boolean;
   now?: () => number;
@@ -110,6 +112,7 @@ export interface PcAppLocalAutomationController {
   setProximityUnlockEnabled: (enabled: boolean) => Promise<LocalAutomationCommandResult>;
   getProximityPairQr: () => Promise<LocalAutomationProximityPairQrResult>;
   clearProximityPairSecret: () => Promise<LocalAutomationCommandResult>;
+  openBluetoothSettings: () => Promise<{ ok: boolean; error?: string }>;
   testAction: (actions: LocalAutomationAction[]) => Promise<LocalAutomationCommandResult>;
   notifyPcLockState: (locked: boolean) => void;
   registerIpc: (ipcMain: PcAppIpcMainLike) => void;
@@ -132,7 +135,8 @@ interface RpcIncomingEvent {
   bluetoothDevices?: PairedBluetoothDeviceInfo[];
   phoneDevices?: ConnectedPhoneDeviceInfo[];
   ruleStatuses?: LocalAutomationRuleStatus[];
-  status?: LocalAutomationRuleStatus;
+  status?: LocalAutomationRuleStatus | LocalAutomationProximityStatus;
+  proximityStatus?: LocalAutomationProximityStatus | null;
   devices?: unknown[];
   results?: LocalAutomationActionResult[];
   payload?: LocalAutomationNotifySessionEvent;
@@ -145,6 +149,35 @@ interface RpcIncomingEvent {
 
 const MAX_RULE_DEBUG_HITS = 40;
 const MAX_RULE_DEBUG_TEXT_CHARS = 200;
+const MAX_PROXIMITY_DEVICES = 32;
+const MAX_PROXIMITY_DETAIL_CHARS = 240;
+const MAC_BLUETOOTH_SETTINGS_URL = 'x-apple.systempreferences:com.apple.preference.security?Privacy_Bluetooth';
+const WIN_BLUETOOTH_SETTINGS_URL = 'ms-settings:bluetooth';
+
+function sanitizeTextBound(raw: unknown, maxChars = MAX_PROXIMITY_DETAIL_CHARS): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  return [...trimmed].slice(0, maxChars).join('');
+}
+
+function sanitizeProximityStatus(raw: LocalAutomationProximityStatus | null | undefined): LocalAutomationProximityStatus | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const devices = Array.isArray(raw.devices) ? raw.devices.slice(0, MAX_PROXIMITY_DEVICES) : [];
+  const lastEvent = raw.lastEvent && typeof raw.lastEvent === 'object'
+    ? {
+        ...raw.lastEvent,
+        detail: sanitizeTextBound(raw.lastEvent.detail) ?? '',
+      }
+    : null;
+  return {
+    ...raw,
+    bleError: sanitizeTextBound(raw.bleError),
+    bleCompanionName: sanitizeTextBound(raw.bleCompanionName, 128),
+    devices,
+    lastEvent,
+  };
+}
 
 function sanitizeRuleStatus(raw: LocalAutomationRuleStatus): LocalAutomationRuleStatus {
   const hits = Array.isArray(raw.lastRecognizedTexts) ? raw.lastRecognizedTexts : undefined;
@@ -501,11 +534,33 @@ export function createPcAppLocalAutomationController(
   let unavailableReason: LocalAutomationUnavailableReason | null = null;
   let helperPath: string | null = null;
   let running = false;
-  let currentConfig: LocalAutomationConfig = createDefaultLocalAutomationConfig();
+  let configLoadedFromHelper = false;
+  let configLoadedFromDisk = false;
+  const loadInitialConfigFromDisk = (): LocalAutomationConfig => {
+    if (!existsSync(configPath)) return createDefaultLocalAutomationConfig();
+    try {
+      const parsed = JSON.parse(readFileSync(configPath, 'utf8')) as Partial<LocalAutomationConfig>;
+      if (parsed && typeof parsed === 'object') {
+        const base = createDefaultLocalAutomationConfig();
+        configLoadedFromDisk = true;
+        return {
+          ...base,
+          ...parsed,
+          bluetooth: { ...base.bluetooth, ...(parsed.bluetooth ?? {}) },
+          phoneKeywordRules: Array.isArray(parsed.phoneKeywordRules) ? parsed.phoneKeywordRules : base.phoneKeywordRules,
+        };
+      }
+    } catch {
+      // Leave default in memory until helper publishes real state_snapshot.
+    }
+    return createDefaultLocalAutomationConfig();
+  };
+  let currentConfig: LocalAutomationConfig = loadInitialConfigFromDisk();
   let pcLocked = false;
   let bluetoothDevices: PairedBluetoothDeviceInfo[] = [];
   let phoneDevices: ConnectedPhoneDeviceInfo[] = [];
   let ruleStatuses: LocalAutomationRuleStatus[] = [];
+  let proximityStatus: LocalAutomationProximityStatus | null = null;
   let lastError: string | null = null;
   let lastUnlockBlockReason: LocalAutomationUnlockBlockReason | null = null;
   let lastUnlockBlockDetail: string | null = null;
@@ -590,6 +645,7 @@ export function createPcAppLocalAutomationController(
     bluetoothDevices,
     phoneDevices,
     ruleStatuses: [...ruleStatuses],
+    proximityStatus: proximityStatus ? { ...proximityStatus, devices: [...proximityStatus.devices] } : null,
     proximityUnlockEnabled: cachedReadiness.enabled && Boolean(loadStoredToken()),
     proximityUnlock: { ...cachedReadiness },
     proximityUnlockProofPaired: Boolean(loadStoredProofSecret()),
@@ -643,7 +699,10 @@ export function createPcAppLocalAutomationController(
   const handleIncomingEvent = (ev: RpcIncomingEvent): void => {
     if (ev.event === 'state_snapshot') {
       consecutiveCrashes = 0;
-      if (ev.config) currentConfig = ev.config;
+      if (ev.config) {
+        currentConfig = ev.config;
+        configLoadedFromHelper = true;
+      }
       if (typeof ev.pcLocked === 'boolean') pcLocked = ev.pcLocked;
       if (Array.isArray(ev.bluetoothDevices)) bluetoothDevices = ev.bluetoothDevices;
       if (Array.isArray(ev.phoneDevices)) phoneDevices = ev.phoneDevices;
@@ -652,10 +711,16 @@ export function createPcAppLocalAutomationController(
           .filter((s): s is LocalAutomationRuleStatus => Boolean(s && typeof s.ruleId === 'string'))
           .map(sanitizeRuleStatus);
       }
+      if ('proximityStatus' in ev) {
+        proximityStatus = sanitizeProximityStatus(ev.proximityStatus);
+      }
       lastError = null;
       emitChanged();
-    } else if (ev.event === 'rule_status' && ev.status && typeof ev.status.ruleId === 'string') {
-      const nextStatus = sanitizeRuleStatus(ev.status);
+    } else if (ev.event === 'proximity_status' && ev.status && typeof ev.status === 'object') {
+      proximityStatus = sanitizeProximityStatus(ev.status as LocalAutomationProximityStatus);
+      emitChanged();
+    } else if (ev.event === 'rule_status' && ev.status && typeof (ev.status as LocalAutomationRuleStatus).ruleId === 'string') {
+      const nextStatus = sanitizeRuleStatus(ev.status as LocalAutomationRuleStatus);
       const idx = ruleStatuses.findIndex((s) => s.ruleId === nextStatus.ruleId);
       if (idx >= 0) {
         const copy = [...ruleStatuses];
@@ -711,6 +776,7 @@ export function createPcAppLocalAutomationController(
     const active = child;
     child = null;
     running = false;
+    configLoadedFromHelper = false;
     if (active) {
       try {
         active.stdin?.write(`${JSON.stringify({ cmd: 'shutdown' })}\n`);
@@ -960,14 +1026,45 @@ export function createPcAppLocalAutomationController(
     return null;
   };
 
-  const updateConfig = async (config: LocalAutomationConfig): Promise<LocalAutomationCommandResult> => {
+  let configWriteQueue: Promise<unknown> = Promise.resolve();
+  const enqueueConfigWrite = <T,>(task: () => Promise<T>): Promise<T> => {
+    const run = configWriteQueue.then(task, task);
+    configWriteQueue = run.then(() => undefined, () => undefined);
+    return run;
+  };
+
+  const ensureInitialConfigLoaded = async (): Promise<{ ok: true } | { ok: false; error: string }> => {
+    if (configLoadedFromHelper) return { ok: true };
+    if (running) {
+      await sendRpc({ cmd: 'get_state' }).catch(() => {});
+    }
+    if (!configLoadedFromHelper && !configLoadedFromDisk && existsSync(configPath)) {
+      return { ok: false, error: 'config_not_ready' };
+    }
+    return { ok: true };
+  };
+
+  const updateConfig = async (config: LocalAutomationConfig): Promise<LocalAutomationCommandResult> => enqueueConfigWrite(async () => {
     const err = validateBluetoothHysteresis(config);
     if (err) return { ok: false, error: err };
+    const ready = await ensureInitialConfigLoaded();
+    if (!ready.ok) return ready;
+    // Preserve fields owned by independent RPC paths (phoneKeywordRules via upsertRule/deleteRule,
+    // autoUnlockEnabled via setProximityUnlockEnabled) so a stale full-config snapshot can never
+    // clobber a concurrent rule or proximity-unlock update.
+    const mergedConfig: LocalAutomationConfig = {
+      ...config,
+      bluetooth: {
+        ...config.bluetooth,
+        autoUnlockEnabled: currentConfig.bluetooth.autoUnlockEnabled,
+      },
+      phoneKeywordRules: currentConfig.phoneKeywordRules,
+    };
     try {
-      const res = await sendRpc({ cmd: 'update_config', config });
+      const res = await sendRpc({ cmd: 'update_config', config: mergedConfig });
       if (res.ok === false) return { ok: false, error: res.error ?? 'update_failed' };
-      currentConfig = config;
-      if (!config.bluetooth.requireDeviceUnlocked) {
+      currentConfig = mergedConfig;
+      if (!mergedConfig.bluetooth.requireDeviceUnlocked) {
         lastUnlockBlockReason = null;
         lastUnlockBlockDetail = null;
       }
@@ -977,9 +1074,11 @@ export function createPcAppLocalAutomationController(
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : 'update_failed' };
     }
-  };
+  });
 
-  const upsertRule = async (rule: LocalAutomationPhoneKeywordRule): Promise<LocalAutomationCommandResult> => {
+  const upsertRule = async (rule: LocalAutomationPhoneKeywordRule): Promise<LocalAutomationCommandResult> => enqueueConfigWrite(async () => {
+    const ready = await ensureInitialConfigLoaded();
+    if (!ready.ok) return ready;
     try {
       const res = await sendRpc({ cmd: 'upsert_rule', rule });
       if (res.ok === false) return { ok: false, error: res.error ?? 'upsert_failed' };
@@ -994,9 +1093,11 @@ export function createPcAppLocalAutomationController(
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : 'upsert_failed' };
     }
-  };
+  });
 
-  const deleteRule = async (ruleId: string): Promise<LocalAutomationCommandResult> => {
+  const deleteRule = async (ruleId: string): Promise<LocalAutomationCommandResult> => enqueueConfigWrite(async () => {
+    const ready = await ensureInitialConfigLoaded();
+    if (!ready.ok) return ready;
     try {
       const res = await sendRpc({ cmd: 'delete_rule', rule_id: ruleId });
       if (res.ok === false) return { ok: false, error: res.error ?? 'delete_failed' };
@@ -1011,7 +1112,7 @@ export function createPcAppLocalAutomationController(
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : 'delete_failed' };
     }
-  };
+  });
 
   const refreshDevices = async (): Promise<LocalAutomationCommandResult> => {
     await refreshProximityReadiness();
@@ -1071,7 +1172,7 @@ export function createPcAppLocalAutomationController(
     }
   };
 
-  const setProximityUnlockEnabled = async (enabled: boolean): Promise<LocalAutomationCommandResult> => {
+  const setProximityUnlockEnabled = async (enabled: boolean): Promise<LocalAutomationCommandResult> => enqueueConfigWrite(async () => {
     if (!enabled) {
       const actionRes = await postLocalPanelAction({
         action: 'set_local_proximity_unlock',
@@ -1134,7 +1235,7 @@ export function createPcAppLocalAutomationController(
     if (running) restartChildWithCurrentToken();
     else emitChanged();
     return { ok: true, state: buildSnapshot() };
-  };
+  });
 
   const getProximityPairQr = async (): Promise<LocalAutomationProximityPairQrResult> => {
     try {
@@ -1166,9 +1267,27 @@ export function createPcAppLocalAutomationController(
     clearStoredProofSecret();
     lastUnlockBlockReason = null;
     lastUnlockBlockDetail = null;
+    proximityStatus = null;
     if (running) restartChildWithCurrentToken();
     else emitChanged();
     return { ok: true, state: buildSnapshot() };
+  };
+
+  const openBluetoothSettings = async (): Promise<{ ok: boolean; error?: string }> => {
+    const targetUrl = platform === 'darwin'
+      ? MAC_BLUETOOTH_SETTINGS_URL
+      : platform === 'win32'
+        ? WIN_BLUETOOTH_SETTINGS_URL
+        : null;
+    if (!targetUrl || !deps.openExternalUrl) {
+      return { ok: false, error: 'unsupported_platform' };
+    }
+    try {
+      await deps.openExternalUrl(targetUrl);
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : 'open_settings_failed' };
+    }
   };
 
   const testAction = async (actions: LocalAutomationAction[]): Promise<LocalAutomationCommandResult> => {
@@ -1206,6 +1325,7 @@ export function createPcAppLocalAutomationController(
       PC_APP_LOCAL_AUTOMATION_CHANNELS.setProximityUnlockEnabled,
       PC_APP_LOCAL_AUTOMATION_CHANNELS.getProximityPairQr,
       PC_APP_LOCAL_AUTOMATION_CHANNELS.clearProximityPairSecret,
+      PC_APP_LOCAL_AUTOMATION_CHANNELS.openBluetoothSettings,
       PC_APP_LOCAL_AUTOMATION_CHANNELS.testAction,
     ]) {
       ipcMain.removeHandler?.(ch);
@@ -1242,6 +1362,10 @@ export function createPcAppLocalAutomationController(
       assertTrusted(event);
       return clearProximityPairSecret();
     });
+    ipcMain.handle(PC_APP_LOCAL_AUTOMATION_CHANNELS.openBluetoothSettings, async (event) => {
+      assertTrusted(event);
+      return openBluetoothSettings();
+    });
     ipcMain.handle(PC_APP_LOCAL_AUTOMATION_CHANNELS.testAction, async (event, actions) => {
       assertTrusted(event);
       return testAction(Array.isArray(actions) ? (actions as LocalAutomationAction[]) : []);
@@ -1259,6 +1383,7 @@ export function createPcAppLocalAutomationController(
       PC_APP_LOCAL_AUTOMATION_CHANNELS.setProximityUnlockEnabled,
       PC_APP_LOCAL_AUTOMATION_CHANNELS.getProximityPairQr,
       PC_APP_LOCAL_AUTOMATION_CHANNELS.clearProximityPairSecret,
+      PC_APP_LOCAL_AUTOMATION_CHANNELS.openBluetoothSettings,
       PC_APP_LOCAL_AUTOMATION_CHANNELS.testAction,
     ]) {
       ipcMain.removeHandler?.(ch);
@@ -1291,6 +1416,7 @@ export function createPcAppLocalAutomationController(
     setProximityUnlockEnabled,
     getProximityPairQr,
     clearProximityPairSecret,
+    openBluetoothSettings,
     testAction,
     notifyPcLockState,
     registerIpc,

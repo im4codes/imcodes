@@ -226,9 +226,10 @@ describe('PC App local-automation IPC controller', () => {
       PC_APP_LOCAL_AUTOMATION_CHANNELS.setProximityUnlockEnabled,
       PC_APP_LOCAL_AUTOMATION_CHANNELS.getProximityPairQr,
       PC_APP_LOCAL_AUTOMATION_CHANNELS.clearProximityPairSecret,
+      PC_APP_LOCAL_AUTOMATION_CHANNELS.openBluetoothSettings,
       PC_APP_LOCAL_AUTOMATION_CHANNELS.testAction,
     ];
-    expect(handlers.size).toBe(9);
+    expect(handlers.size).toBe(10);
     for (const ch of channels) {
       await expect(handlers.get(ch)!({ senderFrame: null } as PcAppIpcInvokeEventLike)).rejects.toThrow(
         'untrusted_local_automation_ipc_sender',
@@ -750,6 +751,273 @@ describe('PC App local-automation IPC controller', () => {
     expect(st?.lastRecognizedTexts).toHaveLength(40);
     expect([...(st?.lastRecognizedTexts?.[0]?.text ?? '')]).toHaveLength(200);
     expect(st?.lastOrientation).toBe('landscape_left');
+    controller.stop();
+  });
+
+  it('forwards proximity_status with bounded fields and opens Bluetooth privacy settings on macOS', async () => {
+    const changedSnapshots: LocalAutomationState[] = [];
+    const openedUrls: string[] = [];
+    let emitFromChild: ((ev: Record<string, unknown>) => void) | null = null;
+    const controller = createPcAppLocalAutomationController({
+      isTrustedSender: () => true,
+      userDataDir: tempDir,
+      helperBinaryPath: helperBin,
+      platform: 'darwin',
+      safeStorage: createFakeSafeStorage(),
+      openExternalUrl: async (url) => {
+        openedUrls.push(url);
+      },
+      sendToRenderer: (channel, payload) => {
+        if (channel === PC_APP_LOCAL_AUTOMATION_CHANNELS.changed) {
+          changedSnapshots.push(payload as LocalAutomationState);
+        }
+      },
+      spawnImpl: () => createFakeChild((cmd, emitEvent) => {
+        emitFromChild = emitEvent;
+        if (cmd.cmd === 'get_state') {
+          emitEvent({
+            event: 'state_snapshot',
+            id: cmd.id,
+            config: createDefaultLocalAutomationConfig(),
+            pcLocked: true,
+            bluetoothDevices: [],
+            phoneDevices: [],
+            ruleStatuses: [],
+            proximityStatus: null,
+          });
+        }
+      }),
+      autoStart: true,
+    });
+    await controller.getState();
+
+    emitFromChild?.({
+      event: 'proximity_status',
+      status: {
+        pcLocked: true,
+        bleState: 'unauthorized',
+        bleError: 'x'.repeat(300),
+        bleCompanionSeen: true,
+        bleCompanionRssi: -55,
+        bleCompanionLastSeenMs: 1700000001000,
+        bleCompanionVerified: true,
+        bleCompanionName: 'iPhone 16 BLE',
+        armedForLock: false,
+        weakStreak: 0,
+        weakThresholdCount: 3,
+        nearStreak: 1,
+        nearThresholdCount: 2,
+        cooldownRemainingSec: 15,
+        devices: Array.from({ length: 40 }, (_, i) => ({
+          id: `dev-${i}`,
+          name: `Dev ${i}`,
+          source: 'classic',
+          connected: false,
+          rssi: null,
+          verdict: 'lost',
+          inLockList: true,
+          inUnlockList: true,
+        })),
+        lastEvent: {
+          kind: 'unlock_blocked',
+          atMs: 1700000002000,
+          ok: false,
+          detail: 'd'.repeat(300),
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const ps = changedSnapshots.at(-1)?.proximityStatus;
+    expect(ps?.bleState).toBe('unauthorized');
+    expect(ps?.bleError?.length).toBe(240);
+    expect(ps?.devices).toHaveLength(32);
+    expect(ps?.lastEvent?.detail.length).toBe(240);
+
+    const openRes = await controller.openBluetoothSettings();
+    expect(openRes).toEqual({ ok: true });
+    expect(openedUrls).toEqual(['x-apple.systempreferences:com.apple.preference.security?Privacy_Bluetooth']);
+
+    await controller.clearProximityPairSecret();
+    expect((await controller.getState()).proximityStatus).toBeNull();
+    controller.stop();
+
+    const linuxController = createPcAppLocalAutomationController({
+      isTrustedSender: () => true,
+      userDataDir: tempDir,
+      helperBinaryPath: helperBin,
+      platform: 'linux',
+      safeStorage: createFakeSafeStorage(),
+      openExternalUrl: async () => {},
+      autoStart: false,
+    });
+    expect(await linuxController.openBluetoothSettings()).toEqual({
+      ok: false,
+      error: 'unsupported_platform',
+    });
+  });
+
+  it('serializes concurrent setProximityUnlockEnabled and updateConfig at the IPC controller boundary', async () => {
+    let resolveGrant!: (res: { ok: true; stdout: string }) => void;
+    const order: string[] = [];
+    const { fetchImpl } = createMockLocalPanelFetch();
+    const runElevatedGrant = vi.fn(() => {
+      order.push('grant:start');
+      return new Promise<{ ok: true; stdout: string }>((resolve) => {
+        resolveGrant = resolve;
+      });
+    });
+
+    const controller = createPcAppLocalAutomationController({
+      isTrustedSender: () => true,
+      userDataDir: tempDir,
+      helperBinaryPath: helperBin,
+      edgeBinaryPath: edgeBin,
+      fetchImpl,
+      safeStorage: createFakeSafeStorage(),
+      runElevatedGrant,
+      isRoot: () => false,
+      spawnImpl: () => createFakeChild((cmd, emitEvent) => {
+        if (cmd.cmd === 'update_config') {
+          const cfg = cmd.config as LocalAutomationConfig;
+          order.push(`update_config:${cfg.bluetooth.lockThresholdDbm}:${cfg.bluetooth.autoUnlockEnabled}`);
+          emitEvent({ event: 'ack', id: cmd.id, ok: true });
+        } else if (cmd.cmd === 'get_state') {
+          emitEvent({ event: 'ack', id: cmd.id, ok: true });
+        }
+      }),
+      autoStart: true,
+    });
+
+    const pEnable = controller.setProximityUnlockEnabled(true);
+    const updatedCfg = createDefaultLocalAutomationConfig();
+    updatedCfg.bluetooth.lockThresholdDbm = -70;
+    const pUpdate = controller.updateConfig(updatedCfg);
+
+    await new Promise((r) => setTimeout(r, 20));
+    expect(order).toEqual(['grant:start']);
+
+    resolveGrant({ ok: true, stdout: JSON.stringify({ ok: true, grant: 'grant-serial-1' }) });
+    const [enableRes, updateRes] = await Promise.all([pEnable, pUpdate]);
+    expect(enableRes.ok).toBe(true);
+    expect(updateRes.ok).toBe(true);
+    expect(order[0]).toBe('grant:start');
+    // Both changes MUST survive: updateConfig preserves autoUnlockEnabled=true set by setProximityUnlockEnabled.
+    expect(order.at(-1)).toBe('update_config:-70:true');
+    const finalState = await controller.getState();
+    expect(finalState.config.bluetooth.lockThresholdDbm).toBe(-70);
+    expect(finalState.config.bluetooth.autoUnlockEnabled).toBe(true);
+    controller.stop();
+  });
+
+  it('preserves phoneKeywordRules when a stale Bluetooth updateConfig races with upsertRule', async () => {
+    let resolveRuleAck!: () => void;
+    const ruleAckWait = new Promise<void>((resolve) => {
+      resolveRuleAck = resolve;
+    });
+    const controller = createPcAppLocalAutomationController({
+      isTrustedSender: () => true,
+      userDataDir: tempDir,
+      helperBinaryPath: helperBin,
+      safeStorage: createFakeSafeStorage(),
+      spawnImpl: () => createFakeChild((cmd, emitEvent) => {
+        if (cmd.cmd === 'upsert_rule') {
+          void ruleAckWait.then(() => emitEvent({ event: 'ack', id: cmd.id, ok: true }));
+        } else if (cmd.cmd === 'update_config' || cmd.cmd === 'get_state') {
+          emitEvent({ event: 'ack', id: cmd.id, ok: true });
+        }
+      }),
+      autoStart: true,
+    });
+
+    const staleCfgBeforeRule = (await controller.getState()).config;
+    staleCfgBeforeRule.bluetooth.enabled = true;
+
+    const pRule = controller.upsertRule({
+      id: 'rule-keep-1',
+      name: 'Keep me',
+      enabled: true,
+      devicePlatform: 'android',
+      deviceId: 'phone-1',
+      keywords: ['confirm'],
+      excludeKeywords: [],
+      matchMode: 'contains',
+      detectionMode: 'ui_text',
+      scanRegion: 'full',
+      checkIntervalSec: 3,
+      cooldownSec: 5,
+      pauseWhenPcLocked: true,
+      actions: [],
+    });
+    const pBtToggle = controller.updateConfig(staleCfgBeforeRule);
+
+    await new Promise((r) => setTimeout(r, 15));
+    resolveRuleAck();
+    const [ruleRes, btRes] = await Promise.all([pRule, pBtToggle]);
+    expect(ruleRes.ok).toBe(true);
+    expect(btRes.ok).toBe(true);
+    const finalState = await controller.getState();
+    expect(finalState.config.bluetooth.enabled).toBe(true);
+    expect(finalState.config.phoneKeywordRules.map((r) => r.id)).toEqual(['rule-keep-1']);
+    controller.stop();
+  });
+
+  it('waits for initial helper state_snapshot before merging cold-start updateConfig so saved rules and allowlists survive', async () => {
+    const savedOnHelper = createDefaultLocalAutomationConfig();
+    savedOnHelper.bluetooth.lockDeviceIds = ['08:c7:b5:41:69:72'];
+    savedOnHelper.bluetooth.lockThresholdDbm = -72;
+    savedOnHelper.bluetooth.autoUnlockEnabled = true;
+    savedOnHelper.phoneKeywordRules = [{
+      id: 'rule-disk-1',
+      name: 'Existing rule',
+      enabled: true,
+      devicePlatform: 'android',
+      deviceId: 'phone-1',
+      keywords: ['ok'],
+      excludeKeywords: [],
+      matchMode: 'contains',
+      detectionMode: 'ui_text',
+      scanRegion: 'full',
+      checkIntervalSec: 3,
+      cooldownSec: 5,
+      pauseWhenPcLocked: true,
+      actions: [],
+    }];
+
+    let helperCfg = structuredClone(savedOnHelper);
+    const receivedUpdates: LocalAutomationConfig[] = [];
+    const controller = createPcAppLocalAutomationController({
+      isTrustedSender: () => true,
+      userDataDir: tempDir,
+      helperBinaryPath: helperBin,
+      safeStorage: createFakeSafeStorage(),
+      spawnImpl: () => createFakeChild((cmd, emitEvent) => {
+        if (cmd.cmd === 'get_state') {
+          // Simulate helper finishing slow startup enumeration before emitting state_snapshot.
+          setTimeout(() => {
+            emitEvent({ event: 'state_snapshot', id: cmd.id, config: structuredClone(helperCfg), pcLocked: false });
+          }, 25);
+        } else if (cmd.cmd === 'update_config') {
+          helperCfg = structuredClone(cmd.config as LocalAutomationConfig);
+          receivedUpdates.push(structuredClone(helperCfg));
+          emitEvent({ event: 'ack', id: cmd.id, ok: true });
+        }
+      }),
+      autoStart: true,
+    });
+
+    // Cold-start updateConfig carrying default empty rules + caller's selected device/threshold.
+    const coldUpdate = createDefaultLocalAutomationConfig();
+    coldUpdate.bluetooth.enabled = true;
+    coldUpdate.bluetooth.lockDeviceIds = ['08:c7:b5:41:69:72'];
+    coldUpdate.bluetooth.lockThresholdDbm = -72;
+    const res = await controller.updateConfig(coldUpdate);
+    expect(res.ok).toBe(true);
+    expect(receivedUpdates).toHaveLength(1);
+    expect(receivedUpdates[0].bluetooth.enabled).toBe(true);
+    expect(receivedUpdates[0].bluetooth.lockDeviceIds).toEqual(['08:c7:b5:41:69:72']);
+    expect(receivedUpdates[0].bluetooth.lockThresholdDbm).toBe(-72);
+    expect(receivedUpdates[0].bluetooth.autoUnlockEnabled).toBe(true);
+    expect(receivedUpdates[0].phoneKeywordRules.map((r) => r.id)).toEqual(['rule-disk-1']);
     controller.stop();
   });
 });

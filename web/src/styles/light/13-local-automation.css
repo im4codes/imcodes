@@ -448,3 +448,36 @@ html[data-theme="light"] .btn.desktop-local-automation-btn:hover:not(:disabled) 
   border-color: rgba(2, 132, 199, 0.45);
   color: #0284c7;
 }
+
+/* Proximity diagnostics inspector */
+html[data-theme="light"] .la-prox-inspector {
+  border-color: rgba(15, 23, 42, 0.12);
+  background: #f8fafc;
+}
+
+html[data-theme="light"] .la-prox-title-row,
+html[data-theme="light"] .la-prox-device-name {
+  color: #0f172a;
+}
+
+html[data-theme="light"] .la-prox-beacon-card {
+  border-color: rgba(2, 132, 199, 0.25);
+  background: #e0f2fe;
+}
+
+html[data-theme="light"] .la-prox-device-row {
+  border-color: rgba(15, 23, 42, 0.1);
+  background: #ffffff;
+}
+
+html[data-theme="light"] .la-prox-alert.is-ok {
+  border-color: rgba(5, 150, 105, 0.3);
+  background: #ecfdf5;
+  color: #065f46;
+}
+
+html[data-theme="light"] .la-prox-alert.is-err {
+  border-color: rgba(220, 38, 38, 0.3);
+  background: #fef2f2;
+  color: #991b1b;
+}

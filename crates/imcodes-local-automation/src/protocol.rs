@@ -1,7 +1,7 @@
 //! JSON-RPC stdio protocol types shared with `apps/pc-app`.
 
 use crate::actions::{ActionExecutionResult, NotifySessionEvent};
-use crate::bluetooth::PairedBluetoothDevice;
+use crate::bluetooth::{PairedBluetoothDevice, ProximityStatus};
 use crate::config::{AutomationAction, LocalAutomationConfig, PhoneKeywordRule};
 use crate::keyword_watcher::{DetectionSource, KeywordMatch, RecognizedTextEntry};
 use crate::phone::ios_remote_pairing::IosWifiPairMode;
@@ -101,6 +101,11 @@ pub enum RpcEvent {
         phone_devices: Vec<PhoneDeviceInfo>,
         #[serde(default)]
         rule_statuses: Vec<RuleStatus>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proximity_status: Option<ProximityStatus>,
+    },
+    ProximityStatus {
+        status: ProximityStatus,
     },
     RuleStatus {
         status: RuleStatus,

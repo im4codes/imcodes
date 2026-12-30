@@ -1368,6 +1368,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         mainWindow.webContents.send?.(channel, payload);
       }
     },
+    openExternalUrl: deps.openExternal,
     autoStart: true,
     ...(deps.localAutomationDeps ?? {}),
   });

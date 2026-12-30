@@ -240,6 +240,7 @@ export interface PcAppLocalAutomationBridge {
   setProximityUnlockEnabled?: (enabled: boolean) => Promise<LocalAutomationCommandResult>;
   getProximityPairQr?: () => Promise<LocalAutomationProximityPairQrResult>;
   clearProximityPairSecret?: () => Promise<LocalAutomationCommandResult>;
+  openBluetoothSettings?: () => Promise<{ ok: boolean; error?: string }>;
   testAction?: (actions: LocalAutomationAction[]) => Promise<LocalAutomationCommandResult>;
   onChanged?: (listener: (state: LocalAutomationState) => void) => () => void;
   onNotifySession?: (listener: (payload: LocalAutomationNotifySessionEvent) => void) => () => void;

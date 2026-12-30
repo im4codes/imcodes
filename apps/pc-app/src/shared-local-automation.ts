@@ -8,6 +8,7 @@ import type {
   PC_APP_LOCAL_AUTOMATION_CHANNELS as SharedLocalAutomationChannelsMap,
   LocalAutomationAction,
   LocalAutomationActionResult,
+  LocalAutomationBleState,
   LocalAutomationBluetoothConfig,
   LocalAutomationBtLockMode,
   LocalAutomationCommandResult,
@@ -19,8 +20,13 @@ import type {
   LocalAutomationPhoneGestureKind,
   LocalAutomationPhoneKeywordRule,
   LocalAutomationPhonePlatform,
+  LocalAutomationProximityDeviceStatus,
+  LocalAutomationProximityDeviceVerdict,
   LocalAutomationProximityErrorCode,
+  LocalAutomationProximityEventKind,
+  LocalAutomationProximityLastEvent,
   LocalAutomationProximityPairQrResult,
+  LocalAutomationProximityStatus,
   LocalAutomationRecognizedTextEntry,
   LocalAutomationRuleStatus,
   LocalAutomationScanRegion,
@@ -48,6 +54,7 @@ export type {
   ConnectedPhoneDeviceInfo,
   LocalAutomationAction,
   LocalAutomationActionResult,
+  LocalAutomationBleState,
   LocalAutomationBluetoothConfig,
   LocalAutomationBtLockMode,
   LocalAutomationCommandResult,
@@ -59,8 +66,13 @@ export type {
   LocalAutomationPhoneGestureKind,
   LocalAutomationPhoneKeywordRule,
   LocalAutomationPhonePlatform,
+  LocalAutomationProximityDeviceStatus,
+  LocalAutomationProximityDeviceVerdict,
   LocalAutomationProximityErrorCode,
+  LocalAutomationProximityEventKind,
+  LocalAutomationProximityLastEvent,
   LocalAutomationProximityPairQrResult,
+  LocalAutomationProximityStatus,
   LocalAutomationRecognizedTextEntry,
   LocalAutomationRuleStatus,
   LocalAutomationScanRegion,
@@ -78,6 +90,7 @@ export interface SharedLocalAutomationValues {
   PC_APP_LOCAL_AUTOMATION_CHANNELS: LocalAutomationChannelsMap;
   LOCAL_AUTOMATION_OPEN_EVENT: string;
   LOCAL_AUTOMATION_OPEN_PENDING_KEY: string;
+  BLE_COMPANION_DEVICE_ID: string;
   LOCAL_AUTOMATION_DEFAULTS: LocalAutomationDefaultsMap;
 }
 
@@ -85,6 +98,7 @@ interface RawSharedLocalAutomationModule {
   PC_APP_LOCAL_AUTOMATION_CHANNELS?: Record<string, unknown>;
   LOCAL_AUTOMATION_OPEN_EVENT?: unknown;
   LOCAL_AUTOMATION_OPEN_PENDING_KEY?: unknown;
+  BLE_COMPANION_DEVICE_ID?: unknown;
   LOCAL_AUTOMATION_DEFAULTS?: Record<string, unknown>;
   createDefaultLocalAutomationConfig?: () => LocalAutomationConfig;
   createDefaultBluetoothConfig?: () => LocalAutomationBluetoothConfig;
@@ -157,6 +171,10 @@ function parseSharedPayload(
   if (!openPendingKey) {
     throw new Error(`Invalid LOCAL_AUTOMATION_OPEN_PENDING_KEY in ${sourceLabel}`);
   }
+  const bleCompanionDeviceId = typeof payload?.BLE_COMPANION_DEVICE_ID === 'string'
+    && payload.BLE_COMPANION_DEVICE_ID.trim()
+    ? payload.BLE_COMPANION_DEVICE_ID.trim()
+    : 'ble:imcodes-companion';
   if (!payload?.LOCAL_AUTOMATION_DEFAULTS || typeof payload.LOCAL_AUTOMATION_DEFAULTS !== 'object') {
     throw new Error(`Invalid LOCAL_AUTOMATION_DEFAULTS in ${sourceLabel}`);
   }
@@ -168,6 +186,7 @@ function parseSharedPayload(
     ) as unknown as LocalAutomationChannelsMap,
     LOCAL_AUTOMATION_OPEN_EVENT: openEvent,
     LOCAL_AUTOMATION_OPEN_PENDING_KEY: openPendingKey,
+    BLE_COMPANION_DEVICE_ID: bleCompanionDeviceId,
     LOCAL_AUTOMATION_DEFAULTS: Object.freeze({ ...payload.LOCAL_AUTOMATION_DEFAULTS }) as unknown as LocalAutomationDefaultsMap,
   };
 }
@@ -275,6 +294,7 @@ const LOADED_SHARED_LOCAL_AUTOMATION = resolveLoadedSharedLocalAutomation();
 export const PC_APP_LOCAL_AUTOMATION_CHANNELS = LOADED_SHARED_LOCAL_AUTOMATION.values.PC_APP_LOCAL_AUTOMATION_CHANNELS;
 export const LOCAL_AUTOMATION_OPEN_EVENT = LOADED_SHARED_LOCAL_AUTOMATION.values.LOCAL_AUTOMATION_OPEN_EVENT;
 export const LOCAL_AUTOMATION_OPEN_PENDING_KEY = LOADED_SHARED_LOCAL_AUTOMATION.values.LOCAL_AUTOMATION_OPEN_PENDING_KEY;
+export const BLE_COMPANION_DEVICE_ID = LOADED_SHARED_LOCAL_AUTOMATION.values.BLE_COMPANION_DEVICE_ID;
 export const LOCAL_AUTOMATION_DEFAULTS = LOADED_SHARED_LOCAL_AUTOMATION.values.LOCAL_AUTOMATION_DEFAULTS;
 export const createDefaultLocalAutomationConfig = LOADED_SHARED_LOCAL_AUTOMATION.createDefaultLocalAutomationConfig;
 export const createDefaultBluetoothConfig = LOADED_SHARED_LOCAL_AUTOMATION.createDefaultBluetoothConfig;

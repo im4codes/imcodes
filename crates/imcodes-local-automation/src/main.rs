@@ -3,10 +3,14 @@
 use imcodes_local_automation::actions::{
     execute_actions, ActionContext, DefaultActionHost, NotifySessionEvent,
 };
-use imcodes_local_automation::ble_proof_client::BtleplugProofClient;
+use imcodes_local_automation::ble_proof_client::{
+    merge_ble_companion_device, BleCompanionSnapshot, BlePresenceMonitor, BleScannerState,
+    BtleplugProofClient,
+};
 use imcodes_local_automation::bluetooth::{
     effective_proximity_actions, list_paired_bluetooth_devices, PairedBluetoothDevice,
-    ProximityEvent, ProximityStateMachine,
+    ProximityEvaluation, ProximityEvent, ProximityEventKind, ProximityLastEvent,
+    ProximityStateMachine, ProximityStatus, ProximityUnlockSource,
 };
 use imcodes_local_automation::config::{
     load_config, save_config_atomic, DetectionMode, LocalAutomationConfig, PhoneKeywordRule,
@@ -27,8 +31,8 @@ use imcodes_local_automation::phone::{
 use imcodes_local_automation::protocol::{RpcCommand, RpcEvent, RuleStatus};
 use imcodes_local_automation::screen_lock;
 use imcodes_local_automation::unlock_proof::{
-    parse_secret_base64url, verify_device_unlocked, DefaultUsbUnlockVerifier, UnlockGateResult,
-    UNLOCK_BLOCKED_PHONE_LOCKED, UNLOCK_BLOCKED_PROOF_FAILED,
+    parse_secret_base64url, verify_device_unlocked_for_source, DefaultUsbUnlockVerifier,
+    UnlockGateResult, UNLOCK_BLOCKED_PHONE_LOCKED, UNLOCK_BLOCKED_PROOF_FAILED,
 };
 use std::collections::HashMap;
 use std::io::Read;
@@ -95,6 +99,17 @@ fn now_epoch_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+fn update_proximity_status(
+    tx: &mpsc::UnboundedSender<RpcEvent>,
+    last: &mut Option<ProximityStatus>,
+    next: ProximityStatus,
+) {
+    if last.as_ref() != Some(&next) {
+        *last = Some(next.clone());
+        emit_event(tx, RpcEvent::ProximityStatus { status: next });
+    }
 }
 
 fn update_rule_status(
@@ -384,8 +399,21 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
     });
 
     let mut pc_locked = screen_lock::is_pc_locked().unwrap_or(false);
-    let mut bt_devices: Vec<PairedBluetoothDevice> =
-        list_paired_bluetooth_devices().await.unwrap_or_default();
+    let mut ble_monitor = BlePresenceMonitor::new();
+    let has_pair_secret = unlock_proof_secret.is_some();
+    let mut last_ble_snapshot = BleCompanionSnapshot {
+        ble_state: if cfg.bluetooth.enabled {
+            BleScannerState::Ready
+        } else {
+            BleScannerState::Disabled
+        },
+        ..Default::default()
+    };
+    let mut bt_devices: Vec<PairedBluetoothDevice> = merge_ble_companion_device(
+        list_paired_bluetooth_devices().await.unwrap_or_default(),
+        &last_ble_snapshot,
+        has_pair_secret,
+    );
     let mut phone_devices: Vec<PhoneDeviceInfo> = list_all_phones(&android, &ios).await;
     let mut proximity = ProximityStateMachine::new();
     let mut watcher = KeywordWatcherState::new();
@@ -400,6 +428,22 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
         Result<IosWifiPairingResult, String>,
     )>();
     let mut active_pair_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut last_proximity_event: Option<ProximityLastEvent> = None;
+    let init_status = proximity.build_status(
+        &cfg.bluetooth,
+        &bt_devices,
+        pc_locked,
+        Instant::now(),
+        last_ble_snapshot.ble_state.as_str(),
+        last_ble_snapshot.ble_error.clone(),
+        last_ble_snapshot.seen,
+        last_ble_snapshot.rssi,
+        last_ble_snapshot.last_seen_ms,
+        last_ble_snapshot.verified,
+        last_ble_snapshot.peripheral_name.clone(),
+        last_proximity_event.clone(),
+    );
+    let mut last_proximity_status: Option<ProximityStatus> = Some(init_status.clone());
     const PHONE_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
     const PC_LOCK_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -412,6 +456,7 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
             bluetooth_devices: bt_devices.clone(),
             phone_devices: phone_devices.clone(),
             rule_statuses: rule_statuses.values().cloned().collect(),
+            proximity_status: Some(init_status),
         },
     );
 
@@ -437,6 +482,21 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                 };
                 match cmd {
                     RpcCommand::GetState { id } => {
+                        let status = proximity.build_status(
+                            &cfg.bluetooth,
+                            &bt_devices,
+                            pc_locked,
+                            Instant::now(),
+                            last_ble_snapshot.ble_state.as_str(),
+                            last_ble_snapshot.ble_error.clone(),
+                            last_ble_snapshot.seen,
+                            last_ble_snapshot.rssi,
+                            last_ble_snapshot.last_seen_ms,
+                            last_ble_snapshot.verified,
+                            last_ble_snapshot.peripheral_name.clone(),
+                            last_proximity_event.clone(),
+                        );
+                        last_proximity_status = Some(status.clone());
                         emit_event(&ev_tx, RpcEvent::StateSnapshot {
                             id,
                             config: cfg.clone(),
@@ -444,12 +504,41 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                             bluetooth_devices: bt_devices.clone(),
                             phone_devices: phone_devices.clone(),
                             rule_statuses: rule_statuses.values().cloned().collect(),
+                            proximity_status: Some(status),
                         });
                     }
                     RpcCommand::UpdateConfig { id, mut config } => {
                         match config.validate_and_normalize().and_then(|_| save_config_atomic(&cfg_path, &config)) {
                             Ok(()) => {
+                                let bt_enabled_changed = config.bluetooth.enabled != cfg.bluetooth.enabled;
                                 cfg = config;
+                                if bt_enabled_changed {
+                                    if cfg.bluetooth.enabled {
+                                        ble_monitor.reset_pause();
+                                    } else {
+                                        ble_monitor.stop().await;
+                                        last_ble_snapshot = BleCompanionSnapshot {
+                                            ble_state: BleScannerState::Disabled,
+                                            ..Default::default()
+                                        };
+                                    }
+                                    last_bt_poll = Instant::now() - Duration::from_secs(60);
+                                }
+                                let next_status = proximity.build_status(
+                                    &cfg.bluetooth,
+                                    &bt_devices,
+                                    pc_locked,
+                                    Instant::now(),
+                                    last_ble_snapshot.ble_state.as_str(),
+                                    last_ble_snapshot.ble_error.clone(),
+                                    last_ble_snapshot.seen,
+                                    last_ble_snapshot.rssi,
+                                    last_ble_snapshot.last_seen_ms,
+                                    last_ble_snapshot.verified,
+                                    last_ble_snapshot.peripheral_name.clone(),
+                                    last_proximity_event.clone(),
+                                );
+                                update_proximity_status(&ev_tx, &mut last_proximity_status, next_status);
                                 if has_unmatched_enabled_rule(&cfg.phone_keyword_rules, &phone_devices) {
                                     let refreshed = list_all_phones(&android, &ios).await;
                                     last_phone_refresh = Instant::now();
@@ -510,8 +599,38 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                         }
                     }
                     RpcCommand::RefreshDevices { id } => {
-                        bt_devices = list_paired_bluetooth_devices().await.unwrap_or_default();
+                        ble_monitor.reset_pause();
+                        // Enumerate Classic Bluetooth first so the BLE snapshot is captured right before merging.
+                        let classic = list_paired_bluetooth_devices().await.unwrap_or_default();
+                        let verify_timeout = Duration::from_millis(
+                            cfg.bluetooth.device_unlock_proof_timeout_ms.clamp(1_000, 10_000),
+                        );
+                        ble_monitor
+                            .poll(
+                                cfg.bluetooth.enabled,
+                                unlock_proof_secret.as_ref(),
+                                verify_timeout,
+                                now_epoch_ms(),
+                            )
+                            .await;
+                        last_ble_snapshot = ble_monitor.last_snapshot(now_epoch_ms());
+                        bt_devices = merge_ble_companion_device(classic, &last_ble_snapshot, has_pair_secret);
                         phone_devices = list_all_phones(&android, &ios).await;
+                        let next_status = proximity.build_status(
+                            &cfg.bluetooth,
+                            &bt_devices,
+                            pc_locked,
+                            Instant::now(),
+                            last_ble_snapshot.ble_state.as_str(),
+                            last_ble_snapshot.ble_error.clone(),
+                            last_ble_snapshot.seen,
+                            last_ble_snapshot.rssi,
+                            last_ble_snapshot.last_seen_ms,
+                            last_ble_snapshot.verified,
+                            last_ble_snapshot.peripheral_name.clone(),
+                            last_proximity_event.clone(),
+                        );
+                        update_proximity_status(&ev_tx, &mut last_proximity_status, next_status);
                         emit_event(&ev_tx, RpcEvent::BluetoothDevices { id: id.clone(), devices: bt_devices.clone() });
                         emit_event(&ev_tx, RpcEvent::PhoneDevices { id, devices: phone_devices.clone() });
                     }
@@ -536,6 +655,21 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                                     emit_event(&ev_tx, RpcEvent::ActionResult { id: None, trigger: ctx.trigger, results });
                                 }
                             }
+                            let next_status = proximity.build_status(
+                                &cfg.bluetooth,
+                                &bt_devices,
+                                pc_locked,
+                                Instant::now(),
+                                last_ble_snapshot.ble_state.as_str(),
+                                last_ble_snapshot.ble_error.clone(),
+                                last_ble_snapshot.seen,
+                                last_ble_snapshot.rssi,
+                                last_ble_snapshot.last_seen_ms,
+                                last_ble_snapshot.verified,
+                                last_ble_snapshot.peripheral_name.clone(),
+                                last_proximity_event.clone(),
+                            );
+                            update_proximity_status(&ev_tx, &mut last_proximity_status, next_status);
                         }
                         emit_event(&ev_tx, RpcEvent::Ack { id, ok: true, error: None });
                     }
@@ -548,6 +682,59 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                             matched_bbox: Some([0.4, 0.4, 0.2, 0.1]),
                         };
                         let results = execute_actions(&actions, &ctx, &host).await;
+                        if let Some(unlock_res) = results.iter().find(|r| r.action_type == "unlock_pc") {
+                            last_proximity_event = Some(ProximityLastEvent {
+                                kind: if unlock_res.ok {
+                                    ProximityEventKind::UnlockTriggered
+                                } else {
+                                    ProximityEventKind::UnlockError
+                                },
+                                at_ms: now_epoch_ms(),
+                                ok: unlock_res.ok,
+                                detail: format!("manual_test: {}", unlock_res.detail),
+                            });
+                            let next_status = proximity.build_status(
+                                &cfg.bluetooth,
+                                &bt_devices,
+                                pc_locked,
+                                Instant::now(),
+                                last_ble_snapshot.ble_state.as_str(),
+                                last_ble_snapshot.ble_error.clone(),
+                                last_ble_snapshot.seen,
+                                last_ble_snapshot.rssi,
+                                last_ble_snapshot.last_seen_ms,
+                                last_ble_snapshot.verified,
+                                last_ble_snapshot.peripheral_name.clone(),
+                                last_proximity_event.clone(),
+                            );
+                            update_proximity_status(&ev_tx, &mut last_proximity_status, next_status);
+                        } else if let Some(lock_res) = results.iter().find(|r| r.action_type == "lock_pc") {
+                            last_proximity_event = Some(ProximityLastEvent {
+                                kind: if lock_res.ok {
+                                    ProximityEventKind::LockTriggered
+                                } else {
+                                    ProximityEventKind::LockError
+                                },
+                                at_ms: now_epoch_ms(),
+                                ok: lock_res.ok,
+                                detail: format!("manual_test: {}", lock_res.detail),
+                            });
+                            let next_status = proximity.build_status(
+                                &cfg.bluetooth,
+                                &bt_devices,
+                                pc_locked,
+                                Instant::now(),
+                                last_ble_snapshot.ble_state.as_str(),
+                                last_ble_snapshot.ble_error.clone(),
+                                last_ble_snapshot.seen,
+                                last_ble_snapshot.rssi,
+                                last_ble_snapshot.last_seen_ms,
+                                last_ble_snapshot.verified,
+                                last_ble_snapshot.peripheral_name.clone(),
+                                last_proximity_event.clone(),
+                            );
+                            update_proximity_status(&ev_tx, &mut last_proximity_status, next_status);
+                        }
                         emit_event(&ev_tx, RpcEvent::ActionResult { id, trigger: "manual_test".into(), results });
                     }
                     RpcCommand::PairIosWifi {
@@ -689,78 +876,199 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                     }
                 }
 
-                // Bluetooth proximity poll.
+                // Bluetooth proximity poll (Classic BT first, then paired BLE companion scanner
+                // so the BLE snapshot reflects live freshness right at evaluation time).
                 if cfg.bluetooth.enabled && now.saturating_duration_since(last_bt_poll) >= Duration::from_millis(cfg.bluetooth.poll_interval_ms) {
                     last_bt_poll = now;
-                    match list_paired_bluetooth_devices().await {
-                        Ok(list) => {
-                            bt_devices = list;
-                            if let Some(ev) = proximity.evaluate(&cfg.bluetooth, &bt_devices, pc_locked, now) {
-                                if ev == ProximityEvent::Unlock && cfg.bluetooth.require_device_unlocked {
-                                    match verify_device_unlocked(
-                                        &cfg.bluetooth,
-                                        &bt_devices,
-                                        &phone_devices,
-                                        unlock_proof_secret.as_ref(),
-                                        &usb_unlock_verifier,
-                                        &ble_unlock_verifier,
-                                    )
-                                    .await
-                                    {
-                                        UnlockGateResult::Allowed => {}
-                                        UnlockGateResult::BlockedPhoneLocked => {
-                                            emit_event(
-                                                &ev_tx,
-                                                RpcEvent::ProximityUnlockBlocked {
-                                                    reason: "phone_locked".into(),
-                                                    detail: UNLOCK_BLOCKED_PHONE_LOCKED.into(),
-                                                },
-                                            );
-                                            emit_event(
-                                                &ev_tx,
-                                                RpcEvent::Log {
-                                                    level: "info".into(),
-                                                    message: UNLOCK_BLOCKED_PHONE_LOCKED.into(),
-                                                },
-                                            );
-                                            continue;
-                                        }
-                                        UnlockGateResult::BlockedProofFailed(reason) => {
-                                            emit_event(
-                                                &ev_tx,
-                                                RpcEvent::ProximityUnlockBlocked {
-                                                    reason: "proof_failed".into(),
-                                                    detail: format!("{UNLOCK_BLOCKED_PROOF_FAILED}:{reason}"),
-                                                },
-                                            );
-                                            emit_event(
-                                                &ev_tx,
-                                                RpcEvent::Log {
-                                                    level: "warn".into(),
-                                                    message: format!("{UNLOCK_BLOCKED_PROOF_FAILED}:{reason}"),
-                                                },
-                                            );
-                                            continue;
-                                        }
-                                    }
-                                }
-                                let trigger = match ev {
-                                    ProximityEvent::Lock => "bluetooth_away",
-                                    ProximityEvent::Unlock => "bluetooth_near",
-                                };
-                                let actions = effective_proximity_actions(ev, &cfg.bluetooth);
-                                let ctx = ActionContext {
-                                    trigger: trigger.to_string(),
-                                    ..Default::default()
-                                };
-                                let results = execute_actions(&actions, &ctx, &host).await;
-                                emit_event(&ev_tx, RpcEvent::ActionResult { id: None, trigger: trigger.to_string(), results });
-                            }
-                        }
+                    let classic_res = list_paired_bluetooth_devices().await;
+                    let classic_poll_ok = classic_res.is_ok();
+                    let classic = match classic_res {
+                        Ok(list) => list,
                         Err(err) => {
                             emit_event(&ev_tx, RpcEvent::Log { level: "warn".into(), message: err });
+                            bt_devices
+                                .iter()
+                                .filter(|d| {
+                                    d.id.trim().to_ascii_lowercase()
+                                        != imcodes_local_automation::bluetooth::BLE_COMPANION_DEVICE_ID
+                                })
+                                .cloned()
+                                .collect()
+                        }
+                    };
+                    let verify_timeout = Duration::from_millis(
+                        cfg.bluetooth.device_unlock_proof_timeout_ms.clamp(1_000, 10_000),
+                    );
+                    ble_monitor
+                        .poll(
+                            true,
+                            unlock_proof_secret.as_ref(),
+                            verify_timeout,
+                            now_epoch_ms(),
+                        )
+                        .await;
+                    last_ble_snapshot = ble_monitor.last_snapshot(now_epoch_ms());
+                    let merged = merge_ble_companion_device(classic, &last_ble_snapshot, has_pair_secret);
+                    if merged != bt_devices {
+                        bt_devices = merged;
+                        emit_event(&ev_tx, RpcEvent::BluetoothDevices { id: None, devices: bt_devices.clone() });
+                    }
+                    let ble_presence = Some(last_ble_snapshot.as_presence());
+                    if let Some(eval_res) = proximity.evaluate_poll(&cfg.bluetooth, &bt_devices, classic_poll_ok, pc_locked, now, ble_presence) {
+                        let (ev, triggering_bt_id, allow_usb_fast_path, is_ble_unlock) = match eval_res {
+                            ProximityEvaluation::Lock => (ProximityEvent::Lock, None, false, false),
+                            ProximityEvaluation::Unlock(ProximityUnlockSource::BleCompanion) => {
+                                // BLE-triggered unlock MUST verify the BLE companion's own fresh proof;
+                                // never accept an unrelated unlocked USB phone plugged into the PC.
+                                (ProximityEvent::Unlock, None, false, true)
+                            }
+                            ProximityEvaluation::Unlock(ProximityUnlockSource::Classic(dev_id)) => {
+                                (ProximityEvent::Unlock, Some(dev_id), true, false)
+                            }
+                        };
+                        let mut blocked_unlock = false;
+                        if ev == ProximityEvent::Unlock && cfg.bluetooth.require_device_unlocked {
+                            match verify_device_unlocked_for_source(
+                                &cfg.bluetooth,
+                                &bt_devices,
+                                &phone_devices,
+                                unlock_proof_secret.as_ref(),
+                                &usb_unlock_verifier,
+                                &ble_unlock_verifier,
+                                triggering_bt_id.as_deref(),
+                                allow_usb_fast_path,
+                            )
+                            .await
+                            {
+                                UnlockGateResult::Allowed => {}
+                                UnlockGateResult::BlockedPhoneLocked => {
+                                    blocked_unlock = true;
+                                    last_proximity_event = Some(ProximityLastEvent {
+                                        kind: ProximityEventKind::UnlockBlocked,
+                                        at_ms: now_epoch_ms(),
+                                        ok: false,
+                                        detail: UNLOCK_BLOCKED_PHONE_LOCKED.into(),
+                                    });
+                                    emit_event(
+                                        &ev_tx,
+                                        RpcEvent::ProximityUnlockBlocked {
+                                            reason: "phone_locked".into(),
+                                            detail: UNLOCK_BLOCKED_PHONE_LOCKED.into(),
+                                        },
+                                    );
+                                    emit_event(
+                                        &ev_tx,
+                                        RpcEvent::Log {
+                                            level: "info".into(),
+                                            message: UNLOCK_BLOCKED_PHONE_LOCKED.into(),
+                                        },
+                                    );
+                                }
+                                UnlockGateResult::BlockedProofFailed(reason) => {
+                                    blocked_unlock = true;
+                                    let detail = format!("{UNLOCK_BLOCKED_PROOF_FAILED}:{reason}");
+                                    last_proximity_event = Some(ProximityLastEvent {
+                                        kind: ProximityEventKind::UnlockBlocked,
+                                        at_ms: now_epoch_ms(),
+                                        ok: false,
+                                        detail: detail.clone(),
+                                    });
+                                    emit_event(
+                                        &ev_tx,
+                                        RpcEvent::ProximityUnlockBlocked {
+                                            reason: "proof_failed".into(),
+                                            detail: detail.clone(),
+                                        },
+                                    );
+                                    emit_event(
+                                        &ev_tx,
+                                        RpcEvent::Log {
+                                            level: "warn".into(),
+                                            message: detail,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        if !blocked_unlock && is_ble_unlock {
+                            // Re-check BLE sighting and RSSI freshness right before executing unlock
+                            // in case proof verification pushed the observation past its expiry window.
+                            let pre_exec_ble = ble_monitor.last_snapshot(now_epoch_ms());
+                            if !imcodes_local_automation::ble_proof_client::ble_snapshot_allows_unlock(
+                                &pre_exec_ble,
+                                cfg.bluetooth.unlock_threshold_dbm,
+                            ) {
+                                blocked_unlock = true;
+                                last_ble_snapshot = pre_exec_ble;
+                                let detail = format!("{UNLOCK_BLOCKED_PROOF_FAILED}:ble_observation_stale");
+                                last_proximity_event = Some(ProximityLastEvent {
+                                    kind: ProximityEventKind::UnlockBlocked,
+                                    at_ms: now_epoch_ms(),
+                                    ok: false,
+                                    detail: detail.clone(),
+                                });
+                                emit_event(
+                                    &ev_tx,
+                                    RpcEvent::ProximityUnlockBlocked {
+                                        reason: "proof_failed".into(),
+                                        detail: detail.clone(),
+                                    },
+                                );
+                                emit_event(
+                                    &ev_tx,
+                                    RpcEvent::Log {
+                                        level: "warn".into(),
+                                        message: detail,
+                                    },
+                                );
+                            }
+                        }
+                        if !blocked_unlock {
+                            let trigger = match ev {
+                                ProximityEvent::Lock => "bluetooth_away",
+                                ProximityEvent::Unlock => "bluetooth_near",
+                            };
+                            let actions = effective_proximity_actions(ev, &cfg.bluetooth);
+                            let ctx = ActionContext {
+                                trigger: trigger.to_string(),
+                                ..Default::default()
+                            };
+                            let results = execute_actions(&actions, &ctx, &host).await;
+                            let failed = results.iter().find(|r| !r.ok);
+                            let detail = failed
+                                .map(|r| format!("{}: {}", r.action_type, r.detail))
+                                .or_else(|| results.first().map(|r| r.detail.clone()))
+                                .unwrap_or_else(|| trigger.to_string());
+                            let kind = match (ev, failed.is_none()) {
+                                (ProximityEvent::Lock, true) => ProximityEventKind::LockTriggered,
+                                (ProximityEvent::Lock, false) => ProximityEventKind::LockError,
+                                (ProximityEvent::Unlock, true) => ProximityEventKind::UnlockTriggered,
+                                (ProximityEvent::Unlock, false) => ProximityEventKind::UnlockError,
+                            };
+                            last_proximity_event = Some(ProximityLastEvent {
+                                kind,
+                                at_ms: now_epoch_ms(),
+                                ok: failed.is_none(),
+                                detail,
+                            });
+                            emit_event(&ev_tx, RpcEvent::ActionResult { id: None, trigger: trigger.to_string(), results });
                         }
                     }
+                    let next_status = proximity.build_status(
+                        &cfg.bluetooth,
+                        &bt_devices,
+                        pc_locked,
+                        now,
+                        last_ble_snapshot.ble_state.as_str(),
+                        last_ble_snapshot.ble_error.clone(),
+                        last_ble_snapshot.seen,
+                        last_ble_snapshot.rssi,
+                        last_ble_snapshot.last_seen_ms,
+                        last_ble_snapshot.verified,
+                        last_ble_snapshot.peripheral_name.clone(),
+                        last_proximity_event.clone(),
+                    );
+                    update_proximity_status(&ev_tx, &mut last_proximity_status, next_status);
                 }
 
                 // Periodic phone refresh when at least one keyword rule is enabled.
@@ -922,6 +1230,7 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
         handle.abort();
         let _ = handle.await;
     }
+    ble_monitor.stop().await;
     ios_raw.shutdown().await;
     drop(host);
     drop(ev_tx);

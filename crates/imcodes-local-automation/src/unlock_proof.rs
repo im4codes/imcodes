@@ -385,18 +385,60 @@ pub async fn verify_device_unlocked(
     usb_verifier: &dyn UsbUnlockVerifier,
     ble_verifier: &dyn BleUnlockProofVerifier,
 ) -> UnlockGateResult {
+    verify_device_unlocked_for_source(
+        cfg,
+        bt_devices,
+        phone_devices,
+        unlock_proof_secret,
+        usb_verifier,
+        ble_verifier,
+        None,
+        true,
+    )
+    .await
+}
+
+/// Source-scoped unlock gate:
+/// - When triggered by the BLE companion (`allow_usb_fast_path == false`), ALWAYS
+///   verify the BLE companion's own fresh cryptographic proof (never bypass via an
+///   unrelated unlocked USB phone plugged into the PC).
+/// - When triggered by a specific Classic device (`triggering_bt_id == Some(id)`),
+///   only accept a USB phone matching that specific triggering device.
+#[allow(clippy::too_many_arguments)]
+pub async fn verify_device_unlocked_for_source(
+    cfg: &BluetoothProximityConfig,
+    bt_devices: &[PairedBluetoothDevice],
+    phone_devices: &[PhoneDeviceInfo],
+    unlock_proof_secret: Option<&[u8; PROXIMITY_SECRET_LEN]>,
+    usb_verifier: &dyn UsbUnlockVerifier,
+    ble_verifier: &dyn BleUnlockProofVerifier,
+    triggering_bt_id: Option<&str>,
+    allow_usb_fast_path: bool,
+) -> UnlockGateResult {
     if !cfg.require_device_unlocked {
         return UnlockGateResult::Allowed;
     }
     let timeout = Duration::from_millis(cfg.device_unlock_proof_timeout_ms.clamp(1_000, 10_000));
 
-    // 1) USB fast path only for a connected phone matching the selected unlock device.
-    if let Some(phone) = find_matching_usb_phone(cfg, bt_devices, phone_devices) {
-        match usb_verifier.check_phone_unlocked(phone, timeout).await {
-            Some(true) => return UnlockGateResult::Allowed,
-            Some(false) => return UnlockGateResult::BlockedPhoneLocked,
-            None => {
-                // Inconclusive USB probe (e.g. iOS): fall through to BLE proof.
+    // 1) USB fast path only when allowed and matching the triggering unlock device.
+    if allow_usb_fast_path {
+        let scoped_cfg;
+        let match_cfg = if let Some(bt_id) = triggering_bt_id {
+            scoped_cfg = BluetoothProximityConfig {
+                unlock_device_ids: vec![bt_id.to_string()],
+                ..cfg.clone()
+            };
+            &scoped_cfg
+        } else {
+            cfg
+        };
+        if let Some(phone) = find_matching_usb_phone(match_cfg, bt_devices, phone_devices) {
+            match usb_verifier.check_phone_unlocked(phone, timeout).await {
+                Some(true) => return UnlockGateResult::Allowed,
+                Some(false) => return UnlockGateResult::BlockedPhoneLocked,
+                None => {
+                    // Inconclusive USB probe (e.g. iOS): fall through to BLE proof.
+                }
             }
         }
     }

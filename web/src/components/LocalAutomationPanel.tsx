@@ -19,8 +19,20 @@ import { fetchChannelSessionOptions } from '../api/channels.js';
 import type { WorkPlanSessionOption } from '../api/work-plans.js';
 import { getPcAppBridge, type PcAppLocalAutomationBridge } from '../native-platform.js';
 import { buildQrMatrixPath } from '../util/qr-svg.js';
+import { LocalAutomationProximityInspector } from './LocalAutomationProximityInspector.js';
 import { LocalAutomationRuleInspector } from './LocalAutomationRuleInspector.js';
 import { ActionListEditor } from './local-automation/ActionListEditor.js';
+import { ScanRegionEditor } from './local-automation/ScanRegionEditor.js';
+import {
+  enqueueBridgeConfigMutation,
+  getSharedConfigMutationState,
+  mergeConfirmedBluetoothFields,
+  reconcileAfterSharedQueueDrain,
+  recordConfirmedConfigMutation,
+  recordConfirmedProximityToggle,
+  resolveIncomingStateWithShared,
+  type SharedConfigMutationState,
+} from './local-automation/config-mutation-queue.js';
 import {
   BluetoothIcon,
   CheckIcon,
@@ -85,6 +97,7 @@ export function LocalAutomationPanel({
   const serverNamesRef = useRef(serverNamesById);
   serverNamesRef.current = serverNamesById;
   const [draftConfig, setDraftConfig] = useState<LocalAutomationConfig>(createDefaultLocalAutomationConfig);
+  const [pendingToggleOverrides, setPendingToggleOverrides] = useState<Partial<Record<'enabled' | 'requireDeviceUnlocked', boolean>>>({});
   const [editingRule, setEditingRule] = useState<LocalAutomationPhoneKeywordRule | null>(null);
   const [keywordsText, setKeywordsText] = useState('');
   const [excludeText, setExcludeText] = useState('');
@@ -92,39 +105,100 @@ export function LocalAutomationPanel({
   const [refreshing, setRefreshing] = useState(false);
   const [togglingUnlock, setTogglingUnlock] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [testingUnlock, setTestingUnlock] = useState(false);
   const [statusMsg, setStatusMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [copiedCli, setCopiedCli] = useState(false);
   const [pairQr, setPairQr] = useState<{ uri: string; pcId: string; pcName: string } | null>(null);
   const [pairBusy, setPairBusy] = useState(false);
+  const [configReady, setConfigReady] = useState<boolean>(() => Boolean(bridge && getSharedConfigMutationState(bridge).confirmedConfig));
+  const mountedRef = useRef(true);
   const draftDirtyRef = useRef(false);
   const initialConfigLoadedRef = useRef(false);
+  const savedConfigRef = useRef<LocalAutomationConfig | null>(null);
+  const proximityUnlockEnabledRef = useRef(false);
+
+  const enqueueConfigMutation = useCallback((task: (shared: SharedConfigMutationState) => Promise<void>): Promise<void> => {
+    if (!bridge) return Promise.resolve();
+    return enqueueBridgeConfigMutation(bridge, task);
+  }, [bridge]);
+
+  const clearPendingToggle = useCallback((field: 'enabled' | 'requireDeviceUnlocked', value: boolean) => {
+    if (!mountedRef.current) return;
+    setPendingToggleOverrides((prev) => {
+      if (prev[field] !== value) return prev;
+      const next = { ...prev };
+      delete next[field];
+      return next;
+    });
+  }, []);
 
   const updateDraftConfig = useCallback((next: LocalAutomationConfig) => {
     draftDirtyRef.current = true;
     setDraftConfig(next);
   }, []);
 
-  const applyIncomingState = useCallback((next: LocalAutomationState, opts?: { forceConfig?: boolean }) => {
-    setState(next);
-    const shouldReplaceConfig = opts?.forceConfig || !initialConfigLoadedRef.current || !draftDirtyRef.current;
-    if (shouldReplaceConfig) {
-      setDraftConfig(next.config);
+  const applyIncomingState = useCallback((
+    next: LocalAutomationState,
+    opts?: { forceConfig?: boolean; preserveSharedIfNewer?: boolean },
+  ) => {
+    const shared = bridge ? getSharedConfigMutationState(bridge) : null;
+    const { effectiveConfig, effectiveProxEnabled } = resolveIncomingStateWithShared(
+      shared,
+      next,
+      opts?.preserveSharedIfNewer,
+    );
+    savedConfigRef.current = effectiveConfig;
+    proximityUnlockEnabledRef.current = effectiveProxEnabled;
+    if (!mountedRef.current) return;
+    setState({ ...next, config: effectiveConfig, proximityUnlockEnabled: effectiveProxEnabled });
+    setConfigReady(true);
+    if (opts?.forceConfig || !initialConfigLoadedRef.current || !draftDirtyRef.current) {
+      setDraftConfig(effectiveConfig);
       draftDirtyRef.current = false;
     }
     initialConfigLoadedRef.current = true;
-  }, []);
+  }, [bridge]);
 
   useEffect(() => {
-    if (!bridge?.getState) return;
+    mountedRef.current = true;
+    if (!bridge?.getState) return () => { mountedRef.current = false; };
     let cancelled = false;
+    const shared = getSharedConfigMutationState(bridge);
+    const startSeq = shared.mutationSeq;
+    const hadInFlight = shared.inFlightCount > 0;
     void bridge.getState().then((next) => {
-      if (!cancelled && next) applyIncomingState(next);
+      if (cancelled || !next) return;
+      applyIncomingState(next, {
+        preserveSharedIfNewer: shared.mutationSeq !== startSeq || shared.inFlightCount > 0,
+      });
     }).catch(() => {});
+    if (hadInFlight) {
+      void shared.queue.then(() => {
+        if (cancelled || !mountedRef.current) return;
+        reconcileAfterSharedQueueDrain(shared, {
+          applyState: (st) => applyIncomingState(st, { forceConfig: !draftDirtyRef.current }),
+          applyConfirmedConfig: (confirmed, proxEnabled) => {
+            savedConfigRef.current = confirmed;
+            if (proxEnabled !== null) proximityUnlockEnabledRef.current = proxEnabled;
+            setDraftConfig((prev) => ({
+              ...prev,
+              bluetooth: {
+                ...prev.bluetooth,
+                enabled: confirmed.bluetooth.enabled,
+                requireDeviceUnlocked: confirmed.bluetooth.requireDeviceUnlocked,
+                autoUnlockEnabled: confirmed.bluetooth.autoUnlockEnabled,
+              },
+            }));
+          },
+        });
+      });
+    }
     const unsub = bridge.onChanged?.((next) => {
-      if (next) applyIncomingState(next);
+      if (next) applyIncomingState(next, { preserveSharedIfNewer: shared.inFlightCount > 0 });
     });
     return () => {
       cancelled = true;
+      mountedRef.current = false;
       unsub?.();
     };
   }, [bridge, applyIncomingState]);
@@ -224,74 +298,176 @@ export function LocalAutomationPanel({
     });
   };
 
+  const hasConfirmedConfig = () => Boolean(configReady || savedConfigRef.current || (bridge && getSharedConfigMutationState(bridge).confirmedConfig));
+
   const handleSaveConfig = async () => {
-    if (!bridge.updateConfig) return;
+    if (!bridge.updateConfig || !hasConfirmedConfig()) return;
     if (thresholdInvalid) {
       setStatusMsg({ type: 'err', text: t('local_automation.error_threshold_hysteresis') });
       return;
     }
-    setSaving(true);
+    const snapshotDraft = draftConfig;
+    return enqueueConfigMutation(async (shared) => {
+      if (mountedRef.current) { setSaving(true); setStatusMsg(null); }
+      try {
+        const configToSave = mergeConfirmedBluetoothFields(snapshotDraft, shared, savedConfigRef.current, proximityUnlockEnabledRef.current);
+        const res = await bridge.updateConfig!(configToSave);
+        if (res.ok) {
+          recordConfirmedConfigMutation(shared, res.state?.config ?? configToSave, res.state);
+          if (res.state) applyIncomingState(res.state, { forceConfig: true });
+          else { savedConfigRef.current = configToSave; draftDirtyRef.current = false; }
+          if (mountedRef.current) setStatusMsg({ type: 'ok', text: t('local_automation.saved') });
+        } else if (mountedRef.current) setStatusMsg({ type: 'err', text: res.error });
+      } catch (error) {
+        if (mountedRef.current) setStatusMsg({ type: 'err', text: error instanceof Error ? error.message : 'update_failed' });
+      } finally {
+        if (mountedRef.current) setSaving(false);
+      }
+    });
+  };
+
+  // Persist a single Bluetooth toggle immediately through the bridge-scoped serial config
+  // mutation queue (shared across unmount/remount and with handleSaveConfig and
+  // handleToggleProximityUnlock). Optimistic visual feedback lives in pendingToggleOverrides
+  // so queued full Saves never re-write an unconfirmed toggle that fails and rolls back.
+  const handlePersistBluetoothToggle = (
+    field: 'enabled' | 'requireDeviceUnlocked',
+    nextValue: boolean,
+  ) => {
+    if (!bridge.updateConfig) {
+      setDraftConfig((prev) => ({
+        ...prev,
+        bluetooth: { ...prev.bluetooth, [field]: nextValue },
+      }));
+      draftDirtyRef.current = true;
+      return Promise.resolve();
+    }
+    if (!hasConfirmedConfig()) return Promise.resolve();
+    setPendingToggleOverrides((prev) => ({ ...prev, [field]: nextValue }));
+    return enqueueConfigMutation(async (shared) => {
+      const baseConfig = shared.confirmedConfig ?? savedConfigRef.current ?? state?.config ?? draftConfig;
+      const confirmedAutoUnlock = shared.proximityUnlockEnabled ?? proximityUnlockEnabledRef.current;
+      const nextConfig: LocalAutomationConfig = {
+        ...baseConfig,
+        bluetooth: {
+          ...baseConfig.bluetooth,
+          [field]: nextValue,
+          autoUnlockEnabled: confirmedAutoUnlock,
+        },
+      };
+      if (mountedRef.current) {
+        setSaving(true);
+        setStatusMsg(null);
+      }
+      try {
+        const res = await bridge.updateConfig!(nextConfig);
+        if (res.ok) {
+          const confirmed = res.state?.config ?? nextConfig;
+          recordConfirmedConfigMutation(shared, confirmed, res.state);
+          savedConfigRef.current = confirmed;
+          if (res.state) {
+            proximityUnlockEnabledRef.current = res.state.proximityUnlockEnabled;
+            if (mountedRef.current) {
+              if (draftDirtyRef.current) {
+                setState(res.state);
+                setDraftConfig((prev) => ({
+                  ...prev,
+                  bluetooth: { ...prev.bluetooth, [field]: confirmed.bluetooth[field] },
+                }));
+              } else {
+                applyIncomingState(res.state, { forceConfig: true });
+              }
+            }
+          } else if (mountedRef.current) {
+            setDraftConfig((prev) => ({
+              ...prev,
+              bluetooth: { ...prev.bluetooth, [field]: confirmed.bluetooth[field] },
+            }));
+          }
+          clearPendingToggle(field, nextValue);
+          if (mountedRef.current) {
+            setStatusMsg({ type: 'ok', text: t('local_automation.saved') });
+          }
+        } else {
+          clearPendingToggle(field, nextValue);
+          if (mountedRef.current) {
+            setStatusMsg({ type: 'err', text: res.error });
+          }
+        }
+      } catch (error) {
+        clearPendingToggle(field, nextValue);
+        if (mountedRef.current) {
+          setStatusMsg({ type: 'err', text: error instanceof Error ? error.message : 'update_failed' });
+        }
+      } finally {
+        if (mountedRef.current) setSaving(false);
+      }
+    });
+  };
+
+  const handleTestUnlockLink = async () => {
+    if (!bridge.testAction) return;
+    setTestingUnlock(true);
     setStatusMsg(null);
     try {
-      const configToSave: LocalAutomationConfig = state
-        ? {
-            ...draftConfig,
-            bluetooth: {
-              ...draftConfig.bluetooth,
-              autoUnlockEnabled: state.proximityUnlockEnabled,
-            },
-          }
-        : draftConfig;
-      const res = await bridge.updateConfig(configToSave);
+      const res = await bridge.testAction([{ type: 'unlock_pc' }]);
       if (res.ok) {
-        if (res.state) applyIncomingState(res.state, { forceConfig: true });
-        else draftDirtyRef.current = false;
-        setStatusMsg({ type: 'ok', text: t('local_automation.saved') });
+        if (res.state) setState(res.state);
+        const failed = (res.results ?? []).filter((r) => !r.ok);
+        setStatusMsg(
+          failed.length === 0
+            ? { type: 'ok', text: t('local_automation.proximity_diag.test_unlock_ok') }
+            : { type: 'err', text: failed.map((f) => `${f.actionType}: ${f.detail}`).join('; ') },
+        );
       } else {
         setStatusMsg({ type: 'err', text: res.error });
       }
     } finally {
-      setSaving(false);
+      setTestingUnlock(false);
+    }
+  };
+
+  const handleOpenBtSettings = async () => {
+    if (!bridge.openBluetoothSettings) return;
+    const res = await bridge.openBluetoothSettings();
+    if (!res.ok && res.error) {
+      setStatusMsg({ type: 'err', text: res.error });
     }
   };
 
   const handleToggleProximityUnlock = async (nextEnabled: boolean) => {
-    if (!bridge.setProximityUnlockEnabled) return;
-    setTogglingUnlock(true);
-    setStatusMsg(null);
-    try {
-      const res = await bridge.setProximityUnlockEnabled(nextEnabled);
-      if (res.ok) {
-        if (res.state) {
-          if (draftDirtyRef.current) {
-            setState(res.state);
-            setDraftConfig((prev) => ({
-              ...prev,
-              bluetooth: { ...prev.bluetooth, autoUnlockEnabled: nextEnabled },
-            }));
-          } else {
-            applyIncomingState(res.state, { forceConfig: true });
+    if (!bridge.setProximityUnlockEnabled || !hasConfirmedConfig()) return;
+    return enqueueConfigMutation(async (shared) => {
+      if (mountedRef.current) { setTogglingUnlock(true); setStatusMsg(null); }
+      try {
+        const res = await bridge.setProximityUnlockEnabled!(nextEnabled);
+        if (res.ok) {
+          const recorded = recordConfirmedProximityToggle(shared, nextEnabled, res.state, savedConfigRef.current);
+          const nextProx = recorded.proximityUnlockEnabled;
+          proximityUnlockEnabledRef.current = nextProx;
+          if (recorded.confirmedConfig) savedConfigRef.current = recorded.confirmedConfig;
+          if (res.state && mountedRef.current) {
+            if (draftDirtyRef.current) {
+              setState(res.state);
+              setDraftConfig((prev) => ({ ...prev, bluetooth: { ...prev.bluetooth, autoUnlockEnabled: nextProx } }));
+            } else applyIncomingState(res.state, { forceConfig: true });
+          } else if (mountedRef.current) {
+            setDraftConfig((prev) => ({ ...prev, bluetooth: { ...prev.bluetooth, autoUnlockEnabled: nextProx } }));
           }
-        } else {
-          setDraftConfig((prev) => ({
-            ...prev,
-            bluetooth: { ...prev.bluetooth, autoUnlockEnabled: nextEnabled },
-          }));
+          if (mountedRef.current) {
+            setStatusMsg({ type: 'ok', text: t(nextEnabled ? 'local_automation.proximity_unlock_enabled' : 'local_automation.proximity_unlock_disabled') });
+          }
+        } else if (mountedRef.current) {
+          const key = `local_automation.proximity_error.${res.error}`;
+          const translated = t(key);
+          setStatusMsg({ type: 'err', text: translated === key ? res.error : translated });
         }
-        setStatusMsg({
-          type: 'ok',
-          text: nextEnabled
-            ? t('local_automation.proximity_unlock_enabled')
-            : t('local_automation.proximity_unlock_disabled'),
-        });
-      } else {
-        const key = `local_automation.proximity_error.${res.error}`;
-        const translated = t(key);
-        setStatusMsg({ type: 'err', text: translated === key ? res.error : translated });
+      } catch (error) {
+        if (mountedRef.current) setStatusMsg({ type: 'err', text: error instanceof Error ? error.message : 'request_failed' });
+      } finally {
+        if (mountedRef.current) setTogglingUnlock(false);
       }
-    } finally {
-      setTogglingUnlock(false);
-    }
+    });
   };
 
   const handleGeneratePairQr = async () => {
@@ -373,44 +549,77 @@ export function LocalAutomationPanel({
         ),
       ),
     };
-    setSaving(true);
-    setStatusMsg(null);
-    try {
-      const res = await bridge.upsertRule(nextRule);
-      if (res.ok) {
-        if (res.state) applyIncomingState(res.state);
-        setEditingRule(null);
-        setStatusMsg({ type: 'ok', text: t('local_automation.rule_saved') });
-      } else {
-        setStatusMsg({ type: 'err', text: res.error });
+    return enqueueConfigMutation(async (shared) => {
+      if (mountedRef.current) { setSaving(true); setStatusMsg(null); }
+      try {
+        const res = await bridge.upsertRule!(nextRule);
+        if (res.ok) {
+          const baseCfg = shared.confirmedConfig ?? savedConfigRef.current ?? state?.config ?? draftConfig;
+          const idx = baseCfg.phoneKeywordRules.findIndex((r) => r.id === nextRule.id);
+          const nextRules = [...baseCfg.phoneKeywordRules];
+          if (idx >= 0) nextRules[idx] = nextRule;
+          else nextRules.push(nextRule);
+          const confirmed = res.state?.config ?? { ...baseCfg, phoneKeywordRules: nextRules };
+          recordConfirmedConfigMutation(shared, confirmed, res.state);
+          savedConfigRef.current = confirmed;
+          if (mountedRef.current) {
+            if (res.state) applyIncomingState(res.state);
+            else setDraftConfig((prev) => ({ ...prev, phoneKeywordRules: confirmed.phoneKeywordRules }));
+            setEditingRule(null);
+            setStatusMsg({ type: 'ok', text: t('local_automation.rule_saved') });
+          }
+        } else if (mountedRef.current) setStatusMsg({ type: 'err', text: res.error });
+      } finally {
+        if (mountedRef.current) setSaving(false);
       }
-    } finally {
-      setSaving(false);
-    }
+    });
   };
 
   const handleDeleteRule = async (ruleId: string) => {
     if (!bridge.deleteRule) return;
-    setSaving(true);
-    setStatusMsg(null);
-    try {
-      const res = await bridge.deleteRule(ruleId);
-      if (res.ok) {
-        if (res.state) applyIncomingState(res.state);
-        if (editingRule?.id === ruleId) setEditingRule(null);
-      } else {
-        setStatusMsg({ type: 'err', text: res.error });
+    return enqueueConfigMutation(async (shared) => {
+      if (mountedRef.current) { setSaving(true); setStatusMsg(null); }
+      try {
+        const res = await bridge.deleteRule!(ruleId);
+        if (res.ok) {
+          const baseCfg = shared.confirmedConfig ?? savedConfigRef.current ?? state?.config ?? draftConfig;
+          const confirmed = res.state?.config ?? {
+            ...baseCfg,
+            phoneKeywordRules: baseCfg.phoneKeywordRules.filter((r) => r.id !== ruleId),
+          };
+          recordConfirmedConfigMutation(shared, confirmed, res.state);
+          savedConfigRef.current = confirmed;
+          if (mountedRef.current) {
+            if (res.state) applyIncomingState(res.state);
+            else setDraftConfig((prev) => ({ ...prev, phoneKeywordRules: confirmed.phoneKeywordRules }));
+            if (editingRule?.id === ruleId) setEditingRule(null);
+          }
+        } else if (mountedRef.current) setStatusMsg({ type: 'err', text: res.error });
+      } finally {
+        if (mountedRef.current) setSaving(false);
       }
-    } finally {
-      setSaving(false);
-    }
+    });
   };
 
   const handleToggleRuleEnabled = async (rule: LocalAutomationPhoneKeywordRule) => {
     if (!bridge.upsertRule) return;
-    const res = await bridge.upsertRule({ ...rule, enabled: !rule.enabled });
-    if (res.ok && res.state) applyIncomingState(res.state);
-    else if (!res.ok) setStatusMsg({ type: 'err', text: res.error });
+    const toggledRule: LocalAutomationPhoneKeywordRule = { ...rule, enabled: !rule.enabled };
+    return enqueueConfigMutation(async (shared) => {
+      const res = await bridge.upsertRule!(toggledRule);
+      if (res.ok) {
+        const baseCfg = shared.confirmedConfig ?? savedConfigRef.current ?? state?.config ?? draftConfig;
+        const confirmed = res.state?.config ?? {
+          ...baseCfg,
+          phoneKeywordRules: baseCfg.phoneKeywordRules.map((r) => (r.id === toggledRule.id ? toggledRule : r)),
+        };
+        recordConfirmedConfigMutation(shared, confirmed, res.state);
+        savedConfigRef.current = confirmed;
+        if (mountedRef.current) {
+          if (res.state) applyIncomingState(res.state);
+          else setDraftConfig((prev) => ({ ...prev, phoneKeywordRules: confirmed.phoneKeywordRules }));
+        }
+      } else if (mountedRef.current) setStatusMsg({ type: 'err', text: res.error });
+    });
   };
 
   const handleTestActions = async (actions: LocalAutomationAction[]) => {
@@ -489,11 +698,13 @@ export function LocalAutomationPanel({
               <input
                 type="checkbox"
                 class="la-switch-input"
-                checked={bt.enabled}
-                onChange={(e) => updateDraftConfig({
-                  ...draftConfig,
-                  bluetooth: { ...bt, enabled: (e.currentTarget as HTMLInputElement).checked },
-                })}
+                data-testid="la-bt-enabled-toggle"
+                disabled={!configReady}
+                checked={pendingToggleOverrides.enabled ?? bt.enabled}
+                onChange={(e) => void handlePersistBluetoothToggle(
+                  'enabled',
+                  (e.currentTarget as HTMLInputElement).checked,
+                )}
               />
               <span>{t('local_automation.enabled')}</span>
             </label>
@@ -645,7 +856,7 @@ export function LocalAutomationPanel({
                 type="checkbox"
                 class="la-switch-input"
                 data-testid="la-proximity-unlock-toggle"
-                disabled={togglingUnlock}
+                disabled={!configReady || togglingUnlock}
                 checked={Boolean(state?.proximityUnlockEnabled)}
                 onChange={(e) => void handleToggleProximityUnlock((e.currentTarget as HTMLInputElement).checked)}
               />
@@ -679,14 +890,12 @@ export function LocalAutomationPanel({
                     type="checkbox"
                     class="la-switch-input"
                     data-testid="la-require-device-unlocked-toggle"
-                    checked={Boolean(bt.requireDeviceUnlocked)}
-                    onChange={(e) => updateDraftConfig({
-                      ...draftConfig,
-                      bluetooth: {
-                        ...bt,
-                        requireDeviceUnlocked: (e.currentTarget as HTMLInputElement).checked,
-                      },
-                    })}
+                    disabled={!configReady}
+                    checked={pendingToggleOverrides.requireDeviceUnlocked ?? Boolean(bt.requireDeviceUnlocked)}
+                    onChange={(e) => void handlePersistBluetoothToggle(
+                      'requireDeviceUnlocked',
+                      (e.currentTarget as HTMLInputElement).checked,
+                    )}
                   />
                   <span>{t('local_automation.require_device_unlocked_label')}</span>
                 </label>
@@ -767,6 +976,18 @@ export function LocalAutomationPanel({
               })()}
             </div>
           </div>
+
+          <LocalAutomationProximityInspector
+            status={state?.proximityStatus ?? null}
+            pcLocked={Boolean(state?.pcLocked)}
+            hasPairSecret={Boolean(state?.proximityUnlockProofPaired)}
+            testingUnlock={testingUnlock}
+            canTestUnlock={Boolean(bridge.testAction)}
+            canOpenBtSettings={Boolean(bridge.openBluetoothSettings)}
+            onTestUnlock={() => void handleTestUnlockLink()}
+            onOpenBtSettings={() => void handleOpenBtSettings()}
+            t={t}
+          />
         </div>
 
         <details class="la-details">
@@ -838,7 +1059,7 @@ export function LocalAutomationPanel({
           <button
             type="button"
             class="settings-btn-primary"
-            disabled={saving || thresholdInvalid}
+            disabled={!configReady || saving || thresholdInvalid}
             onClick={() => void handleSaveConfig()}
           >
             {t('local_automation.save_config')}
@@ -1130,116 +1351,11 @@ export function LocalAutomationPanel({
                 return null;
               })()}
 
-              {(editingRule.scanRegion.kind === 'bottom_percent' || editingRule.scanRegion.kind === 'top_percent') && (
-                <div class="la-subpanel la-mt-sm">
-                  <label class="la-field">
-                    <span>{t('local_automation.scan_percent')}</span>
-                    <input
-                      type="number"
-                      min="1"
-                      max="100"
-                      class="settings-input la-tabular"
-                      value={editingRule.scanRegion.percent}
-                      onInput={(e) => {
-                        const percent = Math.max(1, Math.min(100, Number((e.currentTarget as HTMLInputElement).value) || 15));
-                        setEditingRule({
-                          ...editingRule,
-                          scanRegion: editingRule.scanRegion.kind === 'top_percent'
-                            ? { kind: 'top_percent', percent }
-                            : { kind: 'bottom_percent', percent },
-                        });
-                      }}
-                    />
-                  </label>
-                </div>
-              )}
-
-              {editingRule.scanRegion.kind === 'rect' && (() => {
-                const rect = editingRule.scanRegion;
-                const clampRect = (next: { x: number; y: number; w: number; h: number }) => {
-                  const x = Math.max(0, Math.min(0.99, Number.isFinite(next.x) ? next.x : 0));
-                  const y = Math.max(0, Math.min(0.99, Number.isFinite(next.y) ? next.y : 0));
-                  const w = Math.max(0.01, Math.min(1 - x, Number.isFinite(next.w) ? next.w : 1 - x));
-                  const h = Math.max(0.01, Math.min(1 - y, Number.isFinite(next.h) ? next.h : 1 - y));
-                  return {
-                    kind: 'rect' as const,
-                    x: Number(x.toFixed(4)),
-                    y: Number(y.toFixed(4)),
-                    w: Number(w.toFixed(4)),
-                    h: Number(h.toFixed(4)),
-                  };
-                };
-                return (
-                  <div class="la-subpanel la-mt-sm" data-testid="la-rect-inputs">
-                    <div class="la-field-grid">
-                      <label class="la-field">
-                        <span>{t('local_automation.region_x')}</span>
-                        <input
-                          type="number"
-                          min="0"
-                          max="0.99"
-                          step="0.01"
-                          class="settings-input la-tabular"
-                          data-testid="la-rect-x"
-                          value={rect.x}
-                          onInput={(e) => setEditingRule({
-                            ...editingRule,
-                            scanRegion: clampRect({ ...rect, x: Number((e.currentTarget as HTMLInputElement).value) }),
-                          })}
-                        />
-                      </label>
-                      <label class="la-field">
-                        <span>{t('local_automation.region_y')}</span>
-                        <input
-                          type="number"
-                          min="0"
-                          max="0.99"
-                          step="0.01"
-                          class="settings-input la-tabular"
-                          data-testid="la-rect-y"
-                          value={rect.y}
-                          onInput={(e) => setEditingRule({
-                            ...editingRule,
-                            scanRegion: clampRect({ ...rect, y: Number((e.currentTarget as HTMLInputElement).value) }),
-                          })}
-                        />
-                      </label>
-                      <label class="la-field">
-                        <span>{t('local_automation.region_w')}</span>
-                        <input
-                          type="number"
-                          min="0.01"
-                          max="1"
-                          step="0.01"
-                          class="settings-input la-tabular"
-                          data-testid="la-rect-w"
-                          value={rect.w}
-                          onInput={(e) => setEditingRule({
-                            ...editingRule,
-                            scanRegion: clampRect({ ...rect, w: Number((e.currentTarget as HTMLInputElement).value) }),
-                          })}
-                        />
-                      </label>
-                      <label class="la-field">
-                        <span>{t('local_automation.region_h')}</span>
-                        <input
-                          type="number"
-                          min="0.01"
-                          max="1"
-                          step="0.01"
-                          class="settings-input la-tabular"
-                          data-testid="la-rect-h"
-                          value={rect.h}
-                          onInput={(e) => setEditingRule({
-                            ...editingRule,
-                            scanRegion: clampRect({ ...rect, h: Number((e.currentTarget as HTMLInputElement).value) }),
-                          })}
-                        />
-                      </label>
-                    </div>
-                  </div>
-                );
-              })()}
+              <ScanRegionEditor
+                scanRegion={editingRule.scanRegion}
+                onChange={(scanRegion) => setEditingRule({ ...editingRule, scanRegion })}
+                t={t}
+              />
             </div>
 
             <div class="la-editor-section">

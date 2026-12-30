@@ -25,11 +25,15 @@ regex = "1"
 base64 = "0.22"
 uuid = { version = "1", features = ["v4"] }
 ring = "0.17"
+futures = "0.3"
 btleplug = "0.13.7"
 idevice = { version = "0.1.69", default-features = false, features = ["ring", "tcp", "remote_pairing", "usbmuxd", "diagnostics_relay", "screenshotr", "dvt", "rsd", "xpc", "core_device", "core_device_proxy", "tunnel_tcp_stack", "display_stream", "wda"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-bluetooth = "0.3.2"
 
 [dev-dependencies]
 tempfile = "3"

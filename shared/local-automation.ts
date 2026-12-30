@@ -18,6 +18,7 @@ export const PC_APP_LOCAL_AUTOMATION_CHANNELS = Object.freeze({
   setProximityUnlockEnabled: 'imcodes:pc-local-automation:set-proximity-unlock-enabled',
   getProximityPairQr: 'imcodes:pc-local-automation:get-proximity-pair-qr',
   clearProximityPairSecret: 'imcodes:pc-local-automation:clear-proximity-pair-secret',
+  openBluetoothSettings: 'imcodes:pc-local-automation:open-bluetooth-settings',
   testAction: 'imcodes:pc-local-automation:test-action',
   changed: 'imcodes:pc-local-automation:changed',
   notifySession: 'imcodes:pc-local-automation:notify-session',
@@ -25,6 +26,7 @@ export const PC_APP_LOCAL_AUTOMATION_CHANNELS = Object.freeze({
 
 export const LOCAL_AUTOMATION_OPEN_EVENT = 'imcodes:open-local-automation' as const;
 export const LOCAL_AUTOMATION_OPEN_PENDING_KEY = '__imcodes_pending_open_local_automation__' as const;
+export const BLE_COMPANION_DEVICE_ID = 'ble:imcodes-companion' as const;
 
 export const LOCAL_AUTOMATION_DEFAULTS = Object.freeze({
   configVersion: 1,
@@ -229,6 +231,67 @@ export type LocalAutomationProximityErrorCode =
 
 export type LocalAutomationUnlockBlockReason = 'phone_locked' | 'proof_failed';
 
+export type LocalAutomationBleState =
+  | 'ready'
+  | 'scanning'
+  | 'unauthorized'
+  | 'powered_off'
+  | 'unavailable'
+  | 'disabled';
+
+export type LocalAutomationProximityDeviceVerdict =
+  | 'healthy'
+  | 'near'
+  | 'weak'
+  | 'lost'
+  | 'idle_no_rssi'
+  | 'unpaired'
+  | 'ignored';
+
+export interface LocalAutomationProximityDeviceStatus {
+  id: string;
+  name: string;
+  source: 'classic' | 'ble_companion';
+  connected: boolean;
+  rssi?: number | null;
+  verdict: LocalAutomationProximityDeviceVerdict;
+  inLockList: boolean;
+  inUnlockList: boolean;
+}
+
+export type LocalAutomationProximityEventKind =
+  | 'lock_triggered'
+  | 'unlock_triggered'
+  | 'unlock_blocked'
+  | 'lock_error'
+  | 'unlock_error';
+
+export interface LocalAutomationProximityLastEvent {
+  kind: LocalAutomationProximityEventKind;
+  atMs: number;
+  ok: boolean;
+  detail: string;
+}
+
+export interface LocalAutomationProximityStatus {
+  pcLocked: boolean;
+  bleState: LocalAutomationBleState;
+  bleError?: string | null;
+  bleCompanionSeen: boolean;
+  bleCompanionRssi?: number | null;
+  bleCompanionLastSeenMs?: number | null;
+  bleCompanionVerified: boolean;
+  bleCompanionName?: string | null;
+  armedForLock: boolean;
+  weakStreak: number;
+  weakThresholdCount: number;
+  nearStreak: number;
+  nearThresholdCount: number;
+  cooldownRemainingSec: number;
+  devices: LocalAutomationProximityDeviceStatus[];
+  lastEvent?: LocalAutomationProximityLastEvent | null;
+}
+
 export type LocalAutomationProximityPairQrResult =
   | { ok: true; uri: string; pcId: string; pcName: string }
   | { ok: false; error: string };
@@ -244,6 +307,7 @@ export interface LocalAutomationState {
   bluetoothDevices: PairedBluetoothDeviceInfo[];
   phoneDevices: ConnectedPhoneDeviceInfo[];
   ruleStatuses?: LocalAutomationRuleStatus[];
+  proximityStatus?: LocalAutomationProximityStatus | null;
   proximityUnlockEnabled: boolean;
   proximityUnlock: LocalProximityUnlockReadiness;
   proximityUnlockProofPaired: boolean;
