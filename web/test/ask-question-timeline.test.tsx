@@ -3488,4 +3488,43 @@ describe('ask.question timeline card option clickability & indicators', () => {
       unmount();
     }
   });
+
+  it('retires canonical nonBlocking ask.question over a >130 event tail when paired with a placeholder tool.call in either order', () => {
+    const t0 = 1_797_196_900_000;
+    const filler = Array.from({ length: 130 }, (_, idx) => ({
+      eventId: `evt-r5-tail-${idx}`,
+      type: 'assistant.text' as const,
+      sessionId: 'deck_proj_brain',
+      ts: t0 + 10_000 + idx * 10,
+      payload: { text: `filler ${idx}`, streaming: false },
+    }));
+    const tc: TimelineEvent = {
+      eventId: 'tc-r5-ph',
+      type: 'tool.call',
+      sessionId: 'deck_proj_brain',
+      ts: t0,
+      payload: { tool: 'AskUserQuestion', toolCallId: 'tu-r5-ph', input: { questions: [{ question: 'Pick?', options: [{ label: 'Yes' }, { label: 'No' }] }] } },
+    };
+    const q1: TimelineEvent = {
+      eventId: 'aq-r5-ph',
+      type: 'ask.question',
+      sessionId: 'deck_proj_brain',
+      ts: t0 + 10,
+      payload: { toolUseId: 'tu-r5-ph', nonBlocking: true, questions: [{ question: 'Pick?', options: [{ label: 'Yes' }, { label: 'No' }] }] },
+    };
+    const res: TimelineEvent = {
+      eventId: 'tr-r5-ph',
+      type: 'tool.result',
+      sessionId: 'deck_proj_brain',
+      ts: t0 + 20,
+      payload: { toolCallId: 'tu-r5-ph', output: 'User has answered your questions: "Pick?"="Yes"' },
+    };
+    for (const seq of [[tc, q1, res], [q1, tc, res]] as const) {
+      const { container, unmount } = render(
+        <ChatView events={[...seq, ...filler]} loading={false} sessionState="idle" sessionId="deck_proj_brain" serverId="srv-a" sessions={[]} ws={null} onAskAnswer={() => true} />,
+      );
+      expect(container.querySelector('[data-testid="chat-pending-ask-dock"]')).toBeNull();
+      unmount();
+    }
+  });
 });

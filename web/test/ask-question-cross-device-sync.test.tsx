@@ -1963,16 +1963,10 @@ describe('AskQuestion cross-server & secondary-pane sync', () => {
     });
     // 3. Immediate local cancel (before reload) for pipe & 201B on primary and secondary servers.
     const long201 = 'e'.repeat(201);
-    act(() => {
-      dismissCtxRef.current?.dismissInline?.('deck_b_brain', 'tu-pipe-r4', 'q|1');
-      dismissCtxRef.current?.resolveForServer?.('srv-b', 'user-a')?.dismissInline?.('deck_b_brain', 'tu-201-r4', long201);
-    });
+    act(() => { dismissCtxRef.current?.dismissInline?.('deck_b_brain', 'tu-pipe-r4', 'q|1'); dismissCtxRef.current?.resolveForServer?.('srv-b', 'user-a')?.dismissInline?.('deck_b_brain', 'tu-201-r4', long201); });
     await waitFor(() => {
-      expect(getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-pipe-r4', 'q|1', dismissCtxRef.current?.resolvedRecords as never)).toBe('inline_dismissed');
-      expect(getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-pipe-r4', 'q|2', dismissCtxRef.current?.resolvedRecords as never)).toBeUndefined();
       const sec = dismissCtxRef.current?.resolveForServer?.('srv-b', 'user-a');
-      expect(getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-201-r4', long201, sec?.resolvedRecords as never)).toBe('inline_dismissed');
-      expect(getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-201-r4', 'f'.repeat(201), loadPersistedAskDismissals(scopeB) as never)).toBeUndefined();
+      expect([getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-pipe-r4', 'q|1', dismissCtxRef.current?.resolvedRecords as never), getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-pipe-r4', 'q|2', dismissCtxRef.current?.resolvedRecords as never), getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-201-r4', long201, sec?.resolvedRecords as never), getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-201-r4', 'f'.repeat(201), loadPersistedAskDismissals(scopeB) as never)]).toEqual(['inline_dismissed', undefined, 'inline_dismissed', undefined]);
     });
     // 4. AskAnswerFailedDialog send-as-message forwards BOTH askToolUseId and askQuestionEventId.
     ws.sendSessionMessage.mockClear();
@@ -1984,5 +1978,21 @@ describe('AskQuestion cross-server & secondary-pane sync', () => {
     await waitFor(() => expect(screen.getByText('askQuestion.answerFailed.sendAsMessage')).toBeTruthy());
     act(() => { fireEvent.click(screen.getByText('askQuestion.answerFailed.sendAsMessage')); });
     expect(ws.sendSessionMessage).toHaveBeenCalledWith('deck_b_brain', 'Pick A', { askToolUseId: 'tu-sam-1', askQuestionEventId: 'evt-sam-1' });
+    // 5. Legacy live user.message echo (both orders vs dual-ID resolved) & standalone echo never persist bare tool: key.
+    act(() => {
+      const now = Date.now();
+      ws.emitMessage({ type: 'timeline.event', event: { eventId: 'evt-r5-a1', sessionId: 'deck_b_brain', type: 'ask.question', ts: now, payload: { toolUseId: 'tu-r5-a', nonBlocking: true, questions: [{ question: 'R5A?', options: [{ label: 'Yes' }] }] } } });
+      ws.emitMessage({ type: ASK_ANSWER_RESOLVED_MSG, sessionName: 'deck_b_brain', toolUseId: 'tu-r5-a', eventId: 'evt-r5-a1', answer: 'Yes', disposition: 'answered', resolvedAt: now });
+      ws.emitMessage({ type: 'timeline.event', event: { eventId: 'u-r5-a', sessionId: 'deck_b_brain', type: 'user.message', ts: now + 1, payload: { text: 'Yes', askToolUseId: 'tu-r5-a' } } });
+      ws.emitMessage({ type: 'timeline.event', event: { eventId: 'evt-r5-b1', sessionId: 'deck_b_brain', type: 'ask.question', ts: now, payload: { toolUseId: 'tu-r5-b', nonBlocking: true, questions: [{ question: 'R5B?', options: [{ label: 'No' }] }] } } });
+      ws.emitMessage({ type: 'timeline.event', event: { eventId: 'u-r5-b', sessionId: 'deck_b_brain', type: 'user.message', ts: now + 1, payload: { text: 'No', askToolUseId: 'tu-r5-b' } } });
+      ws.emitMessage({ type: ASK_ANSWER_RESOLVED_MSG, sessionName: 'deck_b_brain', toolUseId: 'tu-r5-b', eventId: 'evt-r5-b1', answer: 'No', disposition: 'answered', resolvedAt: now });
+      ws.emitMessage({ type: 'timeline.event', event: { eventId: 'u-r5-solo', sessionId: 'deck_b_brain', type: 'user.message', ts: now, payload: { text: 'Solo', askToolUseId: 'tu-r5-solo' } } });
+    });
+    await waitFor(() => {
+      const p = loadPersistedAskDismissals(scopeA); const r = buildResolvedRecordsFromPersistedClosures(p);
+      for (const id of ['tu-r5-a', 'tu-r5-b', 'tu-r5-solo']) expect(p.has(`deck_b_brain\0tool:${id}`)).toBe(false);
+      expect([getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-r5-a', 'evt-r5-a2', r), getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-r5-b', 'evt-r5-b2', r), getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-r5-a', 'evt-r5-a2', dismissCtxRef.current?.resolvedRecords as never), getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-r5-b', 'evt-r5-b2', dismissCtxRef.current?.resolvedRecords as never)]).toEqual([undefined, undefined, undefined, undefined]);
+    });
   });
 });

@@ -35,6 +35,11 @@ import {
 import { readCachedServerSessions, writeCachedServerSessions } from '../src/session-list-cache.js';
 
 import { collectHistoryAskQuestionSnapshot, findTrailingAskQuestion } from '../src/find-pending-question.js';
+import {
+  buildAskQuestionDismissScope,
+  getPendingQuestionIdentityKey,
+  loadPersistedAskDismissals,
+} from '../src/ask-question-dismiss.js';
 import { __resetExternalDeepLinkStateForTests } from '../src/native-deep-link.js';
 
 vi.mock('@enterprise', async () => (await import('./helpers/app-shell-harness.js')).mockFactory_0());
@@ -3430,7 +3435,7 @@ describe('App shell (ask delivery & shared routes)', () => {
         ws.emit({
           type: 'timeline.event',
           event: {
-            id: 'evt-async-missing-1',
+            eventId: 'evt-async-missing-1',
             ts: baseTs,
             sessionId: sub.sessionName,
             type: 'ask.question',
@@ -3440,7 +3445,7 @@ describe('App shell (ask delivery & shared routes)', () => {
         ws.emit({
           type: 'timeline.event',
           event: {
-            id: 'evt-async-missing-2',
+            eventId: 'evt-async-missing-2',
             ts: baseTs + 10,
             sessionId: sub.sessionName,
             type: 'ask.question',
@@ -3466,6 +3471,18 @@ describe('App shell (ask delivery & shared routes)', () => {
       await waitFor(() => expect(screen.getAllByTestId('ask-question-dialog')).toHaveLength(1));
       expect(screen.queryByText('Async Q1?')).toBeNull();
       expect(screen.getByText('Async Q2?')).toBeTruthy();
+      const scope = buildAskQuestionDismissScope('user-1', 'srv-1');
+      expect(scope).toBeTruthy();
+      const persistedAfterSlice = loadPersistedAskDismissals(scope!);
+      expect(persistedAfterSlice.get(getPendingQuestionIdentityKey(sub.sessionName, 'toolu_async_missing_1', 'evt-async-missing-1'))).toBe('answered');
+      expect(persistedAfterSlice.has(`${sub.sessionName}\0tool:toolu_async_missing_1`)).toBe(false);
+
+      // Answer-only slice for an unknown tool ID must not persist a bare tool: key
+      mutableState.mockReconcileHistoryEvents = [
+        { eventId: 'evt-answer-only-ghost', type: 'user.message', ts: baseTs + 7_500, payload: { text: 'Ghost', askToolUseId: 'toolu_ghost_slice' } },
+      ];
+      fireEvent.click(screen.getByText('sub-reconcile-events-sub-answer-only-1'));
+      expect(loadPersistedAskDismissals(scope!).has(`${sub.sessionName}\0tool:toolu_ghost_slice`)).toBe(false);
 
       // And subsequent stale history containing Async Q1 ask event (without its answer) still never re-opens Q1 because answer closure persisted
       mutableState.mockReconcileHistoryEvents = [

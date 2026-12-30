@@ -418,6 +418,49 @@ export function getPendingQuestionClosureDisposition(
   return getPendingQuestionMapValue(closedQuestions, sessionName, toolUseId, eventId);
 }
 
+/**
+ * Attribute a legacy tool-only reply/resolution (`toolUseId` with no `eventId`) to
+ * an unambiguous event identity when available, refusing to guess across multiple
+ * open events or synthesize a bare `tool:` key once event-aware records exist.
+ */
+export function resolveLegacyToolOnlyAskTarget(params: {
+  sessionName: string;
+  toolUseId: string;
+  openQuestions: ReadonlyArray<{ sessionName: string; toolUseId: string; eventId?: string }>;
+  resolvedRecords: ReadonlyMap<string, AskQuestionResolvedRecord> | undefined;
+}): { kind: 'event'; eventId: string } | { kind: 'skip' } | { kind: 'legacy_unmatched' } {
+  const tid = params.toolUseId.trim();
+  if (!tid) return { kind: 'skip' };
+  const openEventIds = new Set<string>();
+  let openEventlessCount = 0;
+  for (const q of params.openQuestions) {
+    if (q.sessionName !== params.sessionName || q.toolUseId.trim() !== tid) continue;
+    const eid = typeof q.eventId === 'string' && q.eventId.trim() ? q.eventId.trim() : undefined;
+    if (eid) openEventIds.add(eid);
+    else openEventlessCount += 1;
+  }
+  if (openEventIds.size === 1) {
+    const [onlyEventId] = openEventIds;
+    return { kind: 'event', eventId: onlyEventId! };
+  }
+  if (openEventIds.size > 1) return { kind: 'skip' };
+  if (openEventlessCount === 1) return { kind: 'legacy_unmatched' };
+  if (params.resolvedRecords) {
+    const eventAwareMatches: AskQuestionResolvedRecord[] = [];
+    for (const rec of params.resolvedRecords.values()) {
+      if (rec.sessionName === params.sessionName && rec.toolUseId === tid && (rec.eventId || rec.questionEventIdHash)) {
+        eventAwareMatches.push(rec);
+      }
+    }
+    if (eventAwareMatches.length > 0) {
+      const only = eventAwareMatches.length === 1 ? eventAwareMatches[0]! : undefined;
+      if (only?.eventId) return { kind: 'event', eventId: only.eventId };
+      return { kind: 'skip' };
+    }
+  }
+  return { kind: 'legacy_unmatched' };
+}
+
 /** True when `records` contains a different question record under the same `sessionName` + `toolUseId`. */
 export function hasOtherAskRecordForTool(
   records: ReadonlyMap<string, AskQuestionResolvedRecord> | undefined,

@@ -18,6 +18,7 @@ import {
   persistAskQuestionDismissal,
   persistBlockingAskSuppression,
   removePersistedBlockingAskSuppression,
+  resolveLegacyToolOnlyAskTarget,
   shouldDismissBlockingQuestionOnUserMessage,
   shouldDismissPendingQuestion,
   upsertAskQuestionResolvedRecord,
@@ -376,6 +377,42 @@ describe('getPendingQuestionKey & hasPendingQuestionIdentity', () => {
           expect(getPendingQuestionClosureDisposition(undefined, 'deck_imm', tc.siblingToolUseId, tc.eventId, liveMap)).toBeUndefined();
         }
       }
+    });
+
+    it('attributes legacy tool-only echoes safely without creating bare aliases once event-aware records exist', () => {
+      const resolved = upsertAskQuestionResolvedRecord(undefined, {
+        sessionName: 'deck_s',
+        toolUseId: 'tu-1',
+        eventId: 'evt-q1',
+        disposition: 'answered',
+      }).map;
+      expect(resolveLegacyToolOnlyAskTarget({
+        sessionName: 'deck_s',
+        toolUseId: 'tu-1',
+        openQuestions: [{ sessionName: 'deck_s', toolUseId: 'tu-1', eventId: 'evt-q2' }],
+        resolvedRecords: resolved,
+      })).toEqual({ kind: 'event', eventId: 'evt-q2' });
+      expect(resolveLegacyToolOnlyAskTarget({
+        sessionName: 'deck_s',
+        toolUseId: 'tu-1',
+        openQuestions: [],
+        resolvedRecords: resolved,
+      })).toEqual({ kind: 'event', eventId: 'evt-q1' });
+      expect(resolveLegacyToolOnlyAskTarget({
+        sessionName: 'deck_s',
+        toolUseId: 'tu-1',
+        openQuestions: [
+          { sessionName: 'deck_s', toolUseId: 'tu-1', eventId: 'evt-a' },
+          { sessionName: 'deck_s', toolUseId: 'tu-1', eventId: 'evt-b' },
+        ],
+        resolvedRecords: undefined,
+      })).toEqual({ kind: 'skip' });
+      expect(resolveLegacyToolOnlyAskTarget({
+        sessionName: 'deck_s',
+        toolUseId: 'tu-unseen',
+        openQuestions: [],
+        resolvedRecords: undefined,
+      })).toEqual({ kind: 'legacy_unmatched' });
     });
   });
 });
