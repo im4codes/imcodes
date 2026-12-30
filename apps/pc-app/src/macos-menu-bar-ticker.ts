@@ -44,6 +44,7 @@ export interface PcAppMacosMenuBarTickerDeps {
   createPopoverWindow?: (options: CreateStatusPopoverWindowOptions) => StatusPopoverWindowLike | null;
   getWorkArea?: (anchorBounds?: PcAppWorkArea) => PcAppWorkArea | null;
   onFocusMainWindow: () => void;
+  onOpenLocalAutomation?: () => void;
   onFocusTask?: (task: PcAppActiveTaskSummary) => void;
   onEnabledChanged?: (enabled: boolean) => void;
   now?: () => number;
@@ -291,6 +292,7 @@ export function createPcAppMacosMenuBarTicker(
         getWorkArea: deps.getWorkArea!,
         createWindow: deps.createPopoverWindow!,
         onFocusMainWindow: deps.onFocusMainWindow,
+        onOpenLocalAutomation: deps.onOpenLocalAutomation,
         onFocusTask: deps.onFocusTask,
         onSetEnabled: (nextEnabled) => controller.setEnabled(nextEnabled),
         now: deps.now,
@@ -577,6 +579,13 @@ export function createPcAppMacosMenuBarTicker(
         label: tPcApp(currentLocale, 'statusTicker.tray.showMain'),
         click: () => deps.onFocusMainWindow(),
       },
+      ...(deps.onOpenLocalAutomation
+        ? [{
+            id: 'tray:local-automation',
+            label: tPcApp(currentLocale, 'menu.app.localAutomation'),
+            click: () => deps.onOpenLocalAutomation?.(),
+          } satisfies MenuItemOptionsLike]
+        : []),
       {
         id: 'tray:toggle-ticker',
         label: tPcApp(currentLocale, 'menu.view.statusTickerMac'),

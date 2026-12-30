@@ -380,3 +380,29 @@
     grid-column: span 1;
   }
 }
+
+.btn.desktop-local-automation-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 30px;
+  min-height: 28px;
+  padding: 4px 7px;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  background: rgba(15, 23, 42, 0.72);
+  color: #cbd5e1;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: border-color 0.16s ease, color 0.16s ease, background 0.16s ease;
+}
+
+.btn.desktop-local-automation-btn:hover:not(:disabled) {
+  border-color: rgba(56, 189, 248, 0.7);
+  color: #f8fafc;
+}
+
+.btn.desktop-local-automation-btn:focus-visible {
+  outline: 2px solid rgba(56, 189, 248, 0.8);
+  outline-offset: 2px;
+}

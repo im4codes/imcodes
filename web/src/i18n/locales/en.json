@@ -7872,6 +7872,7 @@
     "dev_mode_save_failed": "Could not switch on Developer Mode ({{error}}). Please try again."
   },
   "local_automation": {
+    "toolbar_title": "Local Automation",
     "helper_unavailable_title": "Local automation engine unavailable",
     "helper_unavailable_desc": "The local automation helper binary is not available on this machine ({{reason}}). You can still review settings; install or bundle imcodes-local-automation to enable live execution.",
     "bt_title": "Bluetooth Proximity & PC Lock Linkage",

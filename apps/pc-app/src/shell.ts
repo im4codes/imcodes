@@ -446,6 +446,7 @@ export interface PcAppShellInstance {
   };
   ensureWindow: () => Promise<ShellWindowLike>;
   focusWindow: () => Promise<ShellWindowLike | null>;
+  openLocalAutomation: () => void;
   handleExternalDeepLink: (rawUrl: string, source?: PcAppDeepLinkSource) => Promise<boolean>;
   handleExternalArgv: (argv: readonly string[], source?: PcAppDeepLinkSource) => Promise<boolean>;
   showServerPicker: () => Promise<void>;
@@ -2542,6 +2543,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     globalDictationBridge,
     ensureWindow,
     focusWindow,
+    openLocalAutomation: handleOpenLocalAutomation,
     handleExternalDeepLink: (rawUrl, source = 'open') => deepLinkController.handleExternalUrl(rawUrl, source),
     handleExternalArgv: (argv, source = 'open') => deepLinkController.handleArgv(argv, source),
     showServerPicker,

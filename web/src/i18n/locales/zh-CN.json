@@ -7872,6 +7872,7 @@
     "dev_mode_save_failed": "开启开发者模式失败（{{error}}），请重试。"
   },
   "local_automation": {
+    "toolbar_title": "本地自动化",
     "helper_unavailable_title": "本地自动化引擎不可用",
     "helper_unavailable_desc": "当前机器未检测到本地自动化引擎可执行文件（{{reason}}）。你仍可查看设置；安装或随包提供 imcodes-local-automation 后即可启用实时执行。",
     "bt_title": "蓝牙近场与电脑锁屏联动",

@@ -463,6 +463,16 @@ export async function startPcApp(): Promise<void> {
     return screen.getPrimaryDisplay().workArea;
   };
 
+  const handleOpenLocalAutomationFromTray = () => {
+    void pcShell.focusWindow()
+      .then(() => {
+        pcShell.openLocalAutomation();
+      })
+      .catch((err) => {
+        console.error('[pc-app status-ticker] openLocalAutomation failed:', err);
+      });
+  };
+
   if (process.platform === 'darwin') {
     macosTicker = createPcAppMacosMenuBarTicker({
       platform: process.platform,
@@ -491,6 +501,7 @@ export async function startPcApp(): Promise<void> {
           console.error('[pc-app status-ticker] focusWindow failed:', err);
         });
       },
+      onOpenLocalAutomation: handleOpenLocalAutomationFromTray,
       onEnabledChanged: () => pcShell.rebuildMenu(),
     });
     statusTicker = macosTicker;
@@ -508,6 +519,7 @@ export async function startPcApp(): Promise<void> {
           console.error('[pc-app status-pill] focusWindow failed:', err);
         });
       },
+      onOpenLocalAutomation: handleOpenLocalAutomationFromTray,
       onEnabledChanged: () => pcShell.rebuildMenu(),
     });
     statusTicker = winStatusPill;

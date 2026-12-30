@@ -7872,6 +7872,7 @@
     "dev_mode_save_failed": "No se pudo activar el modo desarrollador ({{error}}). Inténtalo de nuevo."
   },
   "local_automation": {
+    "toolbar_title": "Automatización local",
     "helper_unavailable_title": "Motor de automatización local no disponible",
     "helper_unavailable_desc": "El ejecutable de automatización local no está disponible en este equipo ({{reason}}). Puedes revisar los ajustes; instala o incluye imcodes-local-automation para habilitar la ejecución.",
     "bt_title": "Proximidad Bluetooth y bloqueo del PC",

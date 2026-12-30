@@ -123,6 +123,7 @@ export interface StatusPopoverRenderPayload {
   recentMessages: StatusPopoverRecentPayload[];
   emptyText: string;
   showMainLabel: string;
+  localAutomationLabel: string;
   toggleLabel: string;
   enabled: boolean;
 }
@@ -135,6 +136,7 @@ export interface PcAppStatusPopoverDeps {
   getAvoidRect?: () => PcAppWorkArea | null;
   createWindow: (options: CreateStatusPopoverWindowOptions) => StatusPopoverWindowLike | null;
   onFocusMainWindow: () => void;
+  onOpenLocalAutomation?: () => void;
   onFocusTask?: (task: PcAppActiveTaskSummary) => void;
   onSetEnabled: (enabled: boolean) => void;
   onVisibilityChanged?: (visible: boolean) => void;
@@ -400,8 +402,9 @@ export function buildStatusPopoverPayload(params: {
   locale: PcAppLocale;
   surface: 'darwin' | 'win32';
   enabled: boolean;
+  hasLocalAutomation?: boolean;
 }): { payload: StatusPopoverRenderPayload; renderedTasks: PcAppActiveTaskSummary[] } {
-  const { snapshot, locale, surface, enabled } = params;
+  const { snapshot, locale, surface, enabled, hasLocalAutomation = false } = params;
   const formatted = formatPcAppStatusSnapshot(snapshot, locale, {
     messageMaxChars: STATUS_POPOVER_MESSAGE_MAX_CHARS,
   });
@@ -482,6 +485,7 @@ export function buildStatusPopoverPayload(params: {
       recentMessages,
       emptyText: tPcApp(locale, 'statusTicker.tray.empty'),
       showMainLabel: tPcApp(locale, 'statusTicker.tray.showMain'),
+      localAutomationLabel: hasLocalAutomation ? tPcApp(locale, 'menu.app.localAutomation') : '',
       toggleLabel: tPcApp(locale, toggleKey),
       enabled,
     },
@@ -691,6 +695,9 @@ export function buildStatusPopoverDataUri(iconPath?: string | null): string {
     background: rgba(11, 17, 32, 0.88);
     flex-shrink: 0;
   }
+  .footer-actions {
+    display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0;
+  }
   .cta-btn {
     appearance: none; border: 1px solid rgba(56, 189, 248, 0.36);
     background: rgba(56, 189, 248, 0.16); color: #e0f2fe;
@@ -699,6 +706,14 @@ export function buildStatusPopoverDataUri(iconPath?: string | null): string {
     cursor: pointer; white-space: nowrap;
   }
   .cta-btn:hover { background: rgba(56, 189, 248, 0.26); border-color: rgba(56, 189, 248, 0.55); }
+  .cta-btn.is-secondary {
+    border-color: rgba(148, 163, 184, 0.28);
+    background: rgba(30, 41, 59, 0.72); color: #cbd5e1;
+  }
+  .cta-btn.is-secondary:hover {
+    border-color: rgba(56, 189, 248, 0.5);
+    background: rgba(30, 41, 59, 0.92); color: #f8fafc;
+  }
   .toggle-wrap {
     display: inline-flex; align-items: center; gap: 6px; min-width: 0; cursor: pointer;
   }
@@ -757,7 +772,10 @@ export function buildStatusPopoverDataUri(iconPath?: string | null): string {
     </div>
     <div id="body" class="body"></div>
     <div class="footer">
-      <button id="show-main-btn" class="cta-btn" type="button"></button>
+      <div class="footer-actions">
+        <button id="show-main-btn" class="cta-btn" type="button"></button>
+        <button id="local-automation-btn" class="cta-btn is-secondary" type="button" hidden></button>
+      </div>
       <div id="toggle-wrap" class="toggle-wrap">
         <span id="toggle-label" class="toggle-label"></span>
         <button id="toggle-switch" class="switch-btn" type="button" role="switch" aria-checked="true">
@@ -779,6 +797,7 @@ export function buildStatusPopoverDataUri(iconPath?: string | null): string {
     const numDoneEl = document.getElementById('num-done');
     const bodyEl = document.getElementById('body');
     const showMainBtn = document.getElementById('show-main-btn');
+    const localAutomationBtn = document.getElementById('local-automation-btn');
     const toggleWrapEl = document.getElementById('toggle-wrap');
     const toggleLabelEl = document.getElementById('toggle-label');
     const toggleSwitchBtn = document.getElementById('toggle-switch');
@@ -803,6 +822,10 @@ export function buildStatusPopoverDataUri(iconPath?: string | null): string {
 
     showMainBtn.addEventListener('click', function () {
       sendAction('/focus-main');
+    });
+
+    localAutomationBtn.addEventListener('click', function () {
+      sendAction('/action/local-automation');
     });
 
     toggleWrapEl.addEventListener('click', function () {
@@ -837,6 +860,12 @@ export function buildStatusPopoverDataUri(iconPath?: string | null): string {
       currentEnabled = state.enabled !== false;
       toggleSwitchBtn.setAttribute('aria-checked', currentEnabled ? 'true' : 'false');
       showMainBtn.textContent = typeof state.showMainLabel === 'string' ? state.showMainLabel : 'Show IM.codes';
+      const localAutomationLabel = typeof state.localAutomationLabel === 'string'
+        ? state.localAutomationLabel
+        : '';
+      localAutomationBtn.hidden = !localAutomationLabel;
+      localAutomationBtn.textContent = localAutomationLabel;
+      localAutomationBtn.title = localAutomationLabel;
       toggleLabelEl.textContent = typeof state.toggleLabel === 'string' ? state.toggleLabel : '';
       toggleLabelEl.title = toggleLabelEl.textContent;
 
@@ -1025,6 +1054,7 @@ export function createPcAppStatusPopover(deps: PcAppStatusPopoverDeps): PcAppSta
     locale: currentLocale,
     surface: deps.surface,
     enabled: currentEnabled,
+    hasLocalAutomation: Boolean(deps.onOpenLocalAutomation),
   });
 
   const pushPayload = (
@@ -1074,6 +1104,12 @@ export function createPcAppStatusPopover(deps: PcAppStatusPopoverDeps): PcAppSta
     if (parsed.pathname === '/focus-main') {
       hideInternal('action');
       deps.onFocusMainWindow();
+      return;
+    }
+    if (parsed.pathname === '/action/local-automation') {
+      if (!deps.onOpenLocalAutomation) return;
+      hideInternal('action');
+      deps.onOpenLocalAutomation();
       return;
     }
     if (parsed.pathname === '/focus-task') {
@@ -1348,6 +1384,7 @@ export function createPcAppStatusPopover(deps: PcAppStatusPopoverDeps): PcAppSta
         locale: currentLocale,
         surface: deps.surface,
         enabled: currentEnabled,
+        hasLocalAutomation: Boolean(deps.onOpenLocalAutomation),
       });
       renderedTasks = built.renderedTasks;
       pendingPayload = built.payload;

@@ -434,6 +434,7 @@ import { ClientDownloadsModal } from './components/ClientDownloadsModal.js';
 import { InitialCredentialSetupModal } from './components/InitialCredentialSetupModal.js';
 import { SettingsPage } from './pages/SettingsPage.js';
 import { markPendingLocalAutomationTab } from './components/LocalAutomationPanel.js';
+import { LocalAutomationToolbarButton } from './components/LocalAutomationToolbarButton.js';
 import { useLocalAutomationNotifySession } from './hooks/useLocalAutomationNotifySession.js';
 import { usePcScreenCaptureBridge } from './hooks/usePcScreenCaptureBridge.js';
 import {
@@ -28308,6 +28309,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 className="btn desktop-recent-topics-btn"
                 testId="desktop-recent-topics-toggle-btn"
                 size={16}
+              />
+              <LocalAutomationToolbarButton
+                onClick={() => window.dispatchEvent(new CustomEvent(LOCAL_AUTOMATION_OPEN_EVENT))}
               />
               {/* Session-list show/hide toggle — same as the mobile sidebar ⊞ button */}
               <button

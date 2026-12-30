@@ -7872,6 +7872,7 @@
     "dev_mode_save_failed": "開発者モードを有効にできませんでした（{{error}}）。もう一度お試しください。"
   },
   "local_automation": {
+    "toolbar_title": "ローカル自動化",
     "helper_unavailable_title": "ローカル自動化エンジンを利用できません",
     "helper_unavailable_desc": "このマシンでローカル自動化エンジンの実行ファイルが見つかりません（{{reason}}）。設定は確認できますが、実行には imcodes-local-automation の導入または同梱が必要です。",
     "bt_title": "Bluetooth 近接・PC ロック連動",
