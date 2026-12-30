@@ -1,0 +1,760 @@
+/**
+ * Shared neutral, pluggable contracts, tool schemas, pure helpers, and config
+ * validation for Live Control (realtime audio/video AI computer control).
+ *
+ * Naming invariant: keep every shared identifier and wire constant neutral
+ * (`live-control` / `realtime` / `live`) so any realtime multimodal provider
+ * can plug in cleanly.
+ */
+import { maskTtsApiKey } from './tts-config.js';
+
+export const LIVE_CONTROL_API_PATH = '/api/live-control' as const;
+export const LIVE_CONTROL_COMPUTER_USE_PATH = '/api/live-control/computer-use' as const;
+export const LIVE_CONTROL_CONFIG_PATH = '/api/live-control/config' as const;
+export const LIVE_CONTROL_CONFIG_PREF_KEY = 'live_control_config_v1' as const;
+export const LIVE_CONTROL_AUDIT_SOURCE_ID = 'live-control-user' as const;
+
+export const LIVE_CONTROL_MAX_PROFILES = 12;
+export const LIVE_CONTROL_MAX_PROFILE_ID_CHARS = 64;
+export const LIVE_CONTROL_MAX_PROFILE_NAME_CHARS = 80;
+export const LIVE_CONTROL_MAX_MODEL_CHARS = 128;
+export const LIVE_CONTROL_MAX_VOICE_CHARS = 80;
+export const LIVE_CONTROL_MAX_API_KEY_CHARS = 512;
+export const LIVE_CONTROL_MAX_ENDPOINT_URL_CHARS = 2_048;
+export const LIVE_CONTROL_NORMALIZED_COORD_MAX = 1_000;
+export const LIVE_CONTROL_MIN_SPEED = 0.25;
+export const LIVE_CONTROL_MAX_SPEED = 4;
+export const LIVE_CONTROL_MAX_EXTRA_CONFIG_BYTES = 4_096;
+
+export const LIVE_CONTROL_PROVIDER_TYPES = [
+  'minicpm-o',
+  'openai-realtime',
+  'gemini-live',
+  'custom',
+] as const;
+export type LiveControlProviderType = (typeof LIVE_CONTROL_PROVIDER_TYPES)[number];
+
+export const LIVE_CONTROL_VIEW_MODES = [
+  'local',
+  'single',
+  'wall_grid',
+  'carousel',
+] as const;
+export type LiveControlViewMode = (typeof LIVE_CONTROL_VIEW_MODES)[number];
+
+export const LIVE_CONTROL_TARGET_HIGHLIGHT = [
+  'idle',
+  'viewing',
+  'acting',
+] as const;
+export type LiveControlTargetHighlight = (typeof LIVE_CONTROL_TARGET_HIGHLIGHT)[number];
+
+export const LIVE_CONTROL_ACTIONS = [
+  'click',
+  'double_click',
+  'right_click',
+  'drag',
+  'type_text',
+  'press_key',
+  'scroll',
+  'open_url',
+] as const;
+export type LiveControlAction = (typeof LIVE_CONTROL_ACTIONS)[number];
+
+export const LIVE_CONTROL_FLEET_OS_FILTERS = ['win', 'mac', 'linux'] as const;
+export type LiveControlFleetOsFilter = (typeof LIVE_CONTROL_FLEET_OS_FILTERS)[number];
+
+export const LIVE_CONTROL_TOOLS = Object.freeze({
+  LIST_MACHINES: 'list_machines',
+  SWITCH_VIEW: 'switch_view',
+  INSPECT_SCREEN: 'inspect_screen',
+  OPERATE_MACHINE: 'operate_machine',
+  OPERATE_FLEET: 'operate_fleet',
+  STOP_ACTIONS: 'stop_actions',
+} as const);
+export type LiveControlToolName = (typeof LIVE_CONTROL_TOOLS)[keyof typeof LIVE_CONTROL_TOOLS];
+export const LIVE_CONTROL_TOOL_LIST: readonly LiveControlToolName[] = Object.values(LIVE_CONTROL_TOOLS);
+
+export const LIVE_CONTROL_CONFIG_ERRORS = Object.freeze({
+  INVALID_REQUEST: 'live_control_invalid_request',
+  ENCRYPTION_NOT_CONFIGURED: 'live_control_encryption_not_configured',
+  SCOPED_AUTH: 'live_control_auth_required',
+  FORBIDDEN: 'live_control_forbidden',
+  TOO_MANY_PROFILES: 'live_control_too_many_profiles',
+} as const);
+export type LiveControlConfigErrorCode =
+  (typeof LIVE_CONTROL_CONFIG_ERRORS)[keyof typeof LIVE_CONTROL_CONFIG_ERRORS];
+
+export const LIVE_CONTROL_ALLOWED_ENDPOINT_PROTOCOLS = new Set([
+  'ws:',
+  'wss:',
+  'http:',
+  'https:',
+]);
+
+/** Reuse the shared API-key masking helper across voice/live-control surfaces. */
+export const maskLiveControlApiKey = maskTtsApiKey;
+
+export interface LiveControlToolSchema {
+  name: LiveControlToolName;
+  description: string;
+  parameters: Record<string, unknown>;
+}
+
+export function buildLiveControlToolSchemas(): LiveControlToolSchema[] {
+  const targetProp = {
+    type: 'string',
+    description: 'Target machine selector: #0/local, #1..#16, machine name, or canonical nodeId/serverId.',
+  };
+  const coordProps = {
+    x: {
+      type: 'number',
+      minimum: 0,
+      maximum: LIVE_CONTROL_NORMALIZED_COORD_MAX,
+      description: 'Normalized horizontal coordinate in [0, 1000].',
+    },
+    y: {
+      type: 'number',
+      minimum: 0,
+      maximum: LIVE_CONTROL_NORMALIZED_COORD_MAX,
+      description: 'Normalized vertical coordinate in [0, 1000].',
+    },
+    end_x: {
+      type: 'number',
+      minimum: 0,
+      maximum: LIVE_CONTROL_NORMALIZED_COORD_MAX,
+      description: 'Normalized drag destination X coordinate in [0, 1000].',
+    },
+    end_y: {
+      type: 'number',
+      minimum: 0,
+      maximum: LIVE_CONTROL_NORMALIZED_COORD_MAX,
+      description: 'Normalized drag destination Y coordinate in [0, 1000].',
+    },
+  };
+  const actionFields = {
+    action: {
+      type: 'string',
+      enum: [...LIVE_CONTROL_ACTIONS],
+    },
+    ...coordProps,
+    text: { type: 'string', description: 'Text payload for type_text.' },
+    key: { type: 'string', description: 'Key/hotkey descriptor for press_key.' },
+    delta_x: { type: 'number', description: 'Horizontal scroll delta.' },
+    delta_y: { type: 'number', description: 'Vertical scroll delta.' },
+    url: { type: 'string', description: 'URL for open_url.' },
+  };
+  return [
+    {
+      name: LIVE_CONTROL_TOOLS.LIST_MACHINES,
+      description: 'List currently available machines (local, single remote, or desktop wall) with selector indices, OS, online status, and control permissions.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {},
+      },
+    },
+    {
+      name: LIVE_CONTROL_TOOLS.SWITCH_VIEW,
+      description: 'Switch the live vision stream view mode and optional focused target machine.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['mode'],
+        properties: {
+          mode: { type: 'string', enum: [...LIVE_CONTROL_VIEW_MODES] },
+          target: targetProp,
+        },
+      },
+    },
+    {
+      name: LIVE_CONTROL_TOOLS.INSPECT_SCREEN,
+      description: 'Inspect the current screen state (and optionally a high-resolution image) of a target machine.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          target: targetProp,
+          include_image: { type: 'boolean' },
+        },
+      },
+    },
+    {
+      name: LIVE_CONTROL_TOOLS.OPERATE_MACHINE,
+      description: 'Execute a single computer-control action on one machine using normalized [0, 1000] coordinates.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['action'],
+        properties: {
+          target: targetProp,
+          ...actionFields,
+        },
+      },
+    },
+    {
+      name: LIVE_CONTROL_TOOLS.OPERATE_FLEET,
+      description: 'Execute a single action or batch_steps across multiple machines selected by all, selector array, or OS filter.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['targets'],
+        properties: {
+          targets: {
+            oneOf: [
+              { const: 'all' },
+              { type: 'array', minItems: 1, items: { type: 'string' } },
+              {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  os: { type: 'string', enum: [...LIVE_CONTROL_FLEET_OS_FILTERS] },
+                },
+              },
+            ],
+          },
+          ...actionFields,
+          batch_steps: {
+            type: 'array',
+            minItems: 1,
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['action'],
+              properties: actionFields,
+            },
+          },
+          confirm_token: {
+            type: 'string',
+            description: 'Optional confirmation token for multi-machine destructive operations.',
+          },
+        },
+      },
+    },
+    {
+      name: LIVE_CONTROL_TOOLS.STOP_ACTIONS,
+      description: 'Immediately cancel pending live-control actions on one target machine or all machines.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          target: targetProp,
+        },
+      },
+    },
+  ];
+}
+
+// ─── Pluggable Runtime Interfaces ───────────────────────────────────────────
+
+export interface LiveControlTargetDescriptor {
+  id: string;
+  selector: string;
+  name: string;
+  serverId?: string;
+  nodeId?: string;
+  os?: LiveControlFleetOsFilter | string | null;
+  online: boolean;
+  canView: boolean;
+  canExecute: boolean;
+  width?: number;
+  height?: number;
+  highlight?: LiveControlTargetHighlight;
+}
+
+export interface LiveVisionFrame {
+  targetId: string;
+  width: number;
+  height: number;
+  mimeType: string;
+  dataBase64: string;
+  capturedAt: number;
+  label?: string;
+}
+
+export interface LiveVisionSource {
+  readonly id: string;
+  listTargets(): LiveControlTargetDescriptor[];
+  captureFrame(targetId?: string, opts?: { maxWidth?: number; quality?: number }): Promise<LiveVisionFrame | null>;
+  subscribeFrames?(listener: (frame: LiveVisionFrame) => void): () => void;
+}
+
+export interface LiveControlActionPayload {
+  action: LiveControlAction;
+  x?: number;
+  y?: number;
+  end_x?: number;
+  end_y?: number;
+  text?: string;
+  key?: string;
+  delta_x?: number;
+  delta_y?: number;
+  url?: string;
+}
+
+export interface LiveControlExecutionResult {
+  ok: boolean;
+  targetId: string;
+  message?: string;
+  error?: string;
+  durationMs?: number;
+  image?: LiveVisionFrame | null;
+}
+
+export interface LiveControlExecutor {
+  executeTool(
+    tool: LiveControlToolName,
+    args: Record<string, unknown>,
+  ): Promise<unknown>;
+  stopActions(targetId?: string): Promise<void>;
+}
+
+export interface LiveControlProviderProfileStored {
+  id: string;
+  name: string;
+  provider: LiveControlProviderType;
+  endpointUrl: string;
+  model: string;
+  voice?: string | null;
+  speed?: number | null;
+  apiKeyEncrypted?: string | null;
+  extraConfig?: Record<string, unknown> | null;
+}
+
+export interface LiveControlProviderConfig {
+  id: string;
+  name: string;
+  provider: LiveControlProviderType;
+  endpointUrl: string;
+  model: string;
+  voice: string | null;
+  speed: number | null;
+  hasApiKey: boolean;
+  maskedApiKey: string | null;
+  extraConfig: Record<string, unknown> | null;
+}
+
+export interface LiveControlStoredConfig {
+  activeProfileId: string | null;
+  profiles: LiveControlProviderProfileStored[];
+}
+
+export interface LiveControlPublicConfig {
+  activeProfileId: string | null;
+  profiles: LiveControlProviderConfig[];
+}
+
+export interface LiveControlProviderEvents {
+  onStateChange?: (state: 'idle' | 'connecting' | 'connected' | 'disconnected' | 'error', detail?: string) => void;
+  onAudioChunk?: (pcmBase64: string, sampleRate: number) => void;
+  onTranscript?: (role: 'user' | 'assistant', text: string, final: boolean) => void;
+  onToolCall?: (call: { id: string; name: string; args: Record<string, unknown> }) => void;
+  onError?: (error: Error) => void;
+}
+
+export interface LiveControlProvider {
+  readonly id: string;
+  readonly providerType: LiveControlProviderType;
+  connect(opts: {
+    config: LiveControlProviderConfig;
+    apiKey?: string;
+    visionSource: LiveVisionSource;
+    executor: LiveControlExecutor;
+    tools: LiveControlToolSchema[];
+    events?: LiveControlProviderEvents;
+  }): Promise<void>;
+  sendAudioChunk(pcmBase64: string, sampleRate: number): Promise<void>;
+  sendVisionFrame(frame: LiveVisionFrame): Promise<void>;
+  sendToolResult(callId: string, result: unknown): Promise<void>;
+  sendText?(text: string): Promise<void>;
+  interrupt?(): Promise<void>;
+  disconnect(): Promise<void>;
+}
+
+export type LiveControlProviderFactory = () => LiveControlProvider;
+
+// ─── Pure Coordinate, Endpoint & Config Helpers ─────────────────────────────
+
+function clampNumber(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) return min;
+  if (value <= min) return min;
+  if (value >= max) return max;
+  return value;
+}
+
+/**
+ * Convert normalized `[0, 1000]` coordinates to clamped physical pixel coordinates.
+ * Non-finite inputs and non-positive screen dimensions safely return `{ x: 0, y: 0 }`.
+ */
+export function normalizeCoordinateToPhysical(
+  normX: number,
+  normY: number,
+  width: number,
+  height: number,
+): { x: number; y: number } {
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    return { x: 0, y: 0 };
+  }
+  const safeW = Math.floor(width);
+  const safeH = Math.floor(height);
+  if (safeW <= 0 || safeH <= 0) return { x: 0, y: 0 };
+  const cx = clampNumber(normX, 0, LIVE_CONTROL_NORMALIZED_COORD_MAX);
+  const cy = clampNumber(normY, 0, LIVE_CONTROL_NORMALIZED_COORD_MAX);
+  const maxX = Math.max(0, safeW - 1);
+  const maxY = Math.max(0, safeH - 1);
+  return {
+    x: safeW === 1 ? 0 : Math.round((cx / LIVE_CONTROL_NORMALIZED_COORD_MAX) * maxX),
+    y: safeH === 1 ? 0 : Math.round((cy / LIVE_CONTROL_NORMALIZED_COORD_MAX) * maxY),
+  };
+}
+
+/**
+ * Convert physical pixel coordinates to normalized `[0, 1000]` integer coordinates.
+ * Non-finite inputs and non-positive screen dimensions safely return `{ x: 0, y: 0 }`.
+ */
+export function physicalToNormalizedCoordinate(
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+): { x: number; y: number } {
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    return { x: 0, y: 0 };
+  }
+  const safeW = Math.floor(width);
+  const safeH = Math.floor(height);
+  if (safeW <= 0 || safeH <= 0) return { x: 0, y: 0 };
+  const maxX = Math.max(0, safeW - 1);
+  const maxY = Math.max(0, safeH - 1);
+  const cx = clampNumber(x, 0, maxX);
+  const cy = clampNumber(y, 0, maxY);
+  return {
+    x: maxX === 0 ? 0 : Math.round((cx / maxX) * LIVE_CONTROL_NORMALIZED_COORD_MAX),
+    y: maxY === 0 ? 0 : Math.round((cy / maxY) * LIVE_CONTROL_NORMALIZED_COORD_MAX),
+  };
+}
+
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+/**
+ * Validate a client-side live-control endpoint URL.
+ * Explicitly permits `localhost`, loopback, and RFC1918 LAN endpoints because
+ * realtime model connections are established directly by the client without
+ * server-side SSRF egress.
+ */
+export function validateLiveControlEndpointUrl(
+  raw: unknown,
+): { ok: true; url: string } | { ok: false; error: string } {
+  if (typeof raw !== 'string') {
+    return { ok: false, error: 'endpointUrl must be a string' };
+  }
+  if (CONTROL_CHAR_RE.test(raw)) {
+    return { ok: false, error: 'endpointUrl must not contain control characters' };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, error: 'endpointUrl is required' };
+  }
+  if (trimmed.length > LIVE_CONTROL_MAX_ENDPOINT_URL_CHARS) {
+    return { ok: false, error: `endpointUrl must not exceed ${LIVE_CONTROL_MAX_ENDPOINT_URL_CHARS} characters` };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: 'endpointUrl must be a valid URL' };
+  }
+  if (!LIVE_CONTROL_ALLOWED_ENDPOINT_PROTOCOLS.has(parsed.protocol)) {
+    return { ok: false, error: 'endpointUrl protocol must be ws, wss, http, or https' };
+  }
+  if (!parsed.hostname) {
+    return { ok: false, error: 'endpointUrl must include a hostname' };
+  }
+  return { ok: true, url: trimmed };
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isValidProviderType(value: unknown): value is LiveControlProviderType {
+  return typeof value === 'string' && (LIVE_CONTROL_PROVIDER_TYPES as readonly string[]).includes(value);
+}
+
+function sanitizeOptionalString(value: unknown, maxChars: number): string | null {
+  if (typeof value !== 'string') return null;
+  const cleaned = value.replace(/[\x00-\x1f\x7f]/g, '').trim();
+  if (!cleaned) return null;
+  return cleaned.slice(0, maxChars);
+}
+
+function sanitizeSpeed(value: unknown): { ok: true; speed: number | null } | { ok: false; error: string } {
+  if (value === undefined || value === null) return { ok: true, speed: null };
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return { ok: false, error: 'speed must be a finite number' };
+  }
+  if (value < LIVE_CONTROL_MIN_SPEED || value > LIVE_CONTROL_MAX_SPEED) {
+    return { ok: false, error: `speed must be between ${LIVE_CONTROL_MIN_SPEED} and ${LIVE_CONTROL_MAX_SPEED}` };
+  }
+  return { ok: true, speed: value };
+}
+
+function utf8ByteLen(text: string): number {
+  return new TextEncoder().encode(text).length;
+}
+
+/**
+ * Safely parse persisted `user_preferences[LIVE_CONTROL_CONFIG_PREF_KEY]` JSON
+ * without throwing on corrupt or legacy entries.
+ */
+export function parseStoredLiveControlConfig(raw: unknown): LiveControlStoredConfig {
+  let obj: unknown = raw;
+  if (typeof raw === 'string') {
+    if (!raw.trim()) return { activeProfileId: null, profiles: [] };
+    try {
+      obj = JSON.parse(raw);
+    } catch {
+      return { activeProfileId: null, profiles: [] };
+    }
+  }
+  if (!isPlainRecord(obj)) return { activeProfileId: null, profiles: [] };
+  const rawProfiles = Array.isArray(obj.profiles) ? obj.profiles : [];
+  const seenIds = new Set<string>();
+  const profiles: LiveControlProviderProfileStored[] = [];
+  for (const entry of rawProfiles) {
+    if (profiles.length >= LIVE_CONTROL_MAX_PROFILES) break;
+    if (!isPlainRecord(entry)) continue;
+    const id = sanitizeOptionalString(entry.id, LIVE_CONTROL_MAX_PROFILE_ID_CHARS);
+    const name = sanitizeOptionalString(entry.name, LIVE_CONTROL_MAX_PROFILE_NAME_CHARS);
+    const model = sanitizeOptionalString(entry.model, LIVE_CONTROL_MAX_MODEL_CHARS);
+    const urlRes = validateLiveControlEndpointUrl(entry.endpointUrl);
+    if (!id || seenIds.has(id) || !name || !model || !urlRes.ok || !isValidProviderType(entry.provider)) {
+      continue;
+    }
+    const speedRes = sanitizeSpeed(entry.speed);
+    const voice = sanitizeOptionalString(entry.voice, LIVE_CONTROL_MAX_VOICE_CHARS);
+    const apiKeyEncrypted = typeof entry.apiKeyEncrypted === 'string' && entry.apiKeyEncrypted.trim()
+      ? entry.apiKeyEncrypted.trim()
+      : null;
+    const extraConfig = isPlainRecord(entry.extraConfig)
+      && utf8ByteLen(JSON.stringify(entry.extraConfig)) <= LIVE_CONTROL_MAX_EXTRA_CONFIG_BYTES
+      ? entry.extraConfig
+      : null;
+    seenIds.add(id);
+    profiles.push({
+      id,
+      name,
+      provider: entry.provider,
+      endpointUrl: urlRes.url,
+      model,
+      voice,
+      speed: speedRes.ok ? speedRes.speed : null,
+      apiKeyEncrypted,
+      extraConfig,
+    });
+  }
+  const activeCandidate = sanitizeOptionalString(obj.activeProfileId, LIVE_CONTROL_MAX_PROFILE_ID_CHARS);
+  const activeProfileId = activeCandidate && seenIds.has(activeCandidate)
+    ? activeCandidate
+    : (profiles[0]?.id ?? null);
+  return { activeProfileId, profiles };
+}
+
+export interface SanitizedLiveControlProfileUpdate {
+  id: string;
+  name: string;
+  provider: LiveControlProviderType;
+  endpointUrl: string;
+  model: string;
+  voice: string | null;
+  speed: number | null;
+  extraConfig: Record<string, unknown> | null;
+  /** Non-empty plaintext API key submitted on PUT; caller MUST encrypt before storing. */
+  apiKeyToEncrypt?: string;
+  /** Explicit removal requested by caller. */
+  clearApiKey?: boolean;
+  /** Existing ciphertext preserved when `apiKey` is omitted and `clearApiKey` is not true. */
+  preservedApiKeyEncrypted: string | null;
+}
+
+export type SanitizeLiveControlConfigUpdateResult =
+  | {
+      ok: true;
+      activeProfileId: string | null;
+      profiles: SanitizedLiveControlProfileUpdate[];
+      hasNewApiKey: boolean;
+    }
+  | {
+      ok: false;
+      error: LiveControlConfigErrorCode;
+      message: string;
+    };
+
+const ALLOWED_CONFIG_TOP_KEYS = new Set(['activeProfileId', 'profiles']);
+const ALLOWED_PROFILE_UPDATE_KEYS = new Set([
+  'id',
+  'name',
+  'provider',
+  'endpointUrl',
+  'model',
+  'voice',
+  'speed',
+  'apiKey',
+  'clearApiKey',
+  'extraConfig',
+]);
+const PROFILE_ID_RE = /^[A-Za-z0-9._:-]+$/;
+
+/**
+ * Validate and normalize an incoming `PUT /api/live-control/config` payload.
+ * Preserves existing encrypted keys when `apiKey` is omitted, clears when
+ * `clearApiKey === true`, and marks new keys via `apiKeyToEncrypt` so callers
+ * fail closed if encryption is unconfigured.
+ */
+export function sanitizeLiveControlConfigUpdate(
+  raw: unknown,
+  existing: LiveControlStoredConfig,
+): SanitizeLiveControlConfigUpdateResult {
+  if (!isPlainRecord(raw)) {
+    return { ok: false, error: LIVE_CONTROL_CONFIG_ERRORS.INVALID_REQUEST, message: 'request body must be a JSON object' };
+  }
+  for (const key of Object.keys(raw)) {
+    if (!ALLOWED_CONFIG_TOP_KEYS.has(key)) {
+      return { ok: false, error: LIVE_CONTROL_CONFIG_ERRORS.INVALID_REQUEST, message: `unknown field: ${key}` };
+    }
+  }
+  if (!Array.isArray(raw.profiles)) {
+    return { ok: false, error: LIVE_CONTROL_CONFIG_ERRORS.INVALID_REQUEST, message: 'profiles must be an array' };
+  }
+  if (raw.profiles.length > LIVE_CONTROL_MAX_PROFILES) {
+    return {
+      ok: false,
+      error: LIVE_CONTROL_CONFIG_ERRORS.TOO_MANY_PROFILES,
+      message: `maximum ${LIVE_CONTROL_MAX_PROFILES} live-control profiles allowed`,
+    };
+  }
+
+  const existingById = new Map(existing.profiles.map((p) => [p.id, p]));
+  const seenIds = new Set<string>();
+  const profiles: SanitizedLiveControlProfileUpdate[] = [];
+  let hasNewApiKey = false;
+
+  for (let i = 0; i < raw.profiles.length; i += 1) {
+    const entry = raw.profiles[i];
+    if (!isPlainRecord(entry)) {
+      return { ok: false, error: LIVE_CONTROL_CONFIG_ERRORS.INVALID_REQUEST, message: `profiles[${i}] must be an object` };
+    }
+    for (const key of Object.keys(entry)) {
+      if (!ALLOWED_PROFILE_UPDATE_KEYS.has(key)) {
+        return { ok: false, error: LIVE_CONTROL_CONFIG_ERRORS.INVALID_REQUEST, message: `unknown field in profiles[${i}]: ${key}` };
+      }
+    }
+    const id = typeof entry.id === 'string' ? entry.id.trim() : '';
+    if (!id || id.length > LIVE_CONTROL_MAX_PROFILE_ID_CHARS || !PROFILE_ID_RE.test(id)) {
+      return { ok: false, error: LIVE_CONTROL_CONFIG_ERRORS.INVALID_REQUEST, message: `profiles[${i}].id is invalid` };
+    }
+    if (seenIds.has(id)) {
+      return { ok: false, error: LIVE_CONTROL_CONFIG_ERRORS.INVALID_REQUEST, message: `duplicate profile id: ${id}` };
+    }
+    const name = sanitizeOptionalString(entry.name, LIVE_CONTROL_MAX_PROFILE_NAME_CHARS);
+    if (!name) {
+      return { ok: false, error: LIVE_CONTROL_CONFIG_ERRORS.INVALID_REQUEST, message: `profiles[${i}].name is required` };
+    }
+    if (!isValidProviderType(entry.provider)) {
+      return {
+        ok: false,
+        error: LIVE_CONTROL_CONFIG_ERRORS.INVALID_REQUEST,
+        message: `profiles[${i}].provider must be one of ${LIVE_CONTROL_PROVIDER_TYPES.join(', ')}`,
+      };
+    }
+    const urlRes = validateLiveControlEndpointUrl(entry.endpointUrl);
+    if (!urlRes.ok) {
+      return { ok: false, error: LIVE_CONTROL_CONFIG_ERRORS.INVALID_REQUEST, message: `profiles[${i}]: ${urlRes.error}` };
+    }
+    const model = sanitizeOptionalString(entry.model, LIVE_CONTROL_MAX_MODEL_CHARS);
+    if (!model) {
+      return { ok: false, error: LIVE_CONTROL_CONFIG_ERRORS.INVALID_REQUEST, message: `profiles[${i}].model is required` };
+    }
+    const speedRes = sanitizeSpeed(entry.speed);
+    if (!speedRes.ok) {
+      return { ok: false, error: LIVE_CONTROL_CONFIG_ERRORS.INVALID_REQUEST, message: `profiles[${i}]: ${speedRes.error}` };
+    }
+    if (entry.voice !== undefined && entry.voice !== null && typeof entry.voice !== 'string') {
+      return { ok: false, error: LIVE_CONTROL_CONFIG_ERRORS.INVALID_REQUEST, message: `profiles[${i}].voice must be a string or null` };
+    }
+    const voice = sanitizeOptionalString(entry.voice, LIVE_CONTROL_MAX_VOICE_CHARS);
+
+    if (entry.extraConfig !== undefined && entry.extraConfig !== null && !isPlainRecord(entry.extraConfig)) {
+      return { ok: false, error: LIVE_CONTROL_CONFIG_ERRORS.INVALID_REQUEST, message: `profiles[${i}].extraConfig must be an object or null` };
+    }
+    const extraConfig = isPlainRecord(entry.extraConfig) ? entry.extraConfig : null;
+    if (extraConfig && utf8ByteLen(JSON.stringify(extraConfig)) > LIVE_CONTROL_MAX_EXTRA_CONFIG_BYTES) {
+      return {
+        ok: false,
+        error: LIVE_CONTROL_CONFIG_ERRORS.INVALID_REQUEST,
+        message: `profiles[${i}].extraConfig exceeds ${LIVE_CONTROL_MAX_EXTRA_CONFIG_BYTES} bytes`,
+      };
+    }
+
+    if (entry.clearApiKey !== undefined && typeof entry.clearApiKey !== 'boolean') {
+      return { ok: false, error: LIVE_CONTROL_CONFIG_ERRORS.INVALID_REQUEST, message: `profiles[${i}].clearApiKey must be a boolean` };
+    }
+    const clearApiKey = entry.clearApiKey === true;
+
+    let apiKeyToEncrypt: string | undefined;
+    if (entry.apiKey !== undefined && entry.apiKey !== null) {
+      if (typeof entry.apiKey !== 'string') {
+        return { ok: false, error: LIVE_CONTROL_CONFIG_ERRORS.INVALID_REQUEST, message: `profiles[${i}].apiKey must be a string` };
+      }
+      if (CONTROL_CHAR_RE.test(entry.apiKey)) {
+        return { ok: false, error: LIVE_CONTROL_CONFIG_ERRORS.INVALID_REQUEST, message: `profiles[${i}].apiKey contains control characters` };
+      }
+      const trimmedKey = entry.apiKey.trim();
+      if (trimmedKey.length > LIVE_CONTROL_MAX_API_KEY_CHARS) {
+        return {
+          ok: false,
+          error: LIVE_CONTROL_CONFIG_ERRORS.INVALID_REQUEST,
+          message: `profiles[${i}].apiKey exceeds ${LIVE_CONTROL_MAX_API_KEY_CHARS} characters`,
+        };
+      }
+      if (trimmedKey && !clearApiKey) {
+        apiKeyToEncrypt = trimmedKey;
+        hasNewApiKey = true;
+      }
+    }
+
+    seenIds.add(id);
+    profiles.push({
+      id,
+      name,
+      provider: entry.provider,
+      endpointUrl: urlRes.url,
+      model,
+      voice,
+      speed: speedRes.speed,
+      extraConfig,
+      ...(apiKeyToEncrypt ? { apiKeyToEncrypt } : {}),
+      ...(clearApiKey ? { clearApiKey: true } : {}),
+      preservedApiKeyEncrypted: clearApiKey ? null : (existingById.get(id)?.apiKeyEncrypted ?? null),
+    });
+  }
+
+  let activeProfileId: string | null = null;
+  if (raw.activeProfileId !== undefined && raw.activeProfileId !== null) {
+    if (typeof raw.activeProfileId !== 'string') {
+      return { ok: false, error: LIVE_CONTROL_CONFIG_ERRORS.INVALID_REQUEST, message: 'activeProfileId must be a string or null' };
+    }
+    const trimmedActive = raw.activeProfileId.trim();
+    if (trimmedActive) {
+      if (!seenIds.has(trimmedActive)) {
+        return { ok: false, error: LIVE_CONTROL_CONFIG_ERRORS.INVALID_REQUEST, message: 'activeProfileId must reference a saved profile' };
+      }
+      activeProfileId = trimmedActive;
+    }
+  } else if (profiles.length > 0) {
+    activeProfileId = profiles[0]!.id;
+  }
+
+  return { ok: true, activeProfileId, profiles, hasNewApiKey };
+}

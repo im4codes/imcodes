@@ -4,38 +4,26 @@ import type { Env } from '../env.js';
 import type { Database } from '../db/client.js';
 import { resolveAuth } from '../security/authorization.js';
 import { daemonScopeFailure, resolveDaemonCallerAuthority } from '../security/daemon-scope.js';
-import { WsBridge } from '../ws/bridge.js';
 import { daemonPodRebalancer } from '../ws/daemon-pod-rebalance.js';
-import { getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
-import { registerPendingComputerUse, cancelPendingComputerUse } from '../ws/computer-use-registry.js';
 import { DAEMON_COMMAND_TYPES } from '../../../shared/daemon-command-types.js';
 import {
-  COMPUTER_USE_ACCESSIBILITY_TREE_TOOL,
   COMPUTER_USE_HTTP_REASON,
   COMPUTER_USE_MAX_ARGUMENT_BYTES,
   COMPUTER_USE_MIN_TIMEOUT_MS,
   COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY,
   COMPUTER_USE_UNLOCK_SCREEN_TOOL,
-  CONTROLLED_NODE_UI_TREE_BLOCKLIST_CAPABILITY,
   DEFAULT_UI_TREE_BLOCKLIST_APPS,
   UI_TREE_BLOCKLIST_ACTION_LIST,
   applyUiTreeBlocklistMutation,
-  computerUseDefaultTimeoutMs,
   computerUseMaxTimeoutMs,
   encodeComputerUseHttpEnvelope,
-  formatUiTreeAppBlockedError,
-  formatUiTreeAppBlockedMessage,
   isUiTreeBatchPreflightCandidate,
-  matchBlockedUiTreeApp,
   parseStoredUiTreeBlocklistPref,
   parseUnlockScreenResult,
   serializeUiTreeBlocklistPref,
   utf8ByteLength,
   validateComputerUseFrame,
   validateComputerUseResultFrame,
-  type ComputerUseFrame,
-  type ComputerUseHttpEnvelope,
-  type ComputerUseOutcome,
   type ComputerUseResult,
   type UiTreeBlocklistAction,
 } from '../../../shared/computer-use.js';
@@ -50,9 +38,6 @@ import {
 } from '../util/supervision-defaults-sync.js';
 import { CONTROLLED_NODE_AUTO_UNLOCK_CAPABILITY } from '../../../shared/controlled-node-auto-unlock.js';
 import { validateControlledNodeCapabilities } from '../../../shared/controlled-node-capabilities.js';
-import { KVM_CAPABILITY, KVM_OCU_TOOLS } from '../../../shared/kvm.js';
-import { REMOTE_DESKTOP_CAPABILITY } from '../../../shared/remote-desktop.js';
-import { REMOTE_DESKTOP_CAPTURE_CAPABILITY } from '../../../shared/remote-desktop-platform.js';
 import { DAEMON_MSG } from '../../../shared/daemon-events.js';
 import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import {
@@ -63,11 +48,8 @@ import {
 import { admitMachineAction } from '../share/shared-machine-authority.js';
 import { describeActionPayload, gateMachineAction } from '../security/machine-action-gate.js';
 import {
-  recordMachineActionDenial,
-  settleMachineExecAuditIntent,
   stageMachineExecAuditIntent,
   type MachineExecAuditHandle,
-  type MachineExecAuditResult,
 } from '../security/machine-exec-audit.js';
 import { logAudit } from '../security/audit.js';
 import { isHostCliControlAutoUnlockEnabled } from '../share/host-cli-control.js';
@@ -78,211 +60,24 @@ import {
   machineActionForComputerUseTool,
   machineActionRequiresExecute,
 } from '../../../shared/machine-access-policy.js';
-import logger from '../util/logger.js';
 import { resolveMachineTargetServerId } from '../share/machine-access.js';
+import {
+  applyUiTreeBlocklistPreflight,
+  computerUsePre as pre,
+  computerUseRelayDeadlineMs,
+  dispatchComputerUseToTarget,
+  isPlainObjectRecord as isPlainRecord,
+  outcomeFor,
+  recordActionDenialSafe,
+  settleExecAuditResultSafe,
+  type ComputerUseDispatchContext,
+  type ComputerUseDispatcher,
+} from '../services/computer-use-dispatch.js';
 
-const DEFAULT_RELAY_DEADLINE_BUFFER_MS = 30_000;
+export type { ComputerUseDispatchContext, ComputerUseDispatcher };
+export { computerUseRelayDeadlineMs };
+
 const ALLOWED_BODY_KEYS = new Set(['tool', 'arguments', 'timeoutMs', 'resourceOwner']);
-const DESKTOP_CAPTURE_CAPABILITIES: readonly string[] = Object.values(REMOTE_DESKTOP_CAPTURE_CAPABILITY)
-  .filter((cap) => cap !== REMOTE_DESKTOP_CAPTURE_CAPABILITY.KVM);
-
-export type ComputerUseDispatcher = (
-  targetServerId: string,
-  frame: ComputerUseFrame,
-  deadlineMs: number,
-) => Promise<{ online: boolean; result?: ComputerUseResult }>;
-
-export interface ComputerUseDispatchContext {
-  userId: string;
-  actorUserId?: string;
-  isDaemon: boolean;
-  sourceServerId: string;
-}
-
-async function defaultDispatcher(
-  db: Database,
-  context: ComputerUseDispatchContext,
-  ...[targetServerId, frame, deadlineMs]: Parameters<ComputerUseDispatcher>
-): ReturnType<ComputerUseDispatcher> {
-  const bridge = WsBridge.get(targetServerId);
-  if (!bridge.isDaemonConnected()) {
-    const plugin = getLoadedEnterpriseServerPlugin();
-    if (typeof plugin?.dispatchExternalComputerUse === 'function') {
-      const ext = await plugin.dispatchExternalComputerUse(
-        db,
-        targetServerId,
-        {
-          tool: frame.tool,
-          ...(frame.arguments !== undefined ? { arguments: frame.arguments } : {}),
-          userId: context.userId,
-          ...(context.actorUserId ? { actorUserId: context.actorUserId } : {}),
-          clientRequestId: frame.correlationId,
-          isDaemon: context.isDaemon,
-          sourceServerId: context.sourceServerId,
-        },
-        deadlineMs,
-      );
-      if (ext.handled) {
-        if (ext.result) {
-          return {
-            online: ext.online,
-            result: {
-              ...ext.result,
-              correlationId: frame.correlationId,
-            } as unknown as ComputerUseResult,
-          };
-        }
-        return { online: ext.online };
-      }
-    }
-    daemonPodRebalancer.requestDaemonRebalance(targetServerId, db);
-    return { online: false };
-  }
-  const generation = bridge.daemonConnectionGeneration();
-  const pending = registerPendingComputerUse(targetServerId, frame.correlationId, generation, deadlineMs);
-  const sent = bridge.trySendComputerUse(JSON.stringify(frame), generation);
-  if (sent !== 'sent') {
-    cancelPendingComputerUse(frame.correlationId);
-    if (sent === 'offline') daemonPodRebalancer.requestDaemonRebalance(targetServerId, db);
-    return { online: false };
-  }
-  const result = await pending;
-  return { online: true, ...(result ? { result } : {}) };
-}
-
-function pre(reason: NonNullable<ComputerUseHttpEnvelope['reason']>) {
-  return encodeComputerUseHttpEnvelope('not_dispatched', undefined, reason);
-}
-
-function outcomeFor(dispatch: { online: boolean; result?: ComputerUseResult }): ComputerUseOutcome {
-  if (!dispatch.online) return 'not_dispatched';
-  if (!dispatch.result) return 'dispatched_no_result';
-  return dispatch.result.ok ? 'completed' : 'tool_error';
-}
-
-export function computerUseRelayDeadlineMs(frame: Pick<ComputerUseFrame, 'tool' | 'timeoutMs'>): number {
-  const nodeTimeout = Math.min(
-    frame.timeoutMs ?? computerUseDefaultTimeoutMs(frame.tool),
-    computerUseMaxTimeoutMs(frame.tool),
-  );
-  return nodeTimeout + DEFAULT_RELAY_DEADLINE_BUFFER_MS;
-}
-
-function settleExecAuditResultSafe(
-  db: Database,
-  targetServerId: string,
-  correlationId: string,
-  result: MachineExecAuditResult,
-  handle?: MachineExecAuditHandle,
-): void {
-  try {
-    const updated = handle !== undefined
-      ? settleMachineExecAuditIntent(db, correlationId, result, handle)
-      : settleMachineExecAuditIntent(db, correlationId, result);
-    if (!updated) {
-      logger.warn(
-        { serverId: targetServerId, correlationId, outcome: result.outcome },
-        'machine exec audit row was not updated',
-      );
-    }
-  } catch (err) {
-    logger.warn(
-      {
-        serverId: targetServerId,
-        correlationId,
-        outcome: result.outcome,
-        error: err instanceof Error ? err.message : String(err),
-      },
-      'machine exec audit update failed',
-    );
-  }
-}
-
-async function recordActionDenialSafe(
-  db: Database,
-  denial: Parameters<typeof recordMachineActionDenial>[1],
-): Promise<void> {
-  try {
-    const inserted = await recordMachineActionDenial(db, denial);
-    if (!inserted) {
-      logger.warn(
-        { serverId: denial.targetServerId, correlationId: denial.correlationId, reason: denial.reason },
-        'machine action denial row was not persisted',
-      );
-    }
-  } catch (err) {
-    logger.warn(
-      {
-        serverId: denial.targetServerId,
-        correlationId: denial.correlationId,
-        reason: denial.reason,
-        error: err instanceof Error ? err.message : String(err),
-      },
-      'machine action denial audit failed',
-    );
-  }
-}
-
-function optionalStringValue(value: unknown): string | undefined {
-  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined;
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function findPreflightBlockedUiTreeApp(
-  tool: unknown,
-  args: Record<string, unknown> | undefined,
-  blocklist: readonly string[],
-): string | null {
-  if (blocklist.length === 0) return null;
-  if (tool === COMPUTER_USE_ACCESSIBILITY_TREE_TOOL || tool === 'get_app_state') {
-    return matchBlockedUiTreeApp([optionalStringValue(args?.app)], blocklist);
-  }
-  if (tool === 'action_batch' && Array.isArray(args?.steps)) {
-    const topApp = optionalStringValue(args.app) ?? optionalStringValue(args.expectedApp);
-    for (const step of args.steps) {
-      if (!isPlainRecord(step)) continue;
-      if (step.tool !== COMPUTER_USE_ACCESSIBILITY_TREE_TOOL && step.tool !== 'get_app_state') continue;
-      const stepArgs = isPlainRecord(step.arguments) ? step.arguments : undefined;
-      const matched = matchBlockedUiTreeApp([optionalStringValue(stepArgs?.app) ?? topApp], blocklist);
-      if (matched) return matched;
-    }
-  }
-  return null;
-}
-
-function downgradeLegacyBlockedReturnState(
-  frame: ComputerUseFrame,
-  blocklist: readonly string[],
-): ComputerUseFrame {
-  const args = frame.arguments;
-  if (!args || blocklist.length === 0) return frame;
-  const rawReturnState = typeof args.returnStateAfter === 'string' ? args.returnStateAfter : undefined;
-  const effectiveReturnState = rawReturnState ?? (frame.tool === 'action_batch' ? 'app_state' : 'none');
-  if (effectiveReturnState !== 'app_state' && effectiveReturnState !== 'snapshot') return frame;
-  const candidates: Array<string | undefined> = [
-    optionalStringValue(args.app),
-    optionalStringValue(args.expectedApp),
-  ];
-  if (frame.tool === 'action_batch' && Array.isArray(args.steps)) {
-    for (const step of args.steps) {
-      if (!isPlainRecord(step) || !isPlainRecord(step.arguments)) continue;
-      const stepApp = optionalStringValue(step.arguments.app);
-      if (stepApp) candidates.push(stepApp);
-    }
-  }
-  const explicitHit = matchBlockedUiTreeApp(candidates, blocklist);
-  if (!explicitHit) return frame;
-  return {
-    ...frame,
-    arguments: {
-      ...args,
-      returnStateAfter: 'none',
-    },
-  };
-}
 
 export function createMachineComputerUseRoutes(dispatcher?: ComputerUseDispatcher) {
   const routes = new Hono<{ Bindings: Env; Variables: { userId?: string; authServerId?: string } }>();
@@ -510,58 +305,22 @@ export function createMachineComputerUseRoutes(dispatcher?: ComputerUseDispatche
       }
     }
     const blocklistOwnerUserId = operational.target.user_id ?? auth.userId;
-    const targetCaps = validateControlledNodeCapabilities(operational.target.controlled_capabilities);
-    const targetSupportsUiTreeBlocklist = targetCaps.ok
-      && targetCaps.value.includes(CONTROLLED_NODE_UI_TREE_BLOCKLIST_CAPABILITY);
-    const hasDesktopCaptureCapability = targetCaps.ok && targetCaps.value.some((cap) => (
-      cap === REMOTE_DESKTOP_CAPABILITY || DESKTOP_CAPTURE_CAPABILITIES.includes(cap)
-    ));
-    const isKvmOcuTool = (KVM_OCU_TOOLS as readonly string[]).includes(effectiveTool);
-    const requestedReturnState = typeof effectiveArgs?.returnStateAfter === 'string'
-      ? effectiveArgs.returnStateAfter
-      : undefined;
-    const requestsUiReturnState = requestedReturnState === 'app_state' || requestedReturnState === 'snapshot';
-    const isHeadlessKvmTarget = targetCaps.ok
-      && targetCaps.value.includes(KVM_CAPABILITY.AIKVM)
-      && !targetSupportsUiTreeBlocklist
-      && !hasDesktopCaptureCapability;
-    // Headless KVM nodes have no OS accessibility tree; desktop/mixed-capability
-    // nodes (Windows, Linux X11/PipeWire, macOS SCK), non-KVM tools (UI-tree /
-    // action_batch), and requests asking for app_state/snapshot returnStateAfter
-    // always keep full blocklist checks and legacy downgrade protection.
-    const skipUiTreeBlocklist = isUnlockScreen
-      || (isHeadlessKvmTarget && isKvmOcuTool && !requestsUiReturnState);
-    let outboundFrame: ComputerUseFrame;
-    if (!skipUiTreeBlocklist) {
-      const rawBlocklist = await getUserPref(
-        c.env.DB,
-        blocklistOwnerUserId,
-        COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY,
-      );
-      const blocklist = parseStoredUiTreeBlocklistPref(rawBlocklist);
-      const preflightBlockedApp = findPreflightBlockedUiTreeApp(effectiveTool, effectiveArgs, blocklist);
-      if (preflightBlockedApp) {
-        return c.json(encodeComputerUseHttpEnvelope('tool_error', {
-          correlationId,
-          ok: false,
-          tool: effectiveTool,
-          content: [{ type: 'text', text: formatUiTreeAppBlockedMessage(preflightBlockedApp) }],
-          durationMs: 0,
-          error: formatUiTreeAppBlockedError(preflightBlockedApp),
-        }));
-      }
-      if (!v.ok) {
-        return c.json(pre(COMPUTER_USE_HTTP_REASON.INVALID_REQUEST), 400);
-      }
-      outboundFrame = targetSupportsUiTreeBlocklist
-        ? { ...v.value, uiTreeBlocklist: blocklist }
-        : downgradeLegacyBlockedReturnState(v.value, blocklist);
-    } else {
-      if (!v.ok) {
-        return c.json(pre(COMPUTER_USE_HTTP_REASON.INVALID_REQUEST), 400);
-      }
-      outboundFrame = v.value;
+    const preflight = await applyUiTreeBlocklistPreflight(c.env.DB, {
+      blocklistOwnerUserId,
+      controlledCapabilities: operational.target.controlled_capabilities,
+      effectiveTool,
+      effectiveArgs,
+      correlationId,
+      isUnlockScreen,
+      validatedFrame: v.ok ? v.value : null,
+    });
+    if (preflight.blocked) {
+      return c.json(preflight.envelope);
     }
+    if (preflight.invalid) {
+      return c.json(pre(COMPUTER_USE_HTTP_REASON.INVALID_REQUEST), 400);
+    }
+    const outboundFrame = preflight.outboundFrame;
 
     const requiresExecuteAudit = machineActionRequiresExecute(action);
     let auditHandle: MachineExecAuditHandle | undefined;
@@ -656,7 +415,7 @@ export function createMachineComputerUseRoutes(dispatcher?: ComputerUseDispatche
 
     let dispatch: { online: boolean; result?: ComputerUseResult };
     try {
-      const dispatchToTarget = dispatcher ?? ((tId, frame, deadlineMs) => defaultDispatcher(
+      const dispatchToTarget = dispatcher ?? ((tId, frame, deadlineMs) => dispatchComputerUseToTarget(
         c.env.DB,
         {
           userId: auth.userId,
