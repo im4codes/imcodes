@@ -1,6 +1,7 @@
 import type { ComponentChildren } from 'preact';
-import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
+import { useCallback, useContext, useEffect, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
+import { ChatVisibilityContext } from '../util/chat-visibility-context.js';
 import {
   releaseChatImagePreviewUrl,
   retainChatImagePreviewUrl,
@@ -100,6 +101,7 @@ function samePreviewState(a: PreviewState, b: PreviewState): boolean {
 
 export function ChatLocalImagePreview({ path, loadImagePreview, onDownload, caption }: Props) {
   const { t } = useTranslation();
+  const chatVisible = useContext(ChatVisibilityContext);
   const loadImagePreviewRef = useRef(loadImagePreview);
   loadImagePreviewRef.current = loadImagePreview;
   const effectScopeOrLoader = loadImagePreview.scopeKey ?? loadImagePreview;
@@ -148,6 +150,7 @@ export function ChatLocalImagePreview({ path, loadImagePreview, onDownload, capt
   }, [syncRetainedPreviewUrl, syncRetainedShownUrl]);
 
   useEffect(() => {
+    if (!chatVisible) return;
     let cancelled = false;
     const isRetry = retryTick !== lastRetryTickRef.current;
     lastRetryTickRef.current = retryTick;
@@ -231,7 +234,7 @@ export function ChatLocalImagePreview({ path, loadImagePreview, onDownload, capt
       cancelled = true;
       unsubscribe?.();
     };
-  }, [path, effectScopeOrLoader, retryTick, syncRetainedPreviewUrl]);
+  }, [chatVisible, path, effectScopeOrLoader, retryTick, syncRetainedPreviewUrl]);
 
   // Loads whatever the viewer is currently paged to. When that is this
   // thumbnail's own path the already-resolved preview is reused, so opening
@@ -384,6 +387,8 @@ export function ChatLocalImagePreview({ path, loadImagePreview, onDownload, capt
           src={preview.dataUrl}
           alt={preview.alt}
           title={path}
+          loading="lazy"
+          decoding="async"
           {...{ [CHAT_IMAGE_PATH_ATTR]: path }}
           onLoad={() => {
             loadImagePreviewRef.current.markLoaded?.(path);

@@ -1166,4 +1166,37 @@ describe('SessionControls iOS native UIPasteControl overlay', () => {
       view.unmount();
     }
   });
+
+  it('detaches paste overlay observers and ignores modal/scroll when keyboardActive is false', async () => {
+    const view = render(
+      <SessionControls
+        ws={makeWs() as any}
+        serverId="srv-hidden-keepalive"
+        activeSession={makeSession('sess-hidden')}
+        quickData={makeQuickData() as any}
+        keyboardActive={false}
+      />,
+    );
+    const pasteBtn = screen.getByTestId('composer-paste-btn') as HTMLButtonElement;
+    pasteBtn.getBoundingClientRect = () => new DOMRect(300, 770, 28, 28);
+    const elementFromPointSpy = vi.fn(() => pasteBtn);
+    Object.defineProperty(document, 'elementFromPoint', {
+      configurable: true,
+      value: elementFromPointSpy,
+    });
+    const modal = document.createElement('div');
+    modal.setAttribute('role', 'dialog');
+    try {
+      await act(async () => {
+        document.body.appendChild(modal);
+        window.dispatchEvent(new Event('scroll'));
+        await new Promise((r) => setTimeout(r, 40));
+      });
+      expect(pluginMocks.syncOverlay).not.toHaveBeenCalled();
+      expect(elementFromPointSpy).not.toHaveBeenCalled();
+    } finally {
+      modal.remove();
+      view.unmount();
+    }
+  });
 });

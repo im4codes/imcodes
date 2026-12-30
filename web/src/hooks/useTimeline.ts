@@ -935,6 +935,21 @@ const TIMELINE_HISTORY_AFTER_TS_OVERLAP_MS = 1;
 const USER_MSG_DEDUP_WINDOW_MS = 5_000;
 const PROVISIONAL_TRANSPORT_HISTORY_PREFIX = 'transport-history:';
 const TIMELINE_SNAPSHOT_WRITE_DELAY_MS = 750;
+const TIMELINE_SNAPSHOT_MOBILE_VISIBLE_WRITE_DELAY_MS = 3_000;
+const TIMELINE_SNAPSHOT_PASSIVE_WRITE_DELAY_MS = 10_000;
+const registeredPresentationCountByCacheKey = new Map<string, number>();
+const activeVisiblePresentationCountByCacheKey = new Map<string, number>();
+
+function getTimelineSnapshotPersistDelayMs(cacheKey: string): number {
+  const registered = registeredPresentationCountByCacheKey.get(cacheKey) ?? 0;
+  const activeVisible = activeVisiblePresentationCountByCacheKey.get(cacheKey) ?? 0;
+  if (registered > 0 && activeVisible <= 0) {
+    return TIMELINE_SNAPSHOT_PASSIVE_WRITE_DELAY_MS;
+  }
+  return isConstrainedMobileRuntime()
+    ? TIMELINE_SNAPSHOT_MOBILE_VISIBLE_WRITE_DELAY_MS
+    : TIMELINE_SNAPSHOT_WRITE_DELAY_MS;
+}
 // Streaming assistant.text deltas are NOT written to IDB per-tick (too frequent —
 // see shouldPersistTimelineEvent). Instead, persist the LATEST streaming text to
 // IDB once the stream has been QUIET for this long: each delta resets the timer
@@ -2669,7 +2684,7 @@ function scheduleTimelineSnapshotPersist(cacheKey: string, events: TimelineEvent
   if (pendingTimelineSnapshotTimers.has(cacheKey)) return;
   pendingTimelineSnapshotTimers.set(cacheKey, setTimeout(() => {
     flushTimelineSnapshotPersist(cacheKey);
-  }, TIMELINE_SNAPSHOT_WRITE_DELAY_MS));
+  }, getTimelineSnapshotPersistDelayMs(cacheKey)));
 }
 
 const compactionListeners = new Map<string, Set<(compactedEvents: TimelineEvent[]) => void>>();
@@ -4915,6 +4930,30 @@ export function useTimeline(
     cacheKey: cacheKey ?? null,
     active: isActiveSession || isVisible,
   });
+  useEffect(() => {
+    if (!cacheKey) return;
+    const isActiveOrVisible = isActiveSession || isVisible;
+    registeredPresentationCountByCacheKey.set(
+      cacheKey,
+      (registeredPresentationCountByCacheKey.get(cacheKey) ?? 0) + 1,
+    );
+    if (isActiveOrVisible) {
+      activeVisiblePresentationCountByCacheKey.set(
+        cacheKey,
+        (activeVisiblePresentationCountByCacheKey.get(cacheKey) ?? 0) + 1,
+      );
+    }
+    return () => {
+      const nextReg = (registeredPresentationCountByCacheKey.get(cacheKey) ?? 1) - 1;
+      if (nextReg <= 0) registeredPresentationCountByCacheKey.delete(cacheKey);
+      else registeredPresentationCountByCacheKey.set(cacheKey, nextReg);
+      if (isActiveOrVisible) {
+        const nextActive = (activeVisiblePresentationCountByCacheKey.get(cacheKey) ?? 1) - 1;
+        if (nextActive <= 0) activeVisiblePresentationCountByCacheKey.delete(cacheKey);
+        else activeVisiblePresentationCountByCacheKey.set(cacheKey, nextActive);
+      }
+    };
+  }, [cacheKey, isActiveSession, isVisible]);
   useLayoutEffect(() => {
     const nextKey = cacheKey ?? null;
     const previous = synchronousSeedTriggerRef.current;
@@ -7439,7 +7478,8 @@ export function useTimeline(
         const applyRecoveredEvents = async (recovered: TimelineEvent[], wideMerge: boolean): Promise<boolean> => {
           // Persist full accepted batch + run forward-ordered progress settlement
           // upfront, then apply UI chunks from newest to oldest.
-          const APPLY_CHUNK = 20;
+          const FIRST_APPLY_CHUNK = 40;
+          const NEXT_APPLY_CHUNK = 120;
           const startCacheEpoch = timelineCacheEpoch;
           if (!backfillCacheKey) return false;
           const acceptedAll = filterAcceptedTimelineEvents(backfillCacheKey, recovered);
@@ -7452,7 +7492,18 @@ export function useTimeline(
             settleOptimisticByTimelineProgress(recoveredEvent);
           }
           const mergeLimit = wideMerge ? getMaxHistoryEvents() : MAX_MEMORY_EVENTS;
+          // Passive/hidden panes merge in one pass without setTimeout(0) chunking.
+          if (!isVisibleRef.current && !isActiveSessionRef.current) {
+            if (timelineCacheEpoch !== startCacheEpoch) return false;
+            if (scopeGenerationRef.current !== roundGeneration || cacheKeyRef.current !== backfillCacheKey) {
+              mergeBatchIntoCacheOnly(backfillCacheKey, acceptedAll, mergeLimit);
+              return false;
+            }
+            mergeEvents(acceptedAll, wideMerge ? getMaxHistoryEvents() : undefined);
+            return scopeGenerationRef.current === roundGeneration && cacheKeyRef.current === backfillCacheKey;
+          }
           let end = acceptedAll.length;
+          let isFirstChunk = true;
           let settled = false;
           const flushRemainingToCache = (): void => {
             if (settled) return;
@@ -7476,7 +7527,9 @@ export function useTimeline(
                 flushRemainingToCache();
                 return false;
               }
-              const start = Math.max(0, end - APPLY_CHUNK);
+              const chunkSize = isFirstChunk ? FIRST_APPLY_CHUNK : NEXT_APPLY_CHUNK;
+              isFirstChunk = false;
+              const start = Math.max(0, end - chunkSize);
               const chunk = filterAcceptedTimelineEvents(backfillCacheKey, acceptedAll.slice(start, end));
               end = start;
               if (chunk.length > 0) {

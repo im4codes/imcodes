@@ -23,6 +23,7 @@ import {
 } from '@shared/chat-local-path.js';
 import { isHttpUrl, sanitizePublicImageSrc, sanitizePublicLinkHref, splitTextByHttpUrls, trimDetectedUrl } from '../link-detection.js';
 import { copyToClipboard } from '../util/clipboard.js';
+import { isConstrainedMobileRuntime } from '../native-platform.js';
 import { shouldSkipRichTextEnhancement } from '../chat-render-limits.js';
 import { repairStreamingMarkdown, STREAMING_MARKDOWN_REFRESH_MS } from '../streaming-markdown.js';
 import {
@@ -857,6 +858,36 @@ interface CachedTokens {
 
 const markdownTokenCache = new Map<string, CachedTokens>();
 const MARKDOWN_CACHE_LIMIT = 512;
+const MARKDOWN_MOBILE_CACHE_LIMIT = 96;
+
+function getMarkdownCacheLimit(): number {
+  return isConstrainedMobileRuntime() ? MARKDOWN_MOBILE_CACHE_LIMIT : MARKDOWN_CACHE_LIMIT;
+}
+
+export function trimMarkdownTokenCache(maxEntries: number): void {
+  const limit = Math.max(0, Math.floor(maxEntries));
+  while (markdownTokenCache.size > limit) {
+    const oldest = markdownTokenCache.keys().next().value;
+    if (oldest === undefined) break;
+    markdownTokenCache.delete(oldest);
+  }
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('imcodes:background-trim', () => {
+    trimMarkdownTokenCache(isConstrainedMobileRuntime() ? 48 : 256);
+  });
+  window.addEventListener('imcodes:memory-warning', () => {
+    trimMarkdownTokenCache(isConstrainedMobileRuntime() ? 0 : 64);
+  });
+}
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden' && isConstrainedMobileRuntime()) {
+      trimMarkdownTokenCache(48);
+    }
+  });
+}
 
 function markdownRevision(text: string): string {
   // Fast deterministic content revision; event ids remain the primary key.
@@ -1681,11 +1712,7 @@ function parseMarkdownTokens(text: string, cacheKey?: string): Token[] {
     activeRemoteDesktopScanFlags = previousScanFlags;
   }
   markdownTokenCache.set(key, { text: normalized, tokens });
-  while (markdownTokenCache.size > MARKDOWN_CACHE_LIMIT) {
-    const oldest = markdownTokenCache.keys().next().value;
-    if (oldest === undefined) break;
-    markdownTokenCache.delete(oldest);
-  }
+  trimMarkdownTokenCache(getMarkdownCacheLimit());
   return tokens;
 }
 

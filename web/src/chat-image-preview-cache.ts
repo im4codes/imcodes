@@ -21,10 +21,12 @@ export const CHAT_IMAGE_UNMATERIALIZED_TTL_MS = 30 * 60 * 1000;
 export const CHAT_IMAGE_REVALIDATE_COOLDOWN_MS = 1_500;
 
 export const CHAT_IMAGE_MEMORY_CACHE_LIMIT = DESKTOP_IMAGE_CACHE_LIMIT;
-export const CHAT_IMAGE_MOBILE_MEMORY_CACHE_LIMIT = 48;
+export const CHAT_IMAGE_MOBILE_MEMORY_CACHE_LIMIT = 16;
+export const CHAT_IMAGE_MOBILE_BACKGROUND_TRIM_LIMIT = 6;
 export const CHAT_IMAGE_IDB_DB_NAME = 'imcodes-chat-image-cache';
-export const CHAT_IMAGE_IDB_DB_VERSION = 1;
+export const CHAT_IMAGE_IDB_DB_VERSION = 2;
 export const CHAT_IMAGE_IDB_STORE_NAME = 'images';
+export const CHAT_IMAGE_IDB_META_STORE_NAME = 'image_meta';
 export const CHAT_IMAGE_IDB_MAX_ENTRIES = 512;
 export const CHAT_IMAGE_MOBILE_IDB_MAX_ENTRIES = 128;
 export const CHAT_IMAGE_IDB_MAX_BYTES = 150 * 1024 * 1024;
@@ -80,6 +82,28 @@ interface StoredChatImageRecord {
   lastAccessedAt: number;
   fileVersion?: string;
   lastRevalidatedAt?: number;
+}
+
+interface StoredChatImageMetaRecord {
+  key: string;
+  byteSize: number;
+  createdAt: number;
+  expiresAt: number;
+  lastAccessedAt: number;
+  fileVersion?: string;
+  lastRevalidatedAt?: number;
+}
+
+function toImageMetaRecord(rec: StoredChatImageRecord): StoredChatImageMetaRecord {
+  return {
+    key: rec.key,
+    byteSize: typeof rec.byteSize === 'number' && Number.isFinite(rec.byteSize) ? rec.byteSize : 0,
+    createdAt: typeof rec.createdAt === 'number' && Number.isFinite(rec.createdAt) ? rec.createdAt : 0,
+    expiresAt: typeof rec.expiresAt === 'number' && Number.isFinite(rec.expiresAt) ? rec.expiresAt : 0,
+    lastAccessedAt: typeof rec.lastAccessedAt === 'number' && Number.isFinite(rec.lastAccessedAt) ? rec.lastAccessedAt : 0,
+    ...(rec.fileVersion ? { fileVersion: rec.fileVersion } : {}),
+    ...(rec.lastRevalidatedAt !== undefined ? { lastRevalidatedAt: rec.lastRevalidatedAt } : {}),
+  };
 }
 
 interface ObjectUrlRefEntry {
@@ -418,12 +442,32 @@ async function ensureIdbOpen(now: number = Date.now()): Promise<IDBDatabase | nu
 
     try {
       const req = indexedDB.open(CHAT_IMAGE_IDB_DB_NAME, CHAT_IMAGE_IDB_DB_VERSION);
-      req.onupgradeneeded = () => {
+      req.onupgradeneeded = (event) => {
         const db = req.result;
+        const oldVersion = event.oldVersion;
         if (!db.objectStoreNames.contains(CHAT_IMAGE_IDB_STORE_NAME)) {
           const store = db.createObjectStore(CHAT_IMAGE_IDB_STORE_NAME, { keyPath: 'key' });
           store.createIndex('lastAccessedAt', 'lastAccessedAt', { unique: false });
           store.createIndex('expiresAt', 'expiresAt', { unique: false });
+        }
+        if (!db.objectStoreNames.contains(CHAT_IMAGE_IDB_META_STORE_NAME)) {
+          const metaStore = db.createObjectStore(CHAT_IMAGE_IDB_META_STORE_NAME, { keyPath: 'key' });
+          metaStore.createIndex('lastAccessedAt', 'lastAccessedAt', { unique: false });
+          metaStore.createIndex('expiresAt', 'expiresAt', { unique: false });
+          // Losslessly migrate scalar metadata from v1 `images` once during upgrade.
+          const upgradeTx = req.transaction;
+          if (oldVersion > 0 && oldVersion < 2 && upgradeTx && db.objectStoreNames.contains(CHAT_IMAGE_IDB_STORE_NAME)) {
+            const cursorReq = upgradeTx.objectStore(CHAT_IMAGE_IDB_STORE_NAME).openCursor();
+            cursorReq.onsuccess = () => {
+              const cursor = cursorReq.result;
+              if (!cursor) return;
+              const val = cursor.value as StoredChatImageRecord;
+              if (val && typeof val.key === 'string') {
+                metaStore.put(toImageMetaRecord(val));
+              }
+              cursor.continue();
+            };
+          }
         }
       };
       req.onsuccess = () => {
@@ -457,22 +501,49 @@ async function readRecordFromIdb(key: string, now: number): Promise<StoredChatIm
   const db = await ensureIdbOpen(now);
   if (!db) return null;
   try {
-    const record = await runIdbTx<StoredChatImageRecord | undefined>((resolve, reject) => {
-      const tx = db.transaction(CHAT_IMAGE_IDB_STORE_NAME, 'readonly');
-      const store = tx.objectStore(CHAT_IMAGE_IDB_STORE_NAME);
-      const req = store.get(key);
-      req.onsuccess = () => resolve(req.result as StoredChatImageRecord | undefined);
+    const result = await runIdbTx<{ record?: StoredChatImageRecord; meta?: StoredChatImageMetaRecord }>((resolve, reject) => {
+      const hasMetaStore = db.objectStoreNames.contains(CHAT_IMAGE_IDB_META_STORE_NAME);
+      const stores = hasMetaStore
+        ? [CHAT_IMAGE_IDB_STORE_NAME, CHAT_IMAGE_IDB_META_STORE_NAME]
+        : [CHAT_IMAGE_IDB_STORE_NAME];
+      const tx = db.transaction(stores, 'readonly');
+      let record: StoredChatImageRecord | undefined;
+      let meta: StoredChatImageMetaRecord | undefined;
+      const req = tx.objectStore(CHAT_IMAGE_IDB_STORE_NAME).get(key);
+      req.onsuccess = () => { record = req.result as StoredChatImageRecord | undefined; };
       req.onerror = () => reject(req.error);
+      if (hasMetaStore) {
+        const metaReq = tx.objectStore(CHAT_IMAGE_IDB_META_STORE_NAME).get(key);
+        metaReq.onsuccess = () => { meta = metaReq.result as StoredChatImageMetaRecord | undefined; };
+        metaReq.onerror = () => reject(metaReq.error);
+      }
+      tx.oncomplete = () => resolve({ record, meta });
       tx.onerror = () => reject(tx.error);
       tx.onabort = () => reject(tx.error ?? new Error('idb_read_aborted'));
       return tx;
     });
+    const { record, meta } = result;
     if (!record) return null;
-    if (now > record.expiresAt) {
+    const merged: StoredChatImageRecord = meta
+      ? {
+          ...record,
+          expiresAt: Math.min(record.expiresAt, meta.expiresAt),
+          lastAccessedAt: Math.max(record.lastAccessedAt, meta.lastAccessedAt),
+          ...(meta.fileVersion ? { fileVersion: meta.fileVersion } : {}),
+          ...(meta.lastRevalidatedAt !== undefined
+            ? {
+                lastRevalidatedAt: record.lastRevalidatedAt !== undefined
+                  ? Math.max(record.lastRevalidatedAt, meta.lastRevalidatedAt)
+                  : meta.lastRevalidatedAt,
+              }
+            : {}),
+        }
+      : record;
+    if (now > merged.expiresAt) {
       void deleteRecordFromIdb(key, now);
       return null;
     }
-    return record;
+    return merged;
   } catch {
     return null;
   }
@@ -490,8 +561,9 @@ function writeRecordAtomicInIdb(
   forceFraction = 0,
 ): Promise<void> {
   return runIdbTx<void>((resolve, reject) => {
-    const tx = db.transaction(CHAT_IMAGE_IDB_STORE_NAME, 'readwrite');
-    const store = tx.objectStore(CHAT_IMAGE_IDB_STORE_NAME);
+    const tx = db.transaction([CHAT_IMAGE_IDB_META_STORE_NAME, CHAT_IMAGE_IDB_STORE_NAME], 'readwrite');
+    const metaStore = tx.objectStore(CHAT_IMAGE_IDB_META_STORE_NAME);
+    const imagesStore = tx.objectStore(CHAT_IMAGE_IDB_STORE_NAME);
     const live: Array<{ key: string; byteSize: number; lastAccessedAt: number }> = [];
     let totalBytes = 0;
 
@@ -499,17 +571,18 @@ function writeRecordAtomicInIdb(
     tx.onerror = () => reject(tx.error);
     tx.onabort = () => reject(tx.error ?? new Error('idb_write_aborted'));
 
-    const cursorReq = store.openCursor();
+    const cursorReq = metaStore.openCursor();
     cursorReq.onerror = () => reject(cursorReq.error);
     cursorReq.onsuccess = () => {
       try {
         const cursor = cursorReq.result;
         if (cursor) {
-          const val = cursor.value as StoredChatImageRecord;
+          const val = cursor.value as StoredChatImageMetaRecord;
           if (val.key === record.key) {
             // Existing key is being overwritten; exclude old size from totalBytes
           } else if (now > val.expiresAt) {
             cursor.delete();
+            imagesStore.delete(val.key);
           } else {
             const size = typeof val.byteSize === 'number' && Number.isFinite(val.byteSize) ? val.byteSize : 0;
             live.push({
@@ -530,7 +603,8 @@ function writeRecordAtomicInIdb(
           for (let i = 0; i < targetEvict && live.length > 0; i++) {
             const victim = live.shift()!;
             totalBytes -= victim.byteSize;
-            store.delete(victim.key);
+            metaStore.delete(victim.key);
+            imagesStore.delete(victim.key);
           }
         }
 
@@ -542,12 +616,14 @@ function writeRecordAtomicInIdb(
         ) {
           const victim = live.shift()!;
           totalBytes -= victim.byteSize;
-          store.delete(victim.key);
+          metaStore.delete(victim.key);
+          imagesStore.delete(victim.key);
         }
 
         // If a single entry somehow exceeds total cap (shouldn't happen due to 20 MiB single cap), guard cleanly
         if (totalBytes + record.byteSize <= maxIdbBytes) {
-          store.put(record);
+          imagesStore.put(record);
+          metaStore.put(toImageMetaRecord(record));
         }
       } catch (err) {
         reject(err);
@@ -616,12 +692,20 @@ async function touchIdbAccess(key: string, now: number, shouldAbort?: () => bool
     if (!db || shouldAbort?.()) return;
     try {
       await runIdbTx<void>((resolve, reject) => {
-        const tx = db.transaction(CHAT_IMAGE_IDB_STORE_NAME, 'readwrite');
-        const store = tx.objectStore(CHAT_IMAGE_IDB_STORE_NAME);
+        const tx = db.transaction(CHAT_IMAGE_IDB_META_STORE_NAME, 'readwrite');
+        const store = tx.objectStore(CHAT_IMAGE_IDB_META_STORE_NAME);
         const req = store.get(key);
         req.onsuccess = () => {
-          const rec = req.result as StoredChatImageRecord | undefined;
-          if (rec && now <= rec.expiresAt) {
+          const rec = req.result as StoredChatImageMetaRecord | undefined;
+          if (!rec) {
+            store.put({
+              key,
+              byteSize: 0,
+              createdAt: now,
+              expiresAt: now + CHAT_IMAGE_CACHE_TTL_MS,
+              lastAccessedAt: now,
+            } satisfies StoredChatImageMetaRecord);
+          } else if (now <= rec.expiresAt) {
             rec.lastAccessedAt = now;
             store.put(rec);
           }
@@ -643,8 +727,9 @@ async function deleteRecordFromIdb(key: string, now: number = Date.now()): Promi
     if (!db) return;
     try {
       await runIdbTx<void>((resolve, reject) => {
-        const tx = db.transaction(CHAT_IMAGE_IDB_STORE_NAME, 'readwrite');
+        const tx = db.transaction([CHAT_IMAGE_IDB_STORE_NAME, CHAT_IMAGE_IDB_META_STORE_NAME], 'readwrite');
         tx.objectStore(CHAT_IMAGE_IDB_STORE_NAME).delete(key);
+        tx.objectStore(CHAT_IMAGE_IDB_META_STORE_NAME).delete(key);
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(tx.error);
         tx.onabort = () => reject(tx.error ?? new Error('idb_delete_aborted'));
@@ -684,7 +769,7 @@ export function trimChatImagePreviewMemoryCache(maxEntries = 0): void {
 if (typeof window !== 'undefined') {
   window.addEventListener('imcodes:background-trim', () => {
     trimChatImagePreviewMemoryCache(
-      isConstrainedMobileRuntime() ? 12 : DESKTOP_IMAGE_CACHE_BACKGROUND_TRIM_LIMIT,
+      isConstrainedMobileRuntime() ? CHAT_IMAGE_MOBILE_BACKGROUND_TRIM_LIMIT : DESKTOP_IMAGE_CACHE_BACKGROUND_TRIM_LIMIT,
     );
   });
   window.addEventListener('imcodes:memory-warning', () => {
@@ -845,12 +930,22 @@ function persistIdbRevalidationMeta(
     if (!db || shouldAbort()) return;
     try {
       await runIdbTx<void>((resolve, reject) => {
-        const tx = db.transaction(CHAT_IMAGE_IDB_STORE_NAME, 'readwrite');
-        const store = tx.objectStore(CHAT_IMAGE_IDB_STORE_NAME);
+        const tx = db.transaction(CHAT_IMAGE_IDB_META_STORE_NAME, 'readwrite');
+        const store = tx.objectStore(CHAT_IMAGE_IDB_META_STORE_NAME);
         const req = store.get(key);
         req.onsuccess = () => {
-          const rec = req.result as StoredChatImageRecord | undefined;
-          if (rec && lastRevalidatedAt <= rec.expiresAt) {
+          const rec = req.result as StoredChatImageMetaRecord | undefined;
+          if (!rec) {
+            store.put({
+              key,
+              byteSize: 0,
+              createdAt: lastRevalidatedAt,
+              expiresAt: lastRevalidatedAt + CHAT_IMAGE_CACHE_TTL_MS,
+              lastAccessedAt: lastRevalidatedAt,
+              lastRevalidatedAt,
+              ...(fileVersion ? { fileVersion } : {}),
+            } satisfies StoredChatImageMetaRecord);
+          } else if (lastRevalidatedAt <= rec.expiresAt) {
             rec.lastRevalidatedAt = lastRevalidatedAt;
             if (fileVersion && !rec.fileVersion) rec.fileVersion = fileVersion;
             store.put(rec);
@@ -1511,8 +1606,14 @@ export async function __clearChatLocalImagePreviewCacheForTests(): Promise<void>
   if (idbInstance) {
     try {
       await runIdbTx<void>((resolve, reject) => {
-        const tx = idbInstance!.transaction(CHAT_IMAGE_IDB_STORE_NAME, 'readwrite');
+        const stores = idbInstance!.objectStoreNames.contains(CHAT_IMAGE_IDB_META_STORE_NAME)
+          ? [CHAT_IMAGE_IDB_STORE_NAME, CHAT_IMAGE_IDB_META_STORE_NAME]
+          : [CHAT_IMAGE_IDB_STORE_NAME];
+        const tx = idbInstance!.transaction(stores, 'readwrite');
         tx.objectStore(CHAT_IMAGE_IDB_STORE_NAME).clear();
+        if (idbInstance!.objectStoreNames.contains(CHAT_IMAGE_IDB_META_STORE_NAME)) {
+          tx.objectStore(CHAT_IMAGE_IDB_META_STORE_NAME).clear();
+        }
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(tx.error);
         tx.onabort = () => reject(tx.error ?? new Error('idb_clear_aborted'));
@@ -1528,8 +1629,14 @@ export async function __clearChatLocalImagePreviewCacheForTests(): Promise<void>
     if (db) {
       try {
         await runIdbTx<void>((resolve, reject) => {
-          const tx = db.transaction(CHAT_IMAGE_IDB_STORE_NAME, 'readwrite');
+          const stores = db.objectStoreNames.contains(CHAT_IMAGE_IDB_META_STORE_NAME)
+            ? [CHAT_IMAGE_IDB_STORE_NAME, CHAT_IMAGE_IDB_META_STORE_NAME]
+            : [CHAT_IMAGE_IDB_STORE_NAME];
+          const tx = db.transaction(stores, 'readwrite');
           tx.objectStore(CHAT_IMAGE_IDB_STORE_NAME).clear();
+          if (db.objectStoreNames.contains(CHAT_IMAGE_IDB_META_STORE_NAME)) {
+            tx.objectStore(CHAT_IMAGE_IDB_META_STORE_NAME).clear();
+          }
           tx.oncomplete = () => resolve();
           tx.onerror = () => reject(tx.error);
           tx.onabort = () => reject(tx.error ?? new Error('idb_clear_aborted'));

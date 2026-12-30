@@ -7,6 +7,7 @@
  */
 
 import { recordPerfRender } from '../perf-render-debug.js';
+import { isConstrainedMobileRuntime } from '../native-platform.js';
 import { useState, useEffect, useLayoutEffect, useCallback, useRef, useMemo } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import { TerminalView } from './TerminalView.js';
@@ -607,7 +608,8 @@ export function SessionPane({
   if (chatVisible && hasChatTimeline) {
     hasOpenedChatRef.current = true;
   }
-  const keepChatResident = keepAlive && (hasOpenedChatRef.current || (prewarmMount && effectiveViewMode === 'chat')) && hasChatTimeline;
+  const allowPrewarmMount = prewarmMount && !isConstrainedMobileRuntime();
+  const keepChatResident = keepAlive && (hasOpenedChatRef.current || (allowPrewarmMount && effectiveViewMode === 'chat')) && hasChatTimeline;
   const shouldMountChat = chatVisible || keepChatResident;
   const shouldMountControls = isActive || keepChatResident;
   const isShellLike = session.agentType === 'shell' || session.agentType === 'script';

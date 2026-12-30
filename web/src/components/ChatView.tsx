@@ -149,7 +149,9 @@ import { parseQuickCollabInboundMessage } from '@shared/quick-collab-agents.js';
 import { CHAT_MESSAGE_ORIGINS, classifyUserMessageOrigin } from '@shared/chat-message-origin.js';
 import { CollabMessageCard } from './CollabMessageCard.js';
 import { QuickCollabInboundCard } from './QuickCollabInboundCard.js';
-import { formatChatDateTime, resolveI18nLocale } from '../util/chat-datetime.js';
+import { formatChatDateTime, formatChatMediumDateTime, formatChatMonthDayTime, resolveI18nLocale } from '../util/chat-datetime.js';
+import { ChatVisibilityContext, shouldRevalidateImagePathForText } from '../util/chat-visibility-context.js';
+import { isConstrainedMobileRuntime } from '../native-platform.js';
 import { renderedUserMessageExceedsLineLimit, useMessageLineFold } from '../util/message-fold.js';
 import { findTaggedAttachmentCloseParen } from '../tagged-attachment.js';
 import { extractQuoteSummaryLine, splitLeadingUserQuotes } from '../user-quoted-message.js';
@@ -614,7 +616,7 @@ function formatMemoryContextScore(score: number | undefined): string | null {
 
 function formatMemoryContextTimestamp(ts: number | undefined, locale?: string): string | null {
   if (typeof ts !== 'number' || !Number.isFinite(ts)) return null;
-  return new Date(ts).toLocaleString(locale, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  return formatChatMonthDayTime(ts, locale);
 }
 
 const PINNED_MEMORY_SUMMARY_PREVIEW_MAX = 240;
@@ -1387,6 +1389,39 @@ function sameViewItem(left: ViewItem, right: ViewItem): boolean {
     return a.every((value, index) => value === b[index]);
   });
 }
+const INCREMENTAL_VIEW_ITEM_CACHE_LIMIT = 4096;
+const INCREMENTAL_VIEW_ITEM_MOBILE_CACHE_LIMIT = 512;
+const HIDDEN_UNMEASURED_TAIL_WINDOW = 12;
+
+export function trimIncrementalViewItemCache(maxEntries: number): void {
+  const limit = Math.max(0, Math.floor(maxEntries));
+  while (incrementalViewItemCache.size > limit) {
+    const first = incrementalViewItemCache.keys().next().value;
+    if (first === undefined) break;
+    incrementalViewItemCache.delete(first);
+  }
+}
+
+export function __getIncrementalViewModelCacheSizeForTests(): number {
+  return incrementalViewItemCache.size;
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('imcodes:background-trim', () => {
+    if (isConstrainedMobileRuntime()) trimIncrementalViewItemCache(256);
+  });
+  window.addEventListener('imcodes:memory-warning', () => {
+    if (isConstrainedMobileRuntime()) trimIncrementalViewItemCache(0);
+  });
+}
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden' && isConstrainedMobileRuntime()) {
+      trimIncrementalViewItemCache(256);
+    }
+  });
+}
+
 function stabilizeViewItems(items: ViewItem[]): ViewItem[] {
   const next = items.map((item) => {
     const cached = incrementalViewItemCache.get(item.key);
@@ -1394,11 +1429,11 @@ function stabilizeViewItems(items: ViewItem[]): ViewItem[] {
     incrementalViewItemCache.set(item.key, item);
     return item;
   });
-  while (incrementalViewItemCache.size > 4096) {
-    const first = incrementalViewItemCache.keys().next().value;
-    if (first === undefined) break;
-    incrementalViewItemCache.delete(first);
-  }
+  trimIncrementalViewItemCache(
+    isConstrainedMobileRuntime()
+      ? INCREMENTAL_VIEW_ITEM_MOBILE_CACHE_LIMIT
+      : INCREMENTAL_VIEW_ITEM_CACHE_LIMIT,
+  );
   return next;
 }
 
@@ -3024,6 +3059,8 @@ interface VirtualizedViewItemsProps {
   contentRevision?: string;
   scrollRef: { current: HTMLDivElement | null };
   enabled: boolean;
+  /** False when the pane is hidden (e.g. keepAlive display:none); caps unmeasured render to a small tail window. */
+  visible?: boolean;
   /** A pinned/search target that must be mounted before its caller locates it. */
   revealKey?: string;
   /**
@@ -3087,7 +3124,7 @@ const VIRTUAL_ESTIMATE_MIN_SAMPLES = 6;
  * remains the owner of follow/anchor policy and therefore streaming and history
  * prepend semantics stay unchanged.
  */
-function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, revealKey, onMeasuredLayout, absorbTopShiftRef, onTopOffsetReconciled, resetKey, isFollowing, canPassivePin, onProgrammaticScroll, isTouchInteracting, isTouchMomentumActive, onTouchMomentumEnd, onResolveReaderAnchor, flushNegativeBiasRef, onRowsRendered, syncScrollPositionRef, onBeforeViewportAnchorCapture, isLocateSmoothActive, renderItem }: VirtualizedViewItemsProps) {
+function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, visible = true, revealKey, onMeasuredLayout, absorbTopShiftRef, onTopOffsetReconciled, resetKey, isFollowing, canPassivePin, onProgrammaticScroll, isTouchInteracting, isTouchMomentumActive, onTouchMomentumEnd, onResolveReaderAnchor, flushNegativeBiasRef, onRowsRendered, syncScrollPositionRef, onBeforeViewportAnchorCapture, isLocateSmoothActive, renderItem }: VirtualizedViewItemsProps) {
   const heightsRef = useRef(new Map<string, number>());
   const [layoutVersion, setLayoutVersion] = useState(0);
   const [scrollRenderVersion, setScrollRenderVersion] = useState(0);
@@ -4360,9 +4397,12 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
       pendingPrependBiasRef.current = false;
     }
     const shortTopStyle = topOffsetStyle(biasRef.current);
+    const fallbackItems = (viewportRef.current <= 0 && !visible && items.length > 24)
+      ? items.slice(-HIDDEN_UNMEASURED_TAIL_WINDOW)
+      : items;
     return <>
       <div key="__virtual_top_spacer" aria-hidden="true" data-virtual-spacer="true" ref={topSpacerElRef} style={{ height: `${shortTopStyle.height}px`, marginTop: `${shortTopStyle.marginTop}px`, flexShrink: 0 }} />
-      {items.map(renderIsolatedItem)}
+      {fallbackItems.map(renderIsolatedItem)}
     </>;
   }
   // Keep the arithmetic local and deterministic; no O(n) DOM work occurs.
@@ -5358,6 +5398,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   useEffect(() => {
     const cacheScope = imageCacheScope;
     const onForegroundResume = () => {
+      if (!visible) return;
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       const now = Date.now();
       if (now - lastResumeImageRevalidateAtRef.current < 1_500) return;
@@ -5384,7 +5425,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         window.removeEventListener('pageshow', onForegroundResume);
       }
     };
-  }, [handleImagePreview, imageCacheScope]);
+  }, [handleImagePreview, imageCacheScope, visible]);
 
   // Clean up only the departing scope's upload grace timers on scope switch or unmount,
   // never wiping timers freshly registered by child effects in the active scope.
@@ -5483,8 +5524,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       if (subscribedPaths.length > 0 && (isStreamingCompletion || ev.type === 'assistant.text' || ev.type === 'user.message')) {
         const text = typeof payload?.text === 'string' ? payload.text : '';
         for (const candidate of subscribedPaths) {
-          const base = candidate.split(/[/\\]/).pop() || candidate;
-          const matchesText = text.length > 0 && (text.includes(candidate) || (base.length >= 3 && text.includes(base)));
+          const matchesText = shouldRevalidateImagePathForText(candidate, text);
           const matchesAttachment = attachmentPaths.includes(candidate);
           if (!matchesText && !matchesAttachment) continue;
           if (ev.type === 'user.message') {
@@ -5579,10 +5619,12 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       priorPaths.add(candidate);
     }
 
-    for (const targetPath of toRevalidate) {
-      void handleImagePreview.revalidate?.(targetPath, { force: true });
+    if (visible) {
+      for (const targetPath of toRevalidate) {
+        void handleImagePreview.revalidate?.(targetPath, { force: true });
+      }
     }
-  }, [attachmentPreviewScope, events, handleImagePreview, imageCacheScope]);
+  }, [attachmentPreviewScope, events, handleImagePreview, imageCacheScope, visible]);
 
   const handleDownload = useCallback<ChatPathDownloadHandler>(async (path: string) => {
     if (!serverId || !ws) throw new Error(t('upload.daemon_offline'));
@@ -9397,6 +9439,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     onOpenManager: onOpenQuickCollabManager,
   }), [onOpenQuickCollabManager, resolvedExternalRelayOrigin, serverId, sessionId]);
   return (
+    <ChatVisibilityContext.Provider value={visible}>
     <ChatQuickCollabHostContext.Provider value={quickCollabHostContext}>
     <div class={`chat-view-wrap${hasRightPanel ? ' chat-split' : ''}`}>
       {(canShowAgentsControl || onForceSync || canShowFilePanel) && (
@@ -9887,6 +9930,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
             contentRevision={renderedRevision}
             scrollRef={scrollRef}
             enabled={!preview}
+            visible={visible}
             revealKey={virtualRevealKey}
             onMeasuredLayout={applyMeasuredLayoutScroll}
             absorbTopShiftRef={absorbTopShiftRef}
@@ -10490,6 +10534,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       )}
     </div>
     </ChatQuickCollabHostContext.Provider>
+    </ChatVisibilityContext.Provider>
   );
 }
 
@@ -11609,7 +11654,7 @@ function CronRunCard({ run, locale, ts }: { run: CronRunTimelineProjection; loca
   const detailsId = `cron-run-${run.scheduleId}-${run.executionId ?? 'dispatch'}`.replace(/[^a-zA-Z0-9_-]/gu, '-');
   const formatTime = (value: number | undefined) => value === undefined
     ? t('cron.run_card.not_available')
-    : new Intl.DateTimeFormat(locale, { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(value));
+    : formatChatMediumDateTime(value, locale);
   const completionLabel = run.completionPolicy === CRON_COMPLETION_POLICY.UNTIL_COMPLETE
     ? t('cron.completion_until_complete')
     : t('cron.completion_recurring');

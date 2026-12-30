@@ -16055,7 +16055,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     };
   }, [showEmbeddedPasteButton, showTerminalPasteButton]);
 
-  const pasteOverlayBaseBlocked = overlayOpen
+  const pasteOverlayBaseBlocked = keyboardActive === false
+    || overlayOpen
     || activePendingUploadChoice !== null
     || fileDragActive;
 
