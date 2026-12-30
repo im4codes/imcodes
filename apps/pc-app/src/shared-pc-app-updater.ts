@@ -12,6 +12,7 @@ import type {
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_SHARED_PC_APP_UPDATER_JSON_PATH = path.join(THIS_DIR, 'shared-pc-app-updater.json');
+export const DEFAULT_SHARED_PC_APP_UPDATER_CJS_PATH = path.join(THIS_DIR, 'shared-pc-app-updater.cjs');
 export const DEFAULT_SHARED_PC_APP_UPDATER_DTS_PATH = path.resolve(
   THIS_DIR,
   '..',
@@ -42,6 +43,7 @@ interface RawSharedPcAppUpdaterPayload {
 
 interface CompiledSharedPcAppUpdaterResult {
   values: SharedPcAppUpdaterValues;
+  cjsContent: string;
   dtsContent: string;
 }
 
@@ -137,6 +139,7 @@ function compileSharedPcAppUpdaterFromSharedTs(sharedSourcePath?: string): Compi
   });
   return {
     values: parseSharedPayload(bundled.loaded, sourcePath),
+    cjsContent: bundled.cjsContent,
     dtsContent: bundled.dtsContent!,
   };
 }
@@ -151,16 +154,20 @@ export function loadSharedPcAppUpdaterFromSharedTs(sharedSourcePath?: string): S
 
 export function writePcAppSharedUpdaterJson({
   outFile = path.resolve(THIS_DIR, '..', 'dist', 'src', 'shared-pc-app-updater.json'),
+  cjsOutFile = path.join(path.dirname(outFile), 'shared-pc-app-updater.cjs'),
   dtsOutFile = path.resolve(path.dirname(outFile), '..', 'shared-types', 'pc-app-updater.d.ts'),
   sharedSourcePath,
 }: {
   outFile?: string;
+  cjsOutFile?: string;
   dtsOutFile?: string;
   sharedSourcePath?: string;
 } = {}): SharedPcAppUpdaterValues {
-  const { values, dtsContent } = compileSharedPcAppUpdaterFromSharedTs(sharedSourcePath);
+  const { values, cjsContent, dtsContent } = compileSharedPcAppUpdaterFromSharedTs(sharedSourcePath);
   mkdirSync(path.dirname(outFile), { recursive: true });
   writeFileSync(outFile, `${JSON.stringify(values, null, 2)}\n`, 'utf8');
+  mkdirSync(path.dirname(cjsOutFile), { recursive: true });
+  writeFileSync(cjsOutFile, cjsContent, 'utf8');
   mkdirSync(path.dirname(dtsOutFile), { recursive: true });
   writeFileSync(dtsOutFile, dtsContent, 'utf8');
   return values;

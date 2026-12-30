@@ -44,17 +44,15 @@ interface CollectedModule {
   code: string;
 }
 
-const BUILTIN_MODULE_NAMES = new Set<string>(
-  builtinModules.flatMap((name) => (name.startsWith('node:') ? [name, name.slice(5)] : [name, `node:${name}`])),
-);
+const BUILTIN_MODULE_NAMES = new Set<string>(builtinModules);
 
 const compiledBundleCache = new Map<string, CacheEntry>();
 
 function isNodeBuiltinSpecifier(specifier: string): boolean {
-  if (typeof isBuiltin === 'function' && isBuiltin(specifier)) {
-    return true;
+  if (typeof isBuiltin === 'function') {
+    return isBuiltin(specifier);
   }
-  return specifier.startsWith('node:') || BUILTIN_MODULE_NAMES.has(specifier);
+  return BUILTIN_MODULE_NAMES.has(specifier);
 }
 
 function isRelativeSpecifier(specifier: string): boolean {
@@ -185,11 +183,19 @@ function resolveLocalModulePath(
   return null;
 }
 
-function buildStandaloneCjsBundle(entryVirtualId: string, modules: Map<string, CollectedModule>): string {
+function buildStandaloneCjsBundle(
+  entryVirtualId: string,
+  modules: Map<string, CollectedModule>,
+  hasRelativeEdge: boolean,
+): string {
   const sortedIds = [...modules.keys()].sort((a, b) => a.localeCompare(b));
-  if (sortedIds.length === 1 && sortedIds[0] === entryVirtualId) {
+  if (!hasRelativeEdge && sortedIds.length === 1 && sortedIds[0] === entryVirtualId) {
     const only = modules.get(entryVirtualId)!;
-    return only.isJson ? `module.exports = ${JSON.stringify(JSON.parse(only.code))};\n` : only.code;
+    if (only.isJson) {
+      const normalizedJson = JSON.stringify(JSON.parse(only.code));
+      return `module.exports = JSON.parse(${JSON.stringify(normalizedJson)});\n`;
+    }
+    return only.code;
   }
 
   const lines: string[] = [
@@ -205,7 +211,7 @@ function buildStandaloneCjsBundle(entryVirtualId: string, modules: Map<string, C
     if (mod.isJson) {
       const normalizedJson = JSON.stringify(JSON.parse(mod.code));
       lines.push(`__imcodesModules[${JSON.stringify(id)}] = function (module) {`);
-      lines.push(`  module.exports = ${normalizedJson};`);
+      lines.push(`  module.exports = JSON.parse(${JSON.stringify(normalizedJson)});`);
       lines.push('};');
     } else {
       lines.push(`__imcodesModules[${JSON.stringify(id)}] = function (module, exports, require, __filename, __dirname) {`);
@@ -365,6 +371,7 @@ export function compileSharedTsToStandaloneCjs<T = Record<string, unknown>>(
 
     const modules = new Map<string, CollectedModule>();
     const queue: string[] = [realEntryPath];
+    let hasRelativeEdge = false;
     while (queue.length > 0) {
       const currentAbsPath = queue.shift()!;
       const virtualId = toPosixVirtualId(realTempDir, currentAbsPath);
@@ -379,6 +386,7 @@ export function compileSharedTsToStandaloneCjs<T = Record<string, unknown>>(
       const specifiers = collectRequireSpecifiers(ts, currentAbsPath, code, absSourcePath);
       for (const specifier of specifiers) {
         if (isRelativeSpecifier(specifier)) {
+          hasRelativeEdge = true;
           const resolvedAbsPath = resolveLocalModulePath(realTempDir, currentAbsPath, specifier);
           if (!resolvedAbsPath) {
             throw new Error(
@@ -400,7 +408,7 @@ export function compileSharedTsToStandaloneCjs<T = Record<string, unknown>>(
       }
     }
 
-    const cjsContent = buildStandaloneCjsBundle(entryVirtualId, modules);
+    const cjsContent = buildStandaloneCjsBundle(entryVirtualId, modules, hasRelativeEdge);
     const dtsContent = emitDts ? readFileSync(compiledDts, 'utf8') : undefined;
     const loaded = loadIsolatedStandaloneCjs<T>(cjsContent, tempPrefix);
     const bundledModules = [...modules.keys()].sort((a, b) => a.localeCompare(b));

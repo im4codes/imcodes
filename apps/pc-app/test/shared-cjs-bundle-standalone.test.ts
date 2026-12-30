@@ -1,9 +1,10 @@
 import { execFileSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   extractCleanMessagePreviewText as sharedExtractCleanMessagePreviewText,
@@ -96,17 +97,21 @@ describe('shared-cjs-bundle standalone packaging', () => {
     const srcOut = path.join(buildOut, 'src');
     const cjsFiles = readdirSync(srcOut).filter((name) => name.startsWith('shared-') && name.endsWith('.cjs')).sort();
     expect(cjsFiles).toEqual([
+      'shared-api-key-bind.cjs',
       'shared-imcodes-version.cjs',
       'shared-local-automation.cjs',
       'shared-macos-daemon-launch.cjs',
+      'shared-pc-app-updater.cjs',
       'shared-pc-screen-capture.cjs',
       'shared-pc-voice-global.cjs',
     ]);
 
     const expectedExports: Record<string, string[]> = {
+      'shared-api-key-bind.cjs': ['API_KEY_SCOPE_BIND_ONLY', 'EPHEMERAL_BIND_TOKEN_ROUTE', 'USER_API_KEYS_ROUTE'],
       'shared-imcodes-version.cjs': ['parseImcodesVersion', 'compareImcodesVersions', 'isImcodesVersionOutdated'],
       'shared-local-automation.cjs': ['PC_APP_LOCAL_AUTOMATION_CHANNELS', 'createDefaultLocalAutomationConfig', 'createDefaultBluetoothConfig'],
       'shared-macos-daemon-launch.cjs': ['replacePlistProgramArguments', 'xmlEscapeText'],
+      'shared-pc-app-updater.cjs': ['PC_APP_AUTO_UPDATE_STATE', 'PC_APP_UPDATER_CHANNELS', 'PC_APP_INSTALLING_RENDER_DELAY_MS'],
       'shared-pc-screen-capture.cjs': ['PC_APP_SCREEN_CAPTURE_CHANNELS', 'createDefaultPcScreenCaptureConfig', 'validateLoopbackHttpUrl'],
       'shared-pc-voice-global.cjs': ['GLOBAL_VOICE_IPC_CHANNELS', 'normalizeGlobalVoiceEnginePreference', 'extractCleanMessagePreviewText'],
     };
@@ -118,49 +123,69 @@ describe('shared-cjs-bundle standalone packaging', () => {
       }
     }
 
-    // Verify all 7 shared/*.ts modules compile to isolated standalone CJS bundles cleanly.
-    const allSeven = [
-      { file: 'pc-voice-global.ts', emitDts: true, minModules: 3 },
-      { file: 'local-automation.ts', emitDts: true, minModules: 1 },
-      { file: 'pc-screen-capture.ts', emitDts: true, minModules: 1 },
-      { file: 'api-key-bind.ts', emitDts: false, minModules: 3 }, // api-key-bind -> installer-contract -> installer-endpoints.json
-      { file: 'pc-app-updater.ts', emitDts: true, minModules: 1 },
-      { file: 'imcodes-version.ts', emitDts: false, minModules: 1 },
-      { file: 'macos-daemon-launch.ts', emitDts: false, minModules: 1 },
-    ];
-    for (const entry of allSeven) {
-      const bundled = compileSharedTsToStandaloneCjs<Record<string, unknown>>({
-        sourcePath: path.join(SHARED_DIR, entry.file),
-        emitDts: entry.emitDts,
-      });
-      expect(bundled.bundledModules.length, entry.file).toBeGreaterThanOrEqual(entry.minModules);
-      const isoDir = makeTempDir('imcodes-all7-iso-');
-      const pkgPath = path.join(isoDir, 'package.json');
-      const cjsPath = path.join(isoDir, `${path.basename(entry.file, '.ts')}.cjs`);
-      writeFileSync(pkgPath, JSON.stringify({ type: 'commonjs' }), 'utf8');
-      writeFileSync(cjsPath, bundled.cjsContent, 'utf8');
-      const mod = createRequire(pkgPath)(`./${path.basename(cjsPath)}`) as Record<string, unknown>;
-      expect(Object.keys(mod).length, entry.file).toBeGreaterThan(0);
-    }
+    // Confirm multi-hop entries actually bundled their transitive local dependencies.
+    const voiceBundle = compileSharedTsToStandaloneCjs({
+      sourcePath: path.join(SHARED_DIR, 'pc-voice-global.ts'),
+      emitDts: true,
+    });
+    expect(voiceBundle.bundledModules).toEqual([
+      './external-mcp-hint.js',
+      './pc-voice-global.js',
+      './text-sanitize.js',
+    ]);
+    const bindBundle = compileSharedTsToStandaloneCjs({
+      sourcePath: path.join(SHARED_DIR, 'api-key-bind.ts'),
+    });
+    expect(bindBundle.bundledModules).toEqual([
+      './api-key-bind.js',
+      './installer-contract.js',
+      './installer-endpoints.json',
+    ]);
   }, 20_000);
 
-  it('loads built dist/src/shared-pc-voice-global.js in a packaged layout without shared/', () => {
-    const distSrc = path.join(PC_APP_DIR, 'dist', 'src');
-    if (!existsSync(path.join(distSrc, 'shared-pc-voice-global.js'))) {
-      throw new Error('Expected apps/pc-app/dist/src/shared-pc-voice-global.js to be built first');
-    }
+  it('loads compiled shared-pc-voice-global.js in a fresh isolated packaged layout without shared/ or pre-existing dist/', () => {
     const asarSim = makeTempDir('imcodes-asar-sim-');
     const simSrc = path.join(asarSim, 'dist', 'src');
+    const simTypes = path.join(asarSim, 'dist', 'shared-types');
     mkdirSync(simSrc, { recursive: true });
+    mkdirSync(simTypes, { recursive: true });
     writeFileSync(path.join(asarSim, 'package.json'), JSON.stringify({ type: 'module' }), 'utf8');
-    for (const name of [
-      'shared-pc-voice-global.js',
-      'shared-pc-voice-global.json',
-      'shared-pc-voice-global.cjs',
-      'shared-cjs-bundle.js',
-    ]) {
-      cpSync(path.join(distSrc, name), path.join(simSrc, name));
+
+    // Emit fresh JSON/CJS/d.ts artifacts directly into the temp packaged layout.
+    writePcAppSharedGlobalVoiceJson({
+      outFile: path.join(simSrc, 'shared-pc-voice-global.json'),
+      cjsOutFile: path.join(simSrc, 'shared-pc-voice-global.cjs'),
+      dtsOutFile: path.join(simTypes, 'pc-voice-global.d.ts'),
+    });
+
+    // Compile the wrapper and helper fresh using apps/pc-app/tsconfig.json options.
+    const tsconfigPath = path.join(PC_APP_DIR, 'tsconfig.json');
+    const rawConfig = ts.readConfigFile(tsconfigPath, ts.sys.readFile);
+    if (rawConfig.error) {
+      throw new Error(ts.flattenDiagnosticMessageText(rawConfig.error.messageText, '\n'));
     }
+    const parsedConfig = ts.parseJsonConfigFileContent(
+      {
+        ...rawConfig.config,
+        compilerOptions: {
+          ...rawConfig.config.compilerOptions,
+          outDir: path.join(asarSim, 'dist'),
+          rootDir: PC_APP_DIR,
+        },
+        include: [],
+        files: [
+          path.join(PC_APP_DIR, 'src', 'shared-cjs-bundle.ts'),
+          path.join(PC_APP_DIR, 'src', 'shared-pc-voice-global.ts'),
+        ],
+      },
+      ts.sys,
+      PC_APP_DIR,
+    );
+    const program = ts.createProgram(parsedConfig.fileNames, parsedConfig.options);
+    const emitResult = program.emit();
+    expect(emitResult.emitSkipped).toBe(false);
+    expect(existsSync(path.join(simSrc, 'shared-pc-voice-global.js'))).toBe(true);
+    expect(existsSync(path.join(simSrc, 'shared-cjs-bundle.js'))).toBe(true);
 
     const out = execFileSync(
       process.execPath,
@@ -172,9 +197,50 @@ describe('shared-cjs-bundle standalone packaging', () => {
       ],
       { cwd: asarSim, encoding: 'utf8' },
     );
-    const parsed = JSON.parse(out.trim()) as { keys: number; pref: string };
+    const parsed = JSON.parse(out.trim()) as { keys: number; pref: unknown };
     expect(parsed.keys).toBe(Object.keys(SHARED_GLOBAL_VOICE_IPC_CHANNELS).length);
     expect(parsed.pref).toEqual(sharedNormalizeGlobalVoiceEnginePreference('local'));
+  }, 20_000);
+
+  it('handles self-referencing single module and preserves own __proto__ keys in JSON modules', () => {
+    const fixtureDir = makeTempDir('imcodes-cjs-edge-');
+
+    // Counterexample 1: single entry importing its own export via relative require.
+    const selfEntry = path.join(fixtureDir, 'self-entry.ts');
+    writeFileSync(
+      selfEntry,
+      `export function value(): string { return 'cycle-ok'; }
+       export function readSelf(): string {
+         // eslint-disable-next-line @typescript-eslint/no-require-imports
+         const self = require('./self-entry.js') as { value: () => string };
+         return self.value();
+       }\n`,
+      'utf8',
+    );
+    const selfBundle = compileSharedTsToStandaloneCjs<{ readSelf: () => string }>({
+      sourcePath: selfEntry,
+    });
+    expect(selfBundle.bundledModules).toEqual(['./self-entry.js']);
+    expect(selfBundle.loaded.readSelf()).toBe('cycle-ok');
+
+    // Counterexample 2: valid JSON containing own "__proto__" key.
+    const protoJsonPath = path.join(fixtureDir, 'proto.json');
+    const protoRaw = '{"__proto__":{"own":true},"ok":1}';
+    writeFileSync(protoJsonPath, protoRaw, 'utf8');
+    const nativeParsed = createRequire(import.meta.url)(protoJsonPath) as Record<string, unknown>;
+    const jsonEntry = path.join(fixtureDir, 'json-entry.ts');
+    writeFileSync(
+      jsonEntry,
+      `import data from './proto.json';
+       export const protoData = data;\n`,
+      'utf8',
+    );
+    const jsonBundle = compileSharedTsToStandaloneCjs<{ protoData: Record<string, unknown> }>({
+      sourcePath: jsonEntry,
+    });
+    expect(Object.hasOwn(jsonBundle.loaded.protoData, '__proto__')).toBe(true);
+    expect(JSON.stringify(jsonBundle.loaded.protoData)).toBe(JSON.stringify(nativeParsed));
+    expect(Object.getPrototypeOf(jsonBundle.loaded.protoData)).toBe(Object.prototype);
   });
 
   it('handles nested/parent relative paths, circular imports, JSON, Node builtins, and ignores require() in strings/comments', () => {
@@ -306,6 +372,32 @@ describe('shared-cjs-bundle standalone packaging', () => {
     );
     expect(() => compileSharedTsToStandaloneCjs({ sourcePath: dynamicReq })).toThrow(
       /Unsupported dynamic require/,
+    );
+
+    const fakeNodeBuiltin = path.join(fixtureDir, 'fake-node-builtin.ts');
+    writeFileSync(
+      fakeNodeBuiltin,
+      `export function lazyLoad() {
+         // @ts-ignore
+         return require('node:imcodes-nonexistent-builtin');
+       }\n`,
+      'utf8',
+    );
+    expect(() => compileSharedTsToStandaloneCjs({ sourcePath: fakeNodeBuiltin })).toThrow(
+      /Unsupported external non-builtin require\("node:imcodes-nonexistent-builtin"\)/,
+    );
+
+    const barePrefixedOnly = path.join(fixtureDir, 'bare-node-only.ts');
+    writeFileSync(
+      barePrefixedOnly,
+      `export function lazyLoad() {
+         // @ts-ignore
+         return require('test');
+       }\n`,
+      'utf8',
+    );
+    expect(() => compileSharedTsToStandaloneCjs({ sourcePath: barePrefixedOnly })).toThrow(
+      /Unsupported external non-builtin require\("test"\)/,
     );
   });
 });

@@ -458,18 +458,23 @@ export function writePcAppBuildConfig({
   writeFileSync(outFile, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
   writePcAppSharedApiKeyBindJson({
     outFile: join(dirname(outFile), 'src', 'shared-api-key-bind.json'),
+    cjsOutFile: join(dirname(outFile), 'src', 'shared-api-key-bind.cjs'),
   });
   writePcAppSharedUpdaterJson({
     outFile: join(dirname(outFile), 'src', 'shared-pc-app-updater.json'),
+    cjsOutFile: join(dirname(outFile), 'src', 'shared-pc-app-updater.cjs'),
   });
   writePcAppSharedGlobalVoiceJson({
     outFile: join(dirname(outFile), 'src', 'shared-pc-voice-global.json'),
+    cjsOutFile: join(dirname(outFile), 'src', 'shared-pc-voice-global.cjs'),
   });
   writePcAppSharedLocalAutomationJson({
     outFile: join(dirname(outFile), 'src', 'shared-local-automation.json'),
+    cjsOutFile: join(dirname(outFile), 'src', 'shared-local-automation.cjs'),
   });
   writePcAppSharedScreenCaptureJson({
     outFile: join(dirname(outFile), 'src', 'shared-pc-screen-capture.json'),
+    cjsOutFile: join(dirname(outFile), 'src', 'shared-pc-screen-capture.cjs'),
   });
   writePcAppSharedImcodesVersionCjs({
     outFile: join(dirname(outFile), 'src', 'shared-imcodes-version.cjs'),

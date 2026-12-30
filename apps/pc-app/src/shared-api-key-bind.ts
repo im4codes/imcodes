@@ -5,6 +5,7 @@ import { compileSharedTsToStandaloneCjs } from './shared-cjs-bundle.ts';
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_SHARED_API_KEY_BIND_JSON_PATH = path.join(THIS_DIR, 'shared-api-key-bind.json');
+export const DEFAULT_SHARED_API_KEY_BIND_CJS_PATH = path.join(THIS_DIR, 'shared-api-key-bind.cjs');
 
 export interface SharedApiKeyBindValues {
   API_KEY_SCOPE_BIND_ONLY: string;
@@ -27,6 +28,7 @@ export interface ResolveSharedApiKeyBindOptions {
 
 export interface WriteSharedApiKeyBindOptions {
   outFile?: string;
+  cjsOutFile?: string;
   sharedSourcePath?: string;
 }
 
@@ -71,11 +73,10 @@ function parseSharedApiKeyBindPayload(
   };
 }
 
-/**
- * Compile and load shared API key & bind constants directly from `shared/api-key-bind.ts`
- * so `apps/pc-app` keeps `shared/api-key-bind.ts` as the single source of truth.
- */
-export function loadSharedApiKeyBindFromSharedTs(sharedSourcePath?: string): SharedApiKeyBindValues {
+function compileSharedApiKeyBindFromSharedTs(sharedSourcePath?: string): {
+  values: SharedApiKeyBindValues;
+  cjsContent: string;
+} {
   const sourcePath = resolveSharedApiKeyBindSourcePath(sharedSourcePath);
   if (!sourcePath) {
     throw new Error('Unable to locate shared/api-key-bind.ts');
@@ -84,7 +85,18 @@ export function loadSharedApiKeyBindFromSharedTs(sharedSourcePath?: string): Sha
     sourcePath,
     tempPrefix: 'imcodes-pc-app-shared-',
   });
-  return parseSharedApiKeyBindPayload(bundled.loaded, sourcePath);
+  return {
+    values: parseSharedApiKeyBindPayload(bundled.loaded, sourcePath),
+    cjsContent: bundled.cjsContent,
+  };
+}
+
+/**
+ * Compile and load shared API key & bind constants directly from `shared/api-key-bind.ts`
+ * so `apps/pc-app` keeps `shared/api-key-bind.ts` as the single source of truth.
+ */
+export function loadSharedApiKeyBindFromSharedTs(sharedSourcePath?: string): SharedApiKeyBindValues {
+  return compileSharedApiKeyBindFromSharedTs(sharedSourcePath).values;
 }
 
 export function loadApiKeyScopeBindOnlyFromSharedTs(sharedSourcePath?: string): string {
@@ -92,17 +104,20 @@ export function loadApiKeyScopeBindOnlyFromSharedTs(sharedSourcePath?: string): 
 }
 
 /**
- * Emit `shared-api-key-bind.json` into `dist/src/` during PC App build so packaged
- * Electron bundles resolve the shared constants without `shared/` or `typescript`.
+ * Emit `shared-api-key-bind.json` and standalone `shared-api-key-bind.cjs` into `dist/src/`
+ * during PC App build so packaged Electron bundles resolve the shared constants without `shared/` or `typescript`.
  */
 export function writePcAppSharedApiKeyBindJson({
   outFile = path.resolve(THIS_DIR, '..', 'dist', 'src', 'shared-api-key-bind.json'),
+  cjsOutFile = path.join(path.dirname(outFile), 'shared-api-key-bind.cjs'),
   sharedSourcePath,
 }: WriteSharedApiKeyBindOptions = {}): SharedApiKeyBindValues {
-  const payload = loadSharedApiKeyBindFromSharedTs(sharedSourcePath);
+  const { values, cjsContent } = compileSharedApiKeyBindFromSharedTs(sharedSourcePath);
   mkdirSync(path.dirname(outFile), { recursive: true });
-  writeFileSync(outFile, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
-  return payload;
+  writeFileSync(outFile, `${JSON.stringify(values, null, 2)}\n`, 'utf8');
+  mkdirSync(path.dirname(cjsOutFile), { recursive: true });
+  writeFileSync(cjsOutFile, cjsContent, 'utf8');
+  return values;
 }
 
 /**
