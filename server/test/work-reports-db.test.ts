@@ -886,6 +886,48 @@ describe('work_reports DB & migration 167 on real PostgreSQL', () => {
           expect(unboundServer.report.serverName).toBeNull();
           expect(unboundServer.report.sessionLabel).toBeNull();
         }
+
+        // Concurrent first-time unkeyed and volatile-keyed submissions must serialize via
+        // pg_advisory_xact_lock, creating exactly 1 row with the same ID.
+        const [raceUnkeyed, raceVolatile] = await Promise.all([
+          createOrUpsertWorkReport(db, {
+            userId: 'user-a',
+            input: {
+              serverId: 'srv-1',
+              sessionName: 'deck_race_brain',
+              sourceKind: 'cron_job',
+              category: 'incident_alert',
+              outcome: 'blocked',
+              title: '并发首报带宽跌落',
+              summary: 'unkeyed first report',
+              reportedAt: now,
+            },
+          }),
+          createOrUpsertWorkReport(db, {
+            userId: 'user-a',
+            input: {
+              serverId: 'srv-1',
+              sessionName: 'deck_race_brain',
+              sourceKind: 'cron_job',
+              category: 'incident_alert',
+              outcome: 'blocked',
+              title: '并发首报带宽跌落',
+              summary: 'volatile first report',
+              dedupKey: 'gz-bw-execution-aaa111111111',
+              reportedAt: now + 1,
+            },
+          }),
+        ]);
+        expect(raceUnkeyed.status).toBe('ok');
+        expect(raceVolatile.status).toBe('ok');
+        if (raceUnkeyed.status === 'ok' && raceVolatile.status === 'ok') {
+          expect(raceUnkeyed.report.id).toBe(raceVolatile.report.id);
+          expect(Number(raceUnkeyed.created) + Number(raceVolatile.created)).toBe(1);
+        }
+        const raceRows = await db.query<{ id: string }>(
+          `SELECT id FROM work_reports WHERE user_id = 'user-a' AND server_id = 'srv-1' AND session_name = 'deck_race_brain'`,
+        );
+        expect(raceRows).toHaveLength(1);
       } finally {
         await db?.close().catch(() => {});
         try {

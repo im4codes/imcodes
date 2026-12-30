@@ -15,6 +15,7 @@ import {
   WORK_REPORT_COALESCE_WINDOW_MS,
   classifyInternalSupervisionReportNoise,
   extractDedupKeyStem,
+  findCoalesceCandidate,
   hasVolatileDedupKeySuffix,
   normalizeWorkReportTitleForCoalesce,
   shouldAttemptWorkReportCoalesce,
@@ -94,15 +95,20 @@ function makeInMemoryWorkReportsDb() {
   const filterCandidates = (sql: string, params: unknown[]) => {
     const userId = params[0] as string;
     const windowStart = Number(params[1]);
-    const serverId = (params[2] as string | null) ?? null;
+    const windowEnd = Number(params[2]);
+    const serverId = (params[3] as string | null) ?? null;
     let out = rows.filter(
-      (r) => r.user_id === userId && r.reported_at >= windowStart && r.server_id === serverId,
+      (r) =>
+        r.user_id === userId
+        && r.reported_at >= windowStart
+        && r.reported_at <= windowEnd
+        && r.server_id === serverId,
     );
-    if (sql.includes('session_name = $4')) {
-      const sessionName = params[3] as string;
+    if (sql.includes('session_name = $5')) {
+      const sessionName = params[4] as string;
       out = out.filter((r) => r.session_name === sessionName);
-    } else if (sql.includes('session_name IS NULL AND project_name = $4')) {
-      const projectName = params[3] as string;
+    } else if (sql.includes('session_name IS NULL AND project_name = $5')) {
+      const projectName = params[4] as string;
       out = out.filter((r) => r.session_name === null && r.project_name === projectName);
     } else if (sql.includes('session_name IS NULL AND project_name IS NULL')) {
       out = out.filter((r) => r.session_name === null && r.project_name === null);
@@ -282,6 +288,13 @@ describe('work-reports submission guard', () => {
         title: '执行池巡检',
         summary: 'execution_pool 排队等待空闲会话',
       },
+      {
+        sourceKind: WORK_REPORT_SOURCE_KINDS.CRON_JOB,
+        category: WORK_REPORT_CATEGORIES.CRON_REPORT,
+        outcome: WORK_REPORT_OUTCOMES.BLOCKED,
+        title: '监督心跳巡检',
+        summary: '运行中 0，排队 41',
+      },
     ];
 
     for (const sample of noiseSamples) {
@@ -299,6 +312,21 @@ describe('work-reports submission guard', () => {
         title: '广州节点带宽跌落',
         summary: '出口带宽低于阈值，影响实时流量，等待线路商恢复',
         dedupKey: 'gz-bandwidth-drop',
+      },
+      {
+        sourceKind: WORK_REPORT_SOURCE_KINDS.CRON_JOB,
+        category: WORK_REPORT_CATEGORIES.INCIDENT_ALERT,
+        outcome: WORK_REPORT_OUTCOMES.FAILED,
+        title: '生产监控服务不可用',
+        summary: 'Prometheus 采集链路中断',
+        dedupKey: 'supervision-service-outage',
+      },
+      {
+        sourceKind: WORK_REPORT_SOURCE_KINDS.CRON_JOB,
+        category: WORK_REPORT_CATEGORIES.DIGEST,
+        outcome: WORK_REPORT_OUTCOMES.SUCCESS,
+        title: '广州出口扩容阶段推进实况',
+        summary: '二期设备已上架，等待割接窗口',
       },
       {
         sourceKind: WORK_REPORT_SOURCE_KINDS.MCP,
@@ -360,6 +388,30 @@ describe('work-reports submission guard', () => {
     }
 
     expect(normalizeWorkReportTitleForCoalesce('  广州节点带宽跌落！  ')).toBe('广州节点带宽跌落');
+
+    // Conflicting explicit stable stems must NOT match via title fallback.
+    expect(findCoalesceCandidate(
+      [{ dedup_key: 'daily-2026-12-29', title: '每日营收简报', category: 'digest', outcome: 'success' }],
+      {
+        sourceKind: WORK_REPORT_SOURCE_KINDS.CRON_JOB,
+        category: WORK_REPORT_CATEGORIES.DIGEST,
+        outcome: WORK_REPORT_OUTCOMES.SUCCESS,
+        title: '每日营收简报',
+        dedupKey: 'daily-2026-12-30',
+      },
+    )).toBeNull();
+
+    // Non-alert success milestones sharing a volatile-stripped stem must NOT overwrite different titles.
+    expect(findCoalesceCandidate(
+      [{ dedup_key: 'delivery-execution-aaa111111111', title: '广州上线完成', category: 'task_result', outcome: 'success' }],
+      {
+        sourceKind: WORK_REPORT_SOURCE_KINDS.CRON_JOB,
+        category: WORK_REPORT_CATEGORIES.TASK_RESULT,
+        outcome: WORK_REPORT_OUTCOMES.SUCCESS,
+        title: '上海上线完成',
+        dedupKey: 'delivery-execution-bbb222222222',
+      },
+    )).toBeNull();
   });
 
   it('rejects internal supervision noise with HTTP 400 on POST /api/work-reports', async () => {
@@ -391,7 +443,7 @@ describe('work-reports submission guard', () => {
   it('coalesces repeated 24h alerts with missing or volatile dedupKeys in place without resetting read or re-notifying', async () => {
     const { db, rows } = makeInMemoryWorkReportsDb();
     const app = makeApp(db);
-    const baseTs = Date.now() - 10_000;
+    const baseTs = Date.now() - 1_200_000;
 
     // 1) Initial legitimate incident creates 1 card and notifies channels once.
     const r1 = await app.request(WORK_REPORTS_API_PATH, {
@@ -587,5 +639,120 @@ describe('work-reports submission guard', () => {
     });
 
     expect(rows).toHaveLength(7);
+  });
+
+  it('anchors 24h window to server now, ignores historical backfill and out-of-order older payloads, and advances reported_at on identical-content repeats', async () => {
+    vi.useFakeTimers();
+    try {
+      const t0 = 1_750_000_000_000;
+      vi.setSystemTime(t0);
+      const { db, rows } = makeInMemoryWorkReportsDb();
+      const app = makeApp(db);
+
+      // 1) Initial alert at t0.
+      const r1 = await app.request(WORK_REPORTS_API_PATH, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          serverId: 'srv-gz',
+          sessionName: 'deck_ops_brain',
+          sourceKind: 'cron_job',
+          category: 'incident_alert',
+          outcome: 'blocked',
+          title: '广州节点带宽跌落',
+          summary: '恒定内容',
+          reportedAt: t0,
+        }),
+      });
+      expect(r1.status).toBe(201);
+      expect(dispatchMock).toHaveBeenCalledTimes(1);
+      rows[0]!.review_status = 'read';
+
+      // 2) Delayed out-of-order older payload (t0 - 10m) must NOT overwrite or regress card.
+      vi.setSystemTime(t0 + 60_000);
+      const rOlder = await app.request(WORK_REPORTS_API_PATH, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          serverId: 'srv-gz',
+          sessionName: 'deck_ops_brain',
+          sourceKind: 'cron_job',
+          category: 'incident_alert',
+          outcome: 'blocked',
+          title: '广州节点带宽跌落',
+          summary: '迟到旧数据',
+          reportedAt: t0 - 600_000,
+        }),
+      });
+      expect(rOlder.status).toBe(200);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.summary).toBe('恒定内容');
+      expect(rows[0]!.reported_at).toBe(t0);
+
+      // 3) Historical backfill 3 days ago must NOT coalesce into today's card.
+      const rBackfill = await app.request(WORK_REPORTS_API_PATH, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          serverId: 'srv-gz',
+          sessionName: 'deck_ops_brain',
+          sourceKind: 'cron_job',
+          category: 'incident_alert',
+          outcome: 'blocked',
+          title: '广州节点带宽跌落',
+          summary: '三天前历史补报',
+          reportedAt: t0 - 3 * WORK_REPORT_COALESCE_WINDOW_MS,
+        }),
+      });
+      expect(rBackfill.status).toBe(201);
+      expect(rows).toHaveLength(2);
+
+      // 4) Identical-content repeat at t0 + 12h advances reported_at while keeping 'read' and created=false.
+      const t12 = t0 + 12 * 3600_000;
+      vi.setSystemTime(t12);
+      const r12 = await app.request(WORK_REPORTS_API_PATH, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          serverId: 'srv-gz',
+          sessionName: 'deck_ops_brain',
+          sourceKind: 'cron_job',
+          category: 'incident_alert',
+          outcome: 'blocked',
+          title: '广州节点带宽跌落',
+          summary: '恒定内容',
+          reportedAt: t12,
+        }),
+      });
+      expect(r12.status).toBe(200);
+      expect(rows).toHaveLength(2);
+      const currentCard = rows.find((r) => r.summary === '恒定内容')!;
+      expect(currentCard.reported_at).toBe(t12);
+      expect(currentCard.review_status).toBe('read');
+
+      // 5) Identical-content repeat at t0 + 30h (18h after t12, >24h after t0) MUST still coalesce!
+      const t30 = t0 + 30 * 3600_000;
+      vi.setSystemTime(t30);
+      const r30 = await app.request(WORK_REPORTS_API_PATH, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          serverId: 'srv-gz',
+          sessionName: 'deck_ops_brain',
+          sourceKind: 'cron_job',
+          category: 'incident_alert',
+          outcome: 'blocked',
+          title: '广州节点带宽跌落',
+          summary: '恒定内容',
+          reportedAt: t30,
+        }),
+      });
+      expect(r30.status).toBe(200);
+      expect(rows).toHaveLength(2);
+      expect(currentCard.reported_at).toBe(t30);
+      expect(currentCard.review_status).toBe('read');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

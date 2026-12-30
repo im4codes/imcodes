@@ -49,6 +49,7 @@ import {
   type ResolvedSessionOrigin,
 } from '../work-reports/session-origin.js';
 import {
+  acquireWorkReportCoalesceLock,
   findCoalesceWorkReportCandidate,
   normalizeWorkReportTitleForCoalesce,
 } from '../work-reports/submission-guard.js';
@@ -893,6 +894,7 @@ export async function createOrUpsertWorkReport(
       let existing: WorkReportRow | null = null;
       let coalesced = false;
       const now = Date.now();
+      await acquireWorkReportCoalesceLock(tx, { userId, input });
       if (input.reportId) {
         existing = await tx.queryOne<WorkReportRow>(
           `SELECT ${WORK_REPORT_COLUMNS}
@@ -1136,21 +1138,26 @@ export async function createOrUpsertWorkReport(
       }
       const reviewChanged = nextReviewStatus !== existing.review_status;
 
-      if (!contentChanged && !metaChanged && !reviewChanged) {
+      const incomingReportedAt = typeof input.reportedAt === 'number' && Number.isFinite(input.reportedAt)
+        ? Math.trunc(input.reportedAt)
+        : now;
+      // Ignore delayed out-of-order reports inside the 24h window so older payloads never overwrite newer cards.
+      if (coalesced && incomingReportedAt < toNumber(existing.reported_at)) {
         const [hydrated] = await hydrateRows(tx, userId, [existing], emptyExtra);
         return { status: 'ok', report: hydrated!, created: false, updated: false };
       }
 
       const nextReportedAt = coalesced
-        ? Math.max(
-            toNumber(existing.reported_at),
-            typeof input.reportedAt === 'number' && Number.isFinite(input.reportedAt)
-              ? Math.trunc(input.reportedAt)
-              : now,
-          )
+        ? Math.max(toNumber(existing.reported_at), incomingReportedAt)
         : (contentChanged && typeof input.reportedAt === 'number' && Number.isFinite(input.reportedAt)
-            ? Math.trunc(input.reportedAt)
+            ? incomingReportedAt
             : toNumber(existing.reported_at));
+      const reportedAtChanged = nextReportedAt !== toNumber(existing.reported_at);
+
+      if (!contentChanged && !metaChanged && !reviewChanged && !reportedAtChanged) {
+        const [hydrated] = await hydrateRows(tx, userId, [existing], emptyExtra);
+        return { status: 'ok', report: hydrated!, created: false, updated: false };
+      }
 
       const updated = await tx.queryOne<WorkReportRow>(
         `UPDATE work_reports

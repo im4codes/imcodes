@@ -13,16 +13,34 @@ export const WORK_REPORT_COALESCE_CANDIDATE_LIMIT = 30;
 export const INTERNAL_WORK_REPORT_NOISE_REASON =
   'Internal task-pair queue census, supervision heartbeat, and orchestration polling reports belong in Global Task Mode and must not be submitted to work reports.';
 
-const INTERNAL_DEDUP_KEY_PREFIXES: readonly string[] = [
+const UNCONDITIONAL_INTERNAL_DEDUP_KEY_PREFIXES: readonly string[] = [
   'task_pair:',
   'cron_exec:',
-  'supervision:',
-  'supervision-',
   'pair-census',
   'pair_census',
   'pair-queue',
   'pair_queue',
+  'supervision_cron',
+  'supervision-cron',
+  'supervision_heartbeat',
+  'supervision-heartbeat',
+  'supervision_keepalive',
+  'supervision-keepalive',
 ];
+
+const AMBIGUOUS_SUPERVISION_PREFIXES: readonly string[] = [
+  'supervision:',
+  'supervision-',
+];
+
+const AMBIGUOUS_SUPERVISION_CUE_RE =
+  /phase|census|heartbeat|keepalive|(?:^|[:\-_])hb(?:$|[:\-_])|queue|普查|巡检|心跳|并发|排队|阶段推进|任务监督|配对|pair_list|awaiting_brain_decision|execution_pool/i;
+
+const PROTECTED_BUSINESS_CATEGORIES: ReadonlySet<string> = new Set([
+  WORK_REPORT_CATEGORIES.INCIDENT_ALERT,
+  WORK_REPORT_CATEGORIES.PUBLISH_REPORT,
+  WORK_REPORT_CATEGORIES.DECISION_REQUEST,
+]);
 
 const INTERNAL_CHECK_CATEGORIES: ReadonlySet<string> = new Set([
   WORK_REPORT_CATEGORIES.CRON_REPORT,
@@ -31,10 +49,10 @@ const INTERNAL_CHECK_CATEGORIES: ReadonlySet<string> = new Set([
 ]);
 
 const INTERNAL_ORCHESTRATION_SUBJECT_RE =
-  /配对队列|配对运行普查|配对普查|任务对队列|任务对普查|任务监督|运行任务监督|阶段推进实况|pair[\s_-]*(?:census|queue)|pair_list|awaiting_brain_decision|workspace\s+preparation\s+failed|execution_pool|supervision[\s_-]*(?:cron|heartbeat|keepalive|census)/i;
+  /配对队列|配对运行普查|配对普查|任务对队列|任务对普查|任务监督|运行任务监督|监督心跳|监督巡检|pair[\s_-]*(?:census|queue)|pair_list|awaiting_brain_decision|workspace\s+preparation\s+failed|execution_pool|supervision[\s_-]*(?:cron|heartbeat|keepalive|census)/i;
 
 const INTERNAL_ORCHESTRATION_STATE_RE =
-  /\bqueued\b|排队|并发上限|普查|巡检|实况|受阻|阻塞|运行中\s*0|\bheartbeat\b|\bkeepalive\b|心跳|workspace\s+preparation\s+failed|\bpair_list\b|\bawaiting_brain_decision\b/i;
+  /\bqueued\b|排队|并发上限|普查|巡检|受阻|阻塞|运行中\s*0|\bheartbeat\b|\bkeepalive\b|心跳|workspace\s+preparation\s+failed|\bpair_list\b|\bawaiting_brain_decision\b/i;
 
 const ALERT_OUTCOMES: ReadonlySet<string> = new Set([
   WORK_REPORT_OUTCOMES.BLOCKED,
@@ -89,29 +107,36 @@ export function classifyInternalSupervisionReportNoise(
   input: WorkReportNoiseInput,
 ): WorkReportNoiseClassification {
   const rawDedup = input.dedupKey?.trim().toLowerCase() ?? '';
-  if (rawDedup && INTERNAL_DEDUP_KEY_PREFIXES.some((prefix) => rawDedup.startsWith(prefix))) {
+  if (rawDedup && UNCONDITIONAL_INTERNAL_DEDUP_KEY_PREFIXES.some((prefix) => rawDedup.startsWith(prefix))) {
     return { blocked: true, reason: INTERNAL_WORK_REPORT_NOISE_REASON };
   }
 
   const category = input.category ?? WORK_REPORT_CATEGORIES.TASK_RESULT;
-  const isCheckableSourceOrCategory =
-    input.sourceKind === WORK_REPORT_SOURCE_KINDS.CRON_JOB
-    || INTERNAL_CHECK_CATEGORIES.has(category);
-  if (!isCheckableSourceOrCategory) {
-    return { blocked: false };
-  }
-  // Never misclassify explicit production incidents, releases, or owner decisions even when
-  // emitted from a cron job unless they matched an explicit internal dedupKey prefix above.
-  if (
-    category === WORK_REPORT_CATEGORIES.INCIDENT_ALERT
-    || category === WORK_REPORT_CATEGORIES.PUBLISH_REPORT
-    || category === WORK_REPORT_CATEGORIES.DECISION_REQUEST
-  ) {
+  // Never misclassify explicit production incidents, releases, or owner decisions
+  // unless they matched an unconditional internal orchestration dedupKey prefix above.
+  if (PROTECTED_BUSINESS_CATEGORIES.has(category)) {
     return { blocked: false };
   }
 
   const text = collectSearchableText(input);
-  if (!text) return { blocked: false };
+  if (rawDedup && AMBIGUOUS_SUPERVISION_PREFIXES.some((prefix) => rawDedup.startsWith(prefix))) {
+    const cueText = `${rawDedup}\n${text}`;
+    if (
+      AMBIGUOUS_SUPERVISION_CUE_RE.test(cueText)
+      || INTERNAL_ORCHESTRATION_SUBJECT_RE.test(text)
+      || INTERNAL_ORCHESTRATION_STATE_RE.test(text)
+    ) {
+      return { blocked: true, reason: INTERNAL_WORK_REPORT_NOISE_REASON };
+    }
+    return { blocked: false };
+  }
+
+  const isCheckableSourceOrCategory =
+    input.sourceKind === WORK_REPORT_SOURCE_KINDS.CRON_JOB
+    || INTERNAL_CHECK_CATEGORIES.has(category);
+  if (!isCheckableSourceOrCategory || !text) {
+    return { blocked: false };
+  }
 
   if (INTERNAL_ORCHESTRATION_SUBJECT_RE.test(text) && INTERNAL_ORCHESTRATION_STATE_RE.test(text)) {
     return { blocked: true, reason: INTERNAL_WORK_REPORT_NOISE_REASON };
@@ -184,26 +209,43 @@ export function findCoalesceCandidate<T extends CoalesceCandidateRow>(
   input: SubmitWorkReportInput,
 ): T | null {
   if (candidates.length === 0) return null;
-  const incomingDedup = input.dedupKey?.trim();
-  const incomingHasVolatile = hasVolatileDedupKeySuffix(incomingDedup);
-  const incomingStem = incomingHasVolatile ? extractDedupKeyStem(incomingDedup) : null;
+  const incomingRawDedup = input.dedupKey?.trim();
+  const incomingRawStem = extractDedupKeyStem(incomingRawDedup);
+  const incomingHasVolatile = hasVolatileDedupKeySuffix(incomingRawDedup);
+  const incomingVolatileStem = incomingHasVolatile ? incomingRawStem : null;
+  const normalizedTitle = normalizeWorkReportTitleForCoalesce(input.title ?? '');
+  const nextCategory = input.category ?? WORK_REPORT_CATEGORIES.TASK_RESULT;
+  const nextOutcome = input.outcome ?? WORK_REPORT_OUTCOMES.SUCCESS;
 
-  if (incomingStem) {
+  if (incomingVolatileStem) {
     for (const row of candidates) {
       const rowStem = extractDedupKeyStem(row.dedup_key);
-      if (rowStem && rowStem === incomingStem) {
+      if (rowStem && rowStem === incomingVolatileStem) {
+        const isNonAlertMilestone =
+          !ALERT_OUTCOMES.has(nextOutcome)
+          && !ALERT_OUTCOMES.has(row.outcome)
+          && (
+            nextCategory === WORK_REPORT_CATEGORIES.TASK_RESULT
+            || row.category === WORK_REPORT_CATEGORIES.TASK_RESULT
+            || nextCategory === WORK_REPORT_CATEGORIES.PUBLISH_REPORT
+            || row.category === WORK_REPORT_CATEGORIES.PUBLISH_REPORT
+          );
+        if (isNonAlertMilestone) {
+          const rowTitle = normalizeWorkReportTitleForCoalesce(row.title);
+          if (!normalizedTitle || rowTitle !== normalizedTitle) continue;
+        }
         return row;
       }
     }
   }
 
-  const normalizedTitle = normalizeWorkReportTitleForCoalesce(input.title ?? '');
   if (!normalizedTitle) return null;
 
-  const nextCategory = input.category ?? WORK_REPORT_CATEGORIES.TASK_RESULT;
-  const nextOutcome = input.outcome ?? WORK_REPORT_OUTCOMES.SUCCESS;
-
   for (const row of candidates) {
+    // Never fall back to title matching when both sides carry explicit conflicting stems
+    // (e.g. daily-2026-12-29 vs daily-2026-12-30).
+    const rowStem = extractDedupKeyStem(row.dedup_key);
+    if (incomingRawStem && rowStem && incomingRawStem !== rowStem) continue;
     if (normalizeWorkReportTitleForCoalesce(row.title) !== normalizedTitle) continue;
     const outcomeMatches =
       row.outcome === nextOutcome
@@ -219,9 +261,39 @@ export function findCoalesceCandidate<T extends CoalesceCandidateRow>(
   return null;
 }
 
+const FUTURE_CLOCK_SKEW_SLACK_MS = 5 * 60 * 1000;
+
+export function buildWorkReportCoalesceLockKey(
+  userId: string,
+  input: SubmitWorkReportInput,
+): string {
+  const serverId = input.serverId !== undefined ? (input.serverId?.trim() || '') : '';
+  const sessionName = input.sessionName !== undefined ? (input.sessionName?.trim() || '') : '';
+  const projectName = !sessionName && input.projectName !== undefined ? (input.projectName?.trim() || '') : '';
+  return JSON.stringify(['imcodes:work-report-coalesce:v1', userId, serverId, sessionName, projectName]);
+}
+
 /**
- * Looks up and locks the newest matching report inside the 24h same-user/same-origin
- * window for in-place coalescing when `reportId` and exact `dedupKey` missed.
+ * Serializes concurrent first-time coalescable submissions (both unkeyed and volatile-keyed)
+ * per `(user, server, session | project)` using PostgreSQL transaction advisory locks.
+ */
+export async function acquireWorkReportCoalesceLock(
+  tx: Database,
+  params: {
+    userId: string;
+    input: SubmitWorkReportInput;
+  },
+): Promise<void> {
+  if (!shouldAttemptWorkReportCoalesce(params.input)) return;
+  const lockKey = buildWorkReportCoalesceLockKey(params.userId, params.input);
+  await tx.queryOne('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [lockKey]);
+}
+
+/**
+ * Looks up and locks the newest matching report inside the server-anchored 24h
+ * same-user/same-origin window for in-place coalescing when `reportId` and exact
+ * `dedupKey` missed. Historical backfills older than 24h before server `now` are
+ * never coalesced into current cards.
  */
 export async function findCoalesceWorkReportCandidate<T extends CoalesceCandidateRow>(
   tx: Database,
@@ -235,19 +307,23 @@ export async function findCoalesceWorkReportCandidate<T extends CoalesceCandidat
   const { userId, input, columns, now } = params;
   if (!shouldAttemptWorkReportCoalesce(input)) return null;
 
+  const windowStart = now - WORK_REPORT_COALESCE_WINDOW_MS;
+  const windowEnd = now + FUTURE_CLOCK_SKEW_SLACK_MS;
+  if (typeof input.reportedAt === 'number' && Number.isFinite(input.reportedAt)) {
+    const incomingTs = Math.trunc(input.reportedAt);
+    if (incomingTs < windowStart) return null;
+  }
+
   const serverId = input.serverId !== undefined ? (input.serverId?.trim() || null) : null;
   const sessionName = input.sessionName !== undefined ? (input.sessionName?.trim() || null) : null;
   const projectName = input.projectName !== undefined ? (input.projectName?.trim() || null) : null;
-  const referenceNow = typeof input.reportedAt === 'number' && Number.isFinite(input.reportedAt)
-    ? Math.trunc(input.reportedAt)
-    : now;
-  const windowStart = referenceNow - WORK_REPORT_COALESCE_WINDOW_MS;
 
-  const scopeValues: unknown[] = [userId, windowStart, serverId];
+  const scopeValues: unknown[] = [userId, windowStart, windowEnd, serverId];
   const scopeClauses: string[] = [
     'user_id = $1',
     'reported_at >= $2',
-    'server_id IS NOT DISTINCT FROM $3',
+    'reported_at <= $3',
+    'server_id IS NOT DISTINCT FROM $4',
   ];
   if (sessionName) {
     scopeValues.push(sessionName);
