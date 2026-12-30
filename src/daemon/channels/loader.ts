@@ -6,11 +6,17 @@ import { CHANNEL_BUILTIN_IDS, isValidChannelPluginId } from '../../../shared/cha
 import type { DaemonChannelPlugin } from './types.js';
 import { telegramLongConnPlugin } from './plugins/telegram-long-conn.js';
 import { discordLongConnPlugin } from './plugins/discord-long-conn.js';
+import { feishuLongConnPlugin } from './plugins/feishu.js';
+import { dingtalkLongConnPlugin } from './plugins/dingtalk.js';
+import { slackLongConnPlugin } from './plugins/slack.js';
 import logger from '../../util/logger.js';
 
 const builtins: readonly DaemonChannelPlugin[] = [
   telegramLongConnPlugin,
   discordLongConnPlugin,
+  feishuLongConnPlugin,
+  dingtalkLongConnPlugin,
+  slackLongConnPlugin,
 ];
 
 const BUILTIN_IDS = new Set<string>([

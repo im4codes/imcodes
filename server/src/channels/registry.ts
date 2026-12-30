@@ -4,12 +4,18 @@ import { genericWebhookPlugin } from './plugins/generic-webhook.js';
 import { customBridgePlugin } from './plugins/custom-bridge.js';
 import { telegramChannelPlugin } from './plugins/telegram.js';
 import { discordChannelPlugin } from './plugins/discord.js';
-import { feishuLegacyAdapterPlugin } from './plugins/legacy-adapter.js';
+import { feishuChannelPlugin } from './plugins/feishu.js';
+import { dingtalkChannelPlugin } from './plugins/dingtalk.js';
+import { wecomChannelPlugin } from './plugins/wecom.js';
+import { slackChannelPlugin } from './plugins/slack.js';
 
 const builtins: readonly ServerChannelPlugin[] = [
   telegramChannelPlugin,
   discordChannelPlugin,
-  feishuLegacyAdapterPlugin,
+  feishuChannelPlugin,
+  dingtalkChannelPlugin,
+  wecomChannelPlugin,
+  slackChannelPlugin,
   customBridgePlugin,
   genericWebhookPlugin,
 ];
