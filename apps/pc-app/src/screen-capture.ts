@@ -511,6 +511,8 @@ export function createPcAppScreenCaptureController(
       onActiveScopeChanged('account_changed');
       return;
     }
+    scopeGeneration += 1;
+    rejectPendingDeliveries('scope_changed');
     targetSessions = targetSessions.map((session) => {
       if (isExternalCaptureTarget(session, curScope.origin) || session.accountUserId != null) {
         return session;

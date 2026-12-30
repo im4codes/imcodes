@@ -702,12 +702,10 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
 
     if (!reportedUserId) {
       internalPrimaryAccountUserId = null;
-      if (prevUserId !== null) {
-        globalScopeEpoch += 1;
-        lastObservedScopeKey = null;
-        abortAllFetches(RELAY_BRIDGE_ERRORS.REQUEST_CANCELED);
-        deps.onActivePrimaryAccountChanged?.(null);
-      }
+      globalScopeEpoch += 1;
+      lastObservedScopeKey = null;
+      abortAllFetches(RELAY_BRIDGE_ERRORS.REQUEST_CANCELED);
+      deps.onActivePrimaryAccountChanged?.(null);
       return { ok: true };
     }
 
@@ -722,12 +720,10 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
     }
     if (!primaryOrigin || !deps.store.trustedOrigins().has(primaryOrigin)) {
       internalPrimaryAccountUserId = null;
-      if (prevUserId !== null) {
-        globalScopeEpoch += 1;
-        lastObservedScopeKey = null;
-        abortAllFetches(RELAY_BRIDGE_ERRORS.REQUEST_CANCELED);
-        deps.onActivePrimaryAccountChanged?.(null);
-      }
+      globalScopeEpoch += 1;
+      lastObservedScopeKey = null;
+      abortAllFetches(RELAY_BRIDGE_ERRORS.REQUEST_CANCELED);
+      deps.onActivePrimaryAccountChanged?.(null);
       return { ok: false, error: RELAY_BRIDGE_ERRORS.NOT_SIGNED_IN };
     }
 
@@ -770,15 +766,10 @@ export function createPcAppRelayBridge(deps: PcAppRelayBridgeDeps): PcAppRelayBr
 
     if (!verifiedUserId || verifiedUserId !== reportedUserId) {
       internalPrimaryAccountUserId = null;
-      const latestUserId = deps.getActivePrimaryAccountUserId
-        ? (deps.getActivePrimaryAccountUserId() ?? null)
-        : null;
-      if (latestUserId !== null || (prevUserId !== null && prevUserId === reportedUserId)) {
-        globalScopeEpoch += 1;
-        lastObservedScopeKey = null;
-        abortAllFetches(RELAY_BRIDGE_ERRORS.REQUEST_CANCELED);
-        deps.onActivePrimaryAccountChanged?.(null);
-      }
+      globalScopeEpoch += 1;
+      lastObservedScopeKey = null;
+      abortAllFetches(RELAY_BRIDGE_ERRORS.REQUEST_CANCELED);
+      deps.onActivePrimaryAccountChanged?.(null);
       return { ok: false, error: RELAY_BRIDGE_ERRORS.NOT_SIGNED_IN };
     }
 

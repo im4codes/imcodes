@@ -4418,4 +4418,117 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
       rmSync(userDataDir, { recursive: true, force: true });
     }
   });
+
+  it('clears staged voice preference, targets, and capture scope on initial verification rejection or logout during unbound verify', async () => {
+    const userDataDir = mkdtempSync(path.join(os.tmpdir(), 'imcodes-pc-shell-reject-unbound-'));
+    const handlers = new Map<string, (...args: unknown[]) => unknown>();
+    let mainWin: FakeShellWindow | null = null;
+    let latestTarget: unknown = null;
+    let latestSnapshot: unknown = null;
+    let verifyFn: () => Promise<Response> = async () => new Response('unauthorized', { status: 401 });
+
+    const shell = createPcAppShell({
+      userDataDir,
+      platform: 'darwin',
+      statusTickerSupported: true,
+      ipcMain: {
+        handle: (channel, fn) => { handlers.set(channel, fn as (...args: unknown[]) => unknown); },
+        removeHandler: (channel) => { handlers.delete(channel); },
+      },
+      safeStorage: {
+        isEncryptionAvailable: () => true,
+        encryptString: (plain) => Buffer.from(`enc:${Buffer.from(plain, 'utf8').toString('base64')}`, 'utf8'),
+        decryptString: (buf) => Buffer.from(buf.toString('utf8').slice(4), 'base64').toString('utf8'),
+      },
+      onGlobalVoiceActiveTarget: (target) => { latestTarget = target; },
+      onDesktopStatusSnapshot: (snap) => { latestSnapshot = snap; },
+      createMainWindow: (opts) => {
+        const win = createFakeShellWindow({ webPreferences: opts.webPreferences });
+        Object.assign(win.webContents.session, {
+          fetch: async (url: string) => {
+            if (url === 'https://relay-a.example/api/auth/user/me') return verifyFn();
+            return new Response('not found', { status: 404 });
+          },
+        });
+        mainWin = win;
+        return win;
+      },
+      createPromptWindow: () => { throw new Error('unused'); },
+      setApplicationMenu: () => {},
+      openExternal: () => {},
+      showSaveDialogSync: () => undefined,
+      showMessageBox: async () => ({ response: 1 }),
+    });
+
+    try {
+      await shell.addAndSelectServer('https://relay-a.example', 'A');
+      const trustedFrame = { url: 'https://relay-a.example/' };
+      Object.assign(mainWin!.webContents, { mainFrame: trustedFrame });
+      const ev: PcAppIpcInvokeEventLike = { sender: mainWin!.webContents, senderFrame: trustedFrame };
+      const setPref = handlers.get(PC_APP_VOICE_CHANNELS.setEnginePreference)!;
+      const setActiveTarget = handlers.get(PC_APP_VOICE_CHANNELS.setActiveTarget)!;
+      const setAccount = handlers.get('imcodes:pc-relay:set-active-account')!;
+      const syncCapture = handlers.get('imcodes:pc-capture:sync-target-sessions');
+      const stageAll = async () => {
+        expect(await setPref(ev, { mode: 'remote', providerId: 'asr_official' })).toBe(true);
+        expect(await setActiveTarget(ev, {
+          serverId: 'srv-1',
+          serverName: 'Srv',
+          sessionName: 'deck_staged',
+          label: 'Staged',
+          isSub: false,
+          state: 'idle',
+          recentMessages: [],
+        })).toBe(true);
+        if (syncCapture) {
+          await syncCapture(ev, [{
+            serverId: 'srv-1',
+            serverName: 'Srv',
+            sessionName: 'deck_staged',
+            label: 'Staged',
+            isSub: false,
+            isActive: true,
+            state: 'idle',
+          }]);
+        }
+      };
+
+      // 1. First verification fails from unbound null state -> MUST immediately clear staged state.
+      await stageAll();
+      verifyFn = async () => new Response('unauthorized', { status: 401 });
+      expect(await setAccount(ev, { userId: 'primary-u1' })).toEqual({ ok: false, error: 'not_signed_in' });
+      expect(shell.globalDictationBridge.getPreferredEngine()).toEqual({ mode: 'local' });
+      expect(latestTarget).toBeNull();
+      expect(latestSnapshot).toEqual({ target: null, activeTasks: [] });
+
+      // 2. Explicit logout (userId: null) from unbound null state -> MUST immediately clear staged state.
+      await stageAll();
+      expect(await setAccount(ev, { userId: null })).toEqual({ ok: true });
+      expect(shell.globalDictationBridge.getPreferredEngine()).toEqual({ mode: 'local' });
+      expect(latestTarget).toBeNull();
+      expect(latestSnapshot).toEqual({ target: null, activeTasks: [] });
+
+      // 3. Logout during an in-flight first verification clears immediately, and stale success returns canceled without restoring state.
+      await stageAll();
+      let resolveVerify!: (res: Response) => void;
+      verifyFn = () => new Promise<Response>((resolve) => { resolveVerify = resolve; });
+      const inFlightVerify = setAccount(ev, { userId: 'primary-u1' });
+      await Promise.resolve();
+      expect(await setAccount(ev, { userId: null })).toEqual({ ok: true });
+      expect(shell.globalDictationBridge.getPreferredEngine()).toEqual({ mode: 'local' });
+      expect(latestTarget).toBeNull();
+      expect(latestSnapshot).toEqual({ target: null, activeTasks: [] });
+
+      resolveVerify(new Response(JSON.stringify({ id: 'primary-u1', username: 'alice' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }));
+      expect(await inFlightVerify).toEqual({ ok: false, error: 'request_canceled' });
+      expect(shell.globalDictationBridge.getPreferredEngine()).toEqual({ mode: 'local' });
+      expect(latestTarget).toBeNull();
+    } finally {
+      await shell.dispose();
+      rmSync(userDataDir, { recursive: true, force: true });
+    }
+  });
 });

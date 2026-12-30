@@ -1216,14 +1216,20 @@ describe('PC App screen capture contract, controller, overlay, scope isolation &
     }
   });
 
-  it('promotes unbound primary capture targets on first null->userId bind without stamping external relays, and fails closed on conflicts', async () => {
+  it('promotes unbound primary capture targets on first null->userId bind without stamping external relays, rejects in-flight unbound deliveries without clipboard fallback, and fails closed on conflicts', async () => {
     const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'imcodes-cap-first-bind-'));
+    const copyTextSpy = vi.fn();
+    const copyPngSpy = vi.fn();
+    const showNotificationSpy = vi.fn();
     let hostApi!: CaptureOverlayHostApi;
     let activeAccount: string | null = null;
     const ctrl = createPcAppScreenCaptureController({
       platform: 'darwin',
       userDataDir: tmpDir,
       isTrustedSender: () => true,
+      copyTextToClipboard: copyTextSpy,
+      copyPngBufferToClipboard: copyPngSpy,
+      showNotification: showNotificationSpy,
       getActiveScope: () => ({
         origin: 'https://relay-a.example',
         accountUserId: activeAccount,
@@ -1265,8 +1271,58 @@ describe('PC App screen capture contract, controller, overlay, scope isolation &
           relayOrigin: 'https://relay-b.example',
         },
       ]);
+
+      // Start an in-flight text delivery under the unbound null scope (no ACK sent).
+      const preBindDelivery = ctrl.deliverCapture({
+        kind: 'text',
+        mode: 'send_now',
+        target: {
+          serverId: 'srv-primary',
+          serverName: 'Primary',
+          sessionName: 'deck_p',
+          label: 'P',
+          isSub: false,
+          isActive: true,
+          state: 'idle',
+        },
+        fileName: 'ocr.txt',
+        mimeType: 'text/plain',
+        text: 'stale-unbound-secret',
+      });
+
+      // Also start an in-flight video delivery to verify pinned fd/ref cleanup on bind.
+      const rec = hostApi.openRecordingStream('mp4');
+      if (!rec.ok) throw new Error('expected recording stream');
+      hostApi.appendRecordingChunk(rec.streamId, Buffer.from('0123456789'));
+      hostApi.finishRecordingStream(rec.streamId);
+      const preBindVideo = ctrl.deliverCapture({
+        kind: 'video',
+        mode: 'send_now',
+        target: {
+          serverId: 'srv-primary',
+          serverName: 'Primary',
+          sessionName: 'deck_p',
+          label: 'P',
+          isSub: false,
+          isActive: true,
+          state: 'idle',
+        },
+        fileName: 'pre.mp4',
+        mimeType: 'video/mp4',
+        filePath: rec.filePath,
+      });
+
       activeAccount = 'u1';
       ctrl.onPrimaryAccountBound?.('u1');
+
+      // Both pre-bind deliveries MUST settle immediately as scope_changed (NOT timeout, NO clipboard copy, NO notification).
+      expect(await preBindDelivery).toMatchObject({ ok: false, error: 'scope_changed' });
+      expect(await preBindVideo).toMatchObject({ ok: false, error: 'scope_changed' });
+      expect(copyTextSpy).not.toHaveBeenCalled();
+      expect(copyPngSpy).not.toHaveBeenCalled();
+      expect(showNotificationSpy).not.toHaveBeenCalled();
+
+      // Target list stays intact with primary promoted and external relay untouched.
       expect(hostApi.getTargetSessions()).toEqual([
         expect.objectContaining({ serverId: 'srv-primary', accountUserId: 'u1' }),
         expect.objectContaining({ serverId: 'srv-ext', relayOrigin: 'https://relay-b.example', accountUserId: null }),
