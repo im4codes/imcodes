@@ -806,7 +806,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.SAVE_PREFERENCE]: {
     name: MEMORY_MCP_TOOL_NAMES.SAVE_PREFERENCE,
-    description: 'Thin wrapper: dedup/merge & append project preference to current project identity (never global). Global rules: session_identity_set(identityScope="user", append=true).',
+    description: 'Append/dedup preference to project identity; global: session_identity_set(user).',
     inputSchema: objectSchema({
       text: stringSchema(`Preference text (<= ${MEMORY_MCP_CAPS.PREFERENCE_MAX_BYTES} UTF-8 bytes).`),
       idempotencyKey: stringSchema(IDEMPOTENCY_KEY_DESC),

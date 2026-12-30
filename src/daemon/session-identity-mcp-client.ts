@@ -126,12 +126,18 @@ export async function clearSessionIdentityProfile(
   expectedContentHash?: string | null,
 ): Promise<IdentityDeleteResult> {
   try {
+    // Legacy callers pass an ignored 3rd positional `expectedRevision` from the
+    // retired HTTP protocol; enforce strict local CAS only when callers opt in
+    // by supplying `expectedContentHash` alongside `expectedRevision`.
+    const enforceCas = expectedContentHash !== undefined;
     return {
       status: 'ok',
-      deleted: await removeLocalSessionIdentityProfile(scope, scopeKey, {
-        ...(expectedRevision !== undefined ? { expectedRevision } : {}),
-        ...(expectedContentHash !== undefined ? { expectedContentHash } : {}),
-      }),
+      deleted: await removeLocalSessionIdentityProfile(scope, scopeKey, enforceCas
+        ? {
+            ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+            expectedContentHash,
+          }
+        : undefined),
     };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);

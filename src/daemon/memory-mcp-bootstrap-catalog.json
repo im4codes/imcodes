@@ -103,7 +103,7 @@
     },
     {
       "name": "save_preference",
-      "description": "Thin wrapper: dedup/merge & append project preference to current project identity (never global). Global rules: session_identity_set(identityScope=\"user\", append=true).",
+      "description": "Append/dedup preference to project identity; global: session_identity_set(user).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -2682,7 +2682,7 @@
     },
     {
       "name": "save_preference",
-      "description": "Thin wrapper: dedup/merge & append project preference to current project identity (never global). Global rules: session_identity_set(identityScope=\"user\", append=true).",
+      "description": "Append/dedup preference to project identity; global: session_identity_set(user).",
       "inputSchema": {
         "type": "object",
         "properties": {
