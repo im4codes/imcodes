@@ -1,5 +1,7 @@
-import { chmod, lstat } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { chmod, link, lstat } from 'node:fs/promises';
 import * as net from 'node:net';
+import * as path from 'node:path';
 import {
   EXTERNAL_MCP_ACCESS_CLASS,
   EXTERNAL_MCP_DEFAULT_TIMEOUT_MS,
@@ -43,6 +45,7 @@ import {
   probeLocalIpcEndpointLive,
   readBoundedRegularFileNoFollow,
   unlinkIfMatchesIdentity,
+  withCrossProcessEndpointLock,
   writeAtomicSecureFile,
   type FileIdentity,
 } from './fs-security.js';
@@ -254,6 +257,22 @@ export async function createExternalMcpProvider(
     throw new Error('external_mcp_endpoint_derivation_failed');
   }
   const lockKey = `${dir}::${descriptor.sourceId}`;
+  const lockPath = path.join(dir, `.${descriptor.sourceId}.lock`);
+  const MAX_UNIX_SUN_PATH_BYTES = 103;
+
+  const pickPrivateSocketPath = (): string => {
+    const candidates = [
+      path.join(dir, `.${randomBytes(4).toString('hex')}.s`),
+      path.join(dir, `.${randomBytes(2).toString('hex')}.s`),
+      path.join(dir, `.${randomBytes(1).toString('hex')}s`),
+    ];
+    for (const candidate of candidates) {
+      if (Buffer.byteLength(candidate, 'utf8') <= MAX_UNIX_SUN_PATH_BYTES) {
+        return candidate;
+      }
+    }
+    throw new Error('external_mcp_socket_path_too_long');
+  };
 
   let activeInvokes = 0;
   let stopped = false;
@@ -400,79 +419,131 @@ export async function createExternalMcpProvider(
   });
 
   await withEndpointLock(lockKey, async () => {
-    // Reject if a live listener already owns this endpoint.
-    const liveProbe = await probeLocalIpcEndpointLive(endpoint);
-    if (liveProbe === 'live') {
-      throw new Error('external_mcp_endpoint_already_in_use');
-    }
-
-    if (process.platform !== 'win32') {
-      try {
-        const st = await lstat(endpoint, { bigint: true });
-        if (st.isSymbolicLink() || !st.isSocket()) {
-          throw new Error('external_mcp_socket_path_insecure');
-        }
-        const uid = getCurrentUnixUid();
-        if (uid !== null && Number(st.uid) !== uid) {
-          throw new Error('external_mcp_socket_wrong_owner');
-        }
-        if (liveProbe === 'unknown') {
-          throw new Error('external_mcp_endpoint_already_in_use');
-        }
-        await unlinkIfMatchesIdentity(endpoint, 'socket', { dev: st.dev, ino: st.ino });
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException)?.code;
-        if (code !== 'ENOENT') throw err;
-      }
-    } else if (liveProbe === 'unknown') {
-      // Check descriptor PID liveness on Windows when pipe probe is indeterminate.
-      const existingDesc = await readBoundedRegularFileNoFollow(descriptorPath, EXTERNAL_MCP_MAX_DESCRIPTOR_BYTES, null);
-      if (existingDesc.ok) {
+    const runBind = async () => {
+      if (process.platform !== 'win32') {
+        // Inspect existing endpoint BEFORE probing so we can verify identity equality
+        // across probe -> unlink and avoid removing a socket freshly bound by another process.
+        let stBefore: FileIdentity | null = null;
         try {
-          const valid = validateExternalMcpDescriptor(JSON.parse(existingDesc.bytes.toString('utf8')));
-          if (valid.ok && valid.value.pid !== process.pid && isPidAliveOnHost(valid.value.pid)) {
+          const st = await lstat(endpoint, { bigint: true });
+          if (st.isSymbolicLink() || !st.isSocket()) {
+            throw new Error('external_mcp_socket_path_insecure');
+          }
+          const uid = getCurrentUnixUid();
+          if (uid !== null && Number(st.uid) !== uid) {
+            throw new Error('external_mcp_socket_wrong_owner');
+          }
+          stBefore = { dev: st.dev, ino: st.ino };
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code;
+          if (code !== 'ENOENT') throw err;
+        }
+
+        if (stBefore) {
+          const liveProbe = await probeLocalIpcEndpointLive(endpoint);
+          if (liveProbe === 'live' || liveProbe === 'unknown') {
             throw new Error('external_mcp_endpoint_already_in_use');
           }
-        } catch (err) {
-          if (err instanceof Error && err.message === 'external_mcp_endpoint_already_in_use') throw err;
+          // Re-verify the exact same inode still sits at `endpoint` before removing it.
+          const stAfter = await getFileIdentity(endpoint, 'socket');
+          if (!stAfter || stAfter.dev !== stBefore.dev || stAfter.ino !== stBefore.ino) {
+            throw new Error('external_mcp_endpoint_already_in_use');
+          }
+          await unlinkIfMatchesIdentity(endpoint, 'socket', stBefore);
         }
-      }
-    }
 
-    await new Promise<void>((resolve, reject) => {
-      const onError = (err: Error) => {
-        server.removeListener('listening', onListening);
-        reject(err);
-      };
-      const onListening = () => {
-        server.removeListener('error', onError);
-        resolve();
-      };
-      server.once('error', onError);
-      server.once('listening', onListening);
-      server.listen(endpoint);
-    });
+        // Bind libuv to an instance-exclusive short socket path in the same directory,
+        // chmod 0o600 before publishing, and atomically publish via link(2) (never overwrites).
+        // That way `server.close()` only ever unlinks `boundPrivatePath`, never a replacement at `endpoint`.
+        const boundPrivatePath = pickPrivateSocketPath();
+        await new Promise<void>((resolve, reject) => {
+          const onError = (err: Error) => {
+            server.removeListener('listening', onListening);
+            reject(err);
+          };
+          const onListening = () => {
+            server.removeListener('error', onError);
+            resolve();
+          };
+          server.once('error', onError);
+          server.once('listening', onListening);
+          server.listen(boundPrivatePath);
+        });
+
+        try {
+          await chmod(boundPrivatePath, 0o600);
+          ownedSocketIdentity = await getFileIdentity(boundPrivatePath, 'socket');
+          if (!ownedSocketIdentity) {
+            throw new Error('external_mcp_socket_identity_failed');
+          }
+        } catch {
+          await new Promise<void>((resolve) => server.close(() => resolve()));
+          ownedSocketIdentity = null;
+          throw new Error('external_mcp_socket_chmod_failed');
+        }
+
+        try {
+          await link(boundPrivatePath, endpoint);
+        } catch (err) {
+          await new Promise<void>((resolve) => server.close(() => resolve()));
+          ownedSocketIdentity = null;
+          const code = (err as NodeJS.ErrnoException)?.code;
+          if (code === 'EEXIST') {
+            throw new Error('external_mcp_endpoint_already_in_use');
+          }
+          throw err;
+        }
+      } else {
+        // Reject if a live named pipe already owns this endpoint on Windows.
+        const liveProbe = await probeLocalIpcEndpointLive(endpoint);
+        if (liveProbe === 'live') {
+          throw new Error('external_mcp_endpoint_already_in_use');
+        }
+        if (liveProbe === 'unknown') {
+          const existingDesc = await readBoundedRegularFileNoFollow(descriptorPath, EXTERNAL_MCP_MAX_DESCRIPTOR_BYTES, null);
+          if (existingDesc.ok) {
+            try {
+              const valid = validateExternalMcpDescriptor(JSON.parse(existingDesc.bytes.toString('utf8')));
+              if (valid.ok && valid.value.pid !== process.pid && isPidAliveOnHost(valid.value.pid)) {
+                throw new Error('external_mcp_endpoint_already_in_use');
+              }
+            } catch (err) {
+              if (err instanceof Error && err.message === 'external_mcp_endpoint_already_in_use') throw err;
+            }
+          }
+        }
+        await new Promise<void>((resolve, reject) => {
+          const onError = (err: Error) => {
+            server.removeListener('listening', onListening);
+            reject(err);
+          };
+          const onListening = () => {
+            server.removeListener('error', onError);
+            resolve();
+          };
+          server.once('error', onError);
+          server.once('listening', onListening);
+          server.listen(endpoint);
+        });
+      }
+
+      try {
+        await writeAtomicSecureFile(descriptorPath, `${JSON.stringify(descriptor)}\n`);
+        ownedDescriptorIdentity = await getFileIdentity(descriptorPath, 'file');
+      } catch (err) {
+        if (process.platform !== 'win32') {
+          await unlinkIfMatchesIdentity(endpoint, 'socket', ownedSocketIdentity);
+        }
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        ownedSocketIdentity = null;
+        throw err;
+      }
+    };
 
     if (process.platform !== 'win32') {
-      try {
-        await chmod(endpoint, 0o600);
-        ownedSocketIdentity = await getFileIdentity(endpoint, 'socket');
-      } catch {
-        await new Promise<void>((resolve) => server.close(() => resolve()));
-        await unlinkIfMatchesIdentity(endpoint, 'socket', ownedSocketIdentity);
-        throw new Error('external_mcp_socket_chmod_failed');
-      }
-    }
-
-    try {
-      await writeAtomicSecureFile(descriptorPath, `${JSON.stringify(descriptor)}\n`);
-      ownedDescriptorIdentity = await getFileIdentity(descriptorPath, 'file');
-    } catch (err) {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-      if (process.platform !== 'win32') {
-        await unlinkIfMatchesIdentity(endpoint, 'socket', ownedSocketIdentity);
-      }
-      throw err;
+      await withCrossProcessEndpointLock(lockPath, runBind);
+    } else {
+      await runBind();
     }
   });
 
@@ -488,14 +559,23 @@ export async function createExternalMcpProvider(
     }
     sockets.clear();
     await withEndpointLock(lockKey, async () => {
-      await unlinkIfMatchesIdentity(descriptorPath, 'file', ownedDescriptorIdentity);
-      ownedDescriptorIdentity = null;
-      await new Promise<void>((resolve) => {
-        server.close(() => resolve());
-      });
+      const runCleanup = async () => {
+        await unlinkIfMatchesIdentity(descriptorPath, 'file', ownedDescriptorIdentity);
+        ownedDescriptorIdentity = null;
+        if (process.platform !== 'win32') {
+          // Remove the public symlink-free endpoint strictly if our exact inode still lives there.
+          // Closing `server` below only unlinks `privateSocketPath`, never a replacement at `endpoint`.
+          await unlinkIfMatchesIdentity(endpoint, 'socket', ownedSocketIdentity);
+          ownedSocketIdentity = null;
+        }
+        await new Promise<void>((resolve) => {
+          server.close(() => resolve());
+        });
+      };
       if (process.platform !== 'win32') {
-        await unlinkIfMatchesIdentity(endpoint, 'socket', ownedSocketIdentity);
-        ownedSocketIdentity = null;
+        await withCrossProcessEndpointLock(lockPath, runCleanup).catch(() => runCleanup());
+      } else {
+        await runCleanup();
       }
     });
     await options.onClose?.();

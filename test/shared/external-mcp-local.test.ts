@@ -5,6 +5,7 @@ import {
   EXTERNAL_MCP_PIPE_PREFIX,
   EXTERNAL_MCP_PROTOCOL_VERSION,
   EXTERNAL_MCP_TRANSPORT,
+  compareAsciiCodeUnits,
   normalizeDiscoveryDirPath,
   normalizeExternalMcpInputSchema,
   normalizeExternalMcpToolName,
@@ -194,12 +195,20 @@ describe('shared external-mcp-local contract', () => {
     });
   });
 
-  it('P0 #1: preserves Unix/Windows root separators and matches Rust sanitize_utf16_text parity', () => {
+  it('P0 #1: preserves Unix/Windows root separators (incl. single \\ and / current-drive root) and matches Rust sanitize_utf16_text parity', () => {
     expect(resolveExternalMcpDescriptorPath('/', 'alpha', 'linux')).toBe('/alpha.json');
     expect(resolveExternalMcpEndpoint('/', 'alpha', 'linux')).toBe('/alpha.sock');
     expect(resolveExternalMcpDirFromInputs({ xdgDataHome: '/', platform: 'linux' })).toBe('/imcodes/external-mcp');
     expect(resolveExternalMcpDescriptorPath('C:\\', 'alpha', 'win32')).toBe('C:\\alpha.json');
     expect(resolveExternalMcpDirFromInputs({ windowsLocalAppData: 'C:\\', platform: 'win32' })).toBe('C:\\imcodes\\external-mcp');
+    // Windows current-drive root, UNC, and relative directories must preserve semantics.
+    expect(resolveExternalMcpDescriptorPath('\\data\\mcp', 'example', 'win32')).toBe('\\data\\mcp\\example.json');
+    expect(resolveExternalMcpDescriptorPath('/data/mcp', 'example', 'win32')).toBe('\\data\\mcp\\example.json');
+    expect(resolveExternalMcpDescriptorPath('\\', 'example', 'win32')).toBe('\\example.json');
+    expect(resolveExternalMcpDescriptorPath('\\\\srv\\share\\mcp', 'example', 'win32')).toBe('\\\\srv\\share\\mcp\\example.json');
+    expect(resolveExternalMcpDescriptorPath('rel\\mcp', 'example', 'win32')).toBe('rel\\mcp\\example.json');
+    // ASCII code-unit ordering matches Rust str::cmp ('-' 0x2D < '_' 0x5F).
+    expect(['a_b', 'a-b'].sort(compareAsciiCodeUnits)).toEqual(['a-b', 'a_b']);
 
     // Control chars dropped, tabs/CR/LF collapsed to single space, leading/trailing spaces trimmed.
     expect(sanitizeUtf16Text('  hi\x00\x07\t\r\nthere  ', 64)).toBe('hi there');

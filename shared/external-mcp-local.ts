@@ -211,6 +211,16 @@ function hasOnlyKeys(obj: Record<string, unknown>, allowed: ReadonlySet<string>)
   return Object.keys(obj).every((key) => allowed.has(key));
 }
 
+/**
+ * Byte/code-unit lexicographical comparison matching Rust `str::cmp` for ASCII identifiers
+ * (unlike `localeCompare`, never reorders `-` vs `_` based on system locale).
+ */
+export function compareAsciiCodeUnits(a: string, b: string): number {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
 function joinWithSep(sep: '/' | '\\', parts: readonly string[]): string {
   const nonEmpty = parts.filter((part) => part.length > 0);
   if (nonEmpty.length === 0) return '';
@@ -227,12 +237,17 @@ function joinWithSep(sep: '/' | '\\', parts: readonly string[]): string {
   } else if (/^[a-zA-Z]:[\\/]?$/.test(first)) {
     rootPrefix = `${first.slice(0, 2)}\\`;
     startIndex = 1;
-  } else if (first.startsWith('\\\\')) {
+  } else if (first.startsWith('\\\\') || first.startsWith('//')) {
     rootPrefix = '\\\\';
+  } else if (first.startsWith('\\') || first.startsWith('/')) {
+    rootPrefix = '\\';
   }
   const cleaned: string[] = [];
   for (let i = startIndex; i < nonEmpty.length; i += 1) {
     let part = nonEmpty[i]!;
+    if (sep === '\\') {
+      part = part.replace(/\//g, '\\');
+    }
     part = part.replace(/^[/\\]+/, '').replace(/[/\\]+$/, '');
     if (part) cleaned.push(part);
   }

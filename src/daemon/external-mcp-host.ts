@@ -35,6 +35,7 @@ import {
   EXTERNAL_MCP_MAX_RESPONSE_BYTES,
   EXTERNAL_MCP_MAX_SCAN_ENTRIES,
   EXTERNAL_MCP_REFRESH_INTERVAL_MS,
+  compareAsciiCodeUnits,
   resolveExternalMcpDescriptorPath,
   resolveExternalMcpDir,
   resolveExternalMcpEndpoint,
@@ -291,7 +292,7 @@ function parseCandidateCatalogFromToolsList(
 export function enforceExternalMcpCatalogLimits(
   candidates: readonly DiscoveredSourceRecord[],
 ): DiscoveredSourceRecord[] {
-  const sorted = [...candidates].sort((a, b) => a.descriptor.sourceId.localeCompare(b.descriptor.sourceId));
+  const sorted = [...candidates].sort((a, b) => compareAsciiCodeUnits(a.descriptor.sourceId, b.descriptor.sourceId));
   const kept: DiscoveredSourceRecord[] = [];
   const seenSourceIds = new Set<string>();
   const seenToolNames = new Set<string>();
@@ -305,7 +306,7 @@ export function enforceExternalMcpCatalogLimits(
     if (remainingNode <= 0) break;
 
     const sourceCap = Math.min(EXTERNAL_MCP_MAX_TOOLS_PER_SOURCE, remainingNode);
-    const sortedTools = [...candidate.catalog.tools].sort((a, b) => a.name.localeCompare(b.name));
+    const sortedTools = [...candidate.catalog.tools].sort((a, b) => compareAsciiCodeUnits(a.name, b.name));
     const acceptedTools: ExternalMcpToolEntry[] = [];
     const claimedHere: string[] = [];
 
@@ -401,7 +402,7 @@ export class ExternalMcpHost {
 
   getCatalogSnapshot(): ExternalMcpCatalogFrame {
     const sources = [...this.discoveredBySource.values()]
-      .sort((a, b) => a.descriptor.sourceId.localeCompare(b.descriptor.sourceId))
+      .sort((a, b) => compareAsciiCodeUnits(a.descriptor.sourceId, b.descriptor.sourceId))
       .map((entry) => entry.catalog);
     return {
       type: DAEMON_MSG.EXTERNAL_MCP_CATALOG,

@@ -176,6 +176,7 @@ export async function createStandardMcpExternalBridge(
   let activeTransport: StdioClientTransport | StreamableHTTPClientTransport | null = null;
   let provider: ExternalMcpProviderHandle | null = null;
   let connected = false;
+  let initialized = false;
   let closed = false;
   let connectionEpoch = 0;
   let reconnectTimer: NodeJS.Timeout | null = null;
@@ -281,14 +282,14 @@ export async function createStandardMcpExternalBridge(
   };
 
   const scheduleReconnect = () => {
-    if (closed || !autoReconnect || reconnectTimer) return;
+    if (closed || !initialized || !autoReconnect || reconnectTimer) return;
     const delay = reconnectDelayMs;
     reconnectDelayMs = Math.min(reconnectDelayMs * 2, reconnectMaxDelayMs);
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
-      if (closed) return;
+      if (closed || !initialized) return;
       void connectUpstream(false).catch(() => {
-        if (!closed) scheduleReconnect();
+        if (!closed && initialized) scheduleReconnect();
       });
     }, delay);
     reconnectTimer.unref?.();
@@ -308,7 +309,9 @@ export async function createStandardMcpExternalBridge(
     if (wasConnected) {
       options.onDisconnected?.();
     }
-    scheduleReconnect();
+    if (initialized) {
+      scheduleReconnect();
+    }
   };
 
   const connectUpstream = async (isInitial: boolean): Promise<ExternalMcpProviderToolDefinition[]> => {
@@ -350,14 +353,20 @@ export async function createStandardMcpExternalBridge(
       }
       return defs;
     } catch (err) {
+      if (epoch === connectionEpoch) {
+        connectionEpoch += 1;
+      }
+      if (!initialized && reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
       await closeClientQuietly(client, transport);
       throw err;
     }
   };
 
-  const initialTools = await connectUpstream(true);
-
   try {
+    const initialTools = await connectUpstream(true);
     provider = await createExternalMcpProvider({
       sourceId: options.sourceId,
       groupId: options.groupId,
@@ -367,12 +376,20 @@ export async function createStandardMcpExternalBridge(
       timeoutMs: defaultTimeoutMs,
       dir: options.dir,
     });
+    initialized = true;
   } catch (err) {
     closed = true;
-    await closeClientQuietly(activeClient, activeTransport);
+    connectionEpoch += 1;
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    const clientToClose = activeClient;
+    const transportToClose = activeTransport;
     activeClient = null;
     activeTransport = null;
     connected = false;
+    await closeClientQuietly(clientToClose, transportToClose);
     throw err;
   }
 

@@ -279,3 +279,91 @@ export function isPidAliveOnHost(pid: number): boolean {
     return code === 'EPERM';
   }
 }
+
+const CROSS_PROCESS_LOCK_STALE_MS = 15_000;
+const CROSS_PROCESS_LOCK_TIMEOUT_MS = 5_000;
+
+/**
+ * Serialize endpoint bind/recovery/cleanup across BOTH in-process callers and separate
+ * OS processes (e.g. CLI `serve` vs FULL daemon host) using an exclusive lock file.
+ * Reclaims lock files only when they are non-symlink regular files owned by the current UID
+ * and either their recorded PID is dead or the lock has expired.
+ */
+export async function withCrossProcessEndpointLock<T>(
+  lockPath: string,
+  fn: () => Promise<T>,
+  timeoutMs = CROSS_PROCESS_LOCK_TIMEOUT_MS,
+): Promise<T> {
+  const uid = getCurrentUnixUid();
+  const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0);
+  const deadline = Date.now() + Math.max(200, timeoutMs);
+  let lockIdentity: FileIdentity | null = null;
+
+  while (true) {
+    let fh: FileHandle | null = null;
+    try {
+      fh = await open(lockPath, flags, 0o600);
+      await fh.writeFile(JSON.stringify({ pid: process.pid, ts: Date.now() }), 'utf8');
+      await fh.close();
+      fh = null;
+      lockIdentity = await getFileIdentity(lockPath, 'file');
+      break;
+    } catch (err) {
+      if (fh) {
+        try { await fh.close(); } catch { /* ignore */ }
+      }
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ELOOP') {
+        throw new Error('external_mcp_lock_symlink_rejected');
+      }
+      if (code !== 'EEXIST') {
+        throw err;
+      }
+      // Inspect existing lock file for stale/dead-PID recovery without following symlinks.
+      const stBefore = await getFileIdentity(lockPath, 'file');
+      if (stBefore) {
+        let shouldReclaim = false;
+        const read = await readBoundedRegularFileNoFollow(lockPath, 512, uid);
+        if (read.ok) {
+          try {
+            const parsed = JSON.parse(read.bytes.toString('utf8')) as { pid?: unknown; ts?: unknown };
+            const ownerPid = typeof parsed.pid === 'number' ? parsed.pid : -1;
+            const createdAt = typeof parsed.ts === 'number' ? parsed.ts : 0;
+            if (
+              (ownerPid > 0 && ownerPid !== process.pid && !isPidAliveOnHost(ownerPid))
+              || (createdAt > 0 && Date.now() - createdAt > CROSS_PROCESS_LOCK_STALE_MS)
+            ) {
+              shouldReclaim = true;
+            }
+          } catch {
+            // Unparseable lock file — check age via mtime below.
+          }
+        }
+        if (!shouldReclaim) {
+          try {
+            const st = await lstat(lockPath);
+            if (!st.isSymbolicLink() && st.isFile() && (uid === null || st.uid === uid)) {
+              if (Date.now() - st.mtimeMs > CROSS_PROCESS_LOCK_STALE_MS) {
+                shouldReclaim = true;
+              }
+            }
+          } catch { /* ignore */ }
+        }
+        if (shouldReclaim) {
+          await unlinkIfMatchesIdentity(lockPath, 'file', stBefore);
+          continue;
+        }
+      }
+      if (Date.now() >= deadline) {
+        throw new Error('external_mcp_endpoint_lock_timeout');
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  }
+
+  try {
+    return await fn();
+  } finally {
+    await unlinkIfMatchesIdentity(lockPath, 'file', lockIdentity);
+  }
+}

@@ -1,5 +1,6 @@
+import { spawn } from 'node:child_process';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { chmod, lstat, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import * as net from 'node:net';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
@@ -281,8 +282,95 @@ describe('External MCP v1 Round 2 causal regressions', () => {
     cleanupCallbacks.push(() => recovered.stop());
     expect(recovered.tools.map((t) => t.name)).toEqual(['alive_op']);
 
-    // Stopping first after its descriptor/socket were replaced must NOT delete the replacement inode.
+    // Same-path replacement: rename first.sock aside, bind a new server at exact same path,
+    // stop first, and verify Node's server.close() does NOT unlink the replacement socket!
+    const sameEndpoint = first.endpoint;
+    await rename(sameEndpoint, `${sameEndpoint}.moved`);
+    const replacementSrv = net.createServer((sock) => {
+      sock.end('replacement-alive\n');
+    });
+    await new Promise<void>((resolve) => replacementSrv.listen(sameEndpoint, resolve));
+    cleanupCallbacks.push(async () => {
+      await new Promise<void>((resolve) => replacementSrv.close(() => resolve()));
+      await rm(`${sameEndpoint}.moved`, { force: true });
+    });
+
     await first.stop();
+    expect(replacementSrv.listening).toBe(true);
+    expect((await lstat(sameEndpoint)).isSocket()).toBe(true);
+    const replacementPayload = await new Promise<string>((resolve, reject) => {
+      const c = net.createConnection(sameEndpoint);
+      let data = '';
+      c.on('data', (chunk) => { data += chunk.toString('utf8'); });
+      c.on('end', () => resolve(data.trim()));
+      c.once('error', reject);
+    });
+    expect(replacementPayload).toBe('replacement-alive');
+
+    // Cross-process contention: two separate OS processes race to bind the exact same sourceId.
+    const providerModUrl = new URL('../../dist/src/external-mcp/provider-server.js', import.meta.url).href;
+    const workerScript = path.join(dir, 'race-worker.mjs');
+    await writeFile(
+      workerScript,
+      [
+        `import { createExternalMcpProvider } from ${JSON.stringify(providerModUrl)};`,
+        `const dir = process.argv[2];`,
+        `try {`,
+        `  const h = await createExternalMcpProvider({`,
+        `    sourceId: 'xproc_src',`,
+        `    groupId: 'xproc_grp',`,
+        `    groupSummary: 'Cross-process race',`,
+        `    dir,`,
+        `    tools: [{ name: 'who_pid', description: 'Return pid', handler: async () => String(process.pid) }],`,
+        `  });`,
+        `  console.log('WON:' + process.pid);`,
+        `  process.stdin.resume();`,
+        `  process.stdin.once('end', async () => { await h.stop(); process.exit(0); });`,
+        `} catch (err) {`,
+        `  console.log('LOST:' + (err instanceof Error ? err.message : String(err)));`,
+        `  process.exit(2);`,
+        `}`,
+      ].join('\n'),
+      'utf8',
+    );
+    const runWorker = () => {
+      const child = spawn(process.execPath, [workerScript, dir], { stdio: ['pipe', 'pipe', 'pipe'] });
+      let out = '';
+      const firstLine = new Promise<string>((resolve) => {
+        child.stdout.on('data', (chunk: Buffer) => {
+          out += chunk.toString('utf8');
+          const nl = out.indexOf('\n');
+          if (nl !== -1) resolve(out.slice(0, nl).trim());
+        });
+      });
+      return { child, firstLine };
+    };
+    const w1 = runWorker();
+    const w2 = runWorker();
+    cleanupCallbacks.push(async () => {
+      w1.child.stdin.end();
+      w2.child.stdin.end();
+      await Promise.all([
+        new Promise<void>((r) => (w1.child.exitCode !== null ? r() : w1.child.once('exit', () => r()))),
+        new Promise<void>((r) => (w2.child.exitCode !== null ? r() : w2.child.once('exit', () => r()))),
+      ]);
+    });
+    const [l1, l2] = await Promise.all([w1.firstLine, w2.firstLine]);
+    const wonLines = [l1, l2].filter((l) => l.startsWith('WON:'));
+    const lostLines = [l1, l2].filter((l) => l.startsWith('LOST:'));
+    expect(wonLines).toHaveLength(1);
+    expect(lostLines).toHaveLength(1);
+    const winnerPid = wonLines[0]!.slice('WON:'.length);
+    const xprocReply = await sendRawChunkedNdjson(path.join(dir, 'xproc_src.sock'), [
+      Buffer.from(`${JSON.stringify({
+        version: 1,
+        id: 'xp1',
+        method: 'tools/call',
+        params: { toolName: 'who_pid', arguments: {} },
+      })}\n`, 'utf8'),
+    ]);
+    expect(xprocReply).toMatchObject({ ok: true, result: { content: [{ type: 'text', text: winnerPid }] } });
+    // Keep previous race_src check valid as well.
     await expect(readFile(winner.descriptorPath, 'utf8')).resolves.toContain('race_src');
   });
 
@@ -383,6 +471,34 @@ describe('External MCP v1 Round 2 causal regressions', () => {
     await Promise.all([refreshPromise, stopPromise]);
     expect(sent.filter((f): f is ExternalMcpCatalogFrame => f.type === DAEMON_MSG.EXTERNAL_MCP_CATALOG && f.sources.length > 0)).toHaveLength(0);
     await expect(readFile(path.join(hostDir, 'slow_src.json'), 'utf8')).rejects.toThrow();
+
+    // Failed initial startup must NEVER leave an unowned background reconnect timer running.
+    const failDir = await makeShortTempDir('emcp2-fail-');
+    const failCountFile = path.join(failDir, 'starts.txt');
+    const failScript = path.join(failDir, 'exit-immediately.mjs');
+    await writeFile(
+      failScript,
+      [
+        `import { readFileSync, writeFileSync } from 'node:fs';`,
+        `let n = 0;`,
+        `try { n = Number(readFileSync(${JSON.stringify(failCountFile)}, 'utf8').trim()) || 0; } catch {}`,
+        `writeFileSync(${JSON.stringify(failCountFile)}, String(n + 1), 'utf8');`,
+        `process.exit(2);`,
+      ].join('\n'),
+      'utf8',
+    );
+    await expect(sdk.createStandardMcpExternalBridge({
+      sourceId: 'fail_init',
+      groupId: 'fail_grp',
+      groupSummary: 'Fail init',
+      dir: failDir,
+      autoReconnect: true,
+      reconnectInitialDelayMs: 120,
+      reconnectMaxDelayMs: 240,
+      transport: { type: 'stdio', command: process.execPath, args: [failScript] },
+    })).rejects.toThrow();
+    await new Promise((r) => setTimeout(r, 400));
+    expect((await readFile(failCountFile, 'utf8')).trim()).toBe('1');
   });
 
   it('P0 #5: follows nextCursor pagination, stops on duplicate cursor, and enforces provider timeoutMs ceiling', async () => {
@@ -621,6 +737,64 @@ describe('External MCP v1 Round 2 causal regressions', () => {
     expect(sent[sent.length - 1]).toMatchObject({
       type: DAEMON_MSG.EXTERNAL_MCP_RESULT,
       correlationId: 'after-stop',
+      ok: false,
+      error: 'external_mcp_source_not_found',
+    });
+
+    // ASCII code-unit ordering parity with Rust str::cmp: `a-b` (0x2D) wins over `a_b` (0x5F)
+    // when both sources declare the same tool name.
+    const orderDir = await makeShortTempDir('emcp2-ord-');
+    const dashProv = await sdk.createExternalMcpProvider({
+      sourceId: 'a-b',
+      groupId: 'dash_grp',
+      groupSummary: 'Dash source',
+      dir: orderDir,
+      tools: [{ name: 'dup_tool', description: 'Dash tool', accessClass: 'view', handler: async () => 'from-dash' }],
+    });
+    const underProv = await sdk.createExternalMcpProvider({
+      sourceId: 'a_b',
+      groupId: 'under_grp',
+      groupSummary: 'Underscore source',
+      dir: orderDir,
+      tools: [{ name: 'dup_tool', description: 'Underscore tool', accessClass: 'view', handler: async () => 'from-underscore' }],
+    });
+    cleanupCallbacks.push(() => dashProv.stop(), () => underProv.stop());
+
+    const ordSent: Array<ExternalMcpCatalogFrame | ExternalMcpResultFrame> = [];
+    const ordHost = new ExternalMcpHost({
+      dirOverride: orderDir,
+      superviseRegistrations: false,
+      refreshIntervalMs: 60_000,
+      send: (frame) => { ordSent.push(frame); return true; },
+    });
+    cleanupCallbacks.push(() => ordHost.stop());
+    await ordHost.refreshNow();
+
+    const ordCatalog = ordSent.find((f): f is ExternalMcpCatalogFrame => f.type === DAEMON_MSG.EXTERNAL_MCP_CATALOG);
+    expect(ordCatalog?.sources.map((s) => s.sourceId)).toEqual(['a-b']);
+    await ordHost.handleInvoke({
+      type: DAEMON_COMMAND_TYPES.EXTERNAL_MCP_INVOKE,
+      version: 1,
+      correlationId: 'ord-dash',
+      sourceId: 'a-b',
+      toolName: 'dup_tool',
+      arguments: {},
+      timeoutMs: 2_000,
+    });
+    await ordHost.handleInvoke({
+      type: DAEMON_COMMAND_TYPES.EXTERNAL_MCP_INVOKE,
+      version: 1,
+      correlationId: 'ord-under',
+      sourceId: 'a_b',
+      toolName: 'dup_tool',
+      arguments: {},
+      timeoutMs: 2_000,
+    });
+    expect(ordSent.find((f) => f.type === DAEMON_MSG.EXTERNAL_MCP_RESULT && f.correlationId === 'ord-dash')).toMatchObject({
+      ok: true,
+      result: { content: [{ type: 'text', text: 'from-dash' }] },
+    });
+    expect(ordSent.find((f) => f.type === DAEMON_MSG.EXTERNAL_MCP_RESULT && f.correlationId === 'ord-under')).toMatchObject({
       ok: false,
       error: 'external_mcp_source_not_found',
     });
