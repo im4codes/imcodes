@@ -114,10 +114,56 @@ export interface ReconnectOutboxFlushOptions {
   wsOnly?: boolean;
   /** Prefer HTTP fallback for this dispatch pass (e.g. half-open WS silence or exhausted WS retries), strictly respecting FIFO & inFlight. */
   preferHttp?: boolean;
-  /** Keep `parkedByTimeline: true` after a WS write when a mounted `useTimeline` owns the retry/HTTP timer cadence. */
-  keepParked?: boolean;
+  /** Keep ONLY this commandId under caller-owned finite follow-up timer (still bounded by `RECONNECT_OUTBOX_CONFIRM_WAIT_MS`, never `Infinity` and never affecting siblings). */
+  keepParkedCommandId?: string;
   /** Optional explicit WS override; otherwise uses the registered target WS. */
   ws?: ReconnectOutboxWsClient | null;
+}
+
+export interface SerializedOptimisticOriginScope {
+  externalRelayOrigin: string | null;
+  accountUserId: string | null;
+  serverId: string | null;
+  sessionName: string;
+}
+
+export function serializeCanonicalOriginScope(
+  scope: ReconnectSendScope,
+  ws?: ReconnectOutboxWsClient | null,
+): SerializedOptimisticOriginScope {
+  const c = resolveCanonicalScope(scope, ws);
+  return {
+    externalRelayOrigin: c.relay,
+    accountUserId: c.account,
+    serverId: c.server,
+    sessionName: c.sessionName,
+  };
+}
+
+export function readOptimisticOriginScope(
+  payload: Record<string, unknown> | undefined | null,
+): SerializedOptimisticOriginScope | null {
+  const raw = payload?._originScope;
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.sessionName !== 'string') return null;
+  return {
+    externalRelayOrigin: typeof obj.externalRelayOrigin === 'string' ? obj.externalRelayOrigin : null,
+    accountUserId: typeof obj.accountUserId === 'string' ? obj.accountUserId : null,
+    serverId: typeof obj.serverId === 'string' ? obj.serverId : null,
+    sessionName: obj.sessionName,
+  };
+}
+
+export function doesOriginScopeMatch(
+  origin: SerializedOptimisticOriginScope | null,
+  currentScope: ReconnectSendScope,
+  ws?: ReconnectOutboxWsClient | null,
+): boolean {
+  if (!origin) return true;
+  const a = resolveCanonicalScope(origin, null);
+  const b = resolveCanonicalScope(currentScope, ws);
+  return a.scopeKey === b.scopeKey;
 }
 
 export interface OutboxCallbacks {

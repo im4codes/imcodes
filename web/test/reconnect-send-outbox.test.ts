@@ -15,6 +15,7 @@ import {
   getReconnectOutboxSize,
   hasReconnectOutboxEntry,
   isUnsentLocalOutboxEntry,
+  markReconnectOutboxEntryEverOfflineOrFailed,
   markReconnectOutboxEntryHttpAccepted,
   promoteAwaitingQueuedEntriesForTarget,
   registerBackgroundTerminalErrorHandler,
@@ -523,5 +524,41 @@ describe('reconnect-send-outbox', () => {
       setGlobalBackgroundOutcomeHandler(null);
     }
     expect(outcomes).toEqual([]);
+  });
+
+  it('bounds keepParkedCommandId with finite deadline, never parks siblings, and preserves inFlight when marking transient failure', async () => {
+    const scope = { externalRelayOrigin: null, accountUserId: 'u-r5', serverId: 'srv-r5', sessionName: 's-r5' };
+    const ws = makeFakeWs({ connected: true, accountUserId: 'u-r5', serverId: 'srv-r5' });
+    enqueueReconnectOutboxEntry({ scope, commandId: 'cmd-head', text: 'head', ws, parkedByTimeline: true });
+    enqueueReconnectOutboxEntry({ scope, commandId: 'cmd-sib', text: 'sib', ws, parkedByTimeline: true });
+
+    const before = Date.now();
+    await flushReconnectOutboxForScope(scope, { force: true, keepParkedCommandId: 'cmd-head', ws });
+    const entries = getReconnectOutboxEntries(scope, ws);
+    const head = entries.find((e) => e.commandId === 'cmd-head');
+    const sib = entries.find((e) => e.commandId === 'cmd-sib');
+
+    expect(head?.parkedByTimeline).toBe(false);
+    expect(Number.isFinite(head?.nextRetryAtMs ?? NaN)).toBe(true);
+    expect((head?.nextRetryAtMs ?? 0) - before).toBeGreaterThanOrEqual(RECONNECT_OUTBOX_CONFIRM_WAIT_MS - 50);
+
+    expect(sib?.parkedByTimeline).toBe(false);
+    expect(Number.isFinite(sib?.nextRetryAtMs ?? NaN)).toBe(true);
+    expect((sib?.nextRetryAtMs ?? 0) - before).toBeLessThan(RECONNECT_OUTBOX_CONFIRM_WAIT_MS);
+
+    // Marking transient failure while HTTP is in-flight must set everOfflineOrFailed without unlocking inFlight.
+    const scopeHttp = { externalRelayOrigin: null, accountUserId: 'u-r5', serverId: 'srv-r5', sessionName: 's-r5-http' };
+    let resolveHttp!: () => void;
+    sendSessionViaHttpMock.mockImplementationOnce(() => new Promise<void>((r) => { resolveHttp = r; }));
+    const wsOff = makeFakeWs({ connected: false, accountUserId: 'u-r5', serverId: 'srv-r5' });
+    enqueueReconnectOutboxEntry({ scope: scopeHttp, commandId: 'cmd-inf', text: 'inflight', ws: wsOff });
+    const flushPromise = flushReconnectOutboxForScope(scopeHttp, { force: true, preferHttp: true, ws: wsOff });
+    await vi.advanceTimersByTimeAsync(0);
+    markReconnectOutboxEntryEverOfflineOrFailed(scopeHttp, 'cmd-inf', wsOff);
+    const infEntry = getReconnectOutboxEntries(scopeHttp, wsOff).find((e) => e.commandId === 'cmd-inf');
+    expect(infEntry?.inFlight).toBe(true);
+    expect(infEntry?.everOfflineOrFailed).toBe(true);
+    resolveHttp();
+    await flushPromise;
   });
 });

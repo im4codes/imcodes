@@ -17,6 +17,9 @@ import {
   RECONNECT_OUTBOX_HTTP_REQUEST_TIMEOUT_MS,
   resolveCanonicalScope,
   resolveWsAccountUserId,
+  serializeCanonicalOriginScope,
+  readOptimisticOriginScope,
+  doesOriginScopeMatch,
   type BackgroundOutcomeEvent,
   type OutboxCallbacks,
   type ReconnectOutboxEnqueueInput,
@@ -26,6 +29,7 @@ import {
   type ReconnectOutboxWsClient,
   type ReconnectSendScope,
   type ReconnectSendTarget,
+  type SerializedOptimisticOriginScope,
 } from './reconnect-send-outbox-types.js';
 
 export {
@@ -36,7 +40,11 @@ export {
   RECONNECT_OUTBOX_FLUSH_COALESCE_MS,
   RECONNECT_OUTBOX_HTTP_REQUEST_TIMEOUT_MS,
   resolveWsAccountUserId,
+  serializeCanonicalOriginScope,
+  readOptimisticOriginScope,
+  doesOriginScopeMatch,
   type BackgroundOutcomeEvent,
+  type OutboxCallbacks,
   type ReconnectOutboxEnqueueInput,
   type ReconnectOutboxEntry,
   type ReconnectOutboxFlushOptions,
@@ -44,6 +52,7 @@ export {
   type ReconnectOutboxWsClient,
   type ReconnectSendScope,
   type ReconnectSendTarget,
+  type SerializedOptimisticOriginScope,
 };
 
 const EMPTY_ENTRIES: readonly ReconnectOutboxEntry[] = Object.freeze([]);
@@ -976,6 +985,26 @@ export function settleAwaitingLiveQueuedEntriesForScope(
   return count;
 }
 
+export function markReconnectOutboxEntryEverOfflineOrFailed(
+  scope: ReconnectSendScope,
+  commandId: string,
+  ws?: ReconnectOutboxWsClient | null,
+): void {
+  if (!commandId) return;
+  const { scopeKey } = resolveCanonicalScope(scope, ws);
+  const key = makeEntryKey(scopeKey, commandId);
+  const entry = entriesByKey.get(key);
+  if (!entry || entry.everOfflineOrFailed) return;
+  // Preserve inFlight / attemptGen / parkedByTimeline / nextRetryAtMs untouched
+  // so recording a transient failure never unlocks an in-flight attempt or
+  // disrupts an already-armed timer.
+  entriesByKey.set(key, {
+    ...entry,
+    everOfflineOrFailed: true,
+  });
+  invalidateScopeSnapshot(scopeKey);
+}
+
 export function markReconnectOutboxEntryRetryable(
   scope: ReconnectSendScope,
   commandId: string,
@@ -1169,16 +1198,22 @@ export async function flushReconnectOutboxForScopeKey(
           sendViaWs(candidateWs, entry);
           const current = entriesByKey.get(key);
           if (current && current.attemptGen === myGen) {
+            const isCallerOwned = options?.keepParkedCommandId === commandId;
+            // NEVER leave an unconfirmed WS write with nextRetryAtMs = Infinity
+            // or park sibling entries in the same batch: even caller-owned writes
+            // get a finite safety-net wake deadline (RECONNECT_OUTBOX_CONFIRM_WAIT_MS).
             entriesByKey.set(key, {
               ...current,
               inFlight: false,
               inFlightStartedAtMs: undefined,
               httpAccepted: false,
               attempts: current.attempts + 1,
-              parkedByTimeline: options?.keepParked === true ? true : false,
-              nextRetryAtMs: options?.keepParked === true
-                ? Number.POSITIVE_INFINITY
-                : (Date.now() + backoffDelayForAttempt(current.attempts)),
+              parkedByTimeline: false,
+              nextRetryAtMs: Date.now() + (
+                isCallerOwned
+                  ? RECONNECT_OUTBOX_CONFIRM_WAIT_MS
+                  : backoffDelayForAttempt(current.attempts)
+              ),
             });
           }
           invalidateScopeSnapshot(scopeKey);
