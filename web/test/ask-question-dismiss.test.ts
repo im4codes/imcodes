@@ -21,6 +21,7 @@ import {
   resolveLegacyToolOnlyAskTarget,
   shouldDismissBlockingQuestionOnUserMessage,
   shouldDismissPendingQuestion,
+  stripLegacyBareToolAliases,
   upsertAskQuestionResolvedRecord,
   upsertAskQuestionResolvedRecordByTrackKey,
   ASK_QUESTION_STALE_GRACE_MS,
@@ -413,6 +414,44 @@ describe('getPendingQuestionKey & hasPendingQuestionIdentity', () => {
         openQuestions: [],
         resolvedRecords: undefined,
       })).toEqual({ kind: 'legacy_unmatched' });
+    });
+
+    it('strips legacy bare and tool:-prefixed aliases and ignores dirty bare records once event-aware siblings exist', () => {
+      const scope = buildAskQuestionDismissScope('user-1', 'srv-1')!;
+      persistAskQuestionDismissal(scope, 'deck_s\0tu-dirty', 'answered');
+      persistAskQuestionDismissal(scope, 'deck_s\0tool:tu-dirty', 'answered');
+      persistAskQuestionDismissal(scope, getPendingQuestionIdentityKey('deck_s', 'tu-dirty', 'evt-q1'), 'answered');
+
+      // Even before stripping, dirty persisted bare/tool: keys must never match sibling evt-q2.
+      const dirtyRecords = buildResolvedRecordsFromPersistedClosures(loadPersistedAskDismissals(scope));
+      expect(getPendingQuestionClosureDisposition(undefined, 'deck_s', 'tu-dirty', 'evt-q1', dirtyRecords)).toBe('answered');
+      expect(getPendingQuestionClosureDisposition(undefined, 'deck_s', 'tu-dirty', 'evt-q2', dirtyRecords)).toBeUndefined();
+      expect(findAskQuestionResolvedRecord(dirtyRecords, 'deck_s', 'tu-dirty', 'evt-q2')).toBeUndefined();
+
+      // Explicit strip removes both bare and tool:-prefixed aliases from maps & localStorage while keeping pair key.
+      const closed = loadPersistedAskDismissals(scope);
+      const submitted = new Map<string, string>([['deck_s\0tu-dirty', 'Yes'], ['deck_s\0tool:tu-dirty', 'Yes']]);
+      const auth = new Set<string>(['deck_s\0tu-dirty', 'deck_s\0tool:tu-dirty']);
+      const stripped = stripLegacyBareToolAliases({
+        scope,
+        sessionName: 'deck_s',
+        toolUseId: 'tu-dirty',
+        resolvedRecords: dirtyRecords,
+        closedQuestions: closed,
+        submittedAnswers: submitted,
+        authoritativeQuestions: auth,
+      });
+      expect(stripped.changed).toBe(true);
+      expect(stripped.resolvedRecords?.has('deck_s\0tu-dirty')).toBe(false);
+      expect(stripped.resolvedRecords?.has('deck_s\0tool:tu-dirty')).toBe(false);
+      expect(stripped.closedQuestions?.has('deck_s\0tu-dirty')).toBe(false);
+      expect(stripped.closedQuestions?.has('deck_s\0tool:tu-dirty')).toBe(false);
+      expect(stripped.submittedAnswers?.size).toBe(0);
+      expect(stripped.authoritativeQuestions?.size).toBe(0);
+      const afterStrip = loadPersistedAskDismissals(scope);
+      expect(afterStrip.has('deck_s\0tu-dirty')).toBe(false);
+      expect(afterStrip.has('deck_s\0tool:tu-dirty')).toBe(false);
+      expect(afterStrip.get(getPendingQuestionIdentityKey('deck_s', 'tu-dirty', 'evt-q1'))).toBe('answered');
     });
   });
 });

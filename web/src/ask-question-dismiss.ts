@@ -266,9 +266,16 @@ export function findAskQuestionResolvedRecord(
     }
   }
   if (trimmedToolId) {
-    const byToolOnly = records.get(`${sessionName}\0${trimmedToolId}`)
-      ?? records.get(`${sessionName}\0tool:${trimmedToolId}`);
-    if (byToolOnly && matchesAskQuestionIdentity(candidate, byToolOnly)) return byToolOnly;
+    const bareKey = `${sessionName}\0${trimmedToolId}`;
+    const toolKey = `${sessionName}\0tool:${trimmedToolId}`;
+    const byToolOnly = records.get(bareKey) ?? records.get(toolKey);
+    if (
+      byToolOnly
+      && matchesAskQuestionIdentity(candidate, byToolOnly)
+      && (!(trimmedEventId || eventHash) || !hasOtherAskRecordForTool(records, sessionName, trimmedToolId, [bareKey, toolKey]))
+    ) {
+      return byToolOnly;
+    }
   }
 
   // Fallback scan strictly only for event-only / hash-only lookups against a dual-ID record.
@@ -715,14 +722,93 @@ export function persistAskQuestionDismissal(
   return safeLocalStorageSetItem(ASK_QUESTION_DISMISS_STORAGE_KEY, JSON.stringify(bounded));
 }
 
+export interface PendingLegacyToolResolution {
+  sessionName: string;
+  toolUseId: string;
+  answer?: string;
+  disposition: AskQuestionDisposition;
+  resolvedAt?: number;
+}
+
+/**
+ * Strip pre-existing legacy bare `session\0toolUseId` and `session\0tool:toolUseId`
+ * aliases when a question resolves with an event identity so sibling events can
+ * never inherit an old tool-only closure or answer.
+ */
+export function stripLegacyBareToolAliases(params: {
+  scope: string | null | undefined;
+  sessionName: string;
+  toolUseId: string;
+  resolvedRecords?: ReadonlyMap<string, AskQuestionResolvedRecord>;
+  closedQuestions?: ReadonlyMap<string, AskQuestionDisposition>;
+  submittedAnswers?: ReadonlyMap<string, string>;
+  authoritativeQuestions?: ReadonlySet<string>;
+  removePersisted?: boolean;
+}): {
+  resolvedRecords?: Map<string, AskQuestionResolvedRecord>;
+  closedQuestions?: Map<string, AskQuestionDisposition>;
+  submittedAnswers?: Map<string, string>;
+  authoritativeQuestions?: Set<string>;
+  changed: boolean;
+} {
+  const sessionName = params.sessionName.trim();
+  const toolUseId = params.toolUseId.trim();
+  if (!sessionName || !toolUseId) return { changed: false };
+  const aliases = [`${sessionName}\0${toolUseId}`, `${sessionName}\0tool:${toolUseId}`];
+  let changed = false;
+  let nextRecords: Map<string, AskQuestionResolvedRecord> | undefined;
+  if (params.resolvedRecords && aliases.some((k) => params.resolvedRecords!.has(k))) {
+    nextRecords = new Map(params.resolvedRecords);
+    for (const k of aliases) nextRecords.delete(k);
+    changed = true;
+  }
+  let nextClosed: Map<string, AskQuestionDisposition> | undefined;
+  if (params.closedQuestions && aliases.some((k) => params.closedQuestions!.has(k))) {
+    nextClosed = new Map(params.closedQuestions);
+    for (const k of aliases) nextClosed.delete(k);
+    changed = true;
+  }
+  let nextSubmitted: Map<string, string> | undefined;
+  if (params.submittedAnswers && aliases.some((k) => params.submittedAnswers!.has(k))) {
+    nextSubmitted = new Map(params.submittedAnswers);
+    for (const k of aliases) nextSubmitted.delete(k);
+    changed = true;
+  }
+  let nextAuth: Set<string> | undefined;
+  if (params.authoritativeQuestions && aliases.some((k) => params.authoritativeQuestions!.has(k))) {
+    nextAuth = new Set(params.authoritativeQuestions);
+    for (const k of aliases) nextAuth.delete(k);
+    changed = true;
+  }
+  if (params.removePersisted !== false && params.scope) {
+    removePersistedAskDismissals(params.scope, aliases);
+  }
+  return {
+    ...(nextRecords ? { resolvedRecords: nextRecords } : {}),
+    ...(nextClosed ? { closedQuestions: nextClosed } : {}),
+    ...(nextSubmitted ? { submittedAnswers: nextSubmitted } : {}),
+    ...(nextAuth ? { authoritativeQuestions: nextAuth } : {}),
+    changed,
+  };
+}
+
 export function removePersistedAskDismissal(
   scope: string | null | undefined,
   cardKey: string,
 ): void {
-  if (!scope || !cardKey) return;
+  removePersistedAskDismissals(scope, [cardKey]);
+}
+
+export function removePersistedAskDismissals(
+  scope: string | null | undefined,
+  cardKeys: ReadonlyArray<string>,
+): void {
+  if (!scope || cardKeys.length === 0) return;
+  const targets = new Set(cardKeys.filter(Boolean));
+  if (targets.size === 0) return;
   const entries = readPersistedAskEntries();
   const remaining = entries.filter(
-    ([entryScope, entryKey]) => !(entryScope === scope && entryKey === cardKey),
+    ([entryScope, entryKey]) => !(entryScope === scope && targets.has(entryKey)),
   );
   if (remaining.length === entries.length) return;
   if (remaining.length === 0) {

@@ -1906,71 +1906,42 @@ describe('AskQuestion cross-server & secondary-pane sync', () => {
     const authIdKey = getPendingQuestionIdentityKey('deck_b_brain', 'tu-rb', 'evt-rb-auth');
     await waitFor(() => {
       const persisted = loadPersistedAskDismissals(scopeA);
-      expect(persisted.get(failIdKey)).toBe('answered');
-      expect(persisted.get(authIdKey)).toBe('answered');
-      expect(persisted.has('deck_b_brain\0tool:tu-rb')).toBe(false);
+      expect([persisted.get(failIdKey), persisted.get(authIdKey), persisted.has('deck_b_brain\0tool:tu-rb')]).toEqual(['answered', 'answered', false]);
     });
-
     // Reject ack arrives -> rollback removes evt-rb-fail from memory + localStorage, keeping evt-rb-auth answered!
-    act(() => {
-      ws.emitMessage({
-        type: 'command.ack',
-        commandId: 'cmd-rb-1',
-        session: 'deck_b_brain',
-        status: 'error',
-        error: 'ask_answer_question_mismatch',
-      });
-    });
+    act(() => { ws.emitMessage({ type: 'command.ack', commandId: 'cmd-rb-1', session: 'deck_b_brain', status: 'error', error: 'ask_answer_question_mismatch' }); });
     await waitFor(() => {
       const reloadedAfterRollback = buildResolvedRecordsFromPersistedClosures(loadPersistedAskDismissals(scopeA));
-      expect(getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-rb', 'evt-rb-fail', reloadedAfterRollback)).toBeUndefined();
-      expect(getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-rb', 'evt-rb-auth', reloadedAfterRollback)).toBe('answered');
-      expect(dismissCtxRef.current?.resolvedRecords?.has(failIdKey)).toBe(false);
-      expect(dismissCtxRef.current?.resolvedRecords?.has(authIdKey)).toBe(true);
+      expect([getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-rb', 'evt-rb-fail', reloadedAfterRollback), getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-rb', 'evt-rb-auth', reloadedAfterRollback), dismissCtxRef.current?.resolvedRecords?.has(failIdKey), dismissCtxRef.current?.resolvedRecords?.has(authIdKey)]).toEqual([undefined, 'answered', false, true]);
     });
   });
-
   it('R4: keeps live tool.result & history answeredIdentities canonical, matches immediate local cancel for pipe/201B, and forwards both IDs on send-as-message', async () => {
-    const { ASK_QUESTION_DISMISS_STORAGE_KEY, buildResolvedRecordsFromPersistedClosures, buildAskQuestionDismissScope, getPendingQuestionIdentityKey, loadPersistedAskDismissals } = await import('../src/ask-question-dismiss.js');
+    const { ASK_QUESTION_DISMISS_STORAGE_KEY, buildResolvedRecordsFromPersistedClosures, buildAskQuestionDismissScope, getPendingQuestionIdentityKey, loadPersistedAskDismissals, persistAskQuestionDismissal } = await import('../src/ask-question-dismiss.js');
+    cleanup(); wsInstances.length = 0; globalTaskAskResolvedListeners.clear(); dismissCtxRef.current = null;
     localStorage.removeItem(ASK_QUESTION_DISMISS_STORAGE_KEY);
     const { App } = await import('../src/app.js');
     render(<App />);
     await waitFor(() => expect(wsInstances.length).toBeGreaterThan(0));
     await waitFor(() => expect(dismissCtxRef.current?.resolveForServer).toBeTypeOf('function'));
+    await waitFor(() => expect(globalTaskAskResolvedListeners.size).toBeGreaterThan(0));
     const ws = wsInstances[wsInstances.length - 1]!;
     const scopeA = buildAskQuestionDismissScope('user-a', 'srv-a')!;
     const scopeB = buildAskQuestionDismissScope('user-a', 'srv-b')!;
-
     // 1. Live tool.result on (tu-live-tr, evt-live-1) persists canonical pair only (no bare tool: key).
     act(() => {
       ws.emitMessage({ type: 'timeline.event', event: { eventId: 'evt-live-1', sessionId: 'deck_b_brain', type: 'ask.question', ts: Date.now(), payload: { toolUseId: 'tu-live-tr', nonBlocking: true, questions: [{ question: 'Live TR?', options: [{ label: 'Yes' }] }] } } });
       ws.emitMessage({ type: 'timeline.event', event: { eventId: 'tr-live-1', sessionId: 'deck_b_brain', type: 'tool.result', ts: Date.now() + 1, payload: { toolCallId: 'tu-live-tr', output: 'User has answered your questions: "Live TR?"="Yes"' } } });
     });
-    await waitFor(() => {
-      const persisted = loadPersistedAskDismissals(scopeA);
-      expect(persisted.get(getPendingQuestionIdentityKey('deck_b_brain', 'tu-live-tr', 'evt-live-1'))).toBe('answered');
-      expect(persisted.has('deck_b_brain\0tool:tu-live-tr')).toBe(false);
-    });
+    await waitFor(() => { const p = loadPersistedAskDismissals(scopeA); expect([p.get(getPendingQuestionIdentityKey('deck_b_brain', 'tu-live-tr', 'evt-live-1')), p.has('deck_b_brain\0tool:tu-live-tr')]).toEqual(['answered', false]); });
     // 2. reconcilePendingQuestionsFromHistory persists answeredIdentities only, leaving sibling evt-h2 pending after reload.
-    act(() => {
-      dismissCtxRef.current?.reconcile?.('deck_b_brain', { trailing: null, asyncQuestions: [], seenIdentities: new Set(), answeredToolIds: new Set(['tu-hist-r4']), answeredIdentities: [{ toolUseId: 'tu-hist-r4', eventId: 'evt-h1' }], completedToolIds: new Set(), latestHumanTerminalTs: null, latestAssistantTerminalTs: null });
-    });
-    await waitFor(() => {
-      const persisted = loadPersistedAskDismissals(scopeA);
-      expect(persisted.get(getPendingQuestionIdentityKey('deck_b_brain', 'tu-hist-r4', 'evt-h1'))).toBe('answered');
-      expect(persisted.has('deck_b_brain\0tool:tu-hist-r4')).toBe(false);
-      expect(getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-hist-r4', 'evt-h2', buildResolvedRecordsFromPersistedClosures(persisted))).toBeUndefined();
-    });
+    act(() => { dismissCtxRef.current?.reconcile?.('deck_b_brain', { trailing: null, asyncQuestions: [], seenIdentities: new Set(), answeredToolIds: new Set(['tu-hist-r4']), answeredIdentities: [{ toolUseId: 'tu-hist-r4', eventId: 'evt-h1' }], completedToolIds: new Set(), latestHumanTerminalTs: null, latestAssistantTerminalTs: null }); });
+    await waitFor(() => { const p = loadPersistedAskDismissals(scopeA); expect([p.get(getPendingQuestionIdentityKey('deck_b_brain', 'tu-hist-r4', 'evt-h1')), p.has('deck_b_brain\0tool:tu-hist-r4'), getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-hist-r4', 'evt-h2', buildResolvedRecordsFromPersistedClosures(p))]).toEqual(['answered', false, undefined]); });
     // 3. Immediate local cancel (before reload) for pipe & 201B on primary and secondary servers.
     const long201 = 'e'.repeat(201);
     act(() => { dismissCtxRef.current?.dismissInline?.('deck_b_brain', 'tu-pipe-r4', 'q|1'); dismissCtxRef.current?.resolveForServer?.('srv-b', 'user-a')?.dismissInline?.('deck_b_brain', 'tu-201-r4', long201); });
-    await waitFor(() => {
-      const sec = dismissCtxRef.current?.resolveForServer?.('srv-b', 'user-a');
-      expect([getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-pipe-r4', 'q|1', dismissCtxRef.current?.resolvedRecords as never), getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-pipe-r4', 'q|2', dismissCtxRef.current?.resolvedRecords as never), getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-201-r4', long201, sec?.resolvedRecords as never), getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-201-r4', 'f'.repeat(201), loadPersistedAskDismissals(scopeB) as never)]).toEqual(['inline_dismissed', undefined, 'inline_dismissed', undefined]);
-    });
+    await waitFor(() => { const sec = dismissCtxRef.current?.resolveForServer?.('srv-b', 'user-a'); expect([getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-pipe-r4', 'q|1', dismissCtxRef.current?.resolvedRecords as never), getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-pipe-r4', 'q|2', dismissCtxRef.current?.resolvedRecords as never), getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-201-r4', long201, sec?.resolvedRecords as never), getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-201-r4', 'f'.repeat(201), loadPersistedAskDismissals(scopeB) as never)]).toEqual(['inline_dismissed', undefined, 'inline_dismissed', undefined]); });
     // 4. AskAnswerFailedDialog send-as-message forwards BOTH askToolUseId and askQuestionEventId.
-    ws.sendSessionMessage.mockClear();
-    ws.askAnswer.mockReturnValueOnce({ ok: true, commandId: 'cmd-sam-1' });
+    ws.sendSessionMessage.mockClear(); ws.askAnswer.mockReturnValueOnce({ ok: true, commandId: 'cmd-sam-1' });
     act(() => { ws.emitMessage({ type: 'timeline.event', event: { eventId: 'evt-sam-1', sessionId: 'deck_b_brain', type: 'ask.question', ts: Date.now(), payload: { toolUseId: 'tu-sam-1', questions: [{ question: 'SAM?', options: [{ label: 'Go' }] }] } } }); });
     await waitFor(() => expect(screen.getByTestId('ask-card-tu-sam-1')).toBeTruthy());
     act(() => { fireEvent.click(screen.getByTestId('answer-btn-tu-sam-1')); });
@@ -1978,7 +1949,11 @@ describe('AskQuestion cross-server & secondary-pane sync', () => {
     await waitFor(() => expect(screen.getByText('askQuestion.answerFailed.sendAsMessage')).toBeTruthy());
     act(() => { fireEvent.click(screen.getByText('askQuestion.answerFailed.sendAsMessage')); });
     expect(ws.sendSessionMessage).toHaveBeenCalledWith('deck_b_brain', 'Pick A', { askToolUseId: 'tu-sam-1', askQuestionEventId: 'evt-sam-1' });
-    // 5. Legacy live user.message echo (both orders vs dual-ID resolved) & standalone echo never persist bare tool: key.
+    // 5. R5+R6: Live legacy echoes, secondary/snapshot/ack tool-only-then-dual-ID & dirty upgrades never leave bare or tool: aliases.
+    persistAskQuestionDismissal(scopeB, 'deck_b_brain\0t-r6-dirty', 'answered');
+    persistAskQuestionDismissal(scopeB, 'deck_b_brain\0tool:t-r6-dirty', 'answered');
+    const r6Ts = 5_000;
+    const emitSec = (frame: Record<string, unknown>) => { for (const fn of [...globalTaskAskResolvedListeners]) fn({ type: ASK_ANSWER_RESOLVED_MSG, serverId: 'srv-b', sessionName: 'deck_b_brain', resolvedAt: r6Ts, ...frame }); };
     act(() => {
       const now = Date.now();
       ws.emitMessage({ type: 'timeline.event', event: { eventId: 'evt-r5-a1', sessionId: 'deck_b_brain', type: 'ask.question', ts: now, payload: { toolUseId: 'tu-r5-a', nonBlocking: true, questions: [{ question: 'R5A?', options: [{ label: 'Yes' }] }] } } });
@@ -1988,11 +1963,27 @@ describe('AskQuestion cross-server & secondary-pane sync', () => {
       ws.emitMessage({ type: 'timeline.event', event: { eventId: 'u-r5-b', sessionId: 'deck_b_brain', type: 'user.message', ts: now + 1, payload: { text: 'No', askToolUseId: 'tu-r5-b' } } });
       ws.emitMessage({ type: ASK_ANSWER_RESOLVED_MSG, sessionName: 'deck_b_brain', toolUseId: 'tu-r5-b', eventId: 'evt-r5-b1', answer: 'No', disposition: 'answered', resolvedAt: now });
       ws.emitMessage({ type: 'timeline.event', event: { eventId: 'u-r5-solo', sessionId: 'deck_b_brain', type: 'user.message', ts: now, payload: { text: 'Solo', askToolUseId: 'tu-r5-solo' } } });
+      emitSec({ toolUseId: 't-audit', answer: 'Yes', disposition: 'answered' });
+      emitSec({ toolUseId: 't-audit', eventId: 'q1', answer: 'Yes', disposition: 'answered' });
+      emitSec({ toolUseId: 't-r6-dirty', eventId: 'q1', answer: 'Clean', disposition: 'answered' });
+      ws.emitMessage({ type: ASK_ANSWER_RESOLVED_SNAPSHOT_MSG, serverId: 'srv-a', items: [{ sessionName: 'deck_b_brain', toolUseId: 't-r6-snap', answer: 'SnapAns', disposition: 'answered', resolvedAt: r6Ts }] });
+      ws.emitMessage({ type: ASK_ANSWER_RESOLVED_SNAPSHOT_MSG, serverId: 'srv-a', items: [{ sessionName: 'deck_b_brain', toolUseId: 't-r6-snap', eventId: 'q1', disposition: 'answered', resolvedAt: r6Ts }] });
+      ws.emitMessage({ type: 'command.ack', commandId: 'cmd-r6-ack', session: 'deck_b_brain', status: 'accepted', askToolUseId: 't-r6-ack' });
+      ws.emitMessage({ type: ASK_ANSWER_RESOLVED_MSG, sessionName: 'deck_b_brain', toolUseId: 't-r6-ack', eventId: 'q1', answer: 'AckYes', disposition: 'answered', resolvedAt: r6Ts });
+      ws.emitMessage({ type: ASK_ANSWER_RESOLVED_MSG, sessionName: 'deck_b_brain', toolUseId: 't-r6-stage', answer: 'Staged', disposition: 'answered', resolvedAt: 2_000 });
+      ws.emitMessage({ type: 'timeline.event', event: { eventId: 'q1', sessionId: 'deck_b_brain', type: 'ask.question', ts: 1_500, payload: { toolUseId: 't-r6-stage', nonBlocking: true, questions: [{ question: 'StagedQ1?', options: [{ label: 'Staged' }] }] } } });
+      ws.emitMessage({ type: 'timeline.event', event: { eventId: 'q2', sessionId: 'deck_b_brain', type: 'ask.question', ts: 2_500, payload: { toolUseId: 't-r6-stage', nonBlocking: true, questions: [{ question: 'LaterQ2?', options: [{ label: 'No' }] }] } } });
     });
     await waitFor(() => {
-      const p = loadPersistedAskDismissals(scopeA); const r = buildResolvedRecordsFromPersistedClosures(p);
-      for (const id of ['tu-r5-a', 'tu-r5-b', 'tu-r5-solo']) expect(p.has(`deck_b_brain\0tool:${id}`)).toBe(false);
-      expect([getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-r5-a', 'evt-r5-a2', r), getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-r5-b', 'evt-r5-b2', r), getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-r5-a', 'evt-r5-a2', dismissCtxRef.current?.resolvedRecords as never), getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-r5-b', 'evt-r5-b2', dismissCtxRef.current?.resolvedRecords as never)]).toEqual([undefined, undefined, undefined, undefined]);
+      const pA = loadPersistedAskDismissals(scopeA); const rA = buildResolvedRecordsFromPersistedClosures(pA);
+      const pB = loadPersistedAskDismissals(scopeB); const rB = buildResolvedRecordsFromPersistedClosures(pB);
+      const secB = dismissCtxRef.current?.resolveForServer?.('srv-b', 'user-a');
+      for (const id of ['tu-r5-a', 'tu-r5-b', 'tu-r5-solo', 't-r6-snap', 't-r6-ack', 't-r6-stage']) expect([pA.has(`deck_b_brain\0${id}`), pA.has(`deck_b_brain\0tool:${id}`)]).toEqual([false, false]);
+      for (const id of ['t-audit', 't-r6-dirty']) expect([pB.has(`deck_b_brain\0${id}`), pB.has(`deck_b_brain\0tool:${id}`), getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', id, 'q1', rB), getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', id, 'q2', rB), getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', id, 'q2', secB?.resolvedRecords as never)]).toEqual([false, false, 'answered', undefined, undefined]);
+      for (const id of ['t-r6-snap', 't-r6-ack', 't-r6-stage']) expect([getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', id, 'q1', rA), getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', id, 'q2', rA), getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', id, 'q2', dismissCtxRef.current?.resolvedRecords as never)]).toEqual(['answered', undefined, undefined]);
+      expect(dismissCtxRef.current?.submittedAnswers?.get(getPendingQuestionIdentityKey('deck_b_brain', 't-r6-snap', 'q1'))).toBe('SnapAns');
+      expect(dismissCtxRef.current?.submittedAnswers?.get(getPendingQuestionKey('deck_b_brain', 't-r6-snap', 'q1'))).toBe('SnapAns');
+      expect([getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-r5-a', 'evt-r5-a2', rA), getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-r5-b', 'evt-r5-b2', rA), getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-r5-a', 'evt-r5-a2', dismissCtxRef.current?.resolvedRecords as never), getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-r5-b', 'evt-r5-b2', dismissCtxRef.current?.resolvedRecords as never)]).toEqual([undefined, undefined, undefined, undefined]);
     });
   });
 });

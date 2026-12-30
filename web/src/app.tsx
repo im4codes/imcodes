@@ -408,11 +408,13 @@ import {
   resolveLegacyToolOnlyAskTarget,
   shouldDismissBlockingQuestionOnUserMessage,
   shouldDismissPendingQuestion,
+  stripLegacyBareToolAliases,
   upsertAskQuestionResolvedRecord,
   upsertAskQuestionResolvedRecordByTrackKey,
   type AskQuestionDismissContextValue,
   type AskQuestionDisposition,
   type AskQuestionResolvedRecord,
+  type PendingLegacyToolResolution,
 } from './ask-question-dismiss.js';
 import { AskAnswerTracker, type AskAnswerFailure } from './ask-answer-tracker.js';
 import { AskAnswerFailedDialog } from './components/AskAnswerFailedDialog.js';
@@ -8960,6 +8962,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const submittedAnswersRef = useRef(new Map<string, ReadonlyMap<string, string>>());
   const authoritativeQuestionsRef = useRef(new Map<string, ReadonlySet<string>>());
   const resolvedRecordsRef = useRef(new Map<string, ReadonlyMap<string, AskQuestionResolvedRecord>>());
+  // Truly unmatched tool-only legacy resolutions staged in memory per account+server
+  // until upgraded by a dual-ID frame or unique preceding question (never persisted as bare keys).
+  const pendingLegacyToolResolutionsRef = useRef(new Map<string, Map<string, PendingLegacyToolResolution>>());
   // Inferred blocking-only suppressions caused by plain unattributed user.message before idle.
   // Never blocks promoted (nonBlocking: true) prompts or explicit inline answerability.
   const blockingSuppressedQuestionsRef = useRef(new Map<string, Set<string>>());
@@ -11802,6 +11807,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       submittedAnswersRef.current.clear();
       authoritativeQuestionsRef.current.clear();
       resolvedRecordsRef.current.clear();
+      pendingLegacyToolResolutionsRef.current.clear();
       blockingSuppressedQuestionsRef.current.clear();
       historyPendingKeysRef.current.clear();
       setDismissedQuestionsRev((rev) => rev + 1);
@@ -13887,8 +13893,80 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const effectiveAccountUserId = accountUserIdOverride !== undefined
       ? accountUserIdOverride
       : activeAskAccountUserIdRef.current;
+    const targetScope = buildAskQuestionDismissScope(effectiveAccountUserId, resolvedServerId);
     const isCurrentTarget = resolvedServerId === (selectedServerIdRef.current ?? '')
       && (effectiveAccountUserId ?? null) === (activeAskAccountUserIdRef.current ?? null);
+    const legacyToolKey = resolvedToolUseId ? `${resolvedSessionName}\0${resolvedToolUseId}` : '';
+    const resolvedAnswerRaw = typeof item.answer === 'string' ? item.answer.trim() : '';
+    const incomingDisposition = item.disposition === 'dismissed' ? 'dismissed' : 'answered';
+    const incomingClosureDisposition: AskQuestionDisposition = incomingDisposition === 'dismissed' ? 'inline_dismissed' : incomingDisposition;
+    const incomingResolvedAt = typeof item.resolvedAt === 'number' && Number.isFinite(item.resolvedAt) ? item.resolvedAt : undefined;
+    const isIncognitoTarget = isIncognitoTimelineSession(resolvedServerId, resolvedSessionName)
+      || (isCurrentTarget && (
+        subSessionsRef.current.some((s) => s.sessionName === resolvedSessionName && s.incognito === true)
+        || sessionsRef.current.some((s) => s.name === resolvedSessionName && s.incognito === true)
+      ));
+
+    const clearResolvedNotifications = (effEventId?: string): void => {
+      void clearDeliveredAskQuestionNotifications({
+        serverId: resolvedServerId,
+        session: resolvedSessionName,
+        ...(resolvedToolUseId ? { toolUseId: resolvedToolUseId } : {}),
+        ...(effEventId ? { eventId: effEventId } : {}),
+        ...(resolvedQuestionEventIdHash ? { questionEventIdHash: resolvedQuestionEventIdHash } : {}),
+      });
+      void dismissNativeProResolvedAsk({
+        serverId: resolvedServerId,
+        sessionName: resolvedSessionName,
+        ...(resolvedToolUseId ? { toolUseId: resolvedToolUseId } : {}),
+        ...(effEventId ? { eventId: effEventId } : {}),
+        ...(resolvedQuestionEventIdHash ? { questionEventIdHash: resolvedQuestionEventIdHash } : {}),
+        ...(incomingResolvedAt !== undefined ? { resolvedAt: incomingResolvedAt } : {}),
+      });
+      closeDesktopAskNotification({
+        serverId: resolvedServerId,
+        session: resolvedSessionName,
+        ...(resolvedToolUseId ? { toolUseId: resolvedToolUseId } : {}),
+        ...(effEventId ? { eventId: effEventId } : {}),
+        ...(resolvedQuestionEventIdHash ? { questionEventIdHash: resolvedQuestionEventIdHash } : {}),
+      });
+    };
+
+    const consumeStagedLegacyResolution = (): PendingLegacyToolResolution | undefined => {
+      if (!targetScope || !legacyToolKey) return undefined;
+      const scopeMap = pendingLegacyToolResolutionsRef.current.get(targetScope);
+      if (!scopeMap) return undefined;
+      const staged = scopeMap.get(legacyToolKey);
+      if (staged) {
+        scopeMap.delete(legacyToolKey);
+        if (scopeMap.size === 0) pendingLegacyToolResolutionsRef.current.delete(targetScope);
+      }
+      return staged;
+    };
+
+    const stripLegacyAliasesForUpgrade = (canonicalKey?: string): void => {
+      if (!targetScope || !resolvedToolUseId) return;
+      const curRecords = resolvedRecordsRef.current.get(targetScope);
+      const hasOtherSibling = Boolean(
+        canonicalKey && hasOtherAskRecordForTool(curRecords, resolvedSessionName, resolvedToolUseId, [canonicalKey]),
+      );
+      const stripped = stripLegacyBareToolAliases({
+        scope: targetScope,
+        sessionName: resolvedSessionName,
+        toolUseId: resolvedToolUseId,
+        resolvedRecords: curRecords,
+        closedQuestions: dismissedQuestionsRef.current.get(targetScope),
+        ...(hasOtherSibling ? { submittedAnswers: submittedAnswersRef.current.get(targetScope) } : {}),
+        authoritativeQuestions: authoritativeQuestionsRef.current.get(targetScope),
+        removePersisted: !isIncognitoTarget,
+      });
+      if (stripped.resolvedRecords) resolvedRecordsRef.current.set(targetScope, stripped.resolvedRecords);
+      if (stripped.closedQuestions) dismissedQuestionsRef.current.set(targetScope, stripped.closedQuestions);
+      if (stripped.submittedAnswers) submittedAnswersRef.current.set(targetScope, stripped.submittedAnswers);
+      if (stripped.authoritativeQuestions) authoritativeQuestionsRef.current.set(targetScope, stripped.authoritativeQuestions);
+    };
+
+    let stagedLegacyForUpgrade: PendingLegacyToolResolution | undefined;
     if (resolvedToolUseId && !resolvedEventId && !resolvedQuestionEventIdHash) {
       const metaCandidates = isCurrentTarget
         ? [...askQuestionMetaByKeyRef.current.values()].filter(
@@ -13904,37 +13982,137 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (attributed.kind === 'event') {
         resolvedEventId = attributed.eventId;
       } else if (attributed.kind === 'skip') {
+        consumeStagedLegacyResolution();
+        return;
+      } else {
+        // Truly unmatched tool-only confirmation: never persist a bare tool key that
+        // could match future sibling events sharing `toolUseId`. Stage strictly in
+        // memory scoped to account+server+session+toolUseId until upgraded.
+        clearResolvedNotifications();
+        if (targetScope && legacyToolKey) {
+          let scopeMap = pendingLegacyToolResolutionsRef.current.get(targetScope);
+          if (!scopeMap) {
+            scopeMap = new Map();
+            pendingLegacyToolResolutionsRef.current.set(targetScope, scopeMap);
+          }
+          const prevStaged = scopeMap.get(legacyToolKey);
+          const mergedDisp: AskQuestionDisposition = (prevStaged?.disposition === 'answered' || incomingClosureDisposition === 'answered')
+            ? 'answered'
+            : 'inline_dismissed';
+          const mergedAnswer = resolvedAnswerRaw || prevStaged?.answer;
+          const mergedResolvedAt = incomingResolvedAt !== undefined && prevStaged?.resolvedAt !== undefined
+            ? Math.max(incomingResolvedAt, prevStaged.resolvedAt)
+            : (incomingResolvedAt ?? prevStaged?.resolvedAt);
+          scopeMap.delete(legacyToolKey);
+          scopeMap.set(legacyToolKey, {
+            sessionName: resolvedSessionName,
+            toolUseId: resolvedToolUseId,
+            ...(mergedAnswer ? { answer: mergedAnswer } : {}),
+            disposition: mergedDisp,
+            ...(mergedResolvedAt !== undefined ? { resolvedAt: mergedResolvedAt } : {}),
+          });
+          while (scopeMap.size > 512) {
+            const oldest = scopeMap.keys().next().value;
+            if (oldest === undefined) break;
+            scopeMap.delete(oldest);
+          }
+        }
+        if (isCurrentTarget) {
+          setPendingQuestions((prev) => {
+            const openCandidates = [
+              ...prev.filter((p) => p.sessionName === resolvedSessionName && p.toolUseId.trim() === resolvedToolUseId),
+              ...metaCandidates,
+            ];
+            const rechecked = resolveLegacyToolOnlyAskTarget({
+              sessionName: resolvedSessionName,
+              toolUseId: resolvedToolUseId,
+              openQuestions: openCandidates,
+              resolvedRecords: getResolvedRecordsForServer(resolvedServerId, effectiveAccountUserId),
+            });
+            if (rechecked.kind === 'skip') {
+              consumeStagedLegacyResolution();
+              return prev;
+            }
+            if (rechecked.kind === 'event') {
+              const upgraded = consumeStagedLegacyResolution();
+              const effAnswer = resolvedAnswerRaw || upgraded?.answer || '';
+              const effClosureDisp: AskQuestionDisposition = (upgraded?.disposition === 'answered' || incomingClosureDisposition === 'answered')
+                ? 'answered'
+                : 'inline_dismissed';
+              stripLegacyAliasesForUpgrade(getPendingQuestionIdentityKey(resolvedSessionName, resolvedToolUseId, rechecked.eventId));
+              const upgradedIdKey = getPendingQuestionIdentityKey(resolvedSessionName, resolvedToolUseId, rechecked.eventId);
+              const upgradedCardKey = getPendingQuestionKey(resolvedSessionName, resolvedToolUseId, rechecked.eventId);
+              pendingNotificationClearsRef.current.delete(JSON.stringify([resolvedServerId, resolvedSessionName, upgradedCardKey]));
+              if (effClosureDisp === 'answered' && effAnswer) {
+                recordSubmittedQuestionAnswer(resolvedServerId, resolvedSessionName, resolvedToolUseId, rechecked.eventId, effAnswer, true, true, effectiveAccountUserId);
+              } else {
+                markAuthoritativeQuestion(resolvedServerId, resolvedSessionName, resolvedToolUseId, rechecked.eventId, true, effectiveAccountUserId);
+              }
+              recordQuestionClosures(resolvedSessionName, [upgradedIdKey], effClosureDisp, true, resolvedServerId, effectiveAccountUserId, upgradedCardKey !== upgradedIdKey ? [upgradedCardKey] : undefined);
+              askAnswerTrackerRef.current?.cancelMatchingQuestion({ serverId: resolvedServerId, sessionName: resolvedSessionName, toolUseId: resolvedToolUseId, eventId: rechecked.eventId });
+              setAskAnswerFailure((f) => {
+                if (!f || f.sessionName !== resolvedSessionName) return f;
+                if (f.serverId && f.serverId !== resolvedServerId) return f;
+                return matchesAskQuestionIdentity({ toolUseId: f.toolUseId, eventId: f.eventId }, { toolUseId: resolvedToolUseId, eventId: rechecked.eventId }) ? null : f;
+              });
+              historyPendingKeysRef.current.delete(upgradedCardKey);
+              pendingQuestionAtMapRef.current.delete(upgradedCardKey);
+              pendingQuestionEventTsMapRef.current.delete(upgradedCardKey);
+              askQuestionMetaByKeyRef.current.delete(upgradedCardKey);
+              const next = prev.filter((p) => p.sessionName !== resolvedSessionName || !matchesAskQuestionIdentity({ toolUseId: p.toolUseId, eventId: p.eventId }, { toolUseId: resolvedToolUseId, eventId: rechecked.eventId }));
+              return next.length === prev.length ? prev : next;
+            }
+            const hasEventlessOpen = openCandidates.some((c) => !c.eventId?.trim());
+            if (!hasEventlessOpen) return prev;
+            const hasEventlessPrev = prev.some((p) => p.sessionName === resolvedSessionName && p.toolUseId.trim() === resolvedToolUseId && !p.eventId?.trim());
+            if (hasEventlessPrev) {
+              askAnswerTrackerRef.current?.cancelMatchingQuestion({ serverId: resolvedServerId, sessionName: resolvedSessionName, toolUseId: resolvedToolUseId });
+              setAskAnswerFailure((f) => {
+                if (!f || f.sessionName !== resolvedSessionName || f.eventId?.trim()) return f;
+                if (f.serverId && f.serverId !== resolvedServerId) return f;
+                return f.toolUseId.trim() === resolvedToolUseId ? null : f;
+              });
+            }
+            const legacyCardKey = getPendingQuestionKey(resolvedSessionName, resolvedToolUseId);
+            recordQuestionClosures(resolvedSessionName, [], incomingClosureDisposition, true, resolvedServerId, effectiveAccountUserId, [legacyCardKey]);
+            if (targetScope && incomingClosureDisposition === 'answered' && resolvedAnswerRaw) {
+              const prevSub = submittedAnswersRef.current.get(targetScope);
+              if (prevSub?.get(legacyCardKey) !== resolvedAnswerRaw) {
+                const nextSub = new Map(prevSub);
+                nextSub.set(legacyCardKey, resolvedAnswerRaw);
+                submittedAnswersRef.current.set(targetScope, nextSub);
+              }
+            }
+            historyPendingKeysRef.current.delete(legacyCardKey);
+            pendingQuestionAtMapRef.current.delete(legacyCardKey);
+            pendingQuestionEventTsMapRef.current.delete(legacyCardKey);
+            askQuestionMetaByKeyRef.current.delete(legacyCardKey);
+            const next = prev.filter((p) => p.sessionName !== resolvedSessionName || p.toolUseId.trim() !== resolvedToolUseId || Boolean(p.eventId?.trim()));
+            return next.length === prev.length ? prev : next;
+          });
+        }
         return;
       }
     }
+    if (resolvedToolUseId && (resolvedEventId || resolvedQuestionEventIdHash)) {
+      stagedLegacyForUpgrade = consumeStagedLegacyResolution();
+      const canonicalUpgradeKey = getPendingQuestionIdentityKey(
+        resolvedSessionName,
+        resolvedToolUseId,
+        resolvedEventId || undefined,
+        resolvedQuestionEventIdHash || undefined,
+      );
+      stripLegacyAliasesForUpgrade(canonicalUpgradeKey);
+    }
     const hasInlineIdentity = hasPendingQuestionIdentity(resolvedToolUseId, resolvedEventId || undefined);
     if (!hasInlineIdentity && !resolvedQuestionEventIdHash) return;
-    const resolvedAnswer = typeof item.answer === 'string' ? item.answer.trim() : '';
-    const disposition = item.disposition === 'dismissed' ? 'dismissed' : 'answered';
-    const closureDisposition: AskQuestionDisposition = disposition === 'dismissed' ? 'inline_dismissed' : disposition;
+    const resolvedAnswer = resolvedAnswerRaw || stagedLegacyForUpgrade?.answer || '';
+    const closureDisposition: AskQuestionDisposition = (stagedLegacyForUpgrade?.disposition === 'answered' || incomingClosureDisposition === 'answered')
+      ? 'answered'
+      : 'inline_dismissed';
+    const disposition = closureDisposition === 'inline_dismissed' ? 'dismissed' : 'answered';
 
-    void clearDeliveredAskQuestionNotifications({
-      serverId: resolvedServerId,
-      session: resolvedSessionName,
-      ...(resolvedToolUseId ? { toolUseId: resolvedToolUseId } : {}),
-      ...(resolvedEventId ? { eventId: resolvedEventId } : {}),
-      ...(resolvedQuestionEventIdHash ? { questionEventIdHash: resolvedQuestionEventIdHash } : {}),
-    });
-    void dismissNativeProResolvedAsk({
-      serverId: resolvedServerId,
-      sessionName: resolvedSessionName,
-      ...(resolvedToolUseId ? { toolUseId: resolvedToolUseId } : {}),
-      ...(resolvedEventId ? { eventId: resolvedEventId } : {}),
-      ...(resolvedQuestionEventIdHash ? { questionEventIdHash: resolvedQuestionEventIdHash } : {}),
-      ...(typeof item.resolvedAt === 'number' && Number.isFinite(item.resolvedAt) ? { resolvedAt: item.resolvedAt } : {}),
-    });
-    closeDesktopAskNotification({
-      serverId: resolvedServerId,
-      session: resolvedSessionName,
-      ...(resolvedToolUseId ? { toolUseId: resolvedToolUseId } : {}),
-      ...(resolvedEventId ? { eventId: resolvedEventId } : {}),
-      ...(resolvedQuestionEventIdHash ? { questionEventIdHash: resolvedQuestionEventIdHash } : {}),
-    });
+    clearResolvedNotifications(resolvedEventId || undefined);
 
     // Hash-only resolved frames (when oversized inline eventId was omitted for PG NOTIFY bounds)
     // persist closure under `eventHash:<digest>` in the target account+server scope and dismiss
@@ -14314,7 +14492,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
     }
     const unattributedAnsweredToolIds: string[] = [];
-    if (answeredIdentities !== undefined && answeredToolIds && answeredToolIds.size > 0) {
+    if (answeredToolIds && answeredToolIds.size > 0) {
       for (const tidRaw of answeredToolIds) {
         const tid = typeof tidRaw === 'string' ? tidRaw.trim() : '';
         if (!tid || coveredAnsweredToolIds.has(tid)) continue;
@@ -14365,24 +14543,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 ...(pendingEntry.toolUseId ? { toolUseId: pendingEntry.toolUseId } : {}),
                 ...(pendingEntry.eventId ? { eventId: pendingEntry.eventId } : {}),
               });
-            }
-          }
-        }
-      }
-    } else if (answeredToolIds && answeredToolIds.size > 0) {
-      for (const answeredId of answeredToolIds) {
-        if (!answeredId) continue;
-        const key = getPendingQuestionKey(sessionName, answeredId);
-        if (dismissedMap?.get(key) !== 'answered') {
-          newlyAnsweredTargets.push({ toolUseId: answeredId });
-        }
-        keysToRecord.push(key);
-        askQuestionMetaByKeyRef.current.delete(key);
-        if (selectedServerIdRef.current) {
-          for (const [pendingKey, pendingEntry] of [...pendingNotificationClearsRef.current.entries()]) {
-            if (pendingEntry.serverId === selectedServerIdRef.current && pendingEntry.sessionName === sessionName && pendingEntry.toolUseId === answeredId) {
-              pendingNotificationClearsRef.current.delete(pendingKey);
-              newlyAnsweredTargets.push({ toolUseId: answeredId, ...(pendingEntry.eventId ? { eventId: pendingEntry.eventId } : {}) });
             }
           }
         }
@@ -14591,7 +14751,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 { toolUseId: pq.toolUseId, eventId: pq.eventId },
                 id,
               ))
-            : (trimmedToolId && answeredToolIds?.has(trimmedToolId)))
+            : false)
           || attributedUnattributedEvents.some((id) => (
             id.eventId
               ? matchesAskQuestionIdentity({ toolUseId: pq.toolUseId, eventId: pq.eventId }, id)
@@ -16531,7 +16691,29 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           if (nonBlockingAsk) {
             clearBlockingSuppression(targetServerId, cardKey);
           }
-          const isDismissed = Boolean(
+          const liveEventTs = typeof event.ts === 'number' && Number.isFinite(event.ts) ? event.ts : undefined;
+          let upgradedFromStagedLegacy = false;
+          if (toolUseId && eventId && liveEventTs !== undefined) {
+            const liveScope = buildAskQuestionDismissScope(activeAskAccountUserIdRef.current, targetServerId);
+            const liveLegacyKey = `${event.sessionId}\0${toolUseId}`;
+            const staged = liveScope ? pendingLegacyToolResolutionsRef.current.get(liveScope)?.get(liveLegacyKey) : undefined;
+            const liveRecords = getResolvedRecordsForServer(targetServerId);
+            const hasExistingEventAware = Boolean(
+              liveRecords && [...liveRecords.values()].some((r) => r.sessionName === event.sessionId && r.toolUseId === toolUseId && (r.eventId || r.questionEventIdHash)),
+            );
+            if (staged && !hasExistingEventAware && staged.resolvedAt !== undefined && liveEventTs <= staged.resolvedAt) {
+              upgradedFromStagedLegacy = true;
+              applyResolvedAskQuestionRef.current(targetServerId, {
+                sessionName: event.sessionId,
+                toolUseId,
+                eventId,
+                ...(staged.answer ? { answer: staged.answer } : {}),
+                disposition: staged.disposition === 'inline_dismissed' ? 'dismissed' : 'answered',
+                resolvedAt: staged.resolvedAt,
+              });
+            }
+          }
+          const isDismissed = upgradedFromStagedLegacy || Boolean(
             getPendingQuestionClosureDisposition(
               getDismissedQuestionsForServer(targetServerId),
               event.sessionId,
@@ -16542,7 +16724,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             || (!nonBlockingAsk && getBlockingSuppressedForServer(targetServerId)?.has(cardKey)),
           );
           const suppressAskPopup = isStaleLiveAskQuestionEvent(event);
-          const liveEventTs = typeof event.ts === 'number' && Number.isFinite(event.ts) ? event.ts : undefined;
           if (!suppressAskPopup && !isDismissed) {
             upsertAskQuestionMeta(event.sessionId, toolUseId, eventId, nonBlockingAsk, liveEventTs, Date.now(), {
               askKind,
