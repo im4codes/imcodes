@@ -409,6 +409,37 @@ export const slackChannelPlugin: ServerChannelPlugin = {
     }
   },
 
+  async acknowledgeAction(action: ChannelApprovalAction, text: string, ctx: ServerChannelPluginContext): Promise<void> {
+    if (!text.trim()) return;
+    const fetchImpl = ctx.fetchImpl ?? fetch;
+    const raw = action.raw as { response_url?: unknown } | undefined;
+    const allowHttpHook = Boolean((ctx.bot.config.apiBaseUrl ?? '').startsWith('http://'));
+    if (
+      typeof raw?.response_url === 'string'
+      && (raw.response_url.startsWith('https://') || (allowHttpHook && raw.response_url.startsWith('http://')))
+    ) {
+      const res = await fetchImpl(raw.response_url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ response_type: 'in_channel', replace_original: false, text }),
+        signal: AbortSignal.timeout(10_000),
+      }).catch(() => null);
+      if (res?.ok) return;
+    }
+    const botToken = (ctx.bot.config.botToken ?? '').trim();
+    if (!botToken) return;
+    await fetchImpl(`${resolveApiBase(ctx.bot.config)}/chat.postMessage`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${botToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        channel: action.channelId,
+        text,
+        ...(action.threadId || action.replyToId ? { thread_ts: action.threadId || action.replyToId } : {}),
+      }),
+      signal: AbortSignal.timeout(10_000),
+    }).catch(() => {});
+  },
+
   async testConnection(ctx: ServerChannelPluginContext): Promise<ChannelTestResult> {
     if (ctx.bot.transport === CHANNEL_TRANSPORTS.OUTBOUND_ONLY) {
       return ctx.bot.config.webhookUrl

@@ -25,9 +25,10 @@ import type {
 import { sanitizeChannelError } from '../security.js';
 import {
   decryptWeComMessage,
-  extractWeComXmlTag,
+  parseDecryptedWeComPayload,
   parseWeComEncryptedEnvelope,
   verifyWeComSignature,
+  type WeComMessageFields,
 } from './wecom-crypt.js';
 
 const WECOM_API_DEFAULT = 'https://qyapi.weixin.qq.com';
@@ -138,13 +139,14 @@ async function wecomAuthorizedRequest(
   throw new Error('wecom_token_retry_exhausted');
 }
 
-function decryptInboundXml(rawBody: string, ctx: ServerChannelPluginContext): string | null {
+function decryptInboundFields(rawBody: string, ctx: ServerChannelPluginContext): WeComMessageFields | null {
   const encrypt = parseWeComEncryptedEnvelope(rawBody);
   const aesKey = (ctx.bot.config.encodingAesKey ?? '').trim();
   const corpId = (ctx.bot.config.corpId ?? '').trim();
   if (!encrypt || !aesKey) return null;
   try {
-    return decryptWeComMessage(encrypt, aesKey, corpId);
+    const plain = decryptWeComMessage(encrypt, aesKey, corpId);
+    return parseDecryptedWeComPayload(plain);
   } catch {
     return null;
   }
@@ -251,50 +253,48 @@ export const wecomChannelPlugin: ServerChannelPlugin = {
   },
 
   async normalizeApprovalAction(_req: Request, rawBody: string, ctx: ServerChannelPluginContext): Promise<ChannelApprovalAction | null> {
-    const xml = decryptInboundXml(rawBody, ctx);
-    if (!xml) return null;
-    const msgType = extractWeComXmlTag(xml, 'MsgType')?.toLowerCase();
-    const event = extractWeComXmlTag(xml, 'Event')?.toLowerCase();
+    const fields = decryptInboundFields(rawBody, ctx);
+    if (!fields) return null;
+    const msgType = fields.msgType?.toLowerCase();
+    const event = fields.event?.toLowerCase();
     if (msgType !== 'event' || event !== 'template_card_event') return null;
-    const eventKey = extractWeComXmlTag(xml, 'EventKey') ?? extractWeComXmlTag(xml, 'OptionId');
+    const eventKey = fields.eventKey ?? fields.optionId;
     const parsed = parseWeComButtonKey(eventKey);
     if (!parsed) return null;
-    const senderId = extractWeComXmlTag(xml, 'FromUserName') ?? '';
-    const msgId = extractWeComXmlTag(xml, 'MsgId');
+    const senderId = fields.fromUserName ?? '';
     if (!senderId) return null;
     return {
       pluginId: CHANNEL_BUILTIN_IDS.WECOM,
       botId: ctx.bot.botId,
       channelId: senderId,
       senderId,
-      ...(msgId ? { messageId: `wc:${msgId}` } : {}),
+      ...(fields.msgId ? { messageId: `wc:${fields.msgId}` } : {}),
       token: parsed.token,
       optionIndex: parsed.optionIndex,
-      raw: { xml },
+      raw: fields.raw,
     };
   },
 
   async normalizeInbound(_req: Request, rawBody: string, ctx: ServerChannelPluginContext): Promise<ChannelInboundEvent | null> {
-    const xml = decryptInboundXml(rawBody, ctx);
-    if (!xml) return null;
-    const msgType = (extractWeComXmlTag(xml, 'MsgType') ?? '').toLowerCase();
+    const fields = decryptInboundFields(rawBody, ctx);
+    if (!fields) return null;
+    const msgType = (fields.msgType ?? '').toLowerCase();
     if (msgType === 'event') return null;
-    const senderId = extractWeComXmlTag(xml, 'FromUserName') ?? '';
-    const msgId = extractWeComXmlTag(xml, 'MsgId');
+    const senderId = fields.fromUserName ?? '';
     if (!senderId) return null;
     const attachments: ChannelAttachment[] = [];
     let text = '';
     if (msgType === 'text') {
-      text = extractWeComXmlTag(xml, 'Content') ?? '';
+      text = fields.content ?? '';
     } else if (msgType === 'image' || msgType === 'file' || msgType === 'voice') {
-      const mediaId = extractWeComXmlTag(xml, 'MediaId');
-      const picUrl = extractWeComXmlTag(xml, 'PicUrl');
+      const mediaId = fields.mediaId;
+      const picUrl = fields.picUrl;
       const apiBase = resolveApiBase(ctx.bot.config);
       const tokenHint = mediaId && ctx.bot.config.corpId && ctx.bot.config.corpSecret
         ? await getAccessToken(ctx).catch(() => undefined)
         : undefined;
       attachments.push({
-        name: msgType === 'image' ? 'wecom-image.jpg' : (msgType === 'voice' ? 'wecom-voice.amr' : 'wecom-file'),
+        name: fields.fileName ?? (msgType === 'image' ? 'wecom-image.jpg' : (msgType === 'voice' ? 'wecom-voice.amr' : 'wecom-file')),
         ...(picUrl
           ? { url: picUrl }
           : (mediaId && tokenHint
@@ -309,13 +309,13 @@ export const wecomChannelPlugin: ServerChannelPlugin = {
       botId: ctx.bot.botId,
       channelId: senderId,
       senderId,
-      ...(msgId ? { messageId: `wc:${msgId}` } : {}),
+      ...(fields.msgId ? { messageId: `wc:${fields.msgId}` } : {}),
       text: cmd.isCommand ? cmd.rest : text,
       ...(attachments.length > 0 ? { attachments } : {}),
       isCommand: cmd.isCommand,
       ...(cmd.command ? { command: cmd.command } : {}),
       ...(cmd.args ? { args: cmd.args } : {}),
-      raw: { xml },
+      raw: fields.raw,
     };
   },
 
@@ -459,6 +459,19 @@ export const wecomChannelPlugin: ServerChannelPlugin = {
     } catch (err) {
       return { ok: false, error: sanitizeChannelError(err, getSecrets(ctx.bot.config)) };
     }
+  },
+
+  async acknowledgeAction(action: ChannelApprovalAction, text: string, ctx: ServerChannelPluginContext): Promise<void> {
+    if (!text.trim()) return;
+    await this.sendOutbound(
+      {
+        pluginId: CHANNEL_BUILTIN_IDS.WECOM,
+        botId: ctx.bot.botId,
+        channelId: action.channelId,
+        text,
+      },
+      ctx,
+    );
   },
 
   async testConnection(ctx: ServerChannelPluginContext): Promise<ChannelTestResult> {

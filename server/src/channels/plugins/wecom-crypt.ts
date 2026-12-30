@@ -122,6 +122,94 @@ export function extractWeComXmlTag(xml: string, tag: string): string | undefined
     .trim();
 }
 
+export interface WeComMessageFields {
+  fromUserName?: string;
+  toUserName?: string;
+  msgType?: string;
+  content?: string;
+  msgId?: string;
+  mediaId?: string;
+  picUrl?: string;
+  fileName?: string;
+  event?: string;
+  eventKey?: string;
+  optionId?: string;
+  raw: Record<string, unknown> | { xml: string };
+}
+
+function pickStr(obj: Record<string, unknown>, ...keys: string[]): string | undefined {
+  for (const k of keys) {
+    const v = obj[k];
+    if (typeof v === 'string' && v.trim()) return v.trim();
+    if (typeof v === 'number' && Number.isFinite(v)) return String(v);
+  }
+  return undefined;
+}
+
+/**
+ * Parse decrypted WeCom callback plaintext supporting both XML and JSON formats.
+ */
+export function parseDecryptedWeComPayload(plaintext: string): WeComMessageFields | null {
+  const trimmed = plaintext.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('{')) {
+    let parsed: Record<string, unknown>;
+    try {
+      const obj = JSON.parse(trimmed);
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+      parsed = obj as Record<string, unknown>;
+    } catch {
+      return null;
+    }
+    const textObj = parsed.text as Record<string, unknown> | undefined;
+    const imageObj = parsed.image as Record<string, unknown> | undefined;
+    const fileObj = parsed.file as Record<string, unknown> | undefined;
+    const voiceObj = parsed.voice as Record<string, unknown> | undefined;
+    const cardEvent = parsed.template_card_event as Record<string, unknown> | undefined;
+    const nestedEvent = parsed.event as Record<string, unknown> | undefined;
+    return {
+      fromUserName: pickStr(parsed, 'FromUserName', 'from_user_name', 'fromUserName')
+        ?? (typeof parsed.from === 'object' && parsed.from ? pickStr(parsed.from as Record<string, unknown>, 'userid', 'user_id') : undefined),
+      toUserName: pickStr(parsed, 'ToUserName', 'to_user_name', 'toUserName'),
+      msgType: pickStr(parsed, 'MsgType', 'msg_type', 'msgtype'),
+      content: pickStr(parsed, 'Content', 'content') ?? (textObj ? pickStr(textObj, 'content') : undefined),
+      msgId: pickStr(parsed, 'MsgId', 'msg_id', 'msgid'),
+      mediaId: pickStr(parsed, 'MediaId', 'media_id', 'mediaId')
+        ?? (imageObj ? pickStr(imageObj, 'media_id', 'mediaId') : undefined)
+        ?? (fileObj ? pickStr(fileObj, 'media_id', 'mediaId') : undefined)
+        ?? (voiceObj ? pickStr(voiceObj, 'media_id', 'mediaId') : undefined),
+      picUrl: pickStr(parsed, 'PicUrl', 'pic_url', 'picUrl')
+        ?? (imageObj ? pickStr(imageObj, 'url', 'pic_url') : undefined),
+      fileName: pickStr(parsed, 'FileName', 'file_name', 'fileName')
+        ?? (fileObj ? pickStr(fileObj, 'name', 'file_name', 'filename') : undefined),
+      event: pickStr(parsed, 'Event', 'event_type')
+        ?? (typeof parsed.event === 'string' ? parsed.event : undefined)
+        ?? (nestedEvent ? pickStr(nestedEvent, 'eventtype', 'event_type', 'event') : undefined)
+        ?? (cardEvent ? 'template_card_event' : undefined),
+      eventKey: pickStr(parsed, 'EventKey', 'event_key', 'eventKey')
+        ?? (cardEvent ? pickStr(cardEvent, 'event_key', 'eventKey') : undefined)
+        ?? (nestedEvent ? pickStr(nestedEvent, 'event_key', 'eventKey') : undefined),
+      optionId: pickStr(parsed, 'OptionId', 'option_id', 'optionId')
+        ?? (cardEvent ? pickStr(cardEvent, 'option_id', 'optionId') : undefined),
+      raw: parsed,
+    };
+  }
+  return {
+    fromUserName: extractWeComXmlTag(trimmed, 'FromUserName'),
+    toUserName: extractWeComXmlTag(trimmed, 'ToUserName'),
+    msgType: extractWeComXmlTag(trimmed, 'MsgType'),
+    content: extractWeComXmlTag(trimmed, 'Content'),
+    msgId: extractWeComXmlTag(trimmed, 'MsgId'),
+    mediaId: extractWeComXmlTag(trimmed, 'MediaId'),
+    picUrl: extractWeComXmlTag(trimmed, 'PicUrl'),
+    fileName: extractWeComXmlTag(trimmed, 'FileName'),
+    event: extractWeComXmlTag(trimmed, 'Event'),
+    eventKey: extractWeComXmlTag(trimmed, 'EventKey'),
+    optionId: extractWeComXmlTag(trimmed, 'OptionId'),
+    raw: { xml: trimmed },
+  };
+}
+
 export function parseWeComEncryptedEnvelope(rawBody: string): string | null {
   const trimmed = rawBody.trim();
   if (!trimmed) return null;

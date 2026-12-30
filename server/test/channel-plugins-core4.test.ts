@@ -122,17 +122,38 @@ function makeFakeWebhookDb() {
         dedup.add(key);
         return { bot_id: params[0] };
       }
-      if (sql.includes('UPDATE channel_approval_tokens') && sql.includes('answered_at IS NULL')) {
+      if (sql.includes('FROM channel_approval_tokens') && sql.includes('WHERE token = $1')) {
         const row = tokens.get(String(params[0]));
-        if (!row || row.answered_at !== null || Number(row.expires_at) <= Number(params[3])) return null;
-        row.answered_at = params[3];
-        row.answered_by = params[1];
-        row.answer_text = params[2];
+        if (!row) return null;
+        if (params.length >= 3 && (row.bot_id !== params[1] || row.channel_id !== params[2])) return null;
+        return row;
+      }
+      if (sql.includes('UPDATE channel_approval_tokens') && sql.includes('answered_at IS NULL')) {
+        const [now, answeredBy, answerText, token, botId, channelId] = params;
+        const row = tokens.get(String(token));
+        if (!row || row.answered_at !== null || Number(row.expires_at) <= Number(now)) return null;
+        if (botId && row.bot_id !== botId) return null;
+        if (channelId && row.channel_id !== channelId) return null;
+        row.answered_at = now;
+        row.answered_by = answeredBy;
+        row.answer_text = answerText;
         return row;
       }
       return null;
     }),
-    execute: vi.fn(async () => ({ rowCount: 1 })),
+    execute: vi.fn(async (sql: string, params: unknown[] = []) => {
+      if (sql.includes('UPDATE channel_approval_tokens') && sql.includes('SET answered_at = NULL')) {
+        const row = tokens.get(String(params[0]));
+        if (row && row.answered_at === params[1]) {
+          row.answered_at = null;
+          row.answered_by = null;
+          row.answer_text = null;
+          return { changes: 1 };
+        }
+        return { changes: 0 };
+      }
+      return { changes: 1 };
+    }),
   };
   return { db, bots, dedup, tokens };
 }
@@ -208,6 +229,8 @@ describe('Core 4 office IM channel plugins — manifests & registration', () => 
     expect(dt.transports).toEqual([CHANNEL_TRANSPORTS.LONG_CONN, CHANNEL_TRANSPORTS.WEBHOOK, CHANNEL_TRANSPORTS.OUTBOUND_ONLY]);
     expect(validateBotConfigAgainstManifest(dt, CHANNEL_TRANSPORTS.LONG_CONN, { clientId: 'id', clientSecret: 'sec' }).ok).toBe(true);
     expect(validateBotConfigAgainstManifest(dt, CHANNEL_TRANSPORTS.LONG_CONN, { clientSecret: 'sec' }).ok).toBe(false);
+    expect(validateBotConfigAgainstManifest(dt, CHANNEL_TRANSPORTS.WEBHOOK, { clientId: 'id', clientSecret: 'sec' }).ok).toBe(true);
+    expect(validateBotConfigAgainstManifest(dt, CHANNEL_TRANSPORTS.WEBHOOK, { clientSecret: 'sec' }).ok).toBe(false);
     expect(validateBotConfigAgainstManifest(dt, CHANNEL_TRANSPORTS.OUTBOUND_ONLY, { webhookUrl: 'https://oapi.dingtalk.com/robot/send?access_token=abc' }).ok).toBe(true);
 
     // WeCom (official webhook + outbound_only only)
@@ -501,14 +524,42 @@ describe('DingTalk server plugin', () => {
     }), ctx);
     expect(act).toMatchObject({ token: 'dt-tok', optionIndex: 0, channelId: 'cid1', senderId: 'staff_1' });
 
-    // Mock HTTP token cache + expired token refresh + ActionCard + webhook push
+    // Mock HTTP token cache + expired token refresh + DM/group + sessionWebhook + downloadCode + media upload + interactive card round-trip
     let tokCalls = 0;
     let sendCalls = 0;
+    let capturedCardPayload: Record<string, unknown> | null = null;
     const mock = await startMockHttp((req, res) => {
       if (req.url.includes('/v1.0/oauth2/accessToken')) {
         tokCalls += 1;
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ accessToken: `dt_tok_${tokCalls}`, expireIn: 7200 }));
+        return;
+      }
+      if (req.url.includes('/v1.0/robot/messageFiles/download')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ downloadUrl: 'https://files.dingtalk.test/dl/spec.pdf' }));
+        return;
+      }
+      if (req.url.includes('/media/upload')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ errcode: 0, media_id: 'dt_med_99' }));
+        return;
+      }
+      if (req.url.includes('/v1.0/card/instances/createAndDeliver')) {
+        capturedCardPayload = JSON.parse(req.body) as Record<string, unknown>;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ processQueryKey: 'card_out_1' }));
+        return;
+      }
+      if (req.url.includes('/v1.0/card/instances')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: true }));
+        return;
+      }
+      if (req.url.includes('/v1.0/robot/oToMessages/batchSend')) {
+        sendCalls += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ processQueryKey: `oto_${sendCalls}` }));
         return;
       }
       if (req.url.includes('/v1.0/robot/groupMessages/send')) {
@@ -520,6 +571,11 @@ describe('DingTalk server plugin', () => {
         }
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ processQueryKey: `pqk_${sendCalls}` }));
+        return;
+      }
+      if (req.url.includes('/session-hook')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ errcode: 0 }));
         return;
       }
       if (req.url.startsWith('/robot/send')) {
@@ -535,11 +591,60 @@ describe('DingTalk server plugin', () => {
       const apiCtxB = makeCtx('dingtalk', CHANNEL_TRANSPORTS.WEBHOOK, { clientId: 'cid_B', clientSecret: 'sec_B', apiBaseUrl: mock.baseUrl }, 'dt-B');
       expect((await plugin.sendOutbound({ pluginId: 'dingtalk', botId: 'dt-A', channelId: 'open_1', text: 'hi' }, apiCtxA)).ok).toBe(true);
       expect(tokCalls).toBe(2); // refreshed once after 401
+
+      // P0 #1: Webhook inbound caches sessionWebhook & conversationType='1' (DM)
+      const dmInbound = await plugin.normalizeInbound!(new Request('https://im.test', { method: 'POST', body: '{}' }), JSON.stringify({
+        conversationId: 'dm_1',
+        conversationType: '1',
+        senderStaffId: 'staff_dm',
+        msgId: 'dm_msg_1',
+        sessionWebhook: `${mock.baseUrl}/session-hook`,
+        msgtype: 'file',
+        content: { downloadCode: 'dlc_123', fileName: 'spec.pdf' },
+      }), apiCtxA);
+      // P0 #2: Inbound downloadCode resolves to real URL even without text
+      expect(dmInbound?.attachments).toEqual([{ name: 'spec.pdf', url: 'https://files.dingtalk.test/dl/spec.pdf' }]);
+
+      // Reply prefers cached sessionWebhook
+      expect((await plugin.sendOutbound({ pluginId: 'dingtalk', botId: 'dt-A', channelId: 'dm_1', text: 'got your pdf' }, apiCtxA)).ok).toBe(true);
+      expect(mock.requests.some((r) => r.url.includes('/session-hook'))).toBe(true);
+
+      // P0 #2: Pure attachment outbound uploads via /media/upload and uses DM oToMessages/batchSend (NOT groupMessages/send)
+      const pureFileRes = await plugin.sendOutbound({
+        pluginId: 'dingtalk', botId: 'dt-A', channelId: 'dm_1', text: '',
+        attachments: [{ name: 'out.txt', contentBase64: Buffer.from('hello-file').toString('base64'), mimeType: 'text/plain' }],
+      }, apiCtxA);
+      expect(pureFileRes.ok).toBe(true);
+      expect(mock.requests.some((r) => r.url.includes('/media/upload') && r.url.includes('type=file'))).toBe(true);
+      expect(mock.requests.some((r) => r.url.includes('/v1.0/robot/oToMessages/batchSend'))).toBe(true);
+
+      // Text + image attachment outbound uploads image and sends both
+      const mixedRes = await plugin.sendOutbound({
+        pluginId: 'dingtalk', botId: 'dt-A', channelId: 'dm_1', text: 'here is screenshot',
+        attachments: [{ name: 'shot.png', contentBase64: Buffer.from('png').toString('base64'), mimeType: 'image/png' }],
+      }, apiCtxA);
+      expect(mixedRes.ok).toBe(true);
+      expect(mock.requests.some((r) => r.url.includes('/media/upload') && r.url.includes('type=image'))).toBe(true);
+
+      // P0 #3: sendApprovalCard emits interactive card with per-option token & optionIndex; feed captured button params back into normalizeApprovalAction!
       expect((await plugin.sendApprovalCard!({
-        token: 'dt-card', pluginId: 'dingtalk', botId: 'dt-B', channelId: 'open_2',
+        token: 'dt-card-rt', pluginId: 'dingtalk', botId: 'dt-B', channelId: 'open_2',
         question: 'Approve?', options: ['Go', 'Wait'], recommendedIndex: 0, expiresAt: Date.now() + 60_000,
       }, apiCtxB)).ok).toBe(true);
       expect(tokCalls).toBe(3); // isolated per bot/clientId
+      expect(capturedCardPayload).not.toBeNull();
+      const paramMap = (capturedCardPayload!.cardData as { cardParamMap: { buttons: string } }).cardParamMap;
+      const buttons = JSON.parse(paramMap.buttons) as Array<{ recommended: boolean; params: { imcodesApprovalToken: string; optionIndex: number } }>;
+      expect(buttons[0]).toMatchObject({ recommended: true, params: { imcodesApprovalToken: 'dt-card-rt', optionIndex: 0 } });
+      expect(buttons[1]).toMatchObject({ recommended: false, params: { imcodesApprovalToken: 'dt-card-rt', optionIndex: 1 } });
+
+      const roundTripAction = await plugin.normalizeApprovalAction!(new Request('https://im.test', { method: 'POST', body: '{}' }), JSON.stringify({
+        outTrackId: capturedCardPayload!.outTrackId,
+        spaceId: 'open_2',
+        userId: 'staff_reviewer',
+        cardPrivateData: { params: buttons[1]!.params },
+      }), apiCtxB);
+      expect(roundTripAction).toMatchObject({ token: 'dt-card-rt', optionIndex: 1, channelId: 'open_2', senderId: 'staff_reviewer' });
 
       const hookCtx = makeCtx('dingtalk', CHANNEL_TRANSPORTS.OUTBOUND_ONLY, {
         webhookUrl: `${mock.baseUrl}/robot/send?access_token=abc`,
@@ -635,6 +740,40 @@ describe('WeCom server plugin & WXBizMsgCrypt', () => {
     const wrappedCard = `<xml><Encrypt><![CDATA[${encCard}]]></Encrypt></xml>`;
     const wcAction = await plugin.normalizeApprovalAction!(new Request('https://im.test', { method: 'POST', body: wrappedCard }), wrappedCard, ctx);
     expect(wcAction).toMatchObject({ token: 'tok_wc', optionIndex: 1, senderId: 'alice' });
+
+    // P0 #5: Real Hono webhook route E2E for encrypted JSON envelope + JSON plaintext (text, attachment, template_card_event)
+    const dispatchSpy = vi.spyOn(WsBridge, 'dispatchInboundRouteCluster').mockResolvedValue(true);
+    const postJsonToRoute = async (inner: Record<string, unknown>) => {
+      const enc = encryptWeComMessage(JSON.stringify(inner), aesKey, corpId);
+      const body = JSON.stringify({ encrypt: enc });
+      const sig = computeWeComSignature(token, ts, nonce, enc);
+      return app.request(`/webhook/channel/wecom/${botId}?msg_signature=${sig}&timestamp=${ts}&nonce=${nonce}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body,
+      }, env);
+    };
+    const jsonTextRes = await postJsonToRoute({
+      FromUserName: 'bob_json', MsgType: 'text', Content: 'hello json', MsgId: 'j1',
+    });
+    expect(jsonTextRes.status).toBe(200);
+    expect(await jsonTextRes.json()).toMatchObject({ ok: true, routed: true });
+    const jsonFrame = JSON.parse(String(dispatchSpy.mock.calls.at(-1)?.[1])) as { event: { senderId: string; text: string } };
+    expect(jsonFrame.event).toMatchObject({ senderId: 'bob_json', text: 'hello json' });
+
+    const jsonImgRes = await postJsonToRoute({
+      FromUserName: 'bob_json', MsgType: 'image', PicUrl: 'https://wc.test/pic.jpg', MsgId: 'j2',
+    });
+    expect(jsonImgRes.status).toBe(200);
+    const jsonImgFrame = JSON.parse(String(dispatchSpy.mock.calls.at(-1)?.[1])) as { event: { attachments: Array<{ url: string }> } };
+    expect(jsonImgFrame.event.attachments[0]?.url).toBe('https://wc.test/pic.jpg');
+
+    const jsonCardRes = await postJsonToRoute({
+      FromUserName: 'bob_json', MsgType: 'event', template_card_event: { event_key: 'imca:tok_wc_json:0' }, MsgId: 'j3',
+    });
+    expect(jsonCardRes.status).toBe(200);
+    expect(await jsonCardRes.json()).toMatchObject({ handled: true, reason: 'token_not_found' });
+    dispatchSpy.mockRestore();
 
     // Token cache + 42001 auto-refresh + template_card + media/upload + outbound_only webhook
     let tokCalls = 0;
@@ -831,6 +970,93 @@ describe('Slack server plugin', () => {
       expect((await plugin.sendOutbound({ pluginId: 'slack', botId: 'b-h', channelId: 'default', text: 'ping' }, hookCtx)).ok).toBe(true);
     } finally {
       await mock.close();
+    }
+
+    // P0 #4: Authoritative acknowledgeAction across all 4 plugins (success / duplicate / offline-retry via handleChannelApprovalAction)
+    const { handleChannelApprovalAction } = await import('../src/channels/ask-card.js');
+    const ackCalls: Array<{ url: string; body: string }> = [];
+    const ackMock = await startMockHttp((req, res) => {
+      ackCalls.push({ url: req.url, body: req.body });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (req.url.includes('/tenant_access_token/internal')) {
+        res.end(JSON.stringify({ code: 0, tenant_access_token: 'fs_ack_tok', expire: 7200 }));
+      } else if (req.url.includes('/v1.0/oauth2/accessToken')) {
+        res.end(JSON.stringify({ accessToken: 'dt_ack_tok', expireIn: 7200 }));
+      } else if (req.url.includes('/cgi-bin/gettoken')) {
+        res.end(JSON.stringify({ errcode: 0, access_token: 'wc_ack_tok', expires_in: 7200 }));
+      } else {
+        res.end(JSON.stringify({ ok: true, code: 0, errcode: 0, success: true }));
+      }
+    });
+    try {
+      const ackFake = makeFakeWebhookDb();
+      const ackEnv = { DB: ackFake.db, BOT_ENCRYPTION_KEY: ENC_KEY, SERVER_URL: 'https://im.test' } as unknown as Env;
+      const fsBotId = 'bot-fs-ack';
+      const fsRow = {
+        id: fsBotId, user_id: 'u1', platform: 'feishu', label: 'FS',
+        config_encrypted: encryptBotConfig({ appId: 'a1', appSecret: 's1', encryptKey: 'ek', apiBaseUrl: ackMock.baseUrl }, ENC_KEY),
+        transport: CHANNEL_TRANSPORTS.LONG_CONN, enabled: true, default_server_id: 'srv-1', default_session_name: 'deck_app_brain',
+        allowed_channels_json: '[]', allowed_users_json: '[]', notify_config_json: '{}',
+        runtime_status: 'online', runtime_error: null, last_event_at: null, created_at: Date.now(), updated_at: Date.now(),
+      };
+      ackFake.bots.set(fsBotId, fsRow);
+      ackFake.tokens.set('tok-ack-1', {
+        token: 'tok-ack-1', user_id: 'u1', bot_id: fsBotId, server_id: 'srv-1', session_name: 'deck_app_brain',
+        tool_use_id: 'tu-1', ask_question_event_id: 'ev-1', channel_id: 'oc_1', reply_to_id: 'om_card_1',
+        options_json: JSON.stringify(['Ship', 'Hold']), expires_at: Date.now() + 60_000,
+        answered_at: null, answered_by: null, answer_text: null, created_at: Date.now(),
+      });
+      // Offline first -> token released & ack reports offline (NOT 已确认!)
+      const findSpy = vi.spyOn(WsBridge, 'find').mockReturnValue(undefined);
+      const offRes = await handleChannelApprovalAction(ackFake.db as never, ackEnv, fsRow as never, {
+        pluginId: 'feishu', botId: fsBotId, channelId: 'oc_1', senderId: 'ou_1', replyToId: 'om_card_1', token: 'tok-ack-1', optionIndex: 0,
+      });
+      expect(offRes.ok).toBe(false);
+      expect(ackFake.tokens.get('tok-ack-1')?.answered_at).toBeNull();
+      expect(ackCalls.some((c) => c.url.includes('/im/v1/messages/om_card_1') && c.body.includes('offline'))).toBe(true);
+
+      // Retry online -> succeeds & ack reports 已确认：Ship
+      findSpy.mockReturnValue({
+        isDaemonConnected: () => true,
+        dispatchAskAnswerAndAwaitAck: async () => ({ status: 'accepted' }),
+      } as unknown as WsBridge);
+      const okRes = await handleChannelApprovalAction(ackFake.db as never, ackEnv, fsRow as never, {
+        pluginId: 'feishu', botId: fsBotId, channelId: 'oc_1', senderId: 'ou_1', replyToId: 'om_card_1', token: 'tok-ack-1', optionIndex: 0,
+      });
+      expect(okRes.ok).toBe(true);
+      expect(ackCalls.some((c) => c.url.includes('/im/v1/messages/om_card_1') && c.body.includes('已确认：Ship'))).toBe(true);
+
+      // Duplicate click -> rejected & ack reports 已处理或已过期
+      const dupRes = await handleChannelApprovalAction(ackFake.db as never, ackEnv, fsRow as never, {
+        pluginId: 'feishu', botId: fsBotId, channelId: 'oc_1', senderId: 'ou_1', replyToId: 'om_card_1', token: 'tok-ack-1', optionIndex: 1,
+      });
+      expect(dupRes).toMatchObject({ ok: false, reason: 'already_answered_or_expired' });
+      expect(ackCalls.some((c) => c.url.includes('/im/v1/messages/om_card_1') && c.body.includes('已处理或已过期'))).toBe(true);
+      findSpy.mockRestore();
+
+      // DingTalk, WeCom, Slack acknowledgeAction direct smoke verification
+      await getChannelPlugin(CHANNEL_BUILTIN_IDS.DINGTALK)!.acknowledgeAction!(
+        { pluginId: 'dingtalk', botId: 'dt-ack', channelId: 'cid1', senderId: 'u1', token: 'tok-dt', optionIndex: 0 },
+        '已确认：Go',
+        makeCtx('dingtalk', CHANNEL_TRANSPORTS.LONG_CONN, { clientId: 'cid', clientSecret: 'sec', apiBaseUrl: ackMock.baseUrl }, 'dt-ack'),
+      );
+      expect(ackCalls.some((c) => c.url.includes('/v1.0/card/instances') && c.body.includes('已确认：Go'))).toBe(true);
+
+      await getChannelPlugin(CHANNEL_BUILTIN_IDS.WECOM)!.acknowledgeAction!(
+        { pluginId: 'wecom', botId: 'wc-ack', channelId: 'alice', senderId: 'alice', token: 'tok-wc', optionIndex: 0 },
+        '该审批已处理或已过期',
+        makeCtx('wecom', CHANNEL_TRANSPORTS.WEBHOOK, { corpId: 'ww1', agentId: '100', corpSecret: 'sec', apiBaseUrl: ackMock.baseUrl }, 'wc-ack'),
+      );
+      expect(ackCalls.some((c) => c.url.includes('/cgi-bin/message/send') && c.body.includes('已处理或已过期'))).toBe(true);
+
+      await getChannelPlugin(CHANNEL_BUILTIN_IDS.SLACK)!.acknowledgeAction!(
+        { pluginId: 'slack', botId: 'sl-ack', channelId: 'C1', senderId: 'U1', token: 'tok-sl', optionIndex: 0, raw: { response_url: `${ackMock.baseUrl}/slack-resp` } },
+        '已确认：Ship',
+        makeCtx('slack', CHANNEL_TRANSPORTS.LONG_CONN, { botToken: 'xoxb-1', appToken: 'xapp-1', apiBaseUrl: ackMock.baseUrl }, 'sl-ack'),
+      );
+      expect(ackCalls.some((c) => c.url.includes('/slack-resp') && c.body.includes('已确认：Ship'))).toBe(true);
+    } finally {
+      await ackMock.close();
     }
 
     // Ensure WsBridge dispatch helper isn't accidentally left unmocked

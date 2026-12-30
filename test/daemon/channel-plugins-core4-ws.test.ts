@@ -206,7 +206,7 @@ describe('Core 4 daemon long_conn plugins (real local ws + http mock servers)', 
       await waitFor(() => inbounds.length === 1 && receivedFrames.some((f) => f.seqId === 3n && getFeishuHeader(f, 'biz_rt') !== undefined));
       expect(inbounds[0]).toMatchObject({ pluginId: 'feishu', senderId: 'ou_u1', isCommand: true, command: 'help' });
 
-      // Interactive card click triggers onApprovalAction + ACK with 已拍板
+      // Interactive card click triggers onApprovalAction + neutral receipt ACK (NOT prematurely 已拍板!)
       sock.send(encodeFeishuFrame({
         seqId: 4n, logId: 4n, service: 1, method: FEISHU_FRAME_METHOD.DATA, headers: [{ key: 'type', value: 'card' }],
         payload: Buffer.from(JSON.stringify({
@@ -221,7 +221,9 @@ describe('Core 4 daemon long_conn plugins (real local ws + http mock servers)', 
       await waitFor(() => actions.length === 1 && receivedFrames.some((f) => f.seqId === 4n));
       expect(actions[0]).toMatchObject({ token: 'fs_tok_9', optionIndex: 1, senderId: 'ou_u1' });
       const cardAck = JSON.parse(receivedFrames.find((f) => f.seqId === 4n)!.payload!.toString('utf8')) as { data: string };
-      expect(Buffer.from(cardAck.data, 'base64').toString('utf8')).toContain('已拍板');
+      const cardAckText = Buffer.from(cardAck.data, 'base64').toString('utf8');
+      expect(cardAckText).toContain('处理中');
+      expect(cardAckText).not.toContain('已拍板');
 
       // Outbound auto-refreshes token once on 99991663
       const outRes = await inst.sendOutbound({ pluginId: 'feishu', botId: 'bot-fs-ws-1', channelId: 'oc_1', text: 'reply' });
@@ -250,10 +252,37 @@ describe('Core 4 daemon long_conn plugins (real local ws + http mock servers)', 
       sock.on('message', (data) => receivedFrames.push(JSON.parse(String(data)) as Record<string, unknown>));
     });
 
-    const httpMock = await startMockHttp((url, _body, res) => {
+    let capturedStreamCard: Record<string, unknown> | null = null;
+    const httpMock = await startMockHttp((url, body, res) => {
       if (url.includes('/v1.0/gateway/connections/open')) {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ endpoint: wsMock.url, ticket: 'dt-ticket-1' }));
+        return;
+      }
+      if (url.includes('/v1.0/oauth2/accessToken')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ accessToken: 'dt_stream_tok', expireIn: 7200 }));
+        return;
+      }
+      if (url.includes('/v1.0/robot/messageFiles/download')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ downloadUrl: 'https://files.dingtalk.test/stream-doc.pdf' }));
+        return;
+      }
+      if (url.includes('/media/upload')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ errcode: 0, media_id: 'dt_stream_med' }));
+        return;
+      }
+      if (url.includes('/v1.0/robot/oToMessages/batchSend') || url.includes('/v1.0/robot/groupMessages/send')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ processQueryKey: 'dt_msg_ok' }));
+        return;
+      }
+      if (url.includes('/v1.0/card/instances/createAndDeliver')) {
+        capturedStreamCard = JSON.parse(body) as Record<string, unknown>;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ processQueryKey: 'dt_card_ok' }));
         return;
       }
       if (url.includes('/session-hook')) {
@@ -317,18 +346,56 @@ describe('Core 4 daemon long_conn plugins (real local ws + http mock servers)', 
       expect(sendRes.ok).toBe(true);
       expect(httpMock.requests.some((r) => r.url.includes('/session-hook'))).toBe(true);
 
-      // Card callback
+      // P0 #2: Inbound downloadCode-only attachment message (no text)
+      sock.send(JSON.stringify({
+        type: 'CALLBACK',
+        headers: { topic: '/v1.0/im/bot/messages/get', messageId: 'm-file' },
+        data: JSON.stringify({
+          conversationId: 'cid_dm',
+          conversationType: '1',
+          senderStaffId: 'u_dt',
+          msgId: 'dt_f1',
+          msgtype: 'file',
+          content: { downloadCode: 'dlc_stream', fileName: 'stream-doc.pdf' },
+        }),
+      }));
+      await waitFor(() => inbounds.length === 2);
+      expect(inbounds[1]?.attachments).toEqual([{ name: 'stream-doc.pdf', url: 'https://files.dingtalk.test/stream-doc.pdf' }]);
+
+      // P0 #2: Pure attachment outbound uploads via /media/upload and sends via DM oToMessages/batchSend
+      const upOnly = await inst.sendOutbound({
+        pluginId: 'dingtalk', botId: 'bot-dt-ws-1', channelId: 'cid_dm', text: '',
+        attachments: [{ name: 'out.txt', contentBase64: Buffer.from('stream-bytes').toString('base64'), mimeType: 'text/plain' }],
+      });
+      expect(upOnly.ok).toBe(true);
+      expect(httpMock.requests.some((r) => r.url.includes('/media/upload'))).toBe(true);
+      expect(httpMock.requests.some((r) => r.url.includes('/v1.0/robot/oToMessages/batchSend'))).toBe(true);
+
+      // P0 #3 + #4: sendApprovalCard emits per-option params; feed captured button back and verify neutral ACK (NOT approved!)
+      const cardRes = await inst.sendApprovalCard!({
+        token: 'dt_rt_stream', pluginId: 'dingtalk', botId: 'bot-dt-ws-1', channelId: 'cid1',
+        question: 'Proceed?', options: ['Yes', 'No'], recommendedIndex: 0, expiresAt: Date.now() + 60_000,
+      });
+      expect(cardRes.ok).toBe(true);
+      expect(capturedStreamCard).not.toBeNull();
+      const dtBtns = JSON.parse((capturedStreamCard!.cardData as { cardParamMap: { buttons: string } }).cardParamMap.buttons) as Array<{
+        params: { imcodesApprovalToken: string; optionIndex: number };
+      }>;
       sock.send(JSON.stringify({
         type: 'CALLBACK',
         headers: { topic: '/v1.0/card/instances/callback', messageId: 'c-1' },
         data: JSON.stringify({
+          outTrackId: capturedStreamCard!.outTrackId,
           spaceId: 'cid1',
           userId: 'u_dt',
-          cardPrivateData: { params: { imcodesApprovalToken: 'dt_tok_1', optionIndex: 0 } },
+          cardPrivateData: { params: dtBtns[1]!.params },
         }),
       }));
-      await waitFor(() => actions.length === 1);
-      expect(actions[0]).toMatchObject({ token: 'dt_tok_1', optionIndex: 0, senderId: 'u_dt' });
+      await waitFor(() => actions.length === 1 && receivedFrames.some((f) => (f.headers as { messageId?: string })?.messageId === 'c-1'));
+      expect(actions[0]).toMatchObject({ token: 'dt_rt_stream', optionIndex: 1, senderId: 'u_dt' });
+      const dtAckData = String(receivedFrames.find((f) => (f.headers as { messageId?: string })?.messageId === 'c-1')!.data ?? '');
+      expect(dtAckData).toContain('pending');
+      expect(dtAckData).not.toContain('approved');
 
       // Reconnect on close
       sock.close();

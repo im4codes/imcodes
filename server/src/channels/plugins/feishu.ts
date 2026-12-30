@@ -563,6 +563,25 @@ export const feishuChannelPlugin: ServerChannelPlugin = {
     }
   },
 
+  async acknowledgeAction(action: ChannelApprovalAction, text: string, ctx: ServerChannelPluginContext): Promise<void> {
+    if (!text.trim()) return;
+    const isOk = text.startsWith('已确认');
+    const cardJson = {
+      config: { wide_screen_mode: true },
+      header: { template: isOk ? 'green' : 'orange', title: { tag: 'plain_text', content: isOk ? 'IM.codes · 已确认' : 'IM.codes · 审批状态' } },
+      elements: [{ tag: 'div', text: { tag: 'lark_md', content: text } }],
+    };
+    if (action.replyToId) {
+      const patched = await feishuAuthorizedRequest(ctx, `/open-apis/im/v1/messages/${encodeURIComponent(action.replyToId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: JSON.stringify(cardJson) }),
+      }).catch(() => null);
+      if (patched?.ok) return;
+    }
+    await sendFeishuMessageApi(ctx, { channelId: action.channelId, replyToId: action.replyToId, msgType: 'text', contentJson: JSON.stringify({ text }) }).catch(() => {});
+  },
+
   async testConnection(ctx: ServerChannelPluginContext): Promise<ChannelTestResult> {
     if (ctx.bot.transport === CHANNEL_TRANSPORTS.OUTBOUND_ONLY) {
       const url = (ctx.bot.config.webhookUrl ?? '').trim();

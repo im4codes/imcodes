@@ -256,15 +256,16 @@ export const feishuLongConnPlugin: DaemonChannelPlugin = {
             optionIndex,
           };
           void callbacks.onApprovalAction(action).catch(() => {});
+          // Protocol ACK marks receipt only — authoritative status is updated by server ask-card.ts after token claim.
           responseBody = {
             code: 200,
             data: Buffer.from(JSON.stringify({
-              toast: { type: 'success', content: '已拍板' },
+              toast: { type: 'info', content: '已接收，正在确认...' },
               card: {
                 type: 'raw',
                 data: {
-                  header: { template: 'green', title: { tag: 'plain_text', content: 'IM.codes · 已拍板' } },
-                  elements: [{ tag: 'div', text: { tag: 'lark_md', content: `已选择第 ${optionIndex + 1} 项` } }],
+                  header: { template: 'blue', title: { tag: 'plain_text', content: 'IM.codes · 处理中' } },
+                  elements: [{ tag: 'div', text: { tag: 'lark_md', content: `已收到第 ${optionIndex + 1} 项选择，正在等待服务端确认...` } }],
                 },
               },
             }), 'utf8').toString('base64'),

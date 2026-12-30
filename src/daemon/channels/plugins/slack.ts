@@ -217,6 +217,7 @@ export const slackLongConnPlugin: DaemonChannelPlugin = {
             ...(msg?.thread_ts ? { threadId: msg.thread_ts } : {}),
             token,
             optionIndex,
+            raw: payload,
           };
           void callbacks.onApprovalAction(action).catch(() => {});
           return;

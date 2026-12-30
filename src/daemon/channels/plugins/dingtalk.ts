@@ -8,9 +8,11 @@ import {
   splitChannelMessage,
   type ChannelApprovalAction,
   type ChannelApprovalCard,
+  type ChannelAttachment,
   type ChannelOutboundMessage,
   type DaemonChannelBotRecord,
 } from '../../../../shared/channel-plugins.js';
+import { prepareChannelAttachments } from '../upload-helper.js';
 import type {
   DaemonChannelInstance,
   DaemonChannelPlugin,
@@ -20,9 +22,17 @@ import type {
 } from '../types.js';
 
 const DINGTALK_OPENAPI_DEFAULT = 'https://api.dingtalk.com';
+const DINGTALK_OAPI_DEFAULT = 'https://oapi.dingtalk.com';
 const TOKEN_REFRESH_MARGIN_MS = 5 * 60_000;
 const EXPIRED_CODES = new Set(['InvalidAuthentication', '40001', '40014', '88']);
 const SESSION_WEBHOOK_TTL_MS = 10 * 60_000;
+
+interface DingTalkConvMeta {
+  sessionWebhook?: string;
+  sessionWebhookExpiresAt?: number;
+  conversationType?: '1' | '2';
+  senderUserId?: string;
+}
 
 const tokenCache = new Map<string, { token: string; expiresAt: number }>();
 
@@ -68,8 +78,9 @@ export const dingtalkLongConnPlugin: DaemonChannelPlugin = {
     }
 
     const fetchImpl = deps?.fetchImpl ?? fetch;
+    const oapiBase = bot.config.apiBaseUrl ? apiBase : DINGTALK_OAPI_DEFAULT;
     const cacheKey = `${bot.botId}\0${clientId}\0${apiBase}`;
-    const sessionWebhooks = new Map<string, { url: string; expiresAt: number }>();
+    const convMetaMap = new Map<string, DingTalkConvMeta>();
     let stopped = false;
     let ws: WebSocket | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -177,50 +188,81 @@ export const dingtalkLongConnPlugin: DaemonChannelPlugin = {
 
         if (frame.type === 'CALLBACK' && topic === '/v1.0/im/bot/messages/get') {
           sendAck(messageId, { response: null });
-          let payload: Record<string, unknown> = {};
-          try {
-            if (typeof frame.data === 'string') payload = JSON.parse(frame.data) as Record<string, unknown>;
-          } catch { return; }
-          if (payload.senderType === 'bot' || payload.isBot === true) return;
-          const channelId = typeof payload.conversationId === 'string' ? payload.conversationId : '';
-          const senderId = typeof payload.senderStaffId === 'string' && payload.senderStaffId
-            ? payload.senderStaffId
-            : (typeof payload.senderId === 'string' ? payload.senderId : '');
-          const textObj = payload.text as { content?: unknown } | undefined;
-          const text = typeof textObj?.content === 'string' ? textObj.content.trim() : '';
-          if (typeof payload.sessionWebhook === 'string' && payload.sessionWebhook.startsWith('http') && channelId) {
-            const exp = typeof payload.sessionWebhookExpiredTime === 'number' && payload.sessionWebhookExpiredTime > Date.now()
-              ? payload.sessionWebhookExpiredTime
-              : Date.now() + SESSION_WEBHOOK_TTL_MS;
-            sessionWebhooks.set(channelId, { url: payload.sessionWebhook, expiresAt: exp });
-          }
-          if (!channelId || !senderId || !text) return;
-          const cmd = parseChannelCommand(text);
-          void callbacks.onInbound({
-            pluginId: CHANNEL_BUILTIN_IDS.DINGTALK,
-            botId: bot.botId,
-            channelId,
-            channelName: typeof payload.conversationTitle === 'string' ? payload.conversationTitle : undefined,
-            senderId,
-            senderName: typeof payload.senderNick === 'string' ? payload.senderNick : undefined,
-            messageId: typeof payload.msgId === 'string' ? `dt:${payload.msgId}` : undefined,
-            text: cmd.isCommand ? cmd.rest : text,
-            isCommand: cmd.isCommand,
-            command: cmd.command,
-            args: cmd.args,
-          }).catch(() => {});
+          void (async () => {
+            let payload: Record<string, unknown> = {};
+            try {
+              if (typeof frame.data === 'string') payload = JSON.parse(frame.data) as Record<string, unknown>;
+            } catch { return; }
+            if (payload.senderType === 'bot' || payload.isBot === true) return;
+            const channelId = typeof payload.conversationId === 'string' ? payload.conversationId : '';
+            const senderId = typeof payload.senderStaffId === 'string' && payload.senderStaffId
+              ? payload.senderStaffId
+              : (typeof payload.senderId === 'string' ? payload.senderId : '');
+            const textObj = payload.text as { content?: unknown } | undefined;
+            const text = typeof textObj?.content === 'string' ? textObj.content.trim() : '';
+            if (channelId) {
+              const prev = convMetaMap.get(channelId) ?? {};
+              convMetaMap.set(channelId, {
+                sessionWebhook: typeof payload.sessionWebhook === 'string' && payload.sessionWebhook.startsWith('http')
+                  ? payload.sessionWebhook
+                  : prev.sessionWebhook,
+                sessionWebhookExpiresAt: typeof payload.sessionWebhookExpiredTime === 'number' && payload.sessionWebhookExpiredTime > Date.now()
+                  ? payload.sessionWebhookExpiredTime
+                  : (typeof payload.sessionWebhook === 'string' ? Date.now() + SESSION_WEBHOOK_TTL_MS : prev.sessionWebhookExpiresAt),
+                conversationType: payload.conversationType === '1' || payload.conversationType === '2'
+                  ? payload.conversationType
+                  : prev.conversationType,
+                senderUserId: senderId || prev.senderUserId,
+              });
+            }
+            const contentObj = payload.content as Record<string, unknown> | undefined;
+            const attachments: ChannelAttachment[] = [];
+            const downloadCode = contentObj && typeof contentObj.downloadCode === 'string' && contentObj.downloadCode
+              ? contentObj.downloadCode
+              : undefined;
+            if (downloadCode && robotCode) {
+              const dl = await apiJsonPost('/v1.0/robot/messageFiles/download', { downloadCode, robotCode }).catch(() => null);
+              const url = dl?.ok && typeof dl.json.downloadUrl === 'string' ? dl.json.downloadUrl : undefined;
+              if (url) {
+                const msgtype = typeof payload.msgtype === 'string' ? payload.msgtype : '';
+                const name = typeof contentObj?.fileName === 'string' && contentObj.fileName
+                  ? contentObj.fileName
+                  : (msgtype === 'picture' ? 'dingtalk-image.png' : 'dingtalk-file');
+                attachments.push({ name, url, ...(msgtype === 'picture' ? { mimeType: 'image/png' } : {}) });
+              }
+            }
+            if (!channelId || !senderId || (!text && attachments.length === 0)) return;
+            const cmd = parseChannelCommand(text);
+            await callbacks.onInbound({
+              pluginId: CHANNEL_BUILTIN_IDS.DINGTALK,
+              botId: bot.botId,
+              channelId,
+              channelName: typeof payload.conversationTitle === 'string' ? payload.conversationTitle : undefined,
+              senderId,
+              senderName: typeof payload.senderNick === 'string' ? payload.senderNick : undefined,
+              messageId: typeof payload.msgId === 'string' ? `dt:${payload.msgId}` : undefined,
+              text: cmd.isCommand ? cmd.rest : text,
+              ...(attachments.length > 0 ? { attachments } : {}),
+              isCommand: cmd.isCommand,
+              command: cmd.command,
+              args: cmd.args,
+            });
+          })().catch(() => {});
           return;
         }
 
         if (frame.type === 'CALLBACK' && topic === '/v1.0/card/instances/callback') {
-          sendAck(messageId, { cardData: { cardParamMap: { status: 'approved' } } });
+          // Protocol ACK marks receipt only — authoritative status is updated by server ask-card.ts after token claim.
+          sendAck(messageId, { cardData: { cardParamMap: { status: 'pending', resultText: '已接收，正在确认...' } } });
           let payload: Record<string, unknown> = {};
           try {
             if (typeof frame.data === 'string') payload = JSON.parse(frame.data) as Record<string, unknown>;
           } catch { return; }
           const cardPrivateData = payload.cardPrivateData as { params?: Record<string, unknown> } | undefined;
           const params = cardPrivateData?.params ?? {};
-          const token = typeof params.imcodesApprovalToken === 'string' ? params.imcodesApprovalToken.trim() : '';
+          const token = typeof params.imcodesApprovalToken === 'string' && params.imcodesApprovalToken.trim()
+            ? params.imcodesApprovalToken.trim()
+            : (typeof payload.outTrackId === 'string' ? payload.outTrackId.trim() : '');
           const optionIndex = typeof params.optionIndex === 'number' ? params.optionIndex : Number(params.optionIndex);
           const channelId = typeof payload.spaceId === 'string'
             ? payload.spaceId
@@ -234,6 +276,7 @@ export const dingtalkLongConnPlugin: DaemonChannelPlugin = {
               senderId,
               token,
               optionIndex,
+              raw: payload,
             };
             void callbacks.onApprovalAction(action).catch(() => {});
           }
@@ -255,50 +298,89 @@ export const dingtalkLongConnPlugin: DaemonChannelPlugin = {
 
     await connect();
 
-    const postOpenApi = async (channelId: string, msgKey: string, msgParam: Record<string, unknown>): Promise<DaemonChannelSendResult> => {
+    const apiJsonPost = async (path: string, body: Record<string, unknown>): Promise<{ ok: boolean; status: number; json: Record<string, unknown> }> => {
       for (let attempt = 0; attempt < 2; attempt += 1) {
-        try {
-          const token = await getToken(attempt === 1);
-          const res = await fetchImpl(`${apiBase}/v1.0/robot/groupMessages/send`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'x-acs-dingtalk-access-token': token,
-            },
-            body: JSON.stringify({
-              msgKey,
-              msgParam: JSON.stringify(msgParam),
-              openConversationId: channelId,
-              robotCode,
-            }),
-            signal: AbortSignal.timeout(15_000),
-          });
-          const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-          const code = json.code !== undefined ? String(json.code) : '';
-          if (attempt === 0 && (res.status === 401 || EXPIRED_CODES.has(code))) {
-            tokenCache.delete(cacheKey);
-            continue;
-          }
-          if (!res.ok || (code && code !== '0')) return { ok: false, error: `dingtalk_api_${code || res.status}` };
-          return { ok: true, ...(typeof json.processQueryKey === 'string' ? { externalMessageId: json.processQueryKey } : {}) };
-        } catch (err) {
-          return { ok: false, error: redact(err, secrets) };
+        const token = await getToken(attempt === 1);
+        const res = await fetchImpl(`${apiBase}${path}`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-acs-dingtalk-access-token': token,
+          },
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(15_000),
+        });
+        const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+        const code = json.code !== undefined ? String(json.code) : '';
+        if (attempt === 0 && (res.status === 401 || EXPIRED_CODES.has(code))) {
+          tokenCache.delete(cacheKey);
+          continue;
         }
+        return { ok: res.ok && (!code || code === '0'), status: res.status, json };
       }
-      return { ok: false, error: 'dingtalk_token_retry_exhausted' };
+      throw new Error('dingtalk_token_retry_exhausted');
+    };
+
+    const postOpenApi = async (channelId: string, msgKey: string, msgParam: Record<string, unknown>): Promise<DaemonChannelSendResult> => {
+      try {
+        const meta = convMetaMap.get(channelId);
+        const isSingle = meta?.conversationType === '1';
+        const path = isSingle ? '/v1.0/robot/oToMessages/batchSend' : '/v1.0/robot/groupMessages/send';
+        const payload = isSingle
+          ? { msgKey, msgParam: JSON.stringify(msgParam), userIds: [meta?.senderUserId || channelId], robotCode }
+          : { msgKey, msgParam: JSON.stringify(msgParam), openConversationId: channelId, robotCode };
+        const res = await apiJsonPost(path, payload);
+        if (!res.ok) return { ok: false, error: `dingtalk_api_${String(res.json.code ?? res.status)}` };
+        return { ok: true, ...(typeof res.json.processQueryKey === 'string' ? { externalMessageId: res.json.processQueryKey } : {}) };
+      } catch (err) {
+        return { ok: false, error: redact(err, secrets) };
+      }
+    };
+
+    const uploadMedia = async (file: { name: string; bytes: Buffer; mimeType: string }): Promise<{ kind: 'image' | 'file'; mediaId: string } | null> => {
+      const kind: 'image' | 'file' = file.mimeType.startsWith('image/') ? 'image' : 'file';
+      const token = await getToken();
+      const form = new FormData();
+      form.append('media', new Blob([new Uint8Array(file.bytes)], { type: file.mimeType }), file.name);
+      const res = await fetchImpl(`${oapiBase}/media/upload?access_token=${encodeURIComponent(token)}&type=${kind}`, {
+        method: 'POST',
+        body: form,
+        signal: AbortSignal.timeout(15_000),
+      });
+      const json = (await res.json().catch(() => ({}))) as { errcode?: number; media_id?: string };
+      if (!res.ok || (json.errcode !== undefined && json.errcode !== 0) || !json.media_id) return null;
+      return { kind, mediaId: json.media_id };
     };
 
     return {
       async sendOutbound(msg: ChannelOutboundMessage): Promise<DaemonChannelSendResult> {
-        const lines = formatChannelAttachmentLines(msg.attachments ?? [], { serverUrl: deps?.serverUrl });
+        const prepared = prepareChannelAttachments(msg.attachments);
+        const lines = formatChannelAttachmentLines(prepared.links, { serverUrl: deps?.serverUrl });
         const fullText = lines ? `${msg.text || ''}\n\n${lines}`.trim() : (msg.text || '').trim();
-        if (!fullText) return { ok: false, error: 'empty_outbound_message' };
-        const cachedHook = sessionWebhooks.get(msg.channelId);
-        if (cachedHook && cachedHook.expiresAt > Date.now()) {
+        if (!fullText && prepared.uploads.length === 0) {
+          return { ok: false, error: prepared.unreadable.length > 0 ? 'attachment_unavailable' : 'empty_outbound_message' };
+        }
+        let lastRes: DaemonChannelSendResult = { ok: true };
+        for (const f of prepared.uploads) {
+          try {
+            const up = await uploadMedia(f);
+            if (!up) return { ok: false, error: 'dingtalk_media_upload_failed' };
+            const ext = f.name.includes('.') ? f.name.split('.').pop()!.slice(0, 12) : 'bin';
+            lastRes = up.kind === 'image'
+              ? await postOpenApi(msg.channelId, 'sampleImageMsg', { photoURL: up.mediaId })
+              : await postOpenApi(msg.channelId, 'sampleFile', { mediaId: up.mediaId, fileName: f.name, fileType: ext });
+            if (!lastRes.ok) return lastRes;
+          } catch (err) {
+            return { ok: false, error: redact(err, secrets) };
+          }
+        }
+        if (!fullText) return lastRes;
+        const meta = convMetaMap.get(msg.channelId);
+        if (meta?.sessionWebhook && (meta.sessionWebhookExpiresAt ?? 0) > Date.now()) {
           let okAll = true;
           for (const chunk of splitChannelMessage(fullText, 4000)) {
             try {
-              const res = await fetchImpl(cachedHook.url, {
+              const res = await fetchImpl(meta.sessionWebhook, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(
@@ -315,7 +397,6 @@ export const dingtalkLongConnPlugin: DaemonChannelPlugin = {
           }
           if (okAll) return { ok: true };
         }
-        let lastRes: DaemonChannelSendResult = { ok: true };
         for (const chunk of splitChannelMessage(fullText, 4000)) {
           lastRes = await postOpenApi(msg.channelId, 'sampleMarkdown', { title: 'IM.codes', text: chunk });
           if (!lastRes.ok) return lastRes;
@@ -324,11 +405,38 @@ export const dingtalkLongConnPlugin: DaemonChannelPlugin = {
       },
 
       async sendApprovalCard(card: ChannelApprovalCard): Promise<DaemonChannelSendResult> {
+        const meta = convMetaMap.get(card.channelId);
+        const spaceType = meta?.conversationType === '1' ? 'IM_ROBOT' : 'IM_GROUP';
+        const buttons = card.options.slice(0, 6).map((opt, idx) => ({
+          text: `${card.recommendedIndex === idx ? '★ ' : ''}${opt}`.slice(0, 40),
+          index: idx,
+          recommended: card.recommendedIndex === idx,
+          params: { imcodesApprovalToken: card.token, optionIndex: idx },
+        }));
+        try {
+          const res = await apiJsonPost('/v1.0/card/instances/createAndDeliver', {
+            cardTemplateId: bot.config.cardTemplateId || 'imcodes_approval_card.schema',
+            outTrackId: card.token,
+            callbackType: 'STREAM',
+            openSpaceId: `dtv1.card//${spaceType}.${card.channelId}`,
+            ...(meta?.conversationType === '1'
+              ? { imRobotOpenSpaceModel: { supportForward: false } }
+              : { imGroupOpenSpaceModel: { supportForward: false } }),
+            cardData: {
+              cardParamMap: {
+                title: card.projectName ? `IM.codes 审批 · ${card.projectName}` : 'IM.codes 审批确认',
+                question: card.question,
+                buttons: JSON.stringify(buttons),
+                status: 'pending',
+              },
+            },
+          });
+          if (res.ok) return { ok: true, externalMessageId: card.token };
+        } catch { /* fall through to actionCard2 fallback */ }
         const title = card.projectName ? `IM.codes 审批 · ${card.projectName}` : 'IM.codes 审批确认';
-        const text = formatChannelApprovalCardText(card);
         return postOpenApi(card.channelId, 'sampleActionCard2', {
           title,
-          text,
+          text: formatChannelApprovalCardText(card),
           singleTitle: '请回复选项序号确认',
           singleURL: `imcodes://approval/${encodeURIComponent(card.token)}`,
         });
