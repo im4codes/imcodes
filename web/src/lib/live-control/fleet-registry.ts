@@ -158,6 +158,7 @@ const CAROUSEL_INTERVAL_PREF_KEY = 'imcodes.liveControl.carouselIntervalMs';
 type Listener = () => void;
 type ResetHandler = () => void;
 type TopologyChangeHandler = (targets: LiveControlTargetDescriptor[]) => void;
+type LocalTargetChangeHandler = (local: RegisteredLiveTarget | null) => void;
 
 function readStorage(key: string): string | null {
   if (typeof window === 'undefined') return null;
@@ -248,10 +249,12 @@ class LiveControlFleetRegistry {
   private readonly highlightSnapshots = new Map<string, LiveTargetHighlightState>();
   private readonly resetHandlers = new Set<ResetHandler>();
   private readonly topologyListeners = new Set<TopologyChangeHandler>();
+  private readonly localTargetListeners = new Set<LocalTargetChangeHandler>();
   private readonly ephemeralApiKeys = new Map<string, ScopedEphemeralKey>();
   private uiState: LiveControlUiState = createInitialUiState();
   private targetsSnapshot: LiveControlTargetDescriptor[] = [];
   private lastTargetsFingerprint = '';
+  private lastLocalIdentity = '';
   private localNodeBridgeUnsub: (() => void) | null = null;
   private localNodeInitPromise: Promise<PcAppLocalNodeStatus | null> | null = null;
   private accountEpoch = 0;
@@ -304,6 +307,13 @@ class LiveControlFleetRegistry {
     this.topologyListeners.add(listener);
     return () => {
       this.topologyListeners.delete(listener);
+    };
+  }
+
+  onLocalTargetChange(listener: LocalTargetChangeHandler): () => void {
+    this.localTargetListeners.add(listener);
+    return () => {
+      this.localTargetListeners.delete(listener);
     };
   }
 
@@ -506,8 +516,15 @@ class LiveControlFleetRegistry {
   }
 
   private syncLocalFocusIfActive(): void {
-    if (this.uiState.viewMode !== 'local') return;
     const local = this.getLocalTarget();
+    const identity = local
+      ? `${local.hostKey}\0${local.serverId}\0${local.accountUserId ?? ''}`
+      : '';
+    if (identity !== this.lastLocalIdentity) {
+      this.lastLocalIdentity = identity;
+      for (const listener of this.localTargetListeners) listener(local);
+    }
+    if (this.uiState.viewMode !== 'local') return;
     this.patchState({ focusedTargetId: local?.hostKey ?? null });
   }
 
@@ -807,6 +824,7 @@ class LiveControlFleetRegistry {
       hasLocalTarget: false,
     };
     this.lastTargetsFingerprint = '';
+    this.lastLocalIdentity = '';
     this.targetsSnapshot = [];
     writeStorage(LOCAL_NODE_PREF_KEY, null);
     this.emitUi();

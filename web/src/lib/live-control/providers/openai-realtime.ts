@@ -1,12 +1,14 @@
 /**
- * OpenAI Realtime / compatible WebSocket adapter for Live Control.
+ * OpenAI Realtime GA WebSocket adapter for Live Control.
  *
  * - Authenticates via browser WebSocket subprotocol (`openai-insecure-api-key.<key>`)
- *   since browsers cannot set custom `Authorization` headers on WS upgrade.
+ *   without the deprecated `openai-beta.realtime-v1` header.
+ * - Uses current GA `session.update` format (`session.type: "realtime"`,
+ *   `audio.input.format`, `audio.output.format`, `audio.output.voice`) and waits
+ *   for `session.updated` before resolving `connect()` (rejecting on `error` or close).
  * - Requires an API key when connecting to `api.openai.com`.
- * - Supports both GA (`response.output_audio.delta`, `response.output_audio_transcript.*`)
- *   and beta (`response.audio.delta`, `response.audio_transcript.*`) events,
- *   plus barge-in interruption on `input_audio_buffer.speech_started`.
+ * - Handles both GA (`response.output_audio.delta`, `response.output_audio_transcript.*`)
+ *   and legacy beta events, plus `input_audio_buffer.speech_started` barge-in.
  */
 import type {
   LiveControlExecutor,
@@ -22,6 +24,8 @@ export interface OpenAiRealtimeProviderOptions {
   createWebSocket?: (url: string, protocols?: string | string[]) => WebSocket;
 }
 
+export const DEFAULT_OPENAI_REALTIME_MODEL = 'gpt-realtime';
+
 const DEFAULT_INSTRUCTIONS = [
   'You are a concise realtime voice assistant controlling one or more computers.',
   'Use list_machines and switch_view before clicking coordinates.',
@@ -33,8 +37,8 @@ function normalizeEndpoint(endpointUrl: string, model: string): { url: string; h
   const parsed = new URL(endpointUrl);
   if (parsed.protocol === 'http:') parsed.protocol = 'ws:';
   else if (parsed.protocol === 'https:') parsed.protocol = 'wss:';
-  if (!parsed.searchParams.has('model') && model) {
-    parsed.searchParams.set('model', model);
+  if (!parsed.searchParams.has('model')) {
+    parsed.searchParams.set('model', model.trim() || DEFAULT_OPENAI_REALTIME_MODEL);
   }
   return { url: parsed.toString(), hostname: parsed.hostname.toLowerCase() };
 }
@@ -44,7 +48,6 @@ function buildSubprotocols(apiKey?: string): string[] {
   if (apiKey && apiKey.trim()) {
     protocols.push(`openai-insecure-api-key.${apiKey.trim()}`);
   }
-  protocols.push('openai-beta.realtime-v1');
   return protocols;
 }
 
@@ -69,6 +72,9 @@ export class OpenAiRealtimeLiveControlProvider implements LiveControlProvider {
   private events: LiveControlProviderEvents | undefined;
   private executor: LiveControlExecutor | null = null;
   private connected = false;
+  private sessionReady = false;
+  private readyResolver: (() => void) | null = null;
+  private readyRejecter: ((err: Error) => void) | null = null;
 
   constructor(options: OpenAiRealtimeProviderOptions = {}) {
     this.createWebSocket = options.createWebSocket ?? ((url, protocols) => (
@@ -81,10 +87,34 @@ export class OpenAiRealtimeLiveControlProvider implements LiveControlProvider {
     this.ws.send(JSON.stringify(payload));
   }
 
+  private resolveReady(): void {
+    if (this.sessionReady) return;
+    this.sessionReady = true;
+    this.events?.onStateChange?.('connected');
+    const resolve = this.readyResolver;
+    this.readyResolver = null;
+    this.readyRejecter = null;
+    resolve?.();
+  }
+
+  private rejectReady(err: Error): void {
+    this.sessionReady = false;
+    const reject = this.readyRejecter;
+    this.readyResolver = null;
+    this.readyRejecter = null;
+    this.events?.onStateChange?.('error', err.message);
+    reject?.(err);
+  }
+
   private handleMessage(data: unknown): void {
     const msg = parseJsonSafe(data);
     if (!msg) return;
     const type = typeof msg.type === 'string' ? msg.type : '';
+
+    if (type === 'session.updated') {
+      this.resolveReady();
+      return;
+    }
 
     if (
       (type === 'response.audio.delta' || type === 'response.output_audio.delta')
@@ -141,7 +171,11 @@ export class OpenAiRealtimeLiveControlProvider implements LiveControlProvider {
     if (type === 'error') {
       const errObj = msg.error && typeof msg.error === 'object' ? (msg.error as Record<string, unknown>) : null;
       const errMsg = typeof errObj?.message === 'string' ? errObj.message : 'openai_realtime_error';
-      this.events?.onError?.(new Error(errMsg));
+      const err = new Error(errMsg);
+      this.events?.onError?.(err);
+      if (this.readyRejecter) {
+        this.rejectReady(err);
+      }
     }
   }
 
@@ -155,6 +189,7 @@ export class OpenAiRealtimeLiveControlProvider implements LiveControlProvider {
   }): Promise<void> {
     this.events = opts.events;
     this.executor = opts.executor;
+    this.sessionReady = false;
     this.events?.onStateChange?.('connecting');
 
     const { url, hostname } = normalizeEndpoint(opts.config.endpointUrl, opts.config.model);
@@ -168,20 +203,27 @@ export class OpenAiRealtimeLiveControlProvider implements LiveControlProvider {
     await new Promise<void>((resolve, reject) => {
       const ws = this.createWebSocket(url, protocols);
       this.ws = ws;
-      let settled = false;
+      this.readyResolver = resolve;
+      this.readyRejecter = reject;
 
       ws.addEventListener('open', () => {
-        if (settled || this.ws !== ws) return;
-        settled = true;
+        if (this.ws !== ws) return;
         this.connected = true;
+        // GA Realtime session.update format.
         this.sendJson({
           type: 'session.update',
           session: {
-            modalities: ['text', 'audio'],
+            type: 'realtime',
             instructions: DEFAULT_INSTRUCTIONS,
-            input_audio_format: 'pcm16',
-            output_audio_format: 'pcm16',
-            ...(opts.config.voice ? { voice: opts.config.voice } : {}),
+            audio: {
+              input: {
+                format: { type: 'audio/pcm', rate: 24_000 },
+              },
+              output: {
+                format: { type: 'audio/pcm', rate: 24_000 },
+                ...(opts.config.voice ? { voice: opts.config.voice } : {}),
+              },
+            },
             tools: opts.tools.map((tool) => ({
               type: 'function',
               name: tool.name,
@@ -191,8 +233,6 @@ export class OpenAiRealtimeLiveControlProvider implements LiveControlProvider {
             tool_choice: 'auto',
           },
         });
-        this.events?.onStateChange?.('connected');
-        resolve();
       });
 
       ws.addEventListener('message', (event) => {
@@ -204,10 +244,8 @@ export class OpenAiRealtimeLiveControlProvider implements LiveControlProvider {
         if (this.ws !== ws) return;
         const err = new Error('live_control_ws_error');
         this.events?.onError?.(err);
-        if (!settled) {
-          settled = true;
-          this.events?.onStateChange?.('error', err.message);
-          reject(err);
+        if (this.readyRejecter) {
+          this.rejectReady(err);
         }
       });
 
@@ -215,12 +253,10 @@ export class OpenAiRealtimeLiveControlProvider implements LiveControlProvider {
         if (this.ws !== ws) return;
         const wasConnected = this.connected;
         this.connected = false;
+        this.sessionReady = false;
         this.ws = null;
-        if (!settled) {
-          settled = true;
-          const err = new Error('live_control_ws_closed_before_open');
-          this.events?.onStateChange?.('error', err.message);
-          reject(err);
+        if (this.readyRejecter) {
+          this.rejectReady(new Error('live_control_ws_closed_before_ready'));
           return;
         }
         if (wasConnected) {
@@ -231,6 +267,7 @@ export class OpenAiRealtimeLiveControlProvider implements LiveControlProvider {
   }
 
   async sendAudioChunk(pcmBase64: string, _sampleRate: number): Promise<void> {
+    if (!this.sessionReady) return;
     this.sendJson({
       type: 'input_audio_buffer.append',
       audio: pcmBase64,
@@ -238,6 +275,7 @@ export class OpenAiRealtimeLiveControlProvider implements LiveControlProvider {
   }
 
   async sendVisionFrame(frame: LiveVisionFrame): Promise<void> {
+    if (!this.sessionReady) return;
     this.sendJson({
       type: 'conversation.item.create',
       item: {
@@ -254,6 +292,7 @@ export class OpenAiRealtimeLiveControlProvider implements LiveControlProvider {
   }
 
   async sendToolResult(callId: string, result: unknown): Promise<void> {
+    if (!this.sessionReady) return;
     this.sendJson({
       type: 'conversation.item.create',
       item: {
@@ -266,6 +305,7 @@ export class OpenAiRealtimeLiveControlProvider implements LiveControlProvider {
   }
 
   async sendText(text: string): Promise<void> {
+    if (!this.sessionReady) return;
     this.sendJson({
       type: 'conversation.item.create',
       item: {
@@ -277,11 +317,19 @@ export class OpenAiRealtimeLiveControlProvider implements LiveControlProvider {
   }
 
   async interrupt(): Promise<void> {
+    if (!this.sessionReady) return;
     this.sendJson({ type: 'response.cancel' });
   }
 
   async disconnect(): Promise<void> {
     this.connected = false;
+    this.sessionReady = false;
+    if (this.readyRejecter) {
+      const rej = this.readyRejecter;
+      this.readyResolver = null;
+      this.readyRejecter = null;
+      rej(new Error('live_control_disconnected'));
+    }
     const ws = this.ws;
     this.ws = null;
     if (ws) {

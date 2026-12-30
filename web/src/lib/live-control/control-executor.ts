@@ -3,15 +3,18 @@
  * standard tools defined in `shared/live-control.ts`.
  *
  * Safety invariants:
- * - Refuses pointer-coordinate actions in `wall_grid` mode (must switch_view first).
+ * - Shared `isViewAllowedForPayloads()` guard runs at tool entry, confirm,
+ *   dequeue, right before RCU dispatch, and before any WebRTC fallback so
+ *   switching back to `wall_grid` always blocks coordinate actions.
  * - Multi-machine confirmation freezes exact canonical targets + action payload;
  *   confirm_token is NEVER exposed to the model.
- * - Emergency stop, targeted stop, disconnect, and human preemption cancel BOTH
- *   in-flight requests AND queued batch items via cancel epochs + AbortControllers.
+ * - CancelScope binds `accountEpoch` + `globalCancelEpoch` + `targetCancelEpochs`
+ *   so account reset, logout, disconnect, stop, and human preemption block all
+ *   queued dispatches and late log/highlight writes.
  * - Only falls back to WebRTC DataChannel on explicit `not_dispatched` +
  *   `target_unavailable` (never replays uncertain or denied RCU calls).
- * - Coordinate mapping uses real physical dimensions (never downscaled JPEG size).
- * - Action logs and confirmation records store structured i18n keys + params.
+ * - Structured action/mode descriptors store i18n keys + params (zero hardcoded
+ *   English action/mode names leaked into non-English UI).
  */
 import {
   LIVE_CONTROL_ACTIONS,
@@ -46,6 +49,7 @@ export interface LiveControlExecutorOptions {
 }
 
 interface CancelScope {
+  accountEpoch: number;
   globalEpoch: number;
   targetEpochs: Map<string, number>;
   jobController: AbortController;
@@ -90,22 +94,32 @@ function actionUsesCoordinates(payload: LiveControlActionPayload): boolean {
   return false;
 }
 
-function describeActionForLog(payload: LiveControlActionPayload): string {
+function isViewAllowedForPayloads(payloads: readonly LiveControlActionPayload[]): boolean {
+  return !(
+    liveControlFleetRegistry.getState().viewMode === 'wall_grid'
+    && payloads.some(actionUsesCoordinates)
+  );
+}
+
+function actionI18nParams(payload: LiveControlActionPayload): Record<string, string | number> {
   switch (payload.action) {
     case 'click':
     case 'double_click':
     case 'right_click':
-      return `${payload.action}(${payload.x ?? '?'}, ${payload.y ?? '?'})`;
+      return { actionKind: payload.action, detail: `${payload.x ?? '?'}, ${payload.y ?? '?'}` };
     case 'drag':
-      return `drag(${payload.x ?? '?'},${payload.y ?? '?'} -> ${payload.end_x ?? '?'},${payload.end_y ?? '?'})`;
+      return {
+        actionKind: 'drag',
+        detail: `${payload.x ?? '?'},${payload.y ?? '?'} → ${payload.end_x ?? '?'},${payload.end_y ?? '?'}`,
+      };
     case 'type_text':
-      return `type_text(${(payload.text ?? '').slice(0, 24)})`;
+      return { actionKind: 'type_text', detail: (payload.text ?? '').slice(0, 24) };
     case 'press_key':
-      return `press_key(${payload.key ?? ''})`;
+      return { actionKind: 'press_key', detail: payload.key ?? '' };
     case 'scroll':
-      return `scroll(${payload.delta_x ?? 0}, ${payload.delta_y ?? 0})`;
+      return { actionKind: 'scroll', detail: `${payload.delta_x ?? 0}, ${payload.delta_y ?? 0}` };
     case 'open_url':
-      return `open_url(${payload.url ?? ''})`;
+      return { actionKind: 'open_url', detail: payload.url ?? '' };
   }
 }
 
@@ -239,7 +253,6 @@ function tryWebRtcNormalizedFallback(
   }
 }
 
-/** Strict guard: only explicit non-dispatched unavailability may fall back to WebRTC. */
 function isSafeToFallbackFromRcu(env: ComputerUseHttpEnvelope): boolean {
   return env.outcome === 'not_dispatched' && env.reason === 'target_unavailable';
 }
@@ -286,6 +299,7 @@ export class LiveControlActionExecutor implements LiveControlExecutor {
       targetEpochs.set(t.hostKey, this.getTargetEpoch(t.hostKey));
     }
     return {
+      accountEpoch: liveControlFleetRegistry.getAccountEpoch(),
       globalEpoch: this.globalCancelEpoch,
       targetEpochs,
       jobController,
@@ -296,7 +310,12 @@ export class LiveControlActionExecutor implements LiveControlExecutor {
     this.activeJobControllers.delete(scope.jobController);
   }
 
+  private isAccountAlive(scope: CancelScope): boolean {
+    return scope.accountEpoch === liveControlFleetRegistry.getAccountEpoch();
+  }
+
   private isCancelled(scope: CancelScope, hostKey: string): boolean {
+    if (!this.isAccountAlive(scope)) return true;
     if (scope.jobController.signal.aborted) return true;
     if (scope.globalEpoch !== this.globalCancelEpoch) return true;
     const expectedTargetEpoch = scope.targetEpochs.get(hostKey);
@@ -355,7 +374,8 @@ export class LiveControlActionExecutor implements LiveControlExecutor {
     return abortedAny;
   }
 
-  async stopActions(targetId?: string): Promise<void> {
+  async stopActions(targetId?: string, opts?: { recordLog?: boolean }): Promise<void> {
+    const recordLog = opts?.recordLog !== false;
     if (targetId) {
       const target = liveControlFleetRegistry.getRegisteredTarget(targetId);
       const key = target?.hostKey ?? targetId;
@@ -370,13 +390,15 @@ export class LiveControlActionExecutor implements LiveControlExecutor {
       if (pending && pending.frozenTargets.some((t) => t.hostKey === key)) {
         liveControlFleetRegistry.patchState({ pendingFleetConfirmation: null });
       }
-      liveControlFleetRegistry.appendActionLog({
-        tool: LIVE_CONTROL_TOOLS.STOP_ACTIONS,
-        targetId: key,
-        summaryKey: 'live_control.log_stop_target',
-        summaryParams: { target: target?.displayName ?? key },
-        ok: true,
-      });
+      if (recordLog) {
+        liveControlFleetRegistry.appendActionLog({
+          tool: LIVE_CONTROL_TOOLS.STOP_ACTIONS,
+          targetId: key,
+          summaryKey: 'live_control.log_stop_target',
+          summaryParams: { target: target?.displayName ?? key },
+          ok: true,
+        });
+      }
       return;
     }
 
@@ -391,11 +413,13 @@ export class LiveControlActionExecutor implements LiveControlExecutor {
     }
     this.inflightControllers.clear();
     liveControlFleetRegistry.patchState({ pendingFleetConfirmation: null });
-    liveControlFleetRegistry.appendActionLog({
-      tool: LIVE_CONTROL_TOOLS.STOP_ACTIONS,
-      summaryKey: 'live_control.log_stop_all',
-      ok: true,
-    });
+    if (recordLog) {
+      liveControlFleetRegistry.appendActionLog({
+        tool: LIVE_CONTROL_TOOLS.STOP_ACTIONS,
+        summaryKey: 'live_control.log_stop_all',
+        ok: true,
+      });
+    }
   }
 
   private resolveSingleTarget(targetRef?: string): RegisteredLiveTarget | null {
@@ -403,7 +427,6 @@ export class LiveControlActionExecutor implements LiveControlExecutor {
       return liveControlFleetRegistry.getRegisteredTarget(targetRef) ?? null;
     }
     const state = liveControlFleetRegistry.getState();
-    // Always resolve current local binding in local mode (never stale focusedTargetId).
     if (state.viewMode === 'local') {
       return liveControlFleetRegistry.getLocalTarget();
     }
@@ -448,6 +471,9 @@ export class LiveControlActionExecutor implements LiveControlExecutor {
     if (this.isCancelled(scope, target.hostKey)) {
       return { ok: false, targetId: target.hostKey, error: 'cancelled_before_dispatch', durationMs: 0 };
     }
+    if (!isViewAllowedForPayloads([payload])) {
+      return { ok: false, targetId: target.hostKey, error: 'wall_grid_coordinates_forbidden', durationMs: 0 };
+    }
     if (!target.online) {
       return { ok: false, targetId: target.hostKey, error: 'target_offline', durationMs: 0 };
     }
@@ -461,20 +487,19 @@ export class LiveControlActionExecutor implements LiveControlExecutor {
       if (
         mapped.error === 'unknown_physical_resolution'
         && !this.isCancelled(scope, target.hostKey)
+        && isViewAllowedForPayloads([payload])
         && tryWebRtcNormalizedFallback(target, payload)
       ) {
-        return {
-          ok: true,
-          targetId: target.hostKey,
-          message: `${describeActionForLog(payload)} sent via live desktop channel`,
-          durationMs: Date.now() - started,
-        };
+        return { ok: true, targetId: target.hostKey, durationMs: Date.now() - started };
       }
       return { ok: false, targetId: target.hostKey, error: mapped.error, durationMs: 0 };
     }
 
     if (this.isCancelled(scope, target.hostKey)) {
       return { ok: false, targetId: target.hostKey, error: 'cancelled_before_dispatch', durationMs: 0 };
+    }
+    if (!isViewAllowedForPayloads([payload])) {
+      return { ok: false, targetId: target.hostKey, error: 'wall_grid_coordinates_forbidden', durationMs: 0 };
     }
 
     const controller = this.registerController(target.hostKey);
@@ -487,26 +512,16 @@ export class LiveControlActionExecutor implements LiveControlExecutor {
         { signal: controller.signal, accountUserId: target.accountUserId },
       );
       if (env.outcome === 'completed' && env.result?.ok === true) {
-        return {
-          ok: true,
-          targetId: target.hostKey,
-          message: `${describeActionForLog(payload)} completed`,
-          durationMs: Date.now() - started,
-        };
+        return { ok: true, targetId: target.hostKey, durationMs: Date.now() - started };
       }
-      // Strictly fall back ONLY on explicit non-dispatched unavailability & not cancelled.
       if (
         isSafeToFallbackFromRcu(env)
         && !controller.signal.aborted
         && !this.isCancelled(scope, target.hostKey)
+        && isViewAllowedForPayloads([payload])
         && tryWebRtcNormalizedFallback(target, payload)
       ) {
-        return {
-          ok: true,
-          targetId: target.hostKey,
-          message: `${describeActionForLog(payload)} sent via live desktop channel`,
-          durationMs: Date.now() - started,
-        };
+        return { ok: true, targetId: target.hostKey, durationMs: Date.now() - started };
       }
       return {
         ok: false,
@@ -516,14 +531,8 @@ export class LiveControlActionExecutor implements LiveControlExecutor {
       };
     } catch (err) {
       if (controller.signal.aborted || this.isCancelled(scope, target.hostKey)) {
-        return {
-          ok: false,
-          targetId: target.hostKey,
-          error: 'aborted',
-          durationMs: Date.now() - started,
-        };
+        return { ok: false, targetId: target.hostKey, error: 'aborted', durationMs: Date.now() - started };
       }
-      // Do NOT replay uncertain network/timeout errors over WebRTC.
       return {
         ok: false,
         targetId: target.hostKey,
@@ -532,9 +541,11 @@ export class LiveControlActionExecutor implements LiveControlExecutor {
       };
     } finally {
       this.unregisterController(target.hostKey, controller);
-      const isFocused = liveControlFleetRegistry.getState().focusedTargetId === target.hostKey
-        && liveControlFleetRegistry.getState().viewMode !== 'wall_grid';
-      liveControlFleetRegistry.setTargetHighlight(target.hostKey, isFocused ? 'viewing' : 'idle');
+      if (this.isAccountAlive(scope)) {
+        const isFocused = liveControlFleetRegistry.getState().focusedTargetId === target.hostKey
+          && liveControlFleetRegistry.getState().viewMode !== 'wall_grid';
+        liveControlFleetRegistry.setTargetHighlight(target.hostKey, isFocused ? 'viewing' : 'idle');
+      }
     }
   }
 
@@ -546,6 +557,9 @@ export class LiveControlActionExecutor implements LiveControlExecutor {
     const started = Date.now();
     if (this.isCancelled(scope, target.hostKey)) {
       return { ok: false, targetId: target.hostKey, error: 'cancelled_before_dispatch', durationMs: 0 };
+    }
+    if (!isViewAllowedForPayloads(steps)) {
+      return { ok: false, targetId: target.hostKey, error: 'wall_grid_coordinates_forbidden', durationMs: 0 };
     }
     if (!target.online) {
       return { ok: false, targetId: target.hostKey, error: 'target_offline', durationMs: 0 };
@@ -567,6 +581,9 @@ export class LiveControlActionExecutor implements LiveControlExecutor {
     if (this.isCancelled(scope, target.hostKey)) {
       return { ok: false, targetId: target.hostKey, error: 'cancelled_before_dispatch', durationMs: 0 };
     }
+    if (!isViewAllowedForPayloads(steps)) {
+      return { ok: false, targetId: target.hostKey, error: 'wall_grid_coordinates_forbidden', durationMs: 0 };
+    }
 
     const controller = this.registerController(target.hostKey);
     liveControlFleetRegistry.setTargetHighlight(target.hostKey, 'acting');
@@ -581,9 +598,7 @@ export class LiveControlActionExecutor implements LiveControlExecutor {
       return {
         ok,
         targetId: target.hostKey,
-        ...(ok
-          ? { message: `batch(${steps.length}) completed` }
-          : { error: env.result?.error || env.reason || env.outcome }),
+        ...(ok ? {} : { error: env.result?.error || env.reason || env.outcome }),
         durationMs: Date.now() - started,
       };
     } catch (err) {
@@ -597,9 +612,11 @@ export class LiveControlActionExecutor implements LiveControlExecutor {
       };
     } finally {
       this.unregisterController(target.hostKey, controller);
-      const isFocused = liveControlFleetRegistry.getState().focusedTargetId === target.hostKey
-        && liveControlFleetRegistry.getState().viewMode !== 'wall_grid';
-      liveControlFleetRegistry.setTargetHighlight(target.hostKey, isFocused ? 'viewing' : 'idle');
+      if (this.isAccountAlive(scope)) {
+        const isFocused = liveControlFleetRegistry.getState().focusedTargetId === target.hostKey
+          && liveControlFleetRegistry.getState().viewMode !== 'wall_grid';
+        liveControlFleetRegistry.setTargetHighlight(target.hostKey, isFocused ? 'viewing' : 'idle');
+      }
     }
   }
 
@@ -628,6 +645,15 @@ export class LiveControlActionExecutor implements LiveControlExecutor {
             };
             continue;
           }
+          if (!isViewAllowedForPayloads(payloads)) {
+            results[idx] = {
+              ok: false,
+              targetId: target.hostKey,
+              error: 'wall_grid_coordinates_forbidden',
+              durationMs: 0,
+            };
+            continue;
+          }
           results[idx] = hasBatch
             ? await this.dispatchBatchSteps(target, payloads, scope)
             : await this.dispatchSingleAction(target, payloads[0]!, scope);
@@ -639,29 +665,42 @@ export class LiveControlActionExecutor implements LiveControlExecutor {
 
     const succeeded = results.filter((r) => r.ok).length;
     const failed = results.length - succeeded;
-    liveControlFleetRegistry.appendActionLog({
-      tool: LIVE_CONTROL_TOOLS.OPERATE_FLEET,
-      summaryKey: 'live_control.log_fleet_result',
-      summaryParams: {
-        action: hasBatch ? `batch(${payloads.length})` : describeActionForLog(payloads[0]!),
-        succeeded,
-        total: results.length,
-      },
-      ok: failed === 0,
-    });
+    if (this.isAccountAlive(scope)) {
+      liveControlFleetRegistry.appendActionLog({
+        tool: LIVE_CONTROL_TOOLS.OPERATE_FLEET,
+        summaryKey: 'live_control.log_fleet_result',
+        summaryParams: {
+          ...(hasBatch
+            ? { actionKind: 'batch', batchCount: payloads.length }
+            : actionI18nParams(payloads[0]!)),
+          succeeded,
+          total: results.length,
+        },
+        ok: failed === 0,
+      });
+    }
     return { ok: failed === 0, succeeded, failed, results };
   }
 
   async confirmPendingFleetAction(): Promise<unknown> {
     const pending = liveControlFleetRegistry.getState().pendingFleetConfirmation;
     if (!pending) return { ok: false, error: 'no_pending_confirmation' };
-    // Atomically consume single-use approval BEFORE executing.
     liveControlFleetRegistry.patchState({ pendingFleetConfirmation: null });
 
-    const frozenTargets = pending.frozenTargets;
+    const args = pending.toolArgs;
+    const hasBatch = Array.isArray(args.batch_steps) && args.batch_steps.length > 0;
+    const payloads: LiveControlActionPayload[] = hasBatch
+      ? (args.batch_steps as unknown[]).filter(isPlainRecord).map((s) => s as unknown as LiveControlActionPayload).filter((s) => isLiveControlAction(s.action))
+      : [args as unknown as LiveControlActionPayload];
+
+    // Re-check viewMode right at confirmation execution time!
+    if (!isViewAllowedForPayloads(payloads)) {
+      return { ok: false, error: 'wall_grid_coordinates_forbidden' };
+    }
+
     const resolvedTargets: RegisteredLiveTarget[] = [];
     const missingResults: LiveControlExecutionResult[] = [];
-    for (const frozen of frozenTargets) {
+    for (const frozen of pending.frozenTargets) {
       const current = liveControlFleetRegistry.getRegisteredTarget(frozen.hostKey);
       if (
         !current
@@ -679,12 +718,6 @@ export class LiveControlActionExecutor implements LiveControlExecutor {
       }
       resolvedTargets.push(current);
     }
-
-    const args = pending.toolArgs;
-    const hasBatch = Array.isArray(args.batch_steps) && args.batch_steps.length > 0;
-    const payloads: LiveControlActionPayload[] = hasBatch
-      ? (args.batch_steps as unknown[]).filter(isPlainRecord).map((s) => s as unknown as LiveControlActionPayload).filter((s) => isLiveControlAction(s.action))
-      : [args as unknown as LiveControlActionPayload];
 
     if (resolvedTargets.length === 0) {
       return { ok: false, succeeded: 0, failed: missingResults.length, results: missingResults };
@@ -727,10 +760,7 @@ export class LiveControlActionExecutor implements LiveControlExecutor {
       return { ok: false, error: 'invalid_fleet_action' };
     }
 
-    if (
-      liveControlFleetRegistry.getState().viewMode === 'wall_grid'
-      && payloads.some(actionUsesCoordinates)
-    ) {
+    if (!isViewAllowedForPayloads(payloads)) {
       return {
         ok: false,
         error: 'wall_grid_coordinates_forbidden',
@@ -739,19 +769,20 @@ export class LiveControlActionExecutor implements LiveControlExecutor {
     }
 
     const uiState = liveControlFleetRegistry.getState();
-    // Never accept model-supplied confirm_token to bypass UI confirmation.
     if (uiState.confirmFleetBroadcast && targets.length > 1) {
       const frozenTargets = targets.map(freezeTarget);
       const token = randomConfirmToken();
-      const actionLabel = hasBatch ? `batch(${payloads.length})` : describeActionForLog(payloads[0]!);
       const frozenArgs: Record<string, unknown> = JSON.parse(JSON.stringify(args));
       delete frozenArgs.confirm_token;
+      const actionParams = hasBatch
+        ? { actionKind: 'batch', batchCount: payloads.length }
+        : actionI18nParams(payloads[0]!);
       liveControlFleetRegistry.patchState({
         pendingFleetConfirmation: {
           token,
           actionSummaryKey: 'live_control.fleet_confirm_summary',
           actionSummaryParams: {
-            action: actionLabel,
+            ...actionParams,
             count: frozenTargets.length,
             targets: frozenTargets.map((t) => t.displayName).join(', '),
           },
@@ -765,7 +796,7 @@ export class LiveControlActionExecutor implements LiveControlExecutor {
         confirmationRequired: true,
         targetCount: frozenTargets.length,
         targets: frozenTargets.map((t) => ({ id: t.hostKey, name: t.displayName })),
-        message: `User confirmation required before running ${actionLabel} on ${frozenTargets.length} machines.`,
+        message: `User confirmation required before running on ${frozenTargets.length} machines.`,
       };
     }
 
@@ -793,9 +824,7 @@ export class LiveControlActionExecutor implements LiveControlExecutor {
         }
         const targetRef = typeof args.target === 'string' ? args.target : undefined;
         const switched = this.visionRouter.setViewMode(args.mode, targetRef);
-        if (!switched.ok) {
-          return switched;
-        }
+        if (!switched.ok) return switched;
         liveControlFleetRegistry.appendActionLog({
           tool,
           targetId: switched.focusedTargetId ?? undefined,
@@ -833,10 +862,7 @@ export class LiveControlActionExecutor implements LiveControlExecutor {
           return { ok: false, error: 'invalid_action' };
         }
         const payload = args as unknown as LiveControlActionPayload;
-        if (
-          liveControlFleetRegistry.getState().viewMode === 'wall_grid'
-          && actionUsesCoordinates(payload)
-        ) {
+        if (!isViewAllowedForPayloads([payload])) {
           return {
             ok: false,
             error: 'wall_grid_coordinates_forbidden',
@@ -854,18 +880,20 @@ export class LiveControlActionExecutor implements LiveControlExecutor {
         } finally {
           this.releaseCancelScope(scope);
         }
-        liveControlFleetRegistry.appendActionLog({
-          tool,
-          targetId: target.hostKey,
-          summaryKey: result.ok ? 'live_control.log_action_ok' : 'live_control.log_action_fail',
-          summaryParams: {
-            action: describeActionForLog(payload),
-            target: target.displayName,
-            error: result.error ?? '',
-          },
-          ok: result.ok,
-          durationMs: result.durationMs,
-        });
+        if (this.isAccountAlive(scope)) {
+          liveControlFleetRegistry.appendActionLog({
+            tool,
+            targetId: target.hostKey,
+            summaryKey: result.ok ? 'live_control.log_action_ok' : 'live_control.log_action_fail',
+            summaryParams: {
+              ...actionI18nParams(payload),
+              target: target.displayName,
+              error: result.error ?? '',
+            },
+            ok: result.ok,
+            durationMs: result.durationMs,
+          });
+        }
         return result;
       }
       case LIVE_CONTROL_TOOLS.OPERATE_FLEET: {

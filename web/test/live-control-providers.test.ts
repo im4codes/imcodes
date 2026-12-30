@@ -93,53 +93,65 @@ describe('Live Control provider registry & drivers', () => {
     expect(createLiveControlProvider('custom')).toBe(customStub);
   });
 
-  it('implements MiniCPM-o 5.5 map.realtime handshake, session.created gate, unit append, and tool_call_id loop', async () => {
-    let ws!: FakeWebSocket;
-    const onToolCall = vi.fn();
-    const onAudioChunk = vi.fn();
+  it('implements MiniCPM-o 5.5 single audio-unit clock with placeholder frame, no video-triggered pad, and tool_call_id loop', async () => {
+    vi.useFakeTimers();
+    try {
+      let ws!: FakeWebSocket;
+      const onToolCall = vi.fn();
+      const onAudioChunk = vi.fn();
 
-    const provider = new MiniCpmOLiveControlProvider({
-      createWebSocket: (url, protocols) => {
-        ws = new FakeWebSocket(url, protocols);
-        queueMicrotask(() => queueMicrotask(() => {
-          ws.emit('message', { data: JSON.stringify({ type: 'session.created' }) });
-        }));
-        return ws as unknown as WebSocket;
-      },
-    });
-    await provider.connect({
-      config: baseConfig('minicpm-o', 'https://192.168.2.70:9529'),
-      visionSource: dummyVision,
-      executor: dummyExecutor,
-      tools: buildLiveControlToolSchemas(),
-      events: { onToolCall, onAudioChunk },
-    });
+      const provider = new MiniCpmOLiveControlProvider({
+        createWebSocket: (url, protocols) => {
+          ws = new FakeWebSocket(url, protocols);
+          queueMicrotask(() => queueMicrotask(() => {
+            ws.emit('message', { data: JSON.stringify({ type: 'session.created' }) });
+          }));
+          return ws as unknown as WebSocket;
+        },
+      });
+      await provider.connect({
+        config: baseConfig('minicpm-o', 'https://192.168.2.70:9529'),
+        visionSource: dummyVision,
+        executor: dummyExecutor,
+        tools: buildLiveControlToolSchemas(),
+        events: { onToolCall, onAudioChunk },
+      });
 
-    expect(ws.protocols).toEqual(['map.realtime']);
-    expect(ws.sent[0]?.type).toBe('session.init');
-    expect((ws.sent[0]?.payload as Record<string, unknown>)?.fc_duplex).toBe(true);
+      expect(ws.protocols).toEqual(['map.realtime']);
+      expect(ws.sent[0]?.type).toBe('session.init');
+      expect((ws.sent[0]?.payload as Record<string, unknown>)?.fc_duplex).toBe(true);
 
-    await provider.sendVisionFrame({
-      targetId: 'host-1', width: 960, height: 540, mimeType: 'image/jpeg', dataBase64: 'SlBFRw==', capturedAt: 1,
-    });
-    expect(ws.sent[1]?.type).toBe('input.append');
-    const inp = ws.sent[1]?.input as Record<string, unknown>;
-    expect(inp.video_frames).toEqual(['SlBFRw==']);
-    expect(typeof inp.audio).toBe('string');
+      // sendVisionFrame alone must NOT emit an extra audio-padded unit.
+      await provider.sendVisionFrame({
+        targetId: 'host-1', width: 960, height: 540, mimeType: 'image/jpeg', dataBase64: 'SlBFRw==', capturedAt: 1,
+      });
+      expect(ws.sent).toHaveLength(1);
 
-    ws.emit('message', { data: JSON.stringify({ type: 'response.spoken.delta.audio', audio: 'QVVESU8=', sample_rate: 24000 }) });
-    expect(onAudioChunk).toHaveBeenCalledWith('QVVESU8=', 24000);
+      // Single clock tick emits exactly one unit carrying audio + latest frame.
+      vi.advanceTimersByTime(1_000);
+      expect(ws.sent).toHaveLength(2);
+      expect(ws.sent[1]?.type).toBe('input.append');
+      const inp = ws.sent[1]?.input as Record<string, unknown>;
+      expect(inp.video_frames).toEqual(['SlBFRw==']);
+      expect(typeof inp.audio).toBe('string');
 
-    ws.emit('message', { data: JSON.stringify({ type: 'response.tool_call.begin', tool_call_id: 'tc_42', name: 'list_machines' }) });
-    ws.emit('message', { data: JSON.stringify({ type: 'response.tool_call.delta', tool_call_id: 'tc_42', delta: '{}' }) });
-    ws.emit('message', { data: JSON.stringify({ type: 'response.tool_call.done', tool_call_id: 'tc_42' }) });
-    expect(onToolCall).toHaveBeenCalledWith({ id: 'tc_42', name: 'list_machines', args: {} });
+      ws.emit('message', { data: JSON.stringify({ type: 'response.spoken.delta.audio', audio: 'QVVESU8=', sample_rate: 24000 }) });
+      expect(onAudioChunk).toHaveBeenCalledWith('QVVESU8=', 24000);
 
-    await provider.sendToolResult('tc_42', { ok: true });
-    expect(ws.sent.at(-1)).toEqual({ type: 'input.tool_result', tool_call_id: 'tc_42', content: '{"ok":true}' });
+      ws.emit('message', { data: JSON.stringify({ type: 'response.tool_call.begin', tool_call_id: 'tc_42', name: 'list_machines' }) });
+      ws.emit('message', { data: JSON.stringify({ type: 'response.tool_call.delta', tool_call_id: 'tc_42', delta: '{}' }) });
+      ws.emit('message', { data: JSON.stringify({ type: 'response.tool_call.done', tool_call_id: 'tc_42' }) });
+      expect(onToolCall).toHaveBeenCalledWith({ id: 'tc_42', name: 'list_machines', args: {} });
+
+      await provider.sendToolResult('tc_42', { ok: true });
+      expect(ws.sent.at(-1)).toEqual({ type: 'input.tool_result', tool_call_id: 'tc_42', content: '{"ok":true}' });
+      await provider.disconnect();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
-  it('authenticates OpenAI Realtime via browser subprotocol, rejects missing key on default endpoint, and handles GA audio events', async () => {
+  it('uses OpenAI Realtime GA format, rejects missing key or error before session.updated, and handles GA audio events', async () => {
     const providerNoKey = new OpenAiRealtimeLiveControlProvider({
       createWebSocket: (url, protocols) => new FakeWebSocket(url, protocols) as unknown as WebSocket,
     });
@@ -156,11 +168,14 @@ describe('Live Control provider registry & drivers', () => {
     const provider = new OpenAiRealtimeLiveControlProvider({
       createWebSocket: (url, protocols) => {
         ws = new FakeWebSocket(url, protocols);
+        queueMicrotask(() => queueMicrotask(() => {
+          ws.emit('message', { data: JSON.stringify({ type: 'session.updated' }) });
+        }));
         return ws as unknown as WebSocket;
       },
     });
     await provider.connect({
-      config: baseConfig('openai-realtime', 'wss://api.openai.com/v1/realtime'),
+      config: { ...baseConfig('openai-realtime', 'wss://api.openai.com/v1/realtime'), model: 'gpt-realtime' },
       apiKey: 'sk-test-123',
       visionSource: dummyVision,
       executor: dummyExecutor,
@@ -168,14 +183,20 @@ describe('Live Control provider registry & drivers', () => {
       events: { onAudioChunk, onStateChange },
     });
 
-    expect(ws.protocols).toContain('openai-insecure-api-key.sk-test-123');
+    expect(ws.protocols).toEqual(['realtime', 'openai-insecure-api-key.sk-test-123']);
+    const session = (ws.sent[0]?.session as Record<string, unknown>);
+    expect(session.type).toBe('realtime');
+    expect(session.audio).toEqual({
+      input: { format: { type: 'audio/pcm', rate: 24000 } },
+      output: { format: { type: 'audio/pcm', rate: 24000 }, voice: 'alloy' },
+    });
     ws.emit('message', { data: JSON.stringify({ type: 'response.output_audio.delta', delta: 'R0E=' }) });
     expect(onAudioChunk).toHaveBeenCalledWith('R0E=', 24000);
     ws.emit('message', { data: JSON.stringify({ type: 'input_audio_buffer.speech_started' }) });
     expect(onStateChange).toHaveBeenCalledWith('connected', 'interrupted');
   });
 
-  it('waits for Gemini Live setupComplete, normalizes model & schema, and decodes binary frames in order', async () => {
+  it('waits for Gemini Live setupComplete, preserves operate_fleet properties, and decodes binary frames in order', async () => {
     let ws!: FakeWebSocket;
     const onAudioChunk = vi.fn();
     const onToolCall = vi.fn();
@@ -188,7 +209,7 @@ describe('Live Control provider registry & drivers', () => {
 
     let resolved = false;
     const connectPromise = provider.connect({
-      config: baseConfig('gemini-live', 'wss://example.com/live'),
+      config: { ...baseConfig('gemini-live', 'wss://example.com/live'), model: 'gemini-2.5-flash-native-audio-preview-12-25' },
       apiKey: 'gem-key',
       visionSource: dummyVision,
       executor: dummyExecutor,
@@ -198,15 +219,21 @@ describe('Live Control provider registry & drivers', () => {
 
     await new Promise((r) => setTimeout(r, 10));
     expect(resolved).toBe(false);
-    // Sending audio before setupComplete must NOT emit anything.
     await provider.sendAudioChunk('UFJF', 16000);
-    expect(ws.sent).toHaveLength(1); // only setup frame
+    expect(ws.sent).toHaveLength(1);
 
     const setup = ws.sent[0]?.setup as Record<string, unknown>;
-    expect(setup.model).toBe('models/gemini-2.0-flash-exp');
+    expect(setup.model).toBe('models/gemini-2.5-flash-native-audio-preview-12-25');
     const serializedSetup = JSON.stringify(setup);
     expect(serializedSetup).not.toContain('"oneOf"');
     expect(serializedSetup).not.toContain('"additionalProperties"');
+    // Verify operate_fleet retains ALL its parameters (targets, action, batch_steps).
+    const decls = ((setup.tools as Array<{ functionDeclarations: Array<{ name: string; parameters: { properties: Record<string, unknown> } }> }>)[0]!.functionDeclarations);
+    const fleetDecl = decls.find((d) => d.name === 'operate_fleet')!;
+    expect(Object.keys(fleetDecl.parameters.properties)).toEqual(
+      expect.arrayContaining(['targets', 'action', 'batch_steps', 'confirm_token']),
+    );
+    expect(fleetDecl.parameters.properties.targets).toHaveProperty('anyOf');
 
     // Deliver setupComplete as binary ArrayBuffer, then toolCall as Blob.
     const enc = new TextEncoder();

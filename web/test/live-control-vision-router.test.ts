@@ -70,25 +70,128 @@ describe('VisionSourceRouter', () => {
     liveControlFleetRegistry.resetAccountState();
   });
 
-  it('keeps physical screen size separate from downscaled JPEG preview dimensions', async () => {
-    const readyVideo = createFakeVideo(4, 2000, 1000);
+  it('prefers display topology physical resolution over downscaled video and updates on display switch', async () => {
+    const downscaledVideo = createFakeVideo(4, 960, 540);
+    let selectedDisplayId = 'disp-1';
     cleanups.push(liveControlFleetRegistry.registerWallTarget({
       hostKey: 'host-1',
       serverId: 'srv-1',
-      displayName: 'Wide Box',
-      os: 'linux',
+      displayName: 'Multi-Display Box',
+      os: 'mac',
       online: true,
       canView: true,
       canExecute: true,
       slot: 1,
-      getVideoElement: () => readyVideo,
+      getVideoElement: () => downscaledVideo,
+      getConnection: () => ({
+        current: () => ({
+          selectedDisplayId,
+          layoutRevision: selectedDisplayId === 'disp-1' ? 1 : 2,
+          displays: [
+            { id: 'disp-1', available: true, primary: true, width: 2560, height: 1440 },
+            { id: 'disp-2', available: true, primary: false, width: 1920, height: 1080 },
+          ],
+        }),
+      }) as never,
     }));
 
     router.setViewMode('single', '#1');
     const frame = await router.captureFrame();
     expect(frame?.width).toBe(960);
-    expect(frame?.height).toBe(480);
-    expect(router.getPhysicalDimensions('host-1')).toEqual({ width: 2000, height: 1000 });
+    expect(frame?.height).toBe(540);
+    expect(router.getPhysicalDimensions('host-1')).toEqual({ width: 2560, height: 1440 });
+
+    selectedDisplayId = 'disp-2';
+    expect(router.getPhysicalDimensions('host-1')).toEqual({ width: 1920, height: 1080 });
+  });
+
+  it('aborts pending local screenshot on local rebind and prevents stale loop restart after stop/start', async () => {
+    let resolveA: ((res: unknown) => void) | undefined;
+    let notifyCaptureStarted!: () => void;
+    const captureStarted = new Promise<void>((resolve) => { notifyCaptureStarted = resolve; });
+    const slowRouter = new VisionSourceRouter({
+      captureScreenshot: () => new Promise((resolve) => {
+        resolveA = resolve;
+        notifyCaptureStarted();
+      }),
+    });
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: undefined,
+    });
+    liveControlFleetRegistry.setManualLocalNodeId('node_a');
+    slowRouter.setViewMode('local');
+    const pA = slowRouter.captureFrame();
+    await captureStarted;
+    expect(resolveA).toBeTypeOf('function');
+    // Rebind A -> B before screenshot for A resolves.
+    liveControlFleetRegistry.setManualLocalNodeId('node_b');
+    resolveA!({
+      frame: { targetId: 'node_a', width: 960, height: 540, mimeType: 'image/jpeg', dataBase64: 'staleA', capturedAt: 1 },
+    });
+    expect(await pA).toBeNull();
+    slowRouter.dispose();
+
+    // Verify old run's in-flight tick does not emit or poison the new run after stop() + start().
+    vi.useFakeTimers();
+    try {
+      const resolvers: Array<(res: unknown) => void> = [];
+      const emitted: string[] = [];
+      const loopRouter = new VisionSourceRouter({
+        captureScreenshot: () => new Promise((resolve) => { resolvers.push(resolve); }),
+      });
+      loopRouter.subscribeFrames((frame) => { emitted.push(frame.dataBase64); });
+      cleanups.push(liveControlFleetRegistry.registerWallTarget({
+        hostKey: 'host-loop', serverId: 'srv-loop', displayName: 'Loop', online: true, canView: true, canExecute: true, slot: 1,
+      }));
+      loopRouter.setViewMode('single', '#1');
+      loopRouter.start();
+      await vi.advanceTimersByTimeAsync(1_100);
+      expect(resolvers).toHaveLength(1);
+
+      // Restart loop while tick #1 is still in flight.
+      loopRouter.stop();
+      loopRouter.start();
+      await vi.advanceTimersByTimeAsync(1_100);
+      expect(resolvers).toHaveLength(2);
+
+      // Settle old tick #1 after restart -> must NOT emit or disturb new tick #2.
+      resolvers[0]!({
+        frame: { targetId: 'srv-loop', width: 960, height: 540, mimeType: 'image/jpeg', dataBase64: 'stale-run-1', capturedAt: 1 },
+      });
+      await Promise.resolve();
+      expect(emitted).toEqual([]);
+
+      resolvers[1]!({
+        frame: { targetId: 'srv-loop', width: 960, height: 540, mimeType: 'image/jpeg', dataBase64: 'fresh-run-2', capturedAt: 2 },
+      });
+      await vi.advanceTimersByTimeAsync(10);
+      expect(emitted).toEqual(['fresh-run-2']);
+      loopRouter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('preserves active pre-connect local share stream when stop({ releaseLocalStream: false }) runs', async () => {
+    const stopTrack = vi.fn();
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: {
+        getDisplayMedia: vi.fn(async () => ({
+          active: true,
+          getTracks: () => [{ stop: stopTrack }],
+          getVideoTracks: () => [{ addEventListener: vi.fn(), stop: stopTrack }],
+        }) as unknown as MediaStream),
+      },
+    });
+    router.setViewMode('local');
+    expect(await router.requestLocalScreenShare()).toBe(true);
+    router.stop({ releaseLocalStream: false });
+    expect(stopTrack).not.toHaveBeenCalled();
+    expect(router.hasActiveLocalStream()).toBe(true);
+    router.stop({ releaseLocalStream: true });
+    expect(stopTrack).toHaveBeenCalledTimes(1);
   });
 
   it('parses non-16:9 PNG header dimensions accurately', () => {

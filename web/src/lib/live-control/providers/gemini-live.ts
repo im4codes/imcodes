@@ -1,12 +1,15 @@
 /**
  * Gemini Multimodal Live WebSocket adapter for Live Control.
  *
- * - Normalizes model resource name (`models/<id>`).
+ * - Normalizes model resource name (`models/<id>`) using a current supported
+ *   native-audio default (`gemini-2.5-flash-native-audio-preview-12-25`).
  * - Sanitizes JSON Schema parameters (`const`, `oneOf`, `not`, `additionalProperties`)
- *   so Gemini Live accepts all 6 shared Live Control tools cleanly.
+ *   while PRESERVING every property of `operate_fleet` (root `oneOf` dropped,
+ *   nested `targets` `oneOf` converted to `anyOf` + `enum`).
  * - Resolves `connect()` only after `setupComplete` arrives; blocks media streaming
  *   before setup completes.
- * - Handles string, `Blob`, and `ArrayBuffer` / typed-array WS frames strictly in order.
+ * - Handles string, `Blob` (`text()` / `arrayBuffer()` / `FileReader`), and
+ *   `ArrayBuffer` / typed-array WS frames strictly in order.
  */
 import type {
   LiveControlExecutor,
@@ -21,6 +24,8 @@ import type {
 export interface GeminiLiveProviderOptions {
   createWebSocket?: (url: string) => WebSocket;
 }
+
+export const DEFAULT_GEMINI_LIVE_MODEL = 'gemini-2.5-flash-native-audio-preview-12-25';
 
 const DEFAULT_SYSTEM_INSTRUCTION = [
   'You are a concise realtime voice assistant controlling one or more computers.',
@@ -40,11 +45,14 @@ function normalizeEndpoint(endpointUrl: string, apiKey?: string): string {
 }
 
 function normalizeModelResourceName(model: string): string {
-  const trimmed = model.trim();
-  if (!trimmed) return 'models/gemini-2.0-flash-exp';
+  const trimmed = model.trim() || DEFAULT_GEMINI_LIVE_MODEL;
   return trimmed.startsWith('models/') ? trimmed : `models/${trimmed}`;
 }
 
+/**
+ * Convert a JSON Schema object into the Gemini FunctionDeclaration subset
+ * without dropping `properties` when a root schema carries `oneOf`.
+ */
 function sanitizeGeminiSchema(raw: unknown): Record<string, unknown> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return { type: 'object', properties: {} };
@@ -58,12 +66,8 @@ function sanitizeGeminiSchema(raw: unknown): Record<string, unknown> {
     out.enum = [src.const];
     return out;
   }
-  if (Array.isArray(src.oneOf)) {
-    // Gemini Live schema subset doesn't support `oneOf`; collapse to broadest compatible description.
-    out.type = 'object';
-    if (!out.description) out.description = 'Flexible target or action payload.';
-    return out;
-  }
+
+  // Always preserve `properties` / `required` / `items` even when `oneOf` exists (e.g. operate_fleet root).
   if (typeof src.type === 'string') out.type = src.type;
   if (Array.isArray(src.enum)) out.enum = [...src.enum];
   if (typeof src.minimum === 'number') out.minimum = src.minimum;
@@ -79,6 +83,12 @@ function sanitizeGeminiSchema(raw: unknown): Record<string, unknown> {
     }
     out.properties = props;
   }
+
+  // Convert nested `oneOf` (without sibling properties, e.g. `targets`) to `anyOf`.
+  if (!out.properties && Array.isArray(src.oneOf) && src.oneOf.length > 0) {
+    out.anyOf = src.oneOf.map((branch) => sanitizeGeminiSchema(branch));
+  }
+
   if (!out.type && out.properties) out.type = 'object';
   return out;
 }

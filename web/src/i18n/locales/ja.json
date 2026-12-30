@@ -8456,6 +8456,15 @@
     "reason_download_failed": "ダウンロードに失敗しました。",
     "reason_mint_failed": "登録チケット作成に失敗しました。",
     "reason_untrusted_origin": "信頼できないサーバーオリジンです。",
-    "reason_in_flight": "インストールは既に実行中です。"
+    "reason_in_flight": "インストールは既に実行中です。",
+    "action_click": "クリック",
+    "action_double_click": "ダブルクリック",
+    "action_right_click": "右クリック",
+    "action_drag": "ドラッグ",
+    "action_type_text": "文字入力",
+    "action_press_key": "キー押下",
+    "action_scroll": "スクロール",
+    "action_open_url": "URLを開く",
+    "action_batch": "一括操作（{{count}} ステップ）"
   }
 }

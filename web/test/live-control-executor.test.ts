@@ -326,4 +326,40 @@ describe('LiveControlActionExecutor', () => {
       expect.anything(),
     );
   });
+
+  it('blocks coordinate actions if view switches to wall_grid while awaiting confirmation or mid-batch', async () => {
+    liveControlFleetRegistry.setConfirmFleetBroadcast(true);
+    await executor.executeTool(LIVE_CONTROL_TOOLS.SWITCH_VIEW, { mode: 'single', target: '#1' });
+    await executor.executeTool(LIVE_CONTROL_TOOLS.OPERATE_FLEET, {
+      targets: 'all',
+      action: 'click',
+      x: 500,
+      y: 500,
+    });
+    // User switches back to wall_grid BEFORE clicking confirm.
+    await executor.executeTool(LIVE_CONTROL_TOOLS.SWITCH_VIEW, { mode: 'wall_grid' });
+    const blocked = await executor.confirmPendingFleetAction() as { ok: boolean; error: string };
+    expect(blocked.ok).toBe(false);
+    expect(blocked.error).toBe('wall_grid_coordinates_forbidden');
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+
+  it('does not write late action logs or highlights after account reset', async () => {
+    let resolveLate!: (env: ComputerUseHttpEnvelope) => void;
+    invokeMock.mockImplementationOnce(() => new Promise((resolve) => { resolveLate = resolve; }));
+
+    await executor.executeTool(LIVE_CONTROL_TOOLS.SWITCH_VIEW, { mode: 'single', target: '#1' });
+    const actionPromise = executor.executeTool(LIVE_CONTROL_TOOLS.OPERATE_MACHINE, {
+      target: '#1',
+      action: 'press_key',
+      key: 'Enter',
+    });
+
+    liveControlFleetRegistry.resetAccountState();
+    resolveLate(okEnvelope('press_key'));
+    await actionPromise;
+
+    expect(liveControlFleetRegistry.getState().actionLog).toHaveLength(0);
+    expect(liveControlFleetRegistry.getTargetHighlightState('host-win').highlight).toBe('idle');
+  });
 });

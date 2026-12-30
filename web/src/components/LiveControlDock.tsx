@@ -15,6 +15,31 @@ function localizeReason(t: (key: string, params?: Record<string, string | number
   return translated === key ? t('live_control.reason_generic', { code: raw }) : translated;
 }
 
+function formatStructuredParams(
+  t: (key: string, params?: Record<string, string | number>) => string,
+  params?: Record<string, string | number>,
+): Record<string, string | number> | undefined {
+  if (!params) return undefined;
+  const next: Record<string, string | number> = { ...params };
+  if (typeof next.actionKind === 'string') {
+    if (next.actionKind === 'batch') {
+      next.action = t('live_control.action_batch', { count: next.batchCount ?? 0 });
+    } else {
+      const label = t(`live_control.action_${next.actionKind}`, { defaultValue: next.actionKind });
+      next.action = next.detail !== undefined && next.detail !== ''
+        ? `${label}(${next.detail})`
+        : label;
+    }
+  }
+  if (typeof next.mode === 'string') {
+    next.mode = t(`live_control.view_${next.mode}`, { defaultValue: next.mode });
+  }
+  if (typeof next.error === 'string' && next.error) {
+    next.error = localizeReason(t, next.error);
+  }
+  return next;
+}
+
 export function LiveControlDock() {
   const { t } = useTranslation();
   const state = useLiveControlState();
@@ -225,7 +250,7 @@ export function LiveControlDock() {
         <div class="live-control-banner is-warning" role="alertdialog" aria-label={t('live_control.fleet_confirm_title')}>
           <div class="live-control-banner-copy">
             <strong>{t('live_control.fleet_confirm_title')}</strong>
-            <span>{t(state.pendingFleetConfirmation.actionSummaryKey, state.pendingFleetConfirmation.actionSummaryParams)}</span>
+            <span>{t(state.pendingFleetConfirmation.actionSummaryKey, formatStructuredParams(t, state.pendingFleetConfirmation.actionSummaryParams))}</span>
           </div>
           <div class="live-control-banner-actions">
             <button
@@ -280,15 +305,7 @@ export function LiveControlDock() {
                 <p class="live-control-muted">{t('live_control.empty_actions')}</p>
               ) : (
                 state.actionLog.slice(-16).map((entry) => {
-                  const rawError = entry.summaryParams?.error;
-                  const params = entry.summaryParams
-                    ? {
-                        ...entry.summaryParams,
-                        ...(typeof rawError === 'string' && rawError
-                          ? { error: localizeReason(t, rawError) }
-                          : {}),
-                      }
-                    : undefined;
+                  const params = formatStructuredParams(t, entry.summaryParams);
                   return (
                     <div key={entry.id} class={`live-control-action-item${entry.ok ? '' : ' is-error'}`}>
                       <span class="live-control-action-tool">{t(`live_control.tool_${entry.tool}`, { defaultValue: entry.tool })}</span>

@@ -3,15 +3,17 @@
  * Live Control modes: `local`, `single`, `wall_grid`, and `carousel`.
  *
  * Key invariants:
- * - Encoded JPEG preview dimensions are strictly separated from target
- *   physical screen dimensions (`physicalSizeByTarget`).
- * - Every `setViewMode`, carousel advance, and `stop()` bumps `captureEpoch`,
- *   cancels pending RCU screenshot requests, discards late frames, and stops
- *   late-arriving `getDisplayMedia` tracks immediately.
- * - Explicit unresolvable targets return `{ ok: false, error: 'target_not_found' }`
- *   without altering the active view or focus.
- * - Local screen sharing provides a direct user-gesture entry (`requestLocalScreenShare`)
- *   and gracefully degrades to RCU screenshot without spamming prompts.
+ * - Physical screen resolution comes from `connection.current()` display
+ *   topology (`selectedDisplayId` + `displays`), explicit RCU screenshot
+ *   metadata, or explicit target registration metadata — NEVER from decoded
+ *   `<video>` dimensions (which may be adaptively downscaled).
+ * - Separate `captureEpoch` (view/target/local-rebind invalidation) and
+ *   `runEpoch` (loop ownership) ensure `stop()` immediately unlocks new runs
+ *   and stale async callbacks can never spawn a second loop or mutate state.
+ * - Subscribes to `onLocalTargetChange` so local A -> B rebinds immediately
+ *   abort old screenshots and discard late frames.
+ * - Preserves an active user-initiated pre-connect local share stream when
+ *   `stop({ releaseLocalStream: false })` is used during initial connect.
  */
 import type {
   LiveControlTargetDescriptor,
@@ -88,7 +90,6 @@ export function parseImageDimensionsFromBase64(
 ): { width: number; height: number } | null {
   const bytes = decodeBase64HeaderBytes(base64);
   if (!bytes || bytes.length < 24) return null;
-  // PNG IHDR
   if (
     mimeType.includes('png')
     || (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47)
@@ -98,7 +99,6 @@ export function parseImageDimensionsFromBase64(
     const h = view.getUint32(20, false);
     if (w > 0 && h > 0) return { width: w, height: h };
   }
-  // JPEG SOF0/SOF2
   if (bytes[0] === 0xff && bytes[1] === 0xd8) {
     let i = 2;
     while (i + 9 < bytes.length) {
@@ -179,6 +179,11 @@ function isScreenshotResult(
   return 'frame' in res && typeof res.frame === 'object' && res.frame !== null;
 }
 
+function targetIdentity(target: RegisteredLiveTarget | null | undefined): string {
+  if (!target) return '';
+  return `${target.hostKey}\0${target.serverId}\0${target.accountUserId ?? ''}`;
+}
+
 export class VisionSourceRouter implements LiveVisionSource {
   readonly id = 'live-control-vision-router';
 
@@ -198,12 +203,14 @@ export class VisionSourceRouter implements LiveVisionSource {
   private carouselTimer: ReturnType<typeof setInterval> | null = null;
   private carouselIndex = 0;
   private running = false;
-  private captureInFlight = false;
+  private runEpoch = 0;
+  private activeInFlightRunEpoch: number | null = null;
   private captureEpoch = 0;
   private activeScreenshotAbort: AbortController | null = null;
   private visibilityListener: (() => void) | null = null;
   private lastFocusedHighlight: string | null = null;
-  private physicalSizeByTarget = new Map<string, { width: number; height: number }>();
+  private physicalSizeByTarget = new Map<string, { displayKey: string; width: number; height: number }>();
+  private localTargetUnsub: (() => void) | null = null;
 
   constructor(options: VisionRouterOptions = {}) {
     this.singleMaxWidth = options.singleMaxWidth ?? DEFAULT_SINGLE_MAX_WIDTH;
@@ -214,34 +221,67 @@ export class VisionSourceRouter implements LiveVisionSource {
     if (options.defaultFps && options.defaultFps > 0) {
       liveControlFleetRegistry.patchState({ fps: options.defaultFps });
     }
+    this.localTargetUnsub = liveControlFleetRegistry.onLocalTargetChange(() => {
+      if (liveControlFleetRegistry.getState().viewMode === 'local') {
+        this.bumpCaptureEpoch();
+      }
+    });
+  }
+
+  dispose(): void {
+    this.stop({ releaseLocalStream: true });
+    if (this.localTargetUnsub) {
+      this.localTargetUnsub();
+      this.localTargetUnsub = null;
+    }
   }
 
   listTargets(): LiveControlTargetDescriptor[] {
     return liveControlFleetRegistry.listTargets();
   }
 
-  private setPhysicalSize(hostKey: string, width: number, height: number): void {
+  hasActiveLocalStream(): boolean {
+    return Boolean(this.localStream && this.localStream.active !== false);
+  }
+
+  private setPhysicalSize(hostKey: string, displayKey: string, width: number, height: number): void {
     if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return;
-    this.physicalSizeByTarget.set(hostKey, { width: Math.round(width), height: Math.round(height) });
+    this.physicalSizeByTarget.set(hostKey, {
+      displayKey,
+      width: Math.round(width),
+      height: Math.round(height),
+    });
   }
 
   /**
-   * Returns actual physical screen resolution for coordinate mapping.
-   * Never substitutes downscaled JPEG preview dimensions.
+   * Returns actual physical display resolution for coordinate mapping.
+   * Priority:
+   * 1. Connection display topology (`selectedDisplayId` + `displays`).
+   * 2. Explicit RCU screenshot metadata cached by target + display key.
+   * 3. Explicit registered target dimensions (never decoded `<video>` size!).
    */
   getPhysicalDimensions(targetId: string): { width: number; height: number } | null {
     const reg = liveControlFleetRegistry.getRegisteredTarget(targetId);
     const key = reg?.hostKey ?? targetId;
-    const video = reg?.getVideoElement?.();
-    if (isVideoReady(video)) {
-      const prev = this.physicalSizeByTarget.get(key);
-      if (!prev || prev.width !== video.videoWidth || prev.height !== video.videoHeight) {
-        this.setPhysicalSize(key, video.videoWidth, video.videoHeight);
+    const snap = reg?.getConnection?.()?.current();
+    if (snap && Array.isArray(snap.displays) && snap.displays.length > 0) {
+      const display = (snap.selectedDisplayId
+        ? snap.displays.find((d) => d.id === snap.selectedDisplayId && d.available !== false)
+        : undefined)
+        ?? snap.displays.find((d) => d.primary && d.available !== false)
+        ?? snap.displays.find((d) => d.available !== false);
+      if (display && display.width > 0 && display.height > 0) {
+        const displayKey = `${display.id}\0${snap.layoutRevision ?? 0}`;
+        this.setPhysicalSize(key, displayKey, display.width, display.height);
+        return { width: display.width, height: display.height };
       }
-      return { width: video.videoWidth, height: video.videoHeight };
+      // Display topology changed or unavailable; drop any stale entry for this host.
+      this.physicalSizeByTarget.delete(key);
     }
     const cached = this.physicalSizeByTarget.get(key);
-    if (cached && cached.width > 0 && cached.height > 0) return cached;
+    if (cached && cached.width > 0 && cached.height > 0) {
+      return { width: cached.width, height: cached.height };
+    }
     if (reg?.width && reg.height && reg.width > 0 && reg.height > 0) {
       return { width: reg.width, height: reg.height };
     }
@@ -288,24 +328,26 @@ export class VisionSourceRouter implements LiveVisionSource {
 
   private releaseLocalStream(): void {
     this.localSharePromise = null;
-    if (this.localStream) {
-      for (const track of this.localStream.getTracks()) {
+    const stream = this.localStream;
+    this.localStream = null;
+    if (stream) {
+      for (const track of stream.getTracks()) {
         try {
           track.stop();
         } catch {
           // Ignore track teardown errors.
         }
       }
-      this.localStream = null;
     }
-    if (this.localVideo) {
+    const video = this.localVideo;
+    this.localVideo = null;
+    if (video) {
       try {
-        this.localVideo.pause?.();
-        this.localVideo.srcObject = null;
+        video.pause?.();
+        video.srcObject = null;
       } catch {
         // Ignore element teardown errors.
       }
-      this.localVideo = null;
     }
     liveControlFleetRegistry.patchState({ localScreenActive: false });
   }
@@ -329,6 +371,7 @@ export class VisionSourceRouter implements LiveVisionSource {
     }
 
     const epochAtStart = this.captureEpoch;
+    const accountEpochAtStart = liveControlFleetRegistry.getAccountEpoch();
     let promise: Promise<HTMLVideoElement | null> | null = null;
     promise = (async (): Promise<HTMLVideoElement | null> => {
       try {
@@ -336,8 +379,12 @@ export class VisionSourceRouter implements LiveVisionSource {
           video: { frameRate: { ideal: 2, max: 5 } },
           audio: false,
         });
-        // If view switched or stopped while waiting for permission prompt, stop tracks immediately.
-        if (epochAtStart !== this.captureEpoch || liveControlFleetRegistry.getState().viewMode !== 'local') {
+        const stillValid = () => (
+          epochAtStart === this.captureEpoch
+          && accountEpochAtStart === liveControlFleetRegistry.getAccountEpoch()
+          && liveControlFleetRegistry.getState().viewMode === 'local'
+        );
+        if (!stillValid()) {
           for (const track of stream.getTracks()) {
             try {
               track.stop();
@@ -368,6 +415,18 @@ export class VisionSourceRouter implements LiveVisionSource {
         } catch {
           // Non-autoplay environments may throw synchronously.
         }
+        // Re-check ownership after async play() — stop() may have run in the meantime!
+        if (!stillValid() || this.localStream !== stream) {
+          for (const track of stream.getTracks()) {
+            try {
+              track.stop();
+            } catch {
+              // Ignore.
+            }
+          }
+          if (this.localStream === stream) this.releaseLocalStream();
+          return null;
+        }
         liveControlFleetRegistry.patchState({
           localScreenActive: true,
           localScreenDenied: false,
@@ -375,7 +434,12 @@ export class VisionSourceRouter implements LiveVisionSource {
         });
         return video;
       } catch (err) {
-        if (epochAtStart !== this.captureEpoch) return null;
+        if (
+          epochAtStart !== this.captureEpoch
+          || accountEpochAtStart !== liveControlFleetRegistry.getAccountEpoch()
+        ) {
+          return null;
+        }
         this.localCaptureDenied = true;
         const name = err && typeof err === 'object' && 'name' in err ? String((err as { name: unknown }).name) : '';
         const reason = name === 'InvalidStateError' ? 'display_media_needs_gesture' : 'display_media_denied';
@@ -421,10 +485,11 @@ export class VisionSourceRouter implements LiveVisionSource {
     }
   }
 
-  private startCarouselTimer(): void {
+  private startCarouselTimer(expectedRunEpoch: number): void {
     this.stopCarouselTimer();
     const intervalMs = liveControlFleetRegistry.getState().carouselIntervalMs;
     const tick = () => {
+      if (!this.running || expectedRunEpoch !== this.runEpoch) return;
       if (typeof document !== 'undefined' && document.hidden) return;
       const candidates = liveControlFleetRegistry
         .getAllRegisteredTargets()
@@ -478,7 +543,7 @@ export class VisionSourceRouter implements LiveVisionSource {
     }
     if (mode === 'carousel') {
       liveControlFleetRegistry.patchState({ viewMode: 'carousel' });
-      if (this.running) this.startCarouselTimer();
+      if (this.running) this.startCarouselTimer(this.runEpoch);
       return { ok: true, mode: 'carousel', focusedTargetId: liveControlFleetRegistry.getState().focusedTargetId };
     }
     // Single mode
@@ -507,8 +572,7 @@ export class VisionSourceRouter implements LiveVisionSource {
     const srcW = video.videoWidth;
     const srcH = video.videoHeight;
     if (srcW <= 0 || srcH <= 0) return null;
-    // Record real source video dimensions separately from downscaled JPEG output.
-    this.setPhysicalSize(targetId, srcW, srcH);
+    // Do NOT overwrite physicalSizeByTarget with decoded video dimensions!
     const scale = srcW > maxWidth ? maxWidth / srcW : 1;
     const outW = Math.max(1, Math.round(srcW * scale));
     const outH = Math.max(1, Math.round(srcH * scale));
@@ -568,7 +632,6 @@ export class VisionSourceRouter implements LiveVisionSource {
         ctx.fillRect(x + 2, y + 2, Math.max(1, cellW - 4), Math.max(1, cellH - 4));
 
         if (isVideoReady(video)) {
-          this.setPhysicalSize(tile.hostKey, video.videoWidth, video.videoHeight);
           try {
             ctx.drawImage(video, x + 2, y + 2, Math.max(1, cellW - 4), Math.max(1, cellH - 4));
           } catch {
@@ -621,20 +684,36 @@ export class VisionSourceRouter implements LiveVisionSource {
     };
   }
 
-  private async captureRcuScreenshot(target: RegisteredLiveTarget, epoch: number): Promise<LiveVisionFrame | null> {
+  private async captureRcuScreenshot(
+    target: RegisteredLiveTarget,
+    epoch: number,
+    accountEpoch: number,
+    isLocalMode: boolean,
+  ): Promise<LiveVisionFrame | null> {
     this.abortPendingScreenshot();
     const controller = new AbortController();
     this.activeScreenshotAbort = controller;
+    const expectedId = targetIdentity(target);
     try {
       const rcuTargetId = target.serverId || target.nodeId || target.hostKey;
       const res = await this.captureScreenshotFn(rcuTargetId, {
         signal: controller.signal,
         accountUserId: target.accountUserId,
       });
-      if (epoch !== this.captureEpoch || controller.signal.aborted || !res) return null;
+      if (
+        epoch !== this.captureEpoch
+        || accountEpoch !== liveControlFleetRegistry.getAccountEpoch()
+        || controller.signal.aborted
+        || !res
+      ) {
+        return null;
+      }
+      if (isLocalMode && targetIdentity(liveControlFleetRegistry.getLocalTarget()) !== expectedId) {
+        return null;
+      }
       if (isScreenshotResult(res)) {
         if (res.physicalWidth && res.physicalHeight) {
-          this.setPhysicalSize(target.hostKey, res.physicalWidth, res.physicalHeight);
+          this.setPhysicalSize(target.hostKey, 'rcu-screenshot', res.physicalWidth, res.physicalHeight);
         }
         return res.frame;
       }
@@ -651,6 +730,7 @@ export class VisionSourceRouter implements LiveVisionSource {
     opts?: { maxWidth?: number; quality?: number },
   ): Promise<LiveVisionFrame | null> {
     const epoch = this.captureEpoch;
+    const accountEpoch = liveControlFleetRegistry.getAccountEpoch();
     const state = liveControlFleetRegistry.getState();
     const maxWidth = opts?.maxWidth ?? this.singleMaxWidth;
     const quality = opts?.quality ?? this.quality;
@@ -662,8 +742,15 @@ export class VisionSourceRouter implements LiveVisionSource {
     const effectiveMode = targetId ? 'single' : state.viewMode;
     if (effectiveMode === 'local') {
       const localTarget = liveControlFleetRegistry.getLocalTarget();
+      const expectedLocalId = targetIdentity(localTarget);
       const video = await this.ensureLocalDisplayStream(false);
-      if (epoch !== this.captureEpoch) return null;
+      if (
+        epoch !== this.captureEpoch
+        || accountEpoch !== liveControlFleetRegistry.getAccountEpoch()
+        || targetIdentity(liveControlFleetRegistry.getLocalTarget()) !== expectedLocalId
+      ) {
+        return null;
+      }
       if (video && isVideoReady(video)) {
         const frame = this.drawVideoToCanvas(
           video,
@@ -675,7 +762,7 @@ export class VisionSourceRouter implements LiveVisionSource {
         if (frame) return frame;
       }
       if (localTarget?.online) {
-        return this.captureRcuScreenshot(localTarget, epoch);
+        return this.captureRcuScreenshot(localTarget, epoch, accountEpoch, true);
       }
       return null;
     }
@@ -687,13 +774,20 @@ export class VisionSourceRouter implements LiveVisionSource {
     if (!resolved) return null;
 
     if (resolved.kind === 'local') {
+      const expectedLocalId = targetIdentity(resolved);
       const video = await this.ensureLocalDisplayStream(false);
-      if (epoch !== this.captureEpoch) return null;
+      if (
+        epoch !== this.captureEpoch
+        || accountEpoch !== liveControlFleetRegistry.getAccountEpoch()
+        || targetIdentity(liveControlFleetRegistry.getLocalTarget()) !== expectedLocalId
+      ) {
+        return null;
+      }
       if (video && isVideoReady(video)) {
         const frame = this.drawVideoToCanvas(video, maxWidth, quality, resolved.hostKey, resolved.displayName);
         if (frame) return frame;
       }
-      return resolved.online ? this.captureRcuScreenshot(resolved, epoch) : null;
+      return resolved.online ? this.captureRcuScreenshot(resolved, epoch, accountEpoch, true) : null;
     }
 
     const video = resolved.getVideoElement?.();
@@ -702,61 +796,76 @@ export class VisionSourceRouter implements LiveVisionSource {
       if (frame) return frame;
     }
     if (resolved.online) {
-      return this.captureRcuScreenshot(resolved, epoch);
+      return this.captureRcuScreenshot(resolved, epoch, accountEpoch, false);
     }
     return null;
   }
 
-  private scheduleNextLoop(): void {
-    if (!this.running) return;
+  private scheduleNextLoop(expectedRunEpoch: number): void {
+    if (!this.running || expectedRunEpoch !== this.runEpoch) return;
     const fps = Math.max(0.2, Math.min(5, liveControlFleetRegistry.getState().fps || 1));
     const hidden = typeof document !== 'undefined' && document.hidden;
     const delayMs = hidden ? Math.max(5_000, Math.round(1_000 / fps) * 5) : Math.round(1_000 / fps);
     this.loopTimer = setTimeout(() => {
-      void this.tickOnce();
+      void this.tickOnce(expectedRunEpoch);
     }, delayMs);
   }
 
-  private async tickOnce(): Promise<void> {
-    if (!this.running) return;
+  private async tickOnce(expectedRunEpoch: number): Promise<void> {
+    if (!this.running || expectedRunEpoch !== this.runEpoch) return;
     const hidden = typeof document !== 'undefined' && document.hidden;
-    const tickEpoch = this.captureEpoch;
-    if (!hidden && !this.captureInFlight) {
-      this.captureInFlight = true;
+    const tickCaptureEpoch = this.captureEpoch;
+    if (!hidden && this.activeInFlightRunEpoch !== expectedRunEpoch) {
+      this.activeInFlightRunEpoch = expectedRunEpoch;
       try {
         const frame = await this.captureFrame();
-        if (frame && this.running && tickEpoch === this.captureEpoch) {
+        if (
+          frame
+          && this.running
+          && expectedRunEpoch === this.runEpoch
+          && tickCaptureEpoch === this.captureEpoch
+        ) {
           this.emitFrame(frame);
         }
       } finally {
-        this.captureInFlight = false;
+        if (this.activeInFlightRunEpoch === expectedRunEpoch) {
+          this.activeInFlightRunEpoch = null;
+        }
       }
     }
-    this.scheduleNextLoop();
+    if (this.running && expectedRunEpoch === this.runEpoch) {
+      this.scheduleNextLoop(expectedRunEpoch);
+    }
   }
 
   start(): void {
     if (this.running) return;
     this.running = true;
+    this.runEpoch += 1;
+    this.activeInFlightRunEpoch = null;
+    const myRunEpoch = this.runEpoch;
     this.localCaptureDenied = false;
     if (typeof document !== 'undefined') {
       this.visibilityListener = () => {
-        if (!document.hidden && this.running && this.loopTimer !== null) {
+        if (!document.hidden && this.running && myRunEpoch === this.runEpoch && this.loopTimer !== null) {
           clearTimeout(this.loopTimer);
           this.loopTimer = null;
-          void this.tickOnce();
+          void this.tickOnce(myRunEpoch);
         }
       };
       document.addEventListener('visibilitychange', this.visibilityListener);
     }
     if (liveControlFleetRegistry.getState().viewMode === 'carousel') {
-      this.startCarouselTimer();
+      this.startCarouselTimer(myRunEpoch);
     }
-    this.scheduleNextLoop();
+    this.scheduleNextLoop(myRunEpoch);
   }
 
-  stop(): void {
+  stop(options?: { releaseLocalStream?: boolean }): void {
+    const releaseLocal = options?.releaseLocalStream !== false;
     this.running = false;
+    this.runEpoch += 1;
+    this.activeInFlightRunEpoch = null;
     this.bumpCaptureEpoch();
     if (this.loopTimer !== null) {
       clearTimeout(this.loopTimer);
@@ -767,9 +876,11 @@ export class VisionSourceRouter implements LiveVisionSource {
       document.removeEventListener('visibilitychange', this.visibilityListener);
       this.visibilityListener = null;
     }
-    this.releaseLocalStream();
+    if (releaseLocal) {
+      this.releaseLocalStream();
+      this.localCaptureDenied = false;
+    }
     this.updateViewingHighlight(null);
-    this.localCaptureDenied = false;
     this.physicalSizeByTarget.clear();
     if (this.canvas) {
       this.canvas.width = 1;

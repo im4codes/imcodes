@@ -8456,6 +8456,15 @@
     "reason_download_failed": "下载安装包失败。",
     "reason_mint_failed": "生成注册凭据失败。",
     "reason_untrusted_origin": "未受信任的服务端地址。",
-    "reason_in_flight": "安装正在进行中。"
+    "reason_in_flight": "安装正在进行中。",
+    "action_click": "点击",
+    "action_double_click": "双击",
+    "action_right_click": "右键",
+    "action_drag": "拖拽",
+    "action_type_text": "输入文本",
+    "action_press_key": "按键",
+    "action_scroll": "滚动",
+    "action_open_url": "打开链接",
+    "action_batch": "批量步骤（{{count}} 步）"
   }
 }

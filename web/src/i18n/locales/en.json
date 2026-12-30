@@ -8456,6 +8456,15 @@
     "reason_download_failed": "Installer download failed.",
     "reason_mint_failed": "Failed to create enrollment ticket.",
     "reason_untrusted_origin": "Untrusted server origin.",
-    "reason_in_flight": "Installation is already in progress."
+    "reason_in_flight": "Installation is already in progress.",
+    "action_click": "Click",
+    "action_double_click": "Double click",
+    "action_right_click": "Right click",
+    "action_drag": "Drag",
+    "action_type_text": "Type",
+    "action_press_key": "Press key",
+    "action_scroll": "Scroll",
+    "action_open_url": "Open URL",
+    "action_batch": "Batch ({{count}} steps)"
   }
 }

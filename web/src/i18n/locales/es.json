@@ -8456,6 +8456,15 @@
     "reason_download_failed": "Error al descargar el instalador.",
     "reason_mint_failed": "No se pudo crear el ticket de registro.",
     "reason_untrusted_origin": "Origen del servidor no confiable.",
-    "reason_in_flight": "La instalación ya está en curso."
+    "reason_in_flight": "La instalación ya está en curso.",
+    "action_click": "Clic",
+    "action_double_click": "Doble clic",
+    "action_right_click": "Clic derecho",
+    "action_drag": "Arrastrar",
+    "action_type_text": "Escribir",
+    "action_press_key": "Pulsar tecla",
+    "action_scroll": "Desplazar",
+    "action_open_url": "Abrir URL",
+    "action_batch": "Lote ({{count}} pasos)"
   }
 }

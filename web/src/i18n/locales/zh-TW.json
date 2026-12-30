@@ -8456,6 +8456,15 @@
     "reason_download_failed": "下載安裝檔失敗。",
     "reason_mint_failed": "產生註冊憑證失敗。",
     "reason_untrusted_origin": "未受信任的伺服端位址。",
-    "reason_in_flight": "安裝正在進行中。"
+    "reason_in_flight": "安裝正在進行中。",
+    "action_click": "點擊",
+    "action_double_click": "雙擊",
+    "action_right_click": "右鍵",
+    "action_drag": "拖曳",
+    "action_type_text": "輸入文字",
+    "action_press_key": "按鍵",
+    "action_scroll": "捲動",
+    "action_open_url": "開啟連結",
+    "action_batch": "批次步驟（{{count}} 步）"
   }
 }

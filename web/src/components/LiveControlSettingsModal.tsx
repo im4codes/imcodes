@@ -12,6 +12,8 @@ import {
   useLiveControlState,
   useLiveControlTargets,
 } from '../lib/live-control/session-hub.js';
+import { DEFAULT_OPENAI_REALTIME_MODEL } from '../lib/live-control/providers/openai-realtime.js';
+import { DEFAULT_GEMINI_LIVE_MODEL } from '../lib/live-control/providers/gemini-live.js';
 
 interface DraftProfile {
   id: string;
@@ -32,9 +34,9 @@ function defaultModelForProvider(provider: LiveControlProviderType): string {
     case 'minicpm-o':
       return 'MiniCPM-o-5.5';
     case 'openai-realtime':
-      return 'gpt-4o-realtime-preview';
+      return DEFAULT_OPENAI_REALTIME_MODEL;
     case 'gemini-live':
-      return 'gemini-2.0-flash-exp';
+      return DEFAULT_GEMINI_LIVE_MODEL;
     case 'custom':
       return 'custom-live';
   }
@@ -121,7 +123,19 @@ export function LiveControlSettingsModal() {
 
   const updateCurrent = (patch: Partial<DraftProfile>) => {
     if (!current) return;
-    setDrafts((prev) => prev.map((d) => (d.id === current.id ? { ...d, ...patch } : d)));
+    setDrafts((prev) => prev.map((d) => {
+      if (d.id !== current.id) return d;
+      const scopeChanged = (
+        (patch.provider !== undefined && patch.provider !== d.provider)
+        || (patch.endpointUrl !== undefined && patch.endpointUrl.trim() !== d.endpointUrl.trim())
+      );
+      return {
+        ...d,
+        ...patch,
+        // Clear pending plaintext key when switching provider or endpoint so keys never leak across scopes.
+        ...(scopeChanged ? { apiKey: '', clearApiKey: false } : {}),
+      };
+    }));
   };
 
   const addProfile = () => {

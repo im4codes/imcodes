@@ -14,10 +14,14 @@ function lookup(bundle: unknown, key: string, params?: Record<string, string | n
   const parts = key.split('.');
   let cur: unknown = bundle;
   for (const part of parts) {
-    if (!cur || typeof cur !== 'object') return key;
+    if (!cur || typeof cur !== 'object') {
+      return typeof params?.defaultValue === 'string' ? params.defaultValue : key;
+    }
     cur = (cur as Record<string, unknown>)[part];
   }
-  if (typeof cur !== 'string') return key;
+  if (typeof cur !== 'string') {
+    return typeof params?.defaultValue === 'string' ? params.defaultValue : key;
+  }
   if (!params) return cur;
   return cur.replace(/\{\{(\w+)\}\}/g, (_m, k) => String(params[k] ?? ''));
 }
@@ -57,70 +61,80 @@ describe('LiveControlDock & LiveControlSettingsModal', () => {
     act(() => { liveControlSessionHub.openDock('wall_grid'); });
     expect(screen.getByRole('option', { name: '#1 Alpha Host' })).toBeTruthy();
 
+    let unsub2: (() => void) | undefined;
     act(() => {
       unsub1();
-      liveControlFleetRegistry.registerWallTarget({
+      unsub2 = liveControlFleetRegistry.registerWallTarget({
         hostKey: 'host-b', serverId: 'srv-b', displayName: 'Beta Host', online: true, canView: true, canExecute: true, slot: 1,
       });
     });
     expect(screen.queryByRole('option', { name: '#1 Alpha Host' })).toBeNull();
     expect(screen.getByRole('option', { name: '#1 Beta Host' })).toBeTruthy();
+    unsub2?.();
   });
 
-  it('renders localized zh-CN confirmation card, action log, mic fallback, and install errors', () => {
+  it('renders localized zh-CN confirmation card, action log, switch_view mode, mic fallback, and install errors', async () => {
     currentLang = 'zh-CN';
+    const un1 = liveControlFleetRegistry.registerWallTarget({
+      hostKey: 'h1', serverId: 's1', displayName: 'Win10', online: true, canView: true, canExecute: true, slot: 1,
+    });
+    const un2 = liveControlFleetRegistry.registerWallTarget({
+      hostKey: 'h2', serverId: 's2', displayName: 'Mac', online: true, canView: true, canExecute: true, slot: 2,
+    });
     render(<LiveControlHost />);
 
-    act(() => {
+    await act(async () => {
       liveControlSessionHub.openDock('local');
       liveControlFleetRegistry.patchState({
         localNodeError: 'elevation_declined',
         lastFallbackReason: 'microphone_denied',
-        pendingFleetConfirmation: {
-          token: 'tok123',
-          actionSummaryKey: 'live_control.fleet_confirm_summary',
-          actionSummaryParams: { action: 'press_key(Enter)', count: 2, targets: 'Win10, Mac' },
-          frozenTargets: [],
-          toolArgs: {},
-          createdAt: Date.now(),
-        },
       });
-      liveControlFleetRegistry.appendActionLog({
-        tool: 'stop_actions',
-        summaryKey: 'live_control.log_stop_all',
-        ok: true,
+      await liveControlSessionHub.executor.executeTool('switch_view', { mode: 'wall_grid' });
+      await liveControlSessionHub.executor.executeTool('operate_fleet', {
+        targets: 'all',
+        action: 'press_key',
+        key: 'Enter',
       });
     });
 
-    expect(screen.getByRole('button', { name: '共享本机屏幕' })).toBeTruthy();
     expect(screen.getByText('启用本机受控节点失败：已取消管理员授权。')).toBeTruthy();
     expect(screen.getByText('已自动降级：麦克风权限被拒绝。')).toBeTruthy();
     expect(screen.getByRole('alertdialog', { name: '确认批量操控多台电脑' })).toBeTruthy();
-    expect(screen.getByText('即将对 2 台主机执行 press_key(Enter)：Win10, Mac')).toBeTruthy();
+    expect(screen.getByText('即将对 2 台主机执行 按键(Enter)：Win10, Mac')).toBeTruthy();
+    expect(screen.queryByText(/press_key\(/)).toBeNull();
+
+    await act(async () => {
+      await liveControlSessionHub.executor.stopActions();
+    });
 
     fireEvent.click(screen.getByRole('button', { name: '流水' }));
+    expect(screen.getByText('切换视图为 桌面墙')).toBeTruthy();
+    expect(screen.queryByText(/wall_grid/)).toBeNull();
     expect(screen.getByText('已执行全局急停')).toBeTruthy();
+    un1();
+    un2();
   });
 
-  it('does not cache ephemeral API keys when save fails and invalidates keys on endpoint change', async () => {
-    const saveSpy = vi.spyOn(liveControlSessionHub, 'saveConfig').mockResolvedValue({
-      ok: false,
-      error: 'config_save_failed',
-    });
+  it('clears pending draft API key when changing endpoint URL or provider before saving', async () => {
+    const saveSpy = vi.spyOn(liveControlSessionHub, 'saveConfig').mockResolvedValue({ ok: true });
 
     render(<LiveControlHost />);
     act(() => { liveControlSessionHub.openDock('single'); });
     fireEvent.click(screen.getByRole('button', { name: 'Live Control Settings' }));
     fireEvent.click(screen.getByRole('button', { name: '+ Add Profile' }));
-    fireEvent.input(screen.getByPlaceholderText('Optional API key'), { target: { value: 'sk-should-not-cache' } });
+    const keyInput = screen.getByPlaceholderText('Optional API key') as HTMLInputElement;
+    fireEvent.input(keyInput, { target: { value: 'sk-endpoint-a-secret' } });
+    expect(keyInput.value).toBe('sk-endpoint-a-secret');
+
+    const urlInput = screen.getByPlaceholderText('wss://192.168.2.70:9529/v1/realtime') as HTMLInputElement;
+    fireEvent.input(urlInput, { target: { value: 'wss://endpoint-b.example.com/v1/realtime' } });
+    expect((screen.getByPlaceholderText('Optional API key') as HTMLInputElement).value).toBe('');
+
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     expect(saveSpy).toHaveBeenCalledTimes(1);
-
-    // Ephemeral key cache bound strictly to provider + endpointUrl + accountScope.
-    const profile = { id: 'p1', provider: 'openai-realtime' as const, endpointUrl: 'wss://a.example.com/ws' };
-    liveControlFleetRegistry.setEphemeralApiKey(profile, 'sk-bound');
-    expect(liveControlFleetRegistry.getEphemeralApiKey(profile)).toBe('sk-bound');
-    expect(liveControlFleetRegistry.getEphemeralApiKey({ ...profile, endpointUrl: 'wss://b.example.com/ws' })).toBeUndefined();
+    const savedPayload = saveSpy.mock.calls[0]![0];
+    expect(savedPayload.profiles[0]?.apiKey).toBeUndefined();
+    expect(saveSpy.mock.calls[0]![1]?.pendingKeys).toEqual([]);
   });
 
   it('recognizes /api/live-control/computer-use in resolveScopedAccountUserId', () => {

@@ -8456,6 +8456,15 @@
     "reason_download_failed": "다운로드에 실패했습니다.",
     "reason_mint_failed": "등록 티켓 생성에 실패했습니다.",
     "reason_untrusted_origin": "신뢰할 수 없는 서버 출처입니다.",
-    "reason_in_flight": "설치가 이미 진행 중입니다."
+    "reason_in_flight": "설치가 이미 진행 중입니다.",
+    "action_click": "클릭",
+    "action_double_click": "더블 클릭",
+    "action_right_click": "오른쪽 클릭",
+    "action_drag": "드래그",
+    "action_type_text": "텍스트 입력",
+    "action_press_key": "키 입력",
+    "action_scroll": "스크롤",
+    "action_open_url": "URL 열기",
+    "action_batch": "일괄 단계({{count}}개)"
   }
 }

@@ -5,8 +5,10 @@
  * - Subprotocol: `map.realtime`
  * - Handshake: `{ type: "session.init", payload: { mode: "full_duplex", input_mode, fc_duplex: true, generate_audio: true, system: { segments: [{ kind: "text", text }], tools: [{ type: "function", function: { name, description, parameters } }] } } }`
  * - Ready gate: resolves `connect()` only after `session.created` arrives.
- * - Unit framing: buffers 16kHz float32le PCM + latest JPEG frame and sends
- *   `{ type: "input.append", input: { input_id, audio, video_frames? } }`.
+ * - Single audio-unit clock with bounded 2s audio buffer: `sendVisionFrame()`
+ *   ONLY updates the latest frame snapshot (never pads a separate 1s audio unit).
+ *   When no camera/screen frame has arrived yet in `omni` mode, emits a 1x1
+ *   black JPEG placeholder so units never backlog indefinitely or replay stale speech.
  * - Tool results: `{ type: "input.tool_result", tool_call_id, content }`.
  * - Standalone events: `{ type: "input.standalone_event", event_id, content }`.
  *
@@ -34,8 +36,13 @@ const DEFAULT_SYSTEM_PROMPT = [
   'Stop immediately when interrupted or when a human takes over a machine.',
 ].join(' ');
 
-const UNIT_AUDIO_SAMPLE_RATE = 16_000;
 const UNIT_AUDIO_SAMPLES = 16_000; // 1.0s unit @ 16kHz float32le
+const MAX_BUFFERED_AUDIO_SAMPLES = UNIT_AUDIO_SAMPLES * 2; // Bounded 2s cap — drop oldest
+const UNIT_TICK_MS = 1_000;
+
+// Valid minimal 1x1 black JPEG placeholder (used only before first video frame arrives).
+const PLACEHOLDER_BLACK_JPEG_BASE64 =
+  '/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=';
 
 function normalizeRealtimeWsUrl(endpointUrl: string): string {
   const parsed = new URL(endpointUrl);
@@ -99,6 +106,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
   private bufferedAudioLen = 0;
   private latestFrameBase64: string | null = null;
   private inputMode: 'omni' | 'audio' = 'omni';
+  private unitTimer: ReturnType<typeof setInterval> | null = null;
   private initResolver: (() => void) | null = null;
   private initRejecter: ((err: Error) => void) | null = null;
   private initSent = false;
@@ -114,11 +122,38 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     this.ws.send(JSON.stringify(payload));
   }
 
-  private flushUnitIfReady(forceWithVideo = false): void {
-    if (!this.sessionReady || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-    if (this.inputMode === 'omni' && !this.latestFrameBase64 && !forceWithVideo) return;
-    if (this.bufferedAudioLen === 0 && !forceWithVideo) return;
+  private stopUnitClock(): void {
+    if (this.unitTimer !== null) {
+      clearInterval(this.unitTimer);
+      this.unitTimer = null;
+    }
+  }
 
+  private startUnitClock(): void {
+    this.stopUnitClock();
+    this.unitTimer = setInterval(() => {
+      if (!this.sessionReady || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+      this.emitNextUnit();
+    }, UNIT_TICK_MS);
+  }
+
+  private dropOldestExcessAudio(): void {
+    while (this.bufferedAudioLen > MAX_BUFFERED_AUDIO_SAMPLES && this.bufferedAudio.length > 0) {
+      const excess = this.bufferedAudioLen - MAX_BUFFERED_AUDIO_SAMPLES;
+      const head = this.bufferedAudio[0]!;
+      if (head.length <= excess) {
+        this.bufferedAudioLen -= head.length;
+        this.bufferedAudio.shift();
+      } else {
+        this.bufferedAudio[0] = head.subarray(excess);
+        this.bufferedAudioLen -= excess;
+      }
+    }
+  }
+
+  /** Emit exactly one 1.0s audio (+ latest frame or placeholder) unit on the single clock. */
+  private emitNextUnit(): void {
+    if (!this.sessionReady || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
     const audio = new Float32Array(UNIT_AUDIO_SAMPLES);
     if (this.bufferedAudioLen > 0) {
       let offset = 0;
@@ -145,8 +180,8 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
       input_id: inputId,
       audio: float32ToBase64(audio),
     };
-    if (this.inputMode === 'omni' && this.latestFrameBase64) {
-      input.video_frames = [this.latestFrameBase64];
+    if (this.inputMode === 'omni') {
+      input.video_frames = [this.latestFrameBase64 ?? PLACEHOLDER_BLACK_JPEG_BASE64];
     }
     this.sendJson({ type: 'input.append', input });
   }
@@ -175,12 +210,12 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
 
     if (type === 'session.created') {
       this.sessionReady = true;
+      this.startUnitClock();
       this.events?.onStateChange?.('connected');
       const resolve = this.initResolver;
       this.initResolver = null;
       this.initRejecter = null;
       resolve?.();
-      this.flushUnitIfReady(false);
       return;
     }
 
@@ -188,6 +223,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
       const reason = typeof msg.reason === 'string' ? msg.reason : 'session_closed';
       this.sessionReady = false;
       this.connected = false;
+      this.stopUnitClock();
       if (this.initRejecter) {
         const reject = this.initRejecter;
         this.initResolver = null;
@@ -204,9 +240,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
       const delta = typeof msg.delta === 'string'
         ? msg.delta
         : (typeof msg.text === 'string' ? msg.text : '');
-      if (delta.length > 0) {
-        this.events?.onTranscript?.('assistant', delta, false);
-      }
+      if (delta.length > 0) this.events?.onTranscript?.('assistant', delta, false);
       const audio = typeof msg.audio_base64 === 'string'
         ? msg.audio_base64
         : (typeof msg.audio === 'string' ? msg.audio : '');
@@ -268,9 +302,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     if (type === 'response.tool_call.delta') {
       const callId = String(msg.tool_call_id ?? msg.call_id ?? msg.id ?? '');
       const existing = this.activeTools.get(callId);
-      if (existing) {
-        existing.args += String(msg.delta ?? msg.arguments ?? '');
-      }
+      if (existing) existing.args += String(msg.delta ?? msg.arguments ?? '');
       return;
     }
 
@@ -312,6 +344,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
         const reject = this.initRejecter;
         this.initResolver = null;
         this.initRejecter = null;
+        this.stopUnitClock();
         this.events?.onStateChange?.('error', errMsg);
         reject(err);
       }
@@ -330,6 +363,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     this.executor = opts.executor;
     this.sessionReady = false;
     this.initSent = false;
+    this.stopUnitClock();
     this.bufferedAudio = [];
     this.bufferedAudioLen = 0;
     this.latestFrameBase64 = null;
@@ -384,6 +418,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
           const rej = this.initRejecter;
           this.initResolver = null;
           this.initRejecter = null;
+          this.stopUnitClock();
           this.events?.onStateChange?.('error', err.message);
           rej(err);
         }
@@ -394,6 +429,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
         const wasConnected = this.connected;
         this.connected = false;
         this.sessionReady = false;
+        this.stopUnitClock();
         this.ws = null;
         if (this.initRejecter) {
           const rej = this.initRejecter;
@@ -418,21 +454,17 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
       if (samples.length > 0) {
         this.bufferedAudio.push(samples);
         this.bufferedAudioLen += samples.length;
+        this.dropOldestExcessAudio();
       }
     } catch {
       return;
-    }
-    if (this.bufferedAudioLen >= UNIT_AUDIO_SAMPLE_RATE) {
-      this.flushUnitIfReady(false);
     }
   }
 
   async sendVisionFrame(frame: LiveVisionFrame): Promise<void> {
     if (!this.sessionReady || !frame.dataBase64) return;
+    // Only cache the latest frame; the single audio-unit clock sends audio + latest frame together.
     this.latestFrameBase64 = frame.dataBase64;
-    if (this.inputMode === 'omni') {
-      this.flushUnitIfReady(true);
-    }
   }
 
   async sendToolResult(callId: string, result: unknown): Promise<void> {
@@ -459,6 +491,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
   async disconnect(): Promise<void> {
     this.connected = false;
     this.sessionReady = false;
+    this.stopUnitClock();
     this.bufferedAudio = [];
     this.bufferedAudioLen = 0;
     this.latestFrameBase64 = null;

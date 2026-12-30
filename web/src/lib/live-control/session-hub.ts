@@ -175,9 +175,12 @@ export class LiveControlSessionHub {
     nextState: 'idle' | 'disconnected' | 'error',
     errorCode: string | null,
     detail: string | null = null,
+    options?: { releaseLocalStream?: boolean; clearTransient?: boolean },
   ): Promise<void> {
     if (this.cleaningUp) return;
     this.cleaningUp = true;
+    const releaseLocal = options?.releaseLocalStream !== false;
+    const clearTransient = options?.clearTransient === true;
     try {
       if (this.frameUnsub) {
         this.frameUnsub();
@@ -188,14 +191,14 @@ export class LiveControlSessionHub {
         this.topologyUnsub = null;
       }
       this.lastTopologyFingerprint = '';
-      this.visionRouter.stop();
+      this.visionRouter.stop({ releaseLocalStream: releaseLocal });
       if (this.audioIo) {
         this.audioIo.dispose();
         this.audioIo = null;
       }
       const provider = this.provider;
       this.provider = null;
-      await this.executor.stopActions();
+      await this.executor.stopActions(undefined, { recordLog: false });
       if (provider) {
         await provider.disconnect().catch(() => {});
       }
@@ -205,6 +208,7 @@ export class LiveControlSessionHub {
         connectionDetail: detail,
         assistantSpeaking: false,
         pendingFleetConfirmation: null,
+        ...(clearTransient ? { transcript: [], actionLog: [], lastFallbackReason: null } : {}),
         ...(errorCode !== null ? { lastError: errorCode } : {}),
       });
     } finally {
@@ -213,7 +217,15 @@ export class LiveControlSessionHub {
   }
 
   async connect(profileId?: string): Promise<void> {
-    await this.disconnect();
+    // Preserve an active user-initiated pre-connect local share stream across idle -> connecting.
+    const preservePreConnectShare = this.provider === null
+      && liveControlFleetRegistry.getState().viewMode === 'local'
+      && this.visionRouter.hasActiveLocalStream();
+    this.sessionEpoch += 1;
+    await this.cleanupSession('idle', null, null, {
+      releaseLocalStream: !preservePreConnectShare,
+      clearTransient: false,
+    });
     const myEpoch = this.sessionEpoch + 1;
     this.sessionEpoch = myEpoch;
     const accountEpoch = liveControlFleetRegistry.getAccountEpoch();
@@ -399,7 +411,10 @@ export class LiveControlSessionHub {
 
   async disconnect(): Promise<void> {
     this.sessionEpoch += 1;
-    await this.cleanupSession('idle', null);
+    await this.cleanupSession('idle', null, null, {
+      releaseLocalStream: true,
+      clearTransient: true,
+    });
   }
 }
 
