@@ -1557,6 +1557,7 @@ describe('handleWebCommand memory context timeline', () => {
     }));
 
     serverLink.send.mockClear();
+    listContextObservationsMock.mockClear();
     listContextObservationsMock.mockRejectedValueOnce(new Error('context-store worker unavailable'));
     handleWebCommand({
       type: MEMORY_WS.PREF_QUERY,
@@ -1571,14 +1572,13 @@ describe('handleWebCommand memory context timeline', () => {
       },
     }, serverLink as any);
     await flushAsync();
-    expect(listContextObservationsMock).toHaveBeenCalledWith(expect.objectContaining({
-      state: 'active',
-    }));
+    // Legacy SQLite preference reads are retired; PREF_QUERY no longer depends
+    // on the context-store observation worker and returns empty for unbound legacy clients.
     expect(serverLink.send).toHaveBeenCalledWith(expect.objectContaining({
       type: MEMORY_WS.PREF_RESPONSE,
       requestId: 'preferences-degraded',
-      localUnavailable: true,
-      errorCode: MEMORY_MANAGEMENT_ERROR_CODES.STORE_UNAVAILABLE,
+      records: [],
+      featureEnabled: true,
     }));
   });
 

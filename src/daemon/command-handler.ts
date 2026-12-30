@@ -365,7 +365,15 @@ import {
 import {
   normalizeSessionIdentityContent,
   sessionIdentityContentError,
+  sessionIdentityProjectKey,
 } from '../../shared/session-identity.js';
+import {
+  appendPreferenceToProjectIdentity,
+  deleteProjectIdentityPreferenceForManagement,
+  ensureLegacyPreferencesMigratedInBackground,
+  listProjectIdentityPreferencesForManagement,
+  updateProjectIdentityPreferenceForManagement,
+} from './preference-identity-bridge.js';
 import {
   buildSupervisedAuditExecutionPreamble,
   buildSupervisionExecutionPreamble,
@@ -567,7 +575,7 @@ import {
 } from '../../shared/cloud-docs.js';
 import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
 import { loadCredentials } from '../bind/bind-flow.js';
-import { setDaemonCliControlEnabled } from './cli-control-state.js';
+import { isDaemonHostConfirmedShared, setDaemonCliControlEnabled } from './cli-control-state.js';
 import { closeLiveContextMaterializationAdmission, reopenLiveContextMaterializationAdmission } from '../context/live-context-ingestion.js';
 import { getInflightMasterCompactionCount, resumeAcceptingMasterCompactions, stopAcceptingMasterCompactions } from './master-compaction-registry.js';
 import { detectRepo, parseRemotes } from '../repo/detector.js';
@@ -1355,91 +1363,58 @@ function normalizeDedicatedExecutionRoutingPayload(
   };
 }
 
-async function loadPreferenceProviderContext(input: {
+function loadPreferenceProviderContext(input: {
   enabled: boolean;
-  userId: string;
-  allowDaemonLocal: boolean;
   currentRecords: readonly PreferenceIngestRecord[];
-}): Promise<string> {
-  if (!input.enabled) return '';
-  const records: PreferenceProviderContextRecord[] = input.currentRecords.map((record) => ({
+}): string {
+  if (!input.enabled || input.currentRecords.length === 0) return '';
+  // Legacy SQLite preference reads and cross-turn `<imcodes-user-preferences>`
+  // injection are retired; project identity (`<project>`) is authoritative.
+  // Keep only same-turn `@pref:` lines as an immediate-effect fallback until
+  // the async project-identity append finishes.
+  return renderPreferenceProviderContext(input.currentRecords.map((record) => ({
     text: record.text,
     fingerprint: record.fingerprint,
-  }));
-  try {
-    const observations = await getContextStoreClient().run<ContextObservationRow[]>(
-      'listContextObservations',
-      [{ scope: PREFERENCE_INGEST_SCOPE, class: PREFERENCE_INGEST_OBSERVATION_CLASS }],
-    );
-    for (const observation of observations) {
-      if (observation.state !== PREFERENCE_INGEST_OBSERVATION_STATE) continue;
-      const preferenceText = typeof observation.content.text === 'string'
-        ? observation.content.text
-        : '';
-      if (!preferenceText.trim()) continue;
-      const owner = preferenceOwnerFromObservation(observation);
-      if (!preferenceMatchesUser(owner, input.userId, input.allowDaemonLocal)) continue;
-      records.push({
-        text: preferenceText,
-        fingerprint: observation.fingerprint,
-        updatedAt: observation.updatedAt,
-      });
-    }
-  } catch (err) {
-    logger.warn({ err, userId: input.userId }, 'failed to load preference context for provider dispatch');
-  }
-  return renderPreferenceProviderContext(records);
+  })));
 }
 
 function schedulePreferencePersistence(input: {
-  userId: string;
-  commandId: string;
+  projectKey: string;
+  serverId?: string;
+  isSharedHost?: boolean;
   records: readonly PreferenceIngestRecord[];
   sendOrigin: SendOrigin;
 }): void {
   if (input.records.length === 0) return;
-  setTimeout(async () => {
-    const client = getContextStoreClient();
-    try {
-      const namespace = await client.run<ContextNamespaceRow>(
-        'ensureContextNamespace',
-        [{ scope: PREFERENCE_INGEST_SCOPE, userId: input.userId, name: 'preferences' }],
-      );
-      for (const record of input.records) {
-        const existing = await client.run<ContextObservationRow[]>(
-          'listContextObservations',
-          [{ namespaceId: namespace.id, class: PREFERENCE_INGEST_OBSERVATION_CLASS }],
-        );
-        const alreadyPersisted = existing.some((observation) => (
-          observation.fingerprint === record.fingerprint
-          && observation.content.idempotencyKey === record.idempotencyKey
-        ));
-        const observationInput: ContextObservationInput = {
-          namespaceId: namespace.id,
-          scope: PREFERENCE_INGEST_SCOPE,
-          class: PREFERENCE_INGEST_OBSERVATION_CLASS,
-          origin: PREFERENCE_INGEST_ORIGIN,
-          fingerprint: record.fingerprint,
-          content: {
+  const projectKey = input.projectKey.trim();
+  setTimeout(() => {
+    void (async () => {
+      try {
+        void ensureLegacyPreferencesMigratedInBackground({
+          serverId: input.serverId,
+          isSharedHost: input.isSharedHost,
+        }).catch(() => {});
+        for (const record of input.records) {
+          const result = await appendPreferenceToProjectIdentity({
+            projectKey,
             text: record.text,
-            ownerUserId: input.userId,
-            createdByUserId: input.userId,
-            updatedByUserId: input.userId,
-            idempotencyKey: record.idempotencyKey,
-          },
-          text: record.text,
-          sourceEventIds: [input.commandId],
-          state: PREFERENCE_INGEST_OBSERVATION_STATE,
-        };
-        await client.run<ContextObservationRow>('writeContextObservation', [observationInput]);
-        incrementCounter(alreadyPersisted ? 'mem.preferences.duplicate_ignored' : 'mem.preferences.persisted', {
-          sendOrigin: input.sendOrigin,
-        });
+            serverId: input.serverId,
+            isSharedHost: input.isSharedHost,
+          });
+          if (result.status !== 'ok') {
+            incrementCounter('mem.preferences.persistence_failed', { source: 'schedulePreferencePersistence' });
+            logger.warn({ reason: result.reason, message: result.message, projectKey }, 'preference ingest forward to project identity failed');
+            continue;
+          }
+          incrementCounter(result.deduplicated ? 'mem.preferences.duplicate_ignored' : 'mem.preferences.persisted', {
+            sendOrigin: input.sendOrigin,
+          });
+        }
+      } catch (err) {
+        incrementCounter('mem.preferences.persistence_failed', { source: 'schedulePreferencePersistence' });
+        logger.warn({ err }, 'preference ingest persistence failed after send receipt');
       }
-    } catch (err) {
-      incrementCounter('mem.preferences.persistence_failed', { source: 'schedulePreferencePersistence' });
-      logger.warn({ err }, 'preference ingest persistence failed after send receipt');
-    }
+    })();
   }, 0);
 }
 
@@ -7147,9 +7122,12 @@ async function handleSendBound(
   const capturedCreatedAt = record.createdAt;
 
   const preferenceServerId = typeof serverLink.getServerId === 'function' ? serverLink.getServerId() : undefined;
+  const isParticipantPreferenceBlocked = isSharedParticipantActor(cmd.sharedActor);
   const resolvedPreferenceUserId = preferenceUserIdForSend(cmd, record, preferenceServerId);
   const preferenceUserId = resolvedPreferenceUserId ?? DAEMON_LOCAL_PREFERENCE_USER_ID;
-  const preferenceFeatureEnabled = isPreferenceFeatureEnabled() && resolvedPreferenceUserId !== undefined;
+  const preferenceFeatureEnabled = isPreferenceFeatureEnabled()
+    && resolvedPreferenceUserId !== undefined
+    && !isParticipantPreferenceBlocked;
   const preferenceIngest = processPreferenceLines({
     text,
     featureEnabled: preferenceFeatureEnabled,
@@ -7250,15 +7228,13 @@ async function handleSendBound(
   // no-alias path stays byte-identical. Values are never logged or emitted.
   const aliasAudit: AliasSendAudit | undefined = buildAliasSendAudit(displayText, resolvedAliases, resolvedAliasNotes);
   const aliasAuditExtra: Record<string, unknown> = aliasAudit ? { aliasAudit } : {};
-  const allowDaemonLocalPreference = !isSharedParticipantActor(cmd.sharedActor) && (
-    preferenceUserId === DAEMON_LOCAL_PREFERENCE_USER_ID
-      ? !cmd.sharedActor && !metadataUserId(cmd.userId)
-      : !!preferenceServerId && getAuthenticatedCapabilityOwner(preferenceServerId) === preferenceUserId
-  );
-  const preferenceMessagePreamble = await loadPreferenceProviderContext({
-    enabled: preferenceFeatureEnabled,
-    userId: preferenceUserId,
-    allowDaemonLocal: allowDaemonLocalPreference,
+  const sessionPreferenceProjectKey = sessionIdentityProjectKey({
+    contextNamespace: record?.contextNamespace,
+    project: record?.projectName,
+  });
+  const preferenceIsSharedHost = isDaemonHostConfirmedShared();
+  const preferenceMessagePreamble = loadPreferenceProviderContext({
+    enabled: preferenceFeatureEnabled && !isParticipantPreferenceBlocked,
     currentRecords: preferenceIngest.records,
   });
   const attachmentRetentionPreamble = buildAttachmentRetentionPreamble(displayText);
@@ -7356,12 +7332,15 @@ async function handleSendBound(
         : buildSupervisionExecutionPreamble(supervisionSnapshot.uiLocale)
       : undefined,
   );
-  schedulePreferencePersistence({
-    userId: preferenceUserId,
-    commandId: effectiveId,
-    records: preferenceIngest.records,
-    sendOrigin: normalizeSendOrigin(cmd.origin),
-  });
+  if (!isParticipantPreferenceBlocked) {
+    schedulePreferencePersistence({
+      projectKey: sessionPreferenceProjectKey,
+      serverId: preferenceServerId,
+      isSharedHost: preferenceIsSharedHost,
+      records: preferenceIngest.records,
+      sendOrigin: normalizeSendOrigin(cmd.origin),
+    });
+  }
   const attachments: TransportAttachment[] = [];
   const transportUserEventId = (clientMessageId: string) => `transport-user:${clientMessageId}`;
   const isTransportHandoff = isSessionControlCommandText(trimmedText, 'handoff');
@@ -18615,6 +18594,27 @@ async function handleMemoryProjectResolve(cmd: Record<string, unknown>, serverLi
   }
 }
 
+function resolveManagementPreferenceProjectKey(
+  cmd: Record<string, unknown>,
+  ctx: AuthenticatedMemoryManagementContext,
+): string {
+  const projectDir = commandString(cmd, 'projectDir') || undefined;
+  const canonicalRepoId = commandCanonicalRepoId(cmd);
+  if (!projectDir && !canonicalRepoId) {
+    // Legacy client compatibility: only auto-scope when unambiguous (single bound project).
+    if (ctx.boundProjects?.length === 1) {
+      const only = ctx.boundProjects[0]!;
+      return only.canonicalRepoId?.trim() || (only.projectDir?.trim() ? nodePath.basename(only.projectDir.trim()) : '');
+    }
+    return '';
+  }
+  const hint = contextProjectHint(ctx, projectDir, canonicalRepoId);
+  if (hint.canonicalRepoId?.trim()) return hint.canonicalRepoId.trim();
+  if (canonicalRepoId?.trim()) return canonicalRepoId.trim();
+  if (hint.projectDir?.trim()) return nodePath.basename(hint.projectDir.trim());
+  return '';
+}
+
 async function handleMemoryPreferencesQuery(cmd: Record<string, unknown>, serverLink: ServerLink): Promise<void> {
   const requestId = commandString(cmd, 'requestId') || undefined;
   const userIdFilter = commandString(cmd, 'userId');
@@ -18627,13 +18627,26 @@ async function handleMemoryPreferencesQuery(cmd: Record<string, unknown>, server
     serverLink.send({ type: MEMORY_WS.PREF_RESPONSE, requestId, records: [], featureEnabled: true, ...memoryManagementContextError() });
     return;
   }
-  let observations: ContextObservationRow[];
+  if (!isVerifiedDaemonOwnerManagementContext(ctx)) {
+    serverLink.send({ type: MEMORY_WS.PREF_RESPONSE, requestId, records: [], featureEnabled: true });
+    return;
+  }
+  const projectKey = resolveManagementPreferenceProjectKey(cmd, ctx);
+  const serverId = typeof serverLink.getServerId === 'function' ? serverLink.getServerId() : undefined;
+  const isSharedHost = isDaemonHostConfirmedShared();
+  void ensureLegacyPreferencesMigratedInBackground({ serverId, isSharedHost }).catch(() => {});
   try {
-    observations = await getContextStoreClient().run<ContextObservationRow[]>('listContextObservations', [{
-      scope: PREFERENCE_INGEST_SCOPE,
-      class: PREFERENCE_INGEST_OBSERVATION_CLASS,
-      state: PREFERENCE_INGEST_OBSERVATION_STATE,
-    }]);
+    const { records } = await listProjectIdentityPreferencesForManagement({
+      userId: ctx.userId,
+      projectKey,
+      serverId,
+      isSharedHost,
+    });
+    const filtered = userIdFilter
+      ? records.filter((record) => userIdFilter === ctx.userId
+        || (userIdFilter === DAEMON_LOCAL_PREFERENCE_USER_ID && isVerifiedDaemonOwnerManagementContext(ctx) && record.userId === userIdFilter))
+      : records;
+    serverLink.send({ type: MEMORY_WS.PREF_RESPONSE, requestId, records: filtered, featureEnabled: isPreferenceFeatureEnabled() });
   } catch (error) {
     logger.warn({ error }, 'memory preference query unavailable');
     serverLink.send({
@@ -18644,31 +18657,7 @@ async function handleMemoryPreferencesQuery(cmd: Record<string, unknown>, server
       localUnavailable: true,
       ...memoryManagementFailure(error),
     });
-    return;
   }
-  const records = observations
-    .map((observation) => {
-      const userId = preferenceOwnerFromObservation(observation);
-      const createdByUserId = recordCreatedByUserIdFromContent(observation.content, userId);
-      return {
-        id: observation.id,
-        userId,
-        ownerUserId: userId,
-        createdByUserId,
-        updatedByUserId: recordUpdatedByUserIdFromContent(observation.content) ?? createdByUserId,
-        text: observationText(observation.content),
-        fingerprint: observation.fingerprint,
-        origin: observation.origin,
-        state: observation.state,
-        createdAt: observation.createdAt,
-        updatedAt: observation.updatedAt,
-      };
-    })
-    .filter((record) => preferenceMatchesManagementUser(record.userId, ctx))
-    .filter((record) => !userIdFilter || userIdFilter === ctx.userId
-      || (userIdFilter === DAEMON_LOCAL_PREFERENCE_USER_ID && record.userId === userIdFilter))
-    .slice(0, 100);
-  serverLink.send({ type: MEMORY_WS.PREF_RESPONSE, requestId, records, featureEnabled: isPreferenceFeatureEnabled() });
 }
 
 async function handleMemoryPreferenceCreate(cmd: Record<string, unknown>, serverLink: ServerLink): Promise<void> {
@@ -18683,37 +18672,35 @@ async function handleMemoryPreferenceCreate(cmd: Record<string, unknown>, server
     serverLink.send({ type: MEMORY_WS.PREF_CREATE_RESPONSE, requestId, success: false, ...memoryManagementContextError() });
     return;
   }
-  const userId = ctx.userId;
+  if (!isVerifiedDaemonOwnerManagementContext(ctx)) {
+    incrementCounter('mem.preferences.unauthorized_delete', { source: 'memory_management' });
+    serverLink.send({ type: MEMORY_WS.PREF_CREATE_RESPONSE, requestId, success: false, ...memoryManagementError(MEMORY_MANAGEMENT_ERROR_CODES.PREFERENCE_FORBIDDEN_OWNER) });
+    return;
+  }
   if (!text) {
     serverLink.send({ type: MEMORY_WS.PREF_CREATE_RESPONSE, requestId, success: false, ...memoryManagementError(MEMORY_MANAGEMENT_ERROR_CODES.MISSING_PREFERENCE_TEXT) });
     return;
   }
+  const projectKey = resolveManagementPreferenceProjectKey(cmd, ctx);
+  if (!projectKey) {
+    serverLink.send({ type: MEMORY_WS.PREF_CREATE_RESPONSE, requestId, success: false, ...memoryManagementError(MEMORY_MANAGEMENT_ERROR_CODES.MISSING_PROJECT_IDENTITY) });
+    return;
+  }
+  const serverId = typeof serverLink.getServerId === 'function' ? serverLink.getServerId() : undefined;
   try {
-    const scopeKey = `${PREFERENCE_INGEST_SCOPE}:${userId}`;
-    const fingerprint = computeMemoryFingerprint({ kind: 'preference', content: text, scopeKey });
-    const namespaceArgs = { scope: PREFERENCE_INGEST_SCOPE, userId, name: 'preferences' };
-    const namespace = await getContextStoreClient().run<ContextNamespaceRow>('ensureContextNamespace', [namespaceArgs]);
-    const observationArgs = {
-      namespaceId: namespace.id,
-      scope: PREFERENCE_INGEST_SCOPE,
-      class: PREFERENCE_INGEST_OBSERVATION_CLASS,
-      origin: PREFERENCE_INGEST_ORIGIN,
-      fingerprint,
-      content: {
-        text,
-        ownerUserId: userId,
-        createdByUserId: ctx.actorId,
-        updatedByUserId: ctx.actorId,
-        idempotencyKey: [PREFERENCE_IDEMPOTENCY_PREFIX, userId, scopeKey, `manual:${requestId || fingerprint}`, fingerprint].join('\u0000'),
-      },
+    const result = await appendPreferenceToProjectIdentity({
+      projectKey,
       text,
-      sourceEventIds: [`manual-pref:${requestId || fingerprint}`],
-      state: PREFERENCE_INGEST_OBSERVATION_STATE,
-    };
-    const row = await getContextStoreClient().run<ContextObservationRow>('writeContextObservation', [observationArgs]);
-    incrementCounter('mem.preferences.persisted', { sendOrigin: 'interactive_user' });
-    publishRuntimeMemoryCacheInvalidation({ kind: 'preference', userId });
-    serverLink.send({ type: MEMORY_WS.PREF_CREATE_RESPONSE, requestId, success: true, id: row.id });
+      serverId,
+      isSharedHost: isDaemonHostConfirmedShared(),
+    });
+    if (result.status !== 'ok') {
+      serverLink.send({ type: MEMORY_WS.PREF_CREATE_RESPONSE, requestId, success: false, ...memoryManagementError(MEMORY_MANAGEMENT_ERROR_CODES.ACTION_FAILED), error: result.message });
+      return;
+    }
+    incrementCounter(result.deduplicated ? 'mem.preferences.duplicate_ignored' : 'mem.preferences.persisted', { sendOrigin: 'interactive_user' });
+    publishRuntimeMemoryCacheInvalidation({ kind: 'preference', userId: ctx.userId });
+    serverLink.send({ type: MEMORY_WS.PREF_CREATE_RESPONSE, requestId, success: true, id: result.id });
   } catch (error) {
     logger.warn({ error }, 'memory preference management create failed');
     serverLink.send({ type: MEMORY_WS.PREF_CREATE_RESPONSE, requestId, success: false, ...memoryManagementFailure(error) });
@@ -18733,6 +18720,11 @@ async function handleMemoryPreferenceUpdate(cmd: Record<string, unknown>, server
     serverLink.send({ type: MEMORY_WS.PREF_UPDATE_RESPONSE, requestId, success: false, ...memoryManagementContextError() });
     return;
   }
+  if (!isVerifiedDaemonOwnerManagementContext(ctx)) {
+    incrementCounter('mem.preferences.unauthorized_delete', { source: 'memory_management' });
+    serverLink.send({ type: MEMORY_WS.PREF_UPDATE_RESPONSE, requestId, success: false, ...memoryManagementError(MEMORY_MANAGEMENT_ERROR_CODES.PREFERENCE_FORBIDDEN_OWNER) });
+    return;
+  }
   if (!id) {
     serverLink.send({ type: MEMORY_WS.PREF_UPDATE_RESPONSE, requestId, success: false, ...memoryManagementError(MEMORY_MANAGEMENT_ERROR_CODES.MISSING_ID) });
     return;
@@ -18741,39 +18733,30 @@ async function handleMemoryPreferenceUpdate(cmd: Record<string, unknown>, server
     serverLink.send({ type: MEMORY_WS.PREF_UPDATE_RESPONSE, requestId, success: false, ...memoryManagementError(MEMORY_MANAGEMENT_ERROR_CODES.MISSING_PREFERENCE_TEXT) });
     return;
   }
-  const existingPreference = (await getContextStoreClient().run<ContextObservationRow[]>('listContextObservations', [{
-    scope: PREFERENCE_INGEST_SCOPE,
-    class: PREFERENCE_INGEST_OBSERVATION_CLASS,
-  }])).find((observation) => observation.id === id);
-  if (!existingPreference) {
-    serverLink.send({ type: MEMORY_WS.PREF_UPDATE_RESPONSE, requestId, success: false, ...memoryManagementError(MEMORY_MANAGEMENT_ERROR_CODES.PREFERENCE_NOT_FOUND) });
+  const projectKey = resolveManagementPreferenceProjectKey(cmd, ctx);
+  if (!projectKey) {
+    serverLink.send({ type: MEMORY_WS.PREF_UPDATE_RESPONSE, requestId, success: false, ...memoryManagementError(MEMORY_MANAGEMENT_ERROR_CODES.MISSING_PROJECT_IDENTITY) });
     return;
   }
-  const recordOwner = preferenceOwnerFromObservation(existingPreference);
-  if (!recordOwner || !preferenceMatchesManagementUser(recordOwner, ctx)) {
-    incrementCounter('mem.preferences.unauthorized_delete', { source: 'memory_management' });
-    serverLink.send({ type: MEMORY_WS.PREF_UPDATE_RESPONSE, requestId, success: false, ...memoryManagementError(MEMORY_MANAGEMENT_ERROR_CODES.PREFERENCE_FORBIDDEN_OWNER) });
-    return;
-  }
+  const serverId = typeof serverLink.getServerId === 'function' ? serverLink.getServerId() : undefined;
   try {
-    const scopeKey = `${PREFERENCE_INGEST_SCOPE}:${recordOwner}`;
-    const fingerprint = computeMemoryFingerprint({ kind: 'preference', content: text, scopeKey });
-    const updateArgs = {
-      observationId: id,
+    const updated = await updateProjectIdentityPreferenceForManagement({
+      id,
       text,
-      observationClass: PREFERENCE_INGEST_OBSERVATION_CLASS,
-      fingerprint,
-      ownerUserId: recordOwner,
-      createdByUserId: trustedRecordCreatedByUserIdFromContent(existingPreference.content, recordOwner),
-      updatedByUserId: ctx.actorId,
-    };
-    const row = await getContextStoreClient().run<ContextObservationRow | null>('updateContextObservationText', [updateArgs]);
-    if (!row) {
+      projectKey,
+      serverId,
+      isSharedHost: isDaemonHostConfirmedShared(),
+    });
+    if (updated.status === 'not_found') {
       serverLink.send({ type: MEMORY_WS.PREF_UPDATE_RESPONSE, requestId, success: false, ...memoryManagementError(MEMORY_MANAGEMENT_ERROR_CODES.PREFERENCE_NOT_FOUND) });
       return;
     }
+    if (updated.status !== 'ok') {
+      serverLink.send({ type: MEMORY_WS.PREF_UPDATE_RESPONSE, requestId, success: false, ...memoryManagementError(MEMORY_MANAGEMENT_ERROR_CODES.ACTION_FAILED), ...(updated.reason ? { error: updated.reason } : {}) });
+      return;
+    }
     publishRuntimeMemoryCacheInvalidation({ kind: 'preference', userId: ctx.userId });
-    serverLink.send({ type: MEMORY_WS.PREF_UPDATE_RESPONSE, requestId, success: true, id: row.id });
+    serverLink.send({ type: MEMORY_WS.PREF_UPDATE_RESPONSE, requestId, success: true, id: updated.id });
   } catch (error) {
     logger.warn({ error }, 'memory preference management update failed');
     serverLink.send({ type: MEMORY_WS.PREF_UPDATE_RESPONSE, requestId, success: false, ...memoryManagementFailure(error) });
@@ -18792,27 +18775,42 @@ async function handleMemoryPreferenceDelete(cmd: Record<string, unknown>, server
     serverLink.send({ type: MEMORY_WS.PREF_DELETE_RESPONSE, requestId, success: false, ...memoryManagementContextError() });
     return;
   }
-  if (!id) {
-    serverLink.send({ type: MEMORY_WS.PREF_DELETE_RESPONSE, requestId, success: false, ...memoryManagementError(MEMORY_MANAGEMENT_ERROR_CODES.MISSING_ID) });
-    return;
-  }
-  const existingPreference = (await getContextStoreClient().run<ContextObservationRow[]>('listContextObservations', [{
-    scope: PREFERENCE_INGEST_SCOPE,
-    class: PREFERENCE_INGEST_OBSERVATION_CLASS,
-  }])).find((observation) => observation.id === id);
-  if (!existingPreference) {
-    serverLink.send({ type: MEMORY_WS.PREF_DELETE_RESPONSE, requestId, success: false, ...memoryManagementError(MEMORY_MANAGEMENT_ERROR_CODES.PREFERENCE_NOT_FOUND) });
-    return;
-  }
-  const recordOwner = preferenceOwnerFromObservation(existingPreference);
-  if (!recordOwner || !preferenceMatchesManagementUser(recordOwner, ctx)) {
+  if (!isVerifiedDaemonOwnerManagementContext(ctx)) {
     incrementCounter('mem.preferences.unauthorized_delete', { source: 'memory_management' });
     serverLink.send({ type: MEMORY_WS.PREF_DELETE_RESPONSE, requestId, success: false, ...memoryManagementError(MEMORY_MANAGEMENT_ERROR_CODES.PREFERENCE_FORBIDDEN_OWNER) });
     return;
   }
-  const success = await getContextStoreClient().run<boolean>('deleteContextObservation', [id]);
-  if (success) publishRuntimeMemoryCacheInvalidation({ kind: 'preference', userId: ctx.userId });
-  serverLink.send({ type: MEMORY_WS.PREF_DELETE_RESPONSE, requestId, success });
+  if (!id) {
+    serverLink.send({ type: MEMORY_WS.PREF_DELETE_RESPONSE, requestId, success: false, ...memoryManagementError(MEMORY_MANAGEMENT_ERROR_CODES.MISSING_ID) });
+    return;
+  }
+  const projectKey = resolveManagementPreferenceProjectKey(cmd, ctx);
+  if (!projectKey) {
+    serverLink.send({ type: MEMORY_WS.PREF_DELETE_RESPONSE, requestId, success: false, ...memoryManagementError(MEMORY_MANAGEMENT_ERROR_CODES.MISSING_PROJECT_IDENTITY) });
+    return;
+  }
+  const serverId = typeof serverLink.getServerId === 'function' ? serverLink.getServerId() : undefined;
+  try {
+    const delResult = await deleteProjectIdentityPreferenceForManagement({
+      id,
+      projectKey,
+      serverId,
+      isSharedHost: isDaemonHostConfirmedShared(),
+    });
+    if (delResult.status === 'not_found') {
+      serverLink.send({ type: MEMORY_WS.PREF_DELETE_RESPONSE, requestId, success: false, ...memoryManagementError(MEMORY_MANAGEMENT_ERROR_CODES.PREFERENCE_NOT_FOUND) });
+      return;
+    }
+    if (delResult.status !== 'ok') {
+      serverLink.send({ type: MEMORY_WS.PREF_DELETE_RESPONSE, requestId, success: false, ...memoryManagementError(MEMORY_MANAGEMENT_ERROR_CODES.ACTION_FAILED), ...(delResult.reason ? { error: delResult.reason } : {}) });
+      return;
+    }
+    publishRuntimeMemoryCacheInvalidation({ kind: 'preference', userId: ctx.userId });
+    serverLink.send({ type: MEMORY_WS.PREF_DELETE_RESPONSE, requestId, success: delResult.deleted });
+  } catch (error) {
+    logger.warn({ error }, 'memory preference management delete failed');
+    serverLink.send({ type: MEMORY_WS.PREF_DELETE_RESPONSE, requestId, success: false, ...memoryManagementFailure(error) });
+  }
 }
 
 function skillAdminRecord(entry: import('../../shared/skill-registry-types.js').SkillRegistryEntry) {

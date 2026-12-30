@@ -601,6 +601,26 @@ export async function markSessionIdentityMigrated(now = Date.now()): Promise<voi
   });
 }
 
+export async function getSessionIdentityMeta(key: string): Promise<string | null> {
+  const trimmed = key.trim();
+  if (!trimmed) return null;
+  const db = getDb();
+  const row = db.prepare(`SELECT value FROM session_identity_meta WHERE key = ?`).get(trimmed) as { value: string } | undefined;
+  return row ? row.value : null;
+}
+
+export async function setSessionIdentityMeta(key: string, value: string): Promise<void> {
+  const trimmed = key.trim();
+  if (!trimmed) return;
+  return enqueueMutation(async () => {
+    const db = getDb();
+    db.prepare(`
+      INSERT OR REPLACE INTO session_identity_meta (key, value) VALUES (?, ?)
+    `).run(trimmed, value);
+    checkpointWal(db, activeDbPath ?? localSessionIdentityDbPath(), 'write');
+  });
+}
+
 const PROJECT_CLOUD_REV_META_PREFIX = 'project_cloud_rev:';
 
 export async function getProjectCloudRevisionWatermark(scopeKey: string): Promise<number | null> {

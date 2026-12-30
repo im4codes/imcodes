@@ -444,6 +444,12 @@ export async function saveObservation(input: unknown, caller: MemoryToolCaller, 
   };
 }
 
+/**
+ * @deprecated Legacy SQLite preference writer. Production `save_preference` and
+ * `@pref:` forward directly to `appendPreferenceToProjectIdentity` in
+ * `src/daemon/preference-identity-bridge.ts` (current project identity only;
+ * global cross-project rules use `session_identity_set(identityScope="user", append=true)`).
+ */
 export async function savePreference(input: unknown, caller: MemoryToolCaller, deps: MemoryWriteToolDeps = {}): Promise<SavePreferenceResult> {
   if (!isMemoryDaemonEnabled()) return buildMcpErrorResult(MCP_ERROR_REASONS.FEATURE_DISABLED, 'daemon memory is disabled');
   const args = pickAllowedMcpArgs(input, ['text', 'idempotencyKey']);

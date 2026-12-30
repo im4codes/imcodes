@@ -28,6 +28,10 @@ import {
 import { readSessionTextMessages, readSessionSummaries, readSessionToolEvents, resolveHistorySession, canReadSessionHistory } from './session-history.js';
 import { SESSION_TEXT_HISTORY_DEFAULT_LIMIT, SESSION_TEXT_HISTORY_MAX_LIMIT, SESSION_HISTORY_KINDS } from '../../shared/session-history.js';
 import { pausePair, resumePair, initialPairWait, validatePairDependencies } from './task-pairs/suspension.js';
+import {
+  appendPreferenceToProjectIdentity,
+  ensureLegacyPreferencesMigratedInBackground,
+} from './preference-identity-bridge.js';
 import { validateExplicitBaseCommit } from './task-pairs/dependency-base.js';
 import { TASK_PAIR_MAX_DEPENDENCIES, TASK_PAIR_PAUSE_MODES, taskPairHoldsExecutionSlot } from '../../shared/task-pair-suspension.js';
 import { TASK_PAIR_TITLE_ACCESS_MAX_USERS, TASK_PAIR_TITLE_ACCESS_MAX_USER_CHARS, type TaskPairTitleTurn } from '../../shared/task-pair-title-access.js';
@@ -4018,7 +4022,6 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       },
     ));
   const saveObservationTool = deps.saveObservation ?? saveObservation;
-  const savePreferenceTool = deps.savePreference ?? savePreference;
   const getMemoryInjectionEnabledTool = deps.getMemoryInjectionEnabled ?? isMemoryInjectionEnabled;
   const setMemoryInjectionEnabledTool = deps.setMemoryInjectionEnabled ?? setMemoryInjectionEnabled;
   const contextStoreClient = () => getContextStoreClient();
@@ -5192,7 +5195,39 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       if (caller.isParticipantTurn) {
         return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'personal preference tools are not available during a shared-session participant turn');
       }
-      return await savePreferenceTool(pickAllowedMcpArgs(input, ['text', 'idempotencyKey']), memoryCaller()) as unknown as ToolResult;
+      const allowedArgs = pickAllowedMcpArgs(input, ['text', 'idempotencyKey']);
+      const prefText = stringArg(allowedArgs, 'text')?.trim() ?? '';
+      const sessions = await sendSessions();
+      const targetSession = sessions.find((s) => s.name === caller.sessionName);
+      const projectKey = sessionIdentityProjectKey({
+        contextNamespace: targetSession?.contextNamespace ?? caller.namespace,
+        project: targetSession?.projectName ?? caller.projectName,
+      });
+      const isSharedHost = await resolveIsSharedHost();
+      const hasInjectedIdentityDeps = Boolean(deps.getIdentityProfile || deps.setIdentityProfile || deps.identityClientOptions);
+      if (!hasInjectedIdentityDeps) {
+        void ensureLegacyPreferencesMigratedInBackground({
+          serverId: caller.serverId ?? 'local',
+          isSharedHost,
+        }).catch(() => {});
+      }
+      const result = await appendPreferenceToProjectIdentity({
+        projectKey,
+        text: prefText,
+        serverId: caller.serverId ?? 'local',
+        isSharedHost,
+        deps: {
+          identityOptions,
+          identityGet,
+          identitySet,
+          refreshProjectIdentities: async () => {
+            if (targetSession) {
+              await identityHelpers.refreshAffectedIdentities(SESSION_IDENTITY_SCOPES.PROJECT, targetSession, true);
+            }
+          },
+        },
+      });
+      return result as unknown as ToolResult;
     },
     [MEMORY_MCP_TOOL_NAMES.MEMORY_INJECTION_GET]: async () => {
       const enabled = await getMemoryInjectionEnabledTool(caller.namespace);

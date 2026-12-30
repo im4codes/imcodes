@@ -1821,7 +1821,7 @@ describe('memory MCP tool schema firewall', () => {
 
   it('wraps unexpected tool exceptions as sanitized structured MCP errors', async () => {
     const handlers = createMemoryMcpToolHandlers(caller(), {
-      savePreference: vi.fn(async () => {
+      getIdentityProfile: vi.fn(async () => {
         throw new Error('failed with token=secret-token and https://example.test/api/server/srv-1/cron');
       }),
       isMemoryFeatureEnabled: () => true,
