@@ -53,6 +53,8 @@ export interface ControlledMachineAccessRow {
   /** Browser label-management hint only; mutations still re-resolve live authority. */
   can_rename?: boolean;
   controlled_capabilities: ControlledNodeCapability[] | null;
+  external_mcp_catalog?: unknown;
+  external_mcp_catalog_owner?: string | null;
   controlled_upgrade_status: string | null;
   controlled_upgrade_target_version: string | null;
   controlled_upgrade_reason: string | null;
@@ -213,6 +215,7 @@ function buildControlledMachineAccessSelect(options?: {
   SELECT s.id, s.user_id, s.node_id, s.ref_name, s.display_name, s.remark, s.status, s.node_role, s.host_server_id,
          s.last_heartbeat_at, s.created_at, s.last_online_at, s.last_offline_at, s.exec_enabled, s.os, s.arch, s.abi_profile, s.daemon_version, s.revoked_at,
          s.auto_unlock_configured, s.controlled_capabilities,
+         s.external_mcp_catalog, s.external_mcp_catalog_owner,
          s.controlled_upgrade_status, s.controlled_upgrade_target_version, s.controlled_upgrade_reason,
          s.controlled_worker_refresh_attempt_id, s.controlled_worker_refresh_phase,
          s.controlled_worker_refresh_installed_version, s.controlled_worker_refresh_target_version,
@@ -676,6 +679,7 @@ const HOST_CLI_CONTROLLED_MACHINE_SELECT = `
   SELECT s.id, s.user_id, s.node_id, s.ref_name, s.display_name, s.remark, s.status, s.node_role, s.host_server_id,
          s.last_heartbeat_at, s.created_at, s.last_online_at, s.last_offline_at, s.exec_enabled, s.os, s.arch, s.abi_profile, s.daemon_version, s.revoked_at,
          s.auto_unlock_configured, s.controlled_capabilities,
+         s.external_mcp_catalog, s.external_mcp_catalog_owner,
          s.controlled_upgrade_status, s.controlled_upgrade_target_version, s.controlled_upgrade_reason,
          s.controlled_worker_refresh_attempt_id, s.controlled_worker_refresh_phase,
          s.controlled_worker_refresh_installed_version, s.controlled_worker_refresh_target_version,

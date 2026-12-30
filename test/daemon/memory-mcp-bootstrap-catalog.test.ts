@@ -140,10 +140,9 @@ describe('memory MCP bootstrap catalog', () => {
     expect(brief?.description).toContain('verified Proven files/logs, step-by-step Plan');
     expect(brief?.description).toContain('"- [ ][ ]"');
     expect(brief?.description).toContain('required when audited');
-    // Measured after adding lightweight `record_topic` (eager) + `list_topics` /
-    // `delete_topic` (`group:recent-topics`): dynamic 34,724 <= 35,000;
-    // static_full 98,795 raw / 85,615 authored.
-    expect(Buffer.byteLength(JSON.stringify(catalog.static_full))).toBeLessThanOrEqual(99_500);
+    // Measured after adding compact `externalMcpGroups` on `list_machines.outputSchema`
+    // (opt-in `?includeExternalMcp=1`): dynamic 34,797 <= 35,000; static_full <= 99,600 raw / 86,500 authored.
+    expect(Buffer.byteLength(JSON.stringify(catalog.static_full))).toBeLessThanOrEqual(99_600);
     expect(Buffer.byteLength(JSON.stringify(projectAuthoredMcpToolSurface(catalog.static_full).authored))).toBeLessThanOrEqual(86_500);
     const cronCreateSelfCatalog = catalog.static_full.find((entry) => entry.name === MEMORY_MCP_TOOL_NAMES.CRON_CREATE_SELF) as {
       description?: string;

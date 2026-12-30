@@ -724,6 +724,7 @@ const PREVIEW_DISCARD_BLOCK_TAGS = [
   'recent-project-memory',
   'related-past-work',
   'cloud-skill-docs',
+  'external-mcp-extensions',
   'system-reminder',
 ] as const;
 
@@ -753,6 +754,7 @@ const PREVIEW_TRUNCATED_WRAPPER_PREFIXES = [
   '<recent-project-memory',
   '<related-past-work',
   '<cloud-skill-docs',
+  '<external-mcp-extensions',
   '<system-reminder',
   '</imcodes-cron-control>',
   '</imcodes-task>',
@@ -760,6 +762,7 @@ const PREVIEW_TRUNCATED_WRAPPER_PREFIXES = [
   '</recent-project-memory>',
   '</related-past-work>',
   '</cloud-skill-docs>',
+  '</external-mcp-extensions>',
   '</system-reminder>',
   '<!-- imcodes_task',
   '<!-- [quoted] imcodes_task',

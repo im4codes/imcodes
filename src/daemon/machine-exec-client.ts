@@ -29,6 +29,8 @@ import {
   MACHINE_EXEC_HTTP_STREAM_MAX_BYTES,
   MACHINE_LIST_INCLUDE_CAPABILITIES_QUERY,
   MACHINE_LIST_INCLUDE_CAPABILITIES_VALUE,
+  MACHINE_LIST_INCLUDE_EXTERNAL_MCP_QUERY,
+  MACHINE_LIST_INCLUDE_EXTERNAL_MCP_VALUE,
   MACHINE_LIST_MAX_ITEMS_QUERY,
   resolveMachineListMaxItems,
   NODE_ROLE,
@@ -36,6 +38,7 @@ import {
   REMOTE_EXEC_MAX_TIMEOUT_MS,
   REMOTE_EXEC_MIN_TIMEOUT_MS,
   isMachineAccessRole,
+  isValidMachineExternalMcpGroups,
   validateMachineExecListResultFrame,
   validateMachineExecStopResultFrame,
   type ExecWorkloadSummary,
@@ -44,6 +47,7 @@ import {
   type RemoteExecShell,
   type MachineExecHttpEnvelope,
   type MachineExecHttpReason,
+  type MachineExternalMcpGroupSummary,
   type MachineSummary,
   DAEMON_MACHINE_LIST_ITEM_KEYS,
 } from '../../shared/remote-exec.js';
@@ -826,6 +830,7 @@ export type MachineListItem = MachineSummary & {
   execEnabled: boolean;
   teamIds?: string[];
   teamNames?: string[];
+  externalMcpGroups?: MachineExternalMcpGroupSummary[];
 };
 
 /** Strict per-item validation: known keys only, controlled role, canonical OS (or absent). */
@@ -870,6 +875,9 @@ function isValidMachineListItem(v: unknown): v is MachineListItem {
   ) {
     return false;
   }
+  if (m.externalMcpGroups !== undefined && !isValidMachineExternalMcpGroups(m.externalMcpGroups)) {
+    return false;
+  }
   return true;
 }
 
@@ -890,7 +898,7 @@ export async function listMachines(opts: {
   let res: Response;
   try {
     res = await doFetch(
-      `${base}/api/machines?serverId=${encodeURIComponent(opts.sourceServerId)}&${MACHINE_LIST_INCLUDE_CAPABILITIES_QUERY}=${MACHINE_LIST_INCLUDE_CAPABILITIES_VALUE}&${MACHINE_LIST_MAX_ITEMS_QUERY}=${maxItems}`,
+      `${base}/api/machines?serverId=${encodeURIComponent(opts.sourceServerId)}&${MACHINE_LIST_INCLUDE_CAPABILITIES_QUERY}=${MACHINE_LIST_INCLUDE_CAPABILITIES_VALUE}&${MACHINE_LIST_INCLUDE_EXTERNAL_MCP_QUERY}=${MACHINE_LIST_INCLUDE_EXTERNAL_MCP_VALUE}&${MACHINE_LIST_MAX_ITEMS_QUERY}=${maxItems}`,
       {
       headers: authHeaders(opts.sourceServerId, opts.sourceToken, opts.sharedMachineAuthority),
       ...(opts.signal ? { signal: opts.signal } : {}),

@@ -9,6 +9,10 @@ import { PROVIDER_ERROR_CODES, type ProviderError } from './transport-provider.j
 import { incrementCounter } from '../util/metrics.js';
 import type { ActivityGeneration } from '../../shared/session-activity-types.js';
 import type { CloudSkillDocsBinding } from '../../shared/cloud-docs.js';
+import {
+  buildExternalMcpExtensionsHintText,
+  type ExternalMcpExtensionsHintBinding,
+} from '../../shared/external-mcp-hint.js';
 import type {
   CompiledAgentContextArtifact,
   ContextAuthorityDecision,
@@ -80,6 +84,8 @@ export interface TransportRuntimeAssemblyInput {
   participantRestricted?: boolean;
   /** Canonical turn expectation for Cloud Skill Docs (`null` forbids injecting any cloud skill docs). */
   expectedCloudSkillDocsBinding?: CloudSkillDocsBinding | null;
+  /** Canonical turn expectation for external MCP extensions hint (`null` forbids injecting any hint). */
+  expectedExternalMcpExtensionsBinding?: ExternalMcpExtensionsHintBinding | null;
   description?: string;
   /** Resolved deterministic user/project/session Agent identity contract. */
   identityPrompt?: string;
@@ -221,6 +227,11 @@ export interface DispatchSharedContextSendOptions {
     participantRestricted?: boolean;
     historyInvalidated?: boolean;
   };
+  /** Optional synchronous final-boundary external MCP hint recheck right before `provider.send()`. */
+  resolveExternalMcpExtensionsBeforeSend?: () => {
+    valid: boolean;
+    expectedBinding?: ExternalMcpExtensionsHintBinding | null;
+  };
 }
 
 export interface DispatchSharedContextSendResult {
@@ -308,6 +319,14 @@ export function dispatchSharedContextSend(
       if (!a || !b) return false;
       return a.actorKind === b.actorKind && a.authorityDigest === b.authorityDigest && a.epoch === b.epoch;
     };
+    const sameExternalMcpBinding = (
+      a: ExternalMcpExtensionsHintBinding | null | undefined,
+      b: ExternalMcpExtensionsHintBinding | null | undefined,
+    ): boolean => {
+      if (a === b) return true;
+      if (!a || !b) return false;
+      return a.actorKind === b.actorKind && a.authorityDigest === b.authorityDigest && a.epoch === b.epoch;
+    };
 
     const registerRebuilder = (
       targetPayload: ProviderContextPayload,
@@ -333,6 +352,7 @@ export function dispatchSharedContextSend(
         const latestCloudDocs = 'preResolvedCloudDocs' in rebuildOpts
           ? rebuildOpts.preResolvedCloudDocs
           : options?.resolveCloudSkillDocsBeforeSend?.();
+        const latestExternalMcp = options?.resolveExternalMcpExtensionsBeforeSend?.();
         if (latestCloudDocs && !latestCloudDocs.valid && latestCloudDocs.historyInvalidated) {
           throw new SharedContextDispatchError({
             code: PROVIDER_ERROR_CODES.CONNECTION_LOST,
@@ -355,6 +375,19 @@ export function dispatchSharedContextSend(
               && !sameCloudDocsBinding(latestCloudDocs.expectedBinding, state.bakedInput.expectedCloudSkillDocsBinding))
           ),
         );
+        const hasExternalMcpInState = Boolean(
+          state.bakedInput.startupMemory?.externalMcpExtensionsCatalog
+          || state.bakedInput.startupMemory?.externalMcpExtensionsBinding
+          || state.candidateInput.startupMemory?.externalMcpExtensionsCatalog
+          || state.candidateInput.startupMemory?.externalMcpExtensionsBinding,
+        );
+        const externalMcpStateChanged = Boolean(
+          latestExternalMcp && hasExternalMcpInState && (
+            !latestExternalMcp.valid
+            || (latestExternalMcp.expectedBinding !== undefined
+              && !sameExternalMcpBinding(latestExternalMcp.expectedBinding, state.bakedInput.expectedExternalMcpExtensionsBinding))
+          ),
+        );
         const effectiveSystemPrompt = nextSystemPrompt !== undefined
           ? nextSystemPrompt
           : state.bakedInput.systemPrompt;
@@ -362,21 +395,30 @@ export function dispatchSharedContextSend(
           effectiveSystemPrompt === state.bakedInput.systemPrompt
           && latestIdentity === state.bakedInput.identityPrompt
           && !cloudDocsStateChanged
+          && !externalMcpStateChanged
         ) {
           if (includeLiveIdentity && lastOutboundNonIdentityPayload !== null) {
             lastOutboundNonIdentityPayload = null;
           }
           return targetPayload;
         }
-        const nextStartupMemory = latestCloudDocs && !latestCloudDocs.valid && state.candidateInput.startupMemory
+        let nextStartupMemory = latestCloudDocs && !latestCloudDocs.valid && state.candidateInput.startupMemory
           ? stripUnauthorizedCloudSkillDocs(state.candidateInput.startupMemory)
           : state.candidateInput.startupMemory;
+        if (latestExternalMcp && !latestExternalMcp.valid && nextStartupMemory) {
+          nextStartupMemory = stripUnauthorizedExternalMcpExtensions(nextStartupMemory);
+        }
         const nextCandidateInput = {
           ...state.candidateInput,
           systemPrompt: effectiveSystemPrompt,
           ...(latestCloudDocs !== undefined ? {
             ...(latestCloudDocs.participantRestricted !== undefined ? { participantRestricted: latestCloudDocs.participantRestricted } : {}),
             ...(latestCloudDocs.expectedBinding !== undefined ? { expectedCloudSkillDocsBinding: latestCloudDocs.expectedBinding } : {}),
+          } : {}),
+          ...(latestExternalMcp !== undefined && latestExternalMcp.expectedBinding !== undefined ? {
+            expectedExternalMcpExtensionsBinding: latestExternalMcp.expectedBinding,
+          } : {}),
+          ...(latestCloudDocs !== undefined || latestExternalMcp !== undefined ? {
             startupMemory: nextStartupMemory,
           } : {}),
         };
@@ -572,7 +614,10 @@ export function buildProviderContextPayload(
  * incoherent, so fail closed instead of forwarding unbound text.
  */
 function renderStartupCatalogSections(
-  artifact: Pick<TransportMemoryRecallArtifact, 'managedSkills' | 'cloudSkillDocsIndex' | 'cloudSkillDocsReplacePrevious'>,
+  artifact: Pick<
+    TransportMemoryRecallArtifact,
+    'managedSkills' | 'cloudSkillDocsIndex' | 'cloudSkillDocsReplacePrevious' | 'externalMcpExtensionsCatalog' | 'externalMcpExtensionsReplacePrevious'
+  >,
 ): string[] {
   const sections: string[] = [];
   if (artifact.managedSkills && artifact.managedSkills.length > 0) {
@@ -582,6 +627,12 @@ function renderStartupCatalogSections(
   if (artifact.cloudSkillDocsIndex) {
     const rendered = buildStartupCloudSkillDocsText(artifact.cloudSkillDocsIndex, {
       replacePrevious: artifact.cloudSkillDocsReplacePrevious,
+    });
+    if (rendered) sections.push(rendered);
+  }
+  if (artifact.externalMcpExtensionsCatalog) {
+    const rendered = buildExternalMcpExtensionsHintText(artifact.externalMcpExtensionsCatalog, {
+      replacePrevious: artifact.externalMcpExtensionsReplacePrevious,
     });
     if (rendered) sections.push(rendered);
   }
@@ -646,6 +697,68 @@ function isCloudSkillDocsAuthorizedForTurn(
   return true;
 }
 
+function isExternalMcpExtensionsAuthorizedForTurn(
+  startupMemory: TransportMemoryRecallArtifact,
+  input?: Pick<TransportRuntimeAssemblyInput, 'participantRestricted' | 'expectedExternalMcpExtensionsBinding'>,
+): boolean {
+  if (!startupMemory.externalMcpExtensionsCatalog) return false;
+  if (input?.expectedExternalMcpExtensionsBinding === null) return false;
+  if (input?.expectedExternalMcpExtensionsBinding !== undefined) {
+    const actual = startupMemory.externalMcpExtensionsBinding;
+    return Boolean(
+      actual
+      && actual.actorKind === input.expectedExternalMcpExtensionsBinding.actorKind
+      && actual.authorityDigest === input.expectedExternalMcpExtensionsBinding.authorityDigest,
+    );
+  }
+  if (input?.participantRestricted) {
+    return startupMemory.externalMcpExtensionsBinding?.actorKind === 'participant';
+  }
+  return true;
+}
+
+export function stripUnauthorizedExternalMcpExtensions(
+  startupMemory: TransportMemoryRecallArtifact,
+): TransportMemoryRecallArtifact | undefined {
+  if (
+    !startupMemory.externalMcpExtensionsCatalog
+    && !startupMemory.externalMcpExtensionsBinding
+    && !startupMemory.externalMcpExtensionsReplacePrevious
+  ) {
+    return startupMemory;
+  }
+  const rest: TransportMemoryRecallArtifact = { ...startupMemory };
+  delete rest.externalMcpExtensionsCatalog;
+  delete rest.externalMcpExtensionsBinding;
+  delete rest.externalMcpExtensionsReplacePrevious;
+  const hasSkills = Boolean(rest.managedSkills && rest.managedSkills.length > 0);
+  const managedText = hasSkills ? renderStartupManagedSkillsText(rest.managedSkills!) : '';
+  const memText = rest.items.length > 0 && rest.startupBaseText === undefined
+    ? buildStartupProjectMemoryText(attachMemoryShortRefs(rest.items))
+    : '';
+  const baseText = rest.startupBaseText !== undefined
+    ? rest.startupBaseText
+    : [memText, managedText].filter(Boolean).join('\n\n');
+  const alreadyHasSkills = !hasSkills || containsManagedSkillsText(baseText, managedText, rest.managedSkills);
+  const normalizedBase = alreadyHasSkills
+    ? baseText
+    : [baseText, managedText].filter(Boolean).join('\n\n');
+  const cloudDocsText = rest.cloudSkillDocsIndex
+    ? buildStartupCloudSkillDocsText(rest.cloudSkillDocsIndex, {
+        replacePrevious: rest.cloudSkillDocsReplacePrevious,
+      })
+    : '';
+  const nextText = [normalizedBase, cloudDocsText].filter(Boolean).join('\n\n');
+  if (!nextText && rest.items.length === 0 && !hasSkills && !rest.cloudSkillDocsIndex) {
+    return undefined;
+  }
+  return {
+    ...rest,
+    startupBaseText: normalizedBase || undefined,
+    injectedText: nextText,
+  };
+}
+
 function containsManagedSkillsText(
   text: string,
   managedText: string,
@@ -679,15 +792,21 @@ export function stripUnauthorizedCloudSkillDocs(
     ? rest.startupBaseText
     : [memText, managedText].filter(Boolean).join('\n\n');
   const alreadyHasSkills = !hasSkills || containsManagedSkillsText(baseText, managedText, rest.managedSkills);
-  const nextText = alreadyHasSkills
+  const normalizedBase = alreadyHasSkills
     ? baseText
     : [baseText, managedText].filter(Boolean).join('\n\n');
-  if (!nextText && rest.items.length === 0 && !hasSkills) {
+  const externalMcpText = rest.externalMcpExtensionsCatalog
+    ? buildExternalMcpExtensionsHintText(rest.externalMcpExtensionsCatalog, {
+        replacePrevious: rest.externalMcpExtensionsReplacePrevious,
+      })
+    : '';
+  const nextText = [normalizedBase, externalMcpText].filter(Boolean).join('\n\n');
+  if (!nextText && rest.items.length === 0 && !hasSkills && !rest.externalMcpExtensionsCatalog) {
     return undefined;
   }
   return {
     ...rest,
-    startupBaseText: nextText || undefined,
+    startupBaseText: normalizedBase || undefined,
     injectedText: nextText,
   };
 }
@@ -705,8 +824,13 @@ export function stripParticipantRestrictedStartupMemory(
         replacePrevious: startupMemory.cloudSkillDocsReplacePrevious,
       })
     : '';
+  const externalMcpText = startupMemory.externalMcpExtensionsCatalog
+    ? buildExternalMcpExtensionsHintText(startupMemory.externalMcpExtensionsCatalog, {
+        replacePrevious: startupMemory.externalMcpExtensionsReplacePrevious,
+      })
+    : '';
   const baseText = [memText, managedText].filter(Boolean).join('\n\n');
-  const nextText = [baseText, cloudDocsText].filter(Boolean).join('\n\n');
+  const nextText = [baseText, cloudDocsText, externalMcpText].filter(Boolean).join('\n\n');
   if (!nextText && allowedItems.length === 0 && !(startupMemory.managedSkills?.length)) {
     return undefined;
   }
@@ -722,7 +846,7 @@ export function stripParticipantRestrictedStartupMemory(
 function filterStartupMemoryForAuthority(
   startupMemory: TransportMemoryRecallArtifact | undefined,
   authority: ContextAuthorityDecision,
-  input?: Pick<TransportRuntimeAssemblyInput, 'participantRestricted' | 'expectedCloudSkillDocsBinding'>,
+  input?: Pick<TransportRuntimeAssemblyInput, 'participantRestricted' | 'expectedCloudSkillDocsBinding' | 'expectedExternalMcpExtensionsBinding'>,
 ): TransportMemoryRecallArtifact | undefined {
   if (!startupMemory) return undefined;
   if (authority.providerPolicyOutcome === 'unsupported' || authority.providerPolicyOutcome === 'degraded-blocked') {
@@ -734,6 +858,12 @@ function filterStartupMemoryForAuthority(
     ? startupMemory
     : stripUnauthorizedCloudSkillDocs(startupMemory);
   if (!effectiveStartup) return undefined;
+
+  const externalMcpAllowed = isExternalMcpExtensionsAuthorizedForTurn(effectiveStartup, input);
+  if (!externalMcpAllowed) {
+    effectiveStartup = stripUnauthorizedExternalMcpExtensions(effectiveStartup);
+    if (!effectiveStartup) return undefined;
+  }
 
   if (input?.participantRestricted) {
     effectiveStartup = stripParticipantRestrictedStartupMemory(effectiveStartup);

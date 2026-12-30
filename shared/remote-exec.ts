@@ -141,11 +141,44 @@ export const DAEMON_MACHINE_LIST_SENT_KEYS: readonly string[] = [
 
 export const MACHINE_LIST_INCLUDE_CAPABILITIES_QUERY = 'includeCapabilities' as const;
 export const MACHINE_LIST_INCLUDE_CAPABILITIES_VALUE = '1' as const;
+export const MACHINE_LIST_INCLUDE_EXTERNAL_MCP_QUERY = 'includeExternalMcp' as const;
+export const MACHINE_LIST_INCLUDE_EXTERNAL_MCP_VALUE = '1' as const;
+
+export const MACHINE_EXTERNAL_MCP_GROUP_MAX_ITEMS = 16;
+export const MACHINE_EXTERNAL_MCP_GROUP_MAX_ID_LENGTH = 48;
+export const MACHINE_EXTERNAL_MCP_GROUP_MAX_SUMMARY_LENGTH = 240;
+
+export interface MachineExternalMcpGroupSummary {
+  id: string;
+  summary: string;
+  toolCount: number;
+}
+
+export function isValidMachineExternalMcpGroups(value: unknown): value is MachineExternalMcpGroupSummary[] {
+  if (!Array.isArray(value) || value.length > MACHINE_EXTERNAL_MCP_GROUP_MAX_ITEMS) return false;
+  for (const entry of value) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
+    const record = entry as Record<string, unknown>;
+    for (const key in record) {
+      if (key !== 'id' && key !== 'summary' && key !== 'toolCount') return false;
+    }
+    if (typeof record.id !== 'string' || record.id.length === 0 || record.id.length > MACHINE_EXTERNAL_MCP_GROUP_MAX_ID_LENGTH) {
+      return false;
+    }
+    if (typeof record.summary !== 'string' || record.summary.length === 0 || record.summary.length > MACHINE_EXTERNAL_MCP_GROUP_MAX_SUMMARY_LENGTH) {
+      return false;
+    }
+    if (typeof record.toolCount !== 'number' || !Number.isInteger(record.toolCount) || record.toolCount < 1) {
+      return false;
+    }
+  }
+  return true;
+}
 
 /** Build the daemon-facing machine DTO by picking, so new fields cannot leak into it. */
 export function pickDaemonMachineListItem<T extends object>(
   machine: T,
-  options?: { includeCapabilities?: boolean },
+  options?: { includeCapabilities?: boolean; includeExternalMcp?: boolean },
 ): Partial<T> {
   const source = machine as Record<string, unknown>;
   const picked: Record<string, unknown> = {};
@@ -155,13 +188,16 @@ export function pickDaemonMachineListItem<T extends object>(
   if (options?.includeCapabilities && source.capabilities !== undefined) {
     picked.capabilities = source.capabilities;
   }
+  if (options?.includeExternalMcp && source.externalMcpGroups !== undefined) {
+    picked.externalMcpGroups = source.externalMcpGroups;
+  }
   return picked as Partial<T>;
 }
 
 export const DAEMON_MACHINE_LIST_ITEM_KEYS: ReadonlySet<string> = new Set([
   'serverId', 'nodeId', 'name', 'refName', 'displayName', 'online', 'nodeRole', 'execEnabled', 'os', 'lastSeenMs',
   'accessRole', 'daemonVersion', 'updateAvailable', 'autoUnlockConfigured', 'teamIds', 'teamNames', 'hostServerId',
-  'upgradeStatus', 'upgradeTargetVersion', 'upgradeReason', 'capabilities',
+  'upgradeStatus', 'upgradeTargetVersion', 'upgradeReason', 'capabilities', 'externalMcpGroups',
 ]);
 /** Envelope input bounds (server is the trust boundary; both ends validate). */
 export const REMOTE_EXEC_MAX_COMMAND_BYTES = 64 * 1024;

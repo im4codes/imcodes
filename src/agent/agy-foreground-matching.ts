@@ -27,7 +27,7 @@ const SAFE_DECIMAL_STEP_RE = /^\d+$/;
 const CONTEXT_INSTRUCTIONS_PREFIX = 'Context instructions:';
 const ASK_QUESTION_ANSWER_TAIL_RE = /(?:^|\n)(Answer to your earlier question\(s\):\r?\n[\s\S]*)$/;
 const AGY_ADVISORY_PREAMBLE_BLOCK_RE =
-  /^(?:(?:# Recent project memory[^\r\n]*\r?\n)?<recent-project-memory\b[^>]*>[\s\S]*?<\/recent-project-memory>|(?:\[Related past work\]\r?\n)?<related-past-work\b[^>]*>[\s\S]*?<\/related-past-work>|(?:# Cloud skill documents[^\r\n]*\r?\n)?<cloud-skill-docs\b[^>]*>[\s\S]*?<\/cloud-skill-docs>)\s*/i;
+  /^(?:(?:# Recent project memory[^\r\n]*\r?\n)?<recent-project-memory\b[^>]*>[\s\S]*?<\/recent-project-memory>|(?:\[Related past work\]\r?\n)?<related-past-work\b[^>]*>[\s\S]*?<\/related-past-work>|(?:# Cloud skill documents[^\r\n]*\r?\n)?<cloud-skill-docs\b[^>]*>[\s\S]*?<\/cloud-skill-docs>|(?:# External MCP extensions[^\r\n]*\r?\n)?<external-mcp-extensions\b[^>]*>[\s\S]*?<\/external-mcp-extensions>)\s*/i;
 
 export interface PromptAlias {
   text: string;

@@ -187,9 +187,13 @@ import {
   REMOTE_EXEC_MAX_TIMEOUT_MS,
   REMOTE_EXEC_WORKLOAD_STATES,
   MACHINE_LIST_MAX_ITEMS,
+  MACHINE_EXTERNAL_MCP_GROUP_MAX_ID_LENGTH,
+  MACHINE_EXTERNAL_MCP_GROUP_MAX_ITEMS,
+  MACHINE_EXTERNAL_MCP_GROUP_MAX_SUMMARY_LENGTH,
   resolveMachineListMaxItems,
   isValidExecWorkloadTarget,
   type ExecWorkloadSummary,
+  type MachineExternalMcpGroupSummary,
   defaultRemoteExecShellForOs,
   utf8ByteLength,
   type NodeRole,
@@ -739,6 +743,7 @@ export interface MachineSummaryForTool {
   kvmFeatures?: MachineKvmFeature[];
   teamIds?: string[];
   teamNames?: string[];
+  externalMcpGroups?: MachineExternalMcpGroupSummary[];
 }
 
 /** The end-to-end outcome of `exec_remote`, preserving the discriminated union. */
@@ -976,9 +981,24 @@ const machineSummaryShape = {
   kvmFeatures: z.array(z.enum(MACHINE_KVM_FEATURES)).optional(),
   teamIds: z.array(z.string()).optional(),
   teamNames: z.array(z.string()).optional(),
+  externalMcpGroups: z.array(z.strictObject({
+    id: z.string().min(1).max(MACHINE_EXTERNAL_MCP_GROUP_MAX_ID_LENGTH),
+    summary: z.string().min(1).max(MACHINE_EXTERNAL_MCP_GROUP_MAX_SUMMARY_LENGTH),
+    toolCount: z.number().int().min(1),
+  })).max(MACHINE_EXTERNAL_MCP_GROUP_MAX_ITEMS).optional(),
 } as const;
 
 const machineSummaryRuntimeSchema: z.ZodType<MachineSummaryForTool> = z.strictObject(machineSummaryShape);
+// Compact wire output schema omits redundant min/max JSON Schema bounds that
+// `machineSummaryRuntimeSchema` and `isValidMachineExternalMcpGroups` already enforce.
+const machineSummaryOutputSchema: z.ZodType<MachineSummaryForTool> = z.strictObject({
+  ...machineSummaryShape,
+  externalMcpGroups: z.array(z.strictObject({
+    id: z.string(),
+    summary: z.string(),
+    toolCount: z.number(),
+  })).optional(),
+});
 const machineListDependencyResultSchema = z.array(machineSummaryRuntimeSchema).superRefine((items, ctx) => {
   const maxItems = resolveMachineListMaxItems();
   if (items.length > maxItems) {
@@ -10157,7 +10177,7 @@ const machineExecToolOutputRuntimeSchema = z.strictObject({
 const machineToolOutputSchemas: Partial<Record<MemoryMcpToolName, z.ZodTypeAny>> = {
   [MEMORY_MCP_TOOL_NAMES.LIST_MACHINES]: z.strictObject({
     status: z.literal('ok'),
-    machines: z.array(machineSummaryRuntimeSchema).max(MACHINE_LIST_MAX_ITEMS),
+    machines: z.array(machineSummaryOutputSchema).max(MACHINE_LIST_MAX_ITEMS),
   }),
   [MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE]: machineExecToolOutputRuntimeSchema,
   [MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE_LIST]: z.strictObject({
@@ -10431,7 +10451,7 @@ export function registerMemoryMcpTools(
     const outputSchema = name === MEMORY_MCP_TOOL_NAMES.LIST_MACHINES
       ? z.strictObject({
           status: z.literal('ok'),
-          machines: z.array(machineSummaryRuntimeSchema).max(resolveMachineListMaxItems()),
+          machines: z.array(machineSummaryOutputSchema).max(resolveMachineListMaxItems()),
         })
       : machineToolOutputSchemas[name];
     registered.set(name, server.registerTool(name, {

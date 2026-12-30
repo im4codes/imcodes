@@ -96,9 +96,15 @@ export const MCP_INJECTED_EXECUTION_BLOCK = Object.freeze({ taskSupport: 'forbid
 // (`group:recent-topics`) brings the dynamic bootstrap catalog to 34,724 bytes
 // and the static_full catalog to 98,795 raw / 85,615 authored bytes; keep tight
 // reviewable headroom above those measured figures.
+// Adding bounded `externalMcpGroups` summaries to `list_machines.outputSchema`
+// (opt-in via `?includeExternalMcp=1`, compact wire schema with full runtime
+// bounds enforced in `machineSummaryRuntimeSchema` / `isValidMachineExternalMcpGroups`)
+// brings the full stdio surface across all groups to 101,688 raw / 88,416 authored
+// bytes (static_full catalog 99,540 raw / 86,356 authored; dynamic bootstrap unchanged
+// at 34,797 <= 35,000). Authored and bootstrap ceilings remain unchanged.
 export const MCP_TOOL_SURFACE_AUTHORED_BUDGET_BYTES = 88_500;
-// Raw = authored + the MCP SDK framing (within 101,500 bytes across all groups).
-export const MCP_TOOL_SURFACE_RAW_BUDGET_BYTES = 101_500;
+// Raw = authored + the MCP SDK framing (within 101,700 bytes across all groups).
+export const MCP_TOOL_SURFACE_RAW_BUDGET_BYTES = 101_700;
 /**
  * Default model-visible surface: one discovery tool plus the stable minimal
  * delegation, supervision-task, basic-memory/source-expansion, scheduling,
