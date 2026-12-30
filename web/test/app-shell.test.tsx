@@ -5594,6 +5594,19 @@ describe('App shell', () => {
       });
       await expectActive('deck_gamma_brain');
 
+      // 1b) Same-server deleted main session on REST-loaded catalog must NOT activate or remember the missing session.
+      act(() => {
+        window.dispatchEvent(new CustomEvent('deck:navigate', {
+          detail: { serverId: 'srv-2', session: 'deck_gamma_deleted_same_server' },
+        }));
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+      await expectActive('deck_gamma_brain');
+      expect(localStorage.getItem('rcc_session')).not.toBe('deck_gamma_deleted_same_server');
+      expect(localStorage.getItem(serverSessionStorageKey('srv-2'))).toBe('deck_gamma_brain');
+
       // 2) Rapid back-to-back notifications -> latest wins.
       let resolveSrv2Second!: (value: { sessions: ReturnType<typeof listFor> }) => void;
       const srv2SecondPromise = new Promise<{ sessions: ReturnType<typeof listFor> }>((resolve) => {

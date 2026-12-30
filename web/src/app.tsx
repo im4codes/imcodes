@@ -20275,10 +20275,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       ...(pendingNav.collapseOverlay ? { collapseOverlay: pendingNav.collapseOverlay } : {}),
       ...(pendingNav.scrollToBottom !== undefined ? { scrollToBottom: pendingNav.scrollToBottom } : {}),
     };
+    const requiresAuthoritativeMissingCheck = Boolean(pendingNav.missingSessionToast || pendingNav.clearPendingLocateRequestId);
     if (target.isSubSession) {
       if (!target.sub) {
         if (
-          pendingNav.missingSessionToast
+          requiresAuthoritativeMissingCheck
           && subSessionsAuthoritativelyLoaded
           && authoritativeSubSessionsServerIdRef.current === selectedServerId
         ) {
@@ -20288,7 +20289,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           if (locateId) clearPendingDeliverableSourceJump(locateId);
           clearPendingTaskPanelCollapse();
           setPendingTaskPanelCollapse(null);
-          showErrorToast(msg);
+          if (msg) showErrorToast(msg);
         }
         return;
       }
@@ -20307,11 +20308,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       return;
     }
     // Wait for the authoritative WS session catalog before declaring a main session missing/deleted
-    // when an incomplete REST/cache snapshot is present (or when a strict missing-session toast is requested).
-    if (
-      (authoritativeMainCatalog?.serverId === selectedServerId && !authoritativeMainCatalog.complete)
-      || (pendingNav.missingSessionToast && !mainCatalogCompleteForServer)
-    ) {
+    // when a strict missing-session toast or locate cleanup is requested.
+    if (requiresAuthoritativeMissingCheck && !mainCatalogCompleteForServer) {
       return;
     }
     // Non-existent / deleted main session once destination server sessions authoritatively loaded:
@@ -20579,6 +20577,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       showErrorToast(options?.missingSessionToast ?? trans('workspace.session_missing'));
     };
 
+    const requiresAuthoritativeMissingCheck = Boolean(options?.missingSessionToast || options?.clearPendingLocateRequestId);
     const targetSessionPresent = !session
       ? true
       : isSubSessionName(session)
@@ -20587,7 +20586,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const sameServerMainCatalog = scopedServerId && authoritativeMainCatalogRef.current?.serverId === scopedServerId
       ? authoritativeMainCatalogRef.current
       : null;
-    const sameServerMainCatalogIncomplete = Boolean(sameServerMainCatalog && !sameServerMainCatalog.complete);
     const sameServerMainCatalogComplete = Boolean(sameServerMainCatalog?.complete);
     const sameServerSubCatalogComplete = Boolean(
       scopedServerId && authoritativeSubSessionsServerIdRef.current === scopedServerId,
@@ -20616,9 +20614,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           && sessionsLoadedRef.current
           && (
             targetSessionPresent
+            || !requiresAuthoritativeMissingCheck
             || (isSubSessionName(session ?? '')
-              ? (!options?.missingSessionToast || sameServerSubCatalogComplete)
-              : (sameServerMainCatalogComplete || (!options?.missingSessionToast && !sameServerMainCatalogIncomplete)))
+              ? sameServerSubCatalogComplete
+              : sameServerMainCatalogComplete)
           ),
         );
 
@@ -20999,15 +20998,18 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         }
         return;
       }
-    } else if (options?.missingSessionToast && session && !targetSessionPresent) {
+    } else if (session && !targetSessionPresent && (requiresAuthoritativeMissingCheck || !isSubSessionName(session))) {
       updatePendingNav(null);
-      if (options.clearPendingLocateRequestId) {
+      if (options?.clearPendingLocateRequestId) {
         clearPendingDeliverableSourceJump(options.clearPendingLocateRequestId);
       }
       clearPendingTaskPanelCollapse();
       setPendingTaskPanelCollapse(null);
       setPendingTaskQuote(null);
-      showErrorToast(options.missingSessionToast);
+      if (options?.missingSessionToast) showErrorToast(options.missingSessionToast);
+      if (!requiresAuthoritativeMissingCheck && scopedServerId && shouldRestoreUnconfirmedOrEmptyTab(scopedServerId)) {
+        restoreLastTabRef.current(scopedServerId, navigableMainSessionsRef.current.map((s) => s.name));
+      }
       return;
     }
 
