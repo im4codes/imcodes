@@ -233,29 +233,72 @@ function isTokenizedCharSimMatch(a: string, b: string): boolean {
   return union > 0 && intersect / union >= 0.88;
 }
 
-function findStandaloneMarkerLinesOutsideCodeFences(
-  content: string,
-  marker: string,
-): Array<{ start: number; end: number; afterLine: number }> {
-  const hits: Array<{ start: number; end: number; afterLine: number }> = [];
+interface MarkerHit {
+  start: number;
+  end: number;
+  afterLine: number;
+}
+
+function parseFenceOpen(lineNoCr: string): { char: '`' | '~'; length: number } | null {
+  const match = /^ {0,3}(`{3,}|~{3,})/.exec(lineNoCr);
+  if (!match) return null;
+  const token = match[1]!;
+  return { char: token[0] as '`' | '~', length: token.length };
+}
+
+function isFenceClose(lineNoCr: string, open: { char: '`' | '~'; length: number }): boolean {
+  const match = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(lineNoCr);
+  if (!match) return false;
+  const token = match[1]!;
+  return token[0] === open.char && token.length >= open.length;
+}
+
+function scanPreferenceBlockMarkers(content: string): { starts: MarkerHit[]; ends: MarkerHit[] } {
+  const starts: MarkerHit[] = [];
+  const ends: MarkerHit[] = [];
   let pos = 0;
-  let inFence = false;
+  let manualFence: { char: '`' | '~'; length: number } | null = null;
+  let inPrefBlock = false;
   while (pos <= content.length) {
     const nextNl = content.indexOf('\n', pos);
     const lineEnd = nextNl === -1 ? content.length : nextNl;
     const rawLine = content.slice(pos, lineEnd);
     const lineNoCr = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
-    const trimmed = lineNoCr.trim();
-    if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
-      inFence = !inFence;
-    } else if (!inFence && trimmed === marker) {
-      const afterLine = nextNl === -1 ? content.length : nextNl + 1;
-      hits.push({ start: pos, end: lineEnd, afterLine });
+    const afterLine = nextNl === -1 ? content.length : nextNl + 1;
+
+    if (inPrefBlock) {
+      // Inside a generated block, list items start with `- ` and continuation
+      // lines start with `  `; neither may toggle outer manual code fences or
+      // masquerade as a column-0 block boundary marker.
+      if (lineNoCr === PROJECT_PREFERENCES_BLOCK_END) {
+        ends.push({ start: pos, end: lineEnd, afterLine });
+        inPrefBlock = false;
+      } else if (lineNoCr === PROJECT_PREFERENCES_BLOCK_START) {
+        starts.push({ start: pos, end: lineEnd, afterLine });
+      }
+    } else if (manualFence) {
+      if (isFenceClose(lineNoCr, manualFence)) {
+        manualFence = null;
+      }
+    } else {
+      const openFence = parseFenceOpen(lineNoCr);
+      if (openFence) {
+        manualFence = openFence;
+      } else {
+        const trimmed = lineNoCr.trim();
+        if (trimmed === PROJECT_PREFERENCES_BLOCK_START) {
+          starts.push({ start: pos, end: lineEnd, afterLine });
+          inPrefBlock = true;
+        } else if (trimmed === PROJECT_PREFERENCES_BLOCK_END) {
+          ends.push({ start: pos, end: lineEnd, afterLine });
+        }
+      }
     }
+
     if (nextNl === -1) break;
     pos = nextNl + 1;
   }
-  return hits;
+  return { starts, ends };
 }
 
 function parseBlockItems(blockBody: string): string[] {
@@ -269,6 +312,10 @@ function parseBlockItems(blockBody: string): string[] {
     current = null;
   };
   for (const rawLine of lines) {
+    if (current && /^[ \t]{2,}$/.test(rawLine)) {
+      current.push(rawLine.slice(2));
+      continue;
+    }
     const trimmed = rawLine.trim();
     if (!trimmed) {
       flush();
@@ -280,7 +327,7 @@ function parseBlockItems(blockBody: string): string[] {
     }
     if (/^[-*+]\s+/.test(rawLine)) {
       flush();
-      current = [rawLine.replace(/^[-*+]\s+/, '').trim()];
+      current = [rawLine.replace(/^[-*+]\s+/, '')];
     } else if (current && /^\s{2,}/.test(rawLine)) {
       current.push(rawLine.slice(2));
     } else {
@@ -328,8 +375,7 @@ function joinOutsideContent(prefix: string, suffix: string): string {
 
 export function extractProjectPreferencesBlock(content: string | null | undefined): ParsedProjectPreferencesBlock {
   const raw = typeof content === 'string' ? content : '';
-  const starts = findStandaloneMarkerLinesOutsideCodeFences(raw, PROJECT_PREFERENCES_BLOCK_START);
-  const ends = findStandaloneMarkerLinesOutsideCodeFences(raw, PROJECT_PREFERENCES_BLOCK_END);
+  const { starts, ends } = scanPreferenceBlockMarkers(raw);
   if (starts.length === 0 && ends.length === 0) {
     return {
       hasBlock: false,
@@ -511,6 +557,24 @@ export function upsertProjectPreferencesBlock(
     }
     block = renderBlock(kept);
     nextContent = splice(block);
+  }
+
+  // Round-trip self-verification: never commit a generated block that cannot
+  // be cleanly parsed back into the exact same items (prevents locking the block).
+  const verify = extractProjectPreferencesBlock(nextContent);
+  const roundTripOk = !verify.malformed
+    && verify.hasBlock
+    && verify.items.length === kept.length
+    && kept.every((item, idx) => verify.items[idx] === item);
+  if (!roundTripOk) {
+    return {
+      content: existing,
+      changed: false,
+      keptItems: [],
+      droppedCount: 0,
+      skippedBudget: false,
+      malformed: true,
+    };
   }
 
   return {

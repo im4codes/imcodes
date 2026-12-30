@@ -777,4 +777,55 @@ describe('daemon/preference-identity-bridge (thin project-identity wrapper + one
     });
     expect(overUpdate.status).toBe('error');
   });
+
+  it('migrates, appends, edits, and deletes multiline fenced preferences without locking or corrupting the project block', async () => {
+    const fencedPref = '```text\n回复简短\n```';
+    const legacy = makeObs('fenced_1', fencedPref, { projectId: PROJ_A, updatedAt: 100 });
+    const harness = createIdentityHarness({ [PROJ_A]: '手写规范' });
+    const archivedIds: string[] = [];
+
+    const migrated = await migrateLegacyPreferencesToProjectIdentitiesOnce({
+      isSharedHost: false,
+      deps: {
+        ...harness.deps,
+        listObservations: async () => [legacy],
+        listNamespaces: async () => [],
+        listSessions: () => [],
+        archiveObservation: async (obs) => { archivedIds.push(obs.id); return true; },
+      },
+    });
+    expect(migrated.status).toBe('migrated');
+    expect(archivedIds).toEqual(['fenced_1']);
+
+    const appended = await appendPreferenceToProjectIdentity({
+      projectKey: PROJ_A,
+      text: '语言：中文',
+      deps: harness.deps,
+    });
+    expect(appended.status).toBe('ok');
+
+    const listed = await listProjectIdentityPreferencesForManagement({
+      userId: 'u1',
+      projectKey: PROJ_A,
+      deps: harness.deps,
+    });
+    expect(listed.records.map((r) => r.text)).toEqual([fencedPref, '语言：中文']);
+
+    const edited = await updateProjectIdentityPreferenceForManagement({
+      id: syntheticIdentityPreferenceId(PROJ_A, fencedPref),
+      text: '```text\n保持极简\n```',
+      projectKey: PROJ_A,
+      deps: harness.deps,
+    });
+    expect(edited.status).toBe('ok');
+
+    const deleted = await deleteProjectIdentityPreferenceForManagement({
+      id: syntheticIdentityPreferenceId(PROJ_A, '```text\n保持极简\n```'),
+      projectKey: PROJ_A,
+      deps: harness.deps,
+    });
+    expect(deleted).toMatchObject({ status: 'ok', deleted: true });
+    expect(extractProjectPreferencesBlock(harness.getProfile(PROJ_A)!.content).items).toEqual(['语言：中文']);
+    expect(extractProjectPreferencesBlock(harness.getProfile(PROJ_A)!.content).manualContent).toBe('手写规范');
+  });
 });

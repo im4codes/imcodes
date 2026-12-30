@@ -203,4 +203,35 @@ describe('shared/preference-identity-sync (project-scoped)', () => {
       expect(deleted.content).toBe(manualSample);
     }
   });
+
+  it('round-trips multiline fenced code preferences and marker-like continuation lines without locking the block', () => {
+    const fencedPref = '```text\n回复简短\n```';
+    const markerLikePref = `示例头\n${PROJECT_PREFERENCES_BLOCK_END}\n${PROJECT_PREFERENCES_BLOCK_START}\n\n保留空行`;
+    const singleLineMarkerPref = PROJECT_PREFERENCES_BLOCK_END;
+    const manual = '手写规范\n\n```md\n<!-- IMCODES_PROJECT_PREFERENCES_START -->\n```';
+
+    const first = upsertProjectPreferencesBlock(manual, ['语言：中文', fencedPref]);
+    expect(first.malformed).toBeFalsy();
+    const parsed1 = extractProjectPreferencesBlock(first.content);
+    expect(parsed1.malformed).toBe(false);
+    expect(parsed1.hasBlock).toBe(true);
+    expect(parsed1.items).toEqual(['语言：中文', fencedPref]);
+    expect(parsed1.manualContent).toBe(manual);
+
+    // Subsequent append, edit, and delete ALL remain unlocked and round-trip cleanly
+    const second = upsertProjectPreferencesBlock(first.content, [...parsed1.items, markerLikePref, singleLineMarkerPref]);
+    expect(second.malformed).toBeFalsy();
+    const parsed2 = extractProjectPreferencesBlock(second.content);
+    expect(parsed2.malformed).toBe(false);
+    expect(parsed2.items).toEqual(['语言：中文', fencedPref, markerLikePref, singleLineMarkerPref]);
+
+    const edited = updatePreferenceInList(parsed2.items, (x) => x === fencedPref, '```text\n更简短\n```');
+    const third = upsertProjectPreferencesBlock(second.content, edited.items);
+    expect(third.malformed).toBeFalsy();
+    expect(extractProjectPreferencesBlock(third.content).items).toContain('```text\n更简短\n```');
+
+    const cleared = upsertProjectPreferencesBlock(third.content, []);
+    expect(cleared.malformed).toBeFalsy();
+    expect(cleared.content).toBe(manual);
+  });
 });
