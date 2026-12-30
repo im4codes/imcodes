@@ -113,11 +113,13 @@ export class ChannelPluginManager {
     }
     this.syncInFlight = true;
     try {
-      const url = `${this.cfg.workerUrl.replace(/\/+$/, '')}/api/server/${this.cfg.serverId}${CHANNEL_DAEMON_BOTS_SUBPATH}`;
-      const res = await this.fetchImpl(url, {
-        headers: daemonServerAuthHeaders({ serverId: this.cfg.serverId, token: this.cfg.token }),
-        signal: AbortSignal.timeout(15_000),
-      });
+      const res = await this.fetchImpl(
+        `${this.cfg.workerUrl.replace(/\/+$/, '')}/api/server/${this.cfg.serverId}${CHANNEL_DAEMON_BOTS_SUBPATH}`,
+        {
+          headers: daemonServerAuthHeaders({ serverId: this.cfg.serverId, token: this.cfg.token }),
+          signal: AbortSignal.timeout(15_000),
+        },
+      );
       if (!res.ok) {
         logger.debug({ status: res.status }, 'channel-bots sync returned non-OK');
         return;
@@ -218,20 +220,22 @@ export class ChannelPluginManager {
     }
     // Fallback for webhook-transport plugins: relay through server daemon outbound endpoint.
     const relayAttachments = attachBase64ToLocalAttachments(msg.attachments);
-    const url = `${this.cfg.workerUrl.replace(/\/+$/, '')}/api/server/${this.cfg.serverId}${CHANNEL_DAEMON_BOTS_SUBPATH}/${encodeURIComponent(msg.botId)}/outbound`;
-    await this.fetchImpl(url, {
-      method: 'POST',
-      headers: daemonServerAuthHeaders({ serverId: this.cfg.serverId, token: this.cfg.token }, { 'Content-Type': 'application/json' }),
-      body: JSON.stringify({
-        channelId: msg.channelId,
-        text: msg.text,
-        markdown: msg.markdown,
-        threadId: msg.threadId,
-        replyToId: msg.replyToId,
-        ...(relayAttachments?.length ? { attachments: relayAttachments } : {}),
-      }),
-      signal: AbortSignal.timeout(15_000),
-    }).catch((err) => {
+    await this.fetchImpl(
+      `${this.cfg.workerUrl.replace(/\/+$/, '')}/api/server/${this.cfg.serverId}${CHANNEL_DAEMON_BOTS_SUBPATH}/${encodeURIComponent(msg.botId)}/outbound`,
+      {
+        method: 'POST',
+        headers: daemonServerAuthHeaders({ serverId: this.cfg.serverId, token: this.cfg.token }, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify({
+          channelId: msg.channelId,
+          text: msg.text,
+          markdown: msg.markdown,
+          threadId: msg.threadId,
+          replyToId: msg.replyToId,
+          ...(relayAttachments?.length ? { attachments: relayAttachments } : {}),
+        }),
+        signal: AbortSignal.timeout(15_000),
+      },
+    ).catch((err) => {
       logger.warn({ botId: msg.botId, err: err instanceof Error ? err.message : String(err) }, 'Relay channel outbound failed');
     });
   }

@@ -83,18 +83,11 @@ describe('daemon route inventory guards', () => {
     }
     expect(isNonDaemonApiUse({ file: 'src/daemon/channels/plugins/mattermost.ts', path: '/api/v4/other' })).toBe(false);
     expect(isNonDaemonApiUse({ file: 'src/daemon/channels/plugins/mattermost.ts', path: '/api/server/srv1/sessions' })).toBe(false);
-    // CHANNEL_DAEMON_BOTS_SUBPATH expands statically and is FULL-role only.
-    expect(scanApiPaths(
-      'src/daemon/channels/manager.ts',
-      [
-        'const u1 = `${base}/api/server/${id}${CHANNEL_DAEMON_BOTS_SUBPATH}`;',
-        'const u2 = `${base}/api/server/${id}${CHANNEL_DAEMON_BOTS_SUBPATH}/${botId}/outbound`;',
-        'const u3 = `${base}/api/server/${id}${CHANNEL_DAEMON_BOTS_SUBPATH}/${botId}/status`;',
-      ].join('\n'),
-    ).map((u) => u.path)).toEqual([
-      `/api/server/:param${CHANNEL_DAEMON_BOTS_SUBPATH}`,
-      `/api/server/:param${CHANNEL_DAEMON_BOTS_SUBPATH}/:param/outbound`,
-      `/api/server/:param${CHANNEL_DAEMON_BOTS_SUBPATH}/:param/status`,
+    // Actual src/daemon/channels/manager.ts fetchImpl calls resolve exact method+path tuples.
+    const managerSource = readFileSync(resolve(root, 'src/daemon/channels/manager.ts'), 'utf8');
+    expect(scanApiPaths('src/daemon/channels/manager.ts', managerSource)).toEqual([
+      { file: 'src/daemon/channels/manager.ts', path: `/api/server/:param${CHANNEL_DAEMON_BOTS_SUBPATH}`, method: 'GET' },
+      { file: 'src/daemon/channels/manager.ts', path: `/api/server/:param${CHANNEL_DAEMON_BOTS_SUBPATH}/:param/outbound`, method: 'POST' },
     ]);
     expect(matchDaemonTokenRoute('GET', `/api/server/s1${CHANNEL_DAEMON_BOTS_SUBPATH}`, NODE_ROLE.FULL)).toBeTruthy();
     expect(matchDaemonTokenRoute('POST', `/api/server/s1${CHANNEL_DAEMON_BOTS_SUBPATH}/b1/status`, NODE_ROLE.FULL)).toBeTruthy();
