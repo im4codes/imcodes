@@ -323,6 +323,48 @@ function extractAskToolBoundary(event: TimelineEvent, index: number): AskToolBou
   return null;
 }
 
+function trimIndexedEntriesFromTail<T extends { readonly index: number }>(
+  entries: readonly T[],
+  tailStart: number,
+): T[] {
+  let end = entries.length;
+  while (end > 0 && entries[end - 1]!.index >= tailStart) {
+    end -= 1;
+  }
+  return entries.slice(0, end);
+}
+
+function resolveTaskPairEventsTailStart(
+  prev: TimelineHistorySignals,
+  tailStart: number,
+): {
+  askLifecycleEntriesCopy: Array<{ index: number; event: TimelineEvent }> | null;
+  askLifecycleMutated: boolean;
+  toolBoundariesCopy: AskToolBoundary[] | null;
+  toolBoundariesMutated: boolean;
+} {
+  const lastAskLifecycle = prev.askLifecycleEntries.length > 0
+    ? prev.askLifecycleEntries[prev.askLifecycleEntries.length - 1]!
+    : null;
+  const askLifecycleMutated = Boolean(lastAskLifecycle && lastAskLifecycle.index >= tailStart);
+  const askLifecycleEntriesCopy = askLifecycleMutated
+    ? trimIndexedEntriesFromTail(prev.askLifecycleEntries, tailStart)
+    : null;
+  const lastToolBoundary = prev.toolBoundaries.length > 0
+    ? prev.toolBoundaries[prev.toolBoundaries.length - 1]!
+    : null;
+  const toolBoundariesMutated = Boolean(lastToolBoundary && lastToolBoundary.index >= tailStart);
+  const toolBoundariesCopy = toolBoundariesMutated
+    ? trimIndexedEntriesFromTail(prev.toolBoundaries, tailStart)
+    : null;
+  return {
+    askLifecycleEntriesCopy,
+    askLifecycleMutated,
+    toolBoundariesCopy,
+    toolBoundariesMutated,
+  };
+}
+
 function buildFullTimelineHistorySignals(
   sessionId: string | null | undefined,
   events: readonly TimelineEvent[],
@@ -469,16 +511,11 @@ export function evaluateTimelineHistorySignals(
 
   let taskPairEventsCopy: TimelineEvent[] | null = null;
   let todoCandidateEventsCopy: TimelineEvent[] | null = null;
-  let askLifecycleEntriesCopy: Array<{ index: number; event: TimelineEvent }> | null = null;
-  let askLifecycleMutated = prev.askLifecycleEntries.some((entry) => entry.index >= tailStart);
-  if (askLifecycleMutated) {
-    askLifecycleEntriesCopy = prev.askLifecycleEntries.filter((entry) => entry.index < tailStart);
-  }
-  let toolBoundariesCopy: AskToolBoundary[] | null = null;
-  let toolBoundariesMutated = prev.toolBoundaries.some((boundary) => boundary.index >= tailStart);
-  if (toolBoundariesMutated) {
-    toolBoundariesCopy = prev.toolBoundaries.filter((boundary) => boundary.index < tailStart);
-  }
+  const tailTrim = resolveTaskPairEventsTailStart(prev, tailStart);
+  let askLifecycleEntriesCopy = tailTrim.askLifecycleEntriesCopy;
+  let askLifecycleMutated = tailTrim.askLifecycleMutated;
+  let toolBoundariesCopy = tailTrim.toolBoundariesCopy;
+  let toolBoundariesMutated = tailTrim.toolBoundariesMutated;
   let assignmentsCopy: Map<string, LiveAssignmentStatus> | null = null;
   let assignmentChanged = false;
   let hasAnyToolEvent = prev.hasAnyToolEvent;

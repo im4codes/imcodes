@@ -91,6 +91,7 @@ import { h, type ComponentChildren } from 'preact';
 import { useEffect, useLayoutEffect, useRef, useState, useMemo, useCallback, useContext } from 'preact/hooks';
 import {
   AskQuestionDismissContext,
+  findAskQuestionResolvedRecord,
   getPendingQuestionClosureDisposition,
   getPendingQuestionMapValue,
   hasPendingQuestionIdentity,
@@ -4604,6 +4605,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   const closedQuestions = scopedDismissal?.closedQuestions;
   const contextSubmittedAnswers = scopedDismissal?.submittedAnswers;
   const authoritativeQuestions = scopedDismissal?.authoritativeQuestions;
+  const resolvedAskRecords = scopedDismissal?.resolvedRecords;
   const askScopeKey = `${serverId ?? ''}\0${sessionId ?? ''}`;
   const starterSkipScopeKey = sessionId
     ? buildPaneSessionKey(serverId, sessionId, resolvedExternalRelayOrigin)
@@ -4631,7 +4633,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       const base = prev.scopeKey === askScopeKey ? prev.answers : {};
       const next = { ...base };
       if (eventId) next[eventId] = answer;
-      if (toolUseId) next[toolUseId] = answer;
+      else if (toolUseId) next[toolUseId] = answer;
       return { scopeKey: askScopeKey, answers: next };
     });
   }, [askScopeKey]);
@@ -6067,36 +6069,43 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   );
   const viewItems = derivedTail.items;
   const windowEvents = derivedTail.windowEvents;
-  const mergedSubmittedAskAnswers = useMemo(
-    () => mergeSubmittedAskAnswersAcrossHistory(
+  const prevMergedSubmittedAskAnswersRef = useRef<Readonly<Record<string, string>> | null>(null);
+  const mergedSubmittedAskAnswers = useMemo(() => {
+    const next = mergeSubmittedAskAnswersAcrossHistory(
       windowEvents,
       historySignals,
       submittedAskAnswers,
       contextSubmittedAnswers,
       authoritativeQuestions,
       sessionId,
-    ),
-    [windowEvents, historySignals.pendingAsyncAskEntries, historySignals.trailingAskEvent, submittedAskAnswers, contextSubmittedAnswers, authoritativeQuestions, sessionId],
-  );
+      resolvedAskRecords,
+      prevMergedSubmittedAskAnswersRef.current,
+    );
+    prevMergedSubmittedAskAnswersRef.current = next;
+    return next;
+  }, [windowEvents, historySignals.pendingAsyncAskEntries, historySignals.trailingAskEvent, submittedAskAnswers, contextSubmittedAnswers, authoritativeQuestions, sessionId, resolvedAskRecords]);
   useEffect(() => {
     if (!scopedDismissal) {
       seenContextSubmittedRef.current.clear();
       return;
     }
     const seen = seenContextSubmittedRef.current;
-    for (const entry of collectSeenContextSubmittedAskIds(windowEvents, historySignals, contextSubmittedAnswers, sessionId)) {
+    for (const entry of collectSeenContextSubmittedAskIds(windowEvents, historySignals, contextSubmittedAnswers, sessionId, resolvedAskRecords)) {
       seen.set(entry.cardKey, {
-        sessionName: entry.cardKey.split('\0')[0] ?? sessionId ?? '',
+        sessionName: entry.sessionName,
         ...(entry.eventId ? { eventId: entry.eventId } : {}),
         ...(entry.toolUseId ? { toolUseId: entry.toolUseId } : {}),
       });
     }
     const idsToClear: string[] = [];
     for (const [cardKey, ids] of [...seen.entries()]) {
-      if (getPendingQuestionMapValue(contextSubmittedAnswers, ids.sessionName, ids.toolUseId ?? '', ids.eventId) === undefined) {
+      const stillPresent = resolvedAskRecords
+        ? Boolean(findAskQuestionResolvedRecord(resolvedAskRecords, ids.sessionName, ids.toolUseId ?? '', ids.eventId)?.answer)
+        : getPendingQuestionMapValue(contextSubmittedAnswers, ids.sessionName, ids.toolUseId ?? '', ids.eventId) !== undefined;
+      if (!stillPresent) {
         seen.delete(cardKey);
         if (ids.eventId) idsToClear.push(ids.eventId);
-        if (ids.toolUseId) idsToClear.push(ids.toolUseId);
+        else if (ids.toolUseId) idsToClear.push(ids.toolUseId);
       }
     }
     if (idsToClear.length === 0) return;
@@ -6112,12 +6121,14 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       }
       return changed ? { scopeKey: askScopeKey, answers: next } : prev;
     });
-  }, [scopedDismissal, windowEvents, historySignals.pendingAsyncAskEntries, historySignals.trailingAskEvent, contextSubmittedAnswers, askScopeKey, sessionId]);
+  }, [scopedDismissal, contextSubmittedAnswers, resolvedAskRecords, historySignals.pendingAsyncAskEntries, historySignals.trailingAskEvent, askScopeKey, sessionId]);
   const inlineDismissedPredicate = useMemo(
-    () => closedQuestions && sessionId
-      ? (eventId: string, toolUseId: string) => getPendingQuestionClosureDisposition(closedQuestions, sessionId, toolUseId, eventId) === 'inline_dismissed'
+    () => (resolvedAskRecords || closedQuestions) && sessionId
+      ? (eventId: string, toolUseId: string) => (
+          getPendingQuestionClosureDisposition(closedQuestions, sessionId, toolUseId, eventId, resolvedAskRecords) === 'inline_dismissed'
+        )
       : undefined,
-    [closedQuestions, sessionId],
+    [closedQuestions, resolvedAskRecords, sessionId],
   );
   const windowAskAnswerMap = useMemo(
     () => resolveAskQuestionAnswerMap(windowEvents, mergedSubmittedAskAnswers, inlineDismissedPredicate),
@@ -6197,13 +6208,16 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       if (seenEventIds.has(ev.eventId)) continue;
       if (tid && seenToolIds.has(tid)) continue;
       const ownerSession = ev.sessionId || sessionId || '';
-      const disposition = getPendingQuestionClosureDisposition(closedQuestions, ownerSession, tid, ev.eventId);
+      const disposition = getPendingQuestionClosureDisposition(closedQuestions, ownerSession, tid, ev.eventId, resolvedAskRecords);
       if (disposition === 'answered' || disposition === 'inline_dismissed') continue;
+      const hasContextAnswer = resolvedAskRecords
+        ? Boolean(findAskQuestionResolvedRecord(resolvedAskRecords, ownerSession, tid, ev.eventId)?.answer)
+        : getPendingQuestionMapValue(contextSubmittedAnswers, ownerSession, tid, ev.eventId) !== undefined;
       if (
         askAnswerMap.has(ev.eventId)
         || Boolean(mergedSubmittedAskAnswers[ev.eventId])
-        || (tid && Boolean(mergedSubmittedAskAnswers[tid]))
-        || getPendingQuestionMapValue(contextSubmittedAnswers, ownerSession, tid, ev.eventId) !== undefined
+        || (!ev.eventId && tid && Boolean(mergedSubmittedAskAnswers[tid]))
+        || hasContextAnswer
       ) {
         continue;
       }
@@ -6236,6 +6250,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     mergedViewEventById,
     failedFallbackToolIds,
     closedQuestions,
+    resolvedAskRecords,
     askAnswerMap,
     mergedSubmittedAskAnswers,
     contextSubmittedAnswers,
@@ -6247,10 +6262,13 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     const tid = resolveAskQuestionEventToolUseId(ev);
     if (ev.type === 'tool.call' && tid && failedFallbackToolIds.has(tid)) return false;
     if (askAnswerMap.has(ev.eventId)) return false;
-    if (mergedSubmittedAskAnswers[ev.eventId] || (tid && mergedSubmittedAskAnswers[tid])) return false;
+    if (mergedSubmittedAskAnswers[ev.eventId] || (!ev.eventId && tid && mergedSubmittedAskAnswers[tid])) return false;
     const ownerSession = ev.sessionId || sessionId || '';
-    if (getPendingQuestionMapValue(contextSubmittedAnswers, ownerSession, tid, ev.eventId) !== undefined) return false;
-    const disposition = getPendingQuestionClosureDisposition(closedQuestions, ownerSession, tid, ev.eventId);
+    const hasContextAnswer = resolvedAskRecords
+      ? Boolean(findAskQuestionResolvedRecord(resolvedAskRecords, ownerSession, tid, ev.eventId)?.answer)
+      : getPendingQuestionMapValue(contextSubmittedAnswers, ownerSession, tid, ev.eventId) !== undefined;
+    if (hasContextAnswer) return false;
+    const disposition = getPendingQuestionClosureDisposition(closedQuestions, ownerSession, tid, ev.eventId, resolvedAskRecords);
     if (disposition === 'answered' || disposition === 'inline_dismissed') return false;
     return true;
   };
@@ -12841,9 +12859,20 @@ const AskQuestionTimelineCard = memo(function AskQuestionTimelineCard({
   const isMultiQuestions = displayQuestions.length > 1;
   const toolUseId = toolUseIdOverride ?? resolveAskQuestionEventToolUseId(event);
   const scopedDismissal = resolveAskQuestionDismissalForServer(dismissal, serverId, accountUserId);
-  const contextAnsweredText = getPendingQuestionMapValue(scopedDismissal?.submittedAnswers, event.sessionId, toolUseId, event.eventId)?.trim() ?? '';
+  const resolvedCardRecord = scopedDismissal?.resolvedRecords
+    ? findAskQuestionResolvedRecord(scopedDismissal.resolvedRecords, event.sessionId, toolUseId, event.eventId)
+    : undefined;
+  const contextAnsweredText = (scopedDismissal?.resolvedRecords
+    ? resolvedCardRecord?.answer
+    : getPendingQuestionMapValue(scopedDismissal?.submittedAnswers, event.sessionId, toolUseId, event.eventId))?.trim() ?? '';
   const effectiveAnsweredText = answeredText?.trim() || submittedAnswer?.trim() || contextAnsweredText;
-  const cardDisposition = getPendingQuestionClosureDisposition(scopedDismissal?.closedQuestions, event.sessionId, toolUseId, event.eventId);
+  const cardDisposition = getPendingQuestionClosureDisposition(
+    scopedDismissal?.closedQuestions,
+    event.sessionId,
+    toolUseId,
+    event.eventId,
+    scopedDismissal?.resolvedRecords,
+  );
   const isInlineClosed = cardDisposition === 'answered' || cardDisposition === 'inline_dismissed';
   const isUnansweredDismissal = !effectiveAnsweredText && cardDisposition === 'inline_dismissed';
   const isInteractive = isPending && Boolean(onAskAnswer) && displayQuestions.length > 0
@@ -12852,7 +12881,7 @@ const AskQuestionTimelineCard = memo(function AskQuestionTimelineCard({
   function submitInlineAnswer() {
     if (!onAskAnswer || !isInteractive) return;
     const answer = buildAskQuestionAnswer(displayQuestions, selections, texts);
-    const result = forwardAskAnswer(onAskAnswer, toolUseId, answer, event.eventId);
+    const result = onAskAnswer(toolUseId, answer, event.eventId);
     if (result !== false) {
       setSubmittedState({ eventId: event.eventId, answer });
     }

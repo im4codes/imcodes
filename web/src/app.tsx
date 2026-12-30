@@ -385,9 +385,13 @@ import { AskQuestionDialog, resolveAskQuestionSource, type AskQuestionDeckItem, 
 import {
   AskQuestionDismissContext,
   buildAskQuestionDismissScope,
+  buildResolvedRecordsFromPersistedClosures,
   clearPersistedAskDismissals,
+  createAskQuestionDismissContextValue,
+  findAskQuestionResolvedRecord,
   getPendingQuestionClosureDisposition,
   getPendingQuestionEventHashKey,
+  getPendingQuestionIdentityKey,
   getPendingQuestionKey,
   hasPendingQuestionIdentity,
   hashAskQuestionEventIdSync,
@@ -395,15 +399,17 @@ import {
   isPendingQuestionInSet,
   loadPersistedAskDismissals,
   loadPersistedBlockingAskSuppressions,
+  parsePendingQuestionRecordKey,
   persistAskQuestionDismissal,
   persistBlockingAskSuppression,
   removePersistedAskDismissal,
   removePersistedBlockingAskSuppression,
   shouldDismissBlockingQuestionOnUserMessage,
   shouldDismissPendingQuestion,
+  upsertAskQuestionResolvedRecord,
   type AskQuestionDismissContextValue,
   type AskQuestionDisposition,
-  type ScopedAskQuestionDismissal,
+  type AskQuestionResolvedRecord,
 } from './ask-question-dismiss.js';
 import { AskAnswerTracker, type AskAnswerFailure } from './ask-answer-tracker.js';
 import { AskAnswerFailedDialog } from './components/AskAnswerFailedDialog.js';
@@ -8950,6 +8956,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const dismissedQuestionsRef = useRef(new Map<string, ReadonlyMap<string, AskQuestionDisposition>>());
   const submittedAnswersRef = useRef(new Map<string, ReadonlyMap<string, string>>());
   const authoritativeQuestionsRef = useRef(new Map<string, ReadonlySet<string>>());
+  const resolvedRecordsRef = useRef(new Map<string, ReadonlyMap<string, AskQuestionResolvedRecord>>());
   // Inferred blocking-only suppressions caused by plain unattributed user.message before idle.
   // Never blocks promoted (nonBlocking: true) prompts or explicit inline answerability.
   const blockingSuppressedQuestionsRef = useRef(new Map<string, Set<string>>());
@@ -8994,6 +9001,22 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (!scope) return undefined;
     return authoritativeQuestionsRef.current.get(scope);
   }, []);
+  const getResolvedRecordsForServer = useCallback((
+    serverId: string | null | undefined,
+    accountUserId?: string | null,
+  ): ReadonlyMap<string, AskQuestionResolvedRecord> | undefined => {
+    const scope = buildAskQuestionDismissScope(
+      accountUserId !== undefined ? accountUserId : activeAskAccountUserIdRef.current,
+      serverId,
+    );
+    if (!scope) return undefined;
+    let map = resolvedRecordsRef.current.get(scope);
+    if (!map) {
+      map = buildResolvedRecordsFromPersistedClosures(getDismissedQuestionsForServer(serverId, accountUserId) ?? new Map());
+      resolvedRecordsRef.current.set(scope, map);
+    }
+    return map;
+  }, [getDismissedQuestionsForServer]);
   const getBlockingSuppressedForServer = useCallback((
     serverId: string | null | undefined,
     accountUserId?: string | null,
@@ -9052,8 +9075,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   ): boolean => {
     const scope = buildAskQuestionDismissScope(activeAskAccountUserIdRef.current, serverId);
     if (!scope || !hasPendingQuestionIdentity(toolUseId, eventId)) return false;
+    const records = getResolvedRecordsForServer(serverId);
+    if (records?.size) {
+      const rec = findAskQuestionResolvedRecord(records, sessionName, toolUseId, eventId);
+      if (rec?.authoritative) return true;
+    }
     return isPendingQuestionInSet(authoritativeQuestionsRef.current.get(scope), sessionName, toolUseId, eventId);
-  }, []);
+  }, [getResolvedRecordsForServer]);
   const markAuthoritativeQuestion = useCallback((
     serverId: string | null | undefined,
     sessionName: string,
@@ -9069,16 +9097,33 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const scope = buildAskQuestionDismissScope(resolvedAccountUserId, serverId);
     if (!scope || (!cardKeyOverride && !hasPendingQuestionIdentity(toolUseId, eventId))) return;
     const cardKey = cardKeyOverride ?? getPendingQuestionKey(sessionName, toolUseId, eventId);
-    const existing = authoritativeQuestionsRef.current.get(scope);
-    if (existing?.has(cardKey)) return;
-    const next = new Set(existing);
-    next.add(cardKey);
-    while (next.size > 512) {
-      const oldest = next.values().next().value;
-      if (oldest === undefined) break;
-      next.delete(oldest);
+    const parsedOverride = cardKeyOverride ? parsePendingQuestionRecordKey(cardKeyOverride) : null;
+    const recordResult = upsertAskQuestionResolvedRecord(
+      resolvedRecordsRef.current.get(scope),
+      {
+        sessionName,
+        ...(toolUseId || parsedOverride?.toolUseId ? { toolUseId: toolUseId || parsedOverride?.toolUseId } : {}),
+        ...(eventId || parsedOverride?.eventId ? { eventId: eventId || parsedOverride?.eventId } : {}),
+        ...(parsedOverride?.questionEventIdHash ? { questionEventIdHash: parsedOverride.questionEventIdHash } : {}),
+        authoritative: true,
+      },
+    );
+    if (recordResult.changed) {
+      resolvedRecordsRef.current.set(scope, recordResult.map);
     }
-    authoritativeQuestionsRef.current.set(scope, next);
+    const existing = authoritativeQuestionsRef.current.get(scope);
+    if (!existing?.has(cardKey)) {
+      const next = new Set(existing);
+      next.add(cardKey);
+      while (next.size > 512) {
+        const oldest = next.values().next().value;
+        if (oldest === undefined) break;
+        next.delete(oldest);
+      }
+      authoritativeQuestionsRef.current.set(scope, next);
+    } else if (!recordResult.changed) {
+      return;
+    }
     if (deferRevUpdate) {
       queueMicrotask(() => setDismissedQuestionsRev((rev) => rev + 1));
     } else {
@@ -13440,10 +13485,24 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         || sessionsRef.current.some((s) => s.name === sessionName && s.incognito === true)
       ));
     const base = getDismissedQuestionsForServer(serverId, resolvedAccountUserId);
+    const baseRecords = getResolvedRecordsForServer(serverId, resolvedAccountUserId);
     let workingMap = base;
+    let workingRecords = baseRecords;
     let changed = false;
+    let recordsChanged = false;
     for (const key of keys) {
       if (!key) continue;
+      const parsedKey = parsePendingQuestionRecordKey(key);
+      if (parsedKey) {
+        const updatedRec = upsertAskQuestionResolvedRecord(workingRecords, {
+          ...parsedKey,
+          disposition,
+        });
+        if (updatedRec.changed) {
+          workingRecords = updatedRec.map;
+          recordsChanged = true;
+        }
+      }
       const previous = workingMap?.get(key);
       if (previous === disposition || previous === 'answered') continue;
       if (previous === 'inline_dismissed' && disposition === 'dismissed') continue;
@@ -13454,9 +13513,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
       changed = true;
     }
-    if (changed) {
-      if (scope && workingMap) {
+    if (changed || recordsChanged) {
+      if (scope && workingMap && changed) {
         dismissedQuestionsRef.current.set(scope, workingMap);
+      }
+      if (scope && workingRecords && recordsChanged) {
+        resolvedRecordsRef.current.set(scope, workingRecords);
       }
       if (deferRevUpdate) {
         queueMicrotask(() => setDismissedQuestionsRev((rev) => rev + 1));
@@ -13464,7 +13526,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         setDismissedQuestionsRev((rev) => rev + 1);
       }
     }
-    return { map: workingMap, changed };
+    return { map: workingMap, changed: changed || recordsChanged };
   });
 
   const recordSubmittedQuestionAnswer = useCallback((
@@ -13487,6 +13549,22 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       || (hasPendingQuestionIdentity(toolUseId, eventId) ? getPendingQuestionKey(sessionName, toolUseId, eventId) : '');
     if (!scope || !trimmed || !cardKey) return;
     let changed = false;
+    const parsedOverride = cardKeyOverride ? parsePendingQuestionRecordKey(cardKeyOverride) : null;
+    const updatedRec = upsertAskQuestionResolvedRecord(
+      resolvedRecordsRef.current.get(scope),
+      {
+        sessionName,
+        ...(toolUseId || parsedOverride?.toolUseId ? { toolUseId: toolUseId || parsedOverride?.toolUseId } : {}),
+        ...(eventId || parsedOverride?.eventId ? { eventId: eventId || parsedOverride?.eventId } : {}),
+        ...(parsedOverride?.questionEventIdHash ? { questionEventIdHash: parsedOverride.questionEventIdHash } : {}),
+        answer: trimmed,
+        ...(authoritative ? { authoritative: true } : {}),
+      },
+    );
+    if (updatedRec.changed) {
+      resolvedRecordsRef.current.set(scope, updatedRec.map);
+      changed = true;
+    }
     if (authoritative) {
       const authSet = authoritativeQuestionsRef.current.get(scope);
       if (!authSet?.has(cardKey)) {
@@ -13530,8 +13608,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const scope = buildAskQuestionDismissScope(activeAskAccountUserIdRef.current, serverId);
     if (!scope || !hasPendingQuestionIdentity(toolUseId, eventId)) return;
     const cardKey = getPendingQuestionKey(sessionName, toolUseId, eventId);
-    if (isPendingQuestionInSet(authoritativeQuestionsRef.current.get(scope), sessionName, toolUseId, eventId)) return;
+    const identityKey = getPendingQuestionIdentityKey(sessionName, toolUseId, eventId);
+    if (isQuestionAuthoritative(serverId, sessionName, toolUseId, eventId)) return;
     let changed = false;
+    const existingRecords = getResolvedRecordsForServer(serverId);
+    if (existingRecords?.has(identityKey)) {
+      const nextRecords = new Map(existingRecords);
+      nextRecords.delete(identityKey);
+      resolvedRecordsRef.current.set(scope, nextRecords);
+      changed = true;
+    }
     const dismissedMap = getDismissedQuestionsForServer(serverId);
     if (dismissedMap?.get(cardKey) === 'answered') {
       const nextDismissed = new Map(dismissedMap);
@@ -13653,13 +13739,28 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       recordQuestionClosures(sessionName, [key], disposition, deferRev).changed;
     if (hasPendingQuestionIdentity(toolUseId, eventId)) {
       const cardKey = getPendingQuestionKey(sessionName, toolUseId, eventId);
-      const newlyDismissed = rememberDismissal(cardKey);
+      const identityKey = getPendingQuestionIdentityKey(sessionName, toolUseId, eventId);
+      const keysToRecord = identityKey !== cardKey ? [identityKey, cardKey] : [cardKey];
+      const newlyDismissed = rememberDismissal(keysToRecord[0]!);
+      if (keysToRecord.length > 1) {
+        // Keep legacy map key populated only when it does not overwrite a distinct sibling event under the same toolUseId.
+        const existingLegacy = activeServerId ? getDismissedQuestionsForServer(activeServerId) : undefined;
+        if (!existingLegacy?.has(cardKey)) {
+          rememberDismissal(cardKey, true);
+        }
+      }
       historyPendingKeysRef.current.delete(cardKey);
       pendingQuestionAtMapRef.current.delete(cardKey);
       pendingQuestionEventTsMapRef.current.delete(cardKey);
       askQuestionMetaByKeyRef.current.delete(cardKey);
       setPendingQuestions((prev) => {
-        const next = prev.filter((p) => getPendingQuestionKey(p.sessionName, p.toolUseId, p.eventId) !== cardKey);
+        const next = prev.filter((p) => (
+          p.sessionName !== sessionName
+          || !matchesAskQuestionIdentity(
+            { toolUseId: p.toolUseId, eventId: p.eventId },
+            { toolUseId: trimmedToolUseId, eventId: trimmedEventId || undefined },
+          )
+        ));
         // The inline dock may be open without an entry in the dialog deck.
         return newlyDismissed || next.length !== prev.length ? next : prev;
       });
@@ -13822,6 +13923,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
 
     const cardKey = getPendingQuestionKey(resolvedSessionName, resolvedToolUseId, resolvedEventId || undefined);
+    const identityKey = getPendingQuestionIdentityKey(resolvedSessionName, resolvedToolUseId, resolvedEventId || undefined);
+    const targetScope = buildAskQuestionDismissScope(effectiveAccountUserId, resolvedServerId);
+    const legacyAlreadyHasTool = Boolean(targetScope && dismissedQuestionsRef.current.get(targetScope)?.has(cardKey));
 
     if (isCurrentTarget) {
       pendingNotificationClearsRef.current.delete(JSON.stringify([resolvedServerId, resolvedSessionName, cardKey]));
@@ -13873,7 +13977,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     } else {
       recordQuestionClosures(
         resolvedSessionName,
-        [cardKey],
+        identityKey !== cardKey && !legacyAlreadyHasTool ? [identityKey, cardKey] : [identityKey],
         closureDisposition,
         false,
         resolvedServerId,
@@ -14042,7 +14146,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (typeof q.toolUseId !== 'string') return;
     const eventId = typeof q.eventId === 'string' && q.eventId.trim().length > 0 ? q.eventId.trim() : undefined;
     const cardKey = getPendingQuestionKey(sessionName, q.toolUseId, eventId);
-    if (getPendingQuestionClosureDisposition(getDismissedQuestionsForServer(selectedServerIdRef.current), sessionName, q.toolUseId, eventId)) return;
+    if (getPendingQuestionClosureDisposition(
+      getDismissedQuestionsForServer(selectedServerIdRef.current),
+      sessionName,
+      q.toolUseId,
+      eventId,
+      getResolvedRecordsForServer(selectedServerIdRef.current),
+    )) return;
     if (isLiveSuppressedAskKey(selectedServerIdRef.current, sessionName, q.toolUseId, eventId)) return;
     if (isAskQuestionSessionVisible(sessionName, askQuestionUiStateRef.current)) return;
     setPendingQuestions((prev) => {
@@ -14965,74 +15075,55 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [selectedServerId, activeAskAccountUserId, dismissedQuestionsRev, getAuthoritativeQuestionsForServer],
   );
+  const resolvedRecords = useMemo(
+    () => getResolvedRecordsForServer(selectedServerId, activeAskAccountUserId),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [selectedServerId, activeAskAccountUserId, dismissedQuestionsRev, getResolvedRecordsForServer],
+  );
   const askQuestionDismissal = useMemo<AskQuestionDismissContextValue | null>(() => {
     if (!selectedServerId) return null;
-    const scopedCache = new Map<string, ScopedAskQuestionDismissal>();
-    const contextValue: AskQuestionDismissContextValue = {
-      serverId: selectedServerId,
+    return createAskQuestionDismissContextValue({
+      selectedServerId,
+      activeAskAccountUserId,
       closedQuestions,
       submittedAnswers,
       authoritativeQuestions,
-      dismiss: (sessionName: string, toolUseId: string, eventId: string) => {
-        if (selectedServerIdRef.current === selectedServerId) {
-          dismissPendingQuestionCard(sessionName, toolUseId, eventId);
-        }
+      resolvedRecords,
+      getSelectedServerId: () => selectedServerIdRef.current,
+      getActiveAccountUserId: () => activeAskAccountUserIdRef.current,
+      resolveFallbackAccountUserId: (sid) => (
+        ownedServerIdsRef.current.has(sid)
+          ? (authRef.current?.userId ?? null)
+          : (serversRef.current.find((srv) => srv.id === sid)?.accountUserId ?? authRef.current?.userId ?? null)
+      ),
+      isOwnedServer: (sid) => ownedServerIdsRef.current.has(sid),
+      getDismissedForServer: getDismissedQuestionsForServer,
+      getSubmittedForServer: getSubmittedAnswersForServer,
+      getAuthoritativeForServer: getAuthoritativeQuestionsForServer,
+      getResolvedRecordsForServer,
+      dismissActive: (sessionName, toolUseId, eventId) => dismissPendingQuestionCard(sessionName, toolUseId, eventId),
+      cancelActive: (sessionName, toolUseId, eventId, sid) => cancelPendingQuestion(sessionName, toolUseId, eventId, { guardServerId: sid }),
+      recordSecondaryClosure: (sid, acct, sessionName, toolUseId, eventId, disposition) => {
+        const identityKey = getPendingQuestionIdentityKey(sessionName, toolUseId, eventId || undefined);
+        const cardKey = getPendingQuestionKey(sessionName, toolUseId, eventId || undefined);
+        const targetScope = buildAskQuestionDismissScope(acct, sid);
+        const legacyAlreadyHasTool = Boolean(targetScope && dismissedQuestionsRef.current.get(targetScope)?.has(cardKey));
+        recordQuestionClosures(
+          sessionName,
+          identityKey !== cardKey && !legacyAlreadyHasTool ? [identityKey, cardKey] : [identityKey],
+          disposition,
+          false,
+          sid,
+          acct,
+        );
       },
-      dismissInline: (sessionName: string, toolUseId: string, eventId: string) => {
-        cancelPendingQuestion(sessionName, toolUseId, eventId, { guardServerId: selectedServerId });
+      sendSecondaryCancel: (sid, wsAccountUserId, sessionName, toolUseId, eventId) => {
+        getCurrentBoundWs(sid, { accountUserId: wsAccountUserId, isShare: false })?.sendAskCancel(sessionName, {
+          ...(toolUseId ? { toolUseId } : {}),
+          ...(eventId ? { eventId } : {}),
+        });
       },
-      resolveForServer: (targetServerId: string | undefined, accountUserId?: string | null) => {
-        const sid = typeof targetServerId === 'string' ? targetServerId.trim() : '';
-        if (!sid) return null;
-        const resolvedAccountUserId = (typeof accountUserId === 'string' && accountUserId.trim())
-          ? accountUserId.trim()
-          : (sid === selectedServerId
-              ? activeAskAccountUserId
-              : (ownedServerIdsRef.current.has(sid)
-                  ? (authRef.current?.userId ?? null)
-                  : (serversRef.current.find((srv) => srv.id === sid)?.accountUserId ?? authRef.current?.userId ?? null)));
-        if (sid === selectedServerId && (resolvedAccountUserId ?? null) === (activeAskAccountUserId ?? null)) {
-          return contextValue;
-        }
-        const cacheKey = `${resolvedAccountUserId ?? ''}\0${sid}`;
-        const cached = scopedCache.get(cacheKey);
-        if (cached) return cached;
-        const scoped: ScopedAskQuestionDismissal = {
-          serverId: sid,
-          closedQuestions: getDismissedQuestionsForServer(sid, resolvedAccountUserId),
-          submittedAnswers: getSubmittedAnswersForServer(sid, resolvedAccountUserId),
-          authoritativeQuestions: getAuthoritativeQuestionsForServer(sid, resolvedAccountUserId),
-          dismiss: (sessionName: string, toolUseId: string, eventId: string) => {
-            if (selectedServerIdRef.current === sid && (activeAskAccountUserIdRef.current ?? null) === (resolvedAccountUserId ?? null)) {
-              dismissPendingQuestionCard(sessionName, toolUseId, eventId);
-              return;
-            }
-            if (!hasPendingQuestionIdentity(toolUseId, eventId)) return;
-            const cardKey = getPendingQuestionKey(sessionName, toolUseId, eventId);
-            recordQuestionClosures(sessionName, [cardKey], 'dismissed', false, sid, resolvedAccountUserId);
-          },
-          dismissInline: (sessionName: string, toolUseId: string, eventId: string) => {
-            if (selectedServerIdRef.current === sid && (activeAskAccountUserIdRef.current ?? null) === (resolvedAccountUserId ?? null)) {
-              cancelPendingQuestion(sessionName, toolUseId, eventId, { guardServerId: sid });
-              return;
-            }
-            const trimmedToolUseId = toolUseId.trim();
-            const trimmedEventId = typeof eventId === 'string' ? eventId.trim() : '';
-            if (!hasPendingQuestionIdentity(trimmedToolUseId, trimmedEventId || undefined)) return;
-            const wsAccountUserId = ownedServerIdsRef.current.has(sid) ? null : resolvedAccountUserId;
-            getCurrentBoundWs(sid, { accountUserId: wsAccountUserId, isShare: false })?.sendAskCancel(sessionName, {
-              ...(trimmedToolUseId ? { toolUseId: trimmedToolUseId } : {}),
-              ...(trimmedEventId ? { eventId: trimmedEventId } : {}),
-            });
-            const cardKey = getPendingQuestionKey(sessionName, trimmedToolUseId, trimmedEventId || undefined);
-            recordQuestionClosures(sessionName, [cardKey], 'inline_dismissed', false, sid, resolvedAccountUserId);
-          },
-        };
-        scopedCache.set(cacheKey, scoped);
-        return scoped;
-      },
-    };
-    return contextValue;
+    });
   }, [
     selectedServerId,
     activeAskAccountUserId,
@@ -15040,9 +15131,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     closedQuestions,
     submittedAnswers,
     authoritativeQuestions,
+    resolvedRecords,
     getDismissedQuestionsForServer,
     getSubmittedAnswersForServer,
     getAuthoritativeQuestionsForServer,
+    getResolvedRecordsForServer,
     dismissPendingQuestionCard,
     cancelPendingQuestion,
     recordQuestionClosures,

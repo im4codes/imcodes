@@ -1,4 +1,9 @@
 import { createContext } from 'preact';
+import {
+  matchesAskQuestionIdentity,
+  parseAskQuestionResolutionTrackKey,
+  resolveAskQuestionResolutionTrackKey,
+} from '@shared/ask-answer.js';
 import { ASK_QUESTION_EVENT_ID_MAX_BYTES } from '@shared/push-notifications.js';
 import { sha256HexSync } from '@shared/sha256.js';
 import { ASK_QUESTION_WAIT_MS } from '@shared/ask-question-timing.js';
@@ -61,11 +66,23 @@ export function shouldDismissBlockingQuestionOnUserMessage(
 
 export type AskQuestionDisposition = 'dismissed' | 'inline_dismissed' | 'answered';
 
+export interface AskQuestionResolvedRecord {
+  sessionName: string;
+  toolUseId?: string;
+  eventId?: string;
+  questionEventIdHash?: string;
+  answer?: string;
+  disposition?: AskQuestionDisposition;
+  authoritative?: boolean;
+}
+
 export interface ScopedAskQuestionDismissal {
   serverId: string;
   closedQuestions: ReadonlyMap<string, AskQuestionDisposition> | undefined;
   submittedAnswers?: ReadonlyMap<string, string>;
   authoritativeQuestions?: ReadonlySet<string>;
+  /** Event-aware authoritative records keyed by `getPendingQuestionIdentityKey`. When present, takes precedence over legacy bare-`tool:` maps. */
+  resolvedRecords?: ReadonlyMap<string, AskQuestionResolvedRecord>;
   dismiss: (sessionName: string, toolUseId: string, eventId: string) => void;
   dismissInline?: (sessionName: string, toolUseId: string, eventId: string) => void;
 }
@@ -94,13 +111,50 @@ export function resolveAskQuestionDismissalForServer(
   return ctx.serverId === serverId ? ctx : null;
 }
 
-/** Canonical per-session composite identity key for pending AskUserQuestion cards. */
+/** Canonical per-session composite identity key for pending AskUserQuestion cards (legacy single-key format). */
 export function getPendingQuestionKey(sessionName: string, toolUseId: string, eventId?: string): string {
   const trimmedToolId = toolUseId.trim();
   if (trimmedToolId.length > 0) return `${sessionName}\0tool:${trimmedToolId}`;
   const trimmedEventId = typeof eventId === 'string' ? eventId.trim() : '';
   if (trimmedEventId.length > 0) return `${sessionName}\0event:${trimmedEventId}`;
   return `${sessionName}\0no-id`;
+}
+
+/** Event-distinguishing canonical key (`pair:` for dual-ID, `tool:` / `event:` / `eventHash:` for single-ID). */
+export function getPendingQuestionIdentityKey(
+  sessionName: string,
+  toolUseId: string,
+  eventId?: string,
+  questionEventIdHash?: string,
+): string {
+  const trackKey = resolveAskQuestionResolutionTrackKey(
+    { toolUseId, eventId, questionEventIdHash },
+    hashAskQuestionEventIdSync,
+  );
+  return trackKey ? `${sessionName}\0${trackKey}` : `${sessionName}\0no-id`;
+}
+
+/** Parse a stored key (either legacy `tool:` or canonical `pair:` / `event:` / `eventHash:`) into an identity record. */
+export function parsePendingQuestionRecordKey(rawKey: string): {
+  sessionName: string;
+  toolUseId?: string;
+  eventId?: string;
+  questionEventIdHash?: string;
+} | null {
+  const sep = rawKey.indexOf('\0');
+  if (sep <= 0) return null;
+  const sessionName = rawKey.slice(0, sep);
+  const trackPart = rawKey.slice(sep + 1);
+  if (trackPart === 'no-id') return null;
+  const normalizedTrack = trackPart.startsWith('tool:') ? trackPart.slice('tool:'.length) : trackPart;
+  const parsed = parseAskQuestionResolutionTrackKey(normalizedTrack);
+  if (!parsed.toolUseId && !parsed.eventId && !parsed.questionEventIdHash) return null;
+  return {
+    sessionName,
+    ...(parsed.toolUseId ? { toolUseId: parsed.toolUseId } : {}),
+    ...(parsed.eventId ? { eventId: parsed.eventId } : {}),
+    ...(parsed.questionEventIdHash ? { questionEventIdHash: parsed.questionEventIdHash } : {}),
+  };
 }
 
 /** Canonical per-session key for an oversized eventId-only question represented by `questionEventIdHash`. */
@@ -132,8 +186,11 @@ export function isOversizedAskQuestionEventId(rawEventId: string | undefined): b
 }
 
 /**
- * Look up a per-question map entry by direct cardKey, falling back to the
- * `eventHash:` key only for oversized eventId-only questions (no `toolUseId`, >512 UTF-8 bytes).
+ * Look up a per-question map entry strictly obeying event identity:
+ * 1. Exact canonical `pair:` / single-ID key (`getPendingQuestionIdentityKey`).
+ * 2. Exact `event:<eventId>` key when `eventId` is present (matches event-only snapshots on dual-ID cards).
+ * 3. `eventHash:<digest>` key when `eventId` exceeds 512 UTF-8 bytes (matches hash-only snapshots on dual-ID cards).
+ * 4. Legacy `tool:<toolUseId>` key (matches genuine tool-only receipts and legacy maps).
  */
 export function getPendingQuestionMapValue<T>(
   map: ReadonlyMap<string, T> | undefined,
@@ -142,30 +199,188 @@ export function getPendingQuestionMapValue<T>(
   eventId?: string,
 ): T | undefined {
   if (!map || map.size === 0) return undefined;
-  const direct = map.get(getPendingQuestionKey(sessionName, toolUseId, eventId));
-  if (direct !== undefined) return direct;
   const trimmedToolId = toolUseId.trim();
   const trimmedEventId = typeof eventId === 'string' ? eventId.trim() : '';
-  if (!trimmedToolId && trimmedEventId && isOversizedAskQuestionEventId(trimmedEventId)) {
-    return map.get(getPendingQuestionEventHashKey(sessionName, hashAskQuestionEventIdSync(trimmedEventId)));
+  const isOversized = Boolean(trimmedEventId && isOversizedAskQuestionEventId(trimmedEventId));
+  const eventHash = isOversized ? hashAskQuestionEventIdSync(trimmedEventId) : undefined;
+
+  const exactKey = getPendingQuestionIdentityKey(sessionName, trimmedToolId, trimmedEventId || undefined, eventHash);
+  const exact = map.get(exactKey);
+  if (exact !== undefined) return exact;
+
+  if (trimmedEventId) {
+    const byEvent = map.get(`${sessionName}\0event:${trimmedEventId}`);
+    if (byEvent !== undefined) return byEvent;
+    if (eventHash) {
+      const byHash = map.get(getPendingQuestionEventHashKey(sessionName, eventHash));
+      if (byHash !== undefined) return byHash;
+    }
+  }
+  if (trimmedToolId) {
+    const byLegacyTool = map.get(`${sessionName}\0tool:${trimmedToolId}`);
+    if (byLegacyTool !== undefined) return byLegacyTool;
+    const byBareTool = map.get(`${sessionName}\0${trimmedToolId}`);
+    if (byBareTool !== undefined) return byBareTool;
   }
   return undefined;
 }
 
 /**
- * Look up a question's closure disposition by direct cardKey, falling back to the
- * `eventHash:` key only for oversized eventId-only questions (no `toolUseId`, >512 UTF-8 bytes).
+ * Look up the matching event-aware `AskQuestionResolvedRecord` in `records`,
+ * enforcing `matchesAskQuestionIdentity` (dual-ID exact match wins; single-ID
+ * aliases never cross-contaminate distinct events sharing a `toolUseId`).
+ */
+export function findAskQuestionResolvedRecord(
+  records: ReadonlyMap<string, AskQuestionResolvedRecord> | undefined,
+  sessionName: string,
+  toolUseId: string,
+  eventId?: string,
+): AskQuestionResolvedRecord | undefined {
+  if (!records || records.size === 0) return undefined;
+  const trimmedToolId = toolUseId.trim();
+  const trimmedEventId = typeof eventId === 'string' ? eventId.trim() : '';
+  const isOversized = Boolean(trimmedEventId && isOversizedAskQuestionEventId(trimmedEventId));
+  const eventHash = isOversized ? hashAskQuestionEventIdSync(trimmedEventId) : undefined;
+  const candidate = {
+    toolUseId: trimmedToolId,
+    eventId: trimmedEventId,
+    ...(eventHash ? { questionEventIdHash: eventHash } : {}),
+  };
+
+  // O(1) exact canonical key hit.
+  const exactKey = getPendingQuestionIdentityKey(sessionName, trimmedToolId, trimmedEventId || undefined, eventHash);
+  const exact = records.get(exactKey);
+  if (exact && matchesAskQuestionIdentity(candidate, exact)) {
+    return exact;
+  }
+
+  // O(1) event-only / hash-only / legacy tool-only hits.
+  if (trimmedEventId) {
+    const byEvent = records.get(`${sessionName}\0event:${trimmedEventId}`);
+    if (byEvent && matchesAskQuestionIdentity(candidate, byEvent)) return byEvent;
+    if (eventHash) {
+      const byHash = records.get(getPendingQuestionEventHashKey(sessionName, eventHash));
+      if (byHash && matchesAskQuestionIdentity(candidate, byHash)) return byHash;
+    }
+  }
+  if (trimmedToolId) {
+    const byToolOnly = records.get(`${sessionName}\0${trimmedToolId}`);
+    if (byToolOnly && matchesAskQuestionIdentity(candidate, byToolOnly)) return byToolOnly;
+  }
+
+  // Fallback scan strictly only for event-only / hash-only lookups against a dual-ID record.
+  if (!trimmedToolId && (trimmedEventId || eventHash)) {
+    const prefix = `${sessionName}\0`;
+    let uniqueMatch: AskQuestionResolvedRecord | undefined;
+    for (const [key, rec] of records.entries()) {
+      if (!key.startsWith(prefix)) continue;
+      if (!matchesAskQuestionIdentity(candidate, rec)) continue;
+      if (uniqueMatch) return undefined;
+      uniqueMatch = rec;
+    }
+    return uniqueMatch;
+  }
+  return undefined;
+}
+
+/** Merge/upgrade a resolution record under its canonical event-aware key without clobbering sibling events. */
+export function upsertAskQuestionResolvedRecord(
+  records: ReadonlyMap<string, AskQuestionResolvedRecord> | undefined,
+  patch: {
+    sessionName: string;
+    toolUseId?: string;
+    eventId?: string;
+    questionEventIdHash?: string;
+    answer?: string;
+    disposition?: AskQuestionDisposition;
+    authoritative?: boolean;
+  },
+  maxEntries: number = MAX_PERSISTED_ASK_DISMISSALS,
+): { map: Map<string, AskQuestionResolvedRecord>; key: string; changed: boolean } {
+  const sessionName = patch.sessionName.trim();
+  const toolUseId = patch.toolUseId?.trim() || undefined;
+  const eventId = patch.eventId?.trim() || undefined;
+  const questionEventIdHash = patch.questionEventIdHash?.trim()
+    || (eventId && isOversizedAskQuestionEventId(eventId) ? hashAskQuestionEventIdSync(eventId) : undefined);
+  const key = getPendingQuestionIdentityKey(sessionName, toolUseId ?? '', eventId, questionEventIdHash);
+  const next = new Map(records);
+  const existing = next.get(key);
+  const prevDisp = existing?.disposition;
+  const incomingDisp = patch.disposition;
+  const nextDisp: AskQuestionDisposition | undefined = !incomingDisp
+    ? prevDisp
+    : (prevDisp === 'answered' || incomingDisp === 'answered'
+        ? 'answered'
+        : (prevDisp === 'inline_dismissed' || incomingDisp === 'inline_dismissed'
+            ? 'inline_dismissed'
+            : 'dismissed'));
+  const incomingAnswer = typeof patch.answer === 'string' && patch.answer.trim().length > 0
+    ? patch.answer.trim()
+    : undefined;
+  const nextAnswer = incomingAnswer ?? existing?.answer;
+  const nextAuth = Boolean(existing?.authoritative || patch.authoritative);
+  const nextRecord: AskQuestionResolvedRecord = {
+    sessionName,
+    ...(toolUseId ?? existing?.toolUseId ? { toolUseId: toolUseId ?? existing?.toolUseId } : {}),
+    ...(eventId ?? existing?.eventId ? { eventId: eventId ?? existing?.eventId } : {}),
+    ...(questionEventIdHash ?? existing?.questionEventIdHash ? { questionEventIdHash: questionEventIdHash ?? existing?.questionEventIdHash } : {}),
+    ...(nextAnswer !== undefined ? { answer: nextAnswer } : {}),
+    ...(nextDisp !== undefined ? { disposition: nextDisp } : {}),
+    ...(nextAuth ? { authoritative: true } : {}),
+  };
+  const changed = !existing
+    || existing.disposition !== nextRecord.disposition
+    || existing.answer !== nextRecord.answer
+    || existing.authoritative !== nextRecord.authoritative
+    || existing.toolUseId !== nextRecord.toolUseId
+    || existing.eventId !== nextRecord.eventId
+    || existing.questionEventIdHash !== nextRecord.questionEventIdHash;
+  if (!changed) return { map: next, key, changed: false };
+  next.delete(key);
+  next.set(key, nextRecord);
+  while (next.size > maxEntries) {
+    const oldest = next.keys().next().value;
+    if (oldest === undefined) break;
+    next.delete(oldest);
+  }
+  return { map: next, key, changed: true };
+}
+
+/** Hydrate event-aware `AskQuestionResolvedRecord` entries from persisted `localStorage` closures. */
+export function buildResolvedRecordsFromPersistedClosures(
+  closures: ReadonlyMap<string, AskQuestionDisposition>,
+): Map<string, AskQuestionResolvedRecord> {
+  const out = new Map<string, AskQuestionResolvedRecord>();
+  for (const [rawKey, disposition] of closures.entries()) {
+    const parsed = parsePendingQuestionRecordKey(rawKey);
+    if (!parsed) continue;
+    const { key, map } = upsertAskQuestionResolvedRecord(out, {
+      ...parsed,
+      disposition,
+    });
+    out.set(key, map.get(key)!);
+  }
+  return out;
+}
+
+/**
+ * Look up a question's closure disposition, preferring event-aware `resolvedRecords`
+ * when provided so same-`toolUseId` different-`eventId` questions never collide.
  */
 export function getPendingQuestionClosureDisposition(
   closedQuestions: ReadonlyMap<string, AskQuestionDisposition> | undefined,
   sessionName: string,
   toolUseId: string,
   eventId?: string,
+  resolvedRecords?: ReadonlyMap<string, AskQuestionResolvedRecord>,
 ): AskQuestionDisposition | undefined {
+  if (resolvedRecords) {
+    return findAskQuestionResolvedRecord(resolvedRecords, sessionName, toolUseId, eventId)?.disposition;
+  }
   return getPendingQuestionMapValue(closedQuestions, sessionName, toolUseId, eventId);
 }
 
-/** True when `set` contains the question's direct cardKey or its oversized eventId-only `eventHash:` key. */
+/** True when `set` contains the question's direct cardKey, event key, or oversized eventId `eventHash:` key. */
 export function isPendingQuestionInSet(
   set: ReadonlySet<string> | undefined,
   sessionName: string,
@@ -173,13 +388,114 @@ export function isPendingQuestionInSet(
   eventId?: string,
 ): boolean {
   if (!set || set.size === 0) return false;
-  if (set.has(getPendingQuestionKey(sessionName, toolUseId, eventId))) return true;
   const trimmedToolId = toolUseId.trim();
   const trimmedEventId = typeof eventId === 'string' ? eventId.trim() : '';
-  if (!trimmedToolId && trimmedEventId && isOversizedAskQuestionEventId(trimmedEventId)) {
-    return set.has(getPendingQuestionEventHashKey(sessionName, hashAskQuestionEventIdSync(trimmedEventId)));
+  const isOversized = Boolean(trimmedEventId && isOversizedAskQuestionEventId(trimmedEventId));
+  const eventHash = isOversized ? hashAskQuestionEventIdSync(trimmedEventId) : undefined;
+  if (set.has(getPendingQuestionIdentityKey(sessionName, trimmedToolId, trimmedEventId || undefined, eventHash))) return true;
+  if (set.has(getPendingQuestionKey(sessionName, trimmedToolId, trimmedEventId || undefined))) return true;
+  if (trimmedEventId) {
+    if (set.has(`${sessionName}\0event:${trimmedEventId}`)) return true;
+    if (eventHash && set.has(getPendingQuestionEventHashKey(sessionName, eventHash))) return true;
   }
   return false;
+}
+
+/** Build the memoized `AskQuestionDismissContextValue` with per-server caching & secondary-pane cancel routing. */
+export function createAskQuestionDismissContextValue(params: {
+  selectedServerId: string;
+  activeAskAccountUserId: string | null;
+  closedQuestions: ReadonlyMap<string, AskQuestionDisposition> | undefined;
+  submittedAnswers: ReadonlyMap<string, string> | undefined;
+  authoritativeQuestions: ReadonlySet<string> | undefined;
+  resolvedRecords: ReadonlyMap<string, AskQuestionResolvedRecord> | undefined;
+  getSelectedServerId: () => string | null;
+  getActiveAccountUserId: () => string | null;
+  resolveFallbackAccountUserId: (serverId: string) => string | null;
+  isOwnedServer: (serverId: string) => boolean;
+  getDismissedForServer: (serverId: string, accountUserId: string | null) => ReadonlyMap<string, AskQuestionDisposition> | undefined;
+  getSubmittedForServer: (serverId: string, accountUserId: string | null) => ReadonlyMap<string, string> | undefined;
+  getAuthoritativeForServer: (serverId: string, accountUserId: string | null) => ReadonlySet<string> | undefined;
+  getResolvedRecordsForServer: (serverId: string, accountUserId: string | null) => ReadonlyMap<string, AskQuestionResolvedRecord> | undefined;
+  dismissActive: (sessionName: string, toolUseId: string, eventId: string) => void;
+  cancelActive: (sessionName: string, toolUseId: string, eventId: string, serverId: string) => void;
+  recordSecondaryClosure: (
+    serverId: string,
+    accountUserId: string | null,
+    sessionName: string,
+    toolUseId: string,
+    eventId: string,
+    disposition: AskQuestionDisposition,
+  ) => void;
+  sendSecondaryCancel: (
+    serverId: string,
+    accountUserId: string | null,
+    sessionName: string,
+    toolUseId: string,
+    eventId: string,
+  ) => void;
+}): AskQuestionDismissContextValue {
+  const scopedCache = new Map<string, ScopedAskQuestionDismissal>();
+  const contextValue: AskQuestionDismissContextValue = {
+    serverId: params.selectedServerId,
+    closedQuestions: params.closedQuestions,
+    submittedAnswers: params.submittedAnswers,
+    authoritativeQuestions: params.authoritativeQuestions,
+    resolvedRecords: params.resolvedRecords,
+    dismiss: (sessionName, toolUseId, eventId) => {
+      if (params.getSelectedServerId() === params.selectedServerId) {
+        params.dismissActive(sessionName, toolUseId, eventId);
+      }
+    },
+    dismissInline: (sessionName, toolUseId, eventId) => {
+      params.cancelActive(sessionName, toolUseId, eventId, params.selectedServerId);
+    },
+    resolveForServer: (targetServerId, accountUserId) => {
+      const sid = typeof targetServerId === 'string' ? targetServerId.trim() : '';
+      if (!sid) return null;
+      const resolvedAccountUserId = (typeof accountUserId === 'string' && accountUserId.trim())
+        ? accountUserId.trim()
+        : (sid === params.selectedServerId
+            ? params.activeAskAccountUserId
+            : params.resolveFallbackAccountUserId(sid));
+      if (sid === params.selectedServerId && (resolvedAccountUserId ?? null) === (params.activeAskAccountUserId ?? null)) {
+        return contextValue;
+      }
+      const cacheKey = `${resolvedAccountUserId ?? ''}\0${sid}`;
+      const cached = scopedCache.get(cacheKey);
+      if (cached) return cached;
+      const scoped: ScopedAskQuestionDismissal = {
+        serverId: sid,
+        closedQuestions: params.getDismissedForServer(sid, resolvedAccountUserId),
+        submittedAnswers: params.getSubmittedForServer(sid, resolvedAccountUserId),
+        authoritativeQuestions: params.getAuthoritativeForServer(sid, resolvedAccountUserId),
+        resolvedRecords: params.getResolvedRecordsForServer(sid, resolvedAccountUserId),
+        dismiss: (sessionName, toolUseId, eventId) => {
+          if (params.getSelectedServerId() === sid && (params.getActiveAccountUserId() ?? null) === (resolvedAccountUserId ?? null)) {
+            params.dismissActive(sessionName, toolUseId, eventId);
+            return;
+          }
+          if (!hasPendingQuestionIdentity(toolUseId, eventId)) return;
+          params.recordSecondaryClosure(sid, resolvedAccountUserId, sessionName, toolUseId, eventId, 'dismissed');
+        },
+        dismissInline: (sessionName, toolUseId, eventId) => {
+          if (params.getSelectedServerId() === sid && (params.getActiveAccountUserId() ?? null) === (resolvedAccountUserId ?? null)) {
+            params.cancelActive(sessionName, toolUseId, eventId, sid);
+            return;
+          }
+          const trimmedToolUseId = toolUseId.trim();
+          const trimmedEventId = typeof eventId === 'string' ? eventId.trim() : '';
+          if (!hasPendingQuestionIdentity(trimmedToolUseId, trimmedEventId || undefined)) return;
+          const wsAccountUserId = params.isOwnedServer(sid) ? null : resolvedAccountUserId;
+          params.sendSecondaryCancel(sid, wsAccountUserId, sessionName, trimmedToolUseId, trimmedEventId);
+          params.recordSecondaryClosure(sid, resolvedAccountUserId, sessionName, trimmedToolUseId, trimmedEventId, 'inline_dismissed');
+        },
+      };
+      scopedCache.set(cacheKey, scoped);
+      return scoped;
+    },
+  };
+  return contextValue;
 }
 
 /** True when a pending question carries a specific toolUseId or eventId suitable for dismiss tracking. */

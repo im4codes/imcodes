@@ -50,6 +50,7 @@ import {
   hashAskQuestionEventIdSync,
   loadPersistedAskDismissals,
   persistAskQuestionDismissal,
+  upsertAskQuestionResolvedRecord,
   type AskQuestionDisposition,
 } from '../src/ask-question-dismiss.js';
 
@@ -3290,5 +3291,70 @@ describe('ask.question timeline card option clickability & indicators', () => {
     );
 
     expect(container.querySelector('[data-testid="chat-pending-ask-dock"]')).toBeNull();
+  });
+
+  it('closes dual-ID cards on event-only/hash-only snapshots with zero reply events while keeping same-toolUseId sibling interactive', () => {
+    const q1 = makeAskEvent('evt-dual-1', [{ question: 'First?', options: [{ label: 'One' }] }], 'tu-shared', 1_700_000_000_000);
+    q1.payload = { ...q1.payload, nonBlocking: true };
+    const q2 = makeAskEvent('evt-dual-2', [{ question: 'Second?', options: [{ label: 'Two' }] }], 'tu-shared', 1_700_000_001_000);
+    q2.payload = { ...q2.payload, nonBlocking: true };
+    const q3 = makeAskEvent('evt-only-match', [{ question: 'Third?', options: [{ label: 'Three' }] }], 'tu-other-3', 1_700_000_002_000);
+    q3.payload = { ...q3.payload, nonBlocking: true };
+    const hugeEventId = `evt_${'q'.repeat(600)}`;
+    const q4 = makeAskEvent(hugeEventId, [{ question: 'Fourth?', options: [{ label: 'Four' }] }], 'tu-other-4', 1_700_000_003_000);
+    q4.payload = { ...q4.payload, nonBlocking: true };
+
+    const events = markTimelineHistoryReset([q1, q2, q3, q4]);
+    let resolvedRecords = upsertAskQuestionResolvedRecord(undefined, {
+      sessionName: 'deck_proj_brain',
+      toolUseId: 'tu-shared',
+      eventId: 'evt-dual-1',
+      answer: 'One',
+      disposition: 'answered',
+      authoritative: true,
+    }).map;
+    resolvedRecords = upsertAskQuestionResolvedRecord(resolvedRecords, {
+      sessionName: 'deck_proj_brain',
+      eventId: 'evt-only-match',
+      answer: 'Three',
+      disposition: 'answered',
+      authoritative: true,
+    }).map;
+    resolvedRecords = upsertAskQuestionResolvedRecord(resolvedRecords, {
+      sessionName: 'deck_proj_brain',
+      questionEventIdHash: hashAskQuestionEventIdSync(hugeEventId),
+      disposition: 'inline_dismissed',
+      authoritative: true,
+    }).map;
+
+    // Even with a legacy bare tool:tu-shared key present, resolvedRecords MUST keep evt-dual-2 interactive.
+    const legacyToolKey = getPendingQuestionKey('deck_proj_brain', 'tu-shared', 'evt-dual-1');
+    const { container } = render(
+      <AskQuestionDismissContext.Provider
+        value={{
+          serverId: 'srv-a',
+          closedQuestions: new Map([[legacyToolKey, 'answered' as AskQuestionDisposition]]),
+          submittedAnswers: new Map([[legacyToolKey, 'One']]),
+          authoritativeQuestions: new Set([legacyToolKey]),
+          resolvedRecords,
+          dismiss: () => {},
+        }}
+      >
+        <ChatView
+          events={events}
+          loading={false}
+          sessionState="idle"
+          sessionId="deck_proj_brain"
+          serverId="srv-a"
+          sessions={[]}
+          ws={null}
+          onAskAnswer={() => true}
+        />
+      </AskQuestionDismissContext.Provider>,
+    );
+
+    const docked = Array.from(container.querySelectorAll('[data-testid="chat-pending-ask-dock"] [data-event-id]'));
+    expect(docked.map((el) => el.getAttribute('data-event-id'))).toEqual(['evt-dual-2']);
+    expect(docked[0]!.getAttribute('data-ask-state')).toBe('pending');
   });
 });

@@ -1,13 +1,15 @@
 /**
  * Pure helpers for resolving historical `ask.question` answers and cross-device
  * submitted/authoritative state in ChatView without scanning full event arrays
- * on every streaming chunk.
+ * or allocating unstable maps on every streaming chunk.
  */
 import { resolveAskQuestionEventToolUseId } from '@shared/ask-question-normalize.js';
 import {
-  getPendingQuestionKey,
+  findAskQuestionResolvedRecord,
+  getPendingQuestionIdentityKey,
   getPendingQuestionMapValue,
   isPendingQuestionInSet,
+  type AskQuestionResolvedRecord,
 } from '../ask-question-dismiss.js';
 import {
   isHumanUserMessage,
@@ -43,10 +45,29 @@ function forEachCandidateAskEvent(
   visitUnique(historySignals.trailingAskEvent);
 }
 
+function areSubmittedAnswerRecordsEqual(
+  a: Readonly<Record<string, string>>,
+  b: Readonly<Record<string, string>>,
+): boolean {
+  if (a === b) return true;
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (a[key] !== b[key]) return false;
+  }
+  return true;
+}
+
 /**
  * Merge local optimistic `submittedAskAnswers` with cross-device
- * `contextSubmittedAnswers` across both `windowEvents` and historical docked
- * ask entries (including `eventHash:` keys for oversized eventId-only cards).
+ * `contextSubmittedAnswers` / event-aware `resolvedRecords` across both
+ * `windowEvents` and historical docked ask entries.
+ *
+ * - Strictly writes by `ev.eventId` when present (NEVER aliases to bare `tid`,
+ *   preventing same-`toolUseId` different-`eventId` cross-contamination).
+ * - Returns `prevMerged` (or `submittedAskAnswers`) verbatim when all entries
+ *   match so downstream historical memoization performs 0 work on streaming chunks.
  */
 export function mergeSubmittedAskAnswersAcrossHistory(
   windowEvents: readonly TimelineEvent[],
@@ -55,48 +76,66 @@ export function mergeSubmittedAskAnswersAcrossHistory(
   contextSubmittedAnswers: ReadonlyMap<string, string> | undefined,
   authoritativeQuestions: ReadonlySet<string> | undefined,
   sessionId: string | null | undefined,
+  resolvedRecords?: ReadonlyMap<string, AskQuestionResolvedRecord>,
+  prevMerged?: Readonly<Record<string, string>> | null,
 ): Readonly<Record<string, string>> {
-  if (!contextSubmittedAnswers || contextSubmittedAnswers.size === 0) {
+  const hasContext = Boolean(resolvedRecords?.size || contextSubmittedAnswers?.size);
+  if (!hasContext) {
     return submittedAskAnswers;
   }
   let next: Record<string, string> | null = null;
   forEachCandidateAskEvent(windowEvents, historySignals, (ev) => {
     const tid = resolveAskQuestionEventToolUseId(ev);
     const ownerSession = ev.sessionId || sessionId || '';
-    const contextAnswer = getPendingQuestionMapValue(contextSubmittedAnswers, ownerSession, tid, ev.eventId);
+    let contextAnswer: string | undefined;
+    let isAuthoritative = false;
+    if (resolvedRecords) {
+      const rec = findAskQuestionResolvedRecord(resolvedRecords, ownerSession, tid, ev.eventId);
+      contextAnswer = rec?.answer?.trim() || undefined;
+      isAuthoritative = Boolean(rec?.authoritative);
+    } else {
+      contextAnswer = getPendingQuestionMapValue(contextSubmittedAnswers, ownerSession, tid, ev.eventId)?.trim() || undefined;
+      isAuthoritative = isPendingQuestionInSet(authoritativeQuestions, ownerSession, tid, ev.eventId);
+    }
     if (!contextAnswer) return;
-    const isAuthoritative = isPendingQuestionInSet(authoritativeQuestions, ownerSession, tid, ev.eventId);
+    const targetKey = ev.eventId || tid;
+    if (!targetKey) return;
+    const currentVal = (next ?? submittedAskAnswers)[targetKey];
+    if (currentVal && (!isAuthoritative || currentVal === contextAnswer)) return;
     if (!next) next = { ...submittedAskAnswers };
-    if (ev.eventId && (!next[ev.eventId] || (isAuthoritative && next[ev.eventId] !== contextAnswer))) {
-      next[ev.eventId] = contextAnswer;
-    }
-    if (tid && (!next[tid] || (isAuthoritative && next[tid] !== contextAnswer))) {
-      next[tid] = contextAnswer;
-    }
+    next[targetKey] = contextAnswer;
   });
-  return next ?? submittedAskAnswers;
+  const candidate = next ?? submittedAskAnswers;
+  if (prevMerged && areSubmittedAnswerRecordsEqual(prevMerged, candidate)) {
+    return prevMerged;
+  }
+  return candidate;
 }
 
 /**
  * Track which ask card keys seen across both `windowEvents` and historical
- * docked ask entries are currently backed by `contextSubmittedAnswers`.
+ * docked ask entries are currently backed by cross-device answer state.
  */
 export function collectSeenContextSubmittedAskIds(
   windowEvents: readonly TimelineEvent[],
   historySignals: Pick<TimelineHistorySignals, 'pendingAsyncAskEntries' | 'trailingAskEvent'>,
   contextSubmittedAnswers: ReadonlyMap<string, string> | undefined,
   sessionId: string | null | undefined,
-): Array<{ cardKey: string; eventId?: string; toolUseId?: string }> {
-  if (!contextSubmittedAnswers || contextSubmittedAnswers.size === 0) return [];
-  const matches: Array<{ cardKey: string; eventId?: string; toolUseId?: string }> = [];
+  resolvedRecords?: ReadonlyMap<string, AskQuestionResolvedRecord>,
+): Array<{ cardKey: string; sessionName: string; eventId?: string; toolUseId?: string }> {
+  const hasContext = Boolean(resolvedRecords?.size || contextSubmittedAnswers?.size);
+  if (!hasContext) return [];
+  const matches: Array<{ cardKey: string; sessionName: string; eventId?: string; toolUseId?: string }> = [];
   forEachCandidateAskEvent(windowEvents, historySignals, (ev) => {
     const tid = resolveAskQuestionEventToolUseId(ev);
     const ownerSession = ev.sessionId || sessionId || '';
-    if (getPendingQuestionMapValue(contextSubmittedAnswers, ownerSession, tid, ev.eventId) === undefined) {
-      return;
-    }
+    const hasAnswer = resolvedRecords
+      ? Boolean(findAskQuestionResolvedRecord(resolvedRecords, ownerSession, tid, ev.eventId)?.answer)
+      : getPendingQuestionMapValue(contextSubmittedAnswers, ownerSession, tid, ev.eventId) !== undefined;
+    if (!hasAnswer) return;
     matches.push({
-      cardKey: getPendingQuestionKey(ownerSession, tid, ev.eventId),
+      cardKey: getPendingQuestionIdentityKey(ownerSession, tid, ev.eventId),
+      sessionName: ownerSession,
       ...(ev.eventId ? { eventId: ev.eventId } : {}),
       ...(tid ? { toolUseId: tid } : {}),
     });
@@ -106,10 +145,10 @@ export function collectSeenContextSubmittedAskIds(
 
 /**
  * Resolve answer text for ask events outside `windowEvents` using only
- * `historySignals.askLifecycleEntries` (O(askEvents + userMessages), stable across
- * streaming assistant chunks). Blocking asks outside the render window only accept
- * explicit/submitted matches to avoid stealing unrelated later replies when
- * `assistant.text` boundaries are absent from `askLifecycleEntries`.
+ * `historySignals.askLifecycleEntries` + `toolBoundaries` (O(askEvents + userMessages),
+ * referentially stable across streaming assistant chunks). Blocking asks outside
+ * the render window only accept explicit/submitted matches to avoid stealing
+ * unrelated later replies when `assistant.text` boundaries are absent.
  */
 export function resolveHistoricalAskAnswerMap(
   askLifecycleEntries: TimelineHistorySignals['askLifecycleEntries'],
@@ -159,7 +198,7 @@ export function resolveHistoricalAskAnswerMap(
       const tid = resolveAskQuestionEventToolUseId(ev);
       if (
         mergedSubmittedAskAnswers[ev.eventId]
-        || (tid && mergedSubmittedAskAnswers[tid])
+        || (!ev.eventId && tid && mergedSubmittedAskAnswers[tid])
         || explicitEventIds.has(ev.eventId)
         || (tid && explicitToolIds.has(tid))
       ) {

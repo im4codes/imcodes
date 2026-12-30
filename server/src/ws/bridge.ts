@@ -636,9 +636,12 @@ import { isKnownTestSessionLike } from '../../../shared/test-session-guard.js';
 import { encodeAskQuestionEventIdFields } from '../util/ask-question-event-id.js';
 import {
   ASK_QUESTION_RESOLUTION_MAX_ROWS_PER_SERVER,
+  findMatchingAskResolutionEntry,
   loadAskQuestionResolutionsForServer,
   mergeAskQuestionResolutionEntry,
   mergeHydratedAskQuestionResolutions,
+  replaceAskQuestionResolutionKey,
+  toBoundedAskResolutionTrackKey,
   upsertAskQuestionResolution,
 } from './ask-question-resolution-store.js';
 import {
@@ -13332,9 +13335,13 @@ export class WsBridge {
   }
 
   private askQuestionTrackingKey(toolUseId?: string, eventId?: string): string | null {
-    if (toolUseId) return toolUseId;
-    if (eventId) return `event:${eventId}`;
-    return null;
+    const encoded = encodeAskQuestionEventIdFields(eventId);
+    const key = toBoundedAskResolutionTrackKey('', {
+      ...(toolUseId ? { toolUseId } : {}),
+      ...(eventId ? { eventId } : {}),
+      ...(encoded.questionEventIdHash ? { questionEventIdHash: encoded.questionEventIdHash } : {}),
+    });
+    return key || null;
   }
 
   private markKnownAskQuestionsPostAskIdle(sessionName: string, idleTs?: number): void {
@@ -13404,22 +13411,7 @@ export class WsBridge {
     sessionName: string,
     candidate: AskQuestionIdentityLike,
   ): { cacheKey: string; entry: { item: AskAnswerResolvedItem; incognito: boolean } } | undefined {
-    const directKey = this.askQuestionTrackingKey(candidate.toolUseId ?? undefined, candidate.eventId ?? undefined);
-    if (directKey) {
-      const directCacheKey = `${sessionName}\0${directKey}`;
-      const directEntry = this.resolvedAskQuestions.get(directCacheKey);
-      if (directEntry && matchesAskQuestionIdentity(candidate, directEntry.item)) {
-        return { cacheKey: directCacheKey, entry: directEntry };
-      }
-    }
-    const prefix = `${sessionName}\0`;
-    for (const [cacheKey, entry] of this.resolvedAskQuestions.entries()) {
-      if (!cacheKey.startsWith(prefix)) continue;
-      if (matchesAskQuestionIdentity(candidate, entry.item)) {
-        return { cacheKey, entry };
-      }
-    }
-    return undefined;
+    return findMatchingAskResolutionEntry(this.resolvedAskQuestions, sessionName, candidate);
   }
 
   private isAskQuestionAlreadyResolved(
@@ -13562,20 +13554,35 @@ export class WsBridge {
       const mergedEventId = eventId ?? resolvedMatch.entry.item.eventId;
       const mergedEncoded = encodeAskQuestionEventIdFields(mergedEventId);
       const mergedHash = resolvedMatch.entry.item.questionEventIdHash ?? mergedEncoded.questionEventIdHash;
-      const canonicalCacheKey = `${sessionName}\0${trackKey}`;
+      const upgradedItem: AskAnswerResolvedItem = {
+        ...resolvedMatch.entry.item,
+        ...(mergedToolUseId ? { toolUseId: mergedToolUseId } : {}),
+        ...(mergedEventId ? { eventId: mergedEventId } : {}),
+        ...(mergedHash ? { questionEventIdHash: mergedHash } : {}),
+      };
+      const canonicalTrackKey = this.askQuestionTrackingKey(mergedToolUseId, mergedEventId) ?? trackKey;
+      const canonicalCacheKey = `${sessionName}\0${canonicalTrackKey}`;
+      const oldTrackKey = resolvedMatch.cacheKey.slice(resolvedMatch.cacheKey.indexOf('\0') + 1);
       if (resolvedMatch.cacheKey !== canonicalCacheKey) {
         this.resolvedAskQuestions.delete(resolvedMatch.cacheKey);
       }
       this.resolvedAskQuestions.delete(canonicalCacheKey);
       this.resolvedAskQuestions.set(canonicalCacheKey, {
-        item: {
-          ...resolvedMatch.entry.item,
-          ...(mergedToolUseId ? { toolUseId: mergedToolUseId } : {}),
-          ...(mergedEventId ? { eventId: mergedEventId } : {}),
-          ...(mergedHash ? { questionEventIdHash: mergedHash } : {}),
-        },
+        item: upgradedItem,
         incognito: resolvedMatch.entry.incognito,
       });
+      if (this.db && this.daemonClaimState !== SERVER_CLAIM_STATE.UNCLAIMED && oldTrackKey !== canonicalTrackKey) {
+        void replaceAskQuestionResolutionKey(
+          this.db,
+          this.serverId,
+          oldTrackKey,
+          canonicalTrackKey,
+          upgradedItem,
+          resolvedMatch.entry.incognito,
+        ).catch((err) => {
+          logger.warn({ serverId: this.serverId, err }, 'Failed to promote ask.answer.resolved key');
+        });
+      }
     }
   }
 
@@ -13770,13 +13777,13 @@ export class WsBridge {
     }
     if (this.daemonClaimState === SERVER_CLAIM_STATE.UNCLAIMED) return;
     if (this.db) {
-      void upsertAskQuestionResolution(
-        this.db,
-        this.serverId,
-        trackKey,
-        mergedItem,
-        mergedIncognito,
-      ).catch((err) => {
+      const oldTrackKey = existingMatch
+        ? existingMatch.cacheKey.slice(existingMatch.cacheKey.indexOf('\0') + 1)
+        : trackKey;
+      const persistPromise = oldTrackKey !== trackKey
+        ? replaceAskQuestionResolutionKey(this.db, this.serverId, oldTrackKey, trackKey, mergedItem, mergedIncognito)
+        : upsertAskQuestionResolution(this.db, this.serverId, trackKey, mergedItem, mergedIncognito);
+      void persistPromise.catch((err) => {
         logger.warn({ serverId: this.serverId, err }, 'Failed to persist ask.answer.resolved');
       });
     }
@@ -15605,13 +15612,12 @@ export class WsBridge {
             }, this.incognitoSessions.has(sessionName));
           }
         } else if (status === 'error' && msg.error === ASK_ANSWER_ACK_ERRORS.ALREADY_ANSWERED) {
-          const trackKey = this.askQuestionTrackingKey(
-            typeof msg.askToolUseId === 'string' && msg.askToolUseId.trim() ? msg.askToolUseId.trim() : askMeta?.toolUseId,
-            typeof msg.askQuestionEventId === 'string' && msg.askQuestionEventId.trim() ? msg.askQuestionEventId.trim() : askMeta?.eventId,
-          );
-          const resolvedEntry = trackKey ? this.resolvedAskQuestions.get(`${sessionName}\0${trackKey}`) : undefined;
-          if (resolvedEntry) {
-            this.recordAndBroadcastAskAnswerResolved(resolvedEntry.item, resolvedEntry.incognito);
+          const resolvedMatch = this.findResolvedAskQuestionMatch(sessionName, {
+            toolUseId: typeof msg.askToolUseId === 'string' && msg.askToolUseId.trim() ? msg.askToolUseId.trim() : askMeta?.toolUseId,
+            eventId: typeof msg.askQuestionEventId === 'string' && msg.askQuestionEventId.trim() ? msg.askQuestionEventId.trim() : askMeta?.eventId,
+          });
+          if (resolvedMatch) {
+            this.recordAndBroadcastAskAnswerResolved(resolvedMatch.entry.item, resolvedMatch.entry.incognito);
           }
         }
         if (restWaiter && restWaiter.generation === this.daemonGeneration && restWaiter.sessionName === sessionName) {

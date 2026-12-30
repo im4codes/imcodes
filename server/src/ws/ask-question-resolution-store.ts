@@ -3,8 +3,11 @@
  * Keeps cross-device / post-restart / cross-pod `ask.answer.resolved_snapshot`
  * consistent without retaining unbounded history per server.
  */
-import type { AskAnswerResolvedItem, AskQuestionResolvedDisposition } from '../../../shared/ask-answer.js';
-import { matchesAskQuestionIdentity } from '../../../shared/ask-answer.js';
+import type { AskAnswerResolvedItem, AskQuestionIdentityLike, AskQuestionResolvedDisposition } from '../../../shared/ask-answer.js';
+import {
+  matchesAskQuestionIdentity,
+  resolveAskQuestionResolutionTrackKey,
+} from '../../../shared/ask-answer.js';
 import { ASK_QUESTION_EVENT_ID_MAX_BYTES } from '../../../shared/push-notifications.js';
 import type { Database } from '../db/client.js';
 import { encodeAskQuestionEventIdFields, hashAskQuestionEventId } from '../util/ask-question-event-id.js';
@@ -120,28 +123,108 @@ export interface ResolvedAskQuestionMapEntry {
 }
 
 /**
- * Derive a bounded PostgreSQL PK `track_key` so multi-KB incompressible
- * `eventId`-only identifiers never exceed btree index limits, while keeping the
- * full `event_id` / `tool_use_id` / `question_event_id_hash` columns intact.
+ * Derive a bounded, event-distinguishing PostgreSQL PK `track_key` so:
+ * - Same `toolUseId` paired with different `eventId`s NEVER collide (`pair:...`).
+ * - Multi-KB incompressible `eventId`-only identifiers never exceed btree index limits.
+ * - Full `event_id` / `tool_use_id` / `question_event_id_hash` columns stay intact.
  */
 export function toBoundedAskResolutionTrackKey(
   rawTrackKey: string,
   item: Pick<AskAnswerResolvedItem, 'toolUseId' | 'eventId' | 'questionEventIdHash'>,
 ): string {
+  const canonical = resolveAskQuestionResolutionTrackKey(item, hashAskQuestionEventId);
+  if (canonical) return canonical;
   const trimmedKey = rawTrackKey.trim();
-  const toolUseId = nonEmptyOrNull(item.toolUseId);
-  const eventId = nonEmptyOrNull(item.eventId);
-  const explicitHash = nonEmptyOrNull(item.questionEventIdHash);
-  if (!toolUseId && eventId && Buffer.byteLength(eventId, 'utf8') > ASK_QUESTION_EVENT_ID_MAX_BYTES) {
-    return `eventHash:${explicitHash ?? hashAskQuestionEventId(eventId)}`;
-  }
-  if (!toolUseId && !eventId && explicitHash) {
-    return `eventHash:${explicitHash}`;
-  }
   if (trimmedKey && Buffer.byteLength(trimmedKey, 'utf8') > ASK_QUESTION_EVENT_ID_MAX_BYTES) {
     return `keyHash:${hashAskQuestionEventId(trimmedKey)}`;
   }
   return trimmedKey;
+}
+
+function isExactDualAskIdentityMatch(candidate: AskQuestionIdentityLike, target: AskQuestionIdentityLike): boolean {
+  const cTool = nonEmptyOrNull(candidate.toolUseId);
+  const tTool = nonEmptyOrNull(target.toolUseId);
+  const cEvent = nonEmptyOrNull(candidate.eventId);
+  const tEvent = nonEmptyOrNull(target.eventId);
+  const cHash = nonEmptyOrNull(candidate.questionEventIdHash);
+  const tHash = nonEmptyOrNull(target.questionEventIdHash);
+  if (!cTool || !tTool || cTool !== tTool) return false;
+  if (cEvent && tEvent) return cEvent === tEvent;
+  if (cHash && tHash) return cHash === tHash;
+  return false;
+}
+
+/**
+ * Find the matching resolution entry in `map` for `sessionName` + `candidate`:
+ * - Direct canonical key hit MUST still pass `matchesAskQuestionIdentity`.
+ * - Dual-ID exact match wins over any single-ID alias.
+ * - Single-ID alias match succeeds ONLY when unique (never arbitrarily picks one
+ *   of multiple distinct questions sharing a `toolUseId`).
+ */
+export function findMatchingAskResolutionEntry<T extends { item: AskAnswerResolvedItem }>(
+  map: ReadonlyMap<string, T>,
+  sessionName: string,
+  candidate: AskQuestionIdentityLike,
+): { cacheKey: string; entry: T } | undefined {
+  const canonicalKey = resolveAskQuestionResolutionTrackKey(candidate, hashAskQuestionEventId);
+  if (canonicalKey) {
+    const directCacheKey = `${sessionName}\0${canonicalKey}`;
+    const directEntry = map.get(directCacheKey);
+    if (directEntry && matchesAskQuestionIdentity(candidate, directEntry.item)) {
+      return { cacheKey: directCacheKey, entry: directEntry };
+    }
+  }
+  const prefix = `${sessionName}\0`;
+  const exactDualMatches: Array<{ cacheKey: string; entry: T }> = [];
+  const aliasMatches: Array<{ cacheKey: string; entry: T }> = [];
+  for (const [cacheKey, entry] of map.entries()) {
+    if (!cacheKey.startsWith(prefix)) continue;
+    if (!matchesAskQuestionIdentity(candidate, entry.item)) continue;
+    if (isExactDualAskIdentityMatch(candidate, entry.item)) {
+      exactDualMatches.push({ cacheKey, entry });
+    } else {
+      aliasMatches.push({ cacheKey, entry });
+    }
+  }
+  if (exactDualMatches.length === 1) return exactDualMatches[0];
+  if (exactDualMatches.length === 0 && aliasMatches.length === 1) return aliasMatches[0];
+  return undefined;
+}
+
+function mergeTwoResolutionEntries(
+  first: ResolvedAskQuestionMapEntry,
+  second: ResolvedAskQuestionMapEntry,
+): ResolvedAskQuestionMapEntry {
+  const a = first.item;
+  const b = second.item;
+  const mergedDisposition: AskQuestionResolvedDisposition = a.disposition === 'answered' || b.disposition === 'answered'
+    ? 'answered'
+    : 'dismissed';
+  const resolvedAt = a.disposition === 'answered' && b.disposition !== 'answered'
+    ? a.resolvedAt
+    : (b.disposition === 'answered' && a.disposition !== 'answered'
+        ? b.resolvedAt
+        : (a.disposition === 'answered' && b.disposition === 'answered'
+            ? Math.min(a.resolvedAt, b.resolvedAt)
+            : Math.max(a.resolvedAt, b.resolvedAt)));
+  const toolUseId = b.toolUseId ?? a.toolUseId;
+  const eventId = b.eventId ?? a.eventId;
+  const questionEventIdHash = b.questionEventIdHash
+    ?? a.questionEventIdHash
+    ?? encodeAskQuestionEventIdFields(eventId).questionEventIdHash;
+  const answer = (typeof b.answer === 'string' && b.answer.trim().length > 0) ? b.answer : a.answer;
+  return {
+    incognito: first.incognito || second.incognito,
+    item: {
+      sessionName: b.sessionName,
+      ...(toolUseId ? { toolUseId } : {}),
+      ...(eventId ? { eventId } : {}),
+      ...(questionEventIdHash ? { questionEventIdHash } : {}),
+      ...(answer !== undefined ? { answer } : {}),
+      disposition: mergedDisposition,
+      resolvedAt,
+    },
+  };
 }
 
 /** Merge an existing in-memory entry with an incoming live update (preserving `'answered'` & fail-closed privacy). */
@@ -150,36 +233,24 @@ export function mergeAskQuestionResolutionEntry(
   incomingItem: AskAnswerResolvedItem,
   incomingIsPrivate: boolean,
 ): ResolvedAskQuestionMapEntry {
-  const mergedDisposition: AskQuestionResolvedDisposition = existing?.item.disposition === 'answered'
-    ? 'answered'
-    : incomingItem.disposition;
-  const mergedIncognito = incomingIsPrivate || existing?.incognito === true;
-  const mergedToolUseId = incomingItem.toolUseId ?? existing?.item.toolUseId;
-  const mergedEventId = incomingItem.eventId ?? existing?.item.eventId;
-  const mergedHash = incomingItem.questionEventIdHash
-    ?? existing?.item.questionEventIdHash
-    ?? encodeAskQuestionEventIdFields(mergedEventId).questionEventIdHash;
-  const mergedAnswer = incomingItem.answer !== undefined
-    ? incomingItem.answer
-    : existing?.item.answer;
-  return {
-    incognito: mergedIncognito,
-    item: {
-      sessionName: incomingItem.sessionName,
-      ...(mergedToolUseId ? { toolUseId: mergedToolUseId } : {}),
-      ...(mergedEventId ? { eventId: mergedEventId } : {}),
-      ...(mergedHash ? { questionEventIdHash: mergedHash } : {}),
-      ...(mergedAnswer !== undefined ? { answer: mergedAnswer } : {}),
-      disposition: mergedDisposition,
-      resolvedAt: incomingItem.resolvedAt,
-    },
-  };
+  if (!existing) {
+    const encodedHash = incomingItem.questionEventIdHash
+      ?? encodeAskQuestionEventIdFields(incomingItem.eventId).questionEventIdHash;
+    return {
+      incognito: incomingIsPrivate,
+      item: {
+        ...incomingItem,
+        ...(encodedHash ? { questionEventIdHash: encodedHash } : {}),
+      },
+    };
+  }
+  return mergeTwoResolutionEntries(existing, { item: incomingItem, incognito: incomingIsPrivate });
 }
 
 /**
  * Merge DB-hydrated rows (oldest-to-newest) with current live in-memory entries
- * so pre-restart history is restored without clobbering newer live state or
- * downgrading `incognito` / `'answered'` invariants.
+ * so pre-restart history is restored without clobbering newer live state,
+ * collapsing distinct same-`toolUseId` questions, or downgrading `incognito` / `'answered'`.
  */
 export function mergeHydratedAskQuestionResolutions(
   currentMap: Map<string, ResolvedAskQuestionMapEntry>,
@@ -190,64 +261,44 @@ export function mergeHydratedAskQuestionResolutions(
 
   const liveEntries = [...currentMap.entries()];
   const merged = new Map<string, ResolvedAskQuestionMapEntry>();
-  const mergedLiveByKey = new Map<string, ResolvedAskQuestionMapEntry>(liveEntries);
 
+  // Insert normalized persisted rows first (merging ONLY strictly matching identities).
   for (const row of persistedRows) {
-    const cacheKey = `${row.item.sessionName}\0${row.trackKey}`;
-    let matchedKey: string | undefined;
-    if (mergedLiveByKey.has(cacheKey)) {
-      matchedKey = cacheKey;
-    } else {
-      const prefix = `${row.item.sessionName}\0`;
-      for (const [liveKey, liveEntry] of mergedLiveByKey.entries()) {
-        if (!liveKey.startsWith(prefix)) continue;
-        if (matchesAskQuestionIdentity(row.item, liveEntry.item)) {
-          matchedKey = liveKey;
-          break;
-        }
-      }
-    }
-    if (matchedKey) {
-      const liveEntry = mergedLiveByKey.get(matchedKey)!;
-      const p = row.item;
-      const l = liveEntry.item;
-      const mergedDisposition: AskQuestionResolvedDisposition = p.disposition === 'answered' || l.disposition === 'answered'
-        ? 'answered'
-        : 'dismissed';
-      const resolvedAt = p.disposition === 'answered' && l.disposition !== 'answered'
-        ? p.resolvedAt
-        : (l.disposition === 'answered' && p.disposition !== 'answered'
-            ? l.resolvedAt
-            : (p.disposition === 'answered' && l.disposition === 'answered'
-                ? Math.min(p.resolvedAt, l.resolvedAt)
-                : Math.max(p.resolvedAt, l.resolvedAt)));
-      const toolUseId = l.toolUseId ?? p.toolUseId;
-      const eventId = l.eventId ?? p.eventId;
-      const questionEventIdHash = l.questionEventIdHash ?? p.questionEventIdHash;
-      const answer = (typeof l.answer === 'string' && l.answer.trim().length > 0) ? l.answer : p.answer;
-      mergedLiveByKey.set(matchedKey, {
-        incognito: row.incognito || liveEntry.incognito,
-        item: {
-          sessionName: l.sessionName,
-          ...(toolUseId ? { toolUseId } : {}),
-          ...(eventId ? { eventId } : {}),
-          ...(questionEventIdHash ? { questionEventIdHash } : {}),
-          ...(answer !== undefined ? { answer } : {}),
-          disposition: mergedDisposition,
-          resolvedAt,
-        },
-      });
+    const normalizedTrackKey = toBoundedAskResolutionTrackKey(row.trackKey, row.item);
+    const cacheKey = `${row.item.sessionName}\0${normalizedTrackKey}`;
+    const existingMatch = findMatchingAskResolutionEntry(merged, row.item.sessionName, row.item);
+    if (existingMatch) {
+      const nextEntry = mergeTwoResolutionEntries(existingMatch.entry, { item: row.item, incognito: row.incognito });
+      const nextKey = `${nextEntry.item.sessionName}\0${toBoundedAskResolutionTrackKey(normalizedTrackKey, nextEntry.item)}`;
+      if (existingMatch.cacheKey !== nextKey) merged.delete(existingMatch.cacheKey);
+      merged.delete(nextKey);
+      merged.set(nextKey, nextEntry);
     } else {
       merged.delete(cacheKey);
       merged.set(cacheKey, { item: row.item, incognito: row.incognito });
     }
   }
 
-  for (const [liveKey] of liveEntries) {
-    const value = mergedLiveByKey.get(liveKey)!;
-    merged.delete(liveKey);
-    merged.set(liveKey, value);
+  // Overlay live entries last so newer live entries stay newest in LRU order.
+  for (const [liveKey, liveEntry] of liveEntries) {
+    const normalizedLiveKey = toBoundedAskResolutionTrackKey(
+      liveKey.slice(liveKey.indexOf('\0') + 1),
+      liveEntry.item,
+    );
+    const existingMatch = findMatchingAskResolutionEntry(merged, liveEntry.item.sessionName, liveEntry.item);
+    if (existingMatch) {
+      const nextEntry = mergeTwoResolutionEntries(existingMatch.entry, liveEntry);
+      const nextKey = `${nextEntry.item.sessionName}\0${toBoundedAskResolutionTrackKey(normalizedLiveKey, nextEntry.item)}`;
+      if (existingMatch.cacheKey !== nextKey) merged.delete(existingMatch.cacheKey);
+      merged.delete(nextKey);
+      merged.set(nextKey, nextEntry);
+    } else {
+      const nextKey = `${liveEntry.item.sessionName}\0${normalizedLiveKey}`;
+      merged.delete(nextKey);
+      merged.set(nextKey, liveEntry);
+    }
   }
+
   while (merged.size > maxRows) {
     const oldest = merged.keys().next().value;
     if (oldest === undefined) break;
@@ -259,6 +310,33 @@ export function mergeHydratedAskQuestionResolutions(
     currentMap.set(k, v);
   }
   return true;
+}
+
+/**
+ * Promote a single-ID resolution row to its canonical dual-ID `track_key` without
+ * creating a gap: upsert the new canonical key first, then delete the superseded key.
+ */
+export async function replaceAskQuestionResolutionKey(
+  db: Database,
+  serverId: string,
+  oldTrackKey: string,
+  newTrackKey: string,
+  item: AskAnswerResolvedItem,
+  isPrivate: boolean,
+  options?: UpsertAskQuestionResolutionOptions,
+): Promise<void> {
+  const boundedNewKey = toBoundedAskResolutionTrackKey(newTrackKey, item);
+  await upsertAskQuestionResolution(db, serverId, boundedNewKey, item, isPrivate, options);
+  const trimmedOldKey = oldTrackKey.trim();
+  if (trimmedOldKey && trimmedOldKey !== boundedNewKey) {
+    await db.execute(
+      `DELETE FROM ask_question_resolutions
+        WHERE server_id = $1
+          AND session_name = $2
+          AND track_key = $3`,
+      [serverId.trim(), item.sessionName.trim(), trimmedOldKey],
+    );
+  }
 }
 
 /**

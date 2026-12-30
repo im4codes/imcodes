@@ -6,15 +6,19 @@ import {
   MAX_PERSISTED_ASK_DISMISSALS,
   buildAskQuestionDismissScope,
   clearPersistedAskDismissals,
-  shouldDismissBlockingQuestionOnUserMessage,
-  shouldDismissPendingQuestion,
+  findAskQuestionResolvedRecord,
+  getPendingQuestionClosureDisposition,
   getPendingQuestionKey,
   hasPendingQuestionIdentity,
+  hashAskQuestionEventIdSync,
   loadPersistedAskDismissals,
   loadPersistedBlockingAskSuppressions,
   persistAskQuestionDismissal,
   persistBlockingAskSuppression,
   removePersistedBlockingAskSuppression,
+  shouldDismissBlockingQuestionOnUserMessage,
+  shouldDismissPendingQuestion,
+  upsertAskQuestionResolvedRecord,
   ASK_QUESTION_STALE_GRACE_MS,
 } from '../src/ask-question-dismiss.js';
 
@@ -243,6 +247,58 @@ describe('getPendingQuestionKey & hasPendingQuestionIdentity', () => {
       clearPersistedAskDismissals('u1');
       expect(loadPersistedBlockingAskSuppressions(scopeA).size).toBe(0);
       expect(loadPersistedBlockingAskSuppressions(scopeB).has(key)).toBe(true);
+    });
+  });
+
+  describe('strict event-aware resolvedRecords matching', () => {
+    it('matches event-only and oversized hash-only receipts onto dual-ID cards while isolating same-toolUseId different-eventId siblings', () => {
+      const hugeEventId = `evt_${'h'.repeat(600)}`;
+      const hugeHash = hashAskQuestionEventIdSync(hugeEventId);
+      let records = upsertAskQuestionResolvedRecord(undefined, {
+        sessionName: 'deck_s',
+        toolUseId: 'tu-1',
+        eventId: 'evt-q1',
+        answer: 'one',
+        disposition: 'answered',
+        authoritative: true,
+      }).map;
+      records = upsertAskQuestionResolvedRecord(records, {
+        sessionName: 'deck_s',
+        eventId: 'evt-only-q3',
+        answer: 'three',
+        disposition: 'answered',
+        authoritative: true,
+      }).map;
+      records = upsertAskQuestionResolvedRecord(records, {
+        sessionName: 'deck_s',
+        questionEventIdHash: hugeHash,
+        answer: 'huge',
+        disposition: 'answered',
+        authoritative: true,
+      }).map;
+      records = upsertAskQuestionResolvedRecord(records, {
+        sessionName: 'deck_s',
+        toolUseId: 'tu-legacy',
+        answer: 'legacy',
+        disposition: 'answered',
+      }).map;
+
+      // Exact dual-ID matches q1, NEVER leaks to q2
+      expect(findAskQuestionResolvedRecord(records, 'deck_s', 'tu-1', 'evt-q1')?.answer).toBe('one');
+      expect(findAskQuestionResolvedRecord(records, 'deck_s', 'tu-1', 'evt-q2')).toBeUndefined();
+      expect(getPendingQuestionClosureDisposition(undefined, 'deck_s', 'tu-1', 'evt-q2', records)).toBeUndefined();
+
+      // Event-only receipt matches dual-ID card with same eventId, NOT sibling
+      expect(findAskQuestionResolvedRecord(records, 'deck_s', 'tu-any', 'evt-only-q3')?.answer).toBe('three');
+      expect(findAskQuestionResolvedRecord(records, 'deck_s', 'tu-any', 'evt-only-q4')).toBeUndefined();
+
+      // Oversized hash-only receipt matches dual-ID oversized card, NOT short eventId or different oversized eventId
+      expect(findAskQuestionResolvedRecord(records, 'deck_s', 'tu-huge', hugeEventId)?.answer).toBe('huge');
+      expect(findAskQuestionResolvedRecord(records, 'deck_s', 'tu-huge', 'short-evt')).toBeUndefined();
+      expect(findAskQuestionResolvedRecord(records, 'deck_s', 'tu-huge', `evt_${'x'.repeat(600)}`)).toBeUndefined();
+
+      // Genuine tool-only legacy receipt still matches dual-ID card
+      expect(findAskQuestionResolvedRecord(records, 'deck_s', 'tu-legacy', 'evt-leg-1')?.answer).toBe('legacy');
     });
   });
 });

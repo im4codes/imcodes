@@ -7,6 +7,7 @@ import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ASK_ANSWER_ACK_CAPABILITY_V1,
+  ASK_ANSWER_ACK_ERRORS,
   ASK_ANSWER_COMMAND,
   ASK_ANSWER_DELIVERY,
   ASK_ANSWER_QUESTION_BINDING_CAPABILITY_V1,
@@ -25,10 +26,13 @@ import {
   ASK_QUESTION_RESOLUTION_MAX_AGE_MS,
   ASK_QUESTION_RESOLUTION_MAX_ROWS_PER_SERVER,
   loadAskQuestionResolutionsForServer,
+  mergeHydratedAskQuestionResolutions,
   pruneAskQuestionResolutionsForServer,
+  replaceAskQuestionResolutionKey,
   resetAskQuestionResolutionPruneStateForTesting,
   toBoundedAskResolutionTrackKey,
   upsertAskQuestionResolution,
+  type ResolvedAskQuestionMapEntry,
 } from '../src/ws/ask-question-resolution-store.js';
 import { WsBridge } from '../src/ws/bridge.js';
 
@@ -272,13 +276,15 @@ describe('ask-question-resolution-store & migration 180', () => {
       { nowMs: now, forcePrune: true },
     );
 
-    // Later stale dismissed write with missing answer/toolUseId and isPrivate=true must keep answered + answer + toolUseId AND upgrade privacy to true.
+    // Later stale dismissed write with missing answer and isPrivate=true must keep answered + answer + toolUseId AND upgrade privacy to true.
     await upsertAskQuestionResolution(
       db as never,
       'srv-store',
       'toolu_1',
       {
         sessionName: 'deck_a_brain',
+        toolUseId: 'toolu_1',
+        eventId: oversizedEventId,
         disposition: 'dismissed',
         resolvedAt: now,
       },
@@ -294,6 +300,7 @@ describe('ask-question-resolution-store & migration 180', () => {
       {
         sessionName: 'deck_a_brain',
         toolUseId: 'toolu_1',
+        eventId: oversizedEventId,
         answer: 'Option B',
         disposition: 'answered',
         resolvedAt: now - 2_000,
@@ -515,7 +522,7 @@ describe('ask-question-resolution-store & migration 180', () => {
 
     const snapshots = device.parsedMessages().filter((m) => m.type === ASK_ANSWER_RESOLVED_SNAPSHOT_MSG);
     expect(snapshots).toHaveLength(1);
-    expect(snapshots[0]!.items).toEqual([
+        expect(snapshots[0]!.items).toEqual([
       expect.objectContaining({
         sessionName: 'deck_huge_brain',
         eventId: hugeEventId,
@@ -523,6 +530,91 @@ describe('ask-question-resolution-store & migration 180', () => {
         disposition: 'answered',
       }),
     ]);
+  });
+
+  it('keeps distinct same-toolUseId different-eventId questions isolated across WsBridge live, ALREADY_ANSWERED, and restart hydration', async () => {
+    const db = new InMemoryResolutionDb();
+    const { bridge: b1, daemonWs: d1 } = await setupBridge('srv-dual-ws', db);
+    const deviceA = new MockWs();
+    b1.handleBrowserConnection(deviceA as never, 'user-1', db as never, false);
+
+    // Answer (tu-same, evt-1)
+    deviceA.emit('message', JSON.stringify({
+      type: ASK_ANSWER_COMMAND,
+      sessionName: 'deck_dual_brain',
+      toolUseId: 'tu-same',
+      eventId: 'evt-1',
+      answer: 'one',
+      commandId: 'cmd-d1',
+    }));
+    await new Promise((r) => setTimeout(r, 10));
+    d1.emit('message', JSON.stringify({
+      type: 'command.ack',
+      commandId: 'cmd-d1',
+      session: 'deck_dual_brain',
+      status: 'accepted',
+      delivery: ASK_ANSWER_DELIVERY.QUEUED,
+      askToolUseId: 'tu-same',
+      askQuestionEventId: 'evt-1',
+    }));
+
+    // Cancel (tu-same, evt-2)
+    deviceA.emit('message', JSON.stringify({
+      type: ASK_CANCEL_COMMAND,
+      sessionName: 'deck_dual_brain',
+      toolUseId: 'tu-same',
+      eventId: 'evt-2',
+      commandId: 'cmd-d2',
+    }));
+    await new Promise((r) => setTimeout(r, 10));
+    d1.emit('message', JSON.stringify({
+      type: 'command.ack',
+      commandId: 'cmd-d2',
+      session: 'deck_dual_brain',
+      status: 'accepted',
+      [ASK_CANCEL_OUTCOME_FIELD]: ASK_CANCEL_OUTCOMES.CANCELLED,
+      askToolUseId: 'tu-same',
+      askQuestionEventId: 'evt-2',
+    }));
+
+    // ALREADY_ANSWERED error for a THIRD distinct event (tu-same, evt-3) MUST NOT replay evt-1's answer!
+    deviceA.sent = [];
+    deviceA.emit('message', JSON.stringify({
+      type: ASK_ANSWER_COMMAND,
+      sessionName: 'deck_dual_brain',
+      toolUseId: 'tu-same',
+      eventId: 'evt-3',
+      answer: 'three',
+      commandId: 'cmd-d3',
+    }));
+    await new Promise((r) => setTimeout(r, 10));
+    d1.emit('message', JSON.stringify({
+      type: 'command.ack',
+      commandId: 'cmd-d3',
+      session: 'deck_dual_brain',
+      status: 'error',
+      error: ASK_ANSWER_ACK_ERRORS.ALREADY_ANSWERED,
+      askToolUseId: 'tu-same',
+      askQuestionEventId: 'evt-3',
+    }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(deviceA.parsedMessages().filter((m) => m.type === ASK_ANSWER_RESOLVED_MSG)).toEqual([]);
+
+    // Restart hydration returns BOTH distinct entries cleanly.
+    WsBridge.getAll().clear();
+    const { bridge: b2 } = await setupBridge('srv-dual-ws', db);
+    const deviceB = new MockWs();
+    b2.handleBrowserConnection(deviceB as never, 'user-1', db as never, false);
+    await new Promise((r) => setTimeout(r, 25));
+    const snaps = deviceB.parsedMessages().filter((m) => m.type === ASK_ANSWER_RESOLVED_SNAPSHOT_MSG);
+    expect(snaps).toHaveLength(1);
+    const items = snaps[0]!.items as Array<Record<string, unknown>>;
+    expect(items).toHaveLength(2);
+    expect(items).toEqual(expect.arrayContaining([
+      expect.objectContaining({ sessionName: 'deck_dual_brain', toolUseId: 'tu-same', eventId: 'evt-1', answer: 'one', disposition: 'answered' }),
+      expect.objectContaining({ sessionName: 'deck_dual_brain', toolUseId: 'tu-same', eventId: 'evt-2', disposition: 'dismissed' }),
+    ]));
+    expect(items.find((i) => i.eventId === 'evt-2')?.answer).toBeUndefined();
   });
 
   const pgBinDir = [
@@ -572,7 +664,7 @@ describe('ask-question-resolution-store & migration 180', () => {
         }
 
         const now = Date.now();
-        // Concurrent writers racing answered vs stale dismissed vs private flag.
+        // Concurrent writers racing answered vs stale dismissed vs private flag on the SAME dual-ID question.
         await Promise.all([
           upsertAskQuestionResolution(
             db,
@@ -586,7 +678,7 @@ describe('ask-question-resolution-store & migration 180', () => {
             db,
             'srv-pg',
             'tu-race',
-            { sessionName: 'deck_pg_brain', toolUseId: 'tu-race', disposition: 'dismissed', resolvedAt: now },
+            { sessionName: 'deck_pg_brain', toolUseId: 'tu-race', eventId: 'evt-race', disposition: 'dismissed', resolvedAt: now },
             true,
             { nowMs: now + 5, pruneIntervalMs: 60_000 },
           ),
@@ -594,7 +686,7 @@ describe('ask-question-resolution-store & migration 180', () => {
             db,
             'srv-pg',
             'tu-race',
-            { sessionName: 'deck_pg_brain', toolUseId: 'tu-race', disposition: 'dismissed', resolvedAt: now + 10 },
+            { sessionName: 'deck_pg_brain', toolUseId: 'tu-race', eventId: 'evt-race', disposition: 'dismissed', resolvedAt: now + 10 },
             false,
             { nowMs: now + 10, pruneIntervalMs: 60_000 },
           ),
@@ -625,7 +717,7 @@ describe('ask-question-resolution-store & migration 180', () => {
 
         const rows = await loadAskQuestionResolutionsForServer(db, 'srv-pg', { nowMs: now + 30 });
         expect(rows).toHaveLength(2);
-        const raced = rows.find((r) => r.trackKey === 'tu-race')!;
+        const raced = rows.find((r) => r.trackKey === 'pair:r:tu-race|r:evt-race')!;
         expect(raced.item.disposition).toBe('answered');
         expect(raced.item.answer).toBe('Winner');
         expect(raced.item.eventId).toBe('evt-race');
@@ -634,6 +726,58 @@ describe('ask-question-resolution-store & migration 180', () => {
         const huge = rows.find((r) => r.item.eventId === hugeEventId)!;
         expect(huge.trackKey).toMatch(/^eventHash:qevt_[0-9a-f]{32}$/);
         expect(huge.item.answer).toBe('Huge PG Answer');
+
+        // Same toolUseId paired with two DIFFERENT eventIds MUST stay separate rows in PG and after hydration.
+        await upsertAskQuestionResolution(
+          db,
+          'srv-dual-pg',
+          'tu-shared',
+          { sessionName: 'deck_dual_brain', toolUseId: 'tu-shared', eventId: 'evt-q1', answer: 'one', disposition: 'answered', resolvedAt: now },
+          false,
+          { nowMs: now, pruneIntervalMs: 60_000 },
+        );
+        await upsertAskQuestionResolution(
+          db,
+          'srv-dual-pg',
+          'tu-shared',
+          { sessionName: 'deck_dual_brain', toolUseId: 'tu-shared', eventId: 'evt-q2', disposition: 'dismissed', resolvedAt: now + 5 },
+          false,
+          { nowMs: now + 5, pruneIntervalMs: 60_000 },
+        );
+        const dualRows = await loadAskQuestionResolutionsForServer(db, 'srv-dual-pg', { nowMs: now + 10 });
+        expect(dualRows).toHaveLength(2);
+        const hydratedDual = new Map<string, ResolvedAskQuestionMapEntry>();
+        mergeHydratedAskQuestionResolutions(hydratedDual, dualRows);
+        expect(hydratedDual.size).toBe(2);
+        const items = [...hydratedDual.values()].map((e) => e.item);
+        expect(items).toEqual(expect.arrayContaining([
+          expect.objectContaining({ toolUseId: 'tu-shared', eventId: 'evt-q1', answer: 'one', disposition: 'answered' }),
+          expect.objectContaining({ toolUseId: 'tu-shared', eventId: 'evt-q2', disposition: 'dismissed' }),
+        ]));
+        expect(items.find((i) => i.eventId === 'evt-q2')?.answer).toBeUndefined();
+
+        // Single-ID row promoted to dual-ID replaces the old key without leaving duplicate rows.
+        await upsertAskQuestionResolution(
+          db,
+          'srv-promote',
+          'event:evt-q3',
+          { sessionName: 'deck_dual_brain', eventId: 'evt-q3', answer: 'three', disposition: 'answered', resolvedAt: now },
+          false,
+          { nowMs: now, pruneIntervalMs: 60_000 },
+        );
+        await replaceAskQuestionResolutionKey(
+          db,
+          'srv-promote',
+          'event:evt-q3',
+          toBoundedAskResolutionTrackKey('', { toolUseId: 'tu-q3', eventId: 'evt-q3' }),
+          { sessionName: 'deck_dual_brain', toolUseId: 'tu-q3', eventId: 'evt-q3', answer: 'three', disposition: 'answered', resolvedAt: now },
+          false,
+          { nowMs: now + 1, pruneIntervalMs: 60_000 },
+        );
+        const promotedRows = await loadAskQuestionResolutionsForServer(db, 'srv-promote', { nowMs: now + 5 });
+        expect(promotedRows).toHaveLength(1);
+        expect(promotedRows[0]!.trackKey).toBe('pair:r:tu-q3|r:evt-q3');
+        expect(promotedRows[0]!.item.answer).toBe('three');
       } finally {
         await db.close();
         try {
