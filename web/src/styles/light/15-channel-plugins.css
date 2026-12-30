@@ -1,0 +1,145 @@
+/* Channel Plugins & Office Automation Webhooks — Light Theme Overrides */
+
+html[data-theme="light"] .cp-group-title,
+html[data-theme="light"] .cp-desc,
+html[data-theme="light"] .cp-meta-item,
+html[data-theme="light"] .cp-empty-text,
+html[data-theme="light"] .cp-field-help,
+html[data-theme="light"] .cp-transport-option-hint {
+  color: #475569;
+}
+
+html[data-theme="light"] .cp-subtabs {
+  background: rgba(241, 245, 249, 0.9);
+  border-color: rgba(15, 23, 42, 0.14);
+}
+
+html[data-theme="light"] .cp-subtab-btn {
+  color: #475569;
+}
+
+html[data-theme="light"] .cp-subtab-btn.is-active {
+  background: #ffffff;
+  color: #0284c7;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+html[data-theme="light"] .cp-card,
+html[data-theme="light"] .cp-catalog-card,
+html[data-theme="light"] .cp-binding-row {
+  background: rgba(248, 250, 252, 0.92);
+  border-color: rgba(15, 23, 42, 0.14);
+}
+
+html[data-theme="light"] .cp-empty-card {
+  border-color: rgba(15, 23, 42, 0.2);
+}
+
+html[data-theme="light"] .cp-pill,
+html[data-theme="light"] .cp-transport-badge {
+  background: rgba(15, 23, 42, 0.06);
+  border-color: rgba(15, 23, 42, 0.14);
+  color: #334155;
+}
+
+html[data-theme="light"] .cp-pill.is-configured {
+  background: rgba(22, 163, 74, 0.1);
+  border-color: rgba(22, 163, 74, 0.3);
+  color: #15803d;
+}
+
+html[data-theme="light"] .cp-pill.is-external {
+  background: rgba(124, 58, 237, 0.1);
+  border-color: rgba(124, 58, 237, 0.3);
+  color: #6d28d9;
+}
+
+html[data-theme="light"] .cp-pill.is-muted {
+  color: #64748b;
+}
+
+html[data-theme="light"] .cp-transport-badge.is-long_conn {
+  background: rgba(5, 150, 105, 0.1);
+  border-color: rgba(5, 150, 105, 0.3);
+  color: #047857;
+}
+
+html[data-theme="light"] .cp-transport-badge.is-webhook {
+  background: rgba(2, 132, 199, 0.1);
+  border-color: rgba(2, 132, 199, 0.3);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .cp-transport-badge.is-outbound_only {
+  background: rgba(217, 119, 6, 0.1);
+  border-color: rgba(217, 119, 6, 0.3);
+  color: #b45309;
+}
+
+html[data-theme="light"] .cp-inline-code,
+html[data-theme="light"] .cp-code-box,
+html[data-theme="light"] .cp-input,
+html[data-theme="light"] .cp-textarea {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.2);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .cp-label {
+  color: #1e293b;
+}
+
+html[data-theme="light"] .cp-btn-sm,
+html[data-theme="light"] .cp-chip-btn,
+html[data-theme="light"] .cp-provider-pill {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.2);
+  color: #1e293b;
+}
+
+html[data-theme="light"] .cp-btn-sm.is-danger {
+  background: rgba(220, 38, 38, 0.08);
+  border-color: rgba(220, 38, 38, 0.32);
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .cp-transport-option {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.16);
+  color: #334155;
+}
+
+html[data-theme="light"] .cp-transport-option.is-active {
+  background: rgba(2, 132, 199, 0.08);
+  border-color: #0284c7;
+  color: #0f172a;
+}
+
+html[data-theme="light"] .cp-webhook-box {
+  background: rgba(224, 242, 254, 0.55);
+  border-color: rgba(2, 132, 199, 0.3);
+}
+
+html[data-theme="light"] .cp-banner.is-ok {
+  color: #15803d;
+  background: rgba(22, 163, 74, 0.1);
+}
+
+html[data-theme="light"] .cp-banner.is-err {
+  color: #b91c1c;
+  background: rgba(220, 38, 38, 0.08);
+}
+
+html[data-theme="light"] .cp-banner.is-warn {
+  color: #b45309;
+  background: rgba(217, 119, 6, 0.1);
+}
+
+html[data-theme="light"] .cp-field-help.is-warn {
+  color: #b45309;
+}
+
+html[data-theme="light"] .cp-binding-form,
+html[data-theme="light"] .cp-modal-footer {
+  border-top-color: rgba(15, 23, 42, 0.12);
+}
