@@ -1,0 +1,391 @@
+import { useEffect, useMemo, useState } from 'preact/hooks';
+import { useTranslation } from 'react-i18next';
+import {
+  LIVE_CONTROL_PROVIDER_TYPES,
+  validateLiveControlEndpointUrl,
+  type LiveControlProviderType,
+} from '@shared/live-control.js';
+import type { LiveControlProfileUpdate } from '../api/live-control.js';
+import { liveControlFleetRegistry } from '../lib/live-control/fleet-registry.js';
+import { liveControlSessionHub, useLiveControlState } from '../lib/live-control/session-hub.js';
+
+interface DraftProfile {
+  id: string;
+  name: string;
+  provider: LiveControlProviderType;
+  endpointUrl: string;
+  model: string;
+  voice: string;
+  speed: string;
+  apiKey: string;
+  clearApiKey: boolean;
+  hasApiKey: boolean;
+  maskedApiKey: string | null;
+}
+
+function defaultModelForProvider(provider: LiveControlProviderType): string {
+  switch (provider) {
+    case 'minicpm-o':
+      return 'MiniCPM-o-5.5';
+    case 'openai-realtime':
+      return 'gpt-4o-realtime-preview';
+    case 'gemini-live':
+      return 'gemini-2.0-flash-exp';
+    case 'custom':
+      return 'custom-live';
+  }
+}
+
+function defaultEndpointForProvider(provider: LiveControlProviderType): string {
+  switch (provider) {
+    case 'minicpm-o':
+      return 'wss://127.0.0.1:9529/v1/realtime';
+    case 'openai-realtime':
+      return 'wss://api.openai.com/v1/realtime';
+    case 'gemini-live':
+      return 'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContent';
+    case 'custom':
+      return 'wss://127.0.0.1:8080/ws';
+  }
+}
+
+function createDraft(provider: LiveControlProviderType = 'minicpm-o'): DraftProfile {
+  return {
+    id: `lc_${Date.now().toString(36)}`,
+    name: provider === 'minicpm-o' ? 'MiniCPM-o Local' : provider,
+    provider,
+    endpointUrl: defaultEndpointForProvider(provider),
+    model: defaultModelForProvider(provider),
+    voice: '',
+    speed: '1',
+    apiKey: '',
+    clearApiKey: false,
+    hasApiKey: false,
+    maskedApiKey: null,
+  };
+}
+
+export function LiveControlSettingsModal() {
+  const { t } = useTranslation();
+  const state = useLiveControlState();
+  const [drafts, setDrafts] = useState<DraftProfile[]>([]);
+  const [activeId, setActiveId] = useState<string | null>(null);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!state.settingsOpen) return;
+    const mapped: DraftProfile[] = state.profiles.map((p) => ({
+      id: p.id,
+      name: p.name,
+      provider: p.provider,
+      endpointUrl: p.endpointUrl,
+      model: p.model,
+      voice: p.voice ?? '',
+      speed: p.speed !== null ? String(p.speed) : '',
+      apiKey: '',
+      clearApiKey: false,
+      hasApiKey: p.hasApiKey,
+      maskedApiKey: p.maskedApiKey,
+    }));
+    setDrafts(mapped);
+    const initialActive = state.activeProfileId ?? mapped[0]?.id ?? null;
+    setActiveId(initialActive);
+    setEditingId(initialActive);
+    setError(null);
+  }, [state.settingsOpen, state.profiles, state.activeProfileId]);
+
+  const discoveredMachines = useMemo(() => (
+    state.settingsOpen ? liveControlFleetRegistry.getAllRegisteredTargets() : []
+  ), [state.settingsOpen, state.targetCount]);
+
+  if (!state.settingsOpen) return null;
+
+  const current = drafts.find((d) => d.id === editingId) ?? drafts[0] ?? null;
+
+  const updateCurrent = (patch: Partial<DraftProfile>) => {
+    if (!current) return;
+    setDrafts((prev) => prev.map((d) => (d.id === current.id ? { ...d, ...patch } : d)));
+  };
+
+  const addProfile = () => {
+    const next = createDraft('minicpm-o');
+    setDrafts((prev) => [...prev, next]);
+    setEditingId(next.id);
+    if (!activeId) setActiveId(next.id);
+  };
+
+  const removeCurrent = () => {
+    if (!current) return;
+    setDrafts((prev) => {
+      const next = prev.filter((d) => d.id !== current.id);
+      if (editingId === current.id) setEditingId(next[0]?.id ?? null);
+      if (activeId === current.id) setActiveId(next[0]?.id ?? null);
+      return next;
+    });
+  };
+
+  const handleSave = async () => {
+    setError(null);
+    const payloadProfiles: LiveControlProfileUpdate[] = [];
+    for (const draft of drafts) {
+      const urlCheck = validateLiveControlEndpointUrl(draft.endpointUrl);
+      if (!urlCheck.ok) {
+        setError(`${draft.name || draft.id}: ${urlCheck.error}`);
+        return;
+      }
+      if (!draft.name.trim() || !draft.model.trim()) {
+        setError(t('live_control.settings_required_fields'));
+        return;
+      }
+      const speedNum = draft.speed.trim() ? Number(draft.speed) : null;
+      if (speedNum !== null && (!Number.isFinite(speedNum) || speedNum < 0.25 || speedNum > 4)) {
+        setError(t('live_control.settings_invalid_speed'));
+        return;
+      }
+      const item: LiveControlProfileUpdate = {
+        id: draft.id,
+        name: draft.name.trim(),
+        provider: draft.provider,
+        endpointUrl: urlCheck.url,
+        model: draft.model.trim(),
+        voice: draft.voice.trim() || null,
+        speed: speedNum,
+        ...(draft.clearApiKey ? { clearApiKey: true } : {}),
+        ...(draft.apiKey.trim() && !draft.clearApiKey ? { apiKey: draft.apiKey.trim() } : {}),
+      };
+      payloadProfiles.push(item);
+      if (draft.clearApiKey) {
+        liveControlFleetRegistry.setEphemeralApiKey(draft.id, null);
+      } else if (draft.apiKey.trim()) {
+        liveControlFleetRegistry.setEphemeralApiKey(draft.id, draft.apiKey.trim());
+      }
+    }
+
+    setSaving(true);
+    const res = await liveControlSessionHub.saveConfig({
+      activeProfileId: activeId && payloadProfiles.some((p) => p.id === activeId)
+        ? activeId
+        : (payloadProfiles[0]?.id ?? null),
+      profiles: payloadProfiles,
+    });
+    setSaving(false);
+    if (!res.ok) {
+      setError(res.error || t('live_control.settings_save_failed'));
+      return;
+    }
+    liveControlSessionHub.setSettingsOpen(false);
+  };
+
+  return (
+    <div
+      class="live-control-modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label={t('live_control.settings_title')}
+      onPointerDown={(event) => {
+        if (event.target === event.currentTarget) liveControlSessionHub.setSettingsOpen(false);
+      }}
+    >
+      <div class="live-control-modal">
+        <header class="live-control-modal-header">
+          <strong>{t('live_control.settings_title')}</strong>
+          <button
+            type="button"
+            class="live-control-icon-btn"
+            aria-label={t('window.close')}
+            onClick={() => liveControlSessionHub.setSettingsOpen(false)}
+          >×</button>
+        </header>
+
+        <div class="live-control-modal-body">
+          <div class="live-control-profile-bar">
+            <div class="live-control-profile-tabs" role="tablist">
+              {drafts.map((draft) => (
+                <button
+                  key={draft.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={current?.id === draft.id}
+                  class={`live-control-profile-tab${current?.id === draft.id ? ' is-active' : ''}`}
+                  onClick={() => setEditingId(draft.id)}
+                >
+                  {draft.name || draft.provider}
+                  {activeId === draft.id ? ' ★' : ''}
+                </button>
+              ))}
+            </div>
+            <button type="button" class="live-control-btn" onClick={addProfile}>
+              + {t('live_control.add_profile')}
+            </button>
+          </div>
+
+          {current ? (
+            <div class="live-control-form">
+              <label class="live-control-field">
+                <span>{t('live_control.profile_name')}</span>
+                <input
+                  type="text"
+                  value={current.name}
+                  onInput={(e) => updateCurrent({ name: (e.currentTarget as HTMLInputElement).value })}
+                />
+              </label>
+
+              <label class="live-control-field">
+                <span>{t('live_control.provider_type')}</span>
+                <select
+                  value={current.provider}
+                  onChange={(e) => {
+                    const nextProvider = (e.currentTarget as HTMLSelectElement).value as LiveControlProviderType;
+                    updateCurrent({
+                      provider: nextProvider,
+                      model: defaultModelForProvider(nextProvider),
+                      endpointUrl: defaultEndpointForProvider(nextProvider),
+                    });
+                  }}
+                >
+                  {LIVE_CONTROL_PROVIDER_TYPES.map((type) => (
+                    <option key={type} value={type}>{t(`live_control.provider_${type}`)}</option>
+                  ))}
+                </select>
+              </label>
+
+              <label class="live-control-field">
+                <span>{t('live_control.endpoint_url')}</span>
+                <input
+                  type="url"
+                  placeholder="wss://192.168.2.70:9529/v1/realtime"
+                  value={current.endpointUrl}
+                  onInput={(e) => updateCurrent({ endpointUrl: (e.currentTarget as HTMLInputElement).value })}
+                />
+              </label>
+
+              <div class="live-control-form-row">
+                <label class="live-control-field">
+                  <span>{t('live_control.model_name')}</span>
+                  <input
+                    type="text"
+                    value={current.model}
+                    onInput={(e) => updateCurrent({ model: (e.currentTarget as HTMLInputElement).value })}
+                  />
+                </label>
+                <label class="live-control-field">
+                  <span>{t('live_control.voice_name')}</span>
+                  <input
+                    type="text"
+                    value={current.voice}
+                    onInput={(e) => updateCurrent({ voice: (e.currentTarget as HTMLInputElement).value })}
+                  />
+                </label>
+                <label class="live-control-field is-narrow">
+                  <span>{t('live_control.speed')}</span>
+                  <input
+                    type="number"
+                    step="0.1"
+                    min="0.25"
+                    max="4"
+                    value={current.speed}
+                    onInput={(e) => updateCurrent({ speed: (e.currentTarget as HTMLInputElement).value })}
+                  />
+                </label>
+              </div>
+
+              <label class="live-control-field">
+                <span>
+                  {t('live_control.api_key')}
+                  {current.hasApiKey && current.maskedApiKey ? ` (${current.maskedApiKey})` : ''}
+                </span>
+                <div class="live-control-inline-row">
+                  <input
+                    type="password"
+                    autocomplete="off"
+                    placeholder={current.hasApiKey ? t('live_control.api_key_saved_placeholder') : t('live_control.api_key_placeholder')}
+                    value={current.apiKey}
+                    disabled={current.clearApiKey}
+                    onInput={(e) => updateCurrent({ apiKey: (e.currentTarget as HTMLInputElement).value })}
+                  />
+                  {current.hasApiKey && (
+                    <button
+                      type="button"
+                      class={`live-control-btn${current.clearApiKey ? ' is-danger' : ''}`}
+                      onClick={() => updateCurrent({ clearApiKey: !current.clearApiKey, apiKey: '' })}
+                    >
+                      {t(current.clearApiKey ? 'live_control.keep_api_key' : 'live_control.clear_api_key')}
+                    </button>
+                  )}
+                </div>
+              </label>
+
+              <div class="live-control-inline-row">
+                <button
+                  type="button"
+                  class="live-control-btn"
+                  disabled={activeId === current.id}
+                  onClick={() => setActiveId(current.id)}
+                >
+                  {activeId === current.id ? t('live_control.active_profile') : t('live_control.set_active')}
+                </button>
+                <button type="button" class="live-control-btn is-danger" onClick={removeCurrent}>
+                  {t('live_control.delete_profile')}
+                </button>
+              </div>
+            </div>
+          ) : (
+            <p class="live-control-muted">{t('live_control.no_profiles_hint')}</p>
+          )}
+
+          <div class="live-control-section">
+            <label class="live-control-checkbox">
+              <input
+                type="checkbox"
+                checked={state.confirmFleetBroadcast}
+                onChange={(e) => liveControlFleetRegistry.setConfirmFleetBroadcast((e.currentTarget as HTMLInputElement).checked)}
+              />
+              <span>{t('live_control.confirm_fleet_broadcast')}</span>
+            </label>
+
+            <label class="live-control-field">
+              <span>{t('live_control.carousel_interval')}</span>
+              <select
+                value={String(state.carouselIntervalMs)}
+                onChange={(e) => liveControlFleetRegistry.setCarouselIntervalMs(Number((e.currentTarget as HTMLSelectElement).value))}
+              >
+                <option value="2000">2s</option>
+                <option value="3000">3s</option>
+                <option value="5000">5s</option>
+                <option value="10000">10s</option>
+              </select>
+            </label>
+
+            <label class="live-control-field">
+              <span>{t('live_control.local_node_binding')}</span>
+              <select
+                value={state.manualLocalNodeId ?? ''}
+                onChange={(e) => liveControlFleetRegistry.setManualLocalNodeId((e.currentTarget as HTMLSelectElement).value || null)}
+              >
+                <option value="">{t('live_control.local_node_auto')}</option>
+                {discoveredMachines.map((m) => (
+                  <option key={m.hostKey} value={m.nodeId ?? m.serverId}>
+                    {m.displayName} ({m.nodeId ?? m.serverId})
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+
+          {error && <p class="live-control-error" role="alert">{error}</p>}
+        </div>
+
+        <footer class="live-control-modal-footer">
+          <button type="button" class="live-control-btn" onClick={() => liveControlSessionHub.setSettingsOpen(false)}>
+            {t('common.cancel')}
+          </button>
+          <button type="button" class="live-control-btn is-primary" disabled={saving} onClick={() => { void handleSave(); }}>
+            {saving ? t('common.saving') : t('common.save')}
+          </button>
+        </footer>
+      </div>
+    </div>
+  );
+}

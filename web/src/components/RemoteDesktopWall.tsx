@@ -24,6 +24,7 @@ import { RemoteDesktopWallTile } from './RemoteDesktopWallTile.js';
 import './remote-desktop-workspace.css';
 import { MACHINE_IDENTITY_UNAVAILABLE } from '@shared/machine-reference.js';
 import { REMOTE_DESKTOP_STOP_ORIGIN } from '@shared/remote-desktop.js';
+import { liveControlSessionHub } from '../lib/live-control/session-hub.js';
 
 export const REMOTE_DESKTOP_WALL_WINDOW_ID = 'remote-desktop-wall';
 const REMOTE_DESKTOP_WALL_MOBILE_COLUMNS_KEY = 'imcodes.remoteDesktopWall.mobileColumns';
@@ -193,6 +194,13 @@ export function RemoteDesktopWall({
       <header class="remote-desktop-workspace-header remote-desktop-wall-header">
         <strong>{t('remote_desktop.workspace_wall')}</strong>
         <div class="remote-desktop-workspace-actions">
+          <button
+            class="remote-desktop-workspace-chrome-button live-control-trigger-btn"
+            type="button"
+            onClick={() => liveControlSessionHub.openDock('wall_grid')}
+            aria-label={t('live_control.title')}
+            title={t('live_control.title')}
+          >{t('live_control.entry_button')}</button>
           {onConnectById && <button
             class="remote-desktop-workspace-chrome-button"
             type="button"
@@ -267,6 +275,7 @@ export function RemoteDesktopWall({
               <RemoteDesktopWallTile
                 key={host.hostId}
                 host={host}
+                slot={index + 1}
                 manager={manager}
                 wallVisible={!minimized}
                 pressurePaused={(navigator as Navigator & { deviceMemory?: number }).deviceMemory !== undefined

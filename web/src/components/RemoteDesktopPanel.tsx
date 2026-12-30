@@ -118,6 +118,8 @@ import {
   type RemoteDesktopBrowserDiagnosticEvent,
 } from '../remote-desktop-browser-diagnostics.js';
 import { FloatingPanel } from './FloatingPanel.js';
+import { liveControlFleetRegistry } from '../lib/live-control/fleet-registry.js';
+import { liveControlSessionHub } from '../lib/live-control/session-hub.js';
 import { DesktopWindowMaximizeButton } from './DesktopWindowMaximizeButton.js';
 import { RemoteDesktopMenuBarRestoreButton } from './RemoteDesktopMenuBarControls.js';
 import { FileBrowser } from './FileBrowser.js';
@@ -817,6 +819,21 @@ function WebRtcRemoteDesktopPanel({
   const ownedConnectionManagerRef = useRef<RemoteDesktopConnectionManager | null>(null);
   const presentationRef = useRef<object>({});
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const panelHostKey = remoteDesktopHostKey(machine);
+
+  useEffect(() => liveControlFleetRegistry.registerPanelTarget({
+    hostKey: panelHostKey,
+    serverId: machine.serverId,
+    nodeId: machine.nodeId,
+    displayName: machine.displayName,
+    os: machine.os ?? null,
+    online: machine.online !== false,
+    canView: true,
+    canExecute: machine.execEnabled !== false,
+    controlMode: 'hybrid',
+    getVideoElement: () => videoRef.current,
+    getConnection: () => clientRef.current,
+  }), [machine.displayName, machine.execEnabled, machine.nodeId, machine.online, machine.os, machine.serverId, panelHostKey]);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const lastFrameCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -4815,10 +4832,16 @@ function WebRtcRemoteDesktopPanel({
         onContextMenu={(event) => event.preventDefault()}
         onDragStart={(event) => event.preventDefault()}
         onPointerDownCapture={(event) => {
+          if (!(event.target as Element | null)?.closest?.('.live-control-dock, .live-control-trigger-btn, .live-control-modal-backdrop')) {
+            liveControlSessionHub.preemptTarget(panelHostKey);
+          }
           if (pasteButtonRef.current?.contains(event.target as Node)) return;
           flushPendingRemoteClipboardWrite();
         }}
         onKeyDownCapture={(event) => {
+          if (!(event.target as Element | null)?.closest?.('.live-control-dock, .live-control-trigger-btn, .live-control-modal-backdrop')) {
+            liveControlSessionHub.preemptTarget(panelHostKey);
+          }
           if (remoteDesktopModifierKind(event.code) !== null) return;
           const authoritativeEvent = {
             code: event.code,
@@ -5207,6 +5230,13 @@ function WebRtcRemoteDesktopPanel({
                 )}
               </div>
             )}
+            <button
+              type="button"
+              class="live-control-trigger-btn"
+              aria-label={t('live_control.title')}
+              title={t('live_control.title')}
+              onClick={() => liveControlSessionHub.openDock('single', panelHostKey)}
+            >{t('live_control.entry_button')}</button>
             <div class="remote-desktop-clipboard-switch" role="group" aria-label={t('remote_desktop.clipboard_label')}>
               {!isKvmCapture && (
                 <>

@@ -482,6 +482,8 @@ import {
 } from './machine-terminal-close-deliverer.js';
 import { RemoteDesktopWorkspace } from './components/RemoteDesktopWorkspace.js';
 import { RemoteDesktopWall, REMOTE_DESKTOP_WALL_WINDOW_ID } from './components/RemoteDesktopWall.js';
+import { LiveControlHost } from './components/LiveControlHost.js';
+import { liveControlFleetRegistry } from './lib/live-control/fleet-registry.js';
 import { RemoteDesktopGuestAccess } from './components/remote-desktop-guest-lazy.js';
 import { RemoteDesktopConnectionManager, remoteDesktopHostKey } from './remote-desktop-connection-manager.js';
 import { openRemoteDesktopWallWindow } from './remote-desktop-window.js';
@@ -3514,11 +3516,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       setControlledMachineServerIds([]);
       setNewDevicePushPrompts([]);
       watchProjectionStore.resetAccountState?.();
+    liveControlFleetRegistry.resetAccountState();
       return;
     }
 
     if (prevAuthScope !== null && prevAuthScope !== nextAuthScope) {
       watchProjectionStore.resetAccountState?.();
+    liveControlFleetRegistry.resetAccountState();
     }
 
     let cancelled = false;
@@ -17854,6 +17858,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setWorkspaceCachedSessions(new Map());
     setAggregateGlobalBrains((prev) => (prev.length === 0 ? prev : []));
     watchProjectionStore.resetAccountState?.();
+    liveControlFleetRegistry.resetAccountState();
     setManualDashboard(false);
     setAutoEnteringRecent(false);
     setRemoteDesktopWallOpen(false);
@@ -30724,6 +30729,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           onClose={closeRemoteDesktopWall}
         />
       )}
+
+      <LiveControlHost />
 
       {remoteDesktopGuestAccess && (
         <RemoteDesktopGuestAccess

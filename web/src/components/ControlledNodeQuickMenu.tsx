@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import type { MachineListItem } from '../api/machines.js';
 import { openRemoteDesktopWindow } from '../remote-desktop-window.js';
 import { ControlledNodeMachineMenu } from './ControlledNodeMachineMenu.js';
+import { liveControlSessionHub } from '../lib/live-control/session-hub.js';
 
 interface ControlledNodeQuickMenuProps {
   onOpenRemoteDesktop?(machine: MachineListItem): void;
@@ -65,13 +66,16 @@ export function ControlledNodeQuickMenu({
           : undefined}
         onCiteMachine={onCiteMachine}
         onCopyDirectLink={onCopyDirectLink}
-        titleAction={(onOpenRemoteDesktopWall || onConnectById) && <>
+        titleAction={<>
           {onConnectById && <button type="button" class="controlled-node-quick-wall" role="menuitem" onClick={() => { close(); onConnectById(); }}>
             {t('remote_desktop.connect_by_id')}
           </button>}
           {onOpenRemoteDesktopWall && <button type="button" class="controlled-node-quick-wall" role="menuitem" aria-label={t('remote_desktop.wall_short_title')} onClick={() => { close(); onOpenRemoteDesktopWall(); }}>
             {t('remote_desktop.wall_short_title')}
           </button>}
+          <button type="button" class="controlled-node-quick-wall" role="menuitem" onClick={() => { close(); liveControlSessionHub.openDock('local'); }}>
+            {t('live_control.local_entry')}
+          </button>
         </>}
       />
     </>
