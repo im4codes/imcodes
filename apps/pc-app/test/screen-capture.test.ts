@@ -1046,6 +1046,7 @@ describe('PC App screen capture contract, controller, overlay, scope isolation &
       const ctrl = createPcAppScreenCaptureController({
         isTrustedSender: () => true,
         userDataDir: tmpDir,
+        getScreenPermissionStatus: () => 'granted',
         getActiveScope: () => activeScope,
         sendToRenderer: (_ch, payload) => {
           dispatchedReq = payload;
@@ -1162,6 +1163,7 @@ describe('PC App screen capture contract, controller, overlay, scope isolation &
       const ctrl = createPcAppScreenCaptureController({
         isTrustedSender: () => true,
         userDataDir: tmpDir,
+        getScreenPermissionStatus: () => 'granted',
         sendToRenderer: (_ch, payload) => {
           dispatchedReq = payload;
         },
@@ -1227,6 +1229,7 @@ describe('PC App screen capture contract, controller, overlay, scope isolation &
       platform: 'darwin',
       userDataDir: tmpDir,
       isTrustedSender: () => true,
+      getScreenPermissionStatus: () => 'granted',
       copyTextToClipboard: copyTextSpy,
       copyPngBufferToClipboard: copyPngSpy,
       showNotification: showNotificationSpy,

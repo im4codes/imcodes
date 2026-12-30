@@ -51,6 +51,7 @@ const CONFIG_FILE_NAME = 'screen-capture.json';
 const CAPTURES_DIR_NAME = 'captures';
 const MAC_SCREEN_CAPTURE_SETTINGS_URL =
   'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture';
+const SCREEN_PERMISSION_REGISTRATION_TIMEOUT_MS = 2_000;
 
 export interface GlobalShortcutLike {
   register: (accelerator: string, callback: () => void) => boolean;
@@ -87,6 +88,7 @@ export interface ScreenCaptureControllerDeps {
   sendToRenderer?: (channel: string, payload: unknown) => void;
   globalShortcut?: GlobalShortcutLike | null;
   getScreenPermissionStatus?: () => PcCapturePermissionStatus;
+  requestScreenPermissionRegistration?: () => Promise<void>;
   openExternalUrl?: (url: string) => Promise<void> | void;
   copyTextToClipboard?: (text: string) => Promise<void> | void;
   copyPngBufferToClipboard?: (buf: Buffer) => Promise<void> | void;
@@ -225,6 +227,7 @@ export function createPcAppScreenCaptureController(
   let lastRecordingPaused = false;
   let clipboardRetainedPath: string | null = null;
   let scopeGeneration = 0;
+  let rawRegistrationInFlight: Promise<void> | null = null;
 
   const activeStreams = new Map<string, ActiveRecordingStream>();
   const tempCaptures = new Map<string, TempCaptureEntry>();
@@ -354,8 +357,57 @@ export function createPcAppScreenCaptureController(
     return 'unknown';
   }
 
+  function triggerMacScreenPermissionRegistration(): Promise<void> {
+    if (platform !== 'darwin' || !deps.requestScreenPermissionRegistration) {
+      return Promise.resolve();
+    }
+    if (!rawRegistrationInFlight) {
+      let rawResult: Promise<void>;
+      try {
+        rawResult = Promise.resolve(deps.requestScreenPermissionRegistration());
+      } catch (err) {
+        rawResult = Promise.reject(err);
+      }
+      let probe!: Promise<void>;
+      probe = rawResult
+        .catch(() => {
+          // Expected when macOS denies initial probe; the call registers the app in TCC.
+        })
+        .finally(() => {
+          if (rawRegistrationInFlight === probe) {
+            rawRegistrationInFlight = null;
+          }
+        });
+      rawRegistrationInFlight = probe;
+    }
+    const activeProbe = rawRegistrationInFlight;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const timeout = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, SCREEN_PERMISSION_REGISTRATION_TIMEOUT_MS);
+      (timer as { unref?: () => void }).unref?.();
+    });
+    return Promise.race([activeProbe, timeout]).finally(() => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    });
+  }
+
+  async function ensureMacScreenPermission(): Promise<boolean> {
+    if (platform !== 'darwin') return true;
+    if (checkPermission() === 'granted') return true;
+    await triggerMacScreenPermissionRegistration();
+    return checkPermission() === 'granted';
+  }
+
   async function openPermissionSettings(): Promise<void> {
-    if (platform === 'darwin' && deps.openExternalUrl) {
+    if (platform !== 'darwin') return;
+    if (checkPermission() !== 'granted') {
+      await triggerMacScreenPermissionRegistration();
+      emitChanged();
+    }
+    if (deps.openExternalUrl) {
       await deps.openExternalUrl(MAC_SCREEN_CAPTURE_SETTINGS_URL);
     }
   }
@@ -965,7 +1017,7 @@ export function createPcAppScreenCaptureController(
   }
 
   async function startScreenshot(): Promise<PcScreenCaptureCommandResult> {
-    if (checkPermission() === 'denied') {
+    if (!(await ensureMacScreenPermission())) {
       lastError = 'screen_permission_denied';
       emitChanged();
       return { ok: false, error: 'screen_permission_denied', state: buildSnapshot() };
@@ -990,7 +1042,7 @@ export function createPcAppScreenCaptureController(
   }
 
   async function startRecording(): Promise<PcScreenCaptureCommandResult> {
-    if (checkPermission() === 'denied') {
+    if (!(await ensureMacScreenPermission())) {
       lastError = 'screen_permission_denied';
       emitChanged();
       return { ok: false, error: 'screen_permission_denied', state: buildSnapshot() };

@@ -383,6 +383,17 @@ export async function startPcApp(): Promise<void> {
           return 'unknown';
         }
       },
+      requestScreenPermissionRegistration: async () => {
+        if (process.platform !== 'darwin') return;
+        try {
+          await desktopCapturer.getSources({
+            types: ['screen'],
+            thumbnailSize: { width: 1, height: 1 },
+          });
+        } catch {
+          // Expected when macOS denies initial probe; the probe itself registers IM.codes.app in TCC.
+        }
+      },
       openExternalUrl: (url) => shell.openExternal(url),
       copyTextToClipboard: async (text) => {
         await clipboard.writeText(text);
