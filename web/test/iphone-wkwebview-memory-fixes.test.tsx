@@ -6,6 +6,7 @@ import {
   CHAT_IMAGE_CACHE_TTL_MS,
   CHAT_IMAGE_IDB_DB_NAME,
   CHAT_IMAGE_IDB_DB_VERSION,
+  CHAT_IMAGE_IDB_META_PRESENCE_PREFIX,
   CHAT_IMAGE_IDB_META_STORE_NAME,
   CHAT_IMAGE_IDB_STORE_NAME,
   CHAT_IMAGE_MOBILE_BACKGROUND_TRIM_LIMIT,
@@ -356,6 +357,61 @@ describe('iPhone WKWebView memory & IO fixes (tsk_ca3cc19f65)', () => {
     });
     expect(expiredRows.img).toBeUndefined();
     expect(expiredRows.meta).toBeUndefined();
+
+    // 4d. Cross-window eviction/deletion via an independent IDB connection (images + image_meta + presence marker)
+    // leaves original window memory intact; subsequent peek/touch AND revalidate MUST NOT resurrect orphan metadata
+    // and MUST NOT open `images`.
+    const crossTabKey = 'server:s1\0/repo/cross-tab-evicted.png';
+    await getCachedChatLocalImagePreview(
+      crossTabKey,
+      async () => ({ dataUrl: 'data:image/png;base64,Q1Q=', alt: 'ct.png', fileVersion: '4:ct' }),
+      t0 + 40 * 60 * 1000,
+    );
+    await __flushChatImageCacheWritesForTests();
+    const otherConn = await new Promise<IDBDatabase>((resolve, reject) => {
+      const req = indexedDB.open(CHAT_IMAGE_IDB_DB_NAME, CHAT_IMAGE_IDB_DB_VERSION);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    await new Promise<void>((resolve, reject) => {
+      const tx = otherConn.transaction([CHAT_IMAGE_IDB_STORE_NAME, CHAT_IMAGE_IDB_META_STORE_NAME], 'readwrite');
+      tx.objectStore(CHAT_IMAGE_IDB_STORE_NAME).delete(crossTabKey);
+      const metaStore = tx.objectStore(CHAT_IMAGE_IDB_META_STORE_NAME);
+      metaStore.delete(crossTabKey);
+      metaStore.delete(`${CHAT_IMAGE_IDB_META_PRESENCE_PREFIX}${crossTabKey}`);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    otherConn.close();
+
+    txLog.length = 0;
+    peekCachedChatLocalImagePreview(crossTabKey, t0 + 46 * 60 * 1000);
+    await __flushChatImageCacheWritesForTests();
+    expect(txLog.length).toBeGreaterThan(0);
+    expect(txLog.every((tx) => tx.stores.length === 1 && tx.stores[0] === CHAT_IMAGE_IDB_META_STORE_NAME)).toBe(true);
+
+    txLog.length = 0;
+    await revalidateCachedChatLocalImagePreview(
+      crossTabKey,
+      async () => ({ notModified: true, fileVersion: '4:ct' }),
+      t0 + 47 * 60 * 1000,
+      { force: true },
+    );
+    await __flushChatImageCacheWritesForTests();
+    expect(txLog.length).toBeGreaterThan(0);
+    expect(txLog.every((tx) => tx.stores.length === 1 && tx.stores[0] === CHAT_IMAGE_IDB_META_STORE_NAME)).toBe(true);
+
+    const crossTabRows = await new Promise<{ img: unknown; meta: unknown; presence: unknown }>((resolve, reject) => {
+      const tx = db.transaction([CHAT_IMAGE_IDB_STORE_NAME, CHAT_IMAGE_IDB_META_STORE_NAME], 'readonly');
+      const imgReq = tx.objectStore(CHAT_IMAGE_IDB_STORE_NAME).get(crossTabKey);
+      const metaReq = tx.objectStore(CHAT_IMAGE_IDB_META_STORE_NAME).get(crossTabKey);
+      const presenceReq = tx.objectStore(CHAT_IMAGE_IDB_META_STORE_NAME).get(`${CHAT_IMAGE_IDB_META_PRESENCE_PREFIX}${crossTabKey}`);
+      tx.oncomplete = () => resolve({ img: imgReq.result, meta: metaReq.result, presence: presenceReq.result });
+      tx.onerror = () => reject(tx.error);
+    });
+    expect(crossTabRows.img).toBeUndefined();
+    expect(crossTabRows.meta).toBeUndefined();
+    expect(crossTabRows.presence).toBeUndefined();
     db.close();
   });
 
