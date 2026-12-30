@@ -126,11 +126,20 @@ const {
   closeDesktopAskNotificationSpy: vi.fn(() => 0),
   dismissCtxRef: {
     current: null as {
+      serverId?: string;
       closedQuestions: ReadonlyMap<string, string> | undefined;
       submittedAnswers?: ReadonlyMap<string, string>;
       authoritativeQuestions?: ReadonlySet<string>;
       dismiss?: (sessionName: string, toolUseId: string, eventId: string) => void;
       dismissInline?: (sessionName: string, toolUseId: string, eventId: string) => void;
+      resolveForServer?: (serverId: string | undefined, accountUserId?: string | null) => {
+        serverId: string;
+        closedQuestions: ReadonlyMap<string, string> | undefined;
+        submittedAnswers?: ReadonlyMap<string, string>;
+        authoritativeQuestions?: ReadonlySet<string>;
+        dismiss: (sessionName: string, toolUseId: string, eventId: string) => void;
+        dismissInline?: (sessionName: string, toolUseId: string, eventId: string) => void;
+      } | null;
       reconcile?: (sessionName: string, snapshot: unknown) => void;
     } | null,
   },
@@ -450,11 +459,13 @@ vi.mock('../src/components/SessionPane.js', () => ({
     const ctx = useContext(AskQuestionDismissContext);
     dismissCtxRef.current = ctx
       ? {
+          serverId: ctx.serverId,
           closedQuestions: ctx.closedQuestions,
           submittedAnswers: ctx.submittedAnswers,
           authoritativeQuestions: ctx.authoritativeQuestions,
           dismiss: ctx.dismiss,
           dismissInline: ctx.dismissInline,
+          resolveForServer: ctx.resolveForServer,
           reconcile: props.onReconcilePendingQuestions,
         }
       : null;
@@ -1880,5 +1891,67 @@ describe('find-pending-question & WsClient cross-device helpers', () => {
     } finally {
       (globalThis as Record<string, unknown>).Capacitor = prevCapacitor;
     }
+  });
+
+  it('refreshes secondary server resolveForServer cache immediately without switching servers, persists hash-only answer text, and isolates different accounts on the same serverId', async () => {
+    globalTaskAskResolvedListeners.clear();
+    const { App } = await import('../src/app.js');
+    render(<App />);
+    await waitFor(() => expect(wsInstances.length).toBeGreaterThan(0));
+    await waitFor(() => expect(globalTaskAskResolvedListeners.size).toBeGreaterThan(0));
+    await waitFor(() => expect(dismissCtxRef.current?.resolveForServer).toBeTypeOf('function'));
+
+    // Prime secondary server srv-b cache while empty (user stays on srv-a).
+    const initialCtx = dismissCtxRef.current!;
+    expect(initialCtx.serverId).toBe('srv-a');
+    const initialB = initialCtx.resolveForServer!('srv-b', 'user-a');
+    const keyB = getPendingQuestionKey('deck_b_brain', 'tu-b-live', 'evt-b-live');
+    expect(initialB?.closedQuestions?.has(keyB)).toBe(false);
+    expect(initialB?.submittedAnswers?.get(keyB)).toBeUndefined();
+
+    // Secondary server srv-b receives a live resolution AND a hash-only resolution carrying answer text.
+    const hugeEventId = `evt_${'h'.repeat(600)}`;
+    const hash = hashAskQuestionEventIdSync(hugeEventId);
+    const hashKey = getPendingQuestionEventHashKey('deck_b_brain', hash);
+    act(() => {
+      for (const listener of [...globalTaskAskResolvedListeners]) {
+        listener({
+          type: ASK_ANSWER_RESOLVED_MSG,
+          serverId: 'srv-b',
+          sessionName: 'deck_b_brain',
+          toolUseId: 'tu-b-live',
+          eventId: 'evt-b-live',
+          answer: 'Deploy Blue',
+          disposition: 'answered',
+          resolvedAt: Date.now(),
+        });
+        listener({
+          type: ASK_ANSWER_RESOLVED_MSG,
+          serverId: 'srv-b',
+          sessionName: 'deck_b_brain',
+          questionEventIdHash: hash,
+          answer: 'Oversized Choice',
+          disposition: 'answered',
+          resolvedAt: Date.now(),
+        });
+      }
+    });
+
+    // Without switching away from srv-a, srv-b's resolved context MUST invalidate and show both answers.
+    await waitFor(() => {
+      const updatedB = dismissCtxRef.current?.resolveForServer?.('srv-b', 'user-a');
+      expect(updatedB?.closedQuestions?.get(keyB)).toBe('answered');
+      expect(updatedB?.submittedAnswers?.get(keyB)).toBe('Deploy Blue');
+      expect(updatedB?.closedQuestions?.get(hashKey)).toBe('answered');
+      expect(updatedB?.submittedAnswers?.get(hashKey)).toBe('Oversized Choice');
+      expect(updatedB?.authoritativeQuestions?.has(hashKey)).toBe(true);
+    });
+    expect(dismissCtxRef.current?.serverId).toBe('srv-a');
+
+    // Same serverId (srv-b) under a DIFFERENT accountUserId MUST remain isolated.
+    const otherAccountB = dismissCtxRef.current?.resolveForServer?.('srv-b', 'user-other');
+    expect(otherAccountB?.closedQuestions?.has(keyB)).toBe(false);
+    expect(otherAccountB?.submittedAnswers?.get(keyB)).toBeUndefined();
+    expect(otherAccountB?.submittedAnswers?.get(hashKey)).toBeUndefined();
   });
 });

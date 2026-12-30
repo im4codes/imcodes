@@ -635,6 +635,13 @@ import { isWorkerSessionName } from '../../../shared/session-scope.js';
 import { isKnownTestSessionLike } from '../../../shared/test-session-guard.js';
 import { encodeAskQuestionEventIdFields } from '../util/ask-question-event-id.js';
 import {
+  ASK_QUESTION_RESOLUTION_MAX_ROWS_PER_SERVER,
+  loadAskQuestionResolutionsForServer,
+  mergeAskQuestionResolutionEntry,
+  mergeHydratedAskQuestionResolutions,
+  upsertAskQuestionResolution,
+} from './ask-question-resolution-store.js';
+import {
   ASK_QUESTION_PUSH_RECOMMENDED_ANSWER_MAX_BYTES,
   ASK_QUESTION_PUSH_RECOMMENDED_LABEL_MAX_CHARS,
   ASK_QUESTION_PUSH_TOOL_USE_ID_MAX_CHARS,
@@ -4548,6 +4555,9 @@ export class WsBridge {
     item: AskAnswerResolvedItem;
     incognito: boolean;
   }>();
+  private hydratedAskResolutionsDb: Database | null = null;
+  private askResolutionsHydrationPromise: Promise<boolean> | null = null;
+  private askResolutionsHydrationDb: Database | null = null;
   private readonly activeTaskParticipantsByTaskId = new Map<string, {
     executor?: string;
     auditor?: string;
@@ -13727,34 +13737,49 @@ export class WsBridge {
       ?? existing?.item.questionEventIdHash
       ?? encodedResolvedEventId.questionEventIdHash;
     const mergedToolUseId = resolvedToolUseId ?? existing?.item.toolUseId;
-    const mergedItem: AskAnswerResolvedItem = {
-      sessionName: item.sessionName,
-      ...(mergedToolUseId ? { toolUseId: mergedToolUseId } : {}),
-      ...(mergedEventId ? { eventId: mergedEventId } : {}),
-      ...(mergedQuestionEventIdHash ? { questionEventIdHash: mergedQuestionEventIdHash } : {}),
-      ...(item.answer !== undefined
-        ? { answer: item.answer }
-        : (existing?.item.answer !== undefined ? { answer: existing.item.answer } : {})),
-      disposition: item.disposition,
-      resolvedAt: item.resolvedAt,
-    };
+    const mergedEntry = mergeAskQuestionResolutionEntry(
+      existing,
+      {
+        sessionName: item.sessionName,
+        ...(mergedToolUseId ? { toolUseId: mergedToolUseId } : {}),
+        ...(mergedEventId ? { eventId: mergedEventId } : {}),
+        ...(mergedQuestionEventIdHash ? { questionEventIdHash: mergedQuestionEventIdHash } : {}),
+        ...(item.answer !== undefined ? { answer: item.answer } : {}),
+        disposition: item.disposition,
+        resolvedAt: item.resolvedAt,
+      },
+      isPrivate,
+    );
+    const mergedItem = mergedEntry.item;
+    const mergedIncognito = mergedEntry.incognito;
     if (existingMatch && existingMatch.cacheKey !== cacheKey) {
       this.resolvedAskQuestions.delete(existingMatch.cacheKey);
     }
     this.resolvedAskQuestions.delete(cacheKey);
-    this.resolvedAskQuestions.set(cacheKey, { item: mergedItem, incognito: isPrivate });
-    while (this.resolvedAskQuestions.size > 256) {
+    this.resolvedAskQuestions.set(cacheKey, mergedEntry);
+    while (this.resolvedAskQuestions.size > ASK_QUESTION_RESOLUTION_MAX_ROWS_PER_SERVER) {
       const oldest = this.resolvedAskQuestions.keys().next().value;
       if (oldest === undefined) break;
       this.resolvedAskQuestions.delete(oldest);
     }
-    if (!isPrivate && this.clearPendingLiveActivityQuestionState(item.sessionName, {
+    if (!mergedIncognito && this.clearPendingLiveActivityQuestionState(item.sessionName, {
       ...(mergedItem.toolUseId ? { toolUseId: mergedItem.toolUseId } : {}),
       ...(mergedItem.eventId ? { eventId: mergedItem.eventId } : {}),
     })) {
       this.maybeScheduleLiveActivityUpdate();
     }
     if (this.daemonClaimState === SERVER_CLAIM_STATE.UNCLAIMED) return;
+    if (this.db) {
+      void upsertAskQuestionResolution(
+        this.db,
+        this.serverId,
+        trackKey,
+        mergedItem,
+        mergedIncognito,
+      ).catch((err) => {
+        logger.warn({ serverId: this.serverId, err }, 'Failed to persist ask.answer.resolved');
+      });
+    }
     const msgObj: Record<string, unknown> = {
       type: ASK_ANSWER_RESOLVED_MSG,
       ...mergedItem,
@@ -13764,7 +13789,7 @@ export class WsBridge {
     for (const bs of this.browserSockets) {
       if (this.controlledTargetBrowserSockets.has(bs)) continue;
       if (this.browserShareStates.has(bs)) {
-        if (isPrivate) continue;
+        if (mergedIncognito) continue;
         const outgoing = filterForSocket(bs);
         if (!outgoing) continue;
         try {
@@ -13774,7 +13799,7 @@ export class WsBridge {
         }
         continue;
       }
-      if (isPrivate && !this.isOwnerBrowserSocket(bs, this.browserUserIds.get(bs))) continue;
+      if (mergedIncognito && !this.isOwnerBrowserSocket(bs, this.browserUserIds.get(bs))) continue;
       try {
         safeSend(bs, rawJson);
       } catch {
@@ -13784,12 +13809,12 @@ export class WsBridge {
     void globalTaskHub.notifyAskAnswerResolved(this.db ?? null, {
       serverId: this.serverId,
       ...(this.daemonOwnerUserId ? { ownerUserId: this.daemonOwnerUserId } : {}),
-      isPrivate,
+      isPrivate: mergedIncognito,
       item: mergedItem,
     }).catch((err) => {
       logger.warn({ serverId: this.serverId, err }, 'Failed to broadcast ask.answer.resolved via globalTaskHub');
     });
-    if (!isPrivate && this.db && this.pushEnv && this.daemonOwnerUserId) {
+    if (!mergedIncognito && this.db && this.pushEnv && this.daemonOwnerUserId) {
       const targetDb = this.db;
       const pushEnv = this.pushEnv;
       const ownerUserId = this.daemonOwnerUserId;
@@ -13812,7 +13837,43 @@ export class WsBridge {
     }
   }
 
-  private sendAskResolvedSnapshot(ws: WebSocket, sendFn: (json: string) => void): void {
+  private ensureAskResolutionsHydrated(db: Database): Promise<boolean> {
+    if (this.hydratedAskResolutionsDb === db) {
+      return Promise.resolve(false);
+    }
+    if (this.askResolutionsHydrationPromise && this.askResolutionsHydrationDb === db) {
+      return this.askResolutionsHydrationPromise;
+    }
+    const promise: Promise<boolean> = (async (): Promise<boolean> => {
+      try {
+        const persisted = await loadAskQuestionResolutionsForServer(db, this.serverId, {
+          limit: ASK_QUESTION_RESOLUTION_MAX_ROWS_PER_SERVER,
+        });
+        if (this.disposed) return false;
+        this.hydratedAskResolutionsDb = db;
+        return mergeHydratedAskQuestionResolutions(
+          this.resolvedAskQuestions,
+          persisted,
+          ASK_QUESTION_RESOLUTION_MAX_ROWS_PER_SERVER,
+        );
+      } catch (err) {
+        logger.warn({ serverId: this.serverId, err }, 'Failed to hydrate persisted ask.answer.resolved rows');
+        return false;
+      } finally {
+        queueMicrotask(() => {
+          if (this.askResolutionsHydrationPromise === promise) {
+            this.askResolutionsHydrationPromise = null;
+            this.askResolutionsHydrationDb = null;
+          }
+        });
+      }
+    })();
+    this.askResolutionsHydrationPromise = promise;
+    this.askResolutionsHydrationDb = db;
+    return promise;
+  }
+
+  private sendAskResolvedSnapshotNow(ws: WebSocket, sendFn: (json: string) => void): void {
     if (this.daemonClaimState === SERVER_CLAIM_STATE.UNCLAIMED) return;
     if (this.controlledTargetBrowserSockets.has(ws) || this.resolvedAskQuestions.size === 0) return;
     const isShare = this.browserShareStates.has(ws);
@@ -13835,6 +13896,25 @@ export class WsBridge {
       return;
     }
     sendFn(rawJson);
+  }
+
+  private sendAskResolvedSnapshot(ws: WebSocket, sendFn: (json: string) => void): void {
+    if (this.daemonClaimState === SERVER_CLAIM_STATE.UNCLAIMED) return;
+    if (this.controlledTargetBrowserSockets.has(ws)) return;
+    if (this.db && this.hydratedAskResolutionsDb !== this.db) {
+      if (this.resolvedAskQuestions.size > 0) {
+        this.sendAskResolvedSnapshotNow(ws, sendFn);
+      }
+      const targetDb = this.db;
+      void this.ensureAskResolutionsHydrated(targetDb).then((hydratedAny) => {
+        if (!hydratedAny || this.disposed) return;
+        if (!this.browserSockets.has(ws) || ws.readyState !== WebSocket.OPEN) return;
+        if (this.controlledTargetBrowserSockets.has(ws)) return;
+        this.sendAskResolvedSnapshotNow(ws, (json) => safeSend(ws, json));
+      });
+      return;
+    }
+    this.sendAskResolvedSnapshotNow(ws, sendFn);
   }
 
   private maybeScheduleLiveActivityUpdate(options?: { reason?: LiveActivityUpdateReason }): void {

@@ -2328,6 +2328,7 @@ describe('handleWebCommand transport queue behavior (provider models & ask promo
         type: ASK_ANSWER_COMMAND,
         sessionName: 'deck_transport_brain',
         toolUseId,
+        eventId: 'evt_ag_cached_live_1',
         commandId: 'cmd-ag-cached-live',
         answer: 'Route 1',
       }, serverLink as any);
@@ -2336,6 +2337,7 @@ describe('handleWebCommand transport queue behavior (provider models & ask promo
         askAnswer: true,
         askAsyncAnswer: true,
         askToolUseId: toolUseId,
+        askQuestionEventId: 'evt_ag_cached_live_1',
         askAnswerCommandId: 'cmd-ag-cached-live',
         deliveryMode: 'append',
         timelineCommitted: true,

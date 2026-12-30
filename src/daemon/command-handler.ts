@@ -11710,6 +11710,7 @@ async function deliverAskAnswer(
       askAnswer: true,
       askAsyncAnswer: true,
       ...(toolUseId ? { askToolUseId: toolUseId } : {}),
+      ...(eventId ? { askQuestionEventId: eventId } : {}),
       ...(commandId ? { askAnswerCommandId: commandId } : {}),
       // Ordinary native append respects synchronous-question fences and
       // queues on unsupported/stale admission without cancelling any turn.

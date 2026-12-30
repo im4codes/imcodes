@@ -61,14 +61,38 @@ export function shouldDismissBlockingQuestionOnUserMessage(
 
 export type AskQuestionDisposition = 'dismissed' | 'inline_dismissed' | 'answered';
 
-export const AskQuestionDismissContext = createContext<{
+export interface ScopedAskQuestionDismissal {
   serverId: string;
   closedQuestions: ReadonlyMap<string, AskQuestionDisposition> | undefined;
   submittedAnswers?: ReadonlyMap<string, string>;
   authoritativeQuestions?: ReadonlySet<string>;
   dismiss: (sessionName: string, toolUseId: string, eventId: string) => void;
   dismissInline?: (sessionName: string, toolUseId: string, eventId: string) => void;
-} | null>(null);
+}
+
+export interface AskQuestionDismissContextValue extends ScopedAskQuestionDismissal {
+  /**
+   * Optional per-server resolver used by multi-server / Aggregate Workspace panes
+   * whose `serverId` differs from the currently active `selectedServerId`.
+   */
+  resolveForServer?: (
+    serverId: string | undefined,
+    accountUserId?: string | null,
+  ) => ScopedAskQuestionDismissal | null;
+}
+
+export const AskQuestionDismissContext = createContext<AskQuestionDismissContextValue | null>(null);
+
+/** Resolve the scoped ask-question dismissal state for a specific pane `serverId` (and optional `accountUserId`). */
+export function resolveAskQuestionDismissalForServer(
+  ctx: AskQuestionDismissContextValue | null,
+  serverId: string | undefined,
+  accountUserId?: string | null,
+): ScopedAskQuestionDismissal | null {
+  if (!ctx || !serverId) return null;
+  if (ctx.resolveForServer) return ctx.resolveForServer(serverId, accountUserId);
+  return ctx.serverId === serverId ? ctx : null;
+}
 
 /** Canonical per-session composite identity key for pending AskUserQuestion cards. */
 export function getPendingQuestionKey(sessionName: string, toolUseId: string, eventId?: string): string {
@@ -108,6 +132,27 @@ export function isOversizedAskQuestionEventId(rawEventId: string | undefined): b
 }
 
 /**
+ * Look up a per-question map entry by direct cardKey, falling back to the
+ * `eventHash:` key only for oversized eventId-only questions (no `toolUseId`, >512 UTF-8 bytes).
+ */
+export function getPendingQuestionMapValue<T>(
+  map: ReadonlyMap<string, T> | undefined,
+  sessionName: string,
+  toolUseId: string,
+  eventId?: string,
+): T | undefined {
+  if (!map || map.size === 0) return undefined;
+  const direct = map.get(getPendingQuestionKey(sessionName, toolUseId, eventId));
+  if (direct !== undefined) return direct;
+  const trimmedToolId = toolUseId.trim();
+  const trimmedEventId = typeof eventId === 'string' ? eventId.trim() : '';
+  if (!trimmedToolId && trimmedEventId && isOversizedAskQuestionEventId(trimmedEventId)) {
+    return map.get(getPendingQuestionEventHashKey(sessionName, hashAskQuestionEventIdSync(trimmedEventId)));
+  }
+  return undefined;
+}
+
+/**
  * Look up a question's closure disposition by direct cardKey, falling back to the
  * `eventHash:` key only for oversized eventId-only questions (no `toolUseId`, >512 UTF-8 bytes).
  */
@@ -117,15 +162,7 @@ export function getPendingQuestionClosureDisposition(
   toolUseId: string,
   eventId?: string,
 ): AskQuestionDisposition | undefined {
-  if (!closedQuestions || closedQuestions.size === 0) return undefined;
-  const direct = closedQuestions.get(getPendingQuestionKey(sessionName, toolUseId, eventId));
-  if (direct) return direct;
-  const trimmedToolId = toolUseId.trim();
-  const trimmedEventId = typeof eventId === 'string' ? eventId.trim() : '';
-  if (!trimmedToolId && trimmedEventId && isOversizedAskQuestionEventId(trimmedEventId)) {
-    return closedQuestions.get(getPendingQuestionEventHashKey(sessionName, hashAskQuestionEventIdSync(trimmedEventId)));
-  }
-  return undefined;
+  return getPendingQuestionMapValue(closedQuestions, sessionName, toolUseId, eventId);
 }
 
 /** True when `set` contains the question's direct cardKey or its oversized eventId-only `eventHash:` key. */

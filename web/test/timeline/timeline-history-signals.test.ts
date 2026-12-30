@@ -365,4 +365,111 @@ describe('timeline-history-meta & timeline-history-signals', () => {
     expect(sigFinal.sdkAgentEvents).toBe(sig.sdkAgentEvents);
     expect(deriveSdkSubagentStatusRows(sigFinal.sdkAgentEvents, now)).toEqual(deriveSdkSubagentStatusRows(timelineFinal, now));
   });
+
+  it('retires pendingAsyncAskEntries on askQuestionEventId-only and structured unattributed visible human replies incrementally', () => {
+    const qByEventOnly = makeEvent(0, {
+      eventId: 'ask-evt-only-1',
+      type: 'ask.question',
+      payload: {
+        nonBlocking: true,
+        questions: [{ question: 'Pick env?', options: [{ label: 'Staging' }, { label: 'Prod' }] }],
+      },
+    });
+    const qStructured = makeEvent(1, {
+      eventId: 'ask-structured-1',
+      type: 'ask.question',
+      payload: {
+        toolUseId: 'tu-struct-1',
+        nonBlocking: true,
+        questions: [{ header: 'Deploy', question: 'Mode?', options: [{ label: 'Canary' }, { label: 'Full' }] }],
+      },
+    });
+
+    let timeline = markTimelineHistoryReset([qByEventOnly, qStructured]);
+    let signals = evaluateTimelineHistorySignals(null, 'deck_signals', timeline);
+    expect(signals.pendingAsyncAskEntries.map((e) => e.event.eventId)).toEqual([
+      'ask-evt-only-1',
+      'ask-structured-1',
+    ]);
+
+    // Streaming assistant chunk must preserve pendingAsyncAskEntries & askLifecycleEntries reference.
+    const streamChunk = makeEvent(2, {
+      eventId: 'asst-stream-1',
+      type: 'assistant.text',
+      payload: { text: 'working...', streaming: true },
+    });
+    timeline = markTimelineTailUpdate(timeline, [...timeline, streamChunk], timeline.length);
+    const signalsAfterStream = evaluateTimelineHistorySignals(signals, 'deck_signals', timeline);
+    expect(signalsAfterStream.askLifecycleEntries).toBe(signals.askLifecycleEntries);
+    expect(signalsAfterStream.pendingAsyncAskEntries).toBe(signals.pendingAsyncAskEntries);
+    signals = signalsAfterStream;
+
+    // Explicit askQuestionEventId-only reply (no askToolUseId) retires ask-evt-only-1 incrementally.
+    const replyByEventId = makeEvent(3, {
+      eventId: 'u-evt-only-1',
+      type: 'user.message',
+      source: 'user',
+      payload: { text: 'Staging', askQuestionEventId: 'ask-evt-only-1' },
+    });
+    timeline = markTimelineTailUpdate(timeline, [...timeline, replyByEventId], timeline.length);
+    signals = evaluateTimelineHistorySignals(signals, 'deck_signals', timeline);
+    expect(signals.pendingAsyncAskEntries.map((e) => e.event.eventId)).toEqual(['ask-structured-1']);
+
+    // Unattributed visible human reply matching structured [Header] format retires ask-structured-1 incrementally.
+    const structuredReply = makeEvent(4, {
+      eventId: 'u-structured-1',
+      type: 'user.message',
+      source: 'user',
+      payload: { text: '[Deploy] Canary' },
+    });
+    timeline = markTimelineTailUpdate(timeline, [...timeline, structuredReply], timeline.length);
+    signals = evaluateTimelineHistorySignals(signals, 'deck_signals', timeline);
+    expect(signals.pendingAsyncAskEntries).toEqual([]);
+  });
+
+  it('keeps 5,000-event streaming tail updates O(1) with zero prefix reads and preserves askLifecycleEntries reference', () => {
+    const seed = Array.from({ length: 5_000 }, (_, i) => (
+      i === 10
+        ? makeEvent(i, {
+            eventId: 'old-ask-perf',
+            type: 'ask.question',
+            payload: {
+              toolUseId: 'tu-perf-1',
+              nonBlocking: true,
+              questions: [{ question: 'Perf check?', options: [{ label: 'Go' }] }],
+            },
+          })
+        : makeEvent(i, {
+            type: i % 5 === 0 ? 'user.message' : 'assistant.text',
+            payload: { text: `entry-${i}` },
+          })
+    ));
+    let current = markTimelineHistoryReset(seed);
+    let signals = evaluateTimelineHistorySignals(null, 'deck_signals', current);
+    expect(signals.pendingAsyncAskEntries).toHaveLength(1);
+
+    let prefixReads = 0;
+    const nextArr = [...current];
+    nextArr[4_999] = makeEvent(4_999, {
+      type: 'assistant.text',
+      payload: { text: 'streaming chunk delta', streaming: true },
+    });
+    const proxy = new Proxy(nextArr, {
+      get(target, prop, receiver) {
+        if (typeof prop === 'string' && /^\d+$/.test(prop) && Number(prop) < 4_990) {
+          prefixReads += 1;
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    markTimelineTailUpdate(current, proxy, 4_999);
+    const t0 = performance.now();
+    const nextSignals = evaluateTimelineHistorySignals(signals, 'deck_signals', proxy);
+    const elapsedMs = performance.now() - t0;
+
+    expect(prefixReads).toBe(0);
+    expect(nextSignals.askLifecycleEntries).toBe(signals.askLifecycleEntries);
+    expect(nextSignals.pendingAsyncAskEntries).toBe(signals.pendingAsyncAskEntries);
+    expect(elapsedMs).toBeLessThan(20);
+  });
 });

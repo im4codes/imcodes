@@ -401,7 +401,9 @@ import {
   removePersistedBlockingAskSuppression,
   shouldDismissBlockingQuestionOnUserMessage,
   shouldDismissPendingQuestion,
+  type AskQuestionDismissContextValue,
   type AskQuestionDisposition,
+  type ScopedAskQuestionDismissal,
 } from './ask-question-dismiss.js';
 import { AskAnswerTracker, type AskAnswerFailure } from './ask-answer-tracker.js';
 import { AskAnswerFailedDialog } from './components/AskAnswerFailedDialog.js';
@@ -13474,14 +13476,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     deferRevUpdate = false,
     authoritative = false,
     accountUserIdOverride?: string | null,
+    cardKeyOverride?: string,
   ): void => {
     const resolvedAccountUserId = accountUserIdOverride !== undefined
       ? accountUserIdOverride
       : activeAskAccountUserIdRef.current;
     const scope = buildAskQuestionDismissScope(resolvedAccountUserId, serverId);
     const trimmed = answer.trim();
-    if (!scope || !trimmed || !hasPendingQuestionIdentity(toolUseId, eventId)) return;
-    const cardKey = getPendingQuestionKey(sessionName, toolUseId, eventId);
+    const cardKey = cardKeyOverride?.trim()
+      || (hasPendingQuestionIdentity(toolUseId, eventId) ? getPendingQuestionKey(sessionName, toolUseId, eventId) : '');
+    if (!scope || !trimmed || !cardKey) return;
     let changed = false;
     if (authoritative) {
       const authSet = authoritativeQuestionsRef.current.get(scope);
@@ -13741,15 +13745,29 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     // only matching oversized eventId-only open cards without writing a `no-id` cardKey.
     if (!hasInlineIdentity) {
       const hashCardKey = getPendingQuestionEventHashKey(resolvedSessionName, resolvedQuestionEventIdHash);
-      markAuthoritativeQuestion(
-        resolvedServerId,
-        resolvedSessionName,
-        '',
-        undefined,
-        true,
-        effectiveAccountUserId,
-        hashCardKey,
-      );
+      if (disposition === 'answered' && resolvedAnswer) {
+        recordSubmittedQuestionAnswer(
+          resolvedServerId,
+          resolvedSessionName,
+          '',
+          undefined,
+          resolvedAnswer,
+          true,
+          true,
+          effectiveAccountUserId,
+          hashCardKey,
+        );
+      } else {
+        markAuthoritativeQuestion(
+          resolvedServerId,
+          resolvedSessionName,
+          '',
+          undefined,
+          true,
+          effectiveAccountUserId,
+          hashCardKey,
+        );
+      }
       recordQuestionClosures(
         resolvedSessionName,
         [hashCardKey],
@@ -13870,9 +13888,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   useEffect(() => {
     if (!auth) return;
     const sourceAccountUserId = auth.userId ?? null;
-    return globalTaskModeStore.subscribeAskAnswerResolved((frame) => {
+    const unsubGlobalTask = globalTaskModeStore.subscribeAskAnswerResolved((frame) => {
       applyResolvedAskQuestionRef.current(frame.serverId, frame, sourceAccountUserId);
     });
+    aggregateWsPool.setAskResolvedListener((serverId, item, explicitAccountUserId) => {
+      applyResolvedAskQuestionRef.current(serverId, item, explicitAccountUserId ?? authRef.current?.userId ?? null);
+    });
+    return () => {
+      unsubGlobalTask();
+      aggregateWsPool.setAskResolvedListener(null);
+    };
   }, [auth]);
 
   const cancelPendingQuestion = useStableCallback((
@@ -14940,20 +14965,89 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [selectedServerId, activeAskAccountUserId, dismissedQuestionsRev, getAuthoritativeQuestionsForServer],
   );
-  const askQuestionDismissal = useMemo(() => selectedServerId ? {
-    serverId: selectedServerId,
+  const askQuestionDismissal = useMemo<AskQuestionDismissContextValue | null>(() => {
+    if (!selectedServerId) return null;
+    const scopedCache = new Map<string, ScopedAskQuestionDismissal>();
+    const contextValue: AskQuestionDismissContextValue = {
+      serverId: selectedServerId,
+      closedQuestions,
+      submittedAnswers,
+      authoritativeQuestions,
+      dismiss: (sessionName: string, toolUseId: string, eventId: string) => {
+        if (selectedServerIdRef.current === selectedServerId) {
+          dismissPendingQuestionCard(sessionName, toolUseId, eventId);
+        }
+      },
+      dismissInline: (sessionName: string, toolUseId: string, eventId: string) => {
+        cancelPendingQuestion(sessionName, toolUseId, eventId, { guardServerId: selectedServerId });
+      },
+      resolveForServer: (targetServerId: string | undefined, accountUserId?: string | null) => {
+        const sid = typeof targetServerId === 'string' ? targetServerId.trim() : '';
+        if (!sid) return null;
+        const resolvedAccountUserId = (typeof accountUserId === 'string' && accountUserId.trim())
+          ? accountUserId.trim()
+          : (sid === selectedServerId
+              ? activeAskAccountUserId
+              : (ownedServerIdsRef.current.has(sid)
+                  ? (authRef.current?.userId ?? null)
+                  : (serversRef.current.find((srv) => srv.id === sid)?.accountUserId ?? authRef.current?.userId ?? null)));
+        if (sid === selectedServerId && (resolvedAccountUserId ?? null) === (activeAskAccountUserId ?? null)) {
+          return contextValue;
+        }
+        const cacheKey = `${resolvedAccountUserId ?? ''}\0${sid}`;
+        const cached = scopedCache.get(cacheKey);
+        if (cached) return cached;
+        const scoped: ScopedAskQuestionDismissal = {
+          serverId: sid,
+          closedQuestions: getDismissedQuestionsForServer(sid, resolvedAccountUserId),
+          submittedAnswers: getSubmittedAnswersForServer(sid, resolvedAccountUserId),
+          authoritativeQuestions: getAuthoritativeQuestionsForServer(sid, resolvedAccountUserId),
+          dismiss: (sessionName: string, toolUseId: string, eventId: string) => {
+            if (selectedServerIdRef.current === sid && (activeAskAccountUserIdRef.current ?? null) === (resolvedAccountUserId ?? null)) {
+              dismissPendingQuestionCard(sessionName, toolUseId, eventId);
+              return;
+            }
+            if (!hasPendingQuestionIdentity(toolUseId, eventId)) return;
+            const cardKey = getPendingQuestionKey(sessionName, toolUseId, eventId);
+            recordQuestionClosures(sessionName, [cardKey], 'dismissed', false, sid, resolvedAccountUserId);
+          },
+          dismissInline: (sessionName: string, toolUseId: string, eventId: string) => {
+            if (selectedServerIdRef.current === sid && (activeAskAccountUserIdRef.current ?? null) === (resolvedAccountUserId ?? null)) {
+              cancelPendingQuestion(sessionName, toolUseId, eventId, { guardServerId: sid });
+              return;
+            }
+            const trimmedToolUseId = toolUseId.trim();
+            const trimmedEventId = typeof eventId === 'string' ? eventId.trim() : '';
+            if (!hasPendingQuestionIdentity(trimmedToolUseId, trimmedEventId || undefined)) return;
+            const wsAccountUserId = ownedServerIdsRef.current.has(sid) ? null : resolvedAccountUserId;
+            getCurrentBoundWs(sid, { accountUserId: wsAccountUserId, isShare: false })?.sendAskCancel(sessionName, {
+              ...(trimmedToolUseId ? { toolUseId: trimmedToolUseId } : {}),
+              ...(trimmedEventId ? { eventId: trimmedEventId } : {}),
+            });
+            const cardKey = getPendingQuestionKey(sessionName, trimmedToolUseId, trimmedEventId || undefined);
+            recordQuestionClosures(sessionName, [cardKey], 'inline_dismissed', false, sid, resolvedAccountUserId);
+          },
+        };
+        scopedCache.set(cacheKey, scoped);
+        return scoped;
+      },
+    };
+    return contextValue;
+  }, [
+    selectedServerId,
+    activeAskAccountUserId,
+    dismissedQuestionsRev,
     closedQuestions,
     submittedAnswers,
     authoritativeQuestions,
-    dismiss: (sessionName: string, toolUseId: string, eventId: string) => {
-      if (selectedServerIdRef.current === selectedServerId) {
-        dismissPendingQuestionCard(sessionName, toolUseId, eventId);
-      }
-    },
-    dismissInline: (sessionName: string, toolUseId: string, eventId: string) => {
-      cancelPendingQuestion(sessionName, toolUseId, eventId, { guardServerId: selectedServerId });
-    },
-  } : null, [selectedServerId, closedQuestions, submittedAnswers, authoritativeQuestions, dismissPendingQuestionCard, cancelPendingQuestion]);
+    getDismissedQuestionsForServer,
+    getSubmittedAnswersForServer,
+    getAuthoritativeQuestionsForServer,
+    dismissPendingQuestionCard,
+    cancelPendingQuestion,
+    recordQuestionClosures,
+    getCurrentBoundWs,
+  ]);
 
   const selectedCompanionInvalidated = Boolean(
     selectedServerId
@@ -15127,6 +15221,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         const isReconnect = hasOpenedMainSocket;
         hasOpenedMainSocket = true;
         notifyQuickDataReconnect({ isReconnect });
+        if (isReconnect) {
+          ws.requestAskResolvedSnapshot?.();
+        }
       }
       if (msg.type === 'share.role_changed') {
         const currentTarget = selectedShareTargetRef.current;

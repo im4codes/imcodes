@@ -9,6 +9,11 @@
  * snapshots and never call `App()` `setState` (preserving WKWebView render
  * isolation).
  */
+import {
+  ASK_ANSWER_RESOLVED_MSG,
+  ASK_ANSWER_RESOLVED_SNAPSHOT_MSG,
+  type AskAnswerResolvedItem,
+} from '@shared/ask-answer.js';
 import { DAEMON_MSG } from '@shared/daemon-events.js';
 import { MSG_DAEMON_ONLINE, MSG_DAEMON_OFFLINE } from '@shared/ack-protocol.js';
 import { SUBSESSION_CREATED_BATCH_MSG } from '@shared/scale-limits.js';
@@ -34,6 +39,8 @@ export interface AggregatePooledWsLike {
   onMessage(handler: (msg: ServerMessage) => void): () => void;
   onLatency(fn: ((ms: number) => void) | null): void;
   requestSessionList?(): void;
+  requestAskResolvedSnapshot?(): void;
+  getExplicitAccountUserId?(): string | null | undefined;
   notifyBackgrounded?(): void;
   notifyForegrounded?(): void;
   resumeConnection?(force?: boolean): void;
@@ -328,8 +335,46 @@ function applyBackgroundMessageToSnapshot<T extends AggregatePooledWsLike>(
   entry: AggregateWsPoolEntry<T>,
   msg: ServerMessage,
   onUnauthorized: () => void,
+  onAskResolved?: ((serverId: string, item: AskAnswerResolvedItem, explicitAccountUserId: string | null) => void) | null,
 ): void {
   const snap = entry.snapshot;
+  if (msg.type === ASK_ANSWER_RESOLVED_MSG) {
+    if (onAskResolved) {
+      const explicitAccountUserId = entry.ws.getExplicitAccountUserId?.() ?? null;
+      try { onAskResolved(entry.serverId, msg, explicitAccountUserId); } catch { /* best-effort */ }
+    }
+    return;
+  }
+  if (msg.type === ASK_ANSWER_RESOLVED_SNAPSHOT_MSG) {
+    if (onAskResolved && Array.isArray(msg.items)) {
+      const explicitAccountUserId = entry.ws.getExplicitAccountUserId?.() ?? null;
+      for (const item of msg.items) {
+        try { onAskResolved(entry.serverId, item, explicitAccountUserId); } catch { /* best-effort */ }
+      }
+    }
+    return;
+  }
+  if (
+    msg.type === 'command.ack'
+    && (msg.status === 'accepted' || msg.status === 'accepted_legacy')
+    && typeof msg.session === 'string'
+    && msg.session
+    && (msg.askToolUseId || msg.askQuestionEventId)
+  ) {
+    if (onAskResolved) {
+      const explicitAccountUserId = entry.ws.getExplicitAccountUserId?.() ?? null;
+      try {
+        onAskResolved(entry.serverId, {
+          sessionName: msg.session,
+          ...(msg.askToolUseId ? { toolUseId: msg.askToolUseId } : {}),
+          ...(msg.askQuestionEventId ? { eventId: msg.askQuestionEventId } : {}),
+          disposition: 'answered',
+          resolvedAt: Date.now(),
+        }, explicitAccountUserId);
+      } catch { /* best-effort */ }
+    }
+    return;
+  }
   if (msg.type === 'session.event') {
     if (msg.event === 'connect_error' && (msg.reason === 'ws_auth_401' || msg.reason === 'ws_auth_403')) {
       onUnauthorized();
@@ -341,6 +386,7 @@ function applyBackgroundMessageToSnapshot<T extends AggregatePooledWsLike>(
       if (!snap.sessionsLoaded) {
         try { entry.ws.requestSessionList?.(); } catch { /* best-effort */ }
       }
+      try { entry.ws.requestAskResolvedSnapshot?.(); } catch { /* best-effort */ }
       if (entry.onBackgroundRefreshSubSessions) {
         try { entry.onBackgroundRefreshSubSessions(); } catch { /* best-effort */ }
       }
@@ -454,10 +500,18 @@ function applyBackgroundMessageToSnapshot<T extends AggregatePooledWsLike>(
 export class AggregateWsPool<T extends AggregatePooledWsLike = AggregatePooledWsLike> {
   // Ordered LRU map: oldest at front, most recently used at back.
   private readonly entries = new Map<string, AggregateWsPoolEntry<T>>();
+  private askResolvedListener: ((serverId: string, item: AskAnswerResolvedItem, explicitAccountUserId: string | null) => void) | null = null;
   private readonly now: () => number;
 
   constructor(options?: { now?: () => number }) {
     this.now = options?.now ?? (() => Date.now());
+  }
+
+  /** Subscribe to cross-device ask.question resolution events received on parked pooled sockets. */
+  setAskResolvedListener(
+    listener: ((serverId: string, item: AskAnswerResolvedItem, explicitAccountUserId: string | null) => void) | null,
+  ): void {
+    this.askResolvedListener = listener;
   }
 
   get size(): number {
@@ -503,9 +557,14 @@ export class AggregateWsPool<T extends AggregatePooledWsLike = AggregatePooledWs
   private attachParkedListeners(entry: AggregateWsPoolEntry<T>): void {
     this.detachParkedListeners(entry);
     entry.parkedUnsub = entry.ws.onMessage((msg) => {
-      applyBackgroundMessageToSnapshot(entry, msg, () => {
-        this.evict(entry.key);
-      });
+      applyBackgroundMessageToSnapshot(
+        entry,
+        msg,
+        () => {
+          this.evict(entry.key);
+        },
+        this.askResolvedListener,
+      );
     });
     entry.ws.onLatency((ms) => {
       entry.snapshot.lastLatencyMs = ms;
@@ -959,6 +1018,9 @@ export class AggregateWsPool<T extends AggregatePooledWsLike = AggregatePooledWs
       try {
         entry.ws.notifyForegrounded?.();
         entry.ws.resumeConnection?.(force);
+        if (entry.ws.connected) {
+          entry.ws.requestAskResolvedSnapshot?.();
+        }
       } catch { /* ignore */ }
     }
   }
@@ -974,6 +1036,7 @@ export class AggregateWsPool<T extends AggregatePooledWsLike = AggregatePooledWs
 export const aggregateWsPool = new AggregateWsPool();
 
 export function resetAggregateWsPoolForTests(): void {
+  aggregateWsPool.setAskResolvedListener(null);
   aggregateWsPool.evictAll();
 }
 

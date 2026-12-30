@@ -12,11 +12,14 @@ import {
   extractToolResultIdentity,
   findPendingAsyncQuestions,
   findTrailingAskQuestionWithBoundary,
+  isHumanUserMessage,
   mergeAskPlaceholderToolCalls,
+  readUserMessageAskQuestionEventId,
   readUserMessageAskToolUseId,
   type AskToolBoundary,
   type TrailingAskQuestion,
 } from '../find-pending-question.js';
+import { isUserVisible } from '../util/isUserVisible.js';
 import type { TimelineEvent } from '../ws-client.js';
 import {
   liveAssignmentStatusesKey,
@@ -230,7 +233,13 @@ function isAskLifecycleCandidate(event: TimelineEvent): boolean {
       || isFailedToolResultPayload(event.payload),
     );
   }
-  if (event.type === 'user.message') return Boolean(readUserMessageAskToolUseId(event.payload));
+  if (event.type === 'user.message') {
+    return Boolean(
+      readUserMessageAskToolUseId(event.payload)
+      || readUserMessageAskQuestionEventId(event.payload)
+      || (isHumanUserMessage(event) && isUserVisible(event)),
+    );
+  }
   return false;
 }
 
@@ -239,6 +248,15 @@ function derivePendingAsyncAskEntries(
   toolBoundaries: readonly AskToolBoundary[],
 ): Array<{ index: number; event: TimelineEvent }> {
   if (entries.length === 0) return [];
+  let hasAskEvent = false;
+  for (let i = 0; i < entries.length; i += 1) {
+    const t = entries[i]!.event.type;
+    if (t === 'ask.question' || t === 'tool.call') {
+      hasAskEvent = true;
+      break;
+    }
+  }
+  if (!hasAskEvent) return [];
   const mergedEvents = mergeAskPlaceholderToolCalls(
     entries.map((entry) => entry.event),
     {

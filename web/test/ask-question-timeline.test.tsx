@@ -45,7 +45,9 @@ import { markTimelineHistoryReset, markTimelineTailUpdate } from '../src/timelin
 import {
   AskQuestionDismissContext,
   buildAskQuestionDismissScope,
+  getPendingQuestionEventHashKey,
   getPendingQuestionKey,
+  hashAskQuestionEventIdSync,
   loadPersistedAskDismissals,
   persistAskQuestionDismissal,
   type AskQuestionDisposition,
@@ -3215,5 +3217,78 @@ describe('ask.question timeline card option clickability & indicators', () => {
     const settledB2 = container.querySelector('.chat-view [data-event-id="blocking2"]') as HTMLElement;
     expect(settledB2.getAttribute('data-ask-state')).toBe('answered');
     expect(settledB2.querySelector('.ask-question-compact-answer')?.textContent).toBe('Opt B');
+  });
+
+  it('never re-docks historical answered non-blocking questions scrolled past windowEvents (including eventHash and secondary server via resolveForServer)', () => {
+    const oldAskEvtId = 'old-async-evt-1';
+    const oldAsk = makeAskEvent(
+      oldAskEvtId,
+      [{ header: 'Region', question: 'Deploy region?', options: [{ label: 'US' }, { label: 'EU' }] }],
+      'tu-old-async-1',
+      1_700_000_000_000,
+    );
+    oldAsk.payload = { ...oldAsk.payload, nonBlocking: true };
+
+    const oversizedEventId = `evt_${'z'.repeat(600)}`;
+    const oldOversizedAsk = makeAskEvent(
+      oversizedEventId,
+      [{ question: 'Keep backup?', options: [{ label: 'Yes' }, { label: 'No' }] }],
+      '',
+      1_700_000_000_500,
+    );
+    oldOversizedAsk.payload = { ...oldOversizedAsk.payload, nonBlocking: true };
+
+    const oldAnsweredByCtx = makeAskEvent(
+      'old-ctx-answered-1',
+      [{ question: 'Enable flag?', options: [{ label: 'On' }, { label: 'Off' }] }],
+      'tu-old-ctx-1',
+      1_700_000_001_000,
+    );
+    oldAnsweredByCtx.payload = { ...oldAnsweredByCtx.payload, nonBlocking: true };
+
+    const unattributedReply = makeTextEvent('u-old-reply-1', 'user.message', '[Region] EU', false, 1_700_000_002_000);
+
+    // Push >250 filler messages so all three historical asks fall outside ChatView windowEvents.
+    const fillers: TimelineEvent[] = Array.from({ length: 260 }, (_, idx) =>
+      makeTextEvent(`filler-${idx}`, 'assistant.text', `log line ${idx}`, false, 1_700_000_010_000 + idx * 100),
+    );
+    const events = markTimelineHistoryReset([oldAsk, oldOversizedAsk, oldAnsweredByCtx, unattributedReply, ...fillers]);
+
+    const hashKey = getPendingQuestionEventHashKey('deck_proj_brain', hashAskQuestionEventIdSync(oversizedEventId));
+    const ctxKey = getPendingQuestionKey('deck_proj_brain', 'tu-old-ctx-1', 'old-ctx-answered-1');
+
+    // Provide a context whose PRIMARY serverId is srv-primary, while ChatView renders secondary pane srv-secondary!
+    const { container } = render(
+      <AskQuestionDismissContext.Provider
+        value={{
+          serverId: 'srv-primary',
+          closedQuestions: new Map(),
+          submittedAnswers: new Map(),
+          dismiss: () => {},
+          resolveForServer: (sid) => (sid === 'srv-secondary'
+            ? {
+                serverId: 'srv-secondary',
+                closedQuestions: new Map([[hashKey, 'answered' as AskQuestionDisposition]]),
+                submittedAnswers: new Map([[ctxKey, 'On']]),
+                authoritativeQuestions: new Set([ctxKey]),
+                dismiss: () => {},
+              }
+            : null),
+        }}
+      >
+        <ChatView
+          events={events}
+          loading={false}
+          sessionState="idle"
+          sessionId="deck_proj_brain"
+          serverId="srv-secondary"
+          sessions={[]}
+          ws={null}
+          onAskAnswer={() => true}
+        />
+      </AskQuestionDismissContext.Provider>,
+    );
+
+    expect(container.querySelector('[data-testid="chat-pending-ask-dock"]')).toBeNull();
   });
 });

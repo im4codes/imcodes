@@ -1075,8 +1075,9 @@ export function resolveAskQuestionAnswerMap(
   events: readonly MinimalEvent[],
   submittedAskAnswers?: Readonly<Record<string, string>>,
   wasDismissed?: (eventId: string, toolUseId: string) => boolean,
+  options?: { skipPlaceholderMerge?: boolean },
 ): Map<string, string> {
-  const sourceEvents = mergeAskPlaceholderToolCalls(events);
+  const sourceEvents = options?.skipPlaceholderMerge ? events : mergeAskPlaceholderToolCalls(events);
   const answers = new Map<string, string>();
   let explicitAsyncAnswers: ReturnType<typeof readExplicitAskAnswersWithIndices> | undefined;
   let nativeAsyncResultAnswers: ReturnType<typeof readNativeAsyncToolResultAnswersWithIndices> | undefined;
