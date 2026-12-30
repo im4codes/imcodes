@@ -504,6 +504,46 @@ describe('recent-topics HTTP routes', () => {
     const jInsertTsOnly = await rInsertTsOnly.json() as { topic: Record<string, unknown> };
     expect(jInsertTsOnly.topic.endEventId).toBeNull();
     expect(jInsertTsOnly.topic.endEventTs).toBe(7777);
+
+    // Existing timestamp-only start anchor (startEventId=null, startEventTs=100) must be preserved
+    // on normal topicKey continuation instead of being overwritten by defaultStart later@200.
+    const rTsStartCreate = await app.request(RECENT_TOPICS_API_PATH, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        serverId: 'srv-1',
+        sessionName: 'deck_sub_sub12345',
+        topicKey: 'ts-start-only',
+        title: '纯时间起点',
+        startEventTs: 100,
+        endEventTs: 100,
+      }),
+    });
+    expect(rTsStartCreate.status).toBe(201);
+    const jTsStartCreate = await rTsStartCreate.json() as { topic: Record<string, unknown> };
+    expect(jTsStartCreate.topic.startEventId).toBeNull();
+    expect(jTsStartCreate.topic.startEventTs).toBe(100);
+
+    const rTsStartContinue = await app.request(RECENT_TOPICS_API_PATH, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        serverId: 'srv-1',
+        sessionName: 'deck_sub_sub12345',
+        topicKey: 'ts-start-only',
+        summary: '后续续写',
+        defaultStartEventId: 'later',
+        defaultStartEventTs: 200,
+        defaultEndEventId: 'later',
+        defaultEndEventTs: 200,
+      }),
+    });
+    expect(rTsStartContinue.status).toBe(200);
+    const jTsStartContinue = await rTsStartContinue.json() as { topic: Record<string, unknown> };
+    expect(jTsStartContinue.topic.startEventId).toBeNull();
+    expect(jTsStartContinue.topic.startEventTs).toBe(100);
+    expect(jTsStartContinue.topic.endEventId).toBe('later');
+    expect(jTsStartContinue.topic.endEventTs).toBe(200);
   });
 
   it('allows session-shared browser participants to create, filter, and pin their own topic while isolating other sessions', async () => {
@@ -634,6 +674,48 @@ describe('recent-topics HTTP routes', () => {
     expect(jP2.items.map((x) => x.id)).toEqual(['rtop_auth_older']);
     expect(jP2.total).toBe(2);
     expect(jP2.totalPages).toBe(2);
+
+    // Same-name session on another server (srv-2) MUST NOT leak into scope=all&serverId=srv-1.
+    rows.push({
+      id: 'rtop_srv2_samename',
+      user_id: 'user-2',
+      server_id: 'srv-2',
+      server_name: 'other',
+      session_name: 'deck_sub_sub12345',
+      project_name: null,
+      project_dir: null,
+      topic_key: null,
+      title: 'Other server same session name',
+      summary: 'Unauthorized on srv-2',
+      status: 'active',
+      start_event_id: null,
+      start_event_ts: null,
+      end_event_id: null,
+      end_event_ts: null,
+      turn_count: 1,
+      pinned: false,
+      archived: false,
+      created_at: Date.now() + 9999,
+      updated_at: Date.now() + 9999,
+    });
+    const allWithServer = await app.request(`${RECENT_TOPICS_API_PATH}?scope=all&serverId=srv-1&page=1&pageSize=10`);
+    expect(allWithServer.status).toBe(200);
+    const jAllWithServer = await allWithServer.json() as {
+      items: Array<{ id: string }>;
+      total: number;
+      totalPages: number;
+      counts: { total: number; active: number };
+    };
+    expect(jAllWithServer.items.map((x) => x.id)).toEqual([topic.id, 'rtop_auth_older']);
+    expect(jAllWithServer.total).toBe(2);
+    expect(jAllWithServer.totalPages).toBe(1);
+    expect(jAllWithServer.counts.total).toBe(2);
+
+    // Normal global scope=all without serverId still returns all user-owned topics.
+    const globalAll = await app.request(`${RECENT_TOPICS_API_PATH}?scope=all&page=1&pageSize=10`);
+    expect(globalAll.status).toBe(200);
+    const jGlobalAll = await globalAll.json() as { items: Array<{ id: string }> };
+    expect(jGlobalAll.items.some((x) => x.id === 'rtop_srv2_samename')).toBe(true);
 
     // Can PATCH/pin their own topic on the authorized shared session.
     const pinOk = await app.request(`${RECENT_TOPICS_API_PATH}/${topic.id}`, {

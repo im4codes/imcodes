@@ -188,7 +188,7 @@ recentTopicsRoutes.get(RECENT_TOPICS_SUBPATH, requireAuth(), async (c) => {
         includeArchived,
         page,
         pageSize,
-        restrictServerId,
+        restrictServerId: restrictServerId ?? serverId,
         restrictSessionName,
         allowedSessionNames,
       });

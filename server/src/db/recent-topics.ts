@@ -282,12 +282,12 @@ function buildUpdateAnchorFields(
   } else if (input.startEventTs !== undefined) {
     startEventId = null;
     startEventTs = input.startEventTs;
-  } else if (!startEventId && sameOrigin) {
+  } else if (!startEventId && startEventTs === null && sameOrigin) {
     const candidateStart = input.defaultStartEventId?.trim() || null;
     if (candidateStart) {
       startEventId = candidateStart;
       startEventTs = input.defaultStartEventTs ?? null;
-    } else if (startEventTs === null && input.defaultStartEventTs !== undefined) {
+    } else if (input.defaultStartEventTs !== undefined) {
       startEventTs = input.defaultStartEventTs ?? null;
     }
   }
@@ -641,6 +641,9 @@ export async function listRecentTopics(
     baseClauses.push(`session_name = ${pushParam(params.restrictSessionName)}`);
   }
   if (params.allowedSessionNames !== undefined) {
+    if (params.serverId && !params.restrictServerId) {
+      baseClauses.push(`server_id = ${pushParam(params.serverId)}`);
+    }
     baseClauses.push(`session_name = ANY(${pushParam(Array.from(new Set(params.allowedSessionNames)))}::text[])`);
   }
   if (params.scope === RECENT_TOPIC_SCOPES.SERVER && params.serverId) {
