@@ -417,6 +417,59 @@ describe('LocalAutomation notify_session AgentSessionPicker integration', () => 
     ]);
   });
 
+  it('distinguishes remounted unknown deck_sub_* targets and never binds legacy sessionName-only configs to remote servers', async () => {
+    let actions: LocalAutomationAction[] = [
+      { type: 'notify_session', serverId: 'srv-local', sessionName: 'deck_sub_alpha111', messageTemplate: 'one' },
+      { type: 'notify_session', serverId: 'srv-local', sessionName: 'deck_sub_beta222', messageTemplate: 'two' },
+      { type: 'notify_session', serverId: null, sessionName: 'deck_ops_brain', messageTemplate: 'legacy' },
+    ];
+    const onChange = vi.fn((next: LocalAutomationAction[]) => {
+      actions = next;
+    });
+
+    render(h(ActionListEditor, {
+      actions,
+      onChange,
+      defaultPlatform: 'android',
+      defaultDeviceId: '',
+      hostServerId: 'srv-local',
+      hostSessionName: 'deck_demo_brain',
+      availableSessions: makeFallbackSessions(),
+      serverNamesById: { 'srv-local': 'Local Mac', 'srv-remote': 'Remote Linux' },
+      t: lookupEn,
+    }));
+
+    // Both remounted unknown sub-sessions remain distinguishable by their saved session keys.
+    const subTrigger0 = screen.getByTestId('la-notify-session-trigger-0');
+    const subTrigger1 = screen.getByTestId('la-notify-session-trigger-1');
+    expect(subTrigger0.textContent).toContain('deck_sub_alpha111');
+    expect(subTrigger0.textContent).toContain('Local Mac');
+    expect(subTrigger1.textContent).toContain('deck_sub_beta222');
+    expect(subTrigger1.textContent).toContain('Local Mac');
+    expect(subTrigger0.textContent).not.toBe(subTrigger1.textContent);
+
+    // Legacy sessionName-only config does NOT match remote server's deck_ops_brain.
+    const legacyTrigger = screen.getByTestId('la-notify-session-trigger-2');
+    expect(legacyTrigger.textContent).toContain('deck_ops_brain');
+    expect(legacyTrigger.textContent).not.toContain('Ops Brain');
+    expect(legacyTrigger.textContent).not.toContain('Remote Linux');
+
+    // Opening modal for legacy config does NOT mark the remote row as selected, and Clear writes null/null.
+    fireEvent.click(legacyTrigger);
+    await waitFor(() => expect(screen.getByTestId('la-notify-session-picker-modal')).toBeTruthy());
+    fireEvent.click(screen.getByTestId('la-notify-session-picker-tab-remoteServers'));
+    const remoteRow = await waitFor(() => screen.getByTestId('la-notify-session-picker-option-srv-remote-deck_ops_brain'));
+    expect(remoteRow.className).not.toContain('is-selected');
+    fireEvent.click(screen.getByTestId('la-notify-session-picker-clear'));
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(actions[2]).toEqual({
+      type: 'notify_session',
+      serverId: null,
+      sessionName: null,
+      messageTemplate: 'legacy',
+    });
+  });
+
   it('keeps picker modal z-index above SettingsPage (9995) and preserves theme styles', () => {
     const workPlansCss = readFileSync(path.resolve(__dirname, '../../src/styles/18-work-plans.css'), 'utf8');
     const localAutoCss = readFileSync(path.resolve(__dirname, '../../src/styles/22-local-automation.css'), 'utf8');

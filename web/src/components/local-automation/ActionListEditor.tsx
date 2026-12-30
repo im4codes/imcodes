@@ -83,13 +83,23 @@ function sessionOptionKey(serverId: string, sessionName: string): string {
   return `${serverId}\0${sessionName}`;
 }
 
-function resolveNotifySessionOption(
+interface ResolvedNotifySessionDisplay {
+  option: WorkPlanSessionOption;
+  fallbackLabel: string | null;
+}
+
+function formatFallbackNotifyLabel(sessionName: string, serverName: string | null | undefined): string {
+  const cleanServer = serverName?.trim() || '';
+  return cleanServer ? `${sessionName} · ${cleanServer}` : sessionName;
+}
+
+function resolveNotifySessionDisplay(
   action: Extract<LocalAutomationAction, { type: 'notify_session' }>,
   availableSessions: readonly WorkPlanSessionOption[],
   pickedOptions: Record<string, WorkPlanSessionOption>,
   hostServerId: string | null,
   serverNamesById?: Record<string, string> | null,
-): WorkPlanSessionOption | null {
+): ResolvedNotifySessionDisplay | null {
   const trimmedSession = action.sessionName?.trim() || '';
   if (!trimmedSession) return null;
   const trimmedServer = action.serverId?.trim() || '';
@@ -98,38 +108,72 @@ function resolveNotifySessionOption(
     const exactLive = availableSessions.find(
       (opt) => opt.serverId === trimmedServer && opt.sessionName === trimmedSession,
     );
-    if (exactLive) return exactLive;
+    if (exactLive) {
+      return {
+        option: exactLive,
+        fallbackLabel: exactLive.sessionLabel?.trim() || exactLive.projectName?.trim()
+          ? null
+          : formatFallbackNotifyLabel(trimmedSession, exactLive.serverName || serverNamesById?.[trimmedServer] || trimmedServer),
+      };
+    }
     const exactPicked = pickedOptions[sessionOptionKey(trimmedServer, trimmedSession)];
-    if (exactPicked) return exactPicked;
+    if (exactPicked) {
+      return {
+        option: exactPicked,
+        fallbackLabel: exactPicked.sessionLabel?.trim() || exactPicked.projectName?.trim()
+          ? null
+          : formatFallbackNotifyLabel(trimmedSession, exactPicked.serverName || serverNamesById?.[trimmedServer] || trimmedServer),
+      };
+    }
+    const serverName = serverNamesById?.[trimmedServer]?.trim() || trimmedServer;
     return {
-      serverId: trimmedServer,
-      serverName: serverNamesById?.[trimmedServer]?.trim() || trimmedServer,
-      sessionName: trimmedSession,
-      sessionLabel: null,
-      projectName: null,
-      online: null,
+      option: {
+        serverId: trimmedServer,
+        serverName,
+        sessionName: trimmedSession,
+        sessionLabel: null,
+        projectName: null,
+        online: null,
+      },
+      fallbackLabel: formatFallbackNotifyLabel(trimmedSession, serverName),
     };
   }
 
-  // Legacy sessionName-only config: prefer hostServerId match, else only use a unique live match.
+  // Legacy sessionName-only config: only resolve against the active host server
+  // (matching runtime delivery in useLocalAutomationNotifySession), never remote servers.
   if (hostServerId) {
     const hostLive = availableSessions.find(
       (opt) => opt.serverId === hostServerId && opt.sessionName === trimmedSession,
     );
-    if (hostLive) return hostLive;
+    if (hostLive) {
+      return {
+        option: hostLive,
+        fallbackLabel: hostLive.sessionLabel?.trim() || hostLive.projectName?.trim()
+          ? null
+          : formatFallbackNotifyLabel(trimmedSession, hostLive.serverName || serverNamesById?.[hostServerId] || hostServerId),
+      };
+    }
     const hostPicked = pickedOptions[sessionOptionKey(hostServerId, trimmedSession)];
-    if (hostPicked) return hostPicked;
+    if (hostPicked) {
+      return {
+        option: hostPicked,
+        fallbackLabel: hostPicked.sessionLabel?.trim() || hostPicked.projectName?.trim()
+          ? null
+          : formatFallbackNotifyLabel(trimmedSession, hostPicked.serverName || serverNamesById?.[hostServerId] || hostServerId),
+      };
+    }
   }
-  const byName = availableSessions.filter((opt) => opt.sessionName === trimmedSession);
-  if (byName.length === 1) return byName[0]!;
 
   return {
-    serverId: '',
-    serverName: null,
-    sessionName: trimmedSession,
-    sessionLabel: null,
-    projectName: null,
-    online: null,
+    option: {
+      serverId: '',
+      serverName: null,
+      sessionName: trimmedSession,
+      sessionLabel: null,
+      projectName: null,
+      online: null,
+    },
+    fallbackLabel: formatFallbackNotifyLabel(trimmedSession, null),
   };
 }
 
@@ -177,9 +221,9 @@ export function ActionListEditor({
     return item && item.type === 'notify_session' ? item : null;
   }, [actions, pickerIndex]);
 
-  const activeSelectedOption = useMemo(
+  const activeSelectedDisplay = useMemo(
     () => (activeNotifyAction
-      ? resolveNotifySessionOption(activeNotifyAction, availableSessions, pickedOptions, cleanHostServerId, serverNamesById)
+      ? resolveNotifySessionDisplay(activeNotifyAction, availableSessions, pickedOptions, cleanHostServerId, serverNamesById)
       : null),
     [activeNotifyAction, availableSessions, pickedOptions, cleanHostServerId, serverNamesById],
   );
@@ -190,10 +234,10 @@ export function ActionListEditor({
     if (!trimmedSession) return null;
     const trimmedServer = activeNotifyAction.serverId?.trim() || '';
     return {
-      serverId: trimmedServer || activeSelectedOption?.serverId || '',
+      serverId: trimmedServer || activeSelectedDisplay?.option.serverId || '',
       sessionName: trimmedSession,
     };
-  }, [activeNotifyAction, activeSelectedOption]);
+  }, [activeNotifyAction, activeSelectedDisplay]);
 
   const addAction = (kind: string) => {
     onChange([...actions, defaultActionForKind(kind, defaultPlatform, defaultDeviceId)]);
@@ -423,7 +467,7 @@ export function ActionListEditor({
                 </div>
               )}
               {action.type === 'notify_session' && (() => {
-                const selectedOption = resolveNotifySessionOption(
+                const resolved = resolveNotifySessionDisplay(
                   action,
                   availableSessions,
                   pickedOptions,
@@ -435,7 +479,8 @@ export function ActionListEditor({
                     <div class="la-field la-field-wide">
                       <span>{t('local_automation.field_session_name')}</span>
                       <AgentSessionPickerTrigger
-                        selected={selectedOption}
+                        selected={resolved?.option ?? null}
+                        displayLabelOverride={resolved?.fallbackLabel}
                         placeholder={t('local_automation.notify_session_default_placeholder')}
                         allowClear
                         testId={`la-notify-session-trigger-${idx}`}
