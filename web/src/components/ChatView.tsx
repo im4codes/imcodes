@@ -153,7 +153,6 @@ import { formatChatDateTime, formatChatMediumDateTime, formatChatMonthDayTime, r
 import { ChatVisibilityContext, createMessageImagePathMatcher } from '../util/chat-visibility-context.js';
 import { isConstrainedMobileRuntime } from '../native-platform.js';
 import { renderedUserMessageExceedsLineLimit, useMessageLineFold } from '../util/message-fold.js';
-import { findTaggedAttachmentCloseParen } from '../tagged-attachment.js';
 import { extractQuoteSummaryLine, splitLeadingUserQuotes } from '../user-quoted-message.js';
 export { formatChatDateTime, renderedUserMessageExceedsLineLimit };
 import { TIMELINE_DELETE_ERROR_CODES } from '@shared/timeline-protocol.js';
@@ -214,12 +213,8 @@ import {
 } from './ChatLocalImagePreview.js';
 import { HtmlFullscreenPreview, openHtmlPreviewInNewWindow, type HtmlFullscreenPreviewState } from './HtmlFullscreenPreview.js';
 import {
-  chatPathHasFileExtension,
   findNonLocalReferenceRanges,
-  hasExplicitLocalPathPrefix,
   isImagePreviewPath,
-  isKnownBareFilename,
-  isLikelyDomainPath,
   isLocalChatPath,
   renderChatPathActions,
   renderQuickCollabRefAction,
@@ -230,6 +225,11 @@ import {
   type ChatPathDownloadHandler,
   type ChatRemoteDesktopActionLabels,
 } from '../chat-path-actions.js';
+import {
+  extractTaggedAttachmentSpans,
+  findPlainTextPathMatches,
+  isCompactBadgePath,
+} from '../util/chat-plain-path-matcher.js';
 import {
   QUICK_COLLAB_SEND_STATUS,
   QUICK_COLLAB_TIMELINE_EVENTS,
@@ -13656,9 +13656,7 @@ const ChatTime = memo(function ChatTime({ ts }: { ts: number }) {
 
 // ── Markdown rendering delegated to ChatMarkdown.tsx ──────────────────────
 
-// ── URL detection (must run BEFORE path detection) ────────────────────────
-// Matches absolute paths (/foo/bar) and relative paths (docs/file.md, src/components/Foo.tsx).
-const PATH_REGEX = /(\\\\[\w.$ -]+\\[\w.$ \\-]+|[A-Za-z]:\\(?:[\w.$ -]+\\)*[\w.$ -]+|\.{1,2}\/[\w\p{L}.\-~/]+|\/[\w\p{L}.\-~][\w\p{L}.\-~/]*|(?<![:/\w\p{L}.\-~])[a-zA-Z_~][\w\p{L}.\-~]*(?:\/[\w\p{L}.\-~]+)+)/gu;
+// ── URL & local path detection delegated to ../util/chat-plain-path-matcher.ts ──
 
 interface SplitPathsAndUrlsOptions {
   onPathClick?: (p: string) => void;
@@ -13686,76 +13684,6 @@ interface SplitPathsAndUrlsResult {
   hasNonBadgeProse: boolean;
   hasBodyNodes: boolean;
   bodyText: string;
-}
-
-interface TaggedAttachmentSpan {
-  tagStart: number;
-  tagEnd: number;
-  badgePrefix: string;
-  path: string;
-}
-
-const HISTORICAL_TAGGED_RELATIVE_PATH_RE = /^[a-zA-Z_~][\w\p{L}.\-~]*(?:\/[\w\p{L}.\-~]+)+$/u;
-const ALL_CAPS_ACRONYM_SLASH_RE = /^[A-Z0-9]{1,8}(?:\/[A-Z0-9]{1,8})+$/;
-
-function isTaggedLocalAttachmentPath(raw: string): boolean {
-  if (!raw || raw !== raw.trim()) return false;
-  if (/[\r\n\t\0]/.test(raw)) return false;
-  if (/^(?:\/\/|\\\\)/.test(raw)) return false;
-  if (/^(?:https?:\/\/|mailto:|javascript:|vbscript:|data:|blob:)/i.test(raw)) return false;
-  if (/^file:\/\//i.test(raw)) return isLocalChatPath(raw);
-  if (!raw.includes('/') && !raw.includes('\\')) {
-    return isKnownBareFilename(raw, { allowSpaces: true });
-  }
-  const firstToken = raw.split(/\s+/)[0] ?? '';
-  if (isLikelyDomainPath(raw) || isLikelyDomainPath(firstToken)) return false;
-  if (!isLocalChatPath(raw)) return false;
-  if (hasExplicitLocalPathPrefix(raw) || chatPathHasFileExtension(raw)) return true;
-  return HISTORICAL_TAGGED_RELATIVE_PATH_RE.test(raw) && !ALL_CAPS_ACRONYM_SLASH_RE.test(raw);
-}
-
-/**
- * Scan `#N:(path)` attachment tags explicitly with parenthesis balancing so paths
- * containing spaces, parentheses (e.g. `Report (Final).pdf`), or special chars
- * do not split mid-filename and expose raw directory paths.
- */
-function extractTaggedAttachmentSpans(
-  text: string,
-  nonLocalRanges: ReadonlyArray<readonly [number, number]>,
-): TaggedAttachmentSpan[] {
-  const spans: TaggedAttachmentSpan[] = [];
-  const tagStartRe = /#(\d+):\(/g;
-  let match: RegExpExecArray | null;
-  while ((match = tagStartRe.exec(text)) !== null) {
-    const tagStart = match.index;
-    const innerStart = tagStart + match[0].length;
-    const closeIdx = findTaggedAttachmentCloseParen(text, innerStart);
-    if (closeIdx < 0) {
-      tagStartRe.lastIndex = tagStart + 1;
-      continue;
-    }
-    const tagEnd = closeIdx + 1;
-    const rawInner = text.slice(innerStart, closeIdx);
-    if (
-      nonLocalRanges.some(([left, right]) => left <= tagStart && tagStart < right)
-      || !isTaggedLocalAttachmentPath(rawInner)
-    ) {
-      tagStartRe.lastIndex = tagStart + 1;
-      continue;
-    }
-    spans.push({
-      tagStart,
-      tagEnd,
-      badgePrefix: `#${match[1]}`,
-      path: rawInner,
-    });
-    tagStartRe.lastIndex = tagEnd;
-  }
-  return spans;
-}
-
-function isCompactBadgePath(path: string, isTaggedAttachment: boolean): boolean {
-  return isTaggedAttachment || path.startsWith('/') || path.startsWith('\\\\') || /^[A-Za-z]:\\/.test(path);
 }
 
 function splitPathsAndUrlsCore(
@@ -13909,19 +13837,13 @@ function splitPathsAndUrlsCore(
         }
         const parts: h.JSX.Element[] = [];
         const nonLocalRanges = findNonLocalReferenceRanges(chunkText);
+        const pathMatches = findPlainTextPathMatches(chunkText, nonLocalRanges);
         let pathLast = 0;
         let matchedAnyPath = false;
-        PATH_REGEX.lastIndex = 0;
-        let pm: RegExpExecArray | null;
-        while ((pm = PATH_REGEX.exec(chunkText)) !== null) {
-          const path = pm[1];
-          if (path.length < 3) continue;
-          const matchStart = pm.index;
-          const matchEnd = matchStart + pm[0].length;
-          if (nonLocalRanges.some(([left, right]) => matchStart < right && matchEnd > left)) continue;
-          if (isLikelyDomainPath(path) || /^(?:\/\/|\\\\)/.test(path)) continue;
+        for (const pm of pathMatches) {
+          const { path } = pm;
           matchedAnyPath = true;
-          const leadingSlice = chunkText.slice(pathLast, pm.index);
+          const leadingSlice = chunkText.slice(pathLast, pm.start);
           const isImage = !!onImagePreview && isLocalChatPath(path) && isImagePreviewPath(path);
           const shouldHoist = hoistImagePreviews && isImage;
           if (leadingSlice.trim().length > 0) {
@@ -13933,11 +13855,11 @@ function splitPathsAndUrlsCore(
             segmentBodyParts.push(leadingSlice);
             parts.push(<span key={`t${absBaseOffset + pathLast}`}>{leadingSlice}</span>);
           }
-          emitPathItem(parts, path, absBaseOffset + pm.index, false, undefined, false);
+          emitPathItem(parts, path, absBaseOffset + pm.start, false, undefined, false);
           if (!(shouldHoist && compactPathBadge && isCompactBadgePath(path, false))) {
             segmentBodyParts.push(path);
           }
-          pathLast = pm.index + pm[0].length;
+          pathLast = pm.end;
         }
         if (pathLast < chunkText.length) {
           const trailing = chunkText.slice(pathLast);
