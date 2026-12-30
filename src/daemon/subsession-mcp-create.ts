@@ -32,7 +32,6 @@ import {
 import { getSession, listSessions, type SessionRecord } from '../store/session-store.js';
 import logger from '../util/logger.js';
 import { getActiveServerLink } from './active-server-link.js';
-import { loadDaemonCredential } from './machine-mcp-deps.js';
 import {
   putLocalSessionIdentityProfile,
   removeLocalSessionIdentityProfile,
@@ -44,8 +43,19 @@ import { announceSubSession, type SubSessionAnnounceOutcome } from './subsession
 export const SUBSESSION_IDENTITY_HINT =
   'No session role identity was set. If assigning a role/persona, set a real session identity via identity param or session_identity_set(target=..., identityScope="session", content=...) instead of relying on label/alias alone.';
 
+interface PendingSubSessionCleanup {
+  projectName: string;
+  sessionName: string;
+  scopeKey: string | null;
+  link: unknown;
+  stopConfirmed: boolean;
+  lastError: string;
+}
+
 // Track concurrent in-flight creations per project so parallel calls cannot exceed the cap.
 const inFlightBySessionName = new Map<string, string>();
+// Track failed rollbacks keyed strictly by the created sessionName so retries clean only that record.
+const pendingCleanupBySessionName = new Map<string, PendingSubSessionCleanup>();
 
 function countProjectSubSessions(projectName: string, sessions: readonly SessionRecord[]): number {
   const names = new Set<string>();
@@ -56,6 +66,9 @@ function countProjectSubSessions(projectName: string, sessions: readonly Session
   }
   for (const [name, proj] of inFlightBySessionName) {
     if (proj === projectName) names.add(name);
+  }
+  for (const [name, entry] of pendingCleanupBySessionName) {
+    if (entry.projectName === projectName) names.add(name);
   }
   return names.size;
 }
@@ -90,7 +103,7 @@ export interface CreateSubSessionFromMcpDeps {
   listSessions?: () => SessionRecord[];
   resolveServerId?: () => Promise<string>;
   startSubSession?: (sub: SubSessionRecord) => Promise<void>;
-  stopSubSession?: (sessionName: string, link: unknown) => Promise<{ ok: boolean }>;
+  stopSubSession?: (sessionName: string, link: unknown) => Promise<{ ok: boolean; failed?: Array<{ sessionName?: string; message?: string }> }>;
   setPin?: typeof setSubSessionPinOnDaemon;
   announce?: (link: unknown, id: string) => Promise<SubSessionAnnounceOutcome>;
   getServerLink?: () => unknown;
@@ -108,13 +121,109 @@ export interface CreateSubSessionFromMcpDeps {
   strictTestDirGuard?: boolean;
 }
 
+function formatStopFailureDetail(res: { ok: boolean; failed?: Array<{ sessionName?: string; message?: string }> }): string {
+  const details = (res.failed ?? [])
+    .map((f) => (f.message ? `${f.sessionName ?? 'session'}: ${f.message}` : f.sessionName ?? 'stop failed'))
+    .filter(Boolean);
+  return details.length > 0 ? details.join('; ') : 'stop returned ok=false';
+}
+
+async function runSinglePendingCleanup(
+  entry: PendingSubSessionCleanup,
+  deps: {
+    lookup: (name: string) => SessionRecord | null | undefined;
+    stopFn: (sessionName: string, link: unknown) => Promise<{ ok: boolean; failed?: Array<{ sessionName?: string; message?: string }> }>;
+    removeIdentityFn: (scope: typeof SESSION_IDENTITY_SCOPES.SESSION, scopeKey: string) => Promise<unknown>;
+  },
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  if (!entry.stopConfirmed) {
+    try {
+      const stopRes = await deps.stopFn(entry.sessionName, entry.link);
+      if (!stopRes || stopRes.ok !== true) {
+        const msg = `stop failed for ${entry.sessionName}: ${stopRes ? formatStopFailureDetail(stopRes) : 'empty result'}`;
+        entry.lastError = msg;
+        return { ok: false, error: msg };
+      }
+    } catch (err) {
+      const msg = `stop threw for ${entry.sessionName}: ${err instanceof Error ? err.message : String(err)}`;
+      entry.lastError = msg;
+      return { ok: false, error: msg };
+    }
+    const leftover = deps.lookup(entry.sessionName);
+    if (leftover && leftover.state !== 'stopped') {
+      const msg = `session record still present after stop for ${entry.sessionName} (state=${leftover.state})`;
+      entry.lastError = msg;
+      return { ok: false, error: msg };
+    }
+    entry.stopConfirmed = true;
+  }
+
+  if (entry.scopeKey) {
+    try {
+      await deps.removeIdentityFn(SESSION_IDENTITY_SCOPES.SESSION, entry.scopeKey);
+    } catch (err) {
+      const msg = `identity cleanup failed for ${entry.sessionName} (${entry.scopeKey}): ${err instanceof Error ? err.message : String(err)}`;
+      entry.lastError = msg;
+      return { ok: false, error: msg };
+    }
+  }
+
+  pendingCleanupBySessionName.delete(entry.sessionName);
+  return { ok: true };
+}
+
+export async function retryPendingSubSessionCleanups(
+  deps: CreateSubSessionFromMcpDeps = {},
+): Promise<{ cleaned: string[]; remaining: Array<{ sessionName: string; error: string }> }> {
+  const lookup = deps.getSession ?? getSession;
+  const stopFn = deps.stopSubSession ?? ((name: string, link: unknown) => stopSubSession(name, link as Parameters<typeof stopSubSession>[1]));
+  const removeIdentityFn = deps.removeIdentity ?? removeLocalSessionIdentityProfile;
+  const cleaned: string[] = [];
+  const remaining: Array<{ sessionName: string; error: string }> = [];
+  for (const entry of [...pendingCleanupBySessionName.values()]) {
+    const res = await runSinglePendingCleanup(entry, { lookup, stopFn, removeIdentityFn });
+    if (res.ok) {
+      cleaned.push(entry.sessionName);
+    } else {
+      remaining.push({ sessionName: entry.sessionName, error: res.error });
+    }
+  }
+  return { cleaned, remaining };
+}
+
+export function getPendingSubSessionCleanupsForTests(): Array<{
+  sessionName: string;
+  projectName: string;
+  scopeKey: string | null;
+  stopConfirmed: boolean;
+  lastError: string;
+}> {
+  return [...pendingCleanupBySessionName.values()].map((e) => ({
+    sessionName: e.sessionName,
+    projectName: e.projectName,
+    scopeKey: e.scopeKey,
+    stopConfirmed: e.stopConfirmed,
+    lastError: e.lastError,
+  }));
+}
+
+export function __resetPendingSubSessionCleanupsForTests(): void {
+  pendingCleanupBySessionName.clear();
+}
+
+async function defaultResolveBoundServerId(): Promise<string> {
+  const { loadCredentials } = await import('../bind/bind-flow.js');
+  const creds = await loadCredentials();
+  return creds?.serverId ?? '';
+}
+
 export async function createSubSessionFromMcp(
   input: CreateSubSessionFromMcpInput,
   deps: CreateSubSessionFromMcpDeps = {},
 ): Promise<SessionCreateResult> {
   const lookup = deps.getSession ?? getSession;
   const listAll = deps.listSessions ?? (() => listSessions());
-  const resolveServerId = deps.resolveServerId ?? (async () => (await loadDaemonCredential().catch(() => null))?.serverId ?? '');
+  const resolveServerId = deps.resolveServerId ?? defaultResolveBoundServerId;
   const startFn = deps.startSubSession ?? startSubSession;
   const stopFn = deps.stopSubSession ?? ((name: string, link: unknown) => stopSubSession(name, link as Parameters<typeof stopSubSession>[1]));
   const setPinFn = deps.setPin ?? setSubSessionPinOnDaemon;
@@ -136,7 +245,16 @@ export async function createSubSessionFromMcp(
 
   const targetServer = typeof input.targetServer === 'string' ? input.targetServer.trim() : '';
   const targetServerId = typeof input.targetServerId === 'string' ? input.targetServerId.trim() : '';
-  const localServerId = await resolveServerId();
+  let localServerId: string;
+  try {
+    localServerId = (await resolveServerId()) ?? '';
+  } catch (err) {
+    return {
+      ok: false,
+      error: SESSION_CREATE_ERROR.INTERNAL_ERROR,
+      message: `Unable to determine local server binding for session creation: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
   if (
     (targetServerId && (!localServerId || targetServerId !== localServerId))
     || (targetServer && (!localServerId || targetServer !== localServerId))
@@ -283,32 +401,41 @@ export async function createSubSessionFromMcp(
   let wroteIdentityScopeKey: string | null = null;
   let started = false;
 
-  const rollback = async () => {
-    if (started) {
-      await stopFn(sessionName, link).catch(() => {});
+  const rollback = async (): Promise<string | null> => {
+    const entry: PendingSubSessionCleanup = {
+      projectName: caller.projectName,
+      sessionName,
+      scopeKey: wroteIdentityScopeKey,
+      link,
+      stopConfirmed: !started,
+      lastError: '',
+    };
+    const res = await runSinglePendingCleanup(entry, { lookup, stopFn, removeIdentityFn });
+    if (!res.ok) {
+      pendingCleanupBySessionName.set(sessionName, entry);
+      logger.warn(
+        { parentSession: caller.name, sessionName, scopeKey: wroteIdentityScopeKey, cleanupError: res.error },
+        'createSubSessionFromMcp rollback incomplete; retained pending cleanup entry',
+      );
+      return res.error;
     }
-    if (wroteIdentityScopeKey) {
-      await removeIdentityFn(SESSION_IDENTITY_SCOPES.SESSION, wroteIdentityScopeKey).catch(() => {});
-    }
+    return null;
   };
 
   try {
-    // Write session-scoped role identity BEFORE launch so turn 1 inherits
-    // user -> project -> session cleanly without altering parent/project/user identities.
-    let fallbackIdentityPrompt: string | undefined;
+    // Always persist session-scoped role identity BEFORE launch using the exact
+    // same `sessionIdentitySessionKey(localServerId, sessionName)` convention as
+    // `session-identity-resolver.ts` (including `:<sessionName>` when unbound),
+    // so turn 1 and reloads read the persisted profile without mutating parent/project/user.
     if (trimmedIdentity) {
-      if (localServerId) {
-        const scopeKey = sessionIdentitySessionKey(localServerId, sessionName);
-        await putIdentityFn({
-          scope: SESSION_IDENTITY_SCOPES.SESSION,
-          scopeKey,
-          content: trimmedIdentity,
-          source: 'mcp',
-        });
-        wroteIdentityScopeKey = scopeKey;
-      } else {
-        fallbackIdentityPrompt = trimmedIdentity;
-      }
+      const scopeKey = sessionIdentitySessionKey(localServerId, sessionName);
+      await putIdentityFn({
+        scope: SESSION_IDENTITY_SCOPES.SESSION,
+        scopeKey,
+        content: trimmedIdentity,
+        source: 'mcp',
+      });
+      wroteIdentityScopeKey = scopeKey;
     }
 
     const subRecord: SubSessionRecord = {
@@ -322,7 +449,6 @@ export async function createSubSessionFromMcp(
       ...(normalizedLabel !== undefined ? { label: normalizedLabel } : {}),
       parentSession: caller.name,
       fresh: true,
-      ...(fallbackIdentityPrompt ? { identityPrompt: fallbackIdentityPrompt } : {}),
     };
 
     started = true;
@@ -335,22 +461,22 @@ export async function createSubSessionFromMcp(
         pinned: true,
       });
       if (!pinRes.ok) {
-        await rollback();
+        const cleanupError = await rollback();
         return {
           ok: false,
           error: SESSION_CREATE_ERROR.INTERNAL_ERROR,
-          message: `Sub-session created but failed to pin: ${pinRes.message}`,
+          message: `Sub-session created but failed to pin: ${pinRes.message}${cleanupError ? ` (cleanup pending: ${cleanupError})` : ''}`,
         };
       }
     }
 
     const announceOutcome = await announceFn(link, id);
     if (announceOutcome === 'failed') {
-      await rollback();
+      const cleanupError = await rollback();
       return {
         ok: false,
         error: SESSION_CREATE_ERROR.INTERNAL_ERROR,
-        message: `Sub-session created but failed to announce to server: ${sessionName}`,
+        message: `Sub-session created but failed to announce to server: ${sessionName}${cleanupError ? ` (cleanup pending: ${cleanupError})` : ''}`,
       };
     }
 
@@ -367,16 +493,17 @@ export async function createSubSessionFromMcp(
       model: model ?? null,
       effort: effort ?? null,
       pinned,
-      identityApplied: Boolean(trimmedIdentity),
-      ...(trimmedIdentity ? {} : { identityHint: SUBSESSION_IDENTITY_HINT }),
+      identityApplied: Boolean(wroteIdentityScopeKey),
+      ...(wroteIdentityScopeKey ? {} : { identityHint: SUBSESSION_IDENTITY_HINT }),
     };
   } catch (err) {
     logger.warn({ err, parentSession: caller.name, sessionName }, 'createSubSessionFromMcp failed; rolling back');
-    await rollback();
+    const cleanupError = await rollback();
+    const baseMsg = err instanceof Error ? err.message : String(err);
     return {
       ok: false,
       error: SESSION_CREATE_ERROR.INTERNAL_ERROR,
-      message: err instanceof Error ? err.message : String(err),
+      message: `${baseMsg}${cleanupError ? ` (cleanup pending: ${cleanupError})` : ''}`,
     };
   } finally {
     inFlightBySessionName.delete(sessionName);

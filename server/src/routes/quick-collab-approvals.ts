@@ -16,10 +16,6 @@ import type { Env } from '../env.js';
 import { requireAuth } from '../security/authorization.js';
 import { SERVER_ID_HEADER } from '../../../shared/http-header-names.js';
 import {
-  buildCollabCallerProjectKeys,
-  doesSessionMatchProject,
-} from '../../../shared/cross-server-collab.js';
-import {
   QUICK_COLLAB_LIMITS,
   QUICK_COLLAB_MESSAGE_STATUS,
   QUICK_COLLAB_NOTIFY_KINDS,
@@ -41,6 +37,7 @@ import type { PushPayload } from './push.js';
 import logger from '../util/logger.js';
 import {
   addQuickCollabAgentRecord,
+  broadcastQuickCollabAgentsUpdated,
   deliverQuickCollabMessageOnPod,
   getQuickCollabRuntimeDeps,
 } from './quick-collab.js';
@@ -120,46 +117,6 @@ function effectiveApprovalRecord(row: QuickCollabAddApprovalRow, now: number): Q
     return { ...rec, status: QUICK_COLLAB_ADD_APPROVAL_STATUS.EXPIRED };
   }
   return rec;
-}
-
-/**
- * Authoritative Tier-2 same-project check for `kind === 'main'` targets.
- * Fails closed (`false`) whenever host or target session metadata is missing
- * or yields no normalized project matching keys.
- */
-export async function isSameProjectMainSession(
-  db: Pick<Database, 'queryOne'>,
-  hostServerId: string,
-  hostSessionKey: string,
-  targetServerId: string,
-  targetSessionKey: string,
-): Promise<boolean> {
-  const hostRow = await db.queryOne<{ project_name: string | null; project_dir?: string | null }>(
-    `SELECT project_name, project_dir
-       FROM sessions
-      WHERE server_id = $1 AND name = $2
-      LIMIT 1`,
-    [hostServerId, hostSessionKey],
-  );
-  if (!hostRow) return false;
-  const callerKeys = buildCollabCallerProjectKeys({
-    projectName: hostRow.project_name,
-    projectRoot: hostRow.project_dir,
-  });
-  if (callerKeys.length === 0) return false;
-
-  const targetRow = await db.queryOne<{ project_name: string | null; project_dir?: string | null }>(
-    `SELECT project_name, project_dir
-       FROM sessions
-      WHERE server_id = $1 AND name = $2
-      LIMIT 1`,
-    [targetServerId, targetSessionKey],
-  );
-  if (!targetRow) return false;
-  return doesSessionMatchProject(
-    { projectName: targetRow.project_name, projectDir: targetRow.project_dir },
-    callerKeys,
-  );
 }
 
 function sendApprovalFrameLocal(approval: QuickCollabAddApprovalRecord): boolean {
@@ -326,48 +283,72 @@ export async function createOrReuseQuickCollabAddApproval(
     now: number;
   },
 ): Promise<{ approval: QuickCollabAddApprovalRecord; reused: boolean }> {
-  const existing = await db.queryOne<QuickCollabAddApprovalRow>(
-    `SELECT *
-       FROM quick_collab_add_approvals
-      WHERE user_id = $1
-        AND host_server_id = $2
-        AND host_session_key = $3
-        AND target_server_id = $4
-        AND target_session_key = $5
-        AND status = $6
-        AND expires_at > $7
-      ORDER BY created_at DESC
-      LIMIT 1`,
-    [
-      input.userId,
-      input.hostServerId,
-      input.hostSessionKey,
-      input.targetServerId,
-      input.targetSessionKey,
-      QUICK_COLLAB_ADD_APPROVAL_STATUS.PENDING,
-      input.now,
-    ],
-  );
+  const lockKey = JSON.stringify([
+    'qcaa',
+    input.userId,
+    input.hostServerId,
+    input.hostSessionKey,
+    input.targetServerId,
+    input.targetSessionKey,
+  ]);
 
-  let approval: QuickCollabAddApprovalRecord;
-  let reused = false;
-  if (existing) {
-    reused = true;
-    const updated = await db.queryOne<QuickCollabAddApprovalRow>(
-      `UPDATE quick_collab_add_approvals
-          SET custom_alias = COALESCE($1, custom_alias),
-              reason = COALESCE($2, reason),
-              updated_at = $3,
-              version = version + 1
-        WHERE id = $4
-        RETURNING *`,
-      [input.customAlias, input.reason, input.now, existing.id],
+  const txResult = await db.transaction(async (tx) => {
+    // Serialize concurrent creation/reuse per full 5-tuple across pods.
+    await tx.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [lockKey]);
+    const effectiveNow = Math.max(input.now, getQuickCollabRuntimeDeps().now());
+
+    const existing = await tx.queryOne<QuickCollabAddApprovalRow>(
+      `SELECT *
+         FROM quick_collab_add_approvals
+        WHERE user_id = $1
+          AND host_server_id = $2
+          AND host_session_key = $3
+          AND target_server_id = $4
+          AND target_session_key = $5
+          AND status = $6
+          AND expires_at > $7
+        ORDER BY created_at DESC
+        LIMIT 1
+        FOR UPDATE`,
+      [
+        input.userId,
+        input.hostServerId,
+        input.hostSessionKey,
+        input.targetServerId,
+        input.targetSessionKey,
+        QUICK_COLLAB_ADD_APPROVAL_STATUS.PENDING,
+        effectiveNow,
+      ],
     );
-    approval = rowToApprovalRecord(updated ?? existing);
-  } else {
+
+    if (existing) {
+      const updated = await tx.queryOne<QuickCollabAddApprovalRow>(
+        `UPDATE quick_collab_add_approvals
+            SET custom_alias = COALESCE($1, custom_alias),
+                reason = COALESCE($2, reason),
+                updated_at = $3,
+                version = version + 1
+          WHERE id = $4
+            AND status = $5
+            AND expires_at > $6
+          RETURNING *`,
+        [
+          input.customAlias,
+          input.reason,
+          effectiveNow,
+          existing.id,
+          QUICK_COLLAB_ADD_APPROVAL_STATUS.PENDING,
+          effectiveNow,
+        ],
+      );
+      if (updated) {
+        return { approval: rowToApprovalRecord(updated), reused: true };
+      }
+    }
+
     const id = `qcaa_${randomUUID()}`;
-    const expiresAt = input.now + QUICK_COLLAB_ADD_APPROVAL_LIMITS.TTL_MS;
-    const inserted = await db.queryOne<QuickCollabAddApprovalRow>(
+    const expiresAt = effectiveNow + QUICK_COLLAB_ADD_APPROVAL_LIMITS.TTL_MS;
+    const inserted = await tx.queryOne<QuickCollabAddApprovalRow>(
       `INSERT INTO quick_collab_add_approvals (
          id, user_id,
          host_server_id, host_server_name, host_session_key, host_label,
@@ -392,42 +373,61 @@ export async function createOrReuseQuickCollabAddApproval(
         input.customAlias,
         input.reason,
         QUICK_COLLAB_ADD_APPROVAL_STATUS.PENDING,
-        input.now,
+        effectiveNow,
         expiresAt,
       ],
     );
-    approval = rowToApprovalRecord(inserted!);
-  }
+    return { approval: rowToApprovalRecord(inserted!), reused: false };
+  });
 
-  await broadcastApprovalUpdated(db, approval);
-  await dispatchApprovalPush(env, input.userId, approval);
-  return { approval, reused };
+  // Broadcast and push strictly after the transaction commits.
+  await broadcastApprovalUpdated(db, txResult.approval);
+  await dispatchApprovalPush(env, input.userId, txResult.approval);
+  return txResult;
 }
 
 /**
- * Strictly enforce human Web/App authentication (`requireAuth()`) and reject
- * any request carrying daemon credentials (`X-Server-Id`).
+ * Strictly enforce interactive human Web/App authentication and reject any
+ * request carrying the `X-Server-Id` header (even if empty/whitespace) or any
+ * non-interactive credential (API key, daemon token, companion, doc collaborator).
  */
 async function requireHumanApprovalAuth(
   c: Context<{ Bindings: Env; Variables: { userId: string } }>,
 ): Promise<{ ok: true; userId: string } | { ok: false; response: Response }> {
-  if (c.req.header(SERVER_ID_HEADER)?.trim()) {
+  const hasServerIdHeader = c.req.raw?.headers?.has(SERVER_ID_HEADER)
+    || c.req.header(SERVER_ID_HEADER) !== undefined;
+  if (hasServerIdHeader) {
     return {
       ok: false,
       response: c.json(
         {
           error: QUICK_COLLAB_ADD_APPROVAL_ERRORS.HUMAN_AUTH_REQUIRED,
-          message: 'Only human Web/App sessions may view or decide external-session approvals; daemon tokens are forbidden.',
+          message: 'Only interactive human Web/App sessions may view or decide external-session approvals; daemon headers are forbidden.',
         },
         403,
       ),
     };
   }
   let authed = false;
-  const middlewareRes = await requireAuth()(c as never, async () => {
+  const middlewareRes = await requireAuth({
+    allowedCredentialKinds: ['interactive'],
+    refuseDaemonCredential: true,
+  })(c as never, async () => {
     authed = true;
   });
   if (!authed) {
+    if (middlewareRes?.status === 403) {
+      return {
+        ok: false,
+        response: c.json(
+          {
+            error: QUICK_COLLAB_ADD_APPROVAL_ERRORS.HUMAN_AUTH_REQUIRED,
+            message: 'Only interactive human Web/App sessions may view or decide external-session approvals.',
+          },
+          403,
+        ),
+      };
+    }
     return {
       ok: false,
       response: middlewareRes ?? c.json({ error: QUICK_COLLAB_ADD_APPROVAL_ERRORS.HUMAN_AUTH_REQUIRED }, 401),
@@ -473,7 +473,6 @@ quickCollabApprovalRoutes.post('/:id/approve', async (c) => {
   if (!auth.ok) return auth.response;
 
   const id = c.req.param('id');
-  const now = getQuickCollabRuntimeDeps().now();
 
   const txRes = await c.env.DB.transaction(async (tx) => {
     const row = await tx.queryOne<QuickCollabAddApprovalRow>(
@@ -483,6 +482,8 @@ quickCollabApprovalRoutes.post('/:id/approve', async (c) => {
         FOR UPDATE`,
       [id],
     );
+    // Re-sample clock AFTER acquiring the row lock so wait time past expires_at returns 410.
+    const now = getQuickCollabRuntimeDeps().now();
     if (!row) {
       return { ok: false as const, status: 404 as const, error: QUICK_COLLAB_ADD_APPROVAL_ERRORS.NOT_FOUND, message: 'Approval request not found' };
     }
@@ -524,6 +525,7 @@ quickCollabApprovalRoutes.post('/:id/approve', async (c) => {
       targetSessionKey: row.target_session_key,
       customAlias: row.custom_alias,
       now,
+      deferBroadcast: true,
     });
     if (!addRes.ok) {
       return { ok: false as const, status: addRes.status, error: addRes.error, message: addRes.message };
@@ -548,6 +550,7 @@ quickCollabApprovalRoutes.post('/:id/approve', async (c) => {
       agent: addRes.agent,
       count: addRes.count,
       wakeupMessageId,
+      decidedNow: now,
     };
   });
 
@@ -557,8 +560,15 @@ quickCollabApprovalRoutes.post('/:id/approve', async (c) => {
     }
     return c.json({ error: txRes.error, message: txRes.message }, txRes.status);
   }
+  // Emit roster update, approval card update, and wakeup strictly AFTER commit.
+  await broadcastQuickCollabAgentsUpdated(
+    c.env.DB,
+    auth.userId,
+    txRes.approval.hostServerId,
+    txRes.approval.hostSessionKey,
+  );
   await broadcastApprovalUpdated(c.env.DB, txRes.approval);
-  await deliverApprovalWakeup(c.env.DB, txRes.wakeupMessageId, txRes.approval.hostServerId, now);
+  await deliverApprovalWakeup(c.env.DB, txRes.wakeupMessageId, txRes.approval.hostServerId, txRes.decidedNow);
   return c.json({ approval: txRes.approval, agent: txRes.agent, count: txRes.count });
 });
 
@@ -567,7 +577,6 @@ quickCollabApprovalRoutes.post('/:id/reject', async (c) => {
   if (!auth.ok) return auth.response;
 
   const id = c.req.param('id');
-  const now = getQuickCollabRuntimeDeps().now();
 
   const txRes = await c.env.DB.transaction(async (tx) => {
     const row = await tx.queryOne<QuickCollabAddApprovalRow>(
@@ -577,6 +586,8 @@ quickCollabApprovalRoutes.post('/:id/reject', async (c) => {
         FOR UPDATE`,
       [id],
     );
+    // Re-sample clock AFTER acquiring the row lock so wait time past expires_at returns 410.
+    const now = getQuickCollabRuntimeDeps().now();
     if (!row) {
       return { ok: false as const, status: 404 as const, error: QUICK_COLLAB_ADD_APPROVAL_ERRORS.NOT_FOUND, message: 'Approval request not found' };
     }
@@ -623,7 +634,7 @@ quickCollabApprovalRoutes.post('/:id/reject', async (c) => {
     );
     const approval = rowToApprovalRecord(updatedRow!);
     const wakeupMessageId = await insertApprovalHostWakeupTx(tx, auth.userId, approval, now);
-    return { ok: true as const, approval, wakeupMessageId };
+    return { ok: true as const, approval, wakeupMessageId, decidedNow: now };
   });
 
   if (!txRes.ok) {
@@ -633,6 +644,6 @@ quickCollabApprovalRoutes.post('/:id/reject', async (c) => {
     return c.json({ error: txRes.error, message: txRes.message }, txRes.status);
   }
   await broadcastApprovalUpdated(c.env.DB, txRes.approval);
-  await deliverApprovalWakeup(c.env.DB, txRes.wakeupMessageId, txRes.approval.hostServerId, now);
+  await deliverApprovalWakeup(c.env.DB, txRes.wakeupMessageId, txRes.approval.hostServerId, txRes.decidedNow);
   return c.json({ approval: txRes.approval });
 });

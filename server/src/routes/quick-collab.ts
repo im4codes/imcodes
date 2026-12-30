@@ -34,8 +34,12 @@ import { validateQuickCollabAddApprovalReason } from '../../../shared/quick-coll
 import {
   createOrReuseQuickCollabAddApproval,
   deliverQuickCollabAddApprovalUpdatedOnPod,
-  isSameProjectMainSession,
 } from './quick-collab-approvals.js';
+import {
+  filterDefaultMcpCandidates,
+  isOwnQuickCollabSubSession,
+  isSameProjectMainSession,
+} from './quick-collab-mcp-policy.js';
 import { resolveEffectivePresenceState } from '../util/presence-route.js';
 import logger from '../util/logger.js';
 import { WsBridge } from '../ws/bridge.js';
@@ -2298,7 +2302,7 @@ async function countWindowAgents(
   return toNum(row?.cnt);
 }
 
-async function broadcastQuickCollabAgentsUpdated(
+export async function broadcastQuickCollabAgentsUpdated(
   db: Database,
   userId: string,
   hostServerId: string,
@@ -2492,6 +2496,7 @@ export async function addQuickCollabAgentRecord(
     targetSessionKey: string;
     customAlias: string | null;
     now: number;
+    deferBroadcast?: boolean;
   },
 ): Promise<
   | { ok: true; agent: QuickCollabAgentDto; duplicated: boolean; count: number }
@@ -2505,6 +2510,7 @@ export async function addQuickCollabAgentRecord(
     targetSessionKey,
     customAlias,
     now,
+    deferBroadcast = false,
   } = input;
   const hostAuth = await authorizeQuickCollabSession(db, userId, hostServerId, hostSessionKey, now, {
     allowMissingHost: true,
@@ -2539,7 +2545,9 @@ export async function addQuickCollabAgentRecord(
       [customAlias ?? existing.custom_alias, targetAuth.info.sessionId, now, existing.id],
     );
     const [agent] = await enrichQuickCollabAgents(db, userId, [updated ?? existing], now);
-    const count = await broadcastQuickCollabAgentsUpdated(db, userId, hostServerId, hostSessionKey);
+    const count = deferBroadcast
+      ? await countWindowAgents(db, userId, hostServerId, hostSessionKey)
+      : await broadcastQuickCollabAgentsUpdated(db, userId, hostServerId, hostSessionKey);
     return { ok: true, agent: agent!, duplicated: true, count };
   }
 
@@ -2576,7 +2584,9 @@ export async function addQuickCollabAgentRecord(
     ],
   );
   const [agent] = await enrichQuickCollabAgents(db, userId, [inserted!], now);
-  const count = await broadcastQuickCollabAgentsUpdated(db, userId, hostServerId, hostSessionKey);
+  const count = deferBroadcast
+    ? await countWindowAgents(db, userId, hostServerId, hostSessionKey)
+    : await broadcastQuickCollabAgentsUpdated(db, userId, hostServerId, hostSessionKey);
   return { ok: true, agent: agent!, duplicated: false, count };
 }
 
@@ -4083,37 +4093,14 @@ quickCollabRoutes.post('/mcp/list', async (c) => {
     return c.json({ agents, candidates });
   }
   // Default MCP candidate view exposes ONLY own sub-sessions and same-project main sessions.
-  const sameServerMains: typeof candidates.sameServer = [];
-  for (const cand of candidates.sameServer) {
-    if (
-      cand.kind === QUICK_COLLAB_TARGET_KINDS.MAIN
-      && await isSameProjectMainSession(c.env.DB, resolved.serverId, resolved.hostSessionKey, cand.serverId, cand.sessionKey)
-    ) {
-      sameServerMains.push(cand);
-    }
-  }
-  const remoteSameProject: typeof candidates.remoteServers = [];
-  for (const srv of candidates.remoteServers) {
-    const matched: typeof srv.sessions = [];
-    for (const cand of srv.sessions) {
-      if (
-        cand.kind === QUICK_COLLAB_TARGET_KINDS.MAIN
-        && await isSameProjectMainSession(c.env.DB, resolved.serverId, resolved.hostSessionKey, cand.serverId, cand.sessionKey)
-      ) {
-        matched.push(cand);
-      }
-    }
-    if (matched.length > 0) {
-      remoteSameProject.push({ ...srv, sessions: matched });
-    }
-  }
+  const filteredCandidates = await filterDefaultMcpCandidates(c.env.DB, {
+    hostServerId: resolved.serverId,
+    hostSessionKey: resolved.hostSessionKey,
+    candidates,
+  });
   return c.json({
     agents,
-    candidates: {
-      currentSubs: candidates.currentSubs,
-      sameServer: sameServerMains,
-      remoteServers: remoteSameProject,
-    },
+    candidates: filteredCandidates,
   });
 });
 
@@ -4169,10 +4156,13 @@ quickCollabRoutes.post('/mcp/add', async (c) => {
 
   // Strict 3-tier gate (no allowExternal/force AI bypass parameter exists):
   // Tier 1: Own sub-session under the current local Brain -> allow directly.
-  const isOwnSubSession =
-    targetServerId === resolved.serverId
-    && targetAuth.info.kind === QUICK_COLLAB_TARGET_KINDS.SUB
-    && targetAuth.info.parentSession === resolved.hostSessionKey;
+  const isOwnSubSession = isOwnQuickCollabSubSession({
+    hostServerId: resolved.serverId,
+    hostSessionKey: resolved.hostSessionKey,
+    targetServerId,
+    targetKind: targetAuth.info.kind,
+    targetParentSession: targetAuth.info.parentSession,
+  });
   // Tier 2: Same-project main session (authoritative match; never auto-allows external sub-sessions).
   const isSameProjMain =
     !isOwnSubSession

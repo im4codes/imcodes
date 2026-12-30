@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   SESSION_IDENTITY_SCOPES,
   sessionIdentitySessionKey,
@@ -18,10 +18,18 @@ import type { SessionRecord } from '../../src/store/session-store.js';
 import type { SubSessionRecord } from '../../src/daemon/subsession-manager.js';
 import {
   SUBSESSION_IDENTITY_HINT,
+  __resetPendingSubSessionCleanupsForTests,
   createSubSessionFromMcp,
+  getPendingSubSessionCleanupsForTests,
+  retryPendingSubSessionCleanups,
   type CreateSubSessionFromMcpDeps,
 } from '../../src/daemon/subsession-mcp-create.js';
+import { profilesForSession } from '../../src/daemon/session-identity-resolver.js';
 import { createMemoryMcpToolHandlers } from '../../src/daemon/memory-mcp-tools.js';
+
+afterEach(() => {
+  __resetPendingSubSessionCleanupsForTests();
+});
 
 function makeBrain(overrides?: Partial<SessionRecord>): SessionRecord {
   return {
@@ -165,17 +173,49 @@ describe('createSubSessionFromMcp', () => {
     expect(h.startedSubs[0]?.identityPrompt).toBeUndefined();
   });
 
-  it('falls back to identityPrompt on startSubSession when local serverId is unavailable', async () => {
+  it('persists session-scoped identity under unbound scopeKey (:<sessionName>) matching resolver on first turn & reload', async () => {
     const h = makeDeps([makeBrain()], { resolveServerId: async () => '' });
+    const rolePrompt = 'Independent UX reviewer focused on mobile ergonomics.';
     const res = await createSubSessionFromMcp({
       callerName: 'deck_alpha_brain',
-      identity: 'Independent UX reviewer focused on mobile ergonomics.',
+      identity: rolePrompt,
     }, h.deps);
 
     expect(res.ok).toBe(true);
     if (!res.ok) return;
+    const expectedScopeKey = sessionIdentitySessionKey('', res.sessionName);
+    expect(expectedScopeKey).toBe(`:${res.sessionName}`);
     expect(res.identityApplied).toBe(true);
-    expect(h.startedSubs[0]?.identityPrompt).toBe('Independent UX reviewer focused on mobile ergonomics.');
+    expect(h.startedSubs[0]?.identityPrompt).toBeUndefined();
+    expect([...h.identities.entries()]).toEqual([
+      [`${SESSION_IDENTITY_SCOPES.SESSION}:${expectedScopeKey}`, rolePrompt],
+    ]);
+
+    // Verify resolver finds the persisted profile for the new sub-session (first turn & reload)
+    // and never leaks it onto the parent Brain session.
+    const profiles = [
+      { scope: SESSION_IDENTITY_SCOPES.USER, scopeKey: '', contentHash: 'u', content: 'user-rule' },
+      { scope: SESSION_IDENTITY_SCOPES.PROJECT, scopeKey: 'alpha', contentHash: 'p', content: 'proj-rule' },
+      { scope: SESSION_IDENTITY_SCOPES.SESSION, scopeKey: expectedScopeKey, contentHash: 's', content: rolePrompt },
+    ];
+    const subMatches = profilesForSession(profiles, { name: res.sessionName, projectName: 'alpha' }, '');
+    expect(subMatches.map((p) => p.scope)).toEqual(['user', 'project', 'session']);
+    expect(subMatches.find((p) => p.scope === 'session')?.content).toBe(rolePrompt);
+    const parentMatches = profilesForSession(profiles, { name: 'deck_alpha_brain', projectName: 'alpha' }, '');
+    expect(parentMatches.map((p) => p.scope)).toEqual(['user', 'project']);
+  });
+
+  it('fails closed without launching or persisting identity when resolveServerId throws', async () => {
+    const h = makeDeps([makeBrain()], {
+      resolveServerId: async () => { throw new Error('credentials file unreadable'); },
+    });
+    const res = await createSubSessionFromMcp({
+      callerName: 'deck_alpha_brain',
+      identity: 'Role that must not launch without known binding',
+    }, h.deps);
+    expect(res.ok).toBe(false);
+    expect(res).toMatchObject({ error: SESSION_CREATE_ERROR.INTERNAL_ERROR });
+    expect(h.startedSubs).toHaveLength(0);
     expect(h.identities.size).toBe(0);
   });
 
@@ -263,6 +303,98 @@ describe('createSubSessionFromMcp', () => {
     expect(r3).toMatchObject({ ok: false, error: SESSION_CREATE_ERROR.INTERNAL_ERROR });
     expect(h3.removedIdentities).toHaveLength(1);
     expect(h3.stopped).toHaveLength(1);
+  });
+  it('retains pending cleanup & reports failures when stop returns ok:false, throws, leaves record, or identity delete fails', async () => {
+    const sibling = makeBrain({ name: 'deck_sub_sibling', role: 'sibling', parentSession: 'deck_alpha_brain' });
+    const siblingKey = sessionIdentitySessionKey('srv-local', sibling.name);
+
+    // 1. stopSubSession returns { ok: false } -> identity must NOT be deleted; pending cleanup retained.
+    const h1 = makeDeps([makeBrain(), sibling], {
+      announce: async () => 'failed',
+      stopSubSession: async () => ({ ok: false, failed: [{ sessionName: 'target', message: 'kill timeout' }] }),
+    });
+    h1.identities.set(`${SESSION_IDENTITY_SCOPES.SESSION}:${siblingKey}`, 'sibling role');
+    const r1 = await createSubSessionFromMcp({ callerName: 'deck_alpha_brain', identity: 'Role stop-false' }, h1.deps);
+    expect(r1.ok).toBe(false);
+    if (!r1.ok) expect(r1.message).toContain('cleanup pending');
+    expect(h1.removedIdentities).toHaveLength(0);
+    const pending1 = getPendingSubSessionCleanupsForTests();
+    expect(pending1).toHaveLength(1);
+    const createdName1 = pending1[0]!.sessionName;
+    expect(pending1[0]!.stopConfirmed).toBe(false);
+
+    // Retry succeeds -> cleans ONLY the created session & its identity; sibling untouched!
+    const retry1 = await retryPendingSubSessionCleanups({
+      ...h1.deps,
+      stopSubSession: async (name) => {
+        h1.stopped.push(name);
+        h1.store.delete(name);
+        return { ok: true };
+      },
+    });
+    expect(retry1).toEqual({ cleaned: [createdName1], remaining: [] });
+    expect(h1.stopped).toEqual([createdName1]);
+    expect(h1.identities.get(`${SESSION_IDENTITY_SCOPES.SESSION}:${siblingKey}`)).toBe('sibling role');
+    expect(h1.store.has(sibling.name)).toBe(true);
+    expect(getPendingSubSessionCleanupsForTests()).toHaveLength(0);
+
+    // 2. stopSubSession throws -> identity NOT deleted; failure reported.
+    const h2 = makeDeps([makeBrain()], {
+      setPin: async () => ({ ok: false, error: 'internal_error', message: 'pin failed' }),
+      stopSubSession: async () => { throw new Error('transport hang'); },
+    });
+    const r2 = await createSubSessionFromMcp({ callerName: 'deck_alpha_brain', identity: 'Role stop-throw' }, h2.deps);
+    expect(r2.ok).toBe(false);
+    if (!r2.ok) {
+      expect(r2.message).toContain('cleanup pending');
+      expect(r2.message).toContain('transport hang');
+    }
+    expect(h2.removedIdentities).toHaveLength(0);
+    expect(getPendingSubSessionCleanupsForTests()).toHaveLength(1);
+    __resetPendingSubSessionCleanupsForTests();
+
+    // 3. stopSubSession succeeds but leaves an error record -> treated as incomplete stop; identity kept.
+    const h3 = makeDeps([makeBrain()], {
+      announce: async () => 'failed',
+      stopSubSession: async (name) => {
+        const cur = h3.store.get(name);
+        if (cur) h3.store.set(name, { ...cur, state: 'error' });
+        return { ok: true };
+      },
+    });
+    const r3 = await createSubSessionFromMcp({ callerName: 'deck_alpha_brain', identity: 'Role leftover-record' }, h3.deps);
+    expect(r3.ok).toBe(false);
+    if (!r3.ok) expect(r3.message).toContain('still present');
+    expect(h3.removedIdentities).toHaveLength(0);
+    expect(getPendingSubSessionCleanupsForTests()).toHaveLength(1);
+    __resetPendingSubSessionCleanupsForTests();
+
+    // 4. stop succeeds & record removed, then removeIdentity throws -> stopConfirmed=true retained; retry skips stop!
+    let retryStopCalls = 0;
+    const h4 = makeDeps([makeBrain()], {
+      announce: async () => 'failed',
+      removeIdentity: async () => { throw new Error('sqlite busy'); },
+    });
+    const r4 = await createSubSessionFromMcp({ callerName: 'deck_alpha_brain', identity: 'Role id-del-fail' }, h4.deps);
+    expect(r4.ok).toBe(false);
+    if (!r4.ok) {
+      expect(r4.message).toContain('identity cleanup failed');
+      expect(r4.message).toContain('sqlite busy');
+    }
+    const pending4 = getPendingSubSessionCleanupsForTests();
+    expect(pending4).toHaveLength(1);
+    expect(pending4[0]!.stopConfirmed).toBe(true);
+    const retry4 = await retryPendingSubSessionCleanups({
+      ...h4.deps,
+      stopSubSession: async () => { retryStopCalls += 1; return { ok: true }; },
+      removeIdentity: async (scope, scopeKey) => {
+        h4.removedIdentities.push({ scope, scopeKey });
+        h4.identities.delete(`${scope}:${scopeKey}`);
+      },
+    });
+    expect(retryStopCalls).toBe(0);
+    expect(retry4.cleaned).toEqual([pending4[0]!.sessionName]);
+    expect(h4.identities.size).toBe(0);
   });
 });
 

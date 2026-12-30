@@ -43,6 +43,10 @@ import {
   RETIRED_SUPERVISION_MCP_MESSAGE,
   RETIRED_SUPERVISION_MCP_TOOL_SET,
 } from '../../shared/memory-mcp-contracts.js';
+import {
+  SESSION_CREATE_HOOK_MAX_BODY_BYTES,
+  SESSION_CREATE_KINDS,
+} from '../../shared/session-mcp-control.js';
 import http from 'http';
 import logger from '../util/logger.js';
 import { timelineEmitter } from './timeline-emitter.js';
@@ -2916,19 +2920,23 @@ export async function startHookServer(
         return;
       }
       try {
-        const body = JSON.parse(await readBody(req, 16 * 1024)) as Record<string, unknown>;
+        const body = JSON.parse(await readBody(req, SESSION_CREATE_HOOK_MAX_BODY_BYTES)) as Record<string, unknown>;
         const senderHeader = req.headers['x-imcodes-session'];
         const authenticatedSender = Array.isArray(senderHeader) ? senderHeader[0] : senderHeader;
         const from = typeof body.from === 'string' ? body.from.trim() : '';
-        const kind = body.kind === 'sub' ? 'sub' : body.kind === 'main' ? 'main' : undefined;
+        const kind = body.kind === SESSION_CREATE_KINDS.SUB
+          ? SESSION_CREATE_KINDS.SUB
+          : body.kind === SESSION_CREATE_KINDS.MAIN
+            ? SESSION_CREATE_KINDS.MAIN
+            : undefined;
         const project = typeof body.project === 'string' ? body.project.trim() : '';
-        if (!from || authenticatedSender !== from || (kind !== 'sub' && !project)) {
+        if (!from || authenticatedSender !== from || (kind !== SESSION_CREATE_KINDS.SUB && !project)) {
           res.writeHead(400, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: false, error: 'invalid session create request' }));
           return;
         }
         const create = options.createSession ?? (async (callerName, request) => {
-          if (request.kind === 'sub') {
+          if (request.kind === SESSION_CREATE_KINDS.SUB) {
             const { createSubSessionFromMcp } = await import('./subsession-mcp-create.js');
             return createSubSessionFromMcp({ callerName, ...request });
           }

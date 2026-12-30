@@ -18,8 +18,11 @@ import {
 } from '../../shared/quick-collab-approvals.js';
 import { __setQuickCollabRuntimeDepsForTests } from '../src/routes/quick-collab.js';
 import {
-  __setQuickCollabApprovalPushSenderForTests,
+  filterDefaultMcpCandidates,
   isSameProjectMainSession,
+} from '../src/routes/quick-collab-mcp-policy.js';
+import {
+  __setQuickCollabApprovalPushSenderForTests,
 } from '../src/routes/quick-collab-approvals.js';
 import type { PushPayload } from '../src/routes/push.js';
 
@@ -99,15 +102,24 @@ function createFakeApprovalDb(nowMs: number) {
   ];
   const subSessions: SubSessionRow[] = [
     { id: 'own1', server_id: 'srv-1', type: 'codex-sdk', label: 'OwnSub', parent_session: 'deck_cd_brain', closed_at: null, execution_clone_metadata: null, created_at: 1 },
-    { id: 'opschild', server_id: 'srv-1', type: 'codex-sdk', label: 'OpsChild', parent_session: 'deck_ops_brain', closed_at: null, execution_clone_metadata: null, created_at: 2 },
+    { id: 'own2', server_id: 'srv-1', type: 'codex-sdk', label: 'OwnSibling', parent_session: 'deck_cd_brain', closed_at: null, execution_clone_metadata: null, created_at: 2 },
+    { id: 'opschild', server_id: 'srv-1', type: 'codex-sdk', label: 'OpsChild', parent_session: 'deck_ops_brain', closed_at: null, execution_clone_metadata: null, created_at: 3 },
     // Sub-session under a SAME-PROJECT peer main session on srv-2 -> MUST still require Tier-3 approval!
-    { id: 'peersub', server_id: 'srv-2', type: 'agy-sdk', label: 'PeerSub', parent_session: 'deck_cd_brain', closed_at: null, execution_clone_metadata: null, created_at: 3 },
+    { id: 'peersub', server_id: 'srv-2', type: 'agy-sdk', label: 'PeerSub', parent_session: 'deck_cd_brain', closed_at: null, execution_clone_metadata: null, created_at: 4 },
+  ];
+  const apiKeys: Array<{ id: string; key_hash: string; user_id: string; scope: string; revoked_at: number | null; grace_expires_at: number | null }> = [
+    { id: 'k-1', key_hash: sha256Hex('deck_api-key-u1'), user_id: 'u-1', scope: 'full', revoked_at: null, grace_expires_at: null },
   ];
   const agents: AgentRow[] = [];
   const approvals: ApprovalRow[] = [];
   const messages: Array<Record<string, unknown>> = [];
   const wakeupBatches = new Set<string>();
+  const sessionQueryLog: string[] = [];
   let txChain = Promise.resolve();
+  let failNextWakeupInsert: Error | null = null;
+  let onBeforeTxCommit: ((staged: { agents: AgentRow[]; approvals: ApprovalRow[]; messages: Array<Record<string, unknown>> }) => void) | null = null;
+  let onApprovalRowLocked: (() => void) | null = null;
+  let onLockAcquire: ((sql: string) => void) | null = null;
 
   const runQuery = async <T>(
     sql: string,
@@ -120,6 +132,15 @@ function createFakeApprovalDb(nowMs: number) {
     const mStore = staged?.messages ?? messages;
     const wStore = staged?.wakeupBatches ?? wakeupBatches;
 
+    if (s.includes('FROM api_keys')) {
+      return apiKeys
+        .filter((k) => k.key_hash === params[0] && k.revoked_at === null)
+        .map((k) => ({ ...k, user_status: 'active', password_must_change: false, sessions_valid_after: 0 })) as T[];
+    }
+    if (s.includes('pg_advisory_xact_lock')) {
+      onLockAcquire?.(s);
+      return [{ pg_advisory_xact_lock: '' }] as T[];
+    }
     if (s.includes('FROM servers WHERE id = $1 AND token_hash = $2')) {
       return servers.filter((r) => r.id === params[0] && r.token_hash === params[1]) as T[];
     }
@@ -147,7 +168,14 @@ function createFakeApprovalDb(nowMs: number) {
     if (s.includes('FROM sessions WHERE server_id = $1 AND NOT starts_with(name, $2)')) {
       return sessions.filter((r) => r.server_id === params[0] && !r.name.startsWith(String(params[1]))) as T[];
     }
+    if (s.includes('FROM sessions WHERE server_id = ANY($1::text[]) AND name = ANY($2::text[])')) {
+      sessionQueryLog.push(s);
+      const ids = new Set((params[0] as string[]) ?? []);
+      const names = new Set((params[1] as string[]) ?? []);
+      return sessions.filter((r) => ids.has(r.server_id) && names.has(r.name)) as T[];
+    }
     if (s.includes('FROM sessions WHERE server_id = ANY($1::text[])')) {
+      sessionQueryLog.push(s);
       const ids = new Set((params[0] as string[]) ?? []);
       return sessions.filter((r) => ids.has(r.server_id) && !r.name.startsWith('deck_sub_')) as T[];
     }
@@ -229,6 +257,9 @@ function createFakeApprovalDb(nowMs: number) {
         .sort((a, b) => b.created_at - a.created_at) as T[];
     }
     if (s.startsWith('SELECT * FROM quick_collab_add_approvals WHERE id = $1')) {
+      if (s.includes('FOR UPDATE')) {
+        onApprovalRowLocked?.();
+      }
       return apStore.filter((r) => r.id === params[0] && (params.length < 2 || r.host_server_id === params[1])) as T[];
     }
     if (s.startsWith('INSERT INTO quick_collab_add_approvals')) {
@@ -259,7 +290,7 @@ function createFakeApprovalDb(nowMs: number) {
       return [row] as T[];
     }
     if (s.startsWith('UPDATE quick_collab_add_approvals SET custom_alias = COALESCE')) {
-      const row = apStore.find((r) => r.id === params[3]);
+      const row = apStore.find((r) => r.id === params[3] && r.status === params[4] && r.expires_at > Number(params[5]));
       if (!row) return [] as T[];
       if (params[0] != null) row.custom_alias = String(params[0]);
       if (params[1] != null) row.reason = String(params[1]);
@@ -286,6 +317,11 @@ function createFakeApprovalDb(nowMs: number) {
       return [{ ...row }] as T[];
     }
     if (s.startsWith('INSERT INTO quick_collab_messages')) {
+      if (failNextWakeupInsert) {
+        const err = failNextWakeupInsert;
+        failNextWakeupInsert = null;
+        throw err;
+      }
       const batchId = params[2] == null ? null : String(params[2]);
       if (batchId && wStore.has(batchId)) return [] as T[];
       if (batchId) wStore.add(batchId);
@@ -319,6 +355,7 @@ function createFakeApprovalDb(nowMs: number) {
       try {
         await Promise.resolve();
         const out = await fn(tx);
+        onBeforeTxCommit?.(staged);
         agents.splice(0, agents.length, ...staged.agents);
         approvals.splice(0, approvals.length, ...staged.approvals);
         messages.splice(0, messages.length, ...staged.messages);
@@ -332,7 +369,19 @@ function createFakeApprovalDb(nowMs: number) {
     listen: async () => ({ unlisten: async () => {} }),
   } as unknown as Database;
 
-  return { db, agents, approvals, messages };
+  return {
+    db,
+    servers,
+    sessions,
+    agents,
+    approvals,
+    messages,
+    sessionQueryLog,
+    setFailNextWakeupInsert: (err: Error | null) => { failNextWakeupInsert = err; },
+    setOnBeforeTxCommit: (fn: typeof onBeforeTxCommit) => { onBeforeTxCommit = fn; },
+    setOnApprovalRowLocked: (fn: typeof onApprovalRowLocked) => { onApprovalRowLocked = fn; },
+    setOnLockAcquire: (fn: typeof onLockAcquire) => { onLockAcquire = fn; },
+  };
 }
 
 describe('quick-collab 3-tier gate & human-only external-session approvals', () => {
@@ -572,7 +621,7 @@ describe('quick-collab 3-tier gate & human-only external-session approvals', () 
         remoteServers: Array<{ serverId: string; sessions: Array<{ sessionKey: string }> }>;
       };
     };
-    expect(defaultJson.candidates.currentSubs.map((s) => s.sessionKey)).toEqual(['deck_sub_own1']);
+    expect(defaultJson.candidates.currentSubs.map((s) => s.sessionKey)).toEqual(['deck_sub_own1', 'deck_sub_own2']);
     expect(defaultJson.candidates.sameServer).toEqual([]);
     expect(defaultJson.candidates.remoteServers.map((r) => ({
       serverId: r.serverId,
@@ -597,6 +646,236 @@ describe('quick-collab 3-tier gate & human-only external-session approvals', () 
     expect(webCand.status).toBe(200);
     const webJson = (await webCand.json()) as typeof defaultJson.candidates;
     expect(webJson.sameServer.map((s) => s.sessionKey)).toContain('deck_ops_brain');
+  });
+
+  it('enforces interactive-only auth on /approvals (rejects API key, blank X-Server-Id, daemon, unauthenticated with zero mutation)', async () => {
+    const reqRes = await app.request(`${QUICK_COLLAB_API_PATH}/mcp/add`, {
+      method: 'POST',
+      headers: daemonHeaders(),
+      body: JSON.stringify({ hostSessionKey: 'deck_cd_brain', targetServerId: 'srv-1', targetSessionKey: 'deck_ops_brain' }),
+    });
+    const approval = ((await reqRes.json()) as { approval: QuickCollabAddApprovalRecord }).approval;
+    const endpoints = [
+      ['GET', `${QUICK_COLLAB_ADD_APPROVAL_API_PATH}?hostServerId=srv-1&hostSessionKey=deck_cd_brain`],
+      ['POST', `${QUICK_COLLAB_ADD_APPROVAL_API_PATH}/${approval.id}/approve`],
+      ['POST', `${QUICK_COLLAB_ADD_APPROVAL_API_PATH}/${approval.id}/reject`],
+    ] as const;
+
+    const apiKeyHeaders = { 'Content-Type': 'application/json', Authorization: 'Bearer deck_api-key-u1' };
+    const blankServerHeader = { ...webHeaders('u-1'), [SERVER_ID_HEADER]: '   ' };
+
+    for (const [method, path] of endpoints) {
+      // Unauthenticated -> 401
+      expect((await app.request(path, { method })).status).toBe(401);
+      // Non-interactive API key -> 403 HUMAN_AUTH_REQUIRED
+      const apiRes = await app.request(path, { method, headers: apiKeyHeaders });
+      expect(apiRes.status).toBe(403);
+      expect(((await apiRes.json()) as { error: string }).error).toBe(QUICK_COLLAB_ADD_APPROVAL_ERRORS.HUMAN_AUTH_REQUIRED);
+      // Blank/whitespace X-Server-Id -> 403 HUMAN_AUTH_REQUIRED
+      const blankRes = await app.request(path, { method, headers: blankServerHeader });
+      expect(blankRes.status).toBe(403);
+      expect(((await blankRes.json()) as { error: string }).error).toBe(QUICK_COLLAB_ADD_APPROVAL_ERRORS.HUMAN_AUTH_REQUIRED);
+    }
+
+    // Zero mutation from rejected calls.
+    expect(fake.approvals[0]?.status).toBe(QUICK_COLLAB_ADD_APPROVAL_STATUS.PENDING);
+    expect(fake.agents).toHaveLength(0);
+    // Interactive human session succeeds.
+    expect((await app.request(endpoints[0][1], { method: 'GET', headers: webHeaders('u-1') })).status).toBe(200);
+  });
+
+  it('serializes concurrent first-time /mcp/add requests per 5-tuple and never rewrites decided approvals', async () => {
+    // Concurrent identical requests -> exactly 1 pending row (one reused=false, one reused=true).
+    const [r1, r2] = await Promise.all([
+      app.request(`${QUICK_COLLAB_API_PATH}/mcp/add`, {
+        method: 'POST',
+        headers: daemonHeaders(),
+        body: JSON.stringify({ hostSessionKey: 'deck_cd_brain', targetServerId: 'srv-1', targetSessionKey: 'deck_ops_brain', reason: 'First' }),
+      }),
+      app.request(`${QUICK_COLLAB_API_PATH}/mcp/add`, {
+        method: 'POST',
+        headers: daemonHeaders(),
+        body: JSON.stringify({ hostSessionKey: 'deck_cd_brain', targetServerId: 'srv-1', targetSessionKey: 'deck_ops_brain', reason: 'Second' }),
+      }),
+    ]);
+    expect(r1.status).toBe(202);
+    expect(r2.status).toBe(202);
+    const j1 = (await r1.json()) as { reused: boolean; approval: QuickCollabAddApprovalRecord };
+    const j2 = (await r2.json()) as { reused: boolean; approval: QuickCollabAddApprovalRecord };
+    expect([j1.reused, j2.reused].sort()).toEqual([false, true]);
+    expect(j1.approval.id).toBe(j2.approval.id);
+    expect(fake.approvals).toHaveLength(1);
+
+    // Different host window creates a separate independent approval card.
+    const diffHost = await app.request(`${QUICK_COLLAB_API_PATH}/mcp/add`, {
+      method: 'POST',
+      headers: daemonHeaders(),
+      body: JSON.stringify({ hostSessionKey: 'deck_empty_brain', targetServerId: 'srv-1', targetSessionKey: 'deck_ops_brain' }),
+    });
+    expect(diffHost.status).toBe(202);
+    expect(fake.approvals).toHaveLength(2);
+
+    // Approve first card, then confirm another /mcp/add NEVER mutates the approved terminal row.
+    const approvedId = j1.approval.id;
+    const approveRes = await app.request(`${QUICK_COLLAB_ADD_APPROVAL_API_PATH}/${approvedId}/approve`, {
+      method: 'POST',
+      headers: webHeaders('u-1'),
+    });
+    expect(approveRes.status).toBe(200);
+    const afterApprove = { ...fake.approvals.find((a) => a.id === approvedId)! };
+
+    const postDecision = await app.request(`${QUICK_COLLAB_API_PATH}/mcp/add`, {
+      method: 'POST',
+      headers: daemonHeaders(),
+      body: JSON.stringify({ hostSessionKey: 'deck_cd_brain', targetServerId: 'srv-1', targetSessionKey: 'deck_ops_brain', reason: 'Should not touch terminal' }),
+    });
+    expect(postDecision.status).toBe(202);
+    const postDecisionJson = (await postDecision.json()) as { reused: boolean; approval: QuickCollabAddApprovalRecord };
+    expect(postDecisionJson.reused).toBe(false);
+    expect(postDecisionJson.approval.id).not.toBe(approvedId);
+    expect(fake.approvals.find((a) => a.id === approvedId)).toEqual(afterApprove);
+  });
+
+  it('defers AGENTS_UPDATED until after approve tx commit, emits zero events on rollback, and re-checks expiry after row lock', async () => {
+    const reqRes = await app.request(`${QUICK_COLLAB_API_PATH}/mcp/add`, {
+      method: 'POST',
+      headers: daemonHeaders(),
+      body: JSON.stringify({ hostSessionKey: 'deck_cd_brain', targetServerId: 'srv-1', targetSessionKey: 'deck_ops_brain' }),
+    });
+    const approval = ((await reqRes.json()) as { approval: QuickCollabAddApprovalRecord }).approval;
+    browserFrames = [];
+    daemonFrames = [];
+
+    // 1. Wakeup insert fails inside approve tx -> rollback leaves ZERO agents, approval still pending, ZERO broadcasts!
+    fake.setFailNextWakeupInsert(new Error('db write failure'));
+    const failRes = await app.request(`${QUICK_COLLAB_ADD_APPROVAL_API_PATH}/${approval.id}/approve`, {
+      method: 'POST',
+      headers: webHeaders('u-1'),
+    });
+    expect(failRes.status).toBe(500);
+    expect(fake.agents).toHaveLength(0);
+    expect(fake.approvals[0]?.status).toBe(QUICK_COLLAB_ADD_APPROVAL_STATUS.PENDING);
+    expect(browserFrames).toHaveLength(0);
+    expect(daemonFrames).toHaveLength(0);
+
+    // 2. Success path emits AGENTS_UPDATED and ADD_APPROVAL_UPDATED strictly AFTER commit, once each.
+    const events: string[] = [];
+    fake.setOnBeforeTxCommit(() => {
+      events.push(`before_commit:browser=${browserFrames.length}:daemon=${daemonFrames.length}`);
+    });
+    const okRes = await app.request(`${QUICK_COLLAB_ADD_APPROVAL_API_PATH}/${approval.id}/approve`, {
+      method: 'POST',
+      headers: webHeaders('u-1'),
+    });
+    expect(okRes.status).toBe(200);
+    expect(events).toEqual(['before_commit:browser=0:daemon=0']);
+    expect(browserFrames.filter((f) => f.type === 'quick_collab.agents_updated')).toHaveLength(1);
+    expect(browserFrames.filter((f) => f.type === QUICK_COLLAB_ADD_APPROVAL_WS_MSG)).toHaveLength(1);
+    fake.setOnBeforeTxCommit(null);
+
+    // 3. Clock advances past expires_at while waiting for FOR UPDATE row lock -> both approve & reject return 410.
+    const reqExp = await app.request(`${QUICK_COLLAB_API_PATH}/mcp/add`, {
+      method: 'POST',
+      headers: daemonHeaders(),
+      body: JSON.stringify({ hostSessionKey: 'deck_cd_brain', targetServerId: 'srv-1', targetSessionKey: 'deck_sub_opschild' }),
+    });
+    const expApp = ((await reqExp.json()) as { approval: QuickCollabAddApprovalRecord }).approval;
+    fake.setOnApprovalRowLocked(() => { nowMs += QUICK_COLLAB_ADD_APPROVAL_LIMITS.TTL_MS + 5; });
+    const lateApprove = await app.request(`${QUICK_COLLAB_ADD_APPROVAL_API_PATH}/${expApp.id}/approve`, {
+      method: 'POST',
+      headers: webHeaders('u-1'),
+    });
+    expect(lateApprove.status).toBe(410);
+    expect(fake.approvals.find((a) => a.id === expApp.id)?.status).toBe(QUICK_COLLAB_ADD_APPROVAL_STATUS.EXPIRED);
+    fake.setOnApprovalRowLocked(null);
+
+    const reqExp2 = await app.request(`${QUICK_COLLAB_API_PATH}/mcp/add`, {
+      method: 'POST',
+      headers: daemonHeaders(),
+      body: JSON.stringify({ hostSessionKey: 'deck_cd_brain', targetServerId: 'srv-2', targetSessionKey: 'deck_sub_peersub' }),
+    });
+    const expApp2 = ((await reqExp2.json()) as { approval: QuickCollabAddApprovalRecord }).approval;
+    fake.setOnApprovalRowLocked(() => { nowMs += QUICK_COLLAB_ADD_APPROVAL_LIMITS.TTL_MS + 5; });
+    const lateReject = await app.request(`${QUICK_COLLAB_ADD_APPROVAL_API_PATH}/${expApp2.id}/reject`, {
+      method: 'POST',
+      headers: webHeaders('u-1'),
+    });
+    expect(lateReject.status).toBe(410);
+    fake.setOnApprovalRowLocked(null);
+  });
+
+  it('hides sibling sub-sessions from sub-session callers in /mcp/list and batches main-session project lookups (no N+1)', async () => {
+    // Sibling sub own1 calling /mcp/list must NOT see sibling own2 in default currentSubs.
+    const subList = await app.request(`${QUICK_COLLAB_API_PATH}/mcp/list`, {
+      method: 'POST',
+      headers: daemonHeaders(),
+      body: JSON.stringify({ hostSessionKey: 'deck_sub_own1', includeCandidates: true }),
+    });
+    expect(subList.status).toBe(200);
+    const subListJson = (await subList.json()) as { candidates: { currentSubs: Array<{ sessionKey: string }> } };
+    expect(subListJson.candidates.currentSubs.map((s) => s.sessionKey)).not.toContain('deck_sub_own2');
+
+    // Sibling sub own1 trying to /mcp/add sibling own2 hits Tier-3 approval (202), NOT direct 200.
+    const siblingAdd = await app.request(`${QUICK_COLLAB_API_PATH}/mcp/add`, {
+      method: 'POST',
+      headers: daemonHeaders(),
+      body: JSON.stringify({ hostSessionKey: 'deck_sub_own1', targetServerId: 'srv-1', targetSessionKey: 'deck_sub_own2' }),
+    });
+    expect(siblingAdd.status).toBe(202);
+
+    // With includeExternal=true, sibling own2 IS visible so own1 can request approval.
+    const subExt = await app.request(`${QUICK_COLLAB_API_PATH}/mcp/list`, {
+      method: 'POST',
+      headers: daemonHeaders(),
+      body: JSON.stringify({ hostSessionKey: 'deck_sub_own1', includeCandidates: true, includeExternal: true }),
+    });
+    expect(subExt.status).toBe(200);
+    const subExtJson = (await subExt.json()) as { candidates: { currentSubs: Array<{ sessionKey: string }> } };
+    expect(subExtJson.candidates.currentSubs.map((s) => s.sessionKey)).toContain('deck_sub_own2');
+
+    // Batched lookup check: 20 main candidates across 2 servers -> at most 1 batched SELECT for targets (no N+1).
+    for (let i = 0; i < 20; i += 1) {
+      fake.sessions.push({
+        id: `s-bulk-${i}`,
+        server_id: i % 2 === 0 ? 'srv-1' : 'srv-2',
+        name: `deck_bulk_${i}_brain`,
+        project_name: i < 5 ? 'imcodes' : `proj_${i}`,
+        project_dir: i < 5 ? '/home/k/codedeck/codedeck' : `/opt/proj_${i}`,
+        label: `Bulk ${i}`,
+        role: 'brain',
+        agent_type: 'claude-code-sdk',
+        state: 'idle',
+        created_at: 100 + i,
+      });
+    }
+    fake.sessionQueryLog.length = 0;
+    const bulkRes = await filterDefaultMcpCandidates(fake.db, {
+      hostServerId: 'srv-1',
+      hostSessionKey: 'deck_cd_brain',
+      candidates: {
+        currentSubs: [],
+        sameServer: Array.from({ length: 10 }, (_, k) => ({
+          serverId: 'srv-1', serverName: 'local-box', online: true,
+          sessionKey: `deck_bulk_${k * 2}_brain`, sessionId: `s-bulk-${k * 2}`,
+          kind: 'main', sessionLabel: null, projectName: 'p', subLabel: null,
+          parentSession: null, state: 'idle', agentType: 'claude-code-sdk',
+          defaultName: `b${k}`, alreadyAdded: false,
+        })),
+        remoteServers: [{
+          serverId: 'srv-2', serverName: 'peer-box', online: true,
+          sessions: Array.from({ length: 10 }, (_, k) => ({
+            serverId: 'srv-2', serverName: 'peer-box', online: true,
+            sessionKey: `deck_bulk_${k * 2 + 1}_brain`, sessionId: `s-bulk-${k * 2 + 1}`,
+            kind: 'main', sessionLabel: null, projectName: 'p', subLabel: null,
+            parentSession: null, state: 'idle', agentType: 'claude-code-sdk',
+            defaultName: `r${k}`, alreadyAdded: false,
+          })),
+        }],
+      },
+    });
+    expect(fake.sessionQueryLog).toHaveLength(1);
+    expect(bulkRes.sameServer.map((s) => s.sessionKey)).toEqual(['deck_bulk_0_brain', 'deck_bulk_2_brain', 'deck_bulk_4_brain']);
+    expect(bulkRes.remoteServers[0]?.sessions.map((s) => s.sessionKey)).toEqual(['deck_bulk_1_brain', 'deck_bulk_3_brain']);
   });
 
   it('ships valid no-transaction concurrent migration 179_quick_collab_add_approvals.sql', () => {

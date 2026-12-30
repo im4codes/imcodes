@@ -80,6 +80,7 @@ import {
   QUICK_COLLAB_ERRORS,
   QUICK_COLLAB_LIMITS,
 } from '../../shared/quick-collab-agents.js';
+import { validateQuickCollabAddApprovalReason } from '../../shared/quick-collab-approvals.js';
 import {
   QuickCollabClientError,
   quickCollabMcpList as clientQuickCollabList,
@@ -5826,8 +5827,12 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       }
       let identity: string | undefined;
       if (args.identity !== undefined) {
-        if (typeof args.identity !== 'string' || !args.identity.trim()) {
+        if (typeof args.identity !== 'string') {
           return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'identity must be a non-empty string describing the role responsibilities');
+        }
+        const identityErr = sessionIdentityContentError(args.identity, SESSION_IDENTITY_SCOPES.SESSION);
+        if (identityErr) {
+          return error(MCP_ERROR_REASONS.VALIDATION_FAILED, identityErr);
         }
         identity = args.identity.trim();
       }
@@ -9605,7 +9610,12 @@ const schemas = {
     model: z.string().trim().min(1).max(200).optional(),
     effort: z.string().trim().min(1).max(40).optional(),
     pin: z.boolean().optional(),
-    identity: z.string().max(100_000).optional(),
+    identity: z.string().superRefine((value, ctx) => {
+      const err = sessionIdentityContentError(value, SESSION_IDENTITY_SCOPES.SESSION);
+      if (err) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: err });
+      }
+    }).optional(),
     targetServer: z.string().trim().min(1).max(COLLAB_LIMITS.MAX_SERVER_CHARS).optional(),
     targetServerId: z.string().trim().min(1).max(COLLAB_LIMITS.MAX_SERVER_CHARS).optional(),
   }).strict(),
@@ -10044,7 +10054,12 @@ const schemas = {
     targetSession: z.string().min(1).max(QUICK_COLLAB_LIMITS.MAX_SESSION_KEY_CHARS).optional(),
     targetServerId: z.string().min(1).max(QUICK_COLLAB_LIMITS.MAX_SERVER_ID_CHARS).optional(),
     customAlias: z.string().max(QUICK_COLLAB_LIMITS.MAX_ALIAS_CHARS).optional(),
-    reason: z.string().max(240).optional(),
+    reason: z.string().superRefine((value, ctx) => {
+      const res = validateQuickCollabAddApprovalReason(value);
+      if (!res.ok) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: res.message });
+      }
+    }).optional(),
   }).superRefine((value, ctx) => {
     if (!value.targetSessionKey?.trim() && !value.targetSession?.trim()) {
       ctx.addIssue({

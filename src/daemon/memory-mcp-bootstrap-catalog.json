@@ -4131,8 +4131,7 @@
             "type": "boolean"
           },
           "identity": {
-            "type": "string",
-            "maxLength": 100000
+            "type": "string"
           },
           "targetServer": {
             "type": "string",
@@ -7569,8 +7568,7 @@
             "maxLength": 64
           },
           "reason": {
-            "type": "string",
-            "maxLength": 240
+            "type": "string"
           }
         },
         "$schema": "http://json-schema.org/draft-07/schema#",
