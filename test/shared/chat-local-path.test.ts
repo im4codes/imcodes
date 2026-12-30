@@ -297,4 +297,23 @@ describe('shared/chat-local-path domain, version, and file filtering', () => {
     expect(extractChatFileReferences(line)).toEqual(['./real.ts']);
     expect(resolveDelimitedChatFileReference('$$(docs@team/guide.md)')).toBeNull();
   });
+
+  it('never merges dates, CJK date suffixes, or slash commands with a following local file path', () => {
+    expect(
+      findChatFileReferencesInText('把各平台收益合并到最新（平台出账截止 12/29，12/30） /tmp/a.txt').map((m) => m.path),
+    ).toEqual(['/tmp/a.txt']);
+    expect(
+      findChatFileReferencesInText('00（已剔12/30预付 7,142） /var/log/app.log').map((m) => m.path),
+    ).toEqual(['/var/log/app.log']);
+    expect(
+      findChatFileReferencesInText(' /stop /tmp/a.txt').map((m) => m.path),
+    ).toEqual(['/tmp/a.txt']);
+    expect(
+      findChatFileReferencesInText(' /12/30.00 /tmp/a.txt').map((m) => m.path),
+    ).toEqual(['/tmp/a.txt']);
+    expect(
+      findChatFileReferencesInText('（/home/k1/app/a.ts）').map((m) => m.path),
+    ).toEqual(['/home/k1/app/a.ts']);
+    expect(extractChatFileReferences(' /stop /tmp/a.txt')).toEqual(['/tmp/a.txt']);
+  });
 });

@@ -1078,7 +1078,27 @@ export function findMarkdownLocalFileLinkSpans(
 }
 
 const FILE_REFERENCE_BOUNDARY = '(?=$|[\\s`,;!?，。；！？、\'"”’）】》」』\\0]|\\.(?:\\s|$))';
-export const ROOTED_FILE_REFERENCE_RE = new RegExp(`(?<![:/])(?:file:\\/\\/(?:localhost)?\\/|[A-Za-z]:[/\\\\]|~[/\\\\]|\\.{1,2}[/\\\\]|\\/)(?!\\s)[^\`\\r\\n\\0<>"|]{0,512}?\\.[\\p{L}\\p{N}]{1,10}(?::\\d+(?::\\d+)?)?${FILE_REFERENCE_BOUNDARY}`, 'giu');
+const ROOTED_LEFT_BOUNDARY = '(?<![\\w\\p{L}\\p{N}.:/\\\\~\\-])';
+export const ROOTED_FILE_REFERENCE_RE = new RegExp(`${ROOTED_LEFT_BOUNDARY}(?:file:\\/\\/(?:localhost)?\\/|[A-Za-z]:[/\\\\]|~[/\\\\]|\\.{1,2}[/\\\\]|\\/)(?!\\s)[^\`\\r\\n\\0<>"|]{0,512}?\\.[\\p{L}\\p{N}]{1,10}(?::\\d+(?::\\d+)?)?${FILE_REFERENCE_BOUNDARY}`, 'giu');
+const INNER_EXPLICIT_PATH_START_RE = /[\s（(【\[「『，。；！？、,;=](file:\/\/(?:localhost)?\/|[A-Za-z]:[/\\]|~[/\\]|\.{1,2}[/\\]|\/(?!\s))/giu;
+
+/**
+ * Find the earliest offset strictly inside `raw` where a separate explicit local path begins
+ * after a whitespace/punctuation boundary (e.g. `/stop /tmp/a.txt` or `/30预付 7,142） /var/log/app.log`).
+ * Never triggers on ordinary spaces inside directory/file names (e.g. `/home/user/My Docs/report.pdf`).
+ */
+function findInnerExplicitPathStart(raw: string): number {
+  if (!raw || raw.length < 3) return -1;
+  INNER_EXPLICIT_PATH_START_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = INNER_EXPLICIT_PATH_START_RE.exec(raw)) !== null) {
+    const innerStart = match.index + 1;
+    if (innerStart > 0 && innerStart < raw.length) {
+      return innerStart;
+    }
+  }
+  return -1;
+}
 const RELATIVE_FILE_REFERENCE_RE = new RegExp(`(?<![:/\\\\\\w\\p{L}.$~()（）-])(?:[\\w\\p{L}.$~()（）-]+[/\\\\])+[\\w\\p{L}.$~()（）-]+\\.[\\p{L}\\p{N}]{1,10}(?::\\d+(?::\\d+)?)?${FILE_REFERENCE_BOUNDARY}`, 'gu');
 const BARE_FILE_REFERENCE_RE = new RegExp(`(?<![:/\\\\\\w\\p{L}.$~()（）-])[\\w\\p{L}.$~()（）-]+\\.[\\p{L}\\p{N}]{1,10}(?::\\d+(?::\\d+)?)?${FILE_REFERENCE_BOUNDARY}`, 'gu');
 const NON_LOCAL_REFERENCE_RE = new RegExp(
@@ -1213,6 +1233,7 @@ export function resolveDelimitedChatFileReference(
 function tryMatchStandaloneExplicitLocalPath(text: string): ChatFileReferenceMatch | null {
   if (!text || !hasExplicitLocalPathPrefix(text) || /[<>"|]/.test(text)) return null;
   if (/[/\\]\s/.test(text) || text.includes('：')) return null;
+  if (findInnerExplicitPathStart(text) >= 0) return null;
   const path = resolveDelimitedChatFileReference(text);
   if (!path) return null;
   ROOTED_FILE_REFERENCE_RE.lastIndex = 0;
@@ -1262,9 +1283,24 @@ export function findChatFileReferencesInText(text: string): ChatFileReferenceMat
       const end = start + match[0].length;
       if (occupied.some(([left, right]) => start < right && end > left)) continue;
       const raw = text.slice(start, end);
+      if (regexp === ROOTED_FILE_REFERENCE_RE) {
+        // When a slash-led date/command precedes a separate explicit path on the same line
+        // (e.g. ` /stop /tmp/a.txt` or ` /30预付 7,142） /var/log/app.log`), jump to the inner
+        // explicit path instead of merging both into one broken reference.
+        const innerOffset = findInnerExplicitPathStart(raw);
+        if (innerOffset > 0) {
+          regexp.lastIndex = start + innerOffset;
+          continue;
+        }
+      }
+      if (regexp === RELATIVE_FILE_REFERENCE_RE && /^[（(【\[「『][\\/]/.test(raw)) {
+        // Let `ROOTED_FILE_REFERENCE_RE` capture `（/home/k1/app/a.ts）` without the wrapper.
+        continue;
+      }
       const path = normalizeChatFileReference(raw);
       if (!path) continue;
       if (regexp === BARE_FILE_REFERENCE_RE ? !isKnownBareFilename(path) : !chatPathHasFileExtension(path)) {
+        regexp.lastIndex = start + 1;
         continue;
       }
       if (/\s/.test(path)) {

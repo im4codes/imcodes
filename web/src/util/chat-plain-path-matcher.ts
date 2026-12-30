@@ -49,7 +49,16 @@ export interface PlainTextPathMatch {
 const HISTORICAL_TAGGED_RELATIVE_PATH_RE = /^[a-zA-Z_~][\w\p{L}.\-~]*(?:\/[\w\p{L}.\-~]+)+$/u;
 const ALL_CAPS_ACRONYM_SLASH_RE = /^[A-Z0-9]{1,8}(?:\/[A-Z0-9]{1,8})+$/;
 const ALL_DIGITS_RE = /^\d+$/;
+const DATE_OR_NUMERIC_TAIL_RE = /^\d+(?:\.\d*|\p{Script=Han}+)?$/u;
 const EXPLICIT_TRAILING_DIR_SEGMENT_RE = /^[a-zA-Z._][a-zA-Z0-9._-]*$/;
+
+function stripTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 47 /* '/' */) {
+    end -= 1;
+  }
+  return end === value.length ? value : value.slice(0, end);
+}
 
 // Recognized top-level POSIX / macOS root directories allowed as single-segment `/dir` chips.
 const KNOWN_POSIX_ROOT_DIRS = new Set([
@@ -209,7 +218,7 @@ export function isValidPlainTextPathCandidate(path: string): boolean {
   // POSIX rooted paths (`/...`).
   if (path.startsWith('/')) {
     const hasTrailingSlash = path.endsWith('/');
-    const trimmed = path.replace(/\/+$/, '');
+    const trimmed = stripTrailingSlashes(path);
     const segments = trimmed.slice(1).split('/').filter(Boolean);
     if (segments.length === 0) return false;
 
@@ -225,6 +234,17 @@ export function isValidPlainTextPathCandidate(path: string): boolean {
       return hasTrailingSlash && EXPLICIT_TRAILING_DIR_SEGMENT_RE.test(seg);
     }
 
+    // Reject multi-segment numeric dates/ratios carrying decimals, trailing periods,
+    // or CJK suffixes (e.g. `/12/30.00`, `/12/30.`, `/12/30预付`, `/2026/12/30日`),
+    // while keeping genuine directory/file paths like `/var/log/2026` or `/tmp/30.txt`.
+    if (
+      !chatPathHasFileExtension(trimmed)
+      && segments.slice(0, -1).every((seg) => ALL_DIGITS_RE.test(seg))
+      && DATE_OR_NUMERIC_TAIL_RE.test(segments[segments.length - 1]!)
+    ) {
+      return false;
+    }
+
     return true;
   }
 
@@ -233,7 +253,7 @@ export function isValidPlainTextPathCandidate(path: string): boolean {
     return true;
   }
 
-  const trimmed = path.replace(/\/+$/, '');
+  const trimmed = stripTrailingSlashes(path);
   const segments = trimmed.split('/').filter(Boolean);
   if (segments.length < 2) return false;
   if (segments.every((seg) => ALL_DIGITS_RE.test(seg))) return false;
