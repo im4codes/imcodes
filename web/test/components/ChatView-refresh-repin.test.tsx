@@ -848,7 +848,7 @@ describe('ChatView — server/tab switch active session & async media pin stabil
     // Confirm >100 list is virtualized (tail present, head virtualized out) with real ChatMarkdown code block DOM.
     const tailEvent = chat.container.querySelector('[data-event-id="v-119"]') as HTMLElement | null;
     expect(tailEvent).not.toBeNull();
-    expect(tailEvent?.querySelector('pre code')).not.toBeNull();
+    expect(tailEvent!.querySelector('pre code')).not.toBeNull();
     expect(tailEvent?.querySelector('.chat-code-lang')?.textContent).toBe('ts');
     expect(chat.container.querySelector('[data-event-id="v-0"]')).toBeNull();
     expect(chat.scrollTop).toBe(2000);
@@ -1018,7 +1018,7 @@ describe('ChatView — server/tab switch active session & async media pin stabil
       });
       expect(clearSpy.mock.calls.length).toBeGreaterThan(clearsBeforeExpire);
       expect(chat.scrollTop).toBe(6500);
-      expect(chat.container.querySelector('[data-event-id="cmp-139"]')?.closest('[data-virtual-key]')).not.toBeNull();
+      expect(chat.container.querySelector('[data-virtual-key] [data-event-id="cmp-139"]')).not.toBeNull();
 
       // 1. Compaction shrink inside virtualized range (60 -> 30 events, > 24 still virtualized)
       // plus simulated browser clamp (scrollTop: 50 instead of 2500) and a stale scroll event.
@@ -1032,7 +1032,7 @@ describe('ChatView — server/tab switch active session & async media pin stabil
       });
 
       expect(chat.scrollTop).toBe(2500);
-      expect(chat.container.querySelector('[data-event-id="cmp-139"]')?.closest('[data-virtual-key]')).not.toBeNull();
+      expect(chat.container.querySelector('[data-virtual-key] [data-event-id="cmp-139"]')).not.toBeNull();
       expect(chat.container.querySelector('.chat-scroll-btn')).toBeNull();
       expect(onLoadOlder).not.toHaveBeenCalled();
 
@@ -1043,7 +1043,7 @@ describe('ChatView — server/tab switch active session & async media pin stabil
         await vi.advanceTimersByTimeAsync(50);
       });
       expect(chat.scrollTop).toBe(3500);
-      expect(chat.container.querySelector('[data-event-id="cmp-139"]')?.closest('[data-virtual-key]')).not.toBeNull();
+      expect(chat.container.querySelector('[data-virtual-key] [data-event-id="cmp-139"]')).not.toBeNull();
       expect(chat.container.querySelector('.chat-scroll-btn')).toBeNull();
 
       // 2b. Newest-first chunked prepend #2 inside virtualized range (45 -> 60 events: prepends [80..94]).
@@ -1053,7 +1053,7 @@ describe('ChatView — server/tab switch active session & async media pin stabil
         await vi.advanceTimersByTimeAsync(50);
       });
       expect(chat.scrollTop).toBe(4500);
-      expect(chat.container.querySelector('[data-event-id="cmp-139"]')?.closest('[data-virtual-key]')).not.toBeNull();
+      expect(chat.container.querySelector('[data-virtual-key] [data-event-id="cmp-139"]')).not.toBeNull();
       expect(chat.container.querySelector('.chat-scroll-btn')).toBeNull();
       expect(onLoadOlder).not.toHaveBeenCalled();
 
@@ -1063,7 +1063,7 @@ describe('ChatView — server/tab switch active session & async media pin stabil
         await vi.advanceTimersByTimeAsync(50);
       });
       expect(chat.scrollTop).toBe(4500);
-      expect(chat.container.querySelector('[data-event-id="cmp-139"]')?.closest('[data-virtual-key]')).not.toBeNull();
+      expect(chat.container.querySelector('[data-virtual-key] [data-event-id="cmp-139"]')).not.toBeNull();
       expect(chat.container.querySelector('.chat-scroll-btn')).toBeNull();
       expect(onLoadOlder).not.toHaveBeenCalled();
 
