@@ -7770,7 +7770,8 @@
     "error_forbidden": "이 요청을 처리할 권한이 없습니다.",
     "error_not_found": "승인 요청을 찾을 수 없습니다.",
     "error_human_auth_required": "승인 또는 거부하려면 사용자 로그인이 필요합니다.",
-    "action_failed": "승인 작업에 실패했습니다."
+    "action_failed": "승인 작업에 실패했습니다.",
+    "error_limit_exceeded": "Quick-Collab 멤버 수 제한에 도달했습니다."
   },
   "chat_starter": {
     "title": "한 번의 클릭으로 바로 시작",

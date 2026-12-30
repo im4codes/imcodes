@@ -7770,7 +7770,8 @@
     "error_forbidden": "このリクエストを操作する権限がありません。",
     "error_not_found": "承認リクエストが見つかりません。",
     "error_human_auth_required": "承認または拒否にはユーザーログインが必要です。",
-    "action_failed": "承認操作に失敗しました。"
+    "action_failed": "承認操作に失敗しました。",
+    "error_limit_exceeded": "Quick-Collab のメンバー上限に達しました。"
   },
   "chat_starter": {
     "title": "ワンクリックですぐ体験",

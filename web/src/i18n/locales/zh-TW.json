@@ -7770,7 +7770,8 @@
     "error_forbidden": "無權限操作該審批請求。",
     "error_not_found": "找不到該審批請求。",
     "error_human_auth_required": "需要人工登入後才能審批或拒絕。",
-    "action_failed": "審批操作失敗。"
+    "action_failed": "審批操作失敗。",
+    "error_limit_exceeded": "快捷群聊成員人數已達上限。"
   },
   "chat_starter": {
     "title": "選一個情境，立即上手",

@@ -6,6 +6,10 @@ import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/preact';
 import {
+  QUICK_COLLAB_ERRORS,
+  QUICK_COLLAB_TARGET_KINDS,
+} from '@shared/quick-collab-agents.js';
+import {
   QUICK_COLLAB_ADD_APPROVAL_API_PATH,
   QUICK_COLLAB_ADD_APPROVAL_ERRORS,
   QUICK_COLLAB_ADD_APPROVAL_STATUS,
@@ -14,12 +18,27 @@ import {
   shouldAcceptQuickCollabAddApprovalSnapshot,
   type QuickCollabAddApprovalRecord,
 } from '@shared/quick-collab-approvals.js';
-import { ApiError } from '../src/api.js';
+import {
+  ApiError,
+  configureExpectedUserId,
+  resolveScopedAccountUserId,
+  setCompanionServerOwners,
+  setSelectedServerAccountScope,
+} from '../src/api.js';
 
 const mockRelayApiFetch = vi.fn();
 
 vi.mock('../src/multi-relay.js', () => ({
   relayApiFetch: (...args: unknown[]) => mockRelayApiFetch(...args),
+  normalizeRelayOrigin: (raw: string | null | undefined) => {
+    const trimmed = typeof raw === 'string' ? raw.trim() : '';
+    if (!trimmed) return null;
+    try {
+      return new URL(trimmed).origin.toLowerCase();
+    } catch {
+      return trimmed.replace(/\/+$/, '').toLowerCase();
+    }
+  },
 }));
 
 vi.mock('react-i18next', () => ({
@@ -58,7 +77,7 @@ function makeApproval(
     targetServerId: 'srv_peer_2',
     targetServerName: 'GPU Node',
     targetSessionKey: 'deck_other_worker',
-    targetKind: 'main',
+    targetKind: QUICK_COLLAB_TARGET_KINDS.MAIN,
     targetProjectName: 'imcodes',
     targetLabel: 'Peer Brain',
     customAlias: 'peer-gpu',
@@ -77,9 +96,18 @@ function makeApproval(
 describe('quick-collab-approvals API client', () => {
   beforeEach(() => {
     mockRelayApiFetch.mockReset();
+    configureExpectedUserId('u_primary');
+    setCompanionServerOwners([['srv_host_1', 'u_companion']]);
+    setSelectedServerAccountScope({ serverId: 'srv_host_1', accountUserId: 'u_companion' });
   });
 
-  it('passes ?serverId= on list, approve, and reject requests', async () => {
+  afterEach(() => {
+    configureExpectedUserId(null);
+    setCompanionServerOwners([]);
+    setSelectedServerAccountScope(null);
+  });
+
+  it('passes ?serverId= and accountUserId on list, approve, and reject requests so companion resolution works', async () => {
     mockRelayApiFetch
       .mockResolvedValueOnce({ approvals: [makeApproval()] })
       .mockResolvedValueOnce({ approval: makeApproval({ status: QUICK_COLLAB_ADD_APPROVAL_STATUS.APPROVED, version: 2 }) })
@@ -88,32 +116,48 @@ describe('quick-collab-approvals API client', () => {
     const list = await listQuickCollabAddApprovals('srv_host_1', 'deck_proj_brain', {
       serverId: 'srv_host_1',
       relayOrigin: 'https://relay.example.com',
+      accountUserId: 'u_companion',
     });
     expect(list).toHaveLength(1);
-    expect(mockRelayApiFetch).toHaveBeenNthCalledWith(
-      1,
-      'https://relay.example.com',
+    const listCall = mockRelayApiFetch.mock.calls[0]!;
+    expect(listCall[0]).toBe('https://relay.example.com');
+    expect(listCall[1]).toBe(
       `${QUICK_COLLAB_ADD_APPROVAL_API_PATH}?hostServerId=srv_host_1&hostSessionKey=deck_proj_brain&serverId=srv_host_1`,
     );
+    expect(listCall[2]).toEqual({ accountUserId: 'u_companion' });
+    expect(resolveScopedAccountUserId(listCall[1] as string, (listCall[2] as { accountUserId?: string | null }).accountUserId)).toBe('u_companion');
+    // Baseline contrast: without explicit accountUserId, flat query-string routes resolve to primary (null).
+    expect(resolveScopedAccountUserId(listCall[1] as string)).toBeNull();
 
     await approveQuickCollabAddApproval('qcaa_test_1', {
       serverId: 'srv_host_1',
       relayOrigin: 'https://relay.example.com',
+      accountUserId: 'u_companion',
     });
-    expect(mockRelayApiFetch).toHaveBeenNthCalledWith(
-      2,
-      'https://relay.example.com',
-      `${QUICK_COLLAB_ADD_APPROVAL_API_PATH}/qcaa_test_1/approve?serverId=srv_host_1`,
-      { method: 'POST', body: JSON.stringify({}) },
-    );
+    const approveCall = mockRelayApiFetch.mock.calls[1]!;
+    expect(approveCall[0]).toBe('https://relay.example.com');
+    expect(approveCall[1]).toBe(`${QUICK_COLLAB_ADD_APPROVAL_API_PATH}/qcaa_test_1/approve?serverId=srv_host_1`);
+    expect(approveCall[2]).toEqual({
+      method: 'POST',
+      body: JSON.stringify({}),
+      accountUserId: 'u_companion',
+    });
+    expect(resolveScopedAccountUserId(approveCall[1] as string, (approveCall[2] as { accountUserId?: string | null }).accountUserId)).toBe('u_companion');
 
-    await rejectQuickCollabAddApproval('qcaa_test_1', { serverId: 'srv_host_1', relayOrigin: null });
-    expect(mockRelayApiFetch).toHaveBeenNthCalledWith(
-      3,
-      null,
-      `${QUICK_COLLAB_ADD_APPROVAL_API_PATH}/qcaa_test_1/reject?serverId=srv_host_1`,
-      { method: 'POST', body: JSON.stringify({}) },
-    );
+    await rejectQuickCollabAddApproval('qcaa_test_1', {
+      serverId: 'srv_host_1',
+      relayOrigin: null,
+      accountUserId: 'u_companion',
+    });
+    const rejectCall = mockRelayApiFetch.mock.calls[2]!;
+    expect(rejectCall[0]).toBeNull();
+    expect(rejectCall[1]).toBe(`${QUICK_COLLAB_ADD_APPROVAL_API_PATH}/qcaa_test_1/reject?serverId=srv_host_1`);
+    expect(rejectCall[2]).toEqual({
+      method: 'POST',
+      body: JSON.stringify({}),
+      accountUserId: 'u_companion',
+    });
+    expect(resolveScopedAccountUserId(rejectCall[1] as string, (rejectCall[2] as { accountUserId?: string | null }).accountUserId)).toBe('u_companion');
   });
 });
 
@@ -121,21 +165,27 @@ describe('QuickCollabAddApprovalCard', () => {
   beforeEach(() => {
     mockRelayApiFetch.mockReset();
     __resetQuickCollabAddApprovalStoreForTests();
+    configureExpectedUserId('u_primary');
+    setCompanionServerOwners([['srv_host_1', 'u_companion']]);
+    setSelectedServerAccountScope({ serverId: 'srv_host_1', accountUserId: 'u_companion' });
   });
 
   afterEach(() => {
     cleanup();
+    configureExpectedUserId(null);
+    setCompanionServerOwners([]);
+    setSelectedServerAccountScope(null);
   });
 
-  it('renders pending target details (server, project, session, kind, alias, reason) and approves cleanly', async () => {
-    const initial = makeApproval({ targetKind: 'sub', version: 1 });
+  it('renders pending target details (server, project, session, kind, alias, reason) and approves with scoped accountUserId', async () => {
+    const initial = makeApproval({ targetKind: QUICK_COLLAB_TARGET_KINDS.SUB, version: 1 });
     const approved = makeApproval({
-      targetKind: 'sub',
+      targetKind: QUICK_COLLAB_TARGET_KINDS.SUB,
       status: QUICK_COLLAB_ADD_APPROVAL_STATUS.APPROVED,
       version: 2,
       updatedAt: initial.updatedAt + 5000,
       decidedAt: initial.updatedAt + 5000,
-      decidedBy: 'u_owner',
+      decidedBy: 'u_companion',
     });
     mockRelayApiFetch.mockResolvedValueOnce({ approval: approved });
 
@@ -144,6 +194,7 @@ describe('QuickCollabAddApprovalCard', () => {
         eventId="qcaa:qcaa_test_1"
         initialApproval={initial}
         serverId="srv_host_1"
+        accountUserId="u_companion"
       />,
     );
 
@@ -163,13 +214,151 @@ describe('QuickCollabAddApprovalCard', () => {
       expect(mockRelayApiFetch).toHaveBeenCalledWith(
         null,
         `${QUICK_COLLAB_ADD_APPROVAL_API_PATH}/qcaa_test_1/approve?serverId=srv_host_1`,
-        { method: 'POST', body: JSON.stringify({}) },
+        {
+          method: 'POST',
+          body: JSON.stringify({}),
+          accountUserId: 'u_companion',
+        },
       );
       expect(getByText('quick_collab_approval.status_approved')).toBeTruthy();
       expect(getByText('quick_collab_approval.terminal_approved')).toBeTruthy();
       expect(queryByText('quick_collab_approval.approve_button')).toBeNull();
       expect(queryByText('quick_collab_approval.reject_button')).toBeNull();
     });
+  });
+
+  it('derives external relay origin and companion account from ws when props are omitted', async () => {
+    let listener: ((msg: unknown) => void) | null = null;
+    const ws = {
+      onMessage: (handler: (msg: unknown) => void) => {
+        listener = handler;
+        return () => { listener = null; };
+      },
+      getExternalRelayOrigin: () => 'https://ext-relay.example.com/',
+      getExplicitAccountUserId: () => 'u_companion',
+    };
+    const initial = makeApproval({ version: 1 });
+    mockRelayApiFetch.mockResolvedValueOnce({
+      approval: makeApproval({ status: QUICK_COLLAB_ADD_APPROVAL_STATUS.APPROVED, version: 2, updatedAt: initial.updatedAt + 2000 }),
+    });
+
+    const { getByText } = render(
+      <QuickCollabAddApprovalCard
+        eventId="qcaa:qcaa_test_1"
+        initialApproval={initial}
+        serverId="srv_host_1"
+        ws={ws}
+      />,
+    );
+
+    const rejectedV2 = makeApproval({
+      status: QUICK_COLLAB_ADD_APPROVAL_STATUS.REJECTED,
+      version: 2,
+      updatedAt: initial.updatedAt + 3000,
+    });
+    listener?.({ type: QUICK_COLLAB_ADD_APPROVAL_WS_MSG, approval: rejectedV2 });
+
+    await waitFor(() => {
+      expect(getByText('quick_collab_approval.status_rejected')).toBeTruthy();
+      expect(
+        getQuickCollabAddApprovalUpdate('qcaa_test_1', {
+          serverId: 'srv_host_1',
+          relayOrigin: 'https://ext-relay.example.com',
+          accountUserId: 'u_companion',
+        })?.status,
+      ).toBe(QUICK_COLLAB_ADD_APPROVAL_STATUS.REJECTED);
+      expect(
+        getQuickCollabAddApprovalUpdate('qcaa_test_1', {
+          serverId: 'srv_host_1',
+          relayOrigin: null,
+          accountUserId: 'u_primary',
+        }),
+      ).toBeNull();
+    });
+
+    // Re-mount fresh approval and verify HTTP call uses the derived external relay origin & companion account.
+    cleanup();
+    const fresh = makeApproval({ id: 'qcaa_test_2', version: 1 });
+    const view2 = render(
+      <QuickCollabAddApprovalCard
+        eventId="qcaa:qcaa_test_2"
+        initialApproval={fresh}
+        serverId="srv_host_1"
+        ws={ws}
+      />,
+    );
+    fireEvent.click(view2.getByText('quick_collab_approval.approve_button'));
+    await waitFor(() => {
+      expect(mockRelayApiFetch).toHaveBeenCalledWith(
+        'https://ext-relay.example.com',
+        `${QUICK_COLLAB_ADD_APPROVAL_API_PATH}/qcaa_test_2/approve?serverId=srv_host_1`,
+        {
+          method: 'POST',
+          body: JSON.stringify({}),
+          accountUserId: 'u_companion',
+        },
+      );
+    });
+  });
+
+  it('resets local state and drops stale HTTP responses after switching account scope', async () => {
+    let resolveAccountAResponse!: (res: { approval: QuickCollabAddApprovalRecord }) => void;
+    mockRelayApiFetch.mockReturnValueOnce(new Promise((res) => { resolveAccountAResponse = res; }));
+
+    const approvalA = makeApproval({ version: 1, reason: 'Account A reason' });
+    const approvalB = makeApproval({ version: 1, reason: 'Account B reason' });
+
+    const { getByText, queryByText, rerender } = render(
+      <QuickCollabAddApprovalCard
+        eventId="qcaa:qcaa_test_1"
+        initialApproval={approvalA}
+        serverId="srv_host_1"
+        accountUserId="u_a"
+      />,
+    );
+
+    fireEvent.click(getByText('quick_collab_approval.approve_button'));
+    expect(mockRelayApiFetch).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <QuickCollabAddApprovalCard
+        eventId="qcaa:qcaa_test_1"
+        initialApproval={approvalB}
+        serverId="srv_host_1"
+        accountUserId="u_b"
+      />,
+    );
+
+    await waitFor(() => {
+      expect(getByText('Account B reason')).toBeTruthy();
+      expect((getByText('quick_collab_approval.approve_button') as HTMLButtonElement).disabled).toBe(false);
+    });
+
+    // Account A's late HTTP response arrives after switching to Account B: MUST NOT mutate B's UI or store.
+    resolveAccountAResponse({
+      approval: makeApproval({
+        status: QUICK_COLLAB_ADD_APPROVAL_STATUS.APPROVED,
+        version: 2,
+        updatedAt: approvalA.updatedAt + 5000,
+        reason: 'Account A stale approved',
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 15));
+
+    expect(queryByText('Account A stale approved')).toBeNull();
+    expect(getByText('quick_collab_approval.status_pending')).toBeTruthy();
+    expect(
+      getQuickCollabAddApprovalUpdate('qcaa_test_1', {
+        serverId: 'srv_host_1',
+        accountUserId: 'u_b',
+      }),
+    ).toBeNull();
+    expect(
+      getQuickCollabAddApprovalUpdate('qcaa_test_1', {
+        serverId: 'srv_host_1',
+        accountUserId: 'u_a',
+      }),
+    ).toBeNull();
   });
 
   it('prevents duplicate submissions on double click and shows processing state', async () => {
@@ -212,7 +401,7 @@ describe('QuickCollabAddApprovalCard', () => {
     });
   });
 
-  it('shows error alert and permits retry on transient failure', async () => {
+  it('localizes unknown/network errors, limit exceeded, and 403 HUMAN_AUTH_REQUIRED without leaking raw text, and clears on retry', async () => {
     const initial = makeApproval({ version: 1 });
     const approved = makeApproval({
       status: QUICK_COLLAB_ADD_APPROVAL_STATUS.APPROVED,
@@ -221,6 +410,15 @@ describe('QuickCollabAddApprovalCard', () => {
     });
     mockRelayApiFetch
       .mockRejectedValueOnce(new Error('Network down'))
+      .mockRejectedValueOnce(
+        new ApiError(400, JSON.stringify({ error: QUICK_COLLAB_ERRORS.LIMIT_EXCEEDED })),
+      )
+      .mockRejectedValueOnce(
+        new ApiError(403, JSON.stringify({ error: QUICK_COLLAB_ADD_APPROVAL_ERRORS.HUMAN_AUTH_REQUIRED })),
+      )
+      .mockRejectedValueOnce(
+        new ApiError(403, JSON.stringify({ error: QUICK_COLLAB_ADD_APPROVAL_ERRORS.FORBIDDEN })),
+      )
       .mockResolvedValueOnce({ approval: approved });
 
     const { getByRole, getByText, queryByRole } = render(
@@ -231,11 +429,31 @@ describe('QuickCollabAddApprovalCard', () => {
       />,
     );
 
+    // 1. Network error -> localized action_failed (never raw "Network down").
     fireEvent.click(getByText('quick_collab_approval.approve_button'));
     await waitFor(() => {
-      expect(getByRole('alert').textContent).toContain('Network down');
+      expect(getByRole('alert').textContent).toBe('quick_collab_approval.action_failed');
     });
 
+    // 2. Roster limit exceeded (400 + quick_collab_limit_exceeded) -> localized error_limit_exceeded.
+    fireEvent.click(getByText('quick_collab_approval.approve_button'));
+    await waitFor(() => {
+      expect(getByRole('alert').textContent).toBe('quick_collab_approval.error_limit_exceeded');
+    });
+
+    // 3. 403 + HUMAN_AUTH_REQUIRED must NOT be swallowed by generic 403 forbidden.
+    fireEvent.click(getByText('quick_collab_approval.approve_button'));
+    await waitFor(() => {
+      expect(getByRole('alert').textContent).toBe('quick_collab_approval.error_human_auth_required');
+    });
+
+    // 4. 403 + FORBIDDEN -> localized error_forbidden.
+    fireEvent.click(getByText('quick_collab_approval.approve_button'));
+    await waitFor(() => {
+      expect(getByRole('alert').textContent).toBe('quick_collab_approval.error_forbidden');
+    });
+
+    // 5. Retry succeeds -> clears alert and transitions to approved.
     fireEvent.click(getByText('quick_collab_approval.approve_button'));
     await waitFor(() => {
       expect(getByText('quick_collab_approval.status_approved')).toBeTruthy();
@@ -243,7 +461,7 @@ describe('QuickCollabAddApprovalCard', () => {
     });
   });
 
-  it('handles 410 EXPIRED and 409 ALREADY_DECIDED errors gracefully', async () => {
+  it('handles 410 EXPIRED and 409 ALREADY_DECIDED errors with scoped reconciliation', async () => {
     const initial = makeApproval({ version: 1 });
     mockRelayApiFetch.mockRejectedValueOnce(
       new ApiError(410, JSON.stringify({ error: QUICK_COLLAB_ADD_APPROVAL_ERRORS.EXPIRED })),
@@ -254,11 +472,12 @@ describe('QuickCollabAddApprovalCard', () => {
         eventId="qcaa:qcaa_test_1"
         initialApproval={initial}
         serverId="srv_host_1"
+        accountUserId="u_companion"
       />,
     );
     fireEvent.click(view1.getByText('quick_collab_approval.approve_button'));
     await waitFor(() => {
-      expect(view1.getByRole('alert').textContent).toContain('quick_collab_approval.error_expired');
+      expect(view1.getByRole('alert').textContent).toBe('quick_collab_approval.error_expired');
       expect(view1.getByText('quick_collab_approval.status_expired')).toBeTruthy();
       expect(view1.queryByText('quick_collab_approval.approve_button')).toBeNull();
     });
@@ -281,14 +500,49 @@ describe('QuickCollabAddApprovalCard', () => {
         eventId="qcaa:qcaa_test_1"
         initialApproval={initial}
         serverId="srv_host_1"
+        accountUserId="u_companion"
       />,
     );
     fireEvent.click(view2.getByText('quick_collab_approval.reject_button'));
     await waitFor(() => {
-      expect(view2.getByRole('alert').textContent).toContain('quick_collab_approval.error_already_decided');
+      expect(view2.getByRole('alert').textContent).toBe('quick_collab_approval.error_already_decided');
       expect(view2.getByText('quick_collab_approval.status_approved')).toBeTruthy();
       expect(view2.queryByText('quick_collab_approval.reject_button')).toBeNull();
+      expect(mockRelayApiFetch).toHaveBeenNthCalledWith(
+        3,
+        null,
+        `${QUICK_COLLAB_ADD_APPROVAL_API_PATH}?hostServerId=srv_host_1&hostSessionKey=deck_proj_brain&serverId=srv_host_1`,
+        { accountUserId: 'u_companion' },
+      );
     });
+  });
+
+  it('disables actions and ignores WS writes when accountReady is false', async () => {
+    let listener: ((msg: unknown) => void) | null = null;
+    const ws = {
+      onMessage: (handler: (msg: unknown) => void) => {
+        listener = handler;
+        return () => { listener = null; };
+      },
+    };
+    const { getByText } = render(
+      <QuickCollabAddApprovalCard
+        eventId="qcaa:qcaa_test_1"
+        initialApproval={makeApproval({ version: 1 })}
+        serverId="srv_host_1"
+        accountReady={false}
+        ws={ws}
+      />,
+    );
+    const approveBtn = getByText('quick_collab_approval.approve_button') as HTMLButtonElement;
+    expect(approveBtn.disabled).toBe(true);
+    fireEvent.click(approveBtn);
+    expect(mockRelayApiFetch).not.toHaveBeenCalled();
+    listener?.({
+      type: QUICK_COLLAB_ADD_APPROVAL_WS_MSG,
+      approval: makeApproval({ status: QUICK_COLLAB_ADD_APPROVAL_STATUS.APPROVED, version: 2 }),
+    });
+    expect(getQuickCollabAddApprovalUpdate('qcaa_test_1', { serverId: 'srv_host_1' })).toBeNull();
   });
 
   it('updates live via WS/store and drops stale pending snapshots from HTTP, WS, store, and initialApproval', async () => {
@@ -312,7 +566,6 @@ describe('QuickCollabAddApprovalCard', () => {
       />,
     );
 
-    // Trigger an approve call whose delayed response carries a stale pending v1 snapshot.
     fireEvent.click(getByText('quick_collab_approval.approve_button'));
 
     const rejectedV3 = makeApproval({
@@ -328,7 +581,6 @@ describe('QuickCollabAddApprovalCard', () => {
       expect(getByText('Rejected in another tab')).toBeTruthy();
     });
 
-    // Late HTTP response with stale pending v2 must NOT roll back rejected v3.
     resolveDelayedApprove({
       approval: makeApproval({
         status: QUICK_COLLAB_ADD_APPROVAL_STATUS.PENDING,
@@ -340,7 +592,6 @@ describe('QuickCollabAddApprovalCard', () => {
     expect(queryByText('Stale pending v2')).toBeNull();
     expect(getByText('quick_collab_approval.status_rejected')).toBeTruthy();
 
-    // Stale WS frame must also be dropped.
     listener?.({
       type: QUICK_COLLAB_ADD_APPROVAL_WS_MSG,
       approval: makeApproval({
@@ -352,7 +603,6 @@ describe('QuickCollabAddApprovalCard', () => {
     await new Promise((r) => setTimeout(r, 10));
     expect(queryByText('Stale ws pending')).toBeNull();
 
-    // Stale initialApproval prop downgrade must also be dropped.
     rerender(
       <QuickCollabAddApprovalCard
         eventId="qcaa:qcaa_test_1"
@@ -364,7 +614,6 @@ describe('QuickCollabAddApprovalCard', () => {
     await new Promise((r) => setTimeout(r, 10));
     expect(queryByText('Prop downgrade')).toBeNull();
 
-    // Store enforces monotonic guard as well.
     setQuickCollabAddApprovalUpdate(
       makeApproval({ status: QUICK_COLLAB_ADD_APPROVAL_STATUS.PENDING, version: 2 }),
       { serverId: 'srv_host_1', relayOrigin: null },
@@ -373,7 +622,6 @@ describe('QuickCollabAddApprovalCard', () => {
       getQuickCollabAddApprovalUpdate('qcaa_test_1', { serverId: 'srv_host_1', relayOrigin: null })?.status,
     ).toBe(QUICK_COLLAB_ADD_APPROVAL_STATUS.REJECTED);
 
-    // Same-version terminal beats pending.
     expect(
       shouldAcceptQuickCollabAddApprovalSnapshot(
         makeApproval({ version: 1, status: QUICK_COLLAB_ADD_APPROVAL_STATUS.PENDING }),
@@ -455,6 +703,13 @@ describe('QuickCollabAddApprovalCard', () => {
     for (const locale of locales.slice(1)) {
       expect(readKeys(locale), `${locale} key mismatch`).toEqual(expected);
     }
+  });
+
+  it('wires resolved relay origin and account scope cleanly through ChatView WS handler and card render', () => {
+    const chatView = readFileSync(resolve(import.meta.dirname, '../src/components/ChatView.tsx'), 'utf8');
+    expect(chatView).toContain('if (!resolvedAccountReady) return;\n        const approval = (msg as unknown as Partial<QuickCollabAddApprovalUpdatedFrame>).approval;');
+    expect(chatView).toContain('relayOrigin: resolvedExternalRelayOrigin,\n            accountUserId: resolvedAccountUserId ?? null,');
+    expect(chatView).toContain('accountUserId={accountUserId}\n          accountReady={accountReady}');
   });
 
   it('imports approval stylesheets cleanly and scopes every light theme selector', () => {

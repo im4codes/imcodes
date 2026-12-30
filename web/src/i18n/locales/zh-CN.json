@@ -7770,7 +7770,8 @@
     "error_forbidden": "无权限操作该审批请求。",
     "error_not_found": "未找到该审批请求。",
     "error_human_auth_required": "需要人工登录后才能审批或拒绝。",
-    "action_failed": "审批操作失败。"
+    "action_failed": "审批操作失败。",
+    "error_limit_exceeded": "快捷群聊成员人数已达上限。"
   },
   "chat_starter": {
     "title": "选一个场景，立刻上手",

@@ -7770,7 +7770,8 @@
     "error_forbidden": "No tienes permiso para actuar sobre esta solicitud.",
     "error_not_found": "No se encontró la solicitud de aprobación.",
     "error_human_auth_required": "Se requiere inicio de sesión humano para aprobar o rechazar.",
-    "action_failed": "Falló la acción de aprobación."
+    "action_failed": "Falló la acción de aprobación.",
+    "error_limit_exceeded": "Se alcanzó el límite de miembros de Quick-Collab."
   },
   "chat_starter": {
     "title": "Empieza con un clic",

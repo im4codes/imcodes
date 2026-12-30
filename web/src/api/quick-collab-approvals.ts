@@ -17,6 +17,13 @@ function withServerId(path: string, serverId?: string | null): string {
 export interface QuickCollabAddApprovalRequestOptions {
   serverId?: string | null;
   relayOrigin?: string | null;
+  accountUserId?: string | null;
+}
+
+function accountOption(options?: QuickCollabAddApprovalRequestOptions): { accountUserId?: string | null } {
+  return options && options.accountUserId !== undefined
+    ? { accountUserId: options.accountUserId }
+    : {};
 }
 
 export async function listQuickCollabAddApprovals(
@@ -34,6 +41,7 @@ export async function listQuickCollabAddApprovals(
   const res = await relayApiFetch<{ approvals: QuickCollabAddApprovalRecord[] }>(
     options?.relayOrigin,
     path,
+    accountOption(options),
   );
   return Array.isArray(res?.approvals) ? res.approvals : [];
 }
@@ -52,6 +60,7 @@ export async function approveQuickCollabAddApproval(
     {
       method: 'POST',
       body: JSON.stringify({}),
+      ...accountOption(options),
     },
   );
   return res.approval;
@@ -71,6 +80,7 @@ export async function rejectQuickCollabAddApproval(
     {
       method: 'POST',
       body: JSON.stringify({}),
+      ...accountOption(options),
     },
   );
   return res.approval;

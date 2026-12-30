@@ -1,6 +1,10 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import {
+  QUICK_COLLAB_ERRORS,
+  QUICK_COLLAB_TARGET_KINDS,
+} from '@shared/quick-collab-agents.js';
+import {
   QUICK_COLLAB_ADD_APPROVAL_ERRORS,
   QUICK_COLLAB_ADD_APPROVAL_STATUS,
   QUICK_COLLAB_ADD_APPROVAL_WS_MSG,
@@ -15,17 +19,28 @@ import {
   listQuickCollabAddApprovals,
   rejectQuickCollabAddApproval,
 } from '../api/quick-collab-approvals.js';
+import { normalizeRelayOrigin } from '../multi-relay.js';
 import {
+  getQuickCollabAddApprovalUpdate,
   setQuickCollabAddApprovalUpdate,
   useQuickCollabAddApprovalUpdate,
 } from '../stores/quick-collab-add-approval-store.js';
+
+export interface QuickCollabAddApprovalWsLike {
+  onMessage?: (handler: (msg: unknown) => void) => () => void;
+  getExternalRelayOrigin?: () => string | null | undefined;
+  getExplicitAccountUserId?: () => string | null | undefined;
+  getAccountUserId?: () => string | null | undefined;
+}
 
 export interface QuickCollabAddApprovalCardProps {
   eventId: string;
   initialApproval: QuickCollabAddApprovalRecord;
   serverId?: string | null;
   relayOrigin?: string | null;
-  ws?: { onMessage?: (handler: (msg: unknown) => void) => () => void } | null;
+  accountUserId?: string | null;
+  accountReady?: boolean;
+  ws?: QuickCollabAddApprovalWsLike | null;
   ts?: number;
 }
 
@@ -42,6 +57,50 @@ function extractApprovalErrorCode(err: unknown): string | null {
   return null;
 }
 
+function resolveApprovalErrorKey(err: unknown): {
+  errorKey: string;
+  code: string | null;
+  status: number | null;
+} {
+  const code = extractApprovalErrorCode(err);
+  const status = err instanceof ApiError ? err.status : null;
+  // Shared error codes take priority over HTTP status codes (e.g. 403 + HUMAN_AUTH_REQUIRED).
+  if (code === QUICK_COLLAB_ADD_APPROVAL_ERRORS.HUMAN_AUTH_REQUIRED) {
+    return { errorKey: 'quick_collab_approval.error_human_auth_required', code, status };
+  }
+  if (code === QUICK_COLLAB_ADD_APPROVAL_ERRORS.EXPIRED) {
+    return { errorKey: 'quick_collab_approval.error_expired', code, status };
+  }
+  if (code === QUICK_COLLAB_ADD_APPROVAL_ERRORS.ALREADY_DECIDED) {
+    return { errorKey: 'quick_collab_approval.error_already_decided', code, status };
+  }
+  if (code === QUICK_COLLAB_ADD_APPROVAL_ERRORS.FORBIDDEN) {
+    return { errorKey: 'quick_collab_approval.error_forbidden', code, status };
+  }
+  if (code === QUICK_COLLAB_ADD_APPROVAL_ERRORS.NOT_FOUND) {
+    return { errorKey: 'quick_collab_approval.error_not_found', code, status };
+  }
+  if (code === QUICK_COLLAB_ERRORS.LIMIT_EXCEEDED) {
+    return { errorKey: 'quick_collab_approval.error_limit_exceeded', code, status };
+  }
+  if (status === 410) {
+    return { errorKey: 'quick_collab_approval.error_expired', code, status };
+  }
+  if (status === 409) {
+    return { errorKey: 'quick_collab_approval.error_already_decided', code, status };
+  }
+  if (status === 403) {
+    return { errorKey: 'quick_collab_approval.error_forbidden', code, status };
+  }
+  if (status === 404) {
+    return { errorKey: 'quick_collab_approval.error_not_found', code, status };
+  }
+  if (status === 401) {
+    return { errorKey: 'quick_collab_approval.error_human_auth_required', code, status };
+  }
+  return { errorKey: 'quick_collab_approval.action_failed', code, status };
+}
+
 function getEffectiveStatus(approval: QuickCollabAddApprovalRecord, now: number): QuickCollabAddApprovalStatus {
   if (
     approval.status === QUICK_COLLAB_ADD_APPROVAL_STATUS.PENDING
@@ -54,30 +113,61 @@ function getEffectiveStatus(approval: QuickCollabAddApprovalRecord, now: number)
   return approval.status;
 }
 
+function isClockExpiredPending(approval: QuickCollabAddApprovalRecord, now: number): boolean {
+  return (
+    approval.status === QUICK_COLLAB_ADD_APPROVAL_STATUS.PENDING
+    && getEffectiveStatus(approval, now) === QUICK_COLLAB_ADD_APPROVAL_STATUS.EXPIRED
+  );
+}
+
 export function QuickCollabAddApprovalCard({
   eventId,
   initialApproval,
   serverId,
   relayOrigin,
+  accountUserId,
+  accountReady = true,
   ws,
 }: QuickCollabAddApprovalCardProps) {
   const { t } = useTranslation();
+  const effectiveServerId = serverId ?? initialApproval.hostServerId;
+  const effectiveRelayOrigin = relayOrigin !== undefined
+    ? (relayOrigin ? normalizeRelayOrigin(relayOrigin) : null)
+    : (ws?.getExternalRelayOrigin?.() ? normalizeRelayOrigin(ws.getExternalRelayOrigin()) : null);
+  const rawAccountUserId = accountUserId !== undefined
+    ? accountUserId
+    : (ws?.getExplicitAccountUserId?.() ?? ws?.getAccountUserId?.() ?? undefined);
+  const effectiveAccountUserId = typeof rawAccountUserId === 'string'
+    ? (rawAccountUserId.trim() || null)
+    : (rawAccountUserId === null ? null : undefined);
+  const scopeKey = `${effectiveRelayOrigin ?? ''}\0${effectiveAccountUserId ?? ''}\0${effectiveServerId ?? ''}\0${initialApproval.id}`;
+
   const [approval, setApproval] = useState<QuickCollabAddApprovalRecord>(initialApproval);
   const [pendingAction, setPendingAction] = useState<'approve' | 'reject' | null>(null);
-  const [errorText, setErrorText] = useState<string | null>(null);
-  const [expiredByClock, setExpiredByClock] = useState<boolean>(() => (
-    getEffectiveStatus(initialApproval, Date.now()) === QUICK_COLLAB_ADD_APPROVAL_STATUS.EXPIRED
-    && initialApproval.status === QUICK_COLLAB_ADD_APPROVAL_STATUS.PENDING
-  ));
+  const [errorKey, setErrorKey] = useState<string | null>(null);
+  const [expiredByClock, setExpiredByClock] = useState<boolean>(() => isClockExpiredPending(initialApproval, Date.now()));
   const inFlightRef = useRef(false);
-  const tRef = useRef(t);
-  tRef.current = t;
+  const scopeEpochRef = useRef(0);
+  const lastScopeKeyRef = useRef(scopeKey);
+  const isMountedRef = useRef(true);
 
-  const effectiveServerId = serverId ?? initialApproval.hostServerId;
-  const storeApproval = useQuickCollabAddApprovalUpdate(initialApproval.id, {
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  const resolvedScope = {
     serverId: effectiveServerId,
-    relayOrigin: relayOrigin ?? null,
-  });
+    relayOrigin: effectiveRelayOrigin,
+    ...(effectiveAccountUserId !== undefined ? { accountUserId: effectiveAccountUserId } : {}),
+  };
+
+  const storeApproval = useQuickCollabAddApprovalUpdate(
+    accountReady ? initialApproval.id : undefined,
+    resolvedScope,
+  );
 
   const applySnapshot = (next: QuickCollabAddApprovalRecord, clearError = false) => {
     setApproval((prev) => {
@@ -87,8 +177,24 @@ export function QuickCollabAddApprovalCard({
     if (next.status !== QUICK_COLLAB_ADD_APPROVAL_STATUS.PENDING) {
       setExpiredByClock(false);
     }
-    if (clearError) setErrorText(null);
+    if (clearError) setErrorKey(null);
   };
+
+  // Reset local state and invalidate in-flight callbacks whenever account/relay/server/approval scope changes.
+  useEffect(() => {
+    if (lastScopeKeyRef.current === scopeKey) return;
+    lastScopeKeyRef.current = scopeKey;
+    scopeEpochRef.current += 1;
+    inFlightRef.current = false;
+    setPendingAction(null);
+    setErrorKey(null);
+    const cached = accountReady ? getQuickCollabAddApprovalUpdate(initialApproval.id, resolvedScope) : null;
+    const base = cached && shouldAcceptQuickCollabAddApprovalSnapshot(initialApproval, cached)
+      ? cached
+      : initialApproval;
+    setApproval(base);
+    setExpiredByClock(isClockExpiredPending(base, Date.now()));
+  }, [accountReady, initialApproval, scopeKey]);
 
   useEffect(() => {
     applySnapshot(initialApproval);
@@ -96,22 +202,21 @@ export function QuickCollabAddApprovalCard({
 
   useEffect(() => {
     if (!storeApproval || storeApproval.id !== initialApproval.id) return;
-    applySnapshot(storeApproval, true);
+    applySnapshot(storeApproval);
   }, [storeApproval, initialApproval.id]);
 
   useEffect(() => {
-    if (!ws || typeof ws.onMessage !== 'function') return undefined;
+    if (!ws || typeof ws.onMessage !== 'function' || !accountReady) return undefined;
+    const epochAtSubscribe = scopeEpochRef.current;
     return ws.onMessage((msg) => {
+      if (epochAtSubscribe !== scopeEpochRef.current) return;
       const frame = msg as Partial<QuickCollabAddApprovalUpdatedFrame> | null;
       if (!frame || frame.type !== QUICK_COLLAB_ADD_APPROVAL_WS_MSG || !frame.approval) return;
       if (frame.approval.id !== approval.id) return;
       applySnapshot(frame.approval, true);
-      setQuickCollabAddApprovalUpdate(frame.approval, {
-        serverId: effectiveServerId,
-        relayOrigin: relayOrigin ?? null,
-      });
+      setQuickCollabAddApprovalUpdate(frame.approval, resolvedScope);
     });
-  }, [approval.id, effectiveServerId, relayOrigin, ws]);
+  }, [accountReady, approval.id, effectiveAccountUserId, effectiveRelayOrigin, effectiveServerId, ws]);
 
   // One-shot expiry timer (no polling loop) so an idle pending card flips to expired at expiresAt.
   useEffect(() => {
@@ -144,54 +249,51 @@ export function QuickCollabAddApprovalCard({
   const isPending = effectiveStatus === QUICK_COLLAB_ADD_APPROVAL_STATUS.PENDING;
   const isTerminal = !isPending;
 
-  const reconcileFromServer = async () => {
+  const reconcileFromServer = async (reqEpoch: number, reqScope: typeof resolvedScope) => {
     try {
       const list = await listQuickCollabAddApprovals(
         approval.hostServerId,
         approval.hostSessionKey,
-        { serverId: effectiveServerId, relayOrigin: relayOrigin ?? null },
+        reqScope,
       );
+      if (!isMountedRef.current || reqEpoch !== scopeEpochRef.current) return;
       const latest = list.find((item) => item.id === approval.id);
       if (latest) {
         applySnapshot(latest);
-        setQuickCollabAddApprovalUpdate(latest, {
-          serverId: effectiveServerId,
-          relayOrigin: relayOrigin ?? null,
-        });
+        setQuickCollabAddApprovalUpdate(latest, reqScope);
       }
     } catch {
-      // Preserve the primary error alert if best-effort reconciliation fails.
+      // Preserve the primary localized error alert if best-effort reconciliation fails.
     }
   };
 
   const handleDecision = async (decision: 'approve' | 'reject') => {
-    if (!isPending || inFlightRef.current) return;
+    if (!isPending || !accountReady || inFlightRef.current) return;
     if (
       typeof approval.expiresAt === 'number'
       && approval.expiresAt > 0
       && approval.expiresAt <= Date.now()
     ) {
       setExpiredByClock(true);
-      setErrorText(tRef.current('quick_collab_approval.error_expired'));
+      setErrorKey('quick_collab_approval.error_expired');
       return;
     }
+    const reqEpoch = scopeEpochRef.current;
+    const reqScope = { ...resolvedScope };
     inFlightRef.current = true;
     setPendingAction(decision);
-    setErrorText(null);
+    setErrorKey(null);
     try {
-      const reqOpts = {
-        serverId: effectiveServerId,
-        relayOrigin: relayOrigin ?? null,
-      };
       const updated = decision === 'approve'
-        ? await approveQuickCollabAddApproval(approval.id, reqOpts)
-        : await rejectQuickCollabAddApproval(approval.id, reqOpts);
+        ? await approveQuickCollabAddApproval(approval.id, reqScope)
+        : await rejectQuickCollabAddApproval(approval.id, reqScope);
+      if (!isMountedRef.current || reqEpoch !== scopeEpochRef.current) return;
       applySnapshot(updated, true);
-      setQuickCollabAddApprovalUpdate(updated, reqOpts);
+      setQuickCollabAddApprovalUpdate(updated, reqScope);
     } catch (err) {
-      const code = extractApprovalErrorCode(err);
-      const status = err instanceof ApiError ? err.status : null;
-      if (code === QUICK_COLLAB_ADD_APPROVAL_ERRORS.EXPIRED || status === 410) {
+      if (!isMountedRef.current || reqEpoch !== scopeEpochRef.current) return;
+      const mapped = resolveApprovalErrorKey(err);
+      if (mapped.code === QUICK_COLLAB_ADD_APPROVAL_ERRORS.EXPIRED || (mapped.code === null && mapped.status === 410)) {
         setExpiredByClock(true);
         const expiredSnap: QuickCollabAddApprovalRecord = {
           ...approval,
@@ -199,30 +301,19 @@ export function QuickCollabAddApprovalCard({
           updatedAt: Date.now(),
         };
         applySnapshot(expiredSnap);
-        setQuickCollabAddApprovalUpdate(expiredSnap, {
-          serverId: effectiveServerId,
-          relayOrigin: relayOrigin ?? null,
-        });
-        setErrorText(tRef.current('quick_collab_approval.error_expired'));
-      } else if (code === QUICK_COLLAB_ADD_APPROVAL_ERRORS.ALREADY_DECIDED || status === 409) {
-        setErrorText(tRef.current('quick_collab_approval.error_already_decided'));
-        void reconcileFromServer();
-      } else if (code === QUICK_COLLAB_ADD_APPROVAL_ERRORS.FORBIDDEN || status === 403) {
-        setErrorText(tRef.current('quick_collab_approval.error_forbidden'));
-      } else if (code === QUICK_COLLAB_ADD_APPROVAL_ERRORS.NOT_FOUND || status === 404) {
-        setErrorText(tRef.current('quick_collab_approval.error_not_found'));
-      } else if (code === QUICK_COLLAB_ADD_APPROVAL_ERRORS.HUMAN_AUTH_REQUIRED || status === 401) {
-        setErrorText(tRef.current('quick_collab_approval.error_human_auth_required'));
-      } else {
-        setErrorText(
-          err instanceof Error && err.message
-            ? err.message
-            : tRef.current('quick_collab_approval.action_failed'),
-        );
+        setQuickCollabAddApprovalUpdate(expiredSnap, reqScope);
+      } else if (
+        mapped.code === QUICK_COLLAB_ADD_APPROVAL_ERRORS.ALREADY_DECIDED
+        || (mapped.code === null && mapped.status === 409)
+      ) {
+        void reconcileFromServer(reqEpoch, reqScope);
       }
+      setErrorKey(mapped.errorKey);
     } finally {
-      inFlightRef.current = false;
-      setPendingAction(null);
+      if (isMountedRef.current && reqEpoch === scopeEpochRef.current) {
+        inFlightRef.current = false;
+        setPendingAction(null);
+      }
     }
   };
 
@@ -236,7 +327,7 @@ export function QuickCollabAddApprovalCard({
 
   const targetDisplay = approval.targetLabel || approval.targetSessionKey;
   const serverDisplay = approval.targetServerName || approval.targetServerId;
-  const kindLabel = approval.targetKind === 'sub'
+  const kindLabel = approval.targetKind === QUICK_COLLAB_TARGET_KINDS.SUB
     ? t('quick_collab_approval.kind_sub')
     : t('quick_collab_approval.kind_main');
 
@@ -325,7 +416,7 @@ export function QuickCollabAddApprovalCard({
           <button
             type="button"
             class="chat-quick-collab-approval-btn is-approve"
-            disabled={pendingAction !== null}
+            disabled={pendingAction !== null || !accountReady}
             onClick={() => { void handleDecision('approve'); }}
           >
             {pendingAction === 'approve'
@@ -335,7 +426,7 @@ export function QuickCollabAddApprovalCard({
           <button
             type="button"
             class="chat-quick-collab-approval-btn is-reject"
-            disabled={pendingAction !== null}
+            disabled={pendingAction !== null || !accountReady}
             onClick={() => { void handleDecision('reject'); }}
           >
             {pendingAction === 'reject'
@@ -351,9 +442,9 @@ export function QuickCollabAddApprovalCard({
         </div>
       )}
 
-      {errorText && (
+      {errorKey && (
         <div class="chat-quick-collab-approval-error" role="alert">
-          {errorText}
+          {t(errorKey)}
         </div>
       )}
     </section>

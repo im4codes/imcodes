@@ -7770,7 +7770,8 @@
     "error_forbidden": "You do not have permission to act on this request.",
     "error_not_found": "Approval request not found.",
     "error_human_auth_required": "Human sign-in is required to approve or reject.",
-    "action_failed": "Approval action failed."
+    "action_failed": "Approval action failed.",
+    "error_limit_exceeded": "Quick-Collab member limit reached."
   },
   "chat_starter": {
     "title": "Start with one click",
