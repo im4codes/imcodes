@@ -16,6 +16,9 @@ export const FILE_OUTPUT_CONTRACT = Object.freeze({
   v: 1,
   scope: 'local_files_only_never_cloud_docs',
   files: 'produced_or_referenced',
+  messages: 'every_user_visible_text_including_heads_up_status_updates_and_parentheticals',
+  multipleFiles: 'link_each_file_with_its_own_absolute_path',
+  genericMentionWithoutPath: 'describe_in_plain_words_without_filename_or_extension',
   markdown: '[display name](/absolute/full/path)',
   absoluteTarget: 'required',
   visible: 'name_only',
@@ -30,6 +33,8 @@ export const FILE_OUTPUT_CONTRACT = Object.freeze({
     'relative_path',
     'unlinked_filename',
     'missing_absolute_path',
+    'parenthetical_filename',
+    'shorthand_filename_with_extension',
   ],
   cloudDocs: `use_${CLOUD_DOC_OUTPUT_CONTRACT_ID}`,
 } as const);
@@ -40,7 +45,7 @@ export const FILE_OUTPUT_CONTRACT = Object.freeze({
  * so it is safe to embed in shell/TOML prompts and keeps contract-id counts exact.
  */
 export const FILE_OUTPUT_MANDATORY_RULE =
-  'MANDATORY: In every reply and every mention of any created, edited, sent, or referenced local file, image, video, doc, or report, format it as a full-absolute-path Markdown link [display name](/absolute/full/path) (wrap spaces/parentheses in <...>; resolve relative paths against the workspace). NEVER emit a bare filename, relative path, unlinked filename, or backtick-only filename/path--IM.codes cannot open or preview them on click without the full absolute path. Cloud Docs still strictly use [CloudDoc: <name> | id=<docId>].';
+  'MANDATORY: In every user-visible text (including 1-line heads-up, status updates, parenthetical notes, summaries, and later turns), every mention of any created, edited, sent, or referenced local file, image, video, doc, or report MUST be a full-absolute-path Markdown link [display name](/absolute/full/path) (wrap spaces/parentheses in <...>; resolve relative paths against the workspace). NEVER emit a bare filename, relative path, unlinked filename, parenthetical shorthand, or inline-code filename/path with an extension--IM.codes auto-parses them as preview cards and shows preview unavailable without the full absolute path. For multiple concrete files, link each file separately with its own full absolute path; when speaking generically about a slot/type without linking a concrete file, describe it in plain words with no filename or extension. Cloud Docs still strictly use [CloudDoc: <name> | id=<docId>].';
 
 export const CLOUD_DOC_OUTPUT_CONTRACT = Object.freeze({
   contractId: CLOUD_DOC_OUTPUT_CONTRACT_ID,

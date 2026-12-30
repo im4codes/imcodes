@@ -1084,7 +1084,7 @@ export function buildQuickCollabGroupContract(options: {
  * Intentionally free of backticks, `$`, and `file_output_v1` id tokens.
  */
 export const QUICK_COLLAB_FILE_PATH_RULE =
-  '- For local files, screenshots, images, videos, or reports in cross-machine or group chats: NEVER use bare filenames or relative paths. Write [display name](/absolute/full/path) or an absolute path directly in your message text (local readable files auto-relay and rewrite to the receiver path; files over 25 MiB transfer in background and deliver the new path automatically), or emit #N:(/absolute/full/path) in auto-mirrored direct replies. When calling send tools, files[] also stays supported (recommended for paths with spaces or unbalanced parens).';
+  '- For local files, screenshots, images, videos, or reports in cross-machine or group chats (including 1-line heads-up, status updates, parenthetical notes, and inline code): NEVER use bare filenames or relative paths, nor shorthand filenames with extensions--IM.codes auto-parses them as broken preview cards without the full absolute path. Link each concrete file separately as [display name](/absolute/full/path) or write an absolute path directly in your message text (local readable files auto-relay and rewrite to the receiver path; files over 25 MiB transfer in background and deliver the new path automatically), or emit #N:(/absolute/full/path) in auto-mirrored direct replies; when speaking generically without a concrete path, use plain words with no filename or extension. When calling send tools, files[] also stays supported (recommended for paths with spaces or unbalanced parens).';
 
 /**
  * Compact, static, session-stable Quick-Collab behavioral contract registered

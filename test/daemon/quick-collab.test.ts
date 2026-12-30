@@ -1090,6 +1090,14 @@ describe('Quick-Collab daemon runtime & MCP tools', () => {
     expect(sysContract).toContain('files[]');
     expect(sysContract).toContain('[display name](/absolute/full/path)');
     expect(sysContract).toContain('NEVER use bare filenames or relative paths');
+    expect(QUICK_COLLAB_FILE_PATH_RULE).not.toContain('`');
+    expect(QUICK_COLLAB_FILE_PATH_RULE).not.toContain('$');
+    expect(QUICK_COLLAB_FILE_PATH_RULE).not.toContain('file_output_v1');
+    expect(QUICK_COLLAB_FILE_PATH_RULE).not.toMatch(/["'%!\\^\r\n]/);
+    expect(QUICK_COLLAB_FILE_PATH_RULE).toContain('1-line heads-up');
+    expect(QUICK_COLLAB_FILE_PATH_RULE).toContain('parenthetical notes');
+    expect(QUICK_COLLAB_FILE_PATH_RULE).toContain('inline code');
+    expect(QUICK_COLLAB_FILE_PATH_RULE).toContain('no filename or extension');
     // Process-based CLI sessions receive the exact same quick-collab file-path rule.
     expect(buildProcessSessionSystemPrompt()).toContain(QUICK_COLLAB_FILE_PATH_RULE);
     // Causal mirror-scanner verification: Markdown link alone produces 0 attachments, while
