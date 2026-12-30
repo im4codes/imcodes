@@ -10687,4 +10687,139 @@ describe('App Workspace Aggregate integration', () => {
       fetchMock.mockImplementation(baseFetch);
     }
   }, 20_000);
+
+  it('waits for authoritative catalog when REST snapshot is incomplete and preserves missing toast/locate cleanup after aggregate hydration', async () => {
+    const now = Date.now();
+    const restOnlySession = srv1SessionsState[0]!;
+    const lateSession = {
+      name: 'deck_late_brain',
+      project_name: 'late',
+      role: 'brain',
+      agent_type: 'claude-code',
+      state: 'idle',
+      label: 'Late',
+    };
+    const lateTopic: RecentTopicRecord = {
+      id: 'rtop_late',
+      userId: 'user-ws-1',
+      serverId: 'srv-1',
+      serverName: 'k1-srv',
+      sessionName: 'deck_late_brain',
+      mainSessionName: 'deck_late_brain',
+      mainSessionLabel: 'Late',
+      projectName: 'late',
+      projectDir: '/tmp/late',
+      topicKey: 'late-1',
+      title: 'Jump to late session',
+      summary: 'Present only after authoritative WS session_list.',
+      status: 'active',
+      startEventId: null,
+      startEventTs: null,
+      endEventId: 'ev-late',
+      endEventTs: now - 10_000,
+      turnCount: 1,
+      pinned: false,
+      archived: false,
+      createdAt: now - 10_000,
+      updatedAt: now - 10_000,
+    };
+    const missingCrossTopic: RecentTopicRecord = {
+      ...lateTopic,
+      id: 'rtop_missing_cross',
+      serverId: 'srv-2',
+      serverName: 'mini',
+      sessionName: 'deck_gone_cross',
+      mainSessionName: 'deck_gone_cross',
+      title: 'Missing cross-server session',
+      endEventId: 'ev-gone',
+    };
+
+    localStorage.setItem('rcc_session_srv-1', String(restOnlySession.name));
+    localStorage.setItem('imcodes_recent_topics_open', '1');
+    localStorage.setItem('imcodes_recent_topics_collapsed', '0');
+
+    let resolveAggregatePrefs: ((resp: Response) => void) | null = null;
+    const aggPrefPath = `/api/preferences/${encodeURIComponent(WORKSPACE_AGGREGATE_PREF_KEY)}`;
+    const baseFetch = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.includes('/api/server/srv-1/sessions')) {
+        return makeJsonResponse({ sessions: [restOnlySession] });
+      }
+      if (method === 'GET' && url.includes(aggPrefPath)) {
+        return new Promise<Response>((resolve) => { resolveAggregatePrefs = resolve; });
+      }
+      if (url.includes(RECENT_TOPICS_API_PATH)) {
+        return makeJsonResponse({
+          items: [lateTopic, missingCrossTopic],
+          total: 2,
+          page: 1,
+          pageSize: 30,
+          totalPages: 1,
+          counts: { total: 2, pinned: 0, active: 2 },
+        });
+      }
+      return baseFetch(input, init);
+    });
+
+    let clearTopics: (() => void) | undefined;
+    try {
+      const { App } = await loadApp();
+      const { clearRecentTopicsStore } = await import('../src/recent-topics-store.js');
+      const { clearPendingDeliverableSourceJump, peekPendingDeliverableSourceJump } = await import('../src/deliverable-navigation.js');
+      clearTopics = clearRecentTopicsStore;
+      render(<App />);
+
+      await waitFor(() => {
+        expect(screen.getByTestId('recent-topic-card-rtop_late')).toBeTruthy();
+        expect(screen.getByTestId(`session-pane-${String(restOnlySession.name)}`)).toBeTruthy();
+      });
+
+      // 1) REST snapshot is incomplete (complete=false) AND aggregate prefs are still pending:
+      //    clicking late topic must NOT show unavailable toast and must keep its locate request.
+      fireEvent.click(screen.getByTestId('recent-topic-card-rtop_late').querySelector('[data-testid="recent-topic-jump-btn"]')!);
+      await new Promise((r) => setTimeout(r, 30));
+      expect(screen.queryByText('recentTopics.sessionUnavailable')).toBeNull();
+      expect(peekPendingDeliverableSourceJump()?.eventId).toBe('ev-late');
+
+      // Hydrate aggregate prefs, then send authoritative srv-1 WS session_list containing deck_late_brain.
+      expect(resolveAggregatePrefs).not.toBeNull();
+      resolveAggregatePrefs?.(makeJsonResponse({ value: serverPrefs.get(WORKSPACE_AGGREGATE_PREF_KEY) ?? null }));
+      await waitFor(() => {
+        expect(wsInstances.some((w) => w.serverId === 'srv-1' && !w.externalRelayOrigin)).toBe(true);
+      });
+      act(() => {
+        const srv1Ws = wsInstances.findLast((w) => w.serverId === 'srv-1' && !w.externalRelayOrigin)!;
+        srv1Ws.emitMessage({ type: 'session.event', event: 'connected' });
+        srv1Ws.emitMessage({ type: 'session_list', sessions: [...srv1SessionsState, lateSession] });
+      });
+
+      await waitFor(() => {
+        expect(screen.getByTestId('session-pane-deck_late_brain').getAttribute('data-active')).toBe('true');
+      });
+      clearPendingDeliverableSourceJump();
+
+      // 2) Cross-server jump to deleted session must preserve missingSessionToast and clearPendingLocateRequestId.
+      fireEvent.click(screen.getByTestId('recent-topic-card-rtop_missing_cross').querySelector('[data-testid="recent-topic-jump-btn"]')!);
+      expect(peekPendingDeliverableSourceJump()?.eventId).toBe('ev-gone');
+
+      await waitFor(() => {
+        expect(wsInstances.some((w) => w.serverId === 'srv-2' && !w.externalRelayOrigin)).toBe(true);
+      });
+      act(() => {
+        const srv2Ws = wsInstances.findLast((w) => w.serverId === 'srv-2' && !w.externalRelayOrigin)!;
+        srv2Ws.emitMessage({ type: 'session.event', event: 'connected' });
+        srv2Ws.emitMessage({ type: 'session_list', sessions: srv2SessionsState });
+      });
+
+      await waitFor(() => {
+        expect(screen.getByText('recentTopics.sessionUnavailable')).toBeTruthy();
+        expect(peekPendingDeliverableSourceJump()).toBeNull();
+      });
+    } finally {
+      clearTopics?.();
+      fetchMock.mockImplementation(baseFetch);
+    }
+  }, 20_000);
 });

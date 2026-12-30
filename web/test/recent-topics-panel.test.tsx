@@ -263,6 +263,77 @@ describe('RecentTopicsPanel & store', () => {
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
   });
 
+  it('does not let an in-flight response started before closing clear a subsequent invalidation', async () => {
+    let resolveFirst!: (val: unknown) => void;
+    fetchMock
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveFirst = resolve; }))
+      .mockResolvedValueOnce({
+        items: [makeTopic({ id: 'rtop_fresh', title: 'Fresh After Reopen' })],
+        total: 1,
+        page: 1,
+        pageSize: 30,
+        totalPages: 1,
+        counts: { total: 1, pinned: 0, active: 1 },
+      });
+
+    // 1) Open panel and start request #1 (stays pending).
+    const { rerender } = render(
+      <RecentTopicsPanel
+        authUserId="u1"
+        selectedServerId="srv-1"
+        activeSessionName="deck_cd_brain"
+        visible
+        onJumpTopic={vi.fn()}
+        onQuoteTopic={vi.fn()}
+      />,
+    );
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+
+    // 2) Close panel while request #1 is still in flight.
+    rerender(
+      <RecentTopicsPanel
+        authUserId="u1"
+        selectedServerId="srv-1"
+        activeSessionName="deck_cd_brain"
+        visible={false}
+        onJumpTopic={vi.fn()}
+        onQuoteTopic={vi.fn()}
+      />,
+    );
+
+    // 3) record_topic completes while drawer is closed -> invalidates without fetching.
+    notifyRecentTopicsIfToolEvent({ eventId: 'e-stale-1', type: 'tool.call', payload: { toolCallId: 'tc-stale', tool: 'record_topic' } }, 'srv-1:deck_cd_brain');
+    notifyRecentTopicsIfToolEvent({ eventId: 'e-stale-2', type: 'tool.result', payload: { toolCallId: 'tc-stale', output: '{"status":"ok"}' } }, 'srv-1:deck_cd_brain');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // 4) Stale response #1 resolves AFTER invalidation -> must NOT clear dirty or reset TTL.
+    resolveFirst({
+      items: [makeTopic({ id: 'rtop_stale', title: 'Stale Before Mutation' })],
+      total: 1,
+      page: 1,
+      pageSize: 30,
+      totalPages: 1,
+      counts: { total: 1, pinned: 0, active: 1 },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // 5) Reopen drawer -> must refetch immediately and display Fresh After Reopen.
+    rerender(
+      <RecentTopicsPanel
+        authUserId="u1"
+        selectedServerId="srv-1"
+        activeSessionName="deck_cd_brain"
+        visible
+        onJumpTopic={vi.fn()}
+        onQuoteTopic={vi.fn()}
+      />,
+    );
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.getByText('Fresh After Reopen')).toBeTruthy());
+    expect(screen.queryByText('Stale Before Mutation')).toBeNull();
+  });
+
   it('keeps eventId and eventTs from the same anchor, prefers endEventTs-only over startEventId, and marks chatLocateOnly', () => {
     const tEnd = resolveRecentTopicJumpTarget(makeTopic({ endEventId: 'ev-end', endEventTs: null, startEventTs: 100 }), 'zh-CN')!;
     expect(tEnd.eventId).toBe('ev-end');

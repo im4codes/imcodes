@@ -101,6 +101,14 @@ function makeInMemoryDb() {
       const val = params[Number(m[1]) - 1];
       out = out.filter((r) => r.server_id === val);
     }
+    if (sql.includes('session_name IS NOT NULL')) {
+      out = out.filter((r) => r.session_name !== null);
+    }
+    const sessAnyMatch = /session_name = ANY\(\$(\d+)::text\[\]\)/.exec(sql);
+    if (sessAnyMatch) {
+      const allowed = new Set(params[Number(sessAnyMatch[1]) - 1] as string[]);
+      out = out.filter((r) => r.session_name !== null && allowed.has(r.session_name));
+    }
     const sessEqMatches = [...sql.matchAll(/session_name = \$(\d+)/g)];
     for (const m of sessEqMatches) {
       const val = params[Number(m[1]) - 1];
@@ -149,6 +157,13 @@ function makeInMemoryDb() {
           }
         }
         return found as T[];
+      }
+      if (sql.includes('SELECT DISTINCT session_name')) {
+        const seen = new Set<string>();
+        for (const r of filterRows(sql, params)) {
+          if (r.session_name) seen.add(r.session_name);
+        }
+        return Array.from(seen).map((session_name) => ({ session_name })) as T[];
       }
       if (sql.includes('FROM recent_topics')) {
         const filtered = filterRows(sql, params)
@@ -427,6 +442,68 @@ describe('recent-topics HTTP routes', () => {
     expect(jOverride.topic.startEventId).toBe('E3-manual');
     expect(jOverride.topic.startEventTs).toBeNull();
     expect(jOverride.topic.status).toBe('done');
+
+    // Empty timeline update with bare defaultEndEventTs (no defaultEndEventId) must preserve E2@2000.
+    const rBareDefault = await app.request(RECENT_TOPICS_API_PATH, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        topicId,
+        serverId: 'srv-1',
+        sessionName: 'deck_sub_sub12345',
+        summary: '空时间线更新',
+        defaultEndEventTs: 999999,
+      }),
+    });
+    expect(rBareDefault.status).toBe(200);
+    const jBareDefault = await rBareDefault.json() as { topic: Record<string, unknown> };
+    expect(jBareDefault.topic.endEventId).toBe('E2');
+    expect(jBareDefault.topic.endEventTs).toBe(2000);
+
+    // Explicit endEventTs-only on POST clears stale endEventId E2.
+    const rEndTsOnly = await app.request(RECENT_TOPICS_API_PATH, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        topicId,
+        serverId: 'srv-1',
+        sessionName: 'deck_sub_sub12345',
+        endEventTs: 5000,
+      }),
+    });
+    expect(rEndTsOnly.status).toBe(200);
+    const jEndTsOnly = await rEndTsOnly.json() as { topic: Record<string, unknown> };
+    expect(jEndTsOnly.topic.endEventId).toBeNull();
+    expect(jEndTsOnly.topic.endEventTs).toBe(5000);
+
+    // Explicit startEventTs-only on PATCH clears stale startEventId E3-manual.
+    const rPatchStartTsOnly = await app.request(`${RECENT_TOPICS_API_PATH}/${topicId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ startEventTs: 1500 }),
+    });
+    expect(rPatchStartTsOnly.status).toBe(200);
+    const jPatchStartTsOnly = await rPatchStartTsOnly.json() as { topic: Record<string, unknown> };
+    expect(jPatchStartTsOnly.topic.startEventId).toBeNull();
+    expect(jPatchStartTsOnly.topic.startEventTs).toBe(1500);
+
+    // INSERT with explicit endEventTs-only must NOT pair defaultEndEventId.
+    const rInsertTsOnly = await app.request(RECENT_TOPICS_API_PATH, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        serverId: 'srv-1',
+        sessionName: 'deck_sub_sub12345',
+        title: '仅时间戳新建',
+        endEventTs: 7777,
+        defaultEndEventId: 'E_DEFAULT',
+        defaultEndEventTs: 8888,
+      }),
+    });
+    expect(rInsertTsOnly.status).toBe(201);
+    const jInsertTsOnly = await rInsertTsOnly.json() as { topic: Record<string, unknown> };
+    expect(jInsertTsOnly.topic.endEventId).toBeNull();
+    expect(jInsertTsOnly.topic.endEventTs).toBe(7777);
   });
 
   it('allows session-shared browser participants to create, filter, and pin their own topic while isolating other sessions', async () => {
@@ -487,6 +564,76 @@ describe('recent-topics HTTP routes', () => {
     const srvFiltered = await app.request(`${RECENT_TOPICS_API_PATH}?scope=server&serverId=srv-1`);
     expect(srvFiltered.status).toBe(200);
     expect(((await srvFiltered.json()) as { items: Array<{ id: string }> }).items.map((x) => x.id)).toEqual([topic.id]);
+
+    // Pre-pagination authorization: 30 newer unauthorized rows must NOT push authorized rows off page 1,
+    // and total/totalPages/counts must reflect ALL authorized rows (2 total, 2 pages at pageSize=1).
+    const olderAuthTopic = {
+      id: 'rtop_auth_older',
+      user_id: 'user-2',
+      server_id: 'srv-1',
+      server_name: 'mini',
+      session_name: 'deck_sub_sub12345',
+      project_name: null,
+      project_dir: null,
+      topic_key: null,
+      title: 'Older authorized topic',
+      summary: 'Page 2 item',
+      status: 'active',
+      start_event_id: null,
+      start_event_ts: null,
+      end_event_id: null,
+      end_event_ts: null,
+      turn_count: 1,
+      pinned: false,
+      archived: false,
+      created_at: 50,
+      updated_at: 50,
+    };
+    rows.push(olderAuthTopic);
+    for (let i = 0; i < 30; i += 1) {
+      rows.push({
+        id: `rtop_unauth_${i}`,
+        user_id: 'user-2',
+        server_id: 'srv-1',
+        server_name: 'mini',
+        session_name: 'deck_other_private',
+        project_name: null,
+        project_dir: null,
+        topic_key: null,
+        title: `Unauthorized ${i}`,
+        summary: 'Revoked',
+        status: 'active',
+        start_event_id: null,
+        start_event_ts: null,
+        end_event_id: null,
+        end_event_ts: null,
+        turn_count: 1,
+        pinned: false,
+        archived: false,
+        created_at: Date.now() + 1000 + i,
+        updated_at: Date.now() + 1000 + i,
+      });
+    }
+    const p1 = await app.request(`${RECENT_TOPICS_API_PATH}?scope=server&serverId=srv-1&page=1&pageSize=1`);
+    expect(p1.status).toBe(200);
+    const jP1 = await p1.json() as {
+      items: Array<{ id: string }>;
+      total: number;
+      totalPages: number;
+      counts: { total: number; active: number };
+    };
+    expect(jP1.items.map((x) => x.id)).toEqual([topic.id]);
+    expect(jP1.total).toBe(2);
+    expect(jP1.totalPages).toBe(2);
+    expect(jP1.counts.total).toBe(2);
+    expect(jP1.counts.active).toBe(2);
+
+    const p2 = await app.request(`${RECENT_TOPICS_API_PATH}?scope=server&serverId=srv-1&page=2&pageSize=1`);
+    expect(p2.status).toBe(200);
+    const jP2 = await p2.json() as { items: Array<{ id: string }>; total: number; totalPages: number };
+    expect(jP2.items.map((x) => x.id)).toEqual(['rtop_auth_older']);
+    expect(jP2.total).toBe(2);
+    expect(jP2.totalPages).toBe(2);
 
     // Can PATCH/pin their own topic on the authorized shared session.
     const pinOk = await app.request(`${RECENT_TOPICS_API_PATH}/${topic.id}`, {

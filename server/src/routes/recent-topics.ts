@@ -13,6 +13,7 @@ import type { Env } from '../env.js';
 import {
   deleteRecentTopic,
   getRecentTopic,
+  listRecentTopicOriginSessions,
   listRecentTopics,
   recordRecentTopic,
   updateRecentTopic,
@@ -163,8 +164,22 @@ recentTopicsRoutes.get(RECENT_TOPICS_SUBPATH, requireAuth(), async (c) => {
       }
     } else if (!await authorizeReferencedServers(c.env.DB, authority, [serverId])) {
       // Allow session-shared browser participants to query scope=server / all for their OWN topics,
-      // filtering returned items below strictly to still-authorized sessions.
-      const ownCheck = await listRecentTopics(c.env.DB, {
+      // authorizing origin sessions BEFORE SQL counting and pagination so unauthorized rows never
+      // crowd out valid rows and total/totalPages/counts stay exact.
+      const candidateSessions = await listRecentTopicOriginSessions(c.env.DB, {
+        userId: authority.actorUserId,
+        serverId,
+        includeArchived,
+        restrictServerId,
+        restrictSessionName,
+      });
+      const allowedSessionNames: string[] = [];
+      for (const originSessionName of candidateSessions) {
+        if (await authorizeLinkedSession(c.env.DB, authority, serverId, originSessionName)) {
+          allowedSessionNames.push(originSessionName);
+        }
+      }
+      const authorizedResult = await listRecentTopics(c.env.DB, {
         userId: authority.actorUserId,
         scope: rawScope,
         serverId: effectiveServerId,
@@ -175,33 +190,9 @@ recentTopicsRoutes.get(RECENT_TOPICS_SUBPATH, requireAuth(), async (c) => {
         pageSize,
         restrictServerId,
         restrictSessionName,
+        allowedSessionNames,
       });
-      if (ownCheck.items.length === 0) {
-        return c.json(ownCheck);
-      }
-      const allowedSessions = new Map<string, boolean>();
-      const filtered = [];
-      for (const item of ownCheck.items) {
-        if (!item.serverId || !item.sessionName) continue;
-        const key = `${item.serverId}\u0000${item.sessionName}`;
-        let ok = allowedSessions.get(key);
-        if (ok === undefined) {
-          ok = await authorizeLinkedSession(c.env.DB, authority, item.serverId, item.sessionName);
-          allowedSessions.set(key, ok);
-        }
-        if (ok) filtered.push(item);
-      }
-      return c.json({
-        ...ownCheck,
-        items: filtered,
-        total: filtered.length,
-        totalPages: filtered.length === 0 ? 0 : Math.ceil(filtered.length / pageSize),
-        counts: {
-          total: filtered.length,
-          pinned: filtered.filter((it) => it.pinned).length,
-          active: filtered.filter((it) => it.status === 'active').length,
-        },
-      });
+      return c.json(authorizedResult);
     }
   }
 

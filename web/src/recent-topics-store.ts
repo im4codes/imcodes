@@ -100,6 +100,7 @@ function emptyState(): RecentTopicsState {
 let state: RecentTopicsState = emptyState();
 let authScopeKey: string | null = null;
 let epoch = 0;
+let invalidationEpoch = 0;
 let activeRequestId = 0;
 let activeQueryKey: string | null = null;
 let lastQueryKey: string | null = null;
@@ -187,6 +188,7 @@ export function subscribeRecentTopicsStore(listener: Listener): () => void {
 
 export function clearRecentTopicsStore(): void {
   epoch += 1;
+  invalidationEpoch += 1;
   activeRequestId += 1;
   activeQueryKey = null;
   authScopeKey = null;
@@ -275,6 +277,7 @@ export function toggleRecentTopicsPanel(): void {
 }
 
 export function invalidateRecentTopics(): void {
+  invalidationEpoch += 1;
   lastFetchAt = 0;
   dirty = true;
   if (!authScopeKey || visiblePanelCount === 0) {
@@ -312,6 +315,7 @@ export async function refreshRecentTopics(args: RefreshRecentTopicsArgs = {}): P
   }
 
   const reqEpoch = epoch;
+  const reqInvalidationEpoch = invalidationEpoch;
   const reqId = ++activeRequestId;
   activeQueryKey = queryKey;
   if (!state.loading || state.error !== null) {
@@ -328,6 +332,20 @@ export async function refreshRecentTopics(args: RefreshRecentTopicsArgs = {}): P
         sessionName: scope === RECENT_TOPIC_SCOPES.SESSION ? lastContext.sessionName : undefined,
       });
       if (reqEpoch !== epoch || reqId !== activeRequestId || queryKey !== activeQueryKey) return;
+      if (reqInvalidationEpoch !== invalidationEpoch) {
+        // An invalidation occurred while this request was in flight (e.g. while the drawer was closed).
+        // Never let the stale snapshot clear dirty or refresh the TTL; reopen (or visible refresh) will refetch.
+        state = { ...state, loading: false };
+        emit();
+        if (visiblePanelCount > 0 && authScopeKey) {
+          void refreshRecentTopics({
+            serverId: lastContext.serverId,
+            sessionName: lastContext.sessionName,
+            force: true,
+          });
+        }
+        return;
+      }
       const nextItems = Array.isArray(res.items) ? res.items : [];
       const sameItems = lastQueryKey === queryKey && itemsEqual(state.items, nextItems);
       const nextCounts = res.counts ?? {

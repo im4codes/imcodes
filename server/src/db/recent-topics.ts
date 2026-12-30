@@ -259,7 +259,10 @@ function buildUpdateAnchorFields(
   endEventTs: number | null;
 } {
   // On incremental update, preserve original start anchor by default unless explicitly supplied
-  // or currently missing (same-origin candidate only). Never pair a new eventId with an old event's timestamp.
+  // or currently missing (same-origin candidate only). Treat (eventId, eventTs) as an atomic
+  // anchor pair: never pair a new/explicit eventId with an old event's timestamp, never pair an
+  // explicit timestamp-only anchor with a stale unrelated eventId, and never replace an existing
+  // eventId's timestamp with a bare defaultEndEventTs when no candidate eventId is available.
   let startEventId = existing.start_event_id;
   let startEventTs = toNullableNumber(existing.start_event_ts);
   if (input.startEventId !== undefined) {
@@ -272,14 +275,20 @@ function buildUpdateAnchorFields(
       } else if (idChanged) {
         startEventTs = null;
       }
+    } else if (input.startEventTs !== undefined || input.startEventId === null) {
+      startEventId = null;
+      startEventTs = input.startEventTs ?? null;
     }
+  } else if (input.startEventTs !== undefined) {
+    startEventId = null;
+    startEventTs = input.startEventTs;
   } else if (!startEventId && sameOrigin) {
     const candidateStart = input.defaultStartEventId?.trim() || null;
     if (candidateStart) {
       startEventId = candidateStart;
       startEventTs = input.defaultStartEventTs ?? null;
-    } else if (startEventTs === null && (input.startEventTs ?? input.defaultStartEventTs) !== undefined) {
-      startEventTs = input.startEventTs ?? input.defaultStartEventTs ?? null;
+    } else if (startEventTs === null && input.defaultStartEventTs !== undefined) {
+      startEventTs = input.defaultStartEventTs ?? null;
     }
   }
 
@@ -295,6 +304,7 @@ function buildUpdateAnchorFields(
       endEventTs = null;
     }
   } else if (input.endEventTs !== undefined) {
+    endEventId = null;
     endEventTs = input.endEventTs;
   } else if (sameOrigin) {
     const candidateEnd = input.defaultEndEventId?.trim() || null;
@@ -306,8 +316,8 @@ function buildUpdateAnchorFields(
       } else if (idChanged) {
         endEventTs = null;
       }
-    } else if (input.defaultEndEventTs !== undefined) {
-      endEventTs = input.defaultEndEventTs;
+    } else if (!endEventId && endEventTs === null && input.defaultEndEventTs !== undefined) {
+      endEventTs = input.defaultEndEventTs ?? null;
     }
   }
 
@@ -462,15 +472,28 @@ export async function recordRecentTopic(
           if (!ok) return { status: 'forbidden' };
         }
 
-        const startEventId = input.startEventId?.trim() || input.defaultStartEventId?.trim() || null;
-        const startEventTs = input.startEventId?.trim()
+        const explicitStartId = input.startEventId?.trim() || null;
+        const explicitEndId = input.endEventId?.trim() || null;
+        const startEventId = explicitStartId
+          ? explicitStartId
+          : (input.startEventTs !== undefined ? null : (input.defaultStartEventId?.trim() || null));
+        const startEventTs = explicitStartId
           ? (input.startEventTs ?? null)
-          : (input.startEventTs ?? (input.defaultStartEventId?.trim() ? (input.defaultStartEventTs ?? null) : null));
-        const endEventId = input.endEventId?.trim() || input.defaultEndEventId?.trim() || startEventId;
-        const endEventTs = input.endEventId?.trim()
+          : (input.startEventTs !== undefined
+            ? input.startEventTs
+            : (input.defaultStartEventId?.trim() ? (input.defaultStartEventTs ?? null) : null));
+        const endEventId = explicitEndId
+          ? explicitEndId
+          : (input.endEventTs !== undefined
+            ? null
+            : (input.defaultEndEventId?.trim() || (input.defaultEndEventTs !== undefined ? null : startEventId)));
+        const endEventTs = explicitEndId
           ? (input.endEventTs ?? null)
-          : (input.endEventTs
-            ?? (input.defaultEndEventId?.trim() ? (input.defaultEndEventTs ?? null) : (input.defaultEndEventTs ?? startEventTs ?? now)));
+          : (input.endEventTs !== undefined
+            ? input.endEventTs
+            : (input.defaultEndEventId?.trim()
+              ? (input.defaultEndEventTs ?? null)
+              : (input.defaultEndEventTs ?? startEventTs ?? now)));
 
         const id = `rtop_${randomUUID().replace(/-/g, '').slice(0, 20)}`;
         const inserted = await tx.queryOne<RecentTopicRow>(
@@ -541,6 +564,35 @@ export async function getRecentTopic(
   return enriched ?? null;
 }
 
+export async function listRecentTopicOriginSessions(
+  db: Database,
+  params: {
+    userId: string;
+    serverId: string;
+    includeArchived?: boolean;
+    restrictServerId?: string;
+    restrictSessionName?: string;
+  },
+): Promise<string[]> {
+  const clauses: string[] = ['user_id = $1', 'server_id = $2', 'session_name IS NOT NULL'];
+  const values: unknown[] = [params.userId, params.serverId];
+  if (params.restrictServerId && params.restrictServerId !== params.serverId) {
+    return [];
+  }
+  if (!params.includeArchived) {
+    clauses.push('archived = FALSE');
+  }
+  if (params.restrictSessionName) {
+    values.push(params.restrictSessionName);
+    clauses.push(`session_name = $${values.length}`);
+  }
+  const rows = await db.query<{ session_name: string }>(
+    `SELECT DISTINCT session_name FROM recent_topics WHERE ${clauses.join(' AND ')}`,
+    values,
+  );
+  return rows.map((r) => r.session_name).filter((s): s is string => typeof s === 'string' && s.length > 0);
+}
+
 export async function listRecentTopics(
   db: Database,
   params: {
@@ -554,11 +606,23 @@ export async function listRecentTopics(
     pageSize?: number;
     restrictServerId?: string;
     restrictSessionName?: string;
+    allowedSessionNames?: readonly string[];
   },
 ): Promise<RecentTopicListResponse> {
   const page = Math.max(1, params.page ?? 1);
   const pageSize = Math.min(RECENT_TOPIC_LIMITS.MAX_PAGE_SIZE, Math.max(1, params.pageSize ?? RECENT_TOPIC_LIMITS.DEFAULT_PAGE_SIZE));
   const offset = (page - 1) * pageSize;
+
+  if (params.allowedSessionNames !== undefined && params.allowedSessionNames.length === 0) {
+    return {
+      items: [],
+      total: 0,
+      page,
+      pageSize,
+      totalPages: 0,
+      counts: { total: 0, pinned: 0, active: 0 },
+    };
+  }
 
   const baseClauses: string[] = ['user_id = $1'];
   const baseValues: unknown[] = [params.userId];
@@ -575,6 +639,9 @@ export async function listRecentTopics(
   }
   if (params.restrictSessionName) {
     baseClauses.push(`session_name = ${pushParam(params.restrictSessionName)}`);
+  }
+  if (params.allowedSessionNames !== undefined) {
+    baseClauses.push(`session_name = ANY(${pushParam(Array.from(new Set(params.allowedSessionNames)))}::text[])`);
   }
   if (params.scope === RECENT_TOPIC_SCOPES.SERVER && params.serverId) {
     baseClauses.push(`server_id = ${pushParam(params.serverId)}`);

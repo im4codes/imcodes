@@ -136,6 +136,66 @@ describe('recent-topic MCP tools', () => {
     expect(calls[4]?.endEventId).toBeUndefined();
     expect(calls[4]?.defaultEndEventId).toBe('ev-a1');
     expect(calls[4]?.defaultEndEventTs).toBe(120);
+
+    // 6) Explicit endEventTs-only must NOT emit defaultEndEventId/defaultEndEventTs.
+    await handlers[RECENT_TOPIC_MCP_TOOLS.RECORD]({
+      topicId: 'rtop_1',
+      endEventTs: 999,
+    });
+    expect(calls[5]?.endEventId).toBeUndefined();
+    expect(calls[5]?.endEventTs).toBe(999);
+    expect(calls[5]?.defaultEndEventId).toBeUndefined();
+    expect(calls[5]?.defaultEndEventTs).toBeUndefined();
+  });
+
+  it('does not synthesize Date.now() defaultEndEventTs on update when timeline tail is empty', async () => {
+    const calls: Array<Record<string, unknown>> = [];
+    const handlers = createRecentTopicMcpToolHandlers(makeCaller(), {
+      readTimelineTail: () => [],
+      recordRecentTopic: vi.fn(async (input) => {
+        calls.push(input as unknown as Record<string, unknown>);
+        return {
+          status: 'ok' as const,
+          created: !input.topicId,
+          topic: {
+            id: input.topicId ?? 'rtop_1',
+            userId: 'user-1',
+            serverId: 'srv-1',
+            serverName: 'mini',
+            sessionName: 'deck_cd_brain',
+            mainSessionName: 'deck_cd_brain',
+            mainSessionLabel: 'CD Brain',
+            projectName: 'imcodes',
+            projectDir: '/tmp/imcodes',
+            topicKey: input.topicKey ?? null,
+            title: input.title ?? 'Topic',
+            summary: input.summary ?? '',
+            status: input.status ?? 'active',
+            startEventId: null,
+            startEventTs: null,
+            endEventId: null,
+            endEventTs: null,
+            turnCount: 2,
+            pinned: false,
+            archived: false,
+            createdAt: 100,
+            updatedAt: 200,
+          },
+        };
+      }),
+    });
+
+    await handlers[RECENT_TOPIC_MCP_TOOLS.RECORD]({ topicId: 'rtop_1', summary: '空时间线更新' });
+    expect(calls[0]?.defaultEndEventId).toBeUndefined();
+    expect(calls[0]?.defaultEndEventTs).toBeUndefined();
+    expect(calls[0]?.endEventId).toBeUndefined();
+    expect(calls[0]?.endEventTs).toBeUndefined();
+
+    await handlers[RECENT_TOPIC_MCP_TOOLS.RECORD]({ topicKey: 'key-existing', summary: '空时间线按 key 更新' });
+    expect(calls[1]?.defaultStartEventId).toBeUndefined();
+    expect(calls[1]?.defaultStartEventTs).toBeUndefined();
+    expect(calls[1]?.defaultEndEventId).toBeUndefined();
+    expect(calls[1]?.defaultEndEventTs).toBeUndefined();
   });
 
   it('rejects create without title and scope=session without sessionName', async () => {

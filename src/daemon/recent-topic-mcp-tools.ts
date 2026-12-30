@@ -185,28 +185,36 @@ export function createRecentTopicMcpToolHandlers(
       const candidateStartId = anchors.latestUserEvent?.eventId;
       const candidateStartTs = anchors.latestUserEvent?.ts ?? (candidateStartId ? now : undefined);
       const candidateEndId = anchors.latestVisibleEvent?.eventId ?? candidateStartId;
-      const candidateEndTs = anchors.latestVisibleEvent?.ts ?? candidateStartTs ?? now;
+      const candidateEndTs = anchors.latestVisibleEvent?.ts ?? candidateStartTs;
 
       // Distinguish explicit anchors from auto-filled candidates so atomic topicKey upserts
       // populate start_event_id on INSERT (or when missing) without overwriting an existing start,
-      // and topicId updates from a foreign session never overwrite with caller's timeline events.
+      // and updates never synthesize a timestamp without a matching eventId or overwrite with foreign events.
       const startEventId = !hasExistingTarget
-        ? (explicitStartId ?? candidateStartId)
+        ? (explicitStartId ?? (explicitStartTs === undefined ? candidateStartId : undefined))
         : explicitStartId;
       const startEventTs = !hasExistingTarget
         ? (explicitStartId ? resolvedExplicitStartTs : (explicitStartTs ?? candidateStartTs))
         : (explicitStartId ? resolvedExplicitStartTs : explicitStartTs);
       const endEventId = !hasExistingTarget
-        ? (explicitEndId ?? candidateEndId)
+        ? (explicitEndId ?? (explicitEndTs === undefined ? candidateEndId : undefined))
         : explicitEndId;
       const endEventTs = !hasExistingTarget
-        ? (explicitEndId ? resolvedExplicitEndTs : (explicitEndTs ?? candidateEndTs))
+        ? (explicitEndId ? resolvedExplicitEndTs : (explicitEndTs ?? candidateEndTs ?? now))
         : (explicitEndId ? resolvedExplicitEndTs : explicitEndTs);
 
-      const defaultStartEventId = topicKey && !topicId && !explicitStartId ? candidateStartId : undefined;
-      const defaultStartEventTs = topicKey && !topicId && !explicitStartId ? candidateStartTs : undefined;
-      const defaultEndEventId = hasExistingTarget && !explicitEndId ? candidateEndId : undefined;
-      const defaultEndEventTs = hasExistingTarget && !explicitEndId ? candidateEndTs : undefined;
+      const defaultStartEventId = topicKey && !topicId && !explicitStartId && explicitStartTs === undefined
+        ? candidateStartId
+        : undefined;
+      const defaultStartEventTs = topicKey && !topicId && !explicitStartId && explicitStartTs === undefined && candidateStartId
+        ? candidateStartTs
+        : undefined;
+      const defaultEndEventId = hasExistingTarget && !explicitEndId && explicitEndTs === undefined
+        ? candidateEndId
+        : undefined;
+      const defaultEndEventTs = hasExistingTarget && !explicitEndId && explicitEndTs === undefined && candidateEndId
+        ? candidateEndTs
+        : undefined;
 
       return await recordFn({
         ...(topicId ? { topicId } : {}),
