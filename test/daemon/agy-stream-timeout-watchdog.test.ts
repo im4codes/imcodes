@@ -563,7 +563,7 @@ describe('AgyAcpProvider ERROR_MESSAGE handling', () => {
     expect(kimiSnap?.lastStreamTimeoutAt).toBeUndefined();
   });
 
-  it('redacts synthetic credentials and caps length in both warn and debug ERROR_MESSAGE logs', () => {
+  it('emits only fixed allowlisted error summaries and validated ISO createdAt in both warn and debug ERROR_MESSAGE logs', () => {
     const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => logger);
     const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => logger);
     const provider = new AgyAcpProvider('agy');
@@ -571,14 +571,14 @@ describe('AgyAcpProvider ERROR_MESSAGE handling', () => {
     (provider as any).sessions.set(state.routeId, state);
 
     const longTail = 'x'.repeat(800);
-    const secretTimeout = `API error: stream idle timeout api_key=sk-test-secret-123456 token=tok-xyz-789 Authorization: Bearer secret-bearer-999 ${longTail}`;
+    const secretTimeout = `API error: stream idle timeout context deadline exceeded authorization=auth-val-secret-000 api_key=sk-test-secret-123456 token=tok-xyz-789 Authorization: Bearer secret-bearer-999 ${longTail}`;
     (provider as any).handleAgyTranscriptRow(state.routeId, state, state.acpSessionId, {
       step_index: 30,
       type: 'ERROR_MESSAGE',
       status: 'DONE',
       error: secretTimeout,
       error_code: 4.5 as unknown as number,
-      created_at: 'c'.repeat(100),
+      created_at: 'sk-short-secret-in-created-at',
     });
     expect(warnSpy).toHaveBeenCalledTimes(1);
     const warnMeta = warnSpy.mock.calls[0]?.[0] as Record<string, unknown>;
@@ -586,31 +586,47 @@ describe('AgyAcpProvider ERROR_MESSAGE handling', () => {
     expect(warnMeta.errorKind).toBe('stream_idle_timeout');
     expect(warnMeta.errorCode).toBeUndefined();
     expect(warnMeta.createdAt).toBeUndefined();
-    const warnSummary = String(warnMeta.errorSummary ?? '');
-    expect(warnSummary.length).toBeLessThanOrEqual(240);
-    expect(warnSummary).not.toContain('sk-test-secret-123456');
-    expect(warnSummary).not.toContain('tok-xyz-789');
-    expect(warnSummary).not.toContain('secret-bearer-999');
+    expect(warnMeta.errorSummary).toBe('stream idle timeout (context deadline exceeded)');
 
-    const secretRetryable = `API error: connection reset by peer api_key=sk-retry-secret-111 password=pw-secret-222 ${longTail}`;
+    const secretRetryable = `API error: connection reset by peer proxy_authorization=proxy-auth-secret-333 api_key=sk-retry-secret-111 password=pw-secret-222 ${longTail}`;
     (provider as any).handleAgyTranscriptRow(state.routeId, state, state.acpSessionId, {
       step_index: 31,
       type: 'ERROR_MESSAGE',
       status: 'DONE',
       error: secretRetryable,
       error_code: 14,
-      created_at: '2026-12-30T06:00:00Z',
+      created_at: 'secret-token-under-64-chars',
     });
     expect(debugSpy).toHaveBeenCalledTimes(1);
     const debugMeta = debugSpy.mock.calls[0]?.[0] as Record<string, unknown>;
     expect(debugMeta.error).toBeUndefined();
     expect(debugMeta.errorKind).toBe('retryable_error');
     expect(debugMeta.errorCode).toBe(14);
-    expect(debugMeta.createdAt).toBe('2026-12-30T06:00:00Z');
-    const debugSummary = String(debugMeta.errorSummary ?? '');
-    expect(debugSummary.length).toBeLessThanOrEqual(240);
-    expect(debugSummary).not.toContain('sk-retry-secret-111');
-    expect(debugSummary).not.toContain('pw-secret-222');
+    expect(debugMeta.createdAt).toBeUndefined();
+    expect(debugMeta.errorSummary).toBe('connection reset by peer');
+
+    // Valid ISO timestamp is preserved; impossible calendar ISO timestamp is omitted.
+    (provider as any).handleAgyTranscriptRow(state.routeId, state, state.acpSessionId, {
+      step_index: 32,
+      type: 'ERROR_MESSAGE',
+      status: 'DONE',
+      error: 'custom upstream detail sk-never-logged',
+      error_code: 13,
+      created_at: '2026-12-30T06:00:00Z',
+    });
+    (provider as any).handleAgyTranscriptRow(state.routeId, state, state.acpSessionId, {
+      step_index: 33,
+      type: 'ERROR_MESSAGE',
+      status: 'DONE',
+      error: 'unexpected EOF',
+      created_at: '2026-99-99T99:99:99Z',
+    });
+    const validMeta = debugSpy.mock.calls[1]?.[0] as Record<string, unknown>;
+    expect(validMeta.createdAt).toBe('2026-12-30T06:00:00Z');
+    expect(validMeta.errorSummary).toBe('retryable error');
+    const invalidDateMeta = debugSpy.mock.calls[2]?.[0] as Record<string, unknown>;
+    expect(invalidDateMeta.createdAt).toBeUndefined();
+    expect(invalidDateMeta.errorSummary).toBe('unexpected EOF');
   });
 
   it('clears stream timeout in handleSessionUpdate authoritative native branch on live parent text without emitting duplicate deltas', () => {

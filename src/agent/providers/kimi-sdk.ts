@@ -3069,13 +3069,11 @@ export class KimiSdkProvider implements TransportProvider {
       const errorText = getAgyTranscriptErrorText(row);
       const isStreamTimeout = isAgyStreamIdleTimeoutError(errorText);
       const errorKind = isStreamTimeout ? 'stream_idle_timeout' : 'retryable_error';
-      const errorSummary = summarizeAgyTranscriptErrorForLog(errorText);
+      const errorSummary = summarizeAgyTranscriptErrorForLog(errorText, isStreamTimeout);
       const errorCode = typeof row.error_code === 'number' && Number.isSafeInteger(row.error_code)
         ? row.error_code
         : undefined;
-      const createdAt = typeof row.created_at === 'string' && row.created_at.length <= 64
-        ? row.created_at
-        : undefined;
+      const createdAt = parseValidAgyIsoTimestamp(row.created_at);
       if (state.promptInFlight) {
         clearAgyNativeToolOrderPreservingPendingQuestion(state);
       }
@@ -3094,7 +3092,7 @@ export class KimiSdkProvider implements TransportProvider {
             ...(createdAt !== undefined ? { createdAt } : {}),
             streamTimeoutCount: state.agyStreamTimeoutCount,
             streamTimeoutAt: state.agyStreamTimeoutAt,
-            ...(errorSummary ? { errorSummary } : {}),
+            errorSummary,
           },
           'AGY transcript reported stream idle timeout',
         );
@@ -3111,7 +3109,7 @@ export class KimiSdkProvider implements TransportProvider {
             errorKind,
             ...(errorCode !== undefined ? { errorCode } : {}),
             ...(createdAt !== undefined ? { createdAt } : {}),
-            ...(errorSummary ? { errorSummary } : {}),
+            errorSummary,
           },
           'AGY transcript reported retryable ERROR_MESSAGE',
         );
@@ -8464,14 +8462,27 @@ interface AgyUnmatchedAcpSettlement {
   afterStep: number;
 }
 
-const AGY_ERROR_LOG_SUMMARY_MAX_LENGTH = 240;
+const AGY_ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
 
-function summarizeAgyTranscriptErrorForLog(errorText?: string): string | undefined {
-  if (!errorText) return undefined;
-  const sanitized = sanitizeModelCatalogDiagnosticText(errorText).replace(/\s+/g, ' ').trim();
-  if (!sanitized) return undefined;
-  if (sanitized.length <= AGY_ERROR_LOG_SUMMARY_MAX_LENGTH) return sanitized;
-  return `${sanitized.slice(0, AGY_ERROR_LOG_SUMMARY_MAX_LENGTH - 1)}…`;
+function parseValidAgyIsoTimestamp(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!AGY_ISO_TIMESTAMP_RE.test(trimmed)) return undefined;
+  return Number.isFinite(Date.parse(trimmed)) ? trimmed : undefined;
+}
+
+function summarizeAgyTranscriptErrorForLog(errorText?: string, isStreamTimeout = false): string {
+  if (isStreamTimeout) {
+    return /\bcontext deadline exceeded\b/i.test(errorText ?? '')
+      ? 'stream idle timeout (context deadline exceeded)'
+      : 'stream idle timeout';
+  }
+  if (!errorText) return 'retryable error';
+  if (/\bconnection reset by peer\b/i.test(errorText)) return 'connection reset by peer';
+  if (/\bunexpected eof\b/i.test(errorText)) return 'unexpected EOF';
+  if (/\bmalformed function call\b/i.test(errorText)) return 'malformed function call';
+  if (/\b(?:rate limit|429|quota|resource exhausted)\b/i.test(errorText)) return 'rate limit / quota error';
+  return 'retryable error';
 }
 
 function clearAgyStreamTimeoutState(state: KimiSdkSessionState): void {
