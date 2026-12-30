@@ -413,12 +413,16 @@ describe('AgyAcpProvider ERROR_MESSAGE handling', () => {
     expect(warnSpy).toHaveBeenCalledWith(
       expect.objectContaining({
         stepIndex: 17107,
+        errorKind: 'stream_idle_timeout',
         errorCode: 4,
         streamTimeoutCount: 1,
         streamTimeoutAt: beforeMs,
       }),
       'AGY transcript reported stream idle timeout',
     );
+    const loggedMeta = warnSpy.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(loggedMeta.error).toBeUndefined();
+    expect(String(loggedMeta.errorSummary)).toContain('stream idle timeout');
 
     // Clears stale non-interactive tool order while preserving pending interactive ask_question.
     expect(state.agyPendingNativeQuestion).toEqual({ stepIndex: 17105 });
@@ -557,6 +561,258 @@ describe('AgyAcpProvider ERROR_MESSAGE handling', () => {
     const kimiSnap = kimi.getActiveWorkSnapshot('kimi-1');
     expect(kimiSnap?.streamTimeoutCount).toBeUndefined();
     expect(kimiSnap?.lastStreamTimeoutAt).toBeUndefined();
+  });
+
+  it('redacts synthetic credentials and caps length in both warn and debug ERROR_MESSAGE logs', () => {
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => logger);
+    const debugSpy = vi.spyOn(logger, 'debug').mockImplementation(() => logger);
+    const provider = new AgyAcpProvider('agy');
+    const state = makeAgyState();
+    (provider as any).sessions.set(state.routeId, state);
+
+    const longTail = 'x'.repeat(800);
+    const secretTimeout = `API error: stream idle timeout api_key=sk-test-secret-123456 token=tok-xyz-789 Authorization: Bearer secret-bearer-999 ${longTail}`;
+    (provider as any).handleAgyTranscriptRow(state.routeId, state, state.acpSessionId, {
+      step_index: 30,
+      type: 'ERROR_MESSAGE',
+      status: 'DONE',
+      error: secretTimeout,
+      error_code: 4.5 as unknown as number,
+      created_at: 'c'.repeat(100),
+    });
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    const warnMeta = warnSpy.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(warnMeta.error).toBeUndefined();
+    expect(warnMeta.errorKind).toBe('stream_idle_timeout');
+    expect(warnMeta.errorCode).toBeUndefined();
+    expect(warnMeta.createdAt).toBeUndefined();
+    const warnSummary = String(warnMeta.errorSummary ?? '');
+    expect(warnSummary.length).toBeLessThanOrEqual(240);
+    expect(warnSummary).not.toContain('sk-test-secret-123456');
+    expect(warnSummary).not.toContain('tok-xyz-789');
+    expect(warnSummary).not.toContain('secret-bearer-999');
+
+    const secretRetryable = `API error: connection reset by peer api_key=sk-retry-secret-111 password=pw-secret-222 ${longTail}`;
+    (provider as any).handleAgyTranscriptRow(state.routeId, state, state.acpSessionId, {
+      step_index: 31,
+      type: 'ERROR_MESSAGE',
+      status: 'DONE',
+      error: secretRetryable,
+      error_code: 14,
+      created_at: '2026-12-30T06:00:00Z',
+    });
+    expect(debugSpy).toHaveBeenCalledTimes(1);
+    const debugMeta = debugSpy.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(debugMeta.error).toBeUndefined();
+    expect(debugMeta.errorKind).toBe('retryable_error');
+    expect(debugMeta.errorCode).toBe(14);
+    expect(debugMeta.createdAt).toBe('2026-12-30T06:00:00Z');
+    const debugSummary = String(debugMeta.errorSummary ?? '');
+    expect(debugSummary.length).toBeLessThanOrEqual(240);
+    expect(debugSummary).not.toContain('sk-retry-secret-111');
+    expect(debugSummary).not.toContain('pw-secret-222');
+  });
+
+  it('clears stream timeout in handleSessionUpdate authoritative native branch on live parent text without emitting duplicate deltas', () => {
+    const provider = new AgyAcpProvider('agy');
+    const state = makeAgyState();
+    state.agyForeground.authoritative = true;
+    const deltas: MessageDelta[] = [];
+    const statuses: ProviderStatusUpdate[] = [];
+    provider.onDelta((_sid, d) => deltas.push(d));
+    provider.onStatus((_sid, s) => statuses.push(s));
+    (provider as any).sessions.set(state.routeId, state);
+    (provider as any).acpToRoute.set(state.acpSessionId, state.routeId);
+
+    (provider as any).handleAgyTranscriptRow(state.routeId, state, state.acpSessionId, SAMPLE_STREAM_TIMEOUT_ROW);
+    expect(provider.getActiveWorkSnapshot(state.routeId)?.streamTimeoutCount).toBe(1);
+
+    // Replay mode must NOT clear active timeout.
+    state.replaying = true;
+    (provider as any).handleSessionUpdate({
+      sessionId: state.acpSessionId,
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'replayed text' } },
+    });
+    expect(provider.getActiveWorkSnapshot(state.routeId)?.streamTimeoutCount).toBe(1);
+    state.replaying = false;
+
+    // Whitespace-only or subagent tag prefix must NOT clear active timeout.
+    (provider as any).handleSessionUpdate({
+      sessionId: state.acpSessionId,
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '   ' } },
+    });
+    (provider as any).handleSessionUpdate({
+      sessionId: state.acpSessionId,
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '<subagent_notification>{"id":"sub-1"' } },
+    });
+    expect(provider.getActiveWorkSnapshot(state.routeId)?.streamTimeoutCount).toBe(1);
+
+    // Cancelled turn must NOT clear via suppressed text branch.
+    state.cancelled = true;
+    (provider as any).handleSessionUpdate({
+      sessionId: state.acpSessionId,
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'late text' } },
+    });
+    expect(provider.getActiveWorkSnapshot(state.routeId)?.streamTimeoutCount).toBe(1);
+    state.cancelled = false;
+
+    // Active live parent text clears timeout and retrying status while keeping native transcript as text authority.
+    (provider as any).handleSessionUpdate({
+      sessionId: state.acpSessionId,
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'recovered reply' } },
+    });
+    expect(provider.getActiveWorkSnapshot(state.routeId)?.streamTimeoutCount).toBeUndefined();
+    expect(provider.getActiveWorkSnapshot(state.routeId)?.lastStreamTimeoutAt).toBeUndefined();
+    expect(state.agySuppressedAcpText).toContain('recovered reply');
+    expect(deltas).toHaveLength(0);
+    expect(statuses[statuses.length - 1]).toEqual({ status: null, label: null });
+  });
+
+  it('surfaces ERROR_MESSAGE via real settleOwnedAcpPrompt in both default ACP and authoritative modes without breaking successful retries, steering, or cancel', async () => {
+    // 1) Default ACP mode (authoritative = false): no output + ERROR_MESSAGE -> throws classified error, no blank completion.
+    {
+      const provider = new AgyAcpProvider('agy');
+      const completions: AgentMessage[] = [];
+      provider.onComplete((_sid, m) => completions.push(m));
+      const state = makeAgyState();
+      state.agyForeground.authoritative = false;
+      state.agyForeground.beginTurn();
+      state.agyForeground.register(1, 'hello');
+      (provider as any).connection = {};
+      (state as any).isolatedTransport = { connection: {} };
+      (provider as any).sessions.set(state.routeId, state);
+
+      (provider as any).handleAgyTranscriptRow(state.routeId, state, state.acpSessionId, {
+        step_index: 40,
+        type: 'ERROR_MESSAGE',
+        status: 'DONE',
+        error: 'API error (attempt 1): connection reset by peer',
+        error_code: 14,
+      });
+
+      await expect(
+        (provider as any).settleOwnedAcpPrompt(state.routeId, state, 1, { stopReason: 'end_turn' }),
+      ).rejects.toMatchObject({ message: expect.stringContaining('connection reset by peer') });
+      expect(completions).toHaveLength(0);
+    }
+
+    // 2) Default ACP mode with successful ACP text output -> settles normally even if earlier ERROR_MESSAGE existed.
+    {
+      const provider = new AgyAcpProvider('agy');
+      const completions: AgentMessage[] = [];
+      provider.onComplete((_sid, m) => completions.push(m));
+      const state = makeAgyState();
+      state.agyForeground.authoritative = false;
+      state.agyForeground.beginTurn();
+      state.agyForeground.register(1, 'hello');
+      state.currentText = 'recovered via ACP';
+      (provider as any).connection = {};
+      (state as any).isolatedTransport = { connection: {} };
+      (provider as any).sessions.set(state.routeId, state);
+
+      (provider as any).handleAgyTranscriptRow(state.routeId, state, state.acpSessionId, {
+        step_index: 41,
+        type: 'ERROR_MESSAGE',
+        status: 'DONE',
+        error: 'API error (attempt 1): connection reset by peer',
+      });
+
+      await (provider as any).settleOwnedAcpPrompt(state.routeId, state, 1, { stopReason: 'end_turn' });
+      expect(completions).toHaveLength(1);
+      expect(completions[0]?.content).toBe('recovered via ACP');
+    }
+
+    // 3) Default ACP mode with concurrent steering (size=2) or cancelled -> does NOT throw early ERROR_MESSAGE.
+    {
+      const provider = new AgyAcpProvider('agy');
+      const state = makeAgyState();
+      state.agyForeground.authoritative = false;
+      state.agyForeground.beginTurn();
+      state.agyForeground.register(1, 'hello');
+      state.activePromptGenerations = new Set([1, 2]);
+      (provider as any).connection = {};
+      (state as any).isolatedTransport = { connection: {} };
+      (provider as any).sessions.set(state.routeId, state);
+
+      (provider as any).handleAgyTranscriptRow(state.routeId, state, state.acpSessionId, {
+        step_index: 42,
+        type: 'ERROR_MESSAGE',
+        status: 'DONE',
+        error: 'API error (attempt 1): connection reset by peer',
+      });
+      await expect(
+        (provider as any).settleOwnedAcpPrompt(state.routeId, state, 1, { stopReason: 'end_turn' }),
+      ).resolves.toBeUndefined();
+
+      state.activePromptGenerations = new Set([2]);
+      await expect(
+        (provider as any).settleOwnedAcpPrompt(state.routeId, state, 2, { stopReason: 'cancelled' }),
+      ).resolves.toBeUndefined();
+    }
+
+    // 4) Authoritative mode: no output + ERROR_MESSAGE -> throws classified error; later PLANNER_RESPONSE -> settles normally.
+    {
+      const provider = new AgyAcpProvider('agy');
+      const completions: AgentMessage[] = [];
+      provider.onComplete((_sid, m) => completions.push(m));
+      const state = makeAgyState();
+      state.agyForeground.authoritative = true;
+      state.agyForeground.beginTurn();
+      state.agyForeground.register(1, 'hello');
+      (provider as any).connection = {};
+      (state as any).isolatedTransport = { connection: {} };
+      (provider as any).sessions.set(state.routeId, state);
+
+      (provider as any).handleAgyTranscriptRow(state.routeId, state, state.acpSessionId, {
+        step_index: 50,
+        type: 'ERROR_MESSAGE',
+        status: 'DONE',
+        error: SAMPLE_STREAM_TIMEOUT_ROW.error,
+        error_code: 4,
+      });
+      await expect(
+        (provider as any).settleOwnedAcpPrompt(state.routeId, state, 1, { stopReason: 'end_turn' }),
+      ).rejects.toMatchObject({ message: expect.stringContaining('stream idle timeout') });
+      expect(completions).toHaveLength(0);
+    }
+
+    // 5) Authoritative mode: ERROR_MESSAGE followed by PLANNER_RESPONSE -> settles normally with recovered text.
+    {
+      const provider = new AgyAcpProvider('agy');
+      const completions: AgentMessage[] = [];
+      provider.onComplete((_sid, m) => completions.push(m));
+      const state = makeAgyState();
+      state.agyForeground.authoritative = true;
+      state.agyForeground.beginTurn();
+      state.agyForeground.register(1, 'hello');
+      (provider as any).connection = {};
+      (state as any).isolatedTransport = { connection: {} };
+      (provider as any).sessions.set(state.routeId, state);
+
+      (provider as any).handleAgyTranscriptRow(state.routeId, state, state.acpSessionId, {
+        step_index: 60,
+        type: 'USER_INPUT',
+        source: 'USER_EXPLICIT',
+        status: 'DONE',
+        content: '<USER_REQUEST>\nhello\n</USER_REQUEST>',
+      });
+      (provider as any).handleAgyTranscriptRow(state.routeId, state, state.acpSessionId, {
+        step_index: 61,
+        type: 'ERROR_MESSAGE',
+        status: 'DONE',
+        error: SAMPLE_STREAM_TIMEOUT_ROW.error,
+        error_code: 4,
+      });
+      (provider as any).handleAgyTranscriptRow(state.routeId, state, state.acpSessionId, {
+        step_index: 62,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        content: 'recovered native output',
+      });
+      await (provider as any).settleOwnedAcpPrompt(state.routeId, state, 1, { stopReason: 'end_turn' });
+      expect(completions).toHaveLength(1);
+      expect(completions[0]?.content).toBe('recovered native output');
+    }
   });
 });
 
@@ -777,5 +1033,48 @@ describe('recoverAgyStalledSession stream timeout fast recovery', () => {
     mock.setStreamTimeout(2, t2);
     expect(await recoverAgyStalledSession({ name: SESSION, agentType: 'agy-sdk' }, Date.now())).toBe(true);
     expect(handoffSessionConversationMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not trigger handoff after authoritative handleSessionUpdate clears stream timeout inside grace window', async () => {
+    const provider = new AgyAcpProvider('agy');
+    const state = makeAgyState('native-auth-1');
+    state.agyForeground.authoritative = true;
+    (provider as any).sessions.set(state.routeId, state);
+    (provider as any).acpToRoute.set(state.acpSessionId, state.routeId);
+    const config: SessionConfig = { sessionKey: SESSION };
+    const runtime = new TransportSessionRuntime(provider as unknown as TransportProvider, SESSION);
+    activeRuntime = runtime;
+    vi.spyOn(provider, 'connect').mockResolvedValue(undefined);
+    vi.spyOn(provider, 'createSession').mockImplementation(async () => state.acpSessionId);
+    vi.spyOn(provider, 'endSession').mockResolvedValue(undefined);
+    vi.spyOn(provider, 'send').mockImplementation(async () => {
+      state.promptInFlight = true;
+      (provider as any).sessions.set(state.acpSessionId, state);
+    });
+    vi.spyOn(provider, 'cancel').mockResolvedValue(undefined);
+    // Point runtime's providerSessionId at routeId so getActiveWorkSnapshot hits `state`.
+    await runtime.initialize(config);
+    (runtime as any)._providerSessionId = state.routeId;
+    (runtime as any)._activeTurn = true;
+    (runtime as any)._sending = true;
+    (runtime as any)._activeDispatchStartedAt = Date.now();
+    (runtime as any)._lastProviderOutputAt = Date.now() - 1_000;
+    runtimeRef.current = runtime;
+
+    (provider as any).handleAgyTranscriptRow(state.routeId, state, state.acpSessionId, SAMPLE_STREAM_TIMEOUT_ROW);
+    expect(runtime.getDiagnosticSnapshot(Date.now()).streamTimeoutCount).toBe(1);
+
+    // Real ACP update arrives 20s later inside authoritative native branch (emits no delta to runtime).
+    advanceMs(20_000);
+    (provider as any).handleSessionUpdate({
+      sessionId: state.acpSessionId,
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'native turn resumed' } },
+    });
+    expect(runtime.getDiagnosticSnapshot(Date.now()).streamTimeoutCount).toBeUndefined();
+
+    // Advance past 60s grace window: watchdog must NOT hand off the recovered turn.
+    advanceMs(60_000);
+    expect(await recoverAgyStalledSession({ name: SESSION, agentType: 'agy-sdk' }, Date.now())).toBe(false);
+    expect(handoffSessionConversationMock).not.toHaveBeenCalled();
   });
 });

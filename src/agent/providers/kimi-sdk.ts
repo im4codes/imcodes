@@ -3068,6 +3068,14 @@ export class KimiSdkProvider implements TransportProvider {
       if (!isLiveTranscriptRow) return;
       const errorText = getAgyTranscriptErrorText(row);
       const isStreamTimeout = isAgyStreamIdleTimeoutError(errorText);
+      const errorKind = isStreamTimeout ? 'stream_idle_timeout' : 'retryable_error';
+      const errorSummary = summarizeAgyTranscriptErrorForLog(errorText);
+      const errorCode = typeof row.error_code === 'number' && Number.isSafeInteger(row.error_code)
+        ? row.error_code
+        : undefined;
+      const createdAt = typeof row.created_at === 'string' && row.created_at.length <= 64
+        ? row.created_at
+        : undefined;
       if (state.promptInFlight) {
         clearAgyNativeToolOrderPreservingPendingQuestion(state);
       }
@@ -3081,11 +3089,12 @@ export class KimiSdkProvider implements TransportProvider {
             sessionId,
             acpSessionId: state.acpSessionId,
             stepIndex: row.step_index,
-            errorCode: row.error_code,
-            createdAt: row.created_at,
+            errorKind,
+            ...(errorCode !== undefined ? { errorCode } : {}),
+            ...(createdAt !== undefined ? { createdAt } : {}),
             streamTimeoutCount: state.agyStreamTimeoutCount,
             streamTimeoutAt: state.agyStreamTimeoutAt,
-            error: errorText,
+            ...(errorSummary ? { errorSummary } : {}),
           },
           'AGY transcript reported stream idle timeout',
         );
@@ -3099,9 +3108,10 @@ export class KimiSdkProvider implements TransportProvider {
             sessionId,
             acpSessionId: state.acpSessionId,
             stepIndex: row.step_index,
-            errorCode: row.error_code,
-            createdAt: row.created_at,
-            error: errorText,
+            errorKind,
+            ...(errorCode !== undefined ? { errorCode } : {}),
+            ...(createdAt !== undefined ? { createdAt } : {}),
+            ...(errorSummary ? { errorSummary } : {}),
           },
           'AGY transcript reported retryable ERROR_MESSAGE',
         );
@@ -4971,7 +4981,20 @@ export class KimiSdkProvider implements TransportProvider {
         // A question may settle while ACP is still the text authority, then
         // its absorbed answer can invoke a native subagent. Remember the
         // native interactive boundary without changing ACP's output path.
-        owner.settle(owner.resolveAggregateGeneration(generation));
+        const targetGeneration = owner.resolveAggregateGeneration(generation);
+        const settledRow = owner.settle(targetGeneration);
+        const terminalError = owner.getTerminalError(targetGeneration);
+        const hasVisibleOutput = Boolean(
+          state.currentText.trim()
+          || state.agyLastFinalizedStep
+          || settledRow?.content?.trim(),
+        );
+        if (!hasVisibleOutput && !state.cancelled && terminalError?.type === 'ERROR_MESSAGE') {
+          const terminalErrorText = getAgyTranscriptErrorText(terminalError);
+          throw this.classifyAgyUnattributedFailure(terminalErrorText, {
+            surfaceErrorText: Boolean(terminalErrorText),
+          });
+        }
       }
       if (owner?.authoritative
         && state.activePromptGenerations.size === 1
@@ -4998,7 +5021,7 @@ export class KimiSdkProvider implements TransportProvider {
           }
           if (!output) {
             const terminalError = owner.getTerminalError(targetGeneration);
-            const terminalErrorText = terminalError?.content?.trim() || terminalError?.error?.trim();
+            const terminalErrorText = terminalError ? getAgyTranscriptErrorText(terminalError) : undefined;
             const fallbackMessage = terminalErrorText || state.agySuppressedAcpText?.trim();
             throw this.classifyAgyUnattributedFailure(fallbackMessage, {
               surfaceErrorText: Boolean(terminalErrorText && terminalError?.type === 'ERROR_MESSAGE'),
@@ -6521,6 +6544,10 @@ export class KimiSdkProvider implements TransportProvider {
         if (parseSdkRuntimeSubagentTag(text)) {
           this.handleAgentChunk(routeId,state,update);
         } else if (state.promptInFlight && text) {
+          if (!state.cancelled && text.trim() && !startsWithSdkRuntimeSubagentTag(text) && state.agyStreamTimeoutCount) {
+            clearAgyStreamTimeoutState(state);
+            this.clearStatus(routeId, state);
+          }
           const prev = state.agySuppressedAcpText ?? '';
           if (prev.length < 4096) {
             state.agySuppressedAcpText = (prev + text).slice(0, 4096);
@@ -6728,7 +6755,7 @@ export class KimiSdkProvider implements TransportProvider {
       return;
     }
     if (this.profile.runtimeSubagent && startsWithSdkRuntimeSubagentTag(chunkText)) return;
-    clearAgyStreamTimeoutState(state);
+    if (chunkText.trim()) clearAgyStreamTimeoutState(state);
     this.clearStatus(sessionId, state);
 
     // ACP has a `messageId` field on each chunk. When it changes we start a
@@ -8435,6 +8462,16 @@ interface AgyUnmatchedAcpSettlement {
   rawInput?: unknown;
   isSubagent: boolean;
   afterStep: number;
+}
+
+const AGY_ERROR_LOG_SUMMARY_MAX_LENGTH = 240;
+
+function summarizeAgyTranscriptErrorForLog(errorText?: string): string | undefined {
+  if (!errorText) return undefined;
+  const sanitized = sanitizeModelCatalogDiagnosticText(errorText).replace(/\s+/g, ' ').trim();
+  if (!sanitized) return undefined;
+  if (sanitized.length <= AGY_ERROR_LOG_SUMMARY_MAX_LENGTH) return sanitized;
+  return `${sanitized.slice(0, AGY_ERROR_LOG_SUMMARY_MAX_LENGTH - 1)}…`;
 }
 
 function clearAgyStreamTimeoutState(state: KimiSdkSessionState): void {
