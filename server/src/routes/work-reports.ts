@@ -175,7 +175,7 @@ function parseFilterFromObject(
   if (raw.sourceKind !== undefined && raw.sourceKind !== '' && !isWorkReportSourceKind(raw.sourceKind)) {
     return { ok: false, detail: 'invalid sourceKind' };
   }
-  for (const key of ['starredOnly', 'needsDecisionOnly', 'failedOrAttentionOnly'] as const) {
+  for (const key of ['doneOnly', 'starredOnly', 'needsDecisionOnly', 'failedOrAttentionOnly'] as const) {
     if (raw[key] !== undefined && typeof raw[key] !== 'boolean') {
       return { ok: false, detail: `invalid ${key}` };
     }
@@ -204,6 +204,7 @@ function parseFilterFromObject(
       ...(qRes.value ? { q: qRes.value } : {}),
       ...(raw.category ? { category: raw.category as WorkReportListFilter['category'] } : {}),
       ...(raw.outcome ? { outcome: raw.outcome as WorkReportListFilter['outcome'] } : {}),
+      ...(raw.doneOnly ? { doneOnly: true } : {}),
       ...(raw.reviewStatus ? { reviewStatus: raw.reviewStatus as WorkReportListFilter['reviewStatus'] } : {}),
       ...(raw.starredOnly ? { starredOnly: true } : {}),
       ...(raw.needsDecisionOnly ? { needsDecisionOnly: true } : {}),
@@ -260,6 +261,8 @@ function parseListQueryParams(
     return { ok: false, detail: 'invalid projectName' };
   }
 
+  const doneOnly = readOptionalBooleanQuery(query('doneOnly'));
+  if (!doneOnly.ok) return { ok: false, detail: 'invalid doneOnly' };
   const starredOnly = readOptionalBooleanQuery(query('starredOnly'));
   if (!starredOnly.ok) return { ok: false, detail: 'invalid starredOnly' };
   const needsDecisionOnly = readOptionalBooleanQuery(query('needsDecisionOnly'));
@@ -304,6 +307,7 @@ function parseListQueryParams(
       ...(q ? { q } : {}),
       ...(category ? { category } : {}),
       ...(outcome ? { outcome } : {}),
+      ...(doneOnly.value ? { doneOnly: true } : {}),
       ...(reviewStatus ? { reviewStatus } : {}),
       ...(sourceKind ? { sourceKind } : {}),
       ...(serverId ? { serverId } : {}),

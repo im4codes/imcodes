@@ -7556,6 +7556,7 @@
     "allSources": "Todos los orígenes",
     "filterServer": "Filtrar por servidor",
     "allServers": "Todos los servidores",
+    "historicalServerOption": "{{name}} (Eliminado) ({{count}})",
     "filters": "Filtros",
     "moreActions": "Más acciones",
     "switchToTaskMode": "Cambiar al modo de tareas",

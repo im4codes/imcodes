@@ -11,6 +11,7 @@ import {
   WORK_REPORT_REVIEW_STATUSES,
   WORK_REPORT_SOURCE_KINDS,
   emptyWorkReportCategoryCounts,
+  makeHistoricalServerFilterKey,
   type WorkReportListResponse,
   type WorkReportRecord,
 } from '@shared/work-reports.js';
@@ -1236,6 +1237,7 @@ describe('Work Reports Center', () => {
       const wr = (loc as { workReports?: Record<string, unknown> }).workReports;
       expect(typeof wr?.filterServer === 'string' && wr.filterServer.trim().length > 0).toBe(true);
       expect(typeof wr?.allServers === 'string' && wr.allServers.trim().length > 0).toBe(true);
+      expect(typeof wr?.historicalServerOption === 'string' && wr.historicalServerOption.includes('{{name}}') && wr.historicalServerOption.includes('{{count}}')).toBe(true);
     }
 
     const r1 = makeReport({ id: 'wr_s1', serverId: 'srv-1', serverName: 'Server One', title: 'S1 Report', reviewStatus: WORK_REPORT_REVIEW_STATUSES.UNREAD });
@@ -1276,6 +1278,8 @@ describe('Work Reports Center', () => {
           : [
               { serverId: 'srv-1', serverName: 'Server One', count: 3 },
               { serverId: 'srv-2', serverName: '  ', count: 2 },
+              { serverId: 'srv-live-dup', serverName: 'Retired Server', count: 1 },
+              { serverId: makeHistoricalServerFilterKey('Retired Server'), serverName: 'Retired Server', count: 1 },
             ];
       const counts = makeCounts({
         unread: 2,
@@ -1304,6 +1308,8 @@ describe('Work Reports Center', () => {
       ['', 'All servers'],
       ['srv-1', 'Server One (3)'],
       ['srv-2', 'srv-2 (2)'],
+      ['srv-live-dup', 'Retired Server (1)'],
+      [makeHistoricalServerFilterKey('Retired Server'), 'Retired Server (Deleted) (1)'],
     ]);
 
     // Select srv-2 and combine with projectName + category + todayDoneOnly.
@@ -1335,9 +1341,10 @@ describe('Work Reports Center', () => {
         category: WORK_REPORT_CATEGORIES.TASK_RESULT,
         fromTs: expect.any(Number),
       });
+      expect((b.filter as Record<string, unknown>).doneOnly).toBeUndefined();
     }
 
-    // 2. Markdown export keeps full filter alongside resolved ids.
+    // 2. Markdown export keeps full filter (including doneOnly=true) alongside resolved ids.
     fireEvent.click(screen.getByTestId('work-reports-more-btn'));
     fireEvent.click(await screen.findByTestId('work-reports-export-md'));
     await waitFor(() => {
@@ -1348,8 +1355,9 @@ describe('Work Reports Center', () => {
     expect(exportUrls[0]).toContain('projectName=Alpha');
     expect(exportUrls[0]).toContain('category=task_result');
     expect(exportUrls[0]).toContain('fromTs=');
+    expect(exportUrls[0]).toContain('doneOnly=true');
 
-    // 3. Cloud Doc export keeps full filter alongside resolved reportIds.
+    // 3. Cloud Doc export keeps full filter (including doneOnly=true) alongside resolved reportIds.
     fireEvent.click(screen.getByTestId('work-reports-more-btn'));
     fireEvent.click(await screen.findByTestId('work-reports-export-cloud-doc'));
     await waitFor(() => {
@@ -1361,6 +1369,7 @@ describe('Work Reports Center', () => {
       projectName: 'Alpha',
       category: WORK_REPORT_CATEGORIES.TASK_RESULT,
       fromTs: expect.any(Number),
+      doneOnly: true,
     });
 
     // If srv-2 disappears from subsequent counts.byServer, keep a fallback <option>.

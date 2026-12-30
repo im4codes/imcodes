@@ -10,6 +10,7 @@ import {
 import {
   WORK_REPORT_ACCESS_ROLES,
   WORK_REPORT_CATEGORIES,
+  WORK_REPORT_DONE_OUTCOMES,
   WORK_REPORT_ERRORS,
   WORK_REPORT_LIMITS,
   WORK_REPORT_OUTCOMES,
@@ -555,6 +556,9 @@ export function buildWorkReportFilterWhere(
   }
   if (filter.outcome) {
     clauses.push(`wr.outcome = ${push(filter.outcome)}`);
+  }
+  if (filter.doneOnly) {
+    clauses.push(`wr.outcome IN (${WORK_REPORT_DONE_OUTCOMES.map((o) => `'${o}'`).join(', ')})`);
   }
   if (filter.reviewStatus) {
     clauses.push(`wr.review_status = ${push(filter.reviewStatus)}`);

@@ -5,6 +5,21 @@ import {
 } from '../../../shared/work-reports.js';
 import type { Database } from '../db/client.js';
 
+export async function preserveWorkReportServerNamesTx(
+  tx: Database,
+  serverIds: readonly string[],
+): Promise<void> {
+  if (serverIds.length === 0) return;
+  await tx.execute(
+    `UPDATE work_reports wr
+        SET server_name = COALESCE(NULLIF(TRIM(s.name), ''), NULLIF(TRIM(wr.server_name), ''), s.id)
+       FROM servers s
+      WHERE wr.server_id = s.id
+        AND s.id = ANY($1::text[])`,
+    [serverIds],
+  );
+}
+
 export function appendWorkReportServerFilterClause(
   clauses: string[],
   serverId: string,

@@ -7556,6 +7556,7 @@
     "allSources": "すべての送信元",
     "filterServer": "サーバーで絞り込み",
     "allServers": "すべてのサーバー",
+    "historicalServerOption": "{{name}}（削除済み）({{count}})",
     "filters": "フィルター",
     "moreActions": "その他の操作",
     "switchToTaskMode": "タスクモードに切り替え",

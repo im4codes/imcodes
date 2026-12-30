@@ -7556,6 +7556,7 @@
     "allSources": "Все источники",
     "filterServer": "Фильтр по серверу",
     "allServers": "Все серверы",
+    "historicalServerOption": "{{name}} (Удалён) ({{count}})",
     "filters": "Фильтры",
     "moreActions": "Ещё действия",
     "switchToTaskMode": "Переключить в режим задач",

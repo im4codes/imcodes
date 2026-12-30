@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createDatabase } from '../src/db/client.js';
 import { getGlobalTaskSummaryForServerTask, upsertGlobalTaskSummary } from '../src/db/global-task-summaries.js';
+import { deleteServer } from '../src/db/queries.js';
 import {
   batchMarkWorkReportsRead,
   createOrUpsertWorkReport,
@@ -1048,6 +1049,54 @@ describe('work_reports DB & migration 167 on real PostgreSQL', () => {
         });
         expect(sfExported.map((r) => r.id)).toEqual(['wr_sf_3']);
 
+        // Export with doneOnly=true excludes a report that turned blocked on the SAME server/project/category after ID selection.
+        psqlExec('test_work_reports', ['-c', `
+          INSERT INTO work_reports (
+            id, user_id, server_id, server_name, project_name,
+            source_kind, category, outcome, title, summary,
+            structured_body_json, deliverable_ids_json, tags_json,
+            review_status, reported_at, created_at, updated_at
+          ) VALUES
+            ('wr_sf_3_blocked', 'user-srv-filter', 'srv-sf-b', 'Server B', 'proj-a', 'mcp', 'task_result', 'blocked', 'R3B', '', '{}', '[]', '[]', 'read', ${now - 2100}, ${now}, ${now});
+        `]);
+        const sfDoneExported = await listWorkReportsForExport(db, {
+          userId: 'user-srv-filter',
+          reportIds: ['wr_sf_3', 'wr_sf_3_blocked'],
+          filter: { serverId: 'srv-sf-b', projectName: 'proj-a', category: 'task_result', doneOnly: true },
+        });
+        expect(sfDoneExported.map((r) => r.id)).toEqual(['wr_sf_3']);
+
+        // Normal deleteServer() preserves historical fallback labels even when snapshot server_name (and servers.name) are blank.
+        psqlExec('test_work_reports', ['-c', `
+          ALTER TABLE servers ADD COLUMN IF NOT EXISTS host_server_id TEXT;
+          CREATE TABLE IF NOT EXISTS server_token_usage_facts (server_id TEXT);
+          CREATE TABLE IF NOT EXISTS cron_jobs (server_id TEXT);
+          CREATE TABLE IF NOT EXISTS channel_bindings (server_id TEXT);
+          CREATE TABLE IF NOT EXISTS controlled_node_enrollments_v2 (
+            used_at BIGINT,
+            redeemed_server_id TEXT,
+            install_id TEXT,
+            node_token_hash TEXT,
+            revoked_at BIGINT
+          );
+        `]);
+        expect(await deleteServer(db, 'srv-sf-snap', 'user-srv-filter')).toBe(true);
+        expect(await deleteServer(db, 'srv-sf-blank', 'user-srv-filter')).toBe(true);
+        const snapAfterDelete = await getWorkReport(db, { id: 'wr_sf_4', userId: 'user-srv-filter' });
+        const blankAfterDelete = await getWorkReport(db, { id: 'wr_sf_5', userId: 'user-srv-filter' });
+        expect(snapAfterDelete?.serverId).toBeNull();
+        expect(snapAfterDelete?.serverName).toBe('Snapshot Box');
+        expect(blankAfterDelete?.serverId).toBeNull();
+        expect(blankAfterDelete?.serverName).toBe('srv-sf-blank');
+        const blankHistKey = makeHistoricalServerFilterKey('srv-sf-blank');
+        const snapHistKey = makeHistoricalServerFilterKey('Snapshot Box');
+        const sfAfterDeletes = await listWorkReports(db, { userId: 'user-srv-filter' });
+        expect(sfAfterDeletes.counts.byServer).toEqual(expect.arrayContaining([
+          { serverId: snapHistKey, serverName: 'Snapshot Box', count: 1 },
+          { serverId: blankHistKey, serverName: 'srv-sf-blank', count: 1 },
+        ]));
+        expect((await listWorkReports(db, { userId: 'user-srv-filter', serverId: blankHistKey })).items.map((it) => it.id)).toEqual(['wr_sf_5']);
+
         // Restricted batchMarkWorkReportsRead cannot touch another server.
         const restrictedBatch = await batchMarkWorkReportsRead(db, {
           userId: 'user-srv-filter',
@@ -1082,7 +1131,7 @@ describe('work_reports DB & migration 167 on real PostgreSQL', () => {
         if (sfDigest1.status === 'ok' && sfDigest2.status === 'ok') {
           expect(sfDigest1.sourceCount).toBe(2);
           expect(sfDigest1.report.serverId).toBe('srv-sf-renamed');
-          expect(sfDigest2.sourceCount).toBe(1);
+          expect(sfDigest2.sourceCount).toBe(2);
           expect(sfDigest2.report.serverId).toBe('srv-sf-b');
           expect(sfDigest1.report.id).not.toBe(sfDigest2.report.id);
         }

@@ -1,4 +1,5 @@
 import type { Database } from '../db/client.js';
+import { preserveWorkReportServerNamesTx } from '../work-reports/server-counts.js';
 import type { Env } from '../env.js';
 import {
   ANONYMOUS_ENROLL_GLOBAL_ACTIVE_CAP,
@@ -362,6 +363,7 @@ export async function cleanupExpiredAnonymousServers(
       await tx.execute('DELETE FROM cron_jobs WHERE server_id = $1', [server.id]);
       await tx.execute('DELETE FROM channel_bindings WHERE server_id = $1', [server.id]);
       await tx.execute('DELETE FROM sessions WHERE server_id = $1', [server.id]);
+      await preserveWorkReportServerNamesTx(tx, [server.id]);
       await tx.execute('UPDATE servers SET host_server_id = NULL WHERE host_server_id = $1', [server.id]);
       const res = await tx.execute(
         'DELETE FROM servers WHERE id = $1 AND claim_state = $2 AND user_id = $3',

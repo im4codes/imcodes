@@ -58,6 +58,11 @@ export const WORK_REPORT_OUTCOME_LIST: readonly WorkReportOutcome[] = [
   WORK_REPORT_OUTCOMES.FAILED,
 ];
 
+export const WORK_REPORT_DONE_OUTCOMES = [
+  WORK_REPORT_OUTCOMES.SUCCESS,
+  WORK_REPORT_OUTCOMES.PARTIAL,
+] as const;
+
 export const WORK_REPORT_REVIEW_STATUSES = {
   UNREAD: 'unread',
   READ: 'read',
@@ -340,6 +345,7 @@ export interface WorkReportListFilter {
   q?: string;
   category?: WorkReportCategory;
   outcome?: WorkReportOutcome;
+  doneOnly?: boolean;
   reviewStatus?: WorkReportReviewStatus;
   starredOnly?: boolean;
   needsDecisionOnly?: boolean;

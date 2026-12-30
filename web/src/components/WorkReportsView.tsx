@@ -10,6 +10,7 @@ import {
   WORK_REPORT_VIEW_SCOPES,
   computeLocalDayStartMs,
   emptyWorkReportCategoryCounts,
+  parseHistoricalServerFilterKey,
   type WorkReportCategory,
   type WorkReportCounts,
   type WorkReportDigestPeriod,
@@ -286,6 +287,7 @@ export function WorkReportsView({
     if (unreadOnly) filter.reviewStatus = WORK_REPORT_REVIEW_STATUSES.UNREAD;
     if (todayDoneOnly) {
       filter.fromTs = computeLocalDayStartMs(Date.now(), getLocalTzOffsetMinutes());
+      filter.doneOnly = true;
     } else if (dateRange !== 'all') {
       const now = Date.now();
       const tz = getLocalTzOffsetMinutes();
@@ -543,6 +545,7 @@ export function WorkReportsView({
       if (todayDoneOnly) {
         const baseFilter = { ...filter };
         delete baseFilter.outcome;
+        delete baseFilter.doneOnly;
         const results = await Promise.allSettled([
           batchMarkWorkReportsRead({ filter: { ...baseFilter, outcome: WORK_REPORT_OUTCOMES.SUCCESS } }),
           batchMarkWorkReportsRead({ filter: { ...baseFilter, outcome: WORK_REPORT_OUTCOMES.PARTIAL } }),
@@ -1266,14 +1269,22 @@ export function WorkReportsView({
                       <>
                         {serverId && !hasSelected && (
                           <option key={`selected:${serverId}`} value={serverId}>
-                            {serverId}
+                            {(() => {
+                              const histName = parseHistoricalServerFilterKey(serverId);
+                              return histName
+                                ? t('workReports.historicalServerOption', { name: histName, count: 0 })
+                                : serverId;
+                            })()}
                           </option>
                         )}
                         {serverOptions.map((s) => {
-                          const label = (s.serverName ?? '').trim() || s.serverId;
+                          const baseLabel = (s.serverName ?? '').trim() || s.serverId;
+                          const label = parseHistoricalServerFilterKey(s.serverId)
+                            ? t('workReports.historicalServerOption', { name: baseLabel, count: s.count })
+                            : `${baseLabel} (${s.count})`;
                           return (
                             <option key={s.serverId} value={s.serverId}>
-                              {`${label} (${s.count})`}
+                              {label}
                             </option>
                           );
                         })}

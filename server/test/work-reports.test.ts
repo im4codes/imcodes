@@ -231,21 +231,24 @@ describe('work-reports HTTP routes & shared helpers', () => {
       extraAccess: extra,
     }));
 
-    const exportRes = await app.request(`/api${WORK_REPORTS_SUBPATH}/export?scope=group&groupId=grp-1&serverId=srv-team`, {}, env);
+    const exportRes = await app.request(`/api${WORK_REPORTS_SUBPATH}/export?scope=group&groupId=grp-1&serverId=srv-team&doneOnly=true`, {}, env);
     expect(exportRes.status).toBe(200);
     expect(listWorkReportsForExportMock).toHaveBeenCalledWith(env.DB, expect.objectContaining({
-      filter: expect.objectContaining({ scope: 'group', groupId: 'grp-1', serverId: 'srv-team' }),
+      filter: expect.objectContaining({ scope: 'group', groupId: 'grp-1', serverId: 'srv-team', doneOnly: true }),
       extraAccess: extra,
     }));
+
+    const badDoneOnly = await app.request(`/api${WORK_REPORTS_SUBPATH}/export?doneOnly=maybe`, {}, env);
+    expect(badDoneOnly.status).toBe(400);
 
     const cloudDocRes = await app.request(`/api${WORK_REPORTS_SUBPATH}/export-cloud-doc`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ filter: { scope: 'group', groupId: 'grp-1', serverId: 'srv-team' } }),
+      body: JSON.stringify({ filter: { scope: 'group', groupId: 'grp-1', serverId: 'srv-team', doneOnly: true } }),
     }, env);
     expect(cloudDocRes.status).toBe(201);
     expect(exportWorkReportsToCloudDocMock).toHaveBeenCalledWith(env.DB, expect.anything(), expect.objectContaining({
-      input: expect.objectContaining({ filter: expect.objectContaining({ scope: 'group', groupId: 'grp-1', serverId: 'srv-team' }) }),
+      input: expect.objectContaining({ filter: expect.objectContaining({ scope: 'group', groupId: 'grp-1', serverId: 'srv-team', doneOnly: true }) }),
       extraAccess: extra,
     }));
 
