@@ -23,6 +23,8 @@ export interface DeliverableSourceJumpRequest {
   deliverableId?: string;
   source?: DeliverableSource;
   recordCreatedAt?: number;
+  /** When true, only ChatView consumes the anchor locate; App-level deliverable navigation skips it. */
+  chatLocateOnly?: boolean;
 }
 
 export interface DeliverableSessionTarget {

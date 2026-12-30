@@ -175,7 +175,7 @@ import { WorkReportsEntryButton } from './components/WorkReportsEntryButton.js';
 import { WorkReportsView } from './components/WorkReportsView.js';
 import { setWorkReportsAuthScope } from './work-reports-store.js';
 import { RecentTopicsPanel, RecentTopicsToggleButton } from './components/RecentTopicsPanel.js';
-import { requestRecentTopicAnchorLocate, resolveRecentTopicJumpTarget } from './recent-topic-navigation.js';
+import { resolveActiveTopicSession, resolveRecentTopicJumpTarget } from './recent-topic-navigation.js';
 import { formatTopicMountQuote, type RecentTopicRecord } from '@shared/recent-topics.js';
 import { requestDeliverableOpenRemote } from './deliverable-navigation.js';
 import {
@@ -609,6 +609,7 @@ import {
   emitDeliverableActionNotice,
   peekPendingDeliverableOpenRemote,
   peekPendingDeliverableSourceJump,
+  requestDeliverableSourceJump,
   subscribeDeliverableOpenRemote,
   subscribeDeliverableSourceJump,
   type DeliverableOpenRemoteRequest,
@@ -10141,6 +10142,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     bypassAggregateHydrationWait?: boolean;
     requiredSharedEntryId?: string;
     awaitingSharedMainProbeSeq?: number;
+    missingSessionToast?: string;
+    clearPendingLocateRequestId?: string;
     navSeq?: number;
   };
   const pendingNavSeqRef = useRef(1);
@@ -19667,6 +19670,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // message and open/reveal/download files on another online machine).
   useEffect(() => {
     const handleSourceJump = (req: DeliverableSourceJumpRequest) => {
+      if (req.chatLocateOnly) return;
       if (!req.serverId) {
         clearPendingDeliverableSourceJump(req.requestId);
         emitDeliverableActionNotice({
@@ -20265,7 +20269,18 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       ...(pendingNav.scrollToBottom !== undefined ? { scrollToBottom: pendingNav.scrollToBottom } : {}),
     };
     if (target.isSubSession) {
-      if (!target.sub) return;
+      if (!target.sub) {
+        if (pendingNav.missingSessionToast && subSessionsAuthoritativelyLoaded) {
+          const msg = pendingNav.missingSessionToast;
+          const locateId = pendingNav.clearPendingLocateRequestId;
+          updatePendingNav(null);
+          if (locateId) clearPendingDeliverableSourceJump(locateId);
+          clearPendingTaskPanelCollapse();
+          setPendingTaskPanelCollapse(null);
+          showErrorToast(msg);
+        }
+        return;
+      }
       if (!applyResolvedPendingNav(navOptions, target.sub)) return;
       updatePendingNav(null);
       return;
@@ -20278,9 +20293,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
     // Non-existent / deleted main session once destination server sessions loaded:
     // clear pendingNav and fall back cleanly to the server's normal tab.
+    const missingMsg = pendingNav.missingSessionToast;
+    const locateId = pendingNav.clearPendingLocateRequestId;
     updatePendingNav(null);
+    if (locateId) clearPendingDeliverableSourceJump(locateId);
     clearPendingTaskPanelCollapse();
     setPendingTaskPanelCollapse(null);
+    if (missingMsg) showErrorToast(missingMsg);
     if (selectedServerId && shouldRestoreUnconfirmedOrEmptyTab(selectedServerId)) {
       restoreLastTabRef.current(selectedServerId, navigableMainSessions.map((s) => s.name));
     }
@@ -20372,6 +20391,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       requirePinnedParent?: boolean;
       bypassAggregateHydrationWait?: boolean;
       scrollToBottom?: boolean;
+      missingSessionToast?: string;
+      clearPendingLocateRequestId?: string;
     },
   ) => {
     if (nativeProOrigin && !isNativeProOriginActive(nativeProOrigin)) {
@@ -20438,6 +20459,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           ...(taskQuote ? { taskQuote } : {}),
           ...(resolvedCollapseTarget ? { collapseTarget: resolvedCollapseTarget } : {}),
           ...(options?.scrollToBottom !== undefined ? { scrollToBottom: options.scrollToBottom } : {}),
+          ...(options?.missingSessionToast ? { missingSessionToast: options.missingSessionToast } : {}),
+          ...(options?.clearPendingLocateRequestId ? { clearPendingLocateRequestId: options.clearPendingLocateRequestId } : {}),
           ...(timeoutMs !== undefined ? { timeoutMs } : {}),
           ...(nativeProOrigin ? { nativeProOrigin } : {}),
           ...(opts?.preferAggregate ? { preferWorkspaceAggregate: true } : {}),
@@ -21730,25 +21753,38 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const handleJumpToRecentTopic = useStableCallback((topic: RecentTopicRecord) => {
     const locale = i18n?.resolvedLanguage || i18n?.language;
     const target = resolveRecentTopicJumpTarget(topic, locale);
+    const unavailableMsg = trans('recentTopics.sessionUnavailable');
     if (!target) {
-      showErrorToast(trans('recentTopics.sessionUnavailable'));
+      showErrorToast(unavailableMsg);
       return;
     }
-    const knownServer = serversRef.current.find((srv) => srv.id === target.serverId);
-    const hasSharedAccess = sharedEntriesRef.current.some((entry) => (
+    const destUnified = unifiedServersNavRef.current.find((srv) => srv.id === target.serverId);
+    const destOwned = serversRef.current.find((srv) => srv.id === target.serverId);
+    const destStatus = destUnified?.status ?? destOwned?.status;
+    const hasActiveShareGrant = sharedEntriesRef.current.some((entry) => (
       entry.serverId === target.serverId
       && entry.status === 'active'
       && !deniedSharedEntryIdsRef.current.has(entry.id)
     ));
-    const hasAggregateTab = resolvedAggregateTabsRef.current.some((tab) => (
-      tab.serverId === target.serverId && !tab.serverMissing
-    ));
     if (
-      (knownServer && knownServer.status === 'offline')
-      || (!knownServer && !hasSharedAccess && !hasAggregateTab)
+      destStatus === 'offline'
+      || (!destUnified && !destOwned && !hasActiveShareGrant && serversLoadedRef.current && sharedEntriesLoadedRef.current)
     ) {
-      showErrorToast(trans('recentTopics.sessionUnavailable'));
+      showErrorToast(unavailableMsg);
       return;
+    }
+    // Fail loudly when current server's authoritative session catalog confirms the session was deleted.
+    if (target.serverId === selectedServerIdRef.current && sessionsLoadedRef.current) {
+      const subResolution = resolveNavigationSubSession(target.sessionName, subSessionsRef.current);
+      if (subResolution.isSubSession) {
+        if (authoritativeLoadedServerId === target.serverId && !subResolution.sub) {
+          showErrorToast(unavailableMsg);
+          return;
+        }
+      } else if (!sessionsRef.current.some((s) => s.name === target.sessionName)) {
+        showErrorToast(unavailableMsg);
+        return;
+      }
     }
     let nextTaskQuote: PendingTaskQuotePayload | undefined;
     if (target.mountQuote) {
@@ -21769,8 +21805,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     recordPendingTaskPanelCollapse(collapseTarget);
     setPendingTaskPanelCollapse(collapseTarget);
     window.dispatchEvent(new CustomEvent(TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT));
+    let locateRequestId: string | undefined;
     if (target.canLocate) {
-      requestRecentTopicAnchorLocate(target);
+      const req = requestDeliverableSourceJump({
+        serverId: target.serverId,
+        sessionName: target.sessionName,
+        eventId: target.eventId,
+        eventTs: target.eventTs,
+        chatLocateOnly: true,
+      });
+      locateRequestId = req.requestId;
     }
     navigateToTargetServerAndSession(
       target.serverId,
@@ -21781,30 +21825,27 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       undefined,
       undefined,
       undefined,
-      { preferWorkspaceAggregate: true, scrollToBottom: !target.canLocate },
+      {
+        preferWorkspaceAggregate: true,
+        scrollToBottom: !target.canLocate,
+        missingSessionToast: unavailableMsg,
+        ...(locateRequestId ? { clearPendingLocateRequestId: locateRequestId } : {}),
+      },
     );
   });
 
   const handleQuoteRecentTopic = useStableCallback((topic: RecentTopicRecord) => {
-    const activeSubId = !isMobileRef.current ? focusedSubIdRef.current : null;
-    const activeSub = (
-      activeSubId
-      && visibleOpenWindowIdsRef.current.has(activeSubId)
-      && !showTaskModeRef.current
-    )
-      ? subSessionsRef.current.find((item) => item.id === activeSubId)
-      : undefined;
-    const targetServerId = activeSub
-      ? (activeSub.serverId ?? selectedServerIdRef.current)
-      : selectedServerIdRef.current;
-    const targetSessionName = activeSub
-      ? resolveFocusedFallbackSessionName({
-          focusedSubId: activeSub.id,
-          focusedSubSessionName: activeSub.sessionName,
-          activeSession: activeSessionRef.current,
-        })
-      : activeSessionRef.current;
-    if (!targetSessionName || !targetServerId) {
+    const activeTarget = resolveActiveTopicSession({
+      isMobile: isMobileRef.current,
+      selectedServerId: selectedServerIdRef.current,
+      activeSession: activeSessionRef.current,
+      focusedSubId: focusedSubIdRef.current,
+      openSubIds: openSubIdsRef.current,
+      visibleOpenWindowIds: visibleOpenWindowIdsRef.current,
+      showTaskMode: showTaskModeRef.current,
+      subSessions: subSessionsRef.current,
+    });
+    if (!activeTarget.sessionName || !activeTarget.serverId) {
       showErrorToast(trans('recentTopics.noActiveSessionForQuote'));
       return;
     }
@@ -21812,8 +21853,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (!quote) return;
     taskQuoteNonceRef.current += 1;
     setPendingTaskQuote({
-      serverId: targetServerId,
-      sessionName: targetSessionName,
+      serverId: activeTarget.serverId,
+      sessionName: activeTarget.sessionName,
       quote,
       nonce: taskQuoteNonceRef.current,
     });
@@ -27270,6 +27311,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   });
   const visibleOpenWindowIdsRef = useRef(visibleOpenWindowIds);
   visibleOpenWindowIdsRef.current = visibleOpenWindowIds;
+  const activeTopicSession = useMemo(() => resolveActiveTopicSession({
+    isMobile,
+    selectedServerId,
+    activeSession,
+    focusedSubId,
+    openSubIds,
+    visibleOpenWindowIds,
+    showTaskMode,
+    subSessions,
+  }), [isMobile, selectedServerId, activeSession, focusedSubId, openSubIds, visibleOpenWindowIds, showTaskMode, subSessions]);
 
   const handleQuoteCloudDoc = useStableCallback((target: CloudDocQuoteTarget) => {
     executeCloudDocQuote({
@@ -28202,8 +28253,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             <RecentTopicsPanel
               authUserId={auth?.userId ?? null}
               authBaseUrl={auth?.baseUrl ?? null}
-              selectedServerId={selectedServerId}
-              activeSessionName={activeSession}
+              selectedServerId={activeTopicSession.serverId}
+              activeSessionName={activeTopicSession.sessionName}
               visible={Boolean(auth?.userId)}
               onJumpTopic={handleJumpToRecentTopic}
               onQuoteTopic={handleQuoteRecentTopic}
@@ -29795,8 +29846,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               <RecentTopicsPanel
                 authUserId={auth?.userId ?? null}
                 authBaseUrl={auth?.baseUrl ?? null}
-                selectedServerId={selectedServerId}
-                activeSessionName={activeSession}
+                selectedServerId={activeTopicSession.serverId}
+                activeSessionName={activeTopicSession.sessionName}
                 visible={Boolean(auth?.userId) && mobileSidebarOpen}
                 onJumpTopic={handleJumpToRecentTopic}
                 onQuoteTopic={handleQuoteRecentTopic}

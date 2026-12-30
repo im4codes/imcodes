@@ -11,13 +11,13 @@ import {
 import type { Database } from '../src/db/client.js';
 import type { Env } from '../src/env.js';
 
-const { authState, authorityState, serverRoles, timelineAllowed } = vi.hoisted(() => ({
+const { authState, authorityState, serverRoles, allowedSessions } = vi.hoisted(() => ({
   authState: { userId: 'user-1', role: 'user' },
   authorityState: {
     current: null as null | Record<string, unknown>,
   },
   serverRoles: new Map<string, string>(),
-  timelineAllowed: { value: true },
+  allowedSessions: new Set<string>(),
 }));
 
 vi.mock('../src/security/authorization.js', () => ({
@@ -46,9 +46,10 @@ vi.mock('../src/security/daemon-scope.js', () => ({
 }));
 
 vi.mock('../src/routes/timeline-session-access.js', () => ({
-  authorizeTimelineSession: async () => (
-    timelineAllowed.value ? { ok: true } : { ok: false, error: 'forbidden' }
-  ),
+  authorizeTimelineSession: async (_db: unknown, params: { serverId: string; userId: string; sessionName: string }) => {
+    const key = `${params.serverId}:${params.userId}:${params.sessionName}`;
+    return allowedSessions.has(key) ? { ok: true } : { ok: false, error: 'forbidden' };
+  },
 }));
 
 import { recentTopicsRoutes } from '../src/routes/recent-topics.js';
@@ -312,13 +313,16 @@ describe('recent-topics HTTP routes', () => {
     authState.role = 'user';
     authorityState.current = null;
     serverRoles.clear();
+    allowedSessions.clear();
     serverRoles.set('srv-1:user-1', 'owner');
     serverRoles.set('srv-2:user-1', 'owner');
     serverRoles.set('srv-1:user-2', 'none');
-    timelineAllowed.value = true;
+    allowedSessions.add('srv-1:user-1:deck_sub_sub12345');
+    allowedSessions.add('srv-1:user-1:deck_cd_brain');
+    allowedSessions.add('srv-2:user-1:deck_ops_brain');
   });
 
-  it('creates topic (E1/E1), preserves startEventId across topicId updates (E1->E3, turnCount=3), and starts new topic on E4', async () => {
+  it('populates candidate start anchor on new topicKey, preserves it on repeat, clears mismatched ts on explicit override, and rejects foreign anchors', async () => {
     const { db } = makeInMemoryDb();
     const app = makeApp(db);
 
@@ -332,16 +336,17 @@ describe('recent-topics HTTP routes', () => {
         title: '修复登录重试',
         summary: '排查重试风暴并定位根因',
         status: RECENT_TOPIC_STATUSES.ACTIVE,
-        startEventId: 'E1',
-        startEventTs: 1000,
-        endEventId: 'E1',
-        endEventTs: 1000,
+        defaultStartEventId: 'E1',
+        defaultStartEventTs: 1000,
+        defaultEndEventId: 'E1',
+        defaultEndEventTs: 1000,
       }),
     });
     expect(r1.status).toBe(201);
     const j1 = await r1.json() as { created: boolean; topic: Record<string, unknown> };
     expect(j1.created).toBe(true);
     expect(j1.topic.startEventId).toBe('E1');
+    expect(j1.topic.startEventTs).toBe(1000);
     expect(j1.topic.endEventId).toBe('E1');
     expect(j1.topic.turnCount).toBe(1);
     expect(j1.topic.serverName).toBe('mini');
@@ -349,67 +354,148 @@ describe('recent-topics HTTP routes', () => {
     expect(j1.topic.mainSessionLabel).toBe('CD Brain');
     const topicId = j1.topic.id as string;
 
+    // Repeat with same topicKey and new candidate defaultStart/defaultEnd -> keeps E1@1000, advances end to E2@2000.
     const r2 = await app.request(RECENT_TOPICS_API_PATH, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        topicId,
-        summary: '增加退避策略与单测',
-        endEventId: 'E2',
-        endEventTs: 2000,
-      }),
-    });
-    expect(r2.status).toBe(200);
-    const j2 = await r2.json() as { created: boolean; topic: Record<string, unknown> };
-    expect(j2.created).toBe(false);
-    expect(j2.topic.startEventId).toBe('E1');
-    expect(j2.topic.endEventId).toBe('E2');
-    expect(j2.topic.turnCount).toBe(2);
-
-    const r3 = await app.request(RECENT_TOPICS_API_PATH, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         serverId: 'srv-1',
         sessionName: 'deck_sub_sub12345',
         topicKey: 'auth-fix',
-        summary: '验证通过并收尾',
-        status: RECENT_TOPIC_STATUSES.DONE,
-        endEventId: 'E3',
-        endEventTs: 3000,
+        summary: '增加退避策略与单测',
+        defaultStartEventId: 'E2',
+        defaultStartEventTs: 2000,
+        defaultEndEventId: 'E2',
+        defaultEndEventTs: 2000,
       }),
     });
-    expect(r3.status).toBe(200);
-    const j3 = await r3.json() as { created: boolean; topic: Record<string, unknown> };
-    expect(j3.topic.id).toBe(topicId);
-    expect(j3.topic.startEventId).toBe('E1');
-    expect(j3.topic.endEventId).toBe('E3');
-    expect(j3.topic.turnCount).toBe(3);
-    expect(j3.topic.status).toBe('done');
+    expect(r2.status).toBe(200);
+    const j2 = await r2.json() as { created: boolean; topic: Record<string, unknown> };
+    expect(j2.created).toBe(false);
+    expect(j2.topic.startEventId).toBe('E1');
+    expect(j2.topic.startEventTs).toBe(1000);
+    expect(j2.topic.endEventId).toBe('E2');
+    expect(j2.topic.endEventTs).toBe(2000);
+    expect(j2.topic.turnCount).toBe(2);
 
-    const r4 = await app.request(RECENT_TOPICS_API_PATH, {
+    // Foreign session metadata-only update ignores foreign defaultEndEventId.
+    const rForeignMeta = await app.request(RECENT_TOPICS_API_PATH, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        topicId,
+        serverId: 'srv-2',
+        sessionName: 'deck_ops_brain',
+        summary: '跨会话补充结论',
+        defaultEndEventId: 'FOREIGN_EV',
+        defaultEndEventTs: 9999,
+      }),
+    });
+    expect(rForeignMeta.status).toBe(200);
+    const jForeignMeta = await rForeignMeta.json() as { topic: Record<string, unknown> };
+    expect(jForeignMeta.topic.endEventId).toBe('E2');
+    expect(jForeignMeta.topic.endEventTs).toBe(2000);
+
+    // Foreign session explicit anchor mutation is rejected.
+    const rForeignAnchor = await app.request(RECENT_TOPICS_API_PATH, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        topicId,
+        serverId: 'srv-2',
+        sessionName: 'deck_ops_brain',
+        endEventId: 'FOREIGN_EV',
+        endEventTs: 9999,
+      }),
+    });
+    expect(rForeignAnchor.status).toBe(400);
+
+    // Explicit startEventId override without startEventTs clears stale timestamp 1000 to null.
+    const rOverride = await app.request(RECENT_TOPICS_API_PATH, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        topicId,
+        serverId: 'srv-1',
+        sessionName: 'deck_sub_sub12345',
+        startEventId: 'E3-manual',
+        status: RECENT_TOPIC_STATUSES.DONE,
+      }),
+    });
+    expect(rOverride.status).toBe(200);
+    const jOverride = await rOverride.json() as { topic: Record<string, unknown> };
+    expect(jOverride.topic.startEventId).toBe('E3-manual');
+    expect(jOverride.topic.startEventTs).toBeNull();
+    expect(jOverride.topic.status).toBe('done');
+  });
+
+  it('allows session-shared browser participants to create, filter, and pin their own topic while isolating other sessions', async () => {
+    const { db, rows } = makeInMemoryDb();
+    const app = makeApp(db);
+
+    // user-2 has NO server role on srv-1, only session share on deck_sub_sub12345.
+    authState.userId = 'user-2';
+    allowedSessions.add('srv-1:user-2:deck_sub_sub12345');
+
+    const createRes = await app.request(RECENT_TOPICS_API_PATH, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         serverId: 'srv-1',
         sessionName: 'deck_sub_sub12345',
-        title: '配置日志告警',
-        summary: '新增错误率阈值',
-        startEventId: 'E4',
-        startEventTs: 4000,
+        title: 'Shared sub topic',
+        summary: 'Created by shared participant',
       }),
     });
-    expect(r4.status).toBe(201);
-    const j4 = await r4.json() as { topic: Record<string, unknown> };
-    expect(j4.topic.id).not.toBe(topicId);
-    expect(j4.topic.startEventId).toBe('E4');
-    expect(j4.topic.endEventId).toBe('E4');
+    expect(createRes.status).toBe(201);
+    const { topic } = await createRes.json() as { topic: { id: string } };
 
-    const listRes = await app.request(`${RECENT_TOPICS_API_PATH}?scope=all`);
-    expect(listRes.status).toBe(200);
-    const listJson = await listRes.json() as { items: Array<Record<string, unknown>>; counts: { total: number; pinned: number; active: number } };
-    expect(listJson.items).toHaveLength(2);
-    expect(listJson.counts).toEqual({ total: 2, pinned: 0, active: 1 });
+    // Insert a stale topic belonging to user-2 in a session they no longer have access to.
+    rows.push({
+      id: 'rtop_revoked',
+      user_id: 'user-2',
+      server_id: 'srv-1',
+      server_name: 'mini',
+      session_name: 'deck_other_private',
+      project_name: null,
+      project_dir: null,
+      topic_key: null,
+      title: 'Revoked session topic',
+      summary: 'Should not appear',
+      status: 'active',
+      start_event_id: null,
+      start_event_ts: null,
+      end_event_id: null,
+      end_event_ts: null,
+      turn_count: 1,
+      pinned: false,
+      archived: false,
+      created_at: 100,
+      updated_at: 100,
+    });
+
+    // Can filter scope=session for authorized shared session.
+    const sessOk = await app.request(`${RECENT_TOPICS_API_PATH}?scope=session&serverId=srv-1&sessionName=deck_sub_sub12345`);
+    expect(sessOk.status).toBe(200);
+    expect(((await sessOk.json()) as { items: Array<{ id: string }> }).items.map((x) => x.id)).toEqual([topic.id]);
+
+    // Cannot filter scope=session for unauthorized sibling session.
+    const sessDenied = await app.request(`${RECENT_TOPICS_API_PATH}?scope=session&serverId=srv-1&sessionName=deck_other_private`);
+    expect(sessDenied.status).toBe(403);
+
+    // scope=server filters out revoked/unauthorized session rows.
+    const srvFiltered = await app.request(`${RECENT_TOPICS_API_PATH}?scope=server&serverId=srv-1`);
+    expect(srvFiltered.status).toBe(200);
+    expect(((await srvFiltered.json()) as { items: Array<{ id: string }> }).items.map((x) => x.id)).toEqual([topic.id]);
+
+    // Can PATCH/pin their own topic on the authorized shared session.
+    const pinOk = await app.request(`${RECENT_TOPICS_API_PATH}/${topic.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pinned: true }),
+    });
+    expect(pinOk.status).toBe(200);
+    expect(((await pinOk.json()) as { topic: { pinned: boolean } }).topic.pinned).toBe(true);
   });
 
   it('enforces cross-user isolation and participant_daemon scope boundaries fail-closed', async () => {
@@ -428,7 +514,6 @@ describe('recent-topics HTTP routes', () => {
     });
     const { topic } = await createRes.json() as { topic: { id: string } };
 
-    // Another user cannot list, update, or delete user-1 topic.
     authState.userId = 'user-2';
     const u2List = await (await app.request(RECENT_TOPICS_API_PATH)).json() as { items: unknown[] };
     expect(u2List.items).toHaveLength(0);
@@ -441,7 +526,6 @@ describe('recent-topics HTTP routes', () => {
     const u2Del = await (await app.request(`${RECENT_TOPICS_API_PATH}/${topic.id}`, { method: 'DELETE' })).json() as { deleted: boolean };
     expect(u2Del.deleted).toBe(false);
 
-    // Session-scoped participant_daemon cannot write another server or another session.
     authState.userId = 'user-1';
     authorityState.current = {
       ok: true,

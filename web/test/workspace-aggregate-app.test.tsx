@@ -5,6 +5,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
 import { WORKSPACE_AGGREGATE_PREF_KEY } from '@shared/workspace-aggregate.js';
 import { GLOBAL_TASK_MODE_MSG } from '@shared/global-task-mode.js';
+import {
+  RECENT_TOPICS_API_PATH,
+  formatTopicMountQuote,
+  type RecentTopicRecord,
+} from '@shared/recent-topics.js';
 import { readCachedServerSessions, writeCachedServerSessions } from '../src/session-list-cache.js';
 import { resetSessionTabsTransientStateForTests } from '../src/components/SessionTabs.js';
 import { captureSessionSwitchBaseline } from '../src/session-state-updates.js';
@@ -434,7 +439,7 @@ vi.mock('../src/components/StableSessionPane.js', async () => {
 vi.mock('../src/components/StableSubSessionWindow.js', async () => {
   const { useEffect } = await import('preact/hooks');
   return {
-    StableSubSessionWindow: ({ sub, visible, pendingPrefillText, pendingTaskQuote, onChatScrollFn }: any) => {
+    StableSubSessionWindow: ({ sub, visible, pendingPrefillText, pendingTaskQuote, onChatScrollFn, onFocus }: any) => {
       useEffect(() => {
         onChatScrollFn?.(() => {
           chatScrollBottomCalls.push({ kind: 'sub', id: sub.id });
@@ -446,6 +451,7 @@ vi.mock('../src/components/StableSubSessionWindow.js', async () => {
           data-visible={String(Boolean(visible))}
           data-pending-prefill={pendingPrefillText ?? ''}
           data-task-quote={pendingTaskQuote?.quote ?? ''}
+          onClick={() => onFocus?.()}
         />
       );
     },
@@ -10523,5 +10529,162 @@ describe('App Workspace Aggregate integration', () => {
     await waitFor(() => {
       expect(view.container.querySelector('[data-testid="session-pane-deck_beta_brain"][data-server-id="srv-2"]')).toBeTruthy();
     }, { timeout: 3_000 });
+  }, 20_000);
+
+  it('jumps from RecentTopicsPanel across servers with intact taskQuote and chatLocateOnly anchor, follows focused sub-session, and reports deleted session', async () => {
+    const now = Date.now();
+    const alphaSub = {
+      id: 'sub-alpha-1',
+      server_id: 'srv-1',
+      type: 'claude-code-sdk',
+      runtime_type: 'transport',
+      provider_id: 'claude-code-sdk',
+      provider_session_id: null,
+      cwd: '/tmp/alpha',
+      label: 'Alpha Worker',
+      closed_at: null,
+      created_at: now,
+      updated_at: now,
+      cc_session_id: null,
+      gemini_session_id: null,
+      parent_session: 'deck_alpha_brain',
+      description: null,
+      cc_preset_id: null,
+      requested_model: null,
+      active_model: null,
+      effort: null,
+      transport_config: null,
+    };
+    const crossTopic: RecentTopicRecord = {
+      id: 'rtop_cross',
+      userId: 'user-ws-1',
+      serverId: 'srv-2',
+      serverName: 'mini',
+      sessionName: 'deck_beta_brain',
+      mainSessionName: 'deck_beta_brain',
+      mainSessionLabel: 'Beta',
+      projectName: 'beta',
+      projectDir: '/tmp/beta',
+      topicKey: 'beta-1',
+      title: 'Fix cross-server jump',
+      summary: 'Keep quote capsule attached after switching to srv-2.',
+      status: 'active',
+      startEventId: 'ev-s1',
+      startEventTs: now - 120_000,
+      endEventId: 'ev-e1',
+      endEventTs: now - 30_000,
+      turnCount: 2,
+      pinned: false,
+      archived: false,
+      createdAt: now - 120_000,
+      updatedAt: now - 30_000,
+    };
+    const deletedTopic: RecentTopicRecord = {
+      ...crossTopic,
+      id: 'rtop_deleted',
+      serverId: 'srv-1',
+      serverName: 'k1-srv',
+      sessionName: 'deck_deleted_session',
+      mainSessionName: 'deck_deleted_session',
+      title: 'Deleted session topic',
+      endEventId: null,
+      endEventTs: null,
+      startEventId: null,
+      startEventTs: null,
+    };
+    const expectedQuote = formatTopicMountQuote(crossTopic, 'en');
+
+    subSessionsByServerState.set('srv-1', [alphaSub]);
+    localStorage.setItem('rcc_session_srv-1', 'deck_alpha_brain');
+    localStorage.setItem('rcc_open_subs_deck_alpha_brain', JSON.stringify(['sub-alpha-1']));
+    localStorage.setItem('imcodes_recent_topics_open', '1');
+    localStorage.setItem('imcodes_recent_topics_collapsed', '0');
+
+    const seenTopicUrls: string[] = [];
+    const baseFetch = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.includes(RECENT_TOPICS_API_PATH)) {
+        seenTopicUrls.push(url);
+        return makeJsonResponse({
+          items: [crossTopic, deletedTopic],
+          total: 2,
+          page: 1,
+          pageSize: 30,
+          totalPages: 1,
+          counts: { total: 2, pinned: 0, active: 2 },
+        });
+      }
+      return baseFetch(input, init);
+    });
+
+    let clearTopics: (() => void) | undefined;
+    try {
+      const { App } = await loadApp();
+      const { clearRecentTopicsStore } = await import('../src/recent-topics-store.js');
+      const { peekPendingDeliverableSourceJump } = await import('../src/deliverable-navigation.js');
+      clearTopics = clearRecentTopicsStore;
+      render(<App />);
+
+      await waitFor(() => {
+        expect(wsInstances.some((w) => w.serverId === 'srv-1' && !w.externalRelayOrigin)).toBe(true);
+      });
+      act(() => {
+        const srv1Ws = wsInstances.findLast((w) => w.serverId === 'srv-1' && !w.externalRelayOrigin)!;
+        srv1Ws.emitMessage({ type: 'session.event', event: 'connected' });
+        srv1Ws.emitMessage({ type: 'session_list', sessions: srv1SessionsState });
+      });
+
+      await waitFor(() => {
+        expect(screen.getByTestId('subsession-window-sub-alpha-1').getAttribute('data-visible')).toBe('true');
+        expect(screen.getByTestId('recent-topic-card-rtop_cross')).toBeTruthy();
+      });
+
+      // 1) Deleted session on current server shows unavailable error toast instead of silently falling back.
+      const deletedCard = screen.getByTestId('recent-topic-card-rtop_deleted');
+      fireEvent.click(deletedCard.querySelector('[data-testid="recent-topic-jump-btn"]')!);
+      await waitFor(() => {
+        expect(screen.getByText('recentTopics.sessionUnavailable')).toBeTruthy();
+      });
+
+      // 2) Focus desktop sub-window sub-alpha-1 -> quote targets sub-window only, and scope=session queries deck_sub_sub-alpha-1.
+      const crossCard = screen.getByTestId('recent-topic-card-rtop_cross');
+      fireEvent.click(screen.getByTestId('subsession-window-sub-alpha-1'));
+      fireEvent.click(crossCard.querySelector('[data-testid="recent-topic-quote-btn"]')!);
+      await waitFor(() => {
+        expect(screen.getByTestId('subsession-window-sub-alpha-1').getAttribute('data-task-quote')).toBe(expectedQuote);
+        expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-task-quote')).toBe('');
+      });
+
+      fireEvent.click(screen.getByTestId('recent-topics-scope-session'));
+      await waitFor(() => {
+        expect(seenTopicUrls.some((u) => u.includes('scope=session') && u.includes('sessionName=deck_sub_sub-alpha-1'))).toBe(true);
+      });
+
+      // 3) Cross-server jump emits chatLocateOnly anchor and preserves taskQuote on srv-2 pane after server finishes loading.
+      fireEvent.click(crossCard.querySelector('[data-testid="recent-topic-jump-btn"]')!);
+      const pendingLocate = peekPendingDeliverableSourceJump();
+      expect(pendingLocate?.chatLocateOnly).toBe(true);
+      expect(pendingLocate?.serverId).toBe('srv-2');
+      expect(pendingLocate?.eventId).toBe('ev-e1');
+
+      await waitFor(() => {
+        expect(wsInstances.some((w) => w.serverId === 'srv-2' && !w.externalRelayOrigin)).toBe(true);
+      });
+      act(() => {
+        const srv2Ws = wsInstances.findLast((w) => w.serverId === 'srv-2' && !w.externalRelayOrigin)!;
+        srv2Ws.emitMessage({ type: 'session.event', event: 'connected' });
+        srv2Ws.emitMessage({ type: 'session_list', sessions: srv2SessionsState });
+      });
+
+      await waitFor(() => {
+        const betaPane = screen.getByTestId('session-pane-deck_beta_brain');
+        expect(betaPane.getAttribute('data-active')).toBe('true');
+        expect(betaPane.getAttribute('data-task-quote')).toBe(expectedQuote);
+      }, { timeout: 4_000 });
+    } finally {
+      clearTopics?.();
+      fetchMock.mockImplementation(baseFetch);
+    }
   }, 20_000);
 });

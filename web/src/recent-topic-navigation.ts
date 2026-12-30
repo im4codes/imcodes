@@ -21,6 +21,7 @@ const RECENT_TOPIC_MUTATION_TOOLS = new Set<string>([
 ]);
 
 const pendingTopicToolCalls = new Set<string>();
+const notifiedResultEventIds = new Set<string>();
 
 function normalizeEventId(raw: string | null | undefined): string | null {
   const trimmed = typeof raw === 'string' ? raw.trim() : '';
@@ -44,11 +45,23 @@ export function resolveRecentTopicJumpTarget(
   const endEventTs = normalizeEventTs(topic.endEventTs);
   const startEventTs = normalizeEventTs(topic.startEventTs);
 
-  // Prefer the latest anchor of the topic (endEventId/ts), falling back to startEventId/ts.
-  const eventId = endEventId ?? startEventId ?? null;
-  const eventTs = endEventId
-    ? (endEventTs ?? startEventTs ?? null)
-    : (startEventId ? (startEventTs ?? endEventTs ?? null) : (endEventTs ?? startEventTs ?? null));
+  // Keep eventId and eventTs strictly from the SAME anchor; prefer latest end anchor
+  // (including endEventTs-only when endEventId is absent) before falling back to start.
+  let eventId: string | null = null;
+  let eventTs: number | null = null;
+  if (endEventId) {
+    eventId = endEventId;
+    eventTs = endEventTs;
+  } else if (endEventTs !== null) {
+    eventId = null;
+    eventTs = endEventTs;
+  } else if (startEventId) {
+    eventId = startEventId;
+    eventTs = startEventTs;
+  } else if (startEventTs !== null) {
+    eventId = null;
+    eventTs = startEventTs;
+  }
 
   return {
     serverId,
@@ -56,13 +69,45 @@ export function resolveRecentTopicJumpTarget(
     eventId,
     eventTs,
     mountQuote: formatTopicMountQuote(topic, locale),
-    canLocate: Boolean(eventId || eventTs),
+    canLocate: Boolean(eventId || eventTs !== null),
   };
 }
 
 /**
- * Trigger message-anchor positioning in ChatView via the existing source-jump
- * channel (scrollToBottom stays suppressed so the anchor is never overwritten).
+ * Resolve the user's actual foreground chat target across desktop focused
+ * sub-session windows, mobile fullscreen sub-sessions, and main sessions.
+ */
+export function resolveActiveTopicSession(params: {
+  isMobile: boolean;
+  selectedServerId: string | null;
+  activeSession: string | null;
+  focusedSubId: string | null;
+  openSubIds: ReadonlySet<string>;
+  visibleOpenWindowIds: ReadonlySet<string>;
+  showTaskMode: boolean;
+  subSessions: ReadonlyArray<{ id: string; sessionName: string; serverId?: string | null }>;
+}): { serverId: string | null; sessionName: string | null } {
+  if (params.showTaskMode) {
+    return { serverId: params.selectedServerId, sessionName: params.activeSession };
+  }
+  const candidateSubId = params.isMobile
+    ? (params.openSubIds.size > 0 ? [...params.openSubIds][params.openSubIds.size - 1]! : null)
+    : (params.focusedSubId && params.visibleOpenWindowIds.has(params.focusedSubId) ? params.focusedSubId : null);
+  if (candidateSubId) {
+    const sub = params.subSessions.find((s) => s.id === candidateSubId);
+    if (sub?.sessionName) {
+      return {
+        serverId: sub.serverId ?? params.selectedServerId,
+        sessionName: sub.sessionName,
+      };
+    }
+  }
+  return { serverId: params.selectedServerId, sessionName: params.activeSession };
+}
+
+/**
+ * Trigger ChatView-only message-anchor positioning without causing the App-level
+ * deliverable source-jump listener to perform a duplicate/capsule-stripping navigation.
  */
 export function requestRecentTopicAnchorLocate(target: RecentTopicJumpTarget): void {
   if (!target.canLocate) return;
@@ -71,7 +116,16 @@ export function requestRecentTopicAnchorLocate(target: RecentTopicJumpTarget): v
     sessionName: target.sessionName,
     eventId: target.eventId,
     eventTs: target.eventTs,
+    chatLocateOnly: true,
   });
+}
+
+function readToolCallId(payload: Record<string, unknown>): string {
+  for (const key of ['toolCallId', 'toolUseId', 'callId', 'id'] as const) {
+    const raw = payload[key];
+    if (typeof raw === 'string' && raw.trim()) return raw.trim();
+  }
+  return '';
 }
 
 function matchesTopicToolName(raw: unknown): boolean {
@@ -85,37 +139,59 @@ function matchesTopicToolName(raw: unknown): boolean {
     || name.endsWith(`_${RECENT_TOPIC_MCP_TOOLS.DELETE}`);
 }
 
+export function resetRecentTopicToolTrackerForTests(): void {
+  pendingTopicToolCalls.clear();
+  notifiedResultEventIds.clear();
+}
+
 /**
- * Lightweight listener hook for incoming timeline events: triggers an
- * out-of-band Recent Topics store refresh whenever `record_topic` or
- * `delete_topic` finishes, without storing timeline state in the store.
+ * Lightweight listener hook for incoming timeline events: tracks standard
+ * relay `toolCallId` (and legacy `toolUseId`/`callId`/`id`) per session and
+ * invalidates the Recent Topics store once per completed `record_topic` or
+ * `delete_topic` result.
  */
-export function notifyRecentTopicsIfToolEvent(event: {
-  type?: unknown;
-  payload?: Record<string, unknown> | null;
-}): void {
+export function notifyRecentTopicsIfToolEvent(
+  event: {
+    eventId?: unknown;
+    sessionId?: unknown;
+    type?: unknown;
+    payload?: Record<string, unknown> | null;
+  },
+  sessionKey?: string | null,
+): void {
   const payload = event?.payload;
   if (!payload) return;
-  const callId = typeof payload.toolUseId === 'string'
-    ? payload.toolUseId
-    : (typeof payload.callId === 'string' ? payload.callId : (typeof payload.id === 'string' ? payload.id : ''));
+  const scope = (typeof sessionKey === 'string' && sessionKey.trim())
+    || (typeof event.sessionId === 'string' && event.sessionId.trim())
+    || 'default';
+  const callId = readToolCallId(payload);
+  const scopedCallKey = callId ? `${scope}\u0000${callId}` : '';
   const toolName = payload.tool ?? payload.name ?? payload.toolName;
 
   if (event.type === 'tool.call') {
-    if (callId && matchesTopicToolName(toolName)) {
-      if (pendingTopicToolCalls.size > 64) pendingTopicToolCalls.clear();
-      pendingTopicToolCalls.add(callId);
+    if (scopedCallKey && matchesTopicToolName(toolName)) {
+      if (pendingTopicToolCalls.size > 128) pendingTopicToolCalls.clear();
+      pendingTopicToolCalls.add(scopedCallKey);
     }
     return;
   }
 
   if (event.type === 'tool.result') {
-    const matchedCall = Boolean(callId && pendingTopicToolCalls.delete(callId));
+    const matchedCall = Boolean(scopedCallKey && pendingTopicToolCalls.has(scopedCallKey));
     const matchedName = matchesTopicToolName(toolName);
     const isErr = payload.isError === true || Boolean(payload.error);
     const isPending = payload.pending === true || payload.streaming === true;
-    if ((matchedCall || matchedName) && !isErr && !isPending) {
-      invalidateRecentTopics();
+    if (isPending) return;
+    if (scopedCallKey) pendingTopicToolCalls.delete(scopedCallKey);
+    if (!matchedCall && !matchedName) return;
+    if (isErr) return;
+
+    const eventId = typeof event.eventId === 'string' && event.eventId.trim() ? `${scope}\u0000${event.eventId.trim()}` : '';
+    if (eventId) {
+      if (notifiedResultEventIds.has(eventId)) return;
+      if (notifiedResultEventIds.size > 256) notifiedResultEventIds.clear();
+      notifiedResultEventIds.add(eventId);
     }
+    invalidateRecentTopics();
   }
 }

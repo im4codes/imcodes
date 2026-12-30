@@ -9,6 +9,7 @@ import { useVerticalResize } from '../hooks/useVerticalResize.js';
 import {
   getRecentTopicsState,
   refreshRecentTopics,
+  registerRecentTopicsPanelVisibility,
   removeRecentTopic,
   setRecentTopicsAuthScope,
   setRecentTopicsCollapsed,
@@ -133,10 +134,12 @@ export function RecentTopicsPanel({
 
   useEffect(() => {
     if (!authUserId || !visible || !snap.panelOpen || snap.collapsed) return;
+    const unregister = registerRecentTopicsPanelVisibility();
     void refreshRecentTopics({
       serverId: selectedServerId,
       sessionName: activeSessionName,
     });
+    return unregister;
   }, [authUserId, visible, snap.panelOpen, snap.collapsed, snap.scope, snap.revision, selectedServerId, activeSessionName]);
 
   if (!authUserId || !snap.panelOpen) return null;

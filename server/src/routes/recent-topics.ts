@@ -152,8 +152,57 @@ recentTopicsRoutes.get(RECENT_TOPICS_SUBPATH, requireAuth(), async (c) => {
   if (rawScope === RECENT_TOPIC_SCOPES.SESSION && !effectiveSessionName) {
     return c.json({ error: RECENT_TOPIC_ERRORS.SCOPE_REQUIRED, detail: 'sessionName is required for scope=session' }, 400);
   }
-  if (serverId && !await authorizeReferencedServers(c.env.DB, authority, [serverId])) {
-    return c.json({ error: RECENT_TOPIC_ERRORS.FORBIDDEN }, 403);
+  if (serverId) {
+    if (authority.kind === 'participant_daemon') {
+      if (serverId !== authority.sourceServerId) {
+        return c.json({ error: RECENT_TOPIC_ERRORS.FORBIDDEN }, 403);
+      }
+    } else if (rawScope === RECENT_TOPIC_SCOPES.SESSION && effectiveSessionName) {
+      if (!await authorizeLinkedSession(c.env.DB, authority, serverId, effectiveSessionName)) {
+        return c.json({ error: RECENT_TOPIC_ERRORS.FORBIDDEN }, 403);
+      }
+    } else if (!await authorizeReferencedServers(c.env.DB, authority, [serverId])) {
+      // Allow session-shared browser participants to query scope=server / all for their OWN topics,
+      // filtering returned items below strictly to still-authorized sessions.
+      const ownCheck = await listRecentTopics(c.env.DB, {
+        userId: authority.actorUserId,
+        scope: rawScope,
+        serverId: effectiveServerId,
+        sessionName: effectiveSessionName,
+        query,
+        includeArchived,
+        page,
+        pageSize,
+        restrictServerId,
+        restrictSessionName,
+      });
+      if (ownCheck.items.length === 0) {
+        return c.json(ownCheck);
+      }
+      const allowedSessions = new Map<string, boolean>();
+      const filtered = [];
+      for (const item of ownCheck.items) {
+        if (!item.serverId || !item.sessionName) continue;
+        const key = `${item.serverId}\u0000${item.sessionName}`;
+        let ok = allowedSessions.get(key);
+        if (ok === undefined) {
+          ok = await authorizeLinkedSession(c.env.DB, authority, item.serverId, item.sessionName);
+          allowedSessions.set(key, ok);
+        }
+        if (ok) filtered.push(item);
+      }
+      return c.json({
+        ...ownCheck,
+        items: filtered,
+        total: filtered.length,
+        totalPages: filtered.length === 0 ? 0 : Math.ceil(filtered.length / pageSize),
+        counts: {
+          total: filtered.length,
+          pinned: filtered.filter((it) => it.pinned).length,
+          active: filtered.filter((it) => it.status === 'active').length,
+        },
+      });
+    }
   }
 
   const result = await listRecentTopics(c.env.DB, {
@@ -232,9 +281,14 @@ recentTopicsRoutes.post(RECENT_TOPICS_SUBPATH, requireAuth(), async (c) => {
   const endEventIdRes = readOptionalBoundedString(body.endEventId, RECENT_TOPIC_LIMITS.MAX_EVENT_ID_CHARS, true);
   const startEventTsRes = readOptionalTimestamp(body.startEventTs);
   const endEventTsRes = readOptionalTimestamp(body.endEventTs);
+  const defaultStartEventIdRes = readOptionalBoundedString(body.defaultStartEventId, RECENT_TOPIC_LIMITS.MAX_EVENT_ID_CHARS, true);
+  const defaultEndEventIdRes = readOptionalBoundedString(body.defaultEndEventId, RECENT_TOPIC_LIMITS.MAX_EVENT_ID_CHARS, true);
+  const defaultStartEventTsRes = readOptionalTimestamp(body.defaultStartEventTs);
+  const defaultEndEventTsRes = readOptionalTimestamp(body.defaultEndEventTs);
   if (
     !serverNameRes.ok || !sessionNameRes.ok || !projectNameRes.ok || !projectDirRes.ok
     || !startEventIdRes.ok || !endEventIdRes.ok || !startEventTsRes.ok || !endEventTsRes.ok
+    || !defaultStartEventIdRes.ok || !defaultEndEventIdRes.ok || !defaultStartEventTsRes.ok || !defaultEndEventTsRes.ok
   ) {
     return c.json({ error: RECENT_TOPIC_ERRORS.INVALID_PAYLOAD }, 400);
   }
@@ -257,7 +311,11 @@ recentTopicsRoutes.post(RECENT_TOPICS_SUBPATH, requireAuth(), async (c) => {
     }
   }
 
-  if (!await authorizeReferencedServers(c.env.DB, authority, [effectiveServerId])) {
+  if (effectiveServerId && effectiveSessionName) {
+    if (!await authorizeLinkedSession(c.env.DB, authority, effectiveServerId, effectiveSessionName)) {
+      return c.json({ error: RECENT_TOPIC_ERRORS.FORBIDDEN }, 403);
+    }
+  } else if (!await authorizeReferencedServers(c.env.DB, authority, [effectiveServerId])) {
     return c.json({ error: RECENT_TOPIC_ERRORS.FORBIDDEN }, 403);
   }
 
@@ -278,6 +336,10 @@ recentTopicsRoutes.post(RECENT_TOPICS_SUBPATH, requireAuth(), async (c) => {
     ...(startEventTsRes.value !== undefined ? { startEventTs: startEventTsRes.value } : {}),
     ...(endEventIdRes.value !== undefined ? { endEventId: endEventIdRes.value } : {}),
     ...(endEventTsRes.value !== undefined ? { endEventTs: endEventTsRes.value } : {}),
+    ...(defaultStartEventIdRes.value !== undefined ? { defaultStartEventId: defaultStartEventIdRes.value } : {}),
+    ...(defaultStartEventTsRes.value !== undefined ? { defaultStartEventTs: defaultStartEventTsRes.value } : {}),
+    ...(defaultEndEventIdRes.value !== undefined ? { defaultEndEventId: defaultEndEventIdRes.value } : {}),
+    ...(defaultEndEventTsRes.value !== undefined ? { defaultEndEventTs: defaultEndEventTsRes.value } : {}),
   };
 
   const result = await recordRecentTopic(c.env.DB, {
@@ -286,10 +348,10 @@ recentTopicsRoutes.post(RECENT_TOPICS_SUBPATH, requireAuth(), async (c) => {
     restrictServerId,
     restrictSessionName,
     authorizeEffectiveOrigin: async ({ tx, serverIds, linkedOrigin }) => {
-      if (serverIds.length > 0 && !await authorizeReferencedServers(tx, authority, serverIds)) {
-        return false;
+      if (linkedOrigin) {
+        return authorizeLinkedSession(tx, authority, linkedOrigin.serverId, linkedOrigin.sessionName);
       }
-      if (linkedOrigin && !await authorizeLinkedSession(tx, authority, linkedOrigin.serverId, linkedOrigin.sessionName)) {
+      if (serverIds.length > 0 && !await authorizeReferencedServers(tx, authority, serverIds)) {
         return false;
       }
       return true;
@@ -382,10 +444,10 @@ recentTopicsRoutes.patch(`${RECENT_TOPICS_SUBPATH}/:id`, requireAuth(), async (c
     restrictServerId,
     restrictSessionName,
     authorizeEffectiveOrigin: async ({ tx, serverIds, linkedOrigin }) => {
-      if (serverIds.length > 0 && !await authorizeReferencedServers(tx, authority, serverIds)) {
-        return false;
+      if (linkedOrigin) {
+        return authorizeLinkedSession(tx, authority, linkedOrigin.serverId, linkedOrigin.sessionName);
       }
-      if (linkedOrigin && !await authorizeLinkedSession(tx, authority, linkedOrigin.serverId, linkedOrigin.sessionName)) {
+      if (serverIds.length > 0 && !await authorizeReferencedServers(tx, authority, serverIds)) {
         return false;
       }
       return true;

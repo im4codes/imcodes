@@ -106,6 +106,8 @@ let lastQueryKey: string | null = null;
 let lastFetchAt = 0;
 let inflight: { key: string; requestId: number; promise: Promise<void> } | null = null;
 let lastContext: { serverId?: string | null; sessionName?: string | null } = {};
+let visiblePanelCount = 0;
+let dirty = false;
 const listeners = new Set<Listener>();
 let cleanupRegistered = false;
 
@@ -192,8 +194,16 @@ export function clearRecentTopicsStore(): void {
   lastFetchAt = 0;
   inflight = null;
   lastContext = {};
+  dirty = false;
   state = emptyState();
   emit();
+}
+
+export function registerRecentTopicsPanelVisibility(): () => void {
+  visiblePanelCount += 1;
+  return () => {
+    visiblePanelCount = Math.max(0, visiblePanelCount - 1);
+  };
 }
 
 export function setRecentTopicsAuthScope(scope: RecentTopicsAuthScope | null | undefined): void {
@@ -266,7 +276,8 @@ export function toggleRecentTopicsPanel(): void {
 
 export function invalidateRecentTopics(): void {
   lastFetchAt = 0;
-  if (!authScopeKey || !state.panelOpen || state.collapsed) {
+  dirty = true;
+  if (!authScopeKey || visiblePanelCount === 0) {
     state = { ...state, revision: state.revision + 1 };
     emit();
     return;
@@ -293,10 +304,10 @@ export async function refreshRecentTopics(args: RefreshRecentTopicsArgs = {}): P
   }
   const queryKey = buildQueryKey(scope, lastContext.serverId, lastContext.sessionName);
   const now = Date.now();
-  if (!args.force && lastQueryKey === queryKey && now - lastFetchAt < RECENT_TOPICS_TTL_MS) {
+  if (!args.force && !dirty && lastQueryKey === queryKey && now - lastFetchAt < RECENT_TOPICS_TTL_MS) {
     return;
   }
-  if (!args.force && inflight && inflight.key === queryKey) {
+  if (!args.force && !dirty && inflight && inflight.key === queryKey) {
     return inflight.promise;
   }
 
@@ -326,6 +337,7 @@ export async function refreshRecentTopics(args: RefreshRecentTopicsArgs = {}): P
       };
       lastQueryKey = queryKey;
       lastFetchAt = Date.now();
+      dirty = false;
       state = {
         ...state,
         items: sameItems ? state.items : nextItems,

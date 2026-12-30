@@ -91,15 +91,16 @@ function resolveTimelineAnchors(
   sessionName: string | null,
   readTail: (sessionName: string, limit: number) => TimelineEvent[],
 ): {
+  events: TimelineEvent[];
   latestUserEvent: TimelineEvent | null;
   latestVisibleEvent: TimelineEvent | null;
 } {
-  if (!sessionName) return { latestUserEvent: null, latestVisibleEvent: null };
+  if (!sessionName) return { events: [], latestUserEvent: null, latestVisibleEvent: null };
   let events: TimelineEvent[];
   try {
     events = readTail(sessionName, 40);
   } catch {
-    return { latestUserEvent: null, latestVisibleEvent: null };
+    return { events: [], latestUserEvent: null, latestVisibleEvent: null };
   }
   let latestUserEvent: TimelineEvent | null = null;
   let latestVisibleEvent: TimelineEvent | null = null;
@@ -117,9 +118,20 @@ function resolveTimelineAnchors(
     }
   }
   return {
+    events,
     latestUserEvent: latestUserEvent ?? latestVisibleEvent ?? latestAnyEvent,
     latestVisibleEvent: latestVisibleEvent ?? latestAnyEvent,
   };
+}
+
+function lookupEventTs(events: readonly TimelineEvent[], eventId: string): number | undefined {
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const ev = events[i];
+    if (ev && ev.eventId === eventId && typeof ev.ts === 'number' && Number.isSafeInteger(ev.ts) && ev.ts >= 0) {
+      return ev.ts;
+    }
+  }
+  return undefined;
 }
 
 export function createRecentTopicMcpToolHandlers(
@@ -151,21 +163,50 @@ export function createRecentTopicMcpToolHandlers(
       const explicitEndId = textArg(args, 'endEventId');
       const explicitEndTs = tsArg(args, 'endEventTs');
 
-      const needsAutoAnchors = (!hasExistingTarget && (!explicitStartId || !explicitEndId))
-        || (hasExistingTarget && !explicitEndId);
-      const anchors = needsAutoAnchors
+      const needsTail = Boolean(
+        !explicitStartId
+        || !explicitEndId
+        || (explicitStartId && explicitStartTs === undefined)
+        || (explicitEndId && explicitEndTs === undefined),
+      );
+      const anchors = needsTail
         ? resolveTimelineAnchors(caller.sessionName, readTail)
-        : { latestUserEvent: null, latestVisibleEvent: null };
+        : { events: [], latestUserEvent: null, latestVisibleEvent: null };
 
       const now = Date.now();
-      const startEventId = hasExistingTarget
-        ? explicitStartId
-        : (explicitStartId ?? anchors.latestUserEvent?.eventId ?? undefined);
-      const startEventTs = hasExistingTarget
-        ? explicitStartTs
-        : (explicitStartTs ?? anchors.latestUserEvent?.ts ?? (startEventId ? now : undefined));
-      const endEventId = explicitEndId ?? anchors.latestVisibleEvent?.eventId ?? (hasExistingTarget ? undefined : startEventId);
-      const endEventTs = explicitEndTs ?? anchors.latestVisibleEvent?.ts ?? now;
+      // Only pair timestamps with the exact same eventId; never borrow a different event's timestamp.
+      const resolvedExplicitStartTs = explicitStartId
+        ? (explicitStartTs ?? lookupEventTs(anchors.events, explicitStartId))
+        : explicitStartTs;
+      const resolvedExplicitEndTs = explicitEndId
+        ? (explicitEndTs ?? lookupEventTs(anchors.events, explicitEndId))
+        : explicitEndTs;
+
+      const candidateStartId = anchors.latestUserEvent?.eventId;
+      const candidateStartTs = anchors.latestUserEvent?.ts ?? (candidateStartId ? now : undefined);
+      const candidateEndId = anchors.latestVisibleEvent?.eventId ?? candidateStartId;
+      const candidateEndTs = anchors.latestVisibleEvent?.ts ?? candidateStartTs ?? now;
+
+      // Distinguish explicit anchors from auto-filled candidates so atomic topicKey upserts
+      // populate start_event_id on INSERT (or when missing) without overwriting an existing start,
+      // and topicId updates from a foreign session never overwrite with caller's timeline events.
+      const startEventId = !hasExistingTarget
+        ? (explicitStartId ?? candidateStartId)
+        : explicitStartId;
+      const startEventTs = !hasExistingTarget
+        ? (explicitStartId ? resolvedExplicitStartTs : (explicitStartTs ?? candidateStartTs))
+        : (explicitStartId ? resolvedExplicitStartTs : explicitStartTs);
+      const endEventId = !hasExistingTarget
+        ? (explicitEndId ?? candidateEndId)
+        : explicitEndId;
+      const endEventTs = !hasExistingTarget
+        ? (explicitEndId ? resolvedExplicitEndTs : (explicitEndTs ?? candidateEndTs))
+        : (explicitEndId ? resolvedExplicitEndTs : explicitEndTs);
+
+      const defaultStartEventId = topicKey && !topicId && !explicitStartId ? candidateStartId : undefined;
+      const defaultStartEventTs = topicKey && !topicId && !explicitStartId ? candidateStartTs : undefined;
+      const defaultEndEventId = hasExistingTarget && !explicitEndId ? candidateEndId : undefined;
+      const defaultEndEventTs = hasExistingTarget && !explicitEndId ? candidateEndTs : undefined;
 
       return await recordFn({
         ...(topicId ? { topicId } : {}),
@@ -181,6 +222,10 @@ export function createRecentTopicMcpToolHandlers(
         ...(startEventTs !== undefined ? { startEventTs } : {}),
         ...(endEventId !== undefined ? { endEventId } : {}),
         ...(endEventTs !== undefined ? { endEventTs } : {}),
+        ...(defaultStartEventId !== undefined ? { defaultStartEventId } : {}),
+        ...(defaultStartEventTs !== undefined ? { defaultStartEventTs } : {}),
+        ...(defaultEndEventId !== undefined ? { defaultEndEventId } : {}),
+        ...(defaultEndEventTs !== undefined ? { defaultEndEventTs } : {}),
       }, options) as unknown as ToolResult;
     },
     [RECENT_TOPIC_MCP_TOOLS.LIST]: async (input) => {

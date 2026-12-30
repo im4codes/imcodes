@@ -35,7 +35,7 @@ function makeEvent(eventId: string, type: TimelineEvent['type'], ts: number, hid
 }
 
 describe('recent-topic MCP tools', () => {
-  it('auto-fills start/end anchors from timeline tail on create, and only endEventId on update', async () => {
+  it('auto-fills start/end anchors on create, passes candidate defaultStart for new topicKey, and never borrows another event ts', async () => {
     const calls: Array<Record<string, unknown>> = [];
     const handlers = createRecentTopicMcpToolHandlers(makeCaller(), {
       readTimelineTail: () => [
@@ -63,10 +63,10 @@ describe('recent-topic MCP tools', () => {
             title: input.title ?? 'Topic',
             summary: input.summary ?? '',
             status: input.status ?? 'active',
-            startEventId: input.startEventId ?? 'ev-u1',
-            startEventTs: input.startEventTs ?? 100,
-            endEventId: input.endEventId ?? 'ev-a1',
-            endEventTs: input.endEventTs ?? 120,
+            startEventId: input.startEventId ?? input.defaultStartEventId ?? null,
+            startEventTs: input.startEventTs ?? input.defaultStartEventTs ?? null,
+            endEventId: input.endEventId ?? input.defaultEndEventId ?? null,
+            endEventTs: input.endEventTs ?? input.defaultEndEventTs ?? null,
             turnCount: input.topicId ? 2 : 1,
             pinned: false,
             archived: false,
@@ -77,6 +77,7 @@ describe('recent-topic MCP tools', () => {
       }),
     });
 
+    // 1) Pure create (no topicId/topicKey): fills explicit start & end anchors.
     await handlers[RECENT_TOPIC_MCP_TOOLS.RECORD]({
       title: '修复侧边栏跳跃',
       summary: '定位滚动回弹并改用外部 store',
@@ -91,15 +92,50 @@ describe('recent-topic MCP tools', () => {
       endEventTs: 120,
     });
 
+    // 2) First-time topicKey write: sends candidate defaultStart/defaultEnd (not explicit override).
+    await handlers[RECENT_TOPIC_MCP_TOOLS.RECORD]({
+      topicKey: 'key-new',
+      title: '新键话题',
+      summary: '首次记录',
+    });
+    expect(calls[1]?.startEventId).toBeUndefined();
+    expect(calls[1]?.startEventTs).toBeUndefined();
+    expect(calls[1]?.defaultStartEventId).toBe('ev-u1');
+    expect(calls[1]?.defaultStartEventTs).toBe(100);
+    expect(calls[1]?.defaultEndEventId).toBe('ev-a1');
+    expect(calls[1]?.defaultEndEventTs).toBe(120);
+
+    // 3) Explicit startEventId NOT in timeline tail: must NOT borrow ev-u1 timestamp 100.
+    await handlers[RECENT_TOPIC_MCP_TOOLS.RECORD]({
+      topicKey: 'key-explicit-unknown',
+      title: '显式未知起点',
+      startEventId: 'different-start',
+    });
+    expect(calls[2]?.startEventId).toBe('different-start');
+    expect(calls[2]?.startEventTs).toBeUndefined();
+    expect(calls[2]?.defaultStartEventId).toBeUndefined();
+
+    // 4) Explicit startEventId matching ev-a1 in tail: pairs ev-a1's exact timestamp 120.
+    await handlers[RECENT_TOPIC_MCP_TOOLS.RECORD]({
+      topicKey: 'key-explicit-known',
+      title: '显式已知起点',
+      startEventId: 'ev-a1',
+    });
+    expect(calls[3]?.startEventId).toBe('ev-a1');
+    expect(calls[3]?.startEventTs).toBe(120);
+
+    // 5) topicId update: passes only defaultEnd candidate (no startEventId / defaultStartEventId).
     await handlers[RECENT_TOPIC_MCP_TOOLS.RECORD]({
       topicId: 'rtop_1',
       summary: '补齐单测并通过',
       status: 'done',
     });
-    expect(calls[1]?.startEventId).toBeUndefined();
-    expect(calls[1]?.startEventTs).toBeUndefined();
-    expect(calls[1]?.endEventId).toBe('ev-a1');
-    expect(calls[1]?.endEventTs).toBe(120);
+    expect(calls[4]?.startEventId).toBeUndefined();
+    expect(calls[4]?.startEventTs).toBeUndefined();
+    expect(calls[4]?.defaultStartEventId).toBeUndefined();
+    expect(calls[4]?.endEventId).toBeUndefined();
+    expect(calls[4]?.defaultEndEventId).toBe('ev-a1');
+    expect(calls[4]?.defaultEndEventTs).toBe(120);
   });
 
   it('rejects create without title and scope=session without sessionName', async () => {

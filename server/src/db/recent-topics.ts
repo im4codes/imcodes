@@ -246,37 +246,69 @@ function buildUpdateAnchorFields(
     startEventTs?: number | null;
     endEventId?: string | null;
     endEventTs?: number | null;
+    defaultStartEventId?: string | null;
+    defaultStartEventTs?: number | null;
+    defaultEndEventId?: string | null;
+    defaultEndEventTs?: number | null;
   },
+  sameOrigin: boolean,
 ): {
   startEventId: string | null;
   startEventTs: number | null;
   endEventId: string | null;
   endEventTs: number | null;
 } {
-  // On incremental update, preserve original start anchor by default unless explicitly supplied or currently empty.
+  // On incremental update, preserve original start anchor by default unless explicitly supplied
+  // or currently missing (same-origin candidate only). Never pair a new eventId with an old event's timestamp.
   let startEventId = existing.start_event_id;
   let startEventTs = toNullableNumber(existing.start_event_ts);
   if (input.startEventId !== undefined) {
     const nextStart = input.startEventId?.trim() || null;
     if (nextStart) {
+      const idChanged = nextStart !== existing.start_event_id;
       startEventId = nextStart;
       if (input.startEventTs !== undefined) {
         startEventTs = input.startEventTs;
+      } else if (idChanged) {
+        startEventTs = null;
       }
     }
-  } else if (!startEventId && input.startEventTs !== undefined && input.startEventTs !== null && startEventTs === null) {
-    startEventTs = input.startEventTs;
+  } else if (!startEventId && sameOrigin) {
+    const candidateStart = input.defaultStartEventId?.trim() || null;
+    if (candidateStart) {
+      startEventId = candidateStart;
+      startEventTs = input.defaultStartEventTs ?? null;
+    } else if (startEventTs === null && (input.startEventTs ?? input.defaultStartEventTs) !== undefined) {
+      startEventTs = input.startEventTs ?? input.defaultStartEventTs ?? null;
+    }
   }
 
   let endEventId = existing.end_event_id;
   let endEventTs = toNullableNumber(existing.end_event_ts);
   if (input.endEventId !== undefined) {
-    endEventId = input.endEventId?.trim() || null;
+    const nextEnd = input.endEventId?.trim() || null;
+    const idChanged = nextEnd !== existing.end_event_id;
+    endEventId = nextEnd;
     if (input.endEventTs !== undefined) {
       endEventTs = input.endEventTs;
+    } else if (idChanged) {
+      endEventTs = null;
     }
   } else if (input.endEventTs !== undefined) {
     endEventTs = input.endEventTs;
+  } else if (sameOrigin) {
+    const candidateEnd = input.defaultEndEventId?.trim() || null;
+    if (candidateEnd) {
+      const idChanged = candidateEnd !== existing.end_event_id;
+      endEventId = candidateEnd;
+      if (input.defaultEndEventTs !== undefined) {
+        endEventTs = input.defaultEndEventTs;
+      } else if (idChanged) {
+        endEventTs = null;
+      }
+    } else if (input.defaultEndEventTs !== undefined) {
+      endEventTs = input.defaultEndEventTs;
+    }
   }
 
   return { startEventId, startEventTs, endEventId, endEventTs };
@@ -343,7 +375,21 @@ export async function recordRecentTopic(
             if (!ok) return { status: 'forbidden' };
           }
 
-          const anchors = buildUpdateAnchorFields(existing, input);
+          const sameOrigin = (
+            (input.serverId === undefined || (input.serverId ?? null) === existing.server_id)
+            && (input.sessionName === undefined || (input.sessionName ?? null) === existing.session_name)
+          );
+          const hasExplicitAnchorMutation = (
+            input.startEventId !== undefined
+            || input.startEventTs !== undefined
+            || input.endEventId !== undefined
+            || input.endEventTs !== undefined
+          );
+          if (!sameOrigin && hasExplicitAnchorMutation) {
+            return { status: 'invalid', message: 'cannot attach anchors from a different origin session' };
+          }
+
+          const anchors = buildUpdateAnchorFields(existing, input, sameOrigin);
           const nextTitle = input.title?.trim() || existing.title;
           const nextSummary = input.summary !== undefined ? input.summary.trim() : existing.summary;
           const nextStatus = input.status ?? existing.status;
@@ -416,10 +462,15 @@ export async function recordRecentTopic(
           if (!ok) return { status: 'forbidden' };
         }
 
-        const startEventId = input.startEventId?.trim() || null;
-        const startEventTs = input.startEventTs ?? (startEventId ? now : null);
-        const endEventId = input.endEventId?.trim() || startEventId;
-        const endEventTs = input.endEventTs ?? startEventTs ?? now;
+        const startEventId = input.startEventId?.trim() || input.defaultStartEventId?.trim() || null;
+        const startEventTs = input.startEventId?.trim()
+          ? (input.startEventTs ?? null)
+          : (input.startEventTs ?? (input.defaultStartEventId?.trim() ? (input.defaultStartEventTs ?? null) : null));
+        const endEventId = input.endEventId?.trim() || input.defaultEndEventId?.trim() || startEventId;
+        const endEventTs = input.endEventId?.trim()
+          ? (input.endEventTs ?? null)
+          : (input.endEventTs
+            ?? (input.defaultEndEventId?.trim() ? (input.defaultEndEventTs ?? null) : (input.defaultEndEventTs ?? startEventTs ?? now)));
 
         const id = `rtop_${randomUUID().replace(/-/g, '').slice(0, 20)}`;
         const inserted = await tx.queryOne<RecentTopicRow>(
@@ -625,7 +676,7 @@ export async function updateRecentTopic(
       if (!ok) return { status: 'forbidden' };
     }
 
-    const anchors = buildUpdateAnchorFields(existing, patch);
+    const anchors = buildUpdateAnchorFields(existing, patch, true);
     const updated = await tx.queryOne<RecentTopicRow>(
       `UPDATE recent_topics
           SET title = $3,

@@ -100,6 +100,12 @@ export interface RecordRecentTopicInput {
   startEventTs?: number | null;
   endEventId?: string | null;
   endEventTs?: number | null;
+  /** Candidate start anchor used ONLY on INSERT or when existing start_event_id is NULL (never overwrites an existing start). */
+  defaultStartEventId?: string | null;
+  defaultStartEventTs?: number | null;
+  /** Candidate end anchor used ONLY when creating or updating a topic from the same origin session. */
+  defaultEndEventId?: string | null;
+  defaultEndEventTs?: number | null;
   pinned?: boolean;
   archived?: boolean;
 }

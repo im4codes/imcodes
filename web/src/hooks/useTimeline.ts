@@ -7032,6 +7032,11 @@ export function useTimeline(
     // tab is still settling its route. The final event and idle persistence
     // below retain the authoritative text for cache-first restore.
     mergeEvents(incoming, MAX_MEMORY_EVENTS, { updateCache: !streamingOnly });
+    for (const ev of incoming) {
+      if (ev.type === 'tool.call' || ev.type === 'tool.result') {
+        notifyRecentTopicsIfToolEvent(ev, cacheKeyRef.current);
+      }
+    }
     // Idle persistence writes the latest streaming snapshot (and a final
     // event writes immediately). Avoid an IndexedDB transaction for every
     // typewriter delta; those synchronous writes were the remaining hidden
@@ -7145,8 +7150,11 @@ export function useTimeline(
       streamingIdlePersistIdsRef.current.delete(event.eventId);
       appendEvent(event);
       idbPutEvents([event]);
-      notifyRecentTopicsIfToolEvent(event);
+      notifyRecentTopicsIfToolEvent(event, cacheKeyRef.current);
       return;
+    }
+    if (event.type === 'tool.call') {
+      notifyRecentTopicsIfToolEvent(event, cacheKeyRef.current);
     }
     // Streaming assistant.text isn't written per-tick; (re)arm the idle-persist
     // debounce so the latest text lands in IDB once the stream goes quiet.

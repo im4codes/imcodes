@@ -40,6 +40,8 @@ import {
 import {
   notifyRecentTopicsIfToolEvent,
   requestRecentTopicAnchorLocate,
+  resetRecentTopicToolTrackerForTests,
+  resolveActiveTopicSession,
   resolveRecentTopicJumpTarget,
 } from '../src/recent-topic-navigation.js';
 
@@ -77,6 +79,7 @@ describe('RecentTopicsPanel & store', () => {
     cleanup();
     localStorage.clear();
     clearRecentTopicsStore();
+    resetRecentTopicToolTrackerForTests();
     setRecentTopicsPanelOpen(true);
     setRecentTopicsCollapsed(false);
     fetchMock.mockReset();
@@ -185,7 +188,7 @@ describe('RecentTopicsPanel & store', () => {
     expect(screen.getByText('Fast Server Topic')).toBeTruthy();
   });
 
-  it('does not fetch while visible=false (closed mobile drawer) and refreshes on record_topic tool.result', async () => {
+  it('handles raw transport-relay toolCallId events, deduplicates, ignores ordinary tools, and defers refresh while closed', async () => {
     fetchMock.mockResolvedValue({
       items: [],
       total: 0,
@@ -219,32 +222,108 @@ describe('RecentTopicsPanel & store', () => {
     );
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
 
-    notifyRecentTopicsIfToolEvent({ type: 'tool.call', payload: { toolUseId: 'c1', name: 'mcp__imcodes-memory__record_topic' } });
-    notifyRecentTopicsIfToolEvent({ type: 'tool.result', payload: { toolUseId: 'c1', output: '{"status":"ok"}' } });
+    // Ordinary tool does not trigger refresh.
+    notifyRecentTopicsIfToolEvent({ eventId: 'e-b1', type: 'tool.call', payload: { toolCallId: 'tb-1', tool: 'bash' } }, 'srv-1:deck_cd_brain');
+    notifyRecentTopicsIfToolEvent({ eventId: 'e-b2', type: 'tool.result', payload: { toolCallId: 'tb-1', output: 'ok' } }, 'srv-1:deck_cd_brain');
+    await new Promise((r) => setTimeout(r, 15));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Raw transport-relay record_topic (toolCallId, no tool name on result) refreshes once; duplicate eventId ignored.
+    notifyRecentTopicsIfToolEvent({ eventId: 'e-t1', type: 'tool.call', payload: { toolCallId: 'tc-1', tool: 'record_topic' } }, 'srv-1:deck_cd_brain');
+    notifyRecentTopicsIfToolEvent({ eventId: 'e-t2', type: 'tool.result', payload: { toolCallId: 'tc-1', output: '{"status":"ok"}' } }, 'srv-1:deck_cd_brain');
+    notifyRecentTopicsIfToolEvent({ eventId: 'e-t2', type: 'tool.result', payload: { toolCallId: 'tc-1', output: '{"status":"ok"}' } }, 'srv-1:deck_cd_brain');
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+
+    // Close drawer: record_topic marks dirty without fetching; reopening drawer refreshes immediately.
+    rerender(
+      <RecentTopicsPanel
+        authUserId="u1"
+        selectedServerId="srv-1"
+        activeSessionName="deck_cd_brain"
+        visible={false}
+        onJumpTopic={vi.fn()}
+        onQuoteTopic={vi.fn()}
+      />,
+    );
+    notifyRecentTopicsIfToolEvent({ eventId: 'e-t3', type: 'tool.call', payload: { toolCallId: 'tc-2', tool: 'record_topic' } }, 'srv-1:deck_cd_brain');
+    notifyRecentTopicsIfToolEvent({ eventId: 'e-t4', type: 'tool.result', payload: { toolCallId: 'tc-2', output: '{"status":"ok"}' } }, 'srv-1:deck_cd_brain');
+    await new Promise((r) => setTimeout(r, 15));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    rerender(
+      <RecentTopicsPanel
+        authUserId="u1"
+        selectedServerId="srv-1"
+        activeSessionName="deck_cd_brain"
+        visible
+        onJumpTopic={vi.fn()}
+        onQuoteTopic={vi.fn()}
+      />,
+    );
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
   });
 
-  it('prefers endEventId then falls back to startEventId or timestamp when locating anchor', () => {
-    const tEnd = resolveRecentTopicJumpTarget(makeTopic(), 'zh-CN')!;
+  it('keeps eventId and eventTs from the same anchor, prefers endEventTs-only over startEventId, and marks chatLocateOnly', () => {
+    const tEnd = resolveRecentTopicJumpTarget(makeTopic({ endEventId: 'ev-end', endEventTs: null, startEventTs: 100 }), 'zh-CN')!;
     expect(tEnd.eventId).toBe('ev-end');
-    expect(tEnd.canLocate).toBe(true);
-    expect(tEnd.mountQuote).toContain('关于话题「实现最近话题」');
+    expect(tEnd.eventTs).toBeNull();
     requestRecentTopicAnchorLocate(tEnd);
     expect(jumpMock).toHaveBeenCalledWith({
       serverId: 'srv-1',
       sessionName: 'deck_cd_brain',
       eventId: 'ev-end',
-      eventTs: tEnd.eventTs,
+      eventTs: null,
+      chatLocateOnly: true,
     });
 
-    const tTsOnly = resolveRecentTopicJumpTarget(makeTopic({
-      startEventId: null,
+    // When endEventId is missing but endEventTs is present, prefer endEventTs over older startEventId/startEventTs.
+    const tEndTsOnly = resolveRecentTopicJumpTarget(makeTopic({
+      startEventId: 'ev-start',
+      startEventTs: 100,
       endEventId: null,
-      startEventTs: 111,
-      endEventTs: 222,
+      endEventTs: 500,
     }), 'en')!;
-    expect(tTsOnly.eventId).toBeNull();
-    expect(tTsOnly.eventTs).toBe(222);
-    expect(tTsOnly.canLocate).toBe(true);
+    expect(tEndTsOnly.eventId).toBeNull();
+    expect(tEndTsOnly.eventTs).toBe(500);
+    expect(tEndTsOnly.canLocate).toBe(true);
+  });
+
+  it('resolves active foreground session across desktop focused sub-window, mobile fullscreen sub-session, and main session', () => {
+    const subs = [{ id: 's1', sessionName: 'deck_sub_s1', serverId: 'srv-2' }];
+    // Desktop focused sub-window
+    expect(resolveActiveTopicSession({
+      isMobile: false,
+      selectedServerId: 'srv-1',
+      activeSession: 'deck_main',
+      focusedSubId: 's1',
+      openSubIds: new Set(['s1']),
+      visibleOpenWindowIds: new Set(['s1']),
+      showTaskMode: false,
+      subSessions: subs,
+    })).toEqual({ serverId: 'srv-2', sessionName: 'deck_sub_s1' });
+
+    // Mobile fullscreen sub-session (openSubIds has s1 even without desktop focus)
+    expect(resolveActiveTopicSession({
+      isMobile: true,
+      selectedServerId: 'srv-1',
+      activeSession: 'deck_main',
+      focusedSubId: null,
+      openSubIds: new Set(['s1']),
+      visibleOpenWindowIds: new Set(),
+      showTaskMode: false,
+      subSessions: subs,
+    })).toEqual({ serverId: 'srv-2', sessionName: 'deck_sub_s1' });
+
+    // Returning to main session
+    expect(resolveActiveTopicSession({
+      isMobile: true,
+      selectedServerId: 'srv-1',
+      activeSession: 'deck_main',
+      focusedSubId: null,
+      openSubIds: new Set(),
+      visibleOpenWindowIds: new Set(),
+      showTaskMode: false,
+      subSessions: subs,
+    })).toEqual({ serverId: 'srv-1', sessionName: 'deck_main' });
   });
 });
