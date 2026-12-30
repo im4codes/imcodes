@@ -862,10 +862,10 @@ export function registerMcpToolDiscovery(
     // Sequence ALL selection-changing queries on this connection (including local-first
     // built-in selections) BEFORE any async await so an older in-flight remote lookup
     // can never overwrite a newer built-in selection or invoke a stale fallbackCall.
-    // Generic extension listing queries without fallbackCall are preview-only and must
-    // not disturb the currently published dynamic toolset unless an exact tool collides.
-    const mayBePurePreview = isGenericExtensionListingQuery && !fallbackCall && !isBuiltinExactTool;
-    const mySelectionSeq = (activate !== false && !mayBePurePreview) ? ++latestSelectionSeq : 0;
+    // Reserved generic listing queries are deterministically preview-only unless the
+    // caller explicitly passes `activate: true` or `fallbackCall`.
+    const isPureGenericPreview = isGenericExtensionListingQuery && !fallbackCall && activate !== true;
+    const mySelectionSeq = (activate !== false && !isPureGenericPreview) ? ++latestSelectionSeq : 0;
     const myCatalogSeq = requiresRemoteCatalog ? ++latestCatalogSeq : 0;
 
     if (requiresRemoteCatalog && options.remoteExtensions) {
@@ -1047,7 +1047,6 @@ export function registerMcpToolDiscovery(
     }
 
     const exactPreviewName = canonicalNameByLower.get(normalizedQuery);
-    const isPureGenericPreview = isGenericExtensionListingQuery && !exactPreviewName && !fallbackCall;
     const candidates = exactPreviewName
       ? [[exactPreviewName, previewCatalog.get(exactPreviewName)!] as const]
       : [...previewCatalog.entries()];

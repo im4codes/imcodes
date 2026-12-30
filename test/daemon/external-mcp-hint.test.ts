@@ -466,6 +466,13 @@ describe('external-mcp-catalog-hint fetch & reconciliation', () => {
       expect(noExt?.injectedText).toContain('<cloud-skill-docs');
       expect(noExt?.injectedText).not.toContain(`<${EXTERNAL_MCP_EXTENSIONS_TAG}`);
 
+      // Stripping both catalogs consecutively with missing startupBaseText returns undefined (no injectedText leak)
+      const noBaseBoth = { ...combined, startupBaseText: undefined };
+      const afterFirstStrip = stripUnauthorizedCloudSkillDocs(noBaseBoth);
+      expect(afterFirstStrip).toBeDefined();
+      expect(afterFirstStrip?.startupBaseText).toBe('');
+      expect(stripUnauthorizedExternalMcpExtensions(afterFirstStrip!)).toBeUndefined();
+
       // Pre-send actor/ACL change strips <external-mcp-extensions> before provider.send()
       let capturedPayload: unknown;
       const sendProvider: TransportProvider = {

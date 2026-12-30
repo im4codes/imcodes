@@ -626,9 +626,10 @@ function renderStartupCatalogSections(
     TransportMemoryRecallArtifact,
     'managedSkills' | 'cloudSkillDocsIndex' | 'cloudSkillDocsReplacePrevious' | 'externalMcpExtensionsCatalog' | 'externalMcpExtensionsReplacePrevious'
   >,
+  options: { includeManagedSkills?: boolean } = {},
 ): string[] {
   const sections: string[] = [];
-  if (artifact.managedSkills && artifact.managedSkills.length > 0) {
+  if (options.includeManagedSkills !== false && artifact.managedSkills && artifact.managedSkills.length > 0) {
     const rendered = renderStartupManagedSkillsText(artifact.managedSkills);
     if (rendered) sections.push(rendered);
   }
@@ -730,6 +731,7 @@ function renderStartupBaseText(
     TransportMemoryRecallArtifact,
     'items' | 'managedSkills' | 'startupBaseText' | 'injectedText' | 'cloudSkillDocsIndex' | 'cloudSkillDocsReplacePrevious' | 'externalMcpExtensionsCatalog' | 'externalMcpExtensionsReplacePrevious'
   >,
+  options: { allowLegacyInjectedFallback?: boolean } = {},
 ): string {
   const hasSkills = Boolean(artifact.managedSkills && artifact.managedSkills.length > 0);
   const managedText = hasSkills ? renderStartupManagedSkillsText(artifact.managedSkills!) : '';
@@ -753,14 +755,19 @@ function renderStartupBaseText(
     || artifact.externalMcpExtensionsCatalog
     || artifact.externalMcpExtensionsReplacePrevious,
   );
-  return hasAnyCatalog ? '' : (artifact.injectedText || '');
+  if (options.allowLegacyInjectedFallback === false || hasAnyCatalog) {
+    return '';
+  }
+  return artifact.injectedText || '';
 }
 
 export function composeStartupMemoryArtifact(
   artifact: TransportMemoryRecallArtifact,
+  options: { allowLegacyInjectedFallback?: boolean } = {},
 ): TransportMemoryRecallArtifact {
-  const baseText = renderStartupBaseText(artifact);
-  const catalogSections = renderStartupCatalogSections(artifact);
+  const baseText = renderStartupBaseText(artifact, options);
+  // `baseText` already owns `managedSkills`, so only append the two dynamic catalogs here.
+  const catalogSections = renderStartupCatalogSections(artifact, { includeManagedSkills: false });
   const injectedText = [baseText, ...catalogSections].filter(Boolean).join('\n\n');
   return {
     ...artifact,
@@ -783,7 +790,7 @@ export function stripUnauthorizedExternalMcpExtensions(
   delete rest.externalMcpExtensionsCatalog;
   delete rest.externalMcpExtensionsBinding;
   delete rest.externalMcpExtensionsReplacePrevious;
-  const composed = composeStartupMemoryArtifact(rest);
+  const composed = composeStartupMemoryArtifact(rest, { allowLegacyInjectedFallback: false });
   const hasSkills = Boolean(rest.managedSkills && rest.managedSkills.length > 0);
   if (!composed.injectedText && rest.items.length === 0 && !hasSkills && !rest.cloudSkillDocsIndex) {
     return undefined;
@@ -815,7 +822,7 @@ export function stripUnauthorizedCloudSkillDocs(
   delete rest.cloudSkillDocsIndex;
   delete rest.cloudSkillDocsBinding;
   delete rest.cloudSkillDocsReplacePrevious;
-  const composed = composeStartupMemoryArtifact(rest);
+  const composed = composeStartupMemoryArtifact(rest, { allowLegacyInjectedFallback: false });
   const hasSkills = Boolean(rest.managedSkills && rest.managedSkills.length > 0);
   if (!composed.injectedText && rest.items.length === 0 && !hasSkills && !rest.externalMcpExtensionsCatalog) {
     return undefined;
@@ -833,7 +840,7 @@ export function stripParticipantRestrictedStartupMemory(
     startupBaseText: undefined,
     sourceKind: resolveRecallSourceKind(allowedItems),
   };
-  const composed = composeStartupMemoryArtifact(nextArtifact);
+  const composed = composeStartupMemoryArtifact(nextArtifact, { allowLegacyInjectedFallback: false });
   if (!composed.injectedText && allowedItems.length === 0 && !(startupMemory.managedSkills?.length)) {
     return undefined;
   }

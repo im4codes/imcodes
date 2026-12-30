@@ -1163,8 +1163,10 @@ export class TransportSessionRuntime implements SessionRuntime {
   private _deliveredCloudSkillDocsHadNonEmpty = false;
   private _deliveredCloudSkillDocsByActor = new Map<string, CloudSkillDocsActorDeliveryState>();
   private _deliveredExternalMcpHintByActor = new Map<string, ExternalMcpHintActorDeliveryState>();
-  private _deliveredExternalMcpActorKey: string | null = null;
-  private _deliveredExternalMcpHadNonEmpty = false;
+  // Sticky per-thread audience marker: stays true across empty revocations and
+  // compaction until the underlying provider thread is actually rotated.
+  private _threadExternalMcpActorKey: string | null = null;
+  private _threadExternalMcpInThread = false;
   private _deliveredCloudSkillDocsLegacyFallback: CloudSkillDocsActorDeliveryState | null = null;
   private _hasNonOwnerTurnInThread = false;
   private _deliveredPrivateCloudSkillDocsInThread = false;
@@ -7793,14 +7795,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         }
         const liveOrigin = this.getTurnOriginSummary();
         const liveActorKey = this.resolveCanonicalCloudSkillActorKey(liveOrigin, externalMcpServerId);
-        const threadHasExternalMcp = !this.providerIsolatesCloudDocsHistory() && this._deliveredExternalMcpHadNonEmpty;
-        if (
-          threadHasExternalMcp
-          && (
-            liveOrigin.state === 'mixed'
-            || (this._deliveredExternalMcpActorKey !== null && liveActorKey !== this._deliveredExternalMcpActorKey)
-          )
-        ) {
+        if (!this.isExternalMcpThreadAudienceAllowed(undefined, { liveOrigin, liveActorKey })) {
           externalMcpInvalidatedBeforeSend = true;
           this._skipIdleSilenceWaitOnRetry = true;
           return { valid: false, expectedBinding: null, historyInvalidated: true };
@@ -8320,8 +8315,13 @@ export class TransportSessionRuntime implements SessionRuntime {
             lastVerifiedAt: pendingExternalMcpHintCommit.verifiedAt,
             hadNonEmpty: pendingExternalMcpHintCommit.hadNonEmpty,
           });
-          this._deliveredExternalMcpActorKey = pendingExternalMcpHintCommit.actorKey;
-          this._deliveredExternalMcpHadNonEmpty = pendingExternalMcpHintCommit.hadNonEmpty;
+          // Once a non-empty actor-scoped external MCP catalog enters this thread,
+          // keep the thread audience pinned until real thread rotation (even after
+          // a subsequent empty revocation clears `hadNonEmpty`).
+          if (pendingExternalMcpHintCommit.hadNonEmpty) {
+            this._threadExternalMcpInThread = true;
+            this._threadExternalMcpActorKey = pendingExternalMcpHintCommit.actorKey;
+          }
         }
         if (isSkillsOnlyStartupArtifact(acceptedStartup) || (acceptedStartup.items.length === 0 && hasExternalMcpHintInStartupArtifact(acceptedStartup))) {
           // Delivering Managed Skills / Cloud Skill Docs while memory
@@ -8789,8 +8789,6 @@ export class TransportSessionRuntime implements SessionRuntime {
     this._deliveredCloudSkillDocsHadNonEmpty = false;
     this._deliveredCloudSkillDocsByActor.clear();
     this._deliveredExternalMcpHintByActor.clear();
-    this._deliveredExternalMcpActorKey = null;
-    this._deliveredExternalMcpHadNonEmpty = false;
     this._deliveredCloudSkillDocsLegacyFallback = null;
     if (this._startupMemory && (this._startupMemory.cloudSkillDocsIndex || this._startupMemory.cloudSkillDocsBinding)) {
       this._startupMemory = this._startupMemory ? (stripUnauthorizedCloudSkillDocs(this._startupMemory) ?? null) : null;
@@ -9556,6 +9554,39 @@ export class TransportSessionRuntime implements SessionRuntime {
     return pendingTargetMachineKey(this._activeDispatchEntries[0]);
   }
 
+  private isExternalMcpThreadAudienceAllowed(
+    entries?: readonly PendingTransportMessage[],
+    override?: { liveOrigin?: ReturnType<TransportSessionRuntime['getTurnOriginSummary']>; liveActorKey?: string | null },
+  ): boolean {
+    if (this.providerIsolatesCloudDocsHistory() || !this._threadExternalMcpInThread) {
+      return true;
+    }
+    const serverId = this._serverId?.trim() || getSharedContextRuntimeCredentials()?.serverId?.trim() || '';
+    const hasNonControlEntries = !entries
+      || entries.some((entry) => !entry.peerAudit && !entry.delegationReply && !entry.commandMode);
+    if (!hasNonControlEntries) {
+      return true;
+    }
+    const liveOrigin = override?.liveOrigin ?? this.getTurnOriginSummary();
+    if (liveOrigin.state === 'mixed') {
+      return false;
+    }
+    if (entries) {
+      for (const entry of entries) {
+        if (entry.peerAudit || entry.delegationReply || entry.commandMode) continue;
+        const entryActorKey = this.resolveEntryCloudSkillActorKey(entry, serverId);
+        if (this._threadExternalMcpActorKey !== null && entryActorKey !== this._threadExternalMcpActorKey) {
+          return false;
+        }
+      }
+      return true;
+    }
+    const liveActorKey = override?.liveActorKey !== undefined
+      ? override.liveActorKey
+      : this.resolveCanonicalCloudSkillActorKey(liveOrigin, serverId);
+    return this._threadExternalMcpActorKey === null || liveActorKey === this._threadExternalMcpActorKey;
+  }
+
   private canAppendEntriesToCurrentThread(entries: readonly PendingTransportMessage[]): boolean {
     if (this.hasPendingAskQuestion() && !entries.every((entry) => this.canBypassPendingAskQuestion(entry))) {
       return false;
@@ -9565,6 +9596,9 @@ export class TransportSessionRuntime implements SessionRuntime {
     }
     const activeTarget = this.activeTurnTargetMachineKey();
     if (entries.some((entry) => entry.askAnswer !== true && pendingTargetMachineKey(entry) !== activeTarget)) {
+      return false;
+    }
+    if (!this.isExternalMcpThreadAudienceAllowed(entries)) {
       return false;
     }
     return this.evaluateActiveThreadCloudDocsHistoryValidity(entries).valid;
@@ -9992,8 +10026,8 @@ export class TransportSessionRuntime implements SessionRuntime {
     this._deliveredCloudSkillDocsHadNonEmpty = false;
     this._deliveredCloudSkillDocsByActor.clear();
     this._deliveredExternalMcpHintByActor.clear();
-    this._deliveredExternalMcpActorKey = null;
-    this._deliveredExternalMcpHadNonEmpty = false;
+    this._threadExternalMcpActorKey = null;
+    this._threadExternalMcpInThread = false;
     this._deliveredCloudSkillDocsLegacyFallback = null;
     this._startupMemory = this._startupMemory ? (stripUnauthorizedCloudSkillDocs(this._startupMemory) ?? null) : null;
     this._startupMemory = this._startupMemory ? (stripUnauthorizedExternalMcpExtensions(this._startupMemory) ?? null) : null;
@@ -10031,19 +10065,11 @@ export class TransportSessionRuntime implements SessionRuntime {
     const turnOrigin = this.getTurnOriginSummary();
     const expectedBinding = buildExpectedExternalMcpExtensionsBinding(turnOrigin);
     const cleaned = startupMemory ? (stripUnauthorizedExternalMcpExtensions(startupMemory) ?? null) : null;
-    const providerIsolatesHistory = this.providerIsolatesCloudDocsHistory();
     const actorKey = this.resolveCanonicalCloudSkillActorKey(turnOrigin, serverId);
     const rotateAsShared = this._hasNonOwnerTurnInThread
       || turnOrigin.state === 'participant'
       || turnOrigin.state === 'mixed';
-    if (
-      !providerIsolatesHistory
-      && this._deliveredExternalMcpHadNonEmpty
-      && (
-        turnOrigin.state === 'mixed'
-        || (this._deliveredExternalMcpActorKey !== null && actorKey !== this._deliveredExternalMcpActorKey)
-      )
-    ) {
+    if (!this.isExternalMcpThreadAudienceAllowed(undefined, { liveOrigin: turnOrigin, liveActorKey: actorKey })) {
       return {
         startupMemory: cleaned,
         expectedBinding,

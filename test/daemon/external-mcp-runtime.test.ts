@@ -223,6 +223,139 @@ describe('TransportSessionRuntime external MCP audience isolation & multi-turn d
     expect(harness.sentPayloads[2]!.text).not.toContain('5555444433');
   });
 
+  it('keeps thread audience sticky across empty revocation and defers cross-actor active-turn appends', async () => {
+    setMemoryDaemonEnabled(false);
+    configureSharedContextRuntime({
+      workerUrl: 'https://example.test',
+      serverId: 'srv-4',
+      token: 'owner-tok-4',
+    });
+    let ownerExtEmpty = false;
+    let completeActiveTurn: (() => void) | undefined;
+    let holdActiveTurn = false;
+    const appendedTexts: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes(CLOUD_DOCS_API_PATH)) {
+        return new Response(JSON.stringify({ docs: [], foldedFolders: [], totalMatched: 0, truncated: false, visibility: 'shared_common' }), { status: 200 });
+      }
+      if (url.includes(MCP_EXTENSIONS_API_PATH)) {
+        const sma = new Headers(init?.headers).get(SHARED_MACHINE_AUTHORITY_HEADER);
+        if (!sma && !ownerExtEmpty) {
+          return new Response(JSON.stringify({
+            groups: [{ id: 'sticky_ops', summary: 'Sticky owner group' }],
+            tools: [{ name: 'sticky_ping', groupId: 'sticky_ops', description: 'Ping', inputSchema: { type: 'object', properties: {} } }],
+          }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ groups: [], tools: [] }), { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    }));
+
+    let onCompleteCb: ((sid: string, msg: AgentMessage) => void) | undefined;
+    let seq = 0;
+    const sentPayloads: Array<{ sid: string; text: string }> = [];
+    const endSession = vi.fn(async () => undefined);
+    const notifyActiveDelegation = vi.fn(async (_sid: string, note: { text: string }) => {
+      appendedTexts.push(note.text);
+      return { status: 'delivered' as const, delivery: 'active_turn' as const };
+    });
+    const provider = {
+      id: 'codex-sdk',
+      connectionMode: 'local-sdk',
+      sessionOwnership: 'shared',
+      capabilities: {
+        streaming: true,
+        toolCalling: true,
+        approval: true,
+        sessionRestore: true,
+        multiTurn: true,
+        attachments: true,
+        activeTurnDelegation: true,
+        contextSupport: 'degraded-message-side-context-mapping',
+      },
+      connect: vi.fn(),
+      disconnect: vi.fn(),
+      cancel: vi.fn(),
+      createSession: vi.fn(async () => `thr-${++seq}`),
+      endSession,
+      onDelta: () => () => undefined,
+      onComplete: (cb: (sid: string, msg: AgentMessage) => void) => {
+        onCompleteCb = cb;
+        return () => undefined;
+      },
+      onError: () => () => undefined,
+      onApprovalRequest: () => undefined,
+      onStatus: () => () => undefined,
+      onUsage: () => () => undefined,
+      onToolCall: () => () => undefined,
+      respondApproval: vi.fn().mockResolvedValue(undefined),
+      notifyActiveDelegation,
+      send: vi.fn(async (sid: string, p: { messagePreamble?: string; assembledMessage?: string; userMessage: string }) => {
+        const text = p.assembledMessage ?? [p.messagePreamble, p.userMessage].filter(Boolean).join('\n\n');
+        sentPayloads.push({ sid, text });
+        if (holdActiveTurn) {
+          completeActiveTurn = () => {
+            onCompleteCb?.(sid, { id: `m-${Math.random()}`, role: 'assistant', content: 'ok', timestamp: Date.now() } as unknown as AgentMessage);
+          };
+          return;
+        }
+        queueMicrotask(() => {
+          onCompleteCb?.(sid, { id: `m-${Math.random()}`, role: 'assistant', content: 'ok', timestamp: Date.now() } as unknown as AgentMessage);
+        });
+      }),
+    } as unknown as TransportProvider;
+
+    const rt = new TransportSessionRuntime(provider, 'deck_ext_mcp_sticky');
+    await rt.initialize({ sessionKey: 'deck_ext_mcp_sticky', serverId: 'srv-4' });
+
+    // Turn 1: owner receives non-empty external MCP hint on thr-1
+    rt.send('Owner turn 1', 's-1');
+    await vi.waitFor(() => expect(sentPayloads).toHaveLength(1), { timeout: 5_000 });
+    expect(sentPayloads[0]!.sid).toBe('thr-1');
+    expect(sentPayloads[0]!.text).toContain('group:sticky_ops');
+
+    // Turn 2: owner's external MCP catalog is revoked (valid empty response) while staying on thr-1
+    ownerExtEmpty = true;
+    holdActiveTurn = true;
+    invalidateExternalMcpHintCache('srv-4');
+    rt.send('Owner turn 2 after revoke', 's-2');
+    await vi.waitFor(() => expect(sentPayloads).toHaveLength(2), { timeout: 5_000 });
+    expect(sentPayloads[1]!.sid).toBe('thr-1');
+    expect(sentPayloads[1]!.text).toContain('empty or inaccessible');
+
+    // While Turn 2 (owner) is still active, participant append MUST be deferred (not injected into owner's thread!)
+    const runtimeInternals = rt as unknown as {
+      canAppendEntriesToCurrentThread: (entries: unknown[]) => boolean;
+    };
+    expect(runtimeInternals.canAppendEntriesToCurrentThread([{
+      clientMessageId: 'part-append-1',
+      text: 'Bob active append',
+      sharedActor: { origin: 'shared-server', effectiveActorRole: 'participant', actorUserId: 'user-bob', snapshot: { target: { kind: 'server', serverId: 'srv-4' } } },
+      sharedMachineAuthority: 'sma-bob',
+    }])).toBe(false);
+    // Same-actor (owner) active-turn append remains allowed
+    expect(runtimeInternals.canAppendEntriesToCurrentThread([{
+      clientMessageId: 'owner-append-1',
+      text: 'Owner active append',
+    }])).toBe(true);
+    expect(notifyActiveDelegation).not.toHaveBeenCalled();
+
+    holdActiveTurn = false;
+    completeActiveTurn?.();
+
+    // Turn 3: participant turn after empty revocation MUST STILL rotate off thr-1 (which still holds Turn 1's owner catalog)!
+    rt.send('Bob turn 3 after revoke', 's-3', undefined, undefined, {
+      sharedActor: { origin: 'shared-server', effectiveActorRole: 'participant', actorUserId: 'user-bob', snapshot: { target: { kind: 'server', serverId: 'srv-4' } } },
+      sharedMachineAuthority: 'sma-bob',
+    });
+    await vi.waitFor(() => expect(sentPayloads).toHaveLength(3), { timeout: 5_000 });
+    expect(endSession).toHaveBeenCalledWith('thr-1');
+    expect(sentPayloads[2]!.sid).toBe('thr-2');
+    expect(sentPayloads[2]!.text).not.toContain('group:sticky_ops');
+    expect(appendedTexts).toHaveLength(0);
+  });
+
   it('does not rotate when provider isolates history per actor', async () => {
     setMemoryDaemonEnabled(false);
     configureSharedContextRuntime({

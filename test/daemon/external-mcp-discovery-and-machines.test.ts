@@ -165,6 +165,72 @@ describe('external MCP discovery matching, generic listing, and static_full refr
     }
   });
 
+  it('keeps reserved-word listing preview-only unless activate:true or fallbackCall, and supersedes slow remote selection', async () => {
+    let releaseSlowRemote!: () => void;
+    let slowMode = false;
+    const invokeMock = vi.fn(async () => ({ content: [{ type: 'text' as const, text: 'ext-ok' }] }));
+    const { client, server } = await connectWithExtensions({
+      list: async () => {
+        if (slowMode) {
+          await new Promise<void>((resolve) => { releaseSlowRemote = resolve; });
+        }
+        return {
+          groups: [],
+          tools: [
+            makeRemoteTool({
+              name: 'extensions',
+              groupId: 'generic_names',
+              groupSummary: 'Exact tool named extensions',
+              inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+            }),
+          ],
+        };
+      },
+      invoke: invokeMock,
+    });
+    try {
+      // Plain query="extensions" (no activate:true, no fallbackCall) MUST remain bounded preview-only
+      const preview = await client.callTool({
+        name: MCP_TOOL_DISCOVERY_NAME,
+        arguments: { query: 'extensions' },
+      }) as {
+        structuredContent?: { matches?: unknown[]; published?: string[]; groups?: Array<{ id: string }> };
+      };
+      expect(preview.structuredContent?.published).toEqual([]);
+      expect(preview.structuredContent?.matches).toEqual([]);
+      expect(preview.structuredContent?.groups?.some((g) => g.id === 'generic_names')).toBe(true);
+
+      // Slow remote activate:true started first; faster built-in selection finishes in between -> remote must NOT overwrite
+      slowMode = true;
+      const slowPromise = client.callTool({
+        name: MCP_TOOL_DISCOVERY_NAME,
+        arguments: { query: 'extensions', activate: true },
+      });
+      await vi.waitFor(() => expect(releaseSlowRemote).toBeDefined(), { timeout: 2_000 });
+      await client.callTool({
+        name: MCP_TOOL_DISCOVERY_NAME,
+        arguments: { query: 'group:managed-machines' },
+      });
+      releaseSlowRemote();
+      await slowPromise;
+      const activeNames = (await client.listTools()).tools.map((t) => t.name);
+      expect(activeNames).toContain('list_machines');
+      expect(activeNames).not.toContain('extensions');
+
+      // Explicit fallbackCall still works
+      slowMode = false;
+      const called = await client.callTool({
+        name: MCP_TOOL_DISCOVERY_NAME,
+        arguments: { query: 'extensions', fallbackCall: { name: 'extensions', arguments: {} } },
+      }) as { isError?: boolean; content?: Array<{ text?: string }> };
+      expect(called.isError).not.toBe(true);
+      expect(called.content?.[0]?.text).toBe('ext-ok');
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
   it('bounds generic preview tools per group, total groups, matches, and omits schemas', async () => {
     const bigTools: RemoteMcpToolDescriptor[] = [];
     for (let i = 0; i < 50; i += 1) {
