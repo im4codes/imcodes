@@ -303,6 +303,7 @@ private final class NativeQrScannerViewController: UIViewController, AVCaptureMe
 
     private let sessionQueue = DispatchQueue(label: "com.im.codes.qr-scanner.session")
     private let captureSession = AVCaptureSession()
+    private let stateLock = NSLock()
     private var previewLayer: AVCaptureVideoPreviewLayer?
     private var videoDevice: AVCaptureDevice?
     private var rotationCoordinator: Any?
@@ -346,8 +347,80 @@ private final class NativeQrScannerViewController: UIViewController, AVCaptureMe
     }
 
     deinit {
-        removeObservers()
-        stopSessionAndTorch()
+        let center = NotificationCenter.default
+        if let backgroundObserver {
+            center.removeObserver(backgroundObserver)
+            self.backgroundObserver = nil
+        }
+        if let foregroundObserver {
+            center.removeObserver(foregroundObserver)
+            self.foregroundObserver = nil
+        }
+        if let runtimeErrorObserver {
+            center.removeObserver(runtimeErrorObserver)
+            self.runtimeErrorObserver = nil
+        }
+        let teardownState = takeTeardownState()
+        Self.teardownCaptureAndTorch(
+            device: teardownState.device,
+            turnOffTorch: teardownState.turnOffTorch,
+            captureSession: captureSession,
+            on: sessionQueue
+        )
+    }
+
+    private func currentVideoDevice() -> AVCaptureDevice? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return videoDevice
+    }
+
+    private func setVideoDevice(_ device: AVCaptureDevice?) {
+        stateLock.lock()
+        videoDevice = device
+        stateLock.unlock()
+    }
+
+    private func currentTorchOn() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return isTorchOn
+    }
+
+    private func setTorchOn(_ enabled: Bool) {
+        stateLock.lock()
+        isTorchOn = enabled
+        stateLock.unlock()
+    }
+
+    private func takeTeardownState() -> (device: AVCaptureDevice?, turnOffTorch: Bool) {
+        stateLock.lock()
+        let device = videoDevice
+        let turnOffTorch = isTorchOn
+        isTorchOn = false
+        stateLock.unlock()
+        return (device, turnOffTorch)
+    }
+
+    private static func teardownCaptureAndTorch(
+        device: AVCaptureDevice?,
+        turnOffTorch: Bool,
+        captureSession: AVCaptureSession,
+        on queue: DispatchQueue
+    ) {
+        queue.async {
+            if turnOffTorch, let device, device.hasTorch {
+                if (try? device.lockForConfiguration()) != nil {
+                    if device.isTorchModeSupported(.off) {
+                        device.torchMode = .off
+                    }
+                    device.unlockForConfiguration()
+                }
+            }
+            if captureSession.isRunning {
+                captureSession.stopRunning()
+            }
+        }
     }
 
     override var preferredStatusBarStyle: UIStatusBarStyle {
@@ -569,7 +642,7 @@ private final class NativeQrScannerViewController: UIViewController, AVCaptureMe
             self.captureSession.startRunning()
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                if let device = self.videoDevice, let preview = self.previewLayer {
+                if let device = self.currentVideoDevice(), let preview = self.previewLayer {
                     if #available(iOS 17.0, *) {
                         self.rotationCoordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: preview)
                     }
@@ -593,7 +666,7 @@ private final class NativeQrScannerViewController: UIViewController, AVCaptureMe
         guard let device = NativeQrScannerPlugin.selectBackCameraDevice() else {
             return false
         }
-        videoDevice = device
+        setVideoDevice(device)
 
         if (try? device.lockForConfiguration()) != nil {
             if device.isFocusModeSupported(.continuousAutoFocus) {
@@ -638,21 +711,32 @@ private final class NativeQrScannerViewController: UIViewController, AVCaptureMe
         }
     }
 
+    private func updateTorchButtonImage(enabled: Bool) {
+        guard Thread.isMainThread else { return }
+        var config = torchButton.configuration
+        config?.image = UIImage(systemName: enabled ? "flashlight.on.fill" : "flashlight.off.fill")
+        torchButton.configuration = config
+    }
+
     private func stopSessionAndTorch() {
-        setTorch(enabled: false)
-        sessionQueue.async { [captureSession] in
-            if captureSession.isRunning {
-                captureSession.stopRunning()
-            }
-        }
+        let teardownState = takeTeardownState()
+        updateTorchButtonImage(enabled: false)
+        Self.teardownCaptureAndTorch(
+            device: teardownState.device,
+            turnOffTorch: teardownState.turnOffTorch,
+            captureSession: captureSession,
+            on: sessionQueue
+        )
     }
 
     private func setTorch(enabled: Bool) {
-        guard let device = videoDevice, device.hasTorch else {
-            isTorchOn = false
+        guard let device = currentVideoDevice(), device.hasTorch else {
+            setTorchOn(false)
+            updateTorchButtonImage(enabled: false)
             return
         }
         let targetOn = enabled
+        setTorchOn(targetOn)
         sessionQueue.async {
             guard (try? device.lockForConfiguration()) != nil else { return }
             defer { device.unlockForConfiguration() }
@@ -662,13 +746,7 @@ private final class NativeQrScannerViewController: UIViewController, AVCaptureMe
                 device.torchMode = .off
             }
         }
-        isTorchOn = targetOn
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            var config = self.torchButton.configuration
-            config?.image = UIImage(systemName: targetOn ? "flashlight.on.fill" : "flashlight.off.fill")
-            self.torchButton.configuration = config
-        }
+        updateTorchButtonImage(enabled: targetOn)
     }
 
     private func finish(with outcome: NativeQrScanOutcome) {
@@ -688,7 +766,7 @@ private final class NativeQrScannerViewController: UIViewController, AVCaptureMe
     }
 
     @objc private func handleTorchTapped() {
-        setTorch(enabled: !isTorchOn)
+        setTorch(enabled: !currentTorchOn())
     }
 
     func metadataOutput(
