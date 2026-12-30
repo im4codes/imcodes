@@ -178,13 +178,26 @@ describe('ChatView date and slash-number plain text regression', () => {
       ' /stop /tmp/b.txt',
       ' /stop 文件：/tmp/c.txt',
       ' /30预付，文件：/tmp/d.txt',
+      '/home/user/Docs (old)/report.pdf',
+      '/tmp/备份（旧）/报告.pdf',
+      '/tmp/Build[1]/main.ts',
     ].join('\n');
     const mixed = render(<ChatMarkdown text={mixedMd} onPathClick={onPathClick} />);
     const links = Array.from(mixed.container.querySelectorAll('.chat-path-link'));
-    expect(links.map((n) => n.textContent)).toEqual(['/tmp/a.txt', '/var/log/app.log', '/tmp/b.txt', '/tmp/c.txt', '/tmp/d.txt']);
+    const expected = [
+      '/tmp/a.txt',
+      '/var/log/app.log',
+      '/tmp/b.txt',
+      '/tmp/c.txt',
+      '/tmp/d.txt',
+      '/home/user/Docs (old)/report.pdf',
+      '/tmp/备份（旧）/报告.pdf',
+      '/tmp/Build[1]/main.ts',
+    ];
+    expect(links.map((n) => n.textContent)).toEqual(expected);
     for (const link of links) {
       fireEvent.click(link);
     }
-    expect(onPathClick.mock.calls.map((args) => args[0])).toEqual(['/tmp/a.txt', '/var/log/app.log', '/tmp/b.txt', '/tmp/c.txt', '/tmp/d.txt']);
+    expect(onPathClick.mock.calls.map((args) => args[0])).toEqual(expected);
   });
 });

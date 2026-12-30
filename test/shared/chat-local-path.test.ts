@@ -327,5 +327,14 @@ describe('shared/chat-local-path domain, version, and file filtering', () => {
     expect(findChatFileReferencesInText('𠮷.00')).toEqual([]);
     expect(findChatFileReferencesInText('𠮷/30.00 /tmp/a.txt').map((m) => m.path)).toEqual(['/tmp/a.txt']);
     expect(findChatFileReferencesInText('𠮷.00 /tmp/a.txt').map((m) => m.path)).toEqual(['/tmp/a.txt']);
+    // Directory names ending with closing parens/brackets must remain intact as full paths.
+    for (const fullPath of [
+      '/home/user/Docs (old)/report.pdf',
+      '/tmp/备份（旧）/报告.pdf',
+      '/tmp/Build[1]/main.ts',
+    ]) {
+      expect(findChatFileReferencesInText(fullPath).map((m) => m.path), fullPath).toEqual([fullPath]);
+      expect(extractChatFileReferences(fullPath), `extract:${fullPath}`).toEqual([fullPath]);
+    }
   });
 });

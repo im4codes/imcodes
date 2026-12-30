@@ -1080,7 +1080,7 @@ export function findMarkdownLocalFileLinkSpans(
 const FILE_REFERENCE_BOUNDARY = '(?=$|[\\s`,;!?，。；！？、\'"”’）】》」』\\0]|\\.(?:\\s|$))';
 const ROOTED_LEFT_BOUNDARY = '(?<![\\w\\p{L}\\p{N}.:/\\\\~\\-])';
 export const ROOTED_FILE_REFERENCE_RE = new RegExp(`${ROOTED_LEFT_BOUNDARY}(?:file:\\/\\/(?:localhost)?\\/|[A-Za-z]:[/\\\\]|~[/\\\\]|\\.{1,2}[/\\\\]|\\/)(?!\\s)[^\`\\r\\n\\0<>"|]{0,512}?\\.[\\p{L}\\p{N}]{1,10}(?::\\d+(?::\\d+)?)?${FILE_REFERENCE_BOUNDARY}`, 'giu');
-const INNER_EXPLICIT_PATH_START_RE = /[\s（(【\[「『）)】\]」』》'"”’：，。；！？、,;=＝](file:\/\/(?:localhost)?\/|[A-Za-z]:[/\\]|~[/\\]|\.{1,2}[/\\]|\/(?!\s))/giu;
+const INNER_EXPLICIT_PATH_START_RE = /[\s（(【\[「『：，。；！？、,;=](file:\/\/(?:localhost)?\/|[A-Za-z]:[/\\]|~[/\\]|\.{1,2}[/\\]|\/(?!\s))/giu;
 
 /**
  * Find the earliest offset strictly inside `raw` where a separate explicit local path begins
