@@ -17,6 +17,10 @@ use imcodes_local_automation::keyword_watcher::{KeywordWatcherState, RuleEvaluat
 use imcodes_local_automation::ocr::default_ocr_engine;
 use imcodes_local_automation::phone::android::AndroidBackend;
 use imcodes_local_automation::phone::ios::IosBackend;
+use imcodes_local_automation::phone::ios_remote_pairing::{
+    default_pairing_data_dir, probe_remotepairing_handshake, IosWifiPairMode,
+    IosWifiPairingResult, DEFAULT_HOST_NAME, DEFAULT_PAIRING_TIMEOUT,
+};
 use imcodes_local_automation::phone::{
     has_unmatched_enabled_rule, should_refresh_phones, PhoneBackend, PhoneDeviceInfo,
 };
@@ -38,13 +42,14 @@ fn print_usage() {
     eprintln!(
         "Usage:\n  \
          imcodes-local-automation devices bluetooth --json\n  \
-         imcodes-local-automation devices phones --json\n  \
+         imcodes-local-automation devices phones [--data-dir <path>] --json\n  \
+         imcodes-local-automation pair ios-wifi [--device <udid>] [--mode auto|usb|wireless] [--timeout-sec 60] [--data-dir <path>] [--host-name <name>] [--probe-addr <ip:port>] [--json]\n  \
          imcodes-local-automation config get --config <path>\n  \
          imcodes-local-automation config set --config <path> --stdin\n  \
          imcodes-local-automation rule upsert --config <path> --stdin\n  \
          imcodes-local-automation rule delete --config <path> --id <ruleId>\n  \
          imcodes-local-automation lock-pc\n  \
-         imcodes-local-automation serve --config <path> [--ocr-bin <path>] [--unlock-token-env <ENV>] [--unlock-proof-secret-env <ENV>] [--edge-url <url>]"
+         imcodes-local-automation serve --config <path> [--data-dir <path>] [--ocr-bin <path>] [--unlock-token-env <ENV>] [--unlock-proof-secret-env <ENV>] [--edge-url <url>]"
     );
 }
 
@@ -133,6 +138,7 @@ async fn main() {
 
     let result = match args[0].as_str() {
         "devices" => handle_devices(&args[1..]).await,
+        "pair" => handle_pair(&args[1..]).await,
         "config" => handle_config(&args[1..]),
         "rule" => handle_rule(&args[1..]),
         "lock-pc" => screen_lock::lock_pc(),
@@ -158,14 +164,99 @@ async fn handle_devices(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "phones" => {
+            let data_dir = flag_value(args, "--data-dir")
+                .map(PathBuf::from)
+                .unwrap_or_else(default_pairing_data_dir);
             let android: Arc<dyn PhoneBackend> = Arc::new(AndroidBackend::default());
-            let ios: Arc<dyn PhoneBackend> = Arc::new(IosBackend::new());
+            let ios: Arc<dyn PhoneBackend> = Arc::new(IosBackend::with_data_dir(data_dir));
             let devices = list_all_phones(&android, &ios).await;
             println!("{}", serde_json::to_string_pretty(&devices).map_err(|e| e.to_string())?);
             Ok(())
         }
         other => Err(format!("unknown devices target '{other}'")),
     }
+}
+
+fn parse_ios_wifi_pair_mode(raw: &str) -> Result<IosWifiPairMode, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(IosWifiPairMode::Auto),
+        "usb" => Ok(IosWifiPairMode::Usb),
+        "wireless" => Ok(IosWifiPairMode::Wireless),
+        other => Err(format!("invalid --mode '{other}' (expected auto|usb|wireless)")),
+    }
+}
+
+fn pair_mode_label(mode: IosWifiPairMode) -> &'static str {
+    match mode {
+        IosWifiPairMode::Auto => "auto",
+        IosWifiPairMode::Usb => "usb",
+        IosWifiPairMode::Wireless => "wireless",
+    }
+}
+
+async fn handle_pair(args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    if sub != "ios-wifi" {
+        return Err(format!("unknown pair target '{sub}' (expected ios-wifi)"));
+    }
+    let json_mode = args.iter().any(|a| a == "--json");
+    let host_name = flag_value(args, "--host-name");
+    if let Some(raw_addr) = flag_value(args, "--probe-addr") {
+        let addr: std::net::SocketAddr = raw_addr
+            .parse()
+            .map_err(|e| format!("invalid --probe-addr '{raw_addr}': {e}"))?;
+        let host = host_name.as_deref().unwrap_or(DEFAULT_HOST_NAME);
+        let info = probe_remotepairing_handshake(addr, host).await?;
+        println!("{}", serde_json::to_string_pretty(&info).map_err(|e| e.to_string())?);
+        return Ok(());
+    }
+
+    let device_id = flag_value(args, "--device");
+    let mode = match flag_value(args, "--mode") {
+        Some(raw) => parse_ios_wifi_pair_mode(&raw)?,
+        None => IosWifiPairMode::Auto,
+    };
+    let timeout_sec = match flag_value(args, "--timeout-sec") {
+        Some(raw) => raw
+            .parse::<u64>()
+            .map_err(|e| format!("invalid --timeout-sec '{raw}': {e}"))?
+            .clamp(5, 300),
+        None => DEFAULT_PAIRING_TIMEOUT.as_secs(),
+    };
+    let data_dir = flag_value(args, "--data-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_pairing_data_dir);
+
+    let ios = IosBackend::with_data_dir(data_dir);
+    let res = ios
+        .pair_ios_wifi(
+            device_id.as_deref(),
+            mode,
+            Duration::from_secs(timeout_sec),
+            host_name.as_deref(),
+            move |pin| {
+                if json_mode {
+                    let line = serde_json::json!({
+                        "event": "pin",
+                        "pin": pin,
+                    });
+                    println!("{line}");
+                } else {
+                    eprintln!("Enter this pairing PIN on your iPhone: {pin}");
+                }
+            },
+        )
+        .await?;
+
+    if json_mode {
+        println!("{}", serde_json::to_string(&res).map_err(|e| e.to_string())?);
+    } else {
+        println!(
+            "Paired iOS device {} via {} ({})",
+            res.udid, res.mode, res.pairing_file
+        );
+    }
+    Ok(())
 }
 
 fn handle_config(args: &[String]) -> Result<(), String> {
@@ -234,6 +325,9 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
     let cfg_path = PathBuf::from(
         flag_value(args, "--config").ok_or_else(|| "missing --config <path>".to_string())?,
     );
+    let data_dir = flag_value(args, "--data-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_pairing_data_dir);
     let ocr_bin = flag_value(args, "--ocr-bin").map(PathBuf::from);
     let edge_panel_url =
         flag_value(args, "--edge-url").unwrap_or_else(|| DEFAULT_EDGE_PANEL_BASE_URL.to_string());
@@ -249,7 +343,7 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
     let mut cfg = load_config(&cfg_path).map_err(|e| e.to_string())?;
     let ocr = default_ocr_engine(ocr_bin.as_deref());
     let android: Arc<dyn PhoneBackend> = Arc::new(AndroidBackend::default());
-    let ios_raw = Arc::new(IosBackend::new());
+    let ios_raw = Arc::new(IosBackend::with_data_dir(data_dir));
     let ios: Arc<dyn PhoneBackend> = ios_raw.clone();
     let mut phones: HashMap<PhonePlatform, Arc<dyn PhoneBackend>> = HashMap::new();
     phones.insert(PhonePlatform::Android, android.clone());
@@ -300,6 +394,12 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
     let mut last_lock_check = Instant::now();
     let mut last_rule_poll: HashMap<String, Instant> = HashMap::new();
     let mut rule_statuses: HashMap<String, RuleStatus> = HashMap::new();
+    let (pair_done_tx, mut pair_done_rx) = mpsc::unbounded_channel::<(
+        Option<String>,
+        String,
+        Result<IosWifiPairingResult, String>,
+    )>();
+    let mut active_pair_task: Option<tokio::task::JoinHandle<()>> = None;
     const PHONE_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
     const PC_LOCK_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -450,9 +550,114 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                         let results = execute_actions(&actions, &ctx, &host).await;
                         emit_event(&ev_tx, RpcEvent::ActionResult { id, trigger: "manual_test".into(), results });
                     }
+                    RpcCommand::PairIosWifi {
+                        id,
+                        device_id,
+                        mode,
+                        timeout_sec,
+                        host_name,
+                    } => {
+                        if active_pair_task.as_ref().map(|h| !h.is_finished()).unwrap_or(false) {
+                            emit_event(
+                                &ev_tx,
+                                RpcEvent::Ack {
+                                    id,
+                                    ok: false,
+                                    error: Some("ios_wifi_pairing_in_progress".into()),
+                                },
+                            );
+                            continue;
+                        }
+                        let mode_str = pair_mode_label(mode).to_string();
+                        let timeout = Duration::from_secs(
+                            timeout_sec
+                                .unwrap_or_else(|| DEFAULT_PAIRING_TIMEOUT.as_secs())
+                                .clamp(5, 300),
+                        );
+                        emit_event(
+                            &ev_tx,
+                            RpcEvent::IosWifiPairingStatus {
+                                id: id.clone(),
+                                udid: device_id.clone(),
+                                mode: mode_str.clone(),
+                                status: "started".into(),
+                                pin: None,
+                                error: None,
+                            },
+                        );
+                        let ios_pair = ios_raw.clone();
+                        let ev_pin = ev_tx.clone();
+                        let done_tx = pair_done_tx.clone();
+                        let id_task = id.clone();
+                        let udid_task = device_id.clone();
+                        let mode_pin = mode_str.clone();
+                        let mode_done = mode_str.clone();
+                        active_pair_task = Some(tokio::spawn(async move {
+                            let id_pin = id_task.clone();
+                            let udid_pin = udid_task.clone();
+                            let res = ios_pair
+                                .pair_ios_wifi(
+                                    udid_task.as_deref(),
+                                    mode,
+                                    timeout,
+                                    host_name.as_deref(),
+                                    move |pin| {
+                                        emit_event(
+                                            &ev_pin,
+                                            RpcEvent::IosWifiPairingStatus {
+                                                id: id_pin,
+                                                udid: udid_pin,
+                                                mode: mode_pin,
+                                                status: "pin_ready".into(),
+                                                pin: Some(pin),
+                                                error: None,
+                                            },
+                                        );
+                                    },
+                                )
+                                .await;
+                            let _ = done_tx.send((id_task, mode_done, res));
+                        }));
+                    }
                     RpcCommand::Shutdown { id } => {
                         emit_event(&ev_tx, RpcEvent::Ack { id, ok: true, error: None });
                         break;
+                    }
+                }
+            }
+            Some((id, mode_str, pair_res)) = pair_done_rx.recv() => {
+                active_pair_task = None;
+                match pair_res {
+                    Ok(res) => {
+                        emit_event(
+                            &ev_tx,
+                            RpcEvent::IosWifiPairingStatus {
+                                id: id.clone(),
+                                udid: Some(res.udid),
+                                mode: res.mode,
+                                status: "paired".into(),
+                                pin: res.pin,
+                                error: None,
+                            },
+                        );
+                        phone_devices = list_all_phones(&android, &ios).await;
+                        last_phone_refresh = Instant::now();
+                        emit_event(&ev_tx, RpcEvent::PhoneDevices { id: None, devices: phone_devices.clone() });
+                        emit_event(&ev_tx, RpcEvent::Ack { id, ok: true, error: None });
+                    }
+                    Err(err) => {
+                        emit_event(
+                            &ev_tx,
+                            RpcEvent::IosWifiPairingStatus {
+                                id: id.clone(),
+                                udid: None,
+                                mode: mode_str,
+                                status: "failed".into(),
+                                pin: None,
+                                error: Some(err.clone()),
+                            },
+                        );
+                        emit_event(&ev_tx, RpcEvent::Ack { id, ok: false, error: Some(err) });
                     }
                 }
             }
@@ -594,9 +799,6 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                                 && rule.device_id.as_deref().map(|id| id == d.id).unwrap_or(true)
                         });
                         let err_msg = match disconnected_match {
-                            Some(d) if d.status.as_deref() == Some("usb_required_for_touch") => {
-                                "usb_required_for_touch".to_string()
-                            }
                             Some(d) => d
                                 .status
                                 .clone()
@@ -716,6 +918,10 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
         }
     }
 
+    if let Some(handle) = active_pair_task.take() {
+        handle.abort();
+        let _ = handle.await;
+    }
     ios_raw.shutdown().await;
     drop(host);
     drop(ev_tx);

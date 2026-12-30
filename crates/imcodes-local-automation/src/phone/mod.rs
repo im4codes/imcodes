@@ -3,6 +3,7 @@
 pub mod android;
 pub mod ios;
 pub mod ios_coredevice;
+pub mod ios_remote_pairing;
 pub mod orientation;
 pub mod xml_tree;
 

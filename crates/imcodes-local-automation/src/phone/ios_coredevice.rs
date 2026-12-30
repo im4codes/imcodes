@@ -15,13 +15,16 @@
 //! [`crate::phone::orientation::map_visual_norm_to_portrait_digitizer`].
 
 use crate::config::PhoneGestureKind;
+use crate::phone::ios_remote_pairing::connect_wifi_rsd_tunnel;
 use crate::phone::orientation::{
     directional_gesture_norm, infer_ios_logical_portrait_size,
     map_visual_norm_to_portrait_digitizer, norm_to_u16_digitizer, orientation_from_dimensions,
     ScreenOrientation,
 };
 use crate::phone::parse_png_dimensions;
-use idevice::provider::UsbmuxdProvider;
+use idevice::pairing_file::PairingFile;
+use idevice::provider::{IdeviceProvider, TcpProvider, UsbmuxdProvider};
+use idevice::remote_pairing::RpPairingFile;
 use idevice::services::core_device::display_stream::{
     build_screen_audio_offer, build_screen_video_offer, build_start_audio_parameters,
     build_start_video_parameters, CallInfoBlob, DisplayServiceClient,
@@ -36,13 +39,104 @@ use idevice::services::core_device::{
 use idevice::services::core_device_proxy::CoreDeviceProxy;
 use idevice::services::rsd::RsdHandshake;
 use idevice::tcp::handle::AdapterHandle;
-use idevice::{IdeviceService, ReadWrite, RemoteXpcClient, RsdService};
+use idevice::{Idevice, IdeviceError, IdeviceService, ReadWrite, RemoteXpcClient, RsdService};
 use std::collections::HashMap;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
+
+/// Transport used to establish a CoreDevice RSD session:
+/// - `Usb`: `CoreDeviceProxy` over `usbmuxd` (USB cable)
+/// - `WifiRemotePairing`: pure-Rust TLS-PSK `CdTunnel` over `_remotepairing._tcp` (no USB)
+#[derive(Debug, Clone)]
+pub enum CoreDeviceTransport {
+    Usb(UsbmuxdProvider),
+    WifiRemotePairing {
+        addr: SocketAddr,
+        pairing_file: RpPairingFile,
+        sending_host: String,
+    },
+}
+
+impl CoreDeviceTransport {
+    pub fn endpoint_key(&self) -> String {
+        match self {
+            Self::Usb(p) => format!("usb:{}", p.device_id),
+            Self::WifiRemotePairing { addr, .. } => format!("wifi-rp:{addr}"),
+        }
+    }
+
+    pub fn is_wifi(&self) -> bool {
+        matches!(self, Self::WifiRemotePairing { .. })
+    }
+}
+
+/// Transport-agnostic iOS lockdownd / classic service provider (USB `usbmuxd` or Wi-Fi TCP).
+#[derive(Debug)]
+pub enum IosProvider {
+    Usb(UsbmuxdProvider),
+    Wifi(TcpProvider),
+}
+
+impl Clone for IosProvider {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Usb(p) => Self::Usb(p.clone()),
+            Self::Wifi(p) => Self::Wifi(TcpProvider {
+                addr: p.addr,
+                scope_id: p.scope_id,
+                pairing_file: p.pairing_file.clone(),
+                label: p.label.clone(),
+            }),
+        }
+    }
+}
+
+impl IosProvider {
+    pub fn is_wifi(&self) -> bool {
+        matches!(self, Self::Wifi(_))
+    }
+
+    pub fn endpoint_key(&self) -> String {
+        match self {
+            Self::Usb(p) => format!("usb:{}", p.device_id),
+            Self::Wifi(p) => format!("wifi:{}:{}", p.addr, p.scope_id.unwrap_or(0)),
+        }
+    }
+}
+
+impl IdeviceProvider for IosProvider {
+    fn connect(
+        &self,
+        port: u16,
+    ) -> Pin<Box<dyn Future<Output = Result<Idevice, IdeviceError>> + Send>> {
+        match self {
+            Self::Usb(p) => p.connect(port),
+            Self::Wifi(p) => p.connect(port),
+        }
+    }
+
+    fn label(&self) -> &str {
+        match self {
+            Self::Usb(p) => p.label(),
+            Self::Wifi(p) => p.label(),
+        }
+    }
+
+    fn get_pairing_file(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<PairingFile, IdeviceError>> + Send>> {
+        match self {
+            Self::Usb(p) => p.get_pairing_file(),
+            Self::Wifi(p) => p.get_pairing_file(),
+        }
+    }
+}
 
 const RSD_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(6);
 const RSD_OP_TIMEOUT: Duration = Duration::from_secs(12);
@@ -286,22 +380,34 @@ struct CoreDeviceSession {
     adapter: AdapterHandle,
     handshake: RsdHandshake,
     caps: CoreDeviceCaps,
+    endpoint_key: String,
     auth_gate: Option<DisplayAuthGate>,
     last_used: Instant,
     cached_orientation: Option<(ScreenOrientation, (u32, u32), Instant)>,
 }
 
 impl CoreDeviceSession {
-    async fn connect(provider: UsbmuxdProvider) -> Result<Self, String> {
-        let proxy = tokio::time::timeout(RSD_HANDSHAKE_TIMEOUT, CoreDeviceProxy::connect(&provider))
-            .await
-            .map_err(|_| "ios_coredevice_proxy_timeout".to_string())?
-            .map_err(|e| format!("ios_coredevice_proxy_failed: {e}"))?;
-        let rsd_port = proxy.tunnel_info().server_rsd_port;
-        let software_tunnel = proxy
-            .create_software_tunnel()
-            .map_err(|e| format!("ios_coredevice_tunnel_failed: {e}"))?;
-        let mut adapter = software_tunnel.to_async_handle();
+    async fn connect(transport: CoreDeviceTransport) -> Result<Self, String> {
+        let endpoint_key = transport.endpoint_key();
+        let (mut adapter, rsd_port) = match transport {
+            CoreDeviceTransport::Usb(provider) => {
+                let proxy =
+                    tokio::time::timeout(RSD_HANDSHAKE_TIMEOUT, CoreDeviceProxy::connect(&provider))
+                        .await
+                        .map_err(|_| "ios_coredevice_proxy_timeout".to_string())?
+                        .map_err(|e| format!("ios_coredevice_proxy_failed: {e}"))?;
+                let rsd_port = proxy.tunnel_info().server_rsd_port;
+                let software_tunnel = proxy
+                    .create_software_tunnel()
+                    .map_err(|e| format!("ios_coredevice_tunnel_failed: {e}"))?;
+                (software_tunnel.to_async_handle(), rsd_port)
+            }
+            CoreDeviceTransport::WifiRemotePairing {
+                addr,
+                mut pairing_file,
+                sending_host,
+            } => connect_wifi_rsd_tunnel(addr, &mut pairing_file, &sending_host).await?,
+        };
         let rsd_stream = tokio::time::timeout(RSD_HANDSHAKE_TIMEOUT, adapter.connect(rsd_port))
             .await
             .map_err(|_| "ios_coredevice_rsd_connect_timeout".to_string())?
@@ -315,6 +421,7 @@ impl CoreDeviceSession {
             adapter,
             handshake,
             caps,
+            endpoint_key,
             auth_gate: None,
             last_used: Instant::now(),
             cached_orientation: None,
@@ -624,6 +731,29 @@ impl CoreDeviceSessionManager {
         self.last_orientations.lock().ok()?.get(udid).copied()
     }
 
+    /// Update the cached orientation from a screenshot PNG's dimensions when a fallback
+    /// backend (e.g. `devicectl`, `screenshotr`, or WDA) supplied the image.
+    pub fn record_orientation_from_png(&self, udid: &str, png: &[u8]) {
+        if let Some((w, h)) = parse_png_dimensions(png) {
+            let inferred = orientation_from_dimensions(w, h);
+            if let Ok(mut map) = self.last_orientations.lock() {
+                let next = match map.get(udid).copied() {
+                    Some(prev) if prev.is_landscape() == inferred.is_landscape() => prev,
+                    _ => inferred,
+                };
+                map.insert(udid.to_string(), next);
+            }
+        }
+    }
+
+    /// Shut down and remove any cached CoreDevice session for `udid` (e.g. on Wi-Fi drop/IP change).
+    pub async fn evict_session(&self, udid: &str) {
+        let removed = self.sessions.lock().await.remove(udid);
+        if let Some(session) = removed {
+            session.shutdown().await;
+        }
+    }
+
     fn record_orientation(&self, udid: &str, session: &CoreDeviceSession) {
         if let Some((orient, _, _)) = session.cached_orientation {
             if let Ok(mut map) = self.last_orientations.lock() {
@@ -651,14 +781,18 @@ impl CoreDeviceSessionManager {
     async fn checkout_or_connect(
         &self,
         udid: &str,
-        provider: UsbmuxdProvider,
+        transport: CoreDeviceTransport,
     ) -> Result<CoreDeviceSession, String> {
+        let wanted_endpoint = transport.endpoint_key();
         let existing = self.sessions.lock().await.remove(udid);
         if let Some(mut s) = existing {
-            s.touch();
-            return Ok(s);
+            if s.endpoint_key == wanted_endpoint {
+                s.touch();
+                return Ok(s);
+            }
+            s.shutdown().await;
         }
-        CoreDeviceSession::connect(provider).await
+        CoreDeviceSession::connect(transport).await
     }
 
     async fn checkin(&self, udid: String, session: CoreDeviceSession) {
@@ -669,38 +803,64 @@ impl CoreDeviceSessionManager {
         }
     }
 
-    /// Return the CoreDevice capabilities for a USB-connected iOS device (cached).
-    pub async fn probe_capabilities(&self, udid: &str, provider: UsbmuxdProvider) -> CoreDeviceCaps {
+    /// Return the CoreDevice capabilities for a USB or Wi-Fi RemotePairing device,
+    /// surfacing explicit connection errors (e.g. `ios_wifi_remote_pairing_rejected`).
+    pub async fn probe_capabilities_checked(
+        &self,
+        udid: &str,
+        transport: CoreDeviceTransport,
+    ) -> Result<CoreDeviceCaps, String> {
         self.evict_expired().await;
-        if let Some(session) = self.sessions.lock().await.get_mut(udid) {
-            session.touch();
-            return session.caps.clone();
-        }
-        match CoreDeviceSession::connect(provider).await {
-            Ok(session) => {
-                let caps = session.caps.clone();
-                self.checkin(udid.to_string(), session).await;
-                caps
+        let wanted_endpoint = transport.endpoint_key();
+        let stale = {
+            let mut map = self.sessions.lock().await;
+            if let Some(session) = map.get_mut(udid) {
+                if session.endpoint_key == wanted_endpoint {
+                    session.touch();
+                    return Ok(session.caps.clone());
+                }
             }
-            Err(_) => CoreDeviceCaps::default(),
+            map.remove(udid)
+        };
+        if let Some(old) = stale {
+            old.shutdown().await;
         }
+        let session = CoreDeviceSession::connect(transport).await?;
+        let caps = session.caps.clone();
+        self.checkin(udid.to_string(), session).await;
+        Ok(caps)
+    }
+
+    /// Return the CoreDevice capabilities for a USB or Wi-Fi RemotePairing device (cached).
+    pub async fn probe_capabilities(
+        &self,
+        udid: &str,
+        transport: CoreDeviceTransport,
+    ) -> CoreDeviceCaps {
+        self.probe_capabilities_checked(udid, transport)
+            .await
+            .unwrap_or_default()
     }
 
     /// Capture a PNG screenshot over CoreDevice `ScreenCaptureServiceClient`, reconnecting once on error.
     pub async fn capture_screenshot(
         &self,
         udid: String,
-        provider: UsbmuxdProvider,
+        transport: CoreDeviceTransport,
     ) -> Result<Vec<u8>, String> {
         self.evict_expired().await;
         for attempt in 0..2 {
-            let mut session = self.checkout_or_connect(&udid, provider.clone()).await?;
+            let mut session = self.checkout_or_connect(&udid, transport.clone()).await?;
             match session.capture_screenshot().await {
                 Ok(png) => {
                     self.checkin(udid, session).await;
                     return Ok(png);
                 }
-                Err(err) if attempt == 0 && !err.contains("unavailable") => {
+                Err(err)
+                    if attempt == 0
+                        && !err.contains("unavailable")
+                        && !err.starts_with("ios_wifi_remote_pairing_rejected") =>
+                {
                     session.shutdown().await;
                     continue;
                 }
@@ -717,19 +877,23 @@ impl CoreDeviceSessionManager {
     pub async fn perform_gesture(
         &self,
         udid: String,
-        provider: UsbmuxdProvider,
+        transport: CoreDeviceTransport,
         gesture: PhoneGestureKind,
         coords: Option<(f32, f32)>,
     ) -> Result<(), String> {
         self.evict_expired().await;
         for attempt in 0..2 {
-            let mut session = self.checkout_or_connect(&udid, provider.clone()).await?;
+            let mut session = self.checkout_or_connect(&udid, transport.clone()).await?;
             match session.perform_gesture(gesture, coords).await {
                 Ok(()) => {
                     self.checkin(udid, session).await;
                     return Ok(());
                 }
-                Err(err) if attempt == 0 && !err.starts_with("ios_wda_or_rsd_required") => {
+                Err(err)
+                    if attempt == 0
+                        && !err.starts_with("ios_wda_or_rsd_required")
+                        && !err.starts_with("ios_wifi_remote_pairing_rejected") =>
+                {
                     session.shutdown().await;
                     continue;
                 }
@@ -746,10 +910,10 @@ impl CoreDeviceSessionManager {
     pub async fn press_power_button(
         &self,
         udid: String,
-        provider: UsbmuxdProvider,
+        transport: CoreDeviceTransport,
     ) -> Result<(), String> {
         self.evict_expired().await;
-        let mut session = self.checkout_or_connect(&udid, provider).await?;
+        let mut session = self.checkout_or_connect(&udid, transport).await?;
         match session.press_power_button().await {
             Ok(()) => {
                 self.checkin(udid, session).await;

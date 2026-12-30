@@ -4,6 +4,7 @@ use crate::actions::{ActionExecutionResult, NotifySessionEvent};
 use crate::bluetooth::PairedBluetoothDevice;
 use crate::config::{AutomationAction, LocalAutomationConfig, PhoneKeywordRule};
 use crate::keyword_watcher::{DetectionSource, KeywordMatch, RecognizedTextEntry};
+use crate::phone::ios_remote_pairing::IosWifiPairMode;
 use crate::phone::PhoneDeviceInfo;
 use serde::{Deserialize, Serialize};
 
@@ -43,6 +44,18 @@ pub enum RpcCommand {
         #[serde(default)]
         id: Option<String>,
         actions: Vec<AutomationAction>,
+    },
+    PairIosWifi {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default, alias = "deviceId")]
+        device_id: Option<String>,
+        #[serde(default)]
+        mode: IosWifiPairMode,
+        #[serde(default, alias = "timeoutSec")]
+        timeout_sec: Option<u64>,
+        #[serde(default, alias = "hostName")]
+        host_name: Option<String>,
     },
     Shutdown {
         #[serde(default)]
@@ -119,6 +132,18 @@ pub enum RpcEvent {
     ProximityUnlockBlocked {
         reason: String,
         detail: String,
+    },
+    IosWifiPairingStatus {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        udid: Option<String>,
+        mode: String,
+        status: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pin: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     Ack {
         #[serde(skip_serializing_if = "Option::is_none")]

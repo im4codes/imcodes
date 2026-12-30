@@ -303,23 +303,43 @@ fn parses_android_and_ios_ui_xml_and_adb_helpers() {
     assert!(cd_devs[0].connected);
     assert!(cd_devs[0].capabilities.contains(&"coredevice_screenshot".to_string()));
 
-    // Disconnected localNetwork iOS device must NOT be reported as connected
+    // Disconnected localNetwork iOS device must NOT be reported as connected or usb_required_for_touch
     let wireless_disconnected_json = r#"{
       "result": {
         "devices": [
           {
             "hardwareProperties": { "reality": "physical", "platform": "iOS", "udid": "00008140-001148123CC0801C" },
-            "deviceProperties": { "name": "iPhone 16", "osVersionNumber": "27.2.1", "developerModeStatus": "enabled" },
-            "connectionProperties": { "pairingState": "paired", "tunnelState": "disconnected", "transportType": "localNetwork" }
+            "deviceProperties": { "name": "KOCA’s iPhone 16", "osVersionNumber": "27.2.1", "developerModeStatus": "enabled" },
+            "connectionProperties": {
+              "pairingState": "paired",
+              "tunnelState": "disconnected",
+              "transportType": "localNetwork",
+              "potentialHostnames": [
+                "KOCAs-iPhone-16.coredevice.local",
+                "00008140-001148123CC0801C.coredevice.local"
+              ]
+            }
           }
         ]
       }
     }"#;
+    let wd_entries = imcodes_local_automation::phone::ios::parse_devicectl_entries_json(
+        wireless_disconnected_json,
+    );
+    assert_eq!(wd_entries.len(), 1);
+    assert_eq!(
+        wd_entries[0].mdns_hostnames,
+        vec![
+            "KOCAs-iPhone-16.local".to_string(),
+            "00008140-001148123CC0801C.local".to_string(),
+        ]
+    );
     let wd_devs = parse_devicectl_devices_json(wireless_disconnected_json);
     assert_eq!(wd_devs.len(), 1);
     assert!(!wd_devs[0].connected);
-    assert_eq!(wd_devs[0].status.as_deref(), Some("usb_required_for_touch"));
-    assert!(wd_devs[0].capabilities.contains(&"usb_required_for_touch".to_string()));
+    assert_eq!(wd_devs[0].status.as_deref(), Some("wifi_unreachable"));
+    assert!(wd_devs[0].capabilities.contains(&"wifi".to_string()));
+    assert!(!wd_devs[0].capabilities.contains(&"usb_required_for_touch".to_string()));
     assert!(!wd_devs[0].capabilities.contains(&"coredevice_screenshot".to_string()));
 }
 
