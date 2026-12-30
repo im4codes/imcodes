@@ -57,22 +57,53 @@ function parseSenderAllowlist(raw: string | undefined): string[] {
     .filter(Boolean);
 }
 
-function readCursorFile(cursorPath: string): number | null {
+interface EmailCursorState {
+  mailboxKey: string;
+  uidValidity: number | null;
+  lastUid: number;
+  updatedAt: number;
+}
+
+function setBounded<K, V>(map: Map<K, V>, key: K, value: V, maxEntries = 500): void {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > maxEntries) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+function buildMailboxKey(host: string, port: number, username: string): string {
+  return `${host.toLowerCase()}:${port}:${username.toLowerCase()}`;
+}
+
+function readCursorFile(cursorPath: string): EmailCursorState | null {
   try {
     if (!existsSync(cursorPath)) return null;
-    const parsed = JSON.parse(readFileSync(cursorPath, 'utf8')) as { lastUid?: unknown };
-    return typeof parsed.lastUid === 'number' && Number.isInteger(parsed.lastUid) && parsed.lastUid >= 0
-      ? parsed.lastUid
+    const parsed = JSON.parse(readFileSync(cursorPath, 'utf8')) as Partial<EmailCursorState>;
+    if (typeof parsed.lastUid !== 'number' || !Number.isInteger(parsed.lastUid) || parsed.lastUid < 0) {
+      return null;
+    }
+    const mailboxKey = typeof parsed.mailboxKey === 'string' ? parsed.mailboxKey : '';
+    const uidValidity = typeof parsed.uidValidity === 'number' && Number.isInteger(parsed.uidValidity) && parsed.uidValidity >= 1
+      ? parsed.uidValidity
       : null;
+    return {
+      mailboxKey,
+      uidValidity,
+      lastUid: parsed.lastUid,
+      updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : 0,
+    };
   } catch {
     return null;
   }
 }
 
-function writeCursorFile(cursorPath: string, lastUid: number): void {
+function writeCursorFile(cursorPath: string, state: Omit<EmailCursorState, 'updatedAt'>): void {
   try {
     mkdirSync(join(cursorPath, '..'), { recursive: true });
-    writeFileSync(cursorPath, JSON.stringify({ lastUid, updatedAt: Date.now() }), 'utf8');
+    writeFileSync(cursorPath, JSON.stringify({ ...state, updatedAt: Date.now() }), 'utf8');
   } catch { /* non-fatal */ }
 }
 
@@ -134,14 +165,16 @@ export const emailLongConnPlugin: DaemonChannelPlugin = {
     const safeBotId = bot.botId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
     const stateDir = process.env.IMCODES_CHANNEL_STATE_DIR || join(homedir(), '.imcodes', 'channel-state');
     const cursorPath = join(stateDir, `email-${safeBotId}.json`);
-    let lastUid: number | null = readCursorFile(cursorPath);
+    const mailboxKey = buildMailboxKey(imapHost, imapPort, username);
+    let cursorState: EmailCursorState | null = readCursorFile(cursorPath);
 
     let stopped = false;
     let pollTimer: ReturnType<typeof setTimeout> | null = null;
     let backoffMs = pollIntervalMs;
     let polling = false;
     const lastSubjectsByThread = new Map<string, string>();
-    const lastRefsByChannel = new Map<string, string[]>();
+    const refsByMessageId = new Map<string, string[]>();
+    const refsByThreadKey = new Map<string, string[]>();
 
     const scheduleNext = (delayMs: number) => {
       if (stopped || pollTimer) return;
@@ -167,19 +200,30 @@ export const emailLongConnPlugin: DaemonChannelPlugin = {
       try {
         await client.connect();
         await client.login();
-        const { uidNext } = await client.selectInbox();
+        const { uidNext, uidValidity } = await client.selectInbox();
 
-        // History storm guard: on very first run with no persisted cursor,
-        // record UIDNEXT - 1 and skip all pre-existing historical emails.
-        if (lastUid === null) {
-          lastUid = Math.max(0, uidNext - 1);
-          writeCursorFile(cursorPath, lastUid);
+        // History storm guard: seed high-water mark when cursor is missing, belongs to a different
+        // mailbox identity, or UIDVALIDITY changed/was not recorded.
+        const cursorMismatch = !cursorState
+          || cursorState.mailboxKey !== mailboxKey
+          || cursorState.uidValidity !== uidValidity;
+        if (cursorMismatch) {
+          let highWater: number;
+          if (uidNext !== null && uidNext >= 1) {
+            highWater = Math.max(0, uidNext - 1);
+          } else {
+            // UIDNEXT missing: query highest existing UID so historical mail is never replayed.
+            highWater = await client.searchMaxUid();
+          }
+          cursorState = { mailboxKey, uidValidity, lastUid: highWater, updatedAt: Date.now() };
+          writeCursorFile(cursorPath, cursorState);
           backoffMs = pollIntervalMs;
           callbacks.onStatus(CHANNEL_RUNTIME_STATUSES.ONLINE);
           return;
         }
 
-        const uids = await client.searchNewUnseenSinceUid(lastUid);
+        const activeCursor = cursorState!;
+        const uids = await client.searchNewUnseenSinceUid(activeCursor.lastUid);
         backoffMs = pollIntervalMs;
         callbacks.onStatus(CHANNEL_RUNTIME_STATUSES.ONLINE);
 
@@ -187,8 +231,9 @@ export const emailLongConnPlugin: DaemonChannelPlugin = {
           if (stopped) break;
           const raw = await client.fetchRawMessage(uid);
           // Advance UID cursor monotonically so malformed messages cannot loop forever.
-          lastUid = Math.max(lastUid, uid);
-          writeCursorFile(cursorPath, lastUid);
+          activeCursor.lastUid = Math.max(activeCursor.lastUid, uid);
+          activeCursor.updatedAt = Date.now();
+          writeCursorFile(cursorPath, activeCursor);
           if (!raw) continue;
 
           const parsed = parseMimeEmail(raw);
@@ -212,10 +257,13 @@ export const emailLongConnPlugin: DaemonChannelPlugin = {
           await client.markSeen(uid);
           const cleanText = stripQuotedEmailReply(parsed.text);
           const threadId = parsed.references[0] ?? parsed.inReplyTo ?? parsed.messageId;
+          const refs = [...new Set([...parsed.references, ...(parsed.inReplyTo ? [parsed.inReplyTo] : []), ...(parsed.messageId ? [parsed.messageId] : [])])];
+          if (parsed.messageId) {
+            setBounded(refsByMessageId, parsed.messageId, refs);
+          }
           if (threadId) {
-            lastSubjectsByThread.set(threadId, parsed.subject);
-            const refs = [...new Set([...parsed.references, ...(parsed.inReplyTo ? [parsed.inReplyTo] : []), ...(parsed.messageId ? [parsed.messageId] : [])])];
-            lastRefsByChannel.set(senderEmail, refs);
+            setBounded(lastSubjectsByThread, threadId, parsed.subject);
+            setBounded(refsByThreadKey, `${senderEmail}|${threadId}`, refs);
           }
 
           if (approvalToken) {
@@ -296,8 +344,11 @@ export const emailLongConnPlugin: DaemonChannelPlugin = {
       const subject = prevSubject
         ? (/^Re:/i.test(prevSubject) ? prevSubject : `Re: ${prevSubject}`)
         : buildReplySubject(subjectPrefix, msg.text, threadId);
+      const savedRefs = (msg.replyToId ? refsByMessageId.get(msg.replyToId) : undefined)
+        ?? (msg.threadId ? refsByThreadKey.get(`${to.toLowerCase()}|${msg.threadId}`) : undefined)
+        ?? [];
       const refs = [
-        ...(lastRefsByChannel.get(to.toLowerCase()) ?? []),
+        ...savedRefs,
         ...(msg.threadId ? [msg.threadId] : []),
         ...(msg.replyToId ? [msg.replyToId] : []),
       ];

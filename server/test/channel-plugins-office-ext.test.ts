@@ -1,9 +1,15 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as net from 'node:net';
+import * as tls from 'node:tls';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import {
   CHANNEL_BUILTIN_IDS,
   CHANNEL_SIGNATURE_HEADER,
   CHANNEL_TRANSPORTS,
+  CHANNEL_WEBHOOK_SUBPATH,
 } from '../../shared/channel-plugins.js';
 import {
   buildMimeEmail,
@@ -23,7 +29,38 @@ import { isAllowedTeamsServiceUrl, teamsChannelPlugin } from '../src/channels/pl
 import { mattermostChannelPlugin } from '../src/channels/plugins/mattermost.js';
 import { matrixChannelPlugin } from '../src/channels/plugins/matrix.js';
 import { emailChannelPlugin } from '../src/channels/plugins/email.js';
+import { encryptBotConfig } from '../src/security/crypto.js';
+import { channelWebhookRoutes } from '../src/channels/webhook.js';
+import * as channelDb from '../src/channels/db.js';
+import * as userStatus from '../src/security/user-status.js';
+import * as askCard from '../src/channels/ask-card.js';
 import type { ServerChannelPluginContext } from '../src/channels/types.js';
+
+interface TestTlsCert {
+  key: Buffer;
+  cert: Buffer;
+  dir: string;
+}
+
+let tlsCert: TestTlsCert;
+
+beforeAll(() => {
+  const dir = mkdtempSync(join(tmpdir(), 'imcodes-srv-tls-'));
+  const keyPath = join(dir, 'key.pem');
+  const certPath = join(dir, 'cert.pem');
+  execFileSync('openssl', [
+    'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+    '-keyout', keyPath, '-out', certPath, '-days', '1',
+    '-subj', '/CN=127.0.0.1',
+    '-addext', 'subjectAltName=IP:127.0.0.1,DNS:localhost',
+  ], { stdio: 'ignore' });
+  tlsCert = { key: readFileSync(keyPath), cert: readFileSync(certPath), dir };
+});
+
+afterAll(() => {
+  if (tlsCert?.dir) rmSync(tlsCert.dir, { recursive: true, force: true });
+  vi.restoreAllMocks();
+});
 
 function makeCtx(
   pluginId: string,
@@ -31,10 +68,11 @@ function makeCtx(
   config: Record<string, string>,
   fetchImpl?: typeof fetch,
   serverUrl = 'https://imcodes.example.com',
+  botId = `bot_${pluginId}_1`,
 ): ServerChannelPluginContext {
   return {
     bot: {
-      botId: `bot_${pluginId}_1`,
+      botId,
       userId: 'u_owner',
       platform: pluginId,
       transport,
@@ -52,51 +90,86 @@ function makeCtx(
   };
 }
 
-function startMockSmtpServer() {
-  const received: { commands: string[]; data: string } = { commands: [], data: '' };
-  const server = net.createServer((socket) => {
+function startMockSmtpServer(opts: { mode: 'implicit_tls' | 'starttls' | 'no_starttls' }) {
+  const received: { commands: string[]; data: string; tlsActive: boolean } = {
+    commands: [],
+    data: '',
+    tlsActive: false,
+  };
+
+  const attachSession = (initialSock: net.Socket | tls.TLSSocket) => {
+    let activeSock: net.Socket | tls.TLSSocket = initialSock;
+    let upgraded = opts.mode === 'implicit_tls';
+    if (upgraded) received.tlsActive = true;
     let inData = false;
     let dataBuf = '';
     let lineBuf = '';
-    socket.write('220 mock.smtp.local ESMTP ready\r\n');
-    socket.on('data', (chunk) => {
-      const str = chunk.toString('utf8');
-      if (inData) {
-        dataBuf += str;
-        const endIdx = dataBuf.indexOf('\r\n.\r\n');
-        if (endIdx !== -1) {
-          received.data = dataBuf.slice(0, endIdx);
-          inData = false;
-          dataBuf = '';
-          socket.write('250 2.0.0 OK queued\r\n');
+
+    const bindHandlers = (sock: net.Socket | tls.TLSSocket) => {
+      sock.on('data', (chunk) => {
+        const str = chunk.toString('utf8');
+        if (inData) {
+          dataBuf += str;
+          const endIdx = dataBuf.indexOf('\r\n.\r\n');
+          if (endIdx !== -1) {
+            received.data = dataBuf.slice(0, endIdx);
+            inData = false;
+            dataBuf = '';
+            activeSock.write('250 2.0.0 OK queued\r\n');
+          }
+          return;
         }
-        return;
-      }
-      lineBuf += str;
-      while (lineBuf.includes('\r\n')) {
-        const idx = lineBuf.indexOf('\r\n');
-        const cmd = lineBuf.slice(0, idx);
-        lineBuf = lineBuf.slice(idx + 2);
-        received.commands.push(cmd);
-        const upper = cmd.toUpperCase();
-        if (upper.startsWith('EHLO')) {
-          socket.write('250-mock.smtp.local\r\n250 AUTH PLAIN LOGIN\r\n');
-        } else if (upper.startsWith('AUTH PLAIN')) {
-          socket.write('235 2.7.0 Authentication successful\r\n');
-        } else if (upper.startsWith('MAIL FROM') || upper.startsWith('RCPT TO')) {
-          socket.write('250 2.1.0 OK\r\n');
-        } else if (upper === 'DATA') {
-          inData = true;
-          socket.write('354 Start mail input\r\n');
-        } else if (upper === 'QUIT') {
-          socket.write('221 Bye\r\n');
-          socket.end();
-        } else {
-          socket.write('250 OK\r\n');
+        lineBuf += str;
+        while (lineBuf.includes('\r\n')) {
+          const idx = lineBuf.indexOf('\r\n');
+          const cmd = lineBuf.slice(0, idx);
+          lineBuf = lineBuf.slice(idx + 2);
+          received.commands.push(cmd);
+          const upper = cmd.toUpperCase();
+          if (upper.startsWith('EHLO')) {
+            if (opts.mode === 'starttls' && !upgraded) {
+              activeSock.write('250-mock.smtp.local\r\n250 STARTTLS\r\n');
+            } else {
+              activeSock.write('250-mock.smtp.local\r\n250 AUTH PLAIN LOGIN\r\n');
+            }
+          } else if (upper === 'STARTTLS' && opts.mode === 'starttls' && !upgraded) {
+            activeSock.write('220 Ready to start TLS\r\n');
+            activeSock.removeAllListeners('data');
+            const tlsSock = new tls.TLSSocket(activeSock as net.Socket, {
+              isServer: true,
+              key: tlsCert.key,
+              cert: tlsCert.cert,
+            });
+            upgraded = true;
+            received.tlsActive = true;
+            activeSock = tlsSock;
+            lineBuf = '';
+            bindHandlers(tlsSock);
+            return;
+          } else if (upper.startsWith('AUTH PLAIN')) {
+            activeSock.write('235 2.7.0 Authentication successful\r\n');
+          } else if (upper.startsWith('MAIL FROM') || upper.startsWith('RCPT TO')) {
+            activeSock.write('250 2.1.0 OK\r\n');
+          } else if (upper === 'DATA') {
+            inData = true;
+            activeSock.write('354 Start mail input\r\n');
+          } else if (upper === 'QUIT') {
+            activeSock.write('221 Bye\r\n');
+            activeSock.end();
+          } else {
+            activeSock.write('250 OK\r\n');
+          }
         }
-      }
-    });
-  });
+      });
+    };
+
+    activeSock.write('220 mock.smtp.local ESMTP ready\r\n');
+    bindHandlers(activeSock);
+  };
+
+  const server = opts.mode === 'implicit_tls'
+    ? tls.createServer({ key: tlsCert.key, cert: tlsCert.cert }, (s) => attachSession(s))
+    : net.createServer((s) => attachSession(s));
 
   return new Promise<{ port: number; received: typeof received; close: () => Promise<void> }>((resolve) => {
     server.listen(0, '127.0.0.1', () => {
@@ -169,18 +242,37 @@ describe('Phase 2B office extension channel plugins (server)', () => {
     expect(parsed.attachments[0]!.name).toBe('发布说明.txt');
     expect(Buffer.from(parsed.attachments[0]!.contentBase64, 'base64').toString('utf8')).toBe('hello world 中文');
 
-    // Q-encoding decode check
     expect(decodeMimeEncodedWords('=?UTF-8?Q?Deploy_=E5=AE=A1=E6=89=B9?=')).toBe('Deploy 审批');
     expect(stripQuotedEmailReply('1\r\n\r\nOn Mon, Jan 1 wrote:\r\n> quoted line')).toBe('1');
   });
 
-  it('sends threaded SMTP outbound mail, attachments, and approval emails', async () => {
-    const smtp = await startMockSmtpServer();
+  it('sends threaded SMTP over implicit TLS and STARTTLS, and aborts before AUTH when STARTTLS is absent', async () => {
+    // 1) Real implicit TLS (465-style)
+    const implicitSmtp = await startMockSmtpServer({ mode: 'implicit_tls' });
     try {
       const ctx = makeCtx('email', 'outbound_only', {
         smtpHost: '127.0.0.1',
-        smtpPort: String(smtp.port),
+        smtpPort: String(implicitSmtp.port),
+        smtpSecure: 'true',
+        rejectUnauthorized: 'false',
+        username: 'agent@company.com',
+        password: 'pw_secret_value',
+        defaultTo: 'ops@company.com',
+      });
+      expect((await emailChannelPlugin.testConnection!(ctx)).ok).toBe(true);
+      expect(implicitSmtp.received.tlsActive).toBe(true);
+    } finally {
+      await implicitSmtp.close();
+    }
+
+    // 2) Real STARTTLS upgrade (587-style)
+    const startTlsSmtp = await startMockSmtpServer({ mode: 'starttls' });
+    try {
+      const ctx = makeCtx('email', 'outbound_only', {
+        smtpHost: '127.0.0.1',
+        smtpPort: String(startTlsSmtp.port),
         smtpSecure: 'false',
+        rejectUnauthorized: 'false',
         username: 'agent@company.com',
         password: 'pw_secret_value',
         defaultTo: 'ops@company.com',
@@ -189,6 +281,7 @@ describe('Phase 2B office extension channel plugins (server)', () => {
 
       const testRes = await emailChannelPlugin.testConnection!(ctx);
       expect(testRes.ok).toBe(true);
+      expect(startTlsSmtp.received.tlsActive).toBe(true);
 
       const sendRes = await emailChannelPlugin.sendOutbound({
         pluginId: 'email',
@@ -206,9 +299,9 @@ describe('Phase 2B office extension channel plugins (server)', () => {
         ],
       }, ctx);
       expect(sendRes.ok).toBe(true);
-      expect(smtp.received.data).toContain('In-Reply-To: <root-msg@company.com>');
-      expect(smtp.received.data).toContain('References: <root-msg@company.com>');
-      expect(smtp.received.data).toContain('report.txt');
+      expect(startTlsSmtp.received.data).toContain('In-Reply-To: <root-msg@company.com>');
+      expect(startTlsSmtp.received.data).toContain('References: <root-msg@company.com>');
+      expect(startTlsSmtp.received.data).toContain('report.txt');
 
       const cardRes = await emailChannelPlugin.sendApprovalCard!({
         token: 'tok_mail_1',
@@ -221,15 +314,43 @@ describe('Phase 2B office extension channel plugins (server)', () => {
         expiresAt: Date.now() + 60_000,
       }, ctx);
       expect(cardRes.ok).toBe(true);
-      const parsedCard = parseMimeEmail(smtp.received.data);
+      const parsedCard = parseMimeEmail(startTlsSmtp.received.data);
       expect(extractEmailApprovalToken(parsedCard.subject)).toBe('tok_mail_1');
       expect(parsedCard.text).toContain('1. 合并 (推荐)');
     } finally {
-      await smtp.close();
+      await startTlsSmtp.close();
+    }
+
+    // 3) No STARTTLS advertised -> MUST fail closed BEFORE AUTH
+    const plainSmtp = await startMockSmtpServer({ mode: 'no_starttls' });
+    try {
+      const ctx = makeCtx('email', 'outbound_only', {
+        smtpHost: '127.0.0.1',
+        smtpPort: String(plainSmtp.port),
+        smtpSecure: 'false',
+        rejectUnauthorized: 'false',
+        username: 'agent@company.com',
+        password: 'pw_secret_value',
+        defaultTo: 'ops@company.com',
+      });
+      const testRes = await emailChannelPlugin.testConnection!(ctx);
+      expect(testRes.ok).toBe(false);
+      expect(testRes.message).toContain('smtp_starttls_required');
+      const sendRes = await emailChannelPlugin.sendOutbound({
+        pluginId: 'email',
+        botId: ctx.bot.botId,
+        channelId: 'ops@company.com',
+        text: 'must not send',
+      }, ctx);
+      expect(sendRes.ok).toBe(false);
+      expect(sendRes.error).toContain('smtp_starttls_required');
+      expect(plainSmtp.received.commands.some((c) => c.toUpperCase().startsWith('AUTH'))).toBe(false);
+    } finally {
+      await plainSmtp.close();
     }
   });
 
-  it('enforces strict Teams serviceUrl SSRF allowlist and handles Adaptive Cards + approvals', async () => {
+  it('enforces Teams serviceUrl SSRF allowlist and routes replies/approvals to each conversation serviceUrl without defaultServiceUrl', async () => {
     expect(isAllowedTeamsServiceUrl('https://smba.trafficmanager.net/amer/')).toBe(true);
     expect(isAllowedTeamsServiceUrl('https://api.botframework.com/v3')).toBe(true);
     expect(isAllowedTeamsServiceUrl('https://teams.microsoft.com/')).toBe(true);
@@ -241,146 +362,243 @@ describe('Phase 2B office extension channel plugins (server)', () => {
     expect(isAllowedTeamsServiceUrl('https://localhost:8080/')).toBe(false);
 
     const fetchMock = vi.fn(async () => new Response(JSON.stringify({ id: 'act_1' }), { status: 200 }));
+    // Deliberately NO defaultServiceUrl configured!
     const ctx = makeCtx('teams', 'webhook', {
       webhookSecret: 'teams_secret_123',
       appPassword: 'teams_app_token',
-      defaultServiceUrl: 'https://smba.trafficmanager.net/amer',
-    }, fetchMock as unknown as typeof fetch);
+    }, fetchMock as unknown as typeof fetch, 'https://imcodes.example.com', 'bot_teams_per_conv');
 
-    // Fail-closed without secret
     const noSecretCtx = makeCtx('teams', 'webhook', {});
     expect(await teamsChannelPlugin.verifyInbound!(new Request('https://x', { method: 'POST' }), '{}', noSecretCtx)).toBe(false);
 
-    // Bearer and HMAC verification
-    const raw = JSON.stringify({
+    const rawA = JSON.stringify({
       type: 'message',
-      id: 'm1',
+      id: 'm_a',
       serviceUrl: 'https://smba.trafficmanager.net/amer/',
-      conversation: { id: 'conv_1', name: 'Ops' },
+      conversation: { id: 'conv_a', name: 'Ops AMER' },
       from: { id: 'u1', name: 'Alice' },
       recipient: { id: 'bot_1' },
       text: '<at>IMCodes</at> /status',
     });
+    const rawB = JSON.stringify({
+      type: 'message',
+      id: 'm_b',
+      serviceUrl: 'https://smba.trafficmanager.net/emea/',
+      conversation: { id: 'conv_b', name: 'Ops EMEA' },
+      from: { id: 'u2', name: 'Bob' },
+      recipient: { id: 'bot_1' },
+      text: 'hello emea',
+    });
+
     expect(await teamsChannelPlugin.verifyInbound!(new Request('https://x', {
       method: 'POST',
       headers: { Authorization: 'Bearer teams_secret_123' },
-    }), raw, ctx)).toBe(true);
+    }), rawA, ctx)).toBe(true);
     expect(await teamsChannelPlugin.verifyInbound!(new Request('https://x', {
       method: 'POST',
-      headers: { [CHANNEL_SIGNATURE_HEADER]: formatHmacSha256Header('teams_secret_123', raw) },
-    }), raw, ctx)).toBe(true);
+      headers: { [CHANNEL_SIGNATURE_HEADER]: formatHmacSha256Header('teams_secret_123', rawA) },
+    }), rawA, ctx)).toBe(true);
 
-    const inbound = await teamsChannelPlugin.normalizeInbound!(new Request('https://x', { method: 'POST' }), raw, ctx);
-    expect(inbound?.text).toBe('/status');
-    expect(inbound?.isCommand).toBe(true);
-    expect(inbound?.command).toBe('status');
+    const inboundA = await teamsChannelPlugin.normalizeInbound!(new Request('https://x', { method: 'POST' }), rawA, ctx);
+    const inboundB = await teamsChannelPlugin.normalizeInbound!(new Request('https://x', { method: 'POST' }), rawB, ctx);
+    expect(inboundA?.command).toBe('status');
+    expect(inboundB?.channelId).toBe('conv_b');
 
-    // Rejects evil serviceUrl on inbound
+    // Rejects evil serviceUrl on both inbound AND approval action without overwriting conv_a cache
     const evilRaw = JSON.stringify({
       type: 'message',
       serviceUrl: 'https://169.254.169.254/',
-      conversation: { id: 'conv_1' },
+      conversation: { id: 'conv_a' },
       from: { id: 'u1' },
       text: 'hi',
     });
     await expect(teamsChannelPlugin.normalizeInbound!(new Request('https://x', { method: 'POST' }), evilRaw, ctx))
       .rejects.toThrow('invalid_teams_service_url');
 
-    // Adaptive Card Action.Submit approval
-    const actionRaw = JSON.stringify({
+    const evilActionRaw = JSON.stringify({
       type: 'message',
-      conversation: { id: 'conv_1' },
-      from: { id: 'u1', name: 'Alice' },
-      value: { imcodesApprovalToken: 'tok_t1', optionIndex: 1 },
+      serviceUrl: 'https://evil.example/',
+      conversation: { id: 'conv_a' },
+      from: { id: 'u1' },
+      value: { imcodesApprovalToken: 'tok_evil', optionIndex: 0 },
     });
-    const action = await teamsChannelPlugin.normalizeApprovalAction!(new Request('https://x', { method: 'POST' }), actionRaw, ctx);
-    expect(action?.token).toBe('tok_t1');
-    expect(action?.optionIndex).toBe(1);
+    await expect(teamsChannelPlugin.normalizeApprovalAction!(new Request('https://x', { method: 'POST' }), evilActionRaw, ctx))
+      .rejects.toThrow('invalid_teams_service_url');
 
-    // Outbound approval card uses redirect: 'manual' and allowlisted host
-    const sent = await teamsChannelPlugin.sendApprovalCard!({
+    // Outbound replies route to each conversation's own validated serviceUrl
+    expect((await teamsChannelPlugin.sendOutbound({
+      pluginId: 'teams',
+      botId: ctx.bot.botId,
+      channelId: 'conv_a',
+      text: 'Reply A',
+    }, ctx)).ok).toBe(true);
+    expect((await teamsChannelPlugin.sendOutbound({
+      pluginId: 'teams',
+      botId: ctx.bot.botId,
+      channelId: 'conv_b',
+      text: 'Reply B',
+    }, ctx)).ok).toBe(true);
+
+    const [urlA, initA] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    const [urlB, initB] = fetchMock.mock.calls[1] as unknown as [string, RequestInit];
+    expect(urlA).toBe('https://smba.trafficmanager.net/amer/v3/conversations/conv_a/activities');
+    expect(urlB).toBe('https://smba.trafficmanager.net/emea/v3/conversations/conv_b/activities');
+    expect(initA.redirect).toBe('manual');
+    expect(initB.redirect).toBe('manual');
+
+    // Approval card for conv_b also uses conv_b's validated serviceUrl
+    const sentCard = await teamsChannelPlugin.sendApprovalCard!({
       token: 'tok_t1',
       pluginId: 'teams',
       botId: ctx.bot.botId,
-      channelId: 'conv_1',
+      channelId: 'conv_b',
       question: 'Deploy now?',
       options: ['Yes', 'Hold'],
       recommendedIndex: 0,
       expiresAt: Date.now() + 60_000,
     }, ctx);
-    expect(sent.ok).toBe(true);
-    const [calledUrl, calledInit] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
-    expect(calledUrl).toBe('https://smba.trafficmanager.net/amer/v3/conversations/conv_1/activities');
-    expect(calledInit.redirect).toBe('manual');
-    const sentBody = JSON.parse(String(calledInit.body));
-    expect(sentBody.attachments[0].content.type).toBe('AdaptiveCard');
-    expect(sentBody.attachments[0].content.actions[0].data).toEqual({ imcodesApprovalToken: 'tok_t1', optionIndex: 0 });
+    expect(sentCard.ok).toBe(true);
+    const [cardUrl] = fetchMock.mock.calls[2] as unknown as [string, RequestInit];
+    expect(cardUrl).toBe('https://smba.trafficmanager.net/emea/v3/conversations/conv_b/activities');
   });
 
-  it('supports Mattermost webhook verification, self-filtering, approval actions, and redirect protection', async () => {
-    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ id: 'post_99' }), { status: 201 }));
-    const ctx = makeCtx('mattermost', 'webhook', {
-      serverUrl: 'https://mm.company.internal',
-      botToken: 'mm_bot_tok',
-      botUserId: 'bot_user_1',
-      webhookSecret: 'mm_hook_sec',
-    }, fetchMock as unknown as typeof fetch);
+  it('routes Mattermost signed approval button callbacks through full webhook route in both webhook and long_conn modes', async () => {
+    const encKey = 'test-channel-encryption-key-0123456789abcdef';
+    const handledActions: Array<{ token?: string; optionIndex?: number; channelId: string }> = [];
+    const activeRows = new Map<string, any>();
 
-    const formBody = new URLSearchParams({
-      token: 'mm_hook_sec',
-      channel_id: 'ch_1',
-      user_id: 'u_alice',
-      user_name: 'alice',
-      post_id: 'p_1',
-      root_id: 'p_0',
-      text: 'hello team',
-    }).toString();
-    const req = new Request('https://x', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    vi.spyOn(channelDb, 'getChannelBotByIdAndPlugin').mockImplementation(async (_db, id, pluginId) => {
+      const r = activeRows.get(id);
+      return r && r.platform === pluginId ? r : null;
     });
-    expect(await mattermostChannelPlugin.verifyInbound!(req, formBody, ctx)).toBe(true);
-    const inbound = await mattermostChannelPlugin.normalizeInbound!(req, formBody, ctx);
-    expect(inbound?.channelId).toBe('ch_1');
-    expect(inbound?.threadId).toBe('p_0');
-
-    // Ignore self
-    const selfBody = JSON.stringify({ channel_id: 'ch_1', user_id: 'bot_user_1', text: 'echo' });
-    expect(await mattermostChannelPlugin.normalizeInbound!(new Request('https://x', { method: 'POST' }), selfBody, ctx)).toBeNull();
-
-    // Interactive action
-    const actBody = JSON.stringify({
-      channel_id: 'ch_1',
-      user_id: 'u_alice',
-      context: { imcodesApprovalToken: 'tok_mm', optionIndex: 0 },
+    vi.spyOn(channelDb, 'updateChannelBotRuntimeStatus').mockResolvedValue(undefined as never);
+    vi.spyOn(userStatus, 'isUserActive').mockResolvedValue(true);
+    vi.spyOn(askCard, 'handleChannelApprovalAction').mockImplementation(async (_db, _env, _row, act) => {
+      handledActions.push({ token: act.token, optionIndex: act.optionIndex, channelId: act.channelId });
+      return { ok: true, handled: true, reason: 'ok' };
     });
-    const act = await mattermostChannelPlugin.normalizeApprovalAction!(new Request('https://x', { method: 'POST' }), actBody, ctx);
-    expect(act?.token).toBe('tok_mm');
-    expect(act?.optionIndex).toBe(0);
 
-    const cardRes = await mattermostChannelPlugin.sendApprovalCard!({
-      token: 'tok_mm',
-      pluginId: 'mattermost',
-      botId: ctx.bot.botId,
-      channelId: 'ch_1',
-      threadId: 'p_0',
-      question: 'Ship?',
-      options: ['Ship', 'Cancel'],
-      recommendedIndex: 0,
-      expiresAt: Date.now() + 60_000,
-    }, ctx);
-    expect(cardRes.ok).toBe(true);
-    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
-    expect(url).toBe('https://mm.company.internal/api/v4/posts');
-    expect(init.redirect).toBe('manual');
-    const sentBody = JSON.parse(String(init.body));
-    expect(sentBody.root_id).toBe('p_0');
-    expect(sentBody.props.attachments[0].actions[0].integration.url).toBe(
-      `https://imcodes.example.com/webhook/channel/mattermost/${ctx.bot.botId}`,
-    );
+    for (const mode of [
+      { transport: 'webhook' as const, botId: 'mm_mode_webhook', config: { serverUrl: 'https://mm.company.internal', botToken: 'mm_bot_tok_w', webhookSecret: 'mm_hook_sec_w' } },
+      { transport: 'long_conn' as const, botId: 'mm_mode_longconn', config: { serverUrl: 'https://mm.company.internal', botToken: 'mm_bot_tok_lc' } },
+    ]) {
+      const fetchMock = vi.fn(async () => new Response(JSON.stringify({ id: 'post_card' }), { status: 201 }));
+      const ctx = makeCtx('mattermost', mode.transport, mode.config, fetchMock as unknown as typeof fetch, 'https://imcodes.example.com', mode.botId);
+      activeRows.set(mode.botId, {
+        id: mode.botId,
+        user_id: 'u_owner',
+        platform: 'mattermost',
+        transport: mode.transport,
+        enabled: true,
+        label: mode.botId,
+        config_encrypted: encryptBotConfig(mode.config, encKey),
+        default_server_id: 'srv_1',
+        default_session_name: 'deck_app_brain',
+        allowed_channels_json: '[]',
+        allowed_users_json: '[]',
+        notify_config_json: '{}',
+      });
+
+      const cardRes = await mattermostChannelPlugin.sendApprovalCard!({
+        token: `tok_${mode.botId}`,
+        pluginId: 'mattermost',
+        botId: mode.botId,
+        channelId: 'ch_1',
+        threadId: 'p_0',
+        question: 'Ship?',
+        options: ['Ship', 'Cancel'],
+        recommendedIndex: 0,
+        expiresAt: Date.now() + 60_000,
+      }, ctx);
+      expect(cardRes.ok).toBe(true);
+      const sentBody = JSON.parse(String((fetchMock.mock.calls[0] as unknown as [string, RequestInit])[1].body));
+      const action0 = sentBody.props.attachments[0].actions[0];
+      expect(action0.integration.url).toBe(`https://imcodes.example.com/webhook${CHANNEL_WEBHOOK_SUBPATH}/mattermost/${mode.botId}`);
+      expect(typeof action0.integration.context.imcodesApprovalSig).toBe('string');
+
+      const webhookEnv = { DB: {} as any, BOT_ENCRYPTION_KEY: encKey, SERVER_URL: 'https://imcodes.example.com' } as any;
+
+      // 1) Valid signed callback succeeds through real webhook route
+      const okRes = await channelWebhookRoutes.request(
+        `${CHANNEL_WEBHOOK_SUBPATH}/mattermost/${mode.botId}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ channel_id: 'ch_1', user_id: 'u_alice', context: action0.integration.context }),
+        },
+        webhookEnv,
+      );
+      expect(okRes.status).toBe(200);
+      expect(await okRes.json()).toMatchObject({ ok: true, handled: true });
+
+      // 2) Tampered optionIndex -> 401
+      const tamperedIdx = await channelWebhookRoutes.request(
+        `${CHANNEL_WEBHOOK_SUBPATH}/mattermost/${mode.botId}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            channel_id: 'ch_1',
+            user_id: 'u_alice',
+            context: { ...action0.integration.context, optionIndex: 1 },
+          }),
+        },
+        webhookEnv,
+      );
+      expect(tamperedIdx.status).toBe(401);
+
+      // 3) Tampered channel_id -> 401
+      const tamperedChannel = await channelWebhookRoutes.request(
+        `${CHANNEL_WEBHOOK_SUBPATH}/mattermost/${mode.botId}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            channel_id: 'ch_other',
+            user_id: 'u_alice',
+            context: action0.integration.context,
+          }),
+        },
+        webhookEnv,
+      );
+      expect(tamperedChannel.status).toBe(401);
+
+      // 4) Unsigned approval context -> 401
+      const unsigned = await channelWebhookRoutes.request(
+        `${CHANNEL_WEBHOOK_SUBPATH}/mattermost/${mode.botId}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            channel_id: 'ch_1',
+            user_id: 'u_alice',
+            context: { imcodesApprovalToken: `tok_${mode.botId}`, optionIndex: 0 },
+          }),
+        },
+        webhookEnv,
+      );
+      expect(unsigned.status).toBe(401);
+
+      // 5) Normal message without webhook auth -> 401
+      const normalUnauth = await channelWebhookRoutes.request(
+        `${CHANNEL_WEBHOOK_SUBPATH}/mattermost/${mode.botId}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ channel_id: 'ch_1', user_id: 'u_alice', text: 'spoofed' }),
+        },
+        webhookEnv,
+      );
+      expect(normalUnauth.status).toBe(401);
+    }
+
+    expect(handledActions).toEqual([
+      { token: 'tok_mm_mode_webhook', optionIndex: 0, channelId: 'ch_1' },
+      { token: 'tok_mm_mode_longconn', optionIndex: 0, channelId: 'ch_1' },
+    ]);
   });
 
-  it('supports Matrix outbound HTML-escaped markdown, reply threading, and whoami test', async () => {
+  it('supports Matrix HTML-escaped markdown, distinct m.thread vs ordinary m.in_reply_to, and whoami test', async () => {
     const fetchMock = vi.fn(async (url: string) => {
       if (url.includes('/account/whoami')) {
         return new Response(JSON.stringify({ user_id: '@imcodes:matrix.local' }), { status: 200 });
@@ -397,7 +615,8 @@ describe('Phase 2B office extension channel plugins (server)', () => {
     expect(testRes.ok).toBe(true);
     expect(testRes.detail?.userId).toBe('@imcodes:matrix.local');
 
-    const sent = await matrixChannelPlugin.sendOutbound({
+    // Ordinary reply (no threadId) -> only m.in_reply_to
+    await matrixChannelPlugin.sendOutbound({
       pluginId: 'matrix',
       botId: ctx.bot.botId,
       channelId: '!room1:matrix.local',
@@ -405,15 +624,46 @@ describe('Phase 2B office extension channel plugins (server)', () => {
       markdown: '**Done** <script>alert(1)</script>',
       replyToId: '$ev_in_1',
     }, ctx);
-    expect(sent.ok).toBe(true);
-    expect(sent.externalMessageId).toBe('$ev_out_1');
-    const [putUrl, putInit] = fetchMock.mock.calls[1] as unknown as [string, RequestInit];
-    expect(putUrl).toContain('/_matrix/client/v3/rooms/!room1%3Amatrix.local/send/m.room.message/');
-    expect(putInit.method).toBe('PUT');
-    expect(putInit.redirect).toBe('manual');
-    const body = JSON.parse(String(putInit.body));
-    expect(body.formatted_body).toContain('<strong>Done</strong>');
-    expect(body.formatted_body).not.toContain('<script>');
-    expect(body['m.relates_to']['m.in_reply_to'].event_id).toBe('$ev_in_1');
+    const body1 = JSON.parse(String((fetchMock.mock.calls[1] as unknown as [string, RequestInit])[1].body));
+    expect(body1.formatted_body).toContain('<strong>Done</strong>');
+    expect(body1.formatted_body).not.toContain('<script>');
+    expect(body1['m.relates_to']).toEqual({ 'm.in_reply_to': { event_id: '$ev_in_1' } });
+
+    // Thread reply with distinct root and parent event
+    await matrixChannelPlugin.sendOutbound({
+      pluginId: 'matrix',
+      botId: ctx.bot.botId,
+      channelId: '!room1:matrix.local',
+      text: 'thread reply',
+      threadId: '$root_1',
+      replyToId: '$child_2',
+    }, ctx);
+    const body2 = JSON.parse(String((fetchMock.mock.calls[2] as unknown as [string, RequestInit])[1].body));
+    expect(body2['m.relates_to']).toEqual({
+      rel_type: 'm.thread',
+      event_id: '$root_1',
+      is_falling_back: false,
+      'm.in_reply_to': { event_id: '$child_2' },
+    });
+
+    // Approval card with only threadId preserves m.thread root
+    await matrixChannelPlugin.sendApprovalCard!({
+      token: 'tok_mx_1',
+      pluginId: 'matrix',
+      botId: ctx.bot.botId,
+      channelId: '!room1:matrix.local',
+      threadId: '$root_2',
+      question: 'Approve?',
+      options: ['Yes', 'No'],
+      recommendedIndex: 0,
+      expiresAt: Date.now() + 60_000,
+    }, ctx);
+    const body3 = JSON.parse(String((fetchMock.mock.calls[3] as unknown as [string, RequestInit])[1].body));
+    expect(body3['m.relates_to']).toEqual({
+      rel_type: 'm.thread',
+      event_id: '$root_2',
+      is_falling_back: true,
+      'm.in_reply_to': { event_id: '$root_2' },
+    });
   });
 });

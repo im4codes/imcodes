@@ -20,6 +20,10 @@ import type {
   DaemonChannelSendResult,
 } from '../types.js';
 import { prepareChannelAttachments } from '../upload-helper.js';
+import {
+  resolveMattermostApprovalSecret,
+  signMattermostApprovalContext,
+} from '../../../../shared/office-channel-helpers.js';
 
 function redactSecret(err: unknown, secret: string): string {
   let msg = err instanceof Error ? err.message : String(err ?? 'mattermost_error');
@@ -262,15 +266,28 @@ export const mattermostLongConnPlugin: DaemonChannelPlugin = {
       const actionUrl = deps?.serverUrl
         ? `${deps.serverUrl.replace(/\/+$/, '')}/webhook${CHANNEL_WEBHOOK_SUBPATH}/${CHANNEL_BUILTIN_IDS.MATTERMOST}/${encodeURIComponent(bot.botId)}`
         : undefined;
-      const actions = card.options.slice(0, 8).map((opt, idx) => ({
-        id: `opt_${idx}`,
-        name: `${card.recommendedIndex === idx ? '★ ' : ''}${opt}`.slice(0, 64),
-        type: 'button',
-        style: card.recommendedIndex === idx ? 'good' : 'default',
-        integration: {
-          ...(actionUrl ? { url: actionUrl } : {}),
-          context: { imcodesApprovalToken: card.token, optionIndex: idx },
-        },
+      const signingSecret = resolveMattermostApprovalSecret(bot.config);
+      const actions = await Promise.all(card.options.slice(0, 8).map(async (opt, idx) => {
+        const context: Record<string, unknown> = { imcodesApprovalToken: card.token, optionIndex: idx };
+        if (signingSecret) {
+          context.imcodesApprovalSig = await signMattermostApprovalContext({
+            secret: signingSecret,
+            botId: bot.botId,
+            channelId: card.channelId,
+            token: card.token,
+            optionIndex: idx,
+          });
+        }
+        return {
+          id: `opt_${idx}`,
+          name: `${card.recommendedIndex === idx ? '★ ' : ''}${opt}`.slice(0, 64),
+          type: 'button',
+          style: card.recommendedIndex === idx ? 'good' : 'default',
+          integration: {
+            ...(actionUrl ? { url: actionUrl } : {}),
+            context,
+          },
+        };
       }));
       try {
         const res = await fetchImpl(`${serverUrl}/api/v4/posts`, {

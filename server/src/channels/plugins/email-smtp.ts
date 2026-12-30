@@ -150,7 +150,10 @@ export async function serverSendSmtp(input: ServerSmtpSendInput): Promise<{ mess
     await writeRaw(sock, 'EHLO imcodes.local\r\n');
     let ehlo = await expect([250], 'ehlo');
 
-    if (!input.secure && ehlo.lines.some((l) => /STARTTLS/i.test(l))) {
+    if (!input.secure) {
+      if (!ehlo.lines.some((l) => /\bSTARTTLS\b/i.test(l))) {
+        throw new Error('smtp_starttls_required');
+      }
       await writeRaw(sock, 'STARTTLS\r\n');
       await expect([220], 'starttls');
       sock.removeAllListeners('data');
@@ -218,7 +221,10 @@ export async function serverTestSmtp(input: ServerSmtpOptions): Promise<void> {
     await writeRaw(sock, 'EHLO imcodes.local\r\n');
     let ehlo = await reader.readResponse();
     if (ehlo.code !== 250) throw new Error(`smtp_ehlo_${ehlo.code}`);
-    if (!input.secure && ehlo.lines.some((l) => /STARTTLS/i.test(l))) {
+    if (!input.secure) {
+      if (!ehlo.lines.some((l) => /\bSTARTTLS\b/i.test(l))) {
+        throw new Error('smtp_starttls_required');
+      }
       await writeRaw(sock, 'STARTTLS\r\n');
       const st = await reader.readResponse();
       if (st.code !== 220) throw new Error(`smtp_starttls_${st.code}`);

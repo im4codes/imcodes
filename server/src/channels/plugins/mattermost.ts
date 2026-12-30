@@ -26,6 +26,11 @@ import {
   timingSafeStringEqual,
   verifyHmacSha256Header,
 } from '../security.js';
+import {
+  resolveMattermostApprovalSecret,
+  signMattermostApprovalContext,
+  verifyMattermostApprovalContext,
+} from '../../../../shared/office-channel-helpers.js';
 
 function normalizeBaseUrl(raw: string | undefined): string {
   return (raw ?? '').trim().replace(/\/+$/, '');
@@ -49,19 +54,34 @@ function parseMattermostPayload(req: Request, rawBody: string): Record<string, u
   }
 }
 
-export function buildMattermostApprovalAttachment(card: ChannelApprovalCard, actionUrl?: string): Record<string, unknown> {
-  const actions = card.options.slice(0, 8).map((opt, idx) => ({
-    id: `opt_${idx}`,
-    name: `${card.recommendedIndex === idx ? '★ ' : ''}${opt}`.slice(0, 64),
-    type: 'button',
-    style: card.recommendedIndex === idx ? 'good' : 'default',
-    integration: {
-      ...(actionUrl ? { url: actionUrl } : {}),
-      context: {
-        imcodesApprovalToken: card.token,
+export async function buildMattermostApprovalAttachment(
+  card: ChannelApprovalCard,
+  opts?: { actionUrl?: string; signingSecret?: string; botId?: string },
+): Promise<Record<string, unknown>> {
+  const actions = await Promise.all(card.options.slice(0, 8).map(async (opt, idx) => {
+    const context: Record<string, unknown> = {
+      imcodesApprovalToken: card.token,
+      optionIndex: idx,
+    };
+    if (opts?.signingSecret && opts.botId) {
+      context.imcodesApprovalSig = await signMattermostApprovalContext({
+        secret: opts.signingSecret,
+        botId: opts.botId,
+        channelId: card.channelId,
+        token: card.token,
         optionIndex: idx,
+      });
+    }
+    return {
+      id: `opt_${idx}`,
+      name: `${card.recommendedIndex === idx ? '★ ' : ''}${opt}`.slice(0, 64),
+      type: 'button',
+      style: card.recommendedIndex === idx ? 'good' : 'default',
+      integration: {
+        ...(opts?.actionUrl ? { url: opts.actionUrl } : {}),
+        context,
       },
-    },
+    };
   }));
   return {
     fallback: formatChannelApprovalCardText(card),
@@ -126,9 +146,38 @@ export const mattermostChannelPlugin: ServerChannelPlugin = {
   },
 
   async verifyInbound(req: Request, rawBody: string, ctx: ServerChannelPluginContext): Promise<boolean> {
+    const payload = parseMattermostPayload(req, rawBody);
+    const context = payload?.context as Record<string, unknown> | undefined;
+    const isApprovalCallback = Boolean(
+      context
+      && typeof context === 'object'
+      && typeof context.imcodesApprovalToken === 'string'
+      && context.imcodesApprovalToken.trim(),
+    );
+    if (isApprovalCallback && context) {
+      const approvalSecret = resolveMattermostApprovalSecret(ctx.bot.config);
+      const token = String(context.imcodesApprovalToken).trim();
+      const rawIdx = context.optionIndex;
+      const optionIndex = typeof rawIdx === 'number' && Number.isInteger(rawIdx) && rawIdx >= 0
+        ? rawIdx
+        : typeof rawIdx === 'string' && /^\d+$/.test(rawIdx)
+          ? Number(rawIdx)
+          : -1;
+      const signature = typeof context.imcodesApprovalSig === 'string' ? context.imcodesApprovalSig : '';
+      const channelId = typeof payload?.channel_id === 'string' ? payload.channel_id.trim() : '';
+      if (!approvalSecret || optionIndex < 0 || !channelId || !signature) return false;
+      return verifyMattermostApprovalContext({
+        secret: approvalSecret,
+        botId: ctx.bot.botId,
+        channelId,
+        token,
+        optionIndex,
+        signature,
+      });
+    }
+
     const secret = (ctx.bot.config.webhookSecret ?? '').trim();
     if (!secret) return false;
-    const payload = parseMattermostPayload(req, rawBody);
     const bodyToken = typeof payload?.token === 'string' ? payload.token.trim() : '';
     if (bodyToken && timingSafeStringEqual(bodyToken, secret)) return true;
     const authHeader = req.headers.get('authorization') ?? '';
@@ -268,7 +317,12 @@ export const mattermostChannelPlugin: ServerChannelPlugin = {
     const actionUrl = ctx.serverUrl
       ? `${ctx.serverUrl.replace(/\/+$/, '')}/webhook${CHANNEL_WEBHOOK_SUBPATH}/${CHANNEL_BUILTIN_IDS.MATTERMOST}/${encodeURIComponent(ctx.bot.botId)}`
       : undefined;
-    const attachment = buildMattermostApprovalAttachment(card, actionUrl);
+    const signingSecret = resolveMattermostApprovalSecret(ctx.bot.config);
+    const attachment = await buildMattermostApprovalAttachment(card, {
+      actionUrl,
+      signingSecret: signingSecret || undefined,
+      botId: ctx.bot.botId,
+    });
 
     if (ctx.bot.transport === CHANNEL_TRANSPORTS.OUTBOUND_ONLY) {
       if (!incomingUrl || !isSafeHttpUrl(incomingUrl)) return { ok: false, error: 'invalid_incoming_webhook_url' };

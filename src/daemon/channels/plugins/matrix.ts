@@ -19,6 +19,7 @@ import type {
   DaemonChannelSendResult,
 } from '../types.js';
 import { prepareChannelAttachments } from '../upload-helper.js';
+import { buildMatrixRelatesTo } from '../../../../shared/office-channel-helpers.js';
 
 function redactToken(err: unknown, token: string): string {
   let msg = err instanceof Error ? err.message : String(err ?? 'matrix_error');
@@ -183,8 +184,9 @@ export const matrixLongConnPlugin: DaemonChannelPlugin = {
               if (!text && attachments.length === 0) continue;
 
               const relates = ev.content['m.relates_to'];
-              const inReplyTo = relates?.['m.in_reply_to']?.event_id;
-              const threadId = relates?.rel_type === 'm.thread' ? relates.event_id : (inReplyTo ?? ev.event_id);
+              const threadId = relates?.rel_type === 'm.thread' && relates.event_id
+                ? relates.event_id
+                : undefined;
               const cmd = parseChannelCommand(text);
 
               await callbacks.onInbound({
@@ -264,6 +266,7 @@ export const matrixLongConnPlugin: DaemonChannelPlugin = {
       }
       const linkLines = formatChannelAttachmentLines(prepared.links, { serverUrl: deps?.serverUrl });
       const fullText = linkLines ? `${msg.text}\n\n${linkLines}` : msg.text;
+      const relatesTo = buildMatrixRelatesTo({ threadId: msg.threadId, replyToId: msg.replyToId });
       try {
         let lastId: string | undefined;
         for (const chunk of splitChannelMessage(fullText, 15_500)) {
@@ -272,8 +275,8 @@ export const matrixLongConnPlugin: DaemonChannelPlugin = {
             content.format = 'org.matrix.custom.html';
             content.formatted_body = markdownToMatrixHtml(chunk);
           }
-          if (msg.replyToId) {
-            content['m.relates_to'] = { 'm.in_reply_to': { event_id: msg.replyToId } };
+          if (relatesTo) {
+            content['m.relates_to'] = relatesTo;
           }
           const sent = await sendRoomEvent(roomId, content);
           if (!sent.ok) return sent;
@@ -283,12 +286,16 @@ export const matrixLongConnPlugin: DaemonChannelPlugin = {
           const mxc = await uploadMedia(up.name, up.bytes, up.mimeType).catch(() => null);
           if (!mxc) return { ok: false, error: `matrix_media_upload_failed:${up.name}` };
           const msgtype = up.mimeType.startsWith('image/') ? 'm.image' : 'm.file';
-          const mediaSent = await sendRoomEvent(roomId, {
+          const mediaContent: Record<string, unknown> = {
             msgtype,
             body: up.name,
             url: mxc,
             info: { mimetype: up.mimeType, size: up.bytes.byteLength },
-          });
+          };
+          if (relatesTo) {
+            mediaContent['m.relates_to'] = relatesTo;
+          }
+          const mediaSent = await sendRoomEvent(roomId, mediaContent);
           if (!mediaSent.ok) return mediaSent;
           lastId = mediaSent.externalMessageId;
         }

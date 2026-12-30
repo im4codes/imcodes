@@ -198,7 +198,10 @@ export async function sendSmtpEmail(input: SmtpSendInput): Promise<{ messageId: 
     await writeRaw(sock, 'EHLO imcodes.local\r\n');
     let ehlo = await expectCode([250], 'ehlo');
 
-    if (!input.secure && ehlo.lines.some((l) => /STARTTLS/i.test(l))) {
+    if (!input.secure) {
+      if (!ehlo.lines.some((l) => /\bSTARTTLS\b/i.test(l))) {
+        throw new Error('smtp_starttls_required');
+      }
       await writeRaw(sock, 'STARTTLS\r\n');
       await expectCode([220], 'starttls');
       sock.removeAllListeners('data');
@@ -266,7 +269,10 @@ export async function testSmtpConnection(input: EmailConnectionOptions): Promise
     await writeRaw(sock, 'EHLO imcodes.local\r\n');
     let ehlo = await reader.readSmtpResponse();
     if (ehlo.code !== 250) throw new Error(`smtp_ehlo_${ehlo.code}`);
-    if (!input.secure && ehlo.lines.some((l) => /STARTTLS/i.test(l))) {
+    if (!input.secure) {
+      if (!ehlo.lines.some((l) => /\bSTARTTLS\b/i.test(l))) {
+        throw new Error('smtp_starttls_required');
+      }
       await writeRaw(sock, 'STARTTLS\r\n');
       const st = await reader.readSmtpResponse();
       if (st.code !== 220) throw new Error(`smtp_starttls_${st.code}`);
@@ -317,15 +323,19 @@ export class ImapClient {
 
     if (!this.opts.secure) {
       const cap = await this.command('CAPABILITY');
-      if (cap.lines.some((l) => /\bSTARTTLS\b/i.test(l))) {
-        await this.command('STARTTLS');
-        sock.removeAllListeners('data');
-        sock.removeAllListeners('error');
-        sock.removeAllListeners('close');
-        const upgraded = await upgradeToTls(sock, this.opts.host, rejectUnauthorized, timeoutMs);
-        this.sock = upgraded;
-        this.reader.replaceSocket(upgraded);
+      if (!cap.lines.some((l) => /\bSTARTTLS\b/i.test(l))) {
+        this.sock.destroy();
+        this.sock = null;
+        this.reader = null;
+        throw new Error('imap_starttls_required');
       }
+      await this.command('STARTTLS');
+      sock.removeAllListeners('data');
+      sock.removeAllListeners('error');
+      sock.removeAllListeners('close');
+      const upgraded = await upgradeToTls(sock, this.opts.host, rejectUnauthorized, timeoutMs);
+      this.sock = upgraded;
+      this.reader.replaceSocket(upgraded);
     }
   }
 
@@ -364,14 +374,38 @@ export class ImapClient {
     await this.command(`LOGIN ${imapQuote(this.opts.username)} ${imapQuote(this.opts.password)}`);
   }
 
-  async selectInbox(): Promise<{ uidNext: number }> {
+  async selectInbox(): Promise<{ uidNext: number | null; uidValidity: number | null }> {
     const res = await this.command('SELECT INBOX');
-    let uidNext = 1;
+    let uidNext: number | null = null;
+    let uidValidity: number | null = null;
     for (const line of res.lines) {
-      const m = line.match(/\[UIDNEXT\s+(\d+)\]/i);
-      if (m) uidNext = Number(m[1]);
+      const nextMatch = line.match(/\[UIDNEXT\s+(\d+)\]/i);
+      if (nextMatch) {
+        const parsed = Number(nextMatch[1]);
+        if (Number.isInteger(parsed) && parsed >= 1) uidNext = parsed;
+      }
+      const valMatch = line.match(/\[UIDVALIDITY\s+(\d+)\]/i);
+      if (valMatch) {
+        const parsed = Number(valMatch[1]);
+        if (Number.isInteger(parsed) && parsed >= 1) uidValidity = parsed;
+      }
     }
-    return { uidNext };
+    return { uidNext, uidValidity };
+  }
+
+  async searchMaxUid(): Promise<number> {
+    const res = await this.command('UID SEARCH ALL');
+    let maxUid = 0;
+    for (const line of res.lines) {
+      const m = line.match(/^\*\s+SEARCH(?:\s+(.*))?$/i);
+      if (m && m[1]) {
+        for (const token of m[1].trim().split(/\s+/)) {
+          const n = Number(token);
+          if (Number.isInteger(n) && n > maxUid) maxUid = n;
+        }
+      }
+    }
+    return maxUid;
   }
 
   async searchNewUnseenSinceUid(lastUid: number): Promise<number[]> {

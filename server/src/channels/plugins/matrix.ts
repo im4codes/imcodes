@@ -17,6 +17,7 @@ import type {
   ServerChannelPluginContext,
 } from '../types.js';
 import { isSafeHttpUrl, sanitizeChannelError } from '../security.js';
+import { buildMatrixRelatesTo } from '../../../../shared/office-channel-helpers.js';
 
 function normalizeBaseUrl(raw: string | undefined): string {
   return (raw ?? '').trim().replace(/\/+$/, '');
@@ -67,10 +68,9 @@ async function sendMatrixText(
         content.format = 'org.matrix.custom.html';
         content.formatted_body = simpleMarkdownToMatrixHtml(chunk);
       }
-      if (opts?.replyToId) {
-        content['m.relates_to'] = {
-          'm.in_reply_to': { event_id: opts.replyToId },
-        };
+      const relatesTo = buildMatrixRelatesTo({ threadId: opts?.threadId, replyToId: opts?.replyToId });
+      if (relatesTo) {
+        content['m.relates_to'] = relatesTo;
       }
       const res = await fetchImpl(
         `${homeserverUrl}/_matrix/client/v3/rooms/${encodeURIComponent(targetRoom)}/send/m.room.message/${encodeURIComponent(txnId)}`,
