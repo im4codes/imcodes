@@ -197,11 +197,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ env.NODE_VERSION_PRIMARY }}
-          cache: 'npm'
+          cache: ${{ runner.environment != 'self-hosted' && 'npm' || '' }}
           cache-dependency-path: |
             package-lock.json
             apps/pc-app/package-lock.json
       - name: Cache Electron and electron-builder downloads (macOS)
+        if: runner.environment != 'self-hosted'
         uses: actions/cache@v4
         with:
           path: |

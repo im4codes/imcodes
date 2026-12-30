@@ -200,7 +200,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ env.NODE_VERSION_PRIMARY }}
-          cache: 'npm'
+          cache: ${{ runner.environment != 'self-hosted' && 'npm' || '' }}
       - name: Cache bundled macOS tmux
         id: tmux_cache
         uses: actions/cache@v4
@@ -247,7 +247,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ env.NODE_VERSION_PRIMARY }}
-          cache: 'npm'
+          cache: ${{ runner.environment != 'self-hosted' && 'npm' || '' }}
       - run: ./scripts/ci-npm-ci.sh .
       - run: npm run test:unit:macos:remote-desktop
 
@@ -275,7 +275,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ env.NODE_VERSION_PRIMARY }}
-          cache: 'npm'
+          cache: ${{ runner.environment != 'self-hosted' && 'npm' || '' }}
       - run: ./scripts/ci-npm-ci.sh .
       - name: Restore the pinned Chromium LLVM Intel host toolchain
         if: runner.arch == 'X64'
@@ -1541,7 +1541,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ env.NODE_VERSION_PRIMARY }}
-          cache: 'npm'
+          cache: ${{ runner.environment != 'self-hosted' && 'npm' || '' }}
       - name: Install dependencies
         shell: bash
         run: ./scripts/ci-npm-ci.sh .
@@ -2693,7 +2693,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ env.NODE_VERSION_PRIMARY }}
-          cache: 'npm'
+          cache: ${{ runner.environment != 'self-hosted' && 'npm' || '' }}
       - name: Install Linux musl toolchain
         if: runner.os == 'Linux'
         run: |
