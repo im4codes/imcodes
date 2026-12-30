@@ -64,7 +64,8 @@ describe('Teams cross-replica conversation routes on real PostgreSQL', () => {
           INSERT INTO users(id) VALUES ('u_owner');
           INSERT INTO servers(id, user_id) VALUES ('srv_1', 'u_owner');
         `);
-        await db.execute(readFileSync(MIGRATION_174_PATH, 'utf8'));
+        // Apply 174 via psql -f (non-transactional autocommit, matching -- imcodes:no-transaction).
+        execFileSync(join(binDir, 'psql'), ['-h', sockDir, '-U', 'postgres', '-d', 'test_routes', '-v', 'ON_ERROR_STOP=1', '-f', MIGRATION_174_PATH], { stdio: 'pipe' });
         // Apply 176 twice to prove idempotency.
         await db.execute(readFileSync(MIGRATION_176_PATH, 'utf8'));
         await db.execute(readFileSync(MIGRATION_176_PATH, 'utf8'));
