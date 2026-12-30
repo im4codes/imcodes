@@ -16,8 +16,6 @@ export const DEFAULT_COMPRESSION_FALLBACK_TTL_MS = 60_000;
 export interface DetectCompressionFallbackOptions {
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
-  ttlMs?: number;
-  now?: () => number;
   listConnectedProviders?: () => string[];
   evaluatePolicy?: (options?: { env?: NodeJS.ProcessEnv }) => OpenCodeTransportPolicyDecision;
   isEmbeddedSupported?: () => boolean;
@@ -110,8 +108,6 @@ export async function detectInstalledCompressionFallbackBackends(
       || options.isEmbeddedSupported !== undefined
       || options.isExecutableFile !== undefined
       || options.resolveCliAsync !== undefined
-      || options.ttlMs !== undefined
-      || options.now !== undefined
     ),
   );
   if (hasCustomOverrides) {
@@ -154,7 +150,9 @@ export async function resolveDaemonCompressionUsageContext(options: {
   listConnectedProviders?: () => string[];
   detectFallbackBackends?: () => Promise<SharedContextRuntimeBackend[]>;
 } = {}): Promise<SharedContextUsageContext> {
-  const availableBackends = (options.listConnectedProviders ?? listConnectedProviderIds)();
+  const availableBackends = (
+    options.listConnectedProviders ?? (() => listConnectedProviderIds({ excludeFallbackOnly: true }))
+  )();
   const fallbackBackends = await (
     options.detectFallbackBackends ?? detectInstalledCompressionFallbackBackends
   )().catch(() => [] as SharedContextRuntimeBackend[]);

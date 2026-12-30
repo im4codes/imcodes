@@ -96,7 +96,7 @@ import {
   isLoopbackHostname,
   redactProviderError,
   redactSecretText,
-  resolveOpenCodeCliLaunchPlan,
+  resolveOpenCodeCliLaunchPlanAsync,
   stopChildProcessAndWait,
   stopOpenCodeServerAndWait,
   type OpenCodeCliLaunchPlan,
@@ -457,7 +457,7 @@ async function spawnV1OpencodeServer(options: OpenCodeV1RuntimeStartOptions): Pr
   const launchPlan = options.launchPlan
     ?? (options.binaryPath
       ? buildOpenCodeCliLaunchPlan(options.binaryPath)
-      : resolveOpenCodeCliLaunchPlan({ env: options.env }));
+      : await resolveOpenCodeCliLaunchPlanAsync({ env: options.env }));
   if (!launchPlan) {
     throw new Error('ENOENT: OpenCode v1 CLI binary not found');
   }
@@ -1610,7 +1610,7 @@ export class OpenCodeV1CliProvider implements TransportProvider, InteractiveQues
           const configuredBin = safeString(config.binaryPath) ?? this.binaryPath;
           this.launchPlan = configuredBin
             ? buildOpenCodeCliLaunchPlan(configuredBin, { env: this.spawnEnv })
-            : (resolveOpenCodeCliLaunchPlan({ env: this.spawnEnv }) ?? undefined);
+            : (await resolveOpenCodeCliLaunchPlanAsync({ env: this.spawnEnv }) ?? undefined);
           this.binaryPath = this.launchPlan?.resolvedPath ?? configuredBin;
         }
         const port = positiveNumber(config.port) || await reserveLoopbackPort();

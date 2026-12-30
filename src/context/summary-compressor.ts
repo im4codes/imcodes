@@ -622,7 +622,7 @@ async function sendWithRetry(
             ? (fallbackState.capturedCatalog ?? null)
             : await (async () => {
                 const { ensureProviderConnected } = await import('../agent/provider-registry.js');
-                const provider = await ensureProviderConnected(currentSelection.backend, {});
+                const provider = await ensureProviderConnected(currentSelection.backend, {}, { fallbackOnly: true });
                 return provider.listModels?.(true).catch(() => null);
               })();
           const fallbackModel = selectFallbackCompressionModel(
@@ -753,7 +753,7 @@ async function getCompressionProvider(
   // provider instance supervision + user transport sessions use — so no
   // parallel codex/claude/qwen child processes are spawned.
   const { ensureProviderConnected } = await import('../agent/provider-registry.js');
-  const provider = await ensureProviderConnected(backend, {});
+  const provider = await ensureProviderConnected(backend, {}, { fallbackOnly: true });
 
   // Create a dedicated sub-session. UUID sessionKey keeps it distinct from
   // any user-facing session; the SDK treats it as an independent thread.
@@ -1341,7 +1341,7 @@ async function sendToProvider(
 
   if (isIsolatedDocSummary) {
     const { ensureProviderConnected } = await import('../agent/provider-registry.js');
-    provider = await ensureProviderConnected(resolvedSelection.backend, {});
+    provider = await ensureProviderConnected(resolvedSelection.backend, {}, { fallbackOnly: true });
     await maybeSubstituteFromCachedCatalog(provider);
     sessionId = await provider.createSession({
       sessionKey: randomUUID(),
@@ -1364,7 +1364,7 @@ async function sendToProvider(
       && sessionConfig.agentId
     ) {
       const { ensureProviderConnected } = await import('../agent/provider-registry.js');
-      const candidate = await ensureProviderConnected(resolvedSelection.backend, {});
+      const candidate = await ensureProviderConnected(resolvedSelection.backend, {}, { fallbackOnly: true });
       await maybeSubstituteFromCachedCatalog(candidate);
     }
     const acquired = await getCompressionProvider(resolvedSelection.backend, sessionConfig);

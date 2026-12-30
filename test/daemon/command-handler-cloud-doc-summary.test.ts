@@ -863,7 +863,7 @@ describe('command-handler cloud_doc.summary_request', () => {
       );
       expect(ok).toBe(true);
       expect(posted[0]?.aiSummary).toBe('OpenCode fallback cloud doc summary.');
-      expect(ensureProviderConnected).toHaveBeenCalledWith('opencode-sdk', {});
+      expect(ensureProviderConnected).toHaveBeenCalledWith('opencode-sdk', {}, { fallbackOnly: true });
       expect(opencodeProvider.createSession).toHaveBeenCalledWith(expect.objectContaining({
         agentId: 'opencode/big-pickle',
       }));

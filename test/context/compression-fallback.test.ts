@@ -445,7 +445,7 @@ describe('compression-fallback & OpenCode auto fallback', () => {
       expect(res.backend).toBe(OPENCODE_SDK_AGENT_TYPE);
       expect(res.model).toBe(DEFAULT_OPENCODE_CONTEXT_MODEL);
       expect(res.usedBackup).toBe(true);
-      expect(ensureProviderConnectedMock).toHaveBeenCalledWith(OPENCODE_SDK_AGENT_TYPE, {});
+      expect(ensureProviderConnectedMock).toHaveBeenCalledWith(OPENCODE_SDK_AGENT_TYPE, {}, { fallbackOnly: true });
     });
 
     it('never falls back to opencode-sdk for strict manual server-proxy-only configs', async () => {
