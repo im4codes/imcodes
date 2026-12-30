@@ -12,6 +12,7 @@ interface WorkflowStep {
   name?: string;
   uses?: string;
   if?: string;
+  shell?: string;
   run?: string;
   with?: Record<string, unknown>;
 }
@@ -368,5 +369,27 @@ describe('self-hosted macOS CI cloud cache guards', () => {
     expect(compatCache?.with?.path).toBe('${{ runner.temp }}/imcodes-node-exe-cache');
     const compatConfig = compatSteps.find((s) => s.name === 'Configure Node SEA runtime cache directory');
     expect(compatConfig?.run).toBe('echo "NODE_EXE_CACHE=${{ runner.temp }}/imcodes-node-exe-cache" >> "$GITHUB_ENV"');
+  });
+
+  it('installs root and pc-app dependencies via ci-npm-ci.sh with bash in build-pc-app.yml', () => {
+    const pcApp = parseYaml(readFileSync(join(WORKFLOWS_DIR, 'build-pc-app.yml'), 'utf8')) as WorkflowDoc;
+
+    for (const jobId of ['build-macos', 'build-windows'] as const) {
+      const steps = pcApp.jobs?.[jobId]?.steps ?? [];
+      const installStep = steps.find((s) => s.name === 'Install root and pc-app dependencies');
+      expect(installStep, `build-pc-app.yml:${jobId} missing install step`).toBeTruthy();
+      expect(installStep?.shell, `build-pc-app.yml:${jobId} shell`).toBe('bash');
+      expect(installStep?.run).toContain('set -euo pipefail');
+      expect(installStep?.run).toContain('./scripts/ci-npm-ci.sh .');
+      expect(installStep?.run).toContain('./scripts/ci-npm-ci.sh apps/pc-app');
+    }
+
+    for (const [jobId, job] of Object.entries(pcApp.jobs ?? {})) {
+      for (const step of job.steps ?? []) {
+        const runText = step.run ?? '';
+        expect(runText, `build-pc-app.yml:${jobId}:${step.name ?? ''} raw npm ci`).not.toMatch(/\bnpm\s+ci\b/);
+        expect(runText, `build-pc-app.yml:${jobId}:${step.name ?? ''} raw npm --prefix ci`).not.toMatch(/\bnpm\s+--prefix\s+\S+\s+ci\b/);
+      }
+    }
   });
 });
