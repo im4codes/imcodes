@@ -150,7 +150,7 @@ import { CHAT_MESSAGE_ORIGINS, classifyUserMessageOrigin } from '@shared/chat-me
 import { CollabMessageCard } from './CollabMessageCard.js';
 import { QuickCollabInboundCard } from './QuickCollabInboundCard.js';
 import { formatChatDateTime, formatChatMediumDateTime, formatChatMonthDayTime, resolveI18nLocale } from '../util/chat-datetime.js';
-import { ChatVisibilityContext, shouldRevalidateImagePathForText } from '../util/chat-visibility-context.js';
+import { ChatVisibilityContext, createMessageImagePathMatcher } from '../util/chat-visibility-context.js';
 import { isConstrainedMobileRuntime } from '../native-platform.js';
 import { renderedUserMessageExceedsLineLimit, useMessageLineFold } from '../util/message-fold.js';
 import { findTaggedAttachmentCloseParen } from '../tagged-attachment.js';
@@ -5523,8 +5523,9 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       const attachmentPaths = ev.type === 'user.message' ? extractAttachmentPaths(payload) : [];
       if (subscribedPaths.length > 0 && (isStreamingCompletion || ev.type === 'assistant.text' || ev.type === 'user.message')) {
         const text = typeof payload?.text === 'string' ? payload.text : '';
+        const matchesMessageText = createMessageImagePathMatcher(text);
         for (const candidate of subscribedPaths) {
-          const matchesText = shouldRevalidateImagePathForText(candidate, text);
+          const matchesText = matchesMessageText(candidate);
           const matchesAttachment = attachmentPaths.includes(candidate);
           if (!matchesText && !matchesAttachment) continue;
           if (ev.type === 'user.message') {

@@ -106,8 +106,10 @@ export function ChatLocalImagePreview({ path, loadImagePreview, onDownload, capt
   loadImagePreviewRef.current = loadImagePreview;
   const effectScopeOrLoader = loadImagePreview.scopeKey ?? loadImagePreview;
   const initialPeekRef = useRef<ReturnType<typeof resolvePeekPreview> | undefined>(undefined);
-  if (initialPeekRef.current === undefined) {
-    initialPeekRef.current = resolvePeekPreview(loadImagePreview, path);
+  const didInitPeekRef = useRef(false);
+  if (!didInitPeekRef.current) {
+    didInitPeekRef.current = true;
+    initialPeekRef.current = chatVisible ? resolvePeekPreview(loadImagePreview, path) : undefined;
   }
   const [preview, setPreview] = useState<PreviewState>(() => initialPeekRef.current?.state ?? { status: 'loading' });
   const [lightboxOpen, setLightboxOpen] = useState(false);

@@ -937,18 +937,25 @@ const PROVISIONAL_TRANSPORT_HISTORY_PREFIX = 'transport-history:';
 const TIMELINE_SNAPSHOT_WRITE_DELAY_MS = 750;
 const TIMELINE_SNAPSHOT_MOBILE_VISIBLE_WRITE_DELAY_MS = 3_000;
 const TIMELINE_SNAPSHOT_PASSIVE_WRITE_DELAY_MS = 10_000;
-const registeredPresentationCountByCacheKey = new Map<string, number>();
 const activeVisiblePresentationCountByCacheKey = new Map<string, number>();
 
 function getTimelineSnapshotPersistDelayMs(cacheKey: string): number {
-  const registered = registeredPresentationCountByCacheKey.get(cacheKey) ?? 0;
   const activeVisible = activeVisiblePresentationCountByCacheKey.get(cacheKey) ?? 0;
-  if (registered > 0 && activeVisible <= 0) {
+  if (activeVisible <= 0) {
     return TIMELINE_SNAPSHOT_PASSIVE_WRITE_DELAY_MS;
   }
   return isConstrainedMobileRuntime()
     ? TIMELINE_SNAPSHOT_MOBILE_VISIBLE_WRITE_DELAY_MS
     : TIMELINE_SNAPSHOT_WRITE_DELAY_MS;
+}
+
+function reschedulePendingTimelineSnapshotPersist(cacheKey: string): void {
+  const timer = pendingTimelineSnapshotTimers.get(cacheKey);
+  if (!timer || !pendingTimelineSnapshotTails.has(cacheKey)) return;
+  clearTimeout(timer);
+  pendingTimelineSnapshotTimers.set(cacheKey, setTimeout(() => {
+    flushTimelineSnapshotPersist(cacheKey);
+  }, getTimelineSnapshotPersistDelayMs(cacheKey)));
 }
 // Streaming assistant.text deltas are NOT written to IDB per-tick (too frequent —
 // see shouldPersistTimelineEvent). Instead, persist the LATEST streaming text to
@@ -4933,24 +4940,19 @@ export function useTimeline(
   useEffect(() => {
     if (!cacheKey) return;
     const isActiveOrVisible = isActiveSession || isVisible;
-    registeredPresentationCountByCacheKey.set(
-      cacheKey,
-      (registeredPresentationCountByCacheKey.get(cacheKey) ?? 0) + 1,
-    );
-    if (isActiveOrVisible) {
-      activeVisiblePresentationCountByCacheKey.set(
-        cacheKey,
-        (activeVisiblePresentationCountByCacheKey.get(cacheKey) ?? 0) + 1,
-      );
+    if (!isActiveOrVisible) return;
+    const prevActive = activeVisiblePresentationCountByCacheKey.get(cacheKey) ?? 0;
+    activeVisiblePresentationCountByCacheKey.set(cacheKey, prevActive + 1);
+    if (prevActive === 0) {
+      reschedulePendingTimelineSnapshotPersist(cacheKey);
     }
     return () => {
-      const nextReg = (registeredPresentationCountByCacheKey.get(cacheKey) ?? 1) - 1;
-      if (nextReg <= 0) registeredPresentationCountByCacheKey.delete(cacheKey);
-      else registeredPresentationCountByCacheKey.set(cacheKey, nextReg);
-      if (isActiveOrVisible) {
-        const nextActive = (activeVisiblePresentationCountByCacheKey.get(cacheKey) ?? 1) - 1;
-        if (nextActive <= 0) activeVisiblePresentationCountByCacheKey.delete(cacheKey);
-        else activeVisiblePresentationCountByCacheKey.set(cacheKey, nextActive);
+      const nextActive = (activeVisiblePresentationCountByCacheKey.get(cacheKey) ?? 1) - 1;
+      if (nextActive <= 0) {
+        activeVisiblePresentationCountByCacheKey.delete(cacheKey);
+        reschedulePendingTimelineSnapshotPersist(cacheKey);
+      } else {
+        activeVisiblePresentationCountByCacheKey.set(cacheKey, nextActive);
       }
     };
   }, [cacheKey, isActiveSession, isVisible]);

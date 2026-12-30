@@ -150,13 +150,13 @@ describe('iPhone WKWebView memory & IO fixes (tsk_ca3cc19f65)', () => {
     expect(migratedMeta?.bytes).toBeUndefined();
 
     // 3. Spy on IDBDatabase.transaction and IDBObjectStore.openCursor.
-    const txStoresLog: string[][] = [];
+    const txLog: Array<{ stores: string[]; mode: IDBTransactionMode | undefined }> = [];
     const cursorStoresLog: string[] = [];
     const origTx = IDBDatabase.prototype.transaction;
     const origOpenCursor = IDBObjectStore.prototype.openCursor;
     vi.spyOn(IDBDatabase.prototype, 'transaction').mockImplementation(function (this: IDBDatabase, storeNames, mode, options) {
       const names = Array.isArray(storeNames) ? [...storeNames] : [storeNames];
-      txStoresLog.push(names);
+      txLog.push({ stores: names, mode });
       return origTx.call(this, storeNames, mode, options);
     });
     vi.spyOn(IDBObjectStore.prototype, 'openCursor').mockImplementation(function (this: IDBObjectStore, query, direction) {
@@ -165,14 +165,14 @@ describe('iPhone WKWebView memory & IO fixes (tsk_ca3cc19f65)', () => {
     });
 
     // 3a. touchIdbAccess (triggered by peek after >5min) touches ONLY image_meta.
-    txStoresLog.length = 0;
+    txLog.length = 0;
     peekCachedChatLocalImagePreview(keyV1, t0 + 10 * 60 * 1000);
     await __flushChatImageCacheWritesForTests();
-    expect(txStoresLog.length).toBeGreaterThan(0);
-    expect(txStoresLog.every((stores) => stores.length === 1 && stores[0] === CHAT_IMAGE_IDB_META_STORE_NAME)).toBe(true);
+    expect(txLog.length).toBeGreaterThan(0);
+    expect(txLog.every((tx) => tx.stores.length === 1 && tx.stores[0] === CHAT_IMAGE_IDB_META_STORE_NAME)).toBe(true);
 
     // 3b. persistIdbRevalidationMeta (unchanged revalidate) touches ONLY image_meta.
-    txStoresLog.length = 0;
+    txLog.length = 0;
     const rev = await revalidateCachedChatLocalImagePreview(
       keyV1,
       async () => ({ status: 'unchanged', fileVersion: '128:100' }),
@@ -181,8 +181,8 @@ describe('iPhone WKWebView memory & IO fixes (tsk_ca3cc19f65)', () => {
     );
     expect(rev.status).toBe('not_modified');
     await __flushChatImageCacheWritesForTests();
-    expect(txStoresLog.length).toBeGreaterThan(0);
-    expect(txStoresLog.every((stores) => stores.length === 1 && stores[0] === CHAT_IMAGE_IDB_META_STORE_NAME)).toBe(true);
+    expect(txLog.length).toBeGreaterThan(0);
+    expect(txLog.every((tx) => tx.stores.length === 1 && tx.stores[0] === CHAT_IMAGE_IDB_META_STORE_NAME)).toBe(true);
 
     // 3c. Writing a new entry scans cursor ONLY on image_meta (never images).
     cursorStoresLog.length = 0;
@@ -195,22 +195,36 @@ describe('iPhone WKWebView memory & IO fixes (tsk_ca3cc19f65)', () => {
     expect(cursorStoresLog.length).toBeGreaterThan(0);
     expect(cursorStoresLog.every((name) => name === CHAT_IMAGE_IDB_META_STORE_NAME)).toBe(true);
 
-    // 4. Missing image_meta row is recreated cleanly by revalidate without touching images.
+    // 4. Missing image_meta row is repaired from readonly images record with EXACT byteSize/createdAt/expiresAt (never readwrite images, never fake 0/now+TTL).
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(CHAT_IMAGE_IDB_META_STORE_NAME, 'readwrite');
       tx.objectStore(CHAT_IMAGE_IDB_META_STORE_NAME).delete(keyV1);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
-    txStoresLog.length = 0;
+    txLog.length = 0;
     await revalidateCachedChatLocalImagePreview(
       keyV1,
-      async () => ({ status: 'unchanged', fileVersion: '128:101' }),
+      async () => ({ notModified: true, fileVersion: '128:100' }),
       t0 + 13 * 60 * 1000,
       { force: true },
     );
     await __flushChatImageCacheWritesForTests();
-    expect(txStoresLog.every((stores) => stores.length === 1 && stores[0] === CHAT_IMAGE_IDB_META_STORE_NAME)).toBe(true);
+    expect(txLog.some((tx) => tx.stores.includes(CHAT_IMAGE_IDB_STORE_NAME) && tx.mode === 'readwrite')).toBe(false);
+    const repairedMeta = await new Promise<Record<string, unknown> | undefined>((resolve, reject) => {
+      const tx = db.transaction(CHAT_IMAGE_IDB_META_STORE_NAME, 'readonly');
+      const req = tx.objectStore(CHAT_IMAGE_IDB_META_STORE_NAME).get(keyV1);
+      req.onsuccess = () => resolve(req.result as Record<string, unknown> | undefined);
+      req.onerror = () => reject(req.error);
+    });
+    expect(repairedMeta).toMatchObject({
+      key: keyV1,
+      byteSize: 128,
+      createdAt: t0,
+      expiresAt: t0 + CHAT_IMAGE_CACHE_TTL_MS,
+      fileVersion: '128:100',
+      lastRevalidatedAt: t0 + 13 * 60 * 1000,
+    });
     __clearChatLocalImagePreviewMemoryForTests();
     const afterMissingMeta = await getCachedChatLocalImagePreview(
       keyV1,
@@ -218,6 +232,62 @@ describe('iPhone WKWebView memory & IO fixes (tsk_ca3cc19f65)', () => {
       t0 + 14 * 60 * 1000,
     );
     expect(afterMissingMeta.dataUrl).toBe('data:image/png;base64,VjE=');
+
+    // 4b. Memory-only entry (no images row) never creates an orphan image_meta row on touch/revalidate.
+    const memOnlyKey = 'server:s1\0/repo/mem-only.png';
+    await getCachedChatLocalImagePreview(
+      memOnlyKey,
+      async () => ({ dataUrl: 'data:image/png;base64,TU0=', alt: 'mem-only.png' }),
+      t0 + 15 * 60 * 1000,
+      { persist: false },
+    );
+    peekCachedChatLocalImagePreview(memOnlyKey, t0 + 25 * 60 * 1000);
+    await revalidateCachedChatLocalImagePreview(
+      memOnlyKey,
+      async () => ({ notModified: true, fileVersion: '4:1' }),
+      t0 + 26 * 60 * 1000,
+      { force: true, persist: false },
+    );
+    await __flushChatImageCacheWritesForTests();
+    const orphanMeta = await new Promise<Record<string, unknown> | undefined>((resolve, reject) => {
+      const tx = db.transaction(CHAT_IMAGE_IDB_META_STORE_NAME, 'readonly');
+      const req = tx.objectStore(CHAT_IMAGE_IDB_META_STORE_NAME).get(memOnlyKey);
+      req.onsuccess = () => resolve(req.result as Record<string, unknown> | undefined);
+      req.onerror = () => reject(req.error);
+    });
+    expect(orphanMeta).toBeUndefined();
+
+    // 4c. Expired images row with missing image_meta is deleted from both stores instead of resurrecting TTL.
+    const expiredKey = 'server:s1\0/repo/expired-missing-meta.png';
+    await getCachedChatLocalImagePreview(
+      expiredKey,
+      async () => ({ dataUrl: 'data:image/png;base64,RVg=', alt: 'expired.png' }),
+      t0,
+    );
+    await __flushChatImageCacheWritesForTests();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(CHAT_IMAGE_IDB_META_STORE_NAME, 'readwrite');
+      tx.objectStore(CHAT_IMAGE_IDB_META_STORE_NAME).delete(expiredKey);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    const afterExpiryNow = t0 + CHAT_IMAGE_CACHE_TTL_MS + 10_000;
+    await revalidateCachedChatLocalImagePreview(
+      expiredKey,
+      async () => ({ notModified: true, fileVersion: '64:1' }),
+      afterExpiryNow,
+      { force: true },
+    );
+    await __flushChatImageCacheWritesForTests();
+    const expiredRows = await new Promise<{ img: unknown; meta: unknown }>((resolve, reject) => {
+      const tx = db.transaction([CHAT_IMAGE_IDB_STORE_NAME, CHAT_IMAGE_IDB_META_STORE_NAME], 'readonly');
+      const imgReq = tx.objectStore(CHAT_IMAGE_IDB_STORE_NAME).get(expiredKey);
+      const metaReq = tx.objectStore(CHAT_IMAGE_IDB_META_STORE_NAME).get(expiredKey);
+      tx.oncomplete = () => resolve({ img: imgReq.result, meta: metaReq.result });
+      tx.onerror = () => reject(tx.error);
+    });
+    expect(expiredRows.img).toBeUndefined();
+    expect(expiredRows.meta).toBeUndefined();
     db.close();
   });
 
@@ -259,31 +329,51 @@ describe('iPhone WKWebView memory & IO fixes (tsk_ca3cc19f65)', () => {
     // Colliding generic basenames inside uploads must NOT match bare basename text.
     expect(shouldRevalidateImagePathForText('/home/u/.imcodes/uploads/abc/image.png', 'uploaded another image.png')).toBe(false);
     expect(shouldRevalidateImagePathForText('C:\\Users\\u\\.imcodes\\node\\uploads\\xyz\\03.png', 'check 03.png')).toBe(false);
-    // Exact full path match DOES revalidate (even across slash normalization).
+    // Exact full path match DOES revalidate (even across slash normalization and trailing sentence punctuation).
     expect(shouldRevalidateImagePathForText('/home/u/.imcodes/uploads/abc/image.png', 'updated /home/u/.imcodes/uploads/abc/image.png')).toBe(true);
+    expect(shouldRevalidateImagePathForText('/home/u/.imcodes/uploads/batch/image.png', 'updated /home/u/.imcodes/uploads/batch/image.png.')).toBe(true);
+    expect(shouldRevalidateImagePathForText('/home/u/.imcodes/uploads/batch/image.png', 'see [shot](/home/u/.imcodes/uploads/batch/image.png)')).toBe(true);
     expect(shouldRevalidateImagePathForText('C:\\Users\\u\\.imcodes\\node\\uploads\\xyz\\03.png', 'updated C:/Users/u/.imcodes/node/uploads/xyz/03.png')).toBe(true);
+    // Shared-prefix lookalikes MUST NOT match unique upload paths.
+    expect(shouldRevalidateImagePathForText('/home/u/.imcodes/uploads/batch/image.png', 'see /home/u/.imcodes/uploads/batch/image.png.bak.png')).toBe(false);
+    expect(shouldRevalidateImagePathForText('/home/u/.imcodes/uploads/batch/image.png', 'see /home/u/.imcodes/uploads/batch/image.png2')).toBe(false);
+    expect(shouldRevalidateImagePathForText('/home/u/.imcodes/uploads/batch/image.png', 'see /home/u/.imcodes/uploads/batch/image.png-copy')).toBe(false);
+    expect(shouldRevalidateImagePathForText('/home/u/.imcodes/uploads/batch/image.png', 'see prefix/home/u/.imcodes/uploads/batch/image.png')).toBe(false);
+    expect(shouldRevalidateImagePathForText('/home/u/.imcodes/uploads/batch/image.png', 'see [shot](/home/u/.imcodes/uploads/batch/image.png.bak.png)')).toBe(false);
     // Ordinary workspace path keeps basename matching.
     expect(shouldRevalidateImagePathForText('/repo/live-shot.png', 'updated live-shot.png')).toBe(true);
   });
 
-  it('defers ChatLocalImagePreview loading while hidden and loads lazily with async decoding once visible', async () => {
-    const loader = vi.fn().mockResolvedValue({ dataUrl: 'data:image/png;base64,QQ==', alt: 'deferred.png' });
+  it('defers ChatLocalImagePreview peek and loading while hidden and renders lazily once visible', async () => {
+    const loader = Object.assign(
+      vi.fn().mockResolvedValue({ dataUrl: 'data:image/png;base64,QQ==', alt: 'deferred.png' }),
+      {
+        peek: vi.fn(() => ({
+          result: { dataUrl: 'blob:hidden-peek', alt: 'h.png' },
+          isMaterialized: true,
+          loaded: true,
+        })),
+      },
+    );
     const { container, rerender } = render(
       <ChatVisibilityContext.Provider value={false}>
         <ChatLocalImagePreview path="/repo/deferred.png" loadImagePreview={loader} />
       </ChatVisibilityContext.Provider>,
     );
     await new Promise((r) => setTimeout(r, 20));
+    expect(loader.peek).not.toHaveBeenCalled();
     expect(loader).not.toHaveBeenCalled();
+    expect(container.querySelector('img')).toBeNull();
 
     rerender(
       <ChatVisibilityContext.Provider value={true}>
         <ChatLocalImagePreview path="/repo/deferred.png" loadImagePreview={loader} />
       </ChatVisibilityContext.Provider>,
     );
-    await waitFor(() => expect(loader).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(loader.peek).toHaveBeenCalled());
     await waitFor(() => expect(container.querySelector('img')).not.toBeNull());
     const img = container.querySelector('img') as HTMLImageElement;
+    expect(img.getAttribute('src')).toBe('blob:hidden-peek');
     expect(img.getAttribute('loading')).toBe('lazy');
     expect(img.getAttribute('decoding')).toBe('async');
   });
@@ -470,6 +560,102 @@ describe('iPhone WKWebView memory & IO fixes (tsk_ca3cc19f65)', () => {
       await checkDelay('sess_desktop_active', { isActiveSession: true, isVisible: true, mobile: false }, 750);
       await checkDelay('sess_mobile_visible', { isActiveSession: true, isVisible: true, mobile: true }, 3_000);
       await checkDelay('sess_passive_hidden', { isActiveSession: false, isVisible: false, mobile: false }, 10_000);
+
+      // Unmounted cache-only WS ingest (registered === 0, activeVisible === 0) must use passive 10s delay.
+      vi.spyOn(nativePlatform, 'isConstrainedMobileRuntime').mockReturnValue(false);
+      const serverId = 'srv_snap_throttle';
+      const unmountedId = 'sess_unmounted_ws';
+      const unmountedKey = `rcc_timeline_snapshot:${serverId}:${unmountedId}`;
+      localStorage.removeItem(unmountedKey);
+      act(() => {
+        ingestTimelineEventForCache({
+          eventId: `ev-${unmountedId}-1`,
+          sessionId: unmountedId,
+          type: 'user.message',
+          ts: 1_700_000_000_000,
+          epoch: 1,
+          seq: 1,
+          source: 'daemon',
+          confidence: 'high',
+          payload: { text: 'msg-unmounted' },
+        }, serverId);
+      });
+      await act(async () => { vi.advanceTimersByTime(3_000); });
+      expect(localStorage.getItem(unmountedKey)).toBeNull();
+      await act(async () => { vi.advanceTimersByTime(6_950); });
+      expect(localStorage.getItem(unmountedKey)).toBeNull();
+      await act(async () => { vi.advanceTimersByTime(100); });
+      expect(localStorage.getItem(unmountedKey)).toContain('msg-unmounted');
+
+      // Visible (750ms) -> hidden at 200ms reschedules pending timer to 10s.
+      const hideId = 'sess_hide_reschedule';
+      const hideKey = `rcc_timeline_snapshot:${serverId}:${hideId}`;
+      localStorage.removeItem(hideKey);
+      const hideHook = renderHook(
+        ({ active, visible }: { active: boolean; visible: boolean }) => useTimeline(hideId, ws, serverId, {
+          isActiveSession: active,
+          isVisible: visible,
+          subscriptionMode: active || visible ? 'full' : 'summary',
+        }),
+        { initialProps: { active: true, visible: true } },
+      );
+      await act(async () => { await Promise.resolve(); });
+      act(() => {
+        ingestTimelineEventForCache({
+          eventId: `ev-${hideId}-1`,
+          sessionId: hideId,
+          type: 'user.message',
+          ts: 1_700_000_000_000,
+          epoch: 1,
+          seq: 1,
+          source: 'daemon',
+          confidence: 'high',
+          payload: { text: 'msg-hide-reschedule' },
+        }, serverId);
+      });
+      await act(async () => { vi.advanceTimersByTime(200); });
+      hideHook.rerender({ active: false, visible: false });
+      await act(async () => { vi.advanceTimersByTime(3_000); });
+      expect(localStorage.getItem(hideKey)).toBeNull();
+      await act(async () => { vi.advanceTimersByTime(6_950); });
+      expect(localStorage.getItem(hideKey)).toBeNull();
+      await act(async () => { vi.advanceTimersByTime(100); });
+      expect(localStorage.getItem(hideKey)).toContain('msg-hide-reschedule');
+      hideHook.unmount();
+
+      // Hidden (10s) -> visible at 200ms reschedules pending timer to 750ms.
+      const showId = 'sess_show_reschedule';
+      const showKey = `rcc_timeline_snapshot:${serverId}:${showId}`;
+      localStorage.removeItem(showKey);
+      const showHook = renderHook(
+        ({ active, visible }: { active: boolean; visible: boolean }) => useTimeline(showId, ws, serverId, {
+          isActiveSession: active,
+          isVisible: visible,
+          subscriptionMode: active || visible ? 'full' : 'summary',
+        }),
+        { initialProps: { active: false, visible: false } },
+      );
+      await act(async () => { await Promise.resolve(); });
+      act(() => {
+        ingestTimelineEventForCache({
+          eventId: `ev-${showId}-1`,
+          sessionId: showId,
+          type: 'user.message',
+          ts: 1_700_000_000_000,
+          epoch: 1,
+          seq: 1,
+          source: 'daemon',
+          confidence: 'high',
+          payload: { text: 'msg-show-reschedule' },
+        }, serverId);
+      });
+      await act(async () => { vi.advanceTimersByTime(200); });
+      showHook.rerender({ active: true, visible: true });
+      await act(async () => { vi.advanceTimersByTime(700); });
+      expect(localStorage.getItem(showKey)).toBeNull();
+      await act(async () => { vi.advanceTimersByTime(100); });
+      expect(localStorage.getItem(showKey)).toContain('msg-show-reschedule');
+      showHook.unmount();
     } finally {
       __resetTimelineCacheForTests();
       vi.useRealTimers();
