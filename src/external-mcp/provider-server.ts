@@ -37,6 +37,7 @@ import {
   normalizeRemoteMcpExtensionInvokeResponse,
   type RemoteMcpExtensionInvokeResponse,
 } from '../../shared/mcp-extensions.js';
+import { FS_READ_ERROR_CODES } from '../../shared/fs-read-error-codes.js';
 import {
   ensureSecureExternalMcpDir,
   getCurrentUnixUid,
@@ -311,7 +312,7 @@ export async function createExternalMcpProvider(
       return formatErrorPayload('unknown', 'invalid_json');
     }
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return formatErrorPayload('unknown', 'invalid_request');
+      return formatErrorPayload('unknown', FS_READ_ERROR_CODES.INVALID_REQUEST);
     }
     const obj = parsed as Record<string, unknown>;
     const id = isValidExternalMcpLocalRpcId(obj.id) ? obj.id : 'unknown';
@@ -418,7 +419,7 @@ export async function createExternalMcpProvider(
           const reply = await handleRequestLine(line);
           writeSafe(reply);
         }).catch(() => {
-          writeSafe(formatErrorPayload('unknown', 'internal_error'));
+          writeSafe(formatErrorPayload('unknown', FS_READ_ERROR_CODES.INTERNAL_ERROR));
         });
       }
     });

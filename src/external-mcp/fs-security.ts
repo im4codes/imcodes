@@ -12,6 +12,7 @@ import { randomBytes } from 'node:crypto';
 import * as net from 'node:net';
 import * as path from 'node:path';
 import { normalizeDiscoveryDirPath } from '../../shared/external-mcp-local.js';
+import { FS_READ_ERROR_CODES } from '../../shared/fs-read-error-codes.js';
 
 export interface FileIdentity {
   dev: bigint;
@@ -179,14 +180,14 @@ export async function readBoundedRegularFileNoFollow(
     if (pre.isSymbolicLink()) return { ok: false, error: 'file_symlink_rejected' };
     if (!pre.isFile()) return { ok: false, error: 'file_not_regular' };
     if (expectedUid !== null && pre.uid !== expectedUid) return { ok: false, error: 'file_wrong_owner' };
-    if (pre.size > maxBytes) return { ok: false, error: 'file_too_large' };
+    if (pre.size > maxBytes) return { ok: false, error: FS_READ_ERROR_CODES.FILE_TOO_LARGE };
 
     const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
     fh = await open(filePath, flags);
     const st = await fh.stat();
     if (!st.isFile()) return { ok: false, error: 'file_not_regular' };
     if (expectedUid !== null && st.uid !== expectedUid) return { ok: false, error: 'file_wrong_owner' };
-    if (st.size > maxBytes) return { ok: false, error: 'file_too_large' };
+    if (st.size > maxBytes) return { ok: false, error: FS_READ_ERROR_CODES.FILE_TOO_LARGE };
     if (st.size === 0) return { ok: true, bytes: Buffer.alloc(0) };
 
     const buf = Buffer.allocUnsafe(st.size + 1);
@@ -195,7 +196,7 @@ export async function readBoundedRegularFileNoFollow(
       const { bytesRead } = await fh.read(buf, total, buf.length - total, total);
       if (bytesRead <= 0) break;
       total += bytesRead;
-      if (total > maxBytes) return { ok: false, error: 'file_too_large' };
+      if (total > maxBytes) return { ok: false, error: FS_READ_ERROR_CODES.FILE_TOO_LARGE };
     }
     return { ok: true, bytes: buf.subarray(0, total) };
   } catch (err) {

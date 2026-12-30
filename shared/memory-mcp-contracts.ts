@@ -1655,6 +1655,15 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
           kvmFeatures: { type: 'array', description: 'AIKVM hardware features.', items: stringSchema('', { enum: [...MACHINE_KVM_FEATURES] }) },
           teamIds: { type: 'array', description: 'Group ids.', items: stringSchema('') },
           teamNames: { type: 'array', description: 'Group names.', items: stringSchema('') },
+          externalMcpGroups: {
+            type: 'array',
+            description: 'External MCP extension groups.',
+            items: objectSchema({
+              id: stringSchema('Extension group id.'),
+              summary: stringSchema('Extension group summary.'),
+              toolCount: { type: 'number', description: 'Tool count.' },
+            }, ['id', 'summary', 'toolCount']),
+          },
         }, ['name', 'online', 'execEnabled', 'role']),
       },
     }, ['status', 'machines']),
