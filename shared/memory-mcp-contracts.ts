@@ -2201,15 +2201,16 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_VOTE]: {
     name: MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_VOTE,
-    description: 'Group vote (create/cast/status/close).',
+    description: 'Blind group vote (create/cast/status/close); cast needs substantive reason, oppose only on real risk/flaw.',
     inputSchema: objectSchema({
       action: stringSchema(QUICK_COLLAB_VOTE_ACTIONS.join('|'), { enum: [...QUICK_COLLAB_VOTE_ACTIONS] }),
       question: stringSchema('Question.'),
-      options: { type: 'array', description: '2-8 choices.', items: { type: 'string' } },
+      options: { type: 'array', description: '2-8 neutral choices.', items: { type: 'string' } },
       threadId: stringSchema('Thread id.'),
+      includeHost: booleanSchema('Include host in quorum.'),
       voteId: stringSchema('Vote id.'),
       optionIndex: numberSchema('0-based choice.'),
-      reason: stringSchema('Brief reason.'),
+      reason: stringSchema('Required cast rationale (no "ok"/agree).'),
     }, ['action']),
     outputSchema: objectSchema({
       status: stringSchema('ok.', { enum: ['ok'] }),

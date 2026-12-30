@@ -26,6 +26,10 @@ import {
 import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import { SUBSESSION_NAME_PREFIX } from '../../../shared/task-pair.js';
 import { isUserStatusActive } from '../../../shared/user-status.js';
+import {
+  QUICK_COLLAB_VOTE_STATUS,
+  extractQuickCollabVoteIdFromPrompt,
+} from '../../../shared/quick-collab-votes.js';
 import { resolveEffectivePresenceState } from '../util/presence-route.js';
 import logger from '../util/logger.js';
 import { WsBridge } from '../ws/bridge.js';
@@ -1395,9 +1399,40 @@ async function loadThreadContext(
       LIMIT $3`,
     [thread.thread_id, row.id, QUICK_COLLAB_LIMITS.RECENT_CONTEXT_LIMIT],
   );
+  // Exclude same-correlation sibling rows (prevents @all duplicates & live vote ballot leaks).
+  const candidateRows = recentRows.filter(
+    (r) => !(row.correlation_id && r.correlation_id === row.correlation_id),
+  );
+  const referencedVoteIds = new Set<string>();
+  const rowVoteIdMap = new Map<string, string>();
+  for (const r of candidateRows) {
+    const vid = extractQuickCollabVoteIdFromPrompt(r.origin_body ?? r.body)
+      ?? (r.correlation_id?.startsWith('vote:qcv_') ? r.correlation_id.slice('vote:'.length) : null);
+    if (vid) {
+      referencedVoteIds.add(vid);
+      rowVoteIdMap.set(r.id, vid);
+    }
+  }
+  const openVoteIds = new Set<string>();
+  if (referencedVoteIds.size > 0) {
+    const statusRows = await db.query<{ id: string; status: string }>(
+      `SELECT id, status FROM quick_collab_votes WHERE id = ANY($1::text[])`,
+      [[...referencedVoteIds]],
+    );
+    for (const sr of statusRows) {
+      if (sr.status === QUICK_COLLAB_VOTE_STATUS.OPEN) openVoteIds.add(sr.id);
+    }
+  }
+  const openVoteCorrIds = new Set<string>();
+  for (const r of candidateRows) {
+    const vid = rowVoteIdMap.get(r.id);
+    if (vid && openVoteIds.has(vid) && r.correlation_id) openVoteCorrIds.add(r.correlation_id);
+  }
   const recentContext: QuickCollabRecentContextItem[] = [];
-  for (let i = recentRows.length - 1; i >= 0; i -= 1) {
-    const r = recentRows[i]!;
+  for (let i = candidateRows.length - 1; i >= 0; i -= 1) {
+    const r = candidateRows[i]!;
+    const vid = rowVoteIdMap.get(r.id);
+    if ((vid && openVoteIds.has(vid)) || (r.correlation_id && openVoteCorrIds.has(r.correlation_id))) continue;
     if (r.reply_text && r.reply_text.trim()) {
       recentContext.push({
         senderAlias: r.target_alias || r.target_session_key,
@@ -2696,6 +2731,7 @@ export async function executeQuickCollabSendBatch(
       tx: Database,
       args: {
         threadId: string;
+        originAlias: string;
         targets: Array<{ serverId: string; sessionKey: string; alias: string }>;
       },
     ) => Promise<void>;
@@ -2871,6 +2907,7 @@ export async function executeQuickCollabSendBatch(
     if (beforeInsertMessages) {
       await beforeInsertMessages(tx, {
         threadId: thread.thread_id,
+        originAlias,
         targets: resolvedTargets.map(({ info, alias }) => ({
           serverId: info.access.server.id,
           sessionKey: info.sessionKey,

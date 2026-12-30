@@ -7772,7 +7772,7 @@
     },
     {
       "name": "quick_collab_vote",
-      "description": "Group vote (create/cast/status/close).",
+      "description": "Blind group vote (create/cast/status/close); cast needs substantive reason, oppose only on real risk/flaw.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -7804,6 +7804,9 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 128
+          },
+          "includeHost": {
+            "type": "boolean"
           },
           "voteId": {
             "type": "string",

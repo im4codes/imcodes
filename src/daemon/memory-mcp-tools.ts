@@ -9186,6 +9186,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
             'question',
             'options',
             'threadId',
+            'includeHost',
             'voteId',
             'optionIndex',
             'reason',
@@ -9195,6 +9196,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
             ? args.options.filter((item): item is string => typeof item === 'string')
             : undefined;
           const optionIndex = typeof args.optionIndex === 'number' ? args.optionIndex : undefined;
+          const includeHost = typeof args.includeHost === 'boolean' ? args.includeHost : undefined;
           try {
             const res = await executeQuickCollabVoteMcp(
               caller.sessionName,
@@ -9203,6 +9205,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
                 ...(stringArg(args, 'question') ? { question: stringArg(args, 'question') } : {}),
                 ...(options ? { options } : {}),
                 ...(stringArg(args, 'threadId') ? { threadId: stringArg(args, 'threadId') } : {}),
+                ...(includeHost !== undefined ? { includeHost } : {}),
                 ...(stringArg(args, 'voteId') ? { voteId: stringArg(args, 'voteId') } : {}),
                 ...(optionIndex !== undefined ? { optionIndex } : {}),
                 ...(stringArg(args, 'reason') ? { reason: stringArg(args, 'reason') } : {}),
@@ -10023,6 +10026,7 @@ const schemas = {
     question: z.string().min(1).max(QUICK_COLLAB_VOTE_LIMITS.MAX_QUESTION_CHARS).optional(),
     options: z.array(z.string().min(1).max(QUICK_COLLAB_VOTE_LIMITS.MAX_OPTION_CHARS)).min(QUICK_COLLAB_VOTE_LIMITS.MIN_OPTIONS).max(QUICK_COLLAB_VOTE_LIMITS.MAX_OPTIONS).optional(),
     threadId: z.string().min(1).max(128).optional(),
+    includeHost: z.boolean().optional(),
     voteId: z.string().min(1).max(128).optional(),
     optionIndex: z.number().int().min(0).optional(),
     reason: z.string().max(QUICK_COLLAB_VOTE_LIMITS.MAX_REASON_CHARS).optional(),

@@ -1069,9 +1069,11 @@ export function buildQuickCollabGroupContract(options: {
     '- Only @-mention the host or another member when you genuinely need their concrete action or answer; never @-mention yourself; avoid @all in peer replies.',
     '- When your answer/work is complete and no further action is needed from others, reply directly WITHOUT @-mentioning anyone (no polite acks or ping-pong).',
     '- Reuse existing session_history (same server) or collab_session_history (remote server, including deck_sub_*) to inspect deeper group discussion; use quick_collab_add/quick_collab_remove to adjust helpers.',
+    `- Group votes (${QUICK_COLLAB_MCP_TOOLS.VOTE}): ballots stay blind until close—never reveal your choice in replies; decide independently from first-hand evidence after checking >=1 real risk/trade-off; aligned with audit_convergence_v1, oppose only on substantive P0/P1 flaws, unmet criteria, missing evidence, or high-impact trade-offs (never nitpick P3-P4 style/wording or settled rulings); always supply a substantive reason (no bare "ok"/agree).`,
   ];
   if (options.isHost) {
     lines.push(
+      `- As Host Brain, frame ${QUICK_COLLAB_MCP_TOOLS.VOTE} options neutrally (never bias Option 0), pass includeHost=true when you count in an N-party quorum, and close once tallied (record minor suggestions as follow-ups without re-vote loops).`,
       `- As Host Brain, you autonomously decide when the discussion is complete or unproductive: summarize without @-mentioning anyone, OR force-close the thread via ${QUICK_COLLAB_MCP_TOOLS.SEND}(closeThread=true, threadId=...) to cancel pending fan-in/peer relays.`,
     );
   }
@@ -1099,6 +1101,7 @@ export function buildQuickCollabSystemContract(): string {
     `- Only @-mention the host or another member when you genuinely need their concrete action or answer; never @-mention yourself; avoid @all in peer replies.`,
     `- When your answer/work is complete and no further action is needed from others, reply directly WITHOUT @-mentioning anyone (no polite acks or ping-pong).`,
     `- Reuse session_history (same server) or collab_session_history (remote server, including deck_sub_*) for deeper discussion context, and use quick_collab_add/quick_collab_remove to adjust helpers.`,
+    `- Group votes (${QUICK_COLLAB_MCP_TOOLS.VOTE}): blind until close (never spoil your choice in replies); judge independently from first-hand evidence after checking >=1 risk/trade-off; aligned with audit_convergence_v1, oppose only on substantive flaws, unmet criteria, missing evidence, or high-impact trade-offs (no P3-P4 nitpicks or settled-ruling stalls); substantive reason required; Host frames neutrally, passes includeHost=true to join quorum, and summarizes without re-vote loops.`,
     QUICK_COLLAB_FILE_PATH_RULE,
     `- As Host Brain, autonomously close finished or unproductive discussions by summarizing without @-mentions, or call ${QUICK_COLLAB_MCP_TOOLS.SEND}(closeThread=true, threadId=...) to cancel pending fan-in/peer relays.`,
   ].join('\n');
