@@ -223,9 +223,9 @@ describe('shared-cjs-bundle standalone packaging', () => {
     expect(selfBundle.bundledModules).toEqual(['./self-entry.js']);
     expect(selfBundle.loaded.readSelf()).toBe('cycle-ok');
 
-    // Counterexample 2: valid JSON containing own "__proto__" key.
+    // Counterexample 2: valid JSON containing own "__proto__" key, signed zero (-0), and ±1e400 overflow.
     const protoJsonPath = path.join(fixtureDir, 'proto.json');
-    const protoRaw = '{"__proto__":{"own":true},"ok":1}';
+    const protoRaw = '\uFEFF{"__proto__":{"own":true},"signedZero":-0,"largeExponent":1e400,"negLargeExponent":-1e400,"ok":1}';
     writeFileSync(protoJsonPath, protoRaw, 'utf8');
     const nativeParsed = createRequire(import.meta.url)(protoJsonPath) as Record<string, unknown>;
     const jsonEntry = path.join(fixtureDir, 'json-entry.ts');
@@ -241,6 +241,12 @@ describe('shared-cjs-bundle standalone packaging', () => {
     expect(Object.hasOwn(jsonBundle.loaded.protoData, '__proto__')).toBe(true);
     expect(JSON.stringify(jsonBundle.loaded.protoData)).toBe(JSON.stringify(nativeParsed));
     expect(Object.getPrototypeOf(jsonBundle.loaded.protoData)).toBe(Object.prototype);
+    expect(Object.is(jsonBundle.loaded.protoData.signedZero, -0)).toBe(true);
+    expect(Object.is(jsonBundle.loaded.protoData.signedZero, nativeParsed.signedZero)).toBe(true);
+    expect(jsonBundle.loaded.protoData.largeExponent).toBe(Infinity);
+    expect(jsonBundle.loaded.protoData.largeExponent).toBe(nativeParsed.largeExponent);
+    expect(jsonBundle.loaded.protoData.negLargeExponent).toBe(-Infinity);
+    expect(jsonBundle.loaded.protoData.negLargeExponent).toBe(nativeParsed.negLargeExponent);
   });
 
   it('handles nested/parent relative paths, circular imports, JSON, Node builtins, and ignores require() in strings/comments', () => {

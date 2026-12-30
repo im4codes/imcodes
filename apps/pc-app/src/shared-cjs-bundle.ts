@@ -183,6 +183,14 @@ function resolveLocalModulePath(
   return null;
 }
 
+function formatJsonModuleExpression(rawJson: string): string {
+  // Match Node's native JSON loader (strip optional UTF-8 BOM, validate syntax at build time,
+  // and preserve exact raw text so runtime JSON.parse keeps __proto__, -0, and ±Infinity semantics).
+  const sanitized = rawJson.charCodeAt(0) === 0xfeff ? rawJson.slice(1) : rawJson;
+  JSON.parse(sanitized);
+  return `JSON.parse(${JSON.stringify(sanitized)})`;
+}
+
 function buildStandaloneCjsBundle(
   entryVirtualId: string,
   modules: Map<string, CollectedModule>,
@@ -192,8 +200,7 @@ function buildStandaloneCjsBundle(
   if (!hasRelativeEdge && sortedIds.length === 1 && sortedIds[0] === entryVirtualId) {
     const only = modules.get(entryVirtualId)!;
     if (only.isJson) {
-      const normalizedJson = JSON.stringify(JSON.parse(only.code));
-      return `module.exports = JSON.parse(${JSON.stringify(normalizedJson)});\n`;
+      return `module.exports = ${formatJsonModuleExpression(only.code)};\n`;
     }
     return only.code;
   }
@@ -209,9 +216,8 @@ function buildStandaloneCjsBundle(
   for (const id of sortedIds) {
     const mod = modules.get(id)!;
     if (mod.isJson) {
-      const normalizedJson = JSON.stringify(JSON.parse(mod.code));
       lines.push(`__imcodesModules[${JSON.stringify(id)}] = function (module) {`);
-      lines.push(`  module.exports = JSON.parse(${JSON.stringify(normalizedJson)});`);
+      lines.push(`  module.exports = ${formatJsonModuleExpression(mod.code)};`);
       lines.push('};');
     } else {
       lines.push(`__imcodesModules[${JSON.stringify(id)}] = function (module, exports, require, __filename, __dirname) {`);
