@@ -93,26 +93,62 @@ describe('iOS NativeQrScannerPlugin deinit weak-self safety guard', () => {
     expect(deinitBody).toContain('Self.teardownCaptureAndTorch(');
   });
 
-  it('uses a pure static teardown helper guarded by turnOffTorch and locks videoDevice/isTorchOn cross-thread access', () => {
+  it('uses a shared serial sessionQueue, torch ownership guard, isClosing rejection, and pure static teardown helper', () => {
+    expect(vcSource).toContain('private static let sessionQueue = DispatchQueue(label: "com.im.codes.qr-scanner.session")');
+    expect(vcSource).not.toMatch(/private\s+let\s+sessionQueue\b/);
+    expect(vcSource).toContain('private static let hardwareStateLock = NSLock()');
+    expect(vcSource).toContain('private static var activeTorchOwnerID: UInt64?');
+
     const teardownBody = extractSwiftBlock(vcSource, /private\s+static\s+func\s+teardownCaptureAndTorch\s*\(/);
     expect(teardownBody).not.toMatch(/\bself\b/);
     expect(teardownBody).not.toMatch(/\[\s*weak\s+self\s*\]/);
-    expect(teardownBody).toContain('if turnOffTorch, let device, device.hasTorch');
-    expect(teardownBody).toContain('device.isTorchModeSupported(.off)');
-    expect(teardownBody).toContain('device.torchMode = .off');
+    expect(teardownBody).toContain('if turnOffTorch, let device');
+    expect(teardownBody).toContain('setTorchHardware(device: device, ownerID: ownerID, enabled: false)');
     expect(teardownBody).toContain('if captureSession.isRunning');
     expect(teardownBody).toContain('captureSession.stopRunning()');
 
+    const torchHwBody = extractSwiftBlock(vcSource, /private\s+static\s+func\s+setTorchHardware\s*\(/);
+    expect(torchHwBody).toContain('setTorchOwnerID(ownerID)');
+    expect(torchHwBody).toContain('guard isTorchOwnerID(ownerID) else { return }');
+    expect(torchHwBody).toContain('device.isTorchModeSupported(.off)');
+    expect(torchHwBody).toContain('device.torchMode = .off');
+    expect(torchHwBody).toContain('clearTorchOwnerIDIfMatches(ownerID)');
+
     const setTorchBody = extractSwiftBlock(vcSource, /private\s+func\s+setTorch\s*\(/);
     const stopBody = extractSwiftBlock(vcSource, /private\s+func\s+stopSessionAndTorch\s*\(/);
+    const beginTorchBody = extractSwiftBlock(vcSource, /private\s+func\s+beginTorchUpdate\s*\(/);
+    const configureBody = extractSwiftBlock(vcSource, /private\s+func\s+configureAndStartCapture\s*\(/);
+    const finishBody = extractSwiftBlock(vcSource, /private\s+func\s+finish\s*\(/);
+    const cancelBody = extractSwiftBlock(vcSource, /\bfunc\s+cancelFromHost\s*\(/);
+    const observersBody = extractSwiftBlock(vcSource, /private\s+func\s+installObservers\s*\(/);
+
     expect(setTorchBody).not.toMatch(/\[\s*weak\s+self\s*\]/);
+    expect(setTorchBody).toContain('beginTorchUpdate(enabled: enabled)');
+    expect(setTorchBody).toContain('if update.isClosing');
+    expect(setTorchBody).toContain('Self.sessionQueue.async');
+    expect(beginTorchBody).toContain('if isClosing');
     expect(stopBody).not.toMatch(/\[\s*weak\s+self\s*\]/);
+    expect(stopBody).toContain('takeTeardownState(markClosing: markClosing)');
+    expect(stopBody).toContain('on: Self.sessionQueue');
+    expect(configureBody).toContain('Self.sessionQueue.async');
+    expect(configureBody).toContain('!self.isClosingState()');
+    expect(finishBody).toContain('stopSessionAndTorch(markClosing: true)');
+    expect(cancelBody).toContain('stopSessionAndTorch(markClosing: true)');
+    expect(observersBody).toContain('self?.stopSessionAndTorch(markClosing: false)');
+    expect(observersBody).toContain('Self.sessionQueue.async');
+    expect(observersBody).toContain('!self.isClosingState()');
+
     expect(vcSource).toContain('private let stateLock = NSLock()');
     expect(vcSource).toContain('private func currentVideoDevice() -> AVCaptureDevice?');
     expect(vcSource).toContain('private func setVideoDevice(_ device: AVCaptureDevice?)');
-    expect(vcSource).toContain('private func takeTeardownState()');
+    expect(vcSource).toContain('private func takeTeardownState(markClosing: Bool)');
     expect(vcSource).not.toMatch(/self\.videoDevice\b/);
-    expect(vcSource).not.toMatch(/=\s*videoDevice\b(?!\s*$)/m);
+    const outsideLockedHelpers = vcSource
+      .replace(extractSwiftBlock(vcSource, /private\s+func\s+currentVideoDevice\s*\(/), '')
+      .replace(extractSwiftBlock(vcSource, /private\s+func\s+setVideoDevice\s*\(/), '')
+      .replace(extractSwiftBlock(vcSource, /private\s+func\s+beginTorchUpdate\s*\(/), '')
+      .replace(extractSwiftBlock(vcSource, /private\s+func\s+takeTeardownState\s*\(/), '');
+    expect(outsideLockedHelpers.match(/\bvideoDevice\b/g) ?? []).toHaveLength(1);
   });
 });
 
