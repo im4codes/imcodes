@@ -261,6 +261,14 @@ describe('work-reports submission guard', () => {
       },
       {
         sourceKind: WORK_REPORT_SOURCE_KINDS.CRON_JOB,
+        category: WORK_REPORT_CATEGORIES.DIGEST,
+        outcome: WORK_REPORT_OUTCOMES.ATTENTION,
+        title: '阶段推进',
+        summary: '执行 ID 后缀的日期监督键',
+        dedupKey: 'supervision-2026-12-30-phase-execution-e48f609d880ac22fd1e79697',
+      },
+      {
+        sourceKind: WORK_REPORT_SOURCE_KINDS.CRON_JOB,
         category: WORK_REPORT_CATEGORIES.TASK_RESULT,
         outcome: WORK_REPORT_OUTCOMES.ATTENTION,
         title: '运行任务监督实测简报',
@@ -351,6 +359,22 @@ describe('work-reports submission guard', () => {
         title: '二期割接计划进展',
         summary: '切换窗口已确认',
         dedupKey: 'supervision-dc-migration-phase-2',
+      },
+      {
+        sourceKind: WORK_REPORT_SOURCE_KINDS.CRON_JOB,
+        category: WORK_REPORT_CATEGORIES.DIGEST,
+        outcome: WORK_REPORT_OUTCOMES.SUCCESS,
+        title: '每日机房链路心跳简报',
+        summary: '骨干链路心跳正常',
+        dedupKey: 'supervision-2026-12-30-network-heartbeat',
+      },
+      {
+        sourceKind: WORK_REPORT_SOURCE_KINDS.CRON_JOB,
+        category: WORK_REPORT_CATEGORIES.DIGEST,
+        outcome: WORK_REPORT_OUTCOMES.SUCCESS,
+        title: '二期割接计划进展',
+        summary: '切换窗口已确认',
+        dedupKey: 'supervision-2026-12-30-dc-migration-phase-2',
       },
       {
         sourceKind: WORK_REPORT_SOURCE_KINDS.MCP,

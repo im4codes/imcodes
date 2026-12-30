@@ -33,11 +33,10 @@ const AMBIGUOUS_SUPERVISION_PREFIXES: readonly string[] = [
   'supervision-',
 ];
 
-// Strict known IM.codes supervision key shapes (date-stamped phase/census/hb keys
-// and `supervision:<node>:<hb|heartbeat|keepalive|census|phase>`), never matching
-// arbitrary business words like `-network-heartbeat` or `-migration-phase-2`.
-const KNOWN_INTERNAL_SUPERVISION_KEY_RE =
-  /^supervision(?:[-:]\d{4}-\d{2}-\d{2}(?:[-:](?:phase|census|heartbeat|keepalive|hb)(?:$|[-:_a-z0-9]))?|:[a-z0-9._-]+:(?:hb|heartbeat|keepalive|census|phase)(?:$|:))/i;
+// Strict full-stem IM.codes supervision key shapes (evaluated after stripping
+// known volatile execution/timestamp suffixes via `extractDedupKeyStem`).
+const KNOWN_INTERNAL_SUPERVISION_STEM_RE =
+  /^supervision(?:[-:]\d{4}-\d{2}-\d{2}[-:](?:phase|census|heartbeat|keepalive|hb)|:[a-z0-9._-]+:(?:hb|heartbeat|keepalive|census|phase))$/i;
 
 const PROTECTED_BUSINESS_CATEGORIES: ReadonlySet<string> = new Set([
   WORK_REPORT_CATEGORIES.INCIDENT_ALERT,
@@ -123,8 +122,9 @@ export function classifyInternalSupervisionReportNoise(
 
   const text = collectSearchableText(input);
   if (rawDedup && AMBIGUOUS_SUPERVISION_PREFIXES.some((prefix) => rawDedup.startsWith(prefix))) {
+    const stem = extractDedupKeyStem(rawDedup) ?? '';
     if (
-      KNOWN_INTERNAL_SUPERVISION_KEY_RE.test(rawDedup)
+      KNOWN_INTERNAL_SUPERVISION_STEM_RE.test(stem)
       || (INTERNAL_ORCHESTRATION_SUBJECT_RE.test(text) && INTERNAL_ORCHESTRATION_STATE_RE.test(text))
     ) {
       return { blocked: true, reason: INTERNAL_WORK_REPORT_NOISE_REASON };
