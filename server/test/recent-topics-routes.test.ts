@@ -1,0 +1,471 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { Hono } from 'hono';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  RECENT_TOPICS_API_PATH,
+  RECENT_TOPIC_ERRORS,
+  RECENT_TOPIC_STATUSES,
+  formatTopicMountQuote,
+} from '../../shared/recent-topics.js';
+import type { Database } from '../src/db/client.js';
+import type { Env } from '../src/env.js';
+
+const { authState, authorityState, serverRoles, timelineAllowed } = vi.hoisted(() => ({
+  authState: { userId: 'user-1', role: 'user' },
+  authorityState: {
+    current: null as null | Record<string, unknown>,
+  },
+  serverRoles: new Map<string, string>(),
+  timelineAllowed: { value: true },
+}));
+
+vi.mock('../src/security/authorization.js', () => ({
+  requireAuth: () => async (c: { set: (k: string, v: string) => void }, next: () => Promise<void>) => {
+    c.set('userId', authState.userId);
+    c.set('role', authState.role);
+    await next();
+  },
+  resolveServerRole: async (_db: unknown, serverId: string, userId: string) => {
+    return serverRoles.get(`${serverId}:${userId}`) ?? 'none';
+  },
+}));
+
+vi.mock('../src/security/daemon-scope.js', () => ({
+  resolveDaemonCallerAuthority: async () => (
+    authorityState.current ?? {
+      ok: true,
+      kind: 'owner_user',
+      actorUserId: authState.userId,
+      role: authState.role,
+    }
+  ),
+  daemonScopeFailure: (c: { json: (b: unknown, s?: number) => Response }, res: { error?: string; status?: number }) => (
+    c.json({ error: res.error ?? 'forbidden' }, res.status ?? 403)
+  ),
+}));
+
+vi.mock('../src/routes/timeline-session-access.js', () => ({
+  authorizeTimelineSession: async () => (
+    timelineAllowed.value ? { ok: true } : { ok: false, error: 'forbidden' }
+  ),
+}));
+
+import { recentTopicsRoutes } from '../src/routes/recent-topics.js';
+
+interface StoredTopic {
+  id: string;
+  user_id: string;
+  server_id: string | null;
+  server_name: string | null;
+  session_name: string | null;
+  project_name: string | null;
+  project_dir: string | null;
+  topic_key: string | null;
+  title: string;
+  summary: string;
+  status: string;
+  start_event_id: string | null;
+  start_event_ts: number | null;
+  end_event_id: string | null;
+  end_event_ts: number | null;
+  turn_count: number;
+  pinned: boolean;
+  archived: boolean;
+  created_at: number;
+  updated_at: number;
+}
+
+function makeInMemoryDb() {
+  const rows: StoredTopic[] = [];
+  const servers = new Map<string, string>([
+    ['srv-1', 'mini'],
+    ['srv-2', 'server'],
+  ]);
+  const subs = new Map<string, string>([
+    ['srv-1:sub12345', 'deck_cd_brain'],
+  ]);
+  const sessions = new Map<string, { label: string; project_name: string }>([
+    ['srv-1:deck_cd_brain', { label: 'CD Brain', project_name: 'imcodes' }],
+    ['srv-2:deck_ops_brain', { label: 'Ops', project_name: 'ops' }],
+  ]);
+
+  const filterRows = (sql: string, params: unknown[]) => {
+    let out = [...rows];
+    const uid = params[0] as string;
+    out = out.filter((r) => r.user_id === uid);
+    if (sql.includes('archived = FALSE')) out = out.filter((r) => !r.archived);
+    const serverEqMatches = [...sql.matchAll(/server_id = \$(\d+)/g)];
+    for (const m of serverEqMatches) {
+      const val = params[Number(m[1]) - 1];
+      out = out.filter((r) => r.server_id === val);
+    }
+    const sessEqMatches = [...sql.matchAll(/session_name = \$(\d+)/g)];
+    for (const m of sessEqMatches) {
+      const val = params[Number(m[1]) - 1];
+      out = out.filter((r) => r.session_name === val);
+    }
+    if (sql.includes('ILIKE')) {
+      const m = /ILIKE \$(\d+)/.exec(sql);
+      if (m) {
+        const needle = String(params[Number(m[1]) - 1] ?? '').replace(/%/g, '').replace(/\\(.)/g, '$1').toLowerCase();
+        out = out.filter((r) => (
+          r.title.toLowerCase().includes(needle)
+          || r.summary.toLowerCase().includes(needle)
+          || (r.topic_key ?? '').toLowerCase().includes(needle)
+        ));
+      }
+    }
+    return out;
+  };
+
+  const db = {
+    query: async <T,>(sql: string, params: unknown[] = []): Promise<T[]> => {
+      if (sql.includes('FROM servers')) {
+        const ids = params[0] as string[];
+        return ids.filter((id) => servers.has(id)).map((id) => ({ id, name: servers.get(id)! })) as T[];
+      }
+      if (sql.includes('FROM sub_sessions')) {
+        const sids = params[0] as string[];
+        const subIds = params[1] as string[];
+        const found: Array<{ id: string; server_id: string; parent_session: string }> = [];
+        for (const sid of sids) {
+          for (const id of subIds) {
+            const p = subs.get(`${sid}:${id}`);
+            if (p) found.push({ id, server_id: sid, parent_session: p });
+          }
+        }
+        return found as T[];
+      }
+      if (sql.includes('FROM sessions')) {
+        const sids = params[0] as string[];
+        const names = params[1] as string[];
+        const found: Array<{ server_id: string; name: string; label: string; project_name: string }> = [];
+        for (const sid of sids) {
+          for (const name of names) {
+            const info = sessions.get(`${sid}:${name}`);
+            if (info) found.push({ server_id: sid, name, ...info });
+          }
+        }
+        return found as T[];
+      }
+      if (sql.includes('FROM recent_topics')) {
+        const filtered = filterRows(sql, params)
+          .sort((a, b) => (a.pinned !== b.pinned ? (a.pinned ? -1 : 1) : b.updated_at - a.updated_at));
+        const limit = Number(params[params.length - 2] ?? 30);
+        const offset = Number(params[params.length - 1] ?? 0);
+        return filtered.slice(offset, offset + limit).map((r) => ({ ...r })) as T[];
+      }
+      return [];
+    },
+    queryOne: async <T,>(sql: string, params: unknown[] = []): Promise<T | null> => {
+      if (sql.startsWith('INSERT INTO recent_topics')) {
+        const row: StoredTopic = {
+          id: params[0] as string,
+          user_id: params[1] as string,
+          server_id: (params[2] as string | null) ?? null,
+          server_name: (params[3] as string | null) ?? null,
+          session_name: (params[4] as string | null) ?? null,
+          project_name: (params[5] as string | null) ?? null,
+          project_dir: (params[6] as string | null) ?? null,
+          topic_key: (params[7] as string | null) ?? null,
+          title: params[8] as string,
+          summary: params[9] as string,
+          status: params[10] as string,
+          start_event_id: (params[11] as string | null) ?? null,
+          start_event_ts: (params[12] as number | null) ?? null,
+          end_event_id: (params[13] as string | null) ?? null,
+          end_event_ts: (params[14] as number | null) ?? null,
+          turn_count: 1,
+          pinned: Boolean(params[15]),
+          archived: Boolean(params[16]),
+          created_at: Number(params[17]),
+          updated_at: Number(params[17]),
+        };
+        if (row.topic_key && rows.some((r) => (
+          r.user_id === row.user_id
+          && r.server_id === row.server_id
+          && r.session_name === row.session_name
+          && r.topic_key === row.topic_key
+        ))) {
+          const err = new Error('duplicate key') as Error & { code: string };
+          err.code = '23505';
+          throw err;
+        }
+        rows.push(row);
+        return { ...row } as T;
+      }
+      if (sql.startsWith('UPDATE recent_topics') && sql.includes('turn_count = turn_count + 1')) {
+        const row = rows.find((r) => r.id === params[0] && r.user_id === params[1]);
+        if (!row) return null;
+        row.title = params[2] as string;
+        row.summary = params[3] as string;
+        row.status = params[4] as string;
+        row.start_event_id = (params[5] as string | null) ?? null;
+        row.start_event_ts = (params[6] as number | null) ?? null;
+        row.end_event_id = (params[7] as string | null) ?? null;
+        row.end_event_ts = (params[8] as number | null) ?? null;
+        row.turn_count += 1;
+        row.pinned = Boolean(params[9]);
+        row.archived = Boolean(params[10]);
+        row.server_name = (params[11] as string | null) ?? null;
+        row.project_name = (params[12] as string | null) ?? null;
+        row.project_dir = (params[13] as string | null) ?? null;
+        row.updated_at = Number(params[14]);
+        return { ...row } as T;
+      }
+      if (sql.startsWith('UPDATE recent_topics')) {
+        const row = rows.find((r) => r.id === params[0] && r.user_id === params[1]);
+        if (!row) return null;
+        row.title = params[2] as string;
+        row.summary = params[3] as string;
+        row.status = params[4] as string;
+        row.pinned = Boolean(params[5]);
+        row.archived = Boolean(params[6]);
+        row.start_event_id = (params[7] as string | null) ?? null;
+        row.start_event_ts = (params[8] as number | null) ?? null;
+        row.end_event_id = (params[9] as string | null) ?? null;
+        row.end_event_ts = (params[10] as number | null) ?? null;
+        row.updated_at = Number(params[11]);
+        return { ...row } as T;
+      }
+      if (sql.includes('COUNT(*)::int AS total')) {
+        const filtered = filterRows(sql, params);
+        return {
+          total: filtered.length,
+          pinned: filtered.filter((r) => r.pinned).length,
+          active: filtered.filter((r) => r.status === 'active').length,
+        } as T;
+      }
+      if (sql.includes('WHERE id = $1 AND user_id = $2')) {
+        const found = rows.find((r) => r.id === params[0] && r.user_id === params[1]);
+        return found ? ({ ...found } as T) : null;
+      }
+      if (sql.includes('topic_key = $4')) {
+        const found = rows.find((r) => (
+          r.user_id === params[0]
+          && r.server_id === (params[1] ?? null)
+          && r.session_name === (params[2] ?? null)
+          && r.topic_key === params[3]
+        ));
+        return found ? ({ ...found } as T) : null;
+      }
+      return null;
+    },
+    execute: async (sql: string, params: unknown[] = []) => {
+      if (sql.startsWith('DELETE FROM recent_topics')) {
+        const idx = rows.findIndex((r) => r.id === params[0] && r.user_id === params[1]);
+        if (idx >= 0) {
+          rows.splice(idx, 1);
+          return { changes: 1 };
+        }
+        return { changes: 0 };
+      }
+      return { changes: 0 };
+    },
+    transaction: async <T,>(fn: (tx: Database) => Promise<T>) => fn(db as unknown as Database),
+  };
+
+  return { db: db as unknown as Database, rows };
+}
+
+function makeApp(db: Database) {
+  const app = new Hono<{ Bindings: Env; Variables: { userId: string; role: string } }>();
+  app.use('*', async (c, next) => {
+    c.env = { ...(c.env ?? {}), DB: db } as Env;
+    await next();
+  });
+  app.route('/api', recentTopicsRoutes);
+  return app;
+}
+
+describe('shared/recent-topics formatTopicMountQuote', () => {
+  it('formats concise ZH and EN mount quotes within 160 chars', () => {
+    const zh = formatTopicMountQuote({ title: '修复侧边栏跳跃', summary: '改为外部 store 并补齐回归测试' }, 'zh-CN');
+    expect(zh).toBe('[关于话题「修复侧边栏跳跃」：改为外部 store 并补齐回归测试]');
+    expect(zh.length).toBeLessThanOrEqual(160);
+
+    const enLong = formatTopicMountQuote({ title: 'Refactor timeline sync', summary: 'a'.repeat(300) }, 'en');
+    expect(enLong.startsWith('[Regarding topic "Refactor timeline sync": ')).toBe(true);
+    expect(enLong.length).toBeLessThanOrEqual(160);
+    expect(enLong.endsWith('…]')).toBe(true);
+
+    expect(formatTopicMountQuote({ title: 'Same', summary: 'Same' }, 'en')).toBe('[Regarding topic "Same"]');
+  });
+});
+
+describe('178_recent_topics.sql migration', () => {
+  it('uses no-transaction, invalid concurrent index cleanup, and CONCURRENTLY indexes', () => {
+    const sql = readFileSync(resolve(__dirname, '../src/db/migrations/178_recent_topics.sql'), 'utf8');
+    expect(sql).toContain('-- imcodes:no-transaction');
+    expect(sql).toContain('CREATE TABLE IF NOT EXISTS recent_topics');
+    expect(sql).toContain('CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_recent_topics_user_order');
+    expect(sql).toContain('CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_recent_topics_user_server_session');
+    expect(sql).toContain('CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_recent_topics_user_scope_key');
+    expect(sql).toContain('NOT i.indisvalid');
+  });
+});
+
+describe('recent-topics HTTP routes', () => {
+  beforeEach(() => {
+    authState.userId = 'user-1';
+    authState.role = 'user';
+    authorityState.current = null;
+    serverRoles.clear();
+    serverRoles.set('srv-1:user-1', 'owner');
+    serverRoles.set('srv-2:user-1', 'owner');
+    serverRoles.set('srv-1:user-2', 'none');
+    timelineAllowed.value = true;
+  });
+
+  it('creates topic (E1/E1), preserves startEventId across topicId updates (E1->E3, turnCount=3), and starts new topic on E4', async () => {
+    const { db } = makeInMemoryDb();
+    const app = makeApp(db);
+
+    const r1 = await app.request(RECENT_TOPICS_API_PATH, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        serverId: 'srv-1',
+        sessionName: 'deck_sub_sub12345',
+        topicKey: 'auth-fix',
+        title: '修复登录重试',
+        summary: '排查重试风暴并定位根因',
+        status: RECENT_TOPIC_STATUSES.ACTIVE,
+        startEventId: 'E1',
+        startEventTs: 1000,
+        endEventId: 'E1',
+        endEventTs: 1000,
+      }),
+    });
+    expect(r1.status).toBe(201);
+    const j1 = await r1.json() as { created: boolean; topic: Record<string, unknown> };
+    expect(j1.created).toBe(true);
+    expect(j1.topic.startEventId).toBe('E1');
+    expect(j1.topic.endEventId).toBe('E1');
+    expect(j1.topic.turnCount).toBe(1);
+    expect(j1.topic.serverName).toBe('mini');
+    expect(j1.topic.mainSessionName).toBe('deck_cd_brain');
+    expect(j1.topic.mainSessionLabel).toBe('CD Brain');
+    const topicId = j1.topic.id as string;
+
+    const r2 = await app.request(RECENT_TOPICS_API_PATH, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        topicId,
+        summary: '增加退避策略与单测',
+        endEventId: 'E2',
+        endEventTs: 2000,
+      }),
+    });
+    expect(r2.status).toBe(200);
+    const j2 = await r2.json() as { created: boolean; topic: Record<string, unknown> };
+    expect(j2.created).toBe(false);
+    expect(j2.topic.startEventId).toBe('E1');
+    expect(j2.topic.endEventId).toBe('E2');
+    expect(j2.topic.turnCount).toBe(2);
+
+    const r3 = await app.request(RECENT_TOPICS_API_PATH, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        serverId: 'srv-1',
+        sessionName: 'deck_sub_sub12345',
+        topicKey: 'auth-fix',
+        summary: '验证通过并收尾',
+        status: RECENT_TOPIC_STATUSES.DONE,
+        endEventId: 'E3',
+        endEventTs: 3000,
+      }),
+    });
+    expect(r3.status).toBe(200);
+    const j3 = await r3.json() as { created: boolean; topic: Record<string, unknown> };
+    expect(j3.topic.id).toBe(topicId);
+    expect(j3.topic.startEventId).toBe('E1');
+    expect(j3.topic.endEventId).toBe('E3');
+    expect(j3.topic.turnCount).toBe(3);
+    expect(j3.topic.status).toBe('done');
+
+    const r4 = await app.request(RECENT_TOPICS_API_PATH, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        serverId: 'srv-1',
+        sessionName: 'deck_sub_sub12345',
+        title: '配置日志告警',
+        summary: '新增错误率阈值',
+        startEventId: 'E4',
+        startEventTs: 4000,
+      }),
+    });
+    expect(r4.status).toBe(201);
+    const j4 = await r4.json() as { topic: Record<string, unknown> };
+    expect(j4.topic.id).not.toBe(topicId);
+    expect(j4.topic.startEventId).toBe('E4');
+    expect(j4.topic.endEventId).toBe('E4');
+
+    const listRes = await app.request(`${RECENT_TOPICS_API_PATH}?scope=all`);
+    expect(listRes.status).toBe(200);
+    const listJson = await listRes.json() as { items: Array<Record<string, unknown>>; counts: { total: number; pinned: number; active: number } };
+    expect(listJson.items).toHaveLength(2);
+    expect(listJson.counts).toEqual({ total: 2, pinned: 0, active: 1 });
+  });
+
+  it('enforces cross-user isolation and participant_daemon scope boundaries fail-closed', async () => {
+    const { db } = makeInMemoryDb();
+    const app = makeApp(db);
+
+    const createRes = await app.request(RECENT_TOPICS_API_PATH, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        serverId: 'srv-1',
+        sessionName: 'deck_cd_brain',
+        title: 'User 1 topic',
+        summary: 'Private summary',
+      }),
+    });
+    const { topic } = await createRes.json() as { topic: { id: string } };
+
+    // Another user cannot list, update, or delete user-1 topic.
+    authState.userId = 'user-2';
+    const u2List = await (await app.request(RECENT_TOPICS_API_PATH)).json() as { items: unknown[] };
+    expect(u2List.items).toHaveLength(0);
+    const u2Patch = await app.request(`${RECENT_TOPICS_API_PATH}/${topic.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pinned: true }),
+    });
+    expect(u2Patch.status).toBe(404);
+    const u2Del = await (await app.request(`${RECENT_TOPICS_API_PATH}/${topic.id}`, { method: 'DELETE' })).json() as { deleted: boolean };
+    expect(u2Del.deleted).toBe(false);
+
+    // Session-scoped participant_daemon cannot write another server or another session.
+    authState.userId = 'user-1';
+    authorityState.current = {
+      ok: true,
+      kind: 'participant_daemon',
+      actorUserId: 'user-1',
+      sourceServerId: 'srv-1',
+      claims: { shareTarget: { kind: 'session' }, sessionName: 'deck_other_session' },
+    };
+    const forbiddenSrv = await app.request(RECENT_TOPICS_API_PATH, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ serverId: 'srv-2', sessionName: 'deck_other_session', title: 'Cross server' }),
+    });
+    expect(forbiddenSrv.status).toBe(403);
+    expect((await forbiddenSrv.json() as { error: string }).error).toBe(RECENT_TOPIC_ERRORS.FORBIDDEN);
+
+    const forbiddenSess = await app.request(`${RECENT_TOPICS_API_PATH}?scope=session&sessionName=deck_cd_brain`);
+    expect(forbiddenSess.status).toBe(403);
+
+    const patchOtherSess = await app.request(`${RECENT_TOPICS_API_PATH}/${topic.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pinned: true }),
+    });
+    expect(patchOtherSess.status).toBe(404);
+  });
+});

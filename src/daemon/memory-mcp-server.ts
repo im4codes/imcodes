@@ -42,6 +42,7 @@ import {
 } from './memory-mcp-tools.js';
 import { registerMessagePinMcpTools, type MessagePinMcpToolDeps } from './message-pin-mcp-tools.js';
 import { registerDeliverableMcpTools, type DeliverableMcpToolDeps } from './deliverable-mcp-tools.js';
+import { registerRecentTopicMcpTools, type RecentTopicMcpToolDeps } from './recent-topic-mcp-tools.js';
 import { registerWorkReportMcpTools, type WorkReportMcpToolDeps } from './work-report-mcp-tools.js';
 import { registerWorkPlanMcpTools, type WorkPlanMcpToolDeps } from './work-plan-mcp-tools.js';
 import { registerVoiceHotwordsMcpTools, type VoiceHotwordsMcpToolDeps } from './voice-hotwords-mcp-tools.js';
@@ -588,7 +589,7 @@ function installDispatchIdentityGate(
   }) as typeof server.registerTool;
 }
 
-type ExactStoreMcpToolDeps = MessagePinMcpToolDeps & AliasMcpToolDeps & VoiceHotwordsMcpToolDeps & DeliverableMcpToolDeps & WorkReportMcpToolDeps & WorkPlanMcpToolDeps;
+type ExactStoreMcpToolDeps = MessagePinMcpToolDeps & AliasMcpToolDeps & VoiceHotwordsMcpToolDeps & DeliverableMcpToolDeps & RecentTopicMcpToolDeps & WorkReportMcpToolDeps & WorkPlanMcpToolDeps;
 
 export function createMemoryMcpServer(
   caller: McpRuntimeCaller,
@@ -645,6 +646,11 @@ export function createMemoryMcpServer(
     ...(fallbackRefreshAuthority ? { refreshSharedMachineAuthority: fallbackRefreshAuthority } : {}),
     ...exactStoreToolDeps.workPlanClientOptions,
   };
+  const mergedRecentTopicClientOptions = {
+    ...(fallbackLoadAuthority ? { loadSharedMachineAuthority: fallbackLoadAuthority } : {}),
+    ...(fallbackRefreshAuthority ? { refreshSharedMachineAuthority: fallbackRefreshAuthority } : {}),
+    ...exactStoreToolDeps.recentTopicClientOptions,
+  };
   const effectiveExactStoreToolDeps: ExactStoreMcpToolDeps = {
     ...(toolDeps.aliasClientOptions ? { aliasClientOptions: toolDeps.aliasClientOptions } : {}),
     ...(toolDeps.voiceHotwordsClientOptions ? { voiceHotwordsClientOptions: toolDeps.voiceHotwordsClientOptions } : {}),
@@ -656,10 +662,14 @@ export function createMemoryMcpServer(
     ...(Object.keys(mergedWorkPlanClientOptions).length > 0
       ? { workPlanClientOptions: mergedWorkPlanClientOptions }
       : {}),
+    ...(Object.keys(mergedRecentTopicClientOptions).length > 0
+      ? { recentTopicClientOptions: mergedRecentTopicClientOptions }
+      : {}),
   };
   for (const [name, tool] of registerAliasMcpTools(server, caller, effectiveExactStoreToolDeps)) registered.set(name, tool);
   for (const [name, tool] of registerMessagePinMcpTools(server, caller, effectiveExactStoreToolDeps)) registered.set(name, tool);
   for (const [name, tool] of registerDeliverableMcpTools(server, caller, effectiveExactStoreToolDeps)) registered.set(name, tool);
+  for (const [name, tool] of registerRecentTopicMcpTools(server, caller, effectiveExactStoreToolDeps)) registered.set(name, tool);
   for (const [name, tool] of registerWorkReportMcpTools(server, caller, effectiveExactStoreToolDeps)) registered.set(name, tool);
   for (const [name, tool] of registerWorkPlanMcpTools(server, caller, effectiveExactStoreToolDeps)) registered.set(name, tool);
   for (const [name, tool] of registerVoiceHotwordsMcpTools(server, caller, effectiveExactStoreToolDeps)) registered.set(name, tool);

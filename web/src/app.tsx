@@ -174,6 +174,9 @@ import { GlobalTaskModeEntryButton, GlobalTaskModeView } from './components/Glob
 import { WorkReportsEntryButton } from './components/WorkReportsEntryButton.js';
 import { WorkReportsView } from './components/WorkReportsView.js';
 import { setWorkReportsAuthScope } from './work-reports-store.js';
+import { RecentTopicsPanel, RecentTopicsToggleButton } from './components/RecentTopicsPanel.js';
+import { requestRecentTopicAnchorLocate, resolveRecentTopicJumpTarget } from './recent-topic-navigation.js';
+import { formatTopicMountQuote, type RecentTopicRecord } from '@shared/recent-topics.js';
 import { requestDeliverableOpenRemote } from './deliverable-navigation.js';
 import {
   brainKey,
@@ -21724,6 +21727,98 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     );
   });
 
+  const handleJumpToRecentTopic = useStableCallback((topic: RecentTopicRecord) => {
+    const locale = i18n?.resolvedLanguage || i18n?.language;
+    const target = resolveRecentTopicJumpTarget(topic, locale);
+    if (!target) {
+      showErrorToast(trans('recentTopics.sessionUnavailable'));
+      return;
+    }
+    const knownServer = serversRef.current.find((srv) => srv.id === target.serverId);
+    const hasSharedAccess = sharedEntriesRef.current.some((entry) => (
+      entry.serverId === target.serverId
+      && entry.status === 'active'
+      && !deniedSharedEntryIdsRef.current.has(entry.id)
+    ));
+    const hasAggregateTab = resolvedAggregateTabsRef.current.some((tab) => (
+      tab.serverId === target.serverId && !tab.serverMissing
+    ));
+    if (
+      (knownServer && knownServer.status === 'offline')
+      || (!knownServer && !hasSharedAccess && !hasAggregateTab)
+    ) {
+      showErrorToast(trans('recentTopics.sessionUnavailable'));
+      return;
+    }
+    let nextTaskQuote: PendingTaskQuotePayload | undefined;
+    if (target.mountQuote) {
+      taskQuoteNonceRef.current += 1;
+      nextTaskQuote = {
+        quote: target.mountQuote,
+        nonce: taskQuoteNonceRef.current,
+      };
+    } else {
+      setPendingTaskQuote(null);
+    }
+    const collapseNonce = nextTaskPanelCollapseNonce();
+    const collapseTarget: PendingTaskPanelCollapseTarget = {
+      serverId: target.serverId,
+      sessionName: target.sessionName,
+      nonce: collapseNonce,
+    };
+    recordPendingTaskPanelCollapse(collapseTarget);
+    setPendingTaskPanelCollapse(collapseTarget);
+    window.dispatchEvent(new CustomEvent(TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT));
+    if (target.canLocate) {
+      requestRecentTopicAnchorLocate(target);
+    }
+    navigateToTargetServerAndSession(
+      target.serverId,
+      target.sessionName,
+      undefined,
+      nextTaskQuote,
+      collapseTarget,
+      undefined,
+      undefined,
+      undefined,
+      { preferWorkspaceAggregate: true, scrollToBottom: !target.canLocate },
+    );
+  });
+
+  const handleQuoteRecentTopic = useStableCallback((topic: RecentTopicRecord) => {
+    const activeSubId = !isMobileRef.current ? focusedSubIdRef.current : null;
+    const activeSub = (
+      activeSubId
+      && visibleOpenWindowIdsRef.current.has(activeSubId)
+      && !showTaskModeRef.current
+    )
+      ? subSessionsRef.current.find((item) => item.id === activeSubId)
+      : undefined;
+    const targetServerId = activeSub
+      ? (activeSub.serverId ?? selectedServerIdRef.current)
+      : selectedServerIdRef.current;
+    const targetSessionName = activeSub
+      ? resolveFocusedFallbackSessionName({
+          focusedSubId: activeSub.id,
+          focusedSubSessionName: activeSub.sessionName,
+          activeSession: activeSessionRef.current,
+        })
+      : activeSessionRef.current;
+    if (!targetSessionName || !targetServerId) {
+      showErrorToast(trans('recentTopics.noActiveSessionForQuote'));
+      return;
+    }
+    const quote = formatTopicMountQuote(topic, i18n?.resolvedLanguage || i18n?.language);
+    if (!quote) return;
+    taskQuoteNonceRef.current += 1;
+    setPendingTaskQuote({
+      serverId: targetServerId,
+      sessionName: targetSessionName,
+      quote,
+      nonce: taskQuoteNonceRef.current,
+    });
+  });
+
   const handlePairSplit = useStableCallback((detail: {
     taskId: string;
     title?: string;
@@ -28076,6 +28171,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 title={trans('qr_auth.scanner.trigger_label')}
                 onClick={() => setShowQrScanner(true)}
               />
+              <RecentTopicsToggleButton
+                className="btn desktop-recent-topics-btn"
+                testId="desktop-recent-topics-toggle-btn"
+                size={16}
+              />
               {/* Session-list show/hide toggle — same as the mobile sidebar ⊞ button */}
               <button
                 class="btn"
@@ -28098,6 +28198,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               }}
               onRefresh={() => void refreshSharedEntries()}
               onTogglePrivateDeviceBlock={handleToggleSharedPrivateDeviceBlock}
+            />
+            <RecentTopicsPanel
+              authUserId={auth?.userId ?? null}
+              authBaseUrl={auth?.baseUrl ?? null}
+              selectedServerId={selectedServerId}
+              activeSessionName={activeSession}
+              visible={Boolean(auth?.userId)}
+              onJumpTopic={handleJumpToRecentTopic}
+              onQuoteTopic={handleQuoteRecentTopic}
             />
             {/* Session tree — hidden via the ⊞ list toggle above */}
             {!mobileHideTabBar && <SessionTree
@@ -29572,6 +29681,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   title={trans('qr_auth.scanner.trigger_label')}
                   onClick={() => { closeSidebar(); setShowQrScanner(true); }}
                 />
+                <RecentTopicsToggleButton
+                  className="mobile-sidebar-hdr-btn"
+                  testId="mobile-recent-topics-toggle-btn"
+                  size={13}
+                />
                 <button
                   class="mobile-sidebar-hdr-btn"
                   data-testid="mobile-sidebar-downloads"
@@ -29678,6 +29792,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   />
                 </div>
               )}
+              <RecentTopicsPanel
+                authUserId={auth?.userId ?? null}
+                authBaseUrl={auth?.baseUrl ?? null}
+                selectedServerId={selectedServerId}
+                activeSessionName={activeSession}
+                visible={Boolean(auth?.userId) && mobileSidebarOpen}
+                onJumpTopic={handleJumpToRecentTopic}
+                onQuoteTopic={handleQuoteRecentTopic}
+                onAfterNavigate={closeSidebar}
+              />
               <div class="mobile-sidebar-add-section">
                 {renderMobileAddServerButton('mobile-sidebar-add-api-key')}
                 {mobileSidebarOpen && (
@@ -30954,7 +31078,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   return next;
                 });
               }}
-              pendingTaskQuote={matchesPendingTaskQuoteTarget(pendingTaskQuote, selectedServerId, sub.sessionName, sub.id)
+              pendingTaskQuote={matchesPendingTaskQuoteTarget(pendingTaskQuote, sub.serverId ?? selectedServerId, sub.sessionName, sub.id)
                 ? { quote: pendingTaskQuote!.quote, nonce: pendingTaskQuote!.nonce }
                 : null}
               onPendingTaskQuoteConsumed={consumePendingTaskQuote}

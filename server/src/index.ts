@@ -150,6 +150,7 @@ import { quickDataRoutes } from './routes/quick-data.js';
 import { watchRoutes } from './routes/watch.js';
 import { messagePinRoutes } from './routes/message-pins.js';
 import { deliverablesRoutes } from './routes/deliverables.js';
+import { recentTopicsRoutes } from './routes/recent-topics.js';
 import { createWorkReportsRoutes } from './routes/work-reports.js';
 import { workPlansRoutes } from './routes/work-plans.js';
 import { capabilityRoutes } from './routes/capabilities.js';
@@ -1139,6 +1140,7 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
   app.route('/api', watchRoutes);
   app.route('/api', messagePinRoutes);
   app.route('/api', deliverablesRoutes);
+  app.route('/api', recentTopicsRoutes);
   app.route('/api', capabilityRoutes);
   app.route('/api', remoteDesktopUnattendedPasswordRoutes);
   app.route('/api', createRemoteDesktopUnattendedPasswordPublicRoutes(

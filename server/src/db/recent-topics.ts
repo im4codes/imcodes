@@ -1,0 +1,688 @@
+import { randomUUID } from 'node:crypto';
+import {
+  RECENT_TOPIC_LIMITS,
+  RECENT_TOPIC_SCOPES,
+  RECENT_TOPIC_STATUSES,
+  escapeRecentTopicLikePattern,
+  type RecentTopicCounts,
+  type RecentTopicListResponse,
+  type RecentTopicRecord,
+  type RecentTopicScope,
+  type RecentTopicStatus,
+  type RecordRecentTopicInput,
+  type UpdateRecentTopicInput,
+} from '../../../shared/recent-topics.js';
+import { isSubSessionName } from '../../../shared/session-scope.js';
+import { rawSubSessionIdFromDisplayName } from '../../../shared/tab-sharing.js';
+import type { Database } from './client.js';
+
+interface RecentTopicRow {
+  id: string;
+  user_id: string;
+  server_id: string | null;
+  server_name: string | null;
+  session_name: string | null;
+  project_name: string | null;
+  project_dir: string | null;
+  topic_key: string | null;
+  title: string;
+  summary: string;
+  status: RecentTopicStatus;
+  start_event_id: string | null;
+  start_event_ts: number | string | null;
+  end_event_id: string | null;
+  end_event_ts: number | string | null;
+  turn_count: number | string;
+  pinned: boolean;
+  archived: boolean;
+  created_at: number | string;
+  updated_at: number | string;
+}
+
+const RECENT_TOPIC_COLUMNS = `
+  id, user_id, server_id, server_name, session_name, project_name, project_dir,
+  topic_key, title, summary, status, start_event_id, start_event_ts,
+  end_event_id, end_event_ts, turn_count, pinned, archived, created_at, updated_at
+`;
+
+function toNullableNumber(value: number | string | null | undefined): number | null {
+  if (value === null || value === undefined) return null;
+  const n = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+function toTopicRecord(row: RecentTopicRow): RecentTopicRecord {
+  return {
+    id: row.id,
+    userId: row.user_id,
+    serverId: row.server_id,
+    serverName: row.server_name,
+    sessionName: row.session_name,
+    mainSessionName: row.session_name,
+    mainSessionLabel: null,
+    projectName: row.project_name,
+    projectDir: row.project_dir,
+    topicKey: row.topic_key,
+    title: row.title,
+    summary: row.summary,
+    status: row.status,
+    startEventId: row.start_event_id,
+    startEventTs: toNullableNumber(row.start_event_ts),
+    endEventId: row.end_event_id,
+    endEventTs: toNullableNumber(row.end_event_ts),
+    turnCount: Math.max(1, Number(row.turn_count ?? 1)),
+    pinned: Boolean(row.pinned),
+    archived: Boolean(row.archived),
+    createdAt: Number(row.created_at),
+    updatedAt: Number(row.updated_at),
+  };
+}
+
+function isPgUniqueViolation(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const rec = err as { code?: unknown; cause?: { code?: unknown } };
+  return rec.code === '23505' || rec.cause?.code === '23505';
+}
+
+async function withReadSnapshot<T>(db: Database, fn: (snap: Database) => Promise<T>): Promise<T> {
+  if (typeof db.withConnection !== 'function') {
+    return fn(db);
+  }
+  return db.withConnection(async (conn) => {
+    await conn.execute('BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+    try {
+      const result = await fn(conn);
+      await conn.execute('COMMIT');
+      return result;
+    } catch (err) {
+      try {
+        await conn.execute('ROLLBACK');
+      } catch {
+        // preserve original error
+      }
+      throw err;
+    }
+  });
+}
+
+async function withWriteTransaction<T>(db: Database, fn: (tx: Database) => Promise<T>): Promise<T> {
+  if (typeof db.transaction === 'function') {
+    return db.transaction(fn);
+  }
+  return fn(db);
+}
+
+export interface RecentTopicEffectiveOriginCheck {
+  tx: Database;
+  serverIds: string[];
+  linkedOrigin: { serverId: string; sessionName: string } | null;
+}
+
+export type RecentTopicWriteResult =
+  | { status: 'ok'; topic: RecentTopicRecord; created: boolean }
+  | { status: 'not_found' }
+  | { status: 'forbidden' }
+  | { status: 'invalid'; message: string };
+
+function isWithinParticipantScope(
+  row: Pick<RecentTopicRow, 'server_id' | 'session_name'>,
+  restrictServerId?: string,
+  restrictSessionName?: string,
+): boolean {
+  if (restrictServerId && row.server_id !== restrictServerId) return false;
+  if (restrictSessionName && row.session_name !== restrictSessionName) return false;
+  return true;
+}
+
+const BARE_SUB_SESSION_ID_RE = /^[a-z0-9]{8}$/i;
+
+function extractSubSessionId(raw: string | null | undefined): string | null {
+  const trimmed = raw?.trim() ?? '';
+  if (!trimmed) return null;
+  const fromPrefixed = rawSubSessionIdFromDisplayName(trimmed);
+  if (fromPrefixed) return fromPrefixed;
+  if (BARE_SUB_SESSION_ID_RE.test(trimmed)) return trimmed;
+  return null;
+}
+
+async function enrichRecentTopicsMetadata(
+  db: Database,
+  items: RecentTopicRecord[],
+): Promise<RecentTopicRecord[]> {
+  if (items.length === 0) return items;
+  const serverIds = Array.from(new Set(items.map((it) => it.serverId).filter((s): s is string => Boolean(s))));
+  if (serverIds.length === 0) return items;
+
+  const serverNameById = new Map<string, string>();
+  try {
+    const serverRows = await db.query<{ id: string; name: string | null }>(
+      'SELECT id, name FROM servers WHERE id = ANY($1::text[])',
+      [serverIds],
+    );
+    for (const row of serverRows) {
+      if (row.name?.trim()) serverNameById.set(row.id, row.name.trim());
+    }
+  } catch {
+    // keep stored server_name fallback if servers lookup is unavailable in minimal mocks
+  }
+
+  const subIds = Array.from(new Set(
+    items
+      .map((it) => (it.sessionName ? extractSubSessionId(it.sessionName) : null))
+      .filter((s): s is string => Boolean(s)),
+  ));
+  const parentBySubKey = new Map<string, string>();
+  if (subIds.length > 0) {
+    try {
+      const subRows = await db.query<{ id: string; server_id: string; parent_session: string | null }>(
+        'SELECT id, server_id, parent_session FROM sub_sessions WHERE server_id = ANY($1::text[]) AND id = ANY($2::text[])',
+        [serverIds, subIds],
+      );
+      for (const row of subRows) {
+        if (row.parent_session?.trim()) {
+          parentBySubKey.set(`${row.server_id}\u0000${row.id}`, row.parent_session.trim());
+        }
+      }
+    } catch {
+      // graceful fallback
+    }
+  }
+
+  const mainSessionNames = Array.from(new Set(
+    items.flatMap((it) => {
+      const names: string[] = [];
+      if (it.sessionName) {
+        names.push(it.sessionName);
+        if (it.serverId) {
+          const subId = extractSubSessionId(it.sessionName);
+          const parent = subId ? parentBySubKey.get(`${it.serverId}\u0000${subId}`) : undefined;
+          if (parent) names.push(parent);
+        }
+      }
+      return names;
+    }),
+  ));
+
+  const sessionLabelByKey = new Map<string, string>();
+  if (mainSessionNames.length > 0) {
+    try {
+      const sessionRows = await db.query<{ server_id: string; name: string; label: string | null; project_name: string | null }>(
+        'SELECT server_id, name, label, project_name FROM sessions WHERE server_id = ANY($1::text[]) AND name = ANY($2::text[])',
+        [serverIds, mainSessionNames],
+      );
+      for (const row of sessionRows) {
+        const display = row.label?.trim() || row.project_name?.trim();
+        if (display) sessionLabelByKey.set(`${row.server_id}\u0000${row.name}`, display);
+      }
+    } catch {
+      // graceful fallback
+    }
+  }
+
+  return items.map((it) => {
+    const serverName = (it.serverId ? serverNameById.get(it.serverId) : undefined) ?? it.serverName;
+    let mainSessionName = it.sessionName;
+    if (it.serverId && it.sessionName && (isSubSessionName(it.sessionName) || BARE_SUB_SESSION_ID_RE.test(it.sessionName))) {
+      const subId = extractSubSessionId(it.sessionName);
+      const parent = subId ? parentBySubKey.get(`${it.serverId}\u0000${subId}`) : undefined;
+      if (parent) mainSessionName = parent;
+    }
+    const mainSessionLabel = (it.serverId && mainSessionName)
+      ? (sessionLabelByKey.get(`${it.serverId}\u0000${mainSessionName}`) ?? null)
+      : null;
+    return {
+      ...it,
+      serverName: serverName ?? null,
+      mainSessionName: mainSessionName ?? null,
+      mainSessionLabel,
+    };
+  });
+}
+
+function buildUpdateAnchorFields(
+  existing: RecentTopicRow,
+  input: {
+    startEventId?: string | null;
+    startEventTs?: number | null;
+    endEventId?: string | null;
+    endEventTs?: number | null;
+  },
+): {
+  startEventId: string | null;
+  startEventTs: number | null;
+  endEventId: string | null;
+  endEventTs: number | null;
+} {
+  // On incremental update, preserve original start anchor by default unless explicitly supplied or currently empty.
+  let startEventId = existing.start_event_id;
+  let startEventTs = toNullableNumber(existing.start_event_ts);
+  if (input.startEventId !== undefined) {
+    const nextStart = input.startEventId?.trim() || null;
+    if (nextStart) {
+      startEventId = nextStart;
+      if (input.startEventTs !== undefined) {
+        startEventTs = input.startEventTs;
+      }
+    }
+  } else if (!startEventId && input.startEventTs !== undefined && input.startEventTs !== null && startEventTs === null) {
+    startEventTs = input.startEventTs;
+  }
+
+  let endEventId = existing.end_event_id;
+  let endEventTs = toNullableNumber(existing.end_event_ts);
+  if (input.endEventId !== undefined) {
+    endEventId = input.endEventId?.trim() || null;
+    if (input.endEventTs !== undefined) {
+      endEventTs = input.endEventTs;
+    }
+  } else if (input.endEventTs !== undefined) {
+    endEventTs = input.endEventTs;
+  }
+
+  return { startEventId, startEventTs, endEventId, endEventTs };
+}
+
+export async function recordRecentTopic(
+  db: Database,
+  params: {
+    userId: string;
+    input: RecordRecentTopicInput;
+    restrictServerId?: string;
+    restrictSessionName?: string;
+    now?: number;
+    authorizeEffectiveOrigin?: (ctx: RecentTopicEffectiveOriginCheck) => Promise<boolean>;
+  },
+): Promise<RecentTopicWriteResult> {
+  const { userId, input, restrictServerId, restrictSessionName, authorizeEffectiveOrigin } = params;
+  const now = params.now ?? Date.now();
+  const topicId = input.topicId?.trim() || undefined;
+  const topicKey = input.topicKey?.trim() || undefined;
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      return await withWriteTransaction(db, async (tx) => {
+        let existing: RecentTopicRow | null = null;
+        if (topicId) {
+          existing = await tx.queryOne<RecentTopicRow>(
+            `SELECT ${RECENT_TOPIC_COLUMNS} FROM recent_topics WHERE id = $1 AND user_id = $2 FOR UPDATE`,
+            [topicId, userId],
+          );
+          if (!existing) return { status: 'not_found' };
+        } else if (topicKey) {
+          const scopeServerId = input.serverId ?? null;
+          const scopeSessionName = input.sessionName ?? null;
+          existing = await tx.queryOne<RecentTopicRow>(
+            `SELECT ${RECENT_TOPIC_COLUMNS}
+               FROM recent_topics
+              WHERE user_id = $1
+                AND server_id IS NOT DISTINCT FROM $2
+                AND session_name IS NOT DISTINCT FROM $3
+                AND topic_key = $4
+              FOR UPDATE`,
+            [userId, scopeServerId, scopeSessionName, topicKey],
+          );
+        }
+
+        if (existing) {
+          if (!isWithinParticipantScope(existing, restrictServerId, restrictSessionName)) {
+            return { status: 'forbidden' };
+          }
+          const serverIds = Array.from(new Set(
+            [existing.server_id, input.serverId].filter((s): s is string => typeof s === 'string' && s.trim().length > 0),
+          ));
+          const linkedServerId = existing.server_id ?? input.serverId ?? null;
+          const linkedSessionName = existing.session_name ?? input.sessionName ?? null;
+          if (authorizeEffectiveOrigin) {
+            const ok = await authorizeEffectiveOrigin({
+              tx,
+              serverIds,
+              linkedOrigin: linkedServerId && linkedSessionName
+                ? { serverId: linkedServerId, sessionName: linkedSessionName }
+                : null,
+            });
+            if (!ok) return { status: 'forbidden' };
+          }
+
+          const anchors = buildUpdateAnchorFields(existing, input);
+          const nextTitle = input.title?.trim() || existing.title;
+          const nextSummary = input.summary !== undefined ? input.summary.trim() : existing.summary;
+          const nextStatus = input.status ?? existing.status;
+          const nextPinned = input.pinned !== undefined ? input.pinned : Boolean(existing.pinned);
+          const nextArchived = input.archived !== undefined ? input.archived : Boolean(existing.archived);
+          const nextServerName = input.serverName !== undefined ? (input.serverName ?? null) : existing.server_name;
+          const nextProjectName = input.projectName !== undefined ? (input.projectName ?? null) : existing.project_name;
+          const nextProjectDir = input.projectDir !== undefined ? (input.projectDir ?? null) : existing.project_dir;
+
+          const updated = await tx.queryOne<RecentTopicRow>(
+            `UPDATE recent_topics
+                SET title = $3,
+                    summary = $4,
+                    status = $5,
+                    start_event_id = $6,
+                    start_event_ts = $7,
+                    end_event_id = $8,
+                    end_event_ts = $9,
+                    turn_count = turn_count + 1,
+                    pinned = $10,
+                    archived = $11,
+                    server_name = $12,
+                    project_name = $13,
+                    project_dir = $14,
+                    updated_at = $15
+              WHERE id = $1 AND user_id = $2
+              RETURNING ${RECENT_TOPIC_COLUMNS}`,
+            [
+              existing.id,
+              userId,
+              nextTitle,
+              nextSummary,
+              nextStatus,
+              anchors.startEventId,
+              anchors.startEventTs,
+              anchors.endEventId,
+              anchors.endEventTs,
+              nextPinned,
+              nextArchived,
+              nextServerName,
+              nextProjectName,
+              nextProjectDir,
+              now,
+            ],
+          );
+          if (!updated) return { status: 'not_found' };
+          const [enriched] = await enrichRecentTopicsMetadata(tx, [toTopicRecord(updated)]);
+          return { status: 'ok', topic: enriched!, created: false };
+        }
+
+        const title = input.title?.trim() ?? '';
+        if (!title) return { status: 'invalid', message: 'title is required when creating a topic' };
+
+        const createServerId = input.serverId ?? null;
+        const createSessionName = input.sessionName ?? null;
+        if (restrictServerId && createServerId !== restrictServerId) {
+          return { status: 'forbidden' };
+        }
+        if (restrictSessionName && createSessionName !== restrictSessionName) {
+          return { status: 'forbidden' };
+        }
+        if (authorizeEffectiveOrigin) {
+          const ok = await authorizeEffectiveOrigin({
+            tx,
+            serverIds: createServerId ? [createServerId] : [],
+            linkedOrigin: createServerId && createSessionName
+              ? { serverId: createServerId, sessionName: createSessionName }
+              : null,
+          });
+          if (!ok) return { status: 'forbidden' };
+        }
+
+        const startEventId = input.startEventId?.trim() || null;
+        const startEventTs = input.startEventTs ?? (startEventId ? now : null);
+        const endEventId = input.endEventId?.trim() || startEventId;
+        const endEventTs = input.endEventTs ?? startEventTs ?? now;
+
+        const id = `rtop_${randomUUID().replace(/-/g, '').slice(0, 20)}`;
+        const inserted = await tx.queryOne<RecentTopicRow>(
+          `INSERT INTO recent_topics (
+             id, user_id, server_id, server_name, session_name, project_name, project_dir,
+             topic_key, title, summary, status, start_event_id, start_event_ts,
+             end_event_id, end_event_ts, turn_count, pinned, archived, created_at, updated_at
+           )
+           VALUES (
+             $1, $2, $3, $4, $5, $6, $7,
+             $8, $9, $10, $11, $12, $13,
+             $14, $15, 1, $16, $17, $18, $18
+           )
+           RETURNING ${RECENT_TOPIC_COLUMNS}`,
+          [
+            id,
+            userId,
+            createServerId,
+            input.serverName ?? null,
+            createSessionName,
+            input.projectName ?? null,
+            input.projectDir ?? null,
+            topicKey ?? null,
+            title,
+            input.summary?.trim() ?? '',
+            input.status ?? RECENT_TOPIC_STATUSES.ACTIVE,
+            startEventId,
+            startEventTs,
+            endEventId,
+            endEventTs,
+            Boolean(input.pinned),
+            Boolean(input.archived),
+            now,
+          ],
+        );
+        if (!inserted) return { status: 'invalid', message: 'failed to create topic' };
+        const [enriched] = await enrichRecentTopicsMetadata(tx, [toTopicRecord(inserted)]);
+        return { status: 'ok', topic: enriched!, created: true };
+      });
+    } catch (err) {
+      if (attempt === 0 && topicKey && isPgUniqueViolation(err)) {
+        continue;
+      }
+      throw err;
+    }
+  }
+  return { status: 'invalid', message: 'concurrent topic key conflict' };
+}
+
+export async function getRecentTopic(
+  db: Database,
+  params: {
+    id: string;
+    userId: string;
+    restrictServerId?: string;
+    restrictSessionName?: string;
+  },
+): Promise<RecentTopicRecord | null> {
+  const row = await db.queryOne<RecentTopicRow>(
+    `SELECT ${RECENT_TOPIC_COLUMNS} FROM recent_topics WHERE id = $1 AND user_id = $2`,
+    [params.id, params.userId],
+  );
+  if (!row) return null;
+  if (!isWithinParticipantScope(row, params.restrictServerId, params.restrictSessionName)) {
+    return null;
+  }
+  const [enriched] = await enrichRecentTopicsMetadata(db, [toTopicRecord(row)]);
+  return enriched ?? null;
+}
+
+export async function listRecentTopics(
+  db: Database,
+  params: {
+    userId: string;
+    scope: RecentTopicScope;
+    serverId?: string;
+    sessionName?: string;
+    query?: string;
+    includeArchived?: boolean;
+    page?: number;
+    pageSize?: number;
+    restrictServerId?: string;
+    restrictSessionName?: string;
+  },
+): Promise<RecentTopicListResponse> {
+  const page = Math.max(1, params.page ?? 1);
+  const pageSize = Math.min(RECENT_TOPIC_LIMITS.MAX_PAGE_SIZE, Math.max(1, params.pageSize ?? RECENT_TOPIC_LIMITS.DEFAULT_PAGE_SIZE));
+  const offset = (page - 1) * pageSize;
+
+  const baseClauses: string[] = ['user_id = $1'];
+  const baseValues: unknown[] = [params.userId];
+  const pushParam = (v: unknown): string => {
+    baseValues.push(v);
+    return `$${baseValues.length}`;
+  };
+
+  if (!params.includeArchived) {
+    baseClauses.push('archived = FALSE');
+  }
+  if (params.restrictServerId) {
+    baseClauses.push(`server_id = ${pushParam(params.restrictServerId)}`);
+  }
+  if (params.restrictSessionName) {
+    baseClauses.push(`session_name = ${pushParam(params.restrictSessionName)}`);
+  }
+  if (params.scope === RECENT_TOPIC_SCOPES.SERVER && params.serverId) {
+    baseClauses.push(`server_id = ${pushParam(params.serverId)}`);
+  } else if (params.scope === RECENT_TOPIC_SCOPES.SESSION) {
+    if (params.serverId) baseClauses.push(`server_id = ${pushParam(params.serverId)}`);
+    if (params.sessionName) baseClauses.push(`session_name = ${pushParam(params.sessionName)}`);
+  }
+
+  const listClauses = [...baseClauses];
+  const listValues = [...baseValues];
+  const q = params.query?.trim() ?? '';
+  if (q) {
+    listValues.push(`%${escapeRecentTopicLikePattern(q)}%`);
+    const ph = `$${listValues.length}`;
+    listClauses.push(`(title ILIKE ${ph} ESCAPE '\\' OR summary ILIKE ${ph} ESCAPE '\\' OR COALESCE(topic_key, '') ILIKE ${ph} ESCAPE '\\')`);
+  }
+
+  const baseWhere = baseClauses.join(' AND ');
+  const listWhere = listClauses.join(' AND ');
+
+  return withReadSnapshot(db, async (snap) => {
+    const countRow = await snap.queryOne<{ total: number | string; pinned: number | string; active: number | string }>(
+      `SELECT COUNT(*)::int AS total,
+              COUNT(*) FILTER (WHERE pinned)::int AS pinned,
+              COUNT(*) FILTER (WHERE status = 'active')::int AS active
+         FROM recent_topics
+        WHERE ${baseWhere}`,
+      baseValues,
+    );
+    const filteredTotalRow = q
+      ? await snap.queryOne<{ total: number | string }>(
+          `SELECT COUNT(*)::int AS total FROM recent_topics WHERE ${listWhere}`,
+          listValues,
+        )
+      : countRow;
+
+    const counts: RecentTopicCounts = {
+      total: Number(countRow?.total ?? 0),
+      pinned: Number(countRow?.pinned ?? 0),
+      active: Number(countRow?.active ?? 0),
+    };
+    const total = Number(filteredTotalRow?.total ?? 0);
+    const totalPages = total === 0 ? 0 : Math.ceil(total / pageSize);
+
+    const limitPh = `$${listValues.length + 1}`;
+    const offsetPh = `$${listValues.length + 2}`;
+    const rows = await snap.query<RecentTopicRow>(
+      `SELECT ${RECENT_TOPIC_COLUMNS}
+         FROM recent_topics
+        WHERE ${listWhere}
+        ORDER BY pinned DESC, updated_at DESC, id DESC
+        LIMIT ${limitPh} OFFSET ${offsetPh}`,
+      [...listValues, pageSize, offset],
+    );
+
+    const items = await enrichRecentTopicsMetadata(snap, rows.map(toTopicRecord));
+    return {
+      items,
+      total,
+      page,
+      pageSize,
+      totalPages,
+      counts,
+    };
+  });
+}
+
+export async function updateRecentTopic(
+  db: Database,
+  params: {
+    id: string;
+    userId: string;
+    patch: UpdateRecentTopicInput;
+    restrictServerId?: string;
+    restrictSessionName?: string;
+    now?: number;
+    authorizeEffectiveOrigin?: (ctx: RecentTopicEffectiveOriginCheck) => Promise<boolean>;
+  },
+): Promise<RecentTopicWriteResult> {
+  const { id, userId, patch, restrictServerId, restrictSessionName, authorizeEffectiveOrigin } = params;
+  const now = params.now ?? Date.now();
+  return withWriteTransaction(db, async (tx) => {
+    const existing = await tx.queryOne<RecentTopicRow>(
+      `SELECT ${RECENT_TOPIC_COLUMNS} FROM recent_topics WHERE id = $1 AND user_id = $2 FOR UPDATE`,
+      [id, userId],
+    );
+    if (!existing) return { status: 'not_found' };
+    if (!isWithinParticipantScope(existing, restrictServerId, restrictSessionName)) {
+      return { status: 'forbidden' };
+    }
+    if (authorizeEffectiveOrigin) {
+      const ok = await authorizeEffectiveOrigin({
+        tx,
+        serverIds: existing.server_id ? [existing.server_id] : [],
+        linkedOrigin: existing.server_id && existing.session_name
+          ? { serverId: existing.server_id, sessionName: existing.session_name }
+          : null,
+      });
+      if (!ok) return { status: 'forbidden' };
+    }
+
+    const anchors = buildUpdateAnchorFields(existing, patch);
+    const updated = await tx.queryOne<RecentTopicRow>(
+      `UPDATE recent_topics
+          SET title = $3,
+              summary = $4,
+              status = $5,
+              pinned = $6,
+              archived = $7,
+              start_event_id = $8,
+              start_event_ts = $9,
+              end_event_id = $10,
+              end_event_ts = $11,
+              updated_at = $12
+        WHERE id = $1 AND user_id = $2
+        RETURNING ${RECENT_TOPIC_COLUMNS}`,
+      [
+        id,
+        userId,
+        patch.title !== undefined ? patch.title.trim() : existing.title,
+        patch.summary !== undefined ? patch.summary.trim() : existing.summary,
+        patch.status ?? existing.status,
+        patch.pinned !== undefined ? patch.pinned : Boolean(existing.pinned),
+        patch.archived !== undefined ? patch.archived : Boolean(existing.archived),
+        anchors.startEventId,
+        anchors.startEventTs,
+        anchors.endEventId,
+        anchors.endEventTs,
+        now,
+      ],
+    );
+    if (!updated) return { status: 'not_found' };
+    const [enriched] = await enrichRecentTopicsMetadata(tx, [toTopicRecord(updated)]);
+    return { status: 'ok', topic: enriched!, created: false };
+  });
+}
+
+export async function deleteRecentTopic(
+  db: Database,
+  params: {
+    id: string;
+    userId: string;
+    restrictServerId?: string;
+    restrictSessionName?: string;
+  },
+): Promise<{ status: 'ok'; deleted: boolean } | { status: 'forbidden' }> {
+  return withWriteTransaction(db, async (tx) => {
+    const existing = await tx.queryOne<Pick<RecentTopicRow, 'id' | 'server_id' | 'session_name'>>(
+      'SELECT id, server_id, session_name FROM recent_topics WHERE id = $1 AND user_id = $2 FOR UPDATE',
+      [params.id, params.userId],
+    );
+    if (!existing) return { status: 'ok', deleted: false };
+    if (!isWithinParticipantScope(existing, params.restrictServerId, params.restrictSessionName)) {
+      return { status: 'forbidden' };
+    }
+    const res = await tx.execute(
+      'DELETE FROM recent_topics WHERE id = $1 AND user_id = $2',
+      [params.id, params.userId],
+    );
+    return { status: 'ok', deleted: (res.changes ?? 0) > 0 };
+  });
+}

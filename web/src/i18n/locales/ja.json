@@ -8263,5 +8263,43 @@
       "sentry": "Sentry",
       "feishu_bitable": "Feishu Bitable"
     }
+  },
+  "recentTopics": {
+    "title": "最近のトピック",
+    "toggle": "最近のトピックを表示/非表示",
+    "refresh": "最近のトピックを更新",
+    "retry": "再試行",
+    "loading": "トピックを読み込み中…",
+    "empty": "最近のトピックはまだありません。作業中に AI が自動で記録します。",
+    "error": "最近のトピックを読み込めませんでした。",
+    "pinned": "ピン留め済み",
+    "pin": "ピン留め",
+    "unpin": "ピン解除",
+    "quote": "引用",
+    "quoteToCurrent": "トピックの背景を現在の入力欄に引用",
+    "delete": "削除",
+    "resize": "最近のトピックパネルの高さを調整",
+    "jumpHint": "該当メッセージへ移動して背景を添付",
+    "anchored": "位置付き",
+    "turnCount": "{{count}} 回更新",
+    "noActiveSessionForQuote": "引用先のアクティブなセッションがありません。",
+    "sessionUnavailable": "対象のサーバーまたはセッションに接続できません。",
+    "scope": {
+      "label": "トピック範囲",
+      "all": "すべて",
+      "server": "このマシン",
+      "session": "この会話"
+    },
+    "status": {
+      "active": "進行中",
+      "done": "完了",
+      "blocked": "停止"
+    },
+    "time": {
+      "justNow": "たった今",
+      "minutesAgo": "{{count}}分前",
+      "hoursAgo": "{{count}}時間前",
+      "daysAgo": "{{count}}日前"
+    }
   }
 }

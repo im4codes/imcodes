@@ -4,6 +4,7 @@ import { ALIAS_API_PATH } from './alias-types.js';
 import { VERIFICATION_MACHINE_API_PATH } from './verification-machine.js';
 import { MESSAGE_PINS_API_PATH } from './message-pins.js';
 import { DELIVERABLES_API_PATH } from './deliverables.js';
+import { RECENT_TOPICS_API_PATH } from './recent-topics.js';
 import { WORK_REPORTS_API_PATH } from './work-reports.js';
 import { WORK_PLANS_API_PATH } from './work-plans.js';
 import { CAPABILITY_HTTP_PATH } from './capability-management.js';
@@ -84,6 +85,10 @@ export const DAEMON_TOKEN_ROUTES: readonly DaemonTokenRoute[] = [
   full('POST', DELIVERABLES_API_PATH),
   full('PATCH', `${DELIVERABLES_API_PATH}/:id`),
   full('DELETE', `${DELIVERABLES_API_PATH}/:id`),
+  full('GET', RECENT_TOPICS_API_PATH),
+  full('POST', RECENT_TOPICS_API_PATH),
+  full('PATCH', `${RECENT_TOPICS_API_PATH}/:id`),
+  full('DELETE', `${RECENT_TOPICS_API_PATH}/:id`),
   full('GET', WORK_REPORTS_API_PATH),
   full('GET', `${WORK_REPORTS_API_PATH}/:id`),
   full('POST', WORK_REPORTS_API_PATH),

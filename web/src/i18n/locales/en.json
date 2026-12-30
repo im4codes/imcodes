@@ -8263,5 +8263,43 @@
       "sentry": "Sentry",
       "feishu_bitable": "Feishu Bitable"
     }
+  },
+  "recentTopics": {
+    "title": "Recent Topics",
+    "toggle": "Toggle Recent Topics",
+    "refresh": "Refresh recent topics",
+    "retry": "Retry",
+    "loading": "Loading topics…",
+    "empty": "No recent topics yet. AI records them as work progresses.",
+    "error": "Failed to load recent topics.",
+    "pinned": "Pinned",
+    "pin": "Pin",
+    "unpin": "Unpin",
+    "quote": "Quote",
+    "quoteToCurrent": "Quote topic context into current input",
+    "delete": "Delete",
+    "resize": "Resize Recent Topics panel",
+    "jumpHint": "Jump to topic message and attach context",
+    "anchored": "Anchored",
+    "turnCount": "{{count}} updates",
+    "noActiveSessionForQuote": "No active session to attach this topic quote.",
+    "sessionUnavailable": "Target server or session is unavailable.",
+    "scope": {
+      "label": "Topic scope",
+      "all": "All",
+      "server": "This machine",
+      "session": "This chat"
+    },
+    "status": {
+      "active": "Active",
+      "done": "Done",
+      "blocked": "Blocked"
+    },
+    "time": {
+      "justNow": "just now",
+      "minutesAgo": "{{count}}m ago",
+      "hoursAgo": "{{count}}h ago",
+      "daysAgo": "{{count}}d ago"
+    }
   }
 }

@@ -8263,5 +8263,43 @@
       "sentry": "Sentry",
       "feishu_bitable": "Feishu Bitable"
     }
+  },
+  "recentTopics": {
+    "title": "최근 토픽",
+    "toggle": "최근 토픽 표시/숨기기",
+    "refresh": "최근 토픽 새로고침",
+    "retry": "다시 시도",
+    "loading": "토픽 불러오는 중…",
+    "empty": "아직 최근 토픽이 없습니다. 작업 중 AI가 자동으로 기록합니다.",
+    "error": "최근 토픽을 불러오지 못했습니다.",
+    "pinned": "고정됨",
+    "pin": "고정",
+    "unpin": "고정 해제",
+    "quote": "인용",
+    "quoteToCurrent": "토픽 맥락을 현재 입력창에 인용",
+    "delete": "삭제",
+    "resize": "최근 토픽 패널 높이 조절",
+    "jumpHint": "해당 메시지로 이동하고 맥락 첨부",
+    "anchored": "위치 연결",
+    "turnCount": "{{count}}회 업데이트",
+    "noActiveSessionForQuote": "인용할 활성 세션이 없습니다.",
+    "sessionUnavailable": "대상 서버 또는 세션에 연결할 수 없습니다.",
+    "scope": {
+      "label": "토픽 범위",
+      "all": "전체",
+      "server": "이 기기",
+      "session": "현재 대화"
+    },
+    "status": {
+      "active": "진행 중",
+      "done": "완료",
+      "blocked": "차단됨"
+    },
+    "time": {
+      "justNow": "방금",
+      "minutesAgo": "{{count}}분 전",
+      "hoursAgo": "{{count}}시간 전",
+      "daysAgo": "{{count}}일 전"
+    }
   }
 }

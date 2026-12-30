@@ -2054,6 +2054,67 @@
       }
     },
     {
+      "name": "record_topic",
+      "description": "Upsert recent topic (done/decided summary, not verbatim). Reuse topicId/topicKey for same thread; omit to create. Anchors auto-fill.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "topicId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "topicKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          },
+          "summary": {
+            "type": "string",
+            "maxLength": 600
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "active",
+              "done",
+              "blocked"
+            ]
+          },
+          "startEventId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "startEventTs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "endEventId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "endEventTs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
       "name": "submit_work_report",
       "description": "Submit a human-facing report (milestones, completed plans, real incidents, offline owner decisions; resolve via same dedupKey with category=\"task_result\", outcome=\"success\"). Skip routine Q&A, internal task-pair/Brain states, and live ask_question prompts.",
       "inputSchema": {
@@ -8179,6 +8240,128 @@
     {
       "name": "delete_deliverable",
       "description": "Remove a deliverable record by id (never deletes files on disk).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "record_topic",
+      "description": "Upsert recent topic (done/decided summary, not verbatim). Reuse topicId/topicKey for same thread; omit to create. Anchors auto-fill.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "topicId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "topicKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          },
+          "summary": {
+            "type": "string",
+            "maxLength": 600
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "active",
+              "done",
+              "blocked"
+            ]
+          },
+          "startEventId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "startEventTs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "endEventId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "endEventTs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "list_topics",
+      "description": "List recent topics.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "scope": {
+            "type": "string",
+            "enum": [
+              "all",
+              "server",
+              "session"
+            ]
+          },
+          "q": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "includeArchived": {
+            "type": "boolean"
+          },
+          "page": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "pageSize": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        },
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "delete_topic",
+      "description": "Delete recent topic by id.",
       "inputSchema": {
         "type": "object",
         "properties": {

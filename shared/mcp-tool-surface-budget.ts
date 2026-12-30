@@ -92,20 +92,22 @@ export const MCP_INJECTED_EXECUTION_BLOCK = Object.freeze({ taskSupport: 'forbid
 // parameter descriptions (`identityScope` / `all`) brings full stdio surface
 // to 86,179 authored / 99,175 raw bytes (dynamic bootstrap ceiling unchanged
 // at 34,000).
-export const MCP_TOOL_SURFACE_AUTHORED_BUDGET_BYTES = 87_000;
-// Raw = authored + the MCP SDK framing (within 100,000 bytes across all groups).
-export const MCP_TOOL_SURFACE_RAW_BUDGET_BYTES = 100_000;
+// Adding `record_topic` (eager) plus `list_topics` / `delete_topic`
+// (`group:recent-topics`) brings the dynamic bootstrap catalog to 34,724 bytes
+// and the static_full catalog to 98,795 raw / 85,615 authored bytes; keep tight
+// reviewable headroom above those measured figures.
+export const MCP_TOOL_SURFACE_AUTHORED_BUDGET_BYTES = 88_500;
+// Raw = authored + the MCP SDK framing (within 101,500 bytes across all groups).
+export const MCP_TOOL_SURFACE_RAW_BUDGET_BYTES = 101_500;
 /**
  * Default model-visible surface: one discovery tool plus the stable minimal
  * delegation, supervision-task, basic-memory/source-expansion, scheduling,
- * runtime-identity, exact-alias, verification-machine, and interactive-question
- * (`ask_user`) bootstrap in MCP_TOOL_DISCOVERY_DEFAULT_ACTIVE. All other schemas
- * remain explicit-on-demand. The bound is intentionally tight so a new eager
- * schema cannot quietly erase the lazy-loading reduction. With `ask_user`
- * promoted to eager active, the live `dynamic` bootstrap surface measures
- * 25,323 bytes across 37 tools (well within 34,000 bytes / ~48 KB host caps).
+ * runtime-identity, exact-alias, verification-machine, interactive-question
+ * (`ask_user`), deliverables, work-reports, and lightweight `record_topic`
+ * bootstrap in MCP_TOOL_DISCOVERY_DEFAULT_ACTIVE. All other schemas remain
+ * explicit-on-demand.
  */
-export const MCP_TOOL_SURFACE_BOOTSTRAP_BUDGET_BYTES = 34_000;
+export const MCP_TOOL_SURFACE_BOOTSTRAP_BUDGET_BYTES = 35_000;
 
 export interface McpSurfaceRemoval {
   /** Dotted path of the containing object, for diagnosis when an assert fails. */

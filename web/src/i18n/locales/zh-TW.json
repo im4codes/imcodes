@@ -8263,5 +8263,43 @@
       "sentry": "Sentry",
       "feishu_bitable": "飛書多維表格"
     }
+  },
+  "recentTopics": {
+    "title": "最近話題",
+    "toggle": "顯示/隱藏最近話題",
+    "refresh": "重新整理最近話題",
+    "retry": "重試",
+    "loading": "載入話題中…",
+    "empty": "尚無最近話題，AI 會在推進工作時自動記錄。",
+    "error": "載入最近話題失敗。",
+    "pinned": "已置頂",
+    "pin": "置頂",
+    "unpin": "取消置頂",
+    "quote": "引用",
+    "quoteToCurrent": "將話題背景引用至目前輸入框",
+    "delete": "刪除",
+    "resize": "調整最近話題面板高度",
+    "jumpHint": "跳轉至對應訊息並掛載話題背景",
+    "anchored": "已定位",
+    "turnCount": "{{count}} 次更新",
+    "noActiveSessionForQuote": "目前沒有可引用話題的活躍會話。",
+    "sessionUnavailable": "目標伺服器或會話無法連線。",
+    "scope": {
+      "label": "話題範圍",
+      "all": "全部",
+      "server": "本機",
+      "session": "目前會話"
+    },
+    "status": {
+      "active": "進行中",
+      "done": "已完成",
+      "blocked": "阻塞"
+    },
+    "time": {
+      "justNow": "剛剛",
+      "minutesAgo": "{{count}}分鐘前",
+      "hoursAgo": "{{count}}小時前",
+      "daysAgo": "{{count}}天前"
+    }
   }
 }

@@ -8263,5 +8263,43 @@
       "sentry": "Sentry",
       "feishu_bitable": "Feishu Bitable"
     }
+  },
+  "recentTopics": {
+    "title": "Temas recientes",
+    "toggle": "Mostrar u ocultar temas recientes",
+    "refresh": "Actualizar temas recientes",
+    "retry": "Reintentar",
+    "loading": "Cargando temas…",
+    "empty": "Aún no hay temas recientes. La IA los registra al avanzar.",
+    "error": "No se pudieron cargar los temas recientes.",
+    "pinned": "Fijado",
+    "pin": "Fijar",
+    "unpin": "Desfijar",
+    "quote": "Citar",
+    "quoteToCurrent": "Citar contexto del tema en la entrada actual",
+    "delete": "Eliminar",
+    "resize": "Redimensionar panel de temas recientes",
+    "jumpHint": "Ir al mensaje del tema y adjuntar contexto",
+    "anchored": "Anclado",
+    "turnCount": "{{count}} act.",
+    "noActiveSessionForQuote": "No hay una sesión activa para citar este tema.",
+    "sessionUnavailable": "El servidor o sesión de destino no está disponible.",
+    "scope": {
+      "label": "Alcance de temas",
+      "all": "Todo",
+      "server": "Este equipo",
+      "session": "Este chat"
+    },
+    "status": {
+      "active": "Activo",
+      "done": "Listo",
+      "blocked": "Bloqueado"
+    },
+    "time": {
+      "justNow": "ahora",
+      "minutesAgo": "hace {{count}}m",
+      "hoursAgo": "hace {{count}}h",
+      "daysAgo": "hace {{count}}d"
+    }
   }
 }

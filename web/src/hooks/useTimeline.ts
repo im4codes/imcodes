@@ -1,4 +1,5 @@
 import { INCOGNITO_TIMELINE_PAYLOAD, isIncognitoSession } from '@shared/session-incognito-types.js';
+import { notifyRecentTopicsIfToolEvent } from '../recent-topic-navigation.js';
 import { doesWsMatchTarget } from '../ws-target-guard.js';
 import {
   DESKTOP_BACKGROUND_TRIM_HISTORY_TAIL,
@@ -7144,6 +7145,7 @@ export function useTimeline(
       streamingIdlePersistIdsRef.current.delete(event.eventId);
       appendEvent(event);
       idbPutEvents([event]);
+      notifyRecentTopicsIfToolEvent(event);
       return;
     }
     // Streaming assistant.text isn't written per-tick; (re)arm the idle-persist
