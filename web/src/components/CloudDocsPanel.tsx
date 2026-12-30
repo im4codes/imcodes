@@ -1214,9 +1214,11 @@ export function CloudDocsPanel({
           mergeCompanionCloudDocOwners(primaryDocClear, primaryFolderClear);
         }
         docsHydratedRef.current = true;
-        authoritativeDocsRef.current = cloudRes.docs;
-        setFolders(cloudRes.folders);
-        setDocs(cloudRes.docs);
+        const nextDocs = Array.isArray(cloudRes.docs) ? cloudRes.docs : [];
+        const nextFolders = Array.isArray(cloudRes.folders) ? cloudRes.folders : [];
+        authoritativeDocsRef.current = nextDocs;
+        setFolders(nextFolders);
+        setDocs(nextDocs);
         setSharedFolders(cloudRes.sharedFolders ?? []);
         setSharedDocs(cloudRes.sharedDocs ?? []);
         setRecentItems(recentRes.items);
