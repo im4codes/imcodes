@@ -2920,23 +2920,33 @@ export async function startHookServer(
         const senderHeader = req.headers['x-imcodes-session'];
         const authenticatedSender = Array.isArray(senderHeader) ? senderHeader[0] : senderHeader;
         const from = typeof body.from === 'string' ? body.from.trim() : '';
+        const kind = body.kind === 'sub' ? 'sub' : body.kind === 'main' ? 'main' : undefined;
         const project = typeof body.project === 'string' ? body.project.trim() : '';
-        if (!from || authenticatedSender !== from || !project) {
+        if (!from || authenticatedSender !== from || (kind !== 'sub' && !project)) {
           res.writeHead(400, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: false, error: 'invalid session create request' }));
           return;
         }
         const create = options.createSession ?? (async (callerName, request) => {
+          if (request.kind === 'sub') {
+            const { createSubSessionFromMcp } = await import('./subsession-mcp-create.js');
+            return createSubSessionFromMcp({ callerName, ...request });
+          }
           const { createMainSessionFromMcp } = await import('./command-handler.js');
-          return createMainSessionFromMcp({ callerName, ...request });
+          return createMainSessionFromMcp({ callerName, ...request, project: request.project ?? '' });
         });
         const result = await create(from, {
-          project,
+          ...(kind ? { kind } : {}),
+          ...(project ? { project } : {}),
           ...(body.dir !== undefined ? { dir: typeof body.dir === 'string' ? body.dir : '' } : {}),
           ...(typeof body.agentType === 'string' ? { agentType: body.agentType } : {}),
           ...('label' in body ? { label: body.label as string | null } : {}),
           ...(typeof body.model === 'string' ? { model: body.model } : {}),
           ...(typeof body.effort === 'string' ? { effort: body.effort } : {}),
+          ...(typeof body.pin === 'boolean' ? { pin: body.pin } : {}),
+          ...(typeof body.identity === 'string' ? { identity: body.identity } : {}),
+          ...(typeof body.targetServer === 'string' ? { targetServer: body.targetServer } : {}),
+          ...(typeof body.targetServerId === 'string' ? { targetServerId: body.targetServerId } : {}),
         });
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(result));

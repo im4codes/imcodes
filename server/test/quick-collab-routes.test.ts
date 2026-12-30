@@ -1678,15 +1678,16 @@ describe('Quick-Collab @Agent server routes', () => {
     expect(dupMirror.status).toBe(409);
   });
 
-  it('supports daemon-authenticated MCP list/add/remove with live WS broadcast and denies unauthorized pulls', async () => {
+  it('supports daemon-authenticated MCP list/add/remove with own-sub direct pass, live WS broadcast, and denies unauthorized pulls', async () => {
+    // Own sub-session succeeds directly via /mcp/add (Tier 1) and broadcasts.
     const addRes = await app.request(`${QUICK_COLLAB_API_PATH}/mcp/add`, {
       method: 'POST',
       headers: daemonHeaders('srv-1', 'tok-srv-1'),
       body: JSON.stringify({
         hostSessionKey: 'deck_cd_brain',
-        targetServerId: 'srv-2',
-        targetSessionKey: 'deck_sub_subrem',
-        customAlias: 'qa-bot',
+        targetServerId: 'srv-1',
+        targetSessionKey: 'deck_sub_sub1',
+        customAlias: 'own-bot',
       }),
     });
     expect(addRes.status).toBe(200);
@@ -1697,7 +1698,7 @@ describe('Quick-Collab @Agent server routes', () => {
       count: 1,
     });
 
-    // Unauthorized target denied
+    // Unauthorized target denied (403/404, zero existence leak)
     const denyAdd = await app.request(`${QUICK_COLLAB_API_PATH}/mcp/add`, {
       method: 'POST',
       headers: daemonHeaders('srv-1', 'tok-srv-1'),
@@ -1709,16 +1710,27 @@ describe('Quick-Collab @Agent server routes', () => {
     });
     expect([403, 404]).toContain(denyAdd.status);
 
-    // List with candidates
-    const listRes = await app.request(`${QUICK_COLLAB_API_PATH}/mcp/list`, {
+    // /mcp/list with candidates defaults to own subs + same-project mains only.
+    const listDefaultRes = await app.request(`${QUICK_COLLAB_API_PATH}/mcp/list`, {
       method: 'POST',
       headers: daemonHeaders('srv-1', 'tok-srv-1'),
       body: JSON.stringify({ hostSessionKey: 'deck_cd_brain', includeCandidates: true }),
     });
-    expect(listRes.status).toBe(200);
-    const listJson = (await listRes.json()) as any;
-    expect(listJson.agents).toHaveLength(1);
-    expect(listJson.candidates.currentSubs).toHaveLength(1);
+    expect(listDefaultRes.status).toBe(200);
+    const listDefaultJson = (await listDefaultRes.json()) as any;
+    expect(listDefaultJson.agents).toHaveLength(1);
+    expect(listDefaultJson.candidates.currentSubs).toHaveLength(1);
+    expect(listDefaultJson.candidates.sameServer.some((s: any) => s.sessionKey === 'deck_ops_brain')).toBe(false);
+
+    // /mcp/list with includeExternal=true exposes external candidates for approval requests.
+    const listExtRes = await app.request(`${QUICK_COLLAB_API_PATH}/mcp/list`, {
+      method: 'POST',
+      headers: daemonHeaders('srv-1', 'tok-srv-1'),
+      body: JSON.stringify({ hostSessionKey: 'deck_cd_brain', includeCandidates: true, includeExternal: true }),
+    });
+    expect(listExtRes.status).toBe(200);
+    const listExtJson = (await listExtRes.json()) as any;
+    expect(listExtJson.candidates.sameServer.some((s: any) => s.sessionKey === 'deck_ops_brain')).toBe(true);
 
     // Cross-window isolation: removing from deck_ops_brain cannot remove deck_cd_brain's entry
     const wrongWindowRm = await app.request(`${QUICK_COLLAB_API_PATH}/mcp/remove`, {
@@ -1732,7 +1744,7 @@ describe('Quick-Collab @Agent server routes', () => {
     const rmOk = await app.request(`${QUICK_COLLAB_API_PATH}/mcp/remove`, {
       method: 'POST',
       headers: daemonHeaders('srv-1', 'tok-srv-1'),
-      body: JSON.stringify({ hostSessionKey: 'deck_cd_brain', alias: 'qa-bot' }),
+      body: JSON.stringify({ hostSessionKey: 'deck_cd_brain', alias: 'own-bot' }),
     });
     expect(rmOk.status).toBe(200);
     expect((await rmOk.json()) as any).toMatchObject({ ok: true, count: 0 });

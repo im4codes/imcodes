@@ -1205,12 +1205,17 @@ export function mergeDefaultToolDeps(
       try {
         const response = await postHookSend(port, {
           from: caller.sessionName,
-          project: request.project,
+          ...(request.kind ? { kind: request.kind } : {}),
+          ...(request.project !== undefined ? { project: request.project } : {}),
           ...(request.dir !== undefined ? { dir: request.dir } : {}),
           ...(request.agentType ? { agentType: request.agentType } : {}),
           ...('label' in request && request.label !== undefined ? { label: request.label } : {}),
           ...(request.model ? { model: request.model } : {}),
           ...(request.effort ? { effort: request.effort } : {}),
+          ...(request.pin !== undefined ? { pin: request.pin } : {}),
+          ...(request.identity !== undefined ? { identity: request.identity } : {}),
+          ...(request.targetServer ? { targetServer: request.targetServer } : {}),
+          ...(request.targetServerId ? { targetServerId: request.targetServerId } : {}),
         }, MEMORY_MCP_SESSION_CREATE_HOOK_PATH, caller.sessionName, undefined, false, resolveBridgeEnv());
         return response as unknown as SessionCreateResult;
       } catch (hookError) {

@@ -4081,10 +4081,17 @@
     },
     {
       "name": "session_create",
-      "description": "Create and launch main session deck_<project>_brain locally or on an authorized remote server (Brain-only). Prefer sub-sessions (pair_create or session_pin for standing pipeline roles); call this only for a completely unrelated domain needing its own Brain + sub-sessions for complex work, or when the user explicitly asks.",
+      "description": "Create sub (kind=\"sub\", pin=true, real session identity; project opt) or main deck_<project>_brain (project req). Prefer sub-sessions (pair_create/session_pin); main only for completely unrelated domain needing its own Brain + sub-sessions for complex work, or user request.",
       "inputSchema": {
         "type": "object",
         "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "main",
+              "sub"
+            ]
+          },
           "project": {
             "type": "string",
             "minLength": 1,
@@ -4120,6 +4127,13 @@
             "minLength": 1,
             "maxLength": 40
           },
+          "pin": {
+            "type": "boolean"
+          },
+          "identity": {
+            "type": "string",
+            "maxLength": 100000
+          },
           "targetServer": {
             "type": "string",
             "minLength": 1,
@@ -4131,9 +4145,6 @@
             "maxLength": 128
           }
         },
-        "required": [
-          "project"
-        ],
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false
       },
@@ -7482,11 +7493,14 @@
     },
     {
       "name": "quick_collab_list",
-      "description": "List pinned @agents.",
+      "description": "List @agents (default: own subs + same-project mains; includeExternal=true lists others).",
       "inputSchema": {
         "type": "object",
         "properties": {
           "includeCandidates": {
+            "type": "boolean"
+          },
+          "includeExternal": {
             "type": "boolean"
           }
         },
@@ -7531,7 +7545,7 @@
     },
     {
       "name": "quick_collab_add",
-      "description": "Pin authorized session/sub to @agent roster.",
+      "description": "Pin own sub or same-project main; others trigger human approval (202 pendingApproval).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -7553,6 +7567,10 @@
           "customAlias": {
             "type": "string",
             "maxLength": 64
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 240
           }
         },
         "$schema": "http://json-schema.org/draft-07/schema#",
@@ -7579,12 +7597,23 @@
             "type": "integer",
             "minimum": 0,
             "maximum": 9007199254740991
+          },
+          "pendingApproval": {
+            "type": "boolean"
+          },
+          "approval": {
+            "type": "object",
+            "propertyNames": {
+              "type": "string"
+            },
+            "additionalProperties": {}
+          },
+          "message": {
+            "type": "string"
           }
         },
         "required": [
-          "status",
-          "agent",
-          "count"
+          "status"
         ],
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false

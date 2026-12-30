@@ -43,6 +43,12 @@ export const SESSION_RENAME_ERROR = Object.freeze({
 } as const);
 export type SessionRenameErrorCode = typeof SESSION_RENAME_ERROR[keyof typeof SESSION_RENAME_ERROR];
 
+export const SESSION_CREATE_KINDS = Object.freeze({
+  MAIN: 'main',
+  SUB: 'sub',
+} as const);
+export type SessionCreateKind = typeof SESSION_CREATE_KINDS[keyof typeof SESSION_CREATE_KINDS];
+
 export const SESSION_CREATE_ERROR = Object.freeze({
   INVALID_REQUEST: 'validation_failed',
   SCOPE_FORBIDDEN: 'scope_forbidden',
@@ -144,12 +150,15 @@ export type SessionRenameResult =
     };
 
 export interface SessionCreateRequest {
-  project: string;
+  kind?: SessionCreateKind;
+  project?: string;
   dir?: string;
   agentType?: string;
   label?: string | null;
   model?: string;
   effort?: string;
+  pin?: boolean;
+  identity?: string;
   targetServer?: string;
   targetServerId?: string;
 }
@@ -157,13 +166,19 @@ export interface SessionCreateRequest {
 export type SessionCreateResult =
   | {
       ok: true;
+      kind?: SessionCreateKind;
+      id?: string;
       sessionName: string;
+      parentSession?: string;
       projectName: string;
       projectDir: string;
       agentType: string;
       label: string | null;
       model?: string | null;
       effort?: string | null;
+      pinned?: boolean;
+      identityApplied?: boolean;
+      identityHint?: string;
       serverId?: string;
       serverName?: string;
     }

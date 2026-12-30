@@ -113,6 +113,7 @@ export const QUICK_COLLAB_NOTIFY_KINDS = Object.freeze({
   AGENTS_UPDATED: 'agents_updated',
   THREAD_CLOSED: 'thread_closed',
   VOTE_UPDATED: 'vote_updated',
+  ADD_APPROVAL_UPDATED: 'add_approval_updated',
 } as const);
 export type QuickCollabNotifyKind =
   (typeof QUICK_COLLAB_NOTIFY_KINDS)[keyof typeof QUICK_COLLAB_NOTIFY_KINDS];
@@ -121,6 +122,7 @@ export const QUICK_COLLAB_ERRORS = Object.freeze({
   INVALID_REQUEST: 'quick_collab_invalid_request',
   TARGET_NOT_FOUND: 'quick_collab_target_not_found',
   FORBIDDEN: 'quick_collab_forbidden',
+  EXTERNAL_SESSION_NOT_ALLOWED: 'quick_collab_external_session_not_allowed',
   LIMIT_EXCEEDED: 'quick_collab_limit_exceeded',
   DUPLICATE: 'quick_collab_duplicate',
   BODY_TOO_LARGE: 'quick_collab_body_too_large',
@@ -1069,6 +1071,7 @@ export function buildQuickCollabGroupContract(options: {
     '- Only @-mention the host or another member when you genuinely need their concrete action or answer; never @-mention yourself; avoid @all in peer replies.',
     '- When your answer/work is complete and no further action is needed from others, reply directly WITHOUT @-mentioning anyone (no polite acks or ping-pong).',
     '- Reuse existing session_history (same server) or collab_session_history (remote server, including deck_sub_*) to inspect deeper group discussion; use quick_collab_add/quick_collab_remove to adjust helpers.',
+    '- Own sub-sessions are the current Brain\'s absolute zone: to add roles/perspectives, create dedicated sub-sessions via session_create(kind="sub", label=..., identity="...", agentType=..., model=..., pin=true) (close with session_close anytime), then quick_collab_add. Assigning a role MUST set a real independent session identity (identity param or session_identity_set(target=..., identityScope="session", content=...)), never just rename label/customAlias. Same-project main sessions may collaborate directly; all other cross-project main sessions and foreign sub-sessions require human approval via the pushed Web/mobile approval card (quick_collab_add returns pendingApproval=true—wait for the user to approve, never retry/bypass or relabel external sessions).',
     `- Group votes (${QUICK_COLLAB_MCP_TOOLS.VOTE}): ballots stay blind until close—never reveal your choice in replies; decide independently from first-hand evidence after checking >=1 real risk/trade-off; aligned with audit_convergence_v1, oppose only on substantive P0/P1 flaws, unmet criteria, missing evidence, or high-impact trade-offs (never nitpick P3-P4 style/wording or settled rulings); always supply a substantive reason (no bare "ok"/agree).`,
   ];
   if (options.isHost) {
@@ -1101,6 +1104,7 @@ export function buildQuickCollabSystemContract(): string {
     `- Only @-mention the host or another member when you genuinely need their concrete action or answer; never @-mention yourself; avoid @all in peer replies.`,
     `- When your answer/work is complete and no further action is needed from others, reply directly WITHOUT @-mentioning anyone (no polite acks or ping-pong).`,
     `- Reuse session_history (same server) or collab_session_history (remote server, including deck_sub_*) for deeper discussion context, and use quick_collab_add/quick_collab_remove to adjust helpers.`,
+    `- Own sub-sessions are the current Brain's absolute zone: create dedicated role sub-sessions via session_create(kind="sub", label=..., identity="...", agentType=..., model=..., pin=true) (close via session_close anytime) and then quick_collab_add. Assigning a role MUST set a real independent session identity (via identity param or session_identity_set(target=..., identityScope="session", content=...)), never just label/customAlias. Same-project main sessions may collaborate directly; other cross-project main sessions and foreign sub-sessions require human approval via the pushed Web/mobile approval card (quick_collab_add returns pendingApproval=true—wait for user decision, never bypass or relabel external sessions).`,
     `- Group votes (${QUICK_COLLAB_MCP_TOOLS.VOTE}): blind until close (never spoil your choice in replies); judge independently from first-hand evidence after checking >=1 risk/trade-off; aligned with audit_convergence_v1, oppose only on substantive flaws, unmet criteria, missing evidence, or high-impact trade-offs (no P3-P4 nitpicks or settled-ruling stalls); substantive reason required; Host frames neutrally, passes includeHost=true to join quorum, and summarizes without re-vote loops.`,
     QUICK_COLLAB_FILE_PATH_RULE,
     `- As Host Brain, autonomously close finished or unproductive discussions by summarizing without @-mentions, or call ${QUICK_COLLAB_MCP_TOOLS.SEND}(closeThread=true, threadId=...) to cancel pending fan-in/peer relays.`,

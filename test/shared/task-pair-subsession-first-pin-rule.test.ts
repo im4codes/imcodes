@@ -49,6 +49,9 @@ describe('sub-session first and pin exclusion contract rule', () => {
     expect(TASK_PAIR_SUBSESSION_FIRST_AND_PIN_RULE).toContain('send_im_message');
     expect(TASK_PAIR_SUBSESSION_FIRST_AND_PIN_RULE).toContain('send_message');
     expect(TASK_PAIR_SUBSESSION_FIRST_AND_PIN_RULE).toContain('session_pin(target, pinned=false)');
+    expect(TASK_PAIR_SUBSESSION_FIRST_AND_PIN_RULE).toContain('kind="sub"');
+    expect(TASK_PAIR_SUBSESSION_FIRST_AND_PIN_RULE).toContain('session_identity_set');
+    expect(TASK_PAIR_SUBSESSION_FIRST_AND_PIN_RULE).toContain('human approval');
   });
 
   it('is included in both developer and non-developer task_pair_markers_v1 contracts', () => {
@@ -87,18 +90,26 @@ describe('sub-session first and pin exclusion contract rule', () => {
     }
   });
 
-  it('documents sub-session first constraint in session_create MCP contract and static catalog without changing schema', () => {
+  it('documents sub-session first, kind="sub" identity, and external auth constraint in session_create MCP contract and static catalog', () => {
     const contract = MEMORY_MCP_TOOL_CONTRACTS[MEMORY_MCP_TOOL_NAMES.SESSION_CREATE];
     expect(contract.description).toContain('Prefer sub-sessions');
     expect(contract.description).toContain('session_pin');
     expect(contract.description).toContain('completely unrelated');
     expect(contract.description).toContain('sub-sessions for complex work');
-    expect(contract.inputSchema.required).toEqual(['project']);
+    expect(contract.description).toContain('kind="sub"');
+    expect(contract.description).toContain('session identity');
+    expect(contract.inputSchema.required ?? []).toEqual([]);
+    expect(contract.inputSchema.properties).toHaveProperty('kind');
+    expect(contract.inputSchema.properties).toHaveProperty('pin');
+    expect(contract.inputSchema.properties).toHaveProperty('identity');
 
     const catalogEntry = catalog.static_full.find(
       (entry) => entry.name === MEMORY_MCP_TOOL_NAMES.SESSION_CREATE,
-    ) as { description?: string; inputSchema?: { required?: string[] } } | undefined;
+    ) as { description?: string; inputSchema?: { required?: string[]; properties?: Record<string, unknown> } } | undefined;
     expect(catalogEntry?.description).toBe(contract.description);
-    expect(catalogEntry?.inputSchema?.required).toEqual(['project']);
+    expect(catalogEntry?.inputSchema?.required ?? []).toEqual([]);
+    expect(catalogEntry?.inputSchema?.properties).toHaveProperty('kind');
+    expect(catalogEntry?.inputSchema?.properties).toHaveProperty('pin');
+    expect(catalogEntry?.inputSchema?.properties).toHaveProperty('identity');
   });
 });

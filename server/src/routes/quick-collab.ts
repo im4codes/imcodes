@@ -30,6 +30,12 @@ import {
   QUICK_COLLAB_VOTE_STATUS,
   extractQuickCollabVoteIdFromPrompt,
 } from '../../../shared/quick-collab-votes.js';
+import { validateQuickCollabAddApprovalReason } from '../../../shared/quick-collab-approvals.js';
+import {
+  createOrReuseQuickCollabAddApproval,
+  deliverQuickCollabAddApprovalUpdatedOnPod,
+  isSameProjectMainSession,
+} from './quick-collab-approvals.js';
 import { resolveEffectivePresenceState } from '../util/presence-route.js';
 import logger from '../util/logger.js';
 import { WsBridge } from '../ws/bridge.js';
@@ -2267,6 +2273,8 @@ setDefaultQuickCollabNotifyHandler(async (db, payload) => {
       });
     } else if (payload.kind === QUICK_COLLAB_NOTIFY_KINDS.VOTE_UPDATED && payload.voteId) {
       await voteNotifyHandler?.(db, payload.voteId, payload.serverId);
+    } else if (payload.kind === QUICK_COLLAB_NOTIFY_KINDS.ADD_APPROVAL_UPDATED && payload.approvalId) {
+      await deliverQuickCollabAddApprovalUpdatedOnPod(db, payload.approvalId, payload.serverId);
     }
   } catch (err) {
     logger.warn({ err, payload }, 'Quick-collab cross-pod notify handler failed');
@@ -2474,7 +2482,7 @@ async function buildCandidatesForWindow(
   return { currentSubs, sameServer, remoteServers };
 }
 
-async function addQuickCollabAgentRecord(
+export async function addQuickCollabAgentRecord(
   db: Database,
   input: {
     userId: string;
@@ -2489,7 +2497,15 @@ async function addQuickCollabAgentRecord(
   | { ok: true; agent: QuickCollabAgentDto; duplicated: boolean; count: number }
   | { ok: false; status: 400 | 403 | 404; error: string; message: string }
 > {
-  const { userId, hostServerId, hostSessionKey, targetServerId, targetSessionKey, customAlias, now } = input;
+  const {
+    userId,
+    hostServerId,
+    hostSessionKey,
+    targetServerId,
+    targetSessionKey,
+    customAlias,
+    now,
+  } = input;
   const hostAuth = await authorizeQuickCollabSession(db, userId, hostServerId, hostSessionKey, now, {
     allowMissingHost: true,
   });
@@ -4062,7 +4078,43 @@ quickCollabRoutes.post('/mcp/list', async (c) => {
     resolved.hostSessionKey,
     resolved.now,
   );
-  return c.json({ agents, candidates });
+  const includeExternal = body?.includeExternal === true;
+  if (includeExternal) {
+    return c.json({ agents, candidates });
+  }
+  // Default MCP candidate view exposes ONLY own sub-sessions and same-project main sessions.
+  const sameServerMains: typeof candidates.sameServer = [];
+  for (const cand of candidates.sameServer) {
+    if (
+      cand.kind === QUICK_COLLAB_TARGET_KINDS.MAIN
+      && await isSameProjectMainSession(c.env.DB, resolved.serverId, resolved.hostSessionKey, cand.serverId, cand.sessionKey)
+    ) {
+      sameServerMains.push(cand);
+    }
+  }
+  const remoteSameProject: typeof candidates.remoteServers = [];
+  for (const srv of candidates.remoteServers) {
+    const matched: typeof srv.sessions = [];
+    for (const cand of srv.sessions) {
+      if (
+        cand.kind === QUICK_COLLAB_TARGET_KINDS.MAIN
+        && await isSameProjectMainSession(c.env.DB, resolved.serverId, resolved.hostSessionKey, cand.serverId, cand.sessionKey)
+      ) {
+        matched.push(cand);
+      }
+    }
+    if (matched.length > 0) {
+      remoteSameProject.push({ ...srv, sessions: matched });
+    }
+  }
+  return c.json({
+    agents,
+    candidates: {
+      currentSubs: candidates.currentSubs,
+      sameServer: sameServerMains,
+      remoteServers: remoteSameProject,
+    },
+  });
 });
 
 quickCollabRoutes.post('/mcp/add', async (c) => {
@@ -4087,20 +4139,91 @@ quickCollabRoutes.post('/mcp/add', async (c) => {
   if (body.customAlias !== undefined && body.customAlias !== null && body.customAlias !== '' && !customAlias) {
     return c.json({ error: QUICK_COLLAB_ERRORS.INVALID_REQUEST, message: 'Invalid custom alias' }, 400);
   }
+  const reasonRes = validateQuickCollabAddApprovalReason(body.reason);
+  if (!reasonRes.ok) {
+    return c.json({ error: QUICK_COLLAB_ERRORS.INVALID_REQUEST, message: reasonRes.message }, 400);
+  }
 
-  const res = await addQuickCollabAgentRecord(c.env.DB, {
-    userId: resolved.actingUserId,
-    hostServerId: resolved.serverId,
-    hostSessionKey: resolved.hostSessionKey,
+  // Authorize host & target FIRST (never leak existence of unauthorized sessions).
+  const hostAuth = await authorizeQuickCollabSession(
+    c.env.DB,
+    resolved.actingUserId,
+    resolved.serverId,
+    resolved.hostSessionKey,
+    resolved.now,
+    { allowMissingHost: true },
+  );
+  if (!hostAuth.ok) {
+    return c.json({ error: hostAuth.error, message: hostAuth.message }, hostAuth.status);
+  }
+  const targetAuth = await authorizeQuickCollabSession(
+    c.env.DB,
+    resolved.actingUserId,
     targetServerId,
     targetSessionKey,
+    resolved.now,
+  );
+  if (!targetAuth.ok) {
+    return c.json({ error: targetAuth.error, message: targetAuth.message }, targetAuth.status);
+  }
+
+  // Strict 3-tier gate (no allowExternal/force AI bypass parameter exists):
+  // Tier 1: Own sub-session under the current local Brain -> allow directly.
+  const isOwnSubSession =
+    targetServerId === resolved.serverId
+    && targetAuth.info.kind === QUICK_COLLAB_TARGET_KINDS.SUB
+    && targetAuth.info.parentSession === resolved.hostSessionKey;
+  // Tier 2: Same-project main session (authoritative match; never auto-allows external sub-sessions).
+  const isSameProjMain =
+    !isOwnSubSession
+    && targetAuth.info.kind === QUICK_COLLAB_TARGET_KINDS.MAIN
+    && await isSameProjectMainSession(
+      c.env.DB,
+      resolved.serverId,
+      resolved.hostSessionKey,
+      targetServerId,
+      targetSessionKey,
+    );
+
+  if (isOwnSubSession || isSameProjMain) {
+    const res = await addQuickCollabAgentRecord(c.env.DB, {
+      userId: resolved.actingUserId,
+      hostServerId: resolved.serverId,
+      hostSessionKey: resolved.hostSessionKey,
+      targetServerId,
+      targetSessionKey,
+      customAlias,
+      now: resolved.now,
+    });
+    if (!res.ok) {
+      return c.json({ error: res.error, message: res.message }, res.status);
+    }
+    return c.json({ agent: res.agent, ...(res.duplicated ? { duplicated: true } : {}), count: res.count });
+  }
+
+  // Tier 3: Cross-project main session or any foreign sub-session -> persistent human approval card + push.
+  const { approval, reused } = await createOrReuseQuickCollabAddApproval(c.env.DB, c.env, {
+    userId: resolved.actingUserId,
+    hostServerId: resolved.serverId,
+    hostServerName: hostAuth.info.access.server.name ?? null,
+    hostSessionKey: resolved.hostSessionKey,
+    hostLabel: hostAuth.info.defaultName ?? null,
+    targetServerId,
+    targetServerName: targetAuth.info.access.server.name ?? null,
+    targetSessionKey,
+    targetKind: targetAuth.info.kind,
+    targetProjectName: targetAuth.info.projectName ?? null,
+    targetLabel: targetAuth.info.defaultName ?? null,
     customAlias,
+    reason: reasonRes.reason,
     now: resolved.now,
   });
-  if (!res.ok) {
-    return c.json({ error: res.error, message: res.message }, res.status);
-  }
-  return c.json({ agent: res.agent, ...(res.duplicated ? { duplicated: true } : {}), count: res.count });
+  return c.json({
+    pendingApproval: true,
+    reused,
+    approval,
+    message: 'Human approval requested via Web/mobile push card. Wait for the user to approve before @-mentioning this external session, or create your own dedicated sub-session with a real session identity via session_create(kind="sub", label=..., identity="...", pin=true).',
+  }, 202);
 });
 
 quickCollabRoutes.post('/mcp/remove', async (c) => {
