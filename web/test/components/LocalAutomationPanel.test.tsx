@@ -492,9 +492,13 @@ describe('LocalAutomationPanel', () => {
     expect(darkCss).toContain('.la-switch-label input[type="checkbox"]');
     expect(darkCss).toContain('.la-pair-qr-frame');
     expect(darkCss).toContain('container-name: la-table');
+    expect(darkCss).toContain('container-name: la-pair');
     expect(darkCss).toContain('@container la-table (max-width: 540px)');
+    expect(darkCss).toContain('@container la-pair (max-width: 660px)');
+    expect(darkCss).toContain('@container la-pair (max-width: 420px)');
     expect(darkCss).toContain('@container la-panel (max-width: 540px)');
     expect(darkCss).toContain('@media (max-width: 640px)');
+    expect(darkCss).toMatch(/\.la-pair-controls\s+\.settings-btn-secondary\s*\{[^}]*max-width:\s*100%/s);
     expect(darkCss).not.toMatch(/\.la-rule-card:hover\s*\{\s*border-color:/);
     // Long diagnostic wrapping & WCAG AA contrast guards
     expect(darkCss).toMatch(/\.la-inspector-alert\s*\{[^}]*overflow-wrap:\s*anywhere/s);
