@@ -292,3 +292,37 @@ async fn indigo_home_timeout_helper_returns_timeout_for_fallback() {
     .unwrap_err();
     assert_eq!(inner_err, "ios_coredevice_indigo_button_failed");
 }
+
+#[tokio::test]
+async fn ephemeral_auth_gate_shuts_down_unconditionally_on_ok_and_err() {
+    let stops = Arc::new(AtomicUsize::new(0));
+
+    let stops_ok = stops.clone();
+    let ok_res = finish_with_gate_shutdown(Some(1u8), Ok("done"), move |_| async move {
+        stops_ok.fetch_add(1, Ordering::SeqCst);
+    })
+    .await;
+    assert_eq!(ok_res.unwrap(), "done");
+    assert_eq!(stops.load(Ordering::SeqCst), 1);
+
+    let stops_err = stops.clone();
+    let err_res: Result<(), String> = finish_with_gate_shutdown(
+        Some(2u8),
+        Err("ios_coredevice_indigo_timeout".to_string()),
+        move |_| async move {
+            stops_err.fetch_add(1, Ordering::SeqCst);
+        },
+    )
+    .await;
+    assert_eq!(err_res.unwrap_err(), "ios_coredevice_indigo_timeout");
+    assert_eq!(stops.load(Ordering::SeqCst), 2);
+
+    let stops_none = stops.clone();
+    let none_res: Result<u8, String> =
+        finish_with_gate_shutdown(None::<u8>, Ok(7), move |_| async move {
+            stops_none.fetch_add(1, Ordering::SeqCst);
+        })
+        .await;
+    assert_eq!(none_res.unwrap(), 7);
+    assert_eq!(stops.load(Ordering::SeqCst), 2);
+}

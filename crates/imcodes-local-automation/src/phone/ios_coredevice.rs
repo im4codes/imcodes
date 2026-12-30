@@ -152,6 +152,7 @@ impl IdeviceProvider for IosProvider {
 const RSD_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(6);
 const RSD_OP_TIMEOUT: Duration = Duration::from_secs(12);
 const INDIGO_BUTTON_TIMEOUT: Duration = Duration::from_secs(4);
+const DISPLAY_AUTH_SETTLE_DELAY: Duration = Duration::from_millis(250);
 const DEVICEINFO_TIMEOUT: Duration = Duration::from_secs(3);
 const STREAM_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 const IDLE_SESSION_TTL: Duration = Duration::from_secs(60);
@@ -167,6 +168,20 @@ async fn run_with_timeout<T>(
     tokio::time::timeout(timeout, fut)
         .await
         .map_err(|_| timeout_err.to_string())?
+}
+
+async fn finish_with_gate_shutdown<G, R, StopFut>(
+    gate: Option<G>,
+    res: Result<R, String>,
+    stop: impl FnOnce(G) -> StopFut,
+) -> Result<R, String>
+where
+    StopFut: Future<Output = ()>,
+{
+    if let Some(g) = gate {
+        stop(g).await;
+    }
+    res
 }
 
 const SVC_SCREENCAPTURE: &str = "com.apple.coredevice.screencaptureservice";
@@ -578,7 +593,6 @@ struct CoreDeviceSession {
     handshake: RsdHandshake,
     caps: CoreDeviceCaps,
     endpoint_key: String,
-    auth_gate: Option<DisplayAuthGate>,
     last_used: Instant,
     cached_orientation: Option<OrientationCache>,
 }
@@ -648,7 +662,6 @@ impl CoreDeviceSession {
             handshake,
             caps,
             endpoint_key,
-            auth_gate: None,
             last_used: Instant::now(),
             cached_orientation: None,
         })
@@ -658,13 +671,16 @@ impl CoreDeviceSession {
         self.last_used = Instant::now();
     }
 
-    async fn ensure_auth_gate(&mut self) -> Result<(), String> {
-        if self.auth_gate.is_some() || !self.caps.has_display_service {
-            return Ok(());
+    /// Open `DisplayAuthGate` strictly for the duration of one HID gesture or power button press.
+    /// Never persist on `CoreDeviceSession`, because an active `displayservice` stream sets
+    /// `DeviceIsBeingObservedRemotely=YES` on iOS and hardware-mutes the microphone.
+    async fn start_ephemeral_auth_gate(&mut self) -> Result<Option<DisplayAuthGate>, String> {
+        if !self.caps.has_display_service {
+            return Ok(None);
         }
         let gate = DisplayAuthGate::start(&mut self.link, &self.handshake).await?;
-        self.auth_gate = Some(gate);
-        Ok(())
+        tokio::time::sleep(DISPLAY_AUTH_SETTLE_DELAY).await;
+        Ok(Some(gate))
     }
 
     async fn capture_screenshot(&mut self) -> Result<Vec<u8>, String> {
@@ -785,9 +801,21 @@ impl CoreDeviceSession {
             return Err("ios_wda_or_rsd_required: CoreDevice HID service unavailable".to_string());
         }
         let (orientation, portrait_size) = self.resolve_orientation().await;
-        self.ensure_auth_gate().await?;
+        let gate = self.start_ephemeral_auth_gate().await?;
         self.touch();
+        let res = self
+            .perform_gesture_with_gate(gesture, coords, orientation, portrait_size)
+            .await;
+        finish_with_gate_shutdown(gate, res, DisplayAuthGate::shutdown).await
+    }
 
+    async fn perform_gesture_with_gate(
+        &mut self,
+        gesture: PhoneGestureKind,
+        coords: Option<(f32, f32)>,
+        orientation: ScreenOrientation,
+        portrait_size: (u32, u32),
+    ) -> Result<(), String> {
         if gesture == PhoneGestureKind::KeyHome {
             if self.caps.has_hid_indigo {
                 let link = &mut self.link;
@@ -981,7 +1009,13 @@ impl CoreDeviceSession {
         if !self.caps.has_hid_indigo {
             return Err("ios_coredevice_indigo_unavailable".to_string());
         }
-        self.ensure_auth_gate().await?;
+        let gate = self.start_ephemeral_auth_gate().await?;
+        let res = self.press_power_button_with_gate().await;
+        self.touch();
+        finish_with_gate_shutdown(gate, res, DisplayAuthGate::shutdown).await
+    }
+
+    async fn press_power_button_with_gate(&mut self) -> Result<(), String> {
         let xpc = connect_xpc(&mut self.link, &self.handshake, SVC_HID_INDIGO).await?;
         let mut indigo = IndigoHidClient::new(xpc);
         run_with_timeout(RSD_OP_TIMEOUT, "ios_coredevice_power_timeout", async {
@@ -1004,15 +1038,10 @@ impl CoreDeviceSession {
                 .map_err(|e| format!("ios_coredevice_power_up_failed: {e}"))?;
             Ok(())
         })
-        .await?;
-        self.touch();
-        Ok(())
+        .await
     }
 
-    async fn shutdown(mut self) {
-        if let Some(gate) = self.auth_gate.take() {
-            gate.shutdown().await;
-        }
+    async fn shutdown(self) {
         self.link.shutdown().await;
     }
 }
