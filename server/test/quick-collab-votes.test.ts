@@ -1132,6 +1132,223 @@ describe('quick-collab votes API', () => {
     expect(fake.messages.filter((m) => m.batch_id === quickCollabVoteWakeupBatchId(vote.id))).toHaveLength(1);
   });
 
+  it('serializes concurrent Host and final Peer casts under includeHost=true (N-1 blind, Nth reveals, 1 wakeup)', async () => {
+    const createRes = await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/create`, {
+      method: 'POST',
+      headers: daemonHeaders(),
+      body: JSON.stringify({
+        hostSessionKey: 'deck_proj_brain',
+        question: 'Concurrent quorum?',
+        options: ['Ship', 'Hold'],
+        includeHost: true,
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const vote = ((await createRes.json()) as { vote: QuickCollabVoteRecord }).vote;
+    expect(vote.version).toBe(1);
+    expect(vote.eligibleVoters).toHaveLength(3);
+    expect(fake.messages.some((m) => m.target_session_key === 'deck_proj_brain')).toBe(false);
+
+    // First peer votes sequentially -> 1/3 open & blind.
+    const firstPeerRes = await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${vote.id}/cast`, {
+      method: 'POST',
+      headers: daemonHeaders(),
+      body: JSON.stringify({
+        voterSessionKey: 'deck_alpha_brain',
+        optionIndex: 0,
+        reason: 'Unit tests pass cleanly on target branch',
+      }),
+    });
+    expect(firstPeerRes.status).toBe(200);
+    const firstPeerVote = ((await firstPeerRes.json()) as { vote: QuickCollabVoteRecord }).vote;
+    expect(firstPeerVote.version).toBe(2);
+    expect(firstPeerVote.status).toBe(QUICK_COLLAB_VOTE_STATUS.OPEN);
+    expect(firstPeerVote.blindRedacted).toBe(true);
+
+    // Host and final Peer cast concurrently via Promise.all against the serialized transaction.
+    const [hostRes, bobRes] = await Promise.all([
+      app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${vote.id}/cast`, {
+        method: 'POST',
+        headers: daemonHeaders(),
+        body: JSON.stringify({
+          voterSessionKey: 'deck_proj_brain',
+          optionIndex: 1,
+          reason: 'Rollback procedure still needs dry run',
+        }),
+      }),
+      app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${vote.id}/cast`, {
+        method: 'POST',
+        headers: daemonHeaders('srv_peer', peerToken),
+        body: JSON.stringify({
+          voterSessionKey: 'deck_beta_brain',
+          optionIndex: 1,
+          reason: 'Peak traffic window raises lock risk',
+        }),
+      }),
+    ]);
+    expect([hostRes.status, bobRes.status]).toEqual([200, 200]);
+
+    const hostBody = ((await hostRes.json()) as { vote: QuickCollabVoteRecord }).vote;
+    const bobBody = ((await bobRes.json()) as { vote: QuickCollabVoteRecord }).vote;
+    const ordered = [
+      { voterKey: 'srv_host/deck_proj_brain', vote: hostBody },
+      { voterKey: 'srv_peer/deck_beta_brain', vote: bobBody },
+    ].sort((a, b) => (a.vote.version ?? 0) - (b.vote.version ?? 0));
+
+    // Version 3 (N-1): MUST stay OPEN & blind-redacted, exposing only caller's own ballot.
+    expect(ordered[0]!.vote.version).toBe(3);
+    expect(ordered[0]!.vote.status).toBe(QUICK_COLLAB_VOTE_STATUS.OPEN);
+    expect(ordered[0]!.vote.blindRedacted).toBe(true);
+    expect(ordered[0]!.vote.tally.eligibleVotedCount).toBe(2);
+    expect(ordered[0]!.vote.tally.eligibleCount).toBe(3);
+    expect(ordered[0]!.vote.tally.allEligibleVoted).toBe(false);
+    expect(ordered[0]!.vote.tally.options.every((o) => o.count === 0 && o.percent === 0 && o.ballots.length === 0)).toBe(true);
+    expect(ordered[0]!.vote.ballots).toHaveLength(1);
+    expect(ordered[0]!.vote.ballots[0]?.voterKey).toBe(ordered[0]!.voterKey);
+
+    // Version 4 (Nth): MUST auto-close and reveal all 3 ballots cleanly.
+    expect(ordered[1]!.vote.version).toBe(4);
+    expect(ordered[1]!.vote.status).toBe(QUICK_COLLAB_VOTE_STATUS.CLOSED);
+    expect(ordered[1]!.vote.blindRedacted).toBeUndefined();
+    expect(ordered[1]!.vote.tally.eligibleVotedCount).toBe(3);
+    expect(ordered[1]!.vote.tally.eligibleCount).toBe(3);
+    expect(ordered[1]!.vote.tally.allEligibleVoted).toBe(true);
+    expect(ordered[1]!.vote.tally.options[0]?.count).toBe(1);
+    expect(ordered[1]!.vote.tally.options[1]?.count).toBe(2);
+    expect(ordered[1]!.vote.ballots).toHaveLength(3);
+    expect(ordered[1]!.vote.winnerIndex).toBe(1);
+
+    // Exactly 1 wakeup message emitted.
+    expect(fake.messages.filter((m) => m.batch_id === quickCollabVoteWakeupBatchId(vote.id))).toHaveLength(1);
+
+    // Subsequent daemon GET /:id reveals the full closed vote.
+    const finalStatusRes = await app.request(
+      `${QUICK_COLLAB_VOTE_API_PATH}/${vote.id}?sessionKey=deck_proj_brain`,
+      { headers: daemonHeaders() },
+    );
+    expect(finalStatusRes.status).toBe(200);
+    const finalStatus = ((await finalStatusRes.json()) as { vote: QuickCollabVoteRecord }).vote;
+    expect(finalStatus.status).toBe(QUICK_COLLAB_VOTE_STATUS.CLOSED);
+    expect(finalStatus.blindRedacted).toBeUndefined();
+    expect(finalStatus.ballots).toHaveLength(3);
+  });
+
+  it('filters open-vote replies even when a multiline question quotes a closed previous voteId', async () => {
+    const dispatchedFrames: Array<Record<string, unknown>> = [];
+    __setQuickCollabRuntimeDepsForTests({
+      now: () => nowMs,
+      getBridge: () => ({
+        isDaemonConnected: () => true,
+        tryBroadcastToBrowsers: () => {},
+        trySendQuickCollabFrame: (frame: Record<string, unknown>) => {
+          dispatchedFrames.push(frame);
+          return true;
+        },
+      }) as never,
+      publishNotify: async () => true,
+    });
+
+    // Seed a previously CLOSED vote in the same thread.
+    const prevCreate = await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/create`, {
+      method: 'POST',
+      headers: daemonHeaders(),
+      body: JSON.stringify({ hostSessionKey: 'deck_proj_brain', question: 'Previous decision?', options: ['A', 'B'] }),
+    });
+    expect(prevCreate.status).toBe(201);
+    const prevVote = ((await prevCreate.json()) as { vote: QuickCollabVoteRecord }).vote;
+    const prevClose = await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${prevVote.id}/close`, {
+      method: 'POST',
+      headers: webHeaders(),
+      body: JSON.stringify({}),
+    });
+    expect(prevClose.status).toBe(200);
+
+    // Create the NEW open vote whose multiline question quotes `voteId: <prevVote.id>`.
+    const curCreate = await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/create`, {
+      method: 'POST',
+      headers: daemonHeaders(),
+      body: JSON.stringify({
+        hostSessionKey: 'deck_proj_brain',
+        threadId: prevVote.threadId!,
+        question: `Reconsider previous decision?\nvoteId: ${prevVote.id}`,
+        options: ['Keep', 'Change'],
+      }),
+    });
+    expect(curCreate.status).toBe(201);
+    const curVote = ((await curCreate.json()) as { vote: QuickCollabVoteRecord }).vote;
+
+    const curMsgAlice = fake.messages.find((m) => m.target_session_key === 'deck_alpha_brain' && m.origin_body?.includes(curVote.id))!;
+    expect(curMsgAlice).toBeDefined();
+    curMsgAlice.reply_text = 'MULTILINE_OPEN_SPOILER: chose Change';
+    curMsgAlice.mirrored_at = nowMs + 15;
+
+    fake.messages.push({
+      id: 'qcm_later_multiline_open',
+      correlation_id: 'corr_later_multiline_open',
+      thread_id: prevVote.threadId!,
+      batch_id: null,
+      wake_host_on_reply: false,
+      user_id: 'u_owner',
+      origin_server_id: 'srv_host',
+      origin_server_name: 'host-box',
+      origin_session_key: 'deck_proj_brain',
+      origin_alias: 'Host',
+      target_server_id: 'srv_peer',
+      target_session_key: 'deck_beta_brain',
+      target_kind: 'main',
+      target_alias: 'Bob',
+      body: 'UNRELATED_FOLLOWUP_WHILE_OPEN',
+      origin_body: 'UNRELATED_FOLLOWUP_WHILE_OPEN',
+      status: 'pending',
+      created_at: nowMs + 30,
+      updated_at: nowMs + 30,
+      expires_at: nowMs + 60_000,
+    });
+
+    // While current vote is OPEN, unrelated later delivery MUST exclude Alice's spoiler.
+    dispatchedFrames.length = 0;
+    await deliverQuickCollabMessageOnPod(fake.db, 'qcm_later_multiline_open', 'srv_peer', nowMs);
+    const openDelivery = dispatchedFrames.find((f) => f.type === 'quick_collab.deliver') as {
+      message?: { recentContext?: Array<{ text: string }> };
+    } | undefined;
+    expect(openDelivery?.message?.recentContext?.some((item) => item.text.includes('MULTILINE_OPEN_SPOILER'))).toBe(false);
+
+    // Once current vote CLOSES, subsequent delivery MAY include it.
+    await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${curVote.id}/close`, {
+      method: 'POST',
+      headers: webHeaders(),
+      body: JSON.stringify({}),
+    });
+    fake.messages.push({
+      id: 'qcm_later_multiline_closed',
+      correlation_id: 'corr_later_multiline_closed',
+      thread_id: prevVote.threadId!,
+      batch_id: null,
+      wake_host_on_reply: false,
+      user_id: 'u_owner',
+      origin_server_id: 'srv_host',
+      origin_server_name: 'host-box',
+      origin_session_key: 'deck_proj_brain',
+      origin_alias: 'Host',
+      target_server_id: 'srv_peer',
+      target_session_key: 'deck_beta_brain',
+      target_kind: 'main',
+      target_alias: 'Bob',
+      body: 'UNRELATED_FOLLOWUP_AFTER_CLOSE',
+      origin_body: 'UNRELATED_FOLLOWUP_AFTER_CLOSE',
+      status: 'pending',
+      created_at: nowMs + 60,
+      updated_at: nowMs + 60,
+      expires_at: nowMs + 60_000,
+    });
+    dispatchedFrames.length = 0;
+    await deliverQuickCollabMessageOnPod(fake.db, 'qcm_later_multiline_closed', 'srv_peer', nowMs);
+    const closedDelivery = dispatchedFrames.find((f) => f.type === 'quick_collab.deliver') as {
+      message?: { recentContext?: Array<{ text: string }> };
+    } | undefined;
+    expect(closedDelivery?.message?.recentContext?.some((item) => item.text.includes('MULTILINE_OPEN_SPOILER'))).toBe(true);
+  });
+
   it('filters same-correlation siblings and open-vote replies out of recentContext while preserving normal chat and closed votes', async () => {
     const dispatchedFrames: Array<Record<string, unknown>> = [];
     __setQuickCollabRuntimeDepsForTests({

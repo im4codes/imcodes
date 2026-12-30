@@ -8,8 +8,10 @@ export const QUICK_COLLAB_VOTE_TIMELINE_EVENT = 'quick_collab.vote' as const;
 export const QUICK_COLLAB_VOTE_WS_MSG = 'quick_collab.vote_updated' as const;
 export const QUICK_COLLAB_VOTE_PROMPT_PREFIX = '[Quick-Collab Vote]' as const;
 
-const VOTE_ID_LINE_RE = /(?:^|\n)voteId:\s*(qcv_[A-Za-z0-9_-]+)(?:\s|$)/i;
-const REASON_EDGE_PUNCT_RE = /^[\s.,!?;:。，！？；：、'"“”‘’()（）\[\]【】~～\-—]+|[\s.,!?;:。，！？；：、'"“”‘’()（）\[\]【】~～\-—]+$/g;
+const NEW_HEADER_VOTE_ID_RE = /^\[Quick-Collab Vote\][ \t]+voteId:[ \t]*(qcv_[A-Za-z0-9_-]+)[ \t]*\r?\nQuestion:/i;
+const LEGACY_VOTE_ID_BEFORE_OPTIONS_RE = /(?:^|\r?\n)voteId:[ \t]*(qcv_[A-Za-z0-9_-]+)[ \t]*\r?\nOptions:[ \t]*(?:\r?\n|$)/gi;
+const LEGACY_STANDALONE_VOTE_ID_RE = /(?:^|\r?\n)voteId:[ \t]*(qcv_[A-Za-z0-9_-]+)[ \t]*(?:\r?\n|$)/gi;
+const REASON_EDGE_NON_CONTENT_RE = /^[\s\p{P}\p{S}\p{Cf}]+|[\s\p{P}\p{S}\p{Cf}]+$/gu;
 const RUBBER_STAMP_REASONS = new Set([
   'ok',
   'okay',
@@ -202,8 +204,25 @@ export function extractQuickCollabVoteIdFromPrompt(text: string | null | undefin
   if (typeof text !== 'string') return null;
   const trimmed = text.trimStart();
   if (!trimmed.startsWith(QUICK_COLLAB_VOTE_PROMPT_PREFIX)) return null;
-  const match = VOTE_ID_LINE_RE.exec(trimmed);
-  return match?.[1] ?? null;
+  const newHeaderMatch = NEW_HEADER_VOTE_ID_RE.exec(trimmed);
+  if (newHeaderMatch?.[1]) return newHeaderMatch[1];
+
+  // Legacy format fallback: `[Quick-Collab Vote] <question>\nvoteId: <id>\nOptions:`.
+  // Prefer the last `voteId:` line immediately preceding `Options:` so quoted IDs in free-text question cannot spoof it.
+  let legacyMatch: RegExpExecArray | null = null;
+  let lastBeforeOptions: string | null = null;
+  LEGACY_VOTE_ID_BEFORE_OPTIONS_RE.lastIndex = 0;
+  while ((legacyMatch = LEGACY_VOTE_ID_BEFORE_OPTIONS_RE.exec(trimmed)) !== null) {
+    if (legacyMatch[1]) lastBeforeOptions = legacyMatch[1];
+  }
+  if (lastBeforeOptions) return lastBeforeOptions;
+
+  let lastStandalone: string | null = null;
+  LEGACY_STANDALONE_VOTE_ID_RE.lastIndex = 0;
+  while ((legacyMatch = LEGACY_STANDALONE_VOTE_ID_RE.exec(trimmed)) !== null) {
+    if (legacyMatch[1]) lastStandalone = legacyMatch[1];
+  }
+  return lastStandalone;
 }
 
 /**
@@ -342,8 +361,14 @@ export function validateQuickCollabVoteReason(
     };
   }
   if (required) {
-    const normalizedToken = trimmed.replace(REASON_EDGE_PUNCT_RE, '').replace(/\s+/g, ' ').toLowerCase();
-    if (RUBBER_STAMP_REASONS.has(normalizedToken) || codePointLength(normalizedToken) < 4) {
+    const strippedInvisible = trimmed.replace(/\p{Cf}/gu, '').replace(/\s+/g, ' ').trim();
+    const rawToken = strippedInvisible.toLowerCase();
+    const normalizedToken = strippedInvisible.replace(REASON_EDGE_NON_CONTENT_RE, '').replace(/\s+/g, ' ').toLowerCase();
+    if (
+      RUBBER_STAMP_REASONS.has(rawToken)
+      || RUBBER_STAMP_REASONS.has(normalizedToken)
+      || codePointLength(normalizedToken) < 4
+    ) {
       return {
         ok: false,
         message: 'Reason is too brief or rubber-stamp. Provide an independent rationale (>=4 chars) citing concrete evidence, risk, or trade-off.',
@@ -572,8 +597,8 @@ export function formatQuickCollabVotePrompt(input: {
   options: readonly string[];
 }): string {
   const lines = [
-    `${QUICK_COLLAB_VOTE_PROMPT_PREFIX} ${input.question}`,
-    `voteId: ${input.voteId}`,
+    `${QUICK_COLLAB_VOTE_PROMPT_PREFIX} voteId: ${input.voteId}`,
+    `Question: ${input.question}`,
     'Options:',
     ...input.options.map((opt, idx) => `${idx}: ${opt}`),
     '',

@@ -247,6 +247,23 @@ describe('quick_collab_votes migration 170 & production route concurrency (real 
     ]);
     expect([aliceRes.status, bobRes.status]).toEqual([200, 200]);
     expect(sawForUpdateCastLock).toBe(4);
+    const aliceCastVote = ((await aliceRes.json()) as { vote: QuickCollabVoteRecord }).vote;
+    const bobCastVote = ((await bobRes.json()) as { vote: QuickCollabVoteRecord }).vote;
+    const castResponses = [
+      { voterKey: quickCollabVoteVoterKey(serverId, 'deck_a_brain'), vote: aliceCastVote },
+      { voterKey: quickCollabVoteVoterKey(serverId, 'deck_b_brain'), vote: bobCastVote },
+    ].sort((a, b) => (a.vote.version ?? 0) - (b.vote.version ?? 0));
+    expect(castResponses[0]!.vote).toMatchObject({
+      version: 4,
+      status: QUICK_COLLAB_VOTE_STATUS.OPEN,
+      blindRedacted: true,
+    });
+    expect(castResponses[0]!.vote.ballots.map((b) => b.voterKey)).toEqual([castResponses[0]!.voterKey]);
+    expect(castResponses[0]!.vote.tally.options.every((o) => o.count === 0 && o.ballots.length === 0)).toBe(true);
+    expect(castResponses[1]!.vote.version).toBe(5);
+    expect(castResponses[1]!.vote.status).toBe(QUICK_COLLAB_VOTE_STATUS.CLOSED);
+    expect(castResponses[1]!.vote.blindRedacted).toBeUndefined();
+    expect(castResponses[1]!.vote.ballots).toHaveLength(3);
 
     const statusRes = await app.request(
       `${QUICK_COLLAB_VOTE_API_PATH}/${vote.id}?sessionKey=deck_host_brain`,
