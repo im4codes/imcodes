@@ -66,8 +66,17 @@ describe('project vs session identity inheritance boundary', () => {
     expect(contractProps.identityScope?.description).toBe(SESSION_IDENTITY_SCOPE_PARAM_DESCRIPTION);
     expect(contractProps.all?.description).toBe(SESSION_IDENTITY_SET_ALL_PARAM_DESCRIPTION);
     expect(contractProps.append).toBeUndefined();
-    expect(contract.description).toMatch(/no append/i);
-    expect(contract.description).toMatch(/dedup/i);
+    for (const desc of [
+      contract.description,
+      (catalog.static_full.find((entry) => entry.name === MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET) as { description?: string } | undefined)?.description ?? '',
+    ]) {
+      expect(desc).toMatch(/overwrite/i);
+      expect(desc).toMatch(/no append/i);
+      expect(desc).toMatch(/dedup/i);
+      expect(desc).toMatch(/conflict/i);
+      expect(desc).toMatch(/compact/i);
+      expect(desc).toMatch(/get once if hidden\/localOverride/i);
+    }
     expect(SESSION_IDENTITY_SCOPE_PARAM_DESCRIPTION).toContain('Brain+ALL sub-sessions+peers');
     expect(SESSION_IDENTITY_SCOPE_PARAM_DESCRIPTION).toContain('this window only');
     expect(SESSION_IDENTITY_SCOPE_PARAM_DESCRIPTION).toContain('not inherited');

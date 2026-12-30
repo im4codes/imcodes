@@ -2757,7 +2757,7 @@
     },
     {
       "name": "session_identity_set",
-      "description": "Overwrite identity (user/project: Brain; pair: exec/aud/Brain). No append: dedup, drop conflicts from visible target (get if hidden/localOverride). content/filePath.",
+      "description": "Overwrite identity (user/project: Brain; pair: exec/aud/Brain). No append: dedup, drop conflicts & compact; get once if hidden/localOverride. content/filePath.",
       "inputSchema": {
         "type": "object",
         "properties": {
