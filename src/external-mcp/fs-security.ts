@@ -9,8 +9,83 @@ import {
   type FileHandle,
 } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
+import * as net from 'node:net';
 import * as path from 'node:path';
 import { normalizeDiscoveryDirPath } from '../../shared/external-mcp-local.js';
+
+export interface FileIdentity {
+  dev: bigint;
+  ino: bigint;
+}
+
+export async function getFileIdentity(
+  filePath: string,
+  expectedType: 'file' | 'socket',
+): Promise<FileIdentity | null> {
+  try {
+    const st = await lstat(filePath, { bigint: true });
+    if (st.isSymbolicLink()) return null;
+    if (expectedType === 'file' && !st.isFile()) return null;
+    if (expectedType === 'socket' && !st.isSocket()) return null;
+    const uid = getCurrentUnixUid();
+    if (uid !== null && Number(st.uid) !== uid) return null;
+    return { dev: st.dev, ino: st.ino };
+  } catch {
+    return null;
+  }
+}
+
+/** Remove a file or Unix socket only if it is still a non-symlink matching the exact `(dev, ino)` owned by us. */
+export async function unlinkIfMatchesIdentity(
+  filePath: string,
+  expectedType: 'file' | 'socket',
+  expectedIdentity: FileIdentity | null,
+): Promise<boolean> {
+  if (!expectedIdentity) return false;
+  try {
+    const st = await lstat(filePath, { bigint: true });
+    if (st.isSymbolicLink()) return false;
+    if (expectedType === 'file' && !st.isFile()) return false;
+    if (expectedType === 'socket' && !st.isSocket()) return false;
+    const uid = getCurrentUnixUid();
+    if (uid !== null && Number(st.uid) !== uid) return false;
+    if (st.dev !== expectedIdentity.dev || st.ino !== expectedIdentity.ino) return false;
+    await unlink(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Probe whether a local IPC endpoint (Unix domain socket or Windows Named Pipe) currently
+ * has a live listener accepting connections.
+ */
+export function probeLocalIpcEndpointLive(endpoint: string, timeoutMs = 400): Promise<'live' | 'dead' | 'unknown'> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const socket = net.createConnection(endpoint);
+    const timer = setTimeout(() => finish('unknown'), Math.max(50, timeoutMs));
+    timer.unref?.();
+
+    const finish = (state: 'live' | 'dead' | 'unknown') => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { socket.destroy(); } catch { /* ignore */ }
+      resolve(state);
+    };
+
+    socket.once('connect', () => finish('live'));
+    socket.once('error', (err: NodeJS.ErrnoException) => {
+      if (err.code === 'ECONNREFUSED' || err.code === 'ENOENT' || err.code === 'ENOTSOCK') {
+        finish('dead');
+        return;
+      }
+      finish('unknown');
+    });
+  });
+}
 
 export function getCurrentUnixUid(): number | null {
   if (process.platform === 'win32' || typeof process.getuid !== 'function') {

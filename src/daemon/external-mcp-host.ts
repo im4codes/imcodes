@@ -4,7 +4,11 @@ import * as net from 'node:net';
 import { DAEMON_MSG } from '../../shared/daemon-events.js';
 import {
   EXTERNAL_MCP_ACCESS_CLASS,
+  EXTERNAL_MCP_MAX_ALIASES_PER_GROUP,
+  EXTERNAL_MCP_MAX_CATALOG_BYTES,
+  EXTERNAL_MCP_MAX_DESCRIPTION_LENGTH,
   EXTERNAL_MCP_MAX_SOURCES_PER_NODE,
+  EXTERNAL_MCP_MAX_SUMMARY_LENGTH,
   EXTERNAL_MCP_MAX_TOOLS_PER_NODE,
   EXTERNAL_MCP_MAX_TOOLS_PER_SOURCE,
   EXTERNAL_MCP_PROTOCOL_VERSION,
@@ -27,12 +31,14 @@ import {
   EXTERNAL_MCP_LOCAL_METHOD,
   EXTERNAL_MCP_MAX_CONCURRENT_INVOKES,
   EXTERNAL_MCP_MAX_DESCRIPTOR_BYTES,
+  EXTERNAL_MCP_MAX_GROUP_ALIAS_BYTES,
   EXTERNAL_MCP_MAX_RESPONSE_BYTES,
   EXTERNAL_MCP_MAX_SCAN_ENTRIES,
   EXTERNAL_MCP_REFRESH_INTERVAL_MS,
   resolveExternalMcpDescriptorPath,
   resolveExternalMcpDir,
   resolveExternalMcpEndpoint,
+  sanitizeExternalMcpErrorCode,
   sanitizeUtf16Text,
   validateExternalMcpDescriptor,
   type ExternalMcpDescriptor,
@@ -44,6 +50,7 @@ import {
   readBoundedRegularFileNoFollow,
   verifySecureExternalMcpDir,
 } from '../external-mcp/fs-security.js';
+import { createBoundedNdjsonLineReader } from '../external-mcp/ndjson-reader.js';
 import { inspectLocalExternalMcpProviders, loadRawExternalMcpRegistrations } from '../external-mcp/registry.js';
 import {
   createBridgeFromRegistration,
@@ -58,8 +65,11 @@ export interface ExternalMcpHostOptions {
   refreshIntervalMs?: number;
   /** Whether to supervise declarative `registrations/*.json` via in-process bridges (default: true). */
   superviseRegistrations?: boolean;
-  /** Send a catalog or result frame over the active daemon WS link. */
+  /** Send a catalog or result frame over the active daemon WS link. Return false when unsent so publish retries. */
   send: (frame: ExternalMcpCatalogFrame | ExternalMcpResultFrame) => boolean | void;
+  /** Optional reconnect backoff overrides passed to supervised bridges. */
+  reconnectInitialDelayMs?: number;
+  reconnectMaxDelayMs?: number;
 }
 
 interface DiscoveredSourceRecord {
@@ -77,6 +87,7 @@ interface SupervisedBridgeEntry {
 
 const MAX_SUPERVISE_BACKOFF_MS = 60_000;
 const INITIAL_SUPERVISE_BACKOFF_MS = 2_000;
+const utf8Encoder = new TextEncoder();
 
 let activeExternalMcpHost: ExternalMcpHost | null = null;
 
@@ -86,6 +97,10 @@ export function setActiveExternalMcpHost(host: ExternalMcpHost | null): void {
 
 export function getActiveExternalMcpHost(): ExternalMcpHost | null {
   return activeExternalMcpHost;
+}
+
+function utf8ByteLength(text: string): number {
+  return utf8Encoder.encode(text).byteLength;
 }
 
 function queryLocalIpc(
@@ -98,7 +113,7 @@ function queryLocalIpc(
     let settled = false;
     let socket: net.Socket | null = null;
     let timer: NodeJS.Timeout | null = null;
-    let buffer = '';
+    const lineReader = createBoundedNdjsonLineReader(EXTERNAL_MCP_MAX_RESPONSE_BYTES);
     const requestId = typeof payload.id === 'string' ? payload.id : '';
 
     const finish = (outcome: { ok: true; result: unknown } | { ok: false; error: string }) => {
@@ -146,18 +161,16 @@ function queryLocalIpc(
       }
     });
 
-    socket.on('data', (chunk) => {
-      buffer += chunk.toString('utf8');
-      if (Buffer.byteLength(buffer, 'utf8') > EXTERNAL_MCP_MAX_RESPONSE_BYTES + 1) {
+    socket.on('data', (chunk: Buffer) => {
+      const { lines, overflowed } = lineReader.push(chunk);
+      if (overflowed) {
         finish({ ok: false, error: 'response_too_large' });
         return;
       }
-      const nl = buffer.indexOf('\n');
-      if (nl === -1) return;
-      const line = buffer.slice(0, nl).replace(/\r$/, '');
+      if (lines.length === 0) return;
       let parsed: unknown;
       try {
-        parsed = JSON.parse(line);
+        parsed = JSON.parse(lines[0]!);
       } catch {
         finish({ ok: false, error: 'invalid_ipc_json' });
         return;
@@ -174,7 +187,7 @@ function queryLocalIpc(
       if (obj.ok === true) {
         finish({ ok: true, result: obj.result });
       } else {
-        const errText = typeof obj.error === 'string' && obj.error.trim() ? obj.error.trim() : 'ipc_error';
+        const errText = sanitizeExternalMcpErrorCode(obj.error, 'ipc_error');
         finish({ ok: false, error: errText });
       }
     });
@@ -193,11 +206,9 @@ function queryLocalIpc(
   });
 }
 
-function parseSourceCatalogFromToolsList(
+function parseCandidateCatalogFromToolsList(
   descriptor: ExternalMcpDescriptor,
   rawResult: unknown,
-  remainingToolBudget: number,
-  seenToolNames: Set<string>,
 ): ExternalMcpSourceCatalog | null {
   if (!rawResult || typeof rawResult !== 'object' || Array.isArray(rawResult)) return null;
   const obj = rawResult as Record<string, unknown>;
@@ -212,14 +223,16 @@ function parseSourceCatalogFromToolsList(
       return null;
     }
     if (typeof grp.summary === 'string') {
-      const cleaned = sanitizeUtf16Text(grp.summary, 240);
+      const cleaned = sanitizeUtf16Text(grp.summary, EXTERNAL_MCP_MAX_SUMMARY_LENGTH);
       if (cleaned) groupSummary = cleaned;
     }
     if (Array.isArray(grp.aliases)) {
       const next: string[] = [];
       const seen = new Set<string>();
       for (const item of grp.aliases) {
+        if (next.length >= EXTERNAL_MCP_MAX_ALIASES_PER_GROUP) break;
         if (typeof item !== 'string') continue;
+        if (utf8ByteLength(item) > EXTERNAL_MCP_MAX_GROUP_ALIAS_BYTES) continue;
         const cleaned = sanitizeUtf16Text(item, 64);
         if (cleaned && !seen.has(cleaned.toLowerCase())) {
           seen.add(cleaned.toLowerCase());
@@ -230,15 +243,15 @@ function parseSourceCatalogFromToolsList(
     }
   }
 
-  const cap = Math.min(EXTERNAL_MCP_MAX_TOOLS_PER_SOURCE, remainingToolBudget);
   const tools: ExternalMcpToolEntry[] = [];
   for (const rawTool of rawTools) {
-    if (tools.length >= cap) break;
     if (!rawTool || typeof rawTool !== 'object' || Array.isArray(rawTool)) continue;
     const t = rawTool as Record<string, unknown>;
     const name = typeof t.name === 'string' ? t.name : '';
-    if (!EXTERNAL_MCP_TOOL_NAME_PATTERN.test(name) || seenToolNames.has(name)) continue;
-    const description = typeof t.description === 'string' ? sanitizeUtf16Text(t.description, 1024) : '';
+    if (!EXTERNAL_MCP_TOOL_NAME_PATTERN.test(name)) continue;
+    const description = typeof t.description === 'string'
+      ? sanitizeUtf16Text(t.description, EXTERNAL_MCP_MAX_DESCRIPTION_LENGTH)
+      : '';
     if (!description) continue;
     const schemaCheck = validateExternalMcpJsonSchema(t.inputSchema, true);
     if (!schemaCheck.ok) continue;
@@ -250,7 +263,6 @@ function parseSourceCatalogFromToolsList(
     } else {
       continue;
     }
-    seenToolNames.add(name);
     tools.push({
       name,
       description,
@@ -271,21 +283,105 @@ function parseSourceCatalogFromToolsList(
 }
 
 /**
+ * Mirror `enforce_catalog_limits` in `crates/imcodes-edge/src/external_mcp.rs`:
+ * sort deterministically, enforce per-source and per-node tool/source/byte caps,
+ * and roll back claimed tool names whenever a source would push the catalog over
+ * `EXTERNAL_MCP_MAX_CATALOG_BYTES` so smaller healthy sources remain exposed.
+ */
+export function enforceExternalMcpCatalogLimits(
+  candidates: readonly DiscoveredSourceRecord[],
+): DiscoveredSourceRecord[] {
+  const sorted = [...candidates].sort((a, b) => a.descriptor.sourceId.localeCompare(b.descriptor.sourceId));
+  const kept: DiscoveredSourceRecord[] = [];
+  const seenSourceIds = new Set<string>();
+  const seenToolNames = new Set<string>();
+  let totalTools = 0;
+
+  for (const candidate of sorted) {
+    if (kept.length >= EXTERNAL_MCP_MAX_SOURCES_PER_NODE) break;
+    const sourceId = candidate.descriptor.sourceId;
+    if (!EXTERNAL_MCP_SOURCE_ID_PATTERN.test(sourceId) || seenSourceIds.has(sourceId)) continue;
+    const remainingNode = EXTERNAL_MCP_MAX_TOOLS_PER_NODE - totalTools;
+    if (remainingNode <= 0) break;
+
+    const sourceCap = Math.min(EXTERNAL_MCP_MAX_TOOLS_PER_SOURCE, remainingNode);
+    const sortedTools = [...candidate.catalog.tools].sort((a, b) => a.name.localeCompare(b.name));
+    const acceptedTools: ExternalMcpToolEntry[] = [];
+    const claimedHere: string[] = [];
+
+    for (const tool of sortedTools) {
+      if (acceptedTools.length >= sourceCap) break;
+      if (!EXTERNAL_MCP_TOOL_NAME_PATTERN.test(tool.name) || seenToolNames.has(tool.name)) continue;
+      const schemaCheck = validateExternalMcpJsonSchema(tool.inputSchema, true);
+      if (!schemaCheck.ok) continue;
+      const desc = sanitizeUtf16Text(tool.description, EXTERNAL_MCP_MAX_DESCRIPTION_LENGTH);
+      if (!desc) continue;
+      claimedHere.push(tool.name);
+      seenToolNames.add(tool.name);
+      acceptedTools.push({
+        ...tool,
+        description: desc,
+        inputSchema: schemaCheck.value,
+      });
+    }
+
+    if (acceptedTools.length === 0) continue;
+
+    const sanitizedAliases = candidate.catalog.group.aliases?.slice(0, EXTERNAL_MCP_MAX_ALIASES_PER_GROUP);
+    const nextRecord: DiscoveredSourceRecord = {
+      descriptor: candidate.descriptor,
+      endpoint: candidate.endpoint,
+      catalog: {
+        sourceId,
+        group: {
+          id: candidate.catalog.group.id,
+          summary: sanitizeUtf16Text(candidate.catalog.group.summary, EXTERNAL_MCP_MAX_SUMMARY_LENGTH),
+          ...(sanitizedAliases && sanitizedAliases.length > 0 ? { aliases: sanitizedAliases } : {}),
+        },
+        tools: acceptedTools,
+      },
+    };
+    kept.push(nextRecord);
+    const frame: ExternalMcpCatalogFrame = {
+      type: DAEMON_MSG.EXTERNAL_MCP_CATALOG,
+      version: EXTERNAL_MCP_PROTOCOL_VERSION,
+      sources: kept.map((entry) => entry.catalog),
+    };
+    const serializedBytes = utf8ByteLength(canonicalJsonStringify(frame));
+    if (serializedBytes > EXTERNAL_MCP_MAX_CATALOG_BYTES) {
+      kept.pop();
+      for (const name of claimedHere) {
+        seenToolNames.delete(name);
+      }
+      continue;
+    }
+    seenSourceIds.add(sourceId);
+    totalTools += claimedHere.length;
+  }
+
+  return kept;
+}
+
+/**
  * Local FULL daemon External MCP host.
  *
  * Supervises declarative registrations under `<dir>/registrations/*.json` via in-process
  * `createStandardMcpExternalBridge` instances, discovers live local v1 IPC providers under
- * `<dir>/*.json` with full symlink/UID/PID/schema verification, publishes
- * `external_mcp.catalog`, and proxies `external_mcp.invoke` -> `external_mcp.result`.
+ * `<dir>/*.json` with full symlink/UID/PID/schema/budget verification, publishes
+ * `external_mcp.catalog` (retrying on send failure), and proxies `external_mcp.invoke` -> `external_mcp.result`.
  */
 export class ExternalMcpHost {
   private readonly dirOverride?: string;
   private readonly refreshIntervalMs: number;
   private readonly superviseRegistrations: boolean;
   private readonly send: ExternalMcpHostOptions['send'];
+  private readonly reconnectInitialDelayMs?: number;
+  private readonly reconnectMaxDelayMs?: number;
 
   private timer: NodeJS.Timeout | null = null;
   private running = false;
+  private stopped = false;
+  private runGeneration = 0;
   private refreshInFlight: Promise<void> | null = null;
   private lastPublishedDigest: string | null = null;
   private activeInvokes = 0;
@@ -299,6 +395,8 @@ export class ExternalMcpHost {
     this.refreshIntervalMs = options.refreshIntervalMs ?? EXTERNAL_MCP_REFRESH_INTERVAL_MS;
     this.superviseRegistrations = options.superviseRegistrations ?? true;
     this.send = options.send;
+    this.reconnectInitialDelayMs = options.reconnectInitialDelayMs;
+    this.reconnectMaxDelayMs = options.reconnectMaxDelayMs;
   }
 
   getCatalogSnapshot(): ExternalMcpCatalogFrame {
@@ -316,7 +414,9 @@ export class ExternalMcpHost {
     if (this.running) return;
     const dir = resolveExternalMcpDir({ dirOverride: this.dirOverride });
     if (!dir) return;
+    this.stopped = false;
     this.running = true;
+    this.runGeneration += 1;
     void this.refreshNow();
     this.timer = setInterval(() => {
       void this.refreshNow();
@@ -329,15 +429,10 @@ export class ExternalMcpHost {
     this.lastPublishedDigest = null;
     const frame = this.getCatalogSnapshot();
     const validated = validateExternalMcpCatalogFrame(frame);
-    if (!validated.ok) return;
-    const digest = createHash('sha256').update(canonicalJsonStringify(validated.value)).digest('hex');
-    this.lastPublishedDigest = digest;
-    try {
-      this.send(validated.value);
-    } catch {
-      // Ignore send errors while socket transitions.
+    if (validated.ok) {
+      this.tryPublishCatalog(validated.value);
     }
-    if (this.running) {
+    if (this.running && !this.stopped) {
       void this.refreshNow();
     }
   }
@@ -350,22 +445,30 @@ export class ExternalMcpHost {
   }
 
   async refreshNow(): Promise<void> {
+    if (this.stopped) return;
     if (this.refreshInFlight) return this.refreshInFlight;
-    this.refreshInFlight = (async () => {
+    const gen = this.runGeneration;
+    const task = (async () => {
       const dir = resolveExternalMcpDir({ dirOverride: this.dirOverride });
-      if (!dir) return;
+      if (!dir || this.stopped || gen !== this.runGeneration) return;
       if (this.superviseRegistrations) {
-        await this.reconcileRegistrations(dir);
+        await this.reconcileRegistrations(dir, gen);
       }
-      await this.scanAndPublish(dir);
+      if (this.stopped || gen !== this.runGeneration) return;
+      await this.scanAndPublish(dir, gen);
     })().finally(() => {
-      this.refreshInFlight = null;
+      if (this.refreshInFlight === task) {
+        this.refreshInFlight = null;
+      }
     });
-    return this.refreshInFlight;
+    this.refreshInFlight = task;
+    return task;
   }
 
   async stop(): Promise<void> {
+    this.stopped = true;
     this.running = false;
+    this.runGeneration += 1;
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
@@ -374,6 +477,10 @@ export class ExternalMcpHost {
     const bridges = [...this.supervisedBridges.values()];
     this.supervisedBridges.clear();
     await Promise.allSettled(bridges.map((entry) => entry.handle?.stop()));
+    // Wait for any in-flight refresh to observe the incremented runGeneration and tear down late handles.
+    if (this.refreshInFlight) {
+      await this.refreshInFlight.catch(() => {});
+    }
     this.discoveredBySource.clear();
     this.lastPublishedDigest = null;
     try {
@@ -387,8 +494,10 @@ export class ExternalMcpHost {
     }
   }
 
-  private async reconcileRegistrations(dir: string): Promise<void> {
+  private async reconcileRegistrations(dir: string, gen: number): Promise<void> {
     const registrations = await loadRawExternalMcpRegistrations({ dir });
+    if (this.stopped || gen !== this.runGeneration) return;
+
     const desired = new Map<string, { reg: ExternalMcpRegistration; digest: string }>();
     for (const reg of registrations.slice(0, EXTERNAL_MCP_MAX_SOURCES_PER_NODE)) {
       const digest = createHash('sha256').update(canonicalJsonStringify(reg)).digest('hex');
@@ -405,16 +514,18 @@ export class ExternalMcpHost {
 
     const now = Date.now();
     const liveProviders = await inspectLocalExternalMcpProviders({ dir });
+    if (this.stopped || gen !== this.runGeneration) return;
+
     const liveExternalSourceIds = new Set(
       liveProviders
         .filter((p) => p.pidAlive && p.endpointPresent && p.descriptor.pid !== process.pid)
         .map((p) => p.sourceId),
     );
     for (const [sourceId, { reg, digest }] of desired) {
+      if (this.stopped || gen !== this.runGeneration) return;
       const existing = this.supervisedBridges.get(sourceId);
       if (existing?.handle && existing.digest === digest) continue;
       if (!existing?.handle && liveExternalSourceIds.has(sourceId)) {
-        // Respect an external `imcodes external-mcp serve` process already owning this endpoint.
         continue;
       }
       if (existing && now < existing.retryAfter) continue;
@@ -422,7 +533,22 @@ export class ExternalMcpHost {
         ? Math.min(existing.backoffMs * 2, MAX_SUPERVISE_BACKOFF_MS)
         : INITIAL_SUPERVISE_BACKOFF_MS;
       try {
-        const handle = await createBridgeFromRegistration(reg, dir);
+        const handle = await createBridgeFromRegistration(reg, dir, {
+          autoReconnect: true,
+          reconnectInitialDelayMs: this.reconnectInitialDelayMs,
+          reconnectMaxDelayMs: this.reconnectMaxDelayMs,
+          onDisconnected: () => {
+            if (!this.stopped) void this.refreshNow();
+          },
+          onReconnected: () => {
+            if (!this.stopped) void this.refreshNow();
+          },
+        });
+        if (this.stopped || gen !== this.runGeneration) {
+          // Host stopped or superseded while upstream initialized: close late handle immediately.
+          await handle.stop().catch(() => {});
+          return;
+        }
         this.supervisedBridges.set(sourceId, {
           digest,
           handle,
@@ -430,7 +556,11 @@ export class ExternalMcpHost {
           backoffMs: INITIAL_SUPERVISE_BACKOFF_MS,
         });
       } catch (err) {
-        logger.warn({ sourceId, error: err instanceof Error ? err.message : String(err) }, 'ExternalMcpHost failed to start registered bridge');
+        if (this.stopped || gen !== this.runGeneration) return;
+        logger.warn(
+          { sourceId, stage: 'bridge_start', errorCode: sanitizeExternalMcpErrorCode(err, 'bridge_start_failed') },
+          'ExternalMcpHost failed to start registered bridge',
+        );
         this.supervisedBridges.set(sourceId, {
           digest,
           handle: null,
@@ -441,10 +571,11 @@ export class ExternalMcpHost {
     }
   }
 
-  private async scanAndPublish(dir: string): Promise<void> {
+  private async scanAndPublish(dir: string, gen: number): Promise<void> {
     const dirCheck = await verifySecureExternalMcpDir(dir);
+    if (this.stopped || gen !== this.runGeneration) return;
     if (!dirCheck.ok) {
-      this.updateDiscoveredAndPublish(new Map());
+      this.updateDiscoveredAndPublish([]);
       return;
     }
 
@@ -452,19 +583,17 @@ export class ExternalMcpHost {
     try {
       entries = await readdir(dirCheck.dir);
     } catch {
-      this.updateDiscoveredAndPublish(new Map());
+      if (this.stopped || gen !== this.runGeneration) return;
+      this.updateDiscoveredAndPublish([]);
       return;
     }
 
     const uid = getCurrentUnixUid();
     const sorted = [...entries].sort().slice(0, EXTERNAL_MCP_MAX_SCAN_ENTRIES);
-    const nextDiscovered = new Map<string, DiscoveredSourceRecord>();
-    const seenToolNames = new Set<string>();
-    let totalTools = 0;
+    const candidates: DiscoveredSourceRecord[] = [];
 
     for (const name of sorted) {
-      if (nextDiscovered.size >= EXTERNAL_MCP_MAX_SOURCES_PER_NODE) break;
-      if (totalTools >= EXTERNAL_MCP_MAX_TOOLS_PER_NODE) break;
+      if (this.stopped || gen !== this.runGeneration) return;
       if (!name.endsWith('.json')) continue;
       const expectedSourceId = name.slice(0, -'.json'.length);
       if (!EXTERNAL_MCP_SOURCE_ID_PATTERN.test(expectedSourceId)) continue;
@@ -505,36 +634,44 @@ export class ExternalMcpHost {
       );
       if (!listRes.ok) continue;
 
-      const remainingBudget = EXTERNAL_MCP_MAX_TOOLS_PER_NODE - totalTools;
-      const catalog = parseSourceCatalogFromToolsList(descCheck.value, listRes.result, remainingBudget, seenToolNames);
+      const catalog = parseCandidateCatalogFromToolsList(descCheck.value, listRes.result);
       if (!catalog || catalog.tools.length === 0) continue;
 
-      totalTools += catalog.tools.length;
-      nextDiscovered.set(expectedSourceId, {
+      candidates.push({
         descriptor: descCheck.value,
         endpoint,
         catalog,
       });
     }
 
-    this.updateDiscoveredAndPublish(nextDiscovered);
+    if (this.stopped || gen !== this.runGeneration) return;
+    const kept = enforceExternalMcpCatalogLimits(candidates);
+    this.updateDiscoveredAndPublish(kept);
   }
 
-  private updateDiscoveredAndPublish(next: Map<string, DiscoveredSourceRecord>): void {
+  private updateDiscoveredAndPublish(kept: readonly DiscoveredSourceRecord[]): void {
+    // Build the local invoke table strictly from the final accepted/validated snapshot.
     this.discoveredBySource.clear();
-    for (const [k, v] of next) {
-      this.discoveredBySource.set(k, v);
+    for (const record of kept) {
+      this.discoveredBySource.set(record.descriptor.sourceId, record);
     }
     const frame = this.getCatalogSnapshot();
     const validated = validateExternalMcpCatalogFrame(frame);
     if (!validated.ok) return;
-    const digest = createHash('sha256').update(canonicalJsonStringify(validated.value)).digest('hex');
+    this.tryPublishCatalog(validated.value);
+  }
+
+  private tryPublishCatalog(frame: ExternalMcpCatalogFrame): void {
+    const digest = createHash('sha256').update(canonicalJsonStringify(frame)).digest('hex');
     if (digest === this.lastPublishedDigest) return;
-    this.lastPublishedDigest = digest;
     try {
-      this.send(validated.value);
+      const sent = this.send(frame);
+      // Only record the digest when send actually succeeded so failed sends retry on the next refresh.
+      if (sent !== false) {
+        this.lastPublishedDigest = digest;
+      }
     } catch {
-      // Ignore send errors while socket transitions.
+      // Leave lastPublishedDigest unchanged so the next refresh retries publishing.
     }
   }
 

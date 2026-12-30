@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   EXTERNAL_MCP_MAX_ALIASES_PER_GROUP,
+  EXTERNAL_MCP_MAX_REGISTRATION_BYTES,
   EXTERNAL_MCP_PIPE_PREFIX,
   EXTERNAL_MCP_PROTOCOL_VERSION,
   EXTERNAL_MCP_TRANSPORT,
@@ -12,6 +13,8 @@ import {
   resolveExternalMcpDirFromInputs,
   resolveExternalMcpEndpoint,
   resolveExternalMcpRegistrationPath,
+  sanitizeUtf16Text,
+  serializeExternalMcpRegistration,
   validateExternalMcpDescriptor,
   validateExternalMcpRegistration,
 } from '../../shared/external-mcp.js';
@@ -189,5 +192,40 @@ describe('shared external-mcp-local contract', () => {
       type: 'object',
       properties: { x: { type: 'string' } },
     });
+  });
+
+  it('P0 #1: preserves Unix/Windows root separators and matches Rust sanitize_utf16_text parity', () => {
+    expect(resolveExternalMcpDescriptorPath('/', 'alpha', 'linux')).toBe('/alpha.json');
+    expect(resolveExternalMcpEndpoint('/', 'alpha', 'linux')).toBe('/alpha.sock');
+    expect(resolveExternalMcpDirFromInputs({ xdgDataHome: '/', platform: 'linux' })).toBe('/imcodes/external-mcp');
+    expect(resolveExternalMcpDescriptorPath('C:\\', 'alpha', 'win32')).toBe('C:\\alpha.json');
+    expect(resolveExternalMcpDirFromInputs({ windowsLocalAppData: 'C:\\', platform: 'win32' })).toBe('C:\\imcodes\\external-mcp');
+
+    // Control chars dropped, tabs/CR/LF collapsed to single space, leading/trailing spaces trimmed.
+    expect(sanitizeUtf16Text('  hi\x00\x07\t\r\nthere  ', 64)).toBe('hi there');
+    expect(sanitizeUtf16Text('\t\n\x01  ', 64)).toBe('');
+    // Astral emoji (2 UTF-16 code units) must never be split at an odd UTF-16 limit.
+    expect(sanitizeUtf16Text('a🚀b', 2)).toBe('a');
+    expect(sanitizeUtf16Text('a🚀b', 3)).toBe('a🚀');
+    expect(sanitizeUtf16Text('a🚀b', 4)).toBe('a🚀b');
+  });
+
+  it('P0 #6: enforces exact 32,768-byte serialized registration limit', () => {
+    const base = {
+      version: 1 as const,
+      sourceId: 'sz_check',
+      groupId: 'sz_grp',
+      groupSummary: 'Size boundary',
+      transport: { type: 'stdio' as const, command: 'node', args: [''] },
+    };
+    const baseBytes = Buffer.byteLength(serializeExternalMcpRegistration(base), 'utf8');
+    const pad = 'a'.repeat(EXTERNAL_MCP_MAX_REGISTRATION_BYTES - baseBytes);
+    const exact = { ...base, transport: { ...base.transport, args: [pad] } };
+    expect(Buffer.byteLength(serializeExternalMcpRegistration(exact), 'utf8')).toBe(EXTERNAL_MCP_MAX_REGISTRATION_BYTES);
+    expect(validateExternalMcpRegistration(exact).ok).toBe(true);
+
+    const over = { ...base, transport: { ...base.transport, args: [`${pad}b`] } };
+    const overRes = validateExternalMcpRegistration(over);
+    expect(overRes).toEqual({ ok: false, error: 'registration_too_large' });
   });
 });

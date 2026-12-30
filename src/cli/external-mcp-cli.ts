@@ -1,12 +1,15 @@
-import { readFile } from 'node:fs/promises';
 import {
   EXTERNAL_MCP_ACCESS_CLASS,
+  EXTERNAL_MCP_MAX_REGISTRATION_BYTES,
+  EXTERNAL_MCP_MAX_SOURCES_PER_NODE,
   EXTERNAL_MCP_PROTOCOL_VERSION,
   EXTERNAL_MCP_TRANSPORT,
+  sanitizeExternalMcpErrorCode,
   type ExternalMcpAccessClass,
   type ExternalMcpRegistration,
   validateExternalMcpRegistration,
 } from '../../shared/external-mcp.js';
+import { readBoundedRegularFileNoFollow } from '../external-mcp/fs-security.js';
 import {
   inspectLocalExternalMcpProviders,
   listExternalMcpRegistrations,
@@ -19,6 +22,8 @@ import {
   type StandardMcpExternalBridgeHandle,
 } from '../external-mcp/standard-mcp-bridge.js';
 
+const MAX_SERVE_CONFIG_BYTES = EXTERNAL_MCP_MAX_REGISTRATION_BYTES * EXTERNAL_MCP_MAX_SOURCES_PER_NODE + 4096;
+
 export interface ExternalMcpCliResult {
   exitCode: number;
   stdout: string;
@@ -27,10 +32,10 @@ export interface ExternalMcpCliResult {
 
 function parseKeyValuePair(raw: string): { ok: true; key: string; value: string } | { ok: false; error: string } {
   const eq = raw.indexOf('=');
-  if (eq <= 0) return { ok: false, error: `Invalid key=value pair: ${raw}` };
+  if (eq <= 0) return { ok: false, error: 'Invalid key=value pair (expected KEY=VALUE)' };
   const key = raw.slice(0, eq).trim();
   const value = raw.slice(eq + 1);
-  if (!key) return { ok: false, error: `Empty key in pair: ${raw}` };
+  if (!key) return { ok: false, error: 'Empty key in key=value pair' };
   return { ok: true, key, value };
 }
 
@@ -101,7 +106,7 @@ async function handleRegister(args: readonly string[]): Promise<ExternalMcpCliRe
     } else if (token === '--access-class') {
       const taken = takeFlagValue(args, i, token);
       if (taken.value !== EXTERNAL_MCP_ACCESS_CLASS.VIEW && taken.value !== EXTERNAL_MCP_ACCESS_CLASS.EXECUTE) {
-        return { exitCode: 1, stdout: '', stderr: `Invalid --access-class: ${taken.value} (expected view or execute)\n` };
+        return { exitCode: 1, stdout: '', stderr: 'Invalid --access-class (expected view or execute)\n' };
       }
       accessClass = taken.value;
       i = taken.nextIndex;
@@ -109,7 +114,7 @@ async function handleRegister(args: readonly string[]): Promise<ExternalMcpCliRe
       const taken = takeFlagValue(args, i, token);
       const parsed = Number(taken.value);
       if (!Number.isInteger(parsed)) {
-        return { exitCode: 1, stdout: '', stderr: `Invalid --timeout-ms: ${taken.value}\n` };
+        return { exitCode: 1, stdout: '', stderr: 'Invalid --timeout-ms (expected integer)\n' };
       }
       timeoutMs = parsed;
       i = taken.nextIndex;
@@ -138,7 +143,7 @@ async function handleRegister(args: readonly string[]): Promise<ExternalMcpCliRe
     } else if (token === '--json') {
       jsonOutput = true;
     } else {
-      return { exitCode: 1, stdout: '', stderr: `Unknown option: ${token}\n` };
+      return { exitCode: 1, stdout: '', stderr: 'Unknown option\n' };
     }
   }
 
@@ -228,7 +233,7 @@ async function handleList(args: readonly string[]): Promise<ExternalMcpCliResult
     } else if (token === '--json') {
       jsonOutput = true;
     } else {
-      return { exitCode: 1, stdout: '', stderr: `Unknown option: ${token}\n` };
+      return { exitCode: 1, stdout: '', stderr: 'Unknown option\n' };
     }
   }
 
@@ -286,9 +291,15 @@ async function loadRegistrationsForServe(args: readonly string[]): Promise<{
   }
 
   if (configPath) {
-    const rawText = await readFile(configPath, 'utf8');
-    const parsed = JSON.parse(rawText) as unknown;
+    const read = await readBoundedRegularFileNoFollow(configPath, MAX_SERVE_CONFIG_BYTES);
+    if (!read.ok) {
+      throw new Error(`config_${read.error}`);
+    }
+    const parsed = JSON.parse(read.bytes.toString('utf8')) as unknown;
     const items = Array.isArray(parsed) ? parsed : [parsed];
+    if (items.length > EXTERNAL_MCP_MAX_SOURCES_PER_NODE) {
+      throw new Error('too_many_external_mcp_sources');
+    }
     const registrations: ExternalMcpRegistration[] = [];
     for (const item of items) {
       const validated = validateExternalMcpRegistration(item);
@@ -355,7 +366,6 @@ export async function runExternalMcpCli(
     }
     return { exitCode: 1, stdout: '', stderr: `Unknown subcommand: ${subcommand}\n${formatUsage()}\n` };
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    return { exitCode: 1, stdout: '', stderr: `${message}\n` };
+    return { exitCode: 1, stdout: '', stderr: `${sanitizeExternalMcpErrorCode(err)}\n` };
   }
 }

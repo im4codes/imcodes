@@ -11,6 +11,7 @@ import {
   resolveExternalMcpEndpoint,
   resolveExternalMcpRegistrationPath,
   resolveExternalMcpRegistrationsDir,
+  serializeExternalMcpRegistration,
   validateExternalMcpDescriptor,
   validateExternalMcpRegistration,
   type ExternalMcpDescriptor,
@@ -57,6 +58,10 @@ export async function registerExternalMcp(
   if (!validated.ok) {
     throw new Error(validated.error);
   }
+  const serialized = serializeExternalMcpRegistration(validated.value);
+  if (Buffer.byteLength(serialized, 'utf8') > EXTERNAL_MCP_MAX_REGISTRATION_BYTES) {
+    throw new Error('registration_too_large');
+  }
   const baseDir = await ensureSecureExternalMcpDir(resolveTargetDir(options));
   const regDir = await ensureSecureExternalMcpDir(resolveExternalMcpRegistrationsDir(baseDir));
   const regPath = resolveExternalMcpRegistrationPath(baseDir, validated.value.sourceId);
@@ -65,7 +70,7 @@ export async function registerExternalMcp(
     throw new Error('registration_invalid_source_id');
   }
   await ensureSecureExternalMcpDir(regDir);
-  await writeAtomicSecureFile(regPath, `${JSON.stringify(validated.value, null, 2)}\n`);
+  await writeAtomicSecureFile(regPath, serialized);
   return {
     registration: redactExternalMcpRegistration(validated.value),
     path: regPath,
@@ -82,12 +87,22 @@ export async function unregisterExternalMcp(
     throw new Error('registration_invalid_source_id');
   }
   const baseDir = resolveTargetDir(options);
-  const regPath = resolveExternalMcpRegistrationPath(baseDir, sourceId);
+  const baseDirCheck = await verifySecureExternalMcpDir(baseDir);
+  if (!baseDirCheck.ok) {
+    if (baseDirCheck.error === 'external_mcp_dir_symlink' || baseDirCheck.error === 'external_mcp_dir_wrong_owner' || baseDirCheck.error === 'external_mcp_dir_not_directory') {
+      throw new Error(baseDirCheck.error);
+    }
+    return { removed: false, path: resolveExternalMcpRegistrationPath(baseDir, sourceId) ?? '' };
+  }
+  const regPath = resolveExternalMcpRegistrationPath(baseDirCheck.dir, sourceId);
   if (!regPath) {
     throw new Error('registration_invalid_source_id');
   }
-  const regDirCheck = await verifySecureExternalMcpDir(resolveExternalMcpRegistrationsDir(baseDir));
+  const regDirCheck = await verifySecureExternalMcpDir(resolveExternalMcpRegistrationsDir(baseDirCheck.dir));
   if (!regDirCheck.ok) {
+    if (regDirCheck.error === 'external_mcp_dir_symlink' || regDirCheck.error === 'external_mcp_dir_wrong_owner' || regDirCheck.error === 'external_mcp_dir_not_directory') {
+      throw new Error(regDirCheck.error);
+    }
     return { removed: false, path: regPath };
   }
   const removed = await unlinkIfNotSymlink(regPath, 'file');

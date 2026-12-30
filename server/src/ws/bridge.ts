@@ -20797,7 +20797,7 @@ export class WsBridge {
     // refused the request from a macOS node that had just advertised it could
     // install -- the browser showed the button, the node was ready to act, and
     // the relay in between dropped it.
-    if (!isExternalMcpHostRole(this.daemonNodeRole)) return 'offline';
+    if (this.daemonNodeRole !== NODE_ROLE.CONTROLLED) return 'offline';
     if (!(this.hasDaemonCapability(REMOTE_DESKTOP_INSTALLABLE_CAPABILITY)
       || this.hasDaemonCapability(REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY))) {
       if (this.hasDaemonCapability(REMOTE_DESKTOP_CONFIGURING_CAPABILITY)
@@ -21434,7 +21434,7 @@ export class WsBridge {
   tryRequestControlledNodeRemoteDesktopPermissions(expectedGeneration: number): 'sent' | 'offline' | 'generation_changed' | 'send_failed' {
     if (!this.daemonWs || !this.authenticated || this.daemonWs.readyState !== WebSocket.OPEN) return 'offline';
     if (this.daemonGeneration !== expectedGeneration) return 'generation_changed';
-    if (!isExternalMcpHostRole(this.daemonNodeRole)) return 'offline';
+    if (this.daemonNodeRole !== NODE_ROLE.CONTROLLED) return 'offline';
     try {
       this.daemonWs.send(JSON.stringify({ type: REMOTE_DESKTOP_PERMISSION_MSG.REQUEST }));
       return 'sent';

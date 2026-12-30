@@ -212,13 +212,33 @@ function hasOnlyKeys(obj: Record<string, unknown>, allowed: ReadonlySet<string>)
 }
 
 function joinWithSep(sep: '/' | '\\', parts: readonly string[]): string {
+  const nonEmpty = parts.filter((part) => part.length > 0);
+  if (nonEmpty.length === 0) return '';
+  let rootPrefix = '';
+  let startIndex = 0;
+  const first = nonEmpty[0]!;
+  if (sep === '/') {
+    if (first === '/') {
+      rootPrefix = '/';
+      startIndex = 1;
+    } else if (first.startsWith('/')) {
+      rootPrefix = '/';
+    }
+  } else if (/^[a-zA-Z]:[\\/]?$/.test(first)) {
+    rootPrefix = `${first.slice(0, 2)}\\`;
+    startIndex = 1;
+  } else if (first.startsWith('\\\\')) {
+    rootPrefix = '\\\\';
+  }
   const cleaned: string[] = [];
-  for (let i = 0; i < parts.length; i += 1) {
-    let part = parts[i] ?? '';
-    if (!part) continue;
-    if (i > 0) part = part.replace(/^[/\\]+/, '');
-    if (i < parts.length - 1) part = part.replace(/[/\\]+$/, '');
+  for (let i = startIndex; i < nonEmpty.length; i += 1) {
+    let part = nonEmpty[i]!;
+    part = part.replace(/^[/\\]+/, '').replace(/[/\\]+$/, '');
     if (part) cleaned.push(part);
+  }
+  if (cleaned.length === 0) return rootPrefix;
+  if (rootPrefix === '\\' || rootPrefix === '/' || rootPrefix === '\\\\' || /^[a-zA-Z]:\\$/.test(rootPrefix)) {
+    return `${rootPrefix}${cleaned.join(sep)}`;
   }
   return cleaned.join(sep);
 }
@@ -346,26 +366,51 @@ export function resolveExternalMcpEndpoint(
   return joinWithSep('/', [normalizeDiscoveryDirPath(dir), `${sourceId}.sock`]);
 }
 
-/** Strip ASCII control characters, collapse whitespace edges, and cap by UTF-16 code units. */
+/**
+ * Strip ASCII control characters (turning tabs/CR/LF into single spaces, dropping all other control chars),
+ * trim surrounding spaces, and truncate cleanly to `maxUtf16Units` (matching Rust `sanitize_utf16_text`
+ * in `crates/imcodes-edge/src/external_mcp.rs` code-unit for code-unit).
+ */
 export function sanitizeUtf16Text(raw: string, maxUtf16Units: number): string {
-  let cleaned = '';
-  for (let i = 0; i < raw.length; i += 1) {
-    const code = raw.charCodeAt(i);
+  let out = '';
+  let units = 0;
+  for (const ch of raw) {
+    const code = ch.codePointAt(0) ?? 0;
     if (code < 0x20 || code === 0x7f) {
-      cleaned += ' ';
-    } else {
-      cleaned += raw[i];
+      if ((ch === '\t' || ch === '\r' || ch === '\n') && out.length > 0 && !out.endsWith(' ')) {
+        if (units + 1 > maxUtf16Units) break;
+        out += ' ';
+        units += 1;
+      }
+      continue;
     }
+    if (ch === ' ' && out.length === 0) {
+      continue;
+    }
+    const chUnits = ch.length;
+    if (units + chUnits > maxUtf16Units) break;
+    out += ch;
+    units += chUnits;
   }
-  const trimmed = cleaned.trim();
-  if (trimmed.length <= maxUtf16Units) return trimmed;
-  let end = maxUtf16Units;
-  // Avoid splitting a UTF-16 surrogate pair at the truncation boundary.
-  if (end > 0) {
-    const prev = trimmed.charCodeAt(end - 1);
-    if (prev >= 0xd800 && prev <= 0xdbff) end -= 1;
+  while (out.endsWith(' ')) {
+    out = out.slice(0, -1);
   }
-  return trimmed.slice(0, end).trim();
+  return out;
+}
+
+/** Produce a bounded, secret-safe error code suitable for logs and CLI error output. */
+export function sanitizeExternalMcpErrorCode(err: unknown, fallback = 'external_mcp_error'): string {
+  const raw = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+  const head = raw.split(/[\s:]/, 1)[0]?.trim() ?? '';
+  if (/^[a-zA-Z0-9._-]{1,64}$/.test(head)) {
+    return head;
+  }
+  return fallback;
+}
+
+/** Canonical byte-exact serializer shared by `validateExternalMcpRegistration` and disk writers. */
+export function serializeExternalMcpRegistration(registration: ExternalMcpRegistration): string {
+  return JSON.stringify(registration);
 }
 
 function validateGroupAliases(rawAliases: unknown): ExternalMcpValidationResult<string[] | undefined> {
@@ -583,7 +628,7 @@ export function validateExternalMcpRegistration(
     return { ok: false, error: 'registration_invalid_transport_type' };
   }
 
-  const serialized = JSON.stringify({
+  const normalized: ExternalMcpRegistration = {
     version: EXTERNAL_MCP_PROTOCOL_VERSION,
     sourceId,
     groupId,
@@ -592,23 +637,14 @@ export function validateExternalMcpRegistration(
     ...(accessClass ? { accessClass } : {}),
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     transport,
-  });
-  if (utf8ByteLength(serialized) > EXTERNAL_MCP_MAX_REGISTRATION_BYTES) {
+  };
+  if (utf8ByteLength(serializeExternalMcpRegistration(normalized)) > EXTERNAL_MCP_MAX_REGISTRATION_BYTES) {
     return { ok: false, error: 'registration_too_large' };
   }
 
   return {
     ok: true,
-    value: {
-      version: EXTERNAL_MCP_PROTOCOL_VERSION,
-      sourceId,
-      groupId,
-      groupSummary,
-      ...(aliases.value ? { groupAliases: aliases.value } : {}),
-      ...(accessClass ? { accessClass } : {}),
-      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-      transport,
-    },
+    value: normalized,
   };
 }
 

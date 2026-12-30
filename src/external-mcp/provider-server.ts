@@ -2,6 +2,7 @@ import { chmod, lstat } from 'node:fs/promises';
 import * as net from 'node:net';
 import {
   EXTERNAL_MCP_ACCESS_CLASS,
+  EXTERNAL_MCP_DEFAULT_TIMEOUT_MS,
   EXTERNAL_MCP_GROUP_ID_PATTERN,
   EXTERNAL_MCP_MAX_ERROR_LENGTH,
   EXTERNAL_MCP_MAX_RESULT_BYTES,
@@ -19,12 +20,14 @@ import {
 import {
   EXTERNAL_MCP_LOCAL_METHOD,
   EXTERNAL_MCP_MAX_CONCURRENT_INVOKES,
+  EXTERNAL_MCP_MAX_DESCRIPTOR_BYTES,
   EXTERNAL_MCP_MAX_REQUEST_BYTES,
   isValidExternalMcpLocalRpcId,
   normalizeExternalMcpInputSchema,
   resolveExternalMcpDescriptorPath,
   resolveExternalMcpDir,
   resolveExternalMcpEndpoint,
+  sanitizeExternalMcpErrorCode,
   validateExternalMcpDescriptor,
   type ExternalMcpDescriptor,
 } from '../../shared/external-mcp-local.js';
@@ -35,9 +38,15 @@ import {
 import {
   ensureSecureExternalMcpDir,
   getCurrentUnixUid,
-  unlinkIfNotSymlink,
+  getFileIdentity,
+  isPidAliveOnHost,
+  probeLocalIpcEndpointLive,
+  readBoundedRegularFileNoFollow,
+  unlinkIfMatchesIdentity,
   writeAtomicSecureFile,
+  type FileIdentity,
 } from './fs-security.js';
+import { createBoundedNdjsonLineReader } from './ndjson-reader.js';
 
 export interface ExternalMcpToolCallContext {
   toolName: string;
@@ -68,6 +77,8 @@ export interface ExternalMcpProviderOptions {
   groupSummary: string;
   groupAliases?: string[];
   tools: ExternalMcpProviderToolDefinition[];
+  /** Upper bound / default timeout in ms enforced for tool calls on this provider. */
+  timeoutMs?: number;
   /** Override the canonical discovery directory (defaults to `resolveExternalMcpDir()`). */
   dir?: string;
   /** Optional hook called when `stop()` finishes closing IPC resources. */
@@ -88,6 +99,24 @@ export interface ExternalMcpProviderHandle {
 }
 
 const utf8Encoder = new TextEncoder();
+const endpointLocks = new Map<string, Promise<void>>();
+
+async function withEndpointLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const previous = endpointLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => { release = resolve; });
+  const tail = previous.then(() => current);
+  endpointLocks.set(key, tail);
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (endpointLocks.get(key) === tail) {
+      endpointLocks.delete(key);
+    }
+  }
+}
 
 function byteLen(text: string): number {
   return utf8Encoder.encode(text).byteLength;
@@ -178,7 +207,8 @@ function formatSuccessPayload(id: string, result: unknown): string {
  *
  * Publishes `<dir>/<sourceId>.json` and listens on the derived local IPC endpoint
  * (`\\.\pipe\imcodes-ext-mcp-<sourceId>` on Windows, `<dir>/<sourceId>.sock` on Unix).
- * Works identically with both controlled nodes (`imcodes-edge`) and local FULL daemons.
+ * Serializes binding per endpoint, refuses to steal live endpoints, recovers only confirmed
+ * dead stale sockets, and removes only files matching this instance's exact `(dev, ino)`.
  */
 export async function createExternalMcpProvider(
   options: ExternalMcpProviderOptions,
@@ -196,6 +226,8 @@ export async function createExternalMcpProvider(
   if (!resolvedDir) {
     throw new Error('external_mcp_discovery_disabled');
   }
+
+  const providerTimeoutMs = clampExternalMcpTimeoutMs(options.timeoutMs ?? EXTERNAL_MCP_DEFAULT_TIMEOUT_MS);
 
   const descriptorCandidate: ExternalMcpDescriptor = {
     version: EXTERNAL_MCP_PROTOCOL_VERSION,
@@ -221,27 +253,12 @@ export async function createExternalMcpProvider(
   if (!descriptorPath || !endpoint) {
     throw new Error('external_mcp_endpoint_derivation_failed');
   }
-
-  // On Unix, clear a stale socket strictly if it is a non-symlink socket owned by this UID.
-  if (process.platform !== 'win32') {
-    try {
-      const st = await lstat(endpoint);
-      if (st.isSymbolicLink() || !st.isSocket()) {
-        throw new Error('external_mcp_socket_path_insecure');
-      }
-      const uid = getCurrentUnixUid();
-      if (uid !== null && st.uid !== uid) {
-        throw new Error('external_mcp_socket_wrong_owner');
-      }
-      await unlinkIfNotSymlink(endpoint, 'socket');
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code;
-      if (code !== 'ENOENT') throw err;
-    }
-  }
+  const lockKey = `${dir}::${descriptor.sourceId}`;
 
   let activeInvokes = 0;
   let stopped = false;
+  let ownedSocketIdentity: FileIdentity | null = null;
+  let ownedDescriptorIdentity: FileIdentity | null = null;
   const inflightControllers = new Set<AbortController>();
   const sockets = new Set<net.Socket>();
 
@@ -302,7 +319,10 @@ export async function createExternalMcpProvider(
         return formatErrorPayload(id, 'too_many_concurrent_invokes');
       }
 
-      const timeoutMs = clampExternalMcpTimeoutMs(p.timeoutMs);
+      const requestedTimeoutMs = p.timeoutMs === undefined
+        ? providerTimeoutMs
+        : clampExternalMcpTimeoutMs(p.timeoutMs);
+      const timeoutMs = Math.min(providerTimeoutMs, requestedTimeoutMs);
       const controller = new AbortController();
       inflightControllers.add(controller);
       activeInvokes += 1;
@@ -328,8 +348,7 @@ export async function createExternalMcpProvider(
         });
         return formatSuccessPayload(id, result);
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        return formatErrorPayload(id, message);
+        return formatErrorPayload(id, sanitizeExternalMcpErrorCode(err, 'tool_call_failed'));
       } finally {
         if (timer) clearTimeout(timer);
         inflightControllers.delete(controller);
@@ -342,7 +361,7 @@ export async function createExternalMcpProvider(
 
   const server = net.createServer((socket) => {
     sockets.add(socket);
-    let buffer = '';
+    const lineReader = createBoundedNdjsonLineReader(EXTERNAL_MCP_MAX_REQUEST_BYTES);
     let queue: Promise<void> = Promise.resolve();
 
     const writeSafe = (payload: string) => {
@@ -355,19 +374,14 @@ export async function createExternalMcpProvider(
       }
     };
 
-    socket.on('data', (chunk) => {
-      buffer += chunk.toString('utf8');
-      if (byteLen(buffer) > EXTERNAL_MCP_MAX_REQUEST_BYTES + 1 && !buffer.includes('\n')) {
+    socket.on('data', (chunk: Buffer) => {
+      const { lines, overflowed } = lineReader.push(chunk);
+      if (overflowed) {
         writeSafe(formatErrorPayload('unknown', 'request_too_large'));
         socket.destroy();
-        buffer = '';
         return;
       }
-      let newlineIdx: number;
-      while ((newlineIdx = buffer.indexOf('\n')) !== -1) {
-        const line = buffer.slice(0, newlineIdx).replace(/\r$/, '');
-        buffer = buffer.slice(newlineIdx + 1);
-        if (!line.trim()) continue;
+      for (const line of lines) {
         queue = queue.then(async () => {
           const reply = await handleRequestLine(line);
           writeSafe(reply);
@@ -385,39 +399,82 @@ export async function createExternalMcpProvider(
     });
   });
 
-  await new Promise<void>((resolve, reject) => {
-    const onError = (err: Error) => {
-      server.removeListener('listening', onListening);
-      reject(err);
-    };
-    const onListening = () => {
-      server.removeListener('error', onError);
-      resolve();
-    };
-    server.once('error', onError);
-    server.once('listening', onListening);
-    server.listen(endpoint);
-  });
-
-  if (process.platform !== 'win32') {
-    try {
-      await chmod(endpoint, 0o600);
-    } catch {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-      await unlinkIfNotSymlink(endpoint, 'socket');
-      throw new Error('external_mcp_socket_chmod_failed');
+  await withEndpointLock(lockKey, async () => {
+    // Reject if a live listener already owns this endpoint.
+    const liveProbe = await probeLocalIpcEndpointLive(endpoint);
+    if (liveProbe === 'live') {
+      throw new Error('external_mcp_endpoint_already_in_use');
     }
-  }
 
-  try {
-    await writeAtomicSecureFile(descriptorPath, `${JSON.stringify(descriptor)}\n`);
-  } catch (err) {
-    await new Promise<void>((resolve) => server.close(() => resolve()));
     if (process.platform !== 'win32') {
-      await unlinkIfNotSymlink(endpoint, 'socket');
+      try {
+        const st = await lstat(endpoint, { bigint: true });
+        if (st.isSymbolicLink() || !st.isSocket()) {
+          throw new Error('external_mcp_socket_path_insecure');
+        }
+        const uid = getCurrentUnixUid();
+        if (uid !== null && Number(st.uid) !== uid) {
+          throw new Error('external_mcp_socket_wrong_owner');
+        }
+        if (liveProbe === 'unknown') {
+          throw new Error('external_mcp_endpoint_already_in_use');
+        }
+        await unlinkIfMatchesIdentity(endpoint, 'socket', { dev: st.dev, ino: st.ino });
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code !== 'ENOENT') throw err;
+      }
+    } else if (liveProbe === 'unknown') {
+      // Check descriptor PID liveness on Windows when pipe probe is indeterminate.
+      const existingDesc = await readBoundedRegularFileNoFollow(descriptorPath, EXTERNAL_MCP_MAX_DESCRIPTOR_BYTES, null);
+      if (existingDesc.ok) {
+        try {
+          const valid = validateExternalMcpDescriptor(JSON.parse(existingDesc.bytes.toString('utf8')));
+          if (valid.ok && valid.value.pid !== process.pid && isPidAliveOnHost(valid.value.pid)) {
+            throw new Error('external_mcp_endpoint_already_in_use');
+          }
+        } catch (err) {
+          if (err instanceof Error && err.message === 'external_mcp_endpoint_already_in_use') throw err;
+        }
+      }
     }
-    throw err;
-  }
+
+    await new Promise<void>((resolve, reject) => {
+      const onError = (err: Error) => {
+        server.removeListener('listening', onListening);
+        reject(err);
+      };
+      const onListening = () => {
+        server.removeListener('error', onError);
+        resolve();
+      };
+      server.once('error', onError);
+      server.once('listening', onListening);
+      server.listen(endpoint);
+    });
+
+    if (process.platform !== 'win32') {
+      try {
+        await chmod(endpoint, 0o600);
+        ownedSocketIdentity = await getFileIdentity(endpoint, 'socket');
+      } catch {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        await unlinkIfMatchesIdentity(endpoint, 'socket', ownedSocketIdentity);
+        throw new Error('external_mcp_socket_chmod_failed');
+      }
+    }
+
+    try {
+      await writeAtomicSecureFile(descriptorPath, `${JSON.stringify(descriptor)}\n`);
+      ownedDescriptorIdentity = await getFileIdentity(descriptorPath, 'file');
+    } catch (err) {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      if (process.platform !== 'win32') {
+        await unlinkIfMatchesIdentity(endpoint, 'socket', ownedSocketIdentity);
+      }
+      throw err;
+    }
+  });
 
   const stop = async (): Promise<void> => {
     if (stopped) return;
@@ -426,17 +483,21 @@ export async function createExternalMcpProvider(
       try { controller.abort(new Error('provider_stopped')); } catch { /* ignore */ }
     }
     inflightControllers.clear();
-    await unlinkIfNotSymlink(descriptorPath, 'file');
     for (const socket of sockets) {
       try { socket.destroy(); } catch { /* ignore */ }
     }
     sockets.clear();
-    await new Promise<void>((resolve) => {
-      server.close(() => resolve());
+    await withEndpointLock(lockKey, async () => {
+      await unlinkIfMatchesIdentity(descriptorPath, 'file', ownedDescriptorIdentity);
+      ownedDescriptorIdentity = null;
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+      if (process.platform !== 'win32') {
+        await unlinkIfMatchesIdentity(endpoint, 'socket', ownedSocketIdentity);
+        ownedSocketIdentity = null;
+      }
     });
-    if (process.platform !== 'win32') {
-      await unlinkIfNotSymlink(endpoint, 'socket');
-    }
     await options.onClose?.();
   };
 
