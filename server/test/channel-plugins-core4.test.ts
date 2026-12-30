@@ -527,6 +527,12 @@ describe('DingTalk server plugin', () => {
     // Mock HTTP token cache + expired token refresh + DM/group + sessionWebhook + downloadCode + media upload + interactive card round-trip
     let tokCalls = 0;
     let sendCalls = 0;
+    let uploadCalls = 0;
+    let uploadFailMode: 'none' | 'once' | 'always' = 'once';
+    let hookFailChunk2 = false;
+    const hookTexts: string[] = [];
+    const openApiTexts: string[] = [];
+    let createCardCalls = 0;
     let capturedCardPayload: Record<string, unknown> | null = null;
     const mock = await startMockHttp((req, res) => {
       if (req.url.includes('/v1.0/oauth2/accessToken')) {
@@ -541,12 +547,25 @@ describe('DingTalk server plugin', () => {
         return;
       }
       if (req.url.includes('/media/upload')) {
+        uploadCalls += 1;
+        if (uploadFailMode === 'always' || (uploadFailMode === 'once' && uploadCalls === 1)) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ errcode: 40014, errmsg: 'invalid access_token' }));
+          return;
+        }
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ errcode: 0, media_id: 'dt_med_99' }));
         return;
       }
       if (req.url.includes('/v1.0/card/instances/createAndDeliver')) {
-        capturedCardPayload = JSON.parse(req.body) as Record<string, unknown>;
+        createCardCalls += 1;
+        const parsed = JSON.parse(req.body) as Record<string, unknown>;
+        if (parsed.cardTemplateId !== 'tpl_real_123') {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ code: 'InvalidTemplateId' }));
+          return;
+        }
+        capturedCardPayload = parsed;
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ processQueryKey: 'card_out_1' }));
         return;
@@ -558,6 +577,10 @@ describe('DingTalk server plugin', () => {
       }
       if (req.url.includes('/v1.0/robot/oToMessages/batchSend')) {
         sendCalls += 1;
+        const body = JSON.parse(req.body) as { msgKey?: string; msgParam?: string };
+        if (body.msgKey === 'sampleMarkdown' && body.msgParam) {
+          openApiTexts.push(String(JSON.parse(body.msgParam).text ?? ''));
+        }
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ processQueryKey: `oto_${sendCalls}` }));
         return;
@@ -574,7 +597,13 @@ describe('DingTalk server plugin', () => {
         return;
       }
       if (req.url.includes('/session-hook')) {
+        const payload = JSON.parse(req.body) as { text?: { content?: string }; markdown?: { text?: string } };
+        hookTexts.push(payload.text?.content ?? payload.markdown?.text ?? '');
         res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (hookFailChunk2 && hookTexts.length === 2) {
+          res.end(JSON.stringify({ errcode: 310000, errmsg: 'rate_limit' }));
+          return;
+        }
         res.end(JSON.stringify({ errcode: 0 }));
         return;
       }
@@ -587,8 +616,16 @@ describe('DingTalk server plugin', () => {
     });
 
     try {
+      // Manifest declares optional cardTemplateId field for dynamic Web form
+      const tplField = plugin.manifest.configFields.find((f) => f.key === 'cardTemplateId');
+      expect(tplField).toBeDefined();
+      expect(tplField!.helpFallback).toContain('imcodesApprovalToken');
+      expect(validateBotConfigAgainstManifest(plugin.manifest, CHANNEL_TRANSPORTS.WEBHOOK, {
+        clientId: 'cid_B', clientSecret: 'sec_B', cardTemplateId: 'tpl_real_123',
+      }).ok).toBe(true);
+
       const apiCtxA = makeCtx('dingtalk', CHANNEL_TRANSPORTS.WEBHOOK, { clientId: 'cid_A', clientSecret: 'sec_A', apiBaseUrl: mock.baseUrl }, 'dt-A');
-      const apiCtxB = makeCtx('dingtalk', CHANNEL_TRANSPORTS.WEBHOOK, { clientId: 'cid_B', clientSecret: 'sec_B', apiBaseUrl: mock.baseUrl }, 'dt-B');
+      const apiCtxB = makeCtx('dingtalk', CHANNEL_TRANSPORTS.WEBHOOK, { clientId: 'cid_B', clientSecret: 'sec_B', cardTemplateId: 'tpl_real_123', apiBaseUrl: mock.baseUrl }, 'dt-B');
       expect((await plugin.sendOutbound({ pluginId: 'dingtalk', botId: 'dt-A', channelId: 'open_1', text: 'hi' }, apiCtxA)).ok).toBe(true);
       expect(tokCalls).toBe(2); // refreshed once after 401
 
@@ -609,14 +646,27 @@ describe('DingTalk server plugin', () => {
       expect((await plugin.sendOutbound({ pluginId: 'dingtalk', botId: 'dt-A', channelId: 'dm_1', text: 'got your pdf' }, apiCtxA)).ok).toBe(true);
       expect(mock.requests.some((r) => r.url.includes('/session-hook'))).toBe(true);
 
-      // P0 #2: Pure attachment outbound uploads via /media/upload and uses DM oToMessages/batchSend (NOT groupMessages/send)
+      // P0 #2 (Round 2): Pure attachment upload hits 40014 once -> refreshes token once, rebuilds multipart, succeeds on retry
+      const tokBeforeUpload = tokCalls;
       const pureFileRes = await plugin.sendOutbound({
         pluginId: 'dingtalk', botId: 'dt-A', channelId: 'dm_1', text: '',
         attachments: [{ name: 'out.txt', contentBase64: Buffer.from('hello-file').toString('base64'), mimeType: 'text/plain' }],
       }, apiCtxA);
       expect(pureFileRes.ok).toBe(true);
-      expect(mock.requests.some((r) => r.url.includes('/media/upload') && r.url.includes('type=file'))).toBe(true);
+      expect(uploadCalls).toBe(2);
+      expect(tokCalls).toBe(tokBeforeUpload + 1);
       expect(mock.requests.some((r) => r.url.includes('/v1.0/robot/oToMessages/batchSend'))).toBe(true);
+
+      // Consecutive 40014 stops after 2 attempts
+      uploadFailMode = 'always';
+      uploadCalls = 0;
+      const failUp = await plugin.sendOutbound({
+        pluginId: 'dingtalk', botId: 'dt-A', channelId: 'dm_1', text: '',
+        attachments: [{ name: 'out2.txt', contentBase64: Buffer.from('hello').toString('base64'), mimeType: 'text/plain' }],
+      }, apiCtxA);
+      expect(failUp).toEqual({ ok: false, error: 'dingtalk_media_upload_failed' });
+      expect(uploadCalls).toBe(2);
+      uploadFailMode = 'none';
 
       // Text + image attachment outbound uploads image and sends both
       const mixedRes = await plugin.sendOutbound({
@@ -626,13 +676,30 @@ describe('DingTalk server plugin', () => {
       expect(mixedRes.ok).toBe(true);
       expect(mock.requests.some((r) => r.url.includes('/media/upload') && r.url.includes('type=image'))).toBe(true);
 
-      // P0 #3: sendApprovalCard emits interactive card with per-option token & optionIndex; feed captured button params back into normalizeApprovalAction!
+      // P0 #3 (Round 2): 3-chunk sessionWebhook where chunk 2 returns HTTP 200 errcode 310000 -> fallback sends chunk 2 & 3 ONLY (chunk 1 NOT duplicated!)
+      hookTexts.length = 0;
+      openApiTexts.length = 0;
+      hookFailChunk2 = true;
+      const c1 = '1'.repeat(3900);
+      const c2 = '2'.repeat(3900);
+      const c3 = '3'.repeat(100);
+      const partialRes = await plugin.sendOutbound({
+        pluginId: 'dingtalk', botId: 'dt-A', channelId: 'dm_1', text: `${c1}\n${c2}\n${c3}`,
+      }, apiCtxA);
+      expect(partialRes.ok).toBe(true);
+      expect(hookTexts).toEqual([c1, c2]); // chunk 3 NOT sent to failed webhook
+      expect(openApiTexts).toEqual([c2, c3]); // chunk 1 NOT duplicated on OpenAPI
+      hookFailChunk2 = false;
+
+      // P0 #1 (Round 2): Configured cardTemplateId calls createAndDeliver (strictly matched by mock) & round-trips button click
+      const tokBeforeB = tokCalls;
       expect((await plugin.sendApprovalCard!({
         token: 'dt-card-rt', pluginId: 'dingtalk', botId: 'dt-B', channelId: 'open_2',
         question: 'Approve?', options: ['Go', 'Wait'], recommendedIndex: 0, expiresAt: Date.now() + 60_000,
       }, apiCtxB)).ok).toBe(true);
-      expect(tokCalls).toBe(3); // isolated per bot/clientId
+      expect(tokCalls).toBe(tokBeforeB + 1); // isolated per bot/clientId
       expect(capturedCardPayload).not.toBeNull();
+      expect(capturedCardPayload!.cardTemplateId).toBe('tpl_real_123');
       const paramMap = (capturedCardPayload!.cardData as { cardParamMap: { buttons: string } }).cardParamMap;
       const buttons = JSON.parse(paramMap.buttons) as Array<{ recommended: boolean; params: { imcodesApprovalToken: string; optionIndex: number } }>;
       expect(buttons[0]).toMatchObject({ recommended: true, params: { imcodesApprovalToken: 'dt-card-rt', optionIndex: 0 } });
@@ -645,6 +712,14 @@ describe('DingTalk server plugin', () => {
         cardPrivateData: { params: buttons[1]!.params },
       }), apiCtxB);
       expect(roundTripAction).toMatchObject({ token: 'dt-card-rt', optionIndex: 1, channelId: 'open_2', senderId: 'staff_reviewer' });
+
+      // Empty cardTemplateId explicitly skips createAndDeliver and falls back to sampleActionCard2 numbered card
+      const prevCreateCalls = createCardCalls;
+      expect((await plugin.sendApprovalCard!({
+        token: 'dt-card-fallback', pluginId: 'dingtalk', botId: 'dt-A', channelId: 'open_2',
+        question: 'Fallback?', options: ['Yes', 'No'], expiresAt: Date.now() + 60_000,
+      }, apiCtxA)).ok).toBe(true);
+      expect(createCardCalls).toBe(prevCreateCalls);
 
       const hookCtx = makeCtx('dingtalk', CHANNEL_TRANSPORTS.OUTBOUND_ONLY, {
         webhookUrl: `${mock.baseUrl}/robot/send?access_token=abc`,

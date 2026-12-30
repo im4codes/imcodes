@@ -113,7 +113,7 @@ export function buildDingTalkApprovalCardPayload(card: ChannelApprovalCard): Rec
 
 export function buildDingTalkInteractiveCardPayload(
   card: ChannelApprovalCard,
-  opts: { callbackType: 'STREAM' | 'HTTP'; conversationType?: '1' | '2'; templateId?: string },
+  opts: { callbackType: 'STREAM' | 'HTTP'; conversationType?: '1' | '2'; templateId: string },
 ): Record<string, unknown> {
   const spaceType = opts.conversationType === '1' ? 'IM_ROBOT' : 'IM_GROUP';
   const buttons = card.options.slice(0, 6).map((opt, idx) => ({
@@ -123,7 +123,7 @@ export function buildDingTalkInteractiveCardPayload(
     params: { imcodesApprovalToken: card.token, optionIndex: idx },
   }));
   return {
-    cardTemplateId: opts.templateId || 'imcodes_approval_card.schema',
+    cardTemplateId: opts.templateId,
     outTrackId: card.token,
     callbackType: opts.callbackType,
     openSpaceId: `dtv1.card//${spaceType}.${card.channelId}`,
@@ -162,19 +162,29 @@ async function uploadDingTalkMedia(
   file: { name: string; bytes: Buffer; mimeType: string },
 ): Promise<{ kind: 'image' | 'file'; mediaId: string } | null> {
   const oapiBase = resolveDingTalkOapiBase(ctx.bot.config);
+  const apiBase = resolveDingTalkApiBase(ctx.bot.config);
+  const clientId = (ctx.bot.config.clientId ?? ctx.bot.config.appKey ?? '').trim();
   const fetchImpl = ctx.fetchImpl ?? fetch;
   const kind: 'image' | 'file' = file.mimeType.startsWith('image/') ? 'image' : 'file';
-  const token = await getAccessToken(ctx);
-  const form = new FormData();
-  form.append('media', new Blob([new Uint8Array(file.bytes)], { type: file.mimeType }), file.name);
-  const res = await fetchImpl(`${oapiBase}/media/upload?access_token=${encodeURIComponent(token)}&type=${kind}`, {
-    method: 'POST',
-    body: form,
-    signal: AbortSignal.timeout(15_000),
-  });
-  const json = (await res.json().catch(() => ({}))) as { errcode?: number; media_id?: string };
-  if (!res.ok || (json.errcode !== undefined && json.errcode !== 0) || !json.media_id) return null;
-  return { kind, mediaId: json.media_id };
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const token = await getAccessToken(ctx, attempt === 1);
+    const form = new FormData();
+    form.append('media', new Blob([new Uint8Array(file.bytes)], { type: file.mimeType }), file.name);
+    const res = await fetchImpl(`${oapiBase}/media/upload?access_token=${encodeURIComponent(token)}&type=${kind}`, {
+      method: 'POST',
+      body: form,
+      signal: AbortSignal.timeout(15_000),
+    });
+    const json = (await res.json().catch(() => ({}))) as { errcode?: number; media_id?: string };
+    const code = json.errcode !== undefined ? String(json.errcode) : '';
+    if (attempt === 0 && (res.status === 401 || EXPIRED_ERROR_CODES.has(code))) {
+      tokenCache.delete(`${ctx.bot.botId}\0${clientId}\0${apiBase}`);
+      continue;
+    }
+    if (!res.ok || (json.errcode !== undefined && json.errcode !== 0) || !json.media_id) return null;
+    return { kind, mediaId: json.media_id };
+  }
+  return null;
 }
 
 async function sendDingTalkOpenApiMessage(
@@ -304,39 +314,12 @@ export const dingtalkChannelPlugin: ServerChannelPlugin = {
     supportsApprovalCards: true,
     supportsAttachments: true,
     configFields: [
-      {
-        key: 'clientId',
-        labelKey: 'channels.field_dingtalk_client_id',
-        labelFallback: 'Client ID (AppKey)',
-        type: CHANNEL_FIELD_TYPES.STRING,
-        requiredForTransports: [CHANNEL_TRANSPORTS.LONG_CONN, CHANNEL_TRANSPORTS.WEBHOOK],
-      },
-      {
-        key: 'clientSecret',
-        labelKey: 'channels.field_dingtalk_client_secret',
-        labelFallback: 'Client Secret (AppSecret)',
-        type: CHANNEL_FIELD_TYPES.SECRET,
-        requiredForTransports: [CHANNEL_TRANSPORTS.LONG_CONN, CHANNEL_TRANSPORTS.WEBHOOK],
-      },
-      {
-        key: 'robotCode',
-        labelKey: 'channels.field_dingtalk_robot_code',
-        labelFallback: 'Robot Code',
-        type: CHANNEL_FIELD_TYPES.STRING,
-      },
-      {
-        key: 'webhookUrl',
-        labelKey: 'channels.field_webhook_url',
-        labelFallback: 'Custom Group Robot Webhook URL',
-        type: CHANNEL_FIELD_TYPES.URL,
-        requiredForTransports: [CHANNEL_TRANSPORTS.OUTBOUND_ONLY],
-      },
-      {
-        key: 'webhookSecret',
-        labelKey: 'channels.field_webhook_secret',
-        labelFallback: 'Custom Robot Signing Secret',
-        type: CHANNEL_FIELD_TYPES.SECRET,
-      },
+      { key: 'clientId', labelKey: 'channels.field_dingtalk_client_id', labelFallback: 'Client ID (AppKey)', type: CHANNEL_FIELD_TYPES.STRING, requiredForTransports: [CHANNEL_TRANSPORTS.LONG_CONN, CHANNEL_TRANSPORTS.WEBHOOK] },
+      { key: 'clientSecret', labelKey: 'channels.field_dingtalk_client_secret', labelFallback: 'Client Secret (AppSecret)', type: CHANNEL_FIELD_TYPES.SECRET, requiredForTransports: [CHANNEL_TRANSPORTS.LONG_CONN, CHANNEL_TRANSPORTS.WEBHOOK] },
+      { key: 'robotCode', labelKey: 'channels.field_dingtalk_robot_code', labelFallback: 'Robot Code', type: CHANNEL_FIELD_TYPES.STRING },
+      { key: 'cardTemplateId', labelKey: 'channels.field_dingtalk_card_template_id', labelFallback: 'Interactive Card Template ID', type: CHANNEL_FIELD_TYPES.STRING, helpKey: 'channels.help_dingtalk_card_template_id', helpFallback: 'Optional published interactive card template ID expecting cardParamMap {title, question, buttons, status, resultText} and button callback params {imcodesApprovalToken, optionIndex}. Leave empty to use numbered reply cards.' },
+      { key: 'webhookUrl', labelKey: 'channels.field_webhook_url', labelFallback: 'Custom Group Robot Webhook URL', type: CHANNEL_FIELD_TYPES.URL, requiredForTransports: [CHANNEL_TRANSPORTS.OUTBOUND_ONLY] },
+      { key: 'webhookSecret', labelKey: 'channels.field_webhook_secret', labelFallback: 'Custom Robot Signing Secret', type: CHANNEL_FIELD_TYPES.SECRET },
     ],
   },
 
@@ -498,23 +481,21 @@ export const dingtalkChannelPlugin: ServerChannelPlugin = {
       }
       if (!fullText) return lastRes;
 
-      // Prefer live sessionWebhook for text replies (works for both 1:1 and group chats without robotCode).
+      // Prefer live sessionWebhook; on first HTTP/business failure, fall back sequentially from the failed chunk only.
+      const chunks = splitChannelMessage(fullText, 4000);
+      let startIdx = 0;
       if (meta?.sessionWebhook && (meta.sessionWebhookExpiresAt ?? 0) > Date.now()) {
-        let allHookOk = true;
-        for (const chunk of splitChannelMessage(fullText, 4000)) {
+        for (; startIdx < chunks.length; startIdx += 1) {
           const payload = msg.markdown
-            ? { msgtype: 'markdown', markdown: { title: 'IM.codes', text: chunk } }
-            : { msgtype: 'text', text: { content: chunk } };
-          if (!await postSessionWebhook(fetchImpl, meta.sessionWebhook, payload)) {
-            allHookOk = false;
-            break;
-          }
+            ? { msgtype: 'markdown', markdown: { title: 'IM.codes', text: chunks[startIdx] } }
+            : { msgtype: 'text', text: { content: chunks[startIdx] } };
+          if (!await postSessionWebhook(fetchImpl, meta.sessionWebhook, payload)) break;
         }
-        if (allHookOk) return { ok: true };
+        if (startIdx >= chunks.length) return { ok: true };
       }
 
-      for (const chunk of splitChannelMessage(fullText, 4000)) {
-        lastRes = await sendDingTalkOpenApiMessage(ctx, msg.channelId, 'sampleMarkdown', { title: 'IM.codes', text: chunk }, meta);
+      for (let i = startIdx; i < chunks.length; i += 1) {
+        lastRes = await sendDingTalkOpenApiMessage(ctx, msg.channelId, 'sampleMarkdown', { title: 'IM.codes', text: chunks[i] }, meta);
         if (!lastRes.ok) return lastRes;
       }
       return lastRes;
@@ -537,17 +518,18 @@ export const dingtalkChannelPlugin: ServerChannelPlugin = {
       }
     }
     const meta = conversationCache.get(`${ctx.bot.botId}\0${card.channelId}`);
+    const templateId = (ctx.bot.config.cardTemplateId ?? '').trim();
     try {
-      const cardPayload = buildDingTalkInteractiveCardPayload(card, {
-        callbackType: ctx.bot.transport === CHANNEL_TRANSPORTS.LONG_CONN ? 'STREAM' : 'HTTP',
-        conversationType: meta?.conversationType,
-        templateId: ctx.bot.config.cardTemplateId,
-      });
-      const res = await dingtalkAuthorizedRequest(ctx, '/v1.0/card/instances/createAndDeliver', cardPayload);
-      if (res.ok) {
-        return { ok: true, externalMessageId: card.token };
+      if (templateId) {
+        const cardPayload = buildDingTalkInteractiveCardPayload(card, {
+          callbackType: ctx.bot.transport === CHANNEL_TRANSPORTS.LONG_CONN ? 'STREAM' : 'HTTP',
+          conversationType: meta?.conversationType,
+          templateId,
+        });
+        const res = await dingtalkAuthorizedRequest(ctx, '/v1.0/card/instances/createAndDeliver', cardPayload);
+        if (res.ok) return { ok: true, externalMessageId: card.token };
       }
-      // Fallback to action card text + numbered replies when tenant has no interactive card template.
+      // Numbered actionCard fallback when no published interactive cardTemplateId is configured (or create fails).
       return sendDingTalkOpenApiMessage(ctx, card.channelId, 'sampleActionCard2', {
         title: card.projectName ? `IM.codes 审批 · ${card.projectName}` : 'IM.codes 审批确认',
         text: formatChannelApprovalCardText(card),

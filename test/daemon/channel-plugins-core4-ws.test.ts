@@ -253,6 +253,12 @@ describe('Core 4 daemon long_conn plugins (real local ws + http mock servers)', 
     });
 
     let capturedStreamCard: Record<string, unknown> | null = null;
+    let tokCalls = 0;
+    let uploadCalls = 0;
+    let uploadFailMode: 'once' | 'always' | 'none' = 'once';
+    let hookFailChunk2 = false;
+    const hookTexts: string[] = [];
+    const openApiTexts: string[] = [];
     const httpMock = await startMockHttp((url, body, res) => {
       if (url.includes('/v1.0/gateway/connections/open')) {
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -260,8 +266,9 @@ describe('Core 4 daemon long_conn plugins (real local ws + http mock servers)', 
         return;
       }
       if (url.includes('/v1.0/oauth2/accessToken')) {
+        tokCalls += 1;
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ accessToken: 'dt_stream_tok', expireIn: 7200 }));
+        res.end(JSON.stringify({ accessToken: `dt_stream_tok_${tokCalls}`, expireIn: 7200 }));
         return;
       }
       if (url.includes('/v1.0/robot/messageFiles/download')) {
@@ -270,23 +277,45 @@ describe('Core 4 daemon long_conn plugins (real local ws + http mock servers)', 
         return;
       }
       if (url.includes('/media/upload')) {
+        uploadCalls += 1;
+        if (uploadFailMode === 'always' || (uploadFailMode === 'once' && uploadCalls === 1)) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ errcode: 40014, errmsg: 'invalid token' }));
+          return;
+        }
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ errcode: 0, media_id: 'dt_stream_med' }));
         return;
       }
       if (url.includes('/v1.0/robot/oToMessages/batchSend') || url.includes('/v1.0/robot/groupMessages/send')) {
+        const parsed = JSON.parse(body) as { msgKey?: string; msgParam?: string };
+        if (parsed.msgKey === 'sampleMarkdown' && parsed.msgParam) {
+          openApiTexts.push(String(JSON.parse(parsed.msgParam).text ?? ''));
+        }
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ processQueryKey: 'dt_msg_ok' }));
         return;
       }
       if (url.includes('/v1.0/card/instances/createAndDeliver')) {
-        capturedStreamCard = JSON.parse(body) as Record<string, unknown>;
+        const parsed = JSON.parse(body) as Record<string, unknown>;
+        if (parsed.cardTemplateId !== 'tpl_stream_123') {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ code: 'InvalidTemplateId' }));
+          return;
+        }
+        capturedStreamCard = parsed;
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ processQueryKey: 'dt_card_ok' }));
         return;
       }
       if (url.includes('/session-hook')) {
+        const payload = JSON.parse(body) as { text?: { content?: string }; markdown?: { text?: string } };
+        hookTexts.push(payload.text?.content ?? payload.markdown?.text ?? '');
         res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (hookFailChunk2 && hookTexts.length === 2) {
+          res.end(JSON.stringify({ errcode: 310000, errmsg: 'rate_limit' }));
+          return;
+        }
         res.end(JSON.stringify({ errcode: 0 }));
         return;
       }
@@ -302,6 +331,7 @@ describe('Core 4 daemon long_conn plugins (real local ws + http mock servers)', 
         makeBot(CHANNEL_BUILTIN_IDS.DINGTALK, {
           clientId: 'dt_cli',
           clientSecret: 'dt_sec',
+          cardTemplateId: 'tpl_stream_123',
           apiBaseUrl: httpMock.baseUrl,
         }, 'bot-dt-ws-1'),
         {
@@ -362,14 +392,42 @@ describe('Core 4 daemon long_conn plugins (real local ws + http mock servers)', 
       await waitFor(() => inbounds.length === 2);
       expect(inbounds[1]?.attachments).toEqual([{ name: 'stream-doc.pdf', url: 'https://files.dingtalk.test/stream-doc.pdf' }]);
 
-      // P0 #2: Pure attachment outbound uploads via /media/upload and sends via DM oToMessages/batchSend
+      // P0 #2 (Round 2): Pure attachment upload hits 40014 once -> refreshes token once, rebuilds multipart, succeeds
+      const tokBeforeUp = tokCalls;
       const upOnly = await inst.sendOutbound({
         pluginId: 'dingtalk', botId: 'bot-dt-ws-1', channelId: 'cid_dm', text: '',
         attachments: [{ name: 'out.txt', contentBase64: Buffer.from('stream-bytes').toString('base64'), mimeType: 'text/plain' }],
       });
       expect(upOnly.ok).toBe(true);
-      expect(httpMock.requests.some((r) => r.url.includes('/media/upload'))).toBe(true);
+      expect(uploadCalls).toBe(2);
+      expect(tokCalls).toBe(tokBeforeUp + 1);
       expect(httpMock.requests.some((r) => r.url.includes('/v1.0/robot/oToMessages/batchSend'))).toBe(true);
+
+      // Consecutive 40014 stops after 2 attempts
+      uploadFailMode = 'always';
+      uploadCalls = 0;
+      const upFail = await inst.sendOutbound({
+        pluginId: 'dingtalk', botId: 'bot-dt-ws-1', channelId: 'cid_dm', text: '',
+        attachments: [{ name: 'out2.txt', contentBase64: Buffer.from('stream-bytes').toString('base64'), mimeType: 'text/plain' }],
+      });
+      expect(upFail).toEqual({ ok: false, error: 'dingtalk_media_upload_failed' });
+      expect(uploadCalls).toBe(2);
+      uploadFailMode = 'none';
+
+      // P0 #3 (Round 2): 3-chunk sessionWebhook where chunk 2 returns HTTP 200 errcode 310000 -> fallback sends chunk 2 & 3 ONLY
+      hookTexts.length = 0;
+      openApiTexts.length = 0;
+      hookFailChunk2 = true;
+      const s1 = 'a'.repeat(3900);
+      const s2 = 'b'.repeat(3900);
+      const s3 = 'c'.repeat(100);
+      const partialRes = await inst.sendOutbound({
+        pluginId: 'dingtalk', botId: 'bot-dt-ws-1', channelId: 'cid1', text: `${s1}\n${s2}\n${s3}`,
+      });
+      expect(partialRes.ok).toBe(true);
+      expect(hookTexts).toEqual([s1, s2]);
+      expect(openApiTexts).toEqual([s2, s3]);
+      hookFailChunk2 = false;
 
       // P0 #3 + #4: sendApprovalCard emits per-option params; feed captured button back and verify neutral ACK (NOT approved!)
       const cardRes = await inst.sendApprovalCard!({

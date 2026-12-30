@@ -339,17 +339,40 @@ export const dingtalkLongConnPlugin: DaemonChannelPlugin = {
 
     const uploadMedia = async (file: { name: string; bytes: Buffer; mimeType: string }): Promise<{ kind: 'image' | 'file'; mediaId: string } | null> => {
       const kind: 'image' | 'file' = file.mimeType.startsWith('image/') ? 'image' : 'file';
-      const token = await getToken();
-      const form = new FormData();
-      form.append('media', new Blob([new Uint8Array(file.bytes)], { type: file.mimeType }), file.name);
-      const res = await fetchImpl(`${oapiBase}/media/upload?access_token=${encodeURIComponent(token)}&type=${kind}`, {
-        method: 'POST',
-        body: form,
-        signal: AbortSignal.timeout(15_000),
-      });
-      const json = (await res.json().catch(() => ({}))) as { errcode?: number; media_id?: string };
-      if (!res.ok || (json.errcode !== undefined && json.errcode !== 0) || !json.media_id) return null;
-      return { kind, mediaId: json.media_id };
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const token = await getToken(attempt === 1);
+        const form = new FormData();
+        form.append('media', new Blob([new Uint8Array(file.bytes)], { type: file.mimeType }), file.name);
+        const res = await fetchImpl(`${oapiBase}/media/upload?access_token=${encodeURIComponent(token)}&type=${kind}`, {
+          method: 'POST',
+          body: form,
+          signal: AbortSignal.timeout(15_000),
+        });
+        const json = (await res.json().catch(() => ({}))) as { errcode?: number; media_id?: string };
+        const code = json.errcode !== undefined ? String(json.errcode) : '';
+        if (attempt === 0 && (res.status === 401 || EXPIRED_CODES.has(code))) {
+          tokenCache.delete(cacheKey);
+          continue;
+        }
+        if (!res.ok || (json.errcode !== undefined && json.errcode !== 0) || !json.media_id) return null;
+        return { kind, mediaId: json.media_id };
+      }
+      return null;
+    };
+
+    const postSessionWebhook = async (url: string, payload: Record<string, unknown>): Promise<boolean> => {
+      try {
+        const res = await fetchImpl(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(10_000),
+        });
+        const data = (await res.json().catch(() => ({}))) as { errcode?: number };
+        return res.ok && (data.errcode === undefined || data.errcode === 0);
+      } catch {
+        return false;
+      }
     };
 
     return {
@@ -375,30 +398,20 @@ export const dingtalkLongConnPlugin: DaemonChannelPlugin = {
           }
         }
         if (!fullText) return lastRes;
+        const chunks = splitChannelMessage(fullText, 4000);
+        let startIdx = 0;
         const meta = convMetaMap.get(msg.channelId);
         if (meta?.sessionWebhook && (meta.sessionWebhookExpiresAt ?? 0) > Date.now()) {
-          let okAll = true;
-          for (const chunk of splitChannelMessage(fullText, 4000)) {
-            try {
-              const res = await fetchImpl(meta.sessionWebhook, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(
-                  msg.markdown
-                    ? { msgtype: 'markdown', markdown: { title: 'IM.codes', text: chunk } }
-                    : { msgtype: 'text', text: { content: chunk } },
-                ),
-                signal: AbortSignal.timeout(10_000),
-              });
-              if (!res.ok) okAll = false;
-            } catch {
-              okAll = false;
-            }
+          for (; startIdx < chunks.length; startIdx += 1) {
+            const payload = msg.markdown
+              ? { msgtype: 'markdown', markdown: { title: 'IM.codes', text: chunks[startIdx] } }
+              : { msgtype: 'text', text: { content: chunks[startIdx] } };
+            if (!await postSessionWebhook(meta.sessionWebhook, payload)) break;
           }
-          if (okAll) return { ok: true };
+          if (startIdx >= chunks.length) return { ok: true };
         }
-        for (const chunk of splitChannelMessage(fullText, 4000)) {
-          lastRes = await postOpenApi(msg.channelId, 'sampleMarkdown', { title: 'IM.codes', text: chunk });
+        for (let i = startIdx; i < chunks.length; i += 1) {
+          lastRes = await postOpenApi(msg.channelId, 'sampleMarkdown', { title: 'IM.codes', text: chunks[i] });
           if (!lastRes.ok) return lastRes;
         }
         return lastRes;
@@ -406,33 +419,36 @@ export const dingtalkLongConnPlugin: DaemonChannelPlugin = {
 
       async sendApprovalCard(card: ChannelApprovalCard): Promise<DaemonChannelSendResult> {
         const meta = convMetaMap.get(card.channelId);
-        const spaceType = meta?.conversationType === '1' ? 'IM_ROBOT' : 'IM_GROUP';
-        const buttons = card.options.slice(0, 6).map((opt, idx) => ({
-          text: `${card.recommendedIndex === idx ? '★ ' : ''}${opt}`.slice(0, 40),
-          index: idx,
-          recommended: card.recommendedIndex === idx,
-          params: { imcodesApprovalToken: card.token, optionIndex: idx },
-        }));
-        try {
-          const res = await apiJsonPost('/v1.0/card/instances/createAndDeliver', {
-            cardTemplateId: bot.config.cardTemplateId || 'imcodes_approval_card.schema',
-            outTrackId: card.token,
-            callbackType: 'STREAM',
-            openSpaceId: `dtv1.card//${spaceType}.${card.channelId}`,
-            ...(meta?.conversationType === '1'
-              ? { imRobotOpenSpaceModel: { supportForward: false } }
-              : { imGroupOpenSpaceModel: { supportForward: false } }),
-            cardData: {
-              cardParamMap: {
-                title: card.projectName ? `IM.codes 审批 · ${card.projectName}` : 'IM.codes 审批确认',
-                question: card.question,
-                buttons: JSON.stringify(buttons),
-                status: 'pending',
+        const templateId = (bot.config.cardTemplateId ?? '').trim();
+        if (templateId) {
+          const spaceType = meta?.conversationType === '1' ? 'IM_ROBOT' : 'IM_GROUP';
+          const buttons = card.options.slice(0, 6).map((opt, idx) => ({
+            text: `${card.recommendedIndex === idx ? '★ ' : ''}${opt}`.slice(0, 40),
+            index: idx,
+            recommended: card.recommendedIndex === idx,
+            params: { imcodesApprovalToken: card.token, optionIndex: idx },
+          }));
+          try {
+            const res = await apiJsonPost('/v1.0/card/instances/createAndDeliver', {
+              cardTemplateId: templateId,
+              outTrackId: card.token,
+              callbackType: 'STREAM',
+              openSpaceId: `dtv1.card//${spaceType}.${card.channelId}`,
+              ...(meta?.conversationType === '1'
+                ? { imRobotOpenSpaceModel: { supportForward: false } }
+                : { imGroupOpenSpaceModel: { supportForward: false } }),
+              cardData: {
+                cardParamMap: {
+                  title: card.projectName ? `IM.codes 审批 · ${card.projectName}` : 'IM.codes 审批确认',
+                  question: card.question,
+                  buttons: JSON.stringify(buttons),
+                  status: 'pending',
+                },
               },
-            },
-          });
-          if (res.ok) return { ok: true, externalMessageId: card.token };
-        } catch { /* fall through to actionCard2 fallback */ }
+            });
+            if (res.ok) return { ok: true, externalMessageId: card.token };
+          } catch { /* fall through to actionCard2 fallback */ }
+        }
         const title = card.projectName ? `IM.codes 审批 · ${card.projectName}` : 'IM.codes 审批确认';
         return postOpenApi(card.channelId, 'sampleActionCard2', {
           title,
