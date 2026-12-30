@@ -123,7 +123,12 @@ import type { ArmBrainDecisionFollowUp } from './brain-decision-followup.js';
 import { checkStaleBaseNotice } from './integration-drift.js';
 import { resolveTaskPairMaterial, verifyTaskPairRoundBase } from './material.js';
 import { formatPossibleSilentRevertWarning, inspectPossibleSilentRevert, isRewrittenHead } from './rebase-revert-guard.js';
-import { awaitTaskPairWorktreeProbes, trackTaskPairWorktreeProbe } from './worktree-probe-tracker.js';
+import {
+  awaitTaskPairWorktreeProbes,
+  isTaskPairWorkspaceCleanupActive,
+  runWithTaskPairWorkspaceCleanup,
+  trackTaskPairWorktreeProbe,
+} from './worktree-probe-tracker.js';
 import { applyBackCow, hasUnfinishedApplyBack, rollbackApplyBack, undoApplyBack } from './non-git.js';
 import { mergePairIntoProject } from './git-init.js';
 import {
@@ -462,6 +467,9 @@ export function refreshTaskPairWorkspaceHead(
   options?: { allowTerminal?: boolean },
 ): Promise<void> {
   const allowTerminal = options?.allowTerminal === true;
+  if (!allowTerminal && isTaskPairWorkspaceCleanupActive(project, taskId)) {
+    return Promise.resolve();
+  }
   const initialStored = getTaskPairStore().getPair(project, taskId);
   if (!allowTerminal && initialStored && isTerminalTaskPairStatus(initialStored.state.status)) {
     return Promise.resolve();
@@ -472,7 +480,7 @@ export function refreshTaskPairWorkspaceHead(
       const stored = store.getPair(project, taskId);
       const workspace = stored?.state.workspace;
       if (!stored || !workspace || workspace.kind !== 'worktree' || workspace.status === 'removed') return;
-      if (!allowTerminal && isTerminalTaskPairStatus(stored.state.status)) return;
+      if (!allowTerminal && (isTerminalTaskPairStatus(stored.state.status) || isTaskPairWorkspaceCleanupActive(project, taskId))) return;
       const material = await resolveTaskPairMaterial(stored.state);
       if (!material.head) return;
       const now = Date.now();
@@ -561,6 +569,15 @@ function queueRebaseWarning(
   material: Awaited<ReturnType<typeof resolveTaskPairMaterial>>,
   previousHead: string,
 ): void {
+  const store = getTaskPairStore();
+  const readActivePair = (): TaskPairState | undefined => {
+    const latest = store.getPair(project, taskId);
+    if (!latest || isTerminalTaskPairStatus(latest.state.status)) return undefined;
+    if (!latest.state.workspace || latest.state.workspace.status === 'removed') return undefined;
+    if (material.worktree && latest.state.workspace.path !== material.worktree) return undefined;
+    return latest.state;
+  };
+  if (!readActivePair()) return;
   void trackTaskPairWorktreeProbe(project, taskId, (async () => {
     const warning = formatPossibleSilentRevertWarning(await inspectPossibleSilentRevert({
       ...material,
@@ -569,10 +586,14 @@ function queueRebaseWarning(
       ownershipHead: previousHead,
     }));
     if (!warning) return;
-    if (pair.auditor && pair.auditor !== TASK_PAIR_NO_AUDITOR) {
-      await sendTaskPairMessage(pair.auditor, taskId, 'rebase-revert-warning', warning);
+    const beforeAuditor = readActivePair();
+    if (!beforeAuditor) return;
+    if (beforeAuditor.auditor && beforeAuditor.auditor !== TASK_PAIR_NO_AUDITOR) {
+      await sendTaskPairMessage(beforeAuditor.auditor, taskId, 'rebase-revert-warning', warning);
     }
-    await sendTaskPairMessage(pair.brain, taskId, 'rebase-revert-warning', warning);
+    const beforeBrain = readActivePair();
+    if (!beforeBrain) return;
+    await sendTaskPairMessage(beforeBrain.brain, taskId, 'rebase-revert-warning', warning);
   })().catch((error) => logger.warn({ err: error, taskId }, 'task-pair: rebase advisory failed')));
 }
 
@@ -1388,14 +1409,13 @@ export class TaskPairService {
     }
     if (stored && transition.effect === TASK_PAIR_INTEGRATION_DISMISSED_EFFECT && stored.state.workspace) {
       const dismissedTaskId = stored.state.taskId;
-      this.#track((async () => {
-        await awaitTaskPairWorktreeProbes(input.project, dismissedTaskId);
+      this.#track(runWithTaskPairWorkspaceCleanup(input.project, dismissedTaskId, async () => {
         await this.#stripClosedWorkspace(input.project, dismissedTaskId);
         const latest = store.getPair(input.project, dismissedTaskId);
         if (!latest?.state.workspace || !isTerminalTaskPairStatus(latest.state.status)) return;
         const releaseAt = Date.now();
         await this.#releaseEndedWorkspace(latest, releaseAt, taskPairWorkspaceRetentionMs(latest.state), false);
-      })().catch((error: unknown) => logger.warn({ err: error, taskId: dismissedTaskId }, 'task-pair: dismiss cleanup failed')));
+      }).catch((error: unknown) => logger.warn({ err: error, taskId: dismissedTaskId }, 'task-pair: dismiss cleanup failed')));
     }
     this.#emitEvent(input, taskId ?? input.marker.taskId, role, transition, stored?.state ?? existing?.state);
     const holdsAutoPickAuditor = input.suppressAutoPickAuditor
@@ -2832,38 +2852,37 @@ export class TaskPairService {
   }
 
   async #cleanupClosedWorkspace(project: string, taskId: string, now: number): Promise<void> {
-    // Drain daemon-owned advisory git probes first so subsequent final-head
-    // capture and active-process checks never race with earlier probes.
-    await awaitTaskPairWorktreeProbes(project, taskId);
-    const preRefresh = getTaskPairStore().getPair(project, taskId)?.state;
-    if (
-      preRefresh?.status === 'done'
-      && preRefresh.workspace?.kind === 'worktree'
-      && preRefresh.workspace.status !== 'removed'
-      && !preRefresh.material?.head
-    ) {
-      await refreshTaskPairWorkspaceHead(project, taskId, { allowTerminal: true });
+    await runWithTaskPairWorkspaceCleanup(project, taskId, async () => {
+      const preRefresh = getTaskPairStore().getPair(project, taskId)?.state;
+      if (
+        preRefresh?.status === 'done'
+        && preRefresh.workspace?.kind === 'worktree'
+        && preRefresh.workspace.status !== 'removed'
+        && (!preRefresh.material?.head || !preRefresh.workspace.lastHead)
+      ) {
+        await refreshTaskPairWorkspaceHead(project, taskId, { allowTerminal: true });
+        await awaitTaskPairWorktreeProbes(project, taskId);
+      }
+      // A non-git project's pair brings its work into the project first (git_init: merge; cow: checked copy-back).
+      await this.finishNonGitWorkspace(project, taskId);
+      // Defense-in-depth drain before stripping/sweeping so our own
+      // `git -C <worktree>` subprocesses never trip active-process checks.
       await awaitTaskPairWorktreeProbes(project, taskId);
-    }
-    // A non-git project's pair brings its work into the project first (git_init: merge; cow: checked copy-back).
-    await this.finishNonGitWorkspace(project, taskId);
-    // Defense-in-depth drain before stripping/sweeping so our own
-    // `git -C <worktree>` subprocesses never trip active-process checks.
-    await awaitTaskPairWorktreeProbes(project, taskId);
-    // After the deliverable copy: an `output=` path may live inside a directory
-    // that is about to be stripped.
-    const stripped = await this.#stripClosedWorkspace(project, taskId);
-    // CANCEL keeps its existing first-sweep semantics. If hygiene could not
-    // complete, leave the workspace for the normal retry path rather than
-    // allowing the immediate removal pass to skip that safety signal.
-    const latestStored = getTaskPairStore().getPair(project, taskId);
-    const latest = latestStored?.state;
-    if (!stripped || latest?.status !== 'done' || latest.workspace?.nonGit) return;
-    // A terminal transition is already serialized through the pair store. Run
-    // one bounded, fail-safe sweep now so clean merged worktrees do not wait
-    // for the hourly scheduler. Dirty/unmerged/locked/unknown workspaces still
-    // go through the same release gate and remain retained.
-    await this.sweepWorkspaces(now, { force: true, announceKept: false });
+      // After the deliverable copy: an `output=` path may live inside a directory
+      // that is about to be stripped.
+      const stripped = await this.#stripClosedWorkspace(project, taskId);
+      // CANCEL keeps its existing first-sweep semantics. If hygiene could not
+      // complete, leave the workspace for the normal retry path rather than
+      // allowing the immediate removal pass to skip that safety signal.
+      const latestStored = getTaskPairStore().getPair(project, taskId);
+      const latest = latestStored?.state;
+      if (!stripped || latest?.status !== 'done' || latest.workspace?.nonGit) return;
+      // A terminal transition is already serialized through the pair store. Run
+      // one bounded, fail-safe sweep now so clean merged worktrees do not wait
+      // for the hourly scheduler. Dirty/unmerged/locked/unknown workspaces still
+      // go through the same release gate and remain retained.
+      await this.sweepWorkspaces(now, { force: true, announceKept: false });
+    });
   }
 
   async #endWorkspaceRetention(project: string, taskId: string, now: number): Promise<void> {
@@ -3200,47 +3219,48 @@ export class TaskPairService {
     const pair = stored.state;
     const workspace = pair.workspace;
     if (!workspace || !isTerminalTaskPairStatus(pair.status)) return undefined;
-    await awaitTaskPairWorktreeProbes(stored.project, pair.taskId);
-    const refreshed = store.getPair(stored.project, pair.taskId)?.state;
-    if (!refreshed?.workspace || !isTerminalTaskPairStatus(refreshed.status)
-      || refreshed.workspace.endedAt !== workspace.endedAt) return undefined;
-    const releaseDeps = {
-      now,
-      ...(dryRun ? { dryRun: true } : {}),
-      ...(branchPatchCache ? { branchPatchCache } : {}),
-      beforeRemove: () => {
-        const currentStored = store.getPair(stored.project, pair.taskId);
-        const current = currentStored?.state;
-        return Boolean(current?.workspace
-          && (current.workspace.status === 'ended' || current.workspace.status === 'kept')
-          && isTerminalTaskPairStatus(current.status)
-          && current.workspace.endedAt === workspace.endedAt
-          && now - (current.workspace.endedAt ?? current.updatedAt) >= retentionMs);
-      },
-    };
-    const released = await releaseTaskPairWorkspace(refreshed, releaseDeps);
-    if (dryRun || released.action === 'absent' || released.action === 'skipped') return { released };
-    const latestStored = store.getPair(stored.project, pair.taskId);
-    const latest = latestStored?.state;
-    if (!latest?.workspace || latest.workspace.path !== workspace.path || latest.workspace.endedAt !== workspace.endedAt) return { released };
-    if (!latest.workspace || !isTerminalTaskPairStatus(latest.status)) return { released };
-    const firstKeep = released.action === 'kept' && latest.workspace.status !== 'kept';
-    const next: TaskPairState = {
-      ...latest,
-      workspace: released.action === 'kept'
-        ? { ...latest.workspace, status: 'kept', keptReason: released.reason }
-        : { ...latest.workspace, status: 'removed' },
-    };
-    store.savePair(stored.project, next, { expectedRevision: latestStored?.revision });
-    if (released.action === 'removed') {
-      this.#recordWorkspaceEvent(stored.project, next, TASK_PAIR_WORKSPACE_EFFECTS.REMOVED, { path: workspace.path }, {}, false);
-    } else if (firstKeep) {
-      this.#recordWorkspaceEvent(stored.project, next, TASK_PAIR_WORKSPACE_EFFECTS.KEPT, { path: workspace.path, reason: released.reason }, {}, true);
-      // The worktree GC backstop removes it too once the work is saved.
-      const { getSupervisionTaskRegistry } = await import('../supervision-state-store.js');
-      getSupervisionTaskRegistry().requestWorktreeGc(stored.project);
-    }
-    return released.action === 'kept' ? { released, kept: { project: stored.project, pair: next, reason: released.reason } } : { released };
+    return await runWithTaskPairWorkspaceCleanup(stored.project, pair.taskId, async () => {
+      const refreshed = store.getPair(stored.project, pair.taskId)?.state;
+      if (!refreshed?.workspace || !isTerminalTaskPairStatus(refreshed.status)
+        || refreshed.workspace.endedAt !== workspace.endedAt) return undefined;
+      const releaseDeps = {
+        now,
+        ...(dryRun ? { dryRun: true } : {}),
+        ...(branchPatchCache ? { branchPatchCache } : {}),
+        beforeRemove: () => {
+          const currentStored = store.getPair(stored.project, pair.taskId);
+          const current = currentStored?.state;
+          return Boolean(current?.workspace
+            && (current.workspace.status === 'ended' || current.workspace.status === 'kept')
+            && isTerminalTaskPairStatus(current.status)
+            && current.workspace.endedAt === workspace.endedAt
+            && now - (current.workspace.endedAt ?? current.updatedAt) >= retentionMs);
+        },
+      };
+      const released = await releaseTaskPairWorkspace(refreshed, releaseDeps);
+      if (dryRun || released.action === 'absent' || released.action === 'skipped') return { released };
+      const latestStored = store.getPair(stored.project, pair.taskId);
+      const latest = latestStored?.state;
+      if (!latest?.workspace || latest.workspace.path !== workspace.path || latest.workspace.endedAt !== workspace.endedAt) return { released };
+      if (!latest.workspace || !isTerminalTaskPairStatus(latest.status)) return { released };
+      const firstKeep = released.action === 'kept' && latest.workspace.status !== 'kept';
+      const next: TaskPairState = {
+        ...latest,
+        workspace: released.action === 'kept'
+          ? { ...latest.workspace, status: 'kept', keptReason: released.reason }
+          : { ...latest.workspace, status: 'removed' },
+      };
+      store.savePair(stored.project, next, { expectedRevision: latestStored?.revision });
+      if (released.action === 'removed') {
+        this.#recordWorkspaceEvent(stored.project, next, TASK_PAIR_WORKSPACE_EFFECTS.REMOVED, { path: workspace.path }, {}, false);
+      } else if (firstKeep) {
+        this.#recordWorkspaceEvent(stored.project, next, TASK_PAIR_WORKSPACE_EFFECTS.KEPT, { path: workspace.path, reason: released.reason }, {}, true);
+        // The worktree GC backstop removes it too once the work is saved.
+        const { getSupervisionTaskRegistry } = await import('../supervision-state-store.js');
+        getSupervisionTaskRegistry().requestWorktreeGc(stored.project);
+      }
+      return released.action === 'kept' ? { released, kept: { project: stored.project, pair: next, reason: released.reason } } : { released };
+    });
   }
 
   /**
@@ -3368,53 +3388,54 @@ export class TaskPairService {
     if (workspace.status !== 'ended' && workspace.status !== 'kept') return false;
     if (workspace.strippedAt !== undefined && (workspace.stripVersion ?? 0) >= TASK_PAIR_HEAVY_STRIP_VERSION) return false;
     if (taskPairWorkspaceIsUnapplied(pair)) return false;
-    await awaitTaskPairWorktreeProbes(project, taskId);
-    const endedAt = workspace.endedAt;
-    const isStoreEligible = (): boolean => {
-      const currentStored = store.getPair(project, taskId);
-      const current = currentStored?.state;
-      return Boolean(current?.workspace
-        && isTerminalTaskPairStatus(current.status)
-        && !taskPairWorkspaceIsUnapplied(current)
-        && (current.workspace.status === 'ended' || current.workspace.status === 'kept')
-        && current.workspace.endedAt === endedAt
-        && (current.workspace.strippedAt === undefined || (current.workspace.stripVersion ?? 0) < TASK_PAIR_HEAVY_STRIP_VERSION));
-    };
-    try {
-      const deps = taskPairHygieneDeps();
-      const hasProcess = deps.hasProcessInside
-        ?? (async (targetPath: string) => (await findProcessesInsidePaths([targetPath])).length > 0);
-      // Re-verify active processes AND store eligibility before every single stripped entry.
-      const stillEligible = async (): Promise<boolean> => {
-        if (!isStoreEligible()) return false;
-        if (await hasProcess(workspace.path)) return false;
-        return isStoreEligible();
+    return await runWithTaskPairWorkspaceCleanup(project, taskId, async () => {
+      const endedAt = workspace.endedAt;
+      const isStoreEligible = (): boolean => {
+        const currentStored = store.getPair(project, taskId);
+        const current = currentStored?.state;
+        return Boolean(current?.workspace
+          && isTerminalTaskPairStatus(current.status)
+          && !taskPairWorkspaceIsUnapplied(current)
+          && (current.workspace.status === 'ended' || current.workspace.status === 'kept')
+          && current.workspace.endedAt === endedAt
+          && (current.workspace.strippedAt === undefined || (current.workspace.stripVersion ?? 0) < TASK_PAIR_HEAVY_STRIP_VERSION));
       };
-      if (!(await stillEligible())) return false;
-      const output = pair.output?.path;
-      const keepPaths = [...(deps.keepPaths ?? []), ...(output ? [isAbsolute(output) ? output : resolvePath(workspace.path, output)] : [])];
-      // A git worktree strips what git reports as ignored; a plain task directory has no ignore list, so only directories
-      // named in the shared heavy list go, never a file.
-      const result = workspace.kind === 'dir'
-        ? await stripHeavyNamedDirs(workspace.path, { remove: deps.remove, stillEligible, keepPaths })
-        : await stripHeavyIgnoredDirs(workspace.path, { ...deps, stillEligible, keepPaths });
-      // Unreadable git state: leave it unstripped so a later sweep retries.
-      // A directory that could not be removed leaves the pair unstripped, so the next sweep retries it.
-      if (!result.ok || result.aborted || result.skipped.some((entry) => entry.reason === 'error' || entry.reason === 'type_changed' || entry.reason === 'tracked' || entry.reason === 'not_ignored') || !isStoreEligible()) return false;
-      const latestStored = store.getPair(project, taskId);
-      const latest = latestStored?.state;
-      if (!latest?.workspace) return false;
-      store.savePair(
-        project,
-        { ...latest, workspace: { ...latest.workspace, strippedAt: Date.now(), stripVersion: TASK_PAIR_HEAVY_STRIP_VERSION } },
-        { expectedRevision: latestStored?.revision },
-      );
-      if (result.removed.length > 0) logger.info({ taskId, removed: result.removed.length }, 'task-pair: stripped finished workspace');
-      return true;
-    } catch (error) {
-      logger.warn({ err: error, taskId }, 'task-pair: workspace strip failed');
-      return false;
-    }
+      try {
+        const deps = taskPairHygieneDeps();
+        const hasProcess = deps.hasProcessInside
+          ?? (async (targetPath: string) => (await findProcessesInsidePaths([targetPath])).length > 0);
+        // Re-verify active processes AND store eligibility before every single stripped entry.
+        const stillEligible = async (): Promise<boolean> => {
+          if (!isStoreEligible()) return false;
+          if (await hasProcess(workspace.path)) return false;
+          return isStoreEligible();
+        };
+        if (!(await stillEligible())) return false;
+        const output = pair.output?.path;
+        const keepPaths = [...(deps.keepPaths ?? []), ...(output ? [isAbsolute(output) ? output : resolvePath(workspace.path, output)] : [])];
+        // A git worktree strips what git reports as ignored; a plain task directory has no ignore list, so only directories
+        // named in the shared heavy list go, never a file.
+        const result = workspace.kind === 'dir'
+          ? await stripHeavyNamedDirs(workspace.path, { remove: deps.remove, stillEligible, keepPaths })
+          : await stripHeavyIgnoredDirs(workspace.path, { ...deps, stillEligible, keepPaths });
+        // Unreadable git state: leave it unstripped so a later sweep retries.
+        // A directory that could not be removed leaves the pair unstripped, so the next sweep retries it.
+        if (!result.ok || result.aborted || result.skipped.some((entry) => entry.reason === 'error' || entry.reason === 'type_changed' || entry.reason === 'tracked' || entry.reason === 'not_ignored') || !isStoreEligible()) return false;
+        const latestStored = store.getPair(project, taskId);
+        const latest = latestStored?.state;
+        if (!latest?.workspace) return false;
+        store.savePair(
+          project,
+          { ...latest, workspace: { ...latest.workspace, strippedAt: Date.now(), stripVersion: TASK_PAIR_HEAVY_STRIP_VERSION } },
+          { expectedRevision: latestStored?.revision },
+        );
+        if (result.removed.length > 0) logger.info({ taskId, removed: result.removed.length }, 'task-pair: stripped finished workspace');
+        return true;
+      } catch (error) {
+        logger.warn({ err: error, taskId }, 'task-pair: workspace strip failed');
+        return false;
+      }
+    });
   }
 
   #diskRun?: Promise<void>;

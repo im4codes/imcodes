@@ -59,7 +59,7 @@ import {
 import { sendTaskPairMessage, type TaskPairDeliveryResult } from './delivery.js';
 import { isPairsEngineProject } from './engine.js';
 import { getInitializedTaskPairStore, getTaskPairStore, type StoredTaskPair, type TaskPairLiveness } from './store.js';
-import { trackTaskPairWorktreeProbe } from './worktree-probe-tracker.js';
+import { isTaskPairWorkspaceCleanupActive, trackTaskPairWorktreeProbe } from './worktree-probe-tracker.js';
 import { buildIntegrationDriftDigest, buildStaleBaseBrainLine, buildStaleBaseExecutorNotice, type StaleBaseOverlapFile, type StaleBaseReport } from './messages.js';
 
 const GIT_TIMEOUT_MS = 8_000;
@@ -1200,19 +1200,29 @@ async function runPass(at: number): Promise<IntegrationDriftPassResult> {
   }
   const unintegrated = new Map<string, Array<{ candidate: Candidate; integration: PairIntegration }>>();
   for (const candidate of due) {
+    const currentStored = store.getPair(candidate.stored.project, candidate.stored.state.taskId);
+    const currentCandidate = currentStored ? candidateOf(currentStored, at) : undefined;
+    if (!currentCandidate || reminderStateOf(currentCandidate).integrationIntegratedAt !== undefined) continue;
+    if (isTaskPairWorkspaceCleanupActive(currentCandidate.stored.project, currentCandidate.stored.state.taskId)) continue;
+    if (!existsSync(currentCandidate.repoPath)) continue;
     result.checked += 1;
     const integration = await trackTaskPairWorktreeProbe(
-      candidate.stored.project,
-      candidate.stored.state.taskId,
-      inspectPairIntegration(candidate.repoPath, candidate.head, candidate.base, { taskId: candidate.stored.state.taskId }),
+      currentCandidate.stored.project,
+      currentCandidate.stored.state.taskId,
+      inspectPairIntegration(
+        currentCandidate.repoPath,
+        currentCandidate.head,
+        currentCandidate.base,
+        { taskId: currentCandidate.stored.state.taskId },
+      ),
     );
     if (integration.state === 'integrated') {
       result.integrated += 1;
-      saveState(candidate, { integrationIntegratedAt: at });
+      saveState(currentCandidate, { integrationIntegratedAt: at });
     } else if (integration.state === 'unintegrated') {
-      const list = unintegrated.get(candidate.stored.state.brain) ?? [];
-      list.push({ candidate, integration });
-      unintegrated.set(candidate.stored.state.brain, list);
+      const list = unintegrated.get(currentCandidate.stored.state.brain) ?? [];
+      list.push({ candidate: currentCandidate, integration });
+      unintegrated.set(currentCandidate.stored.state.brain, list);
     }
   }
   const send = testDeps.send ?? sendTaskPairMessage;
