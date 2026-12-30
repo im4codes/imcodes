@@ -2,6 +2,7 @@ import {
   closeSupersededOnlyOfficeRooms, parseExternalCloudDocFlush, prepareCloudDocCollaborativeWrite,
 } from '../services/cloud-doc-collaborative-write.js';
 import { lockCloudDocCommit } from '../services/cloud-doc-commit.js';
+import { scheduleCloudDocVectorIndex } from '../cloud-docs/vector-index.js';
 import {
   confirmCloudDocRoomClosedInTx,
   markCloudDocEditorLeftInTx, releaseCloudDocEditorSession, runWithCloudDocTx,
@@ -1640,6 +1641,13 @@ async function persistNewCloudDoc(
       aiSummaryContentSha256: row.ai_summary_content_sha256,
       jwtSigningKey: c.env.JWT_SIGNING_KEY,
     });
+    scheduleCloudDocVectorIndex({
+      db: c.env.DB,
+      docId: row.id,
+      ext: row.ext,
+      contentSha256: row.content_sha256,
+      bytes: params.bytes,
+    });
     await invalidateSkillDocsForMutation(c.env.DB, params.hub ?? globalTaskHub, {
       ownerUserId: row.user_id,
       docIds: [row.id],
@@ -1933,6 +1941,13 @@ async function executeFencedCloudDocWrite<TValidated = undefined, TExtra = unkno
       aiSummaryContentSha256: committedDoc.ai_summary_content_sha256,
       jwtSigningKey: c.env.JWT_SIGNING_KEY,
     });
+    scheduleCloudDocVectorIndex({
+      db: c.env.DB,
+      docId: committedDoc.id,
+      ext: committedDoc.ext,
+      contentSha256: writeResult.sha256,
+      bytes: prepared.nextBytes,
+    });
     await invalidateSkillDocsForMutation(c.env.DB, params.hub ?? globalTaskHub, {
       ownerUserId: committedDoc.user_id,
       actorUserId: params.actorUserId,
@@ -2023,6 +2038,13 @@ export async function commitUpdatedCloudDocBytes(
       aiSummaryContentSha256: committed.doc.ai_summary_content_sha256,
       jwtSigningKey: c.env.JWT_SIGNING_KEY,
     });
+    scheduleCloudDocVectorIndex({
+      db: c.env.DB,
+      docId: committed.doc.id,
+      ext: committed.doc.ext,
+      contentSha256: writeResult.sha256,
+      bytes: params.nextBytes,
+    });
     return { doc: committed.doc, bytesWritten: writeResult.sizeBytes };
   } catch (err) {
     if (isDefinitelyUncommittedDbError(err)) {
@@ -2057,7 +2079,7 @@ function buildInternalOnlyOfficeDocUrl(
   return `${serverBaseUrl}${CLOUD_DOCS_ONLYOFFICE_FILE_PATH}/${fileToken}`;
 }
 
-interface RegularUserAuthContext {
+export interface RegularUserAuthContext {
   userId: string;
   daemonOwnerUserId?: string;
   serverId?: string;
@@ -2121,7 +2143,7 @@ async function resolveRegularUserAuthWithReason(c: RouteContext): Promise<Regula
   };
 }
 
-async function resolveRegularUserAuth(c: RouteContext): Promise<RegularUserAuthContext | Response> {
+export async function resolveRegularUserAuth(c: RouteContext): Promise<RegularUserAuthContext | Response> {
   const res = await resolveRegularUserAuthWithReason(c);
   return res.ok ? res.auth : res.response;
 }
@@ -3872,6 +3894,14 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
           jwtSigningKey: c.env.JWT_SIGNING_KEY,
         });
       }
+      // Vector indexing runs unconditionally (independent of `aiSummarySource`).
+      scheduleCloudDocVectorIndex({
+        db: c.env.DB,
+        docId: committedDoc.id,
+        ext: committedDoc.ext,
+        contentSha256: writeResult.sha256,
+        bytes,
+      });
 
       let roomClosedOps: DbCloudDocLiveOpRow[] = [];
       if (isFinalSave && l2SavepointOk && boundRoomId) {
@@ -5236,6 +5266,13 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
             aiSummary: committed.doc.ai_summary,
             aiSummaryContentSha256: committed.doc.ai_summary_content_sha256,
             jwtSigningKey: c.env.JWT_SIGNING_KEY,
+          });
+          scheduleCloudDocVectorIndex({
+            db: c.env.DB,
+            docId: committed.doc.id,
+            ext: committed.doc.ext,
+            contentSha256: writeResult.sha256,
+            bytes: batch.outBytes,
           });
           const body: CloudDocOpsResponse = {
             ok: true,

@@ -210,6 +210,8 @@ import { remoteDesktopWallRoutes } from './routes/remote-desktop-wall.js';
 import { localTcpTunnelRoutes, handleTcpTunnelWsUpgrade } from './routes/local-tcp-tunnel.js';
 import { COOKIE_SESSION } from '../../shared/cookie-names.js';
 import { healthCheckCron } from './cron/health-check.js';
+import { createCloudDocSearchRoutes } from './routes/cloud-doc-search.js';
+import { registerCloudDocVectorStorage } from './cloud-docs/vector-index.js';
 import { jobDispatchCron } from './cron/job-dispatch.js';
 import { memoryPruningCron } from './cron/memory-pruning.js';
 import {
@@ -1161,6 +1163,8 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
     storage: cloudDocStorage,
     jwtSigningKey: env.JWT_SIGNING_KEY,
   });
+  registerCloudDocVectorStorage(cloudDocStorage);
+  app.route('/api', createCloudDocSearchRoutes(cloudDocStorage));
   app.route('/api', createCloudDocsRoutes(cloudDocStorage, activeHub));
   app.route('/api', createWorkReportsRoutes(cloudDocStorage));
   app.route('/api', workPlansRoutes);

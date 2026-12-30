@@ -58,6 +58,7 @@ import {
 import type { DaemonCredential } from '../daemon/machine-mcp-deps.js';
 import type { RefreshSharedMachineAuthorityFn } from '../daemon/shared-machine-authority.js';
 import { getCloudDocsGuideText } from './cloud-docs-guide.js';
+import { registerCloudDocSearchCommands } from './cloud-docs-search-commands.js';
 
 export type CloudDocsCliResult = CloudDocsCliExecutionResult;
 
@@ -1716,6 +1717,19 @@ export async function runCloudDocsCli(
         ctx.flags.json,
       );
     });
+  });
+
+  registerCloudDocSearchCommands({
+    program,
+    addAuthAndFormatOptions,
+    configureCmd,
+    extractCommonFlags,
+    acquireCreds,
+    finishClientResult,
+    fail,
+    succeed,
+    parsePositiveInt,
+    isCloudDocRecordId,
   });
 
   const effectiveArgv = argv.length > 0 ? argv : ['--help'];

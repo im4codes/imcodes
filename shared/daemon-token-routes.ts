@@ -22,6 +22,12 @@ import {
   CLOUD_DOCS_OPS_SUBPATH,
   RECENT_DOCUMENTS_API_PATH,
 } from './cloud-docs.js';
+import {
+  CLOUD_DOC_INDEX_STATUS_API_PATH,
+  CLOUD_DOC_REINDEX_SUBPATH,
+  CLOUD_DOC_SEARCH_API_PATH,
+  CLOUD_DOC_WIKI_INDEX_SUBPATH,
+} from './cloud-doc-search.js';
 import { WORKER_SESSION_SNAPSHOT_ROUTE_SEGMENT } from './worker-session-snapshot.js';
 import { CONTROLLED_NODE_ARTIFACT_UPGRADE_PATH } from './controlled-node-artifacts.js';
 import { COMPUTER_USE_UI_TREE_BLOCKLIST_API_PATH } from './computer-use.js';
@@ -175,6 +181,12 @@ export const DAEMON_TOKEN_ROUTES: readonly DaemonTokenRoute[] = [
   full('POST', `${server}/${USAGE_INGEST_ROUTE_SUFFIX}`),
   full('POST', '/api/outbound'),
   full('GET', CLOUD_DOCS_API_PATH),
+  full('GET', CLOUD_DOC_SEARCH_API_PATH),
+  full('POST', CLOUD_DOC_SEARCH_API_PATH),
+  full('GET', CLOUD_DOC_INDEX_STATUS_API_PATH),
+  full('POST', `${CLOUD_DOCS_API_PATH}/folders/:id${CLOUD_DOC_REINDEX_SUBPATH}`),
+  full('POST', `${CLOUD_DOCS_API_PATH}/folders/:id${CLOUD_DOC_WIKI_INDEX_SUBPATH}`),
+  full('POST', `${CLOUD_DOCS_API_PATH}/:id${CLOUD_DOC_REINDEX_SUBPATH}`),
   full('GET', `${CLOUD_DOCS_API_PATH}/skill-index`),
   full('POST', `${CLOUD_DOCS_API_PATH}${CLOUD_DOCS_IDENTITY_AUTH_SUBPATH}`),
   full('GET', `${CLOUD_DOCS_API_PATH}/teams`),
