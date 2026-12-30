@@ -45,6 +45,7 @@ import {
 import type { CloudDocStorage } from '../storage/cloud-doc-storage.js';
 import { dispatchWorkReportToChannels } from '../channels/notifications.js';
 import { exportWorkReportsToCloudDoc, generateWorkReportDigest } from '../work-reports/digest.js';
+import { classifyInternalSupervisionReportNoise } from '../work-reports/submission-guard.js';
 import { authorizeTimelineSession } from './timeline-session-access.js';
 
 function readOptionalBoundedString(
@@ -554,6 +555,11 @@ export function createWorkReportsRoutes(cloudDocStorage: CloudDocStorage) {
       ...(userNoteRes.value !== undefined ? { userNote: userNoteRes.value ?? '' } : {}),
       ...(body.reviewStatus !== undefined ? { reviewStatus: body.reviewStatus as SubmitWorkReportInput['reviewStatus'] } : {}),
     };
+
+    const noiseCheck = classifyInternalSupervisionReportNoise(input);
+    if (noiseCheck.blocked) {
+      return c.json({ error: WORK_REPORT_ERRORS.INVALID_PAYLOAD, detail: noiseCheck.reason }, 400);
+    }
 
     const result = await createOrUpsertWorkReport(c.env.DB, {
       userId: authority.actorUserId,

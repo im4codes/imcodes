@@ -48,6 +48,10 @@ import {
   resolveSessionOriginsBatch,
   type ResolvedSessionOrigin,
 } from '../work-reports/session-origin.js';
+import {
+  findCoalesceWorkReportCandidate,
+  normalizeWorkReportTitleForCoalesce,
+} from '../work-reports/submission-guard.js';
 import type { Database } from './client.js';
 
 interface WorkReportRow {
@@ -887,6 +891,8 @@ export async function createOrUpsertWorkReport(
   const runOnce = async (): Promise<CreateOrUpsertWorkReportResult> =>
     db.transaction(async (tx) => {
       let existing: WorkReportRow | null = null;
+      let coalesced = false;
+      const now = Date.now();
       if (input.reportId) {
         existing = await tx.queryOne<WorkReportRow>(
           `SELECT ${WORK_REPORT_COLUMNS}
@@ -904,6 +910,19 @@ export async function createOrUpsertWorkReport(
             FOR UPDATE`,
           [userId, input.dedupKey],
         );
+      }
+
+      if (!existing) {
+        const matched = await findCoalesceWorkReportCandidate<WorkReportRow>(tx, {
+          userId,
+          input,
+          columns: WORK_REPORT_COLUMNS,
+          now,
+        });
+        if (matched) {
+          existing = matched;
+          coalesced = true;
+        }
       }
 
       if (existing) {
@@ -1010,7 +1029,6 @@ export async function createOrUpsertWorkReport(
       const structuredBodyJson = JSON.stringify(nextStructuredBody);
       const deliverableIdsJson = JSON.stringify(nextDeliverableIds);
       const tagsJson = JSON.stringify(nextTags);
-      const now = Date.now();
 
       if (!existing) {
         const id = input.reportId?.trim() || `wr_${randomUUID().replace(/-/g, '').slice(0, 20)}`;
@@ -1106,6 +1124,13 @@ export async function createOrUpsertWorkReport(
       ) as WorkReportReviewStatus;
       if (input.reviewStatus !== undefined) {
         nextReviewStatus = input.reviewStatus;
+      } else if (coalesced) {
+        const materialChange =
+          existing.outcome !== nextOutcome
+          || normalizeWorkReportTitleForCoalesce(existing.title) !== normalizeWorkReportTitleForCoalesce(nextTitle);
+        if (materialChange && nextReviewStatus !== WORK_REPORT_REVIEW_STATUSES.STARRED) {
+          nextReviewStatus = WORK_REPORT_REVIEW_STATUSES.UNREAD;
+        }
       } else if (contentChanged && params.resetUnreadOnChange && nextReviewStatus !== WORK_REPORT_REVIEW_STATUSES.STARRED) {
         nextReviewStatus = WORK_REPORT_REVIEW_STATUSES.UNREAD;
       }
@@ -1116,9 +1141,16 @@ export async function createOrUpsertWorkReport(
         return { status: 'ok', report: hydrated!, created: false, updated: false };
       }
 
-      const nextReportedAt = contentChanged && typeof input.reportedAt === 'number' && Number.isFinite(input.reportedAt)
-        ? Math.trunc(input.reportedAt)
-        : toNumber(existing.reported_at);
+      const nextReportedAt = coalesced
+        ? Math.max(
+            toNumber(existing.reported_at),
+            typeof input.reportedAt === 'number' && Number.isFinite(input.reportedAt)
+              ? Math.trunc(input.reportedAt)
+              : now,
+          )
+        : (contentChanged && typeof input.reportedAt === 'number' && Number.isFinite(input.reportedAt)
+            ? Math.trunc(input.reportedAt)
+            : toNumber(existing.reported_at));
 
       const updated = await tx.queryOne<WorkReportRow>(
         `UPDATE work_reports
