@@ -1,5 +1,5 @@
 import { constants as fsConstants } from 'node:fs';
-import { open, type FileHandle } from 'node:fs/promises';
+import { lstat, open, type FileHandle } from 'node:fs/promises';
 import { FS_READ_ERROR_CODES, type FsReadErrorCode } from '../../shared/fs-read-error-codes.js';
 import { handleStatWithExactIds, type RegisteredUploadPreview } from './file-transfer-handler.js';
 
@@ -50,6 +50,14 @@ export type FsReadRangeResult =
 /** Returns true when the command carries any range/seek/tail parameter. */
 export function hasFsReadRangeParams(cmd: Record<string, unknown>): boolean {
   return cmd.offset !== undefined || cmd.length !== undefined || cmd.tailBytes !== undefined;
+}
+
+/**
+ * Returns true when a raw or canonical path contains an exact `.env` segment
+ * (without matching `.env.example` or `.env.template`).
+ */
+export function isExactDotEnvPath(candidatePath: string): boolean {
+  return candidatePath.replace(/\\/g, '/').split('/').some((seg) => seg.toLowerCase() === '.env');
 }
 
 function parseOptionalNonNegativeSafeInt(value: unknown): { ok: true; value: number | undefined } | { ok: false } {
@@ -148,8 +156,8 @@ async function readExactRange(
   fh: FileHandle,
   position: number,
   length: number,
-): Promise<Buffer> {
-  if (length <= 0) return Buffer.alloc(0);
+): Promise<{ buf: Buffer; complete: boolean }> {
+  if (length <= 0) return { buf: Buffer.alloc(0), complete: true };
   const buf = Buffer.allocUnsafe(length);
   let totalRead = 0;
   while (totalRead < length) {
@@ -157,11 +165,16 @@ async function readExactRange(
     if (bytesRead <= 0) break;
     totalRead += bytesRead;
   }
-  return totalRead === length ? buf : buf.subarray(0, totalRead);
+  return {
+    buf: totalRead === length ? buf : buf.subarray(0, totalRead),
+    complete: totalRead === length,
+  };
 }
 
 /**
  * Read a bounded UTF-8 byte slice using true O(1) file-descriptor seeking and O(chunk) memory.
+ * Rejects non-regular files (including FIFOs without writers) before blocking on `open()`.
+ * Returns `stale_read` if the file is truncated before any planned read completes.
  * When `registeredUploadPreview` is provided, verifies exact `(realPath, device, inode, size, mtimeMs)`
  * identity on the opened descriptor before reading any bytes.
  */
@@ -172,7 +185,16 @@ export async function readFileRangeUtf8(
 ): Promise<FsReadRangeResult> {
   let fh: FileHandle | null = null;
   try {
-    const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+    // Reject symlinks and non-regular files (e.g. FIFOs, sockets, dirs) before open() can block.
+    const preStat = await lstat(realPath);
+    if (preStat.isSymbolicLink()) {
+      return { status: 'error', error: FS_READ_ERROR_CODES.FORBIDDEN_PATH };
+    }
+    if (typeof preStat.isFile === 'function' && !preStat.isFile()) {
+      return { status: 'error', error: 'ENOENT' };
+    }
+
+    const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
     fh = await open(realPath, openFlags);
 
     let size: number;
@@ -226,9 +248,12 @@ export async function readFileRangeUtf8(
     }
 
     const initialReadLen = Math.min(requestedLen, size - baseOffset);
-    const initialBuf = await readExactRange(fh, baseOffset, initialReadLen);
+    const initialRead = await readExactRange(fh, baseOffset, initialReadLen);
+    if (!initialRead.complete) {
+      return { status: 'error', error: FS_READ_ERROR_CODES.STALE_READ };
+    }
     let effectiveOffset = baseOffset;
-    let sliceBuf = initialBuf;
+    let sliceBuf = initialRead.buf;
 
     // Align leading boundary if a non-zero seek/tail offset landed inside a multi-byte UTF-8 sequence.
     if (baseOffset > 0 && sliceBuf.length > 0 && isUtf8ContinuationByte(sliceBuf[0]!)) {
@@ -240,9 +265,12 @@ export async function readFileRangeUtf8(
       effectiveOffset += skipped;
       if (skipped === sliceBuf.length && effectiveOffset < size && skipped < MAX_UTF8_CONTINUATION_SKIP) {
         const peekLen = Math.min(MAX_UTF8_CONTINUATION_SKIP - skipped, size - effectiveOffset);
-        const peekBuf = await readExactRange(fh, effectiveOffset, peekLen);
+        const peekRead = await readExactRange(fh, effectiveOffset, peekLen);
+        if (!peekRead.complete) {
+          return { status: 'error', error: FS_READ_ERROR_CODES.STALE_READ };
+        }
         let extraSkip = 0;
-        while (extraSkip < peekBuf.length && isUtf8ContinuationByte(peekBuf[extraSkip]!)) {
+        while (extraSkip < peekRead.buf.length && isUtf8ContinuationByte(peekRead.buf[extraSkip]!)) {
           extraSkip += 1;
         }
         effectiveOffset += extraSkip;
@@ -252,7 +280,12 @@ export async function readFileRangeUtf8(
         sliceBuf = sliceBuf.subarray(skipped);
       } else if (effectiveOffset < size) {
         // Re-read a clean slice starting at the aligned UTF-8 character boundary.
-        sliceBuf = await readExactRange(fh, effectiveOffset, Math.min(requestedLen, size - effectiveOffset));
+        const rereadLen = Math.min(requestedLen, size - effectiveOffset);
+        const reread = await readExactRange(fh, effectiveOffset, rereadLen);
+        if (!reread.complete) {
+          return { status: 'error', error: FS_READ_ERROR_CODES.STALE_READ };
+        }
+        sliceBuf = reread.buf;
       } else {
         sliceBuf = Buffer.alloc(0);
       }
@@ -284,8 +317,12 @@ export async function readFileRangeUtf8(
           return { status: 'error', error: FS_READ_ERROR_CODES.INVALID_RANGE };
         }
         const targetLen = Math.min(needed, size - effectiveOffset);
-        const extra = await readExactRange(fh, effectiveOffset + sliceBuf.length, targetLen - sliceBuf.length);
-        sliceBuf = Buffer.concat([sliceBuf, extra], sliceBuf.length + extra.length);
+        const extraLen = targetLen - sliceBuf.length;
+        const extraRead = await readExactRange(fh, effectiveOffset + sliceBuf.length, extraLen);
+        if (!extraRead.complete) {
+          return { status: 'error', error: FS_READ_ERROR_CODES.STALE_READ };
+        }
+        sliceBuf = Buffer.concat([sliceBuf, extraRead.buf], sliceBuf.length + extraRead.buf.length);
         safeLen = sliceBuf.length;
       }
     }

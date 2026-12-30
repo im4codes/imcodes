@@ -5,13 +5,18 @@ import * as path from 'node:path';
 import { FS_GENERIC_ERROR_CODES } from '../../shared/fs-error-codes.js';
 import { FS_READ_ERROR_CODES } from '../../shared/fs-read-error-codes.js';
 import { handleWebCommand } from '../../src/daemon/command-handler.js';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import {
   FS_READ_RANGE_DEFAULT_BYTES,
   FS_READ_RANGE_MAX_BYTES,
   hasFsReadRangeParams,
+  isExactDotEnvPath,
   parseFsReadRangeParams,
   readFileRangeUtf8,
 } from '../../src/daemon/fs-read-range.js';
+
+const execFileAsync = promisify(execFile);
 import { lstatWithExactIds } from '../../src/daemon/file-transfer-handler.js';
 import * as sessionStore from '../../src/store/session-store.js';
 
@@ -333,6 +338,21 @@ describe('fs.read seek/range and tailBytes support', () => {
       }
     });
 
+    it('rejects a POSIX FIFO with no writer promptly without blocking', async () => {
+      if (process.platform === 'win32') return;
+      const dir = await makeTempDir('imcodes-fs-range-fifo-');
+      const fifoPath = path.join(dir, 'pipe.fifo');
+      await execFileAsync('mkfifo', [fifoPath]);
+
+      const startedAt = Date.now();
+      const result = await Promise.race([
+        readFileRangeUtf8(fifoPath, { mode: 'seek', offset: 0, length: 64, hardCapBytes: 1024 }),
+        new Promise<'TIMEOUT'>((resolve) => setTimeout(() => resolve('TIMEOUT'), 250)),
+      ]);
+      expect(result).toEqual({ status: 'error', error: 'ENOENT' });
+      expect(Date.now() - startedAt).toBeLessThan(250);
+    });
+
     it('enforces exact registeredUploadPreview identity (realPath, device, inode, size, mtimeMs)', async () => {
       const dir = await makeTempDir();
       const filePath = path.join(dir, 'upload.log');
@@ -458,19 +478,32 @@ describe('fs.read seek/range and tailBytes support', () => {
       expect(statResp.content).toBeUndefined();
     });
 
-    it('preserves sensitive path and symlink-escape rejections in range mode', async () => {
+    it('preserves sensitive path, exact .env, symlink alias, and symlink-escape rejections in range mode', async () => {
       const root = await makeTempDir('imcodes-fs-range-sec-');
       const outside = await makeTempDir('imcodes-fs-range-outside-');
+      const envFile = path.join(root, '.env');
+      const envExampleFile = path.join(root, '.env.example');
+      const envAlias = path.join(root, 'config-alias.txt');
+      const publicFile = path.join(root, 'public.txt');
       const npmrcFile = path.join(root, '.npmrc');
       const secretFile = path.join(outside, 'secret.txt');
       const escapeLink = path.join(root, 'escape.log');
+      await writeFile(envFile, 'SECRET=123456\n', 'utf8');
+      await writeFile(envExampleFile, 'SECRET=placeholder\n', 'utf8');
+      await writeFile(publicFile, 'public text\n', 'utf8');
       await writeFile(npmrcFile, '//registry.npmjs.org/:_authToken=secret\n', 'utf8');
       await writeFile(secretFile, 'outside secret\n', 'utf8');
       await mkdir(path.join(root, '.ssh'), { recursive: true });
       await writeFile(path.join(root, '.ssh', 'id_rsa'), 'PRIVATE KEY\n', 'utf8');
       if (process.platform !== 'win32') {
         await symlink(secretFile, escapeLink);
+        await symlink(envFile, envAlias);
       }
+
+      expect(isExactDotEnvPath(envFile)).toBe(true);
+      expect(isExactDotEnvPath('.env')).toBe(true);
+      expect(isExactDotEnvPath(envExampleFile)).toBe(false);
+      expect(isExactDotEnvPath(path.join(root, '.env.local'))).toBe(false);
 
       const sessionName = 'deck_fs_range_sec_test';
       vi.spyOn(sessionStore, 'getSession').mockReturnValue({
@@ -498,6 +531,73 @@ describe('fs.read seek/range and tailBytes support', () => {
           target: { kind: 'main', serverId: 'srv-1', sessionName },
         },
       };
+
+      const envResp = await sendFsRead({
+        requestId: 'sec-env',
+        path: envFile,
+        sessionName,
+        sharedActor: participantActor,
+        tailBytes: 64,
+        chatFileReference: true,
+      });
+      expect(envResp).toMatchObject({
+        status: 'error',
+        error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN,
+      });
+      expect(envResp.content).toBeUndefined();
+      expect(envResp.resolvedPath).toBeUndefined();
+
+      const envExampleResp = await sendFsRead({
+        requestId: 'sec-env-example',
+        path: envExampleFile,
+        sessionName,
+        sharedActor: participantActor,
+        tailBytes: 64,
+      });
+      expect(envExampleResp).toMatchObject({
+        status: 'ok',
+        content: 'SECRET=placeholder\n',
+      });
+
+      if (process.platform !== 'win32') {
+        // Confined shared-tab rejects symlinks directly via resolveExistingFsMutationTarget.
+        const envAliasResp = await sendFsRead({
+          requestId: 'sec-env-alias',
+          path: envAlias,
+          sessionName,
+          sharedActor: participantActor,
+          offset: 0,
+          length: 64,
+        });
+        expect(envAliasResp).toMatchObject({
+          status: 'error',
+          error: FS_GENERIC_ERROR_CODES.FORBIDDEN_PATH,
+        });
+        expect(envAliasResp.content).toBeUndefined();
+
+        // Unconfined shared-server resolves the symlink to canonical `.env` and rejects via isExactDotEnvPath(realPath).
+        const serverParticipantActor = {
+          ...participantActor,
+          origin: 'shared-server',
+          snapshot: {
+            ...participantActor.snapshot,
+            target: { kind: 'server', serverId: 'srv-1' },
+          },
+        };
+        const envAliasUnconfinedResp = await sendFsRead({
+          requestId: 'sec-env-alias-unconfined',
+          path: envAlias,
+          sharedActor: serverParticipantActor,
+          offset: 0,
+          length: 64,
+        });
+        expect(envAliasUnconfinedResp).toMatchObject({
+          status: 'error',
+          error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN,
+        });
+        expect(envAliasUnconfinedResp.content).toBeUndefined();
+        expect(envAliasUnconfinedResp.resolvedPath).toBeUndefined();
+      }
 
       const npmrcResp = await sendFsRead({
         requestId: 'sec-npmrc',
@@ -537,6 +637,68 @@ describe('fs.read seek/range and tailBytes support', () => {
           status: 'error',
           error: FS_GENERIC_ERROR_CODES.FORBIDDEN_PATH,
         });
+      }
+    });
+
+    it('matches normal preview path policy (isFilePreviewPathAllowed) for unconfined owner range reads', async () => {
+      const fakeHome = await makeTempDir('imcodes-fs-range-home-');
+      const project = await makeTempDir('imcodes-fs-range-proj-');
+      const sshDir = path.join(fakeHome, '.ssh');
+      const gnupgDir = path.join(fakeHome, '.gnupg');
+      const pkiDir = path.join(fakeHome, '.pki');
+      await mkdir(sshDir, { recursive: true });
+      await mkdir(gnupgDir, { recursive: true });
+      await mkdir(pkiDir, { recursive: true });
+      const sshKey = path.join(sshDir, 'id_ed25519');
+      const gnupgFile = path.join(gnupgDir, 'pubring.kbx');
+      const pkiFile = path.join(pkiDir, 'cert.pem');
+      const normalFile = path.join(project, 'app.log');
+      await writeFile(sshKey, 'PRIVATE KEY\n', 'utf8');
+      await writeFile(gnupgFile, 'GPG\n', 'utf8');
+      await writeFile(pkiFile, 'PKI\n', 'utf8');
+      await writeFile(normalFile, 'ok log line\n', 'utf8');
+
+      const prevHome = process.env.HOME;
+      process.env.HOME = fakeHome;
+      try {
+        for (const deniedPath of [sshKey, gnupgFile, pkiFile]) {
+          const rangeResp = await sendFsRead({
+            requestId: `policy-range-${path.basename(deniedPath)}`,
+            path: deniedPath,
+            offset: 0,
+            length: 64,
+            chatFileReference: true,
+          });
+          expect(rangeResp).toMatchObject({
+            status: 'error',
+            error: FS_GENERIC_ERROR_CODES.FORBIDDEN_PATH,
+          });
+          expect(rangeResp.content).toBeUndefined();
+          expect(rangeResp.resolvedPath).toBeUndefined();
+
+          const normalResp = await sendFsRead({
+            requestId: `policy-normal-${path.basename(deniedPath)}`,
+            path: deniedPath,
+            chatFileReference: true,
+          });
+          expect(normalResp).toMatchObject({
+            status: 'error',
+            error: FS_GENERIC_ERROR_CODES.FORBIDDEN_PATH,
+          });
+        }
+
+        const allowedResp = await sendFsRead({
+          requestId: 'policy-range-allowed',
+          path: normalFile,
+          tailBytes: 64,
+        });
+        expect(allowedResp).toMatchObject({
+          status: 'ok',
+          content: 'ok log line\n',
+        });
+      } finally {
+        if (prevHome === undefined) delete process.env.HOME;
+        else process.env.HOME = prevHome;
       }
     });
   });

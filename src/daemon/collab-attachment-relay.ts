@@ -11,6 +11,7 @@ import {
   type CollabTargetServer,
   type TaggedAttachmentReferenceSpan,
 } from '../../shared/cross-server-collab.js';
+import { FS_READ_ERROR_CODES } from '../../shared/fs-read-error-codes.js';
 import { sanitizeUploadFilename } from '../../shared/upload-filename.js';
 import {
   enqueueCollabAsyncAttachmentRelay,
@@ -667,8 +668,8 @@ export async function relayMessageAttachmentsToServer(
     if (input.deliverAsyncFollowUp) {
       if (candidate.size > asyncMaxFileBytes) {
         const displayName = basename(candidate.canonicalPath) || basename(candidate.displayPath);
-        failed.push({ sourcePath: candidate.displayPath, reason: 'file_too_large' });
-        const placeholder = formatRejectedAttachmentPlaceholder(displayName, candidate.size, 'file_too_large');
+        failed.push({ sourcePath: candidate.displayPath, reason: FS_READ_ERROR_CODES.FILE_TOO_LARGE });
+        const placeholder = formatRejectedAttachmentPlaceholder(displayName, candidate.size, FS_READ_ERROR_CODES.FILE_TOO_LARGE);
         placeholderByCandidateIndex.set(i, placeholder);
         if (candidate.fromExplicitFiles && !candidate.fromTaggedBody && !candidate.fromImplicitBody) {
           prependedLines.push(placeholder);

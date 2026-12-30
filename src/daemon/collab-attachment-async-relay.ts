@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { basename } from 'node:path';
 import { COLLAB_ATTACHMENT_RELAY_LIMITS } from '../../shared/cross-server-collab.js';
+import { FS_READ_ERROR_CODES } from '../../shared/fs-read-error-codes.js';
 import logger from '../util/logger.js';
 
 export interface CollabAsyncRelayTransferResult {
@@ -99,11 +100,11 @@ export function formatDeferredAttachmentPlaceholder(displayName: string, sizeByt
 export function formatRejectedAttachmentPlaceholder(
   displayName: string,
   sizeBytes: number,
-  reason: 'file_too_large' | 'async_queue_full',
+  reason: typeof FS_READ_ERROR_CODES.FILE_TOO_LARGE | 'async_queue_full',
 ): string {
   const safeName = sanitizeDisplayName(displayName);
   const sizeLabel = formatFileSizeLabel(sizeBytes);
-  if (reason === 'file_too_large') {
+  if (reason === FS_READ_ERROR_CODES.FILE_TOO_LARGE) {
     return `[attachment rejected: ${safeName} (${sizeLabel}) exceeds maximum transfer size limit]`;
   }
   return `[attachment not sent: ${safeName} (${sizeLabel}) — background transfer queue full]`;
