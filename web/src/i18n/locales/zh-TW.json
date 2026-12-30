@@ -7554,6 +7554,8 @@
     "allProjects": "全部專案",
     "filterSource": "依來源篩選",
     "allSources": "全部來源",
+    "filterServer": "依伺服器篩選",
+    "allServers": "全部伺服器",
     "filters": "篩選",
     "moreActions": "更多操作",
     "switchToTaskMode": "切換到任務模式",

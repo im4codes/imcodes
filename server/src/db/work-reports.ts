@@ -42,6 +42,7 @@ import {
 } from '../../../shared/work-reports.js';
 import type { WorkReportExtraAccessEntry } from '../enterprise-contract.js';
 import { notifyEnterpriseWorkReportSaved } from '../enterprise-host.js';
+import { queryWorkReportServerCounts } from '../work-reports/server-counts.js';
 import {
   buildUpsertOriginInput,
   resolveSessionOrigin,
@@ -740,6 +741,7 @@ export async function listWorkReports(
       projectName: row.project_name,
       count: toNumber(row.cnt),
     }));
+    const byServer = await queryWorkReportServerCounts(tx, scopeWhereSql, scopeValues);
 
     const groups: WorkReportGroupInfo[] = [];
     if (indexedExtra.byGroup.size > 0) {
@@ -783,6 +785,7 @@ export async function listWorkReports(
       starred: toNumber(kpiRow?.starred),
       byCategory,
       byProject,
+      byServer,
     };
 
     return { items, total, page, pageSize, counts, groups };

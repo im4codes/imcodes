@@ -80,6 +80,7 @@ function emptyCounts(): WorkReportCounts {
     starred: 0,
     byCategory: emptyWorkReportCategoryCounts(),
     byProject: [],
+    byServer: [],
   };
 }
 
@@ -125,6 +126,7 @@ export function WorkReportsView({
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const [dateRange, setDateRange] = useState<WorkReportsDateRange>('all');
   const [category, setCategory] = useState<WorkReportCategory | ''>('');
+  const [serverId, setServerId] = useState('');
   const [projectName, setProjectName] = useState('');
   const [starredOnly, setStarredOnly] = useState(false);
   const [needsDecisionOnly, setNeedsDecisionOnly] = useState(false);
@@ -276,6 +278,7 @@ export function WorkReportsView({
     }
     if (debouncedQuery) filter.q = debouncedQuery;
     if (category) filter.category = category;
+    if (serverId) filter.serverId = serverId;
     if (projectName) filter.projectName = projectName;
     if (starredOnly) filter.starredOnly = true;
     if (needsDecisionOnly) filter.needsDecisionOnly = true;
@@ -304,6 +307,7 @@ export function WorkReportsView({
     projectName,
     scope,
     selectedGroupId,
+    serverId,
     starredOnly,
     todayDoneOnly,
     unreadOnly,
@@ -380,6 +384,7 @@ export function WorkReportsView({
     searchInput.trim()
     || dateRange !== 'all'
     || category
+    || serverId
     || projectName
     || starredOnly
     || needsDecisionOnly
@@ -391,6 +396,7 @@ export function WorkReportsView({
   // and recognizing that `todayDoneOnly` overrides `dateRange`.
   const activeFilterCount = Number(!todayDoneOnly && dateRange !== 'all')
     + Number(Boolean(category))
+    + Number(Boolean(serverId))
     + Number(Boolean(projectName))
     + Number(starredOnly)
     + Number(needsDecisionOnly)
@@ -403,6 +409,7 @@ export function WorkReportsView({
     setDebouncedQuery('');
     setDateRange('all');
     setCategory('');
+    setServerId('');
     setProjectName('');
     setStarredOnly(false);
     setNeedsDecisionOnly(false);
@@ -598,6 +605,7 @@ export function WorkReportsView({
         period,
         scope,
         ...(scope === WORK_REPORT_VIEW_SCOPES.GROUP && selectedGroupId ? { groupId: selectedGroupId } : {}),
+        ...(serverId ? { serverId } : {}),
         ...(projectName ? { projectName } : {}),
       });
       if (!mountedRef.current || getWorkReportsStoreEpoch() !== startStoreEpoch) return;
@@ -1235,6 +1243,43 @@ export function WorkReportsView({
                   {WORK_REPORT_CATEGORY_LIST.map((cat) => (
                     <option key={cat} value={cat}>{t(`workReports.category_${cat}`)}</option>
                   ))}
+                </select>
+                <select
+                  class="work-reports-select"
+                  data-testid="work-reports-server-select"
+                  aria-label={t('workReports.filterServer')}
+                  value={serverId}
+                  onInput={(e) => {
+                    setServerId((e.currentTarget as HTMLSelectElement).value);
+                    setPage(1);
+                  }}
+                  onChange={(e) => {
+                    setServerId((e.currentTarget as HTMLSelectElement).value);
+                    setPage(1);
+                  }}
+                >
+                  <option value="">{t('workReports.allServers')}</option>
+                  {(() => {
+                    const serverOptions = counts.byServer ?? [];
+                    const hasSelected = Boolean(serverId && serverOptions.some((s) => s.serverId === serverId));
+                    return (
+                      <>
+                        {serverId && !hasSelected && (
+                          <option key={`selected:${serverId}`} value={serverId}>
+                            {serverId}
+                          </option>
+                        )}
+                        {serverOptions.map((s) => {
+                          const label = (s.serverName ?? '').trim() || s.serverId;
+                          return (
+                            <option key={s.serverId} value={s.serverId}>
+                              {`${label} (${s.count})`}
+                            </option>
+                          );
+                        })}
+                      </>
+                    );
+                  })()}
                 </select>
                 <select
                   class="work-reports-select"

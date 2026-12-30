@@ -7554,6 +7554,8 @@
     "allProjects": "전체 프로젝트",
     "filterSource": "출처 필터",
     "allSources": "전체 출처",
+    "filterServer": "서버 필터",
+    "allServers": "전체 서버",
     "filters": "필터",
     "moreActions": "더보기",
     "switchToTaskMode": "작업 모드로 전환",

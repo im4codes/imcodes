@@ -7554,6 +7554,8 @@
     "allProjects": "すべてのプロジェクト",
     "filterSource": "送信元で絞り込み",
     "allSources": "すべての送信元",
+    "filterServer": "サーバーで絞り込み",
+    "allServers": "すべてのサーバー",
     "filters": "フィルター",
     "moreActions": "その他の操作",
     "switchToTaskMode": "タスクモードに切り替え",

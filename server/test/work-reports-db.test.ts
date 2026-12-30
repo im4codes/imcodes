@@ -12,6 +12,7 @@ import {
   deleteWorkReport,
   getWorkReport,
   listWorkReports,
+  listWorkReportsForExport,
   updateWorkReport,
 } from '../src/db/work-reports.js';
 import { generateWorkReportDigest } from '../src/work-reports/digest.js';
@@ -928,6 +929,101 @@ describe('work_reports DB & migration 167 on real PostgreSQL', () => {
           `SELECT id FROM work_reports WHERE user_id = 'user-a' AND server_id = 'srv-1' AND session_name = 'deck_race_brain'`,
         );
         expect(raceRows).toHaveLength(1);
+
+        // Server filter aggregation (byServer), renamed/blank-name fallback, restrictServerId, export, batch-read & digest
+        psqlExec('test_work_reports', ['-c', `
+          INSERT INTO users (id) VALUES ('user-srv-filter'), ('user-srv-other');
+          INSERT INTO servers (id, user_id, name) VALUES
+            ('srv-sf-renamed', 'user-srv-filter', 'Renamed Server'),
+            ('srv-sf-b', 'user-srv-filter', 'Server B'),
+            ('srv-sf-snap', 'user-srv-filter', '   '),
+            ('srv-sf-blank', 'user-srv-filter', ''),
+            ('srv-sf-other', 'user-srv-other', 'Other User Server');
+          INSERT INTO work_reports (
+            id, user_id, server_id, server_name, project_name,
+            source_kind, category, outcome, title, summary,
+            structured_body_json, deliverable_ids_json, tags_json,
+            review_status, reported_at, created_at, updated_at
+          ) VALUES
+            ('wr_sf_1', 'user-srv-filter', 'srv-sf-renamed', 'Old Name', 'proj-a', 'mcp', 'task_result', 'success', 'R1', '', '{}', '[]', '[]', 'unread', ${now}, ${now}, ${now}),
+            ('wr_sf_2', 'user-srv-filter', 'srv-sf-renamed', 'Old Name 2', 'proj-b', 'mcp', 'task_result', 'success', 'R2', '', '{}', '[]', '[]', 'unread', ${now - 1000}, ${now}, ${now}),
+            ('wr_sf_3', 'user-srv-filter', 'srv-sf-b', 'Server B', 'proj-a', 'mcp', 'task_result', 'success', 'R3', '', '{}', '[]', '[]', 'unread', ${now - 2000}, ${now}, ${now}),
+            ('wr_sf_4', 'user-srv-filter', 'srv-sf-snap', 'Snapshot Box', 'proj-c', 'mcp', 'task_result', 'success', 'R4', '', '{}', '[]', '[]', 'unread', ${now - 3000}, ${now}, ${now}),
+            ('wr_sf_5', 'user-srv-filter', 'srv-sf-blank', '', 'proj-d', 'mcp', 'task_result', 'success', 'R5', '', '{}', '[]', '[]', 'unread', ${now - 4000}, ${now}, ${now}),
+            ('wr_sf_null', 'user-srv-filter', NULL, NULL, 'proj-e', 'mcp', 'task_result', 'success', 'RN', '', '{}', '[]', '[]', 'unread', ${now - 5000}, ${now}, ${now}),
+            ('wr_sf_other', 'user-srv-other', 'srv-sf-other', 'Other User Server', 'proj-x', 'mcp', 'task_result', 'success', 'RO', '', '{}', '[]', '[]', 'unread', ${now}, ${now}, ${now});
+        `]);
+
+        const sfAll = await listWorkReports(db, { userId: 'user-srv-filter' });
+        expect(sfAll.counts.byServer).toEqual([
+          { serverId: 'srv-sf-renamed', serverName: 'Renamed Server', count: 2 },
+          { serverId: 'srv-sf-b', serverName: 'Server B', count: 1 },
+          { serverId: 'srv-sf-snap', serverName: 'Snapshot Box', count: 1 },
+          { serverId: 'srv-sf-blank', serverName: 'srv-sf-blank', count: 1 },
+        ]);
+
+        const sfFiltered = await listWorkReports(db, { userId: 'user-srv-filter', serverId: 'srv-sf-renamed' });
+        expect(sfFiltered.total).toBe(2);
+        expect(sfFiltered.items.every((it) => it.serverId === 'srv-sf-renamed')).toBe(true);
+        // Dropdown counts stay scoped to visibility rather than collapsing to the selected server.
+        expect(sfFiltered.counts.byServer).toHaveLength(4);
+
+        // restrictServerId cannot be bypassed by passing another serverId.
+        const sfRestricted = await listWorkReports(db, {
+          userId: 'user-srv-filter',
+          serverId: 'srv-sf-b',
+          restrictServerId: 'srv-sf-renamed',
+        });
+        expect(sfRestricted.total).toBe(2);
+        expect(sfRestricted.items.every((it) => it.serverId === 'srv-sf-renamed')).toBe(true);
+        expect(sfRestricted.counts.byServer).toEqual([
+          { serverId: 'srv-sf-renamed', serverName: 'Renamed Server', count: 2 },
+        ]);
+
+        const sfExported = await listWorkReportsForExport(db, {
+          userId: 'user-srv-filter',
+          filter: { serverId: 'srv-sf-b', projectName: 'proj-a' },
+        });
+        expect(sfExported.map((r) => r.id)).toEqual(['wr_sf_3']);
+
+        // Restricted batchMarkWorkReportsRead cannot touch another server.
+        const restrictedBatch = await batchMarkWorkReportsRead(db, {
+          userId: 'user-srv-filter',
+          input: { filter: { serverId: 'srv-sf-b' } },
+          restrictServerId: 'srv-sf-renamed',
+        });
+        expect(restrictedBatch.updatedCount).toBe(2);
+        const sfBStillUnread = await getWorkReport(db, { id: 'wr_sf_3', userId: 'user-srv-filter' });
+        expect(sfBStillUnread?.reviewStatus).toBe('unread');
+
+        const sfBatchRead = await batchMarkWorkReportsRead(db, {
+          userId: 'user-srv-filter',
+          input: { filter: { serverId: 'srv-sf-b' } },
+        });
+        expect(sfBatchRead.updatedCount).toBe(1);
+        const sfBRead = await getWorkReport(db, { id: 'wr_sf_3', userId: 'user-srv-filter' });
+        expect(sfBRead?.reviewStatus).toBe('read');
+
+        // Per-server digests filter source reports and do not collide on dedupKey.
+        const sfDigest1 = await generateWorkReportDigest(db, {
+          userId: 'user-srv-filter',
+          input: { period: 'daily', serverId: 'srv-sf-renamed' },
+          nowMs: now,
+        });
+        const sfDigest2 = await generateWorkReportDigest(db, {
+          userId: 'user-srv-filter',
+          input: { period: 'daily', serverId: 'srv-sf-b' },
+          nowMs: now,
+        });
+        expect(sfDigest1.status).toBe('ok');
+        expect(sfDigest2.status).toBe('ok');
+        if (sfDigest1.status === 'ok' && sfDigest2.status === 'ok') {
+          expect(sfDigest1.sourceCount).toBe(2);
+          expect(sfDigest1.report.serverId).toBe('srv-sf-renamed');
+          expect(sfDigest2.sourceCount).toBe(1);
+          expect(sfDigest2.report.serverId).toBe('srv-sf-b');
+          expect(sfDigest1.report.id).not.toBe(sfDigest2.report.id);
+        }
       } finally {
         await db?.close().catch(() => {});
         try {

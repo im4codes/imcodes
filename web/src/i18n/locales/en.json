@@ -7554,6 +7554,8 @@
     "allProjects": "All projects",
     "filterSource": "Filter by source",
     "allSources": "All sources",
+    "filterServer": "Filter by server",
+    "allServers": "All servers",
     "filters": "Filters",
     "moreActions": "More actions",
     "switchToTaskMode": "Switch to Task Mode",

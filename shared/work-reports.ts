@@ -281,6 +281,12 @@ export interface WorkReportProjectCount {
   count: number;
 }
 
+export interface WorkReportServerCount {
+  serverId: string;
+  serverName: string;
+  count: number;
+}
+
 export interface WorkReportCounts {
   total: number;
   unread: number;
@@ -290,6 +296,7 @@ export interface WorkReportCounts {
   starred: number;
   byCategory: Record<WorkReportCategory, number>;
   byProject: WorkReportProjectCount[];
+  byServer?: WorkReportServerCount[];
 }
 
 export interface WorkReportListResponse {

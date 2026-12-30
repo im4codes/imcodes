@@ -7554,6 +7554,8 @@
     "allProjects": "Все проекты",
     "filterSource": "Фильтр по источнику",
     "allSources": "Все источники",
+    "filterServer": "Фильтр по серверу",
+    "allServers": "Все серверы",
     "filters": "Фильтры",
     "moreActions": "Ещё действия",
     "switchToTaskMode": "Переключить в режим задач",
