@@ -348,6 +348,25 @@ jobs:
             exit 1
           fi
           echo "bundled_artifacts_sha256=$EDGE_BUNDLED_SHA256" >> "$GITHUB_OUTPUT"
+      - name: Install Rust toolchain (macOS universal)
+        uses: ./.github/actions/setup-rust-toolchain
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+      - name: Build universal imcodes-local-automation binary
+        run: |
+          set -euo pipefail
+          cargo build --release -p imcodes-local-automation --target aarch64-apple-darwin
+          cargo build --release -p imcodes-local-automation --target x86_64-apple-darwin
+          mkdir -p dist-node-exe/pc-app-local-automation
+          lipo -create \
+            target/aarch64-apple-darwin/release/imcodes-local-automation \
+            target/x86_64-apple-darwin/release/imcodes-local-automation \
+            -output dist-node-exe/pc-app-local-automation/imcodes-local-automation
+          lipo dist-node-exe/pc-app-local-automation/imcodes-local-automation -verify_arch arm64 x86_64
+          chmod +x dist-node-exe/pc-app-local-automation/imcodes-local-automation
       - name: Build, sign, notarize (.app + .pkg), verify, and package macOS .pkg, .dmg & .zip
         env:
           IMCODES_BUILD_VERSION: ${{ needs.check-shell.outputs.version }}
@@ -369,6 +388,8 @@ jobs:
             --tmux-dir dist-node-exe/bundled-tmux-macos \
             --edge-node-app "dist-node-exe/pc-app-edge/IM.codes Node.app" \
             --require-edge-node \
+            --local-automation-bin dist-node-exe/pc-app-local-automation/imcodes-local-automation \
+            --require-local-automation \
             --require-sign \
             --require-notarize \
             --require-mlx
@@ -609,12 +630,25 @@ jobs:
             exit 1
           fi
           echo "bundled_artifacts_sha256=$EDGE_BUNDLED_SHA256" >> "$GITHUB_OUTPUT"
+      - name: Install Rust toolchain (Windows x64)
+        uses: ./.github/actions/setup-rust-toolchain
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+      - name: Build Windows imcodes-local-automation.exe
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release -p imcodes-local-automation
+          test -s target/release/imcodes-local-automation.exe
       - name: Build, sign, and verify Windows PC App .exe
         env:
           IMCODES_BUILD_VERSION: ${{ needs.check-shell.outputs.version }}
           IMCODES_PC_APP_UPDATE_URL: ${{ needs.check-shell.outputs.update_url }}
           IMCODES_LOCALE_DEFAULT_SERVERS: ${{ vars.IMCODES_LOCALE_DEFAULT_SERVERS || secrets.IMCODES_LOCALE_DEFAULT_SERVERS }}
-        run: node scripts/build-pc-app.mjs --platform win32 --arch x64 --version "$env:IMCODES_BUILD_VERSION" --daemon-runtime-dir dist-node-exe/pc-app-daemon-runtime/win32-x64 --require-daemon-runtime --edge-node-exe dist-node-exe/pc-app-edge/imcodes-edge.exe --require-edge-node --require-sign --require-win-asr
+        run: node scripts/build-pc-app.mjs --platform win32 --arch x64 --version "$env:IMCODES_BUILD_VERSION" --daemon-runtime-dir dist-node-exe/pc-app-daemon-runtime/win32-x64 --require-daemon-runtime --edge-node-exe dist-node-exe/pc-app-edge/imcodes-edge.exe --require-edge-node --local-automation-bin target/release/imcodes-local-automation.exe --require-local-automation --require-sign --require-win-asr
       - name: Upload Windows PC App artifacts
         uses: actions/upload-artifact@v4
         with:

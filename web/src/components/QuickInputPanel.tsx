@@ -34,7 +34,12 @@ import {
 import type { WsClient } from '../ws-client.js';
 import type { MachineListItem } from '../api/machines.js';
 import type { JSX, RefObject } from 'preact';
-import { DEFAULT_QUICK_PHRASES, getDefaultQuickCommands, getQuickCommandDescriptionKey } from '../quick-commands.js';
+import {
+  getDefaultQuickCommands,
+  getLocalizedBuiltinQuickPhrases,
+  getQuickCommandDescriptionKey,
+  getQuickCommandShortLabel,
+} from '../quick-commands.js';
 import { copyToClipboard } from '../util/clipboard.js';
 import { tryBuildAliasDirectLink } from '../util/direct-link.js';
 import {
@@ -3592,15 +3597,22 @@ export function QuickInputPanel({
                 {builtinItems.map((item) => {
                   const descKey = isCommand ? getQuickCommandDescriptionKey(item) : null;
                   const desc = descKey ? t(descKey) : '';
+                  const shortLabel = isCommand ? getQuickCommandShortLabel(item, t) : '';
                   return (
                     <button
                       key={item}
                       type="button"
                       class={`qp-chip-default${isCommand ? ' is-command' : ''}`}
+                      data-builtin-command={isCommand ? item : undefined}
                       title={desc || undefined}
                       onClick={() => handleSend(item)}
                     >
-                      {item}
+                      {isCommand ? (
+                        <>
+                          <span class="qp-chip-cmd">{item}</span>
+                          {shortLabel ? <span class="qp-chip-label">{shortLabel}</span> : null}
+                        </>
+                      ) : item}
                     </button>
                   );
                 })}
@@ -4733,7 +4745,7 @@ export function QuickInputPanel({
             title: t('quick_input.phrases'),
             myTitle: t('quick_input.my_phrases'),
             builtinTitle: t('quick_input.builtin_phrases'),
-            builtinItems: DEFAULT_QUICK_PHRASES,
+            builtinItems: getLocalizedBuiltinQuickPhrases(t),
             customItems: data.phrases,
             managing: managePhrases,
             builtinCollapsed: builtinPhrasesCollapsed,

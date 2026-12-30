@@ -32,6 +32,7 @@ export const PC_APP_SHELL_DIRS = Object.freeze([
   'apps/pc-app/native',
   'apps/pc-app/build',
   'apps/pc-app/scripts',
+  'crates/imcodes-local-automation',
 ]);
 
 export const PC_APP_SHELL_FILES = Object.freeze([
@@ -50,11 +51,14 @@ export const PC_APP_SHELL_FILES = Object.freeze([
   'shared/controlled-node-release-manifest.ts',
   'shared/daemon-r2-package.ts',
   'shared/installer-endpoints.json',
+  'shared/local-automation.ts',
   'shared/locale-default-servers.ts',
   'shared/opencode-cli.ts',
+  'shared/pc-screen-capture.ts',
+  'shared/proximity-unlock-proof.ts',
 ]);
 
-const IGNORED_DIR_NAMES = new Set(['node_modules', '.build', 'dist', 'release', 'test', '.git']);
+const IGNORED_DIR_NAMES = new Set(['node_modules', '.build', 'dist', 'release', 'target', 'test', '.git']);
 const IGNORED_FILE_NAMES = new Set(['.DS_Store', 'Thumbs.db']);
 
 function compareAscii(a, b) {

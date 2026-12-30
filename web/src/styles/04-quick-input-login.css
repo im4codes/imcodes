@@ -209,7 +209,10 @@
 .qp-builtin-chips { display: flex; flex-wrap: wrap; gap: 5px; padding: 4px 12px 10px; }
 .qp-chip-default { display: inline-flex; align-items: center; padding: 3px 9px; border-radius: 6px; border: 1px solid rgba(255,255,255,0.14); background: rgba(255,255,255,0.05); color: #cbd5e1; font-size: 11px; font-weight: 500; font-family: inherit; cursor: pointer; white-space: nowrap; transition: all 0.12s; }
 .qp-chip-default:hover { background: rgba(255,255,255,0.13); border-color: rgba(255,255,255,0.32); color: #ffffff; }
-.qp-chip-default.is-command { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11px; }
+.qp-chip-default.is-command { gap: 5px; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11px; }
+.qp-chip-cmd { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+.qp-chip-label { font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 10.5px; font-weight: 500; color: #94a3b8; }
+.qp-chip-default:hover .qp-chip-label { color: #e2e8f0; }
 .qp-history-empty { padding: 12px; font-size: 11px; color: #64748b; font-style: italic; text-align: center; }
 .qp-history-search-row { display: flex; align-items: center; gap: 6px; padding: 6px 10px 4px; }
 .qp-history-search-input { padding: 5px 9px; font-size: 11px; background: rgba(14,17,22,0.78); }
@@ -260,8 +263,11 @@
      excludes the keyboard) so the taller-anchored card still fits above it. */
   .qp { position: fixed; bottom: calc(var(--kbh, 0px) + env(safe-area-inset-bottom, 0px) + 12px); left: 8px; right: 8px; width: calc(var(--imcodes-ui-vw, 100vw) - 16px); box-sizing: border-box; max-height: min(calc(var(--imcodes-ui-vh, 100vh) * 0.82), calc(var(--vvh, var(--imcodes-ui-dvh)) - var(--sat, 0px) - env(safe-area-inset-bottom, 0px) - 88px)); border-radius: 14px; }
   .qp:not(.is-quick-only) { height: min(calc(var(--imcodes-ui-vh, 100vh) * 0.76), calc(var(--vvh, var(--imcodes-ui-dvh)) - var(--sat, 0px) - env(safe-area-inset-bottom, 0px) - 88px)); }
-  .qp-custom-grid { grid-template-columns: 1fr; padding: 6px 10px 8px; }
-  .qp-builtin-chips { padding: 4px 10px 10px; }
+  .qp-custom-grid { grid-template-columns: 1fr; gap: 9px; padding: 6px 10px 10px; }
+  .qp-custom-card-text { padding: 9px 6px 9px 10px; }
+  .qp-builtin-chips { gap: 8px; padding: 6px 10px 12px; }
+  .qp-chip-default { min-height: 32px; padding: 6px 11px; font-size: 12px; }
+  .qp-chip-default.is-command { font-size: 12px; }
   .qp-card-action-btn { width: 26px; height: 26px; }
   .qp-machine-panel .qp-machine-group-filter { flex-wrap: nowrap; gap: 5px; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; -webkit-overflow-scrolling: touch; }
   .qp-machine-panel .qp-machine-group-filter::-webkit-scrollbar { display: none; }

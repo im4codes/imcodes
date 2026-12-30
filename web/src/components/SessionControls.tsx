@@ -6989,7 +6989,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           : [];
   const quickSuggestions = useMemo(() => {
     if (quickSuggestionKind === 'phrase') {
-      return getQuickPhraseSuggestions(quickData.data.phrases, quickSuggestionQuery);
+      return getQuickPhraseSuggestions(quickData.data.phrases, quickSuggestionQuery, t);
     }
     if (quickSuggestionKind === 'model') {
       return getModelCommandSuggestions(availableModelSuggestions, quickSuggestionQuery);
@@ -6998,6 +6998,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       activeSession?.agentType ?? 'claude-code',
       quickData.data.commands,
       quickSuggestionQuery,
+      t,
     );
   }, [
     activeSession?.agentType,
@@ -7006,6 +7007,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     quickData.data.phrases,
     quickSuggestionKind,
     quickSuggestionQuery,
+    t,
   ]);
   const skillSuggestions = useMemo(() => {
     if (quickSuggestionKind !== 'skill') return [] as AgentSkillEntry[];
@@ -8384,11 +8386,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     } else if (kind === 'command') {
       const mq = matchModelCommandTrigger(textBeforeCaret);
       if (mq !== null) return { start: 0, end: caret, text };
-      const sq = matchSlashCommandTrigger(textBeforeCaret);
+      const sq = matchSlashCommandTrigger(textBeforeCaret, t, activeSession?.agentType);
       if (sq !== null) return { start: 0, end: caret, text };
     }
     return null;
-  }, []);
+  }, [activeSession?.agentType, t]);
 
   const removeBareActiveButtonTrigger = useCallback((onlyKind?: QuickTriggerButtonKind, currentQuery = ''): boolean => {
     const active = activeButtonTriggerRef.current;
@@ -20239,7 +20241,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
                 const skillTrigger = inputIsComposing ? null : matchInlineSkillTrigger(text);
                 const modelTrigger = inputIsComposing ? null : matchModelCommandTrigger(text);
-                const slashTrigger = inputIsComposing ? null : matchSlashCommandTrigger(text);
+                const slashTrigger = inputIsComposing ? null : matchSlashCommandTrigger(text, t, activeSession?.agentType);
                 const hasSkillSuggestions = skillTrigger !== null
                   && filterAgentSkills(agentSkills, skillTrigger).length > 0;
                 const prevQuickRange = inlineTriggerRangeRef.current?.owner === 'quick'
@@ -20297,7 +20299,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                     ? null
                     : matchQuickPhraseTrigger(text);
                   const hasPhraseSuggestions = phraseTrigger !== null
-                    && getQuickPhraseSuggestions(quickData.data.phrases, phraseTrigger).length > 0;
+                    && getQuickPhraseSuggestions(quickData.data.phrases, phraseTrigger, t).length > 0;
                   if (phraseTrigger !== null && hasPhraseSuggestions) {
                     setInlineTriggerRange({
                       owner: 'quick',

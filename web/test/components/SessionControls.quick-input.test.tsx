@@ -7,9 +7,13 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/pr
 import { CONTROLLED_NODE_ID_MAX, CONTROLLED_NODE_ID_MIN } from '@shared/controlled-node-identity.js';
 import { shouldHealImeOnInputEvent, shouldHealImeOnKeyDownEvent } from '../../src/ime-keyboard.js';
 
+let mockTranslateOverride: ((key: string) => string) | null = null;
+let mockLanguage = 'en';
+
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
     t: (key: string, opts?: Record<string, unknown>) => {
+      if (mockTranslateOverride) return mockTranslateOverride(key);
       if (key === 'quick_input.title') return 'Quick input';
       if (key === 'session.send_placeholder') return `Send to ${String(opts?.name ?? 'session')}…`;
       if (key === 'session.send_placeholder_desktop_upload') return String(opts?.placeholder ?? '');
@@ -20,7 +24,7 @@ vi.mock('react-i18next', () => ({
       const parts = key.split('.');
       return parts[parts.length - 1];
     },
-    i18n: { language: 'en' },
+    i18n: { get language() { return mockLanguage; } },
   }),
 }));
 
@@ -487,7 +491,7 @@ describe('SessionControls quick input integration', () => {
         history: [],
         sessionHistory: {},
         commands: [],
-        phrases: ['inspect errors', 'custom release checklist'],
+        phrases: ['CI failed, fix custom', 'custom release checklist'],
       },
     };
 
@@ -503,15 +507,15 @@ describe('SessionControls quick input integration', () => {
     );
 
     const input = screen.getByRole('textbox');
-    input.textContent = '#err';
+    input.textContent = '#ci';
     fireEvent.input(input);
-    expect(container.querySelector('[data-quick-phrase="check errors"]')).toBeTruthy();
-    expect(container.querySelector('[data-quick-phrase="inspect errors"]')).toBeTruthy();
+    expect(container.querySelector('[data-quick-phrase="CI failed, fix"]')).toBeTruthy();
+    expect(container.querySelector('[data-quick-phrase="CI failed, fix custom"]')).toBeTruthy();
     expect(container.querySelector('[data-quick-phrase="custom release checklist"]')).toBeNull();
 
     fireEvent.keyDown(input, { key: 'ArrowDown' });
     fireEvent.keyDown(input, { key: 'Enter' });
-    expect(input.textContent).toBe('inspect errors');
+    expect(input.textContent).toBe('CI failed, fix custom');
     expect(container.querySelector('.controls-slash-picker')).toBeNull();
     expect(ws.sendSessionCommand).not.toHaveBeenCalled();
 
@@ -750,9 +754,9 @@ describe('SessionControls quick input integration', () => {
       />,
     );
     const input = screen.getByRole('textbox');
-    input.textContent = '#err';
+    input.textContent = '#ci';
     fireEvent.input(input);
-    expect(container.querySelector('[data-quick-phrase="check errors"]')).toBeTruthy();
+    expect(container.querySelector('[data-quick-phrase="CI failed, fix"]')).toBeTruthy();
 
     fireEvent.click(screen.getByTitle('OpenSpec changes'));
     emitMessage?.({
@@ -765,10 +769,10 @@ describe('SessionControls quick input integration', () => {
       ],
     });
     const changeButton = await screen.findByRole('button', { name: 'attachment-fix' });
-    expect(container.querySelector('[data-quick-phrase="check errors"]')).toBeTruthy();
+    expect(container.querySelector('[data-quick-phrase="CI failed, fix"]')).toBeTruthy();
 
     fireEvent.click(changeButton);
-    expect(input.textContent).toBe('#err @openspec/changes/attachment-fix');
+    expect(input.textContent).toBe('#ci @openspec/changes/attachment-fix');
     expect(container.querySelector('.controls-slash-picker')).toBeNull();
   });
 
@@ -785,14 +789,14 @@ describe('SessionControls quick input integration', () => {
     );
     const input = screen.getByRole('textbox');
     input.focus();
-    input.textContent = '#err';
+    input.textContent = '#ci';
     fireEvent.input(input);
     expect(container.querySelector('.controls-slash-picker')).toBeTruthy();
     fireEvent.blur(input);
     expect(container.querySelector('.controls-slash-picker')).toBeNull();
 
     fireEvent.focus(input);
-    input.textContent = '#err';
+    input.textContent = '#ci';
     fireEvent.input(input);
     expect(container.querySelector('.controls-slash-picker')).toBeTruthy();
     rerender(<SessionControls {...props} activeSession={makeSession({ name: 'deck_other' })} />);
@@ -818,12 +822,12 @@ describe('SessionControls quick input integration', () => {
     );
     const input = screen.getByRole('textbox');
 
-    input.textContent = '#err';
+    input.textContent = '#ci';
     fireEvent.input(input);
     fireEvent.keyDown(input, { key: 'Escape' });
     expect(container.querySelector('.controls-slash-picker')).toBeNull();
 
-    input.textContent = '#err';
+    input.textContent = '#ci';
     fireEvent.input(input);
     fireEvent.click(screen.getByRole('button', { name: 'send' }));
     expect(container.querySelector('.controls-slash-picker')).toBeNull();
@@ -847,9 +851,9 @@ describe('SessionControls quick input integration', () => {
     fireEvent.input(input);
     expect(container.querySelector('.controls-slash-picker')).toBeNull();
 
-    input.textContent = '#err';
+    input.textContent = '#ci';
     fireEvent.input(input);
-    expect(container.querySelector('[data-quick-phrase="check errors"]')).toBeTruthy();
+    expect(container.querySelector('[data-quick-phrase="CI failed, fix"]')).toBeTruthy();
 
     input.textContent = '#no-mobile-match';
     fireEvent.input(input);
@@ -873,7 +877,7 @@ describe('SessionControls quick input integration', () => {
     );
     await waitFor(() => expect(container.querySelectorAll('[data-attachment-seq]')).toHaveLength(2));
     const input = screen.getByRole('textbox');
-    input.textContent = '#err';
+    input.textContent = '#ci';
     fireEvent.input(input);
     expect(container.querySelector('.controls-slash-picker')).toBeTruthy();
 
@@ -1393,9 +1397,9 @@ describe('inline ^ controlled-node paste filtering', () => {
       expect(view.container.querySelector('[data-model-command="sonnet"]')).toBeTruthy();
 
       // Fullwidth `＃` opens quick phrases, while `＃1:` stays ignored
-      input.textContent = '＃err';
+      input.textContent = '＃ci';
       fireEvent.input(input);
-      expect(view.container.querySelector('[data-quick-phrase="check errors"]')).toBeTruthy();
+      expect(view.container.querySelector('[data-quick-phrase="CI failed, fix"]')).toBeTruthy();
       input.textContent = '＃1:';
       fireEvent.input(input);
       expect(view.container.querySelector('.controls-slash-picker')).toBeNull();
@@ -2054,7 +2058,7 @@ describe('mobile composer focus dual-row quick triggers', () => {
     prevent(phraseBtn);
     expect(container.querySelector('.controls-task-pair-picker')).toBeNull();
     expect(container.querySelector('.controls-slash-picker')).toBeTruthy();
-    expect(container.querySelector('[data-quick-phrase="check errors"]')).toBeTruthy();
+    expect(container.querySelector('[data-quick-phrase="CI failed, fix"]')).toBeTruthy();
     expect(input.textContent).toBe('#');
     prevent(commandBtn);
     expect(container.querySelector('[data-slash-command="/compact"]')).toBeTruthy();
@@ -3080,5 +3084,167 @@ describe('mobile composer focus dual-row quick triggers', () => {
     expect(desktopView.container.querySelector('.controls-mobile-dual-row')).toBeNull();
     expect(desktopView.container.querySelector('.controls-composer-quick-triggers')).toBeNull();
     desktopView.unmount();
+  });
+
+  it('supports zh-CN slash command search by label and bilingual # phrase completion', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const zhDict = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../src/i18n/locales/zh-CN.json'), 'utf8')) as Record<string, unknown>;
+    mockLanguage = 'zh-CN';
+    mockTranslateOverride = (key: string) => {
+      const val = key.split('.').reduce<unknown>(
+        (node, part) => (node && typeof node === 'object' ? (node as Record<string, unknown>)[part] : undefined),
+        zhDict,
+      );
+      return typeof val === 'string' ? val : key;
+    };
+    try {
+      const ws = {
+        connected: true,
+        send: vi.fn(),
+        sendSessionCommand: vi.fn(),
+        onMessage: vi.fn(() => () => {}),
+      } as any;
+      const { container } = render(
+        <SessionControls
+          ws={ws}
+          connected
+          activeSession={makeSession({ agentType: 'codex-sdk', projectDir: '/repo' })}
+          quickData={makeQuickData()}
+          sessions={[]}
+          subSessions={[]}
+          serverId="srv-zh"
+        />,
+      );
+      const input = screen.getByRole('textbox');
+
+      // Slash command search by Chinese label inserts canonical English command.
+      input.textContent = '/模型';
+      fireEvent.input(input);
+      expect(container.querySelector('[data-slash-command="/model"]')).toBeTruthy();
+      fireEvent.click(container.querySelector('[data-slash-command="/model"]')!);
+      expect(input.textContent).toBe('/model ');
+
+      input.textContent = '/清空';
+      fireEvent.input(input);
+      expect(container.querySelector('[data-slash-command="/clear"]')).toBeTruthy();
+
+      input.textContent = '/停止';
+      fireEvent.input(input);
+      expect(container.querySelector('[data-slash-command="/stop"]')).toBeTruthy();
+
+      // # completion shows all 6 localized phrases in order with 好的 at index 1.
+      input.textContent = '#';
+      fireEvent.input(input);
+      const allPhrases = Array.from(container.querySelectorAll('[data-quick-phrase]'))
+        .map((el) => el.getAttribute('data-quick-phrase'));
+      expect(allPhrases).toEqual([
+        '继续',
+        '好的',
+        '修复',
+        '拉取代码',
+        '提交并推送',
+        'CI 失败，修复一下',
+      ]);
+
+      // Bilingual filtering: English alias and Chinese text both match.
+      input.textContent = '#ci';
+      fireEvent.input(input);
+      expect(container.querySelector('[data-quick-phrase="CI 失败，修复一下"]')).toBeTruthy();
+
+      input.textContent = '#提交';
+      fireEvent.input(input);
+      expect(container.querySelector('[data-quick-phrase="提交并推送"]')).toBeTruthy();
+      fireEvent.click(container.querySelector('[data-quick-phrase="提交并推送"]')!);
+      expect(input.textContent).toBe('提交并推送');
+    } finally {
+      cleanup();
+      mockTranslateOverride = null;
+      mockLanguage = 'en';
+    }
+  });
+
+  it('keeps /m Enter targeting /model picker in English and supports multi-word Spanish command labels', async () => {
+    cleanup();
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const loadDict = (locale: string) => JSON.parse(
+      fs.readFileSync(path.resolve(__dirname, `../../src/i18n/locales/${locale}.json`), 'utf8'),
+    ) as Record<string, unknown>;
+    const makeT = (dict: Record<string, unknown>) => (key: string) => {
+      const val = key.split('.').reduce<unknown>(
+        (node, part) => (node && typeof node === 'object' ? (node as Record<string, unknown>)[part] : undefined),
+        dict,
+      );
+      return typeof val === 'string' ? val : key;
+    };
+    const ws = {
+      connected: true,
+      send: vi.fn(),
+      sendSessionCommand: vi.fn(),
+      onMessage: vi.fn(() => () => {}),
+    } as any;
+    try {
+      // Real English locale: /m -> Enter must pick /model (NOT /stop via description match) and enter model picker.
+      mockLanguage = 'en';
+      mockTranslateOverride = makeT(loadDict('en'));
+      const enView = render(
+        <SessionControls
+          ws={ws}
+          connected
+          activeSession={makeSession({ agentType: 'codex-sdk', projectDir: '/repo' })}
+          quickData={makeQuickData()}
+          sessions={[]}
+          subSessions={[]}
+          serverId="srv-en-prefix"
+        />,
+      );
+      const enInput = enView.container.querySelector('[role="textbox"]') as HTMLElement;
+      enInput.textContent = '/m';
+      fireEvent.input(enInput);
+      const enOptions = Array.from(enView.container.querySelectorAll('[data-slash-command]'))
+        .map((el) => el.getAttribute('data-slash-command'));
+      expect(enOptions[0]).toBe('/model');
+      expect(enOptions).toContain('/stop');
+      fireEvent.keyDown(enInput, { key: 'Enter' });
+      expect(enInput.textContent).toBe('/model ');
+      enView.unmount();
+
+      // Real Spanish locale: multi-word label /Rápido sí stays open across the space and inserts canonical /fast on.
+      mockLanguage = 'es';
+      mockTranslateOverride = makeT(loadDict('es'));
+      const esView = render(
+        <SessionControls
+          ws={ws}
+          connected
+          activeSession={makeSession({ agentType: 'codex-sdk', projectDir: '/repo' })}
+          quickData={makeQuickData()}
+          sessions={[]}
+          subSessions={[]}
+          serverId="srv-es-label"
+        />,
+      );
+      const esInput = esView.container.querySelector('[role="textbox"]') as HTMLElement;
+      esInput.textContent = '/Rápido ';
+      fireEvent.input(esInput);
+      expect(esView.container.querySelector('[data-slash-command="/fast on"]')).toBeTruthy();
+
+      esInput.textContent = '/Rápido sí';
+      fireEvent.input(esInput);
+      expect(Array.from(esView.container.querySelectorAll('[data-slash-command]')).map((el) => el.getAttribute('data-slash-command')))
+        .toEqual(['/fast on']);
+      fireEvent.keyDown(esInput, { key: 'Enter' });
+      expect(esInput.textContent).toBe('/fast on');
+
+      // Arbitrary command arguments still close the picker.
+      esInput.textContent = '/stop arg';
+      fireEvent.input(esInput);
+      expect(esView.container.querySelector('.controls-slash-picker')).toBeNull();
+      esView.unmount();
+    } finally {
+      cleanup();
+      mockTranslateOverride = null;
+      mockLanguage = 'en';
+    }
   });
 });

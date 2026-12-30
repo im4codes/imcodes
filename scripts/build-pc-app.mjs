@@ -169,6 +169,7 @@ export function parseBuildPcAppArgs(
     allowBareEdgeNode: false,
     requireDaemonRuntime: false,
     requireEdgeNode: false,
+    requireLocalAutomation: false,
     requireSign: false,
     requireNotarize: false,
     requireMlx: false,
@@ -231,6 +232,8 @@ export function parseBuildPcAppArgs(
       opts.requireDaemonRuntime = true;
     } else if (arg === '--require-edge-node') {
       opts.requireEdgeNode = true;
+    } else if (arg === '--require-local-automation') {
+      opts.requireLocalAutomation = true;
     } else if (arg === '--require-sign') {
       opts.requireSign = true;
     } else if (arg === '--require-notarize') {
@@ -953,6 +956,60 @@ function runWindowsSigningScript(
  * Existing valid signatures (for example `node.exe` and `.dll`s signed in `ci.yml`)
  * are preserved untouched; unsigned/missing items (such as `.node` addons) are signed.
  */
+export function ensureWindowsStagedFileSigned({
+  filePath,
+  requireSign = false,
+  execFn = execFileSync,
+  env = process.env,
+  purpose = 'Windows PE',
+  windowsSigning = resolveWindowsSigningConfig(env),
+}) {
+  const fileInfo = inspectNonSymlinkRegularFile(filePath);
+  if (fileInfo.isSymlink || !fileInfo.isFile || fileInfo.size === 0) {
+    throw new Error(
+      `${purpose} must be a non-empty regular file (not a symbolic link) before signing at ${filePath}`,
+    );
+  }
+  if (!windowsSigning) {
+    if (requireSign) {
+      throw new Error(
+        `Windows release signing configuration (Azure Artifact Signing or PFX) is required for ${purpose} signing (--require-sign)`,
+      );
+    }
+    return { signed: false, preserved: false };
+  }
+  let alreadyValid = false;
+  try {
+    runWindowsSigningScript(
+      buildWindowsSigningPsArgs({
+        mode: 'Verify',
+        artifactPath: filePath,
+        config: windowsSigning,
+      }),
+      { execFn, env, purpose: `${purpose} pre-sign verification` },
+    );
+    alreadyValid = true;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes('SystemRoot is required')) {
+      throw err;
+    }
+    alreadyValid = false;
+  }
+  if (alreadyValid) {
+    return { signed: false, preserved: true };
+  }
+  runWindowsSigningScript(
+    buildWindowsSigningPsArgs({
+      mode: 'Sign',
+      artifactPath: filePath,
+      config: windowsSigning,
+    }),
+    { execFn, env, purpose: `${purpose} signing` },
+  );
+  return { signed: true, preserved: false };
+}
+
 export function ensureWindowsStagedDaemonRuntimeSigned({
   daemonRuntimeDir,
   requireSign = false,
@@ -972,37 +1029,19 @@ export function ensureWindowsStagedDaemonRuntimeSigned({
   let preservedCount = 0;
   let signedCount = 0;
   for (const peFile of peFiles) {
-    let alreadyValid = false;
-    try {
-      runWindowsSigningScript(
-        buildWindowsSigningPsArgs({
-          mode: 'Verify',
-          artifactPath: peFile,
-          config: windowsSigning,
-        }),
-        { execFn, env, purpose: 'Windows daemon-runtime PE pre-sign verification' },
-      );
-      alreadyValid = true;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('SystemRoot is required')) {
-        throw err;
-      }
-      alreadyValid = false;
-    }
-    if (alreadyValid) {
+    const result = ensureWindowsStagedFileSigned({
+      filePath: peFile,
+      requireSign,
+      execFn,
+      env,
+      purpose: 'Windows daemon-runtime PE',
+      windowsSigning,
+    });
+    if (result.preserved) {
       preservedCount += 1;
-      continue;
+    } else if (result.signed) {
+      signedCount += 1;
     }
-    runWindowsSigningScript(
-      buildWindowsSigningPsArgs({
-        mode: 'Sign',
-        artifactPath: peFile,
-        config: windowsSigning,
-      }),
-      { execFn, env, purpose: 'Windows daemon-runtime PE signing' },
-    );
-    signedCount += 1;
   }
   return { signedCount, preservedCount, totalPeCount: peFiles.length };
 }
@@ -1089,6 +1128,54 @@ function stageBundledDaemonRuntime({
  * - Windows: `imcodes.exe` (manifest reset to `asInvoker`), `daemon-runtime/`, optional `imcodes-speech-win.exe` (+ companion `.dll`s)
  * - Linux: `imcodes`, `daemon-runtime/`, optional `imcodes-speech-linux` (+ companion `.so`s)
  */
+function inspectNonSymlinkRegularFile(filePath) {
+  if (!filePath) return { exists: false, isFile: false, isSymlink: false, size: 0 };
+  try {
+    const st = lstatSync(filePath);
+    if (st.isSymbolicLink()) {
+      return { exists: true, isFile: false, isSymlink: true, size: 0 };
+    }
+    return { exists: true, isFile: st.isFile(), isSymlink: false, size: st.size };
+  } catch (err) {
+    if (err && typeof err === 'object' && 'code' in err && err.code === 'ENOENT') {
+      return { exists: false, isFile: false, isSymlink: false, size: 0 };
+    }
+    throw err;
+  }
+}
+
+function assertNonSymlinkLocalAutomationBinary(info, filePath, expectedName, { required = false } = {}) {
+  const suffix = required ? ' (--require-local-automation)' : '';
+  if (!info.exists) {
+    if (required) {
+      throw new Error(`Bundled ${expectedName} missing at ${filePath || '(unset)'}${suffix}`);
+    }
+    return false;
+  }
+  if (info.isSymlink) {
+    throw new Error(`Bundled ${expectedName} must not be a symbolic link at ${filePath}${suffix}`);
+  }
+  if (!info.isFile) {
+    throw new Error(`Bundled ${expectedName} is not a regular file at ${filePath}${suffix}`);
+  }
+  if (info.size === 0) {
+    throw new Error(`Bundled ${expectedName} is empty at ${filePath}${suffix}`);
+  }
+  return true;
+}
+
+function resolveStagedLocalAutomationBinary(localAutomationBinPath, platform, { requireLocalAutomation = false } = {}) {
+  const expectedName = platform === 'win32' ? 'imcodes-local-automation.exe' : 'imcodes-local-automation';
+  const info = inspectNonSymlinkRegularFile(localAutomationBinPath);
+  if (!assertNonSymlinkLocalAutomationBinary(info, localAutomationBinPath, expectedName, { required: requireLocalAutomation })) {
+    return null;
+  }
+  if (platform !== 'win32') {
+    accessSync(localAutomationBinPath, fsConstants.X_OK);
+  }
+  return localAutomationBinPath;
+}
+
 export function stagePcAppResources({
   platform,
   nodeExePath,
@@ -1105,6 +1192,7 @@ export function stagePcAppResources({
   linuxSpeechBinPath,
   linuxSpeechRuntimeLibs,
   localAutomationBinPath,
+  requireLocalAutomation = false,
   visionOcrBinPath,
   requireWinAsr = false,
   requireLinuxAsr = false,
@@ -1150,10 +1238,10 @@ export function stagePcAppResources({
     }
 
     let destLocalAutomation = null;
-    if (localAutomationBinPath && inspectRegularFile(localAutomationBinPath).isFile) {
-      accessSync(localAutomationBinPath, fsConstants.X_OK);
+    const validLocalAutomation = resolveStagedLocalAutomationBinary(localAutomationBinPath, platform, { requireLocalAutomation });
+    if (validLocalAutomation) {
       destLocalAutomation = join(absStageDir, 'imcodes-local-automation');
-      cpSync(localAutomationBinPath, destLocalAutomation);
+      copyFileSync(validLocalAutomation, destLocalAutomation);
       chmodSync(destLocalAutomation, 0o755);
     }
 
@@ -1269,9 +1357,10 @@ export function stagePcAppResources({
       absStageDir,
     });
     let destLocalAutomationWin = null;
-    if (localAutomationBinPath && inspectRegularFile(localAutomationBinPath).isFile) {
+    const validLocalAutomationWin = resolveStagedLocalAutomationBinary(localAutomationBinPath, platform, { requireLocalAutomation });
+    if (validLocalAutomationWin) {
       destLocalAutomationWin = join(absStageDir, 'imcodes-local-automation.exe');
-      cpSync(localAutomationBinPath, destLocalAutomationWin);
+      copyFileSync(validLocalAutomationWin, destLocalAutomationWin);
     }
     return {
       stageDir: absStageDir,
@@ -1320,10 +1409,10 @@ export function stagePcAppResources({
       absStageDir,
     });
     let destLocalAutomationLinux = null;
-    if (localAutomationBinPath && inspectRegularFile(localAutomationBinPath).isFile) {
-      accessSync(localAutomationBinPath, fsConstants.X_OK);
+    const validLocalAutomationLinux = resolveStagedLocalAutomationBinary(localAutomationBinPath, platform, { requireLocalAutomation });
+    if (validLocalAutomationLinux) {
       destLocalAutomationLinux = join(absStageDir, 'imcodes-local-automation');
-      cpSync(localAutomationBinPath, destLocalAutomationLinux);
+      copyFileSync(validLocalAutomationLinux, destLocalAutomationLinux);
       chmodSync(destLocalAutomationLinux, 0o755);
     }
     return {
@@ -1454,6 +1543,8 @@ export function verifyPackagedMacosApp(
     execFn = execFileSync,
     requireNotarized = false,
     requireMlx = false,
+    requireLocalAutomation = false,
+    requireUniversalLocalAutomation = false,
     requireDaemonRuntime = false,
     requireUniversalDaemonRuntime = true,
   } = {},
@@ -1510,6 +1601,18 @@ export function verifyPackagedMacosApp(
   }
   const hasMlxMetallib = metallibInfo.isFile && metallibInfo.size > 0;
 
+  const bundledLocalAutomation = join(resourcesDir, 'imcodes-local-automation');
+  const localAutomationInfo = inspectNonSymlinkRegularFile(bundledLocalAutomation);
+  const hasLocalAutomation = assertNonSymlinkLocalAutomationBinary(
+    localAutomationInfo,
+    bundledLocalAutomation,
+    'imcodes-local-automation',
+    { required: requireLocalAutomation },
+  );
+  if (hasLocalAutomation) {
+    accessSync(bundledLocalAutomation, fsConstants.X_OK);
+  }
+
   const tmuxReport = verifyBundledTmux(resourcesDir, { execFn });
   const daemonRuntime = verifyPackagedDaemonRuntime({
     resourcesDir,
@@ -1524,6 +1627,18 @@ export function verifyPackagedMacosApp(
   execFn('codesign', ['--verify', '--strict', '--verbose=2', bundledSpeech], { stdio: 'pipe' });
   if (hasMlxSpeech) {
     execFn('codesign', ['--verify', '--strict', '--verbose=2', bundledMlxSpeech], { stdio: 'pipe' });
+  }
+  if (hasLocalAutomation) {
+    if (requireUniversalLocalAutomation) {
+      const archs = new Set(readMachOArchs(bundledLocalAutomation, execFn));
+      const missingArchs = UNIVERSAL_MACOS_REQUIRED_ARCHS.filter((arch) => !archs.has(arch));
+      if (missingArchs.length > 0) {
+        throw new Error(
+          `Bundled imcodes-local-automation must be a universal binary (${UNIVERSAL_MACOS_REQUIRED_ARCHS.join('+')}), missing [${missingArchs.join(', ')}] at ${bundledLocalAutomation}`,
+        );
+      }
+    }
+    execFn('codesign', ['--verify', '--strict', '--verbose=2', bundledLocalAutomation], { stdio: 'pipe' });
   }
   if (daemonRuntime?.nodePath) {
     if (requireUniversalDaemonRuntime) {
@@ -1572,6 +1687,7 @@ export function verifyPackagedMacosApp(
     imcodesPath: bundledImcodes,
     ...(daemonRuntime ? { daemonRuntime } : {}),
     ...(hasMlxSpeech ? { mlxSpeechPath: bundledMlxSpeech } : {}),
+    ...(hasLocalAutomation ? { localAutomationPath: bundledLocalAutomation } : {}),
     mlxMetallibPresent: hasMlxMetallib,
     daemonVersion,
     tmuxReport,
@@ -1591,6 +1707,7 @@ export function verifyPackagedWindowsDir(
     expectedSignerSha256 = '',
     requireWinAsr = false,
     requireEdgeNode = false,
+    requireLocalAutomation = false,
     requireDaemonRuntime = false,
     requireSign = false,
     platform = process.platform,
@@ -1635,6 +1752,14 @@ export function verifyPackagedWindowsDir(
   if (requireEdgeNode && !bundledEdgePresent) {
     throw new Error(`Bundled controlled-node imcodes-edge.exe missing at ${bundledEdgeExe} (--require-edge-node)`);
   }
+  const localAutomationExe = join(resourcesDir, 'imcodes-local-automation.exe');
+  const localAutomationInfo = inspectNonSymlinkRegularFile(localAutomationExe);
+  const localAutomationPresent = assertNonSymlinkLocalAutomationBinary(
+    localAutomationInfo,
+    localAutomationExe,
+    'imcodes-local-automation.exe',
+    { required: requireLocalAutomation },
+  );
   if (bundledEdgePresent) {
     const iniInfo = inspectRegularFile(bundledEdgeIni);
     if (!iniInfo.isFile || iniInfo.size === 0) {
@@ -1729,6 +1854,7 @@ export function verifyPackagedWindowsDir(
     : [];
   const extraVerifyArtifacts = [
     ...(bundledEdgePresent ? [bundledEdgeExe] : []),
+    ...(localAutomationPresent ? [localAutomationExe] : []),
     ...daemonRuntimePeFiles,
   ];
   const effectiveExpectedSha256 = expectedSignerSha256 || (windowsSigning?.mode === 'pfx' ? windowsSigning.expectedSha256 : '');
@@ -1775,6 +1901,8 @@ export function verifyPackagedWindowsDir(
     winAsrProbeVerified,
     bundledEdgePresent,
     ...(bundledEdgePresent ? { bundledEdgeExe, bundledEdgeIni, bundledEdgePs1 } : {}),
+    localAutomationPresent,
+    ...(localAutomationPresent ? { localAutomationExe } : {}),
     manifestVerified,
     ...(installerExePath ? { installerExePath: resolve(installerExePath) } : {}),
     daemonVersion,
@@ -3359,6 +3487,8 @@ export async function runBuildPcApp(opts, deps = {}) {
       return verifyMacAppFn(appPath, {
         requireNotarized: opts.requireNotarize,
         requireMlx: requireMlxForBuild,
+        requireLocalAutomation: Boolean(opts.requireLocalAutomation),
+        requireUniversalLocalAutomation: opts.arch === 'universal',
         requireDaemonRuntime: Boolean(opts.requireDaemonRuntime),
         requireUniversalDaemonRuntime: opts.arch === 'universal',
       });
@@ -3377,6 +3507,7 @@ export async function runBuildPcApp(opts, deps = {}) {
       expectedSignerSha256: process.env.IMCODES_WINDOWS_SIGNING_CERT_SHA256?.trim() ?? '',
       requireWinAsr: Boolean(opts.requireWinAsr),
       requireEdgeNode: Boolean(opts.requireEdgeNode),
+      requireLocalAutomation: Boolean(opts.requireLocalAutomation),
       requireDaemonRuntime: Boolean(opts.requireDaemonRuntime),
       requireSign: Boolean(opts.requireSign),
       platform: hostPlatform,
@@ -3451,6 +3582,7 @@ export async function runBuildPcApp(opts, deps = {}) {
     linuxSpeechBinPath: linuxSpeech?.binPath,
     linuxSpeechRuntimeLibs: linuxSpeech?.runtimeLibs,
     ...(opts.localAutomationBin ? { localAutomationBinPath: opts.localAutomationBin } : {}),
+    requireLocalAutomation: Boolean(opts.requireLocalAutomation),
     ...(visionOcrBinPath ? { visionOcrBinPath } : {}),
     requireLinuxAsr: opts.platform === 'linux' ? Boolean(opts.requireLinuxAsr) : false,
     stageDir: opts.stageDir,
@@ -3478,6 +3610,15 @@ export async function runBuildPcApp(opts, deps = {}) {
       requireSign: Boolean(opts.requireSign),
       execFn: execTscFn,
       env: deps.env ?? childEnv,
+    });
+  }
+  if (opts.platform === 'win32' && staged.localAutomationBinPath) {
+    ensureWindowsStagedFileSigned({
+      filePath: staged.localAutomationBinPath,
+      requireSign: Boolean(opts.requireSign),
+      execFn: execTscFn,
+      env: deps.env ?? childEnv,
+      purpose: 'Windows imcodes-local-automation.exe',
     });
   }
 
@@ -3528,6 +3669,8 @@ export async function runBuildPcApp(opts, deps = {}) {
     const verification = verifyMacAppFn(appPath, {
       requireNotarized: opts.requireNotarize,
       requireMlx: requireMlxForBuild,
+      requireLocalAutomation: Boolean(opts.requireLocalAutomation || staged.localAutomationBinPath),
+      requireUniversalLocalAutomation: opts.arch === 'universal',
       requireDaemonRuntime: Boolean(opts.requireDaemonRuntime || staged.daemonRuntimeDir),
       requireUniversalDaemonRuntime: opts.arch === 'universal',
     });
@@ -3587,6 +3730,7 @@ export async function runBuildPcApp(opts, deps = {}) {
     expectedSignerSha256: childEnv.IMCODES_WINDOWS_SIGNING_CERT_SHA256?.trim() ?? '',
     requireWinAsr: Boolean(opts.requireWinAsr),
     requireEdgeNode: Boolean(opts.requireEdgeNode),
+    requireLocalAutomation: Boolean(opts.requireLocalAutomation || staged.localAutomationBinPath),
     requireDaemonRuntime: Boolean(opts.requireDaemonRuntime || staged.daemonRuntimeDir),
     requireSign: Boolean(opts.requireSign),
     platform: hostPlatform,

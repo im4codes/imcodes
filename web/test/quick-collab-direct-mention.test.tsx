@@ -285,11 +285,18 @@ describe('QuickCollabAgentsModal dedup, worker filtering & direct @ mention', ()
       />,
     );
 
-    // Default open: currentSubs is active and visible without checking external toggle
+    // Default open: main-first picks sameServer; currentSubs tab stays visible & collapsed without checking external toggle
     await waitFor(() => {
-      expect(screen.getByTestId('quick-collab-candidate-srv-host-deck_sub_cur_1')).toBeTruthy();
+      expect(screen.getByTestId('quick-collab-tab-sameServer').textContent).toContain('(1)');
     });
+    expect(screen.getByTestId('quick-collab-tab-sameServer').getAttribute('aria-selected')).toBe('true');
     expect((screen.getByTestId('quick-collab-show-subs-toggle') as HTMLInputElement).checked).toBe(false);
+
+    // Switch to currentSubs -> collapsed by default, click toggle to reveal merged CurBot & SubW1
+    fireEvent.click(screen.getByTestId('quick-collab-tab-currentSubs'));
+    expect(screen.queryByTestId('quick-collab-candidate-srv-host-deck_sub_cur_1')).toBeNull();
+    fireEvent.click(screen.getByTestId('quick-collab-current-subs-toggle'));
+    expect(screen.getByTestId('quick-collab-candidate-srv-host-deck_sub_cur_1')).toBeTruthy();
 
     // Enable showSubSessions to inspect nested external sub-sessions in sameServer
     fireEvent.click(screen.getByTestId('quick-collab-show-subs-toggle'));
@@ -399,10 +406,11 @@ describe('QuickCollabAgentsModal dedup, worker filtering & direct @ mention', ()
       />,
     );
 
-    // Default open: currentSubs is active immediately without checking external toggle
+    // Default open: main-first picks sameServer; switch to currentSubs and expand to inspect row
     await waitFor(() => {
-      expect(screen.getByTestId('quick-collab-mention-srv-host-deck_sub_cur')).toBeTruthy();
+      expect(screen.getByTestId('quick-collab-mention-srv-host-deck_ops_brain')).toBeTruthy();
     });
+    expect(screen.getByTestId('quick-collab-tab-sameServer').getAttribute('aria-selected')).toBe('true');
 
     // Missing pinned member disables @
     expect((screen.getByTestId('quick-collab-mention-pinned-ag-miss') as HTMLButtonElement).disabled).toBe(true);
@@ -418,6 +426,9 @@ describe('QuickCollabAgentsModal dedup, worker filtering & direct @ mention', ()
 
     // Enable showSubSessions for later external sub-session expansion on sameServer/remoteServers
     fireEvent.click(screen.getByTestId('quick-collab-show-subs-toggle'));
+    fireEvent.click(screen.getByTestId('quick-collab-tab-currentSubs'));
+    expect(screen.queryByTestId('quick-collab-candidate-srv-host-deck_sub_cur')).toBeNull();
+    fireEvent.click(screen.getByTestId('quick-collab-current-subs-toggle'));
     const curRow = screen.getByTestId('quick-collab-candidate-srv-host-deck_sub_cur');
     fireEvent.input(curRow.querySelector('input')!, { target: { value: '@@@' } });
     fireEvent.click(screen.getByTestId('quick-collab-mention-srv-host-deck_sub_cur'));
@@ -533,11 +544,14 @@ describe('QuickCollabAgentsModal dedup, worker filtering & direct @ mention', ()
     const input = view.container.querySelector('.controls-input[contenteditable="true"]') as HTMLDivElement;
     expect(input).not.toBeNull();
 
-    // 1. Open from 👥 button with 0 pinned agents and click @ on unpinned current sub (visible by default)
+    // 1. Open from 👥 button with 0 pinned agents; switch to currentSubs, expand toggle, and click @ on unpinned current sub
     fireEvent.click(view.getByTestId('quick-collab-trigger-desktop'));
     await waitFor(() => {
-      expect(screen.getByTestId('quick-collab-mention-srv-host-deck_sub_helper')).toBeTruthy();
+      expect(screen.getByTestId('quick-collab-tab-sameServer').getAttribute('aria-selected')).toBe('true');
     });
+    fireEvent.click(screen.getByTestId('quick-collab-tab-currentSubs'));
+    expect(screen.queryByTestId('quick-collab-mention-srv-host-deck_sub_helper')).toBeNull();
+    fireEvent.click(screen.getByTestId('quick-collab-current-subs-toggle'));
     fireEvent.click(screen.getByTestId('quick-collab-mention-srv-host-deck_sub_helper'));
     await waitFor(() => {
       expect(screen.queryByTestId('quick-collab-modal')).toBeNull();

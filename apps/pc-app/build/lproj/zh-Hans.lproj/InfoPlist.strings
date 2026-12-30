@@ -1,2 +1,3 @@
 "CFBundleDisplayName" = "IM.codes 爱码";
 "CFBundleName" = "IM.codes 爱码";
+"NSBluetoothAlwaysUsageDescription" = "IM.codes 需要蓝牙权限，以检测已配对设备并实现近场自动锁屏与解锁。";

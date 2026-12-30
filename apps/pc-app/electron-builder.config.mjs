@@ -195,6 +195,7 @@ export function createPcAppElectronBuilderConfig({
         NSMicrophoneUsageDescription: 'IM.codes needs microphone access for voice dictation and audio input.',
         NSSpeechRecognitionUsageDescription: 'IM.codes needs speech recognition access to transcribe your voice in chat.',
         NSScreenCaptureUsageDescription: 'IM.codes needs screen recording access for screenshots, annotations, and area recording.',
+        NSBluetoothAlwaysUsageDescription: 'IM.codes needs Bluetooth access to detect paired devices for proximity lock and unlock.',
       },
       hardenedRuntime: macSigning.hardenedRuntime,
       ...(macSigning.identity !== undefined ? { identity: macSigning.identity } : {}),

@@ -104,6 +104,7 @@ export function isNonDaemonApiUse(use: ApiPathUse): boolean {
     'src/ops/verify-watch-sticky.ts': ['/api/server/:param/timeline/history', '/api/server/:param/session/send'], // operator CLI JWT
     'src/tracker/gitlab.ts': ['/api/v4'], // external GitLab API token
     'src/repo/detector.ts': ['/api/v3', '/api/v4'], // repository metadata, not a server call
+    'src/agent/providers/codebuddy-streamable-http.ts': ['/api/v1/acp', '/api/v1/acp/connect'], // local loopback CodeBuddy CLI streamable-http ACP gateway, not IM.codes server
   };
   // Shared local node UI paths never leave loopback and carry no server token.
   if (use.path === '/api/state' || use.path === '/api/action' || use.path === '/api/daemon/logs') return use.file.startsWith('src/node/');

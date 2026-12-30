@@ -49,14 +49,19 @@
 .quick-collab-modal-backdrop {
   position: fixed;
   inset: 0;
+  width: var(--imcodes-ui-vw, 100%);
   height: var(--vvh, var(--imcodes-ui-dvh));
   max-height: var(--vvh, var(--imcodes-ui-dvh));
   box-sizing: border-box;
-  z-index: 1200;
+  z-index: 10005;
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 12px;
+  padding:
+    calc(max(var(--sat, 0px), env(safe-area-inset-top, 0px)) + 12px)
+    calc(max(var(--sar, 0px), env(safe-area-inset-right, 0px)) + 12px)
+    calc(max(var(--sab, 0px), env(safe-area-inset-bottom, 0px)) + 12px)
+    calc(max(var(--sal, 0px), env(safe-area-inset-left, 0px)) + 12px);
   background: rgba(2, 6, 23, 0.68);
 }
 .quick-collab-modal-card {
@@ -64,6 +69,7 @@
   flex-direction: column;
   width: min(560px, 100%);
   max-height: min(100%, 720px);
+  min-height: 0;
   border-radius: 12px;
   border: 1px solid var(--light-border, rgba(255, 255, 255, 0.14));
   background: var(--light-bg-elevated, #0f172a);
@@ -76,6 +82,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  flex-shrink: 0;
   padding: 12px 16px;
   border-bottom: 1px solid var(--light-border, rgba(255, 255, 255, 0.1));
 }
@@ -104,15 +111,23 @@
   flex-shrink: 0;
 }
 .quick-collab-close-btn {
-  width: 28px;
-  height: 28px;
-  border: none;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--light-text-muted, #94a3b8);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  min-width: 34px;
+  min-height: 34px;
+  padding: 0;
+  border: 1px solid rgba(148, 163, 184, 0.34);
+  border-radius: 8px;
+  background: rgba(148, 163, 184, 0.14);
+  color: var(--light-text, #f1f5f9);
   cursor: pointer;
-  font-size: 15px;
+  font-size: 16px;
+  line-height: 1;
   flex-shrink: 0;
+  -webkit-tap-highlight-color: transparent;
 }
 .quick-collab-identity-backdrop {
   z-index: 10010;
@@ -131,12 +146,14 @@
   overflow-wrap: anywhere;
 }
 .quick-collab-close-btn:hover {
-  background: rgba(148, 163, 184, 0.14);
-  color: var(--light-text, #e2e8f0);
+  border-color: rgba(148, 163, 184, 0.55);
+  background: rgba(148, 163, 184, 0.24);
+  color: var(--light-text, #ffffff);
 }
 .quick-collab-error {
   margin: 8px 16px 0;
   padding: 8px 10px;
+  flex-shrink: 0;
   border-radius: 8px;
   border: 1px solid rgba(239, 68, 68, 0.4);
   background: rgba(239, 68, 68, 0.14);
@@ -147,13 +164,20 @@
   display: flex;
   flex-direction: column;
   gap: 14px;
-  padding: 14px 16px 16px;
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 14px 16px calc(16px + max(var(--sab, 0px), env(safe-area-inset-bottom, 0px)));
   overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  touch-action: pan-y;
 }
 .quick-collab-section {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  flex-shrink: 0;
 }
 .quick-collab-section-head {
   display: flex;
@@ -381,6 +405,26 @@
 .quick-collab-expand-btn.is-orphan {
   margin-left: 2px;
 }
+.quick-collab-expand-btn.is-current-subs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  margin: 0;
+  padding: 9px 12px;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  border-radius: 8px;
+  background: rgba(30, 41, 59, 0.45);
+  color: #93c5fd;
+  font-size: 12px;
+  font-weight: 600;
+  text-align: left;
+  -webkit-tap-highlight-color: transparent;
+}
+.quick-collab-expand-btn.is-current-subs:hover {
+  border-color: rgba(147, 197, 253, 0.45);
+  background: rgba(30, 41, 59, 0.72);
+}
 .quick-collab-server-group {
   display: flex;
   flex-direction: column;
@@ -398,12 +442,21 @@
 @media (max-width: 640px) {
   .quick-collab-modal-backdrop {
     align-items: flex-end;
-    padding: 0;
+    padding: calc(max(var(--sat, 0px), env(safe-area-inset-top, 0px)) + 12px) var(--sar, 0px) 0 var(--sal, 0px);
   }
   .quick-collab-modal-card {
     width: 100%;
-    max-height: 100%;
+    max-height: calc(var(--vvh, var(--imcodes-ui-dvh)) - max(var(--sat, 0px), env(safe-area-inset-top, 0px)) - 12px);
     border-radius: 14px 14px 0 0;
+  }
+  .quick-collab-close-btn {
+    width: 36px;
+    height: 36px;
+    min-width: 36px;
+    min-height: 36px;
+  }
+  .quick-collab-expand-btn.is-current-subs {
+    min-height: 38px;
   }
   .quick-collab-candidate-row {
     flex-wrap: wrap;

@@ -556,6 +556,11 @@ describe('Work Plan shared AgentSessionPicker & project auto-follow', () => {
     });
     fireEvent.click(screen.getByTestId('work-plan-editor-picker-tab-currentSubs'));
     await waitFor(() => {
+      expect(screen.getByTestId('work-plan-editor-picker-current-subs-toggle').getAttribute('aria-expanded')).toBe('false');
+    });
+    expect(screen.queryByTestId('work-plan-editor-picker-option-srv-1-deck_sub_cur')).toBeNull();
+    fireEvent.click(screen.getByTestId('work-plan-editor-picker-current-subs-toggle'));
+    await waitFor(() => {
       expect(screen.getByTestId('work-plan-editor-picker-option-srv-1-deck_sub_cur')).toBeTruthy();
     });
     fireEvent.click(screen.getByTestId('work-plan-editor-picker-show-subs-toggle'));

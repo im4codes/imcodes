@@ -60,10 +60,12 @@ function attachSharedConnection(
   connection: ReturnType<typeof makeTrackedConnection>['connection'],
 ) {
   const internal = provider as unknown as {
+    profile: { multiplexedSessionTransport?: boolean };
     child: { killed: boolean; exitCode: number | null; signalCode: NodeJS.Signals | null };
     connection: ReturnType<typeof makeTrackedConnection>['connection'];
     initPromise: Promise<void>;
   };
+  internal.profile = { ...internal.profile, multiplexedSessionTransport: false };
   internal.child = { killed: false, exitCode: null, signalCode: null };
   internal.connection = connection;
   internal.initPromise = Promise.resolve();

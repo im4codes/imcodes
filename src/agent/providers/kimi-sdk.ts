@@ -115,6 +115,7 @@ import {
   type WriteTextFileResponse,
   type ReadTextFileRequest,
   type ReadTextFileResponse,
+  type Stream,
 } from '@agentclientprotocol/sdk/unstable';
 import {
   createAcpClientConnection,
@@ -282,6 +283,10 @@ export interface AcpCliProviderProfile {
   resumeWithoutReplay?: boolean;
   /** Spawn one dedicated ACP process per session instead of one shared front server. */
   perSessionTransport?: boolean;
+  /** Multiplex multiple independent ACP sessions (each with its own
+   *  ClientSideConnection and AcpTransportSlot) over ONE shared server process
+   *  (e.g. CodeBuddy `--serve --acp --acp-transport streamable-http`). */
+  multiplexedSessionTransport?: boolean;
   /** When perSessionTransport is true, allow listModels() to probe via a one-shot
    *  isolated ACP process (mcpServers: []) torn down immediately afterward. */
   perSessionModelProbe?: boolean;
@@ -476,7 +481,7 @@ interface KimiSdkSessionState {
   isolatedDisposeInFlight?: Promise<void>;
 }
 
-interface AcpFileFingerprint {
+export interface AcpFileFingerprint {
   realpath: string | null;
   dev: number;
   ino: number;
@@ -484,11 +489,32 @@ interface AcpFileFingerprint {
   mtimeMs: number;
 }
 
-interface AcpExecutableFingerprint {
+export interface AcpExecutableFingerprint {
   executable: string;
   primary: AcpFileFingerprint;
   scriptPath?: string;
   script?: AcpFileFingerprint | null;
+}
+
+export interface MultiplexedAcpSessionHandle {
+  readonly connectionId: string;
+  readonly stream: Stream;
+  readonly child: ChildProcessWithoutNullStreams | null;
+  readonly serverToken: object;
+  close(): Promise<void>;
+  onServerExit(cb: (err: Error) => void): () => void;
+}
+
+export interface MultiplexedAcpServerHooks {
+  ensureServer(config: ProviderConfig, options?: { refreshExecutable?: boolean }): Promise<boolean>;
+  openSessionStream(config: ProviderConfig): Promise<MultiplexedAcpSessionHandle>;
+  teardownServer(): Promise<void>;
+  isServerAlive(): boolean;
+  getServerToken(): object;
+  getServerChild(): ChildProcessWithoutNullStreams | null;
+  getServerStderrTail(): { tail: string; truncated: boolean };
+  hasServerExecutableChanged(): boolean;
+  getFallbackActive(): boolean;
 }
 
 type AcpCatalogRpcName = 'session/new' | 'session/resume' | 'session/load';
@@ -518,6 +544,10 @@ interface IsolatedAcpTransport extends AcpTransportSlot {
    *  asynchronous model switch) so no new prompt is dispatched onto the
    *  poisoned connection before teardown completes. */
   authFailedError?: ProviderError;
+  /** Backed by a shared multiplexed server process when set; teardown closes
+   *  only this session handle and MUST NOT kill the shared child process. */
+  multiplexedHandle?: MultiplexedAcpSessionHandle;
+  multiplexedServerToken?: object;
 }
 
 function isExistingDirectory(dir?: string): dir is string {
@@ -1149,10 +1179,12 @@ export class KimiSdkProvider implements TransportProvider {
    *  onto the poisoned connection before login/retry recycles it. */
   private sharedAuthFailedError: ProviderError | null = null;
   private sharedAuthFailedConnection: AcpClientConnection | null = null;
+  private sharedAuthFailedServerToken: object | null = null;
   private sharedExecutableFingerprint: AcpExecutableFingerprint | null = null;
   private sharedSpawnedCwd?: string;
   private sharedHasStartedOnce = false;
   private readonly sharedSessionReadyInFlight = new Set<string>();
+  private readonly sharedSessionReadyAttempts = new Map<string, Set<object>>();
   private idleHibernateTimer: ReturnType<typeof setTimeout> | null = null;
   private idleSweepInFlight: Promise<void> | null = null;
   private modelProbeInFlight: Promise<void> | null = null;
@@ -1194,6 +1226,40 @@ export class KimiSdkProvider implements TransportProvider {
     } : null;
   }
 
+  protected getMultiplexedTransport(): MultiplexedAcpServerHooks | null {
+    return null;
+  }
+
+  private isMultiplexedActive(): boolean {
+    const mux = this.getMultiplexedTransport();
+    return Boolean(this.profile.multiplexedSessionTransport && mux && !mux.getFallbackActive());
+  }
+
+  protected resolveAcpExecutableForHost(config: ProviderConfig, options?: { refresh?: boolean }) {
+    return this.resolveAcpExecutable(config, options);
+  }
+
+  protected captureExecutableFingerprintForHost(executable: string, firstArg?: string): AcpExecutableFingerprint | null {
+    return captureExecutableFingerprint(executable, firstArg);
+  }
+
+  protected hasExecutableFingerprintChangedForHost(prev: AcpExecutableFingerprint | null | undefined): boolean {
+    return this.hasExecutableFingerprintChanged(prev);
+  }
+
+  protected resolveAcpSpawnCwdForHost(cwd?: string): string | undefined {
+    return resolveAcpSpawnCwd(cwd);
+  }
+
+  protected resolveEffectiveEnvForHost(config: ProviderConfig): NodeJS.ProcessEnv {
+    const env = this.resolveEffectiveEnv(undefined, { config, isolated: false });
+    if (process.platform !== 'win32') {
+      const envHome = typeof env.HOME === 'string' && env.HOME.trim() ? env.HOME.trim() : undefined;
+      env.PATH = normalizeAcpPosixPath(typeof env.PATH === 'string' ? env.PATH : undefined, envHome);
+    }
+    return env;
+  }
+
   async connect(config: ProviderConfig): Promise<void> {
     if (this.profile.perSessionTransport) {
       this.config = config;
@@ -1206,6 +1272,17 @@ export class KimiSdkProvider implements TransportProvider {
       logger.info({ provider: this.id }, `${this.profile.displayName} SDK provider connected lazily for incognito session`);
       return;
     }
+    if (this.isMultiplexedActive()) {
+      const mux = this.getMultiplexedTransport()!;
+      const ok = await mux.ensureServer(config);
+      if (ok) {
+        this.config = config;
+        this.sharedHasStartedOnce = true;
+        logger.info({ provider: this.id }, `${this.profile.displayName} SDK provider connected via multiplexed ACP`);
+        return;
+      }
+      // Binary does not support multiplexed transport; fall through cleanly to shared stdio.
+    }
     await this.startAcpServer(config);
     this.config = config;
     logger.info({ provider: this.id }, `${this.profile.displayName} SDK provider connected via ACP`);
@@ -1216,7 +1293,24 @@ export class KimiSdkProvider implements TransportProvider {
     if (this.sharedRecycleInFlight) {
       await this.sharedRecycleInFlight.catch(() => {});
     }
-    if (this.connection || !this.config || this.isDisconnecting) return;
+    if (!this.config || this.isDisconnecting) return;
+    if (this.isMultiplexedActive()) {
+      const mux = this.getMultiplexedTransport()!;
+      if (mux.isServerAlive()) return;
+      const inflight = this.sharedConnectInFlight ??= (async () => {
+        const ok = await mux.ensureServer(this.config!, { refreshExecutable: this.sharedHasStartedOnce });
+        if (ok) {
+          this.sharedHasStartedOnce = true;
+          return;
+        }
+        await this.startAcpServer(this.config!, undefined, { refreshExecutable: this.sharedHasStartedOnce });
+      })().finally(() => {
+        if (this.sharedConnectInFlight === inflight) this.sharedConnectInFlight = null;
+      });
+      await inflight;
+      return;
+    }
+    if (this.connection) return;
     const inflight = this.sharedConnectInFlight ??= this.startAcpServer(this.config, undefined, {
       refreshExecutable: this.sharedHasStartedOnce,
     }).finally(() => {
@@ -1226,7 +1320,7 @@ export class KimiSdkProvider implements TransportProvider {
   }
 
   private usesIsolatedTransport(state: KimiSdkSessionState): boolean {
-    return Boolean(state.incognito || this.profile.perSessionTransport);
+    return Boolean(state.incognito || this.profile.perSessionTransport || this.isMultiplexedActive());
   }
 
   private connectionForState(state: KimiSdkSessionState): AcpClientConnection | null {
@@ -1238,6 +1332,14 @@ export class KimiSdkProvider implements TransportProvider {
     connection: AcpClientConnection | null,
   ): ProviderError | null {
     if (state.incognito || !connection) return null;
+    if (this.isMultiplexedActive()) {
+      const token = state.isolatedTransport?.multiplexedServerToken;
+      return state.isolatedTransport?.connection === connection
+        && token
+        && token === this.sharedAuthFailedServerToken
+        ? this.sharedAuthFailedError
+        : null;
+    }
     if (this.usesIsolatedTransport(state)) {
       return state.isolatedTransport?.connection === connection
         ? (state.isolatedTransport.authFailedError ?? null)
@@ -1260,11 +1362,25 @@ export class KimiSdkProvider implements TransportProvider {
 
   private async teardownIsolatedTransportSlot(transport: IsolatedAcpTransport): Promise<void> {
     const isolatedChild = transport.child;
+    const multiplexedHandle = transport.multiplexedHandle;
     transport.child = null;
     transport.connection = null;
     transport.initPromise = null;
     transport.sessionListSupported = false;
     transport.systemPromptMetaAppendSupported = false;
+    transport.multiplexedHandle = undefined;
+    transport.multiplexedServerToken = undefined;
+
+    if (multiplexedHandle) {
+      // Multiplexed sessions share one backing server OS process: closing a
+      // session must send DELETE /api/v1/acp ONLY and never kill the server.
+      await multiplexedHandle.close().catch(() => {});
+      if (transport.incognitoEnv) {
+        await transport.incognitoEnv.cleanup();
+        transport.incognitoEnv = undefined;
+      }
+      return;
+    }
 
     if (isolatedChild) {
       // Call killProcessTree even when the root ACP child already exited: same-group
@@ -1368,7 +1484,7 @@ export class KimiSdkProvider implements TransportProvider {
 
   getMemoryMcpStatus(): MemoryMcpProviderStatusView {
     const hasIsolated = [...this.sessions.values()].some((s) => Boolean(this.usesIsolatedTransport(s) && s.isolatedTransport?.connection));
-    const ready = Boolean(this.config && (this.profile.perSessionTransport || this.connection || hasIsolated));
+    const ready = Boolean(this.config && (this.profile.perSessionTransport || this.isMultiplexedActive() || this.connection || hasIsolated));
     return {
       providerId: this.id,
       status: ready ? MEMORY_MCP_STATUS.READY : MEMORY_MCP_STATUS.UNKNOWN,
@@ -1495,10 +1611,12 @@ export class KimiSdkProvider implements TransportProvider {
       const probeTransport = this.activeModelProbeTransport;
       this.activeModelProbeTransport = null;
       this.modelCacheEpoch += 1;
+      const mux = this.getMultiplexedTransport();
       await Promise.all([
         this.teardownChild(),
         probeTransport ? this.teardownIsolatedTransportSlot(probeTransport) : Promise.resolve(),
         ...states.map((state) => this.disposeIsolatedSession(state, { removeSession: true })),
+        mux ? mux.teardownServer().catch(() => {}) : Promise.resolve(),
       ]);
       await this.modelProbeInFlight?.catch(() => {});
       this.acpToRoute.clear();
@@ -1512,10 +1630,12 @@ export class KimiSdkProvider implements TransportProvider {
       this.pendingSharedAuthReset = false;
       this.sharedAuthFailedError = null;
       this.sharedAuthFailedConnection = null;
+      this.sharedAuthFailedServerToken = null;
       this.sharedExecutableFingerprint = null;
       this.sharedSpawnedCwd = undefined;
       this.sharedHasStartedOnce = false;
       this.sharedSessionReadyInFlight.clear();
+      this.sharedSessionReadyAttempts.clear();
       this.cachedModels = null;
       this.cachedDefaultModel = null;
       this.sessionListSupported = false;
@@ -1650,6 +1770,7 @@ export class KimiSdkProvider implements TransportProvider {
       prior && (
         (prior.incognito && (config.fresh || !incognito || prior.disposed))
         || (this.profile.perSessionTransport && config.fresh && prior.isolatedTransport)
+        || (this.isMultiplexedActive() && Boolean(prior.isolatedTransport))
       ),
     );
     if (prior) {
@@ -1763,7 +1884,16 @@ export class KimiSdkProvider implements TransportProvider {
       this.emitSessionInfo(routeId, { resumeId: state.acpSessionId });
     }
     if (shouldDisposePrior && prior) {
-      await this.disposeIsolatedSession(prior, prior.incognito ? undefined : { bestEffortCloseSession: true });
+      const preserveResumeId = Boolean(
+        !prior.incognito
+        && !config.fresh
+        && prior.acpSessionId
+        && prior.acpSessionId === state.acpSessionId,
+      );
+      await this.disposeIsolatedSession(
+        prior,
+        prior.incognito ? undefined : { bestEffortCloseSession: !preserveResumeId, preserveResumeId },
+      );
     }
     return routeId;
   }
@@ -1777,12 +1907,14 @@ export class KimiSdkProvider implements TransportProvider {
     this.cancelPendingApprovals(sessionId);
     if (this.usesIsolatedTransport(state)) {
       await this.disposeIsolatedSession(state, { removeSession: true, bestEffortCloseSession: true });
+      this.clearSharedSessionReady(state.routeId);
+      this.scheduleDeferredSharedRecycleIfDrained();
       this.refreshIdleHibernateTimer();
       return;
     }
     this.interruptAndCloseAgyBridges(state.routeId, state);
     this.sessions.delete(state.routeId);
-    this.sharedSessionReadyInFlight.delete(state.routeId);
+    this.clearSharedSessionReady(state.routeId);
     const removedSoleAcpRoute = state.acpSessionId
       ? this.releaseAcpRoute(state.acpSessionId, state.routeId)
       : false;
@@ -1809,12 +1941,14 @@ export class KimiSdkProvider implements TransportProvider {
     this.cancelPendingApprovals(sessionId);
     if (this.usesIsolatedTransport(state)) {
       await this.disposeIsolatedSession(state, { removeSession: true });
+      this.clearSharedSessionReady(state.routeId);
+      this.scheduleDeferredSharedRecycleIfDrained();
       this.refreshIdleHibernateTimer();
       return;
     }
     this.interruptAndCloseAgyBridges(state.routeId, state);
     this.sessions.delete(state.routeId);
-    this.sharedSessionReadyInFlight.delete(state.routeId);
+    this.clearSharedSessionReady(state.routeId);
     if (state.acpSessionId) this.releaseAcpRoute(state.acpSessionId, state.routeId);
     this.scheduleDeferredSharedRecycleIfDrained();
   }
@@ -1838,6 +1972,406 @@ export class KimiSdkProvider implements TransportProvider {
     }
   }
 
+  private beginSharedSessionReady(sessionId: string): () => void {
+    const token = {};
+    let attempts = this.sharedSessionReadyAttempts.get(sessionId);
+    if (!attempts) {
+      attempts = new Set();
+      this.sharedSessionReadyAttempts.set(sessionId, attempts);
+    }
+    attempts.add(token);
+    this.sharedSessionReadyInFlight.add(sessionId);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const current = this.sharedSessionReadyAttempts.get(sessionId);
+      if (current) {
+        current.delete(token);
+        if (current.size === 0) {
+          this.sharedSessionReadyAttempts.delete(sessionId);
+          this.sharedSessionReadyInFlight.delete(sessionId);
+          this.scheduleDeferredSharedRecycleIfDrained();
+        }
+      }
+    };
+  }
+
+  private clearSharedSessionReady(sessionId: string): void {
+    this.sharedSessionReadyAttempts.delete(sessionId);
+    this.sharedSessionReadyInFlight.delete(sessionId);
+  }
+
+  private resolveEventOwner(
+    acpSessionId: string,
+    owner?: { routeId: string; state: KimiSdkSessionState; transport: IsolatedAcpTransport },
+  ): { routeId: string; state: KimiSdkSessionState } | null {
+    if (owner) {
+      if (
+        this.sessions.get(owner.routeId) !== owner.state
+        || owner.state.isolatedTransport !== owner.transport
+        || owner.state.acpSessionId !== acpSessionId
+      ) {
+        return null;
+      }
+      return { routeId: owner.routeId, state: owner.state };
+    }
+    const routeId = this.acpToRoute.get(acpSessionId);
+    if (!routeId) return null;
+    const state = this.sessions.get(routeId);
+    if (!state || state.acpSessionId !== acpSessionId) return null;
+    return { routeId, state };
+  }
+
+  private recordAuthFailureForOwner(
+    sessionId: string,
+    state: KimiSdkSessionState,
+    connection: AcpClientConnection | null,
+    normalized: ProviderError,
+    opts?: { allowImmediateRecycle?: boolean; expectedGeneration?: number; wasCancelled?: boolean },
+  ): void {
+    const cancelled = opts?.wasCancelled ?? state.cancelled;
+    if (
+      this.isDisconnecting
+      || state.incognito
+      || cancelled
+      || normalized.code !== PROVIDER_ERROR_CODES.AUTH_FAILED
+      || this.sessions.get(sessionId) !== state
+      || (opts?.expectedGeneration !== undefined && (state.turnGeneration !== opts.expectedGeneration || state.settledGeneration >= opts.expectedGeneration))
+      || (connection && this.connectionForState(state) !== connection)
+    ) {
+      return;
+    }
+    if (this.isMultiplexedActive()) {
+      const mux = this.getMultiplexedTransport()!;
+      const token = state.isolatedTransport?.multiplexedServerToken ?? mux.getServerToken();
+      this.sharedAuthFailedError = normalized;
+      this.sharedAuthFailedServerToken = token;
+      this.sharedAuthFailedConnection = null;
+      if (opts?.allowImmediateRecycle && !this.hasActiveSharedSessionWork()) {
+        this.pendingSharedRecycle = false;
+        this.pendingSharedAuthReset = false;
+        void this.recycleSharedAcpServer('auth_refreshed').catch((recycleErr) => {
+          logger.warn({ provider: this.id, routeId: state.routeId, ...this.errorLogFields(recycleErr) }, `${this.profile.displayName} multiplexed auth recycle failed`);
+        });
+      } else {
+        this.pendingSharedRecycle = true;
+        this.pendingSharedAuthReset = true;
+      }
+      return;
+    }
+    if (this.profile.perSessionTransport === true) {
+      const transport = state.isolatedTransport;
+      if (transport) {
+        transport.authFailedError = normalized;
+      }
+      if (this.isSessionBusy(state.routeId, state)) {
+        state.pendingAuthRecycle = true;
+      } else if (opts?.allowImmediateRecycle) {
+        state.pendingAuthRecycle = false;
+        void this.recycleIsolatedSessionForAuth(state).catch((recycleErr) => {
+          logger.warn({ provider: this.id, routeId: state.routeId, ...this.errorLogFields(recycleErr) }, `${this.profile.displayName} isolated auth recycle failed`);
+        });
+      }
+      return;
+    }
+    if (connection) {
+      this.sharedAuthFailedError = normalized;
+      this.sharedAuthFailedConnection = connection;
+    }
+    if (opts?.allowImmediateRecycle && !this.hasActiveSharedSessionWork()) {
+      this.pendingSharedRecycle = false;
+      this.pendingSharedAuthReset = false;
+      void this.recycleSharedAcpServer('auth_refreshed').catch((recycleErr) => {
+        logger.warn({ provider: this.id, routeId: state.routeId, ...this.errorLogFields(recycleErr) }, `${this.profile.displayName} shared model auth recycle failed`);
+      });
+    } else {
+      this.pendingSharedRecycle = true;
+      this.pendingSharedAuthReset = true;
+    }
+  }
+
+  private wrapAcpWireStream(
+    rawStream: Stream,
+    owner?: { routeId: string; state: KimiSdkSessionState; transport: IsolatedAcpTransport },
+  ): {
+    stream: Stream;
+    reserveSlot: (state: KimiSdkSessionState) => { waitForPrior?: Promise<void>; release: () => void };
+    pendingPromptWrites: Map<string, Array<{ onResponseArrived: () => void; clearPending: () => void }>>;
+    releaseAllSlots: () => void;
+  } {
+    type PendingPromptWrite = { onResponseArrived: () => void; clearPending: () => void };
+    const pendingPromptWrites = new Map<string, PendingPromptWrite[]>();
+    const inFlightPromptWrites = new Map<string | number, PendingPromptWrite>();
+    const activeSlotReleasers = new Set<() => void>();
+    const reserveSlot = (state: KimiSdkSessionState): { waitForPrior?: Promise<void>; release: () => void } => {
+      const waitForPrior = state.wireOrderTail;
+      let resolveSlot!: () => void;
+      const slot = new Promise<void>((r) => { resolveSlot = r; });
+      state.wireOrderTail = slot;
+      const release = (): void => {
+        if (!activeSlotReleasers.delete(release)) return;
+        if (state.wireOrderTail === slot) state.wireOrderTail = undefined;
+        resolveSlot();
+      };
+      activeSlotReleasers.add(release);
+      return { waitForPrior, release };
+    };
+    const releaseAllSlots = (): void => {
+      for (const release of [...activeSlotReleasers]) release();
+    };
+    const rawWriter = rawStream.writable.getWriter();
+    const interceptedWritable = new WritableStream({
+      write: (message) => {
+        if (
+          message
+          && typeof message === 'object'
+          && 'id' in message
+          && message.id !== undefined
+          && message.id !== null
+          && (message as { method?: unknown }).method === 'session/prompt'
+        ) {
+          const sid = (message as { params?: { sessionId?: unknown } }).params?.sessionId;
+          if (typeof sid === 'string') {
+            const q = pendingPromptWrites.get(sid);
+            const entry = q?.shift();
+            if (q && q.length === 0) pendingPromptWrites.delete(sid);
+            if (entry) {
+              const reqId = message.id as string | number;
+              inFlightPromptWrites.set(reqId, entry);
+              entry.clearPending = () => { inFlightPromptWrites.delete(reqId); };
+            }
+          }
+        }
+        return rawWriter.write(message);
+      },
+      close: () => rawWriter.close(),
+      abort: (reason) => rawWriter.abort(reason),
+    }) as typeof rawStream.writable;
+
+    const stream = {
+      writable: interceptedWritable,
+      readable: rawStream.readable.pipeThrough(new TransformStream({
+        transform: (message, controller) => {
+          if (
+            message
+            && typeof message === 'object'
+            && 'id' in message
+            && message.id !== undefined
+            && message.id !== null
+            && !('method' in message)
+          ) {
+            const entry = inFlightPromptWrites.get(message.id as string | number);
+            if (entry) {
+              inFlightPromptWrites.delete(message.id as string | number);
+              entry.onResponseArrived();
+            }
+          } else if (message && typeof message === 'object' && !('id' in message)) {
+            const method = (message as { method?: unknown }).method;
+            const rawParams = (message as { params?: unknown }).params;
+            if ((method === 'session/update' || method === '_x.ai/session/update') && rawParams && typeof rawParams === 'object') {
+              const sid = (rawParams as { sessionId?: unknown }).sessionId;
+              const resolved = typeof sid === 'string' ? this.resolveEventOwner(sid, owner) : null;
+              if (resolved && resolved.state.wireOrderTail) {
+                this.pendingUpdateSlots.set(rawParams, reserveSlot(resolved.state));
+              }
+            }
+            if (method === 'session/update') {
+              controller.enqueue({ ...(message as Record<string, unknown>), method: '_imcodes/session/update' });
+              return;
+            }
+          }
+          controller.enqueue(message);
+        },
+        flush() {
+          releaseAllSlots();
+        },
+      })),
+    };
+    return { stream, reserveSlot, pendingPromptWrites, releaseAllSlots };
+  }
+
+  private async openMultiplexedSessionTransport(
+    sessionId: string,
+    state: KimiSdkSessionState,
+    assertReadyOwner: () => void,
+  ): Promise<boolean> {
+    if (!this.config) {
+      throw this.makeError(PROVIDER_ERROR_CODES.CONNECTION_LOST, `${this.profile.displayName} ACP config unavailable`, false);
+    }
+    await this.ensureSharedAcpConnected();
+    if (!this.isMultiplexedActive()) return false;
+    assertReadyOwner();
+    const mux = this.getMultiplexedTransport()!;
+    const handle = await mux.openSessionStream(this.config);
+    try {
+      assertReadyOwner();
+    } catch (err) {
+      await handle.close().catch(() => {});
+      throw err;
+    }
+    const transport: IsolatedAcpTransport = {
+      child: handle.child,
+      connection: null,
+      initPromise: null,
+      sessionListSupported: false,
+      systemPromptMetaAppendSupported: false,
+      stderrTail: '',
+      stderrTruncated: false,
+      multiplexedHandle: handle,
+      multiplexedServerToken: handle.serverToken,
+    };
+    const owner = { routeId: sessionId, state, transport };
+    const { stream, reserveSlot, pendingPromptWrites, releaseAllSlots } = this.wrapAcpWireStream(handle.stream, owner);
+    const connection = createAcpClientConnection(this.createClientImpl(handle.child ?? undefined, transport, owner), stream);
+    transport.connection = connection;
+    this.promptWriteQueues.set(connection, Object.assign(pendingPromptWrites, { reserveSlot }));
+    state.isolatedTransport = transport;
+
+    handle.onServerExit((err) => {
+      releaseAllSlots();
+      if (this.isDisconnecting || this.sessions.get(sessionId) !== state || state.isolatedTransport !== transport) {
+        return;
+      }
+      this.cancelPendingApprovals(sessionId);
+      if (this.clearSessionWorkAfterFailure(sessionId)) {
+        this.emitError(sessionId, this.makeError(PROVIDER_ERROR_CODES.CONNECTION_LOST, err.message, true));
+      }
+      void this.disposeIsolatedSession(state, { preserveResumeId: !state.incognito });
+      this.scheduleDeferredSharedRecycleIfDrained();
+    });
+
+    const initPromise = (async () => {
+      const result = await connection.initialize({
+        protocolVersion: 1,
+        clientInfo: { name: 'imcodes', version: '1.0.0' },
+        clientCapabilities: {
+          fs: { readTextFile: false, writeTextFile: false },
+          terminal: false,
+        },
+      });
+      transport.sessionListSupported = result.agentCapabilities?.sessionCapabilities?.list != null;
+      transport.systemPromptMetaAppendSupported = isSystemPromptMetaAppendSupported(result.agentCapabilities);
+      await this.validateConnectedAgent(result as unknown as Record<string, unknown>, this.config!);
+    })();
+    transport.initPromise = initPromise;
+
+    let initTimer: ReturnType<typeof setTimeout> | undefined;
+    const initTimeout = new Promise<never>((_resolve, reject) => {
+      initTimer = setTimeout(
+        () => reject(new Error(`${this.profile.displayName} multiplexed ACP initialization timed out`)),
+        15_000,
+      );
+      initTimer.unref?.();
+    });
+    try {
+      await Promise.race([initPromise, initTimeout]);
+    } catch (err) {
+      await this.disposeIsolatedSession(state, { preserveResumeId: !state.incognito });
+      throw err;
+    } finally {
+      if (initTimer) clearTimeout(initTimer);
+    }
+    return true;
+  }
+
+  private async withTemporaryMultiplexedConnection<T>(
+    operation: string,
+    fn: (
+      connection: AcpClientConnection,
+      caps: { sessionListSupported: boolean },
+      serverToken: object,
+      mux: MultiplexedAcpServerHooks,
+    ) => Promise<T>,
+    opts?: { epoch?: number },
+  ): Promise<T | undefined> {
+    if (!this.config || this.isDisconnecting) return undefined;
+    await this.ensureSharedAcpConnected().catch(() => {});
+    if (
+      !this.isMultiplexedActive()
+      || this.isDisconnecting
+      || (opts?.epoch !== undefined && opts.epoch !== this.modelCacheEpoch)
+    ) {
+      return undefined;
+    }
+    const mux = this.getMultiplexedTransport()!;
+    let handle: MultiplexedAcpSessionHandle | null = null;
+    try {
+      handle = await mux.openSessionStream(this.config);
+      if (
+        this.isDisconnecting
+        || (opts?.epoch !== undefined && opts.epoch !== this.modelCacheEpoch)
+        || handle.serverToken !== mux.getServerToken()
+      ) {
+        return undefined;
+      }
+      const { stream } = this.wrapAcpWireStream(handle.stream);
+      const probeConnection = createAcpClientConnection({
+        requestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
+        sessionUpdate: async () => {},
+        readTextFile: async () => { throw new Error('fs disabled in temporary mux probe'); },
+        writeTextFile: async () => { throw new Error('fs disabled in temporary mux probe'); },
+      }, stream);
+      const initResult = await this.runAcpRpcWithTimeout(
+        `${this.profile.displayName} ${operation} init`,
+        this.resolveSessionRpcTimeoutMs(),
+        ACP_ERROR_PHASE.NEW_SESSION,
+        () => probeConnection.initialize({
+          protocolVersion: 1,
+          clientInfo: { name: 'imcodes', version: '1.0.0' },
+          clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+        }),
+      );
+      if (
+        this.isDisconnecting
+        || (opts?.epoch !== undefined && opts.epoch !== this.modelCacheEpoch)
+        || handle.serverToken !== mux.getServerToken()
+      ) {
+        return undefined;
+      }
+      const caps = {
+        sessionListSupported: initResult.agentCapabilities?.sessionCapabilities?.list != null,
+      };
+      return await fn(probeConnection, caps, handle.serverToken, mux);
+    } finally {
+      await handle?.close().catch(() => {});
+    }
+  }
+
+  private async probeModelsInMultiplexedTransport(): Promise<void> {
+    if (!this.config || this.isDisconnecting) return;
+    const epoch = this.modelCacheEpoch;
+    try {
+      await this.withTemporaryMultiplexedConnection(
+        'ACP model probe',
+        async (probeConnection, _caps, serverToken, mux) => {
+          const result: NewSessionResponse = await this.runAcpRpcWithTimeout(
+            `${this.profile.displayName} ACP model probe`,
+            this.resolveSessionRpcTimeoutMs(),
+            ACP_ERROR_PHASE.NEW_SESSION,
+            () => probeConnection.newSession({
+              cwd: resolveDefaultAcpCwd(),
+              mcpServers: [],
+            }),
+          );
+          if (!this.isDisconnecting && epoch === this.modelCacheEpoch && serverToken === mux.getServerToken()) {
+            this.cacheModelsFromSessionResponse(result);
+          }
+          const closer = probeConnection.closeSession;
+          if (typeof closer === 'function') {
+            void closer.call(probeConnection, { sessionId: result.sessionId }).catch(() => {});
+          }
+        },
+        { epoch },
+      );
+    } catch (err) {
+      logger.debug({
+        provider: this.id,
+        ...this.errorLogFields(err, 'err'),
+      }, `${this.profile.displayName} multiplexed model probe failed (non-fatal)`);
+    }
+  }
+
   async listSessions(options: RemoteSessionListOptions = {}): Promise<RemoteSessionInfo[]> {
     if (!this.profile.perSessionTransport) {
       await this.ensureSharedAcpConnected().catch(() => {});
@@ -1845,49 +2379,62 @@ export class KimiSdkProvider implements TransportProvider {
     const directoryRequested = options.directory !== undefined;
     const queryDirectory = normalizeTransportCwd(options.directory);
     const expectedDirectory = canonicalizeTransportCwd(options.directory);
-    const slot = this.profile.perSessionTransport
+    if (directoryRequested && (!queryDirectory || !expectedDirectory)) {
+      return [];
+    }
+    const collectFromConnection = async (connection: AcpClientConnection): Promise<RemoteSessionInfo[]> => {
+      const sessions: RemoteSessionInfo[] = [];
+      const seenCursors = new Set<string>();
+      let cursor: string | undefined;
+      do {
+        const result = await connection.listSessions!({
+          ...(queryDirectory ? { cwd: queryDirectory } : {}),
+          ...(cursor ? { cursor } : {}),
+        });
+        for (const session of result.sessions) {
+          const directory = canonicalizeTransportCwd(session.cwd);
+          if (!directory || (expectedDirectory && directory !== expectedDirectory)) continue;
+          const updatedAt = session.updatedAt ? Date.parse(session.updatedAt) : Number.NaN;
+          sessions.push({
+            key: session.sessionId,
+            ...(session.title ? { displayName: session.title } : {}),
+            directory: session.cwd.trim(),
+            ...(Number.isFinite(updatedAt) ? { updatedAt } : {}),
+          });
+        }
+        const nextCursor = typeof result.nextCursor === 'string' && result.nextCursor
+          ? result.nextCursor
+          : undefined;
+        if (!nextCursor || seenCursors.has(nextCursor)) break;
+        seenCursors.add(nextCursor);
+        cursor = nextCursor;
+      } while (cursor);
+      return sessions;
+    };
+
+    const useSlot = this.profile.perSessionTransport || this.isMultiplexedActive();
+    const slot = useSlot
       ? [...this.sessions.values()].find((s) => !s.incognito && s.isolatedTransport?.connection)?.isolatedTransport
       : null;
     if (slot?.initPromise) {
       await slot.initPromise.catch(() => {});
     }
-    const connection = this.profile.perSessionTransport ? (slot?.connection ?? null) : this.connection;
-    const supported = this.profile.perSessionTransport ? Boolean(slot?.sessionListSupported) : this.sessionListSupported;
-    if (
-      (directoryRequested && (!queryDirectory || !expectedDirectory))
-      || !connection?.listSessions
-      || !supported
-    ) {
+    const connection = useSlot ? (slot?.connection ?? null) : this.connection;
+    const supported = useSlot ? Boolean(slot?.sessionListSupported) : this.sessionListSupported;
+    if (!connection && this.isMultiplexedActive()) {
+      const listed = await this.withTemporaryMultiplexedConnection(
+        'ACP session list',
+        async (probeConnection, caps) => {
+          if (!caps.sessionListSupported || !probeConnection.listSessions) return [];
+          return collectFromConnection(probeConnection);
+        },
+      );
+      return listed ?? [];
+    }
+    if (!connection?.listSessions || !supported) {
       return [];
     }
-
-    const sessions: RemoteSessionInfo[] = [];
-    const seenCursors = new Set<string>();
-    let cursor: string | undefined;
-    do {
-      const result = await connection.listSessions({
-        ...(queryDirectory ? { cwd: queryDirectory } : {}),
-        ...(cursor ? { cursor } : {}),
-      });
-      for (const session of result.sessions) {
-        const directory = canonicalizeTransportCwd(session.cwd);
-        if (!directory || (expectedDirectory && directory !== expectedDirectory)) continue;
-        const updatedAt = session.updatedAt ? Date.parse(session.updatedAt) : Number.NaN;
-        sessions.push({
-          key: session.sessionId,
-          ...(session.title ? { displayName: session.title } : {}),
-          directory: session.cwd.trim(),
-          ...(Number.isFinite(updatedAt) ? { updatedAt } : {}),
-        });
-      }
-      const nextCursor = typeof result.nextCursor === 'string' && result.nextCursor
-        ? result.nextCursor
-        : undefined;
-      if (!nextCursor || seenCursors.has(nextCursor)) break;
-      seenCursors.add(nextCursor);
-      cursor = nextCursor;
-    } while (cursor);
-    return sessions;
+    return collectFromConnection(connection);
   }
 
   onDelta(cb: (sessionId: string, delta: MessageDelta) => void): () => void {
@@ -2927,32 +3474,7 @@ export class KimiSdkProvider implements TransportProvider {
             ) {
               return;
             }
-            if (this.profile.perSessionTransport === true) {
-              if (transport) {
-                transport.authFailedError = normalized;
-              }
-              if (this.isSessionBusy(state.routeId, state)) {
-                state.pendingAuthRecycle = true;
-              } else {
-                state.pendingAuthRecycle = false;
-                void this.recycleIsolatedSessionForAuth(state).catch((recycleErr) => {
-                  logger.warn({ provider: this.id, routeId: state.routeId, ...this.errorLogFields(recycleErr) }, `${this.profile.displayName} isolated model auth recycle failed`);
-                });
-              }
-              return;
-            }
-            this.sharedAuthFailedError = normalized;
-            this.sharedAuthFailedConnection = connection;
-            if (this.hasActiveSharedSessionWork()) {
-              this.pendingSharedRecycle = true;
-              this.pendingSharedAuthReset = true;
-            } else {
-              this.pendingSharedRecycle = false;
-              this.pendingSharedAuthReset = false;
-              void this.recycleSharedAcpServer('auth_refreshed').catch((recycleErr) => {
-                logger.warn({ provider: this.id, routeId: state.routeId, ...this.errorLogFields(recycleErr) }, `${this.profile.displayName} shared model auth recycle failed`);
-              });
-            }
+            this.recordAuthFailureForOwner(state.routeId, state, connection, normalized, { allowImmediateRecycle: true });
             return;
           }
           logger.debug({
@@ -3854,6 +4376,7 @@ export class KimiSdkProvider implements TransportProvider {
       this.pendingSharedAuthReset = false;
       this.sharedAuthFailedError = null;
       this.sharedAuthFailedConnection = null;
+      this.sharedAuthFailedServerToken = null;
     } else {
       isolatedFor.transport.executableFingerprint = fingerprint;
       isolatedFor.transport.spawnedCwd = spawnCwd;
@@ -4001,106 +4524,9 @@ export class KimiSdkProvider implements TransportProvider {
       }),
     ) as ReadableStream<Uint8Array>;
     const rawStream = ndJsonStream(writable, readable);
-    type PendingPromptWrite = { onResponseArrived: () => void; clearPending: () => void };
-    const pendingPromptWrites = new Map<string, PendingPromptWrite[]>();
-    const inFlightPromptWrites = new Map<string | number, PendingPromptWrite>();
-    const activeSlotReleasers = new Set<() => void>();
-    const reserveSlot = (state: KimiSdkSessionState): { waitForPrior?: Promise<void>; release: () => void } => {
-      const waitForPrior = state.wireOrderTail;
-      let resolveSlot!: () => void;
-      const slot = new Promise<void>((r) => { resolveSlot = r; });
-      state.wireOrderTail = slot;
-      const release = (): void => {
-        if (!activeSlotReleasers.delete(release)) return;
-        if (state.wireOrderTail === slot) state.wireOrderTail = undefined;
-        resolveSlot();
-      };
-      activeSlotReleasers.add(release);
-      return { waitForPrior, release };
-    };
-    const releaseAllSlots = (): void => {
-      for (const release of [...activeSlotReleasers]) release();
-    };
+    const { stream, reserveSlot, pendingPromptWrites, releaseAllSlots } = this.wrapAcpWireStream(rawStream);
     child.once('exit', releaseAllSlots);
     child.once('error', releaseAllSlots);
-
-    const rawWriter = rawStream.writable.getWriter();
-    const interceptedWritable = new WritableStream({
-      write: (message) => {
-        if (
-          message
-          && typeof message === 'object'
-          && 'id' in message
-          && message.id !== undefined
-          && message.id !== null
-          && (message as { method?: unknown }).method === 'session/prompt'
-        ) {
-          const sid = (message as { params?: { sessionId?: unknown } }).params?.sessionId;
-          if (typeof sid === 'string') {
-            const q = pendingPromptWrites.get(sid);
-            const entry = q?.shift();
-            if (q && q.length === 0) pendingPromptWrites.delete(sid);
-            if (entry) {
-              const reqId = message.id as string | number;
-              inFlightPromptWrites.set(reqId, entry);
-              entry.clearPending = () => { inFlightPromptWrites.delete(reqId); };
-            }
-          }
-        }
-        return rawWriter.write(message);
-      },
-      close: () => rawWriter.close(),
-      abort: (reason) => rawWriter.abort(reason),
-    }) as typeof rawStream.writable;
-
-    // `@agentclientprotocol/sdk` validates `session/update` against a strict
-    // Zod union that rejects non-standard `sessionUpdate` types (`turn_completed`,
-    // runtime subagent events) and strips `usage_update.tokens`. Route
-    // `session/update` notifications through `extNotification` so custom ACP
-    // update payloads reach `handleSessionUpdate` intact.
-    const stream = {
-      writable: interceptedWritable,
-      readable: rawStream.readable.pipeThrough(new TransformStream({
-        transform: (message, controller) => {
-          // Reserve per-session wire slots here in exact stream order BEFORE
-          // downstream ACP `Connection.receive()` pulls/reorders microtasks
-          // between `async prompt()` responses and synchronous notifications.
-          if (
-            message
-            && typeof message === 'object'
-            && 'id' in message
-            && message.id !== undefined
-            && message.id !== null
-            && !('method' in message)
-          ) {
-            const entry = inFlightPromptWrites.get(message.id as string | number);
-            if (entry) {
-              inFlightPromptWrites.delete(message.id as string | number);
-              entry.onResponseArrived();
-            }
-          } else if (message && typeof message === 'object' && !('id' in message)) {
-            const method = (message as { method?: unknown }).method;
-            const rawParams = (message as { params?: unknown }).params;
-            if ((method === 'session/update' || method === '_x.ai/session/update') && rawParams && typeof rawParams === 'object') {
-              const sid = (rawParams as { sessionId?: unknown }).sessionId;
-              const routeId = typeof sid === 'string' ? this.acpToRoute.get(sid) : undefined;
-              const state = routeId ? this.sessions.get(routeId) : undefined;
-              if (state && state.acpSessionId === sid && state.wireOrderTail) {
-                this.pendingUpdateSlots.set(rawParams, reserveSlot(state));
-              }
-            }
-            if (method === 'session/update') {
-              controller.enqueue({ ...(message as Record<string, unknown>), method: '_imcodes/session/update' });
-              return;
-            }
-          }
-          controller.enqueue(message);
-        },
-        flush() {
-          releaseAllSlots();
-        },
-      })),
-    };
 
     // Construct the ACP connection. The adapter registers typed request/notification
     // handlers plus raw wildcard fallbacks on the @agentclientprotocol/sdk app.
@@ -4199,7 +4625,11 @@ export class KimiSdkProvider implements TransportProvider {
     return this.profile.approval === 'bridge';
   }
 
-  private createClientImpl(child?: ChildProcessWithoutNullStreams, isolatedTransport?: AcpTransportSlot): AcpClientHandlers {
+  private createClientImpl(
+    child?: ChildProcessWithoutNullStreams,
+    isolatedTransport?: AcpTransportSlot,
+    owner?: { routeId: string; state: KimiSdkSessionState; transport: IsolatedAcpTransport },
+  ): AcpClientHandlers {
     const isCurrentChild = () => !child || (isolatedTransport ? isolatedTransport.child === child : this.child === child);
     return {
       requestPermission: async (
@@ -4207,8 +4637,12 @@ export class KimiSdkProvider implements TransportProvider {
       ): Promise<RequestPermissionResponse> => {
         if (!isCurrentChild()) return { outcome: { outcome: 'cancelled' } };
         const options = normalizeAcpPermissionOptions(params.options);
-        const routeId = this.acpToRoute.get(params.sessionId);
-        const state = routeId ? this.sessions.get(routeId) : undefined;
+        const resolved = this.resolveEventOwner(params.sessionId, owner);
+        if (owner && !resolved) {
+          return { outcome: { outcome: 'cancelled' } };
+        }
+        const routeId = resolved?.routeId;
+        const state = resolved?.state;
         const requireSingleUse = Boolean(this.toolExecutionGuard);
         if (this.toolExecutionGuard) {
           if (!routeId) {
@@ -4227,7 +4661,7 @@ export class KimiSdkProvider implements TransportProvider {
           }
         }
         if (this.shouldBridgePermission(this.config, state)) {
-          return this.bridgePermissionRequest(params, options, requireSingleUse);
+          return this.bridgePermissionRequest(params, options, requireSingleUse, owner);
         }
         const selected = selectAcpPermissionAllowOption(options, requireSingleUse);
         if (selected) {
@@ -4244,7 +4678,7 @@ export class KimiSdkProvider implements TransportProvider {
         return { outcome: { outcome: 'cancelled' } };
       },
       sessionUpdate: async (params: SessionNotification): Promise<void> => {
-        if (isCurrentChild()) this.enqueueSessionUpdate(params);
+        if (isCurrentChild()) this.enqueueSessionUpdate(params, owner);
       },
       extNotification: async (method: string, _params: Record<string, unknown>): Promise<void> => {
         if (method === '_x.ai/models/update' && _params && typeof _params === 'object') {
@@ -4252,7 +4686,7 @@ export class KimiSdkProvider implements TransportProvider {
           return;
         }
         if ((method === '_x.ai/session/update' || method === '_imcodes/session/update') && _params && typeof _params === 'object') {
-          if (isCurrentChild()) this.enqueueSessionUpdate(_params as unknown as SessionNotification);
+          if (isCurrentChild()) this.enqueueSessionUpdate(_params as unknown as SessionNotification, owner);
           return;
         }
         // Grok publishes MCP catalog refreshes through an xAI extension. The
@@ -4438,8 +4872,13 @@ export class KimiSdkProvider implements TransportProvider {
         this.failTurn(sessionId, state, generation, err, { emitError: false });
         throw err;
       }
+      const wasCancelled = state.cancelled;
       this.failTurn(sessionId, state, generation, err);
-      throw this.normalizeError(err, state);
+      const normalized = this.normalizeError(err, state);
+      if (this.isMultiplexedActive() && wasCancelled && normalized.code === PROVIDER_ERROR_CODES.AUTH_FAILED) {
+        throw this.makeError(PROVIDER_ERROR_CODES.CANCELLED, `${this.profile.displayName} turn cancelled`, true);
+      }
+      throw normalized;
     }
   }
 
@@ -4565,6 +5004,8 @@ export class KimiSdkProvider implements TransportProvider {
       state.steeringFailure = undefined;
       state.steeringTerminal = undefined;
     } else if (state.settledGeneration >= generation) return;
+    const wasCancelled = state.cancelled;
+    const preFailConnection = this.connectionForState(state);
     if (this.id === AGY_SDK_PROVIDER_ID) this.interruptAndCloseAgyBridges(sessionId, state);
     this.clearCancelGraceTimer(state);
     state.settledGeneration = state.turnGeneration;
@@ -4590,21 +5031,37 @@ export class KimiSdkProvider implements TransportProvider {
       state.sessionSystemTextInjected = undefined;
     }
     this.cancelPendingApprovals(sessionId);
-    const normalizedError = this.normalizeError(error, state);
+    const rawNormalizedError = this.normalizeError(error, state);
+    const normalizedError = (
+      this.isMultiplexedActive()
+      && wasCancelled
+      && rawNormalizedError.code === PROVIDER_ERROR_CODES.AUTH_FAILED
+    )
+      ? this.makeError(PROVIDER_ERROR_CODES.CANCELLED, `${this.profile.displayName} turn cancelled`, true)
+      : rawNormalizedError;
     if (
       !this.isDisconnecting
-      && this.profile.perSessionTransport === true
+      && !wasCancelled
       && !state.incognito
       && normalizedError.code === PROVIDER_ERROR_CODES.AUTH_FAILED
-      && Boolean(state.isolatedTransport || state.isolatedDisposeInFlight)
     ) {
-      if (this.isSessionBusy(state.routeId, state)) {
-        state.pendingAuthRecycle = true;
-      } else {
-        state.pendingAuthRecycle = false;
-        void this.recycleIsolatedSessionForAuth(state).catch((err) => {
-          logger.warn({ provider: this.id, routeId: state.routeId, ...this.errorLogFields(err) }, `${this.profile.displayName} isolated auth failure teardown failed`);
+      if (this.isMultiplexedActive()) {
+        this.recordAuthFailureForOwner(sessionId, state, preFailConnection, normalizedError, {
+          allowImmediateRecycle: false,
+          wasCancelled,
         });
+      } else if (
+        this.profile.perSessionTransport === true
+        && Boolean(state.isolatedTransport || state.isolatedDisposeInFlight)
+      ) {
+        if (this.isSessionBusy(state.routeId, state)) {
+          state.pendingAuthRecycle = true;
+        } else {
+          state.pendingAuthRecycle = false;
+          void this.recycleIsolatedSessionForAuth(state).catch((err) => {
+            logger.warn({ provider: this.id, routeId: state.routeId, ...this.errorLogFields(err) }, `${this.profile.displayName} isolated auth failure teardown failed`);
+          });
+        }
       }
     }
     this.maybeDrainPendingAuthRecycle(state.routeId, state);
@@ -4693,78 +5150,127 @@ export class KimiSdkProvider implements TransportProvider {
 
     while (true) {
       assertReadyOwner();
-      if (state.incognito) {
-        const existingTransport = state.isolatedTransport;
-        if (!existingTransport?.connection || !existingTransport.child || existingTransport.child.killed || existingTransport.child.exitCode !== null) {
-          await this.startIsolatedAcpServer(sessionId, state, assertReadyOwner);
-        }
-      } else if (this.profile.perSessionTransport) {
-        this.sharedSessionReadyInFlight.add(sessionId);
-        const existingTransport = state.isolatedTransport;
-        const alive = Boolean(
-          existingTransport?.connection
-          && existingTransport.child
-          && !existingTransport.child.killed
-          && existingTransport.child.exitCode === null,
-        );
-        const targetSpawnCwd = canonicalExistingDirectory(state.cwd);
-        const cwdChanged = Boolean(
-          existingTransport?.spawnedCwd
-          && targetSpawnCwd
-          && targetSpawnCwd !== existingTransport.spawnedCwd,
-        );
-        if (alive && (this.hasExecutableFingerprintChanged(existingTransport?.executableFingerprint) || cwdChanged)) {
-          await this.disposeIsolatedSession(state, { bestEffortCloseSession: true, preserveResumeId: true });
+      const releaseReady = !state.incognito ? this.beginSharedSessionReady(sessionId) : undefined;
+      try {
+        if (state.incognito) {
+          const existingTransport = state.isolatedTransport;
+          if (!existingTransport?.connection || !existingTransport.child || existingTransport.child.killed || existingTransport.child.exitCode !== null) {
+            await this.startIsolatedAcpServer(sessionId, state, assertReadyOwner);
+          }
+        } else if (this.isMultiplexedActive()) {
+          const mux = this.getMultiplexedTransport()!;
+          const existingTransport = state.isolatedTransport;
+          const currentServerToken = mux.getServerToken();
+          const sharedAuthPoisoned = Boolean(
+            this.sharedAuthFailedError
+            && this.sharedAuthFailedServerToken
+            && this.sharedAuthFailedServerToken === currentServerToken,
+          );
+          const exeChanged = mux.hasServerExecutableChanged();
+          if (!state.loaded && (this.pendingSharedRecycle || sharedAuthPoisoned || exeChanged)) {
+            if (this.hasActiveSharedSessionWork(sessionId)) {
+              this.pendingSharedRecycle = true;
+              if (sharedAuthPoisoned) this.pendingSharedAuthReset = true;
+            } else {
+              await this.recycleSharedAcpServer(
+                sharedAuthPoisoned
+                  ? 'auth_refreshed'
+                  : this.pendingSharedRecycle
+                    ? 'deferred_drain'
+                    : 'binary_changed',
+                sessionId,
+              );
+            }
+          }
           assertReadyOwner();
-        }
-        if (
-          !state.isolatedTransport?.connection
-          || !state.isolatedTransport.child
-          || state.isolatedTransport.child.killed
-          || state.isolatedTransport.child.exitCode !== null
-        ) {
-          await this.startPerSessionAcpServer(sessionId, state, assertReadyOwner);
-        }
-      } else {
-        const sharedAuthPoisoned = Boolean(this.getActiveAuthFailedError(state, this.connection));
-        if (!state.loaded && (this.pendingSharedRecycle || sharedAuthPoisoned || this.hasSharedExecutableChanged())) {
-          if (this.hasActiveSharedSessionWork(sessionId)) {
-            this.pendingSharedRecycle = true;
-            if (sharedAuthPoisoned) this.pendingSharedAuthReset = true;
-          } else {
-            await this.recycleSharedAcpServer(
-              sharedAuthPoisoned
-                ? 'auth_refreshed'
-                : this.pendingSharedRecycle
-                  ? 'deferred_drain'
-                  : 'binary_changed',
-              sessionId,
-            );
+          if (!this.isMultiplexedActive()) {
+            // Fell back to shared stdio during recycle/startup; re-enter loop on stdio branch.
+            continue;
+          }
+          const refreshedToken = mux.getServerToken();
+          const slotAlive = Boolean(
+            existingTransport?.connection
+            && existingTransport.multiplexedHandle
+            && mux.isServerAlive()
+            && existingTransport.multiplexedServerToken === refreshedToken,
+          );
+          if (!slotAlive) {
+            const opened = await this.openMultiplexedSessionTransport(sessionId, state, assertReadyOwner);
+            if (!opened) {
+              continue;
+            }
+          }
+        } else if (this.profile.perSessionTransport) {
+          const existingTransport = state.isolatedTransport;
+          const alive = Boolean(
+            existingTransport?.connection
+            && existingTransport.child
+            && !existingTransport.child.killed
+            && existingTransport.child.exitCode === null,
+          );
+          const targetSpawnCwd = canonicalExistingDirectory(state.cwd);
+          const cwdChanged = Boolean(
+            existingTransport?.spawnedCwd
+            && targetSpawnCwd
+            && targetSpawnCwd !== existingTransport.spawnedCwd,
+          );
+          if (alive && (this.hasExecutableFingerprintChanged(existingTransport?.executableFingerprint) || cwdChanged)) {
+            await this.disposeIsolatedSession(state, { bestEffortCloseSession: true, preserveResumeId: true });
+            assertReadyOwner();
+          }
+          if (
+            !state.isolatedTransport?.connection
+            || !state.isolatedTransport.child
+            || state.isolatedTransport.child.killed
+            || state.isolatedTransport.child.exitCode !== null
+          ) {
+            await this.startPerSessionAcpServer(sessionId, state, assertReadyOwner);
+          }
+        } else {
+          const sharedAuthPoisoned = Boolean(this.getActiveAuthFailedError(state, this.connection));
+          const muxUpgradePending = Boolean(
+            this.profile.multiplexedSessionTransport
+            && this.getMultiplexedTransport()?.hasServerExecutableChanged(),
+          );
+          if (!state.loaded && (this.pendingSharedRecycle || sharedAuthPoisoned || this.hasSharedExecutableChanged() || muxUpgradePending)) {
+            if (this.hasActiveSharedSessionWork(sessionId)) {
+              this.pendingSharedRecycle = true;
+              if (sharedAuthPoisoned) this.pendingSharedAuthReset = true;
+            } else {
+              await this.recycleSharedAcpServer(
+                sharedAuthPoisoned
+                  ? 'auth_refreshed'
+                  : this.pendingSharedRecycle
+                    ? 'deferred_drain'
+                    : 'binary_changed',
+                sessionId,
+              );
+            }
+          }
+          if (this.isMultiplexedActive()) {
+            continue;
+          }
+          if (!this.connection && this.config) {
+            await this.ensureSharedAcpConnected();
+            if (this.isMultiplexedActive()) {
+              continue;
+            }
           }
         }
-        if (!this.connection && this.config) {
-          await this.ensureSharedAcpConnected();
+        const connection = this.connectionForState(state);
+        if (!connection) {
+          throw this.makeError(
+            PROVIDER_ERROR_CODES.CONNECTION_LOST,
+            `${this.profile.displayName} ACP connection not ready`,
+            false,
+          );
         }
-      }
-      const connection = this.connectionForState(state);
-      if (!connection) {
-        if (!state.incognito) {
-          this.sharedSessionReadyInFlight.delete(sessionId);
-          this.scheduleDeferredSharedRecycleIfDrained();
-        }
-        throw this.makeError(
-          PROVIDER_ERROR_CODES.CONNECTION_LOST,
-          `${this.profile.displayName} ACP connection not ready`,
-          false,
-        );
-      }
-      if (!state.incognito) this.sharedSessionReadyInFlight.add(sessionId);
-      const wasLoadedOnEntry = state.loaded;
-      let coldStartModelConfigFailed = false;
-      let coldStartCatalogUnavailable = false;
-      try {
-        await this.initPromiseForState(state);
-        this.assertCurrentSession(sessionId, state, connection, expectedGeneration);
+        const wasLoadedOnEntry = state.loaded;
+        let coldStartModelConfigFailed = false;
+        let coldStartCatalogUnavailable = false;
+        try {
+          await this.initPromiseForState(state);
+          this.assertCurrentSession(sessionId, state, connection, expectedGeneration);
 
         if (!state.loaded) {
           if (!beforeNativeStartRan) {
@@ -4956,7 +5462,12 @@ export class KimiSdkProvider implements TransportProvider {
                 if (this.isDisconnecting || state.acpSessionId !== targetAcpSessionId) {
                   throw this.makeError(PROVIDER_ERROR_CODES.CANCELLED, 'ACP session owner changed or stopped', true);
                 }
-                if (!this.profile.perSessionTransport) {
+                if (this.isMultiplexedActive()) {
+                  const mux = this.getMultiplexedTransport()!;
+                  this.sharedAuthFailedError = normalized;
+                  this.sharedAuthFailedServerToken = state.isolatedTransport?.multiplexedServerToken ?? mux.getServerToken();
+                  this.sharedAuthFailedConnection = null;
+                } else if (!this.profile.perSessionTransport) {
                   this.sharedAuthFailedError = normalized;
                   this.sharedAuthFailedConnection = connection;
                 }
@@ -5073,6 +5584,21 @@ export class KimiSdkProvider implements TransportProvider {
             await this.disposeIsolatedSession(state);
           }
         } else if (
+          this.isMultiplexedActive()
+          && !state.incognito
+          && this.normalizeError(err, state).code === PROVIDER_ERROR_CODES.AUTH_FAILED
+        ) {
+          if (!isReadyOwnerActive() || this.isDisconnecting || this.connectionForState(state) !== connection) {
+            throw this.makeError(PROVIDER_ERROR_CODES.CANCELLED, 'ACP session owner changed or stopped', true);
+          }
+          this.recordAuthFailureForOwner(
+            sessionId,
+            state,
+            connection,
+            this.normalizeError(err, state),
+            { allowImmediateRecycle: false, expectedGeneration, wasCancelled: state.cancelled },
+          );
+        } else if (
           this.profile.perSessionTransport
           && !state.incognito
           && this.sessions.get(sessionId) === state
@@ -5083,14 +5609,13 @@ export class KimiSdkProvider implements TransportProvider {
         }
         throw err;
       } finally {
-        if (!state.incognito && this.sessions.get(sessionId) === state) {
-          this.sharedSessionReadyInFlight.delete(sessionId);
-          this.scheduleDeferredSharedRecycleIfDrained();
-        }
         if (this.profile.perSessionTransport && !state.incognito) {
           state.lastActivityAt = Date.now();
           this.refreshIdleHibernateTimer();
         }
+      }
+      } finally {
+        releaseReady?.();
       }
     }
   }
@@ -5412,7 +5937,29 @@ export class KimiSdkProvider implements TransportProvider {
         if (this.profile.perSessionModelProbe) {
           await this.probeModelsInIsolatedTransport();
         }
+      } else if (this.isMultiplexedActive() && this.config) {
+        await this.probeModelsInMultiplexedTransport();
+        if (!this.isMultiplexedActive() && !this.cachedModels) {
+          // Fallback to shared stdio happened during connect; retry on stdio path.
+          return this.listModels(false);
+        }
       } else {
+        if (
+          this.profile.multiplexedSessionTransport
+          && this.getMultiplexedTransport()?.hasServerExecutableChanged()
+          && !this.hasActiveSharedSessionWork()
+        ) {
+          await this.recycleSharedAcpServer('binary_changed').catch(() => {});
+          if (this.isMultiplexedActive() && this.config) {
+            await this.probeModelsInMultiplexedTransport();
+            const refreshed = this.cachedModels as Array<{ id: string; name?: string }> | null;
+            return {
+              models: refreshed ?? [],
+              ...(this.cachedDefaultModel ? { defaultModel: this.cachedDefaultModel } : {}),
+              isAuthenticated: (refreshed?.length ?? 0) > 0,
+            };
+          }
+        }
         const epoch = this.modelCacheEpoch;
         await this.ensureSharedAcpConnected().catch(() => {});
         const probeConnection = this.connection;
@@ -5840,13 +6387,16 @@ export class KimiSdkProvider implements TransportProvider {
       });
   }
 
-  private enqueueSessionUpdate(params: SessionNotification): void {
+  private enqueueSessionUpdate(
+    params: SessionNotification,
+    owner?: { routeId: string; state: KimiSdkSessionState; transport: IsolatedAcpTransport },
+  ): void {
     if (!params || typeof params !== 'object' || typeof params.sessionId !== 'string' || !params.update || typeof params.update !== 'object') return;
     const slot = this.pendingUpdateSlots.get(params);
     if (slot) this.pendingUpdateSlots.delete(params);
     if (!slot?.waitForPrior) {
       try {
-        this.handleSessionUpdate(params);
+        this.handleSessionUpdate(params, owner);
       } finally {
         slot?.release();
       }
@@ -5855,19 +6405,21 @@ export class KimiSdkProvider implements TransportProvider {
     void slot.waitForPrior
       .catch(() => {})
       .then(() => {
-        this.handleSessionUpdate(params);
+        this.handleSessionUpdate(params, owner);
       })
       .finally(() => {
         slot.release();
       });
   }
 
-  private handleSessionUpdate(params: SessionNotification): void {
+  private handleSessionUpdate(
+    params: SessionNotification,
+    owner?: { routeId: string; state: KimiSdkSessionState; transport: IsolatedAcpTransport },
+  ): void {
     if (!params || typeof params !== 'object' || typeof params.sessionId !== 'string' || !params.update || typeof params.update !== 'object') return;
-    const routeId = this.acpToRoute.get(params.sessionId);
-    if (!routeId) return;
-    const state = this.sessions.get(routeId);
-    if (!state || state.acpSessionId !== params.sessionId) return;
+    const resolved = this.resolveEventOwner(params.sessionId, owner);
+    if (!resolved) return;
+    const { routeId, state } = resolved;
     state.lastActivityAt = Date.now();
 
     const update = params.update as SessionUpdate;
@@ -6321,6 +6873,7 @@ export class KimiSdkProvider implements TransportProvider {
     this.initPromise = null;
     this.sharedAuthFailedError = null;
     this.sharedAuthFailedConnection = null;
+    this.sharedAuthFailedServerToken = null;
     this.sessionListSupported = false;
     this.systemPromptMetaAppendSupported = false;
     this.sharedSpawnedCwd = undefined;
@@ -6562,7 +7115,34 @@ export class KimiSdkProvider implements TransportProvider {
       }
       this.cachedModels = null;
       this.cachedDefaultModel = null;
+      this.sharedAuthFailedError = null;
+      this.sharedAuthFailedConnection = null;
+      this.sharedAuthFailedServerToken = null;
       logger.info({ provider: this.id, reason }, `${this.profile.displayName} recycling shared ACP server`);
+      const mux = this.profile.multiplexedSessionTransport ? this.getMultiplexedTransport() : null;
+      if (mux) {
+        const muxStates = [...this.sessions.values()].filter((s) => !s.incognito && s.isolatedTransport);
+        await Promise.allSettled(
+          muxStates.map((s) => this.disposeIsolatedSession(s, { preserveResumeId: true })),
+        );
+        // Tear down BOTH any active HTTP server AND any fallback stdio child
+        // BEFORE probing/restarting so peak PID count per provider stays <= 1.
+        await Promise.all([
+          mux.teardownServer().catch(() => {}),
+          this.teardownChild().catch(() => {}),
+        ]);
+        if (this.isDisconnecting || !this.config) return;
+        const connectPromise = (this.sharedConnectInFlight = (async () => {
+          const ok = await mux.ensureServer(this.config!, { refreshExecutable: true });
+          if (!ok) {
+            await this.startAcpServer(this.config!, undefined, { refreshExecutable: true });
+          }
+        })().finally(() => {
+          if (this.sharedConnectInFlight === connectPromise) this.sharedConnectInFlight = null;
+        }));
+        await connectPromise;
+        return;
+      }
       await this.teardownChild();
       if (this.isDisconnecting || !this.config) return;
       const connectPromise = (this.sharedConnectInFlight = this.startAcpServer(
@@ -6844,8 +7424,10 @@ export class KimiSdkProvider implements TransportProvider {
     params: RequestPermissionRequest,
     options: RequestPermissionRequest['options'],
     requireSingleUse: boolean,
+    owner?: { routeId: string; state: KimiSdkSessionState; transport: IsolatedAcpTransport },
   ): Promise<RequestPermissionResponse> {
-    const routeId = this.acpToRoute.get(params.sessionId);
+    const resolved = this.resolveEventOwner(params.sessionId, owner);
+    const routeId = resolved?.routeId;
     if (!routeId || this.approvalCallbacks.length === 0 || !selectAcpPermissionAllowOption(options, requireSingleUse)) {
       return Promise.resolve({ outcome: { outcome: 'cancelled' } });
     }

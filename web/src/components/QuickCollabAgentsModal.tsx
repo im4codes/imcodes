@@ -31,7 +31,11 @@ import {
 } from '../util/agent-session-picker.js';
 import { QUICK_COLLAB_TARGET_KINDS } from '@shared/quick-collab-agents.js';
 import type { WsClient } from '../ws-client.js';
-import { AgentSessionCandidateBrowser, type AgentSessionPickerTab } from './AgentSessionPicker.js';
+import {
+  AgentSessionCandidateBrowser,
+  pickMainFirstAgentSessionTab,
+  type AgentSessionPickerTab,
+} from './AgentSessionPicker.js';
 import { SessionIdentityTabs } from './SessionIdentityTabs.js';
 
 type AddTab = AgentSessionPickerTab;
@@ -82,7 +86,7 @@ export function QuickCollabAgentsModal({
   tRef.current = t;
   const onRefreshAgentsRef = useRef(onRefreshAgents);
   onRefreshAgentsRef.current = onRefreshAgents;
-  const [tab, setTab] = useState<AddTab>('currentSubs');
+  const [tab, setTab] = useState<AddTab>('sameServer');
   const [showSubSessions, setShowSubSessions] = useState(false);
   const [candidates, setCandidates] = useState<QuickCollabCandidatesResponse>({
     currentSubs: [],
@@ -102,8 +106,9 @@ export function QuickCollabAgentsModal({
   const scopeKeyRef = useRef(scopeKey);
   scopeKeyRef.current = scopeKey;
   const candSeqRef = useRef(0);
+  const tabTouchedRef = useRef(false);
 
-  const loadCandidates = useCallback(async (opts?: { silent?: boolean }) => {
+  const loadCandidates = useCallback(async (opts?: { silent?: boolean; applyInitialTab?: boolean }) => {
     if (!hostServerId || !hostSessionKey) return;
     const reqScope = scopeKey;
     const seq = ++candSeqRef.current;
@@ -116,6 +121,9 @@ export function QuickCollabAgentsModal({
       });
       if (candSeqRef.current === seq && scopeKeyRef.current === reqScope) {
         setCandidates(data);
+        if (opts?.applyInitialTab && !tabTouchedRef.current) {
+          setTab(pickMainFirstAgentSessionTab(data));
+        }
       }
     } catch (err) {
       if (candSeqRef.current === seq && scopeKeyRef.current === reqScope) {
@@ -130,15 +138,16 @@ export function QuickCollabAgentsModal({
 
   useEffect(() => {
     if (!open) return;
+    tabTouchedRef.current = false;
     setShowSubSessions(false);
-    setTab('currentSubs');
+    setTab('sameServer');
     setSearch('');
     setEditingId(null);
     setIdentityAgent(null);
     setAliasDraft({});
     setCandidates({ currentSubs: [], sameServer: [], remoteServers: [] });
     setErrorMsg(null);
-    void loadCandidates();
+    void loadCandidates({ applyInitialTab: true });
     void onRefreshAgentsRef.current?.();
   }, [open, loadCandidates]);
 
@@ -480,7 +489,10 @@ export function QuickCollabAgentsModal({
             candidates={candidates}
             loading={candLoading}
             tab={tab}
-            onTabChange={setTab}
+            onTabChange={(nextTab) => {
+              tabTouchedRef.current = true;
+              setTab(nextTab);
+            }}
             showSubSessions={showSubSessions}
             onShowSubSessionsChange={setShowSubSessions}
             search={search}
@@ -488,6 +500,7 @@ export function QuickCollabAgentsModal({
             testIdPrefix="quick-collab"
             sectionTitle={t('quick_collab.add_section')}
             showCurrentSubsTab
+            resetKey={scopeKey}
             renderRow={renderCandidateRow}
           />
         </div>
