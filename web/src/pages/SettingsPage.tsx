@@ -171,6 +171,8 @@ interface Props {
   serverUrl?: string | null;
   activeProjectName?: string | null;
   activeProjectKey?: VoiceHotwordProjectInput;
+  activeServerId?: string | null;
+  activeSessionName?: string | null;
   serverNamesById?: Record<string, string> | null;
   focusTarget?: {
     section: 'voice-hotwords';
@@ -213,6 +215,8 @@ export function SettingsPage({
   serverUrl,
   activeProjectName,
   activeProjectKey,
+  activeServerId = null,
+  activeSessionName = null,
   serverNamesById,
   focusTarget = null,
   initialTab = 'profile',
@@ -2688,7 +2692,11 @@ export function SettingsPage({
               aria-labelledby="settings-tab-automation"
               aria-label={t('settings.tab_automation')}
             >
-              <LocalAutomationPanel />
+              <LocalAutomationPanel
+                activeServerId={activeServerId}
+                activeSessionName={activeSessionName}
+                serverNamesById={serverNamesById}
+              />
             </div>
           )}
         </div>

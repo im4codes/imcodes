@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { h } from 'preact';
-import { render, cleanup, fireEvent, screen, waitFor, within } from '@testing-library/preact';
+import { render, cleanup, act, fireEvent, screen, waitFor, within } from '@testing-library/preact';
 import {
   createDefaultLocalAutomationConfig,
   type LocalAutomationState,
@@ -117,6 +117,15 @@ function makeMockBridge(initialState: LocalAutomationState): PcAppLocalAutomatio
   };
 }
 
+// Dispatch native 'change' on <select> so tests stay resilient once preact/compat
+// (loaded by AgentSessionPicker's createPortal) flips @testing-library/preact's isCompat flag.
+function changeSelect(select: HTMLSelectElement, value: string): void {
+  act(() => {
+    select.value = value;
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+}
+
 function collectLeafKeys(obj: Record<string, any>, prefix = ''): string[] {
   const keys: string[] = [];
   for (const [k, v] of Object.entries(obj)) {
@@ -206,7 +215,7 @@ describe('LocalAutomationPanel', () => {
 
     fireEvent.input(screen.getByTestId('la-rule-name'), { target: { value: 'Feed auto scroll' } });
     fireEvent.input(screen.getByTestId('la-rule-keywords'), { target: { value: 'Next item\nContinue' } });
-    fireEvent.change(modeSelect, { target: { value: 'ui_text_then_ocr' } });
+    changeSelect(modeSelect, 'ui_text_then_ocr');
     const editor = within(screen.getByTestId('la-rule-editor'));
     fireEvent.click(editor.getByTestId('la-quick-swipe-up'));
     fireEvent.click(editor.getByTestId('la-quick-swipe-down'));
@@ -236,7 +245,7 @@ describe('LocalAutomationPanel', () => {
 
     const editor = within(screen.getByTestId('la-rule-editor'));
     const regionSelect = editor.getByLabelText('Scan region') as HTMLSelectElement;
-    fireEvent.change(regionSelect, { target: { value: 'rect' } });
+    changeSelect(regionSelect, 'rect');
 
     await waitFor(() => {
       expect(screen.getByTestId('la-rect-inputs')).toBeTruthy();
@@ -418,7 +427,7 @@ describe('LocalAutomationPanel', () => {
     expect(modeSelect.value).toBe('ocr');
 
     // Switching back to ui_text shows the OCR auto-fallback hint
-    fireEvent.change(modeSelect, { target: { value: 'ui_text' } });
+    changeSelect(modeSelect, 'ui_text');
     await waitFor(() => {
       expect(screen.getByTestId('la-ios-ocr-fallback-hint')).toBeTruthy();
     });

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import {
   LOCAL_AUTOMATION_DEFAULTS,
@@ -15,6 +15,8 @@ import {
   type LocalAutomationScanRegion,
   type LocalAutomationState,
 } from '@shared/local-automation.js';
+import { fetchChannelSessionOptions } from '../api/channels.js';
+import type { WorkPlanSessionOption } from '../api/work-plans.js';
 import { getPcAppBridge, type PcAppLocalAutomationBridge } from '../native-platform.js';
 import { buildQrMatrixPath } from '../util/qr-svg.js';
 import { LocalAutomationRuleInspector } from './LocalAutomationRuleInspector.js';
@@ -61,13 +63,27 @@ function parseKeywordList(raw: string): string[] {
 
 export interface LocalAutomationPanelProps {
   bridgeOverride?: PcAppLocalAutomationBridge | null;
+  activeServerId?: string | null;
+  activeSessionName?: string | null;
+  serverNamesById?: Record<string, string> | null;
+  availableSessions?: WorkPlanSessionOption[];
 }
 
-export function LocalAutomationPanel({ bridgeOverride }: LocalAutomationPanelProps = {}) {
+export function LocalAutomationPanel({
+  bridgeOverride,
+  activeServerId = null,
+  activeSessionName = null,
+  serverNamesById = null,
+  availableSessions: propSessions,
+}: LocalAutomationPanelProps = {}) {
   const { t } = useTranslation();
   const bridge = bridgeOverride !== undefined ? bridgeOverride : getPcAppBridge()?.localAutomation ?? null;
 
   const [state, setState] = useState<LocalAutomationState | null>(null);
+  const [loadedSessions, setLoadedSessions] = useState<WorkPlanSessionOption[]>([]);
+  const [loadedServerNames, setLoadedServerNames] = useState<Record<string, string>>({});
+  const serverNamesRef = useRef(serverNamesById);
+  serverNamesRef.current = serverNamesById;
   const [draftConfig, setDraftConfig] = useState<LocalAutomationConfig>(createDefaultLocalAutomationConfig);
   const [editingRule, setEditingRule] = useState<LocalAutomationPhoneKeywordRule | null>(null);
   const [keywordsText, setKeywordsText] = useState('');
@@ -112,6 +128,35 @@ export function LocalAutomationPanel({ bridgeOverride }: LocalAutomationPanelPro
       unsub?.();
     };
   }, [bridge, applyIncomingState]);
+
+  useEffect(() => {
+    if (!bridge || (propSessions && propSessions.length > 0)) return;
+    let cancelled = false;
+    const loadSessions = async () => {
+      try {
+        const res = await fetchChannelSessionOptions(undefined, serverNamesRef.current);
+        if (cancelled) return;
+        setLoadedSessions(res.sessions);
+        const names: Record<string, string> = {};
+        for (const s of res.servers) {
+          if (s.id && s.name) names[s.id] = s.name;
+        }
+        setLoadedServerNames(names);
+      } catch {
+        // Non-fatal: picker gracefully falls back to host candidates or saved session label.
+      }
+    };
+    void loadSessions();
+    return () => {
+      cancelled = true;
+    };
+  }, [bridge, propSessions]);
+
+  const effectiveSessions = propSessions && propSessions.length > 0 ? propSessions : loadedSessions;
+  const mergedServerNames = useMemo(
+    () => ({ ...loadedServerNames, ...(serverNamesById ?? {}) }),
+    [loadedServerNames, serverNamesById],
+  );
 
   if (!bridge) return null;
 
@@ -737,6 +782,10 @@ export function LocalAutomationPanel({ bridgeOverride }: LocalAutomationPanelPro
                 onChange={(next) => updateDraftConfig({ ...draftConfig, bluetooth: { ...bt, lockActions: next } })}
                 defaultPlatform={defaultPhonePlatform}
                 defaultDeviceId={defaultPhoneId}
+                hostServerId={activeServerId}
+                hostSessionName={activeSessionName}
+                availableSessions={effectiveSessions}
+                serverNamesById={mergedServerNames}
                 t={t}
               />
             </div>
@@ -747,6 +796,10 @@ export function LocalAutomationPanel({ bridgeOverride }: LocalAutomationPanelPro
                 onChange={(next) => updateDraftConfig({ ...draftConfig, bluetooth: { ...bt, unlockActions: next } })}
                 defaultPlatform={defaultPhonePlatform}
                 defaultDeviceId={defaultPhoneId}
+                hostServerId={activeServerId}
+                hostSessionName={activeSessionName}
+                availableSessions={effectiveSessions}
+                serverNamesById={mergedServerNames}
                 t={t}
               />
             </div>
@@ -757,6 +810,10 @@ export function LocalAutomationPanel({ bridgeOverride }: LocalAutomationPanelPro
                 onChange={(next) => updateDraftConfig({ ...draftConfig, pcLockActions: next })}
                 defaultPlatform={defaultPhonePlatform}
                 defaultDeviceId={defaultPhoneId}
+                hostServerId={activeServerId}
+                hostSessionName={activeSessionName}
+                availableSessions={effectiveSessions}
+                serverNamesById={mergedServerNames}
                 t={t}
               />
             </div>
@@ -767,6 +824,10 @@ export function LocalAutomationPanel({ bridgeOverride }: LocalAutomationPanelPro
                 onChange={(next) => updateDraftConfig({ ...draftConfig, pcUnlockActions: next })}
                 defaultPlatform={defaultPhonePlatform}
                 defaultDeviceId={defaultPhoneId}
+                hostServerId={activeServerId}
+                hostSessionName={activeSessionName}
+                availableSessions={effectiveSessions}
+                serverNamesById={mergedServerNames}
                 t={t}
               />
             </div>
@@ -1224,6 +1285,10 @@ export function LocalAutomationPanel({ bridgeOverride }: LocalAutomationPanelPro
                 onChange={(next) => setEditingRule({ ...editingRule, actions: next })}
                 defaultPlatform={editingRule.devicePlatform ?? defaultPhonePlatform}
                 defaultDeviceId={editingRule.deviceId ?? defaultPhoneId}
+                hostServerId={activeServerId}
+                hostSessionName={activeSessionName}
+                availableSessions={effectiveSessions}
+                serverNamesById={mergedServerNames}
                 onTest={() => void handleTestActions(editingRule.actions)}
                 testing={testing}
                 t={t}

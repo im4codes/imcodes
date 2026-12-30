@@ -7961,6 +7961,8 @@
     "field_webhook_url": "Webhook URL",
     "field_body_template": "본문 템플릿",
     "field_session_name": "세션 이름(선택)",
+    "notify_session_default_placeholder": "현재 활성 세션(기본값)",
+    "notify_session_picker_title": "알림 대상 세션 선택",
     "field_message_template": "메시지 템플릿",
     "ai_cli_title": "AI 및 CLI 설정",
     "ai_cli_desc": "AI 에이전트와 스크립트는 CLI로 동일한 로컬 자동화 설정을 조회하고 수정할 수 있습니다:",

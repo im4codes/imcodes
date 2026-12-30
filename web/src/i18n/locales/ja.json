@@ -7961,6 +7961,8 @@
     "field_webhook_url": "Webhook URL",
     "field_body_template": "本文テンプレート",
     "field_session_name": "セッション名（任意）",
+    "notify_session_default_placeholder": "現在のアクティブセッション（既定）",
+    "notify_session_picker_title": "通知先セッションを選択",
     "field_message_template": "メッセージテンプレート",
     "ai_cli_title": "AI・CLI 設定",
     "ai_cli_desc": "AI エージェントやスクリプトは CLI から同じ設定を取得・更新できます：",

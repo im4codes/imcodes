@@ -7961,6 +7961,8 @@
     "field_webhook_url": "Webhook URL",
     "field_body_template": "內容範本",
     "field_session_name": "工作階段名稱（選填）",
+    "notify_session_default_placeholder": "目前使用中的工作階段（預設）",
+    "notify_session_picker_title": "選擇通知工作階段",
     "field_message_template": "訊息範本",
     "ai_cli_title": "AI 與 CLI 設定",
     "ai_cli_desc": "AI 代理和腳本可透過 CLI 讀取或修改同一份本地自動化設定：",

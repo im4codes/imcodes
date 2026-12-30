@@ -7961,6 +7961,8 @@
     "field_webhook_url": "Webhook URL",
     "field_body_template": "请求体模板",
     "field_session_name": "会话名称（可选）",
+    "notify_session_default_placeholder": "当前活跃会话（默认）",
+    "notify_session_picker_title": "选择通知会话",
     "field_message_template": "消息模板",
     "ai_cli_title": "AI 与 CLI 配置",
     "ai_cli_desc": "AI 代理和脚本可通过 CLI 读取或修改同一份本地自动化配置：",

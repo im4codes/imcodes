@@ -7961,6 +7961,8 @@
     "field_webhook_url": "URL Webhook",
     "field_body_template": "Шаблон тела",
     "field_session_name": "Имя сессии (необязательно)",
+    "notify_session_default_placeholder": "Текущая активная сессия (по умолчанию)",
+    "notify_session_picker_title": "Выбрать целевую сессию",
     "field_message_template": "Шаблон сообщения",
     "ai_cli_title": "Настройка через ИИ и CLI",
     "ai_cli_desc": "ИИ-агенты и скрипты могут читать и изменять ту же конфигурацию через CLI:",

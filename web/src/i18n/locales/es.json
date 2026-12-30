@@ -7961,6 +7961,8 @@
     "field_webhook_url": "URL de Webhook",
     "field_body_template": "Plantilla de cuerpo",
     "field_session_name": "Nombre de sesión (opcional)",
+    "notify_session_default_placeholder": "Sesión activa actual (predeterminado)",
+    "notify_session_picker_title": "Seleccionar sesión de destino",
     "field_message_template": "Plantilla de mensaje",
     "ai_cli_title": "Configuración de IA y CLI",
     "ai_cli_desc": "Los agentes de IA y scripts pueden consultar y editar la misma configuración mediante la CLI:",

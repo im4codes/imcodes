@@ -7961,6 +7961,8 @@
     "field_webhook_url": "Webhook URL",
     "field_body_template": "Body template",
     "field_session_name": "Session name (optional)",
+    "notify_session_default_placeholder": "Current active session (default)",
+    "notify_session_picker_title": "Select target session",
     "field_message_template": "Message template",
     "ai_cli_title": "AI & CLI Configuration",
     "ai_cli_desc": "AI agents and scripts can inspect and update the same local automation configuration via the CLI:",

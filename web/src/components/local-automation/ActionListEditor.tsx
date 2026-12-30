@@ -1,9 +1,12 @@
-import { useState } from 'preact/hooks';
+import { useMemo, useState } from 'preact/hooks';
 import {
   LOCAL_AUTOMATION_DEFAULTS,
   type LocalAutomationAction,
   type LocalAutomationPhonePlatform,
 } from '@shared/local-automation.js';
+import type { WorkPlanSessionOption } from '../../api/work-plans.js';
+import { isLegacyWorkerSessionKey } from '../../util/agent-session-picker.js';
+import { AgentSessionPickerModal, AgentSessionPickerTrigger } from '../AgentSessionPicker.js';
 import {
   ArrowDownIcon,
   ArrowUpIcon,
@@ -76,11 +79,69 @@ function actionDisplayKey(action: LocalAutomationAction): string {
   return `local_automation.action.${action.type}`;
 }
 
+function sessionOptionKey(serverId: string, sessionName: string): string {
+  return `${serverId}\0${sessionName}`;
+}
+
+function resolveNotifySessionOption(
+  action: Extract<LocalAutomationAction, { type: 'notify_session' }>,
+  availableSessions: readonly WorkPlanSessionOption[],
+  pickedOptions: Record<string, WorkPlanSessionOption>,
+  hostServerId: string | null,
+  serverNamesById?: Record<string, string> | null,
+): WorkPlanSessionOption | null {
+  const trimmedSession = action.sessionName?.trim() || '';
+  if (!trimmedSession) return null;
+  const trimmedServer = action.serverId?.trim() || '';
+
+  if (trimmedServer) {
+    const exactLive = availableSessions.find(
+      (opt) => opt.serverId === trimmedServer && opt.sessionName === trimmedSession,
+    );
+    if (exactLive) return exactLive;
+    const exactPicked = pickedOptions[sessionOptionKey(trimmedServer, trimmedSession)];
+    if (exactPicked) return exactPicked;
+    return {
+      serverId: trimmedServer,
+      serverName: serverNamesById?.[trimmedServer]?.trim() || trimmedServer,
+      sessionName: trimmedSession,
+      sessionLabel: null,
+      projectName: null,
+      online: null,
+    };
+  }
+
+  // Legacy sessionName-only config: prefer hostServerId match, else only use a unique live match.
+  if (hostServerId) {
+    const hostLive = availableSessions.find(
+      (opt) => opt.serverId === hostServerId && opt.sessionName === trimmedSession,
+    );
+    if (hostLive) return hostLive;
+    const hostPicked = pickedOptions[sessionOptionKey(hostServerId, trimmedSession)];
+    if (hostPicked) return hostPicked;
+  }
+  const byName = availableSessions.filter((opt) => opt.sessionName === trimmedSession);
+  if (byName.length === 1) return byName[0]!;
+
+  return {
+    serverId: '',
+    serverName: null,
+    sessionName: trimmedSession,
+    sessionLabel: null,
+    projectName: null,
+    online: null,
+  };
+}
+
 export interface ActionListEditorProps {
   actions: LocalAutomationAction[];
   onChange: (next: LocalAutomationAction[]) => void;
   defaultPlatform: LocalAutomationPhonePlatform;
   defaultDeviceId: string;
+  hostServerId?: string | null;
+  hostSessionName?: string | null;
+  availableSessions?: WorkPlanSessionOption[];
+  serverNamesById?: Record<string, string> | null;
   onTest?: () => void;
   testing?: boolean;
   t: (key: string, opts?: Record<string, unknown>) => string;
@@ -91,11 +152,48 @@ export function ActionListEditor({
   onChange,
   defaultPlatform,
   defaultDeviceId,
+  hostServerId = null,
+  hostSessionName = null,
+  availableSessions = [],
+  serverNamesById = null,
   onTest,
   testing,
   t,
 }: ActionListEditorProps) {
   const [addKind, setAddKind] = useState<string>('notify_session');
+  const [pickerIndex, setPickerIndex] = useState<number | null>(null);
+  const [pickedOptions, setPickedOptions] = useState<Record<string, WorkPlanSessionOption>>({});
+
+  const cleanHostServerId = hostServerId?.trim() || null;
+  const cleanHostSessionName = hostSessionName?.trim() || null;
+  const pickerHostServerId = cleanHostServerId && cleanHostSessionName && !isLegacyWorkerSessionKey(cleanHostSessionName)
+    ? cleanHostServerId
+    : null;
+  const pickerHostSessionKey = pickerHostServerId ? cleanHostSessionName : null;
+
+  const activeNotifyAction = useMemo(() => {
+    if (pickerIndex === null) return null;
+    const item = actions[pickerIndex];
+    return item && item.type === 'notify_session' ? item : null;
+  }, [actions, pickerIndex]);
+
+  const activeSelectedOption = useMemo(
+    () => (activeNotifyAction
+      ? resolveNotifySessionOption(activeNotifyAction, availableSessions, pickedOptions, cleanHostServerId, serverNamesById)
+      : null),
+    [activeNotifyAction, availableSessions, pickedOptions, cleanHostServerId, serverNamesById],
+  );
+
+  const activeSelectedTarget = useMemo(() => {
+    if (!activeNotifyAction) return null;
+    const trimmedSession = activeNotifyAction.sessionName?.trim() || '';
+    if (!trimmedSession) return null;
+    const trimmedServer = activeNotifyAction.serverId?.trim() || '';
+    return {
+      serverId: trimmedServer || activeSelectedOption?.serverId || '',
+      sessionName: trimmedSession,
+    };
+  }, [activeNotifyAction, activeSelectedOption]);
 
   const addAction = (kind: string) => {
     onChange([...actions, defaultActionForKind(kind, defaultPlatform, defaultDeviceId)]);
@@ -109,6 +207,11 @@ export function ActionListEditor({
 
   const removeAt = (index: number) => {
     onChange(actions.filter((_, i) => i !== index));
+    setPickerIndex((prev) => {
+      if (prev === null) return null;
+      if (prev === index) return null;
+      return index < prev ? prev - 1 : prev;
+    });
   };
 
   return (
@@ -319,33 +422,71 @@ export function ActionListEditor({
                   </label>
                 </div>
               )}
-              {action.type === 'notify_session' && (
-                <div class="la-field-grid">
-                  <label class="la-field">
-                    <span>{t('local_automation.field_session_name')}</span>
-                    <input
-                      class="settings-input la-mono-input"
-                      value={action.sessionName ?? ''}
-                      onInput={(e) => updateAt(idx, {
-                        ...action,
-                        sessionName: (e.currentTarget as HTMLInputElement).value.trim() || null,
-                      })}
-                    />
-                  </label>
-                  <label class="la-field la-field-wide">
-                    <span>{t('local_automation.field_message_template')}</span>
-                    <input
-                      class="settings-input"
-                      value={action.messageTemplate}
-                      onInput={(e) => updateAt(idx, { ...action, messageTemplate: (e.currentTarget as HTMLInputElement).value })}
-                    />
-                  </label>
-                </div>
-              )}
+              {action.type === 'notify_session' && (() => {
+                const selectedOption = resolveNotifySessionOption(
+                  action,
+                  availableSessions,
+                  pickedOptions,
+                  cleanHostServerId,
+                  serverNamesById,
+                );
+                return (
+                  <div class="la-field-grid">
+                    <div class="la-field la-field-wide">
+                      <span>{t('local_automation.field_session_name')}</span>
+                      <AgentSessionPickerTrigger
+                        selected={selectedOption}
+                        placeholder={t('local_automation.notify_session_default_placeholder')}
+                        allowClear
+                        testId={`la-notify-session-trigger-${idx}`}
+                        clearTestId={`la-notify-session-clear-${idx}`}
+                        onOpen={() => setPickerIndex(idx)}
+                        onClear={() => updateAt(idx, { ...action, serverId: null, sessionName: null })}
+                      />
+                    </div>
+                    <label class="la-field la-field-wide">
+                      <span>{t('local_automation.field_message_template')}</span>
+                      <input
+                        class="settings-input"
+                        value={action.messageTemplate}
+                        onInput={(e) => updateAt(idx, { ...action, messageTemplate: (e.currentTarget as HTMLInputElement).value })}
+                      />
+                    </label>
+                  </div>
+                );
+              })()}
             </div>
           ))}
         </div>
       )}
+
+      <AgentSessionPickerModal
+        open={activeNotifyAction !== null}
+        title={t('local_automation.notify_session_picker_title')}
+        hostServerId={pickerHostServerId}
+        hostSessionKey={pickerHostSessionKey}
+        availableSessions={availableSessions}
+        selectedTarget={activeSelectedTarget}
+        allowClear
+        testIdPrefix="la-notify-session-picker"
+        onSelect={(chosen) => {
+          if (pickerIndex === null || !activeNotifyAction) return;
+          if (!chosen) {
+            updateAt(pickerIndex, { ...activeNotifyAction, serverId: null, sessionName: null });
+            return;
+          }
+          setPickedOptions((prev) => ({
+            ...prev,
+            [sessionOptionKey(chosen.serverId, chosen.sessionName)]: chosen,
+          }));
+          updateAt(pickerIndex, {
+            ...activeNotifyAction,
+            serverId: chosen.serverId,
+            sessionName: chosen.sessionName,
+          });
+        }}
+        onClose={() => setPickerIndex(null)}
+      />
     </div>
   );
 }
