@@ -187,6 +187,11 @@ export const telegramLongConnPlugin: DaemonChannelPlugin = {
                 if (att) attachments.push(att);
               }
             }
+            if (message.audio && typeof (message.audio as Record<string, unknown>).file_id === 'string') {
+              const a = message.audio as Record<string, unknown>;
+              const att = await resolveAttachment(a.file_id as string, typeof a.file_name === 'string' ? a.file_name : 'audio.mp3', typeof a.mime_type === 'string' ? a.mime_type : 'audio/mpeg');
+              if (att) attachments.push(att);
+            }
             if (!rawText.trim() && attachments.length === 0) continue;
 
             const cmd = parseChannelCommand(rawText);

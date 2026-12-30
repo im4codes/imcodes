@@ -35,6 +35,9 @@ import {
 import { loadExternalChannelPlugins } from '../src/channels/loader.js';
 import { channelWebhookRoutes } from '../src/channels/webhook.js';
 import { channelPluginRoutes, channelDaemonRoutes } from '../src/channels/routes.js';
+import { botRoutes } from '../src/routes/bot.js';
+import { webhookRoutes } from '../src/routes/webhook.js';
+import { outboundRoutes } from '../src/routes/outbound.js';
 import { dispatchWorkReportToChannels, dispatchCronAlertToChannels } from '../src/channels/notifications.js';
 import {
   dispatchAskQuestionToChannels,
@@ -918,10 +921,10 @@ describe('channel webhook, approval atomic claim, and notifications', () => {
     });
 
     const clusterAsk = await dispatchAskAnswerCluster('srv-1', {
-      type: 'ask.answer', sessionName: 'deck_app_A', commandId: 'chan_tok-retry', answer: 'Go', toolUseId: 'tu-r', questionEventId: 'ev-r',
+      type: 'ask.answer', sessionName: 'deck_app_A', commandId: 'chan_tok-retry', answer: 'Go', toolUseId: 'tu-r', eventId: 'ev-r',
     }, { actorUserId: 'u1', timeoutMs: 1000 });
     expect(clusterAsk.status).toBe('accepted');
-    expect(capturedPayload?.questionEventId).toBe('ev-r');
+    expect(capturedPayload?.eventId).toBe('ev-r');
 
     // Retry succeeds after daemon becomes reachable via cluster
     const retryRes = await Promise.all([
@@ -955,5 +958,15 @@ describe('channel webhook, approval atomic claim, and notifications', () => {
     const localTestRes = await dispatchDaemonBotTestCluster('srv-1', botId, 1000);
     expect(localTestRes).toEqual({ ok: true, message: '@local_live' });
     setChannelClusterBusForTest(null, null);
+
+    // 7. Legacy HTTP routes (/api/bot, /webhook/:platform/:botId, /api/outbound) remain wired & fail closed on auth
+    const legacyApp = new Hono<{ Bindings: Env; Variables: { userId: string; role: string } }>();
+    legacyApp.route('/api/bot', botRoutes);
+    legacyApp.route('/webhook', webhookRoutes);
+    legacyApp.route('/api/outbound', outboundRoutes);
+    expect((await legacyApp.request('/api/bot/platforms', {}, env)).status).toBe(401);
+    expect((await legacyApp.request('/api/outbound', { method: 'POST', body: '{}' }, env)).status).toBe(401);
+    expect((await legacyApp.request('/webhook/unknown_plug/b1', { method: 'POST', body: '{}' }, env)).status).toBe(404);
+    expect((await legacyApp.request('/webhook/custom_bridge/missing-bot', { method: 'POST', body: '{}' }, env)).status).toBe(404);
   });
 });

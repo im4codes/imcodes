@@ -186,7 +186,7 @@ export async function handleChannelInboundEvent(
           '/stop — 中断当前绑定会话',
           '/help — 查看帮助',
         ].join('\n'),
-        event.messageId,
+        event.replyToId,
         event.threadId,
       );
       return;
@@ -196,41 +196,41 @@ export async function handleChannelInboundEvent(
       const lines = sessions.length > 0
         ? sessions.slice(0, 30).map((s) => `- ${s.name}${s.label ? ` (${s.label})` : ''} [${s.state ?? 'unknown'}]`)
         : ['（暂无运行中会话）'];
-      await deps.sendOutbound(event.botId, event.channelId, lines.join('\n'), event.messageId, event.threadId);
+      await deps.sendOutbound(event.botId, event.channelId, lines.join('\n'), event.replyToId, event.threadId);
       return;
     }
     if (cmd === 'bind') {
       const target = args[0]?.trim();
       if (!target) {
-        await deps.sendOutbound(event.botId, event.channelId, '用法：/bind <sessionName>', event.messageId, event.threadId);
+        await deps.sendOutbound(event.botId, event.channelId, '用法：/bind <sessionName>', event.replyToId, event.threadId);
         return;
       }
       if (deps.persistBinding) {
         const persisted = await deps.persistBinding(event.pluginId, event.channelId, target, event.botId).catch(() => false);
         if (persisted === false) {
-          await deps.sendOutbound(event.botId, event.channelId, `绑定失败：无法持久化 ${target}`, event.messageId, event.threadId);
+          await deps.sendOutbound(event.botId, event.channelId, `绑定失败：无法持久化 ${target}`, event.replyToId, event.threadId);
           return;
         }
       }
       opts.boundSessions?.set(event.channelId, target);
-      await deps.sendOutbound(event.botId, event.channelId, `已绑定到会话：${target}`, event.messageId, event.threadId);
+      await deps.sendOutbound(event.botId, event.channelId, `已绑定到会话：${target}`, event.replyToId, event.threadId);
       return;
     }
     if (cmd === 'unbind') {
       if (deps.removeBinding) {
         const removed = await deps.removeBinding(event.pluginId, event.channelId, event.botId).catch(() => false);
         if (removed === false) {
-          await deps.sendOutbound(event.botId, event.channelId, '解绑失败：无法移除服务端绑定。', event.messageId, event.threadId);
+          await deps.sendOutbound(event.botId, event.channelId, '解绑失败：无法移除服务端绑定。', event.replyToId, event.threadId);
           return;
         }
       }
       opts.boundSessions?.delete(event.channelId);
-      await deps.sendOutbound(event.botId, event.channelId, '已解除当前频道绑定。', event.messageId, event.threadId);
+      await deps.sendOutbound(event.botId, event.channelId, '已解除当前频道绑定。', event.replyToId, event.threadId);
       return;
     }
     if (cmd === 'status') {
       if (!resolvedSession) {
-        await deps.sendOutbound(event.botId, event.channelId, '当前频道未绑定会话。请使用 /bind <sessionName>。', event.messageId, event.threadId);
+        await deps.sendOutbound(event.botId, event.channelId, '当前频道未绑定会话。请使用 /bind <sessionName>。', event.replyToId, event.threadId);
         return;
       }
       const match = deps.listSessions?.().find((s) => s.name === resolvedSession);
@@ -238,18 +238,18 @@ export async function handleChannelInboundEvent(
         event.botId,
         event.channelId,
         `当前绑定：${resolvedSession}（状态：${match?.state ?? 'unknown'}）`,
-        event.messageId,
+        event.replyToId,
         event.threadId,
       );
       return;
     }
     if (cmd === 'stop') {
       if (!resolvedSession || !deps.stopSession) {
-        await deps.sendOutbound(event.botId, event.channelId, '当前频道未绑定可停止的会话。', event.messageId, event.threadId);
+        await deps.sendOutbound(event.botId, event.channelId, '当前频道未绑定可停止的会话。', event.replyToId, event.threadId);
         return;
       }
       await deps.stopSession(resolvedSession);
-      await deps.sendOutbound(event.botId, event.channelId, `已向 ${resolvedSession} 发送停止指令。`, event.messageId, event.threadId);
+      await deps.sendOutbound(event.botId, event.channelId, `已向 ${resolvedSession} 发送停止指令。`, event.replyToId, event.threadId);
       return;
     }
   }
@@ -281,7 +281,7 @@ export async function handleChannelInboundEvent(
       event.botId,
       event.channelId,
       '当前频道尚未绑定会话，请先发送 /bind <sessionName> 或在后台配置默认会话。',
-      event.messageId,
+      event.replyToId,
       event.threadId,
     );
     return;
@@ -310,16 +310,25 @@ export async function handleChannelInboundEvent(
   const hasQueuedPrior = sessionQueues.has(resolvedSession);
   void enqueueForSession(resolvedSession, async () => {
     const startTs = Date.now();
+    // Start in 'preparing' so events emitted during dispatch are buffered and interpreted
+    // strictly according to the actual 'sent' vs 'queued' result returned by sendToSession.
     const watcher = watchChannelReply({
       sessionName: resolvedSession,
       clientMessageId,
-      initialStatus: 'delivered',
+      initialStatus: 'preparing',
       startTs,
-      onReply: async (replyText, timedOut) => {
-        if (replyText) {
-          await deps.sendOutbound(event.botId, event.channelId, replyText, event.messageId, event.threadId);
+      onReply: async (replyText, timedOut, replyAttachments) => {
+        if (replyText || replyAttachments.length > 0) {
+          await deps.sendOutbound(
+            event.botId,
+            event.channelId,
+            replyText,
+            event.replyToId,
+            event.threadId,
+            replyAttachments.length > 0 ? replyAttachments : undefined,
+          );
         } else if (timedOut) {
-          await deps.sendOutbound(event.botId, event.channelId, '等待会话回复超时。', event.messageId, event.threadId);
+          await deps.sendOutbound(event.botId, event.channelId, '等待会话回复超时。', event.replyToId, event.threadId);
         }
       },
     });
@@ -337,6 +346,7 @@ export async function handleChannelInboundEvent(
         watcher?.cancel();
         return;
       }
+      watcher?.confirm(dispatchRes === 'queued' ? 'queued' : 'delivered');
       if (watcher) {
         await watcher.done;
       }

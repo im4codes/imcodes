@@ -98,7 +98,7 @@ describe('daemon channel reply-watcher', () => {
 
   it('correlates clientMessageId and ignores pre-existing running turns belonging to another message', async () => {
     const timeline = createFakeTimeline();
-    const replies: Array<{ text: string; timedOut: boolean }> = [];
+    const replies: Array<{ text: string; timedOut: boolean; attachments: unknown[] }> = [];
     const now = Date.now();
     watchChannelReply({
       sessionName: 'deck_app_brain',
@@ -106,7 +106,7 @@ describe('daemon channel reply-watcher', () => {
       initialStatus: 'delivered',
       startTs: now,
       timeline,
-      onReply: (text, timedOut) => { replies.push({ text, timedOut }); },
+      onReply: (text, timedOut, attachments) => { replies.push({ text, timedOut, attachments }); },
     });
     // Pre-existing turn belonging to msg-A
     timeline.emit({ eventId: 'a1', sessionId: 'deck_app_brain', type: 'transport.queue.delivery', ts: now + 1, payload: { clientMessageId: 'msg-A' }, source: 'daemon', confidence: 'high' });
@@ -117,7 +117,33 @@ describe('daemon channel reply-watcher', () => {
     timeline.emit({ eventId: 'b2', sessionId: 'deck_app_brain', type: 'assistant.text', ts: now + 5, payload: { text: 'right reply B', streaming: false }, source: 'daemon', confidence: 'high' });
     timeline.emit({ eventId: 'b3', sessionId: 'deck_app_brain', type: 'session.state', ts: now + 6, payload: { state: 'idle' }, source: 'daemon', confidence: 'high' });
     await new Promise((r) => setTimeout(r, 10));
-    expect(replies).toEqual([{ text: 'right reply B', timedOut: false }]);
+    expect(replies).toEqual([{ text: 'right reply B', timedOut: false, attachments: [] }]);
+    expect(getActiveChannelReplyWatcherCount()).toBe(0);
+  });
+
+  it('Round 3 regression: queued turn started during running A NEVER captures A text/idle, and pure-attachment reply is delivered', async () => {
+    const timeline = createFakeTimeline();
+    const replies: Array<{ text: string; timedOut: boolean; attachments: unknown[] }> = [];
+    const now = Date.now();
+    // Watcher starts in 'preparing' BEFORE sendToSession returns 'queued' (turn A already running with NO delivery event)
+    const w = watchChannelReply({
+      sessionName: 'deck_app_brain',
+      clientMessageId: 'msg-B',
+      initialStatus: 'preparing',
+      startTs: now,
+      timeline,
+      onReply: (text, timedOut, attachments) => { replies.push({ text, timedOut, attachments }); },
+    })!;
+    timeline.emit({ eventId: 'a2', sessionId: 'deck_app_brain', type: 'assistant.text', ts: now + 1, payload: { text: 'turn A reply', streaming: false }, source: 'daemon', confidence: 'high' });
+    timeline.emit({ eventId: 'a3', sessionId: 'deck_app_brain', type: 'session.state', ts: now + 2, payload: { state: 'idle' }, source: 'daemon', confidence: 'high' });
+    w.confirm('queued');
+    // Now turn B starts and emits a pure-attachment reply
+    timeline.emit({ eventId: 'b1', sessionId: 'deck_app_brain', type: 'transport.queue.delivery', ts: now + 3, payload: { clientMessageId: 'msg-B' }, source: 'daemon', confidence: 'high' });
+    timeline.emit({ eventId: 'b2', sessionId: 'deck_app_brain', type: 'assistant.text', ts: now + 4, payload: { text: '', attachments: [{ name: 'out.pdf', url: 'https://cdn.test/out.pdf' }] }, source: 'daemon', confidence: 'high' });
+    timeline.emit({ eventId: 'b3', sessionId: 'deck_app_brain', type: 'session.state', ts: now + 5, payload: { state: 'idle' }, source: 'daemon', confidence: 'high' });
+    await w.done;
+    await new Promise((r) => setTimeout(r, 10));
+    expect(replies).toEqual([{ text: '', timedOut: false, attachments: [{ name: 'out.pdf', url: 'https://cdn.test/out.pdf' }] }]);
     expect(getActiveChannelReplyWatcherCount()).toBe(0);
   });
 });
@@ -531,9 +557,13 @@ describe('daemon loader, manager, and telegram-long-conn', () => {
     });
 
     const statuses: string[] = [];
-    const inbound: Array<{ text: string; threadId?: string }> = [];
+    const inbound: Array<{ text: string; threadId?: string; messageId?: string; replyToId?: string }> = [];
     const actions: Array<{ token?: string; optionIndex?: number }> = [];
-    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ id: 'out-msg-1' }), { status: 200 })) as unknown as typeof fetch;
+    const postedBodies: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.body) postedBodies.push({ url, body: JSON.parse(String(init.body)) as Record<string, unknown> });
+      return new Response(JSON.stringify({ id: 'out-msg-1' }), { status: 200 });
+    }) as unknown as typeof fetch;
 
     const inst = await discordLongConnPlugin.start(
       {
@@ -543,7 +573,7 @@ describe('daemon loader, manager, and telegram-long-conn', () => {
         bindings: [], configHash: 'h-dc', updatedAt: Date.now(),
       },
       {
-        onInbound: async (ev) => { inbound.push({ text: ev.text, threadId: ev.threadId }); },
+        onInbound: async (ev) => { inbound.push({ text: ev.text, threadId: ev.threadId, messageId: ev.messageId, replyToId: ev.replyToId }); },
         onApprovalAction: async (act) => { actions.push({ token: act.token, optionIndex: act.optionIndex }); },
         onStatus: (s) => { statuses.push(s); },
       },
@@ -555,14 +585,25 @@ describe('daemon loader, manager, and telegram-long-conn', () => {
       token: 'tok-gw', pluginId: 'discord', botId: 'dc-1', channelId: 'ch1',
       question: 'Ship?', options: ['Yes', 'No'], recommendedIndex: 0, expiresAt: Date.now() + 60_000,
     });
+    // Outbound rejects prefixed dedup key `dc:` as message_reference, accepts raw numeric snowflake
+    await inst.sendOutbound({
+      pluginId: 'discord', botId: 'dc-1', channelId: '12345678901234567',
+      replyToId: 'dc:12345678901234568', text: 'bad ref stripped',
+    });
+    await inst.sendOutbound({
+      pluginId: 'discord', botId: 'dc-1', channelId: '12345678901234567',
+      replyToId: '12345678901234568', text: 'good numeric ref',
+    });
     expect(cardRes.ok).toBe(true);
     await inst.stop();
     await new Promise<void>((resolve) => wss.close(() => resolve()));
 
     expect(receivedIdentify).toHaveLength(1);
     expect(statuses).toContain('online');
-    expect(inbound).toEqual([{ text: 'hello discord', threadId: 'th1' }]);
+    expect(inbound).toEqual([{ text: 'hello discord', threadId: 'th1', messageId: 'dc:m1', replyToId: undefined }]);
     expect(actions).toEqual([{ token: 'tok-gw', optionIndex: 1 }]);
+    expect(postedBodies.find((p) => p.body.content === 'bad ref stripped')?.body.message_reference).toBeUndefined();
+    expect(postedBodies.find((p) => p.body.content === 'good numeric ref')?.body.message_reference).toEqual({ message_id: '12345678901234568' });
   });
 
   it('manager ignores cross-server bindings and answers channel.bot.test RPC', async () => {

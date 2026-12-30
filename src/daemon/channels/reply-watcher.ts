@@ -1,4 +1,7 @@
-import { CHANNEL_LIMITS } from '../../../shared/channel-plugins.js';
+import {
+  CHANNEL_LIMITS,
+  type ChannelAttachment,
+} from '../../../shared/channel-plugins.js';
 import type { TimelineEvent } from '../timeline-event.js';
 import { timelineEmitter } from '../timeline-emitter.js';
 
@@ -9,18 +12,22 @@ export interface ChannelTimelineLike {
 export interface ChannelReplyWatcherOptions {
   sessionName: string;
   clientMessageId?: string;
-  initialStatus?: 'delivered' | 'queued';
+  initialStatus?: 'preparing' | 'delivered' | 'queued';
   startTs?: number;
   timeoutMs?: number;
   timeline?: ChannelTimelineLike;
-  onReply(replyText: string, timedOut: boolean): Promise<void> | void;
+  onReply(replyText: string, timedOut: boolean, attachments: ChannelAttachment[]): Promise<void> | void;
 }
 
 export interface ChannelReplyWatcherHandle {
+  confirm(actualStatus: 'delivered' | 'queued'): void;
   cancel(): void;
   done: Promise<void>;
 }
 
+type WatcherPhase = 'preparing' | 'waiting_queue' | 'active';
+
+const MAX_PREPARING_BUFFER = 512;
 const activeWatchers = new Set<ChannelReplyWatcherHandle>();
 
 export function getActiveChannelReplyWatcherCount(): number {
@@ -34,10 +41,53 @@ export function clearChannelReplyWatchers(): void {
   activeWatchers.clear();
 }
 
+function extractAttachmentsFromPayload(payload: Record<string, unknown>): ChannelAttachment[] {
+  const out: ChannelAttachment[] = [];
+  const rawAttachments = Array.isArray(payload.attachments) ? payload.attachments : [];
+  for (const item of rawAttachments) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const name = typeof rec.name === 'string' && rec.name.trim()
+      ? rec.name.trim()
+      : (typeof rec.filename === 'string' && rec.filename.trim() ? rec.filename.trim() : '');
+    const url = typeof rec.url === 'string' && rec.url.trim() ? rec.url.trim() : undefined;
+    if (!name && !url) continue;
+    out.push({
+      name: name || 'attachment',
+      ...(url ? { url } : {}),
+      ...(typeof rec.mimeType === 'string' ? { mimeType: rec.mimeType } : {}),
+      ...(typeof rec.sizeBytes === 'number' ? { sizeBytes: rec.sizeBytes } : {}),
+    });
+  }
+  const rawFiles = Array.isArray(payload.files) ? payload.files : [];
+  for (const item of rawFiles) {
+    if (typeof item === 'string' && item.trim()) {
+      const p = item.trim();
+      const name = p.split('/').pop() || 'file';
+      out.push({ name, url: p.startsWith('http://') || p.startsWith('https://') ? p : undefined });
+    } else if (item && typeof item === 'object') {
+      const rec = item as Record<string, unknown>;
+      const url = typeof rec.url === 'string' && rec.url.trim() ? rec.url.trim() : undefined;
+      const pathStr = typeof rec.path === 'string' && rec.path.trim() ? rec.path.trim() : undefined;
+      const name = typeof rec.name === 'string' && rec.name.trim()
+        ? rec.name.trim()
+        : (pathStr ? pathStr.split('/').pop() || 'file' : 'file');
+      if (!name && !url) continue;
+      out.push({
+        name,
+        ...(url ? { url } : {}),
+        ...(typeof rec.mimeType === 'string' ? { mimeType: rec.mimeType } : {}),
+        ...(typeof rec.sizeBytes === 'number' ? { sizeBytes: rec.sizeBytes } : {}),
+      });
+    }
+  }
+  return out;
+}
+
 /**
  * Bounded, non-blocking single-turn reply collector over timelineEmitter.
- * Supports clientMessageId turn correlation (mirroring send-callback.ts) so
- * concurrent turns or pre-existing running turns never cross-bleed replies.
+ * Supports send-callback style `preparing -> confirm('delivered' | 'queued')`
+ * transition plus `clientMessageId` correlation and reply attachment collection.
  */
 export function watchChannelReply(opts: ChannelReplyWatcherOptions): ChannelReplyWatcherHandle | null {
   if (activeWatchers.size >= CHANNEL_LIMITS.MAX_REPLY_WATCHERS) {
@@ -48,11 +98,16 @@ export function watchChannelReply(opts: ChannelReplyWatcherOptions): ChannelRepl
   const timeoutMs = opts.timeoutMs ?? CHANNEL_LIMITS.REPLY_WATCHER_TIMEOUT_MS;
   const correlatedId = opts.clientMessageId;
 
-  let phase: 'waiting_queue' | 'active' = opts.initialStatus === 'queued' ? 'waiting_queue' : 'active';
+  let phase: WatcherPhase = opts.initialStatus === 'preparing'
+    ? 'preparing'
+    : (opts.initialStatus === 'queued' ? 'waiting_queue' : 'active');
   let turnActivity = false;
   let otherMessageOwnsTurn = false;
   let latestText = '';
   let terminalText = '';
+  const collectedAttachments: ChannelAttachment[] = [];
+  const seenAttachmentKeys = new Set<string>();
+  const bufferedEvents: TimelineEvent[] = [];
   let settled = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let unsub: () => void = () => {};
@@ -61,11 +116,22 @@ export function watchChannelReply(opts: ChannelReplyWatcherOptions): ChannelRepl
     resolveDone = resolve;
   });
 
+  const addAttachments = (items: ChannelAttachment[]) => {
+    for (const att of items) {
+      if (collectedAttachments.length >= CHANNEL_LIMITS.MAX_ATTACHMENTS) break;
+      const key = `${att.url ?? ''}|${att.name}`;
+      if (seenAttachmentKeys.has(key)) continue;
+      seenAttachmentKeys.add(key);
+      collectedAttachments.push(att);
+    }
+  };
+
   const cleanup = () => {
     settled = true;
     if (timer) clearTimeout(timer);
     timer = null;
     unsub();
+    bufferedEvents.length = 0;
     activeWatchers.delete(handle);
     resolveDone();
   };
@@ -73,9 +139,10 @@ export function watchChannelReply(opts: ChannelReplyWatcherOptions): ChannelRepl
   const finish = (timedOut: boolean) => {
     if (settled) return;
     const text = terminalText.trim() || latestText.trim();
+    const attachments = [...collectedAttachments];
     cleanup();
-    if (!text && !timedOut) return;
-    void Promise.resolve(opts.onReply(text, timedOut)).catch(() => {});
+    if (!text && attachments.length === 0 && !timedOut) return;
+    void Promise.resolve(opts.onReply(text, timedOut, attachments)).catch(() => {});
   };
 
   const resetTurn = (ts?: number) => {
@@ -85,9 +152,11 @@ export function watchChannelReply(opts: ChannelReplyWatcherOptions): ChannelRepl
     otherMessageOwnsTurn = false;
     latestText = '';
     terminalText = '';
+    collectedAttachments.length = 0;
+    seenAttachmentKeys.clear();
   };
 
-  const onEvent = (e: TimelineEvent) => {
+  const processEvent = (e: TimelineEvent) => {
     if (settled || e.sessionId !== opts.sessionName) return;
 
     if (phase === 'waiting_queue') {
@@ -117,8 +186,7 @@ export function watchChannelReply(opts: ChannelReplyWatcherOptions): ChannelRepl
         return;
       }
       if (correlatedId) {
-        // Another message took over the session: settle if we already saw our output, else ignore its turn.
-        if (turnActivity || latestText.trim().length > 0) {
+        if (turnActivity || latestText.trim().length > 0 || collectedAttachments.length > 0) {
           finish(false);
           return;
         }
@@ -145,20 +213,51 @@ export function watchChannelReply(opts: ChannelReplyWatcherOptions): ChannelRepl
     }
     if (e.type === 'tool.call' || e.type === 'tool.result') {
       turnActivity = true;
+      if (e.type === 'tool.result') {
+        addAttachments(extractAttachmentsFromPayload(e.payload));
+      }
       return;
     }
-    if (e.type === 'assistant.text' && typeof e.payload.text === 'string') {
+    if (e.type === 'assistant.text') {
       turnActivity = true;
-      latestText = e.payload.text;
-      if (e.payload.streaming !== true) terminalText = e.payload.text;
+      if (typeof e.payload.text === 'string') {
+        latestText = e.payload.text;
+        if (e.payload.streaming !== true) terminalText = e.payload.text;
+      }
+      addAttachments(extractAttachmentsFromPayload(e.payload));
       return;
     }
-    if (e.type === 'session.state' && e.payload.state === 'idle' && (turnActivity || latestText.trim())) {
+    if (
+      e.type === 'session.state'
+      && e.payload.state === 'idle'
+      && (turnActivity || latestText.trim().length > 0 || collectedAttachments.length > 0)
+    ) {
       finish(false);
     }
   };
 
+  const onEvent = (e: TimelineEvent) => {
+    if (settled || e.sessionId !== opts.sessionName) return;
+    if (phase === 'preparing') {
+      if (bufferedEvents.length < MAX_PREPARING_BUFFER) bufferedEvents.push(e);
+      return;
+    }
+    processEvent(e);
+  };
+
   const handle: ChannelReplyWatcherHandle = {
+    confirm(actualStatus: 'delivered' | 'queued') {
+      if (settled || phase !== 'preparing') return;
+      const buffered = bufferedEvents.splice(0, bufferedEvents.length);
+      const sawOwnDelivery = correlatedId
+        ? buffered.some((e) => e.type === 'transport.queue.delivery' && e.payload.clientMessageId === correlatedId)
+        : false;
+      phase = actualStatus === 'queued' || sawOwnDelivery ? 'waiting_queue' : 'active';
+      for (const e of buffered) {
+        if (settled) break;
+        processEvent(e);
+      }
+    },
     cancel() {
       if (settled) return;
       cleanup();

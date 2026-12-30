@@ -156,13 +156,16 @@ export const discordLongConnPlugin: DaemonChannelPlugin = {
             }));
           if (!channelId || !senderId || (!rawText.trim() && attachments.length === 0)) return;
           const cmd = parseChannelCommand(rawText);
+            const messageId = typeof d.id === 'string' ? `dc:${d.id}` : undefined;
+            const replyToId = typeof d.id === 'string' && /^\d{15,25}$/.test(d.id) ? d.id : undefined;
           void callbacks.onInbound({
             pluginId: CHANNEL_BUILTIN_IDS.DISCORD,
             botId: bot.botId,
             channelId,
             senderId,
             senderName: typeof author.username === 'string' ? author.username : undefined,
-            messageId: typeof d.id === 'string' ? `dc:${d.id}` : undefined,
+            messageId,
+            replyToId,
             threadId: typeof d.thread_id === 'string' ? d.thread_id : undefined,
             text: rawText,
             attachments: attachments.length > 0 ? attachments : undefined,
@@ -253,10 +256,11 @@ export const discordLongConnPlugin: DaemonChannelPlugin = {
         const chunks = splitChannelMessage(fullText, 1950);
         const targetChannel = msg.threadId && /^\d{15,25}$/.test(msg.threadId) ? msg.threadId : msg.channelId;
         let lastId: string | undefined;
+        const validReplyTo = msg.replyToId && /^\d{15,25}$/.test(msg.replyToId) ? msg.replyToId : undefined;
         for (const chunk of chunks) {
           const res = await postMessage(targetChannel, {
             content: chunk,
-            ...(msg.replyToId ? { message_reference: { message_id: msg.replyToId } } : {}),
+            ...(validReplyTo ? { message_reference: { message_id: validReplyTo } } : {}),
           });
           if (!res.ok) return res;
           lastId = res.externalMessageId;

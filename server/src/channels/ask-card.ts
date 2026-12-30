@@ -223,7 +223,8 @@ export async function dispatchChannelAskAnswer(
     commandId,
     answer: answerText,
     ...(toolUseId ? { toolUseId } : {}),
-    ...(row.ask_question_event_id ? { questionEventId: row.ask_question_event_id } : {}),
+    // Match handleAskAnswer's canonical wire field `cmd.eventId` so ledger binds to the original question.
+    ...(row.ask_question_event_id ? { eventId: row.ask_question_event_id } : {}),
   };
   return dispatchAskAnswerCluster(row.server_id, payload, { actorUserId: row.user_id });
 }

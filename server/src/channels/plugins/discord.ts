@@ -259,10 +259,11 @@ export const discordChannelPlugin: ServerChannelPlugin = {
     const fullText = attachmentLines ? `${msg.text || ''}\n\n${attachmentLines}`.trim() : msg.text;
     const chunks = splitChannelMessage(fullText, 2000);
     let lastId: string | undefined;
+    const validReplyTo = msg.replyToId && /^\d{15,25}$/.test(msg.replyToId) ? msg.replyToId : undefined;
     try {
       for (const chunk of chunks) {
         const payload: Record<string, unknown> = { content: chunk };
-        if (msg.replyToId) payload.message_reference = { message_id: msg.replyToId };
+        if (validReplyTo) payload.message_reference = { message_id: validReplyTo };
         const res = await fetchImpl(`https://discord.com/api/v10/channels/${channelId}/messages`, {
           method: 'POST',
           headers: {
@@ -289,6 +290,7 @@ export const discordChannelPlugin: ServerChannelPlugin = {
     if (!channelId) return { ok: false, error: 'invalid_discord_channel_id' };
     const fetchImpl = ctx.fetchImpl ?? fetch;
     const components = buildDiscordApprovalComponents(card);
+    const validCardReplyTo = card.replyToId && /^\d{15,25}$/.test(card.replyToId) ? card.replyToId : undefined;
     try {
       const res = await fetchImpl(`https://discord.com/api/v10/channels/${channelId}/messages`, {
         method: 'POST',
@@ -299,7 +301,7 @@ export const discordChannelPlugin: ServerChannelPlugin = {
         body: JSON.stringify({
           content: formatChannelApprovalCardText(card),
           ...(components.length > 0 ? { components } : {}),
-          ...(card.replyToId ? { message_reference: { message_id: card.replyToId } } : {}),
+          ...(validCardReplyTo ? { message_reference: { message_id: validCardReplyTo } } : {}),
         }),
         signal: AbortSignal.timeout(10_000),
       });
