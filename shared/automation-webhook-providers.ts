@@ -152,6 +152,10 @@ export interface AutomationWebhookProviderCatalogEntry {
   supportsChallenge?: boolean;
   supportsReplayProtection?: boolean;
   supportsCustomSecret?: boolean;
+  /** Byte length passed to `randomHex()` when generating a provider-compatible secret (default 32 bytes / 64 hex chars). */
+  generatedSecretBytes?: number;
+  /** Optional platform maximum character length for owner-supplied custom secrets. */
+  maxSecretChars?: number;
 }
 
 export interface AutomationWebhookExtractContext {
@@ -975,6 +979,10 @@ export const AUTOMATION_WEBHOOK_PROVIDER_SPECS: Readonly<Record<AutomationWebhoo
     deliveryHeader: AUTOMATION_WEBHOOK_HEADERS.LARK_NONCE,
     supportsChallenge: true,
     supportsReplayProtection: true,
+    supportsCustomSecret: true,
+    // Feishu app configuration caps both Encrypt Key and Verification Token at 1-32 characters.
+    generatedSecretBytes: 16,
+    maxSecretChars: 32,
     extractEvent: extractFeishuBitableEvent,
   },
 };

@@ -339,12 +339,145 @@ describe('migration 175 lint & provider catalog API', () => {
     const feishu = json.providers.find((p) => p.id === AUTOMATION_WEBHOOK_PROVIDERS.FEISHU_BITABLE);
     expect(feishu?.supportsChallenge).toBe(true);
     expect(feishu?.supportsReplayProtection).toBe(true);
+    expect(feishu?.supportsCustomSecret).toBe(true);
+    expect(feishu?.generatedSecretBytes).toBe(16);
+    expect(feishu?.maxSecretChars).toBe(32);
     const gitee = json.providers.find((p) => p.id === AUTOMATION_WEBHOOK_PROVIDERS.GITEE);
     expect(gitee?.supportsReplayProtection).toBe(true);
     const sentry = json.providers.find((p) => p.id === AUTOMATION_WEBHOOK_PROVIDERS.SENTRY);
     expect(sentry?.supportsCustomSecret).toBe(true);
     const github = json.providers.find((p) => p.id === AUTOMATION_WEBHOOK_PROVIDERS.GITHUB);
     expect(github?.supportsCustomSecret).toBeFalsy();
+  });
+
+  it('enforces Feishu 1-32 char Encrypt Key length across create, rotate, and custom secret config', async () => {
+    const { db, rows } = createFakeDb();
+    const app = buildApp({ DB: db, BOT_ENCRYPTION_KEY: TEST_ENC_KEY } as unknown as Env);
+    mockLogAudit.mockClear();
+
+    // Auto-generated secret on create must fit Feishu's 1-32 char limit.
+    const created = await createTrigger(app, AUTOMATION_WEBHOOK_PROVIDERS.FEISHU_BITABLE);
+    expect(created.secret.length).toBeGreaterThanOrEqual(1);
+    expect(created.secret.length).toBeLessThanOrEqual(32);
+    expect(created.secret).toMatch(/^[0-9a-f]{32}$/);
+
+    // Auto-generated secret on rotate must also fit Feishu's 1-32 char limit.
+    const rotRes = await app.request(`${AUTOMATION_WEBHOOK_API_PATH}/${created.trigger.id}/rotate-secret`, {
+      method: 'POST',
+    });
+    expect(rotRes.status).toBe(200);
+    const rotated = await rotRes.json() as { secret: string };
+    expect(rotated.secret.length).toBeGreaterThanOrEqual(1);
+    expect(rotated.secret.length).toBeLessThanOrEqual(32);
+    expect(rotated.secret).not.toBe(created.secret);
+
+    // Non-Feishu providers still generate 64-hex secrets unchanged.
+    const ghCreated = await createTrigger(app, AUTOMATION_WEBHOOK_PROVIDERS.GITHUB);
+    expect(ghCreated.secret).toMatch(/^[0-9a-f]{64}$/);
+
+    // Supplying a >32 char custom secret for Feishu MUST be rejected on POST, PATCH, and rotate-secret.
+    const tooLong = 'f'.repeat(33);
+    expect((await app.request(AUTOMATION_WEBHOOK_API_PATH, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        serverId: 'srv-1',
+        sessionName: 'deck_office_brain',
+        name: 'Feishu too long',
+        provider: AUTOMATION_WEBHOOK_PROVIDERS.FEISHU_BITABLE,
+        secret: tooLong,
+      }),
+    })).status).toBe(400);
+    expect((await app.request(`${AUTOMATION_WEBHOOK_API_PATH}/${created.trigger.id}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ secret: tooLong }),
+    })).status).toBe(400);
+    expect((await app.request(`${AUTOMATION_WEBHOOK_API_PATH}/${created.trigger.id}/rotate-secret`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ secret: tooLong }),
+    })).status).toBe(400);
+
+    // Configuring an existing Feishu Encrypt Key (1-32 chars) via PATCH works end-to-end with
+    // separate Verification Token inside encrypted url_verification, approval event, and dedup.
+    const feishuEncryptKey = 'FeishuEncKey_2026_123456';
+    expect(feishuEncryptKey.length).toBeLessThanOrEqual(32);
+    const patchRes = await app.request(`${AUTOMATION_WEBHOOK_API_PATH}/${created.trigger.id}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ secret: feishuEncryptKey }),
+    });
+    expect(patchRes.status).toBe(200);
+    expect(await patchRes.text()).not.toContain(feishuEncryptKey);
+    expect(rows.get(created.trigger.id)?.secret_encrypted).not.toContain(feishuEncryptKey);
+    expect(JSON.stringify(mockLogAudit.mock.calls)).not.toContain(feishuEncryptKey);
+
+    const ts = String(Math.floor(Date.now() / 1000));
+    // Distinct Verification Token inside encrypted handshake still succeeds when X-Lark-Signature matches Encrypt Key.
+    const encHandshake = encryptFeishuBody(
+      { type: 'url_verification', challenge: 'enc-key-ch-1', token: 'separate_verification_token' },
+      feishuEncryptKey,
+    );
+    const chRes = await app.request(created.webhookPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_TIMESTAMP]: ts,
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_NONCE]: 'ek-n1',
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_ALT_SIGNATURE]: signOfficialLarkSha256(ts, 'ek-n1', feishuEncryptKey, encHandshake),
+      },
+      body: encHandshake,
+    });
+    expect(chRes.status).toBe(200);
+    expect(await chRes.json()).toEqual({ challenge: 'enc-key-ch-1' });
+
+    // Old rotated secret must fail (401) and must not downgrade to inner token.
+    expect((await app.request(created.webhookPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_TIMESTAMP]: ts,
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_NONCE]: 'ek-n2',
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_ALT_SIGNATURE]: signOfficialLarkSha256(ts, 'ek-n2', rotated.secret, encHandshake),
+      },
+      body: encHandshake,
+    })).status).toBe(401);
+
+    // Official encrypted approval event with the configured Encrypt Key dispatches once and deduplicates retries.
+    const encApproval = encryptFeishuBody({
+      uuid: 'ek-uuid-1',
+      type: 'event_callback',
+      event: {
+        type: AUTOMATION_WEBHOOK_FEISHU_EVENT_NAMES.APPROVAL_INSTANCE,
+        instance_code: 'inst_ek_1',
+        status: 'APPROVED',
+        user_id: 'u_1',
+      },
+    }, feishuEncryptKey);
+    expect((await app.request(created.webhookPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_TIMESTAMP]: ts,
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_NONCE]: 'ek-n3',
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_ALT_SIGNATURE]: signOfficialLarkSha256(ts, 'ek-n3', feishuEncryptKey, encApproval),
+      },
+      body: encApproval,
+    })).status).toBe(202);
+    const dupRes = await app.request(created.webhookPath, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_TIMESTAMP]: ts,
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_NONCE]: 'ek-n4',
+        [AUTOMATION_WEBHOOK_HEADERS.LARK_ALT_SIGNATURE]: signOfficialLarkSha256(ts, 'ek-n4', feishuEncryptKey, encApproval),
+      },
+      body: encApproval,
+    });
+    expect(dupRes.status).toBe(200);
+    expect(await dupRes.json()).toEqual({ ok: true, duplicate: true });
+    expect(mockDispatchClusterWithAck).toHaveBeenCalledTimes(1);
   });
 
   it('supports configuring and updating Sentry external Client Secret while isolating other providers', async () => {

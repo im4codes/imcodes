@@ -87,8 +87,25 @@ const AUTOMATION_WEBHOOK_MAX_CUSTOM_SECRET_CHARS = 512;
 
 const customSecretSchema = z.string().trim().min(1).max(AUTOMATION_WEBHOOK_MAX_CUSTOM_SECRET_CHARS);
 
-function supportsCustomSecret(provider: AutomationWebhookProvider): boolean {
-  return Boolean(getAutomationWebhookProviderSpec(provider).supportsCustomSecret);
+const DEFAULT_GENERATED_SECRET_BYTES = 32;
+
+function generateProviderSecret(provider: AutomationWebhookProvider): string {
+  const bytes = getAutomationWebhookProviderSpec(provider).generatedSecretBytes ?? DEFAULT_GENERATED_SECRET_BYTES;
+  return randomHex(bytes);
+}
+
+function validateCustomSecretForProvider(
+  provider: AutomationWebhookProvider,
+  secret: string,
+): { ok: true } | { ok: false; error: string; maxSecretChars?: number } {
+  const spec = getAutomationWebhookProviderSpec(provider);
+  if (!spec.supportsCustomSecret) {
+    return { ok: false, error: 'custom_secret_not_supported' };
+  }
+  if (spec.maxSecretChars !== undefined && secret.length > spec.maxSecretChars) {
+    return { ok: false, error: 'secret_too_long', maxSecretChars: spec.maxSecretChars };
+  }
+  return { ok: true };
 }
 
 const createWebhookSchema = z.object({
@@ -273,8 +290,16 @@ automationWebhookApiRoutes.post('/', async (c) => {
   }
 
   const { serverId, sessionName, name, provider, promptTemplate, enabled, secret: suppliedSecret } = parsed.data;
-  if (suppliedSecret !== undefined && !supportsCustomSecret(provider)) {
-    return c.json({ error: 'custom_secret_not_supported' }, 400);
+  if (suppliedSecret !== undefined) {
+    const secretCheck = validateCustomSecretForProvider(provider, suppliedSecret);
+    if (!secretCheck.ok) {
+      return c.json(
+        secretCheck.maxSecretChars !== undefined
+          ? { error: secretCheck.error, maxSecretChars: secretCheck.maxSecretChars }
+          : { error: secretCheck.error },
+        400,
+      );
+    }
   }
   const filters = normalizeAutomationWebhookFilters(parsed.data.filters ?? {});
 
@@ -291,7 +316,7 @@ automationWebhookApiRoutes.post('/', async (c) => {
   }
 
   const id = `awh_${randomHex(16)}`;
-  const secret = suppliedSecret ?? randomHex(32);
+  const secret = suppliedSecret ?? generateProviderSecret(provider);
   const secretEncrypted = encryptSecret(secret, encryptionKey, automationWebhookSecretAad(userId, id));
   const now = Date.now();
   const isEnabled = enabled ?? true;
@@ -402,8 +427,14 @@ automationWebhookApiRoutes.patch('/:id', async (c) => {
     if (!encryptionKey || !encryptionKey.trim()) {
       return c.json({ error: 'server_misconfigured' }, 500);
     }
-    if (!supportsCustomSecret(owned!.provider)) {
-      return c.json({ error: 'custom_secret_not_supported' }, 400);
+    const secretCheck = validateCustomSecretForProvider(owned!.provider, parsed.data.secret);
+    if (!secretCheck.ok) {
+      return c.json(
+        secretCheck.maxSecretChars !== undefined
+          ? { error: secretCheck.error, maxSecretChars: secretCheck.maxSecretChars }
+          : { error: secretCheck.error },
+        400,
+      );
     }
     const encrypted = encryptSecret(
       parsed.data.secret,
@@ -491,13 +522,21 @@ automationWebhookApiRoutes.post('/:id/rotate-secret', async (c) => {
     if (!parsed.success) {
       return c.json({ error: 'invalid_payload', details: parsed.error.flatten() }, 400);
     }
-    if (parsed.data.secret !== undefined && !supportsCustomSecret(existing.provider)) {
-      return c.json({ error: 'custom_secret_not_supported' }, 400);
+    if (parsed.data.secret !== undefined) {
+      const secretCheck = validateCustomSecretForProvider(existing.provider, parsed.data.secret);
+      if (!secretCheck.ok) {
+        return c.json(
+          secretCheck.maxSecretChars !== undefined
+            ? { error: secretCheck.error, maxSecretChars: secretCheck.maxSecretChars }
+            : { error: secretCheck.error },
+          400,
+        );
+      }
     }
     suppliedSecret = parsed.data.secret;
   }
 
-  const newSecret = suppliedSecret ?? randomHex(32);
+  const newSecret = suppliedSecret ?? generateProviderSecret(existing.provider);
   const encrypted = encryptSecret(newSecret, encryptionKey, automationWebhookSecretAad(userId, triggerId));
   const now = Date.now();
 
