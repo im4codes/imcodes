@@ -3513,8 +3513,10 @@ describe('useTimeline send spinner ends on the daemon receipt (tsk_cd_send_spinn
     expect(sendC.mock.calls.map((c) => (c[1] as { commandId?: string }).commandId)).toEqual(['first', 'second', 'third', 'fourth']);
   });
 
-  it('persists background ACK settlement even after pruneIdleTimelineCaches evicts the session cache, while still sending unconfirmed siblings', async () => {
-    const sessionId = 'deck_opt_r7_bg_evicted';
+  it.each([
+    { label: 'normal text', sessionId: 'deck_opt_r7_bg_evicted', firstText: 'first evicted' },
+    { label: '90000-char compact preview', sessionId: 'deck_opt_r8_bg_evicted_preview', firstText: '文'.repeat(90_000) },
+  ])('persists background ACK settlement after pruneIdleTimelineCaches ($label), settles display pending, and still sends unconfirmed siblings', async ({ sessionId, firstText }) => {
     const refA = { current: null as HookRef };
     const hbA = { fn: null as ((msg: ServerMessage) => void) | null };
     const { ws: wsA, Probe: ProbeA } = captureHookRef(refA, hbA);
@@ -3523,7 +3525,7 @@ describe('useTimeline send spinner ends on the daemon receipt (tsk_cd_send_spinn
 
     const viewA = render(h(ProbeA, { sessionId }));
     act(() => {
-      refA.current!.addOptimisticUserMessage('first evicted', 'cmd-r7-first');
+      refA.current!.addOptimisticUserMessage(firstText, 'cmd-r7-first');
       refA.current!.addOptimisticUserMessage('second still pending', 'cmd-r7-second');
     });
     await act(async () => { await vi.advanceTimersByTimeAsync(500); });
@@ -3534,7 +3536,7 @@ describe('useTimeline send spinner ends on the daemon receipt (tsk_cd_send_spinn
     expect(evicted.some((k) => k.includes(sessionId))).toBe(true);
 
     // Reconnect WS and deliver background ACK ONLY for cmd-r7-first (no hook mounted!).
-    const { flushReconnectOutboxForScope, registerReconnectOutboxWs } = await import('../src/util/reconnect-send-outbox.js');
+    const { flushReconnectOutboxForScope, registerReconnectOutboxWs, getReconnectOutboxSettledOutcome } = await import('../src/util/reconnect-send-outbox.js');
     const bgListeners = new Set<(msg: Record<string, unknown>) => void>();
     const bgWs = {
       connected: true,
@@ -3549,14 +3551,13 @@ describe('useTimeline send spinner ends on the daemon receipt (tsk_cd_send_spinn
       },
     };
     const scope = { serverId: 'srv', accountUserId: 'acct-evict', sessionName: sessionId };
-    const otherScope = { serverId: 'srv', accountUserId: 'acct-evict', sessionName: 'deck_opt_r7_other_active' };
+    const otherScope = { serverId: 'srv', accountUserId: 'acct-evict', sessionName: `${sessionId}_other` };
     const unsubBg = registerReconnectOutboxWs(otherScope, bgWs);
     expect(bgListeners.size).toBeGreaterThan(0);
     await flushReconnectOutboxForScope(scope, { force: true, ws: bgWs });
     for (const fn of [...bgListeners]) {
       fn({ type: 'command.ack', session: sessionId, commandId: 'cmd-r7-first', status: 'accepted' });
     }
-    const { getReconnectOutboxSettledOutcome } = await import('../src/util/reconnect-send-outbox.js');
     expect(getReconnectOutboxSettledOutcome(scope, 'cmd-r7-first', bgWs)).toBe('accepted');
     unsubBg();
 
@@ -3574,6 +3575,11 @@ describe('useTimeline send spinner ends on the daemon receipt (tsk_cd_send_spinn
 
     render(h(ProbeB, { sessionId }));
     await act(async () => { await vi.advanceTimersByTimeAsync(6_500); });
+
+    const firstRow = refB.current!.events.find((e) => e.payload.commandId === 'cmd-r7-first');
+    expect(firstRow?.payload.pending).toBe(false);
+    expect(firstRow?.payload.acked).toBe(true);
+    expect(firstRow?.payload.failed).toBeFalsy();
 
     const sentIds = sendB.mock.calls.map((c) => (c[1] as { commandId?: string }).commandId);
     expect(sentIds).not.toContain('cmd-r7-first');

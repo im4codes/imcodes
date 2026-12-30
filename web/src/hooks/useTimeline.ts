@@ -10025,31 +10025,23 @@ export function useTimeline(
       // an optimistic bubble persisted under a different (relay, account, server, session).
       if (originScope && !doesOriginScopeMatch(originScope, currentScope, wsRef.current)) continue;
       const cmdId = typeof rawEvent.payload.commandId === 'string' ? rawEvent.payload.commandId : '';
-      let event = rawEvent;
-      if (isTruncatedTimelinePreview(rawEvent)) {
-        // NEVER enqueue or resend a compact display preview; look up the full
-        // lossless record strictly under its original scope first.
-        const fullRecord = cmdId
-          ? getPendingOptimisticCommand(cacheKeyRef.current, originScope ?? currentScope, cmdId, wsRef.current)
-          : undefined;
-        if (!fullRecord || !doesOriginScopeMatch(readOptimisticOriginScope(fullRecord.payload), currentScope, wsRef.current)) {
-          continue;
-        }
-        event = fullRecord;
-        replaceWithFullEvents.set(rawEvent.eventId, fullRecord);
-      }
+      const hydrateScope = originScope ?? currentScope;
+      const isPreview = isTruncatedTimelinePreview(rawEvent);
+
+      // 1. Apply settled/confirmed state FIRST (even for truncated previews whose
+      //    lossless pending record was already released upon background ACK/echo/error).
       if (cmdId && settledCommandIdsRef.current.has(cmdId)) {
         dropEventIds.add(rawEvent.eventId);
         continue;
       }
 
-      const normText = normalizeForEcho(String(event.payload.text ?? ''));
+      const normText = isPreview ? '' : normalizeForEcho(String(rawEvent.payload.text ?? ''));
       const confirmedExists = events.some((candidate) => {
         if (candidate.eventId === rawEvent.eventId || candidate.type !== 'user.message') return false;
         if (isLocalOptimisticUserMessage(candidate) || candidate.payload.pending || candidate.payload.failed) return false;
         const candidateCmdId = getUserMessageCommandId(candidate);
         if (cmdId && candidateCmdId === cmdId) return true;
-        return !cmdId && normText.length > 0 && normalizeForEcho(String(candidate.payload.text ?? '')) === normText;
+        return !cmdId && !isPreview && normText.length > 0 && normalizeForEcho(String(candidate.payload.text ?? '')) === normText;
       });
       if (confirmedExists) {
         dropEventIds.add(rawEvent.eventId);
@@ -10057,14 +10049,12 @@ export function useTimeline(
         continue;
       }
 
-      const age = Math.max(0, now - event.ts);
       if (!cmdId) {
         expireEventIds.add(rawEvent.eventId);
         continue;
       }
 
       if (!optimisticIdsByCommandRef.current.has(cmdId)) {
-        const hydrateScope = originScope ?? currentScope;
         const settledOutcome = getReconnectOutboxSettledOutcome(hydrateScope, cmdId, wsRef.current)
           ?? getPersistedPendingSettledOutcome(cacheKeyRef.current, hydrateScope, cmdId, wsRef.current);
         if (settledOutcome === 'echo') {
@@ -10082,6 +10072,19 @@ export function useTimeline(
           markOptimisticFailed(cmdId, settledOutcome.terminalError);
           continue;
         }
+
+        // 2. Only unsettled commands requiring outbox re-enqueue demand the full
+        //    lossless payload; never enqueue or resend a compact display preview.
+        let event = rawEvent;
+        if (isPreview) {
+          const fullRecord = getPendingOptimisticCommand(cacheKeyRef.current, hydrateScope, cmdId, wsRef.current);
+          if (!fullRecord || !doesOriginScopeMatch(readOptimisticOriginScope(fullRecord.payload), currentScope, wsRef.current)) {
+            continue;
+          }
+          event = fullRecord;
+          replaceWithFullEvents.set(rawEvent.eventId, fullRecord);
+        }
+        const age = Math.max(0, now - event.ts);
         const orderSeq = getPendingOptimisticCommandSeq(cacheKeyRef.current, hydrateScope, cmdId, wsRef.current)
           ?? Number.POSITIVE_INFINITY;
         toHydrate.push({ event, cmdId, hydrateScope, orderSeq, age });
