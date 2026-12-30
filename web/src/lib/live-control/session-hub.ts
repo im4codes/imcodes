@@ -1,11 +1,21 @@
 /**
  * Singleton Live Control session hub coordinating vision capture, audio I/O,
  * tool execution, pluggable provider lifecycle, and Preact leaf hooks.
+ *
+ * Isolation invariants:
+ * - Every connection attempt bumps `sessionEpoch`; stale callbacks, frames,
+ *   transcripts, errors, and tool calls from older epochs are discarded.
+ * - Remote `disconnected` / `error`, explicit `disconnect()`, failed connect,
+ *   and account reset all flow through the same idempotent cleanup path, which
+ *   stops vision, mic/speaker, timers, and queued/in-flight actions.
+ * - Ephemeral API keys are persisted in memory only AFTER `saveConfig()` succeeds
+ *   and pruned whenever profiles change provider/endpoint/account.
  */
 import { useSyncExternalStore } from 'preact/compat';
 import {
   buildLiveControlToolSchemas,
   type LiveControlProvider,
+  type LiveControlTargetDescriptor,
   type LiveControlToolName,
   type LiveControlViewMode,
 } from '@shared/live-control.js';
@@ -20,6 +30,14 @@ import { LiveControlActionExecutor } from './control-executor.js';
 import { LiveAudioIo } from './audio-io.js';
 import { createLiveControlProvider } from './provider-registry.js';
 
+export interface SaveLiveControlConfigOptions {
+  pendingKeys?: ReadonlyArray<{
+    id: string;
+    apiKey?: string | null;
+    clearApiKey?: boolean;
+  }>;
+}
+
 export class LiveControlSessionHub {
   readonly visionRouter = new VisionSourceRouter();
   readonly executor: LiveControlActionExecutor;
@@ -29,6 +47,8 @@ export class LiveControlSessionHub {
   private topologyUnsub: (() => void) | null = null;
   private configLoaded = false;
   private lastTopologyFingerprint = '';
+  private sessionEpoch = 0;
+  private cleaningUp = false;
 
   constructor() {
     this.executor = new LiveControlActionExecutor({
@@ -43,7 +63,8 @@ export class LiveControlSessionHub {
     });
     liveControlFleetRegistry.registerResetHandler(() => {
       this.configLoaded = false;
-      void this.disconnect();
+      this.sessionEpoch += 1;
+      void this.cleanupSession('idle', null);
     });
   }
 
@@ -74,7 +95,14 @@ export class LiveControlSessionHub {
   }
 
   switchView(mode: LiveControlViewMode, targetId?: string): void {
-    this.visionRouter.setViewMode(mode, targetId);
+    const res = this.visionRouter.setViewMode(mode, targetId);
+    if (!res.ok) {
+      liveControlFleetRegistry.patchState({ lastError: res.error });
+    }
+  }
+
+  async requestLocalScreenShare(): Promise<boolean> {
+    return this.visionRouter.requestLocalScreenShare();
   }
 
   preemptTarget(hostKey: string): void {
@@ -83,10 +111,13 @@ export class LiveControlSessionHub {
   }
 
   async loadConfig(): Promise<void> {
+    const accountEpoch = liveControlFleetRegistry.getAccountEpoch();
     try {
       const res = await getLiveControlConfig();
+      if (accountEpoch !== liveControlFleetRegistry.getAccountEpoch()) return;
       if (res.ok) {
         this.configLoaded = true;
+        liveControlFleetRegistry.pruneEphemeralApiKeys(res.profiles);
         liveControlFleetRegistry.patchState({
           activeProfileId: res.activeProfileId,
           profiles: res.profiles,
@@ -94,17 +125,38 @@ export class LiveControlSessionHub {
         });
       }
     } catch (err) {
+      if (accountEpoch !== liveControlFleetRegistry.getAccountEpoch()) return;
       liveControlFleetRegistry.patchState({
         lastError: err instanceof Error ? err.message : 'config_load_failed',
       });
     }
   }
 
-  async saveConfig(update: LiveControlConfigUpdate): Promise<{ ok: boolean; error?: string }> {
+  async saveConfig(
+    update: LiveControlConfigUpdate,
+    opts?: SaveLiveControlConfigOptions,
+  ): Promise<{ ok: boolean; error?: string }> {
+    const accountEpoch = liveControlFleetRegistry.getAccountEpoch();
     try {
       const res = await saveLiveControlConfig(update);
+      if (accountEpoch !== liveControlFleetRegistry.getAccountEpoch()) {
+        return { ok: false, error: 'account_changed' };
+      }
       if (res.ok) {
         this.configLoaded = true;
+        liveControlFleetRegistry.pruneEphemeralApiKeys(res.profiles);
+        if (opts?.pendingKeys) {
+          const savedById = new Map(res.profiles.map((p) => [p.id, p]));
+          for (const keyOp of opts.pendingKeys) {
+            const saved = savedById.get(keyOp.id);
+            if (!saved) continue;
+            if (keyOp.clearApiKey) {
+              liveControlFleetRegistry.setEphemeralApiKey(saved, null);
+            } else if (keyOp.apiKey?.trim()) {
+              liveControlFleetRegistry.setEphemeralApiKey(saved, keyOp.apiKey.trim());
+            }
+          }
+        }
         liveControlFleetRegistry.patchState({
           activeProfileId: res.activeProfileId,
           profiles: res.profiles,
@@ -119,8 +171,53 @@ export class LiveControlSessionHub {
     }
   }
 
+  private async cleanupSession(
+    nextState: 'idle' | 'disconnected' | 'error',
+    errorCode: string | null,
+    detail: string | null = null,
+  ): Promise<void> {
+    if (this.cleaningUp) return;
+    this.cleaningUp = true;
+    try {
+      if (this.frameUnsub) {
+        this.frameUnsub();
+        this.frameUnsub = null;
+      }
+      if (this.topologyUnsub) {
+        this.topologyUnsub();
+        this.topologyUnsub = null;
+      }
+      this.lastTopologyFingerprint = '';
+      this.visionRouter.stop();
+      if (this.audioIo) {
+        this.audioIo.dispose();
+        this.audioIo = null;
+      }
+      const provider = this.provider;
+      this.provider = null;
+      await this.executor.stopActions();
+      if (provider) {
+        await provider.disconnect().catch(() => {});
+      }
+      liveControlFleetRegistry.clearAllHighlights();
+      liveControlFleetRegistry.patchState({
+        connectionState: nextState,
+        connectionDetail: detail,
+        assistantSpeaking: false,
+        pendingFleetConfirmation: null,
+        ...(errorCode !== null ? { lastError: errorCode } : {}),
+      });
+    } finally {
+      this.cleaningUp = false;
+    }
+  }
+
   async connect(profileId?: string): Promise<void> {
     await this.disconnect();
+    const myEpoch = this.sessionEpoch + 1;
+    this.sessionEpoch = myEpoch;
+    const accountEpoch = liveControlFleetRegistry.getAccountEpoch();
+
     const state = liveControlFleetRegistry.getState();
     const chosenId = profileId ?? state.activeProfileId ?? state.profiles[0]?.id ?? null;
     const profile = state.profiles.find((p) => p.id === chosenId) ?? null;
@@ -157,73 +254,100 @@ export class LiveControlSessionHub {
       lastFallbackReason: null,
     });
 
-    const playbackEncoding = profile.provider === 'minicpm-o' ? 'float32le' : 'int16le';
-    const captureEncoding = profile.provider === 'minicpm-o' ? 'float32le' : 'int16le';
+    const isMiniCpm = profile.provider === 'minicpm-o';
+    const captureSampleRate = profile.provider === 'openai-realtime' ? 24_000 : 16_000;
+    const playbackEncoding = isMiniCpm ? 'float32le' : 'int16le';
+    const captureEncoding = isMiniCpm ? 'float32le' : 'int16le';
+    const isCurrentEpoch = () => (
+      this.sessionEpoch === myEpoch
+      && liveControlFleetRegistry.getAccountEpoch() === accountEpoch
+    );
 
     try {
       await provider.connect({
         config: profile,
-        apiKey: liveControlFleetRegistry.getEphemeralApiKey(profile.id),
+        apiKey: liveControlFleetRegistry.getEphemeralApiKey(profile),
         visionSource: this.visionRouter,
         executor: this.executor,
         tools: buildLiveControlToolSchemas(),
         events: {
           onStateChange: (nextState, detail) => {
+            if (!isCurrentEpoch()) return;
             if (detail === 'interrupted') {
               this.audioIo?.interrupt();
               liveControlFleetRegistry.patchState({ assistantSpeaking: false });
               return;
             }
+            if ((nextState === 'disconnected' || nextState === 'error') && this.provider === provider) {
+              // Remote close / fatal error tears down timers, mic, vision, and queued actions.
+              this.sessionEpoch += 1;
+              void this.cleanupSession(nextState, nextState === 'error' ? (detail ?? 'connection_failed') : null, detail ?? null);
+              return;
+            }
             liveControlFleetRegistry.patchState({
               connectionState: nextState,
               connectionDetail: detail ?? profile.name,
-              ...(nextState === 'disconnected' || nextState === 'error'
-                ? { assistantSpeaking: false }
-                : {}),
             });
           },
           onAudioChunk: (pcmBase64, sampleRate) => {
+            if (!isCurrentEpoch()) return;
             liveControlFleetRegistry.patchState({ assistantSpeaking: true });
             this.audioIo?.enqueuePlayback(pcmBase64, sampleRate, playbackEncoding);
           },
           onTranscript: (role, text, final) => {
+            if (!isCurrentEpoch()) return;
             liveControlFleetRegistry.appendTranscript(role, text, final);
             if (role === 'assistant' && final) {
               liveControlFleetRegistry.patchState({ assistantSpeaking: false });
             }
           },
           onToolCall: (call) => {
+            if (!isCurrentEpoch()) return;
             void this.executor.executeTool(call.name as LiveControlToolName, call.args)
-              .then((result) => provider.sendToolResult(call.id, result))
-              .catch((err) => provider.sendToolResult(call.id, {
-                ok: false,
-                error: err instanceof Error ? err.message : 'tool_execution_failed',
-              }));
+              .then((result) => {
+                if (isCurrentEpoch() && this.provider === provider) {
+                  return provider.sendToolResult(call.id, result);
+                }
+                return undefined;
+              })
+              .catch((err) => {
+                if (isCurrentEpoch() && this.provider === provider) {
+                  return provider.sendToolResult(call.id, {
+                    ok: false,
+                    error: err instanceof Error ? err.message : 'tool_execution_failed',
+                  });
+                }
+                return undefined;
+              });
           },
           onError: (err) => {
+            if (!isCurrentEpoch()) return;
             liveControlFleetRegistry.patchState({ lastError: err.message });
           },
         },
       });
     } catch (err) {
-      await this.disconnect();
-      liveControlFleetRegistry.patchState({
-        connectionState: 'error',
-        lastError: err instanceof Error ? err.message : 'connection_failed',
-      });
+      if (!isCurrentEpoch()) return;
+      this.sessionEpoch += 1;
+      await this.cleanupSession('error', err instanceof Error ? err.message : 'connection_failed');
       return;
     }
 
-    // Stream 1fps frames from the active view source.
+    if (!isCurrentEpoch()) {
+      await provider.disconnect().catch(() => {});
+      audioIo.dispose();
+      return;
+    }
+
     this.frameUnsub = this.visionRouter.subscribeFrames((frame) => {
-      if (this.provider === provider) {
+      if (isCurrentEpoch() && this.provider === provider) {
         void provider.sendVisionFrame(frame).catch(() => {});
       }
     });
     this.visionRouter.start();
 
-    // Notify model when machine topology changes.
     this.topologyUnsub = liveControlFleetRegistry.onTopologyChange((targets) => {
+      if (!isCurrentEpoch()) return;
       const fp = targets.map((t) => `${t.id}:${t.online ? 1 : 0}:${t.selector}`).join('|');
       if (fp === this.lastTopologyFingerprint) return;
       this.lastTopologyFingerprint = fp;
@@ -233,15 +357,16 @@ export class LiveControlSessionHub {
       }
     });
 
-    // Start microphone capture (non-fatal if denied; user can still use vision/tools).
     void audioIo.startCapture({
+      sampleRate: captureSampleRate,
       encoding: captureEncoding,
       onChunk: (pcmBase64, sampleRate) => {
-        if (this.provider === provider) {
+        if (isCurrentEpoch() && this.provider === provider) {
           void provider.sendAudioChunk(pcmBase64, sampleRate).catch(() => {});
         }
       },
       onError: (err) => {
+        if (!isCurrentEpoch()) return;
         liveControlFleetRegistry.patchState({ lastFallbackReason: err.message });
       },
     });
@@ -273,32 +398,8 @@ export class LiveControlSessionHub {
   }
 
   async disconnect(): Promise<void> {
-    if (this.frameUnsub) {
-      this.frameUnsub();
-      this.frameUnsub = null;
-    }
-    if (this.topologyUnsub) {
-      this.topologyUnsub();
-      this.topologyUnsub = null;
-    }
-    this.lastTopologyFingerprint = '';
-    this.visionRouter.stop();
-    if (this.audioIo) {
-      this.audioIo.dispose();
-      this.audioIo = null;
-    }
-    const provider = this.provider;
-    this.provider = null;
-    if (provider) {
-      await provider.disconnect().catch(() => {});
-    }
-    liveControlFleetRegistry.clearAllHighlights();
-    liveControlFleetRegistry.patchState({
-      connectionState: 'idle',
-      connectionDetail: null,
-      assistantSpeaking: false,
-      pendingFleetConfirmation: null,
-    });
+    this.sessionEpoch += 1;
+    await this.cleanupSession('idle', null);
   }
 }
 
@@ -318,9 +419,9 @@ export function useLiveTargetHighlight(hostKey: string): LiveTargetHighlightStat
   );
 }
 
-export function useLiveControlTargets() {
+export function useLiveControlTargets(): LiveControlTargetDescriptor[] {
   return useSyncExternalStore(
     liveControlFleetRegistry.subscribeTargets,
-    () => liveControlFleetRegistry.getState().targetCount,
+    () => liveControlFleetRegistry.getTargetsSnapshot(),
   );
 }

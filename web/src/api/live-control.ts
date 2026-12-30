@@ -2,7 +2,8 @@
  * Pod-sticky Web API client for Live Control (realtime audio/video AI control).
  *
  * Every `/computer-use` invocation carries `?serverId=<target>` so multi-pod
- * deployments route straight to the pod holding the target daemon/node socket.
+ * deployments route straight to the pod holding the target daemon/node socket,
+ * and propagates `accountUserId` so companion-account scopes stay isolated.
  */
 import {
   LIVE_CONTROL_COMPUTER_USE_PATH,
@@ -43,6 +44,11 @@ export interface LiveControlComputerUsePayload {
   timeoutMs?: number;
 }
 
+export interface LiveControlComputerUseOptions {
+  signal?: AbortSignal;
+  accountUserId?: string | null;
+}
+
 function withServerId(path: string, targetServerIdOrNodeId: string): string {
   const trimmed = targetServerIdOrNodeId.trim();
   const sep = path.includes('?') ? '&' : '?';
@@ -70,18 +76,22 @@ export async function saveLiveControlConfig(
 export async function invokeLiveControlComputerUse(
   targetServerIdOrNodeId: string,
   payload: LiveControlComputerUsePayload,
-  signal?: AbortSignal,
+  signalOrOptions?: AbortSignal | LiveControlComputerUseOptions,
 ): Promise<ComputerUseHttpEnvelope> {
   const target = targetServerIdOrNodeId.trim();
   if (!target) {
     throw new Error('live_control_target_required');
   }
+  const opts: LiveControlComputerUseOptions = signalOrOptions instanceof AbortSignal
+    ? { signal: signalOrOptions }
+    : (signalOrOptions ?? {});
   return apiFetch<ComputerUseHttpEnvelope>(
     withServerId(LIVE_CONTROL_COMPUTER_USE_PATH, target),
     {
       method: 'POST',
       body: JSON.stringify(payload),
-      signal,
+      signal: opts.signal,
+      ...(opts.accountUserId !== undefined ? { accountUserId: opts.accountUserId } : {}),
     },
   );
 }

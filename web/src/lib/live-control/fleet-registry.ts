@@ -4,17 +4,31 @@
  * Keeps all high-frequency state (target highlights, connection status, view
  * mode, transcripts, tool logs, and fleet confirmations) completely outside
  * `App()` so WKWebView / Preact never triggers root-tree rerenders.
+ *
+ * Invariants:
+ * - Target keys reuse `remoteDesktopHostKey()` so primary and companion
+ *   accounts never collide or lose `accountUserId`.
+ * - Ephemeral API keys are bound to `{ accountScope, profileId, provider, endpointUrl }`
+ *   and invalidated whenever any binding field changes or account resets.
+ * - Target descriptor snapshot reference changes only when the real list
+ *   content changes (handles same-count swaps, renames, and slot reorders).
+ * - Action logs and confirmation records store structured keys + params so
+ *   UI renders every string via i18n.
  */
 import type {
   LiveControlFleetOsFilter,
   LiveControlProviderConfig,
+  LiveControlProviderType,
   LiveControlTargetDescriptor,
   LiveControlTargetHighlight,
   LiveControlViewMode,
 } from '@shared/live-control.js';
 import { listControllableMachines, type MachineListItem } from '../../api/machines.js';
 import { getPcAppBridge, type PcAppLocalNodeStatus } from '../../native-platform.js';
-import type { RemoteDesktopManagedConnection } from '../../remote-desktop-connection-manager.js';
+import {
+  remoteDesktopHostKey,
+  type RemoteDesktopManagedConnection,
+} from '../../remote-desktop-connection-manager.js';
 
 export type LiveControlConnectionState =
   | 'idle'
@@ -29,6 +43,7 @@ export interface RegisteredLiveTarget {
   hostKey: string;
   serverId: string;
   nodeId?: string;
+  accountUserId?: string | null;
   displayName: string;
   os?: LiveControlFleetOsFilter | string | null;
   online: boolean;
@@ -43,6 +58,17 @@ export interface RegisteredLiveTarget {
   getConnection?: () => RemoteDesktopManagedConnection | null;
 }
 
+export interface FrozenFleetTarget {
+  hostKey: string;
+  serverId: string;
+  nodeId?: string;
+  accountUserId?: string | null;
+  displayName: string;
+  os?: LiveControlFleetOsFilter | string | null;
+  width?: number;
+  height?: number;
+}
+
 export interface LiveControlTranscriptEntry {
   id: string;
   role: 'user' | 'assistant' | 'system';
@@ -55,7 +81,8 @@ export interface LiveControlActionLogEntry {
   id: string;
   tool: string;
   targetId?: string;
-  summary: string;
+  summaryKey: string;
+  summaryParams?: Record<string, string | number>;
   ok: boolean;
   durationMs?: number;
   timestamp: number;
@@ -63,10 +90,9 @@ export interface LiveControlActionLogEntry {
 
 export interface PendingFleetConfirmation {
   token: string;
-  summary: string;
-  targetIds: string[];
-  targetNames: string[];
-  actionLabel: string;
+  actionSummaryKey: string;
+  actionSummaryParams: Record<string, string | number>;
+  frozenTargets: FrozenFleetTarget[];
   toolArgs: Record<string, unknown>;
   createdAt: number;
 }
@@ -80,6 +106,8 @@ export interface LiveControlUiState {
   focusedTargetId: string | null;
   muted: boolean;
   assistantSpeaking: boolean;
+  localScreenActive: boolean;
+  localScreenDenied: boolean;
   fps: number;
   carouselIntervalMs: number;
   confirmFleetBroadcast: boolean;
@@ -94,6 +122,7 @@ export interface LiveControlUiState {
   actionLog: LiveControlActionLogEntry[];
   lastError: string | null;
   lastFallbackReason: string | null;
+  targetsVersion: number;
   targetCount: number;
   wallTargetCount: number;
   hasLocalTarget: boolean;
@@ -103,6 +132,13 @@ export interface LiveTargetHighlightState {
   highlight: LiveControlTargetHighlight;
   slot: number | null;
   focused: boolean;
+}
+
+interface ScopedEphemeralKey {
+  apiKey: string;
+  provider: LiveControlProviderType;
+  endpointUrl: string;
+  accountScope: string;
 }
 
 const DEFAULT_HIGHLIGHT: LiveTargetHighlightState = Object.freeze({
@@ -162,6 +198,12 @@ function readInitialCarouselInterval(): number {
   return DEFAULT_CAROUSEL_INTERVAL_MS;
 }
 
+function descriptorFingerprint(list: readonly LiveControlTargetDescriptor[]): string {
+  return list
+    .map((d) => `${d.id}\0${d.selector}\0${d.name}\0${d.serverId ?? ''}\0${d.nodeId ?? ''}\0${d.os ?? ''}\0${d.online ? 1 : 0}\0${d.canExecute ? 1 : 0}`)
+    .join('\n');
+}
+
 function createInitialUiState(): LiveControlUiState {
   return {
     open: false,
@@ -172,6 +214,8 @@ function createInitialUiState(): LiveControlUiState {
     focusedTargetId: null,
     muted: false,
     assistantSpeaking: false,
+    localScreenActive: false,
+    localScreenDenied: false,
     fps: DEFAULT_FPS,
     carouselIntervalMs: readInitialCarouselInterval(),
     confirmFleetBroadcast: readInitialConfirmBroadcast(),
@@ -186,6 +230,7 @@ function createInitialUiState(): LiveControlUiState {
     actionLog: [],
     lastError: null,
     lastFallbackReason: null,
+    targetsVersion: 0,
     targetCount: 0,
     wallTargetCount: 0,
     hasLocalTarget: false,
@@ -203,10 +248,14 @@ class LiveControlFleetRegistry {
   private readonly highlightSnapshots = new Map<string, LiveTargetHighlightState>();
   private readonly resetHandlers = new Set<ResetHandler>();
   private readonly topologyListeners = new Set<TopologyChangeHandler>();
-  private readonly ephemeralApiKeys = new Map<string, string>();
+  private readonly ephemeralApiKeys = new Map<string, ScopedEphemeralKey>();
   private uiState: LiveControlUiState = createInitialUiState();
+  private targetsSnapshot: LiveControlTargetDescriptor[] = [];
+  private lastTargetsFingerprint = '';
   private localNodeBridgeUnsub: (() => void) | null = null;
   private localNodeInitPromise: Promise<PcAppLocalNodeStatus | null> | null = null;
+  private accountEpoch = 0;
+  private accountScope = 'default';
   private seq = 0;
 
   private nextId(prefix: string): string {
@@ -214,8 +263,27 @@ class LiveControlFleetRegistry {
     return `${prefix}_${Date.now()}_${this.seq}`;
   }
 
+  getAccountEpoch(): number {
+    return this.accountEpoch;
+  }
+
+  getAccountScope(): string {
+    return this.accountScope;
+  }
+
+  setAccountScope(scope: string | null | undefined): void {
+    const normalized = scope?.trim() || 'default';
+    if (normalized === this.accountScope) return;
+    this.accountScope = normalized;
+    this.ephemeralApiKeys.clear();
+  }
+
   getState(): LiveControlUiState {
     return this.uiState;
+  }
+
+  getTargetsSnapshot(): LiveControlTargetDescriptor[] {
+    return this.targetsSnapshot;
   }
 
   subscribeState = (listener: Listener): (() => void) => {
@@ -253,22 +321,33 @@ class LiveControlFleetRegistry {
   private emitTargets(): void {
     const wallTargetCount = this.wallTargets.size;
     const descriptors = this.listTargets();
+    const fp = descriptorFingerprint(descriptors);
+    const listChanged = fp !== this.lastTargetsFingerprint;
+    if (listChanged) {
+      this.lastTargetsFingerprint = fp;
+      this.targetsSnapshot = descriptors;
+    }
     const hasLocalTarget = Boolean(this.getLocalTarget());
+    const nextVersion = listChanged ? this.uiState.targetsVersion + 1 : this.uiState.targetsVersion;
     if (
-      this.uiState.targetCount !== descriptors.length
+      listChanged
+      || this.uiState.targetCount !== descriptors.length
       || this.uiState.wallTargetCount !== wallTargetCount
       || this.uiState.hasLocalTarget !== hasLocalTarget
     ) {
       this.uiState = {
         ...this.uiState,
+        targetsVersion: nextVersion,
         targetCount: descriptors.length,
         wallTargetCount,
         hasLocalTarget,
       };
       this.emitUi();
     }
-    for (const listener of this.targetListeners) listener();
-    for (const listener of this.topologyListeners) listener(descriptors);
+    if (listChanged) {
+      for (const listener of this.targetListeners) listener();
+      for (const listener of this.topologyListeners) listener(descriptors);
+    }
   }
 
   private refreshHighlightSnapshot(hostKey: string): void {
@@ -280,7 +359,8 @@ class LiveControlFleetRegistry {
       && (
         this.uiState.focusedTargetId === hostKey
         || (target && (
-          this.uiState.focusedTargetId === target.serverId
+          this.uiState.focusedTargetId === target.hostKey
+          || this.uiState.focusedTargetId === target.serverId
           || this.uiState.focusedTargetId === target.nodeId
         ))
       ),
@@ -358,14 +438,52 @@ class LiveControlFleetRegistry {
     this.setTargetHighlight(null, 'idle');
   }
 
-  setEphemeralApiKey(profileId: string, apiKey: string | null): void {
+  setEphemeralApiKey(
+    profile: { id: string; provider: LiveControlProviderType; endpointUrl: string },
+    apiKey: string | null,
+  ): void {
     const trimmed = apiKey?.trim() ?? '';
-    if (!trimmed) this.ephemeralApiKeys.delete(profileId);
-    else this.ephemeralApiKeys.set(profileId, trimmed);
+    if (!trimmed) {
+      this.ephemeralApiKeys.delete(profile.id);
+      return;
+    }
+    this.ephemeralApiKeys.set(profile.id, {
+      apiKey: trimmed,
+      provider: profile.provider,
+      endpointUrl: profile.endpointUrl.trim(),
+      accountScope: this.accountScope,
+    });
   }
 
-  getEphemeralApiKey(profileId: string): string | undefined {
-    return this.ephemeralApiKeys.get(profileId);
+  getEphemeralApiKey(
+    profile: { id: string; provider: LiveControlProviderType; endpointUrl: string },
+  ): string | undefined {
+    const entry = this.ephemeralApiKeys.get(profile.id);
+    if (!entry) return undefined;
+    if (
+      entry.accountScope !== this.accountScope
+      || entry.provider !== profile.provider
+      || entry.endpointUrl !== profile.endpointUrl.trim()
+    ) {
+      this.ephemeralApiKeys.delete(profile.id);
+      return undefined;
+    }
+    return entry.apiKey;
+  }
+
+  pruneEphemeralApiKeys(profiles: ReadonlyArray<{ id: string; provider: LiveControlProviderType; endpointUrl: string }>): void {
+    const byId = new Map(profiles.map((p) => [p.id, p]));
+    for (const [id, entry] of this.ephemeralApiKeys.entries()) {
+      const match = byId.get(id);
+      if (
+        !match
+        || entry.accountScope !== this.accountScope
+        || entry.provider !== match.provider
+        || entry.endpointUrl !== match.endpointUrl.trim()
+      ) {
+        this.ephemeralApiKeys.delete(id);
+      }
+    }
   }
 
   setConfirmFleetBroadcast(enabled: boolean): void {
@@ -383,7 +501,14 @@ class LiveControlFleetRegistry {
     const normalized = nodeId?.trim() || null;
     writeStorage(LOCAL_NODE_PREF_KEY, normalized);
     this.patchState({ manualLocalNodeId: normalized, localNodeError: null });
+    this.syncLocalFocusIfActive();
     this.emitTargets();
+  }
+
+  private syncLocalFocusIfActive(): void {
+    if (this.uiState.viewMode !== 'local') return;
+    const local = this.getLocalTarget();
+    this.patchState({ focusedTargetId: local?.hostKey ?? null });
   }
 
   registerWallTarget(target: Omit<RegisteredLiveTarget, 'kind'>): () => void {
@@ -438,7 +563,8 @@ class LiveControlFleetRegistry {
       hostKey: match?.hostKey ?? resolvedId,
       serverId: match?.serverId ?? status?.localBoundServerId ?? resolvedId,
       nodeId: match?.nodeId ?? status?.nodeId ?? (resolvedId.startsWith('node_') ? resolvedId : undefined),
-      displayName: match?.displayName ?? 'This Computer',
+      accountUserId: match?.accountUserId ?? null,
+      displayName: match?.displayName ?? '#0',
       os: match?.os ?? null,
       online: match?.online ?? true,
       canView: match?.canView ?? true,
@@ -475,10 +601,8 @@ class LiveControlFleetRegistry {
         if (item.slot === slotNum) return item;
       }
     }
-    // Exact hostKey / serverId / nodeId match first.
     const exact = this.findByIdOrNode(trimmed);
     if (exact) return exact;
-    // Case-insensitive name exact match, then substring match.
     const all = this.getAllRegisteredTargets();
     const nameExact = all.find((item) => item.displayName.trim().toLowerCase() === lower);
     if (nameExact) return nameExact;
@@ -525,7 +649,7 @@ class LiveControlFleetRegistry {
       const height = video && video.videoHeight > 0 ? video.videoHeight : item.height;
       descriptors.push({
         id: item.hostKey,
-        selector: item.slot !== undefined ? `#${item.slot}` : item.serverId,
+        selector: item.slot !== undefined ? `#${item.slot}` : item.hostKey,
         name: item.displayName,
         serverId: item.serverId,
         nodeId: item.nodeId,
@@ -544,11 +668,12 @@ class LiveControlFleetRegistry {
   syncDiscoveredMachines(machines: readonly MachineListItem[]): void {
     this.discoveredTargets.clear();
     for (const m of machines) {
-      const hostKey = m.remoteDesktopHostId?.trim() || m.serverId;
+      const hostKey = remoteDesktopHostKey(m);
       this.discoveredTargets.set(hostKey, {
         hostKey,
         serverId: m.serverId,
         nodeId: m.nodeId,
+        accountUserId: m.accountUserId ?? null,
         displayName: m.displayName || m.nodeId || m.serverId,
         os: normalizeOs(m.os),
         online: m.online,
@@ -558,12 +683,15 @@ class LiveControlFleetRegistry {
         controlMode: 'rcu',
       });
     }
+    this.syncLocalFocusIfActive();
     this.emitTargets();
   }
 
   async refreshControllableMachines(): Promise<MachineListItem[]> {
+    const startEpoch = this.accountEpoch;
     try {
       const machines = await listControllableMachines();
+      if (startEpoch !== this.accountEpoch) return [];
       this.syncDiscoveredMachines(machines);
       return machines;
     } catch {
@@ -574,16 +702,20 @@ class LiveControlFleetRegistry {
   async ensureLocalNodeStatus(): Promise<PcAppLocalNodeStatus | null> {
     const bridge = getPcAppBridge()?.localNode;
     if (!bridge?.getStatus) return null;
+    const startEpoch = this.accountEpoch;
     if (!this.localNodeBridgeUnsub && bridge.onChanged) {
       this.localNodeBridgeUnsub = bridge.onChanged((status) => {
         this.patchState({ localNodeStatus: status, localNodeInstalling: status.installing });
+        this.syncLocalFocusIfActive();
         this.emitTargets();
       });
     }
     if (!this.localNodeInitPromise) {
       this.localNodeInitPromise = bridge.getStatus()
         .then((status) => {
+          if (startEpoch !== this.accountEpoch) return null;
           this.patchState({ localNodeStatus: status, localNodeInstalling: status.installing, localNodeError: null });
+          this.syncLocalFocusIfActive();
           this.emitTargets();
           return status;
         })
@@ -598,9 +730,11 @@ class LiveControlFleetRegistry {
   async installLocalNode(): Promise<boolean> {
     const bridge = getPcAppBridge()?.localNode;
     if (!bridge?.installThisComputer) return false;
+    const startEpoch = this.accountEpoch;
     this.patchState({ localNodeInstalling: true, localNodeError: null });
     try {
       const result = await bridge.installThisComputer();
+      if (startEpoch !== this.accountEpoch) return false;
       if (result.ok) {
         await this.ensureLocalNodeStatus();
         await this.refreshControllableMachines();
@@ -610,6 +744,7 @@ class LiveControlFleetRegistry {
       this.patchState({ localNodeInstalling: false, localNodeError: result.errorCode });
       return false;
     } catch (err) {
+      if (startEpoch !== this.accountEpoch) return false;
       this.patchState({
         localNodeInstalling: false,
         localNodeError: err instanceof Error ? err.message : 'install_failed',
@@ -619,20 +754,19 @@ class LiveControlFleetRegistry {
   }
 
   appendTranscript(role: LiveControlTranscriptEntry['role'], text: string, final: boolean): void {
-    const trimmed = text;
-    if (!trimmed && final) return;
+    if (!text && final) return;
     const current = this.uiState.transcript;
     const last = current[current.length - 1];
     let next: LiveControlTranscriptEntry[];
     if (last && last.role === role && !last.final) {
       next = [
         ...current.slice(0, -1),
-        { ...last, text: final ? trimmed : last.text + trimmed, final, timestamp: Date.now() },
+        { ...last, text: final ? text : last.text + text, final, timestamp: Date.now() },
       ];
     } else {
       next = [
         ...current.slice(-(MAX_TRANSCRIPT_ENTRIES - 1)),
-        { id: this.nextId('tr'), role, text: trimmed, final, timestamp: Date.now() },
+        { id: this.nextId('tr'), role, text, final, timestamp: Date.now() },
       ];
     }
     this.patchState({ transcript: next });
@@ -647,6 +781,8 @@ class LiveControlFleetRegistry {
   }
 
   resetAccountState(): void {
+    this.accountEpoch += 1;
+    this.accountScope = 'default';
     for (const handler of this.resetHandlers) {
       try {
         handler();
@@ -670,6 +806,8 @@ class LiveControlFleetRegistry {
       targetCount: this.listTargets().length,
       hasLocalTarget: false,
     };
+    this.lastTargetsFingerprint = '';
+    this.targetsSnapshot = [];
     writeStorage(LOCAL_NODE_PREF_KEY, null);
     this.emitUi();
     for (const key of this.highlightListeners.keys()) this.refreshHighlightSnapshot(key);

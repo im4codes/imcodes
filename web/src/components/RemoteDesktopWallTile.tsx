@@ -6,7 +6,7 @@ import type { RemoteDesktopWallHost } from '../api/remote-desktop-wall.js';
 import { REMOTE_DESKTOP_CLIENT_ERROR, type RemoteDesktopSnapshot } from '../remote-desktop-client.js';
 import { remoteDesktopHostKey, type RemoteDesktopConnectionManager } from '../remote-desktop-connection-manager.js';
 import { liveControlFleetRegistry } from '../lib/live-control/fleet-registry.js';
-import { useLiveTargetHighlight } from '../lib/live-control/session-hub.js';
+import { liveControlSessionHub, useLiveTargetHighlight } from '../lib/live-control/session-hub.js';
 import { remoteDesktopDisplayName } from '../remote-desktop-display-name.js';
 import {
   cssLayoutViewportSize,
@@ -150,6 +150,7 @@ export function RemoteDesktopWallTile({
     hostKey,
     serverId: host.serverId,
     nodeId: host.nodeId,
+    accountUserId: host.accountUserId ?? null,
     displayName: host.displayName,
     os: host.os ?? null,
     online: snapshot.state !== REMOTE_DESKTOP_STATE.FAILED && snapshot.state !== REMOTE_DESKTOP_STATE.STOPPED,
@@ -159,7 +160,7 @@ export function RemoteDesktopWallTile({
     controlMode: 'hybrid',
     getVideoElement: () => videoRef.current,
     getConnection: () => manager.presentation(host, presentationRef.current),
-  }), [host.displayName, host.nodeId, host.os, host.serverId, hostKey, manager, slot, snapshot.state]);
+  }), [host.accountUserId, host.displayName, host.nodeId, host.os, host.serverId, hostKey, manager, slot, snapshot.state]);
 
   useEffect(() => {
     onRetryableChange?.(host.hostId, retryable);
@@ -361,6 +362,7 @@ export function RemoteDesktopWallTile({
         data-size-tier={sizeTier}
         onContextMenu={(event) => {
           event.preventDefault();
+          liveControlSessionHub.preemptTarget(hostKey);
           openContextMenu(event.clientX, event.clientY);
         }}
       >
@@ -381,7 +383,10 @@ export function RemoteDesktopWallTile({
           class="remote-desktop-wall-picture"
           aria-label={t('remote_desktop.wall_open_host', { machine: host.displayName })}
           aria-haspopup="menu"
-          onClick={() => onOpen(host)}
+          onClick={() => {
+            liveControlSessionHub.preemptTarget(hostKey);
+            onOpen(host);
+          }}
           onKeyDown={(event) => {
             if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
               event.preventDefault();

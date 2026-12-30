@@ -94,13 +94,23 @@ async function mountApp(): Promise<void> {
       document.getElementById('app')!,
     );
   } else if (remoteDesktopServerId || remoteDesktopWallEntry) {
-    const Entry = remoteDesktopWallEntry
-      ? (await import('./components/RemoteDesktopWallStandalone.js')).RemoteDesktopWallStandalone
-      : (await import('./components/RemoteDesktopStandalone.js')).RemoteDesktopStandalone;
+    const [Entry, { LiveControlHost }, { liveControlFleetRegistry }] = await Promise.all([
+      remoteDesktopWallEntry
+        ? import('./components/RemoteDesktopWallStandalone.js').then((m) => m.RemoteDesktopWallStandalone)
+        : import('./components/RemoteDesktopStandalone.js').then((m) => m.RemoteDesktopStandalone),
+      import('./components/LiveControlHost.js'),
+      import('./lib/live-control/fleet-registry.js'),
+    ]);
     hydrateStandaloneAuthFromStorage();
     document.documentElement.classList.add('remote-desktop-standalone-root');
+    window.addEventListener('pagehide', () => {
+      liveControlFleetRegistry.resetAccountState();
+    }, { once: true });
     render(
-      <Entry serverId={remoteDesktopServerId!} />,
+      <>
+        <Entry serverId={remoteDesktopServerId!} />
+        <LiveControlHost />
+      </>,
       document.getElementById('app')!,
     );
   } else if (cloudDocsStandaloneEntry) {

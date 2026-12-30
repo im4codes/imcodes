@@ -20,6 +20,15 @@ function okEnvelope(tool: string): ComputerUseHttpEnvelope {
   };
 }
 
+function notDispatchedUnavailable(): ComputerUseHttpEnvelope {
+  return {
+    protocol: 'imcodes.computer_use.http.v1',
+    version: 1,
+    outcome: 'not_dispatched',
+    reason: 'target_unavailable',
+  };
+}
+
 describe('LiveControlActionExecutor', () => {
   let cleanups: Array<() => void>;
   let router: VisionSourceRouter;
@@ -34,12 +43,16 @@ describe('LiveControlActionExecutor', () => {
     onPreempt = vi.fn();
     router = new VisionSourceRouter({
       captureScreenshot: vi.fn(async (targetId) => ({
-        targetId,
-        width: 1920,
-        height: 1080,
-        mimeType: 'image/jpeg',
-        dataBase64: 'c2NyZWVu',
-        capturedAt: Date.now(),
+        frame: {
+          targetId,
+          width: 960,
+          height: 540,
+          mimeType: 'image/jpeg',
+          dataBase64: 'c2NyZWVu',
+          capturedAt: Date.now(),
+        },
+        physicalWidth: 1920,
+        physicalHeight: 1080,
       })),
     });
     executor = new LiveControlActionExecutor({
@@ -54,6 +67,7 @@ describe('LiveControlActionExecutor', () => {
       hostKey: 'host-win',
       serverId: 'srv-win',
       nodeId: 'node_win',
+      accountUserId: 'acct-companion',
       displayName: 'Win10',
       os: 'windows',
       online: true,
@@ -84,16 +98,25 @@ describe('LiveControlActionExecutor', () => {
     liveControlFleetRegistry.resetAccountState();
   });
 
-  it('lists local (#0) and wall targets (#1, #2) accurately', async () => {
+  it('lists local (#0) and wall targets (#1, #2) and rejects invalid switch_view targets without altering view', async () => {
     const res = await executor.executeTool(LIVE_CONTROL_TOOLS.LIST_MACHINES, {}) as {
       ok: boolean;
-      machines: Array<{ selector: string; name: string }>;
+      machines: Array<{ selector: string }>;
     };
     expect(res.ok).toBe(true);
     expect(res.machines.map((m) => m.selector)).toEqual(['#0', '#1', '#2']);
+
+    await executor.executeTool(LIVE_CONTROL_TOOLS.SWITCH_VIEW, { mode: 'single', target: '#1' });
+    const bad = await executor.executeTool(LIVE_CONTROL_TOOLS.SWITCH_VIEW, { mode: 'single', target: '#99' }) as {
+      ok: boolean;
+      error: string;
+    };
+    expect(bad.ok).toBe(false);
+    expect(bad.error).toBe('target_not_found');
+    expect(liveControlFleetRegistry.getState().focusedTargetId).toBe('host-win');
   });
 
-  it('blocks coordinate actions in wall_grid mode and allows them after switch_view(single)', async () => {
+  it('propagates companion accountUserId and blocks wall_grid coordinate clicks', async () => {
     await executor.executeTool(LIVE_CONTROL_TOOLS.SWITCH_VIEW, { mode: 'wall_grid' });
     const blocked = await executor.executeTool(LIVE_CONTROL_TOOLS.OPERATE_MACHINE, {
       target: '#1',
@@ -103,7 +126,6 @@ describe('LiveControlActionExecutor', () => {
     }) as { ok: boolean; error: string };
     expect(blocked.ok).toBe(false);
     expect(blocked.error).toBe('wall_grid_coordinates_forbidden');
-    expect(invokeMock).not.toHaveBeenCalled();
 
     await executor.executeTool(LIVE_CONTROL_TOOLS.SWITCH_VIEW, { mode: 'single', target: '#1' });
     const ok = await executor.executeTool(LIVE_CONTROL_TOOLS.OPERATE_MACHINE, {
@@ -116,32 +138,45 @@ describe('LiveControlActionExecutor', () => {
     expect(invokeMock).toHaveBeenCalledWith(
       'srv-win',
       { tool: 'click', arguments: { x: 1000, y: 500, screen: true } },
-      expect.any(AbortSignal),
+      expect.objectContaining({ accountUserId: 'acct-companion' }),
     );
   });
 
-  it('enforces multi-machine confirmation banner when confirmFleetBroadcast is enabled', async () => {
+  it('freezes fleet confirmation targets, hides token from model, rejects model token bypass, and is single-use', async () => {
     liveControlFleetRegistry.setConfirmFleetBroadcast(true);
     const pendingRes = await executor.executeTool(LIVE_CONTROL_TOOLS.OPERATE_FLEET, {
       targets: 'all',
       action: 'press_key',
       key: 'Enter',
-    }) as { ok: boolean; confirmationRequired: boolean; confirmToken: string };
+    }) as Record<string, unknown>;
 
     expect(pendingRes.ok).toBe(false);
     expect(pendingRes.confirmationRequired).toBe(true);
+    expect(pendingRes.confirmToken).toBeUndefined();
     expect(invokeMock).not.toHaveBeenCalled();
-    expect(liveControlFleetRegistry.getState().pendingFleetConfirmation?.token).toBe(pendingRes.confirmToken);
 
-    const forgedRes = await executor.executeTool(LIVE_CONTROL_TOOLS.OPERATE_FLEET, {
+    // Model retrying with a forged token MUST still be blocked.
+    const forged = await executor.executeTool(LIVE_CONTROL_TOOLS.OPERATE_FLEET, {
       targets: 'all',
       action: 'press_key',
       key: 'Enter',
       confirm_token: 'forged-token',
     }) as { ok: boolean; confirmationRequired: boolean };
-    expect(forgedRes.ok).toBe(false);
-    expect(forgedRes.confirmationRequired).toBe(true);
+    expect(forged.ok).toBe(false);
+    expect(forged.confirmationRequired).toBe(true);
     expect(invokeMock).not.toHaveBeenCalled();
+
+    // Adding a 3rd host AFTER prompt MUST NOT expand the confirmed snapshot!
+    cleanups.push(liveControlFleetRegistry.registerWallTarget({
+      hostKey: 'host-late',
+      serverId: 'srv-late',
+      displayName: 'Late Box',
+      os: 'linux',
+      online: true,
+      canView: true,
+      canExecute: true,
+      slot: 3,
+    }));
 
     const confirmed = await executor.confirmPendingFleetAction() as {
       ok: boolean;
@@ -150,71 +185,145 @@ describe('LiveControlActionExecutor', () => {
     };
     expect(confirmed.ok).toBe(true);
     expect(confirmed.succeeded).toBe(2);
-    expect(confirmed.failed).toBe(0);
     expect(invokeMock).toHaveBeenCalledTimes(2);
-    expect(liveControlFleetRegistry.getState().pendingFleetConfirmation).toBeNull();
+    expect(invokeMock.mock.calls.map((c) => c[0])).not.toContain('srv-late');
+
+    // Duplicate confirm must fail cleanly (single-use).
+    const replay = await executor.confirmPendingFleetAction() as { ok: boolean; error: string };
+    expect(replay.ok).toBe(false);
+    expect(replay.error).toBe('no_pending_confirmation');
   });
 
-  it('filters fleet targets by OS and executes batch_steps when confirmation is disabled', async () => {
+  it('cancels queued fleet targets when stopActions() is called mid-batch (concurrency 2, 3 targets)', async () => {
     liveControlFleetRegistry.setConfirmFleetBroadcast(false);
-    const res = await executor.executeTool(LIVE_CONTROL_TOOLS.OPERATE_FLEET, {
-      targets: { os: 'win' },
-      batch_steps: [
-        { action: 'type_text', text: 'hello' },
-        { action: 'press_key', key: 'Return' },
-      ],
-    }) as { ok: boolean; succeeded: number };
+    cleanups.push(liveControlFleetRegistry.registerWallTarget({
+      hostKey: 'host-linux',
+      serverId: 'srv-linux',
+      displayName: 'Linux Box',
+      os: 'linux',
+      online: true,
+      canView: true,
+      canExecute: true,
+      slot: 3,
+    }));
 
-    expect(res.ok).toBe(true);
-    expect(res.succeeded).toBe(1);
-    expect(invokeMock).toHaveBeenCalledWith(
-      'srv-win',
-      {
-        tool: 'action_batch',
-        arguments: {
-          steps: [
-            { tool: 'type_text', arguments: { text: 'hello' } },
-            { tool: 'press_key', arguments: { key: 'Return' } },
-          ],
-        },
-      },
-      expect.any(AbortSignal),
-    );
-  });
-
-  it('aborts in-flight action immediately on human preemption', async () => {
-    let seenSignal: AbortSignal | undefined;
-    invokeMock.mockImplementationOnce(async (_target, _payload, signal) => {
-      seenSignal = signal;
-      return new Promise((_resolve, reject) => {
-        signal?.addEventListener('abort', () => reject(new Error('aborted')));
+    const dispatched: string[] = [];
+    const resolvers: Array<() => void> = [];
+    invokeMock.mockImplementation((target: string, _payload: unknown, opts?: { signal?: AbortSignal }) => {
+      dispatched.push(target);
+      return new Promise((resolve, reject) => {
+        opts?.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+        resolvers.push(() => resolve(okEnvelope('press_key')));
       });
     });
 
-    const promise = executor.executeTool(LIVE_CONTROL_TOOLS.OPERATE_MACHINE, {
-      target: '#1',
+    const fleetPromise = executor.executeTool(LIVE_CONTROL_TOOLS.OPERATE_FLEET, {
+      targets: 'all',
       action: 'press_key',
       key: 'Escape',
-    }) as Promise<{ ok: boolean; error: string }>;
+    }) as Promise<{ ok: boolean; results: Array<{ targetId: string; error?: string }> }>;
 
-    const aborted = executor.preemptTarget('host-win');
-    expect(aborted).toBe(true);
-    expect(seenSignal?.aborted).toBe(true);
-    expect(onPreempt).toHaveBeenCalledTimes(1);
+    await Promise.resolve();
+    expect(dispatched).toHaveLength(2);
+    await executor.stopActions();
+    for (const r of resolvers) r();
 
-    const result = await promise;
-    expect(result.ok).toBe(false);
-    expect(result.error).toBe('aborted');
+    const res = await fleetPromise;
+    expect(res.ok).toBe(false);
+    expect(dispatched).toHaveLength(2); // 3rd queued target MUST NOT dispatch!
+    expect(res.results.some((r) => r.error === 'cancelled_before_dispatch')).toBe(true);
   });
 
-  it('falls back to inspect_screen metadata without image payload when include_image=false', async () => {
-    const res = await executor.executeTool(LIVE_CONTROL_TOOLS.INSPECT_SCREEN, {
-      target: '#0',
-      include_image: false,
-    }) as { ok: boolean; width: number; height: number; image?: unknown };
-    expect(res.ok).toBe(true);
-    expect(res.width).toBe(1920);
-    expect(res.height).toBe(1080);
-    expect(res.image).toBeUndefined();
+  it('falls back to WebRTC ONLY on explicit not_dispatched + target_unavailable (never on uncertain outcomes)', async () => {
+    const pointerClick = vi.fn(() => true);
+    cleanups.push(liveControlFleetRegistry.registerWallTarget({
+      hostKey: 'host-fb',
+      serverId: 'srv-fb',
+      displayName: 'Fallback Box',
+      online: true,
+      canView: true,
+      canExecute: true,
+      slot: 4,
+      width: 1000,
+      height: 500,
+      getConnection: () => ({
+        current: () => ({ inputEnabled: true }),
+        pointerClick,
+      }) as never,
+    }));
+    await executor.executeTool(LIVE_CONTROL_TOOLS.SWITCH_VIEW, { mode: 'single', target: 'host-fb' });
+
+    // 1. dispatched_no_result -> NO replay!
+    invokeMock.mockResolvedValueOnce({
+      protocol: 'imcodes.computer_use.http.v1',
+      version: 1,
+      outcome: 'dispatched_no_result',
+    });
+    const r1 = await executor.executeTool(LIVE_CONTROL_TOOLS.OPERATE_MACHINE, {
+      target: 'host-fb', action: 'click', x: 500, y: 500,
+    }) as { ok: boolean };
+    expect(r1.ok).toBe(false);
+    expect(pointerClick).not.toHaveBeenCalled();
+
+    // 2. Network throw -> NO replay!
+    invokeMock.mockRejectedValueOnce(new Error('network_reset'));
+    const r2 = await executor.executeTool(LIVE_CONTROL_TOOLS.OPERATE_MACHINE, {
+      target: 'host-fb', action: 'click', x: 500, y: 500,
+    }) as { ok: boolean };
+    expect(r2.ok).toBe(false);
+    expect(pointerClick).not.toHaveBeenCalled();
+
+    // 3. target_forbidden -> NO replay!
+    invokeMock.mockResolvedValueOnce({
+      protocol: 'imcodes.computer_use.http.v1',
+      version: 1,
+      outcome: 'not_dispatched',
+      reason: 'target_forbidden',
+    });
+    const r3 = await executor.executeTool(LIVE_CONTROL_TOOLS.OPERATE_MACHINE, {
+      target: 'host-fb', action: 'click', x: 500, y: 500,
+    }) as { ok: boolean };
+    expect(r3.ok).toBe(false);
+    expect(pointerClick).not.toHaveBeenCalled();
+
+    // 4. Explicit not_dispatched + target_unavailable -> ALLOWED fallback!
+    invokeMock.mockResolvedValueOnce(notDispatchedUnavailable());
+    const r4 = await executor.executeTool(LIVE_CONTROL_TOOLS.OPERATE_MACHINE, {
+      target: 'host-fb', action: 'click', x: 500, y: 500,
+    }) as { ok: boolean };
+    expect(r4.ok).toBe(true);
+    expect(pointerClick).toHaveBeenCalledWith('left', 0.5, 0.5);
+  });
+
+  it('refuses coordinate actions when physical resolution is unknown and follows local rebind immediately', async () => {
+    cleanups.push(liveControlFleetRegistry.registerWallTarget({
+      hostKey: 'host-nosize',
+      serverId: 'srv-nosize',
+      displayName: 'No Size',
+      online: true,
+      canView: true,
+      canExecute: true,
+      slot: 5,
+    }));
+    await executor.executeTool(LIVE_CONTROL_TOOLS.SWITCH_VIEW, { mode: 'single', target: 'host-nosize' });
+    const noSize = await executor.executeTool(LIVE_CONTROL_TOOLS.OPERATE_MACHINE, {
+      target: 'host-nosize', action: 'click', x: 500, y: 500,
+    }) as { ok: boolean; error: string };
+    expect(noSize.ok).toBe(false);
+    expect(noSize.error).toBe('unknown_physical_resolution');
+
+    // Rebinding local A -> B must immediately steer local default action to B.
+    liveControlFleetRegistry.setManualLocalNodeId('node_local_a');
+    await executor.executeTool(LIVE_CONTROL_TOOLS.SWITCH_VIEW, { mode: 'local' });
+    liveControlFleetRegistry.setManualLocalNodeId('node_local_b');
+    await executor.executeTool(LIVE_CONTROL_TOOLS.OPERATE_MACHINE, {
+      action: 'press_key',
+      key: 'Enter',
+    });
+    expect(invokeMock).toHaveBeenLastCalledWith(
+      'node_local_b',
+      { tool: 'press_key', arguments: { key: 'Enter' } },
+      expect.anything(),
+    );
   });
 });

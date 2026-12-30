@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'preact/hooks';
+import { useEffect, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import {
   LIVE_CONTROL_PROVIDER_TYPES,
@@ -7,7 +7,11 @@ import {
 } from '@shared/live-control.js';
 import type { LiveControlProfileUpdate } from '../api/live-control.js';
 import { liveControlFleetRegistry } from '../lib/live-control/fleet-registry.js';
-import { liveControlSessionHub, useLiveControlState } from '../lib/live-control/session-hub.js';
+import {
+  liveControlSessionHub,
+  useLiveControlState,
+  useLiveControlTargets,
+} from '../lib/live-control/session-hub.js';
 
 interface DraftProfile {
   id: string;
@@ -68,6 +72,7 @@ function createDraft(provider: LiveControlProviderType = 'minicpm-o'): DraftProf
 export function LiveControlSettingsModal() {
   const { t } = useTranslation();
   const state = useLiveControlState();
+  const discoveredMachines = useLiveControlTargets();
   const [drafts, setDrafts] = useState<DraftProfile[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -96,13 +101,23 @@ export function LiveControlSettingsModal() {
     setError(null);
   }, [state.settingsOpen, state.profiles, state.activeProfileId]);
 
-  const discoveredMachines = useMemo(() => (
-    state.settingsOpen ? liveControlFleetRegistry.getAllRegisteredTargets() : []
-  ), [state.settingsOpen, state.targetCount]);
-
   if (!state.settingsOpen) return null;
 
   const current = drafts.find((d) => d.id === editingId) ?? drafts[0] ?? null;
+  const savedProfileForCurrent = current ? state.profiles.find((p) => p.id === current.id) : undefined;
+  const needsSessionApiKey = Boolean(
+    current
+    && current.hasApiKey
+    && !current.clearApiKey
+    && !current.apiKey.trim()
+    && savedProfileForCurrent
+    && (current.provider === 'openai-realtime' || current.provider === 'gemini-live')
+    && !liveControlFleetRegistry.getEphemeralApiKey({
+      id: current.id,
+      provider: current.provider,
+      endpointUrl: current.endpointUrl,
+    }),
+  );
 
   const updateCurrent = (patch: Partial<DraftProfile>) => {
     if (!current) return;
@@ -129,10 +144,12 @@ export function LiveControlSettingsModal() {
   const handleSave = async () => {
     setError(null);
     const payloadProfiles: LiveControlProfileUpdate[] = [];
+    const pendingKeys: Array<{ id: string; apiKey?: string | null; clearApiKey?: boolean }> = [];
+
     for (const draft of drafts) {
       const urlCheck = validateLiveControlEndpointUrl(draft.endpointUrl);
       if (!urlCheck.ok) {
-        setError(`${draft.name || draft.id}: ${urlCheck.error}`);
+        setError(t('live_control.settings_invalid_url', { name: draft.name || draft.id }));
         return;
       }
       if (!draft.name.trim() || !draft.model.trim()) {
@@ -144,7 +161,7 @@ export function LiveControlSettingsModal() {
         setError(t('live_control.settings_invalid_speed'));
         return;
       }
-      const item: LiveControlProfileUpdate = {
+      payloadProfiles.push({
         id: draft.id,
         name: draft.name.trim(),
         provider: draft.provider,
@@ -154,25 +171,32 @@ export function LiveControlSettingsModal() {
         speed: speedNum,
         ...(draft.clearApiKey ? { clearApiKey: true } : {}),
         ...(draft.apiKey.trim() && !draft.clearApiKey ? { apiKey: draft.apiKey.trim() } : {}),
-      };
-      payloadProfiles.push(item);
-      if (draft.clearApiKey) {
-        liveControlFleetRegistry.setEphemeralApiKey(draft.id, null);
-      } else if (draft.apiKey.trim()) {
-        liveControlFleetRegistry.setEphemeralApiKey(draft.id, draft.apiKey.trim());
+      });
+      if (draft.clearApiKey || draft.apiKey.trim()) {
+        pendingKeys.push({
+          id: draft.id,
+          clearApiKey: draft.clearApiKey,
+          apiKey: draft.clearApiKey ? null : draft.apiKey.trim(),
+        });
       }
     }
 
     setSaving(true);
-    const res = await liveControlSessionHub.saveConfig({
-      activeProfileId: activeId && payloadProfiles.some((p) => p.id === activeId)
-        ? activeId
-        : (payloadProfiles[0]?.id ?? null),
-      profiles: payloadProfiles,
-    });
+    // Ephemeral API key cache updates ONLY after server save succeeds.
+    const res = await liveControlSessionHub.saveConfig(
+      {
+        activeProfileId: activeId && payloadProfiles.some((p) => p.id === activeId)
+          ? activeId
+          : (payloadProfiles[0]?.id ?? null),
+        profiles: payloadProfiles,
+      },
+      { pendingKeys },
+    );
     setSaving(false);
     if (!res.ok) {
-      setError(res.error || t('live_control.settings_save_failed'));
+      const errKey = res.error ? `live_control.reason_${res.error}` : 'live_control.settings_save_failed';
+      const translated = t(errKey);
+      setError(translated === errKey ? t('live_control.settings_save_failed') : translated);
       return;
     }
     liveControlSessionHub.setSettingsOpen(false);
@@ -315,6 +339,9 @@ export function LiveControlSettingsModal() {
                     </button>
                   )}
                 </div>
+                {needsSessionApiKey && (
+                  <small class="live-control-muted">{t('live_control.api_key_session_required')}</small>
+                )}
               </label>
 
               <div class="live-control-inline-row">
@@ -366,8 +393,8 @@ export function LiveControlSettingsModal() {
               >
                 <option value="">{t('live_control.local_node_auto')}</option>
                 {discoveredMachines.map((m) => (
-                  <option key={m.hostKey} value={m.nodeId ?? m.serverId}>
-                    {m.displayName} ({m.nodeId ?? m.serverId})
+                  <option key={m.id} value={m.nodeId ?? m.serverId ?? m.id}>
+                    {m.selector === '#0' && m.name === '#0' ? t('live_control.this_computer') : m.name} ({m.nodeId ?? m.serverId ?? m.id})
                   </option>
                 ))}
               </select>

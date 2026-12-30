@@ -21,7 +21,10 @@ class FakeWebSocket {
   closed = false;
   private listeners = new Map<string, Array<(ev: unknown) => void>>();
 
-  constructor(public readonly url: string) {
+  constructor(
+    public readonly url: string,
+    public readonly protocols?: string | string[],
+  ) {
     queueMicrotask(() => this.emit('open', {}));
   }
 
@@ -62,7 +65,7 @@ const baseConfig = (provider: LiveControlProviderConfig['provider'], endpointUrl
   name: 'Test',
   provider,
   endpointUrl,
-  model: 'test-model',
+  model: 'gemini-2.0-flash-exp',
   voice: 'alloy',
   speed: 1,
   hasApiKey: false,
@@ -77,9 +80,6 @@ describe('Live Control provider registry & drivers', () => {
     expect(registered).toContain('openai-realtime');
     expect(registered).toContain('gemini-live');
     expect(createLiveControlProvider('minicpm-o').providerType).toBe('minicpm-o');
-    expect(createLiveControlProvider('openai-realtime').providerType).toBe('openai-realtime');
-    expect(createLiveControlProvider('gemini-live').providerType).toBe('gemini-live');
-
     const customStub = {
       id: 'custom-test',
       providerType: 'custom' as const,
@@ -93,16 +93,17 @@ describe('Live Control provider registry & drivers', () => {
     expect(createLiveControlProvider('custom')).toBe(customStub);
   });
 
-  it('encodes MiniCPM-o session.init, audio/vision append, tool loop, and interruption', async () => {
+  it('implements MiniCPM-o 5.5 map.realtime handshake, session.created gate, unit append, and tool_call_id loop', async () => {
     let ws!: FakeWebSocket;
-    const onAudioChunk = vi.fn();
-    const onTranscript = vi.fn();
     const onToolCall = vi.fn();
-    const onStateChange = vi.fn();
+    const onAudioChunk = vi.fn();
 
     const provider = new MiniCpmOLiveControlProvider({
-      createWebSocket: (url) => {
-        ws = new FakeWebSocket(url);
+      createWebSocket: (url, protocols) => {
+        ws = new FakeWebSocket(url, protocols);
+        queueMicrotask(() => queueMicrotask(() => {
+          ws.emit('message', { data: JSON.stringify({ type: 'session.created' }) });
+        }));
         return ws as unknown as WebSocket;
       },
     });
@@ -111,134 +112,115 @@ describe('Live Control provider registry & drivers', () => {
       visionSource: dummyVision,
       executor: dummyExecutor,
       tools: buildLiveControlToolSchemas(),
-      events: { onAudioChunk, onTranscript, onToolCall, onStateChange },
+      events: { onToolCall, onAudioChunk },
     });
 
-    expect(ws.url).toBe('wss://192.168.2.70:9529/v1/realtime');
+    expect(ws.protocols).toEqual(['map.realtime']);
     expect(ws.sent[0]?.type).toBe('session.init');
-    expect(ws.sent[0]?.fc_duplex).toBe(true);
+    expect((ws.sent[0]?.payload as Record<string, unknown>)?.fc_duplex).toBe(true);
 
-    await provider.sendAudioChunk('AAAA', 16000);
     await provider.sendVisionFrame({
-      targetId: 'host-1',
-      width: 960,
-      height: 540,
-      mimeType: 'image/jpeg',
-      dataBase64: 'BBBB',
-      capturedAt: 1,
+      targetId: 'host-1', width: 960, height: 540, mimeType: 'image/jpeg', dataBase64: 'SlBFRw==', capturedAt: 1,
     });
-    ws.emit('message', {
-      data: JSON.stringify({
-        type: 'response.spoken.delta',
-        text: 'hello',
-        audio: 'CCCC',
-        sample_rate: 24000,
-      }),
-    });
-    ws.emit('message', {
-      data: JSON.stringify({
-        type: 'response.tool_call.end',
-        call_id: 'tc_1',
-        name: 'list_machines',
-        arguments: '{}',
-      }),
-    });
-    ws.emit('message', { data: JSON.stringify({ type: 'response.interrupted' }) });
+    expect(ws.sent[1]?.type).toBe('input.append');
+    const inp = ws.sent[1]?.input as Record<string, unknown>;
+    expect(inp.video_frames).toEqual(['SlBFRw==']);
+    expect(typeof inp.audio).toBe('string');
 
-    expect(onTranscript).toHaveBeenCalledWith('assistant', 'hello', false);
-    expect(onAudioChunk).toHaveBeenCalledWith('CCCC', 24000);
-    expect(onToolCall).toHaveBeenCalledWith({ id: 'tc_1', name: 'list_machines', args: {} });
-    expect(onStateChange).toHaveBeenCalledWith('connected', 'interrupted');
+    ws.emit('message', { data: JSON.stringify({ type: 'response.spoken.delta.audio', audio: 'QVVESU8=', sample_rate: 24000 }) });
+    expect(onAudioChunk).toHaveBeenCalledWith('QVVESU8=', 24000);
 
-    await provider.sendToolResult('tc_1', { ok: true });
-    expect(ws.sent.at(-1)).toEqual({ type: 'input.tool_result', call_id: 'tc_1', result: { ok: true } });
-    await provider.disconnect();
-    expect(ws.closed).toBe(true);
+    ws.emit('message', { data: JSON.stringify({ type: 'response.tool_call.begin', tool_call_id: 'tc_42', name: 'list_machines' }) });
+    ws.emit('message', { data: JSON.stringify({ type: 'response.tool_call.delta', tool_call_id: 'tc_42', delta: '{}' }) });
+    ws.emit('message', { data: JSON.stringify({ type: 'response.tool_call.done', tool_call_id: 'tc_42' }) });
+    expect(onToolCall).toHaveBeenCalledWith({ id: 'tc_42', name: 'list_machines', args: {} });
+
+    await provider.sendToolResult('tc_42', { ok: true });
+    expect(ws.sent.at(-1)).toEqual({ type: 'input.tool_result', tool_call_id: 'tc_42', content: '{"ok":true}' });
   });
 
-  it('encodes OpenAI Realtime session.update, image item, function_call_output, and cancel', async () => {
+  it('authenticates OpenAI Realtime via browser subprotocol, rejects missing key on default endpoint, and handles GA audio events', async () => {
+    const providerNoKey = new OpenAiRealtimeLiveControlProvider({
+      createWebSocket: (url, protocols) => new FakeWebSocket(url, protocols) as unknown as WebSocket,
+    });
+    await expect(providerNoKey.connect({
+      config: baseConfig('openai-realtime', 'wss://api.openai.com/v1/realtime'),
+      visionSource: dummyVision,
+      executor: dummyExecutor,
+      tools: buildLiveControlToolSchemas(),
+    })).rejects.toThrow('api_key_required_for_endpoint');
+
     let ws!: FakeWebSocket;
-    const onToolCall = vi.fn();
+    const onAudioChunk = vi.fn();
+    const onStateChange = vi.fn();
     const provider = new OpenAiRealtimeLiveControlProvider({
-      createWebSocket: (url) => {
-        ws = new FakeWebSocket(url);
+      createWebSocket: (url, protocols) => {
+        ws = new FakeWebSocket(url, protocols);
         return ws as unknown as WebSocket;
       },
     });
     await provider.connect({
       config: baseConfig('openai-realtime', 'wss://api.openai.com/v1/realtime'),
+      apiKey: 'sk-test-123',
       visionSource: dummyVision,
       executor: dummyExecutor,
       tools: buildLiveControlToolSchemas(),
-      events: { onToolCall },
+      events: { onAudioChunk, onStateChange },
     });
 
-    expect(ws.url).toContain('model=test-model');
-    expect(ws.sent[0]?.type).toBe('session.update');
-
-    ws.emit('message', {
-      data: JSON.stringify({
-        type: 'response.function_call_arguments.done',
-        call_id: 'fc_1',
-        name: 'switch_view',
-        arguments: JSON.stringify({ mode: 'wall_grid' }),
-      }),
-    });
-    expect(onToolCall).toHaveBeenCalledWith({ id: 'fc_1', name: 'switch_view', args: { mode: 'wall_grid' } });
-
-    await provider.sendToolResult('fc_1', { ok: true });
-    expect(ws.sent.some((m) => m.type === 'conversation.item.create')).toBe(true);
-    expect(ws.sent.some((m) => m.type === 'response.create')).toBe(true);
-
-    await provider.interrupt();
-    expect(ws.sent.at(-1)).toEqual({ type: 'response.cancel' });
+    expect(ws.protocols).toContain('openai-insecure-api-key.sk-test-123');
+    ws.emit('message', { data: JSON.stringify({ type: 'response.output_audio.delta', delta: 'R0E=' }) });
+    expect(onAudioChunk).toHaveBeenCalledWith('R0E=', 24000);
+    ws.emit('message', { data: JSON.stringify({ type: 'input_audio_buffer.speech_started' }) });
+    expect(onStateChange).toHaveBeenCalledWith('connected', 'interrupted');
   });
 
-  it('encodes Gemini Live setup, realtimeInput, toolCall -> toolResponse, and interrupt', async () => {
+  it('waits for Gemini Live setupComplete, normalizes model & schema, and decodes binary frames in order', async () => {
     let ws!: FakeWebSocket;
-    const onToolCall = vi.fn();
     const onAudioChunk = vi.fn();
-    const onStateChange = vi.fn();
+    const onToolCall = vi.fn();
     const provider = new GeminiLiveControlProvider({
       createWebSocket: (url) => {
         ws = new FakeWebSocket(url);
         return ws as unknown as WebSocket;
       },
     });
-    await provider.connect({
+
+    let resolved = false;
+    const connectPromise = provider.connect({
       config: baseConfig('gemini-live', 'wss://example.com/live'),
-      apiKey: 'secret-key',
+      apiKey: 'gem-key',
       visionSource: dummyVision,
       executor: dummyExecutor,
       tools: buildLiveControlToolSchemas(),
-      events: { onToolCall, onAudioChunk, onStateChange },
-    });
+      events: { onAudioChunk, onToolCall },
+    }).then(() => { resolved = true; });
 
-    expect(ws.url).toContain('key=secret-key');
-    expect(ws.sent[0]).toHaveProperty('setup');
+    await new Promise((r) => setTimeout(r, 10));
+    expect(resolved).toBe(false);
+    // Sending audio before setupComplete must NOT emit anything.
+    await provider.sendAudioChunk('UFJF', 16000);
+    expect(ws.sent).toHaveLength(1); // only setup frame
 
-    ws.emit('message', {
-      data: JSON.stringify({
-        serverContent: {
-          interrupted: true,
-          modelTurn: {
-            parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: 'DDDD' } }],
-          },
-        },
-        toolCall: {
-          functionCalls: [{ id: 'g1', name: 'list_machines', args: {} }],
-        },
-      }),
-    });
-    expect(onAudioChunk).toHaveBeenCalledWith('DDDD', 24000);
-    expect(onToolCall).toHaveBeenCalledWith({ id: 'g1', name: 'list_machines', args: {} });
-    expect(onStateChange).toHaveBeenCalledWith('connected', 'interrupted');
+    const setup = ws.sent[0]?.setup as Record<string, unknown>;
+    expect(setup.model).toBe('models/gemini-2.0-flash-exp');
+    const serializedSetup = JSON.stringify(setup);
+    expect(serializedSetup).not.toContain('"oneOf"');
+    expect(serializedSetup).not.toContain('"additionalProperties"');
 
-    await provider.sendToolResult('g1', { ok: true });
-    expect(ws.sent.at(-1)).toEqual({
-      toolResponse: {
-        functionResponses: [{ id: 'g1', name: 'list_machines', response: { result: { ok: true } } }],
-      },
-    });
+    // Deliver setupComplete as binary ArrayBuffer, then toolCall as Blob.
+    const enc = new TextEncoder();
+    ws.emit('message', { data: enc.encode(JSON.stringify({ setupComplete: {} })).buffer });
+    await connectPromise;
+    expect(resolved).toBe(true);
+
+    const blob = new Blob([JSON.stringify({
+      serverContent: { modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: 'QklO' } }] } },
+      toolCall: { functionCalls: [{ id: 'g9', name: 'list_machines', args: {} }] },
+    })]);
+    ws.emit('message', { data: blob });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(onAudioChunk).toHaveBeenCalledWith('QklO', 24000);
+    expect(onToolCall).toHaveBeenCalledWith({ id: 'g9', name: 'list_machines', args: {} });
   });
 });

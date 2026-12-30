@@ -1,5 +1,12 @@
 /**
  * OpenAI Realtime / compatible WebSocket adapter for Live Control.
+ *
+ * - Authenticates via browser WebSocket subprotocol (`openai-insecure-api-key.<key>`)
+ *   since browsers cannot set custom `Authorization` headers on WS upgrade.
+ * - Requires an API key when connecting to `api.openai.com`.
+ * - Supports both GA (`response.output_audio.delta`, `response.output_audio_transcript.*`)
+ *   and beta (`response.audio.delta`, `response.audio_transcript.*`) events,
+ *   plus barge-in interruption on `input_audio_buffer.speech_started`.
  */
 import type {
   LiveControlExecutor,
@@ -12,7 +19,7 @@ import type {
 } from '@shared/live-control.js';
 
 export interface OpenAiRealtimeProviderOptions {
-  createWebSocket?: (url: string) => WebSocket;
+  createWebSocket?: (url: string, protocols?: string | string[]) => WebSocket;
 }
 
 const DEFAULT_INSTRUCTIONS = [
@@ -22,14 +29,23 @@ const DEFAULT_INSTRUCTIONS = [
   'Stop immediately on user interruption or human takeover.',
 ].join(' ');
 
-function normalizeEndpoint(endpointUrl: string, model: string): string {
+function normalizeEndpoint(endpointUrl: string, model: string): { url: string; hostname: string } {
   const parsed = new URL(endpointUrl);
   if (parsed.protocol === 'http:') parsed.protocol = 'ws:';
   else if (parsed.protocol === 'https:') parsed.protocol = 'wss:';
   if (!parsed.searchParams.has('model') && model) {
     parsed.searchParams.set('model', model);
   }
-  return parsed.toString();
+  return { url: parsed.toString(), hostname: parsed.hostname.toLowerCase() };
+}
+
+function buildSubprotocols(apiKey?: string): string[] {
+  const protocols = ['realtime'];
+  if (apiKey && apiKey.trim()) {
+    protocols.push(`openai-insecure-api-key.${apiKey.trim()}`);
+  }
+  protocols.push('openai-beta.realtime-v1');
+  return protocols;
 }
 
 function parseJsonSafe(raw: unknown): Record<string, unknown> | null {
@@ -48,14 +64,16 @@ export class OpenAiRealtimeLiveControlProvider implements LiveControlProvider {
   readonly id = 'openai-realtime';
   readonly providerType = 'openai-realtime' as const;
 
-  private readonly createWebSocket: (url: string) => WebSocket;
+  private readonly createWebSocket: (url: string, protocols?: string | string[]) => WebSocket;
   private ws: WebSocket | null = null;
   private events: LiveControlProviderEvents | undefined;
   private executor: LiveControlExecutor | null = null;
   private connected = false;
 
   constructor(options: OpenAiRealtimeProviderOptions = {}) {
-    this.createWebSocket = options.createWebSocket ?? ((url) => new WebSocket(url));
+    this.createWebSocket = options.createWebSocket ?? ((url, protocols) => (
+      protocols ? new WebSocket(url, protocols) : new WebSocket(url)
+    ));
   }
 
   private sendJson(payload: Record<string, unknown>): void {
@@ -68,18 +86,33 @@ export class OpenAiRealtimeLiveControlProvider implements LiveControlProvider {
     if (!msg) return;
     const type = typeof msg.type === 'string' ? msg.type : '';
 
-    if (type === 'response.audio.delta' && typeof msg.delta === 'string' && msg.delta.length > 0) {
+    if (
+      (type === 'response.audio.delta' || type === 'response.output_audio.delta')
+      && typeof msg.delta === 'string'
+      && msg.delta.length > 0
+    ) {
       this.events?.onAudioChunk?.(msg.delta, 24_000);
       return;
     }
 
-    if (type === 'response.audio_transcript.delta' && typeof msg.delta === 'string') {
+    if (
+      (type === 'response.audio_transcript.delta' || type === 'response.output_audio_transcript.delta')
+      && typeof msg.delta === 'string'
+    ) {
       this.events?.onTranscript?.('assistant', msg.delta, false);
       return;
     }
 
-    if (type === 'response.audio_transcript.done' && typeof msg.transcript === 'string') {
+    if (
+      (type === 'response.audio_transcript.done' || type === 'response.output_audio_transcript.done')
+      && typeof msg.transcript === 'string'
+    ) {
       this.events?.onTranscript?.('assistant', msg.transcript, true);
+      return;
+    }
+
+    if (type === 'input_audio_buffer.speech_started') {
+      this.events?.onStateChange?.('connected', 'interrupted');
       return;
     }
 
@@ -124,14 +157,21 @@ export class OpenAiRealtimeLiveControlProvider implements LiveControlProvider {
     this.executor = opts.executor;
     this.events?.onStateChange?.('connecting');
 
-    const url = normalizeEndpoint(opts.config.endpointUrl, opts.config.model);
+    const { url, hostname } = normalizeEndpoint(opts.config.endpointUrl, opts.config.model);
+    if (hostname === 'api.openai.com' && !opts.apiKey?.trim()) {
+      const err = new Error('api_key_required_for_endpoint');
+      this.events?.onStateChange?.('error', err.message);
+      throw err;
+    }
+
+    const protocols = buildSubprotocols(opts.apiKey);
     await new Promise<void>((resolve, reject) => {
-      const ws = this.createWebSocket(url);
+      const ws = this.createWebSocket(url, protocols);
       this.ws = ws;
       let settled = false;
 
       ws.addEventListener('open', () => {
-        if (settled) return;
+        if (settled || this.ws !== ws) return;
         settled = true;
         this.connected = true;
         this.sendJson({
@@ -156,10 +196,12 @@ export class OpenAiRealtimeLiveControlProvider implements LiveControlProvider {
       });
 
       ws.addEventListener('message', (event) => {
+        if (this.ws !== ws) return;
         this.handleMessage((event as MessageEvent).data);
       });
 
       ws.addEventListener('error', () => {
+        if (this.ws !== ws) return;
         const err = new Error('live_control_ws_error');
         this.events?.onError?.(err);
         if (!settled) {
@@ -170,6 +212,7 @@ export class OpenAiRealtimeLiveControlProvider implements LiveControlProvider {
       });
 
       ws.addEventListener('close', () => {
+        if (this.ws !== ws) return;
         const wasConnected = this.connected;
         this.connected = false;
         this.ws = null;

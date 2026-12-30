@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'preact/hooks';
+import { useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import { LIVE_CONTROL_VIEW_MODES, type LiveControlViewMode } from '@shared/live-control.js';
 import { getPcAppBridge } from '../native-platform.js';
@@ -9,15 +9,17 @@ import {
   useLiveControlTargets,
 } from '../lib/live-control/session-hub.js';
 
+function localizeReason(t: (key: string, params?: Record<string, string | number>) => string, raw: string): string {
+  const key = `live_control.reason_${raw}`;
+  const translated = t(key);
+  return translated === key ? t('live_control.reason_generic', { code: raw }) : translated;
+}
+
 export function LiveControlDock() {
   const { t } = useTranslation();
   const state = useLiveControlState();
-  const targetVersion = useLiveControlTargets();
+  const targets = useLiveControlTargets();
   const [logExpanded, setLogExpanded] = useState(false);
-
-  const targets = useMemo(() => (
-    state.open ? liveControlFleetRegistry.listTargets() : []
-  ), [state.open, targetVersion, state.focusedTargetId]);
 
   if (!state.open) return null;
 
@@ -91,7 +93,7 @@ export function LiveControlDock() {
           <option value="">{t('live_control.target_auto')}</option>
           {targets.map((target) => (
             <option key={target.id} value={target.id}>
-              {target.selector} {target.name}
+              {target.selector} {target.selector === '#0' && target.name === '#0' ? t('live_control.this_computer') : target.name}
             </option>
           ))}
         </select>
@@ -170,29 +172,52 @@ export function LiveControlDock() {
         </div>
       </div>
 
-      {state.viewMode === 'local' && !state.hasLocalTarget && (
+      {state.viewMode === 'local' && (
         <div class="live-control-banner is-info" role="status">
-          <span>{t('live_control.local_node_missing')}</span>
-          {canInstallLocalNode ? (
-            <button
-              type="button"
-              class="live-control-btn is-primary"
-              disabled={state.localNodeInstalling}
-              onClick={() => { void liveControlFleetRegistry.installLocalNode(); }}
-            >
-              {state.localNodeInstalling
-                ? t('live_control.local_node_installing')
-                : t('live_control.local_node_install')}
-            </button>
-          ) : (
-            <button
-              type="button"
-              class="live-control-btn"
-              onClick={() => liveControlSessionHub.setSettingsOpen(true)}
-            >
-              {t('live_control.local_node_select')}
-            </button>
-          )}
+          <span>
+            {!state.hasLocalTarget
+              ? t('live_control.local_node_missing')
+              : (state.localScreenActive
+                ? t('live_control.local_screen_active')
+                : t('live_control.local_screen_prompt'))}
+          </span>
+          <div class="live-control-banner-actions">
+            {!state.localScreenActive && (
+              <button
+                type="button"
+                class="live-control-btn is-primary"
+                onClick={() => { void liveControlSessionHub.requestLocalScreenShare(); }}
+              >
+                {t(state.localScreenDenied ? 'live_control.local_screen_retry' : 'live_control.local_screen_share')}
+              </button>
+            )}
+            {!state.hasLocalTarget && (canInstallLocalNode ? (
+              <button
+                type="button"
+                class="live-control-btn"
+                disabled={state.localNodeInstalling}
+                onClick={() => { void liveControlFleetRegistry.installLocalNode(); }}
+              >
+                {state.localNodeInstalling
+                  ? t('live_control.local_node_installing')
+                  : t('live_control.local_node_install')}
+              </button>
+            ) : (
+              <button
+                type="button"
+                class="live-control-btn"
+                onClick={() => liveControlSessionHub.setSettingsOpen(true)}
+              >
+                {t('live_control.local_node_select')}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {state.localNodeError && (
+        <div class="live-control-banner is-warning" role="alert">
+          <span>{t('live_control.local_node_install_failed', { reason: localizeReason(t, state.localNodeError) })}</span>
         </div>
       )}
 
@@ -200,7 +225,7 @@ export function LiveControlDock() {
         <div class="live-control-banner is-warning" role="alertdialog" aria-label={t('live_control.fleet_confirm_title')}>
           <div class="live-control-banner-copy">
             <strong>{t('live_control.fleet_confirm_title')}</strong>
-            <span>{state.pendingFleetConfirmation.summary}</span>
+            <span>{t(state.pendingFleetConfirmation.actionSummaryKey, state.pendingFleetConfirmation.actionSummaryParams)}</span>
           </div>
           <div class="live-control-banner-actions">
             <button
@@ -225,8 +250,8 @@ export function LiveControlDock() {
         <div class="live-control-banner is-muted" role="status">
           <span>
             {state.lastError
-              ? t('live_control.error_banner', { reason: state.lastError })
-              : t('live_control.fallback_banner', { reason: state.lastFallbackReason })}
+              ? t('live_control.error_banner', { reason: localizeReason(t, state.lastError) })
+              : t('live_control.fallback_banner', { reason: localizeReason(t, state.lastFallbackReason!) })}
           </span>
         </div>
       )}
@@ -254,12 +279,23 @@ export function LiveControlDock() {
               {state.actionLog.length === 0 ? (
                 <p class="live-control-muted">{t('live_control.empty_actions')}</p>
               ) : (
-                state.actionLog.slice(-16).map((entry) => (
-                  <div key={entry.id} class={`live-control-action-item${entry.ok ? '' : ' is-error'}`}>
-                    <span class="live-control-action-tool">{entry.tool}</span>
-                    <span class="live-control-action-summary">{entry.summary}</span>
-                  </div>
-                ))
+                state.actionLog.slice(-16).map((entry) => {
+                  const rawError = entry.summaryParams?.error;
+                  const params = entry.summaryParams
+                    ? {
+                        ...entry.summaryParams,
+                        ...(typeof rawError === 'string' && rawError
+                          ? { error: localizeReason(t, rawError) }
+                          : {}),
+                      }
+                    : undefined;
+                  return (
+                    <div key={entry.id} class={`live-control-action-item${entry.ok ? '' : ' is-error'}`}>
+                      <span class="live-control-action-tool">{t(`live_control.tool_${entry.tool}`, { defaultValue: entry.tool })}</span>
+                      <span class="live-control-action-summary">{t(entry.summaryKey, params)}</span>
+                    </div>
+                  );
+                })
               )}
             </div>
           </div>

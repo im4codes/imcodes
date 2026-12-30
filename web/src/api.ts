@@ -2040,6 +2040,16 @@ export function resolveScopedAccountUserId(path: string, explicitAccountUserId?:
           }
           resolved = _serverAccountOwners.get(serverId) ?? null;
         }
+      } else if (parts[2] === 'live-control' && parts[3] === 'computer-use') {
+        const serverId = url.searchParams.get('serverId')?.trim();
+        if (serverId) {
+          if (_activeServerScope && _activeServerScope.serverId === serverId) {
+            return _activeServerScope.accountUserId && _activeServerScope.accountUserId !== _expectedUserId
+              ? _activeServerScope.accountUserId
+              : null;
+          }
+          resolved = _serverAccountOwners.get(serverId) ?? _controlledNodeAccountOwners.get(serverId) ?? null;
+        }
       } else if (parts[2] === 'cloud-docs' && parts[3]) {
         if (parts[3] === 'folders' && parts[4]) {
           const folderId = safeDecodePathSegment(parts[4]);

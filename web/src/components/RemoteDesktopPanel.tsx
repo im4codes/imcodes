@@ -825,6 +825,7 @@ function WebRtcRemoteDesktopPanel({
     hostKey: panelHostKey,
     serverId: machine.serverId,
     nodeId: machine.nodeId,
+    accountUserId: machine.accountUserId ?? null,
     displayName: machine.displayName,
     os: machine.os ?? null,
     online: machine.online !== false,
@@ -833,7 +834,7 @@ function WebRtcRemoteDesktopPanel({
     controlMode: 'hybrid',
     getVideoElement: () => videoRef.current,
     getConnection: () => clientRef.current,
-  }), [machine.displayName, machine.execEnabled, machine.nodeId, machine.online, machine.os, machine.serverId, panelHostKey]);
+  }), [machine.accountUserId, machine.displayName, machine.execEnabled, machine.nodeId, machine.online, machine.os, machine.serverId, panelHostKey]);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const lastFrameCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);

@@ -1,5 +1,12 @@
 /**
  * Gemini Multimodal Live WebSocket adapter for Live Control.
+ *
+ * - Normalizes model resource name (`models/<id>`).
+ * - Sanitizes JSON Schema parameters (`const`, `oneOf`, `not`, `additionalProperties`)
+ *   so Gemini Live accepts all 6 shared Live Control tools cleanly.
+ * - Resolves `connect()` only after `setupComplete` arrives; blocks media streaming
+ *   before setup completes.
+ * - Handles string, `Blob`, and `ArrayBuffer` / typed-array WS frames strictly in order.
  */
 import type {
   LiveControlExecutor,
@@ -32,8 +39,80 @@ function normalizeEndpoint(endpointUrl: string, apiKey?: string): string {
   return parsed.toString();
 }
 
-function parseJsonSafe(raw: unknown): Record<string, unknown> | null {
-  if (typeof raw !== 'string') return null;
+function normalizeModelResourceName(model: string): string {
+  const trimmed = model.trim();
+  if (!trimmed) return 'models/gemini-2.0-flash-exp';
+  return trimmed.startsWith('models/') ? trimmed : `models/${trimmed}`;
+}
+
+function sanitizeGeminiSchema(raw: unknown): Record<string, unknown> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { type: 'object', properties: {} };
+  }
+  const src = raw as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+
+  if (typeof src.description === 'string') out.description = src.description;
+  if (src.const !== undefined) {
+    out.type = typeof src.const === 'string' ? 'string' : typeof src.const;
+    out.enum = [src.const];
+    return out;
+  }
+  if (Array.isArray(src.oneOf)) {
+    // Gemini Live schema subset doesn't support `oneOf`; collapse to broadest compatible description.
+    out.type = 'object';
+    if (!out.description) out.description = 'Flexible target or action payload.';
+    return out;
+  }
+  if (typeof src.type === 'string') out.type = src.type;
+  if (Array.isArray(src.enum)) out.enum = [...src.enum];
+  if (typeof src.minimum === 'number') out.minimum = src.minimum;
+  if (typeof src.maximum === 'number') out.maximum = src.maximum;
+  if (Array.isArray(src.required)) out.required = [...src.required];
+  if (src.items && typeof src.items === 'object') {
+    out.items = sanitizeGeminiSchema(src.items);
+  }
+  if (src.properties && typeof src.properties === 'object' && !Array.isArray(src.properties)) {
+    const props: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(src.properties as Record<string, unknown>)) {
+      props[k] = sanitizeGeminiSchema(v);
+    }
+    out.properties = props;
+  }
+  if (!out.type && out.properties) out.type = 'object';
+  return out;
+}
+
+async function decodeWsPayloadText(data: unknown): Promise<string | null> {
+  if (typeof data === 'string') return data;
+  if (data && typeof data === 'object') {
+    if (typeof (data as { text?: unknown }).text === 'function') {
+      return (data as Blob).text();
+    }
+    if (typeof (data as { arrayBuffer?: unknown }).arrayBuffer === 'function') {
+      const buf = await (data as Blob).arrayBuffer();
+      return new TextDecoder().decode(new Uint8Array(buf));
+    }
+    if (typeof FileReader !== 'undefined' && typeof Blob !== 'undefined' && data instanceof Blob) {
+      return new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+        reader.onerror = () => reject(reader.error ?? new Error('blob_read_failed'));
+        reader.readAsText(data);
+      });
+    }
+    if (data instanceof ArrayBuffer || Object.prototype.toString.call(data) === '[object ArrayBuffer]') {
+      return new TextDecoder().decode(new Uint8Array(data as ArrayBuffer));
+    }
+    if (ArrayBuffer.isView(data)) {
+      return new TextDecoder().decode(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+    }
+  }
+  return null;
+}
+
+function parseJsonSafe(raw: string | null): Record<string, unknown> | null {
+  if (!raw) return null;
   try {
     const parsed = JSON.parse(raw);
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
@@ -53,7 +132,11 @@ export class GeminiLiveControlProvider implements LiveControlProvider {
   private events: LiveControlProviderEvents | undefined;
   private executor: LiveControlExecutor | null = null;
   private connected = false;
+  private setupReady = false;
   private pendingCallNames = new Map<string, string>();
+  private messageQueue: Promise<void> = Promise.resolve();
+  private setupResolver: (() => void) | null = null;
+  private setupRejecter: ((err: Error) => void) | null = null;
 
   constructor(options: GeminiLiveProviderOptions = {}) {
     this.createWebSocket = options.createWebSocket ?? ((url) => new WebSocket(url));
@@ -64,9 +147,31 @@ export class GeminiLiveControlProvider implements LiveControlProvider {
     this.ws.send(JSON.stringify(payload));
   }
 
-  private handleMessage(data: unknown): void {
-    const msg = parseJsonSafe(data);
-    if (!msg) return;
+  private handleParsedMessage(msg: Record<string, unknown>): void {
+    if ('setupComplete' in msg) {
+      this.setupReady = true;
+      this.events?.onStateChange?.('connected');
+      const resolve = this.setupResolver;
+      this.setupResolver = null;
+      this.setupRejecter = null;
+      resolve?.();
+      return;
+    }
+
+    if (msg.error && typeof msg.error === 'object') {
+      const errObj = msg.error as Record<string, unknown>;
+      const errMsg = typeof errObj.message === 'string' ? errObj.message : 'gemini_live_error';
+      const err = new Error(errMsg);
+      this.events?.onError?.(err);
+      if (this.setupRejecter) {
+        const reject = this.setupRejecter;
+        this.setupResolver = null;
+        this.setupRejecter = null;
+        this.events?.onStateChange?.('error', errMsg);
+        reject(err);
+      }
+      return;
+    }
 
     const serverContent = msg.serverContent && typeof msg.serverContent === 'object'
       ? (msg.serverContent as Record<string, unknown>)
@@ -128,6 +233,18 @@ export class GeminiLiveControlProvider implements LiveControlProvider {
     }
   }
 
+  private enqueueIncoming(ws: WebSocket, raw: unknown): void {
+    this.messageQueue = this.messageQueue
+      .then(async () => {
+        if (this.ws !== ws) return;
+        const text = await decodeWsPayloadText(raw);
+        if (this.ws !== ws) return;
+        const msg = parseJsonSafe(text);
+        if (msg) this.handleParsedMessage(msg);
+      })
+      .catch(() => {});
+  }
+
   async connect(opts: {
     config: LiveControlProviderConfig;
     apiKey?: string;
@@ -138,21 +255,24 @@ export class GeminiLiveControlProvider implements LiveControlProvider {
   }): Promise<void> {
     this.events = opts.events;
     this.executor = opts.executor;
+    this.setupReady = false;
+    this.pendingCallNames.clear();
+    this.messageQueue = Promise.resolve();
     this.events?.onStateChange?.('connecting');
 
     const url = normalizeEndpoint(opts.config.endpointUrl, opts.apiKey);
     await new Promise<void>((resolve, reject) => {
       const ws = this.createWebSocket(url);
       this.ws = ws;
-      let settled = false;
+      this.setupResolver = resolve;
+      this.setupRejecter = reject;
 
       ws.addEventListener('open', () => {
-        if (settled) return;
-        settled = true;
+        if (this.ws !== ws) return;
         this.connected = true;
         this.sendJson({
           setup: {
-            model: opts.config.model,
+            model: normalizeModelResourceName(opts.config.model),
             systemInstruction: {
               parts: [{ text: DEFAULT_SYSTEM_INSTRUCTION }],
             },
@@ -170,38 +290,44 @@ export class GeminiLiveControlProvider implements LiveControlProvider {
               functionDeclarations: opts.tools.map((tool) => ({
                 name: tool.name,
                 description: tool.description,
-                parameters: tool.parameters,
+                parameters: sanitizeGeminiSchema(tool.parameters),
               })),
             }],
           },
         });
-        this.events?.onStateChange?.('connected');
-        resolve();
       });
 
       ws.addEventListener('message', (event) => {
-        this.handleMessage((event as MessageEvent).data);
+        if (this.ws !== ws) return;
+        this.enqueueIncoming(ws, (event as MessageEvent).data);
       });
 
       ws.addEventListener('error', () => {
+        if (this.ws !== ws) return;
         const err = new Error('live_control_ws_error');
         this.events?.onError?.(err);
-        if (!settled) {
-          settled = true;
+        if (this.setupRejecter) {
+          const rej = this.setupRejecter;
+          this.setupResolver = null;
+          this.setupRejecter = null;
           this.events?.onStateChange?.('error', err.message);
-          reject(err);
+          rej(err);
         }
       });
 
       ws.addEventListener('close', () => {
+        if (this.ws !== ws) return;
         const wasConnected = this.connected;
         this.connected = false;
+        this.setupReady = false;
         this.ws = null;
-        if (!settled) {
-          settled = true;
-          const err = new Error('live_control_ws_closed_before_open');
+        if (this.setupRejecter) {
+          const rej = this.setupRejecter;
+          this.setupResolver = null;
+          this.setupRejecter = null;
+          const err = new Error('live_control_ws_closed_before_setup');
           this.events?.onStateChange?.('error', err.message);
-          reject(err);
+          rej(err);
           return;
         }
         if (wasConnected) {
@@ -212,6 +338,7 @@ export class GeminiLiveControlProvider implements LiveControlProvider {
   }
 
   async sendAudioChunk(pcmBase64: string, sampleRate: number): Promise<void> {
+    if (!this.setupReady) return;
     this.sendJson({
       realtimeInput: {
         mediaChunks: [{
@@ -223,6 +350,7 @@ export class GeminiLiveControlProvider implements LiveControlProvider {
   }
 
   async sendVisionFrame(frame: LiveVisionFrame): Promise<void> {
+    if (!this.setupReady) return;
     this.sendJson({
       realtimeInput: {
         mediaChunks: [{
@@ -234,6 +362,7 @@ export class GeminiLiveControlProvider implements LiveControlProvider {
   }
 
   async sendToolResult(callId: string, result: unknown): Promise<void> {
+    if (!this.setupReady) return;
     const name = this.pendingCallNames.get(callId);
     this.pendingCallNames.delete(callId);
     this.sendJson({
@@ -248,6 +377,7 @@ export class GeminiLiveControlProvider implements LiveControlProvider {
   }
 
   async sendText(text: string): Promise<void> {
+    if (!this.setupReady) return;
     this.sendJson({
       clientContent: {
         turns: [{ role: 'user', parts: [{ text }] }],
@@ -257,6 +387,7 @@ export class GeminiLiveControlProvider implements LiveControlProvider {
   }
 
   async interrupt(): Promise<void> {
+    if (!this.setupReady) return;
     this.sendJson({
       clientContent: {
         turns: [],
@@ -267,7 +398,14 @@ export class GeminiLiveControlProvider implements LiveControlProvider {
 
   async disconnect(): Promise<void> {
     this.connected = false;
+    this.setupReady = false;
     this.pendingCallNames.clear();
+    if (this.setupRejecter) {
+      const rej = this.setupRejecter;
+      this.setupResolver = null;
+      this.setupRejecter = null;
+      rej(new Error('live_control_disconnected'));
+    }
     const ws = this.ws;
     this.ws = null;
     if (ws) {
