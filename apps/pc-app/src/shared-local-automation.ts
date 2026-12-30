@@ -1,8 +1,8 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { compileSharedTsToStandaloneCjs } from './shared-cjs-bundle.ts';
 import type {
   LOCAL_AUTOMATION_DEFAULTS as SharedLocalAutomationDefaultsMap,
   PC_APP_LOCAL_AUTOMATION_CHANNELS as SharedLocalAutomationChannelsMap,
@@ -101,10 +101,6 @@ interface CompiledSharedLocalAutomationResult {
 let cachedValues: SharedLocalAutomationValues | null = null;
 let cachedCreateDefaultConfig: (() => LocalAutomationConfig) | null = null;
 let cachedCreateDefaultBluetoothConfig: (() => LocalAutomationBluetoothConfig) | null = null;
-const compiledSourceCache = new Map<
-  string,
-  { mtimeMs: number; size: number; result: CompiledSharedLocalAutomationResult }
->();
 
 function resolveSharedSourcePath(explicitPath?: string): string | null {
   if (explicitPath) {
@@ -181,60 +177,24 @@ function compileSharedLocalAutomationFromSharedTs(sharedSourcePath?: string): Co
   if (!sourcePath) {
     throw new Error('Unable to locate shared/local-automation.ts');
   }
-  const absSourcePath = path.resolve(sourcePath);
-  const stat = statSync(absSourcePath);
-  const cached = compiledSourceCache.get(absSourcePath);
-  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
-    return cached.result;
+  const bundled = compileSharedTsToStandaloneCjs<RawSharedLocalAutomationModule>({
+    sourcePath,
+    emitDts: true,
+    tempPrefix: 'imcodes-local-automation-shared-',
+  });
+  if (
+    typeof bundled.loaded.createDefaultLocalAutomationConfig !== 'function'
+    || typeof bundled.loaded.createDefaultBluetoothConfig !== 'function'
+  ) {
+    throw new Error(`Missing default factory functions in ${sourcePath}`);
   }
-  const req = createRequire(import.meta.url);
-  const ts = req('typescript') as typeof import('typescript');
-  const sharedDir = path.dirname(sourcePath);
-  const baseName = path.basename(sourcePath, '.ts');
-  const tempDir = mkdtempSync(path.join(tmpdir(), 'imcodes-local-automation-shared-'));
-  try {
-    const program = ts.createProgram([sourcePath], {
-      module: ts.ModuleKind.CommonJS,
-      moduleResolution: ts.ModuleResolutionKind.Node10,
-      target: ts.ScriptTarget.ES2022,
-      rootDir: sharedDir,
-      outDir: tempDir,
-      resolveJsonModule: true,
-      declaration: true,
-      esModuleInterop: true,
-      skipLibCheck: true,
-    });
-    const emitResult = program.emit();
-    const compiledEntry = path.join(tempDir, `${baseName}.js`);
-    const compiledDts = path.join(tempDir, `${baseName}.d.ts`);
-    if (emitResult.emitSkipped || !existsSync(compiledEntry) || !existsSync(compiledDts)) {
-      throw new Error(`Failed to compile ${sourcePath}`);
-    }
-    writeFileSync(path.join(tempDir, 'package.json'), JSON.stringify({ type: 'commonjs' }), 'utf8');
-    const cjsContent = readFileSync(compiledEntry, 'utf8');
-    const loaded = createRequire(path.join(tempDir, 'package.json'))(`./${path.basename(compiledEntry)}`) as RawSharedLocalAutomationModule;
-    if (
-      typeof loaded.createDefaultLocalAutomationConfig !== 'function'
-      || typeof loaded.createDefaultBluetoothConfig !== 'function'
-    ) {
-      throw new Error(`Missing default factory functions in ${sourcePath}`);
-    }
-    const result: CompiledSharedLocalAutomationResult = {
-      values: parseSharedPayload(loaded, sourcePath),
-      cjsContent,
-      dtsContent: readFileSync(compiledDts, 'utf8'),
-      createDefaultLocalAutomationConfig: loaded.createDefaultLocalAutomationConfig,
-      createDefaultBluetoothConfig: loaded.createDefaultBluetoothConfig,
-    };
-    compiledSourceCache.set(absSourcePath, {
-      mtimeMs: stat.mtimeMs,
-      size: stat.size,
-      result,
-    });
-    return result;
-  } finally {
-    rmSync(tempDir, { recursive: true, force: true });
-  }
+  return {
+    values: parseSharedPayload(bundled.loaded, sourcePath),
+    cjsContent: bundled.cjsContent,
+    dtsContent: bundled.dtsContent!,
+    createDefaultLocalAutomationConfig: bundled.loaded.createDefaultLocalAutomationConfig,
+    createDefaultBluetoothConfig: bundled.loaded.createDefaultBluetoothConfig,
+  };
 }
 
 export function writePcAppSharedLocalAutomationJson({

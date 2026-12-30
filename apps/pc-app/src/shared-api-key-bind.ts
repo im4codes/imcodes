@@ -1,8 +1,7 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { compileSharedTsToStandaloneCjs } from './shared-cjs-bundle.ts';
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_SHARED_API_KEY_BIND_JSON_PATH = path.join(THIS_DIR, 'shared-api-key-bind.json');
@@ -14,10 +13,6 @@ export interface SharedApiKeyBindValues {
 }
 
 let cachedValues: SharedApiKeyBindValues | null = null;
-const compiledSourceCache = new Map<
-  string,
-  { mtimeMs: number; size: number; result: SharedApiKeyBindValues }
->();
 
 interface SharedApiKeyBindJsonPayload {
   API_KEY_SCOPE_BIND_ONLY?: unknown;
@@ -85,56 +80,11 @@ export function loadSharedApiKeyBindFromSharedTs(sharedSourcePath?: string): Sha
   if (!sourcePath) {
     throw new Error('Unable to locate shared/api-key-bind.ts');
   }
-  const absSourcePath = path.resolve(sourcePath);
-  const stat = statSync(absSourcePath);
-  const cached = compiledSourceCache.get(absSourcePath);
-  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
-    return cached.result;
-  }
-
-  const req = createRequire(import.meta.url);
-  const ts = req('typescript') as typeof import('typescript');
-  const sharedDir = path.dirname(sourcePath);
-  const tempDir = mkdtempSync(path.join(tmpdir(), 'imcodes-pc-app-shared-'));
-  try {
-    const program = ts.createProgram([sourcePath], {
-      module: ts.ModuleKind.CommonJS,
-      moduleResolution: ts.ModuleResolutionKind.Node10,
-      target: ts.ScriptTarget.ES2022,
-      rootDir: sharedDir,
-      outDir: tempDir,
-      resolveJsonModule: true,
-      esModuleInterop: true,
-      skipLibCheck: true,
-    });
-    const emitResult = program.emit();
-    const compiledEntry = path.join(tempDir, `${path.basename(sourcePath, '.ts')}.js`);
-    if (emitResult.emitSkipped || !existsSync(compiledEntry)) {
-      throw new Error(`Failed to compile ${sourcePath}`);
-    }
-    for (const sourceFile of program.getSourceFiles()) {
-      if (!sourceFile.fileName.endsWith('.json')) continue;
-      const rel = path.relative(sharedDir, sourceFile.fileName);
-      if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) continue;
-      const destPath = path.join(tempDir, rel);
-      if (!existsSync(destPath)) {
-        mkdirSync(path.dirname(destPath), { recursive: true });
-        writeFileSync(destPath, readFileSync(sourceFile.fileName));
-      }
-    }
-    const tempPkgPath = path.join(tempDir, 'package.json');
-    writeFileSync(tempPkgPath, JSON.stringify({ type: 'commonjs' }), 'utf8');
-    const loaded = createRequire(tempPkgPath)(`./${path.basename(compiledEntry)}`) as SharedApiKeyBindJsonPayload;
-    const result = parseSharedApiKeyBindPayload(loaded, sourcePath);
-    compiledSourceCache.set(absSourcePath, {
-      mtimeMs: stat.mtimeMs,
-      size: stat.size,
-      result,
-    });
-    return result;
-  } finally {
-    rmSync(tempDir, { recursive: true, force: true });
-  }
+  const bundled = compileSharedTsToStandaloneCjs<SharedApiKeyBindJsonPayload>({
+    sourcePath,
+    tempPrefix: 'imcodes-pc-app-shared-',
+  });
+  return parseSharedApiKeyBindPayload(bundled.loaded, sourcePath);
 }
 
 export function loadApiKeyScopeBindOnlyFromSharedTs(sharedSourcePath?: string): string {

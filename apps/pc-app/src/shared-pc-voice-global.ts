@@ -1,8 +1,8 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { compileSharedTsToStandaloneCjs } from './shared-cjs-bundle.ts';
 import type {
   GLOBAL_VOICE_IPC_CHANNELS as SharedGlobalVoiceIpcChannelsMap,
   GlobalVoiceDictationAck,
@@ -50,10 +50,6 @@ interface CompiledSharedPcVoiceGlobalResult {
 
 let cachedValues: SharedPcVoiceGlobalValues | null = null;
 let cachedNormalizer: ((raw: unknown) => GlobalVoiceEnginePreference) | null = null;
-const compiledSourceCache = new Map<
-  string,
-  { mtimeMs: number; size: number; result: CompiledSharedPcVoiceGlobalResult }
->();
 
 function resolveSharedSourcePath(explicitPath?: string): string | null {
   if (explicitPath) {
@@ -111,56 +107,20 @@ function compileSharedPcVoiceGlobalFromSharedTs(sharedSourcePath?: string): Comp
   if (!sourcePath) {
     throw new Error('Unable to locate shared/pc-voice-global.ts');
   }
-  const absSourcePath = path.resolve(sourcePath);
-  const stat = statSync(absSourcePath);
-  const cached = compiledSourceCache.get(absSourcePath);
-  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
-    return cached.result;
+  const bundled = compileSharedTsToStandaloneCjs<RawSharedPcVoiceGlobalModule>({
+    sourcePath,
+    emitDts: true,
+    tempPrefix: 'imcodes-pc-voice-global-shared-',
+  });
+  if (typeof bundled.loaded.normalizeGlobalVoiceEnginePreference !== 'function') {
+    throw new Error(`Missing normalizeGlobalVoiceEnginePreference in ${sourcePath}`);
   }
-  const req = createRequire(import.meta.url);
-  const ts = req('typescript') as typeof import('typescript');
-  const sharedDir = path.dirname(sourcePath);
-  const baseName = path.basename(sourcePath, '.ts');
-  const tempDir = mkdtempSync(path.join(tmpdir(), 'imcodes-pc-voice-global-shared-'));
-  try {
-    const program = ts.createProgram([sourcePath], {
-      module: ts.ModuleKind.CommonJS,
-      moduleResolution: ts.ModuleResolutionKind.Node10,
-      target: ts.ScriptTarget.ES2022,
-      rootDir: sharedDir,
-      outDir: tempDir,
-      resolveJsonModule: true,
-      declaration: true,
-      esModuleInterop: true,
-      skipLibCheck: true,
-    });
-    const emitResult = program.emit();
-    const compiledEntry = path.join(tempDir, `${baseName}.js`);
-    const compiledDts = path.join(tempDir, `${baseName}.d.ts`);
-    if (emitResult.emitSkipped || !existsSync(compiledEntry) || !existsSync(compiledDts)) {
-      throw new Error(`Failed to compile ${sourcePath}`);
-    }
-    writeFileSync(path.join(tempDir, 'package.json'), JSON.stringify({ type: 'commonjs' }), 'utf8');
-    const cjsContent = readFileSync(compiledEntry, 'utf8');
-    const loaded = createRequire(path.join(tempDir, 'package.json'))(`./${path.basename(compiledEntry)}`) as RawSharedPcVoiceGlobalModule;
-    if (typeof loaded.normalizeGlobalVoiceEnginePreference !== 'function') {
-      throw new Error(`Missing normalizeGlobalVoiceEnginePreference in ${sourcePath}`);
-    }
-    const result: CompiledSharedPcVoiceGlobalResult = {
-      values: parseSharedPayload(loaded, sourcePath),
-      cjsContent,
-      dtsContent: readFileSync(compiledDts, 'utf8'),
-      normalizeGlobalVoiceEnginePreference: loaded.normalizeGlobalVoiceEnginePreference,
-    };
-    compiledSourceCache.set(absSourcePath, {
-      mtimeMs: stat.mtimeMs,
-      size: stat.size,
-      result,
-    });
-    return result;
-  } finally {
-    rmSync(tempDir, { recursive: true, force: true });
-  }
+  return {
+    values: parseSharedPayload(bundled.loaded, sourcePath),
+    cjsContent: bundled.cjsContent,
+    dtsContent: bundled.dtsContent!,
+    normalizeGlobalVoiceEnginePreference: bundled.loaded.normalizeGlobalVoiceEnginePreference,
+  };
 }
 
 export function loadSharedPcVoiceGlobalFromSharedTs(sharedSourcePath?: string): SharedPcVoiceGlobalValues {

@@ -9,6 +9,7 @@
     "strict": true,
     "noUnusedLocals": true,
     "noImplicitReturns": true,
+    "rewriteRelativeImportExtensions": true,
     "esModuleInterop": true,
     "skipLibCheck": true,
     "resolveJsonModule": true,
