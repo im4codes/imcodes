@@ -1,5 +1,5 @@
 -- imcodes:no-transaction
--- 176_cloud_doc_vector_index.sql
+-- 177_cloud_doc_vector_index.sql
 -- Cloud Docs structured body chunks, 384-dim pgvector column, and incremental
 -- index tracking columns on cloud_docs.
 --

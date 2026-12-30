@@ -617,11 +617,11 @@ function createFakeEnv() {
   return { db, storage, folders, docs, chunks, shares, blobs, pinnedKeys, advisoryLockCalls, addDoc, deleteDocCascade };
 }
 
-describe('migration 176 lint', () => {
+describe('migration 177 lint', () => {
   it('passes zero-downtime migration lint and forbids global HNSW index', async () => {
-    const path = resolve(import.meta.dirname, '../src/db/migrations/176_cloud_doc_vector_index.sql');
+    const path = resolve(import.meta.dirname, '../src/db/migrations/177_cloud_doc_vector_index.sql');
     const sql = await readFile(path, 'utf8');
-    const result = lintMigrationSql('176_cloud_doc_vector_index.sql', sql);
+    const result = lintMigrationSql('177_cloud_doc_vector_index.sql', sql);
     expect(result.violations).toEqual([]);
     expect(sql).toContain('CREATE TABLE IF NOT EXISTS cloud_doc_chunks');
     expect(sql).toContain('ON DELETE CASCADE');
