@@ -3,6 +3,7 @@ import type {
   LocalAutomationPhoneKeywordRule,
   LocalAutomationRuleStatus,
 } from '@shared/local-automation.js';
+import { ChevronIcon, ScanTextIcon, WarningIcon } from './local-automation/LocalAutomationIcons.js';
 
 export interface LocalAutomationRuleInspectorProps {
   rule: LocalAutomationPhoneKeywordRule;
@@ -40,6 +41,7 @@ export function LocalAutomationRuleInspector({
   const totalHits = typeof status?.lastScanTotalHits === 'number'
     ? status.lastScanTotalHits
     : hits.length;
+  const matchedCount = hits.filter((h) => h.matched).length;
   const truncated = totalHits > hits.length;
   const sourceLabel = status?.lastSource === 'ui_text'
     ? t('local_automation.inspector_source_ui_text')
@@ -51,17 +53,30 @@ export function LocalAutomationRuleInspector({
     : '--';
 
   return (
-    <div class="la-inspector">
+    <div class={`la-inspector ${open ? 'is-open' : ''}`}>
       <button
         type="button"
-        class="settings-btn-secondary la-chip-btn la-inspector-toggle"
+        class="la-inspector-toggle"
         data-testid={`la-inspector-toggle-${rule.id}`}
         aria-expanded={open}
         onClick={() => setOpen((prev) => !prev)}
       >
-        {open
-          ? t('local_automation.inspector_hide')
-          : t('local_automation.inspector_show')}
+        <span class="la-inspector-toggle-left">
+          <ChevronIcon size={13} class="la-inspector-chevron" />
+          <ScanTextIcon size={13} />
+          <span>
+            {open
+              ? t('local_automation.inspector_hide')
+              : t('local_automation.inspector_show')}
+          </span>
+        </span>
+        <span class="la-inspector-toggle-right">
+          {totalHits > 0 && (
+            <span class={`la-inspector-count-badge ${matchedCount > 0 ? 'is-matched' : ''}`}>
+              {totalHits}
+            </span>
+          )}
+        </span>
       </button>
 
       {open && (
@@ -70,44 +85,45 @@ export function LocalAutomationRuleInspector({
           data-testid={`la-inspector-body-${rule.id}`}
         >
           <div class="la-inspector-meta">
-            <span class="la-pill">
+            <span class="la-inspector-meta-chip la-tabular">
               {t('local_automation.inspector_last_scan', { time: scanTime })}
             </span>
-            <span class="la-pill">
+            <span class="la-inspector-meta-chip is-source">
               {t('local_automation.inspector_source', { source: sourceLabel })}
             </span>
-            <span class="la-pill">
+            <span class="la-inspector-meta-chip">
               {t('local_automation.inspector_orientation', {
                 orientation: t(orientationLabelKey(status?.lastOrientation)),
               })}
             </span>
-            <span class="la-pill">
+            <span class="la-inspector-meta-chip la-tabular">
               {t('local_automation.inspector_hit_count', { count: totalHits })}
             </span>
           </div>
 
           {status?.lastError && (
-            <p class="la-error-text" data-testid={`la-inspector-error-${rule.id}`}>
-              {t('local_automation.rule_last_error', { error: status.lastError })}
-            </p>
+            <div class="la-inspector-alert is-err" data-testid={`la-inspector-error-${rule.id}`}>
+              <WarningIcon size={13} />
+              <span>{t('local_automation.rule_last_error', { error: status.lastError })}</span>
+            </div>
           )}
           {!status?.lastError && status?.lastActionDetail && (
-            <p
-              class={status.lastActionOk === false ? 'la-error-text' : 'la-muted'}
+            <div
+              class={`la-inspector-alert ${status.lastActionOk === false ? 'is-err' : 'is-info'}`}
               data-testid={`la-inspector-action-${rule.id}`}
             >
-              {t('local_automation.inspector_last_action', { detail: status.lastActionDetail })}
-            </p>
+              <span>{t('local_automation.inspector_last_action', { detail: status.lastActionDetail })}</span>
+            </div>
           )}
 
           {truncated && (
-            <p class="la-muted" data-testid={`la-inspector-truncated-${rule.id}`}>
+            <p class="la-inspector-truncated la-tabular" data-testid={`la-inspector-truncated-${rule.id}`}>
               {t('local_automation.inspector_truncated', { shown: hits.length, total: totalHits })}
             </p>
           )}
 
           {hits.length === 0 ? (
-            <p class="la-muted">{t('local_automation.inspector_empty')}</p>
+            <div class="la-inspector-empty">{t('local_automation.inspector_empty')}</div>
           ) : (
             <ul class="la-inspector-list">
               {hits.map((entry, idx) => (
@@ -117,7 +133,7 @@ export function LocalAutomationRuleInspector({
                   data-matched={entry.matched ? 'true' : 'false'}
                 >
                   <span class="la-inspector-text">{entry.text}</span>
-                  <span class="la-inspector-bbox">{formatBbox(entry.bbox)}</span>
+                  <code class="la-inspector-bbox">{formatBbox(entry.bbox)}</code>
                 </li>
               ))}
             </ul>

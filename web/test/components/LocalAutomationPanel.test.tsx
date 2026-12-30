@@ -485,4 +485,29 @@ describe('LocalAutomationPanel', () => {
     expect(matchedItems).toHaveLength(1);
     expect(matchedItems[0].textContent).toContain('Continue now');
   });
+
+  it('keeps dark/light visual styling, accessible pill switches, signal bars, QR quiet-zone frame, and responsive rules intact', async () => {
+    const darkCss = readFileSync(path.resolve(__dirname, '../../src/styles/22-local-automation.css'), 'utf8');
+    const lightCss = readFileSync(path.resolve(__dirname, '../../src/styles/light/13-local-automation.css'), 'utf8');
+    expect(darkCss).toContain('.la-switch-label input[type="checkbox"]');
+    expect(darkCss).toContain('.la-pair-qr-frame');
+    expect(darkCss).toContain('@media (max-width: 640px)');
+    expect(darkCss).not.toMatch(/\.la-rule-card:hover\s*\{\s*border-color:/);
+    expect(lightCss).toContain('html[data-theme="light"] .la-card');
+    expect(lightCss).toContain('html[data-theme="light"] .la-inspector-body');
+    expect(lightCss).toContain('html[data-theme="light"] .la-pair-qr-frame');
+    expect(lightCss).not.toMatch(/\.la-rule-card:hover\s*\{\s*border-color:/);
+
+    const bridge = makeMockBridge(makeBaseState());
+    const { container } = render(h(LocalAutomationPanel, { bridgeOverride: bridge }));
+    await waitFor(() => {
+      expect(screen.getByText('Pixel Watch')).toBeTruthy();
+    });
+    expect(container.querySelectorAll('.la-signal-bars .la-signal-bar.is-on')).toHaveLength(4);
+    expect(container.querySelector('.la-switch-label input[type="checkbox"]')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('la-generate-pair-qr-btn'));
+    await waitFor(() => {
+      expect(container.querySelector('.la-pair-qr-frame svg')).toBeTruthy();
+    });
+  });
 });
