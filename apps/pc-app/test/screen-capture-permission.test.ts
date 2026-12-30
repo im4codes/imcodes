@@ -308,4 +308,94 @@ describe('macOS screen recording permission registration', () => {
     expect(order).toEqual(['register', `open:${MAC_SCREEN_CAPTURE_SETTINGS_URL}`]);
     await shell.dispose();
   });
+
+  it.each(['server_selected', 'stop', 'dispose'] as const)(
+    'cancels in-flight screenshot, recording, and settings permission waits when %s occurs before probe settles',
+    async (trigger) => {
+      let status: PcCapturePermissionStatus = 'denied';
+      let resolveProbe!: () => void;
+      const overlayFactory = vi.fn(() => createFakeOverlay());
+      const openExternalUrl = vi.fn(async () => {});
+      const sendToRenderer = vi.fn();
+      let currentOrigin = 'https://a.im.codes';
+
+      const ctrl = createPcAppScreenCaptureController({
+        platform: 'darwin',
+        userDataDir: tmpDir,
+        isTrustedSender: () => true,
+        getActiveScope: () => ({ origin: currentOrigin, accountUserId: 'u1', rendererEpoch: 1 }),
+        getScreenPermissionStatus: () => status,
+        requestScreenPermissionRegistration: () =>
+          new Promise<void>((resolve) => {
+            resolveProbe = resolve;
+          }),
+        openExternalUrl,
+        sendToRenderer,
+        overlayFactory,
+      });
+
+      const shotPromise = ctrl.startScreenshot();
+      const recPromise = ctrl.startRecording();
+      const settingsPromise = ctrl.openPermissionSettings();
+
+      if (trigger === 'server_selected') {
+        currentOrigin = 'https://b.im.codes';
+        ctrl.onActiveScopeChanged('server_selected');
+      } else if (trigger === 'stop') {
+        ctrl.stop();
+      } else {
+        ctrl.dispose();
+      }
+
+      // Even if permission turns granted as the old probe completes, stale requests must abort.
+      status = 'granted';
+      resolveProbe();
+
+      const [shotRes, recRes] = await Promise.all([shotPromise, recPromise, settingsPromise]);
+      expect(shotRes).toMatchObject({ ok: false, error: 'scope_changed' });
+      expect(recRes).toMatchObject({ ok: false, error: 'scope_changed' });
+      expect(overlayFactory).not.toHaveBeenCalled();
+      expect(openExternalUrl).not.toHaveBeenCalled();
+
+      // Same-scope subsequent request succeeds and opens overlay normally.
+      if (trigger !== 'dispose') {
+        const nextShot = await ctrl.startScreenshot();
+        expect(nextShot.ok).toBe(true);
+        expect(overlayFactory).toHaveBeenCalledTimes(1);
+      }
+      ctrl.dispose();
+    },
+  );
+
+  it('cancels in-flight capture commands when active scope transitions from null to a bound server without calling onActiveScopeChanged', async () => {
+    let status: PcCapturePermissionStatus = 'denied';
+    let resolveProbe!: () => void;
+    let currentOrigin: string | null = null;
+    const overlayFactory = vi.fn(() => createFakeOverlay());
+    const ctrl = createPcAppScreenCaptureController({
+      platform: 'darwin',
+      userDataDir: tmpDir,
+      isTrustedSender: () => true,
+      getActiveScope: () => (
+        currentOrigin
+          ? { origin: currentOrigin, accountUserId: 'u1', rendererEpoch: 1 }
+          : null
+      ),
+      getScreenPermissionStatus: () => status,
+      requestScreenPermissionRegistration: () =>
+        new Promise<void>((resolve) => {
+          resolveProbe = resolve;
+        }),
+      overlayFactory,
+    });
+
+    const shotPromise = ctrl.startScreenshot();
+    currentOrigin = 'https://a.im.codes';
+    status = 'granted';
+    resolveProbe();
+
+    expect(await shotPromise).toMatchObject({ ok: false, error: 'scope_changed' });
+    expect(overlayFactory).not.toHaveBeenCalled();
+    ctrl.dispose();
+  });
 });

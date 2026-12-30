@@ -394,6 +394,17 @@ export function createPcAppScreenCaptureController(
     });
   }
 
+  function isCaptureCommandStale(
+    genAtStart: number,
+    scopeAtStart: PcCaptureTargetScope | null,
+  ): boolean {
+    if (genAtStart !== scopeGeneration) return true;
+    if (!deps.getActiveScope) return false;
+    const currentScope = getCurrentScope();
+    if (scopeAtStart === null && currentScope === null) return false;
+    return !scopesEqual(scopeAtStart, currentScope);
+  }
+
   async function ensureMacScreenPermission(): Promise<boolean> {
     if (platform !== 'darwin') return true;
     if (checkPermission() === 'granted') return true;
@@ -403,10 +414,14 @@ export function createPcAppScreenCaptureController(
 
   async function openPermissionSettings(): Promise<void> {
     if (platform !== 'darwin') return;
+    const genAtStart = scopeGeneration;
+    const scopeAtStart = getCurrentScope();
     if (checkPermission() !== 'granted') {
       await triggerMacScreenPermissionRegistration();
+      if (isCaptureCommandStale(genAtStart, scopeAtStart)) return;
       emitChanged();
     }
+    if (isCaptureCommandStale(genAtStart, scopeAtStart)) return;
     if (deps.openExternalUrl) {
       await deps.openExternalUrl(MAC_SCREEN_CAPTURE_SETTINGS_URL);
     }
@@ -1017,7 +1032,13 @@ export function createPcAppScreenCaptureController(
   }
 
   async function startScreenshot(): Promise<PcScreenCaptureCommandResult> {
-    if (!(await ensureMacScreenPermission())) {
+    const genAtStart = scopeGeneration;
+    const scopeAtStart = getCurrentScope();
+    const granted = await ensureMacScreenPermission();
+    if (isCaptureCommandStale(genAtStart, scopeAtStart)) {
+      return { ok: false, error: 'scope_changed', state: buildSnapshot() };
+    }
+    if (!granted) {
       lastError = 'screen_permission_denied';
       emitChanged();
       return { ok: false, error: 'screen_permission_denied', state: buildSnapshot() };
@@ -1030,10 +1051,16 @@ export function createPcAppScreenCaptureController(
     }
     try {
       await ctrl.openScreenshotOverlay();
+      if (isCaptureCommandStale(genAtStart, scopeAtStart)) {
+        return { ok: false, error: 'scope_changed', state: buildSnapshot() };
+      }
       lastError = null;
       emitChanged();
       return { ok: true, state: buildSnapshot() };
     } catch (err) {
+      if (isCaptureCommandStale(genAtStart, scopeAtStart)) {
+        return { ok: false, error: 'scope_changed', state: buildSnapshot() };
+      }
       const msg = err instanceof Error ? err.message : 'screenshot_failed';
       lastError = msg;
       emitChanged();
@@ -1042,7 +1069,13 @@ export function createPcAppScreenCaptureController(
   }
 
   async function startRecording(): Promise<PcScreenCaptureCommandResult> {
-    if (!(await ensureMacScreenPermission())) {
+    const genAtStart = scopeGeneration;
+    const scopeAtStart = getCurrentScope();
+    const granted = await ensureMacScreenPermission();
+    if (isCaptureCommandStale(genAtStart, scopeAtStart)) {
+      return { ok: false, error: 'scope_changed', state: buildSnapshot() };
+    }
+    if (!granted) {
       lastError = 'screen_permission_denied';
       emitChanged();
       return { ok: false, error: 'screen_permission_denied', state: buildSnapshot() };
@@ -1055,10 +1088,16 @@ export function createPcAppScreenCaptureController(
     }
     try {
       await ctrl.openRecordingOverlay();
+      if (isCaptureCommandStale(genAtStart, scopeAtStart)) {
+        return { ok: false, error: 'scope_changed', state: buildSnapshot() };
+      }
       lastError = null;
       emitChanged();
       return { ok: true, state: buildSnapshot() };
     } catch (err) {
+      if (isCaptureCommandStale(genAtStart, scopeAtStart)) {
+        return { ok: false, error: 'scope_changed', state: buildSnapshot() };
+      }
       const msg = err instanceof Error ? err.message : 'record_failed';
       lastError = msg;
       emitChanged();
@@ -1224,6 +1263,7 @@ export function createPcAppScreenCaptureController(
   };
 
   const stop = (): void => {
+    scopeGeneration += 1;
     unregisterShortcuts();
     overlay?.close();
     rejectPendingDeliveries('controller_stopped');
