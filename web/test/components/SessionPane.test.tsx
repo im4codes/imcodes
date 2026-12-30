@@ -1173,4 +1173,42 @@ describe('SessionPane', () => {
       activeThinkingTsMock = prevThinking;
     }
   });
+
+  it('keeps starter prompts enabled and sends/queues when connected=false and serverId is set', () => {
+    const fakeWs = {
+      connected: false,
+      targetsServer: (id: string) => id === 's1',
+      getExternalRelayOrigin: () => null,
+      getExplicitAccountUserId: () => null,
+      sendSessionCommand: vi.fn(() => { throw new Error('WebSocket not connected'); }),
+      sendSessionCommandUrgent: vi.fn(() => { throw new Error('WebSocket not connected'); }),
+      onMessage: vi.fn(() => () => {}),
+    } as any;
+    chatViewSpy.mockClear();
+    render(
+      <SessionPane
+        serverId="s1"
+        session={{
+          name: 'deck_test_brain',
+          project: 'test',
+          role: 'brain',
+          agentType: 'codex-sdk',
+          state: 'idle',
+          runtimeType: 'transport',
+          projectDir: '/tmp/test',
+        } as any}
+        sessions={[]}
+        subSessions={[]}
+        ws={fakeWs}
+        connected={false}
+        isActive={true}
+        viewMode="chat"
+        quickData={{} as any}
+      />,
+    );
+    const chatProps = chatViewSpy.mock.calls.at(-1)?.[0] as any;
+    expect(chatProps?.starterDisabled).toBe(false);
+    expect(typeof chatProps?.onStarterPrompt).toBe('function');
+    expect(chatProps.onStarterPrompt('Quick check while reconnecting')).toBe(true);
+  });
 });

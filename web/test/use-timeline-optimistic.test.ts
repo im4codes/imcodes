@@ -1047,7 +1047,7 @@ describe('useTimeline optimistic send flow', () => {
     expect(ref.current!.events[0].payload.failed).toBeFalsy();
   });
 
-  it('drops a timed-out duplicate when the same text is already confirmed', () => {
+  it('does not drop a pending send from a pre-existing text-only message, and reconciles on exact commandId echo', () => {
     const ref = { current: null as HookRef };
     const handlerBox = { fn: null as ((msg: ServerMessage) => void) | null };
     const { Probe } = captureHookRef(ref, handlerBox);
@@ -1059,7 +1059,7 @@ describe('useTimeline optimistic send flow', () => {
         event: {
           eventId: 'real-user-confirmed',
           sessionId: 'deck_opt_confirmed_dup',
-          ts: Date.now(),
+          ts: Date.now() - 1_000,
           epoch: 1,
           seq: 5,
           source: 'daemon',
@@ -1083,18 +1083,33 @@ describe('useTimeline optimistic send flow', () => {
         retryable: true,
       } as unknown as ServerMessage);
     });
-    // Advance past the auto-retry chain + the optimistic auto-fail timer so
-    // every code path that could mark/dedupe the bubble has had a chance to
-    // run. ack_timeout doesn't trigger the auto-retry, but the optimistic
-    // 90s timer might fire — when it tries to mark failed, the duplicate
-    // text + confirmed echo causes the optimistic to be removed instead.
     act(() => {
       vi.advanceTimersByTime(91_000);
     });
 
-    expect(ref.current!.events).toHaveLength(1);
-    expect(ref.current!.events[0].eventId).toBe('real-user-confirmed');
-    expect(ref.current!.events[0].payload.failed).toBeFalsy();
+    // Pre-existing text-only message MUST NOT swallow the new pending send.
+    expect(ref.current!.events).toHaveLength(2);
+    expect(ref.current!.events.find((e) => e.payload.commandId === 'cmd-confirmed-dup')?.payload.pending).toBe(true);
+
+    // Authoritative echo with matching commandId reconciles cleanly.
+    act(() => {
+      handlerBox.fn?.({
+        type: 'timeline.event',
+        event: {
+          eventId: 'real-user-confirmed-dup',
+          sessionId: 'deck_opt_confirmed_dup',
+          ts: Date.now(),
+          epoch: 1,
+          seq: 6,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'user.message',
+          payload: { text: 'already sent', commandId: 'cmd-confirmed-dup' },
+        },
+      } as unknown as ServerMessage);
+    });
+    expect(ref.current!.events.some((e) => e.eventId.startsWith('optimistic:'))).toBe(false);
+    expect(ref.current!.events.find((e) => e.eventId === 'real-user-confirmed-dup')?.payload.failed).toBeFalsy();
   });
 
   it('stays pending without flipping to red exclamation past 90s when offline/unacked', () => {
@@ -1898,7 +1913,11 @@ describe('useTimeline optimistic send flow', () => {
     expect(ref.current!.events[0].payload.failed).toBeFalsy();
 
     // Terminal HTTP 403 rejection DOES mark failed cleanly.
-    sendSessionViaHttpMock.mockRejectedValueOnce(Object.assign(new Error('API 403: forbidden'), { status: 403 }));
+    sendSessionViaHttpMock.mockImplementation((_srv: string, payload: Record<string, unknown>) => (
+      payload.commandId === 'cmd-retry-403'
+        ? Promise.reject(Object.assign(new Error('API 403: forbidden'), { status: 403 }))
+        : Promise.reject(new TypeError('Failed to fetch'))
+    ));
     act(() => {
       ref.current!.addOptimisticUserMessage('forbidden msg', 'cmd-retry-403');
     });
@@ -2730,5 +2749,70 @@ describe('useTimeline send spinner ends on the daemon receipt (tsk_cd_send_spinn
         askAnswerCommandId: 'cmd-merge-1',
       });
     });
+  });
+
+  it('never settles a pending send from a same-text echo with a different commandId or unrelated turn progress', () => {
+    const ref = { current: null as HookRef };
+    const handlerBox = { fn: null as ((msg: ServerMessage) => void) | null };
+    const { Probe } = captureHookRef(ref, handlerBox);
+    const sessionId = 'deck_opt_same_text_isolation';
+    render(h(Probe, { sessionId }));
+
+    // Existing authoritative message with identical text 'continue' but DIFFERENT commandId.
+    act(() => {
+      handlerBox.fn?.({
+        type: 'timeline.event',
+        event: {
+          eventId: 'evt-old-continue',
+          sessionId,
+          ts: Date.now() - 5_000,
+          epoch: 1,
+          seq: 1,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'user.message',
+          payload: { text: 'continue', commandId: 'cmd-old' },
+        },
+      } as unknown as ServerMessage);
+    });
+
+    // User sends a new 'continue' with commandId='cmd-new'.
+    act(() => {
+      ref.current!.addOptimisticUserMessage('continue', 'cmd-new');
+    });
+
+    // Transient daemon_offline arrives for cmd-new -> MUST stay pending (NOT swallowed by cmd-old!).
+    act(() => {
+      handlerBox.fn?.({
+        type: 'command.failed',
+        session: sessionId,
+        commandId: 'cmd-new',
+        reason: 'daemon_offline',
+      } as unknown as ServerMessage);
+    });
+    const pendingNew = ref.current!.events.find((e) => e.payload.commandId === 'cmd-new');
+    expect(pendingNew).toBeDefined();
+    expect(pendingNew?.payload.pending).toBe(true);
+    expect(pendingNew?.payload.failed).not.toBe(true);
+
+    // Unrelated idle/running progress event must NOT settle the unsent outbox entry either.
+    act(() => {
+      handlerBox.fn?.({
+        type: 'timeline.event',
+        event: {
+          eventId: 'evt-progress-idle',
+          sessionId,
+          ts: Date.now(),
+          epoch: 1,
+          seq: 2,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'session.state',
+          payload: { state: 'idle' },
+        },
+      } as unknown as ServerMessage);
+    });
+    const stillPending = ref.current!.events.find((e) => e.payload.commandId === 'cmd-new');
+    expect(stillPending?.payload.pending).toBe(true);
   });
 });

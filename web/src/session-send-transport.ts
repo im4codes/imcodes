@@ -78,7 +78,7 @@ export function dispatchSessionSend(
       }
       return 'ws';
     } catch (err) {
-      if (!serverId) throw err;
+      if (!serverId || isTerminalSessionSendError(err)) throw err;
       void sendSessionViaHttpOptionalScope(
         serverId,
         payload,

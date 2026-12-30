@@ -395,6 +395,12 @@ export function SessionPane({
       : undefined;
     const newCommandId = globalThis.crypto?.randomUUID?.()
       ?? `cmd-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    const retryScope = {
+      externalRelayOrigin,
+      accountUserId: ws?.getExplicitAccountUserId?.() ?? null,
+      serverId,
+      sessionName,
+    };
     try {
       // Retry replays the ORIGINAL send verbatim: `resendExtra` already carries
       // the alias A′ map resolved when the user first composed it, so we must
@@ -408,11 +414,11 @@ export function SessionPane({
       }, (err) => {
         markOptimisticFailed(newCommandId, formatSessionSendErrorMessage(err));
       }, () => {
-        markReconnectOutboxEntryHttpAccepted(newCommandId);
+        markReconnectOutboxEntryHttpAccepted(retryScope, newCommandId, ws);
       }, {
         ...(externalRelayOrigin !== undefined ? { externalRelayOrigin } : {}),
         onTransientHttpFailure: () => {
-          markReconnectOutboxEntryRetryable(newCommandId);
+          markReconnectOutboxEntryRetryable(retryScope, newCommandId, undefined, ws);
         },
       });
       requestActiveTimelineRefreshAfterUserAction();
@@ -654,6 +660,12 @@ export function SessionPane({
     starterSendInFlightRef.current = true;
     const commandId = globalThis.crypto?.randomUUID?.()
       ?? `cmd-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    const starterScope = {
+      externalRelayOrigin,
+      accountUserId: ws?.getExplicitAccountUserId?.() ?? null,
+      serverId,
+      sessionName,
+    };
     try {
       dispatchSessionSend(ws, serverId, {
         sessionName,
@@ -662,11 +674,11 @@ export function SessionPane({
       }, (err) => {
         markOptimisticFailed(commandId, formatSessionSendErrorMessage(err));
       }, () => {
-        markReconnectOutboxEntryHttpAccepted(commandId);
+        markReconnectOutboxEntryHttpAccepted(starterScope, commandId, ws);
       }, {
         ...(externalRelayOrigin !== undefined ? { externalRelayOrigin } : {}),
         onTransientHttpFailure: () => {
-          markReconnectOutboxEntryRetryable(commandId);
+          markReconnectOutboxEntryRetryable(starterScope, commandId, undefined, ws);
         },
       });
       addOptimisticUserMessage(trimmed, commandId);
@@ -680,6 +692,9 @@ export function SessionPane({
       return true;
     } catch (err) {
       if (isTerminalSessionSendError(err)) {
+        addOptimisticUserMessage(trimmed, commandId);
+        markOptimisticFailed(commandId, formatSessionSendErrorMessage(err));
+        scrollToBottom();
         if (starterTimerRef.current !== null) {
           window.clearTimeout(starterTimerRef.current);
           starterTimerRef.current = null;
@@ -688,14 +703,10 @@ export function SessionPane({
         return false;
       }
       enqueueReconnectOutboxEntry({
-        scope: {
-          externalRelayOrigin,
-          accountUserId: ws?.getExplicitAccountUserId?.() ?? null,
-          serverId,
-          sessionName,
-        },
+        scope: starterScope,
         commandId,
         text: trimmed,
+        ws,
         onTerminalError: (id, termErr) => markOptimisticFailed(id, formatSessionSendErrorMessage(termErr)),
       });
       addOptimisticUserMessage(trimmed, commandId);
@@ -712,13 +723,14 @@ export function SessionPane({
   starterSenderImplRef.current = handleStarterPrompt;
   const stableStarterSender = useCallback((prompt: string): boolean => starterSenderImplRef.current(prompt), []);
   const hasWs = Boolean(ws);
+  const canReachStarterTarget = hasWs || Boolean(serverId);
   useLayoutEffect(() => {
     if (!starterSenderKey) return undefined;
     return registerStarterPromptSender(
       starterSenderKey,
-      isStarterAllowed && connected && hasWs ? stableStarterSender : null,
+      isStarterAllowed && canReachStarterTarget ? stableStarterSender : null,
     );
-  }, [connected, hasWs, isStarterAllowed, stableStarterSender, starterSenderKey]);
+  }, [canReachStarterTarget, isStarterAllowed, stableStarterSender, starterSenderKey]);
   const legacyCodexModel = loadLegacyCodexModelPreferenceForModelessSession(effectiveSession, detectedModel, lastUsage?.model);
   const effectiveDetectedModel = detectedModel ?? legacyCodexModel ?? undefined;
 
@@ -806,7 +818,7 @@ export function SessionPane({
           agentType={session.agentType}
           onResendFailed={handleResendFailed}
           onStarterPrompt={isStarterAllowed ? handleStarterPrompt : undefined}
-          starterDisabled={!connected || !ws}
+          starterDisabled={!canReachStarterTarget}
           onAskAnswer={onAskAnswer}
           messagePinsEnabled
           pendingCollapseOverlay={pendingCollapseOverlay}

@@ -3964,5 +3964,77 @@ describe('SessionControls (queue & send)', () => {
     expect(screen.getByText('second queued text')).toBeDefined();
   });
 
+  it('edits and cancels unsent local queued outbox entries atomically offline so reconnect never sends stale text', async () => {
+    const ws = makeWs({ connected: false });
+    ws.sendSessionCommandUrgent = vi.fn(() => { throw new Error('WebSocket not connected'); });
+    ws.sendSessionCommand = vi.fn(() => { throw new Error('WebSocket not connected'); });
+    const runningSession = makeSession({
+      name: 'qwen-session',
+      agentType: 'qwen',
+      runtimeType: 'transport',
+      state: 'running',
+    });
+
+    render(
+      <SessionControls
+        ws={ws as any}
+        connected={false}
+        activeSession={runningSession}
+        quickData={makeQuickData() as any}
+      />,
+    );
+
+    // Send offline while busy (no serverId -> stays pure local unsent in outbox).
+    selectQueueDeliveryMode();
+    const input = screen.getByRole('textbox') as HTMLDivElement;
+    input.textContent = 'draft one';
+    fireEvent.input(input);
+    fireEvent.keyDown(input, { key: 'Enter', shiftKey: false });
+    expect(screen.getByText('draft one')).toBeDefined();
+
+    // Edit unsent local entry -> composer loads text, re-submit updates outbox atomically.
+    fireEvent.click(screen.getByRole('button', { name: /edit/i }));
+    input.textContent = 'draft edited';
+    fireEvent.input(input);
+    fireEvent.keyDown(input, { key: 'Enter', shiftKey: false });
+    expect(screen.queryByText('draft one')).toBeNull();
+    expect(screen.getByText('draft edited')).toBeDefined();
+
+    // Cancel unsent local entry -> removed from outbox so reconnect never sends it!
+    fireEvent.click(screen.getByRole('button', { name: /delete/i }));
+    expect(screen.queryByText('draft edited')).toBeNull();
+
+    // Also verify retryable daemon_error keeps a queued card pending (not failed).
+    cleanup();
+    const ws2 = makeWs({ connected: true });
+    ws2.sendSessionCommandUrgent = vi.fn();
+    ws2.sendSessionCommand = vi.fn();
+    render(
+      <SessionControls
+        ws={ws2 as any}
+        connected={true}
+        activeSession={runningSession}
+        quickData={makeQuickData() as any}
+      />,
+    );
+    const input2 = screen.getByRole('textbox') as HTMLDivElement;
+    input2.textContent = 'retryable daemon error msg';
+    fireEvent.input(input2);
+    fireEvent.keyDown(input2, { key: 'Enter', shiftKey: false });
+    const sentCmdId = (ws2.sendSessionCommandUrgent.mock.calls.at(-1)?.[1] as { commandId?: string })?.commandId;
+    expect(sentCmdId).toBeTruthy();
+
+    await act(async () => {
+      ws2.emit({
+        type: 'command.failed',
+        session: 'qwen-session',
+        commandId: sentCmdId,
+        reason: 'daemon_error',
+        retryable: true,
+      });
+    });
+    expect(screen.getByText('retryable daemon error msg')).toBeDefined();
+    expect(document.querySelector('.queued-message-status-failed')).toBeNull();
+  });
 
 });

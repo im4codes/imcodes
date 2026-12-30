@@ -592,11 +592,21 @@ export function SubSessionWindow({
       }, (err) => {
         markOptimisticFailed(newCommandId, formatSessionSendErrorMessage(err));
       }, () => {
-        markReconnectOutboxEntryHttpAccepted(newCommandId);
+        markReconnectOutboxEntryHttpAccepted({
+          externalRelayOrigin: normalizedPropRelayOrigin,
+          accountUserId: ws?.getExplicitAccountUserId?.() ?? null,
+          serverId,
+          sessionName: sub.sessionName,
+        }, newCommandId, ws);
       }, {
         ...(normalizedPropRelayOrigin !== undefined ? { externalRelayOrigin: normalizedPropRelayOrigin } : {}),
         onTransientHttpFailure: () => {
-          markReconnectOutboxEntryRetryable(newCommandId);
+          markReconnectOutboxEntryRetryable({
+            externalRelayOrigin: normalizedPropRelayOrigin,
+            accountUserId: ws?.getExplicitAccountUserId?.() ?? null,
+            serverId,
+            sessionName: sub.sessionName,
+          }, newCommandId, undefined, ws);
         },
       });
       requestActiveTimelineRefreshAfterUserAction();

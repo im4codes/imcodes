@@ -2,13 +2,17 @@ import { INCOGNITO_TIMELINE_PAYLOAD, isIncognitoSession } from '@shared/session-
 import { notifyRecentTopicsIfToolEvent } from '../recent-topic-navigation.js';
 import {
   enqueueReconnectOutboxEntry,
-  flushReconnectOutboxForTarget,
+  getReconnectOutboxEntry,
   hasReconnectOutboxEntry,
+  isUnsentLocalOutboxEntry,
   markReconnectOutboxEntryHttpAccepted,
   markReconnectOutboxEntryRetryable,
+  registerBackgroundTerminalErrorHandler,
   registerReconnectOutboxWs,
+  scheduleCoalescedTargetFlush,
   settleReconnectOutboxEntry,
   wakeReconnectOutboxEntriesForScope,
+  type ReconnectSendScope,
 } from '../util/reconnect-send-outbox.js';
 import {
   formatSessionSendErrorMessage,
@@ -141,6 +145,7 @@ import {
 } from '@shared/timeline-history-errors.js';
 import i18next from 'i18next';
 import {
+  COMMAND_ACK_ERROR_DUPLICATE_COMMAND_ID,
   MSG_COMMAND_FAILED,
   MSG_DAEMON_ONLINE,
   MSG_DAEMON_OFFLINE,
@@ -5590,13 +5595,48 @@ export function useTimeline(
 
   useEffect(() => {
     if (!ws || !sessionId) return;
-    return registerReconnectOutboxWs({
+    const unsubWs = registerReconnectOutboxWs({
       externalRelayOrigin,
       accountUserId: ws.getExplicitAccountUserId?.() ?? null,
       serverId,
       sessionName: sessionId,
     }, ws);
+    const unsubBgErr = registerBackgroundTerminalErrorHandler({
+      externalRelayOrigin,
+      accountUserId: ws.getExplicitAccountUserId?.() ?? null,
+      serverId,
+    }, (_scopeKey, bgSessionName, cmdId, err) => {
+      if (bgSessionName === sessionIdRef.current) return;
+      const bgCacheKey = scopeCacheKey(scopeRelayServerId(serverId ?? null, externalRelayOrigin), bgSessionName);
+      const cached = getCachedEvents(bgCacheKey);
+      if (!cached || cached.length === 0) return;
+      const idx = cached.findIndex((e) => isLocalOptimisticUserMessage(e) && e.payload.commandId === cmdId);
+      if (idx < 0) return;
+      const next = [...cached];
+      const existing = next[idx]!;
+      next[idx] = {
+        ...existing,
+        payload: {
+          ...existing.payload,
+          pending: false,
+          failed: true,
+          failureReason: formatSessionSendErrorMessage(err),
+        },
+      };
+      setCachedEvents(bgCacheKey, next);
+    }, ws);
+    return () => {
+      unsubWs();
+      unsubBgErr();
+    };
   }, [externalRelayOrigin, serverId, sessionId, ws]);
+
+  const currentOutboxScope = useCallback((targetSession?: string): ReconnectSendScope => ({
+    externalRelayOrigin,
+    accountUserId: wsRef.current?.getExplicitAccountUserId?.() ?? null,
+    serverId,
+    sessionName: targetSession ?? sessionIdRef.current ?? '',
+  }), [externalRelayOrigin, serverId]);
 
   // Map of commandId → optimistic eventId for O(1) lookup on command.ack / dedup.
   const optimisticIdsByCommandRef = useRef(new Map<string, string>());
@@ -5620,7 +5660,7 @@ export function useTimeline(
 
   const rememberSettledCommandId = useCallback((commandId: string) => {
     if (!commandId) return;
-    settleReconnectOutboxEntry(commandId);
+    settleReconnectOutboxEntry(currentOutboxScope(), commandId, wsRef.current);
     if (settledCommandIdsRef.current.has(commandId)) return;
     settledCommandIdsRef.current.add(commandId);
     settledCommandOrderRef.current.push(commandId);
@@ -5628,7 +5668,7 @@ export function useTimeline(
       const old = settledCommandOrderRef.current.shift();
       if (old) settledCommandIdsRef.current.delete(old);
     }
-  }, []);
+  }, [currentOutboxScope]);
 
   const clearOptimisticTimer = useCallback((commandId: string) => {
     const timer = optimisticTimersRef.current.get(commandId);
@@ -5673,7 +5713,7 @@ export function useTimeline(
   const markOptimisticFailed = useCallback((commandId: string, error?: string) => {
     if (!commandId) return;
     if (settledCommandIdsRef.current.has(commandId)) return;
-    settleReconnectOutboxEntry(commandId);
+    settleReconnectOutboxEntry(currentOutboxScope(), commandId, wsRef.current);
     const trackedEventId = optimisticIdsByCommandRef.current.get(commandId);
     clearOptimisticTimer(commandId);
     clearAutoRetryState(commandId);
@@ -5686,23 +5726,22 @@ export function useTimeline(
       const existing = base[idx]!;
       const resolvedEventId = existing.eventId;
       optimisticIdsByCommandRef.current.set(commandId, resolvedEventId);
-      const text = String(existing.payload.text ?? '').trim();
-      if (text) {
-        const hasConfirmedEcho = base.some((e) =>
-          e.type === 'user.message'
-          && e.eventId !== resolvedEventId
-          && !isLocalOptimisticUserMessage(e)
-          && !e.payload.pending
-          && !e.payload.failed
-          && String(e.payload.text ?? '').trim() === text,
-        );
-        if (hasConfirmedEcho) {
-          optimisticIdsByCommandRef.current.delete(commandId);
-          rememberSettledCommandId(commandId);
-          const next = base.filter((e) => e.eventId !== resolvedEventId);
-          if (cacheKeyRef.current) setCachedEvents(cacheKeyRef.current, next);
-          return next;
-        }
+      // Only dedup against a confirmed echo carrying the EXACT same commandId
+      // so an older message with identical text can never swallow this send.
+      const hasConfirmedEcho = base.some((e) =>
+        e.type === 'user.message'
+        && e.eventId !== resolvedEventId
+        && !isLocalOptimisticUserMessage(e)
+        && !e.payload.pending
+        && !e.payload.failed
+        && getUserMessageCommandId(e) === commandId,
+      );
+      if (hasConfirmedEcho) {
+        optimisticIdsByCommandRef.current.delete(commandId);
+        rememberSettledCommandId(commandId);
+        const next = base.filter((e) => e.eventId !== resolvedEventId);
+        if (cacheKeyRef.current) setCachedEvents(cacheKeyRef.current, next);
+        return next;
       }
       const payload: Record<string, unknown> = {
         ...existing.payload,
@@ -5747,11 +5786,11 @@ export function useTimeline(
    */
   const armHttpFallbackConfirmation = useCallback((commandId: string, _failureText: string) => {
     clearOptimisticTimer(commandId);
-    markReconnectOutboxEntryHttpAccepted(commandId);
+    markReconnectOutboxEntryHttpAccepted(currentOutboxScope(), commandId, wsRef.current);
     fireHttpBackfillRef.current(1_000, { phase: 'refresh', cooldownMs: 1_500 });
-    // Keep the bubble pending (no red "!") while waiting for the socket/backfill
-    // to confirm delivery; reconnect replay reconciles it idempotently by commandId.
-  }, [clearOptimisticTimer]);
+    // Keep the bubble pending (no red "!") while waiting finite confirmation timeout;
+    // outbox will backfill & re-enter bounded retry automatically if no ack/echo lands.
+  }, [clearOptimisticTimer, currentOutboxScope]);
 
   const scheduleAutoRetry = useCallback((
     commandId: string,
@@ -5761,11 +5800,19 @@ export function useTimeline(
     if (!commandId) return;
     if (settledCommandIdsRef.current.has(commandId)) return;
     clearSilenceRetryTimer(commandId);
+    const outboxEntry = getReconnectOutboxEntry(currentOutboxScope(sessionName), commandId, wsRef.current);
+    if (outboxEntry?.inFlight) return;
     const matchingEvent = eventsRef.current.find((e) =>
       isLocalOptimisticUserMessage(e) && e.payload.commandId === commandId,
     );
     const eventId = optimisticIdsByCommandRef.current.get(commandId) ?? matchingEvent?.eventId;
     if (!eventId) {
+      // Queued transport sends live in the reconnect outbox with NO timeline bubble;
+      // never call markOptimisticFailed (which would settle and delete them!).
+      if (outboxEntry) {
+        markReconnectOutboxEntryRetryable(currentOutboxScope(sessionName), commandId, undefined, wsRef.current);
+        return;
+      }
       // Optimistic event was removed — nothing to retry, just mark failed.
       markOptimisticFailed(commandId, formatOptimisticFailureReason(reasonStr));
       return;
@@ -5791,14 +5838,14 @@ export function useTimeline(
       markOptimisticFailed(commandId, formatOptimisticFailureReason(reasonStr));
       return;
     }
-    const normRetryText = normalizeForEcho(text);
-    if (normRetryText && eventsRef.current.some((candidate) => (
+    // Only drop if an authoritative echo with the EXACT same commandId exists.
+    if (eventsRef.current.some((candidate) => (
       candidate.eventId !== eventId
       && candidate.type === 'user.message'
       && !isLocalOptimisticUserMessage(candidate)
       && !candidate.payload.pending
       && !candidate.payload.failed
-      && normalizeForEcho(String(candidate.payload.text ?? '')) === normRetryText
+      && getUserMessageCommandId(candidate) === commandId
     ))) {
       removeOptimisticMessage(commandId);
       rememberSettledCommandId(commandId);
@@ -5818,7 +5865,7 @@ export function useTimeline(
     // pending in the reconnect outbox and NEVER flip to red "!".
     if (attempts >= CLIENT_RETRY_MAX_ATTEMPTS) {
       if (!serverId) {
-        markReconnectOutboxEntryRetryable(commandId);
+        markReconnectOutboxEntryRetryable(currentOutboxScope(sessionName), commandId, undefined, wsRef.current);
         return;
       }
       // Bump beyond CLIENT_RETRY_MAX_ATTEMPTS so a duplicate command.failed
@@ -5844,7 +5891,7 @@ export function useTimeline(
           markOptimisticFailed(commandId, formatSessionSendErrorMessage(httpErr));
           return;
         }
-        markReconnectOutboxEntryRetryable(commandId);
+        markReconnectOutboxEntryRetryable(currentOutboxScope(sessionName), commandId, undefined, wsRef.current);
       });
       return;
     }
@@ -5883,6 +5930,14 @@ export function useTimeline(
           } else {
             wsClient.sendSessionCommand('send', retryPayload);
           }
+          // Keep a bounded follow-up wake so a silent drop after WS retry
+          // never strands the message forever.
+          markReconnectOutboxEntryRetryable(
+            currentOutboxScope(sessionName),
+            commandId,
+            { delayMs: UNACKED_SILENCE_RETRY_MS },
+            wsClient,
+          );
           return;
         } catch {
           // WS threw — fall through to HTTP fallback this iteration by
@@ -5905,6 +5960,8 @@ export function useTimeline(
     if (!commandId || !targetSessionId) return;
     if (settledCommandIdsRef.current.has(commandId)) return;
     if (autoRetryTimersRef.current.has(commandId) || (autoRetryAttemptsRef.current.get(commandId) ?? 0) > 0) return;
+    const outboxEntry = getReconnectOutboxEntry(currentOutboxScope(targetSessionId), commandId, wsRef.current);
+    if (outboxEntry?.inFlight || outboxEntry?.httpAccepted) return;
     clearSilenceRetryTimer(commandId);
     const timer = setTimeout(() => {
       silenceRetryTimersRef.current.delete(commandId);
@@ -5958,7 +6015,7 @@ export function useTimeline(
             return;
           }
           if (!serverId) {
-            markReconnectOutboxEntryRetryable(commandId);
+            markReconnectOutboxEntryRetryable(currentOutboxScope(targetSessionId), commandId, undefined, wsRef.current);
             return;
           }
           void sendSessionViaHttpOptionalScope(
@@ -5974,7 +6031,7 @@ export function useTimeline(
               markOptimisticFailed(commandId, formatSessionSendErrorMessage(httpErr));
               return;
             }
-            markReconnectOutboxEntryRetryable(commandId);
+            markReconnectOutboxEntryRetryable(currentOutboxScope(targetSessionId), commandId, undefined, wsRef.current);
           });
         }, UNACKED_HTTP_FALLBACK_DELAY_MS);
         silenceRetryTimersRef.current.set(commandId, httpTimer);
@@ -5997,14 +6054,14 @@ export function useTimeline(
             markOptimisticFailed(commandId, formatSessionSendErrorMessage(httpErr));
             return;
           }
-          markReconnectOutboxEntryRetryable(commandId);
+          markReconnectOutboxEntryRetryable(currentOutboxScope(targetSessionId), commandId, undefined, wsRef.current);
         });
       } else {
-        markReconnectOutboxEntryRetryable(commandId);
+        markReconnectOutboxEntryRetryable(currentOutboxScope(targetSessionId), commandId, undefined, wsRef.current);
       }
     }, Math.max(0, delayMs));
     silenceRetryTimersRef.current.set(commandId, timer);
-  }, [armHttpFallbackConfirmation, clearSilenceRetryTimer, externalRelayOrigin, markOptimisticFailed, serverId]);
+  }, [armHttpFallbackConfirmation, clearSilenceRetryTimer, currentOutboxScope, externalRelayOrigin, markOptimisticFailed, serverId]);
 
   const scheduleReconnectUnackedReplay = useCallback(() => {
     const targetSessionId = sessionIdRef.current;
@@ -6012,9 +6069,9 @@ export function useTimeline(
     reconnectReplayTimerRef.current = setTimeout(() => {
       reconnectReplayTimerRef.current = null;
       const wsClient = wsRef.current;
-      void flushReconnectOutboxForTarget({
+      scheduleCoalescedTargetFlush({
         externalRelayOrigin,
-        accountUserId: wsClient?.getExplicitAccountUserId?.(),
+        accountUserId: wsClient?.getExplicitAccountUserId?.() ?? null,
         serverId,
       }, {
         force: true,
@@ -6030,27 +6087,28 @@ export function useTimeline(
           && event.payload.failed !== true
         ))
         .sort((a, b) => (a.ts ?? 0) - (b.ts ?? 0));
+      const scope = currentOutboxScope(targetSessionId);
       for (const event of pendingEvents) {
         const cmdId = typeof event.payload.commandId === 'string' ? event.payload.commandId : '';
         if (!cmdId || settledCommandIdsRef.current.has(cmdId)) continue;
         if (!optimisticIdsByCommandRef.current.has(cmdId)) {
           optimisticIdsByCommandRef.current.set(cmdId, event.eventId);
         }
-        // Outbox entries were just flushed synchronously in strict FIFO order above.
-        if (hasReconnectOutboxEntry(cmdId)) continue;
+        // Outbox entries are flushed strictly FIFO via scheduleCoalescedTargetFlush.
+        if (hasReconnectOutboxEntry(scope, cmdId, wsClient)) continue;
         if (autoRetryTimersRef.current.has(cmdId)) continue;
         clearSilenceRetryTimer(cmdId);
         autoRetryAttemptsRef.current.delete(cmdId);
         scheduleAutoRetry(cmdId, targetSessionId, 'daemon_offline');
       }
     }, RECONNECT_UNACKED_REPLAY_DELAY_MS);
-  }, [clearSilenceRetryTimer, externalRelayOrigin, scheduleAutoRetry, serverId]);
+  }, [clearSilenceRetryTimer, currentOutboxScope, externalRelayOrigin, scheduleAutoRetry, serverId]);
 
   // Remove an optimistic entry entirely — used by the retry button so the retry
   // doesn't leave behind the failed bubble (the fresh send re-renders it).
   const removeOptimisticMessage = useCallback((commandId: string) => {
     if (!commandId) return;
-    settleReconnectOutboxEntry(commandId);
+    settleReconnectOutboxEntry(currentOutboxScope(), commandId, wsRef.current);
     const eventId = optimisticIdsByCommandRef.current.get(commandId);
     optimisticIdsByCommandRef.current.delete(commandId);
     clearOptimisticTimer(commandId);
@@ -6160,7 +6218,7 @@ export function useTimeline(
     // echo) the only path that writes to `settledCommandIdsRef` — the
     // intended terminal-state semantic.
     if (settledCommandIdsRef.current.has(commandId)) return;
-    settleReconnectOutboxEntry(commandId);
+    settleReconnectOutboxEntry(currentOutboxScope(), commandId, wsRef.current);
     const trackedEventId = optimisticIdsByCommandRef.current.get(commandId);
     const clearPending = options?.clearPending === true || isDelegationOptimisticCommand(commandId);
     clearOptimisticTimer(commandId);
@@ -6200,6 +6258,28 @@ export function useTimeline(
   const settleOptimisticByCommandAck = useCallback((commandId: string, status: string, error?: unknown, options?: { delegated?: boolean }) => {
     if (!commandId || !status) return;
     if (status === 'error' || status === 'conflict') {
+      if (status === 'error' && error === COMMAND_ACK_ERROR_DUPLICATE_COMMAND_ID) {
+        const scope = currentOutboxScope();
+        const outboxEntry = getReconnectOutboxEntry(scope, commandId, wsRef.current);
+        if (outboxEntry && outboxEntry.dispatchedCount > 0) {
+          settleReconnectOutboxEntry(scope, commandId, wsRef.current);
+          const hasConfirmedEcho = eventsRef.current.some((candidate) => (
+            candidate.type === 'user.message'
+            && !isLocalOptimisticUserMessage(candidate)
+            && !candidate.payload.pending
+            && !candidate.payload.failed
+            && getUserMessageCommandId(candidate) === commandId
+          ));
+          if (hasConfirmedEcho) {
+            removeOptimisticMessage(commandId);
+            rememberSettledCommandId(commandId);
+          } else {
+            fireHttpBackfillRef.current(0, { phase: 'refresh', cooldownMs: 1_500 });
+            markOptimisticAccepted(commandId, { clearPending: true, receiptOnly: true });
+          }
+          return;
+        }
+      }
       markOptimisticFailed(commandId, localizedDelegationAckError(error) ?? (typeof error === 'string' ? error : status));
       return;
     }
@@ -6256,7 +6336,7 @@ export function useTimeline(
     },
   ) => {
     if (!sessionId || !oldCommandId || !newCommandId) return;
-    settleReconnectOutboxEntry(oldCommandId);
+    settleReconnectOutboxEntry(currentOutboxScope(sessionId), oldCommandId, wsRef.current);
     const eventId = optimisticIdsByCommandRef.current.get(oldCommandId);
     optimisticIdsByCommandRef.current.delete(oldCommandId);
     clearOptimisticTimer(oldCommandId);
@@ -6265,21 +6345,18 @@ export function useTimeline(
     clearOptimisticTimer(newCommandId);
     clearAutoRetryState(newCommandId);
     enqueueReconnectOutboxEntry({
-      scope: {
-        externalRelayOrigin,
-        accountUserId: wsRef.current?.getExplicitAccountUserId?.() ?? null,
-        serverId,
-        sessionName: sessionId,
-      },
+      scope: currentOutboxScope(sessionId),
       commandId: newCommandId,
       text,
       extra: opts?.resendExtra,
       attachments: opts?.attachments,
-      // Parked until reconnect, browser 'online', unmount, or transient HTTP failure
-      // so armSilenceRetryTimer/scheduleAutoRetry remain the sole live timer driver.
-      initialNextRetryAtMs: Number.POSITIVE_INFINITY,
+      ws: wsRef.current,
+      parkedByTimeline: true,
       onTerminalError: (id, err) => {
         markOptimisticFailed(id, formatSessionSendErrorMessage(err));
+      },
+      onRequestBackfill: () => {
+        fireHttpBackfillRef.current(0, { phase: 'refresh', cooldownMs: 1_500 });
       },
     });
 
@@ -6345,11 +6422,16 @@ export function useTimeline(
       // Progress from the already-running turn does not prove that an Append
       // reached the provider boundary. Only its delivery fact or exact
       // user.message echo may settle this optimistic row.
-      if (isOptimisticAppendUserMessage(optimisticEvent)) continue;
-      if (typeof optimisticEvent.ts === 'number' && progressEvent.ts + 1_000 < optimisticEvent.ts) continue;
+      // Progress from an already-running or unrelated turn must NEVER settle an
+      // unsent local outbox entry that hasn't even left the client yet, and a
+      // bare session.state event never proves a pending send was delivered.
+      if (progressEvent.type === 'session.state') continue;
       const relatedToEventId = progressEvent.type === 'memory.context' && typeof progressEvent.payload.relatedToEventId === 'string'
         ? progressEvent.payload.relatedToEventId
         : '';
+      if (!relatedToEventId && wsRef.current?.connected === false && isUnsentLocalOutboxEntry(currentOutboxScope(), commandId, wsRef.current)) continue;
+      if (isOptimisticAppendUserMessage(optimisticEvent)) continue;
+      if (typeof optimisticEvent.ts === 'number' && progressEvent.ts + 1_000 < optimisticEvent.ts) continue;
       if (relatedToEventId) {
         const relatedUserMessage = base.find((event) => event.eventId === relatedToEventId && event.type === 'user.message');
         if (relatedUserMessage) {
@@ -6402,21 +6484,18 @@ export function useTimeline(
       // offline durations (>90s), and session switches never swallow the send
       // or flip it to a red "!". Only genuine terminal errors mark failed.
       enqueueReconnectOutboxEntry({
-        scope: {
-          externalRelayOrigin,
-          accountUserId: wsRef.current?.getExplicitAccountUserId?.() ?? null,
-          serverId,
-          sessionName: sessionId,
-        },
+        scope: currentOutboxScope(sessionId),
         commandId,
         text,
         extra: opts?.resendExtra,
         attachments: opts?.attachments,
-        // Parked until reconnect, browser 'online', unmount, or transient HTTP failure
-        // so armSilenceRetryTimer/scheduleAutoRetry remain the sole live timer driver.
-        initialNextRetryAtMs: Number.POSITIVE_INFINITY,
+        ws: wsRef.current,
+        parkedByTimeline: true,
         onTerminalError: (id, err) => {
           markOptimisticFailed(id, formatSessionSendErrorMessage(err));
+        },
+        onRequestBackfill: () => {
+          fireHttpBackfillRef.current(0, { phase: 'refresh', cooldownMs: 1_500 });
         },
       });
     }
@@ -9647,7 +9726,7 @@ export function useTimeline(
           accountUserId: wsRef.current?.getExplicitAccountUserId?.() ?? null,
           serverId,
           sessionName: sessionId,
-        }, 1_000);
+        }, 1_000, wsRef.current);
       }
     };
   }, [cacheKey, clearForwardHistoryTimeout, clearHttpBackfillTimer, clearTerminalTailIdleReconcile, externalRelayOrigin, serverId, sessionId]);
@@ -9696,12 +9775,7 @@ export function useTimeline(
         // Re-hydrate into the durable reconnect outbox instead of expiring to
         // red "!" after 90s offline — deliver automatically once reconnected.
         enqueueReconnectOutboxEntry({
-          scope: {
-            externalRelayOrigin,
-            accountUserId: wsRef.current?.getExplicitAccountUserId?.() ?? null,
-            serverId,
-            sessionName: sessionId,
-          },
+          scope: currentOutboxScope(sessionId),
           commandId: cmdId,
           text: String(event.payload.text ?? ''),
           extra: event.payload._resendExtra && typeof event.payload._resendExtra === 'object'
@@ -9711,9 +9785,13 @@ export function useTimeline(
             ? (event.payload.attachments as Array<Record<string, unknown>>)
             : undefined,
           queuedAtMs: event.ts,
-          initialNextRetryAtMs: Number.POSITIVE_INFINITY,
+          ws: wsRef.current,
+          parkedByTimeline: true,
           onTerminalError: (id, err) => {
             markOptimisticFailed(id, formatSessionSendErrorMessage(err));
+          },
+          onRequestBackfill: () => {
+            fireHttpBackfillRef.current(0, { phase: 'refresh', cooldownMs: 1_500 });
           },
         });
         armSilenceRetryTimer(cmdId, sessionId, Math.max(0, UNACKED_SILENCE_RETRY_MS - age));

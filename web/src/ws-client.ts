@@ -611,7 +611,7 @@ export function chunkSubSessionRebuildBatches<T>(items: readonly T[]): T[][] {
   return batches;
 }
 
-const OUTBOUND_MESSAGE_TOO_LARGE = 'Message too large';
+export const OUTBOUND_MESSAGE_TOO_LARGE = 'Message too large';
 
 function maxOutboundMessageBytes(msg: object): number {
   return (msg as { type?: unknown }).type === 'fs.write'

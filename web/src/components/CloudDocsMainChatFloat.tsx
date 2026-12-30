@@ -1493,11 +1493,21 @@ export function CloudDocsMainChatFloat({
       }, (err) => {
         markOptimisticFailed(newCommandId, formatSessionSendErrorMessage(err));
       }, () => {
-        markReconnectOutboxEntryHttpAccepted(newCommandId);
+        markReconnectOutboxEntryHttpAccepted({
+          externalRelayOrigin: mainChat.externalRelayOrigin,
+          accountUserId: mainChat.ws?.getExplicitAccountUserId?.() ?? null,
+          serverId: mainChat.serverId,
+          sessionName,
+        }, newCommandId, mainChat.ws);
       }, {
         ...(mainChat.externalRelayOrigin !== undefined ? { externalRelayOrigin: mainChat.externalRelayOrigin } : {}),
         onTransientHttpFailure: () => {
-          markReconnectOutboxEntryRetryable(newCommandId);
+          markReconnectOutboxEntryRetryable({
+            externalRelayOrigin: mainChat.externalRelayOrigin,
+            accountUserId: mainChat.ws?.getExplicitAccountUserId?.() ?? null,
+            serverId: mainChat.serverId,
+            sessionName,
+          }, newCommandId, undefined, mainChat.ws);
         },
       });
       requestActiveTimelineRefreshAfterUserAction();

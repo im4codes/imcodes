@@ -299,11 +299,21 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
       }, (err) => {
         markOptimisticFailed?.(newCommandId, formatSessionSendErrorMessage(err));
       }, () => {
-        markReconnectOutboxEntryHttpAccepted(newCommandId);
+        markReconnectOutboxEntryHttpAccepted({
+          externalRelayOrigin: normalizedPropRelayOrigin,
+          accountUserId: ws?.getExplicitAccountUserId?.() ?? null,
+          serverId,
+          sessionName: sub.sessionName,
+        }, newCommandId, ws);
       }, {
         ...(normalizedPropRelayOrigin !== undefined ? { externalRelayOrigin: normalizedPropRelayOrigin } : {}),
         onTransientHttpFailure: () => {
-          markReconnectOutboxEntryRetryable(newCommandId);
+          markReconnectOutboxEntryRetryable({
+            externalRelayOrigin: normalizedPropRelayOrigin,
+            accountUserId: ws?.getExplicitAccountUserId?.() ?? null,
+            serverId,
+            sessionName: sub.sessionName,
+          }, newCommandId, undefined, ws);
         },
       });
     } catch {
@@ -349,45 +359,53 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
     const commandId = globalThis.crypto?.randomUUID?.()
       ?? `cmd-${Date.now()}-${Math.random().toString(16).slice(2)}`;
     const hasResendExtra = Object.keys(resendExtra).length > 0;
+    const cardScope = {
+      externalRelayOrigin: normalizedPropRelayOrigin,
+      accountUserId: ws?.getExplicitAccountUserId?.() ?? null,
+      serverId,
+      sessionName: sub.sessionName,
+    };
+    let sendSettled = false;
     try {
       dispatchSessionSend(ws, serverId, { sessionName: sub.sessionName, text, ...resendExtra, commandId }, (err) => {
+        sendSettled = true;
         markOptimisticFailed?.(commandId, formatSessionSendErrorMessage(err));
       }, () => {
-        markReconnectOutboxEntryHttpAccepted(commandId);
+        markReconnectOutboxEntryHttpAccepted(cardScope, commandId, ws);
       }, {
         ...(normalizedPropRelayOrigin !== undefined ? { externalRelayOrigin: normalizedPropRelayOrigin } : {}),
         onTransientHttpFailure: () => {
+          if (sendSettled) return;
           enqueueReconnectOutboxEntry({
-            scope: {
-              externalRelayOrigin: normalizedPropRelayOrigin,
-              accountUserId: ws?.getExplicitAccountUserId?.() ?? null,
-              serverId,
-              sessionName: sub.sessionName,
-            },
+            scope: cardScope,
             commandId,
             text,
             extra: hasResendExtra ? resendExtra : undefined,
+            ws,
             onTerminalError: (id, termErr) => markOptimisticFailed?.(id, formatSessionSendErrorMessage(termErr)),
           });
-          markReconnectOutboxEntryRetryable(commandId);
+          markReconnectOutboxEntryRetryable(cardScope, commandId, undefined, ws);
         },
       });
       requestActiveTimelineRefreshAfterUserAction();
     } catch (err) {
       if (isTerminalSessionSendError(err)) {
-        console.warn('sub-session send failed; preserving draft for retry', err);
+        sendSettled = true;
+        // Surface an actionable failed bubble once instead of silently dropping!
+        if (hasResendExtra) {
+          addOptimisticUserMessage?.(text, commandId, { resendExtra });
+        } else {
+          addOptimisticUserMessage?.(text, commandId);
+        }
+        markOptimisticFailed?.(commandId, formatSessionSendErrorMessage(err));
         return;
       }
       enqueueReconnectOutboxEntry({
-        scope: {
-          externalRelayOrigin: normalizedPropRelayOrigin,
-          accountUserId: ws?.getExplicitAccountUserId?.() ?? null,
-          serverId,
-          sessionName: sub.sessionName,
-        },
+        scope: cardScope,
         commandId,
         text,
         extra: hasResendExtra ? resendExtra : undefined,
+        ws,
         onTerminalError: (id, termErr) => markOptimisticFailed?.(id, formatSessionSendErrorMessage(termErr)),
       });
     }

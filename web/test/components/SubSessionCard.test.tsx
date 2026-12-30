@@ -1178,4 +1178,37 @@ describe('SubSessionCard', () => {
     expect(input.value).toBe('');
     view.unmount();
   });
+
+  it('surfaces a visible failed bubble when quick-input hits terminal Message too large or target mismatch', () => {
+    addOptimisticUserMessageSpy.mockClear();
+    markOptimisticFailedSpy.mockClear();
+    const ws = {
+      connected: true,
+      targetsServer: (id: string) => id === 'srv-1',
+      getExternalRelayOrigin: () => null,
+      sendSessionCommand: vi.fn(() => { throw new Error('Message too large'); }),
+      sendSessionCommandUrgent: vi.fn(() => { throw new Error('Message too large'); }),
+      subscribeTransportSession: vi.fn(),
+      unsubscribeTransportSession: vi.fn(),
+    } as any;
+    const view = render(
+      <SubSessionCard
+        sub={makeSubSession({ type: 'claude-code', runtimeType: 'process' } as any)}
+        serverId="srv-1"
+        ws={ws}
+        connected={true}
+        isOpen={false}
+        onOpen={vi.fn()}
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+      />,
+    );
+    const input = view.container.querySelector('.subcard-input') as HTMLInputElement;
+    expect(input).not.toBeNull();
+    input.value = 'oversized';
+    fireEvent.keyDown(input, { key: 'Enter', isComposing: false });
+    expect(addOptimisticUserMessageSpy).toHaveBeenCalledWith('oversized', expect.any(String));
+    expect(markOptimisticFailedSpy).toHaveBeenCalledWith(expect.any(String), 'Message too large');
+    view.unmount();
+  });
 });
