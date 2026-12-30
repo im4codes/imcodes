@@ -158,6 +158,35 @@ export interface ConnectedPhoneDeviceInfo {
   capabilities: string[];
 }
 
+export interface LocalAutomationRecognizedTextEntry {
+  text: string;
+  bbox: [number, number, number, number];
+  confidence?: number;
+  matched?: boolean;
+}
+
+export type LocalAutomationDetectionSource = 'ui_text' | 'ocr';
+
+export type LocalAutomationScreenOrientation =
+  | 'portrait'
+  | 'landscape_left'
+  | 'landscape_right'
+  | 'portrait_upside_down';
+
+export interface LocalAutomationRuleStatus {
+  ruleId: string;
+  lastError?: string | null;
+  lastTriggeredAtMs?: number | null;
+  lastMatchedText?: string | null;
+  lastActionOk?: boolean | null;
+  lastActionDetail?: string | null;
+  lastScanAtMs?: number | null;
+  lastSource?: LocalAutomationDetectionSource | null;
+  lastOrientation?: LocalAutomationScreenOrientation | string | null;
+  lastScanTotalHits?: number;
+  lastRecognizedTexts?: LocalAutomationRecognizedTextEntry[];
+}
+
 export interface LocalAutomationActionResult {
   index: number;
   actionType: string;
@@ -213,6 +242,7 @@ export interface LocalAutomationState {
   pcLocked: boolean;
   bluetoothDevices: PairedBluetoothDeviceInfo[];
   phoneDevices: ConnectedPhoneDeviceInfo[];
+  ruleStatuses?: LocalAutomationRuleStatus[];
   proximityUnlockEnabled: boolean;
   proximityUnlock: LocalProximityUnlockReadiness;
   proximityUnlockProofPaired: boolean;

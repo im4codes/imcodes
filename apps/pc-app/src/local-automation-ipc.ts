@@ -17,6 +17,7 @@ import {
   type LocalAutomationPhoneKeywordRule,
   type LocalAutomationProximityErrorCode,
   type LocalAutomationProximityPairQrResult,
+  type LocalAutomationRuleStatus,
   type LocalAutomationState,
   type LocalAutomationUnavailableReason,
   type LocalAutomationUnlockBlockReason,
@@ -130,6 +131,8 @@ interface RpcIncomingEvent {
   pcLocked?: boolean;
   bluetoothDevices?: PairedBluetoothDeviceInfo[];
   phoneDevices?: ConnectedPhoneDeviceInfo[];
+  ruleStatuses?: LocalAutomationRuleStatus[];
+  status?: LocalAutomationRuleStatus;
   devices?: unknown[];
   results?: LocalAutomationActionResult[];
   payload?: LocalAutomationNotifySessionEvent;
@@ -138,6 +141,29 @@ interface RpcIncomingEvent {
   trigger?: string;
   reason?: string;
   detail?: string;
+}
+
+const MAX_RULE_DEBUG_HITS = 40;
+const MAX_RULE_DEBUG_TEXT_CHARS = 200;
+
+function sanitizeRuleStatus(raw: LocalAutomationRuleStatus): LocalAutomationRuleStatus {
+  const hits = Array.isArray(raw.lastRecognizedTexts) ? raw.lastRecognizedTexts : undefined;
+  const totalHits = typeof raw.lastScanTotalHits === 'number' && Number.isFinite(raw.lastScanTotalHits)
+    ? Math.max(0, Math.floor(raw.lastScanTotalHits))
+    : hits?.length;
+  const boundedHits = hits
+    ? hits.slice(0, MAX_RULE_DEBUG_HITS).map((entry) => ({
+        ...entry,
+        text: typeof entry.text === 'string'
+          ? [...entry.text].slice(0, MAX_RULE_DEBUG_TEXT_CHARS).join('')
+          : '',
+      }))
+    : undefined;
+  return {
+    ...raw,
+    ...(typeof totalHits === 'number' ? { lastScanTotalHits: totalHits } : {}),
+    ...(boundedHits !== undefined ? { lastRecognizedTexts: boundedHits } : {}),
+  };
 }
 
 function isLoopbackHost(hostname: string): boolean {
@@ -479,6 +505,7 @@ export function createPcAppLocalAutomationController(
   let pcLocked = false;
   let bluetoothDevices: PairedBluetoothDeviceInfo[] = [];
   let phoneDevices: ConnectedPhoneDeviceInfo[] = [];
+  let ruleStatuses: LocalAutomationRuleStatus[] = [];
   let lastError: string | null = null;
   let lastUnlockBlockReason: LocalAutomationUnlockBlockReason | null = null;
   let lastUnlockBlockDetail: string | null = null;
@@ -562,6 +589,7 @@ export function createPcAppLocalAutomationController(
     pcLocked,
     bluetoothDevices,
     phoneDevices,
+    ruleStatuses: [...ruleStatuses],
     proximityUnlockEnabled: cachedReadiness.enabled && Boolean(loadStoredToken()),
     proximityUnlock: { ...cachedReadiness },
     proximityUnlockProofPaired: Boolean(loadStoredProofSecret()),
@@ -619,7 +647,23 @@ export function createPcAppLocalAutomationController(
       if (typeof ev.pcLocked === 'boolean') pcLocked = ev.pcLocked;
       if (Array.isArray(ev.bluetoothDevices)) bluetoothDevices = ev.bluetoothDevices;
       if (Array.isArray(ev.phoneDevices)) phoneDevices = ev.phoneDevices;
+      if (Array.isArray(ev.ruleStatuses)) {
+        ruleStatuses = ev.ruleStatuses
+          .filter((s): s is LocalAutomationRuleStatus => Boolean(s && typeof s.ruleId === 'string'))
+          .map(sanitizeRuleStatus);
+      }
       lastError = null;
+      emitChanged();
+    } else if (ev.event === 'rule_status' && ev.status && typeof ev.status.ruleId === 'string') {
+      const nextStatus = sanitizeRuleStatus(ev.status);
+      const idx = ruleStatuses.findIndex((s) => s.ruleId === nextStatus.ruleId);
+      if (idx >= 0) {
+        const copy = [...ruleStatuses];
+        copy[idx] = nextStatus;
+        ruleStatuses = copy;
+      } else {
+        ruleStatuses = [...ruleStatuses, nextStatus];
+      }
       emitChanged();
     } else if (ev.event === 'bluetooth_devices' && Array.isArray(ev.devices)) {
       bluetoothDevices = ev.devices as PairedBluetoothDeviceInfo[];
@@ -960,6 +1004,7 @@ export function createPcAppLocalAutomationController(
         ...currentConfig,
         phoneKeywordRules: currentConfig.phoneKeywordRules.filter((r) => r.id !== ruleId),
       };
+      ruleStatuses = ruleStatuses.filter((s) => s.ruleId !== ruleId);
       lastError = null;
       emitChanged();
       return { ok: true, state: buildSnapshot() };

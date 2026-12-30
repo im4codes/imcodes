@@ -39,6 +39,11 @@ html[data-theme="light"] .la-pill.is-warn {
   color: #b45309;
 }
 
+html[data-theme="light"] .la-pill.is-err {
+  background: rgba(220, 38, 38, 0.12);
+  color: #b91c1c;
+}
+
 html[data-theme="light"] .la-status-banner.is-ok {
   color: #15803d;
 }
@@ -51,4 +56,23 @@ html[data-theme="light"] .la-error-text {
 html[data-theme="light"] .la-cli-code {
   background: rgba(15, 23, 42, 0.06);
   color: #0f172a;
+}
+
+html[data-theme="light"] .la-inspector-body {
+  border-color: rgba(15, 23, 42, 0.12);
+  background: rgba(241, 245, 249, 0.85);
+}
+
+html[data-theme="light"] .la-inspector-item {
+  background: rgba(15, 23, 42, 0.05);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .la-inspector-item.is-matched {
+  background: rgba(22, 163, 74, 0.14);
+  color: #166534;
+}
+
+html[data-theme="light"] .la-inspector-bbox {
+  color: #475569;
 }

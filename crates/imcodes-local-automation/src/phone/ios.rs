@@ -3,18 +3,22 @@
 //! Capability tiers reported clearly:
 //! - Classic `usbmuxd` + `lockdownd`: device listing & device info
 //! - `diagnostics_relay`: native lock (`Sleep`)
-//! - `screenshotr`: screenshot capture (requires DDI / Developer Mode on modern iOS)
+//! - CoreDevice RSD (iOS 17+/26+/27+ over USB, zero WDA): `ScreenCaptureServiceClient`
+//!   screenshots (`coredevice_screenshot` + `ocr`) and `DisplayServiceClient`-gated
+//!   `UniversalHidServiceClient` / `IndigoHidClient` touch/swipe/button gestures
+//!   (`coredevice_hid`, `swipe`, `tap`) with automatic landscape orientation adaptation.
+//! - `screenshotr`: classic screenshot capture fallback (DDI / Developer Mode)
 //! - `wda`: accessibility UI-tree text (`source`), screenshot, tap, swipe, and hardware button
 //!   when WebDriverAgent is running on the device over USB port forwarding.
-//!   Without WDA or an active iOS 17+ RSD tunnel (`IndigoHidClient` / `UniversalHidServiceClient`),
-//!   UI-tree and touch calls return structured `ios_wda_or_rsd_required` errors.
 
 use crate::config::{PhoneGestureKind, PhonePlatform, ScanRegion};
 use crate::ocr::{BoxFuture, TextHit};
-use crate::phone::xml_tree::parse_ios_wda_source_xml;
-use crate::phone::{
-    directional_swipe_norm, filter_hits_by_region, PhoneBackend, PhoneDeviceInfo,
+use crate::phone::ios_coredevice::CoreDeviceSessionManager;
+use crate::phone::orientation::{
+    directional_gesture_norm, oriented_viewport_dimensions, parse_wda_orientation,
 };
+use crate::phone::xml_tree::parse_ios_wda_source_xml;
+use crate::phone::{filter_hits_by_region, PhoneBackend, PhoneDeviceInfo};
 use idevice::provider::UsbmuxdProvider;
 use idevice::services::diagnostics_relay::DiagnosticsRelayClient;
 use idevice::services::lockdown::LockdownClient;
@@ -28,7 +32,9 @@ const DEFAULT_LABEL: &str = "imcodes-local-automation";
 const WDA_TIMEOUT: Duration = Duration::from_secs(6);
 
 #[derive(Default)]
-pub struct IosBackend;
+pub struct IosBackend {
+    coredevice: CoreDeviceSessionManager,
+}
 
 /// Parse `xcrun devicectl list devices --json-output` output into paired physical iOS devices.
 pub fn parse_devicectl_devices_json(raw: &str) -> Vec<PhoneDeviceInfo> {
@@ -88,19 +94,32 @@ pub fn parse_devicectl_devices_json(raw: &str) -> Vec<PhoneDeviceInfo> {
             .and_then(|c| c.get("tunnelState"))
             .and_then(|v| v.as_str())
             .unwrap_or("disconnected");
+        let transport_type = cp
+            .and_then(|c| c.get("transportType"))
+            .and_then(|v| v.as_str());
+        let connected = tunnel_state == "connected";
+        let wireless_disconnected = !connected && transport_type == Some("localNetwork");
         let mut capabilities = Vec::new();
-        if dev_mode_enabled {
+        if dev_mode_enabled && connected {
             capabilities.push("ocr".to_string());
             capabilities.push("coredevice_screenshot".to_string());
         }
-        capabilities.push("wda_or_rsd_required_for_ui_and_touch".to_string());
+        if wireless_disconnected {
+            capabilities.push("usb_required_for_touch".to_string());
+        } else {
+            capabilities.push("wda_or_rsd_required_for_ui_and_touch".to_string());
+        }
+        let status = if wireless_disconnected {
+            "usb_required_for_touch".to_string()
+        } else {
+            format!("coredevice_{tunnel_state}")
+        };
         out.push(PhoneDeviceInfo {
             platform: PhonePlatform::Ios,
             id: udid.to_string(),
             name: name.to_string(),
-            connected: tunnel_state == "connected"
-                || cp.and_then(|c| c.get("transportType")).is_some(),
-            status: Some(format!("coredevice_{tunnel_state}")),
+            connected,
+            status: Some(status),
             os_version,
             capabilities,
         });
@@ -180,7 +199,13 @@ async fn capture_devicectl_screenshot(device_id: &str) -> Result<Vec<u8>, String
 
 impl IosBackend {
     pub fn new() -> Self {
-        Self
+        Self {
+            coredevice: CoreDeviceSessionManager::new(),
+        }
+    }
+
+    pub async fn shutdown(&self) {
+        self.coredevice.shutdown_all().await;
     }
 
     async fn resolve_provider(device_id: &str) -> Result<UsbmuxdProvider, String> {
@@ -212,15 +237,163 @@ impl IosBackend {
         (name, version)
     }
 
+    async fn capture_screenshot_inner(&self, device_id: &str) -> Result<Vec<u8>, String> {
+        match Self::resolve_provider(device_id).await {
+            Ok(provider) => {
+                // Prefer WDA PNG screenshot when active, then pure-Rust CoreDevice
+                // ScreenCaptureServiceClient, then classic `screenshotr`.
+                let mut wda = WdaClient::new(&provider).with_timeout(Duration::from_millis(1200));
+                if let Ok(session_id) = wda.start_session(None).await {
+                    if let Ok(bytes) = wda.screenshot(Some(&session_id)).await {
+                        if !bytes.is_empty() {
+                            return Ok(bytes);
+                        }
+                    }
+                }
+                if let Ok(bytes) = self
+                    .coredevice
+                    .capture_screenshot(device_id.to_string(), provider.clone())
+                    .await
+                {
+                    if !bytes.is_empty() {
+                        return Ok(bytes);
+                    }
+                }
+                if let Ok(mut screenshot) = ScreenshotService::connect(&provider).await {
+                    if let Ok(bytes) = screenshot.take_screenshot().await {
+                        if !bytes.is_empty() {
+                            return Ok(bytes);
+                        }
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    capture_devicectl_screenshot(device_id).await
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    Err("ios_developer_mode_required: screenshotr unavailable (enable Developer Mode / mount DDI or start WDA)".into())
+                }
+            }
+            Err(mux_err) => {
+                #[cfg(target_os = "macos")]
+                {
+                    capture_devicectl_screenshot(device_id)
+                        .await
+                        .map_err(|cd_err| format!("{mux_err}; {cd_err}"))
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    Err(mux_err)
+                }
+            }
+        }
+    }
+
+    async fn perform_gesture_inner(
+        &self,
+        device_id: &str,
+        gesture: PhoneGestureKind,
+        coords: Option<(f32, f32)>,
+    ) -> Result<(), String> {
+        let provider = Self::resolve_provider(device_id).await?;
+        let mut wda = WdaClient::new(&provider).with_timeout(Duration::from_millis(1500));
+        if let Ok(session_id) = wda.start_session(None).await {
+            if let Some((sx, sy, ex, ey)) = directional_gesture_norm(gesture) {
+                let (w, h) = Self::window_size_points(&wda, &session_id).await;
+                wda.swipe(
+                    (sx as f64 * w).round() as i64,
+                    (sy as f64 * h).round() as i64,
+                    (ex as f64 * w).round() as i64,
+                    (ey as f64 * h).round() as i64,
+                    0.25,
+                    Some(&session_id),
+                )
+                .await
+                .map_err(|e| format!("ios_wda_swipe_failed: {e}"))?;
+                return Ok(());
+            }
+            return match gesture {
+                PhoneGestureKind::TapMatched | PhoneGestureKind::TapXy => {
+                    let (nx, ny) = coords
+                        .ok_or_else(|| "tap gesture requires normalized coordinates".to_string())?;
+                    let (w, h) = Self::window_size_points(&wda, &session_id).await;
+                    wda.tap(
+                        Some((nx as f64 * w).round()),
+                        Some((ny as f64 * h).round()),
+                        None,
+                        Some(&session_id),
+                    )
+                    .await
+                    .map_err(|e| format!("ios_wda_tap_failed: {e}"))?;
+                    Ok(())
+                }
+                PhoneGestureKind::KeyHome => wda
+                    .press_button("home", Some(&session_id))
+                    .await
+                    .map_err(|e| format!("ios_wda_button_failed: {e}")),
+                _ => unreachable!("directional gestures handled above"),
+            };
+        }
+
+        // Pure-Rust CoreDevice RSD HID path (no WDA required on iOS 17+/26+/27+).
+        self.coredevice
+            .perform_gesture(device_id.to_string(), provider, gesture, coords)
+            .await
+    }
+
+    async fn lock_device_inner(&self, device_id: &str) -> Result<(), String> {
+        let provider = Self::resolve_provider(device_id).await?;
+        match DiagnosticsRelayClient::connect(&provider).await {
+            Ok(mut diag) => match diag.sleep().await {
+                Ok(()) => Ok(()),
+                Err(diag_err) => {
+                    if self
+                        .coredevice
+                        .press_power_button(device_id.to_string(), provider)
+                        .await
+                        .is_ok()
+                    {
+                        return Ok(());
+                    }
+                    Err(format!("ios_lock_failed: {diag_err}"))
+                }
+            },
+            Err(diag_err) => {
+                if self
+                    .coredevice
+                    .press_power_button(device_id.to_string(), provider)
+                    .await
+                    .is_ok()
+                {
+                    return Ok(());
+                }
+                Err(format!("ios_diagnostics_relay_failed: {diag_err}"))
+            }
+        }
+    }
+
     async fn window_size_points(wda: &WdaClient<'_>, session_id: &str) -> (f64, f64) {
-        if let Ok(val) = wda.window_size(Some(session_id)).await {
+        let (mut w, mut h) = if let Ok(val) = wda.window_size(Some(session_id)).await {
             let w = val.get("width").and_then(|v| v.as_f64()).unwrap_or(390.0);
             let h = val.get("height").and_then(|v| v.as_f64()).unwrap_or(844.0);
             if w > 0.0 && h > 0.0 {
-                return (w, h);
+                (w, h)
+            } else {
+                (390.0, 844.0)
             }
+        } else {
+            (390.0, 844.0)
+        };
+        // Ensure dimensions reflect landscape orientation when `/orientation` reports landscape
+        // but `/window/size` returns portrait points.
+        if let Ok(raw_orient) = wda.orientation(Some(session_id)).await {
+            let orient = parse_wda_orientation(&raw_orient);
+            let (ow, oh) = oriented_viewport_dimensions(w.round() as u32, h.round() as u32, orient);
+            w = ow as f64;
+            h = oh as f64;
         }
-        (390.0, 844.0)
+        (w, h)
     }
 }
 
@@ -244,25 +417,39 @@ impl PhoneBackend for IosBackend {
                             .status()
                             .await
                             .is_ok();
+                        let cd_caps = self
+                            .coredevice
+                            .probe_capabilities(&dev.udid, provider.clone())
+                            .await;
                         let mut capabilities =
                             vec!["lock".to_string(), "screenshotr".to_string()];
                         if wda_ready {
-                            capabilities.push("ui_text".to_string());
-                            capabilities.push("ocr".to_string());
-                            capabilities.push("swipe".to_string());
-                            capabilities.push("tap".to_string());
-                        } else {
+                            for cap in ["ui_text", "ocr", "swipe", "tap"] {
+                                capabilities.push(cap.to_string());
+                            }
+                        }
+                        for cap in cd_caps.to_capability_strings() {
+                            if !capabilities.contains(&cap) {
+                                capabilities.push(cap);
+                            }
+                        }
+                        if !wda_ready && !cd_caps.has_hid() {
                             capabilities.push("wda_or_rsd_required_for_ui_and_touch".to_string());
                         }
+                        let status = if wda_ready {
+                            "wda_ready"
+                        } else if cd_caps.has_hid() {
+                            "coredevice_ready"
+                        } else {
+                            "connected"
+                        };
                         seen.insert(dev.udid.clone());
                         out.push(PhoneDeviceInfo {
                             platform: PhonePlatform::Ios,
                             id: dev.udid.clone(),
                             name: name.unwrap_or_else(|| dev.udid.clone()),
                             connected: true,
-                            status: Some(
-                                if wda_ready { "wda_ready" } else { "connected" }.to_string(),
-                            ),
+                            status: Some(status.to_string()),
                             os_version,
                             capabilities,
                         });
@@ -341,48 +528,7 @@ impl PhoneBackend for IosBackend {
         &'a self,
         device_id: &'a str,
     ) -> BoxFuture<'a, Result<Vec<u8>, String>> {
-        Box::pin(async move {
-            match Self::resolve_provider(device_id).await {
-                Ok(provider) => {
-                    // Prefer WDA PNG screenshot when active, then classic `screenshotr`.
-                    let mut wda = WdaClient::new(&provider).with_timeout(WDA_TIMEOUT);
-                    if let Ok(session_id) = wda.start_session(None).await {
-                        if let Ok(bytes) = wda.screenshot(Some(&session_id)).await {
-                            if !bytes.is_empty() {
-                                return Ok(bytes);
-                            }
-                        }
-                    }
-                    if let Ok(mut screenshot) = ScreenshotService::connect(&provider).await {
-                        if let Ok(bytes) = screenshot.take_screenshot().await {
-                            if !bytes.is_empty() {
-                                return Ok(bytes);
-                            }
-                        }
-                    }
-                    #[cfg(target_os = "macos")]
-                    {
-                        capture_devicectl_screenshot(device_id).await
-                    }
-                    #[cfg(not(target_os = "macos"))]
-                    {
-                        Err("ios_developer_mode_required: screenshotr unavailable (enable Developer Mode / mount DDI or start WDA)".into())
-                    }
-                }
-                Err(mux_err) => {
-                    #[cfg(target_os = "macos")]
-                    {
-                        capture_devicectl_screenshot(device_id)
-                            .await
-                            .map_err(|cd_err| format!("{mux_err}; {cd_err}"))
-                    }
-                    #[cfg(not(target_os = "macos"))]
-                    {
-                        Err(mux_err)
-                    }
-                }
-            }
-        })
+        Box::pin(self.capture_screenshot_inner(device_id))
     }
 
     fn perform_gesture<'a>(
@@ -391,74 +537,16 @@ impl PhoneBackend for IosBackend {
         gesture: PhoneGestureKind,
         coords: Option<(f32, f32)>,
     ) -> BoxFuture<'a, Result<(), String>> {
-        Box::pin(async move {
-            let provider = Self::resolve_provider(device_id).await?;
-            let mut wda = WdaClient::new(&provider).with_timeout(WDA_TIMEOUT);
-            let session_id = wda
-                .start_session(None)
-                .await
-                .map_err(|e| format!("ios_wda_or_rsd_required: touch gestures require active WDA or iOS 17+ RSD HID tunnel ({e})"))?;
-            if let Some((sx, sy, ex, ey)) = directional_swipe_norm(gesture) {
-                let (w, h) = Self::window_size_points(&wda, &session_id).await;
-                wda.swipe(
-                    (sx as f64 * w).round() as i64,
-                    (sy as f64 * h).round() as i64,
-                    (ex as f64 * w).round() as i64,
-                    (ey as f64 * h).round() as i64,
-                    0.25,
-                    Some(&session_id),
-                )
-                .await
-                .map_err(|e| format!("ios_wda_swipe_failed: {e}"))?;
-                return Ok(());
-            }
-            match gesture {
-                PhoneGestureKind::TapMatched | PhoneGestureKind::TapXy => {
-                    let (nx, ny) = coords.ok_or_else(|| {
-                        "tap gesture requires normalized coordinates".to_string()
-                    })?;
-                    let (w, h) = Self::window_size_points(&wda, &session_id).await;
-                    wda.tap(
-                        Some((nx as f64 * w).round()),
-                        Some((ny as f64 * h).round()),
-                        None,
-                        Some(&session_id),
-                    )
-                    .await
-                    .map_err(|e| format!("ios_wda_tap_failed: {e}"))?;
-                    Ok(())
-                }
-                PhoneGestureKind::KeyHome => wda
-                    .press_button("home", Some(&session_id))
-                    .await
-                    .map_err(|e| format!("ios_wda_button_failed: {e}")),
-                PhoneGestureKind::KeyBack => {
-                    let (w, h) = Self::window_size_points(&wda, &session_id).await;
-                    wda.swipe(
-                        (0.03 * w).round() as i64,
-                        (0.5 * h).round() as i64,
-                        (0.8 * w).round() as i64,
-                        (0.5 * h).round() as i64,
-                        0.22,
-                        Some(&session_id),
-                    )
-                    .await
-                    .map_err(|e| format!("ios_wda_back_swipe_failed: {e}"))
-                }
-                _ => unreachable!("directional gestures handled above"),
-            }
-        })
+        Box::pin(self.perform_gesture_inner(device_id, gesture, coords))
     }
 
     fn lock_device<'a>(&'a self, device_id: &'a str) -> BoxFuture<'a, Result<(), String>> {
-        Box::pin(async move {
-            let provider = Self::resolve_provider(device_id).await?;
-            let mut diag = DiagnosticsRelayClient::connect(&provider)
-                .await
-                .map_err(|e| format!("ios_diagnostics_relay_failed: {e}"))?;
-            diag.sleep()
-                .await
-                .map_err(|e| format!("ios_lock_failed: {e}"))
-        })
+        Box::pin(self.lock_device_inner(device_id))
+    }
+
+    fn last_orientation(&self, device_id: &str) -> Option<String> {
+        self.coredevice
+            .last_orientation(device_id)
+            .map(|o| o.as_wire_str().to_string())
     }
 }

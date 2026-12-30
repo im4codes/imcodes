@@ -118,6 +118,11 @@
   color: #fcd34d;
 }
 
+.la-pill.is-err {
+  background: rgba(239, 68, 68, 0.16);
+  color: #fca5a5;
+}
+
 .la-checkbox-cell,
 .la-switch-label {
   display: inline-flex;
@@ -304,6 +309,66 @@
   flex-direction: column;
   gap: 4px;
   font-size: 13px;
+}
+
+.la-inspector {
+  flex: 1 1 100%;
+  margin-top: 6px;
+}
+
+.la-inspector-body {
+  margin-top: 8px;
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  background: rgba(15, 23, 42, 0.28);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.la-inspector-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.la-inspector-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 240px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.la-inspector-item {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  background: rgba(148, 163, 184, 0.08);
+}
+
+.la-inspector-item.is-matched {
+  background: rgba(34, 197, 94, 0.18);
+  color: #bbf7d0;
+}
+
+.la-inspector-text {
+  word-break: break-word;
+}
+
+.la-inspector-bbox {
+  flex: 0 0 auto;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary, #94a3b8);
 }
 
 @media (max-width: 640px) {

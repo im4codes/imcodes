@@ -603,4 +603,153 @@ describe('PC App local-automation IPC controller', () => {
 
     controller.stop();
   });
+
+  it('tracks ruleStatuses from state_snapshot, updates on rule_status, and clears on deleteRule', async () => {
+    const changedSnapshots: LocalAutomationState[] = [];
+    let emitFromChild: ((ev: Record<string, unknown>) => void) | null = null;
+    const controller = createPcAppLocalAutomationController({
+      isTrustedSender: () => true,
+      userDataDir: tempDir,
+      helperBinaryPath: helperBin,
+      safeStorage: createFakeSafeStorage(),
+      sendToRenderer: (channel, payload) => {
+        if (channel === PC_APP_LOCAL_AUTOMATION_CHANNELS.changed) {
+          changedSnapshots.push(payload as LocalAutomationState);
+        }
+      },
+      spawnImpl: (_command, _args, _options) => {
+        const proc = createFakeChild((cmd, emitEvent) => {
+          emitFromChild = emitEvent;
+          if (cmd.cmd === 'get_state') {
+            emitEvent({
+              event: 'state_snapshot',
+              id: cmd.id,
+              config: {
+                ...createDefaultLocalAutomationConfig(),
+                phoneKeywordRules: [
+                  {
+                    id: 'r-ios-1',
+                    name: 'iOS rule',
+                    enabled: true,
+                    devicePlatform: 'ios',
+                    deviceId: 'UDID-1',
+                    detectionMode: 'ocr',
+                    checkIntervalSec: 3,
+                    cooldownSec: 3,
+                    pauseWhenPcLocked: true,
+                    scanRegion: { kind: 'full' },
+                    matchMode: 'any',
+                    keywords: ['next'],
+                    excludeKeywords: [],
+                    actions: [],
+                  },
+                ],
+              },
+              pcLocked: false,
+              bluetoothDevices: [],
+              phoneDevices: [],
+              ruleStatuses: [
+                { ruleId: 'r-ios-1', lastError: 'usb_required_for_touch' },
+              ],
+            });
+          } else if (cmd.cmd === 'delete_rule') {
+            emitEvent({ event: 'ack', id: cmd.id, ok: true });
+          }
+        });
+        return proc;
+      },
+      autoStart: true,
+    });
+
+    const initial = await controller.getState();
+    expect(initial.ruleStatuses).toEqual([
+      { ruleId: 'r-ios-1', lastError: 'usb_required_for_touch' },
+    ]);
+
+    emitFromChild?.({
+      event: 'rule_status',
+      status: {
+        ruleId: 'r-ios-1',
+        lastError: null,
+        lastTriggeredAtMs: 1700000000000,
+        lastMatchedText: 'next',
+        lastActionOk: true,
+        lastActionDetail: 'ok',
+      },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(changedSnapshots.at(-1)?.ruleStatuses).toEqual([
+      {
+        ruleId: 'r-ios-1',
+        lastError: null,
+        lastTriggeredAtMs: 1700000000000,
+        lastMatchedText: 'next',
+        lastActionOk: true,
+        lastActionDetail: 'ok',
+      },
+    ]);
+
+    const del = await controller.deleteRule('r-ios-1');
+    expect(del.ok).toBe(true);
+    expect(del.state?.ruleStatuses).toEqual([]);
+
+    controller.stop();
+  });
+
+  it('bounds rule_status recognized texts to 40 items and 200 chars preserving lastScanTotalHits', async () => {
+    const changedSnapshots: LocalAutomationState[] = [];
+    let emitFromChild: ((ev: Record<string, unknown>) => void) | null = null;
+    const controller = createPcAppLocalAutomationController({
+      isTrustedSender: () => true,
+      userDataDir: tempDir,
+      helperBinaryPath: helperBin,
+      safeStorage: createFakeSafeStorage(),
+      sendToRenderer: (channel, payload) => {
+        if (channel === PC_APP_LOCAL_AUTOMATION_CHANNELS.changed) {
+          changedSnapshots.push(payload as LocalAutomationState);
+        }
+      },
+      spawnImpl: () => createFakeChild((cmd, emitEvent) => {
+        emitFromChild = emitEvent;
+        if (cmd.cmd === 'get_state') {
+          emitEvent({
+            event: 'state_snapshot',
+            id: cmd.id,
+            config: createDefaultLocalAutomationConfig(),
+            pcLocked: false,
+            bluetoothDevices: [],
+            phoneDevices: [],
+            ruleStatuses: [],
+          });
+        }
+      }),
+      autoStart: true,
+    });
+    await controller.getState();
+
+    const oversizedHits = Array.from({ length: 55 }, (_, i) => ({
+      text: i === 0 ? '汉'.repeat(240) : `hit-${i}`,
+      bbox: [0.1, 0.2, 0.3, 0.05],
+      confidence: 0.95,
+      matched: i === 0,
+    }));
+    emitFromChild?.({
+      event: 'rule_status',
+      status: {
+        ruleId: 'r-dbg',
+        lastScanAtMs: 1700000001234,
+        lastSource: 'ocr',
+        lastOrientation: 'landscape_left',
+        lastScanTotalHits: 55,
+        lastRecognizedTexts: oversizedHits,
+      },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const st = changedSnapshots.at(-1)?.ruleStatuses?.find((s) => s.ruleId === 'r-dbg');
+    expect(st?.lastScanTotalHits).toBe(55);
+    expect(st?.lastRecognizedTexts).toHaveLength(40);
+    expect([...(st?.lastRecognizedTexts?.[0]?.text ?? '')]).toHaveLength(200);
+    expect(st?.lastOrientation).toBe('landscape_left');
+    controller.stop();
+  });
 });

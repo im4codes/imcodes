@@ -9,7 +9,8 @@ use imcodes_local_automation::bluetooth::{
     ProximityEvent, ProximityStateMachine,
 };
 use imcodes_local_automation::config::{
-    load_config, save_config_atomic, LocalAutomationConfig, PhoneKeywordRule, PhonePlatform,
+    load_config, save_config_atomic, DetectionMode, LocalAutomationConfig, PhoneKeywordRule,
+    PhonePlatform,
 };
 use imcodes_local_automation::edge_unlock::DEFAULT_EDGE_PANEL_BASE_URL;
 use imcodes_local_automation::keyword_watcher::{KeywordWatcherState, RuleEvaluation};
@@ -19,7 +20,7 @@ use imcodes_local_automation::phone::ios::IosBackend;
 use imcodes_local_automation::phone::{
     has_unmatched_enabled_rule, should_refresh_phones, PhoneBackend, PhoneDeviceInfo,
 };
-use imcodes_local_automation::protocol::{RpcCommand, RpcEvent};
+use imcodes_local_automation::protocol::{RpcCommand, RpcEvent, RuleStatus};
 use imcodes_local_automation::screen_lock;
 use imcodes_local_automation::unlock_proof::{
     parse_secret_base64url, verify_device_unlocked, DefaultUsbUnlockVerifier, UnlockGateResult,
@@ -29,7 +30,7 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
@@ -82,6 +83,41 @@ async fn list_all_phones(
 
 fn emit_event(tx: &mpsc::UnboundedSender<RpcEvent>, event: RpcEvent) {
     let _ = tx.send(event);
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn update_rule_status(
+    tx: &mpsc::UnboundedSender<RpcEvent>,
+    map: &mut HashMap<String, RuleStatus>,
+    next: RuleStatus,
+) {
+    let changed = map.get(&next.rule_id) != Some(&next);
+    if changed {
+        map.insert(next.rule_id.clone(), next.clone());
+        emit_event(tx, RpcEvent::RuleStatus { status: next });
+    }
+}
+
+/// Resolve the effective runtime rule for a target phone without weakening
+/// `KeywordWatcherState`'s strict `DetectionMode` unit semantics: when an iOS rule
+/// selects `ui_text` on a device lacking WDA `ui_text` capability, fall back to `ocr`.
+fn effective_runtime_rule(rule: &PhoneKeywordRule, dev: &PhoneDeviceInfo) -> PhoneKeywordRule {
+    if dev.platform == PhonePlatform::Ios
+        && rule.detection_mode == DetectionMode::UiText
+        && !dev.capabilities.iter().any(|c| c == "ui_text")
+    {
+        let mut copy = rule.clone();
+        copy.detection_mode = DetectionMode::Ocr;
+        copy
+    } else {
+        rule.clone()
+    }
 }
 
 #[tokio::main]
@@ -213,7 +249,8 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
     let mut cfg = load_config(&cfg_path).map_err(|e| e.to_string())?;
     let ocr = default_ocr_engine(ocr_bin.as_deref());
     let android: Arc<dyn PhoneBackend> = Arc::new(AndroidBackend::default());
-    let ios: Arc<dyn PhoneBackend> = Arc::new(IosBackend::new());
+    let ios_raw = Arc::new(IosBackend::new());
+    let ios: Arc<dyn PhoneBackend> = ios_raw.clone();
     let mut phones: HashMap<PhonePlatform, Arc<dyn PhoneBackend>> = HashMap::new();
     phones.insert(PhonePlatform::Android, android.clone());
     phones.insert(PhonePlatform::Ios, ios.clone());
@@ -262,6 +299,7 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
     let mut last_phone_refresh = Instant::now();
     let mut last_lock_check = Instant::now();
     let mut last_rule_poll: HashMap<String, Instant> = HashMap::new();
+    let mut rule_statuses: HashMap<String, RuleStatus> = HashMap::new();
     const PHONE_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
     const PC_LOCK_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -273,6 +311,7 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
             pc_locked,
             bluetooth_devices: bt_devices.clone(),
             phone_devices: phone_devices.clone(),
+            rule_statuses: rule_statuses.values().cloned().collect(),
         },
     );
 
@@ -304,6 +343,7 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                             pc_locked,
                             bluetooth_devices: bt_devices.clone(),
                             phone_devices: phone_devices.clone(),
+                            rule_statuses: rule_statuses.values().cloned().collect(),
                         });
                     }
                     RpcCommand::UpdateConfig { id, mut config } => {
@@ -361,6 +401,7 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                             Ok(()) => {
                                 cfg = next;
                                 last_rule_poll.remove(&rule_id);
+                                rule_statuses.remove(&rule_id);
                                 emit_event(&ev_tx, RpcEvent::Ack { id, ok: true, error: None });
                             }
                             Err(e) => {
@@ -547,14 +588,41 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                             && rule.device_id.as_deref().map(|id| id == d.id).unwrap_or(true)
                     });
                     let Some(dev) = target else {
+                        let disconnected_match = phone_devices.iter().find(|d| {
+                            !d.connected
+                                && rule.device_platform.map(|p| p == d.platform).unwrap_or(true)
+                                && rule.device_id.as_deref().map(|id| id == d.id).unwrap_or(true)
+                        });
+                        let err_msg = match disconnected_match {
+                            Some(d) if d.status.as_deref() == Some("usb_required_for_touch") => {
+                                "usb_required_for_touch".to_string()
+                            }
+                            Some(d) => d
+                                .status
+                                .clone()
+                                .unwrap_or_else(|| "device_disconnected".to_string()),
+                            None => "device_not_connected".to_string(),
+                        };
+                        let mut next_status = rule_statuses
+                            .get(&rule.id)
+                            .cloned()
+                            .unwrap_or_else(|| RuleStatus {
+                                rule_id: rule.id.clone(),
+                                ..Default::default()
+                            });
+                        next_status.last_error = Some(err_msg);
+                        update_rule_status(&ev_tx, &mut rule_statuses, next_status);
                         continue;
                     };
                     let backend = match dev.platform {
                         PhonePlatform::Android => android.as_ref(),
                         PhonePlatform::Ios => ios.as_ref(),
                     };
-                    match watcher.evaluate_rule_once(rule, &dev.id, backend, ocr.as_ref(), pc_locked, now).await {
-                        Ok(RuleEvaluation::Matched(matched)) => {
+                    let effective_rule = effective_runtime_rule(rule, dev);
+                    let scan_ts = now_epoch_ms();
+                    match watcher.evaluate_rule_once_with_debug(&effective_rule, &dev.id, backend, ocr.as_ref(), pc_locked, now).await {
+                        Ok((RuleEvaluation::Matched(matched), dbg)) => {
+                            let orientation = backend.last_orientation(&dev.id);
                             emit_event(&ev_tx, RpcEvent::RuleTriggered {
                                 rule_id: rule.id.clone(),
                                 device_id: dev.id.clone(),
@@ -563,19 +631,80 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                             let ctx = ActionContext {
                                 trigger: format!("phone_keyword:{}", rule.id),
                                 device_name: dev.name.clone(),
-                                keyword: matched.keyword,
-                                matched_text: matched.matched_text,
+                                keyword: matched.keyword.clone(),
+                                matched_text: matched.matched_text.clone(),
                                 matched_bbox: Some(matched.bbox),
                             };
                             let results = execute_actions(&rule.actions, &ctx, &host).await;
+                            let failed_detail = results
+                                .iter()
+                                .find(|r| !r.ok)
+                                .map(|r| format!("{}: {}", r.action_type, r.detail));
+                            let all_ok = failed_detail.is_none();
+                            let detail = failed_detail
+                                .clone()
+                                .or_else(|| results.last().map(|r| r.detail.clone()));
+                            let (last_source, last_scan_total_hits, last_recognized_texts) = dbg
+                                .map(|d| (d.source, d.total_hits, d.hits))
+                                .unwrap_or((Some(matched.source), 0, Vec::new()));
+                            update_rule_status(
+                                &ev_tx,
+                                &mut rule_statuses,
+                                RuleStatus {
+                                    rule_id: rule.id.clone(),
+                                    last_error: failed_detail,
+                                    last_triggered_at_ms: Some(scan_ts),
+                                    last_matched_text: Some(matched.matched_text),
+                                    last_action_ok: if results.is_empty() { None } else { Some(all_ok) },
+                                    last_action_detail: detail,
+                                    last_scan_at_ms: Some(scan_ts),
+                                    last_source,
+                                    last_orientation: orientation,
+                                    last_scan_total_hits,
+                                    last_recognized_texts,
+                                },
+                            );
                             emit_event(&ev_tx, RpcEvent::ActionResult {
                                 id: None,
                                 trigger: ctx.trigger,
                                 results,
                             });
                         }
+                        Ok((RuleEvaluation::NoMatch, dbg)) => {
+                            let orientation = backend.last_orientation(&dev.id);
+                            let mut next_status = rule_statuses
+                                .get(&rule.id)
+                                .cloned()
+                                .unwrap_or_else(|| RuleStatus {
+                                    rule_id: rule.id.clone(),
+                                    ..Default::default()
+                                });
+                            next_status.last_error = None;
+                            next_status.last_scan_at_ms = Some(scan_ts);
+                            next_status.last_orientation = orientation.or(next_status.last_orientation);
+                            if let Some(d) = dbg {
+                                next_status.last_source = d.source;
+                                next_status.last_scan_total_hits = d.total_hits;
+                                next_status.last_recognized_texts = d.hits;
+                            }
+                            update_rule_status(&ev_tx, &mut rule_statuses, next_status);
+                        }
                         Ok(_) => {}
                         Err(err) => {
+                            let orientation = backend.last_orientation(&dev.id);
+                            let mut next_status = rule_statuses
+                                .get(&rule.id)
+                                .cloned()
+                                .unwrap_or_else(|| RuleStatus {
+                                    rule_id: rule.id.clone(),
+                                    ..Default::default()
+                                });
+                            next_status.last_error = Some(err.clone());
+                            next_status.last_scan_at_ms = Some(scan_ts);
+                            if orientation.is_some() {
+                                next_status.last_orientation = orientation;
+                            }
+                            update_rule_status(&ev_tx, &mut rule_statuses, next_status);
                             emit_event(&ev_tx, RpcEvent::Log {
                                 level: "warn".into(),
                                 message: format!("rule '{}' failed: {err}", rule.id),
@@ -587,6 +716,7 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
         }
     }
 
+    ios_raw.shutdown().await;
     drop(host);
     drop(ev_tx);
     let _ = writer_task.await;

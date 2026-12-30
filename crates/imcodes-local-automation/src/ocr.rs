@@ -86,6 +86,7 @@ struct VisionWorker {
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    cold_start: bool,
 }
 
 impl Drop for VisionWorker {
@@ -137,6 +138,7 @@ impl VisionOcrEngine {
                 child,
                 stdin,
                 stdout: BufReader::new(stdout),
+                cold_start: true,
             });
         }
         Ok(slot.as_mut().expect("worker initialized"))
@@ -172,8 +174,15 @@ impl OcrEngine for VisionOcrEngine {
                 return Err(format!("ocr_unavailable: vision helper flush failed: {err}"));
             }
             let mut response_line = String::new();
+            // Allow extra time on the first call after spawning so Apple Vision can finish
+            // cold-loading its recognition models on newer macOS versions.
+            let timeout_dur = if worker.cold_start {
+                std::time::Duration::from_secs(30)
+            } else {
+                std::time::Duration::from_secs(10)
+            };
             let n = match tokio::time::timeout(
-                std::time::Duration::from_secs(10),
+                timeout_dur,
                 worker.stdout.read_line(&mut response_line),
             )
             .await
@@ -192,6 +201,7 @@ impl OcrEngine for VisionOcrEngine {
                 *guard = None;
                 return Err("ocr_unavailable: vision helper exited unexpectedly".into());
             }
+            worker.cold_start = false;
             let resp: VisionResponse = serde_json::from_str(response_line.trim())
                 .map_err(|e| format!("invalid vision ocr response: {e}"))?;
             if !resp.ok {

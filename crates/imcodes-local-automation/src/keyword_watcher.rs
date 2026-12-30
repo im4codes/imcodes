@@ -13,6 +13,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+pub const MAX_LAST_RECOGNIZED_TEXTS: usize = 40;
+pub const MAX_RECOGNIZED_TEXT_CHARS: usize = 200;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct KeywordMatch {
@@ -20,6 +23,80 @@ pub struct KeywordMatch {
     pub matched_text: String,
     pub bbox: [f32; 4],
     pub source: DetectionSource,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RecognizedTextEntry {
+    pub text: String,
+    pub bbox: [f32; 4],
+    pub confidence: f32,
+    pub matched: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanDebugSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<DetectionSource>,
+    pub total_hits: usize,
+    pub hits: Vec<RecognizedTextEntry>,
+}
+
+fn truncate_chars(raw: &str, max_chars: usize) -> String {
+    let mut chars = raw.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        collected
+    } else {
+        raw.to_string()
+    }
+}
+
+fn hit_matches_rule_keyword(rule: &PhoneKeywordRule, text: &str) -> bool {
+    if rule.keywords.is_empty() {
+        return false;
+    }
+    match rule.match_mode {
+        MatchMode::Any | MatchMode::All => {
+            let lower = text.to_lowercase();
+            rule.keywords
+                .iter()
+                .map(|k| k.trim())
+                .filter(|k| !k.is_empty())
+                .any(|kw| lower.contains(&kw.to_lowercase()))
+        }
+        MatchMode::Regex => rule.keywords.iter().any(|pattern| {
+            compile_bounded_regex(pattern)
+                .map(|re| re.is_match(text))
+                .unwrap_or(false)
+        }),
+    }
+}
+
+/// Build a strictly bounded debug snapshot (`<= 40` items, `<= 200` chars per text)
+/// preserving `total_hits` so callers can display a truncation notice when needed.
+pub fn build_scan_debug_snapshot(
+    rule: &PhoneKeywordRule,
+    hits: &[TextHit],
+    source: DetectionSource,
+) -> ScanDebugSnapshot {
+    let total_hits = hits.len();
+    let bounded_hits = hits
+        .iter()
+        .take(MAX_LAST_RECOGNIZED_TEXTS)
+        .map(|h| RecognizedTextEntry {
+            text: truncate_chars(&h.text, MAX_RECOGNIZED_TEXT_CHARS),
+            bbox: h.bbox,
+            confidence: h.confidence,
+            matched: hit_matches_rule_keyword(rule, &h.text),
+        })
+        .collect();
+    ScanDebugSnapshot {
+        source: Some(source),
+        total_hits,
+        hits: bounded_hits,
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -150,59 +227,127 @@ impl KeywordWatcherState {
         pc_locked: bool,
         now: Instant,
     ) -> Result<RuleEvaluation, String> {
+        let (eval, _debug) = self
+            .evaluate_rule_once_with_debug(rule, device_id, backend, ocr, pc_locked, now)
+            .await?;
+        Ok(eval)
+    }
+
+    pub async fn evaluate_rule_once_with_debug(
+        &mut self,
+        rule: &PhoneKeywordRule,
+        device_id: &str,
+        backend: &dyn PhoneBackend,
+        ocr: &dyn OcrEngine,
+        pc_locked: bool,
+        now: Instant,
+    ) -> Result<(RuleEvaluation, Option<ScanDebugSnapshot>), String> {
         if !rule.enabled {
-            return Ok(RuleEvaluation::SkippedDisabled);
+            return Ok((RuleEvaluation::SkippedDisabled, None));
         }
         if rule.pause_when_pc_locked && pc_locked {
-            return Ok(RuleEvaluation::SkippedPcLocked);
+            return Ok((RuleEvaluation::SkippedPcLocked, None));
         }
         let cooldown = Duration::from_secs_f64(rule.cooldown_sec.max(0.0));
         if let Some(last) = self.last_triggered.get(&rule.id) {
             if now.saturating_duration_since(*last) < cooldown {
-                return Ok(RuleEvaluation::SkippedCooldown);
+                return Ok((RuleEvaluation::SkippedCooldown, None));
             }
         }
         let screen_on = backend.is_screen_on(device_id).await?;
         if !screen_on {
-            return Ok(RuleEvaluation::SkippedPhoneScreenOff);
+            return Ok((RuleEvaluation::SkippedPhoneScreenOff, None));
         }
 
-        let matched = match rule.detection_mode {
+        let (matched, debug) = match rule.detection_mode {
             DetectionMode::UiText => {
                 let hits = backend.read_ui_text(device_id, &rule.scan_region).await?;
                 let filtered = filter_hits_by_region(hits, &rule.scan_region);
-                match_hits_against_rule(rule, &filtered, DetectionSource::UiText)
+                let dbg = build_scan_debug_snapshot(rule, &filtered, DetectionSource::UiText);
+                (
+                    match_hits_against_rule(rule, &filtered, DetectionSource::UiText),
+                    Some(dbg),
+                )
             }
             DetectionMode::Ocr => {
                 let png = backend.capture_screenshot(device_id).await?;
                 let hits = ocr.recognize(&png, &rule.scan_region).await?;
                 let filtered = filter_hits_by_region(hits, &rule.scan_region);
-                match_hits_against_rule(rule, &filtered, DetectionSource::Ocr)
+                let dbg = build_scan_debug_snapshot(rule, &filtered, DetectionSource::Ocr);
+                (
+                    match_hits_against_rule(rule, &filtered, DetectionSource::Ocr),
+                    Some(dbg),
+                )
             }
             DetectionMode::UiTextThenOcr => {
-                let ui_match = match backend.read_ui_text(device_id, &rule.scan_region).await {
+                let (ui_match, ui_dbg) = match backend.read_ui_text(device_id, &rule.scan_region).await {
                     Ok(hits) => {
                         let filtered = filter_hits_by_region(hits, &rule.scan_region);
-                        match_hits_against_rule(rule, &filtered, DetectionSource::UiText)
+                        let dbg = build_scan_debug_snapshot(rule, &filtered, DetectionSource::UiText);
+                        (
+                            match_hits_against_rule(rule, &filtered, DetectionSource::UiText),
+                            Some(dbg),
+                        )
                     }
-                    Err(_) => None,
+                    Err(_) => (None, None),
                 };
                 if ui_match.is_some() {
-                    ui_match
+                    (ui_match, ui_dbg)
                 } else {
                     let png = backend.capture_screenshot(device_id).await?;
                     let hits = ocr.recognize(&png, &rule.scan_region).await?;
                     let filtered = filter_hits_by_region(hits, &rule.scan_region);
-                    match_hits_against_rule(rule, &filtered, DetectionSource::Ocr)
+                    let dbg = build_scan_debug_snapshot(rule, &filtered, DetectionSource::Ocr);
+                    (
+                        match_hits_against_rule(rule, &filtered, DetectionSource::Ocr),
+                        Some(dbg),
+                    )
                 }
             }
         };
 
         if let Some(m) = matched {
             self.last_triggered.insert(rule.id.clone(), now);
-            Ok(RuleEvaluation::Matched(m))
+            Ok((RuleEvaluation::Matched(m), debug))
         } else {
-            Ok(RuleEvaluation::NoMatch)
+            Ok((RuleEvaluation::NoMatch, debug))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_snapshot_bounds_items_and_utf8_text_and_highlights_matches() {
+        let rule = PhoneKeywordRule {
+            id: "r1".into(),
+            keywords: vec!["确认".into()],
+            match_mode: MatchMode::Any,
+            ..Default::default()
+        };
+        let long_cjk: String = "字".repeat(250);
+        let mut hits: Vec<TextHit> = Vec::new();
+        for i in 0..55 {
+            hits.push(TextHit {
+                text: if i == 0 {
+                    "请确认操作".into()
+                } else if i == 1 {
+                    long_cjk.clone()
+                } else {
+                    format!("line-{i}")
+                },
+                confidence: 0.9,
+                bbox: [0.1, 0.2, 0.3, 0.05],
+            });
+        }
+        let snap = build_scan_debug_snapshot(&rule, &hits, DetectionSource::Ocr);
+        assert_eq!(snap.source, Some(DetectionSource::Ocr));
+        assert_eq!(snap.total_hits, 55);
+        assert_eq!(snap.hits.len(), MAX_LAST_RECOGNIZED_TEXTS);
+        assert!(snap.hits[0].matched);
+        assert!(!snap.hits[1].matched);
+        assert_eq!(snap.hits[1].text.chars().count(), MAX_RECOGNIZED_TEXT_CHARS);
     }
 }

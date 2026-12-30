@@ -2,6 +2,8 @@
 
 pub mod android;
 pub mod ios;
+pub mod ios_coredevice;
+pub mod orientation;
 pub mod xml_tree;
 
 use crate::config::{PhoneGestureKind, PhoneKeywordRule, PhonePlatform, ScanRegion};
@@ -122,4 +124,10 @@ pub trait PhoneBackend: Send + Sync {
     ) -> BoxFuture<'a, Result<(), String>>;
 
     fn lock_device<'a>(&'a self, device_id: &'a str) -> BoxFuture<'a, Result<(), String>>;
+
+    /// Most recently observed screen orientation wire string (`portrait`, `landscape_left`,
+    /// `landscape_right`, `portrait_upside_down`), if known without extra I/O.
+    fn last_orientation(&self, _device_id: &str) -> Option<String> {
+        None
+    }
 }

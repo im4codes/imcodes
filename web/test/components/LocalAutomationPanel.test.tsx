@@ -340,4 +340,149 @@ describe('LocalAutomationPanel', () => {
       expect(bridge.clearProximityPairSecret).toHaveBeenCalledTimes(1);
     });
   });
+
+  it('defaults iOS rules to ocr without ui_text, surfaces usb_required_for_touch, and renders ruleStatuses', async () => {
+    const config = createDefaultLocalAutomationConfig();
+    config.phoneKeywordRules = [
+      {
+        id: 'rule-ios-err',
+        name: 'iOS scroll',
+        enabled: true,
+        devicePlatform: 'ios',
+        deviceId: 'UDID-WIFI',
+        detectionMode: 'ui_text',
+        checkIntervalSec: 3,
+        cooldownSec: 3,
+        pauseWhenPcLocked: true,
+        scanRegion: { kind: 'full' },
+        matchMode: 'any',
+        keywords: ['next'],
+        excludeKeywords: [],
+        actions: [],
+      },
+      {
+        id: 'rule-ios-ok',
+        name: 'iOS active',
+        enabled: true,
+        devicePlatform: 'ios',
+        deviceId: 'UDID-USB',
+        detectionMode: 'ocr',
+        checkIntervalSec: 3,
+        cooldownSec: 3,
+        pauseWhenPcLocked: true,
+        scanRegion: { kind: 'full' },
+        matchMode: 'any',
+        keywords: ['continue'],
+        excludeKeywords: [],
+        actions: [],
+      },
+    ];
+    const bridge = makeMockBridge(makeBaseState({
+      config,
+      phoneDevices: [
+        {
+          id: 'UDID-USB',
+          platform: 'ios',
+          name: 'iPhone 12 Pro',
+          connected: true,
+          status: 'coredevice_ready',
+          capabilities: ['lock', 'ocr', 'coredevice_screenshot', 'coredevice_hid', 'swipe', 'tap'],
+        },
+        {
+          id: 'UDID-WIFI',
+          platform: 'ios',
+          name: 'iPhone 16',
+          connected: false,
+          status: 'usb_required_for_touch',
+          capabilities: ['usb_required_for_touch'],
+        },
+      ],
+      ruleStatuses: [
+        { ruleId: 'rule-ios-err', lastError: 'usb_required_for_touch' },
+        { ruleId: 'rule-ios-ok', lastTriggeredAtMs: 1700000000000, lastActionOk: true },
+      ],
+    }));
+
+    render(h(LocalAutomationPanel, { bridgeOverride: bridge }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('la-rule-error-rule-ios-err').textContent).toContain('usb_required_for_touch');
+    });
+    expect(screen.getByTestId('la-rule-triggered-rule-ios-ok')).toBeTruthy();
+    expect(screen.getByText(/CoreDevice ready/)).toBeTruthy();
+    expect(screen.getByText(/USB required/)).toBeTruthy();
+
+    // New rule targeting USB iOS without ui_text defaults to OCR
+    fireEvent.click(screen.getByTestId('la-add-rule-btn'));
+    const modeSelect = screen.getByTestId('la-detection-mode') as HTMLSelectElement;
+    expect(modeSelect.value).toBe('ocr');
+
+    // Switching back to ui_text shows the OCR auto-fallback hint
+    fireEvent.change(modeSelect, { target: { value: 'ui_text' } });
+    await waitFor(() => {
+      expect(screen.getByTestId('la-ios-ocr-fallback-hint')).toBeTruthy();
+    });
+  });
+
+  it('expands live text recognition inspector with orientation, source, bbox, highlight, and truncation notice', async () => {
+    const config = createDefaultLocalAutomationConfig();
+    config.phoneKeywordRules = [
+      {
+        id: 'rule-dbg',
+        name: 'Inspector rule',
+        enabled: true,
+        devicePlatform: 'ios',
+        deviceId: 'UDID-USB',
+        detectionMode: 'ocr',
+        checkIntervalSec: 3,
+        cooldownSec: 3,
+        pauseWhenPcLocked: true,
+        scanRegion: { kind: 'full' },
+        matchMode: 'any',
+        keywords: ['Continue'],
+        excludeKeywords: [],
+        actions: [],
+      },
+    ];
+    const bridge = makeMockBridge(makeBaseState({
+      config,
+      ruleStatuses: [
+        {
+          ruleId: 'rule-dbg',
+          lastScanAtMs: 1700000005000,
+          lastSource: 'ocr',
+          lastOrientation: 'landscape_left',
+          lastScanTotalHits: 45,
+          lastActionOk: true,
+          lastActionDetail: 'gesture_executed:SwipeUp',
+          lastRecognizedTexts: [
+            { text: 'Continue now', bbox: [0.1, 0.2, 0.3, 0.05], confidence: 0.99, matched: true },
+            { text: 'Menu', bbox: [0.8, 0.05, 0.1, 0.04], confidence: 0.9, matched: false },
+          ],
+        },
+      ],
+    }));
+
+    render(h(LocalAutomationPanel, { bridgeOverride: bridge }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('la-inspector-toggle-rule-dbg')).toBeTruthy();
+    });
+    // Default collapsed
+    expect(screen.queryByTestId('la-inspector-body-rule-dbg')).toBeNull();
+
+    // Expand
+    fireEvent.click(screen.getByTestId('la-inspector-toggle-rule-dbg'));
+    const body = await waitFor(() => screen.getByTestId('la-inspector-body-rule-dbg'));
+    expect(body.textContent).toContain('OCR');
+    expect(body.textContent).toContain('Landscape (left)');
+    expect(body.textContent).toContain('Hits: 45');
+    expect(body.textContent).toContain('Showing first 2 of 45');
+    expect(body.textContent).toContain('Continue now');
+    expect(body.textContent).toContain('[0.10, 0.20, 0.30, 0.05]');
+    expect(body.textContent).toContain('gesture_executed:SwipeUp');
+    const matchedItems = body.querySelectorAll('.la-inspector-item.is-matched');
+    expect(matchedItems).toHaveLength(1);
+    expect(matchedItems[0].textContent).toContain('Continue now');
+  });
 });

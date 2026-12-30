@@ -12,11 +12,13 @@ import {
   type LocalAutomationPhoneGestureKind,
   type LocalAutomationPhoneKeywordRule,
   type LocalAutomationPhonePlatform,
+  type LocalAutomationRuleStatus,
   type LocalAutomationScanRegion,
   type LocalAutomationState,
 } from '@shared/local-automation.js';
 import { getPcAppBridge, type PcAppLocalAutomationBridge } from '../native-platform.js';
 import { buildQrMatrixPath } from '../util/qr-svg.js';
+import { LocalAutomationRuleInspector } from './LocalAutomationRuleInspector.js';
 
 let pendingLocalAutomationTab = false;
 
@@ -423,6 +425,38 @@ export function LocalAutomationPanel({ bridgeOverride }: LocalAutomationPanelPro
   const defaultPhonePlatform: LocalAutomationPhonePlatform = defaultPhone?.platform ?? 'android';
   const defaultPhoneId = defaultPhone?.id ?? '';
   const pairedBtDevices = (state?.bluetoothDevices ?? []).filter((d) => d.paired);
+  const ruleStatusMap = new Map<string, LocalAutomationRuleStatus>(
+    (state?.ruleStatuses ?? []).map((s) => [s.ruleId, s]),
+  );
+
+  const phoneLacksUiText = (phone: LocalAutomationState['phoneDevices'][number] | null | undefined): boolean => (
+    Boolean(phone && phone.platform === 'ios' && !(phone.capabilities ?? []).includes('ui_text'))
+  );
+
+  const phoneNeedsUsb = (phone: LocalAutomationState['phoneDevices'][number] | null | undefined): boolean => (
+    Boolean(
+      phone
+      && phone.platform === 'ios'
+      && !phone.connected
+      && (phone.status === 'usb_required_for_touch' || (phone.capabilities ?? []).includes('usb_required_for_touch')),
+    )
+  );
+
+  const resolveRuleTargetPhone = (rule: LocalAutomationPhoneKeywordRule) => {
+    const phones = state?.phoneDevices ?? [];
+    if (rule.deviceId) {
+      return phones.find((p) => (
+        p.id === rule.deviceId
+        && (!rule.devicePlatform || p.platform === rule.devicePlatform)
+      )) ?? null;
+    }
+    if (rule.devicePlatform) {
+      return phones.find((p) => p.connected && p.platform === rule.devicePlatform)
+        ?? phones.find((p) => p.platform === rule.devicePlatform)
+        ?? null;
+    }
+    return defaultPhone;
+  };
 
   const handleRefresh = async () => {
     if (!bridge.refreshDevices) return;
@@ -562,6 +596,9 @@ export function LocalAutomationPanel({ bridgeOverride }: LocalAutomationPanelPro
     if (defaultPhone) {
       created.devicePlatform = defaultPhone.platform;
       created.deviceId = defaultPhone.id;
+      if (phoneLacksUiText(defaultPhone)) {
+        created.detectionMode = 'ocr';
+      }
     }
     setEditingRule(created);
     setKeywordsText('');
@@ -1026,11 +1063,25 @@ export function LocalAutomationPanel({ bridgeOverride }: LocalAutomationPanelPro
           {(state?.phoneDevices ?? []).length === 0 ? (
             <p class="la-muted">{t('local_automation.no_phones')}</p>
           ) : (
-            (state?.phoneDevices ?? []).map((phone) => (
-              <span key={`${phone.platform}-${phone.id}`} class={`la-pill ${phone.connected ? 'is-online' : ''}`}>
-                {phone.platform.toUpperCase()} · {phone.name || phone.id}
-              </span>
-            ))
+            (state?.phoneDevices ?? []).map((phone) => {
+              const needsUsb = phoneNeedsUsb(phone);
+              const badgeText = phone.status === 'wda_ready'
+                ? t('local_automation.status_wda_ready')
+                : phone.status === 'coredevice_ready'
+                  ? t('local_automation.status_coredevice_ready')
+                  : needsUsb
+                    ? t('local_automation.status_usb_required')
+                    : null;
+              return (
+                <span
+                  key={`${phone.platform}-${phone.id}`}
+                  class={`la-pill ${phone.connected ? 'is-online' : needsUsb ? 'is-warn' : ''}`}
+                >
+                  {phone.platform.toUpperCase()} · {phone.name || phone.id}
+                  {badgeText ? ` · ${badgeText}` : ''}
+                </span>
+              );
+            })
           )}
         </div>
 
@@ -1038,33 +1089,56 @@ export function LocalAutomationPanel({ bridgeOverride }: LocalAutomationPanelPro
           <p class="la-muted la-mt">{t('local_automation.no_rules')}</p>
         ) : (
           <div class="la-rule-list la-mt">
-            {draftConfig.phoneKeywordRules.map((rule) => (
-              <div key={rule.id} class="la-rule-card">
-                <div class="la-rule-card-main">
-                  <label class="la-switch-label">
-                    <input
-                      type="checkbox"
-                      checked={rule.enabled}
-                      onChange={() => void handleToggleRuleEnabled(rule)}
-                    />
-                    <strong>{rule.name || rule.id}</strong>
-                  </label>
-                  <div class="la-readiness-pills">
-                    <span class="la-pill">{t(`local_automation.detection_${rule.detectionMode}`)}</span>
-                    <span class="la-pill">{rule.checkIntervalSec}s</span>
-                    <span class="la-pill">{rule.keywords.join(', ')}</span>
+            {draftConfig.phoneKeywordRules.map((rule) => {
+              const rs = ruleStatusMap.get(rule.id);
+              const hasErr = Boolean(rs?.lastError);
+              const actionFailed = !hasErr && rs?.lastActionOk === false;
+              return (
+                <div key={rule.id} class="la-rule-card" data-testid={`la-rule-card-${rule.id}`}>
+                  <div class="la-rule-card-main">
+                    <label class="la-switch-label">
+                      <input
+                        type="checkbox"
+                        checked={rule.enabled}
+                        onChange={() => void handleToggleRuleEnabled(rule)}
+                      />
+                      <strong>{rule.name || rule.id}</strong>
+                    </label>
+                    <div class="la-readiness-pills">
+                      <span class="la-pill">{t(`local_automation.detection_${rule.detectionMode}`)}</span>
+                      <span class="la-pill">{rule.checkIntervalSec}s</span>
+                      <span class="la-pill">{rule.keywords.join(', ')}</span>
+                      {hasErr && (
+                        <span class="la-pill is-err" data-testid={`la-rule-error-${rule.id}`}>
+                          {t('local_automation.rule_last_error', { error: rs?.lastError ?? '' })}
+                        </span>
+                      )}
+                      {actionFailed && (
+                        <span class="la-pill is-warn" data-testid={`la-rule-error-${rule.id}`}>
+                          {t('local_automation.rule_last_error', { error: rs?.lastActionDetail ?? '' })}
+                        </span>
+                      )}
+                      {!hasErr && !actionFailed && rs?.lastTriggeredAtMs ? (
+                        <span class="la-pill is-online" data-testid={`la-rule-triggered-${rule.id}`}>
+                          {t('local_automation.rule_last_triggered', {
+                            time: new Date(rs.lastTriggeredAtMs).toLocaleTimeString(),
+                          })}
+                        </span>
+                      ) : null}
+                    </div>
                   </div>
+                  <div class="la-rule-card-actions">
+                    <button type="button" class="settings-btn-secondary" onClick={() => beginEditRule(rule)}>
+                      {t('local_automation.edit')}
+                    </button>
+                    <button type="button" class="settings-btn-secondary" onClick={() => void handleDeleteRule(rule.id)}>
+                      {t('local_automation.delete')}
+                    </button>
+                  </div>
+                  <LocalAutomationRuleInspector rule={rule} status={rs} t={t} />
                 </div>
-                <div class="la-rule-card-actions">
-                  <button type="button" class="settings-btn-secondary" onClick={() => beginEditRule(rule)}>
-                    {t('local_automation.edit')}
-                  </button>
-                  <button type="button" class="settings-btn-secondary" onClick={() => void handleDeleteRule(rule.id)}>
-                    {t('local_automation.delete')}
-                  </button>
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
 
@@ -1140,10 +1214,17 @@ export function LocalAutomationPanel({ bridgeOverride }: LocalAutomationPanelPro
                       return;
                     }
                     const [plat, ...rest] = val.split(':');
+                    const nextId = rest.join(':');
+                    const nextPlat = plat as LocalAutomationPhonePlatform;
+                    const picked = (state?.phoneDevices ?? []).find((p) => p.platform === nextPlat && p.id === nextId);
+                    const nextMode = editingRule.detectionMode === 'ui_text' && phoneLacksUiText(picked)
+                      ? 'ocr'
+                      : editingRule.detectionMode;
                     setEditingRule({
                       ...editingRule,
-                      devicePlatform: plat as LocalAutomationPhonePlatform,
-                      deviceId: rest.join(':'),
+                      devicePlatform: nextPlat,
+                      deviceId: nextId,
+                      detectionMode: nextMode,
                     });
                   }}
                 >
@@ -1175,6 +1256,25 @@ export function LocalAutomationPanel({ bridgeOverride }: LocalAutomationPanelPro
                 </select>
               </label>
             </div>
+
+            {(() => {
+              const targetPhone = resolveRuleTargetPhone(editingRule);
+              if (phoneNeedsUsb(targetPhone)) {
+                return (
+                  <p class="la-error-text la-mt-sm" data-testid="la-ios-usb-hint">
+                    {t('local_automation.ios_usb_required_hint')}
+                  </p>
+                );
+              }
+              if (editingRule.detectionMode === 'ui_text' && phoneLacksUiText(targetPhone)) {
+                return (
+                  <p class="la-muted la-mt-sm" data-testid="la-ios-ocr-fallback-hint">
+                    {t('local_automation.ios_ocr_fallback_hint')}
+                  </p>
+                );
+              }
+              return null;
+            })()}
 
             {(editingRule.scanRegion.kind === 'bottom_percent' || editingRule.scanRegion.kind === 'top_percent') && (
               <label class="la-field la-mt-sm">

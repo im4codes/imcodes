@@ -2,10 +2,14 @@
 
 use crate::config::{PhoneGestureKind, PhonePlatform, ScanRegion};
 use crate::ocr::{BoxFuture, TextHit};
-use crate::phone::xml_tree::parse_android_uiautomator_xml;
-use crate::phone::{
-    directional_swipe_norm, filter_hits_by_region, PhoneBackend, PhoneDeviceInfo,
+use crate::phone::orientation::{
+    directional_gesture_norm, orient_android_wm_size, parse_android_cur_size_from_dumpsys,
+    parse_android_rotation_from_dumpsys, ScreenOrientation,
 };
+use crate::phone::xml_tree::parse_android_uiautomator_xml;
+use crate::phone::{filter_hits_by_region, PhoneBackend, PhoneDeviceInfo};
+use std::collections::HashMap;
+use std::sync::Mutex;
 use tokio::process::Command;
 
 const ADB_KEY_POWER: &str = "26";
@@ -14,6 +18,7 @@ const ADB_KEY_BACK: &str = "4";
 
 pub struct AndroidBackend {
     adb_bin: String,
+    last_orientations: Mutex<HashMap<String, ScreenOrientation>>,
 }
 
 impl Default for AndroidBackend {
@@ -26,6 +31,13 @@ impl AndroidBackend {
     pub fn new(adb_bin: impl Into<String>) -> Self {
         Self {
             adb_bin: adb_bin.into(),
+            last_orientations: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn record_orientation(&self, device_id: &str, orient: ScreenOrientation) {
+        if let Ok(mut map) = self.last_orientations.lock() {
+            map.insert(device_id.to_string(), orient);
         }
     }
 
@@ -45,9 +57,41 @@ impl AndroidBackend {
     }
 
     async fn query_screen_size(&self, device_id: &str) -> Result<(u32, u32), String> {
+        // Prefer active rotated viewport (`cur=WxH`) from `dumpsys window displays`,
+        // otherwise combine `wm size` with rotation from `dumpsys` so landscape
+        // coordinates match the visual screen orientation.
+        let dumpsys_displays = self
+            .run_adb(&["-s", device_id, "shell", "dumpsys", "window", "displays"])
+            .await
+            .ok()
+            .map(|b| String::from_utf8_lossy(&b).into_owned());
+        if let Some(ref raw) = dumpsys_displays {
+            if let Some(cur) = parse_android_cur_size_from_dumpsys(raw) {
+                let orient = parse_android_rotation_from_dumpsys(raw).unwrap_or_else(|| {
+                    crate::phone::orientation::orientation_from_dimensions(cur.0, cur.1)
+                });
+                self.record_orientation(device_id, orient);
+                return Ok(cur);
+            }
+        }
         let out = self.run_adb(&["-s", device_id, "shell", "wm", "size"]).await?;
-        parse_adb_wm_size(&String::from_utf8_lossy(&out))
-            .ok_or_else(|| "failed to parse Android screen size".to_string())
+        let natural = parse_adb_wm_size(&String::from_utf8_lossy(&out))
+            .ok_or_else(|| "failed to parse Android screen size".to_string())?;
+        let rotation = dumpsys_displays
+            .as_deref()
+            .and_then(parse_android_rotation_from_dumpsys)
+            .or(None);
+        let orientation = match rotation {
+            Some(o) => o,
+            None => self
+                .run_adb(&["-s", device_id, "shell", "dumpsys", "input"])
+                .await
+                .ok()
+                .and_then(|b| parse_android_rotation_from_dumpsys(&String::from_utf8_lossy(&b)))
+                .unwrap_or(ScreenOrientation::Portrait),
+        };
+        self.record_orientation(device_id, orientation);
+        Ok(orient_android_wm_size(natural.0, natural.1, orientation))
     }
 }
 
@@ -201,7 +245,19 @@ impl PhoneBackend for AndroidBackend {
         coords: Option<(f32, f32)>,
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
-            if let Some((sx, sy, ex, ey)) = directional_swipe_norm(gesture) {
+            if gesture == PhoneGestureKind::KeyBack {
+                self.run_adb(&[
+                    "-s",
+                    device_id,
+                    "shell",
+                    "input",
+                    "keyevent",
+                    ADB_KEY_BACK,
+                ])
+                .await?;
+                return Ok(());
+            }
+            if let Some((sx, sy, ex, ey)) = directional_gesture_norm(gesture) {
                 let (w, h) = self.query_screen_size(device_id).await?;
                 let (x1, y1) = norm_to_pixels(sx, sy, w, h);
                 let (x2, y2) = norm_to_pixels(ex, ey, w, h);
@@ -240,18 +296,6 @@ impl PhoneBackend for AndroidBackend {
                     .await?;
                     Ok(())
                 }
-                PhoneGestureKind::KeyBack => {
-                    self.run_adb(&[
-                        "-s",
-                        device_id,
-                        "shell",
-                        "input",
-                        "keyevent",
-                        ADB_KEY_BACK,
-                    ])
-                    .await?;
-                    Ok(())
-                }
                 _ => unreachable!("directional gestures handled above"),
             }
         })
@@ -270,5 +314,13 @@ impl PhoneBackend for AndroidBackend {
             .await?;
             Ok(())
         })
+    }
+
+    fn last_orientation(&self, device_id: &str) -> Option<String> {
+        self.last_orientations
+            .lock()
+            .ok()?
+            .get(device_id)
+            .map(|o| o.as_wire_str().to_string())
     }
 }

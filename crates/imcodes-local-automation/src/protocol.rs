@@ -3,7 +3,7 @@
 use crate::actions::{ActionExecutionResult, NotifySessionEvent};
 use crate::bluetooth::PairedBluetoothDevice;
 use crate::config::{AutomationAction, LocalAutomationConfig, PhoneKeywordRule};
-use crate::keyword_watcher::KeywordMatch;
+use crate::keyword_watcher::{DetectionSource, KeywordMatch, RecognizedTextEntry};
 use crate::phone::PhoneDeviceInfo;
 use serde::{Deserialize, Serialize};
 
@@ -50,6 +50,32 @@ pub enum RpcCommand {
     },
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleStatus {
+    pub rule_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_triggered_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_matched_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_action_ok: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_action_detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_scan_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_source: Option<DetectionSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_orientation: Option<String>,
+    #[serde(default)]
+    pub last_scan_total_hits: usize,
+    #[serde(default)]
+    pub last_recognized_texts: Vec<RecognizedTextEntry>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum RpcEvent {
@@ -60,6 +86,11 @@ pub enum RpcEvent {
         pc_locked: bool,
         bluetooth_devices: Vec<PairedBluetoothDevice>,
         phone_devices: Vec<PhoneDeviceInfo>,
+        #[serde(default)]
+        rule_statuses: Vec<RuleStatus>,
+    },
+    RuleStatus {
+        status: RuleStatus,
     },
     BluetoothDevices {
         #[serde(skip_serializing_if = "Option::is_none")]
