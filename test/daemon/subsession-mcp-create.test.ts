@@ -396,6 +396,135 @@ describe('createSubSessionFromMcp', () => {
     expect(retry4.cleaned).toEqual([pending4[0]!.sessionName]);
     expect(h4.identities.size).toBe(0);
   });
+
+  it('recovers transient removeIdentity failure via normal createSubSessionFromMcp path & bounded timer (no helper call)', async () => {
+    vi.useFakeTimers();
+    try {
+      const existingSubs = Array.from({ length: TASK_PAIR_AUTO_CREATED_SESSION_MAX_PER_PROJECT - 1 }, (_, i) =>
+        makeBrain({ name: `deck_sub_rec${i}`, role: `rec${i}`, parentSession: 'deck_alpha_brain' }),
+      );
+      const h = makeDeps([makeBrain(), ...existingSubs]);
+      let announceCalls = 0;
+      let deleteCalls = 0;
+      let stopCalls = 0;
+      const deps: CreateSubSessionFromMcpDeps = {
+        ...h.deps,
+        announce: async (link, id) => {
+          announceCalls += 1;
+          // Only the first creation attempt fails announce.
+          if (announceCalls === 1) return 'failed';
+          return h.deps.announce!(link, id);
+        },
+        stopSubSession: async (name, link) => {
+          stopCalls += 1;
+          return h.deps.stopSubSession!(name, link);
+        },
+        removeIdentity: async (scope, scopeKey) => {
+          deleteCalls += 1;
+          if (deleteCalls === 1) throw new Error('sqlite busy');
+          await h.deps.removeIdentity!(scope, scopeKey);
+        },
+      };
+
+      const failRes = await createSubSessionFromMcp({
+        callerName: 'deck_alpha_brain',
+        identity: 'Transient failed role',
+      }, deps);
+      expect(failRes.ok).toBe(false);
+      expect(getPendingSubSessionCleanupsForTests()).toHaveLength(1);
+      expect(h.identities.size).toBe(1);
+      expect(deleteCalls).toBe(1);
+
+      // Advance timers so the bounded background retry runs automatically without calling any test helper.
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(deleteCalls).toBe(2);
+      expect(stopCalls).toBe(1); // stopConfirmed=true skips repeating stop!
+      expect(h.identities.size).toBe(0);
+      expect(getPendingSubSessionCleanupsForTests()).toHaveLength(0);
+
+      // Now normal creation of the 30th sub-session succeeds!
+      const okRes = await createSubSessionFromMcp({
+        callerName: 'deck_alpha_brain',
+        label: 'Thirtieth',
+        identity: 'Final 30th role',
+      }, deps);
+      expect(okRes.ok).toBe(true);
+      expect(h.identities.size).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('recovers transient stop & removeIdentity failures before capacity check on next same-project create without touching other projects', async () => {
+    const betaBrain = makeBrain({ name: 'deck_beta_brain', projectName: 'beta', projectDir: '/workspace/beta' });
+    const existingAlpha = Array.from({ length: TASK_PAIR_AUTO_CREATED_SESSION_MAX_PER_PROJECT - 1 }, (_, i) =>
+      makeBrain({ name: `deck_sub_slot${i}`, role: `slot${i}`, parentSession: 'deck_alpha_brain' }),
+    );
+    const h = makeDeps([makeBrain(), betaBrain, ...existingAlpha]);
+
+    let betaStops = 0;
+    const betaFail = await createSubSessionFromMcp({
+      callerName: 'deck_beta_brain',
+      identity: 'Beta pending role',
+    }, {
+      ...h.deps,
+      startSubSession: async (sub) => {
+        h.store.set(`deck_sub_${sub.id}`, {
+          name: `deck_sub_${sub.id}`,
+          projectName: 'beta',
+          role: sub.id,
+          agentType: sub.type as SessionRecord['agentType'],
+          projectDir: sub.cwd ?? '/workspace/beta',
+          state: 'idle',
+          restarts: 0,
+          createdAt: 2,
+          updatedAt: 2,
+          parentSession: 'deck_beta_brain',
+        });
+      },
+      announce: async () => 'failed',
+      stopSubSession: async () => { betaStops += 1; return { ok: false }; },
+    });
+    expect(betaFail.ok).toBe(false);
+    expect(getPendingSubSessionCleanupsForTests().map((e) => e.projectName)).toEqual(['beta']);
+
+    // Alpha fails once with transient stop ok:false.
+    let alphaAnnounce = 0;
+    let alphaStop = 0;
+    const alphaDeps: CreateSubSessionFromMcpDeps = {
+      ...h.deps,
+      announce: async (link, id) => {
+        alphaAnnounce += 1;
+        return alphaAnnounce === 1 ? 'failed' : h.deps.announce!(link, id);
+      },
+      stopSubSession: async (name, link) => {
+        alphaStop += 1;
+        if (alphaStop === 1) return { ok: false, failed: [{ sessionName: name, message: 'busy' }] };
+        return h.deps.stopSubSession!(name, link);
+      },
+    };
+    const alphaFail = await createSubSessionFromMcp({
+      callerName: 'deck_alpha_brain',
+      identity: 'Alpha transient role',
+    }, alphaDeps);
+    expect(alphaFail.ok).toBe(false);
+    expect(getPendingSubSessionCleanupsForTests()).toHaveLength(2);
+    // While alpha stop failed, alpha identity must still be preserved!
+    expect(h.identities.size).toBe(2);
+
+    // Next normal alpha creation reclaims alpha's pending cleanup BEFORE capacity check, frees slot 30,
+    // removes alpha's old role identity, and does NOT touch beta's pending cleanup!
+    const alphaOk = await createSubSessionFromMcp({
+      callerName: 'deck_alpha_brain',
+      label: 'Recovered 30th',
+      identity: 'Fresh 30th role',
+    }, alphaDeps);
+    expect(alphaOk.ok).toBe(true);
+    expect(alphaStop).toBe(2);
+    expect(betaStops).toBe(1);
+    expect(getPendingSubSessionCleanupsForTests().map((e) => e.projectName)).toEqual(['beta']);
+    expect([...h.identities.values()].sort()).toEqual(['Beta pending role', 'Fresh 30th role']);
+  });
 });
 
 describe('session_create MCP tool & contract wiring', () => {

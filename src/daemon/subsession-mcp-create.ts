@@ -50,12 +50,29 @@ interface PendingSubSessionCleanup {
   link: unknown;
   stopConfirmed: boolean;
   lastError: string;
+  attempts: number;
+  lookup: (name: string) => SessionRecord | null | undefined;
+  stopFn: (sessionName: string, link: unknown) => Promise<{ ok: boolean; failed?: Array<{ sessionName?: string; message?: string }> }>;
+  removeIdentityFn: (scope: typeof SESSION_IDENTITY_SCOPES.SESSION, scopeKey: string) => Promise<unknown>;
 }
+
+const CLEANUP_RETRY_DELAYS_MS = [1_000, 5_000, 15_000, 60_000] as const;
 
 // Track concurrent in-flight creations per project so parallel calls cannot exceed the cap.
 const inFlightBySessionName = new Map<string, string>();
 // Track failed rollbacks keyed strictly by the created sessionName so retries clean only that record.
 const pendingCleanupBySessionName = new Map<string, PendingSubSessionCleanup>();
+// Single-flight dedup so concurrent background/create retries never double-stop or race.
+const inFlightCleanupBySessionName = new Map<string, Promise<{ ok: true } | { ok: false; error: string }>>();
+const pendingCleanupTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function clearPendingCleanupTimer(sessionName: string): void {
+  const timer = pendingCleanupTimers.get(sessionName);
+  if (timer) {
+    clearTimeout(timer);
+    pendingCleanupTimers.delete(sessionName);
+  }
+}
 
 function countProjectSubSessions(projectName: string, sessions: readonly SessionRecord[]): number {
   const names = new Set<string>();
@@ -172,16 +189,70 @@ async function runSinglePendingCleanup(
   return { ok: true };
 }
 
+async function runSinglePendingCleanupSingleFlight(
+  entry: PendingSubSessionCleanup,
+  deps: {
+    lookup: (name: string) => SessionRecord | null | undefined;
+    stopFn: (sessionName: string, link: unknown) => Promise<{ ok: boolean; failed?: Array<{ sessionName?: string; message?: string }> }>;
+    removeIdentityFn: (scope: typeof SESSION_IDENTITY_SCOPES.SESSION, scopeKey: string) => Promise<unknown>;
+  },
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const existing = inFlightCleanupBySessionName.get(entry.sessionName);
+  if (existing) {
+    return existing;
+  }
+  const run = runSinglePendingCleanup(entry, deps)
+    .then((res) => {
+      if (res.ok) {
+        clearPendingCleanupTimer(entry.sessionName);
+      }
+      return res;
+    })
+    .finally(() => {
+      inFlightCleanupBySessionName.delete(entry.sessionName);
+    });
+  inFlightCleanupBySessionName.set(entry.sessionName, run);
+  return run;
+}
+
+function schedulePendingCleanupRetry(entry: PendingSubSessionCleanup): void {
+  if (pendingCleanupTimers.has(entry.sessionName)) return;
+  if (entry.attempts >= CLEANUP_RETRY_DELAYS_MS.length) return;
+  const delayMs = CLEANUP_RETRY_DELAYS_MS[entry.attempts]!;
+  const timer = setTimeout(() => {
+    pendingCleanupTimers.delete(entry.sessionName);
+    const current = pendingCleanupBySessionName.get(entry.sessionName);
+    if (!current) return;
+    void runSinglePendingCleanupSingleFlight(current, {
+      lookup: current.lookup,
+      stopFn: current.stopFn,
+      removeIdentityFn: current.removeIdentityFn,
+    }).then((res) => {
+      if (!res.ok) {
+        current.attempts += 1;
+        schedulePendingCleanupRetry(current);
+      }
+    });
+  }, delayMs);
+  timer.unref?.();
+  pendingCleanupTimers.set(entry.sessionName, timer);
+}
+
 export async function retryPendingSubSessionCleanups(
   deps: CreateSubSessionFromMcpDeps = {},
+  options?: { projectName?: string },
 ): Promise<{ cleaned: string[]; remaining: Array<{ sessionName: string; error: string }> }> {
-  const lookup = deps.getSession ?? getSession;
-  const stopFn = deps.stopSubSession ?? ((name: string, link: unknown) => stopSubSession(name, link as Parameters<typeof stopSubSession>[1]));
-  const removeIdentityFn = deps.removeIdentity ?? removeLocalSessionIdentityProfile;
   const cleaned: string[] = [];
   const remaining: Array<{ sessionName: string; error: string }> = [];
   for (const entry of [...pendingCleanupBySessionName.values()]) {
-    const res = await runSinglePendingCleanup(entry, { lookup, stopFn, removeIdentityFn });
+    if (options?.projectName !== undefined && entry.projectName !== options.projectName) {
+      continue;
+    }
+    const res = await runSinglePendingCleanupSingleFlight(entry, {
+      lookup: deps.getSession ?? entry.lookup ?? getSession,
+      stopFn: deps.stopSubSession ?? entry.stopFn ?? ((name: string, link: unknown) => stopSubSession(name, link as Parameters<typeof stopSubSession>[1])),
+      removeIdentityFn: deps.removeIdentity ?? entry.removeIdentityFn ?? removeLocalSessionIdentityProfile,
+    });
     if (res.ok) {
       cleaned.push(entry.sessionName);
     } else {
@@ -197,6 +268,7 @@ export function getPendingSubSessionCleanupsForTests(): Array<{
   scopeKey: string | null;
   stopConfirmed: boolean;
   lastError: string;
+  attempts: number;
 }> {
   return [...pendingCleanupBySessionName.values()].map((e) => ({
     sessionName: e.sessionName,
@@ -204,11 +276,16 @@ export function getPendingSubSessionCleanupsForTests(): Array<{
     scopeKey: e.scopeKey,
     stopConfirmed: e.stopConfirmed,
     lastError: e.lastError,
+    attempts: e.attempts,
   }));
 }
 
 export function __resetPendingSubSessionCleanupsForTests(): void {
+  for (const sessionName of [...pendingCleanupTimers.keys()]) {
+    clearPendingCleanupTimer(sessionName);
+  }
   pendingCleanupBySessionName.clear();
+  inFlightCleanupBySessionName.clear();
 }
 
 async function defaultResolveBoundServerId(): Promise<string> {
@@ -359,6 +436,9 @@ export async function createSubSessionFromMcp(
     };
   }
 
+  // Reclaim any recovered transient rollbacks for this project before checking capacity.
+  await retryPendingSubSessionCleanups(deps, { projectName: caller.projectName });
+
   const currentCount = countProjectSubSessions(caller.projectName, listAll());
   if (currentCount >= maxPerProject) {
     return {
@@ -409,13 +489,18 @@ export async function createSubSessionFromMcp(
       link,
       stopConfirmed: !started,
       lastError: '',
+      attempts: 0,
+      lookup,
+      stopFn,
+      removeIdentityFn,
     };
-    const res = await runSinglePendingCleanup(entry, { lookup, stopFn, removeIdentityFn });
+    const res = await runSinglePendingCleanupSingleFlight(entry, { lookup, stopFn, removeIdentityFn });
     if (!res.ok) {
       pendingCleanupBySessionName.set(sessionName, entry);
+      schedulePendingCleanupRetry(entry);
       logger.warn(
         { parentSession: caller.name, sessionName, scopeKey: wroteIdentityScopeKey, cleanupError: res.error },
-        'createSubSessionFromMcp rollback incomplete; retained pending cleanup entry',
+        'createSubSessionFromMcp rollback incomplete; retained pending cleanup entry and scheduled bounded retry',
       );
       return res.error;
     }
