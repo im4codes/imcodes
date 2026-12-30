@@ -36,6 +36,7 @@ import {
   revokeTurnAuthorityGrantByToken,
 } from '../share/shared-machine-authority.js';
 import type { Database } from '../db/client.js';
+import { dispatchCronAlertToChannels } from '../channels/notifications.js';
 import {
   CRON_DELIVERY_LEDGER_CAPABILITY_V2,
   CRON_ENTERPRISE_LOCAL_DISPATCH_DISABLED_ERROR,
@@ -1598,6 +1599,15 @@ export async function jobDispatchCron(env: Env): Promise<void> {
 }
 
 async function recordCronErrorAndIngest(env: Env, job: ClaimedCronJob, detail: string, _reportedAt: number): Promise<void> {
+  if (job.user_id) {
+    void dispatchCronAlertToChannels(env.DB, env, {
+      userId: job.user_id,
+      serverId: job.server_id,
+      jobName: job.name,
+      status: 'error',
+      detail,
+    }).catch(() => {});
+  }
   if (job.execution_id) {
     await env.DB.execute('UPDATE cron_executions SET status = $1, detail = $2 WHERE id = $3 AND status = $4', [
       'error', detail, job.execution_id, 'dispatching',

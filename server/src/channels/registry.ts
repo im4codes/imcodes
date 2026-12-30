@@ -1,0 +1,70 @@
+import type { ChannelPluginManifest } from '../../../shared/channel-plugins.js';
+import type { ServerChannelPlugin } from './types.js';
+import { genericWebhookPlugin } from './plugins/generic-webhook.js';
+import { customBridgePlugin } from './plugins/custom-bridge.js';
+import { telegramChannelPlugin } from './plugins/telegram.js';
+import { discordChannelPlugin } from './plugins/discord.js';
+import { feishuLegacyAdapterPlugin } from './plugins/legacy-adapter.js';
+
+const builtins: readonly ServerChannelPlugin[] = [
+  telegramChannelPlugin,
+  discordChannelPlugin,
+  feishuLegacyAdapterPlugin,
+  customBridgePlugin,
+  genericWebhookPlugin,
+];
+
+const BUILTIN_IDS = new Set<string>(builtins.map((p) => p.manifest.id));
+const plugins = new Map<string, ServerChannelPlugin>();
+
+function ensureBuiltins(): void {
+  if (plugins.size > 0) return;
+  for (const p of builtins) {
+    plugins.set(p.manifest.id, p);
+  }
+}
+
+ensureBuiltins();
+
+export function getBuiltinChannelPluginIds(): ReadonlySet<string> {
+  return BUILTIN_IDS;
+}
+
+export function registerChannelPlugin(
+  plugin: ServerChannelPlugin,
+  opts?: { allowOverrideExternal?: boolean },
+): { ok: true } | { ok: false; reason: string } {
+  ensureBuiltins();
+  const id = plugin.manifest.id.toLowerCase();
+  if (BUILTIN_IDS.has(id)) {
+    return { ok: false, reason: 'cannot_override_builtin_plugin' };
+  }
+  if (plugins.has(id) && !opts?.allowOverrideExternal) {
+    return { ok: false, reason: 'plugin_already_registered' };
+  }
+  plugins.set(id, plugin);
+  return { ok: true };
+}
+
+export function getChannelPlugin(pluginId: string): ServerChannelPlugin | undefined {
+  ensureBuiltins();
+  return plugins.get(pluginId.toLowerCase());
+}
+
+export function listChannelPlugins(): ServerChannelPlugin[] {
+  ensureBuiltins();
+  return [...plugins.values()];
+}
+
+export function listChannelManifests(): ChannelPluginManifest[] {
+  ensureBuiltins();
+  return [...plugins.values()].map((p) => p.manifest);
+}
+
+/** Test helper: remove externally loaded plugins while keeping builtins intact. */
+export function resetExternalChannelPlugins(): void {
+  plugins.clear();
+  for (const p of builtins) {
+    plugins.set(p.manifest.id, p);
+  }
+}

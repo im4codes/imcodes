@@ -1758,7 +1758,7 @@ async function resolveDaemonSelfAccess(
   return { ok: true, authority };
 }
 
-async function checkDaemonSelfAccess(
+export async function checkDaemonSelfAccess(
   c: { req: { header: (name: string) => string | undefined }; env: Env; json: (data: unknown, status?: number) => Response },
   serverRow: { serverId: string; userId: string },
   options: { blockSharedHost?: boolean; denyParticipant?: boolean } = {},

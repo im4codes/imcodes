@@ -58,6 +58,7 @@ import { AGENT_SKILLS_MSG } from '../../shared/agent-skills.js';
 import { AGENT_MCP_MSG } from '../../shared/agent-mcp.js';
 import type { CronRunTimelineProjection } from '../../shared/cron-types.js';
 import { handleAgentMcpCommand } from './agent-mcp.js';
+import { getActiveChannelPluginManager } from './channels/manager.js';
 import { expandAgentSkillReferences, handleAgentSkillsCommand } from './agent-skills.js';
 import {
   SESSION_MODEL_APPLIED,
@@ -3334,6 +3335,7 @@ function handleWebCommandInternal(msg: unknown, serverLink: ServerLink): void {
 }
 
 function dispatchWebCommand(cmd: Record<string, unknown>, serverLink: ServerLink): void {
+  if (getActiveChannelPluginManager()?.handleCommand(cmd)) return;
   switch (cmd.type) {
     case 'inbound':
       void handleInbound(cmd);

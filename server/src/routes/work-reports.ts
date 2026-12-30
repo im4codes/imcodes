@@ -43,6 +43,7 @@ import {
   type DaemonCallerAuthority,
 } from '../security/daemon-scope.js';
 import type { CloudDocStorage } from '../storage/cloud-doc-storage.js';
+import { dispatchWorkReportToChannels } from '../channels/notifications.js';
 import { exportWorkReportsToCloudDoc, generateWorkReportDigest } from '../work-reports/digest.js';
 import { authorizeTimelineSession } from './timeline-session-access.js';
 
@@ -579,6 +580,16 @@ export function createWorkReportsRoutes(cloudDocStorage: CloudDocStorage) {
     }
     if (result.status === 'invalid') {
       return c.json({ error: WORK_REPORT_ERRORS.INVALID_PAYLOAD, detail: result.message }, 400);
+    }
+    if (result.created) {
+      void dispatchWorkReportToChannels(c.env.DB, c.env, {
+        userId: authority.actorUserId,
+        serverId: result.report.serverId ?? null,
+        title: result.report.title,
+        summary: result.report.summary,
+        category: result.report.category,
+        outcome: result.report.outcome,
+      }).catch(() => {});
     }
     return c.json({ report: result.report, created: result.created, updated: result.updated }, result.created ? 201 : 200);
   });

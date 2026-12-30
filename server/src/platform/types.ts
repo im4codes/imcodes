@@ -4,4 +4,4 @@ export type {
   OutboundMessage,
   PlatformCapabilities,
   PlatformHandler,
-} from '../../../src/shared/platform/types.js';
+} from '../../../shared/channel-plugins.js';

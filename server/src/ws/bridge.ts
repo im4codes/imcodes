@@ -67,6 +67,7 @@ import {
 import { AGENT_SKILLS_MESSAGE_PREFIX, AGENT_SKILLS_MSG } from '../../../shared/agent-skills.js';
 import { AGENT_MCP_MESSAGE_PREFIX, AGENT_MCP_MSG } from '../../../shared/agent-mcp.js';
 import { CLOUD_DOC_AUTO_SUMMARY_WS } from '../../../shared/cloud-docs.js';
+import { dispatchAskQuestionToChannels, handleDaemonChannelWsMessage } from '../channels/ask-card.js';
 import {
   COLLAB_LIMITS,
   COLLAB_PARTICIPANT_INBOUND_CAPABILITY_V1,
@@ -10304,6 +10305,9 @@ export class WsBridge {
       if (this.directFileTransferRouter.handleDaemon(msg, connectionGeneration)) {
         return;
       }
+      if (this.daemonOwnerUserId && handleDaemonChannelWsMessage(db, env, this.serverId, this.daemonOwnerUserId, msg)) {
+        return;
+      }
       // A controlled node's exec result — deliver to the pending relay request,
       // bound to this connection's (serverId, generation). Unmatched/forged
       // correlationIds are dropped by the registry (10.6). FULL daemons can
@@ -10481,6 +10485,14 @@ export class WsBridge {
               liveActivityWaitToken: waitToken,
               ...payload,
             }).catch((err) => logger.error({ err }, 'Push dispatch failed'));
+            if (askSession) {
+              void dispatchAskQuestionToChannels(db, env, {
+                serverId: this.serverId,
+                sessionName: askSession,
+                eventId: typeof event.eventId === 'string' ? event.eventId : undefined,
+                payload,
+              }).catch(() => {});
+            }
           }
           // session.state idle from timeline (covers all agent types: CC, codex, gemini)
           if (event?.type === 'session.state' && (event.payload as Record<string, unknown>)?.state === 'idle') {
