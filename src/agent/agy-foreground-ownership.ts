@@ -660,10 +660,12 @@ export class AgyForegroundOwnership {
         this.retainedLane = undefined;
       }
       return false;
-    } else if (row.type === 'SYSTEM_ERROR' || (row.type !== 'GENERIC' && isAgyTranscriptFailureStatus(row.status))) {
+    } else if (row.type === 'SYSTEM_ERROR' || row.type === 'ERROR_MESSAGE' || (row.type !== 'GENERIC' && isAgyTranscriptFailureStatus(row.status))) {
       if (row.step_index > previousObservedStep && !this.isBehindContinuationWatermark(cursor)) {
-        this.interactiveAnchor = undefined;
-        if (row.type === 'SYSTEM_ERROR') {
+        if (row.type !== 'ERROR_MESSAGE') {
+          this.interactiveAnchor = undefined;
+        }
+        if (row.type === 'SYSTEM_ERROR' || row.type === 'ERROR_MESSAGE') {
           const prompt = this.activeLanePrompt();
           if (prompt && prompt.inputStep !== undefined && !prompt.output && row.step_index > prompt.inputStep) {
             prompt.terminalError = row;
@@ -676,6 +678,15 @@ export class AgyForegroundOwnership {
       }
       return false;
     } else if (row.type === 'PLANNER_RESPONSE') {
+      if (
+        row.step_index > previousObservedStep
+        && !this.isBehindContinuationWatermark(cursor)
+        && !isAgyTranscriptFailureStatus(row.status)
+        && this.unownedTerminalError
+        && row.step_index > this.unownedTerminalError.step_index
+      ) {
+        this.unownedTerminalError = undefined;
+      }
       let prompt = this.activeLanePrompt();
       if (resume && watermark && !cursor) return false;
       if (!prompt && resume && !resume.invalidated) {
@@ -715,6 +726,14 @@ export class AgyForegroundOwnership {
         && cursor.byteOffset <= this.continuationWatermark.byteOffset
       ) {
         return false;
+      }
+      if (
+        !isAgyTranscriptFailureStatus(row.status)
+        && !this.isBehindContinuationWatermark(cursor)
+        && prompt.terminalError
+        && row.step_index > prompt.terminalError.step_index
+      ) {
+        prompt.terminalError = undefined;
       }
       prompt.lastResponse = row;
       prompt.lastResponseAt = Date.now();

@@ -117,6 +117,16 @@ export interface ProviderActiveWorkSnapshot {
    * frozen/phantom background entries.
    */
   lastBackgroundProgressAt?: number;
+  /**
+   * Epoch-ms timestamp of the latest AGY transcript `ERROR_MESSAGE` matching a
+   * stream idle timeout during the current in-flight turn (omitted when 0/none).
+   */
+  lastStreamTimeoutAt?: number;
+  /**
+   * Consecutive AGY stream idle timeout `ERROR_MESSAGE` count observed during
+   * the current in-flight turn without subsequent progress (omitted when 0/none).
+   */
+  streamTimeoutCount?: number;
   activeToolCount: number;
   busyReasons: SessionActivityBusyReason[];
   /** Runtime-minted generation. Required for a clear snapshot to prove clean idle. */

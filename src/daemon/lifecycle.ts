@@ -2840,6 +2840,7 @@ const TRANSPORT_STALE_ACTIVE_TURN_RECOVERY_MS = 12 * 60_000;
 const MEMORY_COMPRESSION_AUTO_CONTINUE_AFTER_MS = 12 * 60_000;
 const CODEX_STALE_ACTIVE_TURN_AUTO_CONTINUE_AFTER_MS = 12 * 60_000;
 const DEFAULT_AGY_STALE_ACTIVE_TURN_AUTO_CONTINUE_AFTER_MS = 12 * 60_000;
+const DEFAULT_AGY_STREAM_TIMEOUT_RETRY_GRACE_MS = 60_000;
 const AGY_STALE_ACTIVE_WORK_CEILING_MS = 20 * 60_000;
 const AGY_STALE_RETRY_COOLDOWN_MS = 60_000;
 const AGY_STALE_MAX_RETRY_ATTEMPTS = 3;
@@ -2984,6 +2985,15 @@ function getAgyStaleActiveTurnAutoContinueAfterMs(): number {
   return Number.isFinite(parsed) && parsed > 0
     ? Math.trunc(parsed)
     : DEFAULT_AGY_STALE_ACTIVE_TURN_AUTO_CONTINUE_AFTER_MS;
+}
+
+function getAgyStreamTimeoutRetryGraceMs(): number {
+  const raw = process.env.IMCODES_AGY_STREAM_TIMEOUT_RETRY_GRACE_MS?.trim();
+  if (!raw) return DEFAULT_AGY_STREAM_TIMEOUT_RETRY_GRACE_MS;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0
+    ? Math.trunc(parsed)
+    : DEFAULT_AGY_STREAM_TIMEOUT_RETRY_GRACE_MS;
 }
 let codexQuotaTimer: ReturnType<typeof setInterval> | null = null;
 let contextReplicationTimer: ReturnType<typeof setInterval> | null = null;
@@ -3679,7 +3689,17 @@ export async function recoverAgyStalledSession(
     : 0;
   const appendTimedOut = unackedCount > 0 && unackedAgeMs >= staleMs;
   const silenceTimedOut = providerSilenceMs >= staleMs;
-  if (!appendTimedOut && !silenceTimedOut) return false;
+  const streamTimeoutCount = diagnostic.streamTimeoutCount ?? 0;
+  const streamTimeoutAt = diagnostic.lastStreamTimeoutAt ?? null;
+  const streamTimeoutFresh = streamTimeoutCount > 0
+    && streamTimeoutAt !== null
+    && (diagnostic.lastProviderOutputAt === 0 || streamTimeoutAt >= diagnostic.lastProviderOutputAt);
+  const streamTimeoutRetryGraceMs = getAgyStreamTimeoutRetryGraceMs();
+  const streamTimeoutStalled = streamTimeoutFresh && (
+    streamTimeoutCount >= 2
+    || Math.max(0, nowMs - streamTimeoutAt) >= streamTimeoutRetryGraceMs
+  );
+  if (!appendTimedOut && !silenceTimedOut && !streamTimeoutStalled) return false;
 
   // Running tools and active background work protect against both the normal 12m
   // silence threshold and unacknowledged active appends up to the bounded 20m
@@ -3687,6 +3707,9 @@ export async function recoverAgyStalledSession(
   // When an active background task reports live progress (`lastBackgroundProgressAt`),
   // measure silence from that latest progress so long-running live commands (e.g.
   // 25m+ test suites) keep running uninterrupted while still recovering if they hang.
+  // When a live stream idle timeout stalls retries (`streamTimeoutStalled`), bypass
+  // the 20m ceiling for stale tool/background entries unless live background progress
+  // strictly advances after `streamTimeoutAt`.
   const activeWorkCeilingMs = Math.max(staleMs, AGY_STALE_ACTIVE_WORK_CEILING_MS);
   const backgroundProgressAt = diagnostic.lastBackgroundProgressAt ?? null;
   const hasLiveBackgroundProgress = (diagnostic.backgroundWorkCount ?? 0) > 0
@@ -3698,8 +3721,12 @@ export async function recoverAgyStalledSession(
   const effectiveSilenceMs = backgroundSilenceMs !== null
     ? Math.min(providerSilenceMs, backgroundSilenceMs)
     : providerSilenceMs;
+  const hasNewerBackgroundProgress = hasLiveBackgroundProgress
+    && streamTimeoutAt !== null
+    && backgroundProgressAt > streamTimeoutAt;
   if (
-    (diagnostic.activeToolCount > 0 || (diagnostic.backgroundWorkCount ?? 0) > 0)
+    (!streamTimeoutStalled || hasNewerBackgroundProgress)
+    && (diagnostic.activeToolCount > 0 || (diagnostic.backgroundWorkCount ?? 0) > 0)
     && effectiveSilenceMs < activeWorkCeilingMs
     && (
       !appendTimedOut
@@ -3729,7 +3756,12 @@ export async function recoverAgyStalledSession(
     };
     recordAgyGenerationAttempt(runtime, generationKey, attemptState);
 
-    const effectiveWaitMs = appendTimedOut && backgroundSilenceMs === null ? unackedAgeMs : effectiveSilenceMs;
+    const streamTimeoutAgeMs = streamTimeoutStalled && streamTimeoutAt !== null
+      ? Math.max(0, nowMs - streamTimeoutAt)
+      : 0;
+    const effectiveWaitMs = streamTimeoutStalled
+      ? Math.max(streamTimeoutAgeMs, effectiveSilenceMs)
+      : (appendTimedOut && backgroundSilenceMs === null ? unackedAgeMs : effectiveSilenceMs);
     const minutes = Math.max(1, Math.round(effectiveWaitMs / 60_000));
     const sessionRecord = getSession(s.name);
     const capturedOwner = {
@@ -3757,6 +3789,10 @@ export async function recoverAgyStalledSession(
           effectiveSilenceMs,
           staleMs,
           activeWorkCeilingMs,
+          streamTimeoutCount,
+          streamTimeoutAt,
+          streamTimeoutRetryGraceMs,
+          streamTimeoutStalled,
           unackedCount,
           unackedAgeMs,
           diagnostic,

@@ -724,6 +724,8 @@ export interface TransportRuntimeDiagnosticSnapshot {
   backgroundWorkCount: number;
   backgroundKeepsSessionRunning?: boolean;
   lastBackgroundProgressAt?: number | null;
+  lastStreamTimeoutAt?: number | null;
+  streamTimeoutCount?: number;
   activeToolCount: number;
   busyReasons: SessionActivityBusyReason[];
   /** Present for the whole episode (from the first capacity failure until the turn goes through, STOP, or a permanent error). */
@@ -2658,6 +2660,12 @@ export class TransportSessionRuntime implements SessionRuntime {
       backgroundWorkCount: activitySnapshot.backgroundWorkCount,
       ...(activitySnapshot.backgroundKeepsSessionRunning ? { backgroundKeepsSessionRunning: true } : {}),
       ...(activitySnapshot.lastBackgroundProgressAt !== null ? { lastBackgroundProgressAt: activitySnapshot.lastBackgroundProgressAt } : {}),
+      ...(activitySnapshot.streamTimeoutCount > 0 && activitySnapshot.lastStreamTimeoutAt !== null
+        ? {
+            lastStreamTimeoutAt: activitySnapshot.lastStreamTimeoutAt,
+            streamTimeoutCount: activitySnapshot.streamTimeoutCount,
+          }
+        : {}),
       activeToolCount: activitySnapshot.activeToolCount,
       busyReasons: activitySnapshot.busyReasons,
       ...(this._capacityRetryStartedAt > 0
@@ -4053,6 +4061,8 @@ export class TransportSessionRuntime implements SessionRuntime {
     backgroundWorkCount: number;
     backgroundKeepsSessionRunning: boolean;
     lastBackgroundProgressAt: number | null;
+    lastStreamTimeoutAt: number | null;
+    streamTimeoutCount: number;
     activeToolCount: number;
     busyReasons: SessionActivityBusyReason[];
     providerSnapshot: ProviderActiveWorkSnapshot | null;
@@ -4062,6 +4072,8 @@ export class TransportSessionRuntime implements SessionRuntime {
     let backgroundWorkCount = 0;
     let backgroundKeepsSessionRunning = false;
     let lastBackgroundProgressAt: number | null = null;
+    let lastStreamTimeoutAt: number | null = null;
+    let streamTimeoutCount = 0;
     const add = (reason: SessionActivityBusyReason, count = 1) => {
       if (count <= 0) return;
       blockingWorkCount += count;
@@ -4099,6 +4111,16 @@ export class TransportSessionRuntime implements SessionRuntime {
           ) {
             lastBackgroundProgressAt = providerSnapshot.lastBackgroundProgressAt;
           }
+          if (
+            typeof providerSnapshot.streamTimeoutCount === 'number'
+            && Number.isFinite(providerSnapshot.streamTimeoutCount)
+            && providerSnapshot.streamTimeoutCount > 0
+            && typeof providerSnapshot.lastStreamTimeoutAt === 'number'
+            && Number.isFinite(providerSnapshot.lastStreamTimeoutAt)
+          ) {
+            streamTimeoutCount = Math.trunc(providerSnapshot.streamTimeoutCount);
+            lastStreamTimeoutAt = providerSnapshot.lastStreamTimeoutAt;
+          }
           const turnWork = providerWork.turnWorkCount;
           if (turnWork > 0 || providerWork.reportedBackgroundWorkCount === 0) {
             add(evaluation.reason, Math.max(1, turnWork || providerSnapshot.activeToolCount || 0));
@@ -4117,6 +4139,8 @@ export class TransportSessionRuntime implements SessionRuntime {
       backgroundWorkCount,
       backgroundKeepsSessionRunning,
       lastBackgroundProgressAt,
+      lastStreamTimeoutAt,
+      streamTimeoutCount,
       activeToolCount: Math.max(openToolCount, Math.max(0, providerSnapshot?.activeToolCount ?? 0)),
       busyReasons,
       providerSnapshot,
