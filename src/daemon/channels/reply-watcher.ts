@@ -28,6 +28,7 @@ export interface ChannelReplyWatcherHandle {
 type WatcherPhase = 'preparing' | 'waiting_queue' | 'active';
 
 const MAX_PREPARING_BUFFER = 512;
+const RECORD_DELIVERABLE_TOOL_RE = /(?:^|__|:)record_deliverable$/i;
 const activeWatchers = new Set<ChannelReplyWatcherHandle>();
 
 export function getActiveChannelReplyWatcherCount(): number {
@@ -41,45 +42,81 @@ export function clearChannelReplyWatchers(): void {
   activeWatchers.clear();
 }
 
-function extractAttachmentsFromPayload(payload: Record<string, unknown>): ChannelAttachment[] {
-  const out: ChannelAttachment[] = [];
-  const rawAttachments = Array.isArray(payload.attachments) ? payload.attachments : [];
-  for (const item of rawAttachments) {
-    if (!item || typeof item !== 'object') continue;
-    const rec = item as Record<string, unknown>;
-    const name = typeof rec.name === 'string' && rec.name.trim()
-      ? rec.name.trim()
-      : (typeof rec.filename === 'string' && rec.filename.trim() ? rec.filename.trim() : '');
-    const url = typeof rec.url === 'string' && rec.url.trim() ? rec.url.trim() : undefined;
-    if (!name && !url) continue;
-    out.push({
-      name: name || 'attachment',
-      ...(url ? { url } : {}),
-      ...(typeof rec.mimeType === 'string' ? { mimeType: rec.mimeType } : {}),
-      ...(typeof rec.sizeBytes === 'number' ? { sizeBytes: rec.sizeBytes } : {}),
-    });
+function tryParseJson(value: unknown): unknown {
+  if (typeof value !== 'string') return value;
+  const trimmed = value.trim();
+  if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return null;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    return null;
   }
-  const rawFiles = Array.isArray(payload.files) ? payload.files : [];
-  for (const item of rawFiles) {
-    if (typeof item === 'string' && item.trim()) {
-      const p = item.trim();
-      const name = p.split('/').pop() || 'file';
-      out.push({ name, url: p.startsWith('http://') || p.startsWith('https://') ? p : undefined });
-    } else if (item && typeof item === 'object') {
-      const rec = item as Record<string, unknown>;
-      const url = typeof rec.url === 'string' && rec.url.trim() ? rec.url.trim() : undefined;
-      const pathStr = typeof rec.path === 'string' && rec.path.trim() ? rec.path.trim() : undefined;
-      const name = typeof rec.name === 'string' && rec.name.trim()
-        ? rec.name.trim()
-        : (pathStr ? pathStr.split('/').pop() || 'file' : 'file');
-      if (!name && !url) continue;
-      out.push({
-        name,
-        ...(url ? { url } : {}),
-        ...(typeof rec.mimeType === 'string' ? { mimeType: rec.mimeType } : {}),
-        ...(typeof rec.sizeBytes === 'number' ? { sizeBytes: rec.sizeBytes } : {}),
-      });
+}
+
+function extractDeliverableCandidates(raw: unknown): Record<string, unknown>[] {
+  const parsed = tryParseJson(raw);
+  if (!parsed || typeof parsed !== 'object') return [];
+  const obj = parsed as Record<string, unknown>;
+
+  // MCP content wrapper: { content: [{ type: 'text', text: '<json>' }] }
+  if (Array.isArray(obj.content)) {
+    const nested: Record<string, unknown>[] = [];
+    for (const part of obj.content) {
+      if (part && typeof part === 'object' && (part as Record<string, unknown>).type === 'text') {
+        nested.push(...extractDeliverableCandidates((part as Record<string, unknown>).text));
+      }
     }
+    if (nested.length > 0) return nested;
+  }
+
+  // Standard record_deliverable response: { deliverable: { items: [...] } }
+  const deliverable = obj.deliverable && typeof obj.deliverable === 'object'
+    ? (obj.deliverable as Record<string, unknown>)
+    : obj;
+  if (Array.isArray(deliverable.items)) {
+    return deliverable.items.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'));
+  }
+  return [];
+}
+
+/**
+ * Extract real ChannelAttachments strictly from a succeeded `record_deliverable`
+ * tool.result payload (`output` / `detail`), matching transport-relay.ts shapes.
+ */
+export function extractDeliverableAttachmentsFromToolResult(payload: Record<string, unknown>): ChannelAttachment[] {
+  if (payload.error !== undefined && payload.error !== null && payload.error !== '') {
+    return [];
+  }
+  if (payload.terminalStatus === 'errored') {
+    return [];
+  }
+  const items = [
+    ...extractDeliverableCandidates(payload.output),
+    ...extractDeliverableCandidates(payload.detail),
+  ];
+  const out: ChannelAttachment[] = [];
+  for (const item of items) {
+    const url = typeof item.targetUrl === 'string' && item.targetUrl.trim()
+      ? item.targetUrl.trim()
+      : (typeof item.url === 'string' && item.url.trim() ? item.url.trim() : undefined);
+    const localPath = typeof item.targetPath === 'string' && item.targetPath.trim()
+      ? item.targetPath.trim()
+      : (typeof item.path === 'string' && item.path.trim() ? item.path.trim() : undefined);
+    const cloudDocId = typeof item.cloudDocId === 'string' && item.cloudDocId.trim()
+      ? item.cloudDocId.trim()
+      : (typeof item.docId === 'string' && item.docId.trim() ? item.docId.trim() : undefined);
+    const rawName = typeof item.name === 'string' && item.name.trim()
+      ? item.name.trim()
+      : (localPath ? localPath.split('/').pop() || 'deliverable' : (url ? url.split('/').pop()?.split('?')[0] || 'link' : 'deliverable'));
+    if (!url && !localPath && !cloudDocId) continue;
+    out.push({
+      name: rawName,
+      ...(url && (url.startsWith('http://') || url.startsWith('https://')) ? { url } : {}),
+      ...(localPath ? { localPath } : {}),
+      ...(cloudDocId ? { cloudDocId } : {}),
+      ...(typeof item.mimeType === 'string' ? { mimeType: item.mimeType } : {}),
+      ...(typeof item.sizeBytes === 'number' ? { sizeBytes: item.sizeBytes } : {}),
+    });
   }
   return out;
 }
@@ -87,7 +124,8 @@ function extractAttachmentsFromPayload(payload: Record<string, unknown>): Channe
 /**
  * Bounded, non-blocking single-turn reply collector over timelineEmitter.
  * Supports send-callback style `preparing -> confirm('delivered' | 'queued')`
- * transition plus `clientMessageId` correlation and reply attachment collection.
+ * transition, `clientMessageId` correlation, and real `record_deliverable`
+ * attachment collection from `transport-relay.ts` tool.call/tool.result events.
  */
 export function watchChannelReply(opts: ChannelReplyWatcherOptions): ChannelReplyWatcherHandle | null {
   if (activeWatchers.size >= CHANNEL_LIMITS.MAX_REPLY_WATCHERS) {
@@ -105,6 +143,7 @@ export function watchChannelReply(opts: ChannelReplyWatcherOptions): ChannelRepl
   let otherMessageOwnsTurn = false;
   let latestText = '';
   let terminalText = '';
+  const deliverableToolCallIds = new Set<string>();
   const collectedAttachments: ChannelAttachment[] = [];
   const seenAttachmentKeys = new Set<string>();
   const bufferedEvents: TimelineEvent[] = [];
@@ -119,7 +158,7 @@ export function watchChannelReply(opts: ChannelReplyWatcherOptions): ChannelRepl
   const addAttachments = (items: ChannelAttachment[]) => {
     for (const att of items) {
       if (collectedAttachments.length >= CHANNEL_LIMITS.MAX_ATTACHMENTS) break;
-      const key = `${att.url ?? ''}|${att.name}`;
+      const key = `${att.url ?? ''}|${att.localPath ?? ''}|${att.cloudDocId ?? ''}|${att.name}`;
       if (seenAttachmentKeys.has(key)) continue;
       seenAttachmentKeys.add(key);
       collectedAttachments.push(att);
@@ -132,6 +171,7 @@ export function watchChannelReply(opts: ChannelReplyWatcherOptions): ChannelRepl
     timer = null;
     unsub();
     bufferedEvents.length = 0;
+    deliverableToolCallIds.clear();
     activeWatchers.delete(handle);
     resolveDone();
   };
@@ -152,6 +192,7 @@ export function watchChannelReply(opts: ChannelReplyWatcherOptions): ChannelRepl
     otherMessageOwnsTurn = false;
     latestText = '';
     terminalText = '';
+    deliverableToolCallIds.clear();
     collectedAttachments.length = 0;
     seenAttachmentKeys.clear();
   };
@@ -211,10 +252,20 @@ export function watchChannelReply(opts: ChannelReplyWatcherOptions): ChannelRepl
       turnActivity = true;
       return;
     }
-    if (e.type === 'tool.call' || e.type === 'tool.result') {
+    if (e.type === 'tool.call') {
       turnActivity = true;
-      if (e.type === 'tool.result') {
-        addAttachments(extractAttachmentsFromPayload(e.payload));
+      const toolName = typeof e.payload.tool === 'string' ? e.payload.tool : '';
+      const toolCallId = typeof e.payload.toolCallId === 'string' ? e.payload.toolCallId : '';
+      if (toolCallId && RECORD_DELIVERABLE_TOOL_RE.test(toolName)) {
+        deliverableToolCallIds.add(toolCallId);
+      }
+      return;
+    }
+    if (e.type === 'tool.result') {
+      turnActivity = true;
+      const toolCallId = typeof e.payload.toolCallId === 'string' ? e.payload.toolCallId : '';
+      if (toolCallId && deliverableToolCallIds.delete(toolCallId)) {
+        addAttachments(extractDeliverableAttachmentsFromToolResult(e.payload));
       }
       return;
     }
@@ -224,7 +275,6 @@ export function watchChannelReply(opts: ChannelReplyWatcherOptions): ChannelRepl
         latestText = e.payload.text;
         if (e.payload.streaming !== true) terminalText = e.payload.text;
       }
-      addAttachments(extractAttachmentsFromPayload(e.payload));
       return;
     }
     if (

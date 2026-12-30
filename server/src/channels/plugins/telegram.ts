@@ -4,6 +4,7 @@ import {
   CHANNEL_FIELD_TYPES,
   CHANNEL_TRANSPORTS,
   formatChannelApprovalCardText,
+  formatChannelAttachmentLines,
   parseChannelCommand,
   splitChannelMessage,
   type ChannelApprovalAction,
@@ -214,9 +215,7 @@ export const telegramChannelPlugin: ServerChannelPlugin = {
     const botToken = (ctx.bot.config.botToken ?? '').trim();
     if (!botToken) return { ok: false, error: 'missing_bot_token' };
     const fetchImpl = ctx.fetchImpl ?? fetch;
-    const attachmentLines = (msg.attachments ?? [])
-      .map((a) => (a.url ? `- ${a.name}: ${a.url}` : `- ${a.name}`))
-      .join('\n');
+    const attachmentLines = formatChannelAttachmentLines(msg.attachments);
     const fullText = attachmentLines ? `${msg.text || ''}\n\n${attachmentLines}`.trim() : msg.text;
     const chunks = splitChannelMessage(fullText, 4096);
     let lastId: string | undefined;

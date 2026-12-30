@@ -4,6 +4,7 @@ import {
   CHANNEL_FIELD_TYPES,
   CHANNEL_TRANSPORTS,
   formatChannelApprovalCardText,
+  formatChannelAttachmentLines,
   splitChannelMessage,
   type ChannelApprovalAction,
   type ChannelApprovalCard,
@@ -253,9 +254,7 @@ export const discordChannelPlugin: ServerChannelPlugin = {
     if (!botToken) return { ok: false, error: 'missing_bot_token' };
     if (!channelId) return { ok: false, error: 'invalid_discord_channel_id' };
     const fetchImpl = ctx.fetchImpl ?? fetch;
-    const attachmentLines = (msg.attachments ?? [])
-      .map((a) => (a.url ? `- ${a.name}: ${a.url}` : `- ${a.name}`))
-      .join('\n');
+    const attachmentLines = formatChannelAttachmentLines(msg.attachments);
     const fullText = attachmentLines ? `${msg.text || ''}\n\n${attachmentLines}`.trim() : msg.text;
     const chunks = splitChannelMessage(fullText, 2000);
     let lastId: string | undefined;

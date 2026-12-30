@@ -133,6 +133,8 @@ export interface ChannelPluginManifest {
 export interface ChannelAttachment {
   name: string;
   url?: string;
+  localPath?: string;
+  cloudDocId?: string;
   mimeType?: string;
   sizeBytes?: number;
   /** Optional download auth header (never serialized to client DTOs or logs). */
@@ -385,6 +387,18 @@ export function parseChannelNumericReply(text: string, optionCount: number): num
 export function sanitizeChannelInboundTagValue(value: string | undefined, maxLen = 80): string {
   if (!value) return '';
   return value.replace(/[\r\n\t"<>]/g, ' ').trim().slice(0, maxLen);
+}
+
+export function formatChannelAttachmentLines(attachments?: readonly ChannelAttachment[]): string {
+  if (!attachments || attachments.length === 0) return '';
+  return attachments
+    .map((a) => {
+      if (a.url) return `- ${a.name}: ${a.url}`;
+      if (a.cloudDocId) return `- [CloudDoc: ${a.name} | id=${a.cloudDocId}]`;
+      if (a.localPath) return `- ${a.name} (${a.localPath})`;
+      return `- ${a.name}`;
+    })
+    .join('\n');
 }
 
 export function buildChannelInboundEnvelope(event: ChannelInboundEvent): string {

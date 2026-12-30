@@ -14,6 +14,8 @@ import {
   getActiveChannelReplyWatcherCount,
   watchChannelReply,
 } from '../../src/daemon/channels/reply-watcher.js';
+import { timelineEmitter } from '../../src/daemon/timeline-emitter.js';
+import { formatChannelAttachmentLines } from '../../shared/channel-plugins.js';
 import {
   clearChannelBridgeState,
   handleChannelInboundEvent,
@@ -121,9 +123,9 @@ describe('daemon channel reply-watcher', () => {
     expect(getActiveChannelReplyWatcherCount()).toBe(0);
   });
 
-  it('Round 3 regression: queued turn started during running A NEVER captures A text/idle, and pure-attachment reply is delivered', async () => {
+  it('Round 4 regression: extracts real record_deliverable tool.result payloads through bridge (pure attachment, text+attachment, ignores errors & other tools)', async () => {
     const timeline = createFakeTimeline();
-    const replies: Array<{ text: string; timedOut: boolean; attachments: unknown[] }> = [];
+    const replies: Array<{ text: string; timedOut: boolean; attachments: Array<{ name: string; url?: string; localPath?: string; cloudDocId?: string }> }> = [];
     const now = Date.now();
     // Watcher starts in 'preparing' BEFORE sendToSession returns 'queued' (turn A already running with NO delivery event)
     const w = watchChannelReply({
@@ -137,14 +139,89 @@ describe('daemon channel reply-watcher', () => {
     timeline.emit({ eventId: 'a2', sessionId: 'deck_app_brain', type: 'assistant.text', ts: now + 1, payload: { text: 'turn A reply', streaming: false }, source: 'daemon', confidence: 'high' });
     timeline.emit({ eventId: 'a3', sessionId: 'deck_app_brain', type: 'session.state', ts: now + 2, payload: { state: 'idle' }, source: 'daemon', confidence: 'high' });
     w.confirm('queued');
-    // Now turn B starts and emits a pure-attachment reply
+    // Now turn B runs: emits non-deliverable tool, failed record_deliverable, and succeeded record_deliverable (transport-relay.ts shape!)
     timeline.emit({ eventId: 'b1', sessionId: 'deck_app_brain', type: 'transport.queue.delivery', ts: now + 3, payload: { clientMessageId: 'msg-B' }, source: 'daemon', confidence: 'high' });
-    timeline.emit({ eventId: 'b2', sessionId: 'deck_app_brain', type: 'assistant.text', ts: now + 4, payload: { text: '', attachments: [{ name: 'out.pdf', url: 'https://cdn.test/out.pdf' }] }, source: 'daemon', confidence: 'high' });
-    timeline.emit({ eventId: 'b3', sessionId: 'deck_app_brain', type: 'session.state', ts: now + 5, payload: { state: 'idle' }, source: 'daemon', confidence: 'high' });
+    timeline.emit({ eventId: 't0c', sessionId: 'deck_app_brain', type: 'tool.call', ts: now + 4, payload: { toolCallId: 'tc-other', tool: 'list_deliverables' }, source: 'daemon', confidence: 'high' });
+    timeline.emit({ eventId: 't0r', sessionId: 'deck_app_brain', type: 'tool.result', ts: now + 5, payload: { toolCallId: 'tc-other', output: JSON.stringify({ deliverable: { items: [{ name: 'noise.pdf', targetUrl: 'https://cdn.test/noise.pdf' }] } }) }, source: 'daemon', confidence: 'high' });
+    timeline.emit({ eventId: 't1c', sessionId: 'deck_app_brain', type: 'tool.call', ts: now + 6, payload: { toolCallId: 'tc-fail', tool: 'mcp__imcodes-memory__record_deliverable' }, source: 'daemon', confidence: 'high' });
+    timeline.emit({ eventId: 't1r', sessionId: 'deck_app_brain', type: 'tool.result', ts: now + 7, payload: { toolCallId: 'tc-fail', error: 'permission denied', terminalStatus: 'errored', output: JSON.stringify({ deliverable: { items: [{ name: 'denied.pdf', targetUrl: 'https://cdn.test/denied.pdf' }] } }) }, source: 'daemon', confidence: 'high' });
+    timeline.emit({ eventId: 't2c', sessionId: 'deck_app_brain', type: 'tool.call', ts: now + 8, payload: { toolCallId: 'tc-ok', tool: 'mcp__imcodes-memory__record_deliverable' }, source: 'daemon', confidence: 'high' });
+    timeline.emit({
+      eventId: 't2r',
+      sessionId: 'deck_app_brain',
+      type: 'tool.result',
+      ts: now + 9,
+      payload: {
+        toolCallId: 'tc-ok',
+        terminalStatus: 'succeeded',
+        output: JSON.stringify({
+          content: [{
+            type: 'text',
+            text: JSON.stringify({
+              deliverable: {
+                id: 'del-1',
+                items: [
+                  { name: 'report.pdf', targetUrl: 'https://cdn.test/report.pdf', mimeType: 'application/pdf', sizeBytes: 42 },
+                  { name: 'local.bin', targetPath: '/tmp/out/local.bin' },
+                  { name: 'Spec.docx', cloudDocId: 'cdoc_abc123' },
+                ],
+              },
+            }),
+          }],
+        }),
+      },
+      source: 'daemon',
+      confidence: 'high',
+    });
+    // Real assistant.text emits ONLY { text, streaming } (empty text -> pure-attachment turn!)
+    timeline.emit({ eventId: 'b2', sessionId: 'deck_app_brain', type: 'assistant.text', ts: now + 10, payload: { text: '', streaming: false }, source: 'daemon', confidence: 'high' });
+    timeline.emit({ eventId: 'b3', sessionId: 'deck_app_brain', type: 'session.state', ts: now + 11, payload: { state: 'idle' }, source: 'daemon', confidence: 'high' });
     await w.done;
     await new Promise((r) => setTimeout(r, 10));
-    expect(replies).toEqual([{ text: '', timedOut: false, attachments: [{ name: 'out.pdf', url: 'https://cdn.test/out.pdf' }] }]);
+    expect(replies).toEqual([{
+      text: '',
+      timedOut: false,
+      attachments: [
+        { name: 'report.pdf', url: 'https://cdn.test/report.pdf', mimeType: 'application/pdf', sizeBytes: 42 },
+        { name: 'local.bin', localPath: '/tmp/out/local.bin' },
+        { name: 'Spec.docx', cloudDocId: 'cdoc_abc123' },
+      ],
+    }]);
+    const formatted = formatChannelAttachmentLines(replies[0]!.attachments);
+    expect(formatted).toContain('https://cdn.test/report.pdf');
+    expect(formatted).toContain('/tmp/out/local.bin');
+    expect(formatted).toContain('[CloudDoc: Spec.docx | id=cdoc_abc123]');
     expect(getActiveChannelReplyWatcherCount()).toBe(0);
+
+    // Full bridge end-to-end over real global timelineEmitter (pure-attachment + text+attachment)
+    const sentOut: Array<{ text: string; attachments?: Array<{ name: string; url?: string; localPath?: string }> }> = [];
+    const bound = new Map<string, string>([['c-e2e', 'deck_e2e_att']]);
+    await handleChannelInboundEvent(
+      { pluginId: 'telegram', botId: 'b-e2e', channelId: 'c-e2e', senderId: 'u1', messageId: 'tg:upd:55', replyToId: '55', text: 'make report', isCommand: false },
+      { boundSessions: bound },
+      {
+        sendToSession: async (session, _text, opts) => {
+          setTimeout(() => {
+            timelineEmitter.emit(session, 'transport.queue.delivery', { clientMessageId: opts!.clientMessageId! }, { source: 'daemon', confidence: 'high' });
+            timelineEmitter.emit(session, 'tool.call', { toolCallId: 'tc-e2e', tool: 'record_deliverable' }, { source: 'daemon', confidence: 'high' });
+            timelineEmitter.emit(session, 'tool.result', {
+              toolCallId: 'tc-e2e',
+              output: JSON.stringify({ deliverable: { items: [{ name: 'final.xlsx', targetUrl: 'https://cdn.test/final.xlsx' }] } }),
+            }, { source: 'daemon', confidence: 'high' });
+            timelineEmitter.emit(session, 'assistant.text', { text: 'Done!', streaming: false }, { source: 'daemon', confidence: 'high' });
+            timelineEmitter.emit(session, 'session.state', { state: 'idle' }, { source: 'daemon', confidence: 'high' });
+          }, 10);
+          return 'queued';
+        },
+        sendOutbound: async (_b, _c, text, _r, _t, attachments) => { sentOut.push({ text, attachments }); },
+        sendApprovalAction: () => {},
+      },
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    expect(sentOut).toEqual([{
+      text: 'Done!',
+      attachments: [{ name: 'final.xlsx', url: 'https://cdn.test/final.xlsx' }],
+    }]);
   });
 });
 

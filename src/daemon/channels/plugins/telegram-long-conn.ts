@@ -2,6 +2,7 @@ import {
   CHANNEL_BUILTIN_IDS,
   CHANNEL_RUNTIME_STATUSES,
   formatChannelApprovalCardText,
+  formatChannelAttachmentLines,
   parseChannelCommand,
   splitChannelMessage,
   type ChannelApprovalAction,
@@ -226,9 +227,7 @@ export const telegramLongConnPlugin: DaemonChannelPlugin = {
 
     return {
       async sendOutbound(msg: ChannelOutboundMessage): Promise<DaemonChannelSendResult> {
-        const attachmentLines = (msg.attachments ?? [])
-          .map((a) => (a.url ? `- ${a.name}: ${a.url}` : `- ${a.name}`))
-          .join('\n');
+        const attachmentLines = formatChannelAttachmentLines(msg.attachments);
         const fullText = attachmentLines ? `${msg.text || ''}\n\n${attachmentLines}`.trim() : (msg.text || '');
         const chunks = splitChannelMessage(fullText, 4000);
         let lastId: string | undefined;
