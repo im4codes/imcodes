@@ -34,6 +34,7 @@ import {
   type ControlledNodeOs,
 } from '../../../shared/controlled-node-artifacts.js';
 import { loadReleaseArtifactsManifest } from './controlled-node-artifact-distribution.js';
+import { DAEMON_RUNTIME_MANIFEST_MAX_BYTES } from '../../../shared/daemon-runtime-packages.js';
 import { REMOTE_DESKTOP_PROTOCOL_VERSION } from '../../../shared/remote-desktop.js';
 import {
   REMOTE_DESKTOP_LEGACY_UPGRADE_PROTOCOL_VERSION,
@@ -515,7 +516,6 @@ export function makeSafeCloseOnce(handle: FileHandle, onClosed?: () => void): ()
 }
 
 const RELEASE_MANIFEST_MAX_BYTES = 2 * 1024 * 1024;
-const DAEMON_RUNTIME_MANIFEST_MAX_BYTES = 4 * 1024 * 1024;
 
 export type OpenedCatalogReleaseManifest =
   | {
