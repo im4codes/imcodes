@@ -2354,10 +2354,20 @@ export async function fetchVerifiedEdgeArtifactsForPcApp({
   hostPlatform = process.platform,
   verifyBundleSignature = hostPlatform === 'darwin',
   retryDelayMs = 2000,
+  manifestTimeoutMs = 30_000,
+  requestTimeoutMs = 300_000,
 }) {
   if (platform !== 'darwin' && platform !== 'win32') {
     throw new Error(`Unsupported edge artifact platform: ${String(platform)}`);
   }
+  const effectiveManifestTimeoutMs =
+    typeof manifestTimeoutMs === 'number' && Number.isFinite(manifestTimeoutMs) && manifestTimeoutMs > 0
+      ? manifestTimeoutMs
+      : 30_000;
+  const effectiveRequestTimeoutMs =
+    typeof requestTimeoutMs === 'number' && Number.isFinite(requestTimeoutMs) && requestTimeoutMs > 0
+      ? requestTimeoutMs
+      : 300_000;
   const absOutDir = resolve(outDir);
   mkdirSync(absOutDir, { recursive: true });
   const { channelBaseUrl, manifestUrl, manifest } = await fetchAndValidateReleaseArtifactsManifest({
@@ -2368,6 +2378,7 @@ export async function fetchVerifiedEdgeArtifactsForPcApp({
     env,
     fetchFn,
     retryDelayMs,
+    timeoutMs: effectiveManifestTimeoutMs,
   });
   const bundledArtifactsSha256 = computeBundledArtifactsHash(manifest);
 
@@ -2381,7 +2392,10 @@ export async function fetchVerifiedEdgeArtifactsForPcApp({
       throw new Error(`Invalid checksum metadata for manifest key ${key}`);
     }
     const artifactUrl = `${channelBaseUrl}/${filename}`;
-    const bytes = await fetchBufferWithRetries(fetchFn, artifactUrl, { retryDelayMs });
+    const bytes = await fetchBufferWithRetries(fetchFn, artifactUrl, {
+      retryDelayMs,
+      timeoutMs: effectiveRequestTimeoutMs,
+    });
     if (bytes.byteLength !== expectedSize) {
       throw new Error(
         `Size mismatch for ${filename}: expected ${expectedSize} bytes, got ${bytes.byteLength}`,
