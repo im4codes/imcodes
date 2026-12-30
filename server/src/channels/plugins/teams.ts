@@ -21,11 +21,16 @@ import type {
   ServerChannelPluginContext,
 } from '../types.js';
 import {
+  isAllowedByAllowlist,
   isSafeHttpUrl,
   sanitizeChannelError,
   timingSafeStringEqual,
   verifyHmacSha256Header,
 } from '../security.js';
+import {
+  getChannelConversationServiceUrl,
+  upsertChannelConversationServiceUrl,
+} from '../conversation-routes.js';
 
 const TEAMS_ALLOWED_SERVICE_SUFFIXES = [
   'botframework.com',
@@ -122,30 +127,29 @@ function wrapWorkflowAdaptiveCard(card: Record<string, unknown>): Record<string,
   };
 }
 
-const MAX_CACHED_SERVICE_URLS = 1000;
-const validatedServiceUrls = new Map<string, string>();
-
-function serviceUrlCacheKey(botId: string, channelId: string): string {
-  return `${botId}\0${channelId}`;
-}
-
-function rememberValidatedServiceUrl(botId: string, channelId: string, rawServiceUrl: string): void {
-  const normalized = rawServiceUrl.trim().replace(/\/+$/, '');
-  if (!botId || !channelId || !isAllowedTeamsServiceUrl(normalized)) return;
-  const key = serviceUrlCacheKey(botId, channelId);
-  if (validatedServiceUrls.has(key)) validatedServiceUrls.delete(key);
-  validatedServiceUrls.set(key, normalized);
-  while (validatedServiceUrls.size > MAX_CACHED_SERVICE_URLS) {
-    const oldest = validatedServiceUrls.keys().next().value;
-    if (oldest === undefined) break;
-    validatedServiceUrls.delete(oldest);
+async function persistValidatedServiceUrl(
+  ctx: ServerChannelPluginContext,
+  channelId: string,
+  senderId: string,
+  rawServiceUrl: string,
+): Promise<void> {
+  if (!isAllowedTeamsServiceUrl(rawServiceUrl)) {
+    throw new Error('invalid_teams_service_url');
   }
+  if (!ctx.db || !ctx.bot.botId || !channelId) return;
+  if (!isAllowedByAllowlist(ctx.bot.allowedChannels, channelId)) return;
+  if (!isAllowedByAllowlist(ctx.bot.allowedUsers, senderId)) return;
+  const normalized = rawServiceUrl.trim().replace(/\/+$/, '');
+  await upsertChannelConversationServiceUrl(ctx.db, ctx.bot.botId, channelId, normalized);
 }
 
-function resolveServiceUrl(ctx: ServerChannelPluginContext, channelId?: string): string | null {
-  if (channelId) {
-    const cached = validatedServiceUrls.get(serviceUrlCacheKey(ctx.bot.botId, channelId));
-    if (cached && isAllowedTeamsServiceUrl(cached)) return cached;
+async function resolveServiceUrl(ctx: ServerChannelPluginContext, channelId?: string): Promise<string | null> {
+  if (ctx.db && channelId) {
+    const stored = await getChannelConversationServiceUrl(ctx.db, ctx.bot.botId, channelId);
+    if (stored) {
+      const normalized = stored.trim().replace(/\/+$/, '');
+      if (isAllowedTeamsServiceUrl(normalized)) return normalized;
+    }
   }
   const configured = (ctx.bot.config.defaultServiceUrl ?? '').trim().replace(/\/+$/, '');
   return configured && isAllowedTeamsServiceUrl(configured) ? configured : null;
@@ -232,10 +236,7 @@ export const teamsChannelPlugin: ServerChannelPlugin = {
     const senderId = activity.from?.id?.trim() ?? '';
     if (!channelId || !senderId) return null;
     if (activity.serviceUrl) {
-      if (!isAllowedTeamsServiceUrl(activity.serviceUrl)) {
-        throw new Error('invalid_teams_service_url');
-      }
-      rememberValidatedServiceUrl(ctx.bot.botId, channelId, activity.serviceUrl);
+      await persistValidatedServiceUrl(ctx, channelId, senderId, activity.serviceUrl);
     }
     return {
       pluginId: CHANNEL_BUILTIN_IDS.TEAMS,
@@ -259,12 +260,9 @@ export const teamsChannelPlugin: ServerChannelPlugin = {
     if (!channelId || !senderId) return null;
     if (activity.recipient?.id && senderId === activity.recipient.id) return null;
 
-    // Validate and remember serviceUrl against strict SSRF allowlist when supplied on inbound activity.
+    // Validate and persist serviceUrl to shared DB storage for cross-replica outbound routing.
     if (activity.serviceUrl) {
-      if (!isAllowedTeamsServiceUrl(activity.serviceUrl)) {
-        throw new Error('invalid_teams_service_url');
-      }
-      rememberValidatedServiceUrl(ctx.bot.botId, channelId, activity.serviceUrl);
+      await persistValidatedServiceUrl(ctx, channelId, senderId, activity.serviceUrl);
     }
 
     const cleanedText = stripTeamsMentions(activity.text ?? '');
@@ -303,7 +301,7 @@ export const teamsChannelPlugin: ServerChannelPlugin = {
     const linkLines = formatChannelAttachmentLines(msg.attachments, { serverUrl: ctx.serverUrl });
     const fullText = linkLines ? `${msg.text}\n\n${linkLines}` : msg.text;
     const secrets = [ctx.bot.config.webhookSecret ?? '', ctx.bot.config.appPassword ?? ''];
-    const serviceUrl = resolveServiceUrl(ctx, msg.channelId);
+    const serviceUrl = await resolveServiceUrl(ctx, msg.channelId);
 
     if (ctx.bot.transport === CHANNEL_TRANSPORTS.OUTBOUND_ONLY || (!serviceUrl && webhookUrl)) {
       if (!webhookUrl || !isSafeHttpUrl(webhookUrl)) {
@@ -377,7 +375,7 @@ export const teamsChannelPlugin: ServerChannelPlugin = {
     }));
     const adaptive = buildTeamsAdaptiveCard(title, card.question, actions);
     const secrets = [ctx.bot.config.webhookSecret ?? '', ctx.bot.config.appPassword ?? ''];
-    const serviceUrl = resolveServiceUrl(ctx, card.channelId);
+    const serviceUrl = await resolveServiceUrl(ctx, card.channelId);
 
     if (ctx.bot.transport === CHANNEL_TRANSPORTS.OUTBOUND_ONLY || (!serviceUrl && webhookUrl)) {
       if (!webhookUrl || !isSafeHttpUrl(webhookUrl)) {

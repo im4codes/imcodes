@@ -361,12 +361,27 @@ describe('Phase 2B office extension channel plugins (server)', () => {
     expect(isAllowedTeamsServiceUrl('https://169.254.169.254/latest/meta-data')).toBe(false);
     expect(isAllowedTeamsServiceUrl('https://localhost:8080/')).toBe(false);
 
+    const routeRows = new Map<string, string>();
+    const sharedDb = {
+      async execute(_sql: string, params: unknown[] = []) {
+        routeRows.set(`${params[0]}\0${params[1]}`, String(params[2]));
+        return { changes: 1 };
+      },
+      async queryOne(_sql: string, params: unknown[] = []) {
+        const val = routeRows.get(`${params[0]}\0${params[1]}`);
+        return val ? { service_url: val } : null;
+      },
+    } as any;
+
     const fetchMock = vi.fn(async () => new Response(JSON.stringify({ id: 'act_1' }), { status: 200 }));
     // Deliberately NO defaultServiceUrl configured!
-    const ctx = makeCtx('teams', 'webhook', {
-      webhookSecret: 'teams_secret_123',
-      appPassword: 'teams_app_token',
-    }, fetchMock as unknown as typeof fetch, 'https://imcodes.example.com', 'bot_teams_per_conv');
+    const ctx = {
+      ...makeCtx('teams', 'webhook', {
+        webhookSecret: 'teams_secret_123',
+        appPassword: 'teams_app_token',
+      }, fetchMock as unknown as typeof fetch, 'https://imcodes.example.com', 'bot_teams_per_conv'),
+      db: sharedDb,
+    };
 
     const noSecretCtx = makeCtx('teams', 'webhook', {});
     expect(await teamsChannelPlugin.verifyInbound!(new Request('https://x', { method: 'POST' }), '{}', noSecretCtx)).toBe(false);

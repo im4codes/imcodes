@@ -107,6 +107,7 @@ async function handleChannelWebhook(
       notifyConfig: parseNotifyConfig(row.notify_config_json),
     },
     serverUrl: c.env.SERVER_URL ?? '',
+    db: c.env.DB,
   };
 
   // Challenge handling (GET verification or POST handshake such as Discord PING / challenge JSON)

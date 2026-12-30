@@ -90,6 +90,7 @@ async function sendNotificationToBots(
           notifyConfig: parseNotifyConfig(botRow.notify_config_json),
         },
         serverUrl: env.SERVER_URL ?? '',
+        db,
       };
       const res = await plugin.sendOutbound(msg, ctx);
       if (res.ok) sentCount += 1;

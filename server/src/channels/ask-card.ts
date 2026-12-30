@@ -40,6 +40,7 @@ function buildPluginContext(
   row: PlatformBotRow,
   encryptionKey: string,
   serverUrl: string,
+  db: Database,
 ): ServerChannelPluginContext | null {
   try {
     const config = decryptBotConfig(row.config_encrypted, encryptionKey);
@@ -59,6 +60,7 @@ function buildPluginContext(
         notifyConfig: parseNotifyConfig(row.notify_config_json),
       },
       serverUrl,
+      db,
     };
   } catch {
     return null;
@@ -187,7 +189,7 @@ export async function dispatchAskQuestionToChannels(
         continue;
       }
 
-      const ctx = buildPluginContext(botRow, env.BOT_ENCRYPTION_KEY, env.SERVER_URL ?? '');
+      const ctx = buildPluginContext(botRow, env.BOT_ENCRYPTION_KEY, env.SERVER_URL ?? '', db);
       if (!ctx) continue;
       const res = plugin.sendApprovalCard
         ? await plugin.sendApprovalCard(card, ctx)
@@ -297,7 +299,7 @@ export async function handleChannelApprovalAction(
 
   const plugin = getChannelPlugin(botRow.platform);
   const ctx = env.BOT_ENCRYPTION_KEY
-    ? buildPluginContext(botRow, env.BOT_ENCRYPTION_KEY, env.SERVER_URL ?? '')
+    ? buildPluginContext(botRow, env.BOT_ENCRYPTION_KEY, env.SERVER_URL ?? '', db)
     : null;
 
   if (!claimed) {

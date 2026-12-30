@@ -310,6 +310,7 @@ channelPluginRoutes.post('/bots/:botId/test', async (c) => {
       notifyConfig: parseNotifyConfig(row.notify_config_json),
     },
     serverUrl: c.env.SERVER_URL ?? '',
+    db: c.env.DB,
   };
 
   try {
@@ -462,6 +463,7 @@ channelDaemonRoutes.post(`/:id${CHANNEL_DAEMON_BOTS_SUBPATH}/:botId/outbound`, a
       notifyConfig: parseNotifyConfig(row.notify_config_json),
     },
     serverUrl: c.env.SERVER_URL ?? '',
+    db: c.env.DB,
   };
 
   try {

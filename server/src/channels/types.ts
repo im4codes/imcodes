@@ -1,3 +1,4 @@
+import type { Database } from '../db/client.js';
 import type {
   BotConfig,
   ChannelApprovalAction,
@@ -44,6 +45,7 @@ export interface ServerChannelPluginContext {
     };
   };
   serverUrl: string;
+  db?: Database;
   fetchImpl?: typeof fetch;
 }
 
