@@ -470,6 +470,7 @@ import {
   parseOpenSpecTasksMarkdown,
 } from '../../shared/openspec-auto-deliver.js';
 import { capFsGitStatusFiles, FS_SESSION_ROOT_PATH, FS_WRITE_ERROR, mergeFsGitStatusWithIgnored, type FsReadResponse } from '../shared/transport/fs.js';
+import { hasFsReadRangeParams, parseFsReadRangeParams, readFileRangeUtf8 } from './fs-read-range.js';
 import { P2P_CONFIG_ERROR, P2P_CONFIG_MSG, MAX_P2P_PARTICIPANTS } from '../../shared/p2p-config-events.js';
 import { P2P_MSG } from '../../shared/p2p-messages.js';
 import { SESSION_GROUP_CLONE_MSG } from '../../shared/session-group-clone.js';
@@ -15108,6 +15109,27 @@ async function handleFsRead(cmd: Record<string, unknown>, serverLink: ServerLink
         serverLink.send({
           type: 'fs.read_response', requestId, path: rawPath, status: 'error',
           error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN,
+        });
+        return;
+      }
+      if (cmd.statOnly !== true && hasFsReadRangeParams(cmd)) {
+        const parsedRange = parseFsReadRangeParams(cmd);
+        if (!parsedRange.ok) {
+          serverLink.send({ type: 'fs.read_response', requestId, path: rawPath, status: 'error', error: parsedRange.error });
+          return;
+        }
+        const previewUpload = allowExactRegisteredUpload ? metadata?.registeredUploadPreview : undefined;
+        const result = await readFileRangeUtf8(realPath, parsedRange.range, previewUpload);
+        serverLink.send({
+          type: 'fs.read_response',
+          requestId,
+          path: rawPath,
+          ...(isChatFileReference && result.status === 'ok' ? {
+            resolvedPath: realPath,
+            ...(metadata?.attemptedLocations ? { attemptedLocations: metadata.attemptedLocations } : {}),
+            resolutionMatchCount: metadata?.matchCount ?? 1,
+          } : {}),
+          ...result,
         });
         return;
       }
