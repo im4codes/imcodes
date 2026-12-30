@@ -529,6 +529,38 @@ fn spawn_rtp_drain(udp: RtpUdpSocket) -> JoinHandle<()> {
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OrientationCache {
+    orientation: ScreenOrientation,
+    portrait_size: (u32, u32),
+    exact_four_way: bool,
+    updated_at: Instant,
+}
+
+impl OrientationCache {
+    fn is_fresh_for_gesture(&self, has_device_info: bool, now: Instant, ttl: Duration) -> bool {
+        now.saturating_duration_since(self.updated_at) < ttl
+            && (self.exact_four_way || !has_device_info)
+    }
+
+    fn record_png(&mut self, w: u32, h: u32, now: Instant, ttl: Duration) {
+        let inferred = orientation_from_dimensions(w, h);
+        self.portrait_size = infer_ios_logical_portrait_size(w, h);
+        // Preserve an active exact 4-way reading and its original timestamp when PNG
+        // dimensions still agree on portrait vs landscape so screenshots cannot starve
+        // periodic `getdisplayinfo` refreshes.
+        if self.exact_four_way
+            && now.saturating_duration_since(self.updated_at) < ttl
+            && self.orientation.is_landscape() == inferred.is_landscape()
+        {
+            return;
+        }
+        self.orientation = inferred;
+        self.exact_four_way = false;
+        self.updated_at = now;
+    }
+}
+
 struct CoreDeviceSession {
     link: CoreDeviceTunnelLink,
     handshake: RsdHandshake,
@@ -536,7 +568,7 @@ struct CoreDeviceSession {
     endpoint_key: String,
     auth_gate: Option<DisplayAuthGate>,
     last_used: Instant,
-    cached_orientation: Option<(ScreenOrientation, (u32, u32), Instant)>,
+    cached_orientation: Option<OrientationCache>,
 }
 
 impl CoreDeviceSession {
@@ -648,18 +680,18 @@ impl CoreDeviceSession {
             return Err("ios_coredevice_screenshot_empty".to_string());
         }
         if let Some((w, h)) = parse_png_dimensions(&png) {
-            let inferred = orientation_from_dimensions(w, h);
-            let portrait = infer_ios_logical_portrait_size(w, h);
-            let orient = match self.cached_orientation {
-                Some((prev, _, ts))
-                    if ts.elapsed() < ORIENTATION_CACHE_TTL
-                        && prev.is_landscape() == inferred.is_landscape() =>
-                {
-                    prev
+            let now = Instant::now();
+            match &mut self.cached_orientation {
+                Some(cache) => cache.record_png(w, h, now, ORIENTATION_CACHE_TTL),
+                None => {
+                    self.cached_orientation = Some(OrientationCache {
+                        orientation: orientation_from_dimensions(w, h),
+                        portrait_size: infer_ios_logical_portrait_size(w, h),
+                        exact_four_way: false,
+                        updated_at: now,
+                    });
                 }
-                _ => inferred,
-            };
-            self.cached_orientation = Some((orient, portrait, Instant::now()));
+            }
         }
         self.touch();
         Ok(png)
@@ -693,18 +725,31 @@ impl CoreDeviceSession {
     }
 
     async fn resolve_orientation(&mut self) -> (ScreenOrientation, (u32, u32)) {
-        if let Some((orient, portrait, ts)) = self.cached_orientation {
-            if ts.elapsed() < ORIENTATION_CACHE_TTL {
-                return (orient, portrait);
+        let now = Instant::now();
+        if let Some(cache) = self.cached_orientation {
+            if cache.is_fresh_for_gesture(self.caps.has_device_info, now, ORIENTATION_CACHE_TTL) {
+                return (cache.orientation, cache.portrait_size);
             }
         }
         let prev_portrait = self
             .cached_orientation
-            .map(|(_, p, _)| p)
+            .map(|c| c.portrait_size)
             .unwrap_or((390, 844));
         if let Some(orient) = self.query_deviceinfo_orientation().await {
-            self.cached_orientation = Some((orient, prev_portrait, Instant::now()));
+            self.cached_orientation = Some(OrientationCache {
+                orientation: orient,
+                portrait_size: prev_portrait,
+                exact_four_way: true,
+                updated_at: Instant::now(),
+            });
             return (orient, prev_portrait);
+        }
+        // If `deviceinfo` is unavailable or timed out, reuse a fresh PNG-inferred cache
+        // before paying for an extra screenshot capture.
+        if let Some(cache) = self.cached_orientation {
+            if !cache.exact_four_way && cache.updated_at.elapsed() < ORIENTATION_CACHE_TTL {
+                return (cache.orientation, cache.portrait_size);
+            }
         }
         if self.caps.has_screencapture {
             if let Ok(png) = self.capture_screenshot().await {
@@ -981,9 +1026,9 @@ impl CoreDeviceSessionManager {
     }
 
     fn record_orientation(&self, udid: &str, session: &CoreDeviceSession) {
-        if let Some((orient, _, _)) = session.cached_orientation {
+        if let Some(cache) = session.cached_orientation {
             if let Ok(mut map) = self.last_orientations.lock() {
-                map.insert(udid.to_string(), orient);
+                map.insert(udid.to_string(), cache.orientation);
             }
         }
     }
@@ -1250,5 +1295,42 @@ mod tests {
             Some(ScreenOrientation::PortraitUpsideDown)
         );
         assert_eq!(parse_deviceinfo_orientation_json(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn orientation_cache_prevents_png_from_starving_four_way_deviceinfo() {
+        let t0 = Instant::now();
+        let ttl = Duration::from_secs(5);
+
+        // Coarse PNG-only cache must NOT satisfy gesture resolution when deviceinfo is advertised.
+        let mut cache = OrientationCache {
+            orientation: ScreenOrientation::LandscapeLeft,
+            portrait_size: (390, 844),
+            exact_four_way: false,
+            updated_at: t0,
+        };
+        assert!(!cache.is_fresh_for_gesture(true, t0 + Duration::from_secs(1), ttl));
+        assert!(cache.is_fresh_for_gesture(false, t0 + Duration::from_secs(1), ttl));
+
+        // Exact 4-way reading IS fresh within TTL, and a matching PNG capture must NOT refresh TTL
+        // or overwrite LandscapeRight with coarse LandscapeLeft.
+        cache.orientation = ScreenOrientation::LandscapeRight;
+        cache.exact_four_way = true;
+        cache.updated_at = t0;
+        let t3 = t0 + Duration::from_secs(3);
+        cache.record_png(2532, 1170, t3, ttl);
+        assert_eq!(cache.orientation, ScreenOrientation::LandscapeRight);
+        assert!(cache.exact_four_way);
+        assert_eq!(cache.updated_at, t0);
+        assert!(cache.is_fresh_for_gesture(true, t0 + Duration::from_secs(4), ttl));
+        assert!(!cache.is_fresh_for_gesture(true, t0 + Duration::from_secs(6), ttl));
+
+        // A portrait/landscape flip invalidates the stale exact 4-way orientation immediately.
+        let t2 = t0 + Duration::from_secs(2);
+        cache.record_png(1170, 2532, t2, ttl);
+        assert_eq!(cache.orientation, ScreenOrientation::Portrait);
+        assert!(!cache.exact_four_way);
+        assert_eq!(cache.updated_at, t2);
+        assert!(!cache.is_fresh_for_gesture(true, t2 + Duration::from_millis(500), ttl));
     }
 }

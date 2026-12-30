@@ -431,6 +431,17 @@ mod macos {
         static _xpc_error_connection_invalid: c_void;
 
         fn dispatch_queue_create(label: *const c_char, attr: *const c_void) -> *mut c_void;
+        fn dispatch_sync_f(
+            queue: *mut c_void,
+            context: *mut c_void,
+            work: extern "C" fn(*mut c_void),
+        );
+        #[cfg(test)]
+        fn dispatch_async_f(
+            queue: *mut c_void,
+            context: *mut c_void,
+            work: extern "C" fn(*mut c_void),
+        );
         fn dispatch_release(obj: *mut c_void);
 
         fn xpc_connection_create_mach_service(
@@ -439,6 +450,7 @@ mod macos {
             flags: u64,
         ) -> *mut c_void;
         fn xpc_connection_create_from_endpoint(endpoint: *mut c_void) -> *mut c_void;
+        fn xpc_connection_set_target_queue(conn: *mut c_void, targetq: *mut c_void);
         fn xpc_connection_set_event_handler(conn: *mut c_void, handler: *const c_void);
         fn xpc_connection_activate(conn: *mut c_void);
         fn xpc_connection_cancel(conn: *mut c_void);
@@ -465,6 +477,54 @@ mod macos {
         fn xpc_retain(obj: *mut c_void) -> *mut c_void;
         fn xpc_release(obj: *mut c_void);
         fn proc_pidpath(pid: c_int, buf: *mut c_void, buffersize: u32) -> c_int;
+    }
+
+    extern "C" fn noop_dispatch_barrier(_: *mut c_void) {}
+
+    /// Wait until all previously submitted blocks and libxpc post-invoke cleanup on the
+    /// private serial `queue` have exited. Callers must never execute on `queue`.
+    #[inline]
+    fn drain_serial_queue(queue: *mut c_void) {
+        unsafe {
+            dispatch_sync_f(queue, std::ptr::null_mut(), noop_dispatch_barrier);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn verify_drain_serial_queue_waits_for_post_signal() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct SharedWorkCtx {
+            sig: Arc<Signal>,
+            post_signal_done: Arc<AtomicBool>,
+        }
+        extern "C" fn shared_work(raw: *mut c_void) {
+            let ctx = unsafe { Box::from_raw(raw as *mut SharedWorkCtx) };
+            ctx.sig.set();
+            std::thread::sleep(Duration::from_millis(30));
+            ctx.post_signal_done.store(true, Ordering::Release);
+        }
+        let queue = unsafe {
+            dispatch_queue_create(c"imcodes.native-rp-drain-test".as_ptr(), std::ptr::null())
+        };
+        assert!(!queue.is_null());
+        let sig = Signal::new();
+        let done_flag = Arc::new(AtomicBool::new(false));
+        let raw_ctx = Box::into_raw(Box::new(SharedWorkCtx {
+            sig: sig.clone(),
+            post_signal_done: done_flag.clone(),
+        }));
+        unsafe {
+            dispatch_async_f(queue, raw_ctx as *mut c_void, shared_work);
+        }
+        assert!(sig.wait_timeout(Duration::from_secs(2)));
+        drain_serial_queue(queue);
+        assert!(
+            done_flag.load(Ordering::Acquire),
+            "drain_serial_queue returned before post-signal work completed"
+        );
+        unsafe {
+            dispatch_release(queue);
+        }
     }
 
     #[inline]
@@ -665,18 +725,6 @@ mod macos {
 
     unsafe impl Send for PendingReply {}
 
-    impl PendingReply {
-        fn reclaim_if_done(self) {
-            if self.done.is_set() {
-                unsafe {
-                    drop(Box::from_raw(self.block_ptr));
-                }
-            }
-            // If libdispatch still hasn't delivered the reply after the cancel wait timeout,
-            // intentionally leak the tiny block rather than risking a use-after-free.
-        }
-    }
-
     fn send_request(
         conn: *mut c_void,
         queue: *mut c_void,
@@ -708,6 +756,9 @@ mod macos {
             pending_out.push(PendingReply { done, block_ptr });
             return Err(format!("ios_macos_native_xpc_timeout: {mangled_type}"));
         }
+        // Drain the private serial queue before reclaiming `block_ptr` so libxpc has exited
+        // both `reply_block_invoke` and any post-invoke block handling.
+        drain_serial_queue(queue);
         let reply = state.reply.lock().ok().and_then(|mut s| s.take());
         unsafe {
             drop(Box::from_raw(block_ptr));
@@ -746,6 +797,7 @@ mod macos {
 
     fn cancel_conn_and_wait(
         conn: *mut c_void,
+        queue: *mut c_void,
         invalid: &Signal,
         pending: Vec<PendingReply>,
     ) -> bool {
@@ -754,12 +806,31 @@ mod macos {
         }
         let deadline = Instant::now() + CANCEL_WAIT_TIMEOUT;
         let inv_ok = invalid.wait_timeout(deadline.saturating_duration_since(Instant::now()));
+        let mut completed_pending: Vec<(bool, PendingReply)> = Vec::with_capacity(pending.len());
+        let mut any_pending_done = false;
         for p in pending {
-            let _ = p.done.wait_timeout(deadline.saturating_duration_since(Instant::now()));
-            p.reclaim_if_done();
+            let done_ok = p.done.wait_timeout(deadline.saturating_duration_since(Instant::now()));
+            if done_ok {
+                any_pending_done = true;
+            }
+            completed_pending.push((done_ok, p));
         }
         unsafe {
             xpc_release(conn);
+        }
+        if inv_ok || any_pending_done {
+            // Drain the private serial queue once before reclaiming any completed reply block
+            // or returning `true` for the caller to reclaim the connection event handler block.
+            drain_serial_queue(queue);
+        }
+        for (done_ok, p) in completed_pending {
+            if done_ok {
+                unsafe {
+                    drop(Box::from_raw(p.block_ptr));
+                }
+            }
+            // If libdispatch still hasn't delivered the reply after the cancel wait timeout,
+            // intentionally leak the tiny block rather than risking a use-after-free.
         }
         inv_ok
     }
@@ -797,13 +868,19 @@ mod macos {
                 }
             }
             let dev_pending = std::mem::take(&mut self.pending_replies);
-            if cancel_conn_and_wait(self.device_conn, &self.device_invalid, dev_pending) {
+            if cancel_conn_and_wait(self.device_conn, self.queue, &self.device_invalid, dev_pending)
+            {
                 unsafe {
                     drop(Box::from_raw(self.device_block));
                 }
             }
             let browse_pending = self.browse_reply.take().into_iter().collect();
-            if cancel_conn_and_wait(self.browse_conn, &self.browse_invalid, browse_pending) {
+            if cancel_conn_and_wait(
+                self.browse_conn,
+                self.queue,
+                &self.browse_invalid,
+                browse_pending,
+            ) {
                 unsafe {
                     drop(Box::from_raw(self.browse_block));
                 }
@@ -844,6 +921,7 @@ mod macos {
         }
         let inv_done = cancel_conn_and_wait(
             conn,
+            queue,
             &invalid,
             vec![PendingReply {
                 done: reply_done,
@@ -888,6 +966,7 @@ mod macos {
         let Some(endpoint) = endpoint else {
             let inv_done = cancel_conn_and_wait(
                 browse_conn,
+                queue,
                 &browse_invalid,
                 vec![PendingReply {
                     done: browse_reply_done,
@@ -905,7 +984,12 @@ mod macos {
         };
 
         let device_conn = unsafe { xpc_connection_create_from_endpoint(endpoint.0) };
-        unsafe { xpc_release(endpoint.0) };
+        unsafe {
+            xpc_release(endpoint.0);
+            // Serialize device event handler callbacks on the same private serial queue
+            // so `drain_serial_queue(queue)` covers `device_block` reclamation too.
+            xpc_connection_set_target_queue(device_conn, queue);
+        }
         let device_invalid = Signal::new();
         let device_state = Arc::new(SimpleInvalidState {
             invalid: device_invalid.clone(),

@@ -95,3 +95,9 @@ fn classifies_eperm_as_local_network_permission_required() {
             .starts_with("ios_macos_native_connect_failed")
     );
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn drain_serial_queue_waits_for_post_signal_cleanup_before_reclaim() {
+    macos::verify_drain_serial_queue_waits_for_post_signal();
+}
