@@ -24,6 +24,7 @@ export const PC_APP_LOCAL_AUTOMATION_CHANNELS = Object.freeze({
 } as const);
 
 export const LOCAL_AUTOMATION_OPEN_EVENT = 'imcodes:open-local-automation' as const;
+export const LOCAL_AUTOMATION_OPEN_PENDING_KEY = '__imcodes_pending_open_local_automation__' as const;
 
 export const LOCAL_AUTOMATION_DEFAULTS = Object.freeze({
   configVersion: 1,

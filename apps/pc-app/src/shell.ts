@@ -40,7 +40,7 @@ import {
   type ScreenCaptureController,
   type ScreenCaptureControllerDeps,
 } from './screen-capture.js';
-import { LOCAL_AUTOMATION_OPEN_EVENT } from './shared-local-automation.js';
+import { createPendingOpenLocalAutomationController } from './pending-open-local-automation.js';
 import { createPcAppMicTestController } from './mic-test.js';
 import {
   attachWindowSecurityGuards,
@@ -689,6 +689,11 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     }
   };
 
+  const pendingOpenLocalAutomation = createPendingOpenLocalAutomationController(
+    () => mainWindow,
+    () => controller.currentTrustedOrigin(),
+  );
+
   const selectTrustedServer = async (
     origin: string,
     options?: { bypassLocalBundleOnce?: boolean; preserveRecoveryEpoch?: boolean },
@@ -697,6 +702,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     if (!options?.preserveRecoveryEpoch) {
       windowRecovery.onServerSelected(origin);
     }
+    pendingOpenLocalAutomation.clear('server_selected');
     resetMenuShortcutSuppression();
     try {
       webBundle.promotePendingForOrigin(origin);
@@ -724,6 +730,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     if (!options?.preserveRecoveryBudget) {
       windowRecovery.onWelcomeScreenLoaded();
     }
+    pendingOpenLocalAutomation.clear('welcome');
     resetMenuShortcutSuppression();
     localNodeControllerRef?.invalidateOriginContext();
     activePrimaryAccountUserId = null;
@@ -952,14 +959,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
   };
 
   const handleOpenLocalAutomation = () => {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
-    if (!controller.currentTrustedOrigin()) return;
-    void mainWindow.webContents
-      .executeJavaScript?.(
-        `window.dispatchEvent(new CustomEvent(${JSON.stringify(LOCAL_AUTOMATION_OPEN_EVENT)}))`,
-        true,
-      )
-      ?.catch(() => {});
+    pendingOpenLocalAutomation.request(mainWindow, controller.currentTrustedOrigin());
   };
 
   const reloadFromRecoveryTarget = (win: ShellWindowLike, options: { ignoreCache: boolean }) => {
@@ -2256,6 +2256,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       resetWindowMenuShortcutSuppression(mainWebContents);
       reconcileChildShortcutCapture();
       deepLinkController.onDidNavigate(controller.currentTrustedOrigin());
+      pendingOpenLocalAutomation.onDidNavigate(win, controller.currentTrustedOrigin());
       void voice.stopRemoteSession({ sessionId: '*', abort: true });
       void voice.revokeRendererCaptures?.();
       if (!controller.currentTrustedOrigin()) {
@@ -2281,6 +2282,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         resetWindowMenuShortcutSuppression(mainWebContents);
         reconcileChildShortcutCapture();
         deepLinkController.clearRendererReady();
+        pendingOpenLocalAutomation.clear('renderer_gone');
         clearGlobalVoiceTargetAndPending('renderer_gone');
         activePrimaryAccountUserId = null;
         captureRendererEpoch += 1;
@@ -2303,6 +2305,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       }
       windowRecovery.onDidFinishLoad();
       deepLinkController.onDidFinishLoad(origin);
+      pendingOpenLocalAutomation.onDidFinishLoad(win, origin);
       localNodeController.notifyChanged();
       deps.onMainWindowDidFinishLoad?.();
     });
@@ -2431,6 +2434,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       // Closing the window only cleans up window-scoped state; voice stays alive
       // across macOS window closes and is disposed by shell.dispose() on app quit.
       deepLinkController.clearRendererReady();
+      pendingOpenLocalAutomation.clear('closed', win);
       clearGlobalVoiceTargetAndPending('window_closed');
       activePrimaryAccountUserId = null;
       captureRendererEpoch += 1;
@@ -2477,6 +2481,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       screenCaptureControllerRef?.disposeSync();
       windowRecovery.dispose();
       deepLinkController.clearPending();
+      pendingOpenLocalAutomation.clear('dispose');
       clearGlobalVoiceTargetAndPending('disposed');
       activePrimaryAccountUserId = null;
       captureRendererEpoch += 1;

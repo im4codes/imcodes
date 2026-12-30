@@ -444,7 +444,10 @@ import {
   normalizeCaptureRelayOrigin,
   resolveMatchingAuthorizedSharedEntry,
 } from './pc-screen-capture-delivery.js';
-import { LOCAL_AUTOMATION_OPEN_EVENT } from '@shared/local-automation.js';
+import {
+  LOCAL_AUTOMATION_OPEN_EVENT,
+  LOCAL_AUTOMATION_OPEN_PENDING_KEY,
+} from '@shared/local-automation.js';
 import { AdminPage } from './pages/AdminPage.js';
 import { enterprisePlugin } from '@enterprise';
 import {
@@ -26165,6 +26168,24 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     };
   }, [activateServerFromNav, activateWorkspaceAggregateFromNav, handleToggleSidebar, isMobile, markPinchHintUsed, navigateServerByStep, navigateTabByStep, trans]);
 
+  const pendingOpenLocalAutomationRef = useRef(false);
+  const tryConsumePendingLocalAutomationOpen = useCallback(() => {
+    const win = window as Window & Partial<Record<typeof LOCAL_AUTOMATION_OPEN_PENDING_KEY, boolean>>;
+    if (win[LOCAL_AUTOMATION_OPEN_PENDING_KEY]) {
+      pendingOpenLocalAutomationRef.current = true;
+    }
+    if (!pendingOpenLocalAutomationRef.current) return;
+    if (!authRef.current || requiresInitialCredentialSetupRef.current) return;
+    pendingOpenLocalAutomationRef.current = false;
+    delete win[LOCAL_AUTOMATION_OPEN_PENDING_KEY];
+    markPendingLocalAutomationTab();
+    openSettingsPage();
+  }, [openSettingsPage]);
+
+  useEffect(() => {
+    tryConsumePendingLocalAutomationOpen();
+  }, [auth, requiresInitialCredentialSetup, tryConsumePendingLocalAutomationOpen]);
+
   useEffect(() => {
     const onOpenSettings = () => {
       openSettingsPage();
@@ -26189,18 +26210,19 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       openSettingsPage();
     };
     const onOpenLocalAutomation = () => {
-      markPendingLocalAutomationTab();
-      openSettingsPage();
+      pendingOpenLocalAutomationRef.current = true;
+      tryConsumePendingLocalAutomationOpen();
     };
     window.addEventListener('imcodes:open-settings', onOpenSettings);
     window.addEventListener(LOCAL_AUTOMATION_OPEN_EVENT, onOpenLocalAutomation);
     window.addEventListener('keydown', onOpenSettingsKeyDown, true);
+    tryConsumePendingLocalAutomationOpen();
     return () => {
       window.removeEventListener('imcodes:open-settings', onOpenSettings);
       window.removeEventListener(LOCAL_AUTOMATION_OPEN_EVENT, onOpenLocalAutomation);
       window.removeEventListener('keydown', onOpenSettingsKeyDown, true);
     };
-  }, [openSettingsPage]);
+  }, [openSettingsPage, tryConsumePendingLocalAutomationOpen]);
 
   useEffect(() => installMacVoiceShortcutListener({
     getTargetModifier: () => resolvedMacVoiceModifierRef.current,

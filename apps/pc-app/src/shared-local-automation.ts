@@ -77,12 +77,14 @@ export type LocalAutomationDefaultsMap = typeof SharedLocalAutomationDefaultsMap
 export interface SharedLocalAutomationValues {
   PC_APP_LOCAL_AUTOMATION_CHANNELS: LocalAutomationChannelsMap;
   LOCAL_AUTOMATION_OPEN_EVENT: string;
+  LOCAL_AUTOMATION_OPEN_PENDING_KEY: string;
   LOCAL_AUTOMATION_DEFAULTS: LocalAutomationDefaultsMap;
 }
 
 interface RawSharedLocalAutomationModule {
   PC_APP_LOCAL_AUTOMATION_CHANNELS?: Record<string, unknown>;
   LOCAL_AUTOMATION_OPEN_EVENT?: unknown;
+  LOCAL_AUTOMATION_OPEN_PENDING_KEY?: unknown;
   LOCAL_AUTOMATION_DEFAULTS?: Record<string, unknown>;
   createDefaultLocalAutomationConfig?: () => LocalAutomationConfig;
   createDefaultBluetoothConfig?: () => LocalAutomationBluetoothConfig;
@@ -152,6 +154,13 @@ function parseSharedPayload(
   if (!openEvent) {
     throw new Error(`Invalid LOCAL_AUTOMATION_OPEN_EVENT in ${sourceLabel}`);
   }
+  const openPendingKey = typeof payload?.LOCAL_AUTOMATION_OPEN_PENDING_KEY === 'string'
+    && payload.LOCAL_AUTOMATION_OPEN_PENDING_KEY.trim()
+    ? payload.LOCAL_AUTOMATION_OPEN_PENDING_KEY.trim()
+    : null;
+  if (!openPendingKey) {
+    throw new Error(`Invalid LOCAL_AUTOMATION_OPEN_PENDING_KEY in ${sourceLabel}`);
+  }
   if (!payload?.LOCAL_AUTOMATION_DEFAULTS || typeof payload.LOCAL_AUTOMATION_DEFAULTS !== 'object') {
     throw new Error(`Invalid LOCAL_AUTOMATION_DEFAULTS in ${sourceLabel}`);
   }
@@ -162,6 +171,7 @@ function parseSharedPayload(
       sourceLabel,
     ) as unknown as LocalAutomationChannelsMap,
     LOCAL_AUTOMATION_OPEN_EVENT: openEvent,
+    LOCAL_AUTOMATION_OPEN_PENDING_KEY: openPendingKey,
     LOCAL_AUTOMATION_DEFAULTS: Object.freeze({ ...payload.LOCAL_AUTOMATION_DEFAULTS }) as unknown as LocalAutomationDefaultsMap,
   };
 }
@@ -304,6 +314,7 @@ function resolveLoadedSharedLocalAutomation(): {
 const LOADED_SHARED_LOCAL_AUTOMATION = resolveLoadedSharedLocalAutomation();
 export const PC_APP_LOCAL_AUTOMATION_CHANNELS = LOADED_SHARED_LOCAL_AUTOMATION.values.PC_APP_LOCAL_AUTOMATION_CHANNELS;
 export const LOCAL_AUTOMATION_OPEN_EVENT = LOADED_SHARED_LOCAL_AUTOMATION.values.LOCAL_AUTOMATION_OPEN_EVENT;
+export const LOCAL_AUTOMATION_OPEN_PENDING_KEY = LOADED_SHARED_LOCAL_AUTOMATION.values.LOCAL_AUTOMATION_OPEN_PENDING_KEY;
 export const LOCAL_AUTOMATION_DEFAULTS = LOADED_SHARED_LOCAL_AUTOMATION.values.LOCAL_AUTOMATION_DEFAULTS;
 export const createDefaultLocalAutomationConfig = LOADED_SHARED_LOCAL_AUTOMATION.createDefaultLocalAutomationConfig;
 export const createDefaultBluetoothConfig = LOADED_SHARED_LOCAL_AUTOMATION.createDefaultBluetoothConfig;
