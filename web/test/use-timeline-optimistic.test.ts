@@ -37,11 +37,13 @@ import {
   __getTimelineHistoryAfterTsForTests,
   __mergeTimelineEventsForTests,
   __resetTimelineCacheForTests,
+  pruneIdleTimelineCaches,
   useTimeline,
   type UseTimelineResult,
 } from '../src/hooks/useTimeline.js';
+import { TIMELINE_SNAPSHOT_STORAGE_PREFIX } from '../src/local-storage-quota.js';
 import { sendSessionViaHttp } from '../src/api.js';
-import { getReconnectOutboxEntry, resetReconnectOutboxForTests } from '../src/util/reconnect-send-outbox.js';
+import { getReconnectOutboxEntries, getReconnectOutboxEntry, resetReconnectOutboxForTests } from '../src/util/reconnect-send-outbox.js';
 
 const sendSessionViaHttpMock = vi.mocked(sendSessionViaHttp);
 
@@ -3417,7 +3419,7 @@ describe('useTimeline send spinner ends on the daemon receipt (tsk_cd_send_spinn
 
   it('never enqueues or sends a compact display preview lacking a lossless pending record', async () => {
     const sessionId = 'deck_opt_r6_preview_only';
-    const previewKey = `imcodes:timeline:snapshot:v1:srv:${sessionId}`;
+    const previewKey = `${TIMELINE_SNAPSHOT_STORAGE_PREFIX}srv:${sessionId}`;
     const previewEvent = {
       eventId: `optimistic:${sessionId}:cmd-r6-prev`,
       type: 'user.message',
@@ -3443,9 +3445,138 @@ describe('useTimeline send spinner ends on the daemon receipt (tsk_cd_send_spinn
     sendSpy.mockClear();
 
     render(h(Probe, { sessionId }));
+    // Prove the fixture actually loaded the real truncated preview from localStorage.
+    expect(ref.current!.events.some((e) => e.payload.commandId === 'cmd-r6-prev' && e.payload.historyPayloadTruncated === true)).toBe(true);
     await act(async () => { await vi.advanceTimersByTimeAsync(6_500); });
     expect(getReconnectOutboxEntry({ serverId: 'srv', sessionName: sessionId }, 'cmd-r6-prev', ws)).toBeUndefined();
     expect(sendSpy).not.toHaveBeenCalled();
     expect(sendSessionViaHttpMock).not.toHaveBeenCalled();
+  });
+
+  it('restores missing/partial snapshot pending commands strictly in original enqueue FIFO order (even when display snapshot is empty)', async () => {
+    const sessionId = 'deck_opt_r7_fifo_cold';
+    const refA = { current: null as HookRef };
+    const hbA = { fn: null as ((msg: ServerMessage) => void) | null };
+    const { ws: wsA, Probe: ProbeA } = captureHookRef(refA, hbA);
+    (wsA as { connected: boolean }).connected = false;
+    (wsA as unknown as { getAccountUserId: () => string | null }).getAccountUserId = () => 'acct-fifo';
+
+    const viewA = render(h(ProbeA, { sessionId }));
+    const payloads: Array<[string, string]> = [
+      ['first', 'a'.repeat(6_000)],
+      ['second', 'b'.repeat(87_000)],
+      ['third', 'c'.repeat(87_000)],
+      ['fourth', 'd'.repeat(87_000)],
+    ];
+    for (const [id, text] of payloads) {
+      act(() => { refA.current!.addOptimisticUserMessage(text, id); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(5); });
+    }
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    viewA.unmount();
+
+    // Case 1: Display snapshot truncated/missing `first` — cold reload MUST preserve [first, second, third, fourth] order!
+    resetReconnectOutboxForTests();
+    __resetTimelineCacheForTests();
+    const refB = { current: null as HookRef };
+    const hbB = { fn: null as ((msg: ServerMessage) => void) | null };
+    const { ws: wsB, Probe: ProbeB } = captureHookRef(refB, hbB);
+    (wsB as { connected: boolean }).connected = true;
+    (wsB as unknown as { getAccountUserId: () => string | null }).getAccountUserId = () => 'acct-fifo';
+    const sendB = vi.mocked((wsB as unknown as { sendSessionCommand: (...args: unknown[]) => unknown }).sendSessionCommand);
+    sendB.mockClear();
+
+    const viewB = render(h(ProbeB, { sessionId }));
+    expect(refB.current!.events.map((e) => e.payload.commandId)).toEqual(['first', 'second', 'third', 'fourth']);
+    const scopeFifo = { serverId: 'srv', accountUserId: 'acct-fifo', sessionName: sessionId };
+    expect(getReconnectOutboxEntries(scopeFifo, wsB).map((e) => e.commandId)).toEqual(['first', 'second', 'third', 'fourth']);
+    await act(async () => { await vi.advanceTimersByTimeAsync(6_500); });
+    expect(sendB.mock.calls.map((c) => (c[1] as { commandId?: string }).commandId)).toEqual(['first', 'second', 'third', 'fourth']);
+    viewB.unmount();
+
+    // Case 2: Display snapshot completely deleted while full pending store remains — MUST still display, enqueue, and send in FIFO order!
+    resetReconnectOutboxForTests();
+    __resetTimelineCacheForTests();
+    localStorage.removeItem(`${TIMELINE_SNAPSHOT_STORAGE_PREFIX}srv:${sessionId}`);
+    const refC = { current: null as HookRef };
+    const hbC = { fn: null as ((msg: ServerMessage) => void) | null };
+    const { ws: wsC, Probe: ProbeC } = captureHookRef(refC, hbC);
+    (wsC as { connected: boolean }).connected = true;
+    (wsC as unknown as { getAccountUserId: () => string | null }).getAccountUserId = () => 'acct-fifo';
+    const sendC = vi.mocked((wsC as unknown as { sendSessionCommand: (...args: unknown[]) => unknown }).sendSessionCommand);
+    sendC.mockClear();
+
+    render(h(ProbeC, { sessionId }));
+    expect(refC.current!.events.map((e) => e.payload.commandId)).toEqual(['first', 'second', 'third', 'fourth']);
+    expect(getReconnectOutboxEntries(scopeFifo, wsC).map((e) => e.commandId)).toEqual(['first', 'second', 'third', 'fourth']);
+    await act(async () => { await vi.advanceTimersByTimeAsync(6_500); });
+    expect(sendC.mock.calls.map((c) => (c[1] as { commandId?: string }).commandId)).toEqual(['first', 'second', 'third', 'fourth']);
+  });
+
+  it('persists background ACK settlement even after pruneIdleTimelineCaches evicts the session cache, while still sending unconfirmed siblings', async () => {
+    const sessionId = 'deck_opt_r7_bg_evicted';
+    const refA = { current: null as HookRef };
+    const hbA = { fn: null as ((msg: ServerMessage) => void) | null };
+    const { ws: wsA, Probe: ProbeA } = captureHookRef(refA, hbA);
+    (wsA as { connected: boolean }).connected = false;
+    (wsA as unknown as { getAccountUserId: () => string | null }).getAccountUserId = () => 'acct-evict';
+
+    const viewA = render(h(ProbeA, { sessionId }));
+    act(() => {
+      refA.current!.addOptimisticUserMessage('first evicted', 'cmd-r7-first');
+      refA.current!.addOptimisticUserMessage('second still pending', 'cmd-r7-second');
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    viewA.unmount();
+
+    // Evict idle in-memory timeline cache BEFORE background ACK arrives.
+    const evicted = pruneIdleTimelineCaches();
+    expect(evicted.some((k) => k.includes(sessionId))).toBe(true);
+
+    // Reconnect WS and deliver background ACK ONLY for cmd-r7-first (no hook mounted!).
+    const { flushReconnectOutboxForScope, registerReconnectOutboxWs } = await import('../src/util/reconnect-send-outbox.js');
+    const bgListeners = new Set<(msg: Record<string, unknown>) => void>();
+    const bgWs = {
+      connected: true,
+      targetsServer: (id: string) => id === 'srv',
+      getExplicitAccountUserId: () => 'acct-evict',
+      getExternalRelayOrigin: () => null,
+      sendSessionCommand: vi.fn(),
+      sendSessionCommandUrgent: vi.fn(),
+      onMessage: (fn: (msg: Record<string, unknown>) => void) => {
+        bgListeners.add(fn);
+        return () => { bgListeners.delete(fn); };
+      },
+    };
+    const scope = { serverId: 'srv', accountUserId: 'acct-evict', sessionName: sessionId };
+    const otherScope = { serverId: 'srv', accountUserId: 'acct-evict', sessionName: 'deck_opt_r7_other_active' };
+    const unsubBg = registerReconnectOutboxWs(otherScope, bgWs);
+    expect(bgListeners.size).toBeGreaterThan(0);
+    await flushReconnectOutboxForScope(scope, { force: true, ws: bgWs });
+    for (const fn of [...bgListeners]) {
+      fn({ type: 'command.ack', session: sessionId, commandId: 'cmd-r7-first', status: 'accepted' });
+    }
+    const { getReconnectOutboxSettledOutcome } = await import('../src/util/reconnect-send-outbox.js');
+    expect(getReconnectOutboxSettledOutcome(scope, 'cmd-r7-first', bgWs)).toBe('accepted');
+    unsubBg();
+
+    // True cold reload: wipe BOTH in-memory outbox AND in-memory timeline cache.
+    resetReconnectOutboxForTests();
+    __resetTimelineCacheForTests();
+
+    const refB = { current: null as HookRef };
+    const hbB = { fn: null as ((msg: ServerMessage) => void) | null };
+    const { ws: wsB, Probe: ProbeB } = captureHookRef(refB, hbB);
+    (wsB as { connected: boolean }).connected = true;
+    (wsB as unknown as { getAccountUserId: () => string | null }).getAccountUserId = () => 'acct-evict';
+    const sendB = vi.mocked((wsB as unknown as { sendSessionCommand: (...args: unknown[]) => unknown }).sendSessionCommand);
+    sendB.mockClear();
+
+    render(h(ProbeB, { sessionId }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(6_500); });
+
+    const sentIds = sendB.mock.calls.map((c) => (c[1] as { commandId?: string }).commandId);
+    expect(sentIds).not.toContain('cmd-r7-first');
+    expect(sentIds).toContain('cmd-r7-second');
   });
 });
