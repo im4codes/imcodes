@@ -11,6 +11,7 @@ import { dispatchSessionSend } from '../session-send-transport.js';
 import {
   markReconnectOutboxEntryHttpAccepted,
   markReconnectOutboxEntryRetryable,
+  resolveWsAccountUserId,
 } from '../util/reconnect-send-outbox.js';
 import {
   formatSessionSendErrorMessage,
@@ -1495,7 +1496,7 @@ export function CloudDocsMainChatFloat({
       }, () => {
         markReconnectOutboxEntryHttpAccepted({
           externalRelayOrigin: mainChat.externalRelayOrigin,
-          accountUserId: mainChat.ws?.getExplicitAccountUserId?.() ?? null,
+          accountUserId: resolveWsAccountUserId(mainChat.ws),
           serverId: mainChat.serverId,
           sessionName,
         }, newCommandId, mainChat.ws);
@@ -1504,7 +1505,7 @@ export function CloudDocsMainChatFloat({
         onTransientHttpFailure: () => {
           markReconnectOutboxEntryRetryable({
             externalRelayOrigin: mainChat.externalRelayOrigin,
-            accountUserId: mainChat.ws?.getExplicitAccountUserId?.() ?? null,
+            accountUserId: resolveWsAccountUserId(mainChat.ws),
             serverId: mainChat.serverId,
             sessionName,
           }, newCommandId, undefined, mainChat.ws);

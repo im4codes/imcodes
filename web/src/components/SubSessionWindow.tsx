@@ -42,6 +42,7 @@ import { dispatchSessionSend } from '../session-send-transport.js';
 import {
   markReconnectOutboxEntryHttpAccepted,
   markReconnectOutboxEntryRetryable,
+  resolveWsAccountUserId,
 } from '../util/reconnect-send-outbox.js';
 import {
   formatSessionSendErrorMessage,
@@ -594,7 +595,7 @@ export function SubSessionWindow({
       }, () => {
         markReconnectOutboxEntryHttpAccepted({
           externalRelayOrigin: normalizedPropRelayOrigin,
-          accountUserId: ws?.getExplicitAccountUserId?.() ?? null,
+          accountUserId: resolveWsAccountUserId(ws),
           serverId,
           sessionName: sub.sessionName,
         }, newCommandId, ws);
@@ -603,7 +604,7 @@ export function SubSessionWindow({
         onTransientHttpFailure: () => {
           markReconnectOutboxEntryRetryable({
             externalRelayOrigin: normalizedPropRelayOrigin,
-            accountUserId: ws?.getExplicitAccountUserId?.() ?? null,
+            accountUserId: resolveWsAccountUserId(ws),
             serverId,
             sessionName: sub.sessionName,
           }, newCommandId, undefined, ws);

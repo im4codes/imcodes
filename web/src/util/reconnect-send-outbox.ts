@@ -1,114 +1,50 @@
 import { COMMAND_ACK_ERROR_DUPLICATE_COMMAND_ID, MSG_COMMAND_FAILED, MSG_DAEMON_ONLINE } from '@shared/ack-protocol.js';
 import { DAEMON_MSG } from '@shared/daemon-events.js';
 import { TRANSPORT_QUEUE_DELIVERY_EVENT_TYPE } from '@shared/transport-queue-types.js';
-import { sendSessionViaHttpOptionalScope, type SessionSendClient } from '../session-send-transport.js';
-import { doesWsMatchTarget } from '../ws-target-guard.js';
+import { sendSessionViaHttpOptionalScope } from '../session-send-transport.js';
+import { doesWsMatchAccountScope, doesWsMatchTarget } from '../ws-target-guard.js';
 import {
   isRetryableCommandFailedReason,
   isTerminalSessionSendError,
   normalizeSendScopeRelay,
 } from './send-error-classification.js';
+import {
+  RECONNECT_OUTBOX_BACKOFF_DELAYS_MS,
+  RECONNECT_OUTBOX_BATCH_YIELD_MS,
+  RECONNECT_OUTBOX_CONFIRM_WAIT_MS,
+  RECONNECT_OUTBOX_FLUSH_BATCH_SIZE,
+  RECONNECT_OUTBOX_FLUSH_COALESCE_MS,
+  RECONNECT_OUTBOX_HTTP_REQUEST_TIMEOUT_MS,
+  resolveCanonicalScope,
+  resolveWsAccountUserId,
+  type BackgroundOutcomeEvent,
+  type OutboxCallbacks,
+  type ReconnectOutboxEnqueueInput,
+  type ReconnectOutboxEntry,
+  type ReconnectOutboxFlushOptions,
+  type ReconnectOutboxSettledOutcome,
+  type ReconnectOutboxWsClient,
+  type ReconnectSendScope,
+  type ReconnectSendTarget,
+} from './reconnect-send-outbox-types.js';
 
-/** Maximum entries dispatched in a single WS flush pass (no eviction — remaining batches follow immediately). */
-export const RECONNECT_OUTBOX_FLUSH_BATCH_SIZE = 25;
-export const RECONNECT_OUTBOX_BATCH_YIELD_MS = 20;
-export const RECONNECT_OUTBOX_BACKOFF_DELAYS_MS = [1_000, 2_000, 4_000, 8_000, 15_000] as const;
-/** Finite timeout waiting for an HTTP send promise so a wedged fetch never strands the FIFO head. */
-export const RECONNECT_OUTBOX_HTTP_REQUEST_TIMEOUT_MS = 15_000;
-/** Finite wait after HTTP 200 before probing backfill & re-entering bounded retry if no daemon ack/echo arrives. */
-export const RECONNECT_OUTBOX_CONFIRM_WAIT_MS = 15_000;
-/** Coalesce burst reconnect/online notifications into one FIFO flush pass. */
-export const RECONNECT_OUTBOX_FLUSH_COALESCE_MS = 50;
-
-export interface ReconnectSendScope {
-  externalRelayOrigin?: string | null;
-  accountUserId?: string | null;
-  serverId?: string | null;
-  sessionName: string;
-}
-
-export interface ReconnectSendTarget {
-  externalRelayOrigin?: string | null;
-  accountUserId?: string | null;
-  serverId?: string | null;
-}
-
-export interface ReconnectOutboxEntry {
-  commandId: string;
-  entryKey: string;
-  scopeKey: string;
-  targetKey: string;
-  externalRelayOrigin: string | null;
-  accountUserId: string | null;
-  serverId: string | null;
-  sessionName: string;
-  text: string;
-  extra: Record<string, unknown>;
-  uiLocale?: string;
-  attachments?: Array<Record<string, unknown>>;
-  transportQueuedMode?: boolean;
-  queuedAfterVersion?: number;
-  queuedAtMs: number;
-  enqueuedSeq: number;
-  attempts: number;
-  /** Monotonic per-dispatch generation; ignores stale late HTTP callbacks from prior attempts. */
-  attemptGen: number;
-  /** Count of times this entry has actually been attempted on WS or HTTP (0 = pure local unsent). */
-  dispatchedCount: number;
-  nextRetryAtMs: number;
-  inFlight: boolean;
-  /** Timestamp when in-flight HTTP or WS send was started (used for finite timeout recovery). */
-  inFlightStartedAtMs?: number;
-  lastTransport?: 'ws' | 'http';
-  lastSentAtMs?: number;
-  /** HTTP returned 200; waiting finite `confirmWaitMs` for daemon ack/echo before backfill + retry. */
-  httpAccepted?: boolean;
-  /** True while mounted `useTimeline` owns live silence/retry timers (parked until reconnect/online/unmount/failure). */
-  parkedByTimeline?: boolean;
-}
-
-export interface ReconnectOutboxEnqueueInput {
-  scope: ReconnectSendScope;
-  commandId: string;
-  text: string;
-  extra?: Record<string, unknown>;
-  uiLocale?: string;
-  attachments?: Array<Record<string, unknown>>;
-  transportQueuedMode?: boolean;
-  queuedAfterVersion?: number;
-  queuedAtMs?: number;
-  initialNextRetryAtMs?: number;
-  parkedByTimeline?: boolean;
-  lastTransport?: 'ws' | 'http';
-  httpAccepted?: boolean;
-  ws?: ReconnectOutboxWsClient | null;
-  onTerminalError?: (commandId: string, err: unknown) => void;
-  onHttpSuccess?: (commandId: string) => void;
-  onDispatched?: (commandId: string, transport: 'ws' | 'http') => void;
-  onRequestBackfill?: () => void;
-}
-
-export interface ReconnectOutboxWsClient extends SessionSendClient {
-  connected?: boolean;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  onMessage?: (handler: (msg: any) => void) => () => void;
-}
-
-export interface ReconnectOutboxFlushOptions {
-  /** Force immediate retry of unacked entries (including `httpAccepted` / parked) on reconnect or browser online. */
-  force?: boolean;
-  /** Skip HTTP fallback when waiting specifically for WS. */
-  wsOnly?: boolean;
-  /** Optional explicit WS override; otherwise uses the registered target WS. */
-  ws?: ReconnectOutboxWsClient | null;
-}
-
-interface OutboxCallbacks {
-  onTerminalError?: (commandId: string, err: unknown) => void;
-  onHttpSuccess?: (commandId: string) => void;
-  onDispatched?: (commandId: string, transport: 'ws' | 'http') => void;
-  onRequestBackfill?: () => void;
-}
+export {
+  RECONNECT_OUTBOX_BACKOFF_DELAYS_MS,
+  RECONNECT_OUTBOX_BATCH_YIELD_MS,
+  RECONNECT_OUTBOX_CONFIRM_WAIT_MS,
+  RECONNECT_OUTBOX_FLUSH_BATCH_SIZE,
+  RECONNECT_OUTBOX_FLUSH_COALESCE_MS,
+  RECONNECT_OUTBOX_HTTP_REQUEST_TIMEOUT_MS,
+  resolveWsAccountUserId,
+  type BackgroundOutcomeEvent,
+  type ReconnectOutboxEnqueueInput,
+  type ReconnectOutboxEntry,
+  type ReconnectOutboxFlushOptions,
+  type ReconnectOutboxSettledOutcome,
+  type ReconnectOutboxWsClient,
+  type ReconnectSendScope,
+  type ReconnectSendTarget,
+};
 
 const EMPTY_ENTRIES: readonly ReconnectOutboxEntry[] = Object.freeze([]);
 
@@ -127,51 +63,43 @@ const flushingScopes = new Set<string>();
 const mountedScopeCounts = new Map<string, number>();
 const pendingCoalescedTargetTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const MAX_RECENT_SETTLED_KEYS = 500;
-const recentSettledEntryKeys = new Set<string>();
+const settledOutcomesByEntryKey = new Map<string, ReconnectOutboxSettledOutcome>();
+const activeHttpAbortByEntryKey = new Map<string, AbortController>();
+let globalBackgroundOutcomeHandler: ((event: BackgroundOutcomeEvent) => void) | null = null;
 
-function rememberSettledEntryKey(entryKey: string): void {
-  if (recentSettledEntryKeys.has(entryKey)) return;
-  recentSettledEntryKeys.add(entryKey);
-  if (recentSettledEntryKeys.size > MAX_RECENT_SETTLED_KEYS) {
-    const oldest = recentSettledEntryKeys.values().next().value;
-    if (oldest !== undefined) recentSettledEntryKeys.delete(oldest);
+export function setGlobalBackgroundOutcomeHandler(
+  handler: ((event: BackgroundOutcomeEvent) => void) | null,
+): void {
+  globalBackgroundOutcomeHandler = handler;
+}
+
+function recordSettledOutcome(entryKey: string, outcome: ReconnectOutboxSettledOutcome): void {
+  if (settledOutcomesByEntryKey.has(entryKey)) {
+    // Preserve terminal outcomes or accepted outcomes idempotently; allow echo to upgrade accepted/duplicate_retried.
+    const prev = settledOutcomesByEntryKey.get(entryKey)!;
+    if (prev === 'echo' || (typeof prev === 'object' && prev !== null)) return;
+    if (outcome === 'duplicate_retried' && prev === 'accepted') return;
+    settledOutcomesByEntryKey.delete(entryKey);
+  }
+  settledOutcomesByEntryKey.set(entryKey, outcome);
+  if (settledOutcomesByEntryKey.size > MAX_RECENT_SETTLED_KEYS) {
+    const oldest = settledOutcomesByEntryKey.keys().next().value;
+    if (oldest !== undefined) settledOutcomesByEntryKey.delete(oldest);
+  }
+}
+
+function emitBackgroundOutcome(event: BackgroundOutcomeEvent): void {
+  if (!globalBackgroundOutcomeHandler) return;
+  try {
+    globalBackgroundOutcomeHandler(event);
+  } catch {
+    // Non-fatal.
   }
 }
 
 let nextEnqueuedSeq = 1;
 let backoffTimer: ReturnType<typeof setTimeout> | null = null;
 let onlineListenerAttached = false;
-
-function resolveCanonicalScope(
-  scope: ReconnectSendScope,
-  ws?: ReconnectOutboxWsClient | null,
-): {
-  relay: string | null;
-  account: string | null;
-  server: string | null;
-  sessionName: string;
-  targetKey: string;
-  scopeKey: string;
-} {
-  const explicitRelay = scope.externalRelayOrigin !== undefined
-    ? normalizeSendScopeRelay(scope.externalRelayOrigin)
-    : undefined;
-  const wsRelay = ws?.getExternalRelayOrigin?.()
-    ? normalizeSendScopeRelay(ws.getExternalRelayOrigin()!)
-    : null;
-  const relay = explicitRelay !== undefined ? explicitRelay : wsRelay;
-
-  const explicitAccount = scope.accountUserId !== undefined ? (scope.accountUserId ?? null) : undefined;
-  const wsAccount = !relay && typeof ws?.getExplicitAccountUserId === 'function'
-    ? (ws.getExplicitAccountUserId() ?? null)
-    : null;
-  const account = relay ? null : (explicitAccount !== undefined ? explicitAccount : wsAccount);
-
-  const server = scope.serverId ?? null;
-  const targetKey = JSON.stringify([relay ?? '', account ?? '', server ?? '']);
-  const scopeKey = JSON.stringify([relay ?? '', account ?? '', server ?? '', scope.sessionName]);
-  return { relay, account, server, sessionName: scope.sessionName, targetKey, scopeKey };
-}
 
 export function makeReconnectSendScopeKey(scope: ReconnectSendScope, ws?: ReconnectOutboxWsClient | null): string {
   return resolveCanonicalScope(scope, ws).scopeKey;
@@ -190,9 +118,13 @@ function wsStrictlyMatchesEntry(ws: ReconnectOutboxWsClient | null | undefined, 
   if (!doesWsMatchTarget(ws, entry.serverId, entry.externalRelayOrigin)) return false;
   const wsRelay = ws.getExternalRelayOrigin?.() ? normalizeSendScopeRelay(ws.getExternalRelayOrigin()!) : null;
   if (wsRelay !== entry.externalRelayOrigin) return false;
-  if (!entry.externalRelayOrigin && typeof ws.getExplicitAccountUserId === 'function') {
-    const wsAccount = ws.getExplicitAccountUserId() ?? null;
-    if (wsAccount !== entry.accountUserId) return false;
+  if (!entry.externalRelayOrigin) {
+    const resolvedWsAccount = resolveWsAccountUserId(ws);
+    if (resolvedWsAccount === undefined) {
+      if (entry.accountUserId !== null) return false;
+    } else if (!doesWsMatchAccountScope(ws, entry.accountUserId)) {
+      return false;
+    }
   }
   return true;
 }
@@ -381,8 +313,18 @@ function findEntryInTarget(targetKey: string, sessionName: string | undefined, c
 }
 
 function handleTargetTerminalError(entry: ReconnectOutboxEntry, err: unknown): void {
+  const errMsg = err instanceof Error && err.message.trim() ? err.message.trim() : String(err || 'Send failed');
   const cb = callbacksByKey.get(entry.entryKey);
-  settleEntryByKey(entry.entryKey);
+  settleEntryByKey(entry.entryKey, { terminalError: errMsg });
+  emitBackgroundOutcome({
+    kind: 'terminal',
+    relay: entry.externalRelayOrigin,
+    account: entry.accountUserId,
+    serverId: entry.serverId,
+    sessionName: entry.sessionName,
+    commandId: entry.commandId,
+    error: errMsg,
+  });
   try {
     cb?.onTerminalError?.(entry.commandId, err);
   } catch {
@@ -436,6 +378,17 @@ function ensureTargetWsListener(targetKey: string): void {
     if (!rawMsg || typeof rawMsg !== 'object') return;
     const msg = rawMsg as Record<string, unknown>;
     const type = typeof msg.type === 'string' ? msg.type : '';
+    if (type === DAEMON_MSG.DISCONNECTED || (type === 'session.event' && msg.event === 'disconnected')) {
+      const metaForTarget = targetMetaByKey.get(targetKey);
+      if (metaForTarget) {
+        promoteAwaitingQueuedEntriesForTarget({
+          externalRelayOrigin: metaForTarget.relay,
+          accountUserId: metaForTarget.account,
+          serverId: metaForTarget.server,
+        }, ws);
+      }
+      return;
+    }
     if (
       type === DAEMON_MSG.RECONNECTED
       || type === MSG_DAEMON_ONLINE
@@ -453,16 +406,24 @@ function ensureTargetWsListener(targetKey: string): void {
       const status = typeof msg.status === 'string' ? msg.status : '';
       if (status === 'error' || status === 'conflict') {
         const errText = typeof msg.error === 'string' ? msg.error : status;
-        // If THIS client already dispatched this commandId and daemon reports
-        // duplicate_command_id (meaning daemon already accepted it), stop
-        // spamming retries and request backfill instead of falsely failing.
+        // If THIS client actually retried/re-sent this commandId (or already
+        // processed a duplicate_command_id ack for it), stop retrying and
+        // request backfill without falsely failing.
         if (
           status === 'error'
           && errText === COMMAND_ACK_ERROR_DUPLICATE_COMMAND_ID
-          && entry.dispatchedCount > 0
+          && isEntryRetriedOrAccepted(entry)
         ) {
           const cb = callbacksByKey.get(entry.entryKey);
-          settleEntryByKey(entry.entryKey);
+          settleEntryByKey(entry.entryKey, 'duplicate_retried');
+          emitBackgroundOutcome({
+            kind: 'accepted',
+            relay: entry.externalRelayOrigin,
+            account: entry.accountUserId,
+            serverId: entry.serverId,
+            sessionName: entry.sessionName,
+            commandId: entry.commandId,
+          });
           try {
             cb?.onRequestBackfill?.();
           } catch {
@@ -472,7 +433,15 @@ function ensureTargetWsListener(targetKey: string): void {
         }
         handleTargetTerminalError(entry, new Error(errText));
       } else if (status) {
-        settleEntryByKey(entry.entryKey);
+        settleEntryByKey(entry.entryKey, 'accepted');
+        emitBackgroundOutcome({
+          kind: 'accepted',
+          relay: entry.externalRelayOrigin,
+          account: entry.accountUserId,
+          serverId: entry.serverId,
+          sessionName: entry.sessionName,
+          commandId: entry.commandId,
+        });
       }
       return;
     }
@@ -494,7 +463,17 @@ function ensureTargetWsListener(targetKey: string): void {
       const clientMessageId = typeof msg.clientMessageId === 'string' ? msg.clientMessageId.trim() : '';
       if (!sess || !clientMessageId) return;
       const entry = findEntryInTarget(targetKey, sess, clientMessageId);
-      if (entry) settleEntryByKey(entry.entryKey);
+      if (entry) {
+        settleEntryByKey(entry.entryKey, 'echo');
+        emitBackgroundOutcome({
+          kind: 'echo',
+          relay: entry.externalRelayOrigin,
+          account: entry.accountUserId,
+          serverId: entry.serverId,
+          sessionName: entry.sessionName,
+          commandId: entry.commandId,
+        });
+      }
       return;
     }
     if (type === 'timeline.event') {
@@ -506,7 +485,17 @@ function ensureTargetWsListener(targetKey: string): void {
       for (const id of [cmdId, clientMsgId]) {
         if (!id) continue;
         const entry = findEntryInTarget(targetKey, event.sessionId, id);
-        if (entry) settleEntryByKey(entry.entryKey);
+        if (entry) {
+          settleEntryByKey(entry.entryKey, 'echo');
+          emitBackgroundOutcome({
+            kind: 'echo',
+            relay: entry.externalRelayOrigin,
+            account: entry.accountUserId,
+            serverId: entry.serverId,
+            sessionName: entry.sessionName,
+            commandId: entry.commandId,
+          });
+        }
       }
     }
   });
@@ -544,12 +533,24 @@ function unregisterScopeTargetIndexIfEmpty(scopeKey: string, targetKey: string):
   }
 }
 
-function settleEntryByKey(entryKey: string): boolean {
+function isEntryRetriedOrAccepted(entry: ReconnectOutboxEntry): boolean {
+  return Boolean(entry.retryAttempted || entry.dispatchedCount > 1 || entry.httpAccepted);
+}
+
+function settleEntryByKey(entryKey: string, outcome?: ReconnectOutboxSettledOutcome): boolean {
+  const abortCtrl = activeHttpAbortByEntryKey.get(entryKey);
+  if (abortCtrl) {
+    activeHttpAbortByEntryKey.delete(entryKey);
+    try { abortCtrl.abort(); } catch { /* ignore */ }
+  }
   const entry = entriesByKey.get(entryKey);
-  if (!entry) return false;
+  if (!entry) {
+    if (outcome) recordSettledOutcome(entryKey, outcome);
+    return false;
+  }
   entriesByKey.delete(entryKey);
   callbacksByKey.delete(entryKey);
-  rememberSettledEntryKey(entryKey);
+  recordSettledOutcome(entryKey, outcome ?? 'accepted');
   const ids = commandIdsByScope.get(entry.scopeKey);
   if (ids) {
     const idx = ids.indexOf(entry.commandId);
@@ -575,6 +576,9 @@ function markEntryRetryableByKey(entryKey: string, options?: { delayMs?: number 
     inFlightStartedAtMs: undefined,
     httpAccepted: false,
     parkedByTimeline: false,
+    awaitingLiveAck: false,
+    everOfflineOrFailed: true,
+    retryAttempted: true,
     attempts: nextAttempts,
     nextRetryAtMs: Date.now() + Math.max(0, delayMs),
   });
@@ -712,7 +716,7 @@ export function registerBackgroundTerminalErrorHandler(
 export function enqueueReconnectOutboxEntry(input: ReconnectOutboxEnqueueInput): ReconnectOutboxEntry {
   const resolved = resolveCanonicalScope(input.scope, input.ws);
   const key = makeEntryKey(resolved.scopeKey, input.commandId);
-  if (recentSettledEntryKeys.has(key)) {
+  if (settledOutcomesByEntryKey.has(key)) {
     // Never resurrect a commandId that was already settled in this scope
     // (e.g. from a late transient HTTP failure callback after ACK/terminal error).
     return {
@@ -722,6 +726,7 @@ export function enqueueReconnectOutboxEntry(input: ReconnectOutboxEnqueueInput):
       targetKey: resolved.targetKey,
       externalRelayOrigin: resolved.relay,
       accountUserId: resolved.account,
+      accountPinned: resolved.accountPinned,
       serverId: resolved.server,
       sessionName: resolved.sessionName,
       text: input.text,
@@ -792,6 +797,7 @@ export function enqueueReconnectOutboxEntry(input: ReconnectOutboxEnqueueInput):
     targetKey: resolved.targetKey,
     externalRelayOrigin: resolved.relay,
     accountUserId: resolved.account,
+    accountPinned: resolved.accountPinned,
     serverId: resolved.server,
     sessionName: resolved.sessionName,
     text: input.text,
@@ -805,6 +811,8 @@ export function enqueueReconnectOutboxEntry(input: ReconnectOutboxEnqueueInput):
     attempts: 0,
     attemptGen: 0,
     dispatchedCount: input.lastTransport ? 1 : 0,
+    ...(input.everOfflineOrFailed || input.ws?.connected === false ? { everOfflineOrFailed: true } : {}),
+    ...(input.awaitingLiveAck ? { awaitingLiveAck: true } : {}),
     nextRetryAtMs: input.parkedByTimeline
       ? Number.POSITIVE_INFINITY
       : (input.initialNextRetryAtMs ?? (now + RECONNECT_OUTBOX_BACKOFF_DELAYS_MS[0]!)),
@@ -841,10 +849,129 @@ export function enqueueReconnectOutboxEntry(input: ReconnectOutboxEnqueueInput):
   return entry;
 }
 
-export function settleReconnectOutboxEntry(scope: ReconnectSendScope, commandId: string, ws?: ReconnectOutboxWsClient | null): boolean {
+export function settleReconnectOutboxEntry(
+  scope: ReconnectSendScope,
+  commandId: string,
+  ws?: ReconnectOutboxWsClient | null,
+  outcome?: ReconnectOutboxSettledOutcome,
+): boolean {
   if (!commandId) return false;
   const { scopeKey } = resolveCanonicalScope(scope, ws);
-  return settleEntryByKey(makeEntryKey(scopeKey, commandId));
+  return settleEntryByKey(makeEntryKey(scopeKey, commandId), outcome);
+}
+
+export function getReconnectOutboxSettledOutcome(
+  scope: ReconnectSendScope,
+  commandId: string,
+  ws?: ReconnectOutboxWsClient | null,
+): ReconnectOutboxSettledOutcome | undefined {
+  if (!commandId) return undefined;
+  const { scopeKey } = resolveCanonicalScope(scope, ws);
+  return settledOutcomesByEntryKey.get(makeEntryKey(scopeKey, commandId));
+}
+
+export function isReconnectOutboxEntrySettled(
+  scope: ReconnectSendScope,
+  commandId: string,
+  ws?: ReconnectOutboxWsClient | null,
+): boolean {
+  return getReconnectOutboxSettledOutcome(scope, commandId, ws) !== undefined;
+}
+
+/**
+ * Shared duplicate_command_id classification across timeline ACK, direct ACK,
+ * and queued transport card handlers: treats duplicate_command_id as an
+ * idempotent acceptance ONLY when THIS client actually retried/re-sent the
+ * commandId (or already handled a duplicate_retried / accepted / echo frame).
+ */
+export function shouldTreatDuplicateAckAsAccepted(
+  scope: ReconnectSendScope,
+  commandId: string,
+  ws?: ReconnectOutboxWsClient | null,
+): boolean {
+  if (!commandId) return false;
+  const { scopeKey } = resolveCanonicalScope(scope, ws);
+  const key = makeEntryKey(scopeKey, commandId);
+  const entry = entriesByKey.get(key);
+  if (entry) return isEntryRetriedOrAccepted(entry);
+  const outcome = settledOutcomesByEntryKey.get(key);
+  return outcome === 'duplicate_retried' || outcome === 'accepted' || outcome === 'echo';
+}
+
+export function hasEarlierUnsettledOutboxEntry(
+  scope: ReconnectSendScope,
+  commandId: string,
+  ws?: ReconnectOutboxWsClient | null,
+): boolean {
+  const { scopeKey } = resolveCanonicalScope(scope, ws);
+  const ids = commandIdsByScope.get(scopeKey);
+  if (!ids || ids.length === 0) return false;
+  const idx = ids.indexOf(commandId);
+  return idx > 0;
+}
+
+/**
+ * Called on disconnect transitions (`DAEMON_MSG.DISCONNECTED`, `connected`
+ * true->false): promotes any live-WS `transportQueuedMode` sends that haven't
+ * received daemon confirmation yet so empty reconnect snapshots cannot wipe
+ * them and reconnect replays them verbatim.
+ */
+export function promoteAwaitingQueuedEntriesForTarget(
+  target: ReconnectSendTarget,
+  ws?: ReconnectOutboxWsClient | null,
+): number {
+  const targetKey = makeReconnectSendTargetKey(target, ws);
+  const scopes = scopeKeysByTarget.get(targetKey);
+  if (!scopes || scopes.size === 0) return 0;
+  let promoted = 0;
+  for (const scopeKey of scopes) {
+    const ids = commandIdsByScope.get(scopeKey);
+    if (!ids) continue;
+    let changed = false;
+    for (const id of ids) {
+      const key = makeEntryKey(scopeKey, id);
+      const entry = entriesByKey.get(key);
+      if (!entry) continue;
+      if (entry.awaitingLiveAck || !entry.everOfflineOrFailed) {
+        entriesByKey.set(key, {
+          ...entry,
+          awaitingLiveAck: false,
+          everOfflineOrFailed: true,
+          ...(entry.transportQueuedMode ? { parkedByTimeline: false } : {}),
+        });
+        changed = true;
+        promoted += 1;
+      }
+    }
+    if (changed) invalidateScopeSnapshot(scopeKey);
+  }
+  if (promoted > 0) {
+    ensureTargetWsListener(targetKey);
+    scheduleNextBackoffTimer();
+  }
+  return promoted;
+}
+
+/**
+ * Settle live-WS queued entries that were never exposed to a disconnect when
+ * an authoritative empty queue snapshot arrives while still connected.
+ */
+export function settleAwaitingLiveQueuedEntriesForScope(
+  scope: ReconnectSendScope,
+  ws?: ReconnectOutboxWsClient | null,
+): number {
+  const { scopeKey } = resolveCanonicalScope(scope, ws);
+  const ids = commandIdsByScope.get(scopeKey);
+  if (!ids || ids.length === 0) return 0;
+  let count = 0;
+  for (const id of [...ids]) {
+    const key = makeEntryKey(scopeKey, id);
+    const entry = entriesByKey.get(key);
+    if (entry && entry.transportQueuedMode && entry.awaitingLiveAck && !entry.everOfflineOrFailed) {
+      if (settleEntryByKey(key, 'accepted')) count += 1;
+    }
+  }
+  return count;
 }
 
 export function markReconnectOutboxEntryRetryable(
@@ -921,27 +1048,47 @@ function sendHttpWithFiniteTimeout(
 ): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     let settled = false;
+    const prevAbort = activeHttpAbortByEntryKey.get(entry.entryKey);
+    if (prevAbort) {
+      try { prevAbort.abort(); } catch { /* ignore */ }
+    }
+    const controller = typeof AbortController === 'function' ? new AbortController() : undefined;
+    if (controller) activeHttpAbortByEntryKey.set(entry.entryKey, controller);
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
+      if (controller && activeHttpAbortByEntryKey.get(entry.entryKey) === controller) {
+        activeHttpAbortByEntryKey.delete(entry.entryKey);
+      }
+      try { controller?.abort(); } catch { /* ignore */ }
       reject(new Error('HTTP send timeout'));
     }, timeoutMs);
+    const pinnedAccount = entry.externalRelayOrigin
+      ? undefined
+      : (entry.accountPinned ? entry.accountUserId : (entry.accountUserId ?? undefined));
     void sendSessionViaHttpOptionalScope(
       entry.serverId!,
       buildPayload(entry),
-      entry.externalRelayOrigin ? undefined : (entry.accountUserId ?? undefined),
+      pinnedAccount,
       entry.externalRelayOrigin,
+      controller?.signal,
     ).then(
       () => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        if (controller && activeHttpAbortByEntryKey.get(entry.entryKey) === controller) {
+          activeHttpAbortByEntryKey.delete(entry.entryKey);
+        }
         resolve();
       },
       (err) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        if (controller && activeHttpAbortByEntryKey.get(entry.entryKey) === controller) {
+          activeHttpAbortByEntryKey.delete(entry.entryKey);
+        }
         reject(err);
       },
     );
@@ -1005,10 +1152,12 @@ export async function flushReconnectOutboxForScopeKey(
       // 1. Connected WebSocket matching exact (relay, account, server): send FIFO in bounded batches.
       if (wsMatches && candidateWs) {
         const myGen = entry.attemptGen + 1;
+        const isRetry = entry.dispatchedCount > 0 || entry.everOfflineOrFailed === true;
         entriesByKey.set(key, {
           ...entry,
           attemptGen: myGen,
           dispatchedCount: entry.dispatchedCount + 1,
+          ...(isRetry ? { retryAttempted: true } : {}),
           inFlight: true,
           inFlightStartedAtMs: Date.now(),
           lastTransport: 'ws',
@@ -1061,10 +1210,12 @@ export async function flushReconnectOutboxForScopeKey(
       }
 
       const myGen = entry.attemptGen + 1;
+      const isRetryHttp = entry.dispatchedCount > 0 || entry.everOfflineOrFailed === true;
       entriesByKey.set(key, {
         ...entry,
         attemptGen: myGen,
         dispatchedCount: entry.dispatchedCount + 1,
+        ...(isRetryHttp ? { retryAttempted: true } : {}),
         inFlight: true,
         inFlightStartedAtMs: Date.now(),
         lastTransport: 'http',
@@ -1197,7 +1348,11 @@ export function resetReconnectOutboxForTests(): void {
   scopeListeners.clear();
   scopeKeysByTarget.clear();
   mountedScopeCounts.clear();
-  recentSettledEntryKeys.clear();
+  settledOutcomesByEntryKey.clear();
+  for (const ctrl of activeHttpAbortByEntryKey.values()) {
+    try { ctrl.abort(); } catch { /* ignore */ }
+  }
+  activeHttpAbortByEntryKey.clear();
   targetMetaByKey.clear();
   targetWsByKey.clear();
   targetBackgroundTerminalHandlers.clear();

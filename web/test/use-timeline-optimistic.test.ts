@@ -1912,6 +1912,16 @@ describe('useTimeline optimistic send flow', () => {
     expect(ref.current!.events[0].payload.pending).toBe(true);
     expect(ref.current!.events[0].payload.failed).toBeFalsy();
 
+    // Settle cmd-retry-final before testing terminal 403 on a subsequent send in the same FIFO scope.
+    act(() => {
+      handlerBox.fn?.({
+        type: 'command.ack',
+        commandId: 'cmd-retry-final',
+        session: 'deck_opt_retry_final',
+        status: 'accepted',
+      } as unknown as ServerMessage);
+    });
+
     // Terminal HTTP 403 rejection DOES mark failed cleanly.
     sendSessionViaHttpMock.mockImplementation((_srv: string, payload: Record<string, unknown>) => (
       payload.commandId === 'cmd-retry-403'
@@ -2597,14 +2607,31 @@ describe('useTimeline send spinner ends on the daemon receipt (tsk_cd_send_spinn
       const fresh = ref.current!.events.find((e) => e.payload.commandId === 'cmd-fresh');
       expect(fresh?.payload.pending).toBe(true);
 
-      // Fresh hydrated pending bubble automatically triggers 6s silence replay and stays pending on transient HTTP failure
+      // Strict FIFO: older hydrated pending bubble replays first, then fresh hydrated pending bubble follows
       await act(async () => { await vi.advanceTimersByTimeAsync(6_100); });
-      expect((ws as unknown as { sendSessionCommand: ReturnType<typeof vi.fn> }).sendSessionCommand).toHaveBeenCalledWith('send', {
+      const sendSpy = (ws as unknown as { sendSessionCommand: ReturnType<typeof vi.fn> }).sendSessionCommand;
+      expect(sendSpy).toHaveBeenCalledWith('send', {
+        sessionName: sessionId,
+        text: 'too old',
+        commandId: 'cmd-expired',
+      });
+      act(() => {
+        handlerBox.fn?.({
+          type: 'command.ack',
+          session: sessionId,
+          commandId: 'cmd-expired',
+          status: 'accepted',
+        } as unknown as ServerMessage);
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(6_100); });
+      expect(sendSpy).toHaveBeenCalledWith('send', {
         sessionName: sessionId,
         text: 'still pending',
         commandId: 'cmd-fresh',
       });
 
+      // When WS drops before ack, HTTP fallback fires and stays pending on transient failure.
+      (ws as { connected: boolean }).connected = false;
       await act(async () => { await vi.advanceTimersByTimeAsync(8_100); });
       expect(sendSessionViaHttpMock).toHaveBeenCalled();
       const freshAfterTransient = ref.current!.events.find((e) => e.payload.commandId === 'cmd-fresh');
@@ -2814,5 +2841,114 @@ describe('useTimeline send spinner ends on the daemon receipt (tsk_cd_send_spinn
     });
     const stillPending = ref.current!.events.find((e) => e.payload.commandId === 'cmd-new');
     expect(stillPending?.payload.pending).toBe(true);
+  });
+
+  it('keeps offline B pending when WS flips connected before recovery and unrelated assistant/memory events arrive, and blocks B silence retry behind wedged A HTTP', async () => {
+    const ref = { current: null as HookRef };
+    const handlerBox = { fn: null as ((msg: ServerMessage) => void) | null };
+    const { ws, Probe } = captureHookRef(ref, handlerBox);
+    const sessionId = 'deck_opt_r3_fifo_bg';
+    const pendingHttpIds: string[] = [];
+    sendSessionViaHttpMock.mockImplementation((_srv: string, payload: Record<string, unknown>) => {
+      pendingHttpIds.push(String(payload.commandId));
+      return new Promise<void>(() => { /* intentionally wedged */ });
+    });
+
+    const listeners = new Set<(msg: ServerMessage) => void>();
+    const origOnMessage = ws.onMessage.bind(ws);
+    (ws as { onMessage: typeof ws.onMessage }).onMessage = (next) => {
+      listeners.add(next);
+      const unsub = origOnMessage(next);
+      return () => { listeners.delete(next); unsub(); };
+    };
+    const emitAll = (msg: ServerMessage) => { for (const h of [...listeners]) h(msg); };
+    // Offline while enqueuing A and B
+    (ws as { connected: boolean }).connected = false;
+    const { unmount } = render(h(Probe, { sessionId }));
+    act(() => {
+      ref.current!.addOptimisticUserMessage('msg A', 'cmd-r3-a');
+      ref.current!.addOptimisticUserMessage('msg B', 'cmd-r3-b');
+    });
+
+    // Advance 6100ms past silence timer -> only A may have an in-flight HTTP POST, NEVER B!
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6_100);
+    });
+    expect(pendingHttpIds.every((id) => id === 'cmd-r3-a')).toBe(true);
+
+    // WS flips connected before recovery flush -> unrelated assistant.text and memory.context for cmd-other MUST NOT settle B!
+    (ws as { connected: boolean }).connected = true;
+    act(() => {
+      emitAll({
+        type: 'timeline.event',
+        event: {
+          eventId: 'evt-other-user',
+          sessionId,
+          ts: Date.now() - 10,
+          epoch: 1,
+          seq: 10,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'user.message',
+          payload: { text: 'other', commandId: 'cmd-other' },
+        },
+      } as unknown as ServerMessage);
+      emitAll({
+        type: 'timeline.event',
+        event: {
+          eventId: 'evt-unrel-asst',
+          sessionId,
+          ts: Date.now() + 10,
+          epoch: 1,
+          seq: 11,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'assistant.text',
+          payload: { text: 'old turn reply' },
+        },
+      } as unknown as ServerMessage);
+      emitAll({
+        type: 'timeline.event',
+        event: {
+          eventId: 'evt-unrel-mem',
+          sessionId,
+          ts: Date.now() + 20,
+          epoch: 1,
+          seq: 12,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'memory.context',
+          payload: { relatedToEventId: 'evt-other-user', items: [] },
+        },
+      } as unknown as ServerMessage);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20);
+    });
+    const bStillPending = ref.current!.events.find((e) => e.payload.commandId === 'cmd-r3-b');
+    expect(bStillPending?.payload.pending).toBe(true);
+
+    // Unmount A -> receive accepted ack in background -> remount A -> MUST NOT stay pending or re-send!
+    const sendSpy = ((ws as unknown as { sendSessionCommandUrgent?: ReturnType<typeof vi.fn> }).sendSessionCommandUrgent ?? ws.sendSessionCommand) as ReturnType<typeof vi.fn>;
+    sendSpy.mockClear();
+    unmount();
+    act(() => {
+      emitAll({
+        type: 'command.ack',
+        session: sessionId,
+        commandId: 'cmd-r3-b',
+        status: 'accepted',
+      } as unknown as ServerMessage);
+    });
+    // Wait past max backoff and remount
+    render(h(Probe, { sessionId }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6_500);
+    });
+    const bAfterRemount = ref.current!.events.find((e) => e.payload.commandId === 'cmd-r3-b');
+    expect(bAfterRemount?.payload.pending).toBe(false);
+    expect(bAfterRemount?.payload.acked).toBe(true);
+    expect(bAfterRemount?.payload.failed).not.toBe(true);
+    expect(sendSpy.mock.calls.filter((c) => (c[1] as { commandId?: string })?.commandId === 'cmd-r3-b')).toHaveLength(0);
   });
 });

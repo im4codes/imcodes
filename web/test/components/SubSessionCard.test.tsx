@@ -87,6 +87,7 @@ vi.mock('../../src/api.js', async (importOriginal) => {
 });
 
 import { takeTrackedShareCancel } from '../../src/share-cancel-feedback.js';
+import { resetReconnectOutboxForTests } from '../../src/util/reconnect-send-outbox.js';
 import { SubSessionCard } from '../../src/components/SubSessionCard.js';
 import type { SubSession } from '../../src/hooks/useSubSessions.js';
 
@@ -1177,9 +1178,11 @@ describe('SubSessionCard', () => {
     fireEvent.keyDown(input, { key: 'Enter', isComposing: false });
     expect(input.value).toBe('');
     view.unmount();
+    resetReconnectOutboxForTests();
   });
 
   it('surfaces a visible failed bubble when quick-input hits terminal Message too large or target mismatch', () => {
+    resetReconnectOutboxForTests();
     addOptimisticUserMessageSpy.mockClear();
     markOptimisticFailedSpy.mockClear();
     const ws = {

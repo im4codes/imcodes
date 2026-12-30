@@ -11,16 +11,22 @@ import {
   flushReconnectOutboxForScope,
   flushReconnectOutboxForTarget,
   getReconnectOutboxEntries,
+  getReconnectOutboxSettledOutcome,
   getReconnectOutboxSize,
   hasReconnectOutboxEntry,
   isUnsentLocalOutboxEntry,
   markReconnectOutboxEntryHttpAccepted,
+  promoteAwaitingQueuedEntriesForTarget,
   registerBackgroundTerminalErrorHandler,
   resetReconnectOutboxForTests,
   scheduleCoalescedTargetFlush,
+  setGlobalBackgroundOutcomeHandler,
+  settleAwaitingLiveQueuedEntriesForScope,
   settleReconnectOutboxEntry,
+  shouldTreatDuplicateAckAsAccepted,
   subscribeReconnectOutboxScope,
   updateReconnectOutboxEntryText,
+  type BackgroundOutcomeEvent,
   type ReconnectOutboxWsClient,
 } from '../src/util/reconnect-send-outbox.js';
 import {
@@ -344,6 +350,7 @@ describe('reconnect-send-outbox', () => {
       lastTransport: 'ws',
       onRequestBackfill: onBackfill,
     });
+    markReconnectOutboxEntryHttpAccepted(scopeA, 'cmd-bg-dup', ws);
     expect(ws.listenerCount()).toBe(1);
 
     // Accepted ack settles cmd-bg-ok immediately.
@@ -404,5 +411,112 @@ describe('reconnect-send-outbox', () => {
     markReconnectOutboxEntryHttpAccepted(scope, 'cmd-http-ok', ws);
     expect(getReconnectOutboxEntries(scope, ws).find((e) => e.commandId === 'cmd-http-ok')?.httpAccepted).toBe(true);
     expect(isUnsentLocalOutboxEntry(scope, 'cmd-http-ok', ws)).toBe(false);
+  });
+
+  it('isolates implicit companion accounts, pins explicit null on HTTP, and aborts wedged fetch signals', async () => {
+    const sentB: string[] = [];
+    const wsImplicitA: ReconnectOutboxWsClient = {
+      connected: false,
+      targetsServer: (id: string) => id === 'srv-imp',
+      getExternalRelayOrigin: () => null,
+      getExplicitAccountUserId: () => undefined,
+      getAccountUserId: () => 'acct-A',
+      sendSessionCommand: vi.fn(),
+      sendSessionCommandUrgent: vi.fn(),
+    };
+    const wsImplicitB: ReconnectOutboxWsClient = {
+      connected: true,
+      targetsServer: (id: string) => id === 'srv-imp',
+      getExternalRelayOrigin: () => null,
+      getExplicitAccountUserId: () => undefined,
+      getAccountUserId: () => 'acct-B',
+      sendSessionCommand: (_t, p) => { sentB.push(String(p.commandId)); },
+      sendSessionCommandUrgent: (_t, p) => { sentB.push(String(p.commandId)); },
+    };
+
+    enqueueReconnectOutboxEntry({
+      scope: { serverId: 'srv-imp', sessionName: 'deck_imp_brain' },
+      commandId: 'cmd-acct-a',
+      text: 'from A',
+      ws: wsImplicitA,
+    });
+    // wsImplicitB (getAccountUserId='acct-B') MUST NEVER flush acct-A's message!
+    await flushReconnectOutboxForTarget({ serverId: 'srv-imp' }, { force: true, ws: wsImplicitB });
+    expect(sentB).toEqual([]);
+    expect(hasReconnectOutboxEntry({ serverId: 'srv-imp', sessionName: 'deck_imp_brain' }, 'cmd-acct-a', wsImplicitA)).toBe(true);
+
+    // Explicit primary `null` stays pinned as `{ accountUserId: null }` on HTTP fallback AND timeout aborts signal!
+    let capturedOptions: { accountUserId?: string | null; signal?: AbortSignal } | undefined;
+    sendSessionViaHttpMock.mockImplementationOnce((_srv, _payload, opts) => {
+      capturedOptions = opts;
+      return new Promise<void>(() => { /* never resolves */ });
+    });
+    const primaryScope = { serverId: 'srv-pin', accountUserId: null, sessionName: 'deck_pin_brain' };
+    enqueueReconnectOutboxEntry({ scope: primaryScope, commandId: 'cmd-pin', text: 'pinned', initialNextRetryAtMs: Date.now() });
+    const p = flushReconnectOutboxForScope(primaryScope, { force: true });
+    expect(capturedOptions?.accountUserId).toBe(null);
+    expect(capturedOptions?.signal?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(RECONNECT_OUTBOX_HTTP_REQUEST_TIMEOUT_MS + 50);
+    await p;
+    expect(capturedOptions?.signal?.aborted).toBe(true);
+  });
+
+  it('tracks live WS queued promotion on disconnect, global background outcomes, and idempotent retried duplicate_command_id', async () => {
+    const outcomes: BackgroundOutcomeEvent[] = [];
+    setGlobalBackgroundOutcomeHandler((e) => outcomes.push(e));
+    try {
+      const ws = makeFakeWs({ serverId: 'srv-p5', accountUserId: null, connected: true });
+      const scope = { serverId: 'srv-p5', accountUserId: null, sessionName: 'deck_p5_brain' };
+
+      // 1. Live WS queued send drained when still connected
+      enqueueReconnectOutboxEntry({
+        scope,
+        commandId: 'cmd-live-drain',
+        text: 'fast drain',
+        transportQueuedMode: true,
+        lastTransport: 'ws',
+        awaitingLiveAck: true,
+        parkedByTimeline: true,
+        ws,
+      });
+      expect(settleAwaitingLiveQueuedEntriesForScope(scope, ws)).toBe(1);
+      expect(hasReconnectOutboxEntry(scope, 'cmd-live-drain', ws)).toBe(false);
+
+      // 2. Live WS queued send promoted on disconnect -> NOT drained by empty snapshot!
+      enqueueReconnectOutboxEntry({
+        scope,
+        commandId: 'cmd-live-drop',
+        text: 'survive drop',
+        transportQueuedMode: true,
+        lastTransport: 'ws',
+        awaitingLiveAck: true,
+        parkedByTimeline: true,
+        ws,
+      });
+      expect(promoteAwaitingQueuedEntriesForTarget({ serverId: 'srv-p5', accountUserId: null }, ws)).toBe(1);
+      expect(settleAwaitingLiveQueuedEntriesForScope(scope, ws)).toBe(0);
+      expect(getReconnectOutboxEntries(scope, ws)[0]?.everOfflineOrFailed).toBe(true);
+
+      // 3. First-time collision (dispatchedCount=1, never retried) is NOT treated as accepted duplicate
+      enqueueReconnectOutboxEntry({
+        scope,
+        commandId: 'cmd-first-dup',
+        text: 'first collision',
+        lastTransport: 'ws',
+        ws,
+      });
+      expect(shouldTreatDuplicateAckAsAccepted(scope, 'cmd-first-dup', ws)).toBe(false);
+
+      // 4. Retried entry receiving dual duplicate_command_id stays idempotently accepted on BOTH frames!
+      markReconnectOutboxEntryHttpAccepted(scope, 'cmd-live-drop', ws);
+      expect(shouldTreatDuplicateAckAsAccepted(scope, 'cmd-live-drop', ws)).toBe(true);
+      settleReconnectOutboxEntry(scope, 'cmd-live-drop', ws, 'duplicate_retried');
+      // 2nd identical frame after outbox entry was deleted STILL returns true!
+      expect(shouldTreatDuplicateAckAsAccepted(scope, 'cmd-live-drop', ws)).toBe(true);
+      expect(getReconnectOutboxSettledOutcome(scope, 'cmd-live-drop', ws)).toBe('duplicate_retried');
+    } finally {
+      setGlobalBackgroundOutcomeHandler(null);
+    }
+    expect(outcomes).toEqual([]);
   });
 });

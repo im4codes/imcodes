@@ -788,7 +788,7 @@ describe('SessionControls (queue & send)', () => {
       sessionName: 'qwen-session',
       text: 'http only send',
       commandId: expect.any(String),
-    }));
+    }), expect.objectContaining({ signal: expect.any(AbortSignal) }));
     expect(onSend).toHaveBeenCalledWith('qwen-session', 'http only send', expect.objectContaining({
       commandId: expect.any(String),
     }));
@@ -4035,6 +4035,76 @@ describe('SessionControls (queue & send)', () => {
     });
     expect(screen.getByText('retryable daemon error msg')).toBeDefined();
     expect(document.querySelector('.queued-message-status-failed')).toBeNull();
+  });
+
+  it('protects a live-WS queued send when disconnect occurs immediately before any ack and empty reconnect snapshot arrives', async () => {
+    const ws = makeWs({ connected: true });
+    ws.sendSessionCommandUrgent = vi.fn();
+    ws.sendSessionCommand = vi.fn();
+    const runningSession = makeSession({
+      name: 'qwen-session',
+      agentType: 'qwen',
+      runtimeType: 'transport',
+      state: 'running',
+    });
+
+    render(
+      <SessionControls
+        ws={ws as any}
+        connected={true}
+        activeSession={runningSession}
+        quickData={makeQuickData() as any}
+      />,
+    );
+
+    selectQueueDeliveryMode();
+    const input = screen.getByRole('textbox') as HTMLDivElement;
+    input.textContent = 'written then dropped';
+    fireEvent.input(input);
+    fireEvent.keyDown(input, { key: 'Enter', shiftKey: false });
+    expect(screen.getByText('written then dropped')).toBeDefined();
+    const firstPayload = ws.sendSessionCommandUrgent.mock.calls[0]?.[1] as { commandId: string };
+    expect(firstPayload?.commandId).toBeTruthy();
+
+    // Immediately disconnect before any ACK/echo/command.failed arrives.
+    ws.connected = false;
+    await act(async () => {
+      ws.emit({ type: 'daemon.disconnected' });
+    });
+
+    // Empty authoritative reconnect snapshot arrives -> MUST NOT swallow the card!
+    await act(async () => {
+      ws.emit({
+        type: 'timeline.event',
+        event: {
+          eventId: 'state-empty-after-drop',
+          sessionId: 'qwen-session',
+          type: 'session.state',
+          ts: Date.now() + 10,
+          seq: 2,
+          epoch: 2,
+          source: 'daemon',
+          confidence: 'high',
+          payload: {
+            state: 'running',
+            queueEpoch: 'queue-epoch-2',
+            queueAuthorityId: 'queue-authority-2',
+            pendingMessageVersion: 2,
+            pendingMessageEntries: [],
+          },
+        },
+      });
+    });
+    expect(screen.getByText('written then dropped')).toBeDefined();
+
+    // Reconnect replays exact original commandId!
+    ws.connected = true;
+    await act(async () => {
+      ws.emit({ type: 'daemon.reconnected' });
+      await new Promise((r) => setTimeout(r, 80));
+    });
+    const replayed = ws.sendSessionCommandUrgent.mock.calls.filter((c) => (c[1] as { commandId?: string })?.commandId === firstPayload.commandId);
+    expect(replayed.length).toBeGreaterThanOrEqual(2);
   });
 
 });

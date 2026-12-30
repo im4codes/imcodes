@@ -254,8 +254,12 @@ import {
   isUnsentLocalOutboxEntry,
   markReconnectOutboxEntryHttpAccepted,
   markReconnectOutboxEntryRetryable,
+  promoteAwaitingQueuedEntriesForTarget,
+  resolveWsAccountUserId,
   scheduleCoalescedTargetFlush,
+  settleAwaitingLiveQueuedEntriesForScope,
   settleReconnectOutboxEntry,
+  shouldTreatDuplicateAckAsAccepted,
   subscribeReconnectOutboxScope,
   updateReconnectOutboxEntryText,
 } from '../util/reconnect-send-outbox.js';
@@ -5394,10 +5398,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const outboxQueuedEntries: LocalQueuedTransportEntry[] = activeSession?.name
       ? getReconnectOutboxEntries({
           externalRelayOrigin: externalRelayOriginProp,
-          accountUserId: ws?.getExplicitAccountUserId?.() ?? null,
+          accountUserId: resolveWsAccountUserId(ws),
           serverId,
           sessionName: activeSession.name,
-        })
+        }, ws)
           .filter((entry) => entry.transportQueuedMode === true)
           .map((entry) => ({
             clientMessageId: entry.commandId,
@@ -5443,13 +5447,27 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (!activeSession?.name) return;
     return subscribeReconnectOutboxScope({
       externalRelayOrigin: externalRelayOriginProp,
-      accountUserId: ws?.getExplicitAccountUserId?.() ?? null,
+      accountUserId: resolveWsAccountUserId(ws),
       serverId,
       sessionName: activeSession.name,
     }, () => {
       setReconnectOutboxRevision((rev) => rev + 1);
-    });
+    }, ws);
   }, [activeSession?.name, externalRelayOriginProp, serverId, ws]);
+
+  const prevConnectedForOutboxRef = useRef(connectedProp ?? !!ws?.connected);
+  useEffect(() => {
+    const isNowConnected = connectedProp ?? !!ws?.connected;
+    const wasConnected = prevConnectedForOutboxRef.current;
+    prevConnectedForOutboxRef.current = isNowConnected;
+    if (wasConnected && !isNowConnected && (serverId || ws)) {
+      promoteAwaitingQueuedEntriesForTarget({
+        externalRelayOrigin: externalRelayOriginProp,
+        accountUserId: resolveWsAccountUserId(ws),
+        serverId,
+      }, ws);
+    }
+  }, [connectedProp, externalRelayOriginProp, serverId, ws]);
 
   // Settled ids and optimistic queue overlays are scoped to the active session.
   // Reset the local overlay on switch; canonical session/app state remains
@@ -7185,7 +7203,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       );
     const outboxScopeFor = (targetSessionName: string) => ({
       externalRelayOrigin: externalRelayOriginProp,
-      accountUserId: ws?.getExplicitAccountUserId?.() ?? null,
+      accountUserId: resolveWsAccountUserId(ws),
       serverId,
       sessionName: targetSessionName,
     });
@@ -7203,6 +7221,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       });
     } else if ((incomingChanged && previousCount > 0 && incomingQueuedTransportEntries.length === 0) || emptySnapshotAdvanced) {
       const sc = activeSession?.name ? outboxScopeFor(activeSession.name) : null;
+      if (sc && connected && ws?.connected !== false) {
+        settleAwaitingLiveQueuedEntriesForScope(sc, ws);
+      }
       setOptimisticQueuedEntries((prev) => {
         if (!prev) return null;
         const keep = (id: string) => Boolean(sc && hasReconnectOutboxEntry(sc, id, ws));
@@ -7215,6 +7236,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     }
     if (incomingQueuedTransportEntries.length === 0 && incomingQueuedTransportVersion !== undefined) {
       const sc = activeSession?.name ? outboxScopeFor(activeSession.name) : null;
+      if (sc && connected && ws?.connected !== false && emptySnapshotAdvanced) {
+        settleAwaitingLiveQueuedEntriesForScope(sc, ws);
+      }
       setOptimisticQueuedEntries((prev) => {
         if (!prev) return null;
         const emptySnapshot = lastRealtimeEmptyQueueSnapshotRef.current;
@@ -7335,7 +7359,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         });
         const rtScope = {
           externalRelayOrigin: normalizedPropRelayOrigin,
-          accountUserId: ws.getExplicitAccountUserId?.() ?? null,
+          accountUserId: resolveWsAccountUserId(ws),
           serverId,
           sessionName: snapshotSessionName,
         };
@@ -7345,6 +7369,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             version: patch.transportPendingMessageVersion,
             observedAtMs: Date.now(),
           };
+          if (connected && ws.connected !== false) {
+            settleAwaitingLiveQueuedEntriesForScope(rtScope, ws);
+          }
           setOptimisticQueuedEntries((prev) => {
             if (!prev) return null;
             const remaining = prev.filter((entry) => hasReconnectOutboxEntry(rtScope, entry.clientMessageId, ws));
@@ -7385,7 +7412,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         optimisticQueuedPayloadsByIdRef.current.delete(commandId);
         settleReconnectOutboxEntry({
           externalRelayOrigin: normalizedPropRelayOrigin,
-          accountUserId: ws.getExplicitAccountUserId?.() ?? null,
+          accountUserId: resolveWsAccountUserId(ws),
           serverId,
           sessionName,
         }, commandId, ws);
@@ -7584,7 +7611,22 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             }
             queuedMutationRollbackRef.current.delete(msg.commandId);
           } else {
-            markLocalQueuedEntry(msg.commandId, 'failed');
+            const ackScope = {
+              externalRelayOrigin: normalizedPropRelayOrigin,
+              accountUserId: resolveWsAccountUserId(ws),
+              serverId,
+              sessionName,
+            };
+            if (
+              msg.status === 'error'
+              && msg.error === 'duplicate_command_id'
+              && shouldTreatDuplicateAckAsAccepted(ackScope, msg.commandId, ws)
+            ) {
+              settleReconnectOutboxEntry(ackScope, msg.commandId, ws, 'duplicate_retried');
+              markLocalQueuedEntry(msg.commandId, 'queued');
+            } else {
+              markLocalQueuedEntry(msg.commandId, 'failed');
+            }
           }
         } else {
           reconciledMissingAppendCommandIdsRef.current.delete(msg.commandId);
@@ -7598,7 +7640,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         if (msg.session && msg.session !== sessionName) return;
         const failScope = {
           externalRelayOrigin: normalizedPropRelayOrigin,
-          accountUserId: ws.getExplicitAccountUserId?.() ?? null,
+          accountUserId: resolveWsAccountUserId(ws),
           serverId,
           sessionName,
         };
@@ -7682,7 +7724,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           if (hasPendingSnapshot) {
             const stateScope = {
               externalRelayOrigin: normalizedPropRelayOrigin,
-              accountUserId: ws.getExplicitAccountUserId?.() ?? null,
+              accountUserId: resolveWsAccountUserId(ws),
               serverId,
               sessionName,
             };
@@ -10012,7 +10054,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         resolvePendingP2pConfigSave(msg.requestId, { ok: msg.ok, error: msg.error });
         return;
       }
-      if (msg.type === DAEMON_MSG.DISCONNECTED) {
+      if (msg.type === DAEMON_MSG.DISCONNECTED || (msg.type === 'session.event' && msg.event === 'disconnected')) {
+        promoteAwaitingQueuedEntriesForTarget({
+          externalRelayOrigin: normalizedPropRelayOrigin,
+          accountUserId: resolveWsAccountUserId(ws),
+          serverId,
+        }, ws);
+        if (msg.type !== DAEMON_MSG.DISCONNECTED) return;
         rejectAllPendingP2pConfigSaves(P2P_CONFIG_ERROR.SAVE_TIMEOUT);
         if (openSpecRequestIdRef.current) {
           clearOpenSpecRequestTimer();
@@ -10026,7 +10074,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       if (msg.type === DAEMON_MSG.RECONNECTED || (msg.type === 'session.event' && msg.event === 'connected')) {
         scheduleCoalescedTargetFlush({
           externalRelayOrigin: normalizedPropRelayOrigin,
-          accountUserId: ws.getExplicitAccountUserId?.() ?? null,
+          accountUserId: resolveWsAccountUserId(ws),
           serverId,
         }, { force: true, ws });
       }
@@ -10599,7 +10647,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     };
     const sendScope = {
       externalRelayOrigin: normalizedPropRelayOrigin,
-      accountUserId: ws?.getExplicitAccountUserId?.() ?? null,
+      accountUserId: resolveWsAccountUserId(ws),
       serverId,
       sessionName: activeSession.name,
     };
@@ -10840,7 +10888,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (editingQueuedMessageId && effectiveRuntimeType === 'transport' && !options?.programmaticDelegation) {
       const editScope = {
         externalRelayOrigin: normalizedPropRelayOrigin,
-        accountUserId: ws?.getExplicitAccountUserId?.() ?? null,
+        accountUserId: resolveWsAccountUserId(ws),
         serverId,
         sessionName: activeSession.name,
       };
@@ -10919,7 +10967,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         enqueueReconnectOutboxEntry({
           scope: {
             externalRelayOrigin: normalizedPropRelayOrigin,
-            accountUserId: ws?.getExplicitAccountUserId?.() ?? null,
+            accountUserId: resolveWsAccountUserId(ws),
             serverId,
             sessionName: activeSession.name,
           },
@@ -10928,6 +10976,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           extra: effectiveSendExtra,
           uiLocale: i18n?.resolvedLanguage ?? i18n?.language,
           ws,
+          everOfflineOrFailed: true,
           ...(shouldShowAsQueued ? { transportQueuedMode: true, queuedAfterVersion: incomingQueuedTransportVersion } : {}),
           onTerminalError: (_id, termErr) => {
             onSendFailed?.(commandId, formatSessionSendErrorMessage(termErr));
@@ -10954,17 +11003,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           queuedAtMs,
         });
       }
-      // Only protect in the reconnect outbox when the send did NOT go out over
-      // a live connected WebSocket (disconnected, HTTP fallback, or throw);
-      // live WS sends remain eligible for fast-drain empty-snapshot clearing,
-      // while retaining their full verbatim payload in optimisticQueuedPayloadsByIdRef
-      // in case a retryable command.failed arrives later.
-      const needsReconnectOutbox = !localFailure && (!connected || dispatchedTransport !== 'ws');
-      if (needsReconnectOutbox) {
+      const liveWsQueued = !localFailure && connected && dispatchedTransport === 'ws';
+      if (!localFailure) {
         enqueueReconnectOutboxEntry({
           scope: {
             externalRelayOrigin: normalizedPropRelayOrigin,
-            accountUserId: ws?.getExplicitAccountUserId?.() ?? null,
+            accountUserId: resolveWsAccountUserId(ws),
             serverId,
             sessionName: activeSession.name,
           },
@@ -10976,6 +11020,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           transportQueuedMode: true,
           queuedAfterVersion: incomingQueuedTransportVersion,
           queuedAtMs,
+          ...(liveWsQueued ? { lastTransport: 'ws' as const, awaitingLiveAck: true, parkedByTimeline: true } : { everOfflineOrFailed: true }),
           onTerminalError: (_id, termErr) => {
             optimisticQueuedPayloadsByIdRef.current.delete(commandId);
             failedQueuedCommandIdsRef.current.add(commandId);
@@ -11045,7 +11090,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (!activeSession || !isEditableQueuedEntry(entry)) return;
     const delScope = {
       externalRelayOrigin: normalizedPropRelayOrigin,
-      accountUserId: ws?.getExplicitAccountUserId?.() ?? null,
+      accountUserId: resolveWsAccountUserId(ws),
       serverId,
       sessionName: activeSession.name,
     };

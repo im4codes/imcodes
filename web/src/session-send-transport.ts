@@ -5,7 +5,7 @@ import type { WsClient } from './ws-client.js';
 import { doesWsMatchTarget } from './ws-target-guard.js';
 
 export type SessionSendClient = Pick<WsClient, 'sendSessionCommand'>
-  & Partial<Pick<WsClient, 'sendSessionCommandUrgent' | 'getExplicitAccountUserId' | 'targetsServer' | 'getExternalRelayOrigin'>>;
+  & Partial<Pick<WsClient, 'sendSessionCommandUrgent' | 'getExplicitAccountUserId' | 'getAccountUserId' | 'targetsServer' | 'getExternalRelayOrigin'>>;
 
 export interface DispatchSessionSendOptions {
   /** Expected external relay origin (`null` for primary relay). */
@@ -29,14 +29,22 @@ export function sendSessionViaHttpOptionalScope(
   payload: Record<string, unknown>,
   explicitAccountUserId: string | null | undefined,
   externalRelayOrigin?: string | null,
+  signal?: AbortSignal,
 ): Promise<void> {
   const normalizedRelay = externalRelayOrigin ? normalizeRelayOrigin(externalRelayOrigin) : null;
   if (normalizedRelay) {
-    return sendSessionViaHttp(serverId, payload, { externalRelayOrigin: normalizedRelay });
+    return sendSessionViaHttp(serverId, payload, {
+      externalRelayOrigin: normalizedRelay,
+      ...(signal ? { signal } : {}),
+    });
   }
-  return explicitAccountUserId !== undefined
-    ? sendSessionViaHttp(serverId, payload, { accountUserId: explicitAccountUserId })
-    : sendSessionViaHttp(serverId, payload);
+  if (explicitAccountUserId !== undefined || signal) {
+    return sendSessionViaHttp(serverId, payload, {
+      ...(explicitAccountUserId !== undefined ? { accountUserId: explicitAccountUserId } : {}),
+      ...(signal ? { signal } : {}),
+    });
+  }
+  return sendSessionViaHttp(serverId, payload);
 }
 
 /**

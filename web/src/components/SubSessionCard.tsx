@@ -22,8 +22,11 @@ import { getCurrentAuthUserId } from '../stores/auth-scope.js';
 import { dispatchSessionSend } from '../session-send-transport.js';
 import {
   enqueueReconnectOutboxEntry,
+  flushReconnectOutboxForScope,
+  hasPendingReconnectOutboxEntries,
   markReconnectOutboxEntryHttpAccepted,
   markReconnectOutboxEntryRetryable,
+  resolveWsAccountUserId,
 } from '../util/reconnect-send-outbox.js';
 import {
   formatSessionSendErrorMessage,
@@ -301,7 +304,7 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
       }, () => {
         markReconnectOutboxEntryHttpAccepted({
           externalRelayOrigin: normalizedPropRelayOrigin,
-          accountUserId: ws?.getExplicitAccountUserId?.() ?? null,
+          accountUserId: resolveWsAccountUserId(ws),
           serverId,
           sessionName: sub.sessionName,
         }, newCommandId, ws);
@@ -310,7 +313,7 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
         onTransientHttpFailure: () => {
           markReconnectOutboxEntryRetryable({
             externalRelayOrigin: normalizedPropRelayOrigin,
-            accountUserId: ws?.getExplicitAccountUserId?.() ?? null,
+            accountUserId: resolveWsAccountUserId(ws),
             serverId,
             sessionName: sub.sessionName,
           }, newCommandId, undefined, ws);
@@ -361,33 +364,55 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
     const hasResendExtra = Object.keys(resendExtra).length > 0;
     const cardScope = {
       externalRelayOrigin: normalizedPropRelayOrigin,
-      accountUserId: ws?.getExplicitAccountUserId?.() ?? null,
+      accountUserId: resolveWsAccountUserId(ws),
       serverId,
       sessionName: sub.sessionName,
     };
     let sendSettled = false;
     try {
-      dispatchSessionSend(ws, serverId, { sessionName: sub.sessionName, text, ...resendExtra, commandId }, (err) => {
-        sendSettled = true;
-        markOptimisticFailed?.(commandId, formatSessionSendErrorMessage(err));
-      }, () => {
-        markReconnectOutboxEntryHttpAccepted(cardScope, commandId, ws);
-      }, {
-        ...(normalizedPropRelayOrigin !== undefined ? { externalRelayOrigin: normalizedPropRelayOrigin } : {}),
-        onTransientHttpFailure: () => {
-          if (sendSettled) return;
-          enqueueReconnectOutboxEntry({
-            scope: cardScope,
-            commandId,
-            text,
-            extra: hasResendExtra ? resendExtra : undefined,
-            ws,
-            onTerminalError: (id, termErr) => markOptimisticFailed?.(id, formatSessionSendErrorMessage(termErr)),
-          });
-          markReconnectOutboxEntryRetryable(cardScope, commandId, undefined, ws);
-        },
-      });
-      requestActiveTimelineRefreshAfterUserAction();
+      // Single-flight FIFO: when disconnected or a head entry is still pending/in-flight,
+      // enqueue FIRST and let the serial outbox dispatcher send in strict order.
+      if (!ws || !ws.connected || hasPendingReconnectOutboxEntries(cardScope, ws)) {
+        enqueueReconnectOutboxEntry({
+          scope: cardScope,
+          commandId,
+          text,
+          extra: hasResendExtra ? resendExtra : undefined,
+          initialNextRetryAtMs: Date.now(),
+          ws,
+          onTerminalError: (id, termErr) => {
+            sendSettled = true;
+            markOptimisticFailed?.(id, formatSessionSendErrorMessage(termErr));
+          },
+        });
+        if (ws?.connected || serverId) {
+          void flushReconnectOutboxForScope(cardScope, { ws });
+        }
+        requestActiveTimelineRefreshAfterUserAction();
+      } else {
+        dispatchSessionSend(ws, serverId, { sessionName: sub.sessionName, text, ...resendExtra, commandId }, (err) => {
+          sendSettled = true;
+          markOptimisticFailed?.(commandId, formatSessionSendErrorMessage(err));
+        }, () => {
+          markReconnectOutboxEntryHttpAccepted(cardScope, commandId, ws);
+        }, {
+          ...(normalizedPropRelayOrigin !== undefined ? { externalRelayOrigin: normalizedPropRelayOrigin } : {}),
+          onTransientHttpFailure: () => {
+            if (sendSettled) return;
+            enqueueReconnectOutboxEntry({
+              scope: cardScope,
+              commandId,
+              text,
+              extra: hasResendExtra ? resendExtra : undefined,
+              ws,
+              everOfflineOrFailed: true,
+              onTerminalError: (id, termErr) => markOptimisticFailed?.(id, formatSessionSendErrorMessage(termErr)),
+            });
+            markReconnectOutboxEntryRetryable(cardScope, commandId, undefined, ws);
+          },
+        });
+        requestActiveTimelineRefreshAfterUserAction();
+      }
     } catch (err) {
       if (isTerminalSessionSendError(err)) {
         sendSettled = true;
