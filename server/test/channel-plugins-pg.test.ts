@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -100,10 +100,10 @@ describe('channel plugins migration 174 & SQL atomicity on real PostgreSQL', () 
           VALUES ('legacy-bot', 'u1', 'telegram', 'Old TG', 'cipher', 100, 100);
         `]);
 
-        // Apply migration 174 TWICE to prove idempotency over legacy data.
-        const sql174 = readFileSync(MIGRATION_174_PATH, 'utf8');
-        psqlExec('test_channels', ['-c', sql174]);
-        psqlExec('test_channels', ['-c', sql174]);
+        // Apply migration 174 TWICE via -f (non-transactional autocommit, matching -- imcodes:no-transaction)
+        // to prove idempotency over legacy data.
+        psqlExec('test_channels', ['-f', MIGRATION_174_PATH]);
+        psqlExec('test_channels', ['-f', MIGRATION_174_PATH]);
 
         db = createDatabase(dbUrl);
 

@@ -1,3 +1,5 @@
+-- imcodes:no-transaction
+-- 174_channel_plugins.sql
 -- Phase 1 unified channel plugin host schema extensions.
 -- Extends platform_bots with transport/scope/allowlist/notification/runtime fields
 -- and adds atomic single-use approval tokens + multi-pod webhook inbound dedup.
@@ -13,10 +15,6 @@ ALTER TABLE platform_bots
   ADD COLUMN IF NOT EXISTS runtime_status        TEXT    NOT NULL DEFAULT 'idle',
   ADD COLUMN IF NOT EXISTS runtime_error         TEXT,
   ADD COLUMN IF NOT EXISTS last_event_at         BIGINT;
-
-CREATE INDEX IF NOT EXISTS idx_platform_bots_default_server
-  ON platform_bots(default_server_id)
-  WHERE default_server_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS channel_approval_tokens (
   token                 TEXT   PRIMARY KEY,
@@ -36,13 +34,6 @@ CREATE TABLE IF NOT EXISTS channel_approval_tokens (
   created_at            BIGINT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_channel_approval_tokens_channel_active
-  ON channel_approval_tokens(bot_id, channel_id, created_at DESC)
-  WHERE answered_at IS NULL;
-
-CREATE INDEX IF NOT EXISTS idx_channel_approval_tokens_expires
-  ON channel_approval_tokens(expires_at);
-
 CREATE TABLE IF NOT EXISTS channel_inbound_dedup (
   bot_id     TEXT   NOT NULL REFERENCES platform_bots(id) ON DELETE CASCADE,
   message_id TEXT   NOT NULL,
@@ -50,5 +41,39 @@ CREATE TABLE IF NOT EXISTS channel_inbound_dedup (
   PRIMARY KEY (bot_id, message_id)
 );
 
-CREATE INDEX IF NOT EXISTS idx_channel_inbound_dedup_expires
+-- Drop ONLY an INVALID interrupted concurrent build so retries recover cleanly.
+DO $$
+DECLARE
+  idx RECORD;
+BEGIN
+  FOR idx IN
+    SELECT n.nspname, c.relname
+      FROM pg_index i
+      JOIN pg_class c ON c.oid = i.indexrelid
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE n.nspname = current_schema()
+       AND c.relname IN (
+         'idx_platform_bots_default_server',
+         'idx_channel_approval_tokens_channel_active',
+         'idx_channel_approval_tokens_expires',
+         'idx_channel_inbound_dedup_expires'
+       )
+       AND NOT i.indisvalid
+  LOOP
+    EXECUTE format('DROP INDEX IF EXISTS %I.%I', idx.nspname, idx.relname);
+  END LOOP;
+END $$;
+
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_platform_bots_default_server
+  ON platform_bots(default_server_id)
+  WHERE default_server_id IS NOT NULL;
+
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_channel_approval_tokens_channel_active
+  ON channel_approval_tokens(bot_id, channel_id, created_at DESC)
+  WHERE answered_at IS NULL;
+
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_channel_approval_tokens_expires
+  ON channel_approval_tokens(expires_at);
+
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_channel_inbound_dedup_expires
   ON channel_inbound_dedup(expires_at);
