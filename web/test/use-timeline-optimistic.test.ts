@@ -3275,4 +3275,177 @@ describe('useTimeline send spinner ends on the daemon receipt (tsk_cd_send_spinn
     expect(ref.current!.events.find((e) => e.payload.commandId === 'cmd-r5-guard')?.payload.pending).toBe(false);
     expect(ref.current!.events.find((e) => e.payload.commandId === 'cmd-r5-guard')?.payload.acked).toBe(true);
   });
+
+  it('cold-recovered offline message stays strictUnconfirmed against unrelated assistant.text until real ACK', async () => {
+    const sessionId = 'deck_opt_r6_cold_progress';
+    const refA = { current: null as HookRef };
+    const hbA = { fn: null as ((msg: ServerMessage) => void) | null };
+    const { ws: wsA, Probe: ProbeA } = captureHookRef(refA, hbA);
+    (wsA as { connected: boolean }).connected = false;
+    (wsA as unknown as { getAccountUserId: () => string | null }).getAccountUserId = () => 'acct-cold';
+
+    const viewA = render(h(ProbeA, { sessionId }));
+    act(() => { refA.current!.addOptimisticUserMessage('offline cold msg', 'cmd-r6-cold-a'); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    viewA.unmount();
+
+    // True cold reload: wipe BOTH in-memory outbox AND in-memory timeline cache (keep localStorage).
+    resetReconnectOutboxForTests();
+    __resetTimelineCacheForTests();
+
+    const refB = { current: null as HookRef };
+    const hbB = { fn: null as ((msg: ServerMessage) => void) | null };
+    const { ws: wsB, Probe: ProbeB } = captureHookRef(refB, hbB);
+    (wsB as { connected: boolean }).connected = true;
+    (wsB as unknown as { getAccountUserId: () => string | null }).getAccountUserId = () => 'acct-cold';
+    const sendB = vi.mocked((wsB as unknown as { sendSessionCommand: (...args: unknown[]) => unknown }).sendSessionCommand);
+    sendB.mockClear();
+
+    render(h(ProbeB, { sessionId }));
+    const restored = refB.current!.events.find((e) => e.payload.commandId === 'cmd-r6-cold-a');
+    expect(restored?.payload.pending).toBe(true);
+    const outboxBefore = getReconnectOutboxEntry({ serverId: 'srv', accountUserId: 'acct-cold', sessionName: sessionId }, 'cmd-r6-cold-a', wsB);
+    expect(outboxBefore?.dispatchedCount).toBe(0);
+    expect(outboxBefore?.everOfflineOrFailed).toBe(true);
+
+    // Unrelated old-turn assistant.text arrives BEFORE first resend.
+    act(() => {
+      hbB.fn?.({
+        type: 'timeline.event',
+        event: {
+          eventId: 'evt-r6-old-reply',
+          sessionId,
+          ts: Date.now() + 20,
+          epoch: 1,
+          seq: 100,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'assistant.text',
+          payload: { text: 'stale reply', streaming: false },
+        },
+      } as unknown as ServerMessage);
+    });
+
+    // Must NOT be swallowed — stays pending and actually resends with original commandId!
+    expect(refB.current!.events.find((e) => e.payload.commandId === 'cmd-r6-cold-a')?.payload.pending).toBe(true);
+    await act(async () => { await vi.advanceTimersByTimeAsync(6_500); });
+    expect(sendB).toHaveBeenCalledWith('send', expect.objectContaining({ commandId: 'cmd-r6-cold-a', text: 'offline cold msg' }));
+
+    // Real matching ACK now settles cleanly.
+    act(() => {
+      hbB.fn?.({
+        type: 'command.ack',
+        session: sessionId,
+        commandId: 'cmd-r6-cold-a',
+        status: 'accepted',
+      } as unknown as ServerMessage);
+    });
+    expect(refB.current!.events.find((e) => e.payload.commandId === 'cmd-r6-cold-a')?.payload.pending).toBe(false);
+    expect(refB.current!.events.find((e) => e.payload.commandId === 'cmd-r6-cold-a')?.payload.acked).toBe(true);
+  });
+
+  it('preserves origin scope and full 90000-char payload + extra + attachments across cold reload even when display snapshot compacts to preview', async () => {
+    const sessionId = 'deck_opt_r6_oversized_cold';
+    const bigText = '文'.repeat(90_000);
+    const extra = { deliveryMode: 'queue', clientTag: 'r6-exact' };
+    const attachments = [{ id: 'att-1', name: 'note.txt' }];
+
+    const refA = { current: null as HookRef };
+    const hbA = { fn: null as ((msg: ServerMessage) => void) | null };
+    const { ws: wsA, Probe: ProbeA } = captureHookRef(refA, hbA);
+    (wsA as { connected: boolean }).connected = false;
+    (wsA as unknown as { getAccountUserId: () => string | null }).getAccountUserId = () => 'acct-A';
+
+    const viewA = render(h(ProbeA, { sessionId }));
+    act(() => {
+      refA.current!.addOptimisticUserMessage(bigText, 'cmd-r6-big', { resendExtra: extra, attachments });
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    viewA.unmount();
+
+    // True cold reload: wipe BOTH in-memory outbox AND in-memory timeline cache.
+    resetReconnectOutboxForTests();
+    __resetTimelineCacheForTests();
+
+    // Account B mounts on the same (relay, serverId, sessionId): must NOT see preview, enqueue, or send!
+    const refB = { current: null as HookRef };
+    const hbB = { fn: null as ((msg: ServerMessage) => void) | null };
+    const { ws: wsB, Probe: ProbeB } = captureHookRef(refB, hbB);
+    (wsB as { connected: boolean }).connected = true;
+    (wsB as unknown as { getAccountUserId: () => string | null }).getAccountUserId = () => 'acct-B';
+    const sendB = vi.mocked((wsB as unknown as { sendSessionCommand: (...args: unknown[]) => unknown }).sendSessionCommand);
+    sendB.mockClear();
+
+    const viewB = render(h(ProbeB, { sessionId }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(6_500); });
+    expect(refB.current!.events.some((e) => e.payload.commandId === 'cmd-r6-big')).toBe(false);
+    expect(getReconnectOutboxEntry({ serverId: 'srv', accountUserId: 'acct-B', sessionName: sessionId }, 'cmd-r6-big', wsB)).toBeUndefined();
+    expect(sendB).not.toHaveBeenCalled();
+    expect(sendSessionViaHttpMock).not.toHaveBeenCalled();
+    viewB.unmount();
+
+    // Account A returns after cold reload -> recovers FULL 90000-char text, exact extra, and exact attachments!
+    resetReconnectOutboxForTests();
+    __resetTimelineCacheForTests();
+    const refA2 = { current: null as HookRef };
+    const hbA2 = { fn: null as ((msg: ServerMessage) => void) | null };
+    const { ws: wsA2, Probe: ProbeA2 } = captureHookRef(refA2, hbA2);
+    (wsA2 as { connected: boolean }).connected = true;
+    (wsA2 as unknown as { getAccountUserId: () => string | null }).getAccountUserId = () => 'acct-A';
+    const sendA2 = vi.mocked((wsA2 as unknown as { sendSessionCommand: (...args: unknown[]) => unknown }).sendSessionCommand);
+    sendA2.mockClear();
+
+    render(h(ProbeA2, { sessionId }));
+    const recoveredEvent = refA2.current!.events.find((e) => e.payload.commandId === 'cmd-r6-big');
+    expect(recoveredEvent?.payload.historyPayloadTruncated).toBeUndefined();
+    expect(String(recoveredEvent?.payload.text ?? '').length).toBe(90_000);
+    expect(recoveredEvent?.payload._resendExtra).toEqual(extra);
+    expect(recoveredEvent?.payload.attachments).toEqual(attachments);
+    expect(getReconnectOutboxEntry({ serverId: 'srv', accountUserId: 'acct-A', sessionName: sessionId }, 'cmd-r6-big', wsA2)?.attachments).toEqual(attachments);
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(6_500); });
+    expect(sendA2).toHaveBeenCalledWith(
+      'send',
+      expect.objectContaining({
+        commandId: 'cmd-r6-big',
+        text: bigText,
+        deliveryMode: 'queue',
+        clientTag: 'r6-exact',
+      }),
+    );
+  });
+
+  it('never enqueues or sends a compact display preview lacking a lossless pending record', async () => {
+    const sessionId = 'deck_opt_r6_preview_only';
+    const previewKey = `imcodes:timeline:snapshot:v1:srv:${sessionId}`;
+    const previewEvent = {
+      eventId: `optimistic:${sessionId}:cmd-r6-prev`,
+      type: 'user.message',
+      sessionId,
+      ts: Date.now() - 1_000,
+      epoch: 0,
+      seq: 0,
+      source: 'daemon',
+      confidence: 'high',
+      payload: {
+        text: '文'.repeat(1_024) + '…',
+        pending: true,
+        commandId: 'cmd-r6-prev',
+        historyPayloadTruncated: true,
+        completeness: 'preview',
+      },
+    };
+    localStorage.setItem(previewKey, JSON.stringify([previewEvent]));
+    const ref = { current: null as HookRef };
+    const hb = { fn: null as ((msg: ServerMessage) => void) | null };
+    const { ws, Probe } = captureHookRef(ref, hb);
+    const sendSpy = vi.mocked((ws as unknown as { sendSessionCommand: (...args: unknown[]) => unknown }).sendSessionCommand);
+    sendSpy.mockClear();
+
+    render(h(Probe, { sessionId }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(6_500); });
+    expect(getReconnectOutboxEntry({ serverId: 'srv', sessionName: sessionId }, 'cmd-r6-prev', ws)).toBeUndefined();
+    expect(sendSpy).not.toHaveBeenCalled();
+    expect(sendSessionViaHttpMock).not.toHaveBeenCalled();
+  });
 });

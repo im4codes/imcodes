@@ -24,6 +24,15 @@ import {
   type ReconnectSendScope,
 } from '../util/reconnect-send-outbox.js';
 import {
+  clearPersistedPendingOptimisticForTests,
+  deletePendingOptimisticCommand,
+  getPendingOptimisticCommand,
+  isTruncatedTimelinePreview,
+  resetPendingOptimisticMemoryForTests,
+  restoreFullPendingOptimisticEvents,
+  savePendingOptimisticCommand,
+} from '../util/pending-optimistic-store.js';
+import {
   formatSessionSendErrorMessage,
 } from '../util/send-error-classification.js';
 import { doesWsMatchTarget } from '../ws-target-guard.js';
@@ -1851,6 +1860,7 @@ setGlobalBackgroundOutcomeHandler((event) => {
   ));
   if (idx < 0) return;
   if (event.kind === 'echo') {
+    deletePendingOptimisticCommand(bgCacheKey, eventScope, event.commandId);
     const next = cached.filter((_, i) => i !== idx);
     setCachedEvents(bgCacheKey, next);
     return;
@@ -1859,6 +1869,7 @@ setGlobalBackgroundOutcomeHandler((event) => {
   const next = [...cached];
   if (event.kind === 'accepted') {
     if (existing.payload.failed === true) return;
+    deletePendingOptimisticCommand(bgCacheKey, eventScope, event.commandId);
     next[idx] = {
       ...existing,
       payload: {
@@ -1869,6 +1880,7 @@ setGlobalBackgroundOutcomeHandler((event) => {
       },
     };
   } else {
+    deletePendingOptimisticCommand(bgCacheKey, eventScope, event.commandId);
     next[idx] = {
       ...existing,
       payload: {
@@ -2376,7 +2388,7 @@ function serializeCompactTimelineTextPreview(event: TimelineEvent): string {
   };
   // Preserve the small rendering/reconciliation fields that affect bubble
   // state, but intentionally do not copy arbitrary large payload members.
-  for (const key of ['streaming', 'pending', 'failed', 'commandId', 'clientMessageId', 'allowDuplicate'] as const) {
+  for (const key of ['streaming', 'pending', 'failed', 'commandId', 'clientMessageId', 'allowDuplicate', '_originScope'] as const) {
     if (Object.prototype.hasOwnProperty.call(event.payload, key)) payload[key] = event.payload[key];
   }
   return JSON.stringify({ ...event, payload });
@@ -3638,6 +3650,7 @@ export function __resetTimelineCacheForTests(): void {
   gapBackfillInFlight.clear();
   incompleteHoleHoldByCacheKey.clear();
   __resetTimelineGapsForTests();
+  resetPendingOptimisticMemoryForTests();
 }
 
 export function __resetBackfillCooldownsForTests(): void {
@@ -3646,6 +3659,7 @@ export function __resetBackfillCooldownsForTests(): void {
 
 export function __clearPersistedTimelineSnapshotsForTests(): void {
   clearPendingTimelineSnapshotWrites();
+  clearPersistedPendingOptimisticForTests();
   try {
     const keys: string[] = [];
     for (let i = 0; i < localStorage.length; i++) {
@@ -4544,7 +4558,8 @@ export function useTimeline(
       serverId,
       sessionName: sessionId ?? '',
     };
-    const scopedSeed = filterOptimisticForScope(seed, mountScope, ws);
+    const restoredFull = restoreFullPendingOptimisticEvents(cacheKey, seed, mountScope, ws);
+    const scopedSeed = filterOptimisticForScope(restoredFull, mountScope, ws);
     if (scopedSeed !== seed) {
       return markTimelineHistoryReset(scopedSeed);
     }
@@ -5565,7 +5580,8 @@ export function useTimeline(
           serverId,
           sessionName: sessionId ?? '',
         };
-        const visibleRestored = filterOptimisticForScope(restored, restoreScope, activeWsRef.current);
+        const restoredFull = restoreFullPendingOptimisticEvents(cacheKey!, restored, restoreScope, activeWsRef.current);
+        const visibleRestored = filterOptimisticForScope(restoredFull, restoreScope, activeWsRef.current);
         setEvents((prev) => (prev === visibleRestored ? prev : visibleRestored));
         setLoading(false);
         if (rawToMigrate.length > 0 && rawSessionIdForFallback) {
@@ -5724,6 +5740,7 @@ export function useTimeline(
         && doesOriginScopeMatch(readOptimisticOriginScope(e.payload), bgScope)
       ));
       if (idx < 0) return;
+      deletePendingOptimisticCommand(bgCacheKey, bgScope, cmdId);
       const next = [...cached];
       const existing = next[idx]!;
       next[idx] = {
@@ -5782,7 +5799,9 @@ export function useTimeline(
 
   const rememberSettledCommandId = useCallback((commandId: string) => {
     if (!commandId) return;
-    settleReconnectOutboxEntry(getCommandOutboxScope(commandId), commandId, wsRef.current, 'echo');
+    const settledScope = getCommandOutboxScope(commandId);
+    settleReconnectOutboxEntry(settledScope, commandId, wsRef.current, 'echo');
+    deletePendingOptimisticCommand(cacheKeyRef.current, settledScope, commandId, wsRef.current);
     optimisticScopesByCommandRef.current.delete(commandId);
     transientFailedCommandIdsRef.current.delete(commandId);
     if (settledCommandIdsRef.current.has(commandId)) return;
@@ -5839,6 +5858,7 @@ export function useTimeline(
     if (settledCommandIdsRef.current.has(commandId)) return;
     const failScope = getCommandOutboxScope(commandId);
     settleReconnectOutboxEntry(failScope, commandId, wsRef.current, { terminalError: error ?? 'Send failed' });
+    deletePendingOptimisticCommand(cacheKeyRef.current, failScope, commandId, wsRef.current);
     optimisticScopesByCommandRef.current.delete(commandId);
     transientFailedCommandIdsRef.current.delete(commandId);
     const trackedEventId = optimisticIdsByCommandRef.current.get(commandId);
@@ -6197,6 +6217,7 @@ export function useTimeline(
         .sort((a, b) => (a.ts ?? 0) - (b.ts ?? 0));
       const scope = currentOutboxScope(targetSessionId);
       for (const event of pendingEvents) {
+        if (isTruncatedTimelinePreview(event)) continue;
         const cmdId = typeof event.payload.commandId === 'string' ? event.payload.commandId : '';
         if (!cmdId || settledCommandIdsRef.current.has(cmdId)) continue;
         const originScope = readOptimisticOriginScope(event.payload);
@@ -6220,7 +6241,9 @@ export function useTimeline(
   // doesn't leave behind the failed bubble (the fresh send re-renders it).
   const removeOptimisticMessage = useCallback((commandId: string) => {
     if (!commandId) return;
-    settleReconnectOutboxEntry(getCommandOutboxScope(commandId), commandId, wsRef.current, 'echo');
+    const removeScope = getCommandOutboxScope(commandId);
+    settleReconnectOutboxEntry(removeScope, commandId, wsRef.current, 'echo');
+    deletePendingOptimisticCommand(cacheKeyRef.current, removeScope, commandId, wsRef.current);
     optimisticScopesByCommandRef.current.delete(commandId);
     transientFailedCommandIdsRef.current.delete(commandId);
     const eventId = optimisticIdsByCommandRef.current.get(commandId);
@@ -6340,10 +6363,13 @@ export function useTimeline(
     if (settledCommandIdsRef.current.has(commandId)) return;
     const acceptScope = getCommandOutboxScope(commandId);
     settleReconnectOutboxEntry(acceptScope, commandId, wsRef.current, 'accepted');
+    const clearPending = options?.clearPending === true || isDelegationOptimisticCommand(commandId);
+    if (clearPending) {
+      deletePendingOptimisticCommand(cacheKeyRef.current, acceptScope, commandId, wsRef.current);
+    }
     optimisticScopesByCommandRef.current.delete(commandId);
     transientFailedCommandIdsRef.current.delete(commandId);
     const trackedEventId = optimisticIdsByCommandRef.current.get(commandId);
-    const clearPending = options?.clearPending === true || isDelegationOptimisticCommand(commandId);
     clearOptimisticTimer(commandId);
     clearAutoRetryState(commandId);
     let foundMatchingRow = Boolean(trackedEventId);
@@ -6462,7 +6488,9 @@ export function useTimeline(
     },
   ) => {
     if (!sessionId || !oldCommandId || !newCommandId) return;
-    settleReconnectOutboxEntry(getCommandOutboxScope(oldCommandId, sessionId), oldCommandId, wsRef.current);
+    const oldScope = getCommandOutboxScope(oldCommandId, sessionId);
+    settleReconnectOutboxEntry(oldScope, oldCommandId, wsRef.current);
+    deletePendingOptimisticCommand(cacheKeyRef.current, oldScope, oldCommandId, wsRef.current);
     optimisticScopesByCommandRef.current.delete(oldCommandId);
     transientFailedCommandIdsRef.current.delete(oldCommandId);
     const eventId = optimisticIdsByCommandRef.current.get(oldCommandId);
@@ -6505,8 +6533,7 @@ export function useTimeline(
       if (opts?.resendExtra && Object.keys(opts.resendExtra).length > 0) payload._resendExtra = opts.resendExtra;
       if (idx >= 0) {
         const existing = base[idx]!;
-        const updated = [...base];
-        updated[idx] = {
+        const updatedEvent: TimelineEvent = {
           ...existing,
           ts: Date.now(),
           payload: {
@@ -6514,9 +6541,15 @@ export function useTimeline(
             ...payload,
           },
         };
-        delete updated[idx]!.payload.failureReason;
-        delete updated[idx]!.payload.acked;
-        delete updated[idx]!.payload.queued;
+        delete updatedEvent.payload.failureReason;
+        delete updatedEvent.payload.acked;
+        delete updatedEvent.payload.queued;
+        savePendingOptimisticCommand(cacheKeyRef.current, frozenRetryScope, newCommandId, updatedEvent, {
+          isIncognito: Boolean(cacheKeyRef.current && isCacheKeyIncognito(cacheKeyRef.current)),
+          ws: wsRef.current,
+        });
+        const updated = [...base];
+        updated[idx] = updatedEvent;
         if (cacheKeyRef.current) setCachedEvents(cacheKeyRef.current, updated);
         return updated;
       }
@@ -6533,6 +6566,10 @@ export function useTimeline(
         confidence: 'high',
         payload,
       };
+      savePendingOptimisticCommand(cacheKeyRef.current, frozenRetryScope, newCommandId, event, {
+        isIncognito: Boolean(cacheKeyRef.current && isCacheKeyIncognito(cacheKeyRef.current)),
+        ws: wsRef.current,
+      });
       const result = [...base, event];
       recordHookOwnedBareEvents([event]);
       if (cacheKeyRef.current) setCachedEvents(cacheKeyRef.current, result);
@@ -6572,6 +6609,7 @@ export function useTimeline(
           outboxEntry
           && (
             outboxEntry.everOfflineOrFailed
+            || outboxEntry.dispatchedCount === 0
             || wsRef.current?.connected === false
             || hasEarlierUnsettledOutboxEntry(cmdScope, commandId, wsRef.current)
           )
@@ -6685,6 +6723,12 @@ export function useTimeline(
       confidence: 'high',
       payload,
     };
+    if (commandId) {
+      savePendingOptimisticCommand(cacheKeyRef.current, frozenScope, commandId, event, {
+        isIncognito: Boolean(cacheKeyRef.current && isCacheKeyIncognito(cacheKeyRef.current)),
+        ws: wsRef.current,
+      });
+    }
     setEvents((prev) => {
       const base = getSharedTimelineBase(cacheKeyRef.current, prev, MAX_MEMORY_EVENTS);
       const canFastAppend = base.length === 0
@@ -8598,7 +8642,9 @@ export function useTimeline(
       const existing = getSharedTimelineBase(key, eventsRef.current, MAX_MEMORY_EVENTS);
       const restored = mergeTimelineEventsForWindow(existing, localSnapshot, retainedTimelineMergeLimit(existing));
       setCachedEvents(key, restored);
-      const visibleRestored = filterOptimisticForScope(restored, currentOutboxScope(sessionId ?? ''), wsRef.current);
+      const reloadScope = currentOutboxScope(sessionId ?? '');
+      const restoredFull = restoreFullPendingOptimisticEvents(key, restored, reloadScope, wsRef.current);
+      const visibleRestored = filterOptimisticForScope(restoredFull, reloadScope, wsRef.current);
       setEvents((prev) => (prev === visibleRestored ? prev : visibleRestored));
       const snapshotCursor = deriveLocalCursor(localSnapshot);
       if (snapshotCursor) {
@@ -8634,7 +8680,9 @@ export function useTimeline(
       const existing = getSharedTimelineBase(key, eventsRef.current, MAX_MEMORY_EVENTS);
       const restored = mergeTimelineEventsForWindow(existing, stored, retainedTimelineMergeLimit(existing));
       setCachedEvents(key, restored);
-      const visibleRestored = filterOptimisticForScope(restored, currentOutboxScope(sessionId ?? ''), wsRef.current);
+      const reloadScope = currentOutboxScope(sessionId ?? '');
+      const restoredFull = restoreFullPendingOptimisticEvents(key, restored, reloadScope, wsRef.current);
+      const visibleRestored = filterOptimisticForScope(restoredFull, reloadScope, wsRef.current);
       setEvents((prev) => (prev === visibleRestored ? prev : visibleRestored));
       if (rawToMigrate.length > 0 && rawSessionId) {
         sharedDb.migrateRawToScoped(rawSessionId, key, rawToMigrate).catch(() => { /* best-effort */ });
@@ -9910,16 +9958,30 @@ export function useTimeline(
     const now = Date.now();
     const dropEventIds = new Set<string>();
     const expireEventIds = new Set<string>();
+    const replaceWithFullEvents = new Map<string, TimelineEvent>();
 
     const currentScope = currentOutboxScope(sessionId);
-    for (const event of events) {
-      if (!isLocalOptimisticUserMessage(event) || event.payload.pending !== true) continue;
-      if (event.payload.acked === true || event.payload.queued === true || event.payload.failed === true) continue;
-      const originScope = readOptimisticOriginScope(event.payload);
+    for (const rawEvent of events) {
+      if (!isLocalOptimisticUserMessage(rawEvent) || rawEvent.payload.pending !== true) continue;
+      if (rawEvent.payload.acked === true || rawEvent.payload.queued === true || rawEvent.payload.failed === true) continue;
+      const originScope = readOptimisticOriginScope(rawEvent.payload);
       // Strict cross-account isolation: never drop, expire, enqueue, or retry
       // an optimistic bubble persisted under a different (relay, account, server, session).
       if (originScope && !doesOriginScopeMatch(originScope, currentScope, wsRef.current)) continue;
-      const cmdId = typeof event.payload.commandId === 'string' ? event.payload.commandId : '';
+      const cmdId = typeof rawEvent.payload.commandId === 'string' ? rawEvent.payload.commandId : '';
+      let event = rawEvent;
+      if (isTruncatedTimelinePreview(rawEvent)) {
+        // NEVER enqueue or resend a compact display preview; look up the full
+        // lossless record strictly under its original scope first.
+        const fullRecord = cmdId
+          ? getPendingOptimisticCommand(cacheKeyRef.current, originScope ?? currentScope, cmdId, wsRef.current)
+          : undefined;
+        if (!fullRecord || !doesOriginScopeMatch(readOptimisticOriginScope(fullRecord.payload), currentScope, wsRef.current)) {
+          continue;
+        }
+        event = fullRecord;
+        replaceWithFullEvents.set(rawEvent.eventId, fullRecord);
+      }
       if (cmdId && settledCommandIdsRef.current.has(cmdId)) {
         dropEventIds.add(event.eventId);
         continue;
@@ -9965,6 +10027,10 @@ export function useTimeline(
         }
         optimisticIdsByCommandRef.current.set(cmdId, event.eventId);
         optimisticScopesByCommandRef.current.set(cmdId, hydrateScope);
+        // Any command rebuilt from persisted cache/snapshot without a settled
+        // outcome MUST require exact confirmation so old-turn progress cannot
+        // swallow it before its first resend.
+        transientFailedCommandIdsRef.current.add(cmdId);
         clearOptimisticTimer(cmdId);
         // Re-hydrate into the durable reconnect outbox instead of expiring to
         // red "!" after 90s offline — deliver automatically once reconnected.
@@ -9981,6 +10047,7 @@ export function useTimeline(
           queuedAtMs: event.ts,
           ws: wsRef.current,
           parkedByTimeline: true,
+          everOfflineOrFailed: true,
           onTerminalError: (id, err) => {
             markOptimisticFailed(id, formatSessionSendErrorMessage(err));
           },
@@ -9992,12 +10059,18 @@ export function useTimeline(
       }
     }
 
-    if (dropEventIds.size === 0 && expireEventIds.size === 0) return;
+    if (dropEventIds.size === 0 && expireEventIds.size === 0 && replaceWithFullEvents.size === 0) return;
     setEvents((prev) => {
       const base = getSharedTimelineBase(cacheKeyRef.current, prev, MAX_MEMORY_EVENTS);
       let changed = false;
       const next: TimelineEvent[] = [];
       for (const event of base) {
+        const fullReplacement = replaceWithFullEvents.get(event.eventId);
+        if (fullReplacement) {
+          changed = true;
+          next.push(fullReplacement);
+          continue;
+        }
         if (dropEventIds.has(event.eventId)) {
           changed = true;
           continue;
