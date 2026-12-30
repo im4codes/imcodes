@@ -59,6 +59,7 @@ import {
 import { sendTaskPairMessage, type TaskPairDeliveryResult } from './delivery.js';
 import { isPairsEngineProject } from './engine.js';
 import { getInitializedTaskPairStore, getTaskPairStore, type StoredTaskPair, type TaskPairLiveness } from './store.js';
+import { trackTaskPairWorktreeProbe } from './worktree-probe-tracker.js';
 import { buildIntegrationDriftDigest, buildStaleBaseBrainLine, buildStaleBaseExecutorNotice, type StaleBaseOverlapFile, type StaleBaseReport } from './messages.js';
 
 const GIT_TIMEOUT_MS = 8_000;
@@ -1200,7 +1201,11 @@ async function runPass(at: number): Promise<IntegrationDriftPassResult> {
   const unintegrated = new Map<string, Array<{ candidate: Candidate; integration: PairIntegration }>>();
   for (const candidate of due) {
     result.checked += 1;
-    const integration = await inspectPairIntegration(candidate.repoPath, candidate.head, candidate.base, { taskId: candidate.stored.state.taskId });
+    const integration = await trackTaskPairWorktreeProbe(
+      candidate.stored.project,
+      candidate.stored.state.taskId,
+      inspectPairIntegration(candidate.repoPath, candidate.head, candidate.base, { taskId: candidate.stored.state.taskId }),
+    );
     if (integration.state === 'integrated') {
       result.integrated += 1;
       saveState(candidate, { integrationIntegratedAt: at });

@@ -123,6 +123,7 @@ import type { ArmBrainDecisionFollowUp } from './brain-decision-followup.js';
 import { checkStaleBaseNotice } from './integration-drift.js';
 import { resolveTaskPairMaterial, verifyTaskPairRoundBase } from './material.js';
 import { formatPossibleSilentRevertWarning, inspectPossibleSilentRevert, isRewrittenHead } from './rebase-revert-guard.js';
+import { awaitTaskPairWorktreeProbes, trackTaskPairWorktreeProbe } from './worktree-probe-tracker.js';
 import { applyBackCow, hasUnfinishedApplyBack, rollbackApplyBack, undoApplyBack } from './non-git.js';
 import { mergePairIntoProject } from './git-init.js';
 import {
@@ -455,48 +456,72 @@ export async function ensureTaskPairWorkspaceAvailable(project: string, taskId: 
   if (next.auditor && next.auditor !== TASK_PAIR_NO_AUDITOR) await sendTaskPairMessage(next.auditor, taskId, 'workspace-rebuilt', notice);
 }
 
-export async function refreshTaskPairWorkspaceHead(project: string, taskId: string): Promise<void> {
-  try {
-    const store = getTaskPairStore();
-    const stored = store.getPair(project, taskId);
-    const workspace = stored?.state.workspace;
-    if (!stored || !workspace || workspace.kind !== 'worktree' || workspace.status === 'removed') return;
-    const material = await resolveTaskPairMaterial(stored.state);
-    if (!material.head) return;
-    const now = Date.now();
-    if (workspace.lastHead === material.head && workspace.lastHeadAt) return;
-    const previousHead = workspace.lastHead;
-    // Re-read: resolveTaskPairMaterial was an async gap, and something else
-    // (endWorkspace ending the pair, a self-heal rebuild) may have mutated the
-    // workspace while it ran. Merge lastHead onto FRESH state, never onto the
-    // snapshot captured before the gap -- writing that back would silently
-    // clobber whatever changed (e.g. reopen an 'ended' workspace to 'active').
-    const latest = store.getPair(project, taskId);
-    const latestWorkspace = latest?.state.workspace;
-    if (!latest || !latestWorkspace || latestWorkspace.status === 'removed' || latestWorkspace.path !== workspace.path
-      || latest.state.executor !== stored.state.executor) return;
-    const nextWorkspace = {
-      ...latestWorkspace,
-      lastHead: material.head,
-      lastHeadAt: now,
-    };
-    store.savePair(project, { ...latest.state, workspace: nextWorkspace, updatedAt: Math.max(latest.state.updatedAt, now) }, {
-      expectedRevision: latest.revision,
-      liveness: { ...latest.liveness, lastMaterialAt: now },
-    });
-    // Head persistence and marker/audit handoff must never wait for the
-    // warning-only rewrite probe. Capture the old head and material, then do
-    // the bounded git inspection asynchronously after the durable write.
-    if (previousHead && previousHead !== material.head) {
-      queueWorkspaceRewriteCheck(project, latest.state, taskId, material, previousHead);
-    }
-  } catch (error) {
-    // Best-effort cache refresh: the async gap above can outlive the pair's
-    // store (test teardown, daemon shutdown). Losing lastHead is harmless --
-    // it is re-derived on the next marker -- but an unhandled rejection here
-    // is not.
-    logger.warn({ err: error, taskId }, 'task-pair: workspace head refresh failed');
+export function refreshTaskPairWorkspaceHead(
+  project: string,
+  taskId: string,
+  options?: { allowTerminal?: boolean },
+): Promise<void> {
+  const allowTerminal = options?.allowTerminal === true;
+  const initialStored = getTaskPairStore().getPair(project, taskId);
+  if (!allowTerminal && initialStored && isTerminalTaskPairStatus(initialStored.state.status)) {
+    return Promise.resolve();
   }
+  return trackTaskPairWorktreeProbe(project, taskId, (async () => {
+    try {
+      const store = getTaskPairStore();
+      const stored = store.getPair(project, taskId);
+      const workspace = stored?.state.workspace;
+      if (!stored || !workspace || workspace.kind !== 'worktree' || workspace.status === 'removed') return;
+      if (!allowTerminal && isTerminalTaskPairStatus(stored.state.status)) return;
+      const material = await resolveTaskPairMaterial(stored.state);
+      if (!material.head) return;
+      const now = Date.now();
+      if (workspace.lastHead === material.head && workspace.lastHeadAt) return;
+      const previousHead = workspace.lastHead;
+      // Re-read: resolveTaskPairMaterial was an async gap, and something else
+      // (endWorkspace ending the pair, a self-heal rebuild) may have mutated the
+      // workspace while it ran. Merge lastHead onto FRESH state, never onto the
+      // snapshot captured before the gap -- writing that back would silently
+      // clobber whatever changed (e.g. reopen an 'ended' workspace to 'active').
+      const latest = store.getPair(project, taskId);
+      const latestWorkspace = latest?.state.workspace;
+      if (!latest || !latestWorkspace || latestWorkspace.status === 'removed' || latestWorkspace.path !== workspace.path
+        || latest.state.executor !== stored.state.executor) return;
+      const terminal = isTerminalTaskPairStatus(latest.state.status);
+      if (!allowTerminal && terminal) return;
+      const nextWorkspace = {
+        ...latestWorkspace,
+        lastHead: material.head,
+        lastHeadAt: now,
+      };
+      store.savePair(
+        project,
+        {
+          ...latest.state,
+          workspace: nextWorkspace,
+          // Never advance updatedAt on a terminal pair; endWorkspace checks
+          // pair.updatedAt === now to guard retention and output= copy.
+          updatedAt: terminal ? latest.state.updatedAt : Math.max(latest.state.updatedAt, now),
+        },
+        {
+          expectedRevision: latest.revision,
+          ...(terminal ? {} : { liveness: { ...latest.liveness, lastMaterialAt: now } }),
+        },
+      );
+      // Head persistence and marker/audit handoff must never wait for the
+      // warning-only rewrite probe. Capture the old head and material, then do
+      // the bounded git inspection asynchronously after the durable write.
+      if (!terminal && previousHead && previousHead !== material.head) {
+        queueWorkspaceRewriteCheck(project, latest.state, taskId, material, previousHead);
+      }
+    } catch (error) {
+      // Best-effort cache refresh: the async gap above can outlive the pair's
+      // store (test teardown, daemon shutdown). Losing lastHead is harmless --
+      // it is re-derived on the next marker -- but an unhandled rejection here
+      // is not.
+      logger.warn({ err: error, taskId }, 'task-pair: workspace head refresh failed');
+    }
+  })());
 }
 
 /** Detect a rewritten head after persistence; advisory work is fail-open and never blocks READY. */
@@ -507,12 +532,14 @@ function queueWorkspaceRewriteCheck(
   material: Awaited<ReturnType<typeof resolveTaskPairMaterial>>,
   previousHead: string,
 ): void {
-  void (async () => {
+  if (isTerminalTaskPairStatus(pair.status)) return;
+  void trackTaskPairWorktreeProbe(project, taskId, (async () => {
     if (!await isRewrittenHead(material.worktree!, previousHead, material.head!)) return;
     const store = getTaskPairStore();
     const latest = store.getPair(project, taskId);
     const workspace = latest?.state.workspace;
-    if (!latest || !workspace || workspace.status === 'removed' || workspace.lastRebaseNoticeHead === material.head) return;
+    if (!latest || !workspace || workspace.status === 'removed' || isTerminalTaskPairStatus(latest.state.status)
+      || workspace.lastRebaseNoticeHead === material.head) return;
     store.savePair(project, {
       ...latest.state,
       workspace: {
@@ -522,18 +549,19 @@ function queueWorkspaceRewriteCheck(
       },
       updatedAt: Math.max(latest.state.updatedAt, Date.now()),
     }, { expectedRevision: latest.revision });
-    queueRebaseWarning(latest.state, taskId, material, previousHead);
-  })().catch((error) => logger.warn({ err: error, taskId }, 'task-pair: rewrite probe failed'));
+    queueRebaseWarning(project, latest.state, taskId, material, previousHead);
+  })().catch((error) => logger.warn({ err: error, taskId }, 'task-pair: rewrite probe failed')));
 }
 
 /** Run the advisory after state delivery; never delay marker/audit handoff. */
 function queueRebaseWarning(
+  project: string,
   pair: TaskPairState,
   taskId: string,
   material: Awaited<ReturnType<typeof resolveTaskPairMaterial>>,
   previousHead: string,
 ): void {
-  void (async () => {
+  void trackTaskPairWorktreeProbe(project, taskId, (async () => {
     const warning = formatPossibleSilentRevertWarning(await inspectPossibleSilentRevert({
       ...material,
       base: previousHead,
@@ -545,32 +573,37 @@ function queueRebaseWarning(
       await sendTaskPairMessage(pair.auditor, taskId, 'rebase-revert-warning', warning);
     }
     await sendTaskPairMessage(pair.brain, taskId, 'rebase-revert-warning', warning);
-  })().catch((error) => logger.warn({ err: error, taskId }, 'task-pair: rebase advisory failed'));
+  })().catch((error) => logger.warn({ err: error, taskId }, 'task-pair: rebase advisory failed')));
 }
 
 /** Audit requests are sent first; this only catches a rewrite observed between refreshes. */
 function queueAuditRebaseWarning(project: string, pair: TaskPairState, material: Awaited<ReturnType<typeof resolveTaskPairMaterial>>): void {
-  void (async () => {
-    const workspace = getTaskPairStore().getPair(project, pair.taskId)?.state.workspace;
-    if (!workspace || workspace.kind !== 'worktree' || !material.head) return;
+  if (isTerminalTaskPairStatus(pair.status)) return;
+  void trackTaskPairWorktreeProbe(project, pair.taskId, (async () => {
+    const initial = getTaskPairStore().getPair(project, pair.taskId);
+    const workspace = initial?.state.workspace;
+    if (!initial || !workspace || workspace.kind !== 'worktree' || workspace.status === 'removed'
+      || isTerminalTaskPairStatus(initial.state.status) || !material.head) return;
     if (workspace.lastRebaseNoticeHead === material.head) return;
     const previousHead = workspace.lastHead;
     if (!previousHead || previousHead === material.head || !(await isRewrittenHead(workspace.path, previousHead, material.head))) return;
     const latest = getTaskPairStore().getPair(project, pair.taskId);
-    if (!latest?.state.workspace || latest.state.workspace.lastRebaseNoticeHead === material.head) return;
+    if (!latest?.state.workspace || latest.state.workspace.status === 'removed'
+      || isTerminalTaskPairStatus(latest.state.status) || latest.state.workspace.lastRebaseNoticeHead === material.head) return;
+    const now = Date.now();
     getTaskPairStore().savePair(project, {
       ...latest.state,
       workspace: {
         ...latest.state.workspace,
         lastHead: material.head,
-        lastHeadAt: Date.now(),
+        lastHeadAt: now,
         lastRebaseNoticeHead: material.head,
         lastRebasePreviousHead: previousHead,
       },
-      updatedAt: Date.now(),
+      updatedAt: Math.max(latest.state.updatedAt, now),
     }, { expectedRevision: latest.revision });
-    queueRebaseWarning(latest.state, pair.taskId, material, previousHead);
-  })().catch((error) => logger.warn({ err: error, taskId: pair.taskId }, 'task-pair: audit rebase advisory failed'));
+    queueRebaseWarning(project, latest.state, pair.taskId, material, previousHead);
+  })().catch((error) => logger.warn({ err: error, taskId: pair.taskId }, 'task-pair: audit rebase advisory failed')));
 }
 
 let terminalStreamRecoveryStarted = false;
@@ -1287,13 +1320,21 @@ export class TaskPairService {
         captureTaskPairCallerAuthority(input.project, stored.state.taskId, input.writer);
       }
       if (busySessions.size > 0) stored = this.#noteParticipantConflicts(input.project, stored, busySessions);
-      this.#track(refreshTaskPairWorkspaceHead(input.project, stored.state.taskId));
+      if (!isTerminalTaskPairStatus(stored.state.status)) {
+        this.#track(refreshTaskPairWorkspaceHead(input.project, stored.state.taskId));
+      }
     }
     // A head handed to audit or PASSed on a base far behind the integration branch: warn once (background, never a gate).
     if (stored && transition.pair && !isTerminalTaskPairStatus(stored.state.status)) {
       const staleStage = input.marker.knownVerb === 'READY_FOR_AUDIT' && transition.toStatus === 'in_audit' ? 'ready'
         : input.marker.knownVerb === 'PASS' && transition.toStatus === 'passed' ? 'pass' : undefined;
-      if (staleStage) this.#track(checkStaleBaseNotice(input.project, stored.state.taskId, staleStage));
+      if (staleStage) {
+        this.#track(trackTaskPairWorktreeProbe(
+          input.project,
+          stored.state.taskId,
+          checkStaleBaseNotice(input.project, stored.state.taskId, staleStage),
+        ));
+      }
     }
     if (stored && transition.pair && this.#shouldAutoTickChecklist(input.marker.knownVerb, transition, stored.state)) {
       stored = this.#autoTickChecklist(input.project, stored, input.eventId, now, input.marker.knownVerb!);
@@ -1348,6 +1389,7 @@ export class TaskPairService {
     if (stored && transition.effect === TASK_PAIR_INTEGRATION_DISMISSED_EFFECT && stored.state.workspace) {
       const dismissedTaskId = stored.state.taskId;
       this.#track((async () => {
+        await awaitTaskPairWorktreeProbes(input.project, dismissedTaskId);
         await this.#stripClosedWorkspace(input.project, dismissedTaskId);
         const latest = store.getPair(input.project, dismissedTaskId);
         if (!latest?.state.workspace || !isTerminalTaskPairStatus(latest.state.status)) return;
@@ -2790,8 +2832,24 @@ export class TaskPairService {
   }
 
   async #cleanupClosedWorkspace(project: string, taskId: string, now: number): Promise<void> {
+    // Drain daemon-owned advisory git probes first so subsequent final-head
+    // capture and active-process checks never race with earlier probes.
+    await awaitTaskPairWorktreeProbes(project, taskId);
+    const preRefresh = getTaskPairStore().getPair(project, taskId)?.state;
+    if (
+      preRefresh?.status === 'done'
+      && preRefresh.workspace?.kind === 'worktree'
+      && preRefresh.workspace.status !== 'removed'
+      && !preRefresh.material?.head
+    ) {
+      await refreshTaskPairWorkspaceHead(project, taskId, { allowTerminal: true });
+      await awaitTaskPairWorktreeProbes(project, taskId);
+    }
     // A non-git project's pair brings its work into the project first (git_init: merge; cow: checked copy-back).
     await this.finishNonGitWorkspace(project, taskId);
+    // Defense-in-depth drain before stripping/sweeping so our own
+    // `git -C <worktree>` subprocesses never trip active-process checks.
+    await awaitTaskPairWorktreeProbes(project, taskId);
     // After the deliverable copy: an `output=` path may live inside a directory
     // that is about to be stripped.
     const stripped = await this.#stripClosedWorkspace(project, taskId);
@@ -3142,6 +3200,10 @@ export class TaskPairService {
     const pair = stored.state;
     const workspace = pair.workspace;
     if (!workspace || !isTerminalTaskPairStatus(pair.status)) return undefined;
+    await awaitTaskPairWorktreeProbes(stored.project, pair.taskId);
+    const refreshed = store.getPair(stored.project, pair.taskId)?.state;
+    if (!refreshed?.workspace || !isTerminalTaskPairStatus(refreshed.status)
+      || refreshed.workspace.endedAt !== workspace.endedAt) return undefined;
     const releaseDeps = {
       now,
       ...(dryRun ? { dryRun: true } : {}),
@@ -3156,7 +3218,7 @@ export class TaskPairService {
           && now - (current.workspace.endedAt ?? current.updatedAt) >= retentionMs);
       },
     };
-    const released = await releaseTaskPairWorkspace(pair, releaseDeps);
+    const released = await releaseTaskPairWorkspace(refreshed, releaseDeps);
     if (dryRun || released.action === 'absent' || released.action === 'skipped') return { released };
     const latestStored = store.getPair(stored.project, pair.taskId);
     const latest = latestStored?.state;
@@ -3306,6 +3368,7 @@ export class TaskPairService {
     if (workspace.status !== 'ended' && workspace.status !== 'kept') return false;
     if (workspace.strippedAt !== undefined && (workspace.stripVersion ?? 0) >= TASK_PAIR_HEAVY_STRIP_VERSION) return false;
     if (taskPairWorkspaceIsUnapplied(pair)) return false;
+    await awaitTaskPairWorktreeProbes(project, taskId);
     const endedAt = workspace.endedAt;
     const isStoreEligible = (): boolean => {
       const currentStored = store.getPair(project, taskId);
