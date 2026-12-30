@@ -41,6 +41,7 @@ import {
   type UseTimelineResult,
 } from '../src/hooks/useTimeline.js';
 import { sendSessionViaHttp } from '../src/api.js';
+import { resetReconnectOutboxForTests } from '../src/util/reconnect-send-outbox.js';
 
 const sendSessionViaHttpMock = vi.mocked(sendSessionViaHttp);
 
@@ -94,6 +95,7 @@ describe('useTimeline optimistic send flow', () => {
   beforeEach(() => {
     __resetTimelineCacheForTests();
     __clearPersistedTimelineSnapshotsForTests();
+    resetReconnectOutboxForTests();
     cleanup();
     vi.useFakeTimers();
     vi.spyOn(window, 'requestAnimationFrame').mockImplementation(
@@ -107,6 +109,7 @@ describe('useTimeline optimistic send flow', () => {
   });
 
   afterEach(async () => {
+    resetReconnectOutboxForTests();
     await cleanupRenderedTimeline();
     // Drain frame callbacks WHILE the timer-backed rAF mock is still installed.
     // Restoring first can leave a queued callback that fires after teardown and
@@ -1094,7 +1097,7 @@ describe('useTimeline optimistic send flow', () => {
     expect(ref.current!.events[0].payload.failed).toBeFalsy();
   });
 
-  it('auto-fails after the optimistic timeout when no ack and no echo arrive', () => {
+  it('stays pending without flipping to red exclamation past 90s when offline/unacked', () => {
     const ref = { current: null as HookRef };
     const handlerBox = { fn: null as ((msg: ServerMessage) => void) | null };
     const { Probe } = captureHookRef(ref, handlerBox);
@@ -1105,14 +1108,13 @@ describe('useTimeline optimistic send flow', () => {
     });
     expect(ref.current!.events[0].payload.pending).toBe(true);
 
-    // OPTIMISTIC_TIMEOUT_MS is 90s; advance just past that to trigger auto-fail.
+    // Even past 90s (5 minutes offline), bubble MUST remain pending (no red "!").
     act(() => {
-      vi.advanceTimersByTime(90_001);
+      vi.advanceTimersByTime(5 * 60 * 1_000);
     });
 
-    expect(ref.current!.events[0].payload.pending).toBe(false);
-    expect(ref.current!.events[0].payload.failed).toBe(true);
-    expect(ref.current!.events[0].payload.failureReason).toBe('timeout');
+    expect(ref.current!.events[0].payload.pending).toBe(true);
+    expect(ref.current!.events[0].payload.failed).toBeFalsy();
   });
 
   it('success-ish command.ack marks daemon receipt and ends the spinner, but keeps the command open', () => {
@@ -1409,7 +1411,7 @@ describe('useTimeline optimistic send flow', () => {
     expect(ref.current!.events[0].payload.failed).toBeFalsy();
   });
 
-  it('marks ack_timeout as failed after a short HTTP backfill grace when no echo arrives', () => {
+  it('keeps ack_timeout pending for reconnect auto-retry instead of flipping to red exclamation', () => {
     const ref = { current: null as HookRef };
     const handlerBox = { fn: null as ((msg: ServerMessage) => void) | null };
     const { Probe } = captureHookRef(ref, handlerBox);
@@ -1431,12 +1433,11 @@ describe('useTimeline optimistic send flow', () => {
 
     expect(ref.current!.events[0].payload.pending).toBe(true);
     act(() => {
-      vi.advanceTimersByTime(1_600);
+      vi.advanceTimersByTime(10_000);
     });
 
-    expect(ref.current!.events[0].payload.pending).toBe(false);
-    expect(ref.current!.events[0].payload.failed).toBe(true);
-    expect(ref.current!.events[0].payload.failureReason).toEqual(expect.any(String));
+    expect(ref.current!.events[0].payload.pending).toBe(true);
+    expect(ref.current!.events[0].payload.failed).toBeFalsy();
   });
 
   it('settles a pending send when later assistant progress proves the session is processing it', () => {
@@ -1647,13 +1648,8 @@ describe('useTimeline optimistic send flow', () => {
     act(() => {
       ref.current!.addOptimisticUserMessage('will fail', 'cmd-refresh-failed');
     });
-    // The new auto-retry behavior keeps the bubble pending across multiple
-    // `command.failed` events until WS retries are exhausted AND the HTTP
-    // fallback rejects. To deterministically reach the "marked failed"
-    // state, drain through every retry slot (3 WS + 1 HTTP). The test's
-    // intent — that the failed bubble persists across refresh — is the
-    // assertion below; the retry-chain plumbing is covered by separate
-    // dedicated tests.
+    // Terminal HTTP 403 rejection propagates → markOptimisticFailed.
+    sendSessionViaHttpMock.mockRejectedValueOnce(Object.assign(new Error('API 403: forbidden'), { status: 403 }));
     for (let i = 0; i < 4; i++) {
       act(() => {
         handlerBox.fn?.({
@@ -1668,7 +1664,6 @@ describe('useTimeline optimistic send flow', () => {
         await vi.advanceTimersByTimeAsync(3300);
       });
     }
-    // HTTP fallback (mocked to reject) propagates → markOptimisticFailed.
     await act(async () => {
       await vi.advanceTimersByTimeAsync(50);
     });
@@ -1869,36 +1864,19 @@ describe('useTimeline optimistic send flow', () => {
     expect(ref.current!.events[0].payload.failed).toBeFalsy();
   });
 
-  it('marks failed only after every WS retry AND the HTTP fallback have rejected', async () => {
+  it('keeps bubble pending on transient HTTP failure after WS retries and marks failed on terminal 403', async () => {
     const ref = { current: null as HookRef };
     const handlerBox = { fn: null as ((msg: ServerMessage) => void) | null };
     const { Probe } = captureHookRef(ref, handlerBox);
     render(h(Probe, { sessionId: 'deck_opt_retry_final' }));
 
-    // Default mockRejectedValue from beforeEach — HTTP fails.
     act(() => {
       ref.current!.addOptimisticUserMessage('all paths broken', 'cmd-retry-final');
     });
 
-    // Single command.failed; the auto-retry will internally exhaust the WS
-    // slot, fall to HTTP, HTTP rejects, bubble is finally marked failed.
-    act(() => {
-      handlerBox.fn?.({
-        type: 'command.failed',
-        commandId: 'cmd-retry-final',
-        session: 'deck_opt_retry_final',
-        reason: 'daemon_offline',
-        retryable: true,
-      } as unknown as ServerMessage);
-    });
-
-    expect(ref.current!.events[0].payload.pending).toBe(true);
-    expect(ref.current!.events[0].payload.failed).toBeFalsy();
-
-    // Advance through the full retry chain, sending command.failed each time
-    // a WS retry "succeeds" (the mock is a no-op so server simulator doesn't
-    // exist — but the hook still schedules HTTP fallback at MAX attempts).
-    for (let i = 0; i < CLIENT_RETRY_DELAYS_SUM_PLUS_BUFFER_MS / 1000; i++) {
+    // Transient HTTP error MUST stay pending (never red "!")!
+    sendSessionViaHttpMock.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    for (let i = 0; i < 4; i++) {
       act(() => {
         handlerBox.fn?.({
           type: 'command.failed',
@@ -1909,17 +1887,41 @@ describe('useTimeline optimistic send flow', () => {
         } as unknown as ServerMessage);
       });
       await act(async () => {
-        await vi.advanceTimersByTimeAsync(1100);
+        await vi.advanceTimersByTimeAsync(3300);
       });
     }
-    // Final HTTP fallback may need an extra microtask flush.
     await act(async () => {
       await vi.advanceTimersByTimeAsync(50);
     });
-
     expect(sendSessionViaHttpMock).toHaveBeenCalled();
-    expect(ref.current!.events[0].payload.pending).toBe(false);
-    expect(ref.current!.events[0].payload.failed).toBe(true);
+    expect(ref.current!.events[0].payload.pending).toBe(true);
+    expect(ref.current!.events[0].payload.failed).toBeFalsy();
+
+    // Terminal HTTP 403 rejection DOES mark failed cleanly.
+    sendSessionViaHttpMock.mockRejectedValueOnce(Object.assign(new Error('API 403: forbidden'), { status: 403 }));
+    act(() => {
+      ref.current!.addOptimisticUserMessage('forbidden msg', 'cmd-retry-403');
+    });
+    for (let i = 0; i < 4; i++) {
+      act(() => {
+        handlerBox.fn?.({
+          type: 'command.failed',
+          commandId: 'cmd-retry-403',
+          session: 'deck_opt_retry_final',
+          reason: 'daemon_offline',
+          retryable: true,
+        } as unknown as ServerMessage);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3300);
+      });
+    }
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    const failed403 = ref.current!.events.find((e) => e.payload.commandId === 'cmd-retry-403');
+    expect(failed403?.payload.pending).toBe(false);
+    expect(failed403?.payload.failed).toBe(true);
   });
 
   it('cancels pending auto-retry when the authoritative echo arrives', async () => {
@@ -1995,6 +1997,7 @@ describe('useTimeline dual-ack (audit 0419d1ac-1f4 / N-R2)', () => {
   beforeEach(() => {
     __resetTimelineCacheForTests();
     __clearPersistedTimelineSnapshotsForTests();
+    resetReconnectOutboxForTests();
     cleanup();
     vi.useFakeTimers();
     sendSessionViaHttpMock.mockReset();
@@ -2002,6 +2005,7 @@ describe('useTimeline dual-ack (audit 0419d1ac-1f4 / N-R2)', () => {
   });
 
   afterEach(async () => {
+    resetReconnectOutboxForTests();
     await cleanupRenderedTimeline();
     vi.useRealTimers();
     vi.restoreAllMocks();
@@ -2100,6 +2104,7 @@ describe('useTimeline send spinner ends on the daemon receipt (tsk_cd_send_spinn
   beforeEach(() => {
     __resetTimelineCacheForTests();
     __clearPersistedTimelineSnapshotsForTests();
+    resetReconnectOutboxForTests();
     cleanup();
     vi.useFakeTimers();
     vi.spyOn(window, 'requestAnimationFrame').mockImplementation(
@@ -2111,6 +2116,7 @@ describe('useTimeline send spinner ends on the daemon receipt (tsk_cd_send_spinn
   });
 
   afterEach(async () => {
+    resetReconnectOutboxForTests();
     await cleanupRenderedTimeline();
     await act(async () => { await vi.advanceTimersByTimeAsync(50); });
     vi.useRealTimers();
@@ -2374,7 +2380,7 @@ describe('useTimeline send spinner ends on the daemon receipt (tsk_cd_send_spinn
       });
       expect(sendSessionViaHttpMock).not.toHaveBeenCalled();
 
-      // At +8s: HTTP fallback fires and default-rejects -> flips immediately to retryable failed
+      // At +8s: HTTP fallback fires and default-rejects transiently -> stays pending (never red "!")!
       await act(async () => { await vi.advanceTimersByTimeAsync(8_100); });
       expect(sendSessionViaHttpMock).toHaveBeenCalledTimes(1);
       expect(sendSessionViaHttpMock).toHaveBeenCalledWith('srv', {
@@ -2383,8 +2389,8 @@ describe('useTimeline send spinner ends on the daemon receipt (tsk_cd_send_spinn
         commandId: 'cmd-silent-fail',
         p2pAtTargets: [{ session: 'deck_sub_w1', mode: 'audit' }],
       });
-      expect(getBubble()?.payload.failed).toBe(true);
-      expect(getBubble()?.payload.pending).toBe(false);
+      expect(getBubble()?.payload.failed).toBeFalsy();
+      expect(getBubble()?.payload.pending).toBe(true);
     });
 
     it('settles cleanly if command.ack arrives during HTTP confirmation window, and fails if HTTP 2xx never yields ack/echo', async () => {
@@ -2400,10 +2406,11 @@ describe('useTimeline send spinner ends on the daemon receipt (tsk_cd_send_spinn
       expect(sendSessionViaHttpMock).toHaveBeenCalledTimes(1);
       expect(refA.current!.events.find((e) => e.payload.commandId === 'cmd-http-noconf')?.payload.pending).toBe(true);
 
+      // HTTP 2xx with delayed socket echo stays pending (never flips to red "!")!
       await act(async () => { await vi.advanceTimersByTimeAsync(8_100); });
-      const failedA = refA.current!.events.find((e) => e.payload.commandId === 'cmd-http-noconf');
-      expect(failedA?.payload.failed).toBe(true);
-      expect(failedA?.payload.pending).toBe(false);
+      const pendingA = refA.current!.events.find((e) => e.payload.commandId === 'cmd-http-noconf');
+      expect(pendingA?.payload.failed).toBeFalsy();
+      expect(pendingA?.payload.pending).toBe(true);
 
       await cleanupRenderedTimeline();
       sendSessionViaHttpMock.mockClear();
@@ -2465,9 +2472,8 @@ describe('useTimeline send spinner ends on the daemon receipt (tsk_cd_send_spinn
         handlerBox.fn?.({ type: 'daemon.reconnected' } as unknown as ServerMessage);
       });
 
-      // Reconnect replay triggers scheduleAutoRetry after RECONNECT_UNACKED_REPLAY_DELAY_MS (1500ms)
-      // plus CLIENT_RETRY_DELAYS_MS[0] (800ms) = 2300ms total.
-      await act(async () => { await vi.advanceTimersByTimeAsync(2_200); });
+      // Reconnect replay flushes outbox in FIFO order after RECONNECT_UNACKED_REPLAY_DELAY_MS (1500ms).
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_400); });
       expect(urgentSpy).not.toHaveBeenCalled();
 
       await act(async () => { await vi.advanceTimersByTimeAsync(200); });
@@ -2561,18 +2567,18 @@ describe('useTimeline send spinner ends on the daemon receipt (tsk_cd_send_spinn
 
       await act(async () => { await vi.advanceTimersByTimeAsync(20); });
 
-      // Duplicate pending dropped; >=90s stale pending flipped to failed immediately; fresh pending stays armed
+      // Duplicate pending dropped; >=90s pending stays pending (re-armed in outbox, never expired to red "!")
       const dupMatches = ref.current!.events.filter((e) => e.payload.commandId === 'cmd-dup');
       expect(dupMatches.map((e) => e.eventId)).toEqual(['real-confirmed-1']);
 
       const expired = ref.current!.events.find((e) => e.payload.commandId === 'cmd-expired');
-      expect(expired?.payload.pending).toBe(false);
-      expect(expired?.payload.failed).toBe(true);
+      expect(expired?.payload.pending).toBe(true);
+      expect(expired?.payload.failed).toBeFalsy();
 
       const fresh = ref.current!.events.find((e) => e.payload.commandId === 'cmd-fresh');
       expect(fresh?.payload.pending).toBe(true);
 
-      // Fresh hydrated pending bubble automatically triggers 6s silence replay + fails cleanly when HTTP rejects
+      // Fresh hydrated pending bubble automatically triggers 6s silence replay and stays pending on transient HTTP failure
       await act(async () => { await vi.advanceTimersByTimeAsync(6_100); });
       expect((ws as unknown as { sendSessionCommand: ReturnType<typeof vi.fn> }).sendSessionCommand).toHaveBeenCalledWith('send', {
         sessionName: sessionId,
@@ -2581,10 +2587,10 @@ describe('useTimeline send spinner ends on the daemon receipt (tsk_cd_send_spinn
       });
 
       await act(async () => { await vi.advanceTimersByTimeAsync(8_100); });
-      expect(sendSessionViaHttpMock).toHaveBeenCalledTimes(1);
-      const freshAfterFail = ref.current!.events.find((e) => e.payload.commandId === 'cmd-fresh');
-      expect(freshAfterFail?.payload.pending).toBe(false);
-      expect(freshAfterFail?.payload.failed).toBe(true);
+      expect(sendSessionViaHttpMock).toHaveBeenCalled();
+      const freshAfterTransient = ref.current!.events.find((e) => e.payload.commandId === 'cmd-fresh');
+      expect(freshAfterTransient?.payload.pending).toBe(true);
+      expect(freshAfterTransient?.payload.failed).toBeFalsy();
     });
 
     it('recovers un-acked isAppend sends via silence watchdog while preserving queue-confirmed isAppend sends', async () => {
@@ -2639,8 +2645,8 @@ describe('useTimeline send spinner ends on the daemon receipt (tsk_cd_send_spinn
 
       await act(async () => { await vi.advanceTimersByTimeAsync(8_100); });
       const lostBubble = ref.current!.events.find((e) => e.payload.commandId === 'cmd-append-lost');
-      expect(lostBubble?.payload.pending).toBe(false);
-      expect(lostBubble?.payload.failed).toBe(true);
+      expect(lostBubble?.payload.pending).toBe(true);
+      expect(lostBubble?.payload.failed).toBeFalsy();
       expect(queuedBubble()?.payload.queued).toBe(true);
       expect(queuedBubble()?.payload.failed).toBeFalsy();
     });

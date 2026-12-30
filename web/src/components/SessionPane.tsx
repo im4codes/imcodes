@@ -32,6 +32,15 @@ import type { UseQuickDataResult } from './QuickInputPanel.js';
 import { formatLabel } from '../format-label.js';
 import type { WsClient } from '../ws-client.js';
 import { dispatchSessionSend } from '../session-send-transport.js';
+import {
+  enqueueReconnectOutboxEntry,
+  markReconnectOutboxEntryHttpAccepted,
+  markReconnectOutboxEntryRetryable,
+} from '../util/reconnect-send-outbox.js';
+import {
+  formatSessionSendErrorMessage,
+  isTerminalSessionSendError,
+} from '../util/send-error-classification.js';
 import type { SessionInfo, TerminalDiff } from '../types.js';
 import { extractLatestUsage } from '../usage-data.js';
 import { getLatestTransportActivityDetail } from '../transport-activity-status.js';
@@ -397,8 +406,15 @@ export function SessionPane({
         ...(resendExtra ?? {}),
         commandId: newCommandId,
       }, (err) => {
-        markOptimisticFailed(newCommandId, err instanceof Error ? err.message : String(err || 'Send failed'));
-      }, undefined, externalRelayOrigin !== undefined ? { externalRelayOrigin } : undefined);
+        markOptimisticFailed(newCommandId, formatSessionSendErrorMessage(err));
+      }, () => {
+        markReconnectOutboxEntryHttpAccepted(newCommandId);
+      }, {
+        ...(externalRelayOrigin !== undefined ? { externalRelayOrigin } : {}),
+        onTransientHttpFailure: () => {
+          markReconnectOutboxEntryRetryable(newCommandId);
+        },
+      });
       requestActiveTimelineRefreshAfterUserAction();
     } catch {
       return;
@@ -634,7 +650,7 @@ export function SessionPane({
   }, []);
   const handleStarterPrompt = useCallback((prompt: string): boolean => {
     const trimmed = prompt.trim();
-    if (!trimmed || !isStarterAllowed || !connected || !ws || starterSendInFlightRef.current) return false;
+    if (!trimmed || !isStarterAllowed || ((!connected || !ws) && !serverId) || starterSendInFlightRef.current) return false;
     starterSendInFlightRef.current = true;
     const commandId = globalThis.crypto?.randomUUID?.()
       ?? `cmd-${Date.now()}-${Math.random().toString(16).slice(2)}`;
@@ -644,8 +660,15 @@ export function SessionPane({
         text: trimmed,
         commandId,
       }, (err) => {
-        markOptimisticFailed(commandId, err instanceof Error ? err.message : String(err || 'Send failed'));
-      }, undefined, externalRelayOrigin !== undefined ? { externalRelayOrigin } : undefined);
+        markOptimisticFailed(commandId, formatSessionSendErrorMessage(err));
+      }, () => {
+        markReconnectOutboxEntryHttpAccepted(commandId);
+      }, {
+        ...(externalRelayOrigin !== undefined ? { externalRelayOrigin } : {}),
+        onTransientHttpFailure: () => {
+          markReconnectOutboxEntryRetryable(commandId);
+        },
+      });
       addOptimisticUserMessage(trimmed, commandId);
       requestActiveTimelineRefreshAfterUserAction();
       scrollToBottom();
@@ -655,13 +678,34 @@ export function SessionPane({
         starterSendInFlightRef.current = false;
       }, 600);
       return true;
-    } catch {
-      if (starterTimerRef.current !== null) {
-        window.clearTimeout(starterTimerRef.current);
-        starterTimerRef.current = null;
+    } catch (err) {
+      if (isTerminalSessionSendError(err)) {
+        if (starterTimerRef.current !== null) {
+          window.clearTimeout(starterTimerRef.current);
+          starterTimerRef.current = null;
+        }
+        starterSendInFlightRef.current = false;
+        return false;
       }
-      starterSendInFlightRef.current = false;
-      return false;
+      enqueueReconnectOutboxEntry({
+        scope: {
+          externalRelayOrigin,
+          accountUserId: ws?.getExplicitAccountUserId?.() ?? null,
+          serverId,
+          sessionName,
+        },
+        commandId,
+        text: trimmed,
+        onTerminalError: (id, termErr) => markOptimisticFailed(id, formatSessionSendErrorMessage(termErr)),
+      });
+      addOptimisticUserMessage(trimmed, commandId);
+      scrollToBottom();
+      if (starterTimerRef.current !== null) window.clearTimeout(starterTimerRef.current);
+      starterTimerRef.current = window.setTimeout(() => {
+        starterTimerRef.current = null;
+        starterSendInFlightRef.current = false;
+      }, 600);
+      return true;
     }
   }, [addOptimisticUserMessage, connected, externalRelayOrigin, isStarterAllowed, markOptimisticFailed, scrollToBottom, serverId, sessionName, ws]);
   const starterSenderImplRef = useRef(handleStarterPrompt);
@@ -853,7 +897,7 @@ export function SessionPane({
               ...(meta?.extra ? { resendExtra: meta.extra } : {}),
               ...(meta?.queueAppend ? { queueAppend: true } : {}),
             });
-            if (meta?.commandId && meta.localFailure) {
+            if (meta?.commandId && meta.localFailure && isTerminalSessionSendError(meta.localFailure)) {
               markOptimisticFailed(meta.commandId, meta.localFailure);
             }
             scrollToBottom();

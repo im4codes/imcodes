@@ -21,6 +21,7 @@ import { __resetPrefCacheForTests } from '../../src/hooks/usePref.js';
 import { PREF_KEY_AUTO_DICTATE_ON_FOCUS } from '../../src/constants/prefs.js';
 import { setFileRelayUser } from '../../src/r2-relay-preference.js';
 import { loadAgyModelPreference } from '../../src/agy-model-preference.js';
+import { resetReconnectOutboxForTests } from '../../src/util/reconnect-send-outbox.js';
 
 if (!HTMLElement.prototype.scrollIntoView) {
   HTMLElement.prototype.scrollIntoView = vi.fn();
@@ -154,8 +155,8 @@ const {
 } = harnessState;
 
 describe('SessionControls', () => {
-  afterEach(() => setupSessionControlsAfterEach(__resetPrefCacheForTests));
-  beforeEach(() => setupSessionControlsBeforeEach());
+  afterEach(() => { resetReconnectOutboxForTests(); setupSessionControlsAfterEach(__resetPrefCacheForTests); });
+  beforeEach(() => { resetReconnectOutboxForTests(); setupSessionControlsBeforeEach(); });
 
   it('renders input and send button', () => {
     render(<SessionControls ws={makeWs() as any} activeSession={makeSession()} quickData={makeQuickData() as any} />);
@@ -1219,7 +1220,7 @@ describe('SessionControls', () => {
     const pointerDownCancelled = !fireEvent.pointerDown(sendBtn, { button: 0, cancelable: true });
     expect(pointerDownCancelled).toBe(true);
 
-    // Disconnected / uploading disables Send
+    // Disconnected keeps compact Send enabled so messages queue for auto-retry on reconnect
     view.rerender(
       <SessionControls
         ws={ws as any}
@@ -1229,7 +1230,7 @@ describe('SessionControls', () => {
         quickData={makeQuickData() as any}
       />,
     );
-    expect((view.container.querySelector('.btn-send-embedded-compact') as HTMLButtonElement).disabled).toBe(true);
+    expect((view.container.querySelector('.btn-send-embedded-compact') as HTMLButtonElement).disabled).toBe(false);
     view.rerender(
       <SessionControls
         ws={ws as any}

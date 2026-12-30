@@ -39,6 +39,14 @@ import { doesWsMatchTarget } from '../ws-target-guard.js';
 import { normalizeRelayOrigin } from '../multi-relay.js';
 import { buildTargetAccountKey, resolveStickyTargetAccountUserId, type StickyTargetAccountEntry } from '../stores/auth-scope.js';
 import { dispatchSessionSend } from '../session-send-transport.js';
+import {
+  markReconnectOutboxEntryHttpAccepted,
+  markReconnectOutboxEntryRetryable,
+} from '../util/reconnect-send-outbox.js';
+import {
+  formatSessionSendErrorMessage,
+  isTerminalSessionSendError,
+} from '../util/send-error-classification.js';
 import type { TerminalDiff, SessionInfo } from '../types.js';
 import type { AppliedSessionRestartState } from '@shared/session-restart-contract.js';
 import { doesTimelineEventMatchSessionInstance, type SessionSwitchBaseline, type SessionSwitchComparable } from '../session-state-updates.js';
@@ -582,8 +590,15 @@ export function SubSessionWindow({
         ...(resendExtra ?? {}),
         commandId: newCommandId,
       }, (err) => {
-        markOptimisticFailed(newCommandId, err instanceof Error ? err.message : String(err || 'Send failed'));
-      }, undefined, normalizedPropRelayOrigin !== undefined ? { externalRelayOrigin: normalizedPropRelayOrigin } : undefined);
+        markOptimisticFailed(newCommandId, formatSessionSendErrorMessage(err));
+      }, () => {
+        markReconnectOutboxEntryHttpAccepted(newCommandId);
+      }, {
+        ...(normalizedPropRelayOrigin !== undefined ? { externalRelayOrigin: normalizedPropRelayOrigin } : {}),
+        onTransientHttpFailure: () => {
+          markReconnectOutboxEntryRetryable(newCommandId);
+        },
+      });
       requestActiveTimelineRefreshAfterUserAction();
     } catch {
       return;
@@ -1556,7 +1571,7 @@ export function SubSessionWindow({
             ...(meta?.extra ? { resendExtra: meta.extra } : {}),
             ...(meta?.queueAppend ? { queueAppend: true } : {}),
           });
-          if (meta?.commandId && meta.localFailure) {
+          if (meta?.commandId && meta.localFailure && isTerminalSessionSendError(meta.localFailure)) {
             markOptimisticFailed(meta.commandId, meta.localFailure);
           }
           scrollToBottom();

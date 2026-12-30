@@ -8,6 +8,14 @@ import { StableSessionControls as SessionControls } from './StableSessionControl
 import type { UseQuickDataResult } from './QuickInputPanel.js';
 import type { WsClient } from '../ws-client.js';
 import { dispatchSessionSend } from '../session-send-transport.js';
+import {
+  markReconnectOutboxEntryHttpAccepted,
+  markReconnectOutboxEntryRetryable,
+} from '../util/reconnect-send-outbox.js';
+import {
+  formatSessionSendErrorMessage,
+  isTerminalSessionSendError,
+} from '../util/send-error-classification.js';
 import type { SessionInfo } from '../types.js';
 import { requestActiveTimelineRefreshAfterUserAction, useTimeline } from '../hooks/useTimeline.js';
 import { getActiveThinkingTs, getTailSessionStateInfo, hasActiveToolCall } from '../thinking-utils.js';
@@ -1483,8 +1491,15 @@ export function CloudDocsMainChatFloat({
         ...(resendExtra ?? {}),
         commandId: newCommandId,
       }, (err) => {
-        markOptimisticFailed(newCommandId, err instanceof Error ? err.message : String(err || 'Send failed'));
-      }, undefined, mainChat.externalRelayOrigin !== undefined ? { externalRelayOrigin: mainChat.externalRelayOrigin } : undefined);
+        markOptimisticFailed(newCommandId, formatSessionSendErrorMessage(err));
+      }, () => {
+        markReconnectOutboxEntryHttpAccepted(newCommandId);
+      }, {
+        ...(mainChat.externalRelayOrigin !== undefined ? { externalRelayOrigin: mainChat.externalRelayOrigin } : {}),
+        onTransientHttpFailure: () => {
+          markReconnectOutboxEntryRetryable(newCommandId);
+        },
+      });
       requestActiveTimelineRefreshAfterUserAction();
     } catch {
       return;
@@ -1698,7 +1713,7 @@ export function CloudDocsMainChatFloat({
                   ...(meta?.extra ? { resendExtra: meta.extra } : {}),
                   ...(meta?.queueAppend ? { queueAppend: true } : {}),
                 });
-                if (meta?.commandId && meta.localFailure) {
+                if (meta?.commandId && meta.localFailure && isTerminalSessionSendError(meta.localFailure)) {
                   markOptimisticFailed(meta.commandId, meta.localFailure);
                 }
                 chatScrollFnRef.current?.();

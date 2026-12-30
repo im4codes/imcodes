@@ -701,7 +701,16 @@ describe('SessionPane', () => {
     rejectHttp(new Error('503 service unavailable'));
     await Promise.resolve();
     await Promise.resolve();
-    expect(markOptimisticFailedMock).toHaveBeenCalledWith(nextCommandId, '503 service unavailable');
+    // Transient 503 stays pending in the reconnect outbox instead of flipping to red "!".
+    expect(markOptimisticFailedMock).not.toHaveBeenCalled();
+
+    // Terminal 403 rejection still marks failed cleanly.
+    sendSessionViaHttpMock.mockRejectedValueOnce(Object.assign(new Error('API 403: forbidden'), { status: 403 }));
+    props.onResendFailed?.('failed-http-cmd-403', 'retry forbidden');
+    const forbiddenCommandId = retryOptimisticMessageMock.mock.calls[1]?.[1];
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(markOptimisticFailedMock).toHaveBeenCalledWith(forbiddenCommandId, 'API 403: forbidden');
   });
 
   it('disables chat timeline bootstrap and optimistic bubbles for shell sessions', () => {

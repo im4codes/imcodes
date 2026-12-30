@@ -1147,4 +1147,35 @@ describe('SubSessionCard', () => {
       view.unmount();
     }
   });
+
+  it('keeps shell quick-input enabled when disconnected and queues sends for auto-retry without marking failed', async () => {
+    const ws = {
+      connected: false,
+      targetsServer: (id: string) => id === 'srv-1',
+      getExternalRelayOrigin: () => null,
+      sendSessionCommand: vi.fn(() => { throw new Error('WebSocket not connected'); }),
+      sendSessionCommandUrgent: vi.fn(() => { throw new Error('WebSocket not connected'); }),
+      subscribeTransportSession: vi.fn(),
+      unsubscribeTransportSession: vi.fn(),
+    } as any;
+    const view = render(
+      <SubSessionCard
+        sub={makeSubSession({ type: 'shell', runtimeType: 'process' } as any)}
+        serverId="srv-1"
+        ws={ws}
+        connected={false}
+        isOpen={false}
+        onOpen={vi.fn()}
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+      />,
+    );
+    const input = view.container.querySelector('.subcard-input') as HTMLInputElement;
+    expect(input).not.toBeNull();
+    expect(input.disabled).toBe(false);
+    input.value = 'ls -la';
+    fireEvent.keyDown(input, { key: 'Enter', isComposing: false });
+    expect(input.value).toBe('');
+    view.unmount();
+  });
 });

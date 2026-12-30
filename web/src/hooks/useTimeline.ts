@@ -1,5 +1,19 @@
 import { INCOGNITO_TIMELINE_PAYLOAD, isIncognitoSession } from '@shared/session-incognito-types.js';
 import { notifyRecentTopicsIfToolEvent } from '../recent-topic-navigation.js';
+import {
+  enqueueReconnectOutboxEntry,
+  flushReconnectOutboxForTarget,
+  hasReconnectOutboxEntry,
+  markReconnectOutboxEntryHttpAccepted,
+  markReconnectOutboxEntryRetryable,
+  registerReconnectOutboxWs,
+  settleReconnectOutboxEntry,
+  wakeReconnectOutboxEntriesForScope,
+} from '../util/reconnect-send-outbox.js';
+import {
+  formatSessionSendErrorMessage,
+  isTerminalSessionSendError,
+} from '../util/send-error-classification.js';
 import { doesWsMatchTarget } from '../ws-target-guard.js';
 import {
   DESKTOP_BACKGROUND_TRIM_HISTORY_TAIL,
@@ -1474,16 +1488,9 @@ export function __waitForLocalHistoryPruneForTests(cacheKey: string): Promise<vo
 // Total comfortable budget ~75s. We pick 90s so even worst-case retries
 // complete before the optimistic timeout marks the bubble as a generic
 // "timeout" failure (which would skip the retry path's specific reason).
-const OPTIMISTIC_TIMEOUT_MS = 90_000;
 const UNACKED_SILENCE_RETRY_MS = 6_000;
 const UNACKED_HTTP_FALLBACK_DELAY_MS = 8_000;
-const HTTP_FALLBACK_CONFIRM_MS = 8_000;
 const RECONNECT_UNACKED_REPLAY_DELAY_MS = 1_500;
-// Server-side ack reliability already retried the daemon for ~48s before
-// emitting ack_timeout. Give one short visible HTTP backfill chance to recover
-// a persisted echo, then fail the optimistic bubble so the user has a retry
-// exit instead of waiting for the generic 90s optimistic timer.
-const ACK_TIMEOUT_BACKFILL_GRACE_MS = 1_500;
 
 function formatOptimisticFailureReason(reason: AckFailureReason | 'timeout'): string {
   return reason === 'timeout' ? 'timeout' : localizedAckFailureReason(reason);
@@ -5581,6 +5588,16 @@ export function useTimeline(
   const sessionIdRef = useRef(sessionId);
   sessionIdRef.current = sessionId;
 
+  useEffect(() => {
+    if (!ws || !sessionId) return;
+    return registerReconnectOutboxWs({
+      externalRelayOrigin,
+      accountUserId: ws.getExplicitAccountUserId?.() ?? null,
+      serverId,
+      sessionName: sessionId,
+    }, ws);
+  }, [externalRelayOrigin, serverId, sessionId, ws]);
+
   // Map of commandId → optimistic eventId for O(1) lookup on command.ack / dedup.
   const optimisticIdsByCommandRef = useRef(new Map<string, string>());
   // Per-commandId timeout handle so we can flip perpetual-spinner entries to failed.
@@ -5602,7 +5619,9 @@ export function useTimeline(
   const autoRetryPayloadsRef = useRef(new Map<string, { text: string; extra: Record<string, unknown> }>());
 
   const rememberSettledCommandId = useCallback((commandId: string) => {
-    if (!commandId || settledCommandIdsRef.current.has(commandId)) return;
+    if (!commandId) return;
+    settleReconnectOutboxEntry(commandId);
+    if (settledCommandIdsRef.current.has(commandId)) return;
     settledCommandIdsRef.current.add(commandId);
     settledCommandOrderRef.current.push(commandId);
     while (settledCommandOrderRef.current.length > 500) {
@@ -5654,6 +5673,7 @@ export function useTimeline(
   const markOptimisticFailed = useCallback((commandId: string, error?: string) => {
     if (!commandId) return;
     if (settledCommandIdsRef.current.has(commandId)) return;
+    settleReconnectOutboxEntry(commandId);
     const trackedEventId = optimisticIdsByCommandRef.current.get(commandId);
     clearOptimisticTimer(commandId);
     clearAutoRetryState(commandId);
@@ -5725,14 +5745,13 @@ export function useTimeline(
    * user doesn't see flicker between "❌" and "↻". The optimistic 90s timer
    * (separate) is the ultimate safety net if every retry is silently dropped.
    */
-  const armHttpFallbackConfirmation = useCallback((commandId: string, failureText: string) => {
+  const armHttpFallbackConfirmation = useCallback((commandId: string, _failureText: string) => {
     clearOptimisticTimer(commandId);
+    markReconnectOutboxEntryHttpAccepted(commandId);
     fireHttpBackfillRef.current(1_000, { phase: 'refresh', cooldownMs: 1_500 });
-    const confirmTimer = setTimeout(() => {
-      markOptimisticFailed(commandId, failureText);
-    }, HTTP_FALLBACK_CONFIRM_MS);
-    optimisticTimersRef.current.set(commandId, confirmTimer);
-  }, [clearOptimisticTimer, markOptimisticFailed]);
+    // Keep the bubble pending (no red "!") while waiting for the socket/backfill
+    // to confirm delivery; reconnect replay reconciles it idempotently by commandId.
+  }, [clearOptimisticTimer]);
 
   const scheduleAutoRetry = useCallback((
     commandId: string,
@@ -5772,6 +5791,19 @@ export function useTimeline(
       markOptimisticFailed(commandId, formatOptimisticFailureReason(reasonStr));
       return;
     }
+    const normRetryText = normalizeForEcho(text);
+    if (normRetryText && eventsRef.current.some((candidate) => (
+      candidate.eventId !== eventId
+      && candidate.type === 'user.message'
+      && !isLocalOptimisticUserMessage(candidate)
+      && !candidate.payload.pending
+      && !candidate.payload.failed
+      && normalizeForEcho(String(candidate.payload.text ?? '')) === normRetryText
+    ))) {
+      removeOptimisticMessage(commandId);
+      rememberSettledCommandId(commandId);
+      return;
+    }
     // Auto-retry replays the ORIGINAL send verbatim: `eventExtra` (from the
     // failed event's `_resendExtra`) already carries the alias A′ map resolved
     // when the user first composed the message, so this path never re-resolves
@@ -5782,10 +5814,11 @@ export function useTimeline(
 
     const attempts = autoRetryAttemptsRef.current.get(commandId) ?? 0;
 
-    // Exhausted WS retries → HTTP fallback (one shot), then mark failed.
+    // Exhausted WS retries → HTTP fallback (one shot). Transient failures stay
+    // pending in the reconnect outbox and NEVER flip to red "!".
     if (attempts >= CLIENT_RETRY_MAX_ATTEMPTS) {
       if (!serverId) {
-        markOptimisticFailed(commandId, formatOptimisticFailureReason(reasonStr));
+        markReconnectOutboxEntryRetryable(commandId);
         return;
       }
       // Bump beyond CLIENT_RETRY_MAX_ATTEMPTS so a duplicate command.failed
@@ -5802,11 +5835,16 @@ export function useTimeline(
         serverId,
         httpPayload,
         wsRef.current?.getExplicitAccountUserId?.(),
+        ...(externalRelayOrigin ? [externalRelayOrigin] : []),
       ).then(() => {
         if (settledCommandIdsRef.current.has(commandId)) return;
         armHttpFallbackConfirmation(commandId, formatOptimisticFailureReason(reasonStr));
-      }).catch(() => {
-        markOptimisticFailed(commandId, formatOptimisticFailureReason(reasonStr));
+      }).catch((httpErr) => {
+        if (isTerminalSessionSendError(httpErr)) {
+          markOptimisticFailed(commandId, formatSessionSendErrorMessage(httpErr));
+          return;
+        }
+        markReconnectOutboxEntryRetryable(commandId);
       });
       return;
     }
@@ -5920,18 +5958,23 @@ export function useTimeline(
             return;
           }
           if (!serverId) {
-            markOptimisticFailed(commandId, 'timeout');
+            markReconnectOutboxEntryRetryable(commandId);
             return;
           }
           void sendSessionViaHttpOptionalScope(
             serverId,
             { sessionName: targetSessionId, text, commandId, ...resendExtra },
             wsRef.current?.getExplicitAccountUserId?.(),
+            ...(externalRelayOrigin ? [externalRelayOrigin] : []),
           ).then(() => {
             if (settledCommandIdsRef.current.has(commandId)) return;
             armHttpFallbackConfirmation(commandId, 'timeout');
-          }).catch(() => {
-            markOptimisticFailed(commandId, 'timeout');
+          }).catch((httpErr) => {
+            if (isTerminalSessionSendError(httpErr)) {
+              markOptimisticFailed(commandId, formatSessionSendErrorMessage(httpErr));
+              return;
+            }
+            markReconnectOutboxEntryRetryable(commandId);
           });
         }, UNACKED_HTTP_FALLBACK_DELAY_MS);
         silenceRetryTimersRef.current.set(commandId, httpTimer);
@@ -5939,50 +5982,75 @@ export function useTimeline(
       }
 
       // WS unavailable or threw — skip directly to HTTP fallback (same commandId).
+      // Transient failures stay pending in the reconnect outbox until recovery.
       if (serverId) {
         void sendSessionViaHttpOptionalScope(
           serverId,
           { sessionName: targetSessionId, text, commandId, ...resendExtra },
           wsRef.current?.getExplicitAccountUserId?.(),
+          ...(externalRelayOrigin ? [externalRelayOrigin] : []),
         ).then(() => {
           if (settledCommandIdsRef.current.has(commandId)) return;
           armHttpFallbackConfirmation(commandId, localizedAckFailureReason('daemon_offline'));
-        }).catch(() => {
-          markOptimisticFailed(commandId, localizedAckFailureReason('daemon_offline'));
+        }).catch((httpErr) => {
+          if (isTerminalSessionSendError(httpErr)) {
+            markOptimisticFailed(commandId, formatSessionSendErrorMessage(httpErr));
+            return;
+          }
+          markReconnectOutboxEntryRetryable(commandId);
         });
+      } else {
+        markReconnectOutboxEntryRetryable(commandId);
       }
     }, Math.max(0, delayMs));
     silenceRetryTimersRef.current.set(commandId, timer);
-  }, [armHttpFallbackConfirmation, clearSilenceRetryTimer, markOptimisticFailed, serverId]);
+  }, [armHttpFallbackConfirmation, clearSilenceRetryTimer, externalRelayOrigin, markOptimisticFailed, serverId]);
 
   const scheduleReconnectUnackedReplay = useCallback(() => {
     const targetSessionId = sessionIdRef.current;
-    if (!targetSessionId) return;
     if (reconnectReplayTimerRef.current) clearTimeout(reconnectReplayTimerRef.current);
     reconnectReplayTimerRef.current = setTimeout(() => {
       reconnectReplayTimerRef.current = null;
-      if (sessionIdRef.current !== targetSessionId) return;
+      const wsClient = wsRef.current;
+      void flushReconnectOutboxForTarget({
+        externalRelayOrigin,
+        accountUserId: wsClient?.getExplicitAccountUserId?.(),
+        serverId,
+      }, {
+        force: true,
+        ws: wsClient,
+      });
+      if (!targetSessionId || sessionIdRef.current !== targetSessionId) return;
       const current = getSharedTimelineBase(cacheKeyRef.current, eventsRef.current, MAX_MEMORY_EVENTS);
-      for (const event of current) {
-        if (!isLocalOptimisticUserMessage(event)) continue;
-        if (event.payload.pending !== true || event.payload.acked === true || event.payload.failed === true) continue;
+      const pendingEvents = current
+        .filter((event) => (
+          isLocalOptimisticUserMessage(event)
+          && event.payload.pending === true
+          && event.payload.acked !== true
+          && event.payload.failed !== true
+        ))
+        .sort((a, b) => (a.ts ?? 0) - (b.ts ?? 0));
+      for (const event of pendingEvents) {
         const cmdId = typeof event.payload.commandId === 'string' ? event.payload.commandId : '';
         if (!cmdId || settledCommandIdsRef.current.has(cmdId)) continue;
         if (!optimisticIdsByCommandRef.current.has(cmdId)) {
           optimisticIdsByCommandRef.current.set(cmdId, event.eventId);
         }
+        // Outbox entries were just flushed synchronously in strict FIFO order above.
+        if (hasReconnectOutboxEntry(cmdId)) continue;
         if (autoRetryTimersRef.current.has(cmdId)) continue;
         clearSilenceRetryTimer(cmdId);
         autoRetryAttemptsRef.current.delete(cmdId);
         scheduleAutoRetry(cmdId, targetSessionId, 'daemon_offline');
       }
     }, RECONNECT_UNACKED_REPLAY_DELAY_MS);
-  }, [clearSilenceRetryTimer, scheduleAutoRetry]);
+  }, [clearSilenceRetryTimer, externalRelayOrigin, scheduleAutoRetry, serverId]);
 
   // Remove an optimistic entry entirely — used by the retry button so the retry
   // doesn't leave behind the failed bubble (the fresh send re-renders it).
   const removeOptimisticMessage = useCallback((commandId: string) => {
     if (!commandId) return;
+    settleReconnectOutboxEntry(commandId);
     const eventId = optimisticIdsByCommandRef.current.get(commandId);
     optimisticIdsByCommandRef.current.delete(commandId);
     clearOptimisticTimer(commandId);
@@ -6092,6 +6160,7 @@ export function useTimeline(
     // echo) the only path that writes to `settledCommandIdsRef` — the
     // intended terminal-state semantic.
     if (settledCommandIdsRef.current.has(commandId)) return;
+    settleReconnectOutboxEntry(commandId);
     const trackedEventId = optimisticIdsByCommandRef.current.get(commandId);
     const clearPending = options?.clearPending === true || isDelegationOptimisticCommand(commandId);
     clearOptimisticTimer(commandId);
@@ -6187,6 +6256,7 @@ export function useTimeline(
     },
   ) => {
     if (!sessionId || !oldCommandId || !newCommandId) return;
+    settleReconnectOutboxEntry(oldCommandId);
     const eventId = optimisticIdsByCommandRef.current.get(oldCommandId);
     optimisticIdsByCommandRef.current.delete(oldCommandId);
     clearOptimisticTimer(oldCommandId);
@@ -6194,10 +6264,24 @@ export function useTimeline(
     optimisticIdsByCommandRef.current.set(newCommandId, eventId ?? `${OPTIMISTIC_EVENT_ID_PREFIX}${sessionId}:${newCommandId}`);
     clearOptimisticTimer(newCommandId);
     clearAutoRetryState(newCommandId);
-    const timer = setTimeout(() => {
-      markOptimisticFailed(newCommandId, 'timeout');
-    }, OPTIMISTIC_TIMEOUT_MS);
-    optimisticTimersRef.current.set(newCommandId, timer);
+    enqueueReconnectOutboxEntry({
+      scope: {
+        externalRelayOrigin,
+        accountUserId: wsRef.current?.getExplicitAccountUserId?.() ?? null,
+        serverId,
+        sessionName: sessionId,
+      },
+      commandId: newCommandId,
+      text,
+      extra: opts?.resendExtra,
+      attachments: opts?.attachments,
+      // Parked until reconnect, browser 'online', unmount, or transient HTTP failure
+      // so armSilenceRetryTimer/scheduleAutoRetry remain the sole live timer driver.
+      initialNextRetryAtMs: Number.POSITIVE_INFINITY,
+      onTerminalError: (id, err) => {
+        markOptimisticFailed(id, formatSessionSendErrorMessage(err));
+      },
+    });
 
     setEvents((prev) => {
       const base = getSharedTimelineBase(cacheKeyRef.current, prev, MAX_MEMORY_EVENTS);
@@ -6314,13 +6398,27 @@ export function useTimeline(
       optimisticIdsByCommandRef.current.set(commandId, optimisticId);
       clearOptimisticTimer(commandId);
       clearSilenceRetryTimer(commandId);
-      // Arm both the bounded hard timeout and the silence-replay watchdog for every send
-      // (including Append mode BEFORE daemon receipt/queue confirmation so lost Append frames
-      // don't spin forever; once `command.ack accepted` or `queued` lands, timers clear).
-      const timer = setTimeout(() => {
-        markOptimisticFailed(commandId, 'timeout');
-      }, OPTIMISTIC_TIMEOUT_MS);
-      optimisticTimersRef.current.set(commandId, timer);
+      // Track in the durable client reconnect outbox so transient disconnects,
+      // offline durations (>90s), and session switches never swallow the send
+      // or flip it to a red "!". Only genuine terminal errors mark failed.
+      enqueueReconnectOutboxEntry({
+        scope: {
+          externalRelayOrigin,
+          accountUserId: wsRef.current?.getExplicitAccountUserId?.() ?? null,
+          serverId,
+          sessionName: sessionId,
+        },
+        commandId,
+        text,
+        extra: opts?.resendExtra,
+        attachments: opts?.attachments,
+        // Parked until reconnect, browser 'online', unmount, or transient HTTP failure
+        // so armSilenceRetryTimer/scheduleAutoRetry remain the sole live timer driver.
+        initialNextRetryAtMs: Number.POSITIVE_INFINITY,
+        onTerminalError: (id, err) => {
+          markOptimisticFailed(id, formatSessionSendErrorMessage(err));
+        },
+      });
     }
     const payload: Record<string, unknown> = { text, pending: true, ...(cacheKeyRef.current && isCacheKeyIncognito(cacheKeyRef.current) ? INCOGNITO_TIMELINE_PAYLOAD : {}) };
     if (commandId) payload.commandId = commandId;
@@ -9462,33 +9560,24 @@ export function useTimeline(
           ? reason
           : 'daemon_offline';
         if (reasonStr === 'ack_timeout') {
-          // ack_timeout means the server already retried 5x with the daemon
-          // connected — further client retries won't help, but the message
-          // MAY have actually landed and the ack got lost. Fire one short
-          // HTTP backfill grace window to recover a persisted echo; if it
-          // does not arrive, mark the bubble failed/ retryable instead of
-          // leaving the user staring at a long-running pending spinner.
+          // ack_timeout can happen across transient reconnect flaps; do NOT
+          // flip the bubble to red "!". Keep pending, fire a backfill check,
+          // and auto-retry with the same commandId once connectivity recovers.
           fireHttpBackfillRef.current(0, { phase: 'refresh', visible: true });
-          clearOptimisticTimer(commandId);
-          const timer = setTimeout(() => {
-            markOptimisticFailed(commandId, localizedAckFailureReason('ack_timeout'));
-          }, ACK_TIMEOUT_BACKFILL_GRACE_MS);
-          optimisticTimersRef.current.set(commandId, timer);
+          const retrySessionName = failedSession ?? sessionId;
+          scheduleAutoRetry(commandId, retrySessionName, 'ack_timeout');
           return;
         }
-        // daemon_offline / daemon_error → WS retry chain → HTTP fallback → fail.
-        // The bubble stays pending the whole time so the user doesn't see
-        // a "fail then succeed" flicker.
+        // daemon_offline / daemon_error → WS retry chain → HTTP fallback (stay pending on transient error).
         const retrySessionName = failedSession ?? sessionId;
         scheduleAutoRetry(commandId, retrySessionName, reasonStr);
       }
 
-      // ── daemon.online / daemon.offline: purely advisory status signals.
-      //    DAEMON_MSG.RECONNECTED / .DISCONNECTED already drive terminal
-      //    subscription state; these new signals exist for future UI polish
-      //    (e.g. status badge reflecting the grace window) without mutating
-      //    any optimistic bubble state here. ──
-      if (msg.type === MSG_DAEMON_ONLINE || msg.type === MSG_DAEMON_OFFLINE) {
+      if (msg.type === MSG_DAEMON_ONLINE) {
+        scheduleReconnectUnackedReplay();
+        return;
+      }
+      if (msg.type === MSG_DAEMON_OFFLINE) {
         return;
       }
     };
@@ -9500,7 +9589,7 @@ export function useTimeline(
     // timeline/terminal frames remain exact-session routed.
     const unsubGlobal = hasSessionRouting ? ws.onMessage((msg) => {
       if (!isSubscriptionCurrent()) return;
-      if (msg.type === DAEMON_MSG.RECONNECTED) {
+      if (msg.type === DAEMON_MSG.RECONNECTED || msg.type === MSG_DAEMON_ONLINE) {
         handler(msg);
       } else if (
         msg.type === 'session.event'
@@ -9552,8 +9641,16 @@ export function useTimeline(
       clearTerminalTailIdleReconcile();
       reconnectRefreshInFlightRef.current = false;
       httpBackfillInFlightRef.current = createHttpBackfillCountState();
+      if (sessionId) {
+        wakeReconnectOutboxEntriesForScope({
+          externalRelayOrigin,
+          accountUserId: wsRef.current?.getExplicitAccountUserId?.() ?? null,
+          serverId,
+          sessionName: sessionId,
+        }, 1_000);
+      }
     };
-  }, [cacheKey, clearForwardHistoryTimeout, clearHttpBackfillTimer, clearTerminalTailIdleReconcile, sessionId]);
+  }, [cacheKey, clearForwardHistoryTimeout, clearHttpBackfillTimer, clearTerminalTailIdleReconcile, externalRelayOrigin, serverId, sessionId]);
 
   // Re-hydrate / expire cached or restored `pending: true` optimistic bubbles
   // across session switches, remounts, or page reloads so no bubble ever
@@ -9588,19 +9685,37 @@ export function useTimeline(
       }
 
       const age = Math.max(0, now - event.ts);
-      if (!cmdId || age >= OPTIMISTIC_TIMEOUT_MS) {
+      if (!cmdId) {
         expireEventIds.add(event.eventId);
-        if (cmdId) rememberSettledCommandId(cmdId);
         continue;
       }
 
       if (!optimisticIdsByCommandRef.current.has(cmdId)) {
         optimisticIdsByCommandRef.current.set(cmdId, event.eventId);
         clearOptimisticTimer(cmdId);
-        const timeoutTimer = setTimeout(() => {
-          markOptimisticFailed(cmdId, 'timeout');
-        }, Math.max(0, OPTIMISTIC_TIMEOUT_MS - age));
-        optimisticTimersRef.current.set(cmdId, timeoutTimer);
+        // Re-hydrate into the durable reconnect outbox instead of expiring to
+        // red "!" after 90s offline — deliver automatically once reconnected.
+        enqueueReconnectOutboxEntry({
+          scope: {
+            externalRelayOrigin,
+            accountUserId: wsRef.current?.getExplicitAccountUserId?.() ?? null,
+            serverId,
+            sessionName: sessionId,
+          },
+          commandId: cmdId,
+          text: String(event.payload.text ?? ''),
+          extra: event.payload._resendExtra && typeof event.payload._resendExtra === 'object'
+            ? (event.payload._resendExtra as Record<string, unknown>)
+            : undefined,
+          attachments: Array.isArray(event.payload.attachments)
+            ? (event.payload.attachments as Array<Record<string, unknown>>)
+            : undefined,
+          queuedAtMs: event.ts,
+          initialNextRetryAtMs: Number.POSITIVE_INFINITY,
+          onTerminalError: (id, err) => {
+            markOptimisticFailed(id, formatSessionSendErrorMessage(err));
+          },
+        });
         armSilenceRetryTimer(cmdId, sessionId, Math.max(0, UNACKED_SILENCE_RETRY_MS - age));
       }
     }

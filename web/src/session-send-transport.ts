@@ -1,5 +1,6 @@
 import { sendSessionViaHttp } from './api.js';
 import { normalizeRelayOrigin } from './multi-relay.js';
+import { isTerminalSessionSendError } from './util/send-error-classification.js';
 import type { WsClient } from './ws-client.js';
 import { doesWsMatchTarget } from './ws-target-guard.js';
 
@@ -11,6 +12,12 @@ export interface DispatchSessionSendOptions {
   externalRelayOrigin?: string | null;
   /** Explicit companion account scope for HTTP fallback when `ws` is absent. */
   accountUserId?: string | null;
+  /**
+   * When supplied, transient connectivity/offline HTTP fallback errors are
+   * routed here instead of `onHttpFailure`, keeping genuine terminal errors
+   * (400/401/403/404/413/422, target mismatch) on `onHttpFailure`.
+   */
+  onTransientHttpFailure?: (err: unknown) => void;
 }
 
 /**
@@ -49,6 +56,13 @@ export function dispatchSessionSend(
   const targetExternalRelayOrigin = options?.externalRelayOrigin !== undefined
     ? (options.externalRelayOrigin ? normalizeRelayOrigin(options.externalRelayOrigin) : null)
     : undefined;
+  const routeHttpFailure = (httpErr: unknown) => {
+    if (options?.onTransientHttpFailure && !isTerminalSessionSendError(httpErr)) {
+      options.onTransientHttpFailure(httpErr);
+      return;
+    }
+    onHttpFailure?.(httpErr);
+  };
   if (ws) {
     if (!doesWsMatchTarget(ws, serverId, targetExternalRelayOrigin)) {
       throw new Error('WebSocket target server mismatch');
@@ -74,9 +88,7 @@ export function dispatchSessionSend(
         () => {
           onHttpSuccess?.();
         },
-        (httpErr) => {
-          onHttpFailure?.(httpErr);
-        },
+        routeHttpFailure,
       );
       return 'http';
     }
@@ -93,9 +105,7 @@ export function dispatchSessionSend(
     () => {
       onHttpSuccess?.();
     },
-    (httpErr) => {
-      onHttpFailure?.(httpErr);
-    },
+    routeHttpFailure,
   );
   return 'http';
 }
