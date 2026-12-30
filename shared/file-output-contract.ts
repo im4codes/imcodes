@@ -45,7 +45,7 @@ export const FILE_OUTPUT_CONTRACT = Object.freeze({
  * so it is safe to embed in shell/TOML prompts and keeps contract-id counts exact.
  */
 export const FILE_OUTPUT_MANDATORY_RULE =
-  'MANDATORY: In every user-visible text (including 1-line heads-up, status updates, parenthetical notes, summaries, and later turns), every mention of any created, edited, sent, or referenced local file, image, video, doc, or report MUST be a full-absolute-path Markdown link [display name](/absolute/full/path) (wrap spaces/parentheses in <...>; resolve relative paths against the workspace). NEVER emit a bare filename, relative path, unlinked filename, parenthetical shorthand, or inline-code filename/path with an extension--IM.codes auto-parses them as preview cards and shows preview unavailable without the full absolute path. For multiple concrete files, link each file separately with its own full absolute path; when speaking generically about a slot/type without linking a concrete file, describe it in plain words with no filename or extension. Cloud Docs still strictly use [CloudDoc: <name> | id=<docId>].';
+  'MANDATORY: In all user-visible text (1-line heads-up, status updates, parentheticals, later turns), link every local file mention as [display name](/absolute/full/path) (use <...> for spaces/parens; resolve relative paths against workspace). Link each concrete file separately. NEVER emit bare, relative, inline-code, or parenthetical filenames with extensions--IM.codes parses them as preview unavailable cards. Describe generic slots without filename or extension. Cloud Docs use [CloudDoc: <name> | id=<docId>].';
 
 export const CLOUD_DOC_OUTPUT_CONTRACT = Object.freeze({
   contractId: CLOUD_DOC_OUTPUT_CONTRACT_ID,

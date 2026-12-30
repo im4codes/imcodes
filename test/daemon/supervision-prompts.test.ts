@@ -86,12 +86,14 @@ describe('supervision prompts', () => {
     expect(FILE_OUTPUT_MANDATORY_RULE).not.toContain(FILE_OUTPUT_CONTRACT_ID);
     expect(FILE_OUTPUT_MANDATORY_RULE).not.toMatch(/["'%!\\^\r\n]/);
     expect(FILE_OUTPUT_MANDATORY_RULE).toContain('1-line heads-up');
-    expect(FILE_OUTPUT_MANDATORY_RULE).toContain('parenthetical notes');
-    expect(FILE_OUTPUT_MANDATORY_RULE).toContain('inline-code filename/path with an extension');
-    expect(FILE_OUTPUT_MANDATORY_RULE).toContain('link each file separately with its own full absolute path');
-    expect(FILE_OUTPUT_MANDATORY_RULE).toContain('no filename or extension');
+    expect(FILE_OUTPUT_MANDATORY_RULE).toContain('parentheticals');
+    expect(FILE_OUTPUT_MANDATORY_RULE).toContain('inline-code');
+    expect(FILE_OUTPUT_MANDATORY_RULE).toContain('Link each concrete file separately');
+    expect(FILE_OUTPUT_MANDATORY_RULE).toContain('without filename or extension');
+    expect(FILE_OUTPUT_MANDATORY_RULE).toContain('preview unavailable');
     expect(FILE_OUTPUT_MANDATORY_RULE).toContain('[display name](/absolute/full/path)');
     expect(FILE_OUTPUT_MANDATORY_RULE).toContain('[CloudDoc: <name> | id=<docId>]');
+    expect(FILE_OUTPUT_MANDATORY_RULE.length).toBeLessThanOrEqual(530);
     expect(buildCloudDocOutputContract()).toContain('[CloudDoc: <name> | id=<docId>]');
     expect(buildRemoteDesktopOutputContract()).toContain('[RemoteDesktop: <name> | id=<id>]');
 
