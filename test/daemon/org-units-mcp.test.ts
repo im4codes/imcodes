@@ -109,23 +109,26 @@ describe('org_units_manage MCP tool', () => {
 
   it('supports dispatch_task, report_dispatch, and list_dispatches with sticky ?serverId= and envelope', async () => {
     const calls: Array<{ url: string; method: string; body?: Record<string, unknown> }> = [];
+    let createdRow: Record<string, unknown> | null = null;
     const fetchImpl = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
       const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
       calls.push({ url: String(url), method: init?.method ?? 'GET', body });
       if (String(url).includes('/api/org-dispatches') && init?.method === 'POST' && !String(url).includes('/delivered')) {
+        createdRow = {
+          id: 'odisp_1',
+          dispatchId: body?.dispatchId ?? 'od_1',
+          fromUnitId: body?.fromUnitId ?? null,
+          targetUnitId: body?.targetUnitId ?? 'u_eng',
+          title: body?.title ?? 'Ship feature',
+          status: 'dispatched',
+          deliveredAt: null,
+        };
         return new Response(JSON.stringify({
-          dispatch: {
-            id: 'odisp_1',
-            dispatchId: body?.dispatchId ?? 'od_1',
-            fromUnitId: body?.fromUnitId ?? null,
-            targetUnitId: body?.targetUnitId ?? 'u_eng',
-            title: body?.title ?? 'Ship feature',
-            status: 'dispatched',
-          },
+          dispatch: createdRow,
           reused: false,
         }), { status: 201, headers: { 'Content-Type': 'application/json' } });
       }
-      return new Response(JSON.stringify({ dispatch: { status: 'completed' }, dispatches: [] }), {
+      return new Response(JSON.stringify({ dispatch: { status: 'completed' }, dispatches: createdRow ? [createdRow] : [] }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
       });
@@ -137,7 +140,7 @@ describe('org_units_manage MCP tool', () => {
       fromUnitId: 'u_ceo',
       targetUnitId: 'u_eng',
       title: 'Ship feature',
-    }, { endpoint, fetchImpl });
+    }, { endpoint, fetchImpl, pendingAckStore: createInMemoryOrgDispatchPendingAckStore() });
     expect(dispRes.status).toBe('ok');
     expect(String(dispRes.envelope)).toContain('IMCODES_ORG_DISPATCH_START');
     expect(String(dispRes.envelope)).toContain('od_1');
@@ -159,12 +162,12 @@ describe('org_units_manage MCP tool', () => {
     }, { endpoint, fetchImpl });
     expect(listRes.status).toBe('ok');
 
-    expect(calls.map((c) => c.method)).toEqual(['POST', 'POST', 'PATCH', 'GET']);
+    expect(calls.map((c) => c.method)).toEqual(['POST', 'GET', 'POST', 'PATCH', 'GET']);
     for (const c of calls) {
       expect(c.url).toContain('serverId=srv-test');
       expect(c.url).toContain('/api/org-dispatches');
     }
-    expect(calls[1]!.url).toContain('/od_1/delivered');
+    expect(calls[2]!.url).toContain('/od_1/delivered');
   });
 
   it('drives registered org_units_manage schema end-to-end: auto coordinates, local/collab delivery, failure retry, already-delivered skip, duplicate receipt', async () => {
@@ -844,16 +847,14 @@ describe('org_units_manage MCP tool', () => {
       // 3. Target department deleted DURING Step 1 create wait -> re-reads snapshot and returns target_missing (0 sends).
       let liveSnap: OrgUnitTreeSnapshot = { ...baseSnap };
       let delDuringWaitSends = 0;
+      const waitRow = { id: 'row_wait', dispatchId: 'od_wait', targetUnitId: 'u_eng', targetServerId: 'srv-test', targetSessionKey: 'deck_eng', title: 'Wait', status: 'dispatched', deliveredAt: null };
       const waitFetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
         if ((init?.method ?? 'GET') === 'POST') {
           // Mutate snapshot BEFORE create response returns.
           liveSnap = { ...liveSnap, version: 2, units: [unitCeo] };
-          return new Response(JSON.stringify({
-            dispatch: { id: 'row_wait', dispatchId: 'od_wait', targetUnitId: 'u_eng', targetServerId: 'srv-test', targetSessionKey: 'deck_eng', title: 'Wait', status: 'dispatched', deliveredAt: null },
-            reused: false,
-          }), { status: 201, headers: { 'Content-Type': 'application/json' } });
+          return new Response(JSON.stringify({ dispatch: waitRow, reused: false }), { status: 201, headers: { 'Content-Type': 'application/json' } });
         }
-        return new Response(JSON.stringify({ dispatches: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        return new Response(JSON.stringify({ dispatches: [waitRow] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
       }) as unknown as typeof fetch;
       const delWaitRes = await invokeOrgUnitsManage(
         { action: ORG_UNIT_MCP_ACTIONS.DISPATCH_TASK, dispatch: { dispatchId: 'od_wait', targetUnitId: 'u_eng', title: 'Wait' } },
@@ -868,6 +869,178 @@ describe('org_units_manage MCP tool', () => {
       );
       expect(delWaitRes.deliveryStatus).toBe('target_missing');
       expect(delDuringWaitSends).toBe(0);
+
+      // 4. Delayed 201 response (200 reused finishes delivery & ACK first) -> 201 re-reads GET and skips re-send.
+      const row201: Record<string, unknown> = {
+        id: 'row_201_late',
+        dispatchId: 'od_201_late',
+        targetUnitId: 'u_eng',
+        targetServerId: 'srv-test',
+        targetSessionKey: 'deck_eng',
+        title: 'Late 201',
+        status: 'dispatched',
+        deliveredAt: null,
+      };
+      let late201Posts = 0;
+      let release201!: () => void;
+      const gate201 = new Promise<void>((r) => { release201 = r; });
+      const late201Fetch = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+        const u = String(url);
+        const method = init?.method ?? 'GET';
+        if (method === 'GET') {
+          return new Response(JSON.stringify({ dispatches: [{ ...row201 }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (method === 'POST' && u.includes('/delivered')) {
+          row201.deliveredAt = 6000;
+          return new Response(JSON.stringify({ dispatch: { ...row201 } }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        late201Posts += 1;
+        if (late201Posts === 1) {
+          const stale201 = { ...row201, deliveredAt: null };
+          await gate201;
+          return new Response(JSON.stringify({ dispatch: stale201, reused: false }), { status: 201, headers: { 'Content-Type': 'application/json' } });
+        }
+        return new Response(JSON.stringify({ dispatch: { ...row201, deliveredAt: null }, reused: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }) as unknown as typeof fetch;
+      let late201Sends = 0;
+      const late201Store = createInMemoryOrgDispatchPendingAckStore();
+      const first201 = invokeOrgUnitsManage(
+        { action: ORG_UNIT_MCP_ACTIONS.DISPATCH_TASK, dispatch: { dispatchId: 'od_201_late', targetUnitId: 'u_eng', title: 'Late 201' } },
+        { endpoint, fetchImpl: late201Fetch, pendingAckStore: late201Store, callerSessionName: 'deck_a', resolveLocalOrgUnitsSnapshot: () => baseSnap, deliverLocalMessage: async () => { late201Sends += 1; return { ok: true }; } },
+      );
+      const second200 = invokeOrgUnitsManage(
+        { action: ORG_UNIT_MCP_ACTIONS.DISPATCH_TASK, dispatch: { dispatchId: 'od_201_late', targetUnitId: 'u_eng', title: 'Late 201' } },
+        { endpoint, fetchImpl: late201Fetch, pendingAckStore: late201Store, callerSessionName: 'deck_b', resolveLocalOrgUnitsSnapshot: () => baseSnap, deliverLocalMessage: async () => { late201Sends += 1; return { ok: true }; } },
+      );
+      expect((await second200).deliveryStatus).toBe('delivered');
+      release201();
+      expect((await first201).deliveryStatus).toBe('already_delivered');
+      expect(late201Sends).toBe(1);
+
+      // 5. GET returning 503 or empty list fails closed (0 sends).
+      let failGetMode: '503' | 'empty' = '503';
+      let failGetSends = 0;
+      const failGetFetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+        if ((init?.method ?? 'GET') === 'GET') {
+          if (failGetMode === '503') {
+            return new Response(JSON.stringify({ error: 'down' }), { status: 503, headers: { 'Content-Type': 'application/json' } });
+          }
+          return new Response(JSON.stringify({ dispatches: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        return new Response(JSON.stringify({
+          dispatch: { id: 'row_getfail', dispatchId: 'od_getfail', targetUnitId: 'u_eng', targetServerId: 'srv-test', targetSessionKey: 'deck_eng', title: 'Fail GET', status: 'dispatched', deliveredAt: null },
+          reused: true,
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }) as unknown as typeof fetch;
+      const g503 = await invokeOrgUnitsManage(
+        { action: ORG_UNIT_MCP_ACTIONS.DISPATCH_TASK, dispatch: { dispatchId: 'od_getfail', targetUnitId: 'u_eng', title: 'Fail GET' } },
+        { endpoint, fetchImpl: failGetFetch, pendingAckStore: createInMemoryOrgDispatchPendingAckStore(), callerSessionName: 'deck_ceo', resolveLocalOrgUnitsSnapshot: () => baseSnap, deliverLocalMessage: async () => { failGetSends += 1; return { ok: true }; } },
+      );
+      expect(g503.errorCode).toBe('org_dispatch_state_check_failed');
+      failGetMode = 'empty';
+      const gEmpty = await invokeOrgUnitsManage(
+        { action: ORG_UNIT_MCP_ACTIONS.DISPATCH_TASK, dispatch: { dispatchId: 'od_getfail', targetUnitId: 'u_eng', title: 'Fail GET' } },
+        { endpoint, fetchImpl: failGetFetch, pendingAckStore: createInMemoryOrgDispatchPendingAckStore(), callerSessionName: 'deck_ceo', resolveLocalOrgUnitsSnapshot: () => baseSnap, deliverLocalMessage: async () => { failGetSends += 1; return { ok: true }; } },
+      );
+      expect(gEmpty.errorCode).toBe('org_dispatch_state_check_failed');
+      expect(failGetSends).toBe(0);
+
+      // 6. Local pendingStore.set throws ENOSPC after send succeeds while server is healthy -> STILL ACKs immediately; retry after head swap sends 0 more times.
+      const enospcRow: Record<string, unknown> = {
+        id: 'row_enospc',
+        dispatchId: 'od_enospc',
+        targetUnitId: 'u_eng',
+        targetServerId: 'srv-test',
+        targetSessionKey: 'deck_eng',
+        title: 'ENOSPC',
+        status: 'dispatched',
+        deliveredAt: null,
+      };
+      const enospcFetch = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+        const u = String(url);
+        const method = init?.method ?? 'GET';
+        if (method === 'GET') {
+          return new Response(JSON.stringify({ dispatches: [{ ...enospcRow }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (method === 'POST' && u.includes('/delivered')) {
+          enospcRow.deliveredAt = 7000;
+          return new Response(JSON.stringify({ dispatch: { ...enospcRow } }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        return new Response(JSON.stringify({ dispatch: { ...enospcRow }, reused: false }), { status: 201, headers: { 'Content-Type': 'application/json' } });
+      }) as unknown as typeof fetch;
+      let throwEnospc = true;
+      let enospcSends = 0;
+      const enospcStore = {
+        get: () => null,
+        set: () => {
+          if (throwEnospc) {
+            throwEnospc = false;
+            throw new Error('ENOSPC: no space left on device');
+          }
+        },
+        delete: () => {},
+      };
+      const enospcRes = await invokeOrgUnitsManage(
+        { action: ORG_UNIT_MCP_ACTIONS.DISPATCH_TASK, dispatch: { dispatchId: 'od_enospc', targetUnitId: 'u_eng', title: 'ENOSPC' } },
+        { endpoint, fetchImpl: enospcFetch, pendingAckStore: enospcStore, callerSessionName: 'deck_ceo', resolveLocalOrgUnitsSnapshot: () => baseSnap, deliverLocalMessage: async () => { enospcSends += 1; return { ok: true }; } },
+      );
+      expect(enospcRes.status).toBe('ok');
+      expect(enospcRow.deliveredAt).toBe(7000);
+      expect(enospcSends).toBe(1);
+      // Swap head and retry -> already_delivered, 0 extra sends.
+      const swappedSnap: OrgUnitTreeSnapshot = { ...baseSnap, units: [unitCeo, { ...unitEng, headServerId: 'srv-remote', headSessionKey: 'deck_eng_new' }] };
+      const enospcRetry = await invokeOrgUnitsManage(
+        { action: ORG_UNIT_MCP_ACTIONS.DISPATCH_TASK, dispatch: { dispatchId: 'od_enospc', targetUnitId: 'u_eng', title: 'ENOSPC' } },
+        { endpoint, fetchImpl: enospcFetch, pendingAckStore: enospcStore, callerSessionName: 'deck_ceo', resolveLocalOrgUnitsSnapshot: () => swappedSnap, deliverCollabMessage: async () => { enospcSends += 1; return { ok: true }; } },
+      );
+      expect(enospcRetry.deliveryStatus).toBe('already_delivered');
+      expect(enospcSends).toBe(1);
+
+      // 7. Double failure (ENOSPC + server ACK 503) -> sent_ack_unverified (non-retryable), same-process retry ONLY replays ACK.
+      const dblRow: Record<string, unknown> = {
+        id: 'row_dbl',
+        dispatchId: 'od_dbl',
+        targetUnitId: 'u_eng',
+        targetServerId: 'srv-test',
+        targetSessionKey: 'deck_eng',
+        title: 'Double fail',
+        status: 'dispatched',
+        deliveredAt: null,
+      };
+      let dblFailAck = true;
+      const dblFetch = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+        const u = String(url);
+        const method = init?.method ?? 'GET';
+        if (method === 'GET') {
+          return new Response(JSON.stringify({ dispatches: [{ ...dblRow }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (method === 'POST' && u.includes('/delivered')) {
+          if (dblFailAck) {
+            dblFailAck = false;
+            return new Response(JSON.stringify({ error: 'down' }), { status: 503, headers: { 'Content-Type': 'application/json' } });
+          }
+          dblRow.deliveredAt = 8000;
+          return new Response(JSON.stringify({ dispatch: { ...dblRow } }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        return new Response(JSON.stringify({ dispatch: { ...dblRow }, reused: false }), { status: 201, headers: { 'Content-Type': 'application/json' } });
+      }) as unknown as typeof fetch;
+      let dblSends = 0;
+      const alwaysThrowStore = { get: () => null, set: () => { throw new Error('ENOSPC'); }, delete: () => {} };
+      const dblRes1 = await invokeOrgUnitsManage(
+        { action: ORG_UNIT_MCP_ACTIONS.DISPATCH_TASK, dispatch: { dispatchId: 'od_dbl', targetUnitId: 'u_eng', title: 'Double fail' } },
+        { endpoint, fetchImpl: dblFetch, pendingAckStore: alwaysThrowStore, callerSessionName: 'deck_ceo', resolveLocalOrgUnitsSnapshot: () => baseSnap, deliverLocalMessage: async () => { dblSends += 1; return { ok: true }; } },
+      );
+      expect(dblRes1.status).toBe('error');
+      expect(dblRes1.deliveryStatus).toBe('sent_ack_unverified');
+      expect(dblRes1.retryable).toBe(false);
+      expect(dblSends).toBe(1);
+      const dblRes2 = await invokeOrgUnitsManage(
+        { action: ORG_UNIT_MCP_ACTIONS.DISPATCH_TASK, dispatch: { dispatchId: 'od_dbl', targetUnitId: 'u_eng', title: 'Double fail' } },
+        { endpoint, fetchImpl: dblFetch, pendingAckStore: alwaysThrowStore, callerSessionName: 'deck_ceo', resolveLocalOrgUnitsSnapshot: () => swappedSnap, deliverCollabMessage: async () => { dblSends += 1; return { ok: true }; } },
+      );
+      expect(dblRes2.status).toBe('ok');
+      expect(dblRow.deliveredAt).toBe(8000);
+      expect(dblSends).toBe(1);
     } finally {
       rmSync(tmpRoot, { recursive: true, force: true });
     }

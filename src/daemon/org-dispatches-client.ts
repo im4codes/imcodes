@@ -40,6 +40,8 @@ type ToolResult = Record<string, unknown>;
 const defaultPendingAckStore = createFileOrgDispatchPendingAckStore();
 // Keyed by `<serverId>\0<ledgerRowId>` AFTER each caller completes independent auth & ledger write.
 const inflightRowDeliveries = new Map<string, Promise<ToolResult>>();
+// Secondary in-process safety net used only when BOTH local durable persist AND immediate server ACK fail.
+const deliveredPendingAckFallback = new Map<string, PendingOrgDispatchAck>();
 
 async function loadBoundEndpoint() {
   try {
@@ -315,12 +317,20 @@ async function fetchLatestDispatchRow(
   targetUnitId: string,
   expectedRowId: string,
   options: OrgUnitsClientOptions,
-): Promise<OrgDispatchRecord | null> {
+): Promise<{ ok: true; row: OrgDispatchRecord } | { ok: false; error: string }> {
   const qs = new URLSearchParams({ dispatchId, targetUnitId, limit: '1' });
   const res = await orgDispatchesHttpRequest('GET', `${ORG_DISPATCH_API_PATH}?${qs.toString()}`, undefined, options);
-  if (res.status !== 'ok' || !Array.isArray(res.dispatches)) return null;
+  if (res.status !== 'ok') {
+    return { ok: false, error: typeof res.message === 'string' ? res.message : 'failed to verify latest dispatch state' };
+  }
+  if (!Array.isArray(res.dispatches)) {
+    return { ok: false, error: 'latest dispatch lookup returned non-array dispatches' };
+  }
   const hit = res.dispatches.find((r) => isValidDispatchRow(r, dispatchId, targetUnitId, expectedRowId));
-  return hit ?? null;
+  if (!hit) {
+    return { ok: false, error: 'latest dispatch lookup did not return matching row' };
+  }
+  return { ok: true, row: hit };
 }
 
 async function ackDeliveredDispatch(params: {
@@ -371,6 +381,7 @@ async function ackDeliveredDispatch(params: {
     };
   }
   safePendingDelete(resolvePendingStore(params.options), params.storeKey);
+  deliveredPendingAckFallback.delete(params.storeKey);
   return {
     ...acked,
     dispatchId: params.dispatchId,
@@ -476,7 +487,6 @@ export async function dispatchOrgTask(
     };
   }
   const dispatch = created.dispatch;
-  const reusedRow = created.reused === true;
   const storeKey = pendingAckKey(currentServerId, dispatch.id);
   const pendingStore = resolvePendingStore(options);
 
@@ -492,6 +502,7 @@ export async function dispatchOrgTask(
   // Step 2: Skip re-delivery immediately if already ACKed in ledger or terminal.
   if (isConfirmedDeliveredOrTerminal(dispatch)) {
     safePendingDelete(pendingStore, storeKey);
+    deliveredPendingAckFallback.delete(storeKey);
     return {
       ...created,
       dispatchId: dispatch.dispatchId,
@@ -508,27 +519,8 @@ export async function dispatchOrgTask(
   }
 
   const runDelivery = async (): Promise<ToolResult> => {
-    // On reused un-ACKed rows (e.g. staggered overlapping callers where Caller A
-    // delivered & ACKed before Caller B's create HTTP response returned), re-read
-    // the authoritative ledger row BEFORE sending!
-    if (reusedRow) {
-      const latest = await fetchLatestDispatchRow(dispatch.dispatchId, dispatch.targetUnitId, dispatch.id, options);
-      if (latest && isConfirmedDeliveredOrTerminal(latest)) {
-        safePendingDelete(pendingStore, storeKey);
-        return {
-          status: 'ok',
-          dispatch: latest,
-          reused: true,
-          dispatchId: latest.dispatchId,
-          targetUnitId: latest.targetUnitId,
-          envelope,
-          deliveryStatus: 'already_delivered',
-        };
-      }
-    }
-
-    // If a prior attempt already delivered this row and only ACK failed (even across restarts / >10m),
-    // replay ACK ONLY with the original delivered recipient coordinates.
+    // If a prior attempt already delivered this row and only ACK failed (durable file or
+    // in-process fallback when local disk failed), replay ACK ONLY with original coordinates.
     const pendingRead = readPendingAckSafe(pendingStore, storeKey);
     if (!pendingRead.ok) {
       return {
@@ -542,18 +534,50 @@ export async function dispatchOrgTask(
         message: sanitizeMcpErrorMessage(pendingRead.error),
       };
     }
-    if (pendingRead.entry) {
+    const existingPending = pendingRead.entry ?? deliveredPendingAckFallback.get(storeKey) ?? null;
+    if (existingPending) {
       return ackDeliveredDispatch({
         rowId: dispatch.id,
         dispatchId: dispatch.dispatchId,
         targetUnitId: dispatch.targetUnitId,
-        targetServerId: pendingRead.entry.targetServerId,
-        targetSessionKey: pendingRead.entry.targetSessionKey,
+        targetServerId: existingPending.targetServerId,
+        targetSessionKey: existingPending.targetSessionKey,
         envelope,
-        deliveryStatus: pendingRead.entry.status,
+        deliveryStatus: existingPending.status,
         options,
         storeKey,
       });
+    }
+
+    // ALWAYS re-read the authoritative ledger row before sending (regardless of whether
+    // this response was 201 or 200 reused), so staggered overlapping responses NEVER
+    // double-deliver and failed/ambiguous lookups fail closed!
+    const latestRes = await fetchLatestDispatchRow(dispatch.dispatchId, dispatch.targetUnitId, dispatch.id, options);
+    if (!latestRes.ok) {
+      return {
+        status: 'error',
+        reason: MCP_ERROR_REASONS.INTERNAL_ERROR,
+        errorCode: 'org_dispatch_state_check_failed',
+        dispatchId: dispatch.dispatchId,
+        targetUnitId: dispatch.targetUnitId,
+        envelope,
+        retryable: true,
+        message: sanitizeMcpErrorMessage(latestRes.error),
+      };
+    }
+    const latestRow = latestRes.row;
+    if (isConfirmedDeliveredOrTerminal(latestRow)) {
+      safePendingDelete(pendingStore, storeKey);
+      deliveredPendingAckFallback.delete(storeKey);
+      return {
+        status: 'ok',
+        dispatch: latestRow,
+        reused: true,
+        dispatchId: latestRow.dispatchId,
+        targetUnitId: latestRow.targetUnitId,
+        envelope,
+        deliveryStatus: 'already_delivered',
+      };
     }
 
     if (options.autoDeliver === false) {
@@ -676,33 +700,27 @@ export async function dispatchOrgTask(
       };
     }
 
-    // Durably persist per-row pending-ACK record BEFORE hitting server ACK so restarts / long outages never re-deliver.
+    // Durably persist per-row pending-ACK record BEFORE hitting server ACK,
+    // and ALWAYS attempt immediate server ACK even if local persistence fails
+    // (e.g. ENOSPC) so a successful physical delivery is never left un-ACKed.
+    const pendingEntry: PendingOrgDispatchAck = {
+      serverId: currentServerId ?? '',
+      rowId: dispatch.id,
+      dispatchId: dispatch.dispatchId,
+      targetUnitId: dispatch.targetUnitId,
+      ...(effectiveTargetServerId ? { targetServerId: effectiveTargetServerId } : {}),
+      targetSessionKey: effectiveTargetSessionKey,
+      status: deliveryResult.status ?? 'delivered',
+      sentAt: Date.now(),
+    };
+    let persistError: string | null = null;
     try {
-      safePendingSet(pendingStore, storeKey, {
-        serverId: currentServerId ?? '',
-        rowId: dispatch.id,
-        dispatchId: dispatch.dispatchId,
-        targetUnitId: dispatch.targetUnitId,
-        ...(effectiveTargetServerId ? { targetServerId: effectiveTargetServerId } : {}),
-        targetSessionKey: effectiveTargetSessionKey,
-        status: deliveryResult.status ?? 'delivered',
-        sentAt: Date.now(),
-      });
+      safePendingSet(pendingStore, storeKey, pendingEntry);
     } catch (err) {
-      return {
-        status: 'error',
-        reason: MCP_ERROR_REASONS.INTERNAL_ERROR,
-        errorCode: 'org_dispatch_pending_store_error',
-        dispatchId: dispatch.dispatchId,
-        targetUnitId: dispatch.targetUnitId,
-        envelope,
-        deliveryStatus: 'ack_failed',
-        retryable: true,
-        message: sanitizeMcpErrorMessage(err instanceof Error ? err.message : String(err)),
-      };
+      persistError = err instanceof Error ? err.message : String(err);
     }
 
-    return ackDeliveredDispatch({
+    const ackResult = await ackDeliveredDispatch({
       rowId: dispatch.id,
       dispatchId: dispatch.dispatchId,
       targetUnitId: dispatch.targetUnitId,
@@ -713,6 +731,28 @@ export async function dispatchOrgTask(
       options,
       storeKey,
     });
+    if (ackResult.status === 'ok') {
+      return ackResult;
+    }
+    if (persistError) {
+      deliveredPendingAckFallback.set(storeKey, pendingEntry);
+      return {
+        status: 'error',
+        reason: MCP_ERROR_REASONS.INTERNAL_ERROR,
+        errorCode: 'org_dispatch_ack_and_persist_failed',
+        dispatchId: dispatch.dispatchId,
+        targetUnitId: dispatch.targetUnitId,
+        targetServerId: effectiveTargetServerId,
+        targetSessionKey: effectiveTargetSessionKey,
+        envelope,
+        deliveryStatus: 'sent_ack_unverified',
+        retryable: false,
+        message: sanitizeMcpErrorMessage(
+          `Message was already sent to ${effectiveTargetSessionKey}, but both local pending-ACK persistence (${persistError}) and server ACK failed; verify receipt manually before re-dispatching.`,
+        ),
+      };
+    }
+    return ackResult;
   };
 
   const promise = runDelivery().finally(() => {
