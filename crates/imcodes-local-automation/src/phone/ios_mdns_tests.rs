@@ -152,28 +152,77 @@ async fn pure_rust_mdns_advertiser_publishes_txt_and_port_and_cleans_up_on_drop(
         ("minVer".to_string(), "1".to_string()),
     ];
 
-    let mut adv = MdnsPairableHostAdvertiser::start_pure_rust(&service_id, 51234, &txt)
+    // Start a dedicated browser first so we can verify both live resolution and Drop goodbye.
+    let browser = ServiceDaemon::new().expect("mdns-sd browser daemon should start");
+    browser
+        .set_service_name_len_max(MDNS_SERVICE_NAME_LEN_MAX)
+        .expect("service name len max should apply");
+    let browse_rx = browser
+        .browse(PAIRABLE_HOST_SERVICE_TYPE)
+        .expect("mdns-sd browse should start");
+
+    let adv = MdnsPairableHostAdvertiser::start_pure_rust(&service_id, 51234, &txt)
         .expect("pure-Rust mdns-sd advertiser should start");
 
     let sid = service_id.clone();
-    let discovered = tokio::task::spawn_blocking(move || {
-        browse_service_type_blocking(PAIRABLE_HOST_SERVICE_TYPE, Duration::from_millis(2000))
+    let rx_resolve = browse_rx.clone();
+    let (resolved_fullname, svc) = tokio::task::spawn_blocking(move || {
+        let deadline = Instant::now() + Duration::from_millis(4000);
+        while Instant::now() < deadline {
+            match rx_resolve.recv_deadline(deadline) {
+                Ok(ServiceEvent::ServiceResolved(info)) => {
+                    if let Some(svc) = resolved_service_to_discovered(&info) {
+                        if svc.instance_name == sid {
+                            return Some((info.get_fullname().to_string(), svc));
+                        }
+                    }
+                }
+                Ok(_) => continue,
+                Err(_) => break,
+            }
+        }
+        None
+    })
+    .await
+    .unwrap()
+    .expect("pure-Rust mDNS loopback must discover the live _remotepairing-pairable-host._tcp.local. advertisement");
+
+    assert_eq!(svc.port, 51234);
+    assert_eq!(
+        svc.txt.get("identifier").map(String::as_str),
+        Some(service_id.as_str())
+    );
+    assert_eq!(
+        svc.txt.get("authTag").map(String::as_str),
+        Some(auth_tag.as_str())
+    );
+    assert_eq!(svc.txt.get("ver").map(String::as_str), Some("1"));
+    assert_eq!(svc.txt.get("minVer").map(String::as_str), Some("1"));
+
+    // Drop WITHOUT calling stop() first to exercise the real RAII Drop cleanup path.
+    drop(adv);
+
+    let removed = tokio::task::spawn_blocking(move || {
+        let deadline = Instant::now() + Duration::from_millis(3000);
+        while Instant::now() < deadline {
+            match browse_rx.recv_deadline(deadline) {
+                Ok(ServiceEvent::ServiceRemoved(_, fullname)) if fullname == resolved_fullname => {
+                    return true;
+                }
+                Ok(_) => continue,
+                Err(_) => break,
+            }
+        }
+        false
     })
     .await
     .unwrap();
 
-    adv.stop();
-    drop(adv);
+    let _ = browser.stop_browse(PAIRABLE_HOST_SERVICE_TYPE);
+    shutdown_daemon_bounded(&browser);
 
-    if let Some(svc) = discovered.into_iter().find(|s| s.instance_name == sid) {
-        assert_eq!(svc.port, 51234);
-        assert_eq!(svc.txt.get("identifier").map(String::as_str), Some(service_id.as_str()));
-        assert_eq!(svc.txt.get("authTag").map(String::as_str), Some(auth_tag.as_str()));
-        assert_eq!(svc.txt.get("ver").map(String::as_str), Some("1"));
-        assert_eq!(svc.txt.get("minVer").map(String::as_str), Some("1"));
-    } else {
-        // Some restricted CI sandboxes block multicast UDP loopback on 224.0.0.251:5353;
-        // verify at least start/stop/drop completed cleanly without panic or leak.
-        eprintln!("mdns loopback did not receive self-advertisement within 2s (multicast restricted?)");
-    }
+    assert!(
+        removed,
+        "dropping an active MdnsPairableHostAdvertiser must unregister and emit ServiceRemoved"
+    );
 }

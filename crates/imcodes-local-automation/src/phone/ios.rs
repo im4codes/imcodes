@@ -24,7 +24,7 @@ use crate::phone::ios_coredevice::{
 use crate::phone::ios_macos_native_tunnel::MACOS_LOCAL_NETWORK_PERMISSION_ERR;
 use crate::phone::ios_mdns::{
     browse_remotepairing_services, match_discovered_service_for_pairing, normalize_ip_addr,
-    DEFAULT_MDNS_BROWSE_TIMEOUT,
+    DiscoveredRemotePairingService, DEFAULT_MDNS_BROWSE_TIMEOUT,
 };
 use crate::phone::ios_remote_pairing::{
     default_pairing_data_dir, list_paired_devices, load_paired_device_meta, load_pairing_file,
@@ -69,6 +69,10 @@ pub struct IosBackend {
     wifi_cache: Arc<StdMutex<HashMap<String, (WifiEndpoint, u16)>>>,
     data_dir: PathBuf,
     sending_host: String,
+    #[cfg(test)]
+    mdns_services_override: Arc<StdMutex<Option<Vec<DiscoveredRemotePairingService>>>>,
+    #[cfg(test)]
+    mdns_browse_count: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Default for IosBackend {
@@ -98,6 +102,10 @@ impl IosBackend {
             wifi_cache: Arc::new(StdMutex::new(HashMap::new())),
             data_dir,
             sending_host: DEFAULT_HOST_NAME.to_string(),
+            #[cfg(test)]
+            mdns_services_override: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            mdns_browse_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
@@ -174,296 +182,6 @@ impl IosBackend {
             pairing_file,
             label: DEFAULT_LABEL.to_string(),
         }))
-    }
-
-    async fn probe_candidates_for_port(
-        &self,
-        endpoints: &[WifiEndpoint],
-        rp_port: u16,
-        deadline: Instant,
-    ) -> Option<(WifiEndpoint, WifiPortProbe)> {
-        let port = if rp_port == 0 {
-            DEFAULT_REMOTE_PAIRING_PORT
-        } else {
-            rp_port
-        };
-        for &ep in endpoints {
-            if deadline.saturating_duration_since(Instant::now()).is_zero() {
-                return None;
-            }
-            let ports = probe_wifi_ports_with_port(ep, port).await;
-            if ports.any_open() {
-                return Some((ep, ports));
-            }
-        }
-        None
-    }
-
-    async fn discover_wifi_endpoint_with_ports(
-        &self,
-        device_id: &str,
-        mdns_hostnames: &[String],
-        rp_port: u16,
-    ) -> Option<(WifiEndpoint, u16, WifiPortProbe)> {
-        let deadline = Instant::now() + WIFI_DISCOVERY_BUDGET;
-        let port = if rp_port == 0 {
-            DEFAULT_REMOTE_PAIRING_PORT
-        } else {
-            rp_port
-        };
-        if let Some((cached, cached_port)) = self.cached_wifi_endpoint_with_port(device_id) {
-            let ports = probe_wifi_ports_with_port(cached, cached_port).await;
-            if ports.any_open() {
-                return Some((cached, cached_port, ports));
-            }
-            self.invalidate_wifi_state(device_id).await;
-        }
-        for host in mdns_hostnames {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            let lookup_budget = remaining.min(WIFI_RESOLVE_TIMEOUT);
-            let Ok(Ok(iter)) = tokio::time::timeout(
-                lookup_budget,
-                tokio::net::lookup_host((host.as_str(), port)),
-            )
-            .await
-            else {
-                continue;
-            };
-            let candidates = sort_probe_addrs(iter.collect());
-            if let Some((ep, ports)) = self.probe_candidates_for_port(&candidates, port, deadline).await {
-                self.cache_wifi_endpoint_with_port(device_id, ep, port);
-                return Some((ep, port, ports));
-            }
-        }
-        None
-    }
-
-    fn maybe_refresh_paired_meta(
-        &self,
-        udid: &str,
-        ep: WifiEndpoint,
-        rp_port: u16,
-        hostname: Option<&str>,
-    ) {
-        let _ = update_paired_device_endpoint(&self.data_dir, udid, ep.addr, rp_port, hostname);
-    }
-
-    async fn resolve_persisted_wifi_device(
-        &self,
-        device_id: &str,
-        rp: &RpPairingFile,
-        meta: Option<&PairedIosDeviceMeta>,
-        mdns_services: Option<&[crate::phone::ios_mdns::DiscoveredRemotePairingService]>,
-    ) -> Option<(WifiEndpoint, u16, WifiPortProbe, Option<String>)> {
-        let deadline = Instant::now() + WIFI_DISCOVERY_BUDGET;
-        let preferred_port = self.preferred_rp_port(device_id, meta);
-
-        // 1. Live mDNS match (authTag > hostname > IP) when browse results are supplied.
-        if let Some(services) = mdns_services {
-            if let Some(matched) = match_discovered_service_for_pairing(rp, meta, services) {
-                if let Some((ep, ports)) = self
-                    .probe_candidates_for_port(&matched.endpoints, matched.port, deadline)
-                    .await
-                {
-                    return Some((ep, matched.port, ports, Some(matched.hostname)));
-                }
-            }
-        }
-
-        // 2. Cached endpoint (if still live).
-        if let Some((cached, cached_port)) = self.cached_wifi_endpoint_with_port(device_id) {
-            let ports = probe_wifi_ports_with_port(cached, cached_port).await;
-            if ports.any_open() {
-                return Some((cached, cached_port, ports, None));
-            }
-            self.invalidate_wifi_state(device_id).await;
-        }
-
-        // 3. Persisted last_ip + last_port (and default 49152 fallback if different).
-        if let Some(last_ip) = meta
-            .and_then(|m| m.last_ip.as_deref())
-            .and_then(|s| s.trim().parse::<IpAddr>().ok())
-            .map(normalize_ip_addr)
-        {
-            let ep = WifiEndpoint {
-                addr: last_ip,
-                scope_id: None,
-            };
-            let ports = probe_wifi_ports_with_port(ep, preferred_port).await;
-            if ports.any_open() {
-                return Some((ep, preferred_port, ports, None));
-            }
-            if preferred_port != DEFAULT_REMOTE_PAIRING_PORT {
-                let default_ports =
-                    probe_wifi_ports_with_port(ep, DEFAULT_REMOTE_PAIRING_PORT).await;
-                if default_ports.any_open() {
-                    return Some((ep, DEFAULT_REMOTE_PAIRING_PORT, default_ports, None));
-                }
-            }
-        }
-
-        // 4. DNS lookup of persisted `.local` hostnames.
-        if let Some(hostnames) = meta.map(|m| m.mdns_hostnames.as_slice()).filter(|h| !h.is_empty())
-        {
-            if let Some((ep, port, ports)) = self
-                .discover_wifi_endpoint_with_ports(device_id, hostnames, preferred_port)
-                .await
-            {
-                return Some((ep, port, ports, None));
-            }
-        }
-
-        // 5. Fallback bounded mDNS browse when caller did not already supply browse results.
-        if mdns_services.is_none() {
-            let services = browse_remotepairing_services(DEFAULT_MDNS_BROWSE_TIMEOUT).await;
-            if let Some(matched) = match_discovered_service_for_pairing(rp, meta, &services) {
-                let browse_deadline = Instant::now() + WIFI_DISCOVERY_BUDGET;
-                if let Some((ep, ports)) = self
-                    .probe_candidates_for_port(&matched.endpoints, matched.port, browse_deadline)
-                    .await
-                {
-                    return Some((ep, matched.port, ports, Some(matched.hostname)));
-                }
-            }
-        }
-
-        None
-    }
-
-    async fn resolve_device(&self, device_id: &str) -> Result<ResolvedIosDevice, String> {
-        let mut mux_opt = UsbmuxdConnection::default().await.ok();
-        let addr = UsbmuxdAddr::default();
-
-        // 1. Prefer live usbmuxd entries (USB first, then Network IP).
-        if let Some(mux) = mux_opt.as_mut() {
-            if let Ok(devices) = mux.get_devices().await {
-                if let Some(usb_dev) = devices
-                    .iter()
-                    .find(|d| d.udid == device_id && matches!(d.connection_type, Connection::Usb))
-                {
-                    return Ok(ResolvedIosDevice::Usb(usb_dev.to_provider(addr, DEFAULT_LABEL)));
-                }
-                if let Some(net_dev) = devices
-                    .iter()
-                    .find(|d| d.udid == device_id && matches!(d.connection_type, Connection::Network(_)))
-                {
-                    if let Connection::Network(ip) = net_dev.connection_type {
-                        let ep = WifiEndpoint {
-                            addr: normalize_ip_addr(ip),
-                            scope_id: None,
-                        };
-                        let meta = load_paired_device_meta(&self.data_dir, device_id).ok().flatten();
-                        let rp_port = self.preferred_rp_port(device_id, meta.as_ref());
-                        let ports = probe_wifi_ports_with_port(ep, rp_port).await;
-                        let lockdown_provider = if ports.lockdown_62078 {
-                            self.build_wifi_provider(mux, device_id, ep, rp_port)
-                                .await
-                                .ok()
-                        } else {
-                            self.cache_wifi_endpoint_with_port(device_id, ep, rp_port);
-                            None
-                        };
-                        return Ok(ResolvedIosDevice::Wifi {
-                            endpoint: ep,
-                            rp_port,
-                            ports,
-                            lockdown_provider,
-                        });
-                    }
-                }
-            }
-        }
-
-        // 2. Try cached Wi-Fi endpoint (checks both live RemotePairing port and 62078 lockdownd).
-        if let Some((cached, rp_port)) = self.cached_wifi_endpoint_with_port(device_id) {
-            let ports = probe_wifi_ports_with_port(cached, rp_port).await;
-            if ports.any_open() {
-                let lockdown_provider = match (ports.lockdown_62078, mux_opt.as_mut()) {
-                    (true, Some(mux)) => self
-                        .build_wifi_provider(mux, device_id, cached, rp_port)
-                        .await
-                        .ok(),
-                    _ => None,
-                };
-                return Ok(ResolvedIosDevice::Wifi {
-                    endpoint: cached,
-                    rp_port,
-                    ports,
-                    lockdown_provider,
-                });
-            }
-            self.invalidate_wifi_state(device_id).await;
-        }
-
-        // 3. Discover pure Wi-Fi endpoint from devicectl mDNS `.local` hostnames (macOS).
-        #[cfg(target_os = "macos")]
-        {
-            let entries = list_devicectl_entries().await;
-            if let Some(entry) = entries.into_iter().find(|e| e.info.id == device_id) {
-                let meta = load_paired_device_meta(&self.data_dir, device_id).ok().flatten();
-                let preferred_port = self.preferred_rp_port(device_id, meta.as_ref());
-                if let Some((ep, rp_port, ports)) = self
-                    .discover_wifi_endpoint_with_ports(
-                        device_id,
-                        &entry.mdns_hostnames,
-                        preferred_port,
-                    )
-                    .await
-                {
-                    let lockdown_provider = match (ports.lockdown_62078, mux_opt.as_mut()) {
-                        (true, Some(mux)) => self
-                            .build_wifi_provider(mux, device_id, ep, rp_port)
-                            .await
-                            .ok(),
-                        _ => None,
-                    };
-                    return Ok(ResolvedIosDevice::Wifi {
-                        endpoint: ep,
-                        rp_port,
-                        ports,
-                        lockdown_provider,
-                    });
-                }
-                return Err(format!(
-                    "ios_wifi_unreachable: {device_id} unreachable over USB or Wi-Fi (ports {preferred_port}/{LOCKDOWN_TCP_PORT})"
-                ));
-            }
-        }
-
-        // 4. Discover locally persisted RemotePairing device (cross-platform: works on Windows/Linux
-        //    with zero USB cable, zero usbmuxd/iTunes, and zero macOS devicectl).
-        if let Some(rp) = self.load_rp_pairing(device_id) {
-            let meta = load_paired_device_meta(&self.data_dir, device_id).ok().flatten();
-            let preferred_port = self.preferred_rp_port(device_id, meta.as_ref());
-            if let Some((ep, rp_port, ports, hostname)) = self
-                .resolve_persisted_wifi_device(device_id, &rp, meta.as_ref(), None)
-                .await
-            {
-                self.cache_wifi_endpoint_with_port(device_id, ep, rp_port);
-                self.maybe_refresh_paired_meta(device_id, ep, rp_port, hostname.as_deref());
-                let lockdown_provider = match (ports.lockdown_62078, mux_opt.as_mut()) {
-                    (true, Some(mux)) => self
-                        .build_wifi_provider(mux, device_id, ep, rp_port)
-                        .await
-                        .ok(),
-                    _ => None,
-                };
-                return Ok(ResolvedIosDevice::Wifi {
-                    endpoint: ep,
-                    rp_port,
-                    ports,
-                    lockdown_provider,
-                });
-            }
-            return Err(format!(
-                "ios_wifi_unreachable: {device_id} unreachable over USB or Wi-Fi (ports {preferred_port}/{LOCKDOWN_TCP_PORT})"
-            ));
-        }
-
-        Err("ios_device_not_found: device not found over USB or Wi-Fi".to_string())
     }
 
     async fn resolve_provider(&self, device_id: &str) -> Result<IosProvider, String> {
@@ -725,30 +443,76 @@ impl IosBackend {
                     }
                 }
                 // Pure-Rust Wi-Fi RemotePairing TLS-PSK CoreDevice screenshot when paired.
-                if ports.rp_49152 {
-                    if let Some(pairing_file) = self.load_rp_pairing(device_id) {
-                        let transport = CoreDeviceTransport::WifiRemotePairing {
-                            addr: endpoint.socket_addr(rp_port),
-                            pairing_file,
-                            sending_host: self.sending_host.clone(),
-                        };
-                        match self
-                            .coredevice
-                            .capture_screenshot(device_id.to_string(), transport)
-                            .await
-                        {
-                            Ok(bytes) if !bytes.is_empty() => return Ok(bytes),
-                            Ok(_) => {}
-                            Err(err) if err.starts_with("ios_wifi_remote_pairing_rejected") => {
-                                self.coredevice.evict_session(device_id).await;
+                // If the cached/old endpoint fails (e.g. DHCP reassignment or port change),
+                // exclude it and retry once via live mDNS within the same request.
+                let mut active_ep = endpoint;
+                let mut active_port = rp_port;
+                let mut active_ports = ports;
+                let mut active_lockdown = lockdown_provider;
+                let mut tried_rp: HashSet<(IpAddr, u16)> = HashSet::new();
+                if let Some(pairing_file) = self.load_rp_pairing(device_id) {
+                    for attempt in 0..2 {
+                        if active_ports.rp_49152 {
+                            let transport = CoreDeviceTransport::WifiRemotePairing {
+                                addr: active_ep.socket_addr(active_port),
+                                pairing_file: pairing_file.clone(),
+                                sending_host: self.sending_host.clone(),
+                            };
+                            match self
+                                .coredevice
+                                .capture_screenshot(device_id.to_string(), transport)
+                                .await
+                            {
+                                Ok(bytes) if !bytes.is_empty() => return Ok(bytes),
+                                Ok(_) => break,
+                                Err(err) => {
+                                    let rejected =
+                                        err.starts_with("ios_wifi_remote_pairing_rejected");
+                                    if rejected {
+                                        self.coredevice.evict_session(device_id).await;
+                                    } else {
+                                        self.invalidate_wifi_state(device_id).await;
+                                    }
+                                    if attempt == 0 {
+                                        tried_rp.insert((
+                                            normalize_ip_addr(active_ep.addr),
+                                            active_port,
+                                        ));
+                                        if let Some((new_ep, new_port, new_ports, new_lp)) = self
+                                            .resolve_mdns_wifi_fallback(device_id, &tried_rp)
+                                            .await
+                                        {
+                                            active_ep = new_ep;
+                                            active_port = new_port;
+                                            active_ports = new_ports;
+                                            if new_lp.is_some() {
+                                                active_lockdown = new_lp;
+                                            }
+                                            continue;
+                                        }
+                                    }
+                                    break;
+                                }
                             }
-                            Err(_) => {
-                                self.invalidate_wifi_state(device_id).await;
+                        } else if attempt == 0 {
+                            tried_rp.insert((normalize_ip_addr(active_ep.addr), active_port));
+                            if let Some((new_ep, new_port, new_ports, new_lp)) = self
+                                .resolve_mdns_wifi_fallback(device_id, &tried_rp)
+                                .await
+                            {
+                                active_ep = new_ep;
+                                active_port = new_port;
+                                active_ports = new_ports;
+                                if new_lp.is_some() {
+                                    active_lockdown = new_lp;
+                                }
+                                continue;
                             }
                         }
+                        break;
                     }
                 }
-                if let Some(provider) = lockdown_provider {
+                if let Some(provider) = active_lockdown {
                     if let Ok(mut screenshot) = ScreenshotService::connect(&provider).await {
                         if let Ok(bytes) = screenshot.take_screenshot().await {
                             if !bytes.is_empty() {
@@ -886,38 +650,76 @@ impl IosBackend {
                         None => "ios_wifi_remote_pairing_required: run 'imcodes-local-automation pair ios-wifi' to pair this iPhone for Wi-Fi touch control".to_string(),
                     });
                 };
-                if !ports.rp_49152 {
-                    return Err(match native_err {
-                        Some(err) => format!(
-                            "ios_wifi_unreachable: {device_id} native tunnel failed ({err}) and RemotePairing port {rp_port} unreachable"
-                        ),
-                        None => format!(
-                            "ios_wifi_unreachable: {device_id} RemotePairing port {rp_port} unreachable"
-                        ),
-                    });
-                }
-                let transport = CoreDeviceTransport::WifiRemotePairing {
-                    addr: endpoint.socket_addr(rp_port),
-                    pairing_file,
-                    sending_host: self.sending_host.clone(),
-                };
-                match self
-                    .coredevice
-                    .perform_gesture(device_id.to_string(), transport, gesture, coords)
-                    .await
-                {
-                    Ok(()) => Ok(()),
-                    Err(err) if err.starts_with("ios_wifi_remote_pairing_rejected") => {
-                        self.coredevice.evict_session(device_id).await;
-                        Err(format!(
-                            "ios_wifi_remote_pairing_required: saved pairing rejected ({err})"
-                        ))
+                let mut active_ep = endpoint;
+                let mut active_port = rp_port;
+                let mut active_ports = ports;
+                let mut tried_rp: HashSet<(IpAddr, u16)> = HashSet::new();
+                for attempt in 0..2 {
+                    if !active_ports.rp_49152 {
+                        if attempt == 0 {
+                            tried_rp.insert((normalize_ip_addr(active_ep.addr), active_port));
+                            if let Some((new_ep, new_port, new_ports, _)) = self
+                                .resolve_mdns_wifi_fallback(device_id, &tried_rp)
+                                .await
+                            {
+                                active_ep = new_ep;
+                                active_port = new_port;
+                                active_ports = new_ports;
+                                continue;
+                            }
+                        }
+                        return Err(match native_err {
+                            Some(err) => format!(
+                                "ios_wifi_unreachable: {device_id} native tunnel failed ({err}) and RemotePairing port {active_port} unreachable"
+                            ),
+                            None => format!(
+                                "ios_wifi_unreachable: {device_id} RemotePairing port {active_port} unreachable"
+                            ),
+                        });
                     }
-                    Err(err) => {
-                        self.invalidate_wifi_state(device_id).await;
-                        Err(err)
+                    let transport = CoreDeviceTransport::WifiRemotePairing {
+                        addr: active_ep.socket_addr(active_port),
+                        pairing_file: pairing_file.clone(),
+                        sending_host: self.sending_host.clone(),
+                    };
+                    match self
+                        .coredevice
+                        .perform_gesture(device_id.to_string(), transport, gesture, coords)
+                        .await
+                    {
+                        Ok(()) => return Ok(()),
+                        Err(err) => {
+                            let rejected = err.starts_with("ios_wifi_remote_pairing_rejected");
+                            if rejected {
+                                self.coredevice.evict_session(device_id).await;
+                            } else {
+                                self.invalidate_wifi_state(device_id).await;
+                            }
+                            if attempt == 0 {
+                                tried_rp.insert((normalize_ip_addr(active_ep.addr), active_port));
+                                if let Some((new_ep, new_port, new_ports, _)) = self
+                                    .resolve_mdns_wifi_fallback(device_id, &tried_rp)
+                                    .await
+                                {
+                                    active_ep = new_ep;
+                                    active_port = new_port;
+                                    active_ports = new_ports;
+                                    continue;
+                                }
+                            }
+                            return if rejected {
+                                Err(format!(
+                                    "ios_wifi_remote_pairing_required: saved pairing rejected ({err})"
+                                ))
+                            } else {
+                                Err(err)
+                            };
+                        }
                     }
                 }
+                Err(format!(
+                    "ios_wifi_unreachable: {device_id} RemotePairing port {active_port} unreachable"
+                ))
             }
         }
     }
@@ -1044,21 +846,43 @@ impl IosBackend {
                         Err(err) => record_err(err),
                     }
                 }
-                if ports.rp_49152 {
-                    if let Some(pairing_file) = self.load_rp_pairing(device_id) {
-                        let transport = CoreDeviceTransport::WifiRemotePairing {
-                            addr: endpoint.socket_addr(rp_port),
-                            pairing_file,
-                            sending_host: self.sending_host.clone(),
-                        };
-                        if self
-                            .coredevice
-                            .press_power_button(device_id.to_string(), transport)
-                            .await
-                            .is_ok()
-                        {
-                            return Ok(());
+                if let Some(pairing_file) = self.load_rp_pairing(device_id) {
+                    let mut active_ep = endpoint;
+                    let mut active_port = rp_port;
+                    let mut active_ports = ports;
+                    let mut tried_rp: HashSet<(IpAddr, u16)> = HashSet::new();
+                    for attempt in 0..2 {
+                        if active_ports.rp_49152 {
+                            let transport = CoreDeviceTransport::WifiRemotePairing {
+                                addr: active_ep.socket_addr(active_port),
+                                pairing_file: pairing_file.clone(),
+                                sending_host: self.sending_host.clone(),
+                            };
+                            match self
+                                .coredevice
+                                .press_power_button(device_id.to_string(), transport)
+                                .await
+                            {
+                                Ok(()) => return Ok(()),
+                                Err(err) => {
+                                    record_err(err);
+                                    self.invalidate_wifi_state(device_id).await;
+                                }
+                            }
                         }
+                        if attempt == 0 {
+                            tried_rp.insert((normalize_ip_addr(active_ep.addr), active_port));
+                            if let Some((new_ep, new_port, new_ports, _)) = self
+                                .resolve_mdns_wifi_fallback(device_id, &tried_rp)
+                                .await
+                            {
+                                active_ep = new_ep;
+                                active_port = new_port;
+                                active_ports = new_ports;
+                                continue;
+                            }
+                        }
+                        break;
                     }
                 }
                 self.invalidate_wifi_state(device_id).await;
@@ -1218,14 +1042,17 @@ impl PhoneBackend for IosBackend {
                     }
                 }
             }
+            let mut deferred_paired: HashMap<String, (PhoneDeviceInfo, Option<(IpAddr, u16)>)> =
+                HashMap::new();
             for (udid, ip) in network_devs {
-                if !seen.insert(udid.clone()) {
+                if seen.contains(&udid) {
                     continue;
                 }
                 let ep = WifiEndpoint {
                     addr: normalize_ip_addr(ip),
                     scope_id: None,
                 };
+                let has_rp = self.load_rp_pairing(&udid).is_some();
                 let meta = load_paired_device_meta(&self.data_dir, &udid).ok().flatten();
                 let rp_port = self.preferred_rp_port(&udid, meta.as_ref());
                 let ports = probe_wifi_ports_with_port(ep, rp_port).await;
@@ -1248,14 +1075,23 @@ impl PhoneBackend for IosBackend {
                         false,
                     )
                     .await;
+                if has_rp && info.status.as_deref() != Some("coredevice_ready") {
+                    let failed_ep = ports
+                        .rp_49152
+                        .then_some((normalize_ip_addr(ep.addr), rp_port));
+                    deferred_paired.insert(udid, (info, failed_ep));
+                    continue;
+                }
+                seen.insert(udid);
                 out.push(info);
             }
             #[cfg(target_os = "macos")]
             {
                 for entry in list_devicectl_entries().await {
-                    if !seen.insert(entry.info.id.clone()) {
+                    if seen.contains(&entry.info.id) {
                         continue;
                     }
+                    let has_rp = self.load_rp_pairing(&entry.info.id).is_some();
                     let devicectl_connected = entry.info.connected;
                     let meta = load_paired_device_meta(&self.data_dir, &entry.info.id)
                         .ok()
@@ -1288,6 +1124,14 @@ impl PhoneBackend for IosBackend {
                                 devicectl_connected,
                             )
                             .await;
+                        if has_rp && info.status.as_deref() != Some("coredevice_ready") {
+                            let failed_ep = ports
+                                .rp_49152
+                                .then_some((normalize_ip_addr(ep.addr), rp_port));
+                            deferred_paired.insert(entry.info.id, (info, failed_ep));
+                            continue;
+                        }
+                        seen.insert(entry.info.id);
                         out.push(info);
                     } else if devicectl_connected {
                         let info = self
@@ -1305,25 +1149,41 @@ impl PhoneBackend for IosBackend {
                                 true,
                             )
                             .await;
+                        if has_rp && info.status.as_deref() != Some("coredevice_ready") {
+                            deferred_paired.insert(entry.info.id, (info, None));
+                            continue;
+                        }
+                        seen.insert(entry.info.id);
                         out.push(info);
                     } else {
                         self.invalidate_wifi_state(&entry.info.id).await;
+                        if has_rp {
+                            deferred_paired.insert(entry.info.id.clone(), (entry.info, None));
+                            continue;
+                        }
+                        seen.insert(entry.info.id.clone());
                         out.push(entry.info);
                     }
                 }
             }
             // Cross-platform persisted paired Wi-Fi iPhone discovery (Windows/Linux/macOS):
             // at most ONE bounded mDNS browse runs per list_devices() call, and only when
-            // at least one paired record was not already resolved by usbmuxd or devicectl.
+            // at least one paired record was not already resolved to coredevice_ready by
+            // usbmuxd or devicectl.
             let remaining_paired: Vec<_> = list_paired_devices(&self.data_dir)
                 .into_iter()
                 .filter(|rec| !seen.contains(&rec.udid))
                 .collect();
             if !remaining_paired.is_empty() {
-                let mdns_services = browse_remotepairing_services(DEFAULT_MDNS_BROWSE_TIMEOUT).await;
+                let mdns_services = self.browse_remotepairing().await;
                 for rec in remaining_paired {
                     if !seen.insert(rec.udid.clone()) {
                         continue;
+                    }
+                    let deferred_entry = deferred_paired.remove(&rec.udid);
+                    let mut excluded = HashSet::new();
+                    if let Some((_, Some(failed_ep))) = deferred_entry.as_ref() {
+                        excluded.insert(*failed_ep);
                     }
                     let fallback_name = rec
                         .meta
@@ -1336,36 +1196,65 @@ impl PhoneBackend for IosBackend {
                             &rec.pairing_file,
                             rec.meta.as_ref(),
                             Some(&mdns_services),
+                            &excluded,
+                            !excluded.is_empty(),
                         )
                         .await
                     {
-                        self.cache_wifi_endpoint_with_port(&rec.udid, ep, rp_port);
-                        self.maybe_refresh_paired_meta(
-                            &rec.udid,
-                            ep,
-                            rp_port,
-                            hostname.as_deref(),
-                        );
-                        let lockdown_provider = match (ports.lockdown_62078, mux_opt.as_mut()) {
-                            (true, Some(mux)) => self
-                                .build_wifi_provider(mux, &rec.udid, ep, rp_port)
-                                .await
-                                .ok(),
-                            _ => None,
-                        };
-                        let info = self
-                            .build_wifi_device_info(
+                        if ports.rp_49152 {
+                            self.cache_wifi_endpoint_with_port(&rec.udid, ep, rp_port);
+                            self.maybe_refresh_paired_meta(
                                 &rec.udid,
-                                Some(ep),
+                                ep,
                                 rp_port,
-                                ports,
-                                lockdown_provider.as_ref(),
-                                fallback_name,
-                                None,
-                                false,
-                            )
-                            .await;
-                        out.push(info);
+                                hostname.as_deref(),
+                            );
+                            let lockdown_provider = match (ports.lockdown_62078, mux_opt.as_mut()) {
+                                (true, Some(mux)) => self
+                                    .build_wifi_provider(mux, &rec.udid, ep, rp_port)
+                                    .await
+                                    .ok(),
+                                _ => None,
+                            };
+                            let info = self
+                                .build_wifi_device_info(
+                                    &rec.udid,
+                                    Some(ep),
+                                    rp_port,
+                                    ports,
+                                    lockdown_provider.as_ref(),
+                                    fallback_name,
+                                    None,
+                                    false,
+                                )
+                                .await;
+                            out.push(info);
+                        } else if let Some((deferred_info, _)) = deferred_entry {
+                            out.push(deferred_info);
+                        } else {
+                            let lockdown_provider = match (ports.lockdown_62078, mux_opt.as_mut()) {
+                                (true, Some(mux)) => self
+                                    .build_wifi_provider(mux, &rec.udid, ep, rp_port)
+                                    .await
+                                    .ok(),
+                                _ => None,
+                            };
+                            let info = self
+                                .build_wifi_device_info(
+                                    &rec.udid,
+                                    Some(ep),
+                                    rp_port,
+                                    ports,
+                                    lockdown_provider.as_ref(),
+                                    fallback_name,
+                                    None,
+                                    false,
+                                )
+                                .await;
+                            out.push(info);
+                        }
+                    } else if let Some((deferred_info, _)) = deferred_entry {
+                        out.push(deferred_info);
                     } else {
                         self.invalidate_wifi_state(&rec.udid).await;
                         out.push(PhoneDeviceInfo {
@@ -1378,6 +1267,11 @@ impl PhoneBackend for IosBackend {
                             capabilities: vec!["wifi".to_string()],
                         });
                     }
+                }
+            }
+            for (udid, (deferred_info, _)) in deferred_paired {
+                if seen.insert(udid) {
+                    out.push(deferred_info);
                 }
             }
             Ok(out)
@@ -1481,6 +1375,9 @@ impl PhoneBackend for IosBackend {
             .map(|o| o.as_wire_str().to_string())
     }
 }
+
+#[path = "ios_wifi_resolve.rs"]
+mod wifi_resolve;
 
 #[cfg(test)]
 #[path = "ios_tests.rs"]

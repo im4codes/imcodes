@@ -20,6 +20,9 @@ use std::time::{Duration, Instant};
 pub const REMOTE_PAIRING_SERVICE_TYPE: &str = "_remotepairing._tcp.local.";
 pub const DEFAULT_MDNS_BROWSE_TIMEOUT: Duration = Duration::from_millis(1200);
 const MDNS_CLEANUP_TIMEOUT: Duration = Duration::from_millis(500);
+// `_remotepairing-pairable-host._tcp.local.` has a 27-byte service name, exceeding
+// mdns-sd's 15-byte RFC default; mdns-sd caps this option at 30.
+const MDNS_SERVICE_NAME_LEN_MAX: u8 = 30;
 
 /// Unwrap IPv4-mapped IPv6 (`::ffff:a.b.c.d`) into plain `IpAddr::V4`.
 pub fn normalize_ip_addr(ip: IpAddr) -> IpAddr {
@@ -168,6 +171,10 @@ impl MdnsPairableHostAdvertiser {
     ) -> Result<Self, String> {
         let daemon = ServiceDaemon::new()
             .map_err(|e| format!("ios_wireless_mdns_daemon_failed: {e}"))?;
+        if let Err(e) = daemon.set_service_name_len_max(MDNS_SERVICE_NAME_LEN_MAX) {
+            shutdown_daemon_bounded(&daemon);
+            return Err(format!("ios_wireless_mdns_option_failed: {e}"));
+        }
         let host_fqdn = local_advertiser_hostname();
         let props: HashMap<String, String> = txt_records.iter().cloned().collect();
         let info = ServiceInfo::new(
@@ -296,6 +303,12 @@ pub(crate) fn browse_service_type_blocking(
         daemon: &daemon,
         service_type,
     };
+    if daemon
+        .set_service_name_len_max(MDNS_SERVICE_NAME_LEN_MAX)
+        .is_err()
+    {
+        return Vec::new();
+    }
     let Ok(rx) = daemon.browse(service_type) else {
         return Vec::new();
     };

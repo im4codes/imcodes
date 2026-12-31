@@ -245,3 +245,138 @@ async fn persisted_paired_device_lists_as_unreachable_and_resolves_non_default_p
     }
     drop(listener);
 }
+
+#[tokio::test]
+async fn stale_tcp_reachable_endpoint_falls_back_to_live_mdns_on_resolve_list_and_control() {
+    use crate::phone::ios_remote_pairing::{
+        load_paired_device_meta, save_paired_device_meta, save_pairing_file, PairedIosDeviceMeta,
+    };
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine as _;
+    use idevice::remote_pairing::compute_auth_tag;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let backend = IosBackend::with_data_dir(dir.path().to_path_buf());
+    let udid = "00008140-001148123CC080AA";
+    let alt_irk = [0x66u8; 16];
+    let mut rp = RpPairingFile::generate("IM.codes-dhcp-test");
+    rp.alt_irk = Some(alt_irk.to_vec());
+    save_pairing_file(dir.path(), udid, &rp).unwrap();
+
+    // Stale listener stays TCP-reachable and immediately drops connections (simulates old IP/port
+    // still responding to TCP probes after DHCP migration or service reassignment).
+    let stale_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stale_port = stale_listener.local_addr().unwrap().port();
+    let stale_accepts = Arc::new(AtomicUsize::new(0));
+    let stale_accepts_bg = stale_accepts.clone();
+    let stale_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = stale_listener.accept().await {
+            stale_accepts_bg.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+
+    // Live listener stands in for the migrated device on a non-default SRV port.
+    let live_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let live_port = live_listener.local_addr().unwrap().port();
+    let live_accepts = Arc::new(AtomicUsize::new(0));
+    let live_accepts_bg = live_accepts.clone();
+    let live_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = live_listener.accept().await {
+            live_accepts_bg.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+
+    let service_id = "DHCP-MIGRATED-IPHONE";
+    let auth_tag = B64.encode(compute_auth_tag(&alt_irk, service_id));
+    *backend.mdns_services_override.lock().unwrap() = Some(vec![
+        DiscoveredRemotePairingService {
+            instance_name: "STALE-RECORD".to_string(),
+            hostname: "Old-Phone.local".to_string(),
+            port: stale_port,
+            endpoints: vec![WifiEndpoint {
+                addr: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+                scope_id: None,
+            }],
+            txt: HashMap::from([
+                ("identifier".to_string(), service_id.to_string()),
+                ("authTag".to_string(), auth_tag.clone()),
+            ]),
+        },
+        DiscoveredRemotePairingService {
+            instance_name: service_id.to_string(),
+            hostname: "Migrated-Phone.local".to_string(),
+            port: live_port,
+            endpoints: vec![WifiEndpoint {
+                addr: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+                scope_id: None,
+            }],
+            txt: HashMap::from([
+                ("identifier".to_string(), service_id.to_string()),
+                ("authTag".to_string(), auth_tag),
+            ]),
+        },
+    ]);
+
+    save_paired_device_meta(
+        dir.path(),
+        &PairedIosDeviceMeta {
+            udid: udid.to_string(),
+            device_name: Some("Migrated iPhone".to_string()),
+            model: Some("iPhone17,3".to_string()),
+            last_ip: Some("127.0.0.1".to_string()),
+            last_port: Some(stale_port),
+            mdns_hostnames: vec!["Old-Phone.local".to_string()],
+            updated_at_ms: 1,
+        },
+    )
+    .unwrap();
+    backend.cache_wifi_endpoint_with_port(
+        udid,
+        WifiEndpoint {
+            addr: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+            scope_id: None,
+        },
+        stale_port,
+    );
+
+    // 1. Control entry (perform_gesture) tries stale_port, fails, excludes it in the SAME request,
+    //    falls back to the live mDNS candidate (live_port), refreshes cache + metadata, and connects.
+    let _ = backend
+        .perform_gesture(udid, PhoneGestureKind::KeyHome, None)
+        .await;
+    assert!(
+        stale_accepts.load(Ordering::SeqCst) >= 1,
+        "stale cached endpoint should be attempted first"
+    );
+    assert!(
+        live_accepts.load(Ordering::SeqCst) >= 1,
+        "control request must fall back to live mDNS non-default port {live_port} in the same request"
+    );
+    // The fake live_listener closes immediately without speaking RemotePairing, so the
+    // failed transport evicts the transient cache while persisted metadata retains live_port.
+    assert_eq!(backend.cached_wifi_endpoint_with_port(udid), None);
+    let refreshed = load_paired_device_meta(dir.path(), udid).unwrap().unwrap();
+    assert_eq!(refreshed.last_port, Some(live_port));
+    assert!(refreshed
+        .mdns_hostnames
+        .iter()
+        .any(|h| h.eq_ignore_ascii_case("Migrated-Phone.local")));
+
+    // 2. list_devices() must run exactly ONE bounded mDNS browse and emit the device once.
+    backend.mdns_browse_count.store(0, Ordering::SeqCst);
+    let listed = backend.list_devices().await.unwrap();
+    let matches: Vec<_> = listed.iter().filter(|d| d.id == udid).collect();
+    assert_eq!(matches.len(), 1, "list_devices must not duplicate deferred/paired entries");
+    assert_eq!(
+        backend.mdns_browse_count.load(Ordering::SeqCst),
+        1,
+        "list_devices must perform at most one bounded mDNS browse"
+    );
+
+    stale_task.abort();
+    live_task.abort();
+}

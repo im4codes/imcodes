@@ -204,6 +204,21 @@ fn reject_symlink(path: &Path) -> Result<(), String> {
     }
 }
 
+fn ensure_safe_pairing_dir(data_dir: &Path) -> Result<PathBuf, String> {
+    let dir = pairing_dir(data_dir);
+    match std::fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err(format!("refusing symlink pairing dir: {}", dir.display()))
+        }
+        Ok(meta) if !meta.is_dir() => {
+            Err(format!("pairing path is not a directory: {}", dir.display()))
+        }
+        Ok(_) => Ok(dir),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(dir),
+        Err(e) => Err(format!("failed to stat pairing dir {}: {e}", dir.display())),
+    }
+}
+
 fn write_private_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = target
         .parent()
@@ -254,6 +269,9 @@ fn write_private_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> 
 
 /// Check whether a persisted `RpPairingFile` exists for `udid`.
 pub fn has_pairing_file(data_dir: &Path, udid: &str) -> bool {
+    if ensure_safe_pairing_dir(data_dir).is_err() {
+        return false;
+    }
     pairing_file_path(data_dir, udid)
         .map(|p| {
             std::fs::symlink_metadata(&p)
@@ -269,6 +287,7 @@ pub fn save_pairing_file(
     udid: &str,
     file: &RpPairingFile,
 ) -> Result<PathBuf, String> {
+    let _ = ensure_safe_pairing_dir(data_dir)?;
     let target = pairing_file_path(data_dir, udid)?;
     let bytes = file.to_bytes();
     write_private_file_atomic(&target, &bytes)?;
@@ -277,6 +296,7 @@ pub fn save_pairing_file(
 
 /// Load a persisted `RpPairingFile` for `udid`, rejecting symlinks.
 pub fn load_pairing_file(data_dir: &Path, udid: &str) -> Result<Option<RpPairingFile>, String> {
+    let _ = ensure_safe_pairing_dir(data_dir)?;
     let target = pairing_file_path(data_dir, udid)?;
     let meta = match std::fs::symlink_metadata(&target) {
         Ok(m) => m,
@@ -298,6 +318,7 @@ pub fn save_paired_device_meta(
     data_dir: &Path,
     meta: &PairedIosDeviceMeta,
 ) -> Result<PathBuf, String> {
+    let _ = ensure_safe_pairing_dir(data_dir)?;
     let target = paired_device_meta_path(data_dir, &meta.udid)?;
     let json = serde_json::to_vec_pretty(meta)
         .map_err(|e| format!("failed to serialize paired device meta: {e}"))?;
@@ -305,11 +326,64 @@ pub fn save_paired_device_meta(
     Ok(target)
 }
 
+/// Persist `<udid>.plist` and `<udid>.meta.json` together, rolling back `.plist`
+/// (restoring the previous valid file if re-pairing, or removing a newly created
+/// file) when metadata persistence fails so callers never observe a false success.
+pub fn save_pairing_with_meta(
+    data_dir: &Path,
+    udid: &str,
+    file: &RpPairingFile,
+    meta: &PairedIosDeviceMeta,
+) -> Result<PathBuf, String> {
+    let stem = sanitize_udid_stem(udid)?;
+    if meta.udid != stem {
+        return Err(format!(
+            "ios_pairing_meta_save_failed: metadata udid '{}' does not match '{stem}'",
+            meta.udid
+        ));
+    }
+    let _ = ensure_safe_pairing_dir(data_dir)?;
+    let plist_target = pairing_file_path(data_dir, &stem)?;
+    let meta_target = paired_device_meta_path(data_dir, &stem)?;
+    reject_symlink(&plist_target)?;
+    reject_symlink(&meta_target)?;
+    if let Ok(existing_meta) = std::fs::symlink_metadata(&meta_target) {
+        if !existing_meta.is_file() {
+            return Err(format!(
+                "ios_pairing_meta_save_failed: metadata path is not a regular file: {}",
+                meta_target.display()
+            ));
+        }
+    }
+    let plist_bytes = file.to_bytes();
+    let meta_json = serde_json::to_vec_pretty(meta)
+        .map_err(|e| format!("ios_pairing_meta_save_failed: serialize error: {e}"))?;
+    let previous_plist = match std::fs::symlink_metadata(&plist_target) {
+        Ok(m) if m.is_file() && !m.file_type().is_symlink() => std::fs::read(&plist_target).ok(),
+        Ok(_) | Err(_) => None,
+    };
+
+    write_private_file_atomic(&plist_target, &plist_bytes)?;
+    if let Err(err) = write_private_file_atomic(&meta_target, &meta_json) {
+        match previous_plist {
+            Some(prev) => {
+                let _ = write_private_file_atomic(&plist_target, &prev);
+            }
+            None => {
+                let _ = std::fs::remove_file(&plist_target);
+            }
+        }
+        return Err(format!("ios_pairing_meta_save_failed: {err}"));
+    }
+    Ok(plist_target)
+}
+
 /// Load persisted `PairedIosDeviceMeta` for `udid`, rejecting symlinks.
 pub fn load_paired_device_meta(
     data_dir: &Path,
     udid: &str,
 ) -> Result<Option<PairedIosDeviceMeta>, String> {
+    let _ = ensure_safe_pairing_dir(data_dir)?;
     let target = paired_device_meta_path(data_dir, udid)?;
     let meta = match std::fs::symlink_metadata(&target) {
         Ok(m) => m,
@@ -332,13 +406,9 @@ pub fn load_paired_device_meta(
 /// Enumerate all valid persisted `<udid>.plist` records (and optional `.meta.json`),
 /// skipping symlinks, non-plist entries, and invalid filenames.
 pub fn list_paired_devices(data_dir: &Path) -> Vec<PairedIosDeviceRecord> {
-    let dir = pairing_dir(data_dir);
-    let Ok(dir_meta) = std::fs::symlink_metadata(&dir) else {
+    let Ok(dir) = ensure_safe_pairing_dir(data_dir) else {
         return Vec::new();
     };
-    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
-        return Vec::new();
-    }
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return Vec::new();
     };
@@ -382,8 +452,9 @@ pub fn update_paired_device_endpoint(
     port: u16,
     hostname: Option<&str>,
 ) -> Result<bool, String> {
+    let _ = ensure_safe_pairing_dir(data_dir)?;
     let normalized_ip = normalize_ip_addr(ip).to_string();
-    let existing = load_paired_device_meta(data_dir, udid).ok().flatten();
+    let existing = load_paired_device_meta(data_dir, udid)?;
     let mut meta = existing.unwrap_or(PairedIosDeviceMeta {
         udid: udid.to_string(),
         device_name: None,
@@ -424,6 +495,7 @@ pub fn update_paired_device_endpoint(
 
 /// Remove a persisted `RpPairingFile` and its paired `.meta.json` for `udid` (idempotent, symlink-safe).
 pub fn delete_pairing_file(data_dir: &Path, udid: &str) -> Result<(), String> {
+    let _ = ensure_safe_pairing_dir(data_dir)?;
     let target = pairing_file_path(data_dir, udid)?;
     let meta_target = paired_device_meta_path(data_dir, udid)?;
     reject_symlink(&target)?;
@@ -444,7 +516,7 @@ fn load_or_create_host_identity(
     data_dir: &Path,
     host_name: &str,
 ) -> Result<(PairableHostInfo, RpPairingFile), String> {
-    let id_path = pairing_dir(data_dir).join(HOST_IDENTITY_FILE);
+    let id_path = ensure_safe_pairing_dir(data_dir)?.join(HOST_IDENTITY_FILE);
     if let Ok(meta) = std::fs::symlink_metadata(&id_path) {
         if meta.file_type().is_symlink() {
             return Err(format!("refusing symlink host identity: {}", id_path.display()));
@@ -644,7 +716,6 @@ pub async fn pair_via_usb_lockdown(
     })?
     .map_err(|e| format!("ios_usb_rp_pairing_failed: {e}"))?;
 
-    let saved_path = save_pairing_file(data_dir, udid, &pairing_file)?;
     let peer = client.paired_peer_device().ok();
     let device_name = peer
         .map(|d| d.name.clone())
@@ -656,8 +727,10 @@ pub async fn pair_via_usb_lockdown(
         .as_deref()
         .map(|n| extract_mdns_hostnames(None, n))
         .unwrap_or_default();
-    let _ = save_paired_device_meta(
+    let saved_path = save_pairing_with_meta(
         data_dir,
+        udid,
+        &pairing_file,
         &PairedIosDeviceMeta {
             udid: udid.to_string(),
             device_name: device_name.clone(),
@@ -667,7 +740,7 @@ pub async fn pair_via_usb_lockdown(
             mdns_hostnames,
             updated_at_ms: now_epoch_ms(),
         },
-    );
+    )?;
 
     Ok(IosWifiPairingResult {
         udid: udid.to_string(),
@@ -757,7 +830,6 @@ where
             .ok_or_else(|| "ios_wireless_pair_missing_udid".to_string())?
             .to_string()
     };
-    let saved_path = save_pairing_file(data_dir, &resolved_udid, &pairing_file)?;
     let device_name = if peer.name.trim().is_empty() {
         None
     } else {
@@ -772,8 +844,10 @@ where
         .as_deref()
         .map(|n| extract_mdns_hostnames(None, n))
         .unwrap_or_default();
-    let _ = save_paired_device_meta(
+    let saved_path = save_pairing_with_meta(
         data_dir,
+        &resolved_udid,
+        &pairing_file,
         &PairedIosDeviceMeta {
             udid: resolved_udid.clone(),
             device_name: device_name.clone(),
@@ -783,7 +857,7 @@ where
             mdns_hostnames,
             updated_at_ms: now_epoch_ms(),
         },
-    );
+    )?;
     Ok(IosWifiPairingResult {
         udid: resolved_udid,
         mode: "wireless".to_string(),
@@ -962,6 +1036,128 @@ mod tests {
             assert!(save_paired_device_meta(dir.path(), &updated).is_err());
             assert!(delete_pairing_file(dir.path(), udid).is_err());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pairing_dir_symlink_rejected_across_read_write_list_and_delete() {
+        let missing_root = tempfile::tempdir().unwrap();
+        let udid = "00008140-001148123CC0801C";
+        // Missing pairing dir: reads return None, list returns empty, delete is idempotent.
+        assert!(!has_pairing_file(missing_root.path(), udid));
+        assert!(load_pairing_file(missing_root.path(), udid).unwrap().is_none());
+        assert!(load_paired_device_meta(missing_root.path(), udid).unwrap().is_none());
+        assert!(list_paired_devices(missing_root.path()).is_empty());
+        delete_pairing_file(missing_root.path(), udid).unwrap();
+
+        // Populate an outside directory with real pairing + meta files.
+        let outside = tempfile::tempdir().unwrap();
+        let outside_pair_dir = outside.path().join("ios-remote-pairing");
+        std::fs::create_dir_all(&outside_pair_dir).unwrap();
+        let mut rp = RpPairingFile::generate("IM.codes-outside");
+        rp.alt_irk = Some(vec![0x44u8; 16]);
+        let meta = PairedIosDeviceMeta {
+            udid: udid.to_string(),
+            device_name: Some("Outside iPhone".to_string()),
+            model: Some("iPhone17,3".to_string()),
+            last_ip: Some("192.168.1.20".to_string()),
+            last_port: Some(49152),
+            mdns_hostnames: vec!["Outside.local".to_string()],
+            updated_at_ms: 100,
+        };
+        let outside_plist = outside_pair_dir.join(format!("{udid}.plist"));
+        let outside_meta = outside_pair_dir.join(format!("{udid}.meta.json"));
+        std::fs::write(&outside_plist, rp.to_bytes()).unwrap();
+        std::fs::write(&outside_meta, serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+        let orig_plist_bytes = std::fs::read(&outside_plist).unwrap();
+        let orig_meta_bytes = std::fs::read(&outside_meta).unwrap();
+
+        // Point <data_dir>/ios-remote-pairing symlink at outside_pair_dir.
+        let root = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(&outside_pair_dir, pairing_dir(root.path())).unwrap();
+
+        assert!(!has_pairing_file(root.path(), udid));
+        assert!(list_paired_devices(root.path()).is_empty());
+        assert!(load_pairing_file(root.path(), udid).is_err());
+        assert!(load_paired_device_meta(root.path(), udid).is_err());
+        assert!(save_pairing_file(root.path(), udid, &rp).is_err());
+        assert!(save_paired_device_meta(root.path(), &meta).is_err());
+        assert!(save_pairing_with_meta(root.path(), udid, &rp, &meta).is_err());
+        assert!(update_paired_device_endpoint(
+            root.path(),
+            udid,
+            IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 99)),
+            51234,
+            Some("Evil.local"),
+        )
+        .is_err());
+        assert!(delete_pairing_file(root.path(), udid).is_err());
+        assert!(load_or_create_host_identity(root.path(), "IM.codes").is_err());
+
+        // Outside files must remain completely intact.
+        assert_eq!(std::fs::read(&outside_plist).unwrap(), orig_plist_bytes);
+        assert_eq!(std::fs::read(&outside_meta).unwrap(), orig_meta_bytes);
+    }
+
+    #[test]
+    fn save_pairing_with_meta_rolls_back_plist_when_meta_write_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let udid = "00008140-001148123CC0801C";
+        let mut orig_rp = RpPairingFile::generate("IM.codes-orig");
+        orig_rp.alt_irk = Some(vec![0x11u8; 16]);
+        let mut new_rp = RpPairingFile::generate("IM.codes-new");
+        new_rp.alt_irk = Some(vec![0x22u8; 16]);
+        let meta = PairedIosDeviceMeta {
+            udid: udid.to_string(),
+            device_name: Some("Test iPhone".to_string()),
+            model: Some("iPhone17,3".to_string()),
+            last_ip: Some("192.168.1.33".to_string()),
+            last_port: None,
+            mdns_hostnames: vec!["Test-iPhone.local".to_string()],
+            updated_at_ms: 42,
+        };
+
+        // Place a directory at meta_path so plist write succeeds while meta atomic rename fails.
+        let meta_path = paired_device_meta_path(dir.path(), udid).unwrap();
+        std::fs::create_dir_all(&meta_path).unwrap();
+
+        // Case 1: Fresh pairing must fail and leave no orphan .plist behind.
+        let err = save_pairing_with_meta(dir.path(), udid, &new_rp, &meta).unwrap_err();
+        assert!(err.contains("ios_pairing_meta_save_failed"), "unexpected err: {err}");
+        assert!(!has_pairing_file(dir.path(), udid));
+
+        // Case 2: Re-pairing over an existing valid .plist must fail and keep the old .plist intact.
+        save_pairing_file(dir.path(), udid, &orig_rp).unwrap();
+        let orig_bytes = std::fs::read(pairing_file_path(dir.path(), udid).unwrap()).unwrap();
+        let err2 = save_pairing_with_meta(dir.path(), udid, &new_rp, &meta).unwrap_err();
+        assert!(err2.contains("ios_pairing_meta_save_failed"), "unexpected err: {err2}");
+        assert_eq!(
+            std::fs::read(pairing_file_path(dir.path(), udid).unwrap()).unwrap(),
+            orig_bytes
+        );
+
+        // Case 3: Also reject a symlinked meta_path without overwriting existing .plist.
+        std::fs::remove_dir(&meta_path).unwrap();
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("outside.meta.json");
+            std::fs::write(&target, "{}").unwrap();
+            std::os::unix::fs::symlink(&target, &meta_path).unwrap();
+            assert!(save_pairing_with_meta(dir.path(), udid, &new_rp, &meta).is_err());
+            assert_eq!(
+                std::fs::read(pairing_file_path(dir.path(), udid).unwrap()).unwrap(),
+                orig_bytes
+            );
+            std::fs::remove_file(&meta_path).unwrap();
+        }
+
+        // Case 4: Normal path persists both .plist and .meta.json.
+        save_pairing_with_meta(dir.path(), udid, &new_rp, &meta).unwrap();
+        assert_eq!(
+            load_pairing_file(dir.path(), udid).unwrap().unwrap().identifier,
+            new_rp.identifier
+        );
+        assert_eq!(load_paired_device_meta(dir.path(), udid).unwrap(), Some(meta));
     }
 
     #[tokio::test]
