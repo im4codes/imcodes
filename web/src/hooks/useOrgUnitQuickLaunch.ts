@@ -120,6 +120,7 @@ export interface UseOrgUnitQuickLaunchOptions {
   selectedServerId?: string | null;
   onlineServers?: readonly OrgQuickLaunchServerOption[];
   availability?: AgentAvailabilityMap | null;
+  requireVerifiedLogin?: boolean;
   ws?: OrgQuickLaunchWsLike | null;
   resolveServerWs?: (serverId: string) => OrgQuickLaunchWsLike | null;
   existingProjectNamesByServer?: Readonly<Record<string, readonly string[]>>;
@@ -145,12 +146,13 @@ const EMPTY_SKILL_INSTALL_STATE: SkillInstallState = Object.freeze({
 const UNAUTH_REASON_RE = /unauth|not.?auth|not.?log|login|sign.?in|credential|api.?key|expired/i;
 
 /**
- * Determine whether an agent availability entry is actually usable for spawning
- * (installed AND not flagged as unauthenticated / requiring login).
+ * Determine whether an agent availability entry is actually usable for spawning.
+ * Requires installed binary, no unauthenticated reason, and daemon-verified `loggedIn === true`.
  */
 export function isAgentAvailabilityEntryUsable(entry: AgentAvailabilityEntry | undefined | null): boolean {
   if (!entry || entry.installed !== true) return false;
   if (entry.reason && UNAUTH_REASON_RE.test(entry.reason)) return false;
+  if (entry.loggedIn !== true) return false;
   return true;
 }
 
@@ -199,6 +201,7 @@ export function useOrgUnitQuickLaunch(options: UseOrgUnitQuickLaunchOptions) {
     selectedServerId,
     onlineServers = [],
     availability,
+    requireVerifiedLogin = false,
     ws,
     resolveServerWs,
     existingProjectNamesByServer,
@@ -247,6 +250,15 @@ export function useOrgUnitQuickLaunch(options: UseOrgUnitQuickLaunchOptions) {
   const setAgentType = useCallback((next: string) => {
     agentManuallyChosenRef.current = true;
     setAgentTypeState(next);
+  }, []);
+
+  const setTargetServerIdWrapped = useCallback((next: string) => {
+    setTargetServerId((prev) => {
+      if (prev !== next) {
+        agentManuallyChosenRef.current = false;
+      }
+      return next;
+    });
   }, []);
 
   // Automatically select the first live-usable agent when availability arrives
@@ -641,7 +653,7 @@ export function useOrgUnitQuickLaunch(options: UseOrgUnitQuickLaunchOptions) {
     nodeOverrides?: readonly OrgQuickLaunchDraftNode[];
   }) => {
     if (running) return null;
-    if (usableAgentCount === 0) {
+    if (usableAgentCount === 0 || (requireVerifiedLogin && usableAgentCount === null)) {
       setBatchError(t('opcHub.wizard.noAiLoggedInHint'));
       return null;
     }
@@ -751,6 +763,7 @@ export function useOrgUnitQuickLaunch(options: UseOrgUnitQuickLaunchOptions) {
     progressByRef,
     relayOrigin,
     running,
+    requireVerifiedLogin,
     t,
     targetServerId,
     usableAgentCount,
@@ -922,7 +935,7 @@ export function useOrgUnitQuickLaunch(options: UseOrgUnitQuickLaunchOptions) {
     draftTreeItems,
     spawnNodes,
     targetServerId,
-    setTargetServerId,
+    setTargetServerId: setTargetServerIdWrapped,
     baseWorkspaceDir,
     setBaseWorkspaceDir,
     agentType,

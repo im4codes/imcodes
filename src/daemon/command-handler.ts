@@ -30,7 +30,7 @@ import { switchMatchingPoolSubSessions } from './execution-pool-session-switch.j
 import { resolvePeerAuditProviderFamily } from '../../shared/peer-audit.js';
 import { normalizeModelTierKnowledgeProvider } from '../../shared/supervision-execution-pool.js';
 import { loadModelTierKnowledge } from './model-tier-knowledge.js';
-import { probeExecutionPoolSdks } from './sdk-execution-pool-probe.js';
+import { enrichAgentAvailabilityWithLoginStatus, probeExecutionPoolSdks } from './sdk-execution-pool-probe.js';
 import {
   TASK_PAIR_CLOSE_ERROR,
   TASK_PAIR_CLOSE_MSG,
@@ -11058,6 +11058,17 @@ function publishDetectAgentsResult(
   } catch { /* not connected */ }
 }
 
+async function enrichDetectAgentsResult(result: DetectInstalledAgentsResult): Promise<DetectInstalledAgentsResult> {
+  const sdkProbe = await probeExecutionPoolSdks({
+    deps: { detectInstalledAgents: async () => result.agents },
+  }).catch(() => null);
+  if (!sdkProbe) return result;
+  return {
+    ...result,
+    agents: enrichAgentAvailabilityWithLoginStatus(result.agents, sdkProbe.sdks),
+  };
+}
+
 async function handleDetectAgents(cmd: Record<string, unknown>, serverLink: ServerLink): Promise<void> {
   const mySeq = ++detectAgentsRequestSeq;
   const forceRefresh = cmd.forceRefresh === true;
@@ -11066,8 +11077,9 @@ async function handleDetectAgents(cmd: Record<string, unknown>, serverLink: Serv
       serverLink.send(snapshot);
     } catch { /* not connected */ }
   }
-  const result = await detectInstalledAgentsWithMetadata({ forceRefresh }).catch(() => null);
-  if (!result) return;
+  const rawResult = await detectInstalledAgentsWithMetadata({ forceRefresh }).catch(() => null);
+  if (!rawResult) return;
+  const result = await enrichDetectAgentsResult(rawResult);
   for (const snapshot of getInFlightInstallProgressSnapshots()) {
     try {
       serverLink.send(snapshot);
@@ -11090,13 +11102,14 @@ async function handleInstallAgent(cmd: Record<string, unknown>, serverLink: Serv
       deps: {
         verifyInstalled: async (agentId) => {
           const mySeq = ++detectAgentsRequestSeq;
-          const result = await detectInstalledAgentsWithMetadata({
+          const rawResult = await detectInstalledAgentsWithMetadata({
             forceRefresh: true,
             afterInstall: true,
           }).catch(() => null);
-          if (!result) {
+          if (!rawResult) {
             return { installed: false, reason: 'Failed to verify agent availability after installation' };
           }
+          const result = await enrichDetectAgentsResult(rawResult);
           publishDetectAgentsResult(result, mySeq, serverLink);
           const entry = result.agents[agentId];
           return {

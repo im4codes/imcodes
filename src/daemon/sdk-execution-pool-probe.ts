@@ -531,3 +531,33 @@ export async function probeExecutionPoolSdks(
     sdks,
   };
 }
+
+/**
+ * Attach daemon-verified `loggedIn` status from probeExecutionPoolSdks onto
+ * AgentAvailabilityMap entries without leaking credentials or mutating input.
+ */
+export function enrichAgentAvailabilityWithLoginStatus(
+  agents: AgentAvailabilityMap,
+  sdks: readonly ExecutionPoolSdkSummary[],
+): AgentAvailabilityMap {
+  const loginByProvider = new Map<string, boolean>();
+  for (const sdk of sdks) {
+    loginByProvider.set(sdk.provider, sdk.loggedIn === true);
+  }
+  const out: AgentAvailabilityMap = {};
+  for (const [agentId, entry] of Object.entries(agents)) {
+    if (!entry) continue;
+    let loggedIn: boolean | undefined;
+    if (loginByProvider.has(agentId)) {
+      loggedIn = loginByProvider.get(agentId);
+    } else if (isCodexFamily(agentId) && loginByProvider.has('codex-sdk')) {
+      loggedIn = loginByProvider.get('codex-sdk');
+    } else if (isClaudeCodeFamily(agentId) && loginByProvider.has('claude-code-sdk')) {
+      loggedIn = loginByProvider.get('claude-code-sdk');
+    } else if (entry.installed) {
+      loggedIn = false;
+    }
+    out[agentId] = loggedIn !== undefined ? { ...entry, loggedIn } : entry;
+  }
+  return out;
+}

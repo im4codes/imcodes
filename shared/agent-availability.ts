@@ -22,6 +22,8 @@ export const AGENT_AVAILABILITY_MSG = {
 
 export interface AgentAvailabilityEntry {
   installed: boolean;
+  /** Daemon-verified authentication readiness from local/live SDK probe (never exposes credentials). */
+  loggedIn?: boolean;
   reason?: string;
   installable?: boolean;
 }

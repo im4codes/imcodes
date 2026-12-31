@@ -145,16 +145,27 @@ export function pinOpcPrimaryTargets(
   });
 
   if (maxItems <= 0) return [];
-  // Keep every pre-existing unrelated item up to capacity: reserve slots for primary first,
-  // unless existing already filled capacity in which case replace none and keep primary up to remaining space.
-  const combined = [...primary, ...remainder];
-  if (combined.length <= maxItems) return combined;
-  if (remainder.length >= maxItems) {
-    // Full workbench: never silently evict user's existing tabs.
-    return remainder.slice(0, maxItems);
+  // Preserve every pre-existing item first (both matched OPC targets and unrelated tabs),
+  // and admit new OPC targets only into remaining capacity up to maxItems.
+  const matchedExisting: WorkspaceAggregateItem[] = [];
+  const newTargets: WorkspaceAggregateItem[] = [];
+  for (const item of primary) {
+    const key = workspaceAggregateItemKey(item.serverId, item.sessionName, item.relayUrl, primaryRelayUrl);
+    if (existingByKey.has(key)) matchedExisting.push(item);
+    else newTargets.push(item);
   }
-  const primaryBudget = Math.max(0, maxItems - remainder.length);
-  return [...primary.slice(0, primaryBudget), ...remainder];
+  const keptExistingCount = Math.min(maxItems, matchedExisting.length + remainder.length);
+  const newBudget = Math.max(0, maxItems - keptExistingCount);
+  const allowedNewKeys = new Set(
+    newTargets
+      .slice(0, newBudget)
+      .map((item) => workspaceAggregateItemKey(item.serverId, item.sessionName, item.relayUrl, primaryRelayUrl)),
+  );
+  const orderedPrimary = primary.filter((item) => {
+    const key = workspaceAggregateItemKey(item.serverId, item.sessionName, item.relayUrl, primaryRelayUrl);
+    return existingByKey.has(key) || allowedNewKeys.has(key);
+  });
+  return [...orderedPrimary, ...remainder].slice(0, maxItems);
 }
 
 export function readOpcBlueprintPref(rootUnitId?: string | null): string | null {

@@ -16,9 +16,14 @@ const mockRunSkills = vi.fn();
 const mockApplyCouncil = vi.fn();
 const mockRefreshAvailability = vi.fn();
 
+const mockWsA = { id: 'ws-a', connected: true, onMessage: vi.fn(() => () => {}), sendSessionCommand: vi.fn(), requestSessionList: vi.fn() };
+const mockWsB = { id: 'ws-b', connected: true, onMessage: vi.fn(() => () => {}), sendSessionCommand: vi.fn(), requestSessionList: vi.fn() };
+const mockAvailabilityByWs = new Map<unknown, { availability: AgentAvailabilityMap | null; detecting: boolean }>();
+
 let mockAvailability: AgentAvailabilityMap | null = {
   'codex-sdk': { installed: false },
 };
+let mockDetecting = false;
 
 vi.mock('../src/org-units-api.js', () => ({
   fetchOrgUnitTreeSnapshot: (...args: unknown[]) => mockFetchSnapshot(...args),
@@ -43,13 +48,16 @@ vi.mock('../src/api/advisory-council.js', () => ({
 }));
 
 vi.mock('../src/hooks/useAgentAvailability.js', () => ({
-  useAgentAvailability: () => ({
-    availability: mockAvailability,
-    detecting: false,
-    installStates: {},
-    refresh: (...args: unknown[]) => mockRefreshAvailability(...args),
-    installAgent: vi.fn(),
-  }),
+  useAgentAvailability: (ws: unknown) => {
+    const scoped = ws ? mockAvailabilityByWs.get(ws) : undefined;
+    return {
+      availability: scoped ? scoped.availability : mockAvailability,
+      detecting: scoped ? scoped.detecting : mockDetecting,
+      installStates: {},
+      refresh: (...args: unknown[]) => mockRefreshAvailability(...args),
+      installAgent: vi.fn(),
+    };
+  },
 }));
 
 vi.mock('react-i18next', () => ({
@@ -86,7 +94,9 @@ describe('OpcHubModal & OpcSetupWizard', () => {
     mockRunSkills.mockReset();
     mockApplyCouncil.mockReset();
     mockRefreshAvailability.mockReset();
+    mockAvailabilityByWs.clear();
     mockAvailability = { 'codex-sdk': { installed: false } };
+    mockDetecting = false;
   });
 
   afterEach(() => {
@@ -154,18 +164,24 @@ describe('OpcHubModal & OpcSetupWizard', () => {
     });
   });
 
-  it('blocks launch when 0 AIs are usable (uninstalled or installed-but-unauthenticated) while preserving template and offering refresh', async () => {
+  it('blocks launch when CLI is installed without verified loggedIn=true, while probing/null, and re-probes when switching target server', async () => {
     applyOrgUnitsSnapshot({ version: 1, updatedAt: 1, units: [], bindings: [] }, { accountUserId: 'u1' });
+    // Binary installed with NO loggedIn field (exact shape returned by bare probeCodex).
     mockAvailability = {
-      'codex-sdk': { installed: true, reason: 'Not logged in — run login first' },
-      'claude-code-sdk': { installed: false },
+      'codex-sdk': { installed: true },
+      'claude-code-sdk': { installed: true, loggedIn: false },
     };
 
-    const { getByTestId } = render(
+    const { getByTestId, rerender } = render(
       <OpcHubModal
         accountUserId="u1"
         selectedServerId="srv-1"
-        onlineServers={[{ id: 'srv-1', name: 'Main Mac', online: true }]}
+        onlineServers={[
+          { id: 'srv-1', name: 'Main Mac', online: true },
+          { id: 'srv-2', name: 'Remote Box', online: true },
+        ]}
+        ws={mockWsA as never}
+        resolveServerWs={(sid) => (sid === 'srv-1' ? mockWsA : sid === 'srv-2' ? mockWsB : null) as never}
         onSpawnMainSession={vi.fn()}
         onOpenAdvancedManager={() => {}}
         onClose={() => {}}
@@ -183,17 +199,64 @@ describe('OpcHubModal & OpcSetupWizard', () => {
 
     fireEvent.click(getByTestId('opc-wizard-refresh-ai-btn'));
     expect(mockRefreshAvailability).toHaveBeenCalledWith(true);
+    expect(mockBatchInit).not.toHaveBeenCalled();
 
-    // Launch must NOT have been called while 0 AIs are usable.
+    // Unknown/loading (availability === null) must also block launch.
+    mockAvailabilityByWs.set(mockWsA, { availability: null, detecting: true });
+    mockAvailabilityByWs.set(mockWsB, { availability: { 'codex-sdk': { installed: true, loggedIn: false } }, detecting: false });
+    rerender(
+      <OpcHubModal
+        accountUserId="u1"
+        selectedServerId="srv-1"
+        onlineServers={[
+          { id: 'srv-1', name: 'Main Mac', online: true },
+          { id: 'srv-2', name: 'Remote Box', online: true },
+        ]}
+        ws={mockWsA as never}
+        resolveServerWs={(sid) => (sid === 'srv-1' ? mockWsA : sid === 'srv-2' ? mockWsB : null) as never}
+        onSpawnMainSession={vi.fn()}
+        onOpenAdvancedManager={() => {}}
+        onClose={() => {}}
+      />,
+    );
+    expect(getByTestId('opc-wizard-probing-banner')).toBeTruthy();
+    expect((getByTestId('opc-wizard-launch-btn') as HTMLButtonElement).disabled).toBe(true);
+
+    // Server A is logged in; switching target dropdown to Server B (0 logged in) must invalidate Server A and block launch!
+    mockAvailabilityByWs.set(mockWsA, { availability: { 'codex-sdk': { installed: true, loggedIn: true } }, detecting: false });
+    rerender(
+      <OpcHubModal
+        accountUserId="u1"
+        selectedServerId="srv-1"
+        onlineServers={[
+          { id: 'srv-1', name: 'Main Mac', online: true },
+          { id: 'srv-2', name: 'Remote Box', online: true },
+        ]}
+        ws={mockWsA as never}
+        resolveServerWs={(sid) => (sid === 'srv-1' ? mockWsA : sid === 'srv-2' ? mockWsB : null) as never}
+        onSpawnMainSession={vi.fn()}
+        onOpenAdvancedManager={() => {}}
+        onClose={() => {}}
+      />,
+    );
+    expect((getByTestId('opc-wizard-launch-btn') as HTMLButtonElement).disabled).toBe(false);
+
+    const serverSelect = getByTestId('opc-wizard-server-select') as HTMLSelectElement;
+    serverSelect.value = 'srv-2';
+    serverSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    await waitFor(() => {
+      expect(getByTestId('opc-wizard-no-ai-banner')).toBeTruthy();
+      expect((getByTestId('opc-wizard-launch-btn') as HTMLButtonElement).disabled).toBe(true);
+    });
     expect(mockBatchInit).not.toHaveBeenCalled();
   });
 
   it('auto-selects non-first logged-in SDK, configures 2-seat council, pins workbench, saves blueprint pref, and finalizes after root retry', async () => {
     applyOrgUnitsSnapshot({ version: 1, updatedAt: 1, units: [], bindings: [] }, { accountUserId: 'u1' });
-    // First SDK (codex-sdk) is installed but NOT authenticated; second SDK (claude-code-sdk) IS usable.
+    // First SDK (codex-sdk) is installed with loggedIn=false; second SDK (claude-code-sdk) has loggedIn=true.
     mockAvailability = {
-      'codex-sdk': { installed: true, reason: 'unauthenticated' },
-      'claude-code-sdk': { installed: true },
+      'codex-sdk': { installed: true, loggedIn: false },
+      'claude-code-sdk': { installed: true, loggedIn: true },
     };
 
     const createdUnits = [
@@ -234,6 +297,8 @@ describe('OpcHubModal & OpcSetupWizard', () => {
         accountUserId="u1"
         selectedServerId="srv-1"
         onlineServers={[{ id: 'srv-1', name: 'Main Mac', online: true }]}
+        ws={mockWsA as never}
+        resolveServerWs={() => mockWsA as never}
         onSpawnMainSession={onSpawn}
         onOpenAdvancedManager={onOpenAdvanced}
         onClose={() => {}}
@@ -318,6 +383,22 @@ describe('OpcHubModal & OpcSetupWizard', () => {
     );
     expect(fullMerged).toHaveLength(WORKSPACE_AGGREGATE_MAX_ITEMS);
     expect(fullMerged.map((m) => m.sessionName)).toEqual(fullExisting.map((m) => m.sessionName));
+
+    // Exact Round 2 P0 #3 counterexample: maxItems=2, existing=[other, core], targets=[ceo, core]
+    // MUST preserve both existing items ([core, other]) and NEVER drop core.
+    const partialCapMerged = pinOpcPrimaryTargets(
+      [
+        { serverId: 'srv-1', sessionName: 'deck_other', addedAt: 1 },
+        { serverId: 'srv-1', sessionName: 'deck_core', addedAt: 2 },
+      ],
+      [
+        { serverId: 'srv-1', sessionName: 'deck_ceo' },
+        { serverId: 'srv-1', sessionName: 'deck_core' },
+      ],
+      null,
+      2,
+    );
+    expect(partialCapMerged.map((m) => m.sessionName)).toEqual(['deck_core', 'deck_other']);
   });
 
   it('renders optional enterprise OrgHubBannerExtension slot when supplied', () => {

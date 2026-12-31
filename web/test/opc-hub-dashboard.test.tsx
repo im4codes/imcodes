@@ -12,6 +12,15 @@ const mockUpsertBinding = vi.fn();
 const mockListSkills = vi.fn();
 const mockListMcp = vi.fn();
 const mockAckDriftAlert = vi.fn();
+const mockFetchServerSessions = vi.fn();
+
+vi.mock('../src/api.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/api.js')>();
+  return {
+    ...actual,
+    fetchServerSessions: (...args: unknown[]) => mockFetchServerSessions(...args),
+  };
+});
 
 vi.mock('../src/org-units-api.js', () => ({
   fetchOrgUnitTreeSnapshot: vi.fn(),
@@ -51,6 +60,7 @@ import { __resetOrgDispatchesStoreForTests, applyOrgDispatchesSnapshot } from '.
 import {
   __resetOpcHubStoreForTests,
   notifyOpcSkillsChanged,
+  registerOpcAppBridge,
   saveOpcBlueprintPref,
   upsertOpcOwnerAlert,
 } from '../src/stores/opc-hub-store.js';
@@ -89,6 +99,8 @@ describe('OpcCompanyDashboard inside OpcHubModal', () => {
     mockUpdateUnit.mockReset();
     mockUpsertBinding.mockReset();
     mockAckDriftAlert.mockReset();
+    mockFetchServerSessions.mockReset();
+    mockFetchServerSessions.mockResolvedValue([]);
     mockListSkills.mockReset();
     mockListSkills.mockResolvedValue([]);
     mockListMcp.mockResolvedValue({ servers: [], agents: [] });
@@ -285,5 +297,70 @@ describe('OpcCompanyDashboard inside OpcHubModal', () => {
     await waitFor(() => {
       expect(mockListSkills.mock.calls.length).toBeGreaterThan(callsBefore);
     });
+  });
+
+  it('tracks cross-server session status and skills per headServerId without misreporting running remote departments as stopped', async () => {
+    const units = [
+      makeUnit('u_hq', null, 'CEO Office', 'deck_a_brain'),
+      {
+        ...makeUnit('u_remote', 'u_hq', 'Remote Sales', 'deck_b_brain'),
+        headServerId: 'srv-b',
+      },
+      {
+        ...makeUnit('u_missing_a', 'u_hq', 'Missing Local Ops', 'deck_missing_a'),
+        headServerId: 'srv-a',
+      },
+    ];
+    units[0]!.headServerId = 'srv-a';
+    applyOrgUnitsSnapshot({ version: 2, updatedAt: 2000, units, bindings: [] }, { accountUserId: 'u1' });
+    applyOrgDispatchesSnapshot([], { accountUserId: 'u1' });
+
+    const jumpSpy = vi.fn();
+    registerOpcAppBridge({ jumpToSession: jumpSpy });
+
+    // Server A has only deck_a_brain running; Server B has deck_b_brain running.
+    mockFetchServerSessions.mockImplementation(async (srvId: string) => {
+      if (srvId === 'srv-b') return [{ name: 'deck_b_brain', project_name: 'sales', role: 'brain', agent_type: 'claude-code-sdk', state: 'idle' }];
+      return [];
+    });
+    // Server A has 0 skills; Server B has skills installed.
+    mockListSkills.mockImplementation(async (srvId: string) => {
+      if (srvId === 'srv-b') return [{ name: 'humanizer', scope: 'global', path: '/tmp/h' }, { name: 'pptx', scope: 'global', path: '/tmp/p' }];
+      return [];
+    });
+
+    const onSpawn = vi.fn(async () => 'deck_should_not_spawn');
+    const sessions = [{ name: 'deck_a_brain', state: 'idle' }] as unknown as SessionInfo[];
+
+    const { getByTestId } = render(
+      <OpcHubModal
+        accountUserId="u1"
+        selectedServerId="srv-a"
+        onlineServers={[
+          { id: 'srv-a', name: 'Server A', online: true },
+          { id: 'srv-b', name: 'Server B', online: true },
+        ]}
+        sessions={sessions}
+        onSpawnMainSession={onSpawn}
+        onOpenAdvancedManager={() => {}}
+        onClose={() => {}}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(getByTestId('opc-dept-status-u_remote').textContent).toContain('opcHub.status.ready');
+    });
+    expect(getByTestId('opc-dept-status-u_hq').textContent).toContain('opcHub.status.ready');
+    expect(getByTestId('opc-dept-status-u_missing_a').textContent).toContain('opcHub.status.stopped');
+
+    // Remote department uses Server B's skills list, NOT Server A's empty list!
+    expect(mockListSkills).toHaveBeenCalledWith('srv-b');
+    const remoteSkillBadge = getByTestId('opc-dept-skill-badge-u_remote').textContent ?? '';
+    expect(remoteSkillBadge).not.toContain('"ready":0');
+
+    // Clicking primary button on running remote dept jumps to Server B (never spawns duplicate).
+    fireEvent.click(getByTestId('opc-dept-primary-btn-u_remote'));
+    expect(jumpSpy).toHaveBeenCalledWith('srv-b', 'deck_b_brain');
+    expect(onSpawn).not.toHaveBeenCalled();
   });
 });

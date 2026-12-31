@@ -77,25 +77,42 @@ export function OpcSetupWizard({
   const [selectedSkillIds, setSelectedSkillIds] = useState<Set<string> | null>(null);
   const [completedInfo, setCompletedInfo] = useState<LaunchCompletedInfo | null>(null);
 
-  const probeServerId = selectedServerId ?? onlineServers.find((s) => s.online)?.id ?? '';
+  const [targetServerOverride, setTargetServerOverride] = useState<string | null>(null);
+  const defaultTargetServerId = useMemo(() => {
+    if (selectedServerId && onlineServers.some((s) => s.id === selectedServerId && s.online)) {
+      return selectedServerId;
+    }
+    return onlineServers.find((s) => s.online)?.id ?? selectedServerId ?? '';
+  }, [onlineServers, selectedServerId]);
+  const probeServerId = (
+    targetServerOverride
+    && (onlineServers.length === 0 || onlineServers.some((s) => s.id === targetServerOverride))
+  )
+    ? targetServerOverride
+    : defaultTargetServerId;
   const activeWs = useMemo(() => {
-    if (!probeServerId) return ws ?? null;
-    return resolveServerWs?.(probeServerId) ?? ws ?? null;
-  }, [probeServerId, resolveServerWs, ws]);
+    if (!probeServerId) return null;
+    if (resolveServerWs) return resolveServerWs(probeServerId);
+    return probeServerId === selectedServerId ? (ws ?? null) : null;
+  }, [probeServerId, resolveServerWs, selectedServerId, ws]);
 
   const availabilityState = useAgentAvailability((activeWs ?? null) as never, { enabled: Boolean(activeWs) });
+  const effectiveAvailability = activeWs && !availabilityState.detecting ? availabilityState.availability : null;
 
   const launch = useOrgUnitQuickLaunch({
     initialBlueprintId: ORG_INIT_BLUEPRINT_IDS.GENERAL_OWNER,
     accountUserId,
-    selectedServerId,
+    selectedServerId: probeServerId,
     onlineServers,
-    availability: availabilityState.availability,
+    availability: effectiveAvailability,
+    requireVerifiedLogin: true,
     ws,
     resolveServerWs,
     existingProjectNamesByServer,
     onSpawnMainSession,
   });
+  const loginCheckPending = Boolean(activeWs && (availabilityState.detecting || effectiveAvailability === null));
+  const loginBlocked = !activeWs || loginCheckPending || launch.usableAgentCount === null || launch.usableAgentCount === 0;
 
   const defaultSelectedSkills = useMemo<OpcRecommendedSkill[]>(() => {
     return launch.pack.skills.filter((s) => s.defaultSelected);
@@ -186,7 +203,7 @@ export function OpcSetupWizard({
   }, [launch.activeBlueprint]);
 
   const handleLaunch = async () => {
-    if (launch.usableAgentCount === 0) {
+    if (loginBlocked) {
       launch.setBatchError(t('opcHub.wizard.noAiLoggedInHint'));
       return;
     }
@@ -242,13 +259,20 @@ export function OpcSetupWizard({
             <p class="opc-muted">{t('opcHub.wizard.subhead')}</p>
           </div>
 
-          {launch.usableAgentCount === 0 && (
+          {loginCheckPending && (
+            <div class="opc-preflight-banner" role="status" data-testid="opc-wizard-probing-banner">
+              <span>{t('common.loading', 'Checking available AI logins...')}</span>
+            </div>
+          )}
+
+          {!loginCheckPending && (!activeWs || launch.usableAgentCount === 0) && (
             <div class="opc-preflight-banner" role="status" data-testid="opc-wizard-no-ai-banner">
               <span>{t('opcHub.wizard.noAiLoggedInHint')}</span>
               <button
                 type="button"
                 class="opc-btn opc-btn-ghost opc-btn-xs"
                 data-testid="opc-wizard-refresh-ai-btn"
+                disabled={!activeWs}
                 onClick={() => availabilityState.refresh(true)}
               >
                 {t('common.refresh', 'Refresh')}
@@ -355,8 +379,13 @@ export function OpcSetupWizard({
                   <span>{t('orgUnits.wizard.serverLabel')}</span>
                   <select
                     class="input"
+                    data-testid="opc-wizard-server-select"
                     value={launch.targetServerId}
-                    onChange={(e) => launch.setTargetServerId((e.target as HTMLSelectElement).value)}
+                    onChange={(e) => {
+                      const nextId = (e.target as HTMLSelectElement).value;
+                      setTargetServerOverride(nextId);
+                      launch.setTargetServerId(nextId);
+                    }}
                   >
                     {onlineServers.map((srv) => (
                       <option key={srv.id} value={srv.id} disabled={!srv.online}>
@@ -406,7 +435,7 @@ export function OpcSetupWizard({
               type="button"
               class="opc-btn opc-btn-primary opc-btn-lg"
               data-testid="opc-wizard-launch-btn"
-              disabled={launch.running || launch.usableAgentCount === 0}
+              disabled={launch.running || loginBlocked}
               onClick={() => { void handleLaunch(); }}
             >
               {t('opcHub.wizard.launchBtn')}
