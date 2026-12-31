@@ -32,6 +32,8 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.TimeZone;
 import java.util.UUID;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Pure Android SDK {@link CalendarContract} CRUD + locally persisted reminders
@@ -42,6 +44,15 @@ public final class MobileAssistantCalendarHelper {
     private static final long DEFAULT_SPAN_MS = 7L * 24L * 3600L * 1000L;
     private static final long MAX_SPAN_MS = 366L * 24L * 3600L * 1000L;
     private static final String OCCURRENCE_SEP = "@@";
+    private static final Pattern RFC5545_DURATION_PATTERN = Pattern.compile(
+            "^P(?:(\\d+)W)?(?:(\\d+)D)?(?:T(?:(\\d+)H)?(?:(\\d+)M)?(?:(\\d+)S)?)?$",
+            Pattern.CASE_INSENSITIVE
+    );
+    // Android CalendarContract.Events.DURATION also uses the RFC 2445 shorthand "P3600S".
+    private static final Pattern ANDROID_SECONDS_DURATION_PATTERN = Pattern.compile(
+            "^P(\\d+)S$",
+            Pattern.CASE_INSENSITIVE
+    );
 
     private MobileAssistantCalendarHelper() {}
 
@@ -328,7 +339,9 @@ public final class MobileAssistantCalendarHelper {
     /** Pure-JVM snapshot of a recurring master event and any existing exception row for an occurrence. */
     static final class CalendarMasterSnapshot {
         final String title;
-        final long durationMs;
+        @Nullable final Long durationMs;
+        @Nullable final Long instanceBeginMs;
+        @Nullable final Long instanceEndMs;
         final boolean allDay;
         final String timezone;
         @Nullable final String location;
@@ -337,7 +350,20 @@ public final class MobileAssistantCalendarHelper {
 
         CalendarMasterSnapshot(
                 String title,
-                long durationMs,
+                @Nullable Long durationMs,
+                boolean allDay,
+                String timezone,
+                @Nullable String location,
+                @Nullable String notes,
+                @Nullable Long existingExceptionEventId) {
+            this(title, durationMs, null, null, allDay, timezone, location, notes, existingExceptionEventId);
+        }
+
+        CalendarMasterSnapshot(
+                String title,
+                @Nullable Long durationMs,
+                @Nullable Long instanceBeginMs,
+                @Nullable Long instanceEndMs,
                 boolean allDay,
                 String timezone,
                 @Nullable String location,
@@ -345,12 +371,82 @@ public final class MobileAssistantCalendarHelper {
                 @Nullable Long existingExceptionEventId) {
             this.title = title;
             this.durationMs = durationMs;
+            this.instanceBeginMs = instanceBeginMs;
+            this.instanceEndMs = instanceEndMs;
             this.allDay = allDay;
             this.timezone = timezone;
             this.location = location;
             this.notes = notes;
             this.existingExceptionEventId = existingExceptionEventId;
         }
+    }
+
+    /**
+     * Parses a non-negative RFC 5545 / 2445 duration string (e.g. {@code PT1H}, {@code P3600S},
+     * {@code P1D}, {@code P1W}, {@code PT1H30M}) into milliseconds. Returns {@code null} for
+     * blank, negative, empty ({@code P}/{@code PT}), malformed, or overflowing inputs.
+     */
+    @Nullable
+    static Long parseRfc5545DurationMs(@Nullable String raw) {
+        if (raw == null) return null;
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) return null;
+        Matcher androidSec = ANDROID_SECONDS_DURATION_PATTERN.matcher(trimmed);
+        if (androidSec.matches()) {
+            try {
+                return Math.multiplyExact(Long.parseLong(androidSec.group(1)), 1_000L);
+            } catch (NumberFormatException | ArithmeticException ignored) {
+                return null;
+            }
+        }
+        Matcher m = RFC5545_DURATION_PATTERN.matcher(trimmed);
+        if (!m.matches()) return null;
+        boolean hasComponent = false;
+        long totalSeconds = 0L;
+        long[] multipliers = { 7L * 86_400L, 86_400L, 3_600L, 60L, 1L };
+        for (int i = 0; i < multipliers.length; i++) {
+            String group = m.group(i + 1);
+            if (group == null) continue;
+            hasComponent = true;
+            try {
+                long value = Long.parseLong(group);
+                long part = Math.multiplyExact(value, multipliers[i]);
+                totalSeconds = Math.addExact(totalSeconds, part);
+            } catch (NumberFormatException | ArithmeticException ignored) {
+                return null;
+            }
+        }
+        if (!hasComponent) return null;
+        try {
+            return Math.multiplyExact(totalSeconds, 1_000L);
+        } catch (ArithmeticException ignored) {
+            return null;
+        }
+    }
+
+    /**
+     * Resolves an occurrence's duration without ever coercing a null {@code DTEND} to zero.
+     * Priority: (1) exact {@code CalendarContract.Instances} BEGIN/END span (DST-safe),
+     * (2) RFC 5545 {@code Events.DURATION}, (3) non-null {@code DTSTART}/{@code DTEND} delta.
+     */
+    @Nullable
+    static Long resolveMasterDurationMs(
+            @Nullable Long instanceBeginMs,
+            @Nullable Long instanceEndMs,
+            @Nullable Long dtStartMs,
+            @Nullable Long dtEndMs,
+            @Nullable String rfcDuration) {
+        if (instanceBeginMs != null && instanceEndMs != null && instanceEndMs >= instanceBeginMs) {
+            return instanceEndMs - instanceBeginMs;
+        }
+        Long parsed = parseRfc5545DurationMs(rfcDuration);
+        if (parsed != null) {
+            return parsed;
+        }
+        if (dtStartMs != null && dtEndMs != null && dtEndMs >= dtStartMs) {
+            return dtEndMs - dtStartMs;
+        }
+        return null;
     }
 
     enum OpKind {
@@ -473,9 +569,22 @@ public final class MobileAssistantCalendarHelper {
             }
             // Insert a dedicated exception event for this single occurrence only.
             long effectiveStart = spec.startAtMs != null ? spec.startAtMs : spec.occurrenceStartMs;
-            long effectiveEnd = spec.endAtMs != null
-                    ? spec.endAtMs
-                    : (effectiveStart + Math.max(0L, master.durationMs));
+            long effectiveEnd;
+            if (spec.endAtMs != null) {
+                effectiveEnd = spec.endAtMs;
+            } else if (spec.startAtMs == null
+                    && master.instanceBeginMs != null
+                    && master.instanceEndMs != null
+                    && master.instanceEndMs >= master.instanceBeginMs) {
+                // Preserve exact CalendarContract.Instances end timestamp (handles DST shifts).
+                effectiveStart = master.instanceBeginMs;
+                effectiveEnd = master.instanceEndMs;
+            } else if (master.durationMs != null) {
+                effectiveEnd = effectiveStart + master.durationMs;
+            } else {
+                // Refuse to write a zero-length exception when duration cannot be resolved.
+                return null;
+            }
             if (effectiveEnd < effectiveStart) {
                 return null;
             }
@@ -663,6 +772,25 @@ public final class MobileAssistantCalendarHelper {
                 existingExceptionId = excCursor.getLong(0);
             }
         }
+        Long instanceBeginMs = null;
+        Long instanceEndMs = null;
+        Uri.Builder instBuilder = CalendarContract.Instances.CONTENT_URI.buildUpon();
+        ContentUris.appendId(instBuilder, occurrenceStartMs - 1_000L);
+        ContentUris.appendId(instBuilder, occurrenceStartMs + 1_000L);
+        try (Cursor instCursor = cr.query(
+                instBuilder.build(),
+                new String[]{
+                        CalendarContract.Instances.BEGIN,
+                        CalendarContract.Instances.END,
+                },
+                CalendarContract.Instances.EVENT_ID + " = ? AND " + CalendarContract.Instances.BEGIN + " = ?",
+                new String[]{ String.valueOf(masterEventId), String.valueOf(occurrenceStartMs) },
+                null)) {
+            if (instCursor != null && instCursor.moveToFirst() && !instCursor.isNull(0) && !instCursor.isNull(1)) {
+                instanceBeginMs = instCursor.getLong(0);
+                instanceEndMs = instCursor.getLong(1);
+            }
+        }
         Uri masterUri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, masterEventId);
         try (Cursor c = cr.query(
                 masterUri,
@@ -670,6 +798,7 @@ public final class MobileAssistantCalendarHelper {
                         CalendarContract.Events.TITLE,
                         CalendarContract.Events.DTSTART,
                         CalendarContract.Events.DTEND,
+                        CalendarContract.Events.DURATION,
                         CalendarContract.Events.ALL_DAY,
                         CalendarContract.Events.EVENT_TIMEZONE,
                         CalendarContract.Events.EVENT_LOCATION,
@@ -682,13 +811,25 @@ public final class MobileAssistantCalendarHelper {
                 return null;
             }
             String title = c.getString(0) != null ? c.getString(0) : "";
-            long dtStart = c.getLong(1);
-            long dtEnd = c.getLong(2);
-            boolean allDay = c.getInt(3) == 1;
-            String tz = c.getString(4) != null && !c.getString(4).isEmpty() ? c.getString(4) : TimeZone.getDefault().getID();
-            String location = c.getString(5);
-            String notes = c.getString(6);
-            return new CalendarMasterSnapshot(title, Math.max(0L, dtEnd - dtStart), allDay, tz, location, notes, existingExceptionId);
+            Long dtStart = c.isNull(1) ? null : c.getLong(1);
+            Long dtEnd = c.isNull(2) ? null : c.getLong(2);
+            String rfcDuration = c.isNull(3) ? null : c.getString(3);
+            boolean allDay = c.getInt(4) == 1;
+            String tz = c.getString(5) != null && !c.getString(5).isEmpty() ? c.getString(5) : TimeZone.getDefault().getID();
+            String location = c.getString(6);
+            String notes = c.getString(7);
+            Long resolvedDurationMs = resolveMasterDurationMs(instanceBeginMs, instanceEndMs, dtStart, dtEnd, rfcDuration);
+            return new CalendarMasterSnapshot(
+                    title,
+                    resolvedDurationMs,
+                    instanceBeginMs,
+                    instanceEndMs,
+                    allDay,
+                    tz,
+                    location,
+                    notes,
+                    existingExceptionId
+            );
         }
     }
 
@@ -805,7 +946,7 @@ public final class MobileAssistantCalendarHelper {
             if (plan == null) {
                 return MobileAssistantStore.errorResult(
                         MobileAssistantStore.ERROR_INVALID_REQUEST,
-                        "Updated event end time precedes start time."
+                        "Unable to resolve recurring occurrence duration or invalid time range."
                 );
             }
             if (!store.isAccountMatching(expectedScope, expectedGen)) {

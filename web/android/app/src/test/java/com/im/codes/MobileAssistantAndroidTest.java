@@ -701,4 +701,98 @@ public class MobileAssistantAndroidTest {
         assertEquals(1, store.loadReminders().length());
         assertEquals("rem_a", store.loadReminders().getJSONObject(0).getString("id"));
     }
+
+    @Test
+    public void calendarUpdatePlan_preservesRecurringDurationFromNullDtEndAndRfcDuration() throws Exception {
+        // RFC 5545 duration parsing.
+        assertEquals(Long.valueOf(3_600_000L), MobileAssistantCalendarHelper.parseRfc5545DurationMs("PT1H"));
+        assertEquals(Long.valueOf(3_600_000L), MobileAssistantCalendarHelper.parseRfc5545DurationMs("P3600S"));
+        assertEquals(Long.valueOf(5_400_000L), MobileAssistantCalendarHelper.parseRfc5545DurationMs("PT1H30M"));
+        assertEquals(Long.valueOf(86_400_000L), MobileAssistantCalendarHelper.parseRfc5545DurationMs("P1D"));
+        assertEquals(Long.valueOf(604_800_000L), MobileAssistantCalendarHelper.parseRfc5545DurationMs("P1W"));
+        assertNull(MobileAssistantCalendarHelper.parseRfc5545DurationMs(""));
+        assertNull(MobileAssistantCalendarHelper.parseRfc5545DurationMs("P"));
+        assertNull(MobileAssistantCalendarHelper.parseRfc5545DurationMs("PT"));
+        assertNull(MobileAssistantCalendarHelper.parseRfc5545DurationMs("-PT1H"));
+        assertNull(MobileAssistantCalendarHelper.parseRfc5545DurationMs("invalid"));
+
+        long occStart = 1_700_000_000_000L;
+
+        // Weekly 1-hour meeting with NULL DTEND and DURATION=PT1H (exact Android Events schema).
+        Long oneHourDuration = MobileAssistantCalendarHelper.resolveMasterDurationMs(
+                null, null, 1_699_000_000_000L, null, "PT1H"
+        );
+        assertEquals(Long.valueOf(3_600_000L), oneHourDuration);
+
+        MobileAssistantCalendarHelper.CalendarMasterSnapshot hourlyMaster =
+                new MobileAssistantCalendarHelper.CalendarMasterSnapshot(
+                        "Weekly Standup", oneHourDuration, false, "UTC", "Room 1", null, null
+                );
+
+        // Title-only edit must keep 1-hour duration, NOT collapse DTEND to DTSTART.
+        MobileAssistantCalendarHelper.CalendarUpdateSpec titleOnly =
+                MobileAssistantCalendarHelper.validateEventUpdate(
+                        new JSONObject().put("id", "99@@" + occStart).put("title", "Renamed Standup")
+                );
+        List<MobileAssistantCalendarHelper.PlannedOp> titleOps =
+                MobileAssistantCalendarHelper.planEventUpdate(titleOnly, hourlyMaster);
+        assertNotNull(titleOps);
+        assertEquals(1, titleOps.size());
+        assertEquals(Long.valueOf(occStart), titleOps.get(0).startAtMs);
+        assertEquals(Long.valueOf(occStart + 3_600_000L), titleOps.get(0).endAtMs);
+
+        // Reminder-only edit must also preserve 1-hour duration.
+        MobileAssistantCalendarHelper.CalendarUpdateSpec remOnly =
+                MobileAssistantCalendarHelper.validateEventUpdate(
+                        new JSONObject().put("id", "99@@" + occStart).put("alarmOffsetMinutes", 10)
+                );
+        List<MobileAssistantCalendarHelper.PlannedOp> remOps =
+                MobileAssistantCalendarHelper.planEventUpdate(remOnly, hourlyMaster);
+        assertNotNull(remOps);
+        assertEquals(2, remOps.size());
+        assertEquals(Long.valueOf(occStart + 3_600_000L), remOps.get(0).endAtMs);
+
+        // All-day recurring instance with NULL DTEND and DURATION=P1D preserves full 24h duration.
+        Long oneDayDuration = MobileAssistantCalendarHelper.resolveMasterDurationMs(
+                null, null, 1_699_000_000_000L, null, "P1D"
+        );
+        assertEquals(Long.valueOf(86_400_000L), oneDayDuration);
+        MobileAssistantCalendarHelper.CalendarMasterSnapshot allDayMaster =
+                new MobileAssistantCalendarHelper.CalendarMasterSnapshot(
+                        "Offsite", oneDayDuration, true, "UTC", null, null, null
+                );
+        List<MobileAssistantCalendarHelper.PlannedOp> allDayOps =
+                MobileAssistantCalendarHelper.planEventUpdate(titleOnly, allDayMaster);
+        assertNotNull(allDayOps);
+        assertEquals(Long.valueOf(occStart + 86_400_000L), allDayOps.get(0).endAtMs);
+        assertEquals(Boolean.TRUE, allDayOps.get(0).allDay);
+
+        // Real CalendarContract.Instances (BEGIN, END) takes priority over DURATION (handles DST shifts).
+        Long dstInstanceEnd = occStart + 3_600_000L + 3_600_000L; // 2h wall-clock fallback DST span
+        Long dstDuration = MobileAssistantCalendarHelper.resolveMasterDurationMs(
+                occStart, dstInstanceEnd, 1_699_000_000_000L, null, "PT1H"
+        );
+        assertEquals(Long.valueOf(7_200_000L), dstDuration);
+        MobileAssistantCalendarHelper.CalendarMasterSnapshot dstMaster =
+                new MobileAssistantCalendarHelper.CalendarMasterSnapshot(
+                        "DST Sync", dstDuration, occStart, dstInstanceEnd, false, "America/New_York", null, null, null
+                );
+        List<MobileAssistantCalendarHelper.PlannedOp> dstOps =
+                MobileAssistantCalendarHelper.planEventUpdate(titleOnly, dstMaster);
+        assertNotNull(dstOps);
+        assertEquals(dstInstanceEnd, dstOps.get(0).endAtMs);
+
+        // Unresolvable duration (no Instances, null DTEND, null/invalid DURATION) refuses to write.
+        assertNull(MobileAssistantCalendarHelper.resolveMasterDurationMs(
+                null, null, 1_699_000_000_000L, null, null
+        ));
+        assertNull(MobileAssistantCalendarHelper.resolveMasterDurationMs(
+                null, null, 1_699_000_000_000L, null, "BAD"
+        ));
+        MobileAssistantCalendarHelper.CalendarMasterSnapshot unknownMaster =
+                new MobileAssistantCalendarHelper.CalendarMasterSnapshot(
+                        "Broken Recurring", null, false, "UTC", null, null, null
+                );
+        assertNull(MobileAssistantCalendarHelper.planEventUpdate(titleOnly, unknownMaster));
+    }
 }
