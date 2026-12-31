@@ -1,6 +1,7 @@
 /** @vitest-environment jsdom */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  REMOTE_MIC_STARTUP_WATCHDOG_MS,
   cancelRemoteVoiceCapturePrime,
   matchPcAppMicDeviceId,
   primeRemoteVoiceCapture,
@@ -331,23 +332,126 @@ describe('remote-voice dual identical physical mic matching', () => {
       resume() { return Promise.resolve(); }
       close() { return Promise.resolve(); }
     });
+    // Alternate selecting BOTH members of the mixed group (physical AND virtual) ->
+    // both MUST fail closed with mic_ambiguous and ZERO getUserMedia calls.
+    for (const selectedUid of ['uid-phys', 'uid-virt']) {
+      resetRemoteVoiceClientForTesting();
+      vi.stubGlobal('__IMCODES_PC_APP__', {
+        isElectron: true,
+        platform: 'darwin',
+        voice: {
+          getInputDevice: vi.fn(async () => selectedUid),
+          getInputDevices: vi.fn(async () => pcDevices),
+        },
+      });
+      const onError = vi.fn();
+      const token = Symbol(`mixed-collision-${selectedUid}`);
+      expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: token, onError })).toBe(true);
+      await vi.waitFor(() => {
+        expect(onError).toHaveBeenCalled();
+      });
+      expect(String(onError.mock.calls[0]?.[0] ?? '')).toContain(`mic_ambiguous:${selectedUid}`);
+      expect(getUserMedia).not.toHaveBeenCalled();
+      cancelRemoteVoiceCapturePrime(token);
+    }
+  });
+
+  it('retries past stalled first explicit twin to the healthy second twin when shared groupId initially returned default', async () => {
+    vi.useFakeTimers();
+    const sharedGroupBrowser: BrowserMicDeviceInfo[] = [
+      { kind: 'audioinput', deviceId: 'default', label: 'Default - LG UltraFine Display Audio', groupId: 'grp-shared' },
+      { kind: 'audioinput', deviceId: 'lg-browser-1', label: 'LG UltraFine Display Audio', groupId: 'grp-shared' },
+      { kind: 'audioinput', deviceId: 'lg-browser-2', label: 'LG UltraFine Display Audio', groupId: 'grp-shared' },
+    ];
+    const requestedDeviceIds: string[] = [];
+    const onValidAudioFrame = vi.fn();
+    const onError = vi.fn();
+    let emitFramesForCurrent = false;
+    let activeProcessor: { onaudioprocess: ((ev: { inputBuffer: { getChannelData: (c: number) => Float32Array } }) => void) | null } | null = null;
+    const makeStream = (deviceId: string) => ({
+      getAudioTracks: () => [{ readyState: 'live', stop: vi.fn(), label: deviceId }],
+      getTracks: () => [{ readyState: 'live', stop: vi.fn(), label: deviceId }],
+    });
+    const getUserMedia = vi.fn(async (constraints: MediaStreamConstraints) => {
+      const exact = ((constraints.audio as MediaTrackConstraints)?.deviceId as { exact?: string })?.exact ?? '';
+      requestedDeviceIds.push(exact);
+      emitFramesForCurrent = exact === 'lg-browser-2';
+      return makeStream(exact) as unknown as MediaStream;
+    });
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: {
+        enumerateDevices: vi.fn(async () => sharedGroupBrowser),
+        getUserMedia,
+      },
+    });
+    vi.stubGlobal('AudioContext', class FakeAudioContext {
+      state = 'running';
+      sampleRate = 16_000;
+      destination = {};
+      createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
+      createScriptProcessor() {
+        const proc = {
+          connect() {},
+          disconnect() {},
+          onaudioprocess: null as ((ev: { inputBuffer: { getChannelData: (c: number) => Float32Array } }) => void) | null,
+        };
+        activeProcessor = proc;
+        return proc;
+      }
+      createGain() { return { gain: { value: 0 }, connect() {}, disconnect() {} }; }
+      resume() { return Promise.resolve(); }
+      close() { return Promise.resolve(); }
+    });
     vi.stubGlobal('__IMCODES_PC_APP__', {
       isElectron: true,
       platform: 'darwin',
       voice: {
-        getInputDevice: vi.fn(async () => 'uid-phys'),
-        getInputDevices: vi.fn(async () => pcDevices),
+        getInputDevice: vi.fn(async () => LG_UID_DEFAULT),
+        getInputDevices: vi.fn(async () => M3_PC_DEVICES),
       },
     });
-    const onError = vi.fn();
-    const token = Symbol('mixed-collision-with-desk');
-    expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: token, onError })).toBe(true);
-    await vi.waitFor(() => {
-      expect(onError).toHaveBeenCalled();
-    });
-    expect(String(onError.mock.calls[0]?.[0] ?? '')).toContain('mic_ambiguous:uid-phys');
-    expect(getUserMedia).not.toHaveBeenCalled();
-    cancelRemoteVoiceCapturePrime(token);
+    try {
+      const token = Symbol('shared-group-retry');
+      expect(primeRemoteVoiceCapture({
+        allowPrompt: true,
+        ownerToken: token,
+        onValidAudioFrame,
+        onError,
+      })).toBe(true);
+
+      // 1st attempt opens 'default' and stalls (no audio callback).
+      await vi.advanceTimersByTimeAsync(20);
+      expect(requestedDeviceIds).toEqual(['default']);
+
+      // Stall #1 triggers fallback #1 -> opens 'lg-browser-1' (which is also stalled OS default).
+      await vi.advanceTimersByTimeAsync(REMOTE_MIC_STARTUP_WATCHDOG_MS + 50);
+      expect(requestedDeviceIds).toEqual(['default', 'lg-browser-1']);
+
+      // Stall #2 retries remaining safe same-name physical sibling -> opens 'lg-browser-2'.
+      await vi.advanceTimersByTimeAsync(REMOTE_MIC_STARTUP_WATCHDOG_MS + 50);
+      expect(requestedDeviceIds).toEqual(['default', 'lg-browser-1', 'lg-browser-2']);
+      expect(emitFramesForCurrent).toBe(true);
+      expect(onError).not.toHaveBeenCalled();
+
+      // Deliver a live frame from 'lg-browser-2' -> capture succeeds cleanly!
+      const pcm = new Float32Array(1024).fill(0.1);
+      (activeProcessor as { onaudioprocess: ((ev: { inputBuffer: { getChannelData: (c: number) => Float32Array } }) => void) | null } | null)?.onaudioprocess?.({ inputBuffer: { getChannelData: () => pcm } });
+      expect(onValidAudioFrame).toHaveBeenCalledTimes(1);
+
+      // Also verify direct helper excludes both 'default' and 'lg-browser-1' in same-name mode.
+      expect(resolvePcAppPhysicalFallbackDeviceId(
+        'lg-browser-1',
+        LG_UID_DEFAULT,
+        M3_PC_DEVICES,
+        sharedGroupBrowser,
+        { excludedBrowserDeviceIds: new Set(['default', 'lg-browser-1']), sameNamePhysicalOnly: true },
+      )).toBe('lg-browser-2');
+
+      cancelRemoteVoiceCapturePrime(token);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('never returns default alias or skips both twins during failover when groupId is empty or shared', () => {
