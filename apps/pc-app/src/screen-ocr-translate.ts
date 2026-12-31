@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createInterface, type Interface as ReadlineInterface } from 'node:readline';
+import { guardChildStdin, safeEndChildStdin, safeWriteChildStdin } from './child-stdin.js';
 import { randomUUID } from 'node:crypto';
 import {
   DEFAULT_LM_STUDIO_LOOPBACK_ENDPOINT,
@@ -562,11 +563,7 @@ export function createScreenOcrTranslateEngine(deps: ScreenOcrTranslateDeps = {}
     const active = worker;
     worker = null;
     if (active) {
-      try {
-        active.stdin?.end?.();
-      } catch {
-        // ignore
-      }
+      safeEndChildStdin(active.stdin);
       try {
         active.kill(forceKill ? 'SIGKILL' : 'SIGTERM');
       } catch {
@@ -589,6 +586,7 @@ export function createScreenOcrTranslateEngine(deps: ScreenOcrTranslateDeps = {}
     try {
       const gen = ++workerGeneration;
       const proc = spawnWorkerFn(binPath);
+      guardChildStdin(proc.stdin);
       worker = proc;
       if (proc.stdout) {
         const rl = createInterface({ input: proc.stdout });
@@ -649,9 +647,7 @@ export function createScreenOcrTranslateEngine(deps: ScreenOcrTranslateDeps = {}
       }, timeoutMs);
       if (typeof timer.unref === 'function') timer.unref();
       pendingQueue.push({ generation, timer, resolve, reject });
-      try {
-        stdin.write(`${JSON.stringify(payload)}\n`);
-      } catch {
+      if (!safeWriteChildStdin(stdin, `${JSON.stringify(payload)}\n`)) {
         resetWorker('vision_worker_write_failed', true);
       }
     });

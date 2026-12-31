@@ -5,6 +5,7 @@ import { chmod } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createInterface, type Interface as ReadlineInterface } from 'node:readline';
+import { guardChildStdin, safeWriteChildStdin } from './child-stdin.js';
 import {
   defaultRunElevatedGrant,
   mapEdgeProximityError,
@@ -430,15 +431,8 @@ export function createPcAppLocalAutomationController(
     pendingRpcs.clear();
   };
 
-  const sendRawCommand = (cmd: Record<string, unknown>): boolean => {
-    if (!child?.stdin) return false;
-    try {
-      child.stdin.write(`${JSON.stringify(cmd)}\n`);
-      return true;
-    } catch {
-      return false;
-    }
-  };
+  const sendRawCommand = (cmd: Record<string, unknown>): boolean =>
+    safeWriteChildStdin(child?.stdin, `${JSON.stringify(cmd)}\n`);
 
   const sendRpc = (cmd: Record<string, unknown>, timeoutMs = RPC_TIMEOUT_MS): Promise<RpcIncomingEvent> => {
     if (!child?.stdin || !running) {
@@ -579,11 +573,7 @@ export function createPcAppLocalAutomationController(
     configLoadedFromHelper = false;
     markActiveIosWifiPairingFailed('helper_stopped');
     if (active) {
-      try {
-        active.stdin?.write(`${JSON.stringify({ cmd: 'shutdown' })}\n`);
-      } catch {
-        // Ignore write failure during teardown.
-      }
+      safeWriteChildStdin(active.stdin, `${JSON.stringify({ cmd: 'shutdown' })}\n`);
       try {
         active.kill('SIGTERM');
       } catch {
@@ -636,6 +626,7 @@ export function createPcAppLocalAutomationController(
     try {
       mkdirSync(deps.userDataDir, { recursive: true });
       const proc = spawnFn(helperPath, args, { env: childEnv, stdio: ['pipe', 'pipe', 'pipe'] });
+      guardChildStdin(proc.stdin);
       child = proc;
       running = true;
       unavailableReason = null;

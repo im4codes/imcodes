@@ -46,6 +46,7 @@ import {
   createElectronCaptureOverlayController,
   registerCaptureOverlayScheme,
 } from './screen-capture-overlay.js';
+import { installMainProcessCrashGuard, runGuardedSync } from './main-process-guard.js';
 import {
   createPcAppMemoryPressureMonitor,
   type MemoryPressureWindowLike,
@@ -59,6 +60,16 @@ import {
   createPcAppWinStatusPill,
   type PcAppWinStatusPillController,
 } from './win-status-pill.js';
+
+const mainCrashGuard = installMainProcessCrashGuard({
+  resolveLogFilePath: () => {
+    try {
+      return join(app.getPath('userData'), 'pc-app-crash-guard.log');
+    } catch {
+      return null;
+    }
+  },
+});
 
 function resolveRuntimeIconPath(): string | undefined {
   const moduleDir = dirname(fileURLToPath(import.meta.url));
@@ -170,12 +181,16 @@ export async function startPcApp(): Promise<void> {
     },
   });
   const disposeAuxiliaryControllers = (): void => {
-    shellInstance?.screenCapture.disposeSync();
-    detachDisplayGeometryListeners?.();
-    memoryPressureMonitor?.dispose();
-    statusTicker?.dispose();
-    void globalVoice?.dispose();
-    voiceHud.dispose();
+    runGuardedSync('dispose.screenCapture', () => shellInstance?.screenCapture.disposeSync(), mainCrashGuard.reportError);
+    runGuardedSync('dispose.displayGeometry', () => detachDisplayGeometryListeners?.(), mainCrashGuard.reportError);
+    runGuardedSync('dispose.memoryPressure', () => memoryPressureMonitor?.dispose(), mainCrashGuard.reportError);
+    runGuardedSync('dispose.statusTicker', () => statusTicker?.dispose(), mainCrashGuard.reportError);
+    runGuardedSync('dispose.globalVoice', () => {
+      if (globalVoice) {
+        void globalVoice.dispose().catch((err) => mainCrashGuard.reportError('dispose.globalVoice.async', err));
+      }
+    }, mainCrashGuard.reportError);
+    runGuardedSync('dispose.voiceHud', () => voiceHud.dispose(), mainCrashGuard.reportError);
   };
   const teardownAuxiliaryWindowsForQuit = (): void => {
     prepareAuxiliaryWindowsForUpdateQuit({
@@ -660,19 +675,33 @@ export async function startPcApp(): Promise<void> {
   statusTicker?.start();
 
   const handleChildProcessGone = (_event: Electron.Event, details: Electron.Details) => {
-    if (details?.type === 'GPU' && details.reason !== 'clean-exit') {
-      void pcShell.recoverMainWindowIfNeeded('gpu-gone', details.reason);
-    }
+    runGuardedSync('event.child-process-gone', () => {
+      if (details?.type === 'GPU' && details.reason !== 'clean-exit') {
+        void pcShell.recoverMainWindowIfNeeded('gpu-gone', details.reason).catch((err) => {
+          mainCrashGuard.reportError('event.child-process-gone.recover', err);
+        });
+      }
+    }, mainCrashGuard.reportError);
   };
   const handlePowerResume = () => {
-    void pcShell.recoverMainWindowIfNeeded('power-resume');
+    runGuardedSync('event.power-resume', () => {
+      void pcShell.recoverMainWindowIfNeeded('power-resume').catch((err) => {
+        mainCrashGuard.reportError('event.power-resume.recover', err);
+      });
+    }, mainCrashGuard.reportError);
   };
   const handleScreenUnlock = () => {
-    pcShell.localAutomation.notifyPcLockState(false);
-    void pcShell.recoverMainWindowIfNeeded('screen-unlock');
+    runGuardedSync('event.screen-unlock', () => {
+      pcShell.localAutomation.notifyPcLockState(false);
+      void pcShell.recoverMainWindowIfNeeded('screen-unlock').catch((err) => {
+        mainCrashGuard.reportError('event.screen-unlock.recover', err);
+      });
+    }, mainCrashGuard.reportError);
   };
   const handleScreenLock = () => {
-    pcShell.localAutomation.notifyPcLockState(true);
+    runGuardedSync('event.screen-lock', () => {
+      pcShell.localAutomation.notifyPcLockState(true);
+    }, mainCrashGuard.reportError);
   };
   app.on('child-process-gone', handleChildProcessGone);
   powerMonitor?.on?.('resume', handlePowerResume);
@@ -697,24 +726,28 @@ export async function startPcApp(): Promise<void> {
   autoUpdaterController.start();
 
   app.on('before-quit', () => {
-    app.off?.('child-process-gone', handleChildProcessGone);
-    powerMonitor?.off?.('resume', handlePowerResume);
-    powerMonitor?.off?.('lock-screen', handleScreenLock);
-    powerMonitor?.off?.('unlock-screen', handleScreenUnlock);
-    unwireBeforeQuitForUpdate();
-    disposeAuxiliaryControllers();
-    autoUpdaterController.dispose();
-    void pcShell.dispose();
+    runGuardedSync('before-quit.detachListeners', () => {
+      app.off?.('child-process-gone', handleChildProcessGone);
+      powerMonitor?.off?.('resume', handlePowerResume);
+      powerMonitor?.off?.('lock-screen', handleScreenLock);
+      powerMonitor?.off?.('unlock-screen', handleScreenUnlock);
+    }, mainCrashGuard.reportError);
+    runGuardedSync('before-quit.unwireUpdater', () => unwireBeforeQuitForUpdate(), mainCrashGuard.reportError);
+    runGuardedSync('before-quit.disposeAux', () => disposeAuxiliaryControllers(), mainCrashGuard.reportError);
+    runGuardedSync('before-quit.disposeUpdater', () => autoUpdaterController.dispose(), mainCrashGuard.reportError);
+    runGuardedSync('before-quit.disposeShell', () => {
+      void pcShell.dispose().catch((err) => mainCrashGuard.reportError('before-quit.disposeShell.async', err));
+    }, mainCrashGuard.reportError);
   });
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
       void pcShell.ensureWindow().catch((err) => {
-        console.error('[pc-app activate] ensureWindow failed:', err);
+        mainCrashGuard.reportError('activate.ensureWindow', err);
       });
     } else {
       void pcShell.focusWindow().catch((err) => {
-        console.error('[pc-app activate] focusWindow failed:', err);
+        mainCrashGuard.reportError('activate.focusWindow', err);
       });
     }
   });
@@ -726,4 +759,6 @@ export async function startPcApp(): Promise<void> {
   });
 }
 
-void startPcApp();
+void startPcApp().catch((err) => {
+  mainCrashGuard.reportError('startup', err);
+});
