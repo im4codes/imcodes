@@ -1,4 +1,4 @@
-[data-theme="light"] .ma-cap-row {
+html[data-theme="light"] .ma-cap-row {
   background: rgba(15, 23, 42, 0.03);
   border-color: rgba(15, 23, 42, 0.09);
 }
