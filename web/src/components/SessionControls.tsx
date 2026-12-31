@@ -23,6 +23,7 @@ import { CloneSessionGroupDialog } from './CloneSessionGroupDialog.js';
 import { ConfirmButton } from './ConfirmButton.js';
 import { useSwipeBack } from '../hooks/useSwipeBack.js';
 import { useNowTicker } from '../hooks/useNowTicker.js';
+import { consumePendingCeoDraft, useOpcHubTransientState } from '../stores/opc-hub-store.js';
 import { useListboxNavigation } from '../hooks/useListboxNavigation.js';
 import { FILE_RELAY_MODE, type FileRelayMode } from '@shared/r2-relay.js';
 import {
@@ -6376,6 +6377,25 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       composerPasteEpochRef.current += 1;
     };
   }, []);
+
+  const opcTransient = useOpcHubTransientState();
+  useEffect(() => {
+    const draft = opcTransient.pendingCeoDraft;
+    if (!draft || !divRef.current) return;
+    const activeSessionName = activeSession?.name ?? null;
+    if (draft.sessionName && draft.sessionName !== activeSessionName) return;
+    if (draft.serverId && serverId && draft.serverId !== serverId) return;
+    const existing = readComposerElementText(divRef.current);
+    const nextText = existing.trim() ? `${existing}\n\n${draft.prompt}` : draft.prompt;
+    quickPhraseInputSuppressRef.current = true;
+    closeQuickSuggestions();
+    writeComposerManualText(divRef.current, nextText);
+    setHasText(!!nextText.trim());
+    publishComposerText(nextText);
+    divRef.current.dispatchEvent(new Event('input', { bubbles: true }));
+    focusComposerForTyping({ moveCursorToEnd: true });
+    consumePendingCeoDraft(draft.token);
+  }, [activeSession?.name, closeQuickSuggestions, focusComposerForTyping, opcTransient.pendingCeoDraft, publishComposerText, serverId]);
 
   useEffect(() => {
     if (!pendingPrefillText || !divRef.current) return;

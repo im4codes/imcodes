@@ -4,16 +4,24 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/preact';
 import { ORG_UNIT_KINDS, type OrgUnitTreeSnapshot } from '@shared/org-units.js';
+import type { AgentAvailabilityMap } from '@shared/agent-availability.js';
+import { WORKSPACE_AGGREGATE_MAX_ITEMS } from '@shared/workspace-aggregate.js';
 
+const mockFetchSnapshot = vi.fn();
 const mockBatchInit = vi.fn();
 const mockUpdateUnit = vi.fn();
 const mockUpsertBinding = vi.fn();
 const mockListSkills = vi.fn();
 const mockRunSkills = vi.fn();
 const mockApplyCouncil = vi.fn();
+const mockRefreshAvailability = vi.fn();
+
+let mockAvailability: AgentAvailabilityMap | null = {
+  'codex-sdk': { installed: false },
+};
 
 vi.mock('../src/org-units-api.js', () => ({
-  fetchOrgUnitTreeSnapshot: vi.fn(async () => ({ version: 1, updatedAt: 1, units: [], bindings: [] })),
+  fetchOrgUnitTreeSnapshot: (...args: unknown[]) => mockFetchSnapshot(...args),
   batchInitOrgUnitsApi: (...args: unknown[]) => mockBatchInit(...args),
   updateOrgUnitApi: (...args: unknown[]) => mockUpdateUnit(...args),
   upsertOrgUnitBindingApi: (...args: unknown[]) => mockUpsertBinding(...args),
@@ -36,12 +44,10 @@ vi.mock('../src/api/advisory-council.js', () => ({
 
 vi.mock('../src/hooks/useAgentAvailability.js', () => ({
   useAgentAvailability: () => ({
-    availability: {
-      'codex-sdk': { installed: false },
-    },
+    availability: mockAvailability,
     detecting: false,
     installStates: {},
-    refresh: vi.fn(),
+    refresh: (...args: unknown[]) => mockRefreshAvailability(...args),
     installAgent: vi.fn(),
   }),
 }));
@@ -56,7 +62,12 @@ vi.mock('react-i18next', () => ({
 
 import { OpcHubModal } from '../src/components/opc/OpcHubModal.js';
 import { __resetOrgUnitsStoreForTests, applyOrgUnitsSnapshot } from '../src/stores/org-units-store.js';
-import { __resetOpcHubStoreForTests, registerOpcAppBridge } from '../src/stores/opc-hub-store.js';
+import {
+  __resetOpcHubStoreForTests,
+  pinOpcPrimaryTargets,
+  readOpcBlueprintPref,
+  registerOpcAppBridge,
+} from '../src/stores/opc-hub-store.js';
 import { __resetOrgDispatchesStoreForTests } from '../src/stores/org-dispatches-store.js';
 import { enterprisePlugin } from '@enterprise';
 
@@ -66,12 +77,16 @@ describe('OpcHubModal & OpcSetupWizard', () => {
     __resetOrgUnitsStoreForTests();
     __resetOpcHubStoreForTests();
     __resetOrgDispatchesStoreForTests();
+    mockFetchSnapshot.mockReset();
+    mockFetchSnapshot.mockResolvedValue({ version: 1, updatedAt: 1, units: [], bindings: [] });
     mockBatchInit.mockReset();
     mockUpdateUnit.mockReset();
     mockUpsertBinding.mockReset();
     mockListSkills.mockReset();
     mockRunSkills.mockReset();
     mockApplyCouncil.mockReset();
+    mockRefreshAvailability.mockReset();
+    mockAvailability = { 'codex-sdk': { installed: false } };
   });
 
   afterEach(() => {
@@ -79,9 +94,107 @@ describe('OpcHubModal & OpcSetupWizard', () => {
     (enterprisePlugin as { OrgHubBannerExtension?: unknown }).OrgHubBannerExtension = undefined;
   });
 
-  it('shows 6 OPC blueprints + Blank, preserves template when 0 AIs logged in, launches non-blocking skills, auto-pins workbench, and switches sidebar grouping', async () => {
-    const emptySnapshot: OrgUnitTreeSnapshot = { version: 1, updatedAt: 1, units: [], bindings: [] };
-    applyOrgUnitsSnapshot(emptySnapshot, { accountUserId: 'u1' });
+  it('distinguishes cold loading and load error from empty tree so configured companies never land in wizard', async () => {
+    let resolveDelayed!: (snap: OrgUnitTreeSnapshot) => void;
+    mockFetchSnapshot.mockImplementationOnce(
+      () => new Promise<OrgUnitTreeSnapshot>((resolve) => { resolveDelayed = resolve; }),
+    );
+
+    const { getByTestId, queryByTestId } = render(
+      <OpcHubModal
+        accountUserId="u1"
+        selectedServerId="srv-1"
+        onOpenAdvancedManager={() => {}}
+        onClose={() => {}}
+      />,
+    );
+
+    // Cold cache must render loading state, NOT the setup wizard.
+    expect(getByTestId('opc-hub-loading')).toBeTruthy();
+    expect(queryByTestId('opc-setup-wizard')).toBeNull();
+
+    // Delayed non-empty snapshot must open dashboard directly.
+    resolveDelayed({
+      version: 2,
+      updatedAt: 2,
+      units: [
+        { id: 'u_hq', userId: 'u1', parentId: null, kind: ORG_UNIT_KINDS.GROUP, name: 'Existing Co', icon: null, sortOrder: 0, headServerId: 'srv-1', headSessionKey: 'deck_hq_brain', identityContent: '', identityHash: '', identityRevision: 1, createdAt: 1, updatedAt: 1 },
+      ],
+      bindings: [],
+    });
+
+    await waitFor(() => {
+      expect(getByTestId('opc-company-dashboard')).toBeTruthy();
+    });
+    expect(queryByTestId('opc-setup-wizard')).toBeNull();
+
+    // Error state must show Retry button and never fall through to wizard.
+    cleanup();
+    __resetOrgUnitsStoreForTests();
+    mockFetchSnapshot.mockRejectedValueOnce(new Error('Network down'));
+    mockFetchSnapshot.mockResolvedValueOnce({ version: 1, updatedAt: 1, units: [], bindings: [] });
+
+    const errView = render(
+      <OpcHubModal
+        accountUserId="u2"
+        selectedServerId="srv-1"
+        onOpenAdvancedManager={() => {}}
+        onClose={() => {}}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(errView.getByTestId('opc-hub-load-error')).toBeTruthy();
+    });
+    expect(errView.queryByTestId('opc-setup-wizard')).toBeNull();
+
+    fireEvent.click(errView.getByTestId('opc-hub-retry-load'));
+    await waitFor(() => {
+      expect(errView.getByTestId('opc-setup-wizard')).toBeTruthy();
+    });
+  });
+
+  it('blocks launch when 0 AIs are usable (uninstalled or installed-but-unauthenticated) while preserving template and offering refresh', async () => {
+    applyOrgUnitsSnapshot({ version: 1, updatedAt: 1, units: [], bindings: [] }, { accountUserId: 'u1' });
+    mockAvailability = {
+      'codex-sdk': { installed: true, reason: 'Not logged in — run login first' },
+      'claude-code-sdk': { installed: false },
+    };
+
+    const { getByTestId } = render(
+      <OpcHubModal
+        accountUserId="u1"
+        selectedServerId="srv-1"
+        onlineServers={[{ id: 'srv-1', name: 'Main Mac', online: true }]}
+        onSpawnMainSession={vi.fn()}
+        onOpenAdvancedManager={() => {}}
+        onClose={() => {}}
+      />,
+    );
+
+    // All 6 OPC templates + Blank custom exist.
+    for (const id of ['foreign_trade_soho', 'ecommerce_store', 'content_media', 'consulting_agency', 'indie_saas', 'general_owner', 'blank_custom']) {
+      expect(getByTestId(`opc-wizard-blueprint-${id}`)).toBeTruthy();
+    }
+
+    fireEvent.click(getByTestId('opc-wizard-blueprint-foreign_trade_soho'));
+    expect(getByTestId('opc-wizard-no-ai-banner')).toBeTruthy();
+    expect((getByTestId('opc-wizard-launch-btn') as HTMLButtonElement).disabled).toBe(true);
+
+    fireEvent.click(getByTestId('opc-wizard-refresh-ai-btn'));
+    expect(mockRefreshAvailability).toHaveBeenCalledWith(true);
+
+    // Launch must NOT have been called while 0 AIs are usable.
+    expect(mockBatchInit).not.toHaveBeenCalled();
+  });
+
+  it('auto-selects non-first logged-in SDK, configures 2-seat council, pins workbench, saves blueprint pref, and finalizes after root retry', async () => {
+    applyOrgUnitsSnapshot({ version: 1, updatedAt: 1, units: [], bindings: [] }, { accountUserId: 'u1' });
+    // First SDK (codex-sdk) is installed but NOT authenticated; second SDK (claude-code-sdk) IS usable.
+    mockAvailability = {
+      'codex-sdk': { installed: true, reason: 'unauthenticated' },
+      'claude-code-sdk': { installed: true },
+    };
 
     const createdUnits = [
       { id: 'u_hq', userId: 'u1', parentId: null, kind: ORG_UNIT_KINDS.GROUP, name: 'My Trade Co', icon: null, sortOrder: 0, headServerId: null, headSessionKey: null, identityContent: '', identityHash: '', identityRevision: 1, createdAt: 1, updatedAt: 1 },
@@ -99,21 +212,23 @@ describe('OpcHubModal & OpcSetupWizard', () => {
     mockUpdateUnit.mockResolvedValue({ unit: createdUnits[0], snapshot: snapAfterInit });
     mockApplyCouncil.mockResolvedValue({ ok: true });
     mockListSkills.mockResolvedValue([]);
-    // Simulate skill install network failure — MUST NOT block or fail org launch!
     mockRunSkills.mockResolvedValue({ ok: false, error: 'network_error' });
 
     const pinSpy = vi.fn();
     const jumpSpy = vi.fn();
     registerOpcAppBridge({ pinTargetsToAggregate: pinSpy, jumpToSession: jumpSpy });
 
-    const spawnedProjects: string[] = [];
-    const onSpawn = vi.fn(async (params: { project: string }) => {
-      spawnedProjects.push(params.project);
+    // Fail root spawn (first call) to verify retry finalization (council + pin + blueprint pref + starters).
+    let spawnAttempt = 0;
+    const spawnedAgentTypes: string[] = [];
+    const onSpawn = vi.fn(async (params: { project: string; agentType: string }) => {
+      spawnedAgentTypes.push(params.agentType);
+      spawnAttempt += 1;
+      if (spawnAttempt === 1) throw new Error('Transient spawn timeout');
       return `deck_${params.project}_brain`;
     });
-    const onOpenAdvanced = vi.fn();
-    const onClose = vi.fn();
 
+    const onOpenAdvanced = vi.fn();
     const { getByTestId } = render(
       <OpcHubModal
         accountUserId="u1"
@@ -121,63 +236,88 @@ describe('OpcHubModal & OpcSetupWizard', () => {
         onlineServers={[{ id: 'srv-1', name: 'Main Mac', online: true }]}
         onSpawnMainSession={onSpawn}
         onOpenAdvancedManager={onOpenAdvanced}
-        onClose={onClose}
+        onClose={() => {}}
       />,
     );
 
-    // Optional neutral banner slot is hidden when undefined.
-    expect(() => getByTestId('opc-hub-banner-slot')).toThrow();
-
-    // Verify all 6 OPC templates + blank custom exist.
-    for (const id of ['foreign_trade_soho', 'ecommerce_store', 'content_media', 'consulting_agency', 'indie_saas', 'general_owner', 'blank_custom']) {
-      expect(getByTestId(`opc-wizard-blueprint-${id}`)).toBeTruthy();
-    }
-
-    // 0 AIs logged in banner shown, template preserved.
-    expect(getByTestId('opc-wizard-no-ai-banner')).toBeTruthy();
+    expect((getByTestId('opc-wizard-launch-btn') as HTMLButtonElement).disabled).toBe(false);
     fireEvent.click(getByTestId('opc-wizard-blueprint-foreign_trade_soho'));
     fireEvent.input(getByTestId('opc-wizard-company-name'), { target: { value: 'My Trade Co' } });
-
-    // Launch!
     fireEvent.click(getByTestId('opc-wizard-launch-btn'));
 
+    // First root attempt fails, wait for launch batch to settle so retry button is enabled, and council has NOT been configured yet.
     await waitFor(() => {
-      expect(mockBatchInit).toHaveBeenCalledTimes(1);
-      // Capped at CEO Office + 2 core departments (<=3 sessions total).
-      expect(onSpawn).toHaveBeenCalledTimes(3);
-      expect(pinSpy).toHaveBeenCalledTimes(1);
+      const retryBtn = getByTestId('opc-wizard-retry-hq') as HTMLButtonElement;
+      expect(retryBtn.disabled).toBe(false);
     });
+    expect(mockApplyCouncil).not.toHaveBeenCalled();
+    expect(spawnedAgentTypes.every((t) => t === 'claude-code-sdk')).toBe(true);
 
-    // CEO Office pinned first in Aggregated Workbench!
-    const pinnedItems = pinSpy.mock.calls[0]![0] as Array<{ sessionName: string }>;
-    expect(pinnedItems).toHaveLength(3);
-    expect(pinSpy.mock.calls[0]![1]).toBe(true);
+    // Retry failed root node — must complete council (2-seat ops_infra_2), workbench pin (CEO Office first!), blueprint pref, starters!
+    fireEvent.click(getByTestId('opc-wizard-retry-hq'));
 
-    // Sidebar org-grouping flag enabled.
+    await waitFor(() => {
+      expect(mockApplyCouncil).toHaveBeenCalledWith(
+        'srv-1',
+        expect.objectContaining({ templateId: 'ops_infra_2', driftWatchdogMode: 'auto' }),
+        undefined,
+      );
+      const latestPinCall = pinSpy.mock.calls[pinSpy.mock.calls.length - 1];
+      expect(latestPinCall).toBeTruthy();
+      const pinnedItems = latestPinCall![0] as Array<{ sessionName: string; label?: string }>;
+      expect(pinnedItems).toHaveLength(3);
+      expect(pinnedItems[0]?.label).toBe('My Trade Co');
+      expect(latestPinCall![1]).toBe(true);
+    });
     expect(localStorage.getItem('imcodes_sidebar_group_by_org:srv-1')).toBe('1');
+    expect(readOpcBlueprintPref('u_hq')).toBe('foreign_trade_soho');
 
-    // Root council auto-configured.
-    expect(mockApplyCouncil).toHaveBeenCalledWith(
-      'srv-1',
-      expect.objectContaining({ templateId: 'lightweight_1', driftWatchdogMode: 'auto' }),
-      undefined,
-    );
-
-    // Skill failure is non-blocking and exposes retry button.
     await waitFor(() => {
       expect(getByTestId('opc-wizard-retry-skills')).toBeTruthy();
     });
 
-    // 3 clickable starter prompts rendered.
     expect(getByTestId('opc-wizard-starter-0')).toBeTruthy();
-    expect(getByTestId('opc-wizard-starter-1')).toBeTruthy();
-    expect(getByTestId('opc-wizard-starter-2')).toBeTruthy();
     fireEvent.click(getByTestId('opc-wizard-starter-0'));
     expect(jumpSpy).toHaveBeenCalledTimes(1);
 
-    // Developer view button fires.
     fireEvent.click(getByTestId('opc-hub-advanced-manager-btn'));
     expect(onOpenAdvanced).toHaveBeenCalledTimes(1);
+  });
+
+  it('pinOpcPrimaryTargets places CEO Office first, preserves existing unrelated tabs, deduplicates, and respects max capacity', () => {
+    const existing = [
+      { serverId: 'srv-1', sessionName: 'deck_unrelated_1', addedAt: 1 },
+      { serverId: 'srv-1', sessionName: 'deck_dept_a', addedAt: 2 },
+      { serverId: 'srv-1', sessionName: 'deck_unrelated_2', addedAt: 3 },
+    ];
+    const merged = pinOpcPrimaryTargets(
+      existing,
+      [
+        { serverId: 'srv-1', sessionName: 'deck_hq_brain', label: 'CEO Office' },
+        { serverId: 'srv-1', sessionName: 'deck_dept_a', label: 'Dept A' },
+      ],
+      null,
+    );
+    expect(merged.map((m) => m.sessionName)).toEqual([
+      'deck_hq_brain',
+      'deck_dept_a',
+      'deck_unrelated_1',
+      'deck_unrelated_2',
+    ]);
+
+    // When already at full capacity with unrelated items, never evict user's existing tabs.
+    const fullExisting = Array.from({ length: WORKSPACE_AGGREGATE_MAX_ITEMS }, (_, i) => ({
+      serverId: 'srv-1',
+      sessionName: `deck_existing_${i}`,
+      addedAt: i + 1,
+    }));
+    const fullMerged = pinOpcPrimaryTargets(
+      fullExisting,
+      [{ serverId: 'srv-1', sessionName: 'deck_hq_brain' }],
+      null,
+    );
+    expect(fullMerged).toHaveLength(WORKSPACE_AGGREGATE_MAX_ITEMS);
+    expect(fullMerged.map((m) => m.sessionName)).toEqual(fullExisting.map((m) => m.sessionName));
   });
 
   it('renders optional enterprise OrgHubBannerExtension slot when supplied', () => {

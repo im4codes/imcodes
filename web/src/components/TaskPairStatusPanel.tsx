@@ -39,6 +39,8 @@ import { isInternalSessionDisplayValue } from '@shared/session-display.js';
 import { formatLabel } from '../format-label.js';
 import { formatModelPresentation } from '../model-label.js';
 import { globalTaskModeStore } from '../global-task-mode-store.js';
+import { useOrgUnitsSnapshot } from '../stores/org-units-store.js';
+import { resolveOrgUnitForTask, type ResolvedTaskOrgUnit } from './opc/org-unit-attribution.js';
 import { closeServerTaskPair } from '../api.js';
 import type { TaskPairCloseAction } from '@shared/task-pair-close.js';
 import {
@@ -430,6 +432,14 @@ export function TaskPairStatusPanel({
   const [closeConfirmTarget, setCloseConfirmTarget] = useState<TaskPairCloseConfirmTarget | null>(null);
   const [closeSending, setCloseSending] = useState(false);
   const [closeError, setCloseError] = useState<string | null>(null);
+  const [orgDeptFilterId, setOrgDeptFilterId] = useState<string>('all');
+  const orgUnitsState = useOrgUnitsSnapshot(
+    {
+      relayOrigin: panelScopeSnapshot.externalRelayOrigin,
+      accountUserId: panelScopeSnapshot.accountUserId,
+    },
+    { autoFetch: visible },
+  );
   const [auditModalTarget, setAuditModalTarget] = useState<{
     serverId: string;
     taskId: string;
@@ -988,6 +998,62 @@ export function TaskPairStatusPanel({
     toggle();
   };
   const projectionSessions = watchProjectionStore.getSnapshot().sessions;
+  const { deptByTaskId, availableDeptChips, effectiveDeptFilterId, visibleGroups } = useMemo(() => {
+    const deptMap = new Map<string, ResolvedTaskOrgUnit>();
+    const chipMap = new Map<string, string>();
+    const targetServerId = panelScopeSnapshot.serverId ?? serverId ?? null;
+    if (orgUnitsState.units.length > 0 && orgUnitsState.bindings.length > 0) {
+      const globalTasks = globalTaskModeStore.getState().tasks;
+      for (const row of allRows) {
+        const payload = row.payload;
+        const taskIdStr = String(payload.taskId ?? '');
+        if (!taskIdStr) continue;
+        const matchedGlobal = targetServerId
+          ? globalTasks.find((item) => item.serverId === targetServerId && item.taskId === taskIdStr)
+          : undefined;
+        const globalRec = matchedGlobal as (typeof matchedGlobal & { canonicalProjectKey?: string | null; canonicalRepoId?: string | null }) | undefined;
+        const projectKey = (typeof payload.projectName === 'string' && payload.projectName.trim())
+          ? payload.projectName.trim()
+          : (matchedGlobal?.projectName ?? null);
+        const canonicalProjectKey = (typeof payload.canonicalProjectKey === 'string' && payload.canonicalProjectKey.trim())
+          ? payload.canonicalProjectKey.trim()
+          : (typeof payload.canonicalRepoId === 'string' && payload.canonicalRepoId.trim())
+            ? payload.canonicalRepoId.trim()
+            : (globalRec?.canonicalProjectKey ?? globalRec?.canonicalRepoId ?? null);
+        const brainSession = resolveTimelinePayloadBrain(payload) ?? taskBrains.get(taskIdStr) ?? matchedGlobal?.brainSession ?? null;
+        const resolved = resolveOrgUnitForTask(
+          {
+            serverId: targetServerId,
+            sessionName: brainSession ?? (typeof payload.executor === 'string' ? payload.executor : null),
+            projectKey,
+            canonicalProjectKey,
+          },
+          orgUnitsState.units,
+          orgUnitsState.bindings,
+        );
+        if (resolved) {
+          deptMap.set(taskIdStr, resolved);
+          chipMap.set(resolved.id, resolved.name);
+        }
+      }
+    }
+    const chips = [...chipMap.entries()].map(([id, name]) => ({ id, name }));
+    const activeFilter = orgDeptFilterId === 'all' || chipMap.has(orgDeptFilterId) ? orgDeptFilterId : 'all';
+    const nextGroups = activeFilter === 'all'
+      ? groups
+      : groups
+          .map((group) => ({
+            ...group,
+            rows: group.rows.filter((row) => deptMap.get(String(row.payload.taskId))?.id === activeFilter),
+          }))
+          .filter((group) => group.rows.length > 0);
+    return {
+      deptByTaskId: deptMap,
+      availableDeptChips: chips,
+      effectiveDeptFilterId: activeFilter,
+      visibleGroups: nextGroups,
+    };
+  }, [allRows, groups, orgDeptFilterId, orgUnitsState.bindings, orgUnitsState.units, panelScopeSnapshot.serverId, serverId, taskBrains]);
   const resolveCompactModel = (rawModel: unknown) => {
     const trimmed = typeof rawModel === 'string' && rawModel.trim() && !isNoAuditorSentinel(rawModel)
       ? rawModel.trim()
@@ -1192,8 +1258,32 @@ export function TaskPairStatusPanel({
     </div> : <button key={collapsed ? 'collapsed-toggle' : 'expanded-toggle'} ref={setToggleNode} type="button" class="task-pair-status-toggle" aria-expanded={!collapsed} aria-label={toggleLabel} title={t(collapsed ? 'taskPair.panel_expand' : 'taskPair.panel_collapse')} onClick={toggle} onScroll={clampElementScroll}>
       {toggleContent}
     </button>}
-    {!collapsed && <div key="expanded-body" class="task-pair-status-body"><div class="task-pair-status-rows" data-testid="task-pair-status-rows">
-      {(() => { let localSequence = 0; return groups.map((group) => {
+    {!collapsed && <div key="expanded-body" class="task-pair-status-body">
+      {availableDeptChips.length > 0 && (
+        <div class="opc-filter-chips task-pair-dept-filters" data-testid="task-pair-dept-filters">
+          <button
+            type="button"
+            class={`opc-filter-chip${effectiveDeptFilterId === 'all' ? ' is-active' : ''}`}
+            data-testid="task-pair-dept-filter-all"
+            onClick={() => setOrgDeptFilterId('all')}
+          >
+            {t('opcHub.filters.all')}
+          </button>
+          {availableDeptChips.map((chip) => (
+            <button
+              key={chip.id}
+              type="button"
+              class={`opc-filter-chip${effectiveDeptFilterId === chip.id ? ' is-active' : ''}`}
+              data-testid={`task-pair-dept-filter-${chip.id}`}
+              onClick={() => setOrgDeptFilterId(chip.id)}
+            >
+              {chip.name}
+            </button>
+          ))}
+        </div>
+      )}
+      <div class="task-pair-status-rows" data-testid="task-pair-status-rows">
+      {(() => { let localSequence = 0; return visibleGroups.map((group) => {
         const heading = <h4>{TASK_PAIR_WAIT_KINDS.includes(group.key as typeof TASK_PAIR_WAIT_KINDS[number]) ? t(`taskPair.status.${group.key}`) : group.key === 'awaiting_brain_decision' ? t('taskPair.status.awaiting_brain_decision') : t(`taskPair.panel_group_${group.key}`)} <small>({group.rows.length})</small></h4>;
         const content = group.rows.map((row, index) => { const payload = row.payload; const taskIdStr = String(payload.taskId); localSequence += 1; const globalSequence = globalSequenceByTaskId.get(taskIdStr); const sequenceNumber = globalSequence ?? localSequence; const hasGlobalShortcut = globalSequence !== undefined && globalSequence <= 9; const queued = group.key === 'queued'; const terminal = TASK_PAIR_TERMINAL_STATUSES.includes(payload.toStatus as TaskPairStatus); const duration = formatTaskDuration({ startedAt: row.startedAt, finishedAt: payload.finishedAt, endedAt: payload.endedAt, updatedAt: row.updatedAt, now, durationMs: payload.durationMs, terminal }, durationUnits); const title = taskPairDisplayTitle(payload.title, taskIdStr, payload.brief) ?? t('taskPair.panel_untitled'); const taskStatus = String(payload.toStatus); const auditRound = Number(payload.round ?? 0); const deliveryRound = Math.max(1, Number(payload.deliveryRound ?? 1)); const reworkCount = resolveTaskPairReworkCount({ eventsCount: reworkCounts.get(taskIdStr) ?? 0, status: taskStatus, auditRound, deliveryRound }); const reworkBadgeLabel = t('taskPair.panel_rework_badge_label', { count: reworkCount }); const canOpenMenu = (canCloseTasks && Boolean(serverId)) || (!isMobile && isTaskPairSplittable(payload) && activeSplitTaskId !== taskIdStr); return <div class={`task-pair-status-row task-pair-chip--${taskStatus}`} data-status={taskStatus} data-task-id={taskIdStr} key={taskIdStr} onContextMenu={(e) => { if (!canOpenMenu) return; e.preventDefault(); e.stopPropagation(); const pos = clampContextMenuPosition(e.clientX, e.clientY, 210, 130); setRowContextMenu({ taskId: taskIdStr, title, status: taskStatus, terminal, payload, x: pos.x, y: pos.y }); }}>
           <div class="task-pair-status-row-top">
@@ -1204,6 +1294,10 @@ export function TaskPairStatusPanel({
               </span>
               {!queued && auditRound > 0 && <span class="task-pair-status-round-badge">{deliveryRound > 1 ? t('taskPair.panel_round_of', { delivery: deliveryRound, audit: auditRound }) : t('taskPair.panel_round', { round: auditRound })}</span>}
               {!queued && <span class="task-pair-status-round-badge task-pair-status-blocking-badge">{t('taskPair.blocking', { levels: Array.isArray(payload.blocking) ? payload.blocking.join(',') : 'P0' })}</span>}
+              {(() => {
+                const taskDept = deptByTaskId.get(taskIdStr);
+                return taskDept ? <span class="opc-task-dept-badge" data-testid="task-pair-dept-badge">{taskDept.name}</span> : null;
+              })()}
               {queued && payload.urgent === true && <span class="task-pair-status-urgent">!</span>}
             </div>
             <span class="task-pair-status-corner-badges">

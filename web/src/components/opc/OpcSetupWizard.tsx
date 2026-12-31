@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'preact/hooks';
+import { useCallback, useMemo, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import {
   ORG_INIT_BLUEPRINTS,
@@ -19,6 +19,7 @@ import {
   notifySidebarGroupByOrgEnabled,
   requestCeoPromptDraft,
   requestOpenMcpWithQuery,
+  saveOpcBlueprintPref,
 } from '../../stores/opc-hub-store.js';
 
 const SIDEBAR_GROUP_BY_ORG_KEY = 'imcodes_sidebar_group_by_org';
@@ -48,6 +49,7 @@ export interface OpcSetupWizardProps {
     requestedModel?: string;
     preflightExisting?: boolean;
   }) => Promise<string>;
+  onLaunchStarted?: () => void;
   onDone: () => void;
   onClose: () => void;
 }
@@ -56,13 +58,6 @@ const OPC_WIZARD_BLUEPRINTS = ORG_INIT_BLUEPRINTS.filter(
   (bp) => bp.audience === 'opc_business' || bp.id === ORG_INIT_BLUEPRINT_IDS.BLANK_CUSTOM,
 );
 
-/**
- * 30-second 2-step turnkey wizard for OPC 2.0 ("一人集团"):
- * Step 1: Pick business type (6 researched templates + Blank) & Company Name.
- *         Departments, Industry Skill Pack, and technical options stay collapsed.
- * Step 2: Launch progress, non-blocking skill pack status + retry, auto-pinned
- *         Aggregated Workbench confirmation, and 3 clickable CEO starter prompts.
- */
 export function OpcSetupWizard({
   accountUserId,
   selectedServerId,
@@ -71,6 +66,7 @@ export function OpcSetupWizard({
   resolveServerWs,
   existingProjectNamesByServer,
   onSpawnMainSession,
+  onLaunchStarted,
   onDone,
   onClose,
 }: OpcSetupWizardProps) {
@@ -81,28 +77,25 @@ export function OpcSetupWizard({
   const [selectedSkillIds, setSelectedSkillIds] = useState<Set<string> | null>(null);
   const [completedInfo, setCompletedInfo] = useState<LaunchCompletedInfo | null>(null);
 
+  const probeServerId = selectedServerId ?? onlineServers.find((s) => s.online)?.id ?? '';
+  const activeWs = useMemo(() => {
+    if (!probeServerId) return ws ?? null;
+    return resolveServerWs?.(probeServerId) ?? ws ?? null;
+  }, [probeServerId, resolveServerWs, ws]);
+
+  const availabilityState = useAgentAvailability((activeWs ?? null) as never, { enabled: Boolean(activeWs) });
+
   const launch = useOrgUnitQuickLaunch({
     initialBlueprintId: ORG_INIT_BLUEPRINT_IDS.GENERAL_OWNER,
     accountUserId,
     selectedServerId,
     onlineServers,
+    availability: availabilityState.availability,
     ws,
     resolveServerWs,
     existingProjectNamesByServer,
     onSpawnMainSession,
   });
-
-  const activeWs = useMemo(() => {
-    if (!launch.targetServerId) return ws ?? null;
-    return resolveServerWs?.(launch.targetServerId) ?? ws ?? null;
-  }, [launch.targetServerId, resolveServerWs, ws]);
-
-  const availabilityState = useAgentAvailability((activeWs ?? null) as never, { enabled: Boolean(activeWs) });
-  const loggedInCount = useMemo(() => {
-    const map = availabilityState.availability;
-    if (!map) return null;
-    return Object.values(map).filter((item) => item?.installed).length;
-  }, [availabilityState.availability]);
 
   const defaultSelectedSkills = useMemo<OpcRecommendedSkill[]>(() => {
     return launch.pack.skills.filter((s) => s.defaultSelected);
@@ -141,7 +134,6 @@ export function OpcSetupWizard({
         name: isRoot && trimmedCompany ? trimmedCompany : t(n.nameKey),
         identityContent: t(n.identityKey),
         sortOrder: n.sortOrder ?? idx * 10,
-        // Cap auto-spawn at CEO Office + at most 2 core departments; rest start on standby.
         spawnMainSession: false,
       };
     });
@@ -160,46 +152,64 @@ export function OpcSetupWizard({
     });
   };
 
+  // Idempotent post-launch finalizer shared by initial launch and retry success.
+  const finalizeLaunch = useCallback((doneInfo: LaunchCompletedInfo, nodes: readonly OrgQuickLaunchDraftNode[]) => {
+    setCompletedInfo(doneInfo);
+    enableSidebarGroupByOrg(doneInfo.serverId);
+
+    const rootNode = nodes.find((n) => n.parentRefId === null) ?? nodes[0];
+    const rootUnitId = rootNode ? doneInfo.createdByRefId[rootNode.refId] : null;
+    saveOpcBlueprintPref(rootUnitId, doneInfo.blueprintId);
+
+    const bp = launch.activeBlueprint;
+    const orderedRefs = [
+      ...nodes.filter((n) => n.parentRefId === null).map((n) => n.refId),
+      ...(bp.workbenchRefIds ?? []).filter((refId) => nodes.some((n) => n.refId === refId && n.parentRefId !== null)),
+      ...nodes.filter((n) => n.spawnMainSession && n.parentRefId !== null).map((n) => n.refId),
+    ];
+    const uniqueRefs = [...new Set(orderedRefs)];
+    const itemsToPin = uniqueRefs
+      .map((refId) => {
+        const spawned = doneInfo.spawnedByRefId[refId];
+        const node = nodes.find((n) => n.refId === refId);
+        if (!spawned || !node) return null;
+        return {
+          serverId: spawned.serverId,
+          sessionName: spawned.sessionName,
+          label: node.name,
+        };
+      })
+      .filter((item): item is NonNullable<typeof item> => item !== null);
+    if (itemsToPin.length > 0) {
+      getOpcAppBridge().pinTargetsToAggregate?.(itemsToPin, true);
+    }
+  }, [launch.activeBlueprint]);
+
   const handleLaunch = async () => {
+    if (launch.usableAgentCount === 0) {
+      launch.setBatchError(t('opcHub.wizard.noAiLoggedInHint'));
+      return;
+    }
     const nodes = buildWizardNodes();
     launch.setDraftNodes(nodes);
+    onLaunchStarted?.();
     setStep(2);
     const info = await launch.runInitialization({
       nodeOverrides: nodes,
       autoConfigureCouncil: true,
       skillsToInstall: effectiveSelectedSkills,
-      onBeforeFinish: (doneInfo) => {
-        setCompletedInfo(doneInfo);
-        // Switch sidebar to Org-Grouped view for this machine.
-        enableSidebarGroupByOrg(doneInfo.serverId);
-
-        // Auto-pin CEO Office (primary side) + the 2-3 core departments into Aggregated Workbench.
-        const bp = launch.activeBlueprint;
-        const orderedRefs = [
-          ...nodes.filter((n) => n.parentRefId === null).map((n) => n.refId),
-          ...(bp.workbenchRefIds ?? []).filter((refId) => nodes.some((n) => n.refId === refId && n.parentRefId !== null)),
-          ...nodes.filter((n) => n.spawnMainSession && n.parentRefId !== null).map((n) => n.refId),
-        ];
-        const uniqueRefs = [...new Set(orderedRefs)];
-        const itemsToPin = uniqueRefs
-          .map((refId) => {
-            const spawned = doneInfo.spawnedByRefId[refId];
-            const node = nodes.find((n) => n.refId === refId);
-            if (!spawned || !node) return null;
-            return {
-              serverId: spawned.serverId,
-              sessionName: spawned.sessionName,
-              label: node.name,
-            };
-          })
-          .filter((item): item is NonNullable<typeof item> => item !== null);
-        if (itemsToPin.length > 0) {
-          getOpcAppBridge().pinTargetsToAggregate?.(itemsToPin, true);
-        }
-      },
     });
     if (info) {
-      setCompletedInfo(info);
+      finalizeLaunch(info, nodes);
+    }
+  };
+
+  const handleRetryNode = async (node: OrgQuickLaunchDraftNode) => {
+    const info = await launch.retryNode(node, {
+      autoConfigureCouncil: true,
+    });
+    if (info) {
+      finalizeLaunch(info, launch.draftNodes);
     }
   };
 
@@ -232,9 +242,23 @@ export function OpcSetupWizard({
             <p class="opc-muted">{t('opcHub.wizard.subhead')}</p>
           </div>
 
-          {loggedInCount === 0 && (
+          {launch.usableAgentCount === 0 && (
             <div class="opc-preflight-banner" role="status" data-testid="opc-wizard-no-ai-banner">
-              {t('opcHub.wizard.noAiLoggedInHint')}
+              <span>{t('opcHub.wizard.noAiLoggedInHint')}</span>
+              <button
+                type="button"
+                class="opc-btn opc-btn-ghost opc-btn-xs"
+                data-testid="opc-wizard-refresh-ai-btn"
+                onClick={() => availabilityState.refresh(true)}
+              >
+                {t('common.refresh', 'Refresh')}
+              </button>
+            </div>
+          )}
+
+          {launch.batchError && (
+            <div class="org-error-banner" role="alert" data-testid="opc-wizard-step1-error">
+              {launch.batchError}
             </div>
           )}
 
@@ -348,10 +372,11 @@ export function OpcSetupWizard({
                   <span>{t('orgUnits.wizard.agentTypeLabel')}</span>
                   <select
                     class="input"
+                    data-testid="opc-wizard-agent-select"
                     value={launch.agentType}
                     onChange={(e) => launch.setAgentType((e.target as HTMLSelectElement).value)}
                   >
-                    {launch.agentOptions.map((opt) => (
+                    {(launch.usableAgentOptions.length > 0 ? launch.usableAgentOptions : launch.agentOptions).map((opt) => (
                       <option key={opt.id} value={opt.id}>{opt.label}</option>
                     ))}
                   </select>
@@ -381,7 +406,7 @@ export function OpcSetupWizard({
               type="button"
               class="opc-btn opc-btn-primary opc-btn-lg"
               data-testid="opc-wizard-launch-btn"
-              disabled={launch.running}
+              disabled={launch.running || launch.usableAgentCount === 0}
               onClick={() => { void handleLaunch(); }}
             >
               {t('opcHub.wizard.launchBtn')}
@@ -431,8 +456,9 @@ export function OpcSetupWizard({
                       <button
                         type="button"
                         class="opc-btn opc-btn-ghost opc-btn-xs"
+                        data-testid={`opc-wizard-retry-${node.refId}`}
                         disabled={launch.running}
-                        onClick={() => { void launch.retryNode(node); }}
+                        onClick={() => { void handleRetryNode(node); }}
                       >
                         {t('orgUnits.wizard.retryNode')}
                       </button>

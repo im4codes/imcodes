@@ -9630,7 +9630,9 @@
     "unknownDepartment": "Departamento",
     "status": {
       "ready": "Activo",
-      "standby": "En espera"
+      "standby": "En espera",
+      "stopped": "Detenido",
+      "activating": "Iniciando..."
     },
     "rules": {
       "hint": "Todos los departamentos heredan estas reglas automáticamente.",
@@ -9639,7 +9641,8 @@
     },
     "dept": {
       "activeTasks": "{{count}} tareas activas",
-      "skillReadiness": "Skills {{ready}}/{{total}}"
+      "skillReadiness": "Skills {{ready}}/{{total}}",
+      "advisorCount": "{{count}} asesores"
     },
     "sections": {
       "departments": "Mis departamentos",

@@ -114,6 +114,7 @@ export function OrgUnitsModalsHost({
         accountUserId={accountUserId}
         selectedServerId={selectedServerId}
         onlineServers={onlineServers}
+        sessions={sessions}
         ws={selectedServerId ? resolveServerWs(selectedServerId) : ws}
         resolveServerWs={resolveServerWs}
         existingProjectNamesByServer={knownProjectNamesByServer}

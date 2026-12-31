@@ -9630,7 +9630,9 @@
     "unknownDepartment": "Department",
     "status": {
       "ready": "Ready",
-      "standby": "Standby"
+      "standby": "Standby",
+      "stopped": "Stopped",
+      "activating": "Starting..."
     },
     "rules": {
       "hint": "Saved rules are automatically inherited by every department.",
@@ -9639,7 +9641,8 @@
     },
     "dept": {
       "activeTasks": "{{count}} active tasks",
-      "skillReadiness": "Skills {{ready}}/{{total}}"
+      "skillReadiness": "Skills {{ready}}/{{total}}",
+      "advisorCount": "{{count}} advisors"
     },
     "sections": {
       "departments": "My Departments",

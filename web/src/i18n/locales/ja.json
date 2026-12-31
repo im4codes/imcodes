@@ -9630,7 +9630,9 @@
     "unknownDepartment": "部門",
     "status": {
       "ready": "稼働中",
-      "standby": "待機中"
+      "standby": "待機中",
+      "stopped": "停止中",
+      "activating": "起動中..."
     },
     "rules": {
       "hint": "保存すると全部門へ自動適用されます。",
@@ -9639,7 +9641,8 @@
     },
     "dept": {
       "activeTasks": "進行中 {{count}} 件",
-      "skillReadiness": "スキル {{ready}}/{{total}}"
+      "skillReadiness": "スキル {{ready}}/{{total}}",
+      "advisorCount": "参謀 {{count}}"
     },
     "sections": {
       "departments": "マイ部門",

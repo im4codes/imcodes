@@ -5,15 +5,19 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/preact';
 import { ORG_UNIT_KINDS, type OrgUnitRecord } from '@shared/org-units.js';
 import type { OrgDispatchRecord } from '@shared/org-dispatches.js';
+import type { SessionInfo } from '../src/types.js';
 
 const mockUpdateUnit = vi.fn();
+const mockUpsertBinding = vi.fn();
 const mockListSkills = vi.fn();
 const mockListMcp = vi.fn();
+const mockAckDriftAlert = vi.fn();
 
 vi.mock('../src/org-units-api.js', () => ({
   fetchOrgUnitTreeSnapshot: vi.fn(),
   createOrgUnitApi: vi.fn(),
   updateOrgUnitApi: (...args: unknown[]) => mockUpdateUnit(...args),
+  upsertOrgUnitBindingApi: (...args: unknown[]) => mockUpsertBinding(...args),
 }));
 
 vi.mock('../src/api/agent-skills.js', () => ({
@@ -29,6 +33,10 @@ vi.mock('../src/api/org-dispatches.js', () => ({
   fetchOrgDispatches: vi.fn(async () => []),
 }));
 
+vi.mock('../src/api/advisory-council.js', () => ({
+  acknowledgeAdvisoryCouncilDriftAlert: (...args: unknown[]) => mockAckDriftAlert(...args),
+}));
+
 vi.mock('react-i18next', () => ({
   initReactI18next: { type: '3rdParty', init: vi.fn() },
   useTranslation: () => ({
@@ -40,7 +48,17 @@ vi.mock('react-i18next', () => ({
 import { OpcHubModal } from '../src/components/opc/OpcHubModal.js';
 import { __resetOrgUnitsStoreForTests, applyOrgUnitsSnapshot } from '../src/stores/org-units-store.js';
 import { __resetOrgDispatchesStoreForTests, applyOrgDispatchesSnapshot } from '../src/stores/org-dispatches-store.js';
-import { __resetOpcHubStoreForTests } from '../src/stores/opc-hub-store.js';
+import {
+  __resetOpcHubStoreForTests,
+  notifyOpcSkillsChanged,
+  saveOpcBlueprintPref,
+  upsertOpcOwnerAlert,
+} from '../src/stores/opc-hub-store.js';
+import {
+  __resetAdvisoryCouncilStoreForTests,
+  setAdvisoryCouncilConfig,
+  setAdvisoryCouncilDriftAlertUpdate,
+} from '../src/stores/advisory-council-store.js';
 
 function makeUnit(id: string, parentId: string | null, name: string, sessionKey: string | null): OrgUnitRecord {
   return {
@@ -63,10 +81,15 @@ function makeUnit(id: string, parentId: string | null, name: string, sessionKey:
 
 describe('OpcCompanyDashboard inside OpcHubModal', () => {
   beforeEach(() => {
+    localStorage.clear();
     __resetOrgUnitsStoreForTests();
     __resetOrgDispatchesStoreForTests();
     __resetOpcHubStoreForTests();
+    __resetAdvisoryCouncilStoreForTests();
     mockUpdateUnit.mockReset();
+    mockUpsertBinding.mockReset();
+    mockAckDriftAlert.mockReset();
+    mockListSkills.mockReset();
     mockListSkills.mockResolvedValue([]);
     mockListMcp.mockResolvedValue({ servers: [], agents: [] });
   });
@@ -145,14 +168,12 @@ describe('OpcCompanyDashboard inside OpcHubModal', () => {
 
     expect(getByTestId('opc-company-dashboard')).toBeTruthy();
 
-    // Save company rules
     fireEvent.input(getByTestId('opc-company-rules-input'), { target: { value: 'Updated rule' } });
     fireEvent.click(getByTestId('opc-company-rules-save'));
     await waitFor(() => {
       expect(mockUpdateUnit).toHaveBeenCalledWith('u_hq', { identityContent: 'Updated rule' });
     });
 
-    // Running tasks & needs-decision sections never leak raw dispatch IDs or deck_* session keys.
     const runningText = getByTestId('opc-running-tasks-section').textContent ?? '';
     expect(runningText).toContain('Prepare Q1 customer deck');
     expect(runningText).toContain('Audit billing ledger');
@@ -163,13 +184,106 @@ describe('OpcCompanyDashboard inside OpcHubModal', () => {
     expect(decisionsText).toContain('Prepare Q1 customer deck');
     expect(decisionsText).not.toContain('Audit billing ledger');
 
-    // Filter by Sales Dept
     fireEvent.click(getByTestId('opc-task-filter-u_sales'));
     const filteredText = getByTestId('opc-running-tasks-section').textContent ?? '';
     expect(filteredText).toContain('Prepare Q1 customer deck');
     expect(filteredText).not.toContain('Audit billing ledger');
 
-    // Mounted Industry Capability Pack panel is present
     expect(getByTestId('opc-capability-pack-section')).toBeTruthy();
+  });
+
+  it('shows live session state, advisor count, real activate action for standby/stopped depts, alerts without dispatches, persisted blueprint pref, and live skills refresh', async () => {
+    const units = [
+      makeUnit('u_hq', null, 'CEO Office', 'deck_hq_brain'),
+      makeUnit('u_standby', 'u_hq', 'Standby Ops', null),
+      makeUnit('u_stopped', 'u_hq', 'Stopped Finance', 'deck_stopped_brain'),
+    ];
+    applyOrgUnitsSnapshot({ version: 2, updatedAt: 2000, units, bindings: [] }, { accountUserId: 'u1' });
+    applyOrgDispatchesSnapshot([], { accountUserId: 'u1' });
+    saveOpcBlueprintPref('u_hq', 'ecommerce_store');
+
+    setAdvisoryCouncilConfig(
+      'deck_hq_brain',
+      {
+        slots: [
+          { slotId: 'slot_1', label: 'Advisor 1', agentType: 'claude-code-sdk', model: 'm1', rolePrompt: 'p1', enabled: true },
+          { slotId: 'slot_2', label: 'Advisor 2', agentType: 'codex-sdk', model: 'm2', rolePrompt: 'p2', enabled: true },
+        ],
+        driftWatchdogMode: 'auto',
+      } as never,
+      { serverId: 'srv-1', accountUserId: 'u1' },
+    );
+
+    setAdvisoryCouncilDriftAlertUpdate(
+      {
+        alertId: 'drift-1',
+        sessionName: 'deck_hq_brain',
+        driftClass: 'missed_commitment',
+        severity: 'high',
+        summary: 'Promised invoice follow-up overdue',
+        createdAt: 5000,
+      } as never,
+      { serverId: 'srv-1', accountUserId: 'u1' },
+    );
+    upsertOpcOwnerAlert({
+      id: 'ask-1',
+      kind: 'ask_user',
+      serverId: 'srv-1',
+      sessionName: 'deck_hq_brain',
+      title: 'CEO Office',
+      summary: 'Approve Q2 budget?',
+      createdAt: 6000,
+    });
+
+    const sessions = [
+      { name: 'deck_hq_brain', state: 'idle' },
+      { name: 'deck_stopped_brain', state: 'stopped' },
+    ] as unknown as SessionInfo[];
+
+    const onSpawn = vi.fn(async (params: { project: string }) => `deck_${params.project}_brain`);
+    const onOpenAdvanced = vi.fn();
+    mockUpsertBinding.mockResolvedValue({ binding: null, snapshot: { version: 3, updatedAt: 3000, units, bindings: [] } });
+    mockUpdateUnit.mockResolvedValue({ unit: units[1], snapshot: { version: 4, updatedAt: 4000, units, bindings: [] } });
+    mockAckDriftAlert.mockResolvedValue({ ok: true });
+    mockListSkills.mockResolvedValueOnce([]);
+    mockListSkills.mockResolvedValueOnce([{ name: 'pdf-tools', scope: 'global', path: '/tmp/pdf-tools' }]);
+
+    const { getByTestId } = render(
+      <OpcHubModal
+        accountUserId="u1"
+        selectedServerId="srv-1"
+        onlineServers={[{ id: 'srv-1', name: 'Main Mac', online: true }]}
+        sessions={sessions}
+        onSpawnMainSession={onSpawn}
+        onOpenAdvancedManager={onOpenAdvanced}
+        onClose={() => {}}
+      />,
+    );
+
+    // Live statuses & advisor count badge.
+    expect(getByTestId('opc-dept-status-u_hq').textContent).toContain('opcHub.status.ready');
+    expect(getByTestId('opc-dept-status-u_standby').textContent).toContain('opcHub.status.standby');
+    expect(getByTestId('opc-dept-status-u_stopped').textContent).toContain('opcHub.status.stopped');
+    expect(getByTestId('opc-dept-advisor-badge-u_hq').textContent).toContain('"count":2');
+
+    // Standby "立即上岗" actually spawns & binds instead of opening advanced manager!
+    fireEvent.click(getByTestId('opc-dept-primary-btn-u_standby'));
+    await waitFor(() => {
+      expect(onSpawn).toHaveBeenCalledTimes(1);
+    });
+    expect(onOpenAdvanced).not.toHaveBeenCalled();
+
+    // Unacknowledged missed_commitment & ask_user alerts appear even with 0 dispatches!
+    const decisionsText = getByTestId('opc-decisions-section').textContent ?? '';
+    expect(decisionsText).toContain('Promised invoice follow-up overdue');
+    expect(decisionsText).toContain('Approve Q2 budget?');
+
+    // Live skills refresh triggers when notifyOpcSkillsChanged fires.
+    const callsBefore = mockListSkills.mock.calls.length;
+    expect(callsBefore).toBeGreaterThanOrEqual(1);
+    notifyOpcSkillsChanged('srv-1');
+    await waitFor(() => {
+      expect(mockListSkills.mock.calls.length).toBeGreaterThan(callsBefore);
+    });
   });
 });

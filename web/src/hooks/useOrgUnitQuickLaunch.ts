@@ -1,11 +1,14 @@
 /**
- * Shared launch, preflight, frozen-plan, per-unit retry, optional root council
- * provisioning, and non-blocking Industry Skill Pack installation hook reused
- * by both `OpcSetupWizard` and `OrgQuickInitModal`.
+ * Shared launch, preflight, frozen-plan, per-unit retry, optional 2-seat root
+ * council provisioning, standalone unit activation, and non-blocking Industry
+ * Skill Pack installation hook reused by `OpcSetupWizard`, `OpcCompanyDashboard`,
+ * and `OrgQuickInitModal`.
  */
-import { useCallback, useMemo, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import { AGENT_SKILLS_ACTION } from '@shared/agent-skills.js';
+import type { AgentAvailabilityEntry, AgentAvailabilityMap } from '@shared/agent-availability.js';
+import { ADVISORY_COUNCIL_TEMPLATES } from '@shared/advisory-council.js';
 import {
   ORG_UNIT_BINDING_TARGET_TYPES,
   ORG_UNIT_KINDS,
@@ -13,6 +16,7 @@ import {
   validateOrgUnitTreeOperation,
   type OrgUnitBatchInitNodeInput,
   type OrgUnitKind,
+  type OrgUnitRecord,
 } from '@shared/org-units.js';
 import {
   ORG_INIT_BLUEPRINTS,
@@ -31,8 +35,10 @@ import {
   upsertOrgUnitBindingApi,
 } from '../org-units-api.js';
 import { applyOrgUnitsSnapshot } from '../stores/org-units-store.js';
+import { notifyOpcSkillsChanged } from '../stores/opc-hub-store.js';
 import { listAgentSkills, runAgentSkills } from '../api/agent-skills.js';
 import { applyAdvisoryCouncilConfig } from '../api/advisory-council.js';
+import { setAdvisoryCouncilConfig } from '../stores/advisory-council-store.js';
 import { doesWsMatchTarget, type WsTargetCheckable } from '../ws-target-guard.js';
 import {
   getSessionAgentGroups,
@@ -52,6 +58,8 @@ import {
   type AllocatedOrgUnitLaunchTarget,
 } from '../components/org-unit-session-spawner.js';
 import type { WsClient } from '../ws-client.js';
+
+export const DEFAULT_OPC_ROOT_COUNCIL_TEMPLATE_ID = 'ops_infra_2';
 
 export interface OrgQuickLaunchDraftNode {
   refId: string;
@@ -111,6 +119,7 @@ export interface UseOrgUnitQuickLaunchOptions {
   relayOrigin?: string | null;
   selectedServerId?: string | null;
   onlineServers?: readonly OrgQuickLaunchServerOption[];
+  availability?: AgentAvailabilityMap | null;
   ws?: OrgQuickLaunchWsLike | null;
   resolveServerWs?: (serverId: string) => OrgQuickLaunchWsLike | null;
   existingProjectNamesByServer?: Readonly<Record<string, readonly string[]>>;
@@ -132,6 +141,32 @@ const EMPTY_SKILL_INSTALL_STATE: SkillInstallState = Object.freeze({
   skippedCount: 0,
   failedSkills: [],
 });
+
+const UNAUTH_REASON_RE = /unauth|not.?auth|not.?log|login|sign.?in|credential|api.?key|expired/i;
+
+/**
+ * Determine whether an agent availability entry is actually usable for spawning
+ * (installed AND not flagged as unauthenticated / requiring login).
+ */
+export function isAgentAvailabilityEntryUsable(entry: AgentAvailabilityEntry | undefined | null): boolean {
+  if (!entry || entry.installed !== true) return false;
+  if (entry.reason && UNAUTH_REASON_RE.test(entry.reason)) return false;
+  return true;
+}
+
+/**
+ * Resolve a root council template ID that guarantees at least 2 distinct
+ * advisor seats for OPC 2.0 CEO Office.
+ */
+export function resolveOpcRootCouncilTemplateId(preferredId?: string | null): string {
+  if (preferredId) {
+    const match = ADVISORY_COUNCIL_TEMPLATES.find((tpl) => tpl.id === preferredId);
+    if (match && match.roles.length >= 2) return match.id;
+  }
+  const twoSeat = ADVISORY_COUNCIL_TEMPLATES.find((tpl) => tpl.id === DEFAULT_OPC_ROOT_COUNCIL_TEMPLATE_ID);
+  if (twoSeat) return twoSeat.id;
+  return ADVISORY_COUNCIL_TEMPLATES.find((tpl) => tpl.roles.length >= 2)?.id ?? DEFAULT_OPC_ROOT_COUNCIL_TEMPLATE_ID;
+}
 
 export function buildSelectableOrgAgentTypes(): Array<{ id: string; label: string }> {
   const out: Array<{ id: string; label: string }> = [];
@@ -163,6 +198,7 @@ export function useOrgUnitQuickLaunch(options: UseOrgUnitQuickLaunchOptions) {
     relayOrigin,
     selectedServerId,
     onlineServers = [],
+    availability,
     ws,
     resolveServerWs,
     existingProjectNamesByServer,
@@ -174,6 +210,15 @@ export function useOrgUnitQuickLaunch(options: UseOrgUnitQuickLaunchOptions) {
   const agentOptions = useMemo(() => buildSelectableOrgAgentTypes(), []);
   const nextRefSeqRef = useRef(0);
   const unitLocksRef = useRef(new Set<string>());
+  const councilConfiguredForSessionRef = useRef(new Set<string>());
+  const agentManuallyChosenRef = useRef(false);
+
+  const usableAgentOptions = useMemo(() => {
+    if (!availability) return agentOptions;
+    return agentOptions.filter((opt) => isAgentAvailabilityEntryUsable(availability[opt.id]));
+  }, [agentOptions, availability]);
+
+  const usableAgentCount = availability ? usableAgentOptions.length : null;
 
   const instantiateBlueprint = useCallback((id: OrgInitBlueprintId): OrgQuickLaunchDraftNode[] => {
     const bp = ORG_INIT_BLUEPRINTS.find((b) => b.id === id) ?? ORG_INIT_BLUEPRINTS[0]!;
@@ -194,8 +239,25 @@ export function useOrgUnitQuickLaunch(options: UseOrgUnitQuickLaunchOptions) {
     pickDefaultTargetServerId(selectedServerId, onlineServers),
   );
   const [baseWorkspaceDir, setBaseWorkspaceDir] = useState<string>('');
-  const [agentType, setAgentType] = useState<string>(agentOptions[0]?.id ?? 'codex-sdk');
+  const [agentType, setAgentTypeState] = useState<string>(
+    () => usableAgentOptions[0]?.id ?? agentOptions[0]?.id ?? 'codex-sdk',
+  );
   const [requestedModel, setRequestedModel] = useState<string>('');
+
+  const setAgentType = useCallback((next: string) => {
+    agentManuallyChosenRef.current = true;
+    setAgentTypeState(next);
+  }, []);
+
+  // Automatically select the first live-usable agent when availability arrives
+  // and the user has not explicitly overridden the selection.
+  useEffect(() => {
+    if (!availability || agentManuallyChosenRef.current) return;
+    if (usableAgentOptions.length === 0) return;
+    if (!usableAgentOptions.some((opt) => opt.id === agentType)) {
+      setAgentTypeState(usableAgentOptions[0]!.id);
+    }
+  }, [agentType, availability, usableAgentOptions]);
 
   const [running, setRunning] = useState(false);
   const [batchError, setBatchError] = useState('');
@@ -270,6 +332,7 @@ export function useOrgUnitQuickLaunch(options: UseOrgUnitQuickLaunchOptions) {
     setProgressByRef({});
     setSkillInstallState(EMPTY_SKILL_INSTALL_STATE);
     setCouncilConfigured(false);
+    councilConfiguredForSessionRef.current.clear();
   }, [instantiateBlueprint]);
 
   const updateDraftNode = useCallback((refId: string, patch: Partial<OrgQuickLaunchDraftNode>) => {
@@ -313,6 +376,40 @@ export function useOrgUnitQuickLaunch(options: UseOrgUnitQuickLaunchOptions) {
     });
   }, []);
 
+  const ensureRootCouncilConfigured = useCallback(async (
+    rootSpawned: { serverId: string; sessionName: string },
+  ): Promise<boolean> => {
+    const key = `${rootSpawned.serverId}:${rootSpawned.sessionName}`;
+    if (councilConfiguredForSessionRef.current.has(key)) return true;
+    try {
+      const templateId = resolveOpcRootCouncilTemplateId(activeBlueprint.defaultRootCouncilTemplateId);
+      const res = await applyAdvisoryCouncilConfig(
+        rootSpawned.serverId,
+        {
+          sessionName: rootSpawned.sessionName,
+          templateId,
+          driftWatchdogMode: 'auto',
+        },
+        relayOrigin,
+      );
+      if (res.ok !== false) {
+        councilConfiguredForSessionRef.current.add(key);
+        if (res.config) {
+          setAdvisoryCouncilConfig(rootSpawned.sessionName, res.config, {
+            serverId: rootSpawned.serverId,
+            relayOrigin,
+            accountUserId,
+          });
+        }
+        setCouncilConfigured(true);
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }, [accountUserId, activeBlueprint.defaultRootCouncilTemplateId, relayOrigin]);
+
   const executeSpawnForNode = useCallback(async (
     node: OrgQuickLaunchDraftNode,
     unitId: string,
@@ -346,6 +443,9 @@ export function useOrgUnitQuickLaunch(options: UseOrgUnitQuickLaunchOptions) {
             throw new OrgUnitSpawnError(ORG_UNIT_SPAWN_ERROR_CODES.SERVER_OFFLINE);
           }
         }
+        const effectiveAgentType = (availability && usableAgentOptions.length > 0 && !usableAgentOptions.some((o) => o.id === agentType))
+          ? usableAgentOptions[0]!.id
+          : agentType;
         const target = launchPlan[node.refId]
           ?? allocateOrgUnitLaunchTargets([node], baseWorkspaceDir, existingProjectNames)[node.refId]!;
         if (onSpawnMainSession) {
@@ -353,7 +453,7 @@ export function useOrgUnitQuickLaunch(options: UseOrgUnitQuickLaunchOptions) {
             serverId: targetServerId,
             project: target.project,
             dir: target.dir,
-            agentType,
+            agentType: effectiveAgentType,
             ...(requestedModel.trim() ? { requestedModel: requestedModel.trim() } : {}),
             ...(preflightExisting ? { preflightExisting: true } : {}),
           });
@@ -369,7 +469,7 @@ export function useOrgUnitQuickLaunch(options: UseOrgUnitQuickLaunchOptions) {
           sessionName = await spawnOrgUnitMainSession(targetWs, {
             project: target.project,
             dir: target.dir,
-            agentType,
+            agentType: effectiveAgentType,
             ...(requestedModel.trim() ? { requestedModel: requestedModel.trim() } : {}),
             preflightExisting,
           });
@@ -415,6 +515,7 @@ export function useOrgUnitQuickLaunch(options: UseOrgUnitQuickLaunchOptions) {
   }, [
     accountUserId,
     agentType,
+    availability,
     baseWorkspaceDir,
     existingProjectNames,
     getValidatedServerWs,
@@ -425,6 +526,7 @@ export function useOrgUnitQuickLaunch(options: UseOrgUnitQuickLaunchOptions) {
     requestedModel,
     t,
     targetServerId,
+    usableAgentOptions,
   ]);
 
   const installSkillPack = useCallback(async (
@@ -453,7 +555,7 @@ export function useOrgUnitQuickLaunch(options: UseOrgUnitQuickLaunchOptions) {
       try {
         existing = await listAgentSkills(serverId);
       } catch {
-        // Proceed optimistically; server-side runAgentSkills will handle errors per source.
+        // Proceed optimistically; server-side runAgentSkills handles errors per source.
       }
       const missing: OpcRecommendedSkill[] = [];
       for (const skill of selectedSkills) {
@@ -485,7 +587,6 @@ export function useOrgUnitQuickLaunch(options: UseOrgUnitQuickLaunchOptions) {
             }
           }
         } else {
-          // Network rejection is non-blocking; record error cleanly.
           failedSkills.push({ source: 'pack', name: 'skills', error: 'network_error' });
         }
       }
@@ -493,6 +594,10 @@ export function useOrgUnitQuickLaunch(options: UseOrgUnitQuickLaunchOptions) {
       for (const skill of selectedSkills) {
         failedSkills.push({ source: skill.source, name: skill.name, error: 'network_error' });
       }
+    }
+
+    if (installedCount > 0) {
+      notifyOpcSkillsChanged(serverId);
     }
 
     const nextState: SkillInstallState = {
@@ -536,6 +641,10 @@ export function useOrgUnitQuickLaunch(options: UseOrgUnitQuickLaunchOptions) {
     nodeOverrides?: readonly OrgQuickLaunchDraftNode[];
   }) => {
     if (running) return null;
+    if (usableAgentCount === 0) {
+      setBatchError(t('opcHub.wizard.noAiLoggedInHint'));
+      return null;
+    }
     const activeNodes = runOpts?.nodeOverrides ?? draftNodes;
     const activeSpawnNodes = activeNodes.filter((n) => n.spawnMainSession);
     const planSnapshot = frozenLaunchPlan ?? allocateOrgUnitLaunchTargets(
@@ -605,28 +714,12 @@ export function useOrgUnitQuickLaunch(options: UseOrgUnitQuickLaunchOptions) {
       }
     }
 
-    // Best-effort root advisory council + watchdog setup (never fails launch).
     const rootNode = activeNodes.find((n) => n.parentRefId === null) ?? activeNodes[0];
     const rootSpawned = rootNode ? spawnedByRefId[rootNode.refId] : undefined;
     if (runOpts?.autoConfigureCouncil && rootSpawned) {
-      try {
-        const templateId = activeBlueprint.defaultRootCouncilTemplateId ?? 'lightweight_1';
-        const res = await applyAdvisoryCouncilConfig(
-          rootSpawned.serverId,
-          {
-            sessionName: rootSpawned.sessionName,
-            templateId,
-            driftWatchdogMode: 'auto',
-          },
-          relayOrigin,
-        );
-        if (res.ok !== false) setCouncilConfigured(true);
-      } catch {
-        // Non-blocking: owner can configure council later from Hub dashboard.
-      }
+      await ensureRootCouncilConfigured(rootSpawned);
     }
 
-    // Non-blocking Industry Skill Pack installation (never fails or rolls back org creation).
     if (runOpts?.skillsToInstall && runOpts.skillsToInstall.length > 0 && targetServerId) {
       void installSkillPack(targetServerId, runOpts.skillsToInstall);
     }
@@ -643,11 +736,11 @@ export function useOrgUnitQuickLaunch(options: UseOrgUnitQuickLaunchOptions) {
     return info;
   }, [
     accountUserId,
-    activeBlueprint.defaultRootCouncilTemplateId,
     baseWorkspaceDir,
     blueprintId,
     createdByRefId,
     draftNodes,
+    ensureRootCouncilConfigured,
     executeSpawnForNode,
     existingProjectNames,
     frozenLaunchPlan,
@@ -660,19 +753,150 @@ export function useOrgUnitQuickLaunch(options: UseOrgUnitQuickLaunchOptions) {
     running,
     t,
     targetServerId,
+    usableAgentCount,
   ]);
 
-  const retryNode = useCallback(async (node: OrgQuickLaunchDraftNode) => {
-    if (running || !createdByRefId) return;
+  const retryNode = useCallback(async (
+    node: OrgQuickLaunchDraftNode,
+    retryOpts?: {
+      autoConfigureCouncil?: boolean;
+      onAfterSuccess?: (info: LaunchCompletedInfo) => void;
+    },
+  ): Promise<LaunchCompletedInfo | null> => {
+    if (running || !createdByRefId) return null;
     const unitId = createdByRefId[node.refId];
-    if (!unitId) return;
+    if (!unitId) return null;
     setRunning(true);
     try {
-      await executeSpawnForNode(node, unitId, activeLaunchPlan, progressByRef[node.refId]);
+      const spawnedSession = await executeSpawnForNode(node, unitId, activeLaunchPlan, progressByRef[node.refId]);
+      if (!spawnedSession) return null;
+
+      const spawnedByRefId: Record<string, { unitId: string; sessionName: string; serverId: string }> = {};
+      for (const n of draftNodes) {
+        const uid = createdByRefId[n.refId];
+        if (!uid) continue;
+        if (n.refId === node.refId) {
+          spawnedByRefId[n.refId] = { unitId: uid, sessionName: spawnedSession, serverId: targetServerId };
+        } else {
+          const prev = progressByRef[n.refId];
+          if (prev?.status === 'done' && prev.sessionName) {
+            spawnedByRefId[n.refId] = { unitId: uid, sessionName: prev.sessionName, serverId: targetServerId };
+          }
+        }
+      }
+      const rootNode = draftNodes.find((n) => n.parentRefId === null) ?? draftNodes[0];
+      const rootSpawned = rootNode ? spawnedByRefId[rootNode.refId] : undefined;
+      if (retryOpts?.autoConfigureCouncil && rootSpawned) {
+        await ensureRootCouncilConfigured(rootSpawned);
+      }
+      const info: LaunchCompletedInfo = {
+        createdByRefId,
+        spawnedByRefId,
+        serverId: targetServerId,
+        blueprintId,
+      };
+      retryOpts?.onAfterSuccess?.(info);
+      return info;
     } finally {
       setRunning(false);
     }
-  }, [activeLaunchPlan, createdByRefId, executeSpawnForNode, progressByRef, running]);
+  }, [
+    activeLaunchPlan,
+    blueprintId,
+    createdByRefId,
+    draftNodes,
+    ensureRootCouncilConfigured,
+    executeSpawnForNode,
+    progressByRef,
+    running,
+    targetServerId,
+  ]);
+
+  const activateExistingUnit = useCallback(async (
+    unit: OrgUnitRecord,
+    opts?: { preflightExisting?: boolean },
+  ): Promise<{ ok: true; serverId: string; sessionName: string } | { ok: false; error: string }> => {
+    const srvId = unit.headServerId?.trim() || targetServerId;
+    if (!srvId) {
+      return { ok: false, error: t('orgUnits.errors.server_offline') };
+    }
+    if (usableAgentCount === 0) {
+      return { ok: false, error: t('opcHub.wizard.noAiLoggedInHint') };
+    }
+    if (unitLocksRef.current.has(unit.id)) {
+      return { ok: false, error: 'activation_in_progress' };
+    }
+    unitLocksRef.current.add(unit.id);
+    try {
+      const draft: OrgQuickLaunchDraftNode = {
+        refId: unit.id,
+        parentRefId: unit.parentId,
+        kind: unit.kind,
+        name: unit.name,
+        identityContent: unit.identityContent,
+        sortOrder: unit.sortOrder,
+        spawnMainSession: true,
+      };
+      const plan = allocateOrgUnitLaunchTargets([draft], baseWorkspaceDir, existingProjectNames);
+      const target = plan[unit.id]!;
+      const effectiveAgentType = (availability && usableAgentOptions.length > 0 && !usableAgentOptions.some((o) => o.id === agentType))
+        ? usableAgentOptions[0]!.id
+        : agentType;
+      let sessionName: string;
+      if (onSpawnMainSession) {
+        sessionName = await onSpawnMainSession({
+          serverId: srvId,
+          project: target.project,
+          dir: target.dir,
+          agentType: effectiveAgentType,
+          ...(requestedModel.trim() ? { requestedModel: requestedModel.trim() } : {}),
+          ...(opts?.preflightExisting ? { preflightExisting: true } : {}),
+        });
+      } else {
+        const targetWs = getValidatedServerWs(srvId);
+        if (!targetWs) {
+          return { ok: false, error: t('orgUnits.errors.server_no_connection') };
+        }
+        sessionName = await spawnOrgUnitMainSession(targetWs, {
+          project: target.project,
+          dir: target.dir,
+          agentType: effectiveAgentType,
+          ...(requestedModel.trim() ? { requestedModel: requestedModel.trim() } : {}),
+          preflightExisting: Boolean(opts?.preflightExisting),
+        });
+      }
+      const bindingRes = await upsertOrgUnitBindingApi({
+        targetType: ORG_UNIT_BINDING_TARGET_TYPES.SESSION,
+        targetKey: sessionIdentitySessionKey(srvId, sessionName),
+        unitId: unit.id,
+      });
+      applyOrgUnitsSnapshot(bindingRes.snapshot, { accountUserId, relayOrigin });
+      const headRes = await updateOrgUnitApi(unit.id, {
+        headServerId: srvId,
+        headSessionKey: sessionName,
+      });
+      applyOrgUnitsSnapshot(headRes.snapshot, { accountUserId, relayOrigin });
+      return { ok: true, serverId: srvId, sessionName };
+    } catch (err) {
+      return { ok: false, error: resolveOrgUnitErrorMessage(t, err) };
+    } finally {
+      unitLocksRef.current.delete(unit.id);
+    }
+  }, [
+    accountUserId,
+    agentType,
+    availability,
+    baseWorkspaceDir,
+    existingProjectNames,
+    getValidatedServerWs,
+    onSpawnMainSession,
+    relayOrigin,
+    requestedModel,
+    t,
+    targetServerId,
+    usableAgentCount,
+    usableAgentOptions,
+  ]);
 
   const allSpawnDone = createdByRefId !== null && draftNodes.every((n) => {
     const state = progressByRef[n.refId];
@@ -688,6 +912,8 @@ export function useOrgUnitQuickLaunch(options: UseOrgUnitQuickLaunchOptions) {
 
   return {
     agentOptions,
+    usableAgentOptions,
+    usableAgentCount,
     blueprintId,
     activeBlueprint,
     pack,
@@ -725,6 +951,7 @@ export function useOrgUnitQuickLaunch(options: UseOrgUnitQuickLaunchOptions) {
     removeDraftNode,
     runInitialization,
     retryNode,
+    activateExistingUnit,
     installSkillPack,
     retryFailedSkills,
   };

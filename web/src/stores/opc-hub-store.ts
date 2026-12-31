@@ -1,11 +1,18 @@
 /**
  * Lightweight external store bridging the standalone OPC 2.0 Hub modal with
- * existing App() surfaces (Aggregated Workbench pinning, session jumping,
- * MCP settings pre-fill, CEO starter prompt handoff, and optional enterprise
- * console navigation) without prop-drilling or root useState churn.
+ * existing App() surfaces (Aggregated Workbench primary pinning, session
+ * jumping, MCP settings pre-fill, CEO starter prompt handoff, shared skills
+ * invalidation, owner alerts, and optional enterprise console navigation)
+ * without prop-drilling or root useState churn.
  */
 import { useEffect, useState } from 'preact/hooks';
-import type { WorkspaceAggregateItemInput } from '../workspace-aggregate.js';
+import { WORKSPACE_AGGREGATE_MAX_ITEMS } from '@shared/workspace-aggregate.js';
+import {
+  normalizeWorkspaceAggregateItems,
+  workspaceAggregateItemKey,
+  type WorkspaceAggregateItem,
+  type WorkspaceAggregateItemInput,
+} from '../workspace-aggregate.js';
 import { registerAuthScopedCleanup } from './auth-scope.js';
 
 export interface OpcAppBridge {
@@ -27,16 +34,36 @@ export interface PendingCeoDraft {
   token: number;
 }
 
+export type OpcOwnerAlertKind = 'ask_user' | 'council_disagreement' | 'drift' | 'missed_commitment';
+
+export interface OpcOwnerAlert {
+  id: string;
+  kind: OpcOwnerAlertKind;
+  serverId?: string | null;
+  sessionName?: string | null;
+  title: string;
+  summary?: string;
+  createdAt: number;
+}
+
 export interface OpcHubTransientState {
   pendingMcpQuery: PendingMcpQuery | null;
   pendingCeoDraft: PendingCeoDraft | null;
   sidebarGroupByOrgNonce: number;
+  skillsVersionByServer: Readonly<Record<string, number>>;
+  ownerAlerts: readonly OpcOwnerAlert[];
 }
+
+const BLUEPRINT_PREF_PREFIX = 'imcodes_opc_blueprint:';
+const EMPTY_VERSIONS: Readonly<Record<string, number>> = Object.freeze({});
+const EMPTY_ALERTS: readonly OpcOwnerAlert[] = Object.freeze([]);
 
 const INITIAL_STATE: OpcHubTransientState = Object.freeze({
   pendingMcpQuery: null,
   pendingCeoDraft: null,
   sidebarGroupByOrgNonce: 0,
+  skillsVersionByServer: EMPTY_VERSIONS,
+  ownerAlerts: EMPTY_ALERTS,
 });
 
 let transientState: OpcHubTransientState = INITIAL_STATE;
@@ -58,6 +85,94 @@ function ensureCleanup(): void {
     transientState = INITIAL_STATE;
     emit();
   });
+}
+
+/**
+ * Pure helper placing OPC primary targets (CEO Office first, core departments
+ * immediately beside it) at the front of Aggregated Workbench while preserving
+ * all unrelated existing items and strictly respecting WORKSPACE_AGGREGATE_MAX_ITEMS.
+ */
+export function pinOpcPrimaryTargets(
+  existingItems: readonly WorkspaceAggregateItem[],
+  opcTargets: readonly WorkspaceAggregateItemInput[],
+  primaryRelayUrl?: string | null,
+  maxItems = WORKSPACE_AGGREGATE_MAX_ITEMS,
+): WorkspaceAggregateItem[] {
+  const normalizedExisting = normalizeWorkspaceAggregateItems(existingItems, primaryRelayUrl);
+  const existingByKey = new Map<string, WorkspaceAggregateItem>();
+  for (const item of normalizedExisting) {
+    existingByKey.set(
+      workspaceAggregateItemKey(item.serverId, item.sessionName, item.relayUrl, primaryRelayUrl),
+      item,
+    );
+  }
+
+  const now = Date.now();
+  const primary: WorkspaceAggregateItem[] = [];
+  const primaryKeys = new Set<string>();
+  for (const target of opcTargets) {
+    const serverId = target.serverId?.trim() ?? '';
+    const sessionName = target.sessionName?.trim() ?? '';
+    if (!serverId || !sessionName) continue;
+    const key = workspaceAggregateItemKey(serverId, sessionName, target.relayUrl, primaryRelayUrl);
+    if (primaryKeys.has(key)) continue;
+    primaryKeys.add(key);
+    const prev = existingByKey.get(key);
+    primary.push(
+      prev
+        ? {
+            ...prev,
+            ...(target.label?.trim() ? { label: target.label.trim() } : {}),
+            ...(target.project?.trim() ? { project: target.project.trim() } : {}),
+          }
+        : {
+            serverId,
+            sessionName,
+            ...(target.relayUrl?.trim() ? { relayUrl: target.relayUrl.trim() } : {}),
+            ...(target.relayLabel?.trim() ? { relayLabel: target.relayLabel.trim() } : {}),
+            ...(target.serverName?.trim() ? { serverName: target.serverName.trim() } : {}),
+            ...(target.label?.trim() ? { label: target.label.trim() } : {}),
+            ...(target.project?.trim() ? { project: target.project.trim() } : {}),
+            ...(target.agentType?.trim() ? { agentType: target.agentType.trim() } : {}),
+            addedAt: typeof target.addedAt === 'number' ? Math.trunc(target.addedAt) : now,
+          },
+    );
+  }
+
+  const remainder = normalizedExisting.filter((item) => {
+    const key = workspaceAggregateItemKey(item.serverId, item.sessionName, item.relayUrl, primaryRelayUrl);
+    return !primaryKeys.has(key);
+  });
+
+  if (maxItems <= 0) return [];
+  // Keep every pre-existing unrelated item up to capacity: reserve slots for primary first,
+  // unless existing already filled capacity in which case replace none and keep primary up to remaining space.
+  const combined = [...primary, ...remainder];
+  if (combined.length <= maxItems) return combined;
+  if (remainder.length >= maxItems) {
+    // Full workbench: never silently evict user's existing tabs.
+    return remainder.slice(0, maxItems);
+  }
+  const primaryBudget = Math.max(0, maxItems - remainder.length);
+  return [...primary.slice(0, primaryBudget), ...remainder];
+}
+
+export function readOpcBlueprintPref(rootUnitId?: string | null): string | null {
+  try {
+    const key = `${BLUEPRINT_PREF_PREFIX}${rootUnitId?.trim() || 'default'}`;
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+export function saveOpcBlueprintPref(rootUnitId: string | null | undefined, blueprintId: string): void {
+  try {
+    const key = `${BLUEPRINT_PREF_PREFIX}${rootUnitId?.trim() || 'default'}`;
+    localStorage.setItem(key, blueprintId);
+  } catch {
+    // Ignore storage errors.
+  }
 }
 
 export function registerOpcAppBridge(bridge: OpcAppBridge | null): void {
@@ -119,6 +234,42 @@ export function notifySidebarGroupByOrgEnabled(): void {
   ensureCleanup();
   seq += 1;
   transientState = { ...transientState, sidebarGroupByOrgNonce: seq };
+  emit();
+}
+
+export function notifyOpcSkillsChanged(serverId: string | null | undefined): void {
+  const clean = serverId?.trim();
+  if (!clean) return;
+  ensureCleanup();
+  const prev = transientState.skillsVersionByServer[clean] ?? 0;
+  transientState = {
+    ...transientState,
+    skillsVersionByServer: {
+      ...transientState.skillsVersionByServer,
+      [clean]: prev + 1,
+    },
+  };
+  emit();
+}
+
+export function upsertOpcOwnerAlert(alert: OpcOwnerAlert): void {
+  if (!alert.id.trim()) return;
+  ensureCleanup();
+  const next = transientState.ownerAlerts.filter((a) => a.id !== alert.id);
+  next.unshift(alert);
+  transientState = {
+    ...transientState,
+    ownerAlerts: next.slice(0, 50),
+  };
+  emit();
+}
+
+export function removeOpcOwnerAlert(id: string): void {
+  if (!id.trim()) return;
+  ensureCleanup();
+  const next = transientState.ownerAlerts.filter((a) => a.id !== id);
+  if (next.length === transientState.ownerAlerts.length) return;
+  transientState = { ...transientState, ownerAlerts: next };
   emit();
 }
 

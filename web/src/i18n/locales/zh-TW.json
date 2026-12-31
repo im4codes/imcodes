@@ -9630,7 +9630,9 @@
     "unknownDepartment": "部門",
     "status": {
       "ready": "已上崗",
-      "standby": "待上崗"
+      "standby": "待上崗",
+      "stopped": "已停止",
+      "activating": "正在上崗..."
     },
     "rules": {
       "hint": "儲存後所有部門自動遵守。",
@@ -9639,7 +9641,8 @@
     },
     "dept": {
       "activeTasks": "進行中 {{count}} 項",
-      "skillReadiness": "技能 {{ready}}/{{total}}"
+      "skillReadiness": "技能 {{ready}}/{{total}}",
+      "advisorCount": "{{count}} 名參謀"
     },
     "sections": {
       "departments": "我的部門",

@@ -9630,7 +9630,9 @@
     "unknownDepartment": "Отдел",
     "status": {
       "ready": "В работе",
-      "standby": "Ожидание"
+      "standby": "Ожидание",
+      "stopped": "Остановлен",
+      "activating": "Запуск..."
     },
     "rules": {
       "hint": "После сохранения все отделы автоматически соблюдают правила.",
@@ -9639,7 +9641,8 @@
     },
     "dept": {
       "activeTasks": "Активных: {{count}}",
-      "skillReadiness": "Навыки {{ready}}/{{total}}"
+      "skillReadiness": "Навыки {{ready}}/{{total}}",
+      "advisorCount": "{{count}} сов."
     },
     "sections": {
       "departments": "Мои отделы",

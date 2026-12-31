@@ -78,6 +78,7 @@ export function resetAdvisoryCouncilStore(): void {
   for (const key of cfgKeys) notify(configListeners, key);
   for (const key of vKeys) notify(voteListeners, key);
   for (const key of dKeys) notify(driftAlertListeners, key);
+  notifyAllDriftListeners();
 }
 
 export function setAdvisoryCouncilConfig(
@@ -225,6 +226,7 @@ export function setAdvisoryCouncilDriftAlertUpdate(
   if (prev?.acknowledged && !normalized.acknowledged) return;
   driftAlertByKey.set(key, normalized);
   notify(driftAlertListeners, key);
+  notifyAllDriftListeners();
 }
 
 export function getAdvisoryCouncilDriftAlertUpdate(
@@ -234,6 +236,57 @@ export function getAdvisoryCouncilDriftAlertUpdate(
   ensureCleanup();
   if (!alertId?.trim()) return null;
   return driftAlertByKey.get(driftAlertKey(alertId, scope)) ?? null;
+}
+
+export function listAdvisoryCouncilDriftAlerts(
+  scope?: AdvisoryCouncilStoreScope,
+): AdvisoryDriftAlertPayload[] {
+  ensureCleanup();
+  const authKey = getCurrentAuthScopeKey(scope?.relayOrigin, scope?.accountUserId);
+  const prefix = `${authKey}\0`;
+  const serverFilter = scope?.serverId?.trim() ?? '';
+  const out: AdvisoryDriftAlertPayload[] = [];
+  for (const [key, alert] of driftAlertByKey.entries()) {
+    if (!key.startsWith(prefix)) continue;
+    if (serverFilter) {
+      const rest = key.slice(prefix.length);
+      if (!rest.startsWith(`${serverFilter}\0`)) continue;
+    }
+    if (!alert.acknowledged && alert.acknowledgedAt == null) {
+      out.push(alert);
+    }
+  }
+  out.sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0));
+  return out;
+}
+
+const driftAllListeners = new Set<() => void>();
+
+function notifyAllDriftListeners(): void {
+  for (const listener of [...driftAllListeners]) listener();
+}
+
+export function useAdvisoryCouncilDriftAlerts(
+  scope?: AdvisoryCouncilStoreScope,
+): AdvisoryDriftAlertPayload[] {
+  const relayOrigin = scope?.relayOrigin ?? null;
+  const accountUserId = scope?.accountUserId;
+  const serverId = scope?.serverId ?? null;
+  const [alerts, setAlerts] = useState<AdvisoryDriftAlertPayload[]>(() =>
+    listAdvisoryCouncilDriftAlerts({ relayOrigin, accountUserId, serverId }),
+  );
+  useEffect(() => {
+    ensureCleanup();
+    const sync = () => {
+      setAlerts(listAdvisoryCouncilDriftAlerts({ relayOrigin, accountUserId, serverId }));
+    };
+    sync();
+    driftAllListeners.add(sync);
+    return () => {
+      driftAllListeners.delete(sync);
+    };
+  }, [accountUserId, relayOrigin, serverId]);
+  return alerts;
 }
 
 export function useAdvisoryCouncilDriftAlertUpdate(

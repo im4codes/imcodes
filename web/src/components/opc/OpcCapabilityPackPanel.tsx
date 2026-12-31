@@ -15,6 +15,7 @@ import {
 } from '@shared/opc-capability-packs.js';
 import { listAgentSkills, runAgentSkills } from '../../api/agent-skills.js';
 import { listAgentMcp } from '../../api/agent-mcp.js';
+import { notifyOpcSkillsChanged } from '../../stores/opc-hub-store.js';
 
 export interface OpcCapabilityPackPanelProps {
   /** Machine id used to inspect live skills/MCP state and execute installs. */
@@ -360,6 +361,9 @@ export function OpcCapabilityPackPanel({
           ? 'warning'
           : 'error';
       setNotice({ succeeded: succeededCount, failed: nextFailures.length, tone });
+      if (succeededCount > 0) {
+        notifyOpcSkillsChanged(targetServerId);
+      }
     } finally {
       if (
         mountedRef.current

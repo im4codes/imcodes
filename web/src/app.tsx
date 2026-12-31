@@ -152,7 +152,6 @@ import {
   readWorkspaceAggregateViewActive,
   removeWorkspaceAggregateItem,
   reorderWorkspaceAggregateItems,
-  addWorkspaceAggregateItem,
   resolveCurrentServerRailNavId,
   resolveWorkspaceAggregateNavigationTarget,
   resolveWorkspaceAggregateTabs,
@@ -344,7 +343,7 @@ import {
 import { NewSessionDialog } from './components/NewSessionDialog.js';
 import { extractSessionOrgProjectKeys } from '@shared/org-units.js';
 import { OrgUnitsModalsHost } from './components/OrgUnitsModalsHost.js';
-import { registerOpcAppBridge } from './stores/opc-hub-store.js';
+import { pinOpcPrimaryTargets, registerOpcAppBridge, removeOpcOwnerAlert, upsertOpcOwnerAlert } from './stores/opc-hub-store.js';
 import { SubSessionBar, SUBSESSION_BAR_COLLAPSED_MIGRATION_KEY, SUBSESSION_BAR_COLLAPSED_STORAGE_KEY } from './components/SubSessionBar.js';
 import { SubSessionRenameDialog } from './components/SubSessionRenameDialog.js';
 import {
@@ -7575,11 +7574,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         const primaryUrl = authRef.current?.baseUrl;
         setWorkspaceAggregateRawPref((prev) => {
           const normalized = normalizeWorkspaceAggregatePreference(prev, primaryUrl);
-          let items = normalized.items;
-          for (const target of targets) {
-            items = addWorkspaceAggregateItem(items, target, primaryUrl);
-          }
-          return { version: 1, items };
+          return {
+            version: 1,
+            items: pinOpcPrimaryTargets(normalized.items, targets, primaryUrl),
+          };
         });
         if (activateView) {
           aggregateViewActiveRef.current = true;
@@ -14407,6 +14405,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         identityKey !== cardKey ? [cardKey] : undefined,
       );
     }
+    if (resolvedEventId) removeOpcOwnerAlert(resolvedEventId);
+    if (cardKey) removeOpcOwnerAlert(cardKey);
+    if (identityKey && identityKey !== cardKey) removeOpcOwnerAlert(identityKey);
   });
 
   const applyResolvedAskQuestionRef = useRef(applyResolvedAskQuestion);
@@ -17034,6 +17035,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               ...(agentType ? { agentType } : {}),
               ...(label ? { label } : {}),
               ...(parentLabel ? { parentLabel } : {}),
+            });
+            upsertOpcOwnerAlert({
+              id: eventId ?? cardKey,
+              kind: advisoryCouncil ? 'council_disagreement' : 'ask_user',
+              serverId: targetServerId,
+              sessionName: event.sessionId,
+              title: displayProject,
+              summary: advisoryCouncil?.summary || firstQuestion || 'Waiting for your answer',
+              createdAt: liveEventTs ?? Date.now(),
             });
           }
         }

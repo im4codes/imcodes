@@ -9630,7 +9630,9 @@
     "unknownDepartment": "부서",
     "status": {
       "ready": "가동 중",
-      "standby": "대기 중"
+      "standby": "대기 중",
+      "stopped": "중지됨",
+      "activating": "가동 중..."
     },
     "rules": {
       "hint": "저장하면 모든 부서에 자동 적용됩니다.",
@@ -9639,7 +9641,8 @@
     },
     "dept": {
       "activeTasks": "진행 중 {{count}}건",
-      "skillReadiness": "스킬 {{ready}}/{{total}}"
+      "skillReadiness": "스킬 {{ready}}/{{total}}",
+      "advisorCount": "참모 {{count}}"
     },
     "sections": {
       "departments": "내 부서",

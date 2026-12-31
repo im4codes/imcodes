@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 import { enterprisePlugin } from '@enterprise';
 import { useOrgUnitsSnapshot } from '../../stores/org-units-store.js';
 import { getOpcAppBridge } from '../../stores/opc-hub-store.js';
+import type { SessionInfo } from '../../types.js';
 import type {
   OrgQuickLaunchServerOption,
   OrgQuickLaunchWsLike,
@@ -15,6 +16,7 @@ export interface OpcHubModalProps {
   accountUserId?: string | null;
   selectedServerId?: string | null;
   onlineServers?: readonly OrgQuickLaunchServerOption[];
+  sessions?: readonly SessionInfo[];
   ws?: OrgQuickLaunchWsLike | null;
   resolveServerWs?: (serverId: string) => OrgQuickLaunchWsLike | null;
   existingProjectNamesByServer?: Readonly<Record<string, readonly string[]>>;
@@ -31,15 +33,15 @@ export interface OpcHubModalProps {
 }
 
 /**
- * Standalone "OPC 2.0 · 一人集团" Hub modal.
- * Renders the optional neutral `enterprisePlugin.OrgHubBannerExtension` slot
- * when supplied, switches cleanly between the 30s turnkey wizard and the
- * configured company dashboard, and keeps the developer view one click away.
+ * Standalone "OPC 2.0 · One-Person Group" Hub modal.
+ * Distinguishes loading, error, unconfigured (loaded empty), and configured states
+ * so cold caches never misclassify an existing company as unconfigured.
  */
 export function OpcHubModal({
   accountUserId,
   selectedServerId,
   onlineServers = [],
+  sessions = [],
   ws,
   resolveServerWs,
   existingProjectNamesByServer,
@@ -51,14 +53,9 @@ export function OpcHubModal({
   const orgState = useOrgUnitsSnapshot({ accountUserId });
   const hasOrgUnits = orgState.units.length > 0;
   const [forceWizard, setForceWizard] = useState(false);
-  const [wizardLatched, setWizardLatched] = useState(() => !orgState.loading && !hasOrgUnits);
+  // Latch wizard ONLY once the user actually initiates launching, never on cold empty cache.
+  const [wizardLatched, setWizardLatched] = useState(false);
   const overlayRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    if (!orgState.loading && !hasOrgUnits) {
-      setWizardLatched(true);
-    }
-  }, [hasOrgUnits, orgState.loading]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -73,7 +70,9 @@ export function OpcHubModal({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [onClose]);
 
-  const showWizard = forceWizard || wizardLatched || (!orgState.loading && !hasOrgUnits);
+  const isLoadingCold = !orgState.loaded && !orgState.error && !hasOrgUnits;
+  const isErrorCold = Boolean(orgState.error) && !hasOrgUnits;
+  const showWizard = forceWizard || wizardLatched || (orgState.loaded && !orgState.error && !hasOrgUnits);
   const BannerExtension = enterprisePlugin.OrgHubBannerExtension;
 
   const modal = (
@@ -124,7 +123,23 @@ export function OpcHubModal({
         ) : null}
 
         <div class="opc-hub-body">
-          {showWizard ? (
+          {isLoadingCold && !forceWizard && !wizardLatched ? (
+            <div class="opc-hub-state-card" role="status" data-testid="opc-hub-loading">
+              <p class="opc-muted">{t('common.loading', 'Loading...')}</p>
+            </div>
+          ) : isErrorCold && !forceWizard && !wizardLatched ? (
+            <div class="opc-hub-state-card" role="alert" data-testid="opc-hub-load-error">
+              <p class="opc-error-text">{orgState.error}</p>
+              <button
+                type="button"
+                class="opc-btn opc-btn-primary opc-btn-xs"
+                data-testid="opc-hub-retry-load"
+                onClick={() => { void orgState.refresh(); }}
+              >
+                {t('common.retry', 'Retry')}
+              </button>
+            </div>
+          ) : showWizard ? (
             <OpcSetupWizard
               accountUserId={accountUserId}
               selectedServerId={selectedServerId}
@@ -133,6 +148,7 @@ export function OpcHubModal({
               resolveServerWs={resolveServerWs}
               existingProjectNamesByServer={existingProjectNamesByServer}
               onSpawnMainSession={onSpawnMainSession}
+              onLaunchStarted={() => setWizardLatched(true)}
               onDone={() => {
                 setForceWizard(false);
                 setWizardLatched(false);
@@ -143,6 +159,11 @@ export function OpcHubModal({
             <OpcCompanyDashboard
               accountUserId={accountUserId}
               selectedServerId={selectedServerId}
+              onlineServers={onlineServers}
+              sessions={sessions}
+              ws={ws}
+              resolveServerWs={resolveServerWs}
+              onSpawnMainSession={onSpawnMainSession}
               onOpenAdvancedManager={onOpenAdvancedManager}
               onOpenSetupWizard={() => setForceWizard(true)}
               onClose={onClose}

@@ -6,22 +6,43 @@ import {
 } from '@shared/org-dispatches.js';
 import {
   OPC_CAPABILITY_BLUEPRINT_IDS,
+  isOpcCapabilityBlueprintId,
   isOpcSkillInstalled,
   recommendOpcCapabilitiesForDepartment,
   type OpcCapabilityBlueprintId,
 } from '@shared/opc-capability-packs.js';
-import { ORG_INIT_BLUEPRINTS } from '@shared/org-init-blueprints.js';
+import { ORG_INIT_BLUEPRINTS, ORG_INIT_BLUEPRINT_IDS } from '@shared/org-init-blueprints.js';
 import type { OrgUnitRecord } from '@shared/org-units.js';
 import type { AgentSkillEntry } from '@shared/agent-skills.js';
+import type { SessionInfo } from '../../types.js';
 import { listAgentSkills } from '../../api/agent-skills.js';
 import { updateOrgUnitApi } from '../../org-units-api.js';
+import {
+  ADVISORY_DRIFT_TRIGGERS,
+  type AdvisoryDriftAlertPayload,
+} from '@shared/advisory-council-drift.js';
+import { acknowledgeAdvisoryCouncilDriftAlert } from '../../api/advisory-council.js';
 import { applyOrgUnitsSnapshot, useOrgUnitsSnapshot } from '../../stores/org-units-store.js';
 import { useOrgDispatches } from '../../stores/org-dispatches-store.js';
 import {
+  getAdvisoryCouncilConfig,
+  setAdvisoryCouncilDriftAlertUpdate,
+  useAdvisoryCouncilDriftAlerts,
+} from '../../stores/advisory-council-store.js';
+import {
   getOpcAppBridge,
+  readOpcBlueprintPref,
+  removeOpcOwnerAlert,
   requestCeoPromptDraft,
   requestOpenMcpWithQuery,
+  saveOpcBlueprintPref,
+  useOpcHubTransientState,
 } from '../../stores/opc-hub-store.js';
+import {
+  useOrgUnitQuickLaunch,
+  type OrgQuickLaunchServerOption,
+  type OrgQuickLaunchWsLike,
+} from '../../hooks/useOrgUnitQuickLaunch.js';
 import { OpcCapabilityPackPanel } from './OpcCapabilityPackPanel.js';
 import {
   AddDepartmentModal,
@@ -34,30 +55,39 @@ import { OrgDispatchChatCard } from './OrgDispatchChatCard.js';
 export interface OpcCompanyDashboardProps {
   accountUserId?: string | null;
   selectedServerId?: string | null;
+  onlineServers?: readonly OrgQuickLaunchServerOption[];
+  sessions?: readonly SessionInfo[];
+  ws?: OrgQuickLaunchWsLike | null;
+  resolveServerWs?: (serverId: string) => OrgQuickLaunchWsLike | null;
+  onSpawnMainSession?: (params: {
+    serverId: string;
+    project: string;
+    dir: string;
+    agentType: string;
+    requestedModel?: string;
+    preflightExisting?: boolean;
+  }) => Promise<string>;
   onOpenAdvancedManager: () => void;
   onOpenSetupWizard: () => void;
   onClose: () => void;
 }
 
-/**
- * Configured "OPC 2.0 · 一人集团" Hub Dashboard:
- * - Top bar: Company name + Company General Rules + Add Department + Dev View.
- * - Block 1: Department Card Wall with live skill-readiness badges & quick actions.
- * - Block 2: Running tasks across departments with filter chips (zero raw IDs).
- * - Block 3: Needs-decision & alerts rail.
- * - Block 4: Mounted Industry Capability Pack panel (Skills + MCP handoff).
- * - Block 5: One-sentence CEO Office starter prompts.
- */
 export function OpcCompanyDashboard({
   accountUserId,
   selectedServerId,
-  onOpenAdvancedManager,
+  onlineServers = [],
+  sessions = [],
+  ws,
+  resolveServerWs,
+  onSpawnMainSession,
   onOpenSetupWizard,
   onClose,
 }: OpcCompanyDashboardProps) {
   const { t } = useTranslation();
   const orgState = useOrgUnitsSnapshot({ accountUserId });
   const dispatchState = useOrgDispatches({ accountUserId, serverId: selectedServerId });
+  const opcTransient = useOpcHubTransientState();
+  const driftAlerts = useAdvisoryCouncilDriftAlerts({ accountUserId, serverId: selectedServerId });
 
   const rootUnit = useMemo<OrgUnitRecord | null>(() => {
     return orgState.units.find((u) => u.parentId === null) ?? orgState.units[0] ?? null;
@@ -69,14 +99,48 @@ export function OpcCompanyDashboard({
     return map;
   }, [orgState.units]);
 
+  const sessionsByName = useMemo(() => {
+    const map = new Map<string, SessionInfo>();
+    for (const s of sessions) map.set(s.name, s);
+    return map;
+  }, [sessions]);
+
+  const launch = useOrgUnitQuickLaunch({
+    initialBlueprintId: ORG_INIT_BLUEPRINT_IDS.GENERAL_OWNER,
+    accountUserId,
+    selectedServerId,
+    onlineServers,
+    ws,
+    resolveServerWs,
+    onSpawnMainSession,
+  });
+
   const [companyRulesDraft, setCompanyRulesDraft] = useState(rootUnit?.identityContent ?? '');
   const [rulesSaving, setRulesSaving] = useState(false);
   const [rulesSavedNotice, setRulesSavedNotice] = useState(false);
   const [deptFilterId, setDeptFilterId] = useState<string>('all');
   const [installedSkills, setInstalledSkills] = useState<AgentSkillEntry[]>([]);
-  const [activeBlueprintId, setActiveBlueprintId] = useState<OpcCapabilityBlueprintId>(
-    OPC_CAPABILITY_BLUEPRINT_IDS.GENERAL_OWNER,
+  const [activatingUnitId, setActivatingUnitId] = useState<string | null>(null);
+  const [activationErrors, setActivationErrors] = useState<Record<string, string>>({});
+
+  const resolvePersistedBlueprint = useCallback((rootId?: string | null): OpcCapabilityBlueprintId => {
+    const saved = readOpcBlueprintPref(rootId);
+    if (saved && isOpcCapabilityBlueprintId(saved)) return saved;
+    return OPC_CAPABILITY_BLUEPRINT_IDS.GENERAL_OWNER;
+  }, []);
+
+  const [activeBlueprintId, setActiveBlueprintId] = useState<OpcCapabilityBlueprintId>(() =>
+    resolvePersistedBlueprint(rootUnit?.id),
   );
+
+  useEffect(() => {
+    setActiveBlueprintId(resolvePersistedBlueprint(rootUnit?.id));
+  }, [resolvePersistedBlueprint, rootUnit?.id]);
+
+  const handleBlueprintChange = useCallback((id: OpcCapabilityBlueprintId) => {
+    setActiveBlueprintId(id);
+    saveOpcBlueprintPref(rootUnit?.id, id);
+  }, [rootUnit?.id]);
 
   const [editingUnit, setEditingUnit] = useState<OrgUnitRecord | null>(null);
   const [addingDept, setAddingDept] = useState(false);
@@ -86,6 +150,8 @@ export function OpcCompanyDashboard({
   useEffect(() => {
     setCompanyRulesDraft(rootUnit?.identityContent ?? '');
   }, [rootUnit?.id, rootUnit?.identityContent]);
+
+  const skillsVersion = selectedServerId ? (opcTransient.skillsVersionByServer[selectedServerId] ?? 0) : 0;
 
   const refreshSkills = useCallback(async () => {
     if (!selectedServerId) {
@@ -102,7 +168,7 @@ export function OpcCompanyDashboard({
 
   useEffect(() => {
     void refreshSkills();
-  }, [refreshSkills]);
+  }, [refreshSkills, skillsVersion]);
 
   const handleSaveRules = async () => {
     if (!rootUnit) return;
@@ -117,11 +183,26 @@ export function OpcCompanyDashboard({
     }
   };
 
-  const activeDispatches = useMemo(() => {
-    return dispatchState.dispatches.filter((d) => {
-      const disp = deriveOrgDispatchDisplayState(d);
-      return !disp.isTerminal;
+  const handleActivateDepartment = async (unit: OrgUnitRecord) => {
+    if (activatingUnitId) return;
+    setActivatingUnitId(unit.id);
+    setActivationErrors((prev) => {
+      const next = { ...prev };
+      delete next[unit.id];
+      return next;
     });
+    try {
+      const res = await launch.activateExistingUnit(unit);
+      if (!res.ok) {
+        setActivationErrors((prev) => ({ ...prev, [unit.id]: res.error }));
+      }
+    } finally {
+      setActivatingUnitId(null);
+    }
+  };
+
+  const activeDispatches = useMemo(() => {
+    return dispatchState.dispatches.filter((d) => !deriveOrgDispatchDisplayState(d).isTerminal);
   }, [dispatchState.dispatches]);
 
   const filteredActiveDispatches = useMemo(() => {
@@ -134,6 +215,50 @@ export function OpcCompanyDashboard({
       (d) => deriveOrgDispatchDisplayState(d).badge === ORG_DISPATCH_DERIVED_BADGE.NEEDS_DECISION,
     );
   }, [activeDispatches]);
+
+  const mergedOwnerAlerts = useMemo(() => {
+    const items: Array<{
+      id: string;
+      kind: 'drift' | 'missed_commitment' | 'ask_user' | 'council_disagreement';
+      title: string;
+      summary: string;
+      serverId?: string | null;
+      sessionName?: string | null;
+      source: 'drift' | 'owner';
+      rawDrift?: AdvisoryDriftAlertPayload;
+    }> = [];
+    const seen = new Set<string>();
+    for (const alert of driftAlerts) {
+      const key = `drift:${alert.alertId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      items.push({
+        id: alert.alertId,
+        kind: alert.driftClass === 'missed_commitment' ? 'missed_commitment' : 'drift',
+        title: t(`advisoryCouncil.driftAlert.classes.${alert.driftClass}`, { defaultValue: alert.driftClass }),
+        summary: alert.summary,
+        serverId: selectedServerId,
+        sessionName: alert.sessionName,
+        source: 'drift',
+        rawDrift: alert,
+      });
+    }
+    for (const alert of opcTransient.ownerAlerts) {
+      const key = `owner:${alert.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      items.push({
+        id: alert.id,
+        kind: alert.kind,
+        title: alert.title,
+        summary: alert.summary ?? '',
+        serverId: alert.serverId ?? selectedServerId,
+        sessionName: alert.sessionName,
+        source: 'owner',
+      });
+    }
+    return items;
+  }, [driftAlerts, opcTransient.ownerAlerts, selectedServerId, t]);
 
   const activeTaskCountByUnit = useMemo(() => {
     const counts = new Map<string, number>();
@@ -155,7 +280,7 @@ export function OpcCompanyDashboard({
       getOpcAppBridge().jumpToSession?.(unit.headServerId, unit.headSessionKey);
       onClose();
     } else {
-      onOpenAdvancedManager();
+      void handleActivateDepartment(unit);
     }
   };
 
@@ -235,25 +360,43 @@ export function OpcCompanyDashboard({
         </div>
         <div class="opc-dept-grid">
           {deptUnits.map((unit) => {
-            const hasSession = Boolean(unit.headServerId && unit.headSessionKey);
+            const hasSessionBinding = Boolean(unit.headServerId && unit.headSessionKey);
+            const liveSession = unit.headSessionKey ? sessionsByName.get(unit.headSessionKey) : undefined;
+            const sessionStopped = Boolean(hasSessionBinding && sessions.length > 0 && (!liveSession || liveSession.state === 'stopped'));
+            const isOnline = hasSessionBinding && !sessionStopped;
             const activeCount = activeTaskCountByUnit.get(unit.id) ?? 0;
+            const councilCfg = unit.headSessionKey
+              ? getAdvisoryCouncilConfig(unit.headSessionKey, { serverId: unit.headServerId, accountUserId })
+              : null;
+            const advisorCount = councilCfg?.slots?.length ?? 0;
             const recBundle = recommendOpcCapabilitiesForDepartment({
               departmentName: unit.name,
               duty: unit.identityContent,
             });
             const installedCount = recBundle.skills.filter((s) => isOpcSkillInstalled(s, installedSkills)).length;
             const totalSkillCount = recBundle.skills.length;
+            const actErr = activationErrors[unit.id];
+            const isActivating = activatingUnitId === unit.id;
             return (
               <div key={unit.id} class={`opc-dept-card${unit.parentId === null ? ' is-root' : ''}`} data-testid={`opc-dept-card-${unit.id}`}>
                 <div class="opc-dept-card-head">
-                  <span class={`opc-status-dot${hasSession ? ' is-online' : ' is-standby'}`} aria-hidden="true" />
+                  <span class={`opc-status-dot${isOnline ? ' is-online' : ' is-standby'}`} aria-hidden="true" />
                   <strong class="opc-dept-name">{unit.name}</strong>
-                  <span class={`opc-mini-badge${hasSession ? ' is-ready' : ''}`}>
-                    {hasSession ? t('opcHub.status.ready') : t('opcHub.status.standby')}
+                  <span class={`opc-mini-badge${isOnline ? ' is-ready' : sessionStopped ? ' is-warn' : ''}`} data-testid={`opc-dept-status-${unit.id}`}>
+                    {isOnline
+                      ? t('opcHub.status.ready')
+                      : sessionStopped
+                        ? t('opcHub.status.stopped', { defaultValue: 'Stopped' })
+                        : t('opcHub.status.standby')}
                   </span>
                 </div>
                 <div class="opc-dept-meta">
                   <span>{t('opcHub.dept.activeTasks', { count: activeCount })}</span>
+                  {advisorCount > 0 && (
+                    <span class="opc-mini-badge" data-testid={`opc-dept-advisor-badge-${unit.id}`}>
+                      {t('opcHub.dept.advisorCount', { count: advisorCount, defaultValue: `${advisorCount} advisors` })}
+                    </span>
+                  )}
                   {totalSkillCount > 0 && (
                     <span
                       class={`opc-mini-badge${installedCount === totalSkillCount ? ' is-ready' : ' is-warn'}`}
@@ -263,13 +406,20 @@ export function OpcCompanyDashboard({
                     </span>
                   )}
                 </div>
+                {actErr && <div class="opc-error-text" role="alert">{actErr}</div>}
                 <div class="opc-dept-actions">
                   <button
                     type="button"
                     class="opc-btn opc-btn-primary opc-btn-xs"
-                    onClick={() => jumpToUnit(unit)}
+                    data-testid={`opc-dept-primary-btn-${unit.id}`}
+                    disabled={isActivating}
+                    onClick={() => (isOnline ? jumpToUnit(unit) : void handleActivateDepartment(unit))}
                   >
-                    {hasSession ? t('opcHub.actions.openDepartmentChat') : t('opcHub.actions.activateNow')}
+                    {isActivating
+                      ? t('opcHub.status.activating', { defaultValue: 'Starting...' })
+                      : isOnline
+                        ? t('opcHub.actions.openDepartmentChat')
+                        : t('opcHub.actions.activateNow')}
                   </button>
                   <button type="button" class="opc-btn opc-btn-ghost opc-btn-xs" onClick={() => setEditingUnit(unit)}>
                     {t('opcHub.actions.editDuty')}
@@ -280,7 +430,7 @@ export function OpcCompanyDashboard({
                   <button type="button" class="opc-btn opc-btn-ghost opc-btn-xs" onClick={() => setEquippingUnit(unit)}>
                     {t('opcHub.actions.equipSkills')}
                   </button>
-                  {hasSession && (
+                  {isOnline && (
                     <button
                       type="button"
                       class="opc-btn opc-btn-ghost opc-btn-xs"
@@ -349,7 +499,7 @@ export function OpcCompanyDashboard({
         <div class="opc-section-head">
           <h4>{t('opcHub.sections.needsDecision')}</h4>
         </div>
-        {needsDecisionDispatches.length === 0 ? (
+        {needsDecisionDispatches.length === 0 && mergedOwnerAlerts.length === 0 ? (
           <p class="opc-muted">{t('opcHub.empty.needsDecision')}</p>
         ) : (
           <div class="opc-dispatch-list">
@@ -366,6 +516,61 @@ export function OpcCompanyDashboard({
                 }}
               />
             ))}
+            {mergedOwnerAlerts.map((alert) => (
+              <div
+                key={`alert:${alert.source}:${alert.id}`}
+                class="opc-dispatch-card is-needs_decision"
+                data-testid={`opc-owner-alert-${alert.id}`}
+              >
+                <div class="opc-dispatch-card-head">
+                  <span class="opc-dispatch-dept-badge">{alert.title}</span>
+                  <div class="opc-progress-actions">
+                    {alert.serverId && alert.sessionName && (
+                      <button
+                        type="button"
+                        class="opc-btn opc-btn-ghost opc-btn-xs"
+                        onClick={() => {
+                          getOpcAppBridge().jumpToSession?.(alert.serverId!, alert.sessionName!);
+                          onClose();
+                        }}
+                      >
+                        {t('opcHub.actions.openDepartmentChat')}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      class="opc-btn opc-btn-ghost opc-btn-xs"
+                      data-testid={`opc-owner-alert-dismiss-${alert.id}`}
+                      onClick={() => {
+                        if (alert.source === 'drift' && alert.serverId && alert.sessionName) {
+                          setAdvisoryCouncilDriftAlertUpdate(
+                            {
+                              ...(alert.rawDrift ?? {
+                                alertId: alert.id,
+                                sessionName: alert.sessionName,
+                                driftClass: alert.kind === 'missed_commitment' ? 'missed_commitment' : 'goal_drift',
+                                summary: alert.summary,
+                                trigger: ADVISORY_DRIFT_TRIGGERS.COMMITMENT_FOLLOWUP,
+                                createdAt: Date.now(),
+                              }),
+                              acknowledged: true,
+                              acknowledgedAt: Date.now(),
+                            },
+                            { accountUserId, serverId: alert.serverId },
+                          );
+                          void acknowledgeAdvisoryCouncilDriftAlert(alert.serverId, alert.id, alert.sessionName).catch(() => {});
+                        } else {
+                          removeOpcOwnerAlert(alert.id);
+                        }
+                      }}
+                    >
+                      {t('advisoryCouncil.driftAlert.acknowledge', { defaultValue: 'Dismiss' })}
+                    </button>
+                  </div>
+                </div>
+                {alert.summary && <div class="opc-dispatch-card-body">{alert.summary}</div>}
+              </div>
+            ))}
           </div>
         )}
       </section>
@@ -374,7 +579,7 @@ export function OpcCompanyDashboard({
         <OpcCapabilityPackPanel
           serverId={selectedServerId ?? undefined}
           initialBlueprintId={activeBlueprintId}
-          onBlueprintChange={setActiveBlueprintId}
+          onBlueprintChange={handleBlueprintChange}
           onConfigureMcp={(query) => {
             requestOpenMcpWithQuery(query);
             onClose();

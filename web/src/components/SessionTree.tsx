@@ -390,6 +390,17 @@ function SessionTreeInner({
   if (sessions.length === 0 && directSubs.length === 0) {
     return (
       <div class="session-tree-empty">
+        <div class="session-tree-header-actions" style={{ justifyContent: 'center', marginBottom: 8 }}>
+          <button
+            type="button"
+            class="session-tree-org-btn is-opc-hub"
+            data-testid="session-tree-opc-hub-btn"
+            onClick={() => openOpcHub()}
+            title={t('opcHub.title')}
+          >
+            {t('opcHub.sidebarEntry')}
+          </button>
+        </div>
         {t('sidebar.noSessions', 'No sessions')}
       </div>
     );
