@@ -40,6 +40,11 @@ import {
   isOwnQuickCollabSubSession,
   isSameProjectMainSession,
 } from './quick-collab-mcp-policy.js';
+import {
+  clearQuickCollabAgentDismissal,
+  ensureSameProjectMainQuickCollabAgents,
+  recordQuickCollabAgentDismissal,
+} from './quick-collab-auto-sync.js';
 import { resolveEffectivePresenceState } from '../util/presence-route.js';
 import logger from '../util/logger.js';
 import { WsBridge } from '../ws/bridge.js';
@@ -2545,6 +2550,13 @@ export async function addQuickCollabAgentRecord(
       [customAlias ?? existing.custom_alias, targetAuth.info.sessionId, now, existing.id],
     );
     const [agent] = await enrichQuickCollabAgents(db, userId, [updated ?? existing], now);
+    await clearQuickCollabAgentDismissal(db, {
+      userId,
+      hostServerId,
+      hostSessionKey,
+      targetServerId,
+      targetSessionKey,
+    });
     const count = deferBroadcast
       ? await countWindowAgents(db, userId, hostServerId, hostSessionKey)
       : await broadcastQuickCollabAgentsUpdated(db, userId, hostServerId, hostSessionKey);
@@ -2584,6 +2596,13 @@ export async function addQuickCollabAgentRecord(
     ],
   );
   const [agent] = await enrichQuickCollabAgents(db, userId, [inserted!], now);
+  await clearQuickCollabAgentDismissal(db, {
+    userId,
+    hostServerId,
+    hostSessionKey,
+    targetServerId,
+    targetSessionKey,
+  });
   const count = deferBroadcast
     ? await countWindowAgents(db, userId, hostServerId, hostSessionKey)
     : await broadcastQuickCollabAgentsUpdated(db, userId, hostServerId, hostSessionKey);
@@ -2605,6 +2624,17 @@ quickCollabRoutes.get('/agents', requireAuth(), async (c) => {
   if (!hostAuth.ok) {
     return c.json({ error: hostAuth.error, message: hostAuth.message }, hostAuth.status);
   }
+
+  await ensureSameProjectMainQuickCollabAgents(c.env.DB, {
+    userId,
+    hostServerId,
+    hostSessionKey,
+    now,
+    resolveOnline: resolveServerOnline,
+    onAdded: async () => {
+      await broadcastQuickCollabAgentsUpdated(c.env.DB, userId, hostServerId, hostSessionKey);
+    },
+  });
 
   const rows = await c.env.DB.query<QuickCollabAgentRow>(
     `SELECT *
@@ -2725,13 +2755,29 @@ quickCollabRoutes.patch('/agents/:id', requireAuth(), async (c) => {
 quickCollabRoutes.delete('/agents/:id', requireAuth(), async (c) => {
   const userId = c.get('userId');
   const id = c.req.param('id');
-  const deleted = await c.env.DB.queryOne<{ id: string; host_server_id: string; host_session_key: string }>(
-    `DELETE FROM quick_collab_agents WHERE id = $1 AND user_id = $2 RETURNING id, host_server_id, host_session_key`,
+  const deleted = await c.env.DB.queryOne<{
+    id: string;
+    host_server_id: string;
+    host_session_key: string;
+    target_server_id: string;
+    target_session_key: string;
+  }>(
+    `DELETE FROM quick_collab_agents
+      WHERE id = $1 AND user_id = $2
+      RETURNING id, host_server_id, host_session_key, target_server_id, target_session_key`,
     [id, userId],
   );
   if (!deleted) {
     return c.json({ error: QUICK_COLLAB_ERRORS.TARGET_NOT_FOUND }, 404);
   }
+  await recordQuickCollabAgentDismissal(c.env.DB, {
+    userId,
+    hostServerId: deleted.host_server_id,
+    hostSessionKey: deleted.host_session_key,
+    targetServerId: deleted.target_server_id,
+    targetSessionKey: deleted.target_session_key,
+    now: runtimeDeps.now(),
+  });
   await broadcastQuickCollabAgentsUpdated(c.env.DB, userId, deleted.host_server_id, deleted.host_session_key);
   return c.json({ ok: true, id: deleted.id });
 });
@@ -4067,6 +4113,17 @@ quickCollabRoutes.post('/mcp/list', async (c) => {
   const resolved = await resolveMcpQuickCollabCaller(c as never, hostSessionKey);
   if (!resolved.ok) return resolved.response;
 
+  await ensureSameProjectMainQuickCollabAgents(c.env.DB, {
+    userId: resolved.actingUserId,
+    hostServerId: resolved.serverId,
+    hostSessionKey: resolved.hostSessionKey,
+    now: resolved.now,
+    resolveOnline: resolveServerOnline,
+    onAdded: async () => {
+      await broadcastQuickCollabAgentsUpdated(c.env.DB, resolved.actingUserId, resolved.serverId, resolved.hostSessionKey);
+    },
+  });
+
   const rows = await c.env.DB.query<QuickCollabAgentRow>(
     `SELECT *
        FROM quick_collab_agents
@@ -4299,6 +4356,14 @@ quickCollabRoutes.post('/mcp/remove', async (c) => {
   if (!deleted) {
     return c.json({ error: QUICK_COLLAB_ERRORS.TARGET_NOT_FOUND }, 404);
   }
+  await recordQuickCollabAgentDismissal(c.env.DB, {
+    userId: resolved.actingUserId,
+    hostServerId: resolved.serverId,
+    hostSessionKey: resolved.hostSessionKey,
+    targetServerId: matchRow.target_server_id,
+    targetSessionKey: matchRow.target_session_key,
+    now: resolved.now,
+  });
   const count = await broadcastQuickCollabAgentsUpdated(
     c.env.DB,
     resolved.actingUserId,
