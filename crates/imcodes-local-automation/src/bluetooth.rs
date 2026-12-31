@@ -207,6 +207,7 @@ pub struct ProximityStateMachine {
     healthy_arm_streak: u32,
     has_observed_rssi_by_id: HashMap<String, bool>,
     weak_streak: u32,
+    explicit_weak_streak: u32,
     near_streak: u32,
     signal_lost_since: Option<Instant>,
     last_lock_at: Option<Instant>,
@@ -227,6 +228,7 @@ impl ProximityStateMachine {
             healthy_arm_streak: 0,
             has_observed_rssi_by_id: HashMap::new(),
             weak_streak: 0,
+            explicit_weak_streak: 0,
             near_streak: 0,
             signal_lost_since: None,
             last_lock_at: None,
@@ -237,6 +239,7 @@ impl ProximityStateMachine {
 
     pub fn notify_screen_locked(&mut self) {
         self.weak_streak = 0;
+        self.explicit_weak_streak = 0;
         self.near_streak = 0;
         self.healthy_arm_streak = 0;
         self.was_healthy_since_unlock = false;
@@ -253,6 +256,7 @@ impl ProximityStateMachine {
     /// starting the post-unlock grace cooldown (`cooldown_seconds`) for away-locks.
     pub fn notify_screen_unlocked_at(&mut self, now: Instant) {
         self.weak_streak = 0;
+        self.explicit_weak_streak = 0;
         self.near_streak = 0;
         self.healthy_arm_streak = 0;
         self.was_healthy_since_unlock = false;
@@ -371,6 +375,7 @@ impl ProximityStateMachine {
     ) -> Option<ProximityEvaluation> {
         if !cfg.enabled || cfg.unlock_threshold_dbm <= cfg.lock_threshold_dbm {
             self.weak_streak = 0;
+            self.explicit_weak_streak = 0;
             self.near_streak = 0;
             self.healthy_arm_streak = 0;
             self.signal_lost_since = None;
@@ -393,6 +398,7 @@ impl ProximityStateMachine {
 
         if screen_locked {
             self.weak_streak = 0;
+            self.explicit_weak_streak = 0;
             self.healthy_arm_streak = 0;
             self.signal_lost_since = None;
             if !cfg.auto_unlock_enabled || cfg.unlock_device_ids.is_empty() {
@@ -432,6 +438,7 @@ impl ProximityStateMachine {
                 if self.near_streak >= cfg.consecutive_near_count.max(1) {
                     self.near_streak = 0;
                     self.weak_streak = 0;
+                    self.explicit_weak_streak = 0;
                     self.healthy_arm_streak = 0;
                     self.was_healthy_since_unlock = false;
                     self.has_observed_rssi_by_id.clear();
@@ -449,6 +456,7 @@ impl ProximityStateMachine {
         self.near_streak = 0;
         if cfg.lock_device_ids.is_empty() {
             self.weak_streak = 0;
+            self.explicit_weak_streak = 0;
             self.healthy_arm_streak = 0;
             self.signal_lost_since = None;
             return None;
@@ -554,6 +562,7 @@ impl ProximityStateMachine {
 
         if !self.was_healthy_since_unlock {
             self.weak_streak = 0;
+            self.explicit_weak_streak = 0;
             self.signal_lost_since = None;
             return None;
         }
@@ -564,6 +573,7 @@ impl ProximityStateMachine {
             .unwrap_or(true);
         if !cooled_down {
             self.weak_streak = 0;
+            self.explicit_weak_streak = 0;
             self.signal_lost_since = None;
             return None;
         }
@@ -572,24 +582,29 @@ impl ProximityStateMachine {
             .is_some_and(|s| s.is_finite() && s >= 0.0 && s < USER_ACTIVE_LOCK_SUPPRESS_SECONDS);
         if user_is_active {
             self.weak_streak = 0;
+            self.explicit_weak_streak = 0;
             self.signal_lost_since = None;
             return None;
         }
 
         if lock_condition {
             self.weak_streak = self.weak_streak.saturating_add(1);
-            let streak_met = self.weak_streak >= cfg.consecutive_weak_count.max(1);
-            let ready_to_lock = if explicit_weak_lock_condition {
-                self.signal_lost_since = None;
-                streak_met
+            let threshold = cfg.consecutive_weak_count.max(1);
+            if explicit_weak_lock_condition {
+                self.explicit_weak_streak = self.explicit_weak_streak.saturating_add(1);
             } else {
-                let lost_since = *self.signal_lost_since.get_or_insert(now);
-                streak_met
-                    && now.saturating_duration_since(lost_since)
+                self.explicit_weak_streak = 0;
+                self.signal_lost_since.get_or_insert(now);
+            }
+            let explicit_fast_ready = explicit_weak_lock_condition && self.explicit_weak_streak >= threshold;
+            let grace_ready = self.weak_streak >= threshold
+                && self.signal_lost_since.is_some_and(|lost_since| {
+                    now.saturating_duration_since(lost_since)
                         >= Duration::from_secs(DEFAULT_SIGNAL_LOST_GRACE_SECONDS)
-            };
-            if ready_to_lock {
+                });
+            if explicit_fast_ready || grace_ready {
                 self.weak_streak = 0;
+                self.explicit_weak_streak = 0;
                 self.near_streak = 0;
                 self.healthy_arm_streak = 0;
                 self.was_healthy_since_unlock = false;
@@ -600,6 +615,7 @@ impl ProximityStateMachine {
             }
         } else {
             self.weak_streak = 0;
+            self.explicit_weak_streak = 0;
             self.signal_lost_since = None;
         }
         None
@@ -947,6 +963,24 @@ async fn run_command_with_timeout(
     }
 }
 
+/// Parse Windows WinRT paired Bluetooth JSON (accepting both single-object and
+/// array output emitted by PowerShell `ConvertTo-Json`) while dropping unpaired rows.
+pub fn parse_windows_bluetooth_json(raw: &str) -> Result<Vec<PairedBluetoothDevice>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if trimmed.starts_with('[') {
+        let list: Vec<PairedBluetoothDevice> = serde_json::from_str(trimmed)
+            .map_err(|e| format!("invalid windows bluetooth JSON: {e}"))?;
+        Ok(list.into_iter().filter(|d| d.paired).collect())
+    } else {
+        let one: PairedBluetoothDevice = serde_json::from_str(trimmed)
+            .map_err(|e| format!("invalid windows bluetooth JSON: {e}"))?;
+        Ok(if one.paired { vec![one] } else { Vec::new() })
+    }
+}
+
 /// List OS-paired Bluetooth devices on the current platform.
 pub async fn list_paired_bluetooth_devices() -> Result<Vec<PairedBluetoothDevice>, String> {
     #[cfg(target_os = "macos")]
@@ -964,21 +998,31 @@ pub async fn list_paired_bluetooth_devices() -> Result<Vec<PairedBluetoothDevice
 
     #[cfg(target_os = "windows")]
     {
-        // Query OS-paired Bluetooth devices via PowerShell/WinRT (no unpaired scanning).
+        // Query OS-paired Classic Bluetooth devices and real WinRT connection status
+        // using the same device identity (no unpaired scanning).
         let script = r#"
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
-$selector = [Windows.Devices.Bluetooth.BluetoothDevice]::GetDeviceSelectorFromPairingState($true)
-$op = [Windows.Devices.Enumeration.DeviceInformation]::FindAllAsync($selector)
 $asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
-$devices = $asTask.MakeGenericMethod([Windows.Devices.Enumeration.DeviceInformationCollection]).Invoke($null, @($op)).GetAwaiter().GetResult()
+$findAll = $asTask.MakeGenericMethod([Windows.Devices.Enumeration.DeviceInformationCollection])
+$pairedSelector = [Windows.Devices.Bluetooth.BluetoothDevice]::GetDeviceSelectorFromPairingState($true)
+$pairedOp = [Windows.Devices.Enumeration.DeviceInformation]::FindAllAsync($pairedSelector)
+$devices = $findAll.Invoke($null, @($pairedOp)).GetAwaiter().GetResult()
+$connectedIds = New-Object 'System.Collections.Generic.HashSet[string]'
+$connSelector = [Windows.Devices.Bluetooth.BluetoothDevice]::GetDeviceSelectorFromConnectionStatus([Windows.Devices.Bluetooth.BluetoothConnectionStatus]::Connected)
+$connOp = [Windows.Devices.Enumeration.DeviceInformation]::FindAllAsync($connSelector)
+$connected = $findAll.Invoke($null, @($connOp)).GetAwaiter().GetResult()
+foreach ($c in $connected) {
+  [void]$connectedIds.Add($c.Id.ToLowerInvariant())
+}
 $rows = @()
 foreach ($d in $devices) {
+  $id = $d.Id.ToLowerInvariant()
   $rows += [PSCustomObject]@{
-    id = $d.Id.ToLowerInvariant()
+    id = $id
     name = $d.Name
     paired = $true
-    connected = $false
+    connected = $connectedIds.Contains($id)
     rssi = $null
     minorType = $null
   }
@@ -1001,19 +1045,7 @@ $rows | ConvertTo-Json -Compress
             ));
         }
         let raw = String::from_utf8_lossy(&output.stdout);
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Ok(Vec::new());
-        }
-        if trimmed.starts_with('[') {
-            let list: Vec<PairedBluetoothDevice> = serde_json::from_str(trimmed)
-                .map_err(|e| format!("invalid windows bluetooth JSON: {e}"))?;
-            Ok(list.into_iter().filter(|d| d.paired).collect())
-        } else {
-            let one: PairedBluetoothDevice = serde_json::from_str(trimmed)
-                .map_err(|e| format!("invalid windows bluetooth JSON: {e}"))?;
-            Ok(if one.paired { vec![one] } else { Vec::new() })
-        }
+        parse_windows_bluetooth_json(&raw)
     }
 
     #[cfg(target_os = "linux")]

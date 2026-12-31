@@ -8006,7 +8006,7 @@
     "require_device_unlocked_label": "PC 잠금 해제 전 휴대폰 잠금 해제 확인",
     "require_device_unlocked_desc": "오프라인 BLE 챌린지-응답(또는 Android USB)으로 잠금 상태를 확인하여 잠긴 휴대폰으로는 PC가 해제되지 않도록 합니다.",
     "keep_awake_while_near_label": "휴대폰이 근처에 있을 때 화면 잠금 방지(깨어 있음 유지)",
-    "keep_awake_while_near_desc": "PC가 잠금 해제되어 있고 감시 중인 휴대폰이 안정적인 신호로 근처에 있는 동안 화면 절전 및 잠금을 방지합니다. 휴대폰이 멀어지거나 PC가 잠기면 즉시 해제됩니다.",
+    "keep_awake_while_near_desc": "PC가 잠금 해제되어 있고 감시 중인 휴대폰이 안정적인 신호로 근처에 있는 동안 디스플레이 유휴 절전을 방지합니다. 휴대폰이 멀어지거나 PC가 잠기면 즉시 해제됩니다(수동 잠금 및 OS 화면 보호기 정책은 유지됩니다).",
     "keep_awake_active_pill": "화면 유지 중",
     "unlock_blocked_phone_locked": "자동 잠금 해제가 차단되었습니다: 페어링된 휴대폰이 잠겨 있습니다.",
     "unlock_blocked_proof_failed": "자동 잠금 해제가 차단되었습니다: 잠금 해제 확인에 실패했거나 시간이 초과되었습니다.",

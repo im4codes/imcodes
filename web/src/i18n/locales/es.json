@@ -8006,7 +8006,7 @@
     "require_device_unlocked_label": "Exigir teléfono desbloqueado antes de desbloquear el PC",
     "require_device_unlocked_desc": "Usa reto-respuesta BLE sin conexión (o USB en Android) para evitar que un teléfono bloqueado desbloquee el equipo.",
     "keep_awake_while_near_label": "Mantener la pantalla activa mientras el teléfono esté cerca",
-    "keep_awake_while_near_desc": "Evita la suspensión y el bloqueo de pantalla mientras un teléfono supervisado esté cerca con buena señal y el equipo esté desbloqueado. Se libera al alejarse el teléfono o bloquear el equipo.",
+    "keep_awake_while_near_desc": "Evita la suspensión inactiva de la pantalla mientras un teléfono supervisado esté cerca con buena señal y el equipo esté desbloqueado. Se libera al alejarse el teléfono o bloquear el equipo; el bloqueo manual y el salvapantallas del sistema no se modifican.",
     "keep_awake_active_pill": "Pantalla activa",
     "unlock_blocked_phone_locked": "Desbloqueo automático bloqueado: el teléfono vinculado está bloqueado.",
     "unlock_blocked_proof_failed": "Desbloqueo automático bloqueado: la verificación de desbloqueo falló o agotó el tiempo.",
