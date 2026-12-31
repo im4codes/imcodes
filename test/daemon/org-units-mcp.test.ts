@@ -1,4 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import {
   ORG_UNIT_KINDS,
@@ -14,6 +17,10 @@ import {
 } from '../../shared/mcp-tool-discovery.js';
 import { invokeOrgUnitsManage, registerOrgUnitsMcpTool } from '../../src/daemon/org-units-mcp.js';
 import { mergeOrgUnitsToolDeps } from '../../src/daemon/memory-mcp-server.js';
+import {
+  createFileOrgDispatchPendingAckStore,
+  createInMemoryOrgDispatchPendingAckStore,
+} from '../../src/daemon/org-dispatches-pending-store.js';
 import { ORG_DISPATCH_MAX_ID_CHARS } from '../../shared/org-dispatches.js';
 
 describe('org_units_manage MCP tool', () => {
@@ -230,6 +237,7 @@ describe('org_units_manage MCP tool', () => {
         orgUnitsClientOptions: {
           endpoint,
           fetchImpl,
+          pendingAckStore: createInMemoryOrgDispatchPendingAckStore(),
           resolveLocalOrgUnitsSnapshot: () => snapshot,
           deliverLocalMessage: async (req) => {
             localCalls.push(req);
@@ -372,6 +380,7 @@ describe('org_units_manage MCP tool', () => {
     const opts = {
       endpoint,
       fetchImpl,
+      pendingAckStore: createInMemoryOrgDispatchPendingAckStore(),
       callerSessionName: 'deck_ceo',
       resolveLocalOrgUnitsSnapshot: () => ({
         userId: 'u_owner',
@@ -512,5 +521,206 @@ describe('org_units_manage MCP tool', () => {
     );
     expect(overridden.orgUnitsClientOptions?.loadSharedMachineAuthority).toBe(overrideLoad);
     expect(overridden.orgUnitsClientOptions?.refreshSharedMachineAuthority).toBe(refreshShared);
+  });
+
+  it('prevents sending to deleted departments (incl. empty tree), persists pending ACK across restart/>11m, rejects truncated 200 JSON, and keeps caller auth independent on concurrency', async () => {
+    const tmpRoot = mkdtempSync(path.join(tmpdir(), 'imcodes-org-pending-'));
+    try {
+      const pendingFile = path.join(tmpRoot, 'pending-ack.json');
+      const ledger = new Map<string, Record<string, unknown>>();
+      let failAck = false;
+      let returnTruncated200 = false;
+      const fetchImpl = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+        const u = String(url);
+        const method = init?.method ?? 'GET';
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
+        if (returnTruncated200) {
+          return new Response('{"dispatch": {"id": "trunc', { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (method === 'POST' && u.includes('/delivered')) {
+          if (failAck) {
+            failAck = false;
+            return new Response(JSON.stringify({ error: 'down' }), { status: 503, headers: { 'Content-Type': 'application/json' } });
+          }
+          const match = /\/api\/org-dispatches\/([^/?]+)\/delivered/.exec(u);
+          const key = `${decodeURIComponent(match![1]!)}::${String(body?.targetUnitId)}`;
+          const row = ledger.get(key)!;
+          if (!row.deliveredAt) {
+            row.deliveredAt = 9000;
+            if (body?.targetServerId) row.targetServerId = body.targetServerId;
+            if (body?.targetSessionKey) row.targetSessionKey = body.targetSessionKey;
+          }
+          return new Response(JSON.stringify({ dispatch: row }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (method === 'POST' && u.includes('/api/org-dispatches')) {
+          const key = `${String(body?.dispatchId)}::${String(body?.targetUnitId)}`;
+          const existing = ledger.get(key);
+          if (existing) {
+            return new Response(JSON.stringify({ dispatch: existing, reused: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+          }
+          const row: Record<string, unknown> = {
+            id: `row_${ledger.size + 1}`,
+            dispatchId: body?.dispatchId,
+            targetUnitId: body?.targetUnitId,
+            targetServerId: body?.targetServerId ?? null,
+            targetSessionKey: body?.targetSessionKey ?? null,
+            title: body?.title,
+            status: 'dispatched',
+            deliveredAt: null,
+          };
+          ledger.set(key, row);
+          return new Response(JSON.stringify({ dispatch: row, reused: false }), { status: 201, headers: { 'Content-Type': 'application/json' } });
+        }
+        return new Response(JSON.stringify({ dispatches: [...ledger.values()] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }) as unknown as typeof fetch;
+
+      const localSent: Array<{ target: string; message: string }> = [];
+      const collabSent: Array<{ server: string; session: string }> = [];
+      const unitCeo = { id: 'u_ceo', userId: 'u_owner', parentId: null, kind: 'group' as const, name: 'CEO', icon: null, sortOrder: 0, headServerId: 'srv-test', headSessionKey: 'deck_ceo', identityContent: '', identityHash: 'h0', createdAt: 1, updatedAt: 1 };
+      const unitEng = { id: 'u_eng', userId: 'u_owner', parentId: 'u_ceo', kind: 'department' as const, name: 'Eng', icon: null, sortOrder: 1, headServerId: 'srv-test', headSessionKey: 'deck_eng_old', identityContent: '', identityHash: 'h1', createdAt: 1, updatedAt: 1 };
+
+      // 1. Deleted department (both non-empty remaining tree AND completely empty tree) never falls back to old row.
+      let failOnce = true;
+      let snap: OrgUnitTreeSnapshot = { userId: 'u_owner', serverId: 'srv-test', version: 1, updatedAt: 1, bindings: [], units: [unitCeo, unitEng] };
+      const delOpts = {
+        endpoint,
+        fetchImpl,
+        pendingAckStore: createInMemoryOrgDispatchPendingAckStore(),
+        callerSessionName: 'deck_ceo',
+        resolveLocalOrgUnitsSnapshot: () => snap,
+        deliverLocalMessage: async (req: { target: string; message: string; idempotencyKey: string }) => {
+          localSent.push({ target: req.target, message: req.message });
+          if (failOnce) {
+            failOnce = false;
+            return { ok: false, error: 'temp fail' };
+          }
+          return { ok: true };
+        },
+        deliverCollabMessage: async (req: { targetServer: string; targetSession: string }) => {
+          collabSent.push({ server: req.targetServer, session: req.targetSession });
+          return { ok: true };
+        },
+      };
+      expect((await invokeOrgUnitsManage({ action: ORG_UNIT_MCP_ACTIONS.DISPATCH_TASK, dispatch: { dispatchId: 'od_del', targetUnitId: 'u_eng', title: 'Del test' } }, delOpts)).status).toBe('error');
+      // Delete u_eng leaving only u_ceo:
+      snap = { ...snap, version: 2, units: [unitCeo] };
+      const delRes1 = await invokeOrgUnitsManage({ action: ORG_UNIT_MCP_ACTIONS.DISPATCH_TASK, dispatch: { dispatchId: 'od_del', targetUnitId: 'u_eng', title: 'Del test' } }, delOpts);
+      expect(delRes1.deliveryStatus).toBe('target_missing');
+      expect(localSent).toHaveLength(1);
+      // Empty tree (all units deleted):
+      snap = { ...snap, version: 3, units: [] };
+      const delRes2 = await invokeOrgUnitsManage({ action: ORG_UNIT_MCP_ACTIONS.DISPATCH_TASK, dispatch: { dispatchId: 'od_del', targetUnitId: 'u_eng', title: 'Del test' } }, delOpts);
+      expect(delRes2.deliveryStatus).toBe('target_missing');
+      expect(localSent).toHaveLength(1);
+
+      // 2. Durable pending ACK survives fresh store instance (restart) + >11m clock advance + head swap.
+      snap = { userId: 'u_owner', serverId: 'srv-test', version: 4, updatedAt: 4, bindings: [], units: [unitCeo, unitEng] };
+      failAck = true;
+      const store1 = createFileOrgDispatchPendingAckStore(() => pendingFile);
+      const sentAckFail = await invokeOrgUnitsManage(
+        { action: ORG_UNIT_MCP_ACTIONS.DISPATCH_TASK, dispatch: { dispatchId: 'od_restart', targetUnitId: 'u_eng', title: 'Restart ACK' } },
+        { ...delOpts, pendingAckStore: store1 },
+      );
+      expect(sentAckFail.deliveryStatus).toBe('ack_failed');
+      const sendsBeforeRestart = localSent.length;
+
+      // Advance wall clock by 11 minutes, swap head to remote, and instantiate a brand-new store (simulating restart).
+      const realNow = Date.now;
+      Date.now = () => realNow() + 11 * 60 * 1_000;
+      try {
+        snap = { ...snap, version: 5, units: [unitCeo, { ...unitEng, headServerId: 'srv-remote', headSessionKey: 'deck_eng_new' }] };
+        const store2 = createFileOrgDispatchPendingAckStore(() => pendingFile);
+        const reAck = await invokeOrgUnitsManage(
+          { action: ORG_UNIT_MCP_ACTIONS.DISPATCH_TASK, dispatch: { dispatchId: 'od_restart', targetUnitId: 'u_eng', title: 'Restart ACK' } },
+          { ...delOpts, pendingAckStore: store2 },
+        );
+        expect(reAck.status).toBe('ok');
+        expect(localSent).toHaveLength(sendsBeforeRestart);
+        expect(collabSent).toHaveLength(0);
+        expect(ledger.get('od_restart::u_eng')?.targetServerId).toBe('srv-test');
+        expect(ledger.get('od_restart::u_eng')?.targetSessionKey).toBe('deck_eng_old');
+      } finally {
+        Date.now = realNow;
+      }
+
+      // 3. Truncated 200 JSON response is treated as retryable error (never ok / never delivers).
+      returnTruncated200 = true;
+      const truncRes = await invokeOrgUnitsManage(
+        { action: ORG_UNIT_MCP_ACTIONS.DISPATCH_TASK, dispatch: { dispatchId: 'od_trunc', targetUnitId: 'u_eng', title: 'Trunc' } },
+        delOpts,
+      );
+      returnTruncated200 = false;
+      expect(truncRes.status).toBe('error');
+      expect(truncRes.errorCode).toBe('org_dispatch_invalid_response');
+      expect(truncRes.retryable).toBe(true);
+      expect(localSent).toHaveLength(sendsBeforeRestart);
+
+      // 4. Independent caller auth runs BEFORE coalescing physical delivery.
+      snap = { userId: 'u_owner', serverId: 'srv-test', version: 6, updatedAt: 6, bindings: [], units: [unitCeo, unitEng] };
+      const authCalls: string[] = [];
+      let authDeliveries = 0;
+      const baseSharedOpts = {
+        endpoint,
+        fetchImpl,
+        pendingAckStore: createInMemoryOrgDispatchPendingAckStore(),
+        resolveLocalOrgUnitsSnapshot: () => snap,
+        deliverLocalMessage: async () => {
+          authDeliveries += 1;
+          await new Promise((r) => setTimeout(r, 20));
+          return { ok: true };
+        },
+      };
+      const [failCaller, okCaller] = await Promise.all([
+        invokeOrgUnitsManage(
+          { action: ORG_UNIT_MCP_ACTIONS.DISPATCH_TASK, dispatch: { dispatchId: 'od_auth_iso', targetUnitId: 'u_eng', title: 'Auth iso' } },
+          {
+            ...baseSharedOpts,
+            callerSessionName: 'deck_a',
+            loadSharedMachineAuthority: async () => {
+              authCalls.push('a');
+              await new Promise((r) => setTimeout(r, 5));
+              throw new Error('caller A auth unavailable');
+            },
+          },
+        ),
+        invokeOrgUnitsManage(
+          { action: ORG_UNIT_MCP_ACTIONS.DISPATCH_TASK, dispatch: { dispatchId: 'od_auth_iso', targetUnitId: 'u_eng', title: 'Auth iso' } },
+          {
+            ...baseSharedOpts,
+            callerSessionName: 'deck_b',
+            loadSharedMachineAuthority: async () => {
+              authCalls.push('b');
+              return 'tok-b';
+            },
+          },
+        ),
+      ]);
+      expect(authCalls.filter((c) => c === 'a')).toHaveLength(1);
+      // Caller B loads authority independently for Step 1 create AND Step 3 ACK.
+      expect(authCalls.filter((c) => c === 'b').length).toBeGreaterThanOrEqual(1);
+      expect(failCaller.status).toBe('error');
+      expect(okCaller.status).toBe('ok');
+      expect(authDeliveries).toBe(1);
+
+      // Both callers authorized concurrently -> still strictly 1 physical delivery.
+      let dualDeliveries = 0;
+      const dualOpts = {
+        ...baseSharedOpts,
+        deliverLocalMessage: async () => {
+          dualDeliveries += 1;
+          await new Promise((r) => setTimeout(r, 20));
+          return { ok: true };
+        },
+      };
+      const [d1, d2] = await Promise.all([
+        invokeOrgUnitsManage({ action: ORG_UNIT_MCP_ACTIONS.DISPATCH_TASK, dispatch: { dispatchId: 'od_auth_dual', targetUnitId: 'u_eng', title: 'Dual' } }, { ...dualOpts, loadSharedMachineAuthority: async () => 't1' }),
+        invokeOrgUnitsManage({ action: ORG_UNIT_MCP_ACTIONS.DISPATCH_TASK, dispatch: { dispatchId: 'od_auth_dual', targetUnitId: 'u_eng', title: 'Dual' } }, { ...dualOpts, loadSharedMachineAuthority: async () => 't2' }),
+      ]);
+      expect(d1.status).toBe('ok');
+      expect(d2.status).toBe('ok');
+      expect(dualDeliveries).toBe(1);
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });

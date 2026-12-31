@@ -23,6 +23,7 @@ import {
   listOrgDispatchesFromDaemon,
   reportOrgDispatch,
 } from './org-dispatches-client.js';
+import type { OrgDispatchPendingAckStore } from './org-dispatches-pending-store.js';
 import type { McpRuntimeCaller } from './memory-mcp-caller.js';
 import {
   isSharedMachineAuthorityInvalidationResponse,
@@ -59,6 +60,7 @@ export interface OrgUnitsClientOptions {
     idempotencyKey: string;
   }) => Promise<{ ok: boolean; status?: string; error?: string }>;
   autoDeliver?: boolean;
+  pendingAckStore?: OrgDispatchPendingAckStore;
 }
 
 export interface OrgUnitsMcpToolDeps {

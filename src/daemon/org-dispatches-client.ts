@@ -1,6 +1,6 @@
 /**
  * Daemon HTTP client for cross-department dispatch ledger actions (`org_units_manage`):
- *   - `dispatch_task` (write-before-deliver -> send local/collab envelope -> ACK delivered)
+ *   - `dispatch_task` (per-caller auth write-before-deliver -> coalesced send -> durable ACK)
  *   - `report_dispatch` (monotonic outcome/escalation report back to ledger; never re-dispatches)
  *   - `list_dispatches` (filtered listing enriched with department names)
  */
@@ -23,6 +23,10 @@ import { sanitizeMcpErrorMessage } from '../../shared/mcp-error-sanitize.js';
 import { daemonApiUrl, type DaemonHttpMethod } from '../../shared/daemon-token-routes.js';
 import { getLocalOrgUnitsSnapshot } from './org-units-local-store.js';
 import {
+  createFileOrgDispatchPendingAckStore,
+  type OrgDispatchPendingAckStore,
+} from './org-dispatches-pending-store.js';
+import {
   isSharedMachineAuthorityInvalidationResponse,
   resolveDaemonServerAuthHeaders,
   withSharedMachineAuthorityRetry,
@@ -31,22 +35,9 @@ import type { OrgUnitsClientOptions } from './org-units-mcp.js';
 
 type ToolResult = Record<string, unknown>;
 
-interface PendingOrSentDelivery {
-  targetServerId?: string;
-  targetSessionKey: string;
-  status: string;
-  expiresAt: number;
-}
-
-const DISPATCH_DELIVERY_STATE_TTL_MS = 10 * 60 * 1_000;
-const inflightDispatchDeliveries = new Map<string, Promise<ToolResult>>();
-const deliveredPendingAckCache = new Map<string, PendingOrSentDelivery>();
-
-function pruneDeliveryCache(now: number): void {
-  for (const [k, v] of deliveredPendingAckCache) {
-    if (v.expiresAt <= now) deliveredPendingAckCache.delete(k);
-  }
-}
+const defaultPendingAckStore = createFileOrgDispatchPendingAckStore();
+// Keyed by `<serverId>\0<ledgerRowId>` AFTER each caller completes independent auth & ledger write.
+const inflightRowDeliveries = new Map<string, Promise<ToolResult>>();
 
 async function loadBoundEndpoint() {
   try {
@@ -62,6 +53,14 @@ async function loadBoundEndpoint() {
 async function resolveEndpoint(options: OrgUnitsClientOptions) {
   if (options.endpoint !== undefined) return options.endpoint;
   return loadBoundEndpoint();
+}
+
+function resolvePendingStore(options: OrgUnitsClientOptions): OrgDispatchPendingAckStore {
+  return options.pendingAckStore ?? defaultPendingAckStore;
+}
+
+function pendingAckKey(serverId: string | undefined, rowId: string): string {
+  return `${serverId ?? ''}\0${rowId}`;
 }
 
 function buildStickyUrl(
@@ -112,7 +111,18 @@ async function orgDispatchesHttpRequest(
           ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
           signal: controller.signal,
         });
-        const parsed = await res.json().catch(() => null) as Record<string, unknown> | null;
+        let parsed: Record<string, unknown> | null = null;
+        let jsonInvalid = false;
+        try {
+          const raw = await res.json() as unknown;
+          if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+            parsed = raw as Record<string, unknown>;
+          } else {
+            jsonInvalid = true;
+          }
+        } catch {
+          jsonInvalid = true;
+        }
         if (!res.ok) {
           return {
             result: {
@@ -132,8 +142,20 @@ async function orgDispatchesHttpRequest(
             authorityInvalidated: isSharedMachineAuthorityInvalidationResponse(res, parsed),
           };
         }
+        if (jsonInvalid || !parsed) {
+          return {
+            result: {
+              status: 'error',
+              reason: MCP_ERROR_REASONS.INTERNAL_ERROR,
+              errorCode: 'org_dispatch_invalid_response',
+              retryable: true,
+              message: 'Server returned invalid or truncated JSON response',
+            },
+            authorityInvalidated: false,
+          };
+        }
         return {
-          result: { status: 'ok', ...(parsed ?? {}) },
+          result: { status: 'ok', ...parsed },
           authorityInvalidated: false,
         };
       } finally {
@@ -153,19 +175,36 @@ function cleanStr(raw: unknown): string | undefined {
   return typeof raw === 'string' && raw.trim() ? raw.trim() : undefined;
 }
 
+type SnapshotResolution =
+  | { kind: 'available'; snapshot: OrgUnitTreeSnapshot }
+  | { kind: 'unavailable' };
+
 function loadMatchingLocalSnapshot(
   options: OrgUnitsClientOptions,
   serverId: string | undefined,
-): OrgUnitTreeSnapshot | null {
+): SnapshotResolution {
   try {
-    const snap = options.resolveLocalOrgUnitsSnapshot
-      ? options.resolveLocalOrgUnitsSnapshot()
-      : getLocalOrgUnitsSnapshot();
-    if (!snap || snap.units.length === 0) return null;
-    if (serverId && snap.serverId?.trim() && snap.serverId.trim() !== serverId) return null;
-    return snap;
+    if (options.resolveLocalOrgUnitsSnapshot) {
+      const snap = options.resolveLocalOrgUnitsSnapshot();
+      if (!snap) return { kind: 'unavailable' };
+      if (serverId && snap.serverId?.trim() && snap.serverId.trim() !== serverId) {
+        return { kind: 'unavailable' };
+      }
+      return { kind: 'available', snapshot: snap };
+    }
+    const snap = getLocalOrgUnitsSnapshot();
+    const snapServerId = snap.serverId?.trim();
+    // Empty uninitialized cache (no owner serverId and version 0) is unavailable;
+    // a real synced empty tree (matching serverId or version > 0) is authoritative!
+    if (!snapServerId && snap.version === 0 && snap.units.length === 0) {
+      return { kind: 'unavailable' };
+    }
+    if (serverId && snapServerId && snapServerId !== serverId) {
+      return { kind: 'unavailable' };
+    }
+    return { kind: 'available', snapshot: snap };
   } catch {
-    return null;
+    return { kind: 'unavailable' };
   }
 }
 
@@ -176,7 +215,7 @@ function buildDispatchDeliveryMessage(params: {
   title: string;
   summary?: string;
 }): string {
-  const baseKey = `dispatchId: "${params.dispatchId}", targetUnitId: "${params.targetUnitId}"`;
+  const baseKey = `dispatchId: ${JSON.stringify(params.dispatchId)}, targetUnitId: ${JSON.stringify(params.targetUnitId)}`;
   return [
     params.envelope,
     `Task: ${params.title}`,
@@ -189,25 +228,36 @@ function buildDispatchDeliveryMessage(params: {
   ].join('\n');
 }
 
+function isValidDispatchRow(
+  raw: unknown,
+  expectedDispatchId: string,
+  expectedTargetUnitId: string,
+): raw is OrgDispatchRecord {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  const r = raw as Record<string, unknown>;
+  return typeof r.id === 'string' && r.id.trim().length > 0
+    && r.dispatchId === expectedDispatchId
+    && r.targetUnitId === expectedTargetUnitId
+    && typeof r.status === 'string';
+}
+
 function resolvePairedTargetCoords(params: {
-  snapshot: OrgUnitTreeSnapshot | null;
+  snapshotState: SnapshotResolution;
   targetUnitId: string;
   argServerId?: string;
   argSessionKey?: string;
   rowServerId?: string | null;
   rowSessionKey?: string | null;
-}): { targetServerId?: string; targetSessionKey?: string } {
-  // When retrying an un-ACKed row and the effective org snapshot knows this unit,
-  // ALWAYS resolve the head as a single atomic pair from the current snapshot
-  // (never mix new serverId with old sessionKey, or deliver to a removed head).
-  if (params.snapshot) {
-    const unit = params.snapshot.units.find((u) => u.id === params.targetUnitId);
-    if (unit) {
-      const s = cleanStr(unit.headServerId);
-      const k = cleanStr(unit.headSessionKey);
-      if (s && k) return { targetServerId: s, targetSessionKey: k };
-      return {};
-    }
+}): { targetServerId?: string; targetSessionKey?: string; missingUnit?: true } {
+  // When an authoritative snapshot is available and the unit is absent (deleted),
+  // NEVER fall back to stale coordinates from the ledger row or request args.
+  if (params.snapshotState.kind === 'available') {
+    const unit = params.snapshotState.snapshot.units.find((u) => u.id === params.targetUnitId);
+    if (!unit) return { missingUnit: true };
+    const s = cleanStr(unit.headServerId);
+    const k = cleanStr(unit.headSessionKey);
+    if (s && k) return { targetServerId: s, targetSessionKey: k };
+    return {};
   }
   if (params.argSessionKey) {
     return {
@@ -224,6 +274,34 @@ function resolvePairedTargetCoords(params: {
   return {};
 }
 
+function safePendingGet(store: OrgDispatchPendingAckStore, key: string) {
+  try {
+    return store.get(key);
+  } catch {
+    return null;
+  }
+}
+
+function safePendingSet(
+  store: OrgDispatchPendingAckStore,
+  key: string,
+  entry: Parameters<OrgDispatchPendingAckStore['set']>[1],
+): void {
+  try {
+    store.set(key, entry);
+  } catch {
+    // Best-effort durable persistence in constrained environments.
+  }
+}
+
+function safePendingDelete(store: OrgDispatchPendingAckStore, key: string): void {
+  try {
+    store.delete(key);
+  } catch {
+    // Best-effort cleanup.
+  }
+}
+
 async function ackDeliveredDispatch(params: {
   dispatchId: string;
   targetUnitId: string;
@@ -232,7 +310,7 @@ async function ackDeliveredDispatch(params: {
   envelope: string;
   deliveryStatus: string;
   options: OrgUnitsClientOptions;
-  cacheKey: string;
+  storeKey: string;
 }): Promise<ToolResult> {
   const acked = await orgDispatchesHttpRequest(
     'POST',
@@ -254,7 +332,38 @@ async function ackDeliveredDispatch(params: {
       retryable: true,
     };
   }
-  deliveredPendingAckCache.delete(params.cacheKey);
+  const ackDispatch = acked.dispatch;
+  if (!ackDispatch || typeof ackDispatch !== 'object' || Array.isArray(ackDispatch)) {
+    return {
+      status: 'error',
+      reason: MCP_ERROR_REASONS.INTERNAL_ERROR,
+      errorCode: 'org_dispatch_invalid_response',
+      dispatchId: params.dispatchId,
+      targetUnitId: params.targetUnitId,
+      envelope: params.envelope,
+      deliveryStatus: 'ack_failed',
+      retryable: true,
+      message: 'ACK response missing dispatch record',
+    };
+  }
+  const rec = ackDispatch as Record<string, unknown>;
+  if (
+    (rec.dispatchId !== undefined && rec.dispatchId !== params.dispatchId)
+    || (rec.targetUnitId !== undefined && rec.targetUnitId !== params.targetUnitId)
+  ) {
+    return {
+      status: 'error',
+      reason: MCP_ERROR_REASONS.INTERNAL_ERROR,
+      errorCode: 'org_dispatch_invalid_response',
+      dispatchId: params.dispatchId,
+      targetUnitId: params.targetUnitId,
+      envelope: params.envelope,
+      deliveryStatus: 'ack_failed',
+      retryable: true,
+      message: 'ACK response dispatch key mismatch',
+    };
+  }
+  safePendingDelete(resolvePendingStore(params.options), params.storeKey);
   return {
     ...acked,
     dispatchId: params.dispatchId,
@@ -300,7 +409,8 @@ export async function dispatchOrgTask(
   const endpoint = await resolveEndpoint(options);
   const currentServerId = endpoint?.serverId?.trim();
   const callerSession = cleanStr(options.callerSessionName);
-  const snapshot = loadMatchingLocalSnapshot(options, currentServerId);
+  const snapshotState = loadMatchingLocalSnapshot(options, currentServerId);
+  const snapshot = snapshotState.kind === 'available' ? snapshotState.snapshot : null;
   const targetUnit = snapshot?.units.find((u) => u.id === targetUnitId) ?? null;
 
   let resolvedFromUnitId = cleanStr(args.fromUnitId);
@@ -317,7 +427,7 @@ export async function dispatchOrgTask(
   const fromServerId = cleanStr(args.fromServerId) ?? currentServerId;
   const fromSessionKey = cleanStr(args.fromSessionKey) ?? callerSession;
   const initialCoords = resolvePairedTargetCoords({
-    snapshot,
+    snapshotState,
     targetUnitId,
     argServerId: cleanStr(args.targetServerId),
     argSessionKey: cleanStr(args.targetSessionKey),
@@ -332,103 +442,119 @@ export async function dispatchOrgTask(
     };
   }
 
-  const deliveryKey = buildOrgDispatchDeliveryKey(dispatchId, targetUnitId);
-  const cacheKey = `${currentServerId ?? ''}\0${deliveryKey}`;
-  const existingInflight = inflightDispatchDeliveries.get(cacheKey);
+  const body: Record<string, unknown> = {
+    dispatchId,
+    targetUnitId,
+    title,
+    ...(resolvedFromUnitId ? { fromUnitId: resolvedFromUnitId } : {}),
+    ...(fromServerId ? { fromServerId } : {}),
+    ...(fromSessionKey ? { fromSessionKey } : {}),
+    ...(initialCoords.targetServerId ? { targetServerId: initialCoords.targetServerId } : {}),
+    ...(initialCoords.targetSessionKey ? { targetSessionKey: initialCoords.targetSessionKey } : {}),
+    ...(summary ? { summary } : {}),
+    ...(taskIdRes.value ? { taskId: taskIdRes.value } : {}),
+  };
+
+  // Step 1: EVERY caller independently authenticates & writes/reuses in the durable server ledger.
+  // Never coalesce BEFORE caller auth so one caller's auth failure cannot poison or bypass another's.
+  const created = await orgDispatchesHttpRequest('POST', ORG_DISPATCH_API_PATH, body, options);
+  if (created.status !== 'ok') return created;
+
+  if (!isValidDispatchRow(created.dispatch, dispatchId, targetUnitId)) {
+    return {
+      status: 'error',
+      reason: MCP_ERROR_REASONS.INTERNAL_ERROR,
+      errorCode: 'org_dispatch_invalid_response',
+      retryable: true,
+      message: 'Create dispatch response missing valid matching dispatch record',
+    };
+  }
+  const dispatch = created.dispatch;
+  const storeKey = pendingAckKey(currentServerId, dispatch.id);
+  const pendingStore = resolvePendingStore(options);
+
+  const envelope = formatOrgDispatchEnvelope({
+    orgDispatchId: dispatch.dispatchId,
+    fromUnitId: dispatch.fromUnitId ?? resolvedFromUnitId ?? null,
+    toUnitId: dispatch.targetUnitId,
+    title: dispatch.title,
+    replyTo: dispatch.fromSessionKey ?? fromSessionKey ?? null,
+    reportAction: ORG_DISPATCH_REPORT_ACTION,
+  });
+
+  // Step 2: Skip re-delivery if already ACKed in ledger or already terminal.
+  if (isOrgDispatchTerminalStatus(dispatch.status) || (typeof dispatch.deliveredAt === 'number' && dispatch.deliveredAt > 0)) {
+    safePendingDelete(pendingStore, storeKey);
+    return {
+      ...created,
+      dispatchId: dispatch.dispatchId,
+      targetUnitId: dispatch.targetUnitId,
+      envelope,
+      deliveryStatus: 'already_delivered',
+    };
+  }
+
+  // Step 3: Coalesce physical delivery/ACK strictly by verified authoritative ledger row ID.
+  const existingInflight = inflightRowDeliveries.get(storeKey);
   if (existingInflight) {
     return existingInflight;
   }
 
-  const run = async (): Promise<ToolResult> => {
-    const body: Record<string, unknown> = {
-      dispatchId,
-      targetUnitId,
-      title,
-      ...(resolvedFromUnitId ? { fromUnitId: resolvedFromUnitId } : {}),
-      ...(fromServerId ? { fromServerId } : {}),
-      ...(fromSessionKey ? { fromSessionKey } : {}),
-      ...(initialCoords.targetServerId ? { targetServerId: initialCoords.targetServerId } : {}),
-      ...(initialCoords.targetSessionKey ? { targetSessionKey: initialCoords.targetSessionKey } : {}),
-      ...(summary ? { summary } : {}),
-      ...(taskIdRes.value ? { taskId: taskIdRes.value } : {}),
-    };
-
-    // Step 1: Write-before-deliver into the durable server ledger.
-    const created = await orgDispatchesHttpRequest('POST', ORG_DISPATCH_API_PATH, body, options);
-    if (created.status !== 'ok') return created;
-
-    const dispatch = created.dispatch as OrgDispatchRecord | undefined;
-    const effectiveDispatchId = dispatch?.dispatchId ?? dispatchId;
-    const effectiveTargetUnitId = dispatch?.targetUnitId ?? targetUnitId;
-    const effectiveFromUnitId = dispatch?.fromUnitId ?? resolvedFromUnitId ?? null;
-    const effectiveReplyTo = dispatch?.fromSessionKey ?? fromSessionKey ?? null;
-    const effectiveTitle = dispatch?.title ?? title;
-
-    const envelope = formatOrgDispatchEnvelope({
-      orgDispatchId: effectiveDispatchId,
-      fromUnitId: effectiveFromUnitId,
-      toUnitId: effectiveTargetUnitId,
-      title: effectiveTitle,
-      replyTo: effectiveReplyTo,
-      reportAction: ORG_DISPATCH_REPORT_ACTION,
-    });
-
-    // Step 2: Skip re-delivery if already ACKed in ledger or already terminal.
-    if (dispatch && (isOrgDispatchTerminalStatus(dispatch.status) || (typeof dispatch.deliveredAt === 'number' && dispatch.deliveredAt > 0))) {
-      deliveredPendingAckCache.delete(cacheKey);
-      return {
-        ...created,
-        dispatchId: effectiveDispatchId,
-        targetUnitId: effectiveTargetUnitId,
-        envelope,
-        deliveryStatus: 'already_delivered',
-      };
-    }
-
-    // If a prior send already succeeded locally and only the ACK failed, retry ACK only!
-    const now = Date.now();
-    pruneDeliveryCache(now);
-    const pendingAck = deliveredPendingAckCache.get(cacheKey);
-    if (pendingAck && pendingAck.expiresAt > now) {
+  const runDelivery = async (): Promise<ToolResult> => {
+    // If a prior attempt already delivered this row and only ACK failed (even across restarts / >10m),
+    // replay ACK ONLY with the original delivered recipient coordinates.
+    const pendingAck = safePendingGet(pendingStore, storeKey);
+    if (pendingAck) {
       return ackDeliveredDispatch({
-        dispatchId: effectiveDispatchId,
-        targetUnitId: effectiveTargetUnitId,
+        dispatchId: dispatch.dispatchId,
+        targetUnitId: dispatch.targetUnitId,
         targetServerId: pendingAck.targetServerId,
         targetSessionKey: pendingAck.targetSessionKey,
         envelope,
         deliveryStatus: pendingAck.status,
         options,
-        cacheKey,
+        storeKey,
       });
     }
 
     if (options.autoDeliver === false) {
       return {
         ...created,
-        dispatchId: effectiveDispatchId,
-        targetUnitId: effectiveTargetUnitId,
+        dispatchId: dispatch.dispatchId,
+        targetUnitId: dispatch.targetUnitId,
         envelope,
         deliveryStatus: 'pending_delivery',
-        nextStep: `Send envelope to target head and ACK via ${ORG_DISPATCH_REPORT_ACTION} with dispatch={ dispatchId: "${effectiveDispatchId}", targetUnitId: "${effectiveTargetUnitId}", delivered: true }.`,
+        nextStep: `Send envelope to target head and ACK via ${ORG_DISPATCH_REPORT_ACTION} with dispatch={ dispatchId: ${JSON.stringify(dispatch.dispatchId)}, targetUnitId: ${JSON.stringify(dispatch.targetUnitId)}, delivered: true }.`,
       };
     }
 
-    // Always resolve current un-ACKed target head as an atomic pair.
+    // Re-resolve current un-ACKed target head atomically from the effective snapshot.
     const liveCoords = resolvePairedTargetCoords({
-      snapshot,
-      targetUnitId: effectiveTargetUnitId,
+      snapshotState,
+      targetUnitId: dispatch.targetUnitId,
       argServerId: cleanStr(args.targetServerId),
       argSessionKey: cleanStr(args.targetSessionKey),
-      rowServerId: dispatch?.targetServerId,
-      rowSessionKey: dispatch?.targetSessionKey,
+      rowServerId: dispatch.targetServerId,
+      rowSessionKey: dispatch.targetSessionKey,
     });
+    if (liveCoords.missingUnit) {
+      return {
+        ...created,
+        dispatchId: dispatch.dispatchId,
+        targetUnitId: dispatch.targetUnitId,
+        envelope,
+        deliveryStatus: 'target_missing',
+        retryable: false,
+        nextStep: 'Target department no longer exists in the effective org tree; cancel or re-target this dispatch instead of delivering.',
+      };
+    }
     const effectiveTargetServerId = liveCoords.targetServerId;
     const effectiveTargetSessionKey = liveCoords.targetSessionKey;
     if (!effectiveTargetSessionKey) {
       return {
         ...created,
-        dispatchId: effectiveDispatchId,
-        targetUnitId: effectiveTargetUnitId,
+        dispatchId: dispatch.dispatchId,
+        targetUnitId: dispatch.targetUnitId,
         envelope,
         deliveryStatus: 'pending_target',
         nextStep: 'Target unit has no active head session; run org_units_manage(action="provision_department") then retry dispatch_task with the same dispatchId.',
@@ -440,12 +566,13 @@ export async function dispatchOrgTask(
       && currentServerId
       && effectiveTargetServerId !== currentServerId,
     );
+    const deliveryKey = buildOrgDispatchDeliveryKey(dispatch.dispatchId, dispatch.targetUnitId);
     const deliveryMessage = buildDispatchDeliveryMessage({
       envelope,
-      dispatchId: effectiveDispatchId,
-      targetUnitId: effectiveTargetUnitId,
-      title: effectiveTitle,
-      summary: dispatch?.summary ?? summary,
+      dispatchId: dispatch.dispatchId,
+      targetUnitId: dispatch.targetUnitId,
+      title: dispatch.title,
+      summary: dispatch.summary ?? summary,
     });
 
     let deliveryResult: { ok: boolean; status?: string; error?: string };
@@ -453,8 +580,8 @@ export async function dispatchOrgTask(
       if (!options.deliverCollabMessage) {
         return {
           ...created,
-          dispatchId: effectiveDispatchId,
-          targetUnitId: effectiveTargetUnitId,
+          dispatchId: dispatch.dispatchId,
+          targetUnitId: dispatch.targetUnitId,
           envelope,
           deliveryStatus: 'pending_delivery',
           nextStep: `Send envelope via collab_send to ${effectiveTargetServerId}:${effectiveTargetSessionKey} and ACK via ${ORG_DISPATCH_REPORT_ACTION} with delivered=true.`,
@@ -475,8 +602,8 @@ export async function dispatchOrgTask(
       if (!options.deliverLocalMessage) {
         return {
           ...created,
-          dispatchId: effectiveDispatchId,
-          targetUnitId: effectiveTargetUnitId,
+          dispatchId: dispatch.dispatchId,
+          targetUnitId: dispatch.targetUnitId,
           envelope,
           deliveryStatus: 'pending_delivery',
           nextStep: `Send envelope via send_im_message to ${effectiveTargetSessionKey} and ACK via ${ORG_DISPATCH_REPORT_ACTION} with delivered=true.`,
@@ -499,8 +626,8 @@ export async function dispatchOrgTask(
         reason: MCP_ERROR_REASONS.INTERNAL_ERROR,
         errorCode: 'org_dispatch_delivery_failed',
         dispatch,
-        dispatchId: effectiveDispatchId,
-        targetUnitId: effectiveTargetUnitId,
+        dispatchId: dispatch.dispatchId,
+        targetUnitId: dispatch.targetUnitId,
         envelope,
         deliveryStatus: 'failed',
         retryable: true,
@@ -508,31 +635,34 @@ export async function dispatchOrgTask(
       };
     }
 
-    // Record successful send before attempting ACK so ACK failures never trigger re-delivery.
-    deliveredPendingAckCache.set(cacheKey, {
-      targetServerId: effectiveTargetServerId,
+    // Durably persist pending-ACK record BEFORE hitting server ACK so restarts / long outages never re-deliver.
+    safePendingSet(pendingStore, storeKey, {
+      serverId: currentServerId ?? '',
+      rowId: dispatch.id,
+      dispatchId: dispatch.dispatchId,
+      targetUnitId: dispatch.targetUnitId,
+      ...(effectiveTargetServerId ? { targetServerId: effectiveTargetServerId } : {}),
       targetSessionKey: effectiveTargetSessionKey,
       status: deliveryResult.status ?? 'delivered',
-      expiresAt: Date.now() + DISPATCH_DELIVERY_STATE_TTL_MS,
+      sentAt: Date.now(),
     });
 
-    // Step 3: ACK confirmed delivery with the actual delivered head coordinates.
     return ackDeliveredDispatch({
-      dispatchId: effectiveDispatchId,
-      targetUnitId: effectiveTargetUnitId,
+      dispatchId: dispatch.dispatchId,
+      targetUnitId: dispatch.targetUnitId,
       targetServerId: effectiveTargetServerId,
       targetSessionKey: effectiveTargetSessionKey,
       envelope,
       deliveryStatus: deliveryResult.status ?? 'delivered',
       options,
-      cacheKey,
+      storeKey,
     });
   };
 
-  const promise = run().finally(() => {
-    inflightDispatchDeliveries.delete(cacheKey);
+  const promise = runDelivery().finally(() => {
+    inflightRowDeliveries.delete(storeKey);
   });
-  inflightDispatchDeliveries.set(cacheKey, promise);
+  inflightRowDeliveries.set(storeKey, promise);
   return promise;
 }
 

@@ -171,8 +171,9 @@ export function deriveOrgDispatchDisplayState(
 
 function sanitizeEnvelopeId(raw: string | null | undefined, maxChars: number): string | undefined {
   if (typeof raw !== 'string') return undefined;
-  // Preserve exact internal whitespace (e.g. "release  42") so IDs round-trip losslessly.
-  const cleaned = raw.replace(/[\r\n\0]/gu, '').replace(/-->/gu, '').trim();
+  // Preserve exact internal whitespace and characters (e.g. "release  42", "dev-->stage");
+  // XML comment terminators are escaped reversibly during JSON serialization below.
+  const cleaned = raw.replace(/[\r\n\0]/gu, '').trim();
   if (!cleaned) return undefined;
   const chars = [...cleaned];
   return chars.length <= maxChars ? cleaned : chars.slice(0, maxChars).join('');
@@ -208,7 +209,10 @@ export function formatOrgDispatchEnvelope(envelope: OrgDispatchEnvelope): string
   if (replyTo) payload.replyTo = replyTo;
   const reportAction = sanitizeEnvelopeField(envelope.reportAction, ORG_DISPATCH_MAX_TITLE_CHARS);
   if (reportAction) payload.reportAction = reportAction;
-  return `${ORG_DISPATCH_ENVELOPE_START} ${JSON.stringify(payload)} ${ORG_DISPATCH_ENVELOPE_END}`;
+  // Escape "-->" reversibly as JSON unicode escape so identifiers like "dev-->stage"
+  // round-trip losslessly without injecting extra HTML comment terminators.
+  const safeJson = JSON.stringify(payload).replace(/-->/gu, '--\\u003e');
+  return `${ORG_DISPATCH_ENVELOPE_START} ${safeJson} ${ORG_DISPATCH_ENVELOPE_END}`;
 }
 
 /** Parse a structured dispatch envelope header if present at the start of a message. */

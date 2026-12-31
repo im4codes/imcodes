@@ -116,5 +116,24 @@ describe('shared/org-dispatches', () => {
     expect(k2.length).toBeLessThanOrEqual(ORG_DISPATCH_MAX_ID_CHARS);
     // Unambiguous length-prefixed encoding prevents delimiter shift collisions.
     expect(buildOrgDispatchDeliveryKey('a|b', 'c')).not.toBe(buildOrgDispatchDeliveryKey('a', 'b|c'));
+
+    // Reversible escaping keeps "dev-->stage" distinct from "devstage" without extra "-->".
+    const arrow = formatOrgDispatchEnvelope({
+      orgDispatchId: 'dev-->stage',
+      fromUnitId: 'u-->from',
+      toUnitId: 'u_to',
+      title: 'Arrow test',
+    });
+    const plain = formatOrgDispatchEnvelope({
+      orgDispatchId: 'devstage',
+      fromUnitId: 'ufrom',
+      toUnitId: 'u_to',
+      title: 'Plain test',
+    });
+    expect(arrow.split('-->')).toHaveLength(2);
+    expect(parseOrgDispatchEnvelope(arrow)?.orgDispatchId).toBe('dev-->stage');
+    expect(parseOrgDispatchEnvelope(arrow)?.fromUnitId).toBe('u-->from');
+    expect(parseOrgDispatchEnvelope(plain)?.orgDispatchId).toBe('devstage');
+    expect(parseOrgDispatchEnvelope(arrow)?.orgDispatchId).not.toBe(parseOrgDispatchEnvelope(plain)?.orgDispatchId);
   });
 });

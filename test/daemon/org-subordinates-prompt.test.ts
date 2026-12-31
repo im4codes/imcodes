@@ -446,11 +446,12 @@ describe('org-subordinates-prompt & prefix-cache invariants', () => {
   });
 
   it('keeps full verbatim coordinates and non-empty duties for every displayed department in a normal 12-department org', () => {
+    const fakeServerId = '0123456789abcdef0123456789abcdef';
     const ceo = makeUnit({
       id: 'u_ceo',
       name: 'CEO Office',
       kind: 'group',
-      headServerId: '6f380811d06730a7d21cba1c876185ac',
+      headServerId: fakeServerId,
       headSessionKey: 'deck_ceo_brain',
     });
     const children = Array.from({ length: 12 }, (_, idx) => makeUnit({
@@ -458,18 +459,18 @@ describe('org-subordinates-prompt & prefix-cache invariants', () => {
       name: `Department ${idx}`,
       parentId: 'u_ceo',
       sortOrder: idx,
-      headServerId: '6f380811d06730a7d21cba1c876185ac',
+      headServerId: fakeServerId,
       headSessionKey: `deck_department_${idx}_head_session`,
       identityContent: `Duty ${idx} workflows, quality checks, and deliveries.`,
     }));
     const sec = buildOrgSubordinatesSection({
       userId: 'u_owner',
-      serverId: '6f380811d06730a7d21cba1c876185ac',
+      serverId: fakeServerId,
       version: 1,
       updatedAt: 1000,
       bindings: [],
       units: [ceo, ...children],
-    }, { serverId: '6f380811d06730a7d21cba1c876185ac', sessionName: 'deck_ceo_brain' });
+    }, { serverId: fakeServerId, sessionName: 'deck_ceo_brain' });
 
     expect(sec).not.toBeNull();
     expect(Buffer.byteLength(sec!.content, 'utf8')).toBeLessThanOrEqual(ORG_SUBORDINATES_MAX_BYTES);
@@ -478,7 +479,7 @@ describe('org-subordinates-prompt & prefix-cache invariants', () => {
     expect(sec!.content.trimEnd().endsWith('</org_subordinates>')).toBe(true);
     for (let i = 0; i < sec!.subordinateCount; i++) {
       expect(sec!.content).toContain(`u_dept_${i}`);
-      expect(sec!.content).toContain(`6f380811d06730a7d21cba1c876185ac:deck_department_${i}_head_session`);
+      expect(sec!.content).toContain(`${fakeServerId}:deck_department_${i}_head_session`);
       expect(sec!.content).toContain(`Duty ${i}`);
     }
   });
