@@ -637,6 +637,44 @@ pub(super) async fn wait_for_screen_change_cleans_transcode_scratch_dir_on_cance
     assert!(!scratch_dl.exists(), "scratch dir must remain absent after deadline");
 }
 
+#[tokio::test]
+pub(super) async fn temp_scratch_dir_guard_cleanup_stays_armed_if_cancelled_mid_await() {
+    use std::future::Future as _;
+    use std::task::{Context, Waker};
+
+    for attempt in 0..20 {
+        let dir = std::env::temp_dir().join(format!(
+            "imcodes-cu-guard-cancel-{}-{}",
+            attempt,
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("in.img");
+        std::fs::write(&file, b"payload").unwrap();
+
+        let guard = TempScratchDirGuard::new(dir.clone());
+        let mut fut = Box::pin(guard.cleanup());
+        let mut cx = Context::from_waker(Waker::noop());
+        let first_poll = fut.as_mut().poll(&mut cx);
+        // Drop while tokio::fs::remove_dir_all is still pending on the blocking pool.
+        drop(fut);
+
+        let file_exists = file.exists();
+        let dir_exists = dir.exists();
+        if dir_exists {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        assert!(
+            !file_exists,
+            "in.img must be removed synchronously when cleanup() is dropped mid-await (attempt={attempt}, first_poll={first_poll:?})"
+        );
+        assert!(
+            !dir_exists,
+            "scratch dir must be removed synchronously when cleanup() is dropped mid-await (attempt={attempt}, first_poll={first_poll:?})"
+        );
+    }
+}
+
 #[test]
 pub(super) fn fast_coordinate_click_helpers_and_linux_utf8_locale_work_safely() {
     let mut click_args = Map::new();
