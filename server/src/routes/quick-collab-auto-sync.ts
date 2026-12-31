@@ -70,8 +70,56 @@ export interface EnsureSameProjectMainAgentsInput {
   now: number;
   /** Optional live online resolver for deterministic ordering (online first). */
   resolveOnline?: (server: CollabServerRecord, now: number) => Promise<boolean>;
-  /** Optional callback fired strictly when >= 1 new row was inserted. */
+  /** Optional callback fired strictly AFTER commit when >= 1 new row was inserted. */
   onAdded?: (addedCount: number) => Promise<void>;
+}
+
+/**
+ * Per-(userId, hostServerId, hostSessionKey) advisory lock key serializing all
+ * roster mutations (auto-sync, manual add/update, approval-granted add, delete/remove)
+ * without taking table-wide locks.
+ */
+export function quickCollabRosterLockKey(
+  userId: string,
+  hostServerId: string,
+  hostSessionKey: string,
+): string {
+  return `quick_collab_roster:${userId}\x1f${hostServerId}\x1f${hostSessionKey}`;
+}
+
+export async function acquireQuickCollabRosterLock(
+  tx: Pick<Database, 'query'>,
+  userId: string,
+  hostServerId: string,
+  hostSessionKey: string,
+): Promise<void> {
+  await tx.query(
+    'SELECT pg_advisory_xact_lock(hashtextextended($1, 0))',
+    [quickCollabRosterLockKey(userId, hostServerId, hostSessionKey)],
+  );
+}
+
+/**
+ * Run a roster mutation inside a transaction holding the per-window advisory lock.
+ * When `db` is already inside an outer transaction (for example the approval flow),
+ * `db.transaction` reuses that transaction and acquires the same lock inside it.
+ */
+export async function withQuickCollabRosterLock<T>(
+  db: Database,
+  userId: string,
+  hostServerId: string,
+  hostSessionKey: string,
+  fn: (tx: Database) => Promise<T>,
+  options?: { inTransaction?: boolean },
+): Promise<T> {
+  if (options?.inTransaction) {
+    await acquireQuickCollabRosterLock(db, userId, hostServerId, hostSessionKey);
+    return fn(db);
+  }
+  return db.transaction(async (tx) => {
+    await acquireQuickCollabRosterLock(tx, userId, hostServerId, hostSessionKey);
+    return fn(tx);
+  });
 }
 
 export async function ensureSameProjectMainQuickCollabAgents(
@@ -86,6 +134,7 @@ export async function ensureSameProjectMainQuickCollabAgents(
     return { addedCount: 0 };
   }
 
+  // Phase 1 (outside lock): validate host, discover authorized same-project main candidates.
   const hostRow = await db.queryOne<HostSessionRow>(
     `SELECT id, name, role, project_name, project_dir
        FROM sessions
@@ -104,32 +153,6 @@ export async function ensureSameProjectMainQuickCollabAgents(
   if (hostKeys.length === 0) {
     return { addedCount: 0 };
   }
-
-  const existingRows = await db.query<ExistingAgentKeyRow>(
-    `SELECT target_server_id, target_session_key, sort_order
-       FROM quick_collab_agents
-      WHERE user_id = $1
-        AND host_server_id = $2
-        AND host_session_key = $3`,
-    [userId, hostServerId, hostSessionKey],
-  );
-  const remaining = QUICK_COLLAB_LIMITS.MAX_AGENTS_PER_WINDOW - existingRows.length;
-  if (remaining <= 0) {
-    return { addedCount: 0 };
-  }
-
-  const existingSet = new Set(existingRows.map((r) => `${r.target_server_id}\0${r.target_session_key}`));
-  let nextSortOrder = existingRows.reduce((max, r) => Math.max(max, Number(r.sort_order ?? 0) + 1), 0);
-
-  const dismissedRows = await db.query<DismissalKeyRow>(
-    `SELECT target_server_id, target_session_key
-       FROM quick_collab_agent_dismissals
-      WHERE user_id = $1
-        AND host_server_id = $2
-        AND host_session_key = $3`,
-    [userId, hostServerId, hostSessionKey],
-  );
-  const dismissedSet = new Set(dismissedRows.map((r) => `${r.target_server_id}\0${r.target_session_key}`));
 
   const accesses = await listAuthorizedCollabServersForUser(db, userId, null, now);
   if (accesses.length === 0) {
@@ -168,9 +191,6 @@ export async function ensureSameProjectMainQuickCollabAgents(
       if (!isNavigableMainSession({ name: s.name, role: s.role })) continue;
       if (server.id === hostServerId && s.name === hostSessionKey) continue;
 
-      const pairKey = `${server.id}\0${s.name}`;
-      if (existingSet.has(pairKey) || dismissedSet.has(pairKey)) continue;
-
       if (!doesSessionMatchProject({ projectName: s.project_name, projectDir: s.project_dir }, hostKeys)) {
         continue;
       }
@@ -205,49 +225,100 @@ export async function ensureSameProjectMainQuickCollabAgents(
     return a.targetSessionKey.localeCompare(b.targetSessionKey);
   });
 
-  const toInsert = candidates.slice(0, remaining);
-  let addedCount = 0;
+  // Phase 2 (under per-window transaction advisory lock): re-read roster + dismissals, then insert.
+  const addedCount = await withQuickCollabRosterLock(
+    db,
+    userId,
+    hostServerId,
+    hostSessionKey,
+    async (tx) => {
+      const existingRows = await tx.query<ExistingAgentKeyRow>(
+        `SELECT target_server_id, target_session_key, sort_order
+           FROM quick_collab_agents
+          WHERE user_id = $1
+            AND host_server_id = $2
+            AND host_session_key = $3`,
+        [userId, hostServerId, hostSessionKey],
+      );
+      const remaining = QUICK_COLLAB_LIMITS.MAX_AGENTS_PER_WINDOW - existingRows.length;
+      if (remaining <= 0) {
+        return 0;
+      }
 
-  for (const cand of toInsert) {
-    const id = `qca_${randomUUID()}`;
-    const inserted = await db.queryOne<{ id: string }>(
-      `INSERT INTO quick_collab_agents (
-         id, user_id, host_server_id, host_session_key,
-         target_server_id, target_session_key, target_session_id,
-         target_kind, custom_alias, sort_order, created_at, updated_at
-       )
-       SELECT $1::text, $2::text, $3::text, $4::text, $5::text, $6::text, $7::text, $8::text, $9::text, $10::integer, $11::bigint, $11::bigint
-        WHERE (
-          SELECT COUNT(*)
-            FROM quick_collab_agents
-           WHERE user_id = $2::text
-             AND host_server_id = $3::text
-             AND host_session_key = $4::text
-        ) < $12::integer
-       ON CONFLICT (user_id, host_server_id, host_session_key, target_server_id, target_session_key)
-       DO NOTHING
-       RETURNING id`,
-      [
-        id,
-        userId,
-        hostServerId,
-        hostSessionKey,
-        cand.targetServerId,
-        cand.targetSessionKey,
-        cand.targetSessionId,
-        QUICK_COLLAB_TARGET_KINDS.MAIN,
-        null,
-        nextSortOrder,
-        now,
-        QUICK_COLLAB_LIMITS.MAX_AGENTS_PER_WINDOW,
-      ],
-    );
-    if (inserted) {
-      addedCount += 1;
-      nextSortOrder += 1;
-    }
-  }
+      const existingSet = new Set(existingRows.map((r) => `${r.target_server_id}\0${r.target_session_key}`));
+      let nextSortOrder = existingRows.reduce((max, r) => Math.max(max, Number(r.sort_order ?? 0) + 1), 0);
 
+      const dismissedRows = await tx.query<DismissalKeyRow>(
+        `SELECT target_server_id, target_session_key
+           FROM quick_collab_agent_dismissals
+          WHERE user_id = $1
+            AND host_server_id = $2
+            AND host_session_key = $3`,
+        [userId, hostServerId, hostSessionKey],
+      );
+      const dismissedSet = new Set(dismissedRows.map((r) => `${r.target_server_id}\0${r.target_session_key}`));
+
+      const toInsert = candidates
+        .filter((cand) => {
+          const pairKey = `${cand.targetServerId}\0${cand.targetSessionKey}`;
+          return !existingSet.has(pairKey) && !dismissedSet.has(pairKey);
+        })
+        .slice(0, remaining);
+
+      let insertedInTx = 0;
+      for (const cand of toInsert) {
+        const id = `qca_${randomUUID()}`;
+        const inserted = await tx.queryOne<{ id: string }>(
+          `INSERT INTO quick_collab_agents (
+             id, user_id, host_server_id, host_session_key,
+             target_server_id, target_session_key, target_session_id,
+             target_kind, custom_alias, sort_order, created_at, updated_at
+           )
+           SELECT $1::text, $2::text, $3::text, $4::text, $5::text, $6::text, $7::text, $8::text, $9::text, $10::integer, $11::bigint, $11::bigint
+            WHERE (
+              SELECT COUNT(*)
+                FROM quick_collab_agents
+               WHERE user_id = $2::text
+                 AND host_server_id = $3::text
+                 AND host_session_key = $4::text
+            ) < $12::integer
+              AND NOT EXISTS (
+                SELECT 1
+                  FROM quick_collab_agent_dismissals
+                 WHERE user_id = $2::text
+                   AND host_server_id = $3::text
+                   AND host_session_key = $4::text
+                   AND target_server_id = $5::text
+                   AND target_session_key = $6::text
+              )
+           ON CONFLICT (user_id, host_server_id, host_session_key, target_server_id, target_session_key)
+           DO NOTHING
+           RETURNING id`,
+          [
+            id,
+            userId,
+            hostServerId,
+            hostSessionKey,
+            cand.targetServerId,
+            cand.targetSessionKey,
+            cand.targetSessionId,
+            QUICK_COLLAB_TARGET_KINDS.MAIN,
+            null,
+            nextSortOrder,
+            now,
+            QUICK_COLLAB_LIMITS.MAX_AGENTS_PER_WINDOW,
+          ],
+        );
+        if (inserted) {
+          insertedInTx += 1;
+          nextSortOrder += 1;
+        }
+      }
+      return insertedInTx;
+    },
+  );
+
+  // Broadcast strictly AFTER commit.
   if (addedCount > 0 && onAdded) {
     await onAdded(addedCount);
   }

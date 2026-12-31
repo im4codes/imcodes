@@ -526,6 +526,7 @@ quickCollabApprovalRoutes.post('/:id/approve', async (c) => {
       customAlias: row.custom_alias,
       now,
       deferBroadcast: true,
+      inTransaction: true,
     });
     if (!addRes.ok) {
       return { ok: false as const, status: addRes.status, error: addRes.error, message: addRes.message };

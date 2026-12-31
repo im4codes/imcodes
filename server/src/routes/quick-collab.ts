@@ -44,6 +44,7 @@ import {
   clearQuickCollabAgentDismissal,
   ensureSameProjectMainQuickCollabAgents,
   recordQuickCollabAgentDismissal,
+  withQuickCollabRosterLock,
 } from './quick-collab-auto-sync.js';
 import { resolveEffectivePresenceState } from '../util/presence-route.js';
 import logger from '../util/logger.js';
@@ -2502,6 +2503,8 @@ export async function addQuickCollabAgentRecord(
     customAlias: string | null;
     now: number;
     deferBroadcast?: boolean;
+    /** Set when `db` is already an active transaction handle (e.g. approval flow). */
+    inTransaction?: boolean;
   },
 ): Promise<
   | { ok: true; agent: QuickCollabAgentDto; duplicated: boolean; count: number }
@@ -2516,6 +2519,7 @@ export async function addQuickCollabAgentRecord(
     customAlias,
     now,
     deferBroadcast = false,
+    inTransaction = false,
   } = input;
   const hostAuth = await authorizeQuickCollabSession(db, userId, hostServerId, hostSessionKey, now, {
     allowMissingHost: true,
@@ -2528,85 +2532,134 @@ export async function addQuickCollabAgentRecord(
     return { ok: false, status: targetAuth.status, error: targetAuth.error, message: targetAuth.message };
   }
 
-  const existing = await db.queryOne<QuickCollabAgentRow>(
-    `SELECT *
-       FROM quick_collab_agents
-      WHERE user_id = $1
-        AND host_server_id = $2
-        AND host_session_key = $3
-        AND target_server_id = $4
-        AND target_session_key = $5
-      LIMIT 1`,
-    [userId, hostServerId, hostSessionKey, targetServerId, targetSessionKey],
-  );
-  if (existing) {
-    const updated = await db.queryOne<QuickCollabAgentRow>(
-      `UPDATE quick_collab_agents
-          SET custom_alias = $1,
-              target_session_id = COALESCE($2, target_session_id),
-              updated_at = $3
-        WHERE id = $4
-        RETURNING *`,
-      [customAlias ?? existing.custom_alias, targetAuth.info.sessionId, now, existing.id],
-    );
-    const [agent] = await enrichQuickCollabAgents(db, userId, [updated ?? existing], now);
-    await clearQuickCollabAgentDismissal(db, {
-      userId,
-      hostServerId,
-      hostSessionKey,
-      targetServerId,
-      targetSessionKey,
-    });
-    const count = deferBroadcast
-      ? await countWindowAgents(db, userId, hostServerId, hostSessionKey)
-      : await broadcastQuickCollabAgentsUpdated(db, userId, hostServerId, hostSessionKey);
-    return { ok: true, agent: agent!, duplicated: true, count };
-  }
-
-  const countBefore = await countWindowAgents(db, userId, hostServerId, hostSessionKey);
-  if (countBefore >= QUICK_COLLAB_LIMITS.MAX_AGENTS_PER_WINDOW) {
-    return {
-      ok: false,
-      status: 400,
-      error: QUICK_COLLAB_ERRORS.LIMIT_EXCEEDED,
-      message: `Maximum ${QUICK_COLLAB_LIMITS.MAX_AGENTS_PER_WINDOW} quick-collab agents per window`,
-    };
-  }
-
-  const id = `qca_${randomUUID()}`;
-  const inserted = await db.queryOne<QuickCollabAgentRow>(
-    `INSERT INTO quick_collab_agents (
-       id, user_id, host_server_id, host_session_key,
-       target_server_id, target_session_key, target_session_id,
-       target_kind, custom_alias, sort_order, created_at, updated_at
-     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11)
-     RETURNING *`,
-    [
-      id,
-      userId,
-      hostServerId,
-      hostSessionKey,
-      targetServerId,
-      targetSessionKey,
-      targetAuth.info.sessionId,
-      targetAuth.info.kind,
-      customAlias,
-      countBefore,
-      now,
-    ],
-  );
-  const [agent] = await enrichQuickCollabAgents(db, userId, [inserted!], now);
-  await clearQuickCollabAgentDismissal(db, {
+  const writeOutcome = await withQuickCollabRosterLock(
+    db,
     userId,
     hostServerId,
     hostSessionKey,
-    targetServerId,
-    targetSessionKey,
-  });
+    async (tx) => {
+      const existing = await tx.queryOne<QuickCollabAgentRow>(
+        `SELECT *
+           FROM quick_collab_agents
+          WHERE user_id = $1
+            AND host_server_id = $2
+            AND host_session_key = $3
+            AND target_server_id = $4
+            AND target_session_key = $5
+          LIMIT 1`,
+        [userId, hostServerId, hostSessionKey, targetServerId, targetSessionKey],
+      );
+      if (existing) {
+        const updated = await tx.queryOne<QuickCollabAgentRow>(
+          `UPDATE quick_collab_agents
+              SET custom_alias = $1,
+                  target_session_id = COALESCE($2, target_session_id),
+                  updated_at = $3
+            WHERE id = $4
+            RETURNING *`,
+          [customAlias ?? existing.custom_alias, targetAuth.info.sessionId, now, existing.id],
+        );
+        await clearQuickCollabAgentDismissal(tx, {
+          userId,
+          hostServerId,
+          hostSessionKey,
+          targetServerId,
+          targetSessionKey,
+        });
+        return { ok: true as const, row: updated ?? existing, duplicated: true };
+      }
+
+      const countBefore = await countWindowAgents(tx, userId, hostServerId, hostSessionKey);
+      if (countBefore >= QUICK_COLLAB_LIMITS.MAX_AGENTS_PER_WINDOW) {
+        return {
+          ok: false as const,
+          status: 400 as const,
+          error: QUICK_COLLAB_ERRORS.LIMIT_EXCEEDED,
+          message: `Maximum ${QUICK_COLLAB_LIMITS.MAX_AGENTS_PER_WINDOW} quick-collab agents per window`,
+        };
+      }
+
+      const id = `qca_${randomUUID()}`;
+      const inserted = await tx.queryOne<QuickCollabAgentRow>(
+        `INSERT INTO quick_collab_agents (
+           id, user_id, host_server_id, host_session_key,
+           target_server_id, target_session_key, target_session_id,
+           target_kind, custom_alias, sort_order, created_at, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11)
+         ON CONFLICT (user_id, host_server_id, host_session_key, target_server_id, target_session_key)
+         DO NOTHING
+         RETURNING *`,
+        [
+          id,
+          userId,
+          hostServerId,
+          hostSessionKey,
+          targetServerId,
+          targetSessionKey,
+          targetAuth.info.sessionId,
+          targetAuth.info.kind,
+          customAlias,
+          countBefore,
+          now,
+        ],
+      );
+      if (!inserted) {
+        const raceExisting = await tx.queryOne<QuickCollabAgentRow>(
+          `SELECT *
+             FROM quick_collab_agents
+            WHERE user_id = $1
+              AND host_server_id = $2
+              AND host_session_key = $3
+              AND target_server_id = $4
+              AND target_session_key = $5
+            LIMIT 1`,
+          [userId, hostServerId, hostSessionKey, targetServerId, targetSessionKey],
+        );
+        if (!raceExisting) {
+          return {
+            ok: false as const,
+            status: 400 as const,
+            error: QUICK_COLLAB_ERRORS.LIMIT_EXCEEDED,
+            message: `Maximum ${QUICK_COLLAB_LIMITS.MAX_AGENTS_PER_WINDOW} quick-collab agents per window`,
+          };
+        }
+        const updated = await tx.queryOne<QuickCollabAgentRow>(
+          `UPDATE quick_collab_agents
+              SET custom_alias = $1,
+                  target_session_id = COALESCE($2, target_session_id),
+                  updated_at = $3
+            WHERE id = $4
+            RETURNING *`,
+          [customAlias ?? raceExisting.custom_alias, targetAuth.info.sessionId, now, raceExisting.id],
+        );
+        await clearQuickCollabAgentDismissal(tx, {
+          userId,
+          hostServerId,
+          hostSessionKey,
+          targetServerId,
+          targetSessionKey,
+        });
+        return { ok: true as const, row: updated ?? raceExisting, duplicated: true };
+      }
+      await clearQuickCollabAgentDismissal(tx, {
+        userId,
+        hostServerId,
+        hostSessionKey,
+        targetServerId,
+        targetSessionKey,
+      });
+      return { ok: true as const, row: inserted, duplicated: false };
+    },
+    { inTransaction },
+  );
+  if (!writeOutcome.ok) {
+    return writeOutcome;
+  }
+  const [agent] = await enrichQuickCollabAgents(db, userId, [writeOutcome.row], now);
   const count = deferBroadcast
     ? await countWindowAgents(db, userId, hostServerId, hostSessionKey)
     : await broadcastQuickCollabAgentsUpdated(db, userId, hostServerId, hostSessionKey);
-  return { ok: true, agent: agent!, duplicated: false, count };
+  return { ok: true, agent: agent!, duplicated: writeOutcome.duplicated, count };
 }
 
 export const quickCollabRoutes = new Hono<{ Bindings: Env; Variables: { userId: string } }>();
@@ -2755,29 +2808,53 @@ quickCollabRoutes.patch('/agents/:id', requireAuth(), async (c) => {
 quickCollabRoutes.delete('/agents/:id', requireAuth(), async (c) => {
   const userId = c.get('userId');
   const id = c.req.param('id');
-  const deleted = await c.env.DB.queryOne<{
+  const target = await c.env.DB.queryOne<{
     id: string;
     host_server_id: string;
     host_session_key: string;
-    target_server_id: string;
-    target_session_key: string;
   }>(
-    `DELETE FROM quick_collab_agents
+    `SELECT id, host_server_id, host_session_key
+       FROM quick_collab_agents
       WHERE id = $1 AND user_id = $2
-      RETURNING id, host_server_id, host_session_key, target_server_id, target_session_key`,
+      LIMIT 1`,
     [id, userId],
+  );
+  if (!target) {
+    return c.json({ error: QUICK_COLLAB_ERRORS.TARGET_NOT_FOUND }, 404);
+  }
+  const deleted = await withQuickCollabRosterLock(
+    c.env.DB,
+    userId,
+    target.host_server_id,
+    target.host_session_key,
+    async (tx) => {
+      const removed = await tx.queryOne<{
+        id: string;
+        host_server_id: string;
+        host_session_key: string;
+        target_server_id: string;
+        target_session_key: string;
+      }>(
+        `DELETE FROM quick_collab_agents
+          WHERE id = $1 AND user_id = $2 AND host_server_id = $3 AND host_session_key = $4
+          RETURNING id, host_server_id, host_session_key, target_server_id, target_session_key`,
+        [id, userId, target.host_server_id, target.host_session_key],
+      );
+      if (!removed) return null;
+      await recordQuickCollabAgentDismissal(tx, {
+        userId,
+        hostServerId: removed.host_server_id,
+        hostSessionKey: removed.host_session_key,
+        targetServerId: removed.target_server_id,
+        targetSessionKey: removed.target_session_key,
+        now: runtimeDeps.now(),
+      });
+      return removed;
+    },
   );
   if (!deleted) {
     return c.json({ error: QUICK_COLLAB_ERRORS.TARGET_NOT_FOUND }, 404);
   }
-  await recordQuickCollabAgentDismissal(c.env.DB, {
-    userId,
-    hostServerId: deleted.host_server_id,
-    hostSessionKey: deleted.host_session_key,
-    targetServerId: deleted.target_server_id,
-    targetSessionKey: deleted.target_session_key,
-    now: runtimeDeps.now(),
-  });
   await broadcastQuickCollabAgentsUpdated(c.env.DB, userId, deleted.host_server_id, deleted.host_session_key);
   return c.json({ ok: true, id: deleted.id });
 });
@@ -4344,26 +4421,40 @@ quickCollabRoutes.post('/mcp/remove', async (c) => {
     return c.json({ error: QUICK_COLLAB_ERRORS.TARGET_NOT_FOUND, message: 'Quick-collab agent not found in this window' }, 404);
   }
 
-  const deleted = await c.env.DB.queryOne<{ id: string }>(
-    `DELETE FROM quick_collab_agents
-      WHERE id = $1
-        AND user_id = $2
-        AND host_server_id = $3
-        AND host_session_key = $4
-      RETURNING id`,
-    [matchRow.id, resolved.actingUserId, resolved.serverId, resolved.hostSessionKey],
+  const deleted = await withQuickCollabRosterLock(
+    c.env.DB,
+    resolved.actingUserId,
+    resolved.serverId,
+    resolved.hostSessionKey,
+    async (tx) => {
+      const removed = await tx.queryOne<{
+        id: string;
+        target_server_id: string;
+        target_session_key: string;
+      }>(
+        `DELETE FROM quick_collab_agents
+          WHERE id = $1
+            AND user_id = $2
+            AND host_server_id = $3
+            AND host_session_key = $4
+          RETURNING id, target_server_id, target_session_key`,
+        [matchRow.id, resolved.actingUserId, resolved.serverId, resolved.hostSessionKey],
+      );
+      if (!removed) return null;
+      await recordQuickCollabAgentDismissal(tx, {
+        userId: resolved.actingUserId,
+        hostServerId: resolved.serverId,
+        hostSessionKey: resolved.hostSessionKey,
+        targetServerId: removed.target_server_id,
+        targetSessionKey: removed.target_session_key,
+        now: resolved.now,
+      });
+      return removed;
+    },
   );
   if (!deleted) {
     return c.json({ error: QUICK_COLLAB_ERRORS.TARGET_NOT_FOUND }, 404);
   }
-  await recordQuickCollabAgentDismissal(c.env.DB, {
-    userId: resolved.actingUserId,
-    hostServerId: resolved.serverId,
-    hostSessionKey: resolved.hostSessionKey,
-    targetServerId: matchRow.target_server_id,
-    targetSessionKey: matchRow.target_session_key,
-    now: resolved.now,
-  });
   const count = await broadcastQuickCollabAgentsUpdated(
     c.env.DB,
     resolved.actingUserId,

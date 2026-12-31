@@ -137,11 +137,49 @@ function createFakeAutoSyncDb(nowMs: number) {
   const dismissals: DismissalRow[] = [];
   const shares: ShareRow[] = [];
   let inFlightYieldCount = 0;
+  let failNextDismissalInsert = false;
+  let failNextDismissalDelete = false;
+  let onAfterDiscoveryHook: (() => Promise<void>) | null = null;
+  let lockChain: Promise<void> = Promise.resolve();
+  const heldLocks = new Map<string, () => void>();
+  let lockAcquireCount = 0;
 
-  async function query<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T[]> {
+  async function acquireFakeLock(key: string): Promise<() => void> {
+    lockAcquireCount += 1;
+    let release!: () => void;
+    const prev = lockChain;
+    lockChain = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev;
+    heldLocks.set(key, release);
+    return release;
+  }
+
+  async function query<T = Record<string, unknown>>(
+    sql: string,
+    params: unknown[] = [],
+    txState?: {
+      agents: AgentRow[];
+      dismissals: DismissalRow[];
+      releases: Array<() => void>;
+    },
+  ): Promise<T[]> {
     const s = sql.replace(/\s+/g, ' ').trim();
+    const aStore = txState?.agents ?? agents;
+    const dStore = txState?.dismissals ?? dismissals;
     const userStatus = activeUserAnswer(s);
     if (userStatus) return [userStatus] as T[];
+
+    if (s.includes('pg_advisory_xact_lock')) {
+      const release = await acquireFakeLock(String(params[0] ?? ''));
+      if (txState) {
+        txState.releases.push(release);
+      } else {
+        release();
+      }
+      return [{ pg_advisory_xact_lock: '' }] as T[];
+    }
 
     if (s.includes('FROM users WHERE id = $1')) {
       const u = users.get(String(params[0]));
@@ -219,9 +257,15 @@ function createFakeAutoSyncDb(nowMs: number) {
     }
     if (s.includes('FROM sessions WHERE server_id = $1 AND NOT starts_with(name, $2)')) {
       const prefix = String(params[1] ?? '');
-      return sessions
+      const matched = sessions
         .filter((r) => r.server_id === params[0] && !r.name.startsWith(prefix))
-        .sort((a, b) => a.created_at - b.created_at) as T[];
+        .sort((a, b) => a.created_at - b.created_at);
+      if (params[0] === 'srv-3' && onAfterDiscoveryHook) {
+        const fn = onAfterDiscoveryHook;
+        onAfterDiscoveryHook = null;
+        await fn();
+      }
+      return matched as T[];
     }
     if (s.includes('FROM sessions WHERE server_id = ANY($1::text[]) AND name = ANY($2::text[])')) {
       const sIds = new Set(params[0] as string[]);
@@ -244,12 +288,16 @@ function createFakeAutoSyncDb(nowMs: number) {
     }
     if (s.includes('quick_collab_agent_dismissals')) {
       if (s.startsWith('SELECT ')) {
-        return dismissals
+        return dStore
           .filter((d) => d.user_id === params[0] && d.host_server_id === params[1] && d.host_session_key === params[2])
           .map((d) => ({ target_server_id: d.target_server_id, target_session_key: d.target_session_key })) as T[];
       }
       if (s.startsWith('INSERT INTO quick_collab_agent_dismissals')) {
-        const existing = dismissals.find((d) => (
+        if (failNextDismissalInsert) {
+          failNextDismissalInsert = false;
+          throw new Error('simulated dismissal write failure');
+        }
+        const existing = dStore.find((d) => (
           d.user_id === params[0]
           && d.host_server_id === params[1]
           && d.host_session_key === params[2]
@@ -259,7 +307,7 @@ function createFakeAutoSyncDb(nowMs: number) {
         if (existing) {
           existing.dismissed_at = Number(params[5]);
         } else {
-          dismissals.push({
+          dStore.push({
             user_id: String(params[0]),
             host_server_id: String(params[1]),
             host_session_key: String(params[2]),
@@ -271,25 +319,29 @@ function createFakeAutoSyncDb(nowMs: number) {
         return [] as T[];
       }
       if (s.startsWith('DELETE FROM quick_collab_agent_dismissals')) {
-        const idx = dismissals.findIndex((d) => (
+        if (failNextDismissalDelete) {
+          failNextDismissalDelete = false;
+          throw new Error('simulated dismissal clear failure');
+        }
+        const idx = dStore.findIndex((d) => (
           d.user_id === params[0]
           && d.host_server_id === params[1]
           && d.host_session_key === params[2]
           && d.target_server_id === params[3]
           && d.target_session_key === params[4]
         ));
-        if (idx !== -1) dismissals.splice(idx, 1);
+        if (idx !== -1) dStore.splice(idx, 1);
         return [] as T[];
       }
     }
     if (s.startsWith('SELECT COUNT(*) AS cnt FROM quick_collab_agents')) {
-      const cnt = agents.filter(
+      const cnt = aStore.filter(
         (r) => r.user_id === params[0] && r.host_server_id === params[1] && r.host_session_key === params[2],
       ).length;
       return [{ cnt }] as T[];
     }
     if (s.startsWith('SELECT target_server_id, target_session_key')) {
-      return agents
+      return aStore
         .filter((r) => r.user_id === params[0] && r.host_server_id === params[1] && r.host_session_key === params[2])
         .map((r) => ({
           target_server_id: r.target_server_id,
@@ -298,25 +350,25 @@ function createFakeAutoSyncDb(nowMs: number) {
         })) as T[];
     }
     if (s.startsWith('DELETE FROM quick_collab_agents')) {
-      const idx = agents.findIndex((r) => (
+      const idx = aStore.findIndex((r) => (
         r.id === params[0]
         && r.user_id === params[1]
         && (params.length < 4 || (r.host_server_id === params[2] && r.host_session_key === params[3]))
       ));
       if (idx === -1) return [] as T[];
-      const [removed] = agents.splice(idx, 1);
+      const [removed] = aStore.splice(idx, 1);
       return [removed!] as T[];
     }
     if (s.startsWith('SELECT ') && s.includes('FROM quick_collab_agents WHERE id = $1 AND user_id = $2 AND host_server_id = $3 AND host_session_key = $4')) {
-      return agents.filter(
+      return aStore.filter(
         (r) => r.id === params[0] && r.user_id === params[1] && r.host_server_id === params[2] && r.host_session_key === params[3],
       ) as T[];
     }
     if (s.startsWith('SELECT ') && s.includes('FROM quick_collab_agents WHERE id = $1 AND user_id = $2')) {
-      return agents.filter((r) => r.id === params[0] && r.user_id === params[1]) as T[];
+      return aStore.filter((r) => r.id === params[0] && r.user_id === params[1]) as T[];
     }
     if (s.startsWith('SELECT ') && s.includes('FROM quick_collab_agents WHERE user_id = $1 AND host_server_id = $2 AND host_session_key = $3 AND target_server_id = $4 AND target_session_key = $5')) {
-      return agents.filter((r) => (
+      return aStore.filter((r) => (
         r.user_id === params[0]
         && r.host_server_id === params[1]
         && r.host_session_key === params[2]
@@ -325,7 +377,7 @@ function createFakeAutoSyncDb(nowMs: number) {
       )) as T[];
     }
     if (s.startsWith('SELECT ') && s.includes('FROM quick_collab_agents WHERE user_id = $1 AND host_server_id = $2 AND host_session_key = $3')) {
-      return agents
+      return aStore
         .filter((r) => r.user_id === params[0] && r.host_server_id === params[1] && r.host_session_key === params[2])
         .sort((a, b) => a.sort_order - b.sort_order || a.created_at - b.created_at) as T[];
     }
@@ -336,13 +388,24 @@ function createFakeAutoSyncDb(nowMs: number) {
       // Enforce MAX_AGENTS_PER_WINDOW guard when present ($12)
       if (params.length >= 12) {
         const max = Number(params[11]);
-        const currentCount = agents.filter(
+        const currentCount = aStore.filter(
           (r) => r.user_id === params[1] && r.host_server_id === params[2] && r.host_session_key === params[3],
         ).length;
         if (currentCount >= max) return [] as T[];
       }
+      // Enforce NOT EXISTS dismissal guard when present in SQL
+      if (s.includes('NOT EXISTS') && s.includes('quick_collab_agent_dismissals')) {
+        const isDismissed = dStore.some((d) => (
+          d.user_id === params[1]
+          && d.host_server_id === params[2]
+          && d.host_session_key === params[3]
+          && d.target_server_id === params[4]
+          && d.target_session_key === params[5]
+        ));
+        if (isDismissed) return [] as T[];
+      }
       // Enforce UNIQUE (user_id, host_server_id, host_session_key, target_server_id, target_session_key) ON CONFLICT DO NOTHING
-      const duplicate = agents.some((r) => (
+      const duplicate = aStore.some((r) => (
         r.user_id === params[1]
         && r.host_server_id === params[2]
         && r.host_session_key === params[3]
@@ -364,11 +427,11 @@ function createFakeAutoSyncDb(nowMs: number) {
         created_at: Number(params[10]),
         updated_at: Number(params[10]),
       };
-      agents.push(row);
+      aStore.push(row);
       return [row] as T[];
     }
     if (s.startsWith('UPDATE quick_collab_agents SET custom_alias = $1, target_session_id = COALESCE')) {
-      const row = agents.find((r) => r.id === params[3]);
+      const row = aStore.find((r) => r.id === params[3]);
       if (!row) return [] as T[];
       row.custom_alias = params[0] as string | null;
       if (params[1] != null) row.target_session_id = String(params[1]);
@@ -379,7 +442,7 @@ function createFakeAutoSyncDb(nowMs: number) {
   }
 
   const db = {
-    query,
+    query: (sql: string, params: unknown[] = []) => query(sql, params),
     async queryOne<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T | null> {
       const rows = await query<T>(sql, params);
       return rows[0] ?? null;
@@ -389,7 +452,51 @@ function createFakeAutoSyncDb(nowMs: number) {
       return 1;
     },
     async transaction<T>(fn: (tx: Database) => Promise<T>): Promise<T> {
-      return fn(db);
+      // Snapshot & rollback semantics matching PostgreSQL READ COMMITTED + advisory locks.
+      const staged = {
+        agents: agents.map((r) => ({ ...r })),
+        dismissals: dismissals.map((d) => ({ ...d })),
+        releases: [] as Array<() => void>,
+      };
+      const txQuery = async <R = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<R[]> => {
+        const s = sql.replace(/\s+/g, ' ').trim();
+        if (s.includes('pg_advisory_xact_lock')) {
+          const release = await acquireFakeLock(String(params[0] ?? ''));
+          staged.releases.push(release);
+          // Re-snapshot committed state AFTER acquiring the advisory lock (PostgreSQL READ COMMITTED behavior).
+          staged.agents = agents.map((r) => ({ ...r }));
+          staged.dismissals = dismissals.map((d) => ({ ...d }));
+          return [{ pg_advisory_xact_lock: '' }] as R[];
+        }
+        return query<R>(sql, params, staged);
+      };
+      const txDb = {
+        query: txQuery,
+        async queryOne<R = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<R | null> {
+          const rows = await txQuery<R>(sql, params);
+          return rows[0] ?? null;
+        },
+        async execute(sql: string, params: unknown[] = []): Promise<number> {
+          await txQuery(sql, params);
+          return 1;
+        },
+        async transaction<R>(inner: (t: Database) => Promise<R>): Promise<R> {
+          return inner(txDb);
+        },
+      } as unknown as Database;
+      try {
+        const res = await fn(txDb);
+        // Commit staged rows atomically before releasing lock.
+        agents.length = 0;
+        agents.push(...staged.agents);
+        dismissals.length = 0;
+        dismissals.push(...staged.dismissals);
+        return res;
+      } finally {
+        for (const release of staged.releases) {
+          release();
+        }
+      }
     },
   } as unknown as Database;
 
@@ -403,6 +510,25 @@ function createFakeAutoSyncDb(nowMs: number) {
     shares,
     setInsertYield(enabled: boolean) {
       inFlightYieldCount = enabled ? 1 : 0;
+    },
+    setFailNextDismissalInsert(val: boolean) {
+      failNextDismissalInsert = val;
+    },
+    setFailNextDismissalDelete(val: boolean) {
+      failNextDismissalDelete = val;
+    },
+    setOnAfterDiscoveryHook(fn: (() => Promise<void>) | null) {
+      onAfterDiscoveryHook = fn;
+    },
+    getLockAcquireCount() {
+      return lockAcquireCount;
+    },
+    async runDiscoveryHookIfSet() {
+      if (onAfterDiscoveryHook) {
+        const fn = onAfterDiscoveryHook;
+        onAfterDiscoveryHook = null;
+        await fn();
+      }
     },
   };
 }
@@ -768,5 +894,196 @@ describe('Quick-Collab auto same-project main-session sync & dismissal memory', 
     expect(sql).toContain('PRIMARY KEY (user_id, host_server_id, host_session_key, target_server_id, target_session_key)');
     expect(sql).toContain('NOT i.indisvalid');
     expect(sql).toContain('CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_quick_collab_agent_dismissals_host');
+  });
+
+  it('rolls back DELETE when dismissal write fails and rolls back manual re-add when dismissal clear fails', async () => {
+    // Seed initial auto-added agents
+    const initRes = await app.request(
+      `${QUICK_COLLAB_API_PATH}/agents?hostServerId=srv-1&hostSessionKey=deck_cd_brain`,
+      { headers: { Authorization: `Bearer ${jwtU1}` } },
+      env,
+    );
+    expect(initRes.status).toBe(200);
+    const initial = (await initRes.json() as { agents: Array<{ id: string; targetServerId: string }> }).agents;
+    const srv2Agent = initial.find((a) => a.targetServerId === 'srv-2')!;
+    const broadcastsBefore = broadcasts.length;
+
+    // 1. Force dismissal insert failure on DELETE /agents/:id -> agent row MUST remain committed!
+    fake.setFailNextDismissalInsert(true);
+    const failedDel = await app.request(
+      `${QUICK_COLLAB_API_PATH}/agents/${srv2Agent.id}`,
+      { method: 'DELETE', headers: { Authorization: `Bearer ${jwtU1}` } },
+      env,
+    );
+    expect(failedDel.status).toBe(500);
+    expect(fake.agents.some((a) => a.id === srv2Agent.id)).toBe(true);
+    expect(fake.dismissals).toHaveLength(0);
+    expect(broadcasts).toHaveLength(broadcastsBefore);
+
+    // 2. Force dismissal insert failure on POST /mcp/remove -> agent row MUST remain committed!
+    fake.setFailNextDismissalInsert(true);
+    const failedMcpDel = await app.request(
+      `${QUICK_COLLAB_API_PATH}/mcp/remove`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer tok-1',
+          'Content-Type': 'application/json',
+          [SERVER_ID_HEADER]: 'srv-1',
+        },
+        body: JSON.stringify({
+          hostSessionKey: 'deck_cd_brain',
+          targetServerId: 'srv-2',
+          targetSessionKey: 'deck_cd_brain',
+        }),
+      },
+      env,
+    );
+    expect(failedMcpDel.status).toBe(500);
+    expect(fake.agents.some((a) => a.id === srv2Agent.id)).toBe(true);
+    expect(fake.dismissals).toHaveLength(0);
+
+    // 3. Real delete succeeds atomically, then force dismissal clear failure on manual re-add -> insert rolls back!
+    const okDel = await app.request(
+      `${QUICK_COLLAB_API_PATH}/agents/${srv2Agent.id}`,
+      { method: 'DELETE', headers: { Authorization: `Bearer ${jwtU1}` } },
+      env,
+    );
+    expect(okDel.status).toBe(200);
+    expect(fake.dismissals.some((d) => d.target_server_id === 'srv-2')).toBe(true);
+
+    fake.setFailNextDismissalDelete(true);
+    const failedReAdd = await app.request(
+      `${QUICK_COLLAB_API_PATH}/agents`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${jwtU1}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          hostServerId: 'srv-1',
+          hostSessionKey: 'deck_cd_brain',
+          targetServerId: 'srv-2',
+          targetSessionKey: 'deck_cd_brain',
+        }),
+      },
+      env,
+    );
+    expect(failedReAdd.status).toBe(500);
+    expect(fake.agents.some((a) => a.target_server_id === 'srv-2')).toBe(false);
+    expect(fake.dismissals.some((d) => d.target_server_id === 'srv-2')).toBe(true);
+  });
+
+  it('prevents concurrent GET /agents from re-adding a target deleted between discovery and locked write', async () => {
+    // Pre-add srv-1:deck_cd2_brain and srv-2:deck_cd_brain, then delete srv-2 right after GET discovery finishes
+    const init = await app.request(
+      `${QUICK_COLLAB_API_PATH}/agents?hostServerId=srv-1&hostSessionKey=deck_cd_brain`,
+      { headers: { Authorization: `Bearer ${jwtU1}` } },
+      env,
+    );
+    expect(init.status).toBe(200);
+    const initial = (await init.json() as { agents: Array<{ id: string; targetServerId: string }> }).agents;
+    const srv2Agent = initial.find((a) => a.targetServerId === 'srv-2')!;
+    // Remove srv-2 directly in DB as if it existed pre-GET; schedule DELETE right after discovery hook fires
+    const srv2Idx = fake.agents.findIndex((a) => a.id === srv2Agent.id);
+    expect(srv2Idx).toBeGreaterThanOrEqual(0);
+
+    fake.setOnAfterDiscoveryHook(async () => {
+      const delRes = await app.request(
+        `${QUICK_COLLAB_API_PATH}/agents/${srv2Agent.id}`,
+        { method: 'DELETE', headers: { Authorization: `Bearer ${jwtU1}` } },
+        env,
+      );
+      expect(delRes.status).toBe(200);
+    });
+
+    const getRes = await app.request(
+      `${QUICK_COLLAB_API_PATH}/agents?hostServerId=srv-1&hostSessionKey=deck_cd_brain`,
+      { headers: { Authorization: `Bearer ${jwtU1}` } },
+      env,
+    );
+    expect(getRes.status).toBe(200);
+    const agentsAfter = (await getRes.json() as { agents: Array<{ targetServerId: string; targetSessionKey: string }> }).agents;
+    expect(agentsAfter.some((a) => a.targetServerId === 'srv-2')).toBe(false);
+    expect(fake.dismissals.some((d) => d.target_server_id === 'srv-2')).toBe(true);
+    expect(fake.getLockAcquireCount()).toBeGreaterThanOrEqual(2);
+  });
+
+  it('serializes the 50th slot between concurrent auto-sync and manual add for both different and identical targets without exceeding cap or throwing 500', async () => {
+    // Fill 49 existing manual rows
+    for (let i = 0; i < QUICK_COLLAB_LIMITS.MAX_AGENTS_PER_WINDOW - 1; i++) {
+      fake.agents.push({
+        id: `qca_m_${i}`,
+        user_id: 'u-1',
+        host_server_id: 'srv-1',
+        host_session_key: 'deck_cd_brain',
+        target_server_id: 'srv-manual',
+        target_session_key: `deck_m${i}_brain`,
+        target_session_id: null,
+        target_kind: 'main',
+        custom_alias: `Keep-${i}`,
+        sort_order: i,
+        created_at: nowMs - 1000 + i,
+        updated_at: nowMs - 1000 + i,
+      });
+    }
+
+    // 1. Different targets: auto-sync wants srv-1:deck_cd2_brain while manual POST /agents adds srv-1:deck_ops_brain
+    fake.setOnAfterDiscoveryHook(async () => {
+      const manualRes = await app.request(
+        `${QUICK_COLLAB_API_PATH}/agents`,
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${jwtU1}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            hostServerId: 'srv-1',
+            hostSessionKey: 'deck_cd_brain',
+            targetServerId: 'srv-1',
+            targetSessionKey: 'deck_ops_brain',
+            customAlias: 'OpsAlias',
+          }),
+        },
+        env,
+      );
+      expect(manualRes.status).toBe(201);
+    });
+    const autoDiffRes = await app.request(
+      `${QUICK_COLLAB_API_PATH}/agents?hostServerId=srv-1&hostSessionKey=deck_cd_brain`,
+      { headers: { Authorization: `Bearer ${jwtU1}` } },
+      env,
+    );
+    expect(autoDiffRes.status).toBe(200);
+    expect(fake.agents).toHaveLength(QUICK_COLLAB_LIMITS.MAX_AGENTS_PER_WINDOW);
+    expect(fake.agents.find((a) => a.target_session_key === 'deck_ops_brain')?.custom_alias).toBe('OpsAlias');
+    expect(fake.agents.find((a) => a.target_session_key === 'deck_cd2_brain')).toBeUndefined();
+    expect(fake.agents[0]?.custom_alias).toBe('Keep-0');
+
+    // 2. Same target race: remove ops, keep 49 rows, race auto-sync & manual POST /agents on srv-1:deck_cd2_brain
+    fake.agents.pop();
+    expect(fake.agents).toHaveLength(QUICK_COLLAB_LIMITS.MAX_AGENTS_PER_WINDOW - 1);
+    const [autoSame, manualSame] = await Promise.all([
+      app.request(
+        `${QUICK_COLLAB_API_PATH}/agents?hostServerId=srv-1&hostSessionKey=deck_cd_brain`,
+        { headers: { Authorization: `Bearer ${jwtU1}` } },
+        env,
+      ),
+      app.request(
+        `${QUICK_COLLAB_API_PATH}/agents`,
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${jwtU1}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            hostServerId: 'srv-1',
+            hostSessionKey: 'deck_cd_brain',
+            targetServerId: 'srv-1',
+            targetSessionKey: 'deck_cd2_brain',
+            customAlias: 'PinnedAlias',
+          }),
+        },
+        env,
+      ),
+    ]);
+    expect(autoSame.status).toBe(200);
+    expect([200, 201]).toContain(manualSame.status);
+    expect(fake.agents).toHaveLength(QUICK_COLLAB_LIMITS.MAX_AGENTS_PER_WINDOW);
+    expect(fake.agents.find((a) => a.target_session_key === 'deck_cd2_brain')?.custom_alias).toBe('PinnedAlias');
   });
 });
