@@ -232,14 +232,28 @@ public final class MobileAssistantAlarmHelper {
     }
 
     public static JSONObject listAlarms(MobileAssistantStore store, @Nullable JSONObject payload) {
-        if (!store.isCapabilityEnabled(MobileAssistantStore.CAP_ALARM)) {
+        return listAlarms(store, payload, store.getActiveScope(), store.currentAccountGeneration());
+    }
+
+    public static JSONObject listAlarms(
+            MobileAssistantStore store,
+            @Nullable JSONObject payload,
+            @Nullable String expectedScope,
+            long expectedGen) {
+        if (!store.isAccountMatching(expectedScope, expectedGen)) {
+            return MobileAssistantStore.skipReportErrorResult(
+                    MobileAssistantStore.ERROR_ACCOUNT_MISMATCH,
+                    "Account changed before listing alarms."
+            );
+        }
+        if (!store.isCapabilityEnabled(MobileAssistantStore.CAP_ALARM, expectedScope, expectedGen)) {
             return MobileAssistantStore.errorResult(
                     MobileAssistantStore.ERROR_CAPABILITY_DISABLED,
                     "Alarm capability is turned off."
             );
         }
         int limit = MobileAssistantStore.clampListLimit(payload);
-        JSONArray stored = store.loadAlarms();
+        JSONArray stored = store.loadAlarmsForScope(expectedScope);
         List<JSONObject> sorted = new ArrayList<>();
         for (int i = 0; i < stored.length(); i++) {
             JSONObject obj = stored.optJSONObject(i);
@@ -256,7 +270,22 @@ public final class MobileAssistantAlarmHelper {
     }
 
     public static JSONObject createAlarm(Context context, MobileAssistantStore store, @Nullable JSONObject payload) {
-        if (!store.isCapabilityEnabled(MobileAssistantStore.CAP_ALARM)) {
+        return createAlarm(context, store, payload, store.getActiveScope(), store.currentAccountGeneration());
+    }
+
+    public static JSONObject createAlarm(
+            Context context,
+            MobileAssistantStore store,
+            @Nullable JSONObject payload,
+            @Nullable String expectedScope,
+            long expectedGen) {
+        if (!store.isAccountMatching(expectedScope, expectedGen)) {
+            return MobileAssistantStore.skipReportErrorResult(
+                    MobileAssistantStore.ERROR_ACCOUNT_MISMATCH,
+                    "Account changed before creating alarm."
+            );
+        }
+        if (!store.isCapabilityEnabled(MobileAssistantStore.CAP_ALARM, expectedScope, expectedGen)) {
             return MobileAssistantStore.errorResult(
                     MobileAssistantStore.ERROR_CAPABILITY_DISABLED,
                     "Alarm capability is turned off."
@@ -270,20 +299,13 @@ public final class MobileAssistantAlarmHelper {
                     "Invalid alarm parameters."
             );
         }
-        String scope = store.getActiveScope();
-        if (scope == null) {
-            return MobileAssistantStore.errorResult(
-                    MobileAssistantStore.ERROR_ACCOUNT_MISMATCH,
-                    "No active account bound."
-            );
-        }
         try {
-            record.put("accountScope", scope);
+            record.put("accountScope", expectedScope);
         } catch (JSONException ignored) {
         }
 
         final boolean[] capacityExceeded = { false };
-        store.mutateAlarms(current -> {
+        MobileAssistantStore.MutationResult mutation = store.mutateAlarmsScoped(expectedScope, expectedGen, current -> {
             if (current.length() >= MobileAssistantStore.MAX_STORED_ITEMS) {
                 capacityExceeded[0] = true;
                 return null;
@@ -291,6 +313,12 @@ public final class MobileAssistantAlarmHelper {
             current.put(record);
             return current;
         });
+        if (mutation.scopeMismatch) {
+            return MobileAssistantStore.skipReportErrorResult(
+                    MobileAssistantStore.ERROR_ACCOUNT_MISMATCH,
+                    "Account changed while creating alarm."
+            );
+        }
         if (capacityExceeded[0]) {
             return MobileAssistantStore.errorResult(
                     MobileAssistantStore.ERROR_LIMIT_REACHED,
@@ -298,8 +326,14 @@ public final class MobileAssistantAlarmHelper {
             );
         }
 
+        if (!store.isAccountMatching(expectedScope, expectedGen)) {
+            return MobileAssistantStore.skipReportErrorResult(
+                    MobileAssistantStore.ERROR_ACCOUNT_MISMATCH,
+                    "Account changed before scheduling alarm."
+            );
+        }
         long fireAtMs = record.optLong("fireAtMs", 0L);
-        String mode = scheduleAlarmIntent(context, record.optString("id"), record.optString("label"), fireAtMs, scope);
+        String mode = scheduleAlarmIntent(context, record.optString("id"), record.optString("label"), fireAtMs, expectedScope);
         try {
             record.put("scheduleMode", mode);
         } catch (JSONException ignored) {
@@ -308,7 +342,22 @@ public final class MobileAssistantAlarmHelper {
     }
 
     public static JSONObject cancelAlarm(Context context, MobileAssistantStore store, @Nullable JSONObject payload) {
-        if (!store.isCapabilityEnabled(MobileAssistantStore.CAP_ALARM)) {
+        return cancelAlarm(context, store, payload, store.getActiveScope(), store.currentAccountGeneration());
+    }
+
+    public static JSONObject cancelAlarm(
+            Context context,
+            MobileAssistantStore store,
+            @Nullable JSONObject payload,
+            @Nullable String expectedScope,
+            long expectedGen) {
+        if (!store.isAccountMatching(expectedScope, expectedGen)) {
+            return MobileAssistantStore.skipReportErrorResult(
+                    MobileAssistantStore.ERROR_ACCOUNT_MISMATCH,
+                    "Account changed before cancelling alarm."
+            );
+        }
+        if (!store.isCapabilityEnabled(MobileAssistantStore.CAP_ALARM, expectedScope, expectedGen)) {
             return MobileAssistantStore.errorResult(
                     MobileAssistantStore.ERROR_CAPABILITY_DISABLED,
                     "Alarm capability is turned off."
@@ -323,9 +372,8 @@ public final class MobileAssistantAlarmHelper {
             );
         }
 
-        String scope = store.getActiveScope();
         List<String> removedIds = new ArrayList<>();
-        store.mutateAlarms(list -> {
+        MobileAssistantStore.MutationResult mutation = store.mutateAlarmsScoped(expectedScope, expectedGen, list -> {
             JSONArray kept = new JSONArray();
             for (int i = 0; i < list.length(); i++) {
                 JSONObject obj = list.optJSONObject(i);
@@ -339,8 +387,14 @@ public final class MobileAssistantAlarmHelper {
             }
             return removedIds.isEmpty() ? null : kept;
         });
+        if (mutation.scopeMismatch) {
+            return MobileAssistantStore.skipReportErrorResult(
+                    MobileAssistantStore.ERROR_ACCOUNT_MISMATCH,
+                    "Account changed while cancelling alarm."
+            );
+        }
         for (String id : removedIds) {
-            cancelAlarmIntent(context, id, scope);
+            cancelAlarmIntent(context, id, expectedScope);
         }
         int removed = removedIds.size();
         if (removed == 0 && !cancelAll) {
@@ -447,13 +501,14 @@ public final class MobileAssistantAlarmHelper {
 
     public static void rescheduleAll(Context context) {
         MobileAssistantStore store = new MobileAssistantStore(context);
+        long expectedGen = store.currentAccountGeneration();
         String activeScope = store.getActiveScope();
         if (activeScope == null || activeScope.isEmpty()) return;
         long nowMs = System.currentTimeMillis();
 
         // Reschedule active account's alarms atomically.
         List<JSONObject> toScheduleAlarms = new ArrayList<>();
-        store.mutateAlarms(alarms -> {
+        MobileAssistantStore.MutationResult mutation = store.mutateAlarmsScoped(activeScope, expectedGen, alarms -> {
             JSONArray keptAlarms = new JSONArray();
             for (int i = 0; i < alarms.length(); i++) {
                 JSONObject obj = alarms.optJSONObject(i);
@@ -486,7 +541,9 @@ public final class MobileAssistantAlarmHelper {
             }
             return keptAlarms;
         });
+        if (mutation.scopeMismatch) return;
         for (JSONObject obj : toScheduleAlarms) {
+            if (!store.isAccountMatching(activeScope, expectedGen)) return;
             scheduleAlarmIntent(
                     context,
                     obj.optString("id", ""),
@@ -499,6 +556,7 @@ public final class MobileAssistantAlarmHelper {
         // Reschedule active account's incomplete reminders with future due times.
         JSONArray reminders = store.loadRemindersForScope(activeScope);
         for (int i = 0; i < reminders.length(); i++) {
+            if (!store.isAccountMatching(activeScope, expectedGen)) return;
             JSONObject rem = reminders.optJSONObject(i);
             if (rem == null || rem.optBoolean("completed", false)) continue;
             long dueAtMs = rem.optLong("dueAtMs", 0L);

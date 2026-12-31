@@ -74,7 +74,8 @@ public final class MobileAssistantAlarmReceiver extends BroadcastReceiver {
         if (id == null || id.isEmpty()) return;
 
         MobileAssistantStore store = new MobileAssistantStore(context);
-        if (!isScopeActive(store, intentScope)) {
+        long expectedGen = store.currentAccountGeneration();
+        if (!store.isAccountMatching(intentScope, expectedGen)) {
             return;
         }
 
@@ -122,7 +123,7 @@ public final class MobileAssistantAlarmReceiver extends BroadcastReceiver {
         final long[] nextFireOut = { 0L };
         final String finalLabel = label;
         long nowMs = System.currentTimeMillis();
-        store.mutateAlarms(list -> {
+        MobileAssistantStore.MutationResult mutation = store.mutateAlarmsScoped(intentScope, expectedGen, list -> {
             JSONArray updated = new JSONArray();
             for (int i = 0; i < list.length(); i++) {
                 JSONObject obj = list.optJSONObject(i);
@@ -151,7 +152,7 @@ public final class MobileAssistantAlarmReceiver extends BroadcastReceiver {
             }
             return updated;
         });
-        if (nextFireOut[0] > 0L && isScopeActive(store, intentScope)) {
+        if (!mutation.scopeMismatch && nextFireOut[0] > 0L && store.isAccountMatching(intentScope, expectedGen)) {
             MobileAssistantAlarmHelper.scheduleAlarmIntent(context, id, finalLabel, nextFireOut[0], intentScope);
         }
     }
@@ -163,7 +164,8 @@ public final class MobileAssistantAlarmReceiver extends BroadcastReceiver {
         String intentScope = intent.getStringExtra(EXTRA_ACCOUNT_SCOPE);
         if (id == null || id.isEmpty()) return;
         MobileAssistantStore store = new MobileAssistantStore(context);
-        if (!isScopeActive(store, intentScope)) {
+        long expectedGen = store.currentAccountGeneration();
+        if (!store.isAccountMatching(intentScope, expectedGen)) {
             return;
         }
         long nextFire = System.currentTimeMillis() + MobileAssistantAlarmHelper.SNOOZE_DURATION_MS;
@@ -178,7 +180,8 @@ public final class MobileAssistantAlarmReceiver extends BroadcastReceiver {
         if (label == null || label.isEmpty()) label = "IM.codes Reminder";
 
         MobileAssistantStore store = new MobileAssistantStore(context);
-        if (!isScopeActive(store, intentScope)) {
+        long expectedGen = store.currentAccountGeneration();
+        if (!store.isAccountMatching(intentScope, expectedGen)) {
             return;
         }
 
@@ -212,14 +215,15 @@ public final class MobileAssistantAlarmReceiver extends BroadcastReceiver {
         String intentScope = intent.getStringExtra(EXTRA_ACCOUNT_SCOPE);
         if (id == null || id.isEmpty()) return;
         MobileAssistantStore store = new MobileAssistantStore(context);
-        if (!isScopeActive(store, intentScope)) {
+        long expectedGen = store.currentAccountGeneration();
+        if (!store.isAccountMatching(intentScope, expectedGen)) {
             return;
         }
         try {
             JSONObject payload = new JSONObject();
             payload.put("id", id);
             payload.put("completed", true);
-            MobileAssistantCalendarHelper.completeReminder(context, store, payload);
+            MobileAssistantCalendarHelper.completeReminder(context, store, payload, intentScope, expectedGen);
         } catch (JSONException ignored) {
         }
     }

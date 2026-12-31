@@ -65,7 +65,22 @@ public final class MobileAssistantLocationHelper {
     }
 
     public static JSONObject getCurrentLocation(Context context, MobileAssistantStore store, long timeoutMs) {
-        if (!store.isCapabilityEnabled(MobileAssistantStore.CAP_LOCATION)) {
+        return getCurrentLocation(context, store, timeoutMs, store.getActiveScope(), store.currentAccountGeneration());
+    }
+
+    public static JSONObject getCurrentLocation(
+            Context context,
+            MobileAssistantStore store,
+            long timeoutMs,
+            @Nullable String expectedScope,
+            long expectedGen) {
+        if (!store.isAccountMatching(expectedScope, expectedGen)) {
+            return MobileAssistantStore.skipReportErrorResult(
+                    MobileAssistantStore.ERROR_ACCOUNT_MISMATCH,
+                    "Account changed before reading location."
+            );
+        }
+        if (!store.isCapabilityEnabled(MobileAssistantStore.CAP_LOCATION, expectedScope, expectedGen)) {
             return MobileAssistantStore.errorResult(
                     MobileAssistantStore.ERROR_CAPABILITY_DISABLED,
                     "Location capability is turned off."
@@ -85,25 +100,27 @@ public final class MobileAssistantLocationHelper {
             );
         }
 
-        long capturedGen = store.currentAccountGeneration();
-        MobileAssistantStore.AuthCredentials auth = store.loadAuth();
-        String capturedScope = auth != null ? auth.scopeKey() : store.getActiveScope();
-
         Location fresh = requestSingleFix(lm, context, Math.max(1_500L, Math.min(10_000L, timeoutMs)));
+        if (!store.isAccountMatching(expectedScope, expectedGen)) {
+            return MobileAssistantStore.skipReportErrorResult(
+                    MobileAssistantStore.ERROR_ACCOUNT_MISMATCH,
+                    "Account changed while acquiring location."
+            );
+        }
         if (fresh == null) {
             fresh = findBestLastKnown(lm);
         }
         if (fresh != null) {
             JSONObject snapshot = toWireSnapshot(fresh);
-            if (capturedGen == store.currentAccountGeneration()
-                    && store.isCapabilityEnabled(MobileAssistantStore.CAP_LOCATION)
+            if (store.isAccountMatching(expectedScope, expectedGen)
+                    && store.isCapabilityEnabled(MobileAssistantStore.CAP_LOCATION, expectedScope, expectedGen)
                     && hasForegroundLocationPermission(context)) {
-                store.saveCachedLocation(snapshot, capturedScope, capturedGen);
+                store.saveCachedLocation(snapshot, expectedScope, expectedGen);
             }
             return MobileAssistantStore.okResult(snapshot);
         }
 
-        JSONObject cached = store.loadCachedLocation(capturedScope);
+        JSONObject cached = store.loadCachedLocation(expectedScope);
         if (cached != null) {
             return MobileAssistantStore.okResult(cached);
         }

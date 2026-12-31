@@ -3,15 +3,19 @@ package com.im.codes;
 import android.Manifest;
 import android.app.AlarmManager;
 import android.app.PendingIntent;
+import android.content.ContentProviderOperation;
+import android.content.ContentProviderResult;
 import android.content.ContentResolver;
 import android.content.ContentUris;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
+import android.content.OperationApplicationException;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
+import android.os.RemoteException;
 import android.provider.CalendarContract;
 import android.util.Log;
 
@@ -54,7 +58,22 @@ public final class MobileAssistantCalendarHelper {
     // ── Calendar Events ──────────────────────────────────────────────────────
 
     public static JSONObject listEvents(Context context, MobileAssistantStore store, @Nullable JSONObject payload) {
-        if (!store.isCapabilityEnabled(MobileAssistantStore.CAP_CALENDAR)) {
+        return listEvents(context, store, payload, store.getActiveScope(), store.currentAccountGeneration());
+    }
+
+    public static JSONObject listEvents(
+            Context context,
+            MobileAssistantStore store,
+            @Nullable JSONObject payload,
+            @Nullable String expectedScope,
+            long expectedGen) {
+        if (!store.isAccountMatching(expectedScope, expectedGen)) {
+            return MobileAssistantStore.skipReportErrorResult(
+                    MobileAssistantStore.ERROR_ACCOUNT_MISMATCH,
+                    "Account changed before listing calendar events."
+            );
+        }
+        if (!store.isCapabilityEnabled(MobileAssistantStore.CAP_CALENDAR, expectedScope, expectedGen)) {
             return MobileAssistantStore.errorResult(
                     MobileAssistantStore.ERROR_CAPABILITY_DISABLED,
                     "Calendar capability is turned off."
@@ -138,7 +157,22 @@ public final class MobileAssistantCalendarHelper {
     }
 
     public static JSONObject createEvent(Context context, MobileAssistantStore store, @Nullable JSONObject payload) {
-        if (!store.isCapabilityEnabled(MobileAssistantStore.CAP_CALENDAR)) {
+        return createEvent(context, store, payload, store.getActiveScope(), store.currentAccountGeneration());
+    }
+
+    public static JSONObject createEvent(
+            Context context,
+            MobileAssistantStore store,
+            @Nullable JSONObject payload,
+            @Nullable String expectedScope,
+            long expectedGen) {
+        if (!store.isAccountMatching(expectedScope, expectedGen)) {
+            return MobileAssistantStore.skipReportErrorResult(
+                    MobileAssistantStore.ERROR_ACCOUNT_MISMATCH,
+                    "Account changed before creating calendar event."
+            );
+        }
+        if (!store.isCapabilityEnabled(MobileAssistantStore.CAP_CALENDAR, expectedScope, expectedGen)) {
             return MobileAssistantStore.errorResult(
                     MobileAssistantStore.ERROR_CAPABILITY_DISABLED,
                     "Calendar capability is turned off."
@@ -206,18 +240,33 @@ public final class MobileAssistantCalendarHelper {
             if (location != null) values.put(CalendarContract.Events.EVENT_LOCATION, location);
             if (notes != null) values.put(CalendarContract.Events.DESCRIPTION, notes);
 
-            Uri created = cr.insert(CalendarContract.Events.CONTENT_URI, values);
-            if (created == null) {
-                return MobileAssistantStore.errorResult(MobileAssistantStore.ERROR_EXECUTION_FAILED, "Insert failed.");
+            if (!store.isAccountMatching(expectedScope, expectedGen)) {
+                return MobileAssistantStore.skipReportErrorResult(
+                        MobileAssistantStore.ERROR_ACCOUNT_MISMATCH,
+                        "Account changed before inserting calendar event."
+                );
             }
-            long eventId = ContentUris.parseId(created);
+            ArrayList<ContentProviderOperation> ops = new ArrayList<>();
+            ops.add(ContentProviderOperation.newInsert(CalendarContract.Events.CONTENT_URI)
+                    .withValues(values)
+                    .build());
             if (alarmOffsetMinutes != null) {
                 ContentValues remVals = new ContentValues();
-                remVals.put(CalendarContract.Reminders.EVENT_ID, eventId);
                 remVals.put(CalendarContract.Reminders.MINUTES, Math.abs(alarmOffsetMinutes));
                 remVals.put(CalendarContract.Reminders.METHOD, CalendarContract.Reminders.METHOD_ALERT);
-                cr.insert(CalendarContract.Reminders.CONTENT_URI, remVals);
+                ops.add(ContentProviderOperation.newInsert(CalendarContract.Reminders.CONTENT_URI)
+                        .withValueBackReference(CalendarContract.Reminders.EVENT_ID, 0)
+                        .withValues(remVals)
+                        .build());
             }
+            ContentProviderResult[] results = cr.applyBatch(CalendarContract.AUTHORITY, ops);
+            if (results == null || results.length != ops.size() || results[0] == null || results[0].uri == null) {
+                return MobileAssistantStore.errorResult(MobileAssistantStore.ERROR_EXECUTION_FAILED, "Insert failed.");
+            }
+            if (alarmOffsetMinutes != null && (results[1] == null || results[1].uri == null)) {
+                return MobileAssistantStore.errorResult(MobileAssistantStore.ERROR_EXECUTION_FAILED, "Reminder insert failed.");
+            }
+            long eventId = ContentUris.parseId(results[0].uri);
 
             JSONObject eventObj = new JSONObject();
             eventObj.put("id", String.valueOf(eventId));
@@ -241,6 +290,8 @@ public final class MobileAssistantCalendarHelper {
     public static final class CalendarUpdateSpec {
         public final String rawId;
         public final long eventId;
+        @Nullable public final Long occurrenceStartMs;
+        public final boolean isRecurringOccurrence;
         @Nullable public final String title;
         @Nullable public final Long startAtMs;
         @Nullable public final Long endAtMs;
@@ -252,6 +303,7 @@ public final class MobileAssistantCalendarHelper {
         CalendarUpdateSpec(
                 String rawId,
                 long eventId,
+                @Nullable Long occurrenceStartMs,
                 @Nullable String title,
                 @Nullable Long startAtMs,
                 @Nullable Long endAtMs,
@@ -261,6 +313,8 @@ public final class MobileAssistantCalendarHelper {
                 @Nullable Integer alarmOffsetMinutes) {
             this.rawId = rawId;
             this.eventId = eventId;
+            this.occurrenceStartMs = occurrenceStartMs;
+            this.isRecurringOccurrence = occurrenceStartMs != null;
             this.title = title;
             this.startAtMs = startAtMs;
             this.endAtMs = endAtMs;
@@ -271,20 +325,273 @@ public final class MobileAssistantCalendarHelper {
         }
     }
 
+    /** Pure-JVM snapshot of a recurring master event and any existing exception row for an occurrence. */
+    static final class CalendarMasterSnapshot {
+        final String title;
+        final long durationMs;
+        final boolean allDay;
+        final String timezone;
+        @Nullable final String location;
+        @Nullable final String notes;
+        @Nullable final Long existingExceptionEventId;
+
+        CalendarMasterSnapshot(
+                String title,
+                long durationMs,
+                boolean allDay,
+                String timezone,
+                @Nullable String location,
+                @Nullable String notes,
+                @Nullable Long existingExceptionEventId) {
+            this.title = title;
+            this.durationMs = durationMs;
+            this.allDay = allDay;
+            this.timezone = timezone;
+            this.location = location;
+            this.notes = notes;
+            this.existingExceptionEventId = existingExceptionEventId;
+        }
+    }
+
+    enum OpKind {
+        UPDATE_EVENT,
+        ASSERT_EVENT_EXISTS,
+        INSERT_EXCEPTION,
+        DELETE_REMINDERS,
+        INSERT_REMINDER
+    }
+
+    static final class PlannedOp {
+        final OpKind kind;
+        final long targetEventId;
+        @Nullable final Long originalInstanceTime;
+        final int backRefOpIndex;
+        final int expectedCount;
+        @Nullable final String title;
+        @Nullable final Long startAtMs;
+        @Nullable final Long endAtMs;
+        @Nullable final Boolean allDay;
+        @Nullable final String timezone;
+        @Nullable final String location;
+        @Nullable final String notes;
+        @Nullable final Integer alarmMinutes;
+
+        PlannedOp(
+                OpKind kind,
+                long targetEventId,
+                @Nullable Long originalInstanceTime,
+                int backRefOpIndex,
+                int expectedCount,
+                @Nullable String title,
+                @Nullable Long startAtMs,
+                @Nullable Long endAtMs,
+                @Nullable Boolean allDay,
+                @Nullable String timezone,
+                @Nullable String location,
+                @Nullable String notes,
+                @Nullable Integer alarmMinutes) {
+            this.kind = kind;
+            this.targetEventId = targetEventId;
+            this.originalInstanceTime = originalInstanceTime;
+            this.backRefOpIndex = backRefOpIndex;
+            this.expectedCount = expectedCount;
+            this.title = title;
+            this.startAtMs = startAtMs;
+            this.endAtMs = endAtMs;
+            this.allDay = allDay;
+            this.timezone = timezone;
+            this.location = location;
+            this.notes = notes;
+            this.alarmMinutes = alarmMinutes;
+        }
+
+        boolean hasEventFields() {
+            return title != null || startAtMs != null || endAtMs != null
+                    || allDay != null || location != null || notes != null;
+        }
+    }
+
+    static final class BatchOpResult {
+        final boolean hasUri;
+        final int count;
+
+        BatchOpResult(boolean hasUri, int count) {
+            this.hasUri = hasUri;
+            this.count = count;
+        }
+    }
+
+    static final class UpdateBatchResult {
+        final boolean ok;
+        @Nullable final String errorCode;
+        @Nullable final String errorMessage;
+
+        private UpdateBatchResult(boolean ok, @Nullable String errorCode, @Nullable String errorMessage) {
+            this.ok = ok;
+            this.errorCode = errorCode;
+            this.errorMessage = errorMessage;
+        }
+
+        static UpdateBatchResult success() {
+            return new UpdateBatchResult(true, null, null);
+        }
+
+        static UpdateBatchResult fail(String errorCode, String errorMessage) {
+            return new UpdateBatchResult(false, errorCode, errorMessage);
+        }
+    }
+
+    interface BatchRunner {
+        BatchOpResult[] apply(List<PlannedOp> ops) throws Exception;
+    }
+
+    @Nullable
+    static List<PlannedOp> planEventUpdate(CalendarUpdateSpec spec, @Nullable CalendarMasterSnapshot master) {
+        boolean hasEventFields = spec.title != null || spec.startAtMs != null || spec.endAtMs != null
+                || spec.allDay != null || spec.location != null || spec.notes != null;
+        List<PlannedOp> ops = new ArrayList<>();
+
+        if (spec.isRecurringOccurrence) {
+            if (master == null) {
+                return Collections.emptyList();
+            }
+            if (master.existingExceptionEventId != null) {
+                // Update ONLY the existing exception row — never touch the master series.
+                long excId = master.existingExceptionEventId;
+                ops.add(new PlannedOp(
+                        hasEventFields ? OpKind.UPDATE_EVENT : OpKind.ASSERT_EVENT_EXISTS,
+                        excId, null, -1, 1,
+                        spec.title, spec.startAtMs, spec.endAtMs, spec.allDay, null, spec.location, spec.notes, null
+                ));
+                if (spec.alarmOffsetMinutes != null) {
+                    ops.add(new PlannedOp(OpKind.DELETE_REMINDERS, excId, null, -1, 0,
+                            null, null, null, null, null, null, null, null));
+                    ops.add(new PlannedOp(OpKind.INSERT_REMINDER, excId, null, -1, 0,
+                            null, null, null, null, null, null, null, Math.abs(spec.alarmOffsetMinutes)));
+                }
+                return ops;
+            }
+            // Insert a dedicated exception event for this single occurrence only.
+            long effectiveStart = spec.startAtMs != null ? spec.startAtMs : spec.occurrenceStartMs;
+            long effectiveEnd = spec.endAtMs != null
+                    ? spec.endAtMs
+                    : (effectiveStart + Math.max(0L, master.durationMs));
+            if (effectiveEnd < effectiveStart) {
+                return null;
+            }
+            String effectiveTitle = spec.title != null ? spec.title : master.title;
+            boolean effectiveAllDay = spec.allDay != null ? spec.allDay : master.allDay;
+            String effectiveLocation = spec.location != null ? spec.location : master.location;
+            String effectiveNotes = spec.notes != null ? spec.notes : master.notes;
+            ops.add(new PlannedOp(
+                    OpKind.INSERT_EXCEPTION,
+                    spec.eventId,
+                    spec.occurrenceStartMs,
+                    -1,
+                    0,
+                    effectiveTitle,
+                    effectiveStart,
+                    effectiveEnd,
+                    effectiveAllDay,
+                    master.timezone,
+                    effectiveLocation,
+                    effectiveNotes,
+                    null
+            ));
+            if (spec.alarmOffsetMinutes != null) {
+                ops.add(new PlannedOp(
+                        OpKind.INSERT_REMINDER,
+                        -1L,
+                        null,
+                        0, // Attach reminder to the newly created exception row, never the master event.
+                        0,
+                        null, null, null, null, null, null, null,
+                        Math.abs(spec.alarmOffsetMinutes)
+                ));
+            }
+            return ops;
+        }
+
+        // Non-recurring event: atomic update (or existence assertion) + reminder replacement.
+        ops.add(new PlannedOp(
+                hasEventFields ? OpKind.UPDATE_EVENT : OpKind.ASSERT_EVENT_EXISTS,
+                spec.eventId, null, -1, 1,
+                spec.title, spec.startAtMs, spec.endAtMs, spec.allDay, null, spec.location, spec.notes, null
+        ));
+        if (spec.alarmOffsetMinutes != null) {
+            ops.add(new PlannedOp(OpKind.DELETE_REMINDERS, spec.eventId, null, -1, 0,
+                    null, null, null, null, null, null, null, null));
+            ops.add(new PlannedOp(OpKind.INSERT_REMINDER, spec.eventId, null, -1, 0,
+                    null, null, null, null, null, null, null, Math.abs(spec.alarmOffsetMinutes)));
+        }
+        return ops;
+    }
+
+    static UpdateBatchResult executeUpdatePlan(List<PlannedOp> ops, BatchRunner runner) {
+        if (ops.isEmpty()) {
+            return UpdateBatchResult.fail(MobileAssistantStore.ERROR_NOT_FOUND, "Event not found.");
+        }
+        BatchOpResult[] results;
+        try {
+            results = runner.apply(ops);
+        } catch (OperationApplicationException e) {
+            return UpdateBatchResult.fail(MobileAssistantStore.ERROR_NOT_FOUND, "Event update rolled back.");
+        } catch (Throwable t) {
+            return UpdateBatchResult.fail(
+                    MobileAssistantStore.ERROR_EXECUTION_FAILED,
+                    t.getMessage() != null ? t.getMessage() : "Calendar batch update failed."
+            );
+        }
+        if (results == null || results.length != ops.size()) {
+            return UpdateBatchResult.fail(MobileAssistantStore.ERROR_EXECUTION_FAILED, "Calendar batch returned incomplete results.");
+        }
+        for (int i = 0; i < ops.size(); i++) {
+            PlannedOp op = ops.get(i);
+            BatchOpResult res = results[i];
+            if (res == null) {
+                return UpdateBatchResult.fail(MobileAssistantStore.ERROR_EXECUTION_FAILED, "Calendar batch step returned null result.");
+            }
+            if (op.kind == OpKind.UPDATE_EVENT || op.kind == OpKind.ASSERT_EVENT_EXISTS) {
+                if (res.count < op.expectedCount) {
+                    return UpdateBatchResult.fail(MobileAssistantStore.ERROR_NOT_FOUND, "Event not found.");
+                }
+            } else if (op.kind == OpKind.INSERT_EXCEPTION || op.kind == OpKind.INSERT_REMINDER) {
+                if (!res.hasUri) {
+                    return UpdateBatchResult.fail(MobileAssistantStore.ERROR_EXECUTION_FAILED, "Calendar batch insert returned null URI.");
+                }
+            }
+        }
+        return UpdateBatchResult.success();
+    }
+
     @Nullable
     public static CalendarUpdateSpec validateEventUpdate(@Nullable JSONObject payload) {
         if (payload == null) return null;
         String rawId = MobileAssistantStore.sanitizeText(payload, "id", 256);
         if (rawId == null) return null;
         String baseIdStr = rawId;
+        Long occurrenceStartMs = null;
         int sepIdx = rawId.indexOf(OCCURRENCE_SEP);
-        if (sepIdx > 0) baseIdStr = rawId.substring(0, sepIdx);
+        if (sepIdx >= 0) {
+            if (sepIdx == 0 || rawId.indexOf(OCCURRENCE_SEP, sepIdx + OCCURRENCE_SEP.length()) >= 0) {
+                return null;
+            }
+            baseIdStr = rawId.substring(0, sepIdx);
+            String occStr = rawId.substring(sepIdx + OCCURRENCE_SEP.length());
+            try {
+                occurrenceStartMs = Long.parseLong(occStr);
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
+            if (occurrenceStartMs <= 0L) return null;
+        }
         long eventId;
         try {
             eventId = Long.parseLong(baseIdStr);
         } catch (NumberFormatException ignored) {
             return null;
         }
+        if (eventId <= 0L) return null;
 
         boolean hasField = false;
         String title = null;
@@ -340,11 +647,137 @@ public final class MobileAssistantCalendarHelper {
             hasField = true;
         }
         if (!hasField) return null;
-        return new CalendarUpdateSpec(rawId, eventId, title, startMs, endMs, allDay, location, notes, alarmOffsetMinutes);
+        return new CalendarUpdateSpec(rawId, eventId, occurrenceStartMs, title, startMs, endMs, allDay, location, notes, alarmOffsetMinutes);
+    }
+
+    @Nullable
+    private static CalendarMasterSnapshot loadMasterSnapshot(ContentResolver cr, long masterEventId, long occurrenceStartMs) {
+        Long existingExceptionId = null;
+        try (Cursor excCursor = cr.query(
+                CalendarContract.Events.CONTENT_URI,
+                new String[]{ CalendarContract.Events._ID },
+                CalendarContract.Events.ORIGINAL_ID + " = ? AND " + CalendarContract.Events.ORIGINAL_INSTANCE_TIME + " = ?",
+                new String[]{ String.valueOf(masterEventId), String.valueOf(occurrenceStartMs) },
+                null)) {
+            if (excCursor != null && excCursor.moveToFirst()) {
+                existingExceptionId = excCursor.getLong(0);
+            }
+        }
+        Uri masterUri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, masterEventId);
+        try (Cursor c = cr.query(
+                masterUri,
+                new String[]{
+                        CalendarContract.Events.TITLE,
+                        CalendarContract.Events.DTSTART,
+                        CalendarContract.Events.DTEND,
+                        CalendarContract.Events.ALL_DAY,
+                        CalendarContract.Events.EVENT_TIMEZONE,
+                        CalendarContract.Events.EVENT_LOCATION,
+                        CalendarContract.Events.DESCRIPTION,
+                },
+                null,
+                null,
+                null)) {
+            if (c == null || !c.moveToFirst()) {
+                return null;
+            }
+            String title = c.getString(0) != null ? c.getString(0) : "";
+            long dtStart = c.getLong(1);
+            long dtEnd = c.getLong(2);
+            boolean allDay = c.getInt(3) == 1;
+            String tz = c.getString(4) != null && !c.getString(4).isEmpty() ? c.getString(4) : TimeZone.getDefault().getID();
+            String location = c.getString(5);
+            String notes = c.getString(6);
+            return new CalendarMasterSnapshot(title, Math.max(0L, dtEnd - dtStart), allDay, tz, location, notes, existingExceptionId);
+        }
+    }
+
+    private static ArrayList<ContentProviderOperation> toAndroidOperations(List<PlannedOp> ops) {
+        ArrayList<ContentProviderOperation> cpOps = new ArrayList<>(ops.size());
+        for (PlannedOp op : ops) {
+            switch (op.kind) {
+                case UPDATE_EVENT: {
+                    Uri eventUri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, op.targetEventId);
+                    ContentValues values = new ContentValues();
+                    if (op.title != null) values.put(CalendarContract.Events.TITLE, op.title);
+                    if (op.startAtMs != null) values.put(CalendarContract.Events.DTSTART, op.startAtMs);
+                    if (op.endAtMs != null) values.put(CalendarContract.Events.DTEND, op.endAtMs);
+                    if (op.allDay != null) values.put(CalendarContract.Events.ALL_DAY, op.allDay ? 1 : 0);
+                    if (op.location != null) values.put(CalendarContract.Events.EVENT_LOCATION, op.location);
+                    if (op.notes != null) values.put(CalendarContract.Events.DESCRIPTION, op.notes);
+                    cpOps.add(ContentProviderOperation.newUpdate(eventUri)
+                            .withValues(values)
+                            .withExpectedCount(op.expectedCount)
+                            .build());
+                    break;
+                }
+                case ASSERT_EVENT_EXISTS: {
+                    Uri eventUri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, op.targetEventId);
+                    cpOps.add(ContentProviderOperation.newAssertQuery(eventUri)
+                            .withExpectedCount(op.expectedCount)
+                            .build());
+                    break;
+                }
+                case INSERT_EXCEPTION: {
+                    Uri excUri = Uri.withAppendedPath(CalendarContract.Events.CONTENT_EXCEPTION_URI, String.valueOf(op.targetEventId));
+                    ContentValues values = new ContentValues();
+                    values.put(CalendarContract.Events.ORIGINAL_INSTANCE_TIME, op.originalInstanceTime);
+                    values.put(CalendarContract.Events.STATUS, CalendarContract.Events.STATUS_CONFIRMED);
+                    if (op.title != null) values.put(CalendarContract.Events.TITLE, op.title);
+                    if (op.startAtMs != null) values.put(CalendarContract.Events.DTSTART, op.startAtMs);
+                    if (op.endAtMs != null) values.put(CalendarContract.Events.DTEND, op.endAtMs);
+                    if (op.allDay != null) values.put(CalendarContract.Events.ALL_DAY, op.allDay ? 1 : 0);
+                    if (op.timezone != null) values.put(CalendarContract.Events.EVENT_TIMEZONE, op.timezone);
+                    if (op.location != null) values.put(CalendarContract.Events.EVENT_LOCATION, op.location);
+                    if (op.notes != null) values.put(CalendarContract.Events.DESCRIPTION, op.notes);
+                    cpOps.add(ContentProviderOperation.newInsert(excUri)
+                            .withValues(values)
+                            .build());
+                    break;
+                }
+                case DELETE_REMINDERS: {
+                    cpOps.add(ContentProviderOperation.newDelete(CalendarContract.Reminders.CONTENT_URI)
+                            .withSelection(CalendarContract.Reminders.EVENT_ID + " = ?", new String[]{ String.valueOf(op.targetEventId) })
+                            .build());
+                    break;
+                }
+                case INSERT_REMINDER: {
+                    ContentValues remVals = new ContentValues();
+                    remVals.put(CalendarContract.Reminders.MINUTES, op.alarmMinutes != null ? op.alarmMinutes : 0);
+                    remVals.put(CalendarContract.Reminders.METHOD, CalendarContract.Reminders.METHOD_ALERT);
+                    ContentProviderOperation.Builder builder = ContentProviderOperation.newInsert(CalendarContract.Reminders.CONTENT_URI)
+                            .withValues(remVals);
+                    if (op.backRefOpIndex >= 0) {
+                        builder.withValueBackReference(CalendarContract.Reminders.EVENT_ID, op.backRefOpIndex);
+                    } else {
+                        remVals.put(CalendarContract.Reminders.EVENT_ID, op.targetEventId);
+                        builder.withValues(remVals);
+                    }
+                    cpOps.add(builder.build());
+                    break;
+                }
+            }
+        }
+        return cpOps;
     }
 
     public static JSONObject updateEvent(Context context, MobileAssistantStore store, @Nullable JSONObject payload) {
-        if (!store.isCapabilityEnabled(MobileAssistantStore.CAP_CALENDAR)) {
+        return updateEvent(context, store, payload, store.getActiveScope(), store.currentAccountGeneration());
+    }
+
+    public static JSONObject updateEvent(
+            Context context,
+            MobileAssistantStore store,
+            @Nullable JSONObject payload,
+            @Nullable String expectedScope,
+            long expectedGen) {
+        if (!store.isAccountMatching(expectedScope, expectedGen)) {
+            return MobileAssistantStore.skipReportErrorResult(
+                    MobileAssistantStore.ERROR_ACCOUNT_MISMATCH,
+                    "Account changed before updating calendar event."
+            );
+        }
+        if (!store.isCapabilityEnabled(MobileAssistantStore.CAP_CALENDAR, expectedScope, expectedGen)) {
             return MobileAssistantStore.errorResult(
                     MobileAssistantStore.ERROR_CAPABILITY_DISABLED,
                     "Calendar capability is turned off."
@@ -365,38 +798,40 @@ public final class MobileAssistantCalendarHelper {
         }
         try {
             ContentResolver cr = context.getContentResolver();
-            Uri eventUri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, spec.eventId);
-            ContentValues values = new ContentValues();
-            if (spec.title != null) values.put(CalendarContract.Events.TITLE, spec.title);
-            if (spec.startAtMs != null) values.put(CalendarContract.Events.DTSTART, spec.startAtMs);
-            if (spec.endAtMs != null) values.put(CalendarContract.Events.DTEND, spec.endAtMs);
-            if (spec.allDay != null) values.put(CalendarContract.Events.ALL_DAY, spec.allDay ? 1 : 0);
-            if (spec.location != null) values.put(CalendarContract.Events.EVENT_LOCATION, spec.location);
-            if (spec.notes != null) values.put(CalendarContract.Events.DESCRIPTION, spec.notes);
-
-            if (values.size() > 0) {
-                int updated = cr.update(eventUri, values, null, null);
-                if (updated <= 0) {
-                    return MobileAssistantStore.errorResult(MobileAssistantStore.ERROR_NOT_FOUND, "Event not found.");
-                }
-            } else if (spec.alarmOffsetMinutes != null) {
-                try (Cursor exists = cr.query(eventUri, new String[]{ CalendarContract.Events._ID }, null, null, null)) {
-                    if (exists == null || !exists.moveToFirst()) {
-                        return MobileAssistantStore.errorResult(MobileAssistantStore.ERROR_NOT_FOUND, "Event not found.");
-                    }
-                }
+            CalendarMasterSnapshot master = spec.isRecurringOccurrence
+                    ? loadMasterSnapshot(cr, spec.eventId, spec.occurrenceStartMs)
+                    : null;
+            List<PlannedOp> plan = planEventUpdate(spec, master);
+            if (plan == null) {
+                return MobileAssistantStore.errorResult(
+                        MobileAssistantStore.ERROR_INVALID_REQUEST,
+                        "Updated event end time precedes start time."
+                );
             }
-            if (spec.alarmOffsetMinutes != null) {
-                cr.delete(CalendarContract.Reminders.CONTENT_URI, CalendarContract.Reminders.EVENT_ID + " = ?", new String[]{ String.valueOf(spec.eventId) });
-                ContentValues remVals = new ContentValues();
-                remVals.put(CalendarContract.Reminders.EVENT_ID, spec.eventId);
-                remVals.put(CalendarContract.Reminders.MINUTES, Math.abs(spec.alarmOffsetMinutes));
-                remVals.put(CalendarContract.Reminders.METHOD, CalendarContract.Reminders.METHOD_ALERT);
-                cr.insert(CalendarContract.Reminders.CONTENT_URI, remVals);
+            if (!store.isAccountMatching(expectedScope, expectedGen)) {
+                return MobileAssistantStore.skipReportErrorResult(
+                        MobileAssistantStore.ERROR_ACCOUNT_MISMATCH,
+                        "Account changed before applying calendar update."
+                );
+            }
+            UpdateBatchResult batchResult = executeUpdatePlan(plan, ops -> {
+                ContentProviderResult[] raw = cr.applyBatch(CalendarContract.AUTHORITY, toAndroidOperations(ops));
+                if (raw == null) return null;
+                BatchOpResult[] mapped = new BatchOpResult[raw.length];
+                for (int i = 0; i < raw.length; i++) {
+                    mapped[i] = raw[i] == null
+                            ? null
+                            : new BatchOpResult(raw[i].uri != null, raw[i].count != null ? raw[i].count : 0);
+                }
+                return mapped;
+            });
+            if (!batchResult.ok) {
+                return MobileAssistantStore.errorResult(batchResult.errorCode, batchResult.errorMessage);
             }
 
             JSONObject eventObj = new JSONObject();
             eventObj.put("id", spec.rawId);
+            if (spec.isRecurringOccurrence) eventObj.put("isRecurring", true);
             if (spec.title != null) eventObj.put("title", spec.title);
             if (spec.startAtMs != null) {
                 eventObj.put("startAtMs", spec.startAtMs);
@@ -420,7 +855,22 @@ public final class MobileAssistantCalendarHelper {
     }
 
     public static JSONObject deleteEvent(Context context, MobileAssistantStore store, @Nullable JSONObject payload) {
-        if (!store.isCapabilityEnabled(MobileAssistantStore.CAP_CALENDAR)) {
+        return deleteEvent(context, store, payload, store.getActiveScope(), store.currentAccountGeneration());
+    }
+
+    public static JSONObject deleteEvent(
+            Context context,
+            MobileAssistantStore store,
+            @Nullable JSONObject payload,
+            @Nullable String expectedScope,
+            long expectedGen) {
+        if (!store.isAccountMatching(expectedScope, expectedGen)) {
+            return MobileAssistantStore.skipReportErrorResult(
+                    MobileAssistantStore.ERROR_ACCOUNT_MISMATCH,
+                    "Account changed before deleting calendar event."
+            );
+        }
+        if (!store.isCapabilityEnabled(MobileAssistantStore.CAP_CALENDAR, expectedScope, expectedGen)) {
             return MobileAssistantStore.errorResult(
                     MobileAssistantStore.ERROR_CAPABILITY_DISABLED,
                     "Calendar capability is turned off."
@@ -513,7 +963,21 @@ public final class MobileAssistantCalendarHelper {
     // ── Local Persisted Reminders ────────────────────────────────────────────
 
     public static JSONObject listReminders(MobileAssistantStore store, @Nullable JSONObject payload) {
-        if (!store.isCapabilityEnabled(MobileAssistantStore.CAP_REMINDERS)) {
+        return listReminders(store, payload, store.getActiveScope(), store.currentAccountGeneration());
+    }
+
+    public static JSONObject listReminders(
+            MobileAssistantStore store,
+            @Nullable JSONObject payload,
+            @Nullable String expectedScope,
+            long expectedGen) {
+        if (!store.isAccountMatching(expectedScope, expectedGen)) {
+            return MobileAssistantStore.skipReportErrorResult(
+                    MobileAssistantStore.ERROR_ACCOUNT_MISMATCH,
+                    "Account changed before listing reminders."
+            );
+        }
+        if (!store.isCapabilityEnabled(MobileAssistantStore.CAP_REMINDERS, expectedScope, expectedGen)) {
             return MobileAssistantStore.errorResult(
                     MobileAssistantStore.ERROR_CAPABILITY_DISABLED,
                     "Reminders capability is turned off."
@@ -522,7 +986,7 @@ public final class MobileAssistantCalendarHelper {
         boolean includeCompleted = payload != null
                 && Boolean.TRUE.equals(MobileAssistantStore.strictBoolean(payload, "includeCompleted"));
         int limit = MobileAssistantStore.clampListLimit(payload);
-        JSONArray stored = store.loadReminders();
+        JSONArray stored = store.loadRemindersForScope(expectedScope);
         List<JSONObject> filtered = new ArrayList<>();
         for (int i = 0; i < stored.length(); i++) {
             JSONObject obj = stored.optJSONObject(i);
@@ -541,7 +1005,22 @@ public final class MobileAssistantCalendarHelper {
     }
 
     public static JSONObject createReminder(Context context, MobileAssistantStore store, @Nullable JSONObject payload) {
-        if (!store.isCapabilityEnabled(MobileAssistantStore.CAP_REMINDERS)) {
+        return createReminder(context, store, payload, store.getActiveScope(), store.currentAccountGeneration());
+    }
+
+    public static JSONObject createReminder(
+            Context context,
+            MobileAssistantStore store,
+            @Nullable JSONObject payload,
+            @Nullable String expectedScope,
+            long expectedGen) {
+        if (!store.isAccountMatching(expectedScope, expectedGen)) {
+            return MobileAssistantStore.skipReportErrorResult(
+                    MobileAssistantStore.ERROR_ACCOUNT_MISMATCH,
+                    "Account changed before creating reminder."
+            );
+        }
+        if (!store.isCapabilityEnabled(MobileAssistantStore.CAP_REMINDERS, expectedScope, expectedGen)) {
             return MobileAssistantStore.errorResult(
                     MobileAssistantStore.ERROR_CAPABILITY_DISABLED,
                     "Reminders capability is turned off."
@@ -568,10 +1047,6 @@ public final class MobileAssistantCalendarHelper {
             priority = p;
         }
 
-        String scope = store.getActiveScope();
-        if (scope == null) {
-            return MobileAssistantStore.errorResult(MobileAssistantStore.ERROR_ACCOUNT_MISMATCH, "No active account bound.");
-        }
         String id = "rem_" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
         JSONObject record = new JSONObject();
         try {
@@ -579,7 +1054,7 @@ public final class MobileAssistantCalendarHelper {
             record.put("title", title);
             record.put("completed", false);
             record.put("priority", priority);
-            record.put("accountScope", scope);
+            record.put("accountScope", expectedScope);
             record.put("createdAtMs", System.currentTimeMillis());
             if (notes != null) record.put("notes", notes);
             if (dueMs != null) {
@@ -589,7 +1064,7 @@ public final class MobileAssistantCalendarHelper {
         } catch (JSONException ignored) {
         }
         final boolean[] capacityExceeded = { false };
-        store.mutateReminders(current -> {
+        MobileAssistantStore.MutationResult mutation = store.mutateRemindersScoped(expectedScope, expectedGen, current -> {
             if (current.length() >= MobileAssistantStore.MAX_STORED_ITEMS) {
                 capacityExceeded[0] = true;
                 return null;
@@ -597,6 +1072,12 @@ public final class MobileAssistantCalendarHelper {
             current.put(record);
             return current;
         });
+        if (mutation.scopeMismatch) {
+            return MobileAssistantStore.skipReportErrorResult(
+                    MobileAssistantStore.ERROR_ACCOUNT_MISMATCH,
+                    "Account changed while creating reminder."
+            );
+        }
         if (capacityExceeded[0]) {
             return MobileAssistantStore.errorResult(
                     MobileAssistantStore.ERROR_LIMIT_REACHED,
@@ -604,8 +1085,8 @@ public final class MobileAssistantCalendarHelper {
             );
         }
 
-        if (dueMs != null && dueMs > System.currentTimeMillis()) {
-            scheduleReminderNotification(context, id, title, dueMs, scope);
+        if (dueMs != null && dueMs > System.currentTimeMillis() && store.isAccountMatching(expectedScope, expectedGen)) {
+            scheduleReminderNotification(context, id, title, dueMs, expectedScope);
         }
         JSONObject out = new JSONObject();
         try {
@@ -616,7 +1097,22 @@ public final class MobileAssistantCalendarHelper {
     }
 
     public static JSONObject completeReminder(Context context, MobileAssistantStore store, @Nullable JSONObject payload) {
-        if (!store.isCapabilityEnabled(MobileAssistantStore.CAP_REMINDERS)) {
+        return completeReminder(context, store, payload, store.getActiveScope(), store.currentAccountGeneration());
+    }
+
+    public static JSONObject completeReminder(
+            Context context,
+            MobileAssistantStore store,
+            @Nullable JSONObject payload,
+            @Nullable String expectedScope,
+            long expectedGen) {
+        if (!store.isAccountMatching(expectedScope, expectedGen)) {
+            return MobileAssistantStore.skipReportErrorResult(
+                    MobileAssistantStore.ERROR_ACCOUNT_MISMATCH,
+                    "Account changed before completing reminder."
+            );
+        }
+        if (!store.isCapabilityEnabled(MobileAssistantStore.CAP_REMINDERS, expectedScope, expectedGen)) {
             return MobileAssistantStore.errorResult(
                     MobileAssistantStore.ERROR_CAPABILITY_DISABLED,
                     "Reminders capability is turned off."
@@ -628,9 +1124,8 @@ public final class MobileAssistantCalendarHelper {
         }
         boolean completed = payload == null || !payload.has("completed")
                 || Boolean.TRUE.equals(MobileAssistantStore.strictBoolean(payload, "completed"));
-        String scope = store.getActiveScope();
         final boolean[] found = { false };
-        store.mutateReminders(list -> {
+        MobileAssistantStore.MutationResult mutation = store.mutateRemindersScoped(expectedScope, expectedGen, list -> {
             for (int i = 0; i < list.length(); i++) {
                 JSONObject obj = list.optJSONObject(i);
                 if (obj != null && id.equals(obj.optString("id", ""))) {
@@ -644,11 +1139,17 @@ public final class MobileAssistantCalendarHelper {
             }
             return found[0] ? list : null;
         });
+        if (mutation.scopeMismatch) {
+            return MobileAssistantStore.skipReportErrorResult(
+                    MobileAssistantStore.ERROR_ACCOUNT_MISMATCH,
+                    "Account changed while completing reminder."
+            );
+        }
         if (!found[0]) {
             return MobileAssistantStore.errorResult(MobileAssistantStore.ERROR_NOT_FOUND, "Reminder not found.");
         }
-        if (completed) {
-            cancelReminderNotification(context, id, scope);
+        if (completed && store.isAccountMatching(expectedScope, expectedGen)) {
+            cancelReminderNotification(context, id, expectedScope);
         }
         JSONObject out = new JSONObject();
         try {
@@ -660,7 +1161,22 @@ public final class MobileAssistantCalendarHelper {
     }
 
     public static JSONObject deleteReminder(Context context, MobileAssistantStore store, @Nullable JSONObject payload) {
-        if (!store.isCapabilityEnabled(MobileAssistantStore.CAP_REMINDERS)) {
+        return deleteReminder(context, store, payload, store.getActiveScope(), store.currentAccountGeneration());
+    }
+
+    public static JSONObject deleteReminder(
+            Context context,
+            MobileAssistantStore store,
+            @Nullable JSONObject payload,
+            @Nullable String expectedScope,
+            long expectedGen) {
+        if (!store.isAccountMatching(expectedScope, expectedGen)) {
+            return MobileAssistantStore.skipReportErrorResult(
+                    MobileAssistantStore.ERROR_ACCOUNT_MISMATCH,
+                    "Account changed before deleting reminder."
+            );
+        }
+        if (!store.isCapabilityEnabled(MobileAssistantStore.CAP_REMINDERS, expectedScope, expectedGen)) {
             return MobileAssistantStore.errorResult(
                     MobileAssistantStore.ERROR_CAPABILITY_DISABLED,
                     "Reminders capability is turned off."
@@ -670,9 +1186,8 @@ public final class MobileAssistantCalendarHelper {
         if (id == null) {
             return MobileAssistantStore.errorResult(MobileAssistantStore.ERROR_INVALID_REQUEST, "Reminder id is required.");
         }
-        String scope = store.getActiveScope();
         final boolean[] removed = { false };
-        store.mutateReminders(list -> {
+        MobileAssistantStore.MutationResult mutation = store.mutateRemindersScoped(expectedScope, expectedGen, list -> {
             JSONArray kept = new JSONArray();
             for (int i = 0; i < list.length(); i++) {
                 JSONObject obj = list.optJSONObject(i);
@@ -685,10 +1200,18 @@ public final class MobileAssistantCalendarHelper {
             }
             return removed[0] ? kept : null;
         });
+        if (mutation.scopeMismatch) {
+            return MobileAssistantStore.skipReportErrorResult(
+                    MobileAssistantStore.ERROR_ACCOUNT_MISMATCH,
+                    "Account changed while deleting reminder."
+            );
+        }
         if (!removed[0]) {
             return MobileAssistantStore.errorResult(MobileAssistantStore.ERROR_NOT_FOUND, "Reminder not found.");
         }
-        cancelReminderNotification(context, id, scope);
+        if (store.isAccountMatching(expectedScope, expectedGen)) {
+            cancelReminderNotification(context, id, expectedScope);
+        }
         JSONObject out = new JSONObject();
         try {
             out.put("id", id);

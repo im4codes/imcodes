@@ -9313,6 +9313,7 @@
             "enum": [
               "list_events",
               "create_event",
+              "update_event",
               "delete_event",
               "list_reminders",
               "create_reminder",

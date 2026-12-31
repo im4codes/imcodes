@@ -327,7 +327,14 @@ public class MobileAssistantPlugin extends Plugin {
             JSONObject result;
             boolean finished = false;
             try {
-                result = MobileAssistantBackgroundRunner.dispatchNativeCommand(ctx, store, command.trim(), payloadJson);
+                result = MobileAssistantBackgroundRunner.dispatchNativeCommand(
+                        ctx,
+                        store,
+                        command.trim(),
+                        payloadJson,
+                        capturedScope,
+                        capturedGen
+                );
                 result = MobileAssistantBackgroundRunner.enforceResultSizeCap(result);
                 if (capturedGen != store.currentAccountGeneration()) {
                     call.resolve(toJSObject(MobileAssistantStore.skipReportErrorResult(

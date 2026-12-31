@@ -268,6 +268,30 @@ public final class MobileAssistantStore {
         }
     }
 
+    public static final class MutationResult {
+        public final boolean applied;
+        public final boolean scopeMismatch;
+        public final JSONArray array;
+
+        private MutationResult(boolean applied, boolean scopeMismatch, JSONArray array) {
+            this.applied = applied;
+            this.scopeMismatch = scopeMismatch;
+            this.array = array;
+        }
+
+        static MutationResult applied(JSONArray array) {
+            return new MutationResult(true, false, array);
+        }
+
+        static MutationResult unchanged(JSONArray array) {
+            return new MutationResult(false, false, array);
+        }
+
+        static MutationResult mismatch() {
+            return new MutationResult(false, true, new JSONArray());
+        }
+    }
+
     public interface ArrayMutator {
         /** Transforms current list under STORE_LOCK. Return null to abort without saving. */
         @Nullable JSONArray mutate(JSONArray current);
@@ -300,19 +324,44 @@ public final class MobileAssistantStore {
 
     // ── Capabilities (ALL default false, strictly partitioned per account) ──
 
+    public boolean isAccountMatching(@Nullable String expectedScope, long expectedGen) {
+        synchronized (STORE_LOCK) {
+            if (expectedGen != ACCOUNT_GENERATION.get()) return false;
+            String active = resolveActiveScopeLocked();
+            return expectedScope != null && !expectedScope.isEmpty() && expectedScope.equals(active);
+        }
+    }
+
     public boolean isCapabilityEnabled(String capability) {
         String cap = normalizeCapability(capability);
         if (cap == null) return false;
         synchronized (STORE_LOCK) {
             String scope = resolveActiveScopeLocked();
-            String locKey = scopedKey(KEY_CAP_PREFIX + CAP_LOCATION, scope);
-            String capKey = scopedKey(KEY_CAP_PREFIX + cap, scope);
-            if (locKey == null || capKey == null) return false;
-            if (CAP_BACKGROUND_LOCATION.equals(cap) && !backing.getBoolean(locKey, false)) {
+            return isCapabilityEnabledForScopeLocked(cap, scope);
+        }
+    }
+
+    public boolean isCapabilityEnabled(String capability, @Nullable String expectedScope, long expectedGen) {
+        String cap = normalizeCapability(capability);
+        if (cap == null) return false;
+        synchronized (STORE_LOCK) {
+            if (expectedGen != ACCOUNT_GENERATION.get()) return false;
+            String active = resolveActiveScopeLocked();
+            if (expectedScope == null || expectedScope.isEmpty() || !expectedScope.equals(active)) {
                 return false;
             }
-            return backing.getBoolean(capKey, false);
+            return isCapabilityEnabledForScopeLocked(cap, expectedScope);
         }
+    }
+
+    private boolean isCapabilityEnabledForScopeLocked(String cap, @Nullable String scope) {
+        String locKey = scopedKey(KEY_CAP_PREFIX + CAP_LOCATION, scope);
+        String capKey = scopedKey(KEY_CAP_PREFIX + cap, scope);
+        if (locKey == null || capKey == null) return false;
+        if (CAP_BACKGROUND_LOCATION.equals(cap) && !backing.getBoolean(locKey, false)) {
+            return false;
+        }
+        return backing.getBoolean(capKey, false);
     }
 
     public void setCapabilityEnabled(String capability, boolean enabled) {
@@ -545,7 +594,15 @@ public final class MobileAssistantStore {
 
     /** Atomically reads, mutates, and persists the active account's alarms under STORE_LOCK. */
     public JSONArray mutateAlarms(ArrayMutator mutator) {
-        return mutateJsonArray(KEY_ALARMS_JSON, mutator);
+        return mutateAlarmsScoped(getActiveScope(), currentAccountGeneration(), mutator).array;
+    }
+
+    /**
+     * Atomically verifies {@code (expectedScope, expectedGen)} under STORE_LOCK before reading,
+     * mutating, or writing alarms. Aborts with {@code scopeMismatch=true} if the account switched.
+     */
+    public MutationResult mutateAlarmsScoped(@Nullable String expectedScope, long expectedGen, ArrayMutator mutator) {
+        return mutateJsonArrayScoped(KEY_ALARMS_JSON, expectedScope, expectedGen, mutator);
     }
 
     public JSONArray loadReminders() {
@@ -568,20 +625,37 @@ public final class MobileAssistantStore {
 
     /** Atomically reads, mutates, and persists the active account's reminders under STORE_LOCK. */
     public JSONArray mutateReminders(ArrayMutator mutator) {
-        return mutateJsonArray(KEY_REMINDERS_JSON, mutator);
+        return mutateRemindersScoped(getActiveScope(), currentAccountGeneration(), mutator).array;
     }
 
-    private JSONArray mutateJsonArray(String baseKey, ArrayMutator mutator) {
+    /**
+     * Atomically verifies {@code (expectedScope, expectedGen)} under STORE_LOCK before reading,
+     * mutating, or writing reminders. Aborts with {@code scopeMismatch=true} if the account switched.
+     */
+    public MutationResult mutateRemindersScoped(@Nullable String expectedScope, long expectedGen, ArrayMutator mutator) {
+        return mutateJsonArrayScoped(KEY_REMINDERS_JSON, expectedScope, expectedGen, mutator);
+    }
+
+    private MutationResult mutateJsonArrayScoped(
+            String baseKey,
+            @Nullable String expectedScope,
+            long expectedGen,
+            ArrayMutator mutator) {
         synchronized (STORE_LOCK) {
-            String scope = resolveActiveScopeLocked();
-            if (scope == null) return new JSONArray();
-            JSONArray current = loadJsonArrayForScopeLocked(baseKey, scope);
+            if (expectedGen != ACCOUNT_GENERATION.get()) {
+                return MutationResult.mismatch();
+            }
+            String activeScope = resolveActiveScopeLocked();
+            if (expectedScope == null || expectedScope.isEmpty() || !expectedScope.equals(activeScope)) {
+                return MutationResult.mismatch();
+            }
+            JSONArray current = loadJsonArrayForScopeLocked(baseKey, expectedScope);
             JSONArray next = mutator.mutate(current);
             if (next == null) {
-                return current;
+                return MutationResult.unchanged(current);
             }
-            saveJsonArrayForScopeLocked(baseKey, scope, next);
-            return next;
+            saveJsonArrayForScopeLocked(baseKey, expectedScope, next);
+            return MutationResult.applied(next);
         }
     }
 

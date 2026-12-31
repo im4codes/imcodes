@@ -52,6 +52,10 @@ public final class MobileAssistantBackgroundRunner {
         JSONObject dispatch(String command, JSONObject payload);
     }
 
+    public interface ScopedCommandDispatcher extends CommandDispatcher {
+        JSONObject dispatchScoped(String command, JSONObject payload, @Nullable String expectedScope, long expectedGen);
+    }
+
     public interface Clock {
         long nowMs();
     }
@@ -93,7 +97,17 @@ public final class MobileAssistantBackgroundRunner {
             MobileAssistantBackgroundRunner runner = new MobileAssistantBackgroundRunner(
                     store,
                     new DefaultHttpTransport(),
-                    (cmd, payload) -> dispatchNativeCommand(appCtx, store, cmd, payload),
+                    new ScopedCommandDispatcher() {
+                        @Override
+                        public JSONObject dispatch(String cmd, JSONObject payload) {
+                            return dispatchNativeCommand(appCtx, store, cmd, payload);
+                        }
+
+                        @Override
+                        public JSONObject dispatchScoped(String cmd, JSONObject payload, @Nullable String expectedScope, long expectedGen) {
+                            return dispatchNativeCommand(appCtx, store, cmd, payload, expectedScope, expectedGen);
+                        }
+                    },
                     System::currentTimeMillis
             );
             runner.processWake(data);
@@ -105,34 +119,50 @@ public final class MobileAssistantBackgroundRunner {
             MobileAssistantStore store,
             String command,
             JSONObject payload) {
+        return dispatchNativeCommand(context, store, command, payload, store.getActiveScope(), store.currentAccountGeneration());
+    }
+
+    public static JSONObject dispatchNativeCommand(
+            Context context,
+            MobileAssistantStore store,
+            String command,
+            JSONObject payload,
+            @Nullable String expectedScope,
+            long expectedGen) {
         if (command == null) {
             return MobileAssistantStore.errorResult(MobileAssistantStore.ERROR_UNSUPPORTED, "Missing command.");
         }
+        if (!store.isAccountMatching(expectedScope, expectedGen)) {
+            return MobileAssistantStore.skipReportErrorResult(
+                    MobileAssistantStore.ERROR_ACCOUNT_MISMATCH,
+                    "Account changed before command dispatch."
+            );
+        }
         switch (command) {
             case MobileAssistantStore.CMD_LOCATION_GET_CURRENT:
-                return MobileAssistantLocationHelper.getCurrentLocation(context, store, 8_000L);
+                return MobileAssistantLocationHelper.getCurrentLocation(context, store, 8_000L, expectedScope, expectedGen);
             case MobileAssistantStore.CMD_ALARM_LIST:
-                return MobileAssistantAlarmHelper.listAlarms(store, payload);
+                return MobileAssistantAlarmHelper.listAlarms(store, payload, expectedScope, expectedGen);
             case MobileAssistantStore.CMD_ALARM_CREATE:
-                return MobileAssistantAlarmHelper.createAlarm(context, store, payload);
+                return MobileAssistantAlarmHelper.createAlarm(context, store, payload, expectedScope, expectedGen);
             case MobileAssistantStore.CMD_ALARM_CANCEL:
-                return MobileAssistantAlarmHelper.cancelAlarm(context, store, payload);
+                return MobileAssistantAlarmHelper.cancelAlarm(context, store, payload, expectedScope, expectedGen);
             case MobileAssistantStore.CMD_CALENDAR_LIST_EVENTS:
-                return MobileAssistantCalendarHelper.listEvents(context, store, payload);
+                return MobileAssistantCalendarHelper.listEvents(context, store, payload, expectedScope, expectedGen);
             case MobileAssistantStore.CMD_CALENDAR_CREATE_EVENT:
-                return MobileAssistantCalendarHelper.createEvent(context, store, payload);
+                return MobileAssistantCalendarHelper.createEvent(context, store, payload, expectedScope, expectedGen);
             case MobileAssistantStore.CMD_CALENDAR_UPDATE_EVENT:
-                return MobileAssistantCalendarHelper.updateEvent(context, store, payload);
+                return MobileAssistantCalendarHelper.updateEvent(context, store, payload, expectedScope, expectedGen);
             case MobileAssistantStore.CMD_CALENDAR_DELETE_EVENT:
-                return MobileAssistantCalendarHelper.deleteEvent(context, store, payload);
+                return MobileAssistantCalendarHelper.deleteEvent(context, store, payload, expectedScope, expectedGen);
             case MobileAssistantStore.CMD_REMINDERS_LIST:
-                return MobileAssistantCalendarHelper.listReminders(store, payload);
+                return MobileAssistantCalendarHelper.listReminders(store, payload, expectedScope, expectedGen);
             case MobileAssistantStore.CMD_REMINDERS_CREATE:
-                return MobileAssistantCalendarHelper.createReminder(context, store, payload);
+                return MobileAssistantCalendarHelper.createReminder(context, store, payload, expectedScope, expectedGen);
             case MobileAssistantStore.CMD_REMINDERS_COMPLETE:
-                return MobileAssistantCalendarHelper.completeReminder(context, store, payload);
+                return MobileAssistantCalendarHelper.completeReminder(context, store, payload, expectedScope, expectedGen);
             case MobileAssistantStore.CMD_REMINDERS_DELETE:
-                return MobileAssistantCalendarHelper.deleteReminder(context, store, payload);
+                return MobileAssistantCalendarHelper.deleteReminder(context, store, payload, expectedScope, expectedGen);
             default:
                 return MobileAssistantStore.errorResult(
                         MobileAssistantStore.ERROR_UNSUPPORTED,
@@ -212,7 +242,9 @@ public final class MobileAssistantBackgroundRunner {
                 return false;
             }
 
-            JSONObject execResult = dispatcher.dispatch(commandName, payload);
+            JSONObject execResult = (dispatcher instanceof ScopedCommandDispatcher)
+                    ? ((ScopedCommandDispatcher) dispatcher).dispatchScoped(commandName, payload, scopeKey, capturedGen)
+                    : dispatcher.dispatch(commandName, payload);
             execResult = enforceResultSizeCap(execResult);
 
             if (!isLiveAccountMatching(capturedGen, scopeKey)) {

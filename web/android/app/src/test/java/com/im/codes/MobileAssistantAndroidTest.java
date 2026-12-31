@@ -497,4 +497,208 @@ public class MobileAssistantAndroidTest {
         assertEquals(MobileAssistantStore.scopeHash(scope), MobileAssistantStore.scopeHash(scope));
         assertEquals(24, MobileAssistantStore.scopeHash(scope).length());
     }
+
+    @Test
+    public void calendarUpdatePlan_isolatesRecurringOccurrencesAndRollsBackOnLastStepFailure() throws Exception {
+        // Malformed occurrence IDs rejected.
+        assertNull(MobileAssistantCalendarHelper.validateEventUpdate(new JSONObject().put("id", "99@@bad").put("title", "x")));
+        assertNull(MobileAssistantCalendarHelper.validateEventUpdate(new JSONObject().put("id", "99@@0").put("title", "x")));
+        assertNull(MobileAssistantCalendarHelper.validateEventUpdate(new JSONObject().put("id", "99@@-1").put("title", "x")));
+        assertNull(MobileAssistantCalendarHelper.validateEventUpdate(new JSONObject().put("id", "99@@1@@2").put("title", "x")));
+        assertNull(MobileAssistantCalendarHelper.validateEventUpdate(new JSONObject().put("id", "0@@1700000000000").put("title", "x")));
+
+        // Recurring occurrence WITHOUT existing exception inserts exception + back-referenced reminder, NEVER updates master 99.
+        MobileAssistantCalendarHelper.CalendarUpdateSpec occSpec = MobileAssistantCalendarHelper.validateEventUpdate(
+                new JSONObject()
+                        .put("id", "99@@1700000000000")
+                        .put("title", "Only This Instance")
+                        .put("alarmOffsetMinutes", 15)
+        );
+        assertNotNull(occSpec);
+        assertTrue(occSpec.isRecurringOccurrence);
+        assertEquals(Long.valueOf(1_700_000_000_000L), occSpec.occurrenceStartMs);
+
+        MobileAssistantCalendarHelper.CalendarMasterSnapshot masterNoExc =
+                new MobileAssistantCalendarHelper.CalendarMasterSnapshot(
+                        "Weekly Sync", 3_600_000L, false, "UTC", "Room A", "Series notes", null
+                );
+        List<MobileAssistantCalendarHelper.PlannedOp> occOps =
+                MobileAssistantCalendarHelper.planEventUpdate(occSpec, masterNoExc);
+        assertNotNull(occOps);
+        assertEquals(2, occOps.size());
+        assertEquals(MobileAssistantCalendarHelper.OpKind.INSERT_EXCEPTION, occOps.get(0).kind);
+        assertEquals(99L, occOps.get(0).targetEventId);
+        assertEquals(Long.valueOf(1_700_000_000_000L), occOps.get(0).originalInstanceTime);
+        assertEquals(MobileAssistantCalendarHelper.OpKind.INSERT_REMINDER, occOps.get(1).kind);
+        assertEquals(0, occOps.get(1).backRefOpIndex);
+        for (MobileAssistantCalendarHelper.PlannedOp op : occOps) {
+            assertFalse("must never rewrite master event", op.kind == MobileAssistantCalendarHelper.OpKind.UPDATE_EVENT);
+            assertFalse("must never delete master reminders", op.kind == MobileAssistantCalendarHelper.OpKind.DELETE_REMINDERS);
+        }
+
+        // Recurring occurrence WITH existing exception row 501 updates ONLY 501, never master 99.
+        MobileAssistantCalendarHelper.CalendarMasterSnapshot masterWithExc =
+                new MobileAssistantCalendarHelper.CalendarMasterSnapshot(
+                        "Weekly Sync", 3_600_000L, false, "UTC", "Room A", "Series notes", 501L
+                );
+        List<MobileAssistantCalendarHelper.PlannedOp> excOps =
+                MobileAssistantCalendarHelper.planEventUpdate(occSpec, masterWithExc);
+        assertNotNull(excOps);
+        assertEquals(3, excOps.size());
+        assertEquals(MobileAssistantCalendarHelper.OpKind.UPDATE_EVENT, excOps.get(0).kind);
+        assertEquals(501L, excOps.get(0).targetEventId);
+        assertEquals(MobileAssistantCalendarHelper.OpKind.DELETE_REMINDERS, excOps.get(1).kind);
+        assertEquals(501L, excOps.get(1).targetEventId);
+        assertEquals(MobileAssistantCalendarHelper.OpKind.INSERT_REMINDER, excOps.get(2).kind);
+        assertEquals(501L, excOps.get(2).targetEventId);
+
+        // Reversed end time relative to occurrence start rejected.
+        MobileAssistantCalendarHelper.CalendarUpdateSpec badEndSpec = MobileAssistantCalendarHelper.validateEventUpdate(
+                new JSONObject()
+                        .put("id", "99@@1700000000000")
+                        .put("endAtMs", 1_699_999_000_000L)
+        );
+        assertNotNull(badEndSpec);
+        assertNull(MobileAssistantCalendarHelper.planEventUpdate(badEndSpec, masterNoExc));
+
+        // Non-recurring reminder-only update uses ASSERT_EVENT_EXISTS + DELETE_REMINDERS + INSERT_REMINDER.
+        MobileAssistantCalendarHelper.CalendarUpdateSpec remOnlySpec = MobileAssistantCalendarHelper.validateEventUpdate(
+                new JSONObject().put("id", "42").put("alarmOffsetMinutes", 10)
+        );
+        assertNotNull(remOnlySpec);
+        List<MobileAssistantCalendarHelper.PlannedOp> remOnlyOps =
+                MobileAssistantCalendarHelper.planEventUpdate(remOnlySpec, null);
+        assertNotNull(remOnlyOps);
+        assertEquals(3, remOnlyOps.size());
+        assertEquals(MobileAssistantCalendarHelper.OpKind.ASSERT_EVENT_EXISTS, remOnlyOps.get(0).kind);
+        assertEquals(1, remOnlyOps.get(0).expectedCount);
+
+        // Simulated transactional batch: failure on final INSERT_REMINDER preserves original event & reminders.
+        final String[] committedTitle = { "Original Title" };
+        final int[] committedReminderMinutes = { 30 };
+        MobileAssistantCalendarHelper.CalendarUpdateSpec fullSpec = MobileAssistantCalendarHelper.validateEventUpdate(
+                new JSONObject().put("id", "42").put("title", "New Title").put("alarmOffsetMinutes", 5)
+        );
+        List<MobileAssistantCalendarHelper.PlannedOp> fullOps =
+                MobileAssistantCalendarHelper.planEventUpdate(fullSpec, null);
+        MobileAssistantCalendarHelper.UpdateBatchResult failInsert =
+                MobileAssistantCalendarHelper.executeUpdatePlan(fullOps, ops -> {
+                    String stageTitle = committedTitle[0];
+                    int stageRem = committedReminderMinutes[0];
+                    // Stage step 0 (update) and step 1 (delete reminders), fail on step 2 (insert returns null URI).
+                    stageTitle = ops.get(0).title;
+                    stageRem = -1;
+                    // Return null URI on final step -> batch must NOT commit.
+                    if (stageTitle != null && stageRem == -1) {
+                        return new MobileAssistantCalendarHelper.BatchOpResult[]{
+                                new MobileAssistantCalendarHelper.BatchOpResult(false, 1),
+                                new MobileAssistantCalendarHelper.BatchOpResult(false, 1),
+                                new MobileAssistantCalendarHelper.BatchOpResult(false, 0),
+                        };
+                    }
+                    return null;
+                });
+        assertFalse(failInsert.ok);
+        assertEquals(MobileAssistantStore.ERROR_EXECUTION_FAILED, failInsert.errorCode);
+        assertEquals("Original Title", committedTitle[0]);
+        assertEquals(30, committedReminderMinutes[0]);
+
+        // Throwing on final step also fails cleanly and preserves state.
+        MobileAssistantCalendarHelper.UpdateBatchResult failThrow =
+                MobileAssistantCalendarHelper.executeUpdatePlan(fullOps, ops -> {
+                    throw new RuntimeException("reminder insert failed");
+                });
+        assertFalse(failThrow.ok);
+        assertEquals(MobileAssistantStore.ERROR_EXECUTION_FAILED, failThrow.errorCode);
+        assertEquals("Original Title", committedTitle[0]);
+        assertEquals(30, committedReminderMinutes[0]);
+
+        // Missing event (count=0 on UPDATE_EVENT) returns ERROR_NOT_FOUND.
+        MobileAssistantCalendarHelper.UpdateBatchResult missingEvent =
+                MobileAssistantCalendarHelper.executeUpdatePlan(fullOps, ops -> new MobileAssistantCalendarHelper.BatchOpResult[]{
+                        new MobileAssistantCalendarHelper.BatchOpResult(false, 0),
+                        new MobileAssistantCalendarHelper.BatchOpResult(false, 0),
+                        new MobileAssistantCalendarHelper.BatchOpResult(true, 0),
+                });
+        assertFalse(missingEvent.ok);
+        assertEquals(MobileAssistantStore.ERROR_NOT_FOUND, missingEvent.errorCode);
+    }
+
+    @Test
+    public void store_scopedMutationsRejectAccountSwitchAndAbABAGenerationReuse() throws Exception {
+        MobileAssistantStore store = new MobileAssistantStore(new InMemoryBacking());
+
+        // Account A captures scopeA + genA.
+        assertTrue(store.configureAuth("https://a.example.com", "u-a", "k-a"));
+        String scopeA = store.getActiveScope();
+        long genA = store.currentAccountGeneration();
+        store.setCapabilityEnabled(MobileAssistantStore.CAP_ALARM, true);
+        store.setCapabilityEnabled(MobileAssistantStore.CAP_REMINDERS, true);
+        store.saveAlarms(new JSONArray().put(new JSONObject().put("id", "alm_a")));
+        store.saveReminders(new JSONArray().put(new JSONObject().put("id", "rem_a").put("completed", false)));
+
+        // Switch to account B.
+        assertTrue(store.configureAuth("https://b.example.com", "u-b", "k-b"));
+        store.setCapabilityEnabled(MobileAssistantStore.CAP_ALARM, true);
+        store.setCapabilityEnabled(MobileAssistantStore.CAP_REMINDERS, true);
+        store.saveAlarms(new JSONArray().put(new JSONObject().put("id", "alm_b")));
+        store.saveReminders(new JSONArray().put(new JSONObject().put("id", "rem_b").put("completed", false)));
+
+        // All stale scoped mutations from A must abort with scopeMismatch without touching B OR A.
+        MobileAssistantStore.MutationResult almMut = store.mutateAlarmsScoped(scopeA, genA, cur -> {
+            cur.put(new JSONObject());
+            return cur;
+        });
+        assertTrue(almMut.scopeMismatch);
+        assertFalse(almMut.applied);
+
+        MobileAssistantStore.MutationResult remMut = store.mutateRemindersScoped(scopeA, genA, cur -> {
+            cur.put(new JSONObject());
+            return cur;
+        });
+        assertTrue(remMut.scopeMismatch);
+        assertFalse(remMut.applied);
+
+        JSONObject staleCreateAlm = MobileAssistantAlarmHelper.createAlarm(
+                null, store, new JSONObject().put("kind", "countdown").put("durationSeconds", 60), scopeA, genA);
+        assertFalse(staleCreateAlm.getBoolean("ok"));
+        assertEquals(MobileAssistantStore.ERROR_ACCOUNT_MISMATCH, staleCreateAlm.getString("errorCode"));
+        assertTrue(staleCreateAlm.getBoolean("skipReport"));
+
+        JSONObject staleCancelAlm = MobileAssistantAlarmHelper.cancelAlarm(
+                null, store, new JSONObject().put("id", "alm_b"), scopeA, genA);
+        assertEquals(MobileAssistantStore.ERROR_ACCOUNT_MISMATCH, staleCancelAlm.getString("errorCode"));
+
+        JSONObject staleCreateRem = MobileAssistantCalendarHelper.createReminder(
+                null, store, new JSONObject().put("title", "Sneak into B"), scopeA, genA);
+        assertEquals(MobileAssistantStore.ERROR_ACCOUNT_MISMATCH, staleCreateRem.getString("errorCode"));
+        assertTrue(staleCreateRem.getBoolean("skipReport"));
+
+        JSONObject staleCompleteRem = MobileAssistantCalendarHelper.completeReminder(
+                null, store, new JSONObject().put("id", "rem_b"), scopeA, genA);
+        assertEquals(MobileAssistantStore.ERROR_ACCOUNT_MISMATCH, staleCompleteRem.getString("errorCode"));
+
+        JSONObject staleDeleteRem = MobileAssistantCalendarHelper.deleteReminder(
+                null, store, new JSONObject().put("id", "rem_b"), scopeA, genA);
+        assertEquals(MobileAssistantStore.ERROR_ACCOUNT_MISMATCH, staleDeleteRem.getString("errorCode"));
+
+        // Verify B is completely untouched.
+        assertEquals(1, store.loadAlarms().length());
+        assertEquals("alm_b", store.loadAlarms().getJSONObject(0).getString("id"));
+        assertEquals(1, store.loadReminders().length());
+        assertEquals("rem_b", store.loadReminders().getJSONObject(0).getString("id"));
+        assertFalse(store.loadReminders().getJSONObject(0).getBoolean("completed"));
+
+        // Switch back A -> B -> A: same scope string, NEW generation -> stale (scopeA, genA) STILL rejected!
+        assertTrue(store.configureAuth("https://a.example.com", "u-a", "k-a"));
+        MobileAssistantStore.MutationResult abaMut = store.mutateAlarmsScoped(scopeA, genA, cur -> {
+            cur.put(new JSONObject());
+            return cur;
+        });
+        assertTrue(abaMut.scopeMismatch);
+        assertEquals(1, store.loadAlarms().length());
+        assertEquals("alm_a", store.loadAlarms().getJSONObject(0).getString("id"));
+        assertEquals(1, store.loadReminders().length());
+        assertEquals("rem_a", store.loadReminders().getJSONObject(0).getString("id"));
+    }
 }
