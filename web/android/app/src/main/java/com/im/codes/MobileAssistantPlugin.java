@@ -76,6 +76,21 @@ public class MobileAssistantPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void setPersonalAssistantDeviceName(PluginCall call) {
+        Context ctx = getContext();
+        MobileAssistantStore store = new MobileAssistantStore(ctx);
+        String saved = store.setCustomDeviceName(call.getString("deviceName", ""));
+        String defaultName = resolveDefaultDeviceName(Build.MANUFACTURER, Build.MODEL);
+        String effectiveName = saved != null ? saved : defaultName;
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        ret.put("deviceName", effectiveName);
+        ret.put("defaultDeviceName", defaultName);
+        ret.put("customDeviceName", saved != null ? saved : JSONObject.NULL);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
     public void syncPersonalAssistantDevice(PluginCall call) {
         Context ctx = getContext();
         MobileAssistantStore store = new MobileAssistantStore(ctx);
@@ -467,11 +482,17 @@ public class MobileAssistantPlugin extends Plugin {
         permissions.put(MobileAssistantStore.CAP_CALENDAR, permissionEntry(calEnabled, (calRead && calWrite) ? "granted" : (calRead ? "read_only" : "denied")));
         permissions.put(MobileAssistantStore.CAP_REMINDERS, permissionEntry(remEnabled, notifGranted ? "granted" : "denied"));
 
+        String defaultName = resolveDefaultDeviceName(Build.MANUFACTURER, Build.MODEL);
+        String customName = store.getCustomDeviceName();
+        String effectiveName = customName != null ? customName : defaultName;
+
         JSObject status = new JSObject();
         status.put("supported", true);
         status.put("deviceId", store.getDeviceId());
         status.put("platform", "android");
-        status.put("deviceName", Build.MANUFACTURER + " " + Build.MODEL);
+        status.put("deviceName", effectiveName);
+        status.put("defaultDeviceName", defaultName);
+        status.put("customDeviceName", customName != null ? customName : JSONObject.NULL);
         status.put("osVersion", "Android " + Build.VERSION.RELEASE);
         status.put("capabilities", effectiveCaps);
         status.put("permissions", permissions);
@@ -485,6 +506,13 @@ public class MobileAssistantPlugin extends Plugin {
             }
         }
         return status;
+    }
+
+    static String resolveDefaultDeviceName(String manufacturer, String model) {
+        String mfr = manufacturer != null ? manufacturer.trim() : "";
+        String mdl = model != null ? model.trim() : "";
+        String combined = (mfr + " " + mdl).trim();
+        return combined.isEmpty() ? "Android" : combined;
     }
 
     private static JSObject permissionEntry(boolean enabled, String state) {

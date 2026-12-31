@@ -8606,6 +8606,14 @@
         "title": "Reminders",
         "desc": "Manage local reminders with due-time notifications."
       }
-    }
+    },
+    "device_name_label": "Device Name",
+    "device_name_hint": "Set a custom name so you and your AI can distinguish multiple phones.",
+    "device_name_placeholder": "e.g. Work Phone",
+    "device_name_save": "Save",
+    "device_name_reset": "Reset",
+    "device_name_saved": "Device name saved.",
+    "device_name_reset_done": "Device name reset to default.",
+    "device_name_save_failed": "Failed to save device name."
   }
 }

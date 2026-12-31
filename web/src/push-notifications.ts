@@ -201,14 +201,46 @@ export async function initPushNotifications(
 ): Promise<void> {
   if (!isNative()) return;
 
+  const initGen = nativePushGeneration;
+  const normalizedUrl = cfWorkerUrl.replace(/\/+$/, '');
+  const cleanUserId = typeof userId === 'string' && userId.trim() ? userId.trim() : null;
   await syncNativePushReplyAuth(apiKey, cfWorkerUrl, userId);
-  if (userId) {
-    await configureNativePersonalAssistantAuth({ serverOrigin: cfWorkerUrl, userId, apiKey });
+  if (cleanUserId) {
+    await configureNativePersonalAssistantAuth({ serverOrigin: cfWorkerUrl, userId: cleanUserId, apiKey });
   }
   attachNativePersonalAssistantLifecycleListeners();
-  void syncNativePersonalAssistantDevice();
 
   const platform = getPlatform();
+  let seedPushToken: string | undefined;
+  const expectedPushPlatform: PushPlatform | null = platform === 'ios'
+    ? PUSH_PLATFORM_IOS
+    : (platform === 'android' && isFcmBuild() ? PUSH_PLATFORM_ANDROID_FCM : null);
+  if (cleanUserId && expectedPushPlatform) {
+    const confirmedTargets = await getRegisteredPushTargets(normalizedUrl, cleanUserId, { includePending: false })
+      .catch(() => []);
+    if (initGen === nativePushGeneration) {
+      const latest = confirmedTargets
+        .filter((t) => (
+          t.confirmed === true
+          && t.cleanupKind !== 'history'
+          && t.platform === expectedPushPlatform
+          && t.userId === cleanUserId
+          && typeof t.token === 'string'
+          && t.token.trim().length > 0
+        ))
+        .sort((a, b) => (
+          (b.lastConfirmedSeq ?? 0) - (a.lastConfirmedSeq ?? 0)
+          || (b.lastConfirmedAt ?? 0) - (a.lastConfirmedAt ?? 0)
+        ))[0];
+      if (latest) {
+        seedPushToken = latest.token.trim();
+      }
+    }
+  }
+  if (initGen === nativePushGeneration) {
+    void syncNativePersonalAssistantDevice(seedPushToken ? { pushToken: seedPushToken } : undefined);
+  }
+
   if (platform === 'android' && !isFcmBuild()) {
     await initAndroidBackgroundPush(apiKey, cfWorkerUrl);
     return;
@@ -1207,6 +1239,7 @@ async function registerDeviceToken(
         ...(unregisterToken ? { unregisterToken } : {}),
       });
       if (isCurrentGen) {
+        void syncNativePersonalAssistantDevice({ pushToken: token });
         if (!includeNotificationTypes) {
           void fetchPushNotificationSettings();
         }

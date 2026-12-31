@@ -8606,6 +8606,14 @@
         "title": "提醒事項",
         "desc": "管理含到期通知的本機提醒事項。"
       }
-    }
+    },
+    "device_name_label": "裝置名稱",
+    "device_name_hint": "設定自訂名稱，方便你與 AI 在多支手機間準確區分。",
+    "device_name_placeholder": "例如：主力機、工作手機",
+    "device_name_save": "儲存",
+    "device_name_reset": "恢復預設",
+    "device_name_saved": "裝置名稱已儲存。",
+    "device_name_reset_done": "已恢復預設裝置名稱。",
+    "device_name_save_failed": "儲存裝置名稱失敗。"
   }
 }

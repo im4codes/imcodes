@@ -3,14 +3,17 @@ import { useTranslation } from 'react-i18next';
 import {
   MOBILE_ASSISTANT_CAPABILITY,
   MOBILE_ASSISTANT_CAPABILITY_LIST,
+  MOBILE_ASSISTANT_LIMITS,
   type MobileAssistantCapability,
 } from '@shared/mobile-assistant.js';
 import {
   getNativePersonalAssistantStatus,
+  hasNativePersonalAssistantDeviceName,
   isAndroidNativePersonalAssistantAvailable,
   openNativePersonalAssistantSettings,
   runNativePersonalAssistantSelfCheck,
   setNativePersonalAssistantCapability,
+  setNativePersonalAssistantDeviceName,
   syncNativePersonalAssistantDevice,
   type NativePersonalAssistantStatus,
 } from '../mobile-assistant-bridge.js';
@@ -21,6 +24,9 @@ export function MobileAssistantSettingsCard() {
   const [status, setStatus] = useState<NativePersonalAssistantStatus | null>(null);
   const [busyCap, setBusyCap] = useState<string | null>(null);
   const [selfCheckMsg, setSelfCheckMsg] = useState<string | null>(null);
+  const [deviceNameDraft, setDeviceNameDraft] = useState<string>('');
+  const [deviceNameNotice, setDeviceNameNotice] = useState<string | null>(null);
+  const deviceNameDirtyRef = useRef(false);
   const seqRef = useRef(0);
 
   const refresh = useCallback(async () => {
@@ -29,6 +35,9 @@ export function MobileAssistantSettingsCard() {
     const next = await getNativePersonalAssistantStatus();
     if (seq === seqRef.current) {
       setStatus(next);
+      if (!deviceNameDirtyRef.current && next) {
+        setDeviceNameDraft(next.customDeviceName ?? '');
+      }
     }
   }, [available]);
 
@@ -45,6 +54,32 @@ export function MobileAssistantSettingsCard() {
   }, [available, refresh]);
 
   if (!available) return null;
+
+  const canRenameDevice = hasNativePersonalAssistantDeviceName();
+
+  const applyDeviceName = async (nextName: string) => {
+    const trimmed = nextName.trim().slice(0, MOBILE_ASSISTANT_LIMITS.MAX_DEVICE_NAME_CHARS);
+    setBusyCap('__device_name__');
+    setDeviceNameNotice(null);
+    try {
+      const res = await setNativePersonalAssistantDeviceName(trimmed);
+      if (!res || !res.ok) {
+        setDeviceNameNotice(t('mobile_assistant.device_name_save_failed'));
+        return;
+      }
+      deviceNameDirtyRef.current = false;
+      setDeviceNameDraft(res.customDeviceName ?? trimmed);
+      await syncNativePersonalAssistantDevice().catch(() => undefined);
+      await refresh();
+      setDeviceNameNotice(
+        trimmed
+          ? t('mobile_assistant.device_name_saved')
+          : t('mobile_assistant.device_name_reset_done'),
+      );
+    } finally {
+      setBusyCap(null);
+    }
+  };
 
   const handleToggle = async (capability: MobileAssistantCapability, enabled: boolean) => {
     setBusyCap(capability);
@@ -85,6 +120,8 @@ export function MobileAssistantSettingsCard() {
   };
 
   const exactAlarmAllowed = status?.exactAlarmAllowed !== false;
+  const defaultDeviceLabel = status?.defaultDeviceName || status?.deviceName || '';
+  const hasCustomDeviceName = Boolean(status?.customDeviceName && status.customDeviceName.trim());
 
   return (
     <div class="settings-card ma-settings-card" data-testid="mobile-assistant-settings-card">
@@ -94,6 +131,67 @@ export function MobileAssistantSettingsCard() {
           <p class="la-desc">{t('mobile_assistant.desc')}</p>
         </div>
       </div>
+
+      {canRenameDevice && (
+        <div class="ma-device-name-card" data-testid="mobile-assistant-device-name-section">
+          <div class="ma-device-name-header">
+            <label class="ma-cap-title" for="ma-device-name-input">
+              {t('mobile_assistant.device_name_label')}
+            </label>
+            <span class="ma-cap-desc">{t('mobile_assistant.device_name_hint')}</span>
+          </div>
+          <div class="ma-device-name-row">
+            <input
+              id="ma-device-name-input"
+              type="text"
+              class="ma-device-name-input"
+              data-testid="mobile-assistant-device-name-input"
+              maxLength={MOBILE_ASSISTANT_LIMITS.MAX_DEVICE_NAME_CHARS}
+              placeholder={defaultDeviceLabel || t('mobile_assistant.device_name_placeholder')}
+              value={deviceNameDraft}
+              disabled={busyCap !== null}
+              onInput={(e) => {
+                deviceNameDirtyRef.current = true;
+                setDeviceNameNotice(null);
+                setDeviceNameDraft((e.currentTarget as HTMLInputElement).value);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && busyCap === null) {
+                  e.preventDefault();
+                  void applyDeviceName(deviceNameDraft);
+                }
+              }}
+            />
+            <div class="ma-device-name-actions">
+              <button
+                type="button"
+                class="settings-btn-primary"
+                disabled={busyCap !== null}
+                data-testid="mobile-assistant-device-name-save-btn"
+                onClick={() => void applyDeviceName(deviceNameDraft)}
+              >
+                {t('mobile_assistant.device_name_save')}
+              </button>
+              {hasCustomDeviceName && (
+                <button
+                  type="button"
+                  class="settings-btn-secondary"
+                  disabled={busyCap !== null}
+                  data-testid="mobile-assistant-device-name-reset-btn"
+                  onClick={() => void applyDeviceName('')}
+                >
+                  {t('mobile_assistant.device_name_reset')}
+                </button>
+              )}
+            </div>
+          </div>
+          {deviceNameNotice && (
+            <p class="ma-device-name-notice" data-testid="mobile-assistant-device-name-notice">
+              {deviceNameNotice}
+            </p>
+          )}
+        </div>
+      )}
 
       <div class="ma-cap-list">
         {MOBILE_ASSISTANT_CAPABILITY_LIST.map((cap) => {

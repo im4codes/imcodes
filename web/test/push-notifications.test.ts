@@ -2470,4 +2470,70 @@ describe('clearDeliveredAskQuestionNotifications', () => {
     expect(pushGetDeliveredNotificationsMock).toHaveBeenCalledTimes(1);
     expect(pushRemoveDeliveredNotificationsMock).toHaveBeenCalledWith({ notifications: [matchingItem] });
   });
+
+  it('forwards confirmed APNs/FCM tokens to mobile-assistant-bridge and seeds cached confirmed target on init', async () => {
+    localStorage.clear();
+    apiFetchMock.mockReset().mockResolvedValue({ ok: true, commands: [] });
+    pushCheckPermissionsMock.mockReset().mockResolvedValue({ receive: 'granted' });
+    pushRequestPermissionsMock.mockReset().mockResolvedValue({ receive: 'granted' });
+    pushRegisterMock.mockReset().mockResolvedValue(undefined);
+    pushAddListenerMock.mockReset().mockImplementation((eventName: string, handler: (payload: unknown) => unknown) => {
+      pushListeners[eventName] = handler;
+      return Promise.resolve({ remove: vi.fn(async () => {}) });
+    });
+    const syncDeviceMock = vi.fn(async () => ({
+      supported: true,
+      deviceId: 'iphone-push-1',
+      platform: 'ios',
+      deviceName: 'Owner iPhone',
+      capabilities: { location: true },
+    }));
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      Plugins: {
+        ImcodesPro: {
+          configureAuth: vi.fn(async () => ({ ok: true })),
+          clearAuth: vi.fn(async () => ({ ok: true })),
+          syncPersonalAssistantDevice: syncDeviceMock,
+        },
+      },
+    };
+    const tokSeed = '1'.repeat(64);
+    const tokNew = '2'.repeat(64);
+    const { recordRegisteredPushTarget } = await import('../src/push-token-registry.js');
+    await recordRegisteredPushTarget({
+      token: tokSeed,
+      platform: 'ios',
+      apiKey: 'api-key',
+      serverUrl: 'https://app.im.codes',
+      userId: 'u-alice',
+      generation: 1,
+      confirmed: true,
+      supersedeHistory: false,
+    });
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ ok: true, unregisterToken: 'unreg-1' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    try {
+      const { initPushNotifications } = await import('../src/push-notifications.js');
+      await initPushNotifications('api-key', 'https://app.im.codes', 'u-alice');
+
+      await vi.waitFor(() => {
+        expect(syncDeviceMock).toHaveBeenCalledWith({ pushToken: tokSeed });
+      });
+
+      syncDeviceMock.mockClear();
+      await pushListeners.registration?.({ value: tokNew });
+      await vi.waitFor(() => {
+        expect(syncDeviceMock).toHaveBeenCalledWith({ pushToken: tokNew });
+      });
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
 });

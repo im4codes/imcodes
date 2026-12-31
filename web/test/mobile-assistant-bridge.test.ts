@@ -19,6 +19,7 @@ import {
   resetMobileAssistantBridgeForTests,
   runNativePersonalAssistantSelfCheck,
   setNativePersonalAssistantCapability,
+  setNativePersonalAssistantDeviceName,
   syncNativePersonalAssistantDevice,
 } from '../src/mobile-assistant-bridge.js';
 
@@ -547,5 +548,139 @@ describe('web/src/mobile-assistant-bridge', () => {
     window.dispatchEvent(new Event('online'));
     await new Promise((resolve) => setTimeout(resolve, 10));
     expect(syncSpy.mock.calls.length).toBe(callsBeforeDetach);
+  });
+
+  it('forwards pushToken/pushBundleId, preserves them across coalesced sync bursts, and clears on auth switch/logout', async () => {
+    const pluginSyncCalls: Array<unknown> = [];
+    const registerBodies: Array<Record<string, unknown>> = [];
+    let releaseFirst!: (v: unknown) => void;
+    let callIdx = 0;
+
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      Plugins: {
+        ImcodesPro: {
+          configureAuth: vi.fn(async () => ({ ok: true })),
+          clearAuth: vi.fn(async () => ({ ok: true })),
+          syncPersonalAssistantDevice: vi.fn((args?: unknown) => {
+            callIdx += 1;
+            pluginSyncCalls.push(args);
+            if (callIdx === 1) {
+              return new Promise((resolve) => { releaseFirst = resolve; });
+            }
+            return Promise.resolve({
+              supported: true,
+              deviceId: 'iphone-1',
+              platform: 'ios',
+              deviceName: 'Main iPhone',
+              capabilities: { location: true },
+            });
+          }),
+        },
+      },
+    };
+
+    const apiFetchImpl = vi.fn(async (path: string, init?: RequestInit) => {
+      if (path === MOBILE_ASSISTANT_API_PATH.DEVICES_REGISTER && init?.body) {
+        registerBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+      }
+      return { ok: true, commands: [] };
+    });
+
+    await configureNativePersonalAssistantAuth({
+      serverOrigin: 'https://app.im.codes',
+      userId: 'u-alice',
+      apiKey: 'k-alice',
+    });
+
+    const tokA = 'a'.repeat(64);
+    const p1 = syncNativePersonalAssistantDevice({ apiFetchImpl: apiFetchImpl as never });
+    // Burst: queued token push followed immediately by a token-less visibility/online sync.
+    const p2 = syncNativePersonalAssistantDevice({
+      apiFetchImpl: apiFetchImpl as never,
+      pushToken: tokA,
+      pushBundleId: 'app.imcodes',
+    });
+    const p3 = syncNativePersonalAssistantDevice();
+    releaseFirst({
+      supported: true,
+      deviceId: 'iphone-1',
+      platform: 'ios',
+      deviceName: 'Main iPhone',
+      capabilities: { location: true },
+    });
+    await Promise.all([p1, p2, p3]);
+
+    expect(pluginSyncCalls).toHaveLength(2);
+    expect(pluginSyncCalls[1]).toEqual({ pushToken: tokA, pushBundleId: 'app.imcodes' });
+    expect(registerBodies).toHaveLength(2);
+    expect(registerBodies[1]?.pushToken).toBe(tokA);
+    expect(registerBodies[1]?.pushBundleId).toBe('app.imcodes');
+
+    // Subsequent token-less sync for the SAME user keeps the cached pushToken.
+    await syncNativePersonalAssistantDevice({ apiFetchImpl: apiFetchImpl as never });
+    expect(registerBodies[2]?.pushToken).toBe(tokA);
+    expect(registerBodies[2]?.pushBundleId).toBe('app.imcodes');
+
+    // Account switch clears cached pushToken/pushBundleId and drops queued token from User A.
+    await configureNativePersonalAssistantAuth({
+      serverOrigin: 'https://app.im.codes',
+      userId: 'u-bob',
+      apiKey: 'k-bob',
+    });
+    await syncNativePersonalAssistantDevice({ apiFetchImpl: apiFetchImpl as never });
+    expect(registerBodies[3]?.pushToken).toBeUndefined();
+    expect(registerBodies[3]?.pushBundleId).toBeUndefined();
+
+    // Logout clears cached token even after User B sets one.
+    const tokB = 'b'.repeat(64);
+    await syncNativePersonalAssistantDevice({ apiFetchImpl: apiFetchImpl as never, pushToken: tokB });
+    expect(registerBodies[4]?.pushToken).toBe(tokB);
+    await clearNativePersonalAssistantAuth();
+    await configureNativePersonalAssistantAuth({
+      serverOrigin: 'https://app.im.codes',
+      userId: 'u-bob',
+      apiKey: 'k-bob',
+    });
+    await syncNativePersonalAssistantDevice({ apiFetchImpl: apiFetchImpl as never });
+    expect(registerBodies[5]?.pushToken).toBeUndefined();
+  });
+
+  it('persists custom device name when supported and degrades silently on older plugins', async () => {
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'android',
+      Plugins: {
+        MobileAssistant: {
+          getPersonalAssistantStatus: vi.fn(async () => ({ supported: true })),
+        },
+      },
+    };
+    expect(await setNativePersonalAssistantDeviceName('Work Phone')).toBeNull();
+
+    const setNameMock = vi.fn(async ({ deviceName }: { deviceName: string }) => ({
+      ok: true,
+      deviceName: deviceName || 'Xiaomi 15',
+      defaultDeviceName: 'Xiaomi 15',
+      customDeviceName: deviceName || null,
+    }));
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'android',
+      Plugins: {
+        MobileAssistant: {
+          getPersonalAssistantStatus: vi.fn(async () => ({ supported: true })),
+          setPersonalAssistantDeviceName: setNameMock,
+        },
+      },
+    };
+    expect(await setNativePersonalAssistantDeviceName('主力机')).toEqual({
+      ok: true,
+      deviceName: '主力机',
+      defaultDeviceName: 'Xiaomi 15',
+      customDeviceName: '主力机',
+    });
+    expect(setNameMock).toHaveBeenCalledWith({ deviceName: '主力机' });
   });
 });

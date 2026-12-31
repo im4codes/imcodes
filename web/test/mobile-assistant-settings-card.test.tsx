@@ -134,4 +134,80 @@ describe('MobileAssistantSettingsCard', () => {
       expect(readKeys(locale), `locale mismatch for ${locale}`).toEqual(enKeys);
     }
   });
+
+  it('supports saving, resetting, and handling errors for custom device name on Android native', async () => {
+    let customDeviceName: string | null = null;
+    const defaultDeviceName = 'Xiaomi 24069RA21C';
+    const buildStatus = () => ({
+      supported: true,
+      deviceId: 'android-dev-rename',
+      platform: 'android',
+      deviceName: customDeviceName ?? defaultDeviceName,
+      defaultDeviceName,
+      customDeviceName,
+      osVersion: 'Android 15',
+      exactAlarmAllowed: true,
+      notificationsAllowed: true,
+      capabilities: { location: false, backgroundLocation: false, alarm: false, calendar: false, reminders: false },
+      permissions: {
+        location: { enabled: false, permission: 'denied' },
+        backgroundLocation: { enabled: false, permission: 'denied' },
+        alarm: { enabled: false, permission: 'denied' },
+        calendar: { enabled: false, permission: 'denied' },
+        reminders: { enabled: false, permission: 'denied' },
+      },
+    });
+    const setName = vi.fn(async ({ deviceName }: { deviceName: string }) => {
+      const trimmed = deviceName.trim();
+      customDeviceName = trimmed || null;
+      return {
+        ok: true,
+        deviceName: customDeviceName ?? defaultDeviceName,
+        defaultDeviceName,
+        customDeviceName,
+      };
+    });
+    const syncDevice = vi.fn(async () => buildStatus());
+
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'android',
+      Plugins: {
+        MobileAssistant: {
+          getPersonalAssistantStatus: vi.fn(async () => buildStatus()),
+          setPersonalAssistantDeviceName: setName,
+          syncPersonalAssistantDevice: syncDevice,
+        },
+      },
+    };
+
+    const { getByTestId, queryByTestId } = render(<MobileAssistantSettingsCard />);
+    await waitFor(() => expect(getByTestId('mobile-assistant-device-name-section')).toBeTruthy());
+
+    const input = getByTestId('mobile-assistant-device-name-input') as HTMLInputElement;
+    expect(input.placeholder).toBe(defaultDeviceName);
+    expect(queryByTestId('mobile-assistant-device-name-reset-btn')).toBeNull();
+
+    // Save custom CJK name.
+    fireEvent.input(input, { target: { value: '  工作手机  ' } });
+    fireEvent.click(getByTestId('mobile-assistant-device-name-save-btn'));
+    await waitFor(() => expect(setName).toHaveBeenCalledWith({ deviceName: '工作手机' }));
+    await waitFor(() => expect(getByTestId('mobile-assistant-device-name-notice').textContent).toBe('mobile_assistant.device_name_saved'));
+    await waitFor(() => expect(getByTestId('mobile-assistant-device-name-reset-btn')).toBeTruthy());
+    expect(syncDevice).toHaveBeenCalled();
+
+    // Failed save keeps draft and shows error notice.
+    setName.mockResolvedValueOnce({ ok: false, deviceName: '工作手机', defaultDeviceName, customDeviceName });
+    fireEvent.input(input, { target: { value: '备用机' } });
+    fireEvent.click(getByTestId('mobile-assistant-device-name-save-btn'));
+    await waitFor(() => expect(getByTestId('mobile-assistant-device-name-notice').textContent).toBe('mobile_assistant.device_name_save_failed'));
+    expect(input.value).toBe('备用机');
+
+    // Reset clears back to default.
+    fireEvent.click(getByTestId('mobile-assistant-device-name-reset-btn'));
+    await waitFor(() => expect(setName).toHaveBeenCalledWith({ deviceName: '' }));
+    await waitFor(() => expect(getByTestId('mobile-assistant-device-name-notice').textContent).toBe('mobile_assistant.device_name_reset_done'));
+    await waitFor(() => expect(queryByTestId('mobile-assistant-device-name-reset-btn')).toBeNull());
+    expect(input.value).toBe('');
+  });
 });

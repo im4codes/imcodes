@@ -74,6 +74,7 @@ public final class MobileAssistantStore {
     public static final int SAFE_RESULT_BYTES = 31_500;
     public static final int MAX_COUNTDOWN_SECONDS = 7 * 24 * 3600;
     public static final int MAX_LABEL_CHARS = 200;
+    public static final int MAX_DEVICE_NAME_CHARS = 120;
     public static final int MAX_TITLE_CHARS = 300;
     public static final int MAX_NOTES_CHARS = 2_000;
     public static final int MAX_LOCATION_CHARS = 300;
@@ -94,6 +95,7 @@ public final class MobileAssistantStore {
     public static final String ERROR_UNSUPPORTED = "unsupported_command";
 
     private static final String KEY_DEVICE_ID = "device_id";
+    private static final String KEY_CUSTOM_DEVICE_NAME = "custom_device_name";
     private static final String KEY_CAP_PREFIX = "cap_";
     private static final String KEY_AUTH_SERVER_URL = "auth_server_url";
     private static final String KEY_AUTH_USER_ID = "auth_user_id";
@@ -247,6 +249,46 @@ public final class MobileAssistantStore {
             String fresh = UUID.randomUUID().toString().toLowerCase(Locale.US);
             backing.putString(KEY_DEVICE_ID, fresh);
             return fresh;
+        }
+    }
+
+    /**
+     * Normalize a user-supplied custom device name to match the shared 120-char
+     * contract without splitting UTF-16 surrogate pairs. Blank/null resets to default.
+     */
+    @Nullable
+    public static String normalizeCustomDeviceName(@Nullable String raw) {
+        if (raw == null) return null;
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) return null;
+        if (trimmed.length() <= MAX_DEVICE_NAME_CHARS) return trimmed;
+        int end = MAX_DEVICE_NAME_CHARS;
+        if (Character.isHighSurrogate(trimmed.charAt(end - 1))) {
+            end -= 1;
+        }
+        String bounded = trimmed.substring(0, end).trim();
+        return bounded.isEmpty() ? null : bounded;
+    }
+
+    /** Return the persisted device-local custom name, or {@code null} when using hardware default. */
+    @Nullable
+    public String getCustomDeviceName() {
+        synchronized (STORE_LOCK) {
+            return normalizeCustomDeviceName(backing.getString(KEY_CUSTOM_DEVICE_NAME, null));
+        }
+    }
+
+    /** Persist a custom device-local name (blank/null clears back to default). */
+    @Nullable
+    public String setCustomDeviceName(@Nullable String rawName) {
+        String normalized = normalizeCustomDeviceName(rawName);
+        synchronized (STORE_LOCK) {
+            if (normalized == null) {
+                backing.remove(KEY_CUSTOM_DEVICE_NAME);
+            } else {
+                backing.putString(KEY_CUSTOM_DEVICE_NAME, normalized);
+            }
+            return normalized;
         }
     }
 

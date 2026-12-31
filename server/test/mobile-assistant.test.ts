@@ -819,4 +819,111 @@ describe('mobile-assistant migration and routes', () => {
       serverOrigin: 'https://selfhosted.example.invalid',
     });
   });
+
+  it('includes deviceName alongside deviceId in all invoke response branches', async () => {
+    const { db, commands } = createFakeDb();
+    const { bus } = createFakePubSub();
+    await startMobileAssistantCluster(bus);
+    const app = makeApp(db);
+    const token = await signJwt({ sub: 'u-alice', role: 'member' }, JWT_SECRET);
+
+    await app.request(MOBILE_ASSISTANT_API_PATH.DEVICES_REGISTER, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        deviceId: 'android-work',
+        platform: 'android',
+        deviceName: '工作主力机',
+        capabilities: { location: true, alarm: true },
+      }),
+    });
+
+    // 1. Live completion branch.
+    const livePromise = app.request(MOBILE_ASSISTANT_API_PATH.INVOKE, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        deviceId: 'android-work',
+        command: MOBILE_ASSISTANT_COMMAND.ALARM_LIST,
+        timeoutMs: 2_000,
+      }),
+    });
+    await vi.waitFor(() => expect(commands.size).toBe(1));
+    const liveCmdId = [...commands.keys()][0]!;
+    await app.request(MOBILE_ASSISTANT_API_PATH.commandResult(liveCmdId), {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ok: true, data: { alarms: [] } }),
+    });
+    const liveRes = await (await livePromise).json() as Record<string, unknown>;
+    expect(liveRes).toMatchObject({ ok: true, deviceId: 'android-work', deviceName: '工作主力机' });
+
+    // 2. Timeout error branch (no cached location).
+    const timeoutRes = await (await app.request(MOBILE_ASSISTANT_API_PATH.INVOKE, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        deviceId: 'android-work',
+        command: MOBILE_ASSISTANT_COMMAND.LOCATION_GET_CURRENT,
+        allowCached: false,
+        timeoutMs: 2_000,
+      }),
+    })).json() as Record<string, unknown>;
+    expect(timeoutRes).toMatchObject({
+      ok: false,
+      deviceId: 'android-work',
+      deviceName: '工作主力机',
+      errorCode: MOBILE_ASSISTANT_ERROR.DEVICE_TIMEOUT,
+    });
+
+    // 3. Cached location fallback branch.
+    await app.request(MOBILE_ASSISTANT_API_PATH.DEVICES_LOCATION, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        deviceId: 'android-work',
+        location: { latitude: 31.23, longitude: 121.47, timestampMs: Date.now() },
+      }),
+    });
+    const cachedRes = await (await app.request(MOBILE_ASSISTANT_API_PATH.INVOKE, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        deviceId: 'android-work',
+        command: MOBILE_ASSISTANT_COMMAND.LOCATION_GET_CURRENT,
+        allowCached: true,
+        timeoutMs: 2_000,
+      }),
+    })).json() as Record<string, unknown>;
+    expect(cachedRes).toMatchObject({
+      ok: true,
+      stale: true,
+      deviceId: 'android-work',
+      deviceName: '工作主力机',
+    });
+
+    // 4. Settled-after-timeout branch (DB already settled before timeout expired UPDATE runs).
+    const settledPromise = app.request(MOBILE_ASSISTANT_API_PATH.INVOKE, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        deviceId: 'android-work',
+        command: MOBILE_ASSISTANT_COMMAND.ALARM_LIST,
+        timeoutMs: 2_000,
+      }),
+    });
+    await vi.waitFor(() => expect(commands.size).toBe(4));
+    const settledCmdId = [...commands.keys()][3]!;
+    const settledRec = commands.get(settledCmdId)!;
+    settledRec.status = MOBILE_ASSISTANT_COMMAND_STATUS.COMPLETED;
+    settledRec.result_json = JSON.stringify({ alarms: [{ id: 'a1' }] });
+    settledRec.completed_at = Date.now();
+    const settledRes = await (await settledPromise).json() as Record<string, unknown>;
+    expect(settledRes).toMatchObject({
+      ok: true,
+      deviceId: 'android-work',
+      deviceName: '工作主力机',
+      data: { alarms: [{ id: 'a1' }] },
+    });
+  }, 15_000);
 });

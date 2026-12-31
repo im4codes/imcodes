@@ -8606,6 +8606,14 @@
         "title": "Recordatorios",
         "desc": "Gestiona recordatorios locales con avisos de vencimiento."
       }
-    }
+    },
+    "device_name_label": "Nombre del dispositivo",
+    "device_name_hint": "Configura un nombre personalizado para distinguir varios teléfonos.",
+    "device_name_placeholder": "p. ej., Teléfono de trabajo",
+    "device_name_save": "Guardar",
+    "device_name_reset": "Restablecer",
+    "device_name_saved": "Nombre del dispositivo guardado.",
+    "device_name_reset_done": "Nombre restablecido al valor predeterminado.",
+    "device_name_save_failed": "No se pudo guardar el nombre del dispositivo."
   }
 }

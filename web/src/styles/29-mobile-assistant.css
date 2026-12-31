@@ -1,3 +1,51 @@
+.ma-device-name-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.ma-device-name-header {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.ma-device-name-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.ma-device-name-input {
+  flex: 1 1 180px;
+  min-width: 0;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  color: inherit;
+  font-size: 13px;
+}
+
+.ma-device-name-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.ma-device-name-notice {
+  margin: 0;
+  font-size: 12px;
+  opacity: 0.85;
+}
+
 .ma-cap-list {
   display: flex;
   flex-direction: column;

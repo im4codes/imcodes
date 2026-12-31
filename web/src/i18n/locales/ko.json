@@ -8606,6 +8606,14 @@
         "title": "미리 알림",
         "desc": "만기 알림이 있는 로컬 미리 알림을 관리합니다."
       }
-    }
+    },
+    "device_name_label": "기기 이름",
+    "device_name_hint": "여러 휴대전화를 구분할 수 있도록 사용자 지정 이름을 설정하세요.",
+    "device_name_placeholder": "예: 업무용 폰",
+    "device_name_save": "저장",
+    "device_name_reset": "기본값으로 재설정",
+    "device_name_saved": "기기 이름이 저장되었습니다.",
+    "device_name_reset_done": "기본 기기 이름으로 재설정되었습니다.",
+    "device_name_save_failed": "기기 이름을 저장하지 못했습니다."
   }
 }

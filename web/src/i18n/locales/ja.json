@@ -8606,6 +8606,14 @@
         "title": "リマインダー",
         "desc": "期限通知付きのローカルリマインダーを管理します。"
       }
-    }
+    },
+    "device_name_label": "デバイス名",
+    "device_name_hint": "複数のスマートフォンを区別できるよう、任意の名前を設定できます。",
+    "device_name_placeholder": "例：仕事用スマホ",
+    "device_name_save": "保存",
+    "device_name_reset": "デフォルトに戻す",
+    "device_name_saved": "デバイス名を保存しました。",
+    "device_name_reset_done": "デフォルトのデバイス名に戻しました。",
+    "device_name_save_failed": "デバイス名の保存に失敗しました。"
   }
 }

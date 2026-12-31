@@ -795,4 +795,40 @@ public class MobileAssistantAndroidTest {
                 );
         assertNull(MobileAssistantCalendarHelper.planEventUpdate(titleOnly, unknownMaster));
     }
+
+    @Test
+    public void store_customDeviceNamePersistsTrimsBoundsEmojiAndResets() {
+        MobileAssistantStore store = new MobileAssistantStore(new InMemoryBacking());
+        assertNull(store.getCustomDeviceName());
+
+        // CJK + emoji + surrounding whitespace.
+        assertEquals("主力机 📱", store.setCustomDeviceName("  主力机 📱  "));
+        assertEquals("主力机 📱", store.getCustomDeviceName());
+
+        // Device-local: survives auth switches and logout.
+        assertTrue(store.configureAuth("https://a.example.com", "u-a", "k-a"));
+        assertEquals("主力机 📱", store.getCustomDeviceName());
+        store.clearAuth();
+        assertEquals("主力机 📱", store.getCustomDeviceName());
+
+        // Bounded at 120 UTF-16 code units without splitting surrogate pair at boundary.
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 119; i++) sb.append('a');
+        sb.append("📱"); // surrogate pair spans indices 119 and 120
+        String bounded = store.setCustomDeviceName(sb.toString());
+        assertNotNull(bounded);
+        assertEquals(119, bounded.length());
+        assertFalse(Character.isHighSurrogate(bounded.charAt(bounded.length() - 1)));
+
+        // Whitespace-only or null resets to hardware default.
+        assertNull(store.setCustomDeviceName("   "));
+        assertNull(store.getCustomDeviceName());
+        assertEquals("Work", store.setCustomDeviceName("Work"));
+        assertNull(store.setCustomDeviceName(null));
+        assertNull(store.getCustomDeviceName());
+
+        // Hardware default resolver fallback.
+        assertEquals("Xiaomi 24069RA21C", MobileAssistantPlugin.resolveDefaultDeviceName("Xiaomi", "24069RA21C"));
+        assertEquals("Android", MobileAssistantPlugin.resolveDefaultDeviceName("  ", null));
+    }
 }

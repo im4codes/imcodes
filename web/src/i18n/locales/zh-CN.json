@@ -8606,6 +8606,14 @@
         "title": "提醒事项",
         "desc": "管理带到期通知的本机提醒事项。"
       }
-    }
+    },
+    "device_name_label": "设备名称",
+    "device_name_hint": "设置自定义名称，方便你和 AI 在多台手机间准确区分。",
+    "device_name_placeholder": "例如：主力机、工作手机",
+    "device_name_save": "保存",
+    "device_name_reset": "恢复默认",
+    "device_name_saved": "设备名称已保存。",
+    "device_name_reset_done": "已恢复默认设备名称。",
+    "device_name_save_failed": "保存设备名称失败。"
   }
 }

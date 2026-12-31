@@ -38,6 +38,8 @@ export interface NativePersonalAssistantStatus {
   deviceId?: string;
   platform?: MobileAssistantPlatform;
   deviceName?: string;
+  defaultDeviceName?: string;
+  customDeviceName?: string | null;
   osVersion?: string;
   capabilities?: Partial<MobileAssistantCapabilities>;
   permissions?: Partial<Record<MobileAssistantCapability, NativePersonalAssistantPermissionInfo>>;
@@ -78,10 +80,20 @@ interface NativePersonalAssistantPluginContract {
     userId?: string;
     serverOrigin?: string;
   }) => Promise<NativePersonalAssistantCommandResult>;
+  setPersonalAssistantDeviceName?: (args: {
+    deviceName: string;
+  }) => Promise<{
+    ok?: boolean;
+    deviceName?: string;
+    defaultDeviceName?: string;
+    customDeviceName?: string | null;
+  }>;
   syncPersonalAssistantDevice?: (args?: {
     serverOrigin?: string;
     userId?: string;
     apiKey?: string;
+    pushToken?: string | null;
+    pushBundleId?: string | null;
   }) => Promise<NativePersonalAssistantStatus>;
   configureAuth?: (args: {
     serverOrigin: string;
@@ -102,6 +114,8 @@ const SKIP_REPORT_ERROR_CODES = new Set<string>([
 const inFlightCommands = new Set<string>();
 const completedCommands = new Map<string, number>();
 let cachedLocalDeviceId: string | null = null;
+let cachedLocalPushToken: string | null = null;
+let cachedLocalPushBundleId: string | null = null;
 let bridgeAuthGeneration = 0;
 let activeBridgeAuth: { serverOrigin: string; userId: string } | null = null;
 let syncInFlight: Promise<boolean> | null = null;
@@ -173,6 +187,10 @@ export async function configureNativePersonalAssistantAuth(args: {
     inFlightCommands.clear();
     completedCommands.clear();
     cachedLocalDeviceId = null;
+    cachedLocalPushToken = null;
+    cachedLocalPushBundleId = null;
+    resyncPending = false;
+    pendingResyncOptions = null;
     activeBridgeAuth = nextOrigin && nextUserId
       ? { serverOrigin: nextOrigin, userId: nextUserId }
       : null;
@@ -193,6 +211,8 @@ export async function clearNativePersonalAssistantAuth(): Promise<void> {
   inFlightCommands.clear();
   completedCommands.clear();
   cachedLocalDeviceId = null;
+  cachedLocalPushToken = null;
+  cachedLocalPushBundleId = null;
   resyncPending = false;
   pendingResyncOptions = null;
   const plugin = getOptionalAssistantPlugin();
@@ -345,8 +365,60 @@ export async function setNativePersonalAssistantCapability(
 
 type FetchLike = <T = unknown>(path: string, init?: RequestInit) => Promise<T>;
 
+export function hasNativePersonalAssistantDeviceName(): boolean {
+  const plugin = getOptionalAssistantPlugin();
+  return Boolean(plugin && typeof plugin.setPersonalAssistantDeviceName === 'function');
+}
+
+export async function setNativePersonalAssistantDeviceName(
+  deviceName: string,
+): Promise<{
+  ok: boolean;
+  deviceName?: string;
+  defaultDeviceName?: string;
+  customDeviceName?: string | null;
+} | null> {
+  const plugin = getOptionalAssistantPlugin();
+  if (!plugin || typeof plugin.setPersonalAssistantDeviceName !== 'function') return null;
+  try {
+    const res = await plugin.setPersonalAssistantDeviceName({ deviceName });
+    return {
+      ok: res?.ok !== false,
+      ...(typeof res?.deviceName === 'string' ? { deviceName: res.deviceName } : {}),
+      ...(typeof res?.defaultDeviceName === 'string' ? { defaultDeviceName: res.defaultDeviceName } : {}),
+      ...(res?.customDeviceName !== undefined ? { customDeviceName: res.customDeviceName } : {}),
+    };
+  } catch {
+    return { ok: false };
+  }
+}
+
 export interface MobileAssistantBridgeOptions {
   apiFetchImpl?: FetchLike;
+  pushToken?: string | null;
+  pushBundleId?: string | null;
+}
+
+function normalizeOptionalBridgeToken(raw: string | null | undefined): string | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null) return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function mergeBridgeSyncOptions(
+  prev: MobileAssistantBridgeOptions | null,
+  next: MobileAssistantBridgeOptions,
+): MobileAssistantBridgeOptions {
+  return {
+    ...(next.apiFetchImpl ?? prev?.apiFetchImpl ? { apiFetchImpl: next.apiFetchImpl ?? prev?.apiFetchImpl } : {}),
+    ...(next.pushToken !== undefined
+      ? { pushToken: next.pushToken }
+      : (prev?.pushToken !== undefined ? { pushToken: prev.pushToken } : {})),
+    ...(next.pushBundleId !== undefined
+      ? { pushBundleId: next.pushBundleId }
+      : (prev?.pushBundleId !== undefined ? { pushBundleId: prev.pushBundleId } : {})),
+  };
 }
 
 async function executeAndReportCommand(
@@ -426,9 +498,32 @@ async function runSingleSync(options: MobileAssistantBridgeOptions): Promise<boo
   const capturedAuth = activeBridgeAuth ? { ...activeBridgeAuth } : null;
   const fetchFn = options.apiFetchImpl ?? (apiFetch as FetchLike);
 
+  const explicitPushToken = normalizeOptionalBridgeToken(options.pushToken);
+  const explicitPushBundleId = normalizeOptionalBridgeToken(options.pushBundleId);
+  if (explicitPushToken !== undefined && capturedGen === bridgeAuthGeneration) {
+    cachedLocalPushToken = explicitPushToken;
+  }
+  if (explicitPushBundleId !== undefined && capturedGen === bridgeAuthGeneration) {
+    cachedLocalPushBundleId = explicitPushBundleId;
+  }
+
+  const pluginSyncArgs: { pushToken?: string | null; pushBundleId?: string | null } = {};
+  const preSyncToken = explicitPushToken !== undefined
+    ? explicitPushToken
+    : (cachedLocalPushToken !== null ? cachedLocalPushToken : undefined);
+  const preSyncBundleId = explicitPushBundleId !== undefined
+    ? explicitPushBundleId
+    : (cachedLocalPushBundleId !== null ? cachedLocalPushBundleId : undefined);
+  if (preSyncToken !== undefined) pluginSyncArgs.pushToken = preSyncToken;
+  if (preSyncBundleId !== undefined) pluginSyncArgs.pushBundleId = preSyncBundleId;
+
   let status: NativePersonalAssistantStatus | null = null;
   if (typeof plugin.syncPersonalAssistantDevice === 'function') {
-    status = await plugin.syncPersonalAssistantDevice().catch(() => null);
+    status = await (
+      Object.keys(pluginSyncArgs).length > 0
+        ? plugin.syncPersonalAssistantDevice(pluginSyncArgs)
+        : plugin.syncPersonalAssistantDevice()
+    ).catch(() => null);
   } else if (typeof plugin.getPersonalAssistantStatus === 'function') {
     status = await plugin.getPersonalAssistantStatus().catch(() => null);
   }
@@ -445,6 +540,25 @@ async function runSingleSync(options: MobileAssistantBridgeOptions): Promise<boo
   if (!deviceId || !platform || !deviceName || !capabilities) return false;
   cachedLocalDeviceId = deviceId;
 
+  const statusPushToken = normalizeOptionalBridgeToken(status.pushToken);
+  const statusPushBundleId = normalizeOptionalBridgeToken(status.pushBundleId);
+  const effectivePushToken = explicitPushToken !== undefined
+    ? explicitPushToken
+    : (statusPushToken !== undefined
+      ? statusPushToken
+      : (cachedLocalPushToken !== null ? cachedLocalPushToken : undefined));
+  const effectivePushBundleId = explicitPushBundleId !== undefined
+    ? explicitPushBundleId
+    : (statusPushBundleId !== undefined
+      ? statusPushBundleId
+      : (cachedLocalPushBundleId !== null ? cachedLocalPushBundleId : undefined));
+  if (effectivePushToken !== undefined) {
+    cachedLocalPushToken = effectivePushToken;
+  }
+  if (effectivePushBundleId !== undefined) {
+    cachedLocalPushBundleId = effectivePushBundleId;
+  }
+
   const cachedLocation = status.cachedLocation
     ? normalizeCachedLocation(status.cachedLocation)
     : undefined;
@@ -458,8 +572,8 @@ async function runSingleSync(options: MobileAssistantBridgeOptions): Promise<boo
       deviceName,
       ...(status.osVersion ? { osVersion: status.osVersion } : {}),
       capabilities,
-      ...(status.pushToken !== undefined ? { pushToken: status.pushToken } : {}),
-      ...(status.pushBundleId !== undefined ? { pushBundleId: status.pushBundleId } : {}),
+      ...(effectivePushToken !== undefined ? { pushToken: effectivePushToken } : {}),
+      ...(effectivePushBundleId !== undefined ? { pushBundleId: effectivePushBundleId } : {}),
       ...(cachedLocation ? { cachedLocation } : {}),
     }),
   }).catch(() => undefined);
@@ -481,7 +595,7 @@ export async function syncNativePersonalAssistantDevice(
   if (!getOptionalAssistantPlugin()) return false;
   if (syncInFlight) {
     resyncPending = true;
-    pendingResyncOptions = options;
+    pendingResyncOptions = mergeBridgeSyncOptions(pendingResyncOptions, options);
     return syncInFlight;
   }
 
@@ -496,7 +610,7 @@ export async function syncNativePersonalAssistantDevice(
         if (!resyncPending) {
           return lastResult;
         }
-        currentOptions = pendingResyncOptions ?? options;
+        currentOptions = pendingResyncOptions ?? {};
       }
     } finally {
       syncInFlight = null;
@@ -592,6 +706,8 @@ export function resetMobileAssistantBridgeForTests(): void {
   inFlightCommands.clear();
   completedCommands.clear();
   cachedLocalDeviceId = null;
+  cachedLocalPushToken = null;
+  cachedLocalPushBundleId = null;
   bridgeAuthGeneration = 0;
   activeBridgeAuth = null;
   syncInFlight = null;
