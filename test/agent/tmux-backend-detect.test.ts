@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { accessSync, chmodSync, constants as fsConstants, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -305,11 +305,115 @@ describe('tmux backend detection, macOS bundled tmux discovery, and POSIX wrappe
     chmodSync(rtBin, 0o755);
   });
 
+  it('preserves PATH tmux priority without external which, handles empty/non-exec PATH entries, and finds wezterm without which', () => {
+    if (process.platform === 'win32') return;
+    const fakeHome = makeTempDir('imcodes-nowhich-home-');
+    const systemBin = makeTempDir('imcodes-nowhich-sys-');
+    const bundledBin = path.join(fakeHome, 'Applications', 'IM.codes.app', 'Contents', 'Resources', 'bin');
+    const bundledTi = path.join(fakeHome, 'Applications', 'IM.codes.app', 'Contents', 'Resources', 'terminfo');
+    mkdirSync(bundledBin, { recursive: true });
+    mkdirSync(bundledTi, { recursive: true });
+
+    const sysTmux = path.join(systemBin, 'tmux');
+    writeFileSync(sysTmux, '#!/bin/sh\necho SYSTEM_TMUX\n', { mode: 0o755 });
+    writeFileSync(path.join(bundledBin, 'tmux'), '#!/bin/sh\necho BUNDLED_TMUX\n', { mode: 0o755 });
+
+    // No `which` exists in `systemBin`, yet `PATH` contains executable `tmux`.
+    const env: NodeJS.ProcessEnv = { HOME: fakeHome, PATH: systemBin, TERMINFO_DIRS: '/custom/ti' };
+    const beforeWhich = execFileSync('/bin/sh', ['-c', 'command -v tmux'], { env, encoding: 'utf8' }).trim();
+    expect(beforeWhich).toBe(sysTmux);
+
+    const backend = detectBackendWith({
+      platform: 'darwin',
+      env,
+      moduleUrl: 'file:///nonexistent/Contents/Resources/daemon-runtime/package/dist/src/agent/tmux.js',
+      execPath: '/nonexistent/Contents/Resources/daemon-runtime/bin/node',
+      homeDir: fakeHome,
+    });
+    expect(backend).toBe('tmux');
+    expect(env.PATH).toBe(systemBin);
+    expect(env.TERMINFO_DIRS).toBe('/custom/ti');
+    const afterWhich = execFileSync('/bin/sh', ['-c', 'command -v tmux'], { env, encoding: 'utf8' }).trim();
+    expect(afterWhich).toBe(sysTmux);
+
+    // Non-executable file and directory named `tmux` are ignored (bundled fallback wins on darwin).
+    // Filter out host global dirs so the assertion stays deterministic on Macs with Homebrew/app installed.
+    const hostGlobalPrefix = (p: string) =>
+      p.startsWith('/opt/homebrew/bin/') ||
+      p.startsWith('/usr/local/bin/') ||
+      p.startsWith('/Applications/IM.codes.app/');
+    const scopedHasExecutable = (p: string) => {
+      if (hostGlobalPrefix(p)) return false;
+      try {
+        if (!statSync(p).isFile()) return false;
+        accessSync(p, fsConstants.X_OK);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const badBin = makeTempDir('imcodes-bad-bin-');
+    const dirBin = makeTempDir('imcodes-dir-bin-');
+    writeFileSync(path.join(badBin, 'tmux'), '#!/bin/sh\n', { mode: 0o644 });
+    mkdirSync(path.join(dirBin, 'tmux'));
+    const envFallback: NodeJS.ProcessEnv = { HOME: fakeHome, PATH: `${badBin}:${dirBin}` };
+    expect(detectBackendWith({
+      platform: 'darwin',
+      env: envFallback,
+      moduleUrl: 'file:///nonexistent/Contents/Resources/daemon-runtime/package/dist/src/agent/tmux.js',
+      execPath: '/nonexistent/Contents/Resources/daemon-runtime/bin/node',
+      homeDir: fakeHome,
+      hasExecutable: scopedHasExecutable,
+    })).toBe('tmux');
+    expect(envFallback.PATH).toBe(`${bundledBin}:${badBin}:${dirBin}`);
+    expect(envFallback.TERMINFO_DIRS).toBe(`${bundledTi}:/usr/share/terminfo`);
+
+    // Empty/unset PATH never resolves cwd `./tmux` by accident; leading empty segment (`:other`) does per POSIX.
+    const cwdDir = makeTempDir('imcodes-cwd-tmux-');
+    const otherDir = makeTempDir('imcodes-other-dir-');
+    const cwdTmux = path.join(cwdDir, 'tmux');
+    writeFileSync(cwdTmux, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    const prevCwd = process.cwd();
+    try {
+      process.chdir(cwdDir);
+      expect(() => detectBackendWith({
+        platform: 'linux',
+        env: { HOME: fakeHome, PATH: '' },
+      })).toThrow('No terminal multiplexer found');
+      expect(() => detectBackendWith({
+        platform: 'linux',
+        env: { HOME: fakeHome },
+      })).toThrow('No terminal multiplexer found');
+
+      const envEmptySeg: NodeJS.ProcessEnv = { HOME: fakeHome, PATH: `:${otherDir}` };
+      expect(detectBackendWith({
+        platform: 'darwin',
+        env: envEmptySeg,
+        moduleUrl: 'file:///nonexistent/Contents/Resources/daemon-runtime/package/dist/src/agent/tmux.js',
+        execPath: '/nonexistent/Contents/Resources/daemon-runtime/bin/node',
+        homeDir: fakeHome,
+        hasExecutable: scopedHasExecutable,
+      })).toBe('tmux');
+      expect(envEmptySeg.PATH).toBe(`:${otherDir}`);
+      expect(envEmptySeg.TERMINFO_DIRS).toBeUndefined();
+    } finally {
+      process.chdir(prevCwd);
+    }
+
+    // `wezterm` is also discovered via PATH scan without external `which`.
+    const wezBin = makeTempDir('imcodes-wez-bin-');
+    writeFileSync(path.join(wezBin, 'wezterm'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    expect(detectBackendWith({
+      platform: 'linux',
+      env: { HOME: fakeHome, PATH: wezBin },
+    })).toBe('wezterm');
+  });
+
   it('subprocess counterexample: tmux.ts and imcodes memory mcp tools/call succeed under stripped no-tmux PATH', async () => {
     if (process.platform === 'win32') return;
     const fakeHome = makeTempDir('imcodes-mcp-home-');
 
-    // Direct tmux.ts module-load check: succeeds with IMCODES_MEMORY_MCP_BACKEND=1, throws without it.
+    // Direct tmux.ts module-load check: succeeds with IMCODES_MEMORY_MCP_BACKEND=1.
     const okOut = execFileSync(
       process.execPath,
       ['--import', 'tsx', '-e', "import('./src/agent/tmux.ts').then(m => console.log('BACKEND=' + m.BACKEND))"],
@@ -321,16 +425,31 @@ describe('tmux backend detection, macOS bundled tmux discovery, and POSIX wrappe
     );
     expect(okOut.trim()).toBe('BACKEND=tmux');
 
-    expect(() => execFileSync(
-      process.execPath,
-      ['--import', 'tsx', '-e', "import('./src/agent/tmux.ts')"],
-      {
-        cwd: REPO_ROOT,
-        env: { HOME: fakeHome, PATH: '/nonexistent' },
-        stdio: 'pipe',
-        encoding: 'utf8',
-      },
-    )).toThrow();
+    // Real no-mux negative subprocess check only on Linux where no absolute Homebrew/App
+    // candidate dirs are probed (macOS hosts may legitimately have Homebrew or IM.codes.app
+    // installed; darwin no-candidate throw is covered deterministically by the unit matrix above).
+    if (process.platform === 'linux') {
+      let negStderr = '';
+      let negStatus: number | null = 0;
+      try {
+        execFileSync(
+          process.execPath,
+          ['--import', 'tsx', '-e', "import('./src/agent/tmux.ts')"],
+          {
+            cwd: REPO_ROOT,
+            env: { HOME: fakeHome, PATH: '/nonexistent' },
+            stdio: 'pipe',
+            encoding: 'utf8',
+          },
+        );
+      } catch (err: unknown) {
+        const e = err as { status?: number | null; stderr?: string };
+        negStatus = e.status ?? null;
+        negStderr = e.stderr ?? '';
+      }
+      expect(negStatus).not.toBe(0);
+      expect(negStderr).toContain('No terminal multiplexer found');
+    }
 
     // End-to-end stdio MCP subprocess under stripped PATH with NO tmux/wezterm:
     // initialize + tools/list + tools/call (mcp_tool_search) must all respond promptly.

@@ -1,4 +1,3 @@
-import { execFileSync } from 'child_process';
 import { createRequire } from 'module';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -25,12 +24,15 @@ export interface DetectBackendOptions {
 }
 
 function defaultHasCommand(cmd: string, env: NodeJS.ProcessEnv): boolean {
-  try {
-    execFileSync('which', [cmd], { stdio: 'ignore', env });
-    return true;
-  } catch {
-    return false;
+  const rawPath = env.PATH;
+  if (!rawPath) return false;
+  for (const part of rawPath.split(path.delimiter)) {
+    const dir = part === '' ? '.' : part;
+    if (defaultHasExecutable(path.join(dir, cmd))) {
+      return true;
+    }
   }
+  return false;
 }
 
 function defaultHasExecutable(filePath: string): boolean {
