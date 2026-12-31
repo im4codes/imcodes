@@ -1,71 +1,136 @@
 //! Native desktop screen lock, lock-state/idle detection, and display keep-awake guard.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
 
 /// Duration to suppress keep-awake after a helper-initiated `LockPc` request
 /// succeeds asynchronously before an OS lock state change is observed.
 pub const LOCK_REQUEST_KEEP_AWAKE_SUPPRESS_MS: u64 = 10_000;
 
-/// Thread-safe keep-awake suppression latch decoupled from observed OS `pc_locked`.
-///
-/// Updated synchronously by `ActionHost::on_pc_locked` and the stdin reader task
-/// so slow follow-up actions or `ble_monitor.stop().await` never keep display
-/// awake asserted, while leaving observed `pc_locked` transitions and configured
-/// `pc_lock_actions` / `pc_unlock_actions` to the main event loop.
-pub struct KeepAwakeLockSuppressor {
-    lock_requested_at_ms: AtomicU64,
-    external_locked: AtomicBool,
-    external_seq: AtomicU64,
+struct KeepAwakeState {
+    guard: DesktopKeepAwakeGuard,
+    external_locked: bool,
+    external_seq: u64,
+    lock_requested_at_ms: u64,
 }
 
-impl KeepAwakeLockSuppressor {
+/// Single-mutex controller uniting keep-awake suppression, signal generation
+/// numbers, and the native OS assertion guard.
+///
+/// Keeping all three under one lock prevents stale `want` decisions, stale
+/// `spawn_blocking(is_pc_locked)` samples, or stale queued `NotifyPcLockState`
+/// commands from racing with a newer lock signal and re-engaging keep-awake.
+pub struct KeepAwakeController {
+    inner: Mutex<KeepAwakeState>,
+}
+
+impl KeepAwakeController {
     pub fn new(initial_locked: bool) -> Self {
         Self {
-            lock_requested_at_ms: AtomicU64::new(0),
-            external_locked: AtomicBool::new(initial_locked),
-            external_seq: AtomicU64::new(0),
+            inner: Mutex::new(KeepAwakeState {
+                guard: DesktopKeepAwakeGuard::new(),
+                external_locked: initial_locked,
+                external_seq: 0,
+                lock_requested_at_ms: 0,
+            }),
         }
+    }
+
+    fn is_suppressed_locked(st: &KeepAwakeState, now_ms: u64) -> bool {
+        if st.external_locked {
+            return true;
+        }
+        st.lock_requested_at_ms != 0
+            && now_ms.saturating_sub(st.lock_requested_at_ms) < LOCK_REQUEST_KEEP_AWAKE_SUPPRESS_MS
+    }
+
+    /// Snapshot the current external lock signal generation before starting a
+    /// blocking OS lock-state poll (`is_pc_locked`).
+    pub fn current_signal_seq(&self) -> u64 {
+        self.inner.lock().map(|st| st.external_seq).unwrap_or(0)
     }
 
     /// Suppress keep-awake temporarily after a helper-initiated `LockPc` request
-    /// returns `Ok`, without fabricating an observed OS lock transition.
-    pub fn record_lock_request(&self, now_ms: u64) {
-        self.lock_requested_at_ms.store(now_ms.max(1), Ordering::Release);
+    /// returns `Ok`, releasing the assertion atomically without fabricating an
+    /// observed OS lock transition.
+    pub fn record_lock_request(&self, now_ms: u64) -> Result<(), String> {
+        let mut st = self
+            .inner
+            .lock()
+            .map_err(|_| "keep-awake controller mutex poisoned".to_string())?;
+        st.lock_requested_at_ms = now_ms.max(1);
+        st.guard.set_active(false)
     }
 
-    /// Apply an external `NotifyPcLockState` signal immediately on receipt and
-    /// return its monotonic sequence number for FIFO reconciliation.
-    pub fn note_external_lock_signal(&self, locked: bool) -> u64 {
-        let seq = self.external_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        self.external_locked.store(locked, Ordering::Release);
-        self.lock_requested_at_ms.store(0, Ordering::Release);
-        seq
+    /// Apply an external `NotifyPcLockState` signal immediately on receipt,
+    /// bump the monotonic generation counter, and release the assertion when
+    /// `locked == true`.
+    pub fn note_external_lock_signal(&self, locked: bool) -> (u64, Result<(), String>) {
+        let Ok(mut st) = self.inner.lock() else {
+            return (0, Err("keep-awake controller mutex poisoned".to_string()));
+        };
+        st.external_seq = st.external_seq.wrapping_add(1);
+        let seq = st.external_seq;
+        st.external_locked = locked;
+        st.lock_requested_at_ms = 0;
+        let res = if locked {
+            st.guard.set_active(false)
+        } else {
+            Ok(())
+        };
+        (seq, res)
     }
 
-    /// Reconcile the suppressor after the main loop observes a real OS lock
-    /// state change or processes a queued `NotifyPcLockState` command.
-    pub fn reconcile_observed_lock(&self, locked: bool, signal_seq: Option<u64>) {
-        self.lock_requested_at_ms.store(0, Ordering::Release);
-        match signal_seq {
-            None => self.external_locked.store(locked, Ordering::Release),
-            Some(seq) if seq == self.external_seq.load(Ordering::Acquire) => {
-                self.external_locked.store(locked, Ordering::Release);
-            }
-            Some(_) => {}
-        }
-    }
-
-    /// Return `true` iff keep-awake must remain suppressed due to an external
-    /// lock signal or a recent helper-initiated `LockPc` request.
-    pub fn is_suppressed(&self, now_ms: u64) -> bool {
-        if self.external_locked.load(Ordering::Acquire) {
-            return true;
-        }
-        let req_at = self.lock_requested_at_ms.load(Ordering::Acquire);
-        if req_at == 0 {
+    /// Atomically compare `signal_seq` against the current generation and apply
+    /// the observed lock state only if no newer signal arrived since sampling.
+    /// Returns `true` if applied, `false` if stale and ignored.
+    pub fn reconcile_observed_lock(&self, locked: bool, signal_seq: u64) -> bool {
+        let Ok(mut st) = self.inner.lock() else {
+            return false;
+        };
+        if signal_seq != st.external_seq {
             return false;
         }
-        now_ms.saturating_sub(req_at) < LOCK_REQUEST_KEEP_AWAKE_SUPPRESS_MS
+        st.lock_requested_at_ms = 0;
+        st.external_locked = locked;
+        if locked {
+            let _ = st.guard.set_active(false);
+        }
+        true
+    }
+
+    /// Re-check suppression under the same lock that updates the OS assertion
+    /// so a stale `want_when_unlocked = true` cannot re-enable keep-awake after
+    /// a concurrent lock signal.
+    pub fn sync(
+        &self,
+        want_when_unlocked: bool,
+        pc_locked: bool,
+        now_ms: u64,
+    ) -> (bool, Result<(), String>) {
+        let Ok(mut st) = self.inner.lock() else {
+            return (false, Err("keep-awake controller mutex poisoned".to_string()));
+        };
+        let want = want_when_unlocked && !pc_locked && !Self::is_suppressed_locked(&st, now_ms);
+        let res = st.guard.set_active(want);
+        (st.guard.is_active(), res)
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.inner.lock().map(|st| st.guard.is_active()).unwrap_or(false)
+    }
+
+    pub fn is_suppressed(&self, now_ms: u64) -> bool {
+        self.inner
+            .lock()
+            .map(|st| Self::is_suppressed_locked(&st, now_ms))
+            .unwrap_or(true)
+    }
+
+    /// Unconditionally release the native OS assertion before process exit.
+    pub fn force_release(&self) {
+        if let Ok(mut st) = self.inner.lock() {
+            let _ = st.guard.set_active(false);
+        }
     }
 }
 

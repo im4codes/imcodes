@@ -9,10 +9,10 @@ use imcodes_local_automation::config::{
 };
 use imcodes_local_automation::phone::PhoneBackend;
 use imcodes_local_automation::screen_lock::{
-    user_idle_seconds, DesktopKeepAwakeGuard, KeepAwakeLockSuppressor,
+    user_idle_seconds, DesktopKeepAwakeGuard, KeepAwakeController,
     LOCK_REQUEST_KEEP_AWAKE_SUPPRESS_MS,
 };
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 fn phone(id: &str, connected: bool, rssi: Option<i32>) -> PairedBluetoothDevice {
@@ -400,8 +400,7 @@ fn config_change_and_bt_toggle_reset_lock_tracking_without_disrupting_unrelated_
 }
 
 struct PendingFollowupHost {
-    suppressor: Arc<KeepAwakeLockSuppressor>,
-    guard: Arc<Mutex<DesktopKeepAwakeGuard>>,
+    controller: Arc<KeepAwakeController>,
     followup_entered: Arc<tokio::sync::Notify>,
     followup_release: Arc<tokio::sync::Notify>,
     request_ts_ms: u64,
@@ -413,10 +412,7 @@ impl ActionHost for PendingFollowupHost {
     }
 
     fn on_pc_locked(&self) {
-        self.suppressor.record_lock_request(self.request_ts_ms);
-        if let Ok(mut g) = self.guard.lock() {
-            let _ = g.set_active(false);
-        }
+        let _ = self.controller.record_lock_request(self.request_ts_ms);
     }
 
     fn unlock_pc(
@@ -439,18 +435,16 @@ impl ActionHost for PendingFollowupHost {
 }
 
 #[tokio::test]
-async fn lock_pc_action_releases_keep_awake_without_swallowing_os_lock_transition() {
+async fn lock_pc_action_and_stale_signals_never_reengage_keep_awake() {
     let req_ms = 1_700_000_000_000u64;
-    let suppressor = Arc::new(KeepAwakeLockSuppressor::new(false));
-    let guard = Arc::new(Mutex::new(DesktopKeepAwakeGuard::new()));
-    guard.lock().unwrap().set_active(true).expect("engage keep-awake");
-    assert!(guard.lock().unwrap().is_active());
+    let controller = Arc::new(KeepAwakeController::new(false));
+    let (active, res) = controller.sync(true, false, req_ms);
+    assert!(res.is_ok() && active && controller.is_active());
 
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let host = Arc::new(PendingFollowupHost {
-        suppressor: Arc::clone(&suppressor),
-        guard: Arc::clone(&guard),
+        controller: Arc::clone(&controller),
         followup_entered: Arc::clone(&entered),
         followup_release: Arc::clone(&release),
         request_ts_ms: req_ms,
@@ -466,18 +460,10 @@ async fn lock_pc_action_releases_keep_awake_without_swallowing_os_lock_transitio
 
     // While follow-up action #2 is suspended, keep-awake is already released and suppressed.
     entered.notified().await;
-    assert!(suppressor.is_suppressed(req_ms + 500));
-    assert!(!guard.lock().unwrap().is_active());
-    let id = "08:c7:b5:41:69:72";
-    let cfg = bt_cfg(&[id], &[]);
-    let healthy = [phone(id, false, Some(-68))];
-    assert!(!should_keep_awake_while_near(
-        &cfg,
-        suppressor.is_suppressed(req_ms + 500),
-        &healthy,
-        None,
-        true
-    ));
+    assert!(controller.is_suppressed(req_ms + 500));
+    assert!(!controller.is_active());
+    let (after_sync, _) = controller.sync(true, false, req_ms + 500);
+    assert!(!after_sync && !controller.is_active());
 
     // After follow-up action fails, suppression persists until OS lock arrives or TTL expires.
     release.notify_one();
@@ -485,22 +471,94 @@ async fn lock_pc_action_releases_keep_awake_without_swallowing_os_lock_transitio
     assert_eq!(results.len(), 2);
     assert!(results[0].ok && results[0].action_type == "lock_pc");
     assert!(!results[1].ok);
-    assert!(suppressor.is_suppressed(req_ms + 2_000));
-    assert!(!guard.lock().unwrap().is_active());
+    assert!(controller.is_suppressed(req_ms + 2_000));
+    assert!(!controller.is_active());
 
-    // If OS never actually locked (e.g. async LockWorkStation rejected), TTL expires cleanly
-    // without fabricating a pc_locked -> pc_unlocked transition.
-    assert!(!suppressor.is_suppressed(req_ms + LOCK_REQUEST_KEEP_AWAKE_SUPPRESS_MS));
+    // If OS never actually locked (e.g. async LockWorkStation rejected), TTL expires cleanly.
+    assert!(!controller.is_suppressed(req_ms + LOCK_REQUEST_KEEP_AWAKE_SUPPRESS_MS));
 
-    // If external lock signal arrives while another slow action is running, it suppresses
-    // immediately and FIFO sequence prevents a stale unlock from clearing a newer lock.
-    let seq_unlock_old = suppressor.note_external_lock_signal(false);
-    let seq_lock_new = suppressor.note_external_lock_signal(true);
-    assert!(suppressor.is_suppressed(req_ms + LOCK_REQUEST_KEEP_AWAKE_SUPPRESS_MS + 1));
-    suppressor.reconcile_observed_lock(false, Some(seq_unlock_old));
-    assert!(suppressor.is_suppressed(req_ms + LOCK_REQUEST_KEEP_AWAKE_SUPPRESS_MS + 1));
-    suppressor.reconcile_observed_lock(true, Some(seq_lock_new));
-    assert!(suppressor.is_suppressed(req_ms + LOCK_REQUEST_KEEP_AWAKE_SUPPRESS_MS + 1));
-    suppressor.reconcile_observed_lock(false, None);
-    assert!(!suppressor.is_suppressed(req_ms + LOCK_REQUEST_KEEP_AWAKE_SUPPRESS_MS + 1));
+    // Stale OS unlocked sample started BEFORE a newer external lock signal MUST be ignored.
+    let (re_enabled, _) = controller.sync(true, false, req_ms + LOCK_REQUEST_KEEP_AWAKE_SUPPRESS_MS + 1);
+    assert!(re_enabled && controller.is_active());
+    let stale_poll_seq = controller.current_signal_seq();
+    let (lock_seq, lock_res) = controller.note_external_lock_signal(true);
+    assert!(lock_res.is_ok() && !controller.is_active());
+    assert!(!controller.reconcile_observed_lock(false, stale_poll_seq));
+    assert!(controller.is_suppressed(req_ms + LOCK_REQUEST_KEEP_AWAKE_SUPPRESS_MS + 2));
+
+    // Stale want_when_unlocked=true sync MUST NOT re-enable keep-awake after lock signal.
+    let (after_stale_want, _) = controller.sync(true, false, req_ms + LOCK_REQUEST_KEEP_AWAKE_SUPPRESS_MS + 2);
+    assert!(!after_stale_want && !controller.is_active());
+
+    // Stale queued unlock notification with older sequence MUST also be ignored.
+    assert!(!controller.reconcile_observed_lock(false, stale_poll_seq));
+    assert!(controller.is_suppressed(req_ms + LOCK_REQUEST_KEEP_AWAKE_SUPPRESS_MS + 3));
+    assert!(controller.reconcile_observed_lock(true, lock_seq));
+
+    // Matching current-generation OS unlock clears suppression cleanly.
+    let current_seq = controller.current_signal_seq();
+    assert!(controller.reconcile_observed_lock(false, current_seq));
+    assert!(!controller.is_suppressed(req_ms + LOCK_REQUEST_KEEP_AWAKE_SUPPRESS_MS + 4));
+}
+
+#[tokio::test]
+async fn shutdown_rpc_flushes_ack_and_exits_while_stdin_stays_open() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::process::Command;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cfg_path = tmp.path().join("local-automation.json");
+    std::fs::write(&cfg_path, r#"{"version":1,"bluetooth":{"enabled":false}}"#).expect("write cfg");
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&data_dir).expect("mkdir data");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_imcodes-local-automation"))
+        .args([
+            "serve",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn helper");
+
+    // Deliberately keep stdin OPEN until after the helper exits.
+    let mut stdin = child.stdin.take().expect("stdin");
+    let stdout = child.stdout.take().expect("stdout");
+    let mut lines = BufReader::new(stdout).lines();
+
+    stdin
+        .write_all(b"{\"cmd\":\"shutdown\",\"id\":\"sh-1\"}\n")
+        .await
+        .expect("write shutdown");
+    stdin.flush().await.expect("flush shutdown");
+
+    let ack_ok = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                if v.get("event").and_then(|x| x.as_str()) == Some("ack")
+                    && v.get("id").and_then(|x| x.as_str()) == Some("sh-1")
+                    && v.get("ok").and_then(|x| x.as_bool()) == Some(true)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    })
+    .await
+    .expect("shutdown ack timed out");
+    assert!(ack_ok, "expected shutdown ack ok=true");
+
+    let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .expect("helper hung exiting while stdin stayed open")
+        .expect("wait child");
+    drop(stdin);
+    assert!(status.success(), "expected exit 0, got {status}");
 }

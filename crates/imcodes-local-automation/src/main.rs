@@ -37,7 +37,7 @@ use imcodes_local_automation::unlock_proof::{
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
@@ -101,27 +101,8 @@ fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn release_keep_awake_now(
-    guard: &Arc<Mutex<screen_lock::DesktopKeepAwakeGuard>>,
-    ev_tx: &mpsc::UnboundedSender<RpcEvent>,
-    reason: &str,
-) {
-    if let Ok(mut g) = guard.lock() {
-        if let Err(err) = g.set_active(false) {
-            emit_event(
-                ev_tx,
-                RpcEvent::Log {
-                    level: "warn".into(),
-                    message: format!("keep-awake release ({reason}) failed: {err}"),
-                },
-            );
-        }
-    }
-}
-
 fn sync_keep_awake(
-    guard: &Arc<Mutex<screen_lock::DesktopKeepAwakeGuard>>,
-    suppressor: &Arc<screen_lock::KeepAwakeLockSuppressor>,
+    controller: &Arc<screen_lock::KeepAwakeController>,
     ev_tx: &mpsc::UnboundedSender<RpcEvent>,
     cfg: &imcodes_local_automation::config::BluetoothProximityConfig,
     pc_locked: bool,
@@ -129,27 +110,24 @@ fn sync_keep_awake(
     ble_snapshot: &BleCompanionSnapshot,
     classic_poll_ok: bool,
 ) -> bool {
-    let effective_locked = pc_locked || suppressor.is_suppressed(now_epoch_ms());
-    let want = should_keep_awake_while_near(
+    let want_when_unlocked = should_keep_awake_while_near(
         cfg,
-        effective_locked,
+        false,
         bt_devices,
         Some(ble_snapshot.as_presence()),
         classic_poll_ok,
     );
-    let Ok(mut g) = guard.lock() else {
-        return false;
-    };
-    if let Err(err) = g.set_active(want) {
+    let (active, res) = controller.sync(want_when_unlocked, pc_locked, now_epoch_ms());
+    if let Err(err) = res {
         emit_event(
             ev_tx,
             RpcEvent::Log {
                 level: "warn".into(),
-                message: format!("keep-awake assertion update failed (want={want}): {err}"),
+                message: format!("keep-awake assertion update failed: {err}"),
             },
         );
     }
-    g.is_active()
+    active
 }
 
 /// Fast-path handler executed in the stdin reader task before slow event-loop
@@ -157,8 +135,7 @@ fn sync_keep_awake(
 /// sequence when `line` is `NotifyPcLockState`.
 fn fast_handle_lock_rpc_line(
     line: &str,
-    suppressor: &Arc<screen_lock::KeepAwakeLockSuppressor>,
-    guard: &Arc<Mutex<screen_lock::DesktopKeepAwakeGuard>>,
+    controller: &Arc<screen_lock::KeepAwakeController>,
     ev_tx: &mpsc::UnboundedSender<RpcEvent>,
 ) -> Option<u64> {
     if !line.contains("notify_pc_lock_state") {
@@ -167,9 +144,15 @@ fn fast_handle_lock_rpc_line(
     let Ok(RpcCommand::NotifyPcLockState { locked, .. }) = serde_json::from_str::<RpcCommand>(line.trim()) else {
         return None;
     };
-    let seq = suppressor.note_external_lock_signal(locked);
-    if locked {
-        release_keep_awake_now(guard, ev_tx, "external_notify_locked");
+    let (seq, res) = controller.note_external_lock_signal(locked);
+    if let Err(err) = res {
+        emit_event(
+            ev_tx,
+            RpcEvent::Log {
+                level: "warn".into(),
+                message: format!("keep-awake release (external_notify_locked) failed: {err}"),
+            },
+        );
     }
     Some(seq)
 }
@@ -481,10 +464,8 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
     });
 
     let mut pc_locked = screen_lock::is_pc_locked().unwrap_or(false);
-    let lock_suppressor = Arc::new(screen_lock::KeepAwakeLockSuppressor::new(pc_locked));
-    let keep_awake_guard = Arc::new(Mutex::new(screen_lock::DesktopKeepAwakeGuard::new()));
-    let host_suppressor = Arc::clone(&lock_suppressor);
-    let host_keep_awake = Arc::clone(&keep_awake_guard);
+    let keep_awake = Arc::new(screen_lock::KeepAwakeController::new(pc_locked));
+    let host_keep_awake = Arc::clone(&keep_awake);
     let host_lock_tx = ev_tx.clone();
     let notify_tx = ev_tx.clone();
     let host = DefaultActionHost {
@@ -497,24 +478,25 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
         on_pc_locked: Some(Arc::new(move || {
             // Suppress keep-awake immediately without fabricating an observed OS
             // lock transition, so pc_lock_actions still fire once when locked.
-            host_suppressor.record_lock_request(now_epoch_ms());
-            release_keep_awake_now(&host_keep_awake, &host_lock_tx, "lock_pc_action");
+            if let Err(err) = host_keep_awake.record_lock_request(now_epoch_ms()) {
+                emit_event(
+                    &host_lock_tx,
+                    RpcEvent::Log {
+                        level: "warn".into(),
+                        message: format!("keep-awake release (lock_pc_action) failed: {err}"),
+                    },
+                );
+            }
         })),
     };
 
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<(String, Option<u64>)>();
-    let reader_suppressor = Arc::clone(&lock_suppressor);
-    let reader_keep_awake = Arc::clone(&keep_awake_guard);
+    let reader_keep_awake = Arc::clone(&keep_awake);
     let reader_ev_tx = ev_tx.clone();
-    tokio::spawn(async move {
+    let reader_task = tokio::spawn(async move {
         let mut lines = BufReader::new(tokio::io::stdin()).lines();
         while let Ok(Some(line)) = lines.next_line().await {
-            let lock_seq = fast_handle_lock_rpc_line(
-                &line,
-                &reader_suppressor,
-                &reader_keep_awake,
-                &reader_ev_tx,
-            );
+            let lock_seq = fast_handle_lock_rpc_line(&line, &reader_keep_awake, &reader_ev_tx);
             if cmd_tx.send((line, lock_seq)).is_err() {
                 break;
             }
@@ -553,16 +535,7 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
     )>();
     let mut active_pair_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut last_proximity_event: Option<ProximityLastEvent> = None;
-    let init_keep_awake = sync_keep_awake(
-        &keep_awake_guard,
-        &lock_suppressor,
-        &ev_tx,
-        &cfg.bluetooth,
-        pc_locked,
-        &bt_devices,
-        &last_ble_snapshot,
-        classic_poll_ok,
-    );
+    let init_keep_awake = sync_keep_awake(&keep_awake, &ev_tx, &cfg.bluetooth, pc_locked, &bt_devices, &last_ble_snapshot, classic_poll_ok);
     let init_status = build_live_proximity_status(&proximity, &cfg.bluetooth, &bt_devices, pc_locked, Instant::now(), &last_ble_snapshot, &last_proximity_event, init_keep_awake);
     let mut last_proximity_status: Option<ProximityStatus> = Some(init_status.clone());
     const PHONE_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
@@ -606,16 +579,7 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                 };
                 match cmd {
                     RpcCommand::GetState { id } => {
-                        let keep_awake_active = sync_keep_awake(
-                            &keep_awake_guard,
-                            &lock_suppressor,
-                            &ev_tx,
-                            &cfg.bluetooth,
-                            pc_locked,
-                            &bt_devices,
-                            &last_ble_snapshot,
-                            classic_poll_ok,
-                        );
+                        let keep_awake_active = sync_keep_awake(&keep_awake, &ev_tx, &cfg.bluetooth, pc_locked, &bt_devices, &last_ble_snapshot, classic_poll_ok);
                         let status = build_live_proximity_status(&proximity, &cfg.bluetooth, &bt_devices, pc_locked, Instant::now(), &last_ble_snapshot, &last_proximity_event, keep_awake_active);
                         last_proximity_status = Some(status.clone());
                         emit_event(&ev_tx, RpcEvent::StateSnapshot {
@@ -636,16 +600,7 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                                 proximity.reset_streaks_on_config_change(&cfg.bluetooth, &config.bluetooth);
                                 cfg = config;
                                 // Update/release keep-awake BEFORE awaiting BLE scanner teardown.
-                                let keep_awake_active = sync_keep_awake(
-                                    &keep_awake_guard,
-                                    &lock_suppressor,
-                                    &ev_tx,
-                                    &cfg.bluetooth,
-                                    pc_locked,
-                                    &bt_devices,
-                                    &last_ble_snapshot,
-                                    classic_poll_ok,
-                                );
+                                let keep_awake_active = sync_keep_awake(&keep_awake, &ev_tx, &cfg.bluetooth, pc_locked, &bt_devices, &last_ble_snapshot, classic_poll_ok);
                                 if bt_enabled_changed {
                                     if cfg.bluetooth.enabled {
                                         ble_monitor.reset_pause();
@@ -741,25 +696,19 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                         last_ble_snapshot = ble_monitor.last_snapshot(now_epoch_ms());
                         bt_devices = merge_ble_companion_device(classic, &last_ble_snapshot, has_pair_secret);
                         phone_devices = list_all_phones(&android, &ios).await;
-                        let keep_awake_active = sync_keep_awake(
-                            &keep_awake_guard,
-                            &lock_suppressor,
-                            &ev_tx,
-                            &cfg.bluetooth,
-                            pc_locked,
-                            &bt_devices,
-                            &last_ble_snapshot,
-                            classic_poll_ok,
-                        );
+                        let keep_awake_active = sync_keep_awake(&keep_awake, &ev_tx, &cfg.bluetooth, pc_locked, &bt_devices, &last_ble_snapshot, classic_poll_ok);
                         let next_status = build_live_proximity_status(&proximity, &cfg.bluetooth, &bt_devices, pc_locked, Instant::now(), &last_ble_snapshot, &last_proximity_event, keep_awake_active);
                         update_proximity_status(&ev_tx, &mut last_proximity_status, next_status);
                         emit_event(&ev_tx, RpcEvent::BluetoothDevices { id: id.clone(), devices: bt_devices.clone() });
                         emit_event(&ev_tx, RpcEvent::PhoneDevices { id, devices: phone_devices.clone() });
                     }
                     RpcCommand::NotifyPcLockState { id, locked } => {
-                        let changed = locked != pc_locked;
-                        pc_locked = locked;
-                        lock_suppressor.reconcile_observed_lock(locked, lock_signal_seq);
+                        let seq = lock_signal_seq.unwrap_or_else(|| keep_awake.current_signal_seq());
+                        let applied = keep_awake.reconcile_observed_lock(locked, seq);
+                        let changed = applied && locked != pc_locked;
+                        if applied {
+                            pc_locked = locked;
+                        }
                         if changed {
                             let ctx = ActionContext {
                                 trigger: if locked { "pc_locked" } else { "pc_unlocked" }.to_string(),
@@ -767,16 +716,7 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                             };
                             if locked {
                                 proximity.notify_screen_locked();
-                                let _ = sync_keep_awake(
-                                    &keep_awake_guard,
-                                    &lock_suppressor,
-                                    &ev_tx,
-                                    &cfg.bluetooth,
-                                    pc_locked,
-                                    &bt_devices,
-                                    &last_ble_snapshot,
-                                    classic_poll_ok,
-                                );
+                                let _ = sync_keep_awake(&keep_awake, &ev_tx, &cfg.bluetooth, pc_locked, &bt_devices, &last_ble_snapshot, classic_poll_ok);
                                 let results = execute_actions(&cfg.pc_lock_actions, &ctx, &host).await;
                                 if !results.is_empty() {
                                     emit_event(&ev_tx, RpcEvent::ActionResult { id: None, trigger: ctx.trigger, results });
@@ -788,16 +728,7 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                                     emit_event(&ev_tx, RpcEvent::ActionResult { id: None, trigger: ctx.trigger, results });
                                 }
                             }
-                            let keep_awake_active = sync_keep_awake(
-                                &keep_awake_guard,
-                                &lock_suppressor,
-                                &ev_tx,
-                                &cfg.bluetooth,
-                                pc_locked,
-                                &bt_devices,
-                                &last_ble_snapshot,
-                                classic_poll_ok,
-                            );
+                            let keep_awake_active = sync_keep_awake(&keep_awake, &ev_tx, &cfg.bluetooth, pc_locked, &bt_devices, &last_ble_snapshot, classic_poll_ok);
                             let next_status = build_live_proximity_status(&proximity, &cfg.bluetooth, &bt_devices, pc_locked, Instant::now(), &last_ble_snapshot, &last_proximity_event, keep_awake_active);
                             update_proximity_status(&ev_tx, &mut last_proximity_status, next_status);
                         }
@@ -812,16 +743,7 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                             matched_bbox: Some([0.4, 0.4, 0.2, 0.1]),
                         };
                         let results = execute_actions(&actions, &ctx, &host).await;
-                        let keep_awake_active = sync_keep_awake(
-                            &keep_awake_guard,
-                            &lock_suppressor,
-                            &ev_tx,
-                            &cfg.bluetooth,
-                            pc_locked,
-                            &bt_devices,
-                            &last_ble_snapshot,
-                            classic_poll_ok,
-                        );
+                        let keep_awake_active = sync_keep_awake(&keep_awake, &ev_tx, &cfg.bluetooth, pc_locked, &bt_devices, &last_ble_snapshot, classic_poll_ok);
                         if let Some(unlock_res) = results.iter().find(|r| r.action_type == "unlock_pc") {
                             last_proximity_event = Some(ProximityLastEvent {
                                 kind: if unlock_res.ok {
@@ -966,26 +888,17 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                 let now = Instant::now();
                 if now.saturating_duration_since(last_lock_check) >= PC_LOCK_POLL_INTERVAL {
                     last_lock_check = now;
+                    let lock_seq_before_poll = keep_awake.current_signal_seq();
                     if let Ok(Ok(live_locked)) = tokio::task::spawn_blocking(screen_lock::is_pc_locked).await {
-                        if live_locked != pc_locked {
+                        if live_locked != pc_locked && keep_awake.reconcile_observed_lock(live_locked, lock_seq_before_poll) {
                             pc_locked = live_locked;
-                            lock_suppressor.reconcile_observed_lock(live_locked, None);
                             let ctx = ActionContext {
                                 trigger: if pc_locked { "pc_locked" } else { "pc_unlocked" }.to_string(),
                                 ..Default::default()
                             };
                             if pc_locked {
                                 proximity.notify_screen_locked();
-                                let _ = sync_keep_awake(
-                                    &keep_awake_guard,
-                                    &lock_suppressor,
-                                    &ev_tx,
-                                    &cfg.bluetooth,
-                                    pc_locked,
-                                    &bt_devices,
-                                    &last_ble_snapshot,
-                                    classic_poll_ok,
-                                );
+                                let _ = sync_keep_awake(&keep_awake, &ev_tx, &cfg.bluetooth, pc_locked, &bt_devices, &last_ble_snapshot, classic_poll_ok);
                                 let results = execute_actions(&cfg.pc_lock_actions, &ctx, &host).await;
                                 if !results.is_empty() {
                                     emit_event(&ev_tx, RpcEvent::ActionResult { id: None, trigger: ctx.trigger, results });
@@ -997,16 +910,7 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                                     emit_event(&ev_tx, RpcEvent::ActionResult { id: None, trigger: ctx.trigger, results });
                                 }
                             }
-                            let keep_awake_active = sync_keep_awake(
-                                &keep_awake_guard,
-                                &lock_suppressor,
-                                &ev_tx,
-                                &cfg.bluetooth,
-                                pc_locked,
-                                &bt_devices,
-                                &last_ble_snapshot,
-                                classic_poll_ok,
-                            );
+                            let keep_awake_active = sync_keep_awake(&keep_awake, &ev_tx, &cfg.bluetooth, pc_locked, &bt_devices, &last_ble_snapshot, classic_poll_ok);
                             let next_status = build_live_proximity_status(&proximity, &cfg.bluetooth, &bt_devices, pc_locked, now, &last_ble_snapshot, &last_proximity_event, keep_awake_active);
                             update_proximity_status(&ev_tx, &mut last_proximity_status, next_status);
                         }
@@ -1195,29 +1099,11 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                             emit_event(&ev_tx, RpcEvent::ActionResult { id: None, trigger: trigger.to_string(), results });
                         }
                     }
-                    let keep_awake_active = sync_keep_awake(
-                        &keep_awake_guard,
-                        &lock_suppressor,
-                        &ev_tx,
-                        &cfg.bluetooth,
-                        pc_locked,
-                        &bt_devices,
-                        &last_ble_snapshot,
-                        classic_poll_ok,
-                    );
+                    let keep_awake_active = sync_keep_awake(&keep_awake, &ev_tx, &cfg.bluetooth, pc_locked, &bt_devices, &last_ble_snapshot, classic_poll_ok);
                     let next_status = build_live_proximity_status(&proximity, &cfg.bluetooth, &bt_devices, pc_locked, now, &last_ble_snapshot, &last_proximity_event, keep_awake_active);
                     update_proximity_status(&ev_tx, &mut last_proximity_status, next_status);
-                } else if !cfg.bluetooth.enabled && keep_awake_guard.lock().map(|g| g.is_active()).unwrap_or(false) {
-                    let keep_awake_active = sync_keep_awake(
-                        &keep_awake_guard,
-                        &lock_suppressor,
-                        &ev_tx,
-                        &cfg.bluetooth,
-                        pc_locked,
-                        &bt_devices,
-                        &last_ble_snapshot,
-                        classic_poll_ok,
-                    );
+                } else if !cfg.bluetooth.enabled && keep_awake.is_active() {
+                    let keep_awake_active = sync_keep_awake(&keep_awake, &ev_tx, &cfg.bluetooth, pc_locked, &bt_devices, &last_ble_snapshot, classic_poll_ok);
                     if let Some(mut next_status) = last_proximity_status.clone() {
                         next_status.keep_awake_active = keep_awake_active;
                         update_proximity_status(&ev_tx, &mut last_proximity_status, next_status);
@@ -1299,16 +1185,7 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                                 matched_bbox: Some(matched.bbox),
                             };
                             let results = execute_actions(&rule.actions, &ctx, &host).await;
-                            let keep_awake_active = sync_keep_awake(
-                                &keep_awake_guard,
-                                &lock_suppressor,
-                                &ev_tx,
-                                &cfg.bluetooth,
-                                pc_locked,
-                                &bt_devices,
-                                &last_ble_snapshot,
-                                classic_poll_ok,
-                            );
+                            let keep_awake_active = sync_keep_awake(&keep_awake, &ev_tx, &cfg.bluetooth, pc_locked, &bt_devices, &last_ble_snapshot, classic_poll_ok);
                             if last_proximity_status.as_ref().map(|s| s.keep_awake_active) != Some(keep_awake_active) {
                                 let next_status = build_live_proximity_status(&proximity, &cfg.bluetooth, &bt_devices, pc_locked, Instant::now(), &last_ble_snapshot, &last_proximity_event, keep_awake_active);
                                 update_proximity_status(&ev_tx, &mut last_proximity_status, next_status);
@@ -1397,12 +1274,14 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
         handle.abort();
         let _ = handle.await;
     }
+    // Abort stdin reader first so its cloned `ev_tx` is dropped before
+    // waiting for `writer_task` to flush the Shutdown ACK and exit.
+    reader_task.abort();
+    let _ = reader_task.await;
     // Release OS keep-awake assertion explicitly before `process::exit(0)`,
     // which bypasses stack `Drop` destructors.
-    if let Ok(mut guard) = keep_awake_guard.lock() {
-        let _ = guard.set_active(false);
-    }
-    drop(keep_awake_guard);
+    keep_awake.force_release();
+    drop(keep_awake);
     ble_monitor.stop().await;
     ios_raw.shutdown().await;
     drop(host);
