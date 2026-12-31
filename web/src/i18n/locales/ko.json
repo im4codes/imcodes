@@ -8690,6 +8690,7 @@
     "filled_from_browser": "브라우저 위치 정보로 입력했습니다.",
     "filled_from_device": "{{name}}에서 위치를 가져왔습니다.",
     "filled_from_device_fallback": "실시간 위치를 가져올 수 없어 {{name}}의 캐시 위치를 사용했습니다.",
+    "filled_from_cached_location": "실시간 위치를 가져올 수 없어 마지막으로 캐시된 위치를 사용했습니다.",
     "error_locate_permission": "위치 권한이 거부되었습니다. 시스템 설정에서 허용한 뒤 다시 시도하세요.",
     "error_locate_disabled": "이 휴대폰에서 위치 기능이 꺼져 있습니다. 위에서 위치를 켠 뒤 다시 시도하세요.",
     "error_locate_failed": "현재 위치를 가져오지 못했습니다. GPS 신호를 확인하거나 좌표를 직접 입력하세요.",

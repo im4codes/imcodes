@@ -892,7 +892,7 @@ describe('web/src/mobile-assistant-bridge', () => {
         latitude: 31.230416,
         longitude: 121.473701,
         accuracyMeters: 12.4,
-        timestampMs: 1_700_000_001_000,
+        timestampMs: Date.now() - 2_000,
         source: 'gps',
         locality: '  Shanghai  ',
         address: '  No. 1 Zhongshan Rd  ',
@@ -932,19 +932,59 @@ describe('web/src/mobile-assistant-bridge', () => {
       userId: 'u-loc',
       serverOrigin: 'https://app.im.codes',
     });
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       ok: true,
+      stale: false,
       location: {
         latitude: 31.230416,
         longitude: 121.473701,
         accuracyMeters: 12.4,
-        timestampMs: 1_700_000_001_000,
         source: 'gps',
       },
       locality: 'Shanghai',
       address: 'No. 1 Zhongshan Rd',
     });
     await vi.waitFor(() => expect(syncMock).toHaveBeenCalledTimes(1));
+  });
+
+  it('marks old, missing-timestamp, future, or cached-source native ok=true fixes as stale without background sync', async () => {
+    const syncMock = vi.fn(async () => ({ supported: false }));
+    let payload: Record<string, unknown> = {};
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'android',
+      Plugins: {
+        MobileAssistant: {
+          executePersonalAssistantCommand: vi.fn(async () => ({ ok: true, data: payload })),
+          syncPersonalAssistantDevice: syncMock,
+          getPersonalAssistantStatus: vi.fn(async () => ({ supported: true })),
+        },
+      },
+    };
+
+    // 1 day old Android locationmanager cached fix wrapped as ok=true.
+    payload = {
+      latitude: 30.2,
+      longitude: 120.1,
+      timestampMs: Date.now() - 86_400_000,
+      source: 'android-locationmanager',
+    };
+    const oldRes = await getNativePersonalAssistantCurrentLocation();
+    expect(oldRes).toMatchObject({ ok: true, stale: true });
+
+    // Missing timestamp cannot be trusted as live GPS.
+    payload = { latitude: 30.2, longitude: 120.1, source: 'android-locationmanager' };
+    expect(await getNativePersonalAssistantCurrentLocation()).toMatchObject({ ok: true, stale: true });
+
+    // Explicit cached/last_known source is stale even with current timestamp.
+    payload = { latitude: 30.2, longitude: 120.1, timestampMs: Date.now(), source: 'last_known' };
+    expect(await getNativePersonalAssistantCurrentLocation()).toMatchObject({ ok: true, stale: true });
+
+    // Far-future timestamp is treated as stale.
+    payload = { latitude: 30.2, longitude: 120.1, timestampMs: Date.now() + 60_000, source: 'gps' };
+    expect(await getNativePersonalAssistantCurrentLocation()).toMatchObject({ ok: true, stale: true });
+
+    expect(syncMock).not.toHaveBeenCalled();
   });
 
   it('returns structured errors for native location failures/invalid payloads and discards stale auth-switch results', async () => {

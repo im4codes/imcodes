@@ -36,6 +36,7 @@ import {
   getNativePersonalAssistantCurrentLocation,
   getNativePersonalAssistantStatus,
   hasNativePersonalAssistant,
+  isNativeLocationStale,
   type NativePersonalAssistantStatus,
 } from '../mobile-assistant-bridge.js';
 import { extractApiErrorMessage, resolveSelectedSessionOption } from '../util/channel-plugins-ui.js';
@@ -212,27 +213,64 @@ export function MobileAssistantGeofencesCard({
     };
   }, []);
 
+  const applyDeviceResults = useCallback((
+    seq: number,
+    devicesRes: PromiseSettledResult<MobileAssistantDeviceSummary[]>,
+    nativeRes: PromiseSettledResult<NativePersonalAssistantStatus | null>,
+    isInitialLoad: boolean,
+  ) => {
+    if (!mountedRef.current || seq !== deviceRefreshSeqRef.current) return;
+    const nativeDevice = nativeRes.status === 'fulfilled'
+      ? nativeStatusToDeviceSummary(nativeRes.value)
+      : null;
+    if (nativeDevice) {
+      setLocalNativeDeviceId(nativeDevice.deviceId);
+    } else if (isInitialLoad) {
+      setLocalNativeDeviceId(null);
+    }
+    if (devicesRes.status === 'fulfilled' && Array.isArray(devicesRes.value)) {
+      setDevices(mergeDeviceLists(devicesRes.value, nativeDevice));
+      setDeviceLoadError(null);
+    } else if (nativeDevice) {
+      setDevices((prev) => mergeDeviceLists(isInitialLoad ? [] : prev, nativeDevice));
+      setDeviceLoadError(null);
+    } else if (isInitialLoad) {
+      setDevices([]);
+      setDeviceLoadError(
+        extractApiErrorMessage(
+          devicesRes.status === 'rejected' ? devicesRes.reason : null,
+          tRef.current('mobile_assistant_geofences.error_devices_load'),
+        ),
+      );
+    }
+  }, []);
+
   const loadAll = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
     setError(null);
     setDeviceLoadError(null);
+    const deviceSeq = ++deviceRefreshSeqRef.current;
+
+    const rulesPromise = listMobileAssistantGeofences(signal);
+    const sessionsPromise = fetchChannelSessionOptions(signal, serverNamesRef.current, { includeSubSessions: true });
+    const devicesPromise = listMobileAssistantDevices(signal);
+    const nativePromise = getNativePersonalAssistantStatus();
+
+    // Land device state independently so a slow/404 geofences request never blocks or overwrites fresher refreshes.
+    const devicesSettledPromise = Promise.allSettled([devicesPromise, nativePromise]).then(
+      ([devicesRes, nativeRes]) => {
+        if (signal?.aborted) return;
+        applyDeviceResults(deviceSeq, devicesRes, nativeRes, true);
+      },
+    );
+
     try {
-      const [rulesRes, devicesRes, sessionsRes, nativeRes] = await Promise.allSettled([
-        listMobileAssistantGeofences(signal),
-        listMobileAssistantDevices(signal),
-        fetchChannelSessionOptions(signal, serverNamesRef.current, { includeSubSessions: true }),
-        getNativePersonalAssistantStatus(),
+      const [rulesRes, sessionsRes] = await Promise.allSettled([
+        rulesPromise,
+        sessionsPromise,
+        devicesSettledPromise,
       ]);
       if (signal?.aborted) return;
-
-      const serverDevices = devicesRes.status === 'fulfilled' && Array.isArray(devicesRes.value)
-        ? devicesRes.value
-        : [];
-      const nativeDevice = nativeRes.status === 'fulfilled'
-        ? nativeStatusToDeviceSummary(nativeRes.value)
-        : null;
-      setLocalNativeDeviceId(nativeDevice?.deviceId ?? null);
-      setDevices(mergeDeviceLists(serverDevices, nativeDevice));
 
       if (sessionsRes.status === 'fulfilled') {
         setAvailableSessions(sessionsRes.value.sessions);
@@ -247,16 +285,10 @@ export function MobileAssistantGeofencesCard({
             : extractApiErrorMessage(rulesRes.reason, tRef.current('mobile_assistant_geofences.error_load')),
         );
       }
-
-      if (devicesRes.status === 'rejected' && !nativeDevice) {
-        setDeviceLoadError(
-          extractApiErrorMessage(devicesRes.reason, tRef.current('mobile_assistant_geofences.error_devices_load')),
-        );
-      }
     } finally {
       if (!signal?.aborted) setLoading(false);
     }
-  }, []);
+  }, [applyDeviceResults]);
 
   const refreshDevices = useCallback(async () => {
     const seq = ++deviceRefreshSeqRef.current;
@@ -264,21 +296,8 @@ export function MobileAssistantGeofencesCard({
       listMobileAssistantDevices(),
       getNativePersonalAssistantStatus(),
     ]);
-    if (!mountedRef.current || seq !== deviceRefreshSeqRef.current) return;
-    const nativeDevice = nativeRes.status === 'fulfilled'
-      ? nativeStatusToDeviceSummary(nativeRes.value)
-      : null;
-    if (nativeDevice) {
-      setLocalNativeDeviceId(nativeDevice.deviceId);
-    }
-    if (devicesRes.status === 'fulfilled' && Array.isArray(devicesRes.value)) {
-      setDevices(mergeDeviceLists(devicesRes.value, nativeDevice));
-      setDeviceLoadError(null);
-    } else if (nativeDevice) {
-      setDevices((prev) => mergeDeviceLists(prev, nativeDevice));
-      setDeviceLoadError(null);
-    }
-  }, []);
+    applyDeviceResults(seq, devicesRes, nativeRes, false);
+  }, [applyDeviceResults]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -286,12 +305,16 @@ export function MobileAssistantGeofencesCard({
     return () => controller.abort();
   }, [loadAll]);
 
-  const closeEditorModal = useCallback(() => {
+  const cancelPendingLocate = useCallback(() => {
     locateSeqRef.current += 1;
     setLocating(false);
     setLocateError(null);
-    setEditorOpen(false);
   }, []);
+
+  const closeEditorModal = useCallback(() => {
+    cancelPendingLocate();
+    setEditorOpen(false);
+  }, [cancelPendingLocate]);
 
   useEffect(() => {
     if (!editorOpen) return;
@@ -317,7 +340,7 @@ export function MobileAssistantGeofencesCard({
   }, [devices]);
 
   const openCreateModal = () => {
-    locateSeqRef.current += 1;
+    cancelPendingLocate();
     setEditorMode('create');
     setEditingRule(null);
     setName('');
@@ -332,14 +355,12 @@ export function MobileAssistantGeofencesCard({
     setEnabled(true);
     setEditorError(null);
     setFillNotice(null);
-    setLocateError(null);
-    setLocating(false);
     setEditorOpen(true);
     void refreshDevices();
   };
 
   const openEditModal = (rule: MobileAssistantGeofenceRule) => {
-    locateSeqRef.current += 1;
+    cancelPendingLocate();
     setEditorMode('edit');
     setEditingRule(rule);
     setName(rule.name);
@@ -361,10 +382,28 @@ export function MobileAssistantGeofencesCard({
     setEnabled(rule.enabled);
     setEditorError(null);
     setFillNotice(null);
-    setLocateError(null);
-    setLocating(false);
     setEditorOpen(true);
     void refreshDevices();
+  };
+
+  const handleManualCoordInput = (axis: 'lat' | 'lng', value: string) => {
+    cancelPendingLocate();
+    setFillNotice(null);
+    if (axis === 'lat') {
+      setLatText(value);
+    } else {
+      setLngText(value);
+    }
+  };
+
+  const handleDeviceSelectionChange = (nextDeviceId: string) => {
+    cancelPendingLocate();
+    setDeviceId(nextDeviceId);
+  };
+
+  const handleQuickFillDevice = (dev: MobileAssistantDeviceSummary) => {
+    cancelPendingLocate();
+    applyDeviceLocation(dev);
   };
 
   const applyCoords = (lat: number, lng: number, notice: string): boolean => {
@@ -442,6 +481,7 @@ export function MobileAssistantGeofencesCard({
     if (deviceId && deviceId !== localNativeDeviceId) {
       const selectedRemote = devicesWithLocation.find((d) => d.deviceId === deviceId);
       if (selectedRemote) {
+        cancelPendingLocate();
         applyDeviceLocation(selectedRemote);
         return;
       }
@@ -458,6 +498,29 @@ export function MobileAssistantGeofencesCard({
         if (!mountedRef.current || seq !== locateSeqRef.current) return;
 
         if (nativeResult?.ok === true) {
+          const isStale = nativeResult.stale === true || isNativeLocationStale(nativeResult.location);
+          if (isStale) {
+            const fallbackDev = findFallbackCachedDevice();
+            const fallbackTs = fallbackDev?.cachedLocation?.timestampMs ?? -1;
+            const nativeTs = nativeResult.location.timestampMs ?? -1;
+            if (fallbackDev?.cachedLocation && fallbackTs > nativeTs) {
+              applyDeviceLocation(
+                fallbackDev,
+                t('mobile_assistant_geofences.filled_from_device_fallback', { name: fallbackDev.deviceName }),
+              );
+              return;
+            }
+            const localName = localNativeDeviceId ? deviceNameById.get(localNativeDeviceId) : undefined;
+            const staleNotice = localName
+              ? t('mobile_assistant_geofences.filled_from_device_fallback', { name: localName })
+              : t('mobile_assistant_geofences.filled_from_cached_location');
+            if (applyCoords(nativeResult.location.latitude, nativeResult.location.longitude, staleNotice)) {
+              return;
+            }
+            setLocateError(t('mobile_assistant_geofences.error_locate_failed'));
+            return;
+          }
+
           const place = nativeResult.locality || nativeResult.address;
           const notice = place
             ? t('mobile_assistant_geofences.filled_from_live_gps_with_place', { place })
@@ -547,6 +610,7 @@ export function MobileAssistantGeofencesCard({
   const handleSubmit = async (e: Event) => {
     e.preventDefault();
     if (saving) return;
+    cancelPendingLocate();
 
     const cleanName = name.trim();
     const lat = Number(latText.trim());
@@ -873,7 +937,7 @@ export function MobileAssistantGeofencesCard({
                     data-testid="mag-lat-input"
                     placeholder={t('mobile_assistant_geofences.field_latitude_placeholder')}
                     value={latText}
-                    onInput={(e) => setLatText((e.currentTarget as HTMLInputElement).value)}
+                    onInput={(e) => handleManualCoordInput('lat', (e.currentTarget as HTMLInputElement).value)}
                   />
                   <input
                     id="mag-lng"
@@ -883,7 +947,7 @@ export function MobileAssistantGeofencesCard({
                     data-testid="mag-lng-input"
                     placeholder={t('mobile_assistant_geofences.field_longitude_placeholder')}
                     value={lngText}
-                    onInput={(e) => setLngText((e.currentTarget as HTMLInputElement).value)}
+                    onInput={(e) => handleManualCoordInput('lng', (e.currentTarget as HTMLInputElement).value)}
                   />
                 </div>
                 {devicesWithLocation.length >= 1 && (
@@ -894,7 +958,7 @@ export function MobileAssistantGeofencesCard({
                         type="button"
                         class="mag-chip-btn"
                         data-testid={`mag-fill-device-${dev.deviceId}`}
-                        onClick={() => applyDeviceLocation(dev)}
+                        onClick={() => handleQuickFillDevice(dev)}
                       >
                         {dev.deviceName}
                       </button>
@@ -996,8 +1060,8 @@ export function MobileAssistantGeofencesCard({
                     class="mag-input"
                     data-testid="mag-device-select"
                     value={deviceId}
-                    onInput={(e) => setDeviceId((e.currentTarget as HTMLSelectElement).value)}
-                    onChange={(e) => setDeviceId((e.currentTarget as HTMLSelectElement).value)}
+                    onInput={(e) => handleDeviceSelectionChange((e.currentTarget as HTMLSelectElement).value)}
+                    onChange={(e) => handleDeviceSelectionChange((e.currentTarget as HTMLSelectElement).value)}
                   >
                     <option value="">{t('mobile_assistant_geofences.all_devices')}</option>
                     {devices.map((dev) => (

@@ -60,10 +60,30 @@ export interface NativePersonalAssistantCommandResult {
   skipReport?: boolean;
 }
 
+/** Maximum age for a native location fix to be treated as live rather than cached fallback. */
+export const MAX_LIVE_LOCATION_AGE_MS = 60_000;
+const MAX_FUTURE_CLOCK_SKEW_MS = 5_000;
+const CACHED_LOCATION_SOURCE_RE = /cache|last[_-]?known/i;
+
+export function isNativeLocationStale(
+  location: Pick<MobileAssistantCachedLocation, 'timestampMs' | 'source'>,
+  nowMs = Date.now(),
+): boolean {
+  if (typeof location.source === 'string' && CACHED_LOCATION_SOURCE_RE.test(location.source)) {
+    return true;
+  }
+  if (typeof location.timestampMs !== 'number' || !Number.isFinite(location.timestampMs) || location.timestampMs <= 0) {
+    return true;
+  }
+  const ageMs = nowMs - location.timestampMs;
+  return ageMs > MAX_LIVE_LOCATION_AGE_MS || ageMs < -MAX_FUTURE_CLOCK_SKEW_MS;
+}
+
 export type NativeCurrentLocationResult =
   | {
       ok: true;
       location: MobileAssistantCachedLocation;
+      stale: boolean;
       locality?: string;
       address?: string;
     }
@@ -461,14 +481,21 @@ export async function getNativePersonalAssistantCurrentLocation(): Promise<Nativ
   const dataRecord = outcome.data && typeof outcome.data === 'object' && !Array.isArray(outcome.data)
     ? (outcome.data as Record<string, unknown>)
     : null;
+  const hasExplicitTimestamp = typeof dataRecord?.timestampMs === 'number'
+    && Number.isFinite(dataRecord.timestampMs)
+    && dataRecord.timestampMs > 0;
+  const stale = !hasExplicitTimestamp || isNativeLocationStale(location);
   const locality = dataRecord ? readOptionalTrimmedPlace(dataRecord.locality) : undefined;
   const address = dataRecord ? readOptionalTrimmedPlace(dataRecord.address) : undefined;
 
-  void syncNativePersonalAssistantDevice().catch(() => undefined);
+  if (!stale) {
+    void syncNativePersonalAssistantDevice().catch(() => undefined);
+  }
 
   return {
     ok: true,
     location,
+    stale,
     ...(locality ? { locality } : {}),
     ...(address ? { address } : {}),
   };

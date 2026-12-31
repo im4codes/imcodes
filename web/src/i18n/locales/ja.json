@@ -8690,6 +8690,7 @@
     "filled_from_browser": "ブラウザーの位置情報から入力しました。",
     "filled_from_device": "{{name}} から入力しました。",
     "filled_from_device_fallback": "現在地を取得できないため、{{name}} のキャッシュ位置を使用しました。",
+    "filled_from_cached_location": "現在地を取得できないため、最後にキャッシュされた位置を使用しました。",
     "error_locate_permission": "位置情報の権限が拒否されました。システム設定で許可して再試行してください。",
     "error_locate_disabled": "この端末の位置情報機能が無効です。上の「位置情報」を有効にして再試行してください。",
     "error_locate_failed": "現在地を取得できませんでした。GPS 信号を確認するか座標を手入力してください。",

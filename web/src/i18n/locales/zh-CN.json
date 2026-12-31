@@ -8690,6 +8690,7 @@
     "filled_from_browser": "已通过浏览器定位填入当前位置。",
     "filled_from_device": "已从 {{name}} 填入位置。",
     "filled_from_device_fallback": "实时定位暂不可用，已使用 {{name}} 的缓存位置。",
+    "filled_from_cached_location": "实时定位暂不可用，已使用最近一次缓存位置。",
     "error_locate_permission": "定位权限被拒绝，请在系统设置中开启定位权限后重试。",
     "error_locate_disabled": "当前手机未开启定位能力，请先在上方开启「定位」后再试。",
     "error_locate_failed": "未能获取当前位置，请检查定位信号或手动输入坐标。",

@@ -8690,6 +8690,7 @@
     "filled_from_browser": "Filled from browser location.",
     "filled_from_device": "Filled from {{name}}.",
     "filled_from_device_fallback": "Live location unavailable — filled cached location from {{name}}.",
+    "filled_from_cached_location": "Live location unavailable — filled last cached location.",
     "error_locate_permission": "Location permission denied. Enable location access in system settings and try again.",
     "error_locate_disabled": "Location capability is disabled for this phone. Turn on Location above and try again.",
     "error_locate_failed": "Could not get current location. Check GPS signal or enter coordinates manually.",
