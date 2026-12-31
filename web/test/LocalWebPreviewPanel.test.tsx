@@ -27,20 +27,46 @@ describe('LocalWebPreviewPanel L4 tunnel & App gate', () => {
     document.cookie = 'rcc_csrf=; Max-Age=0; path=/';
   });
 
-  it('renders App-required screen in plain web browser with zero API calls', async () => {
-    const fetchMock = vi.fn();
+  it('renders synced bookmarks and App-required banner in plain web browser with close button and zero tunnel ticket calls', async () => {
+    const fetchMock = vi.fn(async (url: unknown) => {
+      if (String(url).includes('/api/local-preview-bookmarks')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          bookmarks: [{
+            id: 'bm-web-1',
+            title: 'Web Card',
+            serverId: 'srv-1',
+            serverNameSnapshot: 'Office Mac',
+            port: 3000,
+            path: '/app',
+            pinned: true,
+            createdAt: 1,
+            updatedAt: 2,
+          }],
+          revision: 1,
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    });
     vi.stubGlobal('fetch', fetchMock);
+    const onClosePanel = vi.fn();
 
     const { LocalWebPreviewPanel } = await import('../src/components/LocalWebPreviewPanel.js');
-    const { container, getByTestId } = render(
-      h(LocalWebPreviewPanel as never, { serverId: 'srv-1', port: 3000, path: '/app' }),
+    const { container, findByTestId, getByTestId } = render(
+      h(LocalWebPreviewPanel as never, { serverId: 'srv-1', port: 3000, path: '/app', isMobile: true, onClosePanel }),
     );
 
     expect(getByTestId('local-web-preview-app-required')).toBeTruthy();
     expect(container.textContent).toContain('localWebPreview.appRequiredTitle');
     expect(container.textContent).toContain('localWebPreview.downloadApp');
     expect(container.querySelector('iframe')).toBeNull();
-    expect(fetchMock).not.toHaveBeenCalled();
+    await findByTestId('lpb-card-bm-web-1');
+    // Mobile browser state retains close entry.
+    fireEvent.click(getByTestId('lpb-close-panel-btn'));
+    expect(onClosePanel).toHaveBeenCalledTimes(1);
+    // Bookmarks read works, zero TCP tunnel ticket calls.
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/api/local-preview-bookmarks'))).toBe(true);
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/tcp-tunnel/ticket'))).toBe(false);
   });
 
   it('reuses live tunnel on Refresh and same-port launchToken change, passes sequential preferredPorts, recovers after tunnel drop, and switches port cleanly', async () => {

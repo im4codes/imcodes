@@ -3769,7 +3769,17 @@
       "serverOffline": "离线",
       "serverUnavailable": "不可用",
       "emptyTitle": "暂无收藏的本地预览",
-      "emptyDesc": "输入端口打开预览后点击 ☆ 即可收藏为一键卡片，也可让 AI 部署工具后自动帮你收藏。"
+      "emptyDesc": "输入端口打开预览后点击 ☆ 即可收藏为一键卡片，也可让 AI 部署工具后自动帮你收藏。",
+      "browserReadOnlyHint": "你可以在浏览器中查看和管理同步收藏；直接打开本地回环预览需要 IM.codes 桌面端或移动端 App。",
+      "errorLoad": "加载收藏夹失败。",
+      "errorSave": "保存收藏失败。",
+      "errorDelete": "删除收藏失败。",
+      "errorConflict": "该收藏已在其他端更新，已为你刷新最新内容。",
+      "errorNotFound": "该收藏已不存在。",
+      "errorLimit": "收藏数量已达上限（最多 60 条）。",
+      "errorTooLarge": "收藏数据已超过容量上限。",
+      "errorControlledNode": "受控节点不支持本地网页预览收藏。",
+      "errorForbidden": "没有权限访问该收藏目标。"
     }
   },
   "cron": {

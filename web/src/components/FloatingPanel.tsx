@@ -53,6 +53,8 @@ interface Props {
   desktopLayoutCapable?: boolean;
   geometryRequest?: { version: number; geometry: WindowGeometry } | null;
   className?: string;
+  /** Override mobile shell detection so host layout and FloatingPanel stay aligned. */
+  isMobile?: boolean;
   /** Keep resize/window geometry chrome but let the child render its titlebar. */
   hideTitleBar?: boolean;
   /** Descendant selector that acts as the drag handle when the titlebar is hidden. */
@@ -197,11 +199,12 @@ export function FloatingPanel({
   desktopLayoutCapable = true,
   geometryRequest = null,
   className,
+  isMobile: isMobileProp,
   hideTitleBar = false,
   dragHandleSelector,
 }: Props) {
   const { t } = useTranslation();
-  const isMobile = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
+  const isMobile = isMobileProp ?? /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
   const canUseDesktopMaximize = enableMaximize && desktopLayoutCapable;
   const isDesktopMaximized = canUseDesktopMaximize && isMaximized;
   const fitSmallViewport = Boolean(getDefaultGeometry || defaultVersion !== undefined);

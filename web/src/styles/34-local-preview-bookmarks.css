@@ -609,3 +609,40 @@
   opacity: 0.45;
   cursor: not-allowed;
 }
+
+.lpb-browser-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  background: rgba(37, 99, 235, 0.14);
+  border-bottom: 1px solid rgba(59, 130, 246, 0.3);
+  color: #dbeafe;
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+.lpb-browser-banner.is-highlighted {
+  background: rgba(245, 158, 11, 0.18);
+  border-bottom-color: rgba(245, 158, 11, 0.48);
+  color: #fef3c7;
+}
+
+.lpb-browser-banner-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.lpb-browser-banner-text strong {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.lpb-browser-banner-text span {
+  font-size: 11px;
+  opacity: 0.9;
+  line-height: 1.35;
+}

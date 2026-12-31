@@ -32,6 +32,15 @@ vi.mock('../../src/local-tcp-tunnel.js', () => ({
 }));
 
 vi.mock('../../src/api.js', () => ({
+  ApiError: class ApiError extends Error {
+    status: number;
+    body: string;
+    constructor(status: number, body: string) {
+      super(`API ${status}: ${body}`);
+      this.status = status;
+      this.body = body;
+    }
+  },
   apiFetch: vi.fn(async () => ({ ok: true, bookmarks: [], revision: 0 })),
   getExpectedUserId: () => 'test-user',
   onUserPrefChanged: () => () => {},

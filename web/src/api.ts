@@ -1,4 +1,5 @@
 import { getNativeStartupRequests } from './native-startup-requests.js';
+import { clearLocalPreviewBookmarksCache } from './local-preview-bookmarks-cache.js';
 import {
   DOWNLOAD_TRANSFER_ROUTE,
   DOWNLOAD_TRANSFER_STATUS,
@@ -318,6 +319,7 @@ export function clearCompanionAccountState(userId?: string): void {
     removeOwnerEntriesForUser(_controlledNodeAccountOwners, clean);
     removeOwnerEntriesForUser(_cloudDocAccountOwners, clean);
     removeOwnerEntriesForUser(_cloudDocFolderAccountOwners, clean);
+    clearLocalPreviewBookmarksCache(clean);
     // Keep the selected companion scope bound as invalidated so implicit
     // requests fail closed instead of silently falling back to the primary
     // account before the view switches or closes cleanly.
@@ -345,6 +347,7 @@ export function clearCompanionAccountState(userId?: string): void {
   _controlledNodeAccountOwners.clear();
   _cloudDocAccountOwners.clear();
   _cloudDocFolderAccountOwners.clear();
+  clearLocalPreviewBookmarksCache();
 }
 
 export function setCompanionTokenEntries(

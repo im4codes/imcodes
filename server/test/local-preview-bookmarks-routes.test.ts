@@ -13,6 +13,10 @@ import {
   SHARED_MACHINE_AUTHORITY_HEADER,
   SHARED_MACHINE_AUTHORITY_TYPE,
 } from '../../shared/shared-machine-authority.js';
+import {
+  issueOwnerMachineAuthority,
+  issueSharedMachineAuthority,
+} from '../src/share/shared-machine-authority.js';
 import { USER_PREF_CHANGED_WS_TYPE } from '../../shared/non-developer-mode.js';
 import { WsBridge } from '../src/ws/bridge.js';
 import { activeUserAnswer } from './helpers/user-status.js';
@@ -30,18 +34,27 @@ interface ServerRow {
   revoked_at: number | null;
 }
 
-function makeMemDb(servers: ServerRow[]): { db: Database; prefs: Map<string, string>; serversById: Map<string, ServerRow> } {
+function makeMemDb(
+  servers: ServerRow[],
+  sharedServerIds: ReadonlySet<string> = new Set(),
+): { db: Database; prefs: Map<string, string>; serversById: Map<string, ServerRow> } {
   const prefs = new Map<string, string>();
   const serversById = new Map(servers.map((s) => [s.id, s]));
   const keyFor = (userId: string, key: string) => `${userId}:${key}`;
 
   const makeTx = (): Database => ({
-    query: async <T = unknown>(sql: string): Promise<T[]> => {
+    query: async <T = unknown>(sql: string, params: unknown[] = []): Promise<T[]> => {
       const activeUser = activeUserAnswer(sql);
       if (activeUser) return [activeUser as T];
       const s = sql.toLowerCase().replace(/\s+/g, ' ');
-      if (s.includes('from server_shares ss join servers s')) return [{ shared: false }] as T[];
-      if (s.includes('as shared')) return [{ shared: false }] as T[];
+      if (s.includes('from server_shares ss join servers s')) {
+        const srv = serversById.get(String(params[0] ?? ''));
+        const isOwner = Boolean(srv && params[1] && srv.user_id === String(params[1]));
+        return [{ shared: !isOwner && sharedServerIds.has(String(params[0] ?? '')) }] as T[];
+      }
+      if (s.includes('as shared')) {
+        return [{ shared: sharedServerIds.has(String(params[0] ?? '')) }] as T[];
+      }
       return [];
     },
     queryOne: async <T = unknown>(sql: string, params: unknown[] = []): Promise<T | null> => {
@@ -216,20 +229,23 @@ describe('local preview bookmarks routes', () => {
     }, env);
     expect(ctlRes.status).toBe(403);
 
-    // Delegated participant daemon denied.
-    const participantJwt = await signJwt({
-      typ: SHARED_MACHINE_AUTHORITY_TYPE,
-      sub: 'user-1',
-      serverId: 'srv-1',
-      actorUserId: 'guest-2',
-      role: 'participant',
-    }, JWT_KEY, 300);
+    // Delegated participant daemon denied (real grant store entry).
+    const participantToken = issueSharedMachineAuthority({
+      type: SHARED_MACHINE_AUTHORITY_TYPE,
+      sub: 'guest-2',
+      ownerUserId: 'user-1',
+      sourceServerId: 'srv-1',
+      sessionName: 'deck_a',
+      projectName: 'proj-a',
+      shareTarget: { kind: 'main', serverId: 'srv-1', sessionName: 'deck_a' },
+      actionId: 'act-part-1',
+    }, JWT_KEY);
     const participantRes = await app.request(LOCAL_PREVIEW_BOOKMARKS_API_PATH, {
       method: 'GET',
       headers: {
         Authorization: `Bearer ${DAEMON_TOKEN}`,
         [SERVER_ID_HEADER]: 'srv-1',
-        [SHARED_MACHINE_AUTHORITY_HEADER]: participantJwt,
+        [SHARED_MACHINE_AUTHORITY_HEADER]: participantToken,
       },
     }, env);
     expect(participantRes.status).toBe(403);
@@ -294,5 +310,149 @@ describe('local preview bookmarks routes', () => {
     }, env);
     expect(delRes.status).toBe(200);
     expect(((await delRes.json()) as { deleted: boolean }).deleted).toBe(true);
+  });
+
+  it('scopes restricted shared host GET/POST/DELETE responses and blocks editing other-server bookmarks by id', async () => {
+    const { db } = makeMemDb([
+      { id: 'srv-1', user_id: 'user-1', name: 'Shared Host', node_role: 'full', revoked_at: null },
+      { id: 'srv-2', user_id: 'user-1', name: 'Private Host', node_role: 'full', revoked_at: null },
+    ], new Set(['srv-1']));
+    const env = makeEnv(db);
+    const app = buildApp(env);
+    const hHeaders = humanHeaders('user-1');
+
+    // Seed private host bookmark as human owner.
+    const otherCreated = await (await app.request(LOCAL_PREVIEW_BOOKMARKS_API_PATH, {
+      method: 'POST',
+      headers: hHeaders,
+      body: JSON.stringify({ serverId: 'srv-2', port: 9000, path: '/', title: 'Private App' }),
+    }, env)).json() as { bookmark: { id: string } };
+
+    const ownerAuthorityToken = issueOwnerMachineAuthority({
+      type: SHARED_MACHINE_AUTHORITY_TYPE,
+      sub: 'user-1',
+      sourceServerId: 'srv-1',
+      sessionName: 'deck_a',
+      projectName: 'proj-a',
+      actionId: 'act-owner-1',
+    }, JWT_KEY);
+    const sharedDaemonHeaders = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${DAEMON_TOKEN}`,
+      [SERVER_ID_HEADER]: 'srv-1',
+      [SHARED_MACHINE_AUTHORITY_HEADER]: ownerAuthorityToken,
+    };
+
+    // POST on restricted shared host returns only source server bookmarks (never srv-2).
+    const postRes = await app.request(LOCAL_PREVIEW_BOOKMARKS_API_PATH, {
+      method: 'POST',
+      headers: sharedDaemonHeaders,
+      body: JSON.stringify({ port: 3000, path: '/', title: 'Shared App' }),
+    }, env);
+    expect(postRes.status, await postRes.clone().text()).toBe(200);
+    const postJson = await postRes.json() as { bookmark: { id: string }; bookmarks: Array<{ serverId: string }> };
+    expect(postJson.bookmarks.map((b) => b.serverId)).toEqual(['srv-1']);
+
+    // Restricted shared host trying to mutate srv-2 bookmark by id must be rejected with 403.
+    const crossEditRes = await app.request(LOCAL_PREVIEW_BOOKMARKS_API_PATH, {
+      method: 'POST',
+      headers: sharedDaemonHeaders,
+      body: JSON.stringify({ id: otherCreated.bookmark.id, serverId: 'srv-1', port: 3001, title: 'Hijack' }),
+    }, env);
+    expect(crossEditRes.status).toBe(403);
+
+    // DELETE response also scopes to source server only.
+    const delRes = await app.request(`${LOCAL_PREVIEW_BOOKMARKS_API_PATH}/${postJson.bookmark.id}`, {
+      method: 'DELETE',
+      headers: sharedDaemonHeaders,
+    }, env);
+    expect(delRes.status).toBe(200);
+    const delJson = await delRes.json() as { deleted: boolean; bookmarks: Array<{ serverId: string }> };
+    expect(delJson.deleted).toBe(true);
+    expect(delJson.bookmarks).toEqual([]);
+  });
+
+  it('supports atomic PATCH pin toggle without clobbering concurrent edits or resurrecting deleted cards, and checks expectedUpdatedAt and orphan target changes', async () => {
+    const { db, serversById } = makeMemDb([
+      { id: 'srv-1', user_id: 'user-1', name: 'Office Mac', node_role: 'full', revoked_at: null },
+    ]);
+    const env = makeEnv(db);
+    const app = buildApp(env);
+    const headers = humanHeaders('user-1');
+
+    // Create initial card.
+    const created = await (await app.request(LOCAL_PREVIEW_BOOKMARKS_API_PATH, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ serverId: 'srv-1', port: 3000, path: '/app', title: 'Old Title', pinned: false }),
+    }, env)).json() as { bookmark: { id: string; updatedAt: number } };
+
+    // Simulate AI updating title concurrently before browser toggles pin.
+    const aiUpdate = await app.request(LOCAL_PREVIEW_BOOKMARKS_API_PATH, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ id: created.bookmark.id, serverId: 'srv-1', port: 3000, path: '/app', title: 'New AI Title' }),
+    }, env);
+    expect(aiUpdate.status).toBe(200);
+
+    // Stale editor save with old expectedUpdatedAt fails with 409 conflict.
+    const staleEdit = await app.request(LOCAL_PREVIEW_BOOKMARKS_API_PATH, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        id: created.bookmark.id,
+        serverId: 'srv-1',
+        port: 3000,
+        path: '/app',
+        title: 'Stale Clobber',
+        expectedUpdatedAt: created.bookmark.updatedAt,
+      }),
+    }, env);
+    expect(staleEdit.status).toBe(409);
+
+    // PATCH pin toggles only pinned and preserves "New AI Title".
+    const pinRes = await app.request(`${LOCAL_PREVIEW_BOOKMARKS_API_PATH}/${created.bookmark.id}`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ pinned: true }),
+    }, env);
+    expect(pinRes.status).toBe(200);
+    const pinJson = await pinRes.json() as { bookmark: { title: string; pinned: boolean; port: number; path: string } };
+    expect(pinJson.bookmark).toMatchObject({ title: 'New AI Title', pinned: true, port: 3000, path: '/app' });
+
+    // Remove server: metadata edit with unchanged target succeeds; changing port/path is denied.
+    serversById.delete('srv-1');
+    const orphanMeta = await app.request(LOCAL_PREVIEW_BOOKMARKS_API_PATH, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ id: created.bookmark.id, serverId: 'srv-1', port: 3000, path: '/app', title: 'Orphan Renamed' }),
+    }, env);
+    expect(orphanMeta.status).toBe(200);
+    const orphanPortChange = await app.request(LOCAL_PREVIEW_BOOKMARKS_API_PATH, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ id: created.bookmark.id, serverId: 'srv-1', port: 3001, path: '/app', title: 'Port Change' }),
+    }, env);
+    expect(orphanPortChange.status).toBe(404);
+
+    // Delete card; stale PATCH and stale POST with expectedUpdatedAt both return 404 (no resurrection).
+    expect((await app.request(`${LOCAL_PREVIEW_BOOKMARKS_API_PATH}/${created.bookmark.id}`, { method: 'DELETE', headers }, env)).status).toBe(200);
+    expect((await app.request(`${LOCAL_PREVIEW_BOOKMARKS_API_PATH}/${created.bookmark.id}`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ pinned: false }),
+    }, env)).status).toBe(404);
+    expect((await app.request(LOCAL_PREVIEW_BOOKMARKS_API_PATH, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        id: created.bookmark.id,
+        serverId: 'srv-1',
+        port: 3000,
+        path: '/app',
+        title: 'Resurrect Attempt',
+        expectedUpdatedAt: created.bookmark.updatedAt,
+      }),
+    }, env)).status).toBe(404);
   });
 });

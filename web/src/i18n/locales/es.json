@@ -3769,7 +3769,17 @@
       "serverOffline": "Sin conexión",
       "serverUnavailable": "No disponible",
       "emptyTitle": "Aún no hay marcadores",
-      "emptyDesc": "Abre un puerto y pulsa ☆ para guardarlo, o pide a la IA que lo guarde tras desplegarlo."
+      "emptyDesc": "Abre un puerto y pulsa ☆ para guardarlo, o pide a la IA que lo guarde tras desplegarlo.",
+      "browserReadOnlyHint": "Puedes ver y gestionar tus marcadores sincronizados aquí. Abrir el túnel local requiere la app de escritorio o móvil de IM.codes.",
+      "errorLoad": "No se pudieron cargar los marcadores.",
+      "errorSave": "No se pudo guardar el marcador.",
+      "errorDelete": "No se pudo eliminar el marcador.",
+      "errorConflict": "Este marcador se actualizó en otro dispositivo. Se ha recargado la última versión.",
+      "errorNotFound": "Este marcador ya no existe.",
+      "errorLimit": "Se alcanzó el límite de marcadores (máximo 60).",
+      "errorTooLarge": "Se superó el tamaño máximo de almacenamiento de marcadores.",
+      "errorControlledNode": "Los nodos controlados no admiten marcadores de vista previa web local.",
+      "errorForbidden": "No tienes permiso para acceder a este destino."
     }
   },
   "cron": {

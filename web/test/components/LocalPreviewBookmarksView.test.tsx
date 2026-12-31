@@ -35,6 +35,15 @@ vi.mock('../../src/local-tcp-tunnel.js', () => ({
 }));
 
 vi.mock('../../src/api.js', () => ({
+  ApiError: class ApiError extends Error {
+    status: number;
+    body: string;
+    constructor(status: number, body: string) {
+      super(`API ${status}: ${body}`);
+      this.status = status;
+      this.body = body;
+    }
+  },
   apiFetch: (...args: unknown[]) => apiMocks.apiFetch(...args),
   getExpectedUserId: () => activeUserId,
   onUserPrefChanged: (cb: (key: string, value: unknown) => void) => {
@@ -46,6 +55,8 @@ vi.mock('../../src/api.js', () => ({
   normalizeLocalWebPreviewPath: (p: string) => (p && p.startsWith('/') ? p : `/${p || ''}`),
 }));
 
+import { ApiError } from '../../src/api.js';
+import { FloatingPanel } from '../../src/components/FloatingPanel.js';
 import { LocalWebPreviewPanel } from '../../src/components/LocalWebPreviewPanel.js';
 
 const SAMPLE_BOOKMARKS: LocalPreviewBookmark[] = [
@@ -80,6 +91,18 @@ describe('LocalPreviewBookmarks & Mobile zero-blank preview panel', () => {
     activeUserId = 'user-a';
     vi.clearAllMocks();
     apiMocks.apiFetch.mockImplementation(async (reqPath: string, init?: RequestInit) => {
+      if (init?.method === 'PATCH') {
+        const body = JSON.parse(String(init.body)) as { pinned: boolean };
+        const id = decodeURIComponent(String(reqPath).split('/').pop() ?? '');
+        const existing = SAMPLE_BOOKMARKS.find((b) => b.id === id) ?? SAMPLE_BOOKMARKS[0]!;
+        const updated: LocalPreviewBookmark = { ...existing, pinned: body.pinned, updatedAt: existing.updatedAt + 1 };
+        return {
+          ok: true,
+          bookmark: updated,
+          bookmarks: SAMPLE_BOOKMARKS.map((b) => (b.id === id ? updated : b)),
+          revision: 4,
+        };
+      }
       if (init?.method === 'POST') {
         const body = JSON.parse(String(init.body)) as Record<string, unknown>;
         const created: LocalPreviewBookmark = {
@@ -222,6 +245,154 @@ describe('LocalPreviewBookmarks & Mobile zero-blank preview panel', () => {
     // Account cache key is scoped to active user id.
     expect(localStorage.getItem('imcodes_local_preview_bookmarks_v1:user-a')).toContain('bm-ai');
     expect(localStorage.getItem('imcodes_local_preview_bookmarks_v1:user-b')).toBeNull();
+  });
+
+  it('uses PATCH for pin toggle, clears cache on account switch/logout, and ignores late responses from departed account', async () => {
+    let resolveLateA!: (v: unknown) => void;
+    apiMocks.apiFetch.mockImplementationOnce(async () => ({ ok: true, bookmarks: SAMPLE_BOOKMARKS, revision: 2 }))
+      .mockImplementationOnce(async (_url: string, init?: RequestInit) => {
+        if (init?.method === 'PATCH') {
+          return {
+            ok: true,
+            bookmark: { ...SAMPLE_BOOKMARKS[1]!, pinned: true, updatedAt: 400 },
+            bookmarks: [{ ...SAMPLE_BOOKMARKS[1]!, pinned: true, updatedAt: 400 }, SAMPLE_BOOKMARKS[0]!],
+            revision: 3,
+          };
+        }
+        return new Promise((resolve) => { resolveLateA = resolve; });
+      })
+      .mockImplementationOnce(async () => new Promise((resolve) => { resolveLateA = resolve; }))
+      .mockImplementationOnce(async () => ({ ok: true, bookmarks: [], revision: 1 }));
+
+    const { findByTestId, getByTestId, queryByTestId } = render(
+      <LocalWebPreviewPanel
+        serverId="srv-local"
+        servers={[{ id: 'srv-local', name: 'Dev Mac', online: true }]}
+        port=""
+        path="/"
+        isMobile
+      />,
+    );
+    await findByTestId('lpb-card-bm-local');
+
+    // Pin toggle must call PATCH (never full-snapshot POST).
+    fireEvent.click(getByTestId('lpb-pin-bm-local'));
+    await waitFor(() => {
+      expect(apiMocks.apiFetch).toHaveBeenCalledWith(
+        '/api/local-preview-bookmarks/bm-local',
+        expect.objectContaining({ method: 'PATCH', body: JSON.stringify({ pinned: true }) }),
+      );
+    });
+    expect(localStorage.getItem('imcodes_local_preview_bookmarks_v1:user-a')).toContain('bm-local');
+
+    // Trigger an in-flight refresh for user-a, then switch to user-b.
+    const refreshPromise = apiMocks.apiFetch('/api/local-preview-bookmarks');
+    void refreshPromise;
+    activeUserId = 'user-b';
+    window.dispatchEvent(new CustomEvent('imcodes:account-changed', { detail: { userId: 'user-b' } }));
+
+    await waitFor(() => {
+      expect(localStorage.getItem('imcodes_local_preview_bookmarks_v1:user-a')).toBeNull();
+      expect(queryByTestId('lpb-card-bm-local')).toBeNull();
+    });
+
+    // Late user-a response resolves after switch -> must NOT leak into user-b.
+    resolveLateA?.({ ok: true, bookmarks: SAMPLE_BOOKMARKS, revision: 99 });
+    await Promise.resolve();
+    expect(queryByTestId('lpb-card-bm-local')).toBeNull();
+
+    // Logout wipes remaining cache.
+    activeUserId = '';
+    window.dispatchEvent(new CustomEvent('imcodes:account-changed', { detail: { userId: null } }));
+    await waitFor(() => {
+      expect(localStorage.getItem('imcodes_local_preview_bookmarks_v1:user-b')).toBeNull();
+    });
+  });
+
+  it('tracks committed targetPath for star/editor (ignores uncommitted draft), shows localized save failure inside modal, and rebinds only on explicit launchToken', async () => {
+    const { findByTestId, getByTestId, rerender } = render(
+      <LocalWebPreviewPanel
+        serverId="srv-local"
+        launchServerId="srv-remote"
+        servers={[
+          { id: 'srv-local', name: 'Dev Mac', online: true },
+          { id: 'srv-remote', name: 'Prod Mini', online: true },
+        ]}
+        port=""
+        path="/"
+        launchToken={0}
+        isMobile
+      />,
+    );
+    await findByTestId('lpb-card-bm-remote');
+    fireEvent.click(getByTestId('lpb-launch-bm-remote'));
+    await findByTestId('lpb-mobile-preview-bar');
+    expect(getByTestId('lpb-star-btn').className).toContain('is-starred');
+
+    // Edit path draft without submitting -> star MUST stay matched to committed /dash.
+    fireEvent.click(getByTestId('lpb-address-toggle-btn'));
+    const popover = await findByTestId('lpb-address-popover');
+    const pathInput = popover.querySelectorAll('input')[1] as HTMLInputElement;
+    fireEvent.input(pathInput, { currentTarget: { value: '/uncommitted-draft' }, target: { value: '/uncommitted-draft' } });
+    expect(getByTestId('lpb-star-btn').className).toContain('is-starred');
+
+    // Opening star editor shows committed /dash, NOT /uncommitted-draft.
+    fireEvent.click(getByTestId('lpb-star-btn'));
+    await findByTestId('lpb-editor-modal');
+    expect((getByTestId('lpb-path-input') as HTMLInputElement).value).toBe('/dash');
+
+    // Simulate backend 409 conflict with raw message -> modal stays open and displays localized error key.
+    apiMocks.apiFetch.mockRejectedValueOnce(new ApiError(409, 'raw backend conflict detail'));
+    fireEvent.click(getByTestId('lpb-save-btn'));
+    const errEl = await findByTestId('lpb-form-error');
+    expect(errEl.textContent).toBe('localWebPreview.bookmarks.errorConflict');
+    expect(errEl.textContent).not.toContain('raw backend');
+    expect(getByTestId('lpb-editor-modal')).toBeTruthy();
+
+    // Explicit launchToken with launchServerId rebinds and opens srv-local once.
+    rerender(
+      <LocalWebPreviewPanel
+        serverId="srv-local"
+        launchServerId="srv-local"
+        servers={[
+          { id: 'srv-local', name: 'Dev Mac', online: true },
+          { id: 'srv-remote', name: 'Prod Mini', online: true },
+        ]}
+        port="4000"
+        path="/new"
+        launchToken={1}
+        isMobile
+      />,
+    );
+    await waitFor(() => {
+      expect(apiMocks.requestLocalTcpTunnelTicket).toHaveBeenCalledTimes(2);
+      expect(apiMocks.requestLocalTcpTunnelTicket).toHaveBeenLastCalledWith('srv-local', 4000);
+    });
+  });
+
+  it('honors FloatingPanel isMobile prop even when userAgent has no mobile token', () => {
+    const origUA = navigator.userAgent;
+    Object.defineProperty(navigator, 'userAgent', { value: 'Mozilla/5.0 (Macintosh; Intel Mac OS X)', configurable: true });
+    try {
+      const { getByTestId } = render(
+        <FloatingPanel
+          id="local-web-preview:test"
+          className="local-preview-floating-panel"
+          title="Preview"
+          onClose={() => {}}
+          isMobile
+          hideTitleBar
+        >
+          <div data-testid="inner-child">Hello</div>
+        </FloatingPanel>,
+      );
+      const panel = getByTestId('floating-panel-local-web-preview:test');
+      expect(panel.className).toContain('is-mobile');
+      expect(panel.querySelector('.floating-panel-safe-area')).toBeTruthy();
+      expect(panel.querySelector('.floating-panel-titlebar')).toBeNull();
+    } finally {
+      Object.defineProperty(navigator, 'userAgent', { value: origUA, configurable: true });
+    }
   });
 
   it('keeps all 7 locale files in exact key parity for localWebPreview.bookmarks', () => {

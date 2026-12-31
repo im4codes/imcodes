@@ -11968,9 +11968,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (activeOpenOnReset && (!preservePendingNavForServerId || activeOpenOnReset.serverId !== preservePendingNavForServerId)) {
       cancelDeliverableOpenRemoteIntent(activeOpenOnReset.requestId);
     }
-    setShowDesktopLocalWebPreview(false);
-    setLocalWebPreviewPort('');
-    setLocalWebPreviewPath('/');
+    // Keep any active cross-server Local Web Preview panel & tunnel intact across chat server switches;
+    // it is explicitly reset only on account change / logout.
     setShowNewSession(false);
     setShowSubDialog(false);
     setPoolAddTarget(null);
@@ -15349,8 +15348,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     } else if (panel.type === LOCAL_WEB_PREVIEW_PANEL_TYPE) {
       removePanel();
       if (isPinnedPanelForServer(panel, selectedServerId)) {
+        const panelServerId = typeof panel.props?.serverId === 'string' && panel.props.serverId.trim()
+          ? panel.props.serverId.trim()
+          : (selectedServerId ?? '');
+        setLocalWebPreviewServerId(panelServerId);
         setLocalWebPreviewPort(String(panel.props?.port ?? ''));
         setLocalWebPreviewPath(String(panel.props?.path ?? '/'));
+        setLocalWebPreviewLaunchToken((token) => token + 1);
         setShowDesktopLocalWebPreview(true);
       }
     } else if (panel.type === 'subsession') {
@@ -18844,6 +18848,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setShowCloudDocs(false);
     setCloudDocsMinimized(false);
     setCloudDocsPreviewTitle(null);
+    setShowDesktopLocalWebPreview(false);
+    setLocalWebPreviewServerId('');
+    setLocalWebPreviewPort('');
+    setLocalWebPreviewPath('/');
     for (const entry of filePreviewsRef.current) {
       removeDesktopWindow(entry.windowId);
     }
@@ -30567,6 +30575,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   <FloatingPanel
                     id={previewWindowId}
                     className="local-preview-floating-panel"
+                    isMobile={isMobile}
                     hideTitleBar={isMobile}
                     title={trans('localWebPreview.title')}
                     onClose={() => setShowDesktopLocalWebPreview(false)}
@@ -30591,6 +30600,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   >
                     <LocalWebPreviewPanel
                       serverId={selectedServerId || effectivePreviewServerId}
+                      launchServerId={localWebPreviewServerId}
                       servers={orderedServers.map((s) => ({
                         id: s.id,
                         name: s.name,

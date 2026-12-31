@@ -35,6 +35,8 @@ import {
 
 interface Props {
   serverId: string;
+  /** Explicit server target used by launchToken (chat link / unpin) so chat server switches never disturb an active cross-server preview. */
+  launchServerId?: string;
   servers?: PreviewServerOption[];
   port?: string | number;
   path?: string;
@@ -48,6 +50,7 @@ interface Props {
 interface ActivePreview extends OpenedLocalTcpTunnel {
   targetServerId: string;
   targetPort: number;
+  targetPath: string;
   previewUrl: string;
 }
 
@@ -60,6 +63,7 @@ interface EditorModalState {
     port: string;
     path: string;
     pinned: boolean;
+    updatedAt?: number;
   };
 }
 
@@ -260,6 +264,7 @@ function InputWithHistory({
 
 export function LocalWebPreviewPanel({
   serverId,
+  launchServerId,
   servers = [],
   port,
   path,
@@ -281,7 +286,8 @@ export function LocalWebPreviewPanel({
   const commitPort = portHistory.commit;
   const commitPath = pathHistory.commit;
 
-  const bookmarksHook = useLocalPreviewBookmarks(tunnelSupported);
+  const bookmarksHook = useLocalPreviewBookmarks(true);
+  const [browserLaunchNotice, setBrowserLaunchNotice] = useState(false);
 
   const [activeServerId, setActiveServerId] = useState(serverId);
   const [portText, setPortText] = useState(() => (port !== undefined ? String(port) : (portHistory.mostRecent ?? '')));
@@ -395,7 +401,7 @@ export function LocalWebPreviewPanel({
     const inFlight = inFlightTargetRef.current;
     const portChanged = (active && nextNum !== active.targetPort)
       || (inFlight !== null && nextNum !== inFlight.port);
-    if (portChanged) {
+    if (portChanged && launchToken === prevLaunchTokenRef.current) {
       requestSeqRef.current += 1;
       inFlightTargetRef.current = null;
       currentPreviewRef.current = null;
@@ -410,7 +416,7 @@ export function LocalWebPreviewPanel({
         void closeLocalTcpTunnel(active).catch(() => {});
       }
     }
-  }, [port]);
+  }, [port, launchToken]);
 
   useEffect(() => {
     if (path === undefined) {
@@ -428,9 +434,10 @@ export function LocalWebPreviewPanel({
     const active = currentPreviewRef.current;
     const nextPortNum = parsePort(port !== undefined ? String(port) : portText);
     if (!active || nextPortNum === null || nextPortNum !== active.targetPort) return;
-    const nextUrl = `http://127.0.0.1:${active.localPort}${normalizeLocalWebPreviewPath(path)}`;
-    if (nextUrl === active.previewUrl) return;
-    const updated: ActivePreview = { ...active, previewUrl: nextUrl };
+    const nextNormalizedPath = normalizeLocalPreviewBookmarkPath(path);
+    const nextUrl = `http://127.0.0.1:${active.localPort}${nextNormalizedPath}`;
+    if (nextUrl === active.previewUrl && nextNormalizedPath === active.targetPath) return;
+    const updated: ActivePreview = { ...active, targetPath: nextNormalizedPath, previewUrl: nextUrl };
     currentPreviewRef.current = updated;
     setPreview(updated);
     setIframeLoaded(false);
@@ -496,7 +503,7 @@ export function LocalWebPreviewPanel({
     // and same-(serverId, port) chat-link launches; reopen only when closed or target changed.
     if (existing && existing.targetServerId === targetServerId && existing.targetPort === portNum) {
       const nextUrl = `http://127.0.0.1:${existing.localPort}${effectiveNormalizedPath}`;
-      const updated: ActivePreview = { ...existing, previewUrl: nextUrl };
+      const updated: ActivePreview = { ...existing, targetPath: normalizeLocalPreviewBookmarkPath(effectiveNormalizedPath), previewUrl: nextUrl };
       currentPreviewRef.current = updated;
       setPreview(updated);
       setIframeLoaded(false);
@@ -551,6 +558,7 @@ export function LocalWebPreviewPanel({
         ...opened,
         targetServerId,
         targetPort: portNum,
+        targetPath: normalizeLocalPreviewBookmarkPath(effectiveNormalizedPath),
         previewUrl,
       };
       const previous = currentPreviewRef.current;
@@ -670,30 +678,33 @@ export function LocalWebPreviewPanel({
     void openPreview(false, { serverId: activeServerIdRef.current, portText: String(explicitPort), pathText });
   }, [tunnelSupported, openPreview, port, pathText]);
 
-  // Rebind to chat's serverId and open when a chat `127.0.0.1` link fires launchToken.
+  // Rebind to explicit launchServerId (or chat serverId fallback) when a chat `127.0.0.1` link / unpin fires launchToken.
   useEffect(() => {
     if (launchToken === prevLaunchTokenRef.current) return;
     prevLaunchTokenRef.current = launchToken;
-    if (!tunnelSupported || !serverId) return;
+    const targetSrv = (launchServerId || serverId).trim();
+    if (!tunnelSupported || !targetSrv) return;
     const nextPortText = port !== undefined ? String(port) : portText;
     const nextPathText = path !== undefined ? path : pathText;
     const nextPortNum = parsePort(nextPortText);
     if (nextPortNum === null) return;
-    setActiveServerId(serverId);
+    setActiveServerId(targetSrv);
     setPortText(nextPortText);
     setPathText(nextPathText);
     autoOpenAttemptedRef.current = true;
-    void openPreview(false, { serverId, portText: nextPortText, pathText: nextPathText });
-  }, [launchToken, tunnelSupported, serverId, port, path, portText, pathText, openPreview]);
+    void openPreview(false, { serverId: targetSrv, portText: nextPortText, pathText: nextPathText });
+  }, [launchToken, tunnelSupported, launchServerId, serverId, port, path, portText, pathText, openPreview]);
 
+  // Committed active preview target always governs Star / Edit state — never uncommitted address drafts.
   const activeBookmark = useMemo(() => {
     if (preview) {
-      return bookmarksHook.findMatchingBookmark(preview.targetServerId, preview.targetPort, pathText);
+      return bookmarksHook.findMatchingBookmark(preview.targetServerId, preview.targetPort, preview.targetPath);
     }
     return bookmarksHook.findMatchingBookmark(activeServerId, portText, pathText);
   }, [bookmarksHook, preview, activeServerId, portText, pathText]);
 
   const openStarEditor = useCallback(() => {
+    bookmarksHook.clearError();
     if (activeBookmark) {
       setEditorState({
         open: true,
@@ -704,13 +715,14 @@ export function LocalWebPreviewPanel({
           port: String(activeBookmark.port),
           path: activeBookmark.path,
           pinned: activeBookmark.pinned,
+          updatedAt: activeBookmark.updatedAt,
         },
       });
       return;
     }
     const targetSrv = preview?.targetServerId ?? activeServerId;
     const targetPortNum = preview?.targetPort ?? parsePort(portText);
-    const normalizedPath = normalizeLocalPreviewBookmarkPath(pathText);
+    const normalizedPath = preview ? preview.targetPath : normalizeLocalPreviewBookmarkPath(pathText);
     setEditorState({
       open: true,
       initial: {
@@ -721,9 +733,10 @@ export function LocalWebPreviewPanel({
         pinned: false,
       },
     });
-  }, [activeBookmark, preview, activeServerId, portText, pathText]);
+  }, [bookmarksHook, activeBookmark, preview, activeServerId, portText, pathText]);
 
   const openEditBookmarkModal = useCallback((bm: LocalPreviewBookmark) => {
+    bookmarksHook.clearError();
     setEditorState({
       open: true,
       initial: {
@@ -733,44 +746,110 @@ export function LocalWebPreviewPanel({
         port: String(bm.port),
         path: bm.path,
         pinned: bm.pinned,
+        updatedAt: bm.updatedAt,
       },
     });
+  }, [bookmarksHook]);
+
+  const handleBrowserLaunchClick = useCallback(() => {
+    setBrowserLaunchNotice(true);
   }, []);
 
   if (!tunnelSupported) {
     return (
-      <div
-        data-testid="local-web-preview-app-required"
-        style={{
-          display: 'flex',
-          flexDirection: 'column',
-          alignItems: 'center',
-          justifyContent: 'center',
-          gap: 12,
-          height: '100%',
-          minHeight: 0,
-          padding: 24,
-          textAlign: 'center',
-          color: 'var(--light-text-secondary, #cbd5e1)',
-          background: 'var(--light-bg, #080b10)',
-        }}
-      >
-        <div style={{ fontSize: 32 }}>🖥️</div>
-        <div style={{ fontSize: 15, fontWeight: 600, color: 'var(--light-text, #f1f5f9)' }}>
-          {t('localWebPreview.appRequiredTitle')}
-        </div>
-        <div style={{ maxWidth: 380, fontSize: 13, lineHeight: 1.55, color: 'var(--light-text-muted, #94a3b8)' }}>
-          {t('localWebPreview.appRequiredDesc')}
-        </div>
-        <a
-          class="btn btn-primary"
-          href={DOWNLOAD_APP_URL}
-          target="_blank"
-          rel="noopener noreferrer"
-          style={{ textDecoration: 'none' }}
+      <div class={`lpb-panel${compactMobile ? ' is-mobile' : ' is-desktop'}`} data-testid="lpb-panel">
+        {compactMobile && (
+          <div class="lpb-mobile-home-bar" data-testid="lpb-mobile-home-bar">
+            <div class="lpb-mobile-home-pills" role="tablist" aria-label={t('localWebPreview.bookmarks.title')}>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={bookmarkFilter === 'all'}
+                class={`lpb-pill${bookmarkFilter === 'all' ? ' is-active' : ''}`}
+                data-testid="lpb-filter-all"
+                onClick={() => setBookmarkFilter('all')}
+              >
+                {t('localWebPreview.bookmarks.filterAll')}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={bookmarkFilter === 'current'}
+                class={`lpb-pill${bookmarkFilter === 'current' ? ' is-active' : ''}`}
+                data-testid="lpb-filter-current"
+                onClick={() => setBookmarkFilter('current')}
+              >
+                {t('localWebPreview.bookmarks.filterCurrent')}
+              </button>
+            </div>
+            {onClosePanel && (
+              <button
+                type="button"
+                class="lpb-bar-btn"
+                data-testid="lpb-close-panel-btn"
+                aria-label={t('common.close')}
+                title={t('common.close')}
+                onClick={onClosePanel}
+              >
+                ✕
+              </button>
+            )}
+          </div>
+        )}
+
+        <div
+          class={`lpb-browser-banner${browserLaunchNotice ? ' is-highlighted' : ''}`}
+          data-testid="local-web-preview-app-required"
+          role="note"
         >
-          {t('localWebPreview.downloadApp')}
-        </a>
+          <div class="lpb-browser-banner-text">
+            <strong>{t('localWebPreview.appRequiredTitle')}</strong>
+            <span>{t('localWebPreview.bookmarks.browserReadOnlyHint')}</span>
+          </div>
+          <a
+            class="lpb-compact-btn"
+            href={DOWNLOAD_APP_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            style={{ textDecoration: 'none' }}
+          >
+            {t('localWebPreview.downloadApp')}
+          </a>
+        </div>
+
+        <LocalPreviewBookmarksView
+          bookmarks={bookmarksHook.bookmarks}
+          servers={serverOptions}
+          currentServerId={serverId}
+          filter={bookmarkFilter}
+          onFilterChange={setBookmarkFilter}
+          showFilterBar={!compactMobile}
+          loading={bookmarksHook.loading}
+          saving={bookmarksHook.saving}
+          error={bookmarksHook.error}
+          onRetry={() => void bookmarksHook.refresh()}
+          onLaunch={handleBrowserLaunchClick}
+          onEdit={openEditBookmarkModal}
+          onTogglePin={(bm) => void bookmarksHook.togglePin(bm)}
+          onDelete={(bm) => void bookmarksHook.deleteBookmark({ id: bm.id })}
+        />
+
+        <LocalPreviewBookmarkEditorModal
+          open={editorState.open}
+          servers={serverOptions}
+          initial={editorState.initial}
+          saving={bookmarksHook.saving}
+          error={bookmarksHook.error}
+          onSave={async (input) => {
+            const saved = await bookmarksHook.saveBookmark(input);
+            return saved !== null;
+          }}
+          onDelete={async (id) => bookmarksHook.deleteBookmark({ id })}
+          onClose={() => {
+            bookmarksHook.clearError();
+            setEditorState((prev) => ({ ...prev, open: false }));
+          }}
+        />
       </div>
     );
   }
@@ -1172,12 +1251,16 @@ export function LocalWebPreviewPanel({
         servers={serverOptions}
         initial={editorState.initial}
         saving={bookmarksHook.saving}
+        error={bookmarksHook.error}
         onSave={async (input) => {
           const saved = await bookmarksHook.saveBookmark(input);
           return saved !== null;
         }}
         onDelete={async (id) => bookmarksHook.deleteBookmark({ id })}
-        onClose={() => setEditorState((prev) => ({ ...prev, open: false }))}
+        onClose={() => {
+          bookmarksHook.clearError();
+          setEditorState((prev) => ({ ...prev, open: false }));
+        }}
       />
     </div>
   );

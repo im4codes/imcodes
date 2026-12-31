@@ -1,6 +1,7 @@
 /* Local Web Preview Bookmarks & Mobile Bars — Light Theme Overrides */
 
-html[data-theme="light"] .local-preview-floating-panel,
+html[data-theme="light"] .floating-panel.local-preview-floating-panel,
+html[data-theme="light"] .layout .floating-panel.local-preview-floating-panel,
 html[data-theme="light"] .local-preview-floating-panel .floating-panel-safe-area {
   background: #f8fafc !important;
   color: #0f172a;
@@ -150,4 +151,16 @@ html[data-theme="light"] .lpb-btn.is-danger-ghost {
   background: transparent;
   border-color: rgba(220, 38, 38, 0.35);
   color: #b91c1c;
+}
+
+html[data-theme="light"] .lpb-browser-banner {
+  background: #eff6ff;
+  border-bottom-color: rgba(37, 99, 235, 0.22);
+  color: #1e3a8a;
+}
+
+html[data-theme="light"] .lpb-browser-banner.is-highlighted {
+  background: #fffbeb;
+  border-bottom-color: rgba(217, 119, 6, 0.35);
+  color: #92400e;
 }

@@ -21,6 +21,17 @@ export const LOCAL_PREVIEW_BOOKMARKS_LIMITS = Object.freeze({
   MAX_STORAGE_BYTES: 60 * 1024,
 } as const);
 
+export const LOCAL_PREVIEW_BOOKMARK_ERRORS = Object.freeze({
+  NOT_FOUND: 'bookmark_not_found',
+  CONFLICT: 'bookmark_conflict',
+  LIMIT_REACHED: 'limit_reached',
+  PAYLOAD_TOO_LARGE: 'payload_too_large',
+  CONTROLLED_NODE_DENIED: 'controlled_node_denied',
+  FORBIDDEN: 'forbidden',
+  INVALID_PORT: 'invalid_port',
+  INVALID_SERVER_ID: 'invalid_server_id',
+} as const);
+
 export interface LocalPreviewBookmark {
   id: string;
   title: string;
@@ -63,6 +74,10 @@ export type LocalPreviewBookmarkUpsertResult =
 export type LocalPreviewBookmarkDeleteResult =
   | { ok: true; deleted: boolean; store: LocalPreviewBookmarkStore }
   | { ok: false; error: 'invalid_selector' };
+
+export type LocalPreviewBookmarkPinResult =
+  | { ok: true; store: LocalPreviewBookmarkStore; bookmark: LocalPreviewBookmark }
+  | { ok: false; error: 'bookmark_not_found' };
 
 const CONTROL_CHARS_RE = /[\u0000-\u001F\u007F]/g;
 
@@ -343,6 +358,40 @@ export function deleteLocalPreviewBookmark(
   return {
     ok: true,
     deleted: true,
+    store: {
+      version: 1,
+      revision: store.revision + 1,
+      items: nextItems,
+    },
+  };
+}
+
+/**
+ * Update ONLY the `pinned` field of an existing bookmark by `id`.
+ * Never resurrects a deleted card or overwrites concurrently updated fields.
+ */
+export function setLocalPreviewBookmarkPinned(
+  store: LocalPreviewBookmarkStore,
+  id: string,
+  pinned: boolean,
+  now = Date.now(),
+): LocalPreviewBookmarkPinResult {
+  const cleanId = normalizeLocalPreviewBookmarkId(id);
+  if (!cleanId) return { ok: false, error: 'bookmark_not_found' };
+  const existing = store.items.find((item) => item.id === cleanId);
+  if (!existing) return { ok: false, error: 'bookmark_not_found' };
+  const nextUpdatedAt = Math.max(Math.trunc(now), existing.updatedAt + 1);
+  const bookmark: LocalPreviewBookmark = {
+    ...existing,
+    pinned,
+    updatedAt: nextUpdatedAt,
+  };
+  const nextItems = sortLocalPreviewBookmarks(
+    store.items.map((item) => (item.id === cleanId ? bookmark : item)),
+  );
+  return {
+    ok: true,
+    bookmark,
     store: {
       version: 1,
       revision: store.revision + 1,

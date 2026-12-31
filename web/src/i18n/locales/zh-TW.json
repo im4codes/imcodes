@@ -3769,7 +3769,17 @@
       "serverOffline": "離線",
       "serverUnavailable": "不可用",
       "emptyTitle": "尚無收藏的本機預覽",
-      "emptyDesc": "輸入連接埠開啟預覽後點擊 ☆ 即可收藏為一鍵卡片，也可讓 AI 部署工具後自動幫你收藏。"
+      "emptyDesc": "輸入連接埠開啟預覽後點擊 ☆ 即可收藏為一鍵卡片，也可讓 AI 部署工具後自動幫你收藏。",
+      "browserReadOnlyHint": "你可以在瀏覽器中檢視與管理同步收藏；直接開啟本機迴環預覽需要 IM.codes 桌面端或行動端 App。",
+      "errorLoad": "載入收藏夾失敗。",
+      "errorSave": "儲存收藏失敗。",
+      "errorDelete": "刪除收藏失敗。",
+      "errorConflict": "該收藏已在其他端更新，已為你重新載入最新內容。",
+      "errorNotFound": "該收藏已不存在。",
+      "errorLimit": "收藏數量已達上限（最多 60 筆）。",
+      "errorTooLarge": "收藏資料已超過容量上限。",
+      "errorControlledNode": "受控節點不支援本機網頁預覽收藏。",
+      "errorForbidden": "沒有權限存取該收藏目標。"
     }
   },
   "cron": {

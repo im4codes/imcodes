@@ -6,6 +6,7 @@ import {
   makeLocalPreviewBookmarkTargetKey,
   normalizeLocalPreviewBookmarkPath,
   normalizeLocalPreviewBookmarkStore,
+  setLocalPreviewBookmarkPinned,
   upsertLocalPreviewBookmark,
 } from '../../shared/local-preview-bookmarks.js';
 
@@ -98,5 +99,37 @@ describe('shared/local-preview-bookmarks', () => {
     expect(byTarget.deleted).toBe(true);
     expect(byTarget.store.items).toHaveLength(0);
     expect(byTarget.store.revision).toBe(first.store.revision + 1);
+  });
+
+  it('toggles only pinned via setLocalPreviewBookmarkPinned without clobbering fields or resurrecting deleted cards', () => {
+    const first = upsertLocalPreviewBookmark(emptyLocalPreviewBookmarkStore(), {
+      id: 'bm-pin-1',
+      title: 'Latest AI Title',
+      serverId: 'srv-1',
+      port: 3000,
+      path: '/app',
+      pinned: false,
+    }, 100);
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+
+    const pinned = setLocalPreviewBookmarkPinned(first.store, 'bm-pin-1', true, 200);
+    expect(pinned.ok).toBe(true);
+    if (!pinned.ok) return;
+    expect(pinned.bookmark).toMatchObject({
+      id: 'bm-pin-1',
+      title: 'Latest AI Title',
+      serverId: 'srv-1',
+      port: 3000,
+      path: '/app',
+      pinned: true,
+    });
+    expect(pinned.store.revision).toBe(first.store.revision + 1);
+
+    // Missing / deleted id fails closed and never resurrects.
+    expect(setLocalPreviewBookmarkPinned(pinned.store, 'bm-deleted', true, 300)).toEqual({
+      ok: false,
+      error: 'bookmark_not_found',
+    });
   });
 });

@@ -3769,7 +3769,17 @@
       "serverOffline": "Offline",
       "serverUnavailable": "Unavailable",
       "emptyTitle": "No saved previews yet",
-      "emptyDesc": "Enter a port to connect, then tap ☆ to save it as a 1-tap card — or ask your AI to save it after deploying."
+      "emptyDesc": "Enter a port to connect, then tap ☆ to save it as a 1-tap card — or ask your AI to save it after deploying.",
+      "browserReadOnlyHint": "You can view and manage synced bookmarks here. Opening a live local tunnel requires the IM.codes desktop or mobile app.",
+      "errorLoad": "Failed to load bookmarks.",
+      "errorSave": "Failed to save bookmark.",
+      "errorDelete": "Failed to delete bookmark.",
+      "errorConflict": "This bookmark was updated elsewhere. Latest state has been reloaded.",
+      "errorNotFound": "This bookmark no longer exists.",
+      "errorLimit": "Bookmark limit reached (60 max).",
+      "errorTooLarge": "Bookmark storage size limit exceeded.",
+      "errorControlledNode": "Controlled nodes do not support local web preview bookmarks.",
+      "errorForbidden": "You do not have permission to access this bookmark target."
     }
   },
   "cron": {

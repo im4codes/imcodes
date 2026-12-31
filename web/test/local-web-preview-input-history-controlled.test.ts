@@ -27,6 +27,15 @@ vi.mock('../src/local-tcp-tunnel.js', () => ({
 // Keep the real normalization simple/predictable; we only care about the
 // controlled-prop seeding behavior here.
 vi.mock('../src/api.js', () => ({
+  ApiError: class ApiError extends Error {
+    status: number;
+    body: string;
+    constructor(status: number, body: string) {
+      super(`API ${status}: ${body}`);
+      this.status = status;
+      this.body = body;
+    }
+  },
   normalizeLocalWebPreviewPath: (p: string) => (p && p.trim() ? (p.startsWith('/') ? p : `/${p}`) : '/'),
   buildLocalTcpTunnelWsUrl: () => 'wss://example/api/server/server-1/tcp-tunnel?ticket=t1',
   requestLocalTcpTunnelTicket: vi.fn(),

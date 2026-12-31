@@ -19,6 +19,7 @@ import {
 } from '../security/daemon-scope.js';
 import { SHARED_HOST_SCOPE_FORBIDDEN_REASON } from '../../../shared/shared-machine-authority.js';
 import {
+  LOCAL_PREVIEW_BOOKMARK_ERRORS,
   LOCAL_PREVIEW_BOOKMARKS_LIMITS,
   LOCAL_PREVIEW_BOOKMARKS_PREF_KEY,
   deleteLocalPreviewBookmark,
@@ -28,7 +29,9 @@ import {
   normalizeLocalPreviewBookmarkPath,
   normalizeLocalPreviewBookmarkServerId,
   normalizeLocalPreviewBookmarkStore,
+  setLocalPreviewBookmarkPinned,
   upsertLocalPreviewBookmark,
+  type LocalPreviewBookmark,
   type LocalPreviewBookmarkStore,
 } from '../../../shared/local-preview-bookmarks.js';
 import { parseTcpTunnelPort } from '../../../shared/local-tcp-tunnel.js';
@@ -141,6 +144,16 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
+function scopeBookmarksForCaller(
+  items: LocalPreviewBookmark[],
+  authority: Extract<DaemonCallerAuthority, { ok: true }> | undefined,
+): LocalPreviewBookmark[] {
+  if (authority?.kind === 'owner_daemon' && authority.restrictedSharedHost) {
+    return items.filter((item) => item.serverId === authority.sourceServerId);
+  }
+  return items;
+}
+
 /** GET /api/local-preview-bookmarks?serverId=... */
 localPreviewBookmarksRoutes.get('/', async (c) => {
   const userId = c.get('userId' as never) as string;
@@ -157,9 +170,7 @@ localPreviewBookmarksRoutes.get('/', async (c) => {
   }
 
   const store = await readLocalPreviewBookmarkStore(c.env.DB, userId);
-  const scopedItems = authority?.kind === 'owner_daemon' && authority.restrictedSharedHost
-    ? store.items.filter((item) => item.serverId === authority.sourceServerId)
-    : store.items;
+  const scopedItems = scopeBookmarksForCaller(store.items, authority);
   const bookmarks = filterServerId
     ? scopedItems.filter((item) => item.serverId === filterServerId)
     : scopedItems;
@@ -219,6 +230,15 @@ localPreviewBookmarksRoutes.post('/', async (c) => {
   if (pinned === null) {
     return c.json({ error: 'invalid_pinned' }, 400);
   }
+  const hasExpectedUpdatedAt = body.expectedUpdatedAt !== undefined;
+  const expectedUpdatedAt = hasExpectedUpdatedAt
+    ? (typeof body.expectedUpdatedAt === 'number' && Number.isFinite(body.expectedUpdatedAt) && body.expectedUpdatedAt >= 0
+      ? Math.trunc(body.expectedUpdatedAt)
+      : null)
+    : undefined;
+  if (expectedUpdatedAt === null) {
+    return c.json({ error: 'invalid_expected_updated_at' }, 400);
+  }
 
   const path = normalizeLocalPreviewBookmarkPath(body.path);
   const targetKey = makeLocalPreviewBookmarkTargetKey(serverId, port, path);
@@ -226,12 +246,45 @@ localPreviewBookmarksRoutes.post('/', async (c) => {
   const txOutcome = await withOwnerBookmarksTransaction(c.env.DB, userId, async (tx) => {
     const current = await readLocalPreviewBookmarkStore(tx, userId);
     const existingById = explicitId ? current.items.find((item) => item.id === explicitId) : undefined;
-    const isUnchangedServerHumanEdit = authority?.kind !== 'owner_daemon'
+
+    if (authority?.kind === 'owner_daemon' && authority.restrictedSharedHost && existingById && existingById.serverId !== authority.sourceServerId) {
+      return {
+        ok: false as const,
+        status: 403,
+        body: { error: LOCAL_PREVIEW_BOOKMARK_ERRORS.FORBIDDEN, reason: SHARED_HOST_SCOPE_FORBIDDEN_REASON },
+      };
+    }
+
+    if (explicitId && expectedUpdatedAt !== undefined) {
+      if (!existingById) {
+        return {
+          ok: false as const,
+          status: 404,
+          body: { error: LOCAL_PREVIEW_BOOKMARK_ERRORS.NOT_FOUND },
+        };
+      }
+      if (existingById.updatedAt !== expectedUpdatedAt) {
+        return {
+          ok: false as const,
+          status: 409,
+          body: {
+            error: LOCAL_PREVIEW_BOOKMARK_ERRORS.CONFLICT,
+            bookmark: existingById,
+          },
+        };
+      }
+    }
+
+    // Offline/removed-server exemption applies strictly to human metadata edits
+    // (title / pinned) where the full target triple (serverId, port, path) is unchanged.
+    const isUnchangedTargetHumanEdit = authority?.kind !== 'owner_daemon'
       && Boolean(existingById)
-      && existingById!.serverId === serverId;
+      && existingById!.serverId === serverId
+      && existingById!.port === port
+      && existingById!.path === path;
 
     let serverNameSnapshot = existingById?.serverId === serverId ? existingById.serverNameSnapshot : undefined;
-    if (!isUnchangedServerHumanEdit) {
+    if (!isUnchangedTargetHumanEdit) {
       const access = await resolveStandardServerTunnelAccess(tx, { serverId, userId });
       if (!access.ok) {
         const status = access.reason === 'server_not_found' ? 404 : 403;
@@ -239,7 +292,9 @@ localPreviewBookmarksRoutes.post('/', async (c) => {
           ok: false as const,
           status,
           body: {
-            error: access.reason === 'controlled_node_denied' ? 'controlled_node_denied' : 'forbidden',
+            error: access.reason === 'controlled_node_denied'
+              ? LOCAL_PREVIEW_BOOKMARK_ERRORS.CONTROLLED_NODE_DENIED
+              : LOCAL_PREVIEW_BOOKMARK_ERRORS.FORBIDDEN,
             reason: access.reason,
           },
         };
@@ -278,7 +333,7 @@ localPreviewBookmarksRoutes.post('/', async (c) => {
       return {
         ok: false as const,
         status: 400,
-        body: { error: 'payload_too_large' },
+        body: { error: LOCAL_PREVIEW_BOOKMARK_ERRORS.PAYLOAD_TOO_LARGE },
       };
     }
 
@@ -291,6 +346,76 @@ localPreviewBookmarksRoutes.post('/', async (c) => {
   });
 
   if (!txOutcome.ok) {
+    return c.json(txOutcome.body, txOutcome.status as 400 | 403 | 404 | 409);
+  }
+
+  await publishBookmarkStoreUpdate(c.env.DB, userId, txOutcome.store);
+  return c.json({
+    ok: true,
+    bookmark: txOutcome.bookmark,
+    bookmarks: scopeBookmarksForCaller(txOutcome.store.items, authority),
+    revision: txOutcome.store.revision,
+  });
+});
+
+/** PATCH /api/local-preview-bookmarks/:id — atomic single-field pin toggle (never resurrects or overwrites). */
+localPreviewBookmarksRoutes.patch('/:id', async (c) => {
+  const userId = c.get('userId' as never) as string;
+  const authority = c.get('daemonCallerAuthority');
+  const id = normalizeLocalPreviewBookmarkId(c.req.param('id'));
+  if (!id) {
+    return c.json({ error: 'invalid_id' }, 400);
+  }
+
+  let body: Record<string, unknown>;
+  try {
+    const parsed = await c.req.json();
+    if (!isPlainRecord(parsed)) return c.json({ error: 'invalid_payload' }, 400);
+    body = parsed;
+  } catch {
+    return c.json({ error: 'invalid_json' }, 400);
+  }
+
+  if (typeof body.pinned !== 'boolean') {
+    return c.json({ error: 'invalid_pinned' }, 400);
+  }
+  const nextPinned = body.pinned;
+
+  const txOutcome = await withOwnerBookmarksTransaction(c.env.DB, userId, async (tx) => {
+    const current = await readLocalPreviewBookmarkStore(tx, userId);
+    const existing = current.items.find((item) => item.id === id);
+    if (!existing) {
+      return {
+        ok: false as const,
+        status: 404,
+        body: { error: LOCAL_PREVIEW_BOOKMARK_ERRORS.NOT_FOUND },
+      };
+    }
+    if (authority?.kind === 'owner_daemon' && authority.restrictedSharedHost && existing.serverId !== authority.sourceServerId) {
+      return {
+        ok: false as const,
+        status: 403,
+        body: { error: LOCAL_PREVIEW_BOOKMARK_ERRORS.FORBIDDEN, reason: SHARED_HOST_SCOPE_FORBIDDEN_REASON },
+      };
+    }
+
+    const updated = setLocalPreviewBookmarkPinned(current, id, nextPinned);
+    if (!updated.ok) {
+      return {
+        ok: false as const,
+        status: 404,
+        body: { error: updated.error },
+      };
+    }
+    await setUserPref(tx, userId, LOCAL_PREVIEW_BOOKMARKS_PREF_KEY, JSON.stringify(updated.store));
+    return {
+      ok: true as const,
+      bookmark: updated.bookmark,
+      store: updated.store,
+    };
+  });
+
+  if (!txOutcome.ok) {
     return c.json(txOutcome.body, txOutcome.status as 400 | 403 | 404);
   }
 
@@ -298,7 +423,7 @@ localPreviewBookmarksRoutes.post('/', async (c) => {
   return c.json({
     ok: true,
     bookmark: txOutcome.bookmark,
-    bookmarks: txOutcome.store.items,
+    bookmarks: scopeBookmarksForCaller(txOutcome.store.items, authority),
     revision: txOutcome.store.revision,
   });
 });
@@ -367,7 +492,7 @@ async function handleDelete(
   return c.json({
     ok: true,
     deleted: txOutcome.deleted,
-    bookmarks: txOutcome.store.items,
+    bookmarks: scopeBookmarksForCaller(txOutcome.store.items, authority),
     revision: txOutcome.store.revision,
   });
 }

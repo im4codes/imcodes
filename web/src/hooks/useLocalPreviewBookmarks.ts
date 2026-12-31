@@ -13,12 +13,19 @@ import { getExpectedUserId, onUserPrefChanged } from '../api.js';
 import {
   deleteLocalPreviewBookmark,
   fetchLocalPreviewBookmarks,
+  mapLocalPreviewBookmarkErrorCode,
+  patchLocalPreviewBookmarkPin,
   saveLocalPreviewBookmark,
+  type LocalPreviewBookmarkErrorCode,
   type LocalPreviewBookmarkSaveInput,
 } from '../api/local-preview-bookmarks.js';
-import { safeLocalStorageSetItem } from '../local-storage-quota.js';
+import {
+  clearLocalPreviewBookmarksCache,
+  readLocalPreviewBookmarksCache,
+  writeLocalPreviewBookmarksCache,
+} from '../local-preview-bookmarks-cache.js';
 
-const CACHE_KEY_PREFIX = 'imcodes_local_preview_bookmarks_v1:';
+export { clearLocalPreviewBookmarksCache };
 
 function readAccountId(): string {
   try {
@@ -29,55 +36,12 @@ function readAccountId(): string {
   }
 }
 
-function cacheKeyForAccount(accountId: string): string | null {
-  if (!accountId) return null;
-  return `${CACHE_KEY_PREFIX}${accountId}`;
-}
-
-function readCachedStore(accountId: string): LocalPreviewBookmarkStore | null {
-  const key = cacheKeyForAccount(accountId);
-  if (!key) return null;
-  try {
-    const raw = localStorage.getItem(key);
-    if (!raw) return null;
-    return normalizeLocalPreviewBookmarkStore(JSON.parse(raw));
-  } catch {
-    return null;
-  }
-}
-
-function writeCachedStore(accountId: string, store: LocalPreviewBookmarkStore): void {
-  const key = cacheKeyForAccount(accountId);
-  if (!key) return;
-  try {
-    safeLocalStorageSetItem(key, JSON.stringify(store));
-  } catch {
-    // Storage quota or privacy mode must never break runtime bookmarks.
-  }
-}
-
-export function clearLocalPreviewBookmarksCache(accountId?: string | null): void {
-  try {
-    if (accountId) {
-      localStorage.removeItem(`${CACHE_KEY_PREFIX}${accountId}`);
-      return;
-    }
-    const keys: string[] = [];
-    for (let i = 0; i < localStorage.length; i += 1) {
-      const k = localStorage.key(i);
-      if (k && k.startsWith(CACHE_KEY_PREFIX)) keys.push(k);
-    }
-    for (const k of keys) localStorage.removeItem(k);
-  } catch {
-    // Ignore storage cleanup errors.
-  }
-}
-
 export interface UseLocalPreviewBookmarksResult {
   bookmarks: LocalPreviewBookmark[];
   loading: boolean;
   saving: boolean;
-  error: string | null;
+  error: LocalPreviewBookmarkErrorCode | null;
+  clearError: () => void;
   refresh: () => Promise<void>;
   saveBookmark: (input: LocalPreviewBookmarkSaveInput) => Promise<LocalPreviewBookmark | null>;
   deleteBookmark: (selector: LocalPreviewBookmarkDeleteSelector) => Promise<boolean>;
@@ -86,16 +50,16 @@ export interface UseLocalPreviewBookmarksResult {
 }
 
 export function useLocalPreviewBookmarks(enabled = true): UseLocalPreviewBookmarksResult {
-  const currentAccount = readAccountId();
+  const [currentAccount, setCurrentAccount] = useState(() => readAccountId());
   const initialCache = useMemo(
-    () => (enabled ? readCachedStore(currentAccount) : null),
+    () => (enabled ? readLocalPreviewBookmarksCache(currentAccount) : null),
     [enabled, currentAccount],
   );
 
   const [bookmarks, setBookmarks] = useState<LocalPreviewBookmark[]>(() => initialCache?.items ?? []);
   const [loading, setLoading] = useState<boolean>(enabled && !initialCache);
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<LocalPreviewBookmarkErrorCode | null>(null);
 
   const accountRef = useRef(currentAccount);
   const revisionRef = useRef(initialCache?.revision ?? -1);
@@ -110,33 +74,50 @@ export function useLocalPreviewBookmarks(enabled = true): UseLocalPreviewBookmar
     };
   }, []);
 
+  const clearError = useCallback(() => {
+    if (mountedRef.current) setError(null);
+  }, []);
+
   const applyStore = useCallback((store: LocalPreviewBookmarkStore, accountId: string, force = false): boolean => {
     if (!mountedRef.current) return false;
     if (accountId !== accountRef.current) return false;
     if (!force && store.revision < revisionRef.current) return false;
     revisionRef.current = store.revision;
     setBookmarks(store.items);
-    writeCachedStore(accountId, store);
+    writeLocalPreviewBookmarksCache(accountId, store);
     return true;
   }, []);
 
-  const refresh = useCallback(async (signal?: AbortSignal) => {
+  const switchAccountState = useCallback((nextAccount: string) => {
+    const prevAccount = accountRef.current;
+    if (prevAccount && prevAccount !== nextAccount) {
+      clearLocalPreviewBookmarksCache(prevAccount);
+    }
+    accountRef.current = nextAccount;
+    fetchSeqRef.current += 1;
+    const cached = nextAccount ? readLocalPreviewBookmarksCache(nextAccount) : null;
+    revisionRef.current = cached?.revision ?? -1;
+    if (mountedRef.current) {
+      setBookmarks(cached?.items ?? []);
+      setError(null);
+      setLoading(enabled && Boolean(nextAccount) && !cached);
+      setCurrentAccount(nextAccount);
+    }
+  }, [enabled]);
+
+  const refresh = useCallback(async (signal?: AbortSignal, options?: { preserveError?: boolean }) => {
     if (!enabled) return;
     const reqAccount = readAccountId();
     if (reqAccount !== accountRef.current) {
-      accountRef.current = reqAccount;
-      revisionRef.current = -1;
-      const nextCache = readCachedStore(reqAccount);
-      setBookmarks(nextCache?.items ?? []);
-      if (nextCache) revisionRef.current = nextCache.revision;
+      switchAccountState(reqAccount);
     }
     const seq = ++fetchSeqRef.current;
-    setError(null);
+    if (!options?.preserveError) setError(null);
     if (revisionRef.current < 0) setLoading(true);
     try {
       const res = await fetchLocalPreviewBookmarks(signal);
       if (signal?.aborted || !mountedRef.current || seq !== fetchSeqRef.current) return;
-      if (readAccountId() !== reqAccount) return;
+      if (readAccountId() !== reqAccount || accountRef.current !== reqAccount) return;
       const normalized = normalizeLocalPreviewBookmarkStore({
         version: 1,
         revision: res.revision,
@@ -145,29 +126,44 @@ export function useLocalPreviewBookmarks(enabled = true): UseLocalPreviewBookmar
       applyStore(normalized, reqAccount);
     } catch (err) {
       if (signal?.aborted || !mountedRef.current || seq !== fetchSeqRef.current) return;
-      const msg = err instanceof Error && err.message ? err.message : 'failed_to_load_bookmarks';
-      setError(msg);
+      if (readAccountId() !== reqAccount || accountRef.current !== reqAccount) return;
+      setError(mapLocalPreviewBookmarkErrorCode(err, 'load_failed'));
     } finally {
       if (!signal?.aborted && mountedRef.current && seq === fetchSeqRef.current) {
         setLoading(false);
       }
     }
-  }, [enabled, applyStore]);
+  }, [enabled, applyStore, switchAccountState]);
 
-  // Reset & reload when account changes.
+  // Listen to explicit account-changed / logout events so departed account cache
+  // and in-flight requests are invalidated immediately.
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onAccountChanged = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ userId?: string | null }>).detail;
+      const nextAccount = typeof detail?.userId === 'string' && detail.userId.trim()
+        ? detail.userId.trim()
+        : readAccountId();
+      if (!nextAccount) {
+        clearLocalPreviewBookmarksCache(accountRef.current || undefined);
+      }
+      switchAccountState(nextAccount);
+    };
+    window.addEventListener('imcodes:account-changed', onAccountChanged);
+    return () => window.removeEventListener('imcodes:account-changed', onAccountChanged);
+  }, [switchAccountState]);
+
+  // Reload whenever active account changes (including mount).
   useEffect(() => {
     if (!enabled) return;
-    if (currentAccount !== accountRef.current) {
-      accountRef.current = currentAccount;
-      const cached = readCachedStore(currentAccount);
-      revisionRef.current = cached?.revision ?? -1;
-      setBookmarks(cached?.items ?? []);
-      setError(null);
+    const liveAccount = readAccountId();
+    if (liveAccount !== accountRef.current) {
+      switchAccountState(liveAccount);
     }
     const controller = new AbortController();
     void refresh(controller.signal);
     return () => controller.abort();
-  }, [enabled, currentAccount, refresh]);
+  }, [enabled, currentAccount, refresh, switchAccountState]);
 
   // Live sync from `user_pref.changed` pushes (e.g. AI MCP save/delete or another device).
   useEffect(() => {
@@ -175,7 +171,7 @@ export function useLocalPreviewBookmarks(enabled = true): UseLocalPreviewBookmar
     return onUserPrefChanged((key, value) => {
       if (key !== LOCAL_PREVIEW_BOOKMARKS_PREF_KEY) return;
       const activeAccount = readAccountId();
-      if (activeAccount !== accountRef.current) return;
+      if (!activeAccount || activeAccount !== accountRef.current) return;
       const normalized = normalizeLocalPreviewBookmarkStore(value);
       applyStore(normalized, activeAccount);
     });
@@ -187,7 +183,7 @@ export function useLocalPreviewBookmarks(enabled = true): UseLocalPreviewBookmar
     setError(null);
     try {
       const res = await saveLocalPreviewBookmark(input);
-      if (!mountedRef.current || readAccountId() !== reqAccount) return null;
+      if (!mountedRef.current || readAccountId() !== reqAccount || accountRef.current !== reqAccount) return null;
       const normalized = normalizeLocalPreviewBookmarkStore({
         version: 1,
         revision: res.revision,
@@ -196,14 +192,18 @@ export function useLocalPreviewBookmarks(enabled = true): UseLocalPreviewBookmar
       applyStore(normalized, reqAccount);
       return res.bookmark;
     } catch (err) {
-      if (mountedRef.current) {
-        setError(err instanceof Error && err.message ? err.message : 'failed_to_save_bookmark');
+      if (mountedRef.current && readAccountId() === reqAccount && accountRef.current === reqAccount) {
+        const code = mapLocalPreviewBookmarkErrorCode(err, 'save_failed');
+        setError(code);
+        if (code === 'not_found' || code === 'conflict') {
+          void refresh(undefined, { preserveError: true });
+        }
       }
       return null;
     } finally {
       if (mountedRef.current) setSaving(false);
     }
-  }, [applyStore]);
+  }, [applyStore, refresh]);
 
   const deleteBookmark = useCallback(async (selector: LocalPreviewBookmarkDeleteSelector): Promise<boolean> => {
     const reqAccount = readAccountId();
@@ -211,7 +211,7 @@ export function useLocalPreviewBookmarks(enabled = true): UseLocalPreviewBookmar
     setError(null);
     try {
       const res = await deleteLocalPreviewBookmark(selector);
-      if (!mountedRef.current || readAccountId() !== reqAccount) return false;
+      if (!mountedRef.current || readAccountId() !== reqAccount || accountRef.current !== reqAccount) return false;
       const normalized = normalizeLocalPreviewBookmarkStore({
         version: 1,
         revision: res.revision,
@@ -220,8 +220,8 @@ export function useLocalPreviewBookmarks(enabled = true): UseLocalPreviewBookmar
       applyStore(normalized, reqAccount);
       return res.deleted;
     } catch (err) {
-      if (mountedRef.current) {
-        setError(err instanceof Error && err.message ? err.message : 'failed_to_delete_bookmark');
+      if (mountedRef.current && readAccountId() === reqAccount && accountRef.current === reqAccount) {
+        setError(mapLocalPreviewBookmarkErrorCode(err, 'delete_failed'));
       }
       return false;
     } finally {
@@ -230,16 +230,32 @@ export function useLocalPreviewBookmarks(enabled = true): UseLocalPreviewBookmar
   }, [applyStore]);
 
   const togglePin = useCallback(async (bookmark: LocalPreviewBookmark): Promise<boolean> => {
-    const updated = await saveBookmark({
-      id: bookmark.id,
-      serverId: bookmark.serverId,
-      port: bookmark.port,
-      path: bookmark.path,
-      title: bookmark.title,
-      pinned: !bookmark.pinned,
-    });
-    return updated !== null;
-  }, [saveBookmark]);
+    const reqAccount = readAccountId();
+    setSaving(true);
+    setError(null);
+    try {
+      const res = await patchLocalPreviewBookmarkPin(bookmark.id, !bookmark.pinned);
+      if (!mountedRef.current || readAccountId() !== reqAccount || accountRef.current !== reqAccount) return false;
+      const normalized = normalizeLocalPreviewBookmarkStore({
+        version: 1,
+        revision: res.revision,
+        items: res.bookmarks,
+      });
+      applyStore(normalized, reqAccount);
+      return true;
+    } catch (err) {
+      if (mountedRef.current && readAccountId() === reqAccount && accountRef.current === reqAccount) {
+        const code = mapLocalPreviewBookmarkErrorCode(err, 'save_failed');
+        setError(code);
+        if (code === 'not_found') {
+          void refresh(undefined, { preserveError: true });
+        }
+      }
+      return false;
+    } finally {
+      if (mountedRef.current) setSaving(false);
+    }
+  }, [applyStore, refresh]);
 
   const bookmarksByTargetKey = useMemo(() => {
     const map = new Map<string, LocalPreviewBookmark>();
@@ -265,6 +281,7 @@ export function useLocalPreviewBookmarks(enabled = true): UseLocalPreviewBookmar
     loading,
     saving,
     error,
+    clearError,
     refresh: () => refresh(),
     saveBookmark,
     deleteBookmark,

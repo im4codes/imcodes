@@ -6,7 +6,31 @@ import {
   type LocalPreviewBookmark,
 } from '@shared/local-preview-bookmarks.js';
 import { parseTcpTunnelPort } from '@shared/local-tcp-tunnel.js';
-import type { LocalPreviewBookmarkSaveInput } from '../api/local-preview-bookmarks.js';
+import type {
+  LocalPreviewBookmarkErrorCode,
+  LocalPreviewBookmarkSaveInput,
+} from '../api/local-preview-bookmarks.js';
+
+export function formatLocalPreviewBookmarkError(
+  t: (key: string) => string,
+  code: LocalPreviewBookmarkErrorCode | null | undefined,
+): string | null {
+  if (!code) return null;
+  switch (code) {
+    case 'load_failed': return t('localWebPreview.bookmarks.errorLoad');
+    case 'save_failed': return t('localWebPreview.bookmarks.errorSave');
+    case 'delete_failed': return t('localWebPreview.bookmarks.errorDelete');
+    case 'conflict': return t('localWebPreview.bookmarks.errorConflict');
+    case 'not_found': return t('localWebPreview.bookmarks.errorNotFound');
+    case 'limit_reached': return t('localWebPreview.bookmarks.errorLimit');
+    case 'payload_too_large': return t('localWebPreview.bookmarks.errorTooLarge');
+    case 'controlled_node_denied': return t('localWebPreview.bookmarks.errorControlledNode');
+    case 'forbidden': return t('localWebPreview.bookmarks.errorForbidden');
+    case 'invalid_port': return t('localWebPreview.invalidPort');
+    case 'invalid_server_id': return t('localWebPreview.noServer');
+    default: return t('localWebPreview.bookmarks.errorSave');
+  }
+}
 
 export interface PreviewServerOption {
   id: string;
@@ -26,8 +50,10 @@ export interface LocalPreviewBookmarkEditorModalProps {
     port: string;
     path: string;
     pinned: boolean;
+    updatedAt?: number;
   };
   saving: boolean;
+  error?: LocalPreviewBookmarkErrorCode | null;
   onSave: (input: LocalPreviewBookmarkSaveInput) => Promise<boolean>;
   onDelete?: (id: string) => Promise<boolean>;
   onClose: () => void;
@@ -38,6 +64,7 @@ export function LocalPreviewBookmarkEditorModal({
   servers,
   initial,
   saving,
+  error,
   onSave,
   onDelete,
   onClose,
@@ -105,6 +132,7 @@ export function LocalPreviewBookmarkEditorModal({
       port,
       path: normalizeLocalPreviewBookmarkPath(pathText),
       pinned,
+      ...(initial.id && typeof initial.updatedAt === 'number' ? { expectedUpdatedAt: initial.updatedAt } : {}),
     });
     if (ok) onClose();
   };
@@ -208,8 +236,10 @@ export function LocalPreviewBookmarkEditorModal({
             <span>{t('localWebPreview.bookmarks.fieldPinned')}</span>
           </label>
 
-          {formError && (
-            <div class="lpb-error" role="alert" data-testid="lpb-form-error">{formError}</div>
+          {(formError || error) && (
+            <div class="lpb-error" role="alert" data-testid="lpb-form-error">
+              {formError ?? formatLocalPreviewBookmarkError(t, error)}
+            </div>
           )}
 
           <footer class="lpb-modal-footer">
@@ -275,7 +305,7 @@ export interface LocalPreviewBookmarksViewProps {
   showFilterBar?: boolean;
   loading: boolean;
   saving: boolean;
-  error: string | null;
+  error: LocalPreviewBookmarkErrorCode | null;
   onRetry?: () => void;
   onLaunch: (bookmark: LocalPreviewBookmark) => void;
   onEdit: (bookmark: LocalPreviewBookmark) => void;
@@ -344,7 +374,7 @@ export function LocalPreviewBookmarksView({
 
       {error && (
         <div class="lpb-error" role="alert" data-testid="lpb-error-banner">
-          <span>{error}</span>
+          <span>{formatLocalPreviewBookmarkError(t, error)}</span>
           {onRetry && (
             <button type="button" class="lpb-link-btn" onClick={onRetry}>
               {t('localWebPreview.refresh')}
