@@ -27,10 +27,10 @@ import {
   type OrgUnitTreeSnapshot,
 } from '../../shared/org-units.js';
 import { buildDefaultProjectDir, sanitizeProjectName } from '../../shared/sanitize-project-name.js';
+import { SESSION_CREATE_ERROR, type SessionCreateResult } from '../../shared/session-mcp-control.js';
 import { sessionIdentitySessionKey } from '../../shared/session-identity.js';
 import { getSession, listSessions, type SessionRecord } from '../store/session-store.js';
 import { invokeOrgUnitsManage, type OrgUnitsClientOptions } from './org-units-mcp.js';
-import type { SessionCreateResult } from '../../shared/session-mcp-control.js';
 
 export type ProvisionDepartmentStage =
   | 'unit_created'
@@ -113,13 +113,18 @@ interface PendingProvisionSession {
   project: string;
   dir: string;
   expectedSessionName: string;
+  preExistingNames: ReadonlySet<string>;
   observedSessionName?: string;
 }
 
 const provisionLocks = new Map<string, Promise<void>>();
 // Tracks planned/launched sessions BEFORE invoking createMainSession so thrown errors,
-// timeouts, or Stage 3 failures recover the landed session instead of spawning `_2`.
+// timeouts, or Stage 3 failures recover ONLY a newly landed session owned by this unit.
 const pendingSessionsByUnit = new Map<string, PendingProvisionSession>();
+// Tracks active reservations (`sessionName -> unitId` and `project -> unitId`) synchronously
+// so concurrent provisions for distinct units never share the same target session/project name.
+const reservedSessionsByUnit = new Map<string, string>();
+const reservedProjectsByUnit = new Map<string, string>();
 
 async function withProvisionLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
   const prev = provisionLocks.get(key) ?? Promise.resolve();
@@ -143,6 +148,24 @@ async function withProvisionLock<T>(key: string, fn: () => Promise<T>): Promise<
 export function __resetOrgUnitProvisionLocksForTests(): void {
   provisionLocks.clear();
   pendingSessionsByUnit.clear();
+  reservedSessionsByUnit.clear();
+  reservedProjectsByUnit.clear();
+}
+
+function clearPendingAndReservation(unitId: string): void {
+  const pending = pendingSessionsByUnit.get(unitId);
+  if (pending) {
+    if (reservedSessionsByUnit.get(pending.expectedSessionName) === unitId) {
+      reservedSessionsByUnit.delete(pending.expectedSessionName);
+    }
+    if (pending.observedSessionName && reservedSessionsByUnit.get(pending.observedSessionName) === unitId) {
+      reservedSessionsByUnit.delete(pending.observedSessionName);
+    }
+    if (reservedProjectsByUnit.get(pending.project) === unitId) {
+      reservedProjectsByUnit.delete(pending.project);
+    }
+    pendingSessionsByUnit.delete(unitId);
+  }
 }
 
 function deriveDefaultProvisionIdempotencyKey(
@@ -208,30 +231,59 @@ async function defaultApplyCouncilTemplate(
   return res.ok ? { ok: true } : { ok: false, message: res.message };
 }
 
-function collectExistingProjectSlugs(sessions: readonly SessionRecord[]): Set<string> {
+function collectExistingProjectSlugs(sessions: readonly SessionRecord[], excludeUnitId?: string): Set<string> {
   const slugs = new Set<string>();
   for (const s of sessions) {
     if (s.projectName?.trim()) slugs.add(s.projectName.trim().toLowerCase());
   }
+  for (const [proj, ownerUnitId] of reservedProjectsByUnit.entries()) {
+    if (ownerUnitId !== excludeUnitId) slugs.add(proj.toLowerCase());
+  }
   return slugs;
 }
 
-function findLandedMainSession(
+function isProjectOccupied(
+  project: string,
+  expectedSessionName: string,
+  unitId: string,
+  lookup: (name: string) => SessionRecord | null | undefined,
+  listAll: () => SessionRecord[],
+): boolean {
+  const reservedSessionOwner = reservedSessionsByUnit.get(expectedSessionName);
+  if (reservedSessionOwner && reservedSessionOwner !== unitId) return true;
+  const reservedProjectOwner = reservedProjectsByUnit.get(project.toLowerCase());
+  if (reservedProjectOwner && reservedProjectOwner !== unitId) return true;
+  const byName = lookup(expectedSessionName);
+  if (byName && byName.state !== 'stopped') return true;
+  return listAll().some(
+    (s) => !isSubSessionRecord(s)
+      && s.state !== 'stopped'
+      && s.projectName?.trim().toLowerCase() === project.toLowerCase(),
+  );
+}
+
+function findNewlyLandedMainSession(
+  unitId: string,
   pending: PendingProvisionSession,
   lookup: (name: string) => SessionRecord | null | undefined,
   listAll: () => SessionRecord[],
 ): SessionRecord | undefined {
+  const isOwnedOrNew = (s: SessionRecord): boolean => {
+    if (isSubSessionRecord(s) || s.state === 'stopped') return false;
+    const reservedOwner = reservedSessionsByUnit.get(s.name);
+    if (reservedOwner && reservedOwner !== unitId) return false;
+    if (pending.observedSessionName && s.name === pending.observedSessionName) {
+      return !pending.preExistingNames.has(s.name);
+    }
+    if (pending.preExistingNames.has(s.name)) return false;
+    return s.projectName === pending.project && s.projectDir === pending.dir;
+  };
   for (const candidateName of [pending.observedSessionName, pending.expectedSessionName]) {
     if (!candidateName) continue;
     const hit = lookup(candidateName);
-    if (hit && hit.state !== 'stopped' && !isSubSessionRecord(hit)) return hit;
+    if (hit && isOwnedOrNew(hit)) return hit;
   }
-  return listAll().find(
-    (s) => !isSubSessionRecord(s)
-      && s.state !== 'stopped'
-      && s.projectName === pending.project
-      && (s.projectDir === pending.dir || s.name === pending.expectedSessionName),
-  );
+  return listAll().find((s) => isOwnedOrNew(s));
 }
 
 export async function provisionDepartmentOnDaemon(
@@ -407,7 +459,7 @@ export async function provisionDepartmentOnDaemon(
         if (existingLiveHead && existingLiveHead.state !== 'stopped') {
           currentStage = 'head_bound';
           currentSessionName = existingLiveHead.name;
-          pendingSessionsByUnit.delete(targetUnit.id);
+          clearPendingAndReservation(targetUnit.id);
           const expectedBindingKey = sessionIdentitySessionKey(serverId, existingLiveHead.name);
           const alreadyBound = knownBindings.some(
             (b) => b.targetType === ORG_UNIT_BINDING_TARGET_TYPES.SESSION
@@ -480,10 +532,10 @@ export async function provisionDepartmentOnDaemon(
         }
 
         // Stage 2: allocate collision-free project slug + dir, detect default agentType, launch session.
-        // Record planned session BEFORE createMainSession so throws/timeouts recover cleanly.
+        // Record planned session BEFORE createMainSession so throws/timeouts recover ONLY a newly landed session.
         currentStage = 'session_started';
         const existingPending = pendingSessionsByUnit.get(targetUnit.id);
-        const recoveredPending = existingPending ? findLandedMainSession(existingPending, lookup, listAll) : undefined;
+        const recoveredPending = existingPending ? findNewlyLandedMainSession(targetUnit.id, existingPending, lookup, listAll) : undefined;
         let sessionName: string;
         let reusedSession = false;
         let project: string | undefined;
@@ -496,16 +548,50 @@ export async function provisionDepartmentOnDaemon(
           dir = recoveredPending.projectDir;
           agentType = recoveredPending.agentType;
         } else {
-          if (existingPending) pendingSessionsByUnit.delete(targetUnit.id);
-          const existingSlugs = collectExistingProjectSlugs(listAll());
-          project = input.project?.trim()
-            ? sanitizeProjectName(input.project.trim())
-            : allocateOrgUnitProjectSlug(targetUnit.name, existingSlugs);
+          if (existingPending) clearPendingAndReservation(targetUnit.id);
+          const allSessionsSnapshot = listAll();
+          const hasExplicitProject = Boolean(input.project?.trim());
+          if (hasExplicitProject) {
+            project = sanitizeProjectName(input.project!.trim());
+            const expectedName = `deck_${project}_brain`;
+            if (isProjectOccupied(project, expectedName, targetUnit.id, lookup, () => allSessionsSnapshot)) {
+              return {
+                ok: false,
+                error: SESSION_CREATE_ERROR.DUPLICATE_ACTIVE_SESSION,
+                message: `Project "${project}" already has an active main session or is reserved by another department`,
+                failedStage: 'session_started',
+                unitId: targetUnit.id,
+                ...(idempotencyKey ? { idempotencyKey } : {}),
+              };
+            }
+          } else {
+            const existingSlugs = collectExistingProjectSlugs(allSessionsSnapshot, targetUnit.id);
+            project = allocateOrgUnitProjectSlug(targetUnit.name, existingSlugs);
+          }
           dir = input.dir?.trim() ? input.dir.trim() : buildDefaultProjectDir(project);
+          const expectedSessionName = `deck_${project}_brain`;
+          const preExistingNames = new Set(
+            allSessionsSnapshot
+              .filter((s) => !isSubSessionRecord(s) && s.state !== 'stopped')
+              .map((s) => s.name),
+          );
+          const pendingRecord: PendingProvisionSession = {
+            project,
+            dir,
+            expectedSessionName,
+            preExistingNames,
+          };
+          // Reserve synchronously BEFORE any await (including agentType probe) so concurrent
+          // provisions for distinct units never share the same target session/project name.
+          reservedSessionsByUnit.set(expectedSessionName, targetUnit.id);
+          reservedProjectsByUnit.set(project.toLowerCase(), targetUnit.id);
+          pendingSessionsByUnit.set(targetUnit.id, pendingRecord);
+
           agentType = input.agentType?.trim()
             || await (deps.detectDefaultAgentType ?? defaultDetectAgentType)(caller)
             || undefined;
           if (!agentType) {
+            clearPendingAndReservation(targetUnit.id);
             return {
               ok: false,
               error: 'no_available_agent',
@@ -515,13 +601,6 @@ export async function provisionDepartmentOnDaemon(
               ...(idempotencyKey ? { idempotencyKey } : {}),
             };
           }
-
-          const pendingRecord: PendingProvisionSession = {
-            project,
-            dir,
-            expectedSessionName: `deck_${project}_brain`,
-          };
-          pendingSessionsByUnit.set(targetUnit.id, pendingRecord);
 
           const createSessionFn = deps.createMainSession ?? defaultCreateMainSession;
           let sessionRes: SessionCreateResult;
@@ -536,9 +615,10 @@ export async function provisionDepartmentOnDaemon(
               label: input.label !== undefined ? input.label : targetUnit.name,
             });
           } catch (createErr) {
-            const landed = findLandedMainSession(pendingRecord, lookup, listAll);
+            const landed = findNewlyLandedMainSession(targetUnit.id, pendingRecord, lookup, listAll);
             if (landed) {
               pendingRecord.observedSessionName = landed.name;
+              reservedSessionsByUnit.set(landed.name, targetUnit.id);
               return {
                 ok: false,
                 error: 'session_create_failed',
@@ -550,7 +630,7 @@ export async function provisionDepartmentOnDaemon(
                 bound: false,
               };
             }
-            pendingSessionsByUnit.delete(targetUnit.id);
+            clearPendingAndReservation(targetUnit.id);
             return {
               ok: false,
               error: 'session_create_failed',
@@ -562,21 +642,8 @@ export async function provisionDepartmentOnDaemon(
           }
 
           if (!sessionRes.ok || !sessionRes.sessionName) {
-            const landed = findLandedMainSession(pendingRecord, lookup, listAll);
-            if (landed) {
-              pendingRecord.observedSessionName = landed.name;
-              return {
-                ok: false,
-                error: sessionRes.ok ? 'session_create_failed' : sessionRes.error,
-                message: sessionRes.ok ? 'Department session creation returned no sessionName' : sessionRes.message,
-                failedStage: 'head_bound',
-                unitId: targetUnit.id,
-                ...(idempotencyKey ? { idempotencyKey } : {}),
-                sessionName: landed.name,
-                bound: false,
-              };
-            }
-            pendingSessionsByUnit.delete(targetUnit.id);
+            // Never infer launch success from an explicit rejection (including duplicate_active_session).
+            clearPendingAndReservation(targetUnit.id);
             return {
               ok: false,
               error: sessionRes.ok ? 'session_create_failed' : sessionRes.error,
@@ -588,6 +655,7 @@ export async function provisionDepartmentOnDaemon(
           }
           sessionName = sessionRes.sessionName;
           pendingRecord.observedSessionName = sessionName;
+          reservedSessionsByUnit.set(sessionName, targetUnit.id);
         }
 
         // Stage 3: set unit head + upsert session binding.
@@ -630,7 +698,7 @@ export async function provisionDepartmentOnDaemon(
             bound: false,
           };
         }
-        pendingSessionsByUnit.delete(targetUnit.id);
+        clearPendingAndReservation(targetUnit.id);
         currentBound = true;
 
         // Stage 4 (optional): apply Advisory Council template on the department head.

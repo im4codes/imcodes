@@ -610,4 +610,157 @@ describe('daemon/org-units-provision', () => {
       await closeHookServer(oldServer);
     }
   });
+
+  it('never hijacks an existing main session on duplicate_active_session or concurrent same-project collision', async () => {
+    const h = makeHarness();
+    h.seedUnit({
+      id: 'ou_sales',
+      userId: 'u1',
+      parentId: 'ou_hq',
+      kind: ORG_UNIT_KINDS.DEPARTMENT,
+      name: 'Sales',
+      icon: null,
+      sortOrder: 0,
+      headServerId: null,
+      headSessionKey: null,
+      identityContent: '',
+      identityHash: '',
+      identityRevision: 1,
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    // Exact Round 2 counterexample: unitId=ou_sales with explicit project='hq' where deck_hq_brain already exists.
+    h.deps.createMainSession = async () => ({
+      ok: false,
+      error: 'duplicate_active_session',
+      message: 'Session already exists for project hq.',
+    } as never);
+
+    const first = await provisionDepartmentOnDaemon('deck_hq_brain', {
+      unitId: 'ou_sales',
+      project: 'hq',
+    }, h.deps);
+    expect(first).toMatchObject({
+      ok: false,
+      error: 'duplicate_active_session',
+      failedStage: 'session_started',
+      unitId: 'ou_sales',
+    });
+    expect('sessionName' in first && first.sessionName).toBeFalsy();
+
+    const retry = await provisionDepartmentOnDaemon('deck_hq_brain', {
+      unitId: 'ou_sales',
+      project: 'hq',
+    }, h.deps);
+    expect(retry).toMatchObject({
+      ok: false,
+      error: 'duplicate_active_session',
+      failedStage: 'session_started',
+      unitId: 'ou_sales',
+    });
+    expect(h.counts().patchCalls).toBe(0);
+    expect(h.counts().bindCalls).toBe(0);
+
+    // Concurrent distinct departments sharing the same explicit project name must NEVER share a reservation.
+    h.seedUnit({
+      id: 'ou_a',
+      userId: 'u1',
+      parentId: 'ou_hq',
+      kind: ORG_UNIT_KINDS.DEPARTMENT,
+      name: 'Dept A',
+      icon: null,
+      sortOrder: 1,
+      headServerId: null,
+      headSessionKey: null,
+      identityContent: '',
+      identityHash: '',
+      identityRevision: 1,
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    h.seedUnit({
+      id: 'ou_b',
+      userId: 'u1',
+      parentId: 'ou_hq',
+      kind: ORG_UNIT_KINDS.DEPARTMENT,
+      name: 'Dept B',
+      icon: null,
+      sortOrder: 2,
+      headServerId: null,
+      headSessionKey: null,
+      identityContent: '',
+      identityHash: '',
+      identityRevision: 1,
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    let spawned = 0;
+    h.deps.createMainSession = async (input) => {
+      spawned += 1;
+      await new Promise((r) => setTimeout(r, 25));
+      const sessionName = `deck_${input.project}_brain`;
+      h.sessions.set(sessionName, makeSession({
+        name: sessionName,
+        projectName: input.project,
+        projectDir: input.dir,
+        agentType: input.agentType,
+      }));
+      return { ok: true, sessionName, project: input.project, dir: input.dir, agentType: input.agentType } as never;
+    };
+    const [ra, rb] = await Promise.all([
+      provisionDepartmentOnDaemon('deck_hq_brain', { unitId: 'ou_a', project: 'shared_slug' }, h.deps),
+      provisionDepartmentOnDaemon('deck_hq_brain', { unitId: 'ou_b', project: 'shared_slug' }, h.deps),
+    ]);
+    expect(ra.ok).toBe(true);
+    expect(rb).toMatchObject({ ok: false, error: 'duplicate_active_session', failedStage: 'session_started', unitId: 'ou_b' });
+    expect(spawned).toBe(1);
+
+    // Retrying ou_b with explicit occupied project still refuses to hijack ou_a's session.
+    const rbRetry = await provisionDepartmentOnDaemon('deck_hq_brain', { unitId: 'ou_b', project: 'shared_slug' }, h.deps);
+    expect(rbRetry).toMatchObject({ ok: false, error: 'duplicate_active_session', failedStage: 'session_started', unitId: 'ou_b' });
+    expect(h.units.get('ou_b')?.headSessionKey).toBeNull();
+
+    // Concurrent auto-allocated distinct departments with the same display name get distinct slugs (_2).
+    h.seedUnit({
+      id: 'ou_c',
+      userId: 'u1',
+      parentId: 'ou_hq',
+      kind: ORG_UNIT_KINDS.DEPARTMENT,
+      name: 'Growth',
+      icon: null,
+      sortOrder: 3,
+      headServerId: null,
+      headSessionKey: null,
+      identityContent: '',
+      identityHash: '',
+      identityRevision: 1,
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    h.seedUnit({
+      id: 'ou_d',
+      userId: 'u1',
+      parentId: 'ou_hq',
+      kind: ORG_UNIT_KINDS.DEPARTMENT,
+      name: 'Growth',
+      icon: null,
+      sortOrder: 4,
+      headServerId: null,
+      headSessionKey: null,
+      identityContent: '',
+      identityHash: '',
+      identityRevision: 1,
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    const [rc, rd] = await Promise.all([
+      provisionDepartmentOnDaemon('deck_hq_brain', { unitId: 'ou_c' }, h.deps),
+      provisionDepartmentOnDaemon('deck_hq_brain', { unitId: 'ou_d' }, h.deps),
+    ]);
+    expect(rc.ok && rd.ok).toBe(true);
+    if (rc.ok && rd.ok) {
+      expect(rc.sessionName).not.toBe(rd.sessionName);
+      expect(new Set([rc.sessionName, rd.sessionName])).toEqual(new Set(['deck_growth_brain', 'deck_growth_2_brain']));
+    }
+  });
 });
