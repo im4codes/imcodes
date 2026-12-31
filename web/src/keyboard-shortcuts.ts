@@ -1,4 +1,8 @@
 import { isImeComposingKeyEvent } from './ime-keyboard.js';
+import {
+  isRemoteDesktopCaptureActive,
+  isRemoteDesktopControlSurfaceElement,
+} from './remote-desktop-capture-coordinator.js';
 
 export const KEYBOARD_SHORTCUTS_PREF_KEY = 'keyboard_shortcuts_v1';
 export const LEGACY_TAB_ORDER_STORAGE_KEY = 'rcc_tab_order';
@@ -874,6 +878,25 @@ export function hasDomBlockingOverlay(doc: Document | undefined = typeof documen
   return hasVisibleDomMatch(doc, `[data-shortcut-recording="true"], ${BLOCKING_DIALOG_SELECTOR}`);
 }
 
+function isRemoteDesktopCaptureBlockingShortcut(
+  target: EventTarget | null,
+  activeElement: Element | null,
+): boolean {
+  const targetEl = target instanceof Element ? target : null;
+  if (
+    isRemoteDesktopControlSurfaceElement(targetEl)
+    || isRemoteDesktopControlSurfaceElement(activeElement)
+  ) {
+    return true;
+  }
+  if (!isRemoteDesktopCaptureActive()) return false;
+  const doc = getEventDocument(target, activeElement);
+  const isNeutral = (el: Element | null) => (
+    el === null || el === doc?.body || el === doc?.documentElement
+  );
+  return isNeutral(targetEl) && isNeutral(activeElement);
+}
+
 /**
  * Determine whether a global keyboard navigation shortcut (`serverPrev/Next`, `tabPrev/Next`,
  * `Alt+1..9`, `Ctrl+1..9`, `Ctrl+Shift+1..9`) should handle this event instead of deferring
@@ -891,6 +914,7 @@ export function canHandleGlobalNavigationShortcut(
   },
 ): boolean {
   if (options.isMobile || options.isComposing || options.hasBlockingOverlay) return false;
+  if (isRemoteDesktopCaptureBlockingShortcut(target, activeElement)) return false;
 
   const doc = (activeElement?.ownerDocument ?? (target instanceof Node ? target.ownerDocument : undefined))
     ?? (typeof document !== 'undefined' ? document : undefined);
@@ -988,6 +1012,7 @@ export function canHandleReturnToMainWindowShortcut(
   },
 ): boolean {
   if (options.isMobile || options.isComposing) return false;
+  if (isRemoteDesktopCaptureBlockingShortcut(target, activeElement)) return false;
   return !isShortcutRecordingActive(target, activeElement);
 }
 
@@ -995,7 +1020,7 @@ export function canHandleReturnToMainWindowShortcut(
  * Determine whether the OS-standard Open Settings shortcut (`Cmd+,` on macOS,
  * `Ctrl+,` elsewhere) should run. Remains active from composers, terminals,
  * Task Mode, and narrow/mobile hardware-keyboard viewports, blocking only
- * IME composition and active shortcut recording.
+ * IME composition, active shortcut recording, and active Remote Desktop capture.
  */
 export function canHandleOpenSettingsShortcut(
   target: EventTarget | null,
@@ -1003,6 +1028,7 @@ export function canHandleOpenSettingsShortcut(
   options?: { isComposing?: boolean },
 ): boolean {
   if (options?.isComposing) return false;
+  if (isRemoteDesktopCaptureBlockingShortcut(target, activeElement)) return false;
   return !isShortcutRecordingActive(target, activeElement);
 }
 
@@ -1190,6 +1216,7 @@ function canHandleGlobalOverlayAwareShortcut(
   },
 ): boolean {
   if (options.isMobile || options.isComposing || options.hasBlockingOverlay) return false;
+  if (isRemoteDesktopCaptureBlockingShortcut(target, activeElement)) return false;
   const doc = getEventDocument(target, activeElement);
   if (hasDomBlockingOverlay(doc)) return false;
   const targetEl = target instanceof Element ? target : null;

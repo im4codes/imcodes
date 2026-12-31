@@ -22,6 +22,10 @@ import {
   maybeTriggerAndroidOfflineModelAutoDownload,
 } from './voice-recognition-backend.js';
 import { suppressHoverPreviewsUntilPointerMove } from './hover-preview-gate.js';
+import {
+  isRemoteDesktopCaptureActive,
+  isRemoteDesktopControlSurfaceElement,
+} from './remote-desktop-capture-coordinator.js';
 import { DesktopAuthBridge } from './pages/DesktopAuthBridge.js';
 import { DESKTOP_SETUP_CALLBACK_QUERY_PARAM, parseDesktopSetupCallbackUrl } from '@shared/desktop-setup-auth.js';
 import {
@@ -18358,6 +18362,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (hasBlockingComposerOverlayRef.current || hasDomBlockingOverlay()) return;
       const el = document.activeElement as HTMLElement | null;
       const target = e.target as HTMLElement | null;
+      if (
+        isRemoteDesktopControlSurfaceElement(target)
+        || isRemoteDesktopControlSurfaceElement(el)
+        || (isRemoteDesktopCaptureActive() && (!el || el === document.body || el === document.documentElement))
+      ) {
+        return;
+      }
       if (isTextEntryElement(target) || isTextEntryElement(el)) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') return;
 
@@ -27051,7 +27062,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   useEffect(() => installMacVoiceShortcutListener({
     getTargetModifier: () => resolvedMacVoiceModifierRef.current,
-    isBlocked: () => hasBlockingComposerOverlayRef.current,
+    isBlocked: () => hasBlockingComposerOverlayRef.current || isRemoteDesktopCaptureActive(),
     shouldEmitSingleTap: () => isAnyInlineVoiceComposerActive(),
     onSingleTap: () => {
       triggerMacVoiceComposerStopOnly();

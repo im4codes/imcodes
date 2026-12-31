@@ -536,6 +536,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     wc.on('before-input-event', (event: unknown, input: unknown) => {
       const typedInput = input as PcAppBeforeInputEventInput;
       if (altGraphTracker.handleInput(typedInput)) return;
+      if (remoteDesktopCaptureWebContents.has(wc as TrustedShortcutWebContentsLike)) return;
       handleGlobalVoiceBeforeInput(
         event as { preventDefault?: () => void } | null | undefined,
         typedInput,
@@ -2377,7 +2378,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       if (mainAltGraphTracker.handleInput(input)) {
         return;
       }
-      if (shortcutRecordingActive) return;
+      if (shortcutRecordingActive || remoteDesktopCaptureWebContents.has(mainWebContents)) return;
       const altGraphActive = mainAltGraphTracker.isAltGraphActive();
       if (handleGlobalVoiceBeforeInput(event, input, { altGraphActive })) return;
       const action = matchPcAppMenuShortcut(input, deps.platform, { altGraphActive });

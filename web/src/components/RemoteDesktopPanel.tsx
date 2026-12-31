@@ -55,6 +55,12 @@ import { doesWsMatchRemoteDesktopHost } from '../ws-target-guard.js';
 import { isElectronPcApp } from '../desktop-notifications.js';
 import { isNative } from '../native.js';
 import { getPcAppBridge, isPcAppDesktop } from '../native-platform.js';
+import {
+  acquireRemoteDesktopCapture,
+  releaseRemoteDesktopCapture,
+  shouldCaptureRemoteDesktopForFocus,
+  shouldForwardFallbackRemoteDesktopShortcut,
+} from '../remote-desktop-capture-coordinator.js';
 import { recordPerfRender } from '../perf-render-debug.js';
 import {
   canRevealSavedDownload,
@@ -839,7 +845,11 @@ function WebRtcRemoteDesktopPanel({
   const lastFrameCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const [stageFocused, setStageFocused] = useState(false);
-  const remoteDesktopCaptureSentRef = useRef(false);
+  const captureTokenRef = useRef<symbol>(Symbol('remote-desktop-capture'));
+  const shouldCaptureRef = useRef(false);
+  const fallbackForwardedCodesRef = useRef<Set<string>>(new Set());
+  const hasAutoFocusedReadyRef = useRef(false);
+  const onKeyRef = useRef<(event: KeyboardEvent, down: boolean) => void>(() => {});
   const panelRef = useRef<HTMLDivElement | null>(null);
   const hasResizeObserverRef = useRef(false);
   const pointerGeometryCacheRef = useRef<{
@@ -2379,32 +2389,116 @@ function WebRtcRemoteDesktopPanel({
   }, [snapshot.state, snapshot.inputEnabled, desktopExternalImeActive, stageFocused]);
 
   useEffect(() => {
-    const shouldCapture = stageFocused
-      && isDesktopInputFocused()
-      && snapshot.inputEnabled
-      && isSurfaceVisible;
-    if (shouldCapture === remoteDesktopCaptureSentRef.current) return;
-    remoteDesktopCaptureSentRef.current = shouldCapture;
-    const setCapture = getPcAppBridge()?.shortcuts?.setRemoteDesktopCapture;
-    if (typeof setCapture === 'function') {
-      void Promise.resolve(setCapture(shouldCapture)).catch(() => {});
-    }
-  }, [isSurfaceVisible, snapshot.inputEnabled, stageFocused, desktopExternalImeActive]);
-
-  useEffect(() => () => {
-    if (remoteDesktopCaptureSentRef.current) {
-      remoteDesktopCaptureSentRef.current = false;
-      const setCapture = getPcAppBridge()?.shortcuts?.setRemoteDesktopCapture;
-      if (typeof setCapture === 'function') {
-        void Promise.resolve(setCapture(false)).catch(() => {});
+    const token = captureTokenRef.current;
+    const syncCapture = (windowBlurred = false) => {
+      const shouldCapture = !windowBlurred && shouldCaptureRemoteDesktopForFocus({
+        isSurfaceVisible,
+        mobileTextOpen,
+        panelEl: panelRef.current,
+        stageEl: stageRef.current,
+        imeEl: desktopExternalImeInputRef.current,
+        activeElement: typeof document !== 'undefined' ? document.activeElement : null,
+        doc: typeof document !== 'undefined' ? document : null,
+      });
+      shouldCaptureRef.current = shouldCapture;
+      if (shouldCapture) {
+        acquireRemoteDesktopCapture(token);
+      } else {
+        fallbackForwardedCodesRef.current.clear();
+        releaseRemoteDesktopCapture(token);
       }
+    };
+    const onFocusChange = () => syncCapture(false);
+    const onWindowBlur = () => syncCapture(true);
+    const onVisibilityChange = () => syncCapture(typeof document !== 'undefined' && document.hidden);
+    const onFallbackKeyDown = (event: KeyboardEvent) => {
+      if (!shouldForwardFallbackRemoteDesktopShortcut(event, {
+        shouldCapture: shouldCaptureRef.current,
+        panelEl: panelRef.current,
+        stageEl: stageRef.current,
+        imeEl: desktopExternalImeInputRef.current,
+        activeElement: typeof document !== 'undefined' ? document.activeElement : null,
+        doc: typeof document !== 'undefined' ? document : null,
+      })) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      if (!inputEnabledRef.current) return;
+      if (event.code) fallbackForwardedCodesRef.current.add(event.code);
+      onKeyRef.current(event, true);
+    };
+    const onFallbackKeyUp = (event: KeyboardEvent) => {
+      if (!event.code || !fallbackForwardedCodesRef.current.delete(event.code)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (!inputEnabledRef.current) return;
+      onKeyRef.current(event, false);
+    };
+    syncCapture(false);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('focusin', onFocusChange, true);
+      document.addEventListener('focusout', onFocusChange, true);
+      document.addEventListener('visibilitychange', onVisibilityChange);
     }
-  }, []);
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', onFocusChange);
+      window.addEventListener('blur', onWindowBlur);
+      window.addEventListener('keydown', onFallbackKeyDown, true);
+      window.addEventListener('keyup', onFallbackKeyUp, true);
+    }
+    return () => {
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('focusin', onFocusChange, true);
+        document.removeEventListener('focusout', onFocusChange, true);
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('focus', onFocusChange);
+        window.removeEventListener('blur', onWindowBlur);
+        window.removeEventListener('keydown', onFallbackKeyDown, true);
+        window.removeEventListener('keyup', onFallbackKeyUp, true);
+      }
+      shouldCaptureRef.current = false;
+      fallbackForwardedCodesRef.current.clear();
+      releaseRemoteDesktopCapture(token);
+    };
+  }, [isSurfaceVisible, mobileTextOpen, snapshot.inputEnabled, stageFocused, desktopExternalImeActive]);
+
+  useEffect(() => {
+    const ready = isSurfaceVisible && snapshot.inputEnabled && !mobileTextOpen;
+    if (!ready) {
+      hasAutoFocusedReadyRef.current = false;
+      return;
+    }
+    if (hasAutoFocusedReadyRef.current || typeof document === 'undefined') return;
+    const active = document.activeElement;
+    const neutral = active === null || active === document.body || active === document.documentElement;
+    if (!neutral) return;
+    if (!shouldCaptureRemoteDesktopForFocus({
+      isSurfaceVisible,
+      mobileTextOpen,
+      panelEl: panelRef.current,
+      stageEl: stageRef.current,
+      imeEl: desktopExternalImeInputRef.current,
+      activeElement: active,
+      doc: document,
+    })) {
+      return;
+    }
+    hasAutoFocusedReadyRef.current = true;
+    focusDesktopInputTarget();
+    if (isDesktopInputFocused()) {
+      stageFocusedRef.current = true;
+      setStageFocused(true);
+    }
+  }, [isSurfaceVisible, mobileTextOpen, snapshot.inputEnabled]);
 
   useEffect(() => {
     const wasEnabled = previousInputEnabledRef.current;
     previousInputEnabledRef.current = snapshot.inputEnabled;
     if (snapshot.inputEnabled || !wasEnabled) return;
+    fallbackForwardedCodesRef.current.clear();
     releaseAllHeldModifiers();
     releaseInputState();
     stopVirtualMouseEdgePan();
@@ -3966,6 +4060,7 @@ function WebRtcRemoteDesktopPanel({
       releaseSyntheticCommandControl(authoritativeEvent.altKey);
     }
   };
+  onKeyRef.current = onKey;
 
   const releaseCapturedInput = () => {
     releaseInputState();

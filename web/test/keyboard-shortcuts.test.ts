@@ -3,6 +3,10 @@
  */
 import { describe, expect, it } from 'vitest';
 import {
+  acquireRemoteDesktopCapture,
+  resetRemoteDesktopCaptureForTests,
+} from '../src/remote-desktop-capture-coordinator.js';
+import {
   DEFAULT_MAC_VOICE_INLINE_MODIFIER,
   DEFAULT_MAIN_TAB_QUICK_MODIFIERS,
   DEFAULT_SERVER_QUICK_MODIFIERS,
@@ -737,13 +741,14 @@ describe('keyboard-shortcuts core helpers', () => {
     document.body.appendChild(remotePanel);
     remoteCanvas.focus();
 
-    expect(canHandleReturnToMainWindowShortcut(remoteCanvas, remoteCanvas, { isMobile: false })).toBe(true);
+    // Active Remote Desktop control surfaces pass Ctrl+0 through instead of stealing it
+    expect(canHandleReturnToMainWindowShortcut(remoteCanvas, remoteCanvas, { isMobile: false })).toBe(false);
 
-    // Browser fullscreen on Remote Desktop panel remains allowed
+    // Browser fullscreen on Remote Desktop panel also passes Ctrl+0 through
     const origFs = Object.getOwnPropertyDescriptor(document, 'fullscreenElement');
     Object.defineProperty(document, 'fullscreenElement', { configurable: true, value: remotePanel });
     try {
-      expect(canHandleReturnToMainWindowShortcut(remoteCanvas, remoteCanvas, { isMobile: false })).toBe(true);
+      expect(canHandleReturnToMainWindowShortcut(remoteCanvas, remoteCanvas, { isMobile: false })).toBe(false);
     } finally {
       if (origFs) Object.defineProperty(document, 'fullscreenElement', origFs);
       else delete (document as { fullscreenElement?: Element | null }).fullscreenElement;
@@ -1512,7 +1517,27 @@ describe('keyboard-shortcuts core helpers', () => {
     expect(canHandleToggleRemoteDesktopShortcut(rdCanvas, rdCanvas, {
       hasBlockingOverlay: false,
       isMobile: false,
-    })).toBe(true);
+    })).toBe(false);
+
+    // While active RD capture is engaged on body, app shortcuts defer to the remote host.
+    const rdToken = Symbol('rd-shortcut-test');
+    acquireRemoteDesktopCapture(rdToken);
+    try {
+      expect(canHandleOpenSettingsShortcut(document.body, document.body)).toBe(false);
+      expect(canHandleToggleTaskModeShortcut(document.body, document.body, {
+        hasBlockingOverlay: false,
+        isMobile: false,
+      })).toBe(false);
+      expect(canHandleToggleRemoteDesktopShortcut(document.body, document.body, {
+        hasBlockingOverlay: false,
+        isMobile: false,
+      })).toBe(false);
+      expect(canHandleReturnToMainWindowShortcut(document.body, document.body, { isMobile: false })).toBe(false);
+      // External composer stays usable even if a sibling RD tab registered capture.
+      expect(canHandleOpenSettingsShortcut(composer, composer)).toBe(true);
+    } finally {
+      resetRemoteDesktopCaptureForTests();
+    }
 
     // Wall picker uses aria-modal="false" and must not act as a blocking dialog
     const wallWin = document.createElement('div');
