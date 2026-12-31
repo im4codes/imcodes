@@ -159,7 +159,8 @@ function isValidScheduling(value: unknown): value is TaskPairScheduling {
   if (!isFiniteNumber(value.epoch) || typeof value.manual !== 'boolean'
     || !isStringArray(value.dependsOn) || !isFiniteNumber(value.since)
     || typeof value.writer !== 'string') return false;
-  if (!isOptionalString(value.note) || !isOptionalFiniteNumber(value.resumedAt)
+  if (!isOptionalString(value.note) || !isOptionalFiniteNumber(value.autoResumeAt)
+    || !isOptionalFiniteNumber(value.resumedAt)
     || !isOptionalFiniteNumber(value.resumeRetryAt) || !isOptionalFiniteNumber(value.dependencyCount)) return false;
   if (value.resumePending !== undefined && typeof value.resumePending !== 'boolean') return false;
   if (value.admitted !== undefined && typeof value.admitted !== 'boolean') return false;

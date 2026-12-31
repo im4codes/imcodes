@@ -1,5 +1,10 @@
 import { SESSION_TEXT_HISTORY_DEFAULT_LIMIT, SESSION_TEXT_HISTORY_MAX_LIMIT, SESSION_HISTORY_KINDS } from './session-history.js';
-import { TASK_PAIR_MAX_DEPENDENCIES, TASK_PAIR_PAUSE_MODES } from './task-pair-suspension.js';
+import {
+  TASK_PAIR_AUTO_RESUME_SECONDS_DEFAULT,
+  TASK_PAIR_MAX_AUTO_RESUME_SECONDS,
+  TASK_PAIR_MAX_DEPENDENCIES,
+  TASK_PAIR_PAUSE_MODES,
+} from './task-pair-suspension.js';
 import { TASK_PAIR_TITLE_ACCESS_MAX_USERS, TASK_PAIR_TITLE_ACCESS_MAX_USER_CHARS } from './task-pair-title-access.js';
 import { MCP_ERROR_REASONS, isRecoverableMcpErrorReason, type MCPErrorReason } from './memory-mcp-errors.js';
 import { SEND_COMMAND_DESCRIPTION } from './send-command-mode.js';
@@ -534,6 +539,7 @@ type JsonSchema = {
   readonly enum?: readonly unknown[];
   readonly minimum?: number;
   readonly maximum?: number;
+  readonly default?: unknown;
   readonly minLength?: number;
   readonly maxLength?: number;
   readonly pattern?: string;
@@ -1160,8 +1166,20 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.PAIR_PAUSE]: {
     name: MEMORY_MCP_TOOL_NAMES.PAIR_PAUSE,
-    description: 'Brain: pause wakeups; preserve stage/material. Manual: pair_resume.',
-    inputSchema: objectSchema({ taskId: stringSchema('Pair id.'), mode: { type: 'string', enum: [...TASK_PAIR_PAUSE_MODES] }, dependsOn: { type: 'array', maxItems: TASK_PAIR_MAX_DEPENDENCIES, items: { type: 'string', minLength: 1 }, description: 'Same-project dependency ids ([] clears).' }, note: { type: 'string', maxLength: 2000, description: 'Reason.' } }, ['taskId']),
+    description: 'Pause pair; autoResumeSeconds 0=off, 180=180s.',
+    inputSchema: objectSchema({
+      taskId: stringSchema('Pair id.'),
+      mode: { type: 'string', enum: [...TASK_PAIR_PAUSE_MODES] },
+      dependsOn: { type: 'array', maxItems: TASK_PAIR_MAX_DEPENDENCIES, items: { type: 'string', minLength: 1 }, description: 'Same-project dependency ids ([] clears).' },
+      note: { type: 'string', maxLength: 2000, description: 'Reason.' },
+      autoResumeSeconds: {
+        type: 'integer',
+        minimum: 0,
+        maximum: TASK_PAIR_MAX_AUTO_RESUME_SECONDS,
+        default: TASK_PAIR_AUTO_RESUME_SECONDS_DEFAULT,
+        description: 'Manual pause auto-resume seconds (0=default/off; e.g. 180=180s).',
+      },
+    }, ['taskId']),
     outputSchema: statusSchema,
   },
   [MEMORY_MCP_TOOL_NAMES.PAIR_RESUME]: {

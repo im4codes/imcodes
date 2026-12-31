@@ -3625,7 +3625,7 @@ export function buildTaskPairMarkerContract(options: { nonDeveloperMode?: boolea
     TASK_PAIR_SELF_SUFFICIENCY_RULE,
     TASK_PAIR_SCOPE_DECISION_RULE,
     SESSION_HISTORY_SUPERVISION_GUIDANCE,
-    'Waiting costs no model turns: use pair_pause mode=manual for a manual hold, or mode=dependencies with same-project dependsOn ids; pair_resume clears only the manual hold. Dependencies wait for Brain-accepted DONE, not PASS. Paused pairs retain their stage/material/workspace; do not keep replying that you are waiting. pair_create also accepts dependsOn.',
+    'Waiting costs no model turns: use pair_pause mode=manual [autoResumeSeconds=N] for a manual hold (0 default = never auto-resume; positive integer e.g. autoResumeSeconds=180 auto-resumes after N seconds; pair_resume cancels early), or mode=dependencies with same-project dependsOn ids; pair_resume clears only the manual hold. Dependencies wait for Brain-accepted DONE, not PASS. Paused pairs retain their stage/material/workspace; do not keep replying that you are waiting. pair_create also accepts dependsOn.',
     TASK_PAIR_EAGER_DEPENDS_ON_RULE,
     pairingPolicy,
     TASK_PAIR_SESSION_ISOLATION_AND_POOL_RULE,

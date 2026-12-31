@@ -1,5 +1,11 @@
 import { isTerminalTaskPairStatus, taskPairSideToAct, TASK_PAIR_NO_AUDITOR, type TaskPairState } from '../../../shared/task-pair.js';
-import { TASK_PAIR_DEPENDENCY_GRAPH_LIMIT, TASK_PAIR_MAX_DEPENDENCIES, type TaskPairScheduling } from '../../../shared/task-pair-suspension.js';
+import {
+  TASK_PAIR_AUTO_RESUME_SECONDS_DEFAULT,
+  TASK_PAIR_DEPENDENCY_GRAPH_LIMIT,
+  TASK_PAIR_MAX_AUTO_RESUME_SECONDS,
+  TASK_PAIR_MAX_DEPENDENCIES,
+  type TaskPairScheduling,
+} from '../../../shared/task-pair-suspension.js';
 import { getTaskPairStore, type StoredTaskPair } from './store.js';
 import { emitTaskPairTimelineEvent } from './service.js';
 
@@ -54,15 +60,45 @@ export function emitSchedulingTimelineEvent(
   }
 }
 
-export function pausePair(project: string, taskId: string, writer: string, mode: 'manual' | 'dependencies', dependsOn: unknown = undefined, note?: string) {
+function validateAutoResumeSeconds(input: unknown): number {
+  if (input === undefined) return TASK_PAIR_AUTO_RESUME_SECONDS_DEFAULT;
+  if (
+    typeof input !== 'number'
+    || !Number.isFinite(input)
+    || !Number.isInteger(input)
+    || input < 0
+    || input > TASK_PAIR_MAX_AUTO_RESUME_SECONDS
+  ) {
+    throw new Error(`autoResumeSeconds must be an integer between 0 and ${TASK_PAIR_MAX_AUTO_RESUME_SECONDS} (0 = never auto-resume)`);
+  }
+  return input;
+}
+
+export function pausePair(
+  project: string,
+  taskId: string,
+  writer: string,
+  mode: 'manual' | 'dependencies',
+  dependsOn: unknown = undefined,
+  note?: string,
+  autoResumeSeconds?: number,
+) {
   const store = getTaskPairStore();
   const pair = store.getPair(project, taskId);
   if (!pair || pair.state.brain !== writer || isTerminalTaskPairStatus(pair.state.status)) throw new Error('only the current Brain may pause an open pair');
+  const resumeSeconds = validateAutoResumeSeconds(autoResumeSeconds);
+  if (mode === 'dependencies' && resumeSeconds > 0) {
+    throw new Error('autoResumeSeconds applies only to mode="manual" pauses; omit it or pass 0 for mode="dependencies"');
+  }
   const deps = mode === 'dependencies' ? validatePairDependencies(project, taskId, dependsOn) : pair.state.scheduling?.dependsOn ?? [];
   const prev = pair.state.scheduling;
   const manual = mode === 'manual' || prev?.manual === true;
-  if (prev && prev.manual === manual && JSON.stringify(prev.dependsOn) === JSON.stringify(deps) && prev.note === note && !prev.resumePending) return pair;
   const now = Date.now();
+  const nextAutoResumeAt = mode === 'manual'
+    ? (resumeSeconds > 0 ? now + resumeSeconds * 1000 : undefined)
+    : (prev?.manual ? prev.autoResumeAt : undefined);
+  const timerChanging = (mode === 'manual' && resumeSeconds > 0) || prev?.autoResumeAt !== nextAutoResumeAt;
+  if (prev && prev.manual === manual && JSON.stringify(prev.dependsOn) === JSON.stringify(deps) && prev.note === note && !prev.resumePending && !timerChanging) return pair;
   const next: TaskPairScheduling = {
     epoch: (prev?.epoch ?? 0) + 1,
     manual,
@@ -71,6 +107,7 @@ export function pausePair(project: string, taskId: string, writer: string, mode:
     since: now,
     writer,
     ...(note ? { note } : {}),
+    ...(nextAutoResumeAt !== undefined ? { autoResumeAt: nextAutoResumeAt } : {}),
     ...(mode === 'manual' && prev?.resolvedDependencyBase ? { resolvedDependencyBase: prev.resolvedDependencyBase } : {}),
     ...(mode === 'manual' && prev?.resolvedDependencySources?.length ? { resolvedDependencySources: prev.resolvedDependencySources } : {}),
     ...(mode === 'manual' && prev?.baseConflictNotified ? { baseConflictNotified: prev.baseConflictNotified } : {}),
@@ -97,6 +134,7 @@ export function resumePair(project: string, taskId: string, writer: string) {
     ...prev,
     epoch: prev.epoch + 1,
     manual: false,
+    autoResumeAt: undefined,
     resumePending: prev.dependsOn.length === 0,
     admitted: false,
     since: Date.now(),
@@ -137,6 +175,7 @@ export function settleResumedSchedulingIfActive(
   if (!active || active === TASK_PAIR_NO_AUDITOR || opts.actor !== active) return undefined;
   const saved = store.patchScheduling(project, taskId, s, {
     ...s,
+    autoResumeAt: undefined,
     resumePending: false,
     admitted: false,
     note: undefined,

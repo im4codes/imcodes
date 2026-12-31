@@ -1,6 +1,7 @@
 import {
   isTaskPairSuspended,
   taskPairHoldsExecutionSlot,
+  TASK_PAIR_AUTO_RESUME_MAX_TIMEOUT_MS,
   TASK_PAIR_DEPENDENCY_BLOCKED_REASON,
   TASK_PAIR_DEPENDENCY_FAILURE_REASON,
   TASK_PAIR_RESUME_REASON,
@@ -285,6 +286,7 @@ function buildRecoveryEpisodeKey(
 export class TaskPairAutomation implements TaskPairScheduler {
   #timer?: NodeJS.Timeout;
   #bothIdleTimer?: NodeJS.Timeout;
+  #autoResumeTimer?: NodeJS.Timeout;
   #deps: TaskPairSchedulerDeps;
   #queueRuns = new Map<string, Promise<void>>();
   #inFlightProvisions = new Map<string, Promise<string | undefined>>();
@@ -410,17 +412,66 @@ export class TaskPairAutomation implements TaskPairScheduler {
     }
   }
 
+  #syncAutoResumeTimer(earliestAutoResumeAt: number | undefined): void {
+    if (this.#autoResumeTimer) {
+      clearTimeout(this.#autoResumeTimer);
+      this.#autoResumeTimer = undefined;
+    }
+    if (this.#suspensionStopped || earliestAutoResumeAt === undefined) return;
+    const delay = Math.min(
+      Math.max(0, earliestAutoResumeAt - this.#now()),
+      TASK_PAIR_AUTO_RESUME_MAX_TIMEOUT_MS,
+    );
+    this.#autoResumeTimer = setTimeout(() => {
+      this.#autoResumeTimer = undefined;
+      if (this.#suspensionStopped) return;
+      void this.reconcileSuspensions().catch((err) => logger.warn({ err }, 'pair auto-resume reconciliation failed'));
+    }, delay);
+    this.#autoResumeTimer.unref?.();
+  }
+
   async #reconcileSuspensionsOnce(): Promise<void> {
     const store = getTaskPairStore();
     const queues = new Set<string>();
-    for (const original of store.listActivePairsShared()) {
-      if (this.#suspensionStopped) return;
-      this.#healStaleCapacityFlags(original.project, original.state.taskId);
-      if (!original.state.scheduling) continue;
-      let stored = store.getPair(original.project, original.state.taskId) ?? original;
-      let s = stored.state.scheduling;
-      if (!s) continue;
-      if (s.dependsOn.length) {
+    let earliestAutoResumeAt: number | undefined;
+    try {
+      for (const original of store.listActivePairsShared()) {
+        if (this.#suspensionStopped) return;
+        this.#healStaleCapacityFlags(original.project, original.state.taskId);
+        if (!original.state.scheduling) continue;
+        let stored = store.getPair(original.project, original.state.taskId) ?? original;
+        let s = stored.state.scheduling;
+        if (!s) continue;
+        if (s.manual && typeof s.autoResumeAt === 'number' && Number.isFinite(s.autoResumeAt)) {
+          const now = this.#now();
+          if (now >= s.autoResumeAt) {
+            const next: TaskPairScheduling = {
+              ...s,
+              epoch: s.epoch + 1,
+              manual: false,
+              autoResumeAt: undefined,
+              resumePending: s.dependsOn.length === 0,
+              admitted: false,
+              since: now,
+              ...(s.dependsOn.length === 0 ? { note: undefined } : {}),
+            };
+            const saved = store.patchScheduling(stored.project, stored.state.taskId, s, next, now);
+            if (!saved) continue;
+            stored = saved;
+            s = next;
+            emitSchedulingTimelineEvent(saved, {
+              writer: 'daemon',
+              role: 'daemon',
+              verb: 'RESUME',
+              eventId: `auto-resume:${saved.state.taskId}:${next.epoch}`,
+            });
+          } else {
+            earliestAutoResumeAt = earliestAutoResumeAt === undefined
+              ? s.autoResumeAt
+              : Math.min(earliestAutoResumeAt, s.autoResumeAt);
+          }
+        }
+        if (s.dependsOn.length) {
         const deps = s.dependsOn.map((id) => store.getPair(stored.project, id));
         if (deps.some((dep) => !dep || dep.state.status === 'cancelled')) {
           if (!s.failureNotified) {
@@ -516,7 +567,10 @@ export class TaskPairAutomation implements TaskPairScheduler {
         phaseStartedAt: now, stageStallPromptAt: undefined, stageStallEscalatedAt: undefined,
         silenceExecutor: 0, silenceAuditor: 0, bothIdleNudgedAt: undefined, bothIdleNudgeCount: 0,
       });
-      queues.add(`${saved.project}\0${saved.state.brain}`);
+        queues.add(`${saved.project}\0${saved.state.brain}`);
+      }
+    } finally {
+      this.#syncAutoResumeTimer(earliestAutoResumeAt);
     }
     for (const key of queues) { const [project, brain] = key.split('\0'); if (project && brain) await this.runQueue(project, brain); }
   }
@@ -556,6 +610,8 @@ export class TaskPairAutomation implements TaskPairScheduler {
     this.#timer = undefined;
     if (this.#bothIdleTimer) clearInterval(this.#bothIdleTimer);
     this.#bothIdleTimer = undefined;
+    if (this.#autoResumeTimer) clearTimeout(this.#autoResumeTimer);
+    this.#autoResumeTimer = undefined;
   }
 
   #now(): number { return (this.#deps.now ?? Date.now)(); }

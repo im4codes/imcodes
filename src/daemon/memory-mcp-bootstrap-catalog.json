@@ -3577,7 +3577,7 @@
     },
     {
       "name": "pair_pause",
-      "description": "Brain: pause wakeups; preserve stage/material. Manual: pair_resume.",
+      "description": "Pause pair; autoResumeSeconds 0=off, 180=180s.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -3603,6 +3603,12 @@
           "note": {
             "type": "string",
             "maxLength": 2000
+          },
+          "autoResumeSeconds": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2592000,
+            "description": "0=off, 180=180s"
           }
         },
         "required": [

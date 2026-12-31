@@ -33,7 +33,13 @@ import {
   ensureLegacyPreferencesMigratedInBackground,
 } from './preference-identity-bridge.js';
 import { validateExplicitBaseCommit } from './task-pairs/dependency-base.js';
-import { TASK_PAIR_MAX_DEPENDENCIES, TASK_PAIR_PAUSE_MODES, taskPairHoldsExecutionSlot } from '../../shared/task-pair-suspension.js';
+import {
+  TASK_PAIR_AUTO_RESUME_SECONDS_DEFAULT,
+  TASK_PAIR_MAX_AUTO_RESUME_SECONDS,
+  TASK_PAIR_MAX_DEPENDENCIES,
+  TASK_PAIR_PAUSE_MODES,
+  taskPairHoldsExecutionSlot,
+} from '../../shared/task-pair-suspension.js';
 import { TASK_PAIR_TITLE_ACCESS_MAX_USERS, TASK_PAIR_TITLE_ACCESS_MAX_USER_CHARS, type TaskPairTitleTurn } from '../../shared/task-pair-title-access.js';
 import {
   ENTERPRISE_DELEGATION_ATTR_DISPATCH_ID,
@@ -6537,15 +6543,28 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       return { status: 'ok', taskId, idempotentReplay: false, state: after.state.status, ...supervisionFields(context.project), deliveries };
     },
     [MEMORY_MCP_TOOL_NAMES.PAIR_PAUSE]: async (input) => {
-      const args = pickAllowedMcpArgs(input, ['taskId', 'mode', 'dependsOn', 'note']);
+      const args = pickAllowedMcpArgs(input, ['taskId', 'mode', 'dependsOn', 'note', 'autoResumeSeconds']);
       const taskId = stringArg(args, 'taskId');
       const access = pairChecklistAccess(caller, await sendSessions(), taskId);
       if (access.status !== 'ok') return pairAccessError(access, caller);
       const mode = stringArg(args, 'mode') ?? TASK_PAIR_PAUSE_MODES[0];
       if (!(TASK_PAIR_PAUSE_MODES as readonly string[]).includes(mode)) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'unknown pause mode');
+      let autoResumeSeconds = TASK_PAIR_AUTO_RESUME_SECONDS_DEFAULT;
+      if (args.autoResumeSeconds !== undefined) {
+        if (
+          typeof args.autoResumeSeconds !== 'number'
+          || !Number.isFinite(args.autoResumeSeconds)
+          || !Number.isInteger(args.autoResumeSeconds)
+          || args.autoResumeSeconds < 0
+          || args.autoResumeSeconds > TASK_PAIR_MAX_AUTO_RESUME_SECONDS
+        ) {
+          return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `autoResumeSeconds must be an integer between 0 and ${TASK_PAIR_MAX_AUTO_RESUME_SECONDS}`);
+        }
+        autoResumeSeconds = args.autoResumeSeconds;
+      }
       try {
         captureTaskPairCallerAuthority(access.pair.project, access.pair.state.taskId, caller.sessionName, { caller });
-        pausePair(access.pair.project, access.pair.state.taskId, caller.sessionName ?? '', mode as 'manual' | 'dependencies', args.dependsOn, stringArg(args, 'note'));
+        pausePair(access.pair.project, access.pair.state.taskId, caller.sessionName ?? '', mode as 'manual' | 'dependencies', args.dependsOn, stringArg(args, 'note'), autoResumeSeconds);
         await taskPairAutomation.reconcileSuspensions();
         taskPairAutomation.publishBadges();
         const view = pairChecklistView(getTaskPairStore().getPair(access.pair.project, access.pair.state.taskId))!;
@@ -9736,7 +9755,7 @@ const schemas = {
     taskIds: z.array(z.string().trim().min(1)).min(1).max(2).optional(),
     limit: z.number().int().min(1).max(40).optional(),
   }).strict(),
-  [MEMORY_MCP_TOOL_NAMES.PAIR_PAUSE]: z.object({ taskId: z.string().min(1), mode: z.enum(TASK_PAIR_PAUSE_MODES).optional(), dependsOn: z.array(z.string().min(1)).max(TASK_PAIR_MAX_DEPENDENCIES).optional(), note: z.string().max(2000).optional() }),
+  [MEMORY_MCP_TOOL_NAMES.PAIR_PAUSE]: z.object({ taskId: z.string().min(1), mode: z.enum(TASK_PAIR_PAUSE_MODES).optional(), dependsOn: z.array(z.string().min(1)).max(TASK_PAIR_MAX_DEPENDENCIES).optional(), note: z.string().max(2000).optional(), autoResumeSeconds: z.number().int().min(0).max(TASK_PAIR_MAX_AUTO_RESUME_SECONDS).describe('0=off, 180=180s').optional() }),
   [MEMORY_MCP_TOOL_NAMES.PAIR_RESUME]: z.object({ taskId: z.string().min(1) }),
   [MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]: z.object({
     dependsOn: z.array(z.string().min(1)).max(TASK_PAIR_MAX_DEPENDENCIES).optional(),
