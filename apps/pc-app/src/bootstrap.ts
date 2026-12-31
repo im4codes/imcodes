@@ -12,4 +12,4 @@ const mainCrashGuard = installMainProcessCrashGuard({
   },
 });
 
-void bootWithCrashGuard(() => import('./main.js'), mainCrashGuard);
+await bootWithCrashGuard(() => import('./main.js'), mainCrashGuard);

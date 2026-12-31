@@ -1,7 +1,10 @@
+import { spawn, spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   bootWithCrashGuard,
@@ -232,7 +235,7 @@ describe('main-process-guard', () => {
     }
   });
 
-  it('catches static dependency import failure and startPcApp rejection in bootWithCrashGuard', async () => {
+  it('catches static dependency import failure and startPcApp errors without awaiting startPcApp', async () => {
     const dir = makeTempDir('imcodes-crash-guard-boot-');
     const logPath = path.join(dir, 'pc-app-crash-guard.log');
     const mock = makeMockProcess();
@@ -247,15 +250,150 @@ describe('main-process-guard', () => {
         () => Promise.reject(Object.assign(new Error("Cannot find module './missing-dep.js'"), { code: 'ERR_MODULE_NOT_FOUND' })),
         guard,
       );
+
+      // Must resolve immediately even when startPcApp() awaits a long-lived promise (e.g. app.whenReady()).
+      let rejectPending!: (err: unknown) => void;
+      const pendingStart = new Promise<void>((_resolve, reject) => {
+        rejectPending = reject;
+      });
+      await bootWithCrashGuard(() => Promise.resolve({ startPcApp: () => pendingStart }), guard);
+
+      // Synchronous throws inside startPcApp() must also be contained.
       await bootWithCrashGuard(
-        () => Promise.resolve({ startPcApp: () => Promise.reject(new Error('startup boom')) }),
+        () => Promise.resolve({
+          startPcApp: () => {
+            throw new Error('sync startup boom');
+          },
+        }),
         guard,
       );
+
+      rejectPending(new Error('startup boom'));
+      await new Promise((r) => setImmediate(r));
+
       const text = readFileSync(logPath, 'utf8');
       expect(text).toContain('source=bootstrap.import code=ERR_MODULE_NOT_FOUND');
+      expect(text).toContain('source=startup Error: sync startup boom');
       expect(text).toContain('source=startup Error: startup boom');
     } finally {
       guard.uninstall();
     }
   });
+
+  it('holds Electron ready until delayed main.js import and synchronous pre-ready setup complete', async (ctx) => {
+    const pcAppRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    const electronBin = path.join(pcAppRoot, 'node_modules', '.bin', process.platform === 'win32' ? 'electron.cmd' : 'electron');
+    if (!existsSync(electronBin)) {
+      ctx.skip();
+      return;
+    }
+
+    const transpile = (relPath: string): string => {
+      const source = readFileSync(path.join(pcAppRoot, relPath), 'utf8');
+      return ts.transpileModule(source, {
+        compilerOptions: {
+          target: ts.ScriptTarget.ES2022,
+          module: ts.ModuleKind.ES2022,
+          esModuleInterop: true,
+        },
+        fileName: path.basename(relPath),
+      }).outputText;
+    };
+
+    const bootstrapCode = transpile('src/bootstrap.ts');
+    const guardCode = transpile('src/main-process-guard.ts');
+    const env = { ...process.env };
+    delete env.ELECTRON_RUN_AS_NODE;
+
+    // 1. Delayed main.js dynamic import (150ms): top-level await in bootstrap.ts must hold `ready`.
+    const delayedDir = makeTempDir('imcodes-electron-delayed-');
+    const delayedUserData = path.join(delayedDir, 'userData');
+    writeFileSync(path.join(delayedDir, 'package.json'), JSON.stringify({ name: 'delayed-fixture', type: 'module', main: './bootstrap.js' }));
+    writeFileSync(path.join(delayedDir, 'bootstrap.js'), bootstrapCode);
+    writeFileSync(path.join(delayedDir, 'main-process-guard.js'), guardCode);
+    writeFileSync(
+      path.join(delayedDir, 'main.js'),
+      [
+        'import { app, protocol } from "electron";',
+        'await new Promise((r) => setTimeout(r, 150));',
+        'export async function startPcApp() {',
+        '  const readyBefore = app.isReady();',
+        '  protocol.registerSchemesAsPrivileged([{ scheme: "imcodes-test", privileges: { standard: true, secure: true } }]);',
+        '  console.log("START_READY=" + readyBefore);',
+        '  console.log("REGISTER_OK=true");',
+        '  await app.whenReady();',
+        '  console.log("READY_OK=" + app.isReady());',
+        '  app.exit(readyBefore === false ? 0 : 2);',
+        '}',
+      ].join('\n'),
+    );
+
+    const delayedRes = spawnSync(electronBin, ['--headless', `--user-data-dir=${delayedUserData}`, delayedDir], {
+      env,
+      encoding: 'utf8',
+      timeout: 15_000,
+    });
+    expect(delayedRes.error).toBeUndefined();
+    expect(delayedRes.status).toBe(0);
+    expect(delayedRes.stdout).toContain('START_READY=false');
+    expect(delayedRes.stdout).toContain('REGISTER_OK=true');
+    expect(delayedRes.stdout).toContain('READY_OK=true');
+
+    // 2. Broken main.js import: crash guard must log source=bootstrap.import without exiting/crashing.
+    const brokenDir = makeTempDir('imcodes-electron-broken-');
+    const brokenUserData = path.join(brokenDir, 'userData');
+    writeFileSync(path.join(brokenDir, 'package.json'), JSON.stringify({ name: 'broken-fixture', type: 'module', main: './bootstrap.js' }));
+    writeFileSync(path.join(brokenDir, 'bootstrap.js'), bootstrapCode);
+    writeFileSync(path.join(brokenDir, 'main-process-guard.js'), guardCode);
+    writeFileSync(path.join(brokenDir, 'main.js'), 'import "./does-not-exist.js";\nexport async function startPcApp() {}\n');
+
+    const stderrText = await new Promise<string>((resolve, reject) => {
+      const child = spawn(electronBin, ['--headless', `--user-data-dir=${brokenUserData}`, brokenDir], {
+        env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stderr = '';
+      let done = false;
+      let forceKillTimer: ReturnType<typeof setTimeout> | undefined;
+      const finish = (err?: Error) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        const settle = () => {
+          if (forceKillTimer) clearTimeout(forceKillTimer);
+          if (err) reject(err);
+          else resolve(stderr);
+        };
+        if (child.exitCode !== null || child.signalCode !== null) {
+          settle();
+          return;
+        }
+        child.once('close', settle);
+        child.kill('SIGTERM');
+        forceKillTimer = setTimeout(() => {
+          if (child.exitCode === null && child.signalCode === null) {
+            child.kill('SIGKILL');
+          }
+        }, 2_000);
+      };
+      const timer = setTimeout(() => finish(new Error(`Timed out waiting for bootstrap.import log; stderr=${stderr}`)), 10_000);
+      child.stderr.setEncoding('utf8');
+      child.stderr.on('data', (chunk: string) => {
+        stderr += chunk;
+        if (stderr.includes('source=bootstrap.import')) {
+          finish();
+        }
+      });
+      child.once('error', (err) => finish(err));
+      child.once('exit', (code) => {
+        if (!done) {
+          finish(new Error(`Electron exited prematurely with code=${code}; stderr=${stderr}`));
+        }
+      });
+    });
+
+    expect(stderrText).toContain('source=bootstrap.import code=ERR_MODULE_NOT_FOUND');
+    const brokenLog = readFileSync(path.join(brokenUserData, 'pc-app-crash-guard.log'), 'utf8');
+    expect(brokenLog).toContain('source=bootstrap.import code=ERR_MODULE_NOT_FOUND');
+  }, 30_000);
 });

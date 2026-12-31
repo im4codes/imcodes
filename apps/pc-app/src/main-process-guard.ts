@@ -186,12 +186,17 @@ export function runGuardedSync(
 /**
  * Dynamically load and start the main app module under an already-installed crash guard so
  * even static dependency-graph evaluation failures during startup are contained cleanly.
+ *
+ * Callers in the Electron ESM entrypoint should top-level `await` this function: it awaits
+ * ONLY `loadMain()` (so Electron holds `ready` until `main` finishes evaluating and
+ * pre-`ready` setup inside `startPcApp()` runs synchronously), then attaches a rejection
+ * handler without awaiting the returned `startPcApp()` promise (which awaits `app.whenReady()`).
  */
 export async function bootWithCrashGuard(
-  loadMain: () => Promise<{ startPcApp?: () => Promise<void> }>,
+  loadMain: () => Promise<{ startPcApp?: () => Promise<void> | void }>,
   guard: Pick<MainProcessCrashGuardHandle, 'reportError'>,
 ): Promise<void> {
-  let mod: { startPcApp?: () => Promise<void> };
+  let mod: { startPcApp?: () => Promise<void> | void };
   try {
     mod = await loadMain();
   } catch (err) {
@@ -203,7 +208,12 @@ export async function bootWithCrashGuard(
     return;
   }
   try {
-    await mod.startPcApp();
+    const startResult = mod.startPcApp();
+    if (startResult && typeof startResult.then === 'function') {
+      void Promise.resolve(startResult).catch((err) => {
+        guard.reportError('startup', err);
+      });
+    }
   } catch (err) {
     guard.reportError('startup', err);
   }
