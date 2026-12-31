@@ -470,14 +470,27 @@ pub fn default_ocr_engine(explicit_bin: Option<&Path>) -> Arc<dyn OcrEngine> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
-        std::fs::write(&path, body).expect("write test script");
-        let mut perms = std::fs::metadata(&path).expect("stat script").permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&path, perms).expect("chmod script");
+        // Write the executable script inside a short-lived child process so the
+        // test runner never holds a writable FD across sibling threads' fork(),
+        // preventing Linux ETXTBSY (os error 26) under parallel `cargo test`.
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("cat > \"$1\" && chmod 755 \"$1\"")
+            .arg("write_script")
+            .arg(&path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn write_script helper");
+        {
+            use std::io::Write;
+            let mut stdin = child.stdin.take().expect("helper stdin");
+            stdin.write_all(body.as_bytes()).expect("write script body");
+        }
+        let status = child.wait().expect("wait write_script helper");
+        assert!(status.success(), "write_script helper failed: {status}");
         path
     }
 
