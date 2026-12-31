@@ -528,7 +528,19 @@ describe('tmux backend detection, macOS bundled tmux discovery, and POSIX wrappe
       expect(lazyOut.trim()).toContain('LAZY_TMUX_OK');
     }
 
-    // Direct tmux.ts module-load check with IMCODES_MEMORY_MCP_BACKEND=1 also succeeds cleanly.
+    // Direct tmux.ts module-load check: IMCODES_MEMORY_MCP_BACKEND=1 must produce the
+    // exact same backend as omitting the flag under the same stripped environment
+    // (on Linux without mux both are strictly 'none'; on macOS both reflect whether
+    // Homebrew/bundled tmux is present on the host without hardcoding host state).
+    const plainBackendOut = execFileSync(
+      process.execPath,
+      ['--import', 'tsx', '-e', "import('./src/agent/tmux.ts').then(m => console.log('BACKEND=' + m.BACKEND))"],
+      {
+        cwd: REPO_ROOT,
+        env: { HOME: fakeHome, PATH: '/nonexistent' },
+        encoding: 'utf8',
+      },
+    ).trim();
     const mcpBackendOut = execFileSync(
       process.execPath,
       ['--import', 'tsx', '-e', "import('./src/agent/tmux.ts').then(m => console.log('BACKEND=' + m.BACKEND))"],
@@ -537,8 +549,13 @@ describe('tmux backend detection, macOS bundled tmux discovery, and POSIX wrappe
         env: { HOME: fakeHome, PATH: '/nonexistent', [IMCODES_MEMORY_MCP_BACKEND_ENV]: '1' },
         encoding: 'utf8',
       },
-    );
-    expect(mcpBackendOut.trim()).toBe(process.platform === 'linux' ? 'BACKEND=none' : 'BACKEND=tmux');
+    ).trim();
+    expect(mcpBackendOut).toBe(plainBackendOut);
+    if (process.platform === 'linux') {
+      expect(plainBackendOut).toBe('BACKEND=none');
+    } else {
+      expect(['BACKEND=none', 'BACKEND=tmux']).toContain(plainBackendOut);
+    }
 
     // End-to-end stdio MCP subprocess under stripped PATH with NO tmux/wezterm:
     // initialize + tools/list + tools/call (mcp_tool_search) must all respond promptly.
