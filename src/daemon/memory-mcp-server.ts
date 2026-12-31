@@ -1269,6 +1269,55 @@ export function mergeDefaultToolDeps(
     }),
     orgUnitsToolDeps: {
       ...(((toolDeps as { orgUnitsToolDeps?: OrgUnitsMcpToolDeps }).orgUnitsToolDeps) ?? {}),
+      orgUnitsClientOptions: {
+        ...(((toolDeps as { orgUnitsToolDeps?: OrgUnitsMcpToolDeps }).orgUnitsToolDeps?.orgUnitsClientOptions) ?? {}),
+        callerSessionName:
+          ((toolDeps as { orgUnitsToolDeps?: OrgUnitsMcpToolDeps }).orgUnitsToolDeps?.orgUnitsClientOptions?.callerSessionName)
+          ?? caller.sessionName
+          ?? undefined,
+        deliverLocalMessage:
+          ((toolDeps as { orgUnitsToolDeps?: OrgUnitsMcpToolDeps }).orgUnitsToolDeps?.orgUnitsClientOptions?.deliverLocalMessage)
+          ?? (async (req) => {
+            const port = await resolveHookPort();
+            if (!port) return { ok: false, error: 'daemon hook server is unavailable' };
+            if (!caller.sessionName) return { ok: false, error: 'dispatch_task requires a scoped caller' };
+            try {
+              const response = await postHookSend(port, {
+                from: caller.sessionName,
+                to: req.target,
+                message: req.message,
+                depth: 0,
+                idempotencyKey: req.idempotencyKey,
+              }, '/send', caller.sessionName, undefined, false, resolveBridgeEnv());
+              return { ok: true, status: response.queued === true ? 'queued' : 'delivered' };
+            } catch (err) {
+              return { ok: false, error: err instanceof Error ? err.message : String(err) };
+            }
+          }),
+        deliverCollabMessage:
+          ((toolDeps as { orgUnitsToolDeps?: OrgUnitsMcpToolDeps }).orgUnitsToolDeps?.orgUnitsClientOptions?.deliverCollabMessage)
+          ?? (async (req) => {
+            try {
+              const { collabSendMessage } = await import('./collab-client.js');
+              const res = await collabSendMessage({
+                targetServer: req.targetServer,
+                ...(req.targetServerId ? { targetServerId: req.targetServerId } : {}),
+                targetSession: req.targetSession,
+                message: req.message,
+                fromSession: caller.sessionName ?? undefined,
+                fromProject: caller.projectName ?? undefined,
+                fromProjectRoot: caller.projectRoot ?? undefined,
+                idempotencyKey: req.idempotencyKey,
+              }, {
+                loadSharedMachineAuthority,
+                ...(refreshSharedMachineAuthority ? { refreshSharedMachineAuthority } : {}),
+              });
+              return { ok: true, status: res.status };
+            } catch (err) {
+              return { ok: false, error: err instanceof Error ? err.message : String(err) };
+            }
+          }),
+      },
       provisionDepartment: (toolDeps as { orgUnitsToolDeps?: OrgUnitsMcpToolDeps }).orgUnitsToolDeps?.provisionDepartment ?? (async (request) => {
         const port = await resolveHookPort();
         if (!port) throw new Error('daemon org-unit provisioning control is unavailable');

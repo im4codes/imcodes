@@ -4402,6 +4402,19 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
     const deliveryMode = sendDeliveryModeArg(args.deliveryMode);
     if (deliveryMode === 'invalid') return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'deliveryMode is invalid');
     const emergency = boolArg(args, 'emergency') ?? boolArg(args, 'enmergency') ?? boolArg(args, 'enmergacy');
+    let boundServerId: string | null | undefined = deps.sendDeps?.boundServerId;
+    if (boundServerId === undefined && !deps.sendDeps?.isOrgSubordinateTarget) {
+      try {
+        const loaded = deps.memorySearchOptions?.loadCredentials
+          ? await deps.memorySearchOptions.loadCredentials()
+          : await (await import('../bind/bind-flow.js')).loadCredentials();
+        boundServerId = typeof loaded?.serverId === 'string' && loaded.serverId.trim()
+          ? loaded.serverId.trim()
+          : null;
+      } catch {
+        boundServerId = null;
+      }
+    }
     return dispatchSendMessage({ ...caller, projectRoot: effectiveProjectRoot }, {
       target: stringArg(args, 'target'),
       message: stringArg(args, 'message'),
@@ -4420,6 +4433,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
     }, sendDepsWithSessions(sessions, {
       isDispatchEnabled: () => deps.sendDeps?.isDispatchEnabled?.() ?? true,
       exactTargetOnly: true,
+      ...(boundServerId !== undefined ? { boundServerId } : {}),
       applyProvisionedIdentity: async (target, provisionedIdentity) => {
         const saved = await identitySet({
           scope: SESSION_IDENTITY_SCOPES.SESSION,

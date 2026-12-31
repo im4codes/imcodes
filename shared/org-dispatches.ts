@@ -8,6 +8,15 @@
 
 export const ORG_DISPATCH_API_PATH = '/api/org-dispatches' as const;
 export const ORG_DISPATCH_WS_MSG = 'org_dispatches.updated' as const;
+export const ORG_DISPATCH_NOTIFY_CHANNEL = 'imcodes_org_dispatches_sync' as const;
+export const ORG_DISPATCH_REPORT_ACTION = 'org_units_manage(action="report_dispatch")' as const;
+
+export interface OrgDispatchNotifyPayload {
+  userId: string;
+  dispatchId: string;
+  targetUnitId: string;
+  originPodId?: string;
+}
 
 export const ORG_DISPATCH_STATUS = Object.freeze({
   DISPATCHED: 'dispatched',
@@ -93,6 +102,7 @@ export interface OrgDispatchEnvelope {
   toUnitId: string;
   title: string;
   replyTo?: string | null;
+  reportAction?: string | null;
 }
 
 export function isOrgDispatchStatus(raw: unknown): raw is OrgDispatchStatus {
@@ -176,6 +186,8 @@ export function formatOrgDispatchEnvelope(envelope: OrgDispatchEnvelope): string
   if (fromUnitId) payload.fromUnitId = fromUnitId;
   const replyTo = sanitizeEnvelopeField(envelope.replyTo, ORG_DISPATCH_MAX_ID_CHARS);
   if (replyTo) payload.replyTo = replyTo;
+  const reportAction = sanitizeEnvelopeField(envelope.reportAction, ORG_DISPATCH_MAX_TITLE_CHARS);
+  if (reportAction) payload.reportAction = reportAction;
   return `${ORG_DISPATCH_ENVELOPE_START} ${JSON.stringify(payload)} ${ORG_DISPATCH_ENVELOPE_END}`;
 }
 
@@ -202,13 +214,61 @@ export function parseOrgDispatchEnvelope(text: string | null | undefined): OrgDi
   if (!orgDispatchId || !toUnitId || !title) return null;
   const fromUnitId = sanitizeEnvelopeField(rec.fromUnitId as string | undefined, ORG_DISPATCH_MAX_ID_CHARS);
   const replyTo = sanitizeEnvelopeField(rec.replyTo as string | undefined, ORG_DISPATCH_MAX_ID_CHARS);
+  const reportAction = sanitizeEnvelopeField(rec.reportAction as string | undefined, ORG_DISPATCH_MAX_TITLE_CHARS);
   return {
     orgDispatchId,
     ...(fromUnitId ? { fromUnitId } : {}),
     toUnitId,
     title,
     ...(replyTo ? { replyTo } : {}),
+    ...(reportAction ? { reportAction } : {}),
   };
+}
+
+/**
+ * Strictly validate a required dispatch identifier without lossy normalization or truncation.
+ */
+export function validateOrgDispatchId(
+  raw: unknown,
+  field: string,
+): { ok: true; value: string } | { ok: false; message: string } {
+  if (typeof raw !== 'string') {
+    return { ok: false, message: `${field} must be a non-empty string` };
+  }
+  if (/[\0\r\n]/u.test(raw)) {
+    return { ok: false, message: `${field} must not contain control characters` };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, message: `${field} is required` };
+  }
+  if ([...trimmed].length > ORG_DISPATCH_MAX_ID_CHARS) {
+    return { ok: false, message: `${field} exceeds ${ORG_DISPATCH_MAX_ID_CHARS} characters` };
+  }
+  return { ok: true, value: trimmed };
+}
+
+/**
+ * Strictly validate an optional dispatch identifier (undefined/null/blank -> null,
+ * otherwise enforce the same lossless constraints as `validateOrgDispatchId`).
+ */
+export function validateOptionalOrgDispatchId(
+  raw: unknown,
+  field: string,
+): { ok: true; value: string | null } | { ok: false; message: string } {
+  if (raw === undefined || raw === null) return { ok: true, value: null };
+  if (typeof raw !== 'string') {
+    return { ok: false, message: `${field} must be a string` };
+  }
+  if (/[\0\r\n]/u.test(raw)) {
+    return { ok: false, message: `${field} must not contain control characters` };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: true, value: null };
+  if ([...trimmed].length > ORG_DISPATCH_MAX_ID_CHARS) {
+    return { ok: false, message: `${field} exceeds ${ORG_DISPATCH_MAX_ID_CHARS} characters` };
+  }
+  return { ok: true, value: trimmed };
 }
 
 export function truncateOrgDispatchText(raw: unknown, maxChars: number): string | null {

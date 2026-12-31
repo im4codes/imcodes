@@ -1196,15 +1196,21 @@ export function isLocalOrgHeadToSubordinateHead(
   fromSessionName: string,
   toSessionName: string,
   snapshotOverride?: OrgUnitTreeSnapshot | null,
+  expectedServerId?: string | null,
 ): boolean {
   const cleanFrom = fromSessionName.trim();
   const cleanTo = toSessionName.trim();
   if (!cleanFrom || !cleanTo || cleanFrom === cleanTo) return false;
+  if (expectedServerId !== undefined) {
+    const cleanExpected = typeof expectedServerId === 'string' ? expectedServerId.trim() : '';
+    if (!cleanExpected) return false;
+  }
   const snapshot = snapshotOverride !== undefined
     ? snapshotOverride
-    : loadOrgUnitsSnapshotForResolver({});
+    : loadOrgUnitsSnapshotForResolver({}, expectedServerId ?? undefined);
   const cleanServerId = snapshot?.serverId?.trim();
   if (!snapshot || !cleanServerId || snapshot.units.length === 0) return false;
+  if (expectedServerId !== undefined && cleanServerId !== (expectedServerId ?? '').trim()) return false;
   const headUnitIds = new Set<string>();
   for (const unit of snapshot.units) {
     if (unit.headServerId?.trim() === cleanServerId && unit.headSessionKey?.trim() === cleanFrom) {

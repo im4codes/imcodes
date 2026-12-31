@@ -608,12 +608,18 @@ export interface HookSendDispatchResult {
   messages: SendMessageDelivery[];
 }
 
+import { isLocalOrgHeadToSubordinateHead } from './session-identity-resolver.js';
+
 export interface SendToolDeps {
   now?: () => number;
   listSessions?: () => SessionRecord[];
   getSession?: (name: string) => SessionRecord | undefined;
   hasLiveRuntime?: (session: SessionRecord) => boolean;
   dispatchMessage?: (target: SessionRecord, message: string, options: SendDispatchMessageOptions) => Promise<SendDispatchMessageResult>;
+  /** Optional bound server ID used to verify local org-unit cache ownership. */
+  boundServerId?: string | null;
+  /** Optional test/host seam for direct org-head -> subordinate-head check. */
+  isOrgSubordinateTarget?: (fromSessionName: string, toSessionName: string) => boolean;
   /** Force-stop a resolved target's active turn. Returns false when the target
    *  could not be stopped (e.g. session not found). Used by send_stop. */
   cancelSession?: (target: SessionRecord) => Promise<boolean>;
@@ -1473,6 +1479,21 @@ export async function dispatchSendMessage(
   if (input.command === true) {
     return dispatchCommandSend(caller, callerProjectName, allSessions, input, d, deps);
   }
+  const isOrdinaryExactMessage = !input.broadcast
+    && !input.clone
+    && !input.task
+    && !input.audit
+    && !input.identity
+    && !input.command
+    && !(typeof input.message === 'string' && input.message.trim() === '/stop');
+  const orgSubordinateCheck = (fromName: string, toName: string): boolean => {
+    try {
+      if (deps?.isOrgSubordinateTarget) return deps.isOrgSubordinateTarget(fromName, toName);
+      return isLocalOrgHeadToSubordinateHead(fromName, toName, undefined, deps?.boundServerId);
+    } catch {
+      return false;
+    }
+  };
   // Pre-resolve explicit non-autoProvision targets once using canonical-first
   // scoping so /stop and cross-project metadata guards judge the ACTUAL resolved
   // target (not a colliding fuzzy alias) before any task/clone/identity mutation.
@@ -1484,6 +1505,8 @@ export async function dispatchSendMessage(
         d.exactTargetOnly,
         input.clone ? 'templateCandidate' : 'exactCreatorOnly',
         true,
+        isOrdinaryExactMessage,
+        orgSubordinateCheck,
       )
     : null;
 
@@ -1935,6 +1958,8 @@ export async function dispatchSendMessage(
     d.exactTargetOnly,
     'exactCreatorOnly',
     true,
+    isOrdinaryExactMessage,
+    orgSubordinateCheck,
   );
   if (!targets.ok) return { status: 'error', reason: targets.reason, error: targets.error };
   if (targets.crossProjectForced) {
@@ -1946,6 +1971,16 @@ export async function dispatchSendMessage(
         targetProject: targets.targets[0] ? effectiveProjectName(targets.targets[0], allSessions) : undefined,
       },
       'Cross-project send allowed via force=true',
+    );
+  } else if (targets.orgSubordinateDelegation) {
+    logger.info(
+      {
+        caller: caller.sessionName,
+        callerProject: callerProjectName,
+        target: targets.targets[0]?.name,
+        targetProject: targets.targets[0] ? effectiveProjectName(targets.targets[0], allSessions) : undefined,
+      },
+      'Cross-project org head delegation allowed without force=true',
     );
   }
 
@@ -6490,7 +6525,15 @@ function resolveScopedTargets(
   exactTargetOnly = false,
   cloneTargeting: CloneTargeting = 'exclude',
   allowCrossProjectForce = false,
-): { ok: true; targets: SessionRecord[]; crossProjectForced?: true } | { ok: false; reason: SendToolErrorReason; error: string } {
+  allowOrgSubordinateDelegation = false,
+  isOrgSubordinateTarget?: (fromSessionName: string, toSessionName: string) => boolean,
+): {
+  ok: true;
+  targets: SessionRecord[];
+  crossProjectForced?: true;
+  orgSubordinateDelegation?: true;
+  actualCrossProject?: true;
+} | { ok: false; reason: SendToolErrorReason; error: string } {
   const siblings = getSiblingSessions(caller, allSessions);
   if (input.broadcast) {
     if (input.force) {
@@ -6529,11 +6572,21 @@ function resolveScopedTargets(
 
       if (effectiveProjectName(canonicalMatch, allSessions) !== callerProjectName) {
         const restricted = isExecutionClone(canonicalMatch) || !isDiscoverableInterAgentSession(canonicalMatch);
+        if (!restricted && allowOrgSubordinateDelegation && caller.sessionName && isOrgSubordinateTarget) {
+          if (isOrgSubordinateTarget(caller.sessionName, canonicalMatch.name)) {
+            return {
+              ok: true,
+              targets: [canonicalMatch],
+              orgSubordinateDelegation: true,
+              actualCrossProject: true,
+            };
+          }
+        }
         if (allowCrossProjectForce && input.force === true) {
           if (restricted) {
             return { ok: false, reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN, error: 'cross-project force cannot target execution clones or internal sessions' };
           }
-          return { ok: true, targets: [canonicalMatch], crossProjectForced: true };
+          return { ok: true, targets: [canonicalMatch], crossProjectForced: true, actualCrossProject: true };
         }
         return {
           ok: false,

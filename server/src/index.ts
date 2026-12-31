@@ -55,6 +55,7 @@ import {
 } from './ws/account-watch.js';
 import { startSessionIdentityNotifyListener } from './ws/session-identity-notify.js';
 import { startOrgUnitsNotifyListener } from './ws/org-units-notify.js';
+import { startOrgDispatchesNotifyListener } from './ws/org-dispatches-notify.js';
 import {
   COMPANION_REVOKED_WS_REASON,
   parseCompanionTicketClaims,
@@ -2609,6 +2610,7 @@ async function main() {
   const stopAccountWatch = startAccountConnectionWatch(db, undefined, env);
   const stopSessionIdentityNotify = startSessionIdentityNotifyListener(db, env);
   const stopOrgUnitsNotify = startOrgUnitsNotifyListener(db, env);
+  const stopOrgDispatchesNotify = startOrgDispatchesNotifyListener(db, env);
   startCouncilVoteTimeoutSweeper(db);
 
   // Graceful shutdown — terminate the embedding worker so it doesn't keep
@@ -2626,6 +2628,7 @@ async function main() {
     stopAccountWatch();
     stopSessionIdentityNotify();
     stopOrgUnitsNotify();
+    stopOrgDispatchesNotify();
     stopCouncilVoteTimeoutSweeper();
     await defaultPortForwardRouter.stopCluster();
     await WsBridge.stopRemoteDesktopIceUpdateCluster();

@@ -1,19 +1,20 @@
 import { Hono, type Context } from 'hono';
 import type { Env } from '../env.js';
-import {
-  ORG_DISPATCH_WS_MSG,
-  type OrgDispatchRecord,
-} from '../../../shared/org-dispatches.js';
+import type { Database } from '../db/client.js';
+import type { OrgDispatchRecord } from '../../../shared/org-dispatches.js';
 import {
   OrgDispatchValidationError,
   createOrReuseOrgDispatch,
   listOrgDispatches,
-  markOrgDispatchDelivered,
-  updateOrgDispatchOutcome,
+  markOrgDispatchDeliveredWithMeta,
+  updateOrgDispatchOutcomeWithMeta,
 } from '../db/org-dispatches-queries.js';
 import { requireAuth } from '../security/authorization.js';
 import { daemonScopeFailure, resolveDaemonCallerAuthority } from '../security/daemon-scope.js';
-import { WsBridge } from '../ws/bridge.js';
+import {
+  broadcastOrgDispatchLocal,
+  emitOrgDispatchNotify,
+} from '../ws/org-dispatches-notify.js';
 
 export const orgDispatchesRoutes = new Hono<{
   Bindings: Env;
@@ -44,14 +45,24 @@ function handleError(c: Context, err: unknown): Response {
   throw err;
 }
 
-function broadcastOrgDispatchUpdate(userId: string, dispatch: OrgDispatchRecord): void {
+async function broadcastOrgDispatchUpdate(
+  db: Database,
+  userId: string,
+  dispatch: OrgDispatchRecord,
+): Promise<void> {
   try {
-    WsBridge.broadcastToUserBrowsers(userId, {
-      type: ORG_DISPATCH_WS_MSG,
-      dispatch,
-    });
+    broadcastOrgDispatchLocal(userId, dispatch);
   } catch {
     // Best-effort browser refresh; durable state is already persisted.
+  }
+  try {
+    await emitOrgDispatchNotify(db, {
+      userId,
+      dispatchId: dispatch.dispatchId,
+      targetUnitId: dispatch.targetUnitId,
+    });
+  } catch {
+    // Best-effort cross-pod notify; durable state is already persisted.
   }
 }
 
@@ -97,7 +108,7 @@ orgDispatchesRoutes.post('/', async (c) => {
       taskId: body.taskId,
     });
     if (!result.reused) {
-      broadcastOrgDispatchUpdate(actor.userId, result.dispatch);
+      await broadcastOrgDispatchUpdate(c.env.DB, actor.userId, result.dispatch);
     }
     return c.json(result, result.reused ? 200 : 201);
   } catch (err) {
@@ -111,14 +122,16 @@ orgDispatchesRoutes.post('/:dispatchId/delivered', async (c) => {
   const dispatchId = c.req.param('dispatchId')?.trim();
   const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
   try {
-    const dispatch = await markOrgDispatchDelivered(c.env.DB, {
+    const { dispatch, changed } = await markOrgDispatchDeliveredWithMeta(c.env.DB, {
       userId: actor.userId,
       dispatchId,
       targetUnitId: body?.targetUnitId,
       targetServerId: body?.targetServerId,
       targetSessionKey: body?.targetSessionKey,
     });
-    broadcastOrgDispatchUpdate(actor.userId, dispatch);
+    if (changed) {
+      await broadcastOrgDispatchUpdate(c.env.DB, actor.userId, dispatch);
+    }
     return c.json({ dispatch });
   } catch (err) {
     return handleError(c, err);
@@ -134,7 +147,7 @@ orgDispatchesRoutes.patch('/:dispatchId', async (c) => {
     return c.json({ error: 'org_dispatch_invalid_request', message: 'JSON object body required' }, 400);
   }
   try {
-    const dispatch = await updateOrgDispatchOutcome(c.env.DB, {
+    const { dispatch, changed } = await updateOrgDispatchOutcomeWithMeta(c.env.DB, {
       userId: actor.userId,
       dispatchId,
       targetUnitId: body.targetUnitId,
@@ -143,7 +156,9 @@ orgDispatchesRoutes.patch('/:dispatchId', async (c) => {
       taskId: body.taskId,
       needsDecision: body.needsDecision,
     });
-    broadcastOrgDispatchUpdate(actor.userId, dispatch);
+    if (changed) {
+      await broadcastOrgDispatchUpdate(c.env.DB, actor.userId, dispatch);
+    }
     return c.json({ dispatch });
   } catch (err) {
     return handleError(c, err);

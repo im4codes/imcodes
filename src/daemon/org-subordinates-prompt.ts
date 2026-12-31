@@ -5,11 +5,13 @@
  * Design invariants:
  *   - Activates ONLY for exact `headServerId === serverId && headSessionKey === sessionName`
  *     with at least one direct child unit (`parentId === headUnit.id`).
+ *   - Collects direct subordinates across ALL matching head units led by that coordinate.
  *   - Contains strictly static fields (`name | duty | unitId | head coordinate or unstarted`)
  *     — ZERO dynamic online/busy/version fields so routine runtime churn never invalidates
  *     the CEO / division head prompt prefix cache.
- *   - Deterministically sorted, capped at `ORG_SUBORDINATES_MAX_ITEMS` (12), and hard-bounded
- *     to `<= ORG_SUBORDINATES_MAX_BYTES` (2,048 UTF-8 bytes).
+ *   - Deterministically sorted, capped at `ORG_SUBORDINATES_MAX_ITEMS` (12), and strictly
+ *     bounded to `<= ORG_SUBORDINATES_MAX_BYTES` (2,048 UTF-8 bytes) by dropping whole lines
+ *     and reserving budget for the delegation contract, omitted counter, and closing tag.
  */
 
 import {
@@ -39,13 +41,21 @@ const DELEGATION_CONTRACT_LINES = [
   'Upward & anti-loop: Report final outcomes, blockers, or escalations concisely; never re-dispatch on receipts or start ping-pong loops.',
 ].join('\n');
 
+const OPEN_TAG_PREFIX = '<org_subordinates';
+const CLOSE_TAG = '</org_subordinates>';
+
 function truncateCodePoints(raw: string, maxChars: number): string {
+  if (maxChars <= 0) return '';
   const chars = [...raw];
   return chars.length <= maxChars ? raw : chars.slice(0, maxChars).join('');
 }
 
 function escapeXmlText(raw: string): string {
   return raw.replace(/&/gu, '&amp;').replace(/</gu, '&lt;').replace(/>/gu, '&gt;');
+}
+
+function byteLen(text: string): number {
+  return Buffer.byteLength(text, 'utf8');
 }
 
 /** Extract a concise, single-line static duty summary (`<= 40` code points). */
@@ -64,27 +74,62 @@ export function summarizeOrgUnitDuty(
   return truncateCodePoints(cleaned, maxChars);
 }
 
-function formatSubordinateLine(unit: OrgUnitRecord, dutyMaxChars: number): string {
-  const name = escapeXmlText(truncateCodePoints(unit.name.trim(), 32));
-  const duty = escapeXmlText(summarizeOrgUnitDuty(unit.identityContent, dutyMaxChars) || 'general');
-  const head = unit.headServerId?.trim() && unit.headSessionKey?.trim()
-    ? `${unit.headServerId.trim()}:${unit.headSessionKey.trim()}`
-    : 'unstarted';
-  return `- ${name} | ${duty} | ${unit.id} | ${escapeXmlText(head)}`;
+interface SubordinateEntry {
+  unit: OrgUnitRecord;
+  sourceHead: OrgUnitRecord;
 }
 
-function byteLen(text: string): number {
-  return Buffer.byteLength(text, 'utf8');
+function formatSubordinateLine(
+  entry: SubordinateEntry,
+  opts: {
+    nameMaxChars: number;
+    dutyMaxChars: number;
+    headMaxChars: number;
+    includeSource: boolean;
+  },
+): string {
+  const { unit, sourceHead } = entry;
+  const name = escapeXmlText(truncateCodePoints(unit.name.trim(), opts.nameMaxChars));
+  const dutyRaw = opts.dutyMaxChars > 0
+    ? (summarizeOrgUnitDuty(unit.identityContent, opts.dutyMaxChars) || 'general')
+    : '';
+  const headRaw = unit.headServerId?.trim() && unit.headSessionKey?.trim()
+    ? `${unit.headServerId.trim()}:${unit.headSessionKey.trim()}`
+    : 'unstarted';
+  const head = escapeXmlText(truncateCodePoints(headRaw, opts.headMaxChars));
+  const parts = [name];
+  if (dutyRaw) parts.push(escapeXmlText(dutyRaw));
+  parts.push(escapeXmlText(truncateCodePoints(unit.id, 64)));
+  parts.push(head);
+  if (opts.includeSource) {
+    parts.push(`via:${escapeXmlText(truncateCodePoints(sourceHead.name.trim(), 20))}`);
+  }
+  return `- ${parts.join(' | ')}`;
+}
+
+function buildOpenTag(activeHeads: readonly OrgUnitRecord[]): string {
+  const primary = activeHeads[0]!;
+  const headIdAttr = `headUnitId="${escapeOrgUnitXmlAttr(truncateCodePoints(primary.id, 64))}"`;
+  const headNameAttr = `headUnitName="${escapeOrgUnitXmlAttr(truncateCodePoints(primary.name.trim(), 48))}"`;
+  if (activeHeads.length === 1) {
+    return `${OPEN_TAG_PREFIX} ${headIdAttr} ${headNameAttr}>`;
+  }
+  const idsCsv = activeHeads
+    .map((h) => truncateCodePoints(h.id, 64))
+    .join(',')
+    .slice(0, 160);
+  return `${OPEN_TAG_PREFIX} ${headIdAttr} ${headNameAttr} headUnitIds="${escapeOrgUnitXmlAttr(idsCsv)}">`;
 }
 
 function renderEnvelope(
-  headUnit: OrgUnitRecord,
+  openTag: string,
   lines: readonly string[],
   omittedCount: number,
 ): string {
   const tail = omittedCount > 0 ? [`- ... (+${omittedCount} more)`] : [];
-  const attrs = `headUnitId="${escapeOrgUnitXmlAttr(headUnit.id)}" headUnitName="${escapeOrgUnitXmlAttr(headUnit.name)}"`;
-  return `<org_subordinates ${attrs}>\n${[...lines, ...tail].join('\n')}\n\n${DELEGATION_CONTRACT_LINES}\n</org_subordinates>`;
+  const bodyLines = [...lines, ...tail];
+  const body = bodyLines.length > 0 ? `${bodyLines.join('\n')}\n\n` : '';
+  return `${openTag}\n${body}${DELEGATION_CONTRACT_LINES}\n${CLOSE_TAG}`;
 }
 
 /**
@@ -106,57 +151,82 @@ export function buildOrgSubordinatesSection(
     .sort((a, b) => (a.sortOrder - b.sortOrder) || a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
   if (headUnits.length === 0) return null;
 
-  let chosenHead: OrgUnitRecord | null = null;
-  let directChildren: OrgUnitRecord[] = [];
-  for (const candidate of headUnits) {
+  // Collect direct subordinates across ALL matching head units (multi-hatted leaders).
+  const entriesById = new Map<string, SubordinateEntry>();
+  const activeHeadsById = new Map<string, OrgUnitRecord>();
+  for (const head of headUnits) {
     const children = snapshot.units
-      .filter((u) => u.parentId === candidate.id)
+      .filter((u) => u.parentId === head.id)
       .sort((a, b) => (a.sortOrder - b.sortOrder) || a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
     if (children.length > 0) {
-      chosenHead = candidate;
-      directChildren = children;
-      break;
+      activeHeadsById.set(head.id, head);
+      for (const child of children) {
+        if (!entriesById.has(child.id)) {
+          entriesById.set(child.id, { unit: child, sourceHead: head });
+        }
+      }
     }
   }
-  if (!chosenHead || directChildren.length === 0) return null;
+  const allEntries = [...entriesById.values()].sort((a, b) => (
+    (a.unit.sortOrder - b.unit.sortOrder)
+    || a.unit.name.localeCompare(b.unit.name)
+    || a.unit.id.localeCompare(b.unit.id)
+    || a.sourceHead.id.localeCompare(b.sourceHead.id)
+  ));
+  if (allEntries.length === 0) return null;
 
-  const initialCount = Math.min(directChildren.length, ORG_SUBORDINATES_MAX_ITEMS);
-  let selected = directChildren.slice(0, initialCount);
-  let dutyLimit = ORG_SUBORDINATE_DUTY_MAX_CHARS;
-  let content = renderEnvelope(
-    chosenHead,
-    selected.map((u) => formatSubordinateLine(u, dutyLimit)),
-    directChildren.length - selected.length,
+  const activeHeads = [...activeHeadsById.values()].sort((a, b) => (
+    (a.sortOrder - b.sortOrder) || a.name.localeCompare(b.name) || a.id.localeCompare(b.id)
+  ));
+  const includeSource = activeHeads.length > 1;
+  let openTag = buildOpenTag(activeHeads);
+  if (byteLen(renderEnvelope(openTag, [], allEntries.length)) > ORG_SUBORDINATES_MAX_BYTES) {
+    openTag = `${OPEN_TAG_PREFIX} headUnitId="${escapeOrgUnitXmlAttr(truncateCodePoints(activeHeads[0]!.id, 32))}">`;
+  }
+
+  const initialCount = Math.min(allEntries.length, ORG_SUBORDINATES_MAX_ITEMS);
+  let selected = allEntries.slice(0, initialCount);
+  let dutyMaxChars = ORG_SUBORDINATE_DUTY_MAX_CHARS;
+  let nameMaxChars = 32;
+  let headMaxChars = 128;
+
+  const tryRender = () => renderEnvelope(
+    openTag,
+    selected.map((entry) => formatSubordinateLine(entry, {
+      nameMaxChars,
+      dutyMaxChars,
+      headMaxChars,
+      includeSource,
+    })),
+    allEntries.length - selected.length,
   );
 
-  // Shrink duty summaries first, then drop trailing entries if needed to strictly respect 2,048 bytes.
-  while (byteLen(content) > ORG_SUBORDINATES_MAX_BYTES && dutyLimit > 8) {
-    dutyLimit = Math.max(8, dutyLimit - 8);
-    content = renderEnvelope(
-      chosenHead,
-      selected.map((u) => formatSubordinateLine(u, dutyLimit)),
-      directChildren.length - selected.length,
-    );
+  let content = tryRender();
+
+  // Phase 1: shrink duty summaries while keeping selected entries intact.
+  while (byteLen(content) > ORG_SUBORDINATES_MAX_BYTES && dutyMaxChars > 0) {
+    dutyMaxChars = dutyMaxChars <= 8 ? 0 : Math.max(8, dutyMaxChars - 8);
+    content = tryRender();
   }
-  while (byteLen(content) > ORG_SUBORDINATES_MAX_BYTES && selected.length > 1) {
+
+  // Phase 2: compact overly long unit names / head coordinates before dropping whole lines.
+  while (byteLen(content) > ORG_SUBORDINATES_MAX_BYTES && (nameMaxChars > 16 || headMaxChars > 48)) {
+    nameMaxChars = Math.max(16, nameMaxChars - 8);
+    headMaxChars = Math.max(48, headMaxChars - 32);
+    content = tryRender();
+  }
+
+  // Phase 3: drop trailing WHOLE lines (never slicing contract or closing tag).
+  while (byteLen(content) > ORG_SUBORDINATES_MAX_BYTES && selected.length > 0) {
     selected = selected.slice(0, selected.length - 1);
-    content = renderEnvelope(
-      chosenHead,
-      selected.map((u) => formatSubordinateLine(u, dutyLimit)),
-      directChildren.length - selected.length,
-    );
-  }
-  if (byteLen(content) > ORG_SUBORDINATES_MAX_BYTES) {
-    // Final hard safety trim for extreme multi-byte unit names.
-    const clipped = Buffer.from(content, 'utf8').subarray(0, ORG_SUBORDINATES_MAX_BYTES).toString('utf8');
-    content = clipped;
+    content = tryRender();
   }
 
   return {
-    headUnitId: chosenHead.id,
+    headUnitId: activeHeads[0]!.id,
     content,
     hash: sha256HexSync(content),
     subordinateCount: selected.length,
-    truncatedCount: directChildren.length - selected.length,
+    truncatedCount: allEntries.length - selected.length,
   };
 }

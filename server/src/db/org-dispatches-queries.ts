@@ -2,14 +2,14 @@ import { randomUUID } from 'node:crypto';
 import type { Database } from './client.js';
 import {
   ORG_DISPATCH_DEFAULT_LIST_LIMIT,
-  ORG_DISPATCH_MAX_ID_CHARS,
   ORG_DISPATCH_MAX_LIST_LIMIT,
   ORG_DISPATCH_MAX_SUMMARY_CHARS,
   ORG_DISPATCH_MAX_TITLE_CHARS,
   ORG_DISPATCH_STATUS,
   isOrgDispatchStatus,
-  isOrgDispatchTerminalStatus,
   truncateOrgDispatchText,
+  validateOptionalOrgDispatchId,
+  validateOrgDispatchId,
   type OrgDispatchRecord,
   type OrgDispatchStatus,
 } from '../../../shared/org-dispatches.js';
@@ -85,10 +85,50 @@ function mapRow(row: RawOrgDispatchRow): OrgDispatchRecord {
   };
 }
 
-function requireCleanId(raw: unknown, field: string): string {
-  const val = truncateOrgDispatchText(raw, ORG_DISPATCH_MAX_ID_CHARS);
-  if (!val) throw new OrgDispatchValidationError('org_dispatch_invalid_request', `${field} is required`, 400);
-  return val;
+function requireValidId(raw: unknown, field: string): string {
+  const res = validateOrgDispatchId(raw, field);
+  if (!res.ok) {
+    throw new OrgDispatchValidationError('org_dispatch_invalid_request', res.message, 400);
+  }
+  return res.value;
+}
+
+function optionalValidId(raw: unknown, field: string): string | null {
+  const res = validateOptionalOrgDispatchId(raw, field);
+  if (!res.ok) {
+    throw new OrgDispatchValidationError('org_dispatch_invalid_request', res.message, 400);
+  }
+  return res.value;
+}
+
+async function resolveUniqueTargetUnitId(
+  db: Database,
+  userId: string,
+  dispatchId: string,
+  rawTargetUnitId: unknown,
+): Promise<string> {
+  const explicit = optionalValidId(rawTargetUnitId, 'targetUnitId');
+  if (explicit) return explicit;
+  const matches = await db.query<{ target_unit_id: string }>(
+    `SELECT target_unit_id
+       FROM org_dispatches
+      WHERE user_id = $1
+        AND dispatch_id = $2
+      ORDER BY target_unit_id ASC
+      LIMIT 2`,
+    [userId, dispatchId],
+  );
+  if (matches.length === 0) {
+    throw new OrgDispatchValidationError('org_dispatch_not_found', `Dispatch not found: ${dispatchId}`, 404);
+  }
+  if (matches.length > 1) {
+    throw new OrgDispatchValidationError(
+      'org_dispatch_ambiguous',
+      `targetUnitId is required when dispatchId "${dispatchId}" targets multiple units`,
+      409,
+    );
+  }
+  return matches[0]!.target_unit_id;
 }
 
 export interface CreateOrReuseOrgDispatchInput {
@@ -110,19 +150,19 @@ export async function createOrReuseOrgDispatch(
   db: Database,
   input: CreateOrReuseOrgDispatchInput,
 ): Promise<{ dispatch: OrgDispatchRecord; reused: boolean }> {
-  const dispatchId = requireCleanId(input.dispatchId, 'dispatchId');
-  const targetUnitId = requireCleanId(input.targetUnitId, 'targetUnitId');
+  const dispatchId = requireValidId(input.dispatchId, 'dispatchId');
+  const targetUnitId = requireValidId(input.targetUnitId, 'targetUnitId');
   const title = truncateOrgDispatchText(input.title, ORG_DISPATCH_MAX_TITLE_CHARS);
   if (!title) {
     throw new OrgDispatchValidationError('org_dispatch_invalid_request', 'title is required', 400);
   }
-  const fromUnitId = truncateOrgDispatchText(input.fromUnitId, ORG_DISPATCH_MAX_ID_CHARS);
-  const fromServerId = truncateOrgDispatchText(input.fromServerId, ORG_DISPATCH_MAX_ID_CHARS);
-  const fromSessionKey = truncateOrgDispatchText(input.fromSessionKey, ORG_DISPATCH_MAX_ID_CHARS);
-  const targetServerId = truncateOrgDispatchText(input.targetServerId, ORG_DISPATCH_MAX_ID_CHARS);
-  const targetSessionKey = truncateOrgDispatchText(input.targetSessionKey, ORG_DISPATCH_MAX_ID_CHARS);
+  const fromUnitId = optionalValidId(input.fromUnitId, 'fromUnitId');
+  const fromServerId = optionalValidId(input.fromServerId, 'fromServerId');
+  const fromSessionKey = optionalValidId(input.fromSessionKey, 'fromSessionKey');
+  const targetServerId = optionalValidId(input.targetServerId, 'targetServerId');
+  const targetSessionKey = optionalValidId(input.targetSessionKey, 'targetSessionKey');
   const summary = truncateOrgDispatchText(input.summary, ORG_DISPATCH_MAX_SUMMARY_CHARS);
-  const taskId = truncateOrgDispatchText(input.taskId, ORG_DISPATCH_MAX_ID_CHARS);
+  const taskId = optionalValidId(input.taskId, 'taskId');
   const now = input.now ?? Date.now();
   const id = `odisp_${randomUUID().replace(/-/g, '')}`;
 
@@ -153,23 +193,23 @@ export async function createOrReuseOrgDispatch(
   );
 
   if (inserted) {
-    const enriched = await getEnrichedDispatch(db, input.userId, dispatchId, targetUnitId);
+    const enriched = await getOrgDispatchByKey(db, input.userId, dispatchId, targetUnitId);
     return { dispatch: enriched ?? mapRow(inserted), reused: false };
   }
 
   // Reuse existing row idempotently (even if the department head changed before retry).
-  const existing = await getEnrichedDispatch(db, input.userId, dispatchId, targetUnitId);
+  const existing = await getOrgDispatchByKey(db, input.userId, dispatchId, targetUnitId);
   if (!existing) {
     throw new OrgDispatchValidationError('org_dispatch_not_found', 'Dispatch row disappeared during reuse', 404);
   }
   return { dispatch: existing, reused: true };
 }
 
-async function getEnrichedDispatch(
+export async function getOrgDispatchByKey(
   db: Database,
   userId: string,
   dispatchId: string,
-  targetUnitId?: string | null,
+  targetUnitId: string,
 ): Promise<OrgDispatchRecord | null> {
   const row = await db.queryOne<RawOrgDispatchRow>(
     `SELECT d.*,
@@ -180,12 +220,57 @@ async function getEnrichedDispatch(
        LEFT JOIN org_units tu ON tu.id = d.target_unit_id AND tu.user_id = d.user_id
       WHERE d.user_id = $1
         AND d.dispatch_id = $2
-        ${targetUnitId ? 'AND d.target_unit_id = $3' : ''}
-      ORDER BY d.updated_at DESC
+        AND d.target_unit_id = $3
       LIMIT 1`,
-    targetUnitId ? [userId, dispatchId, targetUnitId] : [userId, dispatchId],
+    [userId, dispatchId, targetUnitId],
   );
   return row ? mapRow(row) : null;
+}
+
+export async function markOrgDispatchDeliveredWithMeta(
+  db: Database,
+  input: {
+    userId: string;
+    dispatchId: unknown;
+    targetUnitId?: unknown;
+    targetServerId?: unknown;
+    targetSessionKey?: unknown;
+    now?: number;
+  },
+): Promise<{ dispatch: OrgDispatchRecord; changed: boolean }> {
+  const dispatchId = requireValidId(input.dispatchId, 'dispatchId');
+  const targetUnitId = await resolveUniqueTargetUnitId(db, input.userId, dispatchId, input.targetUnitId);
+  const targetServerId = optionalValidId(input.targetServerId, 'targetServerId');
+  const targetSessionKey = optionalValidId(input.targetSessionKey, 'targetSessionKey');
+  const now = input.now ?? Date.now();
+
+  // Only the first valid delivery while status='dispatched' locks delivered_at and executor coordinates.
+  // Duplicate or late ACKs on already-delivered or terminal rows return the existing row unchanged.
+  const updated = await db.queryOne<RawOrgDispatchRow>(
+    `UPDATE org_dispatches
+        SET delivered_at = $4,
+            target_server_id = COALESCE($5, target_server_id),
+            target_session_key = COALESCE($6, target_session_key),
+            updated_at = GREATEST(updated_at, $4)
+      WHERE user_id = $1
+        AND dispatch_id = $2
+        AND target_unit_id = $3
+        AND status = 'dispatched'
+        AND delivered_at IS NULL
+      RETURNING *`,
+    [input.userId, dispatchId, targetUnitId, now, targetServerId, targetSessionKey],
+  );
+  if (updated) {
+    return {
+      dispatch: (await getOrgDispatchByKey(db, input.userId, dispatchId, targetUnitId)) ?? mapRow(updated),
+      changed: true,
+    };
+  }
+  const existing = await getOrgDispatchByKey(db, input.userId, dispatchId, targetUnitId);
+  if (!existing) {
+    throw new OrgDispatchValidationError('org_dispatch_not_found', `Dispatch not found: ${dispatchId}`, 404);
+  }
+  return { dispatch: existing, changed: false };
 }
 
 export async function markOrgDispatchDelivered(
@@ -199,30 +284,96 @@ export async function markOrgDispatchDelivered(
     now?: number;
   },
 ): Promise<OrgDispatchRecord> {
-  const dispatchId = requireCleanId(input.dispatchId, 'dispatchId');
-  const targetUnitId = truncateOrgDispatchText(input.targetUnitId, ORG_DISPATCH_MAX_ID_CHARS);
-  const targetServerId = truncateOrgDispatchText(input.targetServerId, ORG_DISPATCH_MAX_ID_CHARS);
-  const targetSessionKey = truncateOrgDispatchText(input.targetSessionKey, ORG_DISPATCH_MAX_ID_CHARS);
+  const { dispatch } = await markOrgDispatchDeliveredWithMeta(db, input);
+  return dispatch;
+}
+
+export async function updateOrgDispatchOutcomeWithMeta(
+  db: Database,
+  input: {
+    userId: string;
+    dispatchId: unknown;
+    targetUnitId?: unknown;
+    status?: unknown;
+    resultSummary?: unknown;
+    taskId?: unknown;
+    needsDecision?: unknown;
+    now?: number;
+  },
+): Promise<{ dispatch: OrgDispatchRecord; changed: boolean }> {
+  const dispatchId = requireValidId(input.dispatchId, 'dispatchId');
+  const targetUnitId = await resolveUniqueTargetUnitId(db, input.userId, dispatchId, input.targetUnitId);
+
+  const hasStatus = input.status !== undefined && input.status !== null;
+  let statusValue: OrgDispatchStatus = ORG_DISPATCH_STATUS.DISPATCHED;
+  if (hasStatus) {
+    if (!isOrgDispatchStatus(input.status)) {
+      throw new OrgDispatchValidationError(
+        'org_dispatch_invalid_status',
+        'status must be dispatched, completed, or cancelled',
+        400,
+      );
+    }
+    statusValue = input.status;
+  }
+  const hasResultSummary = input.resultSummary !== undefined;
+  const resultSummaryValue = hasResultSummary
+    ? truncateOrgDispatchText(input.resultSummary, ORG_DISPATCH_MAX_SUMMARY_CHARS)
+    : null;
+  const hasTaskId = input.taskId !== undefined;
+  const taskIdValue = hasTaskId ? optionalValidId(input.taskId, 'taskId') : null;
+  const hasNeedsDecision = typeof input.needsDecision === 'boolean';
+  const needsDecisionValue = hasNeedsDecision ? (input.needsDecision as boolean) : false;
   const now = input.now ?? Date.now();
 
+  // Atomic field-presence UPDATE prevents concurrent PATCH calls from clobbering
+  // unrelated columns while guaranteeing monotonic terminal state transitions.
   const updated = await db.queryOne<RawOrgDispatchRow>(
     `UPDATE org_dispatches
-        SET delivered_at = COALESCE(delivered_at, $3),
-            target_server_id = COALESCE($4, target_server_id),
-            target_session_key = COALESCE($5, target_session_key),
-            updated_at = GREATEST(updated_at, $3)
+        SET status = CASE WHEN $4 THEN $5 ELSE status END,
+            result_summary = CASE WHEN $6 THEN $7 ELSE result_summary END,
+            task_id = CASE WHEN $8 THEN $9 ELSE task_id END,
+            needs_decision = CASE
+              WHEN (CASE WHEN $4 THEN $5 ELSE status END) IN ('completed', 'cancelled') THEN FALSE
+              WHEN $10 THEN $11
+              ELSE needs_decision
+            END,
+            completed_at = CASE
+              WHEN (CASE WHEN $4 THEN $5 ELSE status END) IN ('completed', 'cancelled') THEN COALESCE(completed_at, $12)
+              ELSE completed_at
+            END,
+            updated_at = GREATEST(updated_at, $12)
       WHERE user_id = $1
         AND dispatch_id = $2
-        ${targetUnitId ? 'AND target_unit_id = $6' : ''}
+        AND target_unit_id = $3
+        AND status = 'dispatched'
       RETURNING *`,
-    targetUnitId
-      ? [input.userId, dispatchId, now, targetServerId, targetSessionKey, targetUnitId]
-      : [input.userId, dispatchId, now, targetServerId, targetSessionKey],
+    [
+      input.userId,
+      dispatchId,
+      targetUnitId,
+      hasStatus,
+      statusValue,
+      hasResultSummary,
+      resultSummaryValue,
+      hasTaskId,
+      taskIdValue,
+      hasNeedsDecision,
+      needsDecisionValue,
+      now,
+    ],
   );
-  if (!updated) {
+  if (updated) {
+    return {
+      dispatch: (await getOrgDispatchByKey(db, input.userId, dispatchId, targetUnitId)) ?? mapRow(updated),
+      changed: true,
+    };
+  }
+  const existing = await getOrgDispatchByKey(db, input.userId, dispatchId, targetUnitId);
+  if (!existing) {
     throw new OrgDispatchValidationError('org_dispatch_not_found', `Dispatch not found: ${dispatchId}`, 404);
   }
-  return (await getEnrichedDispatch(db, input.userId, dispatchId, updated.target_unit_id)) ?? mapRow(updated);
+  return { dispatch: existing, changed: false };
 }
 
 export async function updateOrgDispatchOutcome(
@@ -238,75 +389,8 @@ export async function updateOrgDispatchOutcome(
     now?: number;
   },
 ): Promise<OrgDispatchRecord> {
-  const dispatchId = requireCleanId(input.dispatchId, 'dispatchId');
-  const targetUnitId = truncateOrgDispatchText(input.targetUnitId, ORG_DISPATCH_MAX_ID_CHARS);
-  const existing = await getEnrichedDispatch(db, input.userId, dispatchId, targetUnitId);
-  if (!existing) {
-    throw new OrgDispatchValidationError('org_dispatch_not_found', `Dispatch not found: ${dispatchId}`, 404);
-  }
-
-  let requestedStatus: OrgDispatchStatus = existing.status;
-  if (input.status !== undefined && input.status !== null) {
-    if (!isOrgDispatchStatus(input.status)) {
-      throw new OrgDispatchValidationError(
-        'org_dispatch_invalid_status',
-        'status must be dispatched, completed, or cancelled',
-        400,
-      );
-    }
-    requestedStatus = input.status;
-  }
-
-  // Monotonic terminal protection: completed/cancelled rows never regress or flip terminal states.
-  const effectiveStatus = isOrgDispatchTerminalStatus(existing.status)
-    ? existing.status
-    : requestedStatus;
-  const becomingTerminal = !isOrgDispatchTerminalStatus(existing.status)
-    && isOrgDispatchTerminalStatus(effectiveStatus);
-  const now = input.now ?? Date.now();
-  const resultSummary = input.resultSummary !== undefined
-    ? truncateOrgDispatchText(input.resultSummary, ORG_DISPATCH_MAX_SUMMARY_CHARS)
-    : existing.resultSummary;
-  const taskId = input.taskId !== undefined
-    ? truncateOrgDispatchText(input.taskId, ORG_DISPATCH_MAX_ID_CHARS)
-    : existing.taskId;
-  const needsDecision = isOrgDispatchTerminalStatus(effectiveStatus)
-    ? false
-    : (typeof input.needsDecision === 'boolean' ? input.needsDecision : Boolean(existing.needsDecision));
-
-  if (isOrgDispatchTerminalStatus(existing.status)) {
-    return existing;
-  }
-
-  const updated = await db.queryOne<RawOrgDispatchRow>(
-    `UPDATE org_dispatches
-        SET status = $4,
-            result_summary = $5,
-            task_id = $6,
-            needs_decision = $7,
-            completed_at = CASE WHEN $8 THEN COALESCE(completed_at, $9) ELSE completed_at END,
-            updated_at = GREATEST(updated_at, $9)
-      WHERE user_id = $1
-        AND dispatch_id = $2
-        AND target_unit_id = $3
-        AND status = 'dispatched'
-      RETURNING *`,
-    [
-      input.userId,
-      dispatchId,
-      existing.targetUnitId,
-      effectiveStatus,
-      resultSummary,
-      taskId,
-      needsDecision,
-      becomingTerminal,
-      now,
-    ],
-  );
-  if (!updated) {
-    return (await getEnrichedDispatch(db, input.userId, dispatchId, existing.targetUnitId)) ?? existing;
-  }
-  return (await getEnrichedDispatch(db, input.userId, dispatchId, existing.targetUnitId)) ?? mapRow(updated);
+  const { dispatch } = await updateOrgDispatchOutcomeWithMeta(db, input);
+  return dispatch;
 }
 
 export async function listOrgDispatches(
@@ -336,17 +420,17 @@ export async function listOrgDispatches(
     conditions.push(`d.status = $${idx++}`);
     params.push(cleanStatus);
   }
-  const targetUnitId = truncateOrgDispatchText(input.targetUnitId, ORG_DISPATCH_MAX_ID_CHARS);
+  const targetUnitId = optionalValidId(input.targetUnitId, 'targetUnitId');
   if (targetUnitId) {
     conditions.push(`d.target_unit_id = $${idx++}`);
     params.push(targetUnitId);
   }
-  const fromUnitId = truncateOrgDispatchText(input.fromUnitId, ORG_DISPATCH_MAX_ID_CHARS);
+  const fromUnitId = optionalValidId(input.fromUnitId, 'fromUnitId');
   if (fromUnitId) {
     conditions.push(`d.from_unit_id = $${idx++}`);
     params.push(fromUnitId);
   }
-  const dispatchId = truncateOrgDispatchText(input.dispatchId, ORG_DISPATCH_MAX_ID_CHARS);
+  const dispatchId = optionalValidId(input.dispatchId, 'dispatchId');
   if (dispatchId) {
     conditions.push(`d.dispatch_id = $${idx++}`);
     params.push(dispatchId);

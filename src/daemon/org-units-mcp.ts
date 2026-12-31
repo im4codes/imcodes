@@ -13,6 +13,7 @@ import {
   ORG_UNIT_MCP_TOOL,
   ORG_UNIT_NAME_MAX_CHARS,
   ORG_UNIT_IDEMPOTENCY_KEY_MAX_CHARS,
+  type OrgUnitTreeSnapshot,
 } from '../../shared/org-units.js';
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
 import { sanitizeMcpErrorMessage } from '../../shared/mcp-error-sanitize.js';
@@ -43,6 +44,21 @@ export interface OrgUnitsClientOptions {
   fetchImpl?: typeof fetch;
   loadSharedMachineAuthority?: () => Promise<string | null>;
   refreshSharedMachineAuthority?: RefreshSharedMachineAuthorityFn;
+  callerSessionName?: string;
+  resolveLocalOrgUnitsSnapshot?: () => OrgUnitTreeSnapshot | null;
+  deliverLocalMessage?: (req: {
+    target: string;
+    message: string;
+    idempotencyKey: string;
+  }) => Promise<{ ok: boolean; status?: string; error?: string }>;
+  deliverCollabMessage?: (req: {
+    targetServer: string;
+    targetServerId?: string;
+    targetSession: string;
+    message: string;
+    idempotencyKey: string;
+  }) => Promise<{ ok: boolean; status?: string; error?: string }>;
+  autoDeliver?: boolean;
 }
 
 export interface OrgUnitsMcpToolDeps {
@@ -297,28 +313,41 @@ export async function invokeOrgUnitsManage(
       return orgUnitsHttpRequest('POST', ORG_UNIT_BATCH_INIT_API_PATH, { nodes: args.nodes }, options);
     }
     case ORG_UNIT_MCP_ACTIONS.DISPATCH_TASK: {
-      const merged = { ...(args.dispatch && typeof args.dispatch === 'object' ? args.dispatch as Record<string, unknown> : {}), ...args };
-      return dispatchOrgTask(merged, options);
+      return dispatchOrgTask(mergeDispatchArgs(args), options);
     }
     case ORG_UNIT_MCP_ACTIONS.REPORT_DISPATCH: {
-      const merged = { ...(args.dispatch && typeof args.dispatch === 'object' ? args.dispatch as Record<string, unknown> : {}), ...args };
-      return reportOrgDispatch(merged, options);
+      return reportOrgDispatch(mergeDispatchArgs(args), options);
     }
     case ORG_UNIT_MCP_ACTIONS.LIST_DISPATCHES: {
-      const merged = { ...(args.dispatch && typeof args.dispatch === 'object' ? args.dispatch as Record<string, unknown> : {}), ...args };
-      return listOrgDispatchesFromDaemon(merged, options);
+      return listOrgDispatchesFromDaemon(mergeDispatchArgs(args), options);
     }
     default:
       return validationError(`Unsupported action: ${String(action)}`);
   }
 }
 
+function mergeDispatchArgs(args: Record<string, unknown>): Record<string, unknown> {
+  const merged: Record<string, unknown> = {};
+  if (args.dispatch && typeof args.dispatch === 'object' && !Array.isArray(args.dispatch)) {
+    for (const [k, v] of Object.entries(args.dispatch as Record<string, unknown>)) {
+      if (v !== undefined) merged[k] = v;
+    }
+  }
+  for (const [k, v] of Object.entries(args)) {
+    if (k !== 'dispatch' && v !== undefined) merged[k] = v;
+  }
+  return merged;
+}
+
 export function registerOrgUnitsMcpTool(
   server: McpServer,
-  _caller: McpRuntimeCaller,
+  caller: McpRuntimeCaller,
   deps: OrgUnitsMcpToolDeps = {},
 ): Array<[string, RegisteredTool]> {
-  const options = deps.orgUnitsClientOptions ?? {};
+  const options: OrgUnitsClientOptions = {
+    ...(deps.orgUnitsClientOptions ?? {}),
+    callerSessionName: deps.orgUnitsClientOptions?.callerSessionName ?? caller.sessionName ?? undefined,
+  };
   const tool = server.registerTool(
     ORG_UNIT_MCP_TOOL,
     {

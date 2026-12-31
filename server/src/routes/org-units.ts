@@ -57,13 +57,21 @@ function handleOrgUnitError(c: Context, err: unknown): Response {
   throw err;
 }
 
-async function notifyOrgUnits(db: Database, userId: string, snapshot: OrgUnitTreeSnapshot): Promise<void> {
-  try {
-    const effective = await resolveEffectiveOrgUnitTreeSnapshot(db, userId, snapshot);
-    fanoutOrgUnitsSnapshot(userId, effective);
-  } catch {
-    // Best-effort live push; PG NOTIFY and daemon connect sync catch up.
+async function resolveWriteSnapshot(
+  db: Database,
+  userId: string,
+  snapshot: OrgUnitTreeSnapshot,
+  broadcast: boolean,
+): Promise<OrgUnitTreeSnapshot> {
+  const effective = await resolveEffectiveOrgUnitTreeSnapshot(db, userId, snapshot);
+  if (broadcast) {
+    try {
+      fanoutOrgUnitsSnapshot(userId, effective);
+    } catch {
+      // Best-effort live push; PG NOTIFY and daemon connect sync catch up.
+    }
   }
+  return effective;
 }
 
 orgUnitsRoutes.use('*', requireAuth());
@@ -95,10 +103,13 @@ orgUnitsRoutes.post('/', async (c) => {
       identityContent: body.identityContent,
       ...(body.idempotencyKey !== undefined ? { idempotencyKey: body.idempotencyKey } : {}),
     });
-    if (!result.idempotentReused) {
-      await notifyOrgUnits(c.env.DB, actor.userId, result.snapshot);
-    }
-    return c.json(result, result.idempotentReused ? 200 : 201);
+    const effectiveSnapshot = await resolveWriteSnapshot(
+      c.env.DB,
+      actor.userId,
+      result.snapshot,
+      !result.idempotentReused,
+    );
+    return c.json({ ...result, snapshot: effectiveSnapshot }, result.idempotentReused ? 200 : 201);
   } catch (err) {
     return handleOrgUnitError(c, err);
   }
@@ -124,8 +135,8 @@ orgUnitsRoutes.put(ORG_UNIT_BINDINGS_SUBPATH, async (c) => {
       targetKey: body.targetKey,
       unitId: body.unitId,
     });
-    await notifyOrgUnits(c.env.DB, actor.userId, result.snapshot);
-    return c.json(result);
+    const effectiveSnapshot = await resolveWriteSnapshot(c.env.DB, actor.userId, result.snapshot, true);
+    return c.json({ ...result, snapshot: effectiveSnapshot });
   } catch (err) {
     return handleOrgUnitError(c, err);
   }
@@ -143,8 +154,8 @@ orgUnitsRoutes.post(ORG_UNIT_BATCH_INIT_SUBPATH, async (c) => {
       userId: actor.userId,
       nodes: body.nodes as OrgUnitBatchInitNodeInput[],
     });
-    await notifyOrgUnits(c.env.DB, actor.userId, result.snapshot);
-    return c.json(result, 201);
+    const effectiveSnapshot = await resolveWriteSnapshot(c.env.DB, actor.userId, result.snapshot, true);
+    return c.json({ ...result, snapshot: effectiveSnapshot }, 201);
   } catch (err) {
     return handleOrgUnitError(c, err);
   }
@@ -172,8 +183,8 @@ orgUnitsRoutes.patch('/:id', async (c) => {
       ...(Object.prototype.hasOwnProperty.call(body, 'headSessionKey') ? { headSessionKey: body.headSessionKey } : {}),
       ...(Object.prototype.hasOwnProperty.call(body, 'identityContent') ? { identityContent: body.identityContent } : {}),
     });
-    await notifyOrgUnits(c.env.DB, actor.userId, result.snapshot);
-    return c.json(result);
+    const effectiveSnapshot = await resolveWriteSnapshot(c.env.DB, actor.userId, result.snapshot, true);
+    return c.json({ ...result, snapshot: effectiveSnapshot });
   } catch (err) {
     return handleOrgUnitError(c, err);
   }
@@ -191,8 +202,8 @@ orgUnitsRoutes.delete('/:id', async (c) => {
       unitId,
       mode: modeParam,
     });
-    await notifyOrgUnits(c.env.DB, actor.userId, result.snapshot);
-    return c.json(result);
+    const effectiveSnapshot = await resolveWriteSnapshot(c.env.DB, actor.userId, result.snapshot, true);
+    return c.json({ ...result, snapshot: effectiveSnapshot });
   } catch (err) {
     return handleOrgUnitError(c, err);
   }
