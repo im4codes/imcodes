@@ -1744,26 +1744,35 @@ export function resolvePcAppPhysicalFallbackDeviceId(
 
   const excludedPc = pcDevices.find((d) => d.uid === excludedPcUid);
   const excludedTargetName = excludedPc?.name.trim().toLowerCase() ?? '';
-  if (options?.sameNamePhysicalOnly) {
-    if (!excludedTargetName) return undefined;
-    const sameNameGroup = pcDevices.filter(
-      (d) => d.name.trim().toLowerCase() === excludedTargetName,
-    );
-    if (sameNameGroup.length < 2 || !sameNameGroup.every(isSafePhysicalPcAppMic)) {
-      return undefined;
-    }
+  const excludedSameNameGroup = excludedTargetName
+    ? pcDevices.filter((d) => d.name.trim().toLowerCase() === excludedTargetName)
+    : [];
+  const hasSafeSameNameGroup = excludedSameNameGroup.length > 1
+    && excludedSameNameGroup.every(isSafePhysicalPcAppMic);
+  if (options?.sameNamePhysicalOnly && !hasSafeSameNameGroup) {
+    return undefined;
   }
+
+  const isSameNameSibling = (d: PcAppMicDeviceInfo): boolean => (
+    hasSafeSameNameGroup && d.name.trim().toLowerCase() === excludedTargetName
+  );
 
   const candidates = pcDevices
     .filter((d) => {
       if (!d.uid || d.uid === excludedPcUid) return false;
       if (!isSafePhysicalPcAppMic(d)) return false;
-      if (options?.sameNamePhysicalOnly && d.name.trim().toLowerCase() !== excludedTargetName) {
+      if (options?.sameNamePhysicalOnly && !isSameNameSibling(d)) {
         return false;
       }
       return true;
     })
-    .sort((a, b) => Number(Boolean(b.isDefault)) - Number(Boolean(a.isDefault)));
+    .sort((a, b) => {
+      // Prefer verified safe same-name siblings before unrelated mics (even if
+      // an unrelated third mic is currently the OS default or listed earlier).
+      const sameNameDiff = Number(isSameNameSibling(b)) - Number(isSameNameSibling(a));
+      if (sameNameDiff !== 0) return sameNameDiff;
+      return Number(Boolean(b.isDefault)) - Number(Boolean(a.isDefault));
+    });
   for (const candidate of candidates) {
     const matched = matchPcAppMicDeviceDetailed(
       candidate.uid,

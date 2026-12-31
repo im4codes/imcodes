@@ -471,6 +471,37 @@ describe('remote-voice dual identical physical mic matching', () => {
       { kind: 'audioinput', deviceId: 'lg-browser-2', label: 'LG UltraFine Display Audio', groupId: 'grp-shared' },
     ];
     expect(resolvePcAppPhysicalFallbackDeviceId('default', LG_UID_DEFAULT, M3_PC_DEVICES, sharedGroupBrowser)).toBe('lg-browser-1');
+
+    // First failover MUST prefer safe same-name LG sibling over an unrelated third desktop mic,
+    // even when the third mic is OS default or ordered between/before the two LGs.
+    const withThirdDefaultDesktop: PcAppMicDeviceInfo[] = [
+      { uid: LG_UID_DEFAULT, name: 'LG UltraFine Display Audio', transport: 'usb', isDefault: false, isPhysical: true, clamshellClosed: true },
+      { uid: 'uid-desk', name: 'Desk USB Mic', transport: 'usb', isDefault: true, isPhysical: true, clamshellClosed: true },
+      { uid: LG_UID_TWIN, name: 'LG UltraFine Display Audio', transport: 'usb', isDefault: false, isPhysical: true, clamshellClosed: true },
+    ];
+    const withThirdDesktopBrowser: BrowserMicDeviceInfo[] = [
+      { kind: 'audioinput', deviceId: 'default', label: 'Default - Desk USB Mic', groupId: 'grp-desk' },
+      { kind: 'audioinput', deviceId: 'lg-browser-1', label: 'LG UltraFine Display Audio', groupId: 'grp-lg-1' },
+      { kind: 'audioinput', deviceId: 'desk-browser', label: 'Desk USB Mic', groupId: 'grp-desk' },
+      { kind: 'audioinput', deviceId: 'lg-browser-2', label: 'LG UltraFine Display Audio', groupId: 'grp-lg-2' },
+    ];
+    expect(resolvePcAppPhysicalFallbackDeviceId('lg-browser-1', LG_UID_DEFAULT, withThirdDefaultDesktop, withThirdDesktopBrowser)).toBe('lg-browser-2');
+
+    // Shared groupId with third desktop mic ordered between the two LGs:
+    const sharedWithMiddleDesktopBrowser: BrowserMicDeviceInfo[] = [
+      { kind: 'audioinput', deviceId: 'default', label: 'Default - LG UltraFine Display Audio', groupId: 'grp-shared' },
+      { kind: 'audioinput', deviceId: 'lg-browser-1', label: 'LG UltraFine Display Audio', groupId: 'grp-shared' },
+      { kind: 'audioinput', deviceId: 'desk-browser', label: 'Desk USB Mic', groupId: 'grp-desk' },
+      { kind: 'audioinput', deviceId: 'lg-browser-2', label: 'LG UltraFine Display Audio', groupId: 'grp-shared' },
+    ];
+    expect(resolvePcAppPhysicalFallbackDeviceId('default', LG_UID_DEFAULT, withThirdDefaultDesktop, sharedWithMiddleDesktopBrowser)).toBe('lg-browser-1');
+    expect(resolvePcAppPhysicalFallbackDeviceId(
+      'lg-browser-1',
+      LG_UID_DEFAULT,
+      withThirdDefaultDesktop,
+      sharedWithMiddleDesktopBrowser,
+      { excludedBrowserDeviceIds: new Set(['default', 'lg-browser-1']) },
+    )).toBe('lg-browser-2');
   });
 
   it('rejects explicitly restricted single-candidate mics and empty-label default whose groupId belongs to a restricted device', () => {
