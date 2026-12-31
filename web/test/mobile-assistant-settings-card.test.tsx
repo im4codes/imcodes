@@ -2,7 +2,8 @@
  * @vitest-environment jsdom
  */
 import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { cleanup, render, fireEvent, waitFor } from '@testing-library/preact';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MOBILE_ASSISTANT_CAPABILITY_LIST } from '@shared/mobile-assistant.js';
@@ -20,6 +21,8 @@ vi.mock('react-i18next', () => ({
 
 import { MobileAssistantSettingsCard } from '../src/components/MobileAssistantSettingsCard.js';
 import { resetMobileAssistantBridgeForTests } from '../src/mobile-assistant-bridge.js';
+
+const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 
 describe('MobileAssistantSettingsCard', () => {
   const originalCapacitor = (globalThis as Record<string, unknown>).Capacitor;
@@ -203,7 +206,7 @@ describe('MobileAssistantSettingsCard', () => {
   it('ships complete mobile_assistant keys across all 7 locales', () => {
     const locales = ['en', 'zh-CN', 'zh-TW', 'es', 'ru', 'ja', 'ko'];
     const readKeys = (locale: string): string[] => {
-      const raw = JSON.parse(readFileSync(resolve(`src/i18n/locales/${locale}.json`), 'utf8')) as {
+      const raw = JSON.parse(readFileSync(resolve(TEST_DIR, '../src/i18n/locales', `${locale}.json`), 'utf8')) as {
         mobile_assistant?: Record<string, unknown>;
       };
       expect(raw.mobile_assistant, `missing mobile_assistant in ${locale}`).toBeTruthy();

@@ -607,4 +607,59 @@ describe('cloud-docs-reference helpers', () => {
     expect(manySegs).toHaveLength(2);
     expect(manySegs[1]).toMatchObject({ type: 'cloud_doc', docId: 'cdoc_many1', label: 'ok.md' });
   });
+
+  it('preserves exact semantics for repeated prefixes, missing pipe, >300-char padded names, and nested prefix names', () => {
+    // 1. Repeated prefixes before a valid tag
+    const repeatedThenValid = `${'[CloudDoc: '.repeat(10_000)}[CloudDoc: a.pdf | id=cdoc_1]`;
+    const t0 = performance.now();
+    const segs1 = splitTextByCloudDocQuoteTags(repeatedThenValid);
+    expect(performance.now() - t0).toBeLessThan(50);
+    expect(segs1).toHaveLength(2);
+    expect(segs1[1]).toMatchObject({
+      type: 'cloud_doc',
+      docId: 'cdoc_1',
+      label: `${'[CloudDoc: '.repeat(26)}a.pdf`,
+    });
+
+    // 2. Completely without any `|`
+    const noPipe = '[CloudDoc: '.repeat(10_000);
+    const t1 = performance.now();
+    expect(splitTextByCloudDocQuoteTags(noPipe)).toEqual([
+      { type: 'text', value: noPipe, start: 0, end: noPipe.length },
+    ]);
+    expect(performance.now() - t1).toBeLessThan(50);
+
+    // 3. Exact 300-char name with trailing whitespace before `|` matches; 301-char name fails
+    const name300 = 'a'.repeat(300);
+    const padded300 = `[CloudDoc: ${name300}${' '.repeat(50)}| id=cdoc_2]`;
+    expect(splitTextByCloudDocQuoteTags(padded300)).toEqual([
+      {
+        type: 'cloud_doc',
+        value: padded300,
+        start: 0,
+        end: padded300.length,
+        docId: 'cdoc_2',
+        label: name300,
+        kind: 'quote',
+      },
+    ]);
+    const padded301 = `[CloudDoc: ${'a'.repeat(301)}${' '.repeat(50)}| id=cdoc_2]`;
+    expect(splitTextByCloudDocQuoteTags(padded301)).toEqual([
+      { type: 'text', value: padded301, start: 0, end: padded301.length },
+    ]);
+
+    // 4. Nested `[CloudDoc: ` inside name followed immediately by `| id=cdoc_3]`
+    const nestedName = '[CloudDoc: prefix [CloudDoc: inner | id=cdoc_3]';
+    expect(splitTextByCloudDocQuoteTags(nestedName)).toEqual([
+      {
+        type: 'cloud_doc',
+        value: nestedName,
+        start: 0,
+        end: nestedName.length,
+        docId: 'cdoc_3',
+        label: 'prefix [CloudDoc: inner',
+        kind: 'quote',
+      },
+    ]);
+  });
 });

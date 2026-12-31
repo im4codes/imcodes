@@ -10,6 +10,10 @@ const ok = (id, result = {}) => send({ id, result });
 const error = (id, message) => send({ id, error: { code: -32602, message } });
 const note = (sessionId, update) => send({ method: 'session/update', params: { sessionId, update } });
 const record = data => { if (logPath) fs.appendFileSync(logPath, JSON.stringify(data) + '\n'); };
+const writeStderrThen = (payload, done) => {
+  if (!payload) return done();
+  process.stderr.write(payload, () => setTimeout(done, 15));
+};
 if (process.argv.includes('--help')) { console.log('Usage: agy'); process.exit(0); }
 if (process.argv.includes('--version')) { console.log(process.env.AGY_ACP_FIXTURE_VERSION || '1.5.4'); process.exit(0); }
 const models = scenario === 'legacy-flash-default'
@@ -126,17 +130,16 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
           setTimeout(respondNew, 10);
           return;
         }
-        if (process.env.AGY_ACP_FIXTURE_STDERR_ON_NEW) {
-          process.stderr.write(process.env.AGY_ACP_FIXTURE_STDERR_ON_NEW);
-        }
-        if (process.env.AGY_ACP_FIXTURE_OMIT_MODELS === '1' && scenario === 'empty-catalog-always') {
-          return ok(req.id, { sessionId });
-        }
-        const sessionModels = scenario === 'empty-catalog-always'
-          || (scenario === 'empty-catalog-once' && !(logPath && fs.existsSync(logPath + '.empty-catalog-retried')))
-          ? { availableModels: [] }
-          : models;
-        ok(req.id, { sessionId, models: sessionModels });
+        return writeStderrThen(process.env.AGY_ACP_FIXTURE_STDERR_ON_NEW, () => {
+          if (process.env.AGY_ACP_FIXTURE_OMIT_MODELS === '1' && scenario === 'empty-catalog-always') {
+            return ok(req.id, { sessionId });
+          }
+          const sessionModels = scenario === 'empty-catalog-always'
+            || (scenario === 'empty-catalog-once' && !(logPath && fs.existsSync(logPath + '.empty-catalog-retried')))
+            ? { availableModels: [] }
+            : models;
+          ok(req.id, { sessionId, models: sessionModels });
+        });
       };
       return setTimeout(respondNew, scenario === 'late-new' ? 150 : 0);
     }
@@ -169,18 +172,17 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
           }, chunks.length * 10 + 10);
           return;
         }
-        if (process.env.AGY_ACP_FIXTURE_STDERR_ON_RESUME) {
-          process.stderr.write(process.env.AGY_ACP_FIXTURE_STDERR_ON_RESUME);
-        }
-        if (scenario === 'resume-history') note(p.sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OLD_ERROR from history' } });
-        if (scenario === 'resume-empty-metadata') return ok(req.id, {});
-        if (process.env.AGY_ACP_FIXTURE_OMIT_MODELS === '1' && scenario === 'empty-catalog-always') {
-          return ok(req.id, { sessionId: p.sessionId });
-        }
-        const sessionModels = scenario === 'empty-catalog-always'
-          ? { availableModels: [] }
-          : models;
-        return ok(req.id, { sessionId: p.sessionId, models: sessionModels });
+        return writeStderrThen(process.env.AGY_ACP_FIXTURE_STDERR_ON_RESUME, () => {
+          if (scenario === 'resume-history') note(p.sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OLD_ERROR from history' } });
+          if (scenario === 'resume-empty-metadata') return ok(req.id, {});
+          if (process.env.AGY_ACP_FIXTURE_OMIT_MODELS === '1' && scenario === 'empty-catalog-always') {
+            return ok(req.id, { sessionId: p.sessionId });
+          }
+          const sessionModels = scenario === 'empty-catalog-always'
+            ? { availableModels: [] }
+            : models;
+          return ok(req.id, { sessionId: p.sessionId, models: sessionModels });
+        });
       };
       return respondResume();
     }
