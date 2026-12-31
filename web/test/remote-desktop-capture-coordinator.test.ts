@@ -2,9 +2,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   acquireRemoteDesktopCapture,
+  createRemoteDesktopCaptureController,
   isRemoteDesktopCaptureActive,
+  isRemoteDesktopControlSurfaceElement,
+  isRemoteDesktopImeInputElement,
   releaseRemoteDesktopCapture,
   resetRemoteDesktopCaptureForTests,
+  resolveFallbackChordModifiers,
   shouldCaptureRemoteDesktopForFocus,
   shouldForwardFallbackRemoteDesktopShortcut,
 } from '../src/remote-desktop-capture-coordinator.js';
@@ -191,5 +195,108 @@ describe('remote-desktop-capture-coordinator', () => {
       { key: 'r', code: 'KeyR', metaKey: true, ctrlKey: false, altKey: false, isComposing: true, target: toolbarBtn },
       opts,
     )).toBe(false);
+
+    // Already-claimed events (e.g. standalone tabPrev/tabNext) are ignored.
+    expect(shouldForwardFallbackRemoteDesktopShortcut(
+      { key: 'Tab', code: 'Tab', metaKey: false, ctrlKey: true, altKey: false, defaultPrevented: true, target: toolbarBtn },
+      opts,
+    )).toBe(false);
+
+    // When inputEnabled is false (connecting / switching display / view-only),
+    // protected chords on stage and RD IME MUST still be claimed to suppress local reload.
+    const rdIme = document.createElement('textarea');
+    rdIme.setAttribute('data-remote-desktop-ime-input', 'true');
+    panel.appendChild(rdIme);
+    expect(shouldForwardFallbackRemoteDesktopShortcut(
+      { key: 'r', code: 'KeyR', metaKey: false, ctrlKey: true, altKey: false, target: stage },
+      { ...opts, inputEnabled: false, activeElement: stage, imeEl: rdIme },
+    )).toBe(true);
+    expect(shouldForwardFallbackRemoteDesktopShortcut(
+      { key: 'r', code: 'KeyR', metaKey: false, ctrlKey: true, altKey: false, target: rdIme },
+      { ...opts, inputEnabled: false, activeElement: rdIme, imeEl: rdIme },
+    )).toBe(true);
+  });
+
+  it('recognizes marked RD IME textarea as remote surface without explicit imeEl ref', () => {
+    const panel = document.createElement('div');
+    panel.className = 'remote-desktop-panel';
+    const ime = document.createElement('textarea');
+    ime.className = 'remote-desktop-external-ime-input';
+    ime.setAttribute('data-remote-desktop-ime-input', 'true');
+    panel.appendChild(ime);
+    document.body.appendChild(panel);
+
+    const localTa = document.createElement('textarea');
+    document.body.appendChild(localTa);
+
+    expect(isRemoteDesktopImeInputElement(ime)).toBe(true);
+    expect(isRemoteDesktopControlSurfaceElement(ime)).toBe(true);
+    expect(isRemoteDesktopImeInputElement(localTa)).toBe(false);
+    expect(isRemoteDesktopControlSurfaceElement(localTa)).toBe(false);
+  });
+
+  it('resolves ordered fallback modifier keys for Windows/Linux/macOS target mappings', () => {
+    expect(resolveFallbackChordModifiers(
+      { ctrlKey: true, altKey: true, shiftKey: true, metaKey: false },
+      { appleController: false, targetPlatform: 'windows' },
+    )).toEqual([
+      { code: 'ControlLeft', key: 'Control' },
+      { code: 'AltLeft', key: 'Alt' },
+      { code: 'ShiftLeft', key: 'Shift' },
+    ]);
+    expect(resolveFallbackChordModifiers(
+      { ctrlKey: true, altKey: false, shiftKey: true, metaKey: false },
+      { appleController: false, targetPlatform: 'macos' },
+    )).toEqual([
+      { code: 'MetaLeft', key: 'Meta' },
+      { code: 'ShiftLeft', key: 'Shift' },
+    ]);
+    expect(resolveFallbackChordModifiers(
+      { ctrlKey: false, altKey: false, shiftKey: true, metaKey: true },
+      { appleController: true, targetPlatform: 'windows' },
+    )).toEqual([
+      { code: 'ShiftLeft', key: 'Shift' },
+    ]);
+  });
+
+  it('hands off capture between tabs inside createRemoteDesktopCaptureController without emitting false', () => {
+    const controller = createRemoteDesktopCaptureController();
+    const panelA = document.createElement('div');
+    panelA.className = 'remote-desktop-panel';
+    const panelB = document.createElement('div');
+    panelB.className = 'remote-desktop-panel';
+    document.body.append(panelA, panelB);
+
+    let activeTab: 'A' | 'B' = 'A';
+    const unregA = controller.registerPanel('A', () => ({
+      isSurfaceVisible: activeTab === 'A',
+      mobileTextOpen: false,
+      panelEl: panelA,
+      activeElement: document.body,
+      doc: document,
+    }));
+    const unregB = controller.registerPanel('B', () => ({
+      isSurfaceVisible: activeTab === 'B',
+      mobileTextOpen: false,
+      panelEl: panelB,
+      activeElement: document.body,
+      doc: document,
+    }));
+
+    controller.setActiveHost('A', false);
+    expect(setRemoteDesktopCapture.mock.calls).toEqual([[true]]);
+
+    // Atomic tab switch A -> B must emit zero `false` calls.
+    activeTab = 'B';
+    controller.setActiveHost('B', false);
+    expect(setRemoteDesktopCapture.mock.calls).toEqual([[true]]);
+
+    // Switching to minimized releases capture synchronously.
+    controller.setActiveHost('B', true);
+    expect(setRemoteDesktopCapture.mock.calls).toEqual([[true], [false]]);
+
+    unregA();
+    unregB();
+    controller.dispose();
   });
 });

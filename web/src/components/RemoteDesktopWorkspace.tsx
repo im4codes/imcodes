@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import type { MachineListItem } from '../api/machines.js';
 import type { CloudDocQuoteTarget } from '../cloud-docs-reference.js';
@@ -42,6 +42,10 @@ import { ControlledNodeMachineMenu } from './ControlledNodeMachineMenu.js';
 import { CloudDocsMainChatFloat, type CloudDocsMainChatContext } from './CloudDocsMainChatFloat.js';
 import { RemoteDesktopMenuBarRestoreButton } from './RemoteDesktopMenuBarControls.js';
 import { REMOTE_DESKTOP_OVERLAY_CLASS } from '../remote-desktop-pointer-overlay.js';
+import {
+  createRemoteDesktopCaptureController,
+  registerStandaloneTabShortcutMatcher,
+} from '../remote-desktop-capture-coordinator.js';
 import { isMobileKeyboardInputTarget } from '../mobile-keyboard.js';
 import { isMobileDevice, subscribeDeviceLayoutChange } from '../mobile-device.js';
 import { getActiveCssZoom } from '../ui-scale.js';
@@ -232,6 +236,13 @@ export function RemoteDesktopWorkspace({
   const activeHost = state.activeTabId === REMOTE_DESKTOP_WALL_TAB_ID
     ? null
     : (hosts.find(({ hostKey }) => hostKey === state.activeTabId) ?? null);
+  const captureController = useMemo(() => createRemoteDesktopCaptureController(), []);
+  useLayoutEffect(() => {
+    captureController.setActiveHost(activeHost?.hostKey ?? null, minimized);
+  }, [activeHost?.hostKey, captureController, minimized]);
+  useEffect(() => () => {
+    captureController.dispose();
+  }, [captureController]);
   const activeRemoteDesktopQuote = useMemo<CloudDocQuoteTarget | null>(() => {
     if (!activeHost) return null;
     const { machine } = activeHost;
@@ -499,6 +510,7 @@ export function RemoteDesktopWorkspace({
           onClose={() => closeHost(hostKey)}
           onAuthorityLost={() => closeHost(hostKey)}
           onMobileKeyboardOpenChange={(open) => handleHostKeyboardOpenChange(hostKey, open)}
+          captureController={captureController}
         />
       ))}
       {mainChat && (
@@ -617,6 +629,18 @@ function StandaloneRemoteDesktopTabShortcuts({
     if (!enabled || typeof window === 'undefined') return;
     const suppressedKeyUpCodes = new Set<string>();
 
+    const matchesTabShortcut = (event: KeyboardEvent): boolean => {
+      if (event.defaultPrevented || isImeComposingKeyEvent(event)) return false;
+      const matched = matchNavigationShortcutBinding(event, slotsRef.current);
+      if (!matched || (matched.action !== 'tabPrev' && matched.action !== 'tabNext')) return false;
+      return canHandleStandaloneRemoteDesktopTabShortcut(event.target, document.activeElement, {
+        hasBlockingOverlay: pickerOpenRef.current,
+        isComposing: isImeComposingKeyEvent(event),
+      });
+    };
+
+    const unregisterMatcher = registerStandaloneTabShortcutMatcher(matchesTabShortcut);
+
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || isImeComposingKeyEvent(event)) return;
       const matched = matchNavigationShortcutBinding(event, slotsRef.current);
@@ -639,6 +663,7 @@ function StandaloneRemoteDesktopTabShortcuts({
         : (cycleOrderedId(ids, ids[currentIndex], step) ?? ids[0]);
 
       event.preventDefault();
+      event.stopImmediatePropagation?.();
       event.stopPropagation();
       if (event.code) {
         suppressedKeyUpCodes.add(event.code);
@@ -650,6 +675,7 @@ function StandaloneRemoteDesktopTabShortcuts({
     const onKeyUp = (event: KeyboardEvent) => {
       if (!event.code || !suppressedKeyUpCodes.delete(event.code)) return;
       event.preventDefault();
+      event.stopImmediatePropagation?.();
       event.stopPropagation();
     };
 
@@ -661,6 +687,7 @@ function StandaloneRemoteDesktopTabShortcuts({
     window.addEventListener('keyup', onKeyUp, true);
     window.addEventListener('blur', onBlur);
     return () => {
+      unregisterMatcher();
       suppressedKeyUpCodes.clear();
       window.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('keyup', onKeyUp, true);

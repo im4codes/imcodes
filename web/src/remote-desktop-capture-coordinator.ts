@@ -3,6 +3,11 @@ import { getPcAppBridge } from './native-platform.js';
 export const REMOTE_DESKTOP_CONTROL_SURFACE_SELECTOR =
   '.remote-desktop-panel, .remote-desktop-canvas, [data-remote-desktop-surface="true"]';
 
+export const REMOTE_DESKTOP_IME_INPUT_ATTR = 'data-remote-desktop-ime-input';
+
+export const REMOTE_DESKTOP_IME_INPUT_SELECTOR =
+  '[data-remote-desktop-ime-input="true"], .remote-desktop-external-ime-input';
+
 export const REMOTE_DESKTOP_WORKSPACE_SELECTOR = '.remote-desktop-workspace';
 
 export const REMOTE_DESKTOP_WALL_SELECTOR = '.remote-desktop-wall-window';
@@ -30,8 +35,11 @@ const NON_TEXT_INPUT_TYPES = new Set([
 ]);
 
 const activeCaptureTokens = new Set<symbol>();
+let lastPushedCaptureState: boolean | null = null;
 
 function pushPcAppCaptureState(active: boolean): void {
+  if (lastPushedCaptureState === active) return;
+  lastPushedCaptureState = active;
   const setCapture = getPcAppBridge()?.shortcuts?.setRemoteDesktopCapture;
   if (typeof setCapture === 'function') {
     void Promise.resolve(setCapture(active)).catch(() => {});
@@ -66,8 +74,107 @@ export function isRemoteDesktopCaptureActive(): boolean {
   return activeCaptureTokens.size > 0;
 }
 
+type StandaloneTabShortcutMatcher = (event: KeyboardEvent) => boolean;
+const standaloneTabShortcutMatchers = new Set<StandaloneTabShortcutMatcher>();
+
+/**
+ * Register a standalone multi-tab window `tabPrev`/`tabNext` claimer so
+ * RemoteDesktopPanel's key handlers defer cleanly regardless of window
+ * capture-phase listener registration order.
+ */
+export function registerStandaloneTabShortcutMatcher(
+  matcher: StandaloneTabShortcutMatcher,
+): () => void {
+  standaloneTabShortcutMatchers.add(matcher);
+  return () => {
+    standaloneTabShortcutMatchers.delete(matcher);
+  };
+}
+
+export function shouldDeferToStandaloneTabShortcut(event: KeyboardEvent): boolean {
+  for (const matcher of standaloneTabShortcutMatchers) {
+    if (matcher(event)) return true;
+  }
+  return false;
+}
+
+export interface RemoteDesktopCaptureController {
+  registerPanel(
+    hostKey: string,
+    getOptions: () => ShouldCaptureRemoteDesktopOptions,
+  ): () => void;
+  setActiveHost(hostKey: string | null, minimized?: boolean): void;
+  sync(windowBlurred?: boolean): boolean;
+  dispose(): void;
+}
+
+/**
+ * Workspace-level capture owner that coordinates multi-tab handoffs inside one
+ * synchronous commit without emitting a transient `false` IPC call between
+ * the outgoing tab's cleanup and the incoming tab's mount/activation.
+ */
+export function createRemoteDesktopCaptureController(): RemoteDesktopCaptureController {
+  const token = Symbol('remote-desktop-capture-controller');
+  const panels = new Map<string, () => ShouldCaptureRemoteDesktopOptions>();
+  let activeHostKey: string | null = null;
+  let minimized = false;
+  let disposed = false;
+
+  const sync = (windowBlurred = false): boolean => {
+    if (disposed || minimized || !activeHostKey || windowBlurred) {
+      releaseRemoteDesktopCapture(token);
+      return false;
+    }
+    const reader = panels.get(activeHostKey);
+    const shouldCapture = reader
+      ? shouldCaptureRemoteDesktopForFocus(reader())
+      // During a same-commit switch to a freshly mounted host tab, keep the
+      // workspace capture state alive as long as the document/focus allows it
+      // until the new panel's mount effect registers its exact refs.
+      : shouldCaptureRemoteDesktopForFocus({
+          isSurfaceVisible: true,
+          mobileTextOpen: false,
+        });
+    if (shouldCapture) {
+      acquireRemoteDesktopCapture(token);
+    } else {
+      releaseRemoteDesktopCapture(token);
+    }
+    return shouldCapture;
+  };
+
+  return {
+    registerPanel(hostKey, getOptions) {
+      panels.set(hostKey, getOptions);
+      if (activeHostKey === hostKey) {
+        sync(false);
+      }
+      return () => {
+        panels.delete(hostKey);
+        if (!disposed && activeHostKey === hostKey && panels.size === 0) {
+          releaseRemoteDesktopCapture(token);
+        }
+      };
+    },
+    setActiveHost(hostKey, nextMinimized = false) {
+      activeHostKey = hostKey;
+      minimized = nextMinimized;
+      sync(false);
+    },
+    sync,
+    dispose() {
+      disposed = true;
+      activeHostKey = null;
+      panels.clear();
+      releaseRemoteDesktopCapture(token);
+    },
+  };
+}
+
 export function resetRemoteDesktopCaptureForTests(): void {
   activeCaptureTokens.clear();
+  lastPushedCaptureState = null;
+  standaloneTabShortcutMatchers.clear();
 }
 
 function closestMatch(el: Element | null | undefined, selector: string): Element | null {
@@ -98,12 +205,27 @@ export function hasBlockingOverlayForRemoteDesktop(
   return hasVisibleDomMatch(doc, REMOTE_DESKTOP_BLOCKING_OVERLAY_SELECTOR);
 }
 
+/**
+ * Return `true` when `el` is Remote Desktop's own hidden IME input inside a
+ * Remote Desktop control surface (never a local editable form field).
+ */
+export function isRemoteDesktopImeInputElement(el: Element | null | undefined): boolean {
+  if (!el) return false;
+  if (!closestMatch(el, REMOTE_DESKTOP_IME_INPUT_SELECTOR)) return false;
+  if (closestMatch(el, REMOTE_DESKTOP_WALL_SELECTOR)) return false;
+  return Boolean(
+    closestMatch(el, REMOTE_DESKTOP_CONTROL_SURFACE_SELECTOR)
+    || closestMatch(el, REMOTE_DESKTOP_WORKSPACE_SELECTOR),
+  );
+}
+
 function isEditableLocalControl(
   el: Element | null | undefined,
   allowedInputEl?: Element | null,
 ): boolean {
   if (!el) return false;
   if (allowedInputEl && el === allowedInputEl) return false;
+  if (isRemoteDesktopImeInputElement(el)) return false;
   const htmlEl = el as HTMLElement;
   const tag = htmlEl.tagName;
   if (tag === 'INPUT') {
@@ -229,11 +351,14 @@ export interface FallbackShortcutEventLike {
   shiftKey?: boolean;
   isComposing?: boolean;
   keyCode?: number;
+  defaultPrevented?: boolean;
+  getModifierState?: (keyArg: string) => boolean;
   target?: EventTarget | null;
 }
 
 export interface ShouldForwardFallbackOptions {
   shouldCapture: boolean;
+  inputEnabled?: boolean;
   panelEl?: Element | null;
   stageEl?: Element | null;
   imeEl?: Element | null;
@@ -241,25 +366,92 @@ export interface ShouldForwardFallbackOptions {
   doc?: Document | null;
 }
 
+export interface FallbackModifierKey {
+  code: 'ControlLeft' | 'AltLeft' | 'ShiftLeft' | 'MetaLeft';
+  key: 'Control' | 'Alt' | 'Shift' | 'Meta';
+}
+
 /**
- * Decide whether the window-level fallback listener should claim and forward a
- * shortcut chord pressed while focus sits on `body` or Remote Desktop toolbar chrome.
- * Leaves bare accessibility keys (`Enter`, `Space`, `Tab`, `Arrow*`, `Escape`) untouched
- * and never intercepts events originating from the stage itself or local inputs/overlays.
+ * Return `true` for modifier chords (excluding pure modifier presses and IME
+ * composition) and `F5` that must not trigger local reload/app shortcuts while
+ * Remote Desktop capture is active.
+ */
+export function isProtectedRemoteDesktopShortcutChord(
+  event: FallbackShortcutEventLike,
+): boolean {
+  if (event.isComposing || event.keyCode === 229) return false;
+  const isF5 = event.key === 'F5' || event.code === 'F5';
+  const hasModifier = Boolean(event.metaKey || event.ctrlKey || event.altKey);
+  if (!isF5 && !hasModifier) return false;
+  if (!isF5 && PURE_MODIFIER_KEYS.has(event.key)) return false;
+  return true;
+}
+
+/**
+ * Compute ordered remote modifier key-down transitions needed to accompany a
+ * fallback chord pressed outside the stage (e.g. on a toolbar button or body),
+ * where the standalone modifier key-down events were never sent to the remote.
+ * Apple controller `metaKey` is intentionally omitted because RemoteDesktopPanel's
+ * command bridge handles it directly.
+ */
+export function resolveFallbackChordModifiers(
+  event: Pick<FallbackShortcutEventLike, 'ctrlKey' | 'altKey' | 'shiftKey' | 'metaKey' | 'getModifierState'>,
+  options: {
+    appleController: boolean;
+    targetPlatform: 'windows' | 'macos' | 'linux' | null;
+  },
+): FallbackModifierKey[] {
+  const readMod = (name: string, fallback: boolean) => (
+    event.getModifierState ? event.getModifierState(name) : fallback
+  );
+  const ctrlKey = readMod('Control', event.ctrlKey);
+  const altKey = readMod('Alt', event.altKey);
+  const shiftKey = readMod('Shift', Boolean(event.shiftKey));
+  const controlAsCommand = !options.appleController && options.targetPlatform === 'macos';
+  const result: FallbackModifierKey[] = [];
+  if (ctrlKey) {
+    result.push(
+      controlAsCommand
+        ? { code: 'MetaLeft', key: 'Meta' }
+        : { code: 'ControlLeft', key: 'Control' },
+    );
+  }
+  if (altKey) {
+    result.push({ code: 'AltLeft', key: 'Alt' });
+  }
+  if (shiftKey) {
+    result.push({ code: 'ShiftLeft', key: 'Shift' });
+  }
+  return result;
+}
+
+/**
+ * Decide whether the window-level fallback listener should claim (and, when
+ * `inputEnabled`, forward) a shortcut chord while Remote Desktop capture is active.
+ * Leaves bare accessibility keys (`Enter`, `Space`, `Tab`, `Arrow*`, `Escape`)
+ * untouched and never intercepts local inputs/overlays or events already owned
+ * by an input-enabled stage/IME surface.
  */
 export function shouldForwardFallbackRemoteDesktopShortcut(
   event: FallbackShortcutEventLike,
   options: ShouldForwardFallbackOptions,
 ): boolean {
   if (!options.shouldCapture) return false;
-  if (event.isComposing || event.keyCode === 229) return false;
+  if (event.defaultPrevented) return false;
+  if (!isProtectedRemoteDesktopShortcutChord(event)) return false;
 
   const doc = options.doc ?? (typeof document !== 'undefined' ? document : null);
   if (hasBlockingOverlayForRemoteDesktop(doc)) return false;
 
+  const inputEnabled = options.inputEnabled !== false;
   const targetEl = event.target instanceof Element ? event.target : null;
-  if (options.stageEl && targetEl === options.stageEl) return false;
-  if (options.imeEl && targetEl === options.imeEl) return false;
+  if (inputEnabled && options.stageEl && targetEl === options.stageEl) return false;
+  if (inputEnabled && (
+    (options.imeEl && targetEl === options.imeEl)
+    || isRemoteDesktopImeInputElement(targetEl)
+  )) {
+    return false;
+  }
 
   const active = options.activeElement !== undefined
     ? options.activeElement
@@ -272,11 +464,5 @@ export function shouldForwardFallbackRemoteDesktopShortcut(
   const targetAllowed = isNeutral(targetEl)
     || Boolean(options.panelEl && targetEl && options.panelEl.contains?.(targetEl))
     || isRemoteDesktopControlSurfaceElement(targetEl, options.imeEl);
-  if (!targetAllowed) return false;
-
-  const isF5 = event.key === 'F5' || event.code === 'F5';
-  const hasModifier = Boolean(event.metaKey || event.ctrlKey || event.altKey);
-  if (!isF5 && !hasModifier) return false;
-  if (!isF5 && PURE_MODIFIER_KEYS.has(event.key)) return false;
-  return true;
+  return targetAllowed;
 }

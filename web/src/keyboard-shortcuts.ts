@@ -2,6 +2,7 @@ import { isImeComposingKeyEvent } from './ime-keyboard.js';
 import {
   isRemoteDesktopCaptureActive,
   isRemoteDesktopControlSurfaceElement,
+  isRemoteDesktopImeInputElement,
 } from './remote-desktop-capture-coordinator.js';
 
 export const KEYBOARD_SHORTCUTS_PREF_KEY = 'keyboard_shortcuts_v1';
@@ -815,7 +816,7 @@ const NON_TEXT_INPUT_TYPES = new Set([
 
 function isDisallowedEditableOrFormElement(
   el: Element | null,
-  options?: { allowXterm?: boolean },
+  options?: { allowXterm?: boolean; allowRemoteDesktopIme?: boolean },
 ): boolean {
   if (!el) return false;
   const htmlEl = el as HTMLElement;
@@ -824,6 +825,8 @@ function isDisallowedEditableOrFormElement(
   if (isComposerInputElement(htmlEl)) return false;
   // xterm's hidden helper textarea receives shell focus; app shortcuts still win when allowed.
   if (options?.allowXterm && isXtermHelperElement(htmlEl)) return false;
+  // Remote Desktop's hidden IME textarea owns remote keyboard focus.
+  if (options?.allowRemoteDesktopIme && isRemoteDesktopImeInputElement(htmlEl)) return false;
   const tag = htmlEl.tagName;
   if (tag === 'INPUT') {
     const inputType = ((htmlEl as HTMLInputElement).type || htmlEl.getAttribute?.('type') || 'text').trim().toLowerCase();
@@ -967,7 +970,10 @@ export function canHandleStandaloneRemoteDesktopTabShortcut(
   ) {
     return false;
   }
-  if (isDisallowedEditableOrFormElement(targetEl) || isDisallowedEditableOrFormElement(activeElement)) {
+  if (
+    isDisallowedEditableOrFormElement(targetEl, { allowRemoteDesktopIme: true })
+    || isDisallowedEditableOrFormElement(activeElement, { allowRemoteDesktopIme: true })
+  ) {
     return false;
   }
   return true;
