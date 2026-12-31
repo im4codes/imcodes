@@ -363,4 +363,88 @@ describe('OpcCompanyDashboard inside OpcHubModal', () => {
     expect(jumpSpy).toHaveBeenCalledWith('srv-b', 'deck_b_brain');
     expect(onSpawn).not.toHaveBeenCalled();
   });
+
+  it('flips stopped remote dept to ready immediately after activation success and recovers from initial session fetch error via Retry', async () => {
+    const units = [
+      { ...makeUnit('u_hq', null, 'CEO Office', 'deck_a_brain'), headServerId: 'srv-a' },
+      { ...makeUnit('u_remote_stopped', 'u_hq', 'Remote Stopped', 'deck_b_brain'), headServerId: 'srv-b' },
+      { ...makeUnit('u_remote_err', 'u_hq', 'Remote Err', 'deck_c_brain'), headServerId: 'srv-c' },
+    ];
+    applyOrgUnitsSnapshot({ version: 2, updatedAt: 2000, units, bindings: [] }, { accountUserId: 'u1' });
+    applyOrgDispatchesSnapshot([], { accountUserId: 'u1' });
+
+    const jumpSpy = vi.fn();
+    registerOpcAppBridge({ jumpToSession: jumpSpy });
+
+    let srvBActivated = false;
+    let srvCFailOnce = true;
+    mockFetchServerSessions.mockImplementation(async (srvId: string) => {
+      if (srvId === 'srv-b') {
+        return srvBActivated
+          ? [{ name: 'deck_b_brain', project_name: 'remote', role: 'brain', agent_type: 'claude-code-sdk', state: 'idle' }]
+          : [{ name: 'deck_b_brain', project_name: 'remote', role: 'brain', agent_type: 'claude-code-sdk', state: 'stopped' }];
+      }
+      if (srvId === 'srv-c') {
+        if (srvCFailOnce) {
+          srvCFailOnce = false;
+          throw new Error('Remote timeout');
+        }
+        return [{ name: 'deck_c_brain', project_name: 'err', role: 'brain', agent_type: 'claude-code-sdk', state: 'idle' }];
+      }
+      return [];
+    });
+
+    const onSpawn = vi.fn(async (params: { serverId: string }) => {
+      if (params.serverId === 'srv-b') {
+        srvBActivated = true;
+        return 'deck_b_brain';
+      }
+      return 'deck_other';
+    });
+    mockUpsertBinding.mockResolvedValue({ binding: null, snapshot: { version: 3, updatedAt: 3000, units, bindings: [] } });
+    mockUpdateUnit.mockResolvedValue({ unit: units[1], snapshot: { version: 4, updatedAt: 4000, units, bindings: [] } });
+
+    const { getByTestId } = render(
+      <OpcHubModal
+        accountUserId="u1"
+        selectedServerId="srv-a"
+        onlineServers={[
+          { id: 'srv-a', name: 'Server A', online: true },
+          { id: 'srv-b', name: 'Server B', online: true },
+          { id: 'srv-c', name: 'Server C', online: true },
+        ]}
+        sessions={[{ name: 'deck_a_brain', state: 'idle' }] as unknown as SessionInfo[]}
+        onSpawnMainSession={onSpawn}
+        onOpenAdvancedManager={() => {}}
+        onClose={() => {}}
+      />,
+    );
+
+    // Wait for srv-b to settle as stopped and srv-c to settle as error (with Retry enabled, NOT stuck loading!).
+    await waitFor(() => {
+      expect(getByTestId('opc-dept-status-u_remote_stopped').textContent).toContain('opcHub.status.stopped');
+      expect(getByTestId('opc-dept-status-u_remote_err').textContent).toContain('common.error');
+    });
+    const retryBtn = getByTestId('opc-dept-primary-btn-u_remote_err') as HTMLButtonElement;
+    expect(retryBtn.disabled).toBe(false);
+    expect(retryBtn.textContent).toContain('common.retry');
+
+    // Retry srv-c fetches status only (never spawns!) and recovers to ready.
+    fireEvent.click(retryBtn);
+    await waitFor(() => {
+      expect(getByTestId('opc-dept-status-u_remote_err').textContent).toContain('opcHub.status.ready');
+    });
+    expect(onSpawn).not.toHaveBeenCalled();
+
+    // Activate stopped remote dept on srv-b -> flips to ready & openDepartmentChat, then clicking jumps without spawning again.
+    fireEvent.click(getByTestId('opc-dept-primary-btn-u_remote_stopped'));
+    await waitFor(() => {
+      expect(onSpawn).toHaveBeenCalledTimes(1);
+      expect(getByTestId('opc-dept-status-u_remote_stopped').textContent).toContain('opcHub.status.ready');
+      expect(getByTestId('opc-dept-primary-btn-u_remote_stopped').textContent).toContain('opcHub.actions.openDepartmentChat');
+    });
+    fireEvent.click(getByTestId('opc-dept-primary-btn-u_remote_stopped'));
+    expect(jumpSpy).toHaveBeenCalledWith('srv-b', 'deck_b_brain');
+    expect(onSpawn).toHaveBeenCalledTimes(1);
+  });
 });

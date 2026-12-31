@@ -115,7 +115,9 @@ export function OpcCompanyDashboard({
   const [rulesSavedNotice, setRulesSavedNotice] = useState(false);
   const [deptFilterId, setDeptFilterId] = useState<string>('all');
   const [skillsByServer, setSkillsByServer] = useState<Record<string, AgentSkillEntry[]>>({});
-  const [sessionsByServer, setSessionsByServer] = useState<Record<string, { loaded: boolean; sessions: Array<{ name: string; state: string }> }>>({});
+  const [sessionsByServer, setSessionsByServer] = useState<
+    Record<string, { loading: boolean; loaded: boolean; error: boolean; sessions: Array<{ name: string; state: string }> }>
+  >({});
   const [activatingUnitId, setActivatingUnitId] = useState<string | null>(null);
   const [activationErrors, setActivationErrors] = useState<Record<string, string>>({});
   const fetchedSkillsVersionsRef = useRef<Record<string, number>>({});
@@ -134,13 +136,19 @@ export function OpcCompanyDashboard({
   const deptServerIdsKey = deptServerIds.join('\0');
 
   const resolveServerSessionsEntry = useCallback(
-    (srvId: string | null | undefined): { loaded: boolean; sessions: Array<{ name: string; state: string }> } => {
+    (srvId: string | null | undefined): { loading: boolean; loaded: boolean; error: boolean; sessions: Array<{ name: string; state: string }> } => {
       const clean = srvId?.trim() ?? '';
-      if (!clean) return { loaded: false, sessions: [] };
+      if (!clean) return { loading: false, loaded: false, error: false, sessions: [] };
+      const cached = sessionsByServer[clean];
       if (selectedServerId && clean === selectedServerId.trim() && sessions.length > 0) {
-        return { loaded: true, sessions: sessions.map((s) => ({ name: s.name, state: s.state })) };
+        const merged = new Map<string, { name: string; state: string }>();
+        if (cached?.loaded) {
+          for (const s of cached.sessions) merged.set(s.name, s);
+        }
+        for (const s of sessions) merged.set(s.name, { name: s.name, state: s.state });
+        return { loading: false, loaded: true, error: false, sessions: [...merged.values()] };
       }
-      return sessionsByServer[clean] ?? { loaded: false, sessions: [] };
+      return cached ?? { loading: false, loaded: false, error: false, sessions: [] };
     },
     [selectedServerId, sessions, sessionsByServer],
   );
@@ -148,15 +156,34 @@ export function OpcCompanyDashboard({
   const loadSessionsForServer = useCallback(async (srvId: string): Promise<Array<{ name: string; state: string }> | null> => {
     const clean = srvId.trim();
     if (!clean) return null;
+    setSessionsByServer((prev) => ({
+      ...prev,
+      [clean]: {
+        loading: true,
+        loaded: prev[clean]?.loaded ?? false,
+        error: false,
+        sessions: prev[clean]?.sessions ?? [],
+      },
+    }));
     try {
       const rows = await fetchServerSessions(clean, { accountUserId });
       const list = rows.map((r) => ({ name: r.name, state: r.state }));
       setSessionsByServer((prev) => ({
         ...prev,
-        [clean]: { loaded: true, sessions: list },
+        [clean]: { loading: false, loaded: true, error: false, sessions: list },
       }));
       return list;
     } catch {
+      sessionFetchStartedRef.current.delete(clean);
+      setSessionsByServer((prev) => ({
+        ...prev,
+        [clean]: {
+          loading: false,
+          loaded: prev[clean]?.loaded ?? false,
+          error: true,
+          sessions: prev[clean]?.sessions ?? [],
+        },
+      }));
       return null;
     }
   }, [accountUserId]);
@@ -250,7 +277,11 @@ export function OpcCompanyDashboard({
       const boundSess = unit.headSessionKey?.trim();
       if (boundSrv && boundSess && !resolveServerSessionsEntry(boundSrv).loaded) {
         const fresh = await loadSessionsForServer(boundSrv);
-        if (fresh && fresh.some((s) => s.name === boundSess && s.state !== 'stopped')) {
+        if (!fresh) {
+          setActivationErrors((prev) => ({ ...prev, [unit.id]: t('orgUnits.errors.generic') }));
+          return;
+        }
+        if (fresh.some((s) => s.name === boundSess && s.state !== 'stopped')) {
           jumpToUnit(unit);
           return;
         }
@@ -258,6 +289,26 @@ export function OpcCompanyDashboard({
       const res = await launch.activateExistingUnit(unit, { preflightExisting: Boolean(boundSrv && boundSess) });
       if (!res.ok) {
         setActivationErrors((prev) => ({ ...prev, [unit.id]: res.error }));
+      } else {
+        // Optimistically mark the activated session live on its actual server and reconcile via refresh.
+        setSessionsByServer((prev) => {
+          const existing = prev[res.serverId];
+          const nextSessions = [...(existing?.sessions ?? [])];
+          const idx = nextSessions.findIndex((s) => s.name === res.sessionName);
+          if (idx >= 0) nextSessions[idx] = { name: res.sessionName, state: 'idle' };
+          else nextSessions.push({ name: res.sessionName, state: 'idle' });
+          return {
+            ...prev,
+            [res.serverId]: {
+              loading: false,
+              loaded: true,
+              error: false,
+              sessions: nextSessions,
+            },
+          };
+        });
+        sessionFetchStartedRef.current.delete(res.serverId);
+        void loadSessionsForServer(res.serverId);
       }
     } finally {
       setActivatingUnitId(null);
@@ -430,7 +481,8 @@ export function OpcCompanyDashboard({
             const liveSession = hasSessionBinding && srvEntry?.loaded
               ? srvEntry.sessions.find((s) => s.name === boundSessionKey)
               : undefined;
-            const sessionChecking = Boolean(hasSessionBinding && !srvEntry?.loaded);
+            const sessionError = Boolean(hasSessionBinding && !srvEntry?.loaded && !srvEntry?.loading && srvEntry?.error);
+            const sessionChecking = Boolean(hasSessionBinding && !srvEntry?.loaded && !sessionError);
             const sessionStopped = Boolean(hasSessionBinding && srvEntry?.loaded && (!liveSession || liveSession.state === 'stopped'));
             const isOnline = Boolean(hasSessionBinding && srvEntry?.loaded && liveSession && liveSession.state !== 'stopped');
             const activeCount = activeTaskCountByUnit.get(unit.id) ?? 0;
@@ -453,14 +505,16 @@ export function OpcCompanyDashboard({
                 <div class="opc-dept-card-head">
                   <span class={`opc-status-dot${isOnline ? ' is-online' : ' is-standby'}`} aria-hidden="true" />
                   <strong class="opc-dept-name">{unit.name}</strong>
-                  <span class={`opc-mini-badge${isOnline ? ' is-ready' : sessionStopped ? ' is-warn' : ''}`} data-testid={`opc-dept-status-${unit.id}`}>
+                  <span class={`opc-mini-badge${isOnline ? ' is-ready' : sessionStopped || sessionError ? ' is-warn' : ''}`} data-testid={`opc-dept-status-${unit.id}`}>
                     {isOnline
                       ? t('opcHub.status.ready')
                       : sessionChecking
                         ? t('common.loading', 'Loading...')
-                        : sessionStopped
-                          ? t('opcHub.status.stopped', { defaultValue: 'Stopped' })
-                          : t('opcHub.status.standby')}
+                        : sessionError
+                          ? t('common.error', 'Error')
+                          : sessionStopped
+                            ? t('opcHub.status.stopped', { defaultValue: 'Stopped' })
+                            : t('opcHub.status.standby')}
                   </span>
                 </div>
                 <div class="opc-dept-meta">
@@ -486,13 +540,23 @@ export function OpcCompanyDashboard({
                     class="opc-btn opc-btn-primary opc-btn-xs"
                     data-testid={`opc-dept-primary-btn-${unit.id}`}
                     disabled={isActivating || sessionChecking}
-                    onClick={() => (isOnline ? jumpToUnit(unit) : void handleActivateDepartment(unit))}
+                    onClick={() => {
+                      if (sessionError) {
+                        void loadSessionsForServer(boundServerId);
+                      } else if (isOnline) {
+                        jumpToUnit(unit);
+                      } else {
+                        void handleActivateDepartment(unit);
+                      }
+                    }}
                   >
                     {isActivating
                       ? t('opcHub.status.activating', { defaultValue: 'Starting...' })
-                      : isOnline
-                        ? t('opcHub.actions.openDepartmentChat')
-                        : t('opcHub.actions.activateNow')}
+                      : sessionError
+                        ? t('common.retry', 'Retry')
+                        : isOnline
+                          ? t('opcHub.actions.openDepartmentChat')
+                          : t('opcHub.actions.activateNow')}
                   </button>
                   <button type="button" class="opc-btn opc-btn-ghost opc-btn-xs" onClick={() => setEditingUnit(unit)}>
                     {t('opcHub.actions.editDuty')}
