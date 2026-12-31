@@ -1,0 +1,40 @@
+html[data-theme="light"] .mag-rule-row {
+  background: rgba(15, 23, 42, 0.03);
+  border-color: rgba(15, 23, 42, 0.09);
+}
+
+html[data-theme="light"] .mag-pill {
+  background: rgba(15, 23, 42, 0.06);
+  border-color: rgba(15, 23, 42, 0.12);
+}
+
+html[data-theme="light"] .mag-modal-card {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.12);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .mag-input,
+html[data-theme="light"] .mag-textarea {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.18);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .mag-chip-btn {
+  background: rgba(15, 23, 42, 0.05);
+  border-color: rgba(15, 23, 42, 0.14);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .mag-banner.is-err {
+  color: #991b1b;
+}
+
+html[data-theme="light"] .mag-help.is-ok {
+  color: #166534;
+}
+
+html[data-theme="light"] .mag-close-btn:hover {
+  background: rgba(15, 23, 42, 0.06);
+}

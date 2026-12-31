@@ -36,6 +36,8 @@ import {
   publishMobileAssistantWake,
   registerMobileAssistantWaiter,
 } from '../services/mobile-assistant-hub.js';
+import { evaluateMobileAssistantGeofences } from '../services/mobile-assistant-geofences.js';
+import { mobileAssistantGeofenceRoutes } from './mobile-assistant-geofences.js';
 import logger from '../util/logger.js';
 import { dispatchMobileAssistantWakePush, isValidApnsDeviceToken } from './push.js';
 
@@ -43,6 +45,8 @@ export const mobileAssistantRoutes = new Hono<{
   Bindings: Env;
   Variables: { userId: string; role: string; authServerId?: string };
 }>();
+
+mobileAssistantRoutes.route('/', mobileAssistantGeofenceRoutes);
 
 interface DeviceRow {
   user_id: string;
@@ -328,19 +332,30 @@ mobileAssistantRoutes.post(MOBILE_ASSISTANT_SUBPATH.DEVICES_LOCATION, requireAut
     return c.json({ ok: false, errorCode: MOBILE_ASSISTANT_ERROR.INVALID_REQUEST, error: 'valid deviceId and location are required' }, 400);
   }
 
-  const updated = await c.env.DB.queryOne<{ device_id: string }>(
+  const updated = await c.env.DB.queryOne<{ device_id: string; device_name?: string }>(
     `UPDATE mobile_assistant_devices
         SET cached_location_json = $3,
             cached_location_at = $4,
             last_seen_at = $5,
             updated_at = $5
       WHERE user_id = $1 AND device_id = $2
-      RETURNING device_id`,
+      RETURNING device_id, device_name`,
     [auth.actorUserId, deviceId, JSON.stringify(location), location.timestampMs, now],
   );
   if (!updated) {
     return c.json({ ok: false, errorCode: MOBILE_ASSISTANT_ERROR.NOT_FOUND, error: 'device not registered' }, 404);
   }
+
+  await evaluateMobileAssistantGeofences({
+    db: c.env.DB,
+    userId: auth.actorUserId,
+    deviceId,
+    deviceName: updated.device_name ?? null,
+    location,
+    now,
+  }).catch((err) => {
+    logger.warn({ userId: auth.actorUserId, deviceId, err }, 'Mobile assistant geofence evaluation failed');
+  });
 
   return c.json({
     ok: true,
@@ -781,6 +796,18 @@ mobileAssistantRoutes.post(MOBILE_ASSISTANT_SUBPATH.COMMAND_RESULT, requireAuth(
           WHERE user_id = $1 AND device_id = $2`,
         [auth.actorUserId, updated.device_id, JSON.stringify(loc), loc.timestampMs, now],
       ).catch(() => undefined);
+      await evaluateMobileAssistantGeofences({
+        db: c.env.DB,
+        userId: auth.actorUserId,
+        deviceId: updated.device_id,
+        location: loc,
+        now,
+      }).catch((err) => {
+        logger.warn(
+          { userId: auth.actorUserId, deviceId: updated.device_id, err },
+          'Mobile assistant geofence evaluation failed after location.get_current',
+        );
+      });
     } else {
       await c.env.DB.execute(
         `UPDATE mobile_assistant_devices SET last_seen_at = $3, updated_at = $3 WHERE user_id = $1 AND device_id = $2`,

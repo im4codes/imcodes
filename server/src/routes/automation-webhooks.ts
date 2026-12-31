@@ -8,6 +8,7 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import type { Env } from '../env.js';
 import { requireAuth } from '../security/authorization.js';
+import { isUnsupportedRawExecutorTarget } from '../security/target-session.js';
 import { isUserActive } from '../security/user-status.js';
 import { decryptSecret, encryptSecret, randomHex, sha256Hex } from '../security/crypto.js';
 import { rateLimiter } from '../security/lockout.js';
@@ -131,28 +132,6 @@ const updateWebhookSchema = z.object({
 const rotateSecretSchema = z.object({
   secret: customSecretSchema.optional(),
 }).strict();
-
-const RAW_EXECUTOR_AGENT_TYPES = new Set(['shell', 'script']);
-
-async function isUnsupportedRawExecutorTarget(
-  db: Env['DB'],
-  serverId: string,
-  sessionName: string,
-): Promise<boolean> {
-  if (sessionName.startsWith('deck_sub_')) {
-    const subId = sessionName.slice('deck_sub_'.length);
-    const subRow = await db.queryOne<{ type: string }>(
-      'SELECT type FROM sub_sessions WHERE server_id = $1 AND id = $2',
-      [serverId, subId],
-    );
-    if (subRow && RAW_EXECUTOR_AGENT_TYPES.has(subRow.type)) return true;
-  }
-  const row = await db.queryOne<{ agent_type: string }>(
-    'SELECT agent_type FROM sessions WHERE server_id = $1 AND name = $2',
-    [serverId, sessionName],
-  );
-  return Boolean(row && RAW_EXECUTOR_AGENT_TYPES.has(row.agent_type));
-}
 
 function automationWebhookSecretAad(userId: string, triggerId: string): string {
   return `automation_webhooks:v1:${userId}:${triggerId}`;
