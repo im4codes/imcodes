@@ -30,9 +30,11 @@ import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import { isNavigableMainSession } from '../../../shared/session-scope.js';
 import { SUBSESSION_NAME_PREFIX } from '../../../shared/task-pair.js';
 import {
+  QUICK_COLLAB_ERRORS,
   QUICK_COLLAB_LIMITS,
   QUICK_COLLAB_TARGET_KINDS,
   isQuickCollabSubSessionKey,
+  type QuickCollabTargetKind,
 } from '../../../shared/quick-collab-agents.js';
 
 interface HostSessionRow {
@@ -377,5 +379,232 @@ export async function clearQuickCollabAgentDismissal(
       input.targetServerId,
       input.targetSessionKey,
     ],
+  );
+}
+
+export interface PersistedQuickCollabAgentRow {
+  id: string;
+  user_id: string;
+  host_server_id: string;
+  host_session_key: string;
+  target_server_id: string;
+  target_session_key: string;
+  target_session_id: string | null;
+  target_kind: QuickCollabTargetKind;
+  custom_alias: string | null;
+  sort_order: number;
+  created_at: string | number;
+  updated_at: string | number;
+}
+
+export type AddOrUpdateQuickCollabAgentResult<TRow extends PersistedQuickCollabAgentRow> =
+  | { ok: true; row: TRow; duplicated: boolean }
+  | { ok: false; status: 400; error: string; message: string };
+
+/**
+ * Atomically add or update a quick-collab agent inside the per-window advisory lock,
+ * enforcing `MAX_AGENTS_PER_WINDOW`, handling unique conflicts cleanly via re-read+update,
+ * and clearing any prior dismissal record in the same transaction.
+ */
+export async function addOrUpdateQuickCollabAgentTx<TRow extends PersistedQuickCollabAgentRow>(
+  db: Database,
+  input: {
+    userId: string;
+    hostServerId: string;
+    hostSessionKey: string;
+    targetServerId: string;
+    targetSessionKey: string;
+    targetSessionId: string | null;
+    targetKind: QuickCollabTargetKind;
+    customAlias: string | null;
+    now: number;
+    inTransaction?: boolean;
+  },
+): Promise<AddOrUpdateQuickCollabAgentResult<TRow>> {
+  const {
+    userId,
+    hostServerId,
+    hostSessionKey,
+    targetServerId,
+    targetSessionKey,
+    targetSessionId,
+    targetKind,
+    customAlias,
+    now,
+    inTransaction = false,
+  } = input;
+
+  const updateAndClear = async (tx: Database, existing: TRow): Promise<{ ok: true; row: TRow; duplicated: true }> => {
+    const updated = await tx.queryOne<TRow>(
+      `UPDATE quick_collab_agents
+          SET custom_alias = $1,
+              target_session_id = COALESCE($2, target_session_id),
+              updated_at = $3
+        WHERE id = $4
+        RETURNING *`,
+      [customAlias ?? existing.custom_alias, targetSessionId, now, existing.id],
+    );
+    await clearQuickCollabAgentDismissal(tx, {
+      userId,
+      hostServerId,
+      hostSessionKey,
+      targetServerId,
+      targetSessionKey,
+    });
+    return { ok: true, row: updated ?? existing, duplicated: true };
+  };
+
+  return withQuickCollabRosterLock(
+    db,
+    userId,
+    hostServerId,
+    hostSessionKey,
+    async (tx) => {
+      const existing = await tx.queryOne<TRow>(
+        `SELECT *
+           FROM quick_collab_agents
+          WHERE user_id = $1
+            AND host_server_id = $2
+            AND host_session_key = $3
+            AND target_server_id = $4
+            AND target_session_key = $5
+          LIMIT 1`,
+        [userId, hostServerId, hostSessionKey, targetServerId, targetSessionKey],
+      );
+      if (existing) {
+        return updateAndClear(tx, existing);
+      }
+
+      const countRow = await tx.queryOne<{ cnt: number | string }>(
+        `SELECT COUNT(*) AS cnt
+           FROM quick_collab_agents
+          WHERE user_id = $1
+            AND host_server_id = $2
+            AND host_session_key = $3`,
+        [userId, hostServerId, hostSessionKey],
+      );
+      const countBefore = Number(countRow?.cnt ?? 0);
+      if (countBefore >= QUICK_COLLAB_LIMITS.MAX_AGENTS_PER_WINDOW) {
+        return {
+          ok: false,
+          status: 400,
+          error: QUICK_COLLAB_ERRORS.LIMIT_EXCEEDED,
+          message: `Maximum ${QUICK_COLLAB_LIMITS.MAX_AGENTS_PER_WINDOW} quick-collab agents per window`,
+        };
+      }
+
+      const id = `qca_${randomUUID()}`;
+      const inserted = await tx.queryOne<TRow>(
+        `INSERT INTO quick_collab_agents (
+           id, user_id, host_server_id, host_session_key,
+           target_server_id, target_session_key, target_session_id,
+           target_kind, custom_alias, sort_order, created_at, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11)
+         ON CONFLICT (user_id, host_server_id, host_session_key, target_server_id, target_session_key)
+         DO NOTHING
+         RETURNING *`,
+        [
+          id,
+          userId,
+          hostServerId,
+          hostSessionKey,
+          targetServerId,
+          targetSessionKey,
+          targetSessionId,
+          targetKind,
+          customAlias,
+          countBefore,
+          now,
+        ],
+      );
+      if (!inserted) {
+        const raceExisting = await tx.queryOne<TRow>(
+          `SELECT *
+             FROM quick_collab_agents
+            WHERE user_id = $1
+              AND host_server_id = $2
+              AND host_session_key = $3
+              AND target_server_id = $4
+              AND target_session_key = $5
+            LIMIT 1`,
+          [userId, hostServerId, hostSessionKey, targetServerId, targetSessionKey],
+        );
+        if (!raceExisting) {
+          return {
+            ok: false,
+            status: 400,
+            error: QUICK_COLLAB_ERRORS.LIMIT_EXCEEDED,
+            message: `Maximum ${QUICK_COLLAB_LIMITS.MAX_AGENTS_PER_WINDOW} quick-collab agents per window`,
+          };
+        }
+        return updateAndClear(tx, raceExisting);
+      }
+
+      await clearQuickCollabAgentDismissal(tx, {
+        userId,
+        hostServerId,
+        hostSessionKey,
+        targetServerId,
+        targetSessionKey,
+      });
+      return { ok: true, row: inserted, duplicated: false };
+    },
+    { inTransaction },
+  );
+}
+
+/**
+ * Atomically delete a quick-collab agent and record its dismissal memory inside
+ * the per-window advisory lock. Dismissal write failure rolls back the deletion.
+ */
+export async function removeQuickCollabAgentWithDismissal(
+  db: Database,
+  input: {
+    id: string;
+    userId: string;
+    hostServerId: string;
+    hostSessionKey: string;
+    now: number;
+  },
+): Promise<{
+  id: string;
+  host_server_id: string;
+  host_session_key: string;
+  target_server_id: string;
+  target_session_key: string;
+} | null> {
+  const { id, userId, hostServerId, hostSessionKey, now } = input;
+  return withQuickCollabRosterLock(
+    db,
+    userId,
+    hostServerId,
+    hostSessionKey,
+    async (tx) => {
+      const removed = await tx.queryOne<{
+        id: string;
+        host_server_id: string;
+        host_session_key: string;
+        target_server_id: string;
+        target_session_key: string;
+      }>(
+        `DELETE FROM quick_collab_agents
+          WHERE id = $1
+            AND user_id = $2
+            AND host_server_id = $3
+            AND host_session_key = $4
+          RETURNING id, host_server_id, host_session_key, target_server_id, target_session_key`,
+        [id, userId, hostServerId, hostSessionKey],
+      );
+      if (!removed) return null;
+      await recordQuickCollabAgentDismissal(tx, {
+        userId,
+        hostServerId: removed.host_server_id,
+        hostSessionKey: removed.host_session_key,
+        targetServerId: removed.target_server_id,
+        targetSessionKey: removed.target_session_key,
+        now,
+      });
+      return removed;
+    },
   );
 }
