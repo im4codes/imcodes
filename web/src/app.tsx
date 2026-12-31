@@ -343,6 +343,7 @@ import {
 import { NewSessionDialog } from './components/NewSessionDialog.js';
 import { extractSessionOrgProjectKeys } from '@shared/org-units.js';
 import { OrgUnitsModalsHost } from './components/OrgUnitsModalsHost.js';
+import { closeOrgUnitsModals } from './stores/org-units-modal-store.js';
 import { pinOpcPrimaryTargets, registerOpcAppBridge, removeOpcOwnerAlert, upsertOpcOwnerAlert } from './stores/opc-hub-store.js';
 import { SubSessionBar, SUBSESSION_BAR_COLLAPSED_MIGRATION_KEY, SUBSESSION_BAR_COLLAPSED_STORAGE_KEY } from './components/SubSessionBar.js';
 import { SubSessionRenameDialog } from './components/SubSessionRenameDialog.js';
@@ -7569,39 +7570,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     });
   });
   useEffect(() => {
-    registerOpcAppBridge({
-      pinTargetsToAggregate: (targets, activateView) => {
-        const primaryUrl = authRef.current?.baseUrl;
-        setWorkspaceAggregateRawPref((prev) => {
-          const normalized = normalizeWorkspaceAggregatePreference(prev, primaryUrl);
-          return {
-            version: 1,
-            items: pinOpcPrimaryTargets(normalized.items, targets, primaryUrl),
-          };
-        });
-        if (activateView) {
-          aggregateViewActiveRef.current = true;
-          writeWorkspaceAggregateViewActive(serverPreferenceScope, true);
-          setAggregateViewActiveState(true);
-        }
-      },
-      jumpToSession: (serverId, sessionName) => {
-        if (serverId && serverId !== selectedServerIdRef.current) {
-          setSelectedServerId(serverId);
-        }
-        if (sessionName) {
-          setActiveSession(sessionName);
-        }
-      },
-      openMcpSettings: () => {
-        setShowSharedContextManagement(true);
-      },
-    });
-    return () => {
-      registerOpcAppBridge(null);
-    };
-  }, [serverPreferenceScope]);
-  useEffect(() => {
     if (!auth) return;
     watchProjectionStore.setServers(orderedServers.map((server) => ({
       id: server.id,
@@ -9019,6 +8987,45 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, [auth, canAccessEnterpriseConsole, setShowEnterpriseConsole]);
   const enterprisePanelLabel = resolveEnterprisePanelLabel(enterprisePlugin, trans);
   const enterprisePanelTitle = resolveEnterprisePanelTitle(enterprisePlugin, trans);
+  useEffect(() => {
+    registerOpcAppBridge({
+      pinTargetsToAggregate: (targets, activateView) => {
+        const primaryUrl = authRef.current?.baseUrl;
+        setWorkspaceAggregateRawPref((prev) => {
+          const normalized = normalizeWorkspaceAggregatePreference(prev, primaryUrl);
+          return {
+            version: 1,
+            items: pinOpcPrimaryTargets(normalized.items, targets, primaryUrl),
+          };
+        });
+        if (activateView) {
+          aggregateViewActiveRef.current = true;
+          writeWorkspaceAggregateViewActive(serverPreferenceScope, true);
+          setAggregateViewActiveState(true);
+        }
+      },
+      jumpToSession: (serverId, sessionName) => {
+        if (serverId && serverId !== selectedServerIdRef.current) {
+          setSelectedServerId(serverId);
+        }
+        if (sessionName) {
+          setActiveSession(sessionName);
+        }
+      },
+      openMcpSettings: () => {
+        setShowSharedContextManagement(true);
+      },
+      openEnterpriseConsole: () => {
+        closeOrgUnitsModals();
+        if (canAccessEnterpriseConsole) {
+          setShowEnterpriseConsole(true);
+        }
+      },
+    });
+    return () => {
+      registerOpcAppBridge(null);
+    };
+  }, [serverPreferenceScope, canAccessEnterpriseConsole, setShowEnterpriseConsole]);
 
   // ── Discussions ─────────────────────────────────────────────────────────────
   const [showDiscussionsPage, setShowDiscussionsPage] = useState(false);
