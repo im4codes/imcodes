@@ -263,7 +263,7 @@ export function clearPcAppPermissionDeniedTarget(): void {
 
 function createPcAppSpeechRecognition(bridge: PcAppBridge): Omit<NativeSpeechRecognition, 'start' | 'addListener'> & {
   checkPermissions: () => Promise<{ speechRecognition: 'granted' | 'denied' | 'prompt' }>;
-  start: (options?: { language?: string; initialPcmBase64?: string; finalizeOnly?: boolean }) => Promise<{ matches?: string[] } | void>;
+  start: (options?: { language?: string; initialPcmBase64?: string; finalizeOnly?: boolean; hotwords?: string[]; fallbackReason?: string }) => Promise<{ matches?: string[] } | void>;
   addListener: (eventName: string, listenerFunc: (data: any) => void) => Promise<PluginListenerHandle>;
 } {
   const voice = bridge.voice!;
@@ -338,13 +338,14 @@ function createPcAppSpeechRecognition(bridge: PcAppBridge): Omit<NativeSpeechRec
       const mapped = mapPerms(perms);
       return { speechRecognition: mapped === 'granted' ? 'granted' : 'denied' };
     },
-    start: async (options?: { language?: string; initialPcmBase64?: string; finalizeOnly?: boolean; hotwords?: string[] }) => {
+    start: async (options?: { language?: string; initialPcmBase64?: string; finalizeOnly?: boolean; hotwords?: string[]; fallbackReason?: string }) => {
       ensureSubscribed();
       const res = await voice.startListening?.({
         ...(options?.language ? { locale: options.language } : {}),
         ...(options?.initialPcmBase64 ? { initialPcmBase64: options.initialPcmBase64 } : {}),
         ...(options?.finalizeOnly ? { finalizeOnly: true } : {}),
         ...(options?.hotwords && options.hotwords.length > 0 ? { hotwords: options.hotwords } : {}),
+        ...(options?.fallbackReason ? { fallbackReason: options.fallbackReason } : {}),
       });
       if (!res || res.ok !== true) {
         if (res?.error === 'permission_denied') {
@@ -1663,11 +1664,13 @@ async function finalizeBufferedSpeechOnOwner(
         }
       }));
       if (signal.aborted || !isOwnerCurrent(owner)) return;
+      const fallbackReason = owner.fallbackReason?.trim();
       if (typeof bridge.voice.finalizePcmListening === 'function') {
         const res = await bridge.voice.finalizePcmListening({
           ...(locale ? { locale } : {}),
           pcmBase64,
           ...(ownerHotwords && ownerHotwords.length > 0 ? { hotwords: ownerHotwords } : {}),
+          ...(fallbackReason ? { fallbackReason } : {}),
         });
         if (!res || res.ok !== true) {
           throw new Error(res?.error || 'Speech recognition failed to start');
@@ -1678,6 +1681,7 @@ async function finalizeBufferedSpeechOnOwner(
           initialPcmBase64: pcmBase64,
           finalizeOnly: true,
           ...(ownerHotwords && ownerHotwords.length > 0 ? { hotwords: ownerHotwords } : {}),
+          ...(fallbackReason ? { fallbackReason } : {}),
         });
       }
       if (!signal.aborted) {
@@ -3281,11 +3285,13 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
     startSystemPrefixTranscriptionIfRecognizerCannotAcceptInitialPcm(session, recognition, {
       preferSystemEngine: !session.isPcApp && recognition !== primaryRecognition,
     });
+    const fallbackReason = session.owner.fallbackReason?.trim();
     const startOpts = {
       ...(effectiveLocale ? { language: effectiveLocale } : {}),
       partialResults: true,
       popup: false,
       addPunctuation: true,
+      ...(session.isPcApp && fallbackReason ? { fallbackReason } : {}),
     };
     if (!session.primed || !session.deferAudioPause) {
       session.deferAudioPause = false;
@@ -6561,6 +6567,8 @@ async function startLocalListening(
     const owner = createCaptureOwner(onResult, onListeningChange, onError, hotwords, effectiveScope, attemptToken);
     if (preFallbackText) {
       owner.preFallbackText = preFallbackText;
+    }
+    if (fallbackReason) {
       owner.fallbackReason = fallbackReason;
     }
     if (alreadyNotifiedListening) {
@@ -6675,6 +6683,8 @@ async function startLocalListening(
   const owner = createCaptureOwner(onResult, onListeningChange, onError, hotwords, effectiveScope, attemptToken);
   if (preFallbackText) {
     owner.preFallbackText = preFallbackText;
+  }
+  if (fallbackReason) {
     owner.fallbackReason = fallbackReason;
   }
   if (alreadyNotifiedListening) {

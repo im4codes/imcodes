@@ -1388,8 +1388,8 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       vi.useRealTimers();
     }
 
-    expect(REMOTE_VOICE_STALE_CACHE_CHECK_TIMEOUT_MS).toBe(1_500);
-    expect(REMOTE_VOICE_FRESHNESS_TIMEOUT_MS).toBe(2_000);
+    expect(REMOTE_VOICE_STALE_CACHE_CHECK_TIMEOUT_MS).toBe(3_500);
+    expect(REMOTE_VOICE_FRESHNESS_TIMEOUT_MS).toBe(4_000);
 
     // 10s-old cache stays within the 15s freshness window (zero blocking fetch)
     apiMocks.fetchRemoteVoiceProviders.mockClear();
@@ -3775,8 +3775,8 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
     }
   });
 
-  it('uses 3000ms ready timeout, retries constrained getUserMedia once on non-permission errors, never retries permission denials, and preserves error names + sanitized fallbackNotice in VoiceOverlay', async () => {
-    expect(REMOTE_VOICE_CLIENT_READY_TIMEOUT_MS).toBe(3_000);
+  it('uses 5000ms ready timeout, retries constrained getUserMedia once on non-permission errors, never retries permission denials, and preserves error names + sanitized fallbackNotice in VoiceOverlay', async () => {
+    expect(REMOTE_VOICE_CLIENT_READY_TIMEOUT_MS).toBe(5_000);
 
     // 1. formatMicCaptureErrorReason preserves err.name on Error, DOMException-like objects, and plain objects
     expect(formatMicCaptureErrorReason(Object.assign(new Error('Invalid constraint'), { name: 'OverconstrainedError' }))).toBe(
@@ -7153,7 +7153,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
         undefined,
         (err) => viLocalErrors.push(err),
       );
-      await vi.advanceTimersByTimeAsync(3_100); // > REMOTE_VOICE_CLIENT_READY_TIMEOUT_MS (3000ms) without waiting on 4s/10s native timeout
+      await vi.advanceTimersByTimeAsync(5_100); // > REMOTE_VOICE_CLIENT_READY_TIMEOUT_MS (5000ms) without waiting on 4s/10s native timeout
       expect(await viStartRawP).toBe(true);
       expect(stopRawForVi).toHaveBeenCalledTimes(1);
       expect(streamingBridge.start).toHaveBeenCalledTimes(1);
@@ -10097,8 +10097,8 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
   it('enforces a single shared pre-ready timeout budget across ticket/ws_open/ws_ready while respecting explicit opts.readyTimeoutMs', async () => {
     vi.useFakeTimers();
     setupFakeWebAudio({ sampleRate: 16_000 });
-    expect(REMOTE_VOICE_CLIENT_READY_TIMEOUT_MS).toBe(3_000);
-    expect(REMOTE_VOICE_CLIENT_PRE_READY_TIMEOUT_MS).toBe(2_000);
+    expect(REMOTE_VOICE_CLIENT_READY_TIMEOUT_MS).toBe(5_000);
+    expect(REMOTE_VOICE_CLIENT_PRE_READY_TIMEOUT_MS).toBe(5_000);
     FakeWebSocket.instances.length = 0;
 
     try {
@@ -10130,27 +10130,27 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
         await res1.handle.stop(true);
       }
 
-      // Case 2: 1000ms ticket + 1100ms ws_open (= 2100ms > 2000ms total) MUST NOT reset budget -> expires at 2000ms with ws_open_timeout.
+      // Case 2: 2500ms ticket + 2600ms ws_open (= 5100ms > 5000ms total) MUST NOT reset budget -> expires at 5000ms with ws_open_timeout.
       FakeWebSocket.instances.length = 0;
       const startStallP = startRemoteVoiceSession({
         targetDeviceId: 'pc-1',
         fetchTicket: async () => {
-          await new Promise((res) => setTimeout(res, 1_000));
+          await new Promise((res) => setTimeout(res, 2_500));
           return { ticket: 't-ws-stall' };
         },
         onResult: vi.fn(),
         onError: vi.fn(),
       });
-      await vi.advanceTimersByTimeAsync(1_050);
+      await vi.advanceTimersByTimeAsync(2_550);
       expect(FakeWebSocket.instances).toHaveLength(1);
-      await vi.advanceTimersByTimeAsync(1_000); // cumulative 2050ms > 2000ms
+      await vi.advanceTimersByTimeAsync(2_500); // cumulative 5050ms > 5000ms
       const stallRes = await startStallP;
       expect(stallRes.ok).toBe(false);
       if (!stallRes.ok) {
         expect(stallRes.reason).toBe('ws_open_timeout');
       }
 
-      // Case 3: Explicit opts.readyTimeoutMs overrides default 2000ms budget (e.g. 6500ms allows 2000+2000+2000ms).
+      // Case 3: Explicit opts.readyTimeoutMs overrides default 5000ms budget (e.g. 6500ms allows 2000+2000+2000ms).
       FakeWebSocket.instances.length = 0;
       let resolveCustomTicket!: (v: { ticket: string }) => void;
       const startCustomP = startRemoteVoiceSession({
@@ -10431,8 +10431,8 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
         captureToken: latestCaptureToken,
       });
 
-      // Trigger REAL CONNECTING ws_open_timeout (3000ms without emitOpen)
-      await vi.advanceTimersByTimeAsync(3_100);
+      // Trigger REAL CONNECTING ws_open_timeout (5000ms without emitOpen)
+      await vi.advanceTimersByTimeAsync(5_100);
       expect(pendingStopRawResolvers.length).toBeGreaterThanOrEqual(1);
       expect(listeningEvents).toEqual([true]);
       expect(platformBridge.start).not.toHaveBeenCalled();
@@ -10795,8 +10795,8 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
           captureToken: latestCaptureToken,
         });
 
-        // Trigger real CONNECTING ws_open_timeout (3000ms without open)
-        await vi.advanceTimersByTimeAsync(3_100);
+        // Trigger real CONNECTING ws_open_timeout (5000ms without open)
+        await vi.advanceTimersByTimeAsync(5_100);
         expect(stopRaw).toHaveBeenCalledTimes(1);
         expect(listeningEvents).toEqual([true]);
 
@@ -11002,7 +11002,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
           captureToken: latestCaptureToken,
         });
 
-        await vi.advanceTimersByTimeAsync(3_100);
+        await vi.advanceTimersByTimeAsync(5_100);
         expect(stopRaw).toHaveBeenCalledTimes(1);
         expect(listeningEvents).toEqual([true]);
 
@@ -11551,7 +11551,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       });
       FakeWebSocket.instances.length = 0;
       apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValueOnce({ ticket: 't-clamshell-1' });
-      const sess1 = await startRemoteVoiceSession({ targetDeviceId: 'dev-official', onResult: vi.fn() });
+      const sess1 = await startRemoteVoiceSession({ targetDeviceId: 'dev-official', readyTimeoutMs: 150, onResult: vi.fn() });
       const audioConstraint1 = (fake.getUserMedia.mock.calls.at(-1)?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints;
       expect(audioConstraint1.deviceId).toEqual({ exact: 'lg-usb' });
       expect(sess1).toBeTruthy();
@@ -11559,7 +11559,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       currentSelectedUid = 'auto';
       invalidateRemoteMicDeviceCache();
       apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValueOnce({ ticket: 't-clamshell-2' });
-      const sess2 = await startRemoteVoiceSession({ targetDeviceId: 'dev-official', onResult: vi.fn() });
+      const sess2 = await startRemoteVoiceSession({ targetDeviceId: 'dev-official', readyTimeoutMs: 150, onResult: vi.fn() });
       const audioConstraint2 = (fake.getUserMedia.mock.calls.at(-1)?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints;
       expect(audioConstraint2.deviceId).toBeUndefined();
       expect(sess2).toBeTruthy();
@@ -11686,7 +11686,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       FakeWebSocket.instances.length = 0;
       apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValueOnce({ ticket: 't-prime-adopt' });
       const sess = await startRemoteVoiceSession({
-        targetDeviceId: 'dev-official',
+        targetDeviceId: 'dev-official', readyTimeoutMs: 150,
         primeOwnerToken: primeToken,
         onResult: vi.fn(),
       });
@@ -11701,7 +11701,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       invalidateRemoteMicDeviceCache();
       apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValueOnce({ ticket: 't-after-inv' });
       const sessAfter = await startRemoteVoiceSession({
-        targetDeviceId: 'dev-official',
+        targetDeviceId: 'dev-official', readyTimeoutMs: 150,
         primeOwnerToken: staleToken,
         onResult: vi.fn(),
       });
@@ -11765,7 +11765,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       FakeWebSocket.instances.length = 0;
       apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValueOnce({ ticket: 't-native-menu-adopt' });
       const sess = await startRemoteVoiceSession({
-        targetDeviceId: 'dev-official',
+        targetDeviceId: 'dev-official', readyTimeoutMs: 150,
         primeOwnerToken: tokenUsb,
         onResult: vi.fn(),
       });

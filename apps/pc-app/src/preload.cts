@@ -150,11 +150,11 @@ if (isHttpContext) {
     requestPermissions: () => ipcRenderer.invoke(VOICE_CHANNELS.requestPermissions),
     openPrivacySettings: (target: 'microphone' | 'speech') =>
       ipcRenderer.invoke(VOICE_CHANNELS.openPrivacySettings, target),
-    startListening: (options?: { locale?: string; initialPcmBase64?: string; finalizeOnly?: boolean; hotwords?: string[] }) =>
+    startListening: (options?: { locale?: string; initialPcmBase64?: string; finalizeOnly?: boolean; hotwords?: string[]; fallbackReason?: string }) =>
       ipcRenderer.invoke(VOICE_CHANNELS.startListening, options ?? {}),
     supportsPcmFinalize: true,
     supportsSystemPcmFinalize: process.platform === 'darwin',
-    finalizePcmListening: (options: { locale?: string; pcmBase64: string; hotwords?: string[] }) =>
+    finalizePcmListening: (options: { locale?: string; pcmBase64: string; hotwords?: string[]; fallbackReason?: string }) =>
       ipcRenderer.invoke(VOICE_CHANNELS.finalizePcmListening, options),
     stopListening: (options?: { abort?: boolean }) =>
       ipcRenderer.invoke(VOICE_CHANNELS.stopListening, options ?? {}),

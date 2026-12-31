@@ -184,6 +184,21 @@ const REMOTE_WORKER_WRITE_ERRNO_ALLOWLIST = new Set<string>([
   'EAGAIN',
 ]);
 
+const MAX_FALLBACK_REASON_LOG_CHARS = 120;
+
+function sanitizeVoiceFallbackReason(reason: unknown): string | undefined {
+  if (typeof reason !== 'string') return undefined;
+  const cleaned = reason
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return undefined;
+  return cleaned.length > MAX_FALLBACK_REASON_LOG_CHARS
+    ? cleaned.slice(0, MAX_FALLBACK_REASON_LOG_CHARS)
+    : cleaned;
+}
+
 function sanitizeRemoteVoiceErrorCode(code: unknown): string {
   if (typeof code === 'string') {
     const trimmed = code.trim();
@@ -2524,10 +2539,13 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
     initialPcmBase64?: string;
     finalizeOnly?: boolean;
     hotwords?: string[];
+    fallbackReason?: string;
     source?: 'in-app' | 'global';
     rendererEpoch?: number;
     onEvent?: (event: PcAppVoiceEvent) => void;
   }): Promise<{ ok: boolean; error?: string; target?: 'mic' | 'speech' }> => {
+    const fallbackReasonLog = sanitizeVoiceFallbackReason(options?.fallbackReason);
+    const fallbackReasonSuffix = fallbackReasonLog ? ` fallbackReason=${fallbackReasonLog}` : '';
     const isGlobalSource = options?.source === 'global';
     if (options?.rendererEpoch !== undefined && options.rendererEpoch !== rendererEpoch) {
       return { ok: false, error: 'cancelled' };
@@ -2718,7 +2736,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
               if (hotwordsTerms) {
                 startPcmCmd.hotwords = hotwordsTerms;
               }
-              appendVoiceLog(`mlx serve finalizeOnly variant=${variant} chunks=${prefillChunks.length}`);
+              appendVoiceLog(`mlx serve finalizeOnly variant=${variant} chunks=${prefillChunks.length}${fallbackReasonSuffix}`);
               utterance.stopRequested = true;
               if (worker.proc.stdin) {
                 if (!safeWriteChildStdin(worker.proc.stdin, `${JSON.stringify(startPcmCmd)}\n`)) {
@@ -2745,7 +2763,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
             if (selectedInputDevice !== 'auto') {
               startCmd.device = selectedInputDevice;
             }
-            appendVoiceLog(`mlx serve start variant=${variant} device=${selectedInputDevice} prefillChunks=${prefillChunks.length}`);
+            appendVoiceLog(`mlx serve start variant=${variant} device=${selectedInputDevice} prefillChunks=${prefillChunks.length}${fallbackReasonSuffix}`);
             if (worker.proc.stdin) {
               if (prefillChunks.length > 0) {
                 if (!safeWriteChildStdin(worker.proc.stdin, `${JSON.stringify({ cmd: 'prefill_reset' })}\n`)) {
@@ -2934,7 +2952,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
       }
     }
 
-    appendVoiceLog(`startListening model=${selectedModel} device=${selectedInputDevice} bin=${bin} args=${JSON.stringify(args)}`);
+    appendVoiceLog(`startListening model=${selectedModel} device=${selectedInputDevice} bin=${bin} args=${JSON.stringify(args)}${fallbackReasonSuffix}`);
     let child: ChildProcess;
     try {
       child = (deps.spawnHelper ?? ((p, a) => spawn(p, a, { stdio: ['pipe', 'pipe', 'pipe'] })))(bin, args);
@@ -3646,6 +3664,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         initialPcmBase64: typeof obj.initialPcmBase64 === 'string' ? obj.initialPcmBase64 : undefined,
         finalizeOnly: obj.finalizeOnly === true,
         hotwords: Array.isArray(obj.hotwords) ? obj.hotwords.filter((item): item is string => typeof item === 'string') : undefined,
+        fallbackReason: typeof obj.fallbackReason === 'string' ? obj.fallbackReason : undefined,
         source: 'in-app',
         rendererEpoch,
       });
@@ -3663,6 +3682,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         initialPcmBase64: typeof obj.pcmBase64 === 'string' ? obj.pcmBase64 : undefined,
         finalizeOnly: true,
         hotwords: Array.isArray(obj.hotwords) ? obj.hotwords.filter((item): item is string => typeof item === 'string') : undefined,
+        fallbackReason: typeof obj.fallbackReason === 'string' ? obj.fallbackReason : undefined,
         source: 'in-app',
         rendererEpoch,
       });
