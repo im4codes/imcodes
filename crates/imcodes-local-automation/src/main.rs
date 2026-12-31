@@ -652,7 +652,7 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                                     emit_event(&ev_tx, RpcEvent::ActionResult { id: None, trigger: ctx.trigger, results });
                                 }
                             } else {
-                                proximity.notify_screen_unlocked();
+                                proximity.notify_screen_unlocked_at(Instant::now());
                                 let results = execute_actions(&cfg.pc_unlock_actions, &ctx, &host).await;
                                 if !results.is_empty() {
                                     emit_event(&ev_tx, RpcEvent::ActionResult { id: None, trigger: ctx.trigger, results });
@@ -869,7 +869,7 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                                     emit_event(&ev_tx, RpcEvent::ActionResult { id: None, trigger: ctx.trigger, results });
                                 }
                             } else {
-                                proximity.notify_screen_unlocked();
+                                proximity.notify_screen_unlocked_at(now);
                                 let results = execute_actions(&cfg.pc_unlock_actions, &ctx, &host).await;
                                 if !results.is_empty() {
                                     emit_event(&ev_tx, RpcEvent::ActionResult { id: None, trigger: ctx.trigger, results });

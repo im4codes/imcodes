@@ -198,6 +198,7 @@ pub struct ProximityStateMachine {
     near_streak: u32,
     last_lock_at: Option<Instant>,
     last_unlock_at: Option<Instant>,
+    last_unlocked_at: Option<Instant>,
 }
 
 impl Default for ProximityStateMachine {
@@ -216,6 +217,7 @@ impl ProximityStateMachine {
             near_streak: 0,
             last_lock_at: None,
             last_unlock_at: None,
+            last_unlocked_at: None,
         }
     }
 
@@ -225,14 +227,30 @@ impl ProximityStateMachine {
         self.healthy_arm_streak = 0;
         self.was_healthy_since_unlock = false;
         self.has_observed_rssi_by_id.clear();
+        self.last_unlocked_at = None;
     }
 
     pub fn notify_screen_unlocked(&mut self) {
+        self.notify_screen_unlocked_at(Instant::now());
+    }
+
+    /// Record an unlocked-screen transition at `now`, resetting streaks and
+    /// starting the post-unlock grace cooldown (`cooldown_seconds`) for away-locks.
+    pub fn notify_screen_unlocked_at(&mut self, now: Instant) {
         self.weak_streak = 0;
         self.near_streak = 0;
         self.healthy_arm_streak = 0;
         self.was_healthy_since_unlock = false;
         self.has_observed_rssi_by_id.clear();
+        self.last_unlocked_at = Some(now);
+    }
+
+    fn away_lock_cooldown_anchor(&self) -> Option<Instant> {
+        match (self.last_lock_at, self.last_unlocked_at) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
     }
 
     pub fn is_armed_for_lock(&self) -> bool {
@@ -249,7 +267,7 @@ impl ProximityStateMachine {
         let last = if screen_locked {
             self.last_unlock_at
         } else {
-            self.last_lock_at
+            self.away_lock_cooldown_anchor()
         };
         let Some(ts) = last else { return 0 };
         let elapsed = now.saturating_duration_since(ts);
@@ -429,7 +447,7 @@ impl ProximityStateMachine {
 
             match dev_opt {
                 Some(dev) => {
-                    if dev.connected && dev.rssi.is_some() {
+                    if dev.rssi.is_some() {
                         self.has_observed_rssi_by_id.insert(id.clone(), true);
                     }
                     if is_device_healthy(dev, cfg.lock_threshold_dbm) {
@@ -475,7 +493,7 @@ impl ProximityStateMachine {
         }
 
         let cooled_down = self
-            .last_lock_at
+            .away_lock_cooldown_anchor()
             .map(|t| now.saturating_duration_since(t) >= cooldown)
             .unwrap_or(true);
         if !cooled_down {
@@ -569,10 +587,10 @@ impl ProximityStateMachine {
                         ProximityDeviceVerdict::IdleNoRssi
                     } else if is_device_healthy(dev, cfg.lock_threshold_dbm) || ble_healthy {
                         ProximityDeviceVerdict::Healthy
-                    } else if !dev.connected {
-                        ProximityDeviceVerdict::Lost
-                    } else {
+                    } else if dev.rssi.is_some() {
                         ProximityDeviceVerdict::Weak
+                    } else {
+                        ProximityDeviceVerdict::Lost
                     };
                     let effective_rssi = dev.rssi.or(if ble_eligible { ble_verified_rssi } else { None });
                     device_rows.push(ProximityDeviceStatus {
@@ -627,8 +645,8 @@ impl ProximityStateMachine {
 }
 
 fn is_device_near(dev: &PairedBluetoothDevice, unlock_threshold_dbm: i32) -> bool {
+    // macOS places paired iPhones/Watches under device_not_connected while still reporting live RSSI.
     dev.paired
-        && dev.connected
         && dev
             .rssi
             .map(|rssi| rssi >= unlock_threshold_dbm)
@@ -636,13 +654,13 @@ fn is_device_near(dev: &PairedBluetoothDevice, unlock_threshold_dbm: i32) -> boo
 }
 
 fn is_device_healthy(dev: &PairedBluetoothDevice, lock_threshold_dbm: i32) -> bool {
-    if !dev.paired || !dev.connected {
+    if !dev.paired {
         return false;
     }
     match dev.rssi {
         Some(rssi) => rssi >= lock_threshold_dbm,
         // Connected paired device without RSSI telemetry counts as present/healthy.
-        None => true,
+        None => dev.connected,
     }
 }
 
@@ -654,12 +672,9 @@ fn is_device_weak_or_lost(
     if !dev.paired {
         return false;
     }
-    if !dev.connected {
-        return trigger_on_signal_lost;
-    }
     match dev.rssi {
         Some(rssi) => rssi < lock_threshold_dbm,
-        None => false,
+        None => !dev.connected && trigger_on_signal_lost,
     }
 }
 
