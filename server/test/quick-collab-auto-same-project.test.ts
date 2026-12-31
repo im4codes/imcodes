@@ -1,5 +1,4 @@
 import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { buildApp } from '../src/index.js';
 import type { Database } from '../src/db/client.js';
@@ -887,8 +886,10 @@ describe('Quick-Collab auto same-project main-session sync & dismissal memory', 
   });
 
   it('migration 182 follows no-transaction, IF NOT EXISTS, CONCURRENTLY, and INVALID-index self-healing conventions', () => {
-    const sqlPath = resolve(process.cwd(), 'src/db/migrations/182_quick_collab_auto_same_project.sql');
-    const sql = readFileSync(sqlPath, 'utf8');
+    const sql = readFileSync(
+      new URL('../src/db/migrations/182_quick_collab_auto_same_project.sql', import.meta.url),
+      'utf8',
+    );
     expect(sql).toContain('-- imcodes:no-transaction');
     expect(sql).toContain('CREATE TABLE IF NOT EXISTS quick_collab_agent_dismissals');
     expect(sql).toContain('PRIMARY KEY (user_id, host_server_id, host_session_key, target_server_id, target_session_key)');
