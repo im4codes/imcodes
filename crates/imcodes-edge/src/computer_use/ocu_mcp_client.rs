@@ -1039,8 +1039,11 @@ impl TempScratchDirGuard {
     }
 
     pub(super) async fn cleanup(mut self) {
-        if let Some(dir) = self.0.take() {
-            let _ = tokio::fs::remove_dir_all(&dir).await;
+        // Keep the guard armed across the await point so Drop still cleans the
+        // scratch directory synchronously if the outer future is cancelled.
+        if let Some(dir) = self.0.as_ref() {
+            let _ = tokio::fs::remove_dir_all(dir).await;
+            self.0 = None;
         }
     }
 }
