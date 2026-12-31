@@ -1,26 +1,44 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { compileSharedTsToStandaloneCjs } from './shared-cjs-bundle.ts';
 import type {
   LOCAL_AUTOMATION_DEFAULTS as SharedLocalAutomationDefaultsMap,
+  LOCAL_AUTOMATION_IOS_WIFI_PAIRING_PHASES as SharedLocalAutomationIosWifiPairingPhases,
+  LOCAL_AUTOMATION_IOS_WIFI_PAIR_MODES as SharedLocalAutomationIosWifiPairModes,
+  LOCAL_AUTOMATION_PHONE_STATUS as SharedLocalAutomationPhoneStatusMap,
   PC_APP_LOCAL_AUTOMATION_CHANNELS as SharedLocalAutomationChannelsMap,
   LocalAutomationAction,
   LocalAutomationActionResult,
+  LocalAutomationBleState,
   LocalAutomationBluetoothConfig,
   LocalAutomationBtLockMode,
   LocalAutomationCommandResult,
   LocalAutomationConfig,
   LocalAutomationDetectionMode,
+  LocalAutomationDetectionSource,
+  LocalAutomationIosWifiPairMode,
+  LocalAutomationIosWifiPairingPhase,
+  LocalAutomationIosWifiPairingState,
   LocalAutomationMatchMode,
   LocalAutomationNotifySessionEvent,
+  LocalAutomationPairIosWifiOptions,
   LocalAutomationPhoneGestureKind,
   LocalAutomationPhoneKeywordRule,
   LocalAutomationPhonePlatform,
+  LocalAutomationPhoneStatus,
+  LocalAutomationProximityDeviceStatus,
+  LocalAutomationProximityDeviceVerdict,
   LocalAutomationProximityErrorCode,
+  LocalAutomationProximityEventKind,
+  LocalAutomationProximityLastEvent,
   LocalAutomationProximityPairQrResult,
+  LocalAutomationProximityStatus,
+  LocalAutomationRecognizedTextEntry,
+  LocalAutomationRuleStatus,
   LocalAutomationScanRegion,
+  LocalAutomationScreenOrientation,
   LocalAutomationState,
   LocalAutomationUnavailableReason,
   LocalAutomationUnlockBlockReason,
@@ -44,19 +62,34 @@ export type {
   ConnectedPhoneDeviceInfo,
   LocalAutomationAction,
   LocalAutomationActionResult,
+  LocalAutomationBleState,
   LocalAutomationBluetoothConfig,
   LocalAutomationBtLockMode,
   LocalAutomationCommandResult,
   LocalAutomationConfig,
   LocalAutomationDetectionMode,
+  LocalAutomationDetectionSource,
+  LocalAutomationIosWifiPairMode,
+  LocalAutomationIosWifiPairingPhase,
+  LocalAutomationIosWifiPairingState,
   LocalAutomationMatchMode,
   LocalAutomationNotifySessionEvent,
+  LocalAutomationPairIosWifiOptions,
   LocalAutomationPhoneGestureKind,
   LocalAutomationPhoneKeywordRule,
   LocalAutomationPhonePlatform,
+  LocalAutomationPhoneStatus,
+  LocalAutomationProximityDeviceStatus,
+  LocalAutomationProximityDeviceVerdict,
   LocalAutomationProximityErrorCode,
+  LocalAutomationProximityEventKind,
+  LocalAutomationProximityLastEvent,
   LocalAutomationProximityPairQrResult,
+  LocalAutomationProximityStatus,
+  LocalAutomationRecognizedTextEntry,
+  LocalAutomationRuleStatus,
   LocalAutomationScanRegion,
+  LocalAutomationScreenOrientation,
   LocalAutomationState,
   LocalAutomationUnavailableReason,
   LocalAutomationUnlockBlockReason,
@@ -65,16 +98,29 @@ export type {
 };
 export type LocalAutomationChannelsMap = typeof SharedLocalAutomationChannelsMap;
 export type LocalAutomationDefaultsMap = typeof SharedLocalAutomationDefaultsMap;
+export type LocalAutomationPhoneStatusMap = typeof SharedLocalAutomationPhoneStatusMap;
+export type LocalAutomationIosWifiPairModesList = typeof SharedLocalAutomationIosWifiPairModes;
+export type LocalAutomationIosWifiPairingPhasesList = typeof SharedLocalAutomationIosWifiPairingPhases;
 
 export interface SharedLocalAutomationValues {
   PC_APP_LOCAL_AUTOMATION_CHANNELS: LocalAutomationChannelsMap;
+  LOCAL_AUTOMATION_IOS_WIFI_PAIR_MODES: LocalAutomationIosWifiPairModesList;
+  LOCAL_AUTOMATION_IOS_WIFI_PAIRING_PHASES: LocalAutomationIosWifiPairingPhasesList;
+  LOCAL_AUTOMATION_PHONE_STATUS: LocalAutomationPhoneStatusMap;
   LOCAL_AUTOMATION_OPEN_EVENT: string;
+  LOCAL_AUTOMATION_OPEN_PENDING_KEY: string;
+  BLE_COMPANION_DEVICE_ID: string;
   LOCAL_AUTOMATION_DEFAULTS: LocalAutomationDefaultsMap;
 }
 
 interface RawSharedLocalAutomationModule {
   PC_APP_LOCAL_AUTOMATION_CHANNELS?: Record<string, unknown>;
+  LOCAL_AUTOMATION_IOS_WIFI_PAIR_MODES?: unknown;
+  LOCAL_AUTOMATION_IOS_WIFI_PAIRING_PHASES?: unknown;
+  LOCAL_AUTOMATION_PHONE_STATUS?: Record<string, unknown>;
   LOCAL_AUTOMATION_OPEN_EVENT?: unknown;
+  LOCAL_AUTOMATION_OPEN_PENDING_KEY?: unknown;
+  BLE_COMPANION_DEVICE_ID?: unknown;
   LOCAL_AUTOMATION_DEFAULTS?: Record<string, unknown>;
   createDefaultLocalAutomationConfig?: () => LocalAutomationConfig;
   createDefaultBluetoothConfig?: () => LocalAutomationBluetoothConfig;
@@ -91,10 +137,6 @@ interface CompiledSharedLocalAutomationResult {
 let cachedValues: SharedLocalAutomationValues | null = null;
 let cachedCreateDefaultConfig: (() => LocalAutomationConfig) | null = null;
 let cachedCreateDefaultBluetoothConfig: (() => LocalAutomationBluetoothConfig) | null = null;
-const compiledSourceCache = new Map<
-  string,
-  { mtimeMs: number; size: number; result: CompiledSharedLocalAutomationResult }
->();
 
 function resolveSharedSourcePath(explicitPath?: string): string | null {
   if (explicitPath) {
@@ -134,6 +176,29 @@ function freezeValidatedStringMap(
   return Object.freeze(frozen);
 }
 
+function freezeValidatedStringList(
+  raw: unknown,
+  field: string,
+  sourceLabel: string,
+): readonly string[] {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw new Error(`Invalid ${field} array in ${sourceLabel}`);
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string' || item.trim().length === 0) {
+      throw new Error(`Invalid ${field} entry in ${sourceLabel}`);
+    }
+    if (seen.has(item)) {
+      throw new Error(`Duplicate ${field} entry "${item}" in ${sourceLabel}`);
+    }
+    seen.add(item);
+    out.push(item);
+  }
+  return Object.freeze(out);
+}
+
 function parseSharedPayload(
   payload: RawSharedLocalAutomationModule | null | undefined,
   sourceLabel: string,
@@ -144,6 +209,17 @@ function parseSharedPayload(
   if (!openEvent) {
     throw new Error(`Invalid LOCAL_AUTOMATION_OPEN_EVENT in ${sourceLabel}`);
   }
+  const openPendingKey = typeof payload?.LOCAL_AUTOMATION_OPEN_PENDING_KEY === 'string'
+    && payload.LOCAL_AUTOMATION_OPEN_PENDING_KEY.trim()
+    ? payload.LOCAL_AUTOMATION_OPEN_PENDING_KEY.trim()
+    : null;
+  if (!openPendingKey) {
+    throw new Error(`Invalid LOCAL_AUTOMATION_OPEN_PENDING_KEY in ${sourceLabel}`);
+  }
+  const bleCompanionDeviceId = typeof payload?.BLE_COMPANION_DEVICE_ID === 'string'
+    && payload.BLE_COMPANION_DEVICE_ID.trim()
+    ? payload.BLE_COMPANION_DEVICE_ID.trim()
+    : 'ble:imcodes-companion';
   if (!payload?.LOCAL_AUTOMATION_DEFAULTS || typeof payload.LOCAL_AUTOMATION_DEFAULTS !== 'object') {
     throw new Error(`Invalid LOCAL_AUTOMATION_DEFAULTS in ${sourceLabel}`);
   }
@@ -153,7 +229,24 @@ function parseSharedPayload(
       'PC_APP_LOCAL_AUTOMATION_CHANNELS',
       sourceLabel,
     ) as unknown as LocalAutomationChannelsMap,
+    LOCAL_AUTOMATION_IOS_WIFI_PAIR_MODES: freezeValidatedStringList(
+      payload.LOCAL_AUTOMATION_IOS_WIFI_PAIR_MODES,
+      'LOCAL_AUTOMATION_IOS_WIFI_PAIR_MODES',
+      sourceLabel,
+    ) as unknown as LocalAutomationIosWifiPairModesList,
+    LOCAL_AUTOMATION_IOS_WIFI_PAIRING_PHASES: freezeValidatedStringList(
+      payload.LOCAL_AUTOMATION_IOS_WIFI_PAIRING_PHASES,
+      'LOCAL_AUTOMATION_IOS_WIFI_PAIRING_PHASES',
+      sourceLabel,
+    ) as unknown as LocalAutomationIosWifiPairingPhasesList,
+    LOCAL_AUTOMATION_PHONE_STATUS: freezeValidatedStringMap(
+      payload.LOCAL_AUTOMATION_PHONE_STATUS,
+      'LOCAL_AUTOMATION_PHONE_STATUS',
+      sourceLabel,
+    ) as unknown as LocalAutomationPhoneStatusMap,
     LOCAL_AUTOMATION_OPEN_EVENT: openEvent,
+    LOCAL_AUTOMATION_OPEN_PENDING_KEY: openPendingKey,
+    BLE_COMPANION_DEVICE_ID: bleCompanionDeviceId,
     LOCAL_AUTOMATION_DEFAULTS: Object.freeze({ ...payload.LOCAL_AUTOMATION_DEFAULTS }) as unknown as LocalAutomationDefaultsMap,
   };
 }
@@ -163,60 +256,24 @@ function compileSharedLocalAutomationFromSharedTs(sharedSourcePath?: string): Co
   if (!sourcePath) {
     throw new Error('Unable to locate shared/local-automation.ts');
   }
-  const absSourcePath = path.resolve(sourcePath);
-  const stat = statSync(absSourcePath);
-  const cached = compiledSourceCache.get(absSourcePath);
-  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
-    return cached.result;
+  const bundled = compileSharedTsToStandaloneCjs<RawSharedLocalAutomationModule>({
+    sourcePath,
+    emitDts: true,
+    tempPrefix: 'imcodes-local-automation-shared-',
+  });
+  if (
+    typeof bundled.loaded.createDefaultLocalAutomationConfig !== 'function'
+    || typeof bundled.loaded.createDefaultBluetoothConfig !== 'function'
+  ) {
+    throw new Error(`Missing default factory functions in ${sourcePath}`);
   }
-  const req = createRequire(import.meta.url);
-  const ts = req('typescript') as typeof import('typescript');
-  const sharedDir = path.dirname(sourcePath);
-  const baseName = path.basename(sourcePath, '.ts');
-  const tempDir = mkdtempSync(path.join(tmpdir(), 'imcodes-local-automation-shared-'));
-  try {
-    const program = ts.createProgram([sourcePath], {
-      module: ts.ModuleKind.CommonJS,
-      moduleResolution: ts.ModuleResolutionKind.Node10,
-      target: ts.ScriptTarget.ES2022,
-      rootDir: sharedDir,
-      outDir: tempDir,
-      resolveJsonModule: true,
-      declaration: true,
-      esModuleInterop: true,
-      skipLibCheck: true,
-    });
-    const emitResult = program.emit();
-    const compiledEntry = path.join(tempDir, `${baseName}.js`);
-    const compiledDts = path.join(tempDir, `${baseName}.d.ts`);
-    if (emitResult.emitSkipped || !existsSync(compiledEntry) || !existsSync(compiledDts)) {
-      throw new Error(`Failed to compile ${sourcePath}`);
-    }
-    writeFileSync(path.join(tempDir, 'package.json'), JSON.stringify({ type: 'commonjs' }), 'utf8');
-    const cjsContent = readFileSync(compiledEntry, 'utf8');
-    const loaded = createRequire(path.join(tempDir, 'package.json'))(`./${path.basename(compiledEntry)}`) as RawSharedLocalAutomationModule;
-    if (
-      typeof loaded.createDefaultLocalAutomationConfig !== 'function'
-      || typeof loaded.createDefaultBluetoothConfig !== 'function'
-    ) {
-      throw new Error(`Missing default factory functions in ${sourcePath}`);
-    }
-    const result: CompiledSharedLocalAutomationResult = {
-      values: parseSharedPayload(loaded, sourcePath),
-      cjsContent,
-      dtsContent: readFileSync(compiledDts, 'utf8'),
-      createDefaultLocalAutomationConfig: loaded.createDefaultLocalAutomationConfig,
-      createDefaultBluetoothConfig: loaded.createDefaultBluetoothConfig,
-    };
-    compiledSourceCache.set(absSourcePath, {
-      mtimeMs: stat.mtimeMs,
-      size: stat.size,
-      result,
-    });
-    return result;
-  } finally {
-    rmSync(tempDir, { recursive: true, force: true });
-  }
+  return {
+    values: parseSharedPayload(bundled.loaded, sourcePath),
+    cjsContent: bundled.cjsContent,
+    dtsContent: bundled.dtsContent!,
+    createDefaultLocalAutomationConfig: bundled.loaded.createDefaultLocalAutomationConfig,
+    createDefaultBluetoothConfig: bundled.loaded.createDefaultBluetoothConfig,
+  };
 }
 
 export function writePcAppSharedLocalAutomationJson({
@@ -295,7 +352,12 @@ function resolveLoadedSharedLocalAutomation(): {
 
 const LOADED_SHARED_LOCAL_AUTOMATION = resolveLoadedSharedLocalAutomation();
 export const PC_APP_LOCAL_AUTOMATION_CHANNELS = LOADED_SHARED_LOCAL_AUTOMATION.values.PC_APP_LOCAL_AUTOMATION_CHANNELS;
+export const LOCAL_AUTOMATION_IOS_WIFI_PAIR_MODES = LOADED_SHARED_LOCAL_AUTOMATION.values.LOCAL_AUTOMATION_IOS_WIFI_PAIR_MODES;
+export const LOCAL_AUTOMATION_IOS_WIFI_PAIRING_PHASES = LOADED_SHARED_LOCAL_AUTOMATION.values.LOCAL_AUTOMATION_IOS_WIFI_PAIRING_PHASES;
+export const LOCAL_AUTOMATION_PHONE_STATUS = LOADED_SHARED_LOCAL_AUTOMATION.values.LOCAL_AUTOMATION_PHONE_STATUS;
 export const LOCAL_AUTOMATION_OPEN_EVENT = LOADED_SHARED_LOCAL_AUTOMATION.values.LOCAL_AUTOMATION_OPEN_EVENT;
+export const LOCAL_AUTOMATION_OPEN_PENDING_KEY = LOADED_SHARED_LOCAL_AUTOMATION.values.LOCAL_AUTOMATION_OPEN_PENDING_KEY;
+export const BLE_COMPANION_DEVICE_ID = LOADED_SHARED_LOCAL_AUTOMATION.values.BLE_COMPANION_DEVICE_ID;
 export const LOCAL_AUTOMATION_DEFAULTS = LOADED_SHARED_LOCAL_AUTOMATION.values.LOCAL_AUTOMATION_DEFAULTS;
 export const createDefaultLocalAutomationConfig = LOADED_SHARED_LOCAL_AUTOMATION.createDefaultLocalAutomationConfig;
 export const createDefaultBluetoothConfig = LOADED_SHARED_LOCAL_AUTOMATION.createDefaultBluetoothConfig;

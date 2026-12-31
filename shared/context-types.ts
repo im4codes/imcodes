@@ -1,4 +1,8 @@
 import type { CloudSkillDocIndexResponse, CloudSkillDocsBinding } from './cloud-docs.js';
+import type {
+  ExternalMcpExtensionsHintBinding,
+  ExternalMcpExtensionsHintCatalog,
+} from './external-mcp-hint.js';
 import type { MemoryScoringWeights } from './memory-scoring.js';
 import type { ActivityGeneration } from './session-activity-types.js';
 import type {
@@ -143,7 +147,13 @@ export interface TransportMemoryRecallArtifact {
   cloudSkillDocsBinding?: CloudSkillDocsBinding;
   /** True when rendering replaces/clears a previously delivered Cloud Skill Docs catalog in this conversation. */
   cloudSkillDocsReplacePrevious?: boolean;
-  /** Pre-rendered startup memory/skills text without cloudSkillDocsIndex, so stripping/recomputing never scrapes injectedText. */
+  /** Structured external/remote MCP extension hint catalog so authority filtering re-renders cleanly without scraping injectedText. */
+  externalMcpExtensionsCatalog?: ExternalMcpExtensionsHintCatalog;
+  /** Non-secret authority binding for externalMcpExtensionsCatalog (verified against canonical turn authority before injection). */
+  externalMcpExtensionsBinding?: ExternalMcpExtensionsHintBinding;
+  /** True when rendering replaces/clears a previously delivered external MCP extension catalog in this conversation. */
+  externalMcpExtensionsReplacePrevious?: boolean;
+  /** Pre-rendered startup memory/skills text without cloudSkillDocsIndex or externalMcpExtensionsCatalog, so stripping/recomputing never scrapes injectedText. */
   startupBaseText?: string;
 }
 

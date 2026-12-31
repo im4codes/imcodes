@@ -8,6 +8,7 @@ import {
   AGENT_DELEGATION_COMPLETION_NOTIFICATION_MARKER,
   AGENT_DELEGATION_SENDER_MARKER,
 } from '../../shared/agent-delegation.js';
+import { AUTOMATION_WEBHOOK_SOURCE, AUTOMATION_WEBHOOK_TRIGGER_TAG } from '../../shared/automation-webhooks.js';
 import { CRON_CONTROL_PROTOCOL, CRON_RUN_TIMELINE } from '../../shared/cron-types.js';
 import { buildCollabInboundMessageText } from '../../shared/cross-server-collab.js';
 import { TASK_PAIR_AUTOMATION_KIND, TASK_PAIR_HEARTBEAT_AUTOMATION_KIND } from '../../shared/task-pair.js';
@@ -86,6 +87,8 @@ describe('classifyUserMessageOrigin', () => {
       { text: 'provisioning', automationKind: 'supervision-provisioning' },
       { text: 'run the report', [CRON_RUN_TIMELINE.PAYLOAD_KEY]: { scheduleId: 's1' } },
       { text: `${CRON_CONTROL_PROTOCOL.OPEN_TAG}id="x">run</imcodes-cron-control>` },
+      { text: 'webhook payload', externalEventSource: AUTOMATION_WEBHOOK_SOURCE },
+      { text: `<${AUTOMATION_WEBHOOK_TRIGGER_TAG} id="awh_1" provider="github" event="push">\nbody\n</${AUTOMATION_WEBHOOK_TRIGGER_TAG}>` },
       { text: 'discuss', p2pRunId: 'run_1', p2pDiscussionId: 'd1' },
       { text: 'implement the change', commandId: 'cmd_2', [USER_MESSAGE_ORIGIN_FIELDS.ORIGIN]: CHAT_MESSAGE_ORIGINS.SYSTEM },
     ]) {
@@ -95,5 +98,12 @@ describe('classifyUserMessageOrigin', () => {
 
   it('ignores an unknown origin stamp', () => {
     expect(classifyUserMessageOrigin({ text: 'hi', [USER_MESSAGE_ORIGIN_FIELDS.ORIGIN]: 'robot' })).toBe(CHAT_MESSAGE_ORIGINS.USER);
+  });
+
+  it('keeps prose mentioning the webhook tag mid-message or with a different tag prefix as user', () => {
+    expect(classifyUserMessageOrigin({ text: `why did <${AUTOMATION_WEBHOOK_TRIGGER_TAG} id="x"> trigger?` }))
+      .toBe(CHAT_MESSAGE_ORIGINS.USER);
+    expect(classifyUserMessageOrigin({ text: `<${AUTOMATION_WEBHOOK_TRIGGER_TAG}-docs>hello` }))
+      .toBe(CHAT_MESSAGE_ORIGINS.USER);
   });
 });

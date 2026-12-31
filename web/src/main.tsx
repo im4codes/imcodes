@@ -9,6 +9,7 @@ import { applyUiScale, initUiScale, readUiScale } from './ui-scale.js';
 import { installGlobalZoomedInputCaretFix } from './zoom-caret.js';
 import { installGlobalKeyboardAvoidance } from './global-keyboard-avoidance.js';
 import { installBrowserMemoryWatchdog } from './desktop-memory-budget.js';
+import { compactPendingSettledStorageOnStartup } from './local-storage-quota.js';
 import {
   isRemoteDesktopWallWindow,
   readRemoteDesktopWindowServerId,
@@ -56,6 +57,7 @@ initGlobalFontScale();
 initUiScale();
 installGlobalZoomedInputCaretFix();
 installBrowserMemoryWatchdog();
+compactPendingSettledStorageOnStartup();
 window.addEventListener(NATIVE_HOST_EVENT, () => {
   applyNativePlatformClasses();
   applyUiScale(readUiScale());
@@ -94,13 +96,23 @@ async function mountApp(): Promise<void> {
       document.getElementById('app')!,
     );
   } else if (remoteDesktopServerId || remoteDesktopWallEntry) {
-    const Entry = remoteDesktopWallEntry
-      ? (await import('./components/RemoteDesktopWallStandalone.js')).RemoteDesktopWallStandalone
-      : (await import('./components/RemoteDesktopStandalone.js')).RemoteDesktopStandalone;
+    const [Entry, { LiveControlHost }, { liveControlFleetRegistry }] = await Promise.all([
+      remoteDesktopWallEntry
+        ? import('./components/RemoteDesktopWallStandalone.js').then((m) => m.RemoteDesktopWallStandalone)
+        : import('./components/RemoteDesktopStandalone.js').then((m) => m.RemoteDesktopStandalone),
+      import('./components/LiveControlHost.js'),
+      import('./lib/live-control/fleet-registry.js'),
+    ]);
     hydrateStandaloneAuthFromStorage();
     document.documentElement.classList.add('remote-desktop-standalone-root');
+    window.addEventListener('pagehide', () => {
+      liveControlFleetRegistry.resetAccountState();
+    }, { once: true });
     render(
-      <Entry serverId={remoteDesktopServerId!} />,
+      <>
+        <Entry serverId={remoteDesktopServerId!} />
+        <LiveControlHost />
+      </>,
       document.getElementById('app')!,
     );
   } else if (cloudDocsStandaloneEntry) {

@@ -94,7 +94,7 @@ import { recordMachineActionAuthorized } from '../security/machine-exec-audit.js
 import { MACHINE_ACTION, MACHINE_ACTION_RATE_LIMIT, MACHINE_DENIAL_REASON, MACHINE_INTERACTIVE_SOURCE, evaluateMachineAction, type MachineAction } from '../../../shared/machine-access-policy.js';
 import { admitMachineAction, type MachineActionAdmissionInput } from '../share/shared-machine-authority.js';
 import { resolveDaemonCallerAuthority } from '../security/daemon-scope.js';
-import { SHARED_MACHINE_AUTHORITY_HEADER, TURN_AUTHORITY_INVALIDATED_REASON } from '../../../shared/shared-machine-authority.js';
+import { AUTHORITY_DENIAL_HEADER, SHARED_MACHINE_AUTHORITY_HEADER, TURN_AUTHORITY_INVALIDATED_REASON } from '../../../shared/shared-machine-authority.js';
 import { sanitizeUploadFilename } from '../../../shared/upload-filename.js';
 import { FS_GENERIC_ERROR_CODES } from '../../../shared/fs-error-codes.js';
 import { type EffectiveCoverage, type SharedActorEnvelope } from '../../../shared/tab-sharing.js';
@@ -1006,7 +1006,7 @@ async function authorizeSessionFileAccess(
   serverId: string,
   userId: string,
   mode: SharedFileAccessMode,
-): Promise<{ ok: true; sessionName?: string; sharedActor?: SharedActorEnvelope } | { ok: false; reason: string }> {
+): Promise<{ ok: true; sessionName?: string; sharedActor?: SharedActorEnvelope } | { ok: false; reason: string; authorityInvalidated?: boolean }> {
   let effectiveUserId = userId;
   let pinnedSessionName: string | undefined;
   let forceParticipantShareOnly = false;
@@ -1015,7 +1015,13 @@ async function authorizeSessionFileAccess(
       targetServerId: serverId,
       allowOwnerCrossServer: true,
     });
-    if (!authority.ok) return { ok: false, reason: authority.reason };
+    if (!authority.ok) {
+      return {
+        ok: false,
+        reason: authority.reason,
+        ...(authority.authorityInvalidated ? { authorityInvalidated: true } : {}),
+      };
+    }
     effectiveUserId = authority.actorUserId;
     if (authority.kind === 'participant_daemon') {
       forceParticipantShareOnly = true;
@@ -1560,8 +1566,91 @@ fileTransferRoutes.post('/:id/macos-open-full-disk-access', async (c) => {
   }
 });
 
+async function handleFullDaemonMachineDirectUpload(c: Context, serverId: string): Promise<Response> {
+  const userId = c.get('userId' as never) as string;
+  const nodeRole = c.get('nodeRole' as never) as string | undefined;
+  const sourceServerId = c.get('authServerId' as never) as string | undefined;
+  const authenticatedFullDaemon = nodeRole === 'full'
+    && typeof sourceServerId === 'string'
+    && sourceServerId !== serverId;
+  if (!authenticatedFullDaemon) {
+    return c.json({ error: 'scoped_auth' }, 403);
+  }
+  const access = await authorizeSessionFileAccess(c, serverId, userId, 'write');
+  if (!access.ok) {
+    if (access.authorityInvalidated) {
+      c.header(AUTHORITY_DENIAL_HEADER, TURN_AUTHORITY_INVALIDATED_REASON);
+      return c.json({ error: TURN_AUTHORITY_INVALIDATED_REASON, reason: TURN_AUTHORITY_INVALIDATED_REASON }, 403);
+    }
+    return c.json({ error: 'target_forbidden' }, 403);
+  }
+  const bridge = WsBridge.get(serverId);
+  if (!bridge.isDaemonConnected()) {
+    daemonPodRebalancer.requestDaemonRebalance(serverId, c.env.DB);
+    return c.json({ error: 'daemon_offline' }, 503);
+  }
+  const daemonGeneration = bridge.daemonConnectionGeneration();
+  if (!bridge.hasDaemonCapability(MACHINE_DIRECT_FILE_TRANSFER_CAPABILITY)) {
+    return c.json({ error: 'capability_unavailable' }, 409);
+  }
+  const body = await readBoundedJsonObject(c.req.raw, MACHINE_DIRECT_FILE_TRANSFER_LIMITS.MAX_CONTROL_BYTES);
+  if (!body.ok) return c.json({ error: body.tooLarge ? 'body_too_large' : 'invalid_body' }, body.tooLarge ? 413 : 400);
+  const parsed = validateMachineDirectUploadRequest(body.value);
+  if (!parsed.ok) return c.json({ error: parsed.error }, 400);
+  const preDispatch = await authorizeSessionFileAccess(c, serverId, userId, 'write');
+  if (!preDispatch.ok) {
+    if (preDispatch.authorityInvalidated) {
+      c.header(AUTHORITY_DENIAL_HEADER, TURN_AUTHORITY_INVALIDATED_REASON);
+      return c.json({ error: TURN_AUTHORITY_INVALIDATED_REASON, reason: TURN_AUTHORITY_INVALIDATED_REASON }, 403);
+    }
+    return c.json({ error: 'target_forbidden' }, 403);
+  }
+  const forwarded = refreshMachineDirectUploadAuthority(parsed.value);
+  try {
+    const result = await bridge.sendFileTransferRequest(
+      forwarded.requestId,
+      forwarded as unknown as Record<string, unknown>,
+      MACHINE_DIRECT_FILE_TRANSFER_LIMITS.TRANSFER_TIMEOUT_MS,
+      undefined,
+      daemonGeneration,
+    );
+    const postDispatch = await authorizeSessionFileAccess(c, serverId, userId, 'write');
+    if (!postDispatch.ok) {
+      if (postDispatch.authorityInvalidated) {
+        c.header(AUTHORITY_DENIAL_HEADER, TURN_AUTHORITY_INVALIDATED_REASON);
+        return c.json({ error: TURN_AUTHORITY_INVALIDATED_REASON, reason: TURN_AUTHORITY_INVALIDATED_REASON }, 403);
+      }
+      return c.json({ error: 'target_forbidden' }, 403);
+    }
+    if (result.type !== MACHINE_DIRECT_FILE_TRANSFER_MSG.DONE) {
+      return c.json({ error: typeof result.error === 'string' ? result.error : 'direct_failed' }, 409);
+    }
+    const attachment = result.attachment as AttachmentRef;
+    attachment.serverId = serverId;
+    return c.json({ type: MACHINE_DIRECT_FILE_TRANSFER_MSG.DONE, requestId: forwarded.requestId, attachment });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (message === TURN_AUTHORITY_INVALIDATED_REASON) {
+      c.header(AUTHORITY_DENIAL_HEADER, TURN_AUTHORITY_INVALIDATED_REASON);
+      return c.json({ error: TURN_AUTHORITY_INVALIDATED_REASON, reason: TURN_AUTHORITY_INVALIDATED_REASON }, 403);
+    }
+    if (message === 'target_forbidden') return c.json({ error: 'target_forbidden' }, 403);
+    if (message === 'timeout') return c.json({ error: 'direct_timeout' }, 504);
+    if (message === 'request_id_conflict') return c.json({ error: message }, 409);
+    return c.json({ error: 'daemon_offline' }, 503);
+  }
+}
+
 fileTransferRoutes.post('/:id/machine-direct-upload', async (c) => {
   const serverId = c.req.param('id')!;
+  const target = await c.env.DB.queryOne(
+    'SELECT node_role, revoked_at FROM servers WHERE id = $1',
+    [serverId],
+  ) as { node_role: string | null; revoked_at: number | null } | null;
+  if (!target || target.revoked_at) return c.json({ error: 'target_forbidden' }, 403);
+  if (target.node_role !== 'controlled') {
+    return handleFullDaemonMachineDirectUpload(c, serverId);
+  }
   const gate = await authorizeControlledFileTarget(c, serverId, MACHINE_DIRECT_FILE_TRANSFER_CAPABILITY, true);
   if (!gate.ok) return controlledTargetGateError(c, gate.reason);
   const body = await readBoundedJsonObject(c.req.raw, MACHINE_DIRECT_FILE_TRANSFER_LIMITS.MAX_CONTROL_BYTES);

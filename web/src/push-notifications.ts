@@ -186,6 +186,14 @@ export async function resetPushBadge(force = false): Promise<void> {
   return resetBadgePromise;
 }
 
+import {
+  attachNativePersonalAssistantLifecycleListeners,
+  clearNativePersonalAssistantAuth,
+  configureNativePersonalAssistantAuth,
+  detachNativePersonalAssistantLifecycleListeners,
+  syncNativePersonalAssistantDevice,
+} from './mobile-assistant-bridge.js';
+
 export async function initPushNotifications(
   apiKey: string,
   cfWorkerUrl: string,
@@ -193,14 +201,57 @@ export async function initPushNotifications(
 ): Promise<void> {
   if (!isNative()) return;
 
+  const initGen = ++nativePushGeneration;
+  const normalizedUrl = cfWorkerUrl.replace(/\/+$/, '');
+  const cleanUserId = typeof userId === 'string' && userId.trim() ? userId.trim() : null;
   await syncNativePushReplyAuth(apiKey, cfWorkerUrl, userId);
+  if (initGen !== nativePushGeneration) return;
+  if (cleanUserId) {
+    await configureNativePersonalAssistantAuth({ serverOrigin: cfWorkerUrl, userId: cleanUserId, apiKey });
+    if (initGen !== nativePushGeneration) return;
+  }
+  attachNativePersonalAssistantLifecycleListeners();
 
   const platform = getPlatform();
+  let seedPushToken: string | undefined;
+  const expectedPushPlatform: PushPlatform | null = platform === 'ios'
+    ? PUSH_PLATFORM_IOS
+    : (platform === 'android' && isFcmBuild() ? PUSH_PLATFORM_ANDROID_FCM : null);
+  if (cleanUserId && expectedPushPlatform) {
+    const confirmedTargets = await getRegisteredPushTargets(normalizedUrl, cleanUserId, { includePending: false })
+      .catch(() => []);
+    if (initGen !== nativePushGeneration) return;
+    const latest = confirmedTargets
+      .filter((t) => (
+        t.confirmed === true
+        && t.cleanupKind !== 'history'
+        && t.platform === expectedPushPlatform
+        && t.userId === cleanUserId
+        && typeof t.token === 'string'
+        && t.token.trim().length > 0
+      ))
+      .sort((a, b) => (
+        (b.lastConfirmedSeq ?? 0) - (a.lastConfirmedSeq ?? 0)
+        || (b.lastConfirmedAt ?? 0) - (a.lastConfirmedAt ?? 0)
+      ))[0];
+    if (latest) {
+      seedPushToken = latest.token.trim();
+    }
+  }
+  if (initGen !== nativePushGeneration) return;
+  const expectedAuth = cleanUserId
+    ? { serverOrigin: normalizedUrl, userId: cleanUserId }
+    : undefined;
+  void syncNativePersonalAssistantDevice({
+    ...(seedPushToken ? { pushToken: seedPushToken } : {}),
+    ...(expectedAuth ? { expectedAuth } : {}),
+  });
+
   if (platform === 'android' && !isFcmBuild()) {
     await initAndroidBackgroundPush(apiKey, cfWorkerUrl);
     return;
   }
-  await initApnsOrFcm(apiKey, cfWorkerUrl, userId);
+  await initApnsOrFcm(apiKey, cfWorkerUrl, userId, initGen);
 }
 
 function isFcmBuild(): boolean {
@@ -515,13 +566,21 @@ export async function requestAndroidBatteryOptimizationExemption(): Promise<Andr
 }
 
 export async function stopAndroidBackgroundPushOnLogout(): Promise<void> {
-  nativePushGeneration += 1;
+  const logoutPushGen = ++nativePushGeneration;
   const logoutAndroidGen = ++androidBgAuthGeneration;
   activeAndroidBgAuth = null;
   activeLiveActivityLocaleResync = null;
   pushSupported = false;
+  // Invalidate assistant generation, cached push token, and lifecycle listeners
+  // synchronously before any await so a slow listener teardown cannot let an
+  // in-flight sync survive or clear a newer login's binding after resuming.
+  detachNativePersonalAssistantLifecycleListeners();
+  const clearAssistantPromise = clearNativePersonalAssistantAuth();
   await raceWithTimeout(removeApnsFcmListeners().catch(() => undefined), 1_500, () => undefined);
-  await clearNativePushReplyAuth();
+  if (nativePushGeneration === logoutPushGen) {
+    await clearNativePushReplyAuth();
+  }
+  await clearAssistantPromise;
   await enqueueAndroidBgLifecycle(async () => {
     if (androidBgAuthGeneration !== logoutAndroidGen) return;
     const plugin = await getBackgroundPushPlugin();
@@ -600,8 +659,14 @@ export function resetAndroidBackgroundPushStateForTesting(): void {
 
 // ── APNs (iOS) / FCM (International Android) via @capacitor/push-notifications ──
 
-async function initApnsOrFcm(apiKey: string, cfWorkerUrl: string, explicitUserId?: string | null): Promise<void> {
-  const myGen = ++nativePushGeneration;
+async function initApnsOrFcm(
+  apiKey: string,
+  cfWorkerUrl: string,
+  explicitUserId?: string | null,
+  expectedInitGen?: number,
+): Promise<void> {
+  if (expectedInitGen !== undefined && expectedInitGen !== nativePushGeneration) return;
+  const myGen = expectedInitGen ?? ++nativePushGeneration;
   // Dynamic import to avoid bundling on web
   // @ts-ignore
   const { PushNotifications } = await import('@capacitor/push-notifications');
@@ -639,7 +704,7 @@ async function initApnsOrFcm(apiKey: string, cfWorkerUrl: string, explicitUserId
       if (myGen !== nativePushGeneration) return;
       const platform: PushPlatform =
         getPlatform() === 'ios' ? PUSH_PLATFORM_IOS : PUSH_PLATFORM_ANDROID_FCM;
-      await registerDeviceToken(token.value, platform, apiKey, cfWorkerUrl, myGen);
+      await registerDeviceToken(token.value, platform, apiKey, cfWorkerUrl, myGen, explicitUserId);
     }))) {
       await cleanupOwnHandles();
       return;
@@ -1104,6 +1169,7 @@ async function registerDeviceToken(
   apiKey: string,
   cfWorkerUrl: string,
   generation?: number,
+  explicitUserId?: string | null,
 ): Promise<void> {
   const normalizedUrl = cfWorkerUrl.replace(/\/+$/, '');
   const run = async (): Promise<void> => runWithPushTargetLock(normalizedUrl, token, async () => {
@@ -1191,7 +1257,19 @@ async function registerDeviceToken(
         supersedeHistory: isCurrentGen,
         ...(unregisterToken ? { unregisterToken } : {}),
       });
-      if (isCurrentGen) {
+      const stillCurrentGen = generation === undefined || generation === nativePushGeneration;
+      if (stillCurrentGen) {
+        const cleanExplicitUserId = typeof explicitUserId === 'string' && explicitUserId.trim()
+          ? explicitUserId.trim()
+          : null;
+        const userMismatch = Boolean(cleanExplicitUserId && activeUserId && activeUserId !== cleanExplicitUserId);
+        const sourceUserId = userMismatch ? null : (cleanExplicitUserId ?? activeUserId);
+        if (sourceUserId) {
+          void syncNativePersonalAssistantDevice({
+            pushToken: token,
+            expectedAuth: { serverOrigin: normalizedUrl, userId: sourceUserId },
+          });
+        }
         if (!includeNotificationTypes) {
           void fetchPushNotificationSettings();
         }

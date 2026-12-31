@@ -156,6 +156,23 @@ vi.mock('../../src/util/imc-dir.js', async () =>
   (await import('./helpers/command-handler-transport-queue-harness.js')).createImcDirMock());
 vi.mock('../../src/daemon/supervision-broker.js', async () =>
   (await import('./helpers/command-handler-transport-queue-harness.js')).createSupervisionBrokerMock());
+const agentSkillsTestGate = vi.hoisted(() => ({
+  next: undefined as (() => Promise<void>) | undefined,
+}));
+vi.mock('../../src/daemon/agent-skills.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/daemon/agent-skills.js')>();
+  return {
+    ...actual,
+    expandAgentSkillReferences: async (...args: Parameters<typeof actual.expandAgentSkillReferences>) => {
+      const gate = agentSkillsTestGate.next;
+      if (gate) {
+        agentSkillsTestGate.next = undefined;
+        await gate();
+      }
+      return actual.expandAgentSkillReferences(...args);
+    },
+  };
+});
 vi.mock('../../src/daemon/supervision-automation.js', async () =>
   (await import('./helpers/command-handler-transport-queue-harness.js')).createSupervisionAutomationMock());
 
@@ -2344,10 +2361,12 @@ describe('handleWebCommand transport queue behavior (resend, session_model & que
     enablePreferenceFeature();
     const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout');
     const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout');
-    let releasePreferenceLoad!: (value: unknown[]) => void;
-    listContextObservationsMock.mockImplementationOnce(() => new Promise((resolve) => {
-      releasePreferenceLoad = resolve;
-    }) as any);
+    // Hold session.send on the real pre-dispatch async step (expandAgentSkillReferences)
+    // since loadPreferenceProviderContext is now synchronous after project-identity migration.
+    let releaseSkillExpand!: () => void;
+    agentSkillsTestGate.next = () => new Promise<void>((resolve) => {
+      releaseSkillExpand = resolve;
+    });
 
     const store = getTransportQueueStore();
     let queued = false;
@@ -2406,7 +2425,7 @@ describe('handleWebCommand transport queue behavior (resend, session_model & que
     expect(transportSend).not.toHaveBeenCalled();
     expect(appendPendingMessagesToActiveTurn).not.toHaveBeenCalled();
 
-    releasePreferenceLoad([]);
+    releaseSkillExpand();
     await waitForAsync(() => serverLink.send.mock.calls.some(([payload]) => (
       payload?.type === 'command.ack'
       && payload?.commandId === 'cmd-sync-race-append'

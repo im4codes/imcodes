@@ -649,6 +649,7 @@ export function AgentSessionPickerModal({
 export interface AgentSessionPickerTriggerProps {
   selected: WorkPlanSessionOption | null;
   placeholder: string;
+  displayLabelOverride?: string | null;
   disabled?: boolean;
   allowClear?: boolean;
   testId?: string;
@@ -660,6 +661,7 @@ export interface AgentSessionPickerTriggerProps {
 export function AgentSessionPickerTrigger({
   selected,
   placeholder,
+  displayLabelOverride,
   disabled = false,
   allowClear = true,
   testId,
@@ -669,7 +671,7 @@ export function AgentSessionPickerTrigger({
 }: AgentSessionPickerTriggerProps) {
   const { t } = useTranslation();
   const label = selected
-    ? formatWorkPlanTargetReadable(selected, t('quick_collab.kind_sub'))
+    ? (displayLabelOverride?.trim() || formatWorkPlanTargetReadable(selected, t('quick_collab.kind_sub')))
     : placeholder;
   const dotClass = selected
     ? (selected.online === true

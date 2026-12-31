@@ -3,6 +3,7 @@
  * `session_rename` and `session_create` IM.codes MCP tools across daemon,
  * server, and cross-server / cross-pod RPC.
  */
+import { SESSION_IDENTITY_SESSION_MAX_CHARS } from './session-identity.js';
 
 export const SESSION_CONTROL_RPC_MSG = Object.freeze({
   RENAME_REQUEST: 'collab.session_rename_request',
@@ -23,6 +24,13 @@ export const SESSION_CONTROL_COLLAB_PATHS = Object.freeze({
 } as const);
 
 export const SESSION_LABEL_MAX_CHARS = 128;
+/**
+ * Bounded body size for the `/session/create` hook endpoint derived from the
+ * authoritative `SESSION_IDENTITY_SESSION_MAX_CHARS` code-point limit:
+ * worst-case JSON escaping (`\u00xx` = 6 UTF-8 bytes per code point) plus
+ * 16 KiB headroom for the remaining metadata fields and JSON framing.
+ */
+export const SESSION_CREATE_HOOK_MAX_BODY_BYTES = SESSION_IDENTITY_SESSION_MAX_CHARS * 6 + 16 * 1024;
 export const SESSION_RENAME_RPC_TIMEOUT_MS = 10_000;
 /** Bounded lock_timeout for the atomic rename+receipt transaction on PostgreSQL. */
 export const SESSION_RENAME_COMMIT_LOCK_TIMEOUT_MS = 1_500;
@@ -42,6 +50,12 @@ export const SESSION_RENAME_ERROR = Object.freeze({
   INTERNAL_ERROR: 'internal_error',
 } as const);
 export type SessionRenameErrorCode = typeof SESSION_RENAME_ERROR[keyof typeof SESSION_RENAME_ERROR];
+
+export const SESSION_CREATE_KINDS = Object.freeze({
+  MAIN: 'main',
+  SUB: 'sub',
+} as const);
+export type SessionCreateKind = typeof SESSION_CREATE_KINDS[keyof typeof SESSION_CREATE_KINDS];
 
 export const SESSION_CREATE_ERROR = Object.freeze({
   INVALID_REQUEST: 'validation_failed',
@@ -144,12 +158,15 @@ export type SessionRenameResult =
     };
 
 export interface SessionCreateRequest {
-  project: string;
+  kind?: SessionCreateKind;
+  project?: string;
   dir?: string;
   agentType?: string;
   label?: string | null;
   model?: string;
   effort?: string;
+  pin?: boolean;
+  identity?: string;
   targetServer?: string;
   targetServerId?: string;
 }
@@ -157,13 +174,19 @@ export interface SessionCreateRequest {
 export type SessionCreateResult =
   | {
       ok: true;
+      kind?: SessionCreateKind;
+      id?: string;
       sessionName: string;
+      parentSession?: string;
       projectName: string;
       projectDir: string;
       agentType: string;
       label: string | null;
       model?: string | null;
       effort?: string | null;
+      pinned?: boolean;
+      identityApplied?: boolean;
+      identityHint?: string;
       serverId?: string;
       serverName?: string;
     }

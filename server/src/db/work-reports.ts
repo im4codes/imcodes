@@ -10,6 +10,7 @@ import {
 import {
   WORK_REPORT_ACCESS_ROLES,
   WORK_REPORT_CATEGORIES,
+  WORK_REPORT_DONE_OUTCOMES,
   WORK_REPORT_ERRORS,
   WORK_REPORT_LIMITS,
   WORK_REPORT_OUTCOMES,
@@ -42,12 +43,20 @@ import {
 } from '../../../shared/work-reports.js';
 import type { WorkReportExtraAccessEntry } from '../enterprise-contract.js';
 import { notifyEnterpriseWorkReportSaved } from '../enterprise-host.js';
+import { appendWorkReportServerFilterClause, queryWorkReportServerCounts } from '../work-reports/server-counts.js';
 import {
   buildUpsertOriginInput,
   resolveSessionOrigin,
   resolveSessionOriginsBatch,
   type ResolvedSessionOrigin,
 } from '../work-reports/session-origin.js';
+import {
+  acquireWorkReportCoalesceLock,
+  findCoalesceWorkReportCandidate,
+  normalizeAutoCoalesceReportedAt,
+  normalizeWorkReportTitleForCoalesce,
+  shouldAttemptWorkReportCoalesce,
+} from '../work-reports/submission-guard.js';
 import type { Database } from './client.js';
 
 interface WorkReportRow {
@@ -548,6 +557,9 @@ export function buildWorkReportFilterWhere(
   if (filter.outcome) {
     clauses.push(`wr.outcome = ${push(filter.outcome)}`);
   }
+  if (filter.doneOnly) {
+    clauses.push(`wr.outcome IN (${WORK_REPORT_DONE_OUTCOMES.map((o) => `'${o}'`).join(', ')})`);
+  }
   if (filter.reviewStatus) {
     clauses.push(`wr.review_status = ${push(filter.reviewStatus)}`);
   }
@@ -567,7 +579,7 @@ export function buildWorkReportFilterWhere(
     );
   }
   if (filter.serverId && !filter.restrictServerId) {
-    clauses.push(`wr.server_id = ${push(filter.serverId)}`);
+    appendWorkReportServerFilterClause(clauses, filter.serverId, push);
   }
   if (filter.projectName) {
     clauses.push(`wr.project_name = ${push(filter.projectName)}`);
@@ -733,6 +745,7 @@ export async function listWorkReports(
       projectName: row.project_name,
       count: toNumber(row.cnt),
     }));
+    const byServer = await queryWorkReportServerCounts(tx, scopeWhereSql, scopeValues);
 
     const groups: WorkReportGroupInfo[] = [];
     if (indexedExtra.byGroup.size > 0) {
@@ -776,6 +789,7 @@ export async function listWorkReports(
       starred: toNumber(kpiRow?.starred),
       byCategory,
       byProject,
+      byServer,
     };
 
     return { items, total, page, pageSize, counts, groups };
@@ -887,6 +901,10 @@ export async function createOrUpsertWorkReport(
   const runOnce = async (): Promise<CreateOrUpsertWorkReportResult> =>
     db.transaction(async (tx) => {
       let existing: WorkReportRow | null = null;
+      let coalesced = false;
+      const autoCoalescable = shouldAttemptWorkReportCoalesce(input);
+      const now = Date.now();
+      await acquireWorkReportCoalesceLock(tx, { userId, input });
       if (input.reportId) {
         existing = await tx.queryOne<WorkReportRow>(
           `SELECT ${WORK_REPORT_COLUMNS}
@@ -904,6 +922,19 @@ export async function createOrUpsertWorkReport(
             FOR UPDATE`,
           [userId, input.dedupKey],
         );
+      }
+
+      if (!existing) {
+        const matched = await findCoalesceWorkReportCandidate<WorkReportRow>(tx, {
+          userId,
+          input,
+          columns: WORK_REPORT_COLUMNS,
+          now,
+        });
+        if (matched) {
+          existing = matched;
+          coalesced = true;
+        }
       }
 
       if (existing) {
@@ -1010,7 +1041,6 @@ export async function createOrUpsertWorkReport(
       const structuredBodyJson = JSON.stringify(nextStructuredBody);
       const deliverableIdsJson = JSON.stringify(nextDeliverableIds);
       const tagsJson = JSON.stringify(nextTags);
-      const now = Date.now();
 
       if (!existing) {
         const id = input.reportId?.trim() || `wr_${randomUUID().replace(/-/g, '').slice(0, 20)}`;
@@ -1020,9 +1050,11 @@ export async function createOrUpsertWorkReport(
           starred ? WORK_REPORT_REVIEW_STATUSES.STARRED : WORK_REPORT_REVIEW_STATUSES.UNREAD
         );
         const userNote = input.userNote?.trim() ?? '';
-        const reportedAt = typeof input.reportedAt === 'number' && Number.isFinite(input.reportedAt)
-          ? Math.trunc(input.reportedAt)
-          : now;
+        const reportedAt = autoCoalescable
+          ? normalizeAutoCoalesceReportedAt(input.reportedAt, now)
+          : (typeof input.reportedAt === 'number' && Number.isFinite(input.reportedAt)
+              ? Math.trunc(input.reportedAt)
+              : now);
         const inserted = await tx.queryOne<WorkReportRow>(
           `INSERT INTO work_reports (
              id, user_id, server_id, server_name, session_name, session_label,
@@ -1106,19 +1138,40 @@ export async function createOrUpsertWorkReport(
       ) as WorkReportReviewStatus;
       if (input.reviewStatus !== undefined) {
         nextReviewStatus = input.reviewStatus;
+      } else if (coalesced) {
+        const materialChange =
+          existing.outcome !== nextOutcome
+          || normalizeWorkReportTitleForCoalesce(existing.title) !== normalizeWorkReportTitleForCoalesce(nextTitle);
+        if (materialChange && nextReviewStatus !== WORK_REPORT_REVIEW_STATUSES.STARRED) {
+          nextReviewStatus = WORK_REPORT_REVIEW_STATUSES.UNREAD;
+        }
       } else if (contentChanged && params.resetUnreadOnChange && nextReviewStatus !== WORK_REPORT_REVIEW_STATUSES.STARRED) {
         nextReviewStatus = WORK_REPORT_REVIEW_STATUSES.UNREAD;
       }
       const reviewChanged = nextReviewStatus !== existing.review_status;
 
-      if (!contentChanged && !metaChanged && !reviewChanged) {
+      const incomingReportedAt = autoCoalescable
+        ? normalizeAutoCoalesceReportedAt(input.reportedAt, now)
+        : (typeof input.reportedAt === 'number' && Number.isFinite(input.reportedAt)
+            ? Math.trunc(input.reportedAt)
+            : now);
+      // Ignore delayed out-of-order reports inside the 24h window so older payloads never overwrite newer cards.
+      if (coalesced && incomingReportedAt < toNumber(existing.reported_at)) {
         const [hydrated] = await hydrateRows(tx, userId, [existing], emptyExtra);
         return { status: 'ok', report: hydrated!, created: false, updated: false };
       }
 
-      const nextReportedAt = contentChanged && typeof input.reportedAt === 'number' && Number.isFinite(input.reportedAt)
-        ? Math.trunc(input.reportedAt)
-        : toNumber(existing.reported_at);
+      const nextReportedAt = coalesced
+        ? Math.max(toNumber(existing.reported_at), incomingReportedAt)
+        : (contentChanged && typeof input.reportedAt === 'number' && Number.isFinite(input.reportedAt)
+            ? incomingReportedAt
+            : toNumber(existing.reported_at));
+      const reportedAtChanged = nextReportedAt !== toNumber(existing.reported_at);
+
+      if (!contentChanged && !metaChanged && !reviewChanged && !reportedAtChanged) {
+        const [hydrated] = await hydrateRows(tx, userId, [existing], emptyExtra);
+        return { status: 'ok', report: hydrated!, created: false, updated: false };
+      }
 
       const updated = await tx.queryOne<WorkReportRow>(
         `UPDATE work_reports

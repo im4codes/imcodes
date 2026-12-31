@@ -54,6 +54,7 @@ import {
   isValidWindowsSignerSha256,
 } from '../../shared/windows-artifact-publisher.js';
 import { execFileOffMain } from '../util/exec-helper.js';
+import { extractWindowsZipArchive } from './daemon-runtime-win-extract.js';
 import { fetchAndVerifyControlledNodeArtifactWithOriginFallback } from '../util/external-artifact-fetch.js';
 import { imcodesStateDir, imcodesStateDirForHome, IMCODES_HOME_ENV } from '../util/imcodes-state-dir.js';
 import { renderSystemdExecStart } from '../util/launch-target.js';
@@ -841,8 +842,7 @@ export async function extractDaemonRuntimeArchive(
     return;
   }
   if (platform === 'win32') {
-    const psScript = `Expand-Archive -LiteralPath '${archivePath.replace(/'/gu, "''")}' -DestinationPath '${destDir.replace(/'/gu, "''")}' -Force`;
-    await execFileOffMain('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript]);
+    await extractWindowsZipArchive(archivePath, destDir);
     return;
   }
   await execFileOffMain('unzip', ['-q', archivePath, '-d', destDir]);
@@ -2693,7 +2693,7 @@ export async function upgradeBundledDaemonRuntime(
     mkdirSync(releasesDir, { recursive: true });
     stagingDir = join(
       releasesDir,
-      `${DAEMON_RUNTIME_STAGING_PREFIX}${targetVer}-${process.pid}-${randomBytes(4).toString('hex')}`,
+      `${DAEMON_RUNTIME_STAGING_PREFIX}${randomBytes(4).toString('hex')}`,
     );
 
     if (options.extractArchive) {

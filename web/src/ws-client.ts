@@ -11,12 +11,22 @@ import {
   requestExternalRelayWsTicket,
 } from './multi-relay.js';
 import { USER_PREF_CHANGED_WS_TYPE, type UserPrefChangedWsMessage } from '@shared/non-developer-mode.js';
+import {
+  MOBILE_ASSISTANT_WS_MSG,
+  isMobileAssistantCommandPendingWsMessage,
+  type MobileAssistantCommandPendingWsMessage,
+} from '@shared/mobile-assistant.js';
+import {
+  handleMobileAssistantPendingWsMessage,
+  syncNativePersonalAssistantDevice,
+} from './mobile-assistant-bridge.js';
 import { SUBSESSION_PIN_WIRE_MSG } from '@shared/subsession-pin.js';
 import type { TimelineEvent } from '../../src/shared/timeline/types.js';
 import { markPerfFrame } from './perf-render-debug.js';
 import { DAEMON_LIVENESS_MSG, DAEMON_STATS_MSG } from '@shared/daemon-stats.js';
 import type { CallbackTaskRecord } from '@shared/callback-types.js';
 import type { QuickDataUpdatedMessage } from '@shared/quick-data.js';
+import type { RecentTopicsUpdatedWsMessage } from '@shared/recent-topics.js';
 import { REPO_MSG } from '@shared/repo-types.js';
 import { DAEMON_MSG } from '@shared/daemon-events.js';
 import { DAEMON_UPGRADE_BLOCK_REASON } from '@shared/daemon-upgrade.js';
@@ -231,6 +241,7 @@ export type SessionEventReason =
 export type ServerMessage =
   | ResourceChangedMessage
   | QuickDataUpdatedMessage
+  | RecentTopicsUpdatedWsMessage
   | UserPrefChangedWsMessage
   | DirectFileTransferServerMessage
   | ControlledNodeWorkerRefreshStatusMessage
@@ -437,6 +448,7 @@ export type ServerMessage =
   | { type: typeof MEMORY_WS.OBSERVATION_PROMOTE_RESPONSE; requestId?: string; success: boolean; audit?: Record<string, unknown>; error?: string; errorCode?: MemoryManagementErrorCode }
   | { type: 'share.role_changed'; reason?: string; effectiveRole: ShareRole; target: ShareTarget }
   | MemoryMcpStatusResponseMessage
+  | MobileAssistantCommandPendingWsMessage
   | MachineTerminalDaemonMessage;
 
 export type MachineTerminalEventHandler = (msg: MachineTerminalDaemonMessage) => void;
@@ -611,7 +623,7 @@ export function chunkSubSessionRebuildBatches<T>(items: readonly T[]): T[][] {
   return batches;
 }
 
-const OUTBOUND_MESSAGE_TOO_LARGE = 'Message too large';
+export const OUTBOUND_MESSAGE_TOO_LARGE = 'Message too large';
 
 function maxOutboundMessageBytes(msg: object): number {
   return (msg as { type?: unknown }).type === 'fs.write'
@@ -3070,6 +3082,7 @@ export class WsClient {
       this.attemptStartedAt = 0;
       this.wsOpenStartedAt = 0;
       this._connected = true;
+      void syncNativePersonalAssistantDevice();
       this._probePending = false;
       this._lastPongAt = 0;
       // Rebuild state is scoped to the actual WebSocket. Probe recovery keeps
@@ -3756,6 +3769,15 @@ export class WsClient {
         accountUserId: socketAccountUserId ?? msg.userId ?? null,
         fromSecondarySocket: socketAccountUserId !== null,
       });
+      return;
+    }
+    if (msg.type === MOBILE_ASSISTANT_WS_MSG.COMMAND_PENDING) {
+      if (this.isExternalRelaySocket() || this.shareTarget !== null) {
+        return;
+      }
+      if (isMobileAssistantCommandPendingWsMessage(msg)) {
+        void handleMobileAssistantPendingWsMessage(msg);
+      }
       return;
     }
     if (msg.type === TIMELINE_MESSAGES.EVENT) markPerfFrame(msg.event?.type ?? 'other');

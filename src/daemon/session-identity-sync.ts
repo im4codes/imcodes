@@ -9,6 +9,7 @@ import {
   removeSessionIdentitiesForSession,
 } from './session-identity-local-store.js';
 import { identityPromptHash } from '../util/identity-prompt-hash.js';
+import { ensureLegacyPreferencesMigratedInBackground } from './preference-identity-bridge.js';
 import {
   hasSessionIdentityProofChanged,
   isIdentityAuthorizationSnapshotCurrent,
@@ -260,6 +261,7 @@ export function startSessionIdentitySync(
     });
   };
   runTrackedCycle();
+  void ensureLegacyPreferencesMigratedInBackground().catch(() => {});
   syncTimer = setInterval(runTrackedCycle, SESSION_IDENTITY_SYNC_INTERVAL_MS);
   syncTimer.unref?.();
 }

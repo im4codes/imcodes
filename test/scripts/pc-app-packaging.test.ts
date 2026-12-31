@@ -4366,16 +4366,16 @@ exit 0
     expect(wfRaw).toContain('--require-sign');
 
     const wfDoc = parseYaml(wfRaw) as {
-      jobs: Record<string, { steps: Array<{ name?: string; uses?: string; with?: Record<string, unknown>; run?: string }> }>;
+      jobs: Record<string, { steps: Array<{ name?: string; uses?: string; if?: string; with?: Record<string, unknown>; run?: string }> }>;
     };
     const macSetupNode = wfDoc.jobs['build-macos']!.steps.find((s) => s.uses?.startsWith('actions/setup-node@'));
-    expect(macSetupNode?.with?.cache).toBe('npm');
+    expect(macSetupNode?.with?.cache).toBe("${{ runner.environment != 'self-hosted' && 'npm' || '' }}");
     expect(String(macSetupNode?.with?.['cache-dependency-path'])).toContain('apps/pc-app/package-lock.json');
-    expect(
-      wfDoc.jobs['build-macos']!.steps.some(
-        (s) => s.uses?.startsWith('actions/cache@') && String(s.with?.path).includes('~/Library/Caches/electron-builder'),
-      ),
-    ).toBe(true);
+    const macElectronCache = wfDoc.jobs['build-macos']!.steps.find(
+      (s) => s.uses?.startsWith('actions/cache@') && String(s.with?.path).includes('~/Library/Caches/electron-builder'),
+    );
+    expect(macElectronCache).toBeTruthy();
+    expect(macElectronCache?.if).toBe("runner.environment != 'self-hosted'");
     expect(
       wfDoc.jobs['build-macos']!.steps.some(
         (s) =>

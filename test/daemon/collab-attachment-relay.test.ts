@@ -541,17 +541,19 @@ describe('collab-attachment-relay', () => {
     mkdirSync(parenDir, { recursive: true });
     const parenFile = join(parenDir, 'shot (1).png');
     const unbalanced = join(dir, 'note (1.txt');
-    const unrelayed = join(dir, 'other.png');
+    const existingOther = join(dir, 'other.png');
+    const missingOther = join(dir, 'missing-other.png');
     writeFileSync(plain, 'PLAIN');
     writeFileSync(parenFile, 'PAREN');
     writeFileSync(unbalanced, 'UNBAL');
-    writeFileSync(unrelayed, 'OTHER');
+    writeFileSync(existingOther, 'OTHER');
 
     const map = new Map<string, string>([
       [plain, '/receiver/uploads/report.png'],
       // Real paren-safe transfers return paren-free remote paths (spaces still require <...>).
       [parenFile, '/receiver/uploads/my dir/shot_1.png'],
       [unbalanced, '/receiver/uploads/note_1.txt'],
+      [existingOther, '/receiver/uploads/other.png'],
     ]);
     const sendFile = vi.fn(async (transferPath: string) => {
       for (const [src, dst] of map) {
@@ -565,7 +567,7 @@ describe('collab-attachment-relay', () => {
     const msg = [
       `#1:(${plain}) [report.png](${plain}) [report](${plain} "report title")`,
       `#2:(${parenFile}) [shot (1).png](<${parenFile}>) [shot2](${parenFile})`,
-      `[note (1.txt](<${unbalanced}>) [other.png](${unrelayed}) [site](https://example.com)`,
+      `[note (1.txt](<${unbalanced}>) [other.png](${existingOther}) [missing](${missingOther}) [site](https://example.com)`,
       `Inline code example \`[report.png](${plain})\` stays literal.`,
       '```markdown',
       `[fenced-report](${plain})`,
@@ -581,12 +583,13 @@ describe('collab-attachment-relay', () => {
     });
 
     expect(res.failed).toEqual([]);
-    expect(res.relayed).toHaveLength(3);
+    expect(res.relayed).toHaveLength(4);
     expect(res.message).toContain('#1:(/receiver/uploads/report.png) [report.png](/receiver/uploads/report.png) [report](/receiver/uploads/report.png "report title")');
     expect(res.message).toContain('#2:(/receiver/uploads/my dir/shot_1.png) [shot (1).png](</receiver/uploads/my dir/shot_1.png>) [shot2](</receiver/uploads/my dir/shot_1.png>)');
     expect(res.message).toContain('[note (1.txt](</receiver/uploads/note_1.txt>)');
     expect(res.message).toContain('#3:(/receiver/uploads/note_1.txt)');
-    expect(res.message).toContain(`[other.png](${unrelayed})`);
+    expect(res.message).toContain('[other.png](/receiver/uploads/other.png)');
+    expect(res.message).toContain(`[missing](${missingOther})`);
     expect(res.message).toContain('[site](https://example.com)');
     // Code spans and fenced code blocks MUST stay verbatim.
     expect(res.message).toContain(`Inline code example \`[report.png](${plain})\` stays literal.`);
@@ -596,9 +599,12 @@ describe('collab-attachment-relay', () => {
     expect(extracted).toContain('/receiver/uploads/report.png');
     expect(extracted).toContain('/receiver/uploads/my dir/shot_1.png');
     expect(extracted).toContain('/receiver/uploads/note_1.txt');
+    expect(extracted).toContain('/receiver/uploads/other.png');
+    expect(extracted).toContain(missingOther);
     expect(extracted).not.toContain(plain);
     expect(extracted).not.toContain(parenFile);
     expect(extracted).not.toContain(unbalanced);
+    expect(extracted).not.toContain(existingOther);
   });
 
   it('counterexample (prefix collision): resolves full spaced Markdown destination before lookup when both prefix and spaced path exist or only prefix is relayed', async () => {
@@ -619,7 +625,7 @@ describe('collab-attachment-relay', () => {
       throw new Error(`unexpected ${transferPath}`);
     });
 
-    // Case 1: Both prefix and spaced file are relayed -> link MUST rewrite to `/receiver/draft.png`, never `/receiver/report.png draft.png`.
+    // Case 1: Both prefix and spaced file are auto-relayed -> link MUST rewrite to `/receiver/draft.png`, never `/receiver/report.png draft.png`.
     const bothRes = await relayMessageAttachmentsToServer({
       message: `#1:(${prefixFile}) [attachment](${spacedFile})`,
       files: [spacedFile],
@@ -633,11 +639,12 @@ describe('collab-attachment-relay', () => {
     expect(bothRes.message).not.toContain('/receiver/report.png draft.png');
     expect(extractMarkdownLocalFileDestinations(bothRes.message)).toEqual(['/receiver/draft.png']);
 
-    // Case 2: Only prefix is relayed -> spaced Markdown link MUST stay untouched at original `spacedFile` (never rewritten via prefix).
+    // Case 2: Only prefix is allowed -> rejected implicit spaced Markdown link stays untouched at original `spacedFile` (never rewritten via prefix, never added to failed[]).
     const prefixOnlyRes = await relayMessageAttachmentsToServer({
       message: `#1:(${prefixFile}) [attachment](${spacedFile})`,
       sourceServerId: 'srv-a',
       targetServerId: 'srv-b',
+      allowedFileCheck: async (candidate) => (candidate === spacedFile ? null : { path: candidate }),
       sendFile: sendMapped,
     });
     expect(prefixOnlyRes.failed).toEqual([]);

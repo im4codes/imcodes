@@ -3638,7 +3638,9 @@ describe('SessionControls (models, voice & skills)', () => {
       ]);
       const ws = makeWs();
       ws.sendSessionCommandUrgent.mockImplementationOnce(() => { throw new Error('ws offline'); });
-      sendSessionViaHttpMock.mockImplementationOnce(() => { throw new Error('http offline'); });
+      sendSessionViaHttpMock.mockImplementationOnce(() => {
+        throw Object.assign(new Error('http forbidden'), { status: 403 });
+      });
       const onSend = vi.fn();
       render(
         <SessionControls
@@ -3658,9 +3660,9 @@ describe('SessionControls (models, voice & skills)', () => {
       fireEvent.input(input);
       fireEvent.keyDown(input, { key: 'Enter' });
 
-      // Failed optimistic bubble emitted, but mounted chip & sessionStorage draft preserved for retry!
+      // Terminal dual-channel failure emits failed bubble and preserves mounted chip & sessionStorage draft for retry!
       expect(onSend).toHaveBeenCalledWith('fail-sess', '$$(review@team/review) audit diff', expect.objectContaining({
-        localFailure: 'http offline',
+        localFailure: 'http forbidden',
       }));
       expect(screen.getByTestId('composer-mounted-skill-review')).toBeTruthy();
       expect(sessionStorage.getItem('rcc_draft_skills_srv-fail:session:fail-sess')).toBeTruthy();

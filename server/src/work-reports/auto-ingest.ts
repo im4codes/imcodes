@@ -16,7 +16,9 @@ import {
   type WorkReportStructuredBody,
 } from '../../../shared/work-reports.js';
 import type { Database } from '../db/client.js';
+import type { Env } from '../env.js';
 import { createOrUpsertWorkReport } from '../db/work-reports.js';
+import { dispatchWorkReportToChannels } from '../channels/notifications.js';
 import logger from '../util/logger.js';
 import { isRawSubSessionName } from './session-origin.js';
 
@@ -242,7 +244,7 @@ export async function maybeAutoIngestCronReport(
       highlights: [truncate(summary, WORK_REPORT_LIMITS.MAX_BULLET_CHARS)],
     };
 
-    await createOrUpsertWorkReport(db, {
+    const upsertRes = await createOrUpsertWorkReport(db, {
       userId: job.user_id,
       resetUnreadOnChange: false,
       input: {
@@ -262,6 +264,20 @@ export async function maybeAutoIngestCronReport(
         reportedAt: params.reportedAt ?? Date.now(),
       },
     });
+    if (upsertRes.status === 'ok' && upsertRes.created && process.env.BOT_ENCRYPTION_KEY) {
+      void dispatchWorkReportToChannels(db, {
+        DB: db,
+        BOT_ENCRYPTION_KEY: process.env.BOT_ENCRYPTION_KEY,
+        SERVER_URL: process.env.SERVER_URL ?? '',
+      } as Env, {
+        userId: job.user_id,
+        serverId: params.serverId,
+        title,
+        summary,
+        category: classification.category,
+        outcome: classification.outcome,
+      }).catch(() => {});
+    }
     return { ingested: true };
   } catch (err) {
     logger.warn(

@@ -43,6 +43,8 @@ import { COLLAB_WS_MSG } from '../../shared/cross-server-collab.js';
 import { QUICK_COLLAB_WS_MSG } from '../../shared/quick-collab-agents.js';
 import { QUICK_COLLAB_VOTE_WS_MSG } from '../../shared/quick-collab-votes.js';
 import { handleQuickCollabVoteUpdatedFrame } from './quick-collab-vote-mcp.js';
+import { QUICK_COLLAB_ADD_APPROVAL_WS_MSG } from '../../shared/quick-collab-approvals.js';
+import { handleQuickCollabAddApprovalUpdatedFrame } from './quick-collab-approval-mcp.js';
 import {
   cancelPendingCollabDrainRetry,
   drainPendingCollabOnReconnect,
@@ -68,6 +70,10 @@ import { isP2pParticipantMemoryNoise } from './p2p-memory-filter.js';
 import { handleTcpTunnelBinaryFrame } from './tcp-tunnel-relay.js';
 import { buildSessionList, isTaskPairEngineDisabledByDeploymentEnv, resolveAuthoritativeSessionListState } from './session-list.js';
 import { timelineEmitter } from './timeline-emitter.js';
+import { getActiveChannelPluginManager, setActiveChannelPluginManager, startLifecycleChannelPluginManager } from './channels/manager.js';
+import { ExternalMcpHost, getActiveExternalMcpHost, setActiveExternalMcpHost } from './external-mcp-host.js';
+import { EXTERNAL_MCP_ENV_DIR_OVERRIDE } from '../../shared/external-mcp-local.js';
+import { isUnderTestRunner } from '../util/test-home-guard.js';
 import {
   cleanupSessionSharedMachineAuthorityOnRemoval,
   clearAllDaemonTurnAuthoritiesOnDisconnect,
@@ -1275,6 +1281,7 @@ export async function startup(): Promise<DaemonContext> {
         },
       });
       closeDaemonPortForwards('server_link_disconnected');
+      getActiveExternalMcpHost()?.cancelInflight();
       cancelPendingCollabDrainRetry();
     });
     const capabilitySyncServiceForOwner = (ownerId: string): CapabilitySyncService => {
@@ -1337,6 +1344,17 @@ export async function startup(): Promise<DaemonContext> {
         logger.warn({ error }, 'Capability operation outbox replay failed');
       });
     });
+    if (!isUnderTestRunner() || process.env[EXTERNAL_MCP_ENV_DIR_OVERRIDE] !== undefined) {
+      void getActiveExternalMcpHost()?.stop().catch(() => {});
+      const externalMcpHost = new ExternalMcpHost({
+        send: (frame) => serverLink!.trySend(frame),
+      });
+      setActiveExternalMcpHost(externalMcpHost);
+      externalMcpHost.start();
+      serverLink.onOpen(() => {
+        externalMcpHost.publishCatalogNow();
+      });
+    }
     const capabilitySyncHandler = new CapabilitySyncFrameHandler({
       serviceForOwner: capabilitySyncServiceForOwner,
       requestFullSnapshot: () => serverLink!.send({ type: CAPABILITY_SYNC_MSG.REQUEST }),
@@ -1455,6 +1473,10 @@ export async function startup(): Promise<DaemonContext> {
         handleQuickCollabVoteUpdatedFrame(msg);
         return;
       }
+      if (type === QUICK_COLLAB_ADD_APPROVAL_WS_MSG) {
+        handleQuickCollabAddApprovalUpdatedFrame(msg);
+        return;
+      }
       handleWebCommand(msg, serverLink!);
     });
     serverLink.onBinaryMessage((data) => {
@@ -1496,6 +1518,7 @@ export async function startup(): Promise<DaemonContext> {
         }
         void drainPendingCollabOnReconnect(serverLink ?? null);
         void drainPendingQuickCollabMessages();
+        void getActiveChannelPluginManager()?.sync();
         // Re-sync all sub-sessions (including idle ones) so server DB and
         // frontend stay in sync. The previous `state === 'running'` filter
         // left idle sub-sessions with `state: 'unknown'` in the web sidebar
@@ -1827,6 +1850,18 @@ export async function startup(): Promise<DaemonContext> {
     timelineEmitter.on(forwardTimelineEvent, { includeUserDeleted: true });
   }
 
+  if (serverLink) {
+    startLifecycleChannelPluginManager({
+      workerUrl: workerUrl!,
+      serverId,
+      token,
+      sendWs: (m) => { try { serverLink?.send(m); } catch { /* ignore */ } },
+      fallbackSendToSession: (sessionName, text) => sendExternalMessageToSession(sessionName, text),
+      listSessions: () => listSessions().map((s) => ({ name: s.name, label: s.label, state: s.state })),
+      persistBinding,
+      removeBinding,
+    });
+  }
   // Set up router context so inbound chat messages can be dispatched to routeMessage
   if (serverLink) {
     setRouterContext({
@@ -2571,6 +2606,10 @@ async function performShutdown(exitCode: number): Promise<void> {
         hookServer = null;
       }
       stopCronPreCheckCallbackSweeper();
+      await getActiveChannelPluginManager()?.stopAll().catch(() => {});
+      setActiveChannelPluginManager(null);
+      await getActiveExternalMcpHost()?.stop().catch(() => {});
+      setActiveExternalMcpHost(null);
       await cgroupValidationProbes?.stopPhase('mcp');
       logger.info({ shutdownPhase: 'mcp' }, 'Daemon shutdown phase MCP completed');
     },
@@ -3665,6 +3704,9 @@ export async function recoverAgyStalledSession(
   const silenceTimedOut = providerSilenceMs >= staleMs;
   if (!appendTimedOut && !silenceTimedOut) return false;
 
+  const streamTimeoutCount = diagnostic.streamTimeoutCount ?? 0;
+  const streamTimeoutAt = diagnostic.lastStreamTimeoutAt ?? null;
+
   // Running tools and active background work protect against both the normal 12m
   // silence threshold and unacknowledged active appends up to the bounded 20m
   // ceiling (preventing phantom tool / leaked background stalls from hanging forever).
@@ -3713,7 +3755,9 @@ export async function recoverAgyStalledSession(
     };
     recordAgyGenerationAttempt(runtime, generationKey, attemptState);
 
-    const effectiveWaitMs = appendTimedOut && backgroundSilenceMs === null ? unackedAgeMs : effectiveSilenceMs;
+    const effectiveWaitMs = appendTimedOut && backgroundSilenceMs === null
+      ? unackedAgeMs
+      : effectiveSilenceMs;
     const minutes = Math.max(1, Math.round(effectiveWaitMs / 60_000));
     const sessionRecord = getSession(s.name);
     const capturedOwner = {
@@ -3741,6 +3785,7 @@ export async function recoverAgyStalledSession(
           effectiveSilenceMs,
           staleMs,
           activeWorkCeilingMs,
+          ...(streamTimeoutCount > 0 ? { streamTimeoutCount, streamTimeoutAt } : {}),
           unackedCount,
           unackedAgeMs,
           diagnostic,

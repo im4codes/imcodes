@@ -39,6 +39,16 @@ import { doesWsMatchTarget } from '../ws-target-guard.js';
 import { normalizeRelayOrigin } from '../multi-relay.js';
 import { buildTargetAccountKey, resolveStickyTargetAccountUserId, type StickyTargetAccountEntry } from '../stores/auth-scope.js';
 import { dispatchSessionSend } from '../session-send-transport.js';
+import {
+  markReconnectOutboxEntryHttpAccepted,
+  markReconnectOutboxEntryRetryable,
+  resolveMatchedReconnectWs,
+  resolveScopedAccountUserId,
+} from '../util/reconnect-send-outbox.js';
+import {
+  formatSessionSendErrorMessage,
+  isTerminalSessionSendError,
+} from '../util/send-error-classification.js';
 import type { TerminalDiff, SessionInfo } from '../types.js';
 import type { AppliedSessionRestartState } from '@shared/session-restart-contract.js';
 import { doesTimelineEventMatchSessionInstance, type SessionSwitchBaseline, type SessionSwitchComparable } from '../session-state-updates.js';
@@ -573,6 +583,13 @@ export function SubSessionWindow({
     const newCommandId = globalThis.crypto?.randomUUID?.()
       ?? `cmd-${Date.now()}-${Math.random().toString(16).slice(2)}`;
     try {
+      const scopedWs = resolveMatchedReconnectWs(ws, serverId, normalizedPropRelayOrigin);
+      const retryScope = {
+        externalRelayOrigin: normalizedPropRelayOrigin,
+        accountUserId: resolveScopedAccountUserId(ws, serverId, normalizedPropRelayOrigin),
+        serverId,
+        sessionName: sub.sessionName,
+      };
       // Retry replays the ORIGINAL send verbatim: `resendExtra` already carries
       // the alias A′ map resolved when the user first composed it, so we do NOT
       // re-resolve here (Cx1-2/Cx1-3).
@@ -582,8 +599,15 @@ export function SubSessionWindow({
         ...(resendExtra ?? {}),
         commandId: newCommandId,
       }, (err) => {
-        markOptimisticFailed(newCommandId, err instanceof Error ? err.message : String(err || 'Send failed'));
-      }, undefined, normalizedPropRelayOrigin !== undefined ? { externalRelayOrigin: normalizedPropRelayOrigin } : undefined);
+        markOptimisticFailed(newCommandId, formatSessionSendErrorMessage(err));
+      }, () => {
+        markReconnectOutboxEntryHttpAccepted(retryScope, newCommandId, scopedWs);
+      }, {
+        ...(normalizedPropRelayOrigin !== undefined ? { externalRelayOrigin: normalizedPropRelayOrigin } : {}),
+        onTransientHttpFailure: () => {
+          markReconnectOutboxEntryRetryable(retryScope, newCommandId, undefined, scopedWs);
+        },
+      });
       requestActiveTimelineRefreshAfterUserAction();
     } catch {
       return;
@@ -1556,7 +1580,7 @@ export function SubSessionWindow({
             ...(meta?.extra ? { resendExtra: meta.extra } : {}),
             ...(meta?.queueAppend ? { queueAppend: true } : {}),
           });
-          if (meta?.commandId && meta.localFailure) {
+          if (meta?.commandId && meta.localFailure && isTerminalSessionSendError(meta.localFailure)) {
             markOptimisticFailed(meta.commandId, meta.localFailure);
           }
           scrollToBottom();

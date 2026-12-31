@@ -1,0 +1,131 @@
+/* Live Control — Light Theme */
+
+html[data-theme="light"] .live-control-dock {
+  background: rgba(255, 255, 255, 0.96);
+  border-color: rgba(15, 23, 42, 0.14);
+  box-shadow: 0 18px 40px rgba(15, 23, 42, 0.16);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .live-control-status-text,
+html[data-theme="light"] .live-control-muted,
+html[data-theme="light"] .live-control-drawer-title {
+  color: #475569;
+}
+
+html[data-theme="light"] .live-control-view-pills {
+  background: #f1f5f9;
+  border-color: rgba(15, 23, 42, 0.12);
+}
+
+html[data-theme="light"] .live-control-pill {
+  color: #334155;
+}
+
+html[data-theme="light"] .live-control-pill.is-active {
+  background: #e0f2fe;
+  color: #0369a1;
+}
+
+html[data-theme="light"] .live-control-target-select,
+html[data-theme="light"] .live-control-btn {
+  background: #f8fafc;
+  border-color: rgba(15, 23, 42, 0.16);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .live-control-btn.is-primary {
+  background: #0284c7;
+  border-color: #0284c7;
+  color: #ffffff;
+}
+
+html[data-theme="light"] .live-control-btn.is-active {
+  background: #fef3c7;
+  border-color: #f59e0b;
+  color: #92400e;
+}
+
+html[data-theme="light"] .live-control-btn.is-danger {
+  background: #fee2e2;
+  border-color: #f87171;
+  color: #991b1b;
+}
+
+html[data-theme="light"] .live-control-icon-btn {
+  border-color: rgba(15, 23, 42, 0.14);
+  color: #334155;
+}
+
+html[data-theme="light"] .live-control-banner.is-info {
+  background: #e0f2fe;
+  border-color: #7dd3fc;
+  color: #0c4a6e;
+}
+
+html[data-theme="light"] .live-control-banner.is-warning {
+  background: #fef3c7;
+  border-color: #f59e0b;
+  color: #78350f;
+}
+
+html[data-theme="light"] .live-control-banner.is-muted {
+  background: #f1f5f9;
+  border-color: rgba(15, 23, 42, 0.12);
+  color: #334155;
+}
+
+html[data-theme="light"] .live-control-action-tool {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .live-control-action-item.is-error {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .live-control-modal-backdrop {
+  background: rgba(15, 23, 42, 0.38);
+}
+
+html[data-theme="light"] .live-control-modal {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.16);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .live-control-modal-header,
+html[data-theme="light"] .live-control-modal-footer,
+html[data-theme="light"] .live-control-section,
+html[data-theme="light"] .live-control-drawer {
+  border-color: rgba(15, 23, 42, 0.12);
+}
+
+html[data-theme="light"] .live-control-profile-tab {
+  background: #f8fafc;
+  border-color: rgba(15, 23, 42, 0.14);
+  color: #334155;
+}
+
+html[data-theme="light"] .live-control-profile-tab.is-active {
+  background: #e0f2fe;
+  border-color: #0284c7;
+  color: #0369a1;
+}
+
+html[data-theme="light"] .live-control-field,
+html[data-theme="light"] .live-control-checkbox {
+  color: #334155;
+}
+
+html[data-theme="light"] .live-control-field input,
+html[data-theme="light"] .live-control-field select {
+  background: #f8fafc;
+  border-color: rgba(15, 23, 42, 0.18);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .live-control-error {
+  background: #fef2f2;
+  border-color: #fca5a5;
+  color: #991b1b;
+}

@@ -4,6 +4,7 @@ import { COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS } from './computer-use.js';
 import { MEMORY_MCP_TOOL_NAMES } from './memory-mcp-contracts.js';
 import { MESSAGE_PIN_MCP_TOOLS } from './message-pins.js';
 import { DELIVERABLE_MCP_TOOL_NAME_LIST } from './deliverables.js';
+import { RECENT_TOPIC_MCP_TOOLS, RECENT_TOPIC_MCP_TOOL_NAME_LIST } from './recent-topics.js';
 import { WORK_REPORT_MCP_TOOL_NAME_LIST } from './work-reports.js';
 import { WORK_PLAN_MCP_TOOL_NAME_LIST } from './work-plans.js';
 import { P2P_MCP_TOOL_NAME_LIST } from './p2p-mcp-tools.js';
@@ -11,6 +12,7 @@ import { REMOTE_EXEC_MAX_TIMEOUT_MS } from './remote-exec.js';
 import { VOICE_HOTWORDS_MCP_TOOLS } from './voice-hotwords.js';
 import { COLLAB_MCP_TOOL_NAME_LIST } from './cross-server-collab.js';
 import { QUICK_COLLAB_MCP_TOOL_NAME_LIST } from './quick-collab-agents.js';
+import { MOBILE_ASSISTANT_MCP_GROUP_ID, MOBILE_ASSISTANT_MCP_TOOL_NAME_LIST } from './mobile-assistant.js';
 export {
   MCP_TOOL_DISCOVERY_DESCRIPTION,
   MCP_TOOL_DISCOVERY_REFRESH_INSTRUCTIONS,
@@ -128,6 +130,12 @@ export const MCP_TOOL_GROUPS: readonly McpToolGroupDefinition[] = Object.freeze(
     tools: Object.freeze([...DELIVERABLE_MCP_TOOL_NAME_LIST]),
   }),
   Object.freeze({
+    id: 'recent-topics',
+    aliases: Object.freeze(['recent topic', 'recent topics', 'topic', 'topics', '最近话题', '话题']),
+    summary: 'Record, update, list, and delete AI-maintained recent conversation topics with message anchors.',
+    tools: Object.freeze([...RECENT_TOPIC_MCP_TOOL_NAME_LIST]),
+  }),
+  Object.freeze({
     id: 'work-reports',
     aliases: Object.freeze(['work report', 'work reports', 'work-reports', '工作汇报', '汇报', '日报', '周报']),
     summary: 'Submit, list, search, and delete structured work reports in the Work Reports Center.',
@@ -229,6 +237,29 @@ export const MCP_TOOL_GROUPS: readonly McpToolGroupDefinition[] = Object.freeze(
     summary: 'Cross-machine tasks, messaging, history & quick-collab @agent roster/votes (collab_*, quick_collab_*).',
     tools: Object.freeze([...COLLAB_MCP_TOOL_NAME_LIST, ...QUICK_COLLAB_MCP_TOOL_NAME_LIST]),
   }),
+  Object.freeze({
+    id: MOBILE_ASSISTANT_MCP_GROUP_ID,
+    aliases: Object.freeze([
+      'mobile assistant',
+      'personal assistant',
+      'location',
+      'alarm',
+      'calendar',
+      'reminder',
+      'reminders',
+      '闹钟',
+      '位置',
+      '定位',
+      '日历',
+      '日程',
+      '提醒',
+      '提醒事项',
+      '贴身助理',
+      '手机助理',
+    ]),
+    summary: 'Invoke the user personal mobile device assistant (status, location, alarms, calendar, reminders).',
+    tools: Object.freeze([...MOBILE_ASSISTANT_MCP_TOOL_NAME_LIST]),
+  }),
 ]);
 
 
@@ -305,6 +336,8 @@ export const MCP_TOOL_DISCOVERY_DEFAULT_ACTIVE: readonly string[] = Object.freez
   ...DELIVERABLE_MCP_TOOL_NAME_LIST,
   // Work reports submission and lookup stay always-active without discovery round-trips.
   ...WORK_REPORT_MCP_TOOL_NAME_LIST,
+  // Lightweight topic upsert stays always-active; list/delete discover via group:recent-topics.
+  RECENT_TOPIC_MCP_TOOLS.RECORD,
 ]);
 
 export function isDefaultActiveMcpTool(name: string): boolean {

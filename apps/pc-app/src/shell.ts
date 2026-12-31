@@ -40,7 +40,7 @@ import {
   type ScreenCaptureController,
   type ScreenCaptureControllerDeps,
 } from './screen-capture.js';
-import { LOCAL_AUTOMATION_OPEN_EVENT } from './shared-local-automation.js';
+import { createPendingOpenLocalAutomationController } from './pending-open-local-automation.js';
 import { createPcAppMicTestController } from './mic-test.js';
 import {
   attachWindowSecurityGuards,
@@ -446,6 +446,7 @@ export interface PcAppShellInstance {
   };
   ensureWindow: () => Promise<ShellWindowLike>;
   focusWindow: () => Promise<ShellWindowLike | null>;
+  openLocalAutomation: () => void;
   handleExternalDeepLink: (rawUrl: string, source?: PcAppDeepLinkSource) => Promise<boolean>;
   handleExternalArgv: (argv: readonly string[], source?: PcAppDeepLinkSource) => Promise<boolean>;
   showServerPicker: () => Promise<void>;
@@ -535,6 +536,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     wc.on('before-input-event', (event: unknown, input: unknown) => {
       const typedInput = input as PcAppBeforeInputEventInput;
       if (altGraphTracker.handleInput(typedInput)) return;
+      if (remoteDesktopCaptureWebContents.has(wc as TrustedShortcutWebContentsLike)) return;
       handleGlobalVoiceBeforeInput(
         event as { preventDefault?: () => void } | null | undefined,
         typedInput,
@@ -688,6 +690,11 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     }
   };
 
+  const pendingOpenLocalAutomation = createPendingOpenLocalAutomationController(
+    () => mainWindow,
+    () => controller.currentTrustedOrigin(),
+  );
+
   const selectTrustedServer = async (
     origin: string,
     options?: { bypassLocalBundleOnce?: boolean; preserveRecoveryEpoch?: boolean },
@@ -696,6 +703,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     if (!options?.preserveRecoveryEpoch) {
       windowRecovery.onServerSelected(origin);
     }
+    pendingOpenLocalAutomation.clear('server_selected');
     resetMenuShortcutSuppression();
     try {
       webBundle.promotePendingForOrigin(origin);
@@ -723,6 +731,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     if (!options?.preserveRecoveryBudget) {
       windowRecovery.onWelcomeScreenLoaded();
     }
+    pendingOpenLocalAutomation.clear('welcome');
     resetMenuShortcutSuppression();
     localNodeControllerRef?.invalidateOriginContext();
     activePrimaryAccountUserId = null;
@@ -951,14 +960,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
   };
 
   const handleOpenLocalAutomation = () => {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
-    if (!controller.currentTrustedOrigin()) return;
-    void mainWindow.webContents
-      .executeJavaScript?.(
-        `window.dispatchEvent(new CustomEvent(${JSON.stringify(LOCAL_AUTOMATION_OPEN_EVENT)}))`,
-        true,
-      )
-      ?.catch(() => {});
+    pendingOpenLocalAutomation.request(mainWindow, controller.currentTrustedOrigin());
   };
 
   const reloadFromRecoveryTarget = (win: ShellWindowLike, options: { ignoreCache: boolean }) => {
@@ -1244,10 +1246,23 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     getActivePrimaryOrigin: () => controller.getActiveOrigin(),
     getActivePrimaryAccountUserId: () => activePrimaryAccountUserId,
     onActivePrimaryAccountChanged: (nextUserId) => {
+      const prevUserId = activePrimaryAccountUserId;
+      const isFirstPrimaryBind = prevUserId === null && nextUserId !== null;
+      if (
+        !isFirstPrimaryBind
+        || hasConflictingPrimaryAccountUserId(lastRawGlobalVoiceTarget, controller.getActiveOrigin(), nextUserId)
+      ) {
+        activePrimaryAccountUserId = nextUserId;
+        captureRendererEpoch += 1;
+        clearGlobalVoiceTargetAndPending('account_changed');
+        screenCaptureControllerRef?.onActiveScopeChanged('account_changed');
+        return;
+      }
       activePrimaryAccountUserId = nextUserId;
-      captureRendererEpoch += 1;
-      clearGlobalVoiceTargetAndPending('account_changed');
-      screenCaptureControllerRef?.onActiveScopeChanged('account_changed');
+      if (lastRawGlobalVoiceTarget !== undefined) {
+        applyGlobalVoiceActiveTarget(lastRawGlobalVoiceTarget);
+      }
+      screenCaptureControllerRef?.onPrimaryAccountBound?.(nextUserId);
     },
     safeStorage: deps.safeStorage,
     netFetch: deps.relayFetch,
@@ -1354,6 +1369,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         mainWindow.webContents.send?.(channel, payload);
       }
     },
+    openExternalUrl: deps.openExternal,
     autoStart: true,
     ...(deps.localAutomationDeps ?? {}),
   });
@@ -1439,6 +1455,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
   const GLOBAL_DICTATION_STOP_ACK_TIMEOUT_MS = 8_000;
   const GLOBAL_DICTATION_ABORT_ACK_TIMEOUT_MS = 1_500;
   let preferredVoiceEngine: GlobalVoiceEnginePreference = { mode: 'local' };
+  let lastRawGlobalVoiceTarget: unknown = undefined;
   const pendingGlobalDictationAcks = new Map<
     string,
     { action: 'start' | 'stop'; timer: ReturnType<typeof setTimeout>; resolve: (ack: GlobalVoiceDictationAck) => void }
@@ -1492,6 +1509,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       deps.onDesktopStatusSnapshot?.({ target: null, activeTasks: [] });
     }
     preferredVoiceEngine = { mode: 'local' };
+    lastRawGlobalVoiceTarget = undefined;
     for (const [key, entry] of pendingGlobalDictationAcks) {
       clearTimeout(entry.timer);
       entry.resolve({
@@ -1512,6 +1530,68 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       clearTimeout(entry.timer);
       entry.resolve({ ok: false, error });
       pendingGlobalVoiceSends.delete(reqId);
+    }
+  };
+
+  const isNonPrimaryTargetOrigin = (rec: Record<string, unknown>, activeOrigin: string | null): boolean => {
+    const rawRelay = typeof rec.relayOrigin === 'string' && rec.relayOrigin.trim()
+      ? rec.relayOrigin.trim()
+      : null;
+    if (!rawRelay) return false;
+    let normalizedRelay: string | null = null;
+    try {
+      normalizedRelay = normalizeServerOrigin(rawRelay);
+    } catch {
+      normalizedRelay = null;
+    }
+    return Boolean(!normalizedRelay || !activeOrigin || normalizedRelay !== activeOrigin);
+  };
+
+  const hasConflictingPrimaryAccountUserId = (
+    value: unknown,
+    activeOrigin: string | null,
+    accountUserId: string,
+  ): boolean => {
+    if (!value || typeof value !== 'object') return false;
+    const rec = value as Record<string, unknown>;
+    if (
+      !isNonPrimaryTargetOrigin(rec, activeOrigin)
+      && typeof rec.accountUserId === 'string'
+      && rec.accountUserId.trim()
+      && rec.accountUserId.trim() !== accountUserId
+    ) {
+      return true;
+    }
+    if (rec.statusTarget && typeof rec.statusTarget === 'object') {
+      return hasConflictingPrimaryAccountUserId(rec.statusTarget, activeOrigin, accountUserId);
+    }
+    return false;
+  };
+
+  const stampTargetScope = (value: unknown, activeOrigin: string | null): unknown => {
+    if (!value || typeof value !== 'object') return value;
+    const rec = value as Record<string, unknown>;
+    const isNonPrimary = isNonPrimaryTargetOrigin(rec, activeOrigin);
+    const stamped: Record<string, unknown> = {
+      ...rec,
+      ...(rec.relayOrigin == null && activeOrigin ? { relayOrigin: activeOrigin } : {}),
+      ...(!isNonPrimary && rec.accountUserId == null && activePrimaryAccountUserId ? { accountUserId: activePrimaryAccountUserId } : {}),
+    };
+    if (rec.statusTarget && typeof rec.statusTarget === 'object') {
+      stamped.statusTarget = stampTargetScope(rec.statusTarget, activeOrigin);
+    }
+    return stamped;
+  };
+
+  const applyGlobalVoiceActiveTarget = (rawTarget: unknown): void => {
+    const scopedRawTarget = stampTargetScope(rawTarget, controller.getActiveOrigin());
+    const normalizedTarget = normalizeGlobalVoiceActiveTarget(scopedRawTarget);
+    deps.onGlobalVoiceActiveTarget?.(normalizedTarget);
+    if (statusTickerSupported) {
+      const activeTasks = normalizePcAppActiveTasks(scopedRawTarget);
+      const taskCounts = normalizePcAppTaskCounts(scopedRawTarget, activeTasks);
+      const statusTarget = resolvePcAppDesktopStatusTarget(scopedRawTarget, normalizedTarget);
+      deps.onDesktopStatusSnapshot?.({ target: statusTarget, activeTasks, taskCounts });
     }
   };
 
@@ -1689,41 +1769,8 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         if (!isTrustedMainWindowTopFrameSender(event)) {
           return false;
         }
-        const activeOrigin = controller.getActiveOrigin();
-        const stampTargetScope = (value: unknown): unknown => {
-          if (!value || typeof value !== 'object') return value;
-          const rec = value as Record<string, unknown>;
-          const rawRelay = typeof rec.relayOrigin === 'string' && rec.relayOrigin.trim()
-            ? rec.relayOrigin.trim()
-            : null;
-          let normalizedRelay: string | null = null;
-          if (rawRelay) {
-            try {
-              normalizedRelay = normalizeServerOrigin(rawRelay);
-            } catch {
-              normalizedRelay = null;
-            }
-          }
-          const isNonPrimary = Boolean(rawRelay && (!normalizedRelay || !activeOrigin || normalizedRelay !== activeOrigin));
-          const stamped: Record<string, unknown> = {
-            ...rec,
-            ...(rec.relayOrigin == null && activeOrigin ? { relayOrigin: activeOrigin } : {}),
-            ...(!isNonPrimary && rec.accountUserId == null && activePrimaryAccountUserId ? { accountUserId: activePrimaryAccountUserId } : {}),
-          };
-          if (rec.statusTarget && typeof rec.statusTarget === 'object') {
-            stamped.statusTarget = stampTargetScope(rec.statusTarget);
-          }
-          return stamped;
-        };
-        const scopedRawTarget = stampTargetScope(rawTarget);
-        const normalizedTarget = normalizeGlobalVoiceActiveTarget(scopedRawTarget);
-        deps.onGlobalVoiceActiveTarget?.(normalizedTarget);
-        if (statusTickerSupported) {
-          const activeTasks = normalizePcAppActiveTasks(scopedRawTarget);
-          const taskCounts = normalizePcAppTaskCounts(scopedRawTarget, activeTasks);
-          const statusTarget = resolvePcAppDesktopStatusTarget(scopedRawTarget, normalizedTarget);
-          deps.onDesktopStatusSnapshot?.({ target: statusTarget, activeTasks, taskCounts });
-        }
+        lastRawGlobalVoiceTarget = rawTarget;
+        applyGlobalVoiceActiveTarget(rawTarget);
         return true;
       },
     );
@@ -2205,12 +2252,35 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     });
 
     const mainAltGraphTracker = createAltGraphStateTracker();
+    (win.webContents as { on?: (event: string, listener: (...args: unknown[]) => void) => unknown }).on?.(
+      'did-start-navigation',
+      (eventOrDetails, rawUrl, isInPlace, isMainFrame) => {
+        const details = eventOrDetails as { url?: unknown; isSameDocument?: unknown; isMainFrame?: unknown } | undefined;
+        const navUrl = typeof rawUrl === 'string'
+          ? rawUrl
+          : typeof details?.url === 'string'
+            ? details.url
+            : null;
+        const navInPlace = typeof isInPlace === 'boolean'
+          ? isInPlace
+          : typeof details?.isSameDocument === 'boolean'
+            ? details.isSameDocument
+            : false;
+        const navIsMain = typeof isMainFrame === 'boolean'
+          ? isMainFrame
+          : typeof details?.isMainFrame === 'boolean'
+            ? details.isMainFrame
+            : true;
+        pendingOpenLocalAutomation.onDidStartNavigation(win, navUrl, navInPlace, navIsMain);
+      },
+    );
     win.webContents.on('did-navigate', () => {
       mainAltGraphTracker.reset();
       controller.notifyDidNavigate();
       resetWindowMenuShortcutSuppression(mainWebContents);
       reconcileChildShortcutCapture();
       deepLinkController.onDidNavigate(controller.currentTrustedOrigin());
+      pendingOpenLocalAutomation.onDidNavigate(win, controller.currentTrustedOrigin());
       void voice.stopRemoteSession({ sessionId: '*', abort: true });
       void voice.revokeRendererCaptures?.();
       if (!controller.currentTrustedOrigin()) {
@@ -2236,6 +2306,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         resetWindowMenuShortcutSuppression(mainWebContents);
         reconcileChildShortcutCapture();
         deepLinkController.clearRendererReady();
+        pendingOpenLocalAutomation.clear('renderer_gone');
         clearGlobalVoiceTargetAndPending('renderer_gone');
         activePrimaryAccountUserId = null;
         captureRendererEpoch += 1;
@@ -2258,6 +2329,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       }
       windowRecovery.onDidFinishLoad();
       deepLinkController.onDidFinishLoad(origin);
+      pendingOpenLocalAutomation.onDidFinishLoad(win, origin);
       localNodeController.notifyChanged();
       deps.onMainWindowDidFinishLoad?.();
     });
@@ -2306,7 +2378,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       if (mainAltGraphTracker.handleInput(input)) {
         return;
       }
-      if (shortcutRecordingActive) return;
+      if (shortcutRecordingActive || remoteDesktopCaptureWebContents.has(mainWebContents)) return;
       const altGraphActive = mainAltGraphTracker.isAltGraphActive();
       if (handleGlobalVoiceBeforeInput(event, input, { altGraphActive })) return;
       const action = matchPcAppMenuShortcut(input, deps.platform, { altGraphActive });
@@ -2386,6 +2458,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       // Closing the window only cleans up window-scoped state; voice stays alive
       // across macOS window closes and is disposed by shell.dispose() on app quit.
       deepLinkController.clearRendererReady();
+      pendingOpenLocalAutomation.clear('closed', win);
       clearGlobalVoiceTargetAndPending('window_closed');
       activePrimaryAccountUserId = null;
       captureRendererEpoch += 1;
@@ -2432,6 +2505,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       screenCaptureControllerRef?.disposeSync();
       windowRecovery.dispose();
       deepLinkController.clearPending();
+      pendingOpenLocalAutomation.clear('dispose');
       clearGlobalVoiceTargetAndPending('disposed');
       activePrimaryAccountUserId = null;
       captureRendererEpoch += 1;
@@ -2498,6 +2572,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     globalDictationBridge,
     ensureWindow,
     focusWindow,
+    openLocalAutomation: handleOpenLocalAutomation,
     handleExternalDeepLink: (rawUrl, source = 'open') => deepLinkController.handleExternalUrl(rawUrl, source),
     handleExternalArgv: (argv, source = 'open') => deepLinkController.handleArgv(argv, source),
     showServerPicker,

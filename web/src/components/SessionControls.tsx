@@ -51,6 +51,12 @@ import {
   type ActiveVoiceServiceInfo,
 } from '../voice-recognition-backend.js';
 import { VoiceOverlay } from './VoiceOverlay.js';
+import {
+  createInlineVoiceHudLevelChannel,
+  InlineVoiceHud,
+  usePcAppVoiceHudMount,
+  type InlineVoiceHudLevelChannel,
+} from './InlineVoiceHud.js';
 import { hasNativeProPlugin, polishTranscriptViaNativePro, triggerNativeProHapticSignature } from '../pro-extension.js';
 import {
   encodeVoiceHotwordProjectKey,
@@ -244,6 +250,31 @@ import { parseP2pSavedConfig, serializeP2pSavedConfig } from '../preferences/p2p
 import { cancelSessionViaHttp, deleteAttachment, listCloudDocsApi } from '../api.js';
 import { getPrimaryRelayOrigin, normalizeRelayOrigin } from '../multi-relay.js';
 import { dispatchSessionSend } from '../session-send-transport.js';
+import {
+  cancelReconnectOutboxEntry,
+  enqueueReconnectOutboxEntry,
+  flushReconnectOutboxForScope,
+  getReconnectOutboxEntries,
+  hasPendingReconnectOutboxEntries,
+  hasReconnectOutboxEntry,
+  isUnsentLocalOutboxEntry,
+  markReconnectOutboxEntryHttpAccepted,
+  markReconnectOutboxEntryRetryable,
+  promoteAwaitingQueuedEntriesForTarget,
+  resolveMatchedReconnectWs,
+  resolveScopedAccountUserId,
+  scheduleCoalescedTargetFlush,
+  settleAwaitingLiveQueuedEntriesForScope,
+  settleReconnectOutboxEntry,
+  shouldTreatDuplicateAckAsAccepted,
+  subscribeReconnectOutboxScope,
+  updateReconnectOutboxEntryText,
+} from '../util/reconnect-send-outbox.js';
+import {
+  formatSessionSendErrorMessage,
+  isRetryableCommandFailedReason,
+  isTerminalSessionSendError,
+} from '../util/send-error-classification.js';
 import { doesWsMatchTarget } from '../ws-target-guard.js';
 import { SHARE_CANCEL_FAILED_EVENT, notifyShareCancelFailure, shareCancelFailureFromHttpError, trackShareCancelCommand } from '../share-cancel-feedback.js';
 import { ComposerAttachmentBadge } from './ComposerAttachmentBadge.js';
@@ -4482,65 +4513,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const inlineVoiceServiceLabel = inlineVoiceActive
     ? formatActiveVoiceServiceLabel(activeVoiceService, t, isIosVoiceRuntime)
     : '';
-  const [voiceHudMount, setVoiceHudMount] = useState<{ root: HTMLElement; mode: string } | null>(null);
-  useEffect(() => {
-    if (!inlineVoiceActive && !voiceModelLoading) {
-      setVoiceHudMount(null);
-      return;
-    }
-    if (typeof document === 'undefined' || !document.body) {
-      setVoiceHudMount(null);
-      return;
-    }
-
-    let currentRoot: HTMLElement | null = null;
-    let attrObserver: MutationObserver | null = null;
-
-    const readVisibleHud = (): { root: HTMLElement; mode: string } | null => {
-      const el = document.getElementById('imcodes-voice-hud-root');
-      if (!el) return null;
-      const mode = el.getAttribute('data-mode') ?? '';
-      if (mode === 'hidden' || el.style.display === 'none') return null;
-      return { root: el, mode };
-    };
-
-    const syncHudMount = () => {
-      const el = document.getElementById('imcodes-voice-hud-root');
-      if (el !== currentRoot) {
-        attrObserver?.disconnect();
-        attrObserver = null;
-        currentRoot = el;
-        if (currentRoot && typeof MutationObserver !== 'undefined') {
-          attrObserver = new MutationObserver(() => {
-            syncHudMount();
-          });
-          attrObserver.observe(currentRoot, {
-            attributes: true,
-            attributeFilter: ['data-mode', 'style'],
-          });
-        }
-      }
-      const next = readVisibleHud();
-      setVoiceHudMount((prev) => {
-        if (prev?.root === next?.root && prev?.mode === next?.mode) return prev;
-        return next;
-      });
-    };
-
-    syncHudMount();
-    const bodyObserver = typeof MutationObserver !== 'undefined'
-      ? new MutationObserver(() => {
-          syncHudMount();
-        })
-      : null;
-    bodyObserver?.observe(document.body, { childList: true });
-
-    return () => {
-      bodyObserver?.disconnect();
-      attrObserver?.disconnect();
-      setVoiceHudMount(null);
-    };
-  }, [inlineVoiceActive, voiceModelLoading]);
+  const voiceHudMount = usePcAppVoiceHudMount(inlineVoiceActive || voiceModelLoading);
+  const inlineVoiceHudLevelRef = useRef<InlineVoiceHudLevelChannel | null>(null);
+  if (!inlineVoiceHudLevelRef.current) {
+    inlineVoiceHudLevelRef.current = createInlineVoiceHudLevelChannel();
+  }
   const voiceHoldServiceLabel = voiceHoldHudActive
     ? formatActiveVoiceServiceLabel(activeOrHoldVoiceService, t, isIosVoiceRuntime)
     : '';
@@ -5210,6 +5187,17 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     });
   }, [queuedHiddenStorageKey]);
   const [optimisticQueuedEntries, setOptimisticQueuedEntries] = useState<LocalQueuedTransportEntry[] | null>(null);
+  const optimisticQueuedEntriesRef = useRef<LocalQueuedTransportEntry[] | null>(null);
+  optimisticQueuedEntriesRef.current = optimisticQueuedEntries;
+  const optimisticQueuedPayloadsByIdRef = useRef<Map<string, {
+    text: string;
+    extra: Record<string, unknown>;
+    uiLocale?: string;
+    attachments?: Array<Record<string, unknown>>;
+    queuedAfterVersion?: number;
+    queuedAtMs?: number;
+  }>>(new Map());
+  const [reconnectOutboxRevision, setReconnectOutboxRevision] = useState(0);
   // Queue mutations are overlaid on top of the latest authoritative snapshot.
   // Keep removals as explicit tombstones: representing a deletion only by
   // omitting the item from `optimisticQueuedEntries` is insufficient when
@@ -5359,6 +5347,24 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     [activeSession?.name, timelineSettledQueuedIdsProp, transportTimelineEvents],
   );
   const queuedTransportEntries = useMemo<LocalQueuedTransportEntry[]>(() => {
+    void reconnectOutboxRevision;
+    const scopedOutboxWs = resolveMatchedReconnectWs(ws, serverId, externalRelayOriginProp);
+    const outboxQueuedEntries: LocalQueuedTransportEntry[] = activeSession?.name
+      ? getReconnectOutboxEntries({
+          externalRelayOrigin: externalRelayOriginProp,
+          accountUserId: resolveScopedAccountUserId(ws, serverId, externalRelayOriginProp),
+          serverId,
+          sessionName: activeSession.name,
+        }, scopedOutboxWs)
+          .filter((entry) => entry.transportQueuedMode === true)
+          .map((entry) => ({
+            clientMessageId: entry.commandId,
+            text: entry.text,
+            status: 'sending' as const,
+            queuedAfterVersion: entry.queuedAfterVersion,
+            queuedAtMs: entry.queuedAtMs,
+          }))
+      : [];
     let merged: LocalQueuedTransportEntry[];
     if (optimisticQueuedEntries === null) merged = incomingQueuedTransportEntries;
     else if (optimisticQueuedEntries.length === 0) merged = [];
@@ -5370,6 +5376,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         byId.set(entry.clientMessageId, entry);
       }
       merged = [...byId.values()];
+    }
+    if (outboxQueuedEntries.length > 0) {
+      const seenIds = new Set(merged.map((entry) => entry.clientMessageId));
+      const extras = outboxQueuedEntries.filter((entry) => !seenIds.has(entry.clientMessageId));
+      if (extras.length > 0) merged = [...merged, ...extras];
     }
     // Authoritative override: a message that reached the timeline is delivered,
     // so drop it from the queue even if a stale daemon snapshot still lists it.
@@ -5384,7 +5395,35 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       && !optimisticallyRemovedQueuedIds.has(entry.clientMessageId)
     ));
     return filtered.length === merged.length ? merged : filtered;
-  }, [incomingQueuedTransportEntries, optimisticQueuedEntries, optimisticallyRemovedQueuedIds, settledQueuedIds, timelineSettledQueuedIds]);
+  }, [activeSession?.name, externalRelayOriginProp, incomingQueuedTransportEntries, optimisticQueuedEntries, optimisticallyRemovedQueuedIds, reconnectOutboxRevision, serverId, settledQueuedIds, timelineSettledQueuedIds, ws]);
+
+  useEffect(() => {
+    if (!activeSession?.name) return;
+    const scopedOutboxWs = resolveMatchedReconnectWs(ws, serverId, externalRelayOriginProp);
+    return subscribeReconnectOutboxScope({
+      externalRelayOrigin: externalRelayOriginProp,
+      accountUserId: resolveScopedAccountUserId(ws, serverId, externalRelayOriginProp),
+      serverId,
+      sessionName: activeSession.name,
+    }, () => {
+      setReconnectOutboxRevision((rev) => rev + 1);
+    }, scopedOutboxWs);
+  }, [activeSession?.name, externalRelayOriginProp, serverId, ws]);
+
+  const prevConnectedForOutboxRef = useRef(connectedProp ?? !!ws?.connected);
+  useEffect(() => {
+    const isNowConnected = connectedProp ?? !!ws?.connected;
+    const wasConnected = prevConnectedForOutboxRef.current;
+    prevConnectedForOutboxRef.current = isNowConnected;
+    const scopedOutboxWs = resolveMatchedReconnectWs(ws, serverId, externalRelayOriginProp);
+    if (wasConnected && !isNowConnected && (serverId || scopedOutboxWs)) {
+      promoteAwaitingQueuedEntriesForTarget({
+        externalRelayOrigin: externalRelayOriginProp,
+        accountUserId: resolveScopedAccountUserId(ws, serverId, externalRelayOriginProp),
+        serverId,
+      }, scopedOutboxWs);
+    }
+  }, [connectedProp, externalRelayOriginProp, serverId, ws]);
 
   // Settled ids and optimistic queue overlays are scoped to the active session.
   // Reset the local overlay on switch; canonical session/app state remains
@@ -7118,8 +7157,19 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           ? incomingQueuedTransportVersion > 0
           : incomingQueuedTransportVersion === 0 || incomingQueuedTransportVersion >= previousVersion
       );
+    const scopedOutboxWs = resolveMatchedReconnectWs(ws, serverId, externalRelayOriginProp);
+    const outboxScopeFor = (targetSessionName: string) => ({
+      externalRelayOrigin: externalRelayOriginProp,
+      accountUserId: resolveScopedAccountUserId(ws, serverId, externalRelayOriginProp),
+      serverId,
+      sessionName: targetSessionName,
+    });
     if (incomingChanged && incomingQueuedTransportEntries.length > 0) {
       const incomingIds = new Set(incomingQueuedTransportEntries.map((entry) => entry.clientMessageId));
+      if (activeSession?.name) {
+        const sc = outboxScopeFor(activeSession.name);
+        for (const id of incomingIds) settleReconnectOutboxEntry(sc, id, scopedOutboxWs);
+      }
       setOptimisticQueuedEntries((prev) => {
         if (!prev) return null;
         const remaining = prev.filter((entry) => !incomingIds.has(entry.clientMessageId));
@@ -7127,25 +7177,31 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         return remaining.length > 0 ? remaining : null;
       });
     } else if ((incomingChanged && previousCount > 0 && incomingQueuedTransportEntries.length === 0) || emptySnapshotAdvanced) {
+      const sc = activeSession?.name ? outboxScopeFor(activeSession.name) : null;
+      if (sc && connected && scopedOutboxWs?.connected !== false) {
+        settleAwaitingLiveQueuedEntriesForScope(sc, scopedOutboxWs);
+      }
       setOptimisticQueuedEntries((prev) => {
         if (!prev) return null;
-        if (emptySnapshotAdvanced) return null;
-        const remaining = prev.filter((entry) => !previousIds.has(entry.clientMessageId));
+        const keep = (id: string) => Boolean(sc && hasReconnectOutboxEntry(sc, id, scopedOutboxWs));
+        const remaining = emptySnapshotAdvanced
+          ? prev.filter((entry) => keep(entry.clientMessageId))
+          : prev.filter((entry) => !previousIds.has(entry.clientMessageId) || keep(entry.clientMessageId));
         if (remaining.length === prev.length) return prev;
         return remaining.length > 0 ? remaining : null;
       });
     }
     if (incomingQueuedTransportEntries.length === 0 && incomingQueuedTransportVersion !== undefined) {
-      // Race guard: a fast daemon drain can advance the authoritative empty
-      // queue before Preact commits the local optimistic entry. Re-check local
-      // entries against the version they were created after so an already-
-      // drained optimistic card cannot linger in the frontend queue, while a
-      // new send created after the current empty baseline is preserved.
+      const sc = activeSession?.name ? outboxScopeFor(activeSession.name) : null;
+      if (sc && connected && scopedOutboxWs?.connected !== false && emptySnapshotAdvanced) {
+        settleAwaitingLiveQueuedEntriesForScope(sc, scopedOutboxWs);
+      }
       setOptimisticQueuedEntries((prev) => {
         if (!prev) return null;
         const emptySnapshot = lastRealtimeEmptyQueueSnapshotRef.current;
         const remaining = prev.filter((entry) => (
-          entry.queuedAfterVersion === undefined
+          Boolean(sc && hasReconnectOutboxEntry(sc, entry.clientMessageId, scopedOutboxWs))
+          || entry.queuedAfterVersion === undefined
           || incomingQueuedTransportVersion < entry.queuedAfterVersion
           || (
             incomingQueuedTransportVersion === entry.queuedAfterVersion
@@ -7258,15 +7314,30 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           const next = new Set([...prev].filter((id) => authoritativeIds.has(id)));
           return next.size === prev.size ? prev : next;
         });
+        const scopedRtWs = resolveMatchedReconnectWs(ws, serverId, normalizedPropRelayOrigin);
+        const rtScope = {
+          externalRelayOrigin: normalizedPropRelayOrigin,
+          accountUserId: resolveScopedAccountUserId(ws, serverId, normalizedPropRelayOrigin),
+          serverId,
+          sessionName: snapshotSessionName,
+        };
         if (pendingEntries.length === 0) {
           lastRealtimeEmptyQueueSnapshotRef.current = {
             sessionName: snapshotSessionName,
             version: patch.transportPendingMessageVersion,
             observedAtMs: Date.now(),
           };
-          setOptimisticQueuedEntries(null);
+          if (connected && scopedRtWs?.connected !== false) {
+            settleAwaitingLiveQueuedEntriesForScope(rtScope, scopedRtWs);
+          }
+          setOptimisticQueuedEntries((prev) => {
+            if (!prev) return null;
+            const remaining = prev.filter((entry) => hasReconnectOutboxEntry(rtScope, entry.clientMessageId, scopedRtWs));
+            return remaining.length > 0 ? remaining : null;
+          });
         } else {
           lastRealtimeEmptyQueueSnapshotRef.current = null;
+          for (const entry of pendingEntries) settleReconnectOutboxEntry(rtScope, entry.clientMessageId, scopedRtWs);
         }
         acceptedQueueSnapshotSeqRef.current += 1;
         return true;
@@ -7296,6 +7367,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       };
       const rememberSettledQueuedId = (commandId: string) => {
         if (!commandId) return;
+        optimisticQueuedPayloadsByIdRef.current.delete(commandId);
+        const scopedRtWs = resolveMatchedReconnectWs(ws, serverId, normalizedPropRelayOrigin);
+        settleReconnectOutboxEntry({
+          externalRelayOrigin: normalizedPropRelayOrigin,
+          accountUserId: resolveScopedAccountUserId(ws, serverId, normalizedPropRelayOrigin),
+          serverId,
+          sessionName,
+        }, commandId, scopedRtWs);
         setSettledQueuedIds((prev) => {
           if (prev.has(commandId)) return prev;
           const ids = [...prev, commandId];
@@ -7491,7 +7570,23 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             }
             queuedMutationRollbackRef.current.delete(msg.commandId);
           } else {
-            markLocalQueuedEntry(msg.commandId, 'failed');
+            const scopedRtWs = resolveMatchedReconnectWs(ws, serverId, normalizedPropRelayOrigin);
+            const ackScope = {
+              externalRelayOrigin: normalizedPropRelayOrigin,
+              accountUserId: resolveScopedAccountUserId(ws, serverId, normalizedPropRelayOrigin),
+              serverId,
+              sessionName,
+            };
+            if (
+              msg.status === 'error'
+              && msg.error === 'duplicate_command_id'
+              && shouldTreatDuplicateAckAsAccepted(ackScope, msg.commandId, scopedRtWs)
+            ) {
+              settleReconnectOutboxEntry(ackScope, msg.commandId, scopedRtWs, 'duplicate_retried');
+              markLocalQueuedEntry(msg.commandId, 'queued');
+            } else {
+              markLocalQueuedEntry(msg.commandId, 'failed');
+            }
           }
         } else {
           reconciledMissingAppendCommandIdsRef.current.delete(msg.commandId);
@@ -7503,6 +7598,35 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       }
       if (msg.type === MSG_COMMAND_FAILED) {
         if (msg.session && msg.session !== sessionName) return;
+        const scopedRtWs = resolveMatchedReconnectWs(ws, serverId, normalizedPropRelayOrigin);
+        const failScope = {
+          externalRelayOrigin: normalizedPropRelayOrigin,
+          accountUserId: resolveScopedAccountUserId(ws, serverId, normalizedPropRelayOrigin),
+          serverId,
+          sessionName,
+        };
+        if (isRetryableCommandFailedReason(msg.reason, (msg as { retryable?: unknown }).retryable)) {
+          const savedPayload = optimisticQueuedPayloadsByIdRef.current.get(msg.commandId);
+          const matchingLocal = optimisticQueuedEntriesRef.current?.find((e) => e.clientMessageId === msg.commandId);
+          if (savedPayload || matchingLocal) {
+            enqueueReconnectOutboxEntry({
+              scope: failScope,
+              commandId: msg.commandId,
+              text: savedPayload?.text ?? matchingLocal!.text,
+              extra: savedPayload?.extra ?? { deliveryMode: SESSION_SEND_DELIVERY_MODES.QUEUE },
+              ...(savedPayload?.uiLocale ? { uiLocale: savedPayload.uiLocale } : {}),
+              ...(savedPayload?.attachments ? { attachments: savedPayload.attachments } : {}),
+              transportQueuedMode: true,
+              queuedAfterVersion: savedPayload?.queuedAfterVersion ?? matchingLocal?.queuedAfterVersion,
+              queuedAtMs: savedPayload?.queuedAtMs ?? matchingLocal?.queuedAtMs,
+              ws: scopedRtWs,
+            });
+          }
+          markReconnectOutboxEntryRetryable(failScope, msg.commandId, undefined, scopedRtWs);
+          return;
+        }
+        optimisticQueuedPayloadsByIdRef.current.delete(msg.commandId);
+        settleReconnectOutboxEntry(failScope, msg.commandId, scopedRtWs);
         markLocalQueuedEntry(msg.commandId, 'failed');
         return;
       }
@@ -7558,7 +7682,20 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           { hasEntriesField: Object.prototype.hasOwnProperty.call(payload, 'pendingMessageEntries') },
         );
         if (queuedEntries.length === 0) {
-          if (hasPendingSnapshot) setOptimisticQueuedEntries(null);
+          if (hasPendingSnapshot) {
+            const scopedRtWs = resolveMatchedReconnectWs(ws, serverId, normalizedPropRelayOrigin);
+            const stateScope = {
+              externalRelayOrigin: normalizedPropRelayOrigin,
+              accountUserId: resolveScopedAccountUserId(ws, serverId, normalizedPropRelayOrigin),
+              serverId,
+              sessionName,
+            };
+            setOptimisticQueuedEntries((prev) => {
+              if (!prev) return null;
+              const remaining = prev.filter((entry) => hasReconnectOutboxEntry(stateScope, entry.clientMessageId, scopedRtWs));
+              return remaining.length > 0 ? remaining : null;
+            });
+          }
           return;
         }
         const queuedIds = new Set(queuedEntries.map((entry) => entry.clientMessageId));
@@ -9879,7 +10016,16 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         resolvePendingP2pConfigSave(msg.requestId, { ok: msg.ok, error: msg.error });
         return;
       }
-      if (msg.type === DAEMON_MSG.DISCONNECTED) {
+      if (msg.type === DAEMON_MSG.DISCONNECTED || (msg.type === 'session.event' && msg.event === 'disconnected')) {
+        const scopedWs = resolveMatchedReconnectWs(ws, serverId, normalizedPropRelayOrigin);
+        if (scopedWs) {
+          promoteAwaitingQueuedEntriesForTarget({
+            externalRelayOrigin: normalizedPropRelayOrigin,
+            accountUserId: resolveScopedAccountUserId(ws, serverId, normalizedPropRelayOrigin),
+            serverId,
+          }, scopedWs);
+        }
+        if (msg.type !== DAEMON_MSG.DISCONNECTED) return;
         rejectAllPendingP2pConfigSaves(P2P_CONFIG_ERROR.SAVE_TIMEOUT);
         if (openSpecRequestIdRef.current) {
           clearOpenSpecRequestTimer();
@@ -9889,6 +10035,16 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           setOpenSpecError(t('openspec.load_unavailable'));
         }
         return;
+      }
+      if (msg.type === DAEMON_MSG.RECONNECTED || (msg.type === 'session.event' && msg.event === 'connected')) {
+        const scopedWs = resolveMatchedReconnectWs(ws, serverId, normalizedPropRelayOrigin);
+        if (scopedWs) {
+          scheduleCoalescedTargetFlush({
+            externalRelayOrigin: normalizedPropRelayOrigin,
+            accountUserId: resolveScopedAccountUserId(ws, serverId, normalizedPropRelayOrigin),
+            serverId,
+          }, { force: true, ws: scopedWs });
+        }
       }
       if (msg.type === DAEMON_MSG.RECONNECTED) {
         lastDaemonP2pSyncRef.current = '';
@@ -10261,7 +10417,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (!activeSession) return null;
     const cancelAccountUserId = matchedExternalRelayOrigin
       ? null
-      : (ws?.getExplicitAccountUserId?.() ?? (typeof getFileRelayUser() === 'string' ? getFileRelayUser() : null));
+      : (matchedWs?.getExplicitAccountUserId?.() ?? (typeof getFileRelayUser() === 'string' ? getFileRelayUser() : null));
     const cancelScope = {
       session: activeSession.name,
       serverId: serverId ?? null,
@@ -10350,7 +10506,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       if (detail.externalRelayOrigin === undefined || (detail.externalRelayOrigin ?? null) !== (matchedExternalRelayOrigin ?? null)) return;
       const expectedAccountUserId = matchedExternalRelayOrigin
         ? null
-        : (ws?.getExplicitAccountUserId?.() ?? (typeof getFileRelayUser() === 'string' ? getFileRelayUser() : null));
+        : (matchedWs?.getExplicitAccountUserId?.() ?? (typeof getFileRelayUser() === 'string' ? getFileRelayUser() : null));
       if (detail.accountUserId === undefined || (detail.accountUserId ?? null) !== (expectedAccountUserId ?? null)) return;
       if (activeSession?.sharedState && detail.shareTargetKey === undefined) return;
       if (detail.shareTargetKey !== undefined) {
@@ -10441,6 +10597,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       onHttpFailure?: (err: unknown) => void;
       onHttpSuccess?: () => void;
       onDispatched?: (transport: 'ws' | 'http') => void;
+      /** True for non-chat modal launchers (e.g. OpenSpec Auto Deliver) that must surface 503/offline errors immediately so the user can retry the modal. */
+      directFailureReporting?: boolean;
     },
   ): string | null => {
     if (!activeSession) return null;
@@ -10455,8 +10613,19 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       uiLocale: i18n?.resolvedLanguage ?? i18n?.language,
       commandId,
     };
+    const scopedWs = resolveMatchedReconnectWs(ws, serverId, normalizedPropRelayOrigin);
+    const sendScope = {
+      externalRelayOrigin: normalizedPropRelayOrigin,
+      accountUserId: resolveScopedAccountUserId(ws, serverId, normalizedPropRelayOrigin),
+      serverId,
+      sessionName: activeSession.name,
+    };
+    let sendSettled = false;
     const markSendFailed = (err: unknown) => {
+      sendSettled = true;
       console.warn('session.send HTTP fallback failed', err);
+      optimisticQueuedPayloadsByIdRef.current.delete(commandId);
+      settleReconnectOutboxEntry(sendScope, commandId, scopedWs);
       failedQueuedCommandIdsRef.current.add(commandId);
       setOptimisticQueuedEntries((prev) => {
         if (!prev) return prev;
@@ -10468,20 +10637,84 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         });
         return changed ? next : prev;
       });
-      onSendFailed?.(commandId, err instanceof Error ? err.message : String(err || 'Send failed'));
+      onSendFailed?.(commandId, formatSessionSendErrorMessage(err));
       callbacks?.onHttpFailure?.(err);
     };
-    if (ws && !doesWsMatchTarget(ws, serverId, normalizedPropRelayOrigin)) {
-      markSendFailed(new Error('WebSocket target server mismatch'));
+    const handleTransientFailure = (err: unknown) => {
+      if (sendSettled) return;
+      console.warn('session.send transient failure; keeping queued for reconnect retry', err);
+      enqueueReconnectOutboxEntry({
+        scope: sendScope,
+        commandId,
+        text,
+        extra,
+        uiLocale: i18n?.resolvedLanguage ?? i18n?.language,
+        ws: scopedWs,
+        onTerminalError: (_id, termErr) => markSendFailed(termErr),
+        onHttpSuccess: () => callbacks?.onHttpSuccess?.(),
+        onDispatched: (_id, t) => callbacks?.onDispatched?.(t),
+      });
+      markReconnectOutboxEntryRetryable(sendScope, commandId, undefined, scopedWs);
+    };
+    if (ws && !scopedWs) {
+      const mismatchErr = new Error('WebSocket target server mismatch');
+      markSendFailed(mismatchErr);
+      showSendWarning(formatSessionSendErrorMessage(mismatchErr));
       return null;
+    }
+    if (!scopedWs && !serverId) {
+      // Truly unreachable: neither a matching WebSocket nor a serverId for HTTP/outbox delivery.
+      return null;
+    }
+    // Single-flight FIFO: when disconnected or when this scope already has a
+    // pending/in-flight outbox head, enqueue FIRST and let the serial outbox
+    // dispatcher send in strict order instead of racing a second HTTP POST.
+    if (!callbacks?.directFailureReporting && (!scopedWs || !scopedWs.connected || hasPendingReconnectOutboxEntries(sendScope, scopedWs))) {
+      const canDispatchNow = Boolean(scopedWs?.connected || serverId);
+      if (!canDispatchNow) {
+        enqueueReconnectOutboxEntry({
+          scope: sendScope,
+          commandId,
+          text,
+          extra,
+          uiLocale: i18n?.resolvedLanguage ?? i18n?.language,
+          ws: scopedWs,
+          onTerminalError: (_id, termErr) => markSendFailed(termErr),
+          onHttpSuccess: () => callbacks?.onHttpSuccess?.(),
+          onDispatched: (_id, t) => callbacks?.onDispatched?.(t),
+        });
+        requestActiveTimelineRefreshAfterUserAction();
+        return commandId;
+      }
+      enqueueReconnectOutboxEntry({
+        scope: sendScope,
+        commandId,
+        text,
+        extra,
+        uiLocale: i18n?.resolvedLanguage ?? i18n?.language,
+        initialNextRetryAtMs: Date.now(),
+        ws: scopedWs,
+        onTerminalError: (_id, termErr) => markSendFailed(termErr),
+        onHttpSuccess: () => callbacks?.onHttpSuccess?.(),
+        onDispatched: (_id, t) => callbacks?.onDispatched?.(t),
+      });
+      void flushReconnectOutboxForScope(sendScope, { ws: scopedWs });
+      requestActiveTimelineRefreshAfterUserAction();
+      return commandId;
     }
     const transport = dispatchSessionSend(
       ws,
       serverId,
       payload,
       markSendFailed,
-      callbacks?.onHttpSuccess,
-      normalizedPropRelayOrigin !== undefined ? { externalRelayOrigin: normalizedPropRelayOrigin } : undefined,
+      () => {
+        markReconnectOutboxEntryHttpAccepted(sendScope, commandId, scopedWs);
+        callbacks?.onHttpSuccess?.();
+      },
+      {
+        ...(normalizedPropRelayOrigin !== undefined ? { externalRelayOrigin: normalizedPropRelayOrigin } : {}),
+        ...(!callbacks?.directFailureReporting ? { onTransientHttpFailure: handleTransientFailure } : {}),
+      },
     );
     callbacks?.onDispatched?.(transport);
     requestActiveTimelineRefreshAfterUserAction();
@@ -10511,12 +10744,17 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   ) => {
     if (!ws || !activeSession || !doesWsMatchTarget(ws, serverId, normalizedPropRelayOrigin)) return false;
     const commandId = globalThis.crypto?.randomUUID?.() ?? `cmd-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-    ws.send({
+    const frame = {
       type,
       sessionName: activeSession.name,
       commandId,
       ...payload,
-    });
+    };
+    if (typeof ws.sendChecked === 'function') {
+      if (!ws.sendChecked(frame)) return false;
+    } else {
+      ws.send(frame);
+    }
     return commandId;
   }, [activeSession, normalizedPropRelayOrigin, serverId, ws]);
 
@@ -10621,6 +10859,28 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       return 'accepted';
     }
     if (editingQueuedMessageId && effectiveRuntimeType === 'transport' && !options?.programmaticDelegation) {
+      const editScope = {
+        externalRelayOrigin: normalizedPropRelayOrigin,
+        accountUserId: resolveScopedAccountUserId(ws, serverId, normalizedPropRelayOrigin),
+        serverId,
+        sessionName: activeSession.name,
+      };
+      if (isUnsentLocalOutboxEntry(editScope, editingQueuedMessageId, matchedWs)) {
+        updateReconnectOutboxEntryText(editScope, editingQueuedMessageId, payload.text, buildAliasSendExtra(payload.text, aliasAll), matchedWs);
+        setEditingQueuedMessageId(null);
+        setOptimisticQueuedEntries((prev) => {
+          const source = prev ?? incomingQueuedTransportEntries;
+          return source.map((entry) => (
+            entry.clientMessageId === editingQueuedMessageId
+              ? { ...entry, text: payload.text }
+              : entry
+          ));
+        });
+        if (options?.clearComposer) {
+          clearComposerState({ preserveMountedSkills: Boolean(payload.preservesMountedSkills) });
+        }
+        return 'accepted';
+      }
       const previousEntry = queuedTransportEntries.find((entry) => entry.clientMessageId === editingQueuedMessageId);
       let mutationCommandId: string | false = false;
       try {
@@ -10654,15 +10914,48 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       return 'accepted';
     }
     const commandId = makeCommandId();
+    const shouldShowAsQueued = effectiveRuntimeType === 'transport'
+      && transportSendShouldQueue
+      && !directAppendRequested
+      && !isP2pSend
+      && !isDelegationSend
+      && !isSlashControlCommandText(payload.text);
     let localFailure: string | undefined;
+    let dispatchedTransport: 'ws' | 'http' | null = null;
     try {
       if (!sendSessionMessage(payload.text, effectiveSendExtra, commandId, {
         onHttpFailure: options?.onHttpFailure,
         onHttpSuccess: options?.onHttpSuccess,
-        onDispatched: options?.onDispatched,
+        onDispatched: (t) => {
+          dispatchedTransport = t;
+          options?.onDispatched?.(t);
+        },
+        directFailureReporting: options?.programmaticDelegation,
       })) return 'rejected';
     } catch (err) {
-      localFailure = err instanceof Error ? err.message : String(err || 'Send failed');
+      if (options?.programmaticDelegation || isTerminalSessionSendError(err)) {
+        localFailure = formatSessionSendErrorMessage(err);
+        if (shouldShowAsQueued) showSendWarning(localFailure);
+      } else {
+        enqueueReconnectOutboxEntry({
+          scope: {
+            externalRelayOrigin: normalizedPropRelayOrigin,
+            accountUserId: resolveScopedAccountUserId(ws, serverId, normalizedPropRelayOrigin),
+            serverId,
+            sessionName: activeSession.name,
+          },
+          commandId,
+          text: payload.text,
+          extra: effectiveSendExtra,
+          uiLocale: i18n?.resolvedLanguage ?? i18n?.language,
+          ws: matchedWs,
+          everOfflineOrFailed: true,
+          ...(shouldShowAsQueued ? { transportQueuedMode: true, queuedAfterVersion: incomingQueuedTransportVersion } : {}),
+          onTerminalError: (_id, termErr) => {
+            onSendFailed?.(commandId, formatSessionSendErrorMessage(termErr));
+          },
+        });
+      }
     }
     const activeIncognitoNow = isIncognitoSession(activeSession)
       || isIncognitoTimelineSession(serverId ?? null, activeSession.name);
@@ -10672,14 +10965,52 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     // daemon's user.message for the same id), not in the FIFO card strip.
     // Parking it as a queue card made it vanish whenever a snapshot/delivery
     // frame retired the card before the timeline echo arrived.
-    const shouldShowAsQueued = effectiveRuntimeType === 'transport'
-      && transportSendShouldQueue
-      && !directAppendRequested
-      && !isP2pSend
-      && !isDelegationSend
-      && !isSlashControlCommandText(payload.text);
     if (shouldShowAsQueued) {
       const queuedAtMs = Date.now();
+      if (!localFailure) {
+        optimisticQueuedPayloadsByIdRef.current.set(commandId, {
+          text: payload.text,
+          extra: effectiveSendExtra,
+          ...(i18n?.resolvedLanguage ?? i18n?.language ? { uiLocale: i18n?.resolvedLanguage ?? i18n?.language } : {}),
+          queuedAfterVersion: incomingQueuedTransportVersion,
+          queuedAtMs,
+        });
+      }
+      const liveWsQueued = !localFailure && connected && dispatchedTransport === 'ws';
+      if (!localFailure) {
+        enqueueReconnectOutboxEntry({
+          scope: {
+            externalRelayOrigin: normalizedPropRelayOrigin,
+            accountUserId: resolveScopedAccountUserId(ws, serverId, normalizedPropRelayOrigin),
+            serverId,
+            sessionName: activeSession.name,
+          },
+          commandId,
+          text: payload.text,
+          extra: effectiveSendExtra,
+          uiLocale: i18n?.resolvedLanguage ?? i18n?.language,
+          ws: matchedWs,
+          transportQueuedMode: true,
+          queuedAfterVersion: incomingQueuedTransportVersion,
+          queuedAtMs,
+          ...(liveWsQueued ? { lastTransport: 'ws' as const, awaitingLiveAck: true, parkedByTimeline: true } : { everOfflineOrFailed: true }),
+          onTerminalError: (_id, termErr) => {
+            optimisticQueuedPayloadsByIdRef.current.delete(commandId);
+            failedQueuedCommandIdsRef.current.add(commandId);
+            setOptimisticQueuedEntries((prev) => {
+              if (!prev) return prev;
+              let changed = false;
+              const next = prev.map((entry) => {
+                if (entry.clientMessageId !== commandId || entry.status === 'failed') return entry;
+                changed = true;
+                return { ...entry, status: 'failed' as const };
+              });
+              return changed ? next : prev;
+            });
+            onSendFailed?.(commandId, formatSessionSendErrorMessage(termErr));
+          },
+        });
+      }
       setOptimisticQueuedEntries((prev) => {
         const source = prev ?? incomingQueuedTransportEntries;
         if (source.some((entry) => entry.clientMessageId === commandId)) return source;
@@ -10729,7 +11060,38 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   }, [isEditableQueuedEntry]);
 
   const handleQueuedMessageDelete = useCallback((entry: { clientMessageId: string; text: string }) => {
-    if (!isEditableQueuedEntry(entry)) return;
+    if (!activeSession || !isEditableQueuedEntry(entry)) return;
+    const delScope = {
+      externalRelayOrigin: normalizedPropRelayOrigin,
+      accountUserId: resolveScopedAccountUserId(ws, serverId, normalizedPropRelayOrigin),
+      serverId,
+      sessionName: activeSession.name,
+    };
+    const cancelledLocally = isUnsentLocalOutboxEntry(delScope, entry.clientMessageId, matchedWs)
+      && cancelReconnectOutboxEntry(delScope, entry.clientMessageId, matchedWs);
+    if (cancelledLocally) {
+      if (editingQueuedMessageId === entry.clientMessageId || (!editingQueuedMessageId && getText() === entry.text)) {
+        dismissInlineMachinePicker();
+        if (divRef.current) writeComposerManualText(divRef.current, '');
+        lastComposerSelectionRef.current = null;
+        hasTextRef.current = false;
+        setHasText(false);
+        setInlineVoiceExpanded(false);
+        publishComposerText('');
+        setMobileComposerExpanded(false);
+        setMobileComposerMultiline(false);
+        histIdxRef.current = -1;
+        draftRef.current = '';
+        historyEditsRef.current.clear();
+      }
+      if (editingQueuedMessageId === entry.clientMessageId) setEditingQueuedMessageId(null);
+      setOptimisticQueuedEntries((prev) => {
+        if (!prev) return null;
+        const next = prev.filter((item) => item.clientMessageId !== entry.clientMessageId);
+        return next.length > 0 ? next : null;
+      });
+      return;
+    }
     if (editingQueuedMessageId === entry.clientMessageId || (!editingQueuedMessageId && getText() === entry.text)) {
       dismissInlineMachinePicker();
       if (divRef.current) writeComposerManualText(divRef.current, '');
@@ -11168,6 +11530,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       setInlineVoiceRecognizing(false);
       setInlineVoiceLevel(0);
       setVoiceModelLoading(false);
+      inlineVoiceHudLevelRef.current?.reset();
     }
     if (wasActive) {
       setVoiceInputAudioLevelHandler(null);
@@ -11536,6 +11899,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       onHttpFailure?: (err: unknown) => void;
       onHttpSuccess?: () => void;
       onDispatched?: (transport: 'ws' | 'http') => void;
+      /** True for non-chat modal launchers (e.g. OpenSpec Auto Deliver) that must surface 503/offline errors immediately so the user can retry the modal. */
+      directFailureReporting?: boolean;
     },
   ): 'accepted' | 'rejected' => {
     return finalizeSend(
@@ -11659,6 +12024,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     setInlineVoiceRecognizing(false);
     setInlineVoiceLevel(0);
     setVoiceModelLoading(false);
+    inlineVoiceHudLevelRef.current?.reset();
     setVoiceInputAudioLevelHandler(null);
     setVoiceInputModelLoadingHandler(null);
     // Detach the robot badge without rewriting root text so browser-inserted edits stay intact.
@@ -11742,6 +12108,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     setInlineVoiceRecognizing(false);
     setInlineVoiceLevel(0);
     setVoiceModelLoading(false);
+    inlineVoiceHudLevelRef.current?.reset();
     setInlineVoicePermissionTarget(null);
     readVoiceInputMethod<(opts?: { keepIfPrimed?: boolean }) => void>('markVoicePressTimestamp')?.({ keepIfPrimed: true });
     primeVoiceInputGesture({
@@ -11752,11 +12119,15 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
     setVoiceInputModelLoadingHandler((loading) => {
       if (!mountedRef.current || inlineVoiceTokenRef.current !== token || !inlineVoiceActiveRef.current) return;
+      if (loading) {
+        inlineVoiceHudLevelRef.current?.reset();
+      }
       setVoiceModelLoading(loading);
     });
 
     setVoiceInputAudioLevelHandler((rawLevel) => {
       if (!mountedRef.current || inlineVoiceTokenRef.current !== token || !inlineVoiceActiveRef.current) return;
+      inlineVoiceHudLevelRef.current?.push(rawLevel);
       setInlineVoiceLevel(clampVoiceRobotLevel(rawLevel));
     });
 
@@ -15993,7 +16364,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     ? pendingUploadChoice
     : null;
   const sendBlockedByUpload = uploadRows.some(blocksComposerUploadSend) || activePendingUploadChoice !== null;
-  const sendDisabled = inputDisabled || sendBlockedByUpload || (!hasText && attachments.length === 0 && !hasMountedSkills && !pendingDelegateTarget) || !connected;
+  const hasSendTarget = Boolean(serverId || matchedWs);
+  const sendDisabled = inputDisabled || sendBlockedByUpload || !hasSendTarget || (!hasText && attachments.length === 0 && !hasMountedSkills && !pendingDelegateTarget);
 
   const showTerminalPasteButton = !hideShortcuts && !compact && isShellLike;
   const terminalControlsHidesComposer = showTerminalPasteButton && shellKeyboardOpen;
@@ -16055,7 +16427,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     };
   }, [showEmbeddedPasteButton, showTerminalPasteButton]);
 
-  const pasteOverlayBaseBlocked = overlayOpen
+  const pasteOverlayBaseBlocked = keyboardActive === false
+    || overlayOpen
     || activePendingUploadChoice !== null
     || fileDragActive;
 
@@ -18400,7 +18773,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           </div>
         ) : null;
         const showLoadingChip = voiceModelLoading && voiceHudMount?.mode !== 'loading';
-        const showFallbackOverlay = (!voiceHudMount && Boolean(serviceChip)) || showLoadingChip;
+        // When PC App's `#imcodes-voice-hud-root` is absent (Official / remote / browser
+        // inline voice), render the unified bottom voice bar + 16-bar waveform directly
+        // inside `.controls-wrapper` unless VoiceHoldHud or modal VoiceOverlay owns the UI.
+        const inlineHudMode = (!voiceHudMount && !voiceHoldHudActive && !voiceOpen)
+          ? (voiceModelLoading ? 'loading' : (inlineVoiceActive ? 'listening' : 'hidden'))
+          : 'hidden';
         // `#imcodes-voice-hud-root` carries `aria-hidden="true"` in PC App, so keep an
         // accessible zero-height status inside `.controls-wrapper` whenever the model
         // badge is portaled into the HUD or the HUD suppresses the visual loading chip.
@@ -18425,21 +18803,25 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 {srStatusParts.join(' · ')}
               </div>
             )}
-            {showFallbackOverlay && (
+            {voiceHudMount && showLoadingChip && (
               <div class="voice-inline-chips">
-                {!voiceHudMount && serviceChip}
-                {showLoadingChip && (
-                  <div
-                    data-testid="voice-model-loading-chip"
-                    class="voice-model-loading-chip"
-                    role="status"
-                    aria-live="polite"
-                  >
-                    <span class="voice-model-loading-dot" aria-hidden="true" />
-                    <span>{t('voice.loading_model')}</span>
-                  </div>
-                )}
+                <div
+                  data-testid="voice-model-loading-chip"
+                  class="voice-model-loading-chip"
+                  role="status"
+                  aria-live="polite"
+                >
+                  <span class="voice-model-loading-dot" aria-hidden="true" />
+                  <span>{t('voice.loading_model')}</span>
+                </div>
               </div>
+            )}
+            {inlineHudMode !== 'hidden' && (
+              <InlineVoiceHud
+                mode={inlineHudMode}
+                serviceChip={serviceChip}
+                levelChannel={inlineVoiceHudLevelRef.current}
+              />
             )}
           </>
         );

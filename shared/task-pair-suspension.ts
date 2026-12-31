@@ -4,6 +4,10 @@ import { isUsableTaskPairTitle } from './supervision-task-identity.js';
 export const TASK_PAIR_SCHEDULING_FIELD = 'scheduling' as const;
 export const TASK_PAIR_WAIT_KINDS = ['paused', 'waiting_dependencies', 'resuming'] as const;
 export const TASK_PAIR_PAUSE_MODES = ['manual', 'dependencies'] as const;
+export const TASK_PAIR_AUTO_RESUME_SECONDS_DEFAULT = 0;
+export const TASK_PAIR_MAX_AUTO_RESUME_SECONDS = 30 * 24 * 3600;
+/** Node's 32-bit signed setTimeout ceiling (~24.8 days) prevents TimeoutOverflowWarning. */
+export const TASK_PAIR_AUTO_RESUME_MAX_TIMEOUT_MS = 2_147_483_647;
 export const TASK_PAIR_MAX_DEPENDENCIES = 32;
 export const TASK_PAIR_DEPENDENCY_GRAPH_LIMIT = 4096;
 export const TASK_PAIR_RESUME_REASON = 'suspension-resume' as const;
@@ -28,6 +32,8 @@ export interface TaskPairScheduling {
   since: number;
   writer: string;
   note?: string;
+  /** Epoch ms when a manual pause automatically resumes; omitted when disabled. */
+  autoResumeAt?: number;
   resumePending?: boolean;
   admitted?: boolean;
   resumedAt?: number;

@@ -1,3 +1,8 @@
+import {
+  EXTERNAL_MCP_EXTENSIONS_TAG,
+  STARTUP_EXTERNAL_MCP_EXTENSIONS_HEADER,
+} from './external-mcp-hint.js';
+
 /**
  * Shared types and protocol constants for the PC App external global voice
  * floating overlay, active-session status/context preview, and double-Tab send.
@@ -724,6 +729,7 @@ const PREVIEW_DISCARD_BLOCK_TAGS = [
   'recent-project-memory',
   'related-past-work',
   'cloud-skill-docs',
+  'external-mcp-extensions',
   'system-reminder',
 ] as const;
 
@@ -753,6 +759,7 @@ const PREVIEW_TRUNCATED_WRAPPER_PREFIXES = [
   '<recent-project-memory',
   '<related-past-work',
   '<cloud-skill-docs',
+  '<external-mcp-extensions',
   '<system-reminder',
   '</imcodes-cron-control>',
   '</imcodes-task>',
@@ -760,6 +767,7 @@ const PREVIEW_TRUNCATED_WRAPPER_PREFIXES = [
   '</recent-project-memory>',
   '</related-past-work>',
   '</cloud-skill-docs>',
+  '</external-mcp-extensions>',
   '</system-reminder>',
   '<!-- imcodes_task',
   '<!-- [quoted] imcodes_task',
@@ -865,6 +873,32 @@ function matchImcodesTaskComment(text: string, idx: number): boolean {
  * in strict monotonic linear time O(n) without UTF-16 index drift, unwrapping human task/cron
  * bodies and discarding closed or truncated/ellipsis-cut prefixes.
  */
+function stripAdjacentExternalMcpHeaderLinear(text: string): string {
+  const header = STARTUP_EXTERNAL_MCP_EXTENSIONS_HEADER;
+  const tagPrefix = `<${EXTERNAL_MCP_EXTENSIONS_TAG}`;
+  let out = '';
+  let cursor = 0;
+  while (cursor < text.length) {
+    const idx = text.indexOf(header, cursor);
+    if (idx === -1) {
+      out += text.slice(cursor);
+      break;
+    }
+    let after = idx + header.length;
+    while (after < text.length && (text[after] === ' ' || text[after] === '\t' || text[after] === '\n')) {
+      after += 1;
+    }
+    if (asciiStartsWithLower(text, tagPrefix, after) && isTagNameBoundaryChar(text[after + tagPrefix.length])) {
+      out += text.slice(cursor, idx);
+      cursor = after;
+      continue;
+    }
+    out += text.slice(cursor, idx + header.length);
+    cursor = idx + header.length;
+  }
+  return out;
+}
+
 function stripImcodesSystemWrappersLinear(text: string): string {
   let out = '';
   let i = 0;
@@ -1023,6 +1057,7 @@ export function extractCleanMessagePreviewText(
   if (!text.trim()) return '';
 
   text = stripLeadingRolePrefixes(text);
+  text = stripAdjacentExternalMcpHeaderLinear(text);
   text = stripImcodesSystemWrappersLinear(text);
   text = stripLeadingRolePrefixes(text);
   text = stripAttachmentMarkersLinear(text);

@@ -18,19 +18,52 @@ export const PC_APP_LOCAL_AUTOMATION_CHANNELS = Object.freeze({
   setProximityUnlockEnabled: 'imcodes:pc-local-automation:set-proximity-unlock-enabled',
   getProximityPairQr: 'imcodes:pc-local-automation:get-proximity-pair-qr',
   clearProximityPairSecret: 'imcodes:pc-local-automation:clear-proximity-pair-secret',
+  openBluetoothSettings: 'imcodes:pc-local-automation:open-bluetooth-settings',
   testAction: 'imcodes:pc-local-automation:test-action',
+  pairIosWifi: 'imcodes:pc-local-automation:pair-ios-wifi',
   changed: 'imcodes:pc-local-automation:changed',
   notifySession: 'imcodes:pc-local-automation:notify-session',
 } as const);
 
+export const LOCAL_AUTOMATION_IOS_WIFI_PAIR_MODES = Object.freeze(['auto', 'usb', 'wireless'] as const);
+export type LocalAutomationIosWifiPairMode = (typeof LOCAL_AUTOMATION_IOS_WIFI_PAIR_MODES)[number];
+
+export const LOCAL_AUTOMATION_IOS_WIFI_PAIRING_PHASES = Object.freeze([
+  'started',
+  'pin_ready',
+  'paired',
+  'failed',
+] as const);
+export type LocalAutomationIosWifiPairingPhase = (typeof LOCAL_AUTOMATION_IOS_WIFI_PAIRING_PHASES)[number];
+
+export const LOCAL_AUTOMATION_PHONE_STATUS = Object.freeze({
+  coredeviceReady: 'coredevice_ready',
+  wdaReady: 'wda_ready',
+  wifiPairingRequired: 'wifi_pairing_required',
+  wifiUnreachable: 'wifi_unreachable',
+  usbRequiredForTouch: 'usb_required_for_touch',
+} as const);
+export type LocalAutomationPhoneStatus =
+  (typeof LOCAL_AUTOMATION_PHONE_STATUS)[keyof typeof LOCAL_AUTOMATION_PHONE_STATUS];
+
+export const LOCAL_AUTOMATION_APP_FILTER_STATUS = Object.freeze({
+  foregroundUnavailable: 'app_filter_foreground_unavailable',
+  blocked: 'blocked',
+  notAllowed: 'not_allowed',
+} as const);
+export type LocalAutomationAppFilterStatus =
+  (typeof LOCAL_AUTOMATION_APP_FILTER_STATUS)[keyof typeof LOCAL_AUTOMATION_APP_FILTER_STATUS];
+
 export const LOCAL_AUTOMATION_OPEN_EVENT = 'imcodes:open-local-automation' as const;
+export const LOCAL_AUTOMATION_OPEN_PENDING_KEY = '__imcodes_pending_open_local_automation__' as const;
+export const BLE_COMPANION_DEVICE_ID = 'ble:imcodes-companion' as const;
 
 export const LOCAL_AUTOMATION_DEFAULTS = Object.freeze({
   configVersion: 1,
   btPollIntervalMs: 2000,
   minBtPollIntervalMs: 1000,
   maxBtPollIntervalMs: 15_000,
-  btLockThresholdDbm: -75,
+  btLockThresholdDbm: -90,
   btUnlockThresholdDbm: -58,
   btConsecutiveWeakCount: 3,
   btConsecutiveNearCount: 2,
@@ -45,6 +78,12 @@ export const LOCAL_AUTOMATION_DEFAULTS = Object.freeze({
   scanPercent: 15,
   actionTimeoutSec: 10,
   maxActionTimeoutSec: 120,
+  iosWifiPairDefaultTimeoutSec: 60,
+  iosWifiPairMinTimeoutSec: 5,
+  iosWifiPairMaxTimeoutSec: 300,
+  iosWifiPairRpcTimeoutBufferSec: 15,
+  maxAppFilterEntries: 64,
+  maxAppFilterEntryChars: 128,
 } as const);
 
 export type LocalAutomationBtLockMode = 'any' | 'all';
@@ -109,6 +148,7 @@ export interface LocalAutomationBluetoothConfig {
   cooldownSeconds: number;
   autoUnlockEnabled: boolean;
   requireDeviceUnlocked: boolean;
+  keepAwakeWhileNear: boolean;
   deviceUnlockProofTimeoutMs: number;
   lockActions: LocalAutomationAction[];
   unlockActions: LocalAutomationAction[];
@@ -128,6 +168,8 @@ export interface LocalAutomationPhoneKeywordRule {
   matchMode: LocalAutomationMatchMode;
   keywords: string[];
   excludeKeywords: string[];
+  allowedApps?: string[];
+  blockedApps?: string[];
   actions: LocalAutomationAction[];
 }
 
@@ -156,6 +198,42 @@ export interface ConnectedPhoneDeviceInfo {
   status?: string | null;
   osVersion?: string | null;
   capabilities: string[];
+}
+
+export interface LocalAutomationRecognizedTextEntry {
+  text: string;
+  bbox: [number, number, number, number];
+  confidence?: number;
+  matched?: boolean;
+}
+
+export type LocalAutomationDetectionSource = 'ui_text' | 'ocr';
+
+export type LocalAutomationScreenOrientation =
+  | 'portrait'
+  | 'landscape_left'
+  | 'landscape_right'
+  | 'portrait_upside_down';
+
+export interface LocalAutomationForegroundAppInfo {
+  bundleId?: string | null;
+  name?: string | null;
+}
+
+export interface LocalAutomationRuleStatus {
+  ruleId: string;
+  lastError?: string | null;
+  lastTriggeredAtMs?: number | null;
+  lastMatchedText?: string | null;
+  lastActionOk?: boolean | null;
+  lastActionDetail?: string | null;
+  lastScanAtMs?: number | null;
+  lastSource?: LocalAutomationDetectionSource | null;
+  lastOrientation?: LocalAutomationScreenOrientation | string | null;
+  lastScanTotalHits?: number;
+  lastRecognizedTexts?: LocalAutomationRecognizedTextEntry[];
+  foregroundApp?: LocalAutomationForegroundAppInfo | null;
+  appFilterStatus?: LocalAutomationAppFilterStatus | string | null;
 }
 
 export interface LocalAutomationActionResult {
@@ -199,9 +277,88 @@ export type LocalAutomationProximityErrorCode =
 
 export type LocalAutomationUnlockBlockReason = 'phone_locked' | 'proof_failed';
 
+export type LocalAutomationBleState =
+  | 'ready'
+  | 'scanning'
+  | 'unauthorized'
+  | 'powered_off'
+  | 'unavailable'
+  | 'disabled';
+
+export type LocalAutomationProximityDeviceVerdict =
+  | 'healthy'
+  | 'near'
+  | 'weak'
+  | 'lost'
+  | 'idle_no_rssi'
+  | 'unpaired'
+  | 'ignored';
+
+export interface LocalAutomationProximityDeviceStatus {
+  id: string;
+  name: string;
+  source: 'classic' | 'ble_companion';
+  connected: boolean;
+  rssi?: number | null;
+  verdict: LocalAutomationProximityDeviceVerdict;
+  inLockList: boolean;
+  inUnlockList: boolean;
+}
+
+export type LocalAutomationProximityEventKind =
+  | 'lock_triggered'
+  | 'unlock_triggered'
+  | 'unlock_blocked'
+  | 'lock_error'
+  | 'unlock_error';
+
+export interface LocalAutomationProximityLastEvent {
+  kind: LocalAutomationProximityEventKind;
+  atMs: number;
+  ok: boolean;
+  detail: string;
+}
+
+export interface LocalAutomationProximityStatus {
+  pcLocked: boolean;
+  bleState: LocalAutomationBleState;
+  bleError?: string | null;
+  bleCompanionSeen: boolean;
+  bleCompanionRssi?: number | null;
+  bleCompanionLastSeenMs?: number | null;
+  bleCompanionVerified: boolean;
+  bleCompanionName?: string | null;
+  armedForLock: boolean;
+  weakStreak: number;
+  weakThresholdCount: number;
+  nearStreak: number;
+  nearThresholdCount: number;
+  cooldownRemainingSec: number;
+  keepAwakeActive?: boolean;
+  devices: LocalAutomationProximityDeviceStatus[];
+  lastEvent?: LocalAutomationProximityLastEvent | null;
+}
+
 export type LocalAutomationProximityPairQrResult =
   | { ok: true; uri: string; pcId: string; pcName: string }
   | { ok: false; error: string };
+
+export interface LocalAutomationIosWifiPairingState {
+  active: boolean;
+  udid?: string | null;
+  mode: LocalAutomationIosWifiPairMode | string;
+  status: LocalAutomationIosWifiPairingPhase;
+  pin?: string | null;
+  error?: string | null;
+  updatedAtMs: number;
+}
+
+export interface LocalAutomationPairIosWifiOptions {
+  deviceId?: string | null;
+  mode?: LocalAutomationIosWifiPairMode;
+  timeoutSec?: number;
+  hostName?: string | null;
+}
 
 export interface LocalAutomationState {
   available: boolean;
@@ -213,6 +370,9 @@ export interface LocalAutomationState {
   pcLocked: boolean;
   bluetoothDevices: PairedBluetoothDeviceInfo[];
   phoneDevices: ConnectedPhoneDeviceInfo[];
+  iosWifiPairing?: LocalAutomationIosWifiPairingState | null;
+  ruleStatuses?: LocalAutomationRuleStatus[];
+  proximityStatus?: LocalAutomationProximityStatus | null;
   proximityUnlockEnabled: boolean;
   proximityUnlock: LocalProximityUnlockReadiness;
   proximityUnlockProofPaired: boolean;
@@ -240,6 +400,7 @@ export function createDefaultBluetoothConfig(): LocalAutomationBluetoothConfig {
     cooldownSeconds: LOCAL_AUTOMATION_DEFAULTS.btCooldownSeconds,
     autoUnlockEnabled: false,
     requireDeviceUnlocked: false,
+    keepAwakeWhileNear: false,
     deviceUnlockProofTimeoutMs: LOCAL_AUTOMATION_DEFAULTS.deviceUnlockProofTimeoutMs,
     lockActions: [],
     unlockActions: [],
@@ -271,6 +432,8 @@ export function createDefaultPhoneKeywordRule(id: string, name = ''): LocalAutom
     matchMode: 'any',
     keywords: [],
     excludeKeywords: [],
+    allowedApps: [],
+    blockedApps: [],
     actions: [],
   };
 }

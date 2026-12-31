@@ -19,6 +19,10 @@ import {
   QUICK_COLLAB_VOTE_TIMELINE_EVENT,
   hasRenderableQuickCollabVotePayload,
 } from '../../../shared/quick-collab-votes.js';
+import {
+  QUICK_COLLAB_ADD_APPROVAL_TIMELINE_EVENT,
+  hasRenderableQuickCollabAddApprovalPayload,
+} from '../../../shared/quick-collab-approvals.js';
 import { NATIVE_COLLABORATION_POLICY_TIMELINE_EVENT } from '../../../shared/native-collaboration-policy.js';
 import { SUPERVISION_ASSIGNMENT_STATUS_TIMELINE_EVENT } from '../../../shared/supervision-assignment-start.js';
 import { TASK_PAIR_TIMELINE_EVENT, stripTaskPairMarkersForDisplay } from '../../../shared/task-pair.js';
@@ -77,6 +81,7 @@ export type TimelineEventType =
   | typeof QUICK_COLLAB_TIMELINE_EVENTS.OUTBOUND
   | typeof QUICK_COLLAB_TIMELINE_EVENTS.REPLY
   | typeof QUICK_COLLAB_VOTE_TIMELINE_EVENT
+  | typeof QUICK_COLLAB_ADD_APPROVAL_TIMELINE_EVENT
   // Emitted once per memory-compression call (NOT manual /compact, which is
   // forwarded to the SDK transport unchanged). Carries the backend+model that
   // did the compression plus token telemetry. Persisted to JSONL history for
@@ -149,6 +154,7 @@ export const TIMELINE_CHAT_RENDERABLE_TYPES: readonly string[] = [
   QUICK_COLLAB_TIMELINE_EVENTS.OUTBOUND,
   QUICK_COLLAB_TIMELINE_EVENTS.REPLY,
   QUICK_COLLAB_VOTE_TIMELINE_EVENT,
+  QUICK_COLLAB_ADD_APPROVAL_TIMELINE_EVENT,
   'ask.question',
 ];
 
@@ -242,6 +248,9 @@ export function isGuaranteedVisibleTimelineEvent(
   if (event.type === QUICK_COLLAB_VOTE_TIMELINE_EVENT) {
     return hasRenderableQuickCollabVotePayload(event.payload);
   }
+  if (event.type === QUICK_COLLAB_ADD_APPROVAL_TIMELINE_EVENT) {
+    return hasRenderableQuickCollabAddApprovalPayload(event.payload);
+  }
   return true;
 }
 
@@ -289,6 +298,7 @@ export const TIMELINE_HISTORY_CONTENT_TYPES = [
   QUICK_COLLAB_TIMELINE_EVENTS.OUTBOUND,
   QUICK_COLLAB_TIMELINE_EVENTS.REPLY,
   QUICK_COLLAB_VOTE_TIMELINE_EVENT,
+  QUICK_COLLAB_ADD_APPROVAL_TIMELINE_EVENT,
   'memory.compression',
 ] as const satisfies readonly TimelineEventType[];
 

@@ -701,7 +701,16 @@ describe('SessionPane', () => {
     rejectHttp(new Error('503 service unavailable'));
     await Promise.resolve();
     await Promise.resolve();
-    expect(markOptimisticFailedMock).toHaveBeenCalledWith(nextCommandId, '503 service unavailable');
+    // Transient 503 stays pending in the reconnect outbox instead of flipping to red "!".
+    expect(markOptimisticFailedMock).not.toHaveBeenCalled();
+
+    // Terminal 403 rejection still marks failed cleanly.
+    sendSessionViaHttpMock.mockRejectedValueOnce(Object.assign(new Error('API 403: forbidden'), { status: 403 }));
+    props.onResendFailed?.('failed-http-cmd-403', 'retry forbidden');
+    const forbiddenCommandId = retryOptimisticMessageMock.mock.calls[1]?.[1];
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(markOptimisticFailedMock).toHaveBeenCalledWith(forbiddenCommandId, 'API 403: forbidden');
   });
 
   it('disables chat timeline bootstrap and optimistic bubbles for shell sessions', () => {
@@ -1163,5 +1172,43 @@ describe('SessionPane', () => {
       activeToolCallMock = prevTool;
       activeThinkingTsMock = prevThinking;
     }
+  });
+
+  it('keeps starter prompts enabled and sends/queues when connected=false and serverId is set', () => {
+    const fakeWs = {
+      connected: false,
+      targetsServer: (id: string) => id === 's1',
+      getExternalRelayOrigin: () => null,
+      getExplicitAccountUserId: () => null,
+      sendSessionCommand: vi.fn(() => { throw new Error('WebSocket not connected'); }),
+      sendSessionCommandUrgent: vi.fn(() => { throw new Error('WebSocket not connected'); }),
+      onMessage: vi.fn(() => () => {}),
+    } as any;
+    chatViewSpy.mockClear();
+    render(
+      <SessionPane
+        serverId="s1"
+        session={{
+          name: 'deck_test_brain',
+          project: 'test',
+          role: 'brain',
+          agentType: 'codex-sdk',
+          state: 'idle',
+          runtimeType: 'transport',
+          projectDir: '/tmp/test',
+        } as any}
+        sessions={[]}
+        subSessions={[]}
+        ws={fakeWs}
+        connected={false}
+        isActive={true}
+        viewMode="chat"
+        quickData={{} as any}
+      />,
+    );
+    const chatProps = chatViewSpy.mock.calls.at(-1)?.[0] as any;
+    expect(chatProps?.starterDisabled).toBe(false);
+    expect(typeof chatProps?.onStarterPrompt).toBe('function');
+    expect(chatProps.onStarterPrompt('Quick check while reconnecting')).toBe(true);
   });
 });

@@ -4246,4 +4246,289 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
       rmSync(userDataDir, { recursive: true, force: true });
     }
   });
+
+  it('preserves preferredVoiceEngine and non-conflicting targets across initial null->userId bind, while failing closed on conflicts, switches, and logout', async () => {
+    const userDataDir = mkdtempSync(path.join(os.tmpdir(), 'imcodes-pc-shell-first-bind-'));
+    const handlers = new Map<string, (...args: unknown[]) => unknown>();
+    let mainWin: FakeShellWindow | null = null;
+    let latestTarget: unknown = null;
+    let latestSnapshot: unknown = null;
+    let verifiedUser: string | null = 'primary-u1';
+
+    const shell = createPcAppShell({
+      userDataDir,
+      platform: 'darwin',
+      statusTickerSupported: true,
+      ipcMain: {
+        handle: (channel, fn) => { handlers.set(channel, fn as (...args: unknown[]) => unknown); },
+        removeHandler: (channel) => { handlers.delete(channel); },
+      },
+      safeStorage: {
+        isEncryptionAvailable: () => true,
+        encryptString: (plain) => Buffer.from(`enc:${Buffer.from(plain, 'utf8').toString('base64')}`, 'utf8'),
+        decryptString: (buf) => Buffer.from(buf.toString('utf8').slice(4), 'base64').toString('utf8'),
+      },
+      onGlobalVoiceActiveTarget: (target) => { latestTarget = target; },
+      onDesktopStatusSnapshot: (snap) => { latestSnapshot = snap; },
+      createMainWindow: (opts) => {
+        const win = createFakeShellWindow({ webPreferences: opts.webPreferences });
+        Object.assign(win.webContents.session, {
+          fetch: async (url: string) => {
+            if (url === 'https://relay-a.example/api/auth/user/me') {
+              if (!verifiedUser) return new Response('unauthorized', { status: 401 });
+              return new Response(JSON.stringify({ id: verifiedUser, username: verifiedUser }), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              });
+            }
+            return new Response('not found', { status: 404 });
+          },
+        });
+        mainWin = win;
+        return win;
+      },
+      createPromptWindow: () => { throw new Error('unused'); },
+      setApplicationMenu: () => {},
+      openExternal: () => {},
+      showSaveDialogSync: () => undefined,
+      showMessageBox: async () => ({ response: 1 }),
+    });
+
+    try {
+      await shell.addAndSelectServer('https://relay-a.example', 'A');
+      shell.store.addServer('https://relay-b.example', 'B');
+      const trustedFrame = { url: 'https://relay-a.example/' };
+      Object.assign(mainWin!.webContents, { mainFrame: trustedFrame });
+      const ev: PcAppIpcInvokeEventLike = { sender: mainWin!.webContents, senderFrame: trustedFrame };
+      const setPref = handlers.get(PC_APP_VOICE_CHANNELS.setEnginePreference)!;
+      const setActiveTarget = handlers.get(PC_APP_VOICE_CHANNELS.setActiveTarget)!;
+      const setAccount = handlers.get('imcodes:pc-relay:set-active-account')!;
+
+      // 1. Renderer sets remote preference & unbound primary target BEFORE async setActiveAccount resolves.
+      expect(await setPref(ev, { mode: 'remote', providerId: 'asr_official' })).toBe(true);
+      expect(await setActiveTarget(ev, {
+        serverId: 'srv-1',
+        serverName: 'Srv',
+        sessionName: 'deck_a',
+        label: 'A',
+        isSub: false,
+        state: 'idle',
+        recentMessages: [],
+      })).toBe(true);
+
+      // Async primary verification completes (null -> primary-u1): MUST preserve remote preference and stamp target!
+      expect(await setAccount(ev, { userId: 'primary-u1' })).toEqual({ ok: true });
+      expect(shell.globalDictationBridge.getPreferredEngine()).toEqual({ mode: 'remote', providerId: 'asr_official' });
+      expect(latestTarget).toMatchObject({
+        relayOrigin: 'https://relay-a.example',
+        accountUserId: 'primary-u1',
+        serverId: 'srv-1',
+        sessionName: 'deck_a',
+      });
+      expect(latestSnapshot).toMatchObject({
+        target: expect.objectContaining({
+          relayOrigin: 'https://relay-a.example',
+          accountUserId: 'primary-u1',
+          sessionName: 'deck_a',
+        }),
+      });
+
+      // 2. Switching account (primary-u1 -> primary-u2) MUST fail-closed and reset preference to local.
+      verifiedUser = 'primary-u2';
+      expect(await setAccount(ev, { userId: 'primary-u2' })).toEqual({ ok: true });
+      expect(shell.globalDictationBridge.getPreferredEngine()).toEqual({ mode: 'local' });
+      expect(latestTarget).toBeNull();
+      expect(latestSnapshot).toEqual({ target: null, activeTasks: [] });
+
+      // 3. Logout (primary-u2 -> null) MUST fail-closed.
+      await setPref(ev, { mode: 'remote', providerId: 'asr_official' });
+      verifiedUser = null;
+      expect(await setAccount(ev, { userId: 'primary-u2' })).toEqual({ ok: false, error: 'not_signed_in' });
+      expect(shell.globalDictationBridge.getPreferredEngine()).toEqual({ mode: 'local' });
+      expect(latestTarget).toBeNull();
+
+      // 4. External relay target during null -> primary-u1 MUST NOT be stamped with primary accountUserId.
+      await setPref(ev, { mode: 'remote', providerId: 'asr_official' });
+      await setActiveTarget(ev, {
+        relayOrigin: 'https://relay-b.example',
+        serverId: 'srv-ext',
+        serverName: 'Ext',
+        sessionName: 'deck_ext',
+        label: 'Ext',
+        isSub: false,
+        state: 'idle',
+        recentMessages: [],
+      });
+      verifiedUser = 'primary-u1';
+      expect(await setAccount(ev, { userId: 'primary-u1' })).toEqual({ ok: true });
+      expect(shell.globalDictationBridge.getPreferredEngine()).toEqual({ mode: 'remote', providerId: 'asr_official' });
+      expect(latestTarget).toMatchObject({
+        relayOrigin: 'https://relay-b.example',
+        serverId: 'srv-ext',
+        sessionName: 'deck_ext',
+      });
+      expect((latestTarget as { accountUserId?: unknown })?.accountUserId).toBeUndefined();
+
+      // 5. Reset via navigation, then test conflicting explicit accountUserId on primary target during null -> primary-u1.
+      mainWin!.webContentsEmitter.emit('did-navigate');
+      expect(shell.globalDictationBridge.getPreferredEngine()).toEqual({ mode: 'local' });
+      await setPref(ev, { mode: 'remote', providerId: 'asr_official' });
+      await setActiveTarget(ev, {
+        serverId: 'srv-1',
+        serverName: 'Srv',
+        sessionName: 'deck_stale',
+        accountUserId: 'stale-other-user',
+        label: 'Stale',
+        isSub: false,
+        state: 'idle',
+        recentMessages: [],
+      });
+      expect(await setAccount(ev, { userId: 'primary-u1' })).toEqual({ ok: true });
+      expect(shell.globalDictationBridge.getPreferredEngine()).toEqual({ mode: 'local' });
+      expect(latestTarget).toBeNull();
+      expect(latestSnapshot).toEqual({ target: null, activeTasks: [] });
+
+      // 6. Nested conflicting statusTarget on external wrapper during null -> primary-u1 MUST also fail-closed.
+      mainWin!.webContentsEmitter.emit('did-navigate');
+      await setPref(ev, { mode: 'remote', providerId: 'asr_official' });
+      await setActiveTarget(ev, {
+        relayOrigin: 'https://relay-b.example',
+        serverId: 'srv-ext',
+        serverName: 'Ext',
+        sessionName: 'deck_ext',
+        label: 'Ext',
+        isSub: false,
+        state: 'idle',
+        recentMessages: [],
+        statusTarget: {
+          serverId: 'srv-1',
+          serverName: 'Srv',
+          sessionName: 'deck_stale',
+          accountUserId: 'stale-other-user',
+          label: 'Stale',
+          isSub: false,
+          state: 'idle',
+        },
+      });
+      expect(await setAccount(ev, { userId: 'primary-u1' })).toEqual({ ok: true });
+      expect(shell.globalDictationBridge.getPreferredEngine()).toEqual({ mode: 'local' });
+      expect(latestTarget).toBeNull();
+    } finally {
+      await shell.dispose();
+      rmSync(userDataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('clears staged voice preference, targets, and capture scope on initial verification rejection or logout during unbound verify', async () => {
+    const userDataDir = mkdtempSync(path.join(os.tmpdir(), 'imcodes-pc-shell-reject-unbound-'));
+    const handlers = new Map<string, (...args: unknown[]) => unknown>();
+    let mainWin: FakeShellWindow | null = null;
+    let latestTarget: unknown = null;
+    let latestSnapshot: unknown = null;
+    let verifyFn: () => Promise<Response> = async () => new Response('unauthorized', { status: 401 });
+
+    const shell = createPcAppShell({
+      userDataDir,
+      platform: 'darwin',
+      statusTickerSupported: true,
+      ipcMain: {
+        handle: (channel, fn) => { handlers.set(channel, fn as (...args: unknown[]) => unknown); },
+        removeHandler: (channel) => { handlers.delete(channel); },
+      },
+      safeStorage: {
+        isEncryptionAvailable: () => true,
+        encryptString: (plain) => Buffer.from(`enc:${Buffer.from(plain, 'utf8').toString('base64')}`, 'utf8'),
+        decryptString: (buf) => Buffer.from(buf.toString('utf8').slice(4), 'base64').toString('utf8'),
+      },
+      onGlobalVoiceActiveTarget: (target) => { latestTarget = target; },
+      onDesktopStatusSnapshot: (snap) => { latestSnapshot = snap; },
+      createMainWindow: (opts) => {
+        const win = createFakeShellWindow({ webPreferences: opts.webPreferences });
+        Object.assign(win.webContents.session, {
+          fetch: async (url: string) => {
+            if (url === 'https://relay-a.example/api/auth/user/me') return verifyFn();
+            return new Response('not found', { status: 404 });
+          },
+        });
+        mainWin = win;
+        return win;
+      },
+      createPromptWindow: () => { throw new Error('unused'); },
+      setApplicationMenu: () => {},
+      openExternal: () => {},
+      showSaveDialogSync: () => undefined,
+      showMessageBox: async () => ({ response: 1 }),
+    });
+
+    try {
+      await shell.addAndSelectServer('https://relay-a.example', 'A');
+      const trustedFrame = { url: 'https://relay-a.example/' };
+      Object.assign(mainWin!.webContents, { mainFrame: trustedFrame });
+      const ev: PcAppIpcInvokeEventLike = { sender: mainWin!.webContents, senderFrame: trustedFrame };
+      const setPref = handlers.get(PC_APP_VOICE_CHANNELS.setEnginePreference)!;
+      const setActiveTarget = handlers.get(PC_APP_VOICE_CHANNELS.setActiveTarget)!;
+      const setAccount = handlers.get('imcodes:pc-relay:set-active-account')!;
+      const syncCapture = handlers.get('imcodes:pc-capture:sync-target-sessions');
+      const stageAll = async () => {
+        expect(await setPref(ev, { mode: 'remote', providerId: 'asr_official' })).toBe(true);
+        expect(await setActiveTarget(ev, {
+          serverId: 'srv-1',
+          serverName: 'Srv',
+          sessionName: 'deck_staged',
+          label: 'Staged',
+          isSub: false,
+          state: 'idle',
+          recentMessages: [],
+        })).toBe(true);
+        if (syncCapture) {
+          await syncCapture(ev, [{
+            serverId: 'srv-1',
+            serverName: 'Srv',
+            sessionName: 'deck_staged',
+            label: 'Staged',
+            isSub: false,
+            isActive: true,
+            state: 'idle',
+          }]);
+        }
+      };
+
+      // 1. First verification fails from unbound null state -> MUST immediately clear staged state.
+      await stageAll();
+      verifyFn = async () => new Response('unauthorized', { status: 401 });
+      expect(await setAccount(ev, { userId: 'primary-u1' })).toEqual({ ok: false, error: 'not_signed_in' });
+      expect(shell.globalDictationBridge.getPreferredEngine()).toEqual({ mode: 'local' });
+      expect(latestTarget).toBeNull();
+      expect(latestSnapshot).toEqual({ target: null, activeTasks: [] });
+
+      // 2. Explicit logout (userId: null) from unbound null state -> MUST immediately clear staged state.
+      await stageAll();
+      expect(await setAccount(ev, { userId: null })).toEqual({ ok: true });
+      expect(shell.globalDictationBridge.getPreferredEngine()).toEqual({ mode: 'local' });
+      expect(latestTarget).toBeNull();
+      expect(latestSnapshot).toEqual({ target: null, activeTasks: [] });
+
+      // 3. Logout during an in-flight first verification clears immediately, and stale success returns canceled without restoring state.
+      await stageAll();
+      let resolveVerify!: (res: Response) => void;
+      verifyFn = () => new Promise<Response>((resolve) => { resolveVerify = resolve; });
+      const inFlightVerify = setAccount(ev, { userId: 'primary-u1' });
+      await Promise.resolve();
+      expect(await setAccount(ev, { userId: null })).toEqual({ ok: true });
+      expect(shell.globalDictationBridge.getPreferredEngine()).toEqual({ mode: 'local' });
+      expect(latestTarget).toBeNull();
+      expect(latestSnapshot).toEqual({ target: null, activeTasks: [] });
+
+      resolveVerify(new Response(JSON.stringify({ id: 'primary-u1', username: 'alice' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }));
+      expect(await inFlightVerify).toEqual({ ok: false, error: 'request_canceled' });
+      expect(shell.globalDictationBridge.getPreferredEngine()).toEqual({ mode: 'local' });
+      expect(latestTarget).toBeNull();
+    } finally {
+      await shell.dispose();
+      rmSync(userDataDir, { recursive: true, force: true });
+    }
+  });
 });

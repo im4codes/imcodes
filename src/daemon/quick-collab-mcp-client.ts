@@ -8,6 +8,7 @@ import {
   type QuickCollabSendStatus,
   type QuickCollabSendTargetInput,
 } from '../../shared/quick-collab-agents.js';
+import type { QuickCollabAddApprovalRecord } from '../../shared/quick-collab-approvals.js';
 import { loadDaemonCredential, type DaemonCredential } from './machine-mcp-deps.js';
 import { resolveDaemonServerAuthHeaders } from './shared-machine-authority.js';
 
@@ -74,7 +75,7 @@ export async function callQuickCollabMcpApi<T>(
 }
 
 export async function quickCollabMcpList(
-  params: { hostSessionKey: string; includeCandidates?: boolean },
+  params: { hostSessionKey: string; includeCandidates?: boolean; includeExternal?: boolean },
   deps?: QuickCollabMcpClientDeps,
 ): Promise<{ agents: QuickCollabAgentDto[]; candidates?: QuickCollabCandidatesResponse }> {
   return callQuickCollabMcpApi('/mcp/list', params, deps);
@@ -86,9 +87,17 @@ export async function quickCollabMcpAdd(
     targetSessionKey: string;
     targetServerId?: string;
     customAlias?: string;
+    reason?: string;
   },
   deps?: QuickCollabMcpClientDeps,
-): Promise<{ agent: QuickCollabAgentDto; duplicated?: boolean; count: number }> {
+): Promise<{
+  agent?: QuickCollabAgentDto;
+  duplicated?: boolean;
+  count?: number;
+  pendingApproval?: boolean;
+  approval?: QuickCollabAddApprovalRecord;
+  message?: string;
+}> {
   return callQuickCollabMcpApi('/mcp/add', params, deps);
 }
 

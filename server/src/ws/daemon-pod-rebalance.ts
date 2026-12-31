@@ -310,6 +310,7 @@ export type QuickCollabNotifyPodHandler = (
     closedBy?: string | null;
     closedReason?: string | null;
     voteId?: string;
+    approvalId?: string;
   },
 ) => Promise<void> | void;
 
@@ -1693,6 +1694,7 @@ export class DaemonPodRebalancer {
       closedBy?: string | null;
       closedReason?: string | null;
       voteId?: string;
+      approvalId?: string;
     },
   ): Promise<boolean> {
     if (!input.messageId || !input.serverId) return false;
@@ -1709,6 +1711,7 @@ export class DaemonPodRebalancer {
       ...(input.closedBy ? { closedBy: input.closedBy } : {}),
       ...(input.closedReason ? { closedReason: input.closedReason } : {}),
       ...(input.voteId ? { voteId: input.voteId } : {}),
+      ...(input.approvalId ? { approvalId: input.approvalId } : {}),
     };
     return this.publishChannelMessage(
       db,
@@ -1733,7 +1736,8 @@ export class DaemonPodRebalancer {
       || candidate.kind === QUICK_COLLAB_NOTIFY_KINDS.MIRROR_REPLY
       || candidate.kind === QUICK_COLLAB_NOTIFY_KINDS.AGENTS_UPDATED
       || candidate.kind === QUICK_COLLAB_NOTIFY_KINDS.THREAD_CLOSED
-      || candidate.kind === QUICK_COLLAB_NOTIFY_KINDS.VOTE_UPDATED;
+      || candidate.kind === QUICK_COLLAB_NOTIFY_KINDS.VOTE_UPDATED
+      || candidate.kind === QUICK_COLLAB_NOTIFY_KINDS.ADD_APPROVAL_UPDATED;
     if (
       !validKind
       || typeof candidate.originPodId !== 'string'
@@ -1782,6 +1786,9 @@ export class DaemonPodRebalancer {
         : {}),
       ...(typeof candidate.voteId === 'string' && candidate.voteId.length <= COLLAB_LIMITS.MAX_ID_CHARS
         ? { voteId: candidate.voteId }
+        : {}),
+      ...(typeof candidate.approvalId === 'string' && candidate.approvalId.length <= COLLAB_LIMITS.MAX_ID_CHARS
+        ? { approvalId: candidate.approvalId }
         : {}),
     });
     return true;

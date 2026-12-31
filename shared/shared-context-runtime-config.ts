@@ -3,6 +3,7 @@ import type {
   SharedContextModelSelectionMode,
   SharedContextRuntimeBackend,
 } from './context-types.js';
+import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE, OPENCODE_SDK_AGENT_TYPE } from './agent-types.js';
 import {
   CLAUDE_CODE_MODEL_IDS,
   CODEX_MODEL_IDS,
@@ -383,12 +384,15 @@ export function normalizeSharedContextRuntimeConfig(
       preset: input?.backupContextPreset,
     }, { forceCodexLunaWithoutPreset })
     : undefined;
-  const backup: OptionalSharedContextRuntimeSelection = parsedBackup?.backend && parsedBackup?.model
+  const isManualServerProxy = modelSelectionMode === 'manual' && normalizedPrimaryBackend === 'server-proxy';
+  const backup: OptionalSharedContextRuntimeSelection | undefined = parsedBackup?.backend && parsedBackup?.model
     ? parsedBackup
-    : {
-      backend: DEFAULT_MEMORY_BACKUP_CONTEXT_BACKEND,
-      model: DEFAULT_MEMORY_BACKUP_CONTEXT_MODEL,
-    };
+    : isManualServerProxy
+      ? undefined
+      : {
+        backend: DEFAULT_MEMORY_BACKUP_CONTEXT_BACKEND,
+        model: DEFAULT_MEMORY_BACKUP_CONTEXT_MODEL,
+      };
   const rawMinInterval = input?.materializationMinIntervalMs;
   const materializationMinIntervalMs = typeof rawMinInterval === 'number' && rawMinInterval > 0 ? rawMinInterval : undefined;
   const memoryRecallMinScore = normalizeMemoryRecallMinScore(input?.memoryRecallMinScore);
@@ -399,9 +403,9 @@ export function normalizeSharedContextRuntimeConfig(
     primaryContextModel,
     primaryContextPreset,
     primaryContextSdk: trimModelValue(input?.primaryContextSdk),
-    backupContextBackend: backup.backend,
-    backupContextModel: backup.model,
-    backupContextPreset: backup.preset,
+    backupContextBackend: backup?.backend,
+    backupContextModel: backup?.model,
+    backupContextPreset: backup?.preset,
     backupContextSdk: trimModelValue(input?.backupContextSdk),
     materializationMinIntervalMs,
     memoryRecallMinScore,
@@ -437,6 +441,9 @@ export function adaptSharedContextRuntimeConfigForSupportedBackends(
     ? supported.has(config.backupContextBackend!)
     : false;
   const missingExplicitBackup = !config.backupContextBackend || !config.backupContextModel;
+  if (primarySupported && isStrictServerProxyOnlyContextConfig(config)) {
+    return config;
+  }
   if (primarySupported && (backupSupported || (!hasExplicitCapabilities && missingExplicitBackup))) {
     return config;
   }
@@ -534,6 +541,28 @@ export interface SharedContextUsageContext {
   activeSessionAgentTypes?: ReadonlyArray<string | null | undefined>;
   /** Backends known to be connected/available on this host (used for codex-sdk priority and auto fallback). */
   availableBackends?: ReadonlyArray<string | null | undefined>;
+  /**
+   * Last-resort locally available backends (e.g. bundled/installed opencode-sdk).
+   * Never displaces primary/backup selection in `resolveEffectiveSharedContextRuntimeConfig`.
+   */
+  fallbackBackends?: ReadonlyArray<string | null | undefined>;
+}
+
+/**
+ * True when the user explicitly locked compression to `server-proxy` only
+ * (manual mode, primary is `server-proxy`, and backup is unset or `server-proxy`).
+ * Strict server-proxy deployments must never leak content to third-party backends.
+ */
+export function isStrictServerProxyOnlyContextConfig(
+  config: Pick<
+    ContextModelConfig,
+    'modelSelectionMode' | 'primaryContextBackend' | 'backupContextBackend'
+  > | null | undefined,
+): boolean {
+  if (!config) return false;
+  return config.modelSelectionMode === 'manual'
+    && config.primaryContextBackend === 'server-proxy'
+    && (!config.backupContextBackend || config.backupContextBackend === 'server-proxy');
 }
 
 export interface CompressionRuntimeTier {
@@ -557,6 +586,7 @@ export function mapAgentTypeToSharedContextRuntimeSelection(
       };
     case 'claude-code':
     case 'claude-code-sdk':
+    case CLAUDE_CODE_CLI_SDK_AGENT_TYPE:
       return {
         backend: 'claude-code-sdk',
         model: DEFAULT_CONTEXT_MODEL_BY_BACKEND['claude-code-sdk'],
@@ -568,10 +598,10 @@ export function mapAgentTypeToSharedContextRuntimeSelection(
         model: DEFAULT_CONTEXT_MODEL_BY_BACKEND['agy-sdk'],
       };
     case 'opencode':
-    case 'opencode-sdk':
+    case OPENCODE_SDK_AGENT_TYPE:
       return {
-        backend: 'opencode-sdk',
-        model: DEFAULT_CONTEXT_MODEL_BY_BACKEND['opencode-sdk'],
+        backend: OPENCODE_SDK_AGENT_TYPE,
+        model: DEFAULT_CONTEXT_MODEL_BY_BACKEND[OPENCODE_SDK_AGENT_TYPE],
       };
     case 'openclaw':
       return {
@@ -610,12 +640,21 @@ function collectOrderedAutoCandidates(
  * Build the cost-ordered, deduplicated auto-fallback candidate chain from live
  * session/host usage signals. Always prioritizes `codex-sdk / gpt-6-luna` when
  * available or active, followed by the current session backend and other
- * active/available backends.
+ * active/available backends, and finally any last-resort `fallbackBackends`
+ * (e.g. installed/bundled `opencode-sdk`).
  */
 export function buildAutoFallbackCompressionTiers(
   usage?: SharedContextUsageContext,
 ): CompressionRuntimeTier[] {
-  return collectOrderedAutoCandidates(usage).map((candidate) => ({
+  const candidates = collectOrderedAutoCandidates(usage);
+  const seenBackends = new Set<SharedContextRuntimeBackend>(candidates.map((candidate) => candidate.backend));
+  for (const rawFallback of usage?.fallbackBackends ?? []) {
+    const mapped = mapAgentTypeToSharedContextRuntimeSelection(rawFallback);
+    if (!mapped || seenBackends.has(mapped.backend)) continue;
+    seenBackends.add(mapped.backend);
+    candidates.push(mapped);
+  }
+  return candidates.map((candidate) => ({
     backend: candidate.backend,
     model: candidate.model,
     preset: undefined,

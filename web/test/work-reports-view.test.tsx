@@ -11,6 +11,7 @@ import {
   WORK_REPORT_REVIEW_STATUSES,
   WORK_REPORT_SOURCE_KINDS,
   emptyWorkReportCategoryCounts,
+  makeHistoricalServerFilterKey,
   type WorkReportListResponse,
   type WorkReportRecord,
 } from '@shared/work-reports.js';
@@ -1228,5 +1229,183 @@ describe('Work Reports Center', () => {
       resolvePatch(jsonResponse({ report: { ...digestReport, reviewStatus: WORK_REPORT_REVIEW_STATUSES.READ } }));
       await Promise.resolve();
     });
+  });
+
+  it('filters by server across list, todayDone, batch-read, export, and digest, handles missing byServer and fallback options, and ships all 7 locales', async () => {
+    const locales = [enLocale, zhCNLocale, zhTWLocale, esLocale, ruLocale, jaLocale, koLocale];
+    for (const loc of locales) {
+      const wr = (loc as { workReports?: Record<string, unknown> }).workReports;
+      expect(typeof wr?.filterServer === 'string' && wr.filterServer.trim().length > 0).toBe(true);
+      expect(typeof wr?.allServers === 'string' && wr.allServers.trim().length > 0).toBe(true);
+      expect(typeof wr?.historicalServerOption === 'string' && wr.historicalServerOption.includes('{{name}}') && wr.historicalServerOption.includes('{{count}}')).toBe(true);
+    }
+
+    const r1 = makeReport({ id: 'wr_s1', serverId: 'srv-1', serverName: 'Server One', title: 'S1 Report', reviewStatus: WORK_REPORT_REVIEW_STATUSES.UNREAD });
+    const r2 = makeReport({ id: 'wr_s2', serverId: 'srv-2', serverName: 'Server Two', title: 'S2 Report', reviewStatus: WORK_REPORT_REVIEW_STATUSES.UNREAD });
+
+    const listUrls: string[] = [];
+    const batchBodies: Array<Record<string, unknown>> = [];
+    const digestBodies: Array<Record<string, unknown>> = [];
+    const exportUrls: string[] = [];
+    const cloudDocBodies: Array<Record<string, unknown>> = [];
+    let omitByServer = false;
+    let dropSrv2FromCounts = false;
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.includes('/batch-read') && method === 'POST') {
+        batchBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+        return jsonResponse({ updatedCount: 1 });
+      }
+      if (url.includes('/digest') && method === 'POST') {
+        digestBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+        return jsonResponse({ report: r2, sourceCount: 1 });
+      }
+      if (url.includes('/export-cloud-doc') && method === 'POST') {
+        cloudDocBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+        return jsonResponse({ docId: 'cdoc_srv2', name: 'out.md', mimeType: 'text/markdown', sizeBytes: 12, reportCount: 1 }, 201);
+      }
+      if (url.includes('/export')) {
+        exportUrls.push(url);
+        return new Response('# md', { status: 200, headers: { 'content-type': 'text/markdown' } });
+      }
+      listUrls.push(url);
+      const byServer = omitByServer
+        ? undefined
+        : dropSrv2FromCounts
+          ? [{ serverId: 'srv-1', serverName: 'Server One', count: 1 }]
+          : [
+              { serverId: 'srv-1', serverName: 'Server One', count: 3 },
+              { serverId: 'srv-2', serverName: '  ', count: 2 },
+              { serverId: 'srv-live-dup', serverName: 'Retired Server', count: 1 },
+              { serverId: makeHistoricalServerFilterKey('Retired Server'), serverName: 'Retired Server', count: 1 },
+            ];
+      const counts = makeCounts({
+        unread: 2,
+        ...(byServer !== undefined ? { byServer } : {}),
+      });
+      if (omitByServer) {
+        delete (counts as Partial<WorkReportListResponse['counts']>).byServer;
+      }
+      return jsonResponse({
+        items: [r1, r2],
+        total: 2,
+        page: 1,
+        pageSize: 20,
+        counts,
+        groups: [],
+      } satisfies WorkReportListResponse);
+    }));
+
+    render(<WorkReportsView onClose={vi.fn()} />);
+    await screen.findByTestId('work-report-card-wr_s1');
+
+    // Open filter panel and verify options (blank serverName falls back to serverId).
+    fireEvent.click(screen.getByTestId('work-reports-filter-toggle'));
+    const serverSelect = await screen.findByTestId('work-reports-server-select') as HTMLSelectElement;
+    expect([...serverSelect.options].map((o) => [o.value, o.textContent])).toEqual([
+      ['', 'All servers'],
+      ['srv-1', 'Server One (3)'],
+      ['srv-2', 'srv-2 (2)'],
+      ['srv-live-dup', 'Retired Server (1)'],
+      [makeHistoricalServerFilterKey('Retired Server'), 'Retired Server (Deleted) (1)'],
+    ]);
+
+    // Select srv-2 and combine with projectName + category + todayDoneOnly.
+    fireEvent.change(serverSelect, { target: { value: 'srv-2' } });
+    fireEvent.change(screen.getByTestId('work-reports-project-select'), { target: { value: 'Alpha' } });
+    fireEvent.change(screen.getByTestId('work-reports-category-select'), { target: { value: WORK_REPORT_CATEGORIES.TASK_RESULT } });
+    fireEvent.click(screen.getByTestId('work-reports-kpi-todayDone'));
+
+    await waitFor(() => {
+      const lastTwo = listUrls.slice(-2);
+      expect(lastTwo.length).toBe(2);
+      expect(lastTwo.every((u) => u.includes('serverId=srv-2') && u.includes('projectName=Alpha') && u.includes('category=task_result'))).toBe(true);
+      expect(lastTwo.some((u) => u.includes('outcome=success')) && lastTwo.some((u) => u.includes('outcome=partial'))).toBe(true);
+    });
+    expect(screen.getByTestId('work-reports-filter-badge').textContent).toBe('4');
+
+    // While todayDoneOnly stays ON with all 4 filters active:
+    // 1. batch-read splits into two requests (success + partial), both keeping serverId/projectName/category/fromTs.
+    fireEvent.click(screen.getByTestId('work-reports-more-btn'));
+    fireEvent.click(await screen.findByTestId('work-reports-batch-read'));
+    await waitFor(() => {
+      expect(batchBodies).toHaveLength(2);
+    });
+    expect(batchBodies.map((b) => (b.filter as Record<string, unknown>).outcome).sort()).toEqual(['partial', 'success']);
+    for (const b of batchBodies) {
+      expect(b.filter).toMatchObject({
+        serverId: 'srv-2',
+        projectName: 'Alpha',
+        category: WORK_REPORT_CATEGORIES.TASK_RESULT,
+        fromTs: expect.any(Number),
+      });
+      expect((b.filter as Record<string, unknown>).doneOnly).toBeUndefined();
+    }
+
+    // 2. Markdown export keeps full filter (including doneOnly=true) alongside resolved ids.
+    fireEvent.click(screen.getByTestId('work-reports-more-btn'));
+    fireEvent.click(await screen.findByTestId('work-reports-export-md'));
+    await waitFor(() => {
+      expect(exportUrls).toHaveLength(1);
+    });
+    expect(exportUrls[0]).toContain('ids=');
+    expect(exportUrls[0]).toContain('serverId=srv-2');
+    expect(exportUrls[0]).toContain('projectName=Alpha');
+    expect(exportUrls[0]).toContain('category=task_result');
+    expect(exportUrls[0]).toContain('fromTs=');
+    expect(exportUrls[0]).toContain('doneOnly=true');
+
+    // 3. Cloud Doc export keeps full filter (including doneOnly=true) alongside resolved reportIds.
+    fireEvent.click(screen.getByTestId('work-reports-more-btn'));
+    fireEvent.click(await screen.findByTestId('work-reports-export-cloud-doc'));
+    await waitFor(() => {
+      expect(cloudDocBodies).toHaveLength(1);
+    });
+    expect(Array.isArray(cloudDocBodies[0]!.reportIds) && (cloudDocBodies[0]!.reportIds as unknown[]).length > 0).toBe(true);
+    expect(cloudDocBodies[0]!.filter).toMatchObject({
+      serverId: 'srv-2',
+      projectName: 'Alpha',
+      category: WORK_REPORT_CATEGORIES.TASK_RESULT,
+      fromTs: expect.any(Number),
+      doneOnly: true,
+    });
+
+    // If srv-2 disappears from subsequent counts.byServer, keep a fallback <option>.
+    dropSrv2FromCounts = true;
+    fireEvent.click(screen.getByTestId('work-reports-kpi-todayDone')); // back to normal list mode
+    await waitFor(() => {
+      expect(serverSelect.value).toBe('srv-2');
+      expect([...serverSelect.options].some((o) => o.value === 'srv-2' && o.textContent === 'srv-2')).toBe(true);
+    });
+
+    // Generate Digest carries serverId + projectName.
+    fireEvent.click(screen.getByTestId('work-reports-more-btn'));
+    fireEvent.click(await screen.findByTestId('work-reports-digest-daily'));
+    await waitFor(() => {
+      expect(digestBodies).toHaveLength(1);
+      expect(digestBodies[0]).toMatchObject({ period: 'daily', serverId: 'srv-2', projectName: 'Alpha' });
+    });
+
+    // clearFilters removes serverId and omits it from subsequent list requests.
+    const beforeClearLen = listUrls.length;
+    fireEvent.click(screen.getByTestId('work-reports-clear-filters'));
+    await waitFor(() => {
+      expect(serverSelect.value).toBe('');
+      expect(listUrls.length).toBeGreaterThan(beforeClearLen);
+      expect(listUrls.at(-1)).not.toContain('serverId=');
+    });
+    expect(screen.queryByTestId('work-reports-filter-badge')).toBeNull();
+
+    // Version skew: older server omitting counts.byServer renders safely with only "All servers".
+    cleanup();
+    omitByServer = true;
+    dropSrv2FromCounts = false;
+    render(<WorkReportsView onClose={vi.fn()} />);
+    await screen.findByTestId('work-report-card-wr_s1');
+    fireEvent.click(screen.getByTestId('work-reports-filter-toggle'));
+    const skewedSelect = await screen.findByTestId('work-reports-server-select') as HTMLSelectElement;
+    expect([...skewedSelect.options].map((o) => [o.value, o.textContent])).toEqual([['', 'All servers']]);
   });
 });

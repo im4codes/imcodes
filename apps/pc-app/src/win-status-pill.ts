@@ -81,6 +81,7 @@ export interface PcAppWinStatusPillDeps {
   createWindow: (options: CreateWinStatusPillWindowOptions) => WinStatusPillWindowLike | null;
   createPopoverWindow?: (options: CreateStatusPopoverWindowOptions) => StatusPopoverWindowLike | null;
   onFocusMainWindow: () => void;
+  onOpenLocalAutomation?: () => void;
   onFocusTask?: (task: PcAppActiveTaskSummary) => void;
   onEnabledChanged?: (enabled: boolean) => void;
   now?: () => number;
@@ -447,6 +448,7 @@ export function createPcAppWinStatusPill(
         getAvoidRect: () => avoidRect,
         createWindow: deps.createPopoverWindow!,
         onFocusMainWindow: deps.onFocusMainWindow,
+        onOpenLocalAutomation: deps.onOpenLocalAutomation,
         onFocusTask: deps.onFocusTask,
         onSetEnabled: (nextEnabled) => controller.setEnabled(nextEnabled),
         onVisibilityChanged: () => {

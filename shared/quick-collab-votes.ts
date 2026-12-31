@@ -6,6 +6,74 @@ export const QUICK_COLLAB_VOTE_API_PATH = '/api/quick-collab/votes' as const;
 export const QUICK_COLLAB_VOTE_MCP_TOOL = 'quick_collab_vote' as const;
 export const QUICK_COLLAB_VOTE_TIMELINE_EVENT = 'quick_collab.vote' as const;
 export const QUICK_COLLAB_VOTE_WS_MSG = 'quick_collab.vote_updated' as const;
+export const QUICK_COLLAB_VOTE_PROMPT_PREFIX = '[Quick-Collab Vote]' as const;
+
+const NEW_HEADER_VOTE_ID_RE = /^\[Quick-Collab Vote\][ \t]+voteId:[ \t]*(qcv_[A-Za-z0-9_-]+)[ \t]*\r?\nQuestion:/i;
+const LEGACY_VOTE_ID_BEFORE_OPTIONS_RE = /(?:^|\r?\n)voteId:[ \t]*(qcv_[A-Za-z0-9_-]+)[ \t]*\r?\nOptions:[ \t]*(?:\r?\n|$)/gi;
+const LEGACY_STANDALONE_VOTE_ID_RE = /(?:^|\r?\n)voteId:[ \t]*(qcv_[A-Za-z0-9_-]+)[ \t]*(?:\r?\n|$)/gi;
+const REASON_EDGE_NON_CONTENT_RE = /^[\s\p{P}\p{S}\p{Cf}]+|[\s\p{P}\p{S}\p{Cf}]+$/gu;
+const RUBBER_STAMP_REASONS = new Set([
+  'ok',
+  'okay',
+  'yes',
+  'no',
+  'agree',
+  'agreed',
+  'i agree',
+  'disagree',
+  'lgtm',
+  'sgtm',
+  'sounds good',
+  'no objection',
+  'no objections',
+  'fine',
+  'good',
+  'confirmed',
+  'ack',
+  'acks',
+  'pass',
+  'approve',
+  'approved',
+  'reject',
+  'rejected',
+  'same',
+  'same here',
+  'ditto',
+  '+1',
+  '-1',
+  '同意',
+  '赞成',
+  '贊成',
+  '赞同',
+  '贊同',
+  '通过',
+  '通過',
+  '反对',
+  '反對',
+  '不同意',
+  '同上',
+  '无异议',
+  '無異議',
+  '没异议',
+  '沒異議',
+  '没意见',
+  '沒意見',
+  '没问题',
+  '沒問題',
+  '可以',
+  '好的',
+  '好',
+  '行',
+  '支持',
+  '附议',
+  '附議',
+  '确认',
+  '確認',
+  '收到',
+  '了解',
+  '同意上述',
+  '同意以上',
+]);
 
 export const QUICK_COLLAB_VOTE_STATUS = Object.freeze({
   OPEN: 'open',
@@ -97,6 +165,7 @@ export interface QuickCollabVoteRecord {
   version?: number;
   createdAt: number;
   closedAt: number | null;
+  blindRedacted?: boolean;
   tally: QuickCollabVoteTally;
 }
 
@@ -129,6 +198,69 @@ export function quickCollabVoteOwnerKey(userId: string): string {
 
 export function quickCollabVoteWakeupBatchId(voteId: string): string {
   return `wakeup:vote:${voteId}`;
+}
+
+export function extractQuickCollabVoteIdFromPrompt(text: string | null | undefined): string | null {
+  if (typeof text !== 'string') return null;
+  const trimmed = text.trimStart();
+  if (!trimmed.startsWith(QUICK_COLLAB_VOTE_PROMPT_PREFIX)) return null;
+  const newHeaderMatch = NEW_HEADER_VOTE_ID_RE.exec(trimmed);
+  if (newHeaderMatch?.[1]) return newHeaderMatch[1];
+
+  // Legacy format fallback: `[Quick-Collab Vote] <question>\nvoteId: <id>\nOptions:`.
+  // Prefer the last `voteId:` line immediately preceding `Options:` so quoted IDs in free-text question cannot spoof it.
+  let legacyMatch: RegExpExecArray | null = null;
+  let lastBeforeOptions: string | null = null;
+  LEGACY_VOTE_ID_BEFORE_OPTIONS_RE.lastIndex = 0;
+  while ((legacyMatch = LEGACY_VOTE_ID_BEFORE_OPTIONS_RE.exec(trimmed)) !== null) {
+    if (legacyMatch[1]) lastBeforeOptions = legacyMatch[1];
+  }
+  if (lastBeforeOptions) return lastBeforeOptions;
+
+  let lastStandalone: string | null = null;
+  LEGACY_STANDALONE_VOTE_ID_RE.lastIndex = 0;
+  while ((legacyMatch = LEGACY_STANDALONE_VOTE_ID_RE.exec(trimmed)) !== null) {
+    if (legacyMatch[1]) lastStandalone = legacyMatch[1];
+  }
+  return lastStandalone;
+}
+
+/**
+ * Redact other voters' selections and reasons while a vote is still `open`.
+ * Preserves progress counts (`totalVotes`, `eligibleCount`, `eligibleVotedCount`)
+ * and the caller's own ballot so agents can verify their vote landed without
+ * observing peer choices before reveal.
+ */
+export function redactQuickCollabVoteForBlindViewer(
+  vote: QuickCollabVoteRecord,
+  viewerVoterKey: string,
+): QuickCollabVoteRecord {
+  const normalized = normalizeQuickCollabVoteRecord(vote);
+  if (normalized.status !== QUICK_COLLAB_VOTE_STATUS.OPEN) {
+    return normalized;
+  }
+  const ownBallots = normalized.ballots.filter((b) => b.voterKey === viewerVoterKey);
+  return {
+    ...normalized,
+    ballots: ownBallots,
+    winnerIndex: null,
+    blindRedacted: true,
+    tally: {
+      totalVotes: normalized.tally.totalVotes,
+      eligibleCount: normalized.tally.eligibleCount,
+      eligibleVotedCount: normalized.tally.eligibleVotedCount,
+      options: normalized.tally.options.map((opt) => ({
+        index: opt.index,
+        label: opt.label,
+        count: 0,
+        percent: 0,
+        ballots: [],
+      })),
+      winnerIndex: null,
+      isTie: false,
+      allEligibleVoted: false,
+    },
+  };
 }
 
 function codePointLength(value: string): number {
@@ -192,10 +324,20 @@ export function validateQuickCollabVoteCreateInput(input: {
   return { ok: true, question, options };
 }
 
-export function validateQuickCollabVoteReason(raw: unknown):
+export function validateQuickCollabVoteReason(
+  raw: unknown,
+  opts?: { required?: boolean },
+):
   | { ok: true; reason: string | undefined }
   | { ok: false; message: string } {
+  const required = opts?.required === true;
   if (raw === undefined || raw === null) {
+    if (required) {
+      return {
+        ok: false,
+        message: 'A substantive independent reason is required for AI votes (at least 4 characters explaining evidence and key risk/trade-off; no bare "ok"/agree).',
+      };
+    }
     return { ok: true, reason: undefined };
   }
   if (typeof raw !== 'string') {
@@ -203,13 +345,35 @@ export function validateQuickCollabVoteReason(raw: unknown):
   }
   const trimmed = raw.trim();
   if (trimmed.length === 0) {
+    if (required) {
+      return {
+        ok: false,
+        message: 'A substantive independent reason is required for AI votes (at least 4 characters explaining evidence and key risk/trade-off; no bare "ok"/agree).',
+      };
+    }
     return { ok: true, reason: undefined };
   }
-  if (codePointLength(trimmed) > QUICK_COLLAB_VOTE_LIMITS.MAX_REASON_CHARS) {
+  const len = codePointLength(trimmed);
+  if (len > QUICK_COLLAB_VOTE_LIMITS.MAX_REASON_CHARS) {
     return {
       ok: false,
       message: `reason must be at most ${QUICK_COLLAB_VOTE_LIMITS.MAX_REASON_CHARS} characters`,
     };
+  }
+  if (required) {
+    const strippedInvisible = trimmed.replace(/\p{Cf}/gu, '').replace(/\s+/g, ' ').trim();
+    const rawToken = strippedInvisible.toLowerCase();
+    const normalizedToken = strippedInvisible.replace(REASON_EDGE_NON_CONTENT_RE, '').replace(/\s+/g, ' ').toLowerCase();
+    if (
+      RUBBER_STAMP_REASONS.has(rawToken)
+      || RUBBER_STAMP_REASONS.has(normalizedToken)
+      || codePointLength(normalizedToken) < 4
+    ) {
+      return {
+        ok: false,
+        message: 'Reason is too brief or rubber-stamp. Provide an independent rationale (>=4 chars) citing concrete evidence, risk, or trade-off.',
+      };
+    }
   }
   return { ok: true, reason: trimmed };
 }
@@ -433,12 +597,18 @@ export function formatQuickCollabVotePrompt(input: {
   options: readonly string[];
 }): string {
   const lines = [
-    `[Quick-Collab Vote] ${input.question}`,
-    `voteId: ${input.voteId}`,
+    `${QUICK_COLLAB_VOTE_PROMPT_PREFIX} voteId: ${input.voteId}`,
+    `Question: ${input.question}`,
     'Options:',
     ...input.options.map((opt, idx) => `${idx}: ${opt}`),
     '',
-    `Please vote with ${QUICK_COLLAB_VOTE_MCP_TOOL}(action="cast", voteId=${JSON.stringify(input.voteId)}, optionIndex=<0-${input.options.length - 1}>, reason="<optional brief reason>").`,
+    '[Voting Rules — Blind, Independent & Convergence-Focused]',
+    '1. Blind ballot: Other voters\' choices are hidden until close. Do NOT reveal or hint your chosen option in your reply text (a brief ack like "Ballot cast" suffices).',
+    '2. Independent evidence: Decide from first-hand code, files, and facts—do not defer to host framing or prior chat. Check at least 1 substantive risk or alternative trade-off before voting.',
+    '3. Materiality & anti-nitpick (aligned with audit_convergence_v1): Oppose or choose an alternative ONLY for substantive issues (P0/P1 defects, unmet acceptance criteria, missing key evidence, or high-impact architectural/trade-off divergence). Do NOT oppose merely for contrarianism, style/wording/P3-P4 nitpicks, out-of-scope hypotheses, or settled product trade-offs; note minor improvements as non-blocking follow-ups inside reason without stalling convergence.',
+    '4. Substantive reason required: Cite key evidence and the main risk/trade-off in reason (bare "ok", "agree", "+1", "同意", "同上" are rejected).',
+    '',
+    `Please vote with ${QUICK_COLLAB_VOTE_MCP_TOOL}(action="cast", voteId=${JSON.stringify(input.voteId)}, optionIndex=<0-${input.options.length - 1}>, reason="<required substantive rationale: key evidence + main risk/trade-off>").`,
   ];
   return lines.join('\n');
 }
@@ -475,6 +645,6 @@ export function formatQuickCollabVoteSummary(
       lines.push(`  • ${ballot.alias} (${tag})${reasonPart}`);
     }
   }
-  lines.push('Please summarize the final vote result and key rationales for the user.');
+  lines.push('Please summarize the final vote result, key divergences, and evidence for the user; record minor non-blocking suggestions as follow-ups without looping into re-votes.');
   return lines.join('\n');
 }

@@ -45,6 +45,7 @@ import {
   deriveAutoAiSummaryFromBytes,
   scheduleCloudDocAutoSummary,
 } from './cloud-docs.js';
+import { scheduleCloudDocVectorIndex } from '../cloud-docs/vector-index.js';
 import {
   resolveAllowedClientOrigin,
   resolveCollaboraWopiSecret,
@@ -836,6 +837,13 @@ export function createWopiRoutes(
               aiSummary: committedDoc.ai_summary,
               aiSummaryContentSha256: committedDoc.ai_summary_content_sha256,
               jwtSigningKey: c.env.JWT_SIGNING_KEY,
+            });
+            scheduleCloudDocVectorIndex({
+              db: c.env.DB,
+              docId: committedDoc.id,
+              ext: committedDoc.ext,
+              contentSha256: writeResult.sha256,
+              bytes: nextBytes,
             });
           }
 

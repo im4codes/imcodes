@@ -1090,8 +1090,23 @@ describe('Quick-Collab daemon runtime & MCP tools', () => {
     expect(sysContract).toContain('files[]');
     expect(sysContract).toContain('[display name](/absolute/full/path)');
     expect(sysContract).toContain('NEVER use bare filenames or relative paths');
+    expect(QUICK_COLLAB_FILE_PATH_RULE).not.toContain('`');
+    expect(QUICK_COLLAB_FILE_PATH_RULE).not.toContain('$');
+    expect(QUICK_COLLAB_FILE_PATH_RULE).not.toContain('file_output_v1');
+    expect(QUICK_COLLAB_FILE_PATH_RULE).not.toMatch(/["'%!\\^\r\n]/);
+    expect(QUICK_COLLAB_FILE_PATH_RULE).toContain('1-line heads-up');
+    expect(QUICK_COLLAB_FILE_PATH_RULE).toContain('parentheticals');
+    expect(QUICK_COLLAB_FILE_PATH_RULE).toContain('inline code');
+    expect(QUICK_COLLAB_FILE_PATH_RULE).toContain('without filename or extension');
+    expect(QUICK_COLLAB_FILE_PATH_RULE.length).toBeLessThanOrEqual(554);
     // Process-based CLI sessions receive the exact same quick-collab file-path rule.
-    expect(buildProcessSessionSystemPrompt()).toContain(QUICK_COLLAB_FILE_PATH_RULE);
+    const processPrompt = buildProcessSessionSystemPrompt();
+    const cmdSafeProcessPrompt = buildProcessSessionSystemPrompt({ cmdSafe: true });
+    expect(processPrompt).toContain(QUICK_COLLAB_FILE_PATH_RULE);
+    expect(cmdSafeProcessPrompt).toContain(QUICK_COLLAB_FILE_PATH_RULE);
+    // Compactness guard: keep combined per-session prompt growth well under a few hundred chars vs base (2012 / 1959).
+    expect(processPrompt.length).toBeLessThanOrEqual(2350);
+    expect(cmdSafeProcessPrompt.length).toBeLessThanOrEqual(2300);
     // Causal mirror-scanner verification: Markdown link alone produces 0 attachments, while
     // the auto-mirrored #N:(/absolute/full/path) tag instructed by QUICK_COLLAB_FILE_PATH_RULE produces 1.
     expect(scanTaggedAttachmentReferences('[report.png](/tmp/report.png)').refs).toHaveLength(0);

@@ -20,12 +20,21 @@ import {
 const providers = new Map<string, TransportProvider>();
 const providerOps = new Map<string, Promise<void>>();
 const sharedProviders = new WeakSet<TransportProvider>();
+const fallbackOnlyProviders = new WeakSet<TransportProvider>();
 const PROBE_CONNECT_ABORT_DISCONNECT_BOUND_MS = 2_000;
 
 export interface EnsureProviderConnectedOptions {
   signal?: AbortSignal;
   /** True when connecting purely for a speculative probe (e.g. Welcome bootstrap). */
   probe?: boolean;
+  /**
+   * True when connecting solely for background compression or cloud-doc fallback.
+   * Fallback-only connections stay registered as shared singletons (never disconnected
+   * on backend switch), but are excluded from auto model selection so they cannot
+   * self-promote and starve a recovering primary backend. Any later non-fallback,
+   * non-probe `ensureProviderConnected` promotes the live instance automatically.
+   */
+  fallbackOnly?: boolean;
   /** Bound in ms for abort-triggered disconnect cleanup inside the registry lock. */
   cleanupTimeoutMs?: number;
 }
@@ -34,6 +43,8 @@ interface PendingEnsureEntry {
   promise: Promise<TransportProvider>;
   waiters: number;
   sharedWaiters: number;
+  nonFallbackWaiters: number;
+  fallbackOnlyWaiters: number;
   connectAbort?: AbortController;
 }
 const pendingEnsureConnects = new Map<string, PendingEnsureEntry>();
@@ -71,9 +82,13 @@ export function getAllProviders(): TransportProvider[] {
   return [...providers.values()];
 }
 
-export function listConnectedProviderIds(): string[] {
+export function listConnectedProviderIds(options?: { excludeFallbackOnly?: boolean }): string[] {
+  const excludeFallbackOnly = options?.excludeFallbackOnly === true;
   return [...providers.values()]
-    .filter((provider) => isCurrentProvider(provider.id, provider))
+    .filter((provider) => (
+      isCurrentProvider(provider.id, provider)
+      && (!excludeFallbackOnly || !fallbackOnlyProviders.has(provider))
+    ))
     .map((provider) => provider.id);
 }
 
@@ -83,10 +98,15 @@ export async function ensureProviderConnected(
   options?: EnsureProviderConnectedOptions,
 ): Promise<TransportProvider> {
   const isProbe = options?.probe === true;
+  const isFallbackOnly = options?.fallbackOnly === true;
+  const marksNonFallback = !isProbe && !isFallbackOnly;
   if (!providerOps.has(id) && providers.has(id)) {
     const existing = providers.get(id)!;
     if (!isProbe) {
       sharedProviders.add(existing);
+    }
+    if (marksNonFallback) {
+      fallbackOnlyProviders.delete(existing);
     }
     return existing;
   }
@@ -96,7 +116,13 @@ export async function ensureProviderConnected(
   }
   let entry = pendingEnsureConnects.get(id);
   if (!entry) {
-    const created: PendingEnsureEntry = { promise: null!, waiters: 0, sharedWaiters: 0 };
+    const created: PendingEnsureEntry = {
+      promise: null!,
+      waiters: 0,
+      sharedWaiters: 0,
+      nonFallbackWaiters: 0,
+      fallbackOnlyWaiters: 0,
+    };
     const pending = runSerialized(id, async () => {
       if (created.waiters <= 0) {
         if (pendingEnsureConnects.get(id) === created) {
@@ -109,6 +135,9 @@ export async function ensureProviderConnected(
         if (created.sharedWaiters > 0) {
           sharedProviders.add(current);
         }
+        if (created.nonFallbackWaiters > 0) {
+          fallbackOnlyProviders.delete(current);
+        }
         return current;
       }
       const connectAbort = new AbortController();
@@ -119,12 +148,16 @@ export async function ensureProviderConnected(
       await connectProviderUnlocked(id, config, {
         signal: connectAbort.signal,
         markShared: () => created.sharedWaiters > 0,
+        markFallbackOnly: () => created.nonFallbackWaiters === 0 && created.fallbackOnlyWaiters > 0,
         cleanupTimeoutMs: options?.cleanupTimeoutMs,
       });
       const connected = providers.get(id);
       if (!connected) throw new Error(`Provider failed to connect: ${id}`);
       if (created.sharedWaiters > 0) {
         sharedProviders.add(connected);
+      }
+      if (created.nonFallbackWaiters > 0) {
+        fallbackOnlyProviders.delete(connected);
       }
       return connected;
     }).finally(() => {
@@ -144,18 +177,34 @@ export async function ensureProviderConnected(
   if (!isProbe) {
     activeEntry.sharedWaiters += 1;
   }
+  if (marksNonFallback) {
+    activeEntry.nonFallbackWaiters += 1;
+  } else if (isFallbackOnly) {
+    activeEntry.fallbackOnlyWaiters += 1;
+  }
+  const releaseWaiter = () => {
+    activeEntry.waiters = Math.max(0, activeEntry.waiters - 1);
+    if (!isProbe) {
+      activeEntry.sharedWaiters = Math.max(0, activeEntry.sharedWaiters - 1);
+    }
+    if (marksNonFallback) {
+      activeEntry.nonFallbackWaiters = Math.max(0, activeEntry.nonFallbackWaiters - 1);
+    } else if (isFallbackOnly) {
+      activeEntry.fallbackOnlyWaiters = Math.max(0, activeEntry.fallbackOnlyWaiters - 1);
+    }
+  };
   if (!signal) {
     try {
       const resolved = await activeEntry.promise;
       if (!isProbe) {
         sharedProviders.add(resolved);
       }
+      if (marksNonFallback) {
+        fallbackOnlyProviders.delete(resolved);
+      }
       return resolved;
     } finally {
-      activeEntry.waiters = Math.max(0, activeEntry.waiters - 1);
-      if (!isProbe) {
-        activeEntry.sharedWaiters = Math.max(0, activeEntry.sharedWaiters - 1);
-      }
+      releaseWaiter();
     }
   }
 
@@ -165,10 +214,7 @@ export async function ensureProviderConnected(
       if (settled) return;
       settled = true;
       signal.removeEventListener('abort', onAbort);
-      activeEntry.waiters = Math.max(0, activeEntry.waiters - 1);
-      if (!isProbe) {
-        activeEntry.sharedWaiters = Math.max(0, activeEntry.sharedWaiters - 1);
-      }
+      releaseWaiter();
       if (activeEntry.waiters === 0) {
         if (pendingEnsureConnects.get(id) === activeEntry) {
           pendingEnsureConnects.delete(id);
@@ -183,10 +229,12 @@ export async function ensureProviderConnected(
         if (settled) return;
         settled = true;
         signal.removeEventListener('abort', onAbort);
-        activeEntry.waiters = Math.max(0, activeEntry.waiters - 1);
+        releaseWaiter();
         if (!isProbe) {
-          activeEntry.sharedWaiters = Math.max(0, activeEntry.sharedWaiters - 1);
           sharedProviders.add(provider);
+        }
+        if (marksNonFallback) {
+          fallbackOnlyProviders.delete(provider);
         }
         resolve(provider);
       },
@@ -194,10 +242,7 @@ export async function ensureProviderConnected(
         if (settled) return;
         settled = true;
         signal.removeEventListener('abort', onAbort);
-        activeEntry.waiters = Math.max(0, activeEntry.waiters - 1);
-        if (!isProbe) {
-          activeEntry.sharedWaiters = Math.max(0, activeEntry.sharedWaiters - 1);
-        }
+        releaseWaiter();
         reject(err);
       },
     );
@@ -254,7 +299,7 @@ async function raceConnectAbort<T>(
 async function connectProviderUnlocked(
   id: string,
   config: ProviderConfig,
-  opts?: { signal?: AbortSignal; markShared?: () => boolean; cleanupTimeoutMs?: number },
+  opts?: { signal?: AbortSignal; markShared?: () => boolean; markFallbackOnly?: () => boolean; cleanupTimeoutMs?: number },
 ): Promise<void> {
   if (opts?.signal?.aborted) {
     throw new Error(`Provider ensure aborted: ${id}`);
@@ -301,6 +346,11 @@ async function connectProviderUnlocked(
   clearProviderRetiring(provider);
   if (opts?.markShared?.() ?? true) {
     sharedProviders.add(provider);
+  }
+  if (opts?.markFallbackOnly?.()) {
+    fallbackOnlyProviders.add(provider);
+  } else {
+    fallbackOnlyProviders.delete(provider);
   }
   providers.set(id, provider);
   // A reconnected provider may now be able to do what it could not before.

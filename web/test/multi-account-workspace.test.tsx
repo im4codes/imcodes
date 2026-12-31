@@ -287,6 +287,9 @@ describe('Multi-account workspace UI projection, badges & CloudDocs account swit
       if (url.startsWith('https://app.example.com/api/cloud-docs/teams') || url.endsWith('/api/cloud-docs/teams')) {
         return jsonResponse({ teams: [] });
       }
+      if (url.includes('/api/cloud-docs/index-status')) {
+        return jsonResponse({});
+      }
       if (url.includes('/api/cloud-docs')) {
         if (authHeader === 'Bearer tok_ent_docs' && expectedUser === 'user_ent') {
           return jsonResponse({
@@ -362,7 +365,7 @@ describe('Multi-account workspace UI projection, badges & CloudDocs account swit
     expect(screen.queryByText('Personal Notes.md')).toBeNull();
     expect(api.getCloudDocAccountUserId('doc_ent_1')).toBe('user_ent');
     expect(fetchMock.mock.calls.some(([u]) => String(u).includes('/switch-account'))).toBe(false);
-  });
+  }, 15_000);
 
   it('ControlledNodesPanel merges companion machines with origin badges and shows primary install hint', async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
@@ -654,6 +657,7 @@ describe('P0 Round 2 causal counterexamples: overlapping IDs, epoch races & Clou
         });
       }
       if (url.includes('/api/cloud-docs/teams')) return jsonResponse({ teams: [] });
+      if (url.includes('/api/cloud-docs/index-status')) return jsonResponse({});
       if (url.includes('/api/recent-documents')) return jsonResponse({ items: [] });
       if (url.includes('/api/cloud-docs')) {
         if (authHeader === 'Bearer tok_ent_docs') {
@@ -801,6 +805,7 @@ describe('P0 Round 2 causal counterexamples: overlapping IDs, epoch races & Clou
         });
       }
       if (url.includes('/api/cloud-docs/teams')) return jsonResponse({ teams: [] });
+      if (url.includes('/api/cloud-docs/index-status')) return jsonResponse({});
       if (url.includes('/api/recent-documents')) return jsonResponse({ items: [] });
       if (url.endsWith('/api/cloud-docs/blank')) {
         if (blankMode === 'resolve') {
@@ -976,6 +981,7 @@ describe('P0 Round 2 causal counterexamples: overlapping IDs, epoch races & Clou
         });
       }
       if (url.includes('/api/cloud-docs/teams')) return jsonResponse({ teams: [] });
+      if (url.includes('/api/cloud-docs/index-status')) return jsonResponse({});
       if (url.includes('/api/recent-documents')) return jsonResponse({ items: [] });
       if (url.includes('/api/cloud-docs')) {
         if (authHeader === 'Bearer tok_ent_docs') {

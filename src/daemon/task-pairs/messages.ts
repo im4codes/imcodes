@@ -84,7 +84,7 @@ function blockingSummaryLine(pair: TaskPairState): string {
 export const NO_LEGACY_ARTIFACTS = 'This pair has no assignmentId, auditAttemptId, auditRevision, immutable bundle or scopeFiles; do not wait for or ask for them.';
 
 /** Shared zero-backtick instruction encouraging participants to persist handoffs in `pair` identity. */
-export const TASK_PAIR_IDENTITY_HANDOFF_RULE = 'Pair identity: save env limits, rulings, or key handoffs via session_identity_set(identityScope="pair", append=true); avoid per-step progress logs (invalidates prefix cache).';
+export const TASK_PAIR_IDENTITY_HANDOFF_RULE = 'Pair identity: session_identity_set(identityScope="pair") (no append; dedup/drop conflicts, overwrite) for env/rulings/handoffs; no per-step progress logs (prefix cache).';
 
 function materialLine(material: ResolvedTaskPairMaterial | TaskPairState['material'] | undefined): string | undefined {
   if (material?.report && !material.worktree && !material.head && !material.path) {

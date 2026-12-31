@@ -197,11 +197,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ env.NODE_VERSION_PRIMARY }}
-          cache: 'npm'
+          cache: ${{ runner.environment != 'self-hosted' && 'npm' || '' }}
           cache-dependency-path: |
             package-lock.json
             apps/pc-app/package-lock.json
       - name: Cache Electron and electron-builder downloads (macOS)
+        if: runner.environment != 'self-hosted'
         uses: actions/cache@v4
         with:
           path: |
@@ -221,10 +222,11 @@ jobs:
             swiftpm-qwen3-asr-${{ runner.os }}-${{ hashFiles('apps/pc-app/native/qwen3-asr/Package.swift') }}-
             swiftpm-qwen3-asr-${{ runner.os }}-
       - name: Install root and pc-app dependencies
+        shell: bash
         run: |
           set -euo pipefail
-          npm ci
-          npm --prefix apps/pc-app ci
+          ./scripts/ci-npm-ci.sh .
+          ./scripts/ci-npm-ci.sh apps/pc-app
       - name: Verify node-exe has no native deps
         run: npm run check:node-exe-deps
       - name: Import macOS release-signing identity
@@ -457,9 +459,11 @@ jobs:
           restore-keys: |
             electron-cache-${{ runner.os }}-
       - name: Install root and pc-app dependencies
+        shell: bash
         run: |
-          npm ci
-          npm --prefix apps/pc-app ci
+          set -euo pipefail
+          ./scripts/ci-npm-ci.sh .
+          ./scripts/ci-npm-ci.sh apps/pc-app
       - name: Verify node-exe has no native deps
         run: npm run check:node-exe-deps
       - name: Cache ONNX Runtime DirectML Windows x64 SDK

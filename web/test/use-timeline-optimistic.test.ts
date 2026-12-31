@@ -37,10 +37,13 @@ import {
   __getTimelineHistoryAfterTsForTests,
   __mergeTimelineEventsForTests,
   __resetTimelineCacheForTests,
+  pruneIdleTimelineCaches,
   useTimeline,
   type UseTimelineResult,
 } from '../src/hooks/useTimeline.js';
+import { TIMELINE_SNAPSHOT_STORAGE_PREFIX } from '../src/local-storage-quota.js';
 import { sendSessionViaHttp } from '../src/api.js';
+import { getReconnectOutboxEntries, getReconnectOutboxEntry, resetReconnectOutboxForTests } from '../src/util/reconnect-send-outbox.js';
 
 const sendSessionViaHttpMock = vi.mocked(sendSessionViaHttp);
 
@@ -94,6 +97,7 @@ describe('useTimeline optimistic send flow', () => {
   beforeEach(() => {
     __resetTimelineCacheForTests();
     __clearPersistedTimelineSnapshotsForTests();
+    resetReconnectOutboxForTests();
     cleanup();
     vi.useFakeTimers();
     vi.spyOn(window, 'requestAnimationFrame').mockImplementation(
@@ -107,6 +111,7 @@ describe('useTimeline optimistic send flow', () => {
   });
 
   afterEach(async () => {
+    resetReconnectOutboxForTests();
     await cleanupRenderedTimeline();
     // Drain frame callbacks WHILE the timer-backed rAF mock is still installed.
     // Restoring first can leave a queued callback that fires after teardown and
@@ -1044,7 +1049,7 @@ describe('useTimeline optimistic send flow', () => {
     expect(ref.current!.events[0].payload.failed).toBeFalsy();
   });
 
-  it('drops a timed-out duplicate when the same text is already confirmed', () => {
+  it('does not drop a pending send from a pre-existing text-only message, and reconciles on exact commandId echo', () => {
     const ref = { current: null as HookRef };
     const handlerBox = { fn: null as ((msg: ServerMessage) => void) | null };
     const { Probe } = captureHookRef(ref, handlerBox);
@@ -1056,7 +1061,7 @@ describe('useTimeline optimistic send flow', () => {
         event: {
           eventId: 'real-user-confirmed',
           sessionId: 'deck_opt_confirmed_dup',
-          ts: Date.now(),
+          ts: Date.now() - 1_000,
           epoch: 1,
           seq: 5,
           source: 'daemon',
@@ -1080,21 +1085,36 @@ describe('useTimeline optimistic send flow', () => {
         retryable: true,
       } as unknown as ServerMessage);
     });
-    // Advance past the auto-retry chain + the optimistic auto-fail timer so
-    // every code path that could mark/dedupe the bubble has had a chance to
-    // run. ack_timeout doesn't trigger the auto-retry, but the optimistic
-    // 90s timer might fire — when it tries to mark failed, the duplicate
-    // text + confirmed echo causes the optimistic to be removed instead.
     act(() => {
       vi.advanceTimersByTime(91_000);
     });
 
-    expect(ref.current!.events).toHaveLength(1);
-    expect(ref.current!.events[0].eventId).toBe('real-user-confirmed');
-    expect(ref.current!.events[0].payload.failed).toBeFalsy();
+    // Pre-existing text-only message MUST NOT swallow the new pending send.
+    expect(ref.current!.events).toHaveLength(2);
+    expect(ref.current!.events.find((e) => e.payload.commandId === 'cmd-confirmed-dup')?.payload.pending).toBe(true);
+
+    // Authoritative echo with matching commandId reconciles cleanly.
+    act(() => {
+      handlerBox.fn?.({
+        type: 'timeline.event',
+        event: {
+          eventId: 'real-user-confirmed-dup',
+          sessionId: 'deck_opt_confirmed_dup',
+          ts: Date.now(),
+          epoch: 1,
+          seq: 6,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'user.message',
+          payload: { text: 'already sent', commandId: 'cmd-confirmed-dup' },
+        },
+      } as unknown as ServerMessage);
+    });
+    expect(ref.current!.events.some((e) => e.eventId.startsWith('optimistic:'))).toBe(false);
+    expect(ref.current!.events.find((e) => e.eventId === 'real-user-confirmed-dup')?.payload.failed).toBeFalsy();
   });
 
-  it('auto-fails after the optimistic timeout when no ack and no echo arrive', () => {
+  it('stays pending without flipping to red exclamation past 90s when offline/unacked', () => {
     const ref = { current: null as HookRef };
     const handlerBox = { fn: null as ((msg: ServerMessage) => void) | null };
     const { Probe } = captureHookRef(ref, handlerBox);
@@ -1105,14 +1125,13 @@ describe('useTimeline optimistic send flow', () => {
     });
     expect(ref.current!.events[0].payload.pending).toBe(true);
 
-    // OPTIMISTIC_TIMEOUT_MS is 90s; advance just past that to trigger auto-fail.
+    // Even past 90s (5 minutes offline), bubble MUST remain pending (no red "!").
     act(() => {
-      vi.advanceTimersByTime(90_001);
+      vi.advanceTimersByTime(5 * 60 * 1_000);
     });
 
-    expect(ref.current!.events[0].payload.pending).toBe(false);
-    expect(ref.current!.events[0].payload.failed).toBe(true);
-    expect(ref.current!.events[0].payload.failureReason).toBe('timeout');
+    expect(ref.current!.events[0].payload.pending).toBe(true);
+    expect(ref.current!.events[0].payload.failed).toBeFalsy();
   });
 
   it('success-ish command.ack marks daemon receipt and ends the spinner, but keeps the command open', () => {
@@ -1409,7 +1428,7 @@ describe('useTimeline optimistic send flow', () => {
     expect(ref.current!.events[0].payload.failed).toBeFalsy();
   });
 
-  it('marks ack_timeout as failed after a short HTTP backfill grace when no echo arrives', () => {
+  it('keeps ack_timeout pending for reconnect auto-retry instead of flipping to red exclamation', () => {
     const ref = { current: null as HookRef };
     const handlerBox = { fn: null as ((msg: ServerMessage) => void) | null };
     const { Probe } = captureHookRef(ref, handlerBox);
@@ -1431,12 +1450,11 @@ describe('useTimeline optimistic send flow', () => {
 
     expect(ref.current!.events[0].payload.pending).toBe(true);
     act(() => {
-      vi.advanceTimersByTime(1_600);
+      vi.advanceTimersByTime(10_000);
     });
 
-    expect(ref.current!.events[0].payload.pending).toBe(false);
-    expect(ref.current!.events[0].payload.failed).toBe(true);
-    expect(ref.current!.events[0].payload.failureReason).toEqual(expect.any(String));
+    expect(ref.current!.events[0].payload.pending).toBe(true);
+    expect(ref.current!.events[0].payload.failed).toBeFalsy();
   });
 
   it('settles a pending send when later assistant progress proves the session is processing it', () => {
@@ -1647,13 +1665,8 @@ describe('useTimeline optimistic send flow', () => {
     act(() => {
       ref.current!.addOptimisticUserMessage('will fail', 'cmd-refresh-failed');
     });
-    // The new auto-retry behavior keeps the bubble pending across multiple
-    // `command.failed` events until WS retries are exhausted AND the HTTP
-    // fallback rejects. To deterministically reach the "marked failed"
-    // state, drain through every retry slot (3 WS + 1 HTTP). The test's
-    // intent — that the failed bubble persists across refresh — is the
-    // assertion below; the retry-chain plumbing is covered by separate
-    // dedicated tests.
+    // Terminal HTTP 403 rejection propagates → markOptimisticFailed.
+    sendSessionViaHttpMock.mockRejectedValueOnce(Object.assign(new Error('API 403: forbidden'), { status: 403 }));
     for (let i = 0; i < 4; i++) {
       act(() => {
         handlerBox.fn?.({
@@ -1668,7 +1681,6 @@ describe('useTimeline optimistic send flow', () => {
         await vi.advanceTimersByTimeAsync(3300);
       });
     }
-    // HTTP fallback (mocked to reject) propagates → markOptimisticFailed.
     await act(async () => {
       await vi.advanceTimersByTimeAsync(50);
     });
@@ -1863,42 +1875,26 @@ describe('useTimeline optimistic send flow', () => {
     expect(sendSessionViaHttpMock).toHaveBeenCalledWith(
       'srv',
       expect.objectContaining({ commandId: 'cmd-retry-http', text: 'http please' }),
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
     // HTTP succeeded → bubble still pending, NOT failed.
     expect(ref.current!.events[0].payload.pending).toBe(true);
     expect(ref.current!.events[0].payload.failed).toBeFalsy();
   });
 
-  it('marks failed only after every WS retry AND the HTTP fallback have rejected', async () => {
+  it('keeps bubble pending on transient HTTP failure after WS retries and marks failed on terminal 403', async () => {
     const ref = { current: null as HookRef };
     const handlerBox = { fn: null as ((msg: ServerMessage) => void) | null };
     const { Probe } = captureHookRef(ref, handlerBox);
     render(h(Probe, { sessionId: 'deck_opt_retry_final' }));
 
-    // Default mockRejectedValue from beforeEach — HTTP fails.
     act(() => {
       ref.current!.addOptimisticUserMessage('all paths broken', 'cmd-retry-final');
     });
 
-    // Single command.failed; the auto-retry will internally exhaust the WS
-    // slot, fall to HTTP, HTTP rejects, bubble is finally marked failed.
-    act(() => {
-      handlerBox.fn?.({
-        type: 'command.failed',
-        commandId: 'cmd-retry-final',
-        session: 'deck_opt_retry_final',
-        reason: 'daemon_offline',
-        retryable: true,
-      } as unknown as ServerMessage);
-    });
-
-    expect(ref.current!.events[0].payload.pending).toBe(true);
-    expect(ref.current!.events[0].payload.failed).toBeFalsy();
-
-    // Advance through the full retry chain, sending command.failed each time
-    // a WS retry "succeeds" (the mock is a no-op so server simulator doesn't
-    // exist — but the hook still schedules HTTP fallback at MAX attempts).
-    for (let i = 0; i < CLIENT_RETRY_DELAYS_SUM_PLUS_BUFFER_MS / 1000; i++) {
+    // Transient HTTP error MUST stay pending (never red "!")!
+    sendSessionViaHttpMock.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    for (let i = 0; i < 4; i++) {
       act(() => {
         handlerBox.fn?.({
           type: 'command.failed',
@@ -1909,17 +1905,55 @@ describe('useTimeline optimistic send flow', () => {
         } as unknown as ServerMessage);
       });
       await act(async () => {
-        await vi.advanceTimersByTimeAsync(1100);
+        await vi.advanceTimersByTimeAsync(3300);
       });
     }
-    // Final HTTP fallback may need an extra microtask flush.
     await act(async () => {
       await vi.advanceTimersByTimeAsync(50);
     });
-
     expect(sendSessionViaHttpMock).toHaveBeenCalled();
-    expect(ref.current!.events[0].payload.pending).toBe(false);
-    expect(ref.current!.events[0].payload.failed).toBe(true);
+    expect(ref.current!.events[0].payload.pending).toBe(true);
+    expect(ref.current!.events[0].payload.failed).toBeFalsy();
+
+    // Settle cmd-retry-final before testing terminal 403 on a subsequent send in the same FIFO scope.
+    act(() => {
+      handlerBox.fn?.({
+        type: 'command.ack',
+        commandId: 'cmd-retry-final',
+        session: 'deck_opt_retry_final',
+        status: 'accepted',
+      } as unknown as ServerMessage);
+    });
+
+    // Terminal HTTP 403 rejection DOES mark failed cleanly.
+    sendSessionViaHttpMock.mockImplementation((_srv: string, payload: Record<string, unknown>) => (
+      payload.commandId === 'cmd-retry-403'
+        ? Promise.reject(Object.assign(new Error('API 403: forbidden'), { status: 403 }))
+        : Promise.reject(new TypeError('Failed to fetch'))
+    ));
+    act(() => {
+      ref.current!.addOptimisticUserMessage('forbidden msg', 'cmd-retry-403');
+    });
+    for (let i = 0; i < 4; i++) {
+      act(() => {
+        handlerBox.fn?.({
+          type: 'command.failed',
+          commandId: 'cmd-retry-403',
+          session: 'deck_opt_retry_final',
+          reason: 'daemon_offline',
+          retryable: true,
+        } as unknown as ServerMessage);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3300);
+      });
+    }
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    const failed403 = ref.current!.events.find((e) => e.payload.commandId === 'cmd-retry-403');
+    expect(failed403?.payload.pending).toBe(false);
+    expect(failed403?.payload.failed).toBe(true);
   });
 
   it('cancels pending auto-retry when the authoritative echo arrives', async () => {
@@ -1995,6 +2029,7 @@ describe('useTimeline dual-ack (audit 0419d1ac-1f4 / N-R2)', () => {
   beforeEach(() => {
     __resetTimelineCacheForTests();
     __clearPersistedTimelineSnapshotsForTests();
+    resetReconnectOutboxForTests();
     cleanup();
     vi.useFakeTimers();
     sendSessionViaHttpMock.mockReset();
@@ -2002,6 +2037,7 @@ describe('useTimeline dual-ack (audit 0419d1ac-1f4 / N-R2)', () => {
   });
 
   afterEach(async () => {
+    resetReconnectOutboxForTests();
     await cleanupRenderedTimeline();
     vi.useRealTimers();
     vi.restoreAllMocks();
@@ -2100,6 +2136,7 @@ describe('useTimeline send spinner ends on the daemon receipt (tsk_cd_send_spinn
   beforeEach(() => {
     __resetTimelineCacheForTests();
     __clearPersistedTimelineSnapshotsForTests();
+    resetReconnectOutboxForTests();
     cleanup();
     vi.useFakeTimers();
     vi.spyOn(window, 'requestAnimationFrame').mockImplementation(
@@ -2111,6 +2148,7 @@ describe('useTimeline send spinner ends on the daemon receipt (tsk_cd_send_spinn
   });
 
   afterEach(async () => {
+    resetReconnectOutboxForTests();
     await cleanupRenderedTimeline();
     await act(async () => { await vi.advanceTimersByTimeAsync(50); });
     vi.useRealTimers();
@@ -2374,7 +2412,7 @@ describe('useTimeline send spinner ends on the daemon receipt (tsk_cd_send_spinn
       });
       expect(sendSessionViaHttpMock).not.toHaveBeenCalled();
 
-      // At +8s: HTTP fallback fires and default-rejects -> flips immediately to retryable failed
+      // At +8s: HTTP fallback fires and default-rejects transiently -> stays pending (never red "!")!
       await act(async () => { await vi.advanceTimersByTimeAsync(8_100); });
       expect(sendSessionViaHttpMock).toHaveBeenCalledTimes(1);
       expect(sendSessionViaHttpMock).toHaveBeenCalledWith('srv', {
@@ -2382,9 +2420,9 @@ describe('useTimeline send spinner ends on the daemon receipt (tsk_cd_send_spinn
         text: 'silent lost',
         commandId: 'cmd-silent-fail',
         p2pAtTargets: [{ session: 'deck_sub_w1', mode: 'audit' }],
-      });
-      expect(getBubble()?.payload.failed).toBe(true);
-      expect(getBubble()?.payload.pending).toBe(false);
+      }, expect.objectContaining({ signal: expect.any(AbortSignal) }));
+      expect(getBubble()?.payload.failed).toBeFalsy();
+      expect(getBubble()?.payload.pending).toBe(true);
     });
 
     it('settles cleanly if command.ack arrives during HTTP confirmation window, and fails if HTTP 2xx never yields ack/echo', async () => {
@@ -2400,10 +2438,11 @@ describe('useTimeline send spinner ends on the daemon receipt (tsk_cd_send_spinn
       expect(sendSessionViaHttpMock).toHaveBeenCalledTimes(1);
       expect(refA.current!.events.find((e) => e.payload.commandId === 'cmd-http-noconf')?.payload.pending).toBe(true);
 
+      // HTTP 2xx with delayed socket echo stays pending (never flips to red "!")!
       await act(async () => { await vi.advanceTimersByTimeAsync(8_100); });
-      const failedA = refA.current!.events.find((e) => e.payload.commandId === 'cmd-http-noconf');
-      expect(failedA?.payload.failed).toBe(true);
-      expect(failedA?.payload.pending).toBe(false);
+      const pendingA = refA.current!.events.find((e) => e.payload.commandId === 'cmd-http-noconf');
+      expect(pendingA?.payload.failed).toBeFalsy();
+      expect(pendingA?.payload.pending).toBe(true);
 
       await cleanupRenderedTimeline();
       sendSessionViaHttpMock.mockClear();
@@ -2465,9 +2504,8 @@ describe('useTimeline send spinner ends on the daemon receipt (tsk_cd_send_spinn
         handlerBox.fn?.({ type: 'daemon.reconnected' } as unknown as ServerMessage);
       });
 
-      // Reconnect replay triggers scheduleAutoRetry after RECONNECT_UNACKED_REPLAY_DELAY_MS (1500ms)
-      // plus CLIENT_RETRY_DELAYS_MS[0] (800ms) = 2300ms total.
-      await act(async () => { await vi.advanceTimersByTimeAsync(2_200); });
+      // Reconnect replay flushes outbox in FIFO order after RECONNECT_UNACKED_REPLAY_DELAY_MS (1500ms).
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_400); });
       expect(urgentSpy).not.toHaveBeenCalled();
 
       await act(async () => { await vi.advanceTimersByTimeAsync(200); });
@@ -2561,30 +2599,40 @@ describe('useTimeline send spinner ends on the daemon receipt (tsk_cd_send_spinn
 
       await act(async () => { await vi.advanceTimersByTimeAsync(20); });
 
-      // Duplicate pending dropped; >=90s stale pending flipped to failed immediately; fresh pending stays armed
+      // Duplicate pending dropped; >=90s pending stays pending (re-armed in outbox, never expired to red "!")
       const dupMatches = ref.current!.events.filter((e) => e.payload.commandId === 'cmd-dup');
       expect(dupMatches.map((e) => e.eventId)).toEqual(['real-confirmed-1']);
 
       const expired = ref.current!.events.find((e) => e.payload.commandId === 'cmd-expired');
-      expect(expired?.payload.pending).toBe(false);
-      expect(expired?.payload.failed).toBe(true);
+      expect(expired?.payload.pending).toBe(true);
+      expect(expired?.payload.failed).toBeFalsy();
 
       const fresh = ref.current!.events.find((e) => e.payload.commandId === 'cmd-fresh');
       expect(fresh?.payload.pending).toBe(true);
 
-      // Fresh hydrated pending bubble automatically triggers 6s silence replay + fails cleanly when HTTP rejects
+      // Strict FIFO: older hydrated pending bubble replays first, then fresh hydrated pending bubble follows
       await act(async () => { await vi.advanceTimersByTimeAsync(6_100); });
-      expect((ws as unknown as { sendSessionCommand: ReturnType<typeof vi.fn> }).sendSessionCommand).toHaveBeenCalledWith('send', {
+      const sendSpy = (ws as unknown as { sendSessionCommand: ReturnType<typeof vi.fn> }).sendSessionCommand;
+      expect(sendSpy).toHaveBeenCalledWith('send', {
         sessionName: sessionId,
-        text: 'still pending',
-        commandId: 'cmd-fresh',
+        text: 'too old',
+        commandId: 'cmd-expired',
       });
-
+      // Disconnect WS before accepting cmd-expired so cmd-fresh falls back to HTTP via outbox.
+      (ws as { connected: boolean }).connected = false;
+      act(() => {
+        handlerBox.fn?.({
+          type: 'command.ack',
+          session: sessionId,
+          commandId: 'cmd-expired',
+          status: 'accepted',
+        } as unknown as ServerMessage);
+      });
       await act(async () => { await vi.advanceTimersByTimeAsync(8_100); });
-      expect(sendSessionViaHttpMock).toHaveBeenCalledTimes(1);
-      const freshAfterFail = ref.current!.events.find((e) => e.payload.commandId === 'cmd-fresh');
-      expect(freshAfterFail?.payload.pending).toBe(false);
-      expect(freshAfterFail?.payload.failed).toBe(true);
+      expect(sendSessionViaHttpMock).toHaveBeenCalled();
+      const freshAfterTransient = ref.current!.events.find((e) => e.payload.commandId === 'cmd-fresh');
+      expect(freshAfterTransient?.payload.pending).toBe(true);
+      expect(freshAfterTransient?.payload.failed).toBeFalsy();
     });
 
     it('recovers un-acked isAppend sends via silence watchdog while preserving queue-confirmed isAppend sends', async () => {
@@ -2639,8 +2687,8 @@ describe('useTimeline send spinner ends on the daemon receipt (tsk_cd_send_spinn
 
       await act(async () => { await vi.advanceTimersByTimeAsync(8_100); });
       const lostBubble = ref.current!.events.find((e) => e.payload.commandId === 'cmd-append-lost');
-      expect(lostBubble?.payload.pending).toBe(false);
-      expect(lostBubble?.payload.failed).toBe(true);
+      expect(lostBubble?.payload.pending).toBe(true);
+      expect(lostBubble?.payload.failed).toBeFalsy();
       expect(queuedBubble()?.payload.queued).toBe(true);
       expect(queuedBubble()?.payload.failed).toBeFalsy();
     });
@@ -2724,5 +2772,817 @@ describe('useTimeline send spinner ends on the daemon receipt (tsk_cd_send_spinn
         askAnswerCommandId: 'cmd-merge-1',
       });
     });
+  });
+
+  it('never settles a pending send from a same-text echo with a different commandId or unrelated turn progress', () => {
+    const ref = { current: null as HookRef };
+    const handlerBox = { fn: null as ((msg: ServerMessage) => void) | null };
+    const { Probe } = captureHookRef(ref, handlerBox);
+    const sessionId = 'deck_opt_same_text_isolation';
+    render(h(Probe, { sessionId }));
+
+    // Existing authoritative message with identical text 'continue' but DIFFERENT commandId.
+    act(() => {
+      handlerBox.fn?.({
+        type: 'timeline.event',
+        event: {
+          eventId: 'evt-old-continue',
+          sessionId,
+          ts: Date.now() - 5_000,
+          epoch: 1,
+          seq: 1,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'user.message',
+          payload: { text: 'continue', commandId: 'cmd-old' },
+        },
+      } as unknown as ServerMessage);
+    });
+
+    // User sends a new 'continue' with commandId='cmd-new'.
+    act(() => {
+      ref.current!.addOptimisticUserMessage('continue', 'cmd-new');
+    });
+
+    // Transient daemon_offline arrives for cmd-new -> MUST stay pending (NOT swallowed by cmd-old!).
+    act(() => {
+      handlerBox.fn?.({
+        type: 'command.failed',
+        session: sessionId,
+        commandId: 'cmd-new',
+        reason: 'daemon_offline',
+      } as unknown as ServerMessage);
+    });
+    const pendingNew = ref.current!.events.find((e) => e.payload.commandId === 'cmd-new');
+    expect(pendingNew).toBeDefined();
+    expect(pendingNew?.payload.pending).toBe(true);
+    expect(pendingNew?.payload.failed).not.toBe(true);
+
+    // Unrelated idle/running progress event must NOT settle the unsent outbox entry either.
+    act(() => {
+      handlerBox.fn?.({
+        type: 'timeline.event',
+        event: {
+          eventId: 'evt-progress-idle',
+          sessionId,
+          ts: Date.now(),
+          epoch: 1,
+          seq: 2,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'session.state',
+          payload: { state: 'idle' },
+        },
+      } as unknown as ServerMessage);
+    });
+    const stillPending = ref.current!.events.find((e) => e.payload.commandId === 'cmd-new');
+    expect(stillPending?.payload.pending).toBe(true);
+  });
+
+  it('keeps offline B pending when WS flips connected before recovery and unrelated assistant/memory events arrive, and blocks B silence retry behind wedged A HTTP', async () => {
+    const ref = { current: null as HookRef };
+    const handlerBox = { fn: null as ((msg: ServerMessage) => void) | null };
+    const { ws, Probe } = captureHookRef(ref, handlerBox);
+    const sessionId = 'deck_opt_r3_fifo_bg';
+    const pendingHttpIds: string[] = [];
+    sendSessionViaHttpMock.mockImplementation((_srv: string, payload: Record<string, unknown>) => {
+      pendingHttpIds.push(String(payload.commandId));
+      return new Promise<void>(() => { /* intentionally wedged */ });
+    });
+
+    const listeners = new Set<(msg: ServerMessage) => void>();
+    const origOnMessage = ws.onMessage.bind(ws);
+    (ws as { onMessage: typeof ws.onMessage }).onMessage = (next) => {
+      listeners.add(next);
+      const unsub = origOnMessage(next);
+      return () => { listeners.delete(next); unsub(); };
+    };
+    const emitAll = (msg: ServerMessage) => { for (const h of [...listeners]) h(msg); };
+    // Offline while enqueuing A and B
+    (ws as { connected: boolean }).connected = false;
+    const { unmount } = render(h(Probe, { sessionId }));
+    act(() => {
+      ref.current!.addOptimisticUserMessage('msg A', 'cmd-r3-a');
+      ref.current!.addOptimisticUserMessage('msg B', 'cmd-r3-b');
+    });
+
+    // Advance 6100ms past silence timer -> only A may have an in-flight HTTP POST, NEVER B!
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6_100);
+    });
+    expect(pendingHttpIds.every((id) => id === 'cmd-r3-a')).toBe(true);
+
+    // WS flips connected before recovery flush -> unrelated assistant.text and memory.context for cmd-other MUST NOT settle B!
+    (ws as { connected: boolean }).connected = true;
+    act(() => {
+      emitAll({
+        type: 'timeline.event',
+        event: {
+          eventId: 'evt-other-user',
+          sessionId,
+          ts: Date.now() - 10,
+          epoch: 1,
+          seq: 10,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'user.message',
+          payload: { text: 'other', commandId: 'cmd-other' },
+        },
+      } as unknown as ServerMessage);
+      emitAll({
+        type: 'timeline.event',
+        event: {
+          eventId: 'evt-unrel-asst',
+          sessionId,
+          ts: Date.now() + 10,
+          epoch: 1,
+          seq: 11,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'assistant.text',
+          payload: { text: 'old turn reply' },
+        },
+      } as unknown as ServerMessage);
+      emitAll({
+        type: 'timeline.event',
+        event: {
+          eventId: 'evt-unrel-mem',
+          sessionId,
+          ts: Date.now() + 20,
+          epoch: 1,
+          seq: 12,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'memory.context',
+          payload: { relatedToEventId: 'evt-other-user', items: [] },
+        },
+      } as unknown as ServerMessage);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20);
+    });
+    const bStillPending = ref.current!.events.find((e) => e.payload.commandId === 'cmd-r3-b');
+    expect(bStillPending?.payload.pending).toBe(true);
+
+    // Unmount A -> receive accepted ack in background -> remount A -> MUST NOT stay pending or re-send!
+    const sendSpy = ((ws as unknown as { sendSessionCommandUrgent?: ReturnType<typeof vi.fn> }).sendSessionCommandUrgent ?? ws.sendSessionCommand) as ReturnType<typeof vi.fn>;
+    sendSpy.mockClear();
+    unmount();
+    act(() => {
+      emitAll({
+        type: 'command.ack',
+        session: sessionId,
+        commandId: 'cmd-r3-b',
+        status: 'accepted',
+      } as unknown as ServerMessage);
+    });
+    // Wait past max backoff and remount
+    render(h(Probe, { sessionId }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6_500);
+    });
+    const bAfterRemount = ref.current!.events.find((e) => e.payload.commandId === 'cmd-r3-b');
+    expect(bAfterRemount?.payload.pending).toBe(false);
+    expect(bAfterRemount?.payload.acked).toBe(true);
+    expect(bAfterRemount?.payload.failed).not.toBe(true);
+    expect(sendSpy.mock.calls.filter((c) => (c[1] as { commandId?: string })?.commandId === 'cmd-r3-b')).toHaveLength(0);
+  });
+
+  it('keeps single-flight HTTP fallback under outbox (blocks online WS race), freezes implicit account scope A->B->A, blocks unresolved memory.context, and counts real writes for duplicate_command_id', async () => {
+    // 1. P0 #1: Online 6s WS silence + 8s wedged HTTP POST -> window online MUST NOT fire competing WS write!
+    let capturedSignal: AbortSignal | undefined;
+    sendSessionViaHttpMock.mockImplementationOnce((_srv: string, _payload: Record<string, unknown>, opts?: { signal?: AbortSignal }) => {
+      capturedSignal = opts?.signal;
+      return new Promise<void>(() => { /* intentionally wedged */ });
+    });
+    const ref1 = { current: null as HookRef };
+    const hb1 = { fn: null as ((msg: ServerMessage) => void) | null };
+    const { ws: ws1, Probe: Probe1 } = captureHookRef(ref1, hb1);
+    const sendSpy1 = ws1.sendSessionCommand as ReturnType<typeof vi.fn>;
+    render(h(Probe1, { sessionId: 'deck_opt_r4_singleflight' }));
+    act(() => { ref1.current!.addOptimisticUserMessage('silence http', 'cmd-r4-http'); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(14_100); });
+    expect(sendSessionViaHttpMock).toHaveBeenCalledTimes(1);
+    expect(capturedSignal).toBeInstanceOf(AbortSignal);
+    const wsCallsBeforeOnline = sendSpy1.mock.calls.length;
+    act(() => { window.dispatchEvent(new Event('online')); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    expect(sendSpy1.mock.calls.length).toBe(wsCallsBeforeOnline);
+
+    // 2. P0 #2: Implicit account switch A -> B -> A inside real hook never sends A's message over B!
+    let activeAccount: string | null = 'acct-A';
+    const ref2 = { current: null as HookRef };
+    const hb2 = { fn: null as ((msg: ServerMessage) => void) | null };
+    const { ws: ws2, Probe: Probe2 } = captureHookRef(ref2, hb2);
+    const sendSpy2 = ws2.sendSessionCommand as ReturnType<typeof vi.fn>;
+    (ws2 as unknown as { getExplicitAccountUserId: () => undefined }).getExplicitAccountUserId = () => undefined;
+    (ws2 as unknown as { getAccountUserId: () => string | null }).getAccountUserId = () => activeAccount;
+    (ws2 as { connected: boolean }).connected = false;
+    render(h(Probe2, { sessionId: 'deck_opt_r4_acct' }));
+    act(() => { ref2.current!.addOptimisticUserMessage('only for A', 'cmd-r4-acct-a'); });
+    // Switch implicit account to B and reconnect WS
+    activeAccount = 'acct-B';
+    (ws2 as { connected: boolean }).connected = true;
+    await act(async () => { await vi.advanceTimersByTimeAsync(6_100); });
+    expect(sendSpy2.mock.calls.filter((c) => (c[1] as { commandId?: string })?.commandId === 'cmd-r4-acct-a')).toHaveLength(0);
+    // Switch back to A -> reconnect delivers to A (outbox backoff and reconnect replay both strictly target A, 0 to B)
+    activeAccount = 'acct-A';
+    act(() => { hb2.fn?.({ type: 'daemon.reconnected' } as unknown as ServerMessage); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_600); });
+    expect(sendSpy2.mock.calls.filter((c) => (c[1] as { commandId?: string })?.commandId === 'cmd-r4-acct-a').length).toBeGreaterThanOrEqual(1);
+
+    // 3. P0 #3: Unresolved memory.context & un-ID'd user.message must NOT settle offline message!
+    const ref3 = { current: null as HookRef };
+    const hb3 = { fn: null as ((msg: ServerMessage) => void) | null };
+    const { ws: ws3, Probe: Probe3 } = captureHookRef(ref3, hb3);
+    (ws3 as { connected: boolean }).connected = false;
+    render(h(Probe3, { sessionId: 'deck_opt_r4_mem' }));
+    act(() => { ref3.current!.addOptimisticUserMessage('offline mem test', 'cmd-r4-mem'); });
+    (ws3 as { connected: boolean }).connected = true;
+    act(() => {
+      hb3.fn?.({
+        type: 'timeline.event',
+        event: {
+          eventId: 'evt-old-noid',
+          sessionId: 'deck_opt_r4_mem',
+          ts: Date.now() - 10,
+          epoch: 1,
+          seq: 1,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'user.message',
+          payload: { text: 'old without id' },
+        },
+      } as unknown as ServerMessage);
+      hb3.fn?.({
+        type: 'timeline.event',
+        event: {
+          eventId: 'evt-mem-missing',
+          sessionId: 'deck_opt_r4_mem',
+          ts: Date.now() + 10,
+          epoch: 1,
+          seq: 2,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'memory.context',
+          payload: { relatedToEventId: 'evt-outside-window', items: [] },
+        },
+      } as unknown as ServerMessage);
+      hb3.fn?.({
+        type: 'timeline.event',
+        event: {
+          eventId: 'evt-mem-noid',
+          sessionId: 'deck_opt_r4_mem',
+          ts: Date.now() + 20,
+          epoch: 1,
+          seq: 3,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'memory.context',
+          payload: { relatedToEventId: 'evt-old-noid', items: [] },
+        },
+      } as unknown as ServerMessage);
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+    expect(ref3.current!.events.find((e) => e.payload.commandId === 'cmd-r4-mem')?.payload.pending).toBe(true);
+
+    // 4. P0 #4: Real write counts for duplicate_command_id!
+    // Case A: Online initial (1) + 6s silence retry (2) -> dual duplicate_command_id acks stay acked/non-failed!
+    const ref4a = { current: null as HookRef };
+    const hb4a = { fn: null as ((msg: ServerMessage) => void) | null };
+    const { Probe: Probe4a } = captureHookRef(ref4a, hb4a);
+    render(h(Probe4a, { sessionId: 'deck_opt_r4_dup_retry' }));
+    act(() => { ref4a.current!.addOptimisticUserMessage('online retried', 'cmd-r4-dup-2'); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(6_100); });
+    act(() => {
+      hb4a.fn?.({ type: 'command.ack', session: 'deck_opt_r4_dup_retry', commandId: 'cmd-r4-dup-2', status: 'error', error: 'duplicate_command_id' } as unknown as ServerMessage);
+      hb4a.fn?.({ type: 'command.ack', session: 'deck_opt_r4_dup_retry', commandId: 'cmd-r4-dup-2', status: 'error', error: 'duplicate_command_id' } as unknown as ServerMessage);
+    });
+    const dup2 = ref4a.current!.events.find((e) => e.payload.commandId === 'cmd-r4-dup-2');
+    expect(dup2?.payload.acked).toBe(true);
+    expect(dup2?.payload.failed).toBeFalsy();
+
+    // Case B: Offline add (0) -> reconnect 1st write (1) -> duplicate_command_id MUST fail as first-time collision!
+    const ref4b = { current: null as HookRef };
+    const hb4b = { fn: null as ((msg: ServerMessage) => void) | null };
+    const { ws: ws4b, Probe: Probe4b } = captureHookRef(ref4b, hb4b);
+    (ws4b as { connected: boolean }).connected = false;
+    render(h(Probe4b, { sessionId: 'deck_opt_r4_dup_first' }));
+    act(() => { ref4b.current!.addOptimisticUserMessage('offline first', 'cmd-r4-dup-1'); });
+    (ws4b as { connected: boolean }).connected = true;
+    act(() => { hb4b.fn?.({ type: 'daemon.reconnected' } as unknown as ServerMessage); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_600); });
+    act(() => {
+      hb4b.fn?.({ type: 'command.ack', session: 'deck_opt_r4_dup_first', commandId: 'cmd-r4-dup-1', status: 'error', error: 'duplicate_command_id' } as unknown as ServerMessage);
+    });
+    const dup1 = ref4b.current!.events.find((e) => e.payload.commandId === 'cmd-r4-dup-1');
+    expect(dup1?.payload.failed).toBe(true);
+    expect(dup1?.payload.failureReason).toBe('duplicate_command_id');
+  });
+
+  it('keeps finite follow-up wake after daemon_offline WS retry (no Infinity park, sibling unblocked)', async () => {
+    const ref = { current: null as HookRef };
+    const hb = { fn: null as ((msg: ServerMessage) => void) | null };
+    const { ws, Probe } = captureHookRef(ref, hb);
+    const wsSendSpy = vi.mocked((ws as unknown as { sendSessionCommand: (...args: unknown[]) => unknown }).sendSessionCommand);
+    sendSessionViaHttpMock.mockResolvedValue(undefined);
+    render(h(Probe, { sessionId: 'deck_opt_r5_wake' }));
+
+    act(() => {
+      ref.current!.addOptimisticUserMessage('head msg', 'cmd-r5-a');
+      ref.current!.addOptimisticUserMessage('second msg', 'cmd-r5-b');
+    });
+    wsSendSpy.mockClear();
+
+    // First failure triggers WS retry at 800ms; then complete silence (no ack, no failed, no online).
+    act(() => {
+      hb.fn?.({
+        type: 'command.failed',
+        commandId: 'cmd-r5-a',
+        session: 'deck_opt_r5_wake',
+        reason: 'daemon_offline',
+        retryable: true,
+      } as unknown as ServerMessage);
+    });
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+    expect(wsSendSpy).toHaveBeenCalledTimes(2);
+    expect(wsSendSpy.mock.calls.map((c) => (c[1] as { commandId?: string }).commandId)).toEqual(['cmd-r5-a', 'cmd-r5-b']);
+
+    // Verify neither head nor sibling is permanently parked at Infinity.
+    const scope = { serverId: 'srv', sessionName: 'deck_opt_r5_wake' };
+    const entryA = getReconnectOutboxEntry(scope, 'cmd-r5-a', ws);
+    const entryB = getReconnectOutboxEntry(scope, 'cmd-r5-b', ws);
+    expect(entryA?.parkedByTimeline).toBe(false);
+    expect(Number.isFinite(entryA?.nextRetryAtMs ?? NaN)).toBe(true);
+    expect(entryB?.parkedByTimeline).toBe(false);
+    expect(Number.isFinite(entryB?.nextRetryAtMs ?? NaN)).toBe(true);
+
+    // Silence persists for 60s -> bounded HTTP fallback MUST fire (not stall forever at 1 WS / 0 HTTP).
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(sendSessionViaHttpMock.mock.calls.length).toBeGreaterThanOrEqual(1);
+    expect(sendSessionViaHttpMock.mock.calls[0]?.[1]).toEqual(
+      expect.objectContaining({ commandId: 'cmd-r5-a' }),
+    );
+  });
+
+  it('persists frozen origin scope across unmount/remount so account B never sees, enqueues, or sends account A offline message', async () => {
+    const sessionId = 'deck_opt_r5_remount_scope';
+    const refA = { current: null as HookRef };
+    const hbA = { fn: null as ((msg: ServerMessage) => void) | null };
+    const { ws: wsA, Probe: ProbeA } = captureHookRef(refA, hbA);
+    (wsA as { connected: boolean }).connected = false;
+    (wsA as unknown as { getAccountUserId: () => string | null }).getAccountUserId = () => 'acct-A';
+    const sendA = vi.mocked((wsA as unknown as { sendSessionCommand: (...args: unknown[]) => unknown }).sendSessionCommand);
+
+    const viewA = render(h(ProbeA, { sessionId }));
+    act(() => { refA.current!.addOptimisticUserMessage('secret from A', 'cmd-r5-acct-a'); });
+    expect(refA.current!.events.some((e) => e.payload.commandId === 'cmd-r5-acct-a')).toBe(true);
+    viewA.unmount();
+
+    // Account B mounts on the EXACT same (relay, serverId, sessionId) while online for >6100ms.
+    const refB = { current: null as HookRef };
+    const hbB = { fn: null as ((msg: ServerMessage) => void) | null };
+    const { ws: wsB, Probe: ProbeB } = captureHookRef(refB, hbB);
+    (wsB as { connected: boolean }).connected = true;
+    (wsB as unknown as { getAccountUserId: () => string | null }).getAccountUserId = () => 'acct-B';
+    const sendB = vi.mocked((wsB as unknown as { sendSessionCommand: (...args: unknown[]) => unknown }).sendSessionCommand);
+    sendB.mockClear();
+
+    const viewB = render(h(ProbeB, { sessionId }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(6_500); });
+
+    // B must NOT show A's bubble, enqueue it into B's outbox, or send it over B's WS or HTTP.
+    // A's own unmount background retry may fire via HTTP, strictly pinned to acct-A (never acct-B).
+    expect(refB.current!.events.some((e) => e.payload.commandId === 'cmd-r5-acct-a')).toBe(false);
+    expect(getReconnectOutboxEntry({ serverId: 'srv', accountUserId: 'acct-B', sessionName: sessionId }, 'cmd-r5-acct-a', wsB)).toBeUndefined();
+    expect(sendB).not.toHaveBeenCalled();
+    for (const call of sendSessionViaHttpMock.mock.calls) {
+      expect(call[2]).toEqual(expect.objectContaining({ accountUserId: 'acct-A' }));
+    }
+    viewB.unmount();
+
+    // Also verify cold remount (outbox cleared, only persisted cache remains): B still never sees, enqueues, or sends A's message!
+    resetReconnectOutboxForTests();
+    sendSessionViaHttpMock.mockClear();
+    sendB.mockClear();
+    const viewBCold = render(h(ProbeB, { sessionId }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(6_500); });
+    expect(refB.current!.events.some((e) => e.payload.commandId === 'cmd-r5-acct-a')).toBe(false);
+    expect(getReconnectOutboxEntry({ serverId: 'srv', accountUserId: 'acct-B', sessionName: sessionId }, 'cmd-r5-acct-a', wsB)).toBeUndefined();
+    expect(sendB).not.toHaveBeenCalled();
+    expect(sendSessionViaHttpMock).not.toHaveBeenCalled();
+    viewBCold.unmount();
+
+    // Account A returns online -> recovers its exact original bubble & commandId and delivers on wsA!
+    const refA2 = { current: null as HookRef };
+    const hbA2 = { fn: null as ((msg: ServerMessage) => void) | null };
+    const { ws: wsA2, Probe: ProbeA2 } = captureHookRef(refA2, hbA2);
+    (wsA2 as { connected: boolean }).connected = true;
+    (wsA2 as unknown as { getAccountUserId: () => string | null }).getAccountUserId = () => 'acct-A';
+    const sendA2 = vi.mocked((wsA2 as unknown as { sendSessionCommand: (...args: unknown[]) => unknown }).sendSessionCommand);
+    sendA2.mockClear();
+
+    render(h(ProbeA2, { sessionId }));
+    expect(refA2.current!.events.some((e) => e.payload.commandId === 'cmd-r5-acct-a')).toBe(true);
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+    expect(sendA2).toHaveBeenCalledWith('send', expect.objectContaining({ commandId: 'cmd-r5-acct-a', text: 'secret from A' }));
+    expect(sendA).not.toHaveBeenCalled();
+  });
+
+  it('protects online message immediately on daemon_offline/ack_timeout so unrelated assistant.text/tool.result/memory.context cannot swallow it', async () => {
+    const sessionId = 'deck_opt_r5_transient_guard';
+    const ref = { current: null as HookRef };
+    const hb = { fn: null as ((msg: ServerMessage) => void) | null };
+    const { ws, Probe } = captureHookRef(ref, hb);
+    const wsSendSpy = vi.mocked((ws as unknown as { sendSessionCommand: (...args: unknown[]) => unknown }).sendSessionCommand);
+    render(h(Probe, { sessionId }));
+
+    act(() => { ref.current!.addOptimisticUserMessage('important online msg', 'cmd-r5-guard'); });
+    wsSendSpy.mockClear();
+
+    // WS stays connected=true; daemon_offline arrives, immediately followed by unrelated progress events.
+    act(() => {
+      hb.fn?.({
+        type: 'command.failed',
+        commandId: 'cmd-r5-guard',
+        session: sessionId,
+        reason: 'daemon_offline',
+        retryable: true,
+      } as unknown as ServerMessage);
+    });
+    const now = Date.now();
+    act(() => {
+      hb.fn?.({
+        type: 'timeline.event',
+        event: {
+          eventId: 'evt-old-assistant',
+          sessionId,
+          ts: now + 10,
+          epoch: 1,
+          seq: 50,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'assistant.text',
+          payload: { text: 'old turn reply', streaming: false },
+        },
+      } as unknown as ServerMessage);
+      hb.fn?.({
+        type: 'timeline.event',
+        event: {
+          eventId: 'evt-old-tool',
+          sessionId,
+          ts: now + 20,
+          epoch: 1,
+          seq: 51,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'tool.result',
+          payload: { output: 'old tool result' },
+        },
+      } as unknown as ServerMessage);
+      hb.fn?.({
+        type: 'timeline.event',
+        event: {
+          eventId: 'evt-old-mem',
+          sessionId,
+          ts: now + 30,
+          epoch: 1,
+          seq: 52,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'memory.context',
+          payload: { relatedToEventId: 'evt-missing-user', items: [] },
+        },
+      } as unknown as ServerMessage);
+    });
+
+    // Bubble MUST stay pending, stay in outbox, and actually retry on WS at 800ms!
+    expect(ref.current!.events.find((e) => e.payload.commandId === 'cmd-r5-guard')?.payload.pending).toBe(true);
+    expect(getReconnectOutboxEntry({ serverId: 'srv', sessionName: sessionId }, 'cmd-r5-guard', ws)).toBeDefined();
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_100); });
+    expect(wsSendSpy).toHaveBeenCalledTimes(1);
+    expect(wsSendSpy).toHaveBeenCalledWith('send', expect.objectContaining({ commandId: 'cmd-r5-guard', text: 'important online msg' }));
+
+    // Real matching ACK now settles cleanly.
+    act(() => {
+      hb.fn?.({
+        type: 'command.ack',
+        session: sessionId,
+        commandId: 'cmd-r5-guard',
+        status: 'accepted',
+      } as unknown as ServerMessage);
+    });
+    expect(ref.current!.events.find((e) => e.payload.commandId === 'cmd-r5-guard')?.payload.pending).toBe(false);
+    expect(ref.current!.events.find((e) => e.payload.commandId === 'cmd-r5-guard')?.payload.acked).toBe(true);
+  });
+
+  it('cold-recovered offline message stays strictUnconfirmed against unrelated assistant.text until real ACK', async () => {
+    const sessionId = 'deck_opt_r6_cold_progress';
+    const refA = { current: null as HookRef };
+    const hbA = { fn: null as ((msg: ServerMessage) => void) | null };
+    const { ws: wsA, Probe: ProbeA } = captureHookRef(refA, hbA);
+    (wsA as { connected: boolean }).connected = false;
+    (wsA as unknown as { getAccountUserId: () => string | null }).getAccountUserId = () => 'acct-cold';
+
+    const viewA = render(h(ProbeA, { sessionId }));
+    act(() => { refA.current!.addOptimisticUserMessage('offline cold msg', 'cmd-r6-cold-a'); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    viewA.unmount();
+
+    // True cold reload: wipe BOTH in-memory outbox AND in-memory timeline cache (keep localStorage).
+    resetReconnectOutboxForTests();
+    __resetTimelineCacheForTests();
+
+    const refB = { current: null as HookRef };
+    const hbB = { fn: null as ((msg: ServerMessage) => void) | null };
+    const { ws: wsB, Probe: ProbeB } = captureHookRef(refB, hbB);
+    (wsB as { connected: boolean }).connected = true;
+    (wsB as unknown as { getAccountUserId: () => string | null }).getAccountUserId = () => 'acct-cold';
+    const sendB = vi.mocked((wsB as unknown as { sendSessionCommand: (...args: unknown[]) => unknown }).sendSessionCommand);
+    sendB.mockClear();
+
+    render(h(ProbeB, { sessionId }));
+    const restored = refB.current!.events.find((e) => e.payload.commandId === 'cmd-r6-cold-a');
+    expect(restored?.payload.pending).toBe(true);
+    const outboxBefore = getReconnectOutboxEntry({ serverId: 'srv', accountUserId: 'acct-cold', sessionName: sessionId }, 'cmd-r6-cold-a', wsB);
+    expect(outboxBefore?.dispatchedCount).toBe(0);
+    expect(outboxBefore?.everOfflineOrFailed).toBe(true);
+
+    // Unrelated old-turn assistant.text arrives BEFORE first resend.
+    act(() => {
+      hbB.fn?.({
+        type: 'timeline.event',
+        event: {
+          eventId: 'evt-r6-old-reply',
+          sessionId,
+          ts: Date.now() + 20,
+          epoch: 1,
+          seq: 100,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'assistant.text',
+          payload: { text: 'stale reply', streaming: false },
+        },
+      } as unknown as ServerMessage);
+    });
+
+    // Must NOT be swallowed — stays pending and actually resends with original commandId!
+    expect(refB.current!.events.find((e) => e.payload.commandId === 'cmd-r6-cold-a')?.payload.pending).toBe(true);
+    await act(async () => { await vi.advanceTimersByTimeAsync(6_500); });
+    expect(sendB).toHaveBeenCalledWith('send', expect.objectContaining({ commandId: 'cmd-r6-cold-a', text: 'offline cold msg' }));
+
+    // Real matching ACK now settles cleanly.
+    act(() => {
+      hbB.fn?.({
+        type: 'command.ack',
+        session: sessionId,
+        commandId: 'cmd-r6-cold-a',
+        status: 'accepted',
+      } as unknown as ServerMessage);
+    });
+    expect(refB.current!.events.find((e) => e.payload.commandId === 'cmd-r6-cold-a')?.payload.pending).toBe(false);
+    expect(refB.current!.events.find((e) => e.payload.commandId === 'cmd-r6-cold-a')?.payload.acked).toBe(true);
+  });
+
+  it('preserves origin scope and full 90000-char payload + extra + attachments across cold reload even when display snapshot compacts to preview', async () => {
+    const sessionId = 'deck_opt_r6_oversized_cold';
+    const bigText = '文'.repeat(90_000);
+    const extra = { deliveryMode: 'queue', clientTag: 'r6-exact' };
+    const attachments = [{ id: 'att-1', name: 'note.txt' }];
+
+    const refA = { current: null as HookRef };
+    const hbA = { fn: null as ((msg: ServerMessage) => void) | null };
+    const { ws: wsA, Probe: ProbeA } = captureHookRef(refA, hbA);
+    (wsA as { connected: boolean }).connected = false;
+    (wsA as unknown as { getAccountUserId: () => string | null }).getAccountUserId = () => 'acct-A';
+
+    const viewA = render(h(ProbeA, { sessionId }));
+    act(() => {
+      refA.current!.addOptimisticUserMessage(bigText, 'cmd-r6-big', { resendExtra: extra, attachments });
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    viewA.unmount();
+
+    // True cold reload: wipe BOTH in-memory outbox AND in-memory timeline cache.
+    resetReconnectOutboxForTests();
+    __resetTimelineCacheForTests();
+
+    // Account B mounts on the same (relay, serverId, sessionId): must NOT see preview, enqueue, or send!
+    const refB = { current: null as HookRef };
+    const hbB = { fn: null as ((msg: ServerMessage) => void) | null };
+    const { ws: wsB, Probe: ProbeB } = captureHookRef(refB, hbB);
+    (wsB as { connected: boolean }).connected = true;
+    (wsB as unknown as { getAccountUserId: () => string | null }).getAccountUserId = () => 'acct-B';
+    const sendB = vi.mocked((wsB as unknown as { sendSessionCommand: (...args: unknown[]) => unknown }).sendSessionCommand);
+    sendB.mockClear();
+
+    const viewB = render(h(ProbeB, { sessionId }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(6_500); });
+    expect(refB.current!.events.some((e) => e.payload.commandId === 'cmd-r6-big')).toBe(false);
+    expect(getReconnectOutboxEntry({ serverId: 'srv', accountUserId: 'acct-B', sessionName: sessionId }, 'cmd-r6-big', wsB)).toBeUndefined();
+    expect(sendB).not.toHaveBeenCalled();
+    expect(sendSessionViaHttpMock).not.toHaveBeenCalled();
+    viewB.unmount();
+
+    // Account A returns after cold reload -> recovers FULL 90000-char text, exact extra, and exact attachments!
+    resetReconnectOutboxForTests();
+    __resetTimelineCacheForTests();
+    const refA2 = { current: null as HookRef };
+    const hbA2 = { fn: null as ((msg: ServerMessage) => void) | null };
+    const { ws: wsA2, Probe: ProbeA2 } = captureHookRef(refA2, hbA2);
+    (wsA2 as { connected: boolean }).connected = true;
+    (wsA2 as unknown as { getAccountUserId: () => string | null }).getAccountUserId = () => 'acct-A';
+    const sendA2 = vi.mocked((wsA2 as unknown as { sendSessionCommand: (...args: unknown[]) => unknown }).sendSessionCommand);
+    sendA2.mockClear();
+
+    render(h(ProbeA2, { sessionId }));
+    const recoveredEvent = refA2.current!.events.find((e) => e.payload.commandId === 'cmd-r6-big');
+    expect(recoveredEvent?.payload.historyPayloadTruncated).toBeUndefined();
+    expect(String(recoveredEvent?.payload.text ?? '').length).toBe(90_000);
+    expect(recoveredEvent?.payload._resendExtra).toEqual(extra);
+    expect(recoveredEvent?.payload.attachments).toEqual(attachments);
+    expect(getReconnectOutboxEntry({ serverId: 'srv', accountUserId: 'acct-A', sessionName: sessionId }, 'cmd-r6-big', wsA2)?.attachments).toEqual(attachments);
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(6_500); });
+    expect(sendA2).toHaveBeenCalledWith(
+      'send',
+      expect.objectContaining({
+        commandId: 'cmd-r6-big',
+        text: bigText,
+        deliveryMode: 'queue',
+        clientTag: 'r6-exact',
+      }),
+    );
+  });
+
+  it('never enqueues or sends a compact display preview lacking a lossless pending record', async () => {
+    const sessionId = 'deck_opt_r6_preview_only';
+    const previewKey = `${TIMELINE_SNAPSHOT_STORAGE_PREFIX}srv:${sessionId}`;
+    const previewEvent = {
+      eventId: `optimistic:${sessionId}:cmd-r6-prev`,
+      type: 'user.message',
+      sessionId,
+      ts: Date.now() - 1_000,
+      epoch: 0,
+      seq: 0,
+      source: 'daemon',
+      confidence: 'high',
+      payload: {
+        text: '文'.repeat(1_024) + '…',
+        pending: true,
+        commandId: 'cmd-r6-prev',
+        historyPayloadTruncated: true,
+        completeness: 'preview',
+      },
+    };
+    localStorage.setItem(previewKey, JSON.stringify([previewEvent]));
+    const ref = { current: null as HookRef };
+    const hb = { fn: null as ((msg: ServerMessage) => void) | null };
+    const { ws, Probe } = captureHookRef(ref, hb);
+    const sendSpy = vi.mocked((ws as unknown as { sendSessionCommand: (...args: unknown[]) => unknown }).sendSessionCommand);
+    sendSpy.mockClear();
+
+    render(h(Probe, { sessionId }));
+    // Prove the fixture actually loaded the real truncated preview from localStorage.
+    expect(ref.current!.events.some((e) => e.payload.commandId === 'cmd-r6-prev' && e.payload.historyPayloadTruncated === true)).toBe(true);
+    await act(async () => { await vi.advanceTimersByTimeAsync(6_500); });
+    expect(getReconnectOutboxEntry({ serverId: 'srv', sessionName: sessionId }, 'cmd-r6-prev', ws)).toBeUndefined();
+    expect(sendSpy).not.toHaveBeenCalled();
+    expect(sendSessionViaHttpMock).not.toHaveBeenCalled();
+  });
+
+  it('restores missing/partial snapshot pending commands strictly in original enqueue FIFO order (even when display snapshot is empty)', async () => {
+    const sessionId = 'deck_opt_r7_fifo_cold';
+    const refA = { current: null as HookRef };
+    const hbA = { fn: null as ((msg: ServerMessage) => void) | null };
+    const { ws: wsA, Probe: ProbeA } = captureHookRef(refA, hbA);
+    (wsA as { connected: boolean }).connected = false;
+    (wsA as unknown as { getAccountUserId: () => string | null }).getAccountUserId = () => 'acct-fifo';
+
+    const viewA = render(h(ProbeA, { sessionId }));
+    const payloads: Array<[string, string]> = [
+      ['first', 'a'.repeat(6_000)],
+      ['second', 'b'.repeat(87_000)],
+      ['third', 'c'.repeat(87_000)],
+      ['fourth', 'd'.repeat(87_000)],
+    ];
+    for (const [id, text] of payloads) {
+      act(() => { refA.current!.addOptimisticUserMessage(text, id); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(5); });
+    }
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    viewA.unmount();
+
+    // Case 1: Display snapshot truncated/missing `first` — cold reload MUST preserve [first, second, third, fourth] order!
+    resetReconnectOutboxForTests();
+    __resetTimelineCacheForTests();
+    const refB = { current: null as HookRef };
+    const hbB = { fn: null as ((msg: ServerMessage) => void) | null };
+    const { ws: wsB, Probe: ProbeB } = captureHookRef(refB, hbB);
+    (wsB as { connected: boolean }).connected = true;
+    (wsB as unknown as { getAccountUserId: () => string | null }).getAccountUserId = () => 'acct-fifo';
+    const sendB = vi.mocked((wsB as unknown as { sendSessionCommand: (...args: unknown[]) => unknown }).sendSessionCommand);
+    sendB.mockClear();
+
+    const viewB = render(h(ProbeB, { sessionId }));
+    expect(refB.current!.events.map((e) => e.payload.commandId)).toEqual(['first', 'second', 'third', 'fourth']);
+    const scopeFifo = { serverId: 'srv', accountUserId: 'acct-fifo', sessionName: sessionId };
+    expect(getReconnectOutboxEntries(scopeFifo, wsB).map((e) => e.commandId)).toEqual(['first', 'second', 'third', 'fourth']);
+    await act(async () => { await vi.advanceTimersByTimeAsync(6_500); });
+    expect(sendB.mock.calls.map((c) => (c[1] as { commandId?: string }).commandId)).toEqual(['first', 'second', 'third', 'fourth']);
+    viewB.unmount();
+
+    // Case 2: Display snapshot completely deleted while full pending store remains — MUST still display, enqueue, and send in FIFO order!
+    resetReconnectOutboxForTests();
+    __resetTimelineCacheForTests();
+    localStorage.removeItem(`${TIMELINE_SNAPSHOT_STORAGE_PREFIX}srv:${sessionId}`);
+    const refC = { current: null as HookRef };
+    const hbC = { fn: null as ((msg: ServerMessage) => void) | null };
+    const { ws: wsC, Probe: ProbeC } = captureHookRef(refC, hbC);
+    (wsC as { connected: boolean }).connected = true;
+    (wsC as unknown as { getAccountUserId: () => string | null }).getAccountUserId = () => 'acct-fifo';
+    const sendC = vi.mocked((wsC as unknown as { sendSessionCommand: (...args: unknown[]) => unknown }).sendSessionCommand);
+    sendC.mockClear();
+
+    render(h(ProbeC, { sessionId }));
+    expect(refC.current!.events.map((e) => e.payload.commandId)).toEqual(['first', 'second', 'third', 'fourth']);
+    expect(getReconnectOutboxEntries(scopeFifo, wsC).map((e) => e.commandId)).toEqual(['first', 'second', 'third', 'fourth']);
+    await act(async () => { await vi.advanceTimersByTimeAsync(6_500); });
+    expect(sendC.mock.calls.map((c) => (c[1] as { commandId?: string }).commandId)).toEqual(['first', 'second', 'third', 'fourth']);
+  });
+
+  it.each([
+    { label: 'normal text', sessionId: 'deck_opt_r7_bg_evicted', firstText: 'first evicted' },
+    { label: '90000-char compact preview', sessionId: 'deck_opt_r8_bg_evicted_preview', firstText: '文'.repeat(90_000) },
+  ])('persists background ACK settlement after pruneIdleTimelineCaches ($label), settles display pending, and still sends unconfirmed siblings', async ({ sessionId, firstText }) => {
+    const refA = { current: null as HookRef };
+    const hbA = { fn: null as ((msg: ServerMessage) => void) | null };
+    const { ws: wsA, Probe: ProbeA } = captureHookRef(refA, hbA);
+    (wsA as { connected: boolean }).connected = false;
+    (wsA as unknown as { getAccountUserId: () => string | null }).getAccountUserId = () => 'acct-evict';
+
+    const viewA = render(h(ProbeA, { sessionId }));
+    act(() => {
+      refA.current!.addOptimisticUserMessage(firstText, 'cmd-r7-first');
+      refA.current!.addOptimisticUserMessage('second still pending', 'cmd-r7-second');
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    viewA.unmount();
+
+    // Evict idle in-memory timeline cache BEFORE background ACK arrives.
+    const evicted = pruneIdleTimelineCaches();
+    expect(evicted.some((k) => k.includes(sessionId))).toBe(true);
+
+    // Reconnect WS and deliver background ACK ONLY for cmd-r7-first (no hook mounted!).
+    const { flushReconnectOutboxForScope, registerReconnectOutboxWs, getReconnectOutboxSettledOutcome } = await import('../src/util/reconnect-send-outbox.js');
+    const bgListeners = new Set<(msg: Record<string, unknown>) => void>();
+    const bgWs = {
+      connected: true,
+      targetsServer: (id: string) => id === 'srv',
+      getExplicitAccountUserId: () => 'acct-evict',
+      getExternalRelayOrigin: () => null,
+      sendSessionCommand: vi.fn(),
+      sendSessionCommandUrgent: vi.fn(),
+      onMessage: (fn: (msg: Record<string, unknown>) => void) => {
+        bgListeners.add(fn);
+        return () => { bgListeners.delete(fn); };
+      },
+    };
+    const scope = { serverId: 'srv', accountUserId: 'acct-evict', sessionName: sessionId };
+    const otherScope = { serverId: 'srv', accountUserId: 'acct-evict', sessionName: `${sessionId}_other` };
+    const unsubBg = registerReconnectOutboxWs(otherScope, bgWs);
+    expect(bgListeners.size).toBeGreaterThan(0);
+    await flushReconnectOutboxForScope(scope, { force: true, ws: bgWs });
+    for (const fn of [...bgListeners]) {
+      fn({ type: 'command.ack', session: sessionId, commandId: 'cmd-r7-first', status: 'accepted' });
+    }
+    expect(getReconnectOutboxSettledOutcome(scope, 'cmd-r7-first', bgWs)).toBe('accepted');
+    unsubBg();
+
+    // True cold reload: wipe BOTH in-memory outbox AND in-memory timeline cache.
+    resetReconnectOutboxForTests();
+    __resetTimelineCacheForTests();
+
+    const refB = { current: null as HookRef };
+    const hbB = { fn: null as ((msg: ServerMessage) => void) | null };
+    const { ws: wsB, Probe: ProbeB } = captureHookRef(refB, hbB);
+    (wsB as { connected: boolean }).connected = true;
+    (wsB as unknown as { getAccountUserId: () => string | null }).getAccountUserId = () => 'acct-evict';
+    const sendB = vi.mocked((wsB as unknown as { sendSessionCommand: (...args: unknown[]) => unknown }).sendSessionCommand);
+    sendB.mockClear();
+
+    render(h(ProbeB, { sessionId }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(6_500); });
+
+    const firstRow = refB.current!.events.find((e) => e.payload.commandId === 'cmd-r7-first');
+    expect(firstRow?.payload.pending).toBe(false);
+    expect(firstRow?.payload.acked).toBe(true);
+    expect(firstRow?.payload.failed).toBeFalsy();
+
+    const sentIds = sendB.mock.calls.map((c) => (c[1] as { commandId?: string }).commandId);
+    expect(sentIds).not.toContain('cmd-r7-first');
+    expect(sentIds).toContain('cmd-r7-second');
   });
 });

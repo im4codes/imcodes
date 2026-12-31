@@ -504,6 +504,19 @@ export function buildAppMenuTemplate(options: AppMenuOptions): MenuItemOptionsLi
       }
     : null;
 
+  const automationMenu: MenuItemOptionsLike = {
+    id: 'automation:menu',
+    label: t('menu.automation.label'),
+    submenu: [
+      {
+        id: 'automation:local-automation',
+        label: t('menu.app.localAutomation'),
+        enabled: settingsEnabled ?? Boolean(activeOrigin),
+        click: () => onOpenLocalAutomation?.(),
+      },
+    ],
+  };
+
   template.push(
     {
       label: t('menu.edit.label'),
@@ -547,6 +560,7 @@ export function buildAppMenuTemplate(options: AppMenuOptions): MenuItemOptionsLi
     },
     serverMenu,
     ...(voiceMenu ? [voiceMenu] : []),
+    automationMenu,
     {
       label: t('menu.window.label'),
       submenu: platform === 'darwin'

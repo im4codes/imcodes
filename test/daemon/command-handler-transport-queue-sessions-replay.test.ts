@@ -991,8 +991,20 @@ describe('handleWebCommand transport queue behavior (sessions, replay & models)'
     expect(ackOrder).toBeLessThan(transportSend.mock.invocationCallOrder[0]);
   });
 
-  it('strips trusted leading @pref lines from user text but sends rendered preference context without waiting for persistence', async () => {
+  it('strips trusted leading @pref lines from user text, sends same-turn preference context immediately, and persists to project identity without SQLite writes', async () => {
     enablePreferenceFeature();
+    const { SESSION_IDENTITY_SCOPES } = await import('../../shared/session-identity.js');
+    const { extractProjectPreferencesBlock } = await import('../../shared/preference-identity-sync.js');
+    const { getLocalSessionIdentityProfile, resetIdentityStoreCacheForTests } = await import('../../src/daemon/session-identity-local-store.js');
+    const idDir = mkdtempSync(join(tmpdir(), 'imcodes-pref-replay-'));
+    const prevDb = process.env.IMCODES_SESSION_IDENTITIES_DB_PATH;
+    process.env.IMCODES_SESSION_IDENTITIES_DB_PATH = join(idDir, 'identities.sqlite');
+    resetIdentityStoreCacheForTests();
+    const prevSession = getSessionMock();
+    getSessionMock.mockReturnValue({
+      ...prevSession,
+      contextNamespace: { scope: 'personal', userId: 'user-1', projectId: 'github.com/acme/repo' },
+    });
     const transportSend = vi.fn(() => 'sent');
     getTransportRuntimeMock.mockReturnValue({
       providerSessionId: 'route-transport',
@@ -1000,64 +1012,65 @@ describe('handleWebCommand transport queue behavior (sessions, replay & models)'
       pendingCount: 0,
     });
 
-    handleWebCommand({
-      type: 'session.send',
-      session: 'deck_transport_brain',
-      text: '@pref: Use pnpm\n\nPlease run tests',
-      commandId: 'cmd-pref-trusted',
-      origin: 'user_keyboard',
-      userId: 'user-1',
-    }, serverLink as any);
+    try {
+      handleWebCommand({
+        type: 'session.send',
+        session: 'deck_transport_brain',
+        text: '@pref: Use pnpm\n\nPlease run tests',
+        commandId: 'cmd-pref-trusted',
+        origin: 'user_keyboard',
+        userId: 'user-1',
+      }, serverLink as any);
 
-    expect(emitMock).toHaveBeenCalledWith('deck_transport_brain', 'command.ack', {
-      commandId: 'cmd-pref-trusted',
-      status: 'accepted',
-    });
-    expect(transportSend).not.toHaveBeenCalled();
-    expect(writeContextObservationMock).not.toHaveBeenCalled();
+      expect(emitMock).toHaveBeenCalledWith('deck_transport_brain', 'command.ack', {
+        commandId: 'cmd-pref-trusted',
+        status: 'accepted',
+      });
+      expect(transportSend).not.toHaveBeenCalled();
+      expect(writeContextObservationMock).not.toHaveBeenCalled();
 
-    await flushAsync();
-    await flushAsync();
+      await waitForAsync(() => transportSend.mock.calls.some((call) => call[1] === 'cmd-pref-trusted'));
 
-    expect(transportSend).toHaveBeenCalledWith(
-      'Please run tests',
-      'cmd-pref-trusted',
-      undefined,
-      expect.stringContaining('Use pnpm'),
-    );
-    expect(transportSend.mock.calls[0]?.[3]).toContain(PREFERENCE_CONTEXT_START);
-    expect(transportSend.mock.calls[0]?.[3]).not.toContain('@pref:');
-    expect(emitMock).toHaveBeenCalledWith(
-      'deck_transport_brain',
-      'user.message',
-      { text: 'Please run tests', allowDuplicate: true, commandId: 'cmd-pref-trusted', clientMessageId: 'cmd-pref-trusted' },
-      expect.objectContaining({ eventId: 'transport-user:cmd-pref-trusted' }),
-    );
-    expect(ensureContextNamespaceMock).toHaveBeenCalledWith({
-      scope: PREFERENCE_INGEST_SCOPE,
-      userId: 'user-1',
-      name: 'preferences',
-    });
-    expect(writeContextObservationMock).toHaveBeenCalledWith(expect.objectContaining({
-      namespaceId: 'pref-namespace',
-      scope: PREFERENCE_INGEST_SCOPE,
-      class: PREFERENCE_INGEST_OBSERVATION_CLASS,
-      origin: PREFERENCE_INGEST_ORIGIN,
-      content: expect.objectContaining({ text: 'Use pnpm' }),
-      sourceEventIds: ['cmd-pref-trusted'],
-      state: PREFERENCE_INGEST_OBSERVATION_STATE,
-    }));
-    const ackOrder = firstInvocationOrder((call) =>
-      call[0] === 'deck_transport_brain'
-      && call[1] === 'command.ack'
-      && (call[2] as Record<string, unknown>)?.commandId === 'cmd-pref-trusted',
-    );
-    expect(ackOrder).toBeLessThan(transportSend.mock.invocationCallOrder[0]);
-    expect(ackOrder).toBeLessThan(listContextObservationsMock.mock.invocationCallOrder[0]);
-    expect(ackOrder).toBeLessThan(writeContextObservationMock.mock.invocationCallOrder[0]);
+      expect(transportSend).toHaveBeenCalledWith(
+        'Please run tests',
+        'cmd-pref-trusted',
+        undefined,
+        expect.stringContaining('Use pnpm'),
+      );
+      expect(transportSend.mock.calls[0]?.[3]).toContain(PREFERENCE_CONTEXT_START);
+      expect(transportSend.mock.calls[0]?.[3]).not.toContain('@pref:');
+      expect(emitMock).toHaveBeenCalledWith(
+        'deck_transport_brain',
+        'user.message',
+        { text: 'Please run tests', allowDuplicate: true, commandId: 'cmd-pref-trusted', clientMessageId: 'cmd-pref-trusted' },
+        expect.objectContaining({ eventId: 'transport-user:cmd-pref-trusted' }),
+      );
+      await waitForAsync(async () => {
+        const profile = await getLocalSessionIdentityProfile(SESSION_IDENTITY_SCOPES.PROJECT, 'github.com/acme/repo');
+        return Boolean(profile && extractProjectPreferencesBlock(profile.content).items.includes('Use pnpm'));
+      });
+      const persistedProfile = await getLocalSessionIdentityProfile(SESSION_IDENTITY_SCOPES.PROJECT, 'github.com/acme/repo');
+      expect(extractProjectPreferencesBlock(persistedProfile?.content ?? '').items).toContain('Use pnpm');
+      expect(extractProjectPreferencesBlock(persistedProfile?.content ?? '').items).not.toContain('Use nonexistent-pref');
+      await expect(waitForAsync(async () => false, 2)).rejects.toThrow('Timed out waiting for async condition');
+      expect(ensureContextNamespaceMock).not.toHaveBeenCalled();
+      expect(writeContextObservationMock).not.toHaveBeenCalled();
+      const ackOrder = firstInvocationOrder((call) =>
+        call[0] === 'deck_transport_brain'
+        && call[1] === 'command.ack'
+        && (call[2] as Record<string, unknown>)?.commandId === 'cmd-pref-trusted',
+      );
+      expect(ackOrder).toBeLessThan(transportSend.mock.invocationCallOrder[0]);
+    } finally {
+      getSessionMock.mockReturnValue(prevSession);
+      resetIdentityStoreCacheForTests();
+      if (prevDb === undefined) delete process.env.IMCODES_SESSION_IDENTITIES_DB_PATH;
+      else process.env.IMCODES_SESSION_IDENTITIES_DB_PATH = prevDb;
+      rmSync(idDir, { recursive: true, force: true });
+    }
   });
 
-  it('renders persisted preferences into future provider sends while leaving timeline text unchanged', async () => {
+  it('does not inject legacy SQLite user_private preference observations on normal turns while leaving timeline text unchanged', async () => {
     enablePreferenceFeature();
     listContextObservationsMock.mockReturnValueOnce([
       {
@@ -1093,14 +1106,10 @@ describe('handleWebCommand transport queue behavior (sessions, replay & models)'
       origin: 'user_keyboard',
       userId: 'user-1',
     }, serverLink as any);
-    await flushAsync();
+    await waitForAsync(() => transportSend.mock.calls.some((call) => call[1] === 'cmd-pref-future'));
 
-    expect(transportSend).toHaveBeenCalledWith(
-      'Please run tests',
-      'cmd-pref-future',
-      undefined,
-      expect.stringContaining('Use pnpm'),
-    );
+    expect(transportSend).toHaveBeenCalledWith('Please run tests', 'cmd-pref-future');
+    expect(listContextObservationsMock).not.toHaveBeenCalled();
     expect(writeContextObservationMock).not.toHaveBeenCalled();
     expect(emitMock).toHaveBeenCalledWith(
       'deck_transport_brain',

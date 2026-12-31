@@ -27,6 +27,10 @@ import {
   RETIRED_SUPERVISION_MCP_MESSAGE,
   RETIRED_SUPERVISION_MCP_TOOL_SET,
 } from '../../shared/memory-mcp-contracts.js';
+import {
+  SESSION_IDENTITY_MCP_TOOLS,
+  SESSION_IDENTITY_SET_APPEND_DISABLED_MESSAGE,
+} from '../../shared/session-identity.js';
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
 import { sanitizeMcpErrorMessage } from '../../shared/mcp-error-sanitize.js';
 import { WORK_REPORT_MCP_TOOL_NAME_LIST } from '../../shared/work-reports.js';
@@ -43,6 +47,13 @@ import {
   canonicalJsonStringify,
   sortTargetMachines,
 } from '../../shared/external-mcp.js';
+import {
+  EXTERNAL_MCP_HINT_MAX_GROUPS,
+  EXTERNAL_MCP_HINT_MAX_SUMMARY_CHARS,
+  EXTERNAL_MCP_PREVIEW_MAX_TOOLS_PER_GROUP,
+  normalizeExternalMcpGroupId,
+  sanitizeExternalMcpHintText,
+} from '../../shared/external-mcp-hint.js';
 import {
   createCrossProcessAclTracker,
   type RemoteMcpExtensionInvokeBinding,
@@ -450,6 +461,26 @@ function normalizeGroupAlias(value: string): string {
   return value.trim().toLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' ');
 }
 
+const EXTERNAL_MCP_LISTING_QUERIES: ReadonlySet<string> = new Set([
+  'extensions',
+  'external',
+  'remote',
+  'external mcp',
+  'mcp extensions',
+]);
+
+function remoteTargetSearchText(targets: readonly RemoteMcpToolTargetMachine[] | undefined): string {
+  if (!Array.isArray(targets) || targets.length === 0) return '';
+  const parts: string[] = [];
+  for (const target of targets) {
+    if (target.nodeId) parts.push(target.nodeId);
+    if (target.name) parts.push(target.name);
+    if (target.sourceId) parts.push(target.sourceId);
+    if (target.serverId) parts.push(target.serverId);
+  }
+  return parts.join(' ');
+}
+
 function compactDescription(value: string | undefined): string {
   if (!value) return '';
   const singleLine = value.replace(/\s+/g, ' ').trim();
@@ -729,6 +760,24 @@ export function registerMcpToolDiscovery(
             ? `${parsed.error.issues[0].path.length > 0 ? `${parsed.error.issues[0].path.join('.')}: ` : ''}${parsed.error.issues[0].message}`
             : String(parsed.error))
           : 'Invalid arguments';
+        if (
+          name === SESSION_IDENTITY_MCP_TOOLS.SET
+          && rawArgs
+          && typeof rawArgs === 'object'
+          && !Array.isArray(rawArgs)
+          && Object.prototype.hasOwnProperty.call(rawArgs, 'append')
+        ) {
+          const appendErr = {
+            status: MCP_TOOL_DISCOVERY_STATUS.ERROR,
+            reason: MCP_ERROR_REASONS.VALIDATION_FAILED,
+            message: SESSION_IDENTITY_SET_APPEND_DISABLED_MESSAGE,
+          };
+          return {
+            structuredContent: appendErr,
+            content: [{ type: 'text' as const, text: JSON.stringify(appendErr) }],
+            isError: true,
+          };
+        }
         if (WORK_REPORT_TOOL_NAME_SET.has(name)) {
           const result = {
             status: MCP_TOOL_DISCOVERY_STATUS.ERROR,
@@ -819,6 +868,7 @@ export function registerMcpToolDiscovery(
     // never block or delay ordinary built-in discovery or fallbackCall.
     const isBuiltinExactTool = builtinToolNames.has(normalizedQuery);
     const isBuiltinExplicitGroup = explicitGroupId !== null && builtinGroupIds.has(explicitGroupId);
+    const isGenericExtensionListingQuery = EXTERNAL_MCP_LISTING_QUERIES.has(normalizedQuery);
     const requiresRemoteCatalog = Boolean(options.remoteExtensions)
       && !isBuiltinExactTool
       && !isBuiltinExplicitGroup
@@ -834,7 +884,10 @@ export function registerMcpToolDiscovery(
     // Sequence ALL selection-changing queries on this connection (including local-first
     // built-in selections) BEFORE any async await so an older in-flight remote lookup
     // can never overwrite a newer built-in selection or invoke a stale fallbackCall.
-    const mySelectionSeq = activate !== false ? ++latestSelectionSeq : 0;
+    // Reserved generic listing queries are deterministically preview-only unless the
+    // caller explicitly passes `activate: true` or `fallbackCall`.
+    const isPureGenericPreview = isGenericExtensionListingQuery && !fallbackCall && activate !== true;
+    const mySelectionSeq = (activate !== false && !isPureGenericPreview) ? ++latestSelectionSeq : 0;
     const myCatalogSeq = requiresRemoteCatalog ? ++latestCatalogSeq : 0;
 
     if (requiresRemoteCatalog && options.remoteExtensions) {
@@ -910,8 +963,8 @@ export function registerMcpToolDiscovery(
               continue;
             }
             remoteDescriptors.set(name, { ...desc, name });
-            const gid = typeof desc.groupId === 'string' ? desc.groupId.trim() : '';
-            if (gid && !builtinGroupIds.has(gid)) {
+            const gid = normalizeExternalMcpGroupId(desc.groupId);
+            if (!builtinGroupIds.has(gid)) {
               const declaredGroup = groupMetaMap.get(gid);
               const existingGroup = remoteGroupsById.get(gid) ?? {
                 id: gid,
@@ -984,46 +1037,78 @@ export function registerMcpToolDiscovery(
         )) ?? null)
       : null;
 
-    const previewCatalog = new Map<string, { description: string }>();
+    const previewCatalog = new Map<string, { description: string; searchText: string }>();
     const canonicalNameByLower = new Map<string, string>();
     for (const [name, tool] of tools) {
-      previewCatalog.set(name, { description: tool.description ?? '' });
+      const description = tool.description ?? '';
+      previewCatalog.set(name, { description, searchText: description });
       canonicalNameByLower.set(name.toLowerCase(), name);
     }
+    const groupTargetTextById = new Map<string, string[]>();
     for (const [name, desc] of remoteDescriptors) {
-      if (!previewCatalog.has(name)) {
-        previewCatalog.set(name, { description: desc.description ?? '' });
-        canonicalNameByLower.set(name.toLowerCase(), name);
+      const targetText = remoteTargetSearchText(desc.targetMachines);
+      const gid = normalizeExternalMcpGroupId(desc.groupId);
+      const groupMeta = remoteGroupsById.get(gid);
+      if (targetText) {
+        const list = groupTargetTextById.get(gid) ?? [];
+        list.push(targetText);
+        groupTargetTextById.set(gid, list);
       }
+      // Refresh searchText even for already-registered remote tools so node IDs,
+      // host names, source IDs, server IDs, and declared groups[].summary remain
+      // searchable both before and after activation (built-ins stay excluded above).
+      const description = desc.description ?? previewCatalog.get(name)?.description ?? '';
+      const searchText = [
+        description,
+        groupMeta?.summary ?? desc.groupSummary ?? '',
+        (groupMeta?.aliases ?? desc.groupAliases ?? []).join(' '),
+        targetText,
+      ].filter(Boolean).join(' ');
+      previewCatalog.set(name, { description, searchText });
+      canonicalNameByLower.set(name.toLowerCase(), name);
     }
 
     const exactPreviewName = canonicalNameByLower.get(normalizedQuery);
     const candidates = exactPreviewName
       ? [[exactPreviewName, previewCatalog.get(exactPreviewName)!] as const]
       : [...previewCatalog.entries()];
-    const matches = candidates
-      .map(([name, entry]) => ({
-        name,
-        description: compactDescription(entry.description),
-        score: matchScore(normalizedQuery, name, entry.description),
-      }))
-      .filter((match) => match.score > 0)
-      .sort((left, right) => right.score - left.score || left.name.localeCompare(right.name))
-      .slice(0, MCP_TOOL_DISCOVERY_LIMITS.RESULTS);
+    const matches = isPureGenericPreview
+      ? []
+      : candidates
+          .map(([name, entry]) => ({
+            name,
+            description: compactDescription(entry.description),
+            score: matchScore(normalizedQuery, name, entry.searchText),
+          }))
+          .filter((match) => match.score > 0)
+          .sort((left, right) => right.score - left.score || left.name.localeCompare(right.name))
+          .slice(0, MCP_TOOL_DISCOVERY_LIMITS.RESULTS);
 
-    const groupMatches = allGroups
-      .map((group) => ({
-        group,
-        score: explicitGroupId === group.id
-          ? 100
-          : group === aliasedGroup
-            ? 100
-            : matchScore(normalizedQuery, group.id, `${group.summary} ${(group.aliases ?? []).join(' ')}`),
-      }))
-      .filter((match) => match.score > 0)
-      .sort((left, right) => right.score - left.score || left.group.id.localeCompare(right.group.id));
+    const allRemoteGroupsSorted = isPureGenericPreview
+      ? [...remoteGroupsById.values()].sort((left, right) => left.id.localeCompare(right.id))
+      : [];
+    const groupMatches = isPureGenericPreview
+      ? allRemoteGroupsSorted
+          .slice(0, EXTERNAL_MCP_HINT_MAX_GROUPS)
+          .map((group) => ({ group, score: 100 }))
+      : allGroups
+          .map((group) => {
+            const targetText = (groupTargetTextById.get(group.id) ?? []).join(' ');
+            const searchable = `${group.summary} ${(group.aliases ?? []).join(' ')} ${targetText}`.trim();
+            return {
+              group,
+              score: explicitGroupId === group.id
+                ? 100
+                : group === aliasedGroup
+                  ? 100
+                  : matchScore(normalizedQuery, group.id, searchable),
+            };
+          })
+          .filter((match) => match.score > 0)
+          .sort((left, right) => right.score - left.score || left.group.id.localeCompare(right.group.id));
 
     const shouldPublish = activate !== false
+      && !isPureGenericPreview
       && !discoverySuperseded
       && (!discoveryAclAborted || !fallbackCall);
     // Free-text discovery is preview-only except for an exact, predeclared
@@ -1040,10 +1125,10 @@ export function registerMcpToolDiscovery(
         : [];
     const publishedGroupIds = exactGroup && publishedNames.length > 0 ? [exactGroup.id] : [];
 
-    const ensureRemoteProxyRegistered = (toolName: string): boolean => {
-      if (!options.remoteExtensions) return false;
+    const ensureRemoteProxyRegistered = (toolName: string): { registered: boolean; changed: boolean } => {
+      if (!options.remoteExtensions) return { registered: false, changed: false };
       const desc = remoteDescriptors.get(toolName);
-      if (!desc) return false;
+      if (!desc) return { registered: false, changed: false };
       const rawSchema = normalizeRemoteSchema(desc);
       const boundTargetMachines = normalizeTargetMachinesForBinding(desc.targetMachines);
       const nextFingerprint = computeRemoteToolFingerprint(desc);
@@ -1056,7 +1141,7 @@ export function registerMcpToolDiscovery(
           && existingEntry.actorKey === nextActorKey
           && existingEntry.binding?.catalogGeneration === boundBinding?.catalogGeneration
           && existingEntry.binding?.partitionKey === boundBinding?.partitionKey;
-        if (bindingMatches) return true;
+        if (bindingMatches) return { registered: true, changed: false };
         const staleTool = existingEntry?.tool ?? tools.get(toolName)!;
         if (remoteTools.has(toolName)) {
           removeRemoteToolRegistration(toolName, staleTool);
@@ -1074,14 +1159,14 @@ export function registerMcpToolDiscovery(
           const tSchema = target.inputSchema ?? rawSchema;
           const compiledTarget = tryCompileRemoteValidator(tSchema, `${desc.name}@${target.serverId}`);
           if (!compiledTarget) {
-            return false;
+            return { registered: false, changed: Boolean(existingEntry) };
           }
           targetValidators.set(target.serverId, compiledTarget);
         }
       }
       const validator = tryCompileRemoteValidator(rawSchema, desc.name);
       if (!validator) {
-        return false;
+        return { registered: false, changed: Boolean(existingEntry) };
       }
       const registerDynamic = server.registerTool.bind(server) as unknown as (
         name: string,
@@ -1100,50 +1185,61 @@ export function registerMcpToolDiscovery(
         ...(targetValidators ? { targetValidators } : {}),
         actorKey: nextActorKey,
       });
-      registeredRemote = registerDynamic(desc.name, {
-        description: desc.description,
-        inputSchema: z.record(z.string(), z.unknown()),
-      }, async (args, callbackExtra): Promise<CallToolResult> => {
-        const lock = (callbackExtra as { [REMOTE_INVOCATION_LOCK_SYMBOL]?: LockedRemoteInvocation } | undefined)
-          ?.[REMOTE_INVOCATION_LOCK_SYMBOL];
-        if (!lock || lock.tool !== registeredRemote || lock.entry !== entry || !isLockedInvocationCurrent(lock)) {
-          return discoveryError(`remote extension tool ${desc.name} invocation is no longer current`);
+      const serverWithNotify = server as unknown as { sendToolListChanged?: () => void };
+      const origSendToolListChanged = serverWithNotify.sendToolListChanged;
+      if (typeof origSendToolListChanged === 'function') {
+        serverWithNotify.sendToolListChanged = () => {};
+      }
+      try {
+        registeredRemote = registerDynamic(desc.name, {
+          description: desc.description,
+          inputSchema: z.record(z.string(), z.unknown()),
+        }, async (args, callbackExtra): Promise<CallToolResult> => {
+          const lock = (callbackExtra as { [REMOTE_INVOCATION_LOCK_SYMBOL]?: LockedRemoteInvocation } | undefined)
+            ?.[REMOTE_INVOCATION_LOCK_SYMBOL];
+          if (!lock || lock.tool !== registeredRemote || lock.entry !== entry || !isLockedInvocationCurrent(lock)) {
+            return discoveryError(`remote extension tool ${desc.name} invocation is no longer current`);
+          }
+          const argRecord = args && typeof args === 'object' && !Array.isArray(args)
+            ? args
+            : {};
+          const resolvedTarget = resolveRemoteTargetServerId(
+            desc.name,
+            lock.entry.targetMachines,
+            argRecord,
+          );
+          if (!resolvedTarget.ok) {
+            return discoveryError(resolvedTarget.error);
+          }
+          const immutableBinding: RemoteMcpExtensionInvokeBinding = {
+            ...(lock.entry.binding?.catalogGeneration !== undefined
+              ? { catalogGeneration: lock.entry.binding.catalogGeneration }
+              : {}),
+            ...(lock.entry.binding?.partitionKey !== undefined
+              ? { partitionKey: lock.entry.binding.partitionKey }
+              : {}),
+            selectionGeneration: lock.selectionGeneration,
+            isCurrent: () => isLockedInvocationCurrent(lock),
+          };
+          const resp = await options.remoteExtensions!.invoke(
+            {
+              toolName: desc.name,
+              arguments: argRecord,
+              ...(resolvedTarget.targetServerId ? { targetServerId: resolvedTarget.targetServerId } : {}),
+            },
+            immutableBinding,
+          );
+          return {
+            content: appendStructuredContentTextBlock(resp.content, resp.structuredContent),
+            ...(resp.structuredContent !== undefined ? { structuredContent: resp.structuredContent } : {}),
+            ...(resp.isError !== undefined ? { isError: resp.isError } : {}),
+          };
+        });
+      } finally {
+        if (typeof origSendToolListChanged === 'function') {
+          serverWithNotify.sendToolListChanged = origSendToolListChanged;
         }
-        const argRecord = args && typeof args === 'object' && !Array.isArray(args)
-          ? args
-          : {};
-        const resolvedTarget = resolveRemoteTargetServerId(
-          desc.name,
-          lock.entry.targetMachines,
-          argRecord,
-        );
-        if (!resolvedTarget.ok) {
-          return discoveryError(resolvedTarget.error);
-        }
-        const immutableBinding: RemoteMcpExtensionInvokeBinding = {
-          ...(lock.entry.binding?.catalogGeneration !== undefined
-            ? { catalogGeneration: lock.entry.binding.catalogGeneration }
-            : {}),
-          ...(lock.entry.binding?.partitionKey !== undefined
-            ? { partitionKey: lock.entry.binding.partitionKey }
-            : {}),
-          selectionGeneration: lock.selectionGeneration,
-          isCurrent: () => isLockedInvocationCurrent(lock),
-        };
-        const resp = await options.remoteExtensions!.invoke(
-          {
-            toolName: desc.name,
-            arguments: argRecord,
-            ...(resolvedTarget.targetServerId ? { targetServerId: resolvedTarget.targetServerId } : {}),
-          },
-          immutableBinding,
-        );
-        return {
-          content: appendStructuredContentTextBlock(resp.content, resp.structuredContent),
-          ...(resp.structuredContent !== undefined ? { structuredContent: resp.structuredContent } : {}),
-          ...(resp.isError !== undefined ? { isError: resp.isError } : {}),
-        };
-      });
+      }
       registeredRemote.enabled = staticFullCatalog;
       tools.set(desc.name, registeredRemote);
       remoteTools.set(desc.name, registeredRemote);
@@ -1151,15 +1247,20 @@ export function registerMcpToolDiscovery(
       remoteToolFingerprints.set(desc.name, nextFingerprint);
       remoteRawSchemas.set(desc.name, rawSchema);
       remoteValidators.set(desc.name, validator);
-      return true;
+      return { registered: true, changed: true };
     };
 
+    let remoteRegistrationChanged = false;
     if (shouldPublish) {
       const failedRemoteNames = new Set<string>();
       for (const name of publishedNames) {
-        if (remoteDescriptors.has(name) && !ensureRemoteProxyRegistered(name)) {
-          failedRemoteNames.add(name);
-          revokedByCatalogFailure = true;
+        if (remoteDescriptors.has(name)) {
+          const reg = ensureRemoteProxyRegistered(name);
+          if (reg.changed) remoteRegistrationChanged = true;
+          if (!reg.registered) {
+            failedRemoteNames.add(name);
+            revokedByCatalogFailure = true;
+          }
         }
       }
       if (failedRemoteNames.size > 0) {
@@ -1183,11 +1284,15 @@ export function registerMcpToolDiscovery(
         }
       }
       publicationSeq += 1;
-      if (publishedNames.length > 0 || revokedByCatalogFailure) {
+      if (publishedNames.length > 0 || revokedByCatalogFailure || remoteRegistrationChanged) {
         sentRevokedNotification = true;
         catalogGeneration += 1;
         server.sendToolListChanged();
       }
+    } else if (remoteRegistrationChanged) {
+      sentRevokedNotification = true;
+      catalogGeneration += 1;
+      server.sendToolListChanged();
     } else {
       notifyRevokedOnce();
     }
@@ -1274,13 +1379,20 @@ export function registerMcpToolDiscovery(
       })),
       groups: groupMatches.map(({ group }) => {
         const registeredTools = group.tools.filter((name) => previewCatalog.has(name));
+        const previewTools = isPureGenericPreview
+          ? registeredTools.slice(0, EXTERNAL_MCP_PREVIEW_MAX_TOOLS_PER_GROUP)
+          : registeredTools;
+        const toolsTruncated = isPureGenericPreview && registeredTools.length > EXTERNAL_MCP_PREVIEW_MAX_TOOLS_PER_GROUP;
         return {
           id: group.id,
           name: group.id,
           selector: `${MCP_TOOL_GROUP_QUERY_PREFIX}${group.id}`,
-          summary: group.summary,
+          summary: isPureGenericPreview
+            ? sanitizeExternalMcpHintText(group.summary, EXTERNAL_MCP_HINT_MAX_SUMMARY_CHARS)
+            : group.summary,
           toolCount: registeredTools.length,
-          tools: registeredTools,
+          tools: previewTools,
+          ...(toolsTruncated ? { truncated: true } : {}),
           active: registeredTools.length > 0,
           published: registeredTools.length > 0
             && registeredTools.every((name) => tools.get(name)?.enabled === true),
@@ -1288,6 +1400,11 @@ export function registerMcpToolDiscovery(
             && registeredTools.every((name) => tools.get(name)?.enabled === true),
         };
       }),
+      ...(isPureGenericPreview && allRemoteGroupsSorted.length > EXTERNAL_MCP_HINT_MAX_GROUPS
+        ? { totalGroups: allRemoteGroupsSorted.length, truncated: true }
+        : isPureGenericPreview
+          ? { totalGroups: allRemoteGroupsSorted.length }
+          : {}),
       activatedGroups: shouldPublish ? publishedGroupIds : [],
       activated: shouldPublish ? publishedNames : [],
       publishedGroups: shouldPublish ? publishedGroupIds : [],

@@ -1994,6 +1994,33 @@ program
   });
 
 program
+  .command('external-mcp [args...]')
+  .description('Register, list, unregister, or serve local External MCP v1 providers (stdio | http)')
+  .helpOption(false)
+  .passThroughOptions()
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .action(async (args: string[], _opts: Record<string, unknown>, cmd: Command) => {
+    const { runExternalMcpCli } = await import('./cli/external-mcp-cli.js');
+    const rawArgs = (cmd.parent as { rawArgs?: string[] } | undefined)?.rawArgs;
+    let forwarded = args;
+    if (Array.isArray(rawArgs)) {
+      const idx = rawArgs.indexOf('external-mcp');
+      if (idx >= 0) {
+        forwarded = rawArgs.slice(idx + 1);
+      }
+    }
+    const result = await runExternalMcpCli(forwarded);
+    if (result.stdout) process.stdout.write(result.stdout);
+    if (result.stderr) process.stderr.write(result.stderr);
+    if (result.exitCode !== 0) {
+      const err = new Error(result.stderr.trim() || `external-mcp exited with code ${result.exitCode}`) as Error & { exitCode?: number };
+      err.exitCode = result.exitCode;
+      throw err;
+    }
+  });
+
+program
   .command('guide [args...]')
   .description('Offline IM.codes 7-language user manual lookup (list | <chapter> | search <query>)')
   .helpOption(false)

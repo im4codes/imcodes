@@ -1078,6 +1078,7 @@ async function dispatchP2pPromptToSession(args: {
     userMessageMetadata: {
       ...(args.allowDuplicate ? { allowDuplicate: true } : {}),
       memoryExcluded: true,
+      messageOrigin: CHAT_MESSAGE_ORIGINS.SYSTEM,
       p2pRunId: args.run.id,
       p2pDiscussionId: args.run.discussionId,
       p2pPhase: args.run.activePhase,

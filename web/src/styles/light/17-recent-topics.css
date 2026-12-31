@@ -1,0 +1,161 @@
+/* Recent Topics sidebar panel (light theme) */
+
+html[data-theme="light"] .recent-topics-panel {
+  border-bottom-color: rgba(15, 23, 42, 0.08);
+  background: rgba(248, 250, 252, 0.92);
+}
+
+html[data-theme="light"] .recent-topics-title-btn {
+  color: rgba(15, 23, 42, 0.9);
+}
+
+html[data-theme="light"] .recent-topics-count {
+  background: rgba(79, 70, 229, 0.14);
+  color: #3730a3;
+}
+
+html[data-theme="light"] .recent-topics-icon-btn {
+  border-color: rgba(15, 23, 42, 0.14);
+  color: rgba(51, 65, 85, 0.85);
+}
+
+html[data-theme="light"] .recent-topics-segmented {
+  background: rgba(15, 23, 42, 0.05);
+  border-color: rgba(15, 23, 42, 0.1);
+}
+
+html[data-theme="light"] .recent-topics-seg-btn {
+  color: rgba(51, 65, 85, 0.72);
+}
+
+html[data-theme="light"] .recent-topics-seg-btn.is-active {
+  background: rgba(79, 70, 229, 0.14);
+  color: #3730a3;
+}
+
+html[data-theme="light"] .recent-topics-summary-toggle {
+  color: rgba(51, 65, 85, 0.82);
+}
+
+html[data-theme="light"] .recent-topics-summary-toggle input[type="checkbox"] {
+  accent-color: #4f46e5;
+}
+
+html[data-theme="light"] .recent-topics-empty {
+  color: rgba(71, 85, 105, 0.8);
+}
+
+html[data-theme="light"] .recent-topics-error {
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .recent-topics-retry-btn {
+  background: rgba(220, 38, 38, 0.08);
+  border-color: rgba(220, 38, 38, 0.3);
+  color: #991b1b;
+}
+
+html[data-theme="light"] .recent-topic-card {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.1);
+}
+
+html[data-theme="light"] .recent-topic-card.is-pinned {
+  border-color: rgba(79, 70, 229, 0.38);
+}
+
+html[data-theme="light"] .recent-topic-main-btn:hover {
+  background: rgba(79, 70, 229, 0.05);
+}
+
+html[data-theme="light"] .recent-topic-status-dot {
+  background: #2563eb;
+}
+
+html[data-theme="light"] .recent-topic-status-dot.is-done {
+  background: #059669;
+}
+
+html[data-theme="light"] .recent-topic-status-dot.is-blocked {
+  background: #dc2626;
+}
+
+html[data-theme="light"] .recent-topic-title {
+  color: #0f172a;
+}
+
+html[data-theme="light"] .recent-topic-pin-mark {
+  color: #4f46e5;
+}
+
+html[data-theme="light"] .recent-topic-time,
+html[data-theme="light"] .recent-topic-source {
+  color: rgba(71, 85, 105, 0.85);
+}
+
+html[data-theme="light"] .recent-topic-summary {
+  color: rgba(51, 65, 85, 0.88);
+}
+
+html[data-theme="light"] .recent-topic-badge {
+  background: rgba(15, 23, 42, 0.06);
+  color: rgba(51, 65, 85, 0.86);
+}
+
+html[data-theme="light"] .recent-topic-action-btn {
+  background: rgba(15, 23, 42, 0.04);
+  border-color: rgba(15, 23, 42, 0.12);
+  color: rgba(51, 65, 85, 0.86);
+}
+
+html[data-theme="light"] .recent-topic-action-btn:hover {
+  background: rgba(15, 23, 42, 0.09);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .recent-topic-action-btn.is-active {
+  background: rgba(79, 70, 229, 0.14);
+  border-color: rgba(79, 70, 229, 0.35);
+  color: #3730a3;
+}
+
+html[data-theme="light"] .recent-topic-action-btn.is-danger:hover {
+  background: rgba(220, 38, 38, 0.08);
+  border-color: rgba(220, 38, 38, 0.32);
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .recent-topics-search-input {
+  color: #0f172a;
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.14);
+}
+
+html[data-theme="light"] .recent-topics-search-input::placeholder {
+  color: rgba(100, 116, 139, 0.8);
+}
+
+html[data-theme="light"] .recent-topics-search-input:focus {
+  border-color: rgba(79, 70, 229, 0.55);
+}
+
+html[data-theme="light"] .recent-topics-search-clear {
+  color: rgba(71, 85, 105, 0.85);
+}
+
+html[data-theme="light"] .recent-topics-search-clear:hover {
+  background: rgba(15, 23, 42, 0.08);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .recent-topics-load-more-btn {
+  color: rgba(51, 65, 85, 0.9);
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.14);
+}
+
+html[data-theme="light"] .recent-topics-load-more-btn:hover:not(:disabled) {
+  background: rgba(79, 70, 229, 0.08);
+  border-color: rgba(79, 70, 229, 0.35);
+  color: #3730a3;
+}

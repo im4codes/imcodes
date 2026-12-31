@@ -1,3 +1,9 @@
+import { TIMELINE_OPTIMISTIC_EVENT_ID_PREFIX } from '@shared/timeline-send-identity.js';
+import {
+  PENDING_SETTLED_STORAGE_PREFIX,
+  compactOversizedPendingSettledStorage,
+} from './util/pending-optimistic-store.js';
+
 export const TIMELINE_SNAPSHOT_STORAGE_PREFIX = 'rcc_timeline_snapshot:';
 export const FILE_BROWSER_SNAPSHOT_KEY_PREFIX = 'rcc_fb_snapshot_v1';
 export const TERMINAL_FRAME_STORAGE_PREFIX = 'deck_frame_';
@@ -151,6 +157,88 @@ export function pruneOverflowTimelineSnapshots(
   }
 }
 
+let pendingSettledStartupCompacted = false;
+
+/**
+ * Compact legacy oversized `imcodes:pending-settled:v1:*` keys once per boot.
+ * Never throws and never touches active `imcodes:pending-optimistic:v1:*` queues.
+ */
+export function compactPendingSettledStorageOnStartup(storage?: Storage): number {
+  if (!storage && pendingSettledStartupCompacted) return 0;
+  try {
+    const compacted = compactOversizedPendingSettledStorage(storage);
+    if (!storage) pendingSettledStartupCompacted = true;
+    return compacted;
+  } catch {
+    return 0;
+  }
+}
+
+function snapshotContainsPendingOptimisticRow(raw: string | null): boolean {
+  if (!raw) return false;
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw) as unknown; } catch { return true; }
+  if (!Array.isArray(parsed)) return true;
+  return parsed.some((ev) => {
+    if (!ev || typeof ev !== 'object') return false;
+    const rec = ev as { type?: unknown; eventId?: unknown; payload?: Record<string, unknown> };
+    if (rec.type !== 'user.message') return false;
+    if (typeof rec.eventId !== 'string' || !rec.eventId.startsWith(TIMELINE_OPTIMISTIC_EVENT_ID_PREFIX)) return false;
+    const payload = rec.payload;
+    if (!payload) return false;
+    return payload.pending === true && payload.failed !== true && payload.acked !== true && payload.queued !== true;
+  });
+}
+
+function hasPendingSnapshotInStorage(
+  storage: Storage,
+  settledKey: string,
+  protectedCacheKeys?: ReadonlySet<string>,
+): boolean {
+  const cacheKey = settledKey.slice(PENDING_SETTLED_STORAGE_PREFIX.length);
+  if (protectedCacheKeys?.has(cacheKey)) return true;
+  try {
+    return snapshotContainsPendingOptimisticRow(storage.getItem(`${TIMELINE_SNAPSHOT_STORAGE_PREFIX}${cacheKey}`));
+  } catch {
+    return true;
+  }
+}
+
+export function collectPendingSettledEvictionCandidates(
+  storage: Storage,
+  retainKey: string,
+  preferredServerId?: string,
+  protectedCacheKeys?: ReadonlySet<string>,
+): Array<{ key: string; length: number }> {
+  const candidates: Array<{ key: string; length: number; isPreferredServer: boolean }> = [];
+  let len = 0;
+  try { len = typeof storage.length === 'number' ? storage.length : 0; } catch { return []; }
+  if (typeof storage.key !== 'function') return [];
+  const preferredPrefix = preferredServerId ? `${PENDING_SETTLED_STORAGE_PREFIX}${preferredServerId}:` : null;
+  for (let i = 0; i < len; i += 1) {
+    let key: string | null = null;
+    try { key = storage.key(i); } catch { continue; }
+    if (!key || key === retainKey || !key.startsWith(PENDING_SETTLED_STORAGE_PREFIX)) continue;
+    // Only reclaim settled tombstones when the same-storage snapshot has no
+    // pending optimistic user message row relying on them.
+    if (hasPendingSnapshotInStorage(storage, key, protectedCacheKeys)) continue;
+    let length = 0;
+    try { length = storage.getItem(key)?.length ?? 0; } catch { length = 0; }
+    candidates.push({
+      key,
+      length,
+      isPreferredServer: Boolean(preferredPrefix && key.startsWith(preferredPrefix)),
+    });
+  }
+  candidates.sort((left, right) => {
+    if (left.isPreferredServer !== right.isPreferredServer) {
+      return left.isPreferredServer ? 1 : -1;
+    }
+    return right.length - left.length;
+  });
+  return candidates.map(({ key, length }) => ({ key, length }));
+}
+
 export type CriticalStorageWriteStatus = 'ok' | 'quota' | 'error';
 
 /**
@@ -174,6 +262,15 @@ export function writeCriticalStorageItemDetailed(
     if (!isQuotaExceededError(error)) return 'error';
   }
 
+  if (compactOversizedPendingSettledStorage(storage) > 0) {
+    try {
+      storage.setItem(key, value);
+      return 'ok';
+    } catch (error) {
+      if (!isQuotaExceededError(error)) return 'error';
+    }
+  }
+
   for (const candidate of collectReclaimableStorageKeys(storage, key)) {
     try {
       storage.removeItem(candidate);
@@ -184,7 +281,26 @@ export function writeCriticalStorageItemDetailed(
     }
   }
 
+  const protectedSettledCacheKeys = new Set<string>();
   for (const candidate of collectTimelineSnapshotEvictionCandidates(storage, key, options?.preferredServerId)) {
+    const cacheKey = candidate.key.slice(TIMELINE_SNAPSHOT_STORAGE_PREFIX.length);
+    try {
+      if (snapshotContainsPendingOptimisticRow(storage.getItem(candidate.key))) {
+        protectedSettledCacheKeys.add(cacheKey);
+      }
+    } catch {
+      protectedSettledCacheKeys.add(cacheKey);
+    }
+    try {
+      storage.removeItem(candidate.key);
+      storage.setItem(key, value);
+      return 'ok';
+    } catch (error) {
+      if (!isQuotaExceededError(error)) return 'error';
+    }
+  }
+
+  for (const candidate of collectPendingSettledEvictionCandidates(storage, key, options?.preferredServerId, protectedSettledCacheKeys)) {
     try {
       storage.removeItem(candidate.key);
       storage.setItem(key, value);
@@ -239,7 +355,17 @@ export function safeLocalStorageSetItem(
   // below, but it must not reclaim terminal or file snapshots that may belong
   // to another window. Non-timeline settings may still reclaim those cheaper
   // caches, while timeline snapshots remain protected in every case.
-  const reclaimable = key.startsWith(TIMELINE_SNAPSHOT_STORAGE_PREFIX)
+  if (compactOversizedPendingSettledStorage(storage) > 0) {
+    try {
+      storage.setItem(key, value);
+      return true;
+    } catch (error) {
+      if (!isQuotaExceededError(error)) return false;
+    }
+  }
+
+  const isTimelineWrite = key.startsWith(TIMELINE_SNAPSHOT_STORAGE_PREFIX);
+  const reclaimable = isTimelineWrite
     ? []
     : collectReclaimableStorageKeys(storage, key);
   for (const candidate of reclaimable) {
@@ -249,6 +375,17 @@ export function safeLocalStorageSetItem(
       return true;
     } catch (error) {
       if (!isQuotaExceededError(error)) return false;
+    }
+  }
+  if (!isTimelineWrite) {
+    for (const candidate of collectPendingSettledEvictionCandidates(storage, key)) {
+      try {
+        storage.removeItem(candidate.key);
+        storage.setItem(key, value);
+        return true;
+      } catch (error) {
+        if (!isQuotaExceededError(error)) return false;
+      }
     }
   }
   // Timeline windows own only their own bounded cache. If even the smallest

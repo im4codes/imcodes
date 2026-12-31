@@ -297,4 +297,44 @@ describe('shared/chat-local-path domain, version, and file filtering', () => {
     expect(extractChatFileReferences(line)).toEqual(['./real.ts']);
     expect(resolveDelimitedChatFileReference('$$(docs@team/guide.md)')).toBeNull();
   });
+
+  it('never merges dates, CJK date suffixes, or slash commands with a following local file path', () => {
+    expect(
+      findChatFileReferencesInText('把各平台收益合并到最新（平台出账截止 12/29，12/30） /tmp/a.txt').map((m) => m.path),
+    ).toEqual(['/tmp/a.txt']);
+    expect(
+      findChatFileReferencesInText('00（已剔12/30预付 7,142） /var/log/app.log').map((m) => m.path),
+    ).toEqual(['/var/log/app.log']);
+    expect(
+      findChatFileReferencesInText(' /stop /tmp/a.txt').map((m) => m.path),
+    ).toEqual(['/tmp/a.txt']);
+    expect(
+      findChatFileReferencesInText(' /12/30.00 /tmp/a.txt').map((m) => m.path),
+    ).toEqual(['/tmp/a.txt']);
+    expect(
+      findChatFileReferencesInText(' /stop 文件：/tmp/a.txt').map((m) => m.path),
+    ).toEqual(['/tmp/a.txt']);
+    expect(
+      findChatFileReferencesInText(' /30预付，文件：/tmp/a.txt').map((m) => m.path),
+    ).toEqual(['/tmp/a.txt']);
+    expect(
+      findChatFileReferencesInText('（/home/k1/app/a.ts）').map((m) => m.path),
+    ).toEqual(['/home/k1/app/a.ts']);
+    expect(extractChatFileReferences(' /stop /tmp/a.txt')).toEqual(['/tmp/a.txt']);
+    expect(extractChatFileReferences(' /stop 文件：/tmp/a.txt')).toEqual(['/tmp/a.txt']);
+    // Surrogate-pair inputs with rejected numeric extensions must terminate cleanly without looping.
+    expect(findChatFileReferencesInText('𠮷/30.00')).toEqual([]);
+    expect(findChatFileReferencesInText('𠮷.00')).toEqual([]);
+    expect(findChatFileReferencesInText('𠮷/30.00 /tmp/a.txt').map((m) => m.path)).toEqual(['/tmp/a.txt']);
+    expect(findChatFileReferencesInText('𠮷.00 /tmp/a.txt').map((m) => m.path)).toEqual(['/tmp/a.txt']);
+    // Directory names ending with closing parens/brackets must remain intact as full paths.
+    for (const fullPath of [
+      '/home/user/Docs (old)/report.pdf',
+      '/tmp/备份（旧）/报告.pdf',
+      '/tmp/Build[1]/main.ts',
+    ]) {
+      expect(findChatFileReferencesInText(fullPath).map((m) => m.path), fullPath).toEqual([fullPath]);
+      expect(extractChatFileReferences(fullPath), `extract:${fullPath}`).toEqual([fullPath]);
+    }
+  });
 });

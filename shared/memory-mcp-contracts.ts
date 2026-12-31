@@ -1,5 +1,10 @@
 import { SESSION_TEXT_HISTORY_DEFAULT_LIMIT, SESSION_TEXT_HISTORY_MAX_LIMIT, SESSION_HISTORY_KINDS } from './session-history.js';
-import { TASK_PAIR_MAX_DEPENDENCIES, TASK_PAIR_PAUSE_MODES } from './task-pair-suspension.js';
+import {
+  TASK_PAIR_AUTO_RESUME_SECONDS_DEFAULT,
+  TASK_PAIR_MAX_AUTO_RESUME_SECONDS,
+  TASK_PAIR_MAX_DEPENDENCIES,
+  TASK_PAIR_PAUSE_MODES,
+} from './task-pair-suspension.js';
 import { TASK_PAIR_TITLE_ACCESS_MAX_USERS, TASK_PAIR_TITLE_ACCESS_MAX_USER_CHARS } from './task-pair-title-access.js';
 import { MCP_ERROR_REASONS, isRecoverableMcpErrorReason, type MCPErrorReason } from './memory-mcp-errors.js';
 import { SEND_COMMAND_DESCRIPTION } from './send-command-mode.js';
@@ -534,6 +539,7 @@ type JsonSchema = {
   readonly enum?: readonly unknown[];
   readonly minimum?: number;
   readonly maximum?: number;
+  readonly default?: unknown;
   readonly minLength?: number;
   readonly maxLength?: number;
   readonly pattern?: string;
@@ -806,7 +812,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.SAVE_PREFERENCE]: {
     name: MEMORY_MCP_TOOL_NAMES.SAVE_PREFERENCE,
-    description: 'Save private user preference.',
+    description: 'Append/dedup preference to project identity; global: session_identity_set(user).',
     inputSchema: objectSchema({
       text: stringSchema(`Preference text (<= ${MEMORY_MCP_CAPS.PREFERENCE_MAX_BYTES} UTF-8 bytes).`),
       idempotencyKey: stringSchema(IDEMPOTENCY_KEY_DESC),
@@ -844,7 +850,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]: {
     name: MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET,
-    description: 'Set identity (user/project: Brain; pair: executor/auditor/Brain). One of content/filePath (only content syncs).',
+    description: 'Overwrite identity (user/project: Brain; pair: exec/aud/Brain). No append: dedup, drop conflicts & compact; get once if hidden/localOverride. content/filePath.',
     inputSchema: objectSchema({
       identityScope: { type: 'string', enum: [...SESSION_IDENTITY_SCOPE_LIST], description: SESSION_IDENTITY_SCOPE_PARAM_DESCRIPTION },
       target: stringSchema('Exact session name or taskId; omit for current.'),
@@ -853,7 +859,6 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
       filePath: stringSchema('Identity file path (project-relative for user/project; absolute allowed for session/pair). Uploads content.'),
       expectedRevision: numberSchema('Deprecated compat field; ignored.', { minimum: 0 }),
       all: { type: 'boolean', description: SESSION_IDENTITY_SET_ALL_PARAM_DESCRIPTION },
-      append: { type: 'boolean', description: 'Append content (newline-separated) instead of overwriting.' },
       localOverride: { type: 'boolean', description: 'Project scope only: store on this machine without syncing.' },
     }, ['identityScope']),
     outputSchema: statusSchema,
@@ -1161,8 +1166,20 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.PAIR_PAUSE]: {
     name: MEMORY_MCP_TOOL_NAMES.PAIR_PAUSE,
-    description: 'Brain: pause wakeups; preserve stage/material. Manual: pair_resume.',
-    inputSchema: objectSchema({ taskId: stringSchema('Pair id.'), mode: { type: 'string', enum: [...TASK_PAIR_PAUSE_MODES] }, dependsOn: { type: 'array', maxItems: TASK_PAIR_MAX_DEPENDENCIES, items: { type: 'string', minLength: 1 }, description: 'Same-project dependency ids ([] clears).' }, note: { type: 'string', maxLength: 2000, description: 'Reason.' } }, ['taskId']),
+    description: 'Pause pair; timed resume.',
+    inputSchema: objectSchema({
+      taskId: stringSchema('Pair id.'),
+      mode: { type: 'string', enum: [...TASK_PAIR_PAUSE_MODES] },
+      dependsOn: { type: 'array', maxItems: TASK_PAIR_MAX_DEPENDENCIES, items: { type: 'string', minLength: 1 }, description: 'Same-project dependency ids ([] clears).' },
+      note: { type: 'string', maxLength: 2000, description: 'Reason.' },
+      autoResumeSeconds: {
+        type: 'integer',
+        minimum: 0,
+        maximum: TASK_PAIR_MAX_AUTO_RESUME_SECONDS,
+        default: TASK_PAIR_AUTO_RESUME_SECONDS_DEFAULT,
+        description: 'Manual pause auto-resume seconds (0=default/off; e.g. 180=180s).',
+      },
+    }, ['taskId']),
     outputSchema: statusSchema,
   },
   [MEMORY_MCP_TOOL_NAMES.PAIR_RESUME]: {
@@ -1313,17 +1330,20 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.SESSION_CREATE]: {
     name: MEMORY_MCP_TOOL_NAMES.SESSION_CREATE,
-    description: 'Create and launch main session deck_<project>_brain locally or on an authorized remote server (Brain-only). Prefer sub-sessions (pair_create or session_pin for standing pipeline roles); call this only for a completely unrelated domain needing its own Brain + sub-sessions for complex work, or when the user explicitly asks.',
+    description: 'Create sub (kind="sub", pin=true, real session identity; project opt) or main deck_<project>_brain (project req). Prefer sub-sessions (pair_create/session_pin); main only for completely unrelated domain needing its own Brain + sub-sessions for complex work, or user request.',
     inputSchema: objectSchema({
-      project: stringSchema('Project name (sanitized to deck_<project>_brain).'),
-      dir: stringSchema('Absolute working directory.'),
-      agentType: stringSchema('Canonical SessionAgentType.'),
-      label: { type: ['string', 'null'], description: 'Display label (max 128 chars, Unicode ok).' },
-      model: stringSchema('Model id.'),
-      effort: stringSchema('Effort level.', { enum: [...TRANSPORT_EFFORT_LEVELS] }),
-      targetServer: stringSchema('Remote server name or id.'),
-      targetServerId: stringSchema('Exact remote server id.'),
-    }, ['project']),
+      kind: stringSchema('main|sub.', { enum: ['main', 'sub'] }),
+      project: stringSchema('Project.'),
+      dir: stringSchema('Cwd.'),
+      agentType: stringSchema('Agent.'),
+      label: { type: ['string', 'null'], description: 'Label.' },
+      model: stringSchema('Model.'),
+      effort: stringSchema('Effort.', { enum: [...TRANSPORT_EFFORT_LEVELS] }),
+      pin: booleanSchema('Sub pin.'),
+      identity: stringSchema('Sub role identity.'),
+      targetServer: stringSchema('Server.'),
+      targetServerId: stringSchema('Server id.'),
+    }),
     outputSchema: statusSchema,
   },
   [MEMORY_MCP_TOOL_NAMES.SEND_MESSAGE]: {
@@ -1631,7 +1651,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   [MEMORY_MCP_TOOL_NAMES.LIST_MACHINES]: {
     name: MEMORY_MCP_TOOL_NAMES.LIST_MACHINES,
     description:
-      'Discover canonical controlled-node nodeIds, availability, controlMode (aikvm|remote_desktop|headless), and kvmFeatures; do not call it as a preflight if nodeId known. CLI: `imcodes machines --json`. FULL only.',
+      'Discover nodeIds, availability, controlMode, kvmFeatures; do not call it as a preflight if nodeId known. `imcodes machines --json`. FULL only.',
     inputSchema: objectSchema({
       includeOffline: booleanSchema('Include offline/exec-disabled machines (default false).'),
     }),
@@ -1652,6 +1672,15 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
           kvmFeatures: { type: 'array', description: 'AIKVM hardware features.', items: stringSchema('', { enum: [...MACHINE_KVM_FEATURES] }) },
           teamIds: { type: 'array', description: 'Group ids.', items: stringSchema('') },
           teamNames: { type: 'array', description: 'Group names.', items: stringSchema('') },
+          externalMcpGroups: {
+            type: 'array',
+            description: 'External MCP extension groups.',
+            items: objectSchema({
+              id: stringSchema('Extension group id.'),
+              summary: stringSchema('Extension group summary.'),
+              toolCount: { type: 'number', description: 'Tool count.' },
+            }, ['id', 'summary', 'toolCount']),
+          },
         }, ['name', 'online', 'execEnabled', 'role']),
       },
     }, ['status', 'machines']),
@@ -2128,9 +2157,10 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_LIST]: {
     name: MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_LIST,
-    description: 'List pinned @agents.',
+    description: 'List @agents (default: own subs + same-project mains; includeExternal=true lists others).',
     inputSchema: objectSchema({
-      includeCandidates: booleanSchema('Include candidates.'),
+      includeCandidates: booleanSchema('Candidates.'),
+      includeExternal: booleanSchema('External.'),
     }),
     outputSchema: objectSchema({
       status: stringSchema('ok.', { enum: ['ok'] }),
@@ -2140,19 +2170,23 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_ADD]: {
     name: MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_ADD,
-    description: 'Pin authorized session/sub to @agent roster.',
+    description: 'Pin own sub or same-project main; others trigger human approval (202 pendingApproval).',
     inputSchema: objectSchema({
-      targetSessionKey: stringSchema('Session/sub key.', { minLength: 1, maxLength: QUICK_COLLAB_LIMITS.MAX_SESSION_KEY_CHARS }),
-      targetSession: stringSchema('Alias of targetSessionKey.', { minLength: 1, maxLength: QUICK_COLLAB_LIMITS.MAX_SESSION_KEY_CHARS }),
+      targetSessionKey: stringSchema('Key.', { minLength: 1, maxLength: QUICK_COLLAB_LIMITS.MAX_SESSION_KEY_CHARS }),
+      targetSession: stringSchema('Key alias.', { minLength: 1, maxLength: QUICK_COLLAB_LIMITS.MAX_SESSION_KEY_CHARS }),
       targetServerId: stringSchema('Server id.', { minLength: 1, maxLength: QUICK_COLLAB_LIMITS.MAX_SERVER_ID_CHARS }),
       customAlias: stringSchema('Alias.', { maxLength: QUICK_COLLAB_LIMITS.MAX_ALIAS_CHARS }),
+      reason: stringSchema('Reason.', { maxLength: 240 }),
     }),
     outputSchema: objectSchema({
       status: stringSchema('ok.', { enum: ['ok'] }),
       agent: { type: 'object', description: 'Agent.', additionalProperties: true },
       duplicated: booleanSchema('Existed.'),
       count: numberSchema('Count.'),
-    }, ['status', 'agent', 'count']),
+      pendingApproval: booleanSchema('Pending.'),
+      approval: { type: 'object', description: 'Card.', additionalProperties: true },
+      message: stringSchema('Note.'),
+    }, ['status']),
   },
   [MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_REMOVE]: {
     name: MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_REMOVE,
@@ -2201,15 +2235,16 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_VOTE]: {
     name: MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_VOTE,
-    description: 'Group vote (create/cast/status/close).',
+    description: 'Blind group vote (create/cast/status/close); cast needs substantive reason, oppose only on real risk/flaw.',
     inputSchema: objectSchema({
       action: stringSchema(QUICK_COLLAB_VOTE_ACTIONS.join('|'), { enum: [...QUICK_COLLAB_VOTE_ACTIONS] }),
       question: stringSchema('Question.'),
-      options: { type: 'array', description: '2-8 choices.', items: { type: 'string' } },
+      options: { type: 'array', description: '2-8 neutral choices.', items: { type: 'string' } },
       threadId: stringSchema('Thread id.'),
+      includeHost: booleanSchema('Include host in quorum.'),
       voteId: stringSchema('Vote id.'),
       optionIndex: numberSchema('0-based choice.'),
-      reason: stringSchema('Brief reason.'),
+      reason: stringSchema('Required cast rationale (no "ok"/agree).'),
     }, ['action']),
     outputSchema: objectSchema({
       status: stringSchema('ok.', { enum: ['ok'] }),

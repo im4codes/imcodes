@@ -103,7 +103,7 @@
     },
     {
       "name": "save_preference",
-      "description": "Save private user preference.",
+      "description": "Append/dedup preference to project identity; global: session_identity_set(user).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -2054,8 +2054,81 @@
       }
     },
     {
+      "name": "record_topic",
+      "description": "Human-only topic upsert; shift/merge.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "topicId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "topicKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          },
+          "summary": {
+            "type": "string",
+            "maxLength": 600
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "active",
+              "done",
+              "blocked"
+            ]
+          },
+          "startEventId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "startEventTs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "endEventId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "endEventTs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "closePreviousActive": {
+            "type": "boolean"
+          },
+          "mergeTopicIds": {
+            "maxItems": 5,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        },
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
       "name": "submit_work_report",
-      "description": "Submit a human-facing report (milestones, completed plans, real incidents, offline owner decisions; resolve via same dedupKey with category=\"task_result\", outcome=\"success\"). Skip routine Q&A, internal task-pair/Brain states, and live ask_question prompts.",
+      "description": "Submit a human-facing report (milestones, completed plans, real incidents, offline owner decisions; resolve via same dedupKey with category=\"task_result\", outcome=\"success\"). Reuse stable dedupKey (no random run IDs); skip queue census/heartbeats. Skip routine Q&A, internal task-pair/Brain states, and live ask_question prompts.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -2621,7 +2694,7 @@
     },
     {
       "name": "save_preference",
-      "description": "Save private user preference.",
+      "description": "Append/dedup preference to project identity; global: session_identity_set(user).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -2696,7 +2769,7 @@
     },
     {
       "name": "session_identity_set",
-      "description": "Set identity (user/project: Brain; pair: executor/auditor/Brain). One of content/filePath (only content syncs).",
+      "description": "Overwrite identity (user/project: Brain; pair: exec/aud/Brain). No append: dedup, drop conflicts & compact; get once if hidden/localOverride. content/filePath.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -2730,10 +2803,6 @@
           },
           "all": {
             "description": "session: true->children; omit/false->window only.",
-            "type": "boolean"
-          },
-          "append": {
-            "description": "Append vs overwrite.",
             "type": "boolean"
           },
           "localOverride": {
@@ -3520,7 +3589,7 @@
     },
     {
       "name": "pair_pause",
-      "description": "Brain: pause wakeups; preserve stage/material. Manual: pair_resume.",
+      "description": "Pause pair; timed resume.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -3546,6 +3615,13 @@
           "note": {
             "type": "string",
             "maxLength": 2000
+          },
+          "autoResumeSeconds": {
+            "description": "Manual pause s: 0=off, 180=180s",
+            "default": 0,
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2592000
           }
         },
         "required": [
@@ -4020,10 +4096,17 @@
     },
     {
       "name": "session_create",
-      "description": "Create and launch main session deck_<project>_brain locally or on an authorized remote server (Brain-only). Prefer sub-sessions (pair_create or session_pin for standing pipeline roles); call this only for a completely unrelated domain needing its own Brain + sub-sessions for complex work, or when the user explicitly asks.",
+      "description": "Create sub (kind=\"sub\", pin=true, real session identity; project opt) or main deck_<project>_brain (project req). Prefer sub-sessions (pair_create/session_pin); main only for completely unrelated domain needing its own Brain + sub-sessions for complex work, or user request.",
       "inputSchema": {
         "type": "object",
         "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "main",
+              "sub"
+            ]
+          },
           "project": {
             "type": "string",
             "minLength": 1,
@@ -4059,6 +4142,12 @@
             "minLength": 1,
             "maxLength": 40
           },
+          "pin": {
+            "type": "boolean"
+          },
+          "identity": {
+            "type": "string"
+          },
           "targetServer": {
             "type": "string",
             "minLength": 1,
@@ -4070,9 +4159,6 @@
             "maxLength": 128
           }
         },
-        "required": [
-          "project"
-        ],
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false
       },
@@ -5322,7 +5408,7 @@
     },
     {
       "name": "list_machines",
-      "description": "Discover canonical controlled-node nodeIds, availability, controlMode (aikvm|remote_desktop|headless), and kvmFeatures; do not call it as a preflight if nodeId known. CLI: `imcodes machines --json`. FULL only.",
+      "description": "Discover nodeIds, availability, controlMode, kvmFeatures; do not call it as a preflight if nodeId known. `imcodes machines --json`. FULL only.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -5401,6 +5487,29 @@
                   "type": "array",
                   "items": {
                     "type": "string"
+                  }
+                },
+                "externalMcpGroups": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "summary": {
+                        "type": "string"
+                      },
+                      "toolCount": {
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "summary",
+                      "toolCount"
+                    ],
+                    "additionalProperties": false
                   }
                 }
               },
@@ -7421,11 +7530,14 @@
     },
     {
       "name": "quick_collab_list",
-      "description": "List pinned @agents.",
+      "description": "List @agents (default: own subs + same-project mains; includeExternal=true lists others).",
       "inputSchema": {
         "type": "object",
         "properties": {
           "includeCandidates": {
+            "type": "boolean"
+          },
+          "includeExternal": {
             "type": "boolean"
           }
         },
@@ -7470,7 +7582,7 @@
     },
     {
       "name": "quick_collab_add",
-      "description": "Pin authorized session/sub to @agent roster.",
+      "description": "Pin own sub or same-project main; others trigger human approval (202 pendingApproval).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -7492,6 +7604,9 @@
           "customAlias": {
             "type": "string",
             "maxLength": 64
+          },
+          "reason": {
+            "type": "string"
           }
         },
         "$schema": "http://json-schema.org/draft-07/schema#",
@@ -7518,12 +7633,23 @@
             "type": "integer",
             "minimum": 0,
             "maximum": 9007199254740991
+          },
+          "pendingApproval": {
+            "type": "boolean"
+          },
+          "approval": {
+            "type": "object",
+            "propertyNames": {
+              "type": "string"
+            },
+            "additionalProperties": {}
+          },
+          "message": {
+            "type": "string"
           }
         },
         "required": [
-          "status",
-          "agent",
-          "count"
+          "status"
         ],
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false
@@ -7711,7 +7837,7 @@
     },
     {
       "name": "quick_collab_vote",
-      "description": "Group vote (create/cast/status/close).",
+      "description": "Blind group vote (create/cast/status/close); cast needs substantive reason, oppose only on real risk/flaw.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -7743,6 +7869,9 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 128
+          },
+          "includeHost": {
+            "type": "boolean"
           },
           "voteId": {
             "type": "string",
@@ -8199,8 +8328,142 @@
       }
     },
     {
+      "name": "record_topic",
+      "description": "Human-only topic upsert; shift/merge.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "topicId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "topicKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          },
+          "summary": {
+            "type": "string",
+            "maxLength": 600
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "active",
+              "done",
+              "blocked"
+            ]
+          },
+          "startEventId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "startEventTs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "endEventId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "endEventTs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "closePreviousActive": {
+            "type": "boolean"
+          },
+          "mergeTopicIds": {
+            "maxItems": 5,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        },
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "list_topics",
+      "description": "List recent topics.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "scope": {
+            "type": "string",
+            "enum": [
+              "all",
+              "server",
+              "session"
+            ]
+          },
+          "q": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "includeArchived": {
+            "type": "boolean"
+          },
+          "page": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "pageSize": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        },
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "delete_topic",
+      "description": "Delete topic (human).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
       "name": "submit_work_report",
-      "description": "Submit a human-facing report (milestones, completed plans, real incidents, offline owner decisions; resolve via same dedupKey with category=\"task_result\", outcome=\"success\"). Skip routine Q&A, internal task-pair/Brain states, and live ask_question prompts.",
+      "description": "Submit a human-facing report (milestones, completed plans, real incidents, offline owner decisions; resolve via same dedupKey with category=\"task_result\", outcome=\"success\"). Reuse stable dedupKey (no random run IDs); skip queue census/heartbeats. Skip routine Q&A, internal task-pair/Brain states, and live ask_question prompts.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -8893,6 +9156,237 @@
         },
         "required": [
           "scope"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "mobile_assistant_status",
+      "description": "List personal mobile devices & capabilities.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "deviceId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "mobile_location_get",
+      "description": "Get mobile location (cached fallback on timeout).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "deviceId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "timeoutMs": {
+            "type": "integer",
+            "minimum": 2000,
+            "maximum": 25000
+          },
+          "allowCached": {
+            "type": "boolean"
+          }
+        },
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "mobile_alarm_manage",
+      "description": "List, create, or cancel mobile alarms.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "deviceId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "timeoutMs": {
+            "type": "integer",
+            "minimum": 2000,
+            "maximum": 25000
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "list",
+              "create",
+              "cancel"
+            ]
+          },
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "fixed",
+              "relative",
+              "countdown"
+            ]
+          },
+          "hour": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 23
+          },
+          "minute": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 59
+          },
+          "weekdays": {
+            "maxItems": 7,
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 6
+            }
+          },
+          "durationSeconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 604800
+          },
+          "fireAtMs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "mobile_calendar_manage",
+      "description": "Manage mobile calendar events & reminders.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "deviceId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "timeoutMs": {
+            "type": "integer",
+            "minimum": 2000,
+            "maximum": 25000
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "list_events",
+              "create_event",
+              "update_event",
+              "delete_event",
+              "list_reminders",
+              "create_reminder",
+              "complete_reminder",
+              "delete_reminder"
+            ]
+          },
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 300
+          },
+          "startIso": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "endIso": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "allDay": {
+            "type": "boolean"
+          },
+          "location": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 300
+          },
+          "notes": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000
+          },
+          "url": {
+            "type": "string",
+            "maxLength": 512
+          },
+          "alarmOffsetMinutes": {
+            "type": "integer",
+            "minimum": -10080,
+            "maximum": 10080
+          },
+          "dueIso": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "priority": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9
+          },
+          "completed": {
+            "type": "boolean"
+          },
+          "includeCompleted": {
+            "type": "boolean"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        },
+        "required": [
+          "action"
         ],
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false

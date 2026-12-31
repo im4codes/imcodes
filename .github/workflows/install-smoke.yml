@@ -75,7 +75,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ env.NODE_VERSION_PRIMARY }}
-          cache: 'npm'
+          cache: ${{ runner.environment != 'self-hosted' && 'npm' || '' }}
       # The daemon detects its terminal backend at startup, so even
       # `imcodes --version` needs a multiplexer present. ubuntu-latest ships
       # tmux; Windows uses ConPTY; macOS runners have neither, so install tmux

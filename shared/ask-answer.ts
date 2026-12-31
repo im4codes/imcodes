@@ -140,6 +140,107 @@ export const ASK_ANSWER_RESOLVED_SYNC_MSG = 'ask.answer.resolved_sync' as const;
 
 export type AskQuestionResolvedDisposition = 'answered' | 'dismissed';
 
+const ASK_KEY_SEGMENT_MAX_RAW_BYTES = 200;
+const RESERVED_ASK_KEY_PREFIXES = ['pair:', 'event:', 'eventHash:', 'toolHash:', 'keyHash:'] as const;
+
+function hasReservedAskKeyPrefix(value: string): boolean {
+  return RESERVED_ASK_KEY_PREFIXES.some((prefix) => value.startsWith(prefix));
+}
+
+function encodeAskKeySegment(
+  raw: string | undefined | null,
+  explicitHash: string | undefined | null,
+  hashFn: (raw: string) => string,
+): string {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  const hash = typeof explicitHash === 'string' ? explicitHash.trim() : '';
+  if (
+    trimmed
+    && askQuestionUtf8Encoder.encode(trimmed).length <= ASK_KEY_SEGMENT_MAX_RAW_BYTES
+    && !trimmed.includes('|')
+    && !trimmed.includes('\0')
+  ) {
+    return `r:${trimmed}`;
+  }
+  if (hash) return `h:${hash}`;
+  return `h:${hashFn(trimmed)}`;
+}
+
+/**
+ * Shared canonical bounded tracking key for `ask.question` resolutions across
+ * server (PostgreSQL PK + WsBridge maps) and web (event-aware dismissal store).
+ *
+ * - Dual-ID (`toolUseId` + `eventId`/`questionEventIdHash`) ALWAYS uses `pair:`
+ *   so two distinct questions sharing a `toolUseId` never collide.
+ * - Tool-only stays bare `toolUseId` (or `toolHash:<digest>` when oversized/reserved).
+ * - Event-only stays `event:<eventId>` (or `eventHash:<digest>` when oversized/hash-only).
+ */
+export function resolveAskQuestionResolutionTrackKey(
+  item: AskQuestionIdentityLike,
+  hashFn: (raw: string) => string,
+): string | null {
+  const toolUseId = typeof item.toolUseId === 'string' ? item.toolUseId.trim() : '';
+  const eventId = typeof item.eventId === 'string' ? item.eventId.trim() : '';
+  const explicitHash = typeof item.questionEventIdHash === 'string' ? item.questionEventIdHash.trim() : '';
+  if (toolUseId && (eventId || explicitHash)) {
+    return `pair:${encodeAskKeySegment(toolUseId, null, hashFn)}|${encodeAskKeySegment(eventId, explicitHash, hashFn)}`;
+  }
+  if (toolUseId) {
+    if (
+      askQuestionUtf8Encoder.encode(toolUseId).length > ASK_QUESTION_EVENT_ID_MAX_BYTES
+      || hasReservedAskKeyPrefix(toolUseId)
+      || toolUseId.includes('\0')
+    ) {
+      return `toolHash:${hashFn(toolUseId)}`;
+    }
+    return toolUseId;
+  }
+  if (eventId) {
+    if (askQuestionUtf8Encoder.encode(eventId).length > ASK_QUESTION_EVENT_ID_MAX_BYTES) {
+      return `eventHash:${explicitHash || hashFn(eventId)}`;
+    }
+    return `event:${eventId}`;
+  }
+  if (explicitHash) {
+    return `eventHash:${explicitHash}`;
+  }
+  return null;
+}
+
+/** Extract comparable identity hints encoded in a canonical track key (for legacy single-key hydration). */
+export function parseAskQuestionResolutionTrackKey(trackKey: string): AskQuestionIdentityLike {
+  if (trackKey.startsWith('pair:')) {
+    const body = trackKey.slice('pair:'.length);
+    const sep = body.indexOf('|');
+    if (sep > 0) {
+      const tSeg = body.slice(0, sep);
+      const eSeg = body.slice(sep + 1);
+      const toolUseId = tSeg.startsWith('r:') ? tSeg.slice(2) : undefined;
+      const eventId = eSeg.startsWith('r:') ? eSeg.slice(2) : undefined;
+      const questionEventIdHash = eSeg.startsWith('h:') ? eSeg.slice(2) : undefined;
+      return {
+        ...(toolUseId ? { toolUseId } : {}),
+        ...(eventId ? { eventId } : {}),
+        ...(questionEventIdHash ? { questionEventIdHash } : {}),
+      };
+    }
+    return {};
+  }
+  if (trackKey.startsWith('event:')) {
+    const eventId = trackKey.slice('event:'.length).trim();
+    return eventId ? { eventId } : {};
+  }
+  if (trackKey.startsWith('eventHash:')) {
+    const questionEventIdHash = trackKey.slice('eventHash:'.length).trim();
+    return questionEventIdHash ? { questionEventIdHash } : {};
+  }
+  if (trackKey.startsWith('toolHash:') || trackKey.startsWith('keyHash:')) {
+    return {};
+  }
+  const toolUseId = trackKey.trim();
+  return toolUseId ? { toolUseId } : {};
+}
+
 export interface AskAnswerResolvedItem {
   sessionName: string;
   toolUseId?: string;

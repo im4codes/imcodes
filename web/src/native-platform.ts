@@ -9,6 +9,7 @@ import type {
   LocalAutomationCommandResult,
   LocalAutomationConfig,
   LocalAutomationNotifySessionEvent,
+  LocalAutomationPairIosWifiOptions,
   LocalAutomationPhoneKeywordRule,
   LocalAutomationProximityPairQrResult,
   LocalAutomationState,
@@ -240,7 +241,9 @@ export interface PcAppLocalAutomationBridge {
   setProximityUnlockEnabled?: (enabled: boolean) => Promise<LocalAutomationCommandResult>;
   getProximityPairQr?: () => Promise<LocalAutomationProximityPairQrResult>;
   clearProximityPairSecret?: () => Promise<LocalAutomationCommandResult>;
+  openBluetoothSettings?: () => Promise<{ ok: boolean; error?: string }>;
   testAction?: (actions: LocalAutomationAction[]) => Promise<LocalAutomationCommandResult>;
+  pairIosWifi?: (options?: LocalAutomationPairIosWifiOptions) => Promise<LocalAutomationCommandResult>;
   onChanged?: (listener: (state: LocalAutomationState) => void) => () => void;
   onNotifySession?: (listener: (payload: LocalAutomationNotifySessionEvent) => void) => () => void;
 }
@@ -320,10 +323,10 @@ export interface PcAppBridge {
     getPermissions?: () => Promise<PcAppVoicePermissions>;
     requestPermissions?: () => Promise<PcAppVoicePermissions>;
     openPrivacySettings?: (target: 'microphone' | 'speech') => Promise<boolean>;
-    startListening?: (options?: { locale?: string; initialPcmBase64?: string; finalizeOnly?: boolean; hotwords?: string[] }) => Promise<{ ok: boolean; error?: string; target?: 'mic' | 'speech' }>;
+    startListening?: (options?: { locale?: string; initialPcmBase64?: string; finalizeOnly?: boolean; hotwords?: string[]; fallbackReason?: string }) => Promise<{ ok: boolean; error?: string; target?: 'mic' | 'speech' }>;
     supportsPcmFinalize?: boolean;
     supportsSystemPcmFinalize?: boolean;
-    finalizePcmListening?: (options: { locale?: string; pcmBase64: string; hotwords?: string[] }) => Promise<{ ok: boolean; error?: string; target?: 'mic' | 'speech' }>;
+    finalizePcmListening?: (options: { locale?: string; pcmBase64: string; hotwords?: string[]; fallbackReason?: string }) => Promise<{ ok: boolean; error?: string; target?: 'mic' | 'speech' }>;
     stopListening?: (options?: { abort?: boolean }) => Promise<void>;
     getSpeechModel?: () => Promise<PcAppSpeechModelChoice>;
     setSpeechModel?: (model: PcAppSpeechModelChoice) => Promise<PcAppSpeechModelStatus>;

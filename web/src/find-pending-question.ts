@@ -120,6 +120,7 @@ export function findTrailingAskQuestionWithBoundary(
   const completedToolIds = new Set<string>();
   const answeredToolIds = new Set<string>();
   const answeredEventIds = new Set<string>();
+  const answeredPairIds = new Set<string>();
   let pendingUnidentifiedResultIndex: number | null = null;
   const trailingAssistantTextTs: number[] = [];
   let trailingUnattributedUserTs: number | null = null;
@@ -187,7 +188,10 @@ export function findTrailingAskQuestionWithBoundary(
         }
         if (
           (toolUseId && (completedToolIds.has(toolUseId) || answeredToolIds.has(toolUseId)))
-          || (typeof event.eventId === 'string' && event.eventId && answeredEventIds.has(event.eventId))
+          || (typeof event.eventId === 'string' && event.eventId && (
+            answeredEventIds.has(event.eventId)
+            || (toolUseId && answeredPairIds.has(`${toolUseId}\0${event.eventId}`))
+          ))
           || isUnidentifiedToolResultWithinRange(i, unclaimedResultIndex)
         ) {
           return { question: null, stopIndex: i };
@@ -211,8 +215,13 @@ export function findTrailingAskQuestionWithBoundary(
       const msgEventId = readUserMessageAskQuestionEventId(event.payload);
       if (msgToolUseId || msgEventId) {
         if (String(event.payload?.text ?? '').trim().length > 0) {
-          if (msgToolUseId) answeredToolIds.add(msgToolUseId);
-          if (msgEventId) answeredEventIds.add(msgEventId);
+          if (msgToolUseId && msgEventId) {
+            answeredPairIds.add(`${msgToolUseId}\0${msgEventId}`);
+          } else if (msgToolUseId) {
+            answeredToolIds.add(msgToolUseId);
+          } else if (msgEventId) {
+            answeredEventIds.add(msgEventId);
+          }
         }
         continue;
       }
@@ -242,7 +251,10 @@ export function findTrailingAskQuestionWithBoundary(
     const toolUseId = resolveAskQuestionEventToolUseId(event);
     if (
       (toolUseId && (completedToolIds.has(toolUseId) || answeredToolIds.has(toolUseId)))
-      || (typeof event.eventId === 'string' && event.eventId && answeredEventIds.has(event.eventId))
+      || (typeof event.eventId === 'string' && event.eventId && (
+        answeredEventIds.has(event.eventId)
+        || (toolUseId && answeredPairIds.has(`${toolUseId}\0${event.eventId}`))
+      ))
       || isUnidentifiedToolResultWithinRange(i, pendingUnidentifiedResultIndex)
     ) {
       return { question: null, stopIndex: i };
@@ -422,7 +434,7 @@ export function findPendingAsyncQuestions(
 ): TrailingAskQuestion[] {
   const sourceEvents = options?.skipPlaceholderMerge ? events : mergeAskPlaceholderToolCalls(events);
   const seen = new Set<string>();
-  const pending: TrailingAskQuestion[] = [];
+  const pending: Array<TrailingAskQuestion & { eventIndex: number }> = [];
   const includeExpiredAndSuppressed = options?.includeExpiredAndSuppressed === true;
   const explicitNow = typeof options?.nowMs === 'number' && Number.isFinite(options.nowMs)
     ? options.nowMs
@@ -447,9 +459,11 @@ export function findPendingAsyncQuestions(
       if (event.type === 'tool.call' && toolUseId && failedToolIds.has(toolUseId)) {
         continue;
       }
-      const dedupKey = toolUseId
-        ? `tool:${toolUseId}`
-        : (includeExpiredAndSuppressed && typeof event.eventId === 'string' && event.eventId ? `event:${event.eventId}` : '');
+      const dedupKey = toolUseId && event.eventId
+        ? `pair:${toolUseId}\0${event.eventId}`
+        : toolUseId
+          ? `tool:${toolUseId}`
+          : (includeExpiredAndSuppressed && typeof event.eventId === 'string' && event.eventId ? `event:${event.eventId}` : '');
       if (dedupKey && !seen.has(dedupKey)) {
         seen.add(dedupKey);
         const questions = event.type === 'tool.call'
@@ -467,7 +481,7 @@ export function findPendingAsyncQuestions(
             && anchorTs - event.ts > ASYNC_ASK_QUESTION_MAX_AGE_MS;
           const suppressed = !includeExpiredAndSuppressed && isAskQuestionPushSuppressed(event);
           if (!suppressed && !expiredByTurn && !expiredByAge) {
-            pending.push({ toolUseId, eventId: event.eventId, questions, nonBlocking: true });
+            pending.push({ toolUseId, eventId: event.eventId, questions, nonBlocking: true, eventIndex: index });
           }
         }
       }
@@ -493,20 +507,17 @@ export function findPendingAsyncQuestions(
     }
   }
   if (pending.length === 0) return pending;
-  const answers = readExplicitAskAnswersWithIndices(sourceEvents);
-  const nativeResultAnswers = readNativeAsyncToolResultAnswersWithIndices(sourceEvents);
+  const causal = buildCausalAskAnswerIndex(sourceEvents);
   const structuredAnswers = resolveStructuredUnattributedAsyncAnswers(
     sourceEvents,
-    answers,
-    nativeResultAnswers,
+    causal,
   );
   return pending.reverse().filter((question) => {
-    if (question.toolUseId && (answers.answers.has(question.toolUseId) || nativeResultAnswers.indices.has(question.toolUseId))) return false;
-    if (question.eventId && answers.eventAnswers.has(question.eventId)) return false;
-    if (question.toolUseId && structuredAnswers.byToolUseId.has(question.toolUseId)) return false;
-    if (question.eventId && structuredAnswers.byEventId.has(question.eventId)) return false;
+    if (causal.explicitByEventIndex.has(question.eventIndex)) return false;
+    if (causal.nativeByEventIndex.has(question.eventIndex)) return false;
+    if (structuredAnswers.byEventIndex.has(question.eventIndex)) return false;
     return true;
-  });
+  }).map(({ eventIndex: _eventIndex, ...rest }) => rest);
 }
 
 export interface HistoryAskQuestionSnapshot {
@@ -516,6 +527,8 @@ export interface HistoryAskQuestionSnapshot {
   seenIdentities: ReadonlySet<string>;
   /** Tool use IDs explicitly answered by visible human `user.message` (`payload.askToolUseId`). */
   answeredToolIds: ReadonlySet<string>;
+  /** Event-attributed identities of resolved questions (preserves `eventId` so callers never write colliding bare `tool:` keys). */
+  answeredIdentities?: ReadonlyArray<{ toolUseId?: string; eventId?: string }>;
   /** Tool use IDs resolved by a `tool.result` (`toolCallId` / `toolUseId` / `id`). */
   completedToolIds: ReadonlySet<string>;
   /** Highest finite `event.ts` across visible human `user.message` or unidentified `tool.result` events. */
@@ -538,14 +551,18 @@ export function resolveSnapshotAskKind(
   const map = snapshot.askKindsByIdentity;
   if (!map) return undefined;
   const trimmedTool = toolUseId.trim();
-  if (trimmedTool) {
-    const byTool = map.get(`tool:${trimmedTool}`);
-    if (byTool) return byTool;
-  }
   const trimmedEvent = typeof eventId === 'string' ? eventId.trim() : '';
+  if (trimmedTool && trimmedEvent) {
+    const byPair = map.get(`pair:${trimmedTool}\0${trimmedEvent}`);
+    if (byPair) return byPair;
+  }
   if (trimmedEvent) {
     const byEvent = map.get(`event:${trimmedEvent}`);
     if (byEvent) return byEvent;
+  }
+  if (trimmedTool) {
+    const byTool = map.get(`tool:${trimmedTool}`);
+    if (byTool) return byTool;
   }
   return undefined;
 }
@@ -558,14 +575,18 @@ export function resolveSnapshotAskEventTs(
   const map = snapshot.askEventTsByIdentity;
   if (!map) return undefined;
   const trimmedTool = toolUseId.trim();
-  if (trimmedTool) {
-    const byTool = map.get(`tool:${trimmedTool}`);
-    if (typeof byTool === 'number' && Number.isFinite(byTool)) return byTool;
-  }
   const trimmedEvent = typeof eventId === 'string' ? eventId.trim() : '';
+  if (trimmedTool && trimmedEvent) {
+    const byPair = map.get(`pair:${trimmedTool}\0${trimmedEvent}`);
+    if (typeof byPair === 'number' && Number.isFinite(byPair)) return byPair;
+  }
   if (trimmedEvent) {
     const byEvent = map.get(`event:${trimmedEvent}`);
     if (typeof byEvent === 'number' && Number.isFinite(byEvent)) return byEvent;
+  }
+  if (trimmedTool) {
+    const byTool = map.get(`tool:${trimmedTool}`);
+    if (typeof byTool === 'number' && Number.isFinite(byTool)) return byTool;
   }
   return undefined;
 }
@@ -601,6 +622,11 @@ function addSeenAskIdentity(
     seen.add(token);
     if (ts !== undefined) askEventTsByIdentity?.set(token, ts);
     askKindsByIdentity?.set(token, kind);
+  }
+  if (toolUseId && eventId) {
+    const pairToken = `pair:${toolUseId}\0${eventId}`;
+    if (ts !== undefined) askEventTsByIdentity?.set(pairToken, ts);
+    askKindsByIdentity?.set(pairToken, kind);
   }
 }
 
@@ -666,23 +692,78 @@ export function collectHistoryAskQuestionSnapshot(
     }
   }
   const sourceEvents = mergeAskPlaceholderToolCalls(events);
-  const explicitAnswers = readExplicitAskAnswersWithIndices(sourceEvents);
-  const nativeAsyncAnswers = readNativeAsyncToolResultAnswersWithIndices(sourceEvents);
+  const causal = buildCausalAskAnswerIndex(sourceEvents);
   const structuredAsyncAnswers = resolveStructuredUnattributedAsyncAnswers(
     sourceEvents,
-    explicitAnswers,
-    nativeAsyncAnswers,
+    causal,
   );
-  const answeredToolIds = new Set<string>([
-    ...explicitAnswers.answers.keys(),
-    ...nativeAsyncAnswers.indices.keys(),
-    ...structuredAsyncAnswers.byToolUseId.keys(),
-  ]);
+  const answeredIdentities: Array<{ toolUseId?: string; eventId?: string }> = [];
+  const seenAnsweredKeys = new Set<string>();
+  const addAnsweredIdentity = (toolUseId?: string, eventId?: string) => {
+    const tid = toolUseId?.trim() || '';
+    const eid = eventId?.trim() || '';
+    if (!tid && !eid) return;
+    const dedup = `${tid}\0${eid}`;
+    if (seenAnsweredKeys.has(dedup)) return;
+    seenAnsweredKeys.add(dedup);
+    answeredIdentities.push({
+      ...(tid ? { toolUseId: tid } : {}),
+      ...(eid ? { eventId: eid } : {}),
+    });
+  };
+  const answeredToolIds = new Set<string>();
+  const askToolCounts = new Map<string, number>();
+  for (const ev of sourceEvents) {
+    if (!ev.hidden && isAskTimelineEvent(ev)) {
+      const tid = resolveAskQuestionEventToolUseId(ev);
+      if (tid) askToolCounts.set(tid, (askToolCounts.get(tid) ?? 0) + 1);
+    }
+  }
+  for (const idx of causal.explicitByEventIndex.keys()) {
+    if (causal.placeholderIndices.has(idx)) continue;
+    const ev = sourceEvents[idx]!;
+    const tid = resolveAskQuestionEventToolUseId(ev);
+    const eid = typeof ev.eventId === 'string' && ev.eventId.trim() ? ev.eventId.trim() : undefined;
+    addAnsweredIdentity(tid, eid);
+  }
+  for (const idx of causal.nativeByEventIndex.keys()) {
+    if (causal.placeholderIndices.has(idx)) continue;
+    const ev = sourceEvents[idx]!;
+    const tid = resolveAskQuestionEventToolUseId(ev);
+    const eid = typeof ev.eventId === 'string' && ev.eventId.trim() ? ev.eventId.trim() : undefined;
+    addAnsweredIdentity(tid, eid);
+    if (tid && (askToolCounts.get(tid) ?? 0) <= 1) answeredToolIds.add(tid);
+  }
+  for (const idx of structuredAsyncAnswers.byEventIndex.keys()) {
+    if (causal.placeholderIndices.has(idx)) continue;
+    const ev = sourceEvents[idx]!;
+    const tid = resolveAskQuestionEventToolUseId(ev);
+    const eid = typeof ev.eventId === 'string' && ev.eventId.trim() ? ev.eventId.trim() : undefined;
+    addAnsweredIdentity(tid, eid);
+    if (tid && (askToolCounts.get(tid) ?? 0) <= 1) answeredToolIds.add(tid);
+  }
+  for (const tid of causal.unmatchedToolOnlyAnswers.keys()) {
+    if (!askToolCounts.has(tid)) {
+      // Do NOT emit bare tool-only entries into `answeredIdentities`: a partial history
+      // slice lacking the question event must not persist a permanent `tool:` key that
+      // closes future sibling questions sharing `toolUseId`.
+      answeredToolIds.add(tid);
+    }
+  }
+  for (const tid of causal.uniqueExplicitToolIds) {
+    if ((askToolCounts.get(tid) ?? 0) <= 1) {
+      answeredToolIds.add(tid);
+    }
+  }
+  for (const eid of causal.unmatchedEventOnlyAnswers.keys()) {
+    addAnsweredIdentity(undefined, eid);
+  }
   return {
     trailing: findTrailingAskQuestion(events, { excludePushSuppressed: true }),
     asyncQuestions: findPendingAsyncQuestions(sourceEvents, { ...options, skipPlaceholderMerge: true }),
     seenIdentities,
     answeredToolIds,
+    answeredIdentities,
     completedToolIds,
     latestHumanTerminalTs,
     latestAssistantTerminalTs,
@@ -719,86 +800,215 @@ export function readUserMessageAskQuestionEventId(payload: Record<string, unknow
   return '';
 }
 
-function readExplicitAskAnswersWithIndices(events: readonly MinimalEvent[]): {
-  answers: Map<string, string>;
-  indices: Map<string, number>;
-  eventAnswers: Map<string, string>;
-  eventIndices: Map<string, number>;
-} {
-  const answers = new Map<string, string>();
-  const indices = new Map<string, number>();
-  const eventAnswers = new Map<string, string>();
-  const eventIndices = new Map<string, number>();
-  for (let i = 0; i < events.length; i += 1) {
-    const event = events[i]!;
-    if (event.hidden || !isHumanUserMessage(event)) continue;
-    const id = readUserMessageAskToolUseId(event.payload);
-    const eventId = readUserMessageAskQuestionEventId(event.payload);
-    const text = String(event.payload?.text ?? '').trim();
-    if (id && text && !answers.has(id)) {
-      answers.set(id, text);
-      indices.set(id, i);
-    }
-    if (eventId && text && !eventAnswers.has(eventId)) {
-      eventAnswers.set(eventId, text);
-      eventIndices.set(eventId, i);
-    }
-  }
-  return { answers, indices, eventAnswers, eventIndices };
+interface CausalAskResolution {
+  text: string;
+  index: number;
 }
 
-function readToolResultAnswerText(payload: Record<string, unknown> | undefined): string {
-  return readAnsweredNativeAskToolResultText(payload);
+interface CausalAskAnswerIndex {
+  explicitByEventIndex: Map<number, CausalAskResolution>;
+  nativeByEventIndex: Map<number, CausalAskResolution>;
+  /** Tool-only replies that had no matching ask event in the slice (for partial history compatibility). */
+  unmatchedToolOnlyAnswers: Map<string, CausalAskResolution>;
+  /** Tool-only replies bound to a single unambiguous preceding ask event (compat for `answeredToolIds`). */
+  uniqueExplicitToolIds: Set<string>;
+  /** Event-only replies that had no matching ask event in the slice. */
+  unmatchedEventOnlyAnswers: Map<string, CausalAskResolution>;
+  /** Indices of `tool.call` placeholder events paired with a canonical `ask.question` in the same logical group. */
+  placeholderIndices: Set<number>;
 }
 
 /**
- * Collect answers proved by a subsequent matching non-MCP `tool.result` for
- * interactive non-blocking `ask.question` cards (e.g. promoted blocking asks
- * or native async prompts resolved outside `user.message`). MCP `ask_user`
- * calls and `surfaced` confirmations are excluded so those cards stay pending.
+ * Single-pass causal binding of ask replies and native `tool.result`s over a
+ * placeholder-merged timeline.
+ *
+ * - Explicit dual-ID `(askToolUseId, askQuestionEventId)` and `askQuestionEventId`-only
+ *   replies bind strictly to the matching event identity.
+ * - Legacy tool-only `askToolUseId` replies and native async `tool.result`s bind
+ *   strictly at their arrival position to the unique unresolved preceding ask event
+ *   sharing that `toolUseId`. Future questions appended later can never retroactively
+ *   claim a prior reply or invalidate an already-bound answer.
  */
-function readNativeAsyncToolResultAnswersWithIndices(events: readonly MinimalEvent[]): {
-  answers: Map<string, string>;
-  indices: Map<string, number>;
-} {
-  const askKinds = new Map<string, 'native_async' | 'native_blocking' | 'mcp'>();
-  const answers = new Map<string, string>();
-  const indices = new Map<string, number>();
-  for (let i = 0; i < events.length; i += 1) {
-    const event = events[i]!;
-    if (event.hidden) continue;
-    if (event.type === 'tool.call' && isAsyncFallbackMcpAskToolCallEvent(event)) {
-      const id = resolveAskQuestionEventToolUseId(event);
-      if (id) askKinds.set(id, 'mcp');
-      continue;
+function buildCausalAskAnswerIndex(sourceEvents: readonly MinimalEvent[]): CausalAskAnswerIndex {
+  const explicitByEventIndex = new Map<number, CausalAskResolution>();
+  const nativeByEventIndex = new Map<number, CausalAskResolution>();
+  const unmatchedToolOnlyAnswers = new Map<string, CausalAskResolution>();
+  const uniqueExplicitToolIds = new Set<string>();
+  const unmatchedEventOnlyAnswers = new Map<string, CausalAskResolution>();
+  const placeholderIndices = new Set<number>();
+
+  const failedToolIds = new Set<string>();
+  const indexByPair = new Map<string, number>();
+  const indexByEventId = new Map<string, number>();
+  const askKindByIndex = new Map<number, 'native_async' | 'native_blocking' | 'mcp'>();
+  const askToolByIndex = new Map<number, string>();
+  for (let i = 0; i < sourceEvents.length; i += 1) {
+    const ev = sourceEvents[i]!;
+    if (ev.hidden) continue;
+    if (ev.type === 'tool.result' && isFailedToolResultPayload(ev.payload)) {
+      const failedId = extractToolResultIdentity(ev.payload);
+      if (failedId) failedToolIds.add(failedId);
     }
-    if (event.type === 'ask.question') {
-      const id = resolveAskQuestionEventToolUseId(event);
-      if (!id) continue;
-      if (event.payload?.mcpAskUser === true) {
-        askKinds.set(id, 'mcp');
-      } else if (isNonBlockingAskQuestion(event)) {
-        askKinds.set(id, 'native_async');
-      } else {
-        askKinds.set(id, 'native_blocking');
+  }
+  for (let i = 0; i < sourceEvents.length; i += 1) {
+    const ev = sourceEvents[i]!;
+    if (ev.hidden) continue;
+    if (!isAskTimelineEvent(ev) && !(ev.type === 'tool.call' && isAsyncFallbackMcpAskToolCallEvent(ev))) continue;
+    const tid = resolveAskQuestionEventToolUseId(ev);
+    if (ev.type === 'tool.call' && tid && failedToolIds.has(tid)) continue;
+    const eid = typeof ev.eventId === 'string' && ev.eventId.trim() ? ev.eventId.trim() : '';
+    if (tid && eid) indexByPair.set(`${tid}\0${eid}`, i);
+    if (eid) indexByEventId.set(eid, i);
+    if (tid) askToolByIndex.set(i, tid);
+    if (ev.type === 'tool.call' && isAsyncFallbackMcpAskToolCallEvent(ev)) {
+      askKindByIndex.set(i, 'mcp');
+    } else if (ev.type === 'ask.question') {
+      if (ev.payload?.mcpAskUser === true) askKindByIndex.set(i, 'mcp');
+      else if (isNonBlockingAskQuestion(ev)) askKindByIndex.set(i, 'native_async');
+      else askKindByIndex.set(i, 'native_blocking');
+    } else if (isInteractiveNonBlockingAskEvent(ev)) {
+      askKindByIndex.set(i, 'native_async');
+    } else {
+      askKindByIndex.set(i, 'native_blocking');
+    }
+  }
+
+  const pendingByTool = new Map<string, number[]>();
+  const removePending = (tid: string, idx: number) => {
+    const list = pendingByTool.get(tid);
+    if (!list) return;
+    const pos = list.indexOf(idx);
+    if (pos >= 0) list.splice(pos, 1);
+    if (list.length === 0) pendingByTool.delete(tid);
+  };
+
+  const resolveUniqueOpenLogicalTargets = (open: number[] | undefined): number[] | null => {
+    if (!open || open.length === 0) return null;
+    if (open.length === 1) return [open[0]!];
+    const canonicalCount = open.filter((idx) => sourceEvents[idx]?.type === 'ask.question').length;
+    return canonicalCount === 1 ? [...open] : null;
+  };
+
+  const resolveLogicalAskKind = (targets: number[]): 'native_async' | 'native_blocking' | 'mcp' | undefined => {
+    const canonicalIndices = targets.filter((idx) => sourceEvents[idx]?.type === 'ask.question');
+    if (canonicalIndices.length === 1) {
+      return askKindByIndex.get(canonicalIndices[0]!);
+    }
+    return askKindByIndex.get(targets[0]!);
+  };
+
+  const markLogicalPlaceholders = (targets: number[]) => {
+    const canonicalIndices = targets.filter((idx) => sourceEvents[idx]?.type === 'ask.question');
+    if (canonicalIndices.length !== 1) return;
+    for (const idx of targets) {
+      if (sourceEvents[idx]?.type === 'tool.call') {
+        placeholderIndices.add(idx);
+      }
+    }
+  };
+
+  for (let i = 0; i < sourceEvents.length; i += 1) {
+    const ev = sourceEvents[i]!;
+    if (ev.hidden) continue;
+    if (askKindByIndex.has(i)) {
+      const tid = askToolByIndex.get(i);
+      if (tid) {
+        const list = pendingByTool.get(tid);
+        if (list) list.push(i);
+        else pendingByTool.set(tid, [i]);
       }
       continue;
     }
-    if (event.type === 'tool.result') {
-      const id = extractToolResultIdentity(event.payload);
-      if (!id) continue;
-      if (askKinds.get(id) !== 'native_async') continue;
-      if (!isCompletedNativeAskToolResultPayload(event.payload, { summary: event.summary === true })) continue;
-      if (!indices.has(id)) {
-        indices.set(id, i);
+    if (ev.type === 'user.message' && isHumanUserMessage(ev)) {
+      const msgToolId = readUserMessageAskToolUseId(ev.payload);
+      const msgEventId = readUserMessageAskQuestionEventId(ev.payload);
+      const text = String(ev.payload?.text ?? '').trim();
+      if (!text || (!msgToolId && !msgEventId)) continue;
+      if (msgToolId && msgEventId) {
+        const targetIdx = indexByPair.get(`${msgToolId}\0${msgEventId}`);
+        if (targetIdx !== undefined && !explicitByEventIndex.has(targetIdx)) {
+          const openTargets = resolveUniqueOpenLogicalTargets(pendingByTool.get(msgToolId));
+          if (openTargets && openTargets.includes(targetIdx)) {
+            markLogicalPlaceholders(openTargets);
+            for (const idx of openTargets) {
+              if (!explicitByEventIndex.has(idx)) {
+                explicitByEventIndex.set(idx, { text, index: i });
+              }
+              removePending(msgToolId, idx);
+            }
+          } else {
+            explicitByEventIndex.set(targetIdx, { text, index: i });
+            removePending(msgToolId, targetIdx);
+          }
+        }
+        continue;
       }
-      const text = readAnsweredNativeAskToolResultText(event.payload);
-      if (text && !answers.has(id)) {
-        answers.set(id, text);
+      if (msgEventId) {
+        const targetIdx = indexByEventId.get(msgEventId);
+        if (targetIdx !== undefined && !explicitByEventIndex.has(targetIdx)) {
+          const tid = askToolByIndex.get(targetIdx);
+          const openTargets = tid ? resolveUniqueOpenLogicalTargets(pendingByTool.get(tid)) : null;
+          if (tid && openTargets && openTargets.includes(targetIdx)) {
+            markLogicalPlaceholders(openTargets);
+            for (const idx of openTargets) {
+              if (!explicitByEventIndex.has(idx)) {
+                explicitByEventIndex.set(idx, { text, index: i });
+              }
+              removePending(tid, idx);
+            }
+          } else {
+            explicitByEventIndex.set(targetIdx, { text, index: i });
+            if (tid) removePending(tid, targetIdx);
+          }
+        } else if (targetIdx === undefined && !unmatchedEventOnlyAnswers.has(msgEventId)) {
+          unmatchedEventOnlyAnswers.set(msgEventId, { text, index: i });
+        }
+        continue;
+      }
+      const open = pendingByTool.get(msgToolId);
+      const targets = resolveUniqueOpenLogicalTargets(open);
+      if (targets) {
+        markLogicalPlaceholders(targets);
+        for (const targetIdx of targets) {
+          if (!explicitByEventIndex.has(targetIdx)) {
+            explicitByEventIndex.set(targetIdx, { text, index: i });
+          }
+          removePending(msgToolId, targetIdx);
+        }
+        uniqueExplicitToolIds.add(msgToolId);
+      } else if ((!open || open.length === 0) && !unmatchedToolOnlyAnswers.has(msgToolId)) {
+        unmatchedToolOnlyAnswers.set(msgToolId, { text, index: i });
+      }
+      continue;
+    }
+    if (ev.type === 'tool.result') {
+      const tid = extractToolResultIdentity(ev.payload);
+      if (!tid) continue;
+      const targets = resolveUniqueOpenLogicalTargets(pendingByTool.get(tid));
+      if (!targets) continue;
+      // Use the canonical ask.question's classification when paired with a placeholder tool.call
+      // so a placeholder's default `native_blocking` never suppresses a `nonBlocking` ask result.
+      if (resolveLogicalAskKind(targets) !== 'native_async') continue;
+      if (!isCompletedNativeAskToolResultPayload(ev.payload, { summary: ev.summary === true })) continue;
+      markLogicalPlaceholders(targets);
+      const text = readAnsweredNativeAskToolResultText(ev.payload);
+      for (const targetIdx of targets) {
+        if (!nativeByEventIndex.has(targetIdx)) {
+          nativeByEventIndex.set(targetIdx, { text, index: i });
+        }
+        removePending(tid, targetIdx);
       }
     }
   }
-  return { answers, indices };
+
+  return {
+    explicitByEventIndex,
+    nativeByEventIndex,
+    unmatchedToolOnlyAnswers,
+    uniqueExplicitToolIds,
+    unmatchedEventOnlyAnswers,
+    placeholderIndices,
+  };
 }
 
 function extractAskEventQuestions(event: MinimalEvent): AskQuestionItem[] {
@@ -893,26 +1103,9 @@ interface StructuredUnattributedAsyncMatch {
   byEventId: Map<string, string>;
 }
 
-interface IndexedAskAnswers {
-  answers: ReadonlyMap<string, string>;
-  indices: ReadonlyMap<string, number>;
-  eventAnswers?: ReadonlyMap<string, string>;
-  eventIndices?: ReadonlyMap<string, number>;
-}
-
-/**
- * Shared structured-answer matcher for interactive non-blocking asks when an
- * answer `user.message` lacks `payload.askToolUseId` (e.g. "Send as message",
- * process/TUI `deliverAskAnswer`, or legacy history). Reserves all known
- * submissions up front, matches `[Header] ...` and unique exact-option
- * headerless answers 1-to-1, excludes ambiguous headerless multi-candidates
- * (including earlier asks resolved only after the candidate message), and never
- * closes asks on unrelated plain chat messages.
- */
 function resolveStructuredUnattributedAsyncAnswers(
   sourceEvents: readonly MinimalEvent[],
-  explicitAnswers: IndexedAskAnswers,
-  nativeResultAnswers: IndexedAskAnswers,
+  causal: CausalAskAnswerIndex,
   submittedAskAnswers?: Readonly<Record<string, string>>,
   wasDismissed?: (eventId: string, toolUseId: string) => boolean,
 ): StructuredUnattributedAsyncMatch {
@@ -944,9 +1137,7 @@ function resolveStructuredUnattributedAsyncAnswers(
     const questions = extractAskEventQuestions(event);
     if (questions.length === 0) continue;
     const eventId = typeof event.eventId === 'string' ? event.eventId : '';
-    const logicalKey = toolUseId
-      ? `tool:${toolUseId}`
-      : (eventId ? `event:${eventId}` : `idx:${i}`);
+    const logicalKey = `idx:${i}`;
     askEntries.push({
       index: i,
       toolUseId,
@@ -964,20 +1155,24 @@ function resolveStructuredUnattributedAsyncAnswers(
   // which asks were still unresolved at any given message index `j`.
   const resolvedAtIndexByLogicalKey = new Map<string, number>();
   const claimedUserMsgIndices = new Set<number>();
+  const toolCounts = new Map<string, number>();
   for (const entry of askEntries) {
-    const explicitIdx = (entry.toolUseId ? explicitAnswers.indices.get(entry.toolUseId) : undefined)
-      ?? (entry.eventId ? explicitAnswers.eventIndices?.get(entry.eventId) : undefined);
-    if (explicitIdx !== undefined) {
-      resolvedAtIndexByLogicalKey.set(entry.logicalKey, explicitIdx);
+    if (entry.toolUseId) toolCounts.set(entry.toolUseId, (toolCounts.get(entry.toolUseId) ?? 0) + 1);
+  }
+  for (const entry of askEntries) {
+    const hasUniqueToolId = Boolean(entry.toolUseId && (toolCounts.get(entry.toolUseId) ?? 0) === 1);
+    const explicitHit = causal.explicitByEventIndex.get(entry.index);
+    if (explicitHit !== undefined) {
+      resolvedAtIndexByLogicalKey.set(entry.logicalKey, explicitHit.index);
       continue;
     }
-    const nativeIdx = entry.toolUseId ? nativeResultAnswers.indices.get(entry.toolUseId) : undefined;
-    if (nativeIdx !== undefined) {
-      resolvedAtIndexByLogicalKey.set(entry.logicalKey, nativeIdx);
+    const nativeHit = causal.nativeByEventIndex.get(entry.index);
+    if (nativeHit !== undefined) {
+      resolvedAtIndexByLogicalKey.set(entry.logicalKey, nativeHit.index);
       continue;
     }
     const directSubmitted = entry.eventId ? submittedAskAnswers?.[entry.eventId]?.trim() : '';
-    const byToolSubmitted = entry.toolUseId ? submittedAskAnswers?.[entry.toolUseId]?.trim() : '';
+    const byToolSubmitted = hasUniqueToolId ? submittedAskAnswers?.[entry.toolUseId]?.trim() : '';
     const localSubmitted = directSubmitted || byToolSubmitted || '';
     if (localSubmitted) {
       let echoIdx = Number.POSITIVE_INFINITY;
@@ -1075,76 +1270,62 @@ export function resolveAskQuestionAnswerMap(
   events: readonly MinimalEvent[],
   submittedAskAnswers?: Readonly<Record<string, string>>,
   wasDismissed?: (eventId: string, toolUseId: string) => boolean,
+  options?: { skipPlaceholderMerge?: boolean },
 ): Map<string, string> {
-  const sourceEvents = mergeAskPlaceholderToolCalls(events);
+  const sourceEvents = options?.skipPlaceholderMerge ? events : mergeAskPlaceholderToolCalls(events);
   const answers = new Map<string, string>();
-  let explicitAsyncAnswers: ReturnType<typeof readExplicitAskAnswersWithIndices> | undefined;
-  let nativeAsyncResultAnswers: ReturnType<typeof readNativeAsyncToolResultAnswersWithIndices> | undefined;
+  let causal: CausalAskAnswerIndex | undefined;
   let structuredAsyncAnswers: StructuredUnattributedAsyncMatch | undefined;
+  const askToolCounts = new Map<string, number>();
+  for (const ev of sourceEvents) {
+    if (!ev.hidden && isAskTimelineEvent(ev)) {
+      const tid = resolveAskQuestionEventToolUseId(ev);
+      if (tid) askToolCounts.set(tid, (askToolCounts.get(tid) ?? 0) + 1);
+    }
+  }
   for (let i = 0; i < sourceEvents.length; i++) {
     const event = sourceEvents[i];
     if (!event.eventId || !isAskTimelineEvent(event)) continue;
 
     const directSubmitted = submittedAskAnswers?.[event.eventId]?.trim();
     const toolUseId = resolveAskQuestionEventToolUseId(event);
-    const byToolSubmitted = toolUseId ? submittedAskAnswers?.[toolUseId]?.trim() : '';
+    const hasUniqueToolId = Boolean(toolUseId && (askToolCounts.get(toolUseId) ?? 0) === 1);
+    const byToolSubmitted = hasUniqueToolId ? submittedAskAnswers?.[toolUseId]?.trim() : '';
     if (directSubmitted || byToolSubmitted) {
       answers.set(event.eventId, (directSubmitted || byToolSubmitted)!);
       continue;
     }
 
     if (isInteractiveNonBlockingAskEvent(event)) {
-      explicitAsyncAnswers ??= readExplicitAskAnswersWithIndices(sourceEvents);
-      const answer = explicitAsyncAnswers.answers.get(toolUseId)
-        ?? explicitAsyncAnswers.eventAnswers.get(event.eventId);
-      if (answer) {
-        answers.set(event.eventId, answer);
+      causal ??= buildCausalAskAnswerIndex(sourceEvents);
+      const explicitHit = causal.explicitByEventIndex.get(i);
+      if (explicitHit?.text) {
+        answers.set(event.eventId, explicitHit.text);
         continue;
       }
-      if (event.type === 'ask.question' && event.payload?.mcpAskUser !== true && toolUseId) {
-        nativeAsyncResultAnswers ??= readNativeAsyncToolResultAnswersWithIndices(sourceEvents);
-        const resultAnswer = nativeAsyncResultAnswers.answers.get(toolUseId);
-        if (resultAnswer) {
-          answers.set(event.eventId, resultAnswer);
-          continue;
-        }
+      const nativeHit = causal.nativeByEventIndex.get(i);
+      if (nativeHit?.text) {
+        answers.set(event.eventId, nativeHit.text);
+        continue;
       }
-      nativeAsyncResultAnswers ??= readNativeAsyncToolResultAnswersWithIndices(sourceEvents);
       structuredAsyncAnswers ??= resolveStructuredUnattributedAsyncAnswers(
         sourceEvents,
-        explicitAsyncAnswers,
-        nativeAsyncResultAnswers,
+        causal,
         submittedAskAnswers,
         wasDismissed,
       );
-      const structuredAnswer = structuredAsyncAnswers.byEventIndex.get(i)
-        ?? (toolUseId ? structuredAsyncAnswers.byToolUseId.get(toolUseId) : undefined);
+      const structuredAnswer = structuredAsyncAnswers.byEventIndex.get(i);
       if (structuredAnswer) {
         answers.set(event.eventId, structuredAnswer);
       }
       continue;
     }
 
-    if (toolUseId || event.eventId) {
-      let explicitReply = '';
-      for (let j = i + 1; j < sourceEvents.length; j++) {
-        const next = sourceEvents[j];
-        if (next.hidden) continue;
-        if (next.type === 'user.message'
-          && ((toolUseId && readUserMessageAskToolUseId(next.payload) === toolUseId)
-            || readUserMessageAskQuestionEventId(next.payload) === event.eventId)
-          && isHumanUserMessage(next)) {
-          const text = String(next.payload?.text ?? '').trim();
-          if (text) {
-            explicitReply = text;
-            break;
-          }
-        }
-      }
-      if (explicitReply) {
-        answers.set(event.eventId, explicitReply);
-        continue;
-      }
+    causal ??= buildCausalAskAnswerIndex(sourceEvents);
+    const blockingExplicitHit = causal.explicitByEventIndex.get(i);
+    if (blockingExplicitHit?.text) {
+      answers.set(event.eventId, blockingExplicitHit.text);
+      continue;
     }
 
     let resolvedFallback = '';
@@ -1171,7 +1352,7 @@ export function resolveAskQuestionAnswerMap(
             && !isMcpSurfacedAskResultPayload(next.payload)
             && isCompletedNativeAskToolResultPayload(next.payload, { summary: false })
           ) {
-            resolvedFallback = readToolResultAnswerText(next.payload);
+            resolvedFallback = readAnsweredNativeAskToolResultText(next.payload);
           }
           break;
         }
@@ -1213,7 +1394,7 @@ export function resolveAskQuestionAnswerMap(
     }
 
     if (event.type === 'tool.call' && !isAsyncFallbackMcpAskToolCallEvent(event)) {
-      const preMergedOut = readToolResultAnswerText(event.payload);
+      const preMergedOut = readAnsweredNativeAskToolResultText(event.payload);
       if (preMergedOut) {
         answers.set(event.eventId, preMergedOut);
       }

@@ -148,7 +148,6 @@ export const ANDROID_EXCLUDED_SHARED_FILES = new Set([
   'shared/macos-virtual-display-authority.ts',
   'shared/main-checkout-git-guard.ts',
   'shared/mcp-error-sanitize.ts',
-  'shared/mcp-extensions.ts',
   'shared/mcp-tool-discovery.ts',
   'shared/mcp-tool-distribution.ts',
   'shared/mcp-tool-surface-budget.ts',

@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { openAsBlob } from 'node:fs';
+import { constants as fsConstants, openAsBlob } from 'node:fs';
 import { link, lstat, open, realpath, rename, unlink } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import {
@@ -114,6 +114,15 @@ function createProgressDeadline(
 
 export interface SendFileToMachineOptions extends MachineFileBaseOptions {
   sourcePath: string;
+  /**
+   * Opt-in version-skew fallback for cross-machine attachment relays only:
+   * when an older server returns HTTP 403 `{ error: "target_forbidden" }` on
+   * Tier 1 `/machine-direct-upload` (before FULL daemon direct upload existed),
+   * fall through to Tier 2 R2 presigned relay (which still enforces server-side
+   * auth fail-closed). Authority invalidation, scoped_auth, and exec_disabled
+   * always fail closed with 403. Defaults to `false`.
+   */
+  fallbackToR2OnDirectTargetForbidden?: boolean;
 }
 
 export interface FetchFileFromMachineOptions extends MachineFileBaseOptions {
@@ -236,6 +245,17 @@ export async function resolveReadableRegularFile(sourcePath: string): Promise<{
   if (!canonical || !isFilePreviewPathAllowed(canonical)) {
     throw new MachineControlPlaneError('malformed', 'source path is forbidden');
   }
+  // Probe actual read permission (and reject late symlink swaps) before any
+  // control-plane RPC or target lookup can fire on an unreadable file.
+  let probe: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    const flags = (fsConstants.O_RDONLY ?? 0) | (fsConstants.O_NOFOLLOW ?? 0);
+    probe = await open(canonical, flags);
+  } catch {
+    throw new MachineControlPlaneError('malformed', 'source file is unreadable');
+  } finally {
+    await probe?.close().catch(() => {});
+  }
   return {
     path: canonical,
     size: rawStat.size,
@@ -348,29 +368,38 @@ export async function sendFileToMachine(options: SendFileToMachineOptions): Prom
         );
         if (response.status === 403) {
           const forbiddenBody = await readBoundedJson(response, controlSignal).catch(() => ({}));
-          throw httpRejectionError('direct upload rejected at control response: ', forbiddenBody, response);
+          const rejection = httpRejectionError('direct upload rejected at control response: ', forbiddenBody, response);
+          const canFallbackOldServer = options.fallbackToR2OnDirectTargetForbidden === true
+            && rejection.details?.serverError === 'target_forbidden'
+            && rejection.details?.authorityInvalidatedHeader !== true
+            && (!rejection.details?.serverReason || rejection.details.serverReason === 'target_forbidden');
+          if (!canFallbackOldServer) {
+            throw rejection;
+          }
+          directFailure = 'direct upload rejected at control response: target_forbidden';
+        } else {
+          const body = await readBoundedJson(response, controlSignal);
+          const parsed = validateMachineDirectUploadResponse(body, validateAttachmentRef);
+          if (response.ok
+            && parsed.ok
+            && parsed.value.type === MACHINE_DIRECT_FILE_TRANSFER_MSG.DONE
+            && parsed.value.requestId === requestId) {
+            await boundedPromise(
+              sender.completion,
+              timeouts.directStallMs,
+              'direct upload completion timed out',
+            );
+            const attachment = parsed.value.attachment;
+            return {
+              size: attachment.size ?? source.size,
+              attachmentId: attachment.id,
+              transport: MACHINE_FILE_TRANSFER_TRANSPORT.DIRECT,
+              remotePath: attachment.daemonPath,
+            };
+          }
+          const directDetails = extractHttpErrorDetailsFromObject(body, response.status);
+          directFailure = `direct upload rejected at control response: ${directDetails.serverReason ?? directDetails.serverError ?? `http_${response.status}`}`;
         }
-        const body = await readBoundedJson(response, controlSignal);
-        const parsed = validateMachineDirectUploadResponse(body, validateAttachmentRef);
-        if (response.ok
-          && parsed.ok
-          && parsed.value.type === MACHINE_DIRECT_FILE_TRANSFER_MSG.DONE
-          && parsed.value.requestId === requestId) {
-          await boundedPromise(
-            sender.completion,
-            timeouts.directStallMs,
-            'direct upload completion timed out',
-          );
-          const attachment = parsed.value.attachment;
-          return {
-            size: attachment.size ?? source.size,
-            attachmentId: attachment.id,
-            transport: MACHINE_FILE_TRANSFER_TRANSPORT.DIRECT,
-            remotePath: attachment.daemonPath,
-          };
-        }
-        const directDetails = extractHttpErrorDetailsFromObject(body, response.status);
-        directFailure = `direct upload rejected at control response: ${directDetails.serverReason ?? directDetails.serverError ?? `http_${response.status}`}`;
       } catch (error) {
         if (error instanceof MachineControlPlaneError && error.kind === 'http_status' && error.details?.status === 403) {
           throw error;

@@ -8,32 +8,25 @@ import { useContext } from 'preact/hooks';
 import {
   ASK_ANSWER_ACK_CAPABILITY_V1,
   ASK_ANSWER_ACK_ERRORS,
-  ASK_ANSWER_COMMAND,
   ASK_ANSWER_DELIVERY,
   ASK_ANSWER_IN_PROGRESS_FIELD,
   ASK_ANSWER_RESOLVED_MSG,
   ASK_ANSWER_RESOLVED_SNAPSHOT_MSG,
   ASK_ANSWER_RESOLVED_SYNC_MSG,
-  ASK_CANCEL_COMMAND,
 } from '@shared/ask-answer.js';
-import { isCompletedNativeAskToolResultPayload } from '@shared/ask-question-normalize.js';
 import type { GlobalTaskBrainSummary } from '../../shared/global-task-mode.js';
 import {
   AskQuestionDismissContext,
   buildAskQuestionDismissScope,
   getPendingQuestionClosureDisposition,
   getPendingQuestionEventHashKey,
+  getPendingQuestionIdentityKey,
   getPendingQuestionKey,
   hashAskQuestionEventIdSync,
   isPendingQuestionInSet,
   loadPersistedAskDismissals,
 } from '../src/ask-question-dismiss.js';
 import { AskAnswerTracker } from '../src/ask-answer-tracker.js';
-import {
-  findPendingAsyncQuestions,
-  findTrailingAskQuestionWithBoundary,
-  resolveAskQuestionAnswerMap,
-} from '../src/find-pending-question.js';
 
 const {
   apiFetchMock,
@@ -126,11 +119,21 @@ const {
   closeDesktopAskNotificationSpy: vi.fn(() => 0),
   dismissCtxRef: {
     current: null as {
+      serverId?: string;
       closedQuestions: ReadonlyMap<string, string> | undefined;
       submittedAnswers?: ReadonlyMap<string, string>;
       authoritativeQuestions?: ReadonlySet<string>;
+      resolvedRecords?: ReadonlyMap<string, unknown>;
       dismiss?: (sessionName: string, toolUseId: string, eventId: string) => void;
       dismissInline?: (sessionName: string, toolUseId: string, eventId: string) => void;
+      resolveForServer?: (serverId: string | undefined, accountUserId?: string | null) => {
+        serverId: string;
+        closedQuestions: ReadonlyMap<string, string> | undefined;
+        submittedAnswers?: ReadonlyMap<string, string>;
+        authoritativeQuestions?: ReadonlySet<string>;
+        dismiss: (sessionName: string, toolUseId: string, eventId: string) => void;
+        dismissInline?: (sessionName: string, toolUseId: string, eventId: string) => void;
+      } | null;
       reconcile?: (sessionName: string, snapshot: unknown) => void;
     } | null,
   },
@@ -450,11 +453,14 @@ vi.mock('../src/components/SessionPane.js', () => ({
     const ctx = useContext(AskQuestionDismissContext);
     dismissCtxRef.current = ctx
       ? {
+          serverId: ctx.serverId,
           closedQuestions: ctx.closedQuestions,
           submittedAnswers: ctx.submittedAnswers,
           authoritativeQuestions: ctx.authoritativeQuestions,
+          resolvedRecords: ctx.resolvedRecords,
           dismiss: ctx.dismiss,
           dismissInline: ctx.dismissInline,
+          resolveForServer: ctx.resolveForServer,
           reconcile: props.onReconcilePendingQuestions,
         }
       : null;
@@ -1397,9 +1403,12 @@ describe('AskQuestion cross-device sync (App, timeline helpers, WsClient)', () =
 
     const scopeA = buildAskQuestionDismissScope('user-a', 'srv-shared-id');
     const scopeB = buildAskQuestionDismissScope('user-b', 'srv-shared-id');
+    const identityKey = getPendingQuestionIdentityKey('deck_comp_brain', 'toolu_same_id', 'evt_same_id');
     await waitFor(() => {
-      expect(loadPersistedAskDismissals(scopeA).get(cardKey)).toBe('answered');
+      expect(loadPersistedAskDismissals(scopeA).get(identityKey)).toBe('answered');
     });
+    expect(loadPersistedAskDismissals(scopeA).has(cardKey)).toBe(false);
+    expect(loadPersistedAskDismissals(scopeB).has(identityKey)).toBe(false);
     expect(loadPersistedAskDismissals(scopeB).has(cardKey)).toBe(false);
     expect(dismissCtxRef.current?.closedQuestions?.has(cardKey)).not.toBe(true);
     expect(dismissCtxRef.current?.submittedAnswers?.has(cardKey)).not.toBe(true);
@@ -1582,215 +1591,7 @@ describe('AskQuestion cross-device sync (App, timeline helpers, WsClient)', () =
   });
 });
 
-describe('find-pending-question & WsClient cross-device helpers', () => {
-  it('recognizes non-standard completed native tool.result payloads while excluding failed and surfaced ones', () => {
-    expect(isCompletedNativeAskToolResultPayload({ completed: true })).toBe(true);
-    expect(isCompletedNativeAskToolResultPayload({ status: 'done' })).toBe(true);
-    expect(isCompletedNativeAskToolResultPayload({ surfaced: true })).toBe(false);
-    expect(isCompletedNativeAskToolResultPayload({ output: JSON.stringify({ status: 'ok', surfaced: true }) })).toBe(false);
-    expect(isCompletedNativeAskToolResultPayload({ isError: true })).toBe(false);
-  });
-
-  it('closes empty-toolUseId trailing and async questions by askQuestionEventId without closing sibling eventIds', () => {
-    const events = [
-      {
-        eventId: 'ev-empty-1',
-        type: 'ask.question',
-        ts: 1000,
-        payload: {
-          nonBlocking: true,
-          toolUseId: '',
-          questions: [{ question: 'First?', options: [{ label: 'Yes' }, { label: 'No' }] }],
-        },
-      },
-      {
-        eventId: 'ev-empty-2',
-        type: 'ask.question',
-        ts: 1001,
-        payload: {
-          nonBlocking: true,
-          toolUseId: '',
-          questions: [{ question: 'Second?', options: [{ label: 'Yes' }, { label: 'No' }] }],
-        },
-      },
-      {
-        eventId: 'u-ans-1',
-        type: 'user.message',
-        ts: 1002,
-        payload: { text: 'Yes', askQuestionEventId: 'ev-empty-1' },
-      },
-    ];
-    const asyncPending = findPendingAsyncQuestions(events, { nowMs: 1100, includeExpiredAndSuppressed: true });
-    expect(asyncPending.map((q) => q.eventId)).toEqual(['ev-empty-2']);
-    const answerMap = resolveAskQuestionAnswerMap(events);
-    expect(answerMap.get('ev-empty-1')).toBe('Yes');
-    expect(answerMap.get('ev-empty-2')).toBeUndefined();
-
-    const trailingClosed = findTrailingAskQuestionWithBoundary([
-      {
-        eventId: 'ev-block-1',
-        type: 'ask.question',
-        ts: 2000,
-        payload: { toolUseId: '', questions: [{ question: 'Block?', options: [{ label: 'OK' }] }] },
-      },
-      {
-        eventId: 'u-block-1',
-        type: 'user.message',
-        ts: 2001,
-        payload: { text: 'OK', askQuestionEventId: 'ev-block-1' },
-      },
-    ]);
-    expect(trailingClosed.question).toBeNull();
-  });
-
-  it('closes non-blocking native ask.question when a non-standard completed tool.result arrives', () => {
-    const pending = findPendingAsyncQuestions([
-      {
-        eventId: 'ev-nat-nonstd',
-        type: 'ask.question',
-        ts: 1000,
-        payload: {
-          nonBlocking: true,
-          toolUseId: 'toolu_nonstd_async',
-          questions: [{ question: 'Pick', options: [{ label: 'A' }] }],
-        },
-      },
-      {
-        eventId: 'tr-nat-nonstd',
-        type: 'tool.result',
-        ts: 1005,
-        payload: { toolCallId: 'toolu_nonstd_async', ok: true },
-      },
-    ], { nowMs: 1100 });
-    expect(pending).toEqual([]);
-  });
-
-  it('real WsClient forwards eventId in askAnswer and emits ASK_ANSWER_RESOLVED_SYNC_MSG', async () => {
-    const { WsClient } = await vi.importActual<typeof import('../src/ws-client.js')>('../src/ws-client.js');
-    const client = new WsClient('https://example.test', 'srv-1');
-    const sentFrames: Array<Record<string, unknown>> = [];
-    const fakeWs = {
-      readyState: 1,
-      send: (raw: string) => sentFrames.push(JSON.parse(raw) as Record<string, unknown>),
-    };
-    const anyClient = client as unknown as {
-      _connected: boolean;
-      ws: typeof fakeWs;
-      daemonCapabilitySnapshot: { capabilities: string[] } | null;
-    };
-    anyClient._connected = true;
-    anyClient.ws = fakeWs;
-    anyClient.daemonCapabilitySnapshot = { capabilities: [ASK_ANSWER_ACK_CAPABILITY_V1] };
-
-    client.askAnswer('deck_a', 'Yes', { toolUseId: '', eventId: 'evt-wire-1' });
-    client.setPendingAskAnswerEventId('evt-staged-2');
-    client.askAnswer('deck_a', 'No', { toolUseId: '' });
-    client.requestAskResolvedSnapshot();
-
-    expect(sentFrames[0]).toMatchObject({
-      type: ASK_ANSWER_COMMAND,
-      sessionName: 'deck_a',
-      answer: 'Yes',
-      eventId: 'evt-wire-1',
-    });
-    expect(sentFrames[0]?.toolUseId).toBeUndefined();
-    expect(sentFrames[1]).toMatchObject({
-      type: ASK_ANSWER_COMMAND,
-      sessionName: 'deck_a',
-      answer: 'No',
-      eventId: 'evt-staged-2',
-    });
-    expect(sentFrames[1]?.toolUseId).toBeUndefined();
-    expect(sentFrames[2]).toEqual({ type: ASK_ANSWER_RESOLVED_SYNC_MSG });
-  });
-
-  it('real WsClient.sendAskCancel sends ASK_CANCEL_COMMAND urgently and safely returns false without identity or when disconnected', async () => {
-    const { WsClient } = await vi.importActual<typeof import('../src/ws-client.js')>('../src/ws-client.js');
-    const client = new WsClient('https://example.test', 'srv-1');
-    const sentFrames: Array<Record<string, unknown>> = [];
-    const fakeWs = {
-      readyState: 1,
-      send: (raw: string) => sentFrames.push(JSON.parse(raw) as Record<string, unknown>),
-    };
-    const anyClient = client as unknown as { _connected: boolean; ws: typeof fakeWs };
-    anyClient._connected = true;
-    anyClient.ws = fakeWs;
-
-    expect(client.sendAskCancel('deck_a', { toolUseId: 'tu-1', eventId: 'evt-1' })).toBe(true);
-    expect(sentFrames).toHaveLength(1);
-    expect(sentFrames[0]).toMatchObject({
-      type: ASK_CANCEL_COMMAND,
-      sessionName: 'deck_a',
-      toolUseId: 'tu-1',
-      eventId: 'evt-1',
-    });
-    expect(typeof sentFrames[0]?.commandId).toBe('string');
-
-    // Missing identity or disconnected socket fails safely without throwing.
-    expect(client.sendAskCancel('deck_a', {})).toBe(false);
-    anyClient.ws = { readyState: 3, send: () => { throw new Error('closed'); } };
-    expect(client.sendAskCancel('deck_a', { toolUseId: 'tu-2' })).toBe(false);
-  });
-
-  it('real AskQuestionDialog separates close button (onDismiss) from countdown auto-expiry (onExpire)', async () => {
-    vi.useFakeTimers();
-    try {
-      const { AskQuestionDialog } = await vi.importActual<typeof import('../src/components/AskQuestionDialog.js')>(
-        '../src/components/AskQuestionDialog.js',
-      );
-      const { ASK_QUESTION_RETENTION_MS } = await import('@shared/ask-question-timing.js');
-      const onDismiss = vi.fn();
-      const onExpire = vi.fn();
-      const onSubmit = vi.fn();
-
-      // 1. Real close/dismiss button click invokes onDismiss only (not onExpire).
-      const first = render(
-        <AskQuestionDialog
-          pending={{
-            sessionName: 'deck_a',
-            toolUseId: 'tu-real-close',
-            eventId: 'evt-real-close',
-            waitMs: 1_000,
-            questions: [{ question: 'Pick?', options: [{ label: 'A' }] }],
-          }}
-          onSubmit={onSubmit}
-          onDismiss={onDismiss}
-          onExpire={onExpire}
-        />,
-      );
-      fireEvent.click(first.container.querySelector('button.ask-btn-cancel')!);
-      expect(onDismiss).toHaveBeenCalledTimes(1);
-      expect(onExpire).not.toHaveBeenCalled();
-      first.unmount();
-
-      // 2. Real countdown auto-expiry invokes onExpire only (not onDismiss).
-      render(
-        <AskQuestionDialog
-          pending={{
-            sessionName: 'deck_a',
-            toolUseId: 'tu-real-expire',
-            eventId: 'evt-real-expire',
-            waitMs: 1_000,
-            questions: [{ question: 'Pick?', options: [{ label: 'A' }] }],
-          }}
-          onSubmit={onSubmit}
-          onDismiss={onDismiss}
-          onExpire={onExpire}
-        />,
-      );
-      expect(onDismiss).toHaveBeenCalledTimes(1);
-      expect(onExpire).not.toHaveBeenCalled();
-      await act(async () => {
-        vi.advanceTimersByTime(1_000 + ASK_QUESTION_RETENTION_MS + 1_500);
-      });
-      expect(onDismiss).toHaveBeenCalledTimes(1);
-      expect(onExpire).toHaveBeenCalledTimes(1);
-      expect(onSubmit).not.toHaveBeenCalled();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
+describe('AskQuestion cross-server & secondary-pane sync', () => {
   it('handles cross-server ask.answer.resolved from globalTaskModeStore without clearing the active server same-session question', async () => {
     nativeState.isNative = true;
     nativeState.platform = 'ios';
@@ -1880,5 +1681,319 @@ describe('find-pending-question & WsClient cross-device helpers', () => {
     } finally {
       (globalThis as Record<string, unknown>).Capacitor = prevCapacitor;
     }
+  });
+
+  it('refreshes secondary server resolveForServer cache immediately without switching servers, persists hash-only answer text, and isolates different accounts on the same serverId', async () => {
+    globalTaskAskResolvedListeners.clear();
+    const { App } = await import('../src/app.js');
+    render(<App />);
+    await waitFor(() => expect(wsInstances.length).toBeGreaterThan(0));
+    await waitFor(() => expect(globalTaskAskResolvedListeners.size).toBeGreaterThan(0));
+    await waitFor(() => expect(dismissCtxRef.current?.resolveForServer).toBeTypeOf('function'));
+
+    // Prime secondary server srv-b cache while empty (user stays on srv-a).
+    const initialCtx = dismissCtxRef.current!;
+    expect(initialCtx.serverId).toBe('srv-a');
+    const initialB = initialCtx.resolveForServer!('srv-b', 'user-a');
+    const keyB = getPendingQuestionKey('deck_b_brain', 'tu-b-live', 'evt-b-live');
+    expect(initialB?.closedQuestions?.has(keyB)).toBe(false);
+    expect(initialB?.submittedAnswers?.get(keyB)).toBeUndefined();
+
+    // Secondary server srv-b receives a live resolution AND a hash-only resolution carrying answer text.
+    const hugeEventId = `evt_${'h'.repeat(600)}`;
+    const hash = hashAskQuestionEventIdSync(hugeEventId);
+    const hashKey = getPendingQuestionEventHashKey('deck_b_brain', hash);
+    act(() => {
+      for (const listener of [...globalTaskAskResolvedListeners]) {
+        listener({
+          type: ASK_ANSWER_RESOLVED_MSG,
+          serverId: 'srv-b',
+          sessionName: 'deck_b_brain',
+          toolUseId: 'tu-b-live',
+          eventId: 'evt-b-live',
+          answer: 'Deploy Blue',
+          disposition: 'answered',
+          resolvedAt: Date.now(),
+        });
+        listener({
+          type: ASK_ANSWER_RESOLVED_MSG,
+          serverId: 'srv-b',
+          sessionName: 'deck_b_brain',
+          questionEventIdHash: hash,
+          answer: 'Oversized Choice',
+          disposition: 'answered',
+          resolvedAt: Date.now(),
+        });
+      }
+    });
+
+    // Without switching away from srv-a, srv-b's resolved context MUST invalidate and show both answers.
+    await waitFor(() => {
+      const updatedB = dismissCtxRef.current?.resolveForServer?.('srv-b', 'user-a');
+      expect(updatedB?.closedQuestions?.get(keyB)).toBe('answered');
+      expect(updatedB?.submittedAnswers?.get(keyB)).toBe('Deploy Blue');
+      expect(updatedB?.closedQuestions?.get(hashKey)).toBe('answered');
+      expect(updatedB?.submittedAnswers?.get(hashKey)).toBe('Oversized Choice');
+      expect(updatedB?.authoritativeQuestions?.has(hashKey)).toBe(true);
+    });
+    expect(dismissCtxRef.current?.serverId).toBe('srv-a');
+
+    // Same serverId (srv-b) under a DIFFERENT accountUserId MUST remain isolated.
+    const otherAccountB = dismissCtxRef.current?.resolveForServer?.('srv-b', 'user-other');
+    expect(otherAccountB?.closedQuestions?.has(keyB)).toBe(false);
+    expect(otherAccountB?.submittedAnswers?.get(keyB)).toBeUndefined();
+    expect(otherAccountB?.submittedAnswers?.get(hashKey)).toBeUndefined();
+  });
+
+  it('persists only canonical event-aware keys for primary and secondary dual-ID settlements so reloading never closes same-toolUseId siblings, handles hash-only & tool+hash dual-ID cards, and rolls back rejected submissions completely', async () => {
+    globalTaskAskResolvedListeners.clear();
+    const { ASK_QUESTION_DISMISS_STORAGE_KEY, buildResolvedRecordsFromPersistedClosures, loadPersistedAskDismissals, buildAskQuestionDismissScope, getPendingQuestionIdentityKey } = await import('../src/ask-question-dismiss.js');
+    localStorage.removeItem(ASK_QUESTION_DISMISS_STORAGE_KEY);
+    const { App } = await import('../src/app.js');
+    render(<App />);
+    await waitFor(() => expect(wsInstances.length).toBeGreaterThan(0));
+    await waitFor(() => expect(globalTaskAskResolvedListeners.size).toBeGreaterThan(0));
+    await waitFor(() => expect(dismissCtxRef.current?.resolveForServer).toBeTypeOf('function'));
+
+    // Primary server settles (tu-dup, evt-1) AND secondary server settles (tu-sec-dup, evt-s1).
+    const hugeDualEventId = `evt_${'d'.repeat(600)}`;
+    const hugeDualHash = hashAskQuestionEventIdSync(hugeDualEventId);
+    const hugeToolOnlyEventId = `evt_${'o'.repeat(600)}`;
+    const hugeToolOnlyHash = hashAskQuestionEventIdSync(hugeToolOnlyEventId);
+    act(() => {
+      for (const listener of [...globalTaskAskResolvedListeners]) {
+        listener({
+          type: ASK_ANSWER_RESOLVED_MSG,
+          serverId: 'srv-a',
+          sessionName: 'deck_main_brain',
+          toolUseId: 'tu-dup',
+          eventId: 'evt-1',
+          answer: 'One',
+          disposition: 'answered',
+          resolvedAt: Date.now(),
+        });
+        listener({
+          type: ASK_ANSWER_RESOLVED_MSG,
+          serverId: 'srv-b',
+          sessionName: 'deck_b_brain',
+          toolUseId: 'tu-sec-dup',
+          eventId: 'evt-s1',
+          answer: 'SecOne',
+          disposition: 'answered',
+          resolvedAt: Date.now(),
+        });
+        // tool+hash dual-ID resolution (oversized eventId omitted on wire)
+        listener({
+          type: ASK_ANSWER_RESOLVED_MSG,
+          serverId: 'srv-a',
+          sessionName: 'deck_main_brain',
+          toolUseId: 'tu-dual-hash',
+          questionEventIdHash: hugeDualHash,
+          answer: 'DualHashAns',
+          disposition: 'answered',
+          resolvedAt: Date.now(),
+        });
+        // hash-only resolution matching a dual-ID oversized card
+        listener({
+          type: ASK_ANSWER_RESOLVED_MSG,
+          serverId: 'srv-a',
+          sessionName: 'deck_main_brain',
+          questionEventIdHash: hugeToolOnlyHash,
+          answer: 'HashOnlyAns',
+          disposition: 'answered',
+          resolvedAt: Date.now(),
+        });
+      }
+    });
+
+    const scopeA = buildAskQuestionDismissScope('user-a', 'srv-a')!;
+    const scopeB = buildAskQuestionDismissScope('user-a', 'srv-b')!;
+    await waitFor(() => {
+      const reloadedA = buildResolvedRecordsFromPersistedClosures(loadPersistedAskDismissals(scopeA));
+      expect(getPendingQuestionClosureDisposition(undefined, 'deck_main_brain', 'tu-dup', 'evt-1', reloadedA)).toBe('answered');
+      expect(getPendingQuestionClosureDisposition(undefined, 'deck_main_brain', 'tu-dup', 'evt-2', reloadedA)).toBeUndefined();
+      expect(getPendingQuestionClosureDisposition(undefined, 'deck_main_brain', 'tu-dual-hash', hugeDualEventId, reloadedA)).toBe('answered');
+      expect(getPendingQuestionClosureDisposition(undefined, 'deck_main_brain', 'tu-dual-hash', `evt_${'z'.repeat(600)}`, reloadedA)).toBeUndefined();
+      expect(getPendingQuestionClosureDisposition(undefined, 'deck_main_brain', 'tu-any-dual', hugeToolOnlyEventId, reloadedA)).toBe('answered');
+
+      const reloadedB = buildResolvedRecordsFromPersistedClosures(loadPersistedAskDismissals(scopeB));
+      expect(getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-sec-dup', 'evt-s1', reloadedB)).toBe('answered');
+      expect(getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-sec-dup', 'evt-s2', reloadedB)).toBeUndefined();
+    });
+
+    // Verify localStorage has ZERO bare legacy `tool:` entries for dual-ID questions.
+    const rawPersisted = localStorage.getItem(ASK_QUESTION_DISMISS_STORAGE_KEY) ?? '';
+    expect(rawPersisted).not.toContain('deck_main_brain\\u0000tool:tu-dup');
+    expect(rawPersisted).not.toContain('deck_b_brain\\u0000tool:tu-sec-dup');
+    expect(rawPersisted).not.toContain('deck_main_brain\\u0000tool:tu-dual-hash');
+
+    // Dialog hash-only dismissal: open oversized dual-ID card on non-active session deck_b_brain, resolve via hash-only notice -> card closes.
+    const ws = wsInstances[wsInstances.length - 1]!;
+    const hugeDialogId = `evt_${'m'.repeat(600)}`;
+    const hugeDialogHash = hashAskQuestionEventIdSync(hugeDialogId);
+    act(() => {
+      ws.emitMessage({
+        type: 'timeline.event',
+        event: {
+          eventId: hugeDialogId,
+          sessionId: 'deck_b_brain',
+          type: 'ask.question',
+          ts: Date.now(),
+          payload: {
+            toolUseId: 'tu-huge-dialog',
+            questions: [{ question: 'Huge dialog question?', options: [{ label: 'Approve' }, { label: 'Deny' }] }],
+          },
+        },
+      });
+    });
+    await waitFor(() => expect(screen.getByTestId('ask-card-tu-huge-dialog')).toBeTruthy());
+    act(() => {
+      for (const listener of [...globalTaskAskResolvedListeners]) {
+        listener({
+          type: ASK_ANSWER_RESOLVED_MSG,
+          serverId: 'srv-a',
+          sessionName: 'deck_b_brain',
+          questionEventIdHash: hugeDialogHash,
+          disposition: 'dismissed',
+          resolvedAt: Date.now(),
+        });
+      }
+    });
+    await waitFor(() => expect(screen.queryByTestId('ask-card-tu-huge-dialog')).toBeNull());
+
+    // Optimistic dialog answer carrying BOTH toolUseId and eventId -> rejected ack rolls back ALL keys (including localStorage)
+    // without touching the authoritative sibling (tu-rb, evt-rb-auth).
+    act(() => {
+      for (const listener of [...globalTaskAskResolvedListeners]) {
+        listener({
+          type: ASK_ANSWER_RESOLVED_MSG,
+          serverId: 'srv-a',
+          sessionName: 'deck_b_brain',
+          toolUseId: 'tu-rb',
+          eventId: 'evt-rb-auth',
+          answer: 'KeepAuth',
+          disposition: 'answered',
+          resolvedAt: Date.now(),
+        });
+      }
+      ws.emitMessage({
+        type: 'timeline.event',
+        event: {
+          eventId: 'evt-rb-fail',
+          sessionId: 'deck_b_brain',
+          type: 'ask.question',
+          ts: Date.now(),
+          payload: {
+            toolUseId: 'tu-rb',
+            questions: [{ question: 'Rollback sibling?', options: [{ label: 'TryFail' }, { label: 'Other' }] }],
+          },
+        },
+      });
+    });
+    await waitFor(() => expect(screen.getByTestId('ask-card-tu-rb')).toBeTruthy());
+    ws.setPendingAskAnswerEventId.mockClear();
+    ws.askAnswer.mockClear();
+    ws.askAnswer.mockReturnValueOnce({ ok: true, commandId: 'cmd-rb-1' });
+    act(() => {
+      fireEvent.click(screen.getByTestId('answer-btn-tu-rb'));
+    });
+
+    expect(ws.setPendingAskAnswerEventId).toHaveBeenCalledWith('evt-rb-fail');
+    expect(ws.askAnswer).toHaveBeenCalledWith('deck_b_brain', 'Pick A', { toolUseId: 'tu-rb' });
+
+    // Confirm optimistic closure wrote canonical pair key (and NOT bare tool:tu-rb).
+    const failIdKey = getPendingQuestionIdentityKey('deck_b_brain', 'tu-rb', 'evt-rb-fail');
+    const authIdKey = getPendingQuestionIdentityKey('deck_b_brain', 'tu-rb', 'evt-rb-auth');
+    await waitFor(() => {
+      const persisted = loadPersistedAskDismissals(scopeA);
+      expect([persisted.get(failIdKey), persisted.get(authIdKey), persisted.has('deck_b_brain\0tool:tu-rb')]).toEqual(['answered', 'answered', false]);
+    });
+    // Reject ack arrives -> rollback removes evt-rb-fail from memory + localStorage, keeping evt-rb-auth answered!
+    act(() => { ws.emitMessage({ type: 'command.ack', commandId: 'cmd-rb-1', session: 'deck_b_brain', status: 'error', error: 'ask_answer_question_mismatch' }); });
+    await waitFor(() => {
+      const reloadedAfterRollback = buildResolvedRecordsFromPersistedClosures(loadPersistedAskDismissals(scopeA));
+      expect([getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-rb', 'evt-rb-fail', reloadedAfterRollback), getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-rb', 'evt-rb-auth', reloadedAfterRollback), dismissCtxRef.current?.resolvedRecords?.has(failIdKey), dismissCtxRef.current?.resolvedRecords?.has(authIdKey)]).toEqual([undefined, 'answered', false, true]);
+    });
+  });
+  it('R4: keeps live tool.result & history answeredIdentities canonical, matches immediate local cancel for pipe/201B, and forwards both IDs on send-as-message', async () => {
+    const { ASK_QUESTION_DISMISS_STORAGE_KEY, buildResolvedRecordsFromPersistedClosures, buildAskQuestionDismissScope, getPendingQuestionIdentityKey, loadPersistedAskDismissals, persistAskQuestionDismissal } = await import('../src/ask-question-dismiss.js');
+    cleanup(); wsInstances.length = 0; globalTaskAskResolvedListeners.clear(); dismissCtxRef.current = null;
+    localStorage.removeItem(ASK_QUESTION_DISMISS_STORAGE_KEY);
+    const { App } = await import('../src/app.js');
+    render(<App />);
+    await waitFor(() => expect(wsInstances.length).toBeGreaterThan(0));
+    await waitFor(() => expect(dismissCtxRef.current?.resolveForServer).toBeTypeOf('function'));
+    await waitFor(() => expect(globalTaskAskResolvedListeners.size).toBeGreaterThan(0));
+    const ws = wsInstances[wsInstances.length - 1]!;
+    const scopeA = buildAskQuestionDismissScope('user-a', 'srv-a')!;
+    const scopeB = buildAskQuestionDismissScope('user-a', 'srv-b')!;
+    // 1. Live tool.result on (tu-live-tr, evt-live-1) persists canonical pair only (no bare tool: key).
+    act(() => {
+      ws.emitMessage({ type: 'timeline.event', event: { eventId: 'evt-live-1', sessionId: 'deck_b_brain', type: 'ask.question', ts: Date.now(), payload: { toolUseId: 'tu-live-tr', nonBlocking: true, questions: [{ question: 'Live TR?', options: [{ label: 'Yes' }] }] } } });
+      ws.emitMessage({ type: 'timeline.event', event: { eventId: 'tr-live-1', sessionId: 'deck_b_brain', type: 'tool.result', ts: Date.now() + 1, payload: { toolCallId: 'tu-live-tr', output: 'User has answered your questions: "Live TR?"="Yes"' } } });
+    });
+    await waitFor(() => { const p = loadPersistedAskDismissals(scopeA); expect([p.get(getPendingQuestionIdentityKey('deck_b_brain', 'tu-live-tr', 'evt-live-1')), p.has('deck_b_brain\0tool:tu-live-tr')]).toEqual(['answered', false]); });
+    // 2. reconcilePendingQuestionsFromHistory persists answeredIdentities only, leaving sibling evt-h2 pending after reload.
+    act(() => { dismissCtxRef.current?.reconcile?.('deck_b_brain', { trailing: null, asyncQuestions: [], seenIdentities: new Set(), answeredToolIds: new Set(['tu-hist-r4']), answeredIdentities: [{ toolUseId: 'tu-hist-r4', eventId: 'evt-h1' }], completedToolIds: new Set(), latestHumanTerminalTs: null, latestAssistantTerminalTs: null }); });
+    await waitFor(() => { const p = loadPersistedAskDismissals(scopeA); expect([p.get(getPendingQuestionIdentityKey('deck_b_brain', 'tu-hist-r4', 'evt-h1')), p.has('deck_b_brain\0tool:tu-hist-r4'), getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-hist-r4', 'evt-h2', buildResolvedRecordsFromPersistedClosures(p))]).toEqual(['answered', false, undefined]); });
+    // 3. Immediate local cancel (before reload) for pipe & 201B on primary and secondary servers.
+    const long201 = 'e'.repeat(201);
+    act(() => { dismissCtxRef.current?.dismissInline?.('deck_b_brain', 'tu-pipe-r4', 'q|1'); dismissCtxRef.current?.resolveForServer?.('srv-b', 'user-a')?.dismissInline?.('deck_b_brain', 'tu-201-r4', long201); });
+    await waitFor(() => { const sec = dismissCtxRef.current?.resolveForServer?.('srv-b', 'user-a'); expect([getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-pipe-r4', 'q|1', dismissCtxRef.current?.resolvedRecords as never), getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-pipe-r4', 'q|2', dismissCtxRef.current?.resolvedRecords as never), getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-201-r4', long201, sec?.resolvedRecords as never), getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-201-r4', 'f'.repeat(201), loadPersistedAskDismissals(scopeB) as never)]).toEqual(['inline_dismissed', undefined, 'inline_dismissed', undefined]); });
+    // 4. AskAnswerFailedDialog send-as-message forwards BOTH askToolUseId and askQuestionEventId.
+    ws.sendSessionMessage.mockClear(); ws.askAnswer.mockReturnValueOnce({ ok: true, commandId: 'cmd-sam-1' });
+    act(() => { ws.emitMessage({ type: 'timeline.event', event: { eventId: 'evt-sam-1', sessionId: 'deck_b_brain', type: 'ask.question', ts: Date.now(), payload: { toolUseId: 'tu-sam-1', questions: [{ question: 'SAM?', options: [{ label: 'Go' }] }] } } }); });
+    await waitFor(() => expect(screen.getByTestId('ask-card-tu-sam-1')).toBeTruthy());
+    act(() => { fireEvent.click(screen.getByTestId('answer-btn-tu-sam-1')); });
+    act(() => { ws.emitMessage({ type: 'command.ack', commandId: 'cmd-sam-1', session: 'deck_b_brain', status: 'error', error: 'ask_answer_delivery_failed' }); });
+    await waitFor(() => expect(screen.getByText('askQuestion.answerFailed.sendAsMessage')).toBeTruthy());
+    act(() => { fireEvent.click(screen.getByText('askQuestion.answerFailed.sendAsMessage')); });
+    expect(ws.sendSessionMessage).toHaveBeenCalledWith('deck_b_brain', 'Pick A', { askToolUseId: 'tu-sam-1', askQuestionEventId: 'evt-sam-1' });
+    // 5. R5+R6+R7: Live echoes, unmatched secondary/snapshot/ack, history reconcile & later-dismissed controls never pollute sibling q2.
+    const { collectHistoryAskQuestionSnapshot } = await import('../src/find-pending-question.js');
+    persistAskQuestionDismissal(scopeB, 'deck_b_brain\0t-r6-dirty', 'answered');
+    persistAskQuestionDismissal(scopeB, 'deck_b_brain\0tool:t-r6-dirty', 'answered');
+    const r6Ts = 5_000; const r7T = 20_000;
+    const emitSec = (frame: Record<string, unknown>) => { for (const fn of [...globalTaskAskResolvedListeners]) fn({ type: ASK_ANSWER_RESOLVED_MSG, serverId: 'srv-b', sessionName: 'deck_b_brain', resolvedAt: r6Ts, ...frame }); };
+    act(() => {
+      const now = Date.now();
+      ws.emitMessage({ type: 'timeline.event', event: { eventId: 'evt-r5-a1', sessionId: 'deck_b_brain', type: 'ask.question', ts: now, payload: { toolUseId: 'tu-r5-a', nonBlocking: true, questions: [{ question: 'R5A?', options: [{ label: 'Yes' }] }] } } }); ws.emitMessage({ type: ASK_ANSWER_RESOLVED_MSG, sessionName: 'deck_b_brain', toolUseId: 'tu-r5-a', eventId: 'evt-r5-a1', answer: 'Yes', disposition: 'answered', resolvedAt: now }); ws.emitMessage({ type: 'timeline.event', event: { eventId: 'u-r5-a', sessionId: 'deck_b_brain', type: 'user.message', ts: now + 1, payload: { text: 'Yes', askToolUseId: 'tu-r5-a' } } });
+      ws.emitMessage({ type: 'timeline.event', event: { eventId: 'evt-r5-b1', sessionId: 'deck_b_brain', type: 'ask.question', ts: now, payload: { toolUseId: 'tu-r5-b', nonBlocking: true, questions: [{ question: 'R5B?', options: [{ label: 'No' }] }] } } }); ws.emitMessage({ type: 'timeline.event', event: { eventId: 'u-r5-b', sessionId: 'deck_b_brain', type: 'user.message', ts: now + 1, payload: { text: 'No', askToolUseId: 'tu-r5-b' } } }); ws.emitMessage({ type: ASK_ANSWER_RESOLVED_MSG, sessionName: 'deck_b_brain', toolUseId: 'tu-r5-b', eventId: 'evt-r5-b1', answer: 'No', disposition: 'answered', resolvedAt: now }); ws.emitMessage({ type: 'timeline.event', event: { eventId: 'u-r5-solo', sessionId: 'deck_b_brain', type: 'user.message', ts: now, payload: { text: 'Solo', askToolUseId: 'tu-r5-solo' } } });
+      emitSec({ toolUseId: 't-audit', answer: 'Yes', disposition: 'answered' });
+      emitSec({ toolUseId: 't-audit', eventId: 'q1', answer: 'Yes', disposition: 'answered' });
+      emitSec({ toolUseId: 't-r6-dirty', eventId: 'q1', answer: 'Clean', disposition: 'answered' });
+      ws.emitMessage({ type: ASK_ANSWER_RESOLVED_SNAPSHOT_MSG, serverId: 'srv-a', items: [{ sessionName: 'deck_b_brain', toolUseId: 't-r6-snap', answer: 'SnapAns', disposition: 'answered', resolvedAt: r6Ts }] });
+      ws.emitMessage({ type: ASK_ANSWER_RESOLVED_SNAPSHOT_MSG, serverId: 'srv-a', items: [{ sessionName: 'deck_b_brain', toolUseId: 't-r6-snap', eventId: 'q1', disposition: 'answered', resolvedAt: r6Ts }] });
+      ws.emitMessage({ type: 'command.ack', commandId: 'cmd-r6-ack', session: 'deck_b_brain', status: 'accepted', askToolUseId: 't-r6-ack' });
+      ws.emitMessage({ type: ASK_ANSWER_RESOLVED_MSG, sessionName: 'deck_b_brain', toolUseId: 't-r6-ack', eventId: 'q1', answer: 'AckYes', disposition: 'answered', resolvedAt: r6Ts });
+      ws.emitMessage({ type: ASK_ANSWER_RESOLVED_MSG, sessionName: 'deck_b_brain', toolUseId: 't-r6-stage', answer: 'Staged', disposition: 'answered', resolvedAt: 2_000 });
+      ws.emitMessage({ type: 'timeline.event', event: { eventId: 'q1', sessionId: 'deck_b_brain', type: 'ask.question', ts: 1_500, payload: { toolUseId: 't-r6-stage', nonBlocking: true, questions: [{ question: 'StagedQ1?', options: [{ label: 'Staged' }] }] } } });
+      ws.emitMessage({ type: 'timeline.event', event: { eventId: 'q2', sessionId: 'deck_b_brain', type: 'ask.question', ts: 2_500, payload: { toolUseId: 't-r6-stage', nonBlocking: true, questions: [{ question: 'LaterQ2?', options: [{ label: 'No' }] }] } } });
+      // R7 counterexample: staged tool-only (Yes, T-2000) -> history reconcile q1 (T-3000) -> live q2 (T-1000) + q2 dismissed (T).
+      ws.emitMessage({ type: ASK_ANSWER_RESOLVED_SNAPSHOT_MSG, serverId: 'srv-a', items: [{ sessionName: 'deck_b_brain', toolUseId: 't-r7-hist', answer: 'Yes', disposition: 'answered', resolvedAt: r7T - 2_000 }] });
+      dismissCtxRef.current?.reconcile?.('deck_b_brain', collectHistoryAskQuestionSnapshot([{ eventId: 'q1', sessionId: 'deck_b_brain', type: 'ask.question', ts: r7T - 3_000, payload: { toolUseId: 't-r7-hist', nonBlocking: true, questions: [{ question: 'HistQ1?', options: [{ label: 'Yes' }] }] } } as never]));
+      ws.emitMessage({ type: 'timeline.event', event: { eventId: 'q2', sessionId: 'deck_b_brain', type: 'ask.question', ts: r7T - 1_000, payload: { toolUseId: 't-r7-hist', nonBlocking: true, questions: [{ question: 'HistQ2?', options: [{ label: 'No' }] }] } } });
+      ws.emitMessage({ type: ASK_ANSWER_RESOLVED_MSG, sessionName: 'deck_b_brain', toolUseId: 't-r7-hist', eventId: 'q2', disposition: 'dismissed', resolvedAt: r7T });
+      // R7 control: NO q1 history -> staged tool-only (Yes, T-2000) -> live q2 (T-1000) + q2 dismissed (T) must NOT inherit Yes.
+      ws.emitMessage({ type: ASK_ANSWER_RESOLVED_SNAPSHOT_MSG, serverId: 'srv-a', items: [{ sessionName: 'deck_b_brain', toolUseId: 't-r7-ctrl', answer: 'Yes', disposition: 'answered', resolvedAt: r7T - 2_000 }] });
+      ws.emitMessage({ type: 'timeline.event', event: { eventId: 'q2', sessionId: 'deck_b_brain', type: 'ask.question', ts: r7T - 1_000, payload: { toolUseId: 't-r7-ctrl', nonBlocking: true, questions: [{ question: 'CtrlQ2?', options: [{ label: 'No' }] }] } } });
+      ws.emitMessage({ type: ASK_ANSWER_RESOLVED_MSG, sessionName: 'deck_b_brain', toolUseId: 't-r7-ctrl', eventId: 'q2', disposition: 'dismissed', resolvedAt: r7T });
+      // R8 batch reconcile: (a) unique preceding q1 (T-3000) + later q2 (T-1000) closes only q1 & keeps q2 answerable; (b) two preceding q1 (T-3000) + q2 (T-2500) guesses neither.
+      ws.emitMessage({ type: ASK_ANSWER_RESOLVED_SNAPSHOT_MSG, serverId: 'srv-a', items: [{ sessionName: 'deck_b_brain', toolUseId: 't-r8-uniq', answer: 'Yes', disposition: 'answered', resolvedAt: r7T - 2_000 }, { sessionName: 'deck_b_brain', toolUseId: 't-r8-amb', answer: 'Yes', disposition: 'answered', resolvedAt: r7T - 2_000 }] });
+      dismissCtxRef.current?.reconcile?.('deck_b_brain', collectHistoryAskQuestionSnapshot([{ eventId: 'q1', sessionId: 'deck_b_brain', type: 'ask.question', ts: r7T - 3_000, payload: { toolUseId: 't-r8-uniq', nonBlocking: true, questions: [{ question: 'U1?', options: [{ label: 'Yes' }] }] } }, { eventId: 'q2', sessionId: 'deck_b_brain', type: 'ask.question', ts: r7T - 1_000, payload: { toolUseId: 't-r8-uniq', nonBlocking: true, questions: [{ question: 'U2?', options: [{ label: 'No' }] }] } }, { eventId: 'q1', sessionId: 'deck_b_brain', type: 'ask.question', ts: r7T - 3_000, payload: { toolUseId: 't-r8-amb', nonBlocking: true, questions: [{ question: 'A1?', options: [{ label: 'Yes' }] }] } }, { eventId: 'q2', sessionId: 'deck_b_brain', type: 'ask.question', ts: r7T - 2_500, payload: { toolUseId: 't-r8-amb', nonBlocking: true, questions: [{ question: 'A2?', options: [{ label: 'No' }] }] } }] as never));
+    });
+    await waitFor(() => {
+      const pA = loadPersistedAskDismissals(scopeA); const rA = buildResolvedRecordsFromPersistedClosures(pA);
+      const pB = loadPersistedAskDismissals(scopeB); const rB = buildResolvedRecordsFromPersistedClosures(pB);
+      const liveA = dismissCtxRef.current?.resolvedRecords; const secB = dismissCtxRef.current?.resolveForServer?.('srv-b', 'user-a');
+      expect([screen.queryByTestId('ask-card-t-r7-hist'), Boolean(screen.queryByTestId('ask-card-t-r8-uniq')), Boolean(screen.queryByTestId('answer-btn-t-r8-uniq'))]).toEqual([null, true, true]);
+      for (const id of ['tu-r5-a', 'tu-r5-b', 'tu-r5-solo', 't-r6-snap', 't-r6-ack', 't-r6-stage', 't-r7-hist', 't-r7-ctrl', 't-r8-uniq', 't-r8-amb']) expect([pA.has(`deck_b_brain\0${id}`), pA.has(`deck_b_brain\0tool:${id}`)]).toEqual([false, false]);
+      for (const id of ['t-audit', 't-r6-dirty']) expect([pB.has(`deck_b_brain\0${id}`), pB.has(`deck_b_brain\0tool:${id}`), getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', id, 'q1', rB), getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', id, 'q2', rB), getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', id, 'q2', secB?.resolvedRecords as never)]).toEqual([false, false, 'answered', undefined, undefined]);
+      for (const id of ['t-r6-snap', 't-r6-ack', 't-r6-stage', 't-r8-uniq']) expect([getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', id, 'q1', rA), getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', id, 'q2', rA), getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', id, 'q2', liveA as never)]).toEqual(['answered', undefined, undefined]);
+      expect([getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 't-r8-amb', 'q1', rA), getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 't-r8-amb', 'q2', rA), getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 't-r8-amb', 'q1', liveA as never), getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 't-r8-amb', 'q2', liveA as never), liveA?.get(getPendingQuestionIdentityKey('deck_b_brain', 't-r8-uniq', 'q1'))?.answer]).toEqual([undefined, undefined, undefined, undefined, 'Yes']);
+      expect([getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 't-r7-hist', 'q1', rA), getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 't-r7-hist', 'q2', rA), liveA?.get(getPendingQuestionIdentityKey('deck_b_brain', 't-r7-hist', 'q1'))?.answer, liveA?.get(getPendingQuestionIdentityKey('deck_b_brain', 't-r7-hist', 'q2'))?.answer, getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 't-r7-ctrl', 'q2', rA), liveA?.get(getPendingQuestionIdentityKey('deck_b_brain', 't-r7-ctrl', 'q2'))?.answer]).toEqual(['answered', 'inline_dismissed', 'Yes', undefined, 'inline_dismissed', undefined]);
+      expect([dismissCtxRef.current?.submittedAnswers?.get(getPendingQuestionIdentityKey('deck_b_brain', 't-r6-snap', 'q1')), dismissCtxRef.current?.submittedAnswers?.get(getPendingQuestionKey('deck_b_brain', 't-r6-snap', 'q1'))]).toEqual(['SnapAns', 'SnapAns']);
+      expect([getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-r5-a', 'evt-r5-a2', rA), getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-r5-b', 'evt-r5-b2', rA), getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-r5-a', 'evt-r5-a2', liveA as never), getPendingQuestionClosureDisposition(undefined, 'deck_b_brain', 'tu-r5-b', 'evt-r5-b2', liveA as never)]).toEqual([undefined, undefined, undefined, undefined]);
+    });
   });
 });

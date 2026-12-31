@@ -1739,7 +1739,7 @@ describe('useTimeline window-isolated cache bounds', () => {
     expect(localStorage.getItem(snapshotKey)).toBeNull();
 
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(749);
+      await vi.advanceTimersByTimeAsync(9_999);
     });
     expect(localStorage.getItem(snapshotKey)).toBeNull();
 
@@ -1778,7 +1778,7 @@ describe('useTimeline window-isolated cache bounds', () => {
     }));
 
     __setTimelineCacheForTests(cacheKey, [...conversation, ...signals]);
-    await act(async () => { await vi.advanceTimersByTimeAsync(750); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
 
     const snapshot = JSON.parse(localStorage.getItem(snapshotKey) ?? '[]') as TimelineEvent[];
     expect(snapshot.map((event) => event.eventId)).toEqual(conversation.map((event) => event.eventId));
@@ -1807,7 +1807,7 @@ describe('useTimeline window-isolated cache bounds', () => {
     }));
 
     __setTimelineCacheForTests(cacheKey, [...textEvents, ...toolEvents]);
-    await act(async () => { await vi.advanceTimersByTimeAsync(750); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
 
     const stored = localStorage.getItem(snapshotKey);
     expect(stored).toBeTruthy();
@@ -1842,7 +1842,7 @@ describe('useTimeline window-isolated cache bounds', () => {
     };
 
     __setTimelineCacheForTests(cacheKey, [...hugeText, tool]);
-    await act(async () => { await vi.advanceTimersByTimeAsync(750); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
 
     const snapshot = JSON.parse(sessionStorage.getItem(`rcc_timeline_snapshot:${cacheKey}`) ?? '[]') as TimelineEvent[];
     const text = snapshot.find((event) => event.type === 'assistant.text');
@@ -1867,7 +1867,7 @@ describe('useTimeline window-isolated cache bounds', () => {
     });
     try {
       __setTimelineCacheForTests(cacheKey, [{ ...event!, payload: { text: rawText } }]);
-      await act(async () => { await vi.advanceTimersByTimeAsync(750); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
     } finally {
       spy.mockRestore();
     }
@@ -1891,7 +1891,7 @@ describe('useTimeline window-isolated cache bounds', () => {
     });
     try {
       __setTimelineCacheForTests(cacheKey, [oversized]);
-      await act(async () => { await vi.advanceTimersByTimeAsync(750); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
     } finally { spy.mockRestore(); }
     expect(fullCopies).toBe(0);
     const stored = JSON.parse(sessionStorage.getItem(`rcc_timeline_snapshot:${cacheKey}`) ?? '[]');
@@ -1916,7 +1916,7 @@ describe('useTimeline window-isolated cache bounds', () => {
     });
     try {
       __setTimelineCacheForTests(cacheKey, events);
-      await act(async () => { await vi.advanceTimersByTimeAsync(750); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
     } finally { jsonSpy.mockRestore(); storageSpy.mockRestore(); }
     expect(fullCopies).toBe(events.length);
     expect(JSON.parse(sessionStorage.getItem(`rcc_timeline_snapshot:${cacheKey}`) ?? '[]')).toEqual(events);
@@ -1934,7 +1934,7 @@ describe('useTimeline window-isolated cache bounds', () => {
     }));
 
     __setTimelineCacheForTests(cacheKey, events);
-    await act(async () => { await vi.advanceTimersByTimeAsync(750); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
 
     const stored = localStorage.getItem(snapshotKey);
     expect(stored).toBeTruthy();
@@ -1964,7 +1964,7 @@ describe('useTimeline window-isolated cache bounds', () => {
     }, serverId);
 
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(750);
+      await vi.advanceTimersByTimeAsync(10_000);
     });
     const initialSnapshot = localStorage.getItem(snapshotKey);
     expect(initialSnapshot).toBeTruthy();
@@ -2019,7 +2019,7 @@ describe('useTimeline window-isolated cache bounds', () => {
         payload: { text: 'stable' },
       }, serverId);
     }
-    await act(async () => { await vi.advanceTimersByTimeAsync(750); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
     expect(localStorage.getItem(stableKey)).toBeTruthy();
     expect(localStorage.getItem(streamingKey)).toBeTruthy();
 
@@ -4913,7 +4913,7 @@ describe('useTimeline window-isolated cache bounds', () => {
             payload: { text: `msg-${i}` },
           },
         ]);
-        await act(async () => { await vi.advanceTimersByTimeAsync(800); });
+        await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
       }
       const snapshotKeys: string[] = [];
       for (let i = 0; i < localStorage.length; i += 1) {

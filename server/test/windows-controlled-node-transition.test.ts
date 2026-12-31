@@ -1846,6 +1846,18 @@ describe('Windows controlled-node transitional version routing and fail-closed g
     let failNextOfflineStatusWrite = false;
     let holdRemoteDesktopContextQuery: Promise<void> | null = null;
     let holdNextHeartbeatWrite: Promise<void> | null = null;
+    let onNextHeartbeatWriteHeld: ((ts: number | null) => void) | null = null;
+    let onNextHeartbeatWriteFailed: (() => void) | null = null;
+    let onNextOfflineWriteFailed: (() => void) | null = null;
+    const waitForCondition = async (predicate: () => boolean, label: string, timeoutMs = 5_000): Promise<void> => {
+      const deadline = Date.now() + timeoutMs;
+      while (!predicate()) {
+        if (Date.now() >= deadline) {
+          throw new Error(`Timed out after ${timeoutMs}ms waiting for: ${label}`);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+    };
 
     const rows = [
       {
@@ -1907,6 +1919,9 @@ describe('Windows controlled-node transitional version routing and fail-closed g
         if (sql.includes('UPDATE servers SET status = $1')) {
           if (failNextOfflineStatusWrite) {
             failNextOfflineStatusWrite = false;
+            const cb = onNextOfflineWriteFailed;
+            onNextOfflineWriteFailed = null;
+            cb?.();
             throw new Error('transient_offline_status_failure');
           }
           const status = params[0];
@@ -1924,10 +1939,16 @@ describe('Windows controlled-node transitional version routing and fail-closed g
           if (holdNextHeartbeatWrite) {
             const gate = holdNextHeartbeatWrite;
             holdNextHeartbeatWrite = null;
+            const cb = onNextHeartbeatWriteHeld;
+            onNextHeartbeatWriteHeld = null;
+            cb?.(typeof params[0] === 'number' ? params[0] : null);
             await gate;
           }
           if (failNextDbWrite) {
             failNextDbWrite = false;
+            const cb = onNextHeartbeatWriteFailed;
+            onNextHeartbeatWriteFailed = null;
+            cb?.();
             throw new Error('transient_db_write_failure');
           }
           if (zeroRowNextDbWrite) {
@@ -2153,7 +2174,7 @@ describe('Windows controlled-node transitional version routing and fail-closed g
     // Just-disconnected before offline DB write completes: cross-pod still sees online + prior-gen -> 503.
     // Once close completes and marks offline + clears controlled_transition_auth_generation -> fail closed to transitional 0.2.0.
     wsWinRetry.emit('close');
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    await waitForCondition(() => winStatus === 'offline' && winAuthGen === null, 'failed-auth disconnect cleanup');
     expect(winRetryBridge.isControlledNodeTransitionVersionUnproven()).toBe(true);
     expect(winStatus).toBe('offline');
     expect(winAuthGen).toBeNull();
@@ -2225,7 +2246,7 @@ describe('Windows controlled-node transitional version routing and fail-closed g
 
     // After WS close commits offline + clears auth generation, falls back safely to transitional 0.2.0.
     wsWinZeroRow.emit('close');
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    await waitForCondition(() => winStatus === 'offline' && winAuthGen === null, 'zero-row disconnect cleanup');
     expect(winZeroRowBridge.isControlledNodeTransitionVersionUnproven()).toBe(true);
     expect(winStatus).toBe('offline');
     expect(winAuthGen).toBeNull();
@@ -2260,7 +2281,11 @@ describe('Windows controlled-node transitional version routing and fail-closed g
 
     // Next heartbeat retries clear, sets winDbVer = null, and immediately triggers Step 1 upgrade to 0.2.0!
     wsWinRecover.emit('message', Buffer.from(JSON.stringify({ type: 'heartbeat' })));
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    await waitForCondition(
+      () => winDbVer === null && winAuthGen === null && !winRecoverBridge.isControlledNodeTransitionVersionUnproven()
+        && wsWinRecover.sentMessages().some((m) => m.type === 'daemon.upgrade'),
+      'heartbeat retry clear and Step 1 upgrade',
+    );
     expect(winDbVer).toBeNull();
     expect(winAuthGen).toBeNull();
     expect(winRecoverBridge.isControlledNodeTransitionVersionUnproven()).toBe(false);
@@ -2328,9 +2353,13 @@ describe('Windows controlled-node transitional version routing and fail-closed g
     }
 
     // Just disconnected before updateServerStatus('offline') writes (transient offline status failure leaves status='online' & active gen) -> cross-pod & local disconnected BOTH return 503.
+    const offlineWriteFailed = new Promise<void>((resolve) => {
+      onNextOfflineWriteFailed = resolve;
+    });
     failNextOfflineStatusWrite = true;
     wsWinVerified.emit('close');
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    await offlineWriteFailed;
+    await new Promise((resolve) => setImmediate(resolve));
     expect(winStatus).toBe('online');
     expect(typeof winAuthGen).toBe('string');
     const localDisconnectedBeforeOfflineWriteRes = await app.request(
@@ -2405,9 +2434,12 @@ describe('Windows controlled-node transitional version routing and fail-closed g
     }
 
     // Release context gate -> enters authHeartbeatPersist (DB write still held in flight): GET & HEAD still return 503!
+    const prePersistWriteHeld = new Promise<void>((resolve) => {
+      onNextHeartbeatWriteHeld = () => resolve();
+    });
     releaseContextGate();
     holdRemoteDesktopContextQuery = null;
-    await new Promise((resolve) => setTimeout(resolve, 15));
+    await prePersistWriteHeld;
     expect(winWindowBridge.isDaemonConnected()).toBe(true);
     expect(winWindowBridge.isControlledNodeTransitionVersionConfirmed()).toBe(false);
     expect(winDbVer).toBe('0.1.0');
@@ -2441,9 +2473,16 @@ describe('Windows controlled-node transitional version routing and fail-closed g
 
     // 2) Version-changing heartbeat DB write failures:
     // (i) Confirmed '0.2.0' receives heartbeat changing version to '0.1.9', DB write fails -> loses positive confirmation -> 503 (never 0.3.0)!
+    const hbDowngradeWriteFailed = new Promise<void>((resolve) => {
+      onNextHeartbeatWriteFailed = resolve;
+    });
     failNextDbWrite = true;
     wsWinWindow.emit('message', Buffer.from(JSON.stringify({ type: 'heartbeat', daemonVersion: '0.1.9' })));
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    await hbDowngradeWriteFailed;
+    await waitForCondition(
+      () => winWindowBridge.getDaemonVersion() === '0.1.9' && !winWindowBridge.isControlledNodeTransitionVersionConfirmed(),
+      'heartbeat downgrade write failure handling',
+    );
     expect(winWindowBridge.getDaemonVersion()).toBe('0.1.9');
     expect(winWindowBridge.isControlledNodeTransitionVersionConfirmed()).toBe(false);
     expect(winDbVer).toBe('0.2.0');
@@ -2460,7 +2499,10 @@ describe('Windows controlled-node transitional version routing and fail-closed g
     }
     // Subsequent heartbeat retry persists '0.1.9' & clears auth gen -> confirmed, serves transitional 0.2.0!
     wsWinWindow.emit('message', Buffer.from(JSON.stringify({ type: 'heartbeat' })));
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    await waitForCondition(
+      () => winDbVer === '0.1.9' && winAuthGen === null && winWindowBridge.isControlledNodeTransitionVersionConfirmed(),
+      'heartbeat downgrade recovery commit',
+    );
     expect(winDbVer).toBe('0.1.9');
     expect(winAuthGen).toBeNull();
     expect(winWindowBridge.isControlledNodeTransitionVersionConfirmed()).toBe(true);
@@ -2473,9 +2515,16 @@ describe('Windows controlled-node transitional version routing and fail-closed g
     await hbDowngradeRecoveredRes.arrayBuffer();
 
     // (ii) Confirmed '0.1.9' receives heartbeat changing version to '0.2.1', DB write fails -> 503 (never 0.3.0 until '0.2.1' commits)!
+    const hbUpgradeWriteFailed = new Promise<void>((resolve) => {
+      onNextHeartbeatWriteFailed = resolve;
+    });
     failNextDbWrite = true;
     wsWinWindow.emit('message', Buffer.from(JSON.stringify({ type: 'heartbeat', daemonVersion: '0.2.1' })));
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    await hbUpgradeWriteFailed;
+    await waitForCondition(
+      () => winWindowBridge.getDaemonVersion() === '0.2.1' && !winWindowBridge.isControlledNodeTransitionVersionConfirmed(),
+      'heartbeat upgrade write failure handling',
+    );
     expect(winWindowBridge.getDaemonVersion()).toBe('0.2.1');
     expect(winWindowBridge.isControlledNodeTransitionVersionConfirmed()).toBe(false);
     expect(winDbVer).toBe('0.1.9');
@@ -2492,7 +2541,10 @@ describe('Windows controlled-node transitional version routing and fail-closed g
     }
     // Retry heartbeat commits '0.2.1' & auth generation -> confirmed, GET & HEAD serve latest 0.3.0!
     wsWinWindow.emit('message', Buffer.from(JSON.stringify({ type: 'heartbeat' })));
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    await waitForCondition(
+      () => winDbVer === '0.2.1' && typeof winAuthGen === 'string' && winWindowBridge.isControlledNodeTransitionVersionConfirmed(),
+      'heartbeat upgrade recovery commit',
+    );
     expect(winDbVer).toBe('0.2.1');
     expect(typeof winAuthGen).toBe('string');
     expect(winWindowBridge.isControlledNodeTransitionVersionConfirmed()).toBe(true);
@@ -2522,8 +2574,28 @@ describe('Windows controlled-node transitional version routing and fail-closed g
       holdNextHeartbeatWrite = new Promise<void>((resolve) => {
         releaseInterleavedAuthWrite = resolve;
       });
+      const authWriteHeld = new Promise<number | null>((resolve) => {
+        onNextHeartbeatWriteHeld = resolve;
+      });
       const interleaveBridge = WsBridge.get(winId);
       bridgesToCleanup.push(interleaveBridge);
+      let resolveHbAvailability!: () => void;
+      const hbAvailabilitySynced = new Promise<void>((resolve) => {
+        resolveHbAvailability = resolve;
+      });
+      const origSyncAvailability = interleaveBridge.syncControlledNodeArtifactAvailability.bind(interleaveBridge);
+      const syncAvailabilitySpy = vi
+        .spyOn(interleaveBridge, 'syncControlledNodeArtifactAvailability')
+        .mockImplementation((availability) => {
+          origSyncAvailability(availability);
+          if (
+            availability.available
+            && availability.targetVersion === expectedTarget
+            && winDbVer === hbVer
+          ) {
+            resolveHbAvailability();
+          }
+        });
       const wsInterleave = new MockWs();
       interleaveBridge.handleDaemonConnection(wsInterleave as never, mockDb, wsEnv);
       wsInterleave.emit('message', Buffer.from(JSON.stringify({
@@ -2533,14 +2605,26 @@ describe('Windows controlled-node transitional version routing and fail-closed g
         daemonVersion: authVer,
         capabilities: [CONTROLLED_NODE_SAFE_SELF_UPGRADE_CAPABILITY],
       })));
-      // Wait until auth(A) enters authHeartbeatPersist (blocked on holdNextHeartbeatWrite, authPromise still pending).
-      await new Promise((resolve) => setTimeout(resolve, 20));
-      expect(interleaveBridge.isDaemonConnected()).toBe(true);
-      expect(interleaveBridge.isControlledNodeTransitionVersionConfirmed()).toBe(false);
+      // Deterministically wait until auth(A) enters authHeartbeatPersist (blocked on holdNextHeartbeatWrite).
+      try {
+        const authWriteTs = await authWriteHeld;
+        expect(interleaveBridge.isDaemonConnected()).toBe(true);
+        expect(interleaveBridge.isControlledNodeTransitionVersionConfirmed()).toBe(false);
 
-      // Early heartbeat with version B commits DB (with newer timestamp > auth's timestamp) during authPromise.
-      wsInterleave.emit('message', Buffer.from(JSON.stringify({ type: 'heartbeat', daemonVersion: hbVer })));
-      await new Promise((resolve) => setTimeout(resolve, 25));
+        // Ensure heartbeat(B) receives a strictly newer timestamp (> auth's timestamp) without relying on a 20ms sleep.
+        if (authWriteTs !== null) {
+          while (Date.now() <= authWriteTs) {
+            await new Promise((resolve) => setTimeout(resolve, 1));
+          }
+        }
+
+        // Early heartbeat with version B commits DB during authPromise; wait until its async artifact
+        // availability resolution also settles before switching to fake timers and releasing auth(A).
+        wsInterleave.emit('message', Buffer.from(JSON.stringify({ type: 'heartbeat', daemonVersion: hbVer })));
+        await hbAvailabilitySynced;
+      } finally {
+        syncAvailabilitySpy.mockRestore();
+      }
       expect(winDbVer).toBe(hbVer);
       expect(interleaveBridge.isControlledNodeTransitionVersionConfirmed()).toBe(true);
       // No WS daemon.upgrade may be emitted before authPromise finishes.
@@ -2549,10 +2633,13 @@ describe('Windows controlled-node transitional version routing and fail-closed g
       // Now switch to fake timers, release auth(A)'s suspended DB write (which yields 0 rows because hbVer is newer),
       // await post-auth completion, advance stagger timer, and verify B's exact target is dispatched!
       vi.useFakeTimers();
-      releaseInterleavedAuthWrite();
-      await waitForPostAuthUpgradeArmed(interleaveBridge);
-      await vi.advanceTimersByTimeAsync(controlledNodeUpgradeStaggerMs(winId) + 30);
-      vi.useRealTimers();
+      try {
+        releaseInterleavedAuthWrite();
+        await waitForPostAuthUpgradeArmed(interleaveBridge);
+        await vi.advanceTimersByTimeAsync(controlledNodeUpgradeStaggerMs(winId) + 30);
+      } finally {
+        vi.useRealTimers();
+      }
       expect(winDbVer).toBe(hbVer);
       expect(interleaveBridge.isControlledNodeTransitionVersionConfirmed()).toBe(true);
       const interleavedUpgrades = wsInterleave.sentMessages().filter((m) => m.type === 'daemon.upgrade');

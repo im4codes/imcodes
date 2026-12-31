@@ -39,6 +39,7 @@ import { createSendDispatchId, deterministicSendMessageId } from '../../shared/s
 import { getSession as defaultGetSession, type SessionRecord } from '../store/session-store.js';
 import logger from '../util/logger.js';
 import { hasPotentialLocalAttachmentRefs, relayCollabSendAttachments } from './collab-attachment-relay.js';
+import { collabSendMessage as clientCollabSendMessage, type CollabSendParams } from './collab-client.js';
 import type { finalizeDirectUploadedFile } from './file-transfer-handler.js';
 import type {
   fetchFileFromMachine as clientFetchFileFromMachine,
@@ -90,6 +91,7 @@ export interface QuickCollabDaemonDeps {
   ) => unknown;
   loadCredential?: () => Promise<DaemonCredential | null>;
   sendFileToMachine?: typeof clientSendFileToMachine;
+  sendCollabFollowUp?: (params: CollabSendParams) => Promise<unknown>;
   fetchFileFromMachine?: typeof clientFetchFileFromMachine;
   finalizeInboundUpload?: typeof finalizeDirectUploadedFile;
   prepareInboundDestination?: (safeName: string, storageId: string) => Promise<string>;
@@ -126,6 +128,27 @@ const activeMirrorsBySession = new Map<string, PendingMirrorEntry[]>();
 const transportManagedSessions = new Set<string>();
 // Bounded retry queue for completed /mirror-reply POSTs that hit transient 5xx/timeout/network failures.
 const pendingMirrorReplyRetries = new Map<string, PendingMirrorReplyRetry>();
+// Per-messageId delivery barrier so async background attachment follow-ups wait
+// until the main /mirror-reply is confirmed (and abort on terminal failure/expiry).
+const mirrorReplyBarriers = new Map<string, { promise: Promise<boolean>; resolve: (ok: boolean) => void; settled: boolean }>();
+
+function getOrCreateMirrorReplyBarrier(messageId: string): { promise: Promise<boolean>; resolve: (ok: boolean) => void; settled: boolean } {
+  const existing = mirrorReplyBarriers.get(messageId);
+  if (existing) return existing;
+  let resolve!: (ok: boolean) => void;
+  const promise = new Promise<boolean>((r) => { resolve = r; });
+  const entry = { promise, resolve, settled: false };
+  mirrorReplyBarriers.set(messageId, entry);
+  return entry;
+}
+
+function settleMirrorReplyBarrier(messageId: string, ok: boolean): void {
+  const barrier = mirrorReplyBarriers.get(messageId);
+  if (!barrier || barrier.settled) return;
+  barrier.settled = true;
+  mirrorReplyBarriers.delete(messageId);
+  barrier.resolve(ok);
+}
 
 function clearMirrorReplyRetry(messageId: string): void {
   const existing = pendingMirrorReplyRetries.get(messageId);
@@ -139,6 +162,9 @@ function clearAllMirrorReplyRetries(): void {
     if (entry.timer) clearTimeout(entry.timer);
   }
   pendingMirrorReplyRetries.clear();
+  for (const id of [...mirrorReplyBarriers.keys()]) {
+    settleMirrorReplyBarrier(id, false);
+  }
 }
 
 function pruneMirrorReplyRetries(now: number): void {
@@ -146,12 +172,14 @@ function pruneMirrorReplyRetries(now: number): void {
     if (retry.entry.expiresAt <= now) {
       if (retry.timer) clearTimeout(retry.timer);
       pendingMirrorReplyRetries.delete(id);
+      settleMirrorReplyBarrier(id, false);
     }
   }
   while (pendingMirrorReplyRetries.size > QUICK_COLLAB_LIMITS.MAX_PENDING_MIRRORS) {
     const oldest = pendingMirrorReplyRetries.keys().next().value;
     if (oldest === undefined) break;
     clearMirrorReplyRetry(oldest);
+    settleMirrorReplyBarrier(oldest, false);
   }
 }
 
@@ -693,11 +721,13 @@ function scheduleMirrorReplyRetry(
   const delays = deps?.mirrorRetryDelaysMs ?? MIRROR_REPLY_RETRY_DELAYS_MS;
   if (attempt >= delays.length || now >= entry.expiresAt) {
     clearMirrorReplyRetry(entry.messageId);
+    settleMirrorReplyBarrier(entry.messageId, false);
     return;
   }
   const delayMs = Math.max(0, delays[attempt]!);
   if (now + delayMs >= entry.expiresAt) {
     clearMirrorReplyRetry(entry.messageId);
+    settleMirrorReplyBarrier(entry.messageId, false);
     return;
   }
   clearMirrorReplyRetry(entry.messageId);
@@ -723,6 +753,7 @@ async function sendMirrorReplyAsync(
   const now = (deps?.now ?? Date.now)();
   if (now >= entry.expiresAt) {
     clearMirrorReplyRetry(entry.messageId);
+    settleMirrorReplyBarrier(entry.messageId, false);
     return false;
   }
   let outboundReplyText = trimmed;
@@ -732,7 +763,15 @@ async function sendMirrorReplyAsync(
     && (!entry.targetServerId || entry.originServerId !== entry.targetServerId)
     && hasPotentialLocalAttachmentRefs(outboundReplyText)
   ) {
+    const mirrorBarrier = getOrCreateMirrorReplyBarrier(entry.messageId);
     try {
+      const sendFollowUpFn = deps?.sendCollabFollowUp ?? ((params: CollabSendParams) =>
+        clientCollabSendMessage(params, {
+          loadCredential: deps?.loadCredential ?? loadDaemonCredential,
+          fetchImpl: deps?.fetchImpl,
+          loadSharedMachineAuthority: deps?.loadSharedMachineAuthority,
+          refreshSharedMachineAuthority: deps?.refreshSharedMachineAuthority,
+        }));
       const relayRes = await relayCollabSendAttachments({
         targetServer: entry.originServerId,
         targetServerId: entry.originServerId,
@@ -744,6 +783,18 @@ async function sendMirrorReplyAsync(
         allowedFileCheck: deps?.allowedFileCheck,
         loadSharedMachineAuthority: deps?.loadSharedMachineAuthority,
         refreshSharedMachineAuthority: deps?.refreshSharedMachineAuthority,
+        deliverAsyncFollowUp: async (followUpMessage, resolvedTargetServerId) => {
+          const mirrorOk = await mirrorBarrier.promise;
+          if (!mirrorOk) return;
+          await sendFollowUpFn({
+            targetServer: resolvedTargetServerId,
+            targetServerId: resolvedTargetServerId,
+            targetSession: entry.originSessionKey,
+            fromSession: entry.targetSessionKey,
+            correlationId: entry.correlationId,
+            message: followUpMessage,
+          });
+        },
       });
       outboundReplyText = relayRes.message;
       if (relayRes.failed.length > 0) {
@@ -775,11 +826,13 @@ async function sendMirrorReplyAsync(
   );
   if (res.ok) {
     clearMirrorReplyRetry(entry.messageId);
+    settleMirrorReplyBarrier(entry.messageId, true);
     return true;
   }
   if (!isRetryableMirrorReplyStatus(res.status)) {
     // Terminal response (409 already-used duplicate, 410 expired, 404, 400/401/403, or unbound): stop retrying.
     clearMirrorReplyRetry(entry.messageId);
+    settleMirrorReplyBarrier(entry.messageId, false);
     return false;
   }
   // Cache already-rewritten text across retries so attachments are never transferred twice.

@@ -1,16 +1,23 @@
 import { sendSessionViaHttp } from './api.js';
 import { normalizeRelayOrigin } from './multi-relay.js';
+import { isTerminalSessionSendError } from './util/send-error-classification.js';
 import type { WsClient } from './ws-client.js';
 import { doesWsMatchTarget } from './ws-target-guard.js';
 
 export type SessionSendClient = Pick<WsClient, 'sendSessionCommand'>
-  & Partial<Pick<WsClient, 'sendSessionCommandUrgent' | 'getExplicitAccountUserId' | 'targetsServer' | 'getExternalRelayOrigin'>>;
+  & Partial<Pick<WsClient, 'sendSessionCommandUrgent' | 'getExplicitAccountUserId' | 'getAccountUserId' | 'targetsServer' | 'getExternalRelayOrigin'>>;
 
 export interface DispatchSessionSendOptions {
   /** Expected external relay origin (`null` for primary relay). */
   externalRelayOrigin?: string | null;
   /** Explicit companion account scope for HTTP fallback when `ws` is absent. */
   accountUserId?: string | null;
+  /**
+   * When supplied, transient connectivity/offline HTTP fallback errors are
+   * routed here instead of `onHttpFailure`, keeping genuine terminal errors
+   * (400/401/403/404/413/422, target mismatch) on `onHttpFailure`.
+   */
+  onTransientHttpFailure?: (err: unknown) => void;
 }
 
 /**
@@ -22,14 +29,22 @@ export function sendSessionViaHttpOptionalScope(
   payload: Record<string, unknown>,
   explicitAccountUserId: string | null | undefined,
   externalRelayOrigin?: string | null,
+  signal?: AbortSignal,
 ): Promise<void> {
   const normalizedRelay = externalRelayOrigin ? normalizeRelayOrigin(externalRelayOrigin) : null;
   if (normalizedRelay) {
-    return sendSessionViaHttp(serverId, payload, { externalRelayOrigin: normalizedRelay });
+    return sendSessionViaHttp(serverId, payload, {
+      externalRelayOrigin: normalizedRelay,
+      ...(signal ? { signal } : {}),
+    });
   }
-  return explicitAccountUserId !== undefined
-    ? sendSessionViaHttp(serverId, payload, { accountUserId: explicitAccountUserId })
-    : sendSessionViaHttp(serverId, payload);
+  if (explicitAccountUserId !== undefined || signal) {
+    return sendSessionViaHttp(serverId, payload, {
+      ...(explicitAccountUserId !== undefined ? { accountUserId: explicitAccountUserId } : {}),
+      ...(signal ? { signal } : {}),
+    });
+  }
+  return sendSessionViaHttp(serverId, payload);
 }
 
 /**
@@ -49,6 +64,13 @@ export function dispatchSessionSend(
   const targetExternalRelayOrigin = options?.externalRelayOrigin !== undefined
     ? (options.externalRelayOrigin ? normalizeRelayOrigin(options.externalRelayOrigin) : null)
     : undefined;
+  const routeHttpFailure = (httpErr: unknown) => {
+    if (options?.onTransientHttpFailure && !isTerminalSessionSendError(httpErr)) {
+      options.onTransientHttpFailure(httpErr);
+      return;
+    }
+    onHttpFailure?.(httpErr);
+  };
   if (ws) {
     if (!doesWsMatchTarget(ws, serverId, targetExternalRelayOrigin)) {
       throw new Error('WebSocket target server mismatch');
@@ -64,7 +86,7 @@ export function dispatchSessionSend(
       }
       return 'ws';
     } catch (err) {
-      if (!serverId) throw err;
+      if (!serverId || isTerminalSessionSendError(err)) throw err;
       void sendSessionViaHttpOptionalScope(
         serverId,
         payload,
@@ -74,9 +96,7 @@ export function dispatchSessionSend(
         () => {
           onHttpSuccess?.();
         },
-        (httpErr) => {
-          onHttpFailure?.(httpErr);
-        },
+        routeHttpFailure,
       );
       return 'http';
     }
@@ -93,9 +113,7 @@ export function dispatchSessionSend(
     () => {
       onHttpSuccess?.();
     },
-    (httpErr) => {
-      onHttpFailure?.(httpErr);
-    },
+    routeHttpFailure,
   );
   return 'http';
 }

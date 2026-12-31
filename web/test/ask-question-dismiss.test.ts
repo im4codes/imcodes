@@ -5,16 +5,25 @@ import {
   ASK_QUESTION_DISMISS_STORAGE_KEY,
   MAX_PERSISTED_ASK_DISMISSALS,
   buildAskQuestionDismissScope,
+  buildResolvedRecordsFromPersistedClosures,
   clearPersistedAskDismissals,
-  shouldDismissBlockingQuestionOnUserMessage,
-  shouldDismissPendingQuestion,
+  findAskQuestionResolvedRecord,
+  getPendingQuestionClosureDisposition,
+  getPendingQuestionIdentityKey,
   getPendingQuestionKey,
   hasPendingQuestionIdentity,
+  hashAskQuestionEventIdSync,
   loadPersistedAskDismissals,
   loadPersistedBlockingAskSuppressions,
   persistAskQuestionDismissal,
   persistBlockingAskSuppression,
   removePersistedBlockingAskSuppression,
+  resolveLegacyToolOnlyAskTarget,
+  shouldDismissBlockingQuestionOnUserMessage,
+  shouldDismissPendingQuestion,
+  stripLegacyBareToolAliases,
+  upsertAskQuestionResolvedRecord,
+  upsertAskQuestionResolvedRecordByTrackKey,
   ASK_QUESTION_STALE_GRACE_MS,
 } from '../src/ask-question-dismiss.js';
 
@@ -243,6 +252,206 @@ describe('getPendingQuestionKey & hasPendingQuestionIdentity', () => {
       clearPersistedAskDismissals('u1');
       expect(loadPersistedBlockingAskSuppressions(scopeA).size).toBe(0);
       expect(loadPersistedBlockingAskSuppressions(scopeB).has(key)).toBe(true);
+    });
+  });
+
+  describe('strict event-aware resolvedRecords matching', () => {
+    it('matches event-only and oversized hash-only receipts onto dual-ID cards while isolating same-toolUseId different-eventId siblings', () => {
+      const hugeEventId = `evt_${'h'.repeat(600)}`;
+      const hugeHash = hashAskQuestionEventIdSync(hugeEventId);
+      let records = upsertAskQuestionResolvedRecord(undefined, {
+        sessionName: 'deck_s',
+        toolUseId: 'tu-1',
+        eventId: 'evt-q1',
+        answer: 'one',
+        disposition: 'answered',
+        authoritative: true,
+      }).map;
+      records = upsertAskQuestionResolvedRecord(records, {
+        sessionName: 'deck_s',
+        eventId: 'evt-only-q3',
+        answer: 'three',
+        disposition: 'answered',
+        authoritative: true,
+      }).map;
+      records = upsertAskQuestionResolvedRecord(records, {
+        sessionName: 'deck_s',
+        questionEventIdHash: hugeHash,
+        answer: 'huge',
+        disposition: 'answered',
+        authoritative: true,
+      }).map;
+      records = upsertAskQuestionResolvedRecord(records, {
+        sessionName: 'deck_s',
+        toolUseId: 'tu-legacy',
+        answer: 'legacy',
+        disposition: 'answered',
+      }).map;
+
+      // Exact dual-ID matches q1, NEVER leaks to q2
+      expect(findAskQuestionResolvedRecord(records, 'deck_s', 'tu-1', 'evt-q1')?.answer).toBe('one');
+      expect(findAskQuestionResolvedRecord(records, 'deck_s', 'tu-1', 'evt-q2')).toBeUndefined();
+      expect(getPendingQuestionClosureDisposition(undefined, 'deck_s', 'tu-1', 'evt-q2', records)).toBeUndefined();
+
+      // Event-only receipt matches dual-ID card with same eventId, NOT sibling
+      expect(findAskQuestionResolvedRecord(records, 'deck_s', 'tu-any', 'evt-only-q3')?.answer).toBe('three');
+      expect(findAskQuestionResolvedRecord(records, 'deck_s', 'tu-any', 'evt-only-q4')).toBeUndefined();
+
+      // Oversized hash-only receipt matches dual-ID oversized card, NOT short eventId or different oversized eventId
+      expect(findAskQuestionResolvedRecord(records, 'deck_s', 'tu-huge', hugeEventId)?.answer).toBe('huge');
+      expect(findAskQuestionResolvedRecord(records, 'deck_s', 'tu-huge', 'short-evt')).toBeUndefined();
+      expect(findAskQuestionResolvedRecord(records, 'deck_s', 'tu-huge', `evt_${'x'.repeat(600)}`)).toBeUndefined();
+
+      // Genuine tool-only legacy receipt still matches dual-ID card
+      expect(findAskQuestionResolvedRecord(records, 'deck_s', 'tu-legacy', 'evt-leg-1')?.answer).toBe('legacy');
+    });
+
+    it('round-trips alias-free canonical persisted keys across 200B, 201B, 512B, 513B, pipe delimiter, multibyte UTF-8, and long toolUseIds', () => {
+      const scope = buildAskQuestionDismissScope('user-rt', 'srv-rt')!;
+      const cases = [
+        { label: '200B eventId', toolUseId: 'tu-200', eventId: 'e'.repeat(200), siblingEventId: 'f'.repeat(200) },
+        { label: '201B eventId', toolUseId: 'tu-201', eventId: 'e'.repeat(201), siblingEventId: 'f'.repeat(201) },
+        { label: '512B eventId', toolUseId: 'tu-512', eventId: 'e'.repeat(512), siblingEventId: 'f'.repeat(512) },
+        { label: '513B eventId', toolUseId: 'tu-513', eventId: 'e'.repeat(513), siblingEventId: 'f'.repeat(513) },
+        { label: 'pipe delimiter eventId', toolUseId: 'tu-pipe', eventId: 'q|1', siblingEventId: 'q|2' },
+        { label: 'multibyte UTF-8 >200B eventId', toolUseId: 'tu-utf8', eventId: '测'.repeat(80), siblingEventId: '试'.repeat(80) },
+        { label: '201B toolUseId + eventId', toolUseId: 't'.repeat(201), eventId: 'evt-lt1', siblingToolUseId: 'u'.repeat(201) },
+        { label: '513B toolUseId + eventId', toolUseId: 't'.repeat(513), eventId: 'evt-lt2', siblingToolUseId: 'u'.repeat(513) },
+        { label: '513B toolUseId only (toolHash)', toolUseId: 'w'.repeat(513), eventId: undefined, siblingToolUseId: 'x'.repeat(513) },
+      ];
+
+      localStorage.removeItem(ASK_QUESTION_DISMISS_STORAGE_KEY);
+      for (const tc of cases) {
+        const key = getPendingQuestionIdentityKey('deck_rt', tc.toolUseId, tc.eventId);
+        expect(persistAskQuestionDismissal(scope, key, 'answered')).toBe(true);
+      }
+
+      const reloaded = buildResolvedRecordsFromPersistedClosures(loadPersistedAskDismissals(scope));
+      for (const tc of cases) {
+        expect(
+          getPendingQuestionClosureDisposition(undefined, 'deck_rt', tc.toolUseId, tc.eventId, reloaded),
+          tc.label,
+        ).toBe('answered');
+        if (tc.siblingEventId) {
+          expect(
+            getPendingQuestionClosureDisposition(undefined, 'deck_rt', tc.toolUseId, tc.siblingEventId, reloaded),
+            `${tc.label} sibling event`,
+          ).toBeUndefined();
+        }
+        if (tc.siblingToolUseId) {
+          expect(
+            getPendingQuestionClosureDisposition(undefined, 'deck_rt', tc.siblingToolUseId, tc.eventId, reloaded),
+            `${tc.label} sibling tool`,
+          ).toBeUndefined();
+        }
+      }
+      // Wire short-event vs foreign hash-only isolation remains strict.
+      const shortHash = hashAskQuestionEventIdSync('q-short');
+      const wireHashOnly = upsertAskQuestionResolvedRecord(undefined, {
+        sessionName: 'deck_rt',
+        questionEventIdHash: shortHash,
+        disposition: 'answered',
+      }).map;
+      expect(findAskQuestionResolvedRecord(wireHashOnly, 'deck_rt', 'tu-x', 'q-short')).toBeUndefined();
+    });
+
+    it('matches immediate local closures via upsertAskQuestionResolvedRecordByTrackKey before reload for pipe, 201B, 512B, 513B, and long toolUseIds', () => {
+      const cases = [
+        { toolUseId: 'tu-imm-pipe', eventId: 'q|1', siblingEventId: 'q|2' },
+        { toolUseId: 'tu-imm-201', eventId: 'e'.repeat(201), siblingEventId: 'f'.repeat(201) },
+        { toolUseId: 'tu-imm-512', eventId: 'e'.repeat(512), siblingEventId: 'f'.repeat(512) },
+        { toolUseId: 'tu-imm-513', eventId: 'e'.repeat(513), siblingEventId: 'f'.repeat(513) },
+        { toolUseId: 't'.repeat(201), eventId: 'evt-imm-lt', siblingToolUseId: 'u'.repeat(201) },
+        { toolUseId: 'w'.repeat(513), eventId: undefined, siblingToolUseId: 'x'.repeat(513) },
+      ];
+      let liveMap: Map<string, import('../src/ask-question-dismiss.js').AskQuestionResolvedRecord> | undefined;
+      for (const tc of cases) {
+        const key = getPendingQuestionIdentityKey('deck_imm', tc.toolUseId, tc.eventId);
+        const res = upsertAskQuestionResolvedRecordByTrackKey(liveMap, key, 'inline_dismissed');
+        expect(res.changed).toBe(true);
+        liveMap = res.map;
+        expect(getPendingQuestionClosureDisposition(undefined, 'deck_imm', tc.toolUseId, tc.eventId, liveMap)).toBe('inline_dismissed');
+        if (tc.siblingEventId) {
+          expect(getPendingQuestionClosureDisposition(undefined, 'deck_imm', tc.toolUseId, tc.siblingEventId, liveMap)).toBeUndefined();
+        }
+        if (tc.siblingToolUseId) {
+          expect(getPendingQuestionClosureDisposition(undefined, 'deck_imm', tc.siblingToolUseId, tc.eventId, liveMap)).toBeUndefined();
+        }
+      }
+    });
+
+    it('attributes legacy tool-only echoes safely without creating bare aliases once event-aware records exist', () => {
+      const resolved = upsertAskQuestionResolvedRecord(undefined, {
+        sessionName: 'deck_s',
+        toolUseId: 'tu-1',
+        eventId: 'evt-q1',
+        disposition: 'answered',
+      }).map;
+      expect(resolveLegacyToolOnlyAskTarget({
+        sessionName: 'deck_s',
+        toolUseId: 'tu-1',
+        openQuestions: [{ sessionName: 'deck_s', toolUseId: 'tu-1', eventId: 'evt-q2' }],
+        resolvedRecords: resolved,
+      })).toEqual({ kind: 'event', eventId: 'evt-q2' });
+      expect(resolveLegacyToolOnlyAskTarget({
+        sessionName: 'deck_s',
+        toolUseId: 'tu-1',
+        openQuestions: [],
+        resolvedRecords: resolved,
+      })).toEqual({ kind: 'event', eventId: 'evt-q1' });
+      expect(resolveLegacyToolOnlyAskTarget({
+        sessionName: 'deck_s',
+        toolUseId: 'tu-1',
+        openQuestions: [
+          { sessionName: 'deck_s', toolUseId: 'tu-1', eventId: 'evt-a' },
+          { sessionName: 'deck_s', toolUseId: 'tu-1', eventId: 'evt-b' },
+        ],
+        resolvedRecords: undefined,
+      })).toEqual({ kind: 'skip' });
+      expect(resolveLegacyToolOnlyAskTarget({
+        sessionName: 'deck_s',
+        toolUseId: 'tu-unseen',
+        openQuestions: [],
+        resolvedRecords: undefined,
+      })).toEqual({ kind: 'legacy_unmatched' });
+    });
+
+    it('strips legacy bare and tool:-prefixed aliases and ignores dirty bare records once event-aware siblings exist', () => {
+      const scope = buildAskQuestionDismissScope('user-1', 'srv-1')!;
+      persistAskQuestionDismissal(scope, 'deck_s\0tu-dirty', 'answered');
+      persistAskQuestionDismissal(scope, 'deck_s\0tool:tu-dirty', 'answered');
+      persistAskQuestionDismissal(scope, getPendingQuestionIdentityKey('deck_s', 'tu-dirty', 'evt-q1'), 'answered');
+
+      // Even before stripping, dirty persisted bare/tool: keys must never match sibling evt-q2.
+      const dirtyRecords = buildResolvedRecordsFromPersistedClosures(loadPersistedAskDismissals(scope));
+      expect(getPendingQuestionClosureDisposition(undefined, 'deck_s', 'tu-dirty', 'evt-q1', dirtyRecords)).toBe('answered');
+      expect(getPendingQuestionClosureDisposition(undefined, 'deck_s', 'tu-dirty', 'evt-q2', dirtyRecords)).toBeUndefined();
+      expect(findAskQuestionResolvedRecord(dirtyRecords, 'deck_s', 'tu-dirty', 'evt-q2')).toBeUndefined();
+
+      // Explicit strip removes both bare and tool:-prefixed aliases from maps & localStorage while keeping pair key.
+      const closed = loadPersistedAskDismissals(scope);
+      const submitted = new Map<string, string>([['deck_s\0tu-dirty', 'Yes'], ['deck_s\0tool:tu-dirty', 'Yes']]);
+      const auth = new Set<string>(['deck_s\0tu-dirty', 'deck_s\0tool:tu-dirty']);
+      const stripped = stripLegacyBareToolAliases({
+        scope,
+        sessionName: 'deck_s',
+        toolUseId: 'tu-dirty',
+        resolvedRecords: dirtyRecords,
+        closedQuestions: closed,
+        submittedAnswers: submitted,
+        authoritativeQuestions: auth,
+      });
+      expect(stripped.changed).toBe(true);
+      expect(stripped.resolvedRecords?.has('deck_s\0tu-dirty')).toBe(false);
+      expect(stripped.resolvedRecords?.has('deck_s\0tool:tu-dirty')).toBe(false);
+      expect(stripped.closedQuestions?.has('deck_s\0tu-dirty')).toBe(false);
+      expect(stripped.closedQuestions?.has('deck_s\0tool:tu-dirty')).toBe(false);
+      expect(stripped.submittedAnswers?.size).toBe(0);
+      expect(stripped.authoritativeQuestions?.size).toBe(0);
+      const afterStrip = loadPersistedAskDismissals(scope);
+      expect(afterStrip.has('deck_s\0tu-dirty')).toBe(false);
+      expect(afterStrip.has('deck_s\0tool:tu-dirty')).toBe(false);
+      expect(afterStrip.get(getPendingQuestionIdentityKey('deck_s', 'tu-dirty', 'evt-q1'))).toBe('answered');
     });
   });
 });

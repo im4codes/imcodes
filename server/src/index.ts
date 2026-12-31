@@ -125,6 +125,8 @@ import { COMPUTER_USE_SHELL_SESSION1_MAX_TIMEOUT_MS } from '../../shared/compute
 import { machinesRoutes } from './routes/machines.js';
 import { machineExecRoutes } from './routes/machine-exec.js';
 import { machineComputerUseRoutes } from './routes/machine-computer-use.js';
+import { liveControlRoutes } from './routes/live-control.js';
+import { LIVE_CONTROL_API_PATH } from '../../shared/live-control.js';
 import { kvmRoutes } from './routes/kvm.js';
 import { portForwardRoutes } from './routes/port-forward.js';
 import { defaultPortForwardRouter } from './ws/port-forward-router.js';
@@ -132,6 +134,12 @@ import { PostgresPortForwardClusterStore } from './ws/port-forward-cluster.js';
 import { PORT_FORWARD_API_PATH } from '../../shared/port-forward.js';
 import { serverRoutes } from './routes/server.js';
 import { webhookRoutes } from './routes/webhook.js';
+import { channelPluginRoutes, channelDaemonRoutes } from './channels/routes.js';
+import { channelWebhookRoutes } from './channels/webhook.js';
+import { loadExternalChannelPlugins } from './channels/loader.js';
+import { startChannelClusterListener } from './channels/cluster.js';
+import { startChannelCleanupTimer } from './channels/db.js';
+import { CHANNEL_PLUGINS_API_PATH } from '../../shared/channel-plugins.js';
 import { automationWebhookApiRoutes } from './routes/automation-webhooks.js';
 import { AUTOMATION_WEBHOOK_API_PATH } from '../../shared/automation-webhooks.js';
 import { outboundRoutes } from './routes/outbound.js';
@@ -140,10 +148,14 @@ import { teamRoutes } from './routes/team.js';
 import { sharedContextRoutes } from './routes/shared-context.js';
 import { cronApiRoutes, cronRestrictedApiRoutes } from './routes/cron-api.js';
 import { pushRoutes } from './routes/push.js';
+import { mobileAssistantRoutes } from './routes/mobile-assistant.js';
+import { startMobileAssistantCluster, stopMobileAssistantCluster } from './services/mobile-assistant-hub.js';
+import { MOBILE_ASSISTANT_API_PREFIX } from '../../shared/mobile-assistant.js';
 import { quickDataRoutes } from './routes/quick-data.js';
 import { watchRoutes } from './routes/watch.js';
 import { messagePinRoutes } from './routes/message-pins.js';
 import { deliverablesRoutes } from './routes/deliverables.js';
+import { recentTopicsRoutes } from './routes/recent-topics.js';
 import { createWorkReportsRoutes } from './routes/work-reports.js';
 import { workPlansRoutes } from './routes/work-plans.js';
 import { capabilityRoutes } from './routes/capabilities.js';
@@ -161,8 +173,10 @@ import { collabRoutes } from './routes/collab.js';
 import { COLLAB_API_PATH } from '../../shared/cross-server-collab.js';
 import { quickCollabRoutes, startQuickCollabFanInSweeper } from './routes/quick-collab.js';
 import { quickCollabVoteRoutes } from './routes/quick-collab-votes.js';
+import { quickCollabApprovalRoutes } from './routes/quick-collab-approvals.js';
 import { QUICK_COLLAB_API_PATH } from '../../shared/quick-collab-agents.js';
 import { QUICK_COLLAB_VOTE_API_PATH } from '../../shared/quick-collab-votes.js';
+import { QUICK_COLLAB_ADD_APPROVAL_API_PATH } from '../../shared/quick-collab-approvals.js';
 import { createCloudDocsRoutes, registerCloudDocSummaryRuntimeDeps } from './routes/cloud-docs.js';
 import { createWopiRoutes } from './routes/wopi.js';
 import { createCollaboraBrowserProxyRoutes } from './routes/collabora-proxy.js';
@@ -204,6 +218,8 @@ import { remoteDesktopWallRoutes } from './routes/remote-desktop-wall.js';
 import { localTcpTunnelRoutes, handleTcpTunnelWsUpgrade } from './routes/local-tcp-tunnel.js';
 import { COOKIE_SESSION } from '../../shared/cookie-names.js';
 import { healthCheckCron } from './cron/health-check.js';
+import { createCloudDocSearchRoutes } from './routes/cloud-doc-search.js';
+import { registerCloudDocVectorStorage } from './cloud-docs/vector-index.js';
 import { jobDispatchCron } from './cron/job-dispatch.js';
 import { memoryPruningCron } from './cron/memory-pruning.js';
 import {
@@ -1108,10 +1124,17 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
   app.route(TASK_PAIR_TITLE_AUTHORITY_PATH, taskPairTitleAuthorityRoutes);
   app.route('/api/machine/exec', machineExecRoutes);
   app.route('/api/machine/computer-use', machineComputerUseRoutes);
+  app.route(LIVE_CONTROL_API_PATH, liveControlRoutes);
   app.route('/api/kvm', kvmRoutes);
   app.route(PORT_FORWARD_API_PATH, portForwardRoutes);
   app.route('/api/server', serverRoutes);
   app.route('/webhook', webhookRoutes);
+  app.route('/webhook', channelWebhookRoutes);
+  app.route(CHANNEL_PLUGINS_API_PATH, channelPluginRoutes);
+  app.route('/api/server', channelDaemonRoutes);
+  void loadExternalChannelPlugins().catch(() => {});
+  void startChannelClusterListener().catch(() => {});
+  startChannelCleanupTimer(env.DB);
   app.route(AUTOMATION_WEBHOOK_API_PATH, automationWebhookApiRoutes);
   app.route('/api/outbound', outboundRoutes);
   app.route('/api/bot', botRoutes);
@@ -1121,10 +1144,12 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
   app.route('/api/server/:serverId/cron', cronApiRoutes);
   app.route('/api/server/:serverId/cron-restricted', cronRestrictedApiRoutes);
   app.route('/api/push', pushRoutes);
+  app.route(MOBILE_ASSISTANT_API_PREFIX, mobileAssistantRoutes);
   app.route('/api/quick-data', quickDataRoutes);
   app.route('/api', watchRoutes);
   app.route('/api', messagePinRoutes);
   app.route('/api', deliverablesRoutes);
+  app.route('/api', recentTopicsRoutes);
   app.route('/api', capabilityRoutes);
   app.route('/api', remoteDesktopUnattendedPasswordRoutes);
   app.route('/api', createRemoteDesktopUnattendedPasswordPublicRoutes(
@@ -1138,6 +1163,7 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
   app.route('/api', onlyofficeRoutes);
   app.route(COLLAB_API_PATH, collabRoutes);
   app.route(QUICK_COLLAB_VOTE_API_PATH, quickCollabVoteRoutes);
+  app.route(QUICK_COLLAB_ADD_APPROVAL_API_PATH, quickCollabApprovalRoutes);
   app.route(QUICK_COLLAB_API_PATH, quickCollabRoutes);
   const cloudDocStorage = options.cloudDocStorage ?? new LocalCloudDocStorage(
     resolveCloudDocsStorageDir(env.IMCODES_CLOUD_DOCS_DIR, env.NODE_ENV),
@@ -1149,6 +1175,8 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
     storage: cloudDocStorage,
     jwtSigningKey: env.JWT_SIGNING_KEY,
   });
+  registerCloudDocVectorStorage(cloudDocStorage);
+  app.route('/api', createCloudDocSearchRoutes(cloudDocStorage));
   app.route('/api', createCloudDocsRoutes(cloudDocStorage, activeHub));
   app.route('/api', createWorkReportsRoutes(cloudDocStorage));
   app.route('/api', workPlansRoutes);
@@ -2486,6 +2514,7 @@ async function main() {
   }
   await WsBridge.startRemoteDesktopIceUpdateCluster({ bus: clusterPubSub.bus, podId });
   await WsBridge.startRemoteDesktopControlCluster({ bus: clusterPubSub.bus, podId });
+  await startMobileAssistantCluster({ bus: clusterPubSub.bus, podId });
   const guestOutboxAdapter = new PostgresRemoteDesktopGuestOutboxDeliveryAdapter(
     db,
     (serverId) => WsBridge.remoteDesktopGuestOutboxTarget(serverId),
@@ -2583,6 +2612,7 @@ async function main() {
     await defaultPortForwardRouter.stopCluster();
     await WsBridge.stopRemoteDesktopIceUpdateCluster();
     await WsBridge.stopRemoteDesktopControlCluster();
+    await stopMobileAssistantCluster();
     if (fallbackClusterBus) {
       await fallbackClusterBus.stop();
     }

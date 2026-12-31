@@ -4,6 +4,7 @@ import { requireAuth } from '../security/authorization.js';
 import { getHandler, listPlatforms } from '../platform/registry.js';
 import { randomHex, encryptBotConfig, decryptBotConfig } from '../security/crypto.js';
 import { logAudit } from '../security/audit.js';
+import { isValidChannelPluginId } from '../../../shared/channel-plugins.js';
 import { z } from 'zod';
 
 export const botRoutes = new Hono<{ Bindings: Env; Variables: { userId: string; role: string } }>();
@@ -11,7 +12,7 @@ export const botRoutes = new Hono<{ Bindings: Env; Variables: { userId: string; 
 botRoutes.use('/*', requireAuth());
 
 const registerSchema = z.object({
-  platform: z.enum(['telegram', 'discord', 'feishu']),
+  platform: z.string().min(1).max(64).refine(isValidChannelPluginId, 'invalid_platform'),
   label: z.string().optional(),
   config: z.record(z.string(), z.string()),
 });

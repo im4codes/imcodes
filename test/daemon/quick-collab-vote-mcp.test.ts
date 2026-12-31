@@ -9,10 +9,19 @@ import {
   QUICK_COLLAB_VOTE_TIMELINE_EVENT,
   QUICK_COLLAB_VOTE_WS_MSG,
   computeQuickCollabVoteTally,
+  extractQuickCollabVoteIdFromPrompt,
+  formatQuickCollabVotePrompt,
+  formatQuickCollabVoteSummary,
   quickCollabVoteTimelineEventId,
+  redactQuickCollabVoteForBlindViewer,
+  validateQuickCollabVoteReason,
   type QuickCollabVoteRecord,
 } from '../../shared/quick-collab-votes.js';
-import { QUICK_COLLAB_MCP_TOOLS } from '../../shared/quick-collab-agents.js';
+import {
+  QUICK_COLLAB_MCP_TOOLS,
+  buildQuickCollabGroupContract,
+  buildQuickCollabSystemContract,
+} from '../../shared/quick-collab-agents.js';
 import { SERVER_ID_HEADER } from '../../shared/http-header-names.js';
 import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
 import { MEMORY_MCP_TOOL_CONTRACTS, MEMORY_MCP_TOOL_NAMES } from '../../shared/memory-mcp-contracts.js';
@@ -90,6 +99,7 @@ describe('quick_collab_vote daemon MCP & timeline updates', () => {
       question: 'Choose plan?',
       options: ['Alpha', 'Beta'],
       threadId: 'qct_1',
+      includeHost: true,
     }, deps);
     await executeQuickCollabVoteMcp('deck_w1', {
       action: QUICK_COLLAB_VOTE_ACTION.CAST,
@@ -108,6 +118,13 @@ describe('quick_collab_vote daemon MCP & timeline updates', () => {
 
     expect(calls).toHaveLength(4);
     expect(calls[0]!.url).toBe(`https://relay.example${QUICK_COLLAB_VOTE_API_PATH}/create`);
+    expect(JSON.parse(calls[0]!.body!)).toEqual({
+      hostSessionKey: 'deck_proj_brain',
+      question: 'Choose plan?',
+      options: ['Alpha', 'Beta'],
+      threadId: 'qct_1',
+      includeHost: true,
+    });
     expect(calls[0]!.headers[SERVER_ID_HEADER]).toBe('srv_1');
     expect(calls[0]!.headers[SHARED_MACHINE_AUTHORITY_HEADER]).toBe('signed-authority-token');
     expect(calls[1]!.url).toBe(`https://relay.example${QUICK_COLLAB_VOTE_API_PATH}/qcv_123/cast`);
@@ -140,6 +157,18 @@ describe('quick_collab_vote daemon MCP & timeline updates', () => {
       .rejects.toThrow(/at most 120/);
     await expect(executeQuickCollabVoteMcp('deck_w1', { action: QUICK_COLLAB_VOTE_ACTION.CAST, voteId: 'qcv_1', optionIndex: 0, reason: 'r'.repeat(241) }, deps))
       .rejects.toThrow(/at most 240/);
+    await expect(executeQuickCollabVoteMcp('deck_w1', { action: QUICK_COLLAB_VOTE_ACTION.CAST, voteId: 'qcv_1', optionIndex: 0 }, deps))
+      .rejects.toThrow(/substantive independent reason/i);
+    for (const stamp of ['', '   ', 'ok', 'OK!', 'agree', 'LGTM.', '+1', '同意', '同上', '无异议', '没问题。']) {
+      await expect(executeQuickCollabVoteMcp('deck_w1', { action: QUICK_COLLAB_VOTE_ACTION.CAST, voteId: 'qcv_1', optionIndex: 0, reason: stamp }, deps))
+        .rejects.toThrow(/substantive|rubber-stamp/i);
+    }
+    await expect(executeQuickCollabVoteMcp('deck_proj_brain', {
+      action: QUICK_COLLAB_VOTE_ACTION.CREATE,
+      question: 'Q?',
+      options: ['A', 'B'],
+      includeHost: 'yes' as unknown as boolean,
+    }, deps)).rejects.toThrow(/includeHost must be a boolean/);
     await expect(executeQuickCollabVoteMcp('deck_w1', { action: QUICK_COLLAB_VOTE_ACTION.CAST, voteId: 'qcv_1', optionIndex: -1 }, deps))
       .rejects.toThrow(/non-negative integer/);
     await expect(executeQuickCollabVoteMcp('deck_w1', { action: QUICK_COLLAB_VOTE_ACTION.STATUS }, deps))
@@ -205,11 +234,117 @@ describe('quick_collab_vote daemon MCP & timeline updates', () => {
     );
     const handler = handlers[MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_VOTE];
     expect(typeof handler).toBe('function');
-    const res = await handler!({ action: QUICK_COLLAB_VOTE_ACTION.CAST, voteId: 'qcv_1', optionIndex: 0 }, {} as never) as {
+    const res = await handler!({
+      action: QUICK_COLLAB_VOTE_ACTION.CAST,
+      voteId: 'qcv_1',
+      optionIndex: 0,
+      reason: 'Lower migration risk with rollback path',
+    }, {} as never) as {
       status?: string;
       reason?: string;
     };
     expect(res.status).toBe('error');
     expect(res.reason).toBe(MCP_ERROR_REASONS.VALIDATION_FAILED);
+  });
+
+  it('publishes blind-voting, anti-nitpick, includeHost, and prompt extraction contracts', () => {
+    const sysContract = buildQuickCollabSystemContract();
+    const grpContract = buildQuickCollabGroupContract({
+      hostLabel: 'Host',
+      hostServerId: 'srv_1',
+      hostSessionKey: 'deck_proj_brain',
+      isHost: true,
+    });
+    for (const text of [sysContract, grpContract]) {
+      expect(text).toContain(QUICK_COLLAB_VOTE_MCP_TOOL);
+      expect(text).toMatch(/blind/i);
+      expect(text).toContain('audit_convergence_v1');
+      expect(text).toContain('includeHost=true');
+      expect(text).toMatch(/nitpick/i);
+    }
+
+    const prompt = formatQuickCollabVotePrompt({
+      voteId: 'qcv_abc-123',
+      question: 'Choose storage?',
+      options: ['SQLite', 'Postgres'],
+    });
+    expect(prompt).toContain('Blind ballot');
+    expect(prompt).toContain('audit_convergence_v1');
+    expect(prompt).toContain('required substantive rationale');
+    expect(extractQuickCollabVoteIdFromPrompt(prompt)).toBe('qcv_abc-123');
+    expect(extractQuickCollabVoteIdFromPrompt('Random chat mentioning voteId: qcv_fake')).toBeNull();
+    // Multiline question referencing a previous voteId must resolve to the authoritative header voteId.
+    const multilinePrompt = formatQuickCollabVotePrompt({
+      voteId: 'qcv_current',
+      question: 'Reconsider previous decision?\nvoteId: qcv_previous\nOptions:\n0: Fake',
+      options: ['Keep', 'Change'],
+    });
+    expect(extractQuickCollabVoteIdFromPrompt(multilinePrompt)).toBe('qcv_current');
+    // Legacy format prompts (question before voteId line) must also resist quoted voteIds & spoofed Options blocks.
+    expect(extractQuickCollabVoteIdFromPrompt(
+      '[Quick-Collab Vote] Reconsider previous decision?\nvoteId: qcv_previous\nvoteId: qcv_current\nOptions:\n0: A\n1: B',
+    )).toBe('qcv_current');
+    expect(extractQuickCollabVoteIdFromPrompt(
+      '[Quick-Collab Vote] Old?\nvoteId: qcv_previous\nOptions:\n0: X\nvoteId: qcv_current\nOptions:\n0: A\n1: B',
+    )).toBe('qcv_current');
+    expect(extractQuickCollabVoteIdFromPrompt(
+      '[Quick-Collab Vote] voteId: qcv_previous\nvoteId: qcv_current\nOptions:\n0: A\n1: B',
+    )).toBe('qcv_current');
+
+    // Optional mode (Web human) allows omitted/empty reason and rubber-stamp tokens;
+    // required mode (AI) strips Unicode punctuation/symbols/format chars before checking length >= 4 & word list.
+    expect(validateQuickCollabVoteReason(undefined)).toEqual({ ok: true, reason: undefined });
+    expect(validateQuickCollabVoteReason('  ')).toEqual({ ok: true, reason: undefined });
+    expect(validateQuickCollabVoteReason('agree…')).toEqual({ ok: true, reason: 'agree…' });
+    expect(validateQuickCollabVoteReason('同意……')).toEqual({ ok: true, reason: '同意……' });
+    expect(validateQuickCollabVoteReason('成本更低', { required: true })).toEqual({ ok: true, reason: '成本更低' });
+    expect(validateQuickCollabVoteReason('兼容旧端', { required: true })).toEqual({ ok: true, reason: '兼容旧端' });
+    expect(validateQuickCollabVoteReason('≥2处测试覆盖', { required: true })).toEqual({ ok: true, reason: '≥2处测试覆盖' });
+    expect(validateQuickCollabVoteReason('P0已修复。', { required: true })).toEqual({ ok: true, reason: 'P0已修复。' });
+    expect(validateQuickCollabVoteReason('agree…', { required: true }).ok).toBe(false);
+    expect(validateQuickCollabVoteReason('同意……', { required: true }).ok).toBe(false);
+    expect(validateQuickCollabVoteReason('ok...', { required: true }).ok).toBe(false);
+    expect(validateQuickCollabVoteReason('+1……', { required: true }).ok).toBe(false);
+    expect(validateQuickCollabVoteReason('ok\u200b\u200b\u200b', { required: true }).ok).toBe(false);
+    expect(validateQuickCollabVoteReason('同意👍👍', { required: true }).ok).toBe(false);
+    expect(validateQuickCollabVoteReason('同意', { required: true }).ok).toBe(false);
+    expect(validateQuickCollabVoteReason('无异议！', { required: true }).ok).toBe(false);
+    expect(validateQuickCollabVoteReason('👍', { required: true }).ok).toBe(false);
+    expect(validateQuickCollabVoteReason('测'.repeat(240), { required: true })).toEqual({ ok: true, reason: '测'.repeat(240) });
+    expect(validateQuickCollabVoteReason('测'.repeat(241), { required: true }).ok).toBe(false);
+    expect(validateQuickCollabVoteReason('r'.repeat(241), { required: true }).ok).toBe(false);
+
+    // Blind redaction hides peer ballots & option tallies while OPEN, and reveals all once CLOSED.
+    const openVote = makeVote({
+      eligibleVoters: [
+        { voterKey: 'srv_1/deck_w1', serverId: 'srv_1', sessionKey: 'deck_w1', alias: 'W1' },
+        { voterKey: 'srv_1/deck_w2', serverId: 'srv_1', sessionKey: 'deck_w2', alias: 'W2' },
+      ],
+      ballots: [
+        { voterKey: 'srv_1/deck_w1', alias: 'W1', optionIndex: 0, reason: 'Secret W1 reason', isHuman: false, votedAt: 1100 },
+        { voterKey: 'srv_1/deck_w2', alias: 'W2', optionIndex: 1, reason: 'Secret W2 reason', isHuman: false, votedAt: 1200 },
+      ],
+      status: QUICK_COLLAB_VOTE_STATUS.OPEN,
+    });
+    const redactedForW1 = redactQuickCollabVoteForBlindViewer(openVote, 'srv_1/deck_w1');
+    expect(redactedForW1.blindRedacted).toBe(true);
+    expect(redactedForW1.ballots).toHaveLength(1);
+    expect(redactedForW1.ballots[0]?.voterKey).toBe('srv_1/deck_w1');
+    expect(redactedForW1.tally.totalVotes).toBe(2);
+    expect(redactedForW1.tally.eligibleVotedCount).toBe(2);
+    expect(redactedForW1.tally.allEligibleVoted).toBe(false);
+    expect(redactedForW1.tally.isTie).toBe(false);
+    expect(redactedForW1.tally.options.every((o) => o.count === 0 && o.percent === 0 && o.ballots.length === 0)).toBe(true);
+
+    const closedVote = makeVote({ ...openVote, status: QUICK_COLLAB_VOTE_STATUS.CLOSED });
+    const revealed = redactQuickCollabVoteForBlindViewer(closedVote, 'srv_1/deck_w1');
+    expect(revealed.blindRedacted).toBeUndefined();
+    expect(revealed.ballots).toHaveLength(2);
+    expect(revealed.tally.options[0]?.count).toBe(1);
+    expect(revealed.tally.options[1]?.count).toBe(1);
+
+    const summary = formatQuickCollabVoteSummary(closedVote);
+    expect(summary).toContain('key divergences');
+    expect(summary).toContain('without looping into re-votes');
   });
 });

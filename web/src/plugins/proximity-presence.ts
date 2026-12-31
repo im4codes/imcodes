@@ -39,6 +39,26 @@ export interface ProximityPresencePlugin {
 }
 
 const ProximityPresence = registerPlugin<ProximityPresencePlugin>(PROXIMITY_PRESENCE_PLUGIN_NAME);
+const _statusListeners = new Set<(status: ProximityPresenceStatus) => void>();
+
+export function subscribeProximityPresenceStatus(
+  listener: (status: ProximityPresenceStatus) => void,
+): () => void {
+  _statusListeners.add(listener);
+  return () => {
+    _statusListeners.delete(listener);
+  };
+}
+
+function notifyProximityPresenceStatus(status: ProximityPresenceStatus): void {
+  for (const listener of [..._statusListeners]) {
+    try {
+      listener(status);
+    } catch {
+      // Isolate subscriber errors so callers always receive the plugin result.
+    }
+  }
+}
 
 interface GlobalCapacitorLike {
   isNativePlatform?: () => boolean;
@@ -89,7 +109,9 @@ export async function getProximityPresenceStatus(): Promise<ProximityPresenceSta
 export async function setProximityPresenceEnabled(enabled: boolean): Promise<ProximityPresenceStatus | null> {
   if (!isProximityPresenceAvailable()) return null;
   try {
-    return await ProximityPresence.setEnabled({ enabled: Boolean(enabled) });
+    const status = await ProximityPresence.setEnabled({ enabled: Boolean(enabled) });
+    notifyProximityPresenceStatus(status);
+    return status;
   } catch {
     return null;
   }
@@ -107,6 +129,7 @@ export async function saveProximityPairing(
       pcName: payload.pcName,
       secretBase64Url: payload.secretBase64Url,
     });
+    notifyProximityPresenceStatus(status);
     return { ok: true, status };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : 'save_failed' };
@@ -116,7 +139,9 @@ export async function saveProximityPairing(
 export async function removeProximityPairing(pcId: string): Promise<ProximityPresenceStatus | null> {
   if (!isProximityPresenceAvailable()) return null;
   try {
-    return await ProximityPresence.removePairing({ pcId });
+    const status = await ProximityPresence.removePairing({ pcId });
+    notifyProximityPresenceStatus(status);
+    return status;
   } catch {
     return null;
   }

@@ -214,6 +214,73 @@ describe('screen OCR and multi-tier on-device/loopback translation engine', () =
     }
   });
 
+  it('recycles OCR worker after maxWorkerRequests and after workerIdleMs', async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'imcodes-ocr-worker-recycle-'));
+    const fakeBin = path.join(tmpDir, 'imcodes-vision-ocr');
+    writeFileSync(fakeBin, '#!/bin/sh\n');
+    const spawned: Array<{ killed: string[]; stdout: PassThrough }> = [];
+
+    const engine = createScreenOcrTranslateEngine({
+      platform: 'darwin',
+      visionOcrBinPath: fakeBin,
+      maxWorkerRequests: 2,
+      workerIdleMs: 35,
+      fetchImpl: vi.fn(async () => { throw new Error('ECONNREFUSED'); }) as unknown as typeof fetch,
+      spawnWorker: () => {
+        const emitter = new EventEmitter();
+        const stdout = new PassThrough();
+        const idx = spawned.length;
+        const entry = { killed: [] as string[], stdout };
+        spawned.push(entry);
+        return {
+          stdin: {
+            write: () => {
+              setTimeout(() => {
+                stdout.write(`${JSON.stringify({ ok: true, hits: [{ text: `W${idx}`, confidence: 1, bbox: [0, 0, 1, 1] }] })}\n`);
+              }, 2);
+              return true;
+            },
+            end: () => {},
+          },
+          stdout,
+          kill: (sig) => {
+            entry.killed.push(String(sig ?? 'SIGTERM'));
+            return true;
+          },
+          on: (ev, cb) => emitter.on(ev, cb),
+        };
+      },
+    });
+
+    try {
+      const img = Buffer.from('img').toString('base64');
+      const r1 = await engine.recognizePng(img);
+      const r2 = await engine.recognizePng(img);
+      expect(r1.text).toBe('W0');
+      expect(r2.text).toBe('W0');
+      // Worker #0 hit maxWorkerRequests=2 and was recycled cleanly.
+      expect(spawned[0]!.killed).toEqual(['SIGTERM']);
+
+      const r3 = await engine.recognizePng(img);
+      expect(r3.text).toBe('W1');
+      expect(spawned).toHaveLength(2);
+      expect(spawned[1]!.killed).toEqual([]);
+
+      // Wait past workerIdleMs so idle recycle terminates worker #1.
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(spawned[1]!.killed).toEqual(['SIGTERM']);
+
+      const r4 = await engine.recognizePng(img);
+      expect(r4.text).toBe('W2');
+      expect(spawned).toHaveLength(3);
+
+      engine.dispose();
+      expect(spawned[2]!.killed).toEqual(['SIGKILL']);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it('enforces loopback-only SSRF protection and blocks oversized LLM bodies', async () => {
     const fetchMock = vi.fn(async () => makeJsonResponse({ models: [{ name: 'qwen2.5:3b' }] }));
     const engine = createScreenOcrTranslateEngine({

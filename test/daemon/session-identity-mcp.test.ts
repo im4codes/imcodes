@@ -667,15 +667,240 @@ describe('pair identity in MCP tools', () => {
     });
   });
 
-  it('supports append: true to concatenate onto existing pair identity', async () => {
-    let storedContent = 'initial pair facts';
-    const setIdentityProfile = vi.fn(async (input: { content: string }) => {
-      storedContent = input.content;
-      return { status: 'ok' as const, profile: identity('pair', 'task-pair-1', input.content) };
+  it('rejects append: true and non-false append across all 4 scopes with actionable guidance', async () => {
+    const setIdentityProfile = vi.fn(async (input: { scope: string; scopeKey: string; content: string }) => ({
+      status: 'ok' as const,
+      profile: identity(input.scope as 'user' | 'project' | 'pair' | 'session', input.scopeKey, input.content),
+    }));
+    const brainHandlers = createMemoryMcpToolHandlers(caller, {
+      sendDeps: { listSessions: () => [session()] },
+      setIdentityProfile,
+      applyEffectiveIdentity: async () => ({ applied: true, runtimeType: 'transport' }),
     });
+    const execHandlers = createMemoryMcpToolHandlers(pairCaller(EXEC), {
+      sendDeps: { listSessions: () => pairSessions },
+      setIdentityProfile,
+      applyEffectiveIdentity: async () => ({ applied: true, runtimeType: 'transport' }),
+    });
+
+    for (const [label, handler, args] of [
+      ['user', brainHandlers, { identityScope: 'user', content: 'rule', append: true }],
+      ['project', brainHandlers, { identityScope: 'project', content: 'rule', append: true }],
+      ['session', brainHandlers, { identityScope: 'session', content: 'rule', append: true }],
+      ['pair', execHandlers, { identityScope: 'pair', content: 'rule', append: true }],
+      ['non-boolean truthy', brainHandlers, { identityScope: 'session', content: 'rule', append: 'true' }],
+      ['null append', brainHandlers, { identityScope: 'session', content: 'rule', append: null }],
+    ] as const) {
+      const res = await handler[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET](args);
+      expect(res, label).toMatchObject({
+        status: 'error',
+        reason: 'validation_failed',
+      });
+      expect(String((res as { message?: string }).message), label).toMatch(/append is disabled/i);
+      expect(String((res as { message?: string }).message), label).toMatch(/deduplicate/i);
+      expect(String((res as { message?: string }).message), label).toMatch(/overwrite/i);
+    }
+    expect(setIdentityProfile).not.toHaveBeenCalled();
+
+    // Direct handler call with explicit append: false behaves like normal overwrite.
+    const falseAppendRes = await brainHandlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]({
+      identityScope: 'session',
+      content: 'clean compact rule',
+      append: false,
+    });
+    expect(falseAppendRes).toMatchObject({ status: 'ok', saved: true, target: 'deck_proj_brain' });
+    expect(setIdentityProfile).toHaveBeenCalledTimes(1);
+    expect(setIdentityProfile).toHaveBeenCalledWith(
+      expect.objectContaining({
+        scope: 'session',
+        scopeKey: 'srv-1:deck_proj_brain',
+        content: 'clean compact rule',
+      }),
+      {},
+    );
+  });
+
+  it('excludes append from the published MCP schema and rejects append: true/false with VALIDATION_FAILED and rewrite guidance on direct tools/call and discovery fallbackCall', async () => {
+    const [{ Client }, { InMemoryTransport }, { createMemoryMcpServer }, { SESSION_IDENTITY_SET_APPEND_DISABLED_MESSAGE }] = await Promise.all([
+      import('@modelcontextprotocol/sdk/client/index.js'),
+      import('@modelcontextprotocol/sdk/inMemory.js'),
+      import('../../src/daemon/memory-mcp-server.js'),
+      import('../../shared/session-identity.js'),
+    ]);
+    const setIdentityProfile = vi.fn(async (input: { scope: string; scopeKey: string; content: string }) => ({
+      status: 'ok' as const,
+      profile: identity(input.scope as 'user' | 'project' | 'pair' | 'session', input.scopeKey, input.content),
+    }));
+
+    // 1. Direct tools/call path (static_full catalog)
+    const directServer = createMemoryMcpServer(
+      caller,
+      {
+        sendDeps: { listSessions: () => [session()] },
+        setIdentityProfile,
+        applyEffectiveIdentity: async () => ({ applied: true, runtimeType: 'transport' }),
+      },
+      {},
+      {},
+      { toolCatalogMode: 'static_full' },
+    );
+    const directClient = new Client({ name: 'identity-no-append-direct', version: '1' });
+    const [dct, dst] = InMemoryTransport.createLinkedPair();
+    await Promise.all([directServer.connect(dst), directClient.connect(dct)]);
+    try {
+      const listed = await directClient.listTools();
+      const tool = listed.tools.find((t) => t.name === MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET);
+      expect(tool).toBeDefined();
+      expect((tool?.inputSchema?.properties as Record<string, unknown> | undefined)?.append).toBeUndefined();
+
+      for (const append of [true, false]) {
+        const res = await directClient.callTool({
+          name: MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET,
+          arguments: { identityScope: 'session', content: 'rule', append },
+        });
+        expect(res.isError, `direct append=${String(append)}`).toBe(true);
+        expect(res.structuredContent, `direct structuredContent append=${String(append)}`).toEqual({
+          status: 'error',
+          reason: 'validation_failed',
+          message: SESSION_IDENTITY_SET_APPEND_DISABLED_MESSAGE,
+        });
+      }
+      expect(setIdentityProfile).not.toHaveBeenCalled();
+
+      const ok = await directClient.callTool({
+        name: MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET,
+        arguments: { identityScope: 'session', content: 'clean overwrite rule' },
+      });
+      expect(ok.isError).not.toBe(true);
+      expect(setIdentityProfile).toHaveBeenCalledTimes(1);
+    } finally {
+      await directClient.close();
+      await directServer.close();
+    }
+
+    // 2. Discovery fallbackCall path (default dynamic catalog)
+    setIdentityProfile.mockClear();
+    const dynServer = createMemoryMcpServer(caller, {
+      sendDeps: { listSessions: () => [session()] },
+      setIdentityProfile,
+      applyEffectiveIdentity: async () => ({ applied: true, runtimeType: 'transport' }),
+    });
+    const dynClient = new Client({ name: 'identity-no-append-fallback', version: '1' });
+    const [fct, fst] = InMemoryTransport.createLinkedPair();
+    await Promise.all([dynServer.connect(fst), dynClient.connect(fct)]);
+    try {
+      for (const append of [true, false]) {
+        const res = await dynClient.callTool({
+          name: 'mcp_tool_search',
+          arguments: {
+            query: MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET,
+            activate: true,
+            fallbackCall: {
+              name: MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET,
+              arguments: { identityScope: 'session', content: 'rule', append },
+            },
+          },
+        });
+        expect(res.isError, `fallback append=${String(append)}`).toBe(true);
+        expect(res.structuredContent, `fallback structuredContent append=${String(append)}`).toMatchObject({
+          status: 'error',
+          reason: 'validation_failed',
+          message: SESSION_IDENTITY_SET_APPEND_DISABLED_MESSAGE,
+        });
+      }
+      expect(setIdentityProfile).not.toHaveBeenCalled();
+    } finally {
+      await dynClient.close();
+      await dynServer.close();
+    }
+  });
+
+  it('preserves hidden synced project rules and marked blocks when localOverride masks <project> in context', async () => {
+    const { profilesForSession } = await import('../../src/daemon/session-identity-resolver.js');
+    const canonicalProjectId = 'github.com/im4codes/imcodes';
+    const localKey = `local:srv-1:${canonicalProjectId}`;
+    const canonicalSession = session({
+      contextNamespace: { scope: 'user_private', userId: 'user-1', projectId: canonicalProjectId },
+    });
+    const canonicalCaller: McpRuntimeCaller = {
+      ...caller,
+      namespace: { scope: 'user_private', userId: 'user-1', projectId: canonicalProjectId },
+    };
+    const syncedInitial = 'Shared repo rule\n\n<!-- IMCODES_PROJECT_PREFERENCES_START -->\n- keep-pref\n<!-- IMCODES_PROJECT_PREFERENCES_END -->';
+    const localInitial = 'Machine-local rule only';
+    const store = new Map<string, SessionIdentityProfile>([
+      [canonicalProjectId, identity('project', canonicalProjectId, syncedInitial)],
+      [localKey, identity('project', localKey, localInitial)],
+    ]);
+
+    // When localOverride exists, effective context <project> resolves ONLY to localOverride (hiding synced).
+    const effective = profilesForSession([...store.values()], canonicalSession, 'srv-1');
+    expect(effective.map((p) => p.scopeKey)).toEqual([localKey]);
+
+    const handlers = createMemoryMcpToolHandlers(canonicalCaller, {
+      sendDeps: { listSessions: () => [canonicalSession] },
+      getIdentityProfile: async (_scope, scopeKey) => {
+        const hit = store.get(scopeKey);
+        return { status: 'ok' as const, profile: hit ?? null };
+      },
+      getEffectiveIdentityProfiles: async () => ({
+        status: 'ok' as const,
+        profiles: profilesForSession([...store.values()], canonicalSession, 'srv-1'),
+      }),
+      setIdentityProfile: async (input) => {
+        const next = identity(input.scope, input.scopeKey, input.content);
+        store.set(input.scopeKey, next);
+        return { status: 'ok' as const, profile: next };
+      },
+      applyEffectiveIdentity: async () => ({ applied: true, runtimeType: 'transport' }),
+    });
+
+    // Editing localOverride: true updates only localKey and leaves synced repo profile untouched.
+    await expect(handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]({
+      identityScope: 'project',
+      localOverride: true,
+      content: 'Machine-local updated',
+    })).resolves.toMatchObject({ status: 'ok', saved: true, localOverride: true });
+    expect(store.get(canonicalProjectId)?.content).toBe(syncedInitial);
+    expect(store.get(localKey)?.content).toBe('Machine-local updated');
+
+    // Reading via session_identity_get exposes BOTH hidden synced profile and localOverride separately.
+    const fetched = await handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_GET]({}) as {
+      status: string;
+      projectSyncedIdentity?: string;
+      projectLocalOverride?: string;
+      projectLocalOverrideActive?: boolean;
+      effectiveIdentity?: string;
+    };
+    expect(fetched.status).toBe('ok');
+    expect(fetched.projectSyncedIdentity).toBe(syncedInitial);
+    expect(fetched.projectLocalOverride).toBe('Machine-local updated');
+    expect(fetched.projectLocalOverrideActive).toBe(true);
+    expect(fetched.effectiveIdentity).toContain('Machine-local updated');
+    expect(fetched.effectiveIdentity).not.toContain('Shared repo rule');
+
+    // Updating synced project after reading it preserves unrelated synced rules + marked block and keeps localOverride separate.
+    const nextSynced = `${fetched.projectSyncedIdentity!}\n\nNew synced rule`;
+    await expect(handlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]({
+      identityScope: 'project',
+      localOverride: false,
+      content: nextSynced,
+    })).resolves.toMatchObject({ status: 'ok', saved: true, localOverride: false });
+    expect(store.get(canonicalProjectId)?.content).toContain('Shared repo rule');
+    expect(store.get(canonicalProjectId)?.content).toContain('<!-- IMCODES_PROJECT_PREFERENCES_START -->');
+    expect(store.get(canonicalProjectId)?.content).toContain('New synced rule');
+    expect(store.get(canonicalProjectId)?.content).not.toContain('Machine-local');
+    expect(store.get(localKey)?.content).toBe('Machine-local updated');
+  });
+
+  it('overwrites pair identity cleanly without reading or concatenating prior content', async () => {
+    const setIdentityProfile = vi.fn(async (input: { content: string }) => ({
+      status: 'ok' as const,
+      profile: identity('pair', 'task-pair-1', input.content),
+    }));
     const getIdentityProfile = vi.fn(async () => ({
       status: 'ok' as const,
-      profile: identity('pair', 'task-pair-1', storedContent),
+      profile: identity('pair', 'task-pair-1', 'old conflicting rule'),
     }));
 
     const execHandlers = createMemoryMcpToolHandlers(pairCaller(EXEC), {
@@ -687,34 +912,34 @@ describe('pair identity in MCP tools', () => {
 
     const res = await execHandlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]({
       identityScope: 'pair',
-      content: 'appended facts',
-      append: true,
+      content: 'deduplicated pair facts',
     });
 
     expect(res).toMatchObject({ status: 'ok', saved: true, taskId: 'task-pair-1' });
+    expect(getIdentityProfile).not.toHaveBeenCalled();
     expect(setIdentityProfile).toHaveBeenCalledWith(
       expect.objectContaining({
         scope: 'pair',
         scopeKey: 'task-pair-1',
-        content: 'initial pair facts\n\nappended facts',
+        content: 'deduplicated pair facts',
       }),
       {},
     );
   });
 
-  it('supports append: true on session identity to avoid read-modify-write race', async () => {
-    const existingSessionIdentity = 'deployment role: worker\nport: 8080';
-    const setIdentityProfile = vi.fn(async (input: { content: string }) => ({
+  it('overwrites session identity cleanly including all: true fanout without appending', async () => {
+    const subSession = session({ name: 'deck_proj_w1', role: 'w1', parentSession: 'deck_proj_brain', userCreated: true });
+    const setIdentityProfile = vi.fn(async (input: { scopeKey: string; content: string }) => ({
       status: 'ok' as const,
-      profile: identity('session', 'srv-1:deck_proj_brain', input.content),
+      profile: identity('session', input.scopeKey, input.content),
     }));
     const getIdentityProfile = vi.fn(async () => ({
       status: 'ok' as const,
-      profile: identity('session', 'srv-1:deck_proj_brain', existingSessionIdentity),
+      profile: identity('session', 'srv-1:deck_proj_brain', 'stale rule'),
     }));
 
     const brainHandlers = createMemoryMcpToolHandlers(caller, {
-      sendDeps: { listSessions: () => [session()] },
+      sendDeps: { listSessions: () => [session(), subSession] },
       setIdentityProfile,
       getIdentityProfile,
       applyEffectiveIdentity: async () => ({ applied: true, runtimeType: 'transport' }),
@@ -722,17 +947,18 @@ describe('pair identity in MCP tools', () => {
 
     const res = await brainHandlers[MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]({
       identityScope: 'session',
-      content: 'status: deployed successfully',
-      append: true,
+      content: 'compact shared session rule',
+      all: true,
     });
 
-    expect(res).toMatchObject({ status: 'ok', saved: true, target: 'deck_proj_brain' });
+    expect(res).toMatchObject({ status: 'ok', saved: true, target: 'deck_proj_brain', all: true });
+    expect(getIdentityProfile).not.toHaveBeenCalled();
     expect(setIdentityProfile).toHaveBeenCalledWith(
-      expect.objectContaining({
-        scope: 'session',
-        scopeKey: 'srv-1:deck_proj_brain',
-        content: 'deployment role: worker\nport: 8080\n\nstatus: deployed successfully',
-      }),
+      expect.objectContaining({ scope: 'session', scopeKey: 'srv-1:deck_proj_brain', content: 'compact shared session rule' }),
+      {},
+    );
+    expect(setIdentityProfile).toHaveBeenCalledWith(
+      expect.objectContaining({ scope: 'session', scopeKey: 'srv-1:deck_proj_w1', content: 'compact shared session rule' }),
       {},
     );
   });

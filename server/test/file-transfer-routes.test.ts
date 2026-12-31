@@ -745,6 +745,94 @@ describe('file-transfer upload route', () => {
     expect(forwarded.expiresAt).not.toBe(beforeDispatch + offset);
   });
 
+  it('supports authorized FULL daemon Tier 1 direct upload, returns 409 for old daemons, and fails closed 403 for unauthorized/viewer/browser callers', async () => {
+    const request = {
+      type: MACHINE_DIRECT_FILE_TRANSFER_MSG.REQUEST,
+      requestId: 'd'.repeat(32),
+      clientUploadId: 'c'.repeat(32),
+      capability: 'A'.repeat(43),
+      candidates: [{ host: '192.168.2.200', port: 45123 }],
+      originalName: 'doc.pdf',
+      size: 42,
+      expiresAt: Date.now() - 60_000,
+    };
+
+    // 1. Authorized FULL daemon target with capability succeeds and forwards refreshed expiresAt + daemonGeneration.
+    queryOneMock.mockResolvedValue({ user_id: 'user-1', node_role: 'full', revoked_at: null });
+    sendFileTransferRequestMock.mockResolvedValueOnce({
+      type: MACHINE_DIRECT_FILE_TRANSFER_MSG.DONE,
+      requestId: request.requestId,
+      attachment: {
+        id: 'b'.repeat(32), source: 'upload', serverId: '', daemonPath: '/uploads/doc.pdf',
+        originalName: 'doc.pdf', size: 42, createdAt: new Date().toISOString(), downloadable: true,
+      },
+    });
+    const before = Date.now();
+    const okRes = await makeApp().request('/api/server/full-2/machine-direct-upload', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer source', 'X-Server-Id': 'full-1', 'Content-Type': 'application/json' },
+      body: JSON.stringify(request),
+    });
+    expect(okRes.status).toBe(200);
+    await expect(okRes.json()).resolves.toMatchObject({
+      type: MACHINE_DIRECT_FILE_TRANSFER_MSG.DONE,
+      requestId: request.requestId,
+      attachment: { serverId: 'full-2', daemonPath: '/uploads/doc.pdf' },
+    });
+    const forwarded = sendFileTransferRequestMock.mock.calls[0]?.[1] as { expiresAt: number };
+    expect(forwarded.expiresAt).toBeGreaterThanOrEqual(before + MACHINE_DIRECT_FILE_TRANSFER_LIMITS.AUTHORITY_TTL_MS);
+    expect(sendFileTransferRequestMock.mock.calls[0]?.[4]).toBe(1);
+
+    // 2. Old FULL daemon without capability returns 409 capability_unavailable (NOT 403 target_forbidden).
+    hasDaemonCapabilityMock.mockImplementationOnce(() => false);
+    const oldDaemonRes = await makeApp().request('/api/server/full-2/machine-direct-upload', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer source', 'X-Server-Id': 'full-1', 'Content-Type': 'application/json' },
+      body: JSON.stringify(request),
+    });
+    expect(oldDaemonRes.status).toBe(409);
+    await expect(oldDaemonRes.json()).resolves.toMatchObject({ error: 'capability_unavailable' });
+
+    // 3. Disconnected FULL daemon returns 503 daemon_offline.
+    isDaemonConnectedMock.mockReturnValueOnce(false);
+    const offlineRes = await makeApp().request('/api/server/full-2/machine-direct-upload', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer source', 'X-Server-Id': 'full-1', 'Content-Type': 'application/json' },
+      body: JSON.stringify(request),
+    });
+    expect(offlineRes.status).toBe(503);
+    await expect(offlineRes.json()).resolves.toMatchObject({ error: 'daemon_offline' });
+
+    // 4. Browser caller fails closed 403 scoped_auth.
+    const browserRes = await makeApp().request('/api/server/full-2/machine-direct-upload', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer browser', 'Content-Type': 'application/json' },
+      body: JSON.stringify(request),
+    });
+    expect(browserRes.status).toBe(403);
+    await expect(browserRes.json()).resolves.toMatchObject({ error: 'scoped_auth' });
+
+    // 5. Read-only share viewer fails closed 403 target_forbidden.
+    mockSharedFileAccess('viewer');
+    const viewerRes = await makeApp().request('/api/server/full-2/machine-direct-upload', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer source', 'X-Server-Id': 'full-1', 'Content-Type': 'application/json' },
+      body: JSON.stringify(request),
+    });
+    expect(viewerRes.status).toBe(403);
+    await expect(viewerRes.json()).resolves.toMatchObject({ error: 'target_forbidden' });
+
+    // 6. Revoked target server fails closed 403 target_forbidden.
+    queryOneMock.mockResolvedValue({ user_id: 'user-1', node_role: 'full', revoked_at: Date.now() });
+    const revokedRes = await makeApp().request('/api/server/full-2/machine-direct-upload', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer source', 'X-Server-Id': 'full-1', 'Content-Type': 'application/json' },
+      body: JSON.stringify(request),
+    });
+    expect(revokedRes.status).toBe(403);
+    await expect(revokedRes.json()).resolves.toMatchObject({ error: 'target_forbidden' });
+  });
+
   it('allows an authorized interactive user to browse a controlled-node directory', async () => {
     queryOneMock.mockResolvedValue({ user_id: 'user-1', node_role: 'controlled', exec_enabled: true, revoked_at: null, access_role: 'owner', access_source: 'owner', exec_granted: false });
     sendFileTransferRequestMock.mockResolvedValueOnce({

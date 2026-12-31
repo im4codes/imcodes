@@ -69,6 +69,7 @@ import {
   requestExternalRelayWsTicket,
   resolveRelayDownloadUrl,
   saveExternalRelayApiKey,
+  subscribePcPrimaryAccountSynced,
   type PcAppRelaysBridge,
 } from '../src/multi-relay.js';
 
@@ -444,6 +445,64 @@ describe('multi-relay client facade', () => {
       expect(switchListSaved).not.toHaveBeenCalled();
       expect(switchFetch).not.toHaveBeenCalled();
     } finally {
+      api.configureExpectedUserId(null);
+    }
+  });
+
+  it('notifies subscribePcPrimaryAccountSynced only for current { ok: true } completions and isolates errors', async () => {
+    const api = await import('../src/api.js');
+    const seen: Array<string | null> = [];
+    const unsubThrow = subscribePcPrimaryAccountSynced(() => { throw new Error('boom'); });
+    const unsub = subscribePcPrimaryAccountSynced((uid) => { seen.push(uid); });
+    try {
+      // Failure does NOT notify
+      api.configureExpectedUserId('acct-fail');
+      setPcAppRelays({
+        setActiveAccount: vi.fn(async () => ({ ok: false as const, error: 'not_signed_in' })),
+        listSaved: vi.fn(async () => ({ ok: true as const, relays: [] })),
+        addRelay: vi.fn(async ({ url }) => ({ ok: true as const, origin: url, addedAt: 1 })),
+        authorizeFromSession: vi.fn(async ({ origin }) => ({ ok: true as const, origin })),
+        loginWithPassword: vi.fn(async ({ origin }) => ({ ok: true as const, origin })),
+        saveApiKey: vi.fn(async ({ origin }) => ({ ok: true as const, origin })),
+        removeCredential: vi.fn(async () => ({ ok: true as const })),
+        fetch: vi.fn(async () => ({ ok: true as const, status: 200, statusText: 'OK', headers: {}, bodyText: '{}' })),
+      });
+      await listExternalRelays('https://relay-primary.example');
+      expect(seen).toEqual([]);
+
+      // Stale superseded completion does NOT notify (and only the new acct-good sync notifies once)
+      let resolveStale!: (res: { ok: true }) => void;
+      api.configureExpectedUserId('acct-stale');
+      setPcAppRelays({
+        setActiveAccount: vi.fn(({ userId }: { userId: string | null }) => (
+          userId === 'acct-stale'
+            ? new Promise<{ ok: true }>((resolve) => { resolveStale = resolve; })
+            : Promise.resolve({ ok: true as const })
+        )),
+        listSaved: vi.fn(async () => ({ ok: true as const, relays: [] })),
+        addRelay: vi.fn(async ({ url }) => ({ ok: true as const, origin: url, addedAt: 1 })),
+        authorizeFromSession: vi.fn(async ({ origin }) => ({ ok: true as const, origin })),
+        loginWithPassword: vi.fn(async ({ origin }) => ({ ok: true as const, origin })),
+        saveApiKey: vi.fn(async ({ origin }) => ({ ok: true as const, origin })),
+        removeCredential: vi.fn(async () => ({ ok: true as const })),
+        fetch: vi.fn(async () => ({ ok: true as const, status: 200, statusText: 'OK', headers: {}, bodyText: '{}' })),
+      });
+      const pendingStale = listExternalRelays('https://relay-primary.example');
+      await Promise.resolve();
+      api.configureExpectedUserId('acct-good');
+      resolveStale({ ok: true });
+      await pendingStale;
+      // Only 'acct-good' (NOT 'acct-stale') may appear, and despite the throwing sibling listener.
+      expect(seen).toEqual(['acct-good']);
+
+      // Unsubscribed listener no longer receives notifications
+      unsub();
+      api.configureExpectedUserId('acct-after-unsub');
+      await listExternalRelays('https://relay-primary.example');
+      expect(seen).toEqual(['acct-good']);
+    } finally {
+      unsubThrow();
+      unsub();
       api.configureExpectedUserId(null);
     }
   });

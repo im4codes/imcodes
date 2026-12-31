@@ -7,6 +7,13 @@
  * suites share one source of truth with zero duplicated string constants.
  */
 
+/**
+ * Maximum accepted size (bytes) for a standalone `daemon-runtime-*.manifest.json`
+ * across both build/publish verification (`scripts/daemon-runtime-artifacts.mjs`)
+ * and server artifact catalog loading (`controlled-node-artifact-catalog.ts`).
+ */
+export const DAEMON_RUNTIME_MANIFEST_MAX_BYTES = 32 * 1024 * 1024;
+
 export const DAEMON_RUNTIME_EXCLUDED_PLATFORM_SDK_SCOPED_BASES = [
   '@anthropic-ai/claude-agent-sdk',
   '@microsoft/copilot-sdk',

@@ -541,6 +541,236 @@ function matchUnwrappedLocalMarkdownLink(
   return { destinationStart, end: destinationEnd + 1, value: `${source.slice(start, destinationStart)}<${destination}>)` };
 }
 
+const LIST_ITEM_MARKER_TOKEN_RE = /^(?:[-+*]|\d{1,9}[.)])(?=[ \t]|$)/;
+
+type FenceContainerFrame =
+  | { kind: 'quote' }
+  | { kind: 'list'; contentIndent: number };
+
+interface LineCursor {
+  text: string;
+  offset: number;
+  col: number;
+  virtualSpaces: number;
+}
+
+function peekIndent(cursor: LineCursor): { cols: number; offset: number; virtualSpaces: number } {
+  let cols = cursor.virtualSpaces;
+  let offset = cursor.offset;
+  let col = cursor.col;
+  while (offset < cursor.text.length) {
+    const ch = cursor.text[offset];
+    if (ch === ' ') {
+      cols += 1;
+      col += 1;
+      offset += 1;
+    } else if (ch === '\t') {
+      const step = 4 - (col % 4);
+      cols += step;
+      col += step;
+      offset += 1;
+    } else {
+      break;
+    }
+  }
+  return { cols, offset, virtualSpaces: 0 };
+}
+
+function consumeVisualCols(cursor: LineCursor, count: number): boolean {
+  let remaining = count;
+  while (remaining > 0) {
+    if (cursor.virtualSpaces > 0) {
+      const take = Math.min(remaining, cursor.virtualSpaces);
+      cursor.virtualSpaces -= take;
+      cursor.col += take;
+      remaining -= take;
+      continue;
+    }
+    const ch = cursor.text[cursor.offset];
+    if (ch === ' ') {
+      cursor.offset += 1;
+      cursor.col += 1;
+      remaining -= 1;
+    } else if (ch === '\t') {
+      const step = 4 - (cursor.col % 4);
+      cursor.offset += 1;
+      if (step <= remaining) {
+        cursor.col += step;
+        remaining -= step;
+      } else {
+        cursor.col += remaining;
+        cursor.virtualSpaces = step - remaining;
+        remaining = 0;
+      }
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isRestBlank(cursor: LineCursor): boolean {
+  return cursor.offset >= cursor.text.length || /^[ \t]*$/.test(cursor.text.slice(cursor.offset));
+}
+
+function matchExistingContainers(
+  rawLine: string,
+  stack: readonly FenceContainerFrame[],
+): { matchedDepth: number; cursor: LineCursor } {
+  const cursor: LineCursor = { text: rawLine, offset: 0, col: 0, virtualSpaces: 0 };
+  let matchedDepth = 0;
+  for (const frame of stack) {
+    if (frame.kind === 'quote') {
+      const indent = peekIndent(cursor);
+      if (indent.cols > 3 || rawLine[indent.offset] !== '>') break;
+      cursor.offset = indent.offset + 1;
+      cursor.col = cursor.col + indent.cols + 1;
+      cursor.virtualSpaces = 0;
+      // Optional single space or 1 column of a tab after `>`.
+      if (rawLine[cursor.offset] === ' ' || rawLine[cursor.offset] === '\t') {
+        consumeVisualCols(cursor, 1);
+      }
+      matchedDepth += 1;
+      continue;
+    }
+    // List item continuation: blank lines keep the list open.
+    if (isRestBlank(cursor)) {
+      matchedDepth += 1;
+      continue;
+    }
+    const indent = peekIndent(cursor);
+    if (indent.cols < frame.contentIndent) break;
+    consumeVisualCols(cursor, frame.contentIndent);
+    matchedDepth += 1;
+  }
+  return { matchedDepth, cursor };
+}
+
+function tryConsumeListMarker(cursor: LineCursor): { contentIndent: number } | null {
+  const indent = peekIndent(cursor);
+  if (indent.cols > 3) return null;
+  const markerMatch = LIST_ITEM_MARKER_TOKEN_RE.exec(cursor.text.slice(indent.offset));
+  if (!markerMatch) return null;
+  const markerText = markerMatch[0];
+  const markerCols = indent.cols + markerText.length;
+  cursor.offset = indent.offset + markerText.length;
+  cursor.col += indent.cols + markerText.length;
+  cursor.virtualSpaces = 0;
+
+  if (isRestBlank(cursor)) {
+    return { contentIndent: markerCols + 1 };
+  }
+  const postIndent = peekIndent(cursor);
+  // CommonMark §5.2: if 1..4 columns separate marker from content, the whole
+  // gap defines contentIndent; if >=5 columns, only 1 column belongs to the
+  // marker and the rest indents the inner block.
+  const sepCols = postIndent.cols >= 1 && postIndent.cols <= 4 ? postIndent.cols : 1;
+  consumeVisualCols(cursor, sepCols);
+  return { contentIndent: markerCols + sepCols };
+}
+
+/**
+ * Collect `[start, end)` ranges for CommonMark fenced code blocks across
+ * arbitrary nesting of blockquotes (`>`) and ordered/unordered list items
+ * (`1.`, `1)`, `-`, `+`, `*`). Enforces:
+ * - Inner container fences close at `lineStart` when container depth drops,
+ *   and the dedented line is re-parsed in the remaining parent container (so a
+ *   top-level fence immediately after a list item fence opens a new block).
+ * - Opening fence: 0-3 spaces relative to its enclosing container + >=3
+ *   backticks or tildes; backtick info strings must not contain backticks.
+ * - Closing fence: same char, length >= opening length, ONLY optional trailing
+ *   spaces/tabs (pseudo-closing lines with trailing text do NOT close).
+ */
+export function findMarkdownFencedCodeBlockRanges(source: string): Array<[number, number]> {
+  if (!source || (!source.includes('`') && !source.includes('~'))) return [];
+  const ranges: Array<[number, number]> = [];
+  const stack: FenceContainerFrame[] = [];
+  let fence: { char: '`' | '~'; length: number; start: number; stackDepth: number } | null = null;
+  let lineStart = 0;
+
+  while (lineStart < source.length) {
+    let lineEnd = source.indexOf('\n', lineStart);
+    const nextLineStart = lineEnd < 0 ? source.length : lineEnd + 1;
+    if (lineEnd < 0) lineEnd = source.length;
+    const rawLineEnd = lineEnd > lineStart && source[lineEnd - 1] === '\r' ? lineEnd - 1 : lineEnd;
+    const rawLine = source.slice(lineStart, rawLineEnd);
+
+    // 1. Match existing open container stack.
+    const { matchedDepth, cursor } = matchExistingContainers(rawLine, stack);
+
+    // 2. If an open fence lost an enclosing container, close it at `lineStart`
+    //    and re-parse the dedented line in the remaining parent container.
+    if (fence && matchedDepth < fence.stackDepth) {
+      ranges.push([fence.start, lineStart]);
+      fence = null;
+    }
+
+    // 3. Still inside the exact container holding an open fence: only check for a valid closing fence.
+    if (fence) {
+      const indent = peekIndent(cursor);
+      const ch = rawLine[indent.offset];
+      if (indent.cols <= 3 && ch === fence.char) {
+        let runEnd = indent.offset + 1;
+        while (runEnd < rawLine.length && rawLine[runEnd] === ch) runEnd += 1;
+        if (runEnd - indent.offset >= fence.length && /^[ \t]*$/.test(rawLine.slice(runEnd))) {
+          ranges.push([fence.start, rawLineEnd]);
+          fence = null;
+        }
+      }
+      lineStart = nextLineStart;
+      continue;
+    }
+
+    // 4. Outside any fence: drop unmatched containers, then open nested containers / fence.
+    stack.length = matchedDepth;
+    while (!isRestBlank(cursor)) {
+      const indent = peekIndent(cursor);
+      if (indent.cols > 3) break;
+
+      if (rawLine[indent.offset] === '>') {
+        cursor.offset = indent.offset + 1;
+        cursor.col += indent.cols + 1;
+        cursor.virtualSpaces = 0;
+        if (rawLine[cursor.offset] === ' ' || rawLine[cursor.offset] === '\t') {
+          consumeVisualCols(cursor, 1);
+        }
+        stack.push({ kind: 'quote' });
+        continue;
+      }
+
+      const listMarker = tryConsumeListMarker(cursor);
+      if (listMarker) {
+        stack.push({ kind: 'list', contentIndent: listMarker.contentIndent });
+        continue;
+      }
+
+      const ch = rawLine[indent.offset];
+      if (ch === '`' || ch === '~') {
+        let runEnd = indent.offset + 1;
+        while (runEnd < rawLine.length && rawLine[runEnd] === ch) runEnd += 1;
+        const runLen = runEnd - indent.offset;
+        const rest = rawLine.slice(runEnd);
+        if (runLen >= 3 && (ch === '~' || !rest.includes('`'))) {
+          fence = {
+            char: ch,
+            length: runLen,
+            start: lineStart,
+            stackDepth: stack.length,
+          };
+        }
+      }
+      break;
+    }
+
+    lineStart = nextLineStart;
+  }
+
+  if (fence) {
+    ranges.push([fence.start, source.length]);
+  }
+  return ranges;
+}
+
 function scanOutsideMarkdownCode(
   source: string,
   onCandidate: (start: number) => number,
@@ -554,23 +784,33 @@ function scanOutsideMarkdownCode(
     }
     return;
   }
+  const fencedRanges = findMarkdownFencedCodeBlockRanges(source);
+  let fenceIdx = 0;
   let cursor = 0;
-  let codeDelimiter: { char: '`' | '~'; length: number } | null = null;
+  let inlineCodeLen = 0;
   while (cursor < source.length) {
+    while (fenceIdx < fencedRanges.length && fencedRanges[fenceIdx]![1] <= cursor) {
+      fenceIdx += 1;
+    }
+    if (fenceIdx < fencedRanges.length && cursor >= fencedRanges[fenceIdx]![0] && cursor < fencedRanges[fenceIdx]![1]) {
+      cursor = fencedRanges[fenceIdx]![1];
+      inlineCodeLen = 0;
+      continue;
+    }
     const char = source[cursor];
-    if (char === '`' || char === '~') {
+    if (char === '`') {
       let runEnd = cursor + 1;
-      while (source[runEnd] === char) runEnd += 1;
+      while (runEnd < source.length && source[runEnd] === '`') runEnd += 1;
       const runLength = runEnd - cursor;
-      if (codeDelimiter) {
-        if (codeDelimiter.char === char && runLength >= codeDelimiter.length) codeDelimiter = null;
-      } else if (char === '`' || runLength >= 3) {
-        codeDelimiter = { char, length: runLength };
+      if (inlineCodeLen > 0) {
+        if (runLength === inlineCodeLen) inlineCodeLen = 0;
+      } else {
+        inlineCodeLen = runLength;
       }
       cursor = runEnd;
       continue;
     }
-    if (!codeDelimiter && (char === '[' || (char === '!' && source[cursor + 1] === '['))) {
+    if (inlineCodeLen === 0 && (char === '[' || (char === '!' && source[cursor + 1] === '['))) {
       const nextCursor = onCandidate(cursor);
       if (nextCursor > cursor) {
         cursor = nextCursor;
@@ -762,8 +1002,103 @@ export function rewriteMarkdownLocalFileDestinations(
   return out + source.slice(last);
 }
 
+export interface MarkdownLocalFileLinkSpan {
+  start: number;
+  end: number;
+  destStart: number;
+  destEnd: number;
+  rawDestination: string;
+  normalizedPath: string;
+}
+
+/**
+ * Locate inline Markdown link/image spans outside inline code and fenced code
+ * blocks whose destinations resolve to local file paths, reusing the exact
+ * delimiter and spaced-path rules of `rewriteMarkdownLocalFileDestinations`.
+ */
+export function findMarkdownLocalFileLinkSpans(
+  source: string,
+): MarkdownLocalFileLinkSpan[] {
+  if (!source || !source.includes('](') || (!source.includes(')') && !source.includes('）'))) {
+    return [];
+  }
+  const delimiters = buildMatchingDelimiters(source);
+  const spans: MarkdownLocalFileLinkSpan[] = [];
+  const angleState: MonotonicCharState = { pos: -1, dead: false };
+  const angleParenState: MonotonicCharState = { pos: -1, dead: false };
+  const lfState: MonotonicCharState = { pos: -1, dead: false };
+  const crState: MonotonicCharState = { pos: -1, dead: false };
+
+  scanOutsideMarkdownCode(source, (start) => {
+    const unwrappedMatch = matchUnwrappedLocalMarkdownLink(source, start, delimiters);
+    let end = -1;
+    let span: { start: number; end: number; raw: string } | null = null;
+    if (unwrappedMatch) {
+      end = unwrappedMatch.end - 1;
+      span = {
+        start: unwrappedMatch.destinationStart,
+        end,
+        raw: source.slice(unwrappedMatch.destinationStart, end),
+      };
+    } else {
+      const labelStart = source[start] === '!' ? start + 1 : start;
+      if (source[labelStart] !== '[') return -1;
+      const labelEnd = delimiters.closeBracketByOpen.get(labelStart) ?? -1;
+      if (labelEnd < 0 || source[labelEnd + 1] !== '(') return -1;
+      const destinationStart = labelEnd + 2;
+      if (source[destinationStart] === '<') {
+        const lineEnd = findNextLineEndMonotonic(source, destinationStart, lfState, crState);
+        const angleEnd = findNextCharMonotonic(source, '>', destinationStart + 1, angleState);
+        if (angleEnd >= 0 && angleEnd < lineEnd) {
+          const parenEnd = findNextCharMonotonic(source, ')', angleEnd + 1, angleParenState);
+          if (parenEnd >= 0 && parenEnd < lineEnd) end = parenEnd;
+        }
+      } else {
+        end = delimiters.closeParenByOpen.get(labelEnd + 1) ?? -1;
+      }
+      if (end < 0) return -1;
+      span = findMarkdownLinkDestinationSpan(source, destinationStart, end);
+    }
+    if (!span) return end + 1;
+    const canonical = normalizeChatFileReference(span.raw);
+    if (canonical) {
+      spans.push({
+        start,
+        end: end + 1,
+        destStart: span.start,
+        destEnd: span.end,
+        rawDestination: span.raw,
+        normalizedPath: canonical,
+      });
+    }
+    return end + 1;
+  });
+
+  return spans;
+}
+
 const FILE_REFERENCE_BOUNDARY = '(?=$|[\\s`,;!?，。；！？、\'"”’）】》」』\\0]|\\.(?:\\s|$))';
-const ROOTED_FILE_REFERENCE_RE = new RegExp(`(?<![:/])(?:file:\\/\\/(?:localhost)?\\/|[A-Za-z]:[/\\\\]|~[/\\\\]|\\.{1,2}[/\\\\]|\\/)(?!\\s)[^\`\\r\\n\\0<>"|]{0,512}?\\.[\\p{L}\\p{N}]{1,10}(?::\\d+(?::\\d+)?)?${FILE_REFERENCE_BOUNDARY}`, 'giu');
+const ROOTED_LEFT_BOUNDARY = '(?<![\\w\\p{L}\\p{N}.:/\\\\~\\-])';
+export const ROOTED_FILE_REFERENCE_RE = new RegExp(`${ROOTED_LEFT_BOUNDARY}(?:file:\\/\\/(?:localhost)?\\/|[A-Za-z]:[/\\\\]|~[/\\\\]|\\.{1,2}[/\\\\]|\\/)(?!\\s)[^\`\\r\\n\\0<>"|]{0,512}?\\.[\\p{L}\\p{N}]{1,10}(?::\\d+(?::\\d+)?)?${FILE_REFERENCE_BOUNDARY}`, 'giu');
+const INNER_EXPLICIT_PATH_START_RE = /[\s（(【\[「『：，。；！？、,;=](file:\/\/(?:localhost)?\/|[A-Za-z]:[/\\]|~[/\\]|\.{1,2}[/\\]|\/(?!\s))/giu;
+
+/**
+ * Find the earliest offset strictly inside `raw` where a separate explicit local path begins
+ * after a whitespace/punctuation boundary (e.g. `/stop /tmp/a.txt` or `/30预付 7,142） /var/log/app.log`).
+ * Never triggers on ordinary spaces inside directory/file names (e.g. `/home/user/My Docs/report.pdf`).
+ */
+function findInnerExplicitPathStart(raw: string): number {
+  if (!raw || raw.length < 3) return -1;
+  INNER_EXPLICIT_PATH_START_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = INNER_EXPLICIT_PATH_START_RE.exec(raw)) !== null) {
+    const innerStart = match.index + 1;
+    if (innerStart > 0 && innerStart < raw.length) {
+      return innerStart;
+    }
+  }
+  return -1;
+}
 const RELATIVE_FILE_REFERENCE_RE = new RegExp(`(?<![:/\\\\\\w\\p{L}.$~()（）-])(?:[\\w\\p{L}.$~()（）-]+[/\\\\])+[\\w\\p{L}.$~()（）-]+\\.[\\p{L}\\p{N}]{1,10}(?::\\d+(?::\\d+)?)?${FILE_REFERENCE_BOUNDARY}`, 'gu');
 const BARE_FILE_REFERENCE_RE = new RegExp(`(?<![:/\\\\\\w\\p{L}.$~()（）-])[\\w\\p{L}.$~()（）-]+\\.[\\p{L}\\p{N}]{1,10}(?::\\d+(?::\\d+)?)?${FILE_REFERENCE_BOUNDARY}`, 'gu');
 const NON_LOCAL_REFERENCE_RE = new RegExp(
@@ -898,6 +1233,7 @@ export function resolveDelimitedChatFileReference(
 function tryMatchStandaloneExplicitLocalPath(text: string): ChatFileReferenceMatch | null {
   if (!text || !hasExplicitLocalPathPrefix(text) || /[<>"|]/.test(text)) return null;
   if (/[/\\]\s/.test(text) || text.includes('：')) return null;
+  if (findInnerExplicitPathStart(text) >= 0) return null;
   const path = resolveDelimitedChatFileReference(text);
   if (!path) return null;
   ROOTED_FILE_REFERENCE_RE.lastIndex = 0;
@@ -947,9 +1283,24 @@ export function findChatFileReferencesInText(text: string): ChatFileReferenceMat
       const end = start + match[0].length;
       if (occupied.some(([left, right]) => start < right && end > left)) continue;
       const raw = text.slice(start, end);
+      if (regexp === ROOTED_FILE_REFERENCE_RE) {
+        // When a slash-led date/command precedes a separate explicit path on the same line
+        // (e.g. ` /stop /tmp/a.txt` or ` /30预付 7,142） /var/log/app.log`), jump to the inner
+        // explicit path instead of merging both into one broken reference.
+        const innerOffset = findInnerExplicitPathStart(raw);
+        if (innerOffset > 0) {
+          regexp.lastIndex = start + innerOffset;
+          continue;
+        }
+      }
+      if (regexp === RELATIVE_FILE_REFERENCE_RE && /^[（(【\[「『][\\/]/.test(raw)) {
+        // Let `ROOTED_FILE_REFERENCE_RE` capture `（/home/k1/app/a.ts）` without the wrapper.
+        continue;
+      }
       const path = normalizeChatFileReference(raw);
       if (!path) continue;
       if (regexp === BARE_FILE_REFERENCE_RE ? !isKnownBareFilename(path) : !chatPathHasFileExtension(path)) {
+        // Keep exec positioned past `end` (never rewind to `start + 1`, which splits surrogate pairs under `/gu`).
         continue;
       }
       if (/\s/.test(path)) {

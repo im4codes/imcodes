@@ -457,10 +457,25 @@ export function useIosNativePasteOverlay<TOwnerSnapshot>({
       scheduleRefreshSync();
     };
 
+    const onScroll = (event: Event) => {
+      const target = event.target;
+      if (target && target !== window && target !== document && target !== document.documentElement && target !== document.body) {
+        const targetNode = target as Node;
+        const btnEl = buttonRef.current;
+        if (typeof targetNode.contains === 'function') {
+          const containsBtn = Boolean(btnEl && targetNode.contains(btnEl));
+          if (!containsBtn && !isOrContainsOverlayCandidate(targetNode)) {
+            return;
+          }
+        }
+      }
+      scheduleRefreshSync();
+    };
+
     const focusEl = focusTargetRef?.current;
     focusEl?.addEventListener('focusin', scheduleClaimSync);
     window.addEventListener('resize', scheduleRefreshSync);
-    window.addEventListener('scroll', scheduleRefreshSync, true);
+    window.addEventListener('scroll', onScroll, true);
     window.addEventListener('focus', scheduleForceRefreshSync);
     window.addEventListener('pageshow', scheduleForceRefreshSync);
     window.addEventListener('blur', onWindowBlur);
@@ -481,7 +496,7 @@ export function useIosNativePasteOverlay<TOwnerSnapshot>({
       mutationObs?.disconnect();
       focusEl?.removeEventListener('focusin', scheduleClaimSync);
       window.removeEventListener('resize', scheduleRefreshSync);
-      window.removeEventListener('scroll', scheduleRefreshSync, true);
+      window.removeEventListener('scroll', onScroll, true);
       window.removeEventListener('focus', scheduleForceRefreshSync);
       window.removeEventListener('pageshow', scheduleForceRefreshSync);
       window.removeEventListener('blur', onWindowBlur);

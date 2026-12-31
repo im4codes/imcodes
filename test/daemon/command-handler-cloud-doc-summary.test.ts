@@ -792,4 +792,87 @@ describe('command-handler cloud_doc.summary_request', () => {
       resetFailureTracking();
     }
   });
+
+  it('falls back to installed opencode-sdk (big-pickle) when primary/backup breakers are open and no opencode session is active', async () => {
+    const completeListeners = new Set<(sid: string, msg: { content: string }) => void>();
+    const errorListeners = new Set<(sid: string, err: unknown) => void>();
+    const opencodeProvider = {
+      id: 'opencode-sdk',
+      capabilities: { sessionSystemPrompt: true },
+      createSession: vi.fn(async () => 'doc-opencode-sid'),
+      send: vi.fn(async (sid: string) => {
+        queueMicrotask(() => {
+          for (const cb of completeListeners) {
+            cb(sid, { content: 'OpenCode fallback cloud doc summary.' });
+          }
+        });
+      }),
+      endSession: vi.fn(async () => {}),
+      onComplete(cb: (sid: string, msg: { content: string }) => void) {
+        completeListeners.add(cb);
+        return () => { completeListeners.delete(cb); };
+      },
+      onError(cb: (sid: string, err: unknown) => void) {
+        errorListeners.add(cb);
+        return () => { errorListeners.delete(cb); };
+      },
+    };
+    vi.mocked(ensureProviderConnected).mockResolvedValue(opencodeProvider as never);
+    listSessionsMock.mockReturnValue([]);
+
+    setContextModelRuntimeConfig({
+      modelSelectionMode: 'manual',
+      primaryContextBackend: 'agy-sdk',
+      primaryContextModel: 'gemini-3.8-flash-low',
+      backupContextBackend: 'claude-code-sdk',
+      backupContextModel: 'haiku',
+    });
+    resetFailureTracking();
+    resumeAcceptingCompression();
+    const now = Date.now();
+    for (let i = 0; i < 3; i += 1) {
+      compressorTesting.recordFailure('agy-sdk', now);
+      compressorTesting.recordFailure('claude-code-sdk', now);
+    }
+
+    const loadCreds = vi.fn().mockResolvedValue({
+      workerUrl: 'https://cloud.example.invalid',
+      serverId: 'srv-1',
+      token: 'daemon-tok',
+    });
+    const opencodeCli = await import('../../src/agent/providers/opencode-cli.js');
+    const isEmbeddedSpy = vi.spyOn(opencodeCli, 'isEmbeddedOpenCodeRuntimeSupported').mockReturnValue(true);
+    const resolveCliSpy = vi.spyOn(opencodeCli, 'resolveOpenCodeCliAsyncForSdk').mockResolvedValue('/usr/local/bin/opencode');
+    const fallbackMod = await import('../../src/context/compression-fallback.js');
+    fallbackMod.__resetCompressionFallbackCacheForTests();
+
+    try {
+      const posted: Array<Record<string, unknown>> = [];
+      const fetchImpl = vi.fn(async (_url: string, init?: RequestInit) => {
+        posted.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      });
+      const ok = await handleCloudDocSummaryRequest(
+        {
+          docId: 'cdoc_opencode_fb',
+          name: 'fallback.md',
+          contentSha256: 'sha_oc_fb',
+          excerpt: 'Fallback summary content',
+        },
+        { loadCreds, fetchImpl: fetchImpl as unknown as typeof fetch },
+      );
+      expect(ok).toBe(true);
+      expect(posted[0]?.aiSummary).toBe('OpenCode fallback cloud doc summary.');
+      expect(ensureProviderConnected).toHaveBeenCalledWith('opencode-sdk', {}, { fallbackOnly: true });
+      expect(opencodeProvider.createSession).toHaveBeenCalledWith(expect.objectContaining({
+        agentId: 'opencode/big-pickle',
+      }));
+    } finally {
+      isEmbeddedSpy.mockRestore();
+      resolveCliSpy.mockRestore();
+      fallbackMod.__resetCompressionFallbackCacheForTests();
+      setContextModelRuntimeConfig(null);
+      resetFailureTracking();
+    }
+  });
 });

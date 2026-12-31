@@ -20,6 +20,11 @@ import {
   type AggregatePooledWsLike,
 } from '../src/aggregate-ws-pool.js';
 import { MSG_DAEMON_ONLINE, MSG_DAEMON_OFFLINE } from '@shared/ack-protocol.js';
+import {
+  ASK_ANSWER_RESOLVED_MSG,
+  ASK_ANSWER_RESOLVED_SNAPSHOT_MSG,
+  type AskAnswerResolvedItem,
+} from '@shared/ask-answer.js';
 import { DAEMON_MSG } from '@shared/daemon-events.js';
 import { SUBSESSION_CREATED_BATCH_MSG } from '@shared/scale-limits.js';
 import { mergeLoadedSubSession, type SubSessionData } from '../src/hooks/useSubSessions.js';
@@ -830,5 +835,85 @@ describe('AggregateWsPool', () => {
     expect(pool.evictByServer('srv-same', { externalRelayOrigin: null })).toBe(1);
     expect(pool.getSnapshot(poolKeyPrimary)).toBeNull();
     expect(pool.getSnapshot(poolKeyRelayB)).not.toBeNull();
+  });
+
+  it('forwards ask.answer.resolved, snapshots, and accepted command.ack from parked sockets and requests snapshot on connect/foreground', () => {
+    const pool = new AggregateWsPool();
+    const received: Array<{ serverId: string; item: AskAnswerResolvedItem; accountUserId: string | null }> = [];
+    pool.setAskResolvedListener((serverId, item, explicitAccountUserId) => {
+      received.push({ serverId, item, accountUserId: explicitAccountUserId });
+    });
+
+    const scope = buildAggregateWsAccountScope('https://primary.example', 'u1', 'comp-1');
+    const key = buildAggregateWsPoolKey(scope, 'srv-b', null);
+    let snapshotCalls = 0;
+    const ws = createMockWs('srv-b', true);
+    ws.requestAskResolvedSnapshot = () => {
+      snapshotCalls += 1;
+    };
+    ws.getExplicitAccountUserId = () => 'comp-1';
+
+    pool.acquire({ key, serverId: 'srv-b', accountScopeKey: scope, maxEntries: 4, create: () => ws });
+    pool.park(key, undefined, 4);
+
+    // Connected event requests fresh ask resolved snapshot
+    ws.emitMessage({ type: 'session.event', event: 'connected', session: '', state: 'connected', reason: 'socket_open' } as ServerMessage);
+    expect(snapshotCalls).toBe(1);
+
+    // Foreground return requests fresh snapshot for connected parked sockets
+    pool.notifyForegrounded(false);
+    expect(snapshotCalls).toBe(2);
+
+    // Live resolved frame
+    ws.emitMessage({
+      type: ASK_ANSWER_RESOLVED_MSG,
+      sessionName: 'deck_b_brain',
+      toolUseId: 'tu-b1',
+      answer: 'Opt B',
+      disposition: 'answered',
+      resolvedAt: 1_700_000_000_000,
+    } as ServerMessage);
+
+    // Snapshot frame
+    ws.emitMessage({
+      type: ASK_ANSWER_RESOLVED_SNAPSHOT_MSG,
+      serverId: 'srv-b',
+      items: [
+        {
+          sessionName: 'deck_b_brain',
+          eventId: 'evt-b2',
+          disposition: 'dismissed',
+          resolvedAt: 1_700_000_001_000,
+        },
+      ],
+    } as ServerMessage);
+
+    // Accepted command.ack with askToolUseId
+    ws.emitMessage({
+      type: 'command.ack',
+      commandId: 'cmd-b3',
+      session: 'deck_b_brain',
+      status: 'accepted',
+      askToolUseId: 'tu-b3',
+      askQuestionEventId: 'evt-b3',
+    } as ServerMessage);
+
+    expect(received).toEqual([
+      {
+        serverId: 'srv-b',
+        accountUserId: 'comp-1',
+        item: expect.objectContaining({ sessionName: 'deck_b_brain', toolUseId: 'tu-b1', answer: 'Opt B', disposition: 'answered' }),
+      },
+      {
+        serverId: 'srv-b',
+        accountUserId: 'comp-1',
+        item: expect.objectContaining({ sessionName: 'deck_b_brain', eventId: 'evt-b2', disposition: 'dismissed' }),
+      },
+      {
+        serverId: 'srv-b',
+        accountUserId: 'comp-1',
+        item: expect.objectContaining({ sessionName: 'deck_b_brain', toolUseId: 'tu-b3', eventId: 'evt-b3', disposition: 'answered' }),
+      },
+    ]);
   });
 });

@@ -58,11 +58,14 @@ import {
 import type { DaemonCredential } from '../daemon/machine-mcp-deps.js';
 import type { RefreshSharedMachineAuthorityFn } from '../daemon/shared-machine-authority.js';
 import { getCloudDocsGuideText } from './cloud-docs-guide.js';
+import { registerCloudDocSearchCommands } from './cloud-docs-search-commands.js';
 
 export type CloudDocsCliResult = CloudDocsCliExecutionResult;
 
 export interface RunCloudDocsCliOptions {
   env?: Record<string, string | undefined>;
+  sessionName?: string;
+  actorHistoryIsolated?: boolean;
   fetchImpl?: typeof fetch;
   signal?: AbortSignal;
   loadCredential?: (homeDir?: string) => Promise<DaemonCredential | null>;
@@ -477,6 +480,8 @@ export async function runCloudDocsCli(
       serverId: flags.serverId,
       token: flags.token,
       home: flags.home,
+      sessionName: options.sessionName,
+      actorHistoryIsolated: options.actorHistoryIsolated,
       env,
       loadCredential: options.loadCredential,
       loadSharedMachineAuthority: options.loadSharedMachineAuthority,
@@ -1716,6 +1721,19 @@ export async function runCloudDocsCli(
         ctx.flags.json,
       );
     });
+  });
+
+  registerCloudDocSearchCommands({
+    program,
+    addAuthAndFormatOptions,
+    configureCmd,
+    extractCommonFlags,
+    acquireCreds,
+    finishClientResult,
+    fail,
+    succeed,
+    parsePositiveInt,
+    isCloudDocRecordId,
   });
 
   const effectiveArgv = argv.length > 0 ? argv : ['--help'];

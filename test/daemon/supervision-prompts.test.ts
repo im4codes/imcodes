@@ -48,6 +48,7 @@ import {
   REMOTE_DESKTOP_OUTPUT_CONTRACT,
   REMOTE_DESKTOP_OUTPUT_CONTRACT_ID,
   buildCloudDocOutputContract,
+  buildCmdSafeFileOutputContract,
   buildFileOutputContract,
   buildRemoteDesktopOutputContract,
 } from '../../shared/file-output-contract.js';
@@ -65,6 +66,9 @@ describe('supervision prompts', () => {
     expect(SUPERVISION_TRUSTED_EXECUTION_CONTRACT_IDS).toContain(REMOTE_DESKTOP_OUTPUT_CONTRACT_ID);
     expect(buildFileOutputContract()).toContain('"repoRelative":"resolve_against_workspace_if_only_known"');
     expect(buildFileOutputContract()).toContain('"scope":"local_files_only_never_cloud_docs"');
+    expect(FILE_OUTPUT_CONTRACT.messages).toBe('every_user_visible_text_including_heads_up_status_updates_and_parentheticals');
+    expect(FILE_OUTPUT_CONTRACT.multipleFiles).toBe('link_each_file_with_its_own_absolute_path');
+    expect(FILE_OUTPUT_CONTRACT.genericMentionWithoutPath).toBe('describe_in_plain_words_without_filename_or_extension');
     expect(FILE_OUTPUT_CONTRACT.turns).toBe('required_in_turn_1_turn_2_and_all_later_replies');
     expect(FILE_OUTPUT_CONTRACT.repeatedMentions).toBe('full_markdown_link_with_absolute_path_on_every_occurrence');
     expect(FILE_OUTPUT_CONTRACT.forbidden).toEqual([
@@ -73,12 +77,23 @@ describe('supervision prompts', () => {
       'relative_path',
       'unlinked_filename',
       'missing_absolute_path',
+      'parenthetical_filename',
+      'shorthand_filename_with_extension',
     ]);
+    expect(buildCmdSafeFileOutputContract()).not.toMatch(/["'%!\\^\r\n]/);
     expect(FILE_OUTPUT_MANDATORY_RULE).not.toContain('`');
     expect(FILE_OUTPUT_MANDATORY_RULE).not.toContain('$');
     expect(FILE_OUTPUT_MANDATORY_RULE).not.toContain(FILE_OUTPUT_CONTRACT_ID);
+    expect(FILE_OUTPUT_MANDATORY_RULE).not.toMatch(/["'%!\\^\r\n]/);
+    expect(FILE_OUTPUT_MANDATORY_RULE).toContain('1-line heads-up');
+    expect(FILE_OUTPUT_MANDATORY_RULE).toContain('parentheticals');
+    expect(FILE_OUTPUT_MANDATORY_RULE).toContain('inline-code');
+    expect(FILE_OUTPUT_MANDATORY_RULE).toContain('Link each concrete file separately');
+    expect(FILE_OUTPUT_MANDATORY_RULE).toContain('without filename or extension');
+    expect(FILE_OUTPUT_MANDATORY_RULE).toContain('preview unavailable');
     expect(FILE_OUTPUT_MANDATORY_RULE).toContain('[display name](/absolute/full/path)');
     expect(FILE_OUTPUT_MANDATORY_RULE).toContain('[CloudDoc: <name> | id=<docId>]');
+    expect(FILE_OUTPUT_MANDATORY_RULE.length).toBeLessThanOrEqual(530);
     expect(buildCloudDocOutputContract()).toContain('[CloudDoc: <name> | id=<docId>]');
     expect(buildRemoteDesktopOutputContract()).toContain('[RemoteDesktop: <name> | id=<id>]');
 

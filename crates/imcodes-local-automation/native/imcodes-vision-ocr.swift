@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreVideo
 import Foundation
 import ImageIO
 import Vision
@@ -16,7 +17,7 @@ import FoundationModels
 // Reads one JSON request per line from stdin and writes one JSON response per line to stdout.
 //
 // Backward-compatible default OCR protocol (when `action` is omitted or "ocr"):
-//   Request:  {"imagePath":"/abs/file.png","roi":[0.0,0.85,1.0,0.15],"fast":true,"languages":["zh-Hans","en-US"]}
+//   Request:  {"imagePath":"/abs/file.png","roi":[0.0,0.85,1.0,0.15],"fast":true,"languages":["zh-Hans","en-US"],"maxDimension":1280}
 //         or  {"imageBase64":"...","roi":[0.0,0.0,1.0,1.0],"fast":false}
 //   Response: {"ok":true,"hits":[{"text":"...","confidence":0.99,"bbox":[x,y,w,h]}],"width":100,"height":100}
 //         or  {"ok":false,"error":"..."}
@@ -39,6 +40,7 @@ struct WorkerRequest: Decodable {
     let roi: [Double]?
     let fast: Bool?
     let languages: [String]?
+    let maxDimension: Int?
     let text: String?
     let sourceText: String?
     let sourceLang: String?
@@ -87,9 +89,39 @@ func loadCGImage(from request: WorkerRequest) -> CGImage? {
     } else {
         return nil
     }
+    let sourceOptions = [
+        kCGImageSourceShouldCache: false,
+        kCGImageSourceShouldCacheImmediately: false,
+    ] as CFDictionary
     guard let imageData = data,
-          let source = CGImageSourceCreateWithData(imageData as CFData, nil),
-          let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+          let source = CGImageSourceCreateWithData(imageData as CFData, sourceOptions) else {
+        return nil
+    }
+    if let maxDim = request.maxDimension, maxDim > 0 {
+        // Avoid allocating a full-resolution bitmap when downscaling large Retina screenshots.
+        // Skip thumbnail generation if the source is already within maxDim so small images are never upscaled.
+        var shouldDownscale = true
+        if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, sourceOptions) as? [CFString: Any],
+           let pw = props[kCGImagePropertyPixelWidth] as? Int,
+           let ph = props[kCGImagePropertyPixelHeight] as? Int,
+           pw > 0,
+           ph > 0 {
+            shouldDownscale = max(pw, ph) > maxDim
+        }
+        if shouldDownscale {
+            let thumbOptions = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxDim,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCache: false,
+                kCGImageSourceShouldCacheImmediately: false,
+            ] as CFDictionary
+            if let thumb = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions) {
+                return thumb
+            }
+        }
+    }
+    guard let cgImage = CGImageSourceCreateImageAtIndex(source, 0, sourceOptions) else {
         return nil
     }
     return cgImage
@@ -99,72 +131,126 @@ func clamp01(_ value: Double) -> Double {
     return min(max(value, 0.0), 1.0)
 }
 
-func recognize(request: WorkerRequest) -> OcrResponse {
-    guard let fullImage = loadCGImage(from: request) else {
-        return OcrResponse(ok: false, hits: nil, width: nil, height: nil, error: "failed_to_load_image")
-    }
-
-    let imgW = fullImage.width
-    let imgH = fullImage.height
-    let roi = request.roi ?? [0.0, 0.0, 1.0, 1.0]
-    let rx = roi.count >= 4 ? clamp01(roi[0]) : 0.0
-    let ry = roi.count >= 4 ? clamp01(roi[1]) : 0.0
-    let rw = roi.count >= 4 ? clamp01(roi[2]) : 1.0
-    let rh = roi.count >= 4 ? clamp01(roi[3]) : 1.0
-
-    let cropX = Int((rx * Double(imgW)).rounded(.down))
-    let cropY = Int((ry * Double(imgH)).rounded(.down))
-    let cropW = max(1, Int((rw * Double(imgW)).rounded(.up)))
-    let cropH = max(1, Int((rh * Double(imgH)).rounded(.up)))
-    let safeRect = CGRect(
-        x: min(cropX, max(0, imgW - 1)),
-        y: min(cropY, max(0, imgH - 1)),
-        width: min(cropW, max(1, imgW - min(cropX, max(0, imgW - 1)))),
-        height: min(cropH, max(1, imgH - min(cropY, max(0, imgH - 1))))
+/// Copy a `CGImage` into a standalone 32BGRA `CVPixelBuffer` so Vision never holds
+/// onto a `CGImage`-backed buffer (avoids a per-frame leak in `VNImageRequestHandler(cgImage:)`
+/// observed on macOS 27.2.1 while keeping normalized ROI crop coordinates identical).
+func makePixelBuffer(from image: CGImage) -> CVPixelBuffer? {
+    let width = image.width
+    let height = image.height
+    guard width > 0, height > 0 else { return nil }
+    var pixelBuffer: CVPixelBuffer?
+    let attrs = [
+        kCVPixelBufferCGImageCompatibilityKey: true,
+        kCVPixelBufferCGBitmapContextCompatibilityKey: true,
+    ] as CFDictionary
+    let status = CVPixelBufferCreate(
+        kCFAllocatorDefault,
+        width,
+        height,
+        kCVPixelFormatType_32BGRA,
+        attrs,
+        &pixelBuffer
     )
-
-    let targetImage = fullImage.cropping(to: safeRect) ?? fullImage
-    let effectiveRx = Double(safeRect.origin.x) / Double(max(1, imgW))
-    let effectiveRy = Double(safeRect.origin.y) / Double(max(1, imgH))
-    let effectiveRw = Double(safeRect.width) / Double(max(1, imgW))
-    let effectiveRh = Double(safeRect.height) / Double(max(1, imgH))
-
-    let vnRequest = VNRecognizeTextRequest()
-    vnRequest.recognitionLevel = (request.fast ?? false) ? .fast : .accurate
-    vnRequest.usesLanguageCorrection = false
-    let langs = request.languages ?? ["zh-Hans", "en-US"]
-    if !langs.isEmpty {
-        vnRequest.recognitionLanguages = langs
+    guard status == kCVReturnSuccess, let pb = pixelBuffer else { return nil }
+    let lockStatus = CVPixelBufferLockBaseAddress(pb, [])
+    guard lockStatus == kCVReturnSuccess else { return nil }
+    defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+    guard let base = CVPixelBufferGetBaseAddress(pb) else { return nil }
+    let bytesPerRow = CVPixelBufferGetBytesPerRow(pb)
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+    guard let ctx = CGContext(
+        data: base,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: bytesPerRow,
+        space: colorSpace,
+        bitmapInfo: bitmapInfo
+    ) else {
+        return nil
     }
+    ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+    return pb
+}
 
-    let handler = VNImageRequestHandler(cgImage: targetImage, options: [:])
-    do {
-        try handler.perform([vnRequest])
-    } catch {
-        return OcrResponse(ok: false, hits: nil, width: imgW, height: imgH, error: "vision_perform_failed: \(error.localizedDescription)")
-    }
-
-    var hits: [OcrHit] = []
-    if let observations = vnRequest.results {
-        for obs in observations {
-            guard let top = obs.topCandidates(1).first else { continue }
-            let text = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
-            if text.isEmpty { continue }
-            let b = obs.boundingBox
-            // Convert Vision bottom-left crop coords to full-image top-left normalized coords.
-            let nx = effectiveRx + Double(b.origin.x) * effectiveRw
-            let ny = effectiveRy + (1.0 - Double(b.origin.y) - Double(b.height)) * effectiveRh
-            let nw = Double(b.width) * effectiveRw
-            let nh = Double(b.height) * effectiveRh
-            hits.append(OcrHit(
-                text: text,
-                confidence: top.confidence,
-                bbox: [Float(nx), Float(ny), Float(nw), Float(nh)]
-            ))
+func recognize(request: WorkerRequest) -> OcrResponse {
+    return autoreleasepool {
+        guard let fullImage = loadCGImage(from: request) else {
+            return OcrResponse(ok: false, hits: nil, width: nil, height: nil, error: "failed_to_load_image")
         }
-    }
 
-    return OcrResponse(ok: true, hits: hits, width: imgW, height: imgH, error: nil)
+        let imgW = fullImage.width
+        let imgH = fullImage.height
+        let roi = request.roi ?? [0.0, 0.0, 1.0, 1.0]
+        let rx = roi.count >= 4 ? clamp01(roi[0]) : 0.0
+        let ry = roi.count >= 4 ? clamp01(roi[1]) : 0.0
+        let rw = roi.count >= 4 ? clamp01(roi[2]) : 1.0
+        let rh = roi.count >= 4 ? clamp01(roi[3]) : 1.0
+
+        let cropX = Int((rx * Double(imgW)).rounded(.down))
+        let cropY = Int((ry * Double(imgH)).rounded(.down))
+        let cropW = max(1, Int((rw * Double(imgW)).rounded(.up)))
+        let cropH = max(1, Int((rh * Double(imgH)).rounded(.up)))
+        let safeRect = CGRect(
+            x: min(cropX, max(0, imgW - 1)),
+            y: min(cropY, max(0, imgH - 1)),
+            width: min(cropW, max(1, imgW - min(cropX, max(0, imgW - 1)))),
+            height: min(cropH, max(1, imgH - min(cropY, max(0, imgH - 1))))
+        )
+
+        let isFullImage = safeRect.origin.x == 0
+            && safeRect.origin.y == 0
+            && Int(safeRect.width) == imgW
+            && Int(safeRect.height) == imgH
+        let targetImage = isFullImage ? fullImage : (fullImage.cropping(to: safeRect) ?? fullImage)
+        let effectiveRx = Double(safeRect.origin.x) / Double(max(1, imgW))
+        let effectiveRy = Double(safeRect.origin.y) / Double(max(1, imgH))
+        let effectiveRw = Double(safeRect.width) / Double(max(1, imgW))
+        let effectiveRh = Double(safeRect.height) / Double(max(1, imgH))
+
+        let vnRequest = VNRecognizeTextRequest()
+        vnRequest.recognitionLevel = (request.fast ?? false) ? .fast : .accurate
+        vnRequest.usesLanguageCorrection = false
+        let langs = request.languages ?? ["zh-Hans", "en-US"]
+        if !langs.isEmpty {
+            vnRequest.recognitionLanguages = langs
+        }
+
+        let handler: VNImageRequestHandler
+        if let pixelBuffer = makePixelBuffer(from: targetImage) {
+            handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, options: [:])
+        } else {
+            handler = VNImageRequestHandler(cgImage: targetImage, options: [:])
+        }
+        do {
+            try handler.perform([vnRequest])
+        } catch {
+            return OcrResponse(ok: false, hits: nil, width: imgW, height: imgH, error: "vision_perform_failed: \(error.localizedDescription)")
+        }
+
+        var hits: [OcrHit] = []
+        if let observations = vnRequest.results {
+            for obs in observations {
+                guard let top = obs.topCandidates(1).first else { continue }
+                let text = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
+                if text.isEmpty { continue }
+                let b = obs.boundingBox
+                // Convert Vision bottom-left crop coords to full-image top-left normalized coords.
+                let nx = effectiveRx + Double(b.origin.x) * effectiveRw
+                let ny = effectiveRy + (1.0 - Double(b.origin.y) - Double(b.height)) * effectiveRh
+                let nw = Double(b.width) * effectiveRw
+                let nh = Double(b.height) * effectiveRh
+                hits.append(OcrHit(
+                    text: text,
+                    confidence: top.confidence,
+                    bbox: [Float(nx), Float(ny), Float(nw), Float(nh)]
+                ))
+            }
+        }
+
+        return OcrResponse(ok: true, hits: hits, width: imgW, height: imgH, error: nil)
+    }
 }
 
 func detectSourceLanguageIdentifier(_ text: String, explicit: String?) -> String? {
@@ -392,20 +478,23 @@ let decoder = JSONDecoder()
 let encoder = JSONEncoder()
 
 while let line = readLine(strippingNewline: true) {
-    let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-    if trimmed.isEmpty { continue }
-    guard let data = trimmed.data(using: .utf8),
-          let req = try? decoder.decode(WorkerRequest.self, from: data) else {
-        writeJsonLine(OcrResponse(ok: false, hits: nil, width: nil, height: nil, error: "invalid_request_json"), encoder: encoder)
-        continue
-    }
-    let action = (req.action ?? "ocr").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    switch action {
-    case "capabilities":
-        writeJsonLine(probeCapabilities(request: req), encoder: encoder)
-    case "translate":
-        writeJsonLine(translate(request: req), encoder: encoder)
-    default:
-        writeJsonLine(recognize(request: req), encoder: encoder)
+    // Drain per-request Objective-C/CoreGraphics/Vision autoreleased buffers immediately.
+    autoreleasepool {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return }
+        guard let data = trimmed.data(using: .utf8),
+              let req = try? decoder.decode(WorkerRequest.self, from: data) else {
+            writeJsonLine(OcrResponse(ok: false, hits: nil, width: nil, height: nil, error: "invalid_request_json"), encoder: encoder)
+            return
+        }
+        let action = (req.action ?? "ocr").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch action {
+        case "capabilities":
+            writeJsonLine(probeCapabilities(request: req), encoder: encoder)
+        case "translate":
+            writeJsonLine(translate(request: req), encoder: encoder)
+        default:
+            writeJsonLine(recognize(request: req), encoder: encoder)
+        }
     }
 }

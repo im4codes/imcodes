@@ -4,6 +4,7 @@ import { ALIAS_API_PATH } from './alias-types.js';
 import { VERIFICATION_MACHINE_API_PATH } from './verification-machine.js';
 import { MESSAGE_PINS_API_PATH } from './message-pins.js';
 import { DELIVERABLES_API_PATH } from './deliverables.js';
+import { RECENT_TOPICS_API_PATH } from './recent-topics.js';
 import { WORK_REPORTS_API_PATH } from './work-reports.js';
 import { WORK_PLANS_API_PATH } from './work-plans.js';
 import { CAPABILITY_HTTP_PATH } from './capability-management.js';
@@ -22,6 +23,12 @@ import {
   CLOUD_DOCS_OPS_SUBPATH,
   RECENT_DOCUMENTS_API_PATH,
 } from './cloud-docs.js';
+import {
+  CLOUD_DOC_INDEX_STATUS_API_PATH,
+  CLOUD_DOC_REINDEX_SUBPATH,
+  CLOUD_DOC_SEARCH_API_PATH,
+  CLOUD_DOC_WIKI_INDEX_SUBPATH,
+} from './cloud-doc-search.js';
 import { WORKER_SESSION_SNAPSHOT_ROUTE_SEGMENT } from './worker-session-snapshot.js';
 import { CONTROLLED_NODE_ARTIFACT_UPGRADE_PATH } from './controlled-node-artifacts.js';
 import { COMPUTER_USE_UI_TREE_BLOCKLIST_API_PATH } from './computer-use.js';
@@ -36,6 +43,8 @@ import { QUICK_COLLAB_API_PATH } from './quick-collab-agents.js';
 import { QUICK_COLLAB_VOTE_API_PATH } from './quick-collab-votes.js';
 import { R2_RELAY_API } from './r2-relay.js';
 import { SESSION_CONTROL_COLLAB_PATHS } from './session-mcp-control.js';
+import { CHANNEL_DAEMON_BOTS_SUBPATH } from './channel-plugins.js';
+import { MOBILE_ASSISTANT_API_PATH } from './mobile-assistant.js';
 
 export const DAEMON_TOKEN_ROUTE_NOT_ALLOWED = 'daemon_token_route_not_allowed';
 export type DaemonHttpMethod = 'GET' | 'HEAD' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
@@ -68,6 +77,8 @@ export const DAEMON_TOKEN_ROUTES: readonly DaemonTokenRoute[] = [
   full('DELETE', `${ALIAS_API_PATH}/:name`),
   full('GET', VOICE_HOTWORDS_API_PATH),
   full('PUT', VOICE_HOTWORDS_API_PATH),
+  full('GET', MOBILE_ASSISTANT_API_PATH.DEVICES),
+  full('POST', MOBILE_ASSISTANT_API_PATH.INVOKE),
   full('GET', MESSAGE_PINS_API_PATH),
   full('GET', `${MESSAGE_PINS_API_PATH}/:id`),
   full('POST', MESSAGE_PINS_API_PATH),
@@ -77,6 +88,10 @@ export const DAEMON_TOKEN_ROUTES: readonly DaemonTokenRoute[] = [
   full('POST', DELIVERABLES_API_PATH),
   full('PATCH', `${DELIVERABLES_API_PATH}/:id`),
   full('DELETE', `${DELIVERABLES_API_PATH}/:id`),
+  full('GET', RECENT_TOPICS_API_PATH),
+  full('POST', RECENT_TOPICS_API_PATH),
+  full('PATCH', `${RECENT_TOPICS_API_PATH}/:id`),
+  full('DELETE', `${RECENT_TOPICS_API_PATH}/:id`),
   full('GET', WORK_REPORTS_API_PATH),
   full('GET', `${WORK_REPORTS_API_PATH}/:id`),
   full('POST', WORK_REPORTS_API_PATH),
@@ -172,9 +187,18 @@ export const DAEMON_TOKEN_ROUTES: readonly DaemonTokenRoute[] = [
   full('PUT', `${server}/supervision/user-defaults/daemon`),
   full('GET', `${server}/${CLI_CONTROL_DAEMON_SUBPATH}`),
   full('GET', `${server}/repo-callbacks/daemon`),
+  full('GET', `${server}${CHANNEL_DAEMON_BOTS_SUBPATH}`),
+  full('POST', `${server}${CHANNEL_DAEMON_BOTS_SUBPATH}/:botId/status`),
+  full('POST', `${server}${CHANNEL_DAEMON_BOTS_SUBPATH}/:botId/outbound`),
   full('POST', `${server}/${USAGE_INGEST_ROUTE_SUFFIX}`),
   full('POST', '/api/outbound'),
   full('GET', CLOUD_DOCS_API_PATH),
+  full('GET', CLOUD_DOC_SEARCH_API_PATH),
+  full('POST', CLOUD_DOC_SEARCH_API_PATH),
+  full('GET', CLOUD_DOC_INDEX_STATUS_API_PATH),
+  full('POST', `${CLOUD_DOCS_API_PATH}/folders/:id${CLOUD_DOC_REINDEX_SUBPATH}`),
+  full('POST', `${CLOUD_DOCS_API_PATH}/folders/:id${CLOUD_DOC_WIKI_INDEX_SUBPATH}`),
+  full('POST', `${CLOUD_DOCS_API_PATH}/:id${CLOUD_DOC_REINDEX_SUBPATH}`),
   full('GET', `${CLOUD_DOCS_API_PATH}/skill-index`),
   full('POST', `${CLOUD_DOCS_API_PATH}${CLOUD_DOCS_IDENTITY_AUTH_SUBPATH}`),
   full('GET', `${CLOUD_DOCS_API_PATH}/teams`),

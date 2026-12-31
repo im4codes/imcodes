@@ -9,6 +9,7 @@ import {
   WORK_REPORT_SOURCE_KINDS,
   buildDigestReportDedupKey,
   formatWorkReportsMarkdown,
+  parseHistoricalServerFilterKey,
   sanitizeWorkReportExportFilename,
   type ExportWorkReportsCloudDocInput,
   type ExportWorkReportsCloudDocResult,
@@ -27,6 +28,7 @@ import {
   withWorkReportReadSnapshot,
 } from '../db/work-reports.js';
 import type { WorkReportExtraAccessEntry } from '../enterprise-contract.js';
+import { scheduleCloudDocVectorIndex } from '../cloud-docs/vector-index.js';
 import { buildCloudDocStorageKey, type CloudDocStorage } from '../storage/cloud-doc-storage.js';
 import { resolveReadableProjectLabel } from './session-origin.js';
 
@@ -71,6 +73,7 @@ export async function generateWorkReportDigest(
     userId: string;
     input: GenerateWorkReportDigestInput;
     extraAccess?: readonly WorkReportExtraAccessEntry[];
+    bindServerId?: boolean;
     nowMs?: number;
   },
 ): Promise<GenerateDigestResult> {
@@ -258,12 +261,15 @@ export async function generateWorkReportDigest(
     ? undefined
     : buildDigestReportDedupKey(win.period, win.fromTs, win.toTs, scopeHash ? { scopeHash } : undefined);
 
+  const historicalServerName = parseHistoricalServerFilterKey(params.input.serverId);
+  const canBindServerId = !historicalServerName && params.bindServerId !== false;
   const saved = await createOrUpsertWorkReport(db, {
     userId: params.userId,
     resetUnreadOnChange: true,
     input: {
       ...(dedupKey ? { dedupKey } : {}),
-      serverId: params.input.serverId ?? null,
+      serverId: canBindServerId ? (params.input.serverId ?? null) : null,
+      ...(historicalServerName ? { serverName: historicalServerName } : {}),
       projectName: params.input.projectName ?? null,
       sourceKind: WORK_REPORT_SOURCE_KINDS.DIGEST,
       sourceRef: `${win.period}:${fromDay}:${toDay}`,
@@ -358,6 +364,13 @@ export async function exportWorkReportsToCloudDoc(
       storageKey,
       aiSummary: summaryText,
       aiSummarySource: 'auto',
+    });
+    scheduleCloudDocVectorIndex({
+      db,
+      docId,
+      ext: '.md',
+      contentSha256: writeResult.sha256,
+      bytes,
     });
     return {
       status: 'ok',

@@ -1,6 +1,5 @@
 import { execFileSync, spawn } from 'child_process';
 import { createHash } from 'crypto';
-import { createRequire } from 'module';
 import * as fs from 'fs';
 import * as fsp from 'fs/promises';
 import * as os from 'os';
@@ -43,9 +42,14 @@ import {
 } from '../util/exec-helper.js';
 
 
+import {
+  detectBackendWith,
+  type TerminalBackend,
+} from './tmux-backend-detect.js';
+
 // ── Backend detection ───────────────────────────────────────────────────────────
 
-export type TerminalBackend = 'tmux' | 'wezterm' | 'conpty';
+export type { TerminalBackend } from './tmux-backend-detect.js';
 
 /**
  * Error thrown when a tmux-only feature is called on an unsupported backend.
@@ -62,66 +66,8 @@ export class UnsupportedBackendError extends Error {
   }
 }
 
-/**
- * Detect the terminal multiplexer backend. Runs once at module load (sync).
- *
- * Priority: $IMCODES_MUX env → win32 platform → `which tmux` → `which wezterm` → error.
- */
-function detectBackend(): TerminalBackend {
-  // 1. Explicit override via env
-  const envMux = process.env.IMCODES_MUX;
-  if (envMux === 'tmux' || envMux === 'wezterm') return envMux;
-  if (envMux === 'conpty') {
-    if (process.platform !== 'win32' && !process.env.IMCODES_TEST) {
-      throw new Error('IMCODES_MUX=conpty is only supported on Windows');
-    }
-    return 'conpty';
-  }
-
-  // 2. Windows defaults to ConPTY
-  if (process.platform === 'win32') {
-    try {
-      const req = createRequire(import.meta.url);
-      req.resolve('node-pty');
-      return 'conpty';
-    } catch {
-      throw new Error('node-pty not found. Reinstall imcodes.');
-    }
-  }
-
-  // 3. Probe for tmux
-  try {
-    execFileSync('which', ['tmux'], { stdio: 'ignore' });
-    return 'tmux';
-  } catch { /* not found */ }
-
-  // On macOS (launchd / non-login /bin/sh), Homebrew tmux lives in /opt/homebrew/bin (arm64) or /usr/local/bin (x64)
-  if (process.platform === 'darwin') {
-    for (const dir of ['/opt/homebrew/bin', '/usr/local/bin']) {
-      if (fs.existsSync(path.join(dir, 'tmux'))) {
-        const currentPath = process.env.PATH ?? '';
-        const parts = currentPath ? currentPath.split(path.delimiter) : [];
-        if (!parts.includes(dir)) {
-          process.env.PATH = currentPath ? `${dir}${path.delimiter}${currentPath}` : dir;
-        }
-        return 'tmux';
-      }
-    }
-  }
-
-  // 4. Probe for wezterm
-  try {
-    execFileSync('which', ['wezterm'], { stdio: 'ignore' });
-    return 'wezterm';
-  } catch { /* not found */ }
-
-  throw new Error(
-    'No terminal multiplexer found. Install tmux (Linux/macOS), or set $IMCODES_MUX.',
-  );
-}
-
 /** The backend for this daemon process. Detected once at module load. */
-export const BACKEND: TerminalBackend = detectBackend();
+export const BACKEND: TerminalBackend = detectBackendWith({ moduleUrl: import.meta.url });
 
 // ── Lazy-load ConPTY module ──────────────────────────────────────────────────────
 // Avoids crash when node-pty is not installed (non-Windows setups).

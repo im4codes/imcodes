@@ -12,8 +12,13 @@ import { MACHINE_ACTION, MACHINE_DENIAL_REASON, evaluateMachineAction, type Mach
 import { listMachineActionAudit } from '../security/machine-exec-audit.js';
 import {
   NODE_ROLE,
+  MACHINE_EXTERNAL_MCP_GROUP_MAX_ID_LENGTH,
+  MACHINE_EXTERNAL_MCP_GROUP_MAX_ITEMS,
+  MACHINE_EXTERNAL_MCP_GROUP_MAX_SUMMARY_LENGTH,
   MACHINE_LIST_INCLUDE_CAPABILITIES_QUERY,
   MACHINE_LIST_INCLUDE_CAPABILITIES_VALUE,
+  MACHINE_LIST_INCLUDE_EXTERNAL_MCP_QUERY,
+  MACHINE_LIST_INCLUDE_EXTERNAL_MCP_VALUE,
   MACHINE_LIST_MAX_ITEMS_ENV,
   MACHINE_LIST_MAX_ITEMS_QUERY,
   MACHINE_PRESENCE_STALENESS_MS,
@@ -21,9 +26,11 @@ import {
   resolveMachineListMaxItems,
   canonicalMachineOs,
   type MachineAccessRole,
+  type MachineExternalMcpGroupSummary,
   type MachineSummary,
   pickDaemonMachineListItem,
 } from '../../../shared/remote-exec.js';
+import { validateExternalMcpCatalogFrame } from '../../../shared/external-mcp.js';
 import { resolveEffectivePresenceBatch, resolveEffectivePresenceState, type EffectivePresenceResult } from '../util/presence-route.js';
 import {
   MACHINE_HOST_LINK_ERROR,
@@ -210,6 +217,40 @@ async function enforceDaemonTargetScope(
   return { denied: null };
 }
 
+function summarizeExternalMcpGroupsForMachine(rawCatalog: unknown): MachineExternalMcpGroupSummary[] {
+  let parsed: unknown = rawCatalog;
+  if (typeof rawCatalog === 'string') {
+    try {
+      parsed = JSON.parse(rawCatalog) as unknown;
+    } catch {
+      return [];
+    }
+  }
+  const validated = validateExternalMcpCatalogFrame(parsed);
+  if (!validated.ok || validated.value.sources.length === 0) return [];
+  const byGroup = new Map<string, { summary: string; toolNames: Set<string> }>();
+  for (const source of validated.value.sources) {
+    const id = source.group.id.trim().slice(0, MACHINE_EXTERNAL_MCP_GROUP_MAX_ID_LENGTH);
+    if (!id) continue;
+    const rawSummary = source.group.summary.trim().slice(0, MACHINE_EXTERNAL_MCP_GROUP_MAX_SUMMARY_LENGTH);
+    const entry = byGroup.get(id) ?? { summary: rawSummary, toolNames: new Set<string>() };
+    if (!entry.summary && rawSummary) entry.summary = rawSummary;
+    for (const tool of source.tools) {
+      if (tool.name) entry.toolNames.add(tool.name);
+    }
+    byGroup.set(id, entry);
+  }
+  return [...byGroup.entries()]
+    .filter(([, entry]) => entry.toolNames.size > 0 && entry.summary.length > 0)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .slice(0, MACHINE_EXTERNAL_MCP_GROUP_MAX_ITEMS)
+    .map(([id, entry]) => ({
+      id,
+      summary: entry.summary,
+      toolCount: entry.toolNames.size,
+    }));
+}
+
 /**
  * Shared access-scoped controlled-machine query + DTO mapping (F1: presence is
  * read from the DB `status`/`last_heartbeat_at`, NOT per-pod WsBridge). Both the
@@ -221,7 +262,7 @@ export async function listControlledMachines(
   nowMs: number,
   /** A shared-session participant driving the owner's agent: only machines they can operate themselves are listed. */
   delegatedActorUserId?: string,
-  options?: { sourceServerId?: string; hostCliPolicy?: HostCliControlPolicy; maxItems?: number },
+  options?: { sourceServerId?: string; hostCliPolicy?: HostCliControlPolicy; maxItems?: number; includeExternalMcp?: boolean },
 ): Promise<{ machines: (MachineSummary & {
   nodeId: string;
   refName: string;
@@ -243,6 +284,8 @@ export async function listControlledMachines(
   // could omit it without a type error -- and every strict daemon then rejected
   // the whole machine list as malformed.
   hostServerId?: string;
+  /** Bounded external MCP group summaries hosted by this online executable node. */
+  externalMcpGroups?: MachineExternalMcpGroupSummary[];
 })[]; overLimit: boolean }> {
   const maxItems = options?.maxItems ?? resolveMachineListMaxItems();
   const presenceStore = getPresenceRouteStore();
@@ -516,6 +559,17 @@ export async function listControlledMachines(
         }
         : {}),
       ...(capabilities.ok && capabilities.value.length > 0 ? { capabilities: capabilities.value } : {}),
+      ...(options?.includeExternalMcp === true
+        && online
+        && canExecute
+        && typeof r.external_mcp_catalog_owner === 'string'
+        && r.external_mcp_catalog_owner.length > 0
+        && r.external_mcp_catalog != null
+        ? (() => {
+            const externalMcpGroups = summarizeExternalMcpGroupsForMachine(r.external_mcp_catalog);
+            return externalMcpGroups.length > 0 ? { externalMcpGroups } : {};
+          })()
+        : {}),
       ...(canonicalMachineOs(r.os) ? { os: canonicalMachineOs(r.os) } : {}),
       ...(typeof effectiveLastHeartbeatAt === 'number' ? { lastSeenMs: effectiveLastHeartbeatAt } : {}),
       ...(typeof r.created_at === 'number' && Number.isFinite(r.created_at) ? { boundAtMs: r.created_at } : {}),
@@ -634,20 +688,23 @@ machinesRoutes.get('/', requireAuth({ allowBindOnlyKey: true }), async (c) => {
       now,
     });
   }
+  const includeCapabilities = authenticatedDaemon
+    && c.req.query(MACHINE_LIST_INCLUDE_CAPABILITIES_QUERY) === MACHINE_LIST_INCLUDE_CAPABILITIES_VALUE;
+  const includeExternalMcp = c.req.query(MACHINE_LIST_INCLUDE_EXTERNAL_MCP_QUERY) === MACHINE_LIST_INCLUDE_EXTERNAL_MCP_VALUE;
   const { machines, overLimit } = await listControlledMachines(
     c.env.DB,
     userId,
     now,
     delegatedActorUserId,
-    authenticatedDaemon ? { sourceServerId, hostCliPolicy, maxItems } : { maxItems },
+    authenticatedDaemon
+      ? { sourceServerId, hostCliPolicy, maxItems, includeExternalMcp }
+      : { maxItems, includeExternalMcp },
   );
   // Never fail-closed with HTTP 413 when an account exceeds maxItems: always
   // return HTTP 200 with the online-prioritized slice. Only non-daemon (UI)
   // callers receive truncation metadata so strict daemon envelopes stay { machines }.
-  const includeCapabilities = authenticatedDaemon
-    && c.req.query(MACHINE_LIST_INCLUDE_CAPABILITIES_QUERY) === MACHINE_LIST_INCLUDE_CAPABILITIES_VALUE;
   const responseMachines = authenticatedDaemon
-    ? machines.map((machine) => pickDaemonMachineListItem(machine, { includeCapabilities }))
+    ? machines.map((machine) => pickDaemonMachineListItem(machine, { includeCapabilities, includeExternalMcp }))
     : machines;
   if (overLimit && !authenticatedDaemon) {
     return c.json({ machines: responseMachines, truncated: true, maxItems });

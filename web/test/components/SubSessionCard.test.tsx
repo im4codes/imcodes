@@ -87,6 +87,7 @@ vi.mock('../../src/api.js', async (importOriginal) => {
 });
 
 import { takeTrackedShareCancel } from '../../src/share-cancel-feedback.js';
+import { resetReconnectOutboxForTests } from '../../src/util/reconnect-send-outbox.js';
 import { SubSessionCard } from '../../src/components/SubSessionCard.js';
 import type { SubSession } from '../../src/hooks/useSubSessions.js';
 
@@ -1146,5 +1147,71 @@ describe('SubSessionCard', () => {
       }
       view.unmount();
     }
+  });
+
+  it('keeps shell quick-input enabled when disconnected and queues sends for auto-retry without marking failed', async () => {
+    const ws = {
+      connected: false,
+      targetsServer: (id: string) => id === 'srv-1',
+      getExternalRelayOrigin: () => null,
+      sendSessionCommand: vi.fn(() => { throw new Error('WebSocket not connected'); }),
+      sendSessionCommandUrgent: vi.fn(() => { throw new Error('WebSocket not connected'); }),
+      subscribeTransportSession: vi.fn(),
+      unsubscribeTransportSession: vi.fn(),
+    } as any;
+    const view = render(
+      <SubSessionCard
+        sub={makeSubSession({ type: 'shell', runtimeType: 'process' } as any)}
+        serverId="srv-1"
+        ws={ws}
+        connected={false}
+        isOpen={false}
+        onOpen={vi.fn()}
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+      />,
+    );
+    const input = view.container.querySelector('.subcard-input') as HTMLInputElement;
+    expect(input).not.toBeNull();
+    expect(input.disabled).toBe(false);
+    input.value = 'ls -la';
+    fireEvent.keyDown(input, { key: 'Enter', isComposing: false });
+    expect(input.value).toBe('');
+    view.unmount();
+    resetReconnectOutboxForTests();
+  });
+
+  it('surfaces a visible failed bubble when quick-input hits terminal Message too large or target mismatch', () => {
+    resetReconnectOutboxForTests();
+    addOptimisticUserMessageSpy.mockClear();
+    markOptimisticFailedSpy.mockClear();
+    const ws = {
+      connected: true,
+      targetsServer: (id: string) => id === 'srv-1',
+      getExternalRelayOrigin: () => null,
+      sendSessionCommand: vi.fn(() => { throw new Error('Message too large'); }),
+      sendSessionCommandUrgent: vi.fn(() => { throw new Error('Message too large'); }),
+      subscribeTransportSession: vi.fn(),
+      unsubscribeTransportSession: vi.fn(),
+    } as any;
+    const view = render(
+      <SubSessionCard
+        sub={makeSubSession({ type: 'claude-code', runtimeType: 'process' } as any)}
+        serverId="srv-1"
+        ws={ws}
+        connected={true}
+        isOpen={false}
+        onOpen={vi.fn()}
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+      />,
+    );
+    const input = view.container.querySelector('.subcard-input') as HTMLInputElement;
+    expect(input).not.toBeNull();
+    input.value = 'oversized';
+    fireEvent.keyDown(input, { key: 'Enter', isComposing: false });
+    expect(addOptimisticUserMessageSpy).toHaveBeenCalledWith('oversized', expect.any(String));
+    expect(markOptimisticFailedSpy).toHaveBeenCalledWith(expect.any(String), 'Message too large');
+    view.unmount();
   });
 });

@@ -552,6 +552,7 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
       ...(kvmFeatures.length > 0 ? { kvmFeatures } : {}),
       ...(Array.isArray(m.teamIds) && m.teamIds.length > 0 ? { teamIds: m.teamIds } : {}),
       ...(Array.isArray(m.teamNames) && m.teamNames.length > 0 ? { teamNames: m.teamNames } : {}),
+      ...(Array.isArray(m.externalMcpGroups) && m.externalMcpGroups.length > 0 ? { externalMcpGroups: m.externalMcpGroups } : {}),
     };
   };
 

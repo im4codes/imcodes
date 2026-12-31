@@ -1136,6 +1136,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       Object.defineProperty(document, 'fullscreenElement', { configurable: true, value: rdWorkspace });
       Object.defineProperty(document, 'exitFullscreen', { configurable: true, value: exitFullscreen });
 
+      // Inside Remote Desktop surface / fullscreen (cc2f6f647): ALL shortcuts pass through to the remote host.
       const navInRdEvt = new KeyboardEvent('keydown', { key: 'k', code: 'KeyK', altKey: true, bubbles: true, cancelable: true });
       rdSurface.dispatchEvent(navInRdEvt);
       expect(navInRdEvt.defaultPrevented).toBe(false);
@@ -1146,7 +1147,15 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
 
       const ctrl0InFullscreenRd = new KeyboardEvent('keydown', { key: '0', code: 'Digit0', ctrlKey: true, bubbles: true, cancelable: true });
       rdSurface.dispatchEvent(ctrl0InFullscreenRd);
-      expect(ctrl0InFullscreenRd.defaultPrevented).toBe(true);
+      expect(ctrl0InFullscreenRd.defaultPrevented).toBe(false);
+      expect(exitFullscreen).not.toHaveBeenCalled();
+
+      // From non-RD-surface chrome (e.g. RD workspace wrapper outside canvas): Ctrl+0 exits fullscreen, minimizes RD + Wall + sub-sessions, and closes CloudDocs + ControlledNodes.
+      rdWorkspace.tabIndex = -1;
+      rdWorkspace.focus();
+      const ctrl0FromChrome = new KeyboardEvent('keydown', { key: '0', code: 'Digit0', ctrlKey: true, bubbles: true, cancelable: true });
+      rdWorkspace.dispatchEvent(ctrl0FromChrome);
+      expect(ctrl0FromChrome.defaultPrevented).toBe(true);
       expect(exitFullscreen).toHaveBeenCalledTimes(1);
 
       await waitFor(() => {
@@ -1523,13 +1532,24 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       Object.defineProperty(document, 'fullscreenElement', { configurable: true, value: rdWorkspace });
       Object.defineProperty(document, 'exitFullscreen', { configurable: true, value: exitFullscreen });
 
+      // 2. Inside focused RD control surface (cc2f6f647), Ctrl+Shift+D passes through to the remote host.
+      const passthroughKeyDown = new KeyboardEvent('keydown', { key: 'D', code: 'KeyD', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true });
+      rdSurface.dispatchEvent(passthroughKeyDown);
+      expect(passthroughKeyDown.defaultPrevented).toBe(false);
+      expect(exitFullscreen).not.toHaveBeenCalled();
+      expect(canvasKeyDowns).toEqual(['KeyD']);
+      canvasKeyDowns.length = 0;
+
+      // From non-RD-surface chrome (workspace wrapper outside canvas), Ctrl+Shift+D exits fullscreen, minimizes RD, blocks keyup leak, and refocuses workbench.
+      rdWorkspace.tabIndex = -1;
+      rdWorkspace.focus();
       const minKeyDown = new KeyboardEvent('keydown', { key: 'D', code: 'KeyD', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true });
-      rdSurface.dispatchEvent(minKeyDown);
+      rdWorkspace.dispatchEvent(minKeyDown);
       expect(minKeyDown.defaultPrevented).toBe(true);
       expect(exitFullscreen).toHaveBeenCalledTimes(1);
 
       const minKeyUp = new KeyboardEvent('keyup', { key: 'd', code: 'KeyD', ctrlKey: true, shiftKey: false, bubbles: true, cancelable: true });
-      rdSurface.dispatchEvent(minKeyUp);
+      rdWorkspace.dispatchEvent(minKeyUp);
       expect(minKeyUp.defaultPrevented).toBe(true);
       expect(canvasKeyDowns).toEqual([]);
       expect(canvasKeyUps).toEqual([]);

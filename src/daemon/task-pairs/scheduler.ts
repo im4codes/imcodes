@@ -1,6 +1,7 @@
 import {
   isTaskPairSuspended,
   taskPairHoldsExecutionSlot,
+  TASK_PAIR_AUTO_RESUME_MAX_TIMEOUT_MS,
   TASK_PAIR_DEPENDENCY_BLOCKED_REASON,
   TASK_PAIR_DEPENDENCY_FAILURE_REASON,
   TASK_PAIR_RESUME_REASON,
@@ -285,6 +286,7 @@ function buildRecoveryEpisodeKey(
 export class TaskPairAutomation implements TaskPairScheduler {
   #timer?: NodeJS.Timeout;
   #bothIdleTimer?: NodeJS.Timeout;
+  #autoResumeTimer?: NodeJS.Timeout;
   #deps: TaskPairSchedulerDeps;
   #queueRuns = new Map<string, Promise<void>>();
   #inFlightProvisions = new Map<string, Promise<string | undefined>>();
@@ -334,20 +336,44 @@ export class TaskPairAutomation implements TaskPairScheduler {
   #suspensionRefresh?: Promise<void>;
   #suspensionRefreshAgain = false;
   #suspensionStopped = false;
-  async waitForSuspensionIdle(): Promise<void> { await this.#suspensionRefresh; }
+  #processingAutoResumes = false;
+  #schedulingPendingResumes = false;
+  #inFlightResumeTasks = new Set<string>();
+  #pendingResumePromises = new Set<Promise<void>>();
+  async waitForSuspensionIdle(): Promise<void> {
+    while (this.#suspensionRefresh || this.#pendingResumePromises.size > 0) {
+      const pending: Array<Promise<unknown>> = [];
+      if (this.#suspensionRefresh) pending.push(this.#suspensionRefresh);
+      for (const p of this.#pendingResumePromises) pending.push(p);
+      await Promise.allSettled(pending);
+    }
+  }
 
   /** Durable/event-driven dependency reconciliation. Never calls a model merely to check a dependency. */
   reconcileSuspensions(): Promise<void> {
     if (this.#suspensionStopped) return Promise.resolve();
-    if (this.#suspensionRefresh) { this.#suspensionRefreshAgain = true; return this.#suspensionRefresh; }
-    const run = async () => {
-      do {
-        this.#suspensionRefreshAgain = false;
-        await this.#reconcileSuspensionsOnce();
-      } while (this.#suspensionRefreshAgain && !this.#suspensionStopped);
-    };
-    this.#suspensionRefresh = Promise.resolve().then(run).finally(() => { this.#suspensionRefresh = undefined; });
-    return this.#suspensionRefresh;
+    if (this.#processingAutoResumes || this.#schedulingPendingResumes) {
+      if (this.#suspensionRefresh) this.#suspensionRefreshAgain = true;
+      return this.#suspensionRefresh ?? Promise.resolve();
+    }
+    this.#processAutoResumesSync();
+    const startedResumes = this.#schedulePendingResumes();
+    let refresh: Promise<void>;
+    if (this.#suspensionRefresh) {
+      this.#suspensionRefreshAgain = true;
+      refresh = this.#suspensionRefresh;
+    } else {
+      const run = async () => {
+        do {
+          this.#suspensionRefreshAgain = false;
+          await this.#reconcileSuspensionsOnce();
+        } while (this.#suspensionRefreshAgain && !this.#suspensionStopped);
+      };
+      this.#suspensionRefresh = Promise.resolve().then(run).finally(() => { this.#suspensionRefresh = undefined; });
+      refresh = this.#suspensionRefresh;
+    }
+    if (startedResumes.length === 0) return refresh;
+    return Promise.allSettled([refresh, ...startedResumes]).then(() => undefined);
   }
 
   /** An async automatic action belongs to the scheduling epoch that started it. */
@@ -410,9 +436,194 @@ export class TaskPairAutomation implements TaskPairScheduler {
     }
   }
 
-  async #reconcileSuspensionsOnce(): Promise<void> {
+  #syncAutoResumeTimer(earliestAutoResumeAt: number | undefined): void {
+    if (this.#autoResumeTimer) {
+      clearTimeout(this.#autoResumeTimer);
+      this.#autoResumeTimer = undefined;
+    }
+    if (this.#suspensionStopped || earliestAutoResumeAt === undefined) return;
+    const delay = Math.min(
+      Math.max(0, earliestAutoResumeAt - this.#now()),
+      TASK_PAIR_AUTO_RESUME_MAX_TIMEOUT_MS,
+    );
+    this.#autoResumeTimer = setTimeout(() => {
+      this.#autoResumeTimer = undefined;
+      if (this.#suspensionStopped) return;
+      void this.reconcileSuspensions().catch((err) => logger.warn({ err }, 'pair auto-resume reconciliation failed'));
+    }, delay);
+    this.#autoResumeTimer.unref?.();
+  }
+
+  /**
+   * Synchronously clear expired manual-pause timers and arm the next single-shot timer.
+   * Never awaits delivery, dependency base resolution, or queue admission so an in-flight
+   * async reconciliation pass for another pair cannot delay an expired pause or timer arming.
+   */
+  #processAutoResumesSync(): boolean {
+    if (this.#suspensionStopped || this.#processingAutoResumes) return false;
+    this.#processingAutoResumes = true;
     const store = getTaskPairStore();
-    const queues = new Set<string>();
+    let changed = false;
+    let earliestAutoResumeAt: number | undefined;
+    try {
+      for (const original of store.listActivePairsShared()) {
+        if (this.#suspensionStopped) break;
+        const s = original.state.scheduling;
+        if (!s || !s.manual || typeof s.autoResumeAt !== 'number' || !Number.isFinite(s.autoResumeAt)) continue;
+        const now = this.#now();
+        if (now >= s.autoResumeAt) {
+          const next: TaskPairScheduling = {
+            ...s,
+            epoch: s.epoch + 1,
+            manual: false,
+            autoResumeAt: undefined,
+            resumePending: s.dependsOn.length === 0,
+            admitted: false,
+            since: now,
+            ...(s.dependsOn.length === 0 ? { note: undefined } : {}),
+          };
+          const saved = store.patchScheduling(original.project, original.state.taskId, s, next, now);
+          if (!saved) continue;
+          changed = true;
+          emitSchedulingTimelineEvent(saved, {
+            writer: 'daemon',
+            role: 'daemon',
+            verb: 'RESUME',
+            eventId: `auto-resume:${saved.state.taskId}:${next.epoch}`,
+          });
+        } else {
+          earliestAutoResumeAt = earliestAutoResumeAt === undefined
+            ? s.autoResumeAt
+            : Math.min(earliestAutoResumeAt, s.autoResumeAt);
+        }
+      }
+    } finally {
+      this.#processingAutoResumes = false;
+      this.#syncAutoResumeTimer(earliestAutoResumeAt);
+    }
+    return changed;
+  }
+
+  /**
+   * Synchronously admit eligible `resumePending` pairs and dispatch each delivery
+   * independently (deduped per task) so a slow or hung delivery for one pair never
+   * blocks another pair whose pause timer or dependencies have already cleared.
+   */
+  #schedulePendingResumes(): Array<Promise<void>> {
+    if (this.#suspensionStopped || this.#schedulingPendingResumes) return [];
+    this.#schedulingPendingResumes = true;
+    const started: Array<Promise<void>> = [];
+    const store = getTaskPairStore();
+    try {
+      for (const original of store.listActivePairsShared()) {
+        if (this.#suspensionStopped) break;
+        const stored = store.getPair(original.project, original.state.taskId) ?? original;
+        let s = stored.state.scheduling;
+        if (!s || s.manual || s.dependsOn.length || !s.resumePending || (s.resumeRetryAt ?? 0) > this.#now()) continue;
+        const key = `${stored.project}\0${stored.state.taskId}\0${s.epoch}`;
+        if (this.#inFlightResumeTasks.has(key)) continue;
+        const busy = [stored.state.executor, stored.state.auditor].some((name) => !!name && name !== TASK_PAIR_NO_AUDITOR && this.#liveBusy(name));
+        if (busy) continue;
+        if (!s.admitted && stored.state.status !== 'queued') {
+          const occupied = store.listActivePairsShared(stored.project).filter((p) => p.state.brain === stored.state.brain && p.state.taskId !== stored.state.taskId && this.#occupiesSlot(p)).length;
+          if (occupied >= resolveTaskPairMaxConcurrency(stored.state.brain)) continue;
+          const saved = store.patchScheduling(stored.project, stored.state.taskId, s, { ...s, admitted: true }, this.#now());
+          if (!saved) continue;
+          s = saved.state.scheduling!;
+        }
+        this.#inFlightResumeTasks.add(key);
+        const delivery = this.#deliverAdmittedResume(stored.project, stored.state.taskId, stored.state, s, key)
+          .catch((err) => logger.warn({ err, project: stored.project, taskId: stored.state.taskId }, 'pair resume delivery failed'))
+          .finally(() => {
+            this.#inFlightResumeTasks.delete(key);
+            this.#pendingResumePromises.delete(delivery);
+          });
+        this.#pendingResumePromises.add(delivery);
+        started.push(delivery);
+      }
+    } finally {
+      this.#schedulingPendingResumes = false;
+    }
+    return started;
+  }
+
+  async #deliverAdmittedResume(
+    project: string,
+    taskId: string,
+    state: TaskPairState,
+    s: TaskPairScheduling,
+    dedupKey: string,
+  ): Promise<void> {
+    const store = getTaskPairStore();
+    let saved: StoredTaskPair | undefined;
+    try {
+      let result: 'sent' | 'queued' | 'skipped_pending' | 'no_session' | 'failed' | 'suspended' = 'sent';
+      const side = taskPairSideToAct({ ...state, scheduling: undefined });
+      const target = side === 'auditor' ? state.auditor : side === 'executor' ? state.executor : undefined;
+      if (state.status !== 'queued' && target && target !== TASK_PAIR_NO_AUDITOR) {
+        try {
+          result = await sendTaskPairMessage(
+            target,
+            taskId,
+            TASK_PAIR_RESUME_REASON,
+            `Resume ${taskId} at its existing ${state.status} stage. Preserve its round, material and workspace; do not create a new task or repeat completed work.`,
+            `epoch-${s.epoch}`,
+          );
+        } catch {
+          result = 'failed';
+        }
+      }
+      if (result !== 'sent' && result !== 'queued' && result !== 'skipped_pending') {
+        // A missing/disconnected target is still waiting, not executing. Release
+        // admission and back off so the save listener cannot spin on its own CAS.
+        store.patchScheduling(
+          project,
+          taskId,
+          s,
+          { ...s, admitted: false, resumeRetryAt: this.#now() + TASK_PAIR_BOTH_IDLE_CHECK_INTERVAL_MS },
+          this.#now(),
+        );
+        return;
+      }
+      saved = store.patchScheduling(
+        project,
+        taskId,
+        s,
+        { ...s, resumePending: false, admitted: false, note: undefined, resumeRetryAt: undefined, resumedAt: this.#now() },
+        this.#now(),
+      );
+      if (!saved) return;
+      emitSchedulingTimelineEvent(saved, {
+        writer: 'daemon',
+        role: 'daemon',
+        verb: 'RESUME',
+        eventId: `resume-settled:${saved.state.taskId}:${s.epoch}`,
+      });
+      const now = this.#now();
+      store.saveLiveness(saved.project, saved.state.taskId, {
+        ...saved.liveness,
+        activityExecutorAt: now,
+        activityAuditorAt: now,
+        lastTickAt: now,
+        phaseStartedAt: now,
+        stageStallPromptAt: undefined,
+        stageStallEscalatedAt: undefined,
+        silenceExecutor: 0,
+        silenceAuditor: 0,
+        bothIdleNudgedAt: undefined,
+        bothIdleNudgeCount: 0,
+      });
+    } finally {
+      // Release the epoch dedup key before entering runQueue so subsequent pause/resume
+      // epochs on the same pair are never blocked by unrelated queue preparation work.
+      this.#inFlightResumeTasks.delete(dedupKey);
+    }
+    await this.runQueue(saved.project, saved.state.brain);
+  }
+
+  async #reconcileSuspensionsOnce(): Promise<void> {
+    this.#processAutoResumesSync();
+    const store = getTaskPairStore();
     for (const original of store.listActivePairsShared()) {
       if (this.#suspensionStopped) return;
       this.#healStaleCapacityFlags(original.project, original.state.taskId);
@@ -476,49 +687,9 @@ export class TaskPairAutomation implements TaskPairScheduler {
           });
         }
       }
-      if (s.manual || s.dependsOn.length || !s.resumePending || (s.resumeRetryAt ?? 0) > this.#now()) continue;
-      const busy = [stored.state.executor, stored.state.auditor].some((name) => !!name && name !== TASK_PAIR_NO_AUDITOR && this.#liveBusy(name));
-      if (busy) continue;
-      if (!s.admitted && stored.state.status !== 'queued') {
-        const occupied = store.listActivePairsShared(stored.project).filter((p) => p.state.brain === stored.state.brain && p.state.taskId !== stored.state.taskId && this.#occupiesSlot(p)).length;
-        if (occupied >= resolveTaskPairMaxConcurrency(stored.state.brain)) continue;
-        const saved = store.patchScheduling(stored.project, stored.state.taskId, s, { ...s, admitted: true }, this.#now());
-        if (!saved) continue;
-        stored = saved; s = saved.state.scheduling!;
-      }
-      let result: 'sent' | 'queued' | 'skipped_pending' | 'no_session' | 'failed' | 'suspended' = 'sent';
-      const side = taskPairSideToAct({ ...stored.state, scheduling: undefined });
-      const target = side === 'auditor' ? stored.state.auditor : side === 'executor' ? stored.state.executor : undefined;
-      if (stored.state.status !== 'queued' && target && target !== TASK_PAIR_NO_AUDITOR) {
-        try {
-          result = await sendTaskPairMessage(target, stored.state.taskId, TASK_PAIR_RESUME_REASON,
-            `Resume ${stored.state.taskId} at its existing ${stored.state.status} stage. Preserve its round, material and workspace; do not create a new task or repeat completed work.`, `epoch-${s.epoch}`);
-        } catch { result = 'failed'; }
-      }
-      if (result !== 'sent' && result !== 'queued' && result !== 'skipped_pending') {
-        // A missing/disconnected target is still waiting, not executing. Release
-        // admission and back off so the save listener cannot spin on its own CAS.
-        store.patchScheduling(stored.project, stored.state.taskId, s,
-          { ...s, admitted: false, resumeRetryAt: this.#now() + TASK_PAIR_BOTH_IDLE_CHECK_INTERVAL_MS }, this.#now());
-        continue;
-      }
-      const saved = store.patchScheduling(stored.project, stored.state.taskId, s, { ...s, resumePending: false, admitted: false, note: undefined, resumeRetryAt: undefined, resumedAt: this.#now() }, this.#now());
-      if (!saved) continue;
-      emitSchedulingTimelineEvent(saved, {
-        writer: 'daemon',
-        role: 'daemon',
-        verb: 'RESUME',
-        eventId: `resume-settled:${saved.state.taskId}:${s.epoch}`,
-      });
-      const now = this.#now();
-      store.saveLiveness(saved.project, saved.state.taskId, { ...saved.liveness,
-        activityExecutorAt: now, activityAuditorAt: now, lastTickAt: now,
-        phaseStartedAt: now, stageStallPromptAt: undefined, stageStallEscalatedAt: undefined,
-        silenceExecutor: 0, silenceAuditor: 0, bothIdleNudgedAt: undefined, bothIdleNudgeCount: 0,
-      });
-      queues.add(`${saved.project}\0${saved.state.brain}`);
     }
-    for (const key of queues) { const [project, brain] = key.split('\0'); if (project && brain) await this.runQueue(project, brain); }
+    const started = this.#schedulePendingResumes();
+    if (started.length > 0) await Promise.allSettled(started);
   }
 
   start(intervalMs = resolveTaskPairHeartbeatMs()): void {
@@ -556,6 +727,8 @@ export class TaskPairAutomation implements TaskPairScheduler {
     this.#timer = undefined;
     if (this.#bothIdleTimer) clearInterval(this.#bothIdleTimer);
     this.#bothIdleTimer = undefined;
+    if (this.#autoResumeTimer) clearTimeout(this.#autoResumeTimer);
+    this.#autoResumeTimer = undefined;
   }
 
   #now(): number { return (this.#deps.now ?? Date.now)(); }

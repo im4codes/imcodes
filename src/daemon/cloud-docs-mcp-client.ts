@@ -46,6 +46,20 @@ import {
   type SharedCloudDocItem,
   type SharedCloudFolderItem,
 } from '../../shared/cloud-docs.js';
+import {
+  CLOUD_DOC_INDEX_STATUS_API_PATH,
+  CLOUD_DOC_ROOT_FOLDER_KEY,
+  CLOUD_DOC_SEARCH_API_PATH,
+  buildCloudDocFolderReindexPath,
+  buildCloudDocFolderWikiIndexPath,
+  buildCloudDocReindexPath,
+  type CloudDocIndexStatusSummary,
+  type CloudDocReindexResponse,
+  type CloudDocSearchRequest,
+  type CloudDocSearchResponse,
+  type CloudDocWikiIndexRequest,
+  type CloudDocWikiIndexResponse,
+} from '../../shared/cloud-doc-search.js';
 import { daemonApiUrl, type DaemonHttpMethod } from '../../shared/daemon-token-routes.js';
 import { daemonServerAuthHeaders } from '../../shared/daemon-server-auth.js';
 import {
@@ -1343,4 +1357,71 @@ export async function cloudDocShareClient(
     role: input.role,
     ...(input.allowDownload !== undefined ? { allowDownload: input.allowDownload } : {}),
   }));
+}
+
+export async function cloudDocSearchClient(
+  creds: CloudDocsHttpCredentials,
+  input: CloudDocSearchRequest,
+): Promise<CloudDocsClientResult<CloudDocSearchResponse>> {
+  return cloudDocsRequest<CloudDocSearchResponse>(creds, 'POST', CLOUD_DOC_SEARCH_API_PATH, {
+    query: input.query,
+    ...(input.folderId !== undefined ? { folderId: input.folderId } : {}),
+    ...(input.mode !== undefined ? { mode: input.mode } : {}),
+    ...(input.limit !== undefined ? { limit: input.limit } : {}),
+    ...(input.maxChunksPerDoc !== undefined ? { maxChunksPerDoc: input.maxChunksPerDoc } : {}),
+  });
+}
+
+export async function cloudDocIndexStatusClient(
+  creds: CloudDocsHttpCredentials,
+  input?: { folderId?: string | null },
+): Promise<CloudDocsClientResult<CloudDocIndexStatusSummary>> {
+  const qs = new URLSearchParams();
+  if (input?.folderId) {
+    qs.set('folderId', input.folderId);
+  }
+  const path = qs.toString()
+    ? `${CLOUD_DOC_INDEX_STATUS_API_PATH}?${qs.toString()}`
+    : CLOUD_DOC_INDEX_STATUS_API_PATH;
+  return cloudDocsRequest<CloudDocIndexStatusSummary>(creds, 'GET', path);
+}
+
+export async function cloudDocReindexClient(
+  creds: CloudDocsHttpCredentials,
+  input: { docId?: string; folderId?: string; force?: boolean; limit?: number },
+): Promise<CloudDocsClientResult<CloudDocReindexResponse>> {
+  if (input.docId) {
+    return cloudDocsRequest<CloudDocReindexResponse>(
+      creds,
+      'POST',
+      buildCloudDocReindexPath(input.docId),
+      { ...(input.force !== undefined ? { force: input.force } : {}) },
+    );
+  }
+  const folderKey = input.folderId?.trim() || CLOUD_DOC_ROOT_FOLDER_KEY;
+  return cloudDocsRequest<CloudDocReindexResponse>(
+    creds,
+    'POST',
+    buildCloudDocFolderReindexPath(folderKey),
+    {
+      ...(input.force !== undefined ? { force: input.force } : {}),
+      ...(input.limit !== undefined ? { limit: input.limit } : {}),
+    },
+  );
+}
+
+export async function cloudDocWikiIndexClient(
+  creds: CloudDocsHttpCredentials,
+  input: { folderId?: string | null } & CloudDocWikiIndexRequest,
+): Promise<CloudDocsClientResult<CloudDocWikiIndexResponse>> {
+  const folderKey = input.folderId?.trim() || CLOUD_DOC_ROOT_FOLDER_KEY;
+  return invalidateCacheOnWriteOk(
+    creds.serverId,
+    cloudDocsRequest<CloudDocWikiIndexResponse>(
+      creds,
+      'POST',
+      buildCloudDocFolderWikiIndexPath(folderKey),
+      { ...(input.name !== undefined ? { name: input.name } : {}) },
+    ),
+  );
 }

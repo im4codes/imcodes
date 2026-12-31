@@ -11,7 +11,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createServer, type Server as HttpServer } from 'node:http';
 import { WebSocket } from 'ws';
 import { createDatabase, type Database } from '../src/db/client.js';
@@ -129,7 +129,10 @@ describe('Email Auth PostgreSQL Integration', () => {
       'INSERT INTO users (id, username, password_hash, display_name, password_must_change, is_admin, status, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)',
       ['legacy-admin', 'admin', await hashPassword('AdminPass1!'), 'Admin', true, true, 'active', Date.now()],
     );
-    const sql115 = readFileSync(join(process.cwd(), 'src', 'db', 'migrations', '115_user_email_auth.sql'), 'utf8');
+    const sql115 = readFileSync(
+      fileURLToPath(new URL('../src/db/migrations/115_user_email_auth.sql', import.meta.url)),
+      'utf8',
+    );
     await expect(db.exec(sql115)).resolves.toBeUndefined();
     const row = await db.queryOne<{ username: string; email: string | null; email_verified_at: number | null; password_must_change: boolean }>(
       'SELECT username, email, email_verified_at, password_must_change FROM users WHERE id = $1',

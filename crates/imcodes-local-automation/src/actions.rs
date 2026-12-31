@@ -55,6 +55,9 @@ pub struct NotifySessionEvent {
 
 pub trait ActionHost: Send + Sync {
     fn lock_pc(&self) -> Result<(), String>;
+    /// Invoked immediately after `lock_pc()` succeeds, before any subsequent
+    /// action in the same batch runs.
+    fn on_pc_locked(&self) {}
     fn unlock_pc(
         &self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + '_>>;
@@ -67,11 +70,18 @@ pub struct DefaultActionHost {
     pub unlock_token: Option<String>,
     pub phones: HashMap<PhonePlatform, Arc<dyn PhoneBackend>>,
     pub on_notify: Arc<dyn Fn(NotifySessionEvent) + Send + Sync>,
+    pub on_pc_locked: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl ActionHost for DefaultActionHost {
     fn lock_pc(&self) -> Result<(), String> {
         crate::screen_lock::lock_pc()
+    }
+
+    fn on_pc_locked(&self) {
+        if let Some(cb) = &self.on_pc_locked {
+            cb();
+        }
     }
 
     fn unlock_pc(
@@ -153,6 +163,7 @@ async fn execute_one_action(
     match action {
         AutomationAction::LockPc => {
             host.lock_pc()?;
+            host.on_pc_locked();
             Ok("pc_locked".into())
         }
         AutomationAction::UnlockPc => {

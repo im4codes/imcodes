@@ -10,6 +10,7 @@ import { CAPABILITY_MCP_TOOL, CAPABILITY_MCP_TOOL_CONTRACTS } from '../../shared
 import { CAPABILITY_MCP_INPUT_SCHEMAS } from '../../src/daemon/capability-mcp-tools.js';
 import { WORK_REPORT_MCP_TOOL_NAME_LIST } from '../../shared/work-reports.js';
 import { WORK_PLAN_MCP_TOOL_NAME_LIST } from '../../shared/work-plans.js';
+import { RECENT_TOPIC_MCP_TOOLS, RECENT_TOPIC_MCP_TOOL_NAME_LIST } from '../../shared/recent-topics.js';
 
 async function liveCatalog(mode?: 'static_full') {
   const server = createMemoryMcpServerFromEnv({
@@ -54,6 +55,15 @@ describe('memory MCP bootstrap catalog', () => {
       expect(catalog.dynamic.map((tool) => tool.name)).not.toContain(wpTool);
       expect(catalog.static_full.map((tool) => tool.name)).toContain(wpTool);
     }
+    const recentTopicsGroup = MCP_TOOL_GROUPS.find((group) => group.id === 'recent-topics')?.tools ?? [];
+    for (const rtTool of RECENT_TOPIC_MCP_TOOL_NAME_LIST) {
+      expect(recentTopicsGroup).toContain(rtTool);
+      expect(catalog.static_full.map((tool) => tool.name)).toContain(rtTool);
+    }
+    expect(MCP_TOOL_DISCOVERY_DEFAULT_ACTIVE).toContain(RECENT_TOPIC_MCP_TOOLS.RECORD);
+    expect(catalog.dynamic.map((tool) => tool.name)).toContain(RECENT_TOPIC_MCP_TOOLS.RECORD);
+    expect(catalog.dynamic.map((tool) => tool.name)).not.toContain(RECENT_TOPIC_MCP_TOOLS.LIST);
+    expect(catalog.dynamic.map((tool) => tool.name)).not.toContain(RECENT_TOPIC_MCP_TOOLS.DELETE);
     expect(mcpToolSurfaceBytes(catalog.dynamic)).toBeLessThanOrEqual(MCP_TOOL_SURFACE_BOOTSTRAP_BUDGET_BYTES);
     expect(staticFull.map((tool: { name: string }) => tool.name)).toEqual(expect.arrayContaining([
       MEMORY_MCP_TOOL_NAMES.PAIR_TASK_GET,
@@ -130,10 +140,10 @@ describe('memory MCP bootstrap catalog', () => {
     expect(brief?.description).toContain('verified Proven files/logs, step-by-step Plan');
     expect(brief?.description).toContain('"- [ ][ ]"');
     expect(brief?.description).toContain('required when audited');
-    // Measured after combining quick_collab_vote (group:collab) with
-    // quick_collab_send `files`/attachments + `r2_relay` enum (dynamic <= 34,000 bytes).
-    expect(Buffer.byteLength(JSON.stringify(catalog.static_full))).toBeLessThanOrEqual(97_500);
-    expect(Buffer.byteLength(JSON.stringify(projectAuthoredMcpToolSurface(catalog.static_full).authored))).toBeLessThanOrEqual(84_500);
+    // Measured after adding lazy `group:mobile-assistant` (4 tools) and recent-topics
+    // soft-close/merge params: dynamic 34,900 <= 35,000; static_full 102,630 <= 102,800 raw / 89,300 authored.
+    expect(Buffer.byteLength(JSON.stringify(catalog.static_full))).toBeLessThanOrEqual(102_800);
+    expect(Buffer.byteLength(JSON.stringify(projectAuthoredMcpToolSurface(catalog.static_full).authored))).toBeLessThanOrEqual(89_300);
     const cronCreateSelfCatalog = catalog.static_full.find((entry) => entry.name === MEMORY_MCP_TOOL_NAMES.CRON_CREATE_SELF) as {
       description?: string;
       inputSchema?: { properties?: { preCheck?: { description?: string; properties?: Record<string, { description?: string }> } } };

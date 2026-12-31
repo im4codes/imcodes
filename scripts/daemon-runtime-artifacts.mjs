@@ -10,7 +10,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { readFile, stat, writeFile } from 'node:fs/promises';
+import { lstat, readFile, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve, sep, win32 as win32Path } from 'node:path';
 import process from 'node:process';
@@ -18,6 +18,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { AZURE_ARTIFACT_SIGNING_PUBLISHER_ID, normalizeNodeExeBuildVersion, sha256File } from './node-exe-artifacts.mjs';
 import {
   DAEMON_RUNTIME_EXCLUDED_PLATFORM_SDK_SCOPED_BASES,
+  DAEMON_RUNTIME_MANIFEST_MAX_BYTES,
   DAEMON_RUNTIME_QODER_PRUNED_SUBDIRS,
   filterDaemonRuntimeOptionalDependencies,
   isExcludedDaemonRuntimePlatformSdkPackage,
@@ -299,6 +300,24 @@ export function buildBundledImcodesPosixShWrapper() {
     '  *) basedir=$(pwd) ;;',
     'esac',
     'rootdir=$(CDPATH=\'\' cd -- "$basedir/.." && pwd)',
+    'if ! command -v tmux >/dev/null 2>&1 && [ -f "$rootdir/../bin/tmux" ] && [ -x "$rootdir/../bin/tmux" ]; then',
+    '  bundled_bin=$(CDPATH=\'\' cd -- "$rootdir/../bin" && pwd)',
+    '  case ":${PATH:-}:" in',
+    '    *":$bundled_bin:"*) ;;',
+    '    *) PATH="$bundled_bin${PATH:+:$PATH}"; export PATH ;;',
+    '  esac',
+    '  if [ -d "$rootdir/../terminfo" ]; then',
+    '    bundled_terminfo=$(CDPATH=\'\' cd -- "$rootdir/../terminfo" && pwd)',
+    '    case ":${TERMINFO_DIRS:-}:" in',
+    '      *":$bundled_terminfo:"*) ;;',
+    '      *) TERMINFO_DIRS="$bundled_terminfo${TERMINFO_DIRS:+:$TERMINFO_DIRS}"; export TERMINFO_DIRS ;;',
+    '    esac',
+    '    case ":${TERMINFO_DIRS:-}:" in',
+    '      *":/usr/share/terminfo:"*) ;;',
+    '      *) TERMINFO_DIRS="${TERMINFO_DIRS}:/usr/share/terminfo"; export TERMINFO_DIRS ;;',
+    '    esac',
+    '  fi',
+    'fi',
     'if [ -x "$basedir/node" ]; then',
     '  exec "$basedir/node" "$rootdir/package/dist/src/index.js" "$@"',
     'fi',
@@ -1317,6 +1336,12 @@ export function createArchiveFromDir(stageDir, archivePath, format, options = {}
  */
 export async function verifyDaemonRuntimeArchive(manifestPath, options = {}) {
   const absManifestPath = resolve(manifestPath);
+  const manifestStat = await lstat(absManifestPath);
+  if (!manifestStat.isFile() || manifestStat.isSymbolicLink() || manifestStat.size <= 0 || manifestStat.size > DAEMON_RUNTIME_MANIFEST_MAX_BYTES) {
+    throw new Error(
+      `daemon-runtime manifest ${absManifestPath} size invalid (${manifestStat.size} bytes; must be 1..${DAEMON_RUNTIME_MANIFEST_MAX_BYTES} bytes)`,
+    );
+  }
   const manifest = assertDaemonRuntimeManifestShape(
     JSON.parse(await readFile(absManifestPath, 'utf8')),
     absManifestPath,
@@ -1411,7 +1436,7 @@ export async function verifyDaemonRuntimeManifest(manifestPath, options = {}) {
 }
 
 export async function writeDaemonRuntimeJson(filePath, value) {
-  await writeFile(filePath, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o644 });
+  await writeFile(filePath, `${JSON.stringify(value)}\n`, { mode: 0o644 });
 }
 
 function parseCliArgs(argv) {

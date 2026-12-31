@@ -1,8 +1,8 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { compileSharedTsToStandaloneCjs } from './shared-cjs-bundle.ts';
 import type {
   PC_APP_SCREEN_CAPTURE_CHANNELS as SharedScreenCaptureChannelsMap,
   PC_SCREEN_CAPTURE_LIMITS as SharedScreenCaptureLimitsMap,
@@ -112,10 +112,6 @@ interface CompiledSharedScreenCaptureResult {
 }
 
 let cachedResult: Omit<CompiledSharedScreenCaptureResult, 'cjsContent' | 'dtsContent'> | null = null;
-const compiledSourceCache = new Map<
-  string,
-  { mtimeMs: number; size: number; result: CompiledSharedScreenCaptureResult }
->();
 
 function resolveSharedSourcePath(explicitPath?: string): string | null {
   if (explicitPath) {
@@ -188,70 +184,35 @@ function compileSharedScreenCaptureFromSharedTs(sharedSourcePath?: string): Comp
   if (!sourcePath) {
     throw new Error('Unable to locate shared/pc-screen-capture.ts');
   }
-  const absSourcePath = path.resolve(sourcePath);
-  const stat = statSync(absSourcePath);
-  const cached = compiledSourceCache.get(absSourcePath);
-  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
-    return cached.result;
+  const bundled = compileSharedTsToStandaloneCjs<RawSharedScreenCaptureModule>({
+    sourcePath,
+    emitDts: true,
+    tempPrefix: 'imcodes-screen-capture-shared-',
+  });
+  const loaded = bundled.loaded;
+  if (
+    typeof loaded.createDefaultPcScreenCaptureConfig !== 'function'
+    || typeof loaded.validateLoopbackHttpUrl !== 'function'
+    || typeof loaded.validateShortcutAccelerator !== 'function'
+    || typeof loaded.normalizePcScreenCaptureConfig !== 'function'
+    || typeof loaded.sanitizeTargetSessions !== 'function'
+    || typeof loaded.getCaptureTargetKey !== 'function'
+    || typeof loaded.isLoopbackIpAddress !== 'function'
+  ) {
+    throw new Error(`Missing helper functions in ${sourcePath}`);
   }
-  const req = createRequire(import.meta.url);
-  const ts = req('typescript') as typeof import('typescript');
-  const sharedDir = path.dirname(sourcePath);
-  const baseName = path.basename(sourcePath, '.ts');
-  const tempDir = mkdtempSync(path.join(tmpdir(), 'imcodes-screen-capture-shared-'));
-  try {
-    const program = ts.createProgram([sourcePath], {
-      module: ts.ModuleKind.CommonJS,
-      moduleResolution: ts.ModuleResolutionKind.Node10,
-      target: ts.ScriptTarget.ES2022,
-      rootDir: sharedDir,
-      outDir: tempDir,
-      resolveJsonModule: true,
-      declaration: true,
-      esModuleInterop: true,
-      skipLibCheck: true,
-    });
-    const emitResult = program.emit();
-    const compiledEntry = path.join(tempDir, `${baseName}.js`);
-    const compiledDts = path.join(tempDir, `${baseName}.d.ts`);
-    if (emitResult.emitSkipped || !existsSync(compiledEntry) || !existsSync(compiledDts)) {
-      throw new Error(`Failed to compile ${sourcePath}`);
-    }
-    writeFileSync(path.join(tempDir, 'package.json'), JSON.stringify({ type: 'commonjs' }), 'utf8');
-    const cjsContent = readFileSync(compiledEntry, 'utf8');
-    const loaded = createRequire(path.join(tempDir, 'package.json'))(`./${path.basename(compiledEntry)}`) as RawSharedScreenCaptureModule;
-    if (
-      typeof loaded.createDefaultPcScreenCaptureConfig !== 'function'
-      || typeof loaded.validateLoopbackHttpUrl !== 'function'
-      || typeof loaded.validateShortcutAccelerator !== 'function'
-      || typeof loaded.normalizePcScreenCaptureConfig !== 'function'
-      || typeof loaded.sanitizeTargetSessions !== 'function'
-      || typeof loaded.getCaptureTargetKey !== 'function'
-      || typeof loaded.isLoopbackIpAddress !== 'function'
-    ) {
-      throw new Error(`Missing helper functions in ${sourcePath}`);
-    }
-    const result: CompiledSharedScreenCaptureResult = {
-      values: parseSharedPayload(loaded, sourcePath),
-      cjsContent,
-      dtsContent: readFileSync(compiledDts, 'utf8'),
-      createDefaultPcScreenCaptureConfig: loaded.createDefaultPcScreenCaptureConfig,
-      validateLoopbackHttpUrl: loaded.validateLoopbackHttpUrl,
-      validateShortcutAccelerator: loaded.validateShortcutAccelerator,
-      normalizePcScreenCaptureConfig: loaded.normalizePcScreenCaptureConfig,
-      sanitizeTargetSessions: loaded.sanitizeTargetSessions,
-      getCaptureTargetKey: loaded.getCaptureTargetKey,
-      isLoopbackIpAddress: loaded.isLoopbackIpAddress,
-    };
-    compiledSourceCache.set(absSourcePath, {
-      mtimeMs: stat.mtimeMs,
-      size: stat.size,
-      result,
-    });
-    return result;
-  } finally {
-    rmSync(tempDir, { recursive: true, force: true });
-  }
+  return {
+    values: parseSharedPayload(loaded, sourcePath),
+    cjsContent: bundled.cjsContent,
+    dtsContent: bundled.dtsContent!,
+    createDefaultPcScreenCaptureConfig: loaded.createDefaultPcScreenCaptureConfig,
+    validateLoopbackHttpUrl: loaded.validateLoopbackHttpUrl,
+    validateShortcutAccelerator: loaded.validateShortcutAccelerator,
+    normalizePcScreenCaptureConfig: loaded.normalizePcScreenCaptureConfig,
+    sanitizeTargetSessions: loaded.sanitizeTargetSessions,
+    getCaptureTargetKey: loaded.getCaptureTargetKey,
+    isLoopbackIpAddress: loaded.isLoopbackIpAddress,
+  };
 }
 
 export function writePcAppSharedScreenCaptureJson({

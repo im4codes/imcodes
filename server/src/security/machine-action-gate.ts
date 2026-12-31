@@ -157,6 +157,52 @@ async function auditDenial(
   }
 }
 
+export function tryConsumeMachineActionRateLimit(
+  actorUserId: string,
+  targetServerId: string,
+  now: number,
+): boolean {
+  const actorKey = `${actorUserId}\0${targetServerId}`;
+  const withinActor = actorBudget.tryHit(actorKey, MACHINE_ACTION_RATE_LIMIT.PER_ACTOR_PER_DEVICE, now);
+  return withinActor && deviceBudget.tryHit(targetServerId, MACHINE_ACTION_RATE_LIMIT.PER_DEVICE, now);
+}
+
+export async function recordThrottledMachineActionDenial(
+  db: Database,
+  input: {
+    userId: string;
+    sourceServerId: string;
+    targetServerId: string;
+    action: MachineAction;
+    reason: MachineDenialReason | typeof MACHINE_ACTION_RATE_LIMITED;
+    payload: { commandSha256: string; commandLength: number };
+    accessSource: string | null;
+    delegatedActorUserId?: string;
+    now: number;
+  },
+): Promise<void> {
+  const key = `${input.userId}\0${input.targetServerId}`;
+  if (!deniedAuditBudget.tryHit(key, MACHINE_ACTION_RATE_LIMIT.DENIED_AUDITS_PER_ACTOR_PER_DEVICE, input.now)) return;
+  try {
+    await recordMachineActionDenial(db, {
+      correlationId: randomBytes(16).toString('hex'),
+      userId: input.userId,
+      sourceServerId: input.sourceServerId || MACHINE_INTERACTIVE_SOURCE,
+      targetServerId: input.targetServerId,
+      action: input.action,
+      reason: input.reason,
+      commandSha256: input.payload.commandSha256,
+      commandLength: input.payload.commandLength,
+      ...(input.delegatedActorUserId ? { delegatedActorUserId: input.delegatedActorUserId } : {}),
+      accessSource: input.accessSource,
+      now: input.now,
+    });
+  } catch (err) {
+    // The refusal stands whether or not the row could be written.
+    logger.error({ targetServerId: input.targetServerId, action: input.action, err }, 'Could not audit a refused machine action');
+  }
+}
+
 export async function gateMachineAction(db: Database, input: MachineActionGateInput): Promise<MachineActionGateResult> {
   const admission = input.useAdmissionCache
     ? await admitMachineActionCached(db, input)
@@ -175,10 +221,7 @@ export async function gateMachineAction(db: Database, input: MachineActionGateIn
     };
   }
   if (!admission.cliControlBypassRateLimit) {
-    const actorKey = `${input.sourceOwnerUserId}\0${input.targetServerId}`;
-    const withinActor = actorBudget.tryHit(actorKey, MACHINE_ACTION_RATE_LIMIT.PER_ACTOR_PER_DEVICE, input.now);
-    const withinDevice = withinActor && deviceBudget.tryHit(input.targetServerId, MACHINE_ACTION_RATE_LIMIT.PER_DEVICE, input.now);
-    if (!withinActor || !withinDevice) {
+    if (!tryConsumeMachineActionRateLimit(input.sourceOwnerUserId, input.targetServerId, input.now)) {
       await auditDenial(db, input, MACHINE_ACTION_RATE_LIMITED, admission.delegatedActorUserId
         ? { accessSource: admission.target.access_source, delegatedActorUserId: admission.delegatedActorUserId }
         : { accessSource: admission.target.access_source });

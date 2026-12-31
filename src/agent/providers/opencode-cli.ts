@@ -758,6 +758,25 @@ export function evaluateOpenCodeTransportPolicy(options: {
   };
 }
 
+export async function resolveOpenCodeCliLaunchPlanAsync(
+  options: Parameters<typeof resolveOpenCodeCliLaunchPlan>[0] = {},
+): Promise<OpenCodeCliLaunchPlan | null> {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const elevated = options.isElevated !== undefined || platform === process.platform
+    ? await resolveOpenCodeCallerElevatedAsync(platform, {
+        env,
+        ...(options.isElevated !== undefined ? { isElevated: options.isElevated } : {}),
+      })
+    : false;
+  return resolveOpenCodeCliLaunchPlan({
+    ...options,
+    env,
+    platform,
+    isElevated: elevated,
+  });
+}
+
 export async function resolveOpenCodeTransport(options: {
   hookOverridden: boolean;
   config?: ProviderConfig;
@@ -793,7 +812,7 @@ export async function resolveOpenCodeTransport(options: {
   }
   const { explicitBinary, explicitTransport, cliForced } = policy;
 
-  const launchPlan = resolveOpenCodeCliLaunchPlan({
+  const launchPlan = await resolveOpenCodeCliLaunchPlanAsync({
     binaryPath: safeString(options.config?.binaryPath),
     env,
     platform: options.platform,

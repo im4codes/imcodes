@@ -12,11 +12,14 @@ import {
   extractToolResultIdentity,
   findPendingAsyncQuestions,
   findTrailingAskQuestionWithBoundary,
+  isHumanUserMessage,
   mergeAskPlaceholderToolCalls,
+  readUserMessageAskQuestionEventId,
   readUserMessageAskToolUseId,
   type AskToolBoundary,
   type TrailingAskQuestion,
 } from '../find-pending-question.js';
+import { isUserVisible } from '../util/isUserVisible.js';
 import type { TimelineEvent } from '../ws-client.js';
 import {
   liveAssignmentStatusesKey,
@@ -230,7 +233,13 @@ function isAskLifecycleCandidate(event: TimelineEvent): boolean {
       || isFailedToolResultPayload(event.payload),
     );
   }
-  if (event.type === 'user.message') return Boolean(readUserMessageAskToolUseId(event.payload));
+  if (event.type === 'user.message') {
+    return Boolean(
+      readUserMessageAskToolUseId(event.payload)
+      || readUserMessageAskQuestionEventId(event.payload)
+      || (isHumanUserMessage(event) && isUserVisible(event)),
+    );
+  }
   return false;
 }
 
@@ -239,6 +248,15 @@ function derivePendingAsyncAskEntries(
   toolBoundaries: readonly AskToolBoundary[],
 ): Array<{ index: number; event: TimelineEvent }> {
   if (entries.length === 0) return [];
+  let hasAskEvent = false;
+  for (let i = 0; i < entries.length; i += 1) {
+    const t = entries[i]!.event.type;
+    if (t === 'ask.question' || t === 'tool.call') {
+      hasAskEvent = true;
+      break;
+    }
+  }
+  if (!hasAskEvent) return [];
   const mergedEvents = mergeAskPlaceholderToolCalls(
     entries.map((entry) => entry.event),
     {
@@ -258,7 +276,7 @@ function derivePendingAsyncAskEntries(
       const entry = entries[i]!;
       const ev = mergedEvents[i]!;
       if (resolveAskQuestionEventToolUseId(ev) !== question.toolUseId) continue;
-      if (!question.toolUseId.trim() && question.eventId && ev.eventId !== question.eventId) continue;
+      if (question.eventId && ev.eventId !== question.eventId) continue;
       if (ev.type === 'ask.question' && normalizeAskQuestionsPayload(ev.payload?.questions).length > 0) {
         resolved.push({ index: entry.index, event: ev });
         fallbackEntry = null;
@@ -285,12 +303,27 @@ function resolveCanonicalTrailingAskEntry(
   fallbackEvent: TimelineEvent | null,
   fallbackIndex: number,
 ): { event: TimelineEvent | null; index: number } {
+  let askCountForTool = 0;
+  if (question.toolUseId.trim()) {
+    for (let i = 0; i < askLifecycleEntries.length; i += 1) {
+      const ev = askLifecycleEntries[i]!.event;
+      if (ev.type === 'ask.question' && resolveAskQuestionEventToolUseId(ev) === question.toolUseId) {
+        askCountForTool += 1;
+        if (askCountForTool > 1) break;
+      }
+    }
+  }
   for (let i = askLifecycleEntries.length - 1; i >= 0; i -= 1) {
     const entry = askLifecycleEntries[i]!;
     const ev = entry.event;
     if (ev.type !== 'ask.question') continue;
     if (resolveAskQuestionEventToolUseId(ev) !== question.toolUseId) continue;
-    if (!question.toolUseId.trim() && question.eventId && ev.eventId !== question.eventId) continue;
+    const sameEvent = Boolean(question.eventId && ev.eventId === question.eventId);
+    const canUpgradePlaceholder = Boolean(
+      fallbackEvent?.type === 'tool.call'
+      && askCountForTool === 1,
+    );
+    if (question.eventId && !sameEvent && !canUpgradePlaceholder) continue;
     if (normalizeAskQuestionsPayload(ev.payload?.questions).length > 0) {
       return { event: ev, index: entry.index };
     }
@@ -303,6 +336,48 @@ function extractAskToolBoundary(event: TimelineEvent, index: number): AskToolBou
   if (event.type === 'tool.call') return { index, kind: 'call' };
   if (event.type === 'tool.result') return { index, kind: 'result' };
   return null;
+}
+
+function trimIndexedEntriesFromTail<T extends { readonly index: number }>(
+  entries: readonly T[],
+  tailStart: number,
+): T[] {
+  let end = entries.length;
+  while (end > 0 && entries[end - 1]!.index >= tailStart) {
+    end -= 1;
+  }
+  return entries.slice(0, end);
+}
+
+function resolveTaskPairEventsTailStart(
+  prev: TimelineHistorySignals,
+  tailStart: number,
+): {
+  askLifecycleEntriesCopy: Array<{ index: number; event: TimelineEvent }> | null;
+  askLifecycleMutated: boolean;
+  toolBoundariesCopy: AskToolBoundary[] | null;
+  toolBoundariesMutated: boolean;
+} {
+  const lastAskLifecycle = prev.askLifecycleEntries.length > 0
+    ? prev.askLifecycleEntries[prev.askLifecycleEntries.length - 1]!
+    : null;
+  const askLifecycleMutated = Boolean(lastAskLifecycle && lastAskLifecycle.index >= tailStart);
+  const askLifecycleEntriesCopy = askLifecycleMutated
+    ? trimIndexedEntriesFromTail(prev.askLifecycleEntries, tailStart)
+    : null;
+  const lastToolBoundary = prev.toolBoundaries.length > 0
+    ? prev.toolBoundaries[prev.toolBoundaries.length - 1]!
+    : null;
+  const toolBoundariesMutated = Boolean(lastToolBoundary && lastToolBoundary.index >= tailStart);
+  const toolBoundariesCopy = toolBoundariesMutated
+    ? trimIndexedEntriesFromTail(prev.toolBoundaries, tailStart)
+    : null;
+  return {
+    askLifecycleEntriesCopy,
+    askLifecycleMutated,
+    toolBoundariesCopy,
+    toolBoundariesMutated,
+  };
 }
 
 function buildFullTimelineHistorySignals(
@@ -451,16 +526,11 @@ export function evaluateTimelineHistorySignals(
 
   let taskPairEventsCopy: TimelineEvent[] | null = null;
   let todoCandidateEventsCopy: TimelineEvent[] | null = null;
-  let askLifecycleEntriesCopy: Array<{ index: number; event: TimelineEvent }> | null = null;
-  let askLifecycleMutated = prev.askLifecycleEntries.some((entry) => entry.index >= tailStart);
-  if (askLifecycleMutated) {
-    askLifecycleEntriesCopy = prev.askLifecycleEntries.filter((entry) => entry.index < tailStart);
-  }
-  let toolBoundariesCopy: AskToolBoundary[] | null = null;
-  let toolBoundariesMutated = prev.toolBoundaries.some((boundary) => boundary.index >= tailStart);
-  if (toolBoundariesMutated) {
-    toolBoundariesCopy = prev.toolBoundaries.filter((boundary) => boundary.index < tailStart);
-  }
+  const tailTrim = resolveTaskPairEventsTailStart(prev, tailStart);
+  let askLifecycleEntriesCopy = tailTrim.askLifecycleEntriesCopy;
+  let askLifecycleMutated = tailTrim.askLifecycleMutated;
+  let toolBoundariesCopy = tailTrim.toolBoundariesCopy;
+  let toolBoundariesMutated = tailTrim.toolBoundariesMutated;
   let assignmentsCopy: Map<string, LiveAssignmentStatus> | null = null;
   let assignmentChanged = false;
   let hasAnyToolEvent = prev.hasAnyToolEvent;

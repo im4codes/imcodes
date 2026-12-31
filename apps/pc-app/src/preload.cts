@@ -81,7 +81,9 @@ const LOCAL_AUTOMATION_CHANNELS = {
   setProximityUnlockEnabled: '__IMCODES_SHARED_LOCAL_AUTOMATION_SET_PROXIMITY_UNLOCK_ENABLED__',
   getProximityPairQr: '__IMCODES_SHARED_LOCAL_AUTOMATION_GET_PROXIMITY_PAIR_QR__',
   clearProximityPairSecret: '__IMCODES_SHARED_LOCAL_AUTOMATION_CLEAR_PROXIMITY_PAIR_SECRET__',
+  openBluetoothSettings: '__IMCODES_SHARED_LOCAL_AUTOMATION_OPEN_BLUETOOTH_SETTINGS__',
   testAction: '__IMCODES_SHARED_LOCAL_AUTOMATION_TEST_ACTION__',
+  pairIosWifi: '__IMCODES_SHARED_LOCAL_AUTOMATION_PAIR_IOS_WIFI__',
   changed: '__IMCODES_SHARED_LOCAL_AUTOMATION_CHANGED__',
   notifySession: '__IMCODES_SHARED_LOCAL_AUTOMATION_NOTIFY_SESSION__',
 } as const;
@@ -148,11 +150,11 @@ if (isHttpContext) {
     requestPermissions: () => ipcRenderer.invoke(VOICE_CHANNELS.requestPermissions),
     openPrivacySettings: (target: 'microphone' | 'speech') =>
       ipcRenderer.invoke(VOICE_CHANNELS.openPrivacySettings, target),
-    startListening: (options?: { locale?: string; initialPcmBase64?: string; finalizeOnly?: boolean; hotwords?: string[] }) =>
+    startListening: (options?: { locale?: string; initialPcmBase64?: string; finalizeOnly?: boolean; hotwords?: string[]; fallbackReason?: string }) =>
       ipcRenderer.invoke(VOICE_CHANNELS.startListening, options ?? {}),
     supportsPcmFinalize: true,
     supportsSystemPcmFinalize: process.platform === 'darwin',
-    finalizePcmListening: (options: { locale?: string; pcmBase64: string; hotwords?: string[] }) =>
+    finalizePcmListening: (options: { locale?: string; pcmBase64: string; hotwords?: string[]; fallbackReason?: string }) =>
       ipcRenderer.invoke(VOICE_CHANNELS.finalizePcmListening, options),
     stopListening: (options?: { abort?: boolean }) =>
       ipcRenderer.invoke(VOICE_CHANNELS.stopListening, options ?? {}),
@@ -469,7 +471,9 @@ if (isHttpContext) {
       ipcRenderer.invoke(LOCAL_AUTOMATION_CHANNELS.setProximityUnlockEnabled, Boolean(enabled)),
     getProximityPairQr: () => ipcRenderer.invoke(LOCAL_AUTOMATION_CHANNELS.getProximityPairQr),
     clearProximityPairSecret: () => ipcRenderer.invoke(LOCAL_AUTOMATION_CHANNELS.clearProximityPairSecret),
+    openBluetoothSettings: () => ipcRenderer.invoke(LOCAL_AUTOMATION_CHANNELS.openBluetoothSettings),
     testAction: (actions: unknown[]) => ipcRenderer.invoke(LOCAL_AUTOMATION_CHANNELS.testAction, actions),
+    pairIosWifi: (options?: unknown) => ipcRenderer.invoke(LOCAL_AUTOMATION_CHANNELS.pairIosWifi, options ?? {}),
     onChanged: (listener: (state: unknown) => void) => {
       const wrapped = (_event: unknown, state: unknown) => {
         try {

@@ -8,7 +8,9 @@ import { AgyForegroundOwnership, isAgyNativeMessageWakeup } from '../agy-foregro
 import {
   AgyTranscriptBridge,
   agyTranscriptFile,
+  getAgyTranscriptErrorText,
   isAgyCompactionTranscriptRow,
+  isAgyStreamIdleTimeoutError,
   isAgyTranscriptCancelStatus,
   isAgyTranscriptFailureStatus,
   type AgyTranscriptCursor,
@@ -473,6 +475,9 @@ interface KimiSdkSessionState {
   agyPendingNativeQuestion?: { stepIndex: number };
   agyPendingNativeQuestionAtTurnStart?: { stepIndex: number };
   agyLastNativeTranscriptStep?: number;
+  agyStreamTimeoutAt?: number;
+  agyStreamTimeoutCount?: number;
+  lastThoughtAt?: number;
   incognito?: boolean;
   disposed?: boolean;
   lastActivityAt?: number;
@@ -1461,6 +1466,8 @@ export class KimiSdkProvider implements TransportProvider {
       state.sessionSystemTextMetaDelivered = undefined;
       state.agySlotBIdentityOverride = undefined;
       state.agyContextUsageMetaSeeded = undefined;
+      clearAgyStreamTimeoutState(state);
+      state.lastThoughtAt = undefined;
       state.hibernatedByImcodes = opts?.hibernationReason
         ? { reason: opts.hibernationReason, at: Date.now() }
         : undefined;
@@ -1518,6 +1525,10 @@ export class KimiSdkProvider implements TransportProvider {
       emittedToolSignatureCount: state.emittedToolSignatures.size,
       sessionSystemTextInjected: Boolean(state.sessionSystemTextInjected),
       lastTurnUsagePresent: Boolean(state.lastTurnUsage),
+      ...(this.id === AGY_SDK_PROVIDER_ID && (state.agyStreamTimeoutCount ?? 0) > 0 ? {
+        lastStreamTimeoutAt: state.agyStreamTimeoutAt ?? null,
+        streamTimeoutCount: state.agyStreamTimeoutCount,
+      } : {}),
     };
   }
 
@@ -1575,6 +1586,10 @@ export class KimiSdkProvider implements TransportProvider {
     if (state.replaying) busyReasons.push('provider_session_binding');
     if (activeToolCount > 0) busyReasons.push('open_tool_call');
     if (backgroundTaskCount > 0) busyReasons.push('background_monitor');
+    const hasStreamTimeout = this.id === AGY_SDK_PROVIDER_ID
+      && state.promptInFlight
+      && (state.agyStreamTimeoutCount ?? 0) > 0
+      && state.agyStreamTimeoutAt !== undefined;
     return {
       status: 'current',
       activeWorkCount,
@@ -1582,7 +1597,12 @@ export class KimiSdkProvider implements TransportProvider {
         backgroundWorkCount: backgroundStatusCount,
         ...(backgroundStatusCount > 0 ? { backgroundSessionStatus: 'running' as const } : {}),
         ...(lastBackgroundProgressAt !== undefined ? { lastBackgroundProgressAt } : {}),
+        ...(hasStreamTimeout ? {
+          lastStreamTimeoutAt: state.agyStreamTimeoutAt,
+          streamTimeoutCount: state.agyStreamTimeoutCount,
+        } : {}),
       } : {}),
+      ...(state.promptInFlight && state.lastThoughtAt !== undefined ? { lastThinkingAt: state.lastThoughtAt } : {}),
       activeToolCount,
       busyReasons,
       providerDiagnosticGeneration: state.acpSessionId ?? null,
@@ -1604,6 +1624,7 @@ export class KimiSdkProvider implements TransportProvider {
       const states = [...this.sessions.values()];
       for (const state of states) {
         state.cancelled = true;
+        state.lastThoughtAt = undefined;
         state.coldStartRetryWake?.();
         this.clearCancelGraceTimer(state);
         this.interruptAndCloseAgyBridges(state.routeId, state);
@@ -1902,6 +1923,7 @@ export class KimiSdkProvider implements TransportProvider {
     const state = this.sessions.get(sessionId);
     if (!state) return;
     state.cancelled = true;
+    state.lastThoughtAt = undefined;
     state.coldStartRetryWake?.();
     this.clearCancelGraceTimer(state);
     this.cancelPendingApprovals(sessionId);
@@ -1936,6 +1958,7 @@ export class KimiSdkProvider implements TransportProvider {
     const state = this.sessions.get(sessionId);
     if (!state) return;
     state.cancelled = true;
+    state.lastThoughtAt = undefined;
     state.coldStartRetryWake?.();
     this.clearCancelGraceTimer(state);
     this.cancelPendingApprovals(sessionId);
@@ -2993,6 +3016,7 @@ export class KimiSdkProvider implements TransportProvider {
     if (nativeId !== state.acpSessionId) {
       if (row.status === 'RUNNING') return;
       if (row.type === 'GENERIC') return;
+      if (row.type === 'ERROR_MESSAGE') return;
       const rowModel = typeof row.model === 'string' && row.model.trim() ? row.model.trim() : undefined;
       if (row.type === 'SYSTEM_ERROR' || row.status === 'ERROR' || row.status === 'FAILED') {
         publish(tracker.snapshot(
@@ -3043,10 +3067,73 @@ export class KimiSdkProvider implements TransportProvider {
       if (isNewTranscriptRow) state.agyPendingNativeQuestion = undefined;
       clearAgyNativeToolOrder(state);
     }
-    if (row.type === 'SYSTEM_ERROR' || (row.type !== 'GENERIC' && isAgyTranscriptFailureStatus(row.status))) {
+    if (row.type === 'SYSTEM_ERROR' || (row.type !== 'GENERIC' && row.type !== 'ERROR_MESSAGE' && isAgyTranscriptFailureStatus(row.status))) {
       if (isNewTranscriptRow) state.agyPendingNativeQuestion = undefined;
     }
+    if (row.type === 'ERROR_MESSAGE') {
+      if (!isLiveTranscriptRow) return;
+      const errorText = getAgyTranscriptErrorText(row);
+      const isStreamTimeout = isAgyStreamIdleTimeoutError(errorText);
+      const errorKind = isStreamTimeout ? 'stream_idle_timeout' : 'retryable_error';
+      const errorSummary = summarizeAgyTranscriptErrorForLog(errorText, isStreamTimeout);
+      const errorCode = typeof row.error_code === 'number' && Number.isSafeInteger(row.error_code)
+        ? row.error_code
+        : undefined;
+      const createdAt = parseValidAgyIsoTimestamp(row.created_at);
+      if (state.promptInFlight) {
+        clearAgyNativeToolOrderPreservingPendingQuestion(state);
+      }
+      if (isStreamTimeout) {
+        const now = Date.now();
+        state.agyStreamTimeoutAt = now;
+        state.agyStreamTimeoutCount = (state.agyStreamTimeoutCount ?? 0) + 1;
+        logger.warn(
+          {
+            provider: this.id,
+            sessionId,
+            acpSessionId: state.acpSessionId,
+            stepIndex: row.step_index,
+            errorKind,
+            ...(errorCode !== undefined ? { errorCode } : {}),
+            ...(createdAt !== undefined ? { createdAt } : {}),
+            streamTimeoutCount: state.agyStreamTimeoutCount,
+            streamTimeoutAt: state.agyStreamTimeoutAt,
+            errorSummary,
+          },
+          'AGY transcript reported stream idle timeout',
+        );
+        if (state.promptInFlight) {
+          this.emitStatus(sessionId, state, { status: 'thinking', label: 'Stream timeout — retrying...' });
+        }
+      } else {
+        logger.debug(
+          {
+            provider: this.id,
+            sessionId,
+            acpSessionId: state.acpSessionId,
+            stepIndex: row.step_index,
+            errorKind,
+            ...(errorCode !== undefined ? { errorCode } : {}),
+            ...(createdAt !== undefined ? { createdAt } : {}),
+            errorSummary,
+          },
+          'AGY transcript reported retryable ERROR_MESSAGE',
+        );
+      }
+      return;
+    }
     if (row.type === 'PLANNER_RESPONSE') {
+      if (
+        isLiveTranscriptRow
+        && (!row.status || row.status === 'DONE')
+        && (!state.agyReactive || claimedByForeground || !state.promptInFlight)
+        && state.agyStreamTimeoutCount
+      ) {
+        clearAgyStreamTimeoutState(state);
+        if (state.promptInFlight && !state.agyReactive) {
+          this.clearStatus(sessionId, state);
+        }
+      }
       const hasInteractiveTool = (!row.status || row.status === 'DONE')
         && Boolean(row.tool_calls?.some(call => typeof call?.name === 'string' && isAgyInteractiveToolCall(call.name, call.args)))
         && !(row.tool_calls?.some(call => typeof call?.name === 'string' && isAgySubagentTool(call.name)));
@@ -3742,6 +3829,8 @@ export class KimiSdkProvider implements TransportProvider {
     state.agyCompactControl = undefined;
     state.agySuppressedAcpText = undefined;
     state.agyLastEmittedStepIndex = undefined;
+    clearAgyStreamTimeoutState(state);
+    state.lastThoughtAt = undefined;
     state.agyPendingNativeQuestion = undefined;
     state.agyPendingNativeQuestionAtTurnStart = undefined;
     // NOTE: currentText/currentMessageId are cleared AFTER ensureSessionReady
@@ -3896,6 +3985,8 @@ export class KimiSdkProvider implements TransportProvider {
       || state.toolCalls.size > 0
       || [...this.pendingApprovals.values()].some((approval) => approval.routeId === sessionId);
     this.interruptAndCloseAgyBridges(sessionId, state);
+    clearAgyStreamTimeoutState(state);
+    state.lastThoughtAt = undefined;
     this.cancelPendingApprovals(sessionId);
     this.retireOpenToolCalls(sessionId, state, {
       terminalStatus: 'cancelled',
@@ -4724,6 +4815,8 @@ export class KimiSdkProvider implements TransportProvider {
     this.steeringRunTerminals.set(state, { terminal, complete });
     if (this.id === AGY_SDK_PROVIDER_ID) {
       state.agySuppressedAcpText = undefined;
+      clearAgyStreamTimeoutState(state);
+      state.lastThoughtAt = undefined;
       state.agyPendingNativeQuestionAtTurnStart = state.agyPendingNativeQuestion;
       (state.agyForeground ??= new AgyForegroundOwnership()).beginTurn();
     }
@@ -4895,7 +4988,20 @@ export class KimiSdkProvider implements TransportProvider {
         // A question may settle while ACP is still the text authority, then
         // its absorbed answer can invoke a native subagent. Remember the
         // native interactive boundary without changing ACP's output path.
-        owner.settle(owner.resolveAggregateGeneration(generation));
+        const targetGeneration = owner.resolveAggregateGeneration(generation);
+        const settledRow = owner.settle(targetGeneration);
+        const terminalError = owner.getTerminalError(targetGeneration);
+        const hasVisibleOutput = Boolean(
+          state.currentText.trim()
+          || state.agyLastFinalizedStep
+          || settledRow?.content?.trim(),
+        );
+        if (!hasVisibleOutput && !state.cancelled && terminalError?.type === 'ERROR_MESSAGE') {
+          const terminalErrorText = getAgyTranscriptErrorText(terminalError);
+          throw this.classifyAgyUnattributedFailure(terminalErrorText, {
+            surfaceErrorText: Boolean(terminalErrorText),
+          });
+        }
       }
       if (owner?.authoritative
         && state.activePromptGenerations.size === 1
@@ -4922,8 +5028,11 @@ export class KimiSdkProvider implements TransportProvider {
           }
           if (!output) {
             const terminalError = owner.getTerminalError(targetGeneration);
-            const fallbackMessage = terminalError?.content?.trim() || state.agySuppressedAcpText?.trim();
-            throw this.classifyAgyUnattributedFailure(fallbackMessage);
+            const terminalErrorText = terminalError ? getAgyTranscriptErrorText(terminalError) : undefined;
+            const fallbackMessage = terminalErrorText || state.agySuppressedAcpText?.trim();
+            throw this.classifyAgyUnattributedFailure(fallbackMessage, {
+              surfaceErrorText: Boolean(terminalErrorText && terminalError?.type === 'ERROR_MESSAGE'),
+            });
           }
           attributedRow = output;
           break;
@@ -5020,6 +5129,8 @@ export class KimiSdkProvider implements TransportProvider {
     state.agyCompactControl = undefined;
     state.agySuppressedAcpText = undefined;
     state.agyLastEmittedStepIndex = undefined;
+    clearAgyStreamTimeoutState(state);
+    state.lastThoughtAt = undefined;
     state.agyPendingNativeQuestion = undefined;
     state.agyPendingNativeQuestionAtTurnStart = undefined;
     this.retireOpenToolCalls(sessionId, state, {
@@ -6137,6 +6248,8 @@ export class KimiSdkProvider implements TransportProvider {
     }
     if (!state.promptInFlight) {
       state.agySuppressedAcpText = undefined;
+      clearAgyStreamTimeoutState(state);
+      state.lastThoughtAt = undefined;
       if (this.id === AGY_SDK_PROVIDER_ID && state.agyPendingNativeQuestion) {
         clearAgyNativeToolOrderPreservingPendingQuestion(state);
       } else {
@@ -6440,6 +6553,10 @@ export class KimiSdkProvider implements TransportProvider {
         if (parseSdkRuntimeSubagentTag(text)) {
           this.handleAgentChunk(routeId,state,update);
         } else if (state.promptInFlight && text) {
+          if (!state.cancelled && text.trim() && !startsWithSdkRuntimeSubagentTag(text) && state.agyStreamTimeoutCount) {
+            clearAgyStreamTimeoutState(state);
+            this.clearStatus(routeId, state);
+          }
           const prev = state.agySuppressedAcpText ?? '';
           if (prev.length < 4096) {
             state.agySuppressedAcpText = (prev + text).slice(0, 4096);
@@ -6447,7 +6564,21 @@ export class KimiSdkProvider implements TransportProvider {
         }
         return;
       }
-      if (['agent_thought_chunk','usage_update','plan','plan_update','plan_removed','turn_completed'].includes(update.sessionUpdate)) return;
+      if (update.sessionUpdate === 'agent_thought_chunk') {
+        if (
+          state.promptInFlight
+          && !state.cancelled
+          && extractTextFromContent(update.content).trim()
+        ) {
+          state.lastThoughtAt = Date.now();
+          if (state.agyStreamTimeoutCount) {
+            clearAgyStreamTimeoutState(state);
+            this.clearStatus(routeId, state);
+          }
+        }
+        return;
+      }
+      if (['usage_update','plan','plan_update','plan_removed','turn_completed'].includes(update.sessionUpdate)) return;
       if (!state.promptInFlight && (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update')) {
         // Tool IDs remain attributable, but an unowned delayed tool update
         // must not create an ACP autonomous generation waiting for a terminal
@@ -6479,6 +6610,33 @@ export class KimiSdkProvider implements TransportProvider {
       }
       return;
     }
+    if (this.id === AGY_SDK_PROVIDER_ID && update.sessionUpdate === 'agent_thought_chunk') {
+      // Ignore blank, cancelled, stopped, unloaded, or post-stream-timeout idle
+      // thought chunks so they never overwrite a stream-timeout hint, start a
+      // spurious autonomous turn, or refresh lastThinkingAt. A non-empty thought
+      // chunk on a clean loaded idle session (no armed stream timeout) falls
+      // through to startAutonomousTurn for native scheduled wakeups.
+      const hasThoughtText = Boolean(extractTextFromContent(update.content).trim());
+      if (
+        !hasThoughtText
+        || state.cancelled
+        || (!state.promptInFlight && (
+          !state.loaded
+          || state.stoppedByCancel
+          || Boolean(state.agyStreamTimeoutCount)
+        ))
+      ) {
+        return;
+      }
+      if (state.promptInFlight) {
+        state.lastThoughtAt = Date.now();
+        if (state.agyStreamTimeoutCount) {
+          clearAgyStreamTimeoutState(state);
+        }
+        this.emitStatus(routeId, state, { status: 'thinking', label: 'Thinking...' });
+        return;
+      }
+    }
     const turnScopedUpdate = update.sessionUpdate === 'agent_message_chunk'
       || update.sessionUpdate === 'agent_thought_chunk'
       || update.sessionUpdate === 'tool_call'
@@ -6506,6 +6664,9 @@ export class KimiSdkProvider implements TransportProvider {
         // ACP thought chunks map to our transient "thinking" status. We
         // intentionally do NOT append the thought text to the main content
         // stream — it's reasoning, not the assistant message.
+        if (extractTextFromContent(update.content).trim()) {
+          state.lastThoughtAt = Date.now();
+        }
         this.emitStatus(routeId, state, { status: 'thinking', label: 'Thinking...' });
         return;
       case 'tool_call':
@@ -6598,6 +6759,8 @@ export class KimiSdkProvider implements TransportProvider {
     state.agyCompactControl = undefined;
     state.agySuppressedAcpText = undefined;
     state.agyLastEmittedStepIndex = undefined;
+    clearAgyStreamTimeoutState(state);
+    state.lastThoughtAt = undefined;
     state.agyPendingNativeQuestionAtTurnStart = undefined;
     state.steeringTerminal = undefined;
     state.steeringFailure = undefined;
@@ -6646,6 +6809,7 @@ export class KimiSdkProvider implements TransportProvider {
       return;
     }
     if (this.profile.runtimeSubagent && startsWithSdkRuntimeSubagentTag(chunkText)) return;
+    if (chunkText.trim()) clearAgyStreamTimeoutState(state);
     this.clearStatus(sessionId, state);
 
     // ACP has a `messageId` field on each chunk. When it changes we start a
@@ -6699,6 +6863,7 @@ export class KimiSdkProvider implements TransportProvider {
     update: Extract<SessionUpdate, { sessionUpdate: 'tool_call' }> & ToolCall,
   ): void {
     if (this.shouldIgnoreRetiredOrOrphanToolUpdate(state, update)) return;
+    clearAgyStreamTimeoutState(state);
     this.clearStatus(sessionId, state);
     const merged: MergedToolCall = {
       toolCallId: update.toolCallId,
@@ -6719,6 +6884,10 @@ export class KimiSdkProvider implements TransportProvider {
     update: Extract<SessionUpdate, { sessionUpdate: 'tool_call_update' }> & ToolCallUpdate,
   ): void {
     if (this.shouldIgnoreRetiredOrOrphanToolUpdate(state, update)) return;
+    if (state.agyStreamTimeoutCount) {
+      clearAgyStreamTimeoutState(state);
+      this.clearStatus(sessionId, state);
+    }
     const existing = state.toolCalls.get(update.toolCallId);
     // ACP spec: every field on ToolCallUpdate is optional and replaces the
     // corresponding field on the original tool_call. We synthesize a stub if
@@ -7237,7 +7406,10 @@ export class KimiSdkProvider implements TransportProvider {
     return this.sharedSpawnedCwd ?? resolveAcpSpawnCwd(undefined);
   }
 
-  private classifyAgyUnattributedFailure(rawMessage?: string): ProviderError {
+  private classifyAgyUnattributedFailure(
+    rawMessage?: string,
+    opts?: { surfaceErrorText?: boolean },
+  ): ProviderError {
     const cleaned = rawMessage?.replace(/^⚠️\s*/, '').replace(/\s+/g, ' ').trim();
     const privacySafe = !cleaned || !this.profile.privacySafeErrors || (!UNSAFE_PRIVACY_TEXT_RE.test(cleaned) && cleaned.length <= 400);
     if (cleaned && AGY_USAGE_LIMIT_TEXT_RE.test(cleaned)) {
@@ -7254,7 +7426,7 @@ export class KimiSdkProvider implements TransportProvider {
         false,
       );
     }
-    if (cleaned && rawMessage?.trimStart().startsWith('⚠️') && privacySafe) {
+    if (cleaned && (opts?.surfaceErrorText || rawMessage?.trimStart().startsWith('⚠️')) && privacySafe) {
       return this.makeError(PROVIDER_ERROR_CODES.PROVIDER_ERROR, cleaned, true);
     }
     return this.makeError(
@@ -7495,6 +7667,8 @@ export class KimiSdkProvider implements TransportProvider {
     state.agyCompactControl = undefined;
     state.agySuppressedAcpText = undefined;
     state.agyLastEmittedStepIndex = undefined;
+    clearAgyStreamTimeoutState(state);
+    state.lastThoughtAt = undefined;
     state.agyPendingNativeQuestion = undefined;
     state.agyPendingNativeQuestionAtTurnStart = undefined;
     this.retireOpenToolCalls(routeId, state, {
@@ -8343,6 +8517,34 @@ interface AgyUnmatchedAcpSettlement {
   rawInput?: unknown;
   isSubagent: boolean;
   afterStep: number;
+}
+
+const AGY_ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+
+function parseValidAgyIsoTimestamp(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!AGY_ISO_TIMESTAMP_RE.test(trimmed)) return undefined;
+  return Number.isFinite(Date.parse(trimmed)) ? trimmed : undefined;
+}
+
+function summarizeAgyTranscriptErrorForLog(errorText?: string, isStreamTimeout = false): string {
+  if (isStreamTimeout) {
+    return /\bcontext deadline exceeded\b/i.test(errorText ?? '')
+      ? 'stream idle timeout (context deadline exceeded)'
+      : 'stream idle timeout';
+  }
+  if (!errorText) return 'retryable error';
+  if (/\bconnection reset by peer\b/i.test(errorText)) return 'connection reset by peer';
+  if (/\bunexpected eof\b/i.test(errorText)) return 'unexpected EOF';
+  if (/\bmalformed function call\b/i.test(errorText)) return 'malformed function call';
+  if (/\b(?:rate limit|429|quota|resource exhausted)\b/i.test(errorText)) return 'rate limit / quota error';
+  return 'retryable error';
+}
+
+function clearAgyStreamTimeoutState(state: KimiSdkSessionState): void {
+  state.agyStreamTimeoutAt = undefined;
+  state.agyStreamTimeoutCount = undefined;
 }
 
 function clearAgyNativeToolOrder(state: KimiSdkSessionState): void {

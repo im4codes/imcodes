@@ -15,6 +15,7 @@ import {
 } from '../../src/timeline/timeline-history-meta.js';
 import { deriveLatestTodoList } from '../../src/timeline/agent-todos.js';
 import { evaluateTimelineHistorySignals } from '../../src/timeline/timeline-history-signals.js';
+import { mergeSubmittedAskAnswersAcrossHistory } from '../../src/timeline/ask-question-view-helpers.js';
 import { deriveSdkSubagentStatusRows } from '../../src/timeline/sdk-subagent-aggregator.js';
 import type { TimelineEvent } from '../../src/ws-client.js';
 
@@ -364,5 +365,193 @@ describe('timeline-history-meta & timeline-history-signals', () => {
     const sigFinal = evaluateTimelineHistorySignals(sig, 'deck_signals', timelineFinal);
     expect(sigFinal.sdkAgentEvents).toBe(sig.sdkAgentEvents);
     expect(deriveSdkSubagentStatusRows(sigFinal.sdkAgentEvents, now)).toEqual(deriveSdkSubagentStatusRows(timelineFinal, now));
+  });
+
+  it('retires pendingAsyncAskEntries on askQuestionEventId-only and structured unattributed visible human replies incrementally', () => {
+    const qByEventOnly = makeEvent(0, {
+      eventId: 'ask-evt-only-1',
+      type: 'ask.question',
+      payload: {
+        nonBlocking: true,
+        questions: [{ question: 'Pick env?', options: [{ label: 'Staging' }, { label: 'Prod' }] }],
+      },
+    });
+    const qStructured = makeEvent(1, {
+      eventId: 'ask-structured-1',
+      type: 'ask.question',
+      payload: {
+        toolUseId: 'tu-struct-1',
+        nonBlocking: true,
+        questions: [{ header: 'Deploy', question: 'Mode?', options: [{ label: 'Canary' }, { label: 'Full' }] }],
+      },
+    });
+
+    let timeline = markTimelineHistoryReset([qByEventOnly, qStructured]);
+    let signals = evaluateTimelineHistorySignals(null, 'deck_signals', timeline);
+    expect(signals.pendingAsyncAskEntries.map((e) => e.event.eventId)).toEqual([
+      'ask-evt-only-1',
+      'ask-structured-1',
+    ]);
+
+    // Streaming assistant chunk must preserve pendingAsyncAskEntries & askLifecycleEntries reference.
+    const streamChunk = makeEvent(2, {
+      eventId: 'asst-stream-1',
+      type: 'assistant.text',
+      payload: { text: 'working...', streaming: true },
+    });
+    timeline = markTimelineTailUpdate(timeline, [...timeline, streamChunk], timeline.length);
+    const signalsAfterStream = evaluateTimelineHistorySignals(signals, 'deck_signals', timeline);
+    expect(signalsAfterStream.askLifecycleEntries).toBe(signals.askLifecycleEntries);
+    expect(signalsAfterStream.pendingAsyncAskEntries).toBe(signals.pendingAsyncAskEntries);
+    signals = signalsAfterStream;
+
+    // Explicit askQuestionEventId-only reply (no askToolUseId) retires ask-evt-only-1 incrementally.
+    const replyByEventId = makeEvent(3, {
+      eventId: 'u-evt-only-1',
+      type: 'user.message',
+      source: 'user',
+      payload: { text: 'Staging', askQuestionEventId: 'ask-evt-only-1' },
+    });
+    timeline = markTimelineTailUpdate(timeline, [...timeline, replyByEventId], timeline.length);
+    signals = evaluateTimelineHistorySignals(signals, 'deck_signals', timeline);
+    expect(signals.pendingAsyncAskEntries.map((e) => e.event.eventId)).toEqual(['ask-structured-1']);
+
+    // Unattributed visible human reply matching structured [Header] format retires ask-structured-1 incrementally.
+    const structuredReply = makeEvent(4, {
+      eventId: 'u-structured-1',
+      type: 'user.message',
+      source: 'user',
+      payload: { text: '[Deploy] Canary' },
+    });
+    timeline = markTimelineTailUpdate(timeline, [...timeline, structuredReply], timeline.length);
+    signals = evaluateTimelineHistorySignals(signals, 'deck_signals', timeline);
+    expect(signals.pendingAsyncAskEntries).toEqual([]);
+  });
+
+  it('keeps sibling non-blocking question sharing toolUseId pending on incremental dual-ID reply', () => {
+    const q1 = makeEvent(0, {
+      eventId: 'evt-inc-q1',
+      type: 'ask.question',
+      payload: {
+        toolUseId: 'tu-inc-shared',
+        nonBlocking: true,
+        questions: [{ question: 'First?', options: [{ label: 'Yes' }, { label: 'No' }] }],
+      },
+    });
+    const replyQ1 = makeEvent(1, {
+      eventId: 'u-inc-q1',
+      type: 'user.message',
+      source: 'user',
+      payload: {
+        text: 'Yes',
+        askToolUseId: 'tu-inc-shared',
+        askQuestionEventId: 'evt-inc-q1',
+      },
+    });
+    const q2 = makeEvent(2, {
+      eventId: 'evt-inc-q2',
+      type: 'ask.question',
+      payload: {
+        toolUseId: 'tu-inc-shared',
+        nonBlocking: true,
+        questions: [{ question: 'Second?', options: [{ label: 'Alpha' }, { label: 'Beta' }] }],
+      },
+    });
+
+    let timeline = markTimelineHistoryReset([q1]);
+    let signals = evaluateTimelineHistorySignals(null, 'deck_signals', timeline);
+    expect(signals.pendingAsyncAskEntries.map((e) => e.event.eventId)).toEqual(['evt-inc-q1']);
+
+    timeline = markTimelineTailUpdate(timeline, [...timeline, replyQ1], timeline.length);
+    signals = evaluateTimelineHistorySignals(signals, 'deck_signals', timeline);
+    expect(signals.pendingAsyncAskEntries).toEqual([]);
+
+    timeline = markTimelineTailUpdate(timeline, [...timeline, q2], timeline.length);
+    signals = evaluateTimelineHistorySignals(signals, 'deck_signals', timeline);
+    expect(signals.pendingAsyncAskEntries.map((e) => e.event.eventId)).toEqual(['evt-inc-q2']);
+  });
+
+  it('keeps 5,000-event streaming tail updates O(1) with zero prefix/lifecycle scans and stabilizes mergedSubmittedAskAnswers reference', () => {
+    const seed = Array.from({ length: 5_000 }, (_, i) => (
+      i === 10
+        ? makeEvent(i, {
+            eventId: 'old-ask-perf',
+            type: 'ask.question',
+            payload: {
+              toolUseId: 'tu-perf-1',
+              nonBlocking: true,
+              questions: [{ question: 'Perf check?', options: [{ label: 'Go' }] }],
+            },
+          })
+        : makeEvent(i, {
+            type: i % 5 === 0 ? 'user.message' : 'assistant.text',
+            payload: { text: `entry-${i}` },
+          })
+    ));
+    let current = markTimelineHistoryReset(seed);
+    let signals = evaluateTimelineHistorySignals(null, 'deck_signals', current);
+    expect(signals.pendingAsyncAskEntries).toHaveLength(1);
+    expect(signals.askLifecycleEntries.length).toBeGreaterThanOrEqual(1_000);
+
+    // Wrap prev.askLifecycleEntries and prev.toolBoundaries to prove the tail check is O(1) (no .some full scan).
+    let lifecycleIndexReads = 0;
+    let boundaryIndexReads = 0;
+    const watchedSignals = {
+      ...signals,
+      askLifecycleEntries: new Proxy(signals.askLifecycleEntries, {
+        get(target, prop, receiver) {
+          if (typeof prop === 'string' && /^\d+$/.test(prop)) lifecycleIndexReads += 1;
+          return Reflect.get(target, prop, receiver);
+        },
+      }),
+      toolBoundaries: new Proxy(signals.toolBoundaries, {
+        get(target, prop, receiver) {
+          if (typeof prop === 'string' && /^\d+$/.test(prop)) boundaryIndexReads += 1;
+          return Reflect.get(target, prop, receiver);
+        },
+      }),
+    };
+
+    let prefixReads = 0;
+    const nextArr = [...current];
+    nextArr[4_999] = makeEvent(4_999, {
+      type: 'assistant.text',
+      payload: { text: 'streaming chunk delta', streaming: true },
+    });
+    const proxy = new Proxy(nextArr, {
+      get(target, prop, receiver) {
+        if (typeof prop === 'string' && /^\d+$/.test(prop) && Number(prop) < 4_990) {
+          prefixReads += 1;
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    markTimelineTailUpdate(current, proxy, 4_999);
+    const nextSignals = evaluateTimelineHistorySignals(watchedSignals, 'deck_signals', proxy);
+
+    expect(prefixReads).toBe(0);
+    expect(lifecycleIndexReads).toBeLessThanOrEqual(2);
+    expect(boundaryIndexReads).toBeLessThanOrEqual(2);
+    expect(nextSignals.askLifecycleEntries).toBe(watchedSignals.askLifecycleEntries);
+    expect(nextSignals.pendingAsyncAskEntries).toBe(watchedSignals.pendingAsyncAskEntries);
+
+    // Repeated streaming windowEvents with an existing context answer MUST keep exact same mergedSubmittedAskAnswers reference.
+    const ctxSubmitted = new Map([['deck_signals\0pair:r:tu-perf-1|r:old-ask-perf', 'Go']]);
+    const window1 = [nextArr[4_998]!, nextArr[4_999]!];
+    const merged1 = mergeSubmittedAskAnswersAcrossHistory(window1, nextSignals, {}, ctxSubmitted, undefined, 'deck_signals');
+    expect(merged1['old-ask-perf']).toBe('Go');
+    let prev = merged1;
+    for (let k = 0; k < 20; k += 1) {
+      const windowK = [nextArr[4_998]!, makeEvent(4_999, { payload: { text: `delta-${k}`, streaming: true } })];
+      const mergedK = mergeSubmittedAskAnswersAcrossHistory(windowK, nextSignals, {}, ctxSubmitted, undefined, 'deck_signals', undefined, prev);
+      expect(mergedK).toBe(merged1);
+      prev = mergedK;
+    }
+    // Updating answer text MUST immediately produce a new reference with the updated value.
+    const ctxUpdated = new Map([['deck_signals\0pair:r:tu-perf-1|r:old-ask-perf', 'Stop']]);
+    const authSet = new Set(['deck_signals\0pair:r:tu-perf-1|r:old-ask-perf']);
+    const mergedUpdated = mergeSubmittedAskAnswersAcrossHistory(window1, nextSignals, {}, ctxUpdated, authSet, 'deck_signals', undefined, prev);
+    expect(mergedUpdated).not.toBe(merged1);
+    expect(mergedUpdated['old-ask-perf']).toBe('Stop');
   });
 });

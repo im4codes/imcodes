@@ -5,6 +5,7 @@ import { hostname as osHostname, tmpdir as osTmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
+import { guardChildStdin, safeWriteChildStdin } from './child-stdin.js';
 import {
   createRateLimitedHelperErrorLogger,
   formatSpeechHelperExitCode,
@@ -182,6 +183,21 @@ const REMOTE_WORKER_WRITE_ERRNO_ALLOWLIST = new Set<string>([
   'EIO',
   'EAGAIN',
 ]);
+
+const MAX_FALLBACK_REASON_LOG_CHARS = 120;
+
+function sanitizeVoiceFallbackReason(reason: unknown): string | undefined {
+  if (typeof reason !== 'string') return undefined;
+  const cleaned = reason
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return undefined;
+  return cleaned.length > MAX_FALLBACK_REASON_LOG_CHARS
+    ? cleaned.slice(0, MAX_FALLBACK_REASON_LOG_CHARS)
+    : cleaned;
+}
 
 function sanitizeRemoteVoiceErrorCode(code: unknown): string {
   if (typeof code === 'string') {
@@ -1845,10 +1861,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
     }
 
     appendVoiceLog(`mlx serve shutdown variant=${worker.variant}`);
-    try {
-      worker.proc.stdin?.write(`${JSON.stringify({ cmd: 'shutdown' })}\n`);
-      worker.proc.stdin?.end();
-    } catch {
+    if (worker.proc.stdin && !safeWriteChildStdin(worker.proc.stdin, `${JSON.stringify({ cmd: 'shutdown' })}\n`, { end: true })) {
       try {
         worker.proc.kill('SIGTERM');
       } catch {
@@ -1914,6 +1927,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
       const args = ['serve', '--model-dir', modelDir, '--variant', variant, ...buildOnnxLaunchProviderArgs()];
       appendVoiceLog(`mlx serve spawn variant=${variant} bin=${mlxBin} args=${JSON.stringify(args)}`);
       const proc = (deps.spawnHelper ?? ((p, a) => spawn(p, a, { stdio: ['pipe', 'pipe', 'pipe'] })))(mlxBin, args);
+      guardChildStdin(proc.stdin);
       const worker: ResidentMlxWorker = {
         proc,
         variant,
@@ -2198,9 +2212,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         }
         worker.abortedEndWait = { promise, resolve: resolveWait, timer };
       }
-      try {
-        worker.proc.stdin?.write(`${JSON.stringify({ cmd: 'abort' })}\n`);
-      } catch {
+      if (worker.proc.stdin && !safeWriteChildStdin(worker.proc.stdin, `${JSON.stringify({ cmd: 'abort' })}\n`)) {
         isolateWorker(worker);
       }
     }
@@ -2401,9 +2413,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
 
       utt.stopRequested = true;
       if (!utt.drainingExit) {
-        try {
-          worker.proc.stdin?.write(`${JSON.stringify({ cmd: 'stop' })}\n`);
-        } catch {
+        if (worker.proc.stdin && !safeWriteChildStdin(worker.proc.stdin, `${JSON.stringify({ cmd: 'stop' })}\n`)) {
           activeWorkerUtterance = null;
           if (worker.utterance === utt) worker.utterance = null;
           resolveUtteranceWaiters(utt);
@@ -2477,10 +2487,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
       } catch { /* already exited */ }
       return;
     }
-    try {
-      child.stdin?.write('stop\n');
-      child.stdin?.end();
-    } catch {
+    if (child.stdin && !safeWriteChildStdin(child.stdin, 'stop\n', { end: true })) {
       try { child.kill('SIGTERM'); } catch { /* ignore */ }
     }
     const stopTimeoutMs = isMlxChild ? QWEN_LOCAL_FINALIZE_TIMEOUT_MS : SYSTEM_SPEECH_STOP_TIMEOUT_MS;
@@ -2532,10 +2539,13 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
     initialPcmBase64?: string;
     finalizeOnly?: boolean;
     hotwords?: string[];
+    fallbackReason?: string;
     source?: 'in-app' | 'global';
     rendererEpoch?: number;
     onEvent?: (event: PcAppVoiceEvent) => void;
   }): Promise<{ ok: boolean; error?: string; target?: 'mic' | 'speech' }> => {
+    const fallbackReasonLog = sanitizeVoiceFallbackReason(options?.fallbackReason);
+    const fallbackReasonSuffix = fallbackReasonLog ? ` fallbackReason=${fallbackReasonLog}` : '';
     const isGlobalSource = options?.source === 'global';
     if (options?.rendererEpoch !== undefined && options.rendererEpoch !== rendererEpoch) {
       return { ok: false, error: 'cancelled' };
@@ -2726,13 +2736,21 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
               if (hotwordsTerms) {
                 startPcmCmd.hotwords = hotwordsTerms;
               }
-              appendVoiceLog(`mlx serve finalizeOnly variant=${variant} chunks=${prefillChunks.length}`);
+              appendVoiceLog(`mlx serve finalizeOnly variant=${variant} chunks=${prefillChunks.length}${fallbackReasonSuffix}`);
               utterance.stopRequested = true;
-              worker.proc.stdin?.write(`${JSON.stringify(startPcmCmd)}\n`);
-              for (const chunk of prefillChunks) {
-                worker.proc.stdin?.write(`${JSON.stringify({ cmd: 'pcm', data: chunk })}\n`);
+              if (worker.proc.stdin) {
+                if (!safeWriteChildStdin(worker.proc.stdin, `${JSON.stringify(startPcmCmd)}\n`)) {
+                  throw new Error('worker_write_failed');
+                }
+                for (const chunk of prefillChunks) {
+                  if (!safeWriteChildStdin(worker.proc.stdin, `${JSON.stringify({ cmd: 'pcm', data: chunk })}\n`)) {
+                    throw new Error('worker_write_failed');
+                  }
+                }
+                if (!safeWriteChildStdin(worker.proc.stdin, `${JSON.stringify({ cmd: 'stop' })}\n`)) {
+                  throw new Error('worker_write_failed');
+                }
               }
-              worker.proc.stdin?.write(`${JSON.stringify({ cmd: 'stop' })}\n`);
               return { ok: true };
             }
             const startCmd: { cmd: 'start'; locale?: string; device?: string; hotwords?: string[] } = { cmd: 'start' };
@@ -2745,14 +2763,22 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
             if (selectedInputDevice !== 'auto') {
               startCmd.device = selectedInputDevice;
             }
-            appendVoiceLog(`mlx serve start variant=${variant} device=${selectedInputDevice} prefillChunks=${prefillChunks.length}`);
-            if (prefillChunks.length > 0) {
-              worker.proc.stdin?.write(`${JSON.stringify({ cmd: 'prefill_reset' })}\n`);
-              for (const chunk of prefillChunks) {
-                worker.proc.stdin?.write(`${JSON.stringify({ cmd: 'prefill_pcm', data: chunk })}\n`);
+            appendVoiceLog(`mlx serve start variant=${variant} device=${selectedInputDevice} prefillChunks=${prefillChunks.length}${fallbackReasonSuffix}`);
+            if (worker.proc.stdin) {
+              if (prefillChunks.length > 0) {
+                if (!safeWriteChildStdin(worker.proc.stdin, `${JSON.stringify({ cmd: 'prefill_reset' })}\n`)) {
+                  throw new Error('worker_write_failed');
+                }
+                for (const chunk of prefillChunks) {
+                  if (!safeWriteChildStdin(worker.proc.stdin, `${JSON.stringify({ cmd: 'prefill_pcm', data: chunk })}\n`)) {
+                    throw new Error('worker_write_failed');
+                  }
+                }
+              }
+              if (!safeWriteChildStdin(worker.proc.stdin, `${JSON.stringify(startCmd)}\n`)) {
+                throw new Error('worker_write_failed');
               }
             }
-            worker.proc.stdin?.write(`${JSON.stringify(startCmd)}\n`);
             return { ok: true };
           } catch {
             worker.utterance = null;
@@ -2926,24 +2952,17 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
       }
     }
 
-    appendVoiceLog(`startListening model=${selectedModel} device=${selectedInputDevice} bin=${bin} args=${JSON.stringify(args)}`);
+    appendVoiceLog(`startListening model=${selectedModel} device=${selectedInputDevice} bin=${bin} args=${JSON.stringify(args)}${fallbackReasonSuffix}`);
     let child: ChildProcess;
     try {
       child = (deps.spawnHelper ?? ((p, a) => spawn(p, a, { stdio: ['pipe', 'pipe', 'pipe'] })))(bin, args);
+      guardChildStdin(child.stdin);
     } catch (err) {
       cleanupTempPrefill();
       throw err;
     }
     if (systemFinalizePcmBuffer) {
-      try {
-        if (typeof child.stdin?.on === 'function') {
-          child.stdin.on('error', () => {});
-        }
-        child.stdin?.write(systemFinalizePcmBuffer);
-        child.stdin?.end();
-      } catch {
-        // Child may exit early on permission/availability error.
-      }
+      safeWriteChildStdin(child.stdin, systemFinalizePcmBuffer, { end: true });
     }
     activeChild = child;
     activeChildIsMlx = isMlxHelper;
@@ -3463,14 +3482,15 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         if (hotwordsTerms) {
           startCmd.hotwords = hotwordsTerms;
         }
-        try {
-          appendVoiceLog(`mlx serve start_pcm variant=${variant} sessionId=${sessionId}`);
-          worker.proc.stdin?.write(`${JSON.stringify(startCmd)}\n`);
-          refreshRemoteIdleTimer(utt);
-          emitRemoteProviderInfoChanged();
-          return { ok: true };
-        } catch (err) {
-          const rawErrCode = err && typeof err === 'object' ? (err as { code?: unknown }).code : undefined;
+        appendVoiceLog(`mlx serve start_pcm variant=${variant} sessionId=${sessionId}`);
+        let writeErr: unknown;
+        if (
+          worker.proc.stdin
+          && !safeWriteChildStdin(worker.proc.stdin, `${JSON.stringify(startCmd)}\n`, {
+            onError: (err) => { writeErr = err; },
+          })
+        ) {
+          const rawErrCode = writeErr && typeof writeErr === 'object' ? (writeErr as { code?: unknown }).code : undefined;
           const safeErrCode = typeof rawErrCode === 'string' && REMOTE_WORKER_WRITE_ERRNO_ALLOWLIST.has(rawErrCode)
             ? rawErrCode
             : 'unknown';
@@ -3486,6 +3506,9 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
           emitRemoteProviderInfoChanged();
           return { ok: false, error: 'worker_write_failed' };
         }
+        refreshRemoteIdleTimer(utt);
+        emitRemoteProviderInfoChanged();
+        return { ok: true };
       } finally {
         clearPendingEntry();
       }
@@ -3516,11 +3539,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
           `remote first audio sessionId=${options.sessionId} chunkBytes=${metrics.byteLength} nonSilent=${metrics.nonSilent}`,
         );
       }
-      try {
-        worker.proc.stdin?.write(`${JSON.stringify({ cmd: 'pcm', data: options.pcmBase64.trim() })}\n`);
-        refreshRemoteIdleTimer(utt);
-        return { ok: true };
-      } catch {
+      if (worker.proc.stdin && !safeWriteChildStdin(worker.proc.stdin, `${JSON.stringify({ cmd: 'pcm', data: options.pcmBase64.trim() })}\n`)) {
         cleanupRemoteSession(utt, {
           sendWorkerAbort: false,
           errorCode: 'helper_error',
@@ -3529,6 +3548,8 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         shutdownMlxWorker(worker);
         return { ok: false, error: 'worker_write_failed' };
       }
+      refreshRemoteIdleTimer(utt);
+      return { ok: true };
     };
 
     const stopRemoteSession = async (options: {
@@ -3590,9 +3611,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
       appendVoiceLog(
         `remote stop sessionId=${targetSessionId} chunks=${utt.remoteChunkCount ?? 0} nonSilentChunks=${utt.remoteNonSilentChunkCount ?? 0} finalLen=${utt.remoteLastResultLen ?? 0}`,
       );
-      try {
-        worker.proc.stdin?.write(`${JSON.stringify({ cmd: 'stop' })}\n`);
-      } catch {
+      if (worker.proc.stdin && !safeWriteChildStdin(worker.proc.stdin, `${JSON.stringify({ cmd: 'stop' })}\n`)) {
         cleanupRemoteSession(utt, {
           sendWorkerAbort: false,
           errorCode: 'helper_error',
@@ -3645,6 +3664,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         initialPcmBase64: typeof obj.initialPcmBase64 === 'string' ? obj.initialPcmBase64 : undefined,
         finalizeOnly: obj.finalizeOnly === true,
         hotwords: Array.isArray(obj.hotwords) ? obj.hotwords.filter((item): item is string => typeof item === 'string') : undefined,
+        fallbackReason: typeof obj.fallbackReason === 'string' ? obj.fallbackReason : undefined,
         source: 'in-app',
         rendererEpoch,
       });
@@ -3662,6 +3682,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
         initialPcmBase64: typeof obj.pcmBase64 === 'string' ? obj.pcmBase64 : undefined,
         finalizeOnly: true,
         hotwords: Array.isArray(obj.hotwords) ? obj.hotwords.filter((item): item is string => typeof item === 'string') : undefined,
+        fallbackReason: typeof obj.fallbackReason === 'string' ? obj.fallbackReason : undefined,
         source: 'in-app',
         rendererEpoch,
       });

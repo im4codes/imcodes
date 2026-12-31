@@ -55,6 +55,21 @@ import { doesWsMatchRemoteDesktopHost } from '../ws-target-guard.js';
 import { isElectronPcApp } from '../desktop-notifications.js';
 import { isNative } from '../native.js';
 import { getPcAppBridge, isPcAppDesktop } from '../native-platform.js';
+import {
+  REMOTE_DESKTOP_IME_INPUT_ATTR,
+  acquireRemoteDesktopCapture,
+  createFallbackShortcutTracker,
+  isProtectedRemoteDesktopShortcutChord,
+  isRemoteDesktopImeInputElement,
+  isRemoteDesktopLocalExcludedElement,
+  releaseRemoteDesktopCapture,
+  resolveFallbackChordModifiers,
+  shouldCaptureRemoteDesktopForFocus,
+  shouldDeferToStandaloneTabShortcut,
+  shouldForwardFallbackRemoteDesktopShortcut,
+  type FallbackShortcutTracker,
+  type RemoteDesktopCaptureController,
+} from '../remote-desktop-capture-coordinator.js';
 import { recordPerfRender } from '../perf-render-debug.js';
 import {
   canRevealSavedDownload,
@@ -99,6 +114,7 @@ import {
   remoteDesktopMobileShortcutKeys,
   sendRemoteDesktopChord,
   shouldForwardRemoteDesktopCopyKeystroke,
+  type RemoteDesktopTargetPlatform,
   splitRemoteDesktopMobileTextEnter,
   translateRemoteDesktopShortcut,
   type RemoteDesktopComputerKeySpec,
@@ -118,6 +134,8 @@ import {
   type RemoteDesktopBrowserDiagnosticEvent,
 } from '../remote-desktop-browser-diagnostics.js';
 import { FloatingPanel } from './FloatingPanel.js';
+import { liveControlFleetRegistry } from '../lib/live-control/fleet-registry.js';
+import { liveControlSessionHub } from '../lib/live-control/session-hub.js';
 import { DesktopWindowMaximizeButton } from './DesktopWindowMaximizeButton.js';
 import { RemoteDesktopMenuBarRestoreButton } from './RemoteDesktopMenuBarControls.js';
 import { FileBrowser } from './FileBrowser.js';
@@ -572,6 +590,8 @@ export interface RemoteDesktopPanelProps {
   menuBarHidden?: boolean;
   /** Restore callback when menuBarHidden is controlled by a parent container. */
   onShowMenuBar?: () => void;
+  /** Optional workspace-level capture controller for atomic multi-tab handoffs. */
+  captureController?: RemoteDesktopCaptureController | null;
 }
 
 interface RemoteDesktopTransferRow {
@@ -621,6 +641,7 @@ function WebRtcRemoteDesktopPanel({
   onMobileKeyboardOpenChange,
   menuBarHidden,
   onShowMenuBar,
+  captureController = null,
 }: RemoteDesktopPanelProps) {
   const isSurfaceVisible = visible ?? active;
   recordPerfRender('RemoteDesktopPanel');
@@ -817,11 +838,37 @@ function WebRtcRemoteDesktopPanel({
   const ownedConnectionManagerRef = useRef<RemoteDesktopConnectionManager | null>(null);
   const presentationRef = useRef<object>({});
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const panelHostKey = remoteDesktopHostKey(machine);
+
+  useEffect(() => liveControlFleetRegistry.registerPanelTarget({
+    hostKey: panelHostKey,
+    serverId: machine.serverId,
+    nodeId: machine.nodeId,
+    accountUserId: machine.accountUserId ?? null,
+    displayName: machine.displayName,
+    os: machine.os ?? null,
+    online: machine.online !== false,
+    canView: true,
+    canExecute: machine.execEnabled !== false,
+    controlMode: 'hybrid',
+    getVideoElement: () => videoRef.current,
+    getConnection: () => clientRef.current,
+  }), [machine.accountUserId, machine.displayName, machine.execEnabled, machine.nodeId, machine.online, machine.os, machine.serverId, panelHostKey]);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const lastFrameCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const [stageFocused, setStageFocused] = useState(false);
-  const remoteDesktopCaptureSentRef = useRef(false);
+  const captureTokenRef = useRef<symbol>(Symbol('remote-desktop-capture'));
+  const shouldCaptureRef = useRef(false);
+  const windowBlurredRef = useRef(false);
+  const mobileTextOpenRef = useRef(false);
+  const clipboardSyncEnabledRef = useRef(true);
+  const targetPlatformRef = useRef<RemoteDesktopTargetPlatform>(null);
+  const fallbackTrackerRef = useRef<FallbackShortcutTracker>(createFallbackShortcutTracker());
+  const hasAutoFocusedReadyRef = useRef(false);
+  const onKeyRef = useRef<(event: KeyboardEvent, down: boolean, fromFallback?: boolean) => void>(() => {});
+  const onStagePasteRef = useRef<(event: ClipboardEvent) => void>(() => {});
+  const releaseFallbackInputRef = useRef<() => void>(() => {});
   const panelRef = useRef<HTMLDivElement | null>(null);
   const hasResizeObserverRef = useRef(false);
   const pointerGeometryCacheRef = useRef<{
@@ -2087,6 +2134,7 @@ function WebRtcRemoteDesktopPanel({
     consumedClipboardKeyCodesRef.current.clear();
     nativePasteKeyCodesRef.current.clear();
     forwardedRemoteKeyCodesRef.current.clear();
+    fallbackTrackerRef.current.reset();
     forwardedCommandCodesRef.current.clear();
     suppressedCommandCodesRef.current.clear();
     syntheticCommandControlRef.current = false;
@@ -2360,33 +2408,260 @@ function WebRtcRemoteDesktopPanel({
     return () => document.removeEventListener('focusin', onFocusIn, true);
   }, [snapshot.state, snapshot.inputEnabled, desktopExternalImeActive, stageFocused]);
 
-  useEffect(() => {
-    const shouldCapture = stageFocused
-      && isDesktopInputFocused()
-      && snapshot.inputEnabled
-      && isSurfaceVisible;
-    if (shouldCapture === remoteDesktopCaptureSentRef.current) return;
-    remoteDesktopCaptureSentRef.current = shouldCapture;
-    const setCapture = getPcAppBridge()?.shortcuts?.setRemoteDesktopCapture;
-    if (typeof setCapture === 'function') {
-      void Promise.resolve(setCapture(shouldCapture)).catch(() => {});
-    }
-  }, [isSurfaceVisible, snapshot.inputEnabled, stageFocused, desktopExternalImeActive]);
+  mobileTextOpenRef.current = mobileTextOpen;
+  clipboardSyncEnabledRef.current = clipboardSyncEnabled;
+  targetPlatformRef.current = targetPlatform;
 
-  useEffect(() => () => {
-    if (remoteDesktopCaptureSentRef.current) {
-      remoteDesktopCaptureSentRef.current = false;
-      const setCapture = getPcAppBridge()?.shortcuts?.setRemoteDesktopCapture;
-      if (typeof setCapture === 'function') {
-        void Promise.resolve(setCapture(false)).catch(() => {});
-      }
+  const releaseFallbackInput = () => {
+    const client = clientRef.current;
+    const { releaseCommandBridge } = fallbackTrackerRef.current.releaseAll((code, key, modifiers) => {
+      forwardedRemoteKeyCodesRef.current.delete(code);
+      client?.key(code, key, false, false, modifiers);
+    });
+    if (releaseCommandBridge && syntheticCommandControlRef.current) {
+      releaseSyntheticCommandControl(false);
     }
-  }, []);
+  };
+  releaseFallbackInputRef.current = releaseFallbackInput;
+
+  useEffect(() => {
+    const token = captureTokenRef.current;
+    const buildCaptureOptions = () => ({
+      isSurfaceVisible: isSurfaceVisibleRef.current,
+      mobileTextOpen: mobileTextOpenRef.current,
+      panelEl: panelRef.current,
+      stageEl: stageRef.current,
+      imeEl: desktopExternalImeInputRef.current,
+      activeElement: typeof document !== 'undefined' ? document.activeElement : null,
+      doc: typeof document !== 'undefined' ? document : null,
+    });
+    const syncCapture = (nextWindowBlurred?: boolean) => {
+      if (typeof nextWindowBlurred === 'boolean') {
+        windowBlurredRef.current = nextWindowBlurred;
+      }
+      const blurred = captureController
+        ? (typeof nextWindowBlurred === 'boolean'
+            ? nextWindowBlurred
+            : captureController.isWindowBlurred())
+        : windowBlurredRef.current;
+      const shouldCapture = !blurred && shouldCaptureRemoteDesktopForFocus(buildCaptureOptions());
+      const wasCapturing = shouldCaptureRef.current;
+      shouldCaptureRef.current = shouldCapture;
+      if (!shouldCapture && wasCapturing) {
+        releaseFallbackInputRef.current();
+      }
+      if (captureController) {
+        captureController.sync(nextWindowBlurred);
+      } else if (shouldCapture) {
+        acquireRemoteDesktopCapture(token);
+      } else {
+        releaseRemoteDesktopCapture(token);
+      }
+    };
+    const unregisterController = captureController
+      ? captureController.registerPanel(hostKey, buildCaptureOptions)
+      : null;
+    const onFocusChange = () => syncCapture();
+    const onWindowFocus = () => syncCapture(false);
+    const onWindowBlur = () => syncCapture(true);
+    const onVisibilityChange = () => syncCapture();
+    const onFallbackPaste = (event: ClipboardEvent) => {
+      if (!shouldCaptureRef.current || !inputEnabledRef.current || !clipboardSyncEnabledRef.current) {
+        return;
+      }
+      const targetEl = event.target instanceof Element ? event.target : null;
+      if (targetEl && (
+        targetEl === stageRef.current
+        || targetEl === desktopExternalImeInputRef.current
+        || isRemoteDesktopImeInputElement(targetEl)
+        || isRemoteDesktopLocalExcludedElement(targetEl, desktopExternalImeInputRef.current)
+      )) {
+        return;
+      }
+      const doc = typeof document !== 'undefined' ? document : null;
+      const isNeutral = targetEl === null || targetEl === doc?.body || targetEl === doc?.documentElement;
+      const insidePanel = Boolean(panelRef.current && targetEl && panelRef.current.contains?.(targetEl));
+      if (!isNeutral && !insidePanel) return;
+      onStagePasteRef.current(event);
+    };
+    const onFallbackKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || shouldDeferToStandaloneTabShortcut(event)) return;
+      if (!shouldForwardFallbackRemoteDesktopShortcut(event, {
+        shouldCapture: shouldCaptureRef.current,
+        inputEnabled: inputEnabledRef.current,
+        panelEl: panelRef.current,
+        stageEl: stageRef.current,
+        imeEl: desktopExternalImeInputRef.current,
+        activeElement: typeof document !== 'undefined' ? document.activeElement : null,
+        doc: typeof document !== 'undefined' ? document : null,
+      })) {
+        return;
+      }
+      const authoritativeEvent = {
+        code: event.code,
+        key: event.key,
+        ctrlKey: event.getModifierState ? event.getModifierState('Control') : event.ctrlKey,
+        altKey: event.getModifierState ? event.getModifierState('Alt') : event.altKey,
+        shiftKey: event.getModifierState ? event.getModifierState('Shift') : event.shiftKey,
+        metaKey: event.getModifierState ? event.getModifierState('Meta') : event.metaKey,
+      };
+      if (!inputEnabledRef.current) {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
+      const activePasteShortcut = clipboardSyncEnabledRef.current
+        && isRemoteDesktopActivePasteShortcut(authoritativeEvent);
+      if (activePasteShortcut && shouldUseNativeRemoteDesktopPaste(authoritativeEvent)) {
+        // Keep browser default intact so WebKit/Firefox dispatches native `paste`
+        // without prompting, while isolating the chord from app keydown listeners.
+        event.stopPropagation();
+        if (!keepMobileKeyboardFocus()) {
+          focusDesktopInputTarget('mouse');
+        }
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      const client = clientRef.current;
+      const mapped = mapRemoteDesktopKeyboardEvent(authoritativeEvent, undefined, targetPlatformRef.current);
+      if (!client || !mapped) return;
+      const clipboardShortcut = !clipboardSyncEnabledRef.current
+        ? null
+        : activePasteShortcut
+          ? REMOTE_DESKTOP_CLIPBOARD_SHORTCUT.PASTE
+          : detectRemoteDesktopClipboardShortcut(authoritativeEvent, undefined, targetPlatformRef.current);
+      const consumedByClipboard = Boolean(
+        clipboardShortcut
+        && !shouldForwardRemoteDesktopCopyKeystroke(authoritativeEvent, undefined, targetPlatformRef.current),
+      );
+      const isTranslated = !consumedByClipboard
+        && Boolean(translateRemoteDesktopShortcut(authoritativeEvent, undefined, targetPlatformRef.current));
+      const neededMods = (!consumedByClipboard && !isTranslated)
+        ? resolveFallbackChordModifiers(authoritativeEvent, {
+            appleController: commandBridge.appleController,
+            targetPlatform: targetPlatformRef.current,
+          })
+        : [];
+      const tracker = fallbackTrackerRef.current;
+      const pressedNow = tracker.pressMissingModifiers(neededMods, (mod) => client.key(
+        mod.code,
+        mod.key,
+        true,
+        false,
+        {
+          control: mod.code === 'ControlLeft',
+          alt: mod.code === 'AltLeft',
+        },
+      ));
+      const commandBridgeWasActive = syntheticCommandControlRef.current;
+      onKeyRef.current(event, true, true);
+      if (!commandBridgeWasActive && syntheticCommandControlRef.current) {
+        tracker.markCommandBridgeUsed();
+      }
+      if (forwardedRemoteKeyCodesRef.current.has(event.code)) {
+        tracker.recordForwarded(event.code, {
+          mappedCode: mapped.code,
+          mappedKey: mapped.key,
+          modifiers: mapped.modifiers,
+          neededModCodes: neededMods.map((m) => m.code),
+        });
+      } else if (pressedNow.length > 0) {
+        tracker.releaseUnusedModifiers((mod) => {
+          client.key(mod.code, mod.key, false, false, { control: false, alt: false });
+        }, pressedNow);
+      }
+    };
+    const onFallbackKeyUp = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || !event.code) return;
+      const result = fallbackTrackerRef.current.consumeKeyUp(event.code);
+      if (!result) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const client = clientRef.current;
+      // Release the primary key first so remote keyup preserves the active
+      // chord modifiers, then release any unneeded synthetic modifiers LIFO.
+      if (inputEnabledRef.current) {
+        onKeyRef.current(event, false, true);
+      }
+      for (const mod of result.modsToRelease) {
+        client?.key(mod.code, mod.key, false, false, { control: false, alt: false });
+      }
+      if (result.releaseCommandBridge && syntheticCommandControlRef.current) {
+        releaseSyntheticCommandControl(false);
+      }
+    };
+    syncCapture();
+    if (typeof document !== 'undefined') {
+      document.addEventListener('focusin', onFocusChange, true);
+      document.addEventListener('focusout', onFocusChange, true);
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', onWindowFocus);
+      window.addEventListener('blur', onWindowBlur);
+      window.addEventListener('keydown', onFallbackKeyDown, true);
+      window.addEventListener('keyup', onFallbackKeyUp, true);
+      window.addEventListener('paste', onFallbackPaste, true);
+    }
+    return () => {
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('focusin', onFocusChange, true);
+        document.removeEventListener('focusout', onFocusChange, true);
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('focus', onWindowFocus);
+        window.removeEventListener('blur', onWindowBlur);
+        window.removeEventListener('keydown', onFallbackKeyDown, true);
+        window.removeEventListener('keyup', onFallbackKeyUp, true);
+        window.removeEventListener('paste', onFallbackPaste, true);
+      }
+      shouldCaptureRef.current = false;
+      releaseFallbackInputRef.current();
+      if (unregisterController) {
+        unregisterController();
+      } else {
+        releaseRemoteDesktopCapture(token);
+      }
+    };
+  }, [captureController, hostKey, isSurfaceVisible, mobileTextOpen]);
+
+  useEffect(() => {
+    if (!isSurfaceVisible || mobileTextOpen) {
+      hasAutoFocusedReadyRef.current = false;
+      return;
+    }
+    const blurred = captureController ? captureController.isWindowBlurred() : windowBlurredRef.current;
+    if (!snapshot.inputEnabled || blurred) return;
+    if (hasAutoFocusedReadyRef.current || typeof document === 'undefined') return;
+    const active = document.activeElement;
+    const neutral = active === null || active === document.body || active === document.documentElement;
+    if (!neutral) return;
+    if (!shouldCaptureRemoteDesktopForFocus({
+      isSurfaceVisible,
+      mobileTextOpen,
+      panelEl: panelRef.current,
+      stageEl: stageRef.current,
+      imeEl: desktopExternalImeInputRef.current,
+      activeElement: active,
+      doc: document,
+    })) {
+      return;
+    }
+    hasAutoFocusedReadyRef.current = true;
+    focusDesktopInputTarget();
+    if (isDesktopInputFocused()) {
+      stageFocusedRef.current = true;
+      setStageFocused(true);
+    }
+  }, [isSurfaceVisible, mobileTextOpen, snapshot.inputEnabled]);
 
   useEffect(() => {
     const wasEnabled = previousInputEnabledRef.current;
     previousInputEnabledRef.current = snapshot.inputEnabled;
     if (snapshot.inputEnabled || !wasEnabled) return;
+    releaseFallbackInputRef.current();
     releaseAllHeldModifiers();
     releaseInputState();
     stopVirtualMouseEdgePan();
@@ -3488,7 +3763,7 @@ function WebRtcRemoteDesktopPanel({
     const shiftKey = modifier('Shift', event.shiftKey);
     const metaKey = modifier('Meta', event.metaKey);
     const controlAsCommand = !commandBridge.appleController && targetPlatform === 'macos';
-    client.reconcileModifiers({
+    const reconciled = {
       control: commandBridge.translateToControl
         ? (ctrlKey || metaKey)
         : (!controlAsCommand && ctrlKey),
@@ -3497,7 +3772,15 @@ function WebRtcRemoteDesktopPanel({
       // Keep the controller's physical Meta state (and Win/Linux Ctrl when
       // mapped to Command on macOS) held across chords and clicks.
       meta: controlAsCommand ? (ctrlKey || metaKey) : metaKey,
-    }, exceptCode);
+    };
+    // Keep fallback's synthetic modifier ledger synchronized with the remote
+    // client's reconciled state so sequential/overlapping chords never skip
+    // re-pressing a modifier that reconcileModifiers already released.
+    const { clearedCommandBridge } = fallbackTrackerRef.current.reconcileModifiers(reconciled, exceptCode);
+    if (clearedCommandBridge && syntheticCommandControlRef.current) {
+      syntheticCommandControlRef.current = false;
+    }
+    client.reconcileModifiers(reconciled, exceptCode);
   };
 
   const resetDesktopExternalImeState = (input = desktopExternalImeInputRef.current) => {
@@ -3766,8 +4049,40 @@ function WebRtcRemoteDesktopPanel({
     clientRef.current?.wheel(deltaX, deltaY, point.x, point.y);
   };
 
-  const onKey = (event: KeyboardEvent, down: boolean) => {
-    if (!snapshot.inputEnabled) return;
+  const shouldUseNativeRemoteDesktopPaste = (
+    authoritativeEvent: {
+      code: string;
+      key: string;
+      ctrlKey: boolean;
+      altKey: boolean;
+      shiftKey: boolean;
+      metaKey: boolean;
+    },
+  ): boolean => {
+    const isAppleNativePaste = isAppleControllerPlatform(readControllerPlatform())
+      && authoritativeEvent.metaKey
+      && !authoritativeEvent.ctrlKey
+      && !authoritativeEvent.shiftKey;
+    const pcAppReadText = getPcAppBridge()?.clipboard?.readText;
+    const isElectronShell = Boolean(getPcAppBridge()) || isElectronPcApp();
+    const hasClipboardRead = typeof pcAppReadText === 'function'
+      || typeof navigator.clipboard?.readText === 'function';
+    const useAppleNativePaste = isAppleNativePaste && !isElectronShell;
+    return !hasClipboardRead || useAppleNativePaste;
+  };
+
+  const onKey = (event: KeyboardEvent, down: boolean, fromFallback = false) => {
+    if (!fromFallback) {
+      if (event.defaultPrevented) return;
+      if (down && shouldDeferToStandaloneTabShortcut(event)) return;
+    }
+    if (!snapshot.inputEnabled) {
+      if (shouldCaptureRef.current && isProtectedRemoteDesktopShortcutChord(event)) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+      return;
+    }
     // The stage owns physical keyboard input while control is active. Without
     // this boundary the same key bubbles into App's document-level keyboard
     // passthrough, which focuses a chat composer and inserts the character a
@@ -3828,17 +4143,8 @@ function WebRtcRemoteDesktopPanel({
         : activePasteShortcut
           ? REMOTE_DESKTOP_CLIPBOARD_SHORTCUT.PASTE
           : detectRemoteDesktopClipboardShortcut(authoritativeEvent, undefined, targetPlatform);
-      const isAppleNativePaste = activePasteShortcut
-        && isAppleControllerPlatform(readControllerPlatform())
-        && authoritativeEvent.metaKey
-        && !authoritativeEvent.ctrlKey
-        && !authoritativeEvent.shiftKey;
-      const pcAppReadText = getPcAppBridge()?.clipboard?.readText;
-      const isElectronShell = Boolean(getPcAppBridge()) || isElectronPcApp();
-      const hasClipboardRead = typeof pcAppReadText === 'function' || typeof navigator.clipboard?.readText === 'function';
-      const useAppleNativePaste = isAppleNativePaste && !isElectronShell;
       if (clipboardShortcut === REMOTE_DESKTOP_CLIPBOARD_SHORTCUT.PASTE
-        && (!hasClipboardRead || useAppleNativePaste)) {
+        && shouldUseNativeRemoteDesktopPaste(authoritativeEvent)) {
         // No clipboard read here: leave the key alone so the browser raises its
         // own native paste event instead, which carries the text without going
         // through navigator.clipboard.readText(). Two cases need this, for
@@ -3921,7 +4227,8 @@ function WebRtcRemoteDesktopPanel({
       }
     } else if (mapped.usesCommandBridge && authoritativeEvent.metaKey
       && forwardedCommandCodesRef.current.size === 0
-      && !syntheticCommandControlRef.current) {
+      && !syntheticCommandControlRef.current
+      && !fallbackTrackerRef.current.hasModifier(commandBridge.code)) {
       suppressedCommandCodesRef.current.clear();
       syntheticCommandControlRef.current = client.key(
         commandBridge.code,
@@ -3948,6 +4255,7 @@ function WebRtcRemoteDesktopPanel({
       releaseSyntheticCommandControl(authoritativeEvent.altKey);
     }
   };
+  onKeyRef.current = onKey;
 
   const releaseCapturedInput = () => {
     releaseInputState();
@@ -4054,6 +4362,7 @@ function WebRtcRemoteDesktopPanel({
       void pasteLocalClipboard();
     }
   };
+  onStagePasteRef.current = onStagePaste;
 
   const toggleClipboardSync = () => {
     const next = !clipboardSyncEnabled;
@@ -4815,10 +5124,16 @@ function WebRtcRemoteDesktopPanel({
         onContextMenu={(event) => event.preventDefault()}
         onDragStart={(event) => event.preventDefault()}
         onPointerDownCapture={(event) => {
+          if (!(event.target as Element | null)?.closest?.('.live-control-dock, .live-control-trigger-btn, .live-control-modal-backdrop')) {
+            liveControlSessionHub.preemptTarget(panelHostKey);
+          }
           if (pasteButtonRef.current?.contains(event.target as Node)) return;
           flushPendingRemoteClipboardWrite();
         }}
         onKeyDownCapture={(event) => {
+          if (!(event.target as Element | null)?.closest?.('.live-control-dock, .live-control-trigger-btn, .live-control-modal-backdrop')) {
+            liveControlSessionHub.preemptTarget(panelHostKey);
+          }
           if (remoteDesktopModifierKind(event.code) !== null) return;
           const authoritativeEvent = {
             code: event.code,
@@ -5207,6 +5522,13 @@ function WebRtcRemoteDesktopPanel({
                 )}
               </div>
             )}
+            <button
+              type="button"
+              class="live-control-trigger-btn"
+              aria-label={t('live_control.title')}
+              title={t('live_control.title')}
+              onClick={() => liveControlSessionHub.openDock('single', panelHostKey)}
+            >{t('live_control.entry_button')}</button>
             <div class="remote-desktop-clipboard-switch" role="group" aria-label={t('remote_desktop.clipboard_label')}>
               {!isKvmCapture && (
                 <>
@@ -5570,6 +5892,7 @@ function WebRtcRemoteDesktopPanel({
             <textarea
               ref={desktopExternalImeInputRef}
               class="remote-desktop-external-ime-input"
+              {...{ [REMOTE_DESKTOP_IME_INPUT_ATTR]: 'true' }}
               rows={1}
               tabIndex={0}
               aria-hidden="true"
@@ -6007,7 +6330,14 @@ function WebRtcRemoteDesktopPanel({
             capitals={computerKeyboardCapitals}
             onCapitalsChange={setComputerKeyboardCapitals}
             tab={mobileKeyboardTab}
-            onTabChange={setMobileKeyboardTab}
+            onTabChange={(nextTab) => {
+              // Release stage focus when switching to the mobile IME tab so
+              // focusRemoteDesktopMobileInput can focus the IME textarea.
+              if (nextTab === 'ime' && isDesktopInputFocused()) {
+                (document.activeElement as HTMLElement | null)?.blur?.();
+              }
+              setMobileKeyboardTab(nextTab);
+            }}
             imeInputRef={mobileTextInputRef}
             voiceAvailable={voiceAvailable}
             onVoiceTrigger={() => {

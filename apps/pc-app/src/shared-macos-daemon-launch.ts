@@ -1,8 +1,8 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { compileSharedTsToStandaloneCjs } from './shared-cjs-bundle.ts';
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_SHARED_MACOS_DAEMON_LAUNCH_CJS_PATH = path.join(THIS_DIR, 'shared-macos-daemon-launch.cjs');
@@ -19,10 +19,6 @@ interface CompiledSharedMacosDaemonLaunchResult {
 }
 
 let cachedResult: Omit<CompiledSharedMacosDaemonLaunchResult, 'cjsContent'> | null = null;
-const compiledSourceCache = new Map<
-  string,
-  { mtimeMs: number; size: number; result: CompiledSharedMacosDaemonLaunchResult }
->();
 
 function resolveSharedSourcePath(explicitPath?: string): string | null {
   if (explicitPath) return existsSync(explicitPath) ? explicitPath : null;
@@ -58,44 +54,14 @@ export function compileSharedMacosDaemonLaunchFromSharedTs(
 ): CompiledSharedMacosDaemonLaunchResult {
   const sourcePath = resolveSharedSourcePath(sharedSourcePath);
   if (!sourcePath) throw new Error('Unable to locate shared/macos-daemon-launch.ts');
-  const absSourcePath = path.resolve(sourcePath);
-  const stat = statSync(absSourcePath);
-  const cached = compiledSourceCache.get(absSourcePath);
-  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
-    return cached.result;
-  }
-
-  const req = createRequire(import.meta.url);
-  const ts = req('typescript') as typeof import('typescript');
-  const tempDir = mkdtempSync(path.join(tmpdir(), 'imcodes-pc-app-maclaunch-'));
-  try {
-    const program = ts.createProgram([sourcePath], {
-      module: ts.ModuleKind.CommonJS,
-      moduleResolution: ts.ModuleResolutionKind.Node10,
-      target: ts.ScriptTarget.ES2022,
-      rootDir: path.dirname(sourcePath),
-      outDir: tempDir,
-      esModuleInterop: true,
-      skipLibCheck: true,
-    });
-    const emitResult = program.emit();
-    const compiledEntry = path.join(tempDir, 'macos-daemon-launch.js');
-    if (emitResult.emitSkipped || !existsSync(compiledEntry)) {
-      throw new Error(`Failed to compile ${sourcePath}`);
-    }
-    const cjsContent = readFileSync(compiledEntry, 'utf8');
-    const cjsPath = path.join(tempDir, 'macos-daemon-launch.cjs');
-    writeFileSync(cjsPath, cjsContent, 'utf8');
-    const loaded = req(cjsPath) as RawSharedMacosDaemonLaunchModule;
-    const result: CompiledSharedMacosDaemonLaunchResult = {
-      cjsContent,
-      ...assertExports(loaded, sourcePath),
-    };
-    compiledSourceCache.set(absSourcePath, { mtimeMs: stat.mtimeMs, size: stat.size, result });
-    return result;
-  } finally {
-    rmSync(tempDir, { recursive: true, force: true });
-  }
+  const bundled = compileSharedTsToStandaloneCjs<RawSharedMacosDaemonLaunchModule>({
+    sourcePath,
+    tempPrefix: 'imcodes-pc-app-maclaunch-',
+  });
+  return {
+    cjsContent: bundled.cjsContent,
+    ...assertExports(bundled.loaded, sourcePath),
+  };
 }
 
 export function writePcAppSharedMacosDaemonLaunchCjs({

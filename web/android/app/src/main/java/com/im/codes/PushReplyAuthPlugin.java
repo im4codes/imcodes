@@ -85,6 +85,7 @@ public class PushReplyAuthPlugin extends Plugin {
         if (invalidated != null) {
             NotificationActionReceiver.completeInvalidation(context, invalidated, true);
         }
+        MobileAssistantStore.onExternalAuthChanged(context, normalizedUrl, userId, apiKey);
         return true;
     }
 
@@ -127,6 +128,7 @@ public class PushReplyAuthPlugin extends Plugin {
             invalidated = NotificationActionReceiver.invalidateActiveAccountStateLocked();
         }
         NotificationActionReceiver.completeInvalidation(context, invalidated, true);
+        MobileAssistantStore.onExternalAuthChanged(context, null, null, null);
     }
 
     private static SharedPreferences prefs(Context context) {

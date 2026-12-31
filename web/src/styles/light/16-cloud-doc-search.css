@@ -1,0 +1,96 @@
+/* Cloud Docs knowledge hybrid search, index status bar, and Wiki index trigger (light theme) */
+
+html[data-theme="light"] .cdoc-ksearch {
+  border-bottom-color: rgba(15, 23, 42, 0.08);
+  background: rgba(15, 23, 42, 0.02);
+}
+
+html[data-theme="light"] .cdoc-ksearch-mode-switch {
+  background: rgba(15, 23, 42, 0.05);
+  border-color: rgba(15, 23, 42, 0.1);
+}
+
+html[data-theme="light"] .cdoc-ksearch-pill-btn {
+  color: rgba(15, 23, 42, 0.68);
+}
+
+html[data-theme="light"] .cdoc-ksearch-pill-btn.is-active {
+  background: rgba(79, 70, 229, 0.14);
+  color: #3730a3;
+}
+
+html[data-theme="light"] .cdoc-ksearch-status,
+html[data-theme="light"] .cdoc-ksearch-scope,
+html[data-theme="light"] .cdoc-ksearch-empty {
+  color: rgba(15, 23, 42, 0.66);
+}
+
+html[data-theme="light"] .cdoc-ksearch-badge {
+  border-color: rgba(15, 23, 42, 0.12);
+}
+
+html[data-theme="light"] .cdoc-ksearch-badge.is-hybrid {
+  background: rgba(79, 70, 229, 0.12);
+  color: #3730a3;
+}
+
+html[data-theme="light"] .cdoc-ksearch-badge.is-vector {
+  background: rgba(5, 150, 105, 0.12);
+  color: #065f46;
+}
+
+html[data-theme="light"] .cdoc-ksearch-badge.is-lexical,
+html[data-theme="light"] .cdoc-ksearch-badge.is-pending {
+  background: rgba(217, 119, 6, 0.12);
+  color: #92400e;
+}
+
+html[data-theme="light"] .cdoc-ksearch-badge.is-failed {
+  background: rgba(220, 38, 38, 0.12);
+  color: #991b1b;
+}
+
+html[data-theme="light"] .cdoc-ksearch-notice.is-fallback {
+  background: rgba(217, 119, 6, 0.1);
+  color: #92400e;
+  border-color: rgba(217, 119, 6, 0.25);
+}
+
+html[data-theme="light"] .cdoc-ksearch-notice.is-error {
+  background: rgba(220, 38, 38, 0.1);
+  color: #991b1b;
+  border-color: rgba(220, 38, 38, 0.25);
+}
+
+html[data-theme="light"] .cdoc-ksearch-card {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.1);
+}
+
+html[data-theme="light"] .cdoc-ksearch-card:hover {
+  background: rgba(238, 242, 255, 0.65);
+  border-color: rgba(79, 70, 229, 0.4);
+}
+
+html[data-theme="light"] .cdoc-ksearch-ext {
+  background: rgba(15, 23, 42, 0.08);
+  color: rgba(15, 23, 42, 0.78);
+}
+
+html[data-theme="light"] .cdoc-ksearch-score,
+html[data-theme="light"] .cdoc-ksearch-meta {
+  color: rgba(15, 23, 42, 0.56);
+}
+
+html[data-theme="light"] .cdoc-ksearch-location {
+  color: #4338ca;
+}
+
+html[data-theme="light"] .cdoc-ksearch-excerpt {
+  color: rgba(15, 23, 42, 0.8);
+}
+
+html[data-theme="light"] .cdoc-search-mark {
+  background: rgba(250, 204, 21, 0.4);
+  color: #713f12;
+}

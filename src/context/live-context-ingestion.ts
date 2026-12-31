@@ -19,7 +19,7 @@ import { isSessionModelSwitchCommandText } from '../../shared/session-control-co
 import { isKnownTestSessionLike } from '../../shared/test-session-guard.js';
 import { isMemoryDaemonEnabled } from '../store/memory-daemon-switch.js';
 import { flushPendingMemoryShortRefsIfEnabled } from './memory-short-ref.js';
-import { listConnectedProviderIds } from '../agent/provider-registry.js';
+import { resolveDaemonCompressionUsageContext } from './compression-fallback.js';
 
 const BOOTSTRAP_CACHE_MS = 30_000;
 const INGEST_RETRY_BUFFER_MAX_EVENTS = 256;
@@ -167,7 +167,7 @@ export class LiveContextIngestion {
     this.coordinator = new MaterializationCoordinator({
       ...options,
       ...(memoryConfigResolver ? { memoryConfigResolver } : {}),
-      resolveUsageContext: options.resolveUsageContext ?? ((target) => {
+      resolveUsageContext: options.resolveUsageContext ?? (async (target) => {
         const sessionRecord = target.sessionName ? options.sessionLookup(target.sessionName) : undefined;
         const targetProjectDir = sessionRecord?.projectDir;
         const activeSessions = (options.sessionLister?.() ?? [])
@@ -181,12 +181,10 @@ export class LiveContextIngestion {
             if (aSameProject !== bSameProject) return bSameProject - aSameProject;
             return (b.updatedAt ?? b.createdAt ?? 0) - (a.updatedAt ?? a.createdAt ?? 0);
           });
-        const availableBackends = listConnectedProviderIds();
-        return {
+        return resolveDaemonCompressionUsageContext({
           sessionAgentType: sessionRecord?.agentType,
           activeSessionAgentTypes: activeSessions.map((record) => record.agentType),
-          ...(availableBackends.length > 0 ? { availableBackends } : {}),
-        };
+        });
       }),
     });
     this.sessionLookup = options.sessionLookup;

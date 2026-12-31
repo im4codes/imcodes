@@ -1,0 +1,209 @@
+/* Quick-Collab external-session human approval card */
+.chat-quick-collab-approval-card {
+  gap: 8px;
+  border-color: rgba(245, 158, 11, 0.42);
+  background: rgba(245, 158, 11, 0.08);
+}
+
+.chat-quick-collab-approval-card.is-approved {
+  border-color: rgba(16, 185, 129, 0.4);
+  background: rgba(16, 185, 129, 0.08);
+}
+
+.chat-quick-collab-approval-card.is-rejected {
+  border-color: rgba(239, 68, 68, 0.36);
+  background: rgba(239, 68, 68, 0.07);
+}
+
+.chat-quick-collab-approval-card.is-expired {
+  border-color: rgba(148, 163, 184, 0.32);
+  background: rgba(15, 23, 42, 0.38);
+}
+
+.chat-quick-collab-card-badge.is-approval {
+  background: rgba(245, 158, 11, 0.24);
+  color: #fde68a;
+}
+
+.chat-quick-collab-card-badge.is-approval.is-approved {
+  background: rgba(16, 185, 129, 0.24);
+  color: #a7f3d0;
+}
+
+.chat-quick-collab-card-badge.is-approval.is-rejected {
+  background: rgba(239, 68, 68, 0.24);
+  color: #fecaca;
+}
+
+.chat-quick-collab-card-badge.is-approval.is-expired {
+  background: rgba(148, 163, 184, 0.24);
+  color: #cbd5e1;
+}
+
+.chat-quick-collab-approval-status {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(245, 158, 11, 0.2);
+  color: #fcd34d;
+}
+
+.chat-quick-collab-approval-status.is-approved {
+  background: rgba(16, 185, 129, 0.2);
+  color: #6ee7b7;
+}
+
+.chat-quick-collab-approval-status.is-rejected {
+  background: rgba(239, 68, 68, 0.2);
+  color: #fca5a5;
+}
+
+.chat-quick-collab-approval-status.is-expired {
+  background: rgba(148, 163, 184, 0.22);
+  color: #cbd5e1;
+}
+
+.chat-quick-collab-approval-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text, #f8fafc);
+  line-height: 1.4;
+}
+
+.chat-quick-collab-approval-details {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  background: rgba(15, 23, 42, 0.42);
+}
+
+.chat-quick-collab-approval-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.chat-quick-collab-approval-label {
+  flex: 0 0 auto;
+  min-width: 56px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted, #94a3b8);
+}
+
+.chat-quick-collab-approval-value {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex: 1 1 140px;
+  min-width: 0;
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--text, #f8fafc);
+  overflow-wrap: anywhere;
+}
+
+.chat-quick-collab-approval-primary {
+  font-weight: 500;
+}
+
+.chat-quick-collab-approval-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: rgba(148, 163, 184, 0.16);
+  color: #cbd5e1;
+  overflow-wrap: anywhere;
+}
+
+.chat-quick-collab-approval-kind {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.2);
+  color: #bae6fd;
+}
+
+.chat-quick-collab-approval-kind.is-sub {
+  background: rgba(139, 92, 246, 0.24);
+  color: #ddd6fe;
+}
+
+.chat-quick-collab-approval-reason {
+  color: var(--text-muted, #cbd5e1);
+  line-height: 1.4;
+}
+
+.chat-quick-collab-approval-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.chat-quick-collab-approval-btn {
+  flex: 0 1 auto;
+  min-height: 32px;
+  padding: 6px 12px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  border: 1px solid transparent;
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease, opacity 140ms ease;
+}
+
+.chat-quick-collab-approval-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.chat-quick-collab-approval-btn.is-approve {
+  background: rgba(16, 185, 129, 0.22);
+  border-color: rgba(16, 185, 129, 0.55);
+  color: #a7f3d0;
+}
+
+.chat-quick-collab-approval-btn.is-approve:hover:not(:disabled) {
+  background: rgba(16, 185, 129, 0.34);
+}
+
+.chat-quick-collab-approval-btn.is-reject {
+  background: rgba(148, 163, 184, 0.14);
+  border-color: rgba(148, 163, 184, 0.38);
+  color: var(--text, #e2e8f0);
+}
+
+.chat-quick-collab-approval-btn.is-reject:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.2);
+  border-color: rgba(239, 68, 68, 0.45);
+  color: #fecaca;
+}
+
+.chat-quick-collab-approval-terminal {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-muted, #cbd5e1);
+}
+
+.chat-quick-collab-approval-terminal.is-approved {
+  color: #6ee7b7;
+}
+
+.chat-quick-collab-approval-terminal.is-rejected {
+  color: #fca5a5;
+}
+
+.chat-quick-collab-approval-error {
+  font-size: 11px;
+  color: #fca5a5;
+}

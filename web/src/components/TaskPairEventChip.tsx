@@ -18,6 +18,7 @@ import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { createPortal } from 'preact/compat';
 import { isHoverPreviewSuppressed, onHoverPreviewSuppressed } from '../hover-preview-gate.js';
 import { isMobileLayout, subscribeDeviceLayoutChange } from '../mobile-device.js';
+import { formatChatShortTime } from '../util/chat-datetime.js';
 import { AUDIT_SEVERITY_LEVELS } from '@shared/audit-convergence.js';
 import {
   isTaskPairAggregateId,
@@ -91,7 +92,7 @@ export type { TaskPairMergedEventEntry };
 
 function formatClockTime(timestamp: number | undefined, language?: string): string {
   return typeof timestamp === 'number' && Number.isFinite(timestamp)
-    ? new Intl.DateTimeFormat(language || undefined, { hour: '2-digit', minute: '2-digit' }).format(new Date(timestamp))
+    ? formatChatShortTime(timestamp, language || undefined)
     : '';
 }
 

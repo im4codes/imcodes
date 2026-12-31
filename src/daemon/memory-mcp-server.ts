@@ -42,9 +42,11 @@ import {
 } from './memory-mcp-tools.js';
 import { registerMessagePinMcpTools, type MessagePinMcpToolDeps } from './message-pin-mcp-tools.js';
 import { registerDeliverableMcpTools, type DeliverableMcpToolDeps } from './deliverable-mcp-tools.js';
+import { registerRecentTopicMcpTools, type RecentTopicMcpToolDeps } from './recent-topic-mcp-tools.js';
 import { registerWorkReportMcpTools, type WorkReportMcpToolDeps } from './work-report-mcp-tools.js';
 import { registerWorkPlanMcpTools, type WorkPlanMcpToolDeps } from './work-plan-mcp-tools.js';
 import { registerVoiceHotwordsMcpTools, type VoiceHotwordsMcpToolDeps } from './voice-hotwords-mcp-tools.js';
+import { registerMobileAssistantMcpTools, type MobileAssistantMcpToolDeps } from './mobile-assistant-mcp.js';
 import { registerSupervisionMcpTools, type SupervisionMcpToolDeps } from './supervision-mcp-tools.js';
 import { createSupervisionMcpToolDeps } from './supervision-registry-port.js';
 import { createDaemonMachineToolDeps } from './machine-mcp-deps.js';
@@ -588,7 +590,7 @@ function installDispatchIdentityGate(
   }) as typeof server.registerTool;
 }
 
-type ExactStoreMcpToolDeps = MessagePinMcpToolDeps & AliasMcpToolDeps & VoiceHotwordsMcpToolDeps & DeliverableMcpToolDeps & WorkReportMcpToolDeps & WorkPlanMcpToolDeps;
+type ExactStoreMcpToolDeps = MessagePinMcpToolDeps & AliasMcpToolDeps & VoiceHotwordsMcpToolDeps & DeliverableMcpToolDeps & RecentTopicMcpToolDeps & WorkReportMcpToolDeps & WorkPlanMcpToolDeps & MobileAssistantMcpToolDeps;
 
 export function createMemoryMcpServer(
   caller: McpRuntimeCaller,
@@ -645,10 +647,21 @@ export function createMemoryMcpServer(
     ...(fallbackRefreshAuthority ? { refreshSharedMachineAuthority: fallbackRefreshAuthority } : {}),
     ...exactStoreToolDeps.workPlanClientOptions,
   };
+  const mergedRecentTopicClientOptions = {
+    ...(fallbackLoadAuthority ? { loadSharedMachineAuthority: fallbackLoadAuthority } : {}),
+    ...(fallbackRefreshAuthority ? { refreshSharedMachineAuthority: fallbackRefreshAuthority } : {}),
+    ...exactStoreToolDeps.recentTopicClientOptions,
+  };
+  const mergedMobileAssistantClientOptions = {
+    ...(fallbackLoadAuthority ? { loadSharedMachineAuthority: fallbackLoadAuthority } : {}),
+    ...(fallbackRefreshAuthority ? { refreshSharedMachineAuthority: fallbackRefreshAuthority } : {}),
+    ...exactStoreToolDeps.mobileAssistantClientOptions,
+  };
   const effectiveExactStoreToolDeps: ExactStoreMcpToolDeps = {
     ...(toolDeps.aliasClientOptions ? { aliasClientOptions: toolDeps.aliasClientOptions } : {}),
     ...(toolDeps.voiceHotwordsClientOptions ? { voiceHotwordsClientOptions: toolDeps.voiceHotwordsClientOptions } : {}),
     ...(Object.keys(sharedAuthorityOptions).length > 0 ? { clientOptions: sharedAuthorityOptions } : {}),
+    ...(toolDeps.recentTopicUserTriggeredTurn ? { isUserTriggeredTurn: toolDeps.recentTopicUserTriggeredTurn } : {}),
     ...exactStoreToolDeps,
     ...(Object.keys(mergedWorkReportClientOptions).length > 0
       ? { workReportClientOptions: mergedWorkReportClientOptions }
@@ -656,13 +669,21 @@ export function createMemoryMcpServer(
     ...(Object.keys(mergedWorkPlanClientOptions).length > 0
       ? { workPlanClientOptions: mergedWorkPlanClientOptions }
       : {}),
+    ...(Object.keys(mergedRecentTopicClientOptions).length > 0
+      ? { recentTopicClientOptions: mergedRecentTopicClientOptions }
+      : {}),
+    ...(Object.keys(mergedMobileAssistantClientOptions).length > 0
+      ? { mobileAssistantClientOptions: mergedMobileAssistantClientOptions }
+      : {}),
   };
   for (const [name, tool] of registerAliasMcpTools(server, caller, effectiveExactStoreToolDeps)) registered.set(name, tool);
   for (const [name, tool] of registerMessagePinMcpTools(server, caller, effectiveExactStoreToolDeps)) registered.set(name, tool);
   for (const [name, tool] of registerDeliverableMcpTools(server, caller, effectiveExactStoreToolDeps)) registered.set(name, tool);
+  for (const [name, tool] of registerRecentTopicMcpTools(server, caller, effectiveExactStoreToolDeps)) registered.set(name, tool);
   for (const [name, tool] of registerWorkReportMcpTools(server, caller, effectiveExactStoreToolDeps)) registered.set(name, tool);
   for (const [name, tool] of registerWorkPlanMcpTools(server, caller, effectiveExactStoreToolDeps)) registered.set(name, tool);
   for (const [name, tool] of registerVoiceHotwordsMcpTools(server, caller, effectiveExactStoreToolDeps)) registered.set(name, tool);
+  for (const [name, tool] of registerMobileAssistantMcpTools(server, caller, effectiveExactStoreToolDeps)) registered.set(name, tool);
   // Supervision registry: exact server-backed operations, same separation as
   // alias/message-pin tools -- outside the fuzzy-memory contract + firewall.
   for (const [name, tool] of registerSupervisionMcpTools(server, caller, supervisionToolDeps, toolDeps.legacyToolForwarder)) {
@@ -937,6 +958,16 @@ export function mergeDefaultToolDeps(
     pairTitleTurn: toolDeps.pairTitleTurn ?? (postSharedMachineAuthorityHook
       ? () => resolveTaskPairTitleTurn({ postAuthorityHook: postSharedMachineAuthorityHook, sessionName: caller.sessionName! })
       : undefined),
+    recentTopicUserTriggeredTurn: toolDeps.recentTopicUserTriggeredTurn ?? (postSharedMachineAuthorityHook
+      ? async () => {
+          try {
+            const answer = await postSharedMachineAuthorityHook();
+            return typeof answer.userTriggeredTurn === 'boolean' ? answer.userTriggeredTurn : null;
+          } catch {
+            return null;
+          }
+        }
+      : undefined),
     participantTurnRequired: toolDeps.participantTurnRequired
       ?? (postSharedMachineAuthorityHook ? participantTurnFromAuthorityHook(postSharedMachineAuthorityHook) : undefined),
     executionPoolTurnAccess: toolDeps.executionPoolTurnAccess
@@ -1195,12 +1226,17 @@ export function mergeDefaultToolDeps(
       try {
         const response = await postHookSend(port, {
           from: caller.sessionName,
-          project: request.project,
+          ...(request.kind ? { kind: request.kind } : {}),
+          ...(request.project !== undefined ? { project: request.project } : {}),
           ...(request.dir !== undefined ? { dir: request.dir } : {}),
           ...(request.agentType ? { agentType: request.agentType } : {}),
           ...('label' in request && request.label !== undefined ? { label: request.label } : {}),
           ...(request.model ? { model: request.model } : {}),
           ...(request.effort ? { effort: request.effort } : {}),
+          ...(request.pin !== undefined ? { pin: request.pin } : {}),
+          ...(request.identity !== undefined ? { identity: request.identity } : {}),
+          ...(request.targetServer ? { targetServer: request.targetServer } : {}),
+          ...(request.targetServerId ? { targetServerId: request.targetServerId } : {}),
         }, MEMORY_MCP_SESSION_CREATE_HOOK_PATH, caller.sessionName, undefined, false, resolveBridgeEnv());
         return response as unknown as SessionCreateResult;
       } catch (hookError) {
@@ -1256,6 +1292,7 @@ export function mergeDefaultToolDeps(
     }),
     cloudDocsDeps: toolDeps.cloudDocsDeps ?? createDaemonCloudDocsToolDeps({
       ...(bridgeDeps.env || bridgeDeps.hookCredential ? { env: initialBridgeEnv } : {}),
+      ...(caller.sessionName ? { sessionName: caller.sessionName } : {}),
       loadSharedMachineAuthority,
       ...(refreshSharedMachineAuthority ? { refreshSharedMachineAuthority } : {}),
     }),

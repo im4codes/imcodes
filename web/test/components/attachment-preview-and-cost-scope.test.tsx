@@ -1173,4 +1173,54 @@ describe('attachment-preview-cache and cost-tracker component scope wiring', () 
       expect(getSessionCost('deck_cd_brain', { serverId: 'srv-a', externalRelayOrigin: null })).toBe(1.5);
     });
   });
+
+  it('skips hidden SessionPane prewarmMount on constrained mobile runtimes while keeping desktop prewarmMount', () => {
+    const baseSession: SessionInfo = {
+      name: 'deck_prewarm_brain',
+      project: 'prewarm',
+      role: 'brain',
+      agentType: 'claude-code-sdk',
+      state: 'idle',
+    };
+    const commonProps = {
+      serverId: 'srv-a',
+      externalRelayOrigin: null as string | null,
+      ws: null,
+      session: baseSession,
+      sessions: [baseSession],
+      subSessions: [],
+      connected: true,
+      isActive: false,
+      keepAlive: true,
+      prewarmMount: true,
+      viewMode: 'chat' as const,
+      quickData: {} as any,
+      onFitFn: () => {},
+      onScrollBottomFn: () => {},
+      onFocusFn: () => {},
+      onChatScrollFn: () => {},
+      onInputRef: () => {},
+      onDiff: () => {},
+      onHistory: () => {},
+      onStopProject: () => {},
+      onRestart: () => {},
+      onRename: () => {},
+      onSettings: () => {},
+    };
+    const prevAttr = document.documentElement.getAttribute('data-native-platform');
+    try {
+      document.documentElement.setAttribute('data-native-platform', 'ios');
+      const mobileView = render(<SessionPane {...commonProps} />);
+      expect(mobileView.container.querySelector('.chat-view')).toBeNull();
+      mobileView.unmount();
+
+      document.documentElement.removeAttribute('data-native-platform');
+      const desktopView = render(<SessionPane {...commonProps} />);
+      expect(desktopView.container.querySelector('.chat-view')).not.toBeNull();
+      desktopView.unmount();
+    } finally {
+      if (prevAttr === null) document.documentElement.removeAttribute('data-native-platform');
+      else document.documentElement.setAttribute('data-native-platform', prevAttr);
+    }
+  });
 });

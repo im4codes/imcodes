@@ -32,6 +32,7 @@ export interface UpgradeInstallFailedMessage {
   attempts?: number;
   exitCode: number;
   log: string;
+  detail?: string;
   signal?: string;
   ts: number;
   acknowledgedAt?: number;
@@ -54,7 +55,9 @@ export function parseUpgradeInstallFailedMessage(raw: string): UpgradeInstallFai
     const targetVersion = boundedString(value.targetVersion, 128);
     const retryReason = boundedString(value.retryReason, 64);
     const log = boundedString(value.log, 4096);
+    const detail = value.detail === undefined ? undefined : boundedString(value.detail, 1024);
     if (!failureId || (value.upgradeId !== undefined && !upgradeId) || !fromVersion || !targetVersion || !retryReason || !log) return null;
+    if (value.detail !== undefined && !detail) return null;
     if (!/^[a-z][a-z0-9-]{0,63}$/.test(retryReason)) return null;
     if (!Number.isInteger(value.exitCode) || (value.exitCode as number) < 1 || (value.exitCode as number) > 255) return null;
     if (!Number.isInteger(value.ts) || (value.ts as number) < 1) return null;
@@ -72,6 +75,7 @@ export function parseUpgradeInstallFailedMessage(raw: string): UpgradeInstallFai
       ...(value.attempts === undefined ? {} : { attempts: value.attempts as number }),
       exitCode: value.exitCode as number,
       log,
+      ...(detail ? { detail } : {}),
       ...(typeof value.signal === 'string' ? { signal: value.signal } : {}),
       ts: value.ts as number,
       ...(value.acknowledgedAt === undefined ? {} : { acknowledgedAt: value.acknowledgedAt as number }),

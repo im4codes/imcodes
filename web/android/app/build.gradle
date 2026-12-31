@@ -132,6 +132,7 @@ dependencies {
     implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
     implementation project(':capacitor-android')
     testImplementation "junit:junit:$junitVersion"
+    testImplementation "org.json:json:20240303"
     androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
     androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"
     implementation project(':capacitor-cordova-android-plugins')
@@ -153,6 +154,7 @@ configurations.implementation.dependencies.removeAll { dependency ->
 }
 dependencies {
     withFcmImplementation project(':capacitor-push-notifications')
+    withFcmImplementation "com.google.firebase:firebase-messaging:${project.hasProperty('firebaseMessagingVersion') ? rootProject.ext.firebaseMessagingVersion : '25.0.1'}"
 }
 
 // Some non-push Capacitor plugins (notably the updater) expose optional Play

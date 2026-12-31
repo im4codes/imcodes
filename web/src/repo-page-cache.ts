@@ -1,4 +1,5 @@
 import type { CallbackTaskRecord } from '@shared/callback-types.js';
+import { isConstrainedMobileRuntime } from './native-platform.js';
 import { getCurrentAuthScopeKey, registerAuthScopedCleanup } from './stores/auth-scope.js';
 import { REPO_PAGE_CACHE_STORAGE_KEY } from './stores/auth-storage-keys.js';
 
@@ -47,25 +48,108 @@ export interface RepoPageMemoryCacheEntry {
 }
 
 export const REPO_PAGE_CACHE_MAX_ENTRIES = 24;
+export const REPO_PAGE_CACHE_MAX_STORAGE_ENTRIES = 6;
+export const REPO_PAGE_CACHE_MAX_STORAGE_CHARS = 128 * 1024;
+export const REPO_PAGE_CACHE_PERSIST_DEBOUNCE_MS = 1_500;
 export const REPO_PAGE_CACHE_FRESH_TTL_MS = 60_000;
 export { REPO_PAGE_CACHE_STORAGE_KEY };
 
 const REPO_PAGE_CACHE_STORAGE_VERSION = 1;
 const REPO_PAGE_CACHE_MAX_ITEMS_PER_TAB = 50;
 const REPO_PAGE_CACHE_MAX_DETAIL_ENTRIES = 20;
-const REPO_PAGE_CACHE_MAX_ENTRY_DETAIL_BYTES = 32 * 1024;
+const REPO_PAGE_CACHE_MAX_ENTRY_DETAIL_BYTES = 16 * 1024;
+const REPO_PAGE_CACHE_DESKTOP_BACKGROUND_TRIM_ENTRIES = 6;
+const REPO_PAGE_CACHE_MOBILE_BACKGROUND_TRIM_ENTRIES = 2;
+const REPO_PAGE_CACHE_DESKTOP_MEMORY_WARNING_ENTRIES = 2;
+const REPO_PAGE_CACHE_MOBILE_MEMORY_WARNING_ENTRIES = 0;
 const TAB_KEYS: readonly CachedRepoTabKey[] = ['issues', 'prs', 'branches', 'commits', 'actions'];
 
 const repoPageCache = new Map<string, RepoPageMemoryCacheEntry>();
 let storageHydrated = false;
 let authCleanupRegistered = false;
+let lifecycleListenersRegistered = false;
+let persistTimer: ReturnType<typeof setTimeout> | null = null;
+let persistDirty = false;
+let lastPersistedPayload: string | null = null;
+let storageMayContainLegacyKey = false;
+
+function cancelPersistTimer(): void {
+  if (persistTimer !== null) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+  }
+}
+
+function utf8ByteLength(value: string): number {
+  let bytes = 0;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 < value.length) {
+        const next = value.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          i += 1;
+          bytes += 4;
+          continue;
+        }
+      }
+      bytes += 3;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+function fitsStorageBudget(payload: string): boolean {
+  return payload.length <= REPO_PAGE_CACHE_MAX_STORAGE_CHARS
+    && utf8ByteLength(payload) <= REPO_PAGE_CACHE_MAX_STORAGE_CHARS;
+}
 
 function ensureAuthCleanup(): void {
   if (authCleanupRegistered) return;
   authCleanupRegistered = true;
   registerAuthScopedCleanup(clearRepoPageCache, { scope: 'storage' });
 }
+
+function ensureLifecycleListeners(): void {
+  if (lifecycleListenersRegistered) return;
+  if (typeof window === 'undefined' && typeof document === 'undefined') return;
+  lifecycleListenersRegistered = true;
+  if (typeof window !== 'undefined') {
+    window.addEventListener('pagehide', flushRepoPageCachePersist);
+    window.addEventListener('imcodes:background-trim', () => {
+      trimRepoPageCacheMemory(
+        isConstrainedMobileRuntime()
+          ? REPO_PAGE_CACHE_MOBILE_BACKGROUND_TRIM_ENTRIES
+          : REPO_PAGE_CACHE_DESKTOP_BACKGROUND_TRIM_ENTRIES,
+        { dropDetailsForInactive: true },
+      );
+    });
+    window.addEventListener('imcodes:memory-warning', () => {
+      trimRepoPageCacheMemory(
+        isConstrainedMobileRuntime()
+          ? REPO_PAGE_CACHE_MOBILE_MEMORY_WARNING_ENTRIES
+          : REPO_PAGE_CACHE_DESKTOP_MEMORY_WARNING_ENTRIES,
+        { dropAllDetails: true },
+      );
+    });
+  }
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') {
+        flushRepoPageCachePersist();
+      }
+    });
+  }
+}
+
 ensureAuthCleanup();
+ensureLifecycleListeners();
 
 function readStorage(): Storage | null {
   try {
@@ -406,7 +490,71 @@ function boundEntryForStorage(entry: RepoPageMemoryCacheEntry): RepoPageMemoryCa
     }
   }
   cloned.detailData = boundDetailDataForStorage(cloned.detailData, cloned.expandedKey);
+  // Normalize wrapper timestamp for storage so repeated identical updates short-circuit to zero writes.
+  cloned.updatedAt = 0;
   return cloned;
+}
+
+function serializeStorageEntries(entries: Array<[string, RepoPageMemoryCacheEntry]>): string {
+  return JSON.stringify({ v: REPO_PAGE_CACHE_STORAGE_VERSION, entries });
+}
+
+function buildCompactStoragePayload(
+  sourceEntries: Array<[string, RepoPageMemoryCacheEntry]>,
+): { entries: Array<[string, RepoPageMemoryCacheEntry]>; payload: string } {
+  const entries = sourceEntries
+    .slice(-REPO_PAGE_CACHE_MAX_STORAGE_ENTRIES)
+    .map(([key, entry]): [string, RepoPageMemoryCacheEntry] => [key, boundEntryForStorage(entry)]);
+  if (entries.length === 0) {
+    return { entries, payload: '' };
+  }
+  let payload = serializeStorageEntries(entries);
+  if (fitsStorageBudget(payload)) {
+    return { entries, payload };
+  }
+
+  // Pass 1: drop detail payloads from inactive (non-most-recent) entries first.
+  for (let i = 0; i < entries.length - 1; i += 1) {
+    entries[i]![1].detailData = [];
+  }
+  payload = serializeStorageEntries(entries);
+  if (fitsStorageBudget(payload)) {
+    return { entries, payload };
+  }
+
+  // Pass 2: drop detail payloads from the most recent entry as well.
+  entries[entries.length - 1]![1].detailData = [];
+  payload = serializeStorageEntries(entries);
+  if (fitsStorageBudget(payload)) {
+    return { entries, payload };
+  }
+
+  // Pass 3: evict oldest entries until total payload fits under budget.
+  while (entries.length > 1 && !fitsStorageBudget(payload)) {
+    entries.shift();
+    payload = serializeStorageEntries(entries);
+  }
+  if (fitsStorageBudget(payload)) {
+    return { entries, payload };
+  }
+
+  // Pass 4: compact the single remaining entry by shedding callbacks and then tab items.
+  const sole = entries[0]![1];
+  sole.callbacks = [];
+  payload = serializeStorageEntries(entries);
+  if (fitsStorageBudget(payload)) {
+    return { entries, payload };
+  }
+
+  for (const key of TAB_KEYS) {
+    sole.tabs[key] = emptyCachedTab();
+  }
+  payload = serializeStorageEntries(entries);
+  if (fitsStorageBudget(payload)) {
+    return { entries, payload };
+  }
+
+  return { entries: [], payload: '' };
 }
 
 function trimMemoryLru(): void {
@@ -417,11 +565,38 @@ function trimMemoryLru(): void {
   }
 }
 
+export function trimRepoPageCacheMemory(
+  maxEntries: number,
+  opts: { dropDetailsForInactive?: boolean; dropAllDetails?: boolean } = {},
+): void {
+  const limit = Math.max(0, Math.floor(maxEntries));
+  while (repoPageCache.size > limit) {
+    const oldestKey = repoPageCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    repoPageCache.delete(oldestKey);
+  }
+  if (!opts.dropDetailsForInactive && !opts.dropAllDetails) return;
+  let idx = 0;
+  const lastIdx = repoPageCache.size - 1;
+  for (const entry of repoPageCache.values()) {
+    const shouldDrop = Boolean(opts.dropAllDetails) || idx < lastIdx;
+    if (shouldDrop && entry.detailData.length > 0) {
+      entry.detailData = [];
+      entry.expandedKey = null;
+    }
+    idx += 1;
+  }
+}
+
 function ensureHydrated(): void {
   if (storageHydrated) return;
   storageHydrated = true;
   const raw = readSafeLocalStorageItem(REPO_PAGE_CACHE_STORAGE_KEY);
-  if (!raw) return;
+  if (!raw) {
+    storageMayContainLegacyKey = false;
+    return;
+  }
+  storageMayContainLegacyKey = true;
   try {
     const parsed = JSON.parse(raw);
     if (
@@ -439,6 +614,9 @@ function ensureHydrated(): void {
       repoPageCache.set(key, cloneEntry(value as Partial<RepoPageMemoryCacheEntry>));
     }
     trimMemoryLru();
+    if (fitsStorageBudget(raw)) {
+      lastPersistedPayload = raw;
+    }
   } catch {
     // Ignore corrupt or unreadable persisted cache; memory cache starts clean.
   }
@@ -446,28 +624,73 @@ function ensureHydrated(): void {
 
 function persistToStorage(): void {
   const storage = readStorage();
-  if (!storage) return;
-  const entries: Array<[string, RepoPageMemoryCacheEntry]> = [];
-  for (const [key, entry] of repoPageCache.entries()) {
-    entries.push([key, boundEntryForStorage(entry)]);
+  if (!storage) {
+    persistDirty = false;
+    return;
   }
+  const { entries, payload } = buildCompactStoragePayload([...repoPageCache.entries()]);
+  if (entries.length === 0) {
+    // Also remove unseeded legacy, corrupt, or oversized keys when flushing an empty snapshot.
+    if (lastPersistedPayload !== null || storageMayContainLegacyKey) {
+      try {
+        storage.removeItem(REPO_PAGE_CACHE_STORAGE_KEY);
+        storageMayContainLegacyKey = false;
+      } catch {
+        // Keep storageMayContainLegacyKey set so a later flush retries removal.
+      }
+      lastPersistedPayload = null;
+    }
+    persistDirty = false;
+    return;
+  }
+  // Equal short-circuit: skip synchronous localStorage writes when nothing persisted changed.
+  if (payload === lastPersistedPayload) {
+    persistDirty = false;
+    return;
+  }
+  let candidatePayload = payload;
   while (entries.length > 0) {
     try {
-      storage.setItem(
-        REPO_PAGE_CACHE_STORAGE_KEY,
-        JSON.stringify({ v: REPO_PAGE_CACHE_STORAGE_VERSION, entries }),
-      );
+      if (candidatePayload === lastPersistedPayload) {
+        persistDirty = false;
+        return;
+      }
+      storage.setItem(REPO_PAGE_CACHE_STORAGE_KEY, candidatePayload);
+      lastPersistedPayload = candidatePayload;
+      storageMayContainLegacyKey = true;
+      persistDirty = false;
       return;
     } catch {
       // Evict oldest entry on storage quota exhaustion and retry.
       entries.shift();
+      if (entries.length === 0) break;
+      candidatePayload = serializeStorageEntries(entries);
     }
   }
   try {
     storage.removeItem(REPO_PAGE_CACHE_STORAGE_KEY);
+    storageMayContainLegacyKey = false;
   } catch {
     // Graceful fallback: keep working in-memory cache even if storage fails completely.
   }
+  lastPersistedPayload = null;
+  persistDirty = false;
+}
+
+function schedulePersistToStorage(): void {
+  persistDirty = true;
+  cancelPersistTimer();
+  persistTimer = setTimeout(() => {
+    persistTimer = null;
+    if (!persistDirty) return;
+    persistToStorage();
+  }, REPO_PAGE_CACHE_PERSIST_DEBOUNCE_MS);
+}
+
+export function flushRepoPageCachePersist(): void {
+  cancelPersistTimer();
+  if (!persistDirty) return;
+  persistToStorage();
 }
 
 function normalizeProjectDir(projectDir: string): string {
@@ -505,10 +728,14 @@ export function setRepoPageCache(key: string, entry: RepoPageMemoryCacheEntry): 
   repoPageCache.delete(key);
   repoPageCache.set(key, cloneEntry(entry));
   trimMemoryLru();
-  persistToStorage();
+  schedulePersistToStorage();
 }
 
 export function clearRepoPageCache(): void {
+  cancelPersistTimer();
+  persistDirty = false;
+  lastPersistedPayload = null;
+  storageMayContainLegacyKey = false;
   repoPageCache.clear();
   storageHydrated = true;
   const storage = readStorage();
@@ -516,11 +743,15 @@ export function clearRepoPageCache(): void {
   try {
     storage.removeItem(REPO_PAGE_CACHE_STORAGE_KEY);
   } catch {
-    // Ignore storage errors during cache reset.
+    storageMayContainLegacyKey = true;
   }
 }
 
 export function __resetRepoPageCacheMemoryForTests(): void {
+  cancelPersistTimer();
+  persistDirty = false;
+  lastPersistedPayload = null;
+  storageMayContainLegacyKey = false;
   repoPageCache.clear();
   storageHydrated = false;
 }

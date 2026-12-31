@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import path, { dirname, join, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
+import { guardChildStdin, safeEndChildStdin, safeWriteChildStdin } from './child-stdin.js';
 import { fileURLToPath } from 'node:url';
 import { normalizePcAppLocale, tPcApp, type PcAppLocale } from './i18n.js';
 import type { MatchPcAppMenuShortcutOptions, PcAppBeforeInputEventInput } from './menu.js';
@@ -1161,8 +1162,8 @@ function defaultRunPasteHelper(binPath: string, args: string[], stdinText: strin
       }
       resolveOut(stdout);
     });
-    child.stdin?.write(stdinText);
-    child.stdin?.end();
+    guardChildStdin(child.stdin);
+    safeWriteChildStdin(child.stdin, stdinText, { end: true });
   });
 }
 
@@ -1244,8 +1245,11 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
   const currentNow = (): number => (deps.now ? deps.now() : Date.now());
   const resolveLocale = (): PcAppLocale => normalizePcAppLocale(deps.getLocale());
 
-  const spawnHelper = (binPath: string, args: string[]): ChildProcess =>
-    (deps.spawnHelper ?? ((p, a) => spawn(p, a, { stdio: ['pipe', 'pipe', 'pipe'] })))(binPath, args);
+  const spawnHelper = (binPath: string, args: string[]): ChildProcess => {
+    const proc = (deps.spawnHelper ?? ((p, a) => spawn(p, a, { stdio: ['pipe', 'pipe', 'pipe'] })))(binPath, args);
+    guardChildStdin(proc.stdin);
+    return proc;
+  };
 
   const resolveIconPath = (): string | null => {
     if (deps.iconPath !== undefined) {
@@ -1266,11 +1270,7 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
 
   const terminateChild = (proc: ChildProcess | null): void => {
     if (!proc) return;
-    try {
-      proc.stdin?.end();
-    } catch {
-      // Ignore closed stdin.
-    }
+    safeEndChildStdin(proc.stdin);
     try {
       proc.kill('SIGTERM');
     } catch {
@@ -1290,11 +1290,7 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
     if (!force && lastSyncedDictationActive === next) return;
     if (!hotkeyProc?.stdin) return;
     lastSyncedDictationActive = next;
-    try {
-      hotkeyProc.stdin.write(`${JSON.stringify({ cmd: 'dictation_state', active: next })}\n`);
-    } catch {
-      // Ignore closed stdin; monitor restart resyncs state.
-    }
+    safeWriteChildStdin(hotkeyProc.stdin, `${JSON.stringify({ cmd: 'dictation_state', active: next })}\n`);
   };
 
   const getOverlayLayoutOptions = (): WinOverlayLayoutOptions => {
@@ -1486,9 +1482,7 @@ export function createPcAppGlobalVoice(deps: PcAppGlobalVoiceDeps): PcAppGlobalV
     if (payload.cmd === 'hide' && !overlayProc) return;
     const proc = payload.cmd === 'hide' ? overlayProc : ensureOverlayProcess();
     if (!proc) return;
-    try {
-      proc.stdin?.write(`${JSON.stringify(payload)}\n`);
-    } catch {
+    if (proc.stdin && !safeWriteChildStdin(proc.stdin, `${JSON.stringify(payload)}\n`)) {
       if (overlayProc === proc) {
         overlayProc = null;
       }

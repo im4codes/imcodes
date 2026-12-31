@@ -37,6 +37,7 @@ const mocks = vi.hoisted(() => ({
   listSessionsGate: undefined as (() => Promise<void>) | undefined,
   createSessionGate: undefined as (() => Promise<void>) | undefined,
   readTimelineGate: undefined as (() => Promise<void>) | undefined,
+  expandSkillsGate: undefined as (() => Promise<void>) | undefined,
   handoffPackPromises: [] as Array<Promise<import('../../shared/cross-vendor-handoff.js').CrossVendorHandoffPack | undefined>>,
 }));
 
@@ -190,6 +191,16 @@ vi.mock('../../src/daemon/session-history.js', async (importOriginal) => {
   };
 });
 
+vi.mock('../../src/daemon/agent-skills.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/daemon/agent-skills.js')>();
+  return {
+    ...actual,
+    expandAgentSkillReferences: async (...args: Parameters<typeof actual.expandAgentSkillReferences>) => {
+      if (mocks.expandSkillsGate) await mocks.expandSkillsGate();
+      return actual.expandAgentSkillReferences(...args);
+    },
+  };
+});
 vi.mock('../../src/daemon/cross-vendor-handoff.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/daemon/cross-vendor-handoff.js')>();
   return {
@@ -991,16 +1002,15 @@ describe('AGY unrecoverable legacy session: pair reassign, send auto-handoff, an
     }).accepted).toBe(true);
     expect(hasOwnedPendingTransportInput(unattrName, unattrRec)).toBe(false);
 
-    // Gate A: send captured old instance -> suspended on loadPreferenceProviderContext -> replaced mid-await
+    // Gate A: send captured old instance -> suspended on real pre-dispatch async step (expandAgentSkillReferences) -> replaced mid-await
     const gateAName = 'deck_sub_replace_mid_send';
     const gateAOld = seedLegacyAg5({ name: gateAName, agyNativeSessionState: AGY_NATIVE_SESSION_STATE.STARTED });
     const prefGate = deferred();
     const prefEntered = deferred();
-    vi.spyOn(getContextStoreClient(), 'run').mockImplementation(async () => {
+    mocks.expandSkillsGate = async () => {
       prefEntered.resolve();
       await prefGate.promise;
-      return [] as never;
-    });
+    };
     const link = makeServerLink();
     try {
       handleWebCommand({
@@ -1029,6 +1039,7 @@ describe('AGY unrecoverable legacy session: pair reassign, send auto-handoff, an
       });
       await waitForPendingSessionRelaunchForTests(gateAName);
     } finally {
+      mocks.expandSkillsGate = undefined;
       prefGate.resolve();
       vi.restoreAllMocks();
     }

@@ -10,9 +10,17 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
+
+const MAX_REQUESTS_PER_WORKER: u32 = 200;
+const IDLE_RECYCLE_SECS: u64 = 120;
+const WORKER_SHUTDOWN_TIMEOUT_MS: u64 = 500;
+const DEFAULT_COLD_START_TIMEOUT_SECS: u64 = 30;
+const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 10;
+const DEFAULT_OCR_MAX_DIMENSION: u32 = 1280;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -71,6 +79,8 @@ struct VisionRequest<'a> {
     roi: [f32; 4],
     fast: bool,
     languages: &'a [&'a str],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_dimension: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -84,8 +94,11 @@ struct VisionResponse {
 
 struct VisionWorker {
     child: Child,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
+    cold_start: bool,
+    requests_handled: u32,
+    last_used_at: Instant,
 }
 
 impl Drop for VisionWorker {
@@ -94,10 +107,37 @@ impl Drop for VisionWorker {
     }
 }
 
+/// Gracefully close stdin (or kill immediately on error/timeout) and reap the worker
+/// process so no zombies or leaked framework buffers remain.
+async fn shutdown_worker(mut worker: VisionWorker, force_kill: bool) {
+    // Drop stdin first so well-behaved workers exit on EOF.
+    drop(worker.stdin.take());
+    if !force_kill {
+        if let Ok(Ok(_)) = tokio::time::timeout(
+            Duration::from_millis(WORKER_SHUTDOWN_TIMEOUT_MS),
+            worker.child.wait(),
+        )
+        .await
+        {
+            return;
+        }
+    }
+    let _ = worker.child.start_kill();
+    let _ = tokio::time::timeout(
+        Duration::from_millis(WORKER_SHUTDOWN_TIMEOUT_MS),
+        worker.child.wait(),
+    )
+    .await;
+}
+
 /// Persistent macOS Apple Vision OCR client backed by `imcodes-vision-ocr` helper binary.
 pub struct VisionOcrEngine {
     binary_path: PathBuf,
     fast: bool,
+    max_requests_per_worker: u32,
+    idle_recycle_after: Duration,
+    cold_start_timeout: Duration,
+    request_timeout: Duration,
     worker: Mutex<Option<VisionWorker>>,
 }
 
@@ -106,11 +146,57 @@ impl VisionOcrEngine {
         Self {
             binary_path: binary_path.into(),
             fast,
+            max_requests_per_worker: MAX_REQUESTS_PER_WORKER,
+            idle_recycle_after: Duration::from_secs(IDLE_RECYCLE_SECS),
+            cold_start_timeout: Duration::from_secs(DEFAULT_COLD_START_TIMEOUT_SECS),
+            request_timeout: Duration::from_secs(DEFAULT_REQUEST_TIMEOUT_SECS),
             worker: Mutex::new(None),
         }
     }
 
-    async fn ensure_worker<'a>(&self, slot: &'a mut Option<VisionWorker>) -> Result<&'a mut VisionWorker, String> {
+    #[cfg(test)]
+    fn with_limits(
+        binary_path: impl Into<PathBuf>,
+        fast: bool,
+        max_requests_per_worker: u32,
+        idle_recycle_after: Duration,
+        cold_start_timeout: Duration,
+        request_timeout: Duration,
+    ) -> Self {
+        Self {
+            binary_path: binary_path.into(),
+            fast,
+            max_requests_per_worker,
+            idle_recycle_after,
+            cold_start_timeout,
+            request_timeout,
+            worker: Mutex::new(None),
+        }
+    }
+
+    fn should_recycle(&self, worker: &mut VisionWorker) -> bool {
+        if worker.requests_handled >= self.max_requests_per_worker {
+            return true;
+        }
+        if worker.last_used_at.elapsed() >= self.idle_recycle_after {
+            return true;
+        }
+        matches!(worker.child.try_wait(), Ok(Some(_)))
+    }
+
+    async fn ensure_worker<'a>(
+        &self,
+        slot: &'a mut Option<VisionWorker>,
+    ) -> Result<&'a mut VisionWorker, String> {
+        let needs_recycle = slot
+            .as_mut()
+            .map(|w| self.should_recycle(w))
+            .unwrap_or(false);
+        if needs_recycle {
+            if let Some(old) = slot.take() {
+                shutdown_worker(old, false).await;
+            }
+        }
         if slot.is_none() {
             if !self.binary_path.exists() {
                 return Err(format!(
@@ -135,8 +221,11 @@ impl VisionOcrEngine {
                 .ok_or_else(|| "ocr_unavailable: missing vision helper stdout".to_string())?;
             *slot = Some(VisionWorker {
                 child,
-                stdin,
+                stdin: Some(stdin),
                 stdout: BufReader::new(stdout),
+                cold_start: true,
+                requests_handled: 0,
+                last_used_at: Instant::now(),
             });
         }
         Ok(slot.as_mut().expect("worker initialized"))
@@ -156,6 +245,7 @@ impl OcrEngine for VisionOcrEngine {
                 roi: region.to_normalized_rect(),
                 fast: self.fast,
                 languages: &["zh-Hans", "en-US"],
+                max_dimension: Some(DEFAULT_OCR_MAX_DIMENSION),
             };
             let mut line = serde_json::to_vec(&req)
                 .map_err(|e| format!("failed to encode vision ocr request: {e}"))?;
@@ -163,37 +253,77 @@ impl OcrEngine for VisionOcrEngine {
 
             let mut guard = self.worker.lock().await;
             let worker = self.ensure_worker(&mut guard).await?;
-            if let Err(err) = worker.stdin.write_all(&line).await {
-                *guard = None;
-                return Err(format!("ocr_unavailable: vision helper write failed: {err}"));
-            }
-            if let Err(err) = worker.stdin.flush().await {
-                *guard = None;
-                return Err(format!("ocr_unavailable: vision helper flush failed: {err}"));
-            }
-            let mut response_line = String::new();
-            let n = match tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                worker.stdout.read_line(&mut response_line),
-            )
-            .await
-            {
-                Ok(Ok(n)) => n,
+            // Allow extra time on the first call after spawning so Apple Vision can finish
+            // cold-loading its recognition models on newer macOS versions.
+            let timeout_dur = if worker.cold_start {
+                self.cold_start_timeout
+            } else {
+                self.request_timeout
+            };
+            // Bound write, flush, and read under one deadline so a stalled worker whose
+            // stdin pipe fills up cannot hold the mutex indefinitely.
+            let io_result = tokio::time::timeout(timeout_dur, async {
+                let stdin = worker
+                    .stdin
+                    .as_mut()
+                    .ok_or_else(|| "ocr_unavailable: vision helper stdin closed".to_string())?;
+                stdin
+                    .write_all(&line)
+                    .await
+                    .map_err(|err| format!("ocr_unavailable: vision helper write failed: {err}"))?;
+                stdin
+                    .flush()
+                    .await
+                    .map_err(|err| format!("ocr_unavailable: vision helper flush failed: {err}"))?;
+                let mut response_line = String::new();
+                let n = worker
+                    .stdout
+                    .read_line(&mut response_line)
+                    .await
+                    .map_err(|err| format!("ocr_unavailable: vision helper read failed: {err}"))?;
+                Ok::<(usize, String), String>((n, response_line))
+            })
+            .await;
+            let (n, response_line) = match io_result {
+                Ok(Ok(pair)) => pair,
                 Ok(Err(err)) => {
-                    *guard = None;
-                    return Err(format!("ocr_unavailable: vision helper read failed: {err}"));
+                    if let Some(old) = guard.take() {
+                        shutdown_worker(old, true).await;
+                    }
+                    return Err(err);
                 }
                 Err(_) => {
-                    *guard = None;
+                    if let Some(old) = guard.take() {
+                        shutdown_worker(old, true).await;
+                    }
                     return Err("ocr_unavailable: vision helper timed out".into());
                 }
             };
             if n == 0 {
-                *guard = None;
+                if let Some(old) = guard.take() {
+                    shutdown_worker(old, true).await;
+                }
                 return Err("ocr_unavailable: vision helper exited unexpectedly".into());
             }
-            let resp: VisionResponse = serde_json::from_str(response_line.trim())
-                .map_err(|e| format!("invalid vision ocr response: {e}"))?;
+            worker.cold_start = false;
+            worker.requests_handled = worker.requests_handled.saturating_add(1);
+            worker.last_used_at = Instant::now();
+            let hit_request_limit = worker.requests_handled >= self.max_requests_per_worker;
+            let resp: VisionResponse = match serde_json::from_str(response_line.trim()) {
+                Ok(resp) => resp,
+                Err(e) => {
+                    // Recycle worker on malformed JSON to prevent stream desynchronization.
+                    if let Some(old) = guard.take() {
+                        shutdown_worker(old, true).await;
+                    }
+                    return Err(format!("invalid vision ocr response: {e}"));
+                }
+            };
+            if hit_request_limit {
+                if let Some(old) = guard.take() {
+                    shutdown_worker(old, false).await;
+                }
+            }
             if !resp.ok {
                 return Err(resp.error.unwrap_or_else(|| "vision_ocr_failed".into()));
             }
@@ -275,6 +405,7 @@ $hits | ConvertTo-Json -Compress
             );
             let out = Command::new("powershell")
                 .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+                .kill_on_drop(true)
                 .output()
                 .await
                 .map_err(|e| format!("ocr_unavailable: failed to run Windows OCR: {e}"))?;
@@ -333,5 +464,311 @@ pub fn default_ocr_engine(explicit_bin: Option<&Path>) -> Arc<dyn OcrEngine> {
         Arc::new(UnavailableOcrEngine::new(
             "no native OCR engine configured on this platform",
         ))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        // Write the executable script inside a short-lived child process so the
+        // test runner never holds a writable FD across sibling threads' fork(),
+        // preventing Linux ETXTBSY (os error 26) under parallel `cargo test`.
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("cat > \"$1\" && chmod 755 \"$1\"")
+            .arg("write_script")
+            .arg(&path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn write_script helper");
+        {
+            use std::io::Write;
+            let mut stdin = child.stdin.take().expect("helper stdin");
+            stdin.write_all(body.as_bytes()).expect("write script body");
+        }
+        let status = child.wait().expect("wait write_script helper");
+        assert!(status.success(), "write_script helper failed: {status}");
+        path
+    }
+
+    fn process_exists(pid: u32) -> bool {
+        // Zombies still report kill(pid, 0) == 0 until reaped; treat them as existing so tests
+        // fail if a terminated worker is ever leaked unreaped.
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        if rc == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    }
+
+    #[tokio::test]
+    async fn recycles_worker_after_request_limit_and_reaps_process() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = write_script(
+            dir.path(),
+            "fake-ocr.sh",
+            r#"#!/bin/sh
+while IFS= read -r _line; do
+  printf '{"ok":true,"hits":[{"text":"pid-%s","confidence":1.0,"bbox":[0.0,0.0,1.0,1.0]}]}\n' "$$"
+done
+"#,
+        );
+        let engine = VisionOcrEngine::with_limits(
+            script,
+            true,
+            2,
+            Duration::from_secs(60),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        let region = ScanRegion::default();
+        let h1 = engine.recognize(b"png", &region).await.expect("req 1");
+        let h2 = engine.recognize(b"png", &region).await.expect("req 2");
+        let h3 = engine.recognize(b"png", &region).await.expect("req 3");
+        let pid1: u32 = h1[0].text.strip_prefix("pid-").unwrap().parse().unwrap();
+        let pid2: u32 = h2[0].text.strip_prefix("pid-").unwrap().parse().unwrap();
+        let pid3: u32 = h3[0].text.strip_prefix("pid-").unwrap().parse().unwrap();
+        assert_eq!(pid1, pid2, "should reuse worker before reaching cap");
+        assert_ne!(pid2, pid3, "should recycle worker once request limit is hit");
+        assert!(!process_exists(pid1), "recycled worker pid {pid1} should be reaped");
+    }
+
+    #[tokio::test]
+    async fn recycles_worker_after_idle_timeout_and_reaps_process() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = write_script(
+            dir.path(),
+            "fake-ocr-idle.sh",
+            r#"#!/bin/sh
+while IFS= read -r _line; do
+  printf '{"ok":true,"hits":[{"text":"pid-%s","confidence":1.0,"bbox":[0.0,0.0,1.0,1.0]}]}\n' "$$"
+done
+"#,
+        );
+        let engine = VisionOcrEngine::with_limits(
+            script,
+            true,
+            100,
+            Duration::from_millis(80),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        let region = ScanRegion::default();
+        let h1 = engine.recognize(b"png", &region).await.expect("req 1");
+        let pid1: u32 = h1[0].text.strip_prefix("pid-").unwrap().parse().unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let h2 = engine.recognize(b"png", &region).await.expect("req 2");
+        let pid2: u32 = h2[0].text.strip_prefix("pid-").unwrap().parse().unwrap();
+        assert_ne!(pid1, pid2, "should recycle worker after idle timeout");
+        assert!(!process_exists(pid1), "idle worker pid {pid1} should be reaped");
+    }
+
+    #[tokio::test]
+    async fn kills_hung_worker_on_timeout_and_recovers_on_next_request() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("hung-once");
+        let pid_file = dir.path().join("hung-pid");
+        let script = write_script(
+            dir.path(),
+            "fake-ocr-timeout.sh",
+            &format!(
+                r#"#!/bin/sh
+while IFS= read -r _line; do
+  if [ ! -f "{marker}" ]; then
+    echo "$$" > "{pid_file}"
+    touch "{marker}"
+    sleep 10
+  else
+    printf '{{"ok":true,"hits":[{{"text":"recovered-%s","confidence":1.0,"bbox":[0.0,0.0,1.0,1.0]}}]}}\n' "$$"
+  fi
+done
+"#,
+                marker = marker.display(),
+                pid_file = pid_file.display(),
+            ),
+        );
+        let engine = VisionOcrEngine::with_limits(
+            script,
+            true,
+            10,
+            Duration::from_secs(60),
+            Duration::from_millis(150),
+            Duration::from_millis(150),
+        );
+        let region = ScanRegion::default();
+        let err = engine.recognize(b"png", &region).await.expect_err("first call times out");
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        let hung_pid: u32 = std::fs::read_to_string(&pid_file)
+            .expect("read hung pid")
+            .trim()
+            .parse()
+            .expect("parse pid");
+        assert!(!process_exists(hung_pid), "timed-out worker pid {hung_pid} should be reaped");
+
+        let recovered = engine.recognize(b"png", &region).await.expect("second call recovers");
+        assert!(recovered[0].text.starts_with("recovered-"));
+    }
+
+    #[tokio::test]
+    async fn recycles_worker_on_invalid_json_and_unexpected_exit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let count_file = dir.path().join("count");
+        let script = write_script(
+            dir.path(),
+            "fake-ocr-bad.sh",
+            &format!(
+                r#"#!/bin/sh
+while IFS= read -r _line; do
+  n=0
+  if [ -f "{count}" ]; then n=$(cat "{count}"); fi
+  n=$((n + 1))
+  echo "$n" > "{count}"
+  if [ "$n" -eq 1 ]; then
+    printf 'not-json\n'
+  elif [ "$n" -eq 2 ]; then
+    exit 1
+  else
+    printf '{{"ok":true,"hits":[{{"text":"ok-%s","confidence":1.0,"bbox":[0.0,0.0,1.0,1.0]}}]}}\n' "$$"
+  fi
+done
+"#,
+                count = count_file.display(),
+            ),
+        );
+        let engine = VisionOcrEngine::with_limits(
+            script,
+            true,
+            10,
+            Duration::from_secs(60),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        let region = ScanRegion::default();
+        let e1 = engine.recognize(b"png", &region).await.expect_err("invalid json");
+        assert!(e1.contains("invalid vision ocr response"), "unexpected: {e1}");
+        let e2 = engine.recognize(b"png", &region).await.expect_err("unexpected exit");
+        assert!(e2.contains("exited unexpectedly"), "unexpected: {e2}");
+        let ok = engine.recognize(b"png", &region).await.expect("recovers on third call");
+        assert!(ok[0].text.starts_with("ok-"));
+    }
+
+    #[tokio::test]
+    async fn kills_worker_stalled_before_reading_stdin_on_large_frame_and_recovers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("stalled-once");
+        let pid_file = dir.path().join("stalled-pid");
+        let script = write_script(
+            dir.path(),
+            "fake-ocr-stdin-stall.sh",
+            &format!(
+                r#"#!/bin/sh
+if [ ! -f "{marker}" ]; then
+  echo "$$" > "{pid_file}"
+  touch "{marker}"
+  sleep 10
+  exit 0
+fi
+while IFS= read -r _line; do
+  printf '{{"ok":true,"hits":[{{"text":"recovered-large-%s","confidence":1.0,"bbox":[0.0,0.0,1.0,1.0]}}]}}\n' "$$"
+done
+"#,
+                marker = marker.display(),
+                pid_file = pid_file.display(),
+            ),
+        );
+        let engine = VisionOcrEngine::with_limits(
+            script,
+            true,
+            10,
+            Duration::from_secs(60),
+            Duration::from_millis(150),
+            Duration::from_millis(150),
+        );
+        let region = ScanRegion::default();
+        // >512 KiB encoded payload exceeds standard 64 KiB pipe capacity so write_all stalls if unbounded.
+        let large_png = vec![0x42u8; 512 * 1024];
+        let started = Instant::now();
+        let err = engine
+            .recognize(&large_png, &region)
+            .await
+            .expect_err("write stall must time out");
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "timeout exceeded expected bound: {:?}",
+            started.elapsed()
+        );
+        let stalled_pid: u32 = std::fs::read_to_string(&pid_file)
+            .expect("read stalled pid")
+            .trim()
+            .parse()
+            .expect("parse pid");
+        assert!(!process_exists(stalled_pid), "stalled worker pid {stalled_pid} should be reaped");
+
+        let recovered = engine
+            .recognize(b"small", &region)
+            .await
+            .expect("next call recovers after stdin write stall");
+        assert!(recovered[0].text.starts_with("recovered-large-"));
+    }
+
+    #[test]
+    fn vision_request_serializes_max_dimension_optionally() {
+        let with_cap = VisionRequest {
+            image_base64: "abc",
+            roi: [0.0, 0.0, 1.0, 1.0],
+            fast: true,
+            languages: &["zh-Hans", "en-US"],
+            max_dimension: Some(DEFAULT_OCR_MAX_DIMENSION),
+        };
+        let with_json = serde_json::to_value(&with_cap).expect("serialize with maxDimension");
+        assert_eq!(with_json["maxDimension"], 1280);
+
+        let without_cap = VisionRequest {
+            image_base64: "abc",
+            roi: [0.0, 0.0, 1.0, 1.0],
+            fast: true,
+            languages: &["zh-Hans", "en-US"],
+            max_dimension: None,
+        };
+        let without_json = serde_json::to_value(&without_cap).expect("serialize without maxDimension");
+        assert!(without_json.get("maxDimension").is_none());
+    }
+
+    #[tokio::test]
+    async fn vision_ocr_engine_sends_default_max_dimension_1280() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let captured = dir.path().join("req.json");
+        let script = write_script(
+            dir.path(),
+            "capture-ocr.sh",
+            &format!(
+                r#"#!/bin/sh
+IFS= read -r line
+printf '%s' "$line" > "{captured}"
+printf '{{"ok":true,"hits":[]}}\n'
+"#,
+                captured = captured.display(),
+            ),
+        );
+        let engine = VisionOcrEngine::with_limits(
+            script,
+            true,
+            10,
+            Duration::from_secs(60),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        let hits = engine
+            .recognize(b"jpeg", &ScanRegion::default())
+            .await
+            .expect("recognize");
+        assert!(hits.is_empty());
+        let raw = std::fs::read_to_string(&captured).expect("read captured request");
+        let req_json: serde_json::Value = serde_json::from_str(&raw).expect("parse request json");
+        assert_eq!(req_json["maxDimension"], 1280);
     }
 }

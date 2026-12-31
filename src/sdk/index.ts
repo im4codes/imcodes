@@ -65,6 +65,8 @@ import {
 import { detectSenderSession } from '../util/detect-session.js';
 import { imcodesStateDir } from '../util/imcodes-state-dir.js';
 
+export * from './external-mcp.js';
+
 export type {
   CloudDocsCliResult,
   ComputerUseDocTopic,

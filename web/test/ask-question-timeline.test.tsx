@@ -45,9 +45,12 @@ import { markTimelineHistoryReset, markTimelineTailUpdate } from '../src/timelin
 import {
   AskQuestionDismissContext,
   buildAskQuestionDismissScope,
+  getPendingQuestionEventHashKey,
   getPendingQuestionKey,
+  hashAskQuestionEventIdSync,
   loadPersistedAskDismissals,
   persistAskQuestionDismissal,
+  upsertAskQuestionResolvedRecord,
   type AskQuestionDisposition,
 } from '../src/ask-question-dismiss.js';
 
@@ -311,7 +314,7 @@ describe('ask.question timeline card in ChatView', () => {
     fireEvent.click(submitBtn!);
 
     expect(onAskAnswer).toHaveBeenCalledTimes(1);
-    expect(onAskAnswer).toHaveBeenCalledWith('tu-live', '[Mode] Full');
+    expect(onAskAnswer).toHaveBeenCalledWith('tu-live', '[Mode] Full', 'ask-live');
     // Transitions cleanly to read-only after successful submit
     expect(container.querySelector('[data-event-id="ask-live"] button.ask-btn-submit')).toBeNull();
   });
@@ -358,7 +361,7 @@ describe('ask.question timeline card in ChatView', () => {
 
     const submitBtn = card.querySelector('button.ask-btn-submit') as HTMLButtonElement;
     fireEvent.click(submitBtn);
-    expect(onAskAnswer).toHaveBeenLastCalledWith('tu-m', '[Targets] Web, CLI, urgent\n[Notes] ship tonight');
+    expect(onAskAnswer).toHaveBeenLastCalledWith('tu-m', '[Targets] Web, CLI, urgent\n[Notes] ship tonight', 'ask-m');
     // Returning false keeps the inline selector open with selections intact for retry
     expect(card.querySelector('button.ask-btn-submit')).not.toBeNull();
 
@@ -475,7 +478,7 @@ describe('ask.question timeline card in ChatView', () => {
       fireEvent.click(checkboxes[1]!);
       fireEvent.click(rawCard!.querySelector('button.ask-btn-submit')!);
 
-      expect(onAskAnswer).toHaveBeenCalledWith('tc-agy-1', '[Deploy] Staging, Production');
+      expect(onAskAnswer).toHaveBeenCalledWith('tc-agy-1', '[Deploy] Staging, Production', 'tc-agy');
     } finally {
       localStorage.removeItem('imcodes_chat_show_tool_calls');
     }
@@ -627,7 +630,7 @@ describe('ask.question timeline card in ChatView', () => {
       expect(radios.length).toBe(2);
       fireEvent.click(radios[1]!);
       fireEvent.click(liveCard!.querySelector('button.ask-btn-submit')!);
-      expect(onAskAnswer).toHaveBeenCalledWith('tc-run-inline-1', 'Remote');
+      expect(onAskAnswer).toHaveBeenCalledWith('tc-run-inline-1', 'Remote', 'tc-run-inline');
     } finally {
       localStorage.removeItem('imcodes_chat_show_tool_calls');
     }
@@ -687,7 +690,7 @@ describe('ask.question timeline card in ChatView', () => {
     const activeCard = document.querySelector('[data-event-id="ask-canonical"]')!;
     fireEvent.click(activeCard.querySelectorAll('input[type="radio"]')[1]!);
     fireEvent.click(activeCard.querySelector('button.ask-btn-submit')!);
-    expect(onAskAnswer).toHaveBeenCalledWith('tu-shared', '[Env] Prod');
+    expect(onAskAnswer).toHaveBeenCalledWith('tu-shared', '[Env] Prod', 'ask-canonical');
   });
 
   it('renders unanswered ask.question in-flow at the bottom of .chat-view with interactive highlight border, keeps single instance on delayed pre-ask text / non-answer events, and restores inline read-only after submit', () => {
@@ -747,7 +750,7 @@ describe('ask.question timeline card in ChatView', () => {
     fireEvent.click(radios[0]!);
     fireEvent.click(dockedCard!.querySelector('button.ask-btn-submit')!);
 
-    expect(onAskAnswer).toHaveBeenCalledWith('tu-docked', '[Choice] Canary');
+    expect(onAskAnswer).toHaveBeenCalledWith('tu-docked', '[Choice] Canary', 'ask-docked');
     // Dock disappears and the card transitions to compact non-interactive answered card with submitted text
     expect(container.querySelector('.chat-pending-ask-dock')).toBeNull();
     const settledCard = container.querySelector('.chat-view [data-event-id="ask-docked"].ask-question-timeline-card');
@@ -1050,7 +1053,7 @@ describe('ask.question timeline card option clickability & indicators', () => {
     expect(options[3]!.classList.contains('ask-option-selected')).toBe(true);
 
     fireEvent.click(card.querySelector('button.ask-btn-submit') as HTMLButtonElement);
-    expect(onAskAnswer).toHaveBeenCalledWith('tu-click', '[Engine] Bun\n[Flags] Verbose');
+    expect(onAskAnswer).toHaveBeenCalledWith('tu-click', '[Engine] Bun\n[Flags] Verbose', 'ask-click');
   });
 
   it('keeps answered/read-only cards strictly compact and non-interactive without options, labels, indicators, or inputs', () => {
@@ -1234,7 +1237,7 @@ describe('ask.question timeline card option clickability & indicators', () => {
     expect(radios2.map((r) => r.checked)).toEqual([true, false]);
 
     fireEvent.click(card2.querySelector('button.ask-btn-submit') as HTMLButtonElement);
-    expect(onAskAnswer).toHaveBeenCalledWith('tu-rec-inline-2', '[Restart] Restart now');
+    expect(onAskAnswer).toHaveBeenCalledWith('tu-rec-inline-2', '[Restart] Restart now', 'ask-rec-2');
 
     // P0 #1: Single-select recommended option can be cleared so custom text submits alone in AskQuestionTimelineCard
     const eventsClear = [
@@ -1268,7 +1271,7 @@ describe('ask.question timeline card option clickability & indicators', () => {
       target: { value: 'Only my custom answer' },
     });
     fireEvent.click(cardClear.querySelector('button.ask-btn-submit') as HTMLButtonElement);
-    expect(onAskAnswer).toHaveBeenLastCalledWith('tu-rec-clear', '[Choice] Only my custom answer');
+    expect(onAskAnswer).toHaveBeenLastCalledWith('tu-rec-clear', '[Choice] Only my custom answer', 'ask-rec-clear');
 
     // P0 #2: Same eventId and question count with updated/moved recommended options resets selection cleanly
     const eventsSameId1 = [
@@ -1319,7 +1322,7 @@ describe('ask.question timeline card option clickability & indicators', () => {
       Array.from(sameCard2.querySelectorAll('input[type="radio"]')).map((r) => (r as HTMLInputElement).checked),
     ).toEqual([false, true]);
     fireEvent.click(sameCard2.querySelector('button.ask-btn-submit') as HTMLButtonElement);
-    expect(onAskAnswer).toHaveBeenLastCalledWith('tu-same-inline', '[Env] (Recommended) Staging');
+    expect(onAskAnswer).toHaveBeenLastCalledWith('tu-same-inline', '[Env] (Recommended) Staging', 'ask-same-id');
 
     // Same eventId transitioning from unrecommended -> recommended also applies recommendation cleanly
     rerender(
@@ -1410,7 +1413,7 @@ describe('ask.question timeline card option clickability & indicators', () => {
       const submitBtn = card.querySelector('button.ask-btn-submit') as HTMLButtonElement;
       submitBtn.click();
       expect(onAskAnswer).toHaveBeenCalledTimes(1);
-      expect(onAskAnswer).toHaveBeenCalledWith('tu-pre-inline', '[Mode] (Recommended) Safe');
+      expect(onAskAnswer).toHaveBeenCalledWith('tu-pre-inline', '[Mode] (Recommended) Safe', 'ask-pre-effect');
     } finally {
       preactRender(null, host);
       host.remove();
@@ -1476,7 +1479,7 @@ describe('ask.question timeline card option clickability & indicators', () => {
 
       (cardAfter.querySelector('button.ask-btn-submit') as HTMLButtonElement).click();
       expect(onAskAnswer).toHaveBeenCalledTimes(1);
-      expect(onAskAnswer).toHaveBeenCalledWith('tu-pre-clear-inline', '[Mode] inline custom only');
+      expect(onAskAnswer).toHaveBeenCalledWith('tu-pre-clear-inline', '[Mode] inline custom only', 'ask-pre-clear');
     } finally {
       preactRender(null, host);
       host.remove();
@@ -1532,6 +1535,7 @@ describe('ask.question timeline card option clickability & indicators', () => {
     expect(onAskAnswer).toHaveBeenCalledWith(
       'tu-multi-inline',
       '[Storage] Local\n[Region] ap-east-1\n[Mode] (Recommended) Async',
+      'ask-multi-inline',
     );
   });
 
@@ -1600,7 +1604,7 @@ describe('ask.question timeline card option clickability & indicators', () => {
     const asyncCard = container.querySelector('.chat-pending-ask-dock [data-event-id="ask-reopen-async"]') as HTMLElement;
     fireEvent.click(asyncCard.querySelectorAll('label.ask-option')[1]!);
     fireEvent.click(asyncCard.querySelector('button.ask-btn-submit') as HTMLButtonElement);
-    expect(onAskAnswer).toHaveBeenCalledWith('tu-reopen-async', 'C');
+    expect(onAskAnswer).toHaveBeenCalledWith('tu-reopen-async', 'C', 'ask-reopen-async');
     const settledAsyncCard = container.querySelector('.chat-view [data-event-id="ask-reopen-async"]') as HTMLElement;
     expect(settledAsyncCard).not.toBeNull();
     expect(settledAsyncCard.getAttribute('data-ask-state')).toBe('answered');
@@ -1611,7 +1615,7 @@ describe('ask.question timeline card option clickability & indicators', () => {
     const dock = screen.getByTestId('chat-pending-ask-dock');
     fireEvent.click(dock.querySelectorAll('label.ask-option')[0]!);
     fireEvent.click(dock.querySelector('button.ask-btn-submit') as HTMLButtonElement);
-    expect(onAskAnswer).toHaveBeenCalledWith('tu-reopen-block', 'A');
+    expect(onAskAnswer).toHaveBeenCalledWith('tu-reopen-block', 'A', 'ask-reopen-block');
     expect(screen.queryByTestId('chat-pending-ask-dock')).toBeNull();
 
     // When closedQuestions has 'answered', inline card cleanly renders compact non-interactive
@@ -2145,7 +2149,7 @@ describe('ask.question timeline card option clickability & indicators', () => {
     const firstSubmit = askCards[0]!.querySelector('button.ask-btn-submit') as HTMLButtonElement;
     fireEvent.click(firstSubmit);
 
-    expect(onAskAnswer).toHaveBeenCalledWith('call_9564134334035137910', 'Plan A (Recommended)');
+    expect(onAskAnswer).toHaveBeenCalledWith('call_9564134334035137910', 'Plan A (Recommended)', 'aq-mcp-nonblocking');
     expect(container.querySelector('[data-event-id="aq-mcp-nonblocking"]')?.getAttribute('data-ask-state')).toBe('answered');
     expect(container.querySelector('[data-event-id="tc-mcp-fallback-nonblocking"]')?.getAttribute('data-ask-state')).toBe('pending');
   });
@@ -2427,7 +2431,7 @@ describe('ask.question timeline card option clickability & indicators', () => {
     const card1 = dock.querySelector('[data-event-id="ask-multi-nb-1"]') as HTMLElement;
     fireEvent.click(card1.querySelector('label.ask-option')!);
     fireEvent.click(card1.querySelector('button.ask-btn-submit') as HTMLButtonElement);
-    expect(onAskAnswer).toHaveBeenCalledWith('tu-multi-1', '[Q1] Opt1');
+    expect(onAskAnswer).toHaveBeenCalledWith('tu-multi-1', '[Q1] Opt1', 'ask-multi-nb-1');
 
     expect(dock.querySelectorAll('.ask-question-timeline-card')).toHaveLength(1);
     expect(dock.querySelector('[data-event-id="ask-multi-nb-2"]')).not.toBeNull();
@@ -3215,5 +3219,312 @@ describe('ask.question timeline card option clickability & indicators', () => {
     const settledB2 = container.querySelector('.chat-view [data-event-id="blocking2"]') as HTMLElement;
     expect(settledB2.getAttribute('data-ask-state')).toBe('answered');
     expect(settledB2.querySelector('.ask-question-compact-answer')?.textContent).toBe('Opt B');
+  });
+
+  it('never re-docks historical answered non-blocking questions scrolled past windowEvents (including eventHash and secondary server via resolveForServer)', () => {
+    const oldAskEvtId = 'old-async-evt-1';
+    const oldAsk = makeAskEvent(
+      oldAskEvtId,
+      [{ header: 'Region', question: 'Deploy region?', options: [{ label: 'US' }, { label: 'EU' }] }],
+      'tu-old-async-1',
+      1_700_000_000_000,
+    );
+    oldAsk.payload = { ...oldAsk.payload, nonBlocking: true };
+
+    const oversizedEventId = `evt_${'z'.repeat(600)}`;
+    const oldOversizedAsk = makeAskEvent(
+      oversizedEventId,
+      [{ question: 'Keep backup?', options: [{ label: 'Yes' }, { label: 'No' }] }],
+      '',
+      1_700_000_000_500,
+    );
+    oldOversizedAsk.payload = { ...oldOversizedAsk.payload, nonBlocking: true };
+
+    const oldAnsweredByCtx = makeAskEvent(
+      'old-ctx-answered-1',
+      [{ question: 'Enable flag?', options: [{ label: 'On' }, { label: 'Off' }] }],
+      'tu-old-ctx-1',
+      1_700_000_001_000,
+    );
+    oldAnsweredByCtx.payload = { ...oldAnsweredByCtx.payload, nonBlocking: true };
+
+    const unattributedReply = makeTextEvent('u-old-reply-1', 'user.message', '[Region] EU', false, 1_700_000_002_000);
+
+    // Push >250 filler messages so all three historical asks fall outside ChatView windowEvents.
+    const fillers: TimelineEvent[] = Array.from({ length: 260 }, (_, idx) =>
+      makeTextEvent(`filler-${idx}`, 'assistant.text', `log line ${idx}`, false, 1_700_000_010_000 + idx * 100),
+    );
+    const events = markTimelineHistoryReset([oldAsk, oldOversizedAsk, oldAnsweredByCtx, unattributedReply, ...fillers]);
+
+    const hashKey = getPendingQuestionEventHashKey('deck_proj_brain', hashAskQuestionEventIdSync(oversizedEventId));
+    const ctxKey = getPendingQuestionKey('deck_proj_brain', 'tu-old-ctx-1', 'old-ctx-answered-1');
+
+    // Provide a context whose PRIMARY serverId is srv-primary, while ChatView renders secondary pane srv-secondary!
+    const { container } = render(
+      <AskQuestionDismissContext.Provider
+        value={{
+          serverId: 'srv-primary',
+          closedQuestions: new Map(),
+          submittedAnswers: new Map(),
+          dismiss: () => {},
+          resolveForServer: (sid) => (sid === 'srv-secondary'
+            ? {
+                serverId: 'srv-secondary',
+                closedQuestions: new Map([[hashKey, 'answered' as AskQuestionDisposition]]),
+                submittedAnswers: new Map([[ctxKey, 'On']]),
+                authoritativeQuestions: new Set([ctxKey]),
+                dismiss: () => {},
+              }
+            : null),
+        }}
+      >
+        <ChatView
+          events={events}
+          loading={false}
+          sessionState="idle"
+          sessionId="deck_proj_brain"
+          serverId="srv-secondary"
+          sessions={[]}
+          ws={null}
+          onAskAnswer={() => true}
+        />
+      </AskQuestionDismissContext.Provider>,
+    );
+
+    expect(container.querySelector('[data-testid="chat-pending-ask-dock"]')).toBeNull();
+  });
+
+  it('closes dual-ID cards on event-only/hash-only snapshots with zero reply events while keeping same-toolUseId sibling interactive', () => {
+    const q1 = makeAskEvent('evt-dual-1', [{ question: 'First?', options: [{ label: 'One' }] }], 'tu-shared', 1_700_000_000_000);
+    q1.payload = { ...q1.payload, nonBlocking: true };
+    const q2 = makeAskEvent('evt-dual-2', [{ question: 'Second?', options: [{ label: 'Two' }] }], 'tu-shared', 1_700_000_001_000);
+    q2.payload = { ...q2.payload, nonBlocking: true };
+    const q3 = makeAskEvent('evt-only-match', [{ question: 'Third?', options: [{ label: 'Three' }] }], 'tu-other-3', 1_700_000_002_000);
+    q3.payload = { ...q3.payload, nonBlocking: true };
+    const hugeEventId = `evt_${'q'.repeat(600)}`;
+    const q4 = makeAskEvent(hugeEventId, [{ question: 'Fourth?', options: [{ label: 'Four' }] }], 'tu-other-4', 1_700_000_003_000);
+    q4.payload = { ...q4.payload, nonBlocking: true };
+
+    const events = markTimelineHistoryReset([q1, q2, q3, q4]);
+    let resolvedRecords = upsertAskQuestionResolvedRecord(undefined, {
+      sessionName: 'deck_proj_brain',
+      toolUseId: 'tu-shared',
+      eventId: 'evt-dual-1',
+      answer: 'One',
+      disposition: 'answered',
+      authoritative: true,
+    }).map;
+    resolvedRecords = upsertAskQuestionResolvedRecord(resolvedRecords, {
+      sessionName: 'deck_proj_brain',
+      eventId: 'evt-only-match',
+      answer: 'Three',
+      disposition: 'answered',
+      authoritative: true,
+    }).map;
+    resolvedRecords = upsertAskQuestionResolvedRecord(resolvedRecords, {
+      sessionName: 'deck_proj_brain',
+      questionEventIdHash: hashAskQuestionEventIdSync(hugeEventId),
+      disposition: 'inline_dismissed',
+      authoritative: true,
+    }).map;
+
+    // Even with a legacy bare tool:tu-shared key present, resolvedRecords MUST keep evt-dual-2 interactive.
+    const legacyToolKey = getPendingQuestionKey('deck_proj_brain', 'tu-shared', 'evt-dual-1');
+    const { container } = render(
+      <AskQuestionDismissContext.Provider
+        value={{
+          serverId: 'srv-a',
+          closedQuestions: new Map([[legacyToolKey, 'answered' as AskQuestionDisposition]]),
+          submittedAnswers: new Map([[legacyToolKey, 'One']]),
+          authoritativeQuestions: new Set([legacyToolKey]),
+          resolvedRecords,
+          dismiss: () => {},
+        }}
+      >
+        <ChatView
+          events={events}
+          loading={false}
+          sessionState="idle"
+          sessionId="deck_proj_brain"
+          serverId="srv-a"
+          sessions={[]}
+          ws={null}
+          onAskAnswer={() => true}
+        />
+      </AskQuestionDismissContext.Provider>,
+    );
+
+    const docked = Array.from(container.querySelectorAll('[data-testid="chat-pending-ask-dock"] [data-event-id]'));
+    expect(docked.map((el) => el.getAttribute('data-event-id'))).toEqual(['evt-dual-2']);
+    expect(docked[0]!.getAttribute('data-ask-state')).toBe('pending');
+  });
+
+  it('retires only the explicitly answered dual-ID (toolUseId, eventId) question over a >100 event tail while keeping the sibling sharing toolUseId docked', () => {
+    const t0 = 1_797_196_500_000;
+    const events: TimelineEvent[] = [
+      {
+        eventId: 'evt-hist-q1',
+        type: 'ask.question',
+        sessionId: 'deck_proj_brain',
+        ts: t0,
+        payload: {
+          toolUseId: 'tu-reused-hist',
+          nonBlocking: true,
+          questions: [{ question: 'First?', options: [{ label: 'Yes' }, { label: 'No' }] }],
+        },
+      },
+      {
+        eventId: 'evt-hist-reply-q1',
+        type: 'user.message',
+        sessionId: 'deck_proj_brain',
+        ts: t0 + 1000,
+        payload: {
+          text: 'Yes',
+          askToolUseId: 'tu-reused-hist',
+          askQuestionEventId: 'evt-hist-q1',
+        },
+      },
+      {
+        eventId: 'evt-hist-q2',
+        type: 'ask.question',
+        sessionId: 'deck_proj_brain',
+        ts: t0 + 2000,
+        payload: {
+          toolUseId: 'tu-reused-hist',
+          nonBlocking: true,
+          questions: [{ question: 'Second?', options: [{ label: 'Alpha' }, { label: 'Beta' }] }],
+        },
+      },
+      ...Array.from({ length: 130 }, (_, idx) => ({
+        eventId: `evt-tail-${idx}`,
+        type: 'assistant.text' as const,
+        sessionId: 'deck_proj_brain',
+        ts: t0 + 10_000 + idx * 10,
+        payload: { text: `filler ${idx}`, streaming: false },
+      })),
+    ];
+
+    const { container } = render(
+      <ChatView
+        events={events}
+        loading={false}
+        sessionState="idle"
+        sessionId="deck_proj_brain"
+        serverId="srv-a"
+        sessions={[]}
+        ws={null}
+        onAskAnswer={() => true}
+      />,
+    );
+
+    const docked = Array.from(container.querySelectorAll('[data-testid="chat-pending-ask-dock"] [data-event-id]'));
+    expect(docked.map((el) => el.getAttribute('data-event-id'))).toEqual(['evt-hist-q2']);
+    expect(docked[0]!.getAttribute('data-ask-state')).toBe('pending');
+  });
+
+  it('keeps q1 retired and only q2 docked over a >130 event tail for both tool-only legacy replies and native answered tool.results', () => {
+    const t0 = 1_797_196_700_000;
+    const filler = Array.from({ length: 130 }, (_, idx) => ({
+      eventId: `evt-r4-tail-${idx}`,
+      type: 'assistant.text' as const,
+      sessionId: 'deck_proj_brain',
+      ts: t0 + 10_000 + idx * 10,
+      payload: { text: `filler ${idx}`, streaming: false },
+    }));
+    const q1: TimelineEvent = {
+      eventId: 'evt-r4-q1',
+      type: 'ask.question',
+      sessionId: 'deck_proj_brain',
+      ts: t0,
+      payload: {
+        toolUseId: 'tu-r4-shared',
+        nonBlocking: true,
+        questions: [{ question: 'First?', options: [{ label: 'Yes' }, { label: 'No' }] }],
+      },
+    };
+    const q2: TimelineEvent = {
+      eventId: 'evt-r4-q2',
+      type: 'ask.question',
+      sessionId: 'deck_proj_brain',
+      ts: t0 + 2000,
+      payload: {
+        toolUseId: 'tu-r4-shared',
+        nonBlocking: true,
+        questions: [{ question: 'Second?', options: [{ label: 'Alpha' }, { label: 'Beta' }] }],
+      },
+    };
+    const cases: TimelineEvent[] = [
+      {
+        eventId: 'evt-r4-tool-only-reply',
+        type: 'user.message',
+        sessionId: 'deck_proj_brain',
+        ts: t0 + 1000,
+        payload: { text: 'Yes', askToolUseId: 'tu-r4-shared' },
+      },
+      {
+        eventId: 'evt-r4-native-res',
+        type: 'tool.result',
+        sessionId: 'deck_proj_brain',
+        ts: t0 + 1000,
+        payload: { toolCallId: 'tu-r4-shared', output: 'User has answered your questions: "First?"="Yes"' },
+      },
+    ];
+    for (const settlement of cases) {
+      const { container, unmount } = render(
+        <ChatView
+          events={[q1, settlement, q2, ...filler]}
+          loading={false}
+          sessionState="idle"
+          sessionId="deck_proj_brain"
+          serverId="srv-a"
+          sessions={[]}
+          ws={null}
+          onAskAnswer={() => true}
+        />,
+      );
+      const docked = Array.from(container.querySelectorAll('[data-testid="chat-pending-ask-dock"] [data-event-id]'));
+      expect(docked.map((el) => el.getAttribute('data-event-id'))).toEqual(['evt-r4-q2']);
+      expect(docked[0]!.getAttribute('data-ask-state')).toBe('pending');
+      unmount();
+    }
+  });
+
+  it('retires canonical nonBlocking ask.question over a >130 event tail when paired with a placeholder tool.call in either order', () => {
+    const t0 = 1_797_196_900_000;
+    const filler = Array.from({ length: 130 }, (_, idx) => ({
+      eventId: `evt-r5-tail-${idx}`,
+      type: 'assistant.text' as const,
+      sessionId: 'deck_proj_brain',
+      ts: t0 + 10_000 + idx * 10,
+      payload: { text: `filler ${idx}`, streaming: false },
+    }));
+    const tc: TimelineEvent = {
+      eventId: 'tc-r5-ph',
+      type: 'tool.call',
+      sessionId: 'deck_proj_brain',
+      ts: t0,
+      payload: { tool: 'AskUserQuestion', toolCallId: 'tu-r5-ph', input: { questions: [{ question: 'Pick?', options: [{ label: 'Yes' }, { label: 'No' }] }] } },
+    };
+    const q1: TimelineEvent = {
+      eventId: 'aq-r5-ph',
+      type: 'ask.question',
+      sessionId: 'deck_proj_brain',
+      ts: t0 + 10,
+      payload: { toolUseId: 'tu-r5-ph', nonBlocking: true, questions: [{ question: 'Pick?', options: [{ label: 'Yes' }, { label: 'No' }] }] },
+    };
+    const res: TimelineEvent = {
+      eventId: 'tr-r5-ph',
+      type: 'tool.result',
+      sessionId: 'deck_proj_brain',
+      ts: t0 + 20,
+      payload: { toolCallId: 'tu-r5-ph', output: 'User has answered your questions: "Pick?"="Yes"' },
+    };
+    for (const seq of [[tc, q1, res], [q1, tc, res]] as const) {
+      const { container, unmount } = render(
+        <ChatView events={[...seq, ...filler]} loading={false} sessionState="idle" sessionId="deck_proj_brain" serverId="srv-a" sessions={[]} ws={null} onAskAnswer={() => true} />,
+      );
+      expect(container.querySelector('[data-testid="chat-pending-ask-dock"]')).toBeNull();
+      unmount();
+    }
   });
 });

@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useState } from 'preact/hooks';
+import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import {
   getProximityPresenceStatus,
   isProximityPresenceAvailable,
   removeProximityPairing,
   setProximityPresenceEnabled,
+  subscribeProximityPresenceStatus,
   type ProximityPresenceStatus,
 } from '../plugins/proximity-presence.js';
 
@@ -17,16 +18,25 @@ export function ProximityPresenceSettingsCard({ onOpenScanner }: ProximityPresen
   const [available] = useState<boolean>(() => isProximityPresenceAvailable());
   const [status, setStatus] = useState<ProximityPresenceStatus | null>(null);
   const [busy, setBusy] = useState(false);
+  const statusSeqRef = useRef(0);
 
   const refresh = useCallback(async () => {
     if (!available) return;
+    const seq = ++statusSeqRef.current;
     const next = await getProximityPresenceStatus();
-    setStatus(next);
+    if (seq === statusSeqRef.current) {
+      setStatus(next);
+    }
   }, [available]);
 
   useEffect(() => {
+    if (!available) return undefined;
     void refresh();
-  }, [refresh]);
+    return subscribeProximityPresenceStatus((next) => {
+      statusSeqRef.current += 1;
+      setStatus(next);
+    });
+  }, [available, refresh]);
 
   if (!available) return null;
 
@@ -34,7 +44,10 @@ export function ProximityPresenceSettingsCard({ onOpenScanner }: ProximityPresen
     setBusy(true);
     try {
       const next = await setProximityPresenceEnabled(enabled);
-      if (next) setStatus(next);
+      if (next) {
+        statusSeqRef.current += 1;
+        setStatus(next);
+      }
     } finally {
       setBusy(false);
     }
@@ -44,7 +57,10 @@ export function ProximityPresenceSettingsCard({ onOpenScanner }: ProximityPresen
     setBusy(true);
     try {
       const next = await removeProximityPairing(pcId);
-      if (next) setStatus(next);
+      if (next) {
+        statusSeqRef.current += 1;
+        setStatus(next);
+      }
     } finally {
       setBusy(false);
     }

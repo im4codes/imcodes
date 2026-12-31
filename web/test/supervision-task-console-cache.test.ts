@@ -207,6 +207,7 @@ describe('supervision-task-console-cache', () => {
       { ...baseValid, tasks: { tsk_shared: { ...validRow, pair: { ...validRow.pair!, status: 'bogus_status' } } } },
       { ...baseValid, tasks: { tsk_shared: { ...validRow, pair: { ...validRow.pair!, blocking: 'P0' } } } },
       { ...baseValid, tasks: { tsk_shared: { ...validRow, pair: { ...validRow.pair!, scheduling: { epoch: 1, manual: true, dependsOn: 17, since: 1, writer: 'brain' } } } } },
+      { ...baseValid, tasks: { tsk_shared: { ...validRow, pair: { ...validRow.pair!, scheduling: { epoch: 1, manual: true, dependsOn: [], since: 1, writer: 'brain', autoResumeAt: '180' } } } } },
       // Corrupted assignment row shape
       { ...baseValid, assignments: { asg_bad: { assignmentId: 'asg_bad', taskId: 'tsk_shared', status: 'bogus' } } },
       // Corrupted pool row shape
@@ -239,6 +240,22 @@ describe('supervision-task-console-cache', () => {
       expect(readSupervisionTaskConsoleCache(authBad)).toBeNull();
       expect(readSupervisionTaskConsoleCache(authGood)?.tasks.tsk_legacy?.title).toBe('Legacy Optional Fields Omitted');
     }
+
+    // Valid numeric autoResumeAt is preserved cleanly.
+    clearAllSupervisionTaskConsoleCaches();
+    writeSupervisionTaskConsoleCache(authGood, {
+      ...baseValid,
+      tasks: {
+        tsk_shared: {
+          ...validRow,
+          pair: {
+            ...validRow.pair!,
+            scheduling: { epoch: 1, manual: true, dependsOn: [], since: 1, writer: 'brain', autoResumeAt: 180_000 },
+          },
+        },
+      },
+    });
+    expect(readSupervisionTaskConsoleCache(authGood)?.tasks.tsk_shared?.pair?.scheduling?.autoResumeAt).toBe(180_000);
   });
 
   it('never resurrects cleared user/authority entries from stale storage when setItem or removeItem fails', () => {

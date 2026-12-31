@@ -30,6 +30,10 @@ import {
   resolveAskQuestionKey,
   type AskAnswerResolvedItem,
 } from '../../../shared/ask-answer.js';
+import type {
+  RecentTopicsUpdatedAction,
+  RecentTopicsUpdatedWsMessage,
+} from '../../../shared/recent-topics.js';
 import type { Database } from '../db/client.js';
 import { pushStreamHub, type PushStreamHub } from './push-stream-hub.js';
 import { scheduleLiveActivityStateUpdate } from './live-activity-push.js';
@@ -447,6 +451,15 @@ type GlobalTaskNotifyEnvelope =
   | { kind: 'cloud_doc_access_changed'; docIds: string[]; ts: number }
   | { kind: 'cloud_skill_docs_invalidated'; userIds: string[]; ts: number }
   | { kind: 'quick_data_updated'; userId: string; version?: string; ts: number }
+  | {
+    kind: 'recent_topics_updated';
+    userId: string;
+    action: RecentTopicsUpdatedAction;
+    topicId?: string;
+    serverId?: string | null;
+    sessionName?: string | null;
+    ts: number;
+  }
   | { kind: 'live_activity_prefs_changed'; userId: string; ts: number }
   | ({ kind: 'server_doc_updated' } & ServerDocUpdatedEvent);
 
@@ -2763,6 +2776,11 @@ export class GlobalTaskHub {
       return;
     }
 
+    if (parsed.kind === 'recent_topics_updated' && parsed.userId) {
+      this.broadcastRecentTopicsUpdatedLocal(parsed.userId, parsed);
+      return;
+    }
+
     if (parsed.kind === 'live_activity_prefs_changed' && parsed.userId) {
       this.handleLiveActivityPreferencesChangedLocal(parsed.userId, dbOverride);
     }
@@ -2840,7 +2858,7 @@ export class GlobalTaskHub {
       ? { type: GLOBAL_TASK_MODE_MSG.QUICK_DATA_UPDATED, version }
       : { type: GLOBAL_TASK_MODE_MSG.QUICK_DATA_UPDATED };
     if (typeof WsBridge.broadcastToUserBrowsers === 'function') {
-      WsBridge.broadcastToUserBrowsers(cleanUserId, payload);
+      WsBridge.broadcastToUserBrowsers(cleanUserId, { ...payload });
     }
     const frame: GlobalTaskServerFrame = version
       ? { type: GLOBAL_TASK_MODE_MSG.QUICK_DATA_UPDATED, version }
@@ -2868,6 +2886,65 @@ export class GlobalTaskHub {
     await emitGlobalTaskPgNotify(activeDb, JSON.stringify(envelope)).catch(() => {});
     if (!this.pgListening) {
       this.broadcastQuickDataUpdatedLocal(cleanUserId, version);
+    }
+  }
+
+  private broadcastRecentTopicsUpdatedLocal(
+    userId: string,
+    event: {
+      action: RecentTopicsUpdatedAction;
+      topicId?: string;
+      serverId?: string | null;
+      sessionName?: string | null;
+      ts: number;
+    },
+  ): void {
+    const cleanUserId = typeof userId === 'string' ? userId.trim() : '';
+    if (!cleanUserId) return;
+    const payload: RecentTopicsUpdatedWsMessage = {
+      type: GLOBAL_TASK_MODE_MSG.RECENT_TOPICS_UPDATED,
+      action: event.action,
+      ...(event.topicId ? { topicId: event.topicId } : {}),
+      ...(event.serverId !== undefined ? { serverId: event.serverId } : {}),
+      ...(event.sessionName !== undefined ? { sessionName: event.sessionName } : {}),
+      ts: event.ts,
+    };
+    if (typeof WsBridge.broadcastToUserBrowsers === 'function') {
+      WsBridge.broadcastToUserBrowsers(cleanUserId, { ...payload });
+    }
+    for (const sub of this.clients.values()) {
+      if (sub.userId !== cleanUserId || sub.ws.readyState !== WebSocket.OPEN) continue;
+      safeSendWs(sub.ws, payload);
+    }
+  }
+
+  async notifyRecentTopicsUpdated(
+    db: Database | null,
+    userId: string,
+    event: {
+      action: RecentTopicsUpdatedAction;
+      topicId?: string;
+      serverId?: string | null;
+      sessionName?: string | null;
+      ts?: number;
+    },
+  ): Promise<void> {
+    const cleanUserId = typeof userId === 'string' ? userId.trim() : '';
+    if (!cleanUserId) return;
+    const ts = event.ts ?? Date.now();
+    const activeDb = db ?? this.db ?? null;
+    const envelope: Extract<GlobalTaskNotifyEnvelope, { kind: 'recent_topics_updated' }> = {
+      kind: 'recent_topics_updated',
+      userId: cleanUserId,
+      action: event.action,
+      ...(event.topicId ? { topicId: event.topicId } : {}),
+      ...(event.serverId !== undefined ? { serverId: event.serverId } : {}),
+      ...(event.sessionName !== undefined ? { sessionName: event.sessionName } : {}),
+      ts,
+    };
+    await emitGlobalTaskPgNotify(activeDb, JSON.stringify(envelope)).catch(() => {});
+    if (!this.pgListening) {
+      this.broadcastRecentTopicsUpdatedLocal(cleanUserId, { ...event, ts });
     }
   }
 

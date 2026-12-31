@@ -6,6 +6,7 @@ import { buildApp } from '../src/index.js';
 import { DAEMON_TOKEN_ROUTES, matchDaemonTokenRoute } from '../../shared/daemon-token-routes.js';
 import { NODE_ROLE } from '../../shared/remote-exec.js';
 import { R2_RELAY_API } from '../../shared/r2-relay.js';
+import { CHANNEL_DAEMON_BOTS_SUBPATH } from '../../shared/channel-plugins.js';
 import { scanApiPaths, scanImportedApiPaths, sourceFiles, isNonDaemonApiUse } from '../../test/helpers/daemon-route-inventory.js';
 
 const root = fileURLToPath(new URL('../..', import.meta.url));
@@ -74,5 +75,25 @@ describe('daemon route inventory guards', () => {
       `/api/server/:param/${R2_RELAY_API.ROOT}/${R2_RELAY_API.UPLOADS}/:param/commit`,
       `/api/server/:param/${R2_RELAY_API.ROOT}/${R2_RELAY_API.DOWNLOADS}/:param`,
     ]);
+    // Mattermost external /api/v4/* exemptions are strictly scoped to mattermost.ts.
+    const mattermostPaths = ['/api/v4/websocket', '/api/v4/users/me', '/api/v4/files', '/api/v4/files/:param', '/api/v4/posts'];
+    for (const p of mattermostPaths) {
+      expect(isNonDaemonApiUse({ file: 'src/daemon/channels/plugins/mattermost.ts', path: p })).toBe(true);
+      expect(isNonDaemonApiUse({ file: 'src/daemon/other.ts', path: p })).toBe(false);
+    }
+    expect(isNonDaemonApiUse({ file: 'src/daemon/channels/plugins/mattermost.ts', path: '/api/v4/other' })).toBe(false);
+    expect(isNonDaemonApiUse({ file: 'src/daemon/channels/plugins/mattermost.ts', path: '/api/server/srv1/sessions' })).toBe(false);
+    // Actual src/daemon/channels/manager.ts fetchImpl calls resolve exact method+path tuples.
+    const managerSource = readFileSync(resolve(root, 'src/daemon/channels/manager.ts'), 'utf8');
+    expect(scanApiPaths('src/daemon/channels/manager.ts', managerSource)).toEqual([
+      { file: 'src/daemon/channels/manager.ts', path: `/api/server/:param${CHANNEL_DAEMON_BOTS_SUBPATH}`, method: 'GET' },
+      { file: 'src/daemon/channels/manager.ts', path: `/api/server/:param${CHANNEL_DAEMON_BOTS_SUBPATH}/:param/outbound`, method: 'POST' },
+    ]);
+    expect(matchDaemonTokenRoute('GET', `/api/server/s1${CHANNEL_DAEMON_BOTS_SUBPATH}`, NODE_ROLE.FULL)).toBeTruthy();
+    expect(matchDaemonTokenRoute('POST', `/api/server/s1${CHANNEL_DAEMON_BOTS_SUBPATH}/b1/status`, NODE_ROLE.FULL)).toBeTruthy();
+    expect(matchDaemonTokenRoute('POST', `/api/server/s1${CHANNEL_DAEMON_BOTS_SUBPATH}/b1/outbound`, NODE_ROLE.FULL)).toBeTruthy();
+    expect(matchDaemonTokenRoute('GET', `/api/server/s1${CHANNEL_DAEMON_BOTS_SUBPATH}`, NODE_ROLE.CONTROLLED)).toBeUndefined();
+    expect(matchDaemonTokenRoute('POST', `/api/server/s1${CHANNEL_DAEMON_BOTS_SUBPATH}/b1/status`, NODE_ROLE.CONTROLLED)).toBeUndefined();
+    expect(matchDaemonTokenRoute('POST', `/api/server/s1${CHANNEL_DAEMON_BOTS_SUBPATH}/b1/outbound`, NODE_ROLE.CONTROLLED)).toBeUndefined();
   });
 });

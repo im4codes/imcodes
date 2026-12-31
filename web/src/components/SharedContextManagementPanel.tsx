@@ -2208,7 +2208,7 @@ export function SharedContextManagementPanel({ serverId, ws, memoryProjectCandid
       }
     }, 8000);
     ws.send({ type: MEMORY_WS.FEATURES_QUERY, requestId: featuresRequestId });
-    ws.send({ type: MEMORY_WS.PREF_QUERY, requestId: markMemoryAdminRequest('preferences') });
+    ws.send({ type: MEMORY_WS.PREF_QUERY, requestId: markMemoryAdminRequest('preferences'), projectDir, canonicalRepoId });
     ws.send({ type: MEMORY_WS.SKILL_QUERY, requestId: markMemoryAdminRequest('skills'), projectDir, canonicalRepoId });
     ws.send({
       type: MEMORY_WS.OBSERVATION_QUERY,
@@ -3951,11 +3951,15 @@ export function SharedContextManagementPanel({ serverId, ws, memoryProjectCandid
 	                        requestId: markMemoryAdminRequest('prefUpdate'),
 	                        id: editingPreferenceId,
 	                        text: preferenceText.trim(),
+	                        projectDir: selectedProjectDir,
+	                        canonicalRepoId: selectedCanonicalRepoId,
 	                      }
 	                      : {
 	                        type: MEMORY_WS.PREF_CREATE,
 	                        requestId: markMemoryAdminRequest('prefCreate'),
 	                        text: preferenceText.trim(),
+	                        projectDir: selectedProjectDir,
+	                        canonicalRepoId: selectedCanonicalRepoId,
 	                      })}
 	                  >
 	                    {editingPreferenceId
@@ -4032,7 +4036,13 @@ export function SharedContextManagementPanel({ serverId, ws, memoryProjectCandid
                           onClick={() => {
                             const confirmed = globalThis.confirm?.(t('sharedContext.management.memoryPreferenceDeleteConfirm')) ?? true;
                             if (!confirmed) return;
-                            ws?.send({ type: MEMORY_WS.PREF_DELETE, requestId: markMemoryAdminRequest('prefDelete'), id: record.id });
+                            ws?.send({
+                              type: MEMORY_WS.PREF_DELETE,
+                              requestId: markMemoryAdminRequest('prefDelete'),
+                              id: record.id,
+                              projectDir: selectedProjectDir,
+                              canonicalRepoId: selectedCanonicalRepoId,
+                            });
                           }}
                         >
                           {t('sharedContext.management.memoryDelete')}

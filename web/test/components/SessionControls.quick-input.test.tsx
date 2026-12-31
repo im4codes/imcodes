@@ -1781,7 +1781,7 @@ describe('inline ^ controlled-node paste filtering', () => {
       input.textContent = 'check $$(deploy@project/deploy) now';
       fireEvent.input(input);
 
-      // Disconnected state disables Send button and retains mounted chips on click
+      // Disconnected state with serverId keeps Send enabled for reconnect-outbox queueing and retains mounted chips on submit
       view.rerender(
         <SessionControls
           ws={ws}
@@ -1795,9 +1795,30 @@ describe('inline ^ controlled-node paste filtering', () => {
         />,
       );
       const disconnectedSendBtn = document.querySelector('button.btn.btn-primary') as HTMLButtonElement;
-      expect(disconnectedSendBtn.disabled).toBe(true);
+      expect(disconnectedSendBtn.disabled).toBe(false);
       expect(screen.getAllByTestId('composer-mounted-skill-deploy')).toHaveLength(2);
       expect(ws.sendSessionCommandUrgent).not.toHaveBeenCalled();
+
+      // Truly unreachable target (no ws and no serverId) disables Send and refuses submit while preserving draft text (and srv-a chips restore when switching back).
+      view.rerender(
+        <SessionControls
+          ws={null}
+          connected={false}
+          onSend={onSend}
+          activeSession={makeSession({ name: 'sess-a', projectDir: '/repo-a' })}
+          quickData={quickData}
+          sessions={[]}
+          subSessions={[]}
+        />,
+      );
+      const unreachableInput = screen.getByRole('textbox') as HTMLDivElement;
+      unreachableInput.textContent = 'unreachable draft';
+      fireEvent.input(unreachableInput);
+      const unreachableSendBtn = document.querySelector('button.btn.btn-primary') as HTMLButtonElement;
+      expect(unreachableSendBtn.disabled).toBe(true);
+      fireEvent.keyDown(unreachableInput, { key: 'Enter', shiftKey: false });
+      expect(onSend).not.toHaveBeenCalled();
+      expect((screen.getByRole('textbox') as HTMLDivElement).textContent).toBe('unreachable draft');
 
       // Reconnect, trigger send-time rejection while an upload is in flight, verify chips stay intact on Enter rejection
       let resolveUpload: ((val: { attachment: { daemonPath: string } }) => void) | null = null;

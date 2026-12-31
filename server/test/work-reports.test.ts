@@ -9,6 +9,7 @@ import {
   WORK_REPORT_LIMITS,
   buildDigestReportDedupKey,
   formatWorkReportsMarkdown,
+  makeHistoricalServerFilterKey,
   sanitizeWorkReportExportFilename,
   type WorkReportRecord,
 } from '../../shared/work-reports.js';
@@ -180,7 +181,7 @@ describe('work-reports HTTP routes & shared helpers', () => {
     }));
   });
 
-  it('rejects invalid list params and unauthorized serverId', async () => {
+  it('rejects invalid list params, keeps POST server role check, allows enterprise report-scoped server filtering without machine role, and supports historical keys', async () => {
     const { app, env } = makeApp();
     const badScope = await app.request(`/api${WORK_REPORTS_SUBPATH}?scope=invalid`, {}, env);
     expect(badScope.status).toBe(400);
@@ -188,9 +189,85 @@ describe('work-reports HTTP routes & shared helpers', () => {
     const badPage = await app.request(`/api${WORK_REPORTS_SUBPATH}?pageSize=${WORK_REPORT_LIMITS.MAX_PAGE_SIZE + 1}`, {}, env);
     expect(badPage.status).toBe(400);
 
+    const badHistorical = await app.request(
+      `/api${WORK_REPORTS_SUBPATH}?serverId=${encodeURIComponent(makeHistoricalServerFilterKey('x'.repeat(WORK_REPORT_LIMITS.MAX_SERVER_NAME_CHARS + 1)))}`,
+      {},
+      env,
+    );
+    expect(badHistorical.status).toBe(400);
+
+    // Interactive write (POST /) still requires machine role for serverId binding.
     resolveServerRoleMock.mockResolvedValueOnce('none');
-    const forbidden = await app.request(`/api${WORK_REPORTS_SUBPATH}?serverId=srv-other`, {}, env);
-    expect(forbidden.status).toBe(403);
+    const postForbidden = await app.request(`/api${WORK_REPORTS_SUBPATH}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Unauthorized bind', serverId: 'srv-other' }),
+    }, env);
+    expect(postForbidden.status).toBe(403);
+
+    // Enterprise oversight viewer with report extraAccess but NO machine role can list, export, cloud-doc export, and digest by teammate server.
+    const extra = [{ ownerUserId: 'user-b', groupId: 'grp-1', groupName: 'Team A', role: 'viewer' as const }];
+    resolveEnterpriseWorkReportExtraAccessMock.mockResolvedValue(extra);
+    resolveServerRoleMock.mockResolvedValue('none');
+    listWorkReportsMock.mockResolvedValue({ items: [], total: 0, page: 1, pageSize: 20, counts: {}, groups: [] });
+    listWorkReportsForExportMock.mockResolvedValue([]);
+    exportWorkReportsToCloudDocMock.mockResolvedValue({
+      status: 'ok',
+      result: { docId: 'cdoc_1', name: 'out.md', mimeType: 'text/markdown', sizeBytes: 10, reportCount: 0 },
+    });
+    generateWorkReportDigestMock.mockResolvedValue({
+      status: 'ok',
+      report: sampleReport({ serverId: null }),
+      created: true,
+      sourceCount: 0,
+    });
+
+    const listRes = await app.request(`/api${WORK_REPORTS_SUBPATH}?scope=group&groupId=grp-1&serverId=srv-team`, {}, env);
+    expect(listRes.status).toBe(200);
+    expect(listWorkReportsMock).toHaveBeenCalledWith(env.DB, expect.objectContaining({
+      scope: 'group',
+      groupId: 'grp-1',
+      serverId: 'srv-team',
+      extraAccess: extra,
+    }));
+
+    const exportRes = await app.request(`/api${WORK_REPORTS_SUBPATH}/export?scope=group&groupId=grp-1&serverId=srv-team&doneOnly=true`, {}, env);
+    expect(exportRes.status).toBe(200);
+    expect(listWorkReportsForExportMock).toHaveBeenCalledWith(env.DB, expect.objectContaining({
+      filter: expect.objectContaining({ scope: 'group', groupId: 'grp-1', serverId: 'srv-team', doneOnly: true }),
+      extraAccess: extra,
+    }));
+
+    const badDoneOnly = await app.request(`/api${WORK_REPORTS_SUBPATH}/export?doneOnly=maybe`, {}, env);
+    expect(badDoneOnly.status).toBe(400);
+
+    const cloudDocRes = await app.request(`/api${WORK_REPORTS_SUBPATH}/export-cloud-doc`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ filter: { scope: 'group', groupId: 'grp-1', serverId: 'srv-team', doneOnly: true } }),
+    }, env);
+    expect(cloudDocRes.status).toBe(201);
+    expect(exportWorkReportsToCloudDocMock).toHaveBeenCalledWith(env.DB, expect.anything(), expect.objectContaining({
+      input: expect.objectContaining({ filter: expect.objectContaining({ scope: 'group', groupId: 'grp-1', serverId: 'srv-team', doneOnly: true }) }),
+      extraAccess: extra,
+    }));
+
+    const digestRes = await app.request(`/api${WORK_REPORTS_SUBPATH}/digest`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ period: 'daily', scope: 'group', groupId: 'grp-1', serverId: 'srv-team' }),
+    }, env);
+    expect(digestRes.status).toBe(201);
+    expect(generateWorkReportDigestMock).toHaveBeenCalledWith(env.DB, expect.objectContaining({
+      input: expect.objectContaining({ scope: 'group', groupId: 'grp-1', serverId: 'srv-team' }),
+      extraAccess: extra,
+      bindServerId: false,
+    }));
+
+    const histKey = makeHistoricalServerFilterKey('Retired Box');
+    const histRes = await app.request(`/api${WORK_REPORTS_SUBPATH}?serverId=${encodeURIComponent(histKey)}`, {}, env);
+    expect(histRes.status).toBe(200);
+    expect(listWorkReportsMock).toHaveBeenCalledWith(env.DB, expect.objectContaining({ serverId: histKey }));
   });
 
   it('enforces participant daemon restrictions on POST and skips plugin extraAccess on reads', async () => {
@@ -223,6 +300,22 @@ describe('work-reports HTTP routes & shared helpers', () => {
     listWorkReportsMock.mockResolvedValue({ items: [], total: 0, page: 1, pageSize: 20, counts: {}, groups: [] });
     await app.request(`/api${WORK_REPORTS_SUBPATH}`, {}, env);
     expect(resolveEnterpriseWorkReportExtraAccessMock).not.toHaveBeenCalled();
+
+    // Participant daemon cannot filter by another server or historical server key.
+    const daemonOtherSrv = await app.request(`/api${WORK_REPORTS_SUBPATH}?serverId=srv-2`, {}, env);
+    expect(daemonOtherSrv.status).toBe(403);
+    const daemonHistSrv = await app.request(
+      `/api${WORK_REPORTS_SUBPATH}?serverId=${encodeURIComponent(makeHistoricalServerFilterKey('Old Box'))}`,
+      {},
+      env,
+    );
+    expect(daemonHistSrv.status).toBe(403);
+    const daemonBatchHist = await app.request(`/api${WORK_REPORTS_SUBPATH}/batch-read`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ filter: { serverId: makeHistoricalServerFilterKey('Old Box') } }),
+    }, env);
+    expect(daemonBatchHist.status).toBe(403);
 
     // Digest and CloudDoc export reject participant daemons
     const digestRes = await app.request(`/api${WORK_REPORTS_SUBPATH}/digest`, {

@@ -51,6 +51,7 @@ const CONFIG_FILE_NAME = 'screen-capture.json';
 const CAPTURES_DIR_NAME = 'captures';
 const MAC_SCREEN_CAPTURE_SETTINGS_URL =
   'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture';
+const SCREEN_PERMISSION_REGISTRATION_TIMEOUT_MS = 2_000;
 
 export interface GlobalShortcutLike {
   register: (accelerator: string, callback: () => void) => boolean;
@@ -87,6 +88,7 @@ export interface ScreenCaptureControllerDeps {
   sendToRenderer?: (channel: string, payload: unknown) => void;
   globalShortcut?: GlobalShortcutLike | null;
   getScreenPermissionStatus?: () => PcCapturePermissionStatus;
+  requestScreenPermissionRegistration?: () => Promise<void>;
   openExternalUrl?: (url: string) => Promise<void> | void;
   copyTextToClipboard?: (text: string) => Promise<void> | void;
   copyPngBufferToClipboard?: (buf: Buffer) => Promise<void> | void;
@@ -125,6 +127,7 @@ export interface ScreenCaptureController {
   disposeSync: () => void;
   dispose: () => void;
   onActiveScopeChanged: (reason?: string) => void;
+  onPrimaryAccountBound?: (accountUserId: string) => void;
   getState: () => Promise<PcScreenCaptureState>;
   updateConfig: (rawConfig: unknown) => Promise<PcScreenCaptureCommandResult>;
   startScreenshot: () => Promise<PcScreenCaptureCommandResult>;
@@ -224,6 +227,7 @@ export function createPcAppScreenCaptureController(
   let lastRecordingPaused = false;
   let clipboardRetainedPath: string | null = null;
   let scopeGeneration = 0;
+  let rawRegistrationInFlight: Promise<void> | null = null;
 
   const activeStreams = new Map<string, ActiveRecordingStream>();
   const tempCaptures = new Map<string, TempCaptureEntry>();
@@ -353,8 +357,72 @@ export function createPcAppScreenCaptureController(
     return 'unknown';
   }
 
+  function triggerMacScreenPermissionRegistration(): Promise<void> {
+    if (platform !== 'darwin' || !deps.requestScreenPermissionRegistration) {
+      return Promise.resolve();
+    }
+    if (!rawRegistrationInFlight) {
+      let rawResult: Promise<void>;
+      try {
+        rawResult = Promise.resolve(deps.requestScreenPermissionRegistration());
+      } catch (err) {
+        rawResult = Promise.reject(err);
+      }
+      let probe!: Promise<void>;
+      probe = rawResult
+        .catch(() => {
+          // Expected when macOS denies initial probe; the call registers the app in TCC.
+        })
+        .finally(() => {
+          if (rawRegistrationInFlight === probe) {
+            rawRegistrationInFlight = null;
+          }
+        });
+      rawRegistrationInFlight = probe;
+    }
+    const activeProbe = rawRegistrationInFlight;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const timeout = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, SCREEN_PERMISSION_REGISTRATION_TIMEOUT_MS);
+      (timer as { unref?: () => void }).unref?.();
+    });
+    return Promise.race([activeProbe, timeout]).finally(() => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    });
+  }
+
+  function isCaptureCommandStale(
+    genAtStart: number,
+    scopeAtStart: PcCaptureTargetScope | null,
+  ): boolean {
+    if (genAtStart !== scopeGeneration) return true;
+    if (!deps.getActiveScope) return false;
+    const currentScope = getCurrentScope();
+    if (scopeAtStart === null && currentScope === null) return false;
+    return !scopesEqual(scopeAtStart, currentScope);
+  }
+
+  async function ensureMacScreenPermission(): Promise<boolean> {
+    if (platform !== 'darwin') return true;
+    if (checkPermission() === 'granted') return true;
+    await triggerMacScreenPermissionRegistration();
+    return checkPermission() === 'granted';
+  }
+
   async function openPermissionSettings(): Promise<void> {
-    if (platform === 'darwin' && deps.openExternalUrl) {
+    if (platform !== 'darwin') return;
+    const genAtStart = scopeGeneration;
+    const scopeAtStart = getCurrentScope();
+    if (checkPermission() !== 'granted') {
+      await triggerMacScreenPermissionRegistration();
+      if (isCaptureCommandStale(genAtStart, scopeAtStart)) return;
+      emitChanged();
+    }
+    if (isCaptureCommandStale(genAtStart, scopeAtStart)) return;
+    if (deps.openExternalUrl) {
       await deps.openExternalUrl(MAC_SCREEN_CAPTURE_SETTINGS_URL);
     }
   }
@@ -475,6 +543,51 @@ export function createPcAppScreenCaptureController(
       }
       pending.resolve({ requestId: id, ok: false, error });
     }
+  }
+
+  function isExternalCaptureTarget(session: PcCaptureTargetSession, primaryOrigin: string): boolean {
+    if (!session.relayOrigin) return false;
+    try {
+      return new URL(session.relayOrigin).origin !== new URL(primaryOrigin).origin;
+    } catch {
+      return true;
+    }
+  }
+
+  function onPrimaryAccountBound(accountUserId: string): void {
+    const normalizedUserId = typeof accountUserId === 'string' ? accountUserId.trim() : '';
+    const curScope = getCurrentScope();
+    if (
+      !normalizedUserId
+      || !curScope
+      || !targetSessionsScope
+      || targetSessionsScope.origin !== curScope.origin
+      || targetSessionsScope.rendererEpoch !== curScope.rendererEpoch
+      || targetSessionsScope.accountUserId !== null
+    ) {
+      onActiveScopeChanged('account_changed');
+      return;
+    }
+    const hasConflict = targetSessions.some((session) => (
+      !isExternalCaptureTarget(session, curScope.origin)
+      && typeof session.accountUserId === 'string'
+      && session.accountUserId.trim() !== ''
+      && session.accountUserId.trim() !== normalizedUserId
+    ));
+    if (hasConflict) {
+      onActiveScopeChanged('account_changed');
+      return;
+    }
+    scopeGeneration += 1;
+    rejectPendingDeliveries('scope_changed');
+    targetSessions = targetSessions.map((session) => {
+      if (isExternalCaptureTarget(session, curScope.origin) || session.accountUserId != null) {
+        return session;
+      }
+      return { ...session, accountUserId: normalizedUserId };
+    });
+    targetSessionsScope = { ...curScope, accountUserId: normalizedUserId };
+    emitChanged();
   }
 
   function onActiveScopeChanged(reason = 'scope_changed'): void {
@@ -919,7 +1032,13 @@ export function createPcAppScreenCaptureController(
   }
 
   async function startScreenshot(): Promise<PcScreenCaptureCommandResult> {
-    if (checkPermission() === 'denied') {
+    const genAtStart = scopeGeneration;
+    const scopeAtStart = getCurrentScope();
+    const granted = await ensureMacScreenPermission();
+    if (isCaptureCommandStale(genAtStart, scopeAtStart)) {
+      return { ok: false, error: 'scope_changed', state: buildSnapshot() };
+    }
+    if (!granted) {
       lastError = 'screen_permission_denied';
       emitChanged();
       return { ok: false, error: 'screen_permission_denied', state: buildSnapshot() };
@@ -932,10 +1051,16 @@ export function createPcAppScreenCaptureController(
     }
     try {
       await ctrl.openScreenshotOverlay();
+      if (isCaptureCommandStale(genAtStart, scopeAtStart)) {
+        return { ok: false, error: 'scope_changed', state: buildSnapshot() };
+      }
       lastError = null;
       emitChanged();
       return { ok: true, state: buildSnapshot() };
     } catch (err) {
+      if (isCaptureCommandStale(genAtStart, scopeAtStart)) {
+        return { ok: false, error: 'scope_changed', state: buildSnapshot() };
+      }
       const msg = err instanceof Error ? err.message : 'screenshot_failed';
       lastError = msg;
       emitChanged();
@@ -944,7 +1069,13 @@ export function createPcAppScreenCaptureController(
   }
 
   async function startRecording(): Promise<PcScreenCaptureCommandResult> {
-    if (checkPermission() === 'denied') {
+    const genAtStart = scopeGeneration;
+    const scopeAtStart = getCurrentScope();
+    const granted = await ensureMacScreenPermission();
+    if (isCaptureCommandStale(genAtStart, scopeAtStart)) {
+      return { ok: false, error: 'scope_changed', state: buildSnapshot() };
+    }
+    if (!granted) {
       lastError = 'screen_permission_denied';
       emitChanged();
       return { ok: false, error: 'screen_permission_denied', state: buildSnapshot() };
@@ -957,10 +1088,16 @@ export function createPcAppScreenCaptureController(
     }
     try {
       await ctrl.openRecordingOverlay();
+      if (isCaptureCommandStale(genAtStart, scopeAtStart)) {
+        return { ok: false, error: 'scope_changed', state: buildSnapshot() };
+      }
       lastError = null;
       emitChanged();
       return { ok: true, state: buildSnapshot() };
     } catch (err) {
+      if (isCaptureCommandStale(genAtStart, scopeAtStart)) {
+        return { ok: false, error: 'scope_changed', state: buildSnapshot() };
+      }
       const msg = err instanceof Error ? err.message : 'record_failed';
       lastError = msg;
       emitChanged();
@@ -1126,6 +1263,7 @@ export function createPcAppScreenCaptureController(
   };
 
   const stop = (): void => {
+    scopeGeneration += 1;
     unregisterShortcuts();
     overlay?.close();
     rejectPendingDeliveries('controller_stopped');
@@ -1143,6 +1281,7 @@ export function createPcAppScreenCaptureController(
     disposeSync,
     dispose: disposeSync,
     onActiveScopeChanged,
+    onPrimaryAccountBound,
     getState,
     updateConfig,
     startScreenshot,

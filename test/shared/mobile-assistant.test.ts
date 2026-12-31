@@ -1,0 +1,295 @@
+import { describe, expect, it } from 'vitest';
+import {
+  MOBILE_ASSISTANT_API_PATH,
+  MOBILE_ASSISTANT_COMMAND,
+  MOBILE_ASSISTANT_COMMAND_CAPABILITY,
+  MOBILE_ASSISTANT_COMMAND_LIST,
+  MOBILE_ASSISTANT_LIMITS,
+  MOBILE_ASSISTANT_MCP_GROUP_ID,
+  MOBILE_ASSISTANT_MCP_TOOL_NAME_LIST,
+  MOBILE_ASSISTANT_PUBSUB_CHANNEL,
+  MOBILE_ASSISTANT_WAKE_PUBSUB_CHANNEL,
+  MOBILE_ASSISTANT_WAKE_PUSH_TYPE,
+  MOBILE_ASSISTANT_WS_MSG,
+  buildMobileAssistantSessionDeepLink,
+  clampMobileAssistantListLimit,
+  clampMobileAssistantTimeoutMs,
+  exceedsJsonByteLimit,
+  isMobileAssistantCommand,
+  isMobileAssistantCommandPendingWsMessage,
+  normalizeCachedLocation,
+  normalizeCapabilities,
+  normalizeCommandId,
+  normalizeDeviceId,
+  normalizeMobileAssistantDeepLinkUrl,
+  normalizePlatform,
+  validateMobileAssistantCommandPayload,
+} from '../../shared/mobile-assistant.js';
+import { MCP_TOOL_DISCOVERY_DEFAULT_ACTIVE, MCP_TOOL_GROUPS } from '../../shared/mcp-tool-discovery.js';
+import { DAEMON_TOKEN_ROUTES } from '../../shared/daemon-token-routes.js';
+
+describe('shared/mobile-assistant contract', () => {
+  it('maps every command to a valid capability and keeps MCP tools lazy-discoverable', () => {
+    for (const cmd of MOBILE_ASSISTANT_COMMAND_LIST) {
+      expect(isMobileAssistantCommand(cmd)).toBe(true);
+      expect(typeof MOBILE_ASSISTANT_COMMAND_CAPABILITY[cmd]).toBe('string');
+    }
+    expect(isMobileAssistantCommand('unknown.command')).toBe(false);
+
+    const group = MCP_TOOL_GROUPS.find((g) => g.id === MOBILE_ASSISTANT_MCP_GROUP_ID);
+    expect(group).toBeDefined();
+    expect(group?.tools).toEqual(MOBILE_ASSISTANT_MCP_TOOL_NAME_LIST);
+    expect(group?.aliases).toEqual(expect.arrayContaining(['mobile assistant', 'location', 'alarm', 'calendar', 'reminders', '闹钟', '定位', '日历', '提醒事项']));
+    for (const toolName of MOBILE_ASSISTANT_MCP_TOOL_NAME_LIST) {
+      expect(MCP_TOOL_DISCOVERY_DEFAULT_ACTIVE).not.toContain(toolName);
+    }
+
+    // Only devices list and invoke are admitted for FULL daemon tokens; device-side endpoints stay human-only.
+    const daemonPaths = DAEMON_TOKEN_ROUTES.map((r) => `${r.method} ${r.path}`);
+    expect(daemonPaths).toContain(`GET ${MOBILE_ASSISTANT_API_PATH.DEVICES}`);
+    expect(daemonPaths).toContain(`POST ${MOBILE_ASSISTANT_API_PATH.INVOKE}`);
+    expect(daemonPaths).not.toContain(`POST ${MOBILE_ASSISTANT_API_PATH.DEVICES_REGISTER}`);
+    expect(daemonPaths).not.toContain(`POST ${MOBILE_ASSISTANT_API_PATH.DEVICES_LOCATION}`);
+    expect(daemonPaths).not.toContain(`GET ${MOBILE_ASSISTANT_API_PATH.COMMANDS_PENDING}`);
+    expect(MOBILE_ASSISTANT_WAKE_PUSH_TYPE).toBe('mobile_assistant.command');
+    expect(MOBILE_ASSISTANT_WS_MSG.COMMAND_PENDING).toBe('mobile_assistant.command_pending');
+    expect(MOBILE_ASSISTANT_PUBSUB_CHANNEL).toBe('imcodes_mobile_assistant_result');
+    expect(MOBILE_ASSISTANT_WAKE_PUBSUB_CHANNEL).toBe('imcodes_mobile_assistant_wake');
+  });
+
+  it('clamps timeouts, limits, and validates IDs, platforms, capabilities, and coordinates', () => {
+    expect(clampMobileAssistantTimeoutMs(undefined)).toBe(MOBILE_ASSISTANT_LIMITS.DEFAULT_TIMEOUT_MS);
+    expect(clampMobileAssistantTimeoutMs(100)).toBe(MOBILE_ASSISTANT_LIMITS.MIN_TIMEOUT_MS);
+    expect(clampMobileAssistantTimeoutMs(999_999)).toBe(MOBILE_ASSISTANT_LIMITS.MAX_TIMEOUT_MS);
+    expect(clampMobileAssistantTimeoutMs(8_500)).toBe(8_500);
+
+    expect(clampMobileAssistantListLimit(undefined)).toBe(MOBILE_ASSISTANT_LIMITS.DEFAULT_LIST_LIMIT);
+    expect(clampMobileAssistantListLimit(0)).toBe(1);
+    expect(clampMobileAssistantListLimit(500)).toBe(MOBILE_ASSISTANT_LIMITS.MAX_LIST_LIMIT);
+    expect(clampMobileAssistantListLimit(Number.NaN)).toBe(MOBILE_ASSISTANT_LIMITS.DEFAULT_LIST_LIMIT);
+
+    expect(normalizeDeviceId('iphone-16_pro:1')).toBe('iphone-16_pro:1');
+    expect(normalizeDeviceId('bad id with spaces')).toBeNull();
+    expect(normalizeDeviceId('x'.repeat(MOBILE_ASSISTANT_LIMITS.MAX_DEVICE_ID_CHARS + 1))).toBeNull();
+    expect(normalizeCommandId('macmd_abc-123')).toBe('macmd_abc-123');
+    expect(normalizeCommandId('../escape')).toBeNull();
+
+    expect(normalizePlatform('iOS')).toBe('ios');
+    expect(normalizePlatform('android')).toBe('android');
+    expect(normalizePlatform('other')).toBe('other');
+    expect(normalizePlatform('windows')).toBeNull();
+
+    expect(normalizeCapabilities({ location: true, alarm: true })).toEqual({
+      location: true,
+      backgroundLocation: false,
+      alarm: true,
+      calendar: false,
+      reminders: false,
+    });
+    expect(normalizeCapabilities({ location: 'yes' })).toBeNull();
+
+    expect(normalizeCachedLocation({ latitude: 31.2, longitude: 121.5, timestampMs: 1_000 })).toEqual({
+      latitude: 31.2,
+      longitude: 121.5,
+      timestampMs: 1_000,
+    });
+    expect(normalizeCachedLocation({ latitude: 91, longitude: 0 })).toBeNull();
+    expect(normalizeCachedLocation({ latitude: 0, longitude: -181 })).toBeNull();
+    expect(exceedsJsonByteLimit({ a: 'x'.repeat(100) }, 50)).toBe(true);
+    expect(exceedsJsonByteLimit({ a: 'ok' }, 50)).toBe(false);
+  });
+
+  it('validates command payloads and WS pending message shapes', () => {
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.LOCATION_GET_CURRENT, {})).toEqual({ ok: true, payload: {} });
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.ALARM_CREATE, { hour: 7, minute: 30, weekdays: [1, 2, 1] })).toEqual({
+      ok: true,
+      payload: { hour: 7, minute: 30, weekdays: [1, 2] },
+    });
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.ALARM_CREATE, { hour: 7 }).ok).toBe(false);
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.ALARM_CREATE, { label: 'missing time' }).ok).toBe(false);
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.ALARM_CREATE, { durationSeconds: 0.5 }).ok).toBe(false);
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.ALARM_CREATE, { durationSeconds: 0 }).ok).toBe(false);
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.ALARM_CREATE, { durationSeconds: -5 }).ok).toBe(false);
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.ALARM_CREATE, { durationSeconds: 1 })).toEqual({
+      ok: true,
+      payload: { durationSeconds: 1 },
+    });
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.ALARM_CANCEL, {}).ok).toBe(false);
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.CALENDAR_CREATE_EVENT, {
+      title: 'Standup',
+      startIso: '2026-12-31T09:00:00Z',
+      endIso: '2026-12-31T08:00:00Z',
+    }).ok).toBe(false);
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.CALENDAR_CREATE_EVENT, {
+      title: 'Standup',
+      startIso: '2026-12-31T09:00:00Z',
+      endIso: '2026-12-31T09:30:00Z',
+      alarmOffsetMinutes: -10,
+    }).ok).toBe(true);
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.CALENDAR_UPDATE_EVENT, {
+      id: 'ev-42',
+      title: 'Updated Standup',
+    })).toEqual({ ok: true, payload: { id: 'ev-42', title: 'Updated Standup' } });
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.CALENDAR_UPDATE_EVENT, {
+      id: 'ev-42',
+    }).ok).toBe(false);
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.CALENDAR_UPDATE_EVENT, {
+      id: 'ev-42',
+      startIso: '2026-12-31T10:00:00Z',
+      endIso: '2026-12-31T09:00:00Z',
+    }).ok).toBe(false);
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.REMINDERS_COMPLETE, { id: 'rem-1' })).toEqual({
+      ok: true,
+      payload: { id: 'rem-1', completed: true },
+    });
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.REMINDERS_CREATE, { title: 'Buy milk', priority: 5 }).ok).toBe(true);
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.REMINDERS_CREATE, { title: 'Bad priority', priority: 10 }).ok).toBe(false);
+
+    expect(isMobileAssistantCommandPendingWsMessage({
+      type: MOBILE_ASSISTANT_WS_MSG.COMMAND_PENDING,
+      commandId: 'macmd_1',
+      deviceId: 'dev_1',
+      command: MOBILE_ASSISTANT_COMMAND.ALARM_LIST,
+      expiresAt: Date.now() + 5_000,
+    })).toBe(true);
+    expect(isMobileAssistantCommandPendingWsMessage({
+      type: MOBILE_ASSISTANT_WS_MSG.COMMAND_PENDING,
+      commandId: 'bad id',
+      deviceId: 'dev_1',
+      command: MOBILE_ASSISTANT_COMMAND.ALARM_LIST,
+      expiresAt: Date.now() + 5_000,
+    })).toBe(false);
+  });
+
+  it('builds and strictly validates deep-link URLs for calendar events and reminders', () => {
+    expect(buildMobileAssistantSessionDeepLink({
+      serverId: 'srv-1',
+      sessionName: 'deck_proj_brain',
+    })).toBe('imcodes://session/deck_proj_brain?serverId=srv-1');
+
+    // Special chars, Chinese, spaces, and slashes are URI-encoded cleanly.
+    const special = buildMobileAssistantSessionDeepLink({
+      serverId: 'srv 北京/1',
+      sessionName: '会话 A+B&C',
+    });
+    expect(special).toBe(
+      `imcodes://session/${encodeURIComponent('会话 A+B&C')}?serverId=${encodeURIComponent('srv 北京/1')}`,
+    );
+
+    // Missing, whitespace-padded, >256, path-normalizing, lone-surrogate, or control-char inputs return null.
+    expect(buildMobileAssistantSessionDeepLink({ serverId: '', sessionName: 'deck_a' })).toBeNull();
+    expect(buildMobileAssistantSessionDeepLink({ serverId: 'srv-1', sessionName: '  ' })).toBeNull();
+    expect(buildMobileAssistantSessionDeepLink({ serverId: ' srv-1', sessionName: 'deck_a' })).toBeNull();
+    expect(buildMobileAssistantSessionDeepLink({ serverId: 'srv-1', sessionName: 'deck_a ' })).toBeNull();
+    expect(buildMobileAssistantSessionDeepLink({ serverId: 'srv\n1', sessionName: 'deck_a' })).toBeNull();
+    expect(buildMobileAssistantSessionDeepLink({ serverId: 'srv-1', sessionName: '.' })).toBeNull();
+    expect(buildMobileAssistantSessionDeepLink({ serverId: 'srv-1', sessionName: '..' })).toBeNull();
+    expect(buildMobileAssistantSessionDeepLink({ serverId: 'srv-1', sessionName: 'bad\ud800' })).toBeNull();
+    expect(buildMobileAssistantSessionDeepLink({ serverId: 's'.repeat(257), sessionName: 'deck_a' })).toBeNull();
+    expect(buildMobileAssistantSessionDeepLink({ serverId: 'srv-1', sessionName: 'a'.repeat(257) })).toBeNull();
+    expect(buildMobileAssistantSessionDeepLink({ serverId: 's'.repeat(256), sessionName: 'a'.repeat(20) })).toBeTruthy();
+
+    // Allowlist permits only hierarchical imcodes:// and https:// with no implicit trimming.
+    expect(normalizeMobileAssistantDeepLinkUrl('imcodes://session/deck_a?serverId=srv-1')).toBe(
+      'imcodes://session/deck_a?serverId=srv-1',
+    );
+    expect(normalizeMobileAssistantDeepLinkUrl('https://app.im.codes/open?session=deck_a&serverId=srv-1')).toBe(
+      'https://app.im.codes/open?session=deck_a&serverId=srv-1',
+    );
+    for (const bad of [
+      'http://app.im.codes/open?session=deck_a',
+      'https:example.org',
+      'imcodes:session/not-hierarchical',
+      'javascript:alert(1)',
+      'data:text/html,<script>alert(1)</script>',
+      'file:///etc/passwd',
+      'intent://scan/#Intent;scheme=zxing;end',
+      'https://user:pass@app.im.codes/open',
+      'https://@app.im.codes/open',
+      'imcodes://session/a\r\nb',
+      'https://example.org/\r\n',
+      '\nhttps://example.org/',
+      ' https://example.org/',
+      'https://example.org/ ',
+      'imcodes://session/has space',
+      '\r\n',
+      '   ',
+      `https://app.im.codes/${'a'.repeat(MOBILE_ASSISTANT_LIMITS.MAX_URL_CHARS)}`,
+      '',
+    ]) {
+      expect(normalizeMobileAssistantDeepLinkUrl(bad)).toBeNull();
+    }
+
+    // Payload validation accepts valid url, rejects invalid/CRLF url, and allows explicit "" or null clear on update_event.
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.CALENDAR_CREATE_EVENT, {
+      title: 'Sync',
+      startIso: '2026-12-31T09:00:00Z',
+      endIso: '2026-12-31T09:30:00Z',
+      url: 'imcodes://session/deck_a?serverId=srv-1',
+    })).toEqual({
+      ok: true,
+      payload: {
+        title: 'Sync',
+        startIso: '2026-12-31T09:00:00Z',
+        endIso: '2026-12-31T09:30:00Z',
+        url: 'imcodes://session/deck_a?serverId=srv-1',
+      },
+    });
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.CALENDAR_CREATE_EVENT, {
+      title: 'Sync',
+      startIso: '2026-12-31T09:00:00Z',
+      endIso: '2026-12-31T09:30:00Z',
+      url: 'javascript:alert(1)',
+    }).ok).toBe(false);
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.CALENDAR_CREATE_EVENT, {
+      title: 'Sync',
+      startIso: '2026-12-31T09:00:00Z',
+      endIso: '2026-12-31T09:30:00Z',
+      url: 'https://example.org/\r\n',
+    }).ok).toBe(false);
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.CALENDAR_UPDATE_EVENT, {
+      id: 'ev-1',
+      url: 'https://app.im.codes/open?session=deck_b',
+    })).toEqual({
+      ok: true,
+      payload: { id: 'ev-1', url: 'https://app.im.codes/open?session=deck_b' },
+    });
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.CALENDAR_UPDATE_EVENT, {
+      id: 'ev-1',
+      url: '',
+    })).toEqual({
+      ok: true,
+      payload: { id: 'ev-1', url: '' },
+    });
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.CALENDAR_UPDATE_EVENT, {
+      id: 'ev-1',
+      url: null,
+    })).toEqual({
+      ok: true,
+      payload: { id: 'ev-1', url: '' },
+    });
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.CALENDAR_UPDATE_EVENT, {
+      id: 'ev-1',
+      url: '\r\n',
+    }).ok).toBe(false);
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.CALENDAR_UPDATE_EVENT, {
+      id: 'ev-1',
+      url: '   ',
+    }).ok).toBe(false);
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.REMINDERS_CREATE, {
+      title: 'Check deploy',
+      url: 'imcodes://session/deck_a?serverId=srv-1',
+    })).toEqual({
+      ok: true,
+      payload: { title: 'Check deploy', url: 'imcodes://session/deck_a?serverId=srv-1' },
+    });
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.REMINDERS_CREATE, {
+      title: 'Bad url',
+      url: 'file:///tmp/x',
+    }).ok).toBe(false);
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.REMINDERS_CREATE, {
+      title: 'CRLF url',
+      url: '\nhttps://example.org/',
+    }).ok).toBe(false);
+  });
+});

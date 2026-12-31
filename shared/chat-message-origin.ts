@@ -14,9 +14,12 @@
  */
 import { AGENT_DELEGATION_COMPLETION_NOTIFICATION_MARKER } from './agent-delegation.js';
 import { parseDelegationProtocolMessage } from './agent-delegation-markers.js';
+import { AUTOMATION_WEBHOOK_SOURCE, AUTOMATION_WEBHOOK_TRIGGER_TAG } from './automation-webhook-providers.js';
 import { CRON_CONTROL_PROTOCOL, CRON_RUN_TIMELINE } from './cron-types.js';
 import { parseCollabInboundMessage } from './cross-server-collab-markers.js';
 import { parseQuickCollabInboundMessage } from './quick-collab-agents.js';
+
+const WEBHOOK_TRIGGER_LEADING_RE = new RegExp(`^<${AUTOMATION_WEBHOOK_TRIGGER_TAG}(?:\\s|>|/)`, 'i');
 
 export const CHAT_MESSAGE_ORIGINS = {
   /** Typed by the human (web, mobile, voice, resend). */
@@ -59,6 +62,8 @@ export function classifyUserMessageOrigin(payload: Record<string, unknown> | und
   }
   if (payload[CRON_RUN_TIMELINE.PAYLOAD_KEY] !== undefined) return CHAT_MESSAGE_ORIGINS.SYSTEM;
   if (text.trimStart().startsWith(CRON_CONTROL_PROTOCOL.OPEN_TAG)) return CHAT_MESSAGE_ORIGINS.SYSTEM;
+  if (payload.externalEventSource === AUTOMATION_WEBHOOK_SOURCE) return CHAT_MESSAGE_ORIGINS.SYSTEM;
+  if (WEBHOOK_TRIGGER_LEADING_RE.test(text.trimStart())) return CHAT_MESSAGE_ORIGINS.SYSTEM;
   if (typeof payload[USER_MESSAGE_ORIGIN_FIELDS.P2P_RUN_ID] === 'string') return CHAT_MESSAGE_ORIGINS.SYSTEM;
   return CHAT_MESSAGE_ORIGINS.USER;
 }

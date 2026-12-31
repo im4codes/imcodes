@@ -4,7 +4,9 @@ import { createPortal } from 'preact/compat';
 import { useTranslation } from 'react-i18next';
 import type { RemoteDesktopWallHost } from '../api/remote-desktop-wall.js';
 import { REMOTE_DESKTOP_CLIENT_ERROR, type RemoteDesktopSnapshot } from '../remote-desktop-client.js';
-import type { RemoteDesktopConnectionManager } from '../remote-desktop-connection-manager.js';
+import { remoteDesktopHostKey, type RemoteDesktopConnectionManager } from '../remote-desktop-connection-manager.js';
+import { liveControlFleetRegistry } from '../lib/live-control/fleet-registry.js';
+import { liveControlSessionHub, useLiveTargetHighlight } from '../lib/live-control/session-hub.js';
 import { remoteDesktopDisplayName } from '../remote-desktop-display-name.js';
 import {
   cssLayoutViewportSize,
@@ -24,6 +26,7 @@ const FRESH_FRAME_MS = 3_000;
 
 export interface RemoteDesktopWallTileProps {
   host: RemoteDesktopWallHost;
+  slot?: number;
   manager: RemoteDesktopConnectionManager;
   wallVisible: boolean;
   pressurePaused?: boolean;
@@ -35,6 +38,7 @@ export interface RemoteDesktopWallTileProps {
 
 export function RemoteDesktopWallTile({
   host,
+  slot,
   manager,
   wallVisible,
   pressurePaused = false,
@@ -47,6 +51,8 @@ export function RemoteDesktopWallTile({
   const presentationRef = useRef<object>({});
   const tileRef = useRef<HTMLElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
+  const hostKey = remoteDesktopHostKey(host);
+  const liveHighlight = useLiveTargetHighlight(hostKey);
   const subscriptionKey = `${host.remoteDesktopHostId?.trim() || ''}\0${host.serverId.trim()}`;
   const activeSubscriptionRef = useRef({ key: subscriptionKey, manager });
   activeSubscriptionRef.current = { key: subscriptionKey, manager };
@@ -139,6 +145,22 @@ export function RemoteDesktopWallTile({
     void connection.start();
     return unsubscribe;
   }, [host.remoteDesktopHostId, host.serverId, manager, subscriptionKey]);
+
+  useEffect(() => liveControlFleetRegistry.registerWallTarget({
+    hostKey,
+    serverId: host.serverId,
+    nodeId: host.nodeId,
+    accountUserId: host.accountUserId ?? null,
+    displayName: host.displayName,
+    os: host.os ?? null,
+    online: snapshot.state !== REMOTE_DESKTOP_STATE.FAILED && snapshot.state !== REMOTE_DESKTOP_STATE.STOPPED,
+    canView: true,
+    canExecute: true,
+    slot,
+    controlMode: 'hybrid',
+    getVideoElement: () => videoRef.current,
+    getConnection: () => manager.presentation(host, presentationRef.current),
+  }), [host.accountUserId, host.displayName, host.nodeId, host.os, host.serverId, hostKey, manager, slot, snapshot.state]);
 
   useEffect(() => {
     onRetryableChange?.(host.hostId, retryable);
@@ -334,11 +356,13 @@ export function RemoteDesktopWallTile({
         ref={tileRef}
         class="remote-desktop-wall-tile"
         data-health={health}
+        data-live-highlight={liveHighlight.highlight}
         data-presentation-priority={paused ? 'paused' : 'visible-wall'}
         data-route={snapshot.route ?? 'pending'}
         data-size-tier={sizeTier}
         onContextMenu={(event) => {
           event.preventDefault();
+          liveControlSessionHub.preemptTarget(hostKey);
           openContextMenu(event.clientX, event.clientY);
         }}
       >
@@ -349,12 +373,20 @@ export function RemoteDesktopWallTile({
         >
           <span>{host.displayName}</span>
         </div>
+        {liveHighlight.highlight !== 'idle' && (
+          <span class={`live-control-tile-badge is-${liveHighlight.highlight}`} aria-hidden="true">
+            {slot ? `#${slot} ` : ''}{t(`live_control.highlight_${liveHighlight.highlight}`)}
+          </span>
+        )}
         <button
           type="button"
           class="remote-desktop-wall-picture"
           aria-label={t('remote_desktop.wall_open_host', { machine: host.displayName })}
           aria-haspopup="menu"
-          onClick={() => onOpen(host)}
+          onClick={() => {
+            liveControlSessionHub.preemptTarget(hostKey);
+            onOpen(host);
+          }}
           onKeyDown={(event) => {
             if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
               event.preventDefault();

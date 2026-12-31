@@ -7,6 +7,7 @@ const DELIVERABLE_ACTION_NOTICE_EVENT = 'imcodes:deliverable-action-notice';
 
 const PENDING_REQUEST_TTL_MS = 30_000;
 
+const SOURCE_JUMP_REQUEST_PREFIX = 'djump_';
 let nextNavRequestSeq = 1;
 function createNavRequestId(prefix: string): string {
   return `${prefix}_${Date.now()}_${nextNavRequestSeq++}`;
@@ -19,10 +20,18 @@ export interface DeliverableSourceJumpRequest {
   sessionName: string;
   eventId?: string | null;
   eventTs?: number | null;
+  /** Optional secondary anchor tried when primary eventId is missing or unrenderable. */
+  fallbackEventId?: string | null;
+  /** Timestamp strictly paired with fallbackEventId (or secondary timestamp fallback). */
+  fallbackEventTs?: number | null;
+  /** When true, missing exact eventIds degrade to fallback anchor and nearest visible message by timestamp. */
+  allowTimestampFallback?: boolean;
   sourceSessionName?: string | null;
   deliverableId?: string;
   source?: DeliverableSource;
   recordCreatedAt?: number;
+  /** When true, only ChatView consumes the anchor locate; App-level deliverable navigation skips it. */
+  chatLocateOnly?: boolean;
 }
 
 export interface DeliverableSessionTarget {
@@ -91,6 +100,7 @@ export interface DeliverableActionNoticeDetail {
 }
 
 let pendingSourceJump: DeliverableSourceJumpRequest | null = null;
+let latestSourceJumpRequestId: string | null = null;
 let pendingOpenRemote: DeliverableOpenRemoteRequest | null = null;
 
 function isExpired(createdAt: number): boolean {
@@ -140,6 +150,7 @@ export function requestDeliverableSourceJump(
     createdAt: Date.now(),
   };
   pendingSourceJump = full;
+  latestSourceJumpRequestId = full.requestId;
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent<DeliverableSourceJumpRequest>(DELIVERABLE_SOURCE_JUMP_EVENT, {
       detail: full,
@@ -165,6 +176,11 @@ export function clearPendingDeliverableSourceJump(eventIdOrRequestId: string | n
   ) {
     pendingSourceJump = null;
   }
+}
+
+export function isLatestDeliverableSourceJumpRequest(requestId: string | null | undefined): boolean {
+  if (!requestId || !requestId.startsWith(`${SOURCE_JUMP_REQUEST_PREFIX}`)) return true;
+  return latestSourceJumpRequestId === null || requestId === latestSourceJumpRequestId;
 }
 
 export function subscribeDeliverableSourceJump(
@@ -237,6 +253,7 @@ export function subscribeDeliverableOpenRemote(
 
 export function __resetDeliverableNavigationForTests(): void {
   pendingSourceJump = null;
+  latestSourceJumpRequestId = null;
   pendingOpenRemote = null;
 }
 

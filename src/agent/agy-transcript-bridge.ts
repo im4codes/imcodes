@@ -5,6 +5,7 @@ import { StringDecoder } from 'node:string_decoder';
 
 export interface AgyTranscriptRow {
   step_index: number; type: string; status: string; source?: string; content?: string; model?: string;
+  error?: string; error_code?: number; created_at?: string;
   tool_calls?: Array<{ name?: string; args?: unknown }>;
   input_tokens?: number; output_tokens?: number; cache_read_tokens?: number;
 }
@@ -108,6 +109,18 @@ export function isAgyTranscriptCancelStatus(rowStatus?: string): boolean {
   return normalized === 'CANCELLED'
     || normalized === 'CANCELED'
     || normalized === 'INTERRUPTED';
+}
+
+const AGY_STREAM_IDLE_TIMEOUT_RE = /\b(?:stream idle timeout|context deadline exceeded)\b/i;
+
+export function getAgyTranscriptErrorText(row: AgyTranscriptRow): string | undefined {
+  if (typeof row.error === 'string' && row.error.trim()) return row.error.trim();
+  if (typeof row.content === 'string' && row.content.trim()) return row.content.trim();
+  return undefined;
+}
+
+export function isAgyStreamIdleTimeoutError(text?: string): boolean {
+  return typeof text === 'string' && AGY_STREAM_IDLE_TIMEOUT_RE.test(text);
 }
 
 export function isAgyTranscriptFailureStatus(rowStatus?: string): boolean {
@@ -467,10 +480,10 @@ export class AgyTranscriptBridge {
               continue;
             }
           }
-          const allowTerminalErrorOrCancel = (
-            row.type === 'SYSTEM_ERROR'
-            || row.type === 'GENERIC'
-          ) && isAgyTranscriptFailureStatus(normalizedStatus);
+          const allowTerminalErrorOrCancel = row.type === 'ERROR_MESSAGE' || (
+            (row.type === 'SYSTEM_ERROR' || row.type === 'GENERIC')
+            && isAgyTranscriptFailureStatus(normalizedStatus)
+          );
           const allowRunningBackgroundTask = row.type === 'GENERIC'
             && normalizedStatus === 'RUNNING'
             && BACKGROUND_TASK_RUNNING_RE.test(row.content ?? '');

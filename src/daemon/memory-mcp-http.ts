@@ -16,6 +16,8 @@ import {
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
 import { MCP_TOOL_CATALOG_MODES, parseMcpToolCatalogMode } from '../../shared/mcp-tool-discovery.js';
 import { getSession, type SessionRecord } from '../store/session-store.js';
+import { getTransportRuntime } from '../agent/session-manager.js';
+import { resolveSessionUserTriggeredTurn } from './session-user-trigger-state.js';
 import { createMemoryMcpServer, mergeDefaultToolDeps } from './memory-mcp-server.js';
 import type { McpRuntimeCaller } from './memory-mcp-caller.js';
 import {
@@ -478,6 +480,11 @@ export function createMemoryMcpHttpHandler(options: MemoryMcpHttpHandlerOptions)
               };
             },
           }),
+          recentTopicUserTriggeredTurn: async () => {
+            const current = verifyBoundConnection();
+            if (!current) return false;
+            return resolveSessionUserTriggeredTurn(current.name, getTransportRuntime(current.name));
+          },
         },
         resourceOwner,
         {

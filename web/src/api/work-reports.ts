@@ -45,6 +45,7 @@ function appendFilterParams(query: URLSearchParams, filter?: WorkReportListFilte
   if (trimmedQ) query.set('q', trimmedQ);
   if (filter.category) query.set('category', filter.category);
   if (filter.outcome) query.set('outcome', filter.outcome);
+  if (filter.doneOnly) query.set('doneOnly', 'true');
   if (filter.reviewStatus) query.set('reviewStatus', filter.reviewStatus);
   if (filter.sourceKind) query.set('sourceKind', filter.sourceKind);
   if (filter.serverId) query.set('serverId', filter.serverId);

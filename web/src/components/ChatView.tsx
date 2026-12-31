@@ -7,6 +7,14 @@ import {
   SDK_AGENTS_AUTO_OPEN_DELAY_MS,
   type SdkAgentsAutoOpenState,
 } from '../timeline/sdk-agents-panel-stability.js';
+import {
+  computeRawSourceRevealLimit,
+  computeRevealRenderItemLimit,
+  createFallbackLocateState,
+  decideFallbackLocateAction,
+  viewItemMatchesEventId,
+  type FallbackLocateState,
+} from '../timeline/locate-anchor.js';
 import { isHoverPreviewSuppressed, onHoverPreviewSuppressed } from '../hover-preview-gate.js';
 import { scheduleAfterForegroundPaint } from '../app-resume-refresh.js';
 import { itemKeysUnchanged, snapshotItemKeys, type ItemKeySnapshot } from './chat-view-item-keys.js';
@@ -91,10 +99,17 @@ import { h, type ComponentChildren } from 'preact';
 import { useEffect, useLayoutEffect, useRef, useState, useMemo, useCallback, useContext } from 'preact/hooks';
 import {
   AskQuestionDismissContext,
+  findAskQuestionResolvedRecord,
   getPendingQuestionClosureDisposition,
-  getPendingQuestionKey,
+  getPendingQuestionMapValue,
   hasPendingQuestionIdentity,
+  resolveAskQuestionDismissalForServer,
 } from '../ask-question-dismiss.js';
+import {
+  collectSeenContextSubmittedAskIds,
+  mergeSubmittedAskAnswersAcrossHistory,
+  resolveHistoricalAskAnswerMap,
+} from '../timeline/ask-question-view-helpers.js';
 import { useCoalescedFrame } from '../hooks/useCoalescedFrame.js';
 import { memo, createPortal } from 'preact/compat';
 import { useTranslation } from 'react-i18next';
@@ -149,9 +164,10 @@ import { parseQuickCollabInboundMessage } from '@shared/quick-collab-agents.js';
 import { CHAT_MESSAGE_ORIGINS, classifyUserMessageOrigin } from '@shared/chat-message-origin.js';
 import { CollabMessageCard } from './CollabMessageCard.js';
 import { QuickCollabInboundCard } from './QuickCollabInboundCard.js';
-import { formatChatDateTime, resolveI18nLocale } from '../util/chat-datetime.js';
+import { formatChatDateTime, formatChatMediumDateTime, formatChatMonthDayTime, resolveI18nLocale } from '../util/chat-datetime.js';
+import { ChatVisibilityContext, createMessageImagePathMatcher } from '../util/chat-visibility-context.js';
+import { isConstrainedMobileRuntime } from '../native-platform.js';
 import { renderedUserMessageExceedsLineLimit, useMessageLineFold } from '../util/message-fold.js';
-import { findTaggedAttachmentCloseParen } from '../tagged-attachment.js';
 import { extractQuoteSummaryLine, splitLeadingUserQuotes } from '../user-quoted-message.js';
 export { formatChatDateTime, renderedUserMessageExceedsLineLimit };
 import { TIMELINE_DELETE_ERROR_CODES } from '@shared/timeline-protocol.js';
@@ -212,12 +228,8 @@ import {
 } from './ChatLocalImagePreview.js';
 import { HtmlFullscreenPreview, openHtmlPreviewInNewWindow, type HtmlFullscreenPreviewState } from './HtmlFullscreenPreview.js';
 import {
-  chatPathHasFileExtension,
   findNonLocalReferenceRanges,
-  hasExplicitLocalPathPrefix,
   isImagePreviewPath,
-  isKnownBareFilename,
-  isLikelyDomainPath,
   isLocalChatPath,
   renderChatPathActions,
   renderQuickCollabRefAction,
@@ -228,6 +240,11 @@ import {
   type ChatPathDownloadHandler,
   type ChatRemoteDesktopActionLabels,
 } from '../chat-path-actions.js';
+import {
+  extractTaggedAttachmentSpans,
+  findPlainTextPathMatches,
+  isCompactBadgePath,
+} from '../util/chat-plain-path-matcher.js';
 import {
   QUICK_COLLAB_SEND_STATUS,
   QUICK_COLLAB_TIMELINE_EVENTS,
@@ -244,6 +261,14 @@ import {
 } from '@shared/quick-collab-votes.js';
 import { QuickCollabVoteCard } from './QuickCollabVoteCard.js';
 import { setQuickCollabVoteUpdate } from '../stores/quick-collab-vote-store.js';
+import {
+  QUICK_COLLAB_ADD_APPROVAL_TIMELINE_EVENT,
+  QUICK_COLLAB_ADD_APPROVAL_WS_MSG,
+  hasRenderableQuickCollabAddApprovalPayload,
+  type QuickCollabAddApprovalUpdatedFrame,
+} from '@shared/quick-collab-approvals.js';
+import { QuickCollabAddApprovalCard } from './QuickCollabAddApprovalCard.js';
+import { setQuickCollabAddApprovalUpdate } from '../stores/quick-collab-add-approval-store.js';
 import { closeQuickCollabThread } from '../api/quick-collab.js';
 import {
   markQuickCollabThreadClosed,
@@ -253,8 +278,6 @@ import { resolveDeliverableRevealPaths } from '../util/deliverable-file-reveal.j
 import {
   DELIVERABLE_ITEM_KINDS,
   DELIVERABLE_SOURCES,
-  classifyDeliverableMediaCategory,
-  computeDeliverableSingleDedupKey,
   isSafeDeliverableUrl,
   type DeliverableItem,
   type DeliverableRecord,
@@ -270,6 +293,7 @@ import {
 } from '../deliverable-capsule-matching.js';
 import {
   clearPendingDeliverableSourceJump,
+  isLatestDeliverableSourceJumpRequest,
   peekPendingDeliverableSourceJump,
   requestDeliverableOpenRemote,
   requestDeliverableSourceJump,
@@ -277,7 +301,7 @@ import {
   subscribeDeliverableActionNotice,
   subscribeDeliverableSourceJump,
 } from '../deliverable-navigation.js';
-import { inspectLocalPathMetadata } from '../util/deliverable-file-download.js';
+import { toggleDeliverableBookmarkFromMessage } from '../util/deliverable-bookmark-toggle.js';
 import {
   formatDeliverableItemQuote,
   formatDeliverableQuote,
@@ -442,7 +466,7 @@ interface Props {
   onLoadMessageContext?: (
     eventId: string | null,
     eventTs: number,
-    options?: { shouldCommit?: () => boolean },
+    options?: { shouldCommit?: () => boolean; allowTimestampFallback?: boolean },
   ) => Promise<boolean>;
   /** Proven contiguous timestamp ranges when disjoint context windows have been merged. */
   loadedTimelineRanges?: readonly LoadedTimelineRange[];
@@ -471,8 +495,8 @@ function parseMessagePinPreviewMode(raw: unknown): MessagePinPreviewMode | null 
 }
 
 /**
- * Invokes an upstream inline answer handler, forwarding `eventId` whenever `toolUseId` is empty
- * while preserving the legacy 2-argument `(toolUseId, answer)` call shape for non-empty IDs.
+ * Invokes an upstream inline answer handler, always forwarding a non-empty `eventId`
+ * so dual-ID `(toolUseId, eventId)` submissions preserve exact question identity.
  */
 function forwardAskAnswer(
   onAskAnswer: (toolUseId: string, answer: string, eventId?: string) => boolean | void,
@@ -481,7 +505,7 @@ function forwardAskAnswer(
   eventId?: string,
 ): boolean | void {
   const trimmedEventId = typeof eventId === 'string' ? eventId.trim() : '';
-  return toolUseId.trim().length === 0 && trimmedEventId.length > 0
+  return trimmedEventId.length > 0
     ? onAskAnswer(toolUseId, answer, trimmedEventId)
     : onAskAnswer(toolUseId, answer);
 }
@@ -608,7 +632,7 @@ function formatMemoryContextScore(score: number | undefined): string | null {
 
 function formatMemoryContextTimestamp(ts: number | undefined, locale?: string): string | null {
   if (typeof ts !== 'number' || !Number.isFinite(ts)) return null;
-  return new Date(ts).toLocaleString(locale, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  return formatChatMonthDayTime(ts, locale);
 }
 
 const PINNED_MEMORY_SUMMARY_PREVIEW_MAX = 240;
@@ -1304,6 +1328,7 @@ function isVisibleChatTimelineEvent(event: TimelineEvent, showToolCalls: boolean
     event.type !== 'terminal.snapshot' &&
     (event.type !== 'session.state' || isVisibleSessionStatePayload(event.payload)) &&
     (event.type !== QUICK_COLLAB_VOTE_TIMELINE_EVENT || hasRenderableQuickCollabVotePayload(event.payload)) &&
+    (event.type !== QUICK_COLLAB_ADD_APPROVAL_TIMELINE_EVENT || hasRenderableQuickCollabAddApprovalPayload(event.payload)) &&
     (showToolCalls || !TOOL_LIKE_EVENT_TYPES.has(event.type) || isAskQuestionToolCallEvent(event))
   );
 }
@@ -1380,6 +1405,39 @@ function sameViewItem(left: ViewItem, right: ViewItem): boolean {
     return a.every((value, index) => value === b[index]);
   });
 }
+const INCREMENTAL_VIEW_ITEM_CACHE_LIMIT = 4096;
+const INCREMENTAL_VIEW_ITEM_MOBILE_CACHE_LIMIT = 512;
+const HIDDEN_UNMEASURED_TAIL_WINDOW = 12;
+
+export function trimIncrementalViewItemCache(maxEntries: number): void {
+  const limit = Math.max(0, Math.floor(maxEntries));
+  while (incrementalViewItemCache.size > limit) {
+    const first = incrementalViewItemCache.keys().next().value;
+    if (first === undefined) break;
+    incrementalViewItemCache.delete(first);
+  }
+}
+
+export function __getIncrementalViewModelCacheSizeForTests(): number {
+  return incrementalViewItemCache.size;
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('imcodes:background-trim', () => {
+    if (isConstrainedMobileRuntime()) trimIncrementalViewItemCache(256);
+  });
+  window.addEventListener('imcodes:memory-warning', () => {
+    if (isConstrainedMobileRuntime()) trimIncrementalViewItemCache(0);
+  });
+}
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden' && isConstrainedMobileRuntime()) {
+      trimIncrementalViewItemCache(256);
+    }
+  });
+}
+
 function stabilizeViewItems(items: ViewItem[]): ViewItem[] {
   const next = items.map((item) => {
     const cached = incrementalViewItemCache.get(item.key);
@@ -1387,11 +1445,11 @@ function stabilizeViewItems(items: ViewItem[]): ViewItem[] {
     incrementalViewItemCache.set(item.key, item);
     return item;
   });
-  while (incrementalViewItemCache.size > 4096) {
-    const first = incrementalViewItemCache.keys().next().value;
-    if (first === undefined) break;
-    incrementalViewItemCache.delete(first);
-  }
+  trimIncrementalViewItemCache(
+    isConstrainedMobileRuntime()
+      ? INCREMENTAL_VIEW_ITEM_MOBILE_CACHE_LIMIT
+      : INCREMENTAL_VIEW_ITEM_CACHE_LIMIT,
+  );
   return next;
 }
 
@@ -3000,16 +3058,17 @@ export function __computeVirtualChatRevealScrollTopForTests(
 
 /** Tail size required to include an event-backed presentation item. */
 export function __computeRevealRenderItemLimitForTests(
-  items: ReadonlyArray<{ key: string; event?: { eventId: string }; eventIds?: readonly string[] }>,
+  items: ReadonlyArray<{
+    key: string;
+    event?: { eventId: string };
+    eventIds?: readonly string[];
+    toolEvents?: readonly { eventId: string }[];
+    linkedEvents?: readonly { eventId: string }[];
+  }>,
   eventId: string,
   currentLimit: number,
 ): number {
-  const index = items.findIndex((item) => (
-    item.key === eventId
-    || item.event?.eventId === eventId
-    || item.eventIds?.includes(eventId)
-  ));
-  return index < 0 ? currentLimit : Math.max(currentLimit, items.length - index);
+  return computeRevealRenderItemLimit(items, eventId, currentLimit);
 }
 
 interface VirtualizedViewItemsProps {
@@ -3017,6 +3076,8 @@ interface VirtualizedViewItemsProps {
   contentRevision?: string;
   scrollRef: { current: HTMLDivElement | null };
   enabled: boolean;
+  /** False when the pane is hidden (e.g. keepAlive display:none); caps unmeasured render to a small tail window. */
+  visible?: boolean;
   /** A pinned/search target that must be mounted before its caller locates it. */
   revealKey?: string;
   /**
@@ -3080,7 +3141,7 @@ const VIRTUAL_ESTIMATE_MIN_SAMPLES = 6;
  * remains the owner of follow/anchor policy and therefore streaming and history
  * prepend semantics stay unchanged.
  */
-function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, revealKey, onMeasuredLayout, absorbTopShiftRef, onTopOffsetReconciled, resetKey, isFollowing, canPassivePin, onProgrammaticScroll, isTouchInteracting, isTouchMomentumActive, onTouchMomentumEnd, onResolveReaderAnchor, flushNegativeBiasRef, onRowsRendered, syncScrollPositionRef, onBeforeViewportAnchorCapture, isLocateSmoothActive, renderItem }: VirtualizedViewItemsProps) {
+function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, visible = true, revealKey, onMeasuredLayout, absorbTopShiftRef, onTopOffsetReconciled, resetKey, isFollowing, canPassivePin, onProgrammaticScroll, isTouchInteracting, isTouchMomentumActive, onTouchMomentumEnd, onResolveReaderAnchor, flushNegativeBiasRef, onRowsRendered, syncScrollPositionRef, onBeforeViewportAnchorCapture, isLocateSmoothActive, renderItem }: VirtualizedViewItemsProps) {
   const heightsRef = useRef(new Map<string, number>());
   const [layoutVersion, setLayoutVersion] = useState(0);
   const [scrollRenderVersion, setScrollRenderVersion] = useState(0);
@@ -4353,9 +4414,12 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
       pendingPrependBiasRef.current = false;
     }
     const shortTopStyle = topOffsetStyle(biasRef.current);
+    const fallbackItems = (viewportRef.current <= 0 && !visible && items.length > 24)
+      ? items.slice(-HIDDEN_UNMEASURED_TAIL_WINDOW)
+      : items;
     return <>
       <div key="__virtual_top_spacer" aria-hidden="true" data-virtual-spacer="true" ref={topSpacerElRef} style={{ height: `${shortTopStyle.height}px`, marginTop: `${shortTopStyle.marginTop}px`, flexShrink: 0 }} />
-      {items.map(renderIsolatedItem)}
+      {fallbackItems.map(renderIsolatedItem)}
     </>;
   }
   // Keep the arithmetic local and deterministic; no O(n) DOM work occurs.
@@ -4543,10 +4607,15 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     return next;
   }, [sessionId, events]);
   const askQuestionDismissal = useContext(AskQuestionDismissContext);
-  const scopedDismissal = askQuestionDismissal?.serverId === serverId ? askQuestionDismissal : null;
+  const scopedDismissal = resolveAskQuestionDismissalForServer(
+    askQuestionDismissal,
+    serverId,
+    resolvedAccountUserId,
+  );
   const closedQuestions = scopedDismissal?.closedQuestions;
   const contextSubmittedAnswers = scopedDismissal?.submittedAnswers;
   const authoritativeQuestions = scopedDismissal?.authoritativeQuestions;
+  const resolvedAskRecords = scopedDismissal?.resolvedRecords;
   const askScopeKey = `${serverId ?? ''}\0${sessionId ?? ''}`;
   const starterSkipScopeKey = sessionId
     ? buildPaneSessionKey(serverId, sessionId, resolvedExternalRelayOrigin)
@@ -4557,7 +4626,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     markChatStarterSkipped(starterSkipScopeKey);
     setStarterSkipTick((n) => (n + 1) % 1_000_000);
   }, [starterSkipScopeKey]);
-  const seenContextSubmittedRef = useRef(new Map<string, { eventId?: string; toolUseId?: string }>());
+  const seenContextSubmittedRef = useRef(new Map<string, { sessionName: string; eventId?: string; toolUseId?: string }>());
   const [submittedAskState, setSubmittedAskState] = useState<{ scopeKey: string; answers: Record<string, string> }>(() => ({
     scopeKey: askScopeKey,
     answers: {},
@@ -4574,7 +4643,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       const base = prev.scopeKey === askScopeKey ? prev.answers : {};
       const next = { ...base };
       if (eventId) next[eventId] = answer;
-      if (toolUseId) next[toolUseId] = answer;
+      else if (toolUseId) next[toolUseId] = answer;
       return { scopeKey: askScopeKey, answers: next };
     });
   }, [askScopeKey]);
@@ -4713,15 +4782,21 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     requestId?: string;
     eventId?: string | null;
     eventTs?: number | null;
+    fallbackEventId?: string | null;
+    fallbackEventTs?: number | null;
+    allowTimestampFallback?: boolean;
     record?: DeliverableRecord;
     deliverableId?: string;
     source?: DeliverableRecord['source'];
     recordCreatedAt?: number;
   } | null>(null);
+  const pendingDeliverableLocateRef = useRef(pendingDeliverableLocate);
+  pendingDeliverableLocateRef.current = pendingDeliverableLocate;
   const [tsLocateRevision, setTsLocateRevision] = useState(0);
   const nextLocalDeliverableLocateIdRef = useRef(1);
   const mountedRef = useRef(true);
   const activeLocateScopeRef = useRef<{ requestId: string; sessionScope: string } | null>(null);
+  const fallbackLocateStateRef = useRef<FallbackLocateState | null>(null);
   const tsLocateLoadAttemptRef = useRef<{
     requestId: string;
     sessionScope: string;
@@ -4733,6 +4808,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     return () => {
       mountedRef.current = false;
       activeLocateScopeRef.current = null;
+      fallbackLocateStateRef.current = null;
       tsLocateLoadAttemptRef.current = null;
     };
   }, []);
@@ -4741,7 +4817,9 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     setFocusDeliverableId(null);
     setDeliverableActionNotice(null);
     setPendingDeliverableLocate(null);
+    pendingDeliverableLocateRef.current = null;
     activeLocateScopeRef.current = null;
+    fallbackLocateStateRef.current = null;
     tsLocateLoadAttemptRef.current = null;
   }, [sessionId, serverId]);
   const deliverableRefreshSignal = useMemo(() => {
@@ -5099,6 +5177,18 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         }
         return;
       }
+      if ((msg as { type?: unknown }).type === QUICK_COLLAB_ADD_APPROVAL_WS_MSG) {
+        if (!resolvedAccountReady) return;
+        const approval = (msg as unknown as Partial<QuickCollabAddApprovalUpdatedFrame>).approval;
+        if (approval && typeof approval.id === 'string') {
+          setQuickCollabAddApprovalUpdate(approval, {
+            serverId: serverId ?? approval.hostServerId,
+            relayOrigin: resolvedExternalRelayOrigin,
+            accountUserId: resolvedAccountUserId ?? null,
+          });
+        }
+        return;
+      }
       if (msg.type !== 'fs.read_response') return;
       setHtmlFullscreenPreview((current) => {
         if (!current || current.status !== 'loading' || current.requestId !== msg.requestId) return current;
@@ -5112,7 +5202,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         return openHtmlPreviewInNewWindow(next) ? null : next;
       });
     });
-  }, [normalizedPropRelayOrigin, serverId, t, ws]);
+  }, [normalizedPropRelayOrigin, resolvedAccountReady, resolvedAccountUserId, resolvedExternalRelayOrigin, serverId, t, ws]);
 
   const handleUrlClick = useCallback((url: string) => {
     setCopiedExternalUrl(null);
@@ -5339,6 +5429,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   useEffect(() => {
     const cacheScope = imageCacheScope;
     const onForegroundResume = () => {
+      if (!visible) return;
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       const now = Date.now();
       if (now - lastResumeImageRevalidateAtRef.current < 1_500) return;
@@ -5365,7 +5456,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         window.removeEventListener('pageshow', onForegroundResume);
       }
     };
-  }, [handleImagePreview, imageCacheScope]);
+  }, [handleImagePreview, imageCacheScope, visible]);
 
   // Clean up only the departing scope's upload grace timers on scope switch or unmount,
   // never wiping timers freshly registered by child effects in the active scope.
@@ -5463,9 +5554,9 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       const attachmentPaths = ev.type === 'user.message' ? extractAttachmentPaths(payload) : [];
       if (subscribedPaths.length > 0 && (isStreamingCompletion || ev.type === 'assistant.text' || ev.type === 'user.message')) {
         const text = typeof payload?.text === 'string' ? payload.text : '';
+        const matchesMessageText = createMessageImagePathMatcher(text);
         for (const candidate of subscribedPaths) {
-          const base = candidate.split(/[/\\]/).pop() || candidate;
-          const matchesText = text.length > 0 && (text.includes(candidate) || (base.length >= 3 && text.includes(base)));
+          const matchesText = matchesMessageText(candidate);
           const matchesAttachment = attachmentPaths.includes(candidate);
           if (!matchesText && !matchesAttachment) continue;
           if (ev.type === 'user.message') {
@@ -5560,10 +5651,12 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       priorPaths.add(candidate);
     }
 
-    for (const targetPath of toRevalidate) {
-      void handleImagePreview.revalidate?.(targetPath, { force: true });
+    if (visible) {
+      for (const targetPath of toRevalidate) {
+        void handleImagePreview.revalidate?.(targetPath, { force: true });
+      }
     }
-  }, [attachmentPreviewScope, events, handleImagePreview, imageCacheScope]);
+  }, [attachmentPreviewScope, events, handleImagePreview, imageCacheScope, visible]);
 
   const handleDownload = useCallback<ChatPathDownloadHandler>(async (path: string) => {
     if (!serverId || !ws) throw new Error(t('upload.daemon_offline'));
@@ -5995,49 +6088,43 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   );
   const viewItems = derivedTail.items;
   const windowEvents = derivedTail.windowEvents;
+  const prevMergedSubmittedAskAnswersRef = useRef<Readonly<Record<string, string>> | null>(null);
   const mergedSubmittedAskAnswers = useMemo(() => {
-    if (!contextSubmittedAnswers || contextSubmittedAnswers.size === 0) return submittedAskAnswers;
-    let next: Record<string, string> | null = null;
-    for (const ev of windowEvents) {
-      if (ev.hidden || (ev.type !== 'ask.question' && ev.type !== 'tool.call')) continue;
-      const tid = resolveAskQuestionEventToolUseId(ev);
-      const cardKey = getPendingQuestionKey(ev.sessionId || sessionId || '', tid, ev.eventId);
-      const contextAnswer = contextSubmittedAnswers.get(cardKey);
-      if (!contextAnswer) continue;
-      const isAuthoritative = Boolean(authoritativeQuestions?.has(cardKey));
-      if (!next) next = { ...submittedAskAnswers };
-      if (ev.eventId && (!next[ev.eventId] || (isAuthoritative && next[ev.eventId] !== contextAnswer))) {
-        next[ev.eventId] = contextAnswer;
-      }
-      if (tid && (!next[tid] || (isAuthoritative && next[tid] !== contextAnswer))) {
-        next[tid] = contextAnswer;
-      }
-    }
-    return next ?? submittedAskAnswers;
-  }, [windowEvents, submittedAskAnswers, contextSubmittedAnswers, authoritativeQuestions, sessionId]);
+    const next = mergeSubmittedAskAnswersAcrossHistory(
+      windowEvents,
+      historySignals,
+      submittedAskAnswers,
+      contextSubmittedAnswers,
+      authoritativeQuestions,
+      sessionId,
+      resolvedAskRecords,
+      prevMergedSubmittedAskAnswersRef.current,
+    );
+    prevMergedSubmittedAskAnswersRef.current = next;
+    return next;
+  }, [windowEvents, historySignals.pendingAsyncAskEntries, historySignals.trailingAskEvent, submittedAskAnswers, contextSubmittedAnswers, authoritativeQuestions, sessionId, resolvedAskRecords]);
   useEffect(() => {
     if (!scopedDismissal) {
       seenContextSubmittedRef.current.clear();
       return;
     }
     const seen = seenContextSubmittedRef.current;
-    for (const ev of windowEvents) {
-      if (ev.hidden || (ev.type !== 'ask.question' && ev.type !== 'tool.call')) continue;
-      const tid = resolveAskQuestionEventToolUseId(ev);
-      const cardKey = getPendingQuestionKey(ev.sessionId || sessionId || '', tid, ev.eventId);
-      if (contextSubmittedAnswers?.has(cardKey)) {
-        seen.set(cardKey, {
-          ...(ev.eventId ? { eventId: ev.eventId } : {}),
-          ...(tid ? { toolUseId: tid } : {}),
-        });
-      }
+    for (const entry of collectSeenContextSubmittedAskIds(windowEvents, historySignals, contextSubmittedAnswers, sessionId, resolvedAskRecords)) {
+      seen.set(entry.cardKey, {
+        sessionName: entry.sessionName,
+        ...(entry.eventId ? { eventId: entry.eventId } : {}),
+        ...(entry.toolUseId ? { toolUseId: entry.toolUseId } : {}),
+      });
     }
     const idsToClear: string[] = [];
     for (const [cardKey, ids] of [...seen.entries()]) {
-      if (!contextSubmittedAnswers?.has(cardKey)) {
+      const stillPresent = resolvedAskRecords
+        ? Boolean(findAskQuestionResolvedRecord(resolvedAskRecords, ids.sessionName, ids.toolUseId ?? '', ids.eventId)?.answer)
+        : getPendingQuestionMapValue(contextSubmittedAnswers, ids.sessionName, ids.toolUseId ?? '', ids.eventId) !== undefined;
+      if (!stillPresent) {
         seen.delete(cardKey);
         if (ids.eventId) idsToClear.push(ids.eventId);
-        if (ids.toolUseId) idsToClear.push(ids.toolUseId);
+        else if (ids.toolUseId) idsToClear.push(ids.toolUseId);
       }
     }
     if (idsToClear.length === 0) return;
@@ -6053,13 +6140,37 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       }
       return changed ? { scopeKey: askScopeKey, answers: next } : prev;
     });
-  }, [scopedDismissal, windowEvents, contextSubmittedAnswers, askScopeKey, sessionId]);
-  const askAnswerMap = useMemo(
-    () => resolveAskQuestionAnswerMap(windowEvents, mergedSubmittedAskAnswers, closedQuestions && sessionId
-      ? (eventId, toolUseId) => getPendingQuestionClosureDisposition(closedQuestions, sessionId, toolUseId, eventId) === 'inline_dismissed'
-      : undefined),
-    [windowEvents, mergedSubmittedAskAnswers, closedQuestions, sessionId],
+  }, [scopedDismissal, contextSubmittedAnswers, resolvedAskRecords, historySignals.pendingAsyncAskEntries, historySignals.trailingAskEvent, askScopeKey, sessionId]);
+  const inlineDismissedPredicate = useMemo(
+    () => (resolvedAskRecords || closedQuestions) && sessionId
+      ? (eventId: string, toolUseId: string) => (
+          getPendingQuestionClosureDisposition(closedQuestions, sessionId, toolUseId, eventId, resolvedAskRecords) === 'inline_dismissed'
+        )
+      : undefined,
+    [closedQuestions, resolvedAskRecords, sessionId],
   );
+  const windowAskAnswerMap = useMemo(
+    () => resolveAskQuestionAnswerMap(windowEvents, mergedSubmittedAskAnswers, inlineDismissedPredicate),
+    [windowEvents, mergedSubmittedAskAnswers, inlineDismissedPredicate],
+  );
+  const historicalAskAnswerMap = useMemo(
+    () => resolveHistoricalAskAnswerMap(
+      historySignals.askLifecycleEntries,
+      historySignals.toolBoundaries,
+      mergedSubmittedAskAnswers,
+      inlineDismissedPredicate,
+    ),
+    [historySignals.askLifecycleEntries, historySignals.toolBoundaries, mergedSubmittedAskAnswers, inlineDismissedPredicate],
+  );
+  const askAnswerMap = useMemo(() => {
+    if (historicalAskAnswerMap.size === 0) return windowAskAnswerMap;
+    if (windowAskAnswerMap.size === 0) return historicalAskAnswerMap;
+    const combined = new Map(historicalAskAnswerMap);
+    for (const [eventId, answer] of windowAskAnswerMap.entries()) {
+      combined.set(eventId, answer);
+    }
+    return combined;
+  }, [windowAskAnswerMap, historicalAskAnswerMap]);
   const failedFallbackToolIds = useMemo(() => {
     const set = new Set<string>();
     for (const ev of windowEvents) {
@@ -6115,14 +6226,17 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       if (ev.type === 'tool.call' && tid && failedFallbackToolIds.has(tid)) continue;
       if (seenEventIds.has(ev.eventId)) continue;
       if (tid && seenToolIds.has(tid)) continue;
-      const cardKey = getPendingQuestionKey(ev.sessionId || sessionId || '', tid, ev.eventId);
-      const disposition = getPendingQuestionClosureDisposition(closedQuestions, ev.sessionId || sessionId || '', tid, ev.eventId);
+      const ownerSession = ev.sessionId || sessionId || '';
+      const disposition = getPendingQuestionClosureDisposition(closedQuestions, ownerSession, tid, ev.eventId, resolvedAskRecords);
       if (disposition === 'answered' || disposition === 'inline_dismissed') continue;
+      const hasContextAnswer = resolvedAskRecords
+        ? Boolean(findAskQuestionResolvedRecord(resolvedAskRecords, ownerSession, tid, ev.eventId)?.answer)
+        : getPendingQuestionMapValue(contextSubmittedAnswers, ownerSession, tid, ev.eventId) !== undefined;
       if (
         askAnswerMap.has(ev.eventId)
         || Boolean(mergedSubmittedAskAnswers[ev.eventId])
-        || (tid && Boolean(mergedSubmittedAskAnswers[tid]))
-        || Boolean(contextSubmittedAnswers?.has(cardKey))
+        || (!ev.eventId && tid && Boolean(mergedSubmittedAskAnswers[tid]))
+        || hasContextAnswer
       ) {
         continue;
       }
@@ -6155,6 +6269,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     mergedViewEventById,
     failedFallbackToolIds,
     closedQuestions,
+    resolvedAskRecords,
     askAnswerMap,
     mergedSubmittedAskAnswers,
     contextSubmittedAnswers,
@@ -6166,10 +6281,13 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     const tid = resolveAskQuestionEventToolUseId(ev);
     if (ev.type === 'tool.call' && tid && failedFallbackToolIds.has(tid)) return false;
     if (askAnswerMap.has(ev.eventId)) return false;
-    if (mergedSubmittedAskAnswers[ev.eventId] || (tid && mergedSubmittedAskAnswers[tid])) return false;
-    const cardKey = getPendingQuestionKey(ev.sessionId || sessionId || '', tid, ev.eventId);
-    if (contextSubmittedAnswers?.has(cardKey)) return false;
-    const disposition = getPendingQuestionClosureDisposition(closedQuestions, ev.sessionId || sessionId || '', tid, ev.eventId);
+    if (mergedSubmittedAskAnswers[ev.eventId] || (!ev.eventId && tid && mergedSubmittedAskAnswers[tid])) return false;
+    const ownerSession = ev.sessionId || sessionId || '';
+    const hasContextAnswer = resolvedAskRecords
+      ? Boolean(findAskQuestionResolvedRecord(resolvedAskRecords, ownerSession, tid, ev.eventId)?.answer)
+      : getPendingQuestionMapValue(contextSubmittedAnswers, ownerSession, tid, ev.eventId) !== undefined;
+    if (hasContextAnswer) return false;
+    const disposition = getPendingQuestionClosureDisposition(closedQuestions, ownerSession, tid, ev.eventId, resolvedAskRecords);
     if (disposition === 'answered' || disposition === 'inline_dismissed') return false;
     return true;
   };
@@ -6451,71 +6569,21 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     target: ChatDeliverableBookmarkTarget,
     sourceEventId: string | undefined,
     sourceEventTs: number | undefined,
-  ) => {
-    if (!deliverablesEnabled || !serverId || !sessionId) return;
-    const isLocal = target.kind === 'local_auto'
-      || target.kind === DELIVERABLE_ITEM_KINDS.LOCAL_FILE
-      || target.kind === DELIVERABLE_ITEM_KINDS.LOCAL_DIR;
-    let resolvedKind: DeliverableItem['kind'] = target.kind === DELIVERABLE_ITEM_KINDS.CLOUD_DOC
-      ? DELIVERABLE_ITEM_KINDS.CLOUD_DOC
-      : DELIVERABLE_ITEM_KINDS.LOCAL_FILE;
-    let resolvedPath: string | undefined;
-    let resolvedSizeBytes: number | undefined;
-    if (isLocal) {
-      if (!target.targetPath) {
-        showDeliverableNotice(t('deliverables.fileMissing'), 'error');
-        return;
-      }
-      resolvedPath = resolvePreviewPath(target.targetPath, workdir);
-      if (!ws) {
-        showDeliverableNotice(t('deliverables.serverOffline', { server: serverId }), 'error');
-        return;
-      }
-      try {
-        const meta = await inspectLocalPathMetadata(ws, resolvedPath, fileScopeSessionName);
-        if (!meta.exists) {
-          showDeliverableNotice(t('deliverables.fileMissing'), 'error');
-          return;
-        }
-        resolvedKind = meta.isDir ? DELIVERABLE_ITEM_KINDS.LOCAL_DIR : DELIVERABLE_ITEM_KINDS.LOCAL_FILE;
-        resolvedPath = meta.resolvedPath || resolvedPath;
-        resolvedSizeBytes = meta.sizeBytes;
-      } catch {
-        showDeliverableNotice(t('deliverables.saveStatFailed'), 'error');
-        return;
-      }
-    }
-    const itemInput = {
-      kind: resolvedKind,
-      name: target.name,
-      serverId,
-      ...(isLocal && resolvedPath ? { targetPath: resolvedPath } : {}),
-      ...(isLocal && typeof resolvedSizeBytes === 'number' ? { sizeBytes: resolvedSizeBytes } : {}),
-      ...(resolvedKind === DELIVERABLE_ITEM_KINDS.CLOUD_DOC && target.cloudDocId
-        ? { cloudDocId: target.cloudDocId }
-        : {}),
-      mediaCategory: classifyDeliverableMediaCategory(resolvedKind, resolvedPath ?? target.name),
-    };
-    const dedupKey = computeDeliverableSingleDedupKey(itemInput, serverId);
-    const saved = await deliverables.record({
-      title: target.name,
-      ...(dedupKey ? { dedupKey } : {}),
-      source: DELIVERABLE_SOURCES.MANUAL,
-      serverId,
-      sessionName: sessionId,
-      ...(workdir ? { projectDir: workdir } : {}),
-      ...(sourceEventId ? { sourceEventId } : {}),
-      ...(typeof sourceEventTs === 'number' && Number.isFinite(sourceEventTs) && sourceEventTs > 0
-        ? { sourceEventTs: Math.floor(sourceEventTs) }
-        : {}),
-      items: [itemInput],
-    });
-    if (saved) {
-      showDeliverableNotice(t('deliverables.savedToast', { title: saved.title }), 'info');
-    } else {
-      showDeliverableNotice(t('deliverables.requestFailed'), 'error');
-    }
-  }, [deliverables, deliverablesEnabled, fileScopeSessionName, serverId, sessionId, showDeliverableNotice, t, workdir, ws]);
+  ) => toggleDeliverableBookmarkFromMessage({
+    target,
+    sourceEventId,
+    sourceEventTs,
+    deliverablesEnabled,
+    serverId,
+    sessionId,
+    workdir,
+    fileScopeSessionName,
+    ws,
+    deliverables,
+    resolvePath: resolveDeliverablePath,
+    showNotice: showDeliverableNotice,
+    t,
+  }), [deliverables, deliverablesEnabled, fileScopeSessionName, resolveDeliverablePath, serverId, sessionId, showDeliverableNotice, t, workdir, ws]);
   const handleOpenDeliverableItem = useCallback((
     item: DeliverableItem,
     rec: DeliverableRecord,
@@ -6702,6 +6770,17 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   }, [visible, preview, viewItems.length, dockedPendingAskEntries.length, loading, isBootstrapInFlight]);
   const hasOlderOutsideWindowRef = useRef(hasOlderOutsideWindow);
   hasOlderOutsideWindowRef.current = hasOlderOutsideWindow;
+  const windowStartIndexRef = useRef(derivedTail.windowStartIndex);
+  windowStartIndexRef.current = derivedTail.windowStartIndex;
+  const loadingRef = useRef(loading);
+  loadingRef.current = loading;
+  const isBootstrapInFlightRef = useRef(isBootstrapInFlight);
+  isBootstrapInFlightRef.current = isBootstrapInFlight;
+  const hasActiveExplicitLocate = () => Boolean(
+    pendingPinnedLocateIdRef.current
+    || activeLocateScopeRef.current
+    || pendingDeliverableLocateRef.current,
+  );
   const resolvePinnedMessageText = useCallback((pin: MessagePin): string => {
     if (pin.sessionName !== sessionId) return pin.text;
     const sourceEvent = timelineEventsRef.current.find((event) => event.eventId === pin.eventId);
@@ -6720,18 +6799,18 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     onFound: (root: HTMLElement, target: HTMLElement) => void,
     onTimeout?: () => void,
     eventTs?: number,
+    options?: { allowTimestampFallback?: boolean },
   ): (() => void) => {
     setVirtualRevealKey(eventId);
     let cancelled = false;
     let attempts = 0;
     let loadingContext = false;
+    let contextAttempted = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const attempt = async () => {
       if (cancelled) return;
       const currentItems = viewItemsRef.current;
-      const presentationItem = currentItems.find((item) => (
-        item.key === eventId || item.event?.eventId === eventId || item.eventIds?.includes(eventId)
-      ));
+      const presentationItem = currentItems.find((item) => viewItemMatchesEventId(item, eventId));
       const presentationKey = presentationItem?.key ?? eventId;
       // Virtual list rows are keyed by stable presentationKey (`claimRunKey`), while
       // rendered assistant bubbles carry their current leading event id in `data-event-id`.
@@ -6746,17 +6825,42 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         onFound(root, target);
         return;
       }
-      const sourceHasEvent = timelineEventsRef.current.some((event) => event.eventId === eventId);
-      if (!sourceHasEvent && eventTs !== undefined && onLoadMessageContext && !loadingContext) {
-        loadingContext = true;
-        await onLoadMessageContext(eventId, eventTs);
-        loadingContext = false;
+      const rawEvents = timelineEventsRef.current;
+      const sourceHasEvent = rawEvents.some((event) => event.eventId === eventId);
+      if (!sourceHasEvent && (loadingRef.current || isBootstrapInFlightRef.current)) {
+        timer = setTimeout(attempt, 16);
+        return;
       }
-      const requiredLimit = __computeRevealRenderItemLimitForTests(currentItems, eventId, effectiveRenderLimit);
-      if (requiredLimit > effectiveRenderLimit) setRenderItemLimit(requiredLimit);
-      else if (hasOlderOutsideWindowRef.current && !currentItems.some((item) => (
-        item.key === eventId || item.event?.eventId === eventId || item.eventIds?.includes(eventId)
-      ))) setRenderItemLimit((current) => current + CHAT_RENDER_ITEM_INCREMENT);
+      if (!sourceHasEvent && eventTs !== undefined && onLoadMessageContext && !loadingContext && !contextAttempted) {
+        loadingContext = true;
+        contextAttempted = true;
+        try {
+          await (options?.allowTimestampFallback
+            ? onLoadMessageContext(eventId, eventTs, { allowTimestampFallback: true })
+            : onLoadMessageContext(eventId, eventTs));
+        } finally {
+          loadingContext = false;
+        }
+        if (cancelled) return;
+        timer = setTimeout(attempt, 16);
+        return;
+      }
+      const latestItems = viewItemsRef.current;
+      const latestRawEvents = timelineEventsRef.current;
+      const itemLimit = computeRevealRenderItemLimit(latestItems, eventId, effectiveRenderLimit);
+      const rawLimit = computeRawSourceRevealLimit(
+        latestRawEvents,
+        eventId,
+        effectiveRenderLimit,
+        windowStartIndexRef.current,
+        CHAT_RENDER_ITEM_INCREMENT,
+      );
+      const requiredLimit = Math.max(itemLimit, rawLimit);
+      if (requiredLimit > effectiveRenderLimit) {
+        setRenderItemLimit(requiredLimit);
+      } else if (hasOlderOutsideWindowRef.current && !latestItems.some((item) => viewItemMatchesEventId(item, eventId))) {
+        setRenderItemLimit((current) => current + CHAT_RENDER_ITEM_INCREMENT);
+      }
       if (attempts++ >= 30) {
         setVirtualRevealKey(undefined);
         onTimeout?.();
@@ -6823,6 +6927,9 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       sessionName: string;
       eventId?: string | null;
       eventTs?: number | null;
+      fallbackEventId?: string | null;
+      fallbackEventTs?: number | null;
+      allowTimestampFallback?: boolean;
       deliverableId?: string;
       source?: DeliverableRecord['source'];
       recordCreatedAt?: number;
@@ -6830,7 +6937,9 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       if (req.serverId === serverId && req.sessionName === sessionId) {
         const hasEventId = typeof req.eventId === 'string' && req.eventId.trim().length > 0;
         const hasEventTs = typeof req.eventTs === 'number' && Number.isFinite(req.eventTs) && req.eventTs > 0;
-        if (!hasEventId && !hasEventTs) {
+        const hasFallbackId = typeof req.fallbackEventId === 'string' && req.fallbackEventId.trim().length > 0;
+        const hasFallbackTs = typeof req.fallbackEventTs === 'number' && Number.isFinite(req.fallbackEventTs) && req.fallbackEventTs > 0;
+        if (!hasEventId && !hasEventTs && !hasFallbackId && !hasFallbackTs) {
           clearPendingDeliverableSourceJump(req.requestId);
           return;
         }
@@ -6842,10 +6951,20 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
           requestId: req.requestId || `dloc_${nextLocalDeliverableLocateIdRef.current++}`,
           eventId: req.eventId ?? null,
           eventTs: req.eventTs,
+          fallbackEventId: req.fallbackEventId ?? null,
+          fallbackEventTs: req.fallbackEventTs ?? null,
+          allowTimestampFallback: req.allowTimestampFallback === true,
           deliverableId: req.deliverableId,
           source: req.source,
           recordCreatedAt: req.recordCreatedAt,
         });
+      } else {
+        // A newer jump targeted a different session; immediately invalidate any local pending locate.
+        activeLocateScopeRef.current = null;
+        fallbackLocateStateRef.current = null;
+        tsLocateLoadAttemptRef.current = null;
+        pendingDeliverableLocateRef.current = null;
+        setPendingDeliverableLocate(null);
       }
     };
     const pending = peekPendingDeliverableSourceJump();
@@ -6862,8 +6981,117 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       ?? pendingDeliverableLocate.eventId
       ?? `dloc_${nextLocalDeliverableLocateIdRef.current++}`;
     const sessionScope = `${serverId ?? ''}\u0001${sessionId ?? ''}`;
-    activeLocateScopeRef.current = { requestId, sessionScope };
     const clearKey = requestId;
+    const clearLocalIfCurrent = () => {
+      if (activeLocateScopeRef.current?.requestId === requestId) activeLocateScopeRef.current = null;
+      if (fallbackLocateStateRef.current?.requestId === requestId) fallbackLocateStateRef.current = null;
+      if (tsLocateLoadAttemptRef.current?.requestId === requestId) tsLocateLoadAttemptRef.current = null;
+      if (pendingDeliverableLocateRef.current?.requestId === requestId) pendingDeliverableLocateRef.current = null;
+      setPendingDeliverableLocate((cur) => (cur?.requestId === requestId ? null : cur));
+    };
+    const isRequestStillLatest = () => isLatestDeliverableSourceJumpRequest(requestId);
+    if (!isRequestStillLatest()) {
+      clearLocalIfCurrent();
+      return undefined;
+    }
+    if (!visible) return undefined;
+    activeLocateScopeRef.current = { requestId, sessionScope };
+    const finishLocateSuccess = (root: HTMLElement, target: HTMLElement) => {
+      if (!isRequestStillLatest()) {
+        clearLocalIfCurrent();
+        return;
+      }
+      commitExplicitLocateScroll(root, target);
+      target.classList.add('chat-pin-located');
+      window.setTimeout(() => target.classList.remove('chat-pin-located'), 1_800);
+      clearLocalIfCurrent();
+      clearPendingDeliverableSourceJump(clearKey);
+    };
+    const finishLocateFailure = () => {
+      if (!isRequestStillLatest()) {
+        clearLocalIfCurrent();
+        return;
+      }
+      clearLocalIfCurrent();
+      clearPendingDeliverableSourceJump(clearKey);
+      showDeliverableNotice(t('deliverables.locateFailed'), 'error');
+    };
+    if (pendingDeliverableLocate.allowTimestampFallback === true) {
+      let state = fallbackLocateStateRef.current;
+      if (!state || state.requestId !== requestId || state.sessionScope !== sessionScope) {
+        state = createFallbackLocateState(requestId, sessionScope);
+        fallbackLocateStateRef.current = state;
+      }
+      const hasLoadedRangeInfo = Boolean(loadedTimelineRanges && loadedTimelineRanges.length > 0);
+      const action = decideFallbackLocateAction({
+        req: pendingDeliverableLocate,
+        state,
+        rawEvents: rawSourceEvents,
+        viewItems,
+        effectiveRenderLimit,
+        windowStartIndex: derivedTail.windowStartIndex,
+        hiddenRenderedItemCount,
+        renderIncrement: CHAT_RENDER_ITEM_INCREMENT,
+        loading: Boolean(loading),
+        isBootstrapInFlight,
+        hasOlderHistory,
+        hasLoadedRangeInfo,
+        canLoadContext: Boolean(onLoadMessageContext),
+        isTimestampCovered: (ts) => Boolean(hasLoadedRangeInfo && isTimestampCoveredByRanges(ts, loadedTimelineRanges!)),
+      });
+      if (action.kind === 'wait') return undefined;
+      if (action.kind === 'widen') {
+        setRenderItemLimit(action.nextLimit);
+        return undefined;
+      }
+      if (action.kind === 'fetch' && onLoadMessageContext) {
+        const isCurrentFallback = () => (
+          mountedRef.current
+          && isRequestStillLatest()
+          && activeLocateScopeRef.current?.requestId === requestId
+          && activeLocateScopeRef.current?.sessionScope === sessionScope
+          && fallbackLocateStateRef.current === state
+        );
+        state.inFlight = true;
+        if (action.eventId) state.attemptedIds.add(action.eventId);
+        state.attemptedTimestamps.add(action.eventTs);
+        Promise.resolve()
+          .then(() => onLoadMessageContext(action.eventId, action.eventTs, { shouldCommit: isCurrentFallback, allowTimestampFallback: true }))
+          .then((loaded) => {
+            if (!isCurrentFallback()) return;
+            state!.inFlight = false;
+            if (loaded) state!.loadedTimestamps.add(action.eventTs);
+            setTsLocateRevision((n) => n + 1);
+          }, () => {
+            if (!isCurrentFallback()) return;
+            state!.inFlight = false;
+            setTsLocateRevision((n) => n + 1);
+          });
+        return undefined;
+      }
+      if (action.kind === 'reveal') {
+        const isCurrentFallback = () => (
+          mountedRef.current
+          && isRequestStillLatest()
+          && activeLocateScopeRef.current?.requestId === requestId
+          && activeLocateScopeRef.current?.sessionScope === sessionScope
+          && fallbackLocateStateRef.current === state
+        );
+        return revealEvent(
+          action.eventId,
+          finishLocateSuccess,
+          () => {
+            if (!isCurrentFallback()) return;
+            state!.skippedRenderIds.add(action.eventId);
+            setTsLocateRevision((n) => n + 1);
+          },
+          action.eventTs,
+          { allowTimestampFallback: true },
+        );
+      }
+      finishLocateFailure();
+      return undefined;
+    }
     const normalizedEventId = typeof pendingDeliverableLocate.eventId === 'string' && pendingDeliverableLocate.eventId.trim().length > 0
       ? pendingDeliverableLocate.eventId.trim()
       : null;
@@ -6938,6 +7166,9 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       return undefined;
     }
     const locateKey = anchorTarget?.eventId ?? anchorTarget?.itemKey ?? normalizedEventId;
+    if (locateKey && (loading || isBootstrapInFlight) && !rawSourceEvents.some((ev) => ev.eventId === locateKey)) {
+      return undefined;
+    }
     if (!locateKey) {
       if (loading) return undefined;
       const anchorTs = pendingDeliverableLocate.eventTs
@@ -6983,6 +7214,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         if (!priorAttempt || priorAttempt.requestId !== requestId || priorAttempt.sessionScope !== sessionScope) {
           const isCurrent = () => (
             mountedRef.current
+            && isRequestStillLatest()
             && activeLocateScopeRef.current?.requestId === requestId
             && activeLocateScopeRef.current?.sessionScope === sessionScope
             && tsLocateLoadAttemptRef.current?.requestId === requestId
@@ -7032,18 +7264,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       return undefined;
     }
     tsLocateLoadAttemptRef.current = null;
-    return revealEvent(locateKey, (root, target) => {
-      commitExplicitLocateScroll(root, target);
-      target.classList.add('chat-pin-located');
-      window.setTimeout(() => target.classList.remove('chat-pin-located'), 1_800);
-      clearPendingDeliverableSourceJump(clearKey);
-      setPendingDeliverableLocate((cur) => (cur?.requestId === requestId ? null : cur));
-    }, () => {
-      clearPendingDeliverableSourceJump(clearKey);
-      setPendingDeliverableLocate((cur) => (cur?.requestId === requestId ? null : cur));
-      showDeliverableNotice(t('deliverables.locateFailed'), 'error');
-    }, pendingDeliverableLocate.eventTs ?? undefined);
-  }, [derivedTail.windowStartIndex, effectiveRenderLimit, eventsProp, hasOlderHistory, hasOlderOutsideWindow, loadedTimelineRanges, loading, onLoadMessageContext, pendingDeliverableLocate, rawSourceEvents, revealEvent, renderedRevision, serverId, sessionId, showDeliverableNotice, t, tsLocateRevision, viewItems, workdir]);
+    return revealEvent(locateKey, finishLocateSuccess, finishLocateFailure, pendingDeliverableLocate.eventTs ?? undefined);
+  }, [derivedTail.windowStartIndex, effectiveRenderLimit, eventsProp, hasOlderHistory, hasOlderOutsideWindow, hiddenRenderedItemCount, isBootstrapInFlight, loadedTimelineRanges, loading, onLoadMessageContext, pendingDeliverableLocate, rawSourceEvents, revealEvent, renderedRevision, serverId, sessionId, showDeliverableNotice, t, tsLocateRevision, visible, viewItems, workdir]);
 
   const scrollScopeKey = sessionId ? `${serverId ?? ''}:${sessionId}` : (serverId ?? '');
   const loadOlderSlotShownForScopeRef = useRef<{ scope: string; shown: boolean }>({ scope: scrollScopeKey, shown: false });
@@ -7057,7 +7279,14 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       revealingOlderTimerRef.current = null;
     }
     setRevealingOlder(false);
-    setRenderItemLimit(CHAT_INITIAL_RENDER_ITEM_LIMIT);
+    const pendingJump = peekPendingDeliverableSourceJump();
+    const hasPendingJumpForScope = Boolean(
+      pendingJump && pendingJump.serverId === serverId && pendingJump.sessionName === sessionId,
+    );
+    const hasPendingPinForScope = Boolean(sessionId && getPendingMessagePin(sessionId));
+    if (!hasPendingJumpForScope && !hasPendingPinForScope) {
+      setRenderItemLimit(CHAT_INITIAL_RENDER_ITEM_LIMIT);
+    }
     pendingPinnedLocateIdRef.current = null;
     scrollAnchorRef.current = null;
     lastLoadOlderAttemptRef.current = null;
@@ -7130,8 +7359,6 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   } | null>(null);
   const isMountedRef = useRef(true);
   const hasInitialPinCompletedRef = useRef(false);
-  const loadingRef = useRef(loading);
-  loadingRef.current = loading;
   // Mirror `loadingOlder` into a ref so mount-settle and passive-pin guards read the CURRENT value.
   const loadingOlderRef = useRef(loadingOlder);
   loadingOlderRef.current = loadingOlder;
@@ -7169,7 +7396,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     return Date.now() - anchor.createdAt < 10_000;
   };
   const hasActiveScrollAnchorLock = () => Boolean(
-    pendingPinnedLocateIdRef.current
+    hasActiveExplicitLocate()
     || loadingOlderRef.current
     || hasPendingPrependAnchor(),
   );
@@ -7723,7 +7950,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   // Keep separate from fn-registration so parent re-renders don't re-trigger.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => {
-    if (visibleRef.current && !pendingPinnedLocateIdRef.current) {
+    if (visibleRef.current && !hasActiveExplicitLocate()) {
       scrollToBottom(false);
     }
   }, []);
@@ -7978,7 +8205,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     lastScrollTopRef.current = 0;
     resetFollowRefsForSwitch(false);
   }
-  const renderBecameVisible = !preview && !renderVisibleRef.current && visible && !pendingPinnedLocateIdRef.current;
+  const renderBecameVisible = !preview && !renderVisibleRef.current && visible && !hasActiveExplicitLocate();
   renderVisibleRef.current = visible;
   const shouldKeepScrollOnReveal = preserveScrollOnReveal
     && !pendingVisibleScrollToBottomRef.current
@@ -8007,7 +8234,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     const becameVisible = !prevVisibleRef.current && visible;
     prevVisibleRef.current = visible;
     if (!visible) return;
-    const hasPendingVisibleScroll = pendingVisibleScrollToBottomRef.current && !pendingPinnedLocateIdRef.current;
+    const hasPendingVisibleScroll = pendingVisibleScrollToBottomRef.current && !hasActiveExplicitLocate();
     if (pendingVisibleScrollToBottomRef.current) {
       pendingVisibleScrollToBottomRef.current = false;
     }
@@ -8020,7 +8247,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       scrollToBottom(true);
     }
     if (preview) return;
-    if (becameVisible && !hasPendingVisibleScroll && !pendingPinnedLocateIdRef.current) {
+    if (becameVisible && !hasPendingVisibleScroll && !hasActiveExplicitLocate()) {
       if (preserveScrollOnReveal && (hasInitialScrolledRef.current || hasInitialPinCompletedRef.current || !autoScrollRef.current)) {
         const el = scrollRef.current;
         if (autoScrollRef.current && canPassiveBottomFollow() && !touchMomentumActiveRef.current && !hasActiveLocateSmooth()) {
@@ -8830,7 +9057,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       frameId = null;
       flushPendingMutationAdjustmentRef.current = null;
       if (el.clientHeight <= 0 || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) return;
-      if (loadingOlderRef.current || scrollAnchorRef.current || pendingPinnedLocateIdRef.current) return;
+      if (loadingOlderRef.current || scrollAnchorRef.current || hasActiveExplicitLocate()) return;
       // A reader's anchor row is re-aligned; only a follower is pinned.
       if (!autoScrollRef.current) { restoreReaderAnchor(); return; }
       if (isTouchInteracting() || hasActiveUserScrollIntent()) return;
@@ -8877,7 +9104,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       const target = ev.target as Element | null;
       if (!target || (target.tagName !== 'IMG' && target.tagName !== 'VIDEO')) return;
       if (el.clientHeight <= 0 || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) return;
-      if (loadingOlderRef.current || scrollAnchorRef.current || pendingPinnedLocateIdRef.current) return;
+      if (loadingOlderRef.current || scrollAnchorRef.current || hasActiveExplicitLocate()) return;
       if (!autoScrollRef.current) {
         restoreReaderAnchor();
         return;
@@ -8948,7 +9175,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       const following = preview || autoScrollRef.current;
       if (!following) { clearInterval(timer); return; }
       if (!preview && (isTouchInteracting() || hasActiveUserScrollIntent())) return;
-      if (loadingOlderRef.current || scrollAnchorRef.current || pendingPinnedLocateIdRef.current) return;
+      if (loadingOlderRef.current || scrollAnchorRef.current || hasActiveExplicitLocate()) return;
       const nextScrollHeight = el.scrollHeight;
       const nextClientHeight = el.clientHeight;
       if (latestRenderedRevisionRef.current !== seenRenderedRevision) {
@@ -9428,6 +9655,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     onOpenManager: onOpenQuickCollabManager,
   }), [onOpenQuickCollabManager, resolvedExternalRelayOrigin, serverId, sessionId]);
   return (
+    <ChatVisibilityContext.Provider value={visible}>
     <ChatQuickCollabHostContext.Provider value={quickCollabHostContext}>
     <div class={`chat-view-wrap${hasRightPanel ? ' chat-split' : ''}`}>
       {(canShowAgentsControl || onForceSync || canShowFilePanel) && (
@@ -9918,6 +10146,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
             contentRevision={renderedRevision}
             scrollRef={scrollRef}
             enabled={!preview}
+            visible={visible}
             revealKey={virtualRevealKey}
             onMeasuredLayout={applyMeasuredLayoutScroll}
             absorbTopShiftRef={absorbTopShiftRef}
@@ -9974,6 +10203,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                 resolvePath: resolveDeliverablePath,
                 saveLabel: t('deliverables.saveToDeliverables'),
                 savedLabel: t('deliverables.savedToDeliverables'),
+                removeLabel: t('deliverables.removeFromDeliverables'),
                 onSaveDeliverable: (target: ChatDeliverableBookmarkTarget) =>
                   handleSaveDeliverableFromMessage(target, blockId, item.lastTs ?? item.ts),
               } : null;
@@ -10030,10 +10260,10 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               );
             }
             if (item.type === 'tool-group') {
-              return <ToolCallGroup key={item.key} events={item.toolEvents!} visible={visible} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onUrlClick={urlClickHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} externalRelayOrigin={resolvedExternalRelayOrigin} />;
+              return <ToolCallGroup key={item.key} locateKey={item.key} events={item.toolEvents!} visible={visible} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onUrlClick={urlClickHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} externalRelayOrigin={resolvedExternalRelayOrigin} />;
             }
             if (item.type === 'tool-activity') {
-              return <ToolActivitySummary key={item.key} events={item.toolEvents!} visible={visible} nonDeveloperMode={nonDeveloperMode} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onUrlClick={urlClickHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} externalRelayOrigin={resolvedExternalRelayOrigin} chatFontSize={!preview ? scaledChatFontSize : undefined} chatFontFamily={!preview ? chatFontPrefs.family : undefined} />;
+              return <ToolActivitySummary key={item.key} locateKey={item.key} events={item.toolEvents!} visible={visible} nonDeveloperMode={nonDeveloperMode} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onUrlClick={urlClickHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} externalRelayOrigin={resolvedExternalRelayOrigin} chatFontSize={!preview ? scaledChatFontSize : undefined} chatFontFamily={!preview ? chatFontPrefs.family : undefined} />;
             }
             const linkedEvents = item.linkedEvents ?? [];
             if (linkedEvents.length === 0) {
@@ -10058,6 +10288,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                 resolvePath: resolveDeliverablePath,
                 saveLabel: t('deliverables.saveToDeliverables'),
                 savedLabel: t('deliverables.savedToDeliverables'),
+                removeLabel: t('deliverables.removeFromDeliverables'),
                 onSaveDeliverable: (target: ChatDeliverableBookmarkTarget) =>
                   handleSaveDeliverableFromMessage(target, item.event!.eventId, item.event!.ts),
               } : null;
@@ -10076,7 +10307,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               ) : undefined;
               const eventNode = (
                 <ChatDeliverableBookmarkContext.Provider value={eventBookmarkCtx}>
-                  <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} taskPairMergedEvents={item.taskPairMergedEvents} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onCollabJump={collabJumpHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} externalRelayOrigin={resolvedExternalRelayOrigin} onResendFailed={onResendFailed} isPendingAskQuestion={isInlineTimelineAskPending(item.event!)} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} embeddedDeliverables={canEmbedInEventBubble ? eventCapsuleNode : undefined} />
+                  <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} taskPairMergedEvents={item.taskPairMergedEvents} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onCollabJump={collabJumpHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} externalRelayOrigin={resolvedExternalRelayOrigin} accountUserId={resolvedAccountUserId ?? null} accountReady={resolvedAccountReady} onResendFailed={onResendFailed} isPendingAskQuestion={isInlineTimelineAskPending(item.event!)} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} embeddedDeliverables={canEmbedInEventBubble ? eventCapsuleNode : undefined} />
                 </ChatDeliverableBookmarkContext.Provider>
               );
               if (!canEmbedInEventBubble && eventCapsuleNode) {
@@ -10089,7 +10320,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               }
               return (
                 <ChatDeliverableBookmarkContext.Provider key={item.key} value={eventBookmarkCtx}>
-                  <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} taskPairMergedEvents={item.taskPairMergedEvents} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onCollabJump={collabJumpHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} externalRelayOrigin={resolvedExternalRelayOrigin} onResendFailed={onResendFailed} isPendingAskQuestion={isInlineTimelineAskPending(item.event!)} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} embeddedDeliverables={canEmbedInEventBubble ? eventCapsuleNode : undefined} />
+                  <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} taskPairMergedEvents={item.taskPairMergedEvents} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onCollabJump={collabJumpHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} externalRelayOrigin={resolvedExternalRelayOrigin} accountUserId={resolvedAccountUserId ?? null} accountReady={resolvedAccountReady} onResendFailed={onResendFailed} isPendingAskQuestion={isInlineTimelineAskPending(item.event!)} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} embeddedDeliverables={canEmbedInEventBubble ? eventCapsuleNode : undefined} />
                 </ChatDeliverableBookmarkContext.Provider>
               );
             }
@@ -10114,13 +10345,14 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               resolvePath: resolveDeliverablePath,
               saveLabel: t('deliverables.saveToDeliverables'),
               savedLabel: t('deliverables.savedToDeliverables'),
+              removeLabel: t('deliverables.removeFromDeliverables'),
               onSaveDeliverable: (target: ChatDeliverableBookmarkTarget) =>
                 handleSaveDeliverableFromMessage(target, item.event!.eventId, item.event!.ts),
             } : null;
             return (
               <div key={item.key} class="chat-linked-event-group">
                 <ChatDeliverableBookmarkContext.Provider value={linkedBookmarkCtx}>
-                  <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onCollabJump={collabJumpHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} externalRelayOrigin={resolvedExternalRelayOrigin} onResendFailed={onResendFailed} isPendingAskQuestion={isInlineTimelineAskPending(item.event!)} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} embeddedDeliverables={canEmbedInLinkedBubble ? linkedCapsuleNode : undefined} />
+                  <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onCollabJump={collabJumpHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} externalRelayOrigin={resolvedExternalRelayOrigin} accountUserId={resolvedAccountUserId ?? null} accountReady={resolvedAccountReady} onResendFailed={onResendFailed} isPendingAskQuestion={isInlineTimelineAskPending(item.event!)} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} embeddedDeliverables={canEmbedInLinkedBubble ? linkedCapsuleNode : undefined} />
                 </ChatDeliverableBookmarkContext.Provider>
                 {linkedEventRows()}
               </div>
@@ -10196,6 +10428,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
                       <AskQuestionTimelineCard
                         event={askEntry.event}
                         serverId={serverId}
+                        accountUserId={resolvedAccountUserId}
                         showTime
                         isPending
                         onAskAnswer={handleDockedAskAnswer}
@@ -10518,6 +10751,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       )}
     </div>
     </ChatQuickCollabHostContext.Provider>
+    </ChatVisibilityContext.Provider>
   );
 }
 
@@ -10977,6 +11211,7 @@ export function __setToolActivitySummaryRenderProbeForTests(probe: (() => void) 
 
 /** One-line live tool telemetry for Simple view; expands details on demand. */
 function ToolActivitySummary({
+  locateKey,
   events,
   visible = true,
   nonDeveloperMode = false,
@@ -10994,6 +11229,7 @@ function ToolActivitySummary({
   chatFontSize,
   chatFontFamily,
 }: {
+  locateKey?: string;
   events: TimelineEvent[];
   visible?: boolean;
   nonDeveloperMode?: boolean;
@@ -11159,7 +11395,7 @@ function ToolActivitySummary({
       ? `${summary} — ${last.toolName}${lastInput ? `: ${lastInput}` : ''}`
       : nonDevText;
     return (
-      <div class="chat-tool-activity-wrap is-nondev">
+      <div class="chat-tool-activity-wrap is-nondev" data-event-id={locateKey}>
         <div
           class={`chat-tool-activity chat-tool-activity-nondev${chipStatusClass}`}
           data-testid="chat-tool-nondev-summary"
@@ -11174,7 +11410,7 @@ function ToolActivitySummary({
   }
 
   return (
-    <div class={`chat-tool-activity-wrap${expanded ? ' is-expanded' : ''}`}>
+    <div class={`chat-tool-activity-wrap${expanded ? ' is-expanded' : ''}`} data-event-id={locateKey}>
       <button
         type="button"
         class={`chat-tool-activity${chipStatusClass}`}
@@ -11255,6 +11491,7 @@ function ToolActivitySummary({
 
 /** Collapsible group of consecutive tool events. Shows first and last, folds middle. */
 function ToolCallGroup({
+  locateKey,
   events,
   visible = true,
   onPathClick,
@@ -11269,6 +11506,7 @@ function ToolCallGroup({
   serverId,
   externalRelayOrigin,
 }: {
+  locateKey?: string;
   events: TimelineEvent[];
   visible?: boolean;
   onPathClick?: (p: string) => void;
@@ -11294,7 +11532,7 @@ function ToolCallGroup({
   if (!first) return null;
 
   return (
-    <div class="chat-tool-group">
+    <div class="chat-tool-group" data-event-id={locateKey}>
       <ChatEvent event={first} visible={visible} onPathClick={onPathClick} onCloudDocClick={onCloudDocClick} onRemoteDesktopClick={onRemoteDesktopClick} onRemoteDesktopQuote={onRemoteDesktopQuote} onUrlClick={onUrlClick} onDownload={onDownload} onHtmlPreview={onHtmlPreview} onImagePreview={onImagePreview} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} externalRelayOrigin={externalRelayOrigin} />
       <div class="chat-tool-group-indent">
         {middle.length > 0 && (
@@ -11637,7 +11875,7 @@ function CronRunCard({ run, locale, ts }: { run: CronRunTimelineProjection; loca
   const detailsId = `cron-run-${run.scheduleId}-${run.executionId ?? 'dispatch'}`.replace(/[^a-zA-Z0-9_-]/gu, '-');
   const formatTime = (value: number | undefined) => value === undefined
     ? t('cron.run_card.not_available')
-    : new Intl.DateTimeFormat(locale, { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(value));
+    : formatChatMediumDateTime(value, locale);
   const completionLabel = run.completionPolicy === CRON_COMPLETION_POLICY.UNTIL_COMPLETE
     ? t('cron.completion_until_complete')
     : t('cron.completion_recurring');
@@ -11899,6 +12137,8 @@ const ChatEvent = memo(function ChatEvent({
   onOpenLocalWebPreview,
   serverId,
   externalRelayOrigin,
+  accountUserId,
+  accountReady = true,
   onResendFailed,
   showTime,
   isPendingAskQuestion,
@@ -11924,6 +12164,8 @@ const ChatEvent = memo(function ChatEvent({
   onOpenLocalWebPreview?: ChatLocalWebPreviewOpenHandler;
   serverId?: string;
   externalRelayOrigin?: string | null;
+  accountUserId?: string | null;
+  accountReady?: boolean;
   onResendFailed?: (commandId: string, text: string) => void;
   showTime?: boolean;
   isPendingAskQuestion?: boolean;
@@ -12323,6 +12565,7 @@ const ChatEvent = memo(function ChatEvent({
             <AskQuestionTimelineCard
               event={event}
               serverId={serverId}
+              accountUserId={accountUserId}
               showTime={showTime}
               isPending={Boolean(isPendingAskQuestion)}
               answeredText={answeredText}
@@ -12480,6 +12723,7 @@ const ChatEvent = memo(function ChatEvent({
         <AskQuestionTimelineCard
           event={event}
           serverId={serverId}
+          accountUserId={accountUserId}
           showTime={showTime}
           isPending={Boolean(isPendingAskQuestion)}
           answeredText={answeredText}
@@ -12646,6 +12890,22 @@ const ChatEvent = memo(function ChatEvent({
       );
     }
 
+    case QUICK_COLLAB_ADD_APPROVAL_TIMELINE_EVENT: {
+      if (!hasRenderableQuickCollabAddApprovalPayload(event.payload)) return null;
+      const { approval } = event.payload;
+      return (
+        <QuickCollabAddApprovalCard
+          eventId={event.eventId}
+          initialApproval={approval}
+          serverId={serverId ?? approval.hostServerId}
+          relayOrigin={externalRelayOrigin ?? null}
+          accountUserId={accountUserId}
+          accountReady={accountReady}
+          ts={event.ts}
+        />
+      );
+    }
+
     default:
       return null;
   }
@@ -12727,6 +12987,7 @@ function isAskQuestionToolCallEvent(event: TimelineEvent): boolean {
 const AskQuestionTimelineCard = memo(function AskQuestionTimelineCard({
   event,
   serverId,
+  accountUserId,
   showTime,
   isPending = false,
   answeredText,
@@ -12736,6 +12997,7 @@ const AskQuestionTimelineCard = memo(function AskQuestionTimelineCard({
 }: {
   event: TimelineEvent;
   serverId?: string;
+  accountUserId?: string | null;
   showTime?: boolean;
   isPending?: boolean;
   answeredText?: string;
@@ -12778,11 +13040,21 @@ const AskQuestionTimelineCard = memo(function AskQuestionTimelineCard({
   const hasTime = showTime !== false && typeof event.ts === 'number' && Number.isFinite(event.ts) && event.ts > 0;
   const isMultiQuestions = displayQuestions.length > 1;
   const toolUseId = toolUseIdOverride ?? resolveAskQuestionEventToolUseId(event);
-  const scopedDismissal = dismissal?.serverId === serverId ? dismissal : null;
-  const cardKey = getPendingQuestionKey(event.sessionId, toolUseId, event.eventId);
-  const contextAnsweredText = scopedDismissal?.submittedAnswers?.get(cardKey)?.trim() ?? '';
+  const scopedDismissal = resolveAskQuestionDismissalForServer(dismissal, serverId, accountUserId);
+  const resolvedCardRecord = scopedDismissal?.resolvedRecords
+    ? findAskQuestionResolvedRecord(scopedDismissal.resolvedRecords, event.sessionId, toolUseId, event.eventId)
+    : undefined;
+  const contextAnsweredText = (scopedDismissal?.resolvedRecords
+    ? resolvedCardRecord?.answer
+    : getPendingQuestionMapValue(scopedDismissal?.submittedAnswers, event.sessionId, toolUseId, event.eventId))?.trim() ?? '';
   const effectiveAnsweredText = answeredText?.trim() || submittedAnswer?.trim() || contextAnsweredText;
-  const cardDisposition = getPendingQuestionClosureDisposition(scopedDismissal?.closedQuestions, event.sessionId, toolUseId, event.eventId);
+  const cardDisposition = getPendingQuestionClosureDisposition(
+    scopedDismissal?.closedQuestions,
+    event.sessionId,
+    toolUseId,
+    event.eventId,
+    scopedDismissal?.resolvedRecords,
+  );
   const isInlineClosed = cardDisposition === 'answered' || cardDisposition === 'inline_dismissed';
   const isUnansweredDismissal = !effectiveAnsweredText && cardDisposition === 'inline_dismissed';
   const isInteractive = isPending && Boolean(onAskAnswer) && displayQuestions.length > 0
@@ -12791,7 +13063,7 @@ const AskQuestionTimelineCard = memo(function AskQuestionTimelineCard({
   function submitInlineAnswer() {
     if (!onAskAnswer || !isInteractive) return;
     const answer = buildAskQuestionAnswer(displayQuestions, selections, texts);
-    const result = forwardAskAnswer(onAskAnswer, toolUseId, answer, event.eventId);
+    const result = onAskAnswer(toolUseId, answer, event.eventId);
     if (result !== false) {
       setSubmittedState({ eventId: event.eventId, answer });
     }
@@ -13618,9 +13890,7 @@ const ChatTime = memo(function ChatTime({ ts }: { ts: number }) {
 
 // ── Markdown rendering delegated to ChatMarkdown.tsx ──────────────────────
 
-// ── URL detection (must run BEFORE path detection) ────────────────────────
-// Matches absolute paths (/foo/bar) and relative paths (docs/file.md, src/components/Foo.tsx).
-const PATH_REGEX = /(\\\\[\w.$ -]+\\[\w.$ \\-]+|[A-Za-z]:\\(?:[\w.$ -]+\\)*[\w.$ -]+|\.{1,2}\/[\w\p{L}.\-~/]+|\/[\w\p{L}.\-~][\w\p{L}.\-~/]*|(?<![:/\w\p{L}.\-~])[a-zA-Z_~][\w\p{L}.\-~]*(?:\/[\w\p{L}.\-~]+)+)/gu;
+// ── URL & local path detection delegated to ../util/chat-plain-path-matcher.ts ──
 
 interface SplitPathsAndUrlsOptions {
   onPathClick?: (p: string) => void;
@@ -13648,76 +13918,6 @@ interface SplitPathsAndUrlsResult {
   hasNonBadgeProse: boolean;
   hasBodyNodes: boolean;
   bodyText: string;
-}
-
-interface TaggedAttachmentSpan {
-  tagStart: number;
-  tagEnd: number;
-  badgePrefix: string;
-  path: string;
-}
-
-const HISTORICAL_TAGGED_RELATIVE_PATH_RE = /^[a-zA-Z_~][\w\p{L}.\-~]*(?:\/[\w\p{L}.\-~]+)+$/u;
-const ALL_CAPS_ACRONYM_SLASH_RE = /^[A-Z0-9]{1,8}(?:\/[A-Z0-9]{1,8})+$/;
-
-function isTaggedLocalAttachmentPath(raw: string): boolean {
-  if (!raw || raw !== raw.trim()) return false;
-  if (/[\r\n\t\0]/.test(raw)) return false;
-  if (/^(?:\/\/|\\\\)/.test(raw)) return false;
-  if (/^(?:https?:\/\/|mailto:|javascript:|vbscript:|data:|blob:)/i.test(raw)) return false;
-  if (/^file:\/\//i.test(raw)) return isLocalChatPath(raw);
-  if (!raw.includes('/') && !raw.includes('\\')) {
-    return isKnownBareFilename(raw, { allowSpaces: true });
-  }
-  const firstToken = raw.split(/\s+/)[0] ?? '';
-  if (isLikelyDomainPath(raw) || isLikelyDomainPath(firstToken)) return false;
-  if (!isLocalChatPath(raw)) return false;
-  if (hasExplicitLocalPathPrefix(raw) || chatPathHasFileExtension(raw)) return true;
-  return HISTORICAL_TAGGED_RELATIVE_PATH_RE.test(raw) && !ALL_CAPS_ACRONYM_SLASH_RE.test(raw);
-}
-
-/**
- * Scan `#N:(path)` attachment tags explicitly with parenthesis balancing so paths
- * containing spaces, parentheses (e.g. `Report (Final).pdf`), or special chars
- * do not split mid-filename and expose raw directory paths.
- */
-function extractTaggedAttachmentSpans(
-  text: string,
-  nonLocalRanges: ReadonlyArray<readonly [number, number]>,
-): TaggedAttachmentSpan[] {
-  const spans: TaggedAttachmentSpan[] = [];
-  const tagStartRe = /#(\d+):\(/g;
-  let match: RegExpExecArray | null;
-  while ((match = tagStartRe.exec(text)) !== null) {
-    const tagStart = match.index;
-    const innerStart = tagStart + match[0].length;
-    const closeIdx = findTaggedAttachmentCloseParen(text, innerStart);
-    if (closeIdx < 0) {
-      tagStartRe.lastIndex = tagStart + 1;
-      continue;
-    }
-    const tagEnd = closeIdx + 1;
-    const rawInner = text.slice(innerStart, closeIdx);
-    if (
-      nonLocalRanges.some(([left, right]) => left <= tagStart && tagStart < right)
-      || !isTaggedLocalAttachmentPath(rawInner)
-    ) {
-      tagStartRe.lastIndex = tagStart + 1;
-      continue;
-    }
-    spans.push({
-      tagStart,
-      tagEnd,
-      badgePrefix: `#${match[1]}`,
-      path: rawInner,
-    });
-    tagStartRe.lastIndex = tagEnd;
-  }
-  return spans;
-}
-
-function isCompactBadgePath(path: string, isTaggedAttachment: boolean): boolean {
-  return isTaggedAttachment || path.startsWith('/') || path.startsWith('\\\\') || /^[A-Za-z]:\\/.test(path);
 }
 
 function splitPathsAndUrlsCore(
@@ -13871,19 +14071,13 @@ function splitPathsAndUrlsCore(
         }
         const parts: h.JSX.Element[] = [];
         const nonLocalRanges = findNonLocalReferenceRanges(chunkText);
+        const pathMatches = findPlainTextPathMatches(chunkText, nonLocalRanges);
         let pathLast = 0;
         let matchedAnyPath = false;
-        PATH_REGEX.lastIndex = 0;
-        let pm: RegExpExecArray | null;
-        while ((pm = PATH_REGEX.exec(chunkText)) !== null) {
-          const path = pm[1];
-          if (path.length < 3) continue;
-          const matchStart = pm.index;
-          const matchEnd = matchStart + pm[0].length;
-          if (nonLocalRanges.some(([left, right]) => matchStart < right && matchEnd > left)) continue;
-          if (isLikelyDomainPath(path) || /^(?:\/\/|\\\\)/.test(path)) continue;
+        for (const pm of pathMatches) {
+          const { path } = pm;
           matchedAnyPath = true;
-          const leadingSlice = chunkText.slice(pathLast, pm.index);
+          const leadingSlice = chunkText.slice(pathLast, pm.start);
           const isImage = !!onImagePreview && isLocalChatPath(path) && isImagePreviewPath(path);
           const shouldHoist = hoistImagePreviews && isImage;
           if (leadingSlice.trim().length > 0) {
@@ -13895,11 +14089,11 @@ function splitPathsAndUrlsCore(
             segmentBodyParts.push(leadingSlice);
             parts.push(<span key={`t${absBaseOffset + pathLast}`}>{leadingSlice}</span>);
           }
-          emitPathItem(parts, path, absBaseOffset + pm.index, false, undefined, false);
+          emitPathItem(parts, path, absBaseOffset + pm.start, false, undefined, false);
           if (!(shouldHoist && compactPathBadge && isCompactBadgePath(path, false))) {
             segmentBodyParts.push(path);
           }
-          pathLast = pm.index + pm[0].length;
+          pathLast = pm.end;
         }
         if (pathLast < chunkText.length) {
           const trailing = chunkText.slice(pathLast);

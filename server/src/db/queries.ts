@@ -18,6 +18,7 @@ import { EXECUTION_CLONE_KIND } from '../../../shared/execution-clone.js';
 import { MACHINE_PRESENCE_STALENESS_MS, NODE_ROLE, type NodeRole } from '../../../shared/remote-exec.js';
 import type { ProviderQuotaMeta } from '../../../shared/provider-quota.js';
 import { deleteTokenUsageFactsForServer, deleteTokenUsageFactsForUser } from './token-usage-queries.js';
+import { preserveWorkReportServerNamesTx } from '../work-reports/server-counts.js';
 import { insertControlledServerWithNodeId } from '../services/controlled-node-identity.js';
 import { revokeAllGuestLinksForOwnerTx } from '../services/remote-desktop-guest-links.js';
 import { nextSessionValidAfter } from '../security/user-status.js';
@@ -535,7 +536,9 @@ export async function deleteUser(db: Database, userId: string): Promise<void> {
     await tx.execute('DELETE FROM channel_bindings WHERE bot_id IN (SELECT id FROM platform_bots WHERE user_id = $1)', [userId]);
     await tx.execute('DELETE FROM platform_bots WHERE user_id = $1', [userId]);
 
-    // 4. Delete owned servers (ON DELETE CASCADE cleans up controlled_nodes, machine_groups, RD, document shares, pins, etc.)
+    // 4. Preserve historical server names for any surviving reports before ON DELETE SET NULL clears server_id.
+    await preserveWorkReportServerNamesTx(tx, serverIds);
+    // Delete owned servers (ON DELETE CASCADE cleans up controlled_nodes, machine_groups, RD, document shares, pins, etc.)
     await tx.execute('DELETE FROM servers WHERE user_id = $1', [userId]);
 
     // 5. Delete capability tables in topological child-to-parent order (avoids non-cascading FKs to versions/items/operations)
@@ -1002,6 +1005,7 @@ export async function deleteServer(db: Database, id: string, userId: string): Pr
     await tx.execute('DELETE FROM channel_bindings WHERE server_id = $1', [id]);
     await tx.execute('DELETE FROM sessions WHERE server_id = $1', [id]);
     await revokeControlledNodeEnrollmentsForServersTx(tx, [id]);
+    await preserveWorkReportServerNamesTx(tx, [id]);
     await tx.execute('UPDATE servers SET host_server_id = NULL WHERE host_server_id = $1', [id]);
     const result = await tx.execute('DELETE FROM servers WHERE id = $1 AND user_id = $2', [id, userId]);
     return result.changes > 0;

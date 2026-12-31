@@ -21,6 +21,7 @@ import { __resetPrefCacheForTests } from '../../src/hooks/usePref.js';
 import { PREF_KEY_AUTO_DICTATE_ON_FOCUS } from '../../src/constants/prefs.js';
 import { setFileRelayUser } from '../../src/r2-relay-preference.js';
 import { loadAgyModelPreference } from '../../src/agy-model-preference.js';
+import { resetReconnectOutboxForTests } from '../../src/util/reconnect-send-outbox.js';
 
 if (!HTMLElement.prototype.scrollIntoView) {
   HTMLElement.prototype.scrollIntoView = vi.fn();
@@ -154,8 +155,8 @@ const {
 } = harnessState;
 
 describe('SessionControls (queue & send)', () => {
-  afterEach(() => setupSessionControlsAfterEach(__resetPrefCacheForTests));
-  beforeEach(() => setupSessionControlsBeforeEach());
+  afterEach(() => { resetReconnectOutboxForTests(); setupSessionControlsAfterEach(__resetPrefCacheForTests); });
+  beforeEach(() => { resetReconnectOutboxForTests(); setupSessionControlsBeforeEach(); });
 
   it('clears input after send', () => {
     const ws = makeWs();
@@ -696,7 +697,7 @@ describe('SessionControls (queue & send)', () => {
     expect(screen.getByText('queue after assistant text')).toBeDefined();
   });
 
-  it('surfaces a normal send as locally failed when the socket write throws', () => {
+  it('keeps a normal send pending (no red localFailure) when the socket throws WebSocket not connected', () => {
     const ws = makeWs();
     ws.sendSessionCommandUrgent.mockImplementation(() => {
       throw new Error('WebSocket not connected');
@@ -722,8 +723,9 @@ describe('SessionControls (queue & send)', () => {
 
     expect(onSend).toHaveBeenCalledWith('qwen-session', 'must not vanish', expect.objectContaining({
       commandId: expect.any(String),
-      localFailure: 'WebSocket not connected',
     }));
+    const sentMeta = onSend.mock.calls[0]?.[2] as { localFailure?: string } | undefined;
+    expect(sentMeta?.localFailure).toBeUndefined();
   });
 
   it('falls back to HTTP send when the socket write throws and serverId is available', () => {
@@ -786,7 +788,7 @@ describe('SessionControls (queue & send)', () => {
       sessionName: 'qwen-session',
       text: 'http only send',
       commandId: expect.any(String),
-    }));
+    }), expect.objectContaining({ signal: expect.any(AbortSignal) }));
     expect(onSend).toHaveBeenCalledWith('qwen-session', 'http only send', expect.objectContaining({
       commandId: expect.any(String),
     }));
@@ -855,7 +857,7 @@ describe('SessionControls (queue & send)', () => {
     }
   });
 
-  it('keeps a running transport send visible as failed when the socket write throws', () => {
+  it('keeps a running transport send pending (no red failed badge) when the socket throws WebSocket not connected', () => {
     const ws = makeWs();
     ws.sendSessionCommandUrgent.mockImplementation(() => {
       throw new Error('WebSocket not connected');
@@ -876,14 +878,76 @@ describe('SessionControls (queue & send)', () => {
 
     selectQueueDeliveryMode();
     const input = screen.getByRole('textbox') as HTMLDivElement;
-    input.textContent = 'failed queued send';
+    input.textContent = 'queued while reconnecting';
     fireEvent.input(input);
     fireEvent.keyDown(input, { key: 'Enter', shiftKey: false });
 
     expect(onSend).not.toHaveBeenCalled();
-    expect(screen.getByText('failed queued send')).toBeDefined();
-    expect(screen.getByLabelText('sendFailedLabel')).toBeDefined();
-    expect(screen.getByRole('button', { name: 'retrySend' })).toBeDefined();
+    expect(screen.getByText('queued while reconnecting')).toBeDefined();
+    expect(screen.getByLabelText('sendingLabel')).toBeDefined();
+    expect(screen.queryByLabelText('sendFailedLabel')).toBeNull();
+  });
+
+  it('preserves offline transport queued send across reconnect empty snapshot and auto-replays with original commandId', async () => {
+    const ws = makeWs();
+    let wsConnected = false;
+    ws.sendSessionCommandUrgent.mockImplementation(() => {
+      if (!wsConnected) throw new Error('WebSocket not connected');
+    });
+    const view = render(
+      <SessionControls
+        ws={ws as any}
+        connected={false}
+        serverId="srv-reconn-q"
+        activeSession={makeTransportSession({
+          name: 'qwen-reconn',
+          agentType: 'qwen',
+          state: 'running',
+          transportPendingMessageVersion: 1,
+          transportPendingMessageEntries: [],
+        })}
+        quickData={makeQuickData() as any}
+      />,
+    );
+
+    selectQueueDeliveryMode();
+    const input = screen.getByRole('textbox') as HTMLDivElement;
+    input.textContent = 'offline busy send';
+    fireEvent.input(input);
+    fireEvent.keyDown(input, { key: 'Enter', shiftKey: false });
+
+    // Survives authoritative empty queue snapshot upon reconnect!
+    wsConnected = true;
+    view.rerender(
+      <SessionControls
+        ws={ws as any}
+        connected={true}
+        serverId="srv-reconn-q"
+        activeSession={makeTransportSession({
+          name: 'qwen-reconn',
+          agentType: 'qwen',
+          state: 'running',
+          transportPendingMessageVersion: 2,
+          transportPendingMessageEntries: [],
+        })}
+        quickData={makeQuickData() as any}
+      />,
+    );
+    expect(screen.getByText('offline busy send')).toBeDefined();
+    expect(screen.queryByLabelText('sendFailedLabel')).toBeNull();
+
+    // Emitting session.event connected replays the exact original commandId via WS.
+    ws.sendSessionCommandUrgent.mockClear();
+    act(() => {
+      ws.emit({ type: 'session.event', event: 'connected' });
+    });
+    await waitFor(() => {
+      expect(ws.sendSessionCommandUrgent).toHaveBeenCalledWith('send', expect.objectContaining({
+        sessionName: 'qwen-reconn',
+        text: 'offline busy send',
+        commandId: expect.any(String),
+      }));
+    });
   });
 
   it('keeps an optimistic queue entry across transient non-running session snapshots', () => {
@@ -1469,7 +1533,7 @@ describe('SessionControls (queue & send)', () => {
     expect(screen.getByText('queued text fallback')).toBeDefined();
   });
 
-  it('marks a local queued send failed instead of removing it when command.failed arrives', () => {
+  it('keeps a local queued send pending (no red badge) on retryable daemon_offline and marks failed on terminal command.failed', () => {
     const ws = makeWs();
     render(
       <SessionControls
@@ -1501,6 +1565,19 @@ describe('SessionControls (queue & send)', () => {
     });
 
     expect(screen.getByText('failed but visible')).toBeDefined();
+    expect(screen.getByLabelText('sendingLabel')).toBeDefined();
+    expect(screen.queryByLabelText('sendFailedLabel')).toBeNull();
+
+    // Terminal semantic rejection still flips to failed cleanly.
+    act(() => {
+      ws.emit({
+        type: 'command.failed',
+        session: 'qwen-session',
+        commandId: sent.commandId,
+        reason: 'session_not_found',
+        retryable: false,
+      });
+    });
     expect(screen.getByLabelText('sendFailedLabel')).toBeDefined();
     expect(screen.getByRole('button', { name: 'retrySend' })).toBeDefined();
   });
@@ -2240,7 +2317,7 @@ describe('SessionControls (queue & send)', () => {
   it('keeps a failed local queue row out of Append and lets Stop remain a real cancel', () => {
     const ws = makeWs();
     ws.sendSessionCommandUrgent.mockImplementationOnce(() => {
-      throw new Error('WebSocket not connected');
+      throw new Error('API 403: forbidden');
     });
     render(
       <SessionControls
@@ -3887,5 +3964,147 @@ describe('SessionControls (queue & send)', () => {
     expect(screen.getByText('second queued text')).toBeDefined();
   });
 
+  it('edits and cancels unsent local queued outbox entries atomically offline so reconnect never sends stale text', async () => {
+    const ws = makeWs({ connected: false });
+    ws.sendSessionCommandUrgent = vi.fn(() => { throw new Error('WebSocket not connected'); });
+    ws.sendSessionCommand = vi.fn(() => { throw new Error('WebSocket not connected'); });
+    const runningSession = makeSession({
+      name: 'qwen-session',
+      agentType: 'qwen',
+      runtimeType: 'transport',
+      state: 'running',
+    });
+
+    render(
+      <SessionControls
+        ws={ws as any}
+        connected={false}
+        activeSession={runningSession}
+        quickData={makeQuickData() as any}
+      />,
+    );
+
+    // Send offline while busy (no serverId -> stays pure local unsent in outbox).
+    selectQueueDeliveryMode();
+    const input = screen.getByRole('textbox') as HTMLDivElement;
+    input.textContent = 'draft one';
+    fireEvent.input(input);
+    fireEvent.keyDown(input, { key: 'Enter', shiftKey: false });
+    expect(screen.getByText('draft one')).toBeDefined();
+
+    // Edit unsent local entry -> composer loads text, re-submit updates outbox atomically.
+    fireEvent.click(screen.getByRole('button', { name: /edit/i }));
+    input.textContent = 'draft edited';
+    fireEvent.input(input);
+    fireEvent.keyDown(input, { key: 'Enter', shiftKey: false });
+    expect(screen.queryByText('draft one')).toBeNull();
+    expect(screen.getByText('draft edited')).toBeDefined();
+
+    // Cancel unsent local entry -> removed from outbox so reconnect never sends it!
+    fireEvent.click(screen.getByRole('button', { name: /delete/i }));
+    expect(screen.queryByText('draft edited')).toBeNull();
+
+    // Also verify retryable daemon_error keeps a queued card pending (not failed).
+    cleanup();
+    const ws2 = makeWs({ connected: true });
+    ws2.sendSessionCommandUrgent = vi.fn();
+    ws2.sendSessionCommand = vi.fn();
+    render(
+      <SessionControls
+        ws={ws2 as any}
+        connected={true}
+        activeSession={runningSession}
+        quickData={makeQuickData() as any}
+      />,
+    );
+    const input2 = screen.getByRole('textbox') as HTMLDivElement;
+    input2.textContent = 'retryable daemon error msg';
+    fireEvent.input(input2);
+    fireEvent.keyDown(input2, { key: 'Enter', shiftKey: false });
+    const sentCmdId = (ws2.sendSessionCommandUrgent.mock.calls.at(-1)?.[1] as { commandId?: string })?.commandId;
+    expect(sentCmdId).toBeTruthy();
+
+    await act(async () => {
+      ws2.emit({
+        type: 'command.failed',
+        session: 'qwen-session',
+        commandId: sentCmdId,
+        reason: 'daemon_error',
+        retryable: true,
+      });
+    });
+    expect(screen.getByText('retryable daemon error msg')).toBeDefined();
+    expect(document.querySelector('.queued-message-status-failed')).toBeNull();
+  });
+
+  it('protects a live-WS queued send when disconnect occurs immediately before any ack and empty reconnect snapshot arrives', async () => {
+    const ws = makeWs({ connected: true });
+    ws.sendSessionCommandUrgent = vi.fn();
+    ws.sendSessionCommand = vi.fn();
+    const runningSession = makeSession({
+      name: 'qwen-session',
+      agentType: 'qwen',
+      runtimeType: 'transport',
+      state: 'running',
+    });
+
+    render(
+      <SessionControls
+        ws={ws as any}
+        connected={true}
+        activeSession={runningSession}
+        quickData={makeQuickData() as any}
+      />,
+    );
+
+    selectQueueDeliveryMode();
+    const input = screen.getByRole('textbox') as HTMLDivElement;
+    input.textContent = 'written then dropped';
+    fireEvent.input(input);
+    fireEvent.keyDown(input, { key: 'Enter', shiftKey: false });
+    expect(screen.getByText('written then dropped')).toBeDefined();
+    const firstPayload = ws.sendSessionCommandUrgent.mock.calls[0]?.[1] as { commandId: string };
+    expect(firstPayload?.commandId).toBeTruthy();
+
+    // Immediately disconnect before any ACK/echo/command.failed arrives.
+    ws.connected = false;
+    await act(async () => {
+      ws.emit({ type: 'daemon.disconnected' });
+    });
+
+    // Empty authoritative reconnect snapshot arrives -> MUST NOT swallow the card!
+    await act(async () => {
+      ws.emit({
+        type: 'timeline.event',
+        event: {
+          eventId: 'state-empty-after-drop',
+          sessionId: 'qwen-session',
+          type: 'session.state',
+          ts: Date.now() + 10,
+          seq: 2,
+          epoch: 2,
+          source: 'daemon',
+          confidence: 'high',
+          payload: {
+            state: 'running',
+            queueEpoch: 'queue-epoch-2',
+            queueAuthorityId: 'queue-authority-2',
+            pendingMessageVersion: 2,
+            pendingMessageEntries: [],
+          },
+        },
+      });
+    });
+    expect(screen.getByText('written then dropped')).toBeDefined();
+
+    // Reconnect replays exact original commandId!
+    ws.connected = true;
+    await act(async () => {
+      ws.emit({ type: 'daemon.reconnected' });
+      await new Promise((r) => setTimeout(r, 80));
+    });
+    const replayed = ws.sendSessionCommandUrgent.mock.calls.filter((c) => (c[1] as { commandId?: string })?.commandId === firstPayload.commandId);
+    expect(replayed.length).toBeGreaterThanOrEqual(2);
+  });
 
 });

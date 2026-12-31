@@ -29,6 +29,7 @@ import {
 } from '@shared/tts-config.js';
 import { isNative } from '../native.js';
 import { UiTreeBlocklistSection } from '../components/UiTreeBlocklistSection.js';
+import { ChannelPluginsSettings } from '../components/ChannelPluginsSettings.js';
 import { hasNativeProPlugin, openNativeProSettings, setNativeProLiveActivityPreferences } from '../pro-extension.js';
 import { validatePasswordComplexity } from '@shared/password-rules.js';
 import { AUTH_ERROR_CODES } from '@shared/auth-error-codes.js';
@@ -82,6 +83,7 @@ import { KeyboardShortcutsSection } from '../components/KeyboardShortcutsSection
 import { ScreenCaptureSettingsCard } from '../components/ScreenCaptureSettingsCard.js';
 import { LocalAutomationPanel, consumePendingLocalAutomationTab } from '../components/LocalAutomationPanel.js';
 import { ProximityPresenceSettingsCard } from '../components/ProximityPresenceSettingsCard.js';
+import { MobileAssistantSettingsCard } from '../components/MobileAssistantSettingsCard.js';
 import { LOCAL_AUTOMATION_OPEN_EVENT } from '@shared/local-automation.js';
 import { getPcAppBridge, getPcAppScreenCaptureBridge } from '../native-platform.js';
 import { SharedVoiceSection } from '../components/SharedVoiceSection.js';
@@ -147,13 +149,14 @@ interface PushServerItem {
   online: boolean;
 }
 
-export type SettingsTab = 'profile' | 'notifications' | 'security' | 'shortcuts' | 'guide' | 'automation';
+export type SettingsTab = 'profile' | 'notifications' | 'security' | 'shortcuts' | 'channels' | 'guide' | 'automation';
 
 const SETTINGS_TABS: ReadonlyArray<{ id: SettingsTab; labelKey: string }> = [
   { id: 'profile', labelKey: 'settings.tab_profile' },
   { id: 'notifications', labelKey: 'settings.tab_notifications' },
   { id: 'security', labelKey: 'settings.tab_security' },
   { id: 'shortcuts', labelKey: 'settings.tab_shortcuts' },
+  { id: 'channels', labelKey: 'settings.tab_channels' },
   { id: 'guide', labelKey: 'settings.tab_guide' },
 ];
 
@@ -169,6 +172,8 @@ interface Props {
   serverUrl?: string | null;
   activeProjectName?: string | null;
   activeProjectKey?: VoiceHotwordProjectInput;
+  activeServerId?: string | null;
+  activeSessionName?: string | null;
   serverNamesById?: Record<string, string> | null;
   focusTarget?: {
     section: 'voice-hotwords';
@@ -211,6 +216,8 @@ export function SettingsPage({
   serverUrl,
   activeProjectName,
   activeProjectKey,
+  activeServerId = null,
+  activeSessionName = null,
   serverNamesById,
   focusTarget = null,
   initialTab = 'profile',
@@ -2615,6 +2622,8 @@ export function SettingsPage({
 
               <ProximityPresenceSettingsCard onOpenScanner={onOpenQrScanner} />
 
+              <MobileAssistantSettingsCard />
+
               <UiTreeBlocklistSection />
             </div>
           )}
@@ -2631,6 +2640,20 @@ export function SettingsPage({
                 onChangeOverrides={onChangeShortcutOverrides}
               />
               {hasScreenCapture && <ScreenCaptureSettingsCard />}
+            </div>
+          )}
+
+          {activeTab === 'channels' && (
+            <div
+              role="tabpanel"
+              id="settings-tabpanel-channels"
+              aria-labelledby="settings-tab-channels"
+              aria-label={t('settings.tab_channels')}
+            >
+              <ChannelPluginsSettings
+                serverUrl={serverUrl}
+                serverNamesById={serverNamesById}
+              />
             </div>
           )}
 
@@ -2672,7 +2695,11 @@ export function SettingsPage({
               aria-labelledby="settings-tab-automation"
               aria-label={t('settings.tab_automation')}
             >
-              <LocalAutomationPanel />
+              <LocalAutomationPanel
+                activeServerId={activeServerId}
+                activeSessionName={activeSessionName}
+                serverNamesById={serverNamesById}
+              />
             </div>
           )}
         </div>

@@ -1243,9 +1243,11 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
   const normalizedPropRelayOrigin = externalRelayOriginProp !== undefined
     ? (externalRelayOriginProp ? normalizeRelayOrigin(externalRelayOriginProp) : null)
     : undefined;
+  const wsMatchesTarget = ws ? doesWsMatchTarget(ws, serverId, normalizedPropRelayOrigin) : false;
+  const matchedWs = wsMatchesTarget ? ws : null;
   const resolvedExternalRelayOrigin = normalizedPropRelayOrigin !== undefined
     ? normalizedPropRelayOrigin
-    : (ws?.getExternalRelayOrigin?.() ? normalizeRelayOrigin(ws.getExternalRelayOrigin()) : null);
+    : (matchedWs?.getExternalRelayOrigin?.() ? normalizeRelayOrigin(matchedWs.getExternalRelayOrigin()) : null);
   const syncOrderToServer = useCallback((ids: string[]) => {
     if (reorderTimerRef.current) clearTimeout(reorderTimerRef.current);
     reorderTimerRef.current = setTimeout(() => {
@@ -1257,8 +1259,7 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
         }).catch(() => {});
         return;
       }
-      const wsMatches = ws ? doesWsMatchTarget(ws, serverId, normalizedPropRelayOrigin) : false;
-      const explicitAccountUserId = wsMatches ? ws?.getExplicitAccountUserId?.() : undefined;
+      const explicitAccountUserId = matchedWs?.getExplicitAccountUserId?.();
       if (explicitAccountUserId !== undefined) {
         apiFetch(`/api/server/${encodeURIComponent(serverId)}/sub-sessions/reorder`, {
           method: 'PATCH',
@@ -1269,7 +1270,7 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
       }
       reorderSubSessions(serverId, ids).catch(() => {});
     }, 150);
-  }, [normalizedPropRelayOrigin, resolvedExternalRelayOrigin, serverId, ws]);
+  }, [matchedWs, resolvedExternalRelayOrigin, serverId]);
 
   // Use drag order if active, otherwise DB order (subSessions is pre-sorted).
   // Pinning is a stable partition over that authority: it never creates or

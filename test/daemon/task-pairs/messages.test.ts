@@ -519,7 +519,10 @@ describe('pair prompt consistency regressions', () => {
       buildReworkNoticeMessage(pair, { P0: 1, P1: 0, P2: 0, P3: 0, P4: 0 }),
     ];
 
-    expect(TASK_PAIR_IDENTITY_HANDOFF_RULE).toContain('session_identity_set(identityScope="pair", append=true)');
+    expect(TASK_PAIR_IDENTITY_HANDOFF_RULE).toContain('session_identity_set(identityScope="pair")');
+    expect(TASK_PAIR_IDENTITY_HANDOFF_RULE).toContain('no append');
+    expect(TASK_PAIR_IDENTITY_HANDOFF_RULE).toContain('dedup/drop conflicts, overwrite');
+    expect(TASK_PAIR_IDENTITY_HANDOFF_RULE).not.toMatch(/append\s*[:=]\s*true/i);
     expect(TASK_PAIR_IDENTITY_HANDOFF_RULE).toContain('per-step progress');
     expect(TASK_PAIR_IDENTITY_HANDOFF_RULE).toContain('prefix cache');
     expect(TASK_PAIR_IDENTITY_HANDOFF_RULE).not.toContain('`');

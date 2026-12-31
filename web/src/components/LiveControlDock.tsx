@@ -1,0 +1,323 @@
+import { useState } from 'preact/hooks';
+import { useTranslation } from 'react-i18next';
+import { LIVE_CONTROL_VIEW_MODES, type LiveControlViewMode } from '@shared/live-control.js';
+import { getPcAppBridge } from '../native-platform.js';
+import { liveControlFleetRegistry } from '../lib/live-control/fleet-registry.js';
+import {
+  liveControlSessionHub,
+  useLiveControlState,
+  useLiveControlTargets,
+} from '../lib/live-control/session-hub.js';
+
+function localizeReason(t: (key: string, params?: Record<string, string | number>) => string, raw: string): string {
+  const key = `live_control.reason_${raw}`;
+  const translated = t(key);
+  return translated === key ? t('live_control.reason_generic', { code: raw }) : translated;
+}
+
+function formatStructuredParams(
+  t: (key: string, params?: Record<string, string | number>) => string,
+  params?: Record<string, string | number>,
+): Record<string, string | number> | undefined {
+  if (!params) return undefined;
+  const next: Record<string, string | number> = { ...params };
+  if (typeof next.actionKind === 'string') {
+    if (next.actionKind === 'batch') {
+      next.action = t('live_control.action_batch', { count: next.batchCount ?? 0 });
+    } else {
+      const label = t(`live_control.action_${next.actionKind}`, { defaultValue: next.actionKind });
+      next.action = next.detail !== undefined && next.detail !== ''
+        ? `${label}(${next.detail})`
+        : label;
+    }
+  }
+  if (typeof next.mode === 'string') {
+    next.mode = t(`live_control.view_${next.mode}`, { defaultValue: next.mode });
+  }
+  if (typeof next.error === 'string' && next.error) {
+    next.error = localizeReason(t, next.error);
+  }
+  return next;
+}
+
+export function LiveControlDock() {
+  const { t } = useTranslation();
+  const state = useLiveControlState();
+  const targets = useLiveControlTargets();
+  const [logExpanded, setLogExpanded] = useState(false);
+
+  if (!state.open) return null;
+
+  const connected = state.connectionState === 'connected';
+  const connecting = state.connectionState === 'connecting';
+  const canInstallLocalNode = Boolean(
+    getPcAppBridge()?.localNode?.installThisComputer
+    && state.localNodeStatus?.canInstallThisComputer
+    && !state.hasLocalTarget,
+  );
+
+  const statusLabel = (() => {
+    switch (state.connectionState) {
+      case 'connecting':
+        return t('live_control.status_connecting');
+      case 'connected':
+        return state.assistantSpeaking
+          ? t('live_control.status_speaking')
+          : t('live_control.status_connected');
+      case 'error':
+        return t('live_control.status_error');
+      case 'disconnected':
+        return t('live_control.status_disconnected');
+      default:
+        return t('live_control.status_idle');
+    }
+  })();
+
+  const handleViewChange = (mode: LiveControlViewMode) => {
+    liveControlSessionHub.switchView(mode);
+  };
+
+  return (
+    <aside
+      class="live-control-dock"
+      data-state={state.connectionState}
+      data-view-mode={state.viewMode}
+      aria-label={t('live_control.title')}
+    >
+      <div class="live-control-dock-row">
+        <div class="live-control-brand">
+          <span class={`live-control-dot is-${state.connectionState}`} aria-hidden="true" />
+          <strong>{t('live_control.title')}</strong>
+          <span class="live-control-status-text">{statusLabel}</span>
+        </div>
+
+        <div class="live-control-view-pills" role="tablist" aria-label={t('live_control.view_mode_label')}>
+          {LIVE_CONTROL_VIEW_MODES.map((mode) => (
+            <button
+              key={mode}
+              type="button"
+              role="tab"
+              aria-selected={state.viewMode === mode}
+              class={`live-control-pill${state.viewMode === mode ? ' is-active' : ''}`}
+              onClick={() => handleViewChange(mode)}
+            >
+              {t(`live_control.view_${mode}`)}
+            </button>
+          ))}
+        </div>
+
+        <select
+          class="live-control-target-select"
+          aria-label={t('live_control.target_label')}
+          value={state.focusedTargetId ?? ''}
+          onChange={(e) => {
+            const val = (e.currentTarget as HTMLSelectElement).value;
+            if (val) liveControlSessionHub.switchView('single', val);
+          }}
+        >
+          <option value="">{t('live_control.target_auto')}</option>
+          {targets.map((target) => (
+            <option key={target.id} value={target.id}>
+              {target.selector} {target.selector === '#0' && target.name === '#0' ? t('live_control.this_computer') : target.name}
+            </option>
+          ))}
+        </select>
+
+        <div class="live-control-actions">
+          {!connected && !connecting ? (
+            <button
+              type="button"
+              class="live-control-btn is-primary"
+              onClick={() => { void liveControlSessionHub.connect(); }}
+            >
+              {t('live_control.connect')}
+            </button>
+          ) : (
+            <button
+              type="button"
+              class="live-control-btn"
+              onClick={() => { void liveControlSessionHub.disconnect(); }}
+            >
+              {t('live_control.disconnect')}
+            </button>
+          )}
+
+          <button
+            type="button"
+            class={`live-control-btn${state.muted ? ' is-active' : ''}`}
+            disabled={!connected}
+            aria-pressed={state.muted}
+            onClick={() => liveControlSessionHub.toggleMute()}
+          >
+            {t(state.muted ? 'live_control.unmute' : 'live_control.mute')}
+          </button>
+
+          {state.assistantSpeaking && (
+            <button
+              type="button"
+              class="live-control-btn"
+              onClick={() => liveControlSessionHub.interruptSpeech()}
+            >
+              {t('live_control.interrupt')}
+            </button>
+          )}
+
+          <button
+            type="button"
+            class="live-control-btn is-danger"
+            onClick={() => { void liveControlSessionHub.emergencyStop(); }}
+          >
+            {t('live_control.stop')}
+          </button>
+
+          <button
+            type="button"
+            class="live-control-btn"
+            aria-expanded={logExpanded}
+            onClick={() => setLogExpanded((prev) => !prev)}
+          >
+            {t('live_control.activity')}
+          </button>
+
+          <button
+            type="button"
+            class="live-control-btn"
+            aria-label={t('live_control.settings_title')}
+            onClick={() => liveControlSessionHub.setSettingsOpen(true)}
+          >
+            {t('live_control.settings_short')}
+          </button>
+
+          <button
+            type="button"
+            class="live-control-icon-btn"
+            aria-label={t('window.close')}
+            onClick={() => liveControlSessionHub.closeDock()}
+          >×</button>
+        </div>
+      </div>
+
+      {state.viewMode === 'local' && (
+        <div class="live-control-banner is-info" role="status">
+          <span>
+            {!state.hasLocalTarget
+              ? t('live_control.local_node_missing')
+              : (state.localScreenActive
+                ? t('live_control.local_screen_active')
+                : t('live_control.local_screen_prompt'))}
+          </span>
+          <div class="live-control-banner-actions">
+            {!state.localScreenActive && (
+              <button
+                type="button"
+                class="live-control-btn is-primary"
+                onClick={() => { void liveControlSessionHub.requestLocalScreenShare(); }}
+              >
+                {t(state.localScreenDenied ? 'live_control.local_screen_retry' : 'live_control.local_screen_share')}
+              </button>
+            )}
+            {!state.hasLocalTarget && (canInstallLocalNode ? (
+              <button
+                type="button"
+                class="live-control-btn"
+                disabled={state.localNodeInstalling}
+                onClick={() => { void liveControlFleetRegistry.installLocalNode(); }}
+              >
+                {state.localNodeInstalling
+                  ? t('live_control.local_node_installing')
+                  : t('live_control.local_node_install')}
+              </button>
+            ) : (
+              <button
+                type="button"
+                class="live-control-btn"
+                onClick={() => liveControlSessionHub.setSettingsOpen(true)}
+              >
+                {t('live_control.local_node_select')}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {state.localNodeError && (
+        <div class="live-control-banner is-warning" role="alert">
+          <span>{t('live_control.local_node_install_failed', { reason: localizeReason(t, state.localNodeError) })}</span>
+        </div>
+      )}
+
+      {state.pendingFleetConfirmation && (
+        <div class="live-control-banner is-warning" role="alertdialog" aria-label={t('live_control.fleet_confirm_title')}>
+          <div class="live-control-banner-copy">
+            <strong>{t('live_control.fleet_confirm_title')}</strong>
+            <span>{t(state.pendingFleetConfirmation.actionSummaryKey, formatStructuredParams(t, state.pendingFleetConfirmation.actionSummaryParams))}</span>
+          </div>
+          <div class="live-control-banner-actions">
+            <button
+              type="button"
+              class="live-control-btn"
+              onClick={() => liveControlSessionHub.rejectFleetBroadcast()}
+            >
+              {t('live_control.reject')}
+            </button>
+            <button
+              type="button"
+              class="live-control-btn is-danger"
+              onClick={() => { void liveControlSessionHub.confirmFleetBroadcast(); }}
+            >
+              {t('live_control.confirm_execute')}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {(state.lastError || state.lastFallbackReason) && (
+        <div class="live-control-banner is-muted" role="status">
+          <span>
+            {state.lastError
+              ? t('live_control.error_banner', { reason: localizeReason(t, state.lastError) })
+              : t('live_control.fallback_banner', { reason: localizeReason(t, state.lastFallbackReason!) })}
+          </span>
+        </div>
+      )}
+
+      {logExpanded && (
+        <div class="live-control-drawer">
+          <div class="live-control-drawer-col">
+            <div class="live-control-drawer-title">{t('live_control.transcript')}</div>
+            <div class="live-control-scroll">
+              {state.transcript.length === 0 ? (
+                <p class="live-control-muted">{t('live_control.empty_transcript')}</p>
+              ) : (
+                state.transcript.slice(-16).map((item) => (
+                  <div key={item.id} class={`live-control-transcript-item is-${item.role}`}>
+                    <strong>{t(`live_control.role_${item.role}`)}</strong>
+                    <span>{item.text}</span>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+          <div class="live-control-drawer-col">
+            <div class="live-control-drawer-title">{t('live_control.action_log')}</div>
+            <div class="live-control-scroll">
+              {state.actionLog.length === 0 ? (
+                <p class="live-control-muted">{t('live_control.empty_actions')}</p>
+              ) : (
+                state.actionLog.slice(-16).map((entry) => {
+                  const params = formatStructuredParams(t, entry.summaryParams);
+                  return (
+                    <div key={entry.id} class={`live-control-action-item${entry.ok ? '' : ' is-error'}`}>
+                      <span class="live-control-action-tool">{t(`live_control.tool_${entry.tool}`, { defaultValue: entry.tool })}</span>
+                      <span class="live-control-action-summary">{t(entry.summaryKey, params)}</span>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </aside>
+  );
+}

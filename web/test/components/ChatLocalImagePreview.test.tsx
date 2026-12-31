@@ -104,7 +104,7 @@ describe('ChatLocalImagePreview streamed load lifecycle (tsk_5rf R2)', () => {
     expect(container.querySelector('.chat-local-image-preview-error .chat-local-image-preview-caption [data-testid="img-cap"]')).toBeTruthy();
   });
 
-  it('renders eagerly without loading="lazy" and recovers from error when retry is clicked', async () => {
+  it('renders lazily with async decoding and recovers from error when retry is clicked', async () => {
     const onLoadFailed = vi.fn();
     const loader = vi
       .fn()
@@ -121,7 +121,8 @@ describe('ChatLocalImagePreview streamed load lifecycle (tsk_5rf R2)', () => {
 
     await waitFor(() => expect(container.querySelector('img')).not.toBeNull());
     const initialImg = container.querySelector('img') as HTMLImageElement;
-    expect(initialImg.getAttribute('loading')).toBeNull();
+    expect(initialImg.getAttribute('loading')).toBe('lazy');
+    expect(initialImg.getAttribute('decoding')).toBe('async');
 
     // Expire / fail load -> enters error state with retry button, invokes onLoadFailed once.
     fireEvent.error(initialImg);

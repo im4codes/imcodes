@@ -127,6 +127,32 @@ export interface FsLsResponse extends FsBaseResponse {
   partial?: boolean;
 }
 
+export interface FsReadRequest {
+  type: 'fs.read';
+  requestId: string;
+  path: string;
+  /** Session whose project directory scopes this read, when available. */
+  sessionName?: string;
+  /** Explicit caller-supplied root constraint. */
+  allowedRoot?: string;
+  /** Optional stat-only mode (no content read). */
+  statOnly?: boolean;
+  /** Include SHA-256 digest when `statOnly` is true. */
+  includeSha256?: boolean;
+  /** Whole-file byte cap (or per-chunk hard cap when reading a byte range). */
+  maxBytes?: number;
+  /** Conditional cache fingerprint from a prior read. */
+  cachedVersion?: string;
+  /** True when resolving a chat file reference. */
+  chatFileReference?: boolean;
+  /** Optional non-negative byte offset for seek/chunked UTF-8 reads. */
+  offset?: number;
+  /** Optional positive maximum byte count for seek/chunked UTF-8 reads (capped server-side). */
+  length?: number;
+  /** Optional positive byte count to read from EOF (mutually exclusive with `offset`). */
+  tailBytes?: number;
+}
+
 export interface FsReadResponse extends FsBaseResponse {
   type: 'fs.read_response';
   content?: string;
@@ -148,6 +174,16 @@ export interface FsReadResponse extends FsBaseResponse {
   fileVersion?: string;
   /** True when the caller's `cachedVersion` matched the file on disk (no bytes read, no handle created). */
   notModified?: boolean;
+  /** Actual starting byte offset for a range/seek/tail read. */
+  offset?: number;
+  /** Actual UTF-8 byte count decoded and returned for a range/seek/tail read. */
+  bytesRead?: number;
+  /** Next byte offset (`offset + bytesRead`) for sequential pagination. */
+  nextOffset?: number;
+  /** True when the range read reached EOF (`offset + bytesRead >= size`). */
+  eof?: boolean;
+  /** True when the returned slice does not cover the full file (`offset > 0 || offset + bytesRead < size`). */
+  truncated?: boolean;
   /** Redacted daemon-side candidate labels for a chat file reference. */
   attemptedLocations?: string[];
   /** Number of bounded filename-search matches; newest mtime is selected. */

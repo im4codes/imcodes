@@ -519,6 +519,11 @@ public class BackgroundPushService extends Service {
             String serverId = data != null ? data.optString("serverId", "") : "";
             String session = data != null ? data.optString("session", "") : "";
             String type = data != null ? data.optString("type", "") : "";
+            if (MobileAssistantBackgroundRunner.isSilentWakeEvent(data)) {
+                // Silent wake for Android Personal Assistant: execute without showing a chat alert notification.
+                MobileAssistantBackgroundRunner.handleSilentWakeFromJson(this, data);
+                return;
+            }
             String toolUseId = data != null ? data.optString("toolUseId", "") : "";
             String recommendedAnswer = data != null ? data.optString("recommendedAnswer", "") : "";
             String userId = data != null ? data.optString("userId", "") : "";

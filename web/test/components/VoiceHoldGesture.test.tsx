@@ -4436,7 +4436,7 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     } as any;
     const onSend = vi.fn();
 
-    // 1. Synchronous local send rejection (no HTTP serverId fallback) preserves text, draft, and focus
+    // 1. Synchronous terminal local send rejection (no HTTP serverId fallback) preserves text, draft, and focus
     const localRejectView = render(
       <SessionControls
         ws={ws}
@@ -4449,7 +4449,7 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     );
     const localInput = document.querySelector('.controls-input') as HTMLDivElement;
     ws.sendSessionCommand.mockImplementationOnce(() => {
-      throw new Error('local socket error');
+      throw new Error('Message too large');
     });
     dispatchPointer(localInput, 'pointerdown', 180, 500, 1);
     await vi.advanceTimersByTimeAsync(350);
@@ -4462,7 +4462,7 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     expect(onSend).toHaveBeenCalledWith(
       'deck_local_reject_voice',
       '本地发送失败语音',
-      expect.objectContaining({ localFailure: 'local socket error' }),
+      expect.objectContaining({ localFailure: 'Message too large' }),
     );
     expect(localInput.textContent).toBe('本地发送失败语音');
     expect(sessionStorage.getItem('rcc_draft_session:deck_local_reject_voice')).toBe('本地发送失败语音');

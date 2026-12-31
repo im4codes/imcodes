@@ -4,7 +4,6 @@
  * - Authenticated owner-scoped CRUD & secret rotation: `/api/automation-webhooks`
  * - Public signature-verified inbound endpoint: `POST /webhook/automation/:triggerId`
  */
-import { createHash, createHmac, timingSafeEqual as nodeTimingSafeEqual } from 'node:crypto';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import type { Env } from '../env.js';
@@ -15,14 +14,11 @@ import { rateLimiter } from '../security/lockout.js';
 import { logAudit } from '../security/audit.js';
 import { WsBridge } from '../ws/bridge.js';
 import { AUTH_ERROR_CODES } from '../../../shared/auth-error-codes.js';
-import { AUTHORIZATION_HEADER } from '../../../shared/http-header-names.js';
 import {
   AUTOMATION_WEBHOOK_AUDIT_ACTIONS,
   AUTOMATION_WEBHOOK_DELIVERY_TTL_MS,
   AUTOMATION_WEBHOOK_GITHUB_EVENT_NAMES,
-  AUTOMATION_WEBHOOK_HEADERS,
   AUTOMATION_WEBHOOK_MAX_BODY_BYTES,
-  AUTOMATION_WEBHOOK_MAX_DELIVERY_ID_CHARS,
   AUTOMATION_WEBHOOK_MAX_FILTER_ITEM_CHARS,
   AUTOMATION_WEBHOOK_MAX_FILTER_ITEMS,
   AUTOMATION_WEBHOOK_MAX_NAME_CHARS,
@@ -32,17 +28,27 @@ import {
   AUTOMATION_WEBHOOK_RATE_LIMIT_MAX,
   AUTOMATION_WEBHOOK_RATE_LIMIT_WINDOW_MS,
   AUTOMATION_WEBHOOK_SESSION_NAME_PATTERN,
-  AUTOMATION_WEBHOOK_SIGNATURE_PREFIX,
   AUTOMATION_WEBHOOK_STATUS,
   buildAutomationWebhookPath,
   buildBoundedAutomationWebhookDaemonPayload,
   extractAutomationWebhookEvent,
+  getAutomationWebhookProviderSpec,
+  listAutomationWebhookProviderCatalog,
   matchesAutomationWebhookFilter,
   normalizeAutomationWebhookFilters,
   type AutomationWebhookDto,
   type AutomationWebhookFilters,
   type AutomationWebhookProvider,
 } from '../../../shared/automation-webhooks.js';
+import {
+  extractFeishuChallenge,
+  extractInboundDeliveryId,
+  extractInboundEventName,
+  hasExplicitFeishuAuthHeader,
+  unwrapFeishuEncryptedPayload,
+  verifyFeishuChallengeToken,
+  verifyInboundSignature,
+} from './automation-webhook-verify.js';
 import logger from '../util/logger.js';
 
 interface AutomationWebhookRow {
@@ -77,6 +83,30 @@ const filtersSchema = z.object({
 }).strict();
 
 const AUTOMATION_WEBHOOK_MAX_SESSION_NAME_CHARS = 128;
+const AUTOMATION_WEBHOOK_MAX_CUSTOM_SECRET_CHARS = 512;
+
+const customSecretSchema = z.string().trim().min(1).max(AUTOMATION_WEBHOOK_MAX_CUSTOM_SECRET_CHARS);
+
+const DEFAULT_GENERATED_SECRET_BYTES = 32;
+
+function generateProviderSecret(provider: AutomationWebhookProvider): string {
+  const bytes = getAutomationWebhookProviderSpec(provider).generatedSecretBytes ?? DEFAULT_GENERATED_SECRET_BYTES;
+  return randomHex(bytes);
+}
+
+function validateCustomSecretForProvider(
+  provider: AutomationWebhookProvider,
+  secret: string,
+): { ok: true } | { ok: false; error: string; maxSecretChars?: number } {
+  const spec = getAutomationWebhookProviderSpec(provider);
+  if (!spec.supportsCustomSecret) {
+    return { ok: false, error: 'custom_secret_not_supported' };
+  }
+  if (spec.maxSecretChars !== undefined && secret.length > spec.maxSecretChars) {
+    return { ok: false, error: 'secret_too_long', maxSecretChars: spec.maxSecretChars };
+  }
+  return { ok: true };
+}
 
 const createWebhookSchema = z.object({
   serverId: z.string().trim().min(1).max(128),
@@ -86,6 +116,7 @@ const createWebhookSchema = z.object({
   filters: filtersSchema.optional(),
   promptTemplate: z.string().max(AUTOMATION_WEBHOOK_MAX_TEMPLATE_CHARS).optional(),
   enabled: z.boolean().optional(),
+  secret: customSecretSchema.optional(),
 }).strict();
 
 const updateWebhookSchema = z.object({
@@ -94,6 +125,11 @@ const updateWebhookSchema = z.object({
   filters: filtersSchema.optional(),
   promptTemplate: z.string().max(AUTOMATION_WEBHOOK_MAX_TEMPLATE_CHARS).optional(),
   enabled: z.boolean().optional(),
+  secret: customSecretSchema.optional(),
+}).strict();
+
+const rotateSecretSchema = z.object({
+  secret: customSecretSchema.optional(),
 }).strict();
 
 const RAW_EXECUTOR_AGENT_TYPES = new Set(['shell', 'script']);
@@ -222,59 +258,6 @@ async function readBoundedBodyBytes(
   return { ok: true, body: Buffer.concat(chunks, total) };
 }
 
-// ── Constant-time HMAC-SHA256 & Bearer verification ───────────────────────────
-function verifyHmacSha256Signature(
-  rawBody: Buffer,
-  secret: string,
-  headerValue: string | undefined,
-): boolean {
-  if (!headerValue) return false;
-  const trimmed = headerValue.trim();
-  if (!trimmed.toLowerCase().startsWith(AUTOMATION_WEBHOOK_SIGNATURE_PREFIX)) {
-    return false;
-  }
-  const hex = trimmed.slice(AUTOMATION_WEBHOOK_SIGNATURE_PREFIX.length);
-  if (!/^[0-9a-fA-F]{64}$/.test(hex)) {
-    return false;
-  }
-  const expected = createHmac('sha256', secret).update(rawBody).digest();
-  const actual = Buffer.from(hex, 'hex');
-  if (expected.length !== actual.length) return false;
-  return nodeTimingSafeEqual(expected, actual);
-}
-
-function verifyBearerSecret(secret: string, authHeader: string | undefined): boolean {
-  if (!authHeader) return false;
-  const match = /^Bearer\s+(\S+)$/i.exec(authHeader.trim());
-  if (!match) return false;
-  const token = match[1] ?? '';
-  if (!token) return false;
-  // Hash both sides to fixed 32-byte digests before timingSafeEqual so lengths never leak.
-  const expectedDigest = createHash('sha256').update(secret, 'utf8').digest();
-  const actualDigest = createHash('sha256').update(token, 'utf8').digest();
-  return nodeTimingSafeEqual(expectedDigest, actualDigest);
-}
-
-function verifyInboundSignature(
-  provider: AutomationWebhookProvider,
-  rawBody: Buffer,
-  secret: string,
-  headers: Headers,
-): boolean {
-  if (provider === AUTOMATION_WEBHOOK_PROVIDERS.GITHUB) {
-    return verifyHmacSha256Signature(
-      rawBody,
-      secret,
-      headers.get(AUTOMATION_WEBHOOK_HEADERS.GITHUB_SIGNATURE_256) ?? undefined,
-    );
-  }
-  const sigHeader = headers.get(AUTOMATION_WEBHOOK_HEADERS.IMCODES_SIGNATURE_256) ?? undefined;
-  if (sigHeader !== undefined) {
-    return verifyHmacSha256Signature(rawBody, secret, sigHeader);
-  }
-  return verifyBearerSecret(secret, headers.get(AUTHORIZATION_HEADER) ?? undefined);
-}
-
 // ── Authenticated Management API (`/api/automation-webhooks`) ─────────────────
 export const automationWebhookApiRoutes = new Hono<{
   Bindings: Env;
@@ -282,6 +265,10 @@ export const automationWebhookApiRoutes = new Hono<{
 }>();
 
 automationWebhookApiRoutes.use('*', requireAuth());
+
+automationWebhookApiRoutes.get('/providers', (c) => {
+  return c.json({ providers: listAutomationWebhookProviderCatalog() });
+});
 
 automationWebhookApiRoutes.post('/', async (c) => {
   const userId = c.get('userId');
@@ -302,7 +289,18 @@ automationWebhookApiRoutes.post('/', async (c) => {
     return c.json({ error: 'invalid_payload', details: parsed.error.flatten() }, 400);
   }
 
-  const { serverId, sessionName, name, provider, promptTemplate, enabled } = parsed.data;
+  const { serverId, sessionName, name, provider, promptTemplate, enabled, secret: suppliedSecret } = parsed.data;
+  if (suppliedSecret !== undefined) {
+    const secretCheck = validateCustomSecretForProvider(provider, suppliedSecret);
+    if (!secretCheck.ok) {
+      return c.json(
+        secretCheck.maxSecretChars !== undefined
+          ? { error: secretCheck.error, maxSecretChars: secretCheck.maxSecretChars }
+          : { error: secretCheck.error },
+        400,
+      );
+    }
+  }
   const filters = normalizeAutomationWebhookFilters(parsed.data.filters ?? {});
 
   // Owner check: prevent binding triggers to another user's server.
@@ -318,7 +316,7 @@ automationWebhookApiRoutes.post('/', async (c) => {
   }
 
   const id = `awh_${randomHex(16)}`;
-  const secret = randomHex(32);
+  const secret = suppliedSecret ?? generateProviderSecret(provider);
   const secretEncrypted = encryptSecret(secret, encryptionKey, automationWebhookSecretAad(userId, id));
   const now = Date.now();
   const isEnabled = enabled ?? true;
@@ -407,18 +405,43 @@ automationWebhookApiRoutes.patch('/:id', async (c) => {
     return `$${params.length}`;
   };
 
-  if (parsed.data.sessionName !== undefined) {
-    const owned = await c.env.DB.queryOne<{ server_id: string }>(
-      'SELECT server_id FROM automation_webhooks WHERE id = $1 AND user_id = $2',
+  let owned: { server_id: string; provider: AutomationWebhookProvider } | null = null;
+  if (parsed.data.sessionName !== undefined || parsed.data.secret !== undefined) {
+    owned = await c.env.DB.queryOne<{ server_id: string; provider: AutomationWebhookProvider }>(
+      'SELECT server_id, provider FROM automation_webhooks WHERE id = $1 AND user_id = $2',
       [triggerId, userId],
     );
     if (!owned) {
       return c.json({ error: 'webhook_not_found' }, 404);
     }
-    if (await isUnsupportedRawExecutorTarget(c.env.DB, owned.server_id, parsed.data.sessionName)) {
+  }
+
+  if (parsed.data.sessionName !== undefined) {
+    if (await isUnsupportedRawExecutorTarget(c.env.DB, owned!.server_id, parsed.data.sessionName)) {
       return c.json({ error: 'unsupported_target_session' }, 400);
     }
     setClauses.push(`session_name = ${pushParam(parsed.data.sessionName)}`);
+  }
+  if (parsed.data.secret !== undefined) {
+    const encryptionKey = c.env.BOT_ENCRYPTION_KEY;
+    if (!encryptionKey || !encryptionKey.trim()) {
+      return c.json({ error: 'server_misconfigured' }, 500);
+    }
+    const secretCheck = validateCustomSecretForProvider(owned!.provider, parsed.data.secret);
+    if (!secretCheck.ok) {
+      return c.json(
+        secretCheck.maxSecretChars !== undefined
+          ? { error: secretCheck.error, maxSecretChars: secretCheck.maxSecretChars }
+          : { error: secretCheck.error },
+        400,
+      );
+    }
+    const encrypted = encryptSecret(
+      parsed.data.secret,
+      encryptionKey,
+      automationWebhookSecretAad(userId, triggerId),
+    );
+    setClauses.push(`secret_encrypted = ${pushParam(encrypted)}`);
   }
   if (parsed.data.name !== undefined) {
     setClauses.push(`name = ${pushParam(parsed.data.name)}`);
@@ -478,15 +501,42 @@ automationWebhookApiRoutes.post('/:id/rotate-secret', async (c) => {
     return c.json({ error: 'server_misconfigured' }, 500);
   }
 
-  const existing = await c.env.DB.queryOne<{ id: string; server_id: string }>(
-    'SELECT id, server_id FROM automation_webhooks WHERE id = $1 AND user_id = $2',
+  const existing = await c.env.DB.queryOne<{ id: string; server_id: string; provider: AutomationWebhookProvider }>(
+    'SELECT id, server_id, provider FROM automation_webhooks WHERE id = $1 AND user_id = $2',
     [triggerId, userId],
   );
   if (!existing) {
     return c.json({ error: 'webhook_not_found' }, 404);
   }
 
-  const newSecret = randomHex(32);
+  let suppliedSecret: string | undefined;
+  const rawBodyText = await c.req.text();
+  if (rawBodyText.trim().length > 0) {
+    let body: unknown;
+    try {
+      body = JSON.parse(rawBodyText);
+    } catch {
+      return c.json({ error: 'invalid_json' }, 400);
+    }
+    const parsed = rotateSecretSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: 'invalid_payload', details: parsed.error.flatten() }, 400);
+    }
+    if (parsed.data.secret !== undefined) {
+      const secretCheck = validateCustomSecretForProvider(existing.provider, parsed.data.secret);
+      if (!secretCheck.ok) {
+        return c.json(
+          secretCheck.maxSecretChars !== undefined
+            ? { error: secretCheck.error, maxSecretChars: secretCheck.maxSecretChars }
+            : { error: secretCheck.error },
+          400,
+        );
+      }
+    }
+    suppliedSecret = parsed.data.secret;
+  }
+
+  const newSecret = suppliedSecret ?? generateProviderSecret(existing.provider);
   const encrypted = encryptSecret(newSecret, encryptionKey, automationWebhookSecretAad(userId, triggerId));
   const now = Date.now();
 
@@ -577,9 +627,19 @@ automationWebhookInboundRoutes.post('/:triggerId', async (c) => {
   }
 
   // Always verify signature against exact raw bytes BEFORE leaking disabled/filtered/duplicate/user status.
-  if (!verifyInboundSignature(row.provider, rawBody, secret, c.req.raw.headers)) {
-    logger.warn({ triggerId, provider: row.provider }, 'Automation webhook signature verification failed');
-    return c.json({ error: 'unauthorized' }, 401);
+  const isSignatureValid = verifyInboundSignature(row.provider, rawBody, secret, c.req.raw.headers);
+  let verifiedChallenge: string | null = null;
+  if (!isSignatureValid) {
+    if (
+      row.provider === AUTOMATION_WEBHOOK_PROVIDERS.FEISHU_BITABLE
+      && !hasExplicitFeishuAuthHeader(c.req.raw.headers)
+    ) {
+      verifiedChallenge = verifyFeishuChallengeToken(rawBody, secret);
+    }
+    if (!verifiedChallenge) {
+      logger.warn({ triggerId, provider: row.provider }, 'Automation webhook signature verification failed');
+      return c.json({ error: 'unauthorized' }, 401);
+    }
   }
 
   if (!await isUserActive(c.env.DB, row.user_id)) {
@@ -600,9 +660,11 @@ automationWebhookInboundRoutes.post('/:triggerId', async (c) => {
     return c.json({ error: 'rate_limited', retryAfter: 60 }, 429);
   }
 
-  const eventHeader = row.provider === AUTOMATION_WEBHOOK_PROVIDERS.GITHUB
-    ? (c.req.header(AUTOMATION_WEBHOOK_HEADERS.GITHUB_EVENT) ?? undefined)
-    : (c.req.header(AUTOMATION_WEBHOOK_HEADERS.IMCODES_EVENT) ?? undefined);
+  if (verifiedChallenge !== null) {
+    return c.json({ challenge: verifiedChallenge });
+  }
+
+  const eventHeader = extractInboundEventName(row.provider, c.req.raw.headers);
 
   if (row.provider === AUTOMATION_WEBHOOK_PROVIDERS.GITHUB && eventHeader === AUTOMATION_WEBHOOK_GITHUB_EVENT_NAMES.PING) {
     return c.json({ ok: true, pong: true });
@@ -619,13 +681,20 @@ automationWebhookInboundRoutes.post('/:triggerId', async (c) => {
     return c.json({ error: 'invalid_json' }, 400);
   }
 
-  const rawDeliveryId = row.provider === AUTOMATION_WEBHOOK_PROVIDERS.GITHUB
-    ? c.req.header(AUTOMATION_WEBHOOK_HEADERS.GITHUB_DELIVERY)
-    : (c.req.header(AUTOMATION_WEBHOOK_HEADERS.IMCODES_DELIVERY)
-      ?? c.req.header(AUTOMATION_WEBHOOK_HEADERS.GITHUB_DELIVERY));
-  const deliveryId = rawDeliveryId && rawDeliveryId.trim()
-    ? rawDeliveryId.trim().slice(0, AUTOMATION_WEBHOOK_MAX_DELIVERY_ID_CHARS)
-    : undefined;
+  if (row.provider === AUTOMATION_WEBHOOK_PROVIDERS.FEISHU_BITABLE) {
+    const unwrapped = unwrapFeishuEncryptedPayload(payload, secret);
+    if (!unwrapped.ok) {
+      logger.warn({ triggerId, provider: row.provider }, 'Failed to unwrap encrypted Feishu webhook payload');
+      return c.json({ error: 'invalid_encrypted_payload' }, 400);
+    }
+    payload = unwrapped.payload;
+    const challenge = extractFeishuChallenge(payload);
+    if (challenge !== null) {
+      return c.json({ challenge });
+    }
+  }
+
+  const deliveryId = extractInboundDeliveryId(row.provider, c.req.raw.headers, payload, rawBody, eventHeader);
 
   const now = Date.now();
   if (deliveryId) {

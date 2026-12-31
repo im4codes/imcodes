@@ -2470,4 +2470,312 @@ describe('clearDeliveredAskQuestionNotifications', () => {
     expect(pushGetDeliveredNotificationsMock).toHaveBeenCalledTimes(1);
     expect(pushRemoveDeliveredNotificationsMock).toHaveBeenCalledWith({ notifications: [matchingItem] });
   });
+
+  it('forwards confirmed APNs/FCM tokens to mobile-assistant-bridge and seeds cached confirmed target on init', async () => {
+    localStorage.clear();
+    apiFetchMock.mockReset().mockResolvedValue({ ok: true, commands: [] });
+    pushCheckPermissionsMock.mockReset().mockResolvedValue({ receive: 'granted' });
+    pushRequestPermissionsMock.mockReset().mockResolvedValue({ receive: 'granted' });
+    pushRegisterMock.mockReset().mockResolvedValue(undefined);
+    pushAddListenerMock.mockReset().mockImplementation((eventName: string, handler: (payload: unknown) => unknown) => {
+      pushListeners[eventName] = handler;
+      return Promise.resolve({ remove: vi.fn(async () => {}) });
+    });
+    const syncDeviceMock = vi.fn(async () => ({
+      supported: true,
+      deviceId: 'iphone-push-1',
+      platform: 'ios',
+      deviceName: 'Owner iPhone',
+      capabilities: { location: true },
+    }));
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      Plugins: {
+        ImcodesPro: {
+          configureAuth: vi.fn(async () => ({ ok: true })),
+          clearAuth: vi.fn(async () => ({ ok: true })),
+          syncPersonalAssistantDevice: syncDeviceMock,
+        },
+      },
+    };
+    const tokSeed = '1'.repeat(64);
+    const tokNew = '2'.repeat(64);
+    const { recordRegisteredPushTarget } = await import('../src/push-token-registry.js');
+    await recordRegisteredPushTarget({
+      token: tokSeed,
+      platform: 'ios',
+      apiKey: 'api-key',
+      serverUrl: 'https://app.im.codes',
+      userId: 'u-alice',
+      generation: 1,
+      confirmed: true,
+      supersedeHistory: false,
+    });
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ ok: true, unregisterToken: 'unreg-1' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    try {
+      const { initPushNotifications } = await import('../src/push-notifications.js');
+      await initPushNotifications('api-key', 'https://app.im.codes', 'u-alice');
+
+      await vi.waitFor(() => {
+        expect(syncDeviceMock).toHaveBeenCalledWith({ pushToken: tokSeed });
+      });
+
+      syncDeviceMock.mockClear();
+      await pushListeners.registration?.({ value: tokNew });
+      await vi.waitFor(() => {
+        expect(syncDeviceMock).toHaveBeenCalledWith({ pushToken: tokNew });
+      });
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('drops stale account push confirmation and stale init across account/server switches', async () => {
+    localStorage.clear();
+    const { resetMobileAssistantBridgeForTests } = await import('../src/mobile-assistant-bridge.js');
+    resetMobileAssistantBridgeForTests();
+
+    const registerBodies: Array<{ expectedUserId?: string | null; body: Record<string, unknown> }> = [];
+    apiFetchMock.mockReset().mockImplementation(async (path: string, init?: RequestInit & { expectedUserId?: string | null }) => {
+      if (path === '/api/mobile-assistant/devices/register' && init?.body) {
+        registerBodies.push({
+          expectedUserId: init.expectedUserId,
+          body: JSON.parse(String(init.body)) as Record<string, unknown>,
+        });
+      }
+      return { ok: true, commands: [] };
+    });
+
+    const configureAuthCalls: Array<{ serverOrigin: string; userId: string }> = [];
+    const syncDeviceMock = vi.fn(async () => ({
+      supported: true,
+      deviceId: 'iphone-race-1',
+      platform: 'ios',
+      deviceName: 'Owner iPhone',
+      capabilities: { location: true },
+    }));
+    const replySyncCalls: string[] = [];
+    let releaseReplySyncA!: () => void;
+    let holdReplySyncA = false;
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      Plugins: {
+        PushReplyAuth: {
+          syncAuth: vi.fn(async (opts: { userId: string }) => {
+            replySyncCalls.push(opts.userId);
+            if (holdReplySyncA && opts.userId === 'u-alice') {
+              await new Promise<void>((resolve) => { releaseReplySyncA = resolve; });
+            }
+            return { ok: true };
+          }),
+          clearAuth: vi.fn(async () => ({ ok: true })),
+        },
+        ImcodesPro: {
+          configureAuth: vi.fn(async (opts: { serverOrigin: string; userId: string }) => {
+            configureAuthCalls.push({ serverOrigin: opts.serverOrigin, userId: opts.userId });
+            return { ok: true };
+          }),
+          clearAuth: vi.fn(async () => ({ ok: true })),
+          syncPersonalAssistantDevice: syncDeviceMock,
+        },
+      },
+    };
+
+    pushCheckPermissionsMock.mockReset().mockResolvedValue({ receive: 'granted' });
+    pushRequestPermissionsMock.mockReset().mockResolvedValue({ receive: 'granted' });
+    pushRegisterMock.mockReset().mockResolvedValue(undefined);
+    const activeRegistrationHandlers: Array<(payload: unknown) => unknown> = [];
+    pushAddListenerMock.mockReset().mockImplementation((eventName: string, handler: (payload: unknown) => unknown) => {
+      pushListeners[eventName] = handler;
+      if (eventName === 'registration') activeRegistrationHandlers.push(handler);
+      return Promise.resolve({ remove: vi.fn(async () => {}) });
+    });
+
+    // 1) Stale init for Alice suspended at syncNativePushReplyAuth must abort after Bob initializes.
+    const { initPushNotifications } = await import('../src/push-notifications.js');
+    holdReplySyncA = true;
+    const initAliceStale = initPushNotifications('key-alice', 'https://server-a.im.codes', 'u-alice');
+    await vi.waitFor(() => expect(replySyncCalls).toContain('u-alice'));
+    await initPushNotifications('key-bob', 'https://server-b.im.codes', 'u-bob');
+    releaseReplySyncA();
+    await initAliceStale;
+    expect(configureAuthCalls.map((c) => c.userId)).toEqual(['u-bob']);
+
+    // 2) Stale confirmed push registration for Alice paused during recordRegisteredPushTarget
+    // must NOT bind Alice's token onto Bob's device row when released after switching to Bob.
+    holdReplySyncA = false;
+    registerBodies.length = 0;
+    const regModule = await import('../src/push-token-registry.js');
+    const origRecord = regModule.recordRegisteredPushTarget;
+    let releaseConfirmA!: () => void;
+    let confirmAPaused = false;
+    const tokAlice = 'a'.repeat(64);
+    const recordSpy = vi.spyOn(regModule, 'recordRegisteredPushTarget').mockImplementation(async (input) => {
+      if (input.token === tokAlice && input.confirmed === true) {
+        confirmAPaused = true;
+        await new Promise<void>((resolve) => { releaseConfirmA = resolve; });
+      }
+      return origRecord(input);
+    });
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ ok: true, unregisterToken: 'unreg-a' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    try {
+      await initPushNotifications('key-alice', 'https://server-a.im.codes', 'u-alice');
+      const aliceRegHandler = pushListeners.registration;
+      const aliceRegPromise = aliceRegHandler?.({ value: tokAlice });
+      await vi.waitFor(() => expect(confirmAPaused).toBe(true));
+
+      // Switch both account and server origin to Bob before Alice's confirmation write finishes.
+      await initPushNotifications('key-bob', 'https://server-b.im.codes', 'u-bob');
+      await vi.waitFor(() => expect(registerBodies.some((r) => r.expectedUserId === 'u-bob')).toBe(true));
+      registerBodies.length = 0;
+
+      // Release Alice's confirmation write and flush microtasks.
+      releaseConfirmA();
+      await aliceRegPromise;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      expect(registerBodies.some((r) => r.body.pushToken === tokAlice)).toBe(false);
+    } finally {
+      recordSpy.mockRestore();
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('invalidates assistant generation immediately on logout and prevents late logout from clearing a new login', async () => {
+    localStorage.clear();
+    const { resetMobileAssistantBridgeForTests, syncNativePersonalAssistantDevice } = await import('../src/mobile-assistant-bridge.js');
+    resetMobileAssistantBridgeForTests();
+
+    const registerBodies: Array<{ expectedUserId?: string | null; body: Record<string, unknown> }> = [];
+    apiFetchMock.mockReset().mockImplementation(async (path: string, init?: RequestInit & { expectedUserId?: string | null }) => {
+      if (path === '/api/mobile-assistant/devices/register' && init?.body) {
+        registerBodies.push({
+          expectedUserId: init.expectedUserId,
+          body: JSON.parse(String(init.body)) as Record<string, unknown>,
+        });
+      }
+      return { ok: true, commands: [] };
+    });
+
+    let nativeAuthOwner: string | null = null;
+    const authCallOrder: string[] = [];
+    const clearAuthSpy = vi.fn(async () => {
+      authCallOrder.push('clear');
+      nativeAuthOwner = null;
+      return { ok: true };
+    });
+    const configureAuthSpy = vi.fn(async (opts: { userId: string }) => {
+      authCallOrder.push(`configure:${opts.userId}`);
+      nativeAuthOwner = opts.userId;
+      return { ok: true };
+    });
+    let releaseSyncAlice!: (v: unknown) => void;
+    let holdSyncAlice = false;
+    const syncDeviceMock = vi.fn(() => {
+      if (holdSyncAlice) {
+        holdSyncAlice = false;
+        return new Promise((resolve) => { releaseSyncAlice = resolve; });
+      }
+      return Promise.resolve({
+        supported: true,
+        deviceId: 'iphone-logout-race',
+        platform: 'ios',
+        deviceName: 'Owner iPhone',
+        capabilities: { location: true },
+      });
+    });
+
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      Plugins: {
+        PushReplyAuth: {
+          syncAuth: vi.fn(async () => ({ ok: true })),
+          clearAuth: vi.fn(async () => ({ ok: true })),
+        },
+        ImcodesPro: {
+          configureAuth: configureAuthSpy,
+          clearAuth: clearAuthSpy,
+          syncPersonalAssistantDevice: syncDeviceMock,
+        },
+      },
+    };
+
+    let releaseRemoveListener!: () => void;
+    let holdRemoveListener = false;
+    let listenerRemoved = false;
+    pushCheckPermissionsMock.mockReset().mockResolvedValue({ receive: 'granted' });
+    pushRequestPermissionsMock.mockReset().mockResolvedValue({ receive: 'granted' });
+    pushRegisterMock.mockReset().mockResolvedValue(undefined);
+    pushAddListenerMock.mockReset().mockImplementation((eventName: string, handler: (payload: unknown) => unknown) => {
+      pushListeners[eventName] = handler;
+      return Promise.resolve({
+        remove: vi.fn(async () => {
+          if (holdRemoveListener && !listenerRemoved) {
+            listenerRemoved = true;
+            await new Promise<void>((resolve) => { releaseRemoveListener = resolve; });
+          }
+        }),
+      });
+    });
+
+    const { initPushNotifications, stopAndroidBackgroundPushOnLogout } = await import('../src/push-notifications.js');
+    const tokAlice = 'c'.repeat(64);
+    const tokBob = 'd'.repeat(64);
+
+    // 1) Initialize Alice and start an in-flight sync that pauses in the native plugin.
+    await initPushNotifications('key-alice', 'https://server-a.im.codes', 'u-alice');
+    await vi.waitFor(() => expect(nativeAuthOwner).toBe('u-alice'));
+    holdSyncAlice = true;
+    const aliceInFlightSync = syncNativePersonalAssistantDevice({ pushToken: tokAlice });
+
+    // 2) Start logout while listener removal is suspended; new login Bob completes before listener removal finishes.
+    registerBodies.length = 0;
+    holdRemoveListener = true;
+    const logoutPromise = stopAndroidBackgroundPushOnLogout();
+
+    // Even before logout finishes, Alice's in-flight sync MUST be invalidated and must not register tokAlice.
+    releaseSyncAlice({
+      supported: true,
+      deviceId: 'iphone-logout-race',
+      platform: 'ios',
+      deviceName: 'Owner iPhone',
+      capabilities: { location: true },
+    });
+    expect(await aliceInFlightSync).toBe(false);
+    expect(registerBodies).toHaveLength(0);
+
+    // Complete Bob's login while Alice's logout is still awaiting listener removal.
+    await initPushNotifications('key-bob', 'https://server-b.im.codes', 'u-bob');
+    await vi.waitFor(() => expect(nativeAuthOwner).toBe('u-bob'));
+    await syncNativePersonalAssistantDevice({ pushToken: tokBob });
+    await vi.waitFor(() => expect(registerBodies.some((r) => r.expectedUserId === 'u-bob' && r.body.pushToken === tokBob)).toBe(true));
+
+    // Release Alice's hung listener removal and finish logout.
+    releaseRemoveListener();
+    await logoutPromise;
+
+    // Bob's native auth and cached push token must remain intact after stale logout completes:
+    // Alice's clearAuth may run before Bob's configureAuth (FIFO), never after it.
+    expect(nativeAuthOwner).toBe('u-bob');
+    expect(authCallOrder.lastIndexOf('clear')).toBeLessThan(authCallOrder.lastIndexOf('configure:u-bob'));
+    registerBodies.length = 0;
+    await syncNativePersonalAssistantDevice();
+    expect(registerBodies[0]?.expectedUserId).toBe('u-bob');
+    expect(registerBodies[0]?.body.pushToken).toBe(tokBob);
+  });
 });

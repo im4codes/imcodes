@@ -25,6 +25,7 @@ const {
   CHAT_IMAGE_IDB_MAX_BYTES,
   CHAT_IMAGE_IDB_MAX_ENTRIES,
   CHAT_IMAGE_IDB_MAX_SINGLE_BYTES,
+  CHAT_IMAGE_IDB_META_STORE_NAME,
   CHAT_IMAGE_IDB_STORE_NAME,
   CHAT_IMAGE_MEMORY_CACHE_LIMIT,
 } = await import('../../src/chat-image-preview-cache.js');
@@ -419,10 +420,11 @@ describe('chat local image preview cache boundary (tsk_5rf R2)', () => {
       req.onerror = () => reject(req.error);
     });
     await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(CHAT_IMAGE_IDB_STORE_NAME, 'readwrite');
+      const tx = db.transaction([CHAT_IMAGE_IDB_STORE_NAME, CHAT_IMAGE_IDB_META_STORE_NAME], 'readwrite');
       const store = tx.objectStore(CHAT_IMAGE_IDB_STORE_NAME);
+      const metaStore = tx.objectStore(CHAT_IMAGE_IDB_META_STORE_NAME);
       for (let i = 1; i < CHAT_IMAGE_IDB_MAX_ENTRIES - 1; i++) {
-        store.put({
+        const rec = {
           key: `prefill:${i}`,
           dataUrl: 'data:image/png;base64,QQ==',
           mimeType: 'image/png',
@@ -431,6 +433,14 @@ describe('chat local image preview cache boundary (tsk_5rf R2)', () => {
           createdAt: t0,
           expiresAt: t0 + CHAT_IMAGE_CACHE_TTL_MS,
           lastAccessedAt: t0 + i,
+        };
+        store.put(rec);
+        metaStore.put({
+          key: rec.key,
+          byteSize: rec.byteSize,
+          createdAt: rec.createdAt,
+          expiresAt: rec.expiresAt,
+          lastAccessedAt: rec.lastAccessedAt,
         });
       }
       tx.oncomplete = () => resolve();
@@ -459,11 +469,13 @@ describe('chat local image preview cache boundary (tsk_5rf R2)', () => {
 
     // Byte-budget concurrency test: pre-fill 144 MiB (9 x 16 MiB) and concurrently write 3 x 12 MiB entries
     await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(CHAT_IMAGE_IDB_STORE_NAME, 'readwrite');
+      const tx = db.transaction([CHAT_IMAGE_IDB_STORE_NAME, CHAT_IMAGE_IDB_META_STORE_NAME], 'readwrite');
       const store = tx.objectStore(CHAT_IMAGE_IDB_STORE_NAME);
+      const metaStore = tx.objectStore(CHAT_IMAGE_IDB_META_STORE_NAME);
       store.clear();
+      metaStore.clear();
       for (let i = 0; i < 9; i++) {
-        store.put({
+        const rec = {
           key: `big:${i}`,
           dataUrl: 'data:image/png;base64,QQ==',
           mimeType: 'image/png',
@@ -472,6 +484,14 @@ describe('chat local image preview cache boundary (tsk_5rf R2)', () => {
           createdAt: t0,
           expiresAt: t0 + CHAT_IMAGE_CACHE_TTL_MS,
           lastAccessedAt: t0 + i,
+        };
+        store.put(rec);
+        metaStore.put({
+          key: rec.key,
+          byteSize: rec.byteSize,
+          createdAt: rec.createdAt,
+          expiresAt: rec.expiresAt,
+          lastAccessedAt: rec.lastAccessedAt,
         });
       }
       tx.oncomplete = () => resolve();

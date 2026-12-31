@@ -30,11 +30,19 @@ import {
   renderStartupManagedSkillsText,
 } from '../../shared/memory-recall-format.js';
 import type { CloudSkillDocIndexResponse, CloudSkillDocsBinding } from '../../shared/cloud-docs.js';
+import { buildExternalMcpExtensionsHintText } from '../../shared/external-mcp-hint.js';
+import type {
+  ExternalMcpExtensionsHintBinding,
+  ExternalMcpExtensionsHintCatalog,
+} from '../../shared/external-mcp-hint.js';
 import {
   computeCloudSkillDocsAuthorityDigest,
   fetchCloudSkillDocsIndex,
   readCloudSkillDocsCacheEpoch,
 } from '../daemon/cloud-docs-mcp-client.js';
+import {
+  fetchTurnScopedExternalMcpHint,
+} from '../daemon/external-mcp-catalog-hint.js';
 import { readProcessSharedMachineAuthority } from '../daemon/shared-machine-authority-context.js';
 import { getSession } from '../store/session-store.js';
 import { isMemoryScope } from '../../shared/memory-scope.js';
@@ -386,8 +394,12 @@ async function buildTransportStartupMemoryForBootstrap(
     index: null,
     binding: undefined,
   };
+  let externalMcpResult: { catalog: ExternalMcpExtensionsHintCatalog | null; binding?: ExternalMcpExtensionsHintBinding } = {
+    catalog: null,
+    binding: undefined,
+  };
   try {
-    const [fetchedRemote, fetchedDocs] = await Promise.all([
+    const [fetchedRemote, fetchedDocs, fetchedExternalMcp] = await Promise.all([
       credentials
         ? fetchBackendStartupMemoryItems(credentials, namespace, STARTUP_MEMORY_TOTAL_LIMIT, { timeoutMs: BOOTSTRAP_BACKEND_FETCH_TIMEOUT_MS })
             .then((items) => {
@@ -400,10 +412,12 @@ async function buildTransportStartupMemoryForBootstrap(
       includeCloudSkillDocs
         ? fetchTurnScopedCloudSkillDocs({ sessionId, actorHistoryIsolated })
         : Promise.resolve({ index: null, binding: undefined }),
+      fetchTurnScopedExternalMcpHint({ sessionId }),
     ]);
     if (!acl.signal.aborted && getSharedMemoryAclEpoch() === acl.epoch) {
       remoteItems = fetchedRemote;
       cloudSkillDocsResult = fetchedDocs;
+      externalMcpResult = fetchedExternalMcp;
     }
   } finally {
     acl.cleanup();
@@ -423,6 +437,8 @@ async function buildTransportStartupMemoryForBootstrap(
     expectedAclEpoch: acl.epoch,
     cloudSkillDocsIndex: cloudSkillDocsResult.index,
     ...(cloudSkillDocsResult.binding ? { cloudSkillDocsBinding: cloudSkillDocsResult.binding } : {}),
+    externalMcpExtensionsCatalog: externalMcpResult.catalog,
+    ...(externalMcpResult.binding ? { externalMcpExtensionsBinding: externalMcpResult.binding } : {}),
   });
 }
 
@@ -441,11 +457,14 @@ export async function buildTransportStartupMemory(
     managedSkillsOnly?: boolean;
     includeManagedSkills?: boolean;
     includeCloudSkillDocs?: boolean;
+    includeExternalMcpHint?: boolean;
     actorHistoryIsolated?: boolean;
     remoteItems?: readonly MemorySearchResultItem[];
     expectedAclEpoch?: number;
     cloudSkillDocsIndex?: CloudSkillDocIndexResponse | null;
     cloudSkillDocsBinding?: CloudSkillDocsBinding;
+    externalMcpExtensionsCatalog?: ExternalMcpExtensionsHintCatalog | null;
+    externalMcpExtensionsBinding?: ExternalMcpExtensionsHintBinding;
     turnOrigin?: CanonicalCloudTurnAuthority;
   } = STARTUP_MEMORY_TOTAL_LIMIT,
 ): Promise<TransportMemoryRecallArtifact | undefined> {
@@ -483,7 +502,7 @@ export async function buildTransportStartupMemory(
     // Startup memory selection runs in the context-store worker (bounded L3
     // RPC), off the daemon main thread; falls back to the in-process selection
     // when the worker is not warm so startup never blocks the post-ack dispatch.
-    const [rawProcessedItems, rawObservationItems, cloudSkillDocsResult] = await Promise.all([
+    const [rawProcessedItems, rawObservationItems, cloudSkillDocsResult, externalMcpResult] = await Promise.all([
       managedSkillsOnly
         ? Promise.resolve([] as MemorySearchResultItem[])
         : isSharedNamespace && remoteItems.length === 0
@@ -504,6 +523,17 @@ export async function buildTransportStartupMemory(
             actorHistoryIsolated: options.actorHistoryIsolated,
             ...(options.turnOrigin ? { turnOrigin: options.turnOrigin } : {}),
           }),
+      options.includeExternalMcpHint === false
+        ? Promise.resolve({ catalog: null, binding: undefined })
+        : options.externalMcpExtensionsCatalog !== undefined
+        ? Promise.resolve({
+            catalog: options.externalMcpExtensionsCatalog,
+            binding: options.externalMcpExtensionsBinding,
+          })
+        : fetchTurnScopedExternalMcpHint({
+            sessionId: options.sessionId,
+            ...(options.turnOrigin ? { turnOrigin: options.turnOrigin } : {}),
+          }),
     ]);
     const aclInvalidatedMidFlight = getSharedMemoryAclEpoch() !== startAclEpoch;
     const processedItems = rawProcessedItems.filter((item) => {
@@ -518,6 +548,8 @@ export async function buildTransportStartupMemory(
     const observationItems = rawObservationItems.filter((item) => !isEnterpriseSharedScope(item.scope));
     const cloudSkillDocsIndex = aclInvalidatedMidFlight ? null : cloudSkillDocsResult.index;
     const cloudSkillDocsBinding = aclInvalidatedMidFlight ? undefined : cloudSkillDocsResult.binding;
+    const externalMcpExtensionsCatalog = aclInvalidatedMidFlight ? null : externalMcpResult.catalog;
+    const externalMcpExtensionsBinding = aclInvalidatedMidFlight ? undefined : externalMcpResult.binding;
     const memoryById = new Map([...processedItems, ...observationItems].map((item) => [item.id, item]));
     const processedById = new Map(processedItems.map((item) => [item.id, item]));
     const skillCandidates = options.includeManagedSkills === false
@@ -554,10 +586,13 @@ export async function buildTransportStartupMemory(
     const cloudSkillDocsText = cloudSkillDocsIndex
       ? buildStartupCloudSkillDocsText(cloudSkillDocsIndex)
       : '';
-    if (items.length === 0 && managedSkills.length === 0 && !cloudSkillDocsText) return undefined;
+    const externalMcpExtensionsText = externalMcpExtensionsCatalog
+      ? buildExternalMcpExtensionsHintText(externalMcpExtensionsCatalog)
+      : '';
+    if (items.length === 0 && managedSkills.length === 0 && !cloudSkillDocsText && !externalMcpExtensionsText) return undefined;
     const sourceKind = resolveStartupMemorySourceKind(items);
     const renderedBase = renderStartupMemoryText(selectedCandidates, memoryById);
-    const injectedText = [renderedBase, cloudSkillDocsText].filter(Boolean).join('\n\n');
+    const injectedText = [renderedBase, cloudSkillDocsText, externalMcpExtensionsText].filter(Boolean).join('\n\n');
     return {
       reason: 'startup',
       runtimeFamily: 'transport',
@@ -572,6 +607,10 @@ export async function buildTransportStartupMemory(
       ...(cloudSkillDocsText && cloudSkillDocsIndex ? {
         cloudSkillDocsIndex,
         ...(cloudSkillDocsBinding ? { cloudSkillDocsBinding } : {}),
+      } : {}),
+      ...(externalMcpExtensionsText && externalMcpExtensionsCatalog ? {
+        externalMcpExtensionsCatalog,
+        ...(externalMcpExtensionsBinding ? { externalMcpExtensionsBinding } : {}),
       } : {}),
     };
   } catch {

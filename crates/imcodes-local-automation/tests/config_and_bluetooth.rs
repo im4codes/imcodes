@@ -15,6 +15,7 @@ fn config_defaults_and_validation_enforce_bounds_and_hysteresis() {
     let mut cfg = LocalAutomationConfig::default();
     assert_eq!(cfg.bluetooth.enabled, false);
     assert_eq!(cfg.bluetooth.auto_unlock_enabled, false);
+    assert_eq!(cfg.bluetooth.lock_threshold_dbm, -90);
     assert!(cfg.bluetooth.unlock_threshold_dbm > cfg.bluetooth.lock_threshold_dbm);
 
     let default_rule = PhoneKeywordRule {
@@ -301,13 +302,17 @@ fn proximity_state_machine_enforces_paired_only_allowlists_hysteresis_and_cooldo
         None
     );
 
-    // Now both weak/lost -> requires 2 consecutive polls
+    // Now both weak/lost -> requires consecutive polls AND sustained signal_lost grace (25s).
     assert_eq!(
         sm.evaluate(&cfg, &weak_both, false, t0 + Duration::from_secs(8)),
         None
     );
     assert_eq!(
         sm.evaluate(&cfg, &weak_both, false, t0 + Duration::from_secs(10)),
+        None
+    );
+    assert_eq!(
+        sm.evaluate(&cfg, &weak_both, false, t0 + Duration::from_secs(33)),
         Some(ProximityEvent::Lock)
     );
 
@@ -321,11 +326,11 @@ fn proximity_state_machine_enforces_paired_only_allowlists_hysteresis_and_cooldo
         minor_type: None,
     }];
     assert_eq!(
-        sm.evaluate(&cfg, &lock_dev_near, true, t0 + Duration::from_secs(12)),
+        sm.evaluate(&cfg, &lock_dev_near, true, t0 + Duration::from_secs(37)),
         None
     );
     assert_eq!(
-        sm.evaluate(&cfg, &lock_dev_near, true, t0 + Duration::from_secs(14)),
+        sm.evaluate(&cfg, &lock_dev_near, true, t0 + Duration::from_secs(39)),
         None
     );
 
@@ -339,11 +344,11 @@ fn proximity_state_machine_enforces_paired_only_allowlists_hysteresis_and_cooldo
         minor_type: None,
     }];
     assert_eq!(
-        sm.evaluate(&cfg, &unlock_mid, true, t0 + Duration::from_secs(16)),
+        sm.evaluate(&cfg, &unlock_mid, true, t0 + Duration::from_secs(41)),
         None
     );
     assert_eq!(
-        sm.evaluate(&cfg, &unlock_mid, true, t0 + Duration::from_secs(18)),
+        sm.evaluate(&cfg, &unlock_mid, true, t0 + Duration::from_secs(43)),
         None
     );
 
@@ -357,30 +362,696 @@ fn proximity_state_machine_enforces_paired_only_allowlists_hysteresis_and_cooldo
         minor_type: None,
     }];
     assert_eq!(
-        sm.evaluate(&cfg, &unlock_near, true, t0 + Duration::from_secs(20)),
+        sm.evaluate(&cfg, &unlock_near, true, t0 + Duration::from_secs(45)),
         None
     );
     assert_eq!(
-        sm.evaluate(&cfg, &unlock_near, true, t0 + Duration::from_secs(22)),
+        sm.evaluate(&cfg, &unlock_near, true, t0 + Duration::from_secs(47)),
         Some(ProximityEvent::Unlock)
     );
 
     // Cooldown suppresses immediate repeat unlock
     assert_eq!(
-        sm.evaluate(&cfg, &unlock_near, true, t0 + Duration::from_secs(25)),
+        sm.evaluate(&cfg, &unlock_near, true, t0 + Duration::from_secs(50)),
         None
     );
     assert_eq!(
-        sm.evaluate(&cfg, &unlock_near, true, t0 + Duration::from_secs(27)),
+        sm.evaluate(&cfg, &unlock_near, true, t0 + Duration::from_secs(52)),
         None
     );
     // After 30s cooldown, unlock can fire again
     assert_eq!(
-        sm.evaluate(&cfg, &unlock_near, true, t0 + Duration::from_secs(53)),
+        sm.evaluate(&cfg, &unlock_near, true, t0 + Duration::from_secs(78)),
         None
     );
     assert_eq!(
-        sm.evaluate(&cfg, &unlock_near, true, t0 + Duration::from_secs(55)),
+        sm.evaluate(&cfg, &unlock_near, true, t0 + Duration::from_secs(80)),
         Some(ProximityEvent::Unlock)
     );
+}
+
+#[test]
+fn ble_companion_security_false_lock_suppression_and_diagnostics() {
+    use imcodes_local_automation::ble_proof_client::{
+        merge_ble_companion_device, BleCompanionSnapshot, BleScannerState,
+    };
+    use imcodes_local_automation::bluetooth::{
+        BleCompanionPresence, ProximityDeviceVerdict, BLE_COMPANION_DEVICE_ID,
+    };
+
+    let cfg = BluetoothProximityConfig {
+        enabled: true,
+        lock_device_ids: vec!["08:c7:b5:41:69:72".into()],
+        unlock_device_ids: vec!["08:c7:b5:41:69:72".into()],
+        lock_mode: BtLockMode::Any,
+        lock_threshold_dbm: -75,
+        unlock_threshold_dbm: -58,
+        trigger_on_signal_lost: true,
+        consecutive_weak_count: 2,
+        consecutive_near_count: 2,
+        cooldown_seconds: 30,
+        auto_unlock_enabled: true,
+        require_device_unlocked: false,
+        ..Default::default()
+    };
+    let mut sm = ProximityStateMachine::new();
+    let t0 = Instant::now();
+
+    let idle_iphone = vec![PairedBluetoothDevice {
+        id: "08:c7:b5:41:69:72".into(),
+        name: "iPhone 16".into(),
+        paired: true,
+        connected: false,
+        rssi: None,
+        minor_type: Some("Phone".into()),
+    }];
+    let connected_blip = vec![PairedBluetoothDevice {
+        id: "08:c7:b5:41:69:72".into(),
+        name: "iPhone 16".into(),
+        paired: true,
+        connected: true,
+        rssi: None,
+        minor_type: Some("Phone".into()),
+    }];
+
+    // Single-poll Classic BT Handoff blip MUST NOT arm away-lock.
+    assert_eq!(sm.evaluate_with_ble(&cfg, &connected_blip, false, t0, None), None);
+    assert!(!sm.is_armed_for_lock());
+    assert_eq!(
+        sm.evaluate_with_ble(&cfg, &idle_iphone, false, t0 + Duration::from_secs(2), None),
+        None
+    );
+    assert_eq!(
+        sm.evaluate_with_ble(&cfg, &idle_iphone, false, t0 + Duration::from_secs(4), None),
+        None
+    );
+
+    // Two consecutive healthy polls DO arm away-lock.
+    assert_eq!(
+        sm.evaluate_with_ble(&cfg, &connected_blip, false, t0 + Duration::from_secs(6), None),
+        None
+    );
+    assert!(!sm.is_armed_for_lock());
+    assert_eq!(
+        sm.evaluate_with_ble(&cfg, &connected_blip, false, t0 + Duration::from_secs(8), None),
+        None
+    );
+    assert!(sm.is_armed_for_lock());
+
+    // Unverified stranger BLE beacon MUST NOT suppress lock or trigger unlock.
+    let stranger_ble = BleCompanionPresence {
+        seen: true,
+        verified: false,
+        rssi: Some(-35),
+    };
+    assert_eq!(
+        sm.evaluate_with_ble(&cfg, &idle_iphone, true, t0 + Duration::from_secs(10), Some(stranger_ble)),
+        None
+    );
+    assert_eq!(
+        sm.evaluate_with_ble(&cfg, &idle_iphone, true, t0 + Duration::from_secs(12), Some(stranger_ble)),
+        None
+    );
+    let merged_unverified = merge_ble_companion_device(
+        idle_iphone.clone(),
+        &BleCompanionSnapshot {
+            ble_state: BleScannerState::Scanning,
+            seen: true,
+            rssi: Some(-35),
+            verified: false,
+            ..Default::default()
+        },
+        true,
+    );
+    let companion_row = merged_unverified
+        .iter()
+        .find(|d| d.id == BLE_COMPANION_DEVICE_ID)
+        .expect("companion row exists when pairing secret configured");
+    assert!(!companion_row.connected);
+    assert_eq!(companion_row.rssi, None);
+
+    // Verified paired BLE companion suppresses Classic BT idle lock while healthy nearby.
+    let verified_ble_healthy = BleCompanionPresence {
+        seen: true,
+        verified: true,
+        rssi: Some(-62),
+    };
+    for step in 0..4 {
+        assert_eq!(
+            sm.evaluate_with_ble(
+                &cfg,
+                &idle_iphone,
+                false,
+                t0 + Duration::from_secs(14 + step * 2),
+                Some(verified_ble_healthy),
+            ),
+            None
+        );
+    }
+
+    // Verified paired BLE companion with strong RSSI triggers Unlock even with Classic BT idle!
+    let verified_ble_near = BleCompanionPresence {
+        seen: true,
+        verified: true,
+        rssi: Some(-48),
+    };
+    assert_eq!(
+        sm.evaluate_with_ble(&cfg, &idle_iphone, true, t0 + Duration::from_secs(24), Some(verified_ble_near)),
+        None
+    );
+    assert_eq!(
+        sm.evaluate_with_ble(&cfg, &idle_iphone, true, t0 + Duration::from_secs(26), Some(verified_ble_near)),
+        Some(ProximityEvent::Unlock)
+    );
+
+    // build_status reflects live telemetry accurately.
+    let merged_verified = merge_ble_companion_device(
+        idle_iphone,
+        &BleCompanionSnapshot {
+            ble_state: BleScannerState::Scanning,
+            ble_error: None,
+            seen: true,
+            rssi: Some(-48),
+            last_seen_ms: Some(1_700_000_000_000),
+            peripheral_name: Some("iPhone 16 BLE".into()),
+            verified: true,
+            verified_unlocked: Some(true),
+        },
+        true,
+    );
+    let diag = sm.build_status(
+        &cfg,
+        &merged_verified,
+        true,
+        t0 + Duration::from_secs(30),
+        "scanning",
+        None,
+        true,
+        Some(-48),
+        Some(1_700_000_000_000),
+        true,
+        Some("iPhone 16 BLE".into()),
+        None,
+    );
+    assert!(diag.pc_locked);
+    assert_eq!(diag.ble_state, "scanning");
+    assert!(diag.ble_companion_verified);
+    assert_eq!(diag.ble_companion_rssi, Some(-48));
+    assert_eq!(diag.cooldown_remaining_sec, 26);
+    assert_eq!(diag.devices.len(), 1);
+    // Scoped BLE companion is verified & near (-48 >= -58), so iPhone diagnostics match state machine.
+    assert_eq!(diag.devices[0].verdict, ProximityDeviceVerdict::Near);
+    assert!(diag.devices[0].connected);
+    assert_eq!(diag.devices[0].rssi, Some(-48));
+
+    // Config JSON round-trip preserves bluetooth.enabled and bluetooth.requireDeviceUnlocked.
+    let mut disk_cfg = LocalAutomationConfig::default();
+    disk_cfg.bluetooth.enabled = true;
+    disk_cfg.bluetooth.require_device_unlocked = true;
+    let json = serde_json::to_string(&disk_cfg).unwrap();
+    let roundtrip: LocalAutomationConfig = serde_json::from_str(&json).unwrap();
+    assert!(roundtrip.bluetooth.enabled);
+    assert!(roundtrip.bluetooth.require_device_unlocked);
+}
+
+#[tokio::test]
+async fn ble_scoping_any_mode_arming_classic_errors_and_source_bound_unlock_proof() {
+    use imcodes_local_automation::bluetooth::{
+        BleCompanionPresence, ProximityEvaluation, ProximityUnlockSource, BLE_COMPANION_DEVICE_ID,
+    };
+    use imcodes_local_automation::config::PhonePlatform;
+    use imcodes_local_automation::phone::PhoneDeviceInfo;
+    use imcodes_local_automation::unlock_proof::{
+        verify_device_unlocked_for_source, BleUnlockProofVerifier, BoxFuture, UnlockGateResult,
+        UnlockProofOutcome, UsbUnlockVerifier, PROXIMITY_SECRET_LEN,
+    };
+
+    let t0 = Instant::now();
+    let verified_ble_near = BleCompanionPresence {
+        seen: true,
+        verified: true,
+        rssi: Some(-42),
+    };
+
+    // 1. BLE companion MUST NOT override unrelated devices (watch / missing arbitrary ID).
+    let watch_only_cfg = BluetoothProximityConfig {
+        enabled: true,
+        lock_device_ids: vec!["aa:bb:watch".into()],
+        unlock_device_ids: vec!["aa:bb:watch".into()],
+        lock_mode: BtLockMode::Any,
+        lock_threshold_dbm: -75,
+        unlock_threshold_dbm: -58,
+        trigger_on_signal_lost: true,
+        consecutive_weak_count: 1,
+        consecutive_near_count: 1,
+        cooldown_seconds: 0,
+        auto_unlock_enabled: true,
+        ..Default::default()
+    };
+    let watch_lost = vec![PairedBluetoothDevice {
+        id: "aa:bb:watch".into(),
+        name: "Pixel Watch".into(),
+        paired: true,
+        connected: false,
+        rssi: None,
+        minor_type: Some("Watch".into()),
+    }];
+    let mut sm_watch = ProximityStateMachine::new();
+    assert_eq!(
+        sm_watch.evaluate_poll(&watch_only_cfg, &watch_lost, true, true, t0, Some(verified_ble_near)),
+        None
+    );
+
+    // 2. Any-mode arming streak resets on mixed (healthy + weak) poll:
+    //    healthy -> mixed -> healthy MUST NOT arm!
+    let two_dev_any_cfg = BluetoothProximityConfig {
+        enabled: true,
+        lock_device_ids: vec!["d1".into(), "d2".into()],
+        lock_mode: BtLockMode::Any,
+        lock_threshold_dbm: -75,
+        unlock_threshold_dbm: -58,
+        trigger_on_signal_lost: true,
+        consecutive_weak_count: 2,
+        cooldown_seconds: 0,
+        ..Default::default()
+    };
+    let both_healthy = vec![
+        PairedBluetoothDevice { id: "d1".into(), name: "W1".into(), paired: true, connected: true, rssi: Some(-60), minor_type: Some("Watch".into()) },
+        PairedBluetoothDevice { id: "d2".into(), name: "W2".into(), paired: true, connected: true, rssi: Some(-60), minor_type: Some("Watch".into()) },
+    ];
+    let mixed = vec![
+        PairedBluetoothDevice { id: "d1".into(), name: "W1".into(), paired: true, connected: true, rssi: Some(-60), minor_type: Some("Watch".into()) },
+        PairedBluetoothDevice { id: "d2".into(), name: "W2".into(), paired: true, connected: true, rssi: Some(-85), minor_type: Some("Watch".into()) },
+    ];
+    let mut sm_any = ProximityStateMachine::new();
+    assert_eq!(sm_any.evaluate_poll(&two_dev_any_cfg, &both_healthy, true, false, t0, None), None);
+    assert!(!sm_any.is_armed_for_lock());
+    assert_eq!(sm_any.evaluate_poll(&two_dev_any_cfg, &mixed, true, false, t0 + Duration::from_secs(2), None), None);
+    assert!(!sm_any.is_armed_for_lock());
+    assert_eq!(sm_any.evaluate_poll(&two_dev_any_cfg, &both_healthy, true, false, t0 + Duration::from_secs(4), None), None);
+    assert!(!sm_any.is_armed_for_lock(), "gap in healthy polls must reset arming streak");
+    assert_eq!(sm_any.evaluate_poll(&two_dev_any_cfg, &both_healthy, true, false, t0 + Duration::from_secs(6), None), None);
+    assert!(sm_any.is_armed_for_lock());
+
+    // 3. Classic enumeration failure MUST NOT advance Classic streaks (neither arming nor locking).
+    let mut sm_err = ProximityStateMachine::new();
+    let one_watch_cfg = BluetoothProximityConfig {
+        enabled: true,
+        lock_device_ids: vec!["d1".into()],
+        lock_mode: BtLockMode::Any,
+        lock_threshold_dbm: -75,
+        unlock_threshold_dbm: -58,
+        trigger_on_signal_lost: true,
+        consecutive_weak_count: 2,
+        cooldown_seconds: 0,
+        ..Default::default()
+    };
+    let one_healthy = vec![PairedBluetoothDevice {
+        id: "d1".into(),
+        name: "W1".into(),
+        paired: true,
+        connected: true,
+        rssi: Some(-60),
+        minor_type: Some("Watch".into()),
+    }];
+    let one_weak = vec![PairedBluetoothDevice {
+        id: "d1".into(),
+        name: "W1".into(),
+        paired: true,
+        connected: false,
+        rssi: None,
+        minor_type: Some("Watch".into()),
+    }];
+    assert_eq!(sm_err.evaluate_poll(&one_watch_cfg, &one_healthy, true, false, t0, None), None);
+    assert_eq!(sm_err.evaluate_poll(&one_watch_cfg, &one_healthy, true, false, t0 + Duration::from_secs(2), None), None);
+    assert!(sm_err.is_armed_for_lock());
+    assert_eq!(sm_err.evaluate_poll(&one_watch_cfg, &one_weak, false, false, t0 + Duration::from_secs(4), None), None);
+    assert_eq!(sm_err.evaluate_poll(&one_watch_cfg, &one_weak, false, false, t0 + Duration::from_secs(6), None), None);
+
+    // 4. BLE-triggered unlock preserves BleCompanion source and cannot be bypassed by an unlocked USB Android phone.
+    let ble_unlock_cfg = BluetoothProximityConfig {
+        enabled: true,
+        unlock_device_ids: vec![BLE_COMPANION_DEVICE_ID.into(), "usb-android-id".into()],
+        lock_threshold_dbm: -75,
+        unlock_threshold_dbm: -58,
+        consecutive_near_count: 1,
+        cooldown_seconds: 0,
+        auto_unlock_enabled: true,
+        require_device_unlocked: true,
+        ..Default::default()
+    };
+    let mut sm_ble = ProximityStateMachine::new();
+    let eval = sm_ble.evaluate_poll(&ble_unlock_cfg, &[], true, true, t0, Some(verified_ble_near));
+    assert_eq!(eval, Some(ProximityEvaluation::Unlock(ProximityUnlockSource::BleCompanion)));
+
+    struct UnlockedUsb;
+    impl UsbUnlockVerifier for UnlockedUsb {
+        fn check_phone_unlocked<'a>(&'a self, _p: &'a PhoneDeviceInfo, _t: Duration) -> BoxFuture<'a, Option<bool>> {
+            Box::pin(async { Some(true) })
+        }
+    }
+    struct LockedBle;
+    impl BleUnlockProofVerifier for LockedBle {
+        fn verify_unlocked<'a>(&'a self, _s: &'a [u8; PROXIMITY_SECRET_LEN], _t: Duration) -> BoxFuture<'a, UnlockProofOutcome> {
+            Box::pin(async { UnlockProofOutcome::PhoneLocked })
+        }
+    }
+    let usb_phone = vec![PhoneDeviceInfo {
+        platform: PhonePlatform::Android,
+        id: "usb-android-id".into(),
+        name: "USB Android".into(),
+        connected: true,
+        status: None,
+        os_version: None,
+        capabilities: vec![],
+    }];
+    let secret = [5u8; PROXIMITY_SECRET_LEN];
+    let gate = verify_device_unlocked_for_source(
+        &ble_unlock_cfg,
+        &[],
+        &usb_phone,
+        Some(&secret),
+        &UnlockedUsb,
+        &LockedBle,
+        None,
+        false, // BLE source forbids unrelated USB fast path
+    )
+    .await;
+    assert_eq!(gate, UnlockGateResult::BlockedPhoneLocked);
+
+    // 5. Headphones MUST NOT match legacy phone fallback (neither minorType nor name).
+    use imcodes_local_automation::bluetooth::device_allows_ble_companion_fallback;
+    let headphones_minor = PairedBluetoothDevice {
+        id: "aa:bb:hp1".into(),
+        name: "Studio Cans".into(),
+        paired: true,
+        connected: false,
+        rssi: None,
+        minor_type: Some("Headphones".into()),
+    };
+    let headphones_name = PairedBluetoothDevice {
+        id: "aa:bb:hp2".into(),
+        name: "Bluetooth Headphones".into(),
+        paired: true,
+        connected: false,
+        rssi: None,
+        minor_type: None,
+    };
+    let legacy_iphone_no_minor = PairedBluetoothDevice {
+        id: "08:c7:b5:41:69:72".into(),
+        name: "KOCA’s iPhone 16".into(),
+        paired: true,
+        connected: false,
+        rssi: None,
+        minor_type: None,
+    };
+    assert!(!device_allows_ble_companion_fallback(&headphones_minor.id, Some(&headphones_minor)));
+    assert!(!device_allows_ble_companion_fallback(&headphones_name.id, Some(&headphones_name)));
+    assert!(device_allows_ble_companion_fallback(&legacy_iphone_no_minor.id, Some(&legacy_iphone_no_minor)));
+    assert!(device_allows_ble_companion_fallback(BLE_COMPANION_DEVICE_ID, None));
+
+    // 6. All-mode denominator during Classic error: unknown Classic device stays in `considered`,
+    //    so a weak BLE companion alone MUST NOT lock!
+    let all_hp_ble_cfg = BluetoothProximityConfig {
+        enabled: true,
+        lock_device_ids: vec![headphones_minor.id.clone(), BLE_COMPANION_DEVICE_ID.into()],
+        lock_mode: BtLockMode::All,
+        lock_threshold_dbm: -75,
+        unlock_threshold_dbm: -58,
+        trigger_on_signal_lost: true,
+        consecutive_weak_count: 2,
+        cooldown_seconds: 0,
+        ..Default::default()
+    };
+    let hp_healthy = vec![PairedBluetoothDevice {
+        connected: true,
+        rssi: Some(-60),
+        ..headphones_minor.clone()
+    }];
+    let ble_healthy = BleCompanionPresence { seen: true, verified: true, rssi: Some(-60) };
+    let ble_weak = BleCompanionPresence { seen: true, verified: true, rssi: Some(-90) };
+    let mut sm_all = ProximityStateMachine::new();
+    assert_eq!(sm_all.evaluate_poll(&all_hp_ble_cfg, &hp_healthy, true, false, t0, Some(ble_healthy)), None);
+    assert_eq!(sm_all.evaluate_poll(&all_hp_ble_cfg, &hp_healthy, true, false, t0 + Duration::from_secs(2), Some(ble_healthy)), None);
+    assert!(sm_all.is_armed_for_lock());
+    assert_eq!(sm_all.evaluate_poll(&all_hp_ble_cfg, &[], false, false, t0 + Duration::from_secs(4), Some(ble_weak)), None);
+    assert_eq!(sm_all.evaluate_poll(&all_hp_ble_cfg, &[], false, false, t0 + Duration::from_secs(6), Some(ble_weak)), None);
+
+    // 7. Unknown Classic poll resets incomplete arming streak: healthy -> unknown -> healthy MUST NOT arm.
+    let mut sm_unk = ProximityStateMachine::new();
+    assert_eq!(sm_unk.evaluate_poll(&one_watch_cfg, &one_healthy, true, false, t0, None), None);
+    assert!(!sm_unk.is_armed_for_lock());
+    assert_eq!(sm_unk.evaluate_poll(&one_watch_cfg, &[], false, false, t0 + Duration::from_secs(2), None), None);
+    assert!(!sm_unk.is_armed_for_lock());
+    assert_eq!(sm_unk.evaluate_poll(&one_watch_cfg, &one_healthy, true, false, t0 + Duration::from_secs(4), None), None);
+    assert!(!sm_unk.is_armed_for_lock(), "unknown poll must reset arming streak");
+    assert_eq!(sm_unk.evaluate_poll(&one_watch_cfg, &one_healthy, true, false, t0 + Duration::from_secs(6), None), None);
+    assert!(sm_unk.is_armed_for_lock());
+
+    // 8. Incomplete Linux paired-device poll (info timeout before querying all devices) MUST return Err
+    //    so main loop passes classic_poll_ok=false instead of treating unqueried rows as disconnected.
+    use imcodes_local_automation::bluetooth::{finalize_linux_paired_poll, parse_linux_paired_devices};
+    let linux_devices = parse_linux_paired_devices("Device AA:BB:CC:DD:EE:FF My Watch\n");
+    assert!(!linux_devices[0].connected, "initial parsed rows default to connected=false");
+    let incomplete_res = finalize_linux_paired_poll(
+        linux_devices.clone(),
+        Some("bluetoothctl info timed out before querying paired device aa:bb:cc:dd:ee:ff".into()),
+    );
+    assert!(incomplete_res.is_err(), "incomplete Linux poll must fail closed");
+    assert!(finalize_linux_paired_poll(linux_devices, None).is_ok());
+
+    let mut sm_linux = ProximityStateMachine::new();
+    let linux_watch_cfg = BluetoothProximityConfig {
+        enabled: true,
+        lock_device_ids: vec!["aa:bb:cc:dd:ee:ff".into()],
+        lock_threshold_dbm: -75,
+        unlock_threshold_dbm: -58,
+        trigger_on_signal_lost: true,
+        consecutive_weak_count: 2,
+        cooldown_seconds: 0,
+        ..Default::default()
+    };
+    let linux_healthy = vec![PairedBluetoothDevice {
+        id: "aa:bb:cc:dd:ee:ff".into(),
+        name: "My Watch".into(),
+        paired: true,
+        connected: true,
+        rssi: Some(-55),
+        minor_type: None,
+    }];
+    assert_eq!(sm_linux.evaluate_poll(&linux_watch_cfg, &linux_healthy, true, false, t0, None), None);
+    assert_eq!(sm_linux.evaluate_poll(&linux_watch_cfg, &linux_healthy, true, false, t0 + Duration::from_secs(2), None), None);
+    assert!(sm_linux.is_armed_for_lock());
+    let classic_poll_ok = incomplete_res.is_ok();
+    assert!(!classic_poll_ok);
+    assert_eq!(sm_linux.evaluate_poll(&linux_watch_cfg, &[], classic_poll_ok, false, t0 + Duration::from_secs(4), None), None);
+    assert_eq!(sm_linux.evaluate_poll(&linux_watch_cfg, &[], classic_poll_ok, false, t0 + Duration::from_secs(6), None), None);
+    assert_eq!(sm_linux.evaluate_poll(&linux_watch_cfg, &[], classic_poll_ok, false, t0 + Duration::from_secs(8), None), None);
+}
+
+#[test]
+fn macos_disconnected_paired_device_uses_live_rssi_and_rejects_unpaired() {
+    use imcodes_local_automation::bluetooth::{
+        ProximityDeviceVerdict, ProximityEvaluation, ProximityUnlockSource,
+    };
+
+    let cfg = BluetoothProximityConfig {
+        enabled: true,
+        lock_device_ids: vec!["08:c7:b5:41:69:72".into()],
+        unlock_device_ids: vec!["08:c7:b5:41:69:72".into()],
+        lock_mode: BtLockMode::Any,
+        lock_threshold_dbm: -75,
+        unlock_threshold_dbm: -58,
+        trigger_on_signal_lost: true,
+        consecutive_weak_count: 2,
+        consecutive_near_count: 2,
+        cooldown_seconds: 0,
+        auto_unlock_enabled: true,
+        ..Default::default()
+    };
+    let t0 = Instant::now();
+    let mut sm = ProximityStateMachine::new();
+
+    // Unpaired device with very strong RSSI must stay strictly ignored.
+    let unpaired_strong = vec![PairedBluetoothDevice {
+        id: "08:c7:b5:41:69:72".into(),
+        name: "Rogue iPhone".into(),
+        paired: false,
+        connected: false,
+        rssi: Some(-30),
+        minor_type: Some("Phone".into()),
+    }];
+    assert_eq!(sm.evaluate_poll(&cfg, &unpaired_strong, true, false, t0, None), None);
+    assert_eq!(sm.evaluate_poll(&cfg, &unpaired_strong, true, false, t0 + Duration::from_secs(2), None), None);
+    assert!(!sm.is_armed_for_lock());
+    assert_eq!(sm.evaluate_poll(&cfg, &unpaired_strong, true, true, t0 + Duration::from_secs(4), None), None);
+    assert_eq!(sm.evaluate_poll(&cfg, &unpaired_strong, true, true, t0 + Duration::from_secs(6), None), None);
+    let diag_unpaired = sm.build_status(&cfg, &unpaired_strong, false, t0 + Duration::from_secs(6), "scanning", None, false, None, None, false, None, None);
+    assert_eq!(diag_unpaired.devices[0].verdict, ProximityDeviceVerdict::Unpaired);
+
+    // Paired macOS iPhone under device_not_connected with live healthy RSSI (-67 >= -75):
+    // arms away-lock after 2 polls, reports Healthy (never Lost), keeps connected=false truthful,
+    // and never triggers a false lock even when BLE companion is absent/unverified.
+    let disconnected_healthy = vec![PairedBluetoothDevice {
+        id: "08:c7:b5:41:69:72".into(),
+        name: "KOCA's iPhone 16".into(),
+        paired: true,
+        connected: false,
+        rssi: Some(-67),
+        minor_type: Some("Phone".into()),
+    }];
+    assert_eq!(sm.evaluate_poll(&cfg, &disconnected_healthy, true, false, t0 + Duration::from_secs(8), None), None);
+    assert!(!sm.is_armed_for_lock());
+    assert_eq!(sm.evaluate_poll(&cfg, &disconnected_healthy, true, false, t0 + Duration::from_secs(10), None), None);
+    assert!(sm.is_armed_for_lock());
+    for step in 0..4 {
+        assert_eq!(
+            sm.evaluate_poll(&cfg, &disconnected_healthy, true, false, t0 + Duration::from_secs(12 + step * 2), None),
+            None
+        );
+    }
+    let diag_healthy = sm.build_status(&cfg, &disconnected_healthy, false, t0 + Duration::from_secs(20), "unavailable", None, false, None, None, false, None, None);
+    assert_eq!(diag_healthy.devices[0].verdict, ProximityDeviceVerdict::Healthy);
+    assert!(!diag_healthy.devices[0].connected);
+    assert_eq!(diag_healthy.devices[0].rssi, Some(-67));
+
+    // Weak live RSSI (-82 < -75) while connected=false reports Weak (not Lost) and locks after 2 polls.
+    let disconnected_weak = vec![PairedBluetoothDevice {
+        id: "08:c7:b5:41:69:72".into(),
+        name: "KOCA's iPhone 16".into(),
+        paired: true,
+        connected: false,
+        rssi: Some(-82),
+        minor_type: Some("Phone".into()),
+    }];
+    let diag_weak = sm.build_status(&cfg, &disconnected_weak, false, t0 + Duration::from_secs(22), "unavailable", None, false, None, None, false, None, None);
+    assert_eq!(diag_weak.devices[0].verdict, ProximityDeviceVerdict::Weak);
+    assert_eq!(sm.evaluate_poll(&cfg, &disconnected_weak, true, false, t0 + Duration::from_secs(22), None), None);
+    assert_eq!(
+        sm.evaluate_poll(&cfg, &disconnected_weak, true, false, t0 + Duration::from_secs(24), None),
+        Some(ProximityEvaluation::Lock)
+    );
+
+    // Near live RSSI (-52 >= -58) while connected=false and locked triggers Classic unlock and reports Near.
+    let disconnected_near = vec![PairedBluetoothDevice {
+        id: "08:c7:b5:41:69:72".into(),
+        name: "KOCA's iPhone 16".into(),
+        paired: true,
+        connected: false,
+        rssi: Some(-52),
+        minor_type: Some("Phone".into()),
+    }];
+    let diag_near = sm.build_status(&cfg, &disconnected_near, true, t0 + Duration::from_secs(26), "unavailable", None, false, None, None, false, None, None);
+    assert_eq!(diag_near.devices[0].verdict, ProximityDeviceVerdict::Near);
+    assert!(!diag_near.devices[0].connected);
+    assert_eq!(sm.evaluate_poll(&cfg, &disconnected_near, true, true, t0 + Duration::from_secs(26), None), None);
+    assert_eq!(
+        sm.evaluate_poll(&cfg, &disconnected_near, true, true, t0 + Duration::from_secs(28), None),
+        Some(ProximityEvaluation::Unlock(ProximityUnlockSource::Classic("08:c7:b5:41:69:72".into())))
+    );
+
+    // Connected with rssi=None stays IdleNoRssi / Healthy and never false-locks.
+    let connected_no_rssi = vec![PairedBluetoothDevice {
+        id: "08:c7:b5:41:69:72".into(),
+        name: "Desk Trackpad".into(),
+        paired: true,
+        connected: true,
+        rssi: None,
+        minor_type: Some("Trackpad".into()),
+    }];
+    let diag_idle = sm.build_status(&cfg, &connected_no_rssi, false, t0 + Duration::from_secs(30), "unavailable", None, false, None, None, false, None, None);
+    assert_eq!(diag_idle.devices[0].verdict, ProximityDeviceVerdict::IdleNoRssi);
+    assert_eq!(sm.evaluate_poll(&cfg, &connected_no_rssi, true, false, t0 + Duration::from_secs(30), None), None);
+    assert_eq!(sm.evaluate_poll(&cfg, &connected_no_rssi, true, false, t0 + Duration::from_secs(32), None), None);
+    assert!(sm.is_armed_for_lock());
+
+    // Disconnected AND rssi=None reports Lost and locks only after sustained signal_lost grace (25s).
+    let disconnected_lost = vec![PairedBluetoothDevice {
+        id: "08:c7:b5:41:69:72".into(),
+        name: "KOCA's iPhone 16".into(),
+        paired: true,
+        connected: false,
+        rssi: None,
+        minor_type: Some("Phone".into()),
+    }];
+    let diag_lost = sm.build_status(&cfg, &disconnected_lost, false, t0 + Duration::from_secs(34), "unavailable", None, false, None, None, false, None, None);
+    assert_eq!(diag_lost.devices[0].verdict, ProximityDeviceVerdict::Lost);
+    assert_eq!(sm.evaluate_poll(&cfg, &disconnected_lost, true, false, t0 + Duration::from_secs(34), None), None);
+    assert_eq!(sm.evaluate_poll(&cfg, &disconnected_lost, true, false, t0 + Duration::from_secs(36), None), None);
+    assert_eq!(
+        sm.evaluate_poll(&cfg, &disconnected_lost, true, false, t0 + Duration::from_secs(59), None),
+        Some(ProximityEvaluation::Lock)
+    );
+}
+
+#[test]
+fn post_unlock_grace_cooldown_gates_away_lock_and_reports_remaining_seconds() {
+    use imcodes_local_automation::bluetooth::ProximityEvaluation;
+
+    let cfg = BluetoothProximityConfig {
+        enabled: true,
+        lock_device_ids: vec!["08:c7:b5:41:69:72".into()],
+        unlock_device_ids: vec!["08:c7:b5:41:69:72".into()],
+        lock_mode: BtLockMode::Any,
+        lock_threshold_dbm: -75,
+        unlock_threshold_dbm: -58,
+        trigger_on_signal_lost: true,
+        consecutive_weak_count: 2,
+        consecutive_near_count: 1,
+        cooldown_seconds: 30,
+        auto_unlock_enabled: true,
+        ..Default::default()
+    };
+    let t0 = Instant::now();
+    let healthy = vec![PairedBluetoothDevice {
+        id: "08:c7:b5:41:69:72".into(),
+        name: "KOCA's iPhone 16".into(),
+        paired: true,
+        connected: false,
+        rssi: Some(-67),
+        minor_type: Some("Phone".into()),
+    }];
+    let weak = vec![PairedBluetoothDevice {
+        id: "08:c7:b5:41:69:72".into(),
+        name: "KOCA's iPhone 16".into(),
+        paired: true,
+        connected: false,
+        rssi: Some(-85),
+        minor_type: Some("Phone".into()),
+    }];
+
+    let mut sm = ProximityStateMachine::new();
+    // Manual unlock at t0 starts the 30s post-unlock grace period for away-lock.
+    sm.notify_screen_unlocked_at(t0);
+    assert_eq!(sm.cooldown_remaining_sec(&cfg, false, t0 + Duration::from_secs(10)), 20);
+    // Locked-screen cooldown stays independent (tracks last_unlock_at, not last_unlocked_at).
+    assert_eq!(sm.cooldown_remaining_sec(&cfg, true, t0 + Duration::from_secs(10)), 0);
+
+    // Arm away-lock during cooldown, then observe weak polls before cooldown ends -> suppressed.
+    assert_eq!(sm.evaluate_poll(&cfg, &healthy, true, false, t0 + Duration::from_secs(2), None), None);
+    assert_eq!(sm.evaluate_poll(&cfg, &healthy, true, false, t0 + Duration::from_secs(4), None), None);
+    assert!(sm.is_armed_for_lock());
+    assert_eq!(sm.evaluate_poll(&cfg, &weak, true, false, t0 + Duration::from_secs(20), None), None);
+    assert_eq!(sm.evaluate_poll(&cfg, &weak, true, false, t0 + Duration::from_secs(29), None), None);
+    assert_eq!(sm.cooldown_remaining_sec(&cfg, false, t0 + Duration::from_secs(29)), 1);
+
+    // Once grace cooldown expires, weak polls count normally and trigger Lock.
+    assert_eq!(sm.cooldown_remaining_sec(&cfg, false, t0 + Duration::from_secs(30)), 0);
+    assert_eq!(sm.evaluate_poll(&cfg, &weak, true, false, t0 + Duration::from_secs(30), None), None);
+    assert_eq!(
+        sm.evaluate_poll(&cfg, &weak, true, false, t0 + Duration::from_secs(32), None),
+        Some(ProximityEvaluation::Lock)
+    );
+
+    // notify_screen_locked clears last_unlocked_at.
+    sm.notify_screen_unlocked_at(t0 + Duration::from_secs(40));
+    assert_eq!(sm.cooldown_remaining_sec(&cfg, false, t0 + Duration::from_secs(45)), 25);
+    sm.notify_screen_locked();
+    // Only last_lock_at (at t0 + 32s) remains -> 17s left at t0 + 45s.
+    assert_eq!(sm.cooldown_remaining_sec(&cfg, false, t0 + Duration::from_secs(45)), 17);
+
+    // cooldown_seconds=0 imposes zero delay after notify_screen_unlocked_at.
+    let zero_cfg = BluetoothProximityConfig { cooldown_seconds: 0, ..cfg };
+    sm.notify_screen_unlocked_at(t0 + Duration::from_secs(50));
+    assert_eq!(sm.cooldown_remaining_sec(&zero_cfg, false, t0 + Duration::from_secs(50)), 0);
 }

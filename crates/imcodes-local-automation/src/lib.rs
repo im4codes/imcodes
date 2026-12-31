@@ -11,4 +11,6 @@ pub mod ocr;
 pub mod phone;
 pub mod protocol;
 pub mod screen_lock;
+pub mod serve;
+pub mod startup_probe;
 pub mod unlock_proof;

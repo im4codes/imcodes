@@ -34,6 +34,7 @@ import type {
 } from './task-pair-brief.js';
 import type { SharedActorEnvelope } from './tab-sharing.js';
 import { SHARED_MACHINE_AUTHORITY_FIELD } from './shared-machine-authority.js';
+import { FILE_TRANSFER_LIMITS } from './transport/file-transfer.js';
 
 export const COLLAB_API_PATH = '/api/collab' as const;
 
@@ -94,6 +95,10 @@ export const COLLAB_LIMITS = Object.freeze({
 export const COLLAB_ATTACHMENT_RELAY_LIMITS = Object.freeze({
   MAX_FILES_PER_MESSAGE: 10,
   MAX_CONCURRENCY: 3,
+  SYNC_INLINE_MAX_BYTES: 25 * 1024 * 1024,
+  SYNC_INLINE_TOTAL_MAX_BYTES: 50 * 1024 * 1024,
+  ASYNC_MAX_FILE_BYTES: FILE_TRANSFER_LIMITS.MAX_FILE_SIZE,
+  ASYNC_MAX_INFLIGHT_JOBS: 16,
 } as const);
 
 /** Source pattern matching simple `#N:(path)` references without nested parentheses (legacy compatibility). */
@@ -302,6 +307,14 @@ export interface CollabRelayedAttachment {
 export interface CollabFailedAttachment {
   sourcePath: string;
   reason: string;
+}
+
+export interface CollabDeferredAttachment {
+  sourcePath: string;
+  size: number;
+  mode: 'async';
+  displayName?: string;
+  reason?: 'size_limit' | 'total_size_limit';
 }
 
 export const COLLAB_MESSAGE_STATUS = Object.freeze({

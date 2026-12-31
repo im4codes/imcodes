@@ -53,10 +53,10 @@ function getApiBaseUrlSafe(): string {
   return typeof window !== 'undefined' ? window.location.origin : '';
 }
 
-export const REMOTE_VOICE_CLIENT_READY_TIMEOUT_MS = 3_000;
-export const REMOTE_VOICE_CLIENT_PRE_READY_TIMEOUT_MS = 2_000;
+export const REMOTE_VOICE_CLIENT_READY_TIMEOUT_MS = 5_000;
+export const REMOTE_VOICE_CLIENT_PRE_READY_TIMEOUT_MS = 5_000;
 export const REMOTE_VOICE_OFFLINE_COOLDOWN_MS = 20_000;
-export const REMOTE_VOICE_STALE_CACHE_CHECK_TIMEOUT_MS = 1_500;
+export const REMOTE_VOICE_STALE_CACHE_CHECK_TIMEOUT_MS = 3_500;
 export const REMOTE_VOICE_CLIENT_BUSY_RETRIES = 2;
 export const REMOTE_VOICE_CLIENT_BUSY_RETRY_DELAY_MS = 250;
 export const REMOTE_VOICE_CLIENT_STOP_DRAIN_MS = 5_000;
@@ -65,7 +65,7 @@ export const REMOTE_VOICE_CLIENT_PING_INTERVAL_MS = 4_000;
 export const REMOTE_VOICE_CLIENT_PONG_TIMEOUT_MS = 10_000;
 export const REMOTE_VOICE_CLIENT_SEND_STALL_TIMEOUT_MS = 5_000;
 export const REMOTE_VOICE_CLIENT_MAX_BUFFERED_BYTES = 256 * 1024;
-export const REMOTE_VOICE_FRESHNESS_TIMEOUT_MS = 2_000;
+export const REMOTE_VOICE_FRESHNESS_TIMEOUT_MS = 4_000;
 export const REMOTE_MIC_RESOLVE_TIMEOUT_MS = 400;
 export const REMOTE_MIC_STARTUP_WATCHDOG_MS = 2_500;
 export const REMOTE_MIC_UNHEALTHY_COOLDOWN_MS = 60_000;
@@ -1582,27 +1582,213 @@ function isDesktopMicEnvironment(): boolean {
 
 const RESTRICTED_PC_APP_MIC_TRANSPORTS = new Set(['continuity', 'airplay', 'virtual']);
 
+export type PcAppMicDeviceInfo = {
+  uid: string;
+  name: string;
+  transport?: string;
+  isPhysical?: boolean;
+  isDefault?: boolean;
+  clamshellClosed?: boolean;
+};
+
+export type BrowserMicDeviceInfo = Pick<MediaDeviceInfo, 'kind' | 'deviceId' | 'label'> & {
+  groupId?: string;
+};
+
+function isSafePhysicalPcAppMic(device: PcAppMicDeviceInfo): boolean {
+  if (device.isPhysical !== true) return false;
+  const transport = (device.transport ?? '').trim().toLowerCase();
+  if (RESTRICTED_PC_APP_MIC_TRANSPORTS.has(transport)) return false;
+  if (transport === 'builtin' && device.clamshellClosed === true) return false;
+  return true;
+}
+
+function isRestrictedOrClosedPcAppMic(device: PcAppMicDeviceInfo): boolean {
+  if (device.isPhysical === false) return true;
+  const transport = (device.transport ?? '').trim().toLowerCase();
+  if (RESTRICTED_PC_APP_MIC_TRANSPORTS.has(transport)) return true;
+  if (transport === 'builtin' && device.clamshellClosed === true) return true;
+  return false;
+}
+
+function normalizeDefaultInputLabel(label: string): string {
+  const normalized = label.trim().toLowerCase();
+  if (!normalized) return '';
+  const dashIdx = normalized.indexOf(' - ');
+  return dashIdx >= 0 ? normalized.slice(dashIdx + 3).trim() : normalized;
+}
+
+function doesLabelBelongToOtherPcDeviceName(
+  rawLabel: string,
+  targetName: string,
+  pcDevices: ReadonlyArray<PcAppMicDeviceInfo>,
+): boolean {
+  const candidateLabel = rawLabel.trim().toLowerCase();
+  if (!candidateLabel) return false;
+  const exactOtherOwners = pcDevices.filter((d) => {
+    const name = d.name.trim().toLowerCase();
+    return name.length > 0 && name !== targetName && name === candidateLabel;
+  });
+  if (exactOtherOwners.length > 0) return true;
+  return pcDevices.some((d) => {
+    const name = d.name.trim().toLowerCase();
+    return name.length > 0
+      && name !== targetName
+      && (candidateLabel.includes(name) || name.includes(candidateLabel));
+  });
+}
+
+function resolveUniqueGroupDeviceId(
+  groupId: string,
+  inputs: ReadonlyArray<BrowserMicDeviceInfo>,
+): string | undefined {
+  const normalized = groupId.trim();
+  if (!normalized) return undefined;
+  const matches = inputs.filter((d) => (d.groupId ?? '').trim() === normalized);
+  return matches.length === 1 ? matches[0]!.deviceId : undefined;
+}
+
+function doesDefaultInputMatchTarget(
+  defaultInput: BrowserMicDeviceInfo | undefined,
+  targetName: string,
+  pcDevices: ReadonlyArray<PcAppMicDeviceInfo>,
+  inputs: ReadonlyArray<BrowserMicDeviceInfo>,
+): boolean {
+  if (!defaultInput) return false;
+  const defaultGroupId = (defaultInput.groupId ?? '').trim();
+  if (defaultGroupId.length > 0) {
+    const sameGroupInputs = inputs.filter((d) => (d.groupId ?? '').trim() === defaultGroupId);
+    if (sameGroupInputs.length > 0) {
+      const hasForeignOrRestricted = sameGroupInputs.some((entry) => {
+        const entryLabel = (entry.label ?? '').trim();
+        if (!entryLabel) return false;
+        if (doesLabelBelongToOtherPcDeviceName(entryLabel, targetName, pcDevices)) return true;
+        const normalizedLabel = entryLabel.toLowerCase();
+        return pcDevices.some((d) => {
+          const name = d.name.trim().toLowerCase();
+          return name.length > 0
+            && isRestrictedOrClosedPcAppMic(d)
+            && (normalizedLabel === name || normalizedLabel.includes(name) || name.includes(normalizedLabel));
+        });
+      });
+      if (hasForeignOrRestricted) return false;
+      const anyMatchesTarget = sameGroupInputs.some((entry) => {
+        const entryLabel = (entry.label ?? '').trim().toLowerCase();
+        if (!entryLabel) return true;
+        return entryLabel === targetName || entryLabel.includes(targetName) || targetName.includes(entryLabel);
+      });
+      if (!anyMatchesTarget) return false;
+    }
+  }
+  const rawLabel = (defaultInput.label ?? '').trim();
+  if (!rawLabel) return true;
+  const stripped = normalizeDefaultInputLabel(rawLabel);
+  if (!stripped) return true;
+  const matchesTarget = stripped === targetName
+    || stripped.includes(targetName)
+    || targetName.includes(stripped);
+  if (!matchesTarget) return false;
+  return !doesLabelBelongToOtherPcDeviceName(stripped, targetName, pcDevices);
+}
+
+function collectPcAppMicCandidates(
+  targetName: string,
+  inputs: ReadonlyArray<BrowserMicDeviceInfo>,
+): BrowserMicDeviceInfo[] {
+  const exactMatches = inputs.filter((d) => (d.label ?? '').trim().toLowerCase() === targetName);
+  if (exactMatches.length > 0) return exactMatches;
+  return inputs.filter((d) => {
+    const label = (d.label ?? '').trim().toLowerCase();
+    return label.length > 0 && (label.includes(targetName) || targetName.includes(label));
+  });
+}
+
+const MAX_MIC_FALLBACK_ATTEMPTS = 4;
+
 export function resolvePcAppPhysicalFallbackDeviceId(
   excludedBrowserDeviceId: string,
   excludedPcUid: string,
-  pcDevices: ReadonlyArray<{ uid: string; name: string; transport?: string; isPhysical?: boolean; isDefault?: boolean; clamshellClosed?: boolean }>,
-  mediaDevicesList: ReadonlyArray<Pick<MediaDeviceInfo, 'kind' | 'deviceId' | 'label'>>,
+  pcDevices: ReadonlyArray<PcAppMicDeviceInfo>,
+  mediaDevicesList: ReadonlyArray<BrowserMicDeviceInfo>,
+  options?: {
+    excludedBrowserDeviceIds?: ReadonlySet<string>;
+    sameNamePhysicalOnly?: boolean;
+  },
 ): string | undefined {
+  const inputs = mediaDevicesList.filter(
+    (d) =>
+      d.kind === 'audioinput'
+      && typeof d.deviceId === 'string'
+      && d.deviceId.trim().length > 0
+      && d.deviceId !== 'communications'
+      && d.deviceId !== 'default',
+  );
+  const defaultInput = mediaDevicesList.find(
+    (d) => d.kind === 'audioinput' && d.deviceId === 'default',
+  );
+  const uniqueDefaultDeviceId = defaultInput
+    ? resolveUniqueGroupDeviceId(defaultInput.groupId ?? '', inputs)
+    : undefined;
+  const excludedIds = new Set<string>(options?.excludedBrowserDeviceIds);
+  if (excludedBrowserDeviceId) excludedIds.add(excludedBrowserDeviceId);
+  if (excludedBrowserDeviceId === 'default' && uniqueDefaultDeviceId) {
+    excludedIds.add(uniqueDefaultDeviceId);
+  }
+  if (excludedBrowserDeviceId && uniqueDefaultDeviceId === excludedBrowserDeviceId) {
+    excludedIds.add('default');
+  }
+  // When 'default' cannot be uniquely mapped to one concrete browser deviceId
+  // (empty or shared groupId), never return the 'default' alias during failover.
+  const forbidDefaultAlias = Boolean(options?.sameNamePhysicalOnly)
+    || (Boolean(excludedBrowserDeviceId) && !uniqueDefaultDeviceId);
+
+  const excludedPc = pcDevices.find((d) => d.uid === excludedPcUid);
+  const excludedTargetName = excludedPc?.name.trim().toLowerCase() ?? '';
+  const excludedSameNameGroup = excludedTargetName
+    ? pcDevices.filter((d) => d.name.trim().toLowerCase() === excludedTargetName)
+    : [];
+  const hasSafeSameNameGroup = excludedSameNameGroup.length > 1
+    && excludedSameNameGroup.every(isSafePhysicalPcAppMic);
+  if (options?.sameNamePhysicalOnly && !hasSafeSameNameGroup) {
+    return undefined;
+  }
+
+  const isSameNameSibling = (d: PcAppMicDeviceInfo): boolean => (
+    hasSafeSameNameGroup && d.name.trim().toLowerCase() === excludedTargetName
+  );
+
   const candidates = pcDevices
     .filter((d) => {
       if (!d.uid || d.uid === excludedPcUid) return false;
-      if (!d.isPhysical) return false;
-      const transport = (d.transport ?? '').trim().toLowerCase();
-      if (RESTRICTED_PC_APP_MIC_TRANSPORTS.has(transport)) return false;
-      if (transport === 'builtin' && d.clamshellClosed === true) return false;
+      if (!isSafePhysicalPcAppMic(d)) return false;
+      if (options?.sameNamePhysicalOnly && !isSameNameSibling(d)) {
+        return false;
+      }
       return true;
     })
-    .sort((a, b) => Number(Boolean(b.isDefault)) - Number(Boolean(a.isDefault)));
+    .sort((a, b) => {
+      // Prefer verified safe same-name siblings before unrelated mics (even if
+      // an unrelated third mic is currently the OS default or listed earlier).
+      const sameNameDiff = Number(isSameNameSibling(b)) - Number(isSameNameSibling(a));
+      if (sameNameDiff !== 0) return sameNameDiff;
+      return Number(Boolean(b.isDefault)) - Number(Boolean(a.isDefault));
+    });
   for (const candidate of candidates) {
-    const matched = matchPcAppMicDeviceId(candidate.uid, pcDevices, mediaDevicesList);
-    if (!matched || matched === excludedBrowserDeviceId) continue;
-    if (isMicDeviceUnhealthy(matched)) continue;
-    return matched;
+    const matched = matchPcAppMicDeviceDetailed(
+      candidate.uid,
+      pcDevices,
+      mediaDevicesList,
+      {
+        excludedBrowserDeviceIds: excludedIds,
+        forbidDefaultAlias,
+      },
+    );
+    if (matched.status !== 'matched') continue;
+    const deviceId = matched.deviceId;
+    if (!deviceId || excludedIds.has(deviceId)) continue;
+    if (forbidDefaultAlias && deviceId === 'default') continue;
+    if (isMicDeviceUnhealthy(deviceId)) continue;
+    return deviceId;
   }
   return undefined;
 }
@@ -1629,14 +1815,20 @@ type PcAppMicMatchResult =
 
 function matchPcAppMicDeviceDetailed(
   selectedUid: string | null | undefined,
-  pcDevices: ReadonlyArray<{ uid: string; name: string }>,
-  mediaDevicesList: ReadonlyArray<Pick<MediaDeviceInfo, 'kind' | 'deviceId' | 'label'>>,
+  pcDevices: ReadonlyArray<PcAppMicDeviceInfo>,
+  mediaDevicesList: ReadonlyArray<BrowserMicDeviceInfo>,
+  options?: { excludedBrowserDeviceIds?: ReadonlySet<string>; forbidDefaultAlias?: boolean },
 ): PcAppMicMatchResult {
   const trimmed = typeof selectedUid === 'string' ? selectedUid.trim() : '';
   if (!trimmed || trimmed === 'auto') return { status: 'unmatched' };
   const matchedPc = pcDevices.find((d) => d.uid === trimmed);
   const targetName = (matchedPc?.name ?? trimmed).trim().toLowerCase();
   if (!targetName) return { status: 'unmatched' };
+  const defaultInput = mediaDevicesList.find(
+    (d) =>
+      d.kind === 'audioinput'
+      && d.deviceId === 'default',
+  );
   const inputs = mediaDevicesList.filter(
     (d) =>
       d.kind === 'audioinput'
@@ -1646,39 +1838,127 @@ function matchPcAppMicDeviceDetailed(
       && d.deviceId !== 'default',
   );
   if (inputs.length === 0) return { status: 'unmatched' };
-  // Multiple distinct CoreAudio UIDs sharing the same display name cannot be disambiguated by Chromium labels alone.
-  const sameNamePcCount = matchedPc
-    ? pcDevices.filter((d) => d.name.trim().toLowerCase() === targetName).length
-    : 1;
-  const exactMatches = inputs.filter((d) => (d.label ?? '').trim().toLowerCase() === targetName);
-  if (exactMatches.length > 0) {
-    if (sameNamePcCount > 1 || exactMatches.length > 1) return { status: 'ambiguous' };
-    return { status: 'matched', deviceId: exactMatches[0]!.deviceId };
+  const sameNamePcDevices = matchedPc
+    ? pcDevices.filter((d) => d.name.trim().toLowerCase() === targetName)
+    : [];
+  // Classify mixed same-name groups (physical + restricted/non-physical/closed)
+  // as ambiguous BEFORE rejecting a standalone restricted device, so selecting
+  // either member of a colliding pair fails closed as mic_ambiguous.
+  if (matchedPc && sameNamePcDevices.length > 1 && sameNamePcDevices.some(isRestrictedOrClosedPcAppMic)) {
+    return { status: 'ambiguous' };
   }
-  const partialMatches = inputs.filter((d) => {
-    const label = (d.label ?? '').trim().toLowerCase();
-    return label.length > 0 && (label.includes(targetName) || targetName.includes(label));
-  });
-  if (partialMatches.length === 0) return { status: 'unmatched' };
-  if (sameNamePcCount > 1 || partialMatches.length > 1) return { status: 'ambiguous' };
-  const candidate = partialMatches[0]!;
-  const candidateLabel = (candidate.label ?? '').trim().toLowerCase();
-  // Reverse ownership check against ALL native devices (including Continuity/AirPlay/Virtual):
-  // never let a physical device's substring match steal a browser label owned by another UID.
-  if (matchedPc) {
-    const exactOwners = pcDevices.filter((d) => d.name.trim().toLowerCase() === candidateLabel);
-    if (exactOwners.some((d) => d.uid !== trimmed)) {
-      return { status: 'unmatched' };
+  // Reject explicitly restricted, non-physical, or clamshell-closed built-in
+  // standalone devices BEFORE any single- or multi-candidate match fast path.
+  if (matchedPc && isRestrictedOrClosedPcAppMic(matchedPc)) {
+    return { status: 'unmatched' };
+  }
+  const sameNamePcCount = matchedPc ? sameNamePcDevices.length : 1;
+  const matchedCandidates = collectPcAppMicCandidates(targetName, inputs);
+  if (matchedCandidates.length === 0) return { status: 'unmatched' };
+
+  const isExactSingle = sameNamePcCount === 1
+    && matchedCandidates.length === 1
+    && (matchedCandidates[0]!.label ?? '').trim().toLowerCase() === targetName;
+  if (isExactSingle) {
+    return { status: 'matched', deviceId: matchedCandidates[0]!.deviceId };
+  }
+
+  if (sameNamePcCount === 1 && matchedCandidates.length === 1) {
+    const candidate = matchedCandidates[0]!;
+    const candidateLabel = (candidate.label ?? '').trim().toLowerCase();
+    // Reverse ownership check against ALL native devices (including Continuity/AirPlay/Virtual):
+    // never let a physical device's substring match steal a browser label owned by another UID.
+    if (matchedPc) {
+      const exactOwners = pcDevices.filter((d) => d.name.trim().toLowerCase() === candidateLabel);
+      if (exactOwners.some((d) => d.uid !== trimmed)) {
+        return { status: 'unmatched' };
+      }
+      const partialOwners = pcDevices.filter((d) => {
+        const name = d.name.trim().toLowerCase();
+        return name.length > 0 && (candidateLabel.includes(name) || name.includes(candidateLabel));
+      });
+      if (partialOwners.some((d) => d.uid !== trimmed)) {
+        return { status: 'ambiguous' };
+      }
     }
-    const partialOwners = pcDevices.filter((d) => {
-      const name = d.name.trim().toLowerCase();
-      return name.length > 0 && (candidateLabel.includes(name) || name.includes(candidateLabel));
-    });
-    if (partialOwners.some((d) => d.uid !== trimmed)) {
-      return { status: 'ambiguous' };
+    return { status: 'matched', deviceId: candidate.deviceId };
+  }
+
+  // Multiple same-name CoreAudio UIDs or multiple matching browser entries:
+  // Check 1: Fail closed if ANY same-name native device is restricted, non-physical,
+  // or a clamshell-closed built-in mic, or if any candidate label belongs to another device name.
+  if (matchedPc && sameNamePcDevices.some(isRestrictedOrClosedPcAppMic)) {
+    return { status: 'ambiguous' };
+  }
+  const hasForeignCandidate = matchedPc && matchedCandidates.some((c) =>
+    doesLabelBelongToOtherPcDeviceName(c.label ?? '', targetName, pcDevices));
+  if (hasForeignCandidate) {
+    return { status: 'ambiguous' };
+  }
+
+  const excludedIds = options?.excludedBrowserDeviceIds;
+  const forbidDefaultAlias = Boolean(options?.forbidDefaultAlias);
+  const eligibleCandidates = matchedCandidates.filter((c) => (
+    !excludedIds || !excludedIds.has(c.deviceId)
+  ));
+
+  // Check 2: Disambiguate using OS default flag + Chromium's 'default' entry / groupId.
+  const defaultMatchesTarget = doesDefaultInputMatchTarget(defaultInput, targetName, pcDevices, inputs);
+  const defaultGroupId = (defaultInput?.groupId ?? '').trim();
+  if (matchedPc?.isDefault === true && defaultMatchesTarget) {
+    if (defaultGroupId.length > 0) {
+      const groupMatches = matchedCandidates.filter(
+        (c) => (c.groupId ?? '').trim() === defaultGroupId,
+      );
+      if (groupMatches.length === 1) {
+        const chosen = groupMatches[0]!.deviceId;
+        if (!excludedIds?.has(chosen)) {
+          return { status: 'matched', deviceId: chosen };
+        }
+      }
+    }
+    if (
+      defaultInput
+      && !forbidDefaultAlias
+      && !excludedIds?.has('default')
+    ) {
+      return { status: 'matched', deviceId: 'default' };
     }
   }
-  return { status: 'matched', deviceId: candidate.deviceId };
+  if (
+    matchedPc?.isDefault === false
+    && sameNamePcDevices.filter((d) => d.isDefault === true).length === 1
+    && matchedCandidates.length === 2
+    && defaultMatchesTarget
+    && defaultGroupId.length > 0
+  ) {
+    const defaultGroupMatches = matchedCandidates.filter(
+      (c) => (c.groupId ?? '').trim() === defaultGroupId,
+    );
+    if (defaultGroupMatches.length === 1) {
+      const other = matchedCandidates.find(
+        (c) => (c.groupId ?? '').trim() !== defaultGroupId,
+      );
+      if (other && !excludedIds?.has(other.deviceId)) {
+        return { status: 'matched', deviceId: other.deviceId };
+      }
+    }
+  }
+
+  // Check 3: Safe identical-physical-mic fallback when EVERY same-name native device
+  // is explicitly verified safe and physical (never Continuity/AirPlay/Virtual/clamshell-closed).
+  if (
+    matchedPc
+    && sameNamePcDevices.length > 1
+    && sameNamePcDevices.every(isSafePhysicalPcAppMic)
+  ) {
+    const healthy = eligibleCandidates.find((c) => !isMicDeviceUnhealthy(c.deviceId));
+    if (healthy) {
+      return { status: 'matched', deviceId: healthy.deviceId };
+    }
+  }
+
+  return { status: 'ambiguous' };
 }
 
 async function acquireStalledMicFallbackStream(
@@ -1686,6 +1966,8 @@ async function acquireStalledMicFallbackStream(
   stalledDeviceId: string,
   selectedPcUid: string | null,
   isStillActive: () => boolean,
+  excludedBrowserDeviceIds?: ReadonlySet<string>,
+  sameNamePhysicalOnly = false,
 ): Promise<{ stream: MediaStream; deviceId: string | null }> {
   if (!isPcAppDesktop() || !selectedPcUid || selectedPcUid === 'auto') {
     const stream = await acquireRemoteMicStream(mediaDevices, null, isStillActive);
@@ -1707,11 +1989,21 @@ async function acquireStalledMicFallbackStream(
   }
   const safePcDevices = Array.isArray(pcDevices) ? pcDevices : [];
   const safeBrowserDevices = Array.isArray(browserDevices) ? browserDevices : [];
+  // On initial capture (before any stream has opened), fail closed immediately
+  // if the explicitly selected device is ambiguous so a third unrelated mic is
+  // never opened silently in place of a mixed-safety or unverified collision.
+  if (!stalledDeviceId) {
+    const selectedMatch = matchPcAppMicDeviceDetailed(selectedPcUid, safePcDevices, safeBrowserDevices);
+    if (selectedMatch.status === 'ambiguous') {
+      throw new Error(`mic_ambiguous:${selectedPcUid}`);
+    }
+  }
   const fallbackDeviceId = resolvePcAppPhysicalFallbackDeviceId(
     stalledDeviceId,
     selectedPcUid,
     safePcDevices,
     safeBrowserDevices,
+    { excludedBrowserDeviceIds, sameNamePhysicalOnly },
   );
   if (!fallbackDeviceId) {
     const selectedMatch = matchPcAppMicDeviceDetailed(selectedPcUid, safePcDevices, safeBrowserDevices);
@@ -1729,8 +2021,8 @@ async function acquireStalledMicFallbackStream(
 
 export function matchPcAppMicDeviceId(
   selectedUid: string | null | undefined,
-  pcDevices: ReadonlyArray<{ uid: string; name: string }>,
-  mediaDevicesList: ReadonlyArray<Pick<MediaDeviceInfo, 'kind' | 'deviceId' | 'label'>>,
+  pcDevices: ReadonlyArray<PcAppMicDeviceInfo>,
+  mediaDevicesList: ReadonlyArray<BrowserMicDeviceInfo>,
 ): string | undefined {
   const res = matchPcAppMicDeviceDetailed(selectedUid, pcDevices, mediaDevicesList);
   return res.status === 'matched' ? res.deviceId : undefined;
@@ -2705,71 +2997,91 @@ export function primeRemoteVoiceCapture(options?: PrimeRemoteVoiceCaptureOptions
                       handleGraphFailure(`mic_stalled:${effectiveDeviceId}`, false);
                       return;
                     }
-                    prime.fallbackGraphPending = true;
-                    void acquireStalledMicFallbackStream(nav!.mediaDevices, effectiveDeviceId, selectedPcUid, isStillActive)
-                      .then(({ stream: fallbackStream, deviceId: fallbackDeviceId }) => {
-                        if (!isStillActive()) {
-                          stopMediaStreamTracks(fallbackStream);
-                          if (isSessionActive() && !isEpochCurrent()) {
-                            handleGraphFailure('mic_selection_unavailable', false);
+                    const attemptedFallbackIds = new Set<string>([effectiveDeviceId]);
+                    const runPrimeFallbackAttempt = (stalledId: string, sameNamePhysicalOnly: boolean): void => {
+                      attemptedFallbackIds.add(stalledId);
+                      prime.fallbackGraphPending = true;
+                      void acquireStalledMicFallbackStream(
+                        nav!.mediaDevices,
+                        stalledId,
+                        selectedPcUid,
+                        isStillActive,
+                        attemptedFallbackIds,
+                        sameNamePhysicalOnly,
+                      )
+                        .then(({ stream: fallbackStream, deviceId: fallbackDeviceId }) => {
+                          if (!isStillActive()) {
+                            stopMediaStreamTracks(fallbackStream);
+                            prime.fallbackGraphPending = false;
+                            if (isSessionActive() && !isEpochCurrent()) {
+                              handleGraphFailure('mic_selection_unavailable', false);
+                            }
+                            return;
                           }
-                          return;
-                        }
-                        let fallbackGraph!: RemoteAudioGraph;
-                        const fallbackWatchdog: RemoteAudioStartupWatchdog | undefined = fallbackDeviceId !== null
-                          ? {
-                              timeoutMs: REMOTE_MIC_STARTUP_WATCHDOG_MS,
-                              onStalled: () => {
-                                const matchesFallback = prime.adopted
-                                  ? Boolean(prime.isFallbackTargetActive?.(fallbackGraph))
-                                  : (isSessionActive() && prime.graph === fallbackGraph);
-                                if (!matchesFallback) return;
-                                if (!isEpochCurrent()) {
+                          let fallbackGraph!: RemoteAudioGraph;
+                          const fallbackWatchdog: RemoteAudioStartupWatchdog | undefined = fallbackDeviceId !== null
+                            ? {
+                                timeoutMs: REMOTE_MIC_STARTUP_WATCHDOG_MS,
+                                onStalled: () => {
+                                  const matchesFallback = prime.adopted
+                                    ? Boolean(prime.isFallbackTargetActive?.(fallbackGraph))
+                                    : (isSessionActive() && prime.graph === fallbackGraph);
+                                  if (!matchesFallback) return;
+                                  if (!isEpochCurrent()) {
+                                    if (prime.adopted) {
+                                      prime.clearFallbackGraph?.(fallbackGraph);
+                                    } else if (prime.graph === fallbackGraph) {
+                                      prime.graph = null;
+                                    }
+                                    teardownRemoteAudioGraph(fallbackGraph, false);
+                                    handleGraphFailure('mic_selection_unavailable', false);
+                                    return;
+                                  }
+                                  markMicDeviceUnhealthy(fallbackDeviceId);
+                                  attemptedFallbackIds.add(fallbackDeviceId);
                                   if (prime.adopted) {
                                     prime.clearFallbackGraph?.(fallbackGraph);
                                   } else if (prime.graph === fallbackGraph) {
                                     prime.graph = null;
                                   }
                                   teardownRemoteAudioGraph(fallbackGraph, false);
-                                  handleGraphFailure('mic_selection_unavailable', false);
-                                  return;
-                                }
-                                markMicDeviceUnhealthy(fallbackDeviceId);
-                                if (prime.adopted) {
-                                  prime.clearFallbackGraph?.(fallbackGraph);
-                                } else if (prime.graph === fallbackGraph) {
-                                  prime.graph = null;
-                                }
-                                teardownRemoteAudioGraph(fallbackGraph, false);
-                                handleGraphFailure(`mic_stalled:${fallbackDeviceId}`, false);
-                              },
+                                  if (
+                                    attemptedFallbackIds.size < MAX_MIC_FALLBACK_ATTEMPTS
+                                    && (stalledId === 'default' || sameNamePhysicalOnly)
+                                  ) {
+                                    runPrimeFallbackAttempt(fallbackDeviceId, true);
+                                    return;
+                                  }
+                                  handleGraphFailure(`mic_stalled:${fallbackDeviceId}`, false);
+                                },
+                              }
+                            : undefined;
+                          fallbackGraph = buildRemoteAudioGraph(AC!, fallbackStream, prime.sink, fallbackWatchdog);
+                          if (prime.adopted) {
+                            const accepted = prime.onFallbackGraphReady?.(fallbackGraph) ?? false;
+                            if (!accepted) {
+                              teardownRemoteAudioGraph(fallbackGraph, false);
                             }
-                          : undefined;
-                        fallbackGraph = buildRemoteAudioGraph(AC!, fallbackStream, prime.sink, fallbackWatchdog);
-                        if (prime.adopted) {
-                          const accepted = prime.onFallbackGraphReady?.(fallbackGraph) ?? false;
-                          if (!accepted) {
-                            teardownRemoteAudioGraph(fallbackGraph, false);
+                          } else {
+                            prime.graph = fallbackGraph;
                           }
-                        } else {
-                          prime.graph = fallbackGraph;
-                        }
-                      })
-                      .catch((err) => {
-                        if (isSessionActive() && !isEpochCurrent()) {
-                          handleGraphFailure('mic_selection_unavailable', false);
-                          return;
-                        }
-                        if (!isStillActive()) return;
-                        const permissionDenied = isMicPermissionDeniedError(err);
-                        if (permissionDenied) {
-                          markWebMicPermissionKnownGranted(false);
-                        }
-                        handleGraphFailure(formatMicCaptureErrorReason(err), permissionDenied);
-                      })
-                      .finally(() => {
-                        prime.fallbackGraphPending = false;
-                      });
+                          prime.fallbackGraphPending = false;
+                        })
+                        .catch((err) => {
+                          prime.fallbackGraphPending = false;
+                          if (isSessionActive() && !isEpochCurrent()) {
+                            handleGraphFailure('mic_selection_unavailable', false);
+                            return;
+                          }
+                          if (!isStillActive()) return;
+                          const permissionDenied = isMicPermissionDeniedError(err);
+                          if (permissionDenied) {
+                            markWebMicPermissionKnownGranted(false);
+                          }
+                          handleGraphFailure(formatMicCaptureErrorReason(err), permissionDenied);
+                        });
+                    };
+                    runPrimeFallbackAttempt(effectiveDeviceId, false);
                   },
                 }
               : undefined;
@@ -4007,49 +4319,69 @@ export async function startRemoteVoiceSession(
                 failAudioSetup(`mic_stalled:${requestedDeviceId}`);
                 return;
               }
-              void acquireStalledMicFallbackStream(nav!.mediaDevices, requestedDeviceId, selectedPcUid, isStillActive)
-                .then(({ stream: fallbackStream, deviceId: fallbackDeviceId }) => {
-                  if (!isStillActive()) {
-                    stopMediaStreamTracks(fallbackStream);
-                    if (isSessionActive() && !isEpochCurrent()) {
-                      failAudioSetup('mic_selection_unavailable');
+              const attemptedFallbackIds = new Set<string>([requestedDeviceId]);
+              const runDirectFallbackAttempt = (stalledId: string, sameNamePhysicalOnly: boolean): void => {
+                attemptedFallbackIds.add(stalledId);
+                void acquireStalledMicFallbackStream(
+                  nav!.mediaDevices,
+                  stalledId,
+                  selectedPcUid,
+                  isStillActive,
+                  attemptedFallbackIds,
+                  sameNamePhysicalOnly,
+                )
+                  .then(({ stream: fallbackStream, deviceId: fallbackDeviceId }) => {
+                    if (!isStillActive()) {
+                      stopMediaStreamTracks(fallbackStream);
+                      if (isSessionActive() && !isEpochCurrent()) {
+                        failAudioSetup('mic_selection_unavailable');
+                      }
+                      return;
                     }
-                    return;
-                  }
-                  let fallbackGraph!: RemoteAudioGraph;
-                  const fallbackWatchdog: RemoteAudioStartupWatchdog | undefined = fallbackDeviceId !== null
-                    ? {
-                        timeoutMs: REMOTE_MIC_STARTUP_WATCHDOG_MS,
-                        onStalled: () => {
-                          if (!isSessionActive() || graph !== fallbackGraph) return;
-                          if (!isEpochCurrent()) {
+                    let fallbackGraph!: RemoteAudioGraph;
+                    const fallbackWatchdog: RemoteAudioStartupWatchdog | undefined = fallbackDeviceId !== null
+                      ? {
+                          timeoutMs: REMOTE_MIC_STARTUP_WATCHDOG_MS,
+                          onStalled: () => {
+                            if (!isSessionActive() || graph !== fallbackGraph) return;
+                            if (!isEpochCurrent()) {
+                              graph = null;
+                              teardownRemoteAudioGraph(fallbackGraph, false);
+                              failAudioSetup('mic_selection_unavailable');
+                              return;
+                            }
+                            markMicDeviceUnhealthy(fallbackDeviceId);
+                            attemptedFallbackIds.add(fallbackDeviceId);
                             graph = null;
                             teardownRemoteAudioGraph(fallbackGraph, false);
-                            failAudioSetup('mic_selection_unavailable');
-                            return;
-                          }
-                          markMicDeviceUnhealthy(fallbackDeviceId);
-                          graph = null;
-                          teardownRemoteAudioGraph(fallbackGraph, false);
-                          failAudioSetup(`mic_stalled:${fallbackDeviceId}`);
-                        },
-                      }
-                    : undefined;
-                  fallbackGraph = buildRemoteAudioGraph(AC!, fallbackStream, sink, fallbackWatchdog);
-                  graph = fallbackGraph;
-                })
-                .catch((err) => {
-                  if (isMicPermissionDeniedError(err)) {
-                    markWebMicPermissionKnownGranted(false);
-                  }
-                  if (isSessionActive() && !isEpochCurrent()) {
-                    failAudioSetup('mic_selection_unavailable');
-                    return;
-                  }
-                  if (isStillActive()) {
-                    failAudioSetup(formatMicCaptureErrorReason(err));
-                  }
-                });
+                            if (
+                              attemptedFallbackIds.size < MAX_MIC_FALLBACK_ATTEMPTS
+                              && (stalledId === 'default' || sameNamePhysicalOnly)
+                            ) {
+                              runDirectFallbackAttempt(fallbackDeviceId, true);
+                              return;
+                            }
+                            failAudioSetup(`mic_stalled:${fallbackDeviceId}`);
+                          },
+                        }
+                      : undefined;
+                    fallbackGraph = buildRemoteAudioGraph(AC!, fallbackStream, sink, fallbackWatchdog);
+                    graph = fallbackGraph;
+                  })
+                  .catch((err) => {
+                    if (isMicPermissionDeniedError(err)) {
+                      markWebMicPermissionKnownGranted(false);
+                    }
+                    if (isSessionActive() && !isEpochCurrent()) {
+                      failAudioSetup('mic_selection_unavailable');
+                      return;
+                    }
+                    if (isStillActive()) {
+                      failAudioSetup(formatMicCaptureErrorReason(err));
+                    }
+                  });
+              };
+              runDirectFallbackAttempt(requestedDeviceId, false);
             },
           }
         : undefined;

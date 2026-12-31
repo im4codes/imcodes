@@ -2040,6 +2040,16 @@ export function resolveScopedAccountUserId(path: string, explicitAccountUserId?:
           }
           resolved = _serverAccountOwners.get(serverId) ?? null;
         }
+      } else if (parts[2] === 'live-control' && parts[3] === 'computer-use') {
+        const serverId = url.searchParams.get('serverId')?.trim();
+        if (serverId) {
+          if (_activeServerScope && _activeServerScope.serverId === serverId) {
+            return _activeServerScope.accountUserId && _activeServerScope.accountUserId !== _expectedUserId
+              ? _activeServerScope.accountUserId
+              : null;
+          }
+          resolved = _serverAccountOwners.get(serverId) ?? _controlledNodeAccountOwners.get(serverId) ?? null;
+        }
       } else if (parts[2] === 'cloud-docs' && parts[3]) {
         if (parts[3] === 'folders' && parts[4]) {
           const folderId = safeDecodePathSegment(parts[4]);
@@ -2619,12 +2629,13 @@ async function apiFetchInner<T = unknown>(
 export async function sendSessionViaHttp(
   serverId: string,
   payload: Record<string, unknown>,
-  options?: { accountUserId?: string | null; externalRelayOrigin?: string | null },
+  options?: { accountUserId?: string | null; externalRelayOrigin?: string | null; signal?: AbortSignal },
 ): Promise<void> {
   const path = `/api/server/${encodeURIComponent(serverId)}/session/send`;
   const init: RequestInit = {
     method: 'POST',
     body: JSON.stringify(payload),
+    ...(options?.signal ? { signal: options.signal } : {}),
   };
   if (options?.externalRelayOrigin) {
     const { relayApiFetch } = await import('./multi-relay.js');

@@ -235,10 +235,15 @@ describe('ControlledNodeQuickMenu', () => {
 
     const menu = await screen.findByRole('menu');
     const wall = screen.getByRole('menuitem', { name: 'remote_desktop.wall_short_title' });
+    const liveEntry = screen.getByRole('menuitem', { name: 'live_control.local_entry' });
     const titleBar = menu.querySelector('.controlled-node-quick-menu-head')!;
     const tabs = menu.querySelector('.controlled-node-quick-groups')!;
-    expect(menu.querySelectorAll('.controlled-node-quick-wall')).toHaveLength(1);
+    const titleActions = menu.querySelectorAll('.controlled-node-quick-wall');
+    expect(titleActions).toHaveLength(2);
+    expect(titleActions[0]).toBe(wall);
+    expect(titleActions[1]).toBe(liveEntry);
     expect(titleBar.contains(wall)).toBe(true);
+    expect(titleBar.contains(liveEntry)).toBe(true);
     expect(wall.parentElement?.classList.contains('controlled-node-quick-menu-title-action')).toBe(true);
     expect(wall.parentElement?.getAttribute('role')).toBe('none');
     expect(titleBar.compareDocumentPosition(tabs) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();

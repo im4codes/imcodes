@@ -192,8 +192,8 @@ describe('SessionControls alias send (real useAliases, apiFetch mocked)', () => 
     await waitFor(() => expect(apiFetchMock).toHaveBeenCalled());
     selectQueueDeliveryMode();
 
-    // Make the first send fail so the entry lands in the queue as retryable.
-    ws.sendSessionCommandUrgent.mockImplementationOnce(() => { throw new Error('socket down'); });
+    // Make the first send fail with a terminal error so the entry lands in the queue as retryable.
+    ws.sendSessionCommandUrgent.mockImplementationOnce(() => { throw new Error('session_not_found'); });
     typeInto(editor, 'run ;;(deploy) now');
     await waitFor(() => expect(readComposerElementText(editor)).toContain(';;(deploy)'));
     fireEvent.keyDown(editor, { key: 'Enter' });

@@ -501,12 +501,12 @@ function discoverXlsxSheets(entries: Map<string, Buffer>): Array<{ name: string;
 function extractXlsxContent(
   entries: Map<string, Buffer>,
   maxChars: number = CLOUD_DOC_CONTENT_MAX_CHARS,
-): { content: string; sheets: Array<{ name: string; rows: string[][] }>; truncated: boolean; totalChars: number } {
+): { content: string; sheets: Array<{ name: string; rows: string[][]; rowNumbers?: number[] }>; truncated: boolean; totalChars: number } {
   const sharedStrings = parseSharedStrings(entries.get('xl/sharedStrings.xml'));
   const sheetSpecs = discoverXlsxSheets(entries);
   const isSingleDefaultSheet = sheetSpecs.length === 1 && sheetSpecs[0].name === 'Sheet1';
 
-  const sheets: Array<{ name: string; rows: string[][] }> = [];
+  const sheets: Array<{ name: string; rows: string[][]; rowNumbers?: number[] }> = [];
   let totalCells = 0;
   let remainingChars = maxChars;
   let rawCharsSeen = 0;
@@ -530,10 +530,18 @@ function extractXlsxContent(
 
     const sheetXml = entries.get(spec.path)!.toString('utf8');
     const rows: string[][] = [];
-    const rowRe = /<row\b[^>]*\/>|<row\b[^>]*>([\s\S]*?)<\/row>/g;
+    const rowNumbers: number[] = [];
+    let lastRowNum = 0;
+    const rowRe = /<row\b([^>]*?)(?:\/>|>([\s\S]*?)<\/row>)/g;
     let rMatch: RegExpExecArray | null;
     while ((rMatch = rowRe.exec(sheetXml)) !== null) {
-      const rowInnerXml = rMatch[1] ?? '';
+      const rowAttrs = parseXmlAttributes(rMatch[1] ?? '');
+      const parsedRowNum = rowAttrs.r ? Number.parseInt(rowAttrs.r, 10) : Number.NaN;
+      const actualRowNum = Number.isFinite(parsedRowNum) && parsedRowNum > 0
+        ? parsedRowNum
+        : (lastRowNum + 1);
+      lastRowNum = actualRowNum;
+      const rowInnerXml = rMatch[2] ?? '';
       if (rows.length > 0 || !isSingleDefaultSheet) {
         if (remainingChars <= 0) {
           truncated = true;
@@ -616,10 +624,12 @@ function extractXlsxContent(
       }
       if (rowValues.length > 0 || !truncated) {
         rows.push(rowValues);
+        rowNumbers.push(actualRowNum);
       }
       if (truncated) break;
     }
-    sheets.push({ name: spec.name, rows });
+    const isSparse = rowNumbers.some((n, i) => n !== i + 1);
+    sheets.push(isSparse ? { name: spec.name, rows, rowNumbers } : { name: spec.name, rows });
     if (remainingChars <= 0 && sIdx < sheetSpecs.length - 1) {
       truncated = true;
       break;
@@ -1404,7 +1414,7 @@ export async function extractCloudDocContent(
   let content: string;
   let truncated: boolean;
   let totalChars: number;
-  let sheets: Array<{ name: string; rows: string[][] }> | undefined;
+  let sheets: Array<{ name: string; rows: string[][]; rowNumbers?: number[] }> | undefined;
   let slides: Array<{ index: number; title?: string; texts: string[] }> | undefined;
 
   if (normalizedExt === '.docx') {

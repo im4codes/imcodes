@@ -11,6 +11,11 @@ import type { Database } from '../db/client.js';
 import logger from '../util/logger.js';
 import { purgeRemoteMemoryNoiseProjections } from '../util/memory-noise-cleanup.js';
 import { backfillEmbeddings } from '../util/embedding.js';
+import {
+  backfillCloudDocVectorIndexes,
+  getRegisteredCloudDocVectorStorage,
+} from '../cloud-docs/vector-index.js';
+import { CLOUD_DOC_BACKFILL_DEFAULT_LIMIT } from '../../../shared/cloud-doc-search.js';
 
 const ARCHIVED_MAX_AGE_MS = 90 * 24 * 60 * 60 * 1000; // 90 days
 export const ORPHAN_EMBEDDING_SWEEP_LIMIT = 5000;
@@ -123,10 +128,19 @@ async function runMemoryPruningBody(env: Env): Promise<void> {
     logger.warn({ err }, 'memory-pruning: bounded embedding backfill continuation failed');
     return 0;
   });
+  const cloudDocStorage = getRegisteredCloudDocVectorStorage();
+  const cloudDocsIndexed = cloudDocStorage
+    ? await backfillCloudDocVectorIndexes(env.DB, cloudDocStorage, {
+      limit: CLOUD_DOC_BACKFILL_DEFAULT_LIMIT,
+    }).catch((err) => {
+      logger.warn({ err }, 'memory-pruning: bounded cloud-doc vector backfill failed');
+      return { processed: 0, indexed: 0, lexicalOnly: 0, skipped: 0, failed: 0 };
+    })
+    : { processed: 0, indexed: 0, lexicalOnly: 0, skipped: 0, failed: 0 };
 
-  if (tombstoned > 0 || orphansDeleted > 0 || noiseDeleted > 0 || embeddingsBackfilled > 0) {
+  if (tombstoned > 0 || orphansDeleted > 0 || noiseDeleted > 0 || embeddingsBackfilled > 0 || cloudDocsIndexed.processed > 0) {
     logger.info(
-      { tombstoned, orphansDeleted, noiseDeleted, embeddingsBackfilled },
+      { tombstoned, orphansDeleted, noiseDeleted, embeddingsBackfilled, cloudDocsIndexed },
       'memory-pruning: maintenance tick completed',
     );
   }

@@ -142,6 +142,7 @@ export const CONTROLLED_NODE_EXCLUDED_SHARED_FILES = new Set([
   'shared/email-auth.ts',
   'shared/html-preview.ts',
   'shared/live-activity.ts',
+  'shared/live-control.ts',
   'shared/machine-group-invalidation.ts',
   'shared/mcp-tool-surface-budget.ts',
   'shared/memory-retention.ts',

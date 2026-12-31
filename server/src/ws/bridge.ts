@@ -67,6 +67,7 @@ import {
 import { AGENT_SKILLS_MESSAGE_PREFIX, AGENT_SKILLS_MSG } from '../../../shared/agent-skills.js';
 import { AGENT_MCP_MESSAGE_PREFIX, AGENT_MCP_MSG } from '../../../shared/agent-mcp.js';
 import { CLOUD_DOC_AUTO_SUMMARY_WS } from '../../../shared/cloud-docs.js';
+import { dispatchAskQuestionToChannels, handleDaemonChannelWsMessage } from '../channels/ask-card.js';
 import {
   COLLAB_LIMITS,
   COLLAB_PARTICIPANT_INBOUND_CAPABILITY_V1,
@@ -191,6 +192,13 @@ import {
   abandonExternalMcpPriorGenerations,
   resolvePendingExternalMcp,
 } from './external-mcp-registry.js';
+import {
+  allocateExternalMcpCatalogEpochDb,
+  claimExternalMcpCatalogOwnershipDb,
+  clearExternalMcpCatalogDb,
+  isExternalMcpHostRole,
+  persistExternalMcpCatalogDb,
+} from './external-mcp-bridge.js';
 import {
   canonicalJsonStringify,
   resolveExternalMcpAccessClass,
@@ -626,6 +634,16 @@ import { pickReadableSessionDisplay } from '../../../shared/session-display.js';
 import { isWorkerSessionName } from '../../../shared/session-scope.js';
 import { isKnownTestSessionLike } from '../../../shared/test-session-guard.js';
 import { encodeAskQuestionEventIdFields } from '../util/ask-question-event-id.js';
+import {
+  ASK_QUESTION_RESOLUTION_MAX_ROWS_PER_SERVER,
+  findMatchingAskResolutionEntry,
+  loadAskQuestionResolutionsForServer,
+  mergeAskQuestionResolutionEntry,
+  mergeHydratedAskQuestionResolutions,
+  replaceAskQuestionResolutionKey,
+  toBoundedAskResolutionTrackKey,
+  upsertAskQuestionResolution,
+} from './ask-question-resolution-store.js';
 import {
   ASK_QUESTION_PUSH_RECOMMENDED_ANSWER_MAX_BYTES,
   ASK_QUESTION_PUSH_RECOMMENDED_LABEL_MAX_CHARS,
@@ -4528,6 +4546,7 @@ export class WsBridge {
     createdAt: number;
   }>();
   private readonly knownAskQuestionsBySession = new Map<string, Map<string, {
+    source: 'tool.call' | 'ask.question';
     askKind: 'native' | 'mcp' | 'mcp_fallback';
     toolUseId?: string;
     eventId?: string;
@@ -4540,6 +4559,9 @@ export class WsBridge {
     item: AskAnswerResolvedItem;
     incognito: boolean;
   }>();
+  private hydratedAskResolutionsDb: Database | null = null;
+  private askResolutionsHydrationPromise: Promise<boolean> | null = null;
+  private askResolutionsHydrationDb: Database | null = null;
   private readonly activeTaskParticipantsByTaskId = new Map<string, {
     executor?: string;
     auditor?: string;
@@ -9237,7 +9259,7 @@ export class WsBridge {
         }
         this.resetLegacyUpgradeRescueForGeneration(connectionGeneration);
         this.clearAutoBootstrapVerifyRetryTimer();
-        if (this.daemonNodeRole === NODE_ROLE.CONTROLLED) {
+        if (isExternalMcpHostRole(this.daemonNodeRole)) {
           const claimEpoch = await this.allocateExternalMcpCatalogEpoch(db);
           if (this.daemonWs !== ws || this.daemonGeneration !== connectionGeneration) {
             return;
@@ -10017,6 +10039,36 @@ export class WsBridge {
         return;
       }
 
+      // Admitted for both CONTROLLED nodes and FULL daemons (unclaimed connections already returned above).
+      if (isExternalMcpHostRole(this.daemonNodeRole)) {
+        if (msg.type === DAEMON_MSG.EXTERNAL_MCP_RESULT) {
+          if (!this.resolveValidatedExternalMcpResult(msg)) {
+            WsBridge.controlledInboundDropped++;
+          }
+          return;
+        }
+        if (msg.type === DAEMON_MSG.EXTERNAL_MCP_CATALOG) {
+          const validated = validateExternalMcpCatalogFrame(msg);
+          const db = this.db;
+          const ownerToken = this.externalMcpCatalogOwnerToken;
+          const claimEpoch = this.externalMcpCatalogEpoch;
+          if (!validated.ok || !db || !ownerToken || !claimEpoch) {
+            if (!validated.ok) {
+              logger.warn({ serverId: this.serverId, error: validated.error }, 'Dropped invalid external_mcp.catalog frame');
+            }
+            WsBridge.controlledInboundDropped++;
+            return;
+          }
+          const isEmpty = validated.value.sources.length === 0;
+          const canonicalJson = isEmpty ? null : canonicalJsonStringify(validated.value);
+          const digest = canonicalJson ? createHash('sha256').update(canonicalJson).digest('hex') : null;
+          this.externalMcpCatalogSnapshot = isEmpty ? null : validated.value;
+          this.externalMcpCatalogDigest = digest;
+          this.enqueueExternalMcpCatalogPersist(db, ownerToken, claimEpoch, canonicalJson, connectionGeneration);
+          return;
+        }
+      }
+
       // 10.2 — a CONTROLLED node's WS is a strict allowlist surface: it may ONLY
       // deliver validated remote-desktop signaling, bounded session-readiness
       // metadata, exec/file results, and heartbeats. Every other inbound frame is dropped
@@ -10124,32 +10176,6 @@ export class WsBridge {
           if (!this.resolveValidatedComputerUseResult(msg)) {
             WsBridge.controlledInboundDropped++;
           }
-          return;
-        }
-        if (msg.type === DAEMON_MSG.EXTERNAL_MCP_RESULT) {
-          if (!this.resolveValidatedExternalMcpResult(msg)) {
-            WsBridge.controlledInboundDropped++;
-          }
-          return;
-        }
-        if (msg.type === DAEMON_MSG.EXTERNAL_MCP_CATALOG) {
-          const validated = validateExternalMcpCatalogFrame(msg);
-          const db = this.db;
-          const ownerToken = this.externalMcpCatalogOwnerToken;
-          const claimEpoch = this.externalMcpCatalogEpoch;
-          if (!validated.ok || !db || !ownerToken || !claimEpoch) {
-            if (!validated.ok) {
-              logger.warn({ serverId: this.serverId, error: validated.error }, 'Dropped invalid external_mcp.catalog frame');
-            }
-            WsBridge.controlledInboundDropped++;
-            return;
-          }
-          const isEmpty = validated.value.sources.length === 0;
-          const canonicalJson = isEmpty ? null : canonicalJsonStringify(validated.value);
-          const digest = canonicalJson ? createHash('sha256').update(canonicalJson).digest('hex') : null;
-          this.externalMcpCatalogSnapshot = isEmpty ? null : validated.value;
-          this.externalMcpCatalogDigest = digest;
-          this.enqueueExternalMcpCatalogPersist(db, ownerToken, claimEpoch, canonicalJson, connectionGeneration);
           return;
         }
         if (msg.type === DAEMON_MSG.CONTROLLED_NODE_AUTO_UNLOCK_RESULT) {
@@ -10302,6 +10328,9 @@ export class WsBridge {
       }
 
       if (this.directFileTransferRouter.handleDaemon(msg, connectionGeneration)) {
+        return;
+      }
+      if (this.daemonOwnerUserId && handleDaemonChannelWsMessage(db, env, this.serverId, this.daemonOwnerUserId, msg)) {
         return;
       }
       // A controlled node's exec result — deliver to the pending relay request,
@@ -10481,6 +10510,14 @@ export class WsBridge {
               liveActivityWaitToken: waitToken,
               ...payload,
             }).catch((err) => logger.error({ err }, 'Push dispatch failed'));
+            if (askSession) {
+              void dispatchAskQuestionToChannels(db, env, {
+                serverId: this.serverId,
+                sessionName: askSession,
+                eventId: typeof event.eventId === 'string' ? event.eventId : undefined,
+                payload,
+              }).catch(() => {});
+            }
           }
           // session.state idle from timeline (covers all agent types: CC, codex, gemini)
           if (event?.type === 'session.state' && (event.payload as Record<string, unknown>)?.state === 'idle') {
@@ -10572,9 +10609,9 @@ export class WsBridge {
         this.clearPendingIdlePushes();
         this.resolvePendingRestAskAnswersOffline();
         abandonAllCollabHistoryForTarget(this.serverId);
-        const closingExternalMcpOwnerToken = wasControlled ? this.externalMcpCatalogOwnerToken : null;
-        const closingExternalMcpEpoch = wasControlled ? this.externalMcpCatalogEpoch : null;
-        if (wasControlled) {
+        const closingExternalMcpOwnerToken = this.externalMcpCatalogOwnerToken;
+        const closingExternalMcpEpoch = this.externalMcpCatalogEpoch;
+        if (closingExternalMcpOwnerToken || this.externalMcpCatalogSnapshot || wasControlled) {
           this.externalMcpCatalogOwnerToken = null;
           this.externalMcpCatalogEpoch = null;
           this.externalMcpCatalogDigest = null;
@@ -10679,7 +10716,7 @@ export class WsBridge {
         // daemon never reconnects anywhere, health-check marks it offline.
         if (!isRebalanceClose) {
           void clearProviderStatus(db, this.serverId).catch(() => {});
-          if (wasControlled && closingExternalMcpOwnerToken && closingExternalMcpEpoch) {
+          if (closingExternalMcpOwnerToken && closingExternalMcpEpoch) {
             this.enqueueExternalMcpCatalogClear(db, closingExternalMcpOwnerToken, closingExternalMcpEpoch);
           }
           updateServerStatus(db, this.serverId, 'offline').catch((err) =>
@@ -13299,9 +13336,13 @@ export class WsBridge {
   }
 
   private askQuestionTrackingKey(toolUseId?: string, eventId?: string): string | null {
-    if (toolUseId) return toolUseId;
-    if (eventId) return `event:${eventId}`;
-    return null;
+    const encoded = encodeAskQuestionEventIdFields(eventId);
+    const key = toBoundedAskResolutionTrackKey('', {
+      ...(toolUseId ? { toolUseId } : {}),
+      ...(eventId ? { eventId } : {}),
+      ...(encoded.questionEventIdHash ? { questionEventIdHash: encoded.questionEventIdHash } : {}),
+    });
+    return key || null;
   }
 
   private markKnownAskQuestionsPostAskIdle(sessionName: string, idleTs?: number): void {
@@ -13329,6 +13370,7 @@ export class WsBridge {
   ): {
     trackKey: string;
     known: {
+      source: 'tool.call' | 'ask.question';
       askKind: 'native' | 'mcp' | 'mcp_fallback';
       toolUseId?: string;
       eventId?: string;
@@ -13347,9 +13389,10 @@ export class WsBridge {
         return { trackKey: directKey, known: direct };
       }
     }
-    let matched: {
+    const matches: Array<{
       trackKey: string;
       known: {
+        source: 'tool.call' | 'ask.question';
         askKind: 'native' | 'mcp' | 'mcp_fallback';
         toolUseId?: string;
         eventId?: string;
@@ -13358,35 +13401,24 @@ export class WsBridge {
         sawPostAskIdle?: boolean;
         updatedAt: number;
       };
-    } | undefined;
+    }> = [];
     for (const [trackKey, known] of sessionMap.entries()) {
       if (!matchesAskQuestionIdentity(candidate, known)) continue;
-      if (matched) return undefined;
-      matched = { trackKey, known };
+      matches.push({ trackKey, known });
     }
-    return matched;
+    if (matches.length === 1) return matches[0];
+    if (matches.length > 1) {
+      const unresolved = matches.filter((entry) => !this.isAskQuestionAlreadyResolved(sessionName, entry.known));
+      if (unresolved.length === 1) return unresolved[0];
+    }
+    return undefined;
   }
 
   private findResolvedAskQuestionMatch(
     sessionName: string,
     candidate: AskQuestionIdentityLike,
   ): { cacheKey: string; entry: { item: AskAnswerResolvedItem; incognito: boolean } } | undefined {
-    const directKey = this.askQuestionTrackingKey(candidate.toolUseId ?? undefined, candidate.eventId ?? undefined);
-    if (directKey) {
-      const directCacheKey = `${sessionName}\0${directKey}`;
-      const directEntry = this.resolvedAskQuestions.get(directCacheKey);
-      if (directEntry && matchesAskQuestionIdentity(candidate, directEntry.item)) {
-        return { cacheKey: directCacheKey, entry: directEntry };
-      }
-    }
-    const prefix = `${sessionName}\0`;
-    for (const [cacheKey, entry] of this.resolvedAskQuestions.entries()) {
-      if (!cacheKey.startsWith(prefix)) continue;
-      if (matchesAskQuestionIdentity(candidate, entry.item)) {
-        return { cacheKey, entry };
-      }
-    }
-    return undefined;
+    return findMatchingAskResolutionEntry(this.resolvedAskQuestions, sessionName, candidate);
   }
 
   private isAskQuestionAlreadyResolved(
@@ -13494,10 +13526,40 @@ export class WsBridge {
       sessionMap = new Map();
       this.knownAskQuestionsBySession.set(sessionName, sessionMap);
     }
+    const source: 'tool.call' | 'ask.question' = type === 'ask.question' ? 'ask.question' : 'tool.call';
     const eventTs = typeof rawEvent.ts === 'number' && Number.isFinite(rawEvent.ts) ? rawEvent.ts : undefined;
     const nonBlocking = askKind === 'mcp_fallback'
       || isNonBlockingAskQuestion({ type, payload })
       || (type === 'ask.question' && isCodexAsyncQuestionId(toolUseId));
+    let mergedEventTs = eventTs;
+    if (toolUseId && !sessionMap.has(trackKey)) {
+      if (source === 'tool.call') {
+        const canonicalPartners = [...sessionMap.values()].filter(
+          (entry) => entry.source === 'ask.question'
+            && entry.toolUseId === toolUseId
+            && !this.isAskQuestionAlreadyResolved(sessionName, entry),
+        );
+        if (canonicalPartners.length === 1) {
+          const partner = canonicalPartners[0]!;
+          if (partner.eventTs === undefined && eventTs !== undefined) {
+            partner.eventTs = eventTs;
+          }
+          partner.updatedAt = Date.now();
+          return;
+        }
+      } else {
+        const placeholderPartners = [...sessionMap.entries()].filter(
+          ([, entry]) => entry.source === 'tool.call'
+            && entry.toolUseId === toolUseId
+            && !this.isAskQuestionAlreadyResolved(sessionName, entry),
+        );
+        if (placeholderPartners.length === 1) {
+          const [oldKey, oldEntry] = placeholderPartners[0]!;
+          sessionMap.delete(oldKey);
+          mergedEventTs = eventTs ?? oldEntry.eventTs;
+        }
+      }
+    }
     const encodedEventId = encodeAskQuestionEventIdFields(eventId);
     const resolvedMatch = this.findResolvedAskQuestionMatch(sessionName, {
       ...(toolUseId ? { toolUseId } : {}),
@@ -13507,10 +13569,11 @@ export class WsBridge {
         : {}),
     });
     sessionMap.set(trackKey, {
+      source,
       askKind,
       ...(toolUseId ? { toolUseId } : {}),
       ...(eventId ? { eventId } : {}),
-      ...(eventTs !== undefined ? { eventTs } : {}),
+      ...(mergedEventTs !== undefined ? { eventTs: mergedEventTs } : {}),
       ...(nonBlocking ? { nonBlocking: true } : {}),
       updatedAt: Date.now(),
     });
@@ -13529,20 +13592,35 @@ export class WsBridge {
       const mergedEventId = eventId ?? resolvedMatch.entry.item.eventId;
       const mergedEncoded = encodeAskQuestionEventIdFields(mergedEventId);
       const mergedHash = resolvedMatch.entry.item.questionEventIdHash ?? mergedEncoded.questionEventIdHash;
-      const canonicalCacheKey = `${sessionName}\0${trackKey}`;
+      const upgradedItem: AskAnswerResolvedItem = {
+        ...resolvedMatch.entry.item,
+        ...(mergedToolUseId ? { toolUseId: mergedToolUseId } : {}),
+        ...(mergedEventId ? { eventId: mergedEventId } : {}),
+        ...(mergedHash ? { questionEventIdHash: mergedHash } : {}),
+      };
+      const canonicalTrackKey = this.askQuestionTrackingKey(mergedToolUseId, mergedEventId) ?? trackKey;
+      const canonicalCacheKey = `${sessionName}\0${canonicalTrackKey}`;
+      const oldTrackKey = resolvedMatch.cacheKey.slice(resolvedMatch.cacheKey.indexOf('\0') + 1);
       if (resolvedMatch.cacheKey !== canonicalCacheKey) {
         this.resolvedAskQuestions.delete(resolvedMatch.cacheKey);
       }
       this.resolvedAskQuestions.delete(canonicalCacheKey);
       this.resolvedAskQuestions.set(canonicalCacheKey, {
-        item: {
-          ...resolvedMatch.entry.item,
-          ...(mergedToolUseId ? { toolUseId: mergedToolUseId } : {}),
-          ...(mergedEventId ? { eventId: mergedEventId } : {}),
-          ...(mergedHash ? { questionEventIdHash: mergedHash } : {}),
-        },
+        item: upgradedItem,
         incognito: resolvedMatch.entry.incognito,
       });
+      if (this.db && this.daemonClaimState !== SERVER_CLAIM_STATE.UNCLAIMED && oldTrackKey !== canonicalTrackKey) {
+        void replaceAskQuestionResolutionKey(
+          this.db,
+          this.serverId,
+          oldTrackKey,
+          canonicalTrackKey,
+          upgradedItem,
+          resolvedMatch.entry.incognito,
+        ).catch((err) => {
+          logger.warn({ serverId: this.serverId, err }, 'Failed to promote ask.answer.resolved key');
+        });
+      }
     }
   }
 
@@ -13704,34 +13782,49 @@ export class WsBridge {
       ?? existing?.item.questionEventIdHash
       ?? encodedResolvedEventId.questionEventIdHash;
     const mergedToolUseId = resolvedToolUseId ?? existing?.item.toolUseId;
-    const mergedItem: AskAnswerResolvedItem = {
-      sessionName: item.sessionName,
-      ...(mergedToolUseId ? { toolUseId: mergedToolUseId } : {}),
-      ...(mergedEventId ? { eventId: mergedEventId } : {}),
-      ...(mergedQuestionEventIdHash ? { questionEventIdHash: mergedQuestionEventIdHash } : {}),
-      ...(item.answer !== undefined
-        ? { answer: item.answer }
-        : (existing?.item.answer !== undefined ? { answer: existing.item.answer } : {})),
-      disposition: item.disposition,
-      resolvedAt: item.resolvedAt,
-    };
+    const mergedEntry = mergeAskQuestionResolutionEntry(
+      existing,
+      {
+        sessionName: item.sessionName,
+        ...(mergedToolUseId ? { toolUseId: mergedToolUseId } : {}),
+        ...(mergedEventId ? { eventId: mergedEventId } : {}),
+        ...(mergedQuestionEventIdHash ? { questionEventIdHash: mergedQuestionEventIdHash } : {}),
+        ...(item.answer !== undefined ? { answer: item.answer } : {}),
+        disposition: item.disposition,
+        resolvedAt: item.resolvedAt,
+      },
+      isPrivate,
+    );
+    const mergedItem = mergedEntry.item;
+    const mergedIncognito = mergedEntry.incognito;
     if (existingMatch && existingMatch.cacheKey !== cacheKey) {
       this.resolvedAskQuestions.delete(existingMatch.cacheKey);
     }
     this.resolvedAskQuestions.delete(cacheKey);
-    this.resolvedAskQuestions.set(cacheKey, { item: mergedItem, incognito: isPrivate });
-    while (this.resolvedAskQuestions.size > 256) {
+    this.resolvedAskQuestions.set(cacheKey, mergedEntry);
+    while (this.resolvedAskQuestions.size > ASK_QUESTION_RESOLUTION_MAX_ROWS_PER_SERVER) {
       const oldest = this.resolvedAskQuestions.keys().next().value;
       if (oldest === undefined) break;
       this.resolvedAskQuestions.delete(oldest);
     }
-    if (!isPrivate && this.clearPendingLiveActivityQuestionState(item.sessionName, {
+    if (!mergedIncognito && this.clearPendingLiveActivityQuestionState(item.sessionName, {
       ...(mergedItem.toolUseId ? { toolUseId: mergedItem.toolUseId } : {}),
       ...(mergedItem.eventId ? { eventId: mergedItem.eventId } : {}),
     })) {
       this.maybeScheduleLiveActivityUpdate();
     }
     if (this.daemonClaimState === SERVER_CLAIM_STATE.UNCLAIMED) return;
+    if (this.db) {
+      const oldTrackKey = existingMatch
+        ? existingMatch.cacheKey.slice(existingMatch.cacheKey.indexOf('\0') + 1)
+        : trackKey;
+      const persistPromise = oldTrackKey !== trackKey
+        ? replaceAskQuestionResolutionKey(this.db, this.serverId, oldTrackKey, trackKey, mergedItem, mergedIncognito)
+        : upsertAskQuestionResolution(this.db, this.serverId, trackKey, mergedItem, mergedIncognito);
+      void persistPromise.catch((err) => {
+        logger.warn({ serverId: this.serverId, err }, 'Failed to persist ask.answer.resolved');
+      });
+    }
     const msgObj: Record<string, unknown> = {
       type: ASK_ANSWER_RESOLVED_MSG,
       ...mergedItem,
@@ -13741,7 +13834,7 @@ export class WsBridge {
     for (const bs of this.browserSockets) {
       if (this.controlledTargetBrowserSockets.has(bs)) continue;
       if (this.browserShareStates.has(bs)) {
-        if (isPrivate) continue;
+        if (mergedIncognito) continue;
         const outgoing = filterForSocket(bs);
         if (!outgoing) continue;
         try {
@@ -13751,7 +13844,7 @@ export class WsBridge {
         }
         continue;
       }
-      if (isPrivate && !this.isOwnerBrowserSocket(bs, this.browserUserIds.get(bs))) continue;
+      if (mergedIncognito && !this.isOwnerBrowserSocket(bs, this.browserUserIds.get(bs))) continue;
       try {
         safeSend(bs, rawJson);
       } catch {
@@ -13761,12 +13854,12 @@ export class WsBridge {
     void globalTaskHub.notifyAskAnswerResolved(this.db ?? null, {
       serverId: this.serverId,
       ...(this.daemonOwnerUserId ? { ownerUserId: this.daemonOwnerUserId } : {}),
-      isPrivate,
+      isPrivate: mergedIncognito,
       item: mergedItem,
     }).catch((err) => {
       logger.warn({ serverId: this.serverId, err }, 'Failed to broadcast ask.answer.resolved via globalTaskHub');
     });
-    if (!isPrivate && this.db && this.pushEnv && this.daemonOwnerUserId) {
+    if (!mergedIncognito && this.db && this.pushEnv && this.daemonOwnerUserId) {
       const targetDb = this.db;
       const pushEnv = this.pushEnv;
       const ownerUserId = this.daemonOwnerUserId;
@@ -13789,7 +13882,43 @@ export class WsBridge {
     }
   }
 
-  private sendAskResolvedSnapshot(ws: WebSocket, sendFn: (json: string) => void): void {
+  private ensureAskResolutionsHydrated(db: Database): Promise<boolean> {
+    if (this.hydratedAskResolutionsDb === db) {
+      return Promise.resolve(false);
+    }
+    if (this.askResolutionsHydrationPromise && this.askResolutionsHydrationDb === db) {
+      return this.askResolutionsHydrationPromise;
+    }
+    const promise: Promise<boolean> = (async (): Promise<boolean> => {
+      try {
+        const persisted = await loadAskQuestionResolutionsForServer(db, this.serverId, {
+          limit: ASK_QUESTION_RESOLUTION_MAX_ROWS_PER_SERVER,
+        });
+        if (this.disposed) return false;
+        this.hydratedAskResolutionsDb = db;
+        return mergeHydratedAskQuestionResolutions(
+          this.resolvedAskQuestions,
+          persisted,
+          ASK_QUESTION_RESOLUTION_MAX_ROWS_PER_SERVER,
+        );
+      } catch (err) {
+        logger.warn({ serverId: this.serverId, err }, 'Failed to hydrate persisted ask.answer.resolved rows');
+        return false;
+      } finally {
+        queueMicrotask(() => {
+          if (this.askResolutionsHydrationPromise === promise) {
+            this.askResolutionsHydrationPromise = null;
+            this.askResolutionsHydrationDb = null;
+          }
+        });
+      }
+    })();
+    this.askResolutionsHydrationPromise = promise;
+    this.askResolutionsHydrationDb = db;
+    return promise;
+  }
+
+  private sendAskResolvedSnapshotNow(ws: WebSocket, sendFn: (json: string) => void): void {
     if (this.daemonClaimState === SERVER_CLAIM_STATE.UNCLAIMED) return;
     if (this.controlledTargetBrowserSockets.has(ws) || this.resolvedAskQuestions.size === 0) return;
     const isShare = this.browserShareStates.has(ws);
@@ -13812,6 +13941,25 @@ export class WsBridge {
       return;
     }
     sendFn(rawJson);
+  }
+
+  private sendAskResolvedSnapshot(ws: WebSocket, sendFn: (json: string) => void): void {
+    if (this.daemonClaimState === SERVER_CLAIM_STATE.UNCLAIMED) return;
+    if (this.controlledTargetBrowserSockets.has(ws)) return;
+    if (this.db && this.hydratedAskResolutionsDb !== this.db) {
+      if (this.resolvedAskQuestions.size > 0) {
+        this.sendAskResolvedSnapshotNow(ws, sendFn);
+      }
+      const targetDb = this.db;
+      void this.ensureAskResolutionsHydrated(targetDb).then((hydratedAny) => {
+        if (!hydratedAny || this.disposed) return;
+        if (!this.browserSockets.has(ws) || ws.readyState !== WebSocket.OPEN) return;
+        if (this.controlledTargetBrowserSockets.has(ws)) return;
+        this.sendAskResolvedSnapshotNow(ws, (json) => safeSend(ws, json));
+      });
+      return;
+    }
+    this.sendAskResolvedSnapshotNow(ws, sendFn);
   }
 
   private maybeScheduleLiveActivityUpdate(options?: { reason?: LiveActivityUpdateReason }): void {
@@ -15502,13 +15650,12 @@ export class WsBridge {
             }, this.incognitoSessions.has(sessionName));
           }
         } else if (status === 'error' && msg.error === ASK_ANSWER_ACK_ERRORS.ALREADY_ANSWERED) {
-          const trackKey = this.askQuestionTrackingKey(
-            typeof msg.askToolUseId === 'string' && msg.askToolUseId.trim() ? msg.askToolUseId.trim() : askMeta?.toolUseId,
-            typeof msg.askQuestionEventId === 'string' && msg.askQuestionEventId.trim() ? msg.askQuestionEventId.trim() : askMeta?.eventId,
-          );
-          const resolvedEntry = trackKey ? this.resolvedAskQuestions.get(`${sessionName}\0${trackKey}`) : undefined;
-          if (resolvedEntry) {
-            this.recordAndBroadcastAskAnswerResolved(resolvedEntry.item, resolvedEntry.incognito);
+          const resolvedMatch = this.findResolvedAskQuestionMatch(sessionName, {
+            toolUseId: typeof msg.askToolUseId === 'string' && msg.askToolUseId.trim() ? msg.askToolUseId.trim() : askMeta?.toolUseId,
+            eventId: typeof msg.askQuestionEventId === 'string' && msg.askQuestionEventId.trim() ? msg.askQuestionEventId.trim() : askMeta?.eventId,
+          });
+          if (resolvedMatch) {
+            this.recordAndBroadcastAskAnswerResolved(resolvedMatch.entry.item, resolvedMatch.entry.incognito);
           }
         }
         if (restWaiter && restWaiter.generation === this.daemonGeneration && restWaiter.sessionName === sessionName) {
@@ -20614,10 +20761,10 @@ export class WsBridge {
       }
       const closingWs = this.daemonWs;
       const closingGeneration = this.daemonGeneration;
-      const closingWasControlled = this.daemonNodeRole === NODE_ROLE.CONTROLLED;
-      const closingExternalMcpOwnerToken = closingWasControlled ? this.externalMcpCatalogOwnerToken : null;
-      const closingExternalMcpEpoch = closingWasControlled ? this.externalMcpCatalogEpoch : null;
-      if (closingWasControlled) {
+      const closingWasExternalMcpHost = isExternalMcpHostRole(this.daemonNodeRole);
+      const closingExternalMcpOwnerToken = closingWasExternalMcpHost ? this.externalMcpCatalogOwnerToken : null;
+      const closingExternalMcpEpoch = closingWasExternalMcpHost ? this.externalMcpCatalogEpoch : null;
+      if (closingWasExternalMcpHost) {
         this.externalMcpCatalogOwnerToken = null;
         this.externalMcpCatalogEpoch = null;
         this.externalMcpCatalogDigest = null;
@@ -21447,7 +21594,7 @@ export class WsBridge {
   ): 'sent' | 'offline' | 'generation_changed' | 'catalog_changed' | 'send_failed' {
     if (!this.daemonWs || !this.authenticated || this.daemonWs.readyState !== WebSocket.OPEN) return 'offline';
     if (this.daemonGeneration !== expectedGeneration) return 'generation_changed';
-    if (this.daemonNodeRole !== NODE_ROLE.CONTROLLED) return 'offline';
+    if (!isExternalMcpHostRole(this.daemonNodeRole)) return 'offline';
     if (binding) {
       if (
         this.externalMcpCatalogOwnerToken !== binding.expectedOwnerToken
@@ -23209,13 +23356,7 @@ export class WsBridge {
 
   private async allocateExternalMcpCatalogEpoch(db: Database): Promise<string | null> {
     try {
-      const row = await db.queryOne<{ epoch?: string | number | null }>(
-        `SELECT nextval('external_mcp_catalog_epoch_seq')::text AS epoch`,
-      );
-      const raw = row?.epoch;
-      if (raw === undefined || raw === null) return null;
-      const normalized = String(raw).trim();
-      return /^\d+$/.test(normalized) ? normalized : null;
+      return await allocateExternalMcpCatalogEpochDb(db);
     } catch (err) {
       logger.warn({ err, serverId: this.serverId }, 'Failed to allocate external_mcp_catalog epoch');
       return null;
@@ -23239,24 +23380,13 @@ export class WsBridge {
           this.daemonGeneration !== expectedGeneration
           || this.externalMcpCatalogOwnerToken !== ownerToken
           || this.externalMcpCatalogEpoch !== claimEpoch
-          || this.daemonNodeRole !== NODE_ROLE.CONTROLLED
+          || !isExternalMcpHostRole(this.daemonNodeRole)
         ) {
           return;
         }
-        const rows = await db.query<{ external_mcp_catalog_owner?: string | null }>(
-          `UPDATE servers
-              SET external_mcp_catalog = NULL,
-                  external_mcp_catalog_owner = $2,
-                  external_mcp_catalog_epoch = $3::bigint
-            WHERE id = $1
-              AND node_role = $4
-              AND revoked_at IS NULL
-              AND $3::bigint > COALESCE(external_mcp_catalog_epoch, 0)
-            RETURNING external_mcp_catalog_owner`,
-          [this.serverId, ownerToken, claimEpoch, NODE_ROLE.CONTROLLED],
-        );
+        const claimed = await claimExternalMcpCatalogOwnershipDb(db, this.serverId, ownerToken, claimEpoch);
         if (
-          rows.length === 0
+          !claimed
           && this.daemonGeneration === expectedGeneration
           && this.externalMcpCatalogOwnerToken === ownerToken
         ) {
@@ -23291,33 +23421,11 @@ export class WsBridge {
           || this.externalMcpCatalogOwnerToken !== ownerToken
           || this.externalMcpCatalogEpoch !== claimEpoch
           || !this.authenticated
-          || this.daemonNodeRole !== NODE_ROLE.CONTROLLED
+          || !isExternalMcpHostRole(this.daemonNodeRole)
         ) {
           return;
         }
-        if (catalogJson === null) {
-          await db.query(
-            `UPDATE servers
-                SET external_mcp_catalog = NULL
-              WHERE id = $1
-                AND node_role = $2
-                AND revoked_at IS NULL
-                AND external_mcp_catalog_owner = $3
-                AND external_mcp_catalog_epoch = $4::bigint`,
-            [this.serverId, NODE_ROLE.CONTROLLED, ownerToken, claimEpoch],
-          );
-        } else {
-          await db.query(
-            `UPDATE servers
-                SET external_mcp_catalog = $2::jsonb
-              WHERE id = $1
-                AND node_role = $3
-                AND revoked_at IS NULL
-                AND external_mcp_catalog_owner = $4
-                AND external_mcp_catalog_epoch = $5::bigint`,
-            [this.serverId, catalogJson, NODE_ROLE.CONTROLLED, ownerToken, claimEpoch],
-          );
-        }
+        await persistExternalMcpCatalogDb(db, this.serverId, ownerToken, claimEpoch, catalogJson);
       })
       .catch((err) => {
         logger.warn({ err, serverId: this.serverId }, 'Failed to persist external_mcp_catalog');
@@ -23338,16 +23446,7 @@ export class WsBridge {
     this.externalMcpCatalogPersistChain = this.externalMcpCatalogPersistChain
       .then(async () => {
         if (this.externalMcpCatalogSeq !== seq) return;
-        await db.query(
-          `UPDATE servers
-              SET external_mcp_catalog = NULL,
-                  external_mcp_catalog_owner = NULL
-            WHERE id = $1
-              AND node_role = $2
-              AND external_mcp_catalog_owner = $3
-              AND external_mcp_catalog_epoch = $4::bigint`,
-          [this.serverId, NODE_ROLE.CONTROLLED, ownerToken, claimEpoch],
-        );
+        await clearExternalMcpCatalogDb(db, this.serverId, ownerToken, claimEpoch);
       })
       .catch((err) => {
         logger.warn({ err, serverId: this.serverId }, 'Failed to clear external_mcp_catalog');
@@ -25979,6 +26078,28 @@ export class WsBridge {
     let sent = 0;
     for (const bridge of bridges) {
       for (const ws of bridge.browserSockets) {
+        if (bridge.browserUserIds.get(ws) !== cleanUserId) continue;
+        if (ws.readyState !== WebSocket.OPEN) continue;
+        if (safeSend(ws, serialized)) sent += 1;
+      }
+    }
+    return sent;
+  }
+
+  /**
+   * Broadcast a payload strictly to live mobile WebSockets owned by `userId`.
+   */
+  static broadcastToUserMobileSockets(
+    userId: string,
+    payload: Record<string, unknown>,
+    bridges: Iterable<WsBridge> = WsBridge.getAll().values(),
+  ): number {
+    const cleanUserId = typeof userId === 'string' ? userId.trim() : '';
+    if (!cleanUserId) return 0;
+    const serialized = JSON.stringify(payload);
+    let sent = 0;
+    for (const bridge of bridges) {
+      for (const ws of bridge.mobileSockets) {
         if (bridge.browserUserIds.get(ws) !== cleanUserId) continue;
         if (ws.readyState !== WebSocket.OPEN) continue;
         if (safeSend(ws, serialized)) sent += 1;

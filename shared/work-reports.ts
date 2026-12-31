@@ -58,6 +58,11 @@ export const WORK_REPORT_OUTCOME_LIST: readonly WorkReportOutcome[] = [
   WORK_REPORT_OUTCOMES.FAILED,
 ];
 
+export const WORK_REPORT_DONE_OUTCOMES = [
+  WORK_REPORT_OUTCOMES.SUCCESS,
+  WORK_REPORT_OUTCOMES.PARTIAL,
+] as const;
+
 export const WORK_REPORT_REVIEW_STATUSES = {
   UNREAD: 'unread',
   READ: 'read',
@@ -281,6 +286,35 @@ export interface WorkReportProjectCount {
   count: number;
 }
 
+export interface WorkReportServerCount {
+  serverId: string;
+  serverName: string;
+  count: number;
+}
+
+export const WORK_REPORT_HISTORICAL_SERVER_KEY_PREFIX = '__historical_name__:' as const;
+
+export function makeHistoricalServerFilterKey(serverName: string): string {
+  return `${WORK_REPORT_HISTORICAL_SERVER_KEY_PREFIX}${serverName.trim()}`;
+}
+
+export function parseHistoricalServerFilterKey(raw: string | null | undefined): string | null {
+  if (!raw || !raw.startsWith(WORK_REPORT_HISTORICAL_SERVER_KEY_PREFIX)) return null;
+  const name = raw.slice(WORK_REPORT_HISTORICAL_SERVER_KEY_PREFIX.length).trim();
+  return name || null;
+}
+
+export function isValidWorkReportServerFilterKey(raw: string | null | undefined): boolean {
+  if (!raw) return false;
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith(WORK_REPORT_HISTORICAL_SERVER_KEY_PREFIX)) {
+    const name = parseHistoricalServerFilterKey(trimmed);
+    return Boolean(name && name.length <= WORK_REPORT_LIMITS.MAX_SERVER_NAME_CHARS);
+  }
+  return trimmed.length <= WORK_REPORT_LIMITS.MAX_ID_CHARS;
+}
+
 export interface WorkReportCounts {
   total: number;
   unread: number;
@@ -290,6 +324,7 @@ export interface WorkReportCounts {
   starred: number;
   byCategory: Record<WorkReportCategory, number>;
   byProject: WorkReportProjectCount[];
+  byServer?: WorkReportServerCount[];
 }
 
 export interface WorkReportListResponse {
@@ -310,6 +345,7 @@ export interface WorkReportListFilter {
   q?: string;
   category?: WorkReportCategory;
   outcome?: WorkReportOutcome;
+  doneOnly?: boolean;
   reviewStatus?: WorkReportReviewStatus;
   starredOnly?: boolean;
   needsDecisionOnly?: boolean;

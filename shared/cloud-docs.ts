@@ -796,7 +796,7 @@ export type CloudDocContentPayload = {
   totalChars: number;
   byteLength: number;
   maxChars: number;
-  sheets?: Array<{ name: string; rows: string[][] }>;
+  sheets?: Array<{ name: string; rows: string[][]; rowNumbers?: number[] }>;
   slides?: Array<{ index: number; title?: string; texts: string[] }>;
 };
 

@@ -28,8 +28,18 @@ import {
 import { readSessionTextMessages, readSessionSummaries, readSessionToolEvents, resolveHistorySession, canReadSessionHistory } from './session-history.js';
 import { SESSION_TEXT_HISTORY_DEFAULT_LIMIT, SESSION_TEXT_HISTORY_MAX_LIMIT, SESSION_HISTORY_KINDS } from '../../shared/session-history.js';
 import { pausePair, resumePair, initialPairWait, validatePairDependencies } from './task-pairs/suspension.js';
+import {
+  appendPreferenceToProjectIdentity,
+  ensureLegacyPreferencesMigratedInBackground,
+} from './preference-identity-bridge.js';
 import { validateExplicitBaseCommit } from './task-pairs/dependency-base.js';
-import { TASK_PAIR_MAX_DEPENDENCIES, TASK_PAIR_PAUSE_MODES, taskPairHoldsExecutionSlot } from '../../shared/task-pair-suspension.js';
+import {
+  TASK_PAIR_AUTO_RESUME_SECONDS_DEFAULT,
+  TASK_PAIR_MAX_AUTO_RESUME_SECONDS,
+  TASK_PAIR_MAX_DEPENDENCIES,
+  TASK_PAIR_PAUSE_MODES,
+  taskPairHoldsExecutionSlot,
+} from '../../shared/task-pair-suspension.js';
 import { TASK_PAIR_TITLE_ACCESS_MAX_USERS, TASK_PAIR_TITLE_ACCESS_MAX_USER_CHARS, type TaskPairTitleTurn } from '../../shared/task-pair-title-access.js';
 import {
   ENTERPRISE_DELEGATION_ATTR_DISPATCH_ID,
@@ -80,6 +90,7 @@ import {
   QUICK_COLLAB_ERRORS,
   QUICK_COLLAB_LIMITS,
 } from '../../shared/quick-collab-agents.js';
+import { validateQuickCollabAddApprovalReason } from '../../shared/quick-collab-approvals.js';
 import {
   QuickCollabClientError,
   quickCollabMcpList as clientQuickCollabList,
@@ -96,6 +107,7 @@ import {
 import { executeQuickCollabVoteMcp } from './quick-collab-vote-mcp.js';
 import {
   SESSION_CREATE_ERROR,
+  SESSION_CREATE_KINDS,
   SESSION_LABEL_MAX_CHARS,
   SESSION_RENAME_ERROR,
   normalizeSessionLabelInput,
@@ -185,9 +197,13 @@ import {
   REMOTE_EXEC_MAX_TIMEOUT_MS,
   REMOTE_EXEC_WORKLOAD_STATES,
   MACHINE_LIST_MAX_ITEMS,
+  MACHINE_EXTERNAL_MCP_GROUP_MAX_ID_LENGTH,
+  MACHINE_EXTERNAL_MCP_GROUP_MAX_ITEMS,
+  MACHINE_EXTERNAL_MCP_GROUP_MAX_SUMMARY_LENGTH,
   resolveMachineListMaxItems,
   isValidExecWorkloadTarget,
   type ExecWorkloadSummary,
+  type MachineExternalMcpGroupSummary,
   defaultRemoteExecShellForOs,
   utf8ByteLength,
   type NodeRole,
@@ -404,6 +420,8 @@ import {
   renderSessionIdentityProfiles,
   SESSION_IDENTITY_SCOPE_PARAM_DESCRIPTION,
   SESSION_IDENTITY_SET_ALL_PARAM_DESCRIPTION,
+  SESSION_IDENTITY_SET_APPEND_DISABLED_MESSAGE,
+  hasDisallowedSessionIdentityAppendArg,
   sessionIdentityContentError,
   sessionIdentityLocalProjectOverrideKey,
   sessionIdentityProjectKey,
@@ -526,6 +544,8 @@ export interface MemoryMcpToolDeps {
   executionPoolTurnAccess?: () => Promise<import('./execution-pool-mcp-tools.js').ExecutionPoolTurnAccess>;
   /** Legacy injection seam; Pair visibility no longer depends on separate title authority. */
   pairTitleTurn?: () => Promise<TaskPairTitleTurn>;
+  /** Live human-user-triggered turn check forwarded to Recent Topics MCP tools. */
+  recentTopicUserTriggeredTurn?: () => Promise<boolean | null> | boolean | null;
   /** MCP child only: hand legacy supervision tool calls to the daemon (pairs engine). */
   legacyToolForwarder?: import('./task-pairs/legacy-tools.js').TaskPairLegacyToolForwarder;
   /** Production stdio seam: execute execution_pool_get/set in the daemon process so pools update synchronously. */
@@ -737,6 +757,7 @@ export interface MachineSummaryForTool {
   kvmFeatures?: MachineKvmFeature[];
   teamIds?: string[];
   teamNames?: string[];
+  externalMcpGroups?: MachineExternalMcpGroupSummary[];
 }
 
 /** The end-to-end outcome of `exec_remote`, preserving the discriminated union. */
@@ -974,9 +995,24 @@ const machineSummaryShape = {
   kvmFeatures: z.array(z.enum(MACHINE_KVM_FEATURES)).optional(),
   teamIds: z.array(z.string()).optional(),
   teamNames: z.array(z.string()).optional(),
+  externalMcpGroups: z.array(z.strictObject({
+    id: z.string().min(1).max(MACHINE_EXTERNAL_MCP_GROUP_MAX_ID_LENGTH),
+    summary: z.string().min(1).max(MACHINE_EXTERNAL_MCP_GROUP_MAX_SUMMARY_LENGTH),
+    toolCount: z.number().int().min(1),
+  })).max(MACHINE_EXTERNAL_MCP_GROUP_MAX_ITEMS).optional(),
 } as const;
 
 const machineSummaryRuntimeSchema: z.ZodType<MachineSummaryForTool> = z.strictObject(machineSummaryShape);
+// Compact wire output schema omits redundant min/max JSON Schema bounds that
+// `machineSummaryRuntimeSchema` and `isValidMachineExternalMcpGroups` already enforce.
+const machineSummaryOutputSchema: z.ZodType<MachineSummaryForTool> = z.strictObject({
+  ...machineSummaryShape,
+  externalMcpGroups: z.array(z.strictObject({
+    id: z.string(),
+    summary: z.string(),
+    toolCount: z.number(),
+  })).optional(),
+});
 const machineListDependencyResultSchema = z.array(machineSummaryRuntimeSchema).superRefine((items, ctx) => {
   const maxItems = resolveMachineListMaxItems();
   if (items.length > maxItems) {
@@ -2389,7 +2425,7 @@ function renderCollabTopologyMarkdown(nodes: readonly PairCollabNodeSummary[]): 
     ...ordered.map((node) => (
       `- ${node.serverName} (\`serverId=${node.serverId}\`) | brain: \`${node.brainSession ?? 'none'}\` | dir: \`${node.projectDir ?? 'unknown'}\``
     )),
-    'Multi-machine 7d-quota balance: ordering on one machine authorizes only that machine by default. Inspect live `7d` usage (`pair_create.collabPeers` / `collab_list_targets`); if cross-machine/cross-account participation is not yet authorized in `project` identity (or new unconfirmed peers appear), ask the user once to confirm which scanned servers/accounts may participate, record the approved list in `project` identity (`append: true`), and give a brief notice; once authorized, automatically route parallel/independent/heavy workstreams to lower-7d-usage authorized machines without asking again (`5h` is short-term burst only).',
+    'Multi-machine 7d-quota balance: ordering on one machine authorizes only that machine by default. Inspect live `7d` usage (`pair_create.collabPeers` / `collab_list_targets`); if cross-machine/cross-account participation is not yet authorized in `project` identity (or new unconfirmed peers appear), ask the user once to confirm which scanned servers/accounts may participate, save the approved list into `project` identity via clean deduplicated, conflict-pruned compact overwrite (no append; preserve unrelated user rules and marked blocks; if `localOverride` may mask the synced `project` profile, call `session_identity_get` once before overwriting synced), and give a brief notice; once authorized, automatically route parallel/independent/heavy workstreams to lower-7d-usage authorized machines without asking again (`5h` is short-term burst only).',
   ].join('\n');
 }
 
@@ -3996,7 +4032,6 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       },
     ));
   const saveObservationTool = deps.saveObservation ?? saveObservation;
-  const savePreferenceTool = deps.savePreference ?? savePreference;
   const getMemoryInjectionEnabledTool = deps.getMemoryInjectionEnabled ?? isMemoryInjectionEnabled;
   const setMemoryInjectionEnabledTool = deps.setMemoryInjectionEnabled ?? setMemoryInjectionEnabled;
   const contextStoreClient = () => getContextStoreClient();
@@ -5170,7 +5205,39 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       if (caller.isParticipantTurn) {
         return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'personal preference tools are not available during a shared-session participant turn');
       }
-      return await savePreferenceTool(pickAllowedMcpArgs(input, ['text', 'idempotencyKey']), memoryCaller()) as unknown as ToolResult;
+      const allowedArgs = pickAllowedMcpArgs(input, ['text', 'idempotencyKey']);
+      const prefText = stringArg(allowedArgs, 'text')?.trim() ?? '';
+      const sessions = await sendSessions();
+      const targetSession = sessions.find((s) => s.name === caller.sessionName);
+      const projectKey = sessionIdentityProjectKey({
+        contextNamespace: targetSession?.contextNamespace ?? caller.namespace,
+        project: targetSession?.projectName ?? caller.projectName,
+      });
+      const isSharedHost = await resolveIsSharedHost();
+      const hasInjectedIdentityDeps = Boolean(deps.getIdentityProfile || deps.setIdentityProfile || deps.identityClientOptions);
+      if (!hasInjectedIdentityDeps) {
+        void ensureLegacyPreferencesMigratedInBackground({
+          serverId: caller.serverId ?? undefined,
+          isSharedHost,
+        }).catch(() => {});
+      }
+      const result = await appendPreferenceToProjectIdentity({
+        projectKey,
+        text: prefText,
+        serverId: caller.serverId ?? undefined,
+        isSharedHost,
+        deps: {
+          identityOptions,
+          identityGet,
+          identitySet,
+          refreshProjectIdentities: async () => {
+            if (targetSession) {
+              await identityHelpers.refreshAffectedIdentities(SESSION_IDENTITY_SCOPES.PROJECT, targetSession, true);
+            }
+          },
+        },
+      });
+      return result as unknown as ToolResult;
     },
     [MEMORY_MCP_TOOL_NAMES.MEMORY_INJECTION_GET]: async () => {
       const enabled = await getMemoryInjectionEnabledTool(caller.namespace);
@@ -5263,11 +5330,16 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       };
     },
     [MEMORY_MCP_TOOL_NAMES.SESSION_IDENTITY_SET]: async (input) => {
-      const args = pickAllowedMcpArgs(input, ['identityScope', 'target', 'taskId', 'content', 'filePath', 'expectedRevision', 'all', 'append', 'localOverride']);
+      if (hasDisallowedSessionIdentityAppendArg(input)) {
+        return error(
+          MCP_ERROR_REASONS.VALIDATION_FAILED,
+          SESSION_IDENTITY_SET_APPEND_DISABLED_MESSAGE,
+        );
+      }
+      const args = pickAllowedMcpArgs(input, ['identityScope', 'target', 'taskId', 'content', 'filePath', 'expectedRevision', 'all', 'localOverride']);
       const scopeValue = stringArg(args, 'identityScope');
       if (!isSessionIdentityScope(scopeValue)) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'scope is invalid');
       const all = boolArg(args, 'all') ?? defaultIdentityRefreshAll(scopeValue);
-      const append = boolArg(args, 'append') ?? false;
       const localOverride = boolArg(args, 'localOverride') ?? false;
       if (localOverride && scopeValue !== SESSION_IDENTITY_SCOPES.PROJECT) {
         return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'localOverride is only supported for project scope');
@@ -5297,15 +5369,6 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
           return error(MCP_ERROR_REASONS.VALIDATION_FAILED, err instanceof Error ? err.message : 'identity_file_invalid');
         }
         const pairKey = sessionIdentityPairKey(taskId);
-        if (append) {
-          const existing = await identityGet(scopeValue, pairKey, identityOptions);
-          if (existing.status === 'ok' && existing.profile?.content) {
-            const existingContent = existing.profile.content.trim();
-            if (existingContent) {
-              content = `${existingContent}\n\n${content.trim()}`;
-            }
-          }
-        }
         const contentReason = sessionIdentityContentError(content, scopeValue);
         if (contentReason) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, contentReason);
         const saved = await identitySet({
@@ -5353,16 +5416,6 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       const targetScopeKey = scopeValue === SESSION_IDENTITY_SCOPES.PROJECT
         ? identityProjectScopeKey(target, effectiveLocalOverride)
         : identityScopeKey(scopeValue, target);
-      const rawChunk = content;
-      if (append) {
-        const existing = await identityGet(scopeValue, targetScopeKey, identityOptions);
-        if (existing.status === 'ok' && existing.profile?.content) {
-          const existingContent = existing.profile.content.trim();
-          if (existingContent) {
-            content = `${existingContent}\n\n${content.trim()}`;
-          }
-        }
-      }
       const contentReason = sessionIdentityContentError(content, scopeValue);
       if (contentReason) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, contentReason);
       const saved = await identitySet({
@@ -5379,24 +5432,15 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       let fanoutFailed: string[] = [];
       if (scopeValue === SESSION_IDENTITY_SCOPES.SESSION && all) {
         const subSessions = await sessionScopeSubSessions(target);
-        const results = await Promise.all(subSessions.map(async (session) => {
-          let subContent = content;
-          if (append) {
-            const subKey = identityScopeKey(scopeValue, session);
-            const subExisting = await identityGet(scopeValue, subKey, identityOptions);
-            const subExistingContent = subExisting.status === 'ok' && subExisting.profile?.content ? subExisting.profile.content.trim() : '';
-            subContent = subExistingContent ? `${subExistingContent}\n\n${rawChunk.trim()}` : rawChunk;
-          }
-          return {
-            session,
-            result: await identitySet({
-              scope: scopeValue,
-              scopeKey: identityScopeKey(scopeValue, session),
-              content: normalizeSessionIdentityContent(subContent),
-              ...(filePath ? { sourceFile: filePath } : {}),
-            }, identityOptions),
-          };
-        }));
+        const results = await Promise.all(subSessions.map(async (session) => ({
+          session,
+          result: await identitySet({
+            scope: scopeValue,
+            scopeKey: identityScopeKey(scopeValue, session),
+            content: normalizeSessionIdentityContent(content),
+            ...(filePath ? { sourceFile: filePath } : {}),
+          }, identityOptions),
+        })));
         fanoutWritten = results.filter((entry) => entry.result.status === 'ok').map((entry) => entry.session.name);
         fanoutFailed = results.filter((entry) => entry.result.status !== 'ok').map((entry) => entry.session.name);
       }
@@ -5800,15 +5844,39 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       }
     },
     [MEMORY_MCP_TOOL_NAMES.SESSION_CREATE]: async (input) => {
-      const args = pickAllowedMcpArgs(input, ['project', 'dir', 'agentType', 'label', 'model', 'effort', 'targetServer', 'targetServerId']);
+      const args = pickAllowedMcpArgs(input, ['kind', 'project', 'dir', 'agentType', 'label', 'model', 'effort', 'pin', 'identity', 'targetServer', 'targetServerId']);
       if (!caller.sessionName) return error(MCP_ERROR_REASONS.IDENTITY_REJECTED, 'session_create requires a scoped caller');
       if (isSubSessionName(caller.sessionName)) {
-        return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'Only main (Brain) sessions may create new main sessions');
+        return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'Only main (Brain) sessions may create sessions');
       }
+      const rawKind = stringArg(args, 'kind')?.trim();
+      if (rawKind && rawKind !== SESSION_CREATE_KINDS.MAIN && rawKind !== SESSION_CREATE_KINDS.SUB) {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `Unsupported kind: ${rawKind}`);
+      }
+      const kind = rawKind === SESSION_CREATE_KINDS.SUB ? SESSION_CREATE_KINDS.SUB : SESSION_CREATE_KINDS.MAIN;
       const project = stringArg(args, 'project')?.trim();
-      if (!project) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'project is required');
-      if (project.length > COLLAB_LIMITS.MAX_PROJECT_CHARS) {
+      if (kind === SESSION_CREATE_KINDS.MAIN && !project) {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'project is required');
+      }
+      if (project && project.length > COLLAB_LIMITS.MAX_PROJECT_CHARS) {
         return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'project exceeds maximum length');
+      }
+      if (kind === SESSION_CREATE_KINDS.MAIN && (args.pin !== undefined || args.identity !== undefined)) {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'pin and identity are only supported when kind="sub"');
+      }
+      if (args.pin !== undefined && typeof args.pin !== 'boolean') {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'pin must be a boolean');
+      }
+      let identity: string | undefined;
+      if (args.identity !== undefined) {
+        if (typeof args.identity !== 'string') {
+          return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'identity must be a non-empty string describing the role responsibilities');
+        }
+        const identityErr = sessionIdentityContentError(args.identity, SESSION_IDENTITY_SCOPES.SESSION);
+        if (identityErr) {
+          return error(MCP_ERROR_REASONS.VALIDATION_FAILED, identityErr);
+        }
+        identity = args.identity.trim();
       }
       const dir = stringArg(args, 'dir');
       if (args.dir !== undefined && (typeof args.dir !== 'string' || args.dir.includes('\0'))) {
@@ -5849,6 +5917,10 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
         }
       }
 
+      if (kind === SESSION_CREATE_KINDS.SUB && isRemote) {
+        return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'session_create(kind="sub") can only create sub-sessions under the local current Brain');
+      }
+
       if (isRemote) {
         const {
           assertCollabAllowed,
@@ -5862,7 +5934,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
           const authorityToken = await deps.collabDeps?.clientDeps?.loadSharedMachineAuthority?.();
           const createFn = deps.collabDeps?.createSession ?? clientCollabCreateSession;
           const result = await createFn({
-            project,
+            project: project!,
             ...(dir !== undefined ? { dir } : {}),
             ...(agentType ? { agentType } : {}),
             ...(label !== undefined ? { label } : {}),
@@ -5906,12 +5978,15 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       }
       try {
         const result = await deps.createSession({
-          project,
+          ...(kind === SESSION_CREATE_KINDS.SUB ? { kind } : {}),
+          ...(project ? { project } : {}),
           ...(dir !== undefined ? { dir } : {}),
           ...(agentType ? { agentType } : {}),
           ...(label !== undefined ? { label } : {}),
           ...(model ? { model } : {}),
           ...(effort ? { effort } : {}),
+          ...(kind === SESSION_CREATE_KINDS.SUB && args.pin !== undefined ? { pin: args.pin as boolean } : {}),
+          ...(kind === SESSION_CREATE_KINDS.SUB && identity !== undefined ? { identity } : {}),
         });
         if (!result.ok) {
           const reason = result.error === SESSION_CREATE_ERROR.SCOPE_FORBIDDEN
@@ -5923,13 +5998,19 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
         }
         return {
           status: 'ok',
+          ...(result.kind ? { kind: result.kind } : {}),
+          ...(result.id ? { id: result.id } : {}),
           sessionName: result.sessionName,
+          ...(result.parentSession ? { parentSession: result.parentSession } : {}),
           projectName: result.projectName,
           projectDir: result.projectDir,
           agentType: result.agentType,
           label: result.label,
           model: result.model ?? null,
           effort: result.effort ?? null,
+          ...(result.pinned !== undefined ? { pinned: result.pinned } : {}),
+          ...(result.identityApplied !== undefined ? { identityApplied: result.identityApplied } : {}),
+          ...(result.identityHint ? { identityHint: result.identityHint } : {}),
         };
       } catch (createError) {
         return error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, sanitizeMcpErrorMessage(createError));
@@ -6464,15 +6545,28 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       return { status: 'ok', taskId, idempotentReplay: false, state: after.state.status, ...supervisionFields(context.project), deliveries };
     },
     [MEMORY_MCP_TOOL_NAMES.PAIR_PAUSE]: async (input) => {
-      const args = pickAllowedMcpArgs(input, ['taskId', 'mode', 'dependsOn', 'note']);
+      const args = pickAllowedMcpArgs(input, ['taskId', 'mode', 'dependsOn', 'note', 'autoResumeSeconds']);
       const taskId = stringArg(args, 'taskId');
       const access = pairChecklistAccess(caller, await sendSessions(), taskId);
       if (access.status !== 'ok') return pairAccessError(access, caller);
       const mode = stringArg(args, 'mode') ?? TASK_PAIR_PAUSE_MODES[0];
       if (!(TASK_PAIR_PAUSE_MODES as readonly string[]).includes(mode)) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'unknown pause mode');
+      let autoResumeSeconds = TASK_PAIR_AUTO_RESUME_SECONDS_DEFAULT;
+      if (args.autoResumeSeconds !== undefined) {
+        if (
+          typeof args.autoResumeSeconds !== 'number'
+          || !Number.isFinite(args.autoResumeSeconds)
+          || !Number.isInteger(args.autoResumeSeconds)
+          || args.autoResumeSeconds < 0
+          || args.autoResumeSeconds > TASK_PAIR_MAX_AUTO_RESUME_SECONDS
+        ) {
+          return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `autoResumeSeconds must be an integer between 0 and ${TASK_PAIR_MAX_AUTO_RESUME_SECONDS}`);
+        }
+        autoResumeSeconds = args.autoResumeSeconds;
+      }
       try {
         captureTaskPairCallerAuthority(access.pair.project, access.pair.state.taskId, caller.sessionName, { caller });
-        pausePair(access.pair.project, access.pair.state.taskId, caller.sessionName ?? '', mode as 'manual' | 'dependencies', args.dependsOn, stringArg(args, 'note'));
+        pausePair(access.pair.project, access.pair.state.taskId, caller.sessionName ?? '', mode as 'manual' | 'dependencies', args.dependsOn, stringArg(args, 'note'), autoResumeSeconds);
         await taskPairAutomation.reconcileSuspensions();
         taskPairAutomation.publishBadges();
         const view = pairChecklistView(getTaskPairStore().getPair(access.pair.project, access.pair.state.taskId))!;
@@ -8606,6 +8700,24 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
           let boundTargetServerId: string | undefined;
           let relayedAttachments: Awaited<ReturnType<typeof relayCollabSendAttachments>>['relayed'] = [];
           let failedAttachments: Awaited<ReturnType<typeof relayCollabSendAttachments>>['failed'] = [];
+          let deferredAttachments: Awaited<ReturnType<typeof relayCollabSendAttachments>>['deferred'] = [];
+          const sendFn = deps.collabDeps?.sendMessage ?? clientCollabSendMessage;
+          let resolveMainSend: (info: {
+            ok: boolean;
+            correlationId?: string;
+            messageId?: string;
+            toServerId?: string;
+            toSession?: string;
+          }) => void = () => {};
+          const mainSendDone = new Promise<{
+            ok: boolean;
+            correlationId?: string;
+            messageId?: string;
+            toServerId?: string;
+            toSession?: string;
+          }>((resolve) => {
+            resolveMainSend = resolve;
+          });
           if (hasPotentialLocalAttachmentRefs(message, files)) {
             const listFn = deps.collabDeps?.listTargets ?? clientCollabListTargets;
             const relayRes = await relayCollabSendAttachments({
@@ -8626,14 +8738,35 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
               ...(caller.participantAuthority ? { initialSharedMachineAuthority: caller.participantAuthority } : {}),
               loadSharedMachineAuthority: deps.collabDeps?.clientDeps?.loadSharedMachineAuthority,
               refreshSharedMachineAuthority: deps.collabDeps?.clientDeps?.refreshSharedMachineAuthority,
+              deliverAsyncFollowUp: async (followUpMessage, resolvedTargetServerId) => {
+                const main = await mainSendDone;
+                if (!main.ok) return;
+                const finalTargetServerId = main.toServerId ?? resolvedTargetServerId;
+                const finalTargetSession = main.toSession ?? targetSession;
+                await sendFn({
+                  targetServer,
+                  targetServerId: finalTargetServerId,
+                  message: followUpMessage,
+                  ...(finalTargetSession ? { targetSession: finalTargetSession } : {}),
+                  ...(project ? { project } : {}),
+                  ...(caller.sessionName ? { fromSession: caller.sessionName } : {}),
+                  ...(resolveCallerProjectHint() ? { fromProject: resolveCallerProjectHint() } : {}),
+                  ...(resolveCallerProjectRootHint() ? { fromProjectRoot: resolveCallerProjectRootHint() } : {}),
+                  ...(main.correlationId ?? correlationId ? { correlationId: main.correlationId ?? correlationId } : {}),
+                  ...(main.messageId ?? replyToMessageId ? { replyToMessageId: main.messageId ?? replyToMessageId } : {}),
+                  ...authorityOption(),
+                }, deps.collabDeps?.clientDeps);
+              },
             });
             outboundMessage = relayRes.message;
             relayedAttachments = relayRes.relayed;
             failedAttachments = relayRes.failed;
-            if (relayedAttachments.length > 0 && relayRes.targetServerId?.trim()) {
+            deferredAttachments = relayRes.deferred;
+            if ((relayedAttachments.length > 0 || deferredAttachments.length > 0) && relayRes.targetServerId?.trim()) {
               boundTargetServerId = relayRes.targetServerId.trim();
             }
             if (collabUtf8ByteLength(outboundMessage) > COLLAB_LIMITS.MAX_BODY_BYTES) {
+              resolveMainSend({ ok: false });
               return error(
                 MCP_ERROR_REASONS.VALIDATION_FAILED,
                 `message with rewritten attachment paths exceeds ${COLLAB_LIMITS.MAX_BODY_BYTES} byte limit`,
@@ -8657,7 +8790,6 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
             ...authorityOption(),
           });
           try {
-            const sendFn = deps.collabDeps?.sendMessage ?? clientCollabSendMessage;
             let res;
             try {
               res = await sendFn(buildSendPayload(boundTargetServerId ?? cachedServerId), deps.collabDeps?.clientDeps);
@@ -8676,6 +8808,13 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
             if (res.toServerId?.trim()) {
               knownServerIdsByName.set(nameKey, res.toServerId.trim());
             }
+            resolveMainSend({
+              ok: true,
+              correlationId: res.correlationId,
+              messageId: res.messageId,
+              toServerId: res.toServerId?.trim() || undefined,
+              toSession: res.toSession?.trim() || undefined,
+            });
             return {
               status: 'ok',
               deliveryStatus: res.status,
@@ -8686,8 +8825,10 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
               ...(res.deduplicated ? { deduplicated: true } : {}),
               ...(relayedAttachments.length > 0 ? { relayedAttachments } : {}),
               ...(failedAttachments.length > 0 ? { failedAttachments } : {}),
+              ...(deferredAttachments.length > 0 ? { deferredAttachments } : {}),
             };
           } catch (err) {
+            resolveMainSend({ ok: false });
             return mapCollabError(err);
           }
         },
@@ -8764,12 +8905,17 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
           if (!caller.sessionName) {
             return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'Caller session identity is required');
           }
-          const args = pickAllowedMcpArgs(input, ['includeCandidates']);
+          const args = pickAllowedMcpArgs(input, ['includeCandidates', 'includeExternal']);
           const includeCandidates = args.includeCandidates === true;
+          const includeExternal = args.includeExternal === true;
           try {
             const listFn = deps.quickCollabDeps?.list ?? clientQuickCollabList;
             const res = await listFn(
-              { hostSessionKey: caller.sessionName, includeCandidates },
+              {
+                hostSessionKey: caller.sessionName,
+                includeCandidates,
+                ...(includeExternal ? { includeExternal: true } : {}),
+              },
               { ...(deps.quickCollabDeps?.daemonDeps ?? {}), ...authorityOption() },
             );
             return {
@@ -8803,6 +8949,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
             'targetSession',
             'targetServerId',
             'customAlias',
+            'reason',
           ]);
           const targetSessionKey = stringArg(args, 'targetSessionKey') ?? stringArg(args, 'targetSession');
           if (!targetSessionKey) {
@@ -8810,6 +8957,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
           }
           const targetServerId = stringArg(args, 'targetServerId');
           const customAlias = stringArg(args, 'customAlias');
+          const reasonText = stringArg(args, 'reason');
           try {
             const addFn = deps.quickCollabDeps?.add ?? clientQuickCollabAdd;
             const res = await addFn(
@@ -8818,9 +8966,18 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
                 targetSessionKey,
                 ...(targetServerId ? { targetServerId } : {}),
                 ...(customAlias ? { customAlias } : {}),
+                ...(reasonText ? { reason: reasonText } : {}),
               },
               { ...(deps.quickCollabDeps?.daemonDeps ?? {}), ...authorityOption() },
             );
+            if (res.pendingApproval) {
+              return {
+                status: 'ok',
+                pendingApproval: true,
+                ...(res.approval ? { approval: res.approval } : {}),
+                ...(res.message ? { message: res.message } : {}),
+              };
+            }
             return {
               status: 'ok',
               agent: res.agent,
@@ -8830,6 +8987,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
           } catch (err) {
             if (err instanceof QuickCollabClientError) {
               const reason: MCPErrorReason = err.code === QUICK_COLLAB_ERRORS.FORBIDDEN
+                || err.code === QUICK_COLLAB_ERRORS.EXTERNAL_SESSION_NOT_ALLOWED
                 ? MCP_ERROR_REASONS.SCOPE_FORBIDDEN
                 : err.code === QUICK_COLLAB_ERRORS.TARGET_NOT_FOUND
                   ? MCP_ERROR_REASONS.MACHINE_NOT_FOUND
@@ -8941,13 +9099,20 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
           } else if (!targetSessionKey || !message) {
             return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'targetSessionKey and message are required');
           }
+          const hostSessionKey = caller.sessionName;
+          let resolveMainSend: (info: { ok: boolean; threadId?: string }) => void = () => {};
+          const mainSendDone = new Promise<{ ok: boolean; threadId?: string }>((resolve) => {
+            resolveMainSend = resolve;
+          });
           try {
             const daemonDeps = { ...(deps.quickCollabDeps?.daemonDeps ?? {}), ...authorityOption() };
+            const sendFn = deps.quickCollabDeps?.send ?? clientQuickCollabSend;
             let hostMessage = message;
             let bodyByServer: Record<string, string> | undefined;
             let snapshotTargets: Array<{ serverId: string; sessionKey: string; alias?: string }> | undefined;
             let relayedAttachments: Awaited<ReturnType<typeof relayCollabSendAttachments>>['relayed'] = [];
             let failedAttachments: Awaited<ReturnType<typeof relayCollabSendAttachments>>['failed'] = [];
+            let deferredAttachments: Awaited<ReturnType<typeof relayCollabSendAttachments>>['deferred'] = [];
             if (!closeThread && message && hasPotentialLocalAttachmentRefs(message, files)) {
               const loadCred = daemonDeps.loadCredential ?? loadDaemonCredential;
               const creds = await loadCred().catch(() => null);
@@ -8958,6 +9123,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
                 const listed = await listFn({ hostSessionKey: caller.sessionName }, daemonDeps);
                 const liveMembers = listed.agents.filter((a) => !a.missing);
                 if (liveMembers.length === 0) {
+                  resolveMainSend({ ok: false });
                   return error(
                     MCP_ERROR_REASONS.MACHINE_NOT_FOUND,
                     'No active quick-collab members found in this window roster',
@@ -8985,6 +9151,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
                   { sessionName: caller.sessionName },
                 );
                 if (collabUtf8ByteLength(localRes.message) > QUICK_COLLAB_LIMITS.MAX_BODY_BYTES) {
+                  resolveMainSend({ ok: false });
                   return error(
                     MCP_ERROR_REASONS.VALIDATION_FAILED,
                     `message with attachment paths exceeds ${QUICK_COLLAB_LIMITS.MAX_BODY_BYTES} byte limit`,
@@ -8998,28 +9165,60 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
               if (remoteServerIds.size > 0) {
                 const nextBodyByServer: Record<string, string> = {};
                 const sharedLimiter = createConcurrencyLimiter(COLLAB_ATTACHMENT_RELAY_LIMITS.MAX_CONCURRENCY);
-                const perServer = await Promise.all(
-                  [...remoteServerIds].map(async (remoteServerId) => {
-                    const relayRes = await relayCollabSendAttachments({
-                      targetServer: remoteServerId,
-                      targetServerId: remoteServerId,
-                      message,
-                      files,
-                      allowHttpRelay: false,
-                      withTransferSlot: sharedLimiter,
-                      loadCredential: loadCred,
-                      sendFileToMachine: deps.quickCollabDeps?.daemonDeps?.sendFileToMachine ?? deps.collabDeps?.sendFileToMachine,
-                      fetchImpl: daemonDeps.fetchImpl,
-                      ...(caller.participantAuthority ? { initialSharedMachineAuthority: caller.participantAuthority } : {}),
-                      loadSharedMachineAuthority: daemonDeps.loadSharedMachineAuthority,
-                      refreshSharedMachineAuthority: daemonDeps.refreshSharedMachineAuthority,
-                      allowedFileCheck: daemonDeps.allowedFileCheck,
-                    });
-                    return { remoteServerId, relayRes };
-                  }),
-                );
+                let releaseAllSyncPhases: () => void = () => {};
+                const allSyncPhasesDone = new Promise<void>((resolve) => {
+                  releaseAllSyncPhases = resolve;
+                });
+                let perServer;
+                try {
+                  perServer = await Promise.all(
+                    [...remoteServerIds].map(async (remoteServerId) => {
+                      const membersOnServer = all
+                        ? (snapshotTargets ?? []).filter((t) => t.serverId === remoteServerId)
+                        : (targetSessionKey ? [{ serverId: remoteServerId, sessionKey: targetSessionKey }] : []);
+                      const relayRes = await relayCollabSendAttachments({
+                        targetServer: remoteServerId,
+                        targetServerId: remoteServerId,
+                        message,
+                        files,
+                        allowHttpRelay: false,
+                        withTransferSlot: sharedLimiter,
+                        startAsyncAfter: allSyncPhasesDone,
+                        loadCredential: loadCred,
+                        sendFileToMachine: deps.quickCollabDeps?.daemonDeps?.sendFileToMachine ?? deps.collabDeps?.sendFileToMachine,
+                        fetchImpl: daemonDeps.fetchImpl,
+                        ...(caller.participantAuthority ? { initialSharedMachineAuthority: caller.participantAuthority } : {}),
+                        loadSharedMachineAuthority: daemonDeps.loadSharedMachineAuthority,
+                        refreshSharedMachineAuthority: daemonDeps.refreshSharedMachineAuthority,
+                        allowedFileCheck: daemonDeps.allowedFileCheck,
+                        deliverAsyncFollowUp: async (followUpMessage) => {
+                          const main = await mainSendDone;
+                          if (!main.ok) return;
+                          const effectiveThreadId = main.threadId ?? threadId;
+                          for (const member of membersOnServer) {
+                            await sendFn(
+                              {
+                                hostSessionKey,
+                                targetServerId: remoteServerId,
+                                targetSessionKey: member.sessionKey,
+                                message: followUpMessage,
+                                wakeHostOnReply: false,
+                                ...(effectiveThreadId ? { threadId: effectiveThreadId } : {}),
+                              },
+                              daemonDeps,
+                            );
+                          }
+                        },
+                      });
+                      return { remoteServerId, relayRes };
+                    }),
+                  );
+                } finally {
+                  releaseAllSyncPhases();
+                }
                 for (const { remoteServerId, relayRes } of perServer) {
                   if (collabUtf8ByteLength(relayRes.message) > QUICK_COLLAB_LIMITS.MAX_BODY_BYTES) {
+                    resolveMainSend({ ok: false });
                     return error(
                       MCP_ERROR_REASONS.VALIDATION_FAILED,
                       `message with rewritten attachment paths exceeds ${QUICK_COLLAB_LIMITS.MAX_BODY_BYTES} byte limit`,
@@ -9027,6 +9226,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
                   }
                   nextBodyByServer[remoteServerId] = relayRes.message;
                   relayedAttachments = relayedAttachments.concat(relayRes.relayed);
+                  deferredAttachments = deferredAttachments.concat(relayRes.deferred);
                   for (const entry of relayRes.failed) {
                     if (!failedAttachments.some((prev) => prev.sourcePath === entry.sourcePath && prev.reason === entry.reason)) {
                       failedAttachments.push(entry);
@@ -9038,7 +9238,6 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
                 }
               }
             }
-            const sendFn = deps.quickCollabDeps?.send ?? clientQuickCollabSend;
             const res = await sendFn(
               {
                 hostSessionKey: caller.sessionName,
@@ -9055,6 +9254,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
               },
               daemonDeps,
             );
+            resolveMainSend({ ok: true, threadId: res.threadId });
             return {
               status: 'ok',
               ...(res.correlationId ? { correlationId: res.correlationId } : {}),
@@ -9065,8 +9265,10 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
               ...(res.closed ? { closed: true } : {}),
               ...(relayedAttachments.length > 0 ? { relayedAttachments } : {}),
               ...(failedAttachments.length > 0 ? { failedAttachments } : {}),
+              ...(deferredAttachments.length > 0 ? { deferredAttachments } : {}),
             };
           } catch (err) {
+            resolveMainSend({ ok: false });
             if (err instanceof QuickCollabClientError) {
               const reason: MCPErrorReason = err.code === QUICK_COLLAB_ERRORS.FORBIDDEN
                 ? MCP_ERROR_REASONS.SCOPE_FORBIDDEN
@@ -9095,6 +9297,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
             'question',
             'options',
             'threadId',
+            'includeHost',
             'voteId',
             'optionIndex',
             'reason',
@@ -9104,6 +9307,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
             ? args.options.filter((item): item is string => typeof item === 'string')
             : undefined;
           const optionIndex = typeof args.optionIndex === 'number' ? args.optionIndex : undefined;
+          const includeHost = typeof args.includeHost === 'boolean' ? args.includeHost : undefined;
           try {
             const res = await executeQuickCollabVoteMcp(
               caller.sessionName,
@@ -9112,6 +9316,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
                 ...(stringArg(args, 'question') ? { question: stringArg(args, 'question') } : {}),
                 ...(options ? { options } : {}),
                 ...(stringArg(args, 'threadId') ? { threadId: stringArg(args, 'threadId') } : {}),
+                ...(includeHost !== undefined ? { includeHost } : {}),
                 ...(stringArg(args, 'voteId') ? { voteId: stringArg(args, 'voteId') } : {}),
                 ...(optionIndex !== undefined ? { optionIndex } : {}),
                 ...(stringArg(args, 'reason') ? { reason: stringArg(args, 'reason') } : {}),
@@ -9383,7 +9588,6 @@ const schemas = {
     filePath: z.string().optional().describe('Project-rel (user/project) or abs (session/pair).'),
     expectedRevision: z.number().int().nonnegative().optional(),
     all: z.boolean().optional().describe(SESSION_IDENTITY_SET_ALL_PARAM_DESCRIPTION),
-    append: z.boolean().optional().describe('Append vs overwrite.'),
     localOverride: z.boolean().optional(),
   }).strict().superRefine((value, context) => {
     if (Boolean(value.content) === Boolean(value.filePath)) {
@@ -9452,12 +9656,20 @@ const schemas = {
     pinned: z.boolean(),
   }).strict(),
   [MEMORY_MCP_TOOL_NAMES.SESSION_CREATE]: z.object({
-    project: z.string().trim().min(1).max(COLLAB_LIMITS.MAX_PROJECT_CHARS),
+    kind: z.enum([SESSION_CREATE_KINDS.MAIN, SESSION_CREATE_KINDS.SUB]).optional(),
+    project: z.string().trim().min(1).max(COLLAB_LIMITS.MAX_PROJECT_CHARS).optional(),
     dir: z.string().max(1024).optional(),
     agentType: z.string().trim().min(1).max(64).optional(),
     label: z.union([z.string().max(SESSION_LABEL_MAX_CHARS), z.null()]).optional(),
     model: z.string().trim().min(1).max(200).optional(),
     effort: z.string().trim().min(1).max(40).optional(),
+    pin: z.boolean().optional(),
+    identity: z.string().superRefine((value, ctx) => {
+      const err = sessionIdentityContentError(value, SESSION_IDENTITY_SCOPES.SESSION);
+      if (err) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: err });
+      }
+    }).optional(),
     targetServer: z.string().trim().min(1).max(COLLAB_LIMITS.MAX_SERVER_CHARS).optional(),
     targetServerId: z.string().trim().min(1).max(COLLAB_LIMITS.MAX_SERVER_CHARS).optional(),
   }).strict(),
@@ -9545,7 +9757,7 @@ const schemas = {
     taskIds: z.array(z.string().trim().min(1)).min(1).max(2).optional(),
     limit: z.number().int().min(1).max(40).optional(),
   }).strict(),
-  [MEMORY_MCP_TOOL_NAMES.PAIR_PAUSE]: z.object({ taskId: z.string().min(1), mode: z.enum(TASK_PAIR_PAUSE_MODES).optional(), dependsOn: z.array(z.string().min(1)).max(TASK_PAIR_MAX_DEPENDENCIES).optional(), note: z.string().max(2000).optional() }),
+  [MEMORY_MCP_TOOL_NAMES.PAIR_PAUSE]: z.object({ taskId: z.string().min(1), mode: z.enum(TASK_PAIR_PAUSE_MODES).optional(), dependsOn: z.array(z.string().min(1)).max(TASK_PAIR_MAX_DEPENDENCIES).optional(), note: z.string().max(2000).optional(), autoResumeSeconds: z.number().int().min(0).max(TASK_PAIR_MAX_AUTO_RESUME_SECONDS).default(TASK_PAIR_AUTO_RESUME_SECONDS_DEFAULT).optional().describe('Manual pause s: 0=off, 180=180s') }),
   [MEMORY_MCP_TOOL_NAMES.PAIR_RESUME]: z.object({ taskId: z.string().min(1) }),
   [MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]: z.object({
     dependsOn: z.array(z.string().min(1)).max(TASK_PAIR_MAX_DEPENDENCIES).optional(),
@@ -9889,12 +10101,19 @@ const schemas = {
   }),
   [MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_LIST]: z.strictObject({
     includeCandidates: z.boolean().optional(),
+    includeExternal: z.boolean().optional(),
   }),
   [MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_ADD]: z.strictObject({
     targetSessionKey: z.string().min(1).max(QUICK_COLLAB_LIMITS.MAX_SESSION_KEY_CHARS).optional(),
     targetSession: z.string().min(1).max(QUICK_COLLAB_LIMITS.MAX_SESSION_KEY_CHARS).optional(),
     targetServerId: z.string().min(1).max(QUICK_COLLAB_LIMITS.MAX_SERVER_ID_CHARS).optional(),
     customAlias: z.string().max(QUICK_COLLAB_LIMITS.MAX_ALIAS_CHARS).optional(),
+    reason: z.string().superRefine((value, ctx) => {
+      const res = validateQuickCollabAddApprovalReason(value);
+      if (!res.ok) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message: res.message });
+      }
+    }).optional(),
   }).superRefine((value, ctx) => {
     if (!value.targetSessionKey?.trim() && !value.targetSession?.trim()) {
       ctx.addIssue({
@@ -9932,6 +10151,7 @@ const schemas = {
     question: z.string().min(1).max(QUICK_COLLAB_VOTE_LIMITS.MAX_QUESTION_CHARS).optional(),
     options: z.array(z.string().min(1).max(QUICK_COLLAB_VOTE_LIMITS.MAX_OPTION_CHARS)).min(QUICK_COLLAB_VOTE_LIMITS.MIN_OPTIONS).max(QUICK_COLLAB_VOTE_LIMITS.MAX_OPTIONS).optional(),
     threadId: z.string().min(1).max(128).optional(),
+    includeHost: z.boolean().optional(),
     voteId: z.string().min(1).max(128).optional(),
     optionIndex: z.number().int().min(0).optional(),
     reason: z.string().max(QUICK_COLLAB_VOTE_LIMITS.MAX_REASON_CHARS).optional(),
@@ -9991,7 +10211,7 @@ const machineExecToolOutputRuntimeSchema = z.strictObject({
 const machineToolOutputSchemas: Partial<Record<MemoryMcpToolName, z.ZodTypeAny>> = {
   [MEMORY_MCP_TOOL_NAMES.LIST_MACHINES]: z.strictObject({
     status: z.literal('ok'),
-    machines: z.array(machineSummaryRuntimeSchema).max(MACHINE_LIST_MAX_ITEMS),
+    machines: z.array(machineSummaryOutputSchema).max(MACHINE_LIST_MAX_ITEMS),
   }),
   [MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE]: machineExecToolOutputRuntimeSchema,
   [MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE_LIST]: z.strictObject({
@@ -10215,9 +10435,12 @@ const machineToolOutputSchemas: Partial<Record<MemoryMcpToolName, z.ZodTypeAny>>
   }),
   [MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_ADD]: z.strictObject({
     status: z.literal('ok'),
-    agent: z.record(z.string(), z.unknown()),
+    agent: z.record(z.string(), z.unknown()).optional(),
     duplicated: z.boolean().optional(),
-    count: z.number().int().min(0),
+    count: z.number().int().min(0).optional(),
+    pendingApproval: z.boolean().optional(),
+    approval: z.record(z.string(), z.unknown()).optional(),
+    message: z.string().optional(),
   }),
   [MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_REMOVE]: z.strictObject({
     status: z.literal('ok'),
@@ -10262,7 +10485,7 @@ export function registerMemoryMcpTools(
     const outputSchema = name === MEMORY_MCP_TOOL_NAMES.LIST_MACHINES
       ? z.strictObject({
           status: z.literal('ok'),
-          machines: z.array(machineSummaryRuntimeSchema).max(resolveMachineListMaxItems()),
+          machines: z.array(machineSummaryOutputSchema).max(resolveMachineListMaxItems()),
         })
       : machineToolOutputSchemas[name];
     registered.set(name, server.registerTool(name, {

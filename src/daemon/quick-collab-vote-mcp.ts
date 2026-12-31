@@ -34,6 +34,7 @@ export interface QuickCollabVoteMcpInput {
   question?: string;
   options?: string[];
   threadId?: string;
+  includeHost?: boolean;
   voteId?: string;
   optionIndex?: number;
   reason?: string;
@@ -45,6 +46,7 @@ export async function clientQuickCollabVoteCreate(
     question: string;
     options: string[];
     threadId?: string;
+    includeHost?: boolean;
   },
   deps?: QuickCollabDaemonDeps & { sharedMachineAuthority?: string | null },
 ): Promise<{ vote: QuickCollabVoteRecord }> {
@@ -118,12 +120,16 @@ export async function executeQuickCollabVoteMcp(
     if (!validated.ok) {
       throw new QuickCollabClientError('validation_failed', validated.message);
     }
+    if (input.includeHost !== undefined && typeof input.includeHost !== 'boolean') {
+      throw new QuickCollabClientError('validation_failed', 'includeHost must be a boolean for action="create"');
+    }
     return clientQuickCollabVoteCreate(
       {
         hostSessionKey: sessionName,
         question: validated.question,
         options: validated.options,
         ...(input.threadId ? { threadId: input.threadId } : {}),
+        ...(input.includeHost !== undefined ? { includeHost: input.includeHost } : {}),
       },
       deps,
     );
@@ -136,7 +142,7 @@ export async function executeQuickCollabVoteMcp(
     if (typeof input.optionIndex !== 'number' || !Number.isInteger(input.optionIndex) || input.optionIndex < 0) {
       throw new QuickCollabClientError('validation_failed', 'optionIndex must be a non-negative integer for action="cast"');
     }
-    const reasonRes = validateQuickCollabVoteReason(input.reason);
+    const reasonRes = validateQuickCollabVoteReason(input.reason, { required: true });
     if (!reasonRes.ok) {
       throw new QuickCollabClientError('validation_failed', reasonRes.message);
     }

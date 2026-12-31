@@ -25,6 +25,7 @@ import {
   quickCollabVoteOwnerKey,
   quickCollabVoteVoterKey,
   quickCollabVoteWakeupBatchId,
+  redactQuickCollabVoteForBlindViewer,
   validateQuickCollabVoteCreateInput,
   validateQuickCollabVoteReason,
   type QuickCollabVoteBallot,
@@ -366,6 +367,10 @@ quickCollabVoteRoutes.post('/create', async (c) => {
   if (!validated.ok) {
     return c.json({ error: QUICK_COLLAB_VOTE_ERRORS.INVALID_REQUEST, message: validated.message }, 400);
   }
+  if (body?.includeHost !== undefined && typeof body.includeHost !== 'boolean') {
+    return c.json({ error: QUICK_COLLAB_VOTE_ERRORS.INVALID_REQUEST, message: 'includeHost must be a boolean' }, 400);
+  }
+  const includeHost = body?.includeHost === true;
   const { question, options } = validated;
 
   const requestedThreadId = typeof body?.threadId === 'string' && body.threadId.trim()
@@ -397,14 +402,34 @@ quickCollabVoteRoutes.post('/create', async (c) => {
     wakeHostOnReply: false,
     requestedThreadId: threadRes.thread.thread_id,
     now,
-    beforeInsertMessages: async (tx, { threadId, targets }) => {
-      const eligibleVoters: QuickCollabVoteVoter[] = targets.map((t) => ({
-        voterKey: quickCollabVoteVoterKey(t.serverId, t.sessionKey),
-        serverId: t.serverId,
-        sessionKey: t.sessionKey,
-        alias: t.alias,
-        isHuman: false,
-      }));
+    beforeInsertMessages: async (tx, { threadId, originAlias, targets }) => {
+      const seenKeys = new Set<string>();
+      const eligibleVoters: QuickCollabVoteVoter[] = [];
+      for (const t of targets) {
+        const voterKey = quickCollabVoteVoterKey(t.serverId, t.sessionKey);
+        if (seenKeys.has(voterKey)) continue;
+        seenKeys.add(voterKey);
+        eligibleVoters.push({
+          voterKey,
+          serverId: t.serverId,
+          sessionKey: t.sessionKey,
+          alias: t.alias,
+          isHuman: false,
+        });
+      }
+      if (includeHost) {
+        const hostVoterKey = quickCollabVoteVoterKey(hostServerId, hostSessionKey);
+        if (!seenKeys.has(hostVoterKey)) {
+          seenKeys.add(hostVoterKey);
+          eligibleVoters.push({
+            voterKey: hostVoterKey,
+            serverId: hostServerId,
+            sessionKey: hostSessionKey,
+            alias: originAlias || hostSessionKey,
+            isHuman: false,
+          });
+        }
+      }
       insertedVoteRow = await tx.queryOne<QuickCollabVoteRow>(
         `INSERT INTO quick_collab_votes (
            id, thread_id, user_id, host_server_id, host_session_key,
@@ -452,7 +477,10 @@ quickCollabVoteRoutes.post('/create', async (c) => {
   );
   const vote = rowToVoteRecord(latestRow ?? insertedVoteRow);
   await broadcastQuickCollabVoteUpdated(c.env.DB, vote);
-  return c.json({ vote }, 201);
+  const responseVote = isDaemon && vote.status === QUICK_COLLAB_VOTE_STATUS.OPEN
+    ? redactQuickCollabVoteForBlindViewer(vote, quickCollabVoteVoterKey(hostServerId, hostSessionKey))
+    : vote;
+  return c.json({ vote: responseVote }, 201);
 });
 
 quickCollabVoteRoutes.get('/:id', async (c) => {
@@ -477,6 +505,9 @@ quickCollabVoteRoutes.get('/:id', async (c) => {
     if (!isHost && !isEligible) {
       return c.json({ error: QUICK_COLLAB_VOTE_ERRORS.FORBIDDEN }, 403);
     }
+    if (vote.status === QUICK_COLLAB_VOTE_STATUS.OPEN) {
+      return c.json({ vote: redactQuickCollabVoteForBlindViewer(vote, key) });
+    }
   }
   return c.json({ vote });
 });
@@ -490,11 +521,6 @@ quickCollabVoteRoutes.post('/:id/cast', async (c) => {
   const authRes = await resolveVoteCaller(c, requestedSessionKey);
   if (!authRes.ok) return authRes.response;
 
-  const reasonRes = validateQuickCollabVoteReason(body?.reason);
-  if (!reasonRes.ok) {
-    return c.json({ error: QUICK_COLLAB_VOTE_ERRORS.INVALID_REQUEST, message: reasonRes.message }, 400);
-  }
-  const reason = reasonRes.reason;
   const optionIndex = body?.optionIndex;
 
   const txResult = await c.env.DB.transaction(async (tx) => {
@@ -519,7 +545,7 @@ quickCollabVoteRoutes.post('/:id/cast', async (c) => {
       voterKey = quickCollabVoteVoterKey(authRes.caller.serverId, authRes.caller.sessionKey);
       const isHost = authRes.caller.serverId === row.host_server_id && authRes.caller.sessionKey === row.host_session_key;
       const member = eligibleVoters.find((v) => v.voterKey === voterKey);
-      // Authorize member/host BEFORE disclosing vote_closed (409) or option bounds (400).
+      // Authorize member/host BEFORE disclosing vote_closed (409), reason (400), or option bounds (400).
       if (!member && !isHost) {
         return { ok: false as const, status: 403 as const, error: QUICK_COLLAB_VOTE_ERRORS.FORBIDDEN };
       }
@@ -530,6 +556,18 @@ quickCollabVoteRoutes.post('/:id/cast', async (c) => {
     if (row.status !== QUICK_COLLAB_VOTE_STATUS.OPEN) {
       return { ok: false as const, status: 409 as const, error: QUICK_COLLAB_VOTE_ERRORS.CLOSED };
     }
+    const reasonRes = validateQuickCollabVoteReason(body?.reason, {
+      required: authRes.caller.mode === 'daemon',
+    });
+    if (!reasonRes.ok) {
+      return {
+        ok: false as const,
+        status: 400 as const,
+        error: QUICK_COLLAB_VOTE_ERRORS.INVALID_REQUEST,
+        message: reasonRes.message,
+      };
+    }
+    const reason = reasonRes.reason;
     if (typeof optionIndex !== 'number' || !Number.isInteger(optionIndex)) {
       return { ok: false as const, status: 400 as const, error: QUICK_COLLAB_VOTE_ERRORS.INVALID_REQUEST };
     }
@@ -585,16 +623,23 @@ quickCollabVoteRoutes.post('/:id/cast', async (c) => {
     return {
       ok: true as const,
       vote: rowToVoteRecord(updatedRow!),
+      voterKey,
       wakeupMessageId,
     };
   });
 
   if (!txResult.ok) {
-    return c.json({ error: txResult.error }, txResult.status);
+    return c.json({
+      error: txResult.error,
+      ...('message' in txResult && txResult.message ? { message: txResult.message } : {}),
+    }, txResult.status);
   }
   await broadcastQuickCollabVoteUpdated(c.env.DB, txResult.vote);
   await deliverVoteWakeup(c.env.DB, txResult.wakeupMessageId, txResult.vote.hostServerId, authRes.caller.now);
-  return c.json({ vote: txResult.vote });
+  const responseVote = authRes.caller.mode === 'daemon' && txResult.vote.status === QUICK_COLLAB_VOTE_STATUS.OPEN
+    ? redactQuickCollabVoteForBlindViewer(txResult.vote, txResult.voterKey)
+    : txResult.vote;
+  return c.json({ vote: responseVote });
 });
 
 quickCollabVoteRoutes.post('/:id/close', async (c) => {
@@ -653,7 +698,10 @@ quickCollabVoteRoutes.post('/:id/close', async (c) => {
   });
 
   if (!txResult.ok) {
-    return c.json({ error: txResult.error }, txResult.status);
+    return c.json({
+      error: txResult.error,
+      ...('message' in txResult && txResult.message ? { message: txResult.message } : {}),
+    }, txResult.status);
   }
   if (txResult.didClose) {
     await broadcastQuickCollabVoteUpdated(c.env.DB, txResult.vote);
