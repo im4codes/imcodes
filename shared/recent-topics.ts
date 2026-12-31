@@ -1,5 +1,17 @@
 export const RECENT_TOPICS_SUBPATH = '/recent-topics' as const;
 export const RECENT_TOPICS_API_PATH = `/api${RECENT_TOPICS_SUBPATH}` as const;
+export const RECENT_TOPICS_UPDATED_WS_TYPE = 'recent_topics.updated' as const;
+
+export type RecentTopicsUpdatedAction = 'upsert' | 'update' | 'delete';
+
+export interface RecentTopicsUpdatedWsMessage {
+  type: typeof RECENT_TOPICS_UPDATED_WS_TYPE;
+  action: RecentTopicsUpdatedAction;
+  topicId?: string;
+  serverId?: string | null;
+  sessionName?: string | null;
+  ts: number;
+}
 
 export const RECENT_TOPIC_MCP_TOOLS = {
   RECORD: 'record_topic',
@@ -51,6 +63,7 @@ export const RECENT_TOPIC_LIMITS = {
   MAX_PROJECT_NAME_CHARS: 255,
   MAX_PROJECT_DIR_CHARS: 2048,
   MAX_MOUNT_QUOTE_CHARS: 160,
+  MAX_MERGE_IDS: 5,
 } as const;
 
 export const RECENT_TOPIC_ERRORS = {
@@ -58,6 +71,7 @@ export const RECENT_TOPIC_ERRORS = {
   NOT_FOUND: 'recent_topic_not_found',
   FORBIDDEN: 'recent_topic_forbidden',
   SCOPE_REQUIRED: 'recent_topic_scope_required',
+  USER_TRIGGER_REQUIRED: 'recent_topic_user_trigger_required',
 } as const;
 
 export interface RecentTopicRecord {
@@ -66,6 +80,7 @@ export interface RecentTopicRecord {
   serverId: string | null;
   serverName: string | null;
   sessionName: string | null;
+  subSessionLabel?: string | null;
   mainSessionName: string | null;
   mainSessionLabel: string | null;
   projectName: string | null;
@@ -106,6 +121,10 @@ export interface RecordRecentTopicInput {
   /** Candidate end anchor used ONLY when creating or updating a topic from the same origin session. */
   defaultEndEventId?: string | null;
   defaultEndEventTs?: number | null;
+  /** When true, atomically mark prior active topics in the same (user, server, session) as done without updating their updated_at. */
+  closePreviousActive?: boolean;
+  /** Same-session topic IDs (up to MAX_MERGE_IDS) to atomically merge into the target topic and delete. */
+  mergeTopicIds?: string[];
   pinned?: boolean;
   archived?: boolean;
 }

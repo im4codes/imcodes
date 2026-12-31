@@ -21,6 +21,7 @@ import {
 import { requireAuth, resolveServerRole } from '../security/authorization.js';
 import { daemonScopeFailure, resolveDaemonCallerAuthority, type DaemonCallerAuthority } from '../security/daemon-scope.js';
 import { authorizeTimelineSession } from './timeline-session-access.js';
+import { globalTaskHub } from '../services/global-task-hub.js';
 
 export const recentTopicsRoutes = new Hono<{ Bindings: Env; Variables: { userId: string; role: string } }>();
 
@@ -263,6 +264,30 @@ recentTopicsRoutes.post(RECENT_TOPICS_SUBPATH, requireAuth(), async (c) => {
   if (body.archived !== undefined && typeof body.archived !== 'boolean') {
     return c.json({ error: RECENT_TOPIC_ERRORS.INVALID_PAYLOAD, detail: 'invalid archived' }, 400);
   }
+  if (body.closePreviousActive !== undefined && typeof body.closePreviousActive !== 'boolean') {
+    return c.json({ error: RECENT_TOPIC_ERRORS.INVALID_PAYLOAD, detail: 'invalid closePreviousActive' }, 400);
+  }
+  let mergeTopicIds: string[] | undefined;
+  if (body.mergeTopicIds !== undefined) {
+    if (!Array.isArray(body.mergeTopicIds) || body.mergeTopicIds.length > RECENT_TOPIC_LIMITS.MAX_MERGE_IDS) {
+      return c.json({ error: RECENT_TOPIC_ERRORS.INVALID_PAYLOAD, detail: 'invalid mergeTopicIds' }, 400);
+    }
+    const cleaned: string[] = [];
+    const seen = new Set<string>();
+    for (const rawId of body.mergeTopicIds) {
+      if (typeof rawId !== 'string') {
+        return c.json({ error: RECENT_TOPIC_ERRORS.INVALID_PAYLOAD, detail: 'invalid mergeTopicIds' }, 400);
+      }
+      const trimmed = rawId.trim();
+      if (!trimmed || trimmed.length > RECENT_TOPIC_LIMITS.MAX_ID_CHARS) {
+        return c.json({ error: RECENT_TOPIC_ERRORS.INVALID_PAYLOAD, detail: 'invalid mergeTopicIds' }, 400);
+      }
+      if (seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      cleaned.push(trimmed);
+    }
+    if (cleaned.length > 0) mergeTopicIds = cleaned;
+  }
 
   const serverNameRes = readOptionalBoundedString(body.serverName, RECENT_TOPIC_LIMITS.MAX_SERVER_NAME_CHARS, true);
   const sessionNameRes = readOptionalBoundedString(body.sessionName, RECENT_TOPIC_LIMITS.MAX_SESSION_NAME_CHARS, true);
@@ -331,6 +356,8 @@ recentTopicsRoutes.post(RECENT_TOPICS_SUBPATH, requireAuth(), async (c) => {
     ...(defaultStartEventTsRes.value !== undefined ? { defaultStartEventTs: defaultStartEventTsRes.value } : {}),
     ...(defaultEndEventIdRes.value !== undefined ? { defaultEndEventId: defaultEndEventIdRes.value } : {}),
     ...(defaultEndEventTsRes.value !== undefined ? { defaultEndEventTs: defaultEndEventTsRes.value } : {}),
+    ...(body.closePreviousActive === true ? { closePreviousActive: true } : {}),
+    ...(mergeTopicIds ? { mergeTopicIds } : {}),
   };
 
   const result = await recordRecentTopic(c.env.DB, {
@@ -353,6 +380,12 @@ recentTopicsRoutes.post(RECENT_TOPICS_SUBPATH, requireAuth(), async (c) => {
   if (result.status === 'invalid') {
     return c.json({ error: RECENT_TOPIC_ERRORS.INVALID_PAYLOAD, detail: result.message }, 400);
   }
+  void globalTaskHub.notifyRecentTopicsUpdated(c.env.DB, authority.actorUserId, {
+    action: 'upsert',
+    topicId: result.topic.id,
+    serverId: result.topic.serverId,
+    sessionName: result.topic.sessionName,
+  }).catch(() => {});
   return c.json({ topic: result.topic, created: result.created }, result.created ? 201 : 200);
 });
 
@@ -449,6 +482,12 @@ recentTopicsRoutes.patch(`${RECENT_TOPICS_SUBPATH}/:id`, requireAuth(), async (c
   if (result.status === 'invalid') {
     return c.json({ error: RECENT_TOPIC_ERRORS.INVALID_PAYLOAD, detail: result.message }, 400);
   }
+  void globalTaskHub.notifyRecentTopicsUpdated(c.env.DB, authority.actorUserId, {
+    action: 'update',
+    topicId: result.topic.id,
+    serverId: result.topic.serverId,
+    sessionName: result.topic.sessionName,
+  }).catch(() => {});
   return c.json({ topic: result.topic });
 });
 
@@ -471,6 +510,12 @@ recentTopicsRoutes.delete(`${RECENT_TOPICS_SUBPATH}/:id`, requireAuth(), async (
   });
   if (result.status === 'forbidden') {
     return c.json({ error: RECENT_TOPIC_ERRORS.FORBIDDEN }, 403);
+  }
+  if (result.deleted) {
+    void globalTaskHub.notifyRecentTopicsUpdated(c.env.DB, authority.actorUserId, {
+      action: 'delete',
+      topicId: id,
+    }).catch(() => {});
   }
   return c.json({ deleted: result.deleted });
 });

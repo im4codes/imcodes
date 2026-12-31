@@ -34,9 +34,13 @@ vi.mock('../src/deliverable-navigation.js', () => ({
 import { RecentTopicsPanel, RecentTopicsToggleButton } from '../src/components/RecentTopicsPanel.js';
 import {
   clearRecentTopicsStore,
+  invalidateRecentTopics,
+  notifyRecentTopicsReconnect,
   setRecentTopicsCollapsed,
   setRecentTopicsPanelOpen,
 } from '../src/recent-topics-store.js';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import {
   notifyRecentTopicsIfToolEvent,
   requestRecentTopicAnchorLocate,
@@ -122,8 +126,34 @@ describe('RecentTopicsPanel & store', () => {
       expect(screen.getByTestId('recent-topic-card-rtop_1')).toBeTruthy();
     });
     expect(screen.getByText('实现最近话题')).toBeTruthy();
+    // Default title-only mode hides summary, meta, turn count, and anchor badge.
+    const summaryToggle = screen.getByTestId('recent-topics-summary-toggle') as HTMLInputElement;
+    expect(summaryToggle.checked).toBe(false);
+    expect(screen.queryByText('补齐 MCP 工具与侧边栏跳转')).toBeNull();
+    expect(screen.queryByTestId('recent-topic-turn-count')).toBeNull();
+    expect(screen.queryByTestId('recent-topic-anchor-badge')).toBeNull();
+
+    // All 3 action buttons are icon-only (zero visible text) with accessible labels.
+    for (const tid of ['recent-topic-pin-btn', 'recent-topic-quote-btn', 'recent-topic-delete-btn']) {
+      const btn = screen.getByTestId(tid);
+      expect(btn.textContent?.trim()).toBe('');
+      expect(btn.querySelector('svg')).toBeTruthy();
+      expect(btn.getAttribute('aria-label')).toBeTruthy();
+    }
+
+    // Check Summary toggle -> reveals summary, source (main/sub), turnCount, and anchor badge, and persists.
+    fireEvent.click(summaryToggle);
+    expect(summaryToggle.checked).toBe(true);
+    expect(localStorage.getItem('imcodes_recent_topics_show_summary')).toBe('1');
+    expect(screen.getByText('补齐 MCP 工具与侧边栏跳转')).toBeTruthy();
     expect(screen.getByTestId('recent-topic-turn-count').textContent).toContain('3');
     expect(screen.getByTestId('recent-topic-anchor-badge')).toBeTruthy();
+
+    // Uncheck Summary toggle -> back to compact title-only mode.
+    fireEvent.click(summaryToggle);
+    expect(summaryToggle.checked).toBe(false);
+    expect(localStorage.getItem('imcodes_recent_topics_show_summary')).toBe('0');
+    expect(screen.queryByText('补齐 MCP 工具与侧边栏跳转')).toBeNull();
 
     fireEvent.click(screen.getByTestId('recent-topic-jump-btn'));
     expect(onJump).toHaveBeenCalledWith(t1);
@@ -396,5 +426,54 @@ describe('RecentTopicsPanel & store', () => {
       showTaskMode: false,
       subSessions: subs,
     })).toEqual({ serverId: 'srv-1', sessionName: 'deck_main' });
+  });
+
+  it('coalesces rapid invalidations, refreshes on WS reconnect, shows subSessionLabel, and prevents horizontal clipping', async () => {
+    fetchMock.mockResolvedValue({
+      items: [makeTopic({
+        id: 'rtop_sub',
+        sessionName: 'deck_sub_abcd1234',
+        mainSessionName: 'deck_cd_brain',
+        mainSessionLabel: 'CD Brain',
+        subSessionLabel: 'SubWorker',
+      })],
+      total: 1,
+      page: 1,
+      pageSize: 30,
+      totalPages: 1,
+      counts: { total: 1, pinned: 0, active: 1 },
+    });
+
+    render(
+      <RecentTopicsPanel
+        authUserId="u1"
+        selectedServerId="srv-1"
+        activeSessionName="deck_cd_brain"
+        visible
+        onJumpTopic={vi.fn()}
+        onQuoteTopic={vi.fn()}
+      />,
+    );
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+
+    // Rapid burst coalesces into a single follow-up refresh.
+    invalidateRecentTopics();
+    invalidateRecentTopics();
+    notifyRecentTopicsReconnect({ isReconnect: true });
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    await new Promise((r) => setTimeout(r, 80));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // Summary mode displays "main / sub" source label.
+    fireEvent.click(screen.getByTestId('recent-topics-summary-toggle'));
+    expect(screen.getByText('mini · CD Brain / SubWorker')).toBeTruthy();
+
+    // Narrow-sidebar anti-clipping CSS invariants present.
+    const css = readFileSync(resolve(__dirname, '../src/styles/26-recent-topics.css'), 'utf8');
+    expect(css).toContain('width: 100%;');
+    expect(css).toContain('min-width: 0;');
+    expect(css).toContain('max-width: 100%;');
+    expect(css).toContain('overflow-x: hidden;');
+    expect(css).toContain('overflow-wrap: anywhere;');
   });
 });

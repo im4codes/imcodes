@@ -143,6 +143,7 @@ import {
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
 import { isDaemonHostConfirmedShared } from './cli-control-state.js';
 import { readSenderParticipantTurn } from './sender-participant-turn.js';
+import { resolveSessionUserTriggeredTurn } from './session-user-trigger-state.js';
 import {
   SEND_CALLBACK_ERRORS,
   SEND_CALLBACK_HOOK_PATH,
@@ -1487,7 +1488,7 @@ async function resolveLiveSessionSharedMachineAuthority(params: {
     now: Date.now(),
     runtime,
   });
-  return { ok: true as const, session, resolved };
+  return { ok: true as const, session, runtime, resolved };
 }
 
 function createDaemonSessionSharedMachineAuthorityLoader(
@@ -2344,10 +2345,12 @@ export async function startHookServer(
           res.end(JSON.stringify({ ok: false, error: SHARED_MACHINE_AUTHORITY_STALE_RUNTIME_ERROR }));
           return;
         }
-        const { resolved } = live;
+        const { resolved, session, runtime } = live;
+        const userTriggeredTurn = resolveSessionUserTriggeredTurn(session.name, runtime);
+        const userTriggeredField = userTriggeredTurn !== null ? { userTriggeredTurn } : {};
         if (!resolved.authority) {
           res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: true, required: false, isParticipantScoped: false, authority: null }));
+          res.end(JSON.stringify({ ok: true, required: false, isParticipantScoped: false, authority: null, ...userTriggeredField }));
           return;
         }
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -2360,6 +2363,7 @@ export async function startHookServer(
                 ...(resolved.actorKind ? { actorKind: resolved.actorKind } : {}),
                 ...(resolved.actorUserId ? { actorUserId: resolved.actorUserId } : {}),
                 authority: resolved.authority,
+                ...userTriggeredField,
               }
             : {
                 ok: true,
@@ -2367,6 +2371,7 @@ export async function startHookServer(
                 isParticipantScoped: false,
                 actorKind: SHARED_MACHINE_AUTHORITY_ACTOR_KIND.OWNER,
                 authority: resolved.authority,
+                ...userTriggeredField,
               },
         ));
       } catch {

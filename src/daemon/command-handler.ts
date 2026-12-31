@@ -52,6 +52,7 @@ import { queuedUserMessageAttribution } from '../agent/transport-queued-user-mes
  * Commands arrive as JSON objects with a `type` field.
  */
 import { CHAT_MESSAGE_ORIGINS, USER_MESSAGE_ORIGIN_FIELDS, type ChatMessageOrigin } from '../../shared/chat-message-origin.js';
+import { isUserTriggeredTurnEntry, recordProcessSessionUserTriggeredTurn } from './session-user-trigger-state.js';
 import { isPairsEngineSession } from './task-pairs/engine.js';
 import { taskPairService } from './task-pairs/service.js';
 import { AGENT_SKILLS_MSG } from '../../shared/agent-skills.js';
@@ -7465,6 +7466,7 @@ async function handleSendBound(
       ...(targetMachineNodeId ? { targetMachineNodeId } : {}),
       ...(sharedActor ? { sharedActor } : {}),
       ...liveCommandAuthorities(),
+      ...(skipInlineRouting ? { messageOrigin: CHAT_MESSAGE_ORIGINS.SYSTEM } : {}),
       ...(effectiveAskAnswer ? { askAnswer: true as const } : {}),
       ...(effectiveAskAsyncAnswer ? { askAsyncAnswer: true as const } : {}),
       ...(effectiveAskToolUseId ? { askToolUseId: effectiveAskToolUseId } : {}),
@@ -7597,6 +7599,7 @@ async function handleSendBound(
       ...(targetMachineNodeId ? { targetMachineNodeId } : {}),
       ...(sharedActor ? { sharedActor } : {}),
       ...liveCommandAuthorities(),
+      ...(skipInlineRouting ? { messageOrigin: CHAT_MESSAGE_ORIGINS.SYSTEM } : {}),
       ...(effectiveAskAnswer ? { askAnswer: true as const } : {}),
       ...(effectiveAskAsyncAnswer ? { askAsyncAnswer: true as const } : {}),
       ...(effectiveAskToolUseId ? { askToolUseId: effectiveAskToolUseId } : {}),
@@ -7825,10 +7828,11 @@ async function handleSendBound(
         || internalAskMetadata?.providerText,
       );
       const effectiveProviderText = aliasProviderText ?? internalAskMetadata?.providerText;
-      const sendMetadata = (sharedActor || sharedMachineAuthority || ownerMachineAuthority || effectiveProviderText || aliasAudit || requestedDeliveryMode || targetMachineNodeId || hasAskMeta)
+      const sendMetadata = (sharedActor || sharedMachineAuthority || ownerMachineAuthority || effectiveProviderText || aliasAudit || requestedDeliveryMode || targetMachineNodeId || hasAskMeta || skipInlineRouting)
         ? {
             ...(sharedActor ? { sharedActor } : {}),
             ...liveCommandAuthorities(),
+            ...(skipInlineRouting ? { messageOrigin: CHAT_MESSAGE_ORIGINS.SYSTEM } : {}),
             ...(effectiveProviderText ? { providerText: effectiveProviderText } : {}),
             ...(aliasAudit ? { aliasAudit } : {}),
             ...(requestedDeliveryMode ? { deliveryMode: requestedDeliveryMode } : {}),
@@ -7889,6 +7893,7 @@ async function handleSendBound(
               ...(effectiveAskToolUseId ? { askToolUseId: effectiveAskToolUseId } : {}),
               ...(effectiveAskQuestionEventId ? { askQuestionEventId: effectiveAskQuestionEventId } : {}),
               ...(effectiveAskAnswerCommandId ? { askAnswerCommandId: effectiveAskAnswerCommandId } : {}),
+              ...(skipInlineRouting ? { [USER_MESSAGE_ORIGIN_FIELDS.ORIGIN]: CHAT_MESSAGE_ORIGINS.SYSTEM } : {}),
             },
             transportUserEventId(effectiveId),
           );
@@ -8003,9 +8008,10 @@ async function handleSendBound(
   }
 
   try {
-    const processUserMetadata = (sharedActor || effectiveAskToolUseId || effectiveAskQuestionEventId || effectiveAskAnswerCommandId)
+    const processUserMetadata = (sharedActor || effectiveAskToolUseId || effectiveAskQuestionEventId || effectiveAskAnswerCommandId || skipInlineRouting)
       ? {
           ...(sharedActor ? { sharedActor } : {}),
+          ...(skipInlineRouting ? { messageOrigin: CHAT_MESSAGE_ORIGINS.SYSTEM } : {}),
           ...(effectiveAskToolUseId ? { askToolUseId: effectiveAskToolUseId } : {}),
           ...(effectiveAskQuestionEventId ? { askQuestionEventId: effectiveAskQuestionEventId } : {}),
           ...(effectiveAskAnswerCommandId ? { askAnswerCommandId: effectiveAskAnswerCommandId } : {}),
@@ -8246,6 +8252,15 @@ async function sendProcessSessionMessage(
     let ptyWriteStarted = false;
     try {
       options?.onBeforePtyWrite?.();
+      recordProcessSessionUserTriggeredTurn(
+        sessionName,
+        isUserTriggeredTurnEntry({
+          text: options?.originalText ?? finalText,
+          messageOrigin: options?.userMessageMetadata?.messageOrigin,
+          cronRun: options?.userMessageMetadata?.cronRun,
+          p2pRunId: options?.userMessageMetadata?.p2pRunId,
+        }),
+      );
       await sendShellAwareCommand(sessionName, textToDeliver, liveAgentType, liveIsVerbatim, () => {
         ptyWriteStarted = true;
       });

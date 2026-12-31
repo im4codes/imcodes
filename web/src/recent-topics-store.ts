@@ -18,6 +18,7 @@ export interface RecentTopicsState {
   scope: RecentTopicScope;
   panelOpen: boolean;
   collapsed: boolean;
+  showSummary: boolean;
   height: number;
   loading: boolean;
   error: string | null;
@@ -41,6 +42,7 @@ type Listener = (state: RecentTopicsState) => void;
 const STORAGE_KEY_SCOPE = 'imcodes_recent_topics_scope';
 const STORAGE_KEY_OPEN = 'imcodes_recent_topics_open';
 const STORAGE_KEY_COLLAPSED = 'imcodes_recent_topics_collapsed';
+const STORAGE_KEY_SHOW_SUMMARY = 'imcodes_recent_topics_show_summary';
 const STORAGE_KEY_HEIGHT = 'imcodes_recent_topics_height';
 
 const DEFAULT_PANEL_HEIGHT = 240;
@@ -89,6 +91,7 @@ function emptyState(): RecentTopicsState {
     scope: loadInitialScope(),
     panelOpen: loadInitialBool(STORAGE_KEY_OPEN, true),
     collapsed: loadInitialBool(STORAGE_KEY_COLLAPSED, true),
+    showSummary: loadInitialBool(STORAGE_KEY_SHOW_SUMMARY, false),
     height: loadInitialHeight(),
     loading: false,
     error: null,
@@ -145,6 +148,7 @@ function itemsEqual(a: RecentTopicRecord[], b: RecentTopicRecord[]): boolean {
       || x.serverId !== y.serverId
       || x.serverName !== y.serverName
       || x.sessionName !== y.sessionName
+      || (x.subSessionLabel ?? null) !== (y.subSessionLabel ?? null)
       || x.mainSessionName !== y.mainSessionName
       || x.mainSessionLabel !== y.mainSessionLabel
     ) {
@@ -195,6 +199,10 @@ export function clearRecentTopicsStore(): void {
   lastQueryKey = null;
   lastFetchAt = 0;
   inflight = null;
+  if (coalesceTimer) {
+    clearTimeout(coalesceTimer);
+    coalesceTimer = null;
+  }
   lastContext = {};
   dirty = false;
   state = emptyState();
@@ -249,6 +257,13 @@ export function setRecentTopicsCollapsed(collapsed: boolean): void {
   emit();
 }
 
+export function setRecentTopicsShowSummary(showSummary: boolean): void {
+  if (state.showSummary === showSummary) return;
+  writeStorage(STORAGE_KEY_SHOW_SUMMARY, showSummary ? '1' : '0');
+  state = { ...state, showSummary };
+  emit();
+}
+
 export function setRecentTopicsHeight(height: number): void {
   const clamped = Math.min(MAX_PANEL_HEIGHT, Math.max(MIN_PANEL_HEIGHT, Math.round(height)));
   if (state.height === clamped) return;
@@ -276,13 +291,18 @@ export function toggleRecentTopicsPanel(): void {
   emit();
 }
 
-export function invalidateRecentTopics(): void {
-  invalidationEpoch += 1;
-  lastFetchAt = 0;
-  dirty = true;
-  if (!authScopeKey || visiblePanelCount === 0) {
-    state = { ...state, revision: state.revision + 1 };
-    emit();
+let coalesceTimer: ReturnType<typeof setTimeout> | null = null;
+const INVALIDATE_COALESCE_MS = 40;
+
+function flushCoalescedInvalidation(): void {
+  if (coalesceTimer) {
+    clearTimeout(coalesceTimer);
+    coalesceTimer = null;
+  }
+  if (!authScopeKey || visiblePanelCount === 0) return;
+  if (inflight) {
+    // Let the active request finish; its invalidationEpoch mismatch check will
+    // trigger exactly one follow-up refresh without concurrent duplicate fetches.
     return;
   }
   void refreshRecentTopics({
@@ -290,6 +310,32 @@ export function invalidateRecentTopics(): void {
     sessionName: lastContext.sessionName,
     force: true,
   });
+}
+
+export function invalidateRecentTopics(): void {
+  invalidationEpoch += 1;
+  lastFetchAt = 0;
+  dirty = true;
+  if (!authScopeKey || visiblePanelCount === 0) {
+    if (coalesceTimer) {
+      clearTimeout(coalesceTimer);
+      coalesceTimer = null;
+    }
+    state = { ...state, revision: state.revision + 1 };
+    emit();
+    return;
+  }
+  if (inflight) {
+    // In-flight fetch will detect invalidationEpoch drift and run one follow-up fetch.
+    return;
+  }
+  if (coalesceTimer) return;
+  coalesceTimer = setTimeout(flushCoalescedInvalidation, INVALIDATE_COALESCE_MS);
+}
+
+export function notifyRecentTopicsReconnect(opts?: { isReconnect?: boolean }): void {
+  if (opts?.isReconnect === false) return;
+  invalidateRecentTopics();
 }
 
 export async function refreshRecentTopics(args: RefreshRecentTopicsArgs = {}): Promise<void> {

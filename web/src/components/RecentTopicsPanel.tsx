@@ -15,6 +15,7 @@ import {
   setRecentTopicsCollapsed,
   setRecentTopicsHeight,
   setRecentTopicsScope,
+  setRecentTopicsShowSummary,
   subscribeRecentTopicsStore,
   togglePinRecentTopic,
   toggleRecentTopicsPanel,
@@ -92,10 +93,48 @@ function formatRelativeTime(timestamp: number, nowMs: number, t: (key: string, o
   return t('recentTopics.time.daysAgo', { count: days });
 }
 
+function PinActionIcon() {
+  return (
+    <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M12 17v5" />
+      <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 1 1 0 0 0 1-1V4a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v1a1 1 0 0 0 1 1 1 1 0 0 1 1 1z" />
+    </svg>
+  );
+}
+
+function QuoteActionIcon() {
+  return (
+    <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M3 21c3 0 7-1 7-8V5c0-1.25-.756-2.017-2-2H4c-1.25 0-2 .75-2 1.972V11c0 1.25.75 2 2 2 1 0 1 0 1 1v1c0 1-1 2-2 2s-1 .008-1 1.031V20c0 1 0 1 1 1z" />
+      <path d="M15 21c3 0 7-1 7-8V5c0-1.25-.757-2.017-2-2h-4c-1.25 0-2 .75-2 1.972V11c0 1.25.75 2 2 2h.75c0 2.25.25 4-2.75 4v3c0 1 0 1 1 1z" />
+    </svg>
+  );
+}
+
+function DeleteActionIcon() {
+  return (
+    <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M3 6h18" />
+      <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6" />
+      <path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+    </svg>
+  );
+}
+
 function formatSourceLabel(topic: RecentTopicRecord): string {
   const server = topic.serverName?.trim() || topic.serverId || '—';
-  const session = topic.mainSessionLabel?.trim() || topic.sessionName?.trim() || topic.mainSessionName?.trim() || '—';
+  const main = topic.mainSessionLabel?.trim() || topic.mainSessionName?.trim() || topic.sessionName?.trim() || '—';
+  const sub = topic.subSessionLabel?.trim();
+  const isSub = Boolean(sub) && topic.sessionName !== topic.mainSessionName;
+  const session = isSub ? `${main} / ${sub}` : main;
   return `${server} · ${session}`;
+}
+
+function formatCompactTooltip(topic: RecentTopicRecord, jumpHint: string): string {
+  const lines = [topic.title];
+  if (topic.summary) lines.push(topic.summary);
+  lines.push(jumpHint);
+  return lines.join('\n');
 }
 
 export interface RecentTopicsPanelProps {
@@ -206,6 +245,18 @@ export function RecentTopicsPanel({
                 );
               })}
             </div>
+            <label
+              class="recent-topics-summary-toggle"
+              title={t('recentTopics.showSummaryHint')}
+            >
+              <input
+                type="checkbox"
+                data-testid="recent-topics-summary-toggle"
+                checked={snap.showSummary}
+                onChange={(e) => setRecentTopicsShowSummary((e.currentTarget as HTMLInputElement).checked)}
+              />
+              <span>{t('recentTopics.showSummary')}</span>
+            </label>
           </div>
 
           <div class="recent-topics-body" style={{ height: `${resize.height}px` }}>
@@ -235,20 +286,21 @@ export function RecentTopicsPanel({
             )}
 
             {snap.items.length > 0 && (
-              <ul class="recent-topics-list">
+              <ul class={`recent-topics-list${snap.showSummary ? ' is-summary' : ' is-compact'}`}>
                 {snap.items.map((topic) => {
                   const hasAnchor = Boolean(topic.endEventId || topic.startEventId || topic.endEventTs || topic.startEventTs);
+                  const compactMode = !snap.showSummary;
                   return (
                     <li
                       key={topic.id}
-                      class={`recent-topic-card is-status-${topic.status}${topic.pinned ? ' is-pinned' : ''}`}
+                      class={`recent-topic-card is-status-${topic.status}${topic.pinned ? ' is-pinned' : ''}${compactMode ? ' is-compact' : ' is-summary'}`}
                       data-testid={`recent-topic-card-${topic.id}`}
                     >
                       <button
                         type="button"
                         class="recent-topic-main-btn"
                         data-testid="recent-topic-jump-btn"
-                        title={t('recentTopics.jumpHint')}
+                        title={compactMode ? formatCompactTooltip(topic, t('recentTopics.jumpHint')) : t('recentTopics.jumpHint')}
                         onClick={() => {
                           onJumpTopic(topic);
                           onAfterNavigate?.();
@@ -260,29 +312,35 @@ export function RecentTopicsPanel({
                             aria-label={t(`recentTopics.status.${topic.status}`)}
                           />
                           <span class="recent-topic-title">{topic.title}</span>
-                          {topic.pinned && (
-                            <span class="recent-topic-pin-mark" aria-label={t('recentTopics.pinned')}>📌</span>
+                          {!compactMode && topic.pinned && (
+                            <span class="recent-topic-pin-mark" aria-label={t('recentTopics.pinned')}>
+                              <PinActionIcon />
+                            </span>
                           )}
-                          <span class="recent-topic-time">
-                            {formatRelativeTime(topic.updatedAt, nowMs, t)}
-                          </span>
+                          {!compactMode && (
+                            <span class="recent-topic-time">
+                              {formatRelativeTime(topic.updatedAt, nowMs, t)}
+                            </span>
+                          )}
                         </div>
-                        {topic.summary && (
+                        {!compactMode && topic.summary && (
                           <p class="recent-topic-summary">{topic.summary}</p>
                         )}
-                        <div class="recent-topic-meta">
-                          <span class="recent-topic-source">{formatSourceLabel(topic)}</span>
-                          {topic.turnCount > 1 && (
-                            <span class="recent-topic-badge" data-testid="recent-topic-turn-count">
-                              {t('recentTopics.turnCount', { count: topic.turnCount })}
-                            </span>
-                          )}
-                          {hasAnchor && (
-                            <span class="recent-topic-badge" data-testid="recent-topic-anchor-badge">
-                              {t('recentTopics.anchored')}
-                            </span>
-                          )}
-                        </div>
+                        {!compactMode && (
+                          <div class="recent-topic-meta">
+                            <span class="recent-topic-source">{formatSourceLabel(topic)}</span>
+                            {topic.turnCount > 1 && (
+                              <span class="recent-topic-badge" data-testid="recent-topic-turn-count">
+                                {t('recentTopics.turnCount', { count: topic.turnCount })}
+                              </span>
+                            )}
+                            {hasAnchor && (
+                              <span class="recent-topic-badge" data-testid="recent-topic-anchor-badge">
+                                {t('recentTopics.anchored')}
+                              </span>
+                            )}
+                          </div>
+                        )}
                       </button>
 
                       <div class="recent-topic-actions">
@@ -292,21 +350,23 @@ export function RecentTopicsPanel({
                           data-testid="recent-topic-pin-btn"
                           title={topic.pinned ? t('recentTopics.unpin') : t('recentTopics.pin')}
                           aria-label={topic.pinned ? t('recentTopics.unpin') : t('recentTopics.pin')}
+                          aria-pressed={topic.pinned}
                           onClick={() => void togglePinRecentTopic(topic)}
                         >
-                          {topic.pinned ? t('recentTopics.unpin') : t('recentTopics.pin')}
+                          <PinActionIcon />
                         </button>
                         <button
                           type="button"
                           class="recent-topic-action-btn"
                           data-testid="recent-topic-quote-btn"
                           title={t('recentTopics.quoteToCurrent')}
+                          aria-label={t('recentTopics.quoteToCurrent')}
                           onClick={() => {
                             onQuoteTopic(topic);
                             onAfterNavigate?.();
                           }}
                         >
-                          {t('recentTopics.quote')}
+                          <QuoteActionIcon />
                         </button>
                         <button
                           type="button"
@@ -316,7 +376,7 @@ export function RecentTopicsPanel({
                           aria-label={t('recentTopics.delete')}
                           onClick={() => void removeRecentTopic(topic.id)}
                         >
-                          {t('recentTopics.delete')}
+                          <DeleteActionIcon />
                         </button>
                       </div>
                     </li>

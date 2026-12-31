@@ -4,6 +4,7 @@ import {
   type AskQuestionResolvedDisposition,
 } from './ask-answer.js';
 import { QUICK_DATA_UPDATED_MSG, type QuickDataUpdatedMessage } from './quick-data.js';
+import { RECENT_TOPICS_UPDATED_WS_TYPE, type RecentTopicsUpdatedWsMessage } from './recent-topics.js';
 import { isUsableTaskPairTitle } from './supervision-task-identity.js';
 
 export const GLOBAL_TASK_WS_PATH = '/api/global-tasks/ws' as const;
@@ -69,6 +70,7 @@ export const GLOBAL_TASK_MODE_MSG = {
   DOC_RESYNC: 'doc.resync',
   DOC_WS_OPEN: 'doc_ws.open',
   QUICK_DATA_UPDATED: QUICK_DATA_UPDATED_MSG,
+  RECENT_TOPICS_UPDATED: RECENT_TOPICS_UPDATED_WS_TYPE,
   SNAPSHOT: 'global_tasks.snapshot',
   UPSERT: 'global_tasks.upsert',
   BRAIN_TEXT: 'global_tasks.brain_text',
@@ -466,6 +468,7 @@ export type GlobalTaskServerFrame =
   | { type: typeof GLOBAL_TASK_MODE_MSG.DOC_RESYNC; ts: number }
   | { type: typeof GLOBAL_TASK_MODE_MSG.DOC_WS_OPEN; serverId: string; path: string; ts: number }
   | QuickDataUpdatedMessage
+  | RecentTopicsUpdatedWsMessage
   | { type: typeof GLOBAL_TASK_MODE_MSG.PONG };
 
 const TERMINAL_STATUSES = new Set(['done', 'cancelled']);

@@ -11,13 +11,20 @@ import {
 import type { Database } from '../src/db/client.js';
 import type { Env } from '../src/env.js';
 
-const { authState, authorityState, serverRoles, allowedSessions } = vi.hoisted(() => ({
+const { authState, authorityState, serverRoles, allowedSessions, notifySpy } = vi.hoisted(() => ({
   authState: { userId: 'user-1', role: 'user' },
   authorityState: {
     current: null as null | Record<string, unknown>,
   },
   serverRoles: new Map<string, string>(),
   allowedSessions: new Set<string>(),
+  notifySpy: vi.fn(async () => {}),
+}));
+
+vi.mock('../src/services/global-task-hub.js', () => ({
+  globalTaskHub: {
+    notifyRecentTopicsUpdated: notifySpy,
+  },
 }));
 
 vi.mock('../src/security/authorization.js', () => ({
@@ -83,8 +90,8 @@ function makeInMemoryDb() {
     ['srv-1', 'mini'],
     ['srv-2', 'server'],
   ]);
-  const subs = new Map<string, string>([
-    ['srv-1:sub12345', 'deck_cd_brain'],
+  const subs = new Map<string, { parent: string; label?: string }>([
+    ['srv-1:sub12345', { parent: 'deck_cd_brain', label: 'SubWorker' }],
   ]);
   const sessions = new Map<string, { label: string; project_name: string }>([
     ['srv-1:deck_cd_brain', { label: 'CD Brain', project_name: 'imcodes' }],
@@ -137,11 +144,11 @@ function makeInMemoryDb() {
       if (sql.includes('FROM sub_sessions')) {
         const sids = params[0] as string[];
         const subIds = params[1] as string[];
-        const found: Array<{ id: string; server_id: string; parent_session: string }> = [];
+        const found: Array<{ id: string; server_id: string; parent_session: string; label?: string | null }> = [];
         for (const sid of sids) {
           for (const id of subIds) {
             const p = subs.get(`${sid}:${id}`);
-            if (p) found.push({ id, server_id: sid, parent_session: p });
+            if (p) found.push({ id, server_id: sid, parent_session: p.parent, label: p.label ?? null });
           }
         }
         return found as T[];
@@ -164,6 +171,10 @@ function makeInMemoryDb() {
           if (r.session_name) seen.add(r.session_name);
         }
         return Array.from(seen).map((session_name) => ({ session_name })) as T[];
+      }
+      if (sql.includes('WHERE id = ANY($1::text[])')) {
+        const ids = new Set(params[0] as string[]);
+        return rows.filter((r) => ids.has(r.id)).sort((a, b) => a.id.localeCompare(b.id)).map((r) => ({ ...r })) as T[];
       }
       if (sql.includes('FROM recent_topics')) {
         const filtered = filterRows(sql, params)
@@ -192,7 +203,7 @@ function makeInMemoryDb() {
           start_event_ts: (params[12] as number | null) ?? null,
           end_event_id: (params[13] as string | null) ?? null,
           end_event_ts: (params[14] as number | null) ?? null,
-          turn_count: 1,
+          turn_count: Math.max(1, Number(params[18] ?? 1)),
           pinned: Boolean(params[15]),
           archived: Boolean(params[16]),
           created_at: Number(params[17]),
@@ -221,7 +232,7 @@ function makeInMemoryDb() {
         row.start_event_ts = (params[6] as number | null) ?? null;
         row.end_event_id = (params[7] as string | null) ?? null;
         row.end_event_ts = (params[8] as number | null) ?? null;
-        row.turn_count += 1;
+        row.turn_count += 1 + Number(params[15] ?? 0);
         row.pinned = Boolean(params[9]);
         row.archived = Boolean(params[10]);
         row.server_name = (params[11] as string | null) ?? null;
@@ -269,6 +280,35 @@ function makeInMemoryDb() {
       return null;
     },
     execute: async (sql: string, params: unknown[] = []) => {
+      if (sql.startsWith('UPDATE recent_topics') && sql.includes('SET status = $5')) {
+        let changes = 0;
+        for (const r of rows) {
+          if (
+            r.user_id === params[0]
+            && r.server_id === params[1]
+            && r.session_name === params[2]
+            && r.status === params[5]
+            && !r.archived
+            && r.id !== params[3]
+          ) {
+            r.status = params[4] as string;
+            changes += 1;
+          }
+        }
+        return { changes };
+      }
+      if (sql.includes('DELETE FROM recent_topics WHERE id = ANY($1::text[])')) {
+        const ids = new Set(params[0] as string[]);
+        const uid = params[1] as string;
+        let changes = 0;
+        for (let i = rows.length - 1; i >= 0; i -= 1) {
+          if (ids.has(rows[i]!.id) && rows[i]!.user_id === uid) {
+            rows.splice(i, 1);
+            changes += 1;
+          }
+        }
+        return { changes };
+      }
       if (sql.startsWith('DELETE FROM recent_topics')) {
         const idx = rows.findIndex((r) => r.id === params[0] && r.user_id === params[1]);
         if (idx >= 0) {
@@ -329,6 +369,7 @@ describe('recent-topics HTTP routes', () => {
     authorityState.current = null;
     serverRoles.clear();
     allowedSessions.clear();
+    notifySpy.mockClear();
     serverRoles.set('srv-1:user-1', 'owner');
     serverRoles.set('srv-2:user-1', 'owner');
     serverRoles.set('srv-1:user-2', 'none');
@@ -367,6 +408,13 @@ describe('recent-topics HTTP routes', () => {
     expect(j1.topic.serverName).toBe('mini');
     expect(j1.topic.mainSessionName).toBe('deck_cd_brain');
     expect(j1.topic.mainSessionLabel).toBe('CD Brain');
+    expect(j1.topic.subSessionLabel).toBe('SubWorker');
+    expect(notifySpy).toHaveBeenLastCalledWith(expect.anything(), 'user-1', expect.objectContaining({
+      action: 'upsert',
+      topicId: j1.topic.id,
+      serverId: 'srv-1',
+      sessionName: 'deck_sub_sub12345',
+    }));
     const topicId = j1.topic.id as string;
 
     // Repeat with same topicKey and new candidate defaultStart/defaultEnd -> keeps E1@1000, advances end to E2@2000.
@@ -780,5 +828,159 @@ describe('recent-topics HTTP routes', () => {
       body: JSON.stringify({ pinned: true }),
     });
     expect(patchOtherSess.status).toBe(404);
+  });
+
+  it('supports soft interleaved boundaries (closePreviousActive) without touching updated_at or other sessions', async () => {
+    const { db, rows } = makeInMemoryDb();
+    const app = makeApp(db);
+
+    const post = (body: Record<string, unknown>) => app.request(RECENT_TOPICS_API_PATH, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+
+    const aRes = await post({ serverId: 'srv-1', sessionName: 'deck_cd_brain', title: 'Topic A' });
+    const a = (await aRes.json() as { topic: { id: string; updatedAt: number; status: string } }).topic;
+    const otherRes = await post({ serverId: 'srv-2', sessionName: 'deck_ops_brain', title: 'Other Session' });
+    const other = (await otherRes.json() as { topic: { id: string } }).topic;
+
+    // Parallel active topic B (closePreviousActive omitted): A stays active.
+    const bRes = await post({ serverId: 'srv-1', sessionName: 'deck_cd_brain', title: 'Topic B' });
+    const b = (await bRes.json() as { topic: { id: string } }).topic;
+    expect(rows.find((r) => r.id === a.id)?.status).toBe('active');
+    expect(rows.find((r) => r.id === b.id)?.status).toBe('active');
+
+    // Pin an earlier timestamp on A so we prove closePreviousActive does NOT overwrite updated_at.
+    const rowA = rows.find((r) => r.id === a.id)!;
+    const originalUpdatedAtA = 123456;
+    rowA.updated_at = originalUpdatedAtA;
+
+    // Topic C with closePreviousActive=true marks A and B done in same (user, server, session), leaves other session active.
+    const cRes = await post({
+      serverId: 'srv-1',
+      sessionName: 'deck_cd_brain',
+      title: 'Topic C',
+      closePreviousActive: true,
+    });
+    expect(cRes.status).toBe(201);
+    const c = (await cRes.json() as { topic: { id: string } }).topic;
+    expect(rows.find((r) => r.id === a.id)?.status).toBe('done');
+    expect(rows.find((r) => r.id === a.id)?.updated_at).toBe(originalUpdatedAtA);
+    expect(rows.find((r) => r.id === b.id)?.status).toBe('done');
+    expect(rows.find((r) => r.id === c.id)?.status).toBe('active');
+    expect(rows.find((r) => r.id === other.id)?.status).toBe('active');
+  });
+
+  it('atomically merges same-session topics, rejects cross-session/user/oversized mergeTopicIds, and pushes notify on PATCH/DELETE', async () => {
+    const { db, rows } = makeInMemoryDb();
+    const app = makeApp(db);
+
+    const post = (body: Record<string, unknown>) => app.request(RECENT_TOPICS_API_PATH, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+
+    const t1 = (await (await post({
+      serverId: 'srv-1',
+      sessionName: 'deck_cd_brain',
+      title: 'Part A',
+      startEventId: 'ev-100',
+      startEventTs: 100,
+      pinned: true,
+    })).json() as { topic: { id: string } }).topic;
+
+    const t2 = (await (await post({
+      serverId: 'srv-1',
+      sessionName: 'deck_cd_brain',
+      title: 'Part B',
+      startEventId: 'ev-200',
+      startEventTs: 200,
+    })).json() as { topic: { id: string } }).topic;
+
+    const otherSess = (await (await post({
+      serverId: 'srv-2',
+      sessionName: 'deck_ops_brain',
+      title: 'Foreign Session Topic',
+    })).json() as { topic: { id: string } }).topic;
+
+    // >5 IDs rejected with 400.
+    const tooMany = await post({
+      serverId: 'srv-1',
+      sessionName: 'deck_cd_brain',
+      title: 'Overflow',
+      mergeTopicIds: ['1', '2', '3', '4', '5', '6'],
+    });
+    expect(tooMany.status).toBe(400);
+
+    // Cross-session merge rejected with 403 and NO partial mutation.
+    const crossSess = await post({
+      serverId: 'srv-1',
+      sessionName: 'deck_cd_brain',
+      title: 'Bad Merge',
+      mergeTopicIds: [t1.id, otherSess.id],
+    });
+    expect(crossSess.status).toBe(403);
+    expect(rows.some((r) => r.id === t1.id)).toBe(true);
+    expect(rows.some((r) => r.id === otherSess.id)).toBe(true);
+
+    // Cross-user merge rejected with 403.
+    authState.userId = 'user-2';
+    serverRoles.set('srv-1:user-2', 'owner');
+    allowedSessions.add('srv-1:user-2:deck_cd_brain');
+    const crossUser = await post({
+      serverId: 'srv-1',
+      sessionName: 'deck_cd_brain',
+      title: 'Steal',
+      mergeTopicIds: [t1.id],
+    });
+    expect(crossUser.status).toBe(403);
+    expect(rows.some((r) => r.id === t1.id)).toBe(true);
+
+    // Valid merge of t1 + t2 + missing ID + self ID succeeds, preserves earliest start anchor, pinned=true, summed turnCount, and deletes absorbed rows.
+    authState.userId = 'user-1';
+    const mergedRes = await post({
+      topicId: t2.id,
+      serverId: 'srv-1',
+      sessionName: 'deck_cd_brain',
+      title: '讨论了 A 和 B',
+      mergeTopicIds: [t1.id, t2.id, 'rtop_missing'],
+    });
+    expect(mergedRes.status).toBe(200);
+    const merged = (await mergedRes.json() as { topic: { id: string; title: string; startEventId: string; startEventTs: number; pinned: boolean; turnCount: number } }).topic;
+    expect(merged.id).toBe(t2.id);
+    expect(merged.title).toBe('讨论了 A 和 B');
+    expect(merged.startEventId).toBe('ev-100');
+    expect(merged.startEventTs).toBe(100);
+    expect(merged.pinned).toBe(true);
+    expect(merged.turnCount).toBe(3); // t2(1) + update(1) + t1(1)
+    expect(rows.some((r) => r.id === t1.id)).toBe(false);
+
+    // PATCH notifies with action='update'.
+    notifySpy.mockClear();
+    const patchRes = await app.request(`${RECENT_TOPICS_API_PATH}/${t2.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pinned: false }),
+    });
+    expect(patchRes.status).toBe(200);
+    expect(notifySpy).toHaveBeenCalledWith(expect.anything(), 'user-1', expect.objectContaining({
+      action: 'update',
+      topicId: t2.id,
+    }));
+
+    // DELETE missing row does NOT notify; deleting real row notifies with action='delete'.
+    notifySpy.mockClear();
+    const delMissing = await app.request(`${RECENT_TOPICS_API_PATH}/rtop_does_not_exist`, { method: 'DELETE' });
+    expect((await delMissing.json() as { deleted: boolean }).deleted).toBe(false);
+    expect(notifySpy).not.toHaveBeenCalled();
+
+    const delReal = await app.request(`${RECENT_TOPICS_API_PATH}/${t2.id}`, { method: 'DELETE' });
+    expect((await delReal.json() as { deleted: boolean }).deleted).toBe(true);
+    expect(notifySpy).toHaveBeenCalledWith(expect.anything(), 'user-1', expect.objectContaining({
+      action: 'delete',
+      topicId: t2.id,
+    }));
   });
 });

@@ -8394,6 +8394,8 @@
     "title": "Recent Topics",
     "toggle": "Toggle Recent Topics",
     "refresh": "Refresh recent topics",
+    "showSummary": "Summary",
+    "showSummaryHint": "Show topic summaries, source labels, and update counts",
     "retry": "Retry",
     "loading": "Loading topics…",
     "empty": "No recent topics yet. AI records them as work progresses.",

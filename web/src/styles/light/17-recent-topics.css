@@ -33,6 +33,14 @@ html[data-theme="light"] .recent-topics-seg-btn.is-active {
   color: #3730a3;
 }
 
+html[data-theme="light"] .recent-topics-summary-toggle {
+  color: rgba(51, 65, 85, 0.82);
+}
+
+html[data-theme="light"] .recent-topics-summary-toggle input[type="checkbox"] {
+  accent-color: #4f46e5;
+}
+
 html[data-theme="light"] .recent-topics-empty {
   color: rgba(71, 85, 105, 0.8);
 }
@@ -76,6 +84,10 @@ html[data-theme="light"] .recent-topic-title {
   color: #0f172a;
 }
 
+html[data-theme="light"] .recent-topic-pin-mark {
+  color: #4f46e5;
+}
+
 html[data-theme="light"] .recent-topic-time,
 html[data-theme="light"] .recent-topic-source {
   color: rgba(71, 85, 105, 0.85);
@@ -93,7 +105,12 @@ html[data-theme="light"] .recent-topic-badge {
 html[data-theme="light"] .recent-topic-action-btn {
   background: rgba(15, 23, 42, 0.04);
   border-color: rgba(15, 23, 42, 0.12);
-  color: rgba(51, 65, 85, 0.88);
+  color: rgba(51, 65, 85, 0.86);
+}
+
+html[data-theme="light"] .recent-topic-action-btn:hover {
+  background: rgba(15, 23, 42, 0.09);
+  color: #0f172a;
 }
 
 html[data-theme="light"] .recent-topic-action-btn.is-active {

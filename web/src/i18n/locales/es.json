@@ -8394,6 +8394,8 @@
     "title": "Temas recientes",
     "toggle": "Mostrar u ocultar temas recientes",
     "refresh": "Actualizar temas recientes",
+    "showSummary": "Resumen",
+    "showSummaryHint": "Mostrar resúmenes, origen y número de actualizaciones",
     "retry": "Reintentar",
     "loading": "Cargando temas…",
     "empty": "Aún no hay temas recientes. La IA los registra al avanzar.",

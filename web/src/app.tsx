@@ -181,7 +181,8 @@ import { WorkReportsView } from './components/WorkReportsView.js';
 import { setWorkReportsAuthScope } from './work-reports-store.js';
 import { RecentTopicsPanel, RecentTopicsToggleButton } from './components/RecentTopicsPanel.js';
 import { resolveActiveTopicSession, resolveRecentTopicJumpTarget } from './recent-topic-navigation.js';
-import { formatTopicMountQuote, type RecentTopicRecord } from '@shared/recent-topics.js';
+import { formatTopicMountQuote, RECENT_TOPICS_UPDATED_WS_TYPE, type RecentTopicRecord } from '@shared/recent-topics.js';
+import { invalidateRecentTopics, notifyRecentTopicsReconnect } from './recent-topics-store.js';
 import { requestDeliverableOpenRemote } from './deliverable-navigation.js';
 import {
   brainKey,
@@ -15811,10 +15812,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         notifyQuickDataUpdatedFromServer(msg.version);
         return;
       }
+      if (msg.type === RECENT_TOPICS_UPDATED_WS_TYPE) {
+        invalidateRecentTopics();
+        return;
+      }
       if (msg.type === 'session.event' && msg.event === 'connected' && msg.reason === 'socket_open') {
         const isReconnect = hasOpenedMainSocket;
         hasOpenedMainSocket = true;
         notifyQuickDataReconnect({ isReconnect });
+        notifyRecentTopicsReconnect({ isReconnect });
         if (isReconnect) {
           ws.requestAskResolvedSnapshot?.();
         }

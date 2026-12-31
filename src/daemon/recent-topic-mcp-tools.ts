@@ -13,10 +13,12 @@ import {
   type RecentTopicScope,
   type RecentTopicStatus,
 } from '../../shared/recent-topics.js';
+import { isHumanUserMessage } from '../../shared/chat-message-origin.js';
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
 import { sanitizeMcpErrorMessage } from '../../shared/mcp-error-sanitize.js';
 import type { McpRuntimeCaller } from './memory-mcp-caller.js';
 import type { TimelineEvent } from './timeline-event.js';
+import { withProjectionBusyRetry } from './timeline-projection-retry.js';
 import { timelineStore } from './timeline-store.js';
 import {
   recentTopicMcpDelete,
@@ -33,16 +35,17 @@ export interface RecentTopicMcpToolDeps {
   recordRecentTopic?: typeof recentTopicMcpRecord;
   listRecentTopics?: typeof recentTopicMcpList;
   deleteRecentTopic?: typeof recentTopicMcpDelete;
-  readTimelineTail?: (sessionName: string, limit: number) => TimelineEvent[];
+  readTimelineTail?: (sessionName: string, limit: number) => TimelineEvent[] | Promise<TimelineEvent[]>;
+  isUserTriggeredTurn?: () => boolean | null | Promise<boolean | null>;
 }
 
 const descriptions: Readonly<Record<RecentTopicMcpToolName, string>> = {
   [RECENT_TOPIC_MCP_TOOLS.RECORD]:
-    'Upsert recent topic (done/decided summary, not verbatim). Reuse topicId/topicKey for same thread; omit to create. Anchors auto-fill.',
+    'Human-only topic upsert; shift/merge.',
   [RECENT_TOPIC_MCP_TOOLS.LIST]:
     'List recent topics.',
   [RECENT_TOPIC_MCP_TOOLS.DELETE]:
-    'Delete recent topic by id.',
+    'Delete topic (human).',
 };
 
 const schemas: Record<RecentTopicMcpToolName, z.ZodTypeAny> = {
@@ -56,6 +59,8 @@ const schemas: Record<RecentTopicMcpToolName, z.ZodTypeAny> = {
     startEventTs: z.number().int().safe().nonnegative().optional(),
     endEventId: z.string().min(1).max(RECENT_TOPIC_LIMITS.MAX_EVENT_ID_CHARS).optional(),
     endEventTs: z.number().int().safe().nonnegative().optional(),
+    closePreviousActive: z.boolean().optional(),
+    mergeTopicIds: z.array(z.string().min(1).max(RECENT_TOPIC_LIMITS.MAX_ID_CHARS)).max(RECENT_TOPIC_LIMITS.MAX_MERGE_IDS).optional(),
   }),
   [RECENT_TOPIC_MCP_TOOLS.LIST]: z.strictObject({
     scope: z.enum(RECENT_TOPIC_SCOPE_LIST as [RecentTopicScope, ...RecentTopicScope[]]).optional(),
@@ -87,40 +92,64 @@ function tsArg(args: Record<string, unknown>, key: string): number | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 }
 
-function resolveTimelineAnchors(
+function userTriggerRequiredError(): ToolResult {
+  return {
+    status: 'error',
+    reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
+    code: RECENT_TOPIC_ERRORS.USER_TRIGGER_REQUIRED,
+    message: `${RECENT_TOPIC_ERRORS.USER_TRIGGER_REQUIRED}: recent topics may only be recorded or deleted during turns directly triggered by a human user message`,
+  };
+}
+
+function findLatestVisibleUserMessage(events: readonly TimelineEvent[]): TimelineEvent | null {
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const ev = events[i];
+    if (!ev || ev.hidden || ev.type !== 'user.message') continue;
+    return ev;
+  }
+  return null;
+}
+
+async function resolveTimelineAnchors(
   sessionName: string | null,
-  readTail: (sessionName: string, limit: number) => TimelineEvent[],
-): {
+  readTail: (sessionName: string, limit: number) => TimelineEvent[] | Promise<TimelineEvent[]>,
+  preloadedEvents?: TimelineEvent[],
+): Promise<{
   events: TimelineEvent[];
   latestUserEvent: TimelineEvent | null;
   latestVisibleEvent: TimelineEvent | null;
-} {
+}> {
   if (!sessionName) return { events: [], latestUserEvent: null, latestVisibleEvent: null };
   let events: TimelineEvent[];
-  try {
-    events = readTail(sessionName, 40);
-  } catch {
-    return { events: [], latestUserEvent: null, latestVisibleEvent: null };
+  if (preloadedEvents) {
+    events = preloadedEvents;
+  } else {
+    try {
+      events = await readTail(sessionName, 40);
+    } catch {
+      return { events: [], latestUserEvent: null, latestVisibleEvent: null };
+    }
   }
   let latestUserEvent: TimelineEvent | null = null;
   let latestVisibleEvent: TimelineEvent | null = null;
-  let latestAnyEvent: TimelineEvent | null = null;
   for (let i = events.length - 1; i >= 0; i -= 1) {
     const ev = events[i];
     if (!ev || ev.hidden) continue;
     const id = typeof ev.eventId === 'string' ? ev.eventId.trim() : '';
     if (!id) continue;
-    if (!latestAnyEvent) latestAnyEvent = ev;
-    if (ev.type === 'user.message' || ev.type === 'assistant.text') {
+    if (ev.type === 'user.message') {
+      if (!isHumanUserMessage(ev)) continue;
+      if (!latestUserEvent) latestUserEvent = ev;
       if (!latestVisibleEvent) latestVisibleEvent = ev;
-      if (ev.type === 'user.message' && !latestUserEvent) latestUserEvent = ev;
-      if (latestVisibleEvent && latestUserEvent) break;
+    } else if (ev.type === 'assistant.text') {
+      if (!latestVisibleEvent) latestVisibleEvent = ev;
     }
+    if (latestVisibleEvent && latestUserEvent) break;
   }
   return {
     events,
-    latestUserEvent: latestUserEvent ?? latestVisibleEvent ?? latestAnyEvent,
-    latestVisibleEvent: latestVisibleEvent ?? latestAnyEvent,
+    latestUserEvent,
+    latestVisibleEvent: latestVisibleEvent ?? latestUserEvent,
   };
 }
 
@@ -142,12 +171,42 @@ export function createRecentTopicMcpToolHandlers(
   const recordFn = deps.recordRecentTopic ?? recentTopicMcpRecord;
   const listFn = deps.listRecentTopics ?? recentTopicMcpList;
   const deleteFn = deps.deleteRecentTopic ?? recentTopicMcpDelete;
-  const readTail = deps.readTimelineTail ?? ((sessionName: string, limit: number) => (
-    timelineStore.read(sessionName, { limit, maxRawLines: 200 })
+  const readTail = deps.readTimelineTail ?? (async (sessionName: string, limit: number) => (
+    withProjectionBusyRetry(() => timelineStore.readByTypesPreferred(sessionName, ['user.message', 'assistant.text'], { limit }))
   ));
+
+  const requireHumanUserTriggeredTurn = async (): Promise<{ allowed: true; preloadedEvents?: TimelineEvent[] } | { allowed: false; error: ToolResult }> => {
+    const sessionName = caller.sessionName?.trim() || '';
+    if (!sessionName) {
+      return { allowed: false, error: userTriggerRequiredError() };
+    }
+    if (deps.isUserTriggeredTurn) {
+      try {
+        const live = await deps.isUserTriggeredTurn();
+        if (live === false) return { allowed: false, error: userTriggerRequiredError() };
+        if (live === true) return { allowed: true };
+      } catch {
+        // Fall through to SQLite timeline fallback on transient hook unavailability.
+      }
+    }
+    let events: TimelineEvent[];
+    try {
+      events = await readTail(sessionName, 40);
+    } catch {
+      return { allowed: false, error: userTriggerRequiredError() };
+    }
+    const latestUser = findLatestVisibleUserMessage(events);
+    if (!latestUser || !isHumanUserMessage(latestUser)) {
+      return { allowed: false, error: userTriggerRequiredError() };
+    }
+    return { allowed: true, preloadedEvents: events };
+  };
 
   const handlers: Record<RecentTopicMcpToolName, ToolHandler> = {
     [RECENT_TOPIC_MCP_TOOLS.RECORD]: async (input) => {
+      const gate = await requireHumanUserTriggeredTurn();
+      if (!gate.allowed) return gate.error;
+
       const args = asRecord(input);
       const topicId = textArg(args, 'topicId');
       const topicKey = textArg(args, 'topicKey');
@@ -156,6 +215,26 @@ export function createRecentTopicMcpToolHandlers(
       if (args.title !== undefined && !title) return validation('title must be non-empty');
       if (!title && !hasExistingTarget) {
         return validation('title is required when creating a topic');
+      }
+
+      const closePreviousActive = args.closePreviousActive === true ? true : undefined;
+      let mergeTopicIds: string[] | undefined;
+      if (args.mergeTopicIds !== undefined) {
+        if (!Array.isArray(args.mergeTopicIds) || args.mergeTopicIds.length > RECENT_TOPIC_LIMITS.MAX_MERGE_IDS) {
+          return validation(`mergeTopicIds must be an array of at most ${RECENT_TOPIC_LIMITS.MAX_MERGE_IDS} ids`);
+        }
+        const cleaned: string[] = [];
+        const seen = new Set<string>();
+        for (const item of args.mergeTopicIds) {
+          const id = typeof item === 'string' ? item.trim() : '';
+          if (!id || id.length > RECENT_TOPIC_LIMITS.MAX_ID_CHARS) {
+            return validation('mergeTopicIds entries must be non-empty strings');
+          }
+          if (seen.has(id)) continue;
+          seen.add(id);
+          cleaned.push(id);
+        }
+        if (cleaned.length > 0) mergeTopicIds = cleaned;
       }
 
       const explicitStartId = textArg(args, 'startEventId');
@@ -170,7 +249,7 @@ export function createRecentTopicMcpToolHandlers(
         || (explicitEndId && explicitEndTs === undefined),
       );
       const anchors = needsTail
-        ? resolveTimelineAnchors(caller.sessionName, readTail)
+        ? await resolveTimelineAnchors(caller.sessionName, readTail, gate.preloadedEvents)
         : { events: [], latestUserEvent: null, latestVisibleEvent: null };
 
       const now = Date.now();
@@ -234,6 +313,8 @@ export function createRecentTopicMcpToolHandlers(
         ...(defaultStartEventTs !== undefined ? { defaultStartEventTs } : {}),
         ...(defaultEndEventId !== undefined ? { defaultEndEventId } : {}),
         ...(defaultEndEventTs !== undefined ? { defaultEndEventTs } : {}),
+        ...(closePreviousActive ? { closePreviousActive } : {}),
+        ...(mergeTopicIds ? { mergeTopicIds } : {}),
       }, options) as unknown as ToolResult;
     },
     [RECENT_TOPIC_MCP_TOOLS.LIST]: async (input) => {
@@ -255,6 +336,8 @@ export function createRecentTopicMcpToolHandlers(
       }, options) as unknown as ToolResult;
     },
     [RECENT_TOPIC_MCP_TOOLS.DELETE]: async (input) => {
+      const gate = await requireHumanUserTriggeredTurn();
+      if (!gate.allowed) return gate.error;
       const id = textArg(asRecord(input), 'id');
       if (!id) return validation('id is required');
       return await deleteFn(id, options) as unknown as ToolResult;

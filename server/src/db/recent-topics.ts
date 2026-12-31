@@ -58,6 +58,7 @@ function toTopicRecord(row: RecentTopicRow): RecentTopicRecord {
     serverId: row.server_id,
     serverName: row.server_name,
     sessionName: row.session_name,
+    subSessionLabel: null,
     mainSessionName: row.session_name,
     mainSessionLabel: null,
     projectName: row.project_name,
@@ -172,15 +173,19 @@ async function enrichRecentTopicsMetadata(
       .filter((s): s is string => Boolean(s)),
   ));
   const parentBySubKey = new Map<string, string>();
+  const subLabelByKey = new Map<string, string>();
   if (subIds.length > 0) {
     try {
-      const subRows = await db.query<{ id: string; server_id: string; parent_session: string | null }>(
-        'SELECT id, server_id, parent_session FROM sub_sessions WHERE server_id = ANY($1::text[]) AND id = ANY($2::text[])',
+      const subRows = await db.query<{ id: string; server_id: string; parent_session: string | null; label?: string | null }>(
+        'SELECT id, server_id, parent_session, label FROM sub_sessions WHERE server_id = ANY($1::text[]) AND id = ANY($2::text[])',
         [serverIds, subIds],
       );
       for (const row of subRows) {
         if (row.parent_session?.trim()) {
           parentBySubKey.set(`${row.server_id}\u0000${row.id}`, row.parent_session.trim());
+        }
+        if (row.label?.trim()) {
+          subLabelByKey.set(`${row.server_id}\u0000${row.id}`, row.label.trim());
         }
       }
     } catch {
@@ -222,10 +227,15 @@ async function enrichRecentTopicsMetadata(
   return items.map((it) => {
     const serverName = (it.serverId ? serverNameById.get(it.serverId) : undefined) ?? it.serverName;
     let mainSessionName = it.sessionName;
+    let subSessionLabel: string | null = null;
     if (it.serverId && it.sessionName && (isSubSessionName(it.sessionName) || BARE_SUB_SESSION_ID_RE.test(it.sessionName))) {
       const subId = extractSubSessionId(it.sessionName);
-      const parent = subId ? parentBySubKey.get(`${it.serverId}\u0000${subId}`) : undefined;
-      if (parent) mainSessionName = parent;
+      if (subId) {
+        const key = `${it.serverId}\u0000${subId}`;
+        const parent = parentBySubKey.get(key);
+        if (parent) mainSessionName = parent;
+        subSessionLabel = subLabelByKey.get(key) ?? null;
+      }
     }
     const mainSessionLabel = (it.serverId && mainSessionName)
       ? (sessionLabelByKey.get(`${it.serverId}\u0000${mainSessionName}`) ?? null)
@@ -233,6 +243,7 @@ async function enrichRecentTopicsMetadata(
     return {
       ...it,
       serverName: serverName ?? null,
+      subSessionLabel,
       mainSessionName: mainSessionName ?? null,
       mainSessionLabel,
     };
@@ -324,6 +335,117 @@ function buildUpdateAnchorFields(
   return { startEventId, startEventTs, endEventId, endEventTs };
 }
 
+function normalizeMergeTopicIds(raw: readonly string[] | undefined):
+  | { ok: true; ids: string[] }
+  | { ok: false; message: string } {
+  if (raw === undefined) return { ok: true, ids: [] };
+  if (!Array.isArray(raw)) return { ok: false, message: 'mergeTopicIds must be an array' };
+  if (raw.length > RECENT_TOPIC_LIMITS.MAX_MERGE_IDS) {
+    return { ok: false, message: `mergeTopicIds cannot exceed ${RECENT_TOPIC_LIMITS.MAX_MERGE_IDS} entries` };
+  }
+  const seen = new Set<string>();
+  const ids: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') return { ok: false, message: 'mergeTopicIds entries must be strings' };
+    const trimmed = item.trim();
+    if (!trimmed || trimmed.length > RECENT_TOPIC_LIMITS.MAX_ID_CHARS) {
+      return { ok: false, message: 'invalid mergeTopicIds entry' };
+    }
+    if (seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    ids.push(trimmed);
+  }
+  return { ok: true, ids };
+}
+
+async function lockAndValidateMergeRows(
+  tx: Database,
+  params: {
+    candidateIds: readonly string[];
+    excludeId?: string;
+    userId: string;
+    targetServerId: string | null;
+    targetSessionName: string | null;
+    restrictServerId?: string;
+    restrictSessionName?: string;
+  },
+): Promise<{ ok: true; rows: RecentTopicRow[] } | { ok: false; status: 'forbidden' }> {
+  const filtered = params.candidateIds
+    .filter((id) => id !== params.excludeId)
+    .sort();
+  if (filtered.length === 0) return { ok: true, rows: [] };
+  const rows = await tx.query<RecentTopicRow>(
+    `SELECT ${RECENT_TOPIC_COLUMNS}
+       FROM recent_topics
+      WHERE id = ANY($1::text[])
+      ORDER BY id ASC
+      FOR UPDATE`,
+    [filtered],
+  );
+  for (const row of rows) {
+    if (row.user_id !== params.userId) return { ok: false, status: 'forbidden' };
+    if (!isWithinParticipantScope(row, params.restrictServerId, params.restrictSessionName)) {
+      return { ok: false, status: 'forbidden' };
+    }
+    if (
+      (row.server_id ?? null) !== (params.targetServerId ?? null)
+      || (row.session_name ?? null) !== (params.targetSessionName ?? null)
+    ) {
+      return { ok: false, status: 'forbidden' };
+    }
+  }
+  return { ok: true, rows };
+}
+
+function pickEarliestStartAnchor(
+  base: { startEventId: string | null; startEventTs: number | null },
+  mergedRows: readonly RecentTopicRow[],
+): { startEventId: string | null; startEventTs: number | null } {
+  let bestId = base.startEventId;
+  let bestTs = base.startEventTs;
+  for (const row of mergedRows) {
+    const candId = row.start_event_id;
+    const candTs = toNullableNumber(row.start_event_ts);
+    if (candTs !== null && (bestTs === null || candTs < bestTs)) {
+      bestTs = candTs;
+      bestId = candId;
+    } else if (bestTs === null && !bestId && candId) {
+      bestId = candId;
+    }
+  }
+  return { startEventId: bestId, startEventTs: bestTs };
+}
+
+async function closePriorActiveTopicsInSession(
+  tx: Database,
+  params: {
+    userId: string;
+    serverId: string | null;
+    sessionName: string | null;
+    excludeId: string;
+  },
+): Promise<void> {
+  if (!params.serverId || !params.sessionName) return;
+  await tx.execute(
+    `UPDATE recent_topics
+        SET status = $5
+      WHERE user_id = $1
+        AND server_id = $2
+        AND session_name = $3
+        AND status = $6
+        AND archived = FALSE
+        AND id <> $4`,
+    [
+      params.userId,
+      params.serverId,
+      params.sessionName,
+      params.excludeId,
+      RECENT_TOPIC_STATUSES.DONE,
+      RECENT_TOPIC_STATUSES.ACTIVE,
+    ],
+  );
+}
+
 export async function recordRecentTopic(
   db: Database,
   params: {
@@ -339,6 +461,12 @@ export async function recordRecentTopic(
   const now = params.now ?? Date.now();
   const topicId = input.topicId?.trim() || undefined;
   const topicKey = input.topicKey?.trim() || undefined;
+  const mergeValidation = normalizeMergeTopicIds(input.mergeTopicIds);
+  if (!mergeValidation.ok) {
+    return { status: 'invalid', message: mergeValidation.message };
+  }
+  const mergeCandidateIds = mergeValidation.ids;
+  const closePreviousActive = input.closePreviousActive === true;
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
@@ -399,11 +527,26 @@ export async function recordRecentTopic(
             return { status: 'invalid', message: 'cannot attach anchors from a different origin session' };
           }
 
+          const mergeCheck = await lockAndValidateMergeRows(tx, {
+            candidateIds: mergeCandidateIds,
+            excludeId: existing.id,
+            userId,
+            targetServerId: existing.server_id,
+            targetSessionName: existing.session_name,
+            restrictServerId,
+            restrictSessionName,
+          });
+          if (!mergeCheck.ok) return { status: mergeCheck.status };
+          const mergedRows = mergeCheck.rows;
+
           const anchors = buildUpdateAnchorFields(existing, input, sameOrigin);
+          const mergedStart = pickEarliestStartAnchor(anchors, mergedRows);
+          const mergedTurnSum = mergedRows.reduce((sum, r) => sum + Math.max(1, Number(r.turn_count ?? 1)), 0);
           const nextTitle = input.title?.trim() || existing.title;
           const nextSummary = input.summary !== undefined ? input.summary.trim() : existing.summary;
           const nextStatus = input.status ?? existing.status;
-          const nextPinned = input.pinned !== undefined ? input.pinned : Boolean(existing.pinned);
+          const nextPinned = (input.pinned !== undefined ? input.pinned : Boolean(existing.pinned))
+            || mergedRows.some((r) => Boolean(r.pinned));
           const nextArchived = input.archived !== undefined ? input.archived : Boolean(existing.archived);
           const nextServerName = input.serverName !== undefined ? (input.serverName ?? null) : existing.server_name;
           const nextProjectName = input.projectName !== undefined ? (input.projectName ?? null) : existing.project_name;
@@ -418,7 +561,7 @@ export async function recordRecentTopic(
                     start_event_ts = $7,
                     end_event_id = $8,
                     end_event_ts = $9,
-                    turn_count = turn_count + 1,
+                    turn_count = turn_count + 1 + $16,
                     pinned = $10,
                     archived = $11,
                     server_name = $12,
@@ -433,8 +576,8 @@ export async function recordRecentTopic(
               nextTitle,
               nextSummary,
               nextStatus,
-              anchors.startEventId,
-              anchors.startEventTs,
+              mergedStart.startEventId,
+              mergedStart.startEventTs,
               anchors.endEventId,
               anchors.endEventTs,
               nextPinned,
@@ -443,9 +586,24 @@ export async function recordRecentTopic(
               nextProjectName,
               nextProjectDir,
               now,
+              mergedTurnSum,
             ],
           );
           if (!updated) return { status: 'not_found' };
+          if (mergedRows.length > 0) {
+            await tx.execute(
+              'DELETE FROM recent_topics WHERE id = ANY($1::text[]) AND user_id = $2',
+              [mergedRows.map((r) => r.id), userId],
+            );
+          }
+          if (closePreviousActive) {
+            await closePriorActiveTopicsInSession(tx, {
+              userId,
+              serverId: updated.server_id,
+              sessionName: updated.session_name,
+              excludeId: updated.id,
+            });
+          }
           const [enriched] = await enrichRecentTopicsMetadata(tx, [toTopicRecord(updated)]);
           return { status: 'ok', topic: enriched!, created: false };
         }
@@ -496,6 +654,21 @@ export async function recordRecentTopic(
               : (input.defaultEndEventTs ?? startEventTs ?? now)));
 
         const id = `rtop_${randomUUID().replace(/-/g, '').slice(0, 20)}`;
+        const mergeCheck = await lockAndValidateMergeRows(tx, {
+          candidateIds: mergeCandidateIds,
+          excludeId: id,
+          userId,
+          targetServerId: createServerId,
+          targetSessionName: createSessionName,
+          restrictServerId,
+          restrictSessionName,
+        });
+        if (!mergeCheck.ok) return { status: mergeCheck.status };
+        const mergedRows = mergeCheck.rows;
+        const mergedStart = pickEarliestStartAnchor({ startEventId, startEventTs }, mergedRows);
+        const mergedTurnCount = 1 + mergedRows.reduce((sum, r) => sum + Math.max(1, Number(r.turn_count ?? 1)), 0);
+        const mergedPinned = Boolean(input.pinned) || mergedRows.some((r) => Boolean(r.pinned));
+
         const inserted = await tx.queryOne<RecentTopicRow>(
           `INSERT INTO recent_topics (
              id, user_id, server_id, server_name, session_name, project_name, project_dir,
@@ -505,7 +678,7 @@ export async function recordRecentTopic(
            VALUES (
              $1, $2, $3, $4, $5, $6, $7,
              $8, $9, $10, $11, $12, $13,
-             $14, $15, 1, $16, $17, $18, $18
+             $14, $15, $19, $16, $17, $18, $18
            )
            RETURNING ${RECENT_TOPIC_COLUMNS}`,
           [
@@ -520,16 +693,31 @@ export async function recordRecentTopic(
             title,
             input.summary?.trim() ?? '',
             input.status ?? RECENT_TOPIC_STATUSES.ACTIVE,
-            startEventId,
-            startEventTs,
+            mergedStart.startEventId,
+            mergedStart.startEventTs,
             endEventId,
             endEventTs,
-            Boolean(input.pinned),
+            mergedPinned,
             Boolean(input.archived),
             now,
+            mergedTurnCount,
           ],
         );
         if (!inserted) return { status: 'invalid', message: 'failed to create topic' };
+        if (mergedRows.length > 0) {
+          await tx.execute(
+            'DELETE FROM recent_topics WHERE id = ANY($1::text[]) AND user_id = $2',
+            [mergedRows.map((r) => r.id), userId],
+          );
+        }
+        if (closePreviousActive) {
+          await closePriorActiveTopicsInSession(tx, {
+            userId,
+            serverId: inserted.server_id,
+            sessionName: inserted.session_name,
+            excludeId: inserted.id,
+          });
+        }
         const [enriched] = await enrichRecentTopicsMetadata(tx, [toTopicRecord(inserted)]);
         return { status: 'ok', topic: enriched!, created: true };
       });

@@ -661,6 +661,7 @@ export function createMemoryMcpServer(
     ...(toolDeps.aliasClientOptions ? { aliasClientOptions: toolDeps.aliasClientOptions } : {}),
     ...(toolDeps.voiceHotwordsClientOptions ? { voiceHotwordsClientOptions: toolDeps.voiceHotwordsClientOptions } : {}),
     ...(Object.keys(sharedAuthorityOptions).length > 0 ? { clientOptions: sharedAuthorityOptions } : {}),
+    ...(toolDeps.recentTopicUserTriggeredTurn ? { isUserTriggeredTurn: toolDeps.recentTopicUserTriggeredTurn } : {}),
     ...exactStoreToolDeps,
     ...(Object.keys(mergedWorkReportClientOptions).length > 0
       ? { workReportClientOptions: mergedWorkReportClientOptions }
@@ -956,6 +957,16 @@ export function mergeDefaultToolDeps(
     },
     pairTitleTurn: toolDeps.pairTitleTurn ?? (postSharedMachineAuthorityHook
       ? () => resolveTaskPairTitleTurn({ postAuthorityHook: postSharedMachineAuthorityHook, sessionName: caller.sessionName! })
+      : undefined),
+    recentTopicUserTriggeredTurn: toolDeps.recentTopicUserTriggeredTurn ?? (postSharedMachineAuthorityHook
+      ? async () => {
+          try {
+            const answer = await postSharedMachineAuthorityHook();
+            return typeof answer.userTriggeredTurn === 'boolean' ? answer.userTriggeredTurn : null;
+          } catch {
+            return null;
+          }
+        }
       : undefined),
     participantTurnRequired: toolDeps.participantTurnRequired
       ?? (postSharedMachineAuthorityHook ? participantTurnFromAuthorityHook(postSharedMachineAuthorityHook) : undefined),

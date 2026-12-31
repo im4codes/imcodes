@@ -32,6 +32,7 @@ import { fallbackReadableSessionDisplay, pickReadableSessionDisplay } from '@sha
 import { parseSyncedPreference, type SyncedPreferencePayload } from '@shared/synced-preference.js';
 import { formatLabel } from './format-label.js';
 import { notifyQuickDataReconnect, notifyQuickDataUpdatedFromServer } from './stores/quick-data-sync.js';
+import { invalidateRecentTopics, notifyRecentTopicsReconnect } from './recent-topics-store.js';
 import { ApiError, apiFetch, closeServerTaskPair, getApiBaseUrl, getUserPref, saveUserPref, sendSessionViaHttp } from './api.js';
 import { isNative } from './native.js';
 import { isPcAppDesktop } from './native-platform.js';
@@ -1843,6 +1844,7 @@ export class GlobalTaskModeStore {
       this.wsFilterSentForRevision = false;
       this.setState({ connected: true, connecting: false, error: null });
       notifyQuickDataReconnect({ isReconnect });
+      notifyRecentTopicsReconnect({ isReconnect });
       this.syncFilterWithFallback();
       for (const [docId, entries] of this.cloudDocSubscriptions.entries()) {
         const preferred = this.pickPreferredCloudDocEntry(entries);
@@ -2356,6 +2358,11 @@ export class GlobalTaskModeStore {
 
     if (frame.type === GLOBAL_TASK_MODE_MSG.QUICK_DATA_UPDATED) {
       notifyQuickDataUpdatedFromServer(frame.version);
+      return;
+    }
+
+    if (frame.type === GLOBAL_TASK_MODE_MSG.RECENT_TOPICS_UPDATED) {
+      invalidateRecentTopics();
       return;
     }
 

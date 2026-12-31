@@ -8394,6 +8394,8 @@
     "title": "最近話題",
     "toggle": "顯示/隱藏最近話題",
     "refresh": "重新整理最近話題",
+    "showSummary": "摘要",
+    "showSummaryHint": "顯示話題摘要、來源標籤與更新次數",
     "retry": "重試",
     "loading": "載入話題中…",
     "empty": "尚無最近話題，AI 會在推進工作時自動記錄。",

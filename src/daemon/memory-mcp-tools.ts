@@ -544,6 +544,8 @@ export interface MemoryMcpToolDeps {
   executionPoolTurnAccess?: () => Promise<import('./execution-pool-mcp-tools.js').ExecutionPoolTurnAccess>;
   /** Legacy injection seam; Pair visibility no longer depends on separate title authority. */
   pairTitleTurn?: () => Promise<TaskPairTitleTurn>;
+  /** Live human-user-triggered turn check forwarded to Recent Topics MCP tools. */
+  recentTopicUserTriggeredTurn?: () => Promise<boolean | null> | boolean | null;
   /** MCP child only: hand legacy supervision tool calls to the daemon (pairs engine). */
   legacyToolForwarder?: import('./task-pairs/legacy-tools.js').TaskPairLegacyToolForwarder;
   /** Production stdio seam: execute execution_pool_get/set in the daemon process so pools update synchronously. */

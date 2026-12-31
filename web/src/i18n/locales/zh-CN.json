@@ -8394,6 +8394,8 @@
     "title": "最近话题",
     "toggle": "显示/隐藏最近话题",
     "refresh": "刷新最近话题",
+    "showSummary": "摘要",
+    "showSummaryHint": "显示话题摘要、来源标签与更新次数",
     "retry": "重试",
     "loading": "加载话题中…",
     "empty": "暂无最近话题，AI 会在推进工作时自动记录。",

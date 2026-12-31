@@ -35,6 +35,7 @@ import {
   isChatMessageOrigin,
   type ChatMessageOrigin,
 } from '../../shared/chat-message-origin.js';
+import { isUserTriggeredTurnEntry } from '../daemon/session-user-trigger-state.js';
 import {
   buildTargetMachinePreamble,
   extractTargetMachineNodeIdFromPreamble,
@@ -1244,10 +1245,29 @@ export class TransportSessionRuntime implements SessionRuntime {
     dispatchId: number | null;
     turn: unknown;
     entries: Array<
-      Pick<PendingTransportMessage, 'sharedActor' | 'sharedMachineAuthority' | 'ownerMachineAuthority' | 'authorityIssueSeq'>
+      Partial<Pick<
+        PendingTransportMessage,
+        | 'sharedActor'
+        | 'sharedMachineAuthority'
+        | 'ownerMachineAuthority'
+        | 'authorityIssueSeq'
+        | 'clientMessageId'
+        | 'text'
+        | 'messageOrigin'
+        | 'peerAudit'
+        | 'delegationReply'
+        | 'supervisionReference'
+        | 'commandMode'
+        | 'askQuestionAutoNudge'
+        | 'askAnswer'
+        | 'askAsyncAnswer'
+        | 'askDeferredInternal'
+      >>
       & { _inPlaceToken?: symbol }
     >;
   } | null = null;
+  /** Last dispatched turn's human-user-triggered status (preserved across turn completion/errors). */
+  private _lastTurnUserTriggered: boolean | null = null;
   /** Last single-message turn that reached provider completion. Consumed by
    * the authoritative idle projection; never inferred from timeline order. */
   private _lastCompletedTurn: PeerAuditCompletedTurnEvidence | null = null;
@@ -1535,6 +1555,10 @@ export class TransportSessionRuntime implements SessionRuntime {
           && completedEntries.every(isEligibleInteractiveAskGuardEntry)
           && !this._activeTurnSawIneligibleAppend
           && !this.requiresSharedMachineAuthority();
+        const activeUserTriggered = this.isCurrentTurnUserTriggered();
+        if (activeUserTriggered !== null) {
+          this._lastTurnUserTriggered = activeUserTriggered;
+        }
         this._activeTurnSawIneligibleAppend = false;
         const sawAskQuestionTool = this._turnSawAskQuestionTool;
         this.clearTurnAskQuestionState();
@@ -2385,6 +2409,34 @@ export class TransportSessionRuntime implements SessionRuntime {
 
   getTurnOriginSummary(): SdkTurnOriginSummary {
     return summarizeSdkTurnOrigins(this.turnOriginEntries());
+  }
+
+  /**
+   * Whether the active turn (or, when idle, the most recently dispatched turn)
+   * contains at least one real human-user-triggered entry. Returns `null` only
+   * before any turn has ever been dispatched on this runtime instance.
+   */
+  isCurrentTurnUserTriggered(): boolean | null {
+    const entries = this.turnOriginEntries() as Array<
+      Partial<Pick<
+        PendingTransportMessage,
+        | 'clientMessageId'
+        | 'text'
+        | 'messageOrigin'
+        | 'peerAudit'
+        | 'delegationReply'
+        | 'supervisionReference'
+        | 'commandMode'
+        | 'askQuestionAutoNudge'
+        | 'askAnswer'
+        | 'askAsyncAnswer'
+        | 'askDeferredInternal'
+      >>
+    >;
+    if (entries.length > 0) {
+      return entries.some(isUserTriggeredTurnEntry);
+    }
+    return this._lastTurnUserTriggered;
   }
 
   /**
@@ -5659,10 +5711,24 @@ export class TransportSessionRuntime implements SessionRuntime {
             ...(entry.sharedMachineAuthority ? { sharedMachineAuthority: entry.sharedMachineAuthority } : {}),
             ...(entry.ownerMachineAuthority ? { ownerMachineAuthority: entry.ownerMachineAuthority } : {}),
             ...(typeof entry.authorityIssueSeq === 'number' ? { authorityIssueSeq: entry.authorityIssueSeq } : {}),
+            ...(entry.clientMessageId ? { clientMessageId: entry.clientMessageId } : {}),
+            ...(typeof entry.text === 'string' ? { text: entry.text } : {}),
+            ...(entry.messageOrigin ? { messageOrigin: entry.messageOrigin } : {}),
+            ...(entry.peerAudit ? { peerAudit: entry.peerAudit } : {}),
+            ...(entry.delegationReply ? { delegationReply: entry.delegationReply } : {}),
+            ...(entry.supervisionReference ? { supervisionReference: entry.supervisionReference } : {}),
+            ...(entry.commandMode ? { commandMode: entry.commandMode } : {}),
+            ...(entry.askQuestionAutoNudge ? { askQuestionAutoNudge: entry.askQuestionAutoNudge } : {}),
+            ...(entry.askAnswer ? { askAnswer: entry.askAnswer } : {}),
+            ...(entry.askAsyncAnswer ? { askAsyncAnswer: entry.askAsyncAnswer } : {}),
+            ...(entry.askDeferredInternal ? { askDeferredInternal: entry.askDeferredInternal } : {}),
           })),
         ],
       };
       this.notifyTurnAdmitted();
+      if (selected.some(isUserTriggeredTurnEntry)) {
+        this._lastTurnUserTriggered = true;
+      }
       appendHostActivity?.commit();
       this.commitWakeupCoverages(selected);
     }
@@ -7593,6 +7659,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       text: message,
       ...(attachments?.length ? { attachments } : {}),
     }]).map((entry) => ({ ...entry }));
+    this._lastTurnUserTriggered = this._activeDispatchEntries.some(isUserTriggeredTurnEntry);
     try {
       quickCollabMirrorHooks?.onTurnBound?.(
         this.sessionKey,
