@@ -4,6 +4,7 @@ pub mod android;
 pub mod ios;
 pub mod ios_coredevice;
 pub mod ios_macos_native_tunnel;
+pub mod ios_mdns;
 pub mod ios_remote_pairing;
 pub mod ios_wifi_discovery;
 pub mod orientation;

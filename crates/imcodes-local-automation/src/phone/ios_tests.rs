@@ -168,4 +168,80 @@ async fn wifi_cache_and_eviction_are_isolated_per_device() {
     backend.invalidate_wifi_state("udid-1").await;
     assert_eq!(backend.cached_wifi_endpoint("udid-1"), None);
     assert_eq!(backend.cached_wifi_endpoint("udid-2"), Some(ep2));
+
+    // Live SRV port is tracked alongside endpoint.
+    backend.cache_wifi_endpoint_with_port("udid-3", ep1, 51234);
+    assert_eq!(backend.cached_wifi_endpoint_with_port("udid-3"), Some((ep1, 51234)));
+}
+
+#[tokio::test]
+async fn persisted_paired_device_lists_as_unreachable_and_resolves_non_default_port_without_usbmuxd() {
+    use crate::phone::ios_remote_pairing::{
+        save_paired_device_meta, save_pairing_file, PairedIosDeviceMeta,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let backend = IosBackend::with_data_dir(dir.path().to_path_buf());
+    let udid = "00008140-001148123CC08099";
+    let mut rp = RpPairingFile::generate("IM.codes-win-test");
+    rp.alt_irk = Some(vec![0x33u8; 16]);
+    save_pairing_file(dir.path(), udid, &rp).unwrap();
+
+    // Pick a closed local port so the sleeping device appears as wifi_unreachable with persisted name.
+    let closed_port = {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().port()
+    };
+    save_paired_device_meta(
+        dir.path(),
+        &PairedIosDeviceMeta {
+            udid: udid.to_string(),
+            device_name: Some("Sleeping Win iPhone".to_string()),
+            model: Some("iPhone17,3".to_string()),
+            last_ip: Some("127.0.0.1".to_string()),
+            last_port: Some(closed_port),
+            mdns_hostnames: Vec::new(),
+            updated_at_ms: 1,
+        },
+    )
+    .unwrap();
+
+    let listed = backend.list_devices().await.unwrap();
+    let entry = listed.iter().find(|d| d.id == udid).expect("persisted device must be listed");
+    assert_eq!(entry.name, "Sleeping Win iPhone");
+    assert!(!entry.connected);
+    assert_eq!(entry.status.as_deref(), Some("wifi_unreachable"));
+    assert_eq!(entry.capabilities, vec!["wifi".to_string()]);
+
+    // Open a listener on a non-default SRV port -> resolve_device finds it directly without usbmuxd/devicectl.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let live_port = listener.local_addr().unwrap().port();
+    save_paired_device_meta(
+        dir.path(),
+        &PairedIosDeviceMeta {
+            udid: udid.to_string(),
+            device_name: Some("Sleeping Win iPhone".to_string()),
+            model: Some("iPhone17,3".to_string()),
+            last_ip: Some("127.0.0.1".to_string()),
+            last_port: Some(live_port),
+            mdns_hostnames: Vec::new(),
+            updated_at_ms: 2,
+        },
+    )
+    .unwrap();
+
+    match backend.resolve_device(udid).await.expect("persisted live device must resolve") {
+        ResolvedIosDevice::Wifi {
+            endpoint,
+            rp_port,
+            ports,
+            ..
+        } => {
+            assert_eq!(endpoint.addr, IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)));
+            assert_eq!(rp_port, live_port);
+            assert!(ports.rp_49152);
+        }
+        ResolvedIosDevice::Usb(_) => panic!("expected Wi-Fi resolution"),
+    }
+    drop(listener);
 }

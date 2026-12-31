@@ -386,12 +386,16 @@ pub async fn probe_tcp_lockdownd(ep: WifiEndpoint) -> bool {
     )
 }
 
-pub async fn probe_wifi_ports(ep: WifiEndpoint) -> WifiPortProbe {
-    let rp_addr = ep.socket_addr(DEFAULT_REMOTE_PAIRING_PORT);
+pub async fn probe_wifi_ports_with_port(ep: WifiEndpoint, rp_port: u16) -> WifiPortProbe {
+    let rp_addr = ep.socket_addr(rp_port);
     let (rp_49152, lockdown_62078) =
         tokio::join!(probe_tcp_remote_pairing(rp_addr), probe_tcp_lockdownd(ep));
     WifiPortProbe {
         rp_49152,
         lockdown_62078,
     }
+}
+
+pub async fn probe_wifi_ports(ep: WifiEndpoint) -> WifiPortProbe {
+    probe_wifi_ports_with_port(ep, DEFAULT_REMOTE_PAIRING_PORT).await
 }

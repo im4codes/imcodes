@@ -27,6 +27,7 @@ uuid = { version = "1", features = ["v4"] }
 ring = "0.17"
 futures = "0.3"
 btleplug = "0.13.7"
+mdns-sd = { version = "0.23.1", default-features = false }
 idevice = { version = "0.1.69", default-features = false, features = ["ring", "tcp", "remote_pairing", "usbmuxd", "diagnostics_relay", "screenshotr", "dvt", "rsd", "xpc", "core_device", "core_device_proxy", "tunnel_tcp_stack", "display_stream", "wda"] }
 
 [target.'cfg(unix)'.dependencies]

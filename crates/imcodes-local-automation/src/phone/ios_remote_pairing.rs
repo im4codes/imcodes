@@ -10,6 +10,11 @@
 //!   1. USB pinless `RemotePairingLockdownService` (`com.apple.dt.remotepairingdeviced.lockdown`), OR
 //!   2. Zero-USB iOS 27 device-initiated `PairableHost` (`_remotepairing-pairable-host._tcp.local.`).
 
+use crate::phone::ios_mdns::{
+    browse_remotepairing_services, normalize_ip_addr, resolve_remotepairing_port_for_addr,
+    MdnsPairableHostAdvertiser, DEFAULT_MDNS_BROWSE_TIMEOUT,
+};
+use crate::phone::ios_wifi_discovery::extract_mdns_hostnames;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use idevice::provider::UsbmuxdProvider;
@@ -17,7 +22,7 @@ use idevice::remote_pairing::errors::RemotePairingError;
 use idevice::remote_pairing::tunnel::connect_tls_psk_tunnel_native;
 use idevice::remote_pairing::{
     PairableHost, PairableHostInfo, RemotePairingClient, RemotePairingLockdownService,
-    RpPairingFile, RpPairingSocket, PAIRABLE_HOST_SERVICE_TYPE,
+    RpPairingFile, RpPairingSocket,
 };
 use idevice::tcp::handle::AdapterHandle;
 use idevice::{IdeviceError, IdeviceService, ReadWrite};
@@ -25,8 +30,7 @@ use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::{TcpListener, TcpStream};
 
 pub const DEFAULT_REMOTE_PAIRING_PORT: u16 = 49152;
@@ -82,6 +86,39 @@ struct PersistedHostIdentity {
     model: String,
 }
 
+/// Persisted metadata for a paired iOS device (`<udid>.meta.json`), enabling
+/// cross-platform Wi-Fi discovery and UI display without `usbmuxd` or `devicectl`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PairedIosDeviceMeta {
+    pub udid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_port: Option<u16>,
+    #[serde(default)]
+    pub mdns_hostnames: Vec<String>,
+    pub updated_at_ms: u64,
+}
+
+/// Persisted RemotePairing record combining `<udid>.plist` and optional `<udid>.meta.json`.
+pub struct PairedIosDeviceRecord {
+    pub udid: String,
+    pub pairing_file: RpPairingFile,
+    pub meta: Option<PairedIosDeviceMeta>,
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
+}
+
 /// Resolve the default private data directory for persisted `RpPairingFile` records.
 pub fn default_pairing_data_dir() -> PathBuf {
     if let Ok(explicit) = std::env::var("IMCODES_LOCAL_AUTOMATION_DATA_DIR") {
@@ -90,20 +127,30 @@ pub fn default_pairing_data_dir() -> PathBuf {
             return PathBuf::from(trimmed);
         }
     }
+    #[cfg(windows)]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let trimmed = appdata.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed)
+                    .join("IM.codes")
+                    .join("local-automation");
+            }
+        }
+        if let Ok(userprofile) = std::env::var("USERPROFILE") {
+            let trimmed = userprofile.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed)
+                    .join(".imcodes")
+                    .join("local-automation");
+            }
+        }
+    }
     if let Ok(home) = std::env::var("HOME") {
         let trimmed = home.trim();
         if !trimmed.is_empty() {
             return PathBuf::from(trimmed)
                 .join(".imcodes")
-                .join("local-automation");
-        }
-    }
-    #[cfg(windows)]
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        let trimmed = appdata.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed)
-                .join("IM.codes")
                 .join("local-automation");
         }
     }
@@ -140,6 +187,12 @@ fn pairing_dir(data_dir: &Path) -> PathBuf {
 pub fn pairing_file_path(data_dir: &Path, udid: &str) -> Result<PathBuf, String> {
     let stem = sanitize_udid_stem(udid)?;
     Ok(pairing_dir(data_dir).join(format!("{stem}.plist")))
+}
+
+/// Return `<data_dir>/ios-remote-pairing/<sanitized_udid>.meta.json`.
+pub fn paired_device_meta_path(data_dir: &Path, udid: &str) -> Result<PathBuf, String> {
+    let stem = sanitize_udid_stem(udid)?;
+    Ok(pairing_dir(data_dir).join(format!("{stem}.meta.json")))
 }
 
 fn reject_symlink(path: &Path) -> Result<(), String> {
@@ -240,14 +293,150 @@ pub fn load_pairing_file(data_dir: &Path, udid: &str) -> Result<Option<RpPairing
     Ok(Some(parsed))
 }
 
-/// Remove a persisted `RpPairingFile` for `udid` (idempotent).
+/// Persist `PairedIosDeviceMeta` atomically with `0600` permissions on Unix.
+pub fn save_paired_device_meta(
+    data_dir: &Path,
+    meta: &PairedIosDeviceMeta,
+) -> Result<PathBuf, String> {
+    let target = paired_device_meta_path(data_dir, &meta.udid)?;
+    let json = serde_json::to_vec_pretty(meta)
+        .map_err(|e| format!("failed to serialize paired device meta: {e}"))?;
+    write_private_file_atomic(&target, &json)?;
+    Ok(target)
+}
+
+/// Load persisted `PairedIosDeviceMeta` for `udid`, rejecting symlinks.
+pub fn load_paired_device_meta(
+    data_dir: &Path,
+    udid: &str,
+) -> Result<Option<PairedIosDeviceMeta>, String> {
+    let target = paired_device_meta_path(data_dir, udid)?;
+    let meta = match std::fs::symlink_metadata(&target) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("failed to stat paired device meta: {e}")),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "refusing symlink paired device meta: {}",
+            target.display()
+        ));
+    }
+    let raw = std::fs::read_to_string(&target)
+        .map_err(|e| format!("failed to read paired device meta: {e}"))?;
+    let parsed = serde_json::from_str::<PairedIosDeviceMeta>(&raw)
+        .map_err(|e| format!("invalid paired device meta {}: {e}", target.display()))?;
+    Ok(Some(parsed))
+}
+
+/// Enumerate all valid persisted `<udid>.plist` records (and optional `.meta.json`),
+/// skipping symlinks, non-plist entries, and invalid filenames.
+pub fn list_paired_devices(data_dir: &Path) -> Vec<PairedIosDeviceRecord> {
+    let dir = pairing_dir(data_dir);
+    let Ok(dir_meta) = std::fs::symlink_metadata(&dir) else {
+        return Vec::new();
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() || !file_type.is_file() {
+            continue;
+        }
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(stem) = file_name.strip_suffix(".plist") else {
+            continue;
+        };
+        let Ok(udid) = sanitize_udid_stem(stem) else {
+            continue;
+        };
+        let Ok(Some(pairing_file)) = load_pairing_file(data_dir, &udid) else {
+            continue;
+        };
+        let meta = load_paired_device_meta(data_dir, &udid).ok().flatten();
+        out.push(PairedIosDeviceRecord {
+            udid,
+            pairing_file,
+            meta,
+        });
+    }
+    out.sort_by(|a, b| a.udid.cmp(&b.udid));
+    out
+}
+
+/// Merge discovered endpoint metadata into `<udid>.meta.json` when changed.
+pub fn update_paired_device_endpoint(
+    data_dir: &Path,
+    udid: &str,
+    ip: IpAddr,
+    port: u16,
+    hostname: Option<&str>,
+) -> Result<bool, String> {
+    let normalized_ip = normalize_ip_addr(ip).to_string();
+    let existing = load_paired_device_meta(data_dir, udid).ok().flatten();
+    let mut meta = existing.unwrap_or(PairedIosDeviceMeta {
+        udid: udid.to_string(),
+        device_name: None,
+        model: None,
+        last_ip: None,
+        last_port: None,
+        mdns_hostnames: Vec::new(),
+        updated_at_ms: 0,
+    });
+    let mut changed = false;
+    if meta.last_ip.as_deref() != Some(normalized_ip.as_str()) {
+        meta.last_ip = Some(normalized_ip);
+        changed = true;
+    }
+    if port != 0 && meta.last_port != Some(port) {
+        meta.last_port = Some(port);
+        changed = true;
+    }
+    if let Some(raw_host) = hostname {
+        let host = raw_host.trim().trim_end_matches('.');
+        if !host.is_empty()
+            && !meta
+                .mdns_hostnames
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case(host))
+        {
+            meta.mdns_hostnames.insert(0, host.to_string());
+            changed = true;
+        }
+    }
+    if !changed {
+        return Ok(false);
+    }
+    meta.updated_at_ms = now_epoch_ms();
+    save_paired_device_meta(data_dir, &meta)?;
+    Ok(true)
+}
+
+/// Remove a persisted `RpPairingFile` and its paired `.meta.json` for `udid` (idempotent, symlink-safe).
 pub fn delete_pairing_file(data_dir: &Path, udid: &str) -> Result<(), String> {
     let target = pairing_file_path(data_dir, udid)?;
+    let meta_target = paired_device_meta_path(data_dir, udid)?;
     reject_symlink(&target)?;
+    reject_symlink(&meta_target)?;
     match std::fs::remove_file(&target) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("failed to delete pairing file: {e}")),
+    }
+    match std::fs::remove_file(&meta_target) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("failed to delete pairing file: {e}")),
+        Err(e) => Err(format!("failed to delete paired device meta: {e}")),
     }
 }
 
@@ -456,11 +645,29 @@ pub async fn pair_via_usb_lockdown(
     .map_err(|e| format!("ios_usb_rp_pairing_failed: {e}"))?;
 
     let saved_path = save_pairing_file(data_dir, udid, &pairing_file)?;
-    let device_name = client
-        .paired_peer_device()
-        .ok()
+    let peer = client.paired_peer_device().ok();
+    let device_name = peer
         .map(|d| d.name.clone())
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.trim().is_empty());
+    let model = peer
+        .map(|d| d.model.clone())
+        .filter(|s| !s.trim().is_empty());
+    let mdns_hostnames = device_name
+        .as_deref()
+        .map(|n| extract_mdns_hostnames(None, n))
+        .unwrap_or_default();
+    let _ = save_paired_device_meta(
+        data_dir,
+        &PairedIosDeviceMeta {
+            udid: udid.to_string(),
+            device_name: device_name.clone(),
+            model,
+            last_ip: None,
+            last_port: None,
+            mdns_hostnames,
+            updated_at_ms: now_epoch_ms(),
+        },
+    );
 
     Ok(IosWifiPairingResult {
         udid: udid.to_string(),
@@ -471,66 +678,13 @@ pub async fn pair_via_usb_lockdown(
     })
 }
 
-/// RAII guard for a macOS `dns-sd -R` advertiser child process.
-/// Always terminates and reaps the child on drop so zero orphan `dns-sd` processes remain.
-struct DnsSdAdvertiser {
-    child: Option<Child>,
-}
-
-impl DnsSdAdvertiser {
-    #[cfg(target_os = "macos")]
-    fn start(
-        service_identifier: &str,
-        port: u16,
-        txt_records: &[(String, String)],
-    ) -> Result<Self, String> {
-        let mut cmd = Command::new("/usr/bin/dns-sd");
-        cmd.arg("-R")
-            .arg(service_identifier)
-            .arg(PAIRABLE_HOST_SERVICE_TYPE.trim_end_matches('.'))
-            .arg("local.")
-            .arg(port.to_string());
-        for (k, v) in txt_records {
-            cmd.arg(format!("{k}={v}"));
-        }
-        let child = cmd
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .stdin(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("ios_wireless_mdns_advertise_failed: {e}"))?;
-        Ok(Self { child: Some(child) })
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    fn start(
-        _service_identifier: &str,
-        _port: u16,
-        _txt_records: &[(String, String)],
-    ) -> Result<Self, String> {
-        let _ = PAIRABLE_HOST_SERVICE_TYPE;
-        Err("ios_wireless_pairable_host_unsupported: mDNS advertisement requires macOS dns-sd".to_string())
-    }
-
-    fn stop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
-impl Drop for DnsSdAdvertiser {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
 /// Zero-USB iOS 27 device-initiated wireless pairing using `PairableHost`.
 ///
-/// Advertises `_remotepairing-pairable-host._tcp.local.`, invokes `on_pin` with the
-/// 6-digit setup code when the iPhone connects, and persists the resulting `0600`
-/// `RpPairingFile` upon success. The `dns-sd` advertiser is unconditionally stopped on exit.
+/// Advertises `_remotepairing-pairable-host._tcp.local.` via `MdnsPairableHostAdvertiser`
+/// (native macOS `dns-sd` with fallback, pure-Rust `mdns-sd` on Windows/Linux), invokes
+/// `on_pin` with the 6-digit setup code when the iPhone connects, and persists the resulting
+/// `0600` `RpPairingFile` and `.meta.json` upon success. The advertiser is unconditionally
+/// stopped on exit or drop.
 pub async fn pair_via_wireless_pairable_host<F>(
     data_dir: &Path,
     expected_udid: Option<&str>,
@@ -553,10 +707,10 @@ where
         .map_err(|e| format!("ios_wireless_local_addr_failed: {e}"))?
         .port();
     let txt = host_info.mdns_txt_records(&pairing_file.identifier);
-    let mut advertiser = DnsSdAdvertiser::start(&pairing_file.identifier, port, &txt)?;
+    let mut advertiser = MdnsPairableHostAdvertiser::start(&pairing_file.identifier, port, &txt)?;
 
     let res = tokio::time::timeout(timeout, async {
-        let (stream, _peer_addr) = listener
+        let (stream, peer_addr) = listener
             .accept()
             .await
             .map_err(|e| format!("ios_wireless_accept_failed: {e}"))?;
@@ -575,13 +729,13 @@ where
             .await
             .map_err(|e| format!("ios_wireless_pair_failed: {e}"))?;
         let final_pin = captured_pin.lock().ok().and_then(|g| g.clone());
-        Ok::<_, String>((peer, final_pin))
+        Ok::<_, String>((peer, final_pin, normalize_ip_addr(peer_addr.ip())))
     })
     .await;
 
     advertiser.stop();
 
-    let (peer, pin) = res
+    let (peer, pin, peer_ip) = res
         .map_err(|_| "ios_wireless_pair_timeout: no iPhone initiated pairing before timeout".to_string())??;
 
     let peer_udid = peer.remotepairing_udid.trim();
@@ -604,31 +758,55 @@ where
             .to_string()
     };
     let saved_path = save_pairing_file(data_dir, &resolved_udid, &pairing_file)?;
+    let device_name = if peer.name.trim().is_empty() {
+        None
+    } else {
+        Some(peer.name)
+    };
+    let model = if peer.model.trim().is_empty() {
+        None
+    } else {
+        Some(peer.model)
+    };
+    let mdns_hostnames = device_name
+        .as_deref()
+        .map(|n| extract_mdns_hostnames(None, n))
+        .unwrap_or_default();
+    let _ = save_paired_device_meta(
+        data_dir,
+        &PairedIosDeviceMeta {
+            udid: resolved_udid.clone(),
+            device_name: device_name.clone(),
+            model,
+            last_ip: Some(peer_ip.to_string()),
+            last_port: None,
+            mdns_hostnames,
+            updated_at_ms: now_epoch_ms(),
+        },
+    );
     Ok(IosWifiPairingResult {
         udid: resolved_udid,
         mode: "wireless".to_string(),
         pairing_file: saved_path.to_string_lossy().into_owned(),
-        device_name: if peer.name.trim().is_empty() {
-            None
-        } else {
-            Some(peer.name)
-        },
+        device_name,
         pin,
     })
 }
 
-/// Inspect `dns-sd` for a non-default `_remotepairing._tcp` port for `udid` with strict cleanup.
-#[cfg(target_os = "macos")]
+/// Discover a live `_remotepairing._tcp.local.` SRV port for `target_addr`, falling back to `49152`.
 pub async fn discover_remotepairing_port_via_dnssd(target_addr: IpAddr) -> Option<u16> {
-    if probe_tcp_remote_pairing(SocketAddr::new(target_addr, DEFAULT_REMOTE_PAIRING_PORT)).await {
-        return Some(DEFAULT_REMOTE_PAIRING_PORT);
+    let services = browse_remotepairing_services(DEFAULT_MDNS_BROWSE_TIMEOUT).await;
+    if let Some(port) = resolve_remotepairing_port_for_addr(target_addr, &services) {
+        if probe_tcp_remote_pairing(SocketAddr::new(normalize_ip_addr(target_addr), port)).await {
+            return Some(port);
+        }
     }
-    None
-}
-
-#[cfg(not(target_os = "macos"))]
-pub async fn discover_remotepairing_port_via_dnssd(target_addr: IpAddr) -> Option<u16> {
-    if probe_tcp_remote_pairing(SocketAddr::new(target_addr, DEFAULT_REMOTE_PAIRING_PORT)).await {
+    if probe_tcp_remote_pairing(SocketAddr::new(
+        normalize_ip_addr(target_addr),
+        DEFAULT_REMOTE_PAIRING_PORT,
+    ))
+    .await
+    {
         return Some(DEFAULT_REMOTE_PAIRING_PORT);
     }
     None
@@ -715,6 +893,77 @@ mod tests {
         assert!(txt.iter().any(|(k, _)| k == "authTag"));
     }
 
+    #[test]
+    fn paired_device_meta_roundtrips_overwrites_lists_deletes_and_rejects_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let udid = "00008140-001148123CC0801C";
+        let mut rp = RpPairingFile::generate("IM.codes-meta");
+        rp.alt_irk = Some(vec![0x55u8; 16]);
+        save_pairing_file(dir.path(), udid, &rp).unwrap();
+
+        let meta = PairedIosDeviceMeta {
+            udid: udid.to_string(),
+            device_name: Some("Owner iPhone".to_string()),
+            model: Some("iPhone17,3".to_string()),
+            last_ip: Some("192.168.1.40".to_string()),
+            last_port: Some(49152),
+            mdns_hostnames: vec!["Owner-iPhone.local".to_string()],
+            updated_at_ms: 100,
+        };
+        save_paired_device_meta(dir.path(), &meta).unwrap();
+        assert_eq!(load_paired_device_meta(dir.path(), udid).unwrap(), Some(meta));
+
+        // Atomic overwrite & endpoint merge preserve device_name/model.
+        let changed = update_paired_device_endpoint(
+            dir.path(),
+            udid,
+            IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 99)),
+            51234,
+            Some("New-Name.local."),
+        )
+        .unwrap();
+        assert!(changed);
+        let updated = load_paired_device_meta(dir.path(), udid).unwrap().unwrap();
+        assert_eq!(updated.device_name.as_deref(), Some("Owner iPhone"));
+        assert_eq!(updated.model.as_deref(), Some("iPhone17,3"));
+        assert_eq!(updated.last_ip.as_deref(), Some("192.168.1.99"));
+        assert_eq!(updated.last_port, Some(51234));
+        assert_eq!(updated.mdns_hostnames[0], "New-Name.local");
+
+        // No-op update returns false.
+        assert!(!update_paired_device_endpoint(
+            dir.path(),
+            udid,
+            IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 99)),
+            51234,
+            Some("new-name.local"),
+        )
+        .unwrap());
+
+        let listed = list_paired_devices(dir.path());
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].udid, udid);
+        assert_eq!(listed[0].meta.as_ref().unwrap().last_port, Some(51234));
+
+        // Delete removes both .plist and .meta.json.
+        delete_pairing_file(dir.path(), udid).unwrap();
+        assert!(!has_pairing_file(dir.path(), udid));
+        assert!(load_paired_device_meta(dir.path(), udid).unwrap().is_none());
+        assert!(list_paired_devices(dir.path()).is_empty());
+
+        // Symlink rejection on .meta.json save, load, and delete.
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("outside.meta.json");
+            std::fs::write(&target, "{}").unwrap();
+            let link = paired_device_meta_path(dir.path(), udid).unwrap();
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(load_paired_device_meta(dir.path(), udid).is_err());
+            assert!(save_paired_device_meta(dir.path(), &updated).is_err());
+            assert!(delete_pairing_file(dir.path(), udid).is_err());
+        }
+    }
+
     #[tokio::test]
     async fn wireless_pairable_host_cleans_up_advertiser_on_timeout() {
         let dir = tempfile::tempdir().unwrap();
@@ -727,9 +976,6 @@ mod tests {
         )
         .await
         .unwrap_err();
-        #[cfg(target_os = "macos")]
         assert!(err.contains("ios_wireless_pair_timeout"), "unexpected err: {err}");
-        #[cfg(not(target_os = "macos"))]
-        assert!(err.contains("unsupported"), "unexpected err: {err}");
     }
 }
