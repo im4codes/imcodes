@@ -723,6 +723,7 @@ enabled = true
     expect(supportsSurvivingProcessProxy({ useRustPty: false, backend: 'tmux' })).toBe(true);
     expect(supportsSurvivingProcessProxy({ useRustPty: false, backend: 'wezterm' })).toBe(true);
     expect(supportsSurvivingProcessProxy({ useRustPty: false, backend: 'conpty' })).toBe(false);
+    expect(supportsSurvivingProcessProxy({ useRustPty: false, backend: 'none' })).toBe(false);
     expect(supportsSurvivingProcessProxy({ useRustPty: true, backend: 'tmux' })).toBe(false);
   });
 

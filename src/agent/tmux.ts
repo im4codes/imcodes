@@ -44,6 +44,7 @@ import {
 
 import {
   detectBackendWith,
+  NO_TERMINAL_MULTIPLEXER_ERROR,
   type TerminalBackend,
 } from './tmux-backend-detect.js';
 
@@ -66,8 +67,8 @@ export class UnsupportedBackendError extends Error {
   }
 }
 
-/** The backend for this daemon process. Detected once at module load. */
-export const BACKEND: TerminalBackend = detectBackendWith({ moduleUrl: import.meta.url });
+/** The backend for this daemon process. Detected lazily when initially `'none'`. */
+export let BACKEND: TerminalBackend = detectBackendWith({ moduleUrl: import.meta.url });
 
 // ── Lazy-load ConPTY module ──────────────────────────────────────────────────────
 // Avoids crash when node-pty is not installed (non-Windows setups).
@@ -77,10 +78,26 @@ async function conpty() {
   return _conpty;
 }
 
-// ── Require tmux backend helper ─────────────────────────────────────────────────
+// ── Backend resolution & guard helpers ───────────────────────────────────────────
+
+function resolveActiveBackend(): TerminalBackend {
+  if (BACKEND === 'none') {
+    BACKEND = detectBackendWith({ moduleUrl: import.meta.url });
+  }
+  return BACKEND;
+}
+
+function requireMultiplexerBackend(): Exclude<TerminalBackend, 'none'> {
+  const backend = resolveActiveBackend();
+  if (backend === 'none') {
+    throw new Error(NO_TERMINAL_MULTIPLEXER_ERROR);
+  }
+  return backend;
+}
 
 function requireTmux(feature: string): void {
-  if (BACKEND !== 'tmux') throw new UnsupportedBackendError(BACKEND, feature);
+  const backend = requireMultiplexerBackend();
+  if (backend !== 'tmux') throw new UnsupportedBackendError(backend, feature);
 }
 
 // ── tmux internals (unchanged) ──────────────────────────────────────────────────
@@ -268,7 +285,8 @@ async function tmuxRunSpawn(args: string[], trim = true, onBeforeExecute?: () =>
 
 /** Send text literally to a session (no Enter). Backend-dispatched. */
 async function rawSendText(session: string, text: string, onBeforeFirstByte?: () => void): Promise<void> {
-  if (BACKEND === 'wezterm') {
+  const backend = requireMultiplexerBackend();
+  if (backend === 'wezterm') {
     await weztermSendText(session, text, onBeforeFirstByte);
   } else {
     await tmuxRunWithHook(['send-keys', '-t', session, '-l', '--', text], onBeforeFirstByte);
@@ -277,7 +295,8 @@ async function rawSendText(session: string, text: string, onBeforeFirstByte?: ()
 
 /** Send Enter key to a session. Backend-dispatched. */
 async function rawSendEnter(session: string): Promise<void> {
-  if (BACKEND === 'wezterm') {
+  const backend = requireMultiplexerBackend();
+  if (backend === 'wezterm') {
     await weztermSendEnter(session);
   } else {
     await tmuxRun('send-keys', '-t', session, 'Enter');
@@ -291,11 +310,12 @@ async function rawSendEnter(session: string): Promise<void> {
  * Returns lines as a string array.
  */
 export async function capturePane(session: string, lines = 50): Promise<string[]> {
-  if (BACKEND === 'conpty') {
+  const backend = requireMultiplexerBackend();
+  if (backend === 'conpty') {
     const c = await conpty();
     return c.conptyCapturePane(session, lines);
   }
-  if (BACKEND === 'wezterm') return weztermCapturePane(session, lines);
+  if (backend === 'wezterm') return weztermCapturePane(session, lines);
   const raw = await tmuxRun('capture-pane', '-p', '-t', session, '-S', `-${lines}`);
   return raw.split('\n');
 }
@@ -305,11 +325,12 @@ export async function capturePane(session: string, lines = 50): Promise<string[]
  * Used for terminal streaming — gives exactly the rows the user sees.
  */
 export async function capturePaneVisible(session: string): Promise<string> {
-  if (BACKEND === 'conpty') {
+  const backend = requireMultiplexerBackend();
+  if (backend === 'conpty') {
     const c = await conpty();
     return c.conptyCapturePane(session, 50).join('\n');
   }
-  if (BACKEND === 'wezterm') {
+  if (backend === 'wezterm') {
     return weztermCapturePaneVisible(session);
   }
   // -J joins wrapped physical rows.  Without it, copying a long URL from a
@@ -358,7 +379,8 @@ let paneScreenSnapshotSeq = 0;
  * that started before the request.
  */
 export async function capturePaneScreen(session: string): Promise<PaneScreenSnapshot> {
-  if (BACKEND !== 'tmux') return { visible: await capturePaneVisible(session) };
+  const backend = requireMultiplexerBackend();
+  if (backend !== 'tmux') return { visible: await capturePaneVisible(session) };
   const marker = `@@IMCODES-SCREEN-${process.pid}-${++paneScreenSnapshotSeq}@@`;
   const out = await tmuxRunSpawn([
     'capture-pane', '-e', '-J', '-p', '-t', session,
@@ -473,7 +495,8 @@ export async function tmuxPasteBuffer(
  * Always sends Enter after text. Long text gets a 3s safety-net Enter.
  */
 export async function sendKeys(session: string, keys: string, opts?: SendKeysOptions): Promise<void> {
-  if (BACKEND === 'conpty') {
+  const backend = requireMultiplexerBackend();
+  if (backend === 'conpty') {
     const c = await conpty();
     const isLong = keys.length > 200 || keys.includes('\n');
     opts?.onBeforeFirstByte?.();
@@ -520,7 +543,7 @@ export async function sendKeys(session: string, keys: string, opts?: SendKeysOpt
     }, 30 * 60_000);
   } else {
     // Short text or verbatim send: deliver keys directly
-    if (BACKEND === 'tmux' && (keys.length > 2000 || keys.includes('\n'))) {
+    if (backend === 'tmux' && (keys.length > 2000 || keys.includes('\n'))) {
       await tmuxPasteBuffer(session, keys, opts?.onBeforeFirstByte);
     } else {
       await rawSendText(session, keys, opts?.onBeforeFirstByte);
@@ -556,14 +579,15 @@ export const sendKeysDelayedEnter = sendKeys;
  * never writes a temporary prompt file.
  */
 export async function preparePrivateInputWriter(session: string): Promise<(text: string) => void> {
-  if (BACKEND === 'conpty') {
+  const backend = requireMultiplexerBackend();
+  if (backend === 'conpty') {
     const c = await conpty();
     return (text: string) => {
       c.conptySendText(session, text);
       c.conptySendEnter(session);
     };
   }
-  if (BACKEND === 'wezterm') {
+  if (backend === 'wezterm') {
     return (text: string) => weztermSendTextAndEnterAtomic(session, text);
   }
   await ensureTmuxServer();
@@ -575,12 +599,13 @@ export async function preparePrivateInputWriter(session: string): Promise<(text:
 
 /** Send raw keys without appending Enter (e.g. for Ctrl-C). */
 export async function sendKey(session: string, key: string): Promise<void> {
-  if (BACKEND === 'conpty') {
+  const backend = requireMultiplexerBackend();
+  if (backend === 'conpty') {
     const c = await conpty();
     await c.conptySendKey(session, key);
     return;
   }
-  if (BACKEND === 'wezterm') {
+  if (backend === 'wezterm') {
     await weztermSendKey(session, key);
   } else {
     await tmuxRun('send-keys', '-t', session, key);
@@ -596,12 +621,13 @@ export interface NewSessionOptions {
 
 /** Create a new detached session. Throws if it already exists. */
 export async function newSession(name: string, command?: string, opts?: NewSessionOptions): Promise<void> {
-  if (BACKEND === 'conpty') {
+  const backend = requireMultiplexerBackend();
+  if (backend === 'conpty') {
     const c = await conpty();
     await c.conptyNewSession(name, command ?? '', opts);
     return;
   }
-  if (BACKEND === 'wezterm') {
+  if (backend === 'wezterm') {
     // WezTerm: env vars are not natively supported via spawn flags.
     // Build a command string that sets env vars before the actual command.
     let fullCommand = command;
@@ -643,12 +669,14 @@ export async function newSession(name: string, command?: string, opts?: NewSessi
 
 /** Kill a session by name. Does not throw if it doesn't exist. */
 export async function killSession(name: string): Promise<void> {
-  if (BACKEND === 'conpty') {
+  const backend = resolveActiveBackend();
+  if (backend === 'none') return;
+  if (backend === 'conpty') {
     const c = await conpty();
     await c.conptyKillSession(name);
     return;
   }
-  if (BACKEND === 'wezterm') {
+  if (backend === 'wezterm') {
     await weztermKillSession(name);
     return;
   }
@@ -661,11 +689,13 @@ export async function killSession(name: string): Promise<void> {
 
 /** List all sessions. Returns session names. */
 export async function listSessions(): Promise<string[]> {
-  if (BACKEND === 'conpty') {
+  const backend = resolveActiveBackend();
+  if (backend === 'none') return [];
+  if (backend === 'conpty') {
     const c = await conpty();
     return c.conptyListSessions();
   }
-  if (BACKEND === 'wezterm') return weztermListSessions();
+  if (backend === 'wezterm') return weztermListSessions();
   try {
     const raw = await tmuxRun('list-sessions', '-F', '#{session_name}');
     return raw.split('\n').filter(Boolean);
@@ -678,22 +708,26 @@ export async function listSessions(): Promise<string[]> {
 
 /** Check if a session exists. */
 export async function sessionExists(name: string): Promise<boolean> {
-  if (BACKEND === 'conpty') {
+  const backend = resolveActiveBackend();
+  if (backend === 'none') return false;
+  if (backend === 'conpty') {
     const c = await conpty();
     return c.conptySessionExists(name);
   }
-  if (BACKEND === 'wezterm') return weztermSessionExists(name);
+  if (backend === 'wezterm') return weztermSessionExists(name);
   const sessions = await listSessions();
   return sessions.includes(name);
 }
 
 /** Check if the pane process in a session is still alive (not dead from remain-on-exit). */
 export async function isPaneAlive(name: string): Promise<boolean> {
-  if (BACKEND === 'conpty') {
+  const backend = resolveActiveBackend();
+  if (backend === 'none') return false;
+  if (backend === 'conpty') {
     const c = await conpty();
     return c.conptyIsPaneAlive(name);
   }
-  if (BACKEND === 'wezterm') return weztermIsPaneAlive(name);
+  if (backend === 'wezterm') return weztermIsPaneAlive(name);
   try {
     const raw = await tmuxRun('list-panes', '-t', name, '-F', '#{pane_dead}');
     return raw.trim() === '0';
@@ -756,12 +790,12 @@ export function createTmuxHealthProbe(maxAgeMs = 1_000): TmuxHealthProbe {
   };
   return {
     async exists(name) {
-      if (BACKEND !== 'tmux') return sessionExists(name);
+      if (resolveActiveBackend() !== 'tmux') return sessionExists(name);
       if ((await current())?.has(name)) return true;
       return sessionExists(name);
     },
     async paneAlive(name) {
-      if (BACKEND !== 'tmux') return isPaneAlive(name);
+      if (resolveActiveBackend() !== 'tmux') return isPaneAlive(name);
       const panes = (await current())?.get(name);
       if (panes && panes.join('\n') === '0') return true;
       return isPaneAlive(name);
@@ -783,11 +817,13 @@ export function createTmuxHealthProbe(maxAgeMs = 1_000): TmuxHealthProbe {
  */
 export async function paneExists(paneTarget: string): Promise<boolean> {
   if (!paneTarget) return false;
-  if (BACKEND === 'conpty') {
+  const backend = resolveActiveBackend();
+  if (backend === 'none') return false;
+  if (backend === 'conpty') {
     const c = await conpty();
     return c.conptyIsPaneAlive(paneTarget);
   }
-  if (BACKEND === 'wezterm') return weztermIsPaneAlive(paneTarget);
+  if (backend === 'wezterm') return weztermIsPaneAlive(paneTarget);
   try {
     const raw = await tmuxRun('display-message', '-p', '-t', paneTarget, '#{pane_id}');
     return raw.trim().length > 0;
@@ -802,12 +838,13 @@ export async function respawnPane(
   command: string,
   opts?: { env?: Record<string, string>; winLaunch?: WinLaunchSpec; preparedWinTargets?: ResolvedWinTargetPlan },
 ): Promise<void> {
-  if (BACKEND === 'conpty') {
+  const backend = requireMultiplexerBackend();
+  if (backend === 'conpty') {
     const c = await conpty();
     await c.conptyRespawnPane(name, command, opts);
     return;
   }
-  if (BACKEND === 'wezterm') {
+  if (backend === 'wezterm') {
     await weztermRespawnPane(name, command);
     return;
   }
@@ -824,13 +861,14 @@ export async function respawnPane(
 
 /** Resize a session window to the given dimensions. */
 export async function resizeSession(name: string, cols: number, rows: number): Promise<void> {
-  if (BACKEND === 'conpty') {
+  const backend = requireMultiplexerBackend();
+  if (backend === 'conpty') {
     const c = await conpty();
     c.conptyClearScreenBuffer(name);
     c.conptyResize(name, cols, rows);
     return;
   }
-  if (BACKEND === 'wezterm') {
+  if (backend === 'wezterm') {
     await weztermResizePane(name, cols, rows);
     return;
   }
@@ -839,11 +877,13 @@ export async function resizeSession(name: string, cols: number, rows: number): P
 
 /** Get the pane size (cols x rows) of a session. */
 export async function getPaneSize(session: string): Promise<{ cols: number; rows: number }> {
-  if (BACKEND === 'conpty') {
+  const backend = resolveActiveBackend();
+  if (backend === 'none') return { cols: 80, rows: 24 };
+  if (backend === 'conpty') {
     const c = await conpty();
     return c.conptyGetPaneSize(session);
   }
-  if (BACKEND === 'wezterm') {
+  if (backend === 'wezterm') {
     return weztermGetPaneSize(session);
   }
   try {
@@ -863,11 +903,13 @@ export async function showBuffer(): Promise<string> {
 
 /** Get the pane ID of the first pane in a session (opaque backend-specific identifier). */
 export async function getPaneId(session: string): Promise<string> {
-  if (BACKEND === 'conpty') {
+  const backend = resolveActiveBackend();
+  if (backend === 'none') return '';
+  if (backend === 'conpty') {
     const c = await conpty();
     return String(c.conptyGetPid(session));
   }
-  if (BACKEND === 'wezterm') return weztermGetPaneId(session);
+  if (backend === 'wezterm') return weztermGetPaneId(session);
   return tmuxRun('display-message', '-p', '-t', session, '#{pane_id}');
 }
 
@@ -885,7 +927,7 @@ export async function getPaneId(session: string): Promise<string> {
  * session name in the way this guards against.
  */
 export async function getPaneIdentity(session: string): Promise<{ paneId: string; sessionCreated: string } | undefined> {
-  if (BACKEND !== 'tmux') return undefined;
+  if (resolveActiveBackend() !== 'tmux') return undefined;
   try {
     // Two separate queries, not one joined by a literal tab/delimiter:
     // tmux's `display-message -p` format engine is a status-line renderer and
@@ -922,7 +964,8 @@ export async function getTmuxSessionResourceIdentity(
   session: string,
   timeoutMs: number,
 ): Promise<TmuxSessionResourceIdentity | null | undefined> {
-  if (BACKEND === 'conpty') {
+  const backend = resolveActiveBackend();
+  if (backend === 'conpty') {
     try {
       const c = await conpty();
       return c.conptyGetSessionResourceIdentity(session);
@@ -930,7 +973,7 @@ export async function getTmuxSessionResourceIdentity(
       return null;
     }
   }
-  if (BACKEND !== 'tmux') return null;
+  if (backend !== 'tmux') return null;
   try {
     // tmux does not expose arbitrary pane environment variables as bare
     // format tokens. Read the pane id and the session environment separately;
@@ -993,7 +1036,8 @@ export async function isTmuxSessionResourceHandleCurrent(
   paneId: string,
   timeoutMs = 2_000,
 ): Promise<boolean | null> {
-  if (BACKEND === 'conpty') {
+  const backend = resolveActiveBackend();
+  if (backend === 'conpty') {
     try {
       const c = await conpty();
       if (!c.conptySessionExists(session) || !c.conptyIsPaneAlive(session)) return false;
@@ -1016,7 +1060,7 @@ export async function isTmuxSessionResourceHandleCurrent(
       return null;
     }
   }
-  if (BACKEND !== 'tmux') return null;
+  if (backend !== 'tmux') return null;
   try {
     const identity = await getTmuxSessionResourceIdentity(session, timeoutMs);
     if (identity === undefined) return false;
@@ -1033,23 +1077,29 @@ export async function isTmuxSessionResourceHandleCurrent(
 
 /** Get the current working directory of the first pane of a session. */
 export async function getPaneCwd(session: string): Promise<string> {
-  if (BACKEND === 'conpty') {
+  const backend = resolveActiveBackend();
+  if (backend === 'none') return '';
+  if (backend === 'conpty') {
     const c = await conpty();
     return c.conptyGetPaneCwd(session);
   }
-  if (BACKEND === 'wezterm') return weztermGetPaneCwd(session);
+  if (backend === 'wezterm') return weztermGetPaneCwd(session);
   return tmuxRun('display-message', '-p', '-t', session, '#{pane_current_path}');
 }
 
 /** Get the start command of the first pane of a session. */
 export async function getPaneStartCommand(session: string): Promise<string> {
-  requireTmux('getPaneStartCommand');
+  const backend = resolveActiveBackend();
+  if (backend === 'none') return '';
+  if (backend !== 'tmux') throw new UnsupportedBackendError(backend, 'getPaneStartCommand');
   return tmuxRun('display-message', '-p', '-t', session, '#{pane_start_command}');
 }
 
 /** Delete the tmux paste buffer (clipboard cleanup after CC /copy). tmux-only. */
 export async function deleteBuffer(): Promise<void> {
-  requireTmux('deleteBuffer');
+  const backend = resolveActiveBackend();
+  if (backend === 'none') return;
+  if (backend !== 'tmux') throw new UnsupportedBackendError(backend, 'deleteBuffer');
   try {
     await tmuxRun('delete-buffer');
   } catch {
@@ -1062,11 +1112,13 @@ export async function deleteBuffer(): Promise<void> {
  * Backend-dispatched. Replaces direct `tmux list-panes` calls from callers.
  */
 export async function getPanePids(name: string): Promise<string[]> {
-  if (BACKEND === 'conpty') {
+  const backend = resolveActiveBackend();
+  if (backend === 'none') return [];
+  if (backend === 'conpty') {
     const c = await conpty();
     return c.conptyGetPanePids(name);
   }
-  if (BACKEND === 'wezterm') return weztermGetPanePids(name);
+  if (backend === 'wezterm') return weztermGetPanePids(name);
   try {
     const raw = await tmuxRun('list-panes', '-t', name, '-F', '#{pane_pid}');
     return raw.trim().split('\n').filter(Boolean);
@@ -1081,10 +1133,10 @@ export async function getPanePids(name: string): Promise<string[]> {
  * No-op on tmux backend.
  */
 export function restoreWeztermPane(name: string, paneId: string): void {
-  if (BACKEND === 'wezterm') {
+  if (resolveActiveBackend() === 'wezterm') {
     registerPane(name, paneId);
   }
-  // conpty and tmux: no-op
+  // conpty, tmux, and none: no-op
 }
 
 // Map xterm.js escape sequences → tmux key names
@@ -1136,19 +1188,21 @@ function isCtrlCRateLimited(session: string): boolean {
  * tmux-only — xterm→tmux key translation is tmux-specific.
  */
 export async function sendRawInput(session: string, data: string): Promise<void> {
+  const backend = requireMultiplexerBackend();
+
   // Ctrl+C rate limiting — applies to ALL backends
   if (data.length === 1 && data.charCodeAt(0) === 3) {
     if (isCtrlCRateLimited(session)) return;
   }
 
-  if (BACKEND === 'conpty') {
+  if (backend === 'conpty') {
     const c = await conpty();
     c.conptySendText(session, data);
     terminalStageTrace('conpty_write', session);
     return;
   }
 
-  if (BACKEND === 'wezterm') {
+  if (backend === 'wezterm') {
     await weztermSendRawInput(session, data);
     return;
   }
@@ -1196,8 +1250,10 @@ let pipePaneCapability: boolean | null = null;
  * Result is cached after first call. tmux-only.
  */
 export async function checkPipePaneCapability(): Promise<boolean> {
-  if (BACKEND === 'conpty') return true;
-  requireTmux('checkPipePaneCapability');
+  const backend = resolveActiveBackend();
+  if (backend === 'conpty') return true;
+  if (backend === 'none') return false;
+  if (backend !== 'tmux') throw new UnsupportedBackendError(backend, 'checkPipePaneCapability');
   if (pipePaneCapability !== null) return pipePaneCapability;
   try {
     const { stdout } = await execFile('tmux', ['-V']);
@@ -1245,7 +1301,8 @@ function destroyPipeStream(stream: Readable, fd: number, needsManualClose: boole
  * Returns a ReadStream and a cleanup function.
  */
 export async function startPipePaneStream(session: string, paneId: string): Promise<PipePaneHandle> {
-  if (BACKEND === 'conpty') {
+  const backend = requireMultiplexerBackend();
+  if (backend === 'conpty') {
     const c = await conpty();
     const { Readable } = await import('stream');
     const readable = new Readable({ read() {}, highWaterMark: 0 });
@@ -1261,7 +1318,7 @@ export async function startPipePaneStream(session: string, paneId: string): Prom
     };
   }
 
-  if (BACKEND === 'wezterm') {
+  if (backend === 'wezterm') {
     return startWeztermPollingStream(session);
   }
 
@@ -1394,9 +1451,11 @@ export async function startPipePaneStream(session: string, paneId: string): Prom
  * No-op if no active stream exists.
  */
 export async function stopPipePaneStream(session: string): Promise<void> {
+  const backend = resolveActiveBackend();
   // ConPTY: cleanup is handled by startPipePaneStream's cleanup fn; no-op here.
-  if (BACKEND === 'conpty') return;
-  requireTmux('stopPipePaneStream');
+  // None: no multiplexer backend active; no-op without throwing.
+  if (backend === 'conpty' || backend === 'none') return;
+  if (backend !== 'tmux') throw new UnsupportedBackendError(backend, 'stopPipePaneStream');
   const info = activePipes.get(session);
   if (!info) return;
   activePipes.delete(session);
@@ -1421,7 +1480,8 @@ function isPidAlive(pid: number): boolean {
  * daemon, or another live one on the box) are left untouched.
  */
 export async function cleanupOrphanFifos(): Promise<void> {
-  if (BACKEND === 'conpty') return;
+  const backend = resolveActiveBackend();
+  if (backend === 'conpty' || backend === 'none') return;
   const tmpDir = os.tmpdir();
   try {
     const entries = await fsp.readdir(tmpDir);

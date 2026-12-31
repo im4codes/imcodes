@@ -2846,6 +2846,8 @@ async function performShutdown(exitCode: number): Promise<void> {
 
   if ((BACKEND as string) === 'conpty') {
     logger.info('Daemon stopped (ConPTY sessions killed)');
+  } else if ((BACKEND as string) === 'none') {
+    logger.info('Daemon stopped');
   } else {
     // tmux/wezterm sessions are intentionally NOT killed — they keep running
     logger.info('Daemon stopped (tmux sessions left running)');

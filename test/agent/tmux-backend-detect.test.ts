@@ -5,6 +5,7 @@ import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   detectBackendWith,
+  NO_TERMINAL_MULTIPLEXER_ERROR,
   resolveBundledMacosTmuxCandidates,
 } from '../../src/agent/tmux-backend-detect.js';
 import { IMCODES_MEMORY_MCP_BACKEND_ENV } from '../../src/daemon/mcp-stdio-lifecycle.js';
@@ -199,21 +200,29 @@ describe('tmux backend detection, macOS bundled tmux discovery, and POSIX wrappe
     expect(envBrew.TERMINFO_DIRS).toBeUndefined();
   });
 
-  it('degrades gracefully for IMCODES_MEMORY_MCP_BACKEND=1 on mux-free POSIX while throwing for normal daemon runs', () => {
+  it('returns none by default on mux-free POSIX and throws only when requireMultiplexer is true', () => {
     for (const platform of ['linux', 'darwin'] as const) {
       expect(detectBackendWith({
         platform,
         env: { [IMCODES_MEMORY_MCP_BACKEND_ENV]: '1', PATH: '/usr/bin:/bin' },
         hasCommand: () => false,
         hasExecutable: () => false,
-      })).toBe('tmux');
+      })).toBe('none');
+
+      expect(detectBackendWith({
+        platform,
+        env: { PATH: '/usr/bin:/bin' },
+        hasCommand: () => false,
+        hasExecutable: () => false,
+      })).toBe('none');
 
       expect(() => detectBackendWith({
         platform,
         env: { PATH: '/usr/bin:/bin' },
         hasCommand: () => false,
         hasExecutable: () => false,
-      })).toThrow('No terminal multiplexer found');
+        requireMultiplexer: true,
+      })).toThrow(NO_TERMINAL_MULTIPLEXER_ERROR);
     }
 
     // wezterm remains usable when present and no tmux exists.
@@ -376,13 +385,23 @@ describe('tmux backend detection, macOS bundled tmux discovery, and POSIX wrappe
     const prevCwd = process.cwd();
     try {
       process.chdir(cwdDir);
+      expect(detectBackendWith({
+        platform: 'linux',
+        env: { HOME: fakeHome, PATH: '' },
+      })).toBe('none');
+      expect(detectBackendWith({
+        platform: 'linux',
+        env: { HOME: fakeHome },
+      })).toBe('none');
       expect(() => detectBackendWith({
         platform: 'linux',
         env: { HOME: fakeHome, PATH: '' },
+        requireMultiplexer: true,
       })).toThrow('No terminal multiplexer found');
       expect(() => detectBackendWith({
         platform: 'linux',
         env: { HOME: fakeHome },
+        requireMultiplexer: true,
       })).toThrow('No terminal multiplexer found');
 
       const envEmptySeg: NodeJS.ProcessEnv = { HOME: fakeHome, PATH: `:${otherDir}` };
@@ -409,12 +428,108 @@ describe('tmux backend detection, macOS bundled tmux discovery, and POSIX wrappe
     })).toBe('wezterm');
   });
 
-  it('subprocess counterexample: tmux.ts and imcodes memory mcp tools/call succeed under stripped no-tmux PATH', async () => {
+  it('subprocess counterexample: tmux.ts, session-manager.ts, memory-mcp-server.ts, and imcodes memory mcp work without tmux', async () => {
     if (process.platform === 'win32') return;
     const fakeHome = makeTempDir('imcodes-mcp-home-');
+    const fakeTmuxDir = makeTempDir('imcodes-lazy-tmux-');
+    const fakeTmuxBin = path.join(fakeTmuxDir, 'tmux');
+    writeFileSync(
+      fakeTmuxBin,
+      '#!/bin/sh\nif [ "$1" = "-V" ]; then echo "tmux 3.5a"; exit 0; fi\nexit 0\n',
+      { mode: 0o755 },
+    );
 
-    // Direct tmux.ts module-load check: succeeds with IMCODES_MEMORY_MCP_BACKEND=1.
-    const okOut = execFileSync(
+    // Real no-mux subprocess check on Linux (macOS hosts may legitimately have
+    // Homebrew or IM.codes.app installed; darwin no-candidate behavior is covered
+    // deterministically by the unit matrix above).
+    if (process.platform === 'linux') {
+      const script = `
+        import assert from 'node:assert/strict';
+        const tmux = await import('./src/agent/tmux.ts');
+        assert.equal(tmux.BACKEND, 'none');
+
+        // Importing session-manager and memory-mcp-server must not throw without tmux.
+        await import('./src/agent/session-manager.ts');
+        await import('./src/daemon/memory-mcp-server.ts');
+
+        // Read-only / cleanup / health probe helpers must safely no-op or return empty/false.
+        assert.deepEqual(await tmux.listSessions(), []);
+        assert.equal(await tmux.sessionExists('deck_test_brain'), false);
+        assert.equal(await tmux.isPaneAlive('deck_test_brain'), false);
+        assert.equal(await tmux.paneExists('%0'), false);
+        assert.equal(await tmux.getPaneId('deck_test_brain'), '');
+        assert.equal(await tmux.getPaneIdentity('deck_test_brain'), undefined);
+        assert.deepEqual(await tmux.getPaneSize('deck_test_brain'), { cols: 80, rows: 24 });
+        assert.equal(await tmux.getPaneCwd('deck_test_brain'), '');
+        assert.deepEqual(await tmux.getPanePids('deck_test_brain'), []);
+        assert.equal(await tmux.getPaneStartCommand('deck_test_brain'), '');
+        assert.equal(await tmux.getTmuxSessionResourceIdentity('deck_test_brain', 200), null);
+        assert.equal(await tmux.isTmuxSessionResourceHandleCurrent('deck_test_brain', '%0', 200), null);
+        assert.equal(await tmux.checkPipePaneCapability(), false);
+        await tmux.killSession('deck_test_brain');
+        await tmux.deleteBuffer();
+        await tmux.stopPipePaneStream('deck_test_brain');
+        await tmux.cleanupOrphanFifos();
+        tmux.restoreWeztermPane('deck_test_brain', 'p0');
+        const probe = tmux.createTmuxHealthProbe();
+        assert.equal(await probe.exists('deck_test_brain'), false);
+        assert.equal(await probe.paneAlive('deck_test_brain'), false);
+
+        // Active terminal operations must fail fast (< 1s, no 7.5s backoff) with clear error.
+        const ops = [
+          ['newSession', () => tmux.newSession('deck_test_brain', 'sh')],
+          ['respawnPane', () => tmux.respawnPane('deck_test_brain', 'sh')],
+          ['sendKeys', () => tmux.sendKeys('deck_test_brain', 'hi')],
+          ['sendKey', () => tmux.sendKey('deck_test_brain', 'Enter')],
+          ['sendRawInput', () => tmux.sendRawInput('deck_test_brain', 'a')],
+          ['sendRawInputCtrlC1', () => tmux.sendRawInput('deck_test_brain', '\\x03')],
+          ['sendRawInputCtrlC2', () => tmux.sendRawInput('deck_test_brain', '\\x03')],
+          ['sendRawInputCtrlC3', () => tmux.sendRawInput('deck_test_brain', '\\x03')],
+          ['preparePrivateInputWriter', () => tmux.preparePrivateInputWriter('deck_test_brain')],
+          ['resizeSession', () => tmux.resizeSession('deck_test_brain', 80, 24)],
+          ['capturePane', () => tmux.capturePane('deck_test_brain')],
+          ['capturePaneVisible', () => tmux.capturePaneVisible('deck_test_brain')],
+          ['capturePaneHistory', () => tmux.capturePaneHistory('deck_test_brain')],
+          ['capturePaneScreen', () => tmux.capturePaneScreen('deck_test_brain')],
+          ['getCursorLine', () => tmux.getCursorLine('deck_test_brain')],
+          ['showBuffer', () => tmux.showBuffer()],
+          ['tmuxPasteBuffer', () => tmux.tmuxPasteBuffer('deck_test_brain', 'hi')],
+          ['startPipePaneStream', () => tmux.startPipePaneStream('deck_test_brain', '%0')],
+        ];
+        const t0 = Date.now();
+        for (const [label, fn] of ops) {
+          await assert.rejects(fn, /No terminal multiplexer found/, label);
+        }
+        const elapsedMs = Date.now() - t0;
+        assert.ok(elapsedMs < 1000, 'Expected fast failure, took ' + elapsedMs + 'ms');
+
+        // Dynamic lazy re-probe: once IMCODES_TMUX_BIN points to an executable tmux,
+        // subsequent calls upgrade BACKEND to 'tmux' without restarting the daemon.
+        process.env.IMCODES_TMUX_BIN = process.env.TEST_FAKE_TMUX_BIN;
+        assert.equal(await tmux.checkPipePaneCapability(), true);
+        assert.equal(tmux.BACKEND, 'tmux');
+        console.log('LAZY_TMUX_OK elapsedMs=' + elapsedMs);
+      `;
+      const lazyOut = execFileSync(
+        process.execPath,
+        ['--import', 'tsx', '--input-type=module', '-e', script],
+        {
+          cwd: REPO_ROOT,
+          env: {
+            HOME: fakeHome,
+            PATH: '/nonexistent',
+            IMCODES_HOME: path.join(fakeHome, '.imcodes'),
+            TEST_FAKE_TMUX_BIN: fakeTmuxBin,
+          },
+          encoding: 'utf8',
+          timeout: 20_000,
+        },
+      );
+      expect(lazyOut.trim()).toContain('LAZY_TMUX_OK');
+    }
+
+    // Direct tmux.ts module-load check with IMCODES_MEMORY_MCP_BACKEND=1 also succeeds cleanly.
+    const mcpBackendOut = execFileSync(
       process.execPath,
       ['--import', 'tsx', '-e', "import('./src/agent/tmux.ts').then(m => console.log('BACKEND=' + m.BACKEND))"],
       {
@@ -423,33 +538,7 @@ describe('tmux backend detection, macOS bundled tmux discovery, and POSIX wrappe
         encoding: 'utf8',
       },
     );
-    expect(okOut.trim()).toBe('BACKEND=tmux');
-
-    // Real no-mux negative subprocess check only on Linux where no absolute Homebrew/App
-    // candidate dirs are probed (macOS hosts may legitimately have Homebrew or IM.codes.app
-    // installed; darwin no-candidate throw is covered deterministically by the unit matrix above).
-    if (process.platform === 'linux') {
-      let negStderr = '';
-      let negStatus: number | null = 0;
-      try {
-        execFileSync(
-          process.execPath,
-          ['--import', 'tsx', '-e', "import('./src/agent/tmux.ts')"],
-          {
-            cwd: REPO_ROOT,
-            env: { HOME: fakeHome, PATH: '/nonexistent' },
-            stdio: 'pipe',
-            encoding: 'utf8',
-          },
-        );
-      } catch (err: unknown) {
-        const e = err as { status?: number | null; stderr?: string };
-        negStatus = e.status ?? null;
-        negStderr = e.stderr ?? '';
-      }
-      expect(negStatus).not.toBe(0);
-      expect(negStderr).toContain('No terminal multiplexer found');
-    }
+    expect(mcpBackendOut.trim()).toBe(process.platform === 'linux' ? 'BACKEND=none' : 'BACKEND=tmux');
 
     // End-to-end stdio MCP subprocess under stripped PATH with NO tmux/wezterm:
     // initialize + tools/list + tools/call (mcp_tool_search) must all respond promptly.

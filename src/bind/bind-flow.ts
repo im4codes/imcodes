@@ -25,6 +25,10 @@ import {
   installLocalControlledNodeOnBind,
   type InstallLocalControlledNodeDeps,
 } from './bind-controlled-node.js';
+import {
+  detectBackendWith,
+  type TerminalBackend,
+} from '../agent/tmux-backend-detect.js';
 
 /** Resolve the instance state directory lazily so scoped daemons never read or
  * write the default user's credentials when IMCODES_HOME is overridden. */
@@ -328,29 +332,22 @@ async function ensureWezTerm(): Promise<void> {
   process.exit(1);
 }
 
-async function ensureTmux(): Promise<void> {
-  try {
-    execSync('tmux -V', { stdio: 'ignore' });
-    return; // already installed
-  } catch {
-    // not found
+export async function ensureTmux(options?: {
+  detectBackend?: () => TerminalBackend;
+  warn?: (message: string) => void;
+}): Promise<TerminalBackend> {
+  const detect = options?.detectBackend ?? (() => detectBackendWith({ moduleUrl: import.meta.url }));
+  const warn = options?.warn ?? ((message: string) => console.warn(message));
+  const backend = detect();
+  if (backend !== 'none') {
+    return backend;
   }
-
-  if (process.platform === 'darwin') {
-    // Check brew is available
-    try {
-      execSync('which brew', { stdio: 'ignore' });
-    } catch {
-      console.error('tmux not found and Homebrew is not installed. Please install tmux manually: https://formulae.brew.sh/formula/tmux');
-      process.exit(1);
-    }
-    console.log('tmux not found — installing via Homebrew...');
-    execSync('brew install tmux', { stdio: 'inherit' });
-    console.log('tmux installed.');
-  } else {
-    console.error('tmux not found. Please install it with your package manager (e.g. apt install tmux).');
-    process.exit(1);
-  }
+  warn(
+    'Warning: No terminal multiplexer (tmux/wezterm) found. '
+    + 'Continuing bind — SDK/transport sessions do not require tmux. '
+    + 'Install tmux later (e.g. apt install tmux or brew install tmux) only if you need legacy tmux terminal sessions.',
+  );
+  return 'none';
 }
 
 async function installLaunchAgent(): Promise<void> {

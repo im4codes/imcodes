@@ -3,9 +3,11 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
-import { IMCODES_MEMORY_MCP_BACKEND_ENV } from '../daemon/mcp-stdio-lifecycle.js';
 
-export type TerminalBackend = 'tmux' | 'wezterm' | 'conpty';
+export type TerminalBackend = 'tmux' | 'wezterm' | 'conpty' | 'none';
+
+export const NO_TERMINAL_MULTIPLEXER_ERROR =
+  'No terminal multiplexer found. Install tmux (Linux/macOS), or set $IMCODES_MUX. SDK/transport sessions do not require tmux.';
 
 const MACOS_HOMEBREW_BIN_DIRS = ['/opt/homebrew/bin', '/usr/local/bin'] as const;
 const SYSTEM_TERMINFO_DIR = '/usr/share/terminfo';
@@ -21,6 +23,7 @@ export interface DetectBackendOptions {
   hasExecutable?: (filePath: string) => boolean;
   isDirectory?: (dirPath: string) => boolean;
   resolveNodePty?: () => void;
+  requireMultiplexer?: boolean;
 }
 
 function defaultHasCommand(cmd: string, env: NodeJS.ProcessEnv): boolean {
@@ -118,7 +121,9 @@ export function resolveBundledMacosTmuxCandidates(options: {
 }
 
 /**
- * Detect the terminal multiplexer backend. Runs once at module load in `tmux.ts`.
+ * Detect the terminal multiplexer backend. Returns `'none'` on mux-free POSIX
+ * hosts by default so SDK/transport sessions, MCP workers, daemon startup, and
+ * CLI commands never require tmux at module load time.
  *
  * Priority:
  * 1. `$IMCODES_MUX` explicit override
@@ -127,8 +132,7 @@ export function resolveBundledMacosTmuxCandidates(options: {
  * 4. Explicit `$IMCODES_TMUX_BIN` executable
  * 5. On `darwin`: Homebrew dirs, then bundled PC App `Contents/Resources/bin` (+ `TERMINFO_DIRS`)
  * 6. System `which wezterm` on existing `PATH`
- * 7. If `IMCODES_MEMORY_MCP_BACKEND=1`, degrade to `'tmux'` instead of throwing at module load
- * 8. Otherwise throw `No terminal multiplexer found...`
+ * 7. Return `'none'` (or throw `NO_TERMINAL_MULTIPLEXER_ERROR` if `requireMultiplexer` is true)
  */
 export function detectBackendWith(options: DetectBackendOptions = {}): TerminalBackend {
   const platform = options.platform ?? process.platform;
@@ -202,12 +206,9 @@ export function detectBackendWith(options: DetectBackendOptions = {}): TerminalB
     return 'wezterm';
   }
 
-  // 7. Defense-in-depth for lightweight MCP backend workers on mux-free POSIX hosts
-  if (env[IMCODES_MEMORY_MCP_BACKEND_ENV] === '1') {
-    return 'tmux';
+  // 7. Return 'none' by default so SDK/transport sessions stay tmux-free.
+  if (options.requireMultiplexer) {
+    throw new Error(NO_TERMINAL_MULTIPLEXER_ERROR);
   }
-
-  throw new Error(
-    'No terminal multiplexer found. Install tmux (Linux/macOS), or set $IMCODES_MUX.',
-  );
+  return 'none';
 }
