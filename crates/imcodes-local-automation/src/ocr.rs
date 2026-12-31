@@ -570,15 +570,17 @@ done
     async fn kills_hung_worker_on_timeout_and_recovers_on_next_request() {
         let dir = tempfile::tempdir().expect("tempdir");
         let marker = dir.path().join("hung-once");
-        let pid_file = dir.path().join("hung-pid");
         let script = write_script(
             dir.path(),
             "fake-ocr-timeout.sh",
             &format!(
                 r#"#!/bin/sh
+req=0
 while IFS= read -r _line; do
-  if [ ! -f "{marker}" ]; then
-    echo "$$" > "{pid_file}"
+  req=$((req + 1))
+  if [ "$req" -eq 1 ] && [ ! -f "{marker}" ]; then
+    printf '{{"ok":true,"hits":[{{"text":"warmup-%s","confidence":1.0,"bbox":[0.0,0.0,1.0,1.0]}}]}}\n' "$$"
+  elif [ ! -f "{marker}" ]; then
     touch "{marker}"
     sleep 10
   else
@@ -587,7 +589,6 @@ while IFS= read -r _line; do
 done
 "#,
                 marker = marker.display(),
-                pid_file = pid_file.display(),
             ),
         );
         let engine = VisionOcrEngine::with_limits(
@@ -595,21 +596,38 @@ done
             true,
             10,
             Duration::from_secs(60),
-            Duration::from_millis(150),
-            Duration::from_millis(150),
+            Duration::from_secs(5),
+            Duration::from_millis(250),
         );
         let region = ScanRegion::default();
-        let err = engine.recognize(b"png", &region).await.expect_err("first call times out");
-        assert!(err.contains("timed out"), "unexpected error: {err}");
-        let hung_pid: u32 = std::fs::read_to_string(&pid_file)
-            .expect("read hung pid")
-            .trim()
+        // Warm up the worker first so shell startup never races the request timeout.
+        let warm = engine.recognize(b"warmup", &region).await.expect("warmup succeeds");
+        let hung_pid: u32 = warm[0]
+            .text
+            .strip_prefix("warmup-")
+            .expect("warmup prefix")
             .parse()
-            .expect("parse pid");
+            .expect("parse warmup pid");
+        assert!(process_exists(hung_pid), "warmed worker pid {hung_pid} should be running");
+
+        let started = Instant::now();
+        let err = engine.recognize(b"png", &region).await.expect_err("second call times out");
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "timeout exceeded expected bound: {:?}",
+            started.elapsed()
+        );
         assert!(!process_exists(hung_pid), "timed-out worker pid {hung_pid} should be reaped");
 
-        let recovered = engine.recognize(b"png", &region).await.expect("second call recovers");
-        assert!(recovered[0].text.starts_with("recovered-"));
+        let recovered = engine.recognize(b"png", &region).await.expect("third call recovers");
+        let recovered_pid: u32 = recovered[0]
+            .text
+            .strip_prefix("recovered-")
+            .expect("recovered prefix")
+            .parse()
+            .expect("parse recovered pid");
+        assert_ne!(hung_pid, recovered_pid, "recovery should launch a fresh worker");
     }
 
     #[tokio::test]
@@ -659,15 +677,15 @@ done
     async fn kills_worker_stalled_before_reading_stdin_on_large_frame_and_recovers() {
         let dir = tempfile::tempdir().expect("tempdir");
         let marker = dir.path().join("stalled-once");
-        let pid_file = dir.path().join("stalled-pid");
         let script = write_script(
             dir.path(),
             "fake-ocr-stdin-stall.sh",
             &format!(
                 r#"#!/bin/sh
 if [ ! -f "{marker}" ]; then
-  echo "$$" > "{pid_file}"
+  IFS= read -r _warmup
   touch "{marker}"
+  printf '{{"ok":true,"hits":[{{"text":"warmup-%s","confidence":1.0,"bbox":[0.0,0.0,1.0,1.0]}}]}}\n' "$$"
   sleep 10
   exit 0
 fi
@@ -676,7 +694,6 @@ while IFS= read -r _line; do
 done
 "#,
                 marker = marker.display(),
-                pid_file = pid_file.display(),
             ),
         );
         let engine = VisionOcrEngine::with_limits(
@@ -684,10 +701,20 @@ done
             true,
             10,
             Duration::from_secs(60),
-            Duration::from_millis(150),
-            Duration::from_millis(150),
+            Duration::from_secs(5),
+            Duration::from_millis(250),
         );
         let region = ScanRegion::default();
+        // Warm up the worker so it is alive and stops reading stdin before the large frame arrives.
+        let warm = engine.recognize(b"warmup", &region).await.expect("warmup succeeds");
+        let stalled_pid: u32 = warm[0]
+            .text
+            .strip_prefix("warmup-")
+            .expect("warmup prefix")
+            .parse()
+            .expect("parse warmup pid");
+        assert!(process_exists(stalled_pid), "warmed worker pid {stalled_pid} should be running");
+
         // >512 KiB encoded payload exceeds standard 64 KiB pipe capacity so write_all stalls if unbounded.
         let large_png = vec![0x42u8; 512 * 1024];
         let started = Instant::now();
@@ -701,18 +728,19 @@ done
             "timeout exceeded expected bound: {:?}",
             started.elapsed()
         );
-        let stalled_pid: u32 = std::fs::read_to_string(&pid_file)
-            .expect("read stalled pid")
-            .trim()
-            .parse()
-            .expect("parse pid");
         assert!(!process_exists(stalled_pid), "stalled worker pid {stalled_pid} should be reaped");
 
         let recovered = engine
             .recognize(b"small", &region)
             .await
             .expect("next call recovers after stdin write stall");
-        assert!(recovered[0].text.starts_with("recovered-large-"));
+        let recovered_pid: u32 = recovered[0]
+            .text
+            .strip_prefix("recovered-large-")
+            .expect("recovered prefix")
+            .parse()
+            .expect("parse recovered pid");
+        assert_ne!(stalled_pid, recovered_pid, "recovery should launch a fresh worker");
     }
 
     #[test]
