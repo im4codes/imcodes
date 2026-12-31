@@ -3,11 +3,14 @@ import {
   MOBILE_ASSISTANT_API_PATH,
   MOBILE_ASSISTANT_COMMAND,
   MOBILE_ASSISTANT_COMMAND_STATUS,
+  MOBILE_ASSISTANT_ERROR,
   MOBILE_ASSISTANT_WS_MSG,
 } from '@shared/mobile-assistant.js';
 import {
+  attachNativePersonalAssistantLifecycleListeners,
   clearNativePersonalAssistantAuth,
   configureNativePersonalAssistantAuth,
+  detachNativePersonalAssistantLifecycleListeners,
   drainPendingMobileAssistantCommands,
   getNativePersonalAssistantStatus,
   handleMobileAssistantPendingWsMessage,
@@ -316,5 +319,233 @@ describe('web/src/mobile-assistant-bridge', () => {
     expect((await runNativePersonalAssistantSelfCheck())?.deviceId).toBe('android-pixel-1');
     await clearNativePersonalAssistantAuth();
     expect(clearAuth).toHaveBeenCalledTimes(1);
+  });
+
+  it('passes expiresAt/userId/serverOrigin and skips POST /result on skipReport or duplicate/transient errors', async () => {
+    const outcomes = [
+      { ok: false, errorCode: MOBILE_ASSISTANT_ERROR.COMMAND_IN_FLIGHT, errorMessage: 'busy' },
+      { ok: false, errorCode: MOBILE_ASSISTANT_ERROR.ACCOUNT_MISMATCH, errorMessage: 'switched' },
+      { ok: false, errorCode: MOBILE_ASSISTANT_ERROR.COMMAND_EXPIRED, errorMessage: 'expired' },
+      { ok: true, duplicate: true, skipReport: true, data: { cached: true } },
+    ];
+    let idx = 0;
+    const executeMock = vi.fn(async () => outcomes[idx++] ?? { ok: true, data: {} });
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'android',
+      Plugins: {
+        MobileAssistant: {
+          configureAuth: vi.fn(async () => ({ ok: true })),
+          executePersonalAssistantCommand: executeMock,
+        },
+      },
+    };
+
+    await configureNativePersonalAssistantAuth({
+      serverOrigin: 'https://app.im.codes/',
+      userId: 'u-1',
+      apiKey: 'k-1',
+    });
+
+    const now = Date.now();
+    const postedPaths: string[] = [];
+    const apiFetchImpl = vi.fn(async (path: string) => {
+      if (path.startsWith(MOBILE_ASSISTANT_API_PATH.COMMANDS_PENDING)) {
+        return {
+          ok: true,
+          commands: outcomes.map((_, i) => ({
+            commandId: `macmd_skip_${i}`,
+            deviceId: 'android-1',
+            command: MOBILE_ASSISTANT_COMMAND.ALARM_LIST,
+            payload: {},
+            createdAt: now,
+            expiresAt: now + 10_000,
+          })),
+        };
+      }
+      postedPaths.push(path);
+      return { ok: true };
+    });
+
+    const executed = await drainPendingMobileAssistantCommands('android-1', { apiFetchImpl: apiFetchImpl as never });
+    expect(executed).toBe(0);
+    expect(postedPaths).toEqual([]);
+    expect(executeMock).toHaveBeenCalledTimes(outcomes.length);
+    expect(executeMock.mock.calls[0]?.[0]).toMatchObject({
+      commandId: 'macmd_skip_0',
+      userId: 'u-1',
+      serverOrigin: 'https://app.im.codes',
+      expiresAt: now + 10_000,
+    });
+  });
+
+  it('aborts WS command execution when auth switches during detail fetch or mid-execution', async () => {
+    let resolveDetail!: (value: unknown) => void;
+    let resolveExec!: (value: unknown) => void;
+    const executeMock = vi.fn(
+      () => new Promise<{ ok: boolean; data?: unknown }>((resolve) => { resolveExec = resolve; }),
+    );
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'android',
+      Plugins: {
+        MobileAssistant: {
+          configureAuth: vi.fn(async () => ({ ok: true })),
+          getPersonalAssistantStatus: vi.fn(async () => ({
+            supported: true,
+            deviceId: 'android-1',
+            platform: 'android',
+            deviceName: 'Pixel',
+            capabilities: { alarm: true },
+          })),
+          executePersonalAssistantCommand: executeMock,
+        },
+      },
+    };
+
+    await configureNativePersonalAssistantAuth({
+      serverOrigin: 'https://app.im.codes',
+      userId: 'u-a',
+      apiKey: 'k-a',
+    });
+
+    const postedPaths: string[] = [];
+    const detailFetch = vi.fn((path: string) => {
+      if (path === MOBILE_ASSISTANT_API_PATH.commandById('macmd_switch_fetch')) {
+        return new Promise((resolve) => { resolveDetail = resolve; });
+      }
+      postedPaths.push(path);
+      return Promise.resolve({ ok: true });
+    });
+
+    const wsPromise = handleMobileAssistantPendingWsMessage({
+      type: MOBILE_ASSISTANT_WS_MSG.COMMAND_PENDING,
+      commandId: 'macmd_switch_fetch',
+      deviceId: 'android-1',
+      command: MOBILE_ASSISTANT_COMMAND.ALARM_LIST,
+      expiresAt: Date.now() + 10_000,
+    }, { apiFetchImpl: detailFetch as never });
+
+    await vi.waitFor(() => expect(detailFetch).toHaveBeenCalledTimes(1));
+    await configureNativePersonalAssistantAuth({
+      serverOrigin: 'https://app.im.codes',
+      userId: 'u-b',
+      apiKey: 'k-b',
+    });
+    resolveDetail({
+      ok: true,
+      command: {
+        commandId: 'macmd_switch_fetch',
+        deviceId: 'android-1',
+        command: MOBILE_ASSISTANT_COMMAND.ALARM_LIST,
+        payload: {},
+        status: MOBILE_ASSISTANT_COMMAND_STATUS.PENDING,
+        createdAt: Date.now(),
+        expiresAt: Date.now() + 10_000,
+      },
+    });
+    expect(await wsPromise).toBe(false);
+    expect(executeMock).not.toHaveBeenCalled();
+
+    // Also test switch during native execution suppresses /result POST.
+    const execFetch = vi.fn(async (path: string) => {
+      if (path.startsWith(MOBILE_ASSISTANT_API_PATH.COMMANDS_PENDING)) {
+        return {
+          ok: true,
+          commands: [{
+            commandId: 'macmd_switch_exec',
+            deviceId: 'android-1',
+            command: MOBILE_ASSISTANT_COMMAND.ALARM_LIST,
+            payload: {},
+            createdAt: Date.now(),
+            expiresAt: Date.now() + 10_000,
+          }],
+        };
+      }
+      postedPaths.push(path);
+      return { ok: true };
+    });
+    const drainPromise = drainPendingMobileAssistantCommands('android-1', { apiFetchImpl: execFetch as never });
+    await vi.waitFor(() => expect(executeMock).toHaveBeenCalledTimes(1));
+    await clearNativePersonalAssistantAuth();
+    resolveExec({ ok: true, data: { alarms: [] } });
+    expect(await drainPromise).toBe(0);
+    expect(postedPaths).toEqual([]);
+  });
+
+  it('coalesces concurrent syncNativePersonalAssistantDevice calls into one trailing pass', async () => {
+    let releaseFirst!: (v: unknown) => void;
+    let syncCalls = 0;
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'android',
+      Plugins: {
+        MobileAssistant: {
+          syncPersonalAssistantDevice: vi.fn(() => {
+            syncCalls += 1;
+            if (syncCalls === 1) {
+              return new Promise((resolve) => { releaseFirst = resolve; });
+            }
+            return Promise.resolve({
+              supported: true,
+              deviceId: 'android-1',
+              platform: 'android',
+              deviceName: 'Pixel',
+              capabilities: { alarm: true },
+            });
+          }),
+          executePersonalAssistantCommand: vi.fn(async () => ({ ok: true, data: {} })),
+        },
+      },
+    };
+    const apiFetchImpl = vi.fn(async (path: string) => {
+      if (path.startsWith(MOBILE_ASSISTANT_API_PATH.COMMANDS_PENDING)) {
+        return { ok: true, commands: [] };
+      }
+      return { ok: true };
+    });
+
+    const p1 = syncNativePersonalAssistantDevice({ apiFetchImpl: apiFetchImpl as never });
+    const p2 = syncNativePersonalAssistantDevice({ apiFetchImpl: apiFetchImpl as never });
+    const p3 = syncNativePersonalAssistantDevice({ apiFetchImpl: apiFetchImpl as never });
+    releaseFirst({
+      supported: true,
+      deviceId: 'android-1',
+      platform: 'android',
+      deviceName: 'Pixel',
+      capabilities: { alarm: true },
+    });
+    await Promise.all([p1, p2, p3]);
+    expect(syncCalls).toBe(2);
+  });
+
+  it('attaches idempotent visibilitychange/online listeners that trigger device sync and clean up', async () => {
+    const syncSpy = vi.fn(async () => ({ supported: false }));
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'android',
+      Plugins: {
+        MobileAssistant: {
+          syncPersonalAssistantDevice: syncSpy,
+        },
+      },
+    };
+
+    const cleanup1 = attachNativePersonalAssistantLifecycleListeners();
+    const cleanup2 = attachNativePersonalAssistantLifecycleListeners();
+    expect(cleanup2).toBe(cleanup1);
+
+    Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+    window.dispatchEvent(new Event('online'));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(syncSpy).toHaveBeenCalled();
+    const callsBeforeDetach = syncSpy.mock.calls.length;
+
+    detachNativePersonalAssistantLifecycleListeners();
+    document.dispatchEvent(new Event('visibilitychange'));
+    window.dispatchEvent(new Event('online'));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(syncSpy.mock.calls.length).toBe(callsBeforeDetach);
   });
 });

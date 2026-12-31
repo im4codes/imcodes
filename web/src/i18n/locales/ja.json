@@ -8579,7 +8579,8 @@
     "perm": {
       "granted": "許可済み",
       "denied": "未許可",
-      "read_only": "読み取り専用"
+      "read_only": "読み取り専用",
+      "inexact": "おおよそ"
     },
     "cap": {
       "location": {

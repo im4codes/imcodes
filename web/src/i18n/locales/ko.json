@@ -8579,7 +8579,8 @@
     "perm": {
       "granted": "허용됨",
       "denied": "미허용",
-      "read_only": "읽기 전용"
+      "read_only": "읽기 전용",
+      "inexact": "비정밀"
     },
     "cap": {
       "location": {

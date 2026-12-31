@@ -121,6 +121,8 @@ public final class MobileAssistantBackgroundRunner {
                 return MobileAssistantCalendarHelper.listEvents(context, store, payload);
             case MobileAssistantStore.CMD_CALENDAR_CREATE_EVENT:
                 return MobileAssistantCalendarHelper.createEvent(context, store, payload);
+            case MobileAssistantStore.CMD_CALENDAR_UPDATE_EVENT:
+                return MobileAssistantCalendarHelper.updateEvent(context, store, payload);
             case MobileAssistantStore.CMD_CALENDAR_DELETE_EVENT:
                 return MobileAssistantCalendarHelper.deleteEvent(context, store, payload);
             case MobileAssistantStore.CMD_REMINDERS_LIST:

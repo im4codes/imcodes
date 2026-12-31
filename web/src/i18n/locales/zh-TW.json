@@ -8579,7 +8579,8 @@
     "perm": {
       "granted": "已授權",
       "denied": "未授權",
-      "read_only": "僅可讀"
+      "read_only": "僅可讀",
+      "inexact": "非精確"
     },
     "cap": {
       "location": {

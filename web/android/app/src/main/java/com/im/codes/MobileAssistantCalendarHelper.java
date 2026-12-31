@@ -237,6 +237,188 @@ public final class MobileAssistantCalendarHelper {
         }
     }
 
+    /** Pure-JVM testable validator for `calendar.update_event`. */
+    public static final class CalendarUpdateSpec {
+        public final String rawId;
+        public final long eventId;
+        @Nullable public final String title;
+        @Nullable public final Long startAtMs;
+        @Nullable public final Long endAtMs;
+        @Nullable public final Boolean allDay;
+        @Nullable public final String location;
+        @Nullable public final String notes;
+        @Nullable public final Integer alarmOffsetMinutes;
+
+        CalendarUpdateSpec(
+                String rawId,
+                long eventId,
+                @Nullable String title,
+                @Nullable Long startAtMs,
+                @Nullable Long endAtMs,
+                @Nullable Boolean allDay,
+                @Nullable String location,
+                @Nullable String notes,
+                @Nullable Integer alarmOffsetMinutes) {
+            this.rawId = rawId;
+            this.eventId = eventId;
+            this.title = title;
+            this.startAtMs = startAtMs;
+            this.endAtMs = endAtMs;
+            this.allDay = allDay;
+            this.location = location;
+            this.notes = notes;
+            this.alarmOffsetMinutes = alarmOffsetMinutes;
+        }
+    }
+
+    @Nullable
+    public static CalendarUpdateSpec validateEventUpdate(@Nullable JSONObject payload) {
+        if (payload == null) return null;
+        String rawId = MobileAssistantStore.sanitizeText(payload, "id", 256);
+        if (rawId == null) return null;
+        String baseIdStr = rawId;
+        int sepIdx = rawId.indexOf(OCCURRENCE_SEP);
+        if (sepIdx > 0) baseIdStr = rawId.substring(0, sepIdx);
+        long eventId;
+        try {
+            eventId = Long.parseLong(baseIdStr);
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
+
+        boolean hasField = false;
+        String title = null;
+        if (payload.has("title") && !payload.isNull("title")) {
+            title = MobileAssistantStore.sanitizeText(payload, "title", MobileAssistantStore.MAX_TITLE_CHARS);
+            if (title == null) return null;
+            hasField = true;
+        }
+        Long startMs = null;
+        if (payload.has("startIso") && !payload.isNull("startIso")) {
+            startMs = MobileAssistantStore.parseIsoToEpochMs(payload.optString("startIso", null));
+            if (startMs == null) return null;
+            hasField = true;
+        } else if (payload.has("startAtMs") && !payload.isNull("startAtMs")) {
+            startMs = MobileAssistantStore.strictLong(payload, "startAtMs");
+            if (startMs == null || startMs <= 0L) return null;
+            hasField = true;
+        }
+        Long endMs = null;
+        if (payload.has("endIso") && !payload.isNull("endIso")) {
+            endMs = MobileAssistantStore.parseIsoToEpochMs(payload.optString("endIso", null));
+            if (endMs == null) return null;
+            hasField = true;
+        } else if (payload.has("endAtMs") && !payload.isNull("endAtMs")) {
+            endMs = MobileAssistantStore.strictLong(payload, "endAtMs");
+            if (endMs == null || endMs <= 0L) return null;
+            hasField = true;
+        }
+        if (startMs != null && endMs != null && endMs < startMs) return null;
+
+        Boolean allDay = null;
+        if (payload.has("allDay") && !payload.isNull("allDay")) {
+            allDay = MobileAssistantStore.strictBoolean(payload, "allDay");
+            if (allDay == null) return null;
+            hasField = true;
+        }
+        String location = null;
+        if (payload.has("location") && !payload.isNull("location")) {
+            location = MobileAssistantStore.sanitizeText(payload, "location", MobileAssistantStore.MAX_LOCATION_CHARS);
+            if (location == null) return null;
+            hasField = true;
+        }
+        String notes = null;
+        if (payload.has("notes") && !payload.isNull("notes")) {
+            notes = MobileAssistantStore.sanitizeText(payload, "notes", MobileAssistantStore.MAX_NOTES_CHARS);
+            if (notes == null) return null;
+            hasField = true;
+        }
+        Integer alarmOffsetMinutes = null;
+        if (payload.has("alarmOffsetMinutes") && !payload.isNull("alarmOffsetMinutes")) {
+            alarmOffsetMinutes = MobileAssistantStore.strictInt(payload, "alarmOffsetMinutes");
+            if (alarmOffsetMinutes == null || alarmOffsetMinutes < -10_080 || alarmOffsetMinutes > 10_080) return null;
+            hasField = true;
+        }
+        if (!hasField) return null;
+        return new CalendarUpdateSpec(rawId, eventId, title, startMs, endMs, allDay, location, notes, alarmOffsetMinutes);
+    }
+
+    public static JSONObject updateEvent(Context context, MobileAssistantStore store, @Nullable JSONObject payload) {
+        if (!store.isCapabilityEnabled(MobileAssistantStore.CAP_CALENDAR)) {
+            return MobileAssistantStore.errorResult(
+                    MobileAssistantStore.ERROR_CAPABILITY_DISABLED,
+                    "Calendar capability is turned off."
+            );
+        }
+        if (!hasCalendarWritePermission(context)) {
+            return MobileAssistantStore.errorResult(
+                    MobileAssistantStore.ERROR_PERMISSION_DENIED,
+                    "Calendar write permission not granted."
+            );
+        }
+        CalendarUpdateSpec spec = validateEventUpdate(payload);
+        if (spec == null) {
+            return MobileAssistantStore.errorResult(
+                    MobileAssistantStore.ERROR_INVALID_REQUEST,
+                    "Valid event id and at least one updatable field are required."
+            );
+        }
+        try {
+            ContentResolver cr = context.getContentResolver();
+            Uri eventUri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, spec.eventId);
+            ContentValues values = new ContentValues();
+            if (spec.title != null) values.put(CalendarContract.Events.TITLE, spec.title);
+            if (spec.startAtMs != null) values.put(CalendarContract.Events.DTSTART, spec.startAtMs);
+            if (spec.endAtMs != null) values.put(CalendarContract.Events.DTEND, spec.endAtMs);
+            if (spec.allDay != null) values.put(CalendarContract.Events.ALL_DAY, spec.allDay ? 1 : 0);
+            if (spec.location != null) values.put(CalendarContract.Events.EVENT_LOCATION, spec.location);
+            if (spec.notes != null) values.put(CalendarContract.Events.DESCRIPTION, spec.notes);
+
+            if (values.size() > 0) {
+                int updated = cr.update(eventUri, values, null, null);
+                if (updated <= 0) {
+                    return MobileAssistantStore.errorResult(MobileAssistantStore.ERROR_NOT_FOUND, "Event not found.");
+                }
+            } else if (spec.alarmOffsetMinutes != null) {
+                try (Cursor exists = cr.query(eventUri, new String[]{ CalendarContract.Events._ID }, null, null, null)) {
+                    if (exists == null || !exists.moveToFirst()) {
+                        return MobileAssistantStore.errorResult(MobileAssistantStore.ERROR_NOT_FOUND, "Event not found.");
+                    }
+                }
+            }
+            if (spec.alarmOffsetMinutes != null) {
+                cr.delete(CalendarContract.Reminders.CONTENT_URI, CalendarContract.Reminders.EVENT_ID + " = ?", new String[]{ String.valueOf(spec.eventId) });
+                ContentValues remVals = new ContentValues();
+                remVals.put(CalendarContract.Reminders.EVENT_ID, spec.eventId);
+                remVals.put(CalendarContract.Reminders.MINUTES, Math.abs(spec.alarmOffsetMinutes));
+                remVals.put(CalendarContract.Reminders.METHOD, CalendarContract.Reminders.METHOD_ALERT);
+                cr.insert(CalendarContract.Reminders.CONTENT_URI, remVals);
+            }
+
+            JSONObject eventObj = new JSONObject();
+            eventObj.put("id", spec.rawId);
+            if (spec.title != null) eventObj.put("title", spec.title);
+            if (spec.startAtMs != null) {
+                eventObj.put("startAtMs", spec.startAtMs);
+                eventObj.put("startIso", MobileAssistantStore.formatEpochMsToIso(spec.startAtMs));
+            }
+            if (spec.endAtMs != null) {
+                eventObj.put("endAtMs", spec.endAtMs);
+                eventObj.put("endIso", MobileAssistantStore.formatEpochMsToIso(spec.endAtMs));
+            }
+            if (spec.allDay != null) eventObj.put("allDay", spec.allDay);
+            if (spec.location != null) eventObj.put("location", spec.location);
+            if (spec.notes != null) eventObj.put("notes", spec.notes);
+            JSONObject out = new JSONObject();
+            out.put("event", eventObj);
+            out.put("updated", true);
+            return MobileAssistantStore.okResult(out);
+        } catch (Throwable t) {
+            Log.w(TAG, "calendar.update_event failed", t);
+            return MobileAssistantStore.errorResult(MobileAssistantStore.ERROR_EXECUTION_FAILED, t.getMessage());
+        }
+    }
+
     public static JSONObject deleteEvent(Context context, MobileAssistantStore store, @Nullable JSONObject payload) {
         if (!store.isCapabilityEnabled(MobileAssistantStore.CAP_CALENDAR)) {
             return MobileAssistantStore.errorResult(
@@ -386,6 +568,10 @@ public final class MobileAssistantCalendarHelper {
             priority = p;
         }
 
+        String scope = store.getActiveScope();
+        if (scope == null) {
+            return MobileAssistantStore.errorResult(MobileAssistantStore.ERROR_ACCOUNT_MISMATCH, "No active account bound.");
+        }
         String id = "rem_" + UUID.randomUUID().toString().replace("-", "").substring(0, 16);
         JSONObject record = new JSONObject();
         try {
@@ -393,6 +579,7 @@ public final class MobileAssistantCalendarHelper {
             record.put("title", title);
             record.put("completed", false);
             record.put("priority", priority);
+            record.put("accountScope", scope);
             record.put("createdAtMs", System.currentTimeMillis());
             if (notes != null) record.put("notes", notes);
             if (dueMs != null) {
@@ -401,12 +588,24 @@ public final class MobileAssistantCalendarHelper {
             }
         } catch (JSONException ignored) {
         }
-        JSONArray list = store.loadReminders();
-        list.put(record);
-        store.saveReminders(list);
+        final boolean[] capacityExceeded = { false };
+        store.mutateReminders(current -> {
+            if (current.length() >= MobileAssistantStore.MAX_STORED_ITEMS) {
+                capacityExceeded[0] = true;
+                return null;
+            }
+            current.put(record);
+            return current;
+        });
+        if (capacityExceeded[0]) {
+            return MobileAssistantStore.errorResult(
+                    MobileAssistantStore.ERROR_LIMIT_REACHED,
+                    "Maximum reminder limit (200) reached."
+            );
+        }
 
         if (dueMs != null && dueMs > System.currentTimeMillis()) {
-            scheduleReminderNotification(context, id, title, dueMs);
+            scheduleReminderNotification(context, id, title, dueMs, scope);
         }
         JSONObject out = new JSONObject();
         try {
@@ -429,25 +628,27 @@ public final class MobileAssistantCalendarHelper {
         }
         boolean completed = payload == null || !payload.has("completed")
                 || Boolean.TRUE.equals(MobileAssistantStore.strictBoolean(payload, "completed"));
-        JSONArray list = store.loadReminders();
-        JSONObject matched = null;
-        for (int i = 0; i < list.length(); i++) {
-            JSONObject obj = list.optJSONObject(i);
-            if (obj != null && id.equals(obj.optString("id", ""))) {
-                try {
-                    obj.put("completed", completed);
-                    matched = obj;
-                } catch (JSONException ignored) {
+        String scope = store.getActiveScope();
+        final boolean[] found = { false };
+        store.mutateReminders(list -> {
+            for (int i = 0; i < list.length(); i++) {
+                JSONObject obj = list.optJSONObject(i);
+                if (obj != null && id.equals(obj.optString("id", ""))) {
+                    try {
+                        obj.put("completed", completed);
+                        found[0] = true;
+                    } catch (JSONException ignored) {
+                    }
+                    break;
                 }
-                break;
             }
-        }
-        if (matched == null) {
+            return found[0] ? list : null;
+        });
+        if (!found[0]) {
             return MobileAssistantStore.errorResult(MobileAssistantStore.ERROR_NOT_FOUND, "Reminder not found.");
         }
-        store.saveReminders(list);
         if (completed) {
-            cancelReminderNotification(context, id);
+            cancelReminderNotification(context, id, scope);
         }
         JSONObject out = new JSONObject();
         try {
@@ -469,23 +670,25 @@ public final class MobileAssistantCalendarHelper {
         if (id == null) {
             return MobileAssistantStore.errorResult(MobileAssistantStore.ERROR_INVALID_REQUEST, "Reminder id is required.");
         }
-        JSONArray list = store.loadReminders();
-        JSONArray kept = new JSONArray();
-        boolean removed = false;
-        for (int i = 0; i < list.length(); i++) {
-            JSONObject obj = list.optJSONObject(i);
-            if (obj == null) continue;
-            if (id.equals(obj.optString("id", ""))) {
-                removed = true;
-            } else {
-                kept.put(obj);
+        String scope = store.getActiveScope();
+        final boolean[] removed = { false };
+        store.mutateReminders(list -> {
+            JSONArray kept = new JSONArray();
+            for (int i = 0; i < list.length(); i++) {
+                JSONObject obj = list.optJSONObject(i);
+                if (obj == null) continue;
+                if (id.equals(obj.optString("id", ""))) {
+                    removed[0] = true;
+                } else {
+                    kept.put(obj);
+                }
             }
-        }
-        if (!removed) {
+            return removed[0] ? kept : null;
+        });
+        if (!removed[0]) {
             return MobileAssistantStore.errorResult(MobileAssistantStore.ERROR_NOT_FOUND, "Reminder not found.");
         }
-        store.saveReminders(kept);
-        cancelReminderNotification(context, id);
+        cancelReminderNotification(context, id, scope);
         JSONObject out = new JSONObject();
         try {
             out.put("id", id);
@@ -495,10 +698,21 @@ public final class MobileAssistantCalendarHelper {
         return MobileAssistantStore.okResult(out);
     }
 
-    public static void scheduleReminderNotification(Context context, String id, String title, long dueAtMs) {
+    public static void cancelScheduledRemindersForScope(Context context, @Nullable String scopeKey) {
+        if (scopeKey == null || scopeKey.isEmpty()) return;
+        MobileAssistantStore store = new MobileAssistantStore(context);
+        JSONArray reminders = store.loadRemindersForScope(scopeKey);
+        for (int i = 0; i < reminders.length(); i++) {
+            JSONObject rem = reminders.optJSONObject(i);
+            if (rem == null) continue;
+            cancelReminderNotification(context, rem.optString("id", ""), scopeKey);
+        }
+    }
+
+    public static void scheduleReminderNotification(Context context, String id, String title, long dueAtMs, @Nullable String accountScope) {
         AlarmManager am = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
         if (am == null || id == null || id.isEmpty()) return;
-        PendingIntent pi = buildReminderPendingIntent(context, id, title);
+        PendingIntent pi = buildReminderPendingIntent(context, id, title, accountScope);
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, dueAtMs, pi);
@@ -510,22 +724,26 @@ public final class MobileAssistantCalendarHelper {
         }
     }
 
-    public static void cancelReminderNotification(Context context, String id) {
+    public static void cancelReminderNotification(Context context, String id, @Nullable String accountScope) {
         AlarmManager am = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
         if (am == null || id == null || id.isEmpty()) return;
-        PendingIntent pi = buildReminderPendingIntent(context, id, "");
+        PendingIntent pi = buildReminderPendingIntent(context, id, "", accountScope);
         am.cancel(pi);
         pi.cancel();
     }
 
-    private static PendingIntent buildReminderPendingIntent(Context context, String id, String title) {
+    private static PendingIntent buildReminderPendingIntent(Context context, String id, String title, @Nullable String accountScope) {
         Intent intent = new Intent(context, MobileAssistantAlarmReceiver.class);
         intent.setAction(MobileAssistantAlarmReceiver.ACTION_REMINDER_FIRE);
         intent.putExtra(MobileAssistantAlarmReceiver.EXTRA_REMINDER_ID, id);
         intent.putExtra(MobileAssistantAlarmReceiver.EXTRA_LABEL, title);
+        if (accountScope != null) {
+            intent.putExtra(MobileAssistantAlarmReceiver.EXTRA_ACCOUNT_SCOPE, accountScope);
+        }
+        int requestCode = Math.abs(("rem:" + (accountScope != null ? accountScope : "") + ":" + id).hashCode());
         return PendingIntent.getBroadcast(
                 context,
-                Math.abs(("rem:" + id).hashCode()),
+                requestCode,
                 intent,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
         );

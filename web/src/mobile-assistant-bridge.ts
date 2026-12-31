@@ -53,6 +53,8 @@ export interface NativePersonalAssistantCommandResult {
   data?: unknown;
   errorCode?: string;
   errorMessage?: string;
+  duplicate?: boolean;
+  skipReport?: boolean;
 }
 
 interface NativePersonalAssistantPluginContract {
@@ -72,6 +74,9 @@ interface NativePersonalAssistantPluginContract {
     commandId: string;
     command: MobileAssistantCommand;
     payload: Record<string, unknown>;
+    expiresAt?: number;
+    userId?: string;
+    serverOrigin?: string;
   }) => Promise<NativePersonalAssistantCommandResult>;
   syncPersonalAssistantDevice?: (args?: {
     serverOrigin?: string;
@@ -89,9 +94,28 @@ interface NativePersonalAssistantPluginContract {
 }
 
 const MAX_RECENT_COMPLETED_COMMANDS = 128;
+const SKIP_REPORT_ERROR_CODES = new Set<string>([
+  MOBILE_ASSISTANT_ERROR.COMMAND_IN_FLIGHT,
+  MOBILE_ASSISTANT_ERROR.ACCOUNT_MISMATCH,
+  MOBILE_ASSISTANT_ERROR.COMMAND_EXPIRED,
+]);
 const inFlightCommands = new Set<string>();
 const completedCommands = new Map<string, number>();
 let cachedLocalDeviceId: string | null = null;
+let bridgeAuthGeneration = 0;
+let activeBridgeAuth: { serverOrigin: string; userId: string } | null = null;
+let syncInFlight: Promise<boolean> | null = null;
+let resyncPending = false;
+let pendingResyncOptions: MobileAssistantBridgeOptions | null = null;
+let lifecycleCleanup: (() => void) | null = null;
+
+function normalizeBridgeOrigin(raw: string): string {
+  try {
+    return new URL(raw.trim()).origin;
+  } catch {
+    return raw.trim().replace(/\/+$/, '');
+  }
+}
 
 function getOptionalAssistantPlugin(): NativePersonalAssistantPluginContract | null {
   try {
@@ -139,6 +163,20 @@ export async function configureNativePersonalAssistantAuth(args: {
   userId: string;
   apiKey: string;
 }): Promise<boolean> {
+  const nextOrigin = normalizeBridgeOrigin(args.serverOrigin);
+  const nextUserId = args.userId.trim();
+  const changed = !activeBridgeAuth
+    || activeBridgeAuth.serverOrigin !== nextOrigin
+    || activeBridgeAuth.userId !== nextUserId;
+  if (changed) {
+    bridgeAuthGeneration += 1;
+    inFlightCommands.clear();
+    completedCommands.clear();
+    cachedLocalDeviceId = null;
+    activeBridgeAuth = nextOrigin && nextUserId
+      ? { serverOrigin: nextOrigin, userId: nextUserId }
+      : null;
+  }
   const plugin = getOptionalAssistantPlugin();
   if (!plugin || typeof plugin.configureAuth !== 'function') return false;
   try {
@@ -150,15 +188,60 @@ export async function configureNativePersonalAssistantAuth(args: {
 }
 
 export async function clearNativePersonalAssistantAuth(): Promise<void> {
+  bridgeAuthGeneration += 1;
+  activeBridgeAuth = null;
   inFlightCommands.clear();
   completedCommands.clear();
   cachedLocalDeviceId = null;
+  resyncPending = false;
+  pendingResyncOptions = null;
   const plugin = getOptionalAssistantPlugin();
   if (!plugin || typeof plugin.clearAuth !== 'function') return;
   try {
     await plugin.clearAuth();
   } catch {
     // Best-effort native cleanup.
+  }
+}
+
+export function attachNativePersonalAssistantLifecycleListeners(): () => void {
+  if (lifecycleCleanup) return lifecycleCleanup;
+  if (!isNative()) return () => {};
+
+  const triggerSync = (): void => {
+    void syncNativePersonalAssistantDevice();
+  };
+  const onVisibility = (): void => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+      triggerSync();
+    }
+  };
+  const onOnline = (): void => {
+    triggerSync();
+  };
+
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', onVisibility);
+  }
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('online', onOnline);
+  }
+
+  lifecycleCleanup = () => {
+    if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+      document.removeEventListener('visibilitychange', onVisibility);
+    }
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('online', onOnline);
+    }
+    lifecycleCleanup = null;
+  };
+  return lifecycleCleanup;
+}
+
+export function detachNativePersonalAssistantLifecycleListeners(): void {
+  if (lifecycleCleanup) {
+    lifecycleCleanup();
   }
 }
 
@@ -271,10 +354,13 @@ async function executeAndReportCommand(
   command: MobileAssistantPendingCommand,
   fetchFn: FetchLike,
   expectedLocalDeviceId: string,
+  expectedAuthGen: number,
+  expectedAuth: { serverOrigin: string; userId: string } | null,
 ): Promise<boolean> {
   const commandId = normalizeCommandId(command.commandId);
   const targetDeviceId = normalizeDeviceId(command.deviceId);
   if (!commandId || !targetDeviceId || !expectedLocalDeviceId) return false;
+  if (expectedAuthGen !== bridgeAuthGeneration) return false;
   if (targetDeviceId !== expectedLocalDeviceId) return false;
   if (isCommandExpired(command.expiresAt)) return false;
   if (inFlightCommands.has(commandId) || completedCommands.has(commandId)) return false;
@@ -288,6 +374,8 @@ async function executeAndReportCommand(
         commandId,
         command: command.command,
         payload: command.payload ?? {},
+        expiresAt: command.expiresAt,
+        ...(expectedAuth ? { userId: expectedAuth.userId, serverOrigin: expectedAuth.serverOrigin } : {}),
       });
     } catch (err) {
       outcome = {
@@ -295,6 +383,22 @@ async function executeAndReportCommand(
         errorCode: MOBILE_ASSISTANT_ERROR.EXECUTION_FAILED,
         errorMessage: err instanceof Error ? err.message : String(err),
       };
+    }
+
+    if (expectedAuthGen !== bridgeAuthGeneration) {
+      return false;
+    }
+
+    const shouldSkipReport =
+      outcome?.skipReport === true
+      || outcome?.duplicate === true
+      || (outcome?.ok !== true && typeof outcome?.errorCode === 'string' && SKIP_REPORT_ERROR_CODES.has(outcome.errorCode));
+
+    if (shouldSkipReport) {
+      if (outcome?.duplicate === true || outcome?.errorCode === MOBILE_ASSISTANT_ERROR.COMMAND_EXPIRED) {
+        recordCompletedCommand(commandId);
+      }
+      return false;
     }
 
     await fetchFn(MOBILE_ASSISTANT_API_PATH.commandResult(commandId), {
@@ -315,16 +419,11 @@ async function executeAndReportCommand(
   }
 }
 
-/**
- * Sync the local native device registration/capabilities with the server and
- * drain any pending commands waiting for this device. Silent no-op when the
- * optional native plugin is absent.
- */
-export async function syncNativePersonalAssistantDevice(
-  options: MobileAssistantBridgeOptions = {},
-): Promise<boolean> {
+async function runSingleSync(options: MobileAssistantBridgeOptions): Promise<boolean> {
   const plugin = getOptionalAssistantPlugin();
   if (!plugin) return false;
+  const capturedGen = bridgeAuthGeneration;
+  const capturedAuth = activeBridgeAuth ? { ...activeBridgeAuth } : null;
   const fetchFn = options.apiFetchImpl ?? (apiFetch as FetchLike);
 
   let status: NativePersonalAssistantStatus | null = null;
@@ -333,6 +432,7 @@ export async function syncNativePersonalAssistantDevice(
   } else if (typeof plugin.getPersonalAssistantStatus === 'function') {
     status = await plugin.getPersonalAssistantStatus().catch(() => null);
   }
+  if (capturedGen !== bridgeAuthGeneration) return false;
   if (!status || status.supported === false) {
     cachedLocalDeviceId = null;
     return false;
@@ -364,16 +464,59 @@ export async function syncNativePersonalAssistantDevice(
     }),
   }).catch(() => undefined);
 
-  await drainPendingMobileAssistantCommands(deviceId, options);
+  if (capturedGen !== bridgeAuthGeneration) return false;
+  await drainPendingMobileAssistantCommands(deviceId, options, capturedGen, capturedAuth);
   return true;
+}
+
+/**
+ * Sync the local native device registration/capabilities with the server and
+ * drain any pending commands waiting for this device. Coalesces concurrent
+ * callers into a single loop so resume/online/login bursts run one trailing pass.
+ * Silent no-op when the optional native plugin is absent.
+ */
+export async function syncNativePersonalAssistantDevice(
+  options: MobileAssistantBridgeOptions = {},
+): Promise<boolean> {
+  if (!getOptionalAssistantPlugin()) return false;
+  if (syncInFlight) {
+    resyncPending = true;
+    pendingResyncOptions = options;
+    return syncInFlight;
+  }
+
+  syncInFlight = (async () => {
+    let lastResult = false;
+    let currentOptions = options;
+    try {
+      while (true) {
+        resyncPending = false;
+        pendingResyncOptions = null;
+        lastResult = await runSingleSync(currentOptions);
+        if (!resyncPending) {
+          return lastResult;
+        }
+        currentOptions = pendingResyncOptions ?? options;
+      }
+    } finally {
+      syncInFlight = null;
+      resyncPending = false;
+      pendingResyncOptions = null;
+    }
+  })();
+
+  return syncInFlight;
 }
 
 export async function drainPendingMobileAssistantCommands(
   deviceId: string,
   options: MobileAssistantBridgeOptions = {},
+  expectedAuthGen = bridgeAuthGeneration,
+  expectedAuth: { serverOrigin: string; userId: string } | null = activeBridgeAuth ? { ...activeBridgeAuth } : null,
 ): Promise<number> {
   const plugin = getOptionalAssistantPlugin();
   if (!plugin || typeof plugin.executePersonalAssistantCommand !== 'function') return 0;
+  if (expectedAuthGen !== bridgeAuthGeneration) return 0;
   const cleanDeviceId = normalizeDeviceId(deviceId);
   if (!cleanDeviceId) return 0;
   const fetchFn = options.apiFetchImpl ?? (apiFetch as FetchLike);
@@ -381,10 +524,12 @@ export async function drainPendingMobileAssistantCommands(
   const res = await fetchFn<{ ok?: boolean; commands?: MobileAssistantPendingCommand[] }>(
     `${MOBILE_ASSISTANT_API_PATH.COMMANDS_PENDING}?deviceId=${encodeURIComponent(cleanDeviceId)}`,
   ).catch(() => null);
+  if (expectedAuthGen !== bridgeAuthGeneration) return 0;
   const commands = Array.isArray(res?.commands) ? res.commands : [];
   let executed = 0;
   for (const cmd of commands) {
-    if (await executeAndReportCommand(plugin, cmd, fetchFn, cleanDeviceId)) {
+    if (expectedAuthGen !== bridgeAuthGeneration) break;
+    if (await executeAndReportCommand(plugin, cmd, fetchFn, cleanDeviceId, expectedAuthGen, expectedAuth)) {
       executed += 1;
     }
   }
@@ -401,6 +546,8 @@ export async function handleMobileAssistantPendingWsMessage(
 ): Promise<boolean> {
   const plugin = getOptionalAssistantPlugin();
   if (!plugin || typeof plugin.executePersonalAssistantCommand !== 'function') return false;
+  const capturedGen = bridgeAuthGeneration;
+  const capturedAuth = activeBridgeAuth ? { ...activeBridgeAuth } : null;
   const commandId = normalizeCommandId(msg.commandId);
   const deviceId = normalizeDeviceId(msg.deviceId);
   if (!commandId || !deviceId) return false;
@@ -408,12 +555,14 @@ export async function handleMobileAssistantPendingWsMessage(
   if (inFlightCommands.has(commandId) || completedCommands.has(commandId)) return false;
 
   const localDeviceId = await resolveLocalDeviceId(plugin);
+  if (capturedGen !== bridgeAuthGeneration) return false;
   if (!localDeviceId || localDeviceId !== deviceId) return false;
 
   const fetchFn = options.apiFetchImpl ?? (apiFetch as FetchLike);
   const detail = await fetchFn<{ ok?: boolean; command?: MobileAssistantPendingCommand & { status?: string } }>(
     MOBILE_ASSISTANT_API_PATH.commandById(commandId),
   ).catch(() => null);
+  if (capturedGen !== bridgeAuthGeneration) return false;
   const cmd = detail?.command;
   if (!cmd || cmd.status !== MOBILE_ASSISTANT_COMMAND_STATUS.PENDING) return false;
   if (isCommandExpired(cmd.expiresAt)) return false;
@@ -433,11 +582,19 @@ export async function handleMobileAssistantPendingWsMessage(
     },
     fetchFn,
     localDeviceId,
+    capturedGen,
+    capturedAuth,
   );
 }
 
 export function resetMobileAssistantBridgeForTests(): void {
+  detachNativePersonalAssistantLifecycleListeners();
   inFlightCommands.clear();
   completedCommands.clear();
   cachedLocalDeviceId = null;
+  bridgeAuthGeneration = 0;
+  activeBridgeAuth = null;
+  syncInFlight = null;
+  resyncPending = false;
+  pendingResyncOptions = null;
 }

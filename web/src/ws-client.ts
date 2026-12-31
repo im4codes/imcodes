@@ -16,7 +16,10 @@ import {
   isMobileAssistantCommandPendingWsMessage,
   type MobileAssistantCommandPendingWsMessage,
 } from '@shared/mobile-assistant.js';
-import { handleMobileAssistantPendingWsMessage } from './mobile-assistant-bridge.js';
+import {
+  handleMobileAssistantPendingWsMessage,
+  syncNativePersonalAssistantDevice,
+} from './mobile-assistant-bridge.js';
 import { SUBSESSION_PIN_WIRE_MSG } from '@shared/subsession-pin.js';
 import type { TimelineEvent } from '../../src/shared/timeline/types.js';
 import { markPerfFrame } from './perf-render-debug.js';
@@ -3079,6 +3082,7 @@ export class WsClient {
       this.attemptStartedAt = 0;
       this.wsOpenStartedAt = 0;
       this._connected = true;
+      void syncNativePersonalAssistantDevice();
       this._probePending = false;
       this._lastPongAt = 0;
       // Rebuild state is scoped to the actual WebSocket. Probe recovery keeps

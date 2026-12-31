@@ -124,6 +124,18 @@ describe('shared/mobile-assistant contract', () => {
       endIso: '2026-12-31T09:30:00Z',
       alarmOffsetMinutes: -10,
     }).ok).toBe(true);
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.CALENDAR_UPDATE_EVENT, {
+      id: 'ev-42',
+      title: 'Updated Standup',
+    })).toEqual({ ok: true, payload: { id: 'ev-42', title: 'Updated Standup' } });
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.CALENDAR_UPDATE_EVENT, {
+      id: 'ev-42',
+    }).ok).toBe(false);
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.CALENDAR_UPDATE_EVENT, {
+      id: 'ev-42',
+      startIso: '2026-12-31T10:00:00Z',
+      endIso: '2026-12-31T09:00:00Z',
+    }).ok).toBe(false);
     expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.REMINDERS_COMPLETE, { id: 'rem-1' })).toEqual({
       ok: true,
       payload: { id: 'rem-1', completed: true },

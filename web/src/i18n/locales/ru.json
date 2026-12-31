@@ -8579,7 +8579,8 @@
     "perm": {
       "granted": "Выдано",
       "denied": "Не выдано",
-      "read_only": "Только чтение"
+      "read_only": "Только чтение",
+      "inexact": "Неточно"
     },
     "cap": {
       "location": {

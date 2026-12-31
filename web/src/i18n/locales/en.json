@@ -8579,7 +8579,8 @@
     "perm": {
       "granted": "Granted",
       "denied": "Not granted",
-      "read_only": "Read only"
+      "read_only": "Read only",
+      "inexact": "Inexact"
     },
     "cap": {
       "location": {

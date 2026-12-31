@@ -8579,7 +8579,8 @@
     "perm": {
       "granted": "Concedido",
       "denied": "No concedido",
-      "read_only": "Solo lectura"
+      "read_only": "Solo lectura",
+      "inexact": "Aproximado"
     },
     "cap": {
       "location": {

@@ -93,14 +93,17 @@ public class MobileAssistantPlugin extends Plugin {
     public void configureAuth(PluginCall call) {
         Context ctx = getContext();
         MobileAssistantStore store = new MobileAssistantStore(ctx);
-        boolean ok = store.configureAuth(
+        MobileAssistantStore.AuthChange change = store.configureAuthWithResult(
                 call.getString("serverOrigin"),
                 call.getString("userId"),
                 call.getString("apiKey")
         );
+        if (change.changed) {
+            MobileAssistantAlarmHelper.handleAccountChanged(ctx, change);
+        }
         MobileAssistantLocationHelper.syncBackgroundMonitoring(ctx, store);
         JSObject ret = new JSObject();
-        ret.put("ok", ok);
+        ret.put("ok", change.nextScope != null);
         call.resolve(ret);
     }
 
@@ -108,7 +111,8 @@ public class MobileAssistantPlugin extends Plugin {
     public void clearAuth(PluginCall call) {
         Context ctx = getContext();
         MobileAssistantStore store = new MobileAssistantStore(ctx);
-        store.clearAuth();
+        MobileAssistantStore.AuthChange change = store.clearAuthWithResult();
+        MobileAssistantAlarmHelper.handleAccountChanged(ctx, change);
         MobileAssistantLocationHelper.syncBackgroundMonitoring(ctx, store);
         JSObject ret = new JSObject();
         ret.put("ok", true);
@@ -205,10 +209,13 @@ public class MobileAssistantPlugin extends Plugin {
         }
         boolean granted = isCapabilityPermissionGranted(ctx, capability);
         MobileAssistantStore store = new MobileAssistantStore(ctx);
-        // Alarms & reminders still work even if notification permission was denied; keep user intent clear.
-        boolean enable = granted
-                || MobileAssistantStore.CAP_ALARM.equals(capability)
-                || MobileAssistantStore.CAP_REMINDERS.equals(capability);
+        // Never force-enable alarm/reminders when notifications are denied — receiver relies on notifications.
+        boolean enable;
+        if (MobileAssistantStore.CAP_ALARM.equals(capability)) {
+            enable = hasNotificationPermission(ctx);
+        } else {
+            enable = granted;
+        }
         store.setCapabilityEnabled(capability, enable);
         MobileAssistantLocationHelper.syncBackgroundMonitoring(ctx, store);
         call.resolve(buildToggleResponse(ctx, enable, enable));
@@ -220,6 +227,10 @@ public class MobileAssistantPlugin extends Plugin {
         String commandId = call.getString("commandId");
         String command = call.getString("command");
         JSObject payloadObj = call.getObject("payload", new JSObject());
+        Long expiresAtObj = call.getLong("expiresAt");
+        final long expiresAtMs = expiresAtObj != null ? expiresAtObj : 0L;
+        final String expectedUserId = call.getString("userId");
+        final String expectedOriginRaw = call.getString("serverOrigin");
         if (command == null || command.trim().isEmpty()) {
             call.resolve(toJSObject(MobileAssistantStore.errorResult(
                     MobileAssistantStore.ERROR_INVALID_REQUEST,
@@ -230,22 +241,84 @@ public class MobileAssistantPlugin extends Plugin {
         final JSONObject payloadJson = payloadObj != null ? toJSONObject(payloadObj) : new JSONObject();
         final String cleanCommandId = commandId != null ? commandId.trim() : "";
 
+        // Capture account identity & generation BEFORE entering the single-threaded queue.
+        MobileAssistantStore enqueueStore = new MobileAssistantStore(ctx);
+        final long capturedGen = enqueueStore.currentAccountGeneration();
+        final MobileAssistantStore.AuthCredentials enqueueAuth = enqueueStore.loadAuth();
+        final String capturedScope = enqueueAuth != null ? enqueueAuth.scopeKey() : enqueueStore.getActiveScope();
+
         EXEC.execute(() -> {
             MobileAssistantStore store = new MobileAssistantStore(ctx);
-            MobileAssistantStore.AuthCredentials auth = store.loadAuth();
-            String scopeKey = auth != null ? auth.scopeKey() : (store.getActiveScope() != null ? store.getActiveScope() : "local");
             long nowMs = System.currentTimeMillis();
 
-            if (!cleanCommandId.isEmpty() && MobileAssistantStore.isValidId(cleanCommandId)) {
-                JSONObject cached = store.getCompletedCommandResult(cleanCommandId, scopeKey, nowMs);
-                if (cached != null) {
-                    call.resolve(toJSObject(cached));
+            // Re-verify account generation, identity, and expiry after waiting in EXEC queue.
+            if (capturedGen != store.currentAccountGeneration()) {
+                call.resolve(toJSObject(MobileAssistantStore.skipReportErrorResult(
+                        MobileAssistantStore.ERROR_ACCOUNT_MISMATCH,
+                        "Account changed before command executed."
+                )));
+                return;
+            }
+            MobileAssistantStore.AuthCredentials liveAuth = store.loadAuth();
+            if (capturedScope == null || liveAuth == null || !capturedScope.equals(liveAuth.scopeKey())) {
+                call.resolve(toJSObject(MobileAssistantStore.skipReportErrorResult(
+                        MobileAssistantStore.ERROR_ACCOUNT_MISMATCH,
+                        "No matching active account for command."
+                )));
+                return;
+            }
+            if (expectedUserId != null && !expectedUserId.trim().isEmpty()
+                    && !liveAuth.userId.equals(expectedUserId.trim())) {
+                call.resolve(toJSObject(MobileAssistantStore.skipReportErrorResult(
+                        MobileAssistantStore.ERROR_ACCOUNT_MISMATCH,
+                        "User mismatch before command executed."
+                )));
+                return;
+            }
+            if (expectedOriginRaw != null && !expectedOriginRaw.trim().isEmpty()) {
+                String expectedOrigin = MobileAssistantStore.normalizeOrigin(expectedOriginRaw);
+                if (expectedOrigin == null || !expectedOrigin.equals(liveAuth.serverUrl)) {
+                    call.resolve(toJSObject(MobileAssistantStore.skipReportErrorResult(
+                            MobileAssistantStore.ERROR_ACCOUNT_MISMATCH,
+                            "Server origin mismatch before command executed."
+                    )));
                     return;
                 }
-                if (!store.tryClaimCommand(cleanCommandId, scopeKey, nowMs)) {
-                    call.resolve(toJSObject(MobileAssistantStore.errorResult(
-                            MobileAssistantStore.ERROR_EXECUTION_FAILED,
-                            "Command already in progress."
+            }
+            if (expiresAtMs > 0L && nowMs >= expiresAtMs) {
+                call.resolve(toJSObject(MobileAssistantStore.skipReportErrorResult(
+                        MobileAssistantStore.ERROR_COMMAND_EXPIRED,
+                        "Command expired before execution."
+                )));
+                return;
+            }
+
+            if (!cleanCommandId.isEmpty() && MobileAssistantStore.isValidId(cleanCommandId)) {
+                MobileAssistantStore.ClaimStatus status = store.tryClaimCommandDetailed(cleanCommandId, capturedScope, nowMs);
+                if (status == MobileAssistantStore.ClaimStatus.COMPLETED) {
+                    JSONObject cached = store.getCompletedCommandResult(cleanCommandId, capturedScope, nowMs);
+                    if (cached != null) {
+                        call.resolve(markDuplicateSkipReport(toJSObject(cached)));
+                        return;
+                    }
+                    call.resolve(toJSObject(MobileAssistantStore.skipReportErrorResult(
+                            MobileAssistantStore.ERROR_COMMAND_IN_FLIGHT,
+                            "Command already completed."
+                    )));
+                    return;
+                }
+                if (status == MobileAssistantStore.ClaimStatus.IN_FLIGHT) {
+                    long waitMs = expiresAtMs > 0L
+                            ? Math.max(0L, Math.min(10_000L, expiresAtMs - System.currentTimeMillis()))
+                            : 5_000L;
+                    JSONObject waited = store.awaitCommandResult(cleanCommandId, capturedScope, waitMs, capturedGen);
+                    if (waited != null) {
+                        call.resolve(markDuplicateSkipReport(toJSObject(waited)));
+                        return;
+                    }
+                    call.resolve(toJSObject(MobileAssistantStore.skipReportErrorResult(
+                            MobileAssistantStore.ERROR_COMMAND_IN_FLIGHT,
+                            "Command already executing on another wake channel."
                     )));
                     return;
                 }
@@ -256,19 +329,32 @@ public class MobileAssistantPlugin extends Plugin {
             try {
                 result = MobileAssistantBackgroundRunner.dispatchNativeCommand(ctx, store, command.trim(), payloadJson);
                 result = MobileAssistantBackgroundRunner.enforceResultSizeCap(result);
+                if (capturedGen != store.currentAccountGeneration()) {
+                    call.resolve(toJSObject(MobileAssistantStore.skipReportErrorResult(
+                            MobileAssistantStore.ERROR_ACCOUNT_MISMATCH,
+                            "Account changed during command execution."
+                    )));
+                    return;
+                }
                 if (!cleanCommandId.isEmpty() && MobileAssistantStore.isValidId(cleanCommandId)) {
-                    store.markCommandCompleted(cleanCommandId, scopeKey, result, System.currentTimeMillis());
+                    store.markCommandCompleted(cleanCommandId, capturedScope, result, System.currentTimeMillis());
                     finished = true;
                 }
             } catch (Throwable t) {
                 result = MobileAssistantStore.errorResult(MobileAssistantStore.ERROR_EXECUTION_FAILED, t.getMessage());
             } finally {
                 if (!finished && !cleanCommandId.isEmpty() && MobileAssistantStore.isValidId(cleanCommandId)) {
-                    store.releaseCommandClaim(cleanCommandId, scopeKey);
+                    store.releaseCommandClaim(cleanCommandId, capturedScope);
                 }
             }
             call.resolve(toJSObject(result));
         });
+    }
+
+    private static JSObject markDuplicateSkipReport(JSObject obj) {
+        obj.put("duplicate", true);
+        obj.put("skipReport", true);
+        return obj;
     }
 
     @PluginMethod
@@ -305,6 +391,12 @@ public class MobileAssistantPlugin extends Plugin {
         call.resolve(out);
     }
 
+    private boolean hasNotificationPermission(Context ctx) {
+        return Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU
+                || ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
     private boolean isCapabilityPermissionGranted(Context ctx, String capability) {
         switch (capability) {
             case MobileAssistantStore.CAP_LOCATION:
@@ -315,11 +407,9 @@ public class MobileAssistantPlugin extends Plugin {
                 return MobileAssistantCalendarHelper.hasCalendarReadPermission(ctx)
                         && MobileAssistantCalendarHelper.hasCalendarWritePermission(ctx);
             case MobileAssistantStore.CAP_ALARM:
-                return MobileAssistantAlarmHelper.canScheduleExactAlarms(ctx);
+                return hasNotificationPermission(ctx) && MobileAssistantAlarmHelper.canScheduleExactAlarms(ctx);
             case MobileAssistantStore.CAP_REMINDERS:
-                return Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU
-                        || ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS)
-                        == PackageManager.PERMISSION_GRANTED;
+                return hasNotificationPermission(ctx);
             default:
                 return false;
         }
@@ -343,9 +433,7 @@ public class MobileAssistantPlugin extends Plugin {
         boolean exactAlarmAllowed = MobileAssistantAlarmHelper.canScheduleExactAlarms(ctx);
         boolean calRead = MobileAssistantCalendarHelper.hasCalendarReadPermission(ctx);
         boolean calWrite = MobileAssistantCalendarHelper.hasCalendarWritePermission(ctx);
-        boolean notifGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU
-                || ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS)
-                == PackageManager.PERMISSION_GRANTED;
+        boolean notifGranted = hasNotificationPermission(ctx);
 
         JSObject effectiveCaps = new JSObject();
         boolean locEnabled = storedCaps.optBoolean(MobileAssistantStore.CAP_LOCATION, false);
@@ -356,14 +444,19 @@ public class MobileAssistantPlugin extends Plugin {
 
         effectiveCaps.put(MobileAssistantStore.CAP_LOCATION, locEnabled && fgLocGranted);
         effectiveCaps.put(MobileAssistantStore.CAP_BACKGROUND_LOCATION, locEnabled && bgLocEnabled && bgLocGranted);
-        effectiveCaps.put(MobileAssistantStore.CAP_ALARM, alarmEnabled);
+        effectiveCaps.put(MobileAssistantStore.CAP_ALARM, alarmEnabled && notifGranted);
         effectiveCaps.put(MobileAssistantStore.CAP_CALENDAR, calEnabled && calRead && calWrite);
-        effectiveCaps.put(MobileAssistantStore.CAP_REMINDERS, remEnabled);
+        effectiveCaps.put(MobileAssistantStore.CAP_REMINDERS, remEnabled && notifGranted);
+
+        String alarmPermState = !notifGranted ? "denied" : (exactAlarmAllowed ? "granted" : "inexact");
+        JSObject alarmPermEntry = permissionEntry(alarmEnabled, alarmPermState);
+        alarmPermEntry.put("exactAlarmAllowed", exactAlarmAllowed);
+        alarmPermEntry.put("notificationsAllowed", notifGranted);
 
         JSObject permissions = new JSObject();
         permissions.put(MobileAssistantStore.CAP_LOCATION, permissionEntry(locEnabled, fgLocGranted ? "granted" : "denied"));
         permissions.put(MobileAssistantStore.CAP_BACKGROUND_LOCATION, permissionEntry(locEnabled && bgLocEnabled, bgLocGranted ? "granted" : "denied"));
-        permissions.put(MobileAssistantStore.CAP_ALARM, permissionEntry(alarmEnabled, exactAlarmAllowed ? "granted" : "denied"));
+        permissions.put(MobileAssistantStore.CAP_ALARM, alarmPermEntry);
         permissions.put(MobileAssistantStore.CAP_CALENDAR, permissionEntry(calEnabled, (calRead && calWrite) ? "granted" : (calRead ? "read_only" : "denied")));
         permissions.put(MobileAssistantStore.CAP_REMINDERS, permissionEntry(remEnabled, notifGranted ? "granted" : "denied"));
 

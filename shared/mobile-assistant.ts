@@ -59,6 +59,7 @@ export const MOBILE_ASSISTANT_COMMAND = Object.freeze({
   ALARM_CANCEL: 'alarm.cancel',
   CALENDAR_LIST_EVENTS: 'calendar.list_events',
   CALENDAR_CREATE_EVENT: 'calendar.create_event',
+  CALENDAR_UPDATE_EVENT: 'calendar.update_event',
   CALENDAR_DELETE_EVENT: 'calendar.delete_event',
   REMINDERS_LIST: 'reminders.list',
   REMINDERS_CREATE: 'reminders.create',
@@ -76,6 +77,7 @@ export const MOBILE_ASSISTANT_COMMAND_LIST: readonly MobileAssistantCommand[] = 
   MOBILE_ASSISTANT_COMMAND.ALARM_CANCEL,
   MOBILE_ASSISTANT_COMMAND.CALENDAR_LIST_EVENTS,
   MOBILE_ASSISTANT_COMMAND.CALENDAR_CREATE_EVENT,
+  MOBILE_ASSISTANT_COMMAND.CALENDAR_UPDATE_EVENT,
   MOBILE_ASSISTANT_COMMAND.CALENDAR_DELETE_EVENT,
   MOBILE_ASSISTANT_COMMAND.REMINDERS_LIST,
   MOBILE_ASSISTANT_COMMAND.REMINDERS_CREATE,
@@ -92,6 +94,7 @@ export const MOBILE_ASSISTANT_COMMAND_CAPABILITY: Readonly<
   [MOBILE_ASSISTANT_COMMAND.ALARM_CANCEL]: MOBILE_ASSISTANT_CAPABILITY.ALARM,
   [MOBILE_ASSISTANT_COMMAND.CALENDAR_LIST_EVENTS]: MOBILE_ASSISTANT_CAPABILITY.CALENDAR,
   [MOBILE_ASSISTANT_COMMAND.CALENDAR_CREATE_EVENT]: MOBILE_ASSISTANT_CAPABILITY.CALENDAR,
+  [MOBILE_ASSISTANT_COMMAND.CALENDAR_UPDATE_EVENT]: MOBILE_ASSISTANT_CAPABILITY.CALENDAR,
   [MOBILE_ASSISTANT_COMMAND.CALENDAR_DELETE_EVENT]: MOBILE_ASSISTANT_CAPABILITY.CALENDAR,
   [MOBILE_ASSISTANT_COMMAND.REMINDERS_LIST]: MOBILE_ASSISTANT_CAPABILITY.REMINDERS,
   [MOBILE_ASSISTANT_COMMAND.REMINDERS_CREATE]: MOBILE_ASSISTANT_CAPABILITY.REMINDERS,
@@ -160,6 +163,7 @@ export type MobileAssistantAlarmAction =
 export const MOBILE_ASSISTANT_CALENDAR_ACTION = Object.freeze({
   LIST_EVENTS: 'list_events',
   CREATE_EVENT: 'create_event',
+  UPDATE_EVENT: 'update_event',
   DELETE_EVENT: 'delete_event',
   LIST_REMINDERS: 'list_reminders',
   CREATE_REMINDER: 'create_reminder',
@@ -187,6 +191,9 @@ export const MOBILE_ASSISTANT_ERROR = Object.freeze({
   FORBIDDEN: 'forbidden',
   NOT_FOUND: 'not_found',
   COMMAND_EXPIRED: 'command_expired',
+  COMMAND_IN_FLIGHT: 'command_in_flight',
+  ACCOUNT_MISMATCH: 'account_mismatch',
+  LIMIT_REACHED: 'limit_reached',
   EXECUTION_FAILED: 'execution_failed',
   UNSUPPORTED_PLATFORM: 'unsupported_platform',
 } as const);
@@ -629,6 +636,71 @@ export function validateMobileAssistantCommandPayload(
           return { ok: false, error: 'invalid alarmOffsetMinutes' };
         }
         out.alarmOffsetMinutes = input.alarmOffsetMinutes;
+      }
+      return { ok: true, payload: out };
+    }
+
+    case MOBILE_ASSISTANT_COMMAND.CALENDAR_UPDATE_EVENT: {
+      const id = readBoundedTrimmedString(input.id, MOBILE_ASSISTANT_LIMITS.MAX_ITEM_ID_CHARS);
+      if (!id) return { ok: false, error: 'id is required' };
+      const out: Record<string, unknown> = { id };
+      let hasField = false;
+      if (input.title !== undefined) {
+        const title = readBoundedTrimmedString(input.title, MOBILE_ASSISTANT_LIMITS.MAX_TITLE_CHARS);
+        if (!title) return { ok: false, error: 'invalid title' };
+        out.title = title;
+        hasField = true;
+      }
+      let startMs: number | null = null;
+      let endMs: number | null = null;
+      if (input.startIso !== undefined) {
+        const startIso = validateIsoTimestamp(input.startIso);
+        if (!startIso) return { ok: false, error: 'invalid startIso' };
+        out.startIso = startIso;
+        startMs = Date.parse(startIso);
+        hasField = true;
+      }
+      if (input.endIso !== undefined) {
+        const endIso = validateIsoTimestamp(input.endIso);
+        if (!endIso) return { ok: false, error: 'invalid endIso' };
+        out.endIso = endIso;
+        endMs = Date.parse(endIso);
+        hasField = true;
+      }
+      if (startMs !== null && endMs !== null && endMs < startMs) {
+        return { ok: false, error: 'endIso must not be before startIso' };
+      }
+      if (input.allDay !== undefined) {
+        if (typeof input.allDay !== 'boolean') return { ok: false, error: 'allDay must be a boolean' };
+        out.allDay = input.allDay;
+        hasField = true;
+      }
+      if (input.location !== undefined) {
+        const loc = readBoundedTrimmedString(input.location, MOBILE_ASSISTANT_LIMITS.MAX_LOCATION_TEXT_CHARS);
+        if (!loc) return { ok: false, error: 'invalid location' };
+        out.location = loc;
+        hasField = true;
+      }
+      if (input.notes !== undefined) {
+        const notes = readBoundedTrimmedString(input.notes, MOBILE_ASSISTANT_LIMITS.MAX_NOTES_CHARS);
+        if (!notes) return { ok: false, error: 'invalid notes' };
+        out.notes = notes;
+        hasField = true;
+      }
+      if (input.alarmOffsetMinutes !== undefined) {
+        if (
+          typeof input.alarmOffsetMinutes !== 'number'
+          || !Number.isInteger(input.alarmOffsetMinutes)
+          || input.alarmOffsetMinutes < -MOBILE_ASSISTANT_LIMITS.MAX_ALARM_OFFSET_MINUTES
+          || input.alarmOffsetMinutes > MOBILE_ASSISTANT_LIMITS.MAX_ALARM_OFFSET_MINUTES
+        ) {
+          return { ok: false, error: 'invalid alarmOffsetMinutes' };
+        }
+        out.alarmOffsetMinutes = input.alarmOffsetMinutes;
+        hasField = true;
+      }
+      if (!hasField) {
+        return { ok: false, error: 'at least one updatable field is required' };
       }
       return { ok: true, payload: out };
     }

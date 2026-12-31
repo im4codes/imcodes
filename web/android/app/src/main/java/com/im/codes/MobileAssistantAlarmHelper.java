@@ -34,6 +34,36 @@ public final class MobileAssistantAlarmHelper {
     public static final String KIND_RELATIVE = "relative";
     public static final String KIND_COUNTDOWN = "countdown";
 
+    /** Testable scheduling seam covering exact allowed, exact denied, and SecurityException fallback. */
+    public interface AlarmScheduler {
+        boolean canScheduleExactAlarms();
+        void scheduleExact(String id, String label, long fireAtMs, @Nullable String accountScope);
+        void scheduleInexact(String id, String label, long fireAtMs, @Nullable String accountScope);
+        void cancel(String id, @Nullable String accountScope);
+    }
+
+    public static String scheduleWithFallback(
+            AlarmScheduler scheduler,
+            String id,
+            String label,
+            long fireAtMs,
+            @Nullable String accountScope) {
+        if (scheduler.canScheduleExactAlarms()) {
+            try {
+                scheduler.scheduleExact(id, label, fireAtMs, accountScope);
+                return "exact";
+            } catch (SecurityException se) {
+                try {
+                    Log.w(TAG, "Exact alarm permission revoked; falling back to inexact", se);
+                } catch (RuntimeException ignored) {
+                    // Android Log stub may throw on pure-JVM unit tests.
+                }
+            }
+        }
+        scheduler.scheduleInexact(id, label, fireAtMs, accountScope);
+        return "inexact";
+    }
+
     private MobileAssistantAlarmHelper() {}
 
     public static boolean canScheduleExactAlarms(Context context) {
@@ -240,12 +270,40 @@ public final class MobileAssistantAlarmHelper {
                     "Invalid alarm parameters."
             );
         }
-        long fireAtMs = record.optLong("fireAtMs", 0L);
-        scheduleAlarmIntent(context, record.optString("id"), record.optString("label"), fireAtMs);
+        String scope = store.getActiveScope();
+        if (scope == null) {
+            return MobileAssistantStore.errorResult(
+                    MobileAssistantStore.ERROR_ACCOUNT_MISMATCH,
+                    "No active account bound."
+            );
+        }
+        try {
+            record.put("accountScope", scope);
+        } catch (JSONException ignored) {
+        }
 
-        JSONArray list = store.loadAlarms();
-        list.put(record);
-        store.saveAlarms(list);
+        final boolean[] capacityExceeded = { false };
+        store.mutateAlarms(current -> {
+            if (current.length() >= MobileAssistantStore.MAX_STORED_ITEMS) {
+                capacityExceeded[0] = true;
+                return null;
+            }
+            current.put(record);
+            return current;
+        });
+        if (capacityExceeded[0]) {
+            return MobileAssistantStore.errorResult(
+                    MobileAssistantStore.ERROR_LIMIT_REACHED,
+                    "Maximum alarm limit (200) reached."
+            );
+        }
+
+        long fireAtMs = record.optLong("fireAtMs", 0L);
+        String mode = scheduleAlarmIntent(context, record.optString("id"), record.optString("label"), fireAtMs, scope);
+        try {
+            record.put("scheduleMode", mode);
+        } catch (JSONException ignored) {
+        }
         return MobileAssistantStore.okResult(wrapSingleAlarm(record));
     }
 
@@ -265,24 +323,29 @@ public final class MobileAssistantAlarmHelper {
             );
         }
 
-        JSONArray list = store.loadAlarms();
-        JSONArray kept = new JSONArray();
-        int removed = 0;
-        for (int i = 0; i < list.length(); i++) {
-            JSONObject obj = list.optJSONObject(i);
-            if (obj == null) continue;
-            String id = obj.optString("id", "");
-            if (cancelAll || id.equals(targetId)) {
-                cancelAlarmIntent(context, id);
-                removed++;
-            } else {
-                kept.put(obj);
+        String scope = store.getActiveScope();
+        List<String> removedIds = new ArrayList<>();
+        store.mutateAlarms(list -> {
+            JSONArray kept = new JSONArray();
+            for (int i = 0; i < list.length(); i++) {
+                JSONObject obj = list.optJSONObject(i);
+                if (obj == null) continue;
+                String id = obj.optString("id", "");
+                if (cancelAll || id.equals(targetId)) {
+                    removedIds.add(id);
+                } else {
+                    kept.put(obj);
+                }
             }
+            return removedIds.isEmpty() ? null : kept;
+        });
+        for (String id : removedIds) {
+            cancelAlarmIntent(context, id, scope);
         }
+        int removed = removedIds.size();
         if (removed == 0 && !cancelAll) {
             return MobileAssistantStore.errorResult(MobileAssistantStore.ERROR_NOT_FOUND, "Alarm not found.");
         }
-        store.saveAlarms(kept);
 
         JSONObject res = new JSONObject();
         try {
@@ -293,44 +356,90 @@ public final class MobileAssistantAlarmHelper {
         return MobileAssistantStore.okResult(res);
     }
 
-    public static void scheduleAlarmIntent(Context context, String id, String label, long fireAtMs) {
+    public static String scheduleAlarmIntent(Context context, String id, String label, long fireAtMs, @Nullable String accountScope) {
         AlarmManager am = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
-        if (am == null || id == null || id.isEmpty()) return;
-        PendingIntent pi = buildAlarmPendingIntent(context, id, label);
-        PendingIntent showIntent = PendingIntent.getActivity(
-                context,
-                Math.abs(id.hashCode()),
-                new Intent(context, MainActivity.class),
-                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
-        );
-        try {
-            am.setAlarmClock(new AlarmManager.AlarmClockInfo(fireAtMs, showIntent), pi);
-        } catch (SecurityException se) {
-            Log.w(TAG, "Exact alarm permission unavailable; falling back to setAndAllowWhileIdle", se);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, fireAtMs, pi);
-            } else {
-                am.set(AlarmManager.RTC_WAKEUP, fireAtMs, pi);
+        if (am == null || id == null || id.isEmpty()) return "inexact";
+        AlarmScheduler systemScheduler = new AlarmScheduler() {
+            @Override
+            public boolean canScheduleExactAlarms() {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    return am.canScheduleExactAlarms();
+                }
+                return true;
             }
-        }
+
+            @Override
+            public void scheduleExact(String alarmId, String alarmLabel, long ts, @Nullable String scope) {
+                PendingIntent pi = buildAlarmPendingIntent(context, alarmId, alarmLabel, scope);
+                PendingIntent showIntent = PendingIntent.getActivity(
+                        context,
+                        Math.abs((scope + ":" + alarmId).hashCode()),
+                        new Intent(context, MainActivity.class),
+                        PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+                );
+                am.setAlarmClock(new AlarmManager.AlarmClockInfo(ts, showIntent), pi);
+            }
+
+            @Override
+            public void scheduleInexact(String alarmId, String alarmLabel, long ts, @Nullable String scope) {
+                PendingIntent pi = buildAlarmPendingIntent(context, alarmId, alarmLabel, scope);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, ts, pi);
+                } else {
+                    am.set(AlarmManager.RTC_WAKEUP, ts, pi);
+                }
+            }
+
+            @Override
+            public void cancel(String alarmId, @Nullable String scope) {
+                cancelAlarmIntent(context, alarmId, scope);
+            }
+        };
+        return scheduleWithFallback(systemScheduler, id, label, fireAtMs, accountScope);
     }
 
-    public static void cancelAlarmIntent(Context context, String id) {
+    public static void cancelAlarmIntent(Context context, String id, @Nullable String accountScope) {
         AlarmManager am = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
         if (am == null || id == null || id.isEmpty()) return;
-        PendingIntent pi = buildAlarmPendingIntent(context, id, "");
+        PendingIntent pi = buildAlarmPendingIntent(context, id, "", accountScope);
         am.cancel(pi);
         pi.cancel();
     }
 
-    private static PendingIntent buildAlarmPendingIntent(Context context, String id, String label) {
+    public static void cancelScheduledForScope(Context context, @Nullable String scopeKey) {
+        if (scopeKey == null || scopeKey.isEmpty()) return;
+        MobileAssistantStore store = new MobileAssistantStore(context);
+        JSONArray alarms = store.loadAlarmsForScope(scopeKey);
+        for (int i = 0; i < alarms.length(); i++) {
+            JSONObject obj = alarms.optJSONObject(i);
+            if (obj == null) continue;
+            cancelAlarmIntent(context, obj.optString("id", ""), scopeKey);
+        }
+        MobileAssistantCalendarHelper.cancelScheduledRemindersForScope(context, scopeKey);
+    }
+
+    public static void handleAccountChanged(Context context, MobileAssistantStore.AuthChange change) {
+        if (context == null || change == null || !change.changed) return;
+        if (change.previousScope != null && !change.previousScope.isEmpty()) {
+            cancelScheduledForScope(context, change.previousScope);
+        }
+        if (change.nextScope != null && !change.nextScope.isEmpty()) {
+            rescheduleAll(context);
+        }
+    }
+
+    private static PendingIntent buildAlarmPendingIntent(Context context, String id, String label, @Nullable String accountScope) {
         Intent intent = new Intent(context, MobileAssistantAlarmReceiver.class);
         intent.setAction(MobileAssistantAlarmReceiver.ACTION_ALARM_FIRE);
         intent.putExtra(MobileAssistantAlarmReceiver.EXTRA_ALARM_ID, id);
         intent.putExtra(MobileAssistantAlarmReceiver.EXTRA_LABEL, label);
+        if (accountScope != null) {
+            intent.putExtra(MobileAssistantAlarmReceiver.EXTRA_ACCOUNT_SCOPE, accountScope);
+        }
+        int requestCode = Math.abs(("alarm:" + (accountScope != null ? accountScope : "") + ":" + id).hashCode());
         return PendingIntent.getBroadcast(
                 context,
-                Math.abs(("alarm:" + id).hashCode()),
+                requestCode,
                 intent,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
         );
@@ -338,44 +447,57 @@ public final class MobileAssistantAlarmHelper {
 
     public static void rescheduleAll(Context context) {
         MobileAssistantStore store = new MobileAssistantStore(context);
+        String activeScope = store.getActiveScope();
+        if (activeScope == null || activeScope.isEmpty()) return;
         long nowMs = System.currentTimeMillis();
 
-        // Reschedule active alarms (update repeating weekday alarms past nowMs).
-        JSONArray alarms = store.loadAlarms();
-        JSONArray keptAlarms = new JSONArray();
-        for (int i = 0; i < alarms.length(); i++) {
-            JSONObject obj = alarms.optJSONObject(i);
-            if (obj == null) continue;
-            String id = obj.optString("id", "");
-            String label = obj.optString("label", "IM.codes Alarm");
-            long fireAtMs = obj.optLong("fireAtMs", 0L);
-            String kind = obj.optString("kind", "");
-            JSONArray weekdays = obj.optJSONArray("weekdays");
-            if (KIND_RELATIVE.equals(kind) && weekdays != null && weekdays.length() > 0) {
-                if (fireAtMs <= nowMs) {
-                    fireAtMs = computeNextRelativeTriggerMs(
-                            obj.optInt("hour", 0),
-                            obj.optInt("minute", 0),
-                            weekdays,
-                            nowMs
-                    );
-                    try {
-                        obj.put("fireAtMs", fireAtMs);
-                        obj.put("fireIso", MobileAssistantStore.formatEpochMsToIso(fireAtMs));
-                    } catch (JSONException ignored) {
+        // Reschedule active account's alarms atomically.
+        List<JSONObject> toScheduleAlarms = new ArrayList<>();
+        store.mutateAlarms(alarms -> {
+            JSONArray keptAlarms = new JSONArray();
+            for (int i = 0; i < alarms.length(); i++) {
+                JSONObject obj = alarms.optJSONObject(i);
+                if (obj == null) continue;
+                String id = obj.optString("id", "");
+                String label = obj.optString("label", "IM.codes Alarm");
+                long fireAtMs = obj.optLong("fireAtMs", 0L);
+                String kind = obj.optString("kind", "");
+                JSONArray weekdays = obj.optJSONArray("weekdays");
+                if (KIND_RELATIVE.equals(kind) && weekdays != null && weekdays.length() > 0) {
+                    if (fireAtMs <= nowMs) {
+                        fireAtMs = computeNextRelativeTriggerMs(
+                                obj.optInt("hour", 0),
+                                obj.optInt("minute", 0),
+                                weekdays,
+                                nowMs
+                        );
+                        try {
+                            obj.put("fireAtMs", fireAtMs);
+                            obj.put("fireIso", MobileAssistantStore.formatEpochMsToIso(fireAtMs));
+                        } catch (JSONException ignored) {
+                        }
                     }
+                    keptAlarms.put(obj);
+                    toScheduleAlarms.add(obj);
+                } else if (fireAtMs > nowMs) {
+                    keptAlarms.put(obj);
+                    toScheduleAlarms.add(obj);
                 }
-                scheduleAlarmIntent(context, id, label, fireAtMs);
-                keptAlarms.put(obj);
-            } else if (fireAtMs > nowMs) {
-                scheduleAlarmIntent(context, id, label, fireAtMs);
-                keptAlarms.put(obj);
             }
+            return keptAlarms;
+        });
+        for (JSONObject obj : toScheduleAlarms) {
+            scheduleAlarmIntent(
+                    context,
+                    obj.optString("id", ""),
+                    obj.optString("label", "IM.codes Alarm"),
+                    obj.optLong("fireAtMs", 0L),
+                    activeScope
+            );
         }
-        store.saveAlarms(keptAlarms);
 
-        // Reschedule incomplete reminders with future due times.
-        JSONArray reminders = store.loadReminders();
+        // Reschedule active account's incomplete reminders with future due times.
+        JSONArray reminders = store.loadRemindersForScope(activeScope);
         for (int i = 0; i < reminders.length(); i++) {
             JSONObject rem = reminders.optJSONObject(i);
             if (rem == null || rem.optBoolean("completed", false)) continue;
@@ -385,7 +507,8 @@ public final class MobileAssistantAlarmHelper {
                         context,
                         rem.optString("id", ""),
                         rem.optString("title", "Reminder"),
-                        dueAtMs
+                        dueAtMs,
+                        activeScope
                 );
             }
         }

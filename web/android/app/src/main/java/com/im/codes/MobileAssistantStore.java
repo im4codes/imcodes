@@ -10,6 +10,7 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.text.ParseException;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
@@ -57,6 +58,7 @@ public final class MobileAssistantStore {
     public static final String CMD_ALARM_CANCEL = "alarm.cancel";
     public static final String CMD_CALENDAR_LIST_EVENTS = "calendar.list_events";
     public static final String CMD_CALENDAR_CREATE_EVENT = "calendar.create_event";
+    public static final String CMD_CALENDAR_UPDATE_EVENT = "calendar.update_event";
     public static final String CMD_CALENDAR_DELETE_EVENT = "calendar.delete_event";
     public static final String CMD_REMINDERS_LIST = "reminders.list";
     public static final String CMD_REMINDERS_CREATE = "reminders.create";
@@ -84,6 +86,9 @@ public final class MobileAssistantStore {
     public static final String ERROR_NOT_FOUND = "not_found";
     public static final String ERROR_NO_WRITABLE_CALENDAR = "no_writable_calendar";
     public static final String ERROR_ACCOUNT_MISMATCH = "account_mismatch";
+    public static final String ERROR_COMMAND_EXPIRED = "command_expired";
+    public static final String ERROR_COMMAND_IN_FLIGHT = "command_in_flight";
+    public static final String ERROR_LIMIT_REACHED = "limit_reached";
     public static final String ERROR_EXECUTION_FAILED = "execution_failed";
     public static final String ERROR_DEVICE_TIMEOUT = "device_timeout";
     public static final String ERROR_UNSUPPORTED = "unsupported_command";
@@ -245,16 +250,68 @@ public final class MobileAssistantStore {
         }
     }
 
-    // ── Capabilities (ALL default false) ─────────────────────────────────────
+    public enum ClaimStatus {
+        CLAIMED,
+        IN_FLIGHT,
+        COMPLETED
+    }
+
+    public static final class AuthChange {
+        @Nullable public final String previousScope;
+        @Nullable public final String nextScope;
+        public final boolean changed;
+
+        AuthChange(@Nullable String previousScope, @Nullable String nextScope, boolean changed) {
+            this.previousScope = previousScope;
+            this.nextScope = nextScope;
+            this.changed = changed;
+        }
+    }
+
+    public interface ArrayMutator {
+        /** Transforms current list under STORE_LOCK. Return null to abort without saving. */
+        @Nullable JSONArray mutate(JSONArray current);
+    }
+
+    public static String scopeHash(@Nullable String scopeKey) {
+        if (scopeKey == null || scopeKey.isEmpty()) return "";
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] digest = md.digest(scopeKey.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(24);
+            for (int i = 0; i < 12; i++) {
+                sb.append(String.format(Locale.US, "%02x", digest[i] & 0xff));
+            }
+            return sb.toString();
+        } catch (Exception ignored) {
+            return Integer.toHexString(scopeKey.hashCode());
+        }
+    }
+
+    private String scopedKey(String base, @Nullable String scopeKey) {
+        String hash = scopeHash(scopeKey);
+        return hash.isEmpty() ? null : (base + "_" + hash);
+    }
+
+    private String resolveActiveScopeLocked() {
+        String s = backing.getString(KEY_ACTIVE_SCOPE, null);
+        return (s == null || s.isEmpty()) ? null : s;
+    }
+
+    // ── Capabilities (ALL default false, strictly partitioned per account) ──
 
     public boolean isCapabilityEnabled(String capability) {
         String cap = normalizeCapability(capability);
         if (cap == null) return false;
         synchronized (STORE_LOCK) {
-            if (CAP_BACKGROUND_LOCATION.equals(cap) && !backing.getBoolean(KEY_CAP_PREFIX + CAP_LOCATION, false)) {
+            String scope = resolveActiveScopeLocked();
+            String locKey = scopedKey(KEY_CAP_PREFIX + CAP_LOCATION, scope);
+            String capKey = scopedKey(KEY_CAP_PREFIX + cap, scope);
+            if (locKey == null || capKey == null) return false;
+            if (CAP_BACKGROUND_LOCATION.equals(cap) && !backing.getBoolean(locKey, false)) {
                 return false;
             }
-            return backing.getBoolean(KEY_CAP_PREFIX + cap, false);
+            return backing.getBoolean(capKey, false);
         }
     }
 
@@ -262,11 +319,16 @@ public final class MobileAssistantStore {
         String cap = normalizeCapability(capability);
         if (cap == null) return;
         synchronized (STORE_LOCK) {
-            backing.putBoolean(KEY_CAP_PREFIX + cap, enabled);
+            String scope = resolveActiveScopeLocked();
+            String capKey = scopedKey(KEY_CAP_PREFIX + cap, scope);
+            String locKey = scopedKey(KEY_CAP_PREFIX + CAP_LOCATION, scope);
+            String bgKey = scopedKey(KEY_CAP_PREFIX + CAP_BACKGROUND_LOCATION, scope);
+            if (capKey == null || locKey == null || bgKey == null) return;
+            backing.putBoolean(capKey, enabled);
             if (CAP_LOCATION.equals(cap) && !enabled) {
-                backing.putBoolean(KEY_CAP_PREFIX + CAP_BACKGROUND_LOCATION, false);
+                backing.putBoolean(bgKey, false);
             } else if (CAP_BACKGROUND_LOCATION.equals(cap) && enabled) {
-                backing.putBoolean(KEY_CAP_PREFIX + CAP_LOCATION, true);
+                backing.putBoolean(locKey, true);
             }
         }
     }
@@ -274,13 +336,19 @@ public final class MobileAssistantStore {
     public JSONObject getStoredCapabilities() {
         JSONObject out = new JSONObject();
         synchronized (STORE_LOCK) {
-            boolean loc = backing.getBoolean(KEY_CAP_PREFIX + CAP_LOCATION, false);
+            String scope = resolveActiveScopeLocked();
+            String locKey = scopedKey(KEY_CAP_PREFIX + CAP_LOCATION, scope);
+            String bgKey = scopedKey(KEY_CAP_PREFIX + CAP_BACKGROUND_LOCATION, scope);
+            String alarmKey = scopedKey(KEY_CAP_PREFIX + CAP_ALARM, scope);
+            String calKey = scopedKey(KEY_CAP_PREFIX + CAP_CALENDAR, scope);
+            String remKey = scopedKey(KEY_CAP_PREFIX + CAP_REMINDERS, scope);
+            boolean loc = locKey != null && backing.getBoolean(locKey, false);
             try {
                 out.put(CAP_LOCATION, loc);
-                out.put(CAP_BACKGROUND_LOCATION, loc && backing.getBoolean(KEY_CAP_PREFIX + CAP_BACKGROUND_LOCATION, false));
-                out.put(CAP_ALARM, backing.getBoolean(KEY_CAP_PREFIX + CAP_ALARM, false));
-                out.put(CAP_CALENDAR, backing.getBoolean(KEY_CAP_PREFIX + CAP_CALENDAR, false));
-                out.put(CAP_REMINDERS, backing.getBoolean(KEY_CAP_PREFIX + CAP_REMINDERS, false));
+                out.put(CAP_BACKGROUND_LOCATION, loc && bgKey != null && backing.getBoolean(bgKey, false));
+                out.put(CAP_ALARM, alarmKey != null && backing.getBoolean(alarmKey, false));
+                out.put(CAP_CALENDAR, calKey != null && backing.getBoolean(calKey, false));
+                out.put(CAP_REMINDERS, remKey != null && backing.getBoolean(remKey, false));
             } catch (JSONException ignored) {
             }
         }
@@ -292,8 +360,33 @@ public final class MobileAssistantStore {
     @Nullable
     public String getActiveScope() {
         synchronized (STORE_LOCK) {
-            String s = backing.getString(KEY_ACTIVE_SCOPE, null);
-            return (s == null || s.isEmpty()) ? null : s;
+            return resolveActiveScopeLocked();
+        }
+    }
+
+    public AuthChange configureAuthWithResult(@Nullable String rawServerUrl, @Nullable String rawUserId, @Nullable String rawApiKey) {
+        String normalized = normalizeOrigin(rawServerUrl);
+        String userId = rawUserId != null ? rawUserId.trim() : "";
+        String apiKey = rawApiKey != null ? rawApiKey.trim() : "";
+        if (normalized == null || userId.isEmpty() || apiKey.isEmpty()) {
+            return new AuthChange(getActiveScope(), getActiveScope(), false);
+        }
+        String nextScope = makeScopeKey(normalized, userId);
+        synchronized (STORE_LOCK) {
+            String prevScope = resolveActiveScopeLocked();
+            boolean changed = !nextScope.equals(prevScope);
+            if (changed) {
+                ACCOUNT_GENERATION.incrementAndGet();
+                backing.remove(KEY_CACHED_LOCATION);
+                backing.remove(KEY_DEDUP_JSON);
+                IN_FLIGHT_COMMANDS.clear();
+                backing.putString(KEY_ACTIVE_SCOPE, nextScope);
+                STORE_LOCK.notifyAll();
+            }
+            backing.putString(KEY_AUTH_SERVER_URL, normalized);
+            backing.putString(KEY_AUTH_USER_ID, userId);
+            backing.putString(KEY_AUTH_API_KEY, apiKey);
+            return new AuthChange(prevScope, nextScope, changed);
         }
     }
 
@@ -304,25 +397,13 @@ public final class MobileAssistantStore {
         if (normalized == null || userId.isEmpty() || apiKey.isEmpty()) {
             return false;
         }
-        String nextScope = makeScopeKey(normalized, userId);
-        synchronized (STORE_LOCK) {
-            String prevScope = backing.getString(KEY_ACTIVE_SCOPE, null);
-            if (!nextScope.equals(prevScope)) {
-                ACCOUNT_GENERATION.incrementAndGet();
-                backing.remove(KEY_CACHED_LOCATION);
-                backing.remove(KEY_DEDUP_JSON);
-                IN_FLIGHT_COMMANDS.clear();
-                backing.putString(KEY_ACTIVE_SCOPE, nextScope);
-            }
-            backing.putString(KEY_AUTH_SERVER_URL, normalized);
-            backing.putString(KEY_AUTH_USER_ID, userId);
-            backing.putString(KEY_AUTH_API_KEY, apiKey);
-        }
+        configureAuthWithResult(normalized, userId, apiKey);
         return true;
     }
 
-    public void clearAuth() {
+    public AuthChange clearAuthWithResult() {
         synchronized (STORE_LOCK) {
+            String prevScope = resolveActiveScopeLocked();
             ACCOUNT_GENERATION.incrementAndGet();
             backing.remove(KEY_AUTH_SERVER_URL);
             backing.remove(KEY_AUTH_USER_ID);
@@ -331,7 +412,13 @@ public final class MobileAssistantStore {
             backing.remove(KEY_CACHED_LOCATION);
             backing.remove(KEY_DEDUP_JSON);
             IN_FLIGHT_COMMANDS.clear();
+            STORE_LOCK.notifyAll();
+            return new AuthChange(prevScope, null, prevScope != null);
         }
+    }
+
+    public void clearAuth() {
+        clearAuthWithResult();
     }
 
     @Nullable
@@ -361,6 +448,7 @@ public final class MobileAssistantStore {
                             backing.remove(KEY_DEDUP_JSON);
                             IN_FLIGHT_COMMANDS.clear();
                             backing.putString(KEY_ACTIVE_SCOPE, nextScope);
+                            STORE_LOCK.notifyAll();
                         }
                     }
                     return new AuthCredentials(normalized, saved.userId, saved.apiKey);
@@ -378,10 +466,14 @@ public final class MobileAssistantStore {
             @Nullable String apiKey) {
         if (context == null) return;
         MobileAssistantStore store = new MobileAssistantStore(context);
+        AuthChange change;
         if (serverUrl == null || userId == null || apiKey == null) {
-            store.clearAuth();
+            change = store.clearAuthWithResult();
         } else {
-            store.configureAuth(serverUrl, userId, apiKey);
+            change = store.configureAuthWithResult(serverUrl, userId, apiKey);
+        }
+        if (change.changed) {
+            MobileAssistantAlarmHelper.handleAccountChanged(context, change);
         }
     }
 
@@ -431,37 +523,83 @@ public final class MobileAssistantStore {
         }
     }
 
-    // ── Persisted Alarms & Reminders (bounded 200 stored / 50 listed) ────────
+    // ── Persisted Alarms & Reminders (scoped per account, atomic RMW, max 200) ──
 
     public JSONArray loadAlarms() {
-        return loadJsonArray(KEY_ALARMS_JSON);
-    }
-
-    public void saveAlarms(JSONArray alarms) {
-        saveJsonArrayBounded(KEY_ALARMS_JSON, alarms);
-    }
-
-    public JSONArray loadReminders() {
-        return loadJsonArray(KEY_REMINDERS_JSON);
-    }
-
-    public void saveReminders(JSONArray reminders) {
-        saveJsonArrayBounded(KEY_REMINDERS_JSON, reminders);
-    }
-
-    private JSONArray loadJsonArray(String key) {
         synchronized (STORE_LOCK) {
-            String raw = backing.getString(key, null);
-            if (raw == null || raw.isEmpty()) return new JSONArray();
-            try {
-                return new JSONArray(raw);
-            } catch (JSONException ignored) {
-                return new JSONArray();
-            }
+            return loadJsonArrayForScopeLocked(KEY_ALARMS_JSON, resolveActiveScopeLocked());
         }
     }
 
-    private void saveJsonArrayBounded(String key, JSONArray array) {
+    public JSONArray loadAlarmsForScope(@Nullable String scopeKey) {
+        synchronized (STORE_LOCK) {
+            return loadJsonArrayForScopeLocked(KEY_ALARMS_JSON, scopeKey);
+        }
+    }
+
+    public void saveAlarms(JSONArray alarms) {
+        synchronized (STORE_LOCK) {
+            saveJsonArrayForScopeLocked(KEY_ALARMS_JSON, resolveActiveScopeLocked(), alarms);
+        }
+    }
+
+    /** Atomically reads, mutates, and persists the active account's alarms under STORE_LOCK. */
+    public JSONArray mutateAlarms(ArrayMutator mutator) {
+        return mutateJsonArray(KEY_ALARMS_JSON, mutator);
+    }
+
+    public JSONArray loadReminders() {
+        synchronized (STORE_LOCK) {
+            return loadJsonArrayForScopeLocked(KEY_REMINDERS_JSON, resolveActiveScopeLocked());
+        }
+    }
+
+    public JSONArray loadRemindersForScope(@Nullable String scopeKey) {
+        synchronized (STORE_LOCK) {
+            return loadJsonArrayForScopeLocked(KEY_REMINDERS_JSON, scopeKey);
+        }
+    }
+
+    public void saveReminders(JSONArray reminders) {
+        synchronized (STORE_LOCK) {
+            saveJsonArrayForScopeLocked(KEY_REMINDERS_JSON, resolveActiveScopeLocked(), reminders);
+        }
+    }
+
+    /** Atomically reads, mutates, and persists the active account's reminders under STORE_LOCK. */
+    public JSONArray mutateReminders(ArrayMutator mutator) {
+        return mutateJsonArray(KEY_REMINDERS_JSON, mutator);
+    }
+
+    private JSONArray mutateJsonArray(String baseKey, ArrayMutator mutator) {
+        synchronized (STORE_LOCK) {
+            String scope = resolveActiveScopeLocked();
+            if (scope == null) return new JSONArray();
+            JSONArray current = loadJsonArrayForScopeLocked(baseKey, scope);
+            JSONArray next = mutator.mutate(current);
+            if (next == null) {
+                return current;
+            }
+            saveJsonArrayForScopeLocked(baseKey, scope, next);
+            return next;
+        }
+    }
+
+    private JSONArray loadJsonArrayForScopeLocked(String baseKey, @Nullable String scopeKey) {
+        String key = scopedKey(baseKey, scopeKey);
+        if (key == null) return new JSONArray();
+        String raw = backing.getString(key, null);
+        if (raw == null || raw.isEmpty()) return new JSONArray();
+        try {
+            return new JSONArray(raw);
+        } catch (JSONException ignored) {
+            return new JSONArray();
+        }
+    }
+
+    private void saveJsonArrayForScopeLocked(String baseKey, @Nullable String scopeKey, JSONArray array) {
+        String key = scopedKey(baseKey, scopeKey);
+        if (key == null) return;
         JSONArray bounded = array != null ? array : new JSONArray();
         if (bounded.length() > MAX_STORED_ITEMS) {
             JSONArray trimmed = new JSONArray();
@@ -471,23 +609,62 @@ public final class MobileAssistantStore {
             }
             bounded = trimmed;
         }
-        synchronized (STORE_LOCK) {
-            backing.putString(key, bounded.toString());
-        }
+        backing.putString(key, bounded.toString());
     }
 
     // ── Command Deduplication (WS + SSE/FCM shared, bounded 128) ─────────────
 
-    public boolean tryClaimCommand(String commandId, String scopeKey, long nowMs) {
-        if (!isValidId(commandId) || scopeKey == null || scopeKey.isEmpty()) return false;
+    public ClaimStatus tryClaimCommandDetailed(String commandId, String scopeKey, long nowMs) {
+        if (!isValidId(commandId) || scopeKey == null || scopeKey.isEmpty()) return ClaimStatus.IN_FLIGHT;
         String dedupKey = scopeKey + "|" + commandId;
         synchronized (STORE_LOCK) {
             JSONObject map = pruneDedupLocked(nowMs);
-            if (map.has(dedupKey) || IN_FLIGHT_COMMANDS.contains(dedupKey)) {
-                return false;
+            if (map.has(dedupKey)) {
+                return ClaimStatus.COMPLETED;
+            }
+            if (IN_FLIGHT_COMMANDS.contains(dedupKey)) {
+                return ClaimStatus.IN_FLIGHT;
             }
             IN_FLIGHT_COMMANDS.add(dedupKey);
-            return true;
+            return ClaimStatus.CLAIMED;
+        }
+    }
+
+    public boolean tryClaimCommand(String commandId, String scopeKey, long nowMs) {
+        return tryClaimCommandDetailed(commandId, scopeKey, nowMs) == ClaimStatus.CLAIMED;
+    }
+
+    /**
+     * Waits up to {@code timeoutMs} for an in-flight duplicate command owned by another wake channel
+     * to finish and populate its real result. Returns {@code null} if still in flight or released.
+     */
+    @Nullable
+    public JSONObject awaitCommandResult(String commandId, String scopeKey, long timeoutMs, long expectedGen) {
+        if (!isValidId(commandId) || scopeKey == null || scopeKey.isEmpty()) return null;
+        String dedupKey = scopeKey + "|" + commandId;
+        long deadlineMs = System.currentTimeMillis() + Math.max(0L, timeoutMs);
+        synchronized (STORE_LOCK) {
+            while (true) {
+                if (expectedGen != ACCOUNT_GENERATION.get()) return null;
+                JSONObject map = pruneDedupLocked(System.currentTimeMillis());
+                JSONObject entry = map.optJSONObject(dedupKey);
+                if (entry != null) {
+                    return entry.optJSONObject("result");
+                }
+                if (!IN_FLIGHT_COMMANDS.contains(dedupKey)) {
+                    return null;
+                }
+                long remaining = deadlineMs - System.currentTimeMillis();
+                if (remaining <= 0L) {
+                    return null;
+                }
+                try {
+                    STORE_LOCK.wait(Math.min(remaining, 500L));
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                    return null;
+                }
+            }
         }
     }
 
@@ -495,6 +672,7 @@ public final class MobileAssistantStore {
         if (commandId == null || scopeKey == null) return;
         synchronized (STORE_LOCK) {
             IN_FLIGHT_COMMANDS.remove(scopeKey + "|" + commandId);
+            STORE_LOCK.notifyAll();
         }
     }
 
@@ -513,6 +691,7 @@ public final class MobileAssistantStore {
                 backing.putString(KEY_DEDUP_JSON, map.toString());
             } catch (JSONException ignored) {
             }
+            STORE_LOCK.notifyAll();
         }
     }
 
@@ -671,6 +850,15 @@ public final class MobileAssistantStore {
                         ? errorMessage.trim().substring(0, 500)
                         : errorMessage.trim());
             }
+        } catch (JSONException ignored) {
+        }
+        return out;
+    }
+
+    public static JSONObject skipReportErrorResult(String errorCode, @Nullable String errorMessage) {
+        JSONObject out = errorResult(errorCode, errorMessage);
+        try {
+            out.put("skipReport", true);
         } catch (JSONException ignored) {
         }
         return out;

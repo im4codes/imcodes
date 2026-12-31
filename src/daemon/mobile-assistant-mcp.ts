@@ -59,6 +59,7 @@ const ALARM_KINDS = [
 const CALENDAR_ACTIONS = [
   MOBILE_ASSISTANT_CALENDAR_ACTION.LIST_EVENTS,
   MOBILE_ASSISTANT_CALENDAR_ACTION.CREATE_EVENT,
+  MOBILE_ASSISTANT_CALENDAR_ACTION.UPDATE_EVENT,
   MOBILE_ASSISTANT_CALENDAR_ACTION.DELETE_EVENT,
   MOBILE_ASSISTANT_CALENDAR_ACTION.LIST_REMINDERS,
   MOBILE_ASSISTANT_CALENDAR_ACTION.CREATE_REMINDER,
@@ -328,6 +329,13 @@ export function createMobileAssistantMcpToolHandlers(
           return invokeCommand(
             MOBILE_ASSISTANT_COMMAND.CALENDAR_CREATE_EVENT,
             pickDefined(args, ['title', 'startIso', 'endIso', 'allDay', 'location', 'notes', 'alarmOffsetMinutes']),
+            args,
+            options,
+          );
+        case MOBILE_ASSISTANT_CALENDAR_ACTION.UPDATE_EVENT:
+          return invokeCommand(
+            MOBILE_ASSISTANT_COMMAND.CALENDAR_UPDATE_EVENT,
+            pickDefined(args, ['id', 'title', 'startIso', 'endIso', 'allDay', 'location', 'notes', 'alarmOffsetMinutes']),
             args,
             options,
           );
