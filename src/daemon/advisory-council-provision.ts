@@ -761,13 +761,64 @@ async function applyAdvisoryCouncilConfigUnlocked(
   const refreshTargets = new Set<string>();
   let autoModelIdx = 0;
 
-  const rollbackReusedChanges = async (): Promise<void> => {
+  const rollbackApplyChanges = async (): Promise<string> => {
+    const rollbackErrors: string[] = [];
+    for (const createdName of newlyCreatedNames) {
+      let stopped = false;
+      try {
+        const stopRes = await stopFn(createdName, link);
+        if (stopRes && stopRes.ok) {
+          stopped = true;
+        } else {
+          rollbackErrors.push(`${createdName}: ${stopRes?.message ?? 'stop returned ok=false'}`);
+        }
+      } catch (err) {
+        rollbackErrors.push(`${createdName}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      // If a newly created advisor could not be stopped and remains live, revert its
+      // shared block back to prevConfig.sharedIdentity so surviving seats never stay on V2.
+      if (!stopped) {
+        const surviving = lookup(createdName);
+        if (surviving && surviving.state !== 'stopped') {
+          const scopeKey = sessionIdentitySessionKey(serverId, createdName);
+          const revertRes = await writeIdentityWithCasRetry({
+            scopeKey,
+            sessionName: createdName,
+            deps,
+            computeNext: (current) => {
+              const curContent = current?.content ?? '';
+              return composeAdvisorSessionIdentityDetailed({
+                sharedIdentity: prevConfig?.sharedIdentity,
+                existingContent: curContent,
+                existingIsManaged: true,
+                existingIndividualIsManaged: true,
+              });
+            },
+          });
+          if (revertRes.ok) {
+            const meta = getAdvisorMetadataFromSession(surviving);
+            if (meta) {
+              const nextTc = patchTransportConfigAdvisor(
+                surviving.transportConfig,
+                { ...meta, hasManagedSharedBlock: Boolean(prevConfig?.sharedIdentity) },
+                { pin: true },
+              );
+              saveSessionLocalAndSync({ ...surviving, transportConfig: nextTc, updatedAt: now }, upsertFn, persistFn);
+            }
+            refreshTargets.add(createdName);
+          } else {
+            rollbackErrors.push(`${createdName} identity revert: ${revertRes.message}`);
+          }
+        }
+      }
+    }
     await rollbackIdentityWritesWithCas(appliedReusedWrites, deps);
     for (let i = appliedReusedRecords.length - 1; i >= 0; i -= 1) {
       const entry = appliedReusedRecords[i]!;
       appliedSlotBySession.delete(entry.sessionName);
       saveSessionLocalAndSync(entry.prevRecord, upsertFn, persistFn);
     }
+    return rollbackErrors.length > 0 ? ` (rollback failures: ${rollbackErrors.join('; ')})` : '';
   };
 
   for (const slot of desiredSlots) {
@@ -801,12 +852,9 @@ async function applyAdvisoryCouncilConfigUnlocked(
         ? (guidanceChanged && (Boolean(slot.roleGuidance) || Boolean(prevSlot?.roleGuidance)))
         : (roleChanged || guidanceChanged);
 
-      // Always inspect reused slot's actual stored shared block when sharedIdentity is supplied
-      // or changed so partial-failure retries and missing-roster recoveries converge every seat.
-      const checkIdentity = replaceIndividual
-        || sharedIdentityChanged
-        || input.sharedIdentity !== undefined
-        || !prevSlot;
+      // Always inspect reused slot's actual stored shared block (at most 5 advisors) so
+      // partial-failure retries, surviving rollback seats, and omitted-shared applies converge.
+      const checkIdentity = true;
 
       let identityChanged = false;
       let nextHasManaged = isAdvisorManagedSharedBlock(
@@ -856,8 +904,8 @@ async function applyAdvisoryCouncilConfigUnlocked(
           },
         });
         if (!writeRes.ok) {
-          await rollbackReusedChanges();
-          return persistConvergedCouncilState(writeRes.message, templateId);
+          const suffix = await rollbackApplyChanges();
+          return persistConvergedCouncilState(`${writeRes.message}${suffix}`, templateId);
         }
         identityChanged = writeRes.changed;
         nextHasManaged = Boolean(effectiveSharedIdentity);
@@ -966,21 +1014,7 @@ async function applyAdvisoryCouncilConfigUnlocked(
     }
 
     if (!createRes.ok) {
-      // Roll back newly created advisors from this failed apply attempt and reconcile
-      // Brain config to the actually surviving live advisors (no pointers to stopped sessions).
-      const rollbackErrors: string[] = [];
-      for (const createdName of newlyCreatedNames) {
-        try {
-          const stopRes = await stopFn(createdName, link);
-          if (!stopRes || !stopRes.ok) {
-            rollbackErrors.push(`${createdName}: ${stopRes?.message ?? 'stop returned ok=false'}`);
-          }
-        } catch (err) {
-          rollbackErrors.push(`${createdName}: ${err instanceof Error ? err.message : String(err)}`);
-        }
-      }
-      const suffix = rollbackErrors.length > 0 ? ` (rollback failures: ${rollbackErrors.join('; ')})` : '';
-      await rollbackReusedChanges();
+      const suffix = await rollbackApplyChanges();
       return persistConvergedCouncilState(
         `Failed to provision advisor slot "${slot.slotId}": ${createRes.message}${suffix}`,
         templateId,

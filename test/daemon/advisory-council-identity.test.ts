@@ -690,6 +690,102 @@ describe('daemon two-layer Advisory Council identities', () => {
     expect(editOnce.slotIdentities?.slot_1?.content).toBe('Focus on SQL locks.');
   });
 
+  it('rolls back newly created advisors before a failing reused slot and converges surviving stop failures on omitted-shared retry (R5 P0 #1)', async () => {
+    const h = makeHarness();
+    const initial = await applyAdvisoryCouncilConfig(
+      'deck_app_brain',
+      { templateId: 'ops_infra_2', sharedIdentity: 'V1' },
+      h.deps,
+    );
+    expect(initial.ok).toBe(true);
+    const secondSlot = initial.config!.slots[1]!;
+    const sub2 = secondSlot.sessionName!;
+
+    // Case A: [new_review, reused slot_2] with V2, failing once on slot_2 write -> new_review is stopped!
+    const origPut = h.deps.putIdentity!;
+    let failSlot2 = true;
+    h.deps.putIdentity = async (args) => {
+      if (failSlot2 && args.scopeKey === sessionIdentitySessionKey('srv_1', sub2)) {
+        failSlot2 = false;
+        throw new Error('slot2 write failed');
+      }
+      return origPut(args);
+    };
+    const mixedSlots = [
+      { slotId: 'new_review', roleKey: 'reviewer', roleLabel: 'New Review' },
+      { ...secondSlot },
+    ];
+    const failedA = await applyAdvisoryCouncilConfig(
+      'deck_app_brain',
+      { slots: mixedSlots, sharedIdentity: 'V2' },
+      h.deps,
+    );
+    expect(failedA.ok).toBe(false);
+    expect(failedA.config?.sharedIdentity).toBe('V1');
+    const createdA = h.stopped.find((n) => n !== initial.config!.slots[0]!.sessionName && n !== sub2);
+    expect(createdA).toBeTruthy();
+    expect(h.localStore.get(createdA!)?.state).toBe('stopped');
+    expect(extractCouncilSharedIdentity(h.getContent(sub2))).toBe('V1');
+
+    // Retry omitting sharedIdentity -> succeeds and ALL live seats match V1.
+    const retryA = await applyAdvisoryCouncilConfig(
+      'deck_app_brain',
+      { slots: mixedSlots },
+      h.deps,
+    );
+    expect(retryA.ok).toBe(true);
+    expect(retryA.config?.sharedIdentity).toBe('V1');
+    for (const slot of retryA.config!.slots) {
+      expect(extractCouncilSharedIdentity(h.getContent(slot.sessionName!))).toBe('V1');
+    }
+
+    // Case B: stop failure on newly created advisor during reused write failure -> surviving seat reverted to V1!
+    const origStop = h.deps.stopSubSession!;
+    h.deps.stopSubSession = async (name) => {
+      if (name.startsWith('deck_sub_created_')) {
+        const rec = h.localStore.get(name);
+        if (rec && rec.transportConfig?.advisor?.slotId === 'new_review_2') {
+          return { ok: false, message: 'stop denied' };
+        }
+      }
+      return origStop(name);
+    };
+    let failSlot2Again = true;
+    h.deps.putIdentity = async (args) => {
+      if (failSlot2Again && args.scopeKey === sessionIdentitySessionKey('srv_1', sub2)) {
+        failSlot2Again = false;
+        throw new Error('slot2 write failed again');
+      }
+      return origPut(args);
+    };
+    const mixedSlotsB = [
+      { slotId: 'new_review_2', roleKey: 'reviewer2', roleLabel: 'New Review 2' },
+      { ...secondSlot },
+    ];
+    const failedB = await applyAdvisoryCouncilConfig(
+      'deck_app_brain',
+      { slots: mixedSlotsB, sharedIdentity: 'V2' },
+      h.deps,
+    );
+    expect(failedB.ok).toBe(false);
+    expect(failedB.config?.sharedIdentity).toBe('V1');
+    for (const slot of failedB.config!.slots) {
+      expect(extractCouncilSharedIdentity(h.getContent(slot.sessionName!))).toBe('V1');
+    }
+
+    // Subsequent omitted-shared apply keeps EVERY live advisor strictly on V1.
+    const retryB = await applyAdvisoryCouncilConfig(
+      'deck_app_brain',
+      { slots: mixedSlotsB },
+      h.deps,
+    );
+    expect(retryB.ok).toBe(true);
+    expect(retryB.config?.sharedIdentity).toBe('V1');
+    for (const slot of retryB.config!.slots) {
+      expect(extractCouncilSharedIdentity(h.getContent(slot.sessionName!))).toBe('V1');
+    }
+  });
+
   it('rolls back reused slot metadata/applied config on apply failure and retries refresh for guidance-only apply (R3 P0 #3)', async () => {
     const h = makeHarness();
     const initial = await applyAdvisoryCouncilConfig(
