@@ -366,29 +366,67 @@ describe('RecentTopicsPanel & store', () => {
     expect(screen.queryByText('Stale Before Mutation')).toBeNull();
   });
 
-  it('keeps eventId and eventTs from the same anchor, prefers endEventTs-only over startEventId, and marks chatLocateOnly', () => {
-    const tEnd = resolveRecentTopicJumpTarget(makeTopic({ endEventId: 'ev-end', endEventTs: null, startEventTs: 100 }), 'zh-CN')!;
-    expect(tEnd.eventId).toBe('ev-end');
-    expect(tEnd.eventTs).toBeNull();
-    requestRecentTopicAnchorLocate(tEnd);
+  it('prefers opening start anchor with fallback metadata, promotes clean end over dirty/missing start, and marks chatLocateOnly + allowTimestampFallback', () => {
+    const tStartFirst = resolveRecentTopicJumpTarget(makeTopic({
+      startEventId: 'ev-start',
+      startEventTs: 100,
+      endEventId: 'ev-end',
+      endEventTs: 500,
+    }), 'zh-CN')!;
+    expect(tStartFirst.eventId).toBe('ev-start');
+    expect(tStartFirst.eventTs).toBe(100);
+    expect(tStartFirst.fallbackEventId).toBe('ev-end');
+    expect(tStartFirst.fallbackEventTs).toBe(500);
+    expect(tStartFirst.allowTimestampFallback).toBe(true);
+    requestRecentTopicAnchorLocate(tStartFirst);
     expect(jumpMock).toHaveBeenCalledWith({
       serverId: 'srv-1',
       sessionName: 'deck_cd_brain',
-      eventId: 'ev-end',
-      eventTs: null,
+      eventId: 'ev-start',
+      eventTs: 100,
+      fallbackEventId: 'ev-end',
+      fallbackEventTs: 500,
+      allowTimestampFallback: true,
       chatLocateOnly: true,
     });
 
-    // When endEventId is missing but endEventTs is present, prefer endEventTs over older startEventId/startEventTs.
-    const tEndTsOnly = resolveRecentTopicJumpTarget(makeTopic({
+    // Dirty legacy tool start promotes readable end anchor to primary and keeps start as fallback.
+    const tDirtyStart = resolveRecentTopicJumpTarget(makeTopic({
+      startEventId: 'transport-tool:old-call',
+      startEventTs: 100,
+      endEventId: 'ev-end',
+      endEventTs: 500,
+    }), 'zh-CN')!;
+    expect(tDirtyStart.eventId).toBe('ev-end');
+    expect(tDirtyStart.eventTs).toBe(500);
+    expect(tDirtyStart.fallbackEventId).toBe('transport-tool:old-call');
+    expect(tDirtyStart.fallbackEventTs).toBe(100);
+
+    // When start only has a timestamp and end has a clean eventId, promote clean end and keep start ts fallback.
+    const tEndClean = resolveRecentTopicJumpTarget(makeTopic({
+      startEventId: null,
+      startEventTs: 100,
+      endEventId: 'ev-end',
+      endEventTs: 500,
+    }), 'en')!;
+    expect(tEndClean.eventId).toBe('ev-end');
+    expect(tEndClean.eventTs).toBe(500);
+    expect(tEndClean.fallbackEventId).toBeNull();
+    expect(tEndClean.fallbackEventTs).toBe(100);
+    expect(tEndClean.canLocate).toBe(true);
+
+    // When end has no eventId (ts-only) and start has a clean eventId, keep start primary and end ts fallback.
+    const tStartOverEndTs = resolveRecentTopicJumpTarget(makeTopic({
       startEventId: 'ev-start',
       startEventTs: 100,
       endEventId: null,
       endEventTs: 500,
     }), 'en')!;
-    expect(tEndTsOnly.eventId).toBeNull();
-    expect(tEndTsOnly.eventTs).toBe(500);
-    expect(tEndTsOnly.canLocate).toBe(true);
+    expect(tStartOverEndTs.eventId).toBe('ev-start');
+    expect(tStartOverEndTs.eventTs).toBe(100);
+    expect(tStartOverEndTs.fallbackEventId).toBeNull();
+    expect(tStartOverEndTs.fallbackEventTs).toBe(500);
+    expect(tStartOverEndTs.canLocate).toBe(true);
   });
 
   it('resolves active foreground session across desktop focused sub-window, mobile fullscreen sub-session, and main session', () => {

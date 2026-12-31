@@ -7,6 +7,14 @@ import {
   SDK_AGENTS_AUTO_OPEN_DELAY_MS,
   type SdkAgentsAutoOpenState,
 } from '../timeline/sdk-agents-panel-stability.js';
+import {
+  computeRawSourceRevealLimit,
+  computeRevealRenderItemLimit,
+  createFallbackLocateState,
+  decideFallbackLocateAction,
+  viewItemMatchesEventId,
+  type FallbackLocateState,
+} from '../timeline/locate-anchor.js';
 import { isHoverPreviewSuppressed, onHoverPreviewSuppressed } from '../hover-preview-gate.js';
 import { scheduleAfterForegroundPaint } from '../app-resume-refresh.js';
 import { itemKeysUnchanged, snapshotItemKeys, type ItemKeySnapshot } from './chat-view-item-keys.js';
@@ -457,7 +465,7 @@ interface Props {
   onLoadMessageContext?: (
     eventId: string | null,
     eventTs: number,
-    options?: { shouldCommit?: () => boolean },
+    options?: { shouldCommit?: () => boolean; allowTimestampFallback?: boolean },
   ) => Promise<boolean>;
   /** Proven contiguous timestamp ranges when disjoint context windows have been merged. */
   loadedTimelineRanges?: readonly LoadedTimelineRange[];
@@ -3049,16 +3057,17 @@ export function __computeVirtualChatRevealScrollTopForTests(
 
 /** Tail size required to include an event-backed presentation item. */
 export function __computeRevealRenderItemLimitForTests(
-  items: ReadonlyArray<{ key: string; event?: { eventId: string }; eventIds?: readonly string[] }>,
+  items: ReadonlyArray<{
+    key: string;
+    event?: { eventId: string };
+    eventIds?: readonly string[];
+    toolEvents?: readonly { eventId: string }[];
+    linkedEvents?: readonly { eventId: string }[];
+  }>,
   eventId: string,
   currentLimit: number,
 ): number {
-  const index = items.findIndex((item) => (
-    item.key === eventId
-    || item.event?.eventId === eventId
-    || item.eventIds?.includes(eventId)
-  ));
-  return index < 0 ? currentLimit : Math.max(currentLimit, items.length - index);
+  return computeRevealRenderItemLimit(items, eventId, currentLimit);
 }
 
 interface VirtualizedViewItemsProps {
@@ -4772,15 +4781,21 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     requestId?: string;
     eventId?: string | null;
     eventTs?: number | null;
+    fallbackEventId?: string | null;
+    fallbackEventTs?: number | null;
+    allowTimestampFallback?: boolean;
     record?: DeliverableRecord;
     deliverableId?: string;
     source?: DeliverableRecord['source'];
     recordCreatedAt?: number;
   } | null>(null);
+  const pendingDeliverableLocateRef = useRef(pendingDeliverableLocate);
+  pendingDeliverableLocateRef.current = pendingDeliverableLocate;
   const [tsLocateRevision, setTsLocateRevision] = useState(0);
   const nextLocalDeliverableLocateIdRef = useRef(1);
   const mountedRef = useRef(true);
   const activeLocateScopeRef = useRef<{ requestId: string; sessionScope: string } | null>(null);
+  const fallbackLocateStateRef = useRef<FallbackLocateState | null>(null);
   const tsLocateLoadAttemptRef = useRef<{
     requestId: string;
     sessionScope: string;
@@ -4792,6 +4807,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     return () => {
       mountedRef.current = false;
       activeLocateScopeRef.current = null;
+      fallbackLocateStateRef.current = null;
       tsLocateLoadAttemptRef.current = null;
     };
   }, []);
@@ -4800,7 +4816,9 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     setFocusDeliverableId(null);
     setDeliverableActionNotice(null);
     setPendingDeliverableLocate(null);
+    pendingDeliverableLocateRef.current = null;
     activeLocateScopeRef.current = null;
+    fallbackLocateStateRef.current = null;
     tsLocateLoadAttemptRef.current = null;
   }, [sessionId, serverId]);
   const deliverableRefreshSignal = useMemo(() => {
@@ -6751,6 +6769,17 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   }, [visible, preview, viewItems.length, dockedPendingAskEntries.length, loading, isBootstrapInFlight]);
   const hasOlderOutsideWindowRef = useRef(hasOlderOutsideWindow);
   hasOlderOutsideWindowRef.current = hasOlderOutsideWindow;
+  const windowStartIndexRef = useRef(derivedTail.windowStartIndex);
+  windowStartIndexRef.current = derivedTail.windowStartIndex;
+  const loadingRef = useRef(loading);
+  loadingRef.current = loading;
+  const isBootstrapInFlightRef = useRef(isBootstrapInFlight);
+  isBootstrapInFlightRef.current = isBootstrapInFlight;
+  const hasActiveExplicitLocate = () => Boolean(
+    pendingPinnedLocateIdRef.current
+    || activeLocateScopeRef.current
+    || pendingDeliverableLocateRef.current,
+  );
   const resolvePinnedMessageText = useCallback((pin: MessagePin): string => {
     if (pin.sessionName !== sessionId) return pin.text;
     const sourceEvent = timelineEventsRef.current.find((event) => event.eventId === pin.eventId);
@@ -6769,18 +6798,18 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     onFound: (root: HTMLElement, target: HTMLElement) => void,
     onTimeout?: () => void,
     eventTs?: number,
+    options?: { allowTimestampFallback?: boolean },
   ): (() => void) => {
     setVirtualRevealKey(eventId);
     let cancelled = false;
     let attempts = 0;
     let loadingContext = false;
+    let contextAttempted = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const attempt = async () => {
       if (cancelled) return;
       const currentItems = viewItemsRef.current;
-      const presentationItem = currentItems.find((item) => (
-        item.key === eventId || item.event?.eventId === eventId || item.eventIds?.includes(eventId)
-      ));
+      const presentationItem = currentItems.find((item) => viewItemMatchesEventId(item, eventId));
       const presentationKey = presentationItem?.key ?? eventId;
       // Virtual list rows are keyed by stable presentationKey (`claimRunKey`), while
       // rendered assistant bubbles carry their current leading event id in `data-event-id`.
@@ -6795,17 +6824,42 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         onFound(root, target);
         return;
       }
-      const sourceHasEvent = timelineEventsRef.current.some((event) => event.eventId === eventId);
-      if (!sourceHasEvent && eventTs !== undefined && onLoadMessageContext && !loadingContext) {
-        loadingContext = true;
-        await onLoadMessageContext(eventId, eventTs);
-        loadingContext = false;
+      const rawEvents = timelineEventsRef.current;
+      const sourceHasEvent = rawEvents.some((event) => event.eventId === eventId);
+      if (!sourceHasEvent && (loadingRef.current || isBootstrapInFlightRef.current)) {
+        timer = setTimeout(attempt, 16);
+        return;
       }
-      const requiredLimit = __computeRevealRenderItemLimitForTests(currentItems, eventId, effectiveRenderLimit);
-      if (requiredLimit > effectiveRenderLimit) setRenderItemLimit(requiredLimit);
-      else if (hasOlderOutsideWindowRef.current && !currentItems.some((item) => (
-        item.key === eventId || item.event?.eventId === eventId || item.eventIds?.includes(eventId)
-      ))) setRenderItemLimit((current) => current + CHAT_RENDER_ITEM_INCREMENT);
+      if (!sourceHasEvent && eventTs !== undefined && onLoadMessageContext && !loadingContext && !contextAttempted) {
+        loadingContext = true;
+        contextAttempted = true;
+        try {
+          await (options?.allowTimestampFallback
+            ? onLoadMessageContext(eventId, eventTs, { allowTimestampFallback: true })
+            : onLoadMessageContext(eventId, eventTs));
+        } finally {
+          loadingContext = false;
+        }
+        if (cancelled) return;
+        timer = setTimeout(attempt, 16);
+        return;
+      }
+      const latestItems = viewItemsRef.current;
+      const latestRawEvents = timelineEventsRef.current;
+      const itemLimit = computeRevealRenderItemLimit(latestItems, eventId, effectiveRenderLimit);
+      const rawLimit = computeRawSourceRevealLimit(
+        latestRawEvents,
+        eventId,
+        effectiveRenderLimit,
+        windowStartIndexRef.current,
+        CHAT_RENDER_ITEM_INCREMENT,
+      );
+      const requiredLimit = Math.max(itemLimit, rawLimit);
+      if (requiredLimit > effectiveRenderLimit) {
+        setRenderItemLimit(requiredLimit);
+      } else if (hasOlderOutsideWindowRef.current && !latestItems.some((item) => viewItemMatchesEventId(item, eventId))) {
+        setRenderItemLimit((current) => current + CHAT_RENDER_ITEM_INCREMENT);
+      }
       if (attempts++ >= 30) {
         setVirtualRevealKey(undefined);
         onTimeout?.();
@@ -6872,6 +6926,9 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       sessionName: string;
       eventId?: string | null;
       eventTs?: number | null;
+      fallbackEventId?: string | null;
+      fallbackEventTs?: number | null;
+      allowTimestampFallback?: boolean;
       deliverableId?: string;
       source?: DeliverableRecord['source'];
       recordCreatedAt?: number;
@@ -6879,7 +6936,9 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       if (req.serverId === serverId && req.sessionName === sessionId) {
         const hasEventId = typeof req.eventId === 'string' && req.eventId.trim().length > 0;
         const hasEventTs = typeof req.eventTs === 'number' && Number.isFinite(req.eventTs) && req.eventTs > 0;
-        if (!hasEventId && !hasEventTs) {
+        const hasFallbackId = typeof req.fallbackEventId === 'string' && req.fallbackEventId.trim().length > 0;
+        const hasFallbackTs = typeof req.fallbackEventTs === 'number' && Number.isFinite(req.fallbackEventTs) && req.fallbackEventTs > 0;
+        if (!hasEventId && !hasEventTs && !hasFallbackId && !hasFallbackTs) {
           clearPendingDeliverableSourceJump(req.requestId);
           return;
         }
@@ -6891,6 +6950,9 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
           requestId: req.requestId || `dloc_${nextLocalDeliverableLocateIdRef.current++}`,
           eventId: req.eventId ?? null,
           eventTs: req.eventTs,
+          fallbackEventId: req.fallbackEventId ?? null,
+          fallbackEventTs: req.fallbackEventTs ?? null,
+          allowTimestampFallback: req.allowTimestampFallback === true,
           deliverableId: req.deliverableId,
           source: req.source,
           recordCreatedAt: req.recordCreatedAt,
@@ -6913,6 +6975,97 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     const sessionScope = `${serverId ?? ''}\u0001${sessionId ?? ''}`;
     activeLocateScopeRef.current = { requestId, sessionScope };
     const clearKey = requestId;
+    const finishLocateSuccess = (root: HTMLElement, target: HTMLElement) => {
+      commitExplicitLocateScroll(root, target);
+      target.classList.add('chat-pin-located');
+      window.setTimeout(() => target.classList.remove('chat-pin-located'), 1_800);
+      if (activeLocateScopeRef.current?.requestId === requestId) activeLocateScopeRef.current = null;
+      if (fallbackLocateStateRef.current?.requestId === requestId) fallbackLocateStateRef.current = null;
+      pendingDeliverableLocateRef.current = null;
+      clearPendingDeliverableSourceJump(clearKey);
+      setPendingDeliverableLocate((cur) => (cur?.requestId === requestId ? null : cur));
+    };
+    const finishLocateFailure = () => {
+      if (activeLocateScopeRef.current?.requestId === requestId) activeLocateScopeRef.current = null;
+      if (fallbackLocateStateRef.current?.requestId === requestId) fallbackLocateStateRef.current = null;
+      tsLocateLoadAttemptRef.current = null;
+      pendingDeliverableLocateRef.current = null;
+      clearPendingDeliverableSourceJump(clearKey);
+      setPendingDeliverableLocate((cur) => (cur?.requestId === requestId ? null : cur));
+      showDeliverableNotice(t('deliverables.locateFailed'), 'error');
+    };
+    if (pendingDeliverableLocate.allowTimestampFallback === true) {
+      let state = fallbackLocateStateRef.current;
+      if (!state || state.requestId !== requestId || state.sessionScope !== sessionScope) {
+        state = createFallbackLocateState(requestId, sessionScope);
+        fallbackLocateStateRef.current = state;
+      }
+      const action = decideFallbackLocateAction({
+        req: pendingDeliverableLocate,
+        state,
+        rawEvents: rawSourceEvents,
+        viewItems,
+        effectiveRenderLimit,
+        windowStartIndex: derivedTail.windowStartIndex,
+        hiddenRenderedItemCount,
+        renderIncrement: CHAT_RENDER_ITEM_INCREMENT,
+        loading: Boolean(loading),
+        isBootstrapInFlight,
+        hasOlderHistory,
+        canLoadContext: Boolean(onLoadMessageContext),
+        isTimestampCovered: (ts) => Boolean(loadedTimelineRanges && loadedTimelineRanges.length > 0 && isTimestampCoveredByRanges(ts, loadedTimelineRanges)),
+      });
+      if (action.kind === 'wait') return undefined;
+      if (action.kind === 'widen') {
+        setRenderItemLimit(action.nextLimit);
+        return undefined;
+      }
+      if (action.kind === 'fetch' && onLoadMessageContext) {
+        const isCurrentFallback = () => (
+          mountedRef.current
+          && activeLocateScopeRef.current?.requestId === requestId
+          && activeLocateScopeRef.current?.sessionScope === sessionScope
+          && fallbackLocateStateRef.current === state
+        );
+        state.inFlight = true;
+        if (action.eventId) state.attemptedIds.add(action.eventId);
+        state.attemptedTimestamps.add(action.eventTs);
+        Promise.resolve()
+          .then(() => onLoadMessageContext(action.eventId, action.eventTs, { shouldCommit: isCurrentFallback, allowTimestampFallback: true }))
+          .then((loaded) => {
+            if (!isCurrentFallback()) return;
+            state!.inFlight = false;
+            if (loaded) state!.loadedTimestamps.add(action.eventTs);
+            setTsLocateRevision((n) => n + 1);
+          }, () => {
+            if (!isCurrentFallback()) return;
+            state!.inFlight = false;
+            setTsLocateRevision((n) => n + 1);
+          });
+        return undefined;
+      }
+      if (action.kind === 'reveal') {
+        const isCurrentFallback = () => (
+          mountedRef.current
+          && activeLocateScopeRef.current?.requestId === requestId
+          && activeLocateScopeRef.current?.sessionScope === sessionScope
+          && fallbackLocateStateRef.current === state
+        );
+        return revealEvent(
+          action.eventId,
+          finishLocateSuccess,
+          () => {
+            if (!isCurrentFallback()) return;
+            state!.skippedRenderIds.add(action.eventId);
+            setTsLocateRevision((n) => n + 1);
+          },
+          action.eventTs,
+          { allowTimestampFallback: true },
+        );
+      }
+      finishLocateFailure();
+      return undefined;
+    }
     const normalizedEventId = typeof pendingDeliverableLocate.eventId === 'string' && pendingDeliverableLocate.eventId.trim().length > 0
       ? pendingDeliverableLocate.eventId.trim()
       : null;
@@ -6987,6 +7140,9 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       return undefined;
     }
     const locateKey = anchorTarget?.eventId ?? anchorTarget?.itemKey ?? normalizedEventId;
+    if (locateKey && (loading || isBootstrapInFlight) && !rawSourceEvents.some((ev) => ev.eventId === locateKey)) {
+      return undefined;
+    }
     if (!locateKey) {
       if (loading) return undefined;
       const anchorTs = pendingDeliverableLocate.eventTs
@@ -7081,18 +7237,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       return undefined;
     }
     tsLocateLoadAttemptRef.current = null;
-    return revealEvent(locateKey, (root, target) => {
-      commitExplicitLocateScroll(root, target);
-      target.classList.add('chat-pin-located');
-      window.setTimeout(() => target.classList.remove('chat-pin-located'), 1_800);
-      clearPendingDeliverableSourceJump(clearKey);
-      setPendingDeliverableLocate((cur) => (cur?.requestId === requestId ? null : cur));
-    }, () => {
-      clearPendingDeliverableSourceJump(clearKey);
-      setPendingDeliverableLocate((cur) => (cur?.requestId === requestId ? null : cur));
-      showDeliverableNotice(t('deliverables.locateFailed'), 'error');
-    }, pendingDeliverableLocate.eventTs ?? undefined);
-  }, [derivedTail.windowStartIndex, effectiveRenderLimit, eventsProp, hasOlderHistory, hasOlderOutsideWindow, loadedTimelineRanges, loading, onLoadMessageContext, pendingDeliverableLocate, rawSourceEvents, revealEvent, renderedRevision, serverId, sessionId, showDeliverableNotice, t, tsLocateRevision, viewItems, workdir]);
+    return revealEvent(locateKey, finishLocateSuccess, finishLocateFailure, pendingDeliverableLocate.eventTs ?? undefined);
+  }, [derivedTail.windowStartIndex, effectiveRenderLimit, eventsProp, hasOlderHistory, hasOlderOutsideWindow, hiddenRenderedItemCount, isBootstrapInFlight, loadedTimelineRanges, loading, onLoadMessageContext, pendingDeliverableLocate, rawSourceEvents, revealEvent, renderedRevision, serverId, sessionId, showDeliverableNotice, t, tsLocateRevision, viewItems, workdir]);
 
   const scrollScopeKey = sessionId ? `${serverId ?? ''}:${sessionId}` : (serverId ?? '');
   const loadOlderSlotShownForScopeRef = useRef<{ scope: string; shown: boolean }>({ scope: scrollScopeKey, shown: false });
@@ -7106,7 +7252,14 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       revealingOlderTimerRef.current = null;
     }
     setRevealingOlder(false);
-    setRenderItemLimit(CHAT_INITIAL_RENDER_ITEM_LIMIT);
+    const pendingJump = peekPendingDeliverableSourceJump();
+    const hasPendingJumpForScope = Boolean(
+      pendingJump && pendingJump.serverId === serverId && pendingJump.sessionName === sessionId,
+    );
+    const hasPendingPinForScope = Boolean(sessionId && getPendingMessagePin(sessionId));
+    if (!hasPendingJumpForScope && !hasPendingPinForScope) {
+      setRenderItemLimit(CHAT_INITIAL_RENDER_ITEM_LIMIT);
+    }
     pendingPinnedLocateIdRef.current = null;
     scrollAnchorRef.current = null;
     lastLoadOlderAttemptRef.current = null;
@@ -7179,8 +7332,6 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   } | null>(null);
   const isMountedRef = useRef(true);
   const hasInitialPinCompletedRef = useRef(false);
-  const loadingRef = useRef(loading);
-  loadingRef.current = loading;
   // Mirror `loadingOlder` into a ref so mount-settle and passive-pin guards read the CURRENT value.
   const loadingOlderRef = useRef(loadingOlder);
   loadingOlderRef.current = loadingOlder;
@@ -7218,7 +7369,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     return Date.now() - anchor.createdAt < 10_000;
   };
   const hasActiveScrollAnchorLock = () => Boolean(
-    pendingPinnedLocateIdRef.current
+    hasActiveExplicitLocate()
     || loadingOlderRef.current
     || hasPendingPrependAnchor(),
   );
@@ -7772,7 +7923,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   // Keep separate from fn-registration so parent re-renders don't re-trigger.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => {
-    if (visibleRef.current && !pendingPinnedLocateIdRef.current) {
+    if (visibleRef.current && !hasActiveExplicitLocate()) {
       scrollToBottom(false);
     }
   }, []);
@@ -8027,7 +8178,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     lastScrollTopRef.current = 0;
     resetFollowRefsForSwitch(false);
   }
-  const renderBecameVisible = !preview && !renderVisibleRef.current && visible && !pendingPinnedLocateIdRef.current;
+  const renderBecameVisible = !preview && !renderVisibleRef.current && visible && !hasActiveExplicitLocate();
   renderVisibleRef.current = visible;
   const shouldKeepScrollOnReveal = preserveScrollOnReveal
     && !pendingVisibleScrollToBottomRef.current
@@ -8056,7 +8207,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     const becameVisible = !prevVisibleRef.current && visible;
     prevVisibleRef.current = visible;
     if (!visible) return;
-    const hasPendingVisibleScroll = pendingVisibleScrollToBottomRef.current && !pendingPinnedLocateIdRef.current;
+    const hasPendingVisibleScroll = pendingVisibleScrollToBottomRef.current && !hasActiveExplicitLocate();
     if (pendingVisibleScrollToBottomRef.current) {
       pendingVisibleScrollToBottomRef.current = false;
     }
@@ -8069,7 +8220,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       scrollToBottom(true);
     }
     if (preview) return;
-    if (becameVisible && !hasPendingVisibleScroll && !pendingPinnedLocateIdRef.current) {
+    if (becameVisible && !hasPendingVisibleScroll && !hasActiveExplicitLocate()) {
       if (preserveScrollOnReveal && (hasInitialScrolledRef.current || hasInitialPinCompletedRef.current || !autoScrollRef.current)) {
         const el = scrollRef.current;
         if (autoScrollRef.current && canPassiveBottomFollow() && !touchMomentumActiveRef.current && !hasActiveLocateSmooth()) {
@@ -8879,7 +9030,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       frameId = null;
       flushPendingMutationAdjustmentRef.current = null;
       if (el.clientHeight <= 0 || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) return;
-      if (loadingOlderRef.current || scrollAnchorRef.current || pendingPinnedLocateIdRef.current) return;
+      if (loadingOlderRef.current || scrollAnchorRef.current || hasActiveExplicitLocate()) return;
       // A reader's anchor row is re-aligned; only a follower is pinned.
       if (!autoScrollRef.current) { restoreReaderAnchor(); return; }
       if (isTouchInteracting() || hasActiveUserScrollIntent()) return;
@@ -8926,7 +9077,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       const target = ev.target as Element | null;
       if (!target || (target.tagName !== 'IMG' && target.tagName !== 'VIDEO')) return;
       if (el.clientHeight <= 0 || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) return;
-      if (loadingOlderRef.current || scrollAnchorRef.current || pendingPinnedLocateIdRef.current) return;
+      if (loadingOlderRef.current || scrollAnchorRef.current || hasActiveExplicitLocate()) return;
       if (!autoScrollRef.current) {
         restoreReaderAnchor();
         return;
@@ -8997,7 +9148,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       const following = preview || autoScrollRef.current;
       if (!following) { clearInterval(timer); return; }
       if (!preview && (isTouchInteracting() || hasActiveUserScrollIntent())) return;
-      if (loadingOlderRef.current || scrollAnchorRef.current || pendingPinnedLocateIdRef.current) return;
+      if (loadingOlderRef.current || scrollAnchorRef.current || hasActiveExplicitLocate()) return;
       const nextScrollHeight = el.scrollHeight;
       const nextClientHeight = el.clientHeight;
       if (latestRenderedRevisionRef.current !== seenRenderedRevision) {
@@ -10082,10 +10233,10 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               );
             }
             if (item.type === 'tool-group') {
-              return <ToolCallGroup key={item.key} events={item.toolEvents!} visible={visible} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onUrlClick={urlClickHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} externalRelayOrigin={resolvedExternalRelayOrigin} />;
+              return <ToolCallGroup key={item.key} locateKey={item.key} events={item.toolEvents!} visible={visible} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onUrlClick={urlClickHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} externalRelayOrigin={resolvedExternalRelayOrigin} />;
             }
             if (item.type === 'tool-activity') {
-              return <ToolActivitySummary key={item.key} events={item.toolEvents!} visible={visible} nonDeveloperMode={nonDeveloperMode} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onUrlClick={urlClickHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} externalRelayOrigin={resolvedExternalRelayOrigin} chatFontSize={!preview ? scaledChatFontSize : undefined} chatFontFamily={!preview ? chatFontPrefs.family : undefined} />;
+              return <ToolActivitySummary key={item.key} locateKey={item.key} events={item.toolEvents!} visible={visible} nonDeveloperMode={nonDeveloperMode} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onUrlClick={urlClickHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} externalRelayOrigin={resolvedExternalRelayOrigin} chatFontSize={!preview ? scaledChatFontSize : undefined} chatFontFamily={!preview ? chatFontPrefs.family : undefined} />;
             }
             const linkedEvents = item.linkedEvents ?? [];
             if (linkedEvents.length === 0) {
@@ -11033,6 +11184,7 @@ export function __setToolActivitySummaryRenderProbeForTests(probe: (() => void) 
 
 /** One-line live tool telemetry for Simple view; expands details on demand. */
 function ToolActivitySummary({
+  locateKey,
   events,
   visible = true,
   nonDeveloperMode = false,
@@ -11050,6 +11202,7 @@ function ToolActivitySummary({
   chatFontSize,
   chatFontFamily,
 }: {
+  locateKey?: string;
   events: TimelineEvent[];
   visible?: boolean;
   nonDeveloperMode?: boolean;
@@ -11215,7 +11368,7 @@ function ToolActivitySummary({
       ? `${summary} — ${last.toolName}${lastInput ? `: ${lastInput}` : ''}`
       : nonDevText;
     return (
-      <div class="chat-tool-activity-wrap is-nondev">
+      <div class="chat-tool-activity-wrap is-nondev" data-event-id={locateKey}>
         <div
           class={`chat-tool-activity chat-tool-activity-nondev${chipStatusClass}`}
           data-testid="chat-tool-nondev-summary"
@@ -11230,7 +11383,7 @@ function ToolActivitySummary({
   }
 
   return (
-    <div class={`chat-tool-activity-wrap${expanded ? ' is-expanded' : ''}`}>
+    <div class={`chat-tool-activity-wrap${expanded ? ' is-expanded' : ''}`} data-event-id={locateKey}>
       <button
         type="button"
         class={`chat-tool-activity${chipStatusClass}`}
@@ -11311,6 +11464,7 @@ function ToolActivitySummary({
 
 /** Collapsible group of consecutive tool events. Shows first and last, folds middle. */
 function ToolCallGroup({
+  locateKey,
   events,
   visible = true,
   onPathClick,
@@ -11325,6 +11479,7 @@ function ToolCallGroup({
   serverId,
   externalRelayOrigin,
 }: {
+  locateKey?: string;
   events: TimelineEvent[];
   visible?: boolean;
   onPathClick?: (p: string) => void;
@@ -11350,7 +11505,7 @@ function ToolCallGroup({
   if (!first) return null;
 
   return (
-    <div class="chat-tool-group">
+    <div class="chat-tool-group" data-event-id={locateKey}>
       <ChatEvent event={first} visible={visible} onPathClick={onPathClick} onCloudDocClick={onCloudDocClick} onRemoteDesktopClick={onRemoteDesktopClick} onRemoteDesktopQuote={onRemoteDesktopQuote} onUrlClick={onUrlClick} onDownload={onDownload} onHtmlPreview={onHtmlPreview} onImagePreview={onImagePreview} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} externalRelayOrigin={externalRelayOrigin} />
       <div class="chat-tool-group-indent">
         {middle.length > 0 && (

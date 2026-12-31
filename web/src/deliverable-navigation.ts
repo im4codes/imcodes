@@ -19,6 +19,12 @@ export interface DeliverableSourceJumpRequest {
   sessionName: string;
   eventId?: string | null;
   eventTs?: number | null;
+  /** Optional secondary anchor tried when primary eventId is missing or unrenderable. */
+  fallbackEventId?: string | null;
+  /** Timestamp strictly paired with fallbackEventId (or secondary timestamp fallback). */
+  fallbackEventTs?: number | null;
+  /** When true, missing exact eventIds degrade to fallback anchor and nearest visible message by timestamp. */
+  allowTimestampFallback?: boolean;
   sourceSessionName?: string | null;
   deliverableId?: string;
   source?: DeliverableSource;

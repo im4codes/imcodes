@@ -180,7 +180,7 @@ import { WorkReportsEntryButton } from './components/WorkReportsEntryButton.js';
 import { WorkReportsView } from './components/WorkReportsView.js';
 import { setWorkReportsAuthScope } from './work-reports-store.js';
 import { RecentTopicsPanel, RecentTopicsToggleButton } from './components/RecentTopicsPanel.js';
-import { resolveActiveTopicSession, resolveRecentTopicJumpTarget } from './recent-topic-navigation.js';
+import { requestRecentTopicAnchorLocate, resolveActiveTopicSession, resolveRecentTopicJumpTarget } from './recent-topic-navigation.js';
 import { formatTopicMountQuote, RECENT_TOPICS_UPDATED_WS_TYPE, type RecentTopicRecord } from '@shared/recent-topics.js';
 import { invalidateRecentTopics, notifyRecentTopicsReconnect } from './recent-topics-store.js';
 import { requestDeliverableOpenRemote } from './deliverable-navigation.js';
@@ -644,7 +644,6 @@ import {
   emitDeliverableActionNotice,
   peekPendingDeliverableOpenRemote,
   peekPendingDeliverableSourceJump,
-  requestDeliverableSourceJump,
   subscribeDeliverableOpenRemote,
   subscribeDeliverableSourceJump,
   type DeliverableOpenRemoteRequest,
@@ -22725,17 +22724,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     recordPendingTaskPanelCollapse(collapseTarget);
     setPendingTaskPanelCollapse(collapseTarget);
     window.dispatchEvent(new CustomEvent(TASK_PAIR_PANEL_COLLAPSE_OVERLAY_EVENT));
-    let locateRequestId: string | undefined;
-    if (target.canLocate) {
-      const req = requestDeliverableSourceJump({
-        serverId: target.serverId,
-        sessionName: target.sessionName,
-        eventId: target.eventId,
-        eventTs: target.eventTs,
-        chatLocateOnly: true,
-      });
-      locateRequestId = req.requestId;
-    }
+    const locateReq = requestRecentTopicAnchorLocate(target);
+    const locateRequestId = locateReq?.requestId;
     navigateToTargetServerAndSession(
       target.serverId,
       target.sessionName,

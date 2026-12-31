@@ -3,14 +3,22 @@ import {
   formatTopicMountQuote,
   type RecentTopicRecord,
 } from '@shared/recent-topics.js';
-import { requestDeliverableSourceJump } from './deliverable-navigation.js';
+import { requestDeliverableSourceJump, type DeliverableSourceJumpRequest } from './deliverable-navigation.js';
 import { invalidateRecentTopics } from './recent-topics-store.js';
+import {
+  isLowSignalTopicAnchorId,
+  normalizeLocateEventId,
+  normalizeLocateEventTs,
+} from './timeline/locate-anchor.js';
 
 export interface RecentTopicJumpTarget {
   serverId: string;
   sessionName: string;
   eventId: string | null;
   eventTs: number | null;
+  fallbackEventId: string | null;
+  fallbackEventTs: number | null;
+  allowTimestampFallback: true;
   mountQuote: string;
   canLocate: boolean;
 }
@@ -23,15 +31,6 @@ const RECENT_TOPIC_MUTATION_TOOLS = new Set<string>([
 const pendingTopicToolCalls = new Set<string>();
 const notifiedResultEventIds = new Set<string>();
 
-function normalizeEventId(raw: string | null | undefined): string | null {
-  const trimmed = typeof raw === 'string' ? raw.trim() : '';
-  return trimmed || null;
-}
-
-function normalizeEventTs(raw: number | null | undefined): number | null {
-  return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : null;
-}
-
 export function resolveRecentTopicJumpTarget(
   topic: RecentTopicRecord,
   locale?: string,
@@ -40,36 +39,46 @@ export function resolveRecentTopicJumpTarget(
   const sessionName = topic.sessionName?.trim() || topic.mainSessionName?.trim() || '';
   if (!serverId || !sessionName) return null;
 
-  const endEventId = normalizeEventId(topic.endEventId);
-  const startEventId = normalizeEventId(topic.startEventId);
-  const endEventTs = normalizeEventTs(topic.endEventTs);
-  const startEventTs = normalizeEventTs(topic.startEventTs);
+  const startAnchor = {
+    eventId: normalizeLocateEventId(topic.startEventId),
+    eventTs: normalizeLocateEventTs(topic.startEventTs),
+  };
+  const endAnchor = {
+    eventId: normalizeLocateEventId(topic.endEventId),
+    eventTs: normalizeLocateEventTs(topic.endEventTs),
+  };
+  const hasStart = Boolean(startAnchor.eventId || startAnchor.eventTs !== null);
+  const hasEnd = Boolean(endAnchor.eventId || endAnchor.eventTs !== null);
 
-  // Keep eventId and eventTs strictly from the SAME anchor; prefer latest end anchor
-  // (including endEventTs-only when endEventId is absent) before falling back to start.
-  let eventId: string | null = null;
-  let eventTs: number | null = null;
-  if (endEventId) {
-    eventId = endEventId;
-    eventTs = endEventTs;
-  } else if (endEventTs !== null) {
-    eventId = null;
-    eventTs = endEventTs;
-  } else if (startEventId) {
-    eventId = startEventId;
-    eventTs = startEventTs;
-  } else if (startEventTs !== null) {
-    eventId = null;
-    eventTs = startEventTs;
-  }
+  // Keep eventId and eventTs strictly paired from the SAME anchor.
+  // Prefer the topic's opening message (start); only promote end to primary when
+  // start is missing or holds a low-signal legacy/timestamp-only anchor while end
+  // carries a clean readable eventId.
+  const startIsLowSignalOrMissingId = !startAnchor.eventId || isLowSignalTopicAnchorId(startAnchor.eventId);
+  const endIsCleanId = Boolean(endAnchor.eventId && !isLowSignalTopicAnchorId(endAnchor.eventId));
+  const preferEndPrimary = !hasStart || (hasEnd && startIsLowSignalOrMissingId && endIsCleanId);
+
+  const primary = preferEndPrimary ? endAnchor : startAnchor;
+  const secondary = preferEndPrimary ? startAnchor : endAnchor;
+  const hasDistinctSecondary = Boolean(
+    (secondary.eventId || secondary.eventTs !== null)
+    && (secondary.eventId !== primary.eventId || secondary.eventTs !== primary.eventTs),
+  );
 
   return {
     serverId,
     sessionName,
-    eventId,
-    eventTs,
+    eventId: primary.eventId,
+    eventTs: primary.eventTs,
+    fallbackEventId: hasDistinctSecondary ? secondary.eventId : null,
+    fallbackEventTs: hasDistinctSecondary ? secondary.eventTs : null,
+    allowTimestampFallback: true,
     mountQuote: formatTopicMountQuote(topic, locale),
-    canLocate: Boolean(eventId || eventTs !== null),
+    canLocate: Boolean(
+      primary.eventId
+      || primary.eventTs !== null
+      || (hasDistinctSecondary && (secondary.eventId || secondary.eventTs !== null)),
+    ),
   };
 }
 
@@ -109,13 +118,16 @@ export function resolveActiveTopicSession(params: {
  * Trigger ChatView-only message-anchor positioning without causing the App-level
  * deliverable source-jump listener to perform a duplicate/capsule-stripping navigation.
  */
-export function requestRecentTopicAnchorLocate(target: RecentTopicJumpTarget): void {
-  if (!target.canLocate) return;
-  requestDeliverableSourceJump({
+export function requestRecentTopicAnchorLocate(target: RecentTopicJumpTarget): DeliverableSourceJumpRequest | null {
+  if (!target.canLocate) return null;
+  return requestDeliverableSourceJump({
     serverId: target.serverId,
     sessionName: target.sessionName,
     eventId: target.eventId,
     eventTs: target.eventTs,
+    ...(target.fallbackEventId ? { fallbackEventId: target.fallbackEventId } : {}),
+    ...(target.fallbackEventTs !== null ? { fallbackEventTs: target.fallbackEventTs } : {}),
+    allowTimestampFallback: true,
     chatLocateOnly: true,
   });
 }

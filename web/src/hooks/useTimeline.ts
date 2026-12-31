@@ -4033,7 +4033,7 @@ export interface UseTimelineResult {
   loadMessageContext: (
     eventId: string | null,
     eventTs: number,
-    options?: { shouldCommit?: () => boolean },
+    options?: { shouldCommit?: () => boolean; allowTimestampFallback?: boolean },
   ) => Promise<boolean>;
   /** Proven contiguous timestamp ranges when disjoint context windows have been merged. */
   loadedTimelineRanges?: readonly LoadedTimelineRange[];
@@ -7206,7 +7206,7 @@ export function useTimeline(
   const loadMessageContext = useCallback(async (
     eventId: string | null,
     eventTs: number,
-    options?: { shouldCommit?: () => boolean },
+    options?: { shouldCommit?: () => boolean; allowTimestampFallback?: boolean },
   ): Promise<boolean> => {
     const normalizedEventId = typeof eventId === 'string' && eventId.trim().length > 0 ? eventId.trim() : null;
     if (!serverId || !sessionId || disableHistory || !Number.isFinite(eventTs) || eventTs <= 0) return false;
@@ -7284,11 +7284,24 @@ export function useTimeline(
         }
         if (!isContextRequestCurrent()) return false;
         const anchorIndex = preceding.findIndex((event) => event.eventId === normalizedEventId);
-        if (anchorIndex < 0) return false;
-        context = [
-          ...preceding.slice(Math.max(0, anchorIndex - MESSAGE_PIN_LIMITS.CONTEXT_EVENTS_BEFORE), anchorIndex + 1),
-          ...following,
-        ];
+        if (anchorIndex >= 0) {
+          context = [
+            ...preceding.slice(Math.max(0, anchorIndex - MESSAGE_PIN_LIMITS.CONTEXT_EVENTS_BEFORE), anchorIndex + 1),
+            ...following,
+          ];
+        } else if (options?.allowTimestampFallback) {
+          const fallbackBefore = preceding.slice(Math.max(0, preceding.length - MESSAGE_PIN_LIMITS.CONTEXT_EVENTS_BEFORE));
+          const seenIds = new Set<string>();
+          context = [];
+          for (const ev of [...fallbackBefore, ...following]) {
+            if (seenIds.has(ev.eventId)) continue;
+            seenIds.add(ev.eventId);
+            context.push(ev);
+          }
+          if (context.length === 0) return false;
+        } else {
+          return false;
+        }
       } else {
         // Timestamp-only context lookup (new MCP deliverables without sourceEventId):
         // scan forward across bounded pages past intermediate tool/task-pair events until
