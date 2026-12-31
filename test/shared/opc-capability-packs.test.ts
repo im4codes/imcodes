@@ -194,14 +194,19 @@ describe('opc-capability-packs', () => {
       { source: 'googleworkspace/cli', name: 'gws-gmail' },
       [{ name: 'GWS-GMAIL', source: 'GoogleWorkspace/CLI' }],
     )).toBe(true);
+    // Daemon installs skills strictly by directory name, so a same-name skill from another repo must be treated as installed.
     expect(isOpcSkillInstalled(
       { source: 'googleworkspace/cli', name: 'gws-gmail' },
       [{ name: 'gws-gmail', source: 'other/repo' }],
-    )).toBe(false);
+    )).toBe(true);
     expect(isOpcSkillInstalled(
       { source: 'anthropics/skills', name: 'pdf' },
       [{ name: 'pdf' }],
     )).toBe(true);
+    expect(isOpcSkillInstalled(
+      { source: 'anthropics/skills', name: 'pdf' },
+      [{ name: 'docx', source: 'anthropics/skills' }],
+    )).toBe(false);
 
     expect(isOpcMcpConfigured(
       { id: 'imap-email', registryQuery: 'imap' },
@@ -215,10 +220,36 @@ describe('opc-capability-packs', () => {
       { id: 'google-workspace', registryQuery: 'google-workspace' },
       [{ name: 'custom-gws', packageName: '@acme/google_workspace-mcp' }],
     )).toBe(true);
+    // Package publisher scope must NOT masquerade as tool identity.
+    expect(isOpcMcpConfigured(
+      { id: 'stripe', registryQuery: 'stripe' },
+      [{ name: 'docs-mcp', packageName: '@stripe/docs-mcp-server' }],
+    )).toBe(false);
+    expect(isOpcMcpConfigured(
+      { id: 'github', registryQuery: 'github' },
+      [{ name: 'docs-mcp', packageName: 'io.github.acme/docs-mcp' }],
+    )).toBe(false);
+    expect(isOpcMcpConfigured(
+      { id: 'stripe', registryQuery: 'stripe' },
+      [{ name: 'billing', packageName: '@stripe/mcp' }],
+    )).toBe(true);
+    // Legitimate GitHub alias + Copilot MCP host must be detected.
+    expect(isOpcMcpConfigured(
+      { id: 'github', registryQuery: 'github' },
+      [{ name: 'gh', url: 'https://api.githubcopilot.com/mcp/' }],
+    )).toBe(true);
+    expect(isOpcMcpConfigured(
+      { id: 'github', registryQuery: 'github' },
+      [{ name: 'gh-pages' }],
+    )).toBe(false);
     expect(isOpcMcpConfigured(
       { id: 'stripe', registryQuery: 'stripe' },
       [{ name: 'payments', url: 'https://mcp.stripe.com/v1' }],
     )).toBe(true);
+    expect(isOpcMcpConfigured(
+      { id: 'stripe', registryQuery: 'stripe' },
+      [{ name: 'payments', url: 'https://stripe.example.com/v1' }],
+    )).toBe(false);
   });
 
   it('has every blueprint, skill, and MCP i18n key present and non-empty in all 7 locales', () => {

@@ -261,4 +261,103 @@ describe('OpcCapabilityPackPanel', () => {
     });
     expect(screen.queryByTestId('opc-cap-install-notice')).toBeNull();
   });
+
+  it('skips same-name skills from other repos and blocks installs while skill list failed to load until retry succeeds', async () => {
+    listAgentSkills.mockRejectedValueOnce(new Error('offline'));
+    render(h(OpcCapabilityPackPanel, {
+      serverId: 'srv-1',
+      initialBlueprintId: 'blank_custom',
+    }));
+
+    expect(await screen.findByText('opcCapabilities.states.skillsLoadError')).toBeDefined();
+    expect((screen.getByTestId('opc-cap-install-missing') as HTMLButtonElement).disabled).toBe(true);
+    const docxCard = screen.getByTestId('opc-cap-skills-grid').querySelector('[data-skill-id="docx"]')!;
+    expect((within(docxCard as HTMLElement).getByText('opcCapabilities.actions.installOne') as HTMLButtonElement).disabled).toBe(true);
+
+    listAgentSkills.mockResolvedValueOnce([
+      { name: 'PDF', description: 'Custom PDF', source: 'custom/fork' },
+    ]);
+    fireEvent.click(screen.getByText('opcCapabilities.actions.retry'));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('opc-cap-skills-progress').textContent).toContain('"installed":1,"total":4');
+    });
+    expect((screen.getByTestId('opc-cap-install-missing') as HTMLButtonElement).disabled).toBe(false);
+
+    runAgentSkills.mockResolvedValue({ ok: true, skills: [{ name: 'PDF', description: 'Custom PDF', source: 'custom/fork' }] });
+    fireEvent.click(screen.getByTestId('opc-cap-install-missing'));
+
+    await waitFor(() => expect(runAgentSkills).toHaveBeenCalled());
+    const installedNames = runAgentSkills.mock.calls.flatMap(([, req]) => (req as { names: string[] }).names);
+    expect(installedNames).not.toContain('pdf');
+    expect(installedNames).toEqual(['docx', 'xlsx', 'research']);
+  });
+
+  it('ignores stale install response snapshots after A -> B -> A server switch and reconciles safely', async () => {
+    const staleInstall = deferred<{ ok: boolean; skills: AgentSkillEntry[] }>();
+    let aListCalls = 0;
+    listAgentSkills.mockImplementation(async (id: string) => {
+      if (id === 'srv-b') return [];
+      aListCalls += 1;
+      if (aListCalls === 1) return [];
+      return [
+        { name: 'pdf', description: 'PDF', source: 'anthropics/skills' },
+        { name: 'xlsx', description: 'Excel', source: 'anthropics/skills' },
+      ];
+    });
+    runAgentSkills.mockImplementation(() => staleInstall.promise);
+
+    const view = render(h(OpcCapabilityPackPanel, {
+      serverId: 'srv-a',
+      initialBlueprintId: 'blank_custom',
+    }));
+    await waitFor(() => expect(aListCalls).toBe(1));
+
+    // Start install on visit 1 of srv-a.
+    const docxCard = screen.getByTestId('opc-cap-skills-grid').querySelector('[data-skill-id="docx"]')!;
+    fireEvent.click(within(docxCard as HTMLElement).getByText('opcCapabilities.actions.installOne'));
+
+    // Switch A -> B -> A (visit 3); fresh list returns 2/4 installed.
+    view.rerender(h(OpcCapabilityPackPanel, {
+      serverId: 'srv-b',
+      initialBlueprintId: 'blank_custom',
+    }));
+    view.rerender(h(OpcCapabilityPackPanel, {
+      serverId: 'srv-a',
+      initialBlueprintId: 'blank_custom',
+    }));
+    await waitFor(() => {
+      expect(screen.getByTestId('opc-cap-skills-progress').textContent).toContain('"installed":2,"total":4');
+    });
+
+    // Stale install from visit 1 returns only [docx]; it must NOT overwrite visit 3's [pdf, xlsx], and reconciles via a guarded reload.
+    staleInstall.resolve({
+      ok: true,
+      skills: [{ name: 'docx', description: 'Word', source: 'anthropics/skills' }],
+    });
+    await waitFor(() => expect(aListCalls).toBe(3));
+    expect(screen.getByTestId('opc-cap-skills-progress').textContent).toContain('"installed":2,"total":4');
+    expect(screen.queryByTestId('opc-cap-install-notice')).toBeNull();
+  });
+
+  it('recognizes GitHub alias with copilot host and ignores npm publisher scopes in MCP status', async () => {
+    listAgentMcp.mockResolvedValue({
+      servers: [
+        { name: 'gh', transport: 'http', url: 'https://api.githubcopilot.com/mcp/', envNames: [], headerNames: ['Authorization'], agents: ['claude-code'] },
+        { name: 'docs-mcp', transport: 'stdio', packageName: '@stripe/docs-mcp-server', envNames: [], headerNames: [], agents: ['claude-code'] },
+      ],
+      agents: [{ agent: 'claude-code', displayName: 'Claude Code' }],
+    });
+
+    render(h(OpcCapabilityPackPanel, {
+      serverId: 'srv-1',
+      initialBlueprintId: 'indie_saas',
+    }));
+
+    await waitFor(() => expect(listAgentMcp).toHaveBeenCalledWith('srv-1'));
+    const githubCard = screen.getByTestId('opc-cap-mcps-grid').querySelector('[data-mcp-id="github"]')!;
+    const stripeCard = screen.getByTestId('opc-cap-mcps-grid').querySelector('[data-mcp-id="stripe"]')!;
+    expect(githubCard.textContent).toContain('opcCapabilities.status.configured');
+    expect(stripeCard.textContent).toContain('opcCapabilities.status.notConfigured');
+  });
 });

@@ -69,11 +69,25 @@ interface SkillTemplate {
   key: string;
 }
 
+interface McpMatchSpec {
+  /** Exact config names accepted as aliases (e.g. `gh` for GitHub MCP). */
+  exactNames?: readonly string[];
+  /** Token-boundary names matched against the configured server name. */
+  nameTokens: readonly string[];
+  /** Exact npm/registry package identifiers (preserving any `@scope/`). */
+  packages?: readonly string[];
+  /** Token-boundary names matched strictly against the package basename (scope stripped). */
+  packageTokens: readonly string[];
+  /** Known service domains (matched as exact hostname or `.domain` suffix). */
+  hosts: readonly string[];
+}
+
 interface McpTemplate {
   id: string;
   key: string;
   registryQuery: string;
   requiresAuth: boolean;
+  match: McpMatchSpec;
 }
 
 const SKILL_TEMPLATES = {
@@ -279,48 +293,100 @@ const MCP_TEMPLATES = {
     key: 'gmailEmail',
     registryQuery: 'gmail',
     requiresAuth: true,
+    match: {
+      exactNames: ['gmail-email'],
+      nameTokens: ['gmail'],
+      packages: ['@gongrzhe/server-gmail-autoauth-mcp'],
+      packageTokens: ['gmail'],
+      hosts: ['gmail.googleapis.com', 'mail.google.com'],
+    },
   },
   'imap-email': {
     id: 'imap-email',
     key: 'imapEmail',
     registryQuery: 'imap',
     requiresAuth: true,
+    match: {
+      exactNames: ['imap-email'],
+      nameTokens: ['imap'],
+      packageTokens: ['imap'],
+      hosts: [],
+    },
   },
   'google-workspace': {
     id: 'google-workspace',
     key: 'googleWorkspace',
     registryQuery: 'google-workspace',
     requiresAuth: true,
+    match: {
+      exactNames: ['google-workspace', 'gws'],
+      nameTokens: ['google-workspace'],
+      packages: ['@googleworkspace/mcp'],
+      packageTokens: ['google-workspace'],
+      hosts: ['workspace.google.com', 'workspace.googleapis.com'],
+    },
   },
   'playwright': {
     id: 'playwright',
     key: 'playwright',
     registryQuery: 'playwright',
     requiresAuth: false,
+    match: {
+      nameTokens: ['playwright'],
+      packages: ['@playwright/mcp', '@executeautomation/playwright-mcp-server'],
+      packageTokens: ['playwright'],
+      hosts: [],
+    },
   },
   'ffmpeg-video': {
     id: 'ffmpeg-video',
     key: 'ffmpegVideo',
     registryQuery: 'ffmpeg',
     requiresAuth: false,
+    match: {
+      exactNames: ['ffmpeg-video'],
+      nameTokens: ['ffmpeg'],
+      packageTokens: ['ffmpeg'],
+      hosts: [],
+    },
   },
   'notion-kb': {
     id: 'notion-kb',
     key: 'notionKb',
     registryQuery: 'notion',
     requiresAuth: true,
+    match: {
+      exactNames: ['notion-kb'],
+      nameTokens: ['notion'],
+      packages: ['@notionhq/notion-mcp-server'],
+      packageTokens: ['notion'],
+      hosts: ['notion.com', 'notion.so'],
+    },
   },
   'github': {
     id: 'github',
     key: 'github',
     registryQuery: 'github',
     requiresAuth: true,
+    match: {
+      exactNames: ['gh', 'github-mcp'],
+      nameTokens: ['github'],
+      packages: ['@modelcontextprotocol/server-github', '@github/mcp-server', 'github-mcp-server'],
+      packageTokens: ['github'],
+      hosts: ['github.com', 'api.githubcopilot.com', 'githubcopilot.com'],
+    },
   },
   'stripe': {
     id: 'stripe',
     key: 'stripe',
     registryQuery: 'stripe',
     requiresAuth: true,
+    match: {
+      nameTokens: ['stripe'],
+      packages: ['@stripe/mcp', '@stripe/agent-toolkit'],
+      packageTokens: ['stripe'],
+      hosts: ['stripe.com'],
+    },
   },
 } as const satisfies Record<string, McpTemplate>;
 
@@ -670,35 +736,49 @@ export function groupOpcSkillsBySource(
   return groupAgentSkillSelectionsBySource(skills);
 }
 
-/** Matches a recommended skill against installed skills (case-insensitive). */
+/**
+ * Matches a recommended skill against installed skills by normalized skill name.
+ * The daemon installs skills strictly by directory name, so any existing skill
+ * with the same normalized name is treated as installed regardless of source
+ * to prevent accidental overwrites.
+ */
 export function isOpcSkillInstalled(
-  skill: Pick<OpcRecommendedSkill, 'source' | 'name'>,
+  skill: Pick<OpcRecommendedSkill, 'name'> & Partial<Pick<OpcRecommendedSkill, 'source'>>,
   installed: readonly { name: string; source?: string }[],
 ): boolean {
   const targetName = skill.name.trim().toLowerCase();
-  const targetSource = skill.source.trim().toLowerCase();
-  return installed.some((entry) => {
-    const entryName = entry.name.trim().toLowerCase();
-    if (entryName !== targetName) return false;
-    const entrySource = entry.source?.trim().toLowerCase();
-    return !entrySource || entrySource === targetSource;
-  });
+  if (!targetName) return false;
+  return installed.some((entry) => entry.name.trim().toLowerCase() === targetName);
 }
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
 }
 
-function hasTokenMatch(haystack: string, query: string): boolean {
-  if (!haystack || !query) return false;
-  const pattern = escapeRegExp(query).replace(/[-_\s]+/gu, '[-_./\\s]+');
+function hasTokenMatch(haystack: string, token: string): boolean {
+  if (!haystack || !token) return false;
+  const pattern = escapeRegExp(token).replace(/[-_\s]+/gu, '[-_./\\s]+');
   return new RegExp(`(?:^|[^a-z0-9])${pattern}(?:$|[^a-z0-9])`, 'iu').test(haystack);
+}
+
+function normalizePackageIdentity(rawPackageName: string): { full: string; base: string } {
+  const trimmed = rawPackageName.trim().toLowerCase();
+  // Strip any trailing version suffix while preserving a leading npm `@scope/`.
+  const versionIdx = trimmed.lastIndexOf('@');
+  const full = versionIdx > 0 ? trimmed.slice(0, versionIdx) : trimmed;
+  const slashIdx = full.lastIndexOf('/');
+  const base = slashIdx >= 0 ? full.slice(slashIdx + 1) : full;
+  return { full, base };
+}
+
+function matchesHost(hostname: string, knownHost: string): boolean {
+  return hostname === knownHost || hostname.endsWith(`.${knownHost}`);
 }
 
 /**
  * Matches a recommended MCP tool against live configured MCP servers using
- * token-boundary comparisons to avoid substring false positives (e.g. `sitemap`
- * must not match `imap`).
+ * explicit alias names, package basename/full-identifier rules (never npm or
+ * registry publisher scopes), and exact/subdomain host matching.
  */
 export function isOpcMcpConfigured(
   mcp: Pick<OpcRecommendedMcp, 'id' | 'registryQuery'>,
@@ -708,19 +788,33 @@ export function isOpcMcpConfigured(
   const targetQuery = mcp.registryQuery.trim().toLowerCase();
   if (!targetId && !targetQuery) return false;
 
+  const template: McpTemplate | undefined = Object.prototype.hasOwnProperty.call(MCP_TEMPLATES, targetId)
+    ? MCP_TEMPLATES[targetId as McpTemplateId]
+    : undefined;
+  const matchSpec: McpMatchSpec = template?.match ?? {
+    exactNames: [targetId, targetQuery].filter(Boolean),
+    nameTokens: [targetId, targetQuery].filter(Boolean),
+    packageTokens: [targetQuery].filter(Boolean),
+    hosts: [],
+  };
+
   return configured.some((server) => {
     const serverName = server.name.trim().toLowerCase();
     if (serverName === 'imcodes-memory') return false;
     if (serverName === targetId || serverName === targetQuery) return true;
-    if (hasTokenMatch(serverName, targetId) || hasTokenMatch(serverName, targetQuery)) return true;
+    if (matchSpec.exactNames?.includes(serverName)) return true;
+    if (matchSpec.nameTokens.some((token) => hasTokenMatch(serverName, token))) return true;
 
-    const pkg = server.packageName?.trim().toLowerCase() ?? '';
-    if (pkg && (hasTokenMatch(pkg, targetId) || hasTokenMatch(pkg, targetQuery))) return true;
+    if (server.packageName) {
+      const { full, base } = normalizePackageIdentity(server.packageName);
+      if (matchSpec.packages?.includes(full)) return true;
+      if (matchSpec.packageTokens.some((token) => hasTokenMatch(base, token))) return true;
+    }
 
     if (server.url) {
       try {
         const hostname = new URL(server.url).hostname.toLowerCase();
-        if (hasTokenMatch(hostname, targetQuery)) return true;
+        if (matchSpec.hosts.some((knownHost) => matchesHost(hostname, knownHost))) return true;
       } catch {
         // Ignore invalid URL strings from arbitrary agent configs.
       }

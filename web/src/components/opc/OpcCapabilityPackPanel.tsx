@@ -40,6 +40,7 @@ interface FailedSkillItem {
 interface SkillsState {
   serverId: string | undefined;
   items: AgentSkillEntry[];
+  loaded: boolean;
   loading: boolean;
   error: boolean;
 }
@@ -80,6 +81,7 @@ export function OpcCapabilityPackPanel({
   const [skillsState, setSkillsState] = useState<SkillsState>({
     serverId,
     items: [],
+    loaded: false,
     loading: Boolean(serverId),
     error: false,
   });
@@ -100,6 +102,7 @@ export function OpcCapabilityPackPanel({
   activeBlueprintRef.current = blueprintId;
   const skillsGenRef = useRef(0);
   const mcpGenRef = useRef(0);
+  const serverVisitGenRef = useRef(0);
   const installRunRef = useRef(0);
   const noticeGenRef = useRef(0);
 
@@ -107,6 +110,7 @@ export function OpcCapabilityPackPanel({
     mountedRef.current = false;
     skillsGenRef.current += 1;
     mcpGenRef.current += 1;
+    serverVisitGenRef.current += 1;
     installRunRef.current += 1;
     noticeGenRef.current += 1;
   }, []);
@@ -120,28 +124,45 @@ export function OpcCapabilityPackPanel({
 
   const loadSkills = useCallback(async (targetServerId: string | undefined) => {
     const gen = ++skillsGenRef.current;
+    const visitGen = serverVisitGenRef.current;
     if (!targetServerId) {
-      setSkillsState({ serverId: undefined, items: [], loading: false, error: false });
+      setSkillsState({ serverId: undefined, items: [], loaded: false, loading: false, error: false });
       return;
     }
     setSkillsState((prev) => ({
       serverId: targetServerId,
       items: prev.serverId === targetServerId ? prev.items : [],
+      loaded: prev.serverId === targetServerId ? prev.loaded : false,
       loading: true,
       error: false,
     }));
     try {
       const items = await listAgentSkills(targetServerId);
-      if (!mountedRef.current || skillsGenRef.current !== gen || activeServerIdRef.current !== targetServerId) return;
-      setSkillsState({ serverId: targetServerId, items, loading: false, error: false });
+      if (
+        !mountedRef.current
+        || skillsGenRef.current !== gen
+        || serverVisitGenRef.current !== visitGen
+        || activeServerIdRef.current !== targetServerId
+      ) {
+        return;
+      }
+      setSkillsState({ serverId: targetServerId, items, loaded: true, loading: false, error: false });
     } catch {
-      if (!mountedRef.current || skillsGenRef.current !== gen || activeServerIdRef.current !== targetServerId) return;
-      setSkillsState({ serverId: targetServerId, items: [], loading: false, error: true });
+      if (
+        !mountedRef.current
+        || skillsGenRef.current !== gen
+        || serverVisitGenRef.current !== visitGen
+        || activeServerIdRef.current !== targetServerId
+      ) {
+        return;
+      }
+      setSkillsState({ serverId: targetServerId, items: [], loaded: false, loading: false, error: true });
     }
   }, []);
 
   const loadMcp = useCallback(async (targetServerId: string | undefined) => {
     const gen = ++mcpGenRef.current;
+    const visitGen = serverVisitGenRef.current;
     if (!targetServerId) {
       setMcpState({ serverId: undefined, items: [], loading: false, error: false });
       return;
@@ -154,15 +175,30 @@ export function OpcCapabilityPackPanel({
     }));
     try {
       const result = await listAgentMcp(targetServerId);
-      if (!mountedRef.current || mcpGenRef.current !== gen || activeServerIdRef.current !== targetServerId) return;
+      if (
+        !mountedRef.current
+        || mcpGenRef.current !== gen
+        || serverVisitGenRef.current !== visitGen
+        || activeServerIdRef.current !== targetServerId
+      ) {
+        return;
+      }
       setMcpState({ serverId: targetServerId, items: result.servers, loading: false, error: false });
     } catch {
-      if (!mountedRef.current || mcpGenRef.current !== gen || activeServerIdRef.current !== targetServerId) return;
+      if (
+        !mountedRef.current
+        || mcpGenRef.current !== gen
+        || serverVisitGenRef.current !== visitGen
+        || activeServerIdRef.current !== targetServerId
+      ) {
+        return;
+      }
       setMcpState({ serverId: targetServerId, items: [], loading: false, error: true });
     }
   }, []);
 
   useEffect(() => {
+    serverVisitGenRef.current += 1;
     installRunRef.current += 1;
     noticeGenRef.current += 1;
     setFailedSkills([]);
@@ -217,17 +253,25 @@ export function OpcCapabilityPackPanel({
     onBlueprintChange?.(nextId);
   };
 
+  const skillsReady = Boolean(serverId)
+    && skillsState.serverId === serverId
+    && skillsState.loaded
+    && !skillsState.loading
+    && !skillsState.error;
+  const canInstall = skillsReady && busyKey === null;
+
   const installSkills = async (
     targetSkills: readonly OpcRecommendedSkill[],
     modeKey: string,
   ) => {
     const targetServerId = serverId;
     const targetBlueprint = blueprintId;
-    if (!targetServerId || busyKey !== null) return;
+    if (!targetServerId || !skillsReady || busyKey !== null) return;
 
     const pending = targetSkills.filter((skill) => !isOpcSkillInstalled(skill, visibleSkills));
     if (pending.length === 0) return;
 
+    const visitGen = serverVisitGenRef.current;
     const runId = ++installRunRef.current;
     const noticeGen = ++noticeGenRef.current;
     const groups = groupOpcSkillsBySource(pending);
@@ -252,13 +296,14 @@ export function OpcCapabilityPackPanel({
           });
           resultOk = Boolean(response.ok);
           resultError = response.error;
-          if (response.skills) {
+          const sameVisit = mountedRef.current
+            && serverVisitGenRef.current === visitGen
+            && activeServerIdRef.current === targetServerId;
+          if (response.skills && sameVisit) {
             latestInstalled = response.skills;
-            if (mountedRef.current && activeServerIdRef.current === targetServerId) {
-              // Bump skills generation so an older in-flight list request cannot clobber fresher state.
-              skillsGenRef.current += 1;
-              setSkillsState({ serverId: targetServerId, items: response.skills, loading: false, error: false });
-            }
+            // Bump skills generation only within the same visit so stale responses after A -> B -> A cannot overwrite fresh state.
+            skillsGenRef.current += 1;
+            setSkillsState({ serverId: targetServerId, items: response.skills, loaded: true, loading: false, error: false });
           }
         } catch {
           resultOk = false;
@@ -276,12 +321,19 @@ export function OpcCapabilityPackPanel({
         }
       }
 
-      if (
-        !mountedRef.current
-        || noticeGenRef.current !== noticeGen
-        || activeServerIdRef.current !== targetServerId
-        || activeBlueprintRef.current !== targetBlueprint
-      ) {
+      const stillSameVisit = mountedRef.current
+        && serverVisitGenRef.current === visitGen
+        && activeServerIdRef.current === targetServerId;
+
+      if (!stillSameVisit) {
+        // Reconcile live disk state via a guarded reload if the user returned to this server in a later visit.
+        if (mountedRef.current && activeServerIdRef.current === targetServerId && succeededCount > 0) {
+          void loadSkills(targetServerId);
+        }
+        return;
+      }
+
+      if (noticeGenRef.current !== noticeGen || activeBlueprintRef.current !== targetBlueprint) {
         return;
       }
 
@@ -309,13 +361,16 @@ export function OpcCapabilityPackPanel({
           : 'error';
       setNotice({ succeeded: succeededCount, failed: nextFailures.length, tone });
     } finally {
-      if (mountedRef.current && installRunRef.current === runId && activeServerIdRef.current === targetServerId) {
+      if (
+        mountedRef.current
+        && installRunRef.current === runId
+        && serverVisitGenRef.current === visitGen
+        && activeServerIdRef.current === targetServerId
+      ) {
         setBusyKey(null);
       }
     }
   };
-
-  const canInstall = Boolean(serverId) && !skillsState.loading && busyKey === null;
 
   return (
     <section class="opc-cap-panel" data-testid="opc-capability-pack-panel" aria-label={t('opcCapabilities.title')}>
@@ -403,7 +458,7 @@ export function OpcCapabilityPackPanel({
             >
               {busyKey === 'batch'
                 ? t('opcCapabilities.actions.installing')
-                : missingSkills.length === 0 && serverId
+                : skillsReady && missingSkills.length === 0
                   ? t('opcCapabilities.actions.allInstalled')
                   : t('opcCapabilities.actions.installMissing', { count: missingSkills.length })}
             </button>
