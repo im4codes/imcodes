@@ -293,6 +293,7 @@ import {
 } from '../deliverable-capsule-matching.js';
 import {
   clearPendingDeliverableSourceJump,
+  isLatestDeliverableSourceJumpRequest,
   peekPendingDeliverableSourceJump,
   requestDeliverableOpenRemote,
   requestDeliverableSourceJump,
@@ -6957,6 +6958,13 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
           source: req.source,
           recordCreatedAt: req.recordCreatedAt,
         });
+      } else {
+        // A newer jump targeted a different session; immediately invalidate any local pending locate.
+        activeLocateScopeRef.current = null;
+        fallbackLocateStateRef.current = null;
+        tsLocateLoadAttemptRef.current = null;
+        pendingDeliverableLocateRef.current = null;
+        setPendingDeliverableLocate(null);
       }
     };
     const pending = peekPendingDeliverableSourceJump();
@@ -6973,25 +6981,39 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       ?? pendingDeliverableLocate.eventId
       ?? `dloc_${nextLocalDeliverableLocateIdRef.current++}`;
     const sessionScope = `${serverId ?? ''}\u0001${sessionId ?? ''}`;
-    activeLocateScopeRef.current = { requestId, sessionScope };
     const clearKey = requestId;
+    const clearLocalIfCurrent = () => {
+      if (activeLocateScopeRef.current?.requestId === requestId) activeLocateScopeRef.current = null;
+      if (fallbackLocateStateRef.current?.requestId === requestId) fallbackLocateStateRef.current = null;
+      if (tsLocateLoadAttemptRef.current?.requestId === requestId) tsLocateLoadAttemptRef.current = null;
+      if (pendingDeliverableLocateRef.current?.requestId === requestId) pendingDeliverableLocateRef.current = null;
+      setPendingDeliverableLocate((cur) => (cur?.requestId === requestId ? null : cur));
+    };
+    const isRequestStillLatest = () => isLatestDeliverableSourceJumpRequest(requestId);
+    if (!isRequestStillLatest()) {
+      clearLocalIfCurrent();
+      return undefined;
+    }
+    if (!visible) return undefined;
+    activeLocateScopeRef.current = { requestId, sessionScope };
     const finishLocateSuccess = (root: HTMLElement, target: HTMLElement) => {
+      if (!isRequestStillLatest()) {
+        clearLocalIfCurrent();
+        return;
+      }
       commitExplicitLocateScroll(root, target);
       target.classList.add('chat-pin-located');
       window.setTimeout(() => target.classList.remove('chat-pin-located'), 1_800);
-      if (activeLocateScopeRef.current?.requestId === requestId) activeLocateScopeRef.current = null;
-      if (fallbackLocateStateRef.current?.requestId === requestId) fallbackLocateStateRef.current = null;
-      pendingDeliverableLocateRef.current = null;
+      clearLocalIfCurrent();
       clearPendingDeliverableSourceJump(clearKey);
-      setPendingDeliverableLocate((cur) => (cur?.requestId === requestId ? null : cur));
     };
     const finishLocateFailure = () => {
-      if (activeLocateScopeRef.current?.requestId === requestId) activeLocateScopeRef.current = null;
-      if (fallbackLocateStateRef.current?.requestId === requestId) fallbackLocateStateRef.current = null;
-      tsLocateLoadAttemptRef.current = null;
-      pendingDeliverableLocateRef.current = null;
+      if (!isRequestStillLatest()) {
+        clearLocalIfCurrent();
+        return;
+      }
+      clearLocalIfCurrent();
       clearPendingDeliverableSourceJump(clearKey);
-      setPendingDeliverableLocate((cur) => (cur?.requestId === requestId ? null : cur));
       showDeliverableNotice(t('deliverables.locateFailed'), 'error');
     };
     if (pendingDeliverableLocate.allowTimestampFallback === true) {
@@ -7000,6 +7022,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         state = createFallbackLocateState(requestId, sessionScope);
         fallbackLocateStateRef.current = state;
       }
+      const hasLoadedRangeInfo = Boolean(loadedTimelineRanges && loadedTimelineRanges.length > 0);
       const action = decideFallbackLocateAction({
         req: pendingDeliverableLocate,
         state,
@@ -7012,8 +7035,9 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         loading: Boolean(loading),
         isBootstrapInFlight,
         hasOlderHistory,
+        hasLoadedRangeInfo,
         canLoadContext: Boolean(onLoadMessageContext),
-        isTimestampCovered: (ts) => Boolean(loadedTimelineRanges && loadedTimelineRanges.length > 0 && isTimestampCoveredByRanges(ts, loadedTimelineRanges)),
+        isTimestampCovered: (ts) => Boolean(hasLoadedRangeInfo && isTimestampCoveredByRanges(ts, loadedTimelineRanges!)),
       });
       if (action.kind === 'wait') return undefined;
       if (action.kind === 'widen') {
@@ -7023,6 +7047,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       if (action.kind === 'fetch' && onLoadMessageContext) {
         const isCurrentFallback = () => (
           mountedRef.current
+          && isRequestStillLatest()
           && activeLocateScopeRef.current?.requestId === requestId
           && activeLocateScopeRef.current?.sessionScope === sessionScope
           && fallbackLocateStateRef.current === state
@@ -7047,6 +7072,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       if (action.kind === 'reveal') {
         const isCurrentFallback = () => (
           mountedRef.current
+          && isRequestStillLatest()
           && activeLocateScopeRef.current?.requestId === requestId
           && activeLocateScopeRef.current?.sessionScope === sessionScope
           && fallbackLocateStateRef.current === state
@@ -7188,6 +7214,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         if (!priorAttempt || priorAttempt.requestId !== requestId || priorAttempt.sessionScope !== sessionScope) {
           const isCurrent = () => (
             mountedRef.current
+            && isRequestStillLatest()
             && activeLocateScopeRef.current?.requestId === requestId
             && activeLocateScopeRef.current?.sessionScope === sessionScope
             && tsLocateLoadAttemptRef.current?.requestId === requestId
@@ -7238,7 +7265,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     }
     tsLocateLoadAttemptRef.current = null;
     return revealEvent(locateKey, finishLocateSuccess, finishLocateFailure, pendingDeliverableLocate.eventTs ?? undefined);
-  }, [derivedTail.windowStartIndex, effectiveRenderLimit, eventsProp, hasOlderHistory, hasOlderOutsideWindow, hiddenRenderedItemCount, isBootstrapInFlight, loadedTimelineRanges, loading, onLoadMessageContext, pendingDeliverableLocate, rawSourceEvents, revealEvent, renderedRevision, serverId, sessionId, showDeliverableNotice, t, tsLocateRevision, viewItems, workdir]);
+  }, [derivedTail.windowStartIndex, effectiveRenderLimit, eventsProp, hasOlderHistory, hasOlderOutsideWindow, hiddenRenderedItemCount, isBootstrapInFlight, loadedTimelineRanges, loading, onLoadMessageContext, pendingDeliverableLocate, rawSourceEvents, revealEvent, renderedRevision, serverId, sessionId, showDeliverableNotice, t, tsLocateRevision, visible, viewItems, workdir]);
 
   const scrollScopeKey = sessionId ? `${serverId ?? ''}:${sessionId}` : (serverId ?? '');
   const loadOlderSlotShownForScopeRef = useRef<{ scope: string; shown: boolean }>({ scope: scrollScopeKey, shown: false });

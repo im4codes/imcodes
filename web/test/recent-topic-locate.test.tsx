@@ -391,4 +391,174 @@ describe('recent topic message locate integration', () => {
       expect(screen.getByTestId('ids').textContent).toContain('before_msg|after_msg');
     });
   });
+
+  it('useTimeline loadMessageContext with null eventId and allowTimestampFallback keeps user message without assistant reply', async () => {
+    const sessionName = 'deck_topic_ts_no_reply';
+    const serverId = 'srv-ctx-ts';
+    fetchHistoryMock.mockImplementation(async (_srv: string, _sess: string, opts: { beforeTs?: number; afterTs?: number }) => {
+      if (opts.afterTs === undefined) {
+        return {
+          events: [
+            makeEvent('user_only_topic', 9_800, 'user.message', { text: 'opening question' }, sessionName),
+          ],
+          hasMore: false,
+        };
+      }
+      return {
+        events: [
+          makeEvent('next_turn_user', 10_500, 'user.message', { text: 'unrelated next turn' }, sessionName),
+        ],
+        hasMore: false,
+      };
+    });
+
+    let timeline: ReturnType<typeof useTimeline> | null = null;
+    function Probe() {
+      timeline = useTimeline(sessionName, null, serverId, { isActiveSession: false });
+      return <div data-testid="ts-ids">{timeline.events.map((e) => e.eventId).join('|')}</div>;
+    }
+    render(<Probe />);
+
+    // Default strict mode still returns false when no qualified assistant reply exists in turn.
+    await act(async () => {
+      await expect(timeline!.loadMessageContext(null, 10_000)).resolves.toBe(false);
+    });
+    expect(screen.getByTestId('ts-ids').textContent).toBe('');
+
+    // Explicit allowTimestampFallback retains the nearby user message without requiring a reply.
+    await act(async () => {
+      await expect(
+        timeline!.loadMessageContext(null, 10_000, { allowTimestampFallback: true }),
+      ).resolves.toBe(true);
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('ts-ids').textContent).toContain('user_only_topic');
+    });
+  });
+
+  it('invalidates kept-alive window A in-flight jump when window B receives a newer cross-session jump', async () => {
+    let resolveWindowA!: (ok: boolean) => void;
+    let shouldCommitA: (() => boolean) | undefined;
+    const windowAPromise = new Promise<boolean>((resolve) => { resolveWindowA = resolve; });
+    const loadA = vi.fn(async (_id: string | null, _ts: number, opts?: { shouldCommit?: () => boolean }) => {
+      shouldCommitA = opts?.shouldCommit;
+      return windowAPromise;
+    });
+    const loadB = vi.fn(async () => false);
+    const eventA = makeEvent('evt_a_late', 1_000, 'user.message', { text: 'window A' }, 'deck_win_a');
+    const eventB = makeEvent('evt_b_fast', 2_000, 'user.message', { text: 'window B' }, 'deck_win_b');
+
+    const view = render(
+      h('div', null, [
+        h('div', { key: 'a', 'data-testid': 'pane-a' }, h(ChatView, {
+          events: [makeEvent('evt_a_tail', 9_000, 'assistant.text', { text: 'tail A' }, 'deck_win_a')],
+          loading: false,
+          visible: true,
+          sessionId: 'deck_win_a',
+          serverId: 'srv_1',
+          messagePinsEnabled: true,
+          hasOlderHistory: true,
+          onLoadMessageContext: loadA,
+        })),
+        h('div', { key: 'b', 'data-testid': 'pane-b' }, h(ChatView, {
+          events: [eventB],
+          loading: false,
+          visible: false,
+          sessionId: 'deck_win_b',
+          serverId: 'srv_2',
+          messagePinsEnabled: true,
+          hasOlderHistory: false,
+          onLoadMessageContext: loadB,
+        })),
+      ]),
+    );
+
+    act(() => {
+      requestDeliverableSourceJump({
+        serverId: 'srv_1',
+        sessionName: 'deck_win_a',
+        eventId: 'evt_a_late',
+        eventTs: 1_000,
+        allowTimestampFallback: true,
+        chatLocateOnly: true,
+      });
+    });
+    await waitFor(() => expect(loadA).toHaveBeenCalledTimes(1));
+
+    // User switches to kept-alive window B and jumps to evt_b_fast while window A is still loading.
+    view.rerender(
+      h('div', null, [
+        h('div', { key: 'a', 'data-testid': 'pane-a' }, h(ChatView, {
+          events: [makeEvent('evt_a_tail', 9_000, 'assistant.text', { text: 'tail A' }, 'deck_win_a')],
+          loading: false,
+          visible: false,
+          sessionId: 'deck_win_a',
+          serverId: 'srv_1',
+          messagePinsEnabled: true,
+          hasOlderHistory: true,
+          onLoadMessageContext: loadA,
+        })),
+        h('div', { key: 'b', 'data-testid': 'pane-b' }, h(ChatView, {
+          events: [eventB],
+          loading: false,
+          visible: true,
+          sessionId: 'deck_win_b',
+          serverId: 'srv_2',
+          messagePinsEnabled: true,
+          hasOlderHistory: false,
+          onLoadMessageContext: loadB,
+        })),
+      ]),
+    );
+
+    act(() => {
+      requestDeliverableSourceJump({
+        serverId: 'srv_2',
+        sessionName: 'deck_win_b',
+        eventId: 'evt_b_fast',
+        eventTs: 2_000,
+        allowTimestampFallback: true,
+        chatLocateOnly: true,
+      });
+    });
+
+    await waitFor(() => {
+      expect(view.getByTestId('pane-b').querySelector('[data-event-id="evt_b_fast"]')?.classList.contains('chat-pin-located')).toBe(true);
+    }, { timeout: 3_000 });
+
+    // Late window A fetch settles AFTER B succeeded: must not commit, scroll, highlight, or show error.
+    expect(shouldCommitA?.()).toBe(false);
+    await act(async () => {
+      view.rerender(
+        h('div', null, [
+          h('div', { key: 'a', 'data-testid': 'pane-a' }, h(ChatView, {
+            events: [eventA, makeEvent('evt_a_tail', 9_000, 'assistant.text', { text: 'tail A' }, 'deck_win_a')],
+            loading: false,
+            visible: false,
+            sessionId: 'deck_win_a',
+            serverId: 'srv_1',
+            messagePinsEnabled: true,
+            hasOlderHistory: true,
+            onLoadMessageContext: loadA,
+          })),
+          h('div', { key: 'b', 'data-testid': 'pane-b' }, h(ChatView, {
+            events: [eventB],
+            loading: false,
+            visible: true,
+            sessionId: 'deck_win_b',
+            serverId: 'srv_2',
+            messagePinsEnabled: true,
+            hasOlderHistory: false,
+            onLoadMessageContext: loadB,
+          })),
+        ]),
+      );
+      resolveWindowA(true);
+      await windowAPromise;
+    });
+
+    expect(view.getByTestId('pane-a').querySelector('.chat-pin-located')).toBeNull();
+    expect(view.getByTestId('pane-a').textContent).not.toContain('deliverables.locateFailed');
+    expect(peekPendingDeliverableSourceJump()).toBeNull();
+  });
 });

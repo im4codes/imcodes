@@ -7302,6 +7302,33 @@ export function useTimeline(
         } else {
           return false;
         }
+      } else if (options?.allowTimestampFallback) {
+        // Timestamp-only fallback (e.g. legacy recent topics without start/end eventId):
+        // keep the bounded window before and after eventTs even when no assistant reply exists
+        // or the next event already starts a new user turn.
+        const fallbackBefore = preceding.slice(Math.max(0, preceding.length - MESSAGE_PIN_LIMITS.CONTEXT_EVENTS_BEFORE));
+        const afterResult = await fetchTimelineHistoryHttp(serverId, sessionId, {
+          afterTs: Math.max(0, eventTs - 1),
+          beforeTs: newestUsefulTs,
+          limit: MESSAGE_PIN_LIMITS.CONTEXT_EVENTS_AFTER,
+          timeoutMs: 12_000,
+          ...accountScopeOpts,
+        });
+        if (!isContextRequestCurrent()) return false;
+        const following = afterResult
+          ? afterResult.events
+            .filter(isTimelineHistoryEvent)
+            .sort((a, b) => a.ts - b.ts)
+            .slice(0, MESSAGE_PIN_LIMITS.CONTEXT_EVENTS_AFTER)
+          : [];
+        const seenIds = new Set<string>();
+        context = [];
+        for (const ev of [...fallbackBefore, ...following]) {
+          if (seenIds.has(ev.eventId)) continue;
+          seenIds.add(ev.eventId);
+          context.push(ev);
+        }
+        if (context.length === 0) return false;
       } else {
         // Timestamp-only context lookup (new MCP deliverables without sourceEventId):
         // scan forward across bounded pages past intermediate tool/task-pair events until

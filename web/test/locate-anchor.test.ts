@@ -238,4 +238,101 @@ describe('locate-anchor helpers', () => {
       fallbackTimestamps: [100],
     });
   });
+
+  it('does NOT treat an uncovered gap between disjoint loadedTimelineRanges as bracketed', () => {
+    const disjoint = [
+      { eventId: 'edge-old', type: 'user.message', ts: 1, payload: { text: 'very old' } },
+      { eventId: 'edge-new', type: 'user.message', ts: 300_000, payload: { text: 'recent' } },
+    ];
+    const state = createFallbackLocateState('r-gap', 'srv:sess');
+    const action = decideFallbackLocateAction({
+      req: { eventId: null, eventTs: 100_000 },
+      state,
+      rawEvents: disjoint,
+      viewItems: disjoint.map((ev) => ({ key: ev.eventId, event: { eventId: ev.eventId } })),
+      effectiveRenderLimit: 100,
+      windowStartIndex: 0,
+      hiddenRenderedItemCount: 0,
+      renderIncrement: 100,
+      loading: false,
+      isBootstrapInFlight: false,
+      hasOlderHistory: true,
+      hasLoadedRangeInfo: true,
+      canLoadContext: true,
+      isTimestampCovered: () => false,
+    });
+    expect(action).toEqual({ kind: 'fetch', eventId: null, eventTs: 100_000 });
+
+    // Even after fetch fails, never snap to unrelated far edge event at ts=1.
+    state.attemptedTimestamps.add(100_000);
+    expect(decideFallbackLocateAction({
+      req: { eventId: null, eventTs: 100_000 },
+      state,
+      rawEvents: disjoint,
+      viewItems: disjoint.map((ev) => ({ key: ev.eventId, event: { eventId: ev.eventId } })),
+      effectiveRenderLimit: 100,
+      windowStartIndex: 0,
+      hiddenRenderedItemCount: 0,
+      renderIncrement: 100,
+      loading: false,
+      isBootstrapInFlight: false,
+      hasOlderHistory: true,
+      hasLoadedRangeInfo: true,
+      canLoadContext: true,
+      isTimestampCovered: () => false,
+    })).toEqual({ kind: 'fail' });
+  });
+
+  it('handles 2,857 dense hidden tool.result events in O(N) without stalling', () => {
+    const denseTools = Array.from({ length: 2_857 }, (_, i) => ({
+      eventId: `tool-${i}`,
+      type: 'tool.result',
+      ts: 99_000 + i,
+      payload: {},
+    }));
+    const state = createFallbackLocateState('r-dense', 'srv:sess');
+    const started = performance.now();
+    const action = decideFallbackLocateAction({
+      req: { eventId: null, eventTs: 100_000 },
+      state,
+      rawEvents: denseTools,
+      viewItems: [],
+      effectiveRenderLimit: 5_000,
+      windowStartIndex: 0,
+      hiddenRenderedItemCount: 0,
+      renderIncrement: 100,
+      loading: false,
+      isBootstrapInFlight: false,
+      hasOlderHistory: false,
+      hasLoadedRangeInfo: false,
+      canLoadContext: false,
+      isTimestampCovered: () => false,
+    });
+    const elapsedMs = performance.now() - started;
+    expect(action).toEqual({ kind: 'fail' });
+    expect(elapsedMs).toBeLessThan(200);
+
+    // Mix of 2,856 hidden tool.result rows + 1 visible user.message selects the visible row in one pass.
+    const mixed = [...denseTools];
+    mixed[500] = { eventId: 'visible-user', type: 'user.message', ts: 99_500, payload: { text: 'real' } };
+    const startedMixed = performance.now();
+    const mixedAction = decideFallbackLocateAction({
+      req: { eventId: null, eventTs: 100_000 },
+      state: createFallbackLocateState('r-mixed', 'srv:sess'),
+      rawEvents: mixed,
+      viewItems: [{ key: 'visible-user', event: { eventId: 'visible-user' } }],
+      effectiveRenderLimit: 5_000,
+      windowStartIndex: 0,
+      hiddenRenderedItemCount: 0,
+      renderIncrement: 100,
+      loading: false,
+      isBootstrapInFlight: false,
+      hasOlderHistory: false,
+      hasLoadedRangeInfo: false,
+      canLoadContext: false,
+      isTimestampCovered: () => false,
+    });
+    expect(mixedAction).toEqual({ kind: 'reveal', eventId: 'visible-user', eventTs: 99_500 });
+    expect(performance.now() - startedMixed).toBeLessThan(200);
+  });
 });

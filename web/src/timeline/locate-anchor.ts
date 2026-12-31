@@ -210,6 +210,30 @@ export function createFallbackLocateState(
   };
 }
 
+export function buildVisibleEventIdSet(
+  items: ReadonlyArray<LocateViewItemLike>,
+): Set<string> {
+  const ids = new Set<string>();
+  for (const item of items) {
+    if (item.key) ids.add(item.key);
+    if (item.event?.eventId) ids.add(item.event.eventId);
+    if (item.eventIds) {
+      for (const id of item.eventIds) ids.add(id);
+    }
+    if (item.toolEvents) {
+      for (const te of item.toolEvents) {
+        if (te.eventId) ids.add(te.eventId);
+      }
+    }
+    if (item.linkedEvents) {
+      for (const le of item.linkedEvents) {
+        if (le.eventId) ids.add(le.eventId);
+      }
+    }
+  }
+  return ids;
+}
+
 export type FallbackLocateAction =
   | { kind: 'wait' }
   | { kind: 'fetch'; eventId: string | null; eventTs: number }
@@ -239,6 +263,7 @@ export function decideFallbackLocateAction(params: {
   loading: boolean;
   isBootstrapInFlight: boolean;
   hasOlderHistory: boolean;
+  hasLoadedRangeInfo?: boolean;
   canLoadContext: boolean;
   isTimestampCovered: (ts: number) => boolean;
 }): FallbackLocateAction {
@@ -254,6 +279,7 @@ export function decideFallbackLocateAction(params: {
     loading,
     isBootstrapInFlight,
     hasOlderHistory,
+    hasLoadedRangeInfo = false,
     canLoadContext,
     isTimestampCovered,
   } = params;
@@ -261,12 +287,20 @@ export function decideFallbackLocateAction(params: {
   if (state.inFlight) return { kind: 'wait' };
 
   const chain = buildLocateCandidateChain(req);
+  const rawIndexById = new Map<string, number>();
+  for (let i = 0; i < rawEvents.length; i += 1) {
+    const id = rawEvents[i]!.eventId;
+    if (id && !rawIndexById.has(id)) rawIndexById.set(id, i);
+  }
   const anyCandidateInRaw = chain.idCandidates.some((cand) => (
-    !state.skippedRenderIds.has(cand.eventId) && rawEvents.some((ev) => ev.eventId === cand.eventId)
+    !state.skippedRenderIds.has(cand.eventId) && rawIndexById.has(cand.eventId)
   ));
   if ((loading || isBootstrapInFlight) && !anyCandidateInRaw) {
     return { kind: 'wait' };
   }
+
+  const visibleIdSet = buildVisibleEventIdSet(viewItems);
+  const windowFullyVisible = hiddenRenderedItemCount === 0 && windowStartIndex === 0;
 
   const checkRenderable = (eventId: string, eventTs: number | null): FallbackLocateAction | 'skip' => {
     const itemLimit = computeRevealRenderItemLimit(viewItems, eventId, effectiveRenderLimit);
@@ -281,12 +315,8 @@ export function decideFallbackLocateAction(params: {
     if (neededLimit > effectiveRenderLimit) {
       return { kind: 'widen', nextLimit: neededLimit };
     }
-    if (viewItems.some((item) => viewItemMatchesEventId(item, eventId))) {
+    if (visibleIdSet.has(eventId)) {
       return { kind: 'reveal', eventId, eventTs: eventTs ?? undefined };
-    }
-    if (hiddenRenderedItemCount === 0 && windowStartIndex === 0) {
-      state.skippedRenderIds.add(eventId);
-      return 'skip';
     }
     state.skippedRenderIds.add(eventId);
     return 'skip';
@@ -294,7 +324,7 @@ export function decideFallbackLocateAction(params: {
 
   for (const cand of chain.idCandidates) {
     if (state.skippedRenderIds.has(cand.eventId)) continue;
-    if (rawEvents.some((ev) => ev.eventId === cand.eventId)) {
+    if (rawIndexById.has(cand.eventId)) {
       const action = checkRenderable(cand.eventId, cand.eventTs);
       if (action !== 'skip') return action;
       continue;
@@ -304,12 +334,14 @@ export function decideFallbackLocateAction(params: {
     }
   }
 
-  const isTsUsable = (ts: number) => (
-    state.loadedTimestamps.has(ts)
-    || isTimestampCovered(ts)
-    || isTimestampBracketedByEvents(rawEvents, ts)
-    || (!hasOlderHistory && rawEvents.length > 0)
-  );
+  // Only infer coverage from head/tail bracketing when explicit fragment range
+  // metadata is absent. When loadedTimelineRanges is present, an uncovered gap
+  // between two disjoint fragments MUST fetch instead of jumping to a far edge.
+  const isTsUsable = (ts: number) => {
+    if (state.loadedTimestamps.has(ts)) return true;
+    if (hasLoadedRangeInfo) return isTimestampCovered(ts);
+    return isTimestampBracketedByEvents(rawEvents, ts) || (!hasOlderHistory && rawEvents.length > 0);
+  };
 
   for (const ts of chain.fallbackTimestamps) {
     if (!isTsUsable(ts) && canLoadContext && !state.attemptedTimestamps.has(ts)) {
@@ -319,13 +351,47 @@ export function decideFallbackLocateAction(params: {
 
   for (const ts of chain.fallbackTimestamps) {
     if (!isTsUsable(ts)) continue;
-    while (true) {
-      const nearest = findNearestVisibleEventByTimestamp(rawEvents, ts, {
+    if (windowFullyVisible) {
+      // Single O(N) pass: only consider events actually present in the full visible index.
+      const nearestVisible = findNearestVisibleEventByTimestamp(rawEvents, ts, {
         skipEventIds: state.skippedRenderIds,
+        isCandidateAllowed: (eventId) => visibleIdSet.has(eventId),
       });
-      if (!nearest) break;
-      const action = checkRenderable(nearest.eventId, nearest.ts);
+      if (nearestVisible) {
+        return { kind: 'reveal', eventId: nearestVisible.eventId, eventTs: nearestVisible.ts };
+      }
+      continue;
+    }
+
+    // Window is still truncated: prefer an already-visible candidate in one pass;
+    // otherwise check once whether an unrendered candidate sits outside the current window.
+    const nearestVisible = findNearestVisibleEventByTimestamp(rawEvents, ts, {
+      skipEventIds: state.skippedRenderIds,
+      isCandidateAllowed: (eventId) => visibleIdSet.has(eventId),
+    });
+    if (nearestVisible) {
+      const action = checkRenderable(nearestVisible.eventId, nearestVisible.ts);
       if (action !== 'skip') return action;
+      continue;
+    }
+    const nearestOutsideWindow = findNearestVisibleEventByTimestamp(rawEvents, ts, {
+      skipEventIds: state.skippedRenderIds,
+      isCandidateAllowed: (eventId) => {
+        const idx = rawIndexById.get(eventId);
+        return idx !== undefined && (idx < windowStartIndex || rawEvents.length - idx > effectiveRenderLimit);
+      },
+    });
+    if (nearestOutsideWindow) {
+      const rawLimit = computeRawSourceRevealLimit(
+        rawEvents,
+        nearestOutsideWindow.eventId,
+        effectiveRenderLimit,
+        windowStartIndex,
+        renderIncrement,
+      );
+      if (rawLimit > effectiveRenderLimit) {
+        return { kind: 'widen', nextLimit: rawLimit };
+      }
     }
   }
 
