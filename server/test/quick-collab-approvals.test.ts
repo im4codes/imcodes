@@ -210,7 +210,7 @@ function createFakeApprovalDb(nowMs: number) {
       ).length;
       return [{ cnt, count: cnt }] as T[];
     }
-    if (s.includes('FROM quick_collab_agents') && s.includes('ORDER BY sort_order ASC')) {
+    if (s.includes('FROM quick_collab_agents') && (s.includes('ORDER BY sort_order ASC') || s.includes('SELECT target_server_id, target_session_key'))) {
       return aStore.filter((r) =>
         r.user_id === params[0] && r.host_server_id === params[1] && r.host_session_key === params[2],
       ) as T[];

@@ -2,9 +2,11 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/ho
 import { useTranslation } from 'react-i18next';
 import { ASK_QUESTION_WAIT_MS, ASK_QUESTION_RETENTION_MS } from '@shared/ask-question-timing.js';
 import { getAskQuestionSignature, getDefaultAskQuestionSelections, type AskOption, type AskQuestionItem } from '@shared/ask-question-normalize.js';
+import type { AskQuestionAdvisoryCouncilSummary } from '@shared/advisory-council.js';
 import { fallbackReadableSessionDisplay, isInternalSessionDisplayValue, pickReadableSessionDisplay } from '@shared/session-display.js';
 import { getPendingQuestionKey } from '../ask-question-dismiss.js';
 import { isSubSessionName } from '../session-list-merge.js';
+import { AskQuestionCouncilBanner } from './AskQuestionCouncilBanner.js';
 
 export type { AskOption, AskQuestionItem };
 export { getPendingQuestionKey };
@@ -22,6 +24,8 @@ export interface PendingQuestion {
   askKind?: 'native' | 'mcp' | 'mcp_fallback';
   /** True once a post-ask idle occurred while still within the blocking wait window. */
   sawPostAskIdle?: boolean;
+  /** Optional Advisory Council review summary attached to escalated prompts. */
+  advisoryCouncil?: AskQuestionAdvisoryCouncilSummary;
 }
 
 export interface AskQuestionDeckItem {
@@ -653,6 +657,7 @@ function AskQuestionCard({
             defaultValue: `The model already continued — you can still interrupt it (${retentionRemainSec}s)`,
           })}
       </div>
+      <AskQuestionCouncilBanner summary={pending.advisoryCouncil} />
       {isMultiQuestions ? (
         <>
           <AskQuestionPagerControls

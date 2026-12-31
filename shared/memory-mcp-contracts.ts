@@ -129,6 +129,14 @@ import {
 import { CALLBACK_MAX_METADATA_BYTES, CALLBACK_MAX_RELATED_TASK_ID_CHARS, CALLBACK_MAX_SOURCE_CHARS, CALLBACK_MAX_SUMMARY_CHARS, CALLBACK_MCP_TOOLS, CALLBACK_UPDATE_STATUSES } from './callback-types.js';
 import { COLLAB_ATTACHMENT_RELAY_LIMITS, COLLAB_LIMITS, COLLAB_MCP_TOOLS, COLLAB_SEND_OUTCOMES } from './cross-server-collab.js';
 import { QUICK_COLLAB_LIMITS, QUICK_COLLAB_MCP_TOOLS } from './quick-collab-agents.js';
+import {
+  ADVISORY_COUNCIL_ACTIONS,
+  ADVISORY_COUNCIL_MAX_ADVISORS,
+  ADVISORY_COUNCIL_MAX_TIMEOUT_SEC,
+  ADVISORY_COUNCIL_MCP_TOOL,
+  ADVISORY_COUNCIL_MIN_TIMEOUT_SEC,
+  ADVISORY_COUNCIL_REVIEW_KINDS,
+} from './advisory-council.js';
 import { QUICK_COLLAB_VOTE_ACTIONS, QUICK_COLLAB_VOTE_VISIBILITIES } from './quick-collab-votes.js';
 export {
   MEMORY_MCP_SEND_DELIVERY_MODES,
@@ -240,6 +248,7 @@ export const MEMORY_MCP_TOOL_NAMES = {
   QUICK_COLLAB_REMOVE: QUICK_COLLAB_MCP_TOOLS.REMOVE,
   QUICK_COLLAB_SEND: QUICK_COLLAB_MCP_TOOLS.SEND,
   QUICK_COLLAB_VOTE: QUICK_COLLAB_MCP_TOOLS.VOTE,
+  ADVISORY_COUNCIL_MANAGE: ADVISORY_COUNCIL_MCP_TOOL,
 } as const;
 
 /** Structured pair close actions; lifecycle semantics are delegated to the marker state machine. */
@@ -348,6 +357,7 @@ export const MEMORY_MCP_TOOL_NAME_LIST = [
   MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_REMOVE,
   MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_SEND,
   MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_VOTE,
+  MEMORY_MCP_TOOL_NAMES.ADVISORY_COUNCIL_MANAGE,
 ] as const satisfies readonly MemoryMcpToolName[];
 
 /**
@@ -427,6 +437,7 @@ export const FULL_ONLY_MCP_TOOLS: ReadonlySet<MemoryMcpToolName> = new Set([
   MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_REMOVE,
   MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_SEND,
   MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_VOTE,
+  MEMORY_MCP_TOOL_NAMES.ADVISORY_COUNCIL_MANAGE,
 ]);
 
 /** Whether a tool is available to a node of the given role. */
@@ -2026,7 +2037,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.ASK_USER]: {
     name: MEMORY_MCP_TOOL_NAMES.ASK_USER,
-    description: 'Ask user an interactive question (UI card + push). Put recommended choice first marked (Recommended). End turn after calling to wait for answer.',
+    description: 'Ask user an interactive question (card+push). Put recommended first marked (Recommended). End turn to wait.',
     inputSchema: objectSchema({
       questions: {
         type: 'array',
@@ -2047,6 +2058,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
           },
         }, ['question']),
       },
+      advisoryCouncil: { type: 'object', additionalProperties: true },
     }, ['questions']),
     outputSchema: objectSchema({
       status: stringSchema('Always ok.', { enum: ['ok'] }),
@@ -2206,7 +2218,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_SEND]: {
     name: MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_SEND,
-    description: 'Send quick-collab message (files, all=true, wakeHostOnReply, threadId, closeThread=true).',
+    description: 'Collab send (files/all/council/wakeHostOnReply/threadId/closeThread).',
     inputSchema: objectSchema({
       targetServerId: stringSchema('Server id.', { minLength: 1, maxLength: QUICK_COLLAB_LIMITS.MAX_SERVER_ID_CHARS }),
       targetSessionKey: stringSchema('Session/sub key.', { minLength: 1, maxLength: QUICK_COLLAB_LIMITS.MAX_SESSION_KEY_CHARS }),
@@ -2219,6 +2231,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
       },
       alias: stringSchema('Alias.', { maxLength: QUICK_COLLAB_LIMITS.MAX_ALIAS_CHARS }),
       all: booleanSchema('Broadcast to roster.'),
+      council: booleanSchema('Broadcast to council.'),
       wakeHostOnReply: booleanSchema('Fan-in wake host.'),
       threadId: stringSchema('Thread id.', { minLength: 1, maxLength: 128 }),
       closeThread: booleanSchema('Close thread.'),
@@ -2241,6 +2254,10 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
       question: stringSchema('Question.'),
       options: { type: 'array', description: '2-8 neutral choices.', items: { type: 'string' } },
       visibility: stringSchema('blind|public.', { enum: [...QUICK_COLLAB_VOTE_VISIBILITIES] }),
+      reviewKind: stringSchema('general|council.', { enum: [...ADVISORY_COUNCIL_REVIEW_KINDS] }),
+      decisionSummary: stringSchema('Compact council summary.'),
+      objectiveAnchor: stringSchema('Council facts/criteria.'),
+      timeoutSec: numberSchema(`Auto-close sec (${ADVISORY_COUNCIL_MIN_TIMEOUT_SEC}-${ADVISORY_COUNCIL_MAX_TIMEOUT_SEC}).`),
       threadId: stringSchema('Thread id.'),
       includeHost: booleanSchema('Include host in quorum.'),
       voteId: stringSchema('Vote id.'),
@@ -2251,6 +2268,26 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
       status: stringSchema('ok.', { enum: ['ok'] }),
       vote: { type: 'object', additionalProperties: true, description: 'Vote record.' },
     }, ['status', 'vote']),
+  },
+  [MEMORY_MCP_TOOL_NAMES.ADVISORY_COUNCIL_MANAGE]: {
+    name: MEMORY_MCP_TOOL_NAMES.ADVISORY_COUNCIL_MANAGE,
+    description: `Brain-only: manage 0-${ADVISORY_COUNCIL_MAX_ADVISORS} pinned advisors.`,
+    inputSchema: objectSchema({
+      action: stringSchema(ADVISORY_COUNCIL_ACTIONS.join('|'), { enum: [...ADVISORY_COUNCIL_ACTIONS] }),
+      templateId: stringSchema('Template id.'),
+      slots: { type: 'array', description: `0-${ADVISORY_COUNCIL_MAX_ADVISORS} advisor slots.`, items: { type: 'object', additionalProperties: true } },
+      slotId: stringSchema('Slot id to remove.'),
+    }, ['action']),
+    outputSchema: objectSchema({
+      status: stringSchema('ok.', { enum: ['ok'] }),
+      templates: { type: 'array', items: { type: 'object', additionalProperties: true } },
+      config: { type: 'object', additionalProperties: true },
+      reusedSlots: { type: 'array', items: { type: 'string' } },
+      createdSlots: { type: 'array', items: { type: 'string' } },
+      removedSlots: { type: 'array', items: { type: 'string' } },
+      rosterSynced: booleanSchema('True if all active advisors joined Quick-Collab.'),
+      rosterErrors: { type: 'array', items: { type: 'string' } },
+    }, ['status']),
   },
 };
 

@@ -1,3 +1,17 @@
+import {
+  ADVISORY_COUNCIL_ANCHOR_MAX_CHARS,
+  ADVISORY_COUNCIL_DEFAULT_TIMEOUT_SEC,
+  ADVISORY_COUNCIL_DEFAULT_VISIBILITY,
+  ADVISORY_COUNCIL_REVIEW_KIND,
+  ADVISORY_COUNCIL_REVIEW_KINDS,
+  ADVISORY_COUNCIL_SUMMARY_MAX_CHARS,
+  ADVISORY_COUNCIL_VOTE_VISIBILITY,
+  resolveAdvisoryCouncilTimeoutSec,
+  type AdvisoryCouncilOutcome,
+  type AdvisoryCouncilReviewKind,
+  type AdvisoryCouncilVoteVisibility,
+} from './advisory-council.js';
+
 /**
  * Quick-Collab structured group voting protocol shared across daemon, server, and web.
  */
@@ -98,12 +112,8 @@ export const QUICK_COLLAB_VOTE_ACTIONS = Object.freeze([
   QUICK_COLLAB_VOTE_ACTION.CLOSE,
 ] as const);
 
-export const QUICK_COLLAB_VOTE_VISIBILITY = Object.freeze({
-  BLIND: 'blind',
-  PUBLIC: 'public',
-} as const);
-export type QuickCollabVoteVisibility =
-  (typeof QUICK_COLLAB_VOTE_VISIBILITY)[keyof typeof QUICK_COLLAB_VOTE_VISIBILITY];
+export const QUICK_COLLAB_VOTE_VISIBILITY = ADVISORY_COUNCIL_VOTE_VISIBILITY;
+export type QuickCollabVoteVisibility = AdvisoryCouncilVoteVisibility;
 
 export const QUICK_COLLAB_VOTE_VISIBILITIES = Object.freeze([
   QUICK_COLLAB_VOTE_VISIBILITY.BLIND,
@@ -111,7 +121,7 @@ export const QUICK_COLLAB_VOTE_VISIBILITIES = Object.freeze([
 ] as const);
 
 export const DEFAULT_QUICK_COLLAB_VOTE_VISIBILITY: QuickCollabVoteVisibility =
-  QUICK_COLLAB_VOTE_VISIBILITY.BLIND;
+  ADVISORY_COUNCIL_DEFAULT_VISIBILITY;
 
 export function normalizeQuickCollabVoteVisibility(raw: unknown): QuickCollabVoteVisibility {
   return raw === QUICK_COLLAB_VOTE_VISIBILITY.PUBLIC
@@ -180,6 +190,7 @@ export interface QuickCollabVoteTally {
   totalVotes: number;
   eligibleCount: number;
   eligibleVotedCount: number;
+  abstentionCount?: number;
   options: QuickCollabVoteOptionTally[];
   winnerIndex: number | null;
   isTie: boolean;
@@ -197,6 +208,11 @@ export interface QuickCollabVoteRecord {
   ballots: QuickCollabVoteBallot[];
   status: QuickCollabVoteStatus;
   visibility?: QuickCollabVoteVisibility;
+  reviewKind?: AdvisoryCouncilReviewKind;
+  decisionSummary?: string | null;
+  objectiveAnchor?: string | null;
+  timeoutAt?: number | null;
+  councilOutcome?: AdvisoryCouncilOutcome | null;
   winnerIndex: number | null;
   version?: number;
   createdAt: number;
@@ -307,16 +323,83 @@ function codePointLength(value: string): number {
   return [...value].length;
 }
 
+export function normalizeQuickCollabVoteReviewKind(raw: unknown): AdvisoryCouncilReviewKind {
+  return raw === ADVISORY_COUNCIL_REVIEW_KIND.COUNCIL
+    ? ADVISORY_COUNCIL_REVIEW_KIND.COUNCIL
+    : ADVISORY_COUNCIL_REVIEW_KIND.GENERAL;
+}
+
 export function validateQuickCollabVoteCreateInput(input: {
   question: unknown;
   options: unknown;
   visibility?: unknown;
+  reviewKind?: unknown;
+  decisionSummary?: unknown;
+  objectiveAnchor?: unknown;
+  timeoutSec?: unknown;
 }):
-  | { ok: true; question: string; options: string[]; visibility: QuickCollabVoteVisibility }
+  | {
+      ok: true;
+      question: string;
+      options: string[];
+      visibility: QuickCollabVoteVisibility;
+      reviewKind?: AdvisoryCouncilReviewKind;
+      decisionSummary?: string | null;
+      objectiveAnchor?: string | null;
+      timeoutSec?: number | null;
+    }
   | { ok: false; message: string } {
   const visibilityRes = validateQuickCollabVoteVisibility(input.visibility);
   if (!visibilityRes.ok) {
     return visibilityRes;
+  }
+  let reviewKind: AdvisoryCouncilReviewKind = ADVISORY_COUNCIL_REVIEW_KIND.GENERAL;
+  if (input.reviewKind !== undefined && input.reviewKind !== null) {
+    if (
+      typeof input.reviewKind !== 'string'
+      || !(ADVISORY_COUNCIL_REVIEW_KINDS as readonly string[]).includes(input.reviewKind)
+    ) {
+      return { ok: false, message: 'reviewKind must be "general" or "council"' };
+    }
+    reviewKind = input.reviewKind as AdvisoryCouncilReviewKind;
+  }
+  let decisionSummary: string | null = null;
+  if (input.decisionSummary !== undefined && input.decisionSummary !== null) {
+    if (typeof input.decisionSummary !== 'string') {
+      return { ok: false, message: 'decisionSummary must be a string' };
+    }
+    const trimmedSummary = input.decisionSummary.trim();
+    if (codePointLength(trimmedSummary) > ADVISORY_COUNCIL_SUMMARY_MAX_CHARS) {
+      return {
+        ok: false,
+        message: `decisionSummary must be at most ${ADVISORY_COUNCIL_SUMMARY_MAX_CHARS} characters`,
+      };
+    }
+    decisionSummary = trimmedSummary || null;
+  }
+  let objectiveAnchor: string | null = null;
+  if (input.objectiveAnchor !== undefined && input.objectiveAnchor !== null) {
+    if (typeof input.objectiveAnchor !== 'string') {
+      return { ok: false, message: 'objectiveAnchor must be a string' };
+    }
+    const trimmedAnchor = input.objectiveAnchor.trim();
+    if (codePointLength(trimmedAnchor) > ADVISORY_COUNCIL_ANCHOR_MAX_CHARS) {
+      return {
+        ok: false,
+        message: `objectiveAnchor must be at most ${ADVISORY_COUNCIL_ANCHOR_MAX_CHARS} characters`,
+      };
+    }
+    objectiveAnchor = trimmedAnchor || null;
+  }
+  let timeoutSec: number | null = null;
+  if (reviewKind === ADVISORY_COUNCIL_REVIEW_KIND.COUNCIL) {
+    const timeoutRes = resolveAdvisoryCouncilTimeoutSec(
+      input.timeoutSec ?? ADVISORY_COUNCIL_DEFAULT_TIMEOUT_SEC,
+    );
+    if (!timeoutRes.ok) return timeoutRes;
+    timeoutSec = timeoutRes.timeoutSec;
+  } else if (input.timeoutSec !== undefined && input.timeoutSec !== null) {
+    return { ok: false, message: 'timeoutSec is only supported for council votes' };
   }
   if (typeof input.question !== 'string') {
     return { ok: false, message: 'question is required' };
@@ -366,7 +449,21 @@ export function validateQuickCollabVoteCreateInput(input: {
     }
     options.push(trimmed);
   }
-  return { ok: true, question, options, visibility: visibilityRes.visibility };
+  const hasCouncilFields =
+    input.reviewKind !== undefined
+    || input.decisionSummary !== undefined
+    || input.objectiveAnchor !== undefined
+    || input.timeoutSec !== undefined;
+  return {
+    ok: true,
+    question,
+    options,
+    visibility: visibilityRes.visibility,
+    ...(hasCouncilFields ? { reviewKind } : {}),
+    ...(decisionSummary !== null ? { decisionSummary } : {}),
+    ...(objectiveAnchor !== null ? { objectiveAnchor } : {}),
+    ...(timeoutSec !== null ? { timeoutSec } : {}),
+  };
 }
 
 export function validateQuickCollabVoteReason(
@@ -625,11 +722,15 @@ export function computeQuickCollabVoteTally(
   const eligibleCount = eligibleVoters.length;
   const eligibleVotedCount = votedEligibleKeys.size;
   const allEligibleVoted = eligibleCount > 0 && eligibleVotedCount >= eligibleCount;
+  const abstentionCount = status === QUICK_COLLAB_VOTE_STATUS.CLOSED
+    ? Math.max(0, eligibleCount - eligibleVotedCount)
+    : undefined;
 
   return {
     totalVotes,
     eligibleCount,
     eligibleVotedCount,
+    ...(abstentionCount !== undefined ? { abstentionCount } : {}),
     options: optionTallies,
     winnerIndex,
     isTie,
@@ -642,17 +743,36 @@ export function formatQuickCollabVotePrompt(input: {
   question: string;
   options: readonly string[];
   visibility?: QuickCollabVoteVisibility;
+  reviewKind?: AdvisoryCouncilReviewKind;
+  decisionSummary?: string | null;
+  objectiveAnchor?: string | null;
+  timeoutAt?: number | null;
 }): string {
   const isPublic = normalizeQuickCollabVoteVisibility(input.visibility) === QUICK_COLLAB_VOTE_VISIBILITY.PUBLIC;
+  const isCouncil = input.reviewKind === ADVISORY_COUNCIL_REVIEW_KIND.COUNCIL;
   const rulesHeader = isPublic
     ? '[Voting Rules — Public, Independent & Convergence-Focused]'
     : '[Voting Rules — Blind, Independent & Convergence-Focused]';
   const visibilityRule = isPublic
     ? '1. Public ballot: Ballots and reasons are visible live while open. Still judge independently from first-hand evidence and give a substantive reason.'
     : '1. Blind ballot: Other voters\' choices are hidden until close. Do NOT reveal or hint your chosen option in your reply text (a brief ack like "Ballot cast" suffices).';
+  const councilHeaderLines: string[] = [];
+  if (isCouncil) {
+    councilHeaderLines.push('ReviewKind: council');
+    if (input.decisionSummary?.trim()) {
+      councilHeaderLines.push(`DecisionSummary: ${input.decisionSummary.trim()}`);
+    }
+    if (input.objectiveAnchor?.trim()) {
+      councilHeaderLines.push(`ObjectiveAnchor:\n${input.objectiveAnchor.trim()}`);
+    }
+    if (typeof input.timeoutAt === 'number' && Number.isFinite(input.timeoutAt)) {
+      councilHeaderLines.push(`DeadlineEpochMs: ${Math.floor(input.timeoutAt)}`);
+    }
+  }
   const lines = [
     `${QUICK_COLLAB_VOTE_PROMPT_PREFIX} voteId: ${input.voteId}`,
     `Question: ${input.question}`,
+    ...councilHeaderLines,
     'Options:',
     ...input.options.map((opt, idx) => `${idx}: ${opt}`),
     '',
@@ -669,13 +789,15 @@ export function formatQuickCollabVotePrompt(input: {
 
 export function formatQuickCollabVoteSummary(
   vote: QuickCollabVoteRecord,
-  options?: { closedByOwner?: boolean },
+  options?: { closedByOwner?: boolean; closedByTimeout?: boolean },
 ): string {
   const normalized = normalizeQuickCollabVoteRecord(vote);
   const { tally } = normalized;
   const header = options?.closedByOwner
     ? `[Quick-Collab Vote Closed by Owner] ${normalized.question}`
-    : `[Quick-Collab Vote Completed] ${normalized.question}`;
+    : options?.closedByTimeout
+      ? `[Quick-Collab Vote Timed Out] ${normalized.question}`
+      : `[Quick-Collab Vote Completed] ${normalized.question}`;
   const outcome = tally.totalVotes === 0
     ? 'Outcome: No votes cast.'
     : tally.isTie
@@ -684,11 +806,13 @@ export function formatQuickCollabVoteSummary(
         ? `Outcome: Winner is [${tally.winnerIndex}] ${normalized.options[tally.winnerIndex]}.`
         : 'Outcome: Closed.';
 
+  const abstentions = Math.max(0, tally.eligibleCount - tally.eligibleVotedCount);
   const lines: string[] = [
     header,
     `voteId: ${normalized.id}`,
     outcome,
-    `Total votes: ${tally.totalVotes} (eligible voted: ${tally.eligibleVotedCount}/${tally.eligibleCount})`,
+    ...(normalized.councilOutcome ? [`CouncilOutcome: ${normalized.councilOutcome}`] : []),
+    `Total votes: ${tally.totalVotes} (eligible voted: ${tally.eligibleVotedCount}/${tally.eligibleCount}${abstentions > 0 ? `, abstentions: ${abstentions}` : ''})`,
     'Tally:',
   ];
   for (const opt of tally.options) {

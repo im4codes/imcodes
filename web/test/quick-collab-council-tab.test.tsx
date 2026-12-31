@@ -1,0 +1,224 @@
+/**
+ * @vitest-environment jsdom
+ */
+import { h } from 'preact';
+import { render, fireEvent, waitFor, cleanup } from '@testing-library/preact';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const apiMocks = vi.hoisted(() => ({
+  listQuickCollabCandidates: vi.fn(),
+  fetchAdvisoryCouncilConfig: vi.fn(),
+  fetchAdoptableSubSessions: vi.fn(),
+  adoptAdvisoryCouncilSubSession: vi.fn(),
+  detachAdvisoryCouncilSlot: vi.fn(),
+  applyAdvisoryCouncilConfig: vi.fn(),
+}));
+
+vi.mock('../src/api/quick-collab.js', () => ({
+  listQuickCollabCandidates: apiMocks.listQuickCollabCandidates,
+}));
+
+vi.mock('../src/api/advisory-council.js', () => ({
+  fetchAdvisoryCouncilConfig: apiMocks.fetchAdvisoryCouncilConfig,
+  fetchAdoptableSubSessions: apiMocks.fetchAdoptableSubSessions,
+  adoptAdvisoryCouncilSubSession: apiMocks.adoptAdvisoryCouncilSubSession,
+  detachAdvisoryCouncilSlot: apiMocks.detachAdvisoryCouncilSlot,
+  applyAdvisoryCouncilConfig: apiMocks.applyAdvisoryCouncilConfig,
+}));
+
+vi.mock('../src/components/SessionIdentityTabs.js', () => ({
+  SessionIdentityTabs: ({ sessionName }: { sessionName: string }) => h('div', { 'data-testid': 'mock-identity-tabs' }, sessionName),
+}));
+
+vi.mock('react-i18next', () => ({
+  useTranslation: () => ({
+    t: (key: string, opts?: Record<string, unknown> | string) => {
+      if (typeof opts === 'string') return opts;
+      if (key === 'quick_collab.tab_quick_collab') return 'Quick Collab';
+      if (key === 'advisoryCouncil.modal.tabLabel') return 'Advisory Council';
+      if (key === 'advisoryCouncil.broadcast_label') return 'council';
+      if (key === 'advisoryCouncil.modal.inOpenPairBadge') return 'In open task';
+      if (key === 'advisoryCouncil.modal.adoptButton') return 'Add to Council';
+      if (key === 'advisoryCouncil.modal.detachButton') return 'Detach from Council';
+      if (key === 'advisoryCouncil.settings.seatCount' && opts) return `${opts.count}/${opts.max} Advisors`;
+      if (key === 'advisoryCouncil.settings.limitReached' && opts) return `Limit reached (${opts.max}/${opts.max})`;
+      return key;
+    },
+  }),
+}));
+
+import { QuickCollabAgentsModal } from '../src/components/QuickCollabAgentsModal.js';
+import { resetAdvisoryCouncilStore } from '../src/stores/advisory-council-store.js';
+
+describe('QuickCollabAgentsModal top-level Advisory Council tab', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    resetAdvisoryCouncilStore();
+    apiMocks.listQuickCollabCandidates.mockResolvedValue({
+      currentSubs: [
+        { serverId: 'srv_1', sessionKey: 'deck_sub_idle', kind: 'sub', label: 'Idle Sub', online: true, alreadyAdded: false },
+        { serverId: 'srv_1', sessionKey: 'deck_sub_adv1', kind: 'sub', label: 'Adv One', online: true, alreadyAdded: false },
+      ],
+      sameServer: [],
+      remoteServers: [],
+    });
+    apiMocks.fetchAdvisoryCouncilConfig.mockResolvedValue({
+      serverId: 'srv_1',
+      sessionName: 'deck_app_brain',
+      maxAdvisors: 5,
+      config: {
+        templateId: null,
+        slots: [{ slotId: 'slot_1', roleKey: 'architect', roleLabel: 'Adv One', sessionName: 'deck_sub_adv1', adopted: true }],
+        updatedAt: 1000,
+      },
+    });
+    apiMocks.fetchAdoptableSubSessions.mockResolvedValue({
+      serverId: 'srv_1',
+      sessionName: 'deck_app_brain',
+      adoptableSubSessions: [
+        { sessionName: 'deck_sub_idle', label: 'Idle Sub', agentType: 'claude-code', model: 'sonnet', state: 'idle', pinned: false, inOpenPair: false },
+        { sessionName: 'deck_sub_busy', label: 'Busy Sub', agentType: 'codex-sdk', model: 'gpt', state: 'running', pinned: false, inOpenPair: true, openPairTitle: 'Audit Fix' },
+      ],
+      daemonOffline: false,
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  it('shows two top-level tabs for main sessions and strictly excludes advisors from Quick Collab currentSubs', async () => {
+    const onRefreshAgents = vi.fn().mockResolvedValue([]);
+    const onCouncilConfigUpdated = vi.fn();
+    const onMentionCouncil = vi.fn();
+
+    const { getByTestId, queryByTestId } = render(h(QuickCollabAgentsModal, {
+      open: true,
+      hostServerId: 'srv_1',
+      hostSessionKey: 'deck_app_brain',
+      isMainSession: true,
+      agents: [],
+      councilConfig: {
+        templateId: null,
+        slots: [{ slotId: 'slot_1', roleKey: 'architect', roleLabel: 'Adv One', sessionName: 'deck_sub_adv1', adopted: true }],
+        updatedAt: 1000,
+      },
+      councilMembers: [{
+        slotId: 'slot_1',
+        roleKey: 'architect',
+        roleLabel: 'Adv One',
+        serverId: 'srv_1',
+        sessionKey: 'deck_sub_adv1',
+        kind: 'sub',
+        effectiveAlias: 'Adv One',
+        defaultName: 'Adv One',
+        online: true,
+        missing: false,
+      }],
+      onClose: vi.fn(),
+      onAdd: vi.fn(),
+      onUpdate: vi.fn(),
+      onRemove: vi.fn(),
+      onRefreshAgents,
+      onCouncilConfigUpdated,
+      onMentionCouncil,
+    }));
+
+    expect(getByTestId('quick-collab-top-tabs')).toBeTruthy();
+    expect(getByTestId('quick-collab-top-tab-collab').textContent).toContain('Quick Collab');
+    expect(getByTestId('quick-collab-top-tab-council').textContent).toContain('1/5');
+
+    // Wait for candidates load: council member `deck_sub_adv1` must NOT appear under Quick Collab.
+    await waitFor(() => {
+      expect(getByTestId('quick-collab-tab-currentSubs').textContent).toContain('(1)');
+    });
+    fireEvent.click(getByTestId('quick-collab-current-subs-toggle'));
+    await waitFor(() => {
+      expect(getByTestId('quick-collab-candidate-srv_1-deck_sub_idle')).toBeTruthy();
+    });
+    expect(queryByTestId('quick-collab-candidate-srv_1-deck_sub_adv1')).toBeNull();
+
+    // Switch to Advisory Council tab.
+    fireEvent.click(getByTestId('quick-collab-top-tab-council'));
+    await waitFor(() => {
+      expect(getByTestId('council-modal-adoptable-deck_sub_idle')).toBeTruthy();
+      expect(getByTestId('council-modal-adoptable-deck_sub_busy')).toBeTruthy();
+    });
+
+    // Busy sub-session is disabled with badge.
+    expect((getByTestId('council-modal-adopt-btn-deck_sub_busy') as HTMLButtonElement).disabled).toBe(true);
+    expect(getByTestId('council-modal-in-pair-deck_sub_busy')).toBeTruthy();
+
+    // Adopt idle sub-session.
+    apiMocks.adoptAdvisoryCouncilSubSession.mockResolvedValueOnce({
+      ok: true,
+      config: {
+        templateId: null,
+        slots: [
+          { slotId: 'slot_1', roleKey: 'architect', roleLabel: 'Adv One', sessionName: 'deck_sub_adv1', adopted: true },
+          { slotId: 'adopted_1', roleKey: 'custom_advisor', roleLabel: 'Idle Sub', sessionName: 'deck_sub_idle', adopted: true },
+        ],
+        updatedAt: 2000,
+      },
+    });
+    fireEvent.click(getByTestId('council-modal-adopt-btn-deck_sub_idle'));
+    await waitFor(() => {
+      expect(apiMocks.adoptAdvisoryCouncilSubSession).toHaveBeenCalledWith(
+        'srv_1',
+        { sessionName: 'deck_app_brain', subSessionName: 'deck_sub_idle', roleLabel: 'Idle Sub' },
+        null,
+      );
+      expect(onCouncilConfigUpdated).toHaveBeenCalled();
+    });
+
+    // Detach advisor calls detach API (never remove_slot).
+    apiMocks.detachAdvisoryCouncilSlot.mockResolvedValueOnce({
+      ok: true,
+      config: { templateId: null, slots: [], updatedAt: 3000 },
+    });
+    fireEvent.click(getByTestId('council-modal-detach-slot_1'));
+    await waitFor(() => {
+      expect(apiMocks.detachAdvisoryCouncilSlot).toHaveBeenCalledWith(
+        'srv_1',
+        { sessionName: 'deck_app_brain', slotId: 'slot_1', subSessionName: 'deck_sub_adv1' },
+        null,
+      );
+    });
+  });
+
+  it('hides the Advisory Council tab when opened inside a sub-session window', () => {
+    const { queryByTestId } = render(h(QuickCollabAgentsModal, {
+      open: true,
+      hostServerId: 'srv_1',
+      hostSessionKey: 'deck_sub_child',
+      isMainSession: false,
+      agents: [],
+      onClose: vi.fn(),
+      onAdd: vi.fn(),
+      onUpdate: vi.fn(),
+      onRemove: vi.fn(),
+    }));
+    expect(queryByTestId('quick-collab-top-tabs')).toBeNull();
+    expect(queryByTestId('quick-collab-top-tab-council')).toBeNull();
+  });
+
+  it('keeps all 7 locale files in parity without forbidden jargon or old naming', () => {
+    const localesDir = path.resolve(__dirname, '../src/i18n/locales');
+    const locales = ['en', 'zh-CN', 'zh-TW', 'es', 'ru', 'ja', 'ko'];
+    const en = JSON.parse(readFileSync(path.join(localesDir, 'en.json'), 'utf8'));
+    const expectedKeys = Object.keys(en.advisoryCouncil.modal).sort();
+
+    expect(en.advisoryCouncil.modal.tabLabel).toBe('Advisory Council');
+    for (const loc of locales) {
+      const data = JSON.parse(readFileSync(path.join(localesDir, `${loc}.json`), 'utf8'));
+      expect(typeof data.quick_collab.tab_quick_collab).toBe('string');
+      expect(Object.keys(data.advisoryCouncil.modal).sort()).toEqual(expectedKeys);
+      const serialized = JSON.stringify(data.advisoryCouncil.modal);
+      expect(serialized).not.toMatch(/\bL[012]\b/);
+      expect(serialized).not.toContain('副脑');
+      expect(serialized).not.toContain('副腦');
+    }
+  });
+});

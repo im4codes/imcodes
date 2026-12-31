@@ -46,6 +46,7 @@ import {
   readAnsweredNativeAskToolResultText,
   resolveAskQuestionEventToolUseId,
 } from '@shared/ask-question-normalize.js';
+import { normalizeAskQuestionAdvisoryCouncilSummary } from '@shared/advisory-council.js';
 import { useState, useEffect, useLayoutEffect, useCallback, useRef, useMemo } from 'preact/hooks';
 import {
   MutableDesktopWindowStack,
@@ -16767,6 +16768,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             ? (isAsyncFallbackMcpAskToolCallEvent(event) ? 'mcp_fallback' : 'native')
             : (event.payload?.mcpAskUser === true ? 'mcp' : 'native');
           const waitMs = typeof event.payload.waitMs === 'number' ? event.payload.waitMs : undefined;
+          const advisoryCouncil = event.type === 'ask.question'
+            ? normalizeAskQuestionAdvisoryCouncilSummary(event.payload.advisoryCouncil)
+            : undefined;
           const eventId = typeof event.eventId === 'string' && event.eventId.trim().length > 0
             ? event.eventId.trim()
             : undefined;
@@ -16847,6 +16851,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                     ...(nonBlockingAsk ? { nonBlocking: true } : {}),
                     askKind,
                     ...(!nonBlockingAsk && existing.sawPostAskIdle ? { sawPostAskIdle: true } : {}),
+                    ...((advisoryCouncil ?? existing.advisoryCouncil) ? { advisoryCouncil: advisoryCouncil ?? existing.advisoryCouncil } : {}),
                   });
                   updatedExisting = true;
                 } else if (!existing.nonBlocking && !nonBlockingAsk && existing.sessionName === event.sessionId) {
@@ -16870,6 +16875,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   ...(typeof waitMs === 'number' ? { waitMs } : {}),
                   ...(nonBlockingAsk ? { nonBlocking: true } : {}),
                   askKind,
+                  ...(advisoryCouncil ? { advisoryCouncil } : {}),
                 });
               }
               return next;

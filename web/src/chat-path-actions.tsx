@@ -38,6 +38,7 @@ import {
 import {
   buildQuickCollabComposerReference,
   isQuickCollabAllMarker,
+  isQuickCollabCouncilMarker,
   splitTextByQuickCollabReferences,
 } from '@shared/quick-collab-agents.js';
 import { dispatchOpenQuickCollabManager } from './hooks/useQuickCollabAgents.js';
@@ -561,20 +562,23 @@ function ChatQuickCollabRefChip({
   const host = useContext(ChatQuickCollabHostContext);
   const displayAlias = alias?.trim() || sessionKey;
   const isAllCapsule = isQuickCollabAllMarker(serverId, sessionKey);
+  const isCouncilCapsule = isQuickCollabCouncilMarker(serverId, sessionKey);
   const rawMarker = raw ?? buildQuickCollabComposerReference(serverId, sessionKey, displayAlias);
-  const canJump = isAllCapsule || Boolean(onCollabJump && serverId && sessionKey);
-  const titleText = isAllCapsule
-    ? t('quick_collab.all_capsule_title')
-    : canJump
-      ? t('quick_collab.jump_title', { target: displayAlias })
-      : `${displayAlias} (${serverId}/${sessionKey})`;
+  const canJump = isAllCapsule || (!isCouncilCapsule && Boolean(onCollabJump && serverId && sessionKey));
+  const titleText = isCouncilCapsule
+    ? t('advisoryCouncil.broadcast_capsule_title')
+    : isAllCapsule
+      ? t('quick_collab.all_capsule_title')
+      : canJump
+        ? t('quick_collab.jump_title', { target: displayAlias })
+        : `${displayAlias} (${serverId}/${sessionKey})`;
 
   return (
-    <span class={`chat-remote-desktop-actions-wrap chat-ref-capsule-wrap is-quick-collab${isAllCapsule ? ' is-all' : ''}`}>
+    <span class={`chat-remote-desktop-actions-wrap chat-ref-capsule-wrap is-quick-collab${isAllCapsule ? ' is-all' : ''}${isCouncilCapsule ? ' is-council' : ''}`}>
       <button
         type="button"
-        class={`chat-quick-collab-chip${isAllCapsule ? ' is-all' : ''}`}
-        data-testid={isAllCapsule ? 'chat-quick-collab-all-chip' : 'chat-quick-collab-chip'}
+        class={`chat-quick-collab-chip${isAllCapsule ? ' is-all' : ''}${isCouncilCapsule ? ' is-council' : ''}`}
+        data-testid={isCouncilCapsule ? 'chat-council-broadcast-chip' : (isAllCapsule ? 'chat-quick-collab-all-chip' : 'chat-quick-collab-chip')}
         data-quick-collab-server-id={serverId}
         data-quick-collab-session-key={sessionKey}
         data-quick-collab-alias={displayAlias}
@@ -585,6 +589,7 @@ function ChatQuickCollabRefChip({
         aria-label={titleText}
         onClick={(e) => {
           e.stopPropagation();
+          if (isCouncilCapsule) return;
           if (isAllCapsule) {
             if (host?.onOpenManager) {
               host.onOpenManager();

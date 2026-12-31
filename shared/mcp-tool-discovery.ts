@@ -12,6 +12,7 @@ import { REMOTE_EXEC_MAX_TIMEOUT_MS } from './remote-exec.js';
 import { VOICE_HOTWORDS_MCP_TOOLS } from './voice-hotwords.js';
 import { COLLAB_MCP_TOOL_NAME_LIST } from './cross-server-collab.js';
 import { QUICK_COLLAB_MCP_TOOL_NAME_LIST } from './quick-collab-agents.js';
+import { ADVISORY_COUNCIL_MCP_GROUP_ID, ADVISORY_COUNCIL_MCP_TOOL } from './advisory-council.js';
 import { MOBILE_ASSISTANT_MCP_GROUP_ID, MOBILE_ASSISTANT_MCP_TOOL_NAME_LIST } from './mobile-assistant.js';
 import { ORG_UNIT_MCP_GROUP, ORG_UNIT_MCP_TOOL } from './org-units.js';
 export {
@@ -266,6 +267,12 @@ export const MCP_TOOL_GROUPS: readonly McpToolGroupDefinition[] = Object.freeze(
     aliases: Object.freeze(['org unit', 'org units', '组织树', '部门']),
     summary: 'Manage recursive org units, inherited identities, bindings, and batch init.',
     tools: Object.freeze([ORG_UNIT_MCP_TOOL]),
+  }),
+  Object.freeze({
+    id: ADVISORY_COUNCIL_MCP_GROUP_ID,
+    aliases: Object.freeze(['advisory council', 'advisor', 'advisors', '参谋团', '参谋']),
+    summary: 'Configure 0-5 pinned heterogeneous advisors per Brain session (templates, custom, remove).',
+    tools: Object.freeze([ADVISORY_COUNCIL_MCP_TOOL]),
   }),
 ]);
 

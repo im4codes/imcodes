@@ -26,6 +26,11 @@ import {
   QUICK_COLLAB_ADD_APPROVAL_TIMELINE_EVENT,
   hasRenderableQuickCollabAddApprovalPayload,
 } from '../../shared/quick-collab-approvals.js';
+import {
+  ADVISORY_COUNCIL_DRIFT_TIMELINE_EVENT,
+  hasRenderableDriftAlertPayload,
+  normalizeDriftAlertPayload,
+} from '../../shared/advisory-council-drift.js';
 
 export const DEFAULT_TIMELINE_HISTORY_MAX_EVENT_BYTES = TIMELINE_PAYLOAD_BUDGET_BYTES.DEFAULT_EVENT;
 export const DEFAULT_TIMELINE_HISTORY_MAX_RESPONSE_BYTES = TIMELINE_PAYLOAD_BUDGET_BYTES.DEFAULT_ENVELOPE;
@@ -320,6 +325,10 @@ function sanitizePayload(event: TimelineEvent, stats: MutableSanitizeStats, poli
   if (event.type === QUICK_COLLAB_ADD_APPROVAL_TIMELINE_EVENT && hasRenderableQuickCollabAddApprovalPayload(payload)) {
     const approvalPolicy: ValuePolicy = { ...policy, maxDepth: Math.max(policy.maxDepth, 6) };
     return sanitizeValue(payload, approvalPolicy, stats) as Record<string, unknown>;
+  }
+  if (event.type === ADVISORY_COUNCIL_DRIFT_TIMELINE_EVENT && hasRenderableDriftAlertPayload(payload)) {
+    const alert = normalizeDriftAlertPayload(payload.alert);
+    return alert ? { alert, displayOnly: true, memoryExcluded: true } : sanitizeValue(payload, policy, stats) as Record<string, unknown>;
   }
   if (event.type === AGENT_DELEGATION_REPLY_TIMELINE_EVENT
     && isPeerAuditVerdict(payload.verdict)

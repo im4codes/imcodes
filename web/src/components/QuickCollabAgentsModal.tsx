@@ -32,13 +32,21 @@ import {
 import { QUICK_COLLAB_TARGET_KINDS } from '@shared/quick-collab-agents.js';
 import type { WsClient } from '../ws-client.js';
 import {
+  ADVISORY_COUNCIL_MAX_ADVISORS,
+  type AdvisoryCouncilConfig,
+} from '@shared/advisory-council.js';
+import type { AdvisoryCouncilPickerMember } from '../hooks/useAdvisoryCouncilMentions.js';
+import { setAdvisoryCouncilConfig } from '../stores/advisory-council-store.js';
+import {
   AgentSessionCandidateBrowser,
   pickMainFirstAgentSessionTab,
   type AgentSessionPickerTab,
 } from './AgentSessionPicker.js';
+import { QuickCollabCouncilTab, type CouncilIdentityTarget } from './QuickCollabCouncilTab.js';
 import { SessionIdentityTabs } from './SessionIdentityTabs.js';
 
 type AddTab = AgentSessionPickerTab;
+type ModalTopTab = 'quick_collab' | 'council';
 
 export interface QuickCollabAgentsModalProps {
   open: boolean;
@@ -57,7 +65,15 @@ export interface QuickCollabAgentsModalProps {
   onRemove: (id: string) => Promise<boolean>;
   onJump?: (target: CollabJumpTarget) => void;
   onMention?: (target: Pick<QuickCollabAgentDto, 'targetServerId' | 'targetSessionKey' | 'effectiveAlias'>) => void;
+  onMentionCouncil?: () => void;
   onRefreshAgents?: () => Promise<QuickCollabAgentDto[]>;
+  /** Canonical `${serverId}\0${sessionKey}` keys owned by Advisory Council (defensively excluded). */
+  excludedSessionKeys?: ReadonlySet<string>;
+  /** True only for main (Brain) session windows; hides the Council tab on sub-sessions. */
+  isMainSession?: boolean;
+  councilConfig?: AdvisoryCouncilConfig | null;
+  councilMembers?: readonly AdvisoryCouncilPickerMember[];
+  onCouncilConfigUpdated?: (config: AdvisoryCouncilConfig) => void;
 }
 
 const QUICK_COLLAB_IDENTITY_SCOPES = [SESSION_IDENTITY_SCOPES.SESSION] as const;
@@ -79,13 +95,23 @@ export function QuickCollabAgentsModal({
   onRemove,
   onJump,
   onMention,
+  onMentionCouncil,
   onRefreshAgents,
+  excludedSessionKeys,
+  isMainSession = false,
+  councilConfig = null,
+  councilMembers = [],
+  onCouncilConfigUpdated,
 }: QuickCollabAgentsModalProps) {
   const { t } = useTranslation();
   const tRef = useRef(t);
   tRef.current = t;
   const onRefreshAgentsRef = useRef(onRefreshAgents);
   onRefreshAgentsRef.current = onRefreshAgents;
+  const showCouncilTab = isMainSession === true && !relayOrigin;
+  const [topTab, setTopTab] = useState<ModalTopTab>('quick_collab');
+  const [localCouncilConfig, setLocalCouncilConfig] = useState<AdvisoryCouncilConfig | null>(councilConfig);
+  const [councilIdentityTarget, setCouncilIdentityTarget] = useState<CouncilIdentityTarget | null>(null);
   const [tab, setTab] = useState<AddTab>('sameServer');
   const [showSubSessions, setShowSubSessions] = useState(false);
   const [candidates, setCandidates] = useState<QuickCollabCandidatesResponse>({
@@ -137,8 +163,14 @@ export function QuickCollabAgentsModal({
   }, [hostServerId, hostSessionKey, relayOrigin, accountUserId, scopeKey]);
 
   useEffect(() => {
+    setLocalCouncilConfig(councilConfig);
+  }, [councilConfig]);
+
+  useEffect(() => {
     if (!open) return;
     tabTouchedRef.current = false;
+    setTopTab('quick_collab');
+    setCouncilIdentityTarget(null);
     setShowSubSessions(false);
     setTab('sameServer');
     setSearch('');
@@ -166,6 +198,8 @@ export function QuickCollabAgentsModal({
         e.stopPropagation();
         if (identityAgent) {
           setIdentityAgent(null);
+        } else if (councilIdentityTarget) {
+          setCouncilIdentityTarget(null);
         } else {
           onClose();
         }
@@ -173,11 +207,56 @@ export function QuickCollabAgentsModal({
     };
     document.addEventListener('keydown', onKey, true);
     return () => document.removeEventListener('keydown', onKey, true);
-  }, [open, identityAgent, onClose]);
+  }, [open, identityAgent, councilIdentityTarget, onClose]);
+
+  const effectiveCouncilConfig = localCouncilConfig ?? councilConfig;
+  const effectiveExcludedSessionKeys = useMemo<ReadonlySet<string>>(() => {
+    const keys = new Set<string>(excludedSessionKeys ?? []);
+    if (effectiveCouncilConfig && hostServerId) {
+      for (const slot of effectiveCouncilConfig.slots) {
+        if (slot.sessionName?.trim()) {
+          keys.add(`${hostServerId}\0${slot.sessionName.trim()}`);
+        }
+      }
+    }
+    return keys;
+  }, [effectiveCouncilConfig, excludedSessionKeys, hostServerId]);
+
+  const visibleAgents = useMemo(
+    () => (effectiveExcludedSessionKeys.size > 0
+      ? agents.filter((a) => !effectiveExcludedSessionKeys.has(`${a.targetServerId}\0${a.targetSessionKey}`))
+      : agents),
+    [agents, effectiveExcludedSessionKeys],
+  );
+  const visibleCandidates = useMemo<QuickCollabCandidatesResponse>(
+    () => (effectiveExcludedSessionKeys.size > 0
+      ? {
+          currentSubs: candidates.currentSubs.filter((c) => !effectiveExcludedSessionKeys.has(`${c.serverId}\0${c.sessionKey}`)),
+          sameServer: candidates.sameServer.filter((c) => !effectiveExcludedSessionKeys.has(`${c.serverId}\0${c.sessionKey}`)),
+          remoteServers: candidates.remoteServers,
+        }
+      : candidates),
+    [candidates, effectiveExcludedSessionKeys],
+  );
+
+  const handleCouncilConfigUpdated = useCallback((nextConfig: AdvisoryCouncilConfig) => {
+    setLocalCouncilConfig(nextConfig);
+    if (hostServerId && hostSessionKey) {
+      setAdvisoryCouncilConfig(hostSessionKey, nextConfig, {
+        serverId: hostServerId,
+        relayOrigin,
+        accountUserId,
+      });
+    }
+    onCouncilConfigUpdated?.(nextConfig);
+    void loadCandidates({ silent: true });
+  }, [accountUserId, hostServerId, hostSessionKey, loadCandidates, onCouncilConfigUpdated, relayOrigin]);
+
+  const councilCount = effectiveCouncilConfig?.slots.length ?? councilMembers.length;
 
   const pinnedByKey = useMemo(
-    () => new Map(agents.map((a) => [`${a.targetServerId}\0${a.targetSessionKey}`, a])),
-    [agents],
+    () => new Map(visibleAgents.map((a) => [`${a.targetServerId}\0${a.targetSessionKey}`, a])),
+    [visibleAgents],
   );
 
   const handleAdd = async (c: QuickCollabCandidateSession) => {
@@ -327,7 +406,7 @@ export function QuickCollabAgentsModal({
         <header class="quick-collab-modal-header">
           <div class="quick-collab-modal-title-wrap">
             <h2 class="quick-collab-modal-title">{t('quick_collab.modal_title')}</h2>
-            <span class="quick-collab-modal-count">{agents.length}</span>
+            {!showCouncilTab && <span class="quick-collab-modal-count">{visibleAgents.length}</span>}
           </div>
           <button
             type="button"
@@ -339,21 +418,70 @@ export function QuickCollabAgentsModal({
           </button>
         </header>
 
-        {errorMsg && (
+        {showCouncilTab && (
+          <div
+            class="quick-collab-top-tabs"
+            role="tablist"
+            aria-label={t('quick_collab.modal_title')}
+            data-testid="quick-collab-top-tabs"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={topTab === 'quick_collab'}
+              class={`quick-collab-top-tab${topTab === 'quick_collab' ? ' is-active' : ''}`}
+              data-testid="quick-collab-top-tab-collab"
+              onClick={() => setTopTab('quick_collab')}
+            >
+              <span>{t('quick_collab.tab_quick_collab')}</span>
+              <span class="quick-collab-top-tab-count">{visibleAgents.length}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={topTab === 'council'}
+              class={`quick-collab-top-tab${topTab === 'council' ? ' is-active' : ''}`}
+              data-testid="quick-collab-top-tab-council"
+              onClick={() => setTopTab('council')}
+            >
+              <span>{t('advisoryCouncil.modal.tabLabel')}</span>
+              <span class="quick-collab-top-tab-count is-council">{councilCount}/{ADVISORY_COUNCIL_MAX_ADVISORS}</span>
+            </button>
+          </div>
+        )}
+
+        {(!showCouncilTab || topTab === 'quick_collab') && errorMsg && (
           <div class="quick-collab-error" role="alert">{errorMsg}</div>
         )}
 
         <div class="quick-collab-modal-body">
+          {showCouncilTab && topTab === 'council' ? (
+            <QuickCollabCouncilTab
+              hostServerId={hostServerId}
+              hostSessionKey={hostSessionKey}
+              relayOrigin={relayOrigin}
+              ws={ws}
+              config={effectiveCouncilConfig}
+              councilMembers={councilMembers}
+              onConfigUpdated={handleCouncilConfigUpdated}
+              onRefreshQuickCollab={onRefreshAgents}
+              onMentionCouncil={onMentionCouncil}
+              onMentionAdvisor={onMention}
+              onEditIdentity={setCouncilIdentityTarget}
+              onCloseModal={onClose}
+            />
+          ) : (
+          <>
           {/* Pinned Members */}
           <section class="quick-collab-section">
             <h3 class="quick-collab-section-title">{t('quick_collab.pinned_section')}</h3>
-            {loading && agents.length === 0 ? (
+            {loading && visibleAgents.length === 0 ? (
               <div class="quick-collab-empty">{t('common.loading')}</div>
-            ) : agents.length === 0 ? (
+            ) : visibleAgents.length === 0 ? (
               <div class="quick-collab-empty">{t('quick_collab.pinned_empty')}</div>
             ) : (
               <div class="quick-collab-pinned-list" data-testid="quick-collab-pinned-list">
-                {agents.map((a) => {
+                {visibleAgents.map((a) => {
                   const isEditing = editingId === a.id;
                   const isBusy = busyKey === a.id;
                   const displayAlias = formatAgentDisplayAlias(a);
@@ -486,7 +614,7 @@ export function QuickCollabAgentsModal({
 
           {/* Add Agents */}
           <AgentSessionCandidateBrowser
-            candidates={candidates}
+            candidates={visibleCandidates}
             loading={candLoading}
             tab={tab}
             onTabChange={(nextTab) => {
@@ -503,8 +631,51 @@ export function QuickCollabAgentsModal({
             resetKey={scopeKey}
             renderRow={renderCandidateRow}
           />
+          </>
+          )}
         </div>
       </div>
+      {councilIdentityTarget && (
+        <div
+          class="quick-collab-modal-backdrop quick-collab-identity-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={t('quick_collab.identity_modal_title', { target: councilIdentityTarget.displayAlias })}
+          data-testid="council-identity-modal"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setCouncilIdentityTarget(null);
+          }}
+        >
+          <div class="quick-collab-modal-card quick-collab-identity-card">
+            <header class="quick-collab-modal-header">
+              <div class="quick-collab-modal-title-wrap quick-collab-identity-title-wrap">
+                <h2 class="quick-collab-modal-title">
+                  {t('quick_collab.identity_modal_title', { target: councilIdentityTarget.displayAlias })}
+                </h2>
+                <div class="quick-collab-identity-sub">{councilIdentityTarget.subtitle}</div>
+              </div>
+              <button
+                type="button"
+                class="quick-collab-close-btn"
+                aria-label={t('common.close')}
+                data-testid="council-identity-close-btn"
+                onClick={() => setCouncilIdentityTarget(null)}
+              >
+                ✕
+              </button>
+            </header>
+            <div class="quick-collab-modal-body">
+              <SessionIdentityTabs
+                serverId={hostServerId}
+                sessionName={councilIdentityTarget.sessionName}
+                ws={ws ?? null}
+                accountUserId={accountUserId}
+                scopes={QUICK_COLLAB_IDENTITY_SCOPES}
+              />
+            </div>
+          </div>
+        </div>
+      )}
       {identityAgent && (() => {
         const identityDisplayAlias = formatAgentDisplayAlias(identityAgent);
         return (

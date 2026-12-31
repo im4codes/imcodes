@@ -11,8 +11,12 @@ import {
   type QuickCollabVoteRecord,
   type QuickCollabVoteUpdatedFrame,
 } from '@shared/quick-collab-votes.js';
+import {
+  ADVISORY_COUNCIL_REVIEW_KIND,
+} from '@shared/advisory-council.js';
 import { castQuickCollabVote, closeQuickCollabVote } from '../api/quick-collab-votes.js';
 import { useQuickCollabVoteUpdate } from '../stores/quick-collab-vote-store.js';
+import { AdvisoryCouncilTimelinePill } from './AdvisoryCouncilTimelinePill.js';
 
 export interface QuickCollabVoteCardProps {
   eventId: string;
@@ -24,7 +28,21 @@ export interface QuickCollabVoteCardProps {
   ts?: number;
 }
 
-export function QuickCollabVoteCard({
+export function QuickCollabVoteCard(props: QuickCollabVoteCardProps) {
+  if (props.initialVote.reviewKind === ADVISORY_COUNCIL_REVIEW_KIND.COUNCIL) {
+    return (
+      <AdvisoryCouncilTimelinePill
+        eventId={props.eventId}
+        initialVote={props.initialVote}
+        serverId={props.serverId}
+        relayOrigin={props.relayOrigin}
+      />
+    );
+  }
+  return <QuickCollabVoteCardInner {...props} />;
+}
+
+function QuickCollabVoteCardInner({
   eventId,
   initialVote,
   serverId,

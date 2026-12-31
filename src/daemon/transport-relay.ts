@@ -37,6 +37,11 @@ import {
 import { attachDaemonUserNotice, DAEMON_USER_NOTICE_CODE } from '../../shared/daemon-user-notices.js';
 import { timelineEmitter } from './timeline-emitter.js';
 import {
+  consumeSilentDriftAdvisorTurn,
+  failSilentDriftAdvisorTurn,
+  isSilentDriftAdvisorTurn,
+} from './advisory-council-drift-capture.js';
+import {
   enforceObservedNativeCollaboration,
   evaluateNativeCollaborationPreExecution,
   isNativeAgentFenceRequired,
@@ -60,6 +65,7 @@ import {
   isMcpSurfacedAskResultPayload,
   readAnsweredNativeAskToolResultText,
   resolveAskQuestionToolCall,
+  type AskQuestionAdvisoryCouncilSummary,
   type AskQuestionItem,
 } from '../../shared/ask-question-normalize.js';
 import type { InteractiveQuestionAnswerer } from '../agent/pending-question-registry.js';
@@ -134,6 +140,14 @@ function isMessageAlreadyFinalizedInTurn(sessionName: string, eventId: string, t
 
 /** Flush any in-flight assistant.text ahead of ask.question so timeline order matches generation order. */
 function flushPreAskInFlightMessage(sessionName: string): void {
+  if (isSilentDriftAdvisorTurn(sessionName)) {
+    const previous = inFlightMessages.get(sessionName);
+    if (previous) {
+      clearPendingStreamUpdate(previous.eventId);
+      inFlightMessages.delete(sessionName);
+    }
+    return;
+  }
   const previous = inFlightMessages.get(sessionName);
   if (!previous) return;
   clearPendingStreamUpdate(previous.eventId);
@@ -200,6 +214,7 @@ interface PendingBlockingAskEntry {
   toolUseId: string;
   eventId: string;
   questions: AskQuestionItem[];
+  advisoryCouncil?: AskQuestionAdvisoryCouncilSummary;
   askedAt: number;
   waitMs: number;
   providerSid: string;
@@ -281,6 +296,7 @@ function promotePendingBlockingAsk(
   timelineEmitter.emit(sessionName, 'ask.question', {
     toolUseId: entry.toolUseId,
     questions: entry.questions,
+    ...(entry.advisoryCouncil ? { advisoryCouncil: entry.advisoryCouncil } : {}),
     nonBlocking: true,
   }, {
     source: 'daemon',
@@ -824,6 +840,15 @@ export function wireProviderToRelay(provider: TransportProvider): void {
       return;
     }
     runWithRelaySessionPrivacy(sessionName, () => {
+    if (isSilentDriftAdvisorTurn(sessionName)) {
+      const tracked = inFlightMessages.get(sessionName);
+      if (tracked) {
+        clearPendingStreamUpdate(tracked.eventId);
+        inFlightMessages.delete(sessionName);
+      }
+      clearPendingStatusUpdate(sessionName);
+      return;
+    }
     // Provider may send cumulative deltas (full text so far) or incremental.
     // Use delta.delta as the display text directly — the provider's internal
     // accumulator handles cumulative vs incremental differences.
@@ -887,6 +912,17 @@ export function wireProviderToRelay(provider: TransportProvider): void {
       return;
     }
     runWithRelaySessionPrivacy(sessionName, () => {
+    if (isSilentDriftAdvisorTurn(sessionName)) {
+      const tracked = inFlightMessages.get(sessionName);
+      if (tracked) {
+        inFlightMessages.delete(sessionName);
+        clearPendingStreamUpdate(tracked.eventId);
+      }
+      clearPendingStatusUpdate(sessionName);
+      clearTurnFinalizationState(sessionName);
+      consumeSilentDriftAdvisorTurn(sessionName, message.content);
+      return;
+    }
     if (isCompactControlCompletion(message)) {
       const tracked = inFlightMessages.get(sessionName);
       if (tracked) {
@@ -987,6 +1023,10 @@ export function wireProviderToRelay(provider: TransportProvider): void {
     clearTurnFinalizationState(sessionName);
     if (tracked) clearPendingStreamUpdate(tracked.eventId);
     clearPendingStatusUpdate(sessionName);
+
+    if (failSilentDriftAdvisorTurn(sessionName, error.message)) {
+      return;
+    }
 
     if (isSdkTurnLostRecovery(error)) {
       const details = sanitizeSdkTurnLostRecoveryMetadata(error.details);
@@ -1144,6 +1184,9 @@ export function wireProviderToRelay(provider: TransportProvider): void {
     const sessionName = resolveSessionName(providerSid);
     if (!sessionName) return;
     runWithRelaySessionPrivacy(sessionName, () => {
+    if (isSilentDriftAdvisorTurn(sessionName)) {
+      return;
+    }
     // Suppress the tool_result of an AskUserQuestion we already surfaced as a
     // card. The SDK re-emits it as a generic name:'tool' event (is_error when the
     // answer was delivered via canUseTool deny) — rendering it would show a
@@ -1241,6 +1284,7 @@ export function wireProviderToRelay(provider: TransportProvider): void {
             toolUseId: tool.id,
             eventId,
             questions,
+            ...(resolvedAsk.advisoryCouncil ? { advisoryCouncil: resolvedAsk.advisoryCouncil } : {}),
             askedAt: Date.now(),
             waitMs: ASK_QUESTION_WAIT_MS,
             providerSid,
@@ -1250,6 +1294,7 @@ export function wireProviderToRelay(provider: TransportProvider): void {
         timelineEmitter.emit(sessionName, 'ask.question', {
           toolUseId: tool.id,
           questions,
+          ...(resolvedAsk.advisoryCouncil ? { advisoryCouncil: resolvedAsk.advisoryCouncil } : {}),
           ...(isMcpAskUser ? { mcpAskUser: true } : {}),
           ...(isNonBlockingAsk ? { nonBlocking: true } : { waitMs: ASK_QUESTION_WAIT_MS }),
         }, {
@@ -1462,6 +1507,10 @@ export function wireProviderToRelay(provider: TransportProvider): void {
       return;
     }
     runWithRelaySessionPrivacy(sessionName, () => {
+      if (isSilentDriftAdvisorTurn(sessionName)) {
+        clearPendingStatusUpdate(sessionName);
+        return;
+      }
       emitThrottledAgentStatus(sessionName, {
         status: status.status,
         ...(status.label !== undefined ? { label: status.label } : {}),
@@ -1476,6 +1525,9 @@ export function wireProviderToRelay(provider: TransportProvider): void {
       return;
     }
     runWithRelaySessionPrivacy(sessionName, () => {
+    if (isSilentDriftAdvisorTurn(sessionName)) {
+      return;
+    }
     const usagePayload = normalizeUsageUpdatePayload(sessionName, update.usage, update.model);
     if (usagePayload) {
       const tracked = inFlightMessages.get(sessionName);

@@ -71,6 +71,8 @@ import {
   type ExecutionPoolSwitchRoleFilter,
 } from '@shared/execution-pool-mcp.js';
 import { TaskPairSettingsSection } from './TaskPairSettingsSection.js';
+import { AdvisoryCouncilSettingsSection, type AdvisoryCouncilModelOption } from './AdvisoryCouncilSettingsSection.js';
+import { getAdvisoryCouncilConfigFromSession } from '@shared/advisory-council.js';
 import { CopyValueButton } from './CopyValueButton.js';
 import {
   buildSupervisionExecutionCapabilityId,
@@ -1187,6 +1189,7 @@ export function SessionSettingsDialog({
   activeModel,
   requestedModel,
   modelDisplay,
+  providerId,
   projectKey,
   orgProjectKey,
   orgCanonicalProjectKey,
@@ -1631,6 +1634,34 @@ export function SessionSettingsDialog({
     sessions: executionPoolSessions,
   }), [executionPoolParentSession, executionPoolSessions, sessionName]);
   const brainExecutionModel = resolvePeerAuditNormalizedModelId({ activeModel, requestedModel });
+  const advisoryCouncilModelOptions = useMemo<AdvisoryCouncilModelOption[]>(() => {
+    const out: AdvisoryCouncilModelOption[] = [];
+    const seen = new Set<string>();
+    const push = (agentTypeVal: string, providerFamilyVal: string, modelVal: string, labelVal?: string) => {
+      if (!agentTypeVal || !modelVal) return;
+      const key = `${agentTypeVal}\0${modelVal}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push({
+        agentType: agentTypeVal,
+        providerFamily: providerFamilyVal || resolvePeerAuditProviderFamily({ agentType: agentTypeVal }),
+        model: modelVal,
+        label: labelVal || `${labelForPoolAgentType(t, agentTypeVal)} · ${formatTransportModelLabel(modelVal)}`,
+      });
+    };
+    for (const candidate of executionPoolCandidates) {
+      push(
+        candidate.config.agentType,
+        candidate.config.providerFamily,
+        candidate.config.model,
+        `${labelForPoolAgentType(t, candidate.config.agentType)} · ${formatTransportModelLabel(candidate.config.model)}`,
+      );
+    }
+    if (isMainSession && type && brainExecutionModel && brainExecutionModel !== PEER_AUDIT_UNKNOWN_IDENTITY) {
+      push(type, resolvePeerAuditProviderFamily({ providerId, agentType: type }), brainExecutionModel);
+    }
+    return out;
+  }, [brainExecutionModel, executionPoolCandidates, isMainSession, providerId, t, type]);
   const rawExecutionPools = activeEditedExecutionPools
     ?? authoritativeScopeDefaults?.executionPools
     ?? normalizeSupervisionExecutionPools(undefined);
@@ -2742,6 +2773,19 @@ export function SessionSettingsDialog({
           {!nonDeveloperMode && effectiveSurface !== 'session' && <div class="session-settings-section">
             <div class="session-settings-section-title">{t('session.supervision.title')}</div>
             {supervisionPanel}
+            {isMainSession && (
+              <AdvisoryCouncilSettingsSection
+                serverId={serverId}
+                sessionName={sessionName}
+                isMainSession={isMainSession}
+                brainAgentType={type}
+                brainProviderFamily={resolvePeerAuditProviderFamily({ providerId, agentType: type })}
+                brainModel={brainExecutionModel !== PEER_AUDIT_UNKNOWN_IDENTITY ? brainExecutionModel : undefined}
+                availableModels={advisoryCouncilModelOptions}
+                initialConfig={getAdvisoryCouncilConfigFromSession(transportConfig)}
+                disabled={saving}
+              />
+            )}
           </div>}
 
           {copyGlobalNotice && (

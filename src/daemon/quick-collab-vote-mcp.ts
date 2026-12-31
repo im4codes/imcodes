@@ -3,6 +3,7 @@
  * Quick-Collab structured group voting (`quick_collab_vote`).
  */
 
+import type { AdvisoryCouncilReviewKind } from '../../shared/advisory-council.js';
 import {
   QUICK_COLLAB_VOTE_ACTION,
   QUICK_COLLAB_VOTE_ACTIONS,
@@ -35,6 +36,10 @@ export interface QuickCollabVoteMcpInput {
   question?: string;
   options?: string[];
   visibility?: QuickCollabVoteVisibility;
+  reviewKind?: AdvisoryCouncilReviewKind;
+  decisionSummary?: string;
+  objectiveAnchor?: string;
+  timeoutSec?: number;
   threadId?: string;
   includeHost?: boolean;
   voteId?: string;
@@ -48,6 +53,10 @@ export async function clientQuickCollabVoteCreate(
     question: string;
     options: string[];
     visibility?: QuickCollabVoteVisibility;
+    reviewKind?: AdvisoryCouncilReviewKind;
+    decisionSummary?: string;
+    objectiveAnchor?: string;
+    timeoutSec?: number;
     threadId?: string;
     includeHost?: boolean;
   },
@@ -120,6 +129,10 @@ export async function executeQuickCollabVoteMcp(
       question: input.question,
       options: input.options,
       visibility: input.visibility,
+      reviewKind: input.reviewKind,
+      decisionSummary: input.decisionSummary,
+      objectiveAnchor: input.objectiveAnchor,
+      timeoutSec: input.timeoutSec,
     });
     if (!validated.ok) {
       throw new QuickCollabClientError('validation_failed', validated.message);
@@ -133,6 +146,10 @@ export async function executeQuickCollabVoteMcp(
         question: validated.question,
         options: validated.options,
         ...(input.visibility !== undefined && input.visibility !== null ? { visibility: validated.visibility } : {}),
+        ...(input.reviewKind !== undefined ? { reviewKind: validated.reviewKind } : {}),
+        ...(validated.decisionSummary ? { decisionSummary: validated.decisionSummary } : {}),
+        ...(validated.objectiveAnchor ? { objectiveAnchor: validated.objectiveAnchor } : {}),
+        ...(input.timeoutSec !== undefined ? { timeoutSec: validated.timeoutSec ?? undefined } : {}),
         ...(input.threadId ? { threadId: input.threadId } : {}),
         ...(input.includeHost !== undefined ? { includeHost: input.includeHost } : {}),
       },

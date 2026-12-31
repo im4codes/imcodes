@@ -112,6 +112,11 @@ export interface SessionDispatchMessageOptions {
    */
   messageOrigin?: ChatMessageOrigin;
   /**
+   * Optional internal source tag (e.g. `council_l1`) propagated across durable queue,
+   * append, and runtime turn completion/failure hooks without affecting user UI.
+   */
+  originSource?: string;
+  /**
    * Command mode (shared/send-command-mode.ts): `message` is already the exact
    * text to deliver. The target runtime delivers it without per-turn
    * memory/identity enrichment and never merges it with other queued text; a
@@ -454,6 +459,7 @@ export async function dispatchSessionMessage(
         ...(options.sharedActor ? { sharedActor: options.sharedActor } : {}),
         ...liveAuthorityFields(),
         ...(options.messageOrigin ? { messageOrigin: options.messageOrigin } : {}),
+        ...(options.originSource ? { originSource: options.originSource } : {}),
         ...(options.queueSupervisionReference ? { supervisionReference: options.queueSupervisionReference } : {}),
         ...(options.suppressTimeline ? { timelineCommitted: true } : {}),
         // Daemon-owned supervision traffic is persisted before delivery. Keep
@@ -503,6 +509,7 @@ export async function dispatchSessionMessage(
         ...(options.sharedActor ? { sharedActor: options.sharedActor } : {}),
         ...liveAuthorityFields(),
         ...(options.messageOrigin ? { messageOrigin: options.messageOrigin } : {}),
+        ...(options.originSource ? { originSource: options.originSource } : {}),
         ...(options.queueSupervisionReference ? { supervisionReference: options.queueSupervisionReference } : {}),
         ...(options.suppressTimeline ? { timelineCommitted: true } : {}),
         ...(deliveryMode === MEMORY_MCP_SEND_DELIVERY_MODES.APPEND
@@ -623,7 +630,7 @@ export async function dispatchSessionMessage(
           ...liveAuthorityFields(),
           ...originMetadata(options),
         })
-      : options.messageOrigin || options.command
+      : options.messageOrigin || options.command || options.originSource
       ? runtime.send(message, options.messageId, undefined, undefined, originMetadata(options))
       : runtime.send(message, options.messageId);
     if (result === 'sent' && !options.suppressTimeline) {
@@ -859,10 +866,11 @@ export function cancelQueuedPeerAuditMessage(targetSessionName: string, messageI
 }
 
 /** Per-message runtime metadata: the author of a non-human message and command mode. */
-function originMetadata(options: SessionDispatchMessageOptions): { messageOrigin?: ChatMessageOrigin; commandMode?: true } {
+function originMetadata(options: SessionDispatchMessageOptions): { messageOrigin?: ChatMessageOrigin; commandMode?: true; originSource?: string } {
   return {
     ...(options.messageOrigin ? { messageOrigin: options.messageOrigin } : {}),
     ...(options.command ? { commandMode: true as const } : {}),
+    ...(options.originSource ? { originSource: options.originSource } : {}),
   };
 }
 

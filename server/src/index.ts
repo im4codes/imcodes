@@ -173,7 +173,13 @@ import { onlyofficeRoutes } from './routes/onlyoffice.js';
 import { collabRoutes } from './routes/collab.js';
 import { COLLAB_API_PATH } from '../../shared/cross-server-collab.js';
 import { quickCollabRoutes, startQuickCollabFanInSweeper } from './routes/quick-collab.js';
-import { quickCollabVoteRoutes } from './routes/quick-collab-votes.js';
+import { ADVISORY_COUNCIL_API_PATH } from '../../shared/advisory-council.js';
+import { advisoryCouncilRoutes } from './routes/advisory-council.js';
+import {
+  quickCollabVoteRoutes,
+  startCouncilVoteTimeoutSweeper,
+  stopCouncilVoteTimeoutSweeper,
+} from './routes/quick-collab-votes.js';
 import { quickCollabApprovalRoutes } from './routes/quick-collab-approvals.js';
 import { QUICK_COLLAB_API_PATH } from '../../shared/quick-collab-agents.js';
 import { QUICK_COLLAB_VOTE_API_PATH } from '../../shared/quick-collab-votes.js';
@@ -1166,6 +1172,7 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
   app.route('/api', onlyofficeRoutes);
   app.route(COLLAB_API_PATH, collabRoutes);
   app.route(QUICK_COLLAB_VOTE_API_PATH, quickCollabVoteRoutes);
+  app.route(ADVISORY_COUNCIL_API_PATH, advisoryCouncilRoutes);
   app.route(QUICK_COLLAB_ADD_APPROVAL_API_PATH, quickCollabApprovalRoutes);
   app.route(QUICK_COLLAB_API_PATH, quickCollabRoutes);
   const cloudDocStorage = options.cloudDocStorage ?? new LocalCloudDocStorage(
@@ -2599,6 +2606,7 @@ async function main() {
   const stopAccountWatch = startAccountConnectionWatch(db, undefined, env);
   const stopSessionIdentityNotify = startSessionIdentityNotifyListener(db, env);
   const stopOrgUnitsNotify = startOrgUnitsNotifyListener(db, env);
+  startCouncilVoteTimeoutSweeper(db);
 
   // Graceful shutdown — terminate the embedding worker so it doesn't keep
   // the process alive after SIGTERM (k8s rolling restart, docker stop, etc).
@@ -2615,6 +2623,7 @@ async function main() {
     stopAccountWatch();
     stopSessionIdentityNotify();
     stopOrgUnitsNotify();
+    stopCouncilVoteTimeoutSweeper();
     await defaultPortForwardRouter.stopCluster();
     await WsBridge.stopRemoteDesktopIceUpdateCluster();
     await WsBridge.stopRemoteDesktopControlCluster();

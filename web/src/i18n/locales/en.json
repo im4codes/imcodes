@@ -7529,7 +7529,10 @@
     "identity": "Identity",
     "identity_title": "Edit session identity for @{{target}}",
     "identity_modal_title": "Session Identity · @{{target}}",
-    "mention_title": "Mention @{{target}} in message"
+    "mention_title": "Mention @{{target}} in message",
+    "error_all_and_council_conflict": "Cannot combine @all and @council in the same message.",
+    "error_empty_roster": "No quick-collab members are configured in this window.",
+    "tab_quick_collab": "Quick Collab"
   },
   "workReports": {
     "title": "Work Reports",
@@ -8929,6 +8932,182 @@
           }
         }
       }
+    }
+  },
+  "advisoryCouncil": {
+    "presets": {
+      "off": "Off (0)",
+      "lightweight_1": "Lightweight (1)",
+      "ops_infra_2": "Ops (2)",
+      "general_3": "General (3)",
+      "engineering_3": "Engineering (3)",
+      "product_growth_3": "Product & Growth (3)",
+      "executive_5": "Executive (5)"
+    },
+    "templates": {
+      "lightweight_1": {
+        "label": "Solo Challenger (1 Advisor)",
+        "description": "Single independent cross-vendor advisor for fast sanity checks."
+      },
+      "ops_infra_2": {
+        "label": "Ops & Reliability (2 Advisors)",
+        "description": "Balanced pair covering rollback safety and security boundaries."
+      },
+      "general_3": {
+        "label": "Balanced Council (3 Advisors)",
+        "description": "Tie-breaking triad for architecture, risk, and execution pragmatism."
+      },
+      "engineering_3": {
+        "label": "Engineering Triad (3 Advisors)",
+        "description": "Architecture, test/regression rigor, and compatibility readiness."
+      },
+      "product_growth_3": {
+        "label": "Product & UX (3 Advisors)",
+        "description": "User clarity, scope discipline, and trust/risk balance."
+      },
+      "executive_5": {
+        "label": "Executive Board (5 Advisors)",
+        "description": "Full 5-seat heterogeneous board for high-stakes decisions."
+      }
+    },
+    "roles": {
+      "devils_advocate": "Risk Challenger",
+      "reliability_ops": "Reliability Advisor",
+      "security_boundary": "Security Advisor",
+      "architect": "Architecture Advisor",
+      "risk_auditor": "Risk Advisor",
+      "pragmatist": "Execution Advisor",
+      "systems_architect": "Systems Architect",
+      "qa_verifier": "QA & Regression Advisor",
+      "compat_ops": "Compatibility Advisor",
+      "user_advocate": "User Advocate",
+      "scope_keeper": "Scope Advisor",
+      "risk_compliance": "Trust & Risk Advisor",
+      "strategy_chair": "Strategy Advisor",
+      "architecture_lead": "Architecture Advisor",
+      "security_compliance": "Security Advisor",
+      "reliability_sre": "Reliability Advisor",
+      "delivery_pragmatist": "Delivery Advisor"
+    },
+    "settings": {
+      "title": "Advisory Council",
+      "help": "Configure up to {{max}} independent advisors for cross-vendor blind review before high-stakes decisions.",
+      "seatCount": "{{count}}/{{max}} Advisors",
+      "presetsLabel": "Advisory Council presets",
+      "empty": "Advisory Council is off. Select a preset or add an advisor to enable reviews.",
+      "defaultRoleLabel": "Advisor {{index}}",
+      "roleLabelAria": "Advisor {{index}} role label",
+      "modelSelectAria": "Advisor {{index}} model",
+      "autoModel": "Auto (cross-vendor)",
+      "removeAdvisor": "Remove",
+      "removeAdvisorAria": "Remove {{label}}",
+      "addAdvisor": "+ Add Advisor",
+      "limitReached": "Limit reached ({{max}}/{{max}})",
+      "saveChanges": "Save",
+      "advancedTitle": "Advanced options",
+      "visibilityLabel": "Default visibility",
+      "visibilityBlind": "Blind (default)",
+      "visibilityPublic": "Public",
+      "timeoutLabel": "Review timeout ({{min}}-{{max}}s)",
+      "appliedNotice": "Advisory Council applied ({{count}} advisor(s)).",
+      "disabledNotice": "Advisory Council turned off.",
+      "savedNotice": "Advisory Council settings saved.",
+      "removedNotice": "Advisor removed.",
+      "advancedUnsupported": "Default values are shown read-only until server persistence is enabled."
+    },
+    "timeline": {
+      "inProgress": "Advisory Council reviewing {{voted}}/{{total}}",
+      "approved": "Advisory Council · {{voted}}/{{total}} approved",
+      "selfCorrected": "Advisory Council · Self-corrected ({{count}}/{{total}} flagged risk)",
+      "escalated": "Advisory Council · Split ({{voted}}/{{total}})",
+      "timeoutClosed": "Advisory Council · Timed out ({{voted}}/{{total}})",
+      "detailAria": "Advisory Council review details",
+      "noBallotsYet": "Waiting for advisor stances…",
+      "optionFallback": "Option {{index}}"
+    },
+    "banner": {
+      "title": "Advisory Council",
+      "tally": "{{voted}}/{{total}}",
+      "stanceWithText": "[{{alias}}] {{stance}}",
+      "stanceOption": "[{{alias}}] Option {{option}}",
+      "outcome": {
+        "approved": "Advisory Council · Approved",
+        "self_corrected": "Advisory Council · Self-corrected",
+        "escalated": "Advisory Council · Split — decision needed",
+        "timeout_closed": "Advisory Council · Timeout — decision needed"
+      }
+    },
+    "driftWatchdog": {
+      "title": "Background Drift Check",
+      "help": "Silently checks alignment after compaction, milestones, or repeated failures. Stays quiet when everything is on track.",
+      "modes": {
+        "auto": "Auto",
+        "on": "On",
+        "off": "Off"
+      },
+      "sources": {
+        "org_default_on": "Org default: On",
+        "personal_default_off": "Personal default: Off",
+        "explicit_on": "Manually On",
+        "explicit_off": "Manually Off",
+        "no_advisors": "No advisors"
+      }
+    },
+    "driftAlert": {
+      "activePill": "Drift alert · {{category}}",
+      "ackedPill": "Alert acknowledged · {{category}}",
+      "fromAdvisor": "Flagged by {{advisor}}",
+      "acknowledge": "Acknowledge",
+      "acknowledged": "Acknowledged",
+      "ackFailed": "Failed to acknowledge alert. Please try again.",
+      "classes": {
+        "goal_drift": "Goal drift",
+        "redline_violation": "Rule violation",
+        "retry_loop": "Retry loop",
+        "scope_creep": "Scope creep"
+      }
+    },
+    "errors": {
+      "generic": "Could not update Advisory Council settings. Please try again.",
+      "advisory_council_invalid_request": "Invalid Advisory Council configuration.",
+      "advisory_council_scope_forbidden": "Advisory Council can only be configured on main sessions.",
+      "advisory_council_not_found": "Target session not found.",
+      "advisory_council_limit_exceeded": "Advisory Council supports at most 5 advisors.",
+      "advisory_council_template_not_found": "Selected preset was not found.",
+      "advisory_council_daemon_offline": "Target machine is offline.",
+      "advisory_council_timeout": "Advisory Council update timed out.",
+      "advisory_council_internal_error": "Internal error updating Advisory Council."
+    },
+    "picker_section_title": "Advisory Council",
+    "picker_strip_aria": "Advisory Council members",
+    "broadcast_label": "council",
+    "broadcast_chip": "@{{label}} ({{count}})",
+    "broadcast_capsule_title": "Broadcast to all Advisory Council members",
+    "member_badge": "Advisor",
+    "error_empty_council": "No active Advisory Council advisors are configured.",
+    "modal": {
+      "tabLabel": "Advisory Council",
+      "quickActionsTitle": "Quick actions",
+      "currentSection": "Current advisors",
+      "empty": "No advisors yet. Pick a preset above or adopt an existing sub-session below.",
+      "advisorBadge": "Advisor",
+      "adoptedBadge": "Adopted",
+      "detachButton": "Detach from Council",
+      "adoptSection": "Add from existing sub-sessions",
+      "adoptHint": "Adopting auto-pins the sub-session so Task Pairs and execution pools skip it. Detaching unpins it without stopping the session.",
+      "adoptSearchPlaceholder": "Search sub-sessions...",
+      "adoptEmpty": "No available sub-sessions to adopt.",
+      "adoptButton": "Add to Council",
+      "inOpenPairBadge": "In open task",
+      "inOpenPairHint": "Wait until the active task finishes before adding this sub-session to the Council.",
+      "daemonOffline": "Daemon is offline; existing sub-sessions cannot be loaded right now.",
+      "adoptedNotice": "Added {{name}} to Advisory Council (pinned, excluded from Task Pairs).",
+      "detachedNotice": "Removed {{name}} from Advisory Council (unpinned, returned to ordinary sub-sessions).",
+      "errorInOpenPair": "This sub-session is busy in an open task and cannot join Advisory Council.",
+      "errorAlreadyAdvisor": "This sub-session is already in Advisory Council.",
+      "errorMaxReached": "Advisory Council has reached the limit of {{max}} advisors.",
+      "errorInvalidSubSession": "Only active sub-sessions belonging to this main session can join Advisory Council.",
+      "errorGeneric": "Advisory Council operation failed."
     }
   }
 }

@@ -78,6 +78,7 @@ import {
 import { cloneExtraPreservingSymbols, readAbortSignalSafely, registerMcpToolDiscovery } from './mcp-tool-discovery.js';
 import { createRemoteMcpExtensionsClient, type RemoteMcpExtensionsClient } from './mcp-extensions-client.js';
 import { isMemoryScope, validateMemoryScopeIdentity } from '../../shared/memory-scope.js';
+import { ADVISORY_COUNCIL_HOOK_PATH } from '../../shared/advisory-council.js';
 import type { ContextNamespace } from '../../shared/context-types.js';
 import {
   MEMORY_MCP_SEND_DELIVERY_MODES,
@@ -1224,6 +1225,23 @@ export function mergeDefaultToolDeps(
       } catch (hookError) {
         if (hookError instanceof Error && ((hookError as { statusCode?: number }).statusCode === 404 || /status 404\b/u.test(hookError.message))) {
           throw new Error('this daemon does not support session_pin; upgrade the daemon');
+        }
+        throw hookError;
+      }
+    }),
+    manageAdvisoryCouncil: toolDeps.manageAdvisoryCouncil ?? (async (request) => {
+      const port = await resolveHookPort();
+      if (!port) throw new Error('daemon advisory council control is unavailable');
+      if (!caller.sessionName) throw new Error('advisory_council_manage requires a scoped caller');
+      try {
+        const response = await postHookSend(port, {
+          from: caller.sessionName,
+          ...request,
+        }, ADVISORY_COUNCIL_HOOK_PATH, caller.sessionName, undefined, false, resolveBridgeEnv());
+        return response as unknown as import('./advisory-council-provision.js').AdvisoryCouncilManageResult;
+      } catch (hookError) {
+        if (hookError instanceof Error && ((hookError as { statusCode?: number }).statusCode === 404 || /status 404\b/u.test(hookError.message))) {
+          throw new Error('this daemon does not support advisory_council_manage; upgrade the daemon');
         }
         throw hookError;
       }

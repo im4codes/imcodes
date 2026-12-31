@@ -46,6 +46,15 @@ import {
   ensureSameProjectMainQuickCollabAgents,
   removeQuickCollabAgentWithDismissal,
 } from './quick-collab-auto-sync.js';
+import { ADVISORY_COUNCIL_REVIEW_KIND } from '../../../shared/advisory-council.js';
+import {
+  QUICK_COLLAB_COUNCIL_CORRELATION_PREFIX,
+  filterOutHostAdvisorRows,
+  isCouncilContextRow,
+  isCouncilMessageRow,
+  loadHostAdvisorSessionKeys,
+  loadLiveCouncilTargetsForHost,
+} from './quick-collab-council.js';
 import { resolveEffectivePresenceState } from '../util/presence-route.js';
 import logger from '../util/logger.js';
 import { WsBridge } from '../ws/bridge.js';
@@ -63,6 +72,7 @@ import {
   QUICK_COLLAB_THREAD_STATUS,
   QUICK_COLLAB_WS_MSG,
   buildQuickCollabComposerReference,
+  buildQuickCollabCouncilComposerReference,
   buildQuickCollabDefaultName,
   clampUtf8Chars,
   extractQuickCollabSubSessionId,
@@ -1261,6 +1271,7 @@ function buildDeliverPayloadFromRow(
     roster?: QuickCollabRosterMember[];
     recentContext?: QuickCollabRecentContextItem[];
     isAll?: boolean;
+    isCouncil?: boolean;
     coveredReplyMessageIds?: string[];
     coveredOutboundCorrelationIds?: string[];
   },
@@ -1275,6 +1286,7 @@ function buildDeliverPayloadFromRow(
     ...(row.batch_id ? { batchId: row.batch_id } : {}),
     ...(row.wake_host_on_reply ? { wakeHostOnReply: true } : {}),
     ...(extras?.isAll ? { isAll: true } : {}),
+    ...(extras?.isCouncil ? { isCouncil: true } : {}),
     ...(isWakeup ? { isWakeup: true } : {}),
     ...(turnSeq && turnSeq >= 1 ? { turnSeq } : {}),
     originServerId: row.origin_server_id,
@@ -1335,7 +1347,7 @@ async function loadThreadContext(
   db: Database,
   row: QuickCollabMessageRow,
   now: number,
-  options?: { targetServerName?: string | null },
+  options?: { targetServerName?: string | null; isCouncil?: boolean },
 ): Promise<{
   thread: QuickCollabThreadRow | null;
   hostLabel: string;
@@ -1362,16 +1374,7 @@ async function loadThreadContext(
   );
   const hostLabel = hostAuth.ok ? hostAuth.info.defaultName : thread.host_session_key;
   const hostServerName = hostAuth.ok ? hostAuth.info.access.server.name : thread.host_server_id;
-  const agentRows = await db.query<QuickCollabAgentRow>(
-    `SELECT *
-       FROM quick_collab_agents
-      WHERE user_id = $1
-        AND host_server_id = $2
-        AND host_session_key = $3
-      ORDER BY sort_order ASC, created_at ASC`,
-    [thread.user_id, thread.host_server_id, thread.host_session_key],
-  );
-  const enriched = await enrichQuickCollabAgents(db, thread.user_id, agentRows, now);
+  const isCouncilCtx = options?.isCouncil === true || await isCouncilMessageRow(db, row);
   const roster: QuickCollabRosterMember[] = [
     {
       serverId: thread.host_server_id,
@@ -1383,17 +1386,43 @@ async function loadThreadContext(
       alias: hostLabel,
       isHost: true,
     },
-    ...enriched
-      .filter((a) => !a.missing)
-      .map((a) => ({
+  ];
+  if (isCouncilCtx) {
+    const liveCouncil = await loadLiveCouncilTargetsForHost(db, thread.host_server_id, thread.host_session_key);
+    for (const member of liveCouncil) {
+      roster.push({
+        serverId: member.serverId,
+        serverName: hostServerName,
+        sessionKey: member.sessionKey,
+        kind: QUICK_COLLAB_TARGET_KINDS.SUB,
+        alias: member.alias,
+        online: true,
+      });
+    }
+  } else {
+    const agentRows = await db.query<QuickCollabAgentRow>(
+      `SELECT *
+         FROM quick_collab_agents
+        WHERE user_id = $1
+          AND host_server_id = $2
+          AND host_session_key = $3
+        ORDER BY sort_order ASC, created_at ASC`,
+      [thread.user_id, thread.host_server_id, thread.host_session_key],
+    );
+    const nonAdvisorRows = await filterOutHostAdvisorRows(db, thread.host_server_id, thread.host_session_key, agentRows);
+    const enriched = await enrichQuickCollabAgents(db, thread.user_id, nonAdvisorRows, now);
+    for (const a of enriched) {
+      if (a.missing) continue;
+      roster.push({
         serverId: a.targetServerId,
         serverName: a.serverName,
         sessionKey: a.targetSessionKey,
         kind: a.targetKind,
         alias: a.effectiveAlias,
         online: a.online,
-      })),
-  ];
+      });
+    }
+  }
   if (!roster.some((m) => m.serverId === row.target_server_id && m.sessionKey === row.target_session_key)) {
     roster.push({
       serverId: row.target_server_id,
@@ -1406,6 +1435,9 @@ async function loadThreadContext(
     });
   }
 
+  // Fetch a bounded window larger than RECENT_CONTEXT_LIMIT so same-domain
+  // messages remain visible even if the thread also carries other-domain turns.
+  const fetchLimit = Math.max(QUICK_COLLAB_LIMITS.RECENT_CONTEXT_LIMIT * 4, 40);
   const recentRows = await db.query<QuickCollabMessageRow>(
     `SELECT *
        FROM quick_collab_messages
@@ -1413,7 +1445,7 @@ async function loadThreadContext(
         AND id <> $2
       ORDER BY created_at DESC
       LIMIT $3`,
-    [thread.thread_id, row.id, QUICK_COLLAB_LIMITS.RECENT_CONTEXT_LIMIT],
+    [thread.thread_id, row.id, fetchLimit],
   );
   // Exclude same-correlation sibling rows (prevents @all duplicates & live vote ballot leaks).
   const candidateRows = recentRows.filter(
@@ -1430,13 +1462,15 @@ async function loadThreadContext(
     }
   }
   const openVoteIds = new Set<string>();
+  const councilVoteIds = new Set<string>();
   if (referencedVoteIds.size > 0) {
-    const statusRows = await db.query<{ id: string; status: string }>(
-      `SELECT id, status FROM quick_collab_votes WHERE id = ANY($1::text[])`,
+    const statusRows = await db.query<{ id: string; status: string; review_kind?: string | null }>(
+      `SELECT id, status, review_kind FROM quick_collab_votes WHERE id = ANY($1::text[])`,
       [[...referencedVoteIds]],
     );
     for (const sr of statusRows) {
       if (sr.status === QUICK_COLLAB_VOTE_STATUS.OPEN) openVoteIds.add(sr.id);
+      if (sr.review_kind === ADVISORY_COUNCIL_REVIEW_KIND.COUNCIL) councilVoteIds.add(sr.id);
     }
   }
   const openVoteCorrIds = new Set<string>();
@@ -1447,6 +1481,9 @@ async function loadThreadContext(
   const recentContext: QuickCollabRecentContextItem[] = [];
   for (let i = candidateRows.length - 1; i >= 0; i -= 1) {
     const r = candidateRows[i]!;
+    // Strictly isolate recentContext between Advisory Council and Quick-Collab
+    // domains even when both reuse the same active threadId.
+    if (isCouncilContextRow(r, councilVoteIds) !== isCouncilCtx) continue;
     const vid = rowVoteIdMap.get(r.id);
     if ((vid && openVoteIds.has(vid)) || (r.correlation_id && openVoteCorrIds.has(r.correlation_id))) continue;
     if (r.reply_text && r.reply_text.trim()) {
@@ -1476,7 +1513,7 @@ export async function deliverQuickCollabMessageOnPod(
   messageId: string,
   targetServerId: string,
   now = runtimeDeps.now(),
-  options?: { isAll?: boolean },
+  options?: { isAll?: boolean; isCouncil?: boolean },
 ): Promise<boolean> {
   const bridge = runtimeDeps.getBridge(targetServerId);
   if (!bridge.isDaemonConnected()) return false;
@@ -1514,8 +1551,10 @@ export async function deliverQuickCollabMessageOnPod(
     );
     return false;
   }
+  const isCouncilDelivery = options?.isCouncil === true || await isCouncilMessageRow(db, row);
   const threadCtx = await loadThreadContext(db, row, now, {
     targetServerName: targetAuth.info.access.server.name,
+    isCouncil: isCouncilDelivery,
   });
   if (threadCtx.thread && threadCtx.thread.status === QUICK_COLLAB_THREAD_STATUS.CLOSED) {
     await db.execute(
@@ -1541,7 +1580,8 @@ export async function deliverQuickCollabMessageOnPod(
       } : {}),
       roster: threadCtx.roster,
       recentContext: threadCtx.recentContext,
-      isAll: options?.isAll,
+      isAll: isCouncilDelivery ? false : options?.isAll,
+      isCouncil: isCouncilDelivery || undefined,
       ...coverage,
     }),
   };
@@ -2297,15 +2337,16 @@ async function countWindowAgents(
   hostServerId: string,
   hostSessionKey: string,
 ): Promise<number> {
-  const row = await db.queryOne<{ cnt: number | string }>(
-    `SELECT COUNT(*) AS cnt
+  const rows = await db.query<{ target_server_id: string; target_session_key: string }>(
+    `SELECT target_server_id, target_session_key
        FROM quick_collab_agents
       WHERE user_id = $1
         AND host_server_id = $2
         AND host_session_key = $3`,
     [userId, hostServerId, hostSessionKey],
   );
-  return toNum(row?.cnt);
+  const filtered = await filterOutHostAdvisorRows(db, hostServerId, hostSessionKey, rows);
+  return filtered.length;
 }
 
 export async function broadcastQuickCollabAgentsUpdated(
@@ -2350,6 +2391,7 @@ async function buildCandidatesForWindow(
     [userId, hostServerId, hostSessionKey],
   );
   const existingSet = new Set(existingRows.map((r) => `${r.target_server_id}\0${r.target_session_key}`));
+  const hostAdvisorKeys = await loadHostAdvisorSessionKeys(db, hostServerId, hostSessionKey);
 
   const accesses = await listAuthorizedQuickCollabServersForUser(db, userId, now);
   const currentSubs: QuickCollabCandidateSession[] = [];
@@ -2430,6 +2472,8 @@ async function buildCandidatesForWindow(
     for (const sub of subs) {
       const sessionKey = `${SUBSESSION_NAME_PREFIX}${sub.id}`;
       if (server.id === hostServerId && sessionKey === hostSessionKey) continue;
+      // Keep the host Brain's Advisory Council advisors out of Quick-Collab candidates.
+      if (server.id === hostServerId && hostAdvisorKeys.has(`${server.id}\0${sessionKey}`)) continue;
       const resolvedSub = await resolveQuickCollabSubSessionAccess(db, {
         access,
         userId,
@@ -2590,7 +2634,8 @@ quickCollabRoutes.get('/agents', requireAuth(), async (c) => {
       ORDER BY sort_order ASC, created_at ASC`,
     [userId, hostServerId, hostSessionKey],
   );
-  const agents = await enrichQuickCollabAgents(c.env.DB, userId, rows, now);
+  const nonAdvisorRows = await filterOutHostAdvisorRows(c.env.DB, hostServerId, hostSessionKey, rows);
+  const agents = await enrichQuickCollabAgents(c.env.DB, userId, nonAdvisorRows, now);
   return c.json({ agents });
 });
 
@@ -2741,6 +2786,7 @@ export async function executeQuickCollabSendBatch(
     rawDisplayText?: string;
     rawTargets?: unknown[];
     all?: boolean;
+    council?: boolean;
     wakeHostOnReply?: boolean;
     requestedThreadId?: string;
     now: number;
@@ -2768,11 +2814,20 @@ export async function executeQuickCollabSendBatch(
     rawDisplayText,
     rawTargets,
     all,
+    council,
     wakeHostOnReply,
     requestedThreadId,
     now,
     beforeInsertMessages,
   } = input;
+  if (all && council) {
+    return {
+      ok: false,
+      status: 400,
+      error: QUICK_COLLAB_ERRORS.INVALID_REQUEST,
+      message: 'Cannot set both all and council',
+    };
+  }
   if (!messageBody) {
     return { ok: false, status: 400, error: QUICK_COLLAB_ERRORS.INVALID_REQUEST, message: 'Message body is required' };
   }
@@ -2812,8 +2867,38 @@ export async function executeQuickCollabSendBatch(
   const seenTargets = new Set<string>();
   const resolvedTargets: Array<{ info: AuthorizedTargetInfo; alias: string }> = [];
 
-  const hasBoundAllSnapshot = all && Array.isArray(rawTargets) && rawTargets.length > 0;
-  if (all && !hasBoundAllSnapshot) {
+  const hasBoundAllSnapshot = Boolean(all && !council && Array.isArray(rawTargets) && rawTargets.length > 0);
+  if (council) {
+    const liveCouncil = await loadLiveCouncilTargetsForHost(db, hostServerId, hostSessionKey);
+    const liveCouncilByKey = new Map(liveCouncil.map((m) => [`${m.serverId}\0${m.sessionKey}`, m]));
+    const selectedCouncil = Array.isArray(rawTargets) && rawTargets.length > 0
+      ? rawTargets
+          .map((item) => {
+            if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+            const obj = item as Record<string, unknown>;
+            const sId = typeof obj.serverId === 'string' ? obj.serverId.trim() : '';
+            const sKey = typeof obj.sessionKey === 'string' ? obj.sessionKey.trim() : '';
+            return liveCouncilByKey.get(`${sId}\0${sKey}`) ?? null;
+          })
+          .filter((m): m is NonNullable<typeof m> => m !== null)
+      : liveCouncil;
+    for (const member of selectedCouncil) {
+      const dedup = `${member.serverId}\0${member.sessionKey}`;
+      if (seenTargets.has(dedup)) continue;
+      const tAuth = await authorizeQuickCollabSession(db, userId, member.serverId, member.sessionKey, now);
+      if (!tAuth.ok) continue;
+      seenTargets.add(dedup);
+      resolvedTargets.push({ info: tAuth.info, alias: member.alias });
+    }
+    if (resolvedTargets.length === 0) {
+      return {
+        ok: false,
+        status: 400,
+        error: QUICK_COLLAB_ERRORS.TARGET_NOT_FOUND,
+        message: 'No active Advisory Council members configured in this window',
+      };
+    }
+  } else if (all && !hasBoundAllSnapshot) {
     const agentRows = await db.query<QuickCollabAgentRow>(
       `SELECT *
          FROM quick_collab_agents
@@ -2824,7 +2909,8 @@ export async function executeQuickCollabSendBatch(
         LIMIT $4`,
       [userId, hostServerId, hostSessionKey, QUICK_COLLAB_LIMITS.MAX_TARGETS_PER_SEND],
     );
-    const enriched = await enrichQuickCollabAgents(db, userId, agentRows, now);
+    const nonAdvisorRows = await filterOutHostAdvisorRows(db, hostServerId, hostSessionKey, agentRows);
+    const enriched = await enrichQuickCollabAgents(db, userId, nonAdvisorRows, now);
     for (const member of enriched) {
       if (member.missing) continue;
       const dedup = `${member.targetServerId}\0${member.targetSessionKey}`;
@@ -2844,6 +2930,9 @@ export async function executeQuickCollabSendBatch(
     }
   } else {
     const targetsInput = Array.isArray(rawTargets) ? rawTargets : [];
+    const advisorKeysForAllFilter = hasBoundAllSnapshot
+      ? await loadHostAdvisorSessionKeys(db, hostServerId, hostSessionKey)
+      : null;
     if (targetsInput.length === 0 || targetsInput.length > QUICK_COLLAB_LIMITS.MAX_TARGETS_PER_SEND) {
       return {
         ok: false,
@@ -2860,6 +2949,8 @@ export async function executeQuickCollabSendBatch(
       const tServerId = typeof obj.serverId === 'string' ? obj.serverId.trim() : '';
       const tSessionKey = typeof obj.sessionKey === 'string' ? obj.sessionKey.trim() : '';
       const dedup = `${tServerId}\0${tSessionKey}`;
+      // Never let a stale cached @all snapshot deliver to a host Advisory Council advisor.
+      if (advisorKeysForAllFilter && advisorKeysForAllFilter.has(dedup)) continue;
       if (seenTargets.has(dedup)) continue;
       seenTargets.add(dedup);
       const tAuth = await authorizeQuickCollabSession(db, userId, tServerId, tSessionKey, now);
@@ -2874,6 +2965,14 @@ export async function executeQuickCollabSendBatch(
       }
       const alias = sanitizeQuickCollabAlias(obj.alias) ?? tAuth.info.defaultName;
       resolvedTargets.push({ info: tAuth.info, alias });
+    }
+    if (resolvedTargets.length === 0) {
+      return {
+        ok: false,
+        status: 400,
+        error: QUICK_COLLAB_ERRORS.TARGET_NOT_FOUND,
+        message: 'No active quick-collab members found in this window roster',
+      };
     }
   }
 
@@ -2896,9 +2995,13 @@ export async function executeQuickCollabSendBatch(
 
   const canonicalDisplayText = rawDisplayText && rawDisplayText.includes('@(')
     ? rawDisplayText
-    : `${resolvedTargets.map((t) => buildQuickCollabComposerReference(t.info.access.server.id, t.info.sessionKey, t.alias)).join(' ')} ${messageBody}`.trim();
+    : council
+      ? `${buildQuickCollabCouncilComposerReference()} ${messageBody}`.trim()
+      : `${resolvedTargets.map((t) => buildQuickCollabComposerReference(t.info.access.server.id, t.info.sessionKey, t.alias)).join(' ')} ${messageBody}`.trim();
 
-  const correlationId = `qcc_${randomUUID()}`;
+  const correlationId = council
+    ? `${QUICK_COLLAB_COUNCIL_CORRELATION_PREFIX}${randomUUID()}`
+    : `qcc_${randomUUID()}`;
   const shouldFanIn = Boolean(wakeHostOnReply);
   const batchId = shouldFanIn ? `qcb_${randomUUID()}` : undefined;
   const expiresAt = now + QUICK_COLLAB_LIMITS.OFFLINE_TTL_MS;
@@ -3002,7 +3105,10 @@ export async function executeQuickCollabSendBatch(
   // Phase B: dispatch all committed rows concurrently (bounded concurrency).
   await runWithConcurrency(insertedBatch, QUICK_COLLAB_LIMITS.DISPATCH_CONCURRENCY, async ({ messageId, info, alias }, idx) => {
     let status: QuickCollabSendStatus = QUICK_COLLAB_SEND_STATUS.QUEUED;
-    const localSent = await deliverQuickCollabMessageOnPod(db, messageId, info.access.server.id, now, { isAll: Boolean(all) });
+    const localSent = await deliverQuickCollabMessageOnPod(db, messageId, info.access.server.id, now, {
+      isAll: Boolean(all && !council),
+      isCouncil: Boolean(council),
+    });
     if (localSent) {
       status = QUICK_COLLAB_SEND_STATUS.DELIVERED;
     } else if (await resolveServerOnline(info.access.server, now)) {
@@ -3040,7 +3146,8 @@ export async function executeQuickCollabSendBatch(
       correlationId,
       threadId: thread.thread_id,
       ...(batchId ? { batchId } : {}),
-      ...(all ? { isAll: true } : {}),
+      ...(all && !council ? { isAll: true } : {}),
+      ...(council ? { isCouncil: true } : {}),
       ...(shouldFanIn ? { wakeHostOnReply: true } : {}),
       originServerId: hostServerId,
       originSessionKey: hostSessionKey,
@@ -3070,7 +3177,8 @@ export async function executeQuickCollabSendBatch(
       correlationId,
       threadId: thread.thread_id,
       ...(batchId ? { batchId } : {}),
-      ...(all ? { isAll: true } : {}),
+      ...(all && !council ? { isAll: true } : {}),
+      ...(council ? { isCouncil: true } : {}),
       ...(shouldFanIn ? { wakeHostOnReply: true } : {}),
       results,
     },
@@ -3090,6 +3198,10 @@ quickCollabRoutes.post('/send', requireAuth(), async (c) => {
     ? body.displayText.trim()
     : undefined;
   const all = body.all === true;
+  const council = body.council === true;
+  if (all && council) {
+    return c.json({ error: QUICK_COLLAB_ERRORS.INVALID_REQUEST, message: 'Cannot set both all and council' }, 400);
+  }
   const wakeHostOnReply = body.wakeHostOnReply !== false;
   const requestedThreadId = typeof body.threadId === 'string' && body.threadId.trim() ? body.threadId.trim() : undefined;
   const rawTargets = Array.isArray(body.targets) ? body.targets : undefined;
@@ -3108,6 +3220,7 @@ quickCollabRoutes.post('/send', requireAuth(), async (c) => {
     rawDisplayText,
     rawTargets,
     all,
+    council,
     wakeHostOnReply,
     requestedThreadId,
     now: runtimeDeps.now(),
@@ -4079,7 +4192,8 @@ quickCollabRoutes.post('/mcp/list', async (c) => {
       ORDER BY sort_order ASC, created_at ASC`,
     [resolved.actingUserId, resolved.serverId, resolved.hostSessionKey],
   );
-  const agents = await enrichQuickCollabAgents(c.env.DB, resolved.actingUserId, rows, resolved.now);
+  const nonAdvisorRows = await filterOutHostAdvisorRows(c.env.DB, resolved.serverId, resolved.hostSessionKey, rows);
+  const agents = await enrichQuickCollabAgents(c.env.DB, resolved.actingUserId, nonAdvisorRows, resolved.now);
   const includeCandidates = body?.includeCandidates === true;
   if (!includeCandidates) {
     return c.json({ agents });
@@ -4360,6 +4474,7 @@ quickCollabRoutes.post('/mcp/send', async (c) => {
   }
 
   const all = body.all === true;
+  const council = body.council === true;
   const wakeHostOnReply = body.wakeHostOnReply !== false;
   const messageBody = typeof body.message === 'string' ? body.message.trim() : '';
   const targetSessionKey = typeof body.targetSessionKey === 'string' ? body.targetSessionKey.trim() : '';
@@ -4371,11 +4486,14 @@ quickCollabRoutes.post('/mcp/send', async (c) => {
   if (!messageBody) {
     return c.json({ error: QUICK_COLLAB_ERRORS.INVALID_REQUEST, message: 'message is required' }, 400);
   }
-  if (!all && !targetSessionKey) {
-    return c.json({ error: QUICK_COLLAB_ERRORS.INVALID_REQUEST, message: 'targetSessionKey is required unless all=true' }, 400);
+  if (all && council) {
+    return c.json({ error: QUICK_COLLAB_ERRORS.INVALID_REQUEST, message: 'Cannot set both all and council' }, 400);
+  }
+  if (!all && !council && !targetSessionKey) {
+    return c.json({ error: QUICK_COLLAB_ERRORS.INVALID_REQUEST, message: 'targetSessionKey is required unless all=true or council=true' }, 400);
   }
 
-  const rawSnapshotTargets = all && Array.isArray(body.targets) && body.targets.length > 0 ? body.targets : undefined;
+  const rawSnapshotTargets = all && !council && Array.isArray(body.targets) && body.targets.length > 0 ? body.targets : undefined;
   const normalizedOriginAttachments = normalizeOriginAttachmentsInput(body.originAttachments);
   if (!normalizedOriginAttachments.ok) {
     return c.json({ error: QUICK_COLLAB_ERRORS.INVALID_REQUEST, message: normalizedOriginAttachments.message }, 400);
@@ -4388,11 +4506,14 @@ quickCollabRoutes.post('/mcp/send', async (c) => {
     bodyByServer: body.bodyByServer,
     originAttachments: normalizedOriginAttachments.value,
     all,
+    council,
     wakeHostOnReply,
     requestedThreadId,
-    rawTargets: all
-      ? rawSnapshotTargets
-      : [{ serverId: targetServerId, sessionKey: targetSessionKey, ...(alias ? { alias } : {}) }],
+    rawTargets: council
+      ? undefined
+      : all
+        ? rawSnapshotTargets
+        : [{ serverId: targetServerId, sessionKey: targetSessionKey, ...(alias ? { alias } : {}) }],
     now: resolved.now,
   });
   if (!outcome.ok) {

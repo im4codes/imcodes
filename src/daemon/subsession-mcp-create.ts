@@ -23,6 +23,12 @@ import {
   normalizeSessionLabelInput,
   type SessionCreateResult,
 } from '../../shared/session-mcp-control.js';
+import {
+  ADVISORY_COUNCIL_MAX_ADVISORS,
+  isAdvisoryAdvisorSubSession,
+  patchTransportConfigAdvisor,
+  type AdvisoryAdvisorMetadata,
+} from '../../shared/advisory-council.js';
 import { TASK_PAIR_AUTO_CREATED_SESSION_MAX_PER_PROJECT } from '../../shared/task-pair.js';
 import {
   isKnownTestProjectDir,
@@ -60,6 +66,7 @@ const CLEANUP_RETRY_DELAYS_MS = [1_000, 5_000, 15_000, 60_000] as const;
 
 // Track concurrent in-flight creations per project so parallel calls cannot exceed the cap.
 const inFlightBySessionName = new Map<string, string>();
+const inFlightAdvisorByParent = new Map<string, Set<string>>();
 // Track failed rollbacks keyed strictly by the created sessionName so retries clean only that record.
 const pendingCleanupBySessionName = new Map<string, PendingSubSessionCleanup>();
 // Single-flight dedup so concurrent background/create retries never double-stop or race.
@@ -77,6 +84,9 @@ function clearPendingCleanupTimer(sessionName: string): void {
 function countProjectSubSessions(projectName: string, sessions: readonly SessionRecord[]): number {
   const names = new Set<string>();
   for (const s of sessions) {
+    // Pinned Advisory Council advisors use a dedicated per-Brain allowance (<= 5)
+    // and must NOT consume the 30-session ordinary pool cap.
+    if (isAdvisoryAdvisorSubSession(s)) continue;
     if (s.projectName === projectName && isSubSessionRecord(s) && s.state !== 'stopped') {
       names.add(s.name);
     }
@@ -86,6 +96,24 @@ function countProjectSubSessions(projectName: string, sessions: readonly Session
   }
   for (const [name, entry] of pendingCleanupBySessionName) {
     if (entry.projectName === projectName) names.add(name);
+  }
+  return names.size;
+}
+
+function countParentAdvisors(parentBrainSession: string, sessions: readonly SessionRecord[]): number {
+  const names = new Set<string>();
+  for (const s of sessions) {
+    if (
+      s.parentSession === parentBrainSession
+      && s.state !== 'stopped'
+      && isAdvisoryAdvisorSubSession(s)
+    ) {
+      names.add(s.name);
+    }
+  }
+  const inFlight = inFlightAdvisorByParent.get(parentBrainSession);
+  if (inFlight) {
+    for (const name of inFlight) names.add(name);
   }
   return names.size;
 }
@@ -111,6 +139,7 @@ export interface CreateSubSessionFromMcpInput {
   effort?: string;
   pin?: boolean;
   identity?: string;
+  advisorMetadata?: AdvisoryAdvisorMetadata;
   targetServer?: string;
   targetServerId?: string;
 }
@@ -118,6 +147,8 @@ export interface CreateSubSessionFromMcpInput {
 export interface CreateSubSessionFromMcpDeps {
   getSession?: (name: string) => SessionRecord | null | undefined;
   listSessions?: () => SessionRecord[];
+  upsertSession?: (record: SessionRecord) => void;
+  persistSession?: (record: SessionRecord, name: string) => void;
   resolveServerId?: () => Promise<string>;
   startSubSession?: (sub: SubSessionRecord) => Promise<void>;
   stopSubSession?: (sessionName: string, link: unknown) => Promise<{ ok: boolean; failed?: Array<{ sessionName?: string; message?: string }> }>;
@@ -350,7 +381,7 @@ export async function createSubSessionFromMcp(
       message: 'pin must be a boolean',
     };
   }
-  const pinned = input.pin !== false;
+  const pinned = input.advisorMetadata ? true : input.pin !== false;
 
   let trimmedIdentity: string | undefined;
   if (input.identity !== undefined) {
@@ -439,13 +470,25 @@ export async function createSubSessionFromMcp(
   // Reclaim any recovered transient rollbacks for this project before checking capacity.
   await retryPendingSubSessionCleanups(deps, { projectName: caller.projectName });
 
-  const currentCount = countProjectSubSessions(caller.projectName, listAll());
-  if (currentCount >= maxPerProject) {
-    return {
-      ok: false,
-      error: SESSION_CREATE_ERROR.INVALID_REQUEST,
-      message: `Sub-session limit reached for project "${caller.projectName}" (${currentCount}/${maxPerProject}). Close unused sub-sessions with session_close first.`,
-    };
+  const allSessions = listAll();
+  if (input.advisorMetadata) {
+    const advisorCount = countParentAdvisors(caller.name, allSessions);
+    if (advisorCount >= ADVISORY_COUNCIL_MAX_ADVISORS) {
+      return {
+        ok: false,
+        error: SESSION_CREATE_ERROR.INVALID_REQUEST,
+        message: `Advisory Council advisor limit reached for "${caller.name}" (${advisorCount}/${ADVISORY_COUNCIL_MAX_ADVISORS}). Remove an advisor slot first.`,
+      };
+    }
+  } else {
+    const currentCount = countProjectSubSessions(caller.projectName, allSessions);
+    if (currentCount >= maxPerProject) {
+      return {
+        ok: false,
+        error: SESSION_CREATE_ERROR.INVALID_REQUEST,
+        message: `Sub-session limit reached for project "${caller.projectName}" (${currentCount}/${maxPerProject}). Close unused sub-sessions with session_close first.`,
+      };
+    }
   }
 
   let id: string;
@@ -477,7 +520,16 @@ export async function createSubSessionFromMcp(
 
   const model = typeof input.model === 'string' && input.model.trim() ? input.model.trim() : undefined;
   const link = getLink();
-  inFlightBySessionName.set(sessionName, caller.projectName);
+  if (input.advisorMetadata) {
+    let set = inFlightAdvisorByParent.get(caller.name);
+    if (!set) {
+      set = new Set<string>();
+      inFlightAdvisorByParent.set(caller.name, set);
+    }
+    set.add(sessionName);
+  } else {
+    inFlightBySessionName.set(sessionName, caller.projectName);
+  }
   let wroteIdentityScopeKey: string | null = null;
   let started = false;
 
@@ -555,6 +607,29 @@ export async function createSubSessionFromMcp(
       }
     }
 
+    if (input.advisorMetadata) {
+      const createdRec = lookup(sessionName);
+      if (createdRec) {
+        const nextTc = patchTransportConfigAdvisor(createdRec.transportConfig, {
+          ...input.advisorMetadata,
+          parentBrainSession: caller.name,
+        }, { pin: true });
+        const updatedRec: SessionRecord = {
+          ...createdRec,
+          transportConfig: nextTc,
+          updatedAt: Date.now(),
+        };
+        const { upsertSession: storeUpsertSession } = await import('../store/session-store.js');
+        (deps.upsertSession ?? storeUpsertSession)(updatedRec);
+        if (deps.persistSession) {
+          deps.persistSession(updatedRec, sessionName);
+        } else {
+          const { persistSessionRecord } = await import('../agent/session-manager.js');
+          persistSessionRecord(updatedRec, sessionName);
+        }
+      }
+    }
+
     const announceOutcome = await announceFn(link, id);
     if (announceOutcome === 'failed') {
       const cleanupError = await rollback();
@@ -592,5 +667,10 @@ export async function createSubSessionFromMcp(
     };
   } finally {
     inFlightBySessionName.delete(sessionName);
+    const parentSet = inFlightAdvisorByParent.get(caller.name);
+    if (parentSet) {
+      parentSet.delete(sessionName);
+      if (parentSet.size === 0) inFlightAdvisorByParent.delete(caller.name);
+    }
   }
 }

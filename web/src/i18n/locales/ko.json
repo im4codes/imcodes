@@ -7529,7 +7529,10 @@
     "identity": "정체성",
     "identity_title": "@{{target}}의 세션별 정체성 설정",
     "identity_modal_title": "세션 정체성 · @{{target}}",
-    "mention_title": "메시지에서 @{{target}} 멘션"
+    "mention_title": "메시지에서 @{{target}} 멘션",
+    "error_all_and_council_conflict": "같은 메시지에서 @all 과 @자문단 을 함께 사용할 수 없습니다.",
+    "error_empty_roster": "이 창에 빠른 협업 멤버가 설정되어 있지 않습니다.",
+    "tab_quick_collab": "빠른 협업"
   },
   "workReports": {
     "title": "업무 보고",
@@ -8929,6 +8932,182 @@
           }
         }
       }
+    }
+  },
+  "advisoryCouncil": {
+    "presets": {
+      "off": "끄기 (0)",
+      "lightweight_1": "경량 (1)",
+      "ops_infra_2": "운영 (2)",
+      "general_3": "일반 (3)",
+      "engineering_3": "엔지니어링 (3)",
+      "product_growth_3": "제품·UX (3)",
+      "executive_5": "의사결정 (5)"
+    },
+    "templates": {
+      "lightweight_1": {
+        "label": "단독 자문역 (1명)",
+        "description": "빠른 가정 검증을 위한 독립 자문역 1명."
+      },
+      "ops_infra_2": {
+        "label": "운영·보안 (2명)",
+        "description": "롤백 안전성과 권한 경계를 점검합니다."
+      },
+      "general_3": {
+        "label": "균형 자문단 (3명)",
+        "description": "아키텍처·리스크·실행력 균형 3인 구성."
+      },
+      "engineering_3": {
+        "label": "엔지니어링 (3명)",
+        "description": "시스템 설계, 회귀 테스트, 호환성 점검."
+      },
+      "product_growth_3": {
+        "label": "제품·UX (3명)",
+        "description": "사용자 경험, 범위 관리, 리스크 균형."
+      },
+      "executive_5": {
+        "label": "5인 의사결정단 (5명)",
+        "description": "중요 결정을 위한 5석 이기종 자문단."
+      }
+    },
+    "roles": {
+      "devils_advocate": "리스크 반론",
+      "reliability_ops": "안정성 자문역",
+      "security_boundary": "보안 자문역",
+      "architect": "아키텍처 자문역",
+      "risk_auditor": "리스크 자문역",
+      "pragmatist": "실행 자문역",
+      "systems_architect": "시스템 아키텍트",
+      "qa_verifier": "QA·회귀 검증",
+      "compat_ops": "호환·운영",
+      "user_advocate": "사용자 관점",
+      "scope_keeper": "범위 자문역",
+      "risk_compliance": "신뢰·리스크",
+      "strategy_chair": "전략 자문역",
+      "architecture_lead": "아키텍처 리드",
+      "security_compliance": "보안 준수",
+      "reliability_sre": "안정성 SRE",
+      "delivery_pragmatist": "실행·전달"
+    },
+    "settings": {
+      "title": "자문단",
+      "help": "최대 {{max}}명의 독립 자문역을 설정하여 주요 결정 전 교차 벤더 블라인드 검토를 수행합니다.",
+      "seatCount": "{{count}}/{{max}}명",
+      "presetsLabel": "자문단 프리셋",
+      "empty": "자문단이 꺼져 있습니다. 프리셋을 선택하거나 자문역을 추가하세요.",
+      "defaultRoleLabel": "자문역 {{index}}",
+      "roleLabelAria": "자문역 {{index}} 역할 이름",
+      "modelSelectAria": "자문역 {{index}} 모델",
+      "autoModel": "자동 (교차 벤더)",
+      "removeAdvisor": "제거",
+      "removeAdvisorAria": "{{label}} 제거",
+      "addAdvisor": "+ 자문역 추가",
+      "limitReached": "상한 도달 ({{max}}/{{max}})",
+      "saveChanges": "저장",
+      "advancedTitle": "고급 옵션",
+      "visibilityLabel": "기본 공개 설정",
+      "visibilityBlind": "블라인드 (기본)",
+      "visibilityPublic": "공개",
+      "timeoutLabel": "검토 시간 초과 ({{min}}-{{max}}초)",
+      "appliedNotice": "자문단이 적용되었습니다 ({{count}}명).",
+      "disabledNotice": "자문단이 꺼졌습니다.",
+      "savedNotice": "자문단 설정이 저장되었습니다.",
+      "removedNotice": "자문역이 제거되었습니다.",
+      "advancedUnsupported": "서버 저장이 지원되기 전까지 기본값을 읽기 전용으로 표시합니다."
+    },
+    "timeline": {
+      "inProgress": "자문단 검토 중 {{voted}}/{{total}}",
+      "approved": "자문단 · {{voted}}/{{total}} 승인",
+      "selfCorrected": "자문단 · 자체 수정 ({{count}}/{{total}} 위험 지적)",
+      "escalated": "자문단 · 의견 분기 ({{voted}}/{{total}})",
+      "timeoutClosed": "자문단 · 시간 초과 ({{voted}}/{{total}})",
+      "detailAria": "자문단 검토 상세",
+      "noBallotsYet": "자문 의견을 기다리는 중…",
+      "optionFallback": "선택지 {{index}}"
+    },
+    "banner": {
+      "title": "자문단",
+      "tally": "{{voted}}/{{total}}",
+      "stanceWithText": "[{{alias}}] {{stance}}",
+      "stanceOption": "[{{alias}}] 선택지 {{option}}",
+      "outcome": {
+        "approved": "자문단 · 승인됨",
+        "self_corrected": "자문단 · 자체 수정됨",
+        "escalated": "자문단 · 의견 분기 — 결정 필요",
+        "timeout_closed": "자문단 · 시간 초과 — 결정 필요"
+      }
+    },
+    "driftWatchdog": {
+      "title": "백그라운드 이탈 점검",
+      "help": "압축, 마일스톤 완료 또는 연속 실패 시 조용히 목표 이탈 여부를 확인하며 정상일 때는 알리지 않습니다.",
+      "modes": {
+        "auto": "자동",
+        "on": "켜짐",
+        "off": "꺼짐"
+      },
+      "sources": {
+        "org_default_on": "조직 기본값: 켜짐",
+        "personal_default_off": "개인 기본값: 꺼짐",
+        "explicit_on": "수동으로 켜짐",
+        "explicit_off": "수동으로 꺼짐",
+        "no_advisors": "참모 없음"
+      }
+    },
+    "driftAlert": {
+      "activePill": "이탈 알림 · {{category}}",
+      "ackedPill": "확인된 알림 · {{category}}",
+      "fromAdvisor": "지적: {{advisor}}",
+      "acknowledge": "확인",
+      "acknowledged": "확인됨",
+      "ackFailed": "알림 확인에 실패했습니다. 다시 시도하세요.",
+      "classes": {
+        "goal_drift": "목표 이탈",
+        "redline_violation": "규칙 위반",
+        "retry_loop": "반복 재시도",
+        "scope_creep": "범위 확장"
+      }
+    },
+    "errors": {
+      "generic": "자문단 설정을 업데이트하지 못했습니다. 다시 시도하세요.",
+      "advisory_council_invalid_request": "유효하지 않은 자문단 설정입니다.",
+      "advisory_council_scope_forbidden": "메인 세션에서만 자문단을 설정할 수 있습니다.",
+      "advisory_council_not_found": "대상 세션을 찾을 수 없습니다.",
+      "advisory_council_limit_exceeded": "자문단은 최대 5명까지 지원합니다.",
+      "advisory_council_template_not_found": "선택한 프리셋을 찾을 수 없습니다.",
+      "advisory_council_daemon_offline": "대상 기기가 오프라인입니다.",
+      "advisory_council_timeout": "업데이트 시간이 초과되었습니다.",
+      "advisory_council_internal_error": "업데이트 중 내부 오류가 발생했습니다."
+    },
+    "picker_section_title": "자문단",
+    "picker_strip_aria": "자문단 구성원",
+    "broadcast_label": "자문단",
+    "broadcast_chip": "@{{label}} ({{count}})",
+    "broadcast_capsule_title": "모든 자문단 구성원에게 전송",
+    "member_badge": "자문",
+    "error_empty_council": "활성 자문단 멤버가 설정되어 있지 않습니다.",
+    "modal": {
+      "tabLabel": "참모단",
+      "quickActionsTitle": "빠른 작업",
+      "currentSection": "현재 참모",
+      "empty": "아직 참모가 없습니다. 위 템플릿을 선택하거나 아래 기존 하위 세션에서 추가하세요.",
+      "advisorBadge": "참모",
+      "adoptedBadge": "편입됨",
+      "detachButton": "참모단에서 제외",
+      "adoptSection": "기존 하위 세션에서 추가",
+      "adoptHint": "추가하면 자동 고정되어 작업 쌍 및 실행 풀 배정에서 제외됩니다. 제외 시 세션은 유지된 채 고정이 해제됩니다.",
+      "adoptSearchPlaceholder": "하위 세션 검색…",
+      "adoptEmpty": "추가할 수 있는 하위 세션이 없습니다.",
+      "adoptButton": "참모단에 추가",
+      "inOpenPairBadge": "작업 진행 중",
+      "inOpenPairHint": "진행 중인 작업이 끝난 뒤 참모단에 추가할 수 있습니다.",
+      "daemonOffline": "데몬이 오프라인 상태라 하위 세션을 불러올 수 없습니다.",
+      "adoptedNotice": "{{name}}을(를) 참모단에 추가했습니다 (자동 고정 및 작업 배정 제외).",
+      "detachedNotice": "{{name}}을(를) 참모단에서 제외했습니다 (고정 해제 및 일반 복귀).",
+      "errorInOpenPair": "진행 중인 작업에 참여 중인 하위 세션은 추가할 수 없습니다.",
+      "errorAlreadyAdvisor": "이미 참모단에 포함된 하위 세션입니다.",
+      "errorMaxReached": "참모단 최대 인원({{max}}명)에 도달했습니다.",
+      "errorInvalidSubSession": "이 메인 세션의 활성 하위 세션만 추가할 수 있습니다.",
+      "errorGeneric": "참모단 작업에 실패했습니다."
     }
   }
 }

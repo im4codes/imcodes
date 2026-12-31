@@ -92,6 +92,7 @@ import {
   AGENT_DELEGATION_REPLY_TOTAL_BYTES,
 } from '../../shared/agent-delegation.js';
 import { getAuthenticatedCapabilityOwner } from '../capability/capability-authorization.js';
+import { ADVISORY_COUNCIL_HOOK_PATH } from '../../shared/advisory-council.js';
 import type { ContextNamespace } from '../../shared/context-types.js';
 import {
   MEMORY_MCP_SESSION_RESTART_HOOK_PATH,
@@ -1323,6 +1324,8 @@ export interface HookServerOptions {
   renameSession?: (callerSessionName: string, request: { target?: string; label: unknown }) => Promise<import('../../shared/session-mcp-control.js').SessionRenameResult>;
   /** Test seam; production is setSubSessionPinOnDaemon. */
   setSubSessionPin?: (callerSessionName: string, request: { target?: string; pinned: unknown }) => Promise<import('../../shared/subsession-pin.js').SubSessionPinResponse>;
+  /** Test seam; production is executeAdvisoryCouncilManage. */
+  manageAdvisoryCouncil?: (callerSessionName: string, request: import('./advisory-council-provision.js').AdvisoryCouncilManageInput) => Promise<import('./advisory-council-provision.js').AdvisoryCouncilManageResult>;
   /** Test seam; production is createMainSessionFromMcp. */
   createSession?: (callerSessionName: string, request: import('../../shared/session-mcp-control.js').SessionCreateRequest) => Promise<import('../../shared/session-mcp-control.js').SessionCreateResult>;
   /** Test seam; production schedules the command-handler's exclusive relaunch. */
@@ -2906,6 +2909,48 @@ export async function startHookServer(
         const result = await update(from, {
           ...(typeof body.target === 'string' && body.target.trim() ? { target: body.target.trim() } : {}),
           pinned: body.pinned,
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(result));
+      } catch (err) {
+        const status = (err as Error).message === 'body too large' ? 413 : 400;
+        res.writeHead(status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: status === 413 ? 'request body too large' : 'bad request' }));
+      }
+      return;
+    }
+
+    if (url === ADVISORY_COUNCIL_HOOK_PATH) {
+      const contentType = req.headers['content-type'] ?? '';
+      if (!contentType.includes('application/json')) {
+        res.writeHead(415, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'Content-Type must be application/json' }));
+        return;
+      }
+      try {
+        const body = JSON.parse(await readBody(req, 64 * 1024)) as Record<string, unknown>;
+        const senderHeader = req.headers['x-imcodes-session'];
+        const authenticatedSender = Array.isArray(senderHeader) ? senderHeader[0] : senderHeader;
+        const from = typeof body.from === 'string' ? body.from.trim() : '';
+        if (!from || authenticatedSender !== from || typeof body.action !== 'string') {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'invalid_request', message: 'invalid advisory council request' }));
+          return;
+        }
+        const handler = options.manageAdvisoryCouncil ?? (async (callerName, request) => {
+          const { executeAdvisoryCouncilManage } = await import('./advisory-council-provision.js');
+          return executeAdvisoryCouncilManage(callerName, request);
+        });
+        const result = await handler(from, {
+          action: body.action as import('../../shared/advisory-council.js').AdvisoryCouncilAction,
+          ...(typeof body.templateId === 'string' ? { templateId: body.templateId } : {}),
+          ...(Array.isArray(body.slots) ? { slots: body.slots as import('../../shared/advisory-council.js').AdvisoryCouncilSlotConfig[] } : {}),
+          ...(typeof body.slotId === 'string' ? { slotId: body.slotId } : {}),
+          ...(typeof body.subSessionName === 'string' ? { subSessionName: body.subSessionName } : {}),
+          ...(typeof body.roleLabel === 'string' ? { roleLabel: body.roleLabel } : {}),
+          ...(body.driftWatchdogMode !== undefined
+            ? { driftWatchdogMode: body.driftWatchdogMode as import('../../shared/advisory-council.js').AdvisoryDriftWatchdogMode }
+            : {}),
         });
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(result));

@@ -85,6 +85,8 @@ export interface ResendEntry {
   aliasAudit?: AliasSendAudit;
   /** Author of a non-human message (shared/chat-message-origin.ts), projected when delivered. */
   messageOrigin?: ChatMessageOrigin;
+  /** Internal source tag (e.g. `council_l1`) preserved across durable queue/restart. */
+  originSource?: string;
   /** Provider-visible context to pass through TransportSessionRuntime messagePreamble. */
   messagePreamble?: string;
   /** Canonical 10-digit controlled nodeId targeted by this queued message (prevents cross-target batching). */
@@ -522,6 +524,7 @@ function enqueueResendInternal(
     ...(normalizedEntry.providerText != null ? { providerText: normalizedEntry.providerText } : {}),
     ...(normalizedEntry.aliasAudit ? { aliasAudit: normalizedEntry.aliasAudit } : {}),
     ...(normalizedEntry.messageOrigin ? { messageOrigin: normalizedEntry.messageOrigin } : {}),
+    ...(normalizedEntry.originSource ? { originSource: normalizedEntry.originSource } : {}),
     ...(normalizedEntry.messagePreamble ? { messagePreamble: normalizedEntry.messagePreamble } : {}),
     ...(normalizedEntry.targetMachineNodeId ? { targetMachineNodeId: normalizedEntry.targetMachineNodeId } : {}),
     ...(normalizedEntry.attachments?.length ? { attachmentRefs: normalizedEntry.attachments } : {}),

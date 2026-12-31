@@ -7529,7 +7529,10 @@
     "identity": "Identidad",
     "identity_title": "Editar identidad de sesión de @{{target}}",
     "identity_modal_title": "Identidad de sesión · @{{target}}",
-    "mention_title": "Mencionar a @{{target}} en el mensaje"
+    "mention_title": "Mencionar a @{{target}} en el mensaje",
+    "error_all_and_council_conflict": "No se puede combinar @all y @consejo en el mismo mensaje.",
+    "error_empty_roster": "No hay miembros de colaboración rápida configurados en esta ventana.",
+    "tab_quick_collab": "Colaboración rápida"
   },
   "workReports": {
     "title": "Informes de trabajo",
@@ -8929,6 +8932,182 @@
           }
         }
       }
+    }
+  },
+  "advisoryCouncil": {
+    "presets": {
+      "off": "Desactivado (0)",
+      "lightweight_1": "Ligero (1)",
+      "ops_infra_2": "Operaciones (2)",
+      "general_3": "General (3)",
+      "engineering_3": "Ingeniería (3)",
+      "product_growth_3": "Producto y UX (3)",
+      "executive_5": "Ejecutivo (5)"
+    },
+    "templates": {
+      "lightweight_1": {
+        "label": "Revisor único (1 asesor)",
+        "description": "Un asesor independiente de otro proveedor para verificaciones rápidas."
+      },
+      "ops_infra_2": {
+        "label": "Operaciones y fiabilidad (2 asesores)",
+        "description": "Par equilibrado para reversión segura y límites de seguridad."
+      },
+      "general_3": {
+        "label": "Consejo equilibrado (3 asesores)",
+        "description": "Trío para arquitectura, riesgo y pragmatismo de ejecución."
+      },
+      "engineering_3": {
+        "label": "Trío de ingeniería (3 asesores)",
+        "description": "Arquitectura, rigor de pruebas y compatibilidad operativa."
+      },
+      "product_growth_3": {
+        "label": "Producto y UX (3 asesores)",
+        "description": "Claridad de usuario, alcance acotado y gestión de riesgos."
+      },
+      "executive_5": {
+        "label": "Junta ejecutiva (5 asesores)",
+        "description": "Consejo heterogéneo de 5 miembros para decisiones críticas."
+      }
+    },
+    "roles": {
+      "devils_advocate": "Crítico de riesgos",
+      "reliability_ops": "Asesor de fiabilidad",
+      "security_boundary": "Asesor de seguridad",
+      "architect": "Asesor de arquitectura",
+      "risk_auditor": "Asesor de riesgos",
+      "pragmatist": "Asesor de ejecución",
+      "systems_architect": "Arquitecto de sistemas",
+      "qa_verifier": "Asesor de QA",
+      "compat_ops": "Asesor de compatibilidad",
+      "user_advocate": "Defensor del usuario",
+      "scope_keeper": "Asesor de alcance",
+      "risk_compliance": "Asesor de confianza",
+      "strategy_chair": "Asesor de estrategia",
+      "architecture_lead": "Asesor de arquitectura",
+      "security_compliance": "Asesor de seguridad",
+      "reliability_sre": "Asesor de fiabilidad",
+      "delivery_pragmatist": "Asesor de entrega"
+    },
+    "settings": {
+      "title": "Consejo Asesor",
+      "help": "Configura hasta {{max}} asesores independientes para revisión a ciegas entre proveedores.",
+      "seatCount": "{{count}}/{{max}} asesores",
+      "presetsLabel": "Plantillas del Consejo Asesor",
+      "empty": "El Consejo Asesor está desactivado. Elige una plantilla o agrega un asesor.",
+      "defaultRoleLabel": "Asesor {{index}}",
+      "roleLabelAria": "Etiqueta del asesor {{index}}",
+      "modelSelectAria": "Modelo del asesor {{index}}",
+      "autoModel": "Automático (otro proveedor)",
+      "removeAdvisor": "Quitar",
+      "removeAdvisorAria": "Quitar {{label}}",
+      "addAdvisor": "+ Agregar asesor",
+      "limitReached": "Límite alcanzado ({{max}}/{{max}})",
+      "saveChanges": "Guardar",
+      "advancedTitle": "Opciones avanzadas",
+      "visibilityLabel": "Visibilidad predeterminada",
+      "visibilityBlind": "Ciega (predeterminada)",
+      "visibilityPublic": "Pública",
+      "timeoutLabel": "Tiempo límite ({{min}}-{{max}}s)",
+      "appliedNotice": "Consejo Asesor aplicado ({{count}} asesor(es)).",
+      "disabledNotice": "Consejo Asesor desactivado.",
+      "savedNotice": "Configuración del Consejo Asesor guardada.",
+      "removedNotice": "Asesor eliminado.",
+      "advancedUnsupported": "Se muestran los valores predeterminados en solo lectura hasta habilitar su persistencia en el servidor."
+    },
+    "timeline": {
+      "inProgress": "Consejo Asesor revisando {{voted}}/{{total}}",
+      "approved": "Consejo Asesor · {{voted}}/{{total}} aprobado",
+      "selfCorrected": "Consejo Asesor · Autocorrección ({{count}}/{{total}} señalaron riesgo)",
+      "escalated": "Consejo Asesor · División ({{voted}}/{{total}})",
+      "timeoutClosed": "Consejo Asesor · Tiempo agotado ({{voted}}/{{total}})",
+      "detailAria": "Detalles del Consejo Asesor",
+      "noBallotsYet": "Esperando posturas de los asesores…",
+      "optionFallback": "Opción {{index}}"
+    },
+    "banner": {
+      "title": "Consejo Asesor",
+      "tally": "{{voted}}/{{total}}",
+      "stanceWithText": "[{{alias}}] {{stance}}",
+      "stanceOption": "[{{alias}}] Opción {{option}}",
+      "outcome": {
+        "approved": "Consejo Asesor · Aprobado",
+        "self_corrected": "Consejo Asesor · Autocorrección",
+        "escalated": "Consejo Asesor · División — requiere decisión",
+        "timeout_closed": "Consejo Asesor · Tiempo agotado — requiere decisión"
+      }
+    },
+    "driftWatchdog": {
+      "title": "Control en segundo plano",
+      "help": "Verifica en silencio la alineación tras compactaciones, hitos o fallos repetidos. No molesta si todo sigue en curso.",
+      "modes": {
+        "auto": "Automático",
+        "on": "Activado",
+        "off": "Desactivado"
+      },
+      "sources": {
+        "org_default_on": "Org. por defecto: Activo",
+        "personal_default_off": "Personal por defecto: Inactivo",
+        "explicit_on": "Activado manualmente",
+        "explicit_off": "Desactivado manualmente",
+        "no_advisors": "Sin asesores"
+      }
+    },
+    "driftAlert": {
+      "activePill": "Aviso de desvío · {{category}}",
+      "ackedPill": "Aviso confirmado · {{category}}",
+      "fromAdvisor": "Señalado por {{advisor}}",
+      "acknowledge": "Entendido",
+      "acknowledged": "Confirmado",
+      "ackFailed": "No se pudo confirmar el aviso. Inténtalo de nuevo.",
+      "classes": {
+        "goal_drift": "Desvío de objetivo",
+        "redline_violation": "Regla infringida",
+        "retry_loop": "Bucle de reintentos",
+        "scope_creep": "Exceso de alcance"
+      }
+    },
+    "errors": {
+      "generic": "No se pudo actualizar el Consejo Asesor. Inténtalo de nuevo.",
+      "advisory_council_invalid_request": "Configuración del Consejo Asesor no válida.",
+      "advisory_council_scope_forbidden": "Solo las sesiones principales pueden configurar el Consejo Asesor.",
+      "advisory_council_not_found": "Sesión objetivo no encontrada.",
+      "advisory_council_limit_exceeded": "El Consejo Asesor admite hasta 5 asesores.",
+      "advisory_council_template_not_found": "Plantilla seleccionada no encontrada.",
+      "advisory_council_daemon_offline": "El equipo destino está desconectado.",
+      "advisory_council_timeout": "Tiempo de espera agotado al actualizar.",
+      "advisory_council_internal_error": "Error interno al actualizar el Consejo Asesor."
+    },
+    "picker_section_title": "Consejo Asesor",
+    "picker_strip_aria": "Miembros del Consejo Asesor",
+    "broadcast_label": "consejo",
+    "broadcast_chip": "@{{label}} ({{count}})",
+    "broadcast_capsule_title": "Difundir a todos los miembros del Consejo Asesor",
+    "member_badge": "Asesor",
+    "error_empty_council": "No hay asesores activos configurados en el consejo.",
+    "modal": {
+      "tabLabel": "Consejo Asesor",
+      "quickActionsTitle": "Acciones rápidas",
+      "currentSection": "Asesores actuales",
+      "empty": "Aún no hay asesores. Elige una plantilla arriba o incorpora una subsesión abajo.",
+      "advisorBadge": "Asesor",
+      "adoptedBadge": "Incorporado",
+      "detachButton": "Retirar del Consejo",
+      "adoptSection": "Agregar desde subsesiones existentes",
+      "adoptHint": "Al incorporar una subsesión se fija automáticamente para excluirla de pares de tareas y grupos de ejecución. Al retirarla se desfija sin detenerla.",
+      "adoptSearchPlaceholder": "Buscar subsesiones…",
+      "adoptEmpty": "No hay subsesiones disponibles para incorporar.",
+      "adoptButton": "Agregar al Consejo",
+      "inOpenPairBadge": "Tarea en curso",
+      "inOpenPairHint": "Espera a que termine la tarea activa antes de incorporar esta subsesión al Consejo.",
+      "daemonOffline": "El daemon está desconectado; no se pueden cargar las subsesiones.",
+      "adoptedNotice": "Se agregó {{name}} al Consejo Asesor (fijado y excluido de tareas).",
+      "detachedNotice": "Se retiró {{name}} del Consejo Asesor (desfijado y devuelto a subsesiones).",
+      "errorInOpenPair": "Esta subsesión tiene una tarea abierta y no puede unirse al Consejo.",
+      "errorAlreadyAdvisor": "Esta subsesión ya forma parte del Consejo.",
+      "errorMaxReached": "El Consejo Asesor alcanzó el límite de {{max}} asesores.",
+      "errorInvalidSubSession": "Solo se pueden incorporar subsesiones activas de esta sesión principal.",
+      "errorGeneric": "La operación del Consejo Asesor falló."
     }
   }
 }

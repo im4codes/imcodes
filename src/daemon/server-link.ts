@@ -31,6 +31,7 @@ import { cleanupStagedTempFilesForLink } from './file-transfer-handler.js';
 import { setProviderRegistryServerLink } from '../agent/provider-registry.js';
 import { flushPendingSubSessionClosedNotices, setActiveServerLink } from './active-server-link.js';
 import { flushPendingSubSessionPinSyncs } from './subsession-pin.js';
+import { flushPendingAdvisoryCouncilSyncs } from './advisory-council-provision.js';
 import { getDefaultAckOutbox } from './ack-outbox.js';
 import { getDefaultUpgradeBlockedOutbox } from './upgrade-blocked-outbox.js';
 import { getEmbeddingStatus } from '../context/embedding.js';
@@ -837,6 +838,7 @@ export class ServerLink {
       setActiveServerLink(this);
       flushPendingSubSessionClosedNotices(this);
       flushPendingSubSessionPinSyncs(this);
+      flushPendingAdvisoryCouncilSyncs(this);
       void refreshDaemonCliControlState().catch(() => {});
       this.startHeartbeat(useCoreLaneWorker);
       this.startWatchdog(useCoreLaneWorker);

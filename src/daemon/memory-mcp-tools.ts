@@ -100,6 +100,19 @@ import {
   type QuickCollabDaemonDeps,
 } from './quick-collab.js';
 import {
+  ADVISORY_COUNCIL_ACTIONS,
+  ADVISORY_COUNCIL_ANCHOR_MAX_CHARS,
+  ADVISORY_COUNCIL_MAX_ADVISORS,
+  ADVISORY_COUNCIL_MAX_TIMEOUT_SEC,
+  ADVISORY_COUNCIL_MIN_TIMEOUT_SEC,
+  ADVISORY_COUNCIL_REVIEW_KINDS,
+  ADVISORY_COUNCIL_SUMMARY_MAX_CHARS,
+  ADVISORY_DRIFT_WATCHDOG_MODE_LIST,
+  type AdvisoryCouncilReviewKind,
+} from '../../shared/advisory-council.js';
+import { mapAdvisoryCouncilErrorReason, normalizeAdvisoryCouncilMcpInput } from './advisory-council-mcp.js';
+import type { AdvisoryCouncilManageInput, AdvisoryCouncilManageResult } from './advisory-council-provision.js';
+import {
   QUICK_COLLAB_VOTE_ACTIONS,
   QUICK_COLLAB_VOTE_ERRORS,
   QUICK_COLLAB_VOTE_LIMITS,
@@ -646,6 +659,8 @@ export interface MemoryMcpToolDeps {
   renameSession?: (request: SessionRenameRequest) => Promise<SessionRenameResult> | SessionRenameResult;
   /** Daemon-owned update of a sub-session's `pinned` flag. */
   setSubSessionPin?: (request: SubSessionPinInput) => Promise<SubSessionPinResponse> | SubSessionPinResponse;
+  /** Daemon-owned Advisory Council provisioning (Brain-only). */
+  manageAdvisoryCouncil?: (request: AdvisoryCouncilManageInput) => Promise<AdvisoryCouncilManageResult> | AdvisoryCouncilManageResult;
   /** Daemon-owned local creation of a main session (Brain-only). */
   createSession?: (request: SessionCreateRequest) => Promise<SessionCreateResult> | SessionCreateResult;
   /** Daemon-owned model control by exact session name (no ownership check). */
@@ -6899,7 +6914,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
     [MEMORY_MCP_TOOL_NAMES.SEND_MESSAGE]: handleSendMessage,
     [MEMORY_MCP_TOOL_NAMES.SEND_IM_MESSAGE]: handleSendMessage,
     [MEMORY_MCP_TOOL_NAMES.ASK_USER]: async (input) => {
-      const args = pickAllowedMcpArgs(input, ['questions']);
+      const args = pickAllowedMcpArgs(input, ['questions', 'advisoryCouncil']);
       const parsed = parseMcpAskUserInput(args);
       if (!parsed.ok) {
         return error(MCP_ERROR_REASONS.VALIDATION_FAILED, parsed.error);
@@ -9067,6 +9082,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
             'files',
             'alias',
             'all',
+            'council',
             'wakeHostOnReply',
             'threadId',
             'closeThread',
@@ -9079,6 +9095,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
             : undefined;
           const alias = stringArg(args, 'alias');
           const all = args.all === true;
+          const council = args.council === true;
           const wakeHostOnReply = typeof args.wakeHostOnReply === 'boolean' ? args.wakeHostOnReply : undefined;
           const threadId = stringArg(args, 'threadId');
           const closeThread = args.closeThread === true;
@@ -9094,9 +9111,11 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
             if (!threadId) {
               return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'threadId is required when closeThread=true');
             }
-          } else if (all) {
+          } else if (all && council) {
+            return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'all and council cannot both be true');
+          } else if (all || council) {
             if (!message) {
-              return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'message is required when all=true');
+              return error(MCP_ERROR_REASONS.VALIDATION_FAILED, `message is required when ${council ? 'council' : 'all'}=true`);
             }
           } else if (!targetSessionKey || !message) {
             return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'targetSessionKey and message are required');
@@ -9250,6 +9269,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
                 ...(snapshotTargets ? { targets: snapshotTargets } : {}),
                 ...(alias ? { alias } : {}),
                 ...(all ? { all: true } : {}),
+                ...(council ? { council: true } : {}),
                 ...(wakeHostOnReply !== undefined ? { wakeHostOnReply } : {}),
                 ...(threadId ? { threadId } : {}),
                 ...(closeThread ? { closeThread: true } : {}),
@@ -9299,6 +9319,10 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
             'question',
             'options',
             'visibility',
+            'reviewKind',
+            'decisionSummary',
+            'objectiveAnchor',
+            'timeoutSec',
             'threadId',
             'includeHost',
             'voteId',
@@ -9310,6 +9334,10 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
             ? args.options.filter((item): item is string => typeof item === 'string')
             : undefined;
           const visibility = stringArg(args, 'visibility') as QuickCollabVoteVisibility | undefined;
+          const reviewKind = stringArg(args, 'reviewKind') as AdvisoryCouncilReviewKind | undefined;
+          const decisionSummary = stringArg(args, 'decisionSummary');
+          const objectiveAnchor = stringArg(args, 'objectiveAnchor');
+          const timeoutSec = typeof args.timeoutSec === 'number' ? args.timeoutSec : undefined;
           const optionIndex = typeof args.optionIndex === 'number' ? args.optionIndex : undefined;
           const includeHost = typeof args.includeHost === 'boolean' ? args.includeHost : undefined;
           try {
@@ -9320,6 +9348,10 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
                 ...(stringArg(args, 'question') ? { question: stringArg(args, 'question') } : {}),
                 ...(options ? { options } : {}),
                 ...(visibility !== undefined ? { visibility } : {}),
+                ...(reviewKind !== undefined ? { reviewKind } : {}),
+                ...(decisionSummary !== undefined ? { decisionSummary } : {}),
+                ...(objectiveAnchor !== undefined ? { objectiveAnchor } : {}),
+                ...(timeoutSec !== undefined ? { timeoutSec } : {}),
                 ...(stringArg(args, 'threadId') ? { threadId: stringArg(args, 'threadId') } : {}),
                 ...(includeHost !== undefined ? { includeHost } : {}),
                 ...(stringArg(args, 'voteId') ? { voteId: stringArg(args, 'voteId') } : {}),
@@ -9344,6 +9376,29 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
               return error(reason, err.message);
             }
             return mapCollabError(err);
+          }
+        },
+        [MEMORY_MCP_TOOL_NAMES.ADVISORY_COUNCIL_MANAGE]: async (input) => {
+          if (!caller.sessionName) {
+            return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'Caller session identity is required');
+          }
+          if (!deps.manageAdvisoryCouncil) {
+            return error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, 'Advisory Council management is unavailable on this daemon');
+          }
+          const args = pickAllowedMcpArgs(input, ['action', 'templateId', 'slots', 'slotId', 'subSessionName', 'roleLabel', 'driftWatchdogMode']);
+          const normalized = normalizeAdvisoryCouncilMcpInput(args);
+          if (!normalized.ok) {
+            return error(MCP_ERROR_REASONS.VALIDATION_FAILED, normalized.message);
+          }
+          try {
+            const result = await deps.manageAdvisoryCouncil(normalized.value);
+            if (!result.ok) {
+              return error(mapAdvisoryCouncilErrorReason(result), result.message);
+            }
+            const { ok: _ok, ...rest } = result;
+            return { status: 'ok', ...rest } as Record<string, unknown>;
+          } catch (err) {
+            return error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, err instanceof Error ? err.message : String(err));
           }
         },
       };
@@ -9850,6 +9905,7 @@ const schemas = {
         recommended: z.boolean().optional(),
       }).strict()).optional(),
     }).strict()).describe('Questions to ask.'),
+    advisoryCouncil: z.record(z.string(), z.unknown()).optional(),
   }).strict(),
   [MEMORY_MCP_TOOL_NAMES.DESTROY_EXECUTION_CLONE]: z.object({
     target: z.string().describe('result.clone.target.'),
@@ -10147,6 +10203,7 @@ const schemas = {
     files: z.array(z.string().min(1)).max(COLLAB_ATTACHMENT_RELAY_LIMITS.MAX_FILES_PER_MESSAGE).optional(),
     alias: z.string().max(QUICK_COLLAB_LIMITS.MAX_ALIAS_CHARS).optional(),
     all: z.boolean().optional(),
+    council: z.boolean().optional(),
     wakeHostOnReply: z.boolean().optional(),
     threadId: z.string().min(1).max(128).optional(),
     closeThread: z.boolean().optional(),
@@ -10156,11 +10213,24 @@ const schemas = {
     question: z.string().min(1).max(QUICK_COLLAB_VOTE_LIMITS.MAX_QUESTION_CHARS).optional(),
     options: z.array(z.string().min(1).max(QUICK_COLLAB_VOTE_LIMITS.MAX_OPTION_CHARS)).min(QUICK_COLLAB_VOTE_LIMITS.MIN_OPTIONS).max(QUICK_COLLAB_VOTE_LIMITS.MAX_OPTIONS).optional(),
     visibility: z.enum(QUICK_COLLAB_VOTE_VISIBILITIES).optional(),
+    reviewKind: z.enum(ADVISORY_COUNCIL_REVIEW_KINDS).optional(),
+    decisionSummary: z.string().max(ADVISORY_COUNCIL_SUMMARY_MAX_CHARS).optional(),
+    objectiveAnchor: z.string().max(ADVISORY_COUNCIL_ANCHOR_MAX_CHARS).optional(),
+    timeoutSec: z.number().int().min(ADVISORY_COUNCIL_MIN_TIMEOUT_SEC).max(ADVISORY_COUNCIL_MAX_TIMEOUT_SEC).optional(),
     threadId: z.string().min(1).max(128).optional(),
     includeHost: z.boolean().optional(),
     voteId: z.string().min(1).max(128).optional(),
     optionIndex: z.number().int().min(0).optional(),
     reason: z.string().max(QUICK_COLLAB_VOTE_LIMITS.MAX_REASON_CHARS).optional(),
+  }),
+  [MEMORY_MCP_TOOL_NAMES.ADVISORY_COUNCIL_MANAGE]: z.strictObject({
+    action: z.enum(ADVISORY_COUNCIL_ACTIONS),
+    templateId: z.string().min(1).max(64).optional(),
+    slots: z.array(z.record(z.string(), z.unknown())).max(ADVISORY_COUNCIL_MAX_ADVISORS).optional(),
+    slotId: z.string().min(1).max(48).optional(),
+    subSessionName: z.string().min(1).max(160).optional(),
+    roleLabel: z.string().min(1).max(64).optional(),
+    driftWatchdogMode: z.enum(ADVISORY_DRIFT_WATCHDOG_MODE_LIST as [string, ...string[]]).optional(),
   }),
 } as const;
 
@@ -10469,6 +10539,9 @@ const machineToolOutputSchemas: Partial<Record<MemoryMcpToolName, z.ZodTypeAny>>
     status: z.literal('ok'),
     vote: z.record(z.string(), z.unknown()),
   }),
+  [MEMORY_MCP_TOOL_NAMES.ADVISORY_COUNCIL_MANAGE]: z.object({
+    status: z.literal('ok'),
+  }).passthrough(),
 } as const;
 
 /** Descriptors advertised for a node of the given role (controlled excludes FULL-only tools). */

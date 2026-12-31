@@ -1,4 +1,11 @@
 import { isCodexAsyncQuestionId } from './codex-user-input.js';
+import {
+  normalizeAskQuestionAdvisoryCouncilSummary,
+  type AskQuestionAdvisoryCouncilSummary,
+} from './advisory-council.js';
+
+export type { AskQuestionAdvisoryCouncilSummary };
+export { normalizeAskQuestionAdvisoryCouncilSummary };
 
 export const ASK_QUESTION_TOOL_NAMES = ['AskUserQuestion', 'ask_question'] as const;
 
@@ -168,7 +175,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
-const ASK_USER_ROOT_KEYS = new Set(['questions']);
+const ASK_USER_ROOT_KEYS = new Set(['questions', 'advisoryCouncil']);
 const ASK_USER_ITEM_KEYS = new Set(['question', 'header', 'multiSelect', 'options']);
 const ASK_USER_OPTION_KEYS = new Set(['label', 'description', 'recommended']);
 
@@ -204,8 +211,27 @@ function stripAskUserHostWrapperFields(rawInput: unknown): unknown {
 }
 
 export type ParseMcpAskUserResult =
-  | { ok: true; questions: AskQuestionItem[] }
+  | { ok: true; questions: AskQuestionItem[]; advisoryCouncil?: AskQuestionAdvisoryCouncilSummary }
   | { ok: false; error: string };
+
+export function extractAskQuestionAdvisoryCouncilFromToolInput(
+  rawInput: unknown,
+): AskQuestionAdvisoryCouncilSummary | undefined {
+  let candidate: unknown = rawInput;
+  if (typeof candidate === 'string') {
+    const trimmed = candidate.trim();
+    if (!trimmed.startsWith('{')) return undefined;
+    try {
+      candidate = JSON.parse(trimmed);
+    } catch {
+      return undefined;
+    }
+  }
+  if (!isPlainObject(candidate) || candidate.advisoryCouncil === undefined) {
+    return undefined;
+  }
+  return normalizeAskQuestionAdvisoryCouncilSummary(candidate.advisoryCouncil);
+}
 
 /**
  * Single authoritative schema validator & normalizer for the `ask_user` MCP tool.
@@ -286,7 +312,19 @@ export function parseMcpAskUserInput(rawInput: unknown): ParseMcpAskUserResult {
     });
   }
 
-  return { ok: true, questions: normalized };
+  let advisoryCouncil: AskQuestionAdvisoryCouncilSummary | undefined;
+  if (candidate.advisoryCouncil !== undefined) {
+    advisoryCouncil = normalizeAskQuestionAdvisoryCouncilSummary(candidate.advisoryCouncil);
+    if (!advisoryCouncil) {
+      return { ok: false, error: 'ask_user advisoryCouncil summary must match the schema' };
+    }
+  }
+
+  return {
+    ok: true,
+    questions: normalized,
+    ...(advisoryCouncil ? { advisoryCouncil } : {}),
+  };
 }
 
 export function isMcpAskUserToolName(name: unknown): boolean {
@@ -306,6 +344,7 @@ export function canonicalAskQuestionToolName(name: unknown): AskQuestionToolName
 export interface ResolvedAskQuestionToolCall {
   canonicalToolName: AskQuestionToolName;
   questions: AskQuestionItem[];
+  advisoryCouncil?: AskQuestionAdvisoryCouncilSummary;
   isWrapper: boolean;
   isMcpAskUser: boolean;
   inputForEmptyCheck: unknown;
@@ -431,15 +470,18 @@ function resolveCallMcpWrapperRecord(
     return {
       canonicalToolName: wrappedCanonical,
       questions: parsed.ok ? parsed.questions : [],
+      ...(parsed.ok && parsed.advisoryCouncil ? { advisoryCouncil: parsed.advisoryCouncil } : {}),
       isWrapper: true,
       isMcpAskUser: true,
       inputForEmptyCheck: wrappedArgs !== undefined ? stripAskUserHostWrapperFields(wrappedArgs) : wrappedArgs,
     };
   }
 
+  const advisoryCouncil = extractAskQuestionAdvisoryCouncilFromToolInput(wrappedArgs);
   return {
     canonicalToolName: wrappedCanonical,
     questions: extractAskQuestionsFromToolInput(wrappedArgs),
+    ...(advisoryCouncil ? { advisoryCouncil } : {}),
     isWrapper: true,
     isMcpAskUser: false,
     inputForEmptyCheck: wrappedArgs,
@@ -467,6 +509,7 @@ export function resolveAskQuestionToolCall(
       return {
         canonicalToolName: directCanonical,
         questions: parsed.ok ? parsed.questions : [],
+        ...(parsed.ok && parsed.advisoryCouncil ? { advisoryCouncil: parsed.advisoryCouncil } : {}),
         isWrapper: false,
         isMcpAskUser: true,
         inputForEmptyCheck: rawInput !== undefined ? stripAskUserHostWrapperFields(rawInput) : rawInput,
@@ -476,9 +519,12 @@ export function resolveAskQuestionToolCall(
     const questions = questionsFromInput.length > 0
       ? questionsFromInput
       : extractAskQuestionsFromToolName(name);
+    const advisoryCouncil = extractAskQuestionAdvisoryCouncilFromToolInput(rawInput)
+      ?? extractAskQuestionAdvisoryCouncilFromToolInput(extractInlineJsonSlice(name));
     return {
       canonicalToolName: directCanonical,
       questions,
+      ...(advisoryCouncil ? { advisoryCouncil } : {}),
       isWrapper: false,
       isMcpAskUser: false,
       inputForEmptyCheck: rawInput,

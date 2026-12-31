@@ -124,6 +124,7 @@ export async function quickCollabMcpSend(
     targets?: QuickCollabSendTargetInput[];
     alias?: string;
     all?: boolean;
+    council?: boolean;
     wakeHostOnReply?: boolean;
     threadId?: string;
     closeThread?: boolean;

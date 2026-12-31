@@ -41,6 +41,16 @@ import { handleWebCommand, handoffSessionConversation, getSessionHandoffStopGene
 import { getActiveServerLink } from './active-server-link.js';
 import { COLLAB_WS_MSG } from '../../shared/cross-server-collab.js';
 import { QUICK_COLLAB_WS_MSG } from '../../shared/quick-collab-agents.js';
+import {
+  ADVISORY_COUNCIL_L1_SOURCE,
+  ADVISORY_COUNCIL_WIRE_MSG,
+} from '../../shared/advisory-council.js';
+import {
+  handleAdvisoryCouncilDriftAckRequest,
+  handleAdvisoryCouncilWsApplyRequest,
+} from './advisory-council-provision.js';
+import { defaultAdvisoryCouncilDriftWatchdog } from './advisory-council-drift-watchdog.js';
+import { setAdvisoryCouncilDriftRuntimeHooks } from '../agent/transport-session-runtime.js';
 import { QUICK_COLLAB_VOTE_WS_MSG } from '../../shared/quick-collab-votes.js';
 import { handleQuickCollabVoteUpdatedFrame } from './quick-collab-vote-mcp.js';
 import { QUICK_COLLAB_ADD_APPROVAL_WS_MSG } from '../../shared/quick-collab-approvals.js';
@@ -1473,11 +1483,52 @@ export async function startup(): Promise<DaemonContext> {
         handleQuickCollabVoteUpdatedFrame(msg);
         return;
       }
+      if (type === ADVISORY_COUNCIL_WIRE_MSG.APPLY_REQUEST) {
+        void handleAdvisoryCouncilWsApplyRequest(msg as Record<string, unknown>);
+        return;
+      }
+      if (type === ADVISORY_COUNCIL_WIRE_MSG.DRIFT_ACK_REQUEST) {
+        void handleAdvisoryCouncilDriftAckRequest(msg as Record<string, unknown>);
+        return;
+      }
       if (type === QUICK_COLLAB_ADD_APPROVAL_WS_MSG) {
         handleQuickCollabAddApprovalUpdatedFrame(msg);
         return;
       }
       handleWebCommand(msg, serverLink!);
+    });
+    setAdvisoryCouncilDriftRuntimeHooks({
+      onCompaction: (sessionKey, opts) => {
+        void defaultAdvisoryCouncilDriftWatchdog.onCompaction(sessionKey, opts);
+      },
+      onSubstantiveTurn: (sessionKey, opts) => {
+        defaultAdvisoryCouncilDriftWatchdog.recordSubstantiveTurn(sessionKey, opts);
+      },
+      onTurnFailure: (sessionKey, opts) => {
+        void defaultAdvisoryCouncilDriftWatchdog.onTurnFailure(sessionKey, opts);
+      },
+      onToolSuccess: (sessionKey, opts) => {
+        defaultAdvisoryCouncilDriftWatchdog.resetConsecutiveFailures(sessionKey, opts);
+      },
+      onHumanMessage: (sessionKey, opts) => {
+        defaultAdvisoryCouncilDriftWatchdog.recordHumanMessage(sessionKey, opts);
+      },
+    });
+    timelineEmitter.on((event) => {
+      if (event.hidden || event.type !== 'user.message') return;
+      const payload = (event.payload ?? {}) as Record<string, unknown>;
+      if (
+        String(event.source) === ADVISORY_COUNCIL_L1_SOURCE
+        || payload.source === ADVISORY_COUNCIL_L1_SOURCE
+        || payload.originSource === ADVISORY_COUNCIL_L1_SOURCE
+      ) return;
+      if (payload.automated === true || payload.automation === true) return;
+      const origin = typeof payload.origin === 'string' ? payload.origin : '';
+      if (origin === 'cron' || origin === 'task_pair' || origin === 'delegation' || origin === ADVISORY_COUNCIL_L1_SOURCE) return;
+      defaultAdvisoryCouncilDriftWatchdog.recordHumanMessage(event.sessionId, {
+        source: typeof payload.source === 'string' ? payload.source : event.source,
+        now: event.ts,
+      });
     });
     serverLink.onBinaryMessage((data) => {
       handleTcpTunnelBinaryFrame(data, serverLink!);

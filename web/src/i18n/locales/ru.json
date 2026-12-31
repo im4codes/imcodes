@@ -7529,7 +7529,10 @@
     "identity": "Идентичность",
     "identity_title": "Настроить идентичность сеанса для @{{target}}",
     "identity_modal_title": "Идентичность сеанса · @{{target}}",
-    "mention_title": "Упомянуть @{{target}} в сообщении"
+    "mention_title": "Упомянуть @{{target}} в сообщении",
+    "error_all_and_council_conflict": "Нельзя одновременно использовать @all и @совет в одном сообщении.",
+    "error_empty_roster": "В этом окне не настроены участники быстрого взаимодействия.",
+    "tab_quick_collab": "Быстрая связь"
   },
   "workReports": {
     "title": "Отчёты о работе",
@@ -8929,6 +8932,182 @@
           }
         }
       }
+    }
+  },
+  "advisoryCouncil": {
+    "presets": {
+      "off": "Выкл (0)",
+      "lightweight_1": "Лёгкий (1)",
+      "ops_infra_2": "Эксплуатация (2)",
+      "general_3": "Общий (3)",
+      "engineering_3": "Инженерия (3)",
+      "product_growth_3": "Продукт и UX (3)",
+      "executive_5": "Совет (5)"
+    },
+    "templates": {
+      "lightweight_1": {
+        "label": "Один оппонент (1 советник)",
+        "description": "Один независимый советник для быстрой проверки."
+      },
+      "ops_infra_2": {
+        "label": "Надёжность и безопасность (2 советника)",
+        "description": "Откат, радиус поражения и границы безопасности."
+      },
+      "general_3": {
+        "label": "Сбалансированный совет (3 советника)",
+        "description": "Тройка для архитектуры, рисков и практичного исполнения."
+      },
+      "engineering_3": {
+        "label": "Инженерная тройка (3 советника)",
+        "description": "Архитектура, тесты/регрессия и совместимость."
+      },
+      "product_growth_3": {
+        "label": "Продукт и UX (3 советника)",
+        "description": "Удобство, дисциплина скоупа и оценка рисков."
+      },
+      "executive_5": {
+        "label": "Совет директоров (5 советников)",
+        "description": "Полный гетерогенный состав из 5 советников."
+      }
+    },
+    "roles": {
+      "devils_advocate": "Оппонент рисков",
+      "reliability_ops": "Советник надёжности",
+      "security_boundary": "Советник безопасности",
+      "architect": "Советник архитектуры",
+      "risk_auditor": "Советник рисков",
+      "pragmatist": "Советник исполнения",
+      "systems_architect": "Системный архитектор",
+      "qa_verifier": "Советник QA",
+      "compat_ops": "Советник совместимости",
+      "user_advocate": "Защитник UX",
+      "scope_keeper": "Советник скоупа",
+      "risk_compliance": "Советник соответствия",
+      "strategy_chair": "Советник стратегии",
+      "architecture_lead": "Советник архитектуры",
+      "security_compliance": "Советник безопасности",
+      "reliability_sre": "Советник надёжности",
+      "delivery_pragmatist": "Советник доставки"
+    },
+    "settings": {
+      "title": "Консультативный совет",
+      "help": "Настройте до {{max}} независимых советников для слепого кросс-вендорного обзора.",
+      "seatCount": "{{count}}/{{max}} советников",
+      "presetsLabel": "Шаблоны консультативного совета",
+      "empty": "Консультативный совет выключен. Выберите шаблон или добавьте советника.",
+      "defaultRoleLabel": "Советник {{index}}",
+      "roleLabelAria": "Название роли советника {{index}}",
+      "modelSelectAria": "Модель советника {{index}}",
+      "autoModel": "Авто (другой вендор)",
+      "removeAdvisor": "Удалить",
+      "removeAdvisorAria": "Удалить {{label}}",
+      "addAdvisor": "+ Добавить советника",
+      "limitReached": "Достигнут лимит ({{max}}/{{max}})",
+      "saveChanges": "Сохранить",
+      "advancedTitle": "Расширенные настройки",
+      "visibilityLabel": "Видимость по умолчанию",
+      "visibilityBlind": "Слепое (по умолчанию)",
+      "visibilityPublic": "Открытое",
+      "timeoutLabel": "Таймаут обзора ({{min}}-{{max}}с)",
+      "appliedNotice": "Состав применён ({{count}} советников).",
+      "disabledNotice": "Консультативный совет выключен.",
+      "savedNotice": "Настройки сохранены.",
+      "removedNotice": "Советник удалён.",
+      "advancedUnsupported": "Значения по умолчанию показаны только для чтения, пока сохранение не поддерживается сервером."
+    },
+    "timeline": {
+      "inProgress": "Совет проверяет {{voted}}/{{total}}",
+      "approved": "Совет · {{voted}}/{{total}} одобрено",
+      "selfCorrected": "Совет · Самокоррекция ({{count}}/{{total}} указали риск)",
+      "escalated": "Совет · Разногласие ({{voted}}/{{total}})",
+      "timeoutClosed": "Совет · Таймаут ({{voted}}/{{total}})",
+      "detailAria": "Подробности обзора совета",
+      "noBallotsYet": "Ожидание позиций советников…",
+      "optionFallback": "Вариант {{index}}"
+    },
+    "banner": {
+      "title": "Консультативный совет",
+      "tally": "{{voted}}/{{total}}",
+      "stanceWithText": "[{{alias}}] {{stance}}",
+      "stanceOption": "[{{alias}}] Вариант {{option}}",
+      "outcome": {
+        "approved": "Совет · Одобрено",
+        "self_corrected": "Совет · Самокоррекция",
+        "escalated": "Совет · Разногласие — нужно решение",
+        "timeout_closed": "Совет · Таймаут — нужно решение"
+      }
+    },
+    "driftWatchdog": {
+      "title": "Фоновая проверка отклонений",
+      "help": "Тихо проверяет соответствие цели после сжатия, вех или повторных сбоев. Не беспокоит, когда всё идёт по плану.",
+      "modes": {
+        "auto": "Авто",
+        "on": "Вкл.",
+        "off": "Выкл."
+      },
+      "sources": {
+        "org_default_on": "Орг. по умолчанию: вкл.",
+        "personal_default_off": "Личное по умолчанию: выкл.",
+        "explicit_on": "Включено вручную",
+        "explicit_off": "Выключено вручную",
+        "no_advisors": "Нет советников"
+      }
+    },
+    "driftAlert": {
+      "activePill": "Предупреждение · {{category}}",
+      "ackedPill": "Подтверждено · {{category}}",
+      "fromAdvisor": "Отмечено: {{advisor}}",
+      "acknowledge": "Понятно",
+      "acknowledged": "Подтверждено",
+      "ackFailed": "Не удалось подтвердить предупреждение. Повторите попытку.",
+      "classes": {
+        "goal_drift": "Отклонение от цели",
+        "redline_violation": "Нарушение правил",
+        "retry_loop": "Цикл повторов",
+        "scope_creep": "Расширение объёма"
+      }
+    },
+    "errors": {
+      "generic": "Не удалось обновить настройки совета. Повторите попытку.",
+      "advisory_council_invalid_request": "Некорректные параметры совета.",
+      "advisory_council_scope_forbidden": "Совет доступен только для основных сессий.",
+      "advisory_council_not_found": "Целевая сессия не найдена.",
+      "advisory_council_limit_exceeded": "Максимум 5 советников.",
+      "advisory_council_template_not_found": "Шаблон не найден.",
+      "advisory_council_daemon_offline": "Целевой узел не в сети.",
+      "advisory_council_timeout": "Истекло время ожидания.",
+      "advisory_council_internal_error": "Внутренняя ошибка обновления совета."
+    },
+    "picker_section_title": "Совет консультантов",
+    "picker_strip_aria": "Участники совета",
+    "broadcast_label": "совет",
+    "broadcast_chip": "@{{label}} ({{count}})",
+    "broadcast_capsule_title": "Отправить всем участникам совета",
+    "member_badge": "Советник",
+    "error_empty_council": "Активные советники в совете не настроены.",
+    "modal": {
+      "tabLabel": "Совет экспертов",
+      "quickActionsTitle": "Быстрые действия",
+      "currentSection": "Текущие советники",
+      "empty": "Советников пока нет. Выберите шаблон выше или добавьте существующую подсессию ниже.",
+      "advisorBadge": "Советник",
+      "adoptedBadge": "Добавлена",
+      "detachButton": "Убрать из совета",
+      "adoptSection": "Добавить из существующих подсессий",
+      "adoptHint": "Добавление автоматически закрепляет подсессию и исключает её из пула задач. Удаление снимает закрепление без остановки сессии.",
+      "adoptSearchPlaceholder": "Поиск подсессий…",
+      "adoptEmpty": "Нет доступных подсессий для добавления.",
+      "adoptButton": "В совет",
+      "inOpenPairBadge": "Задача выполняется",
+      "inOpenPairHint": "Дождитесь завершения активной задачи, прежде чем добавлять подсессию в совет.",
+      "daemonOffline": "Демон не в сети; список подсессий временно недоступен.",
+      "adoptedNotice": "{{name}} добавлена в Совет экспертов (закреплена и исключена из пула задач).",
+      "detachedNotice": "{{name}} убрана из Совета экспертов (возвращена в обычные подсессии).",
+      "errorInOpenPair": "Подсессия занята в активной задаче и не может войти в совет.",
+      "errorAlreadyAdvisor": "Эта подсессия уже входит в совет.",
+      "errorMaxReached": "Достигнут предел совета ({{max}} советников).",
+      "errorInvalidSubSession": "В совет можно добавить только активную подсессию этой главной сессии.",
+      "errorGeneric": "Не удалось выполнить операцию Совета экспертов."
     }
   }
 }

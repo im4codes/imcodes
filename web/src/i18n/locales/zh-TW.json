@@ -7529,7 +7529,10 @@
     "detail_host": "主控",
     "detail_roster": "群成員",
     "detail_recent_context": "近期內容",
-    "mention_title": "在訊息中 @{{target}}"
+    "mention_title": "在訊息中 @{{target}}",
+    "error_all_and_council_conflict": "同一則訊息不能同時包含 @所有人 與 @參謀團。",
+    "error_empty_roster": "目前視窗尚未加入一般快速協作成員。",
+    "tab_quick_collab": "快速協作"
   },
   "workReports": {
     "title": "工作匯報",
@@ -8929,6 +8932,182 @@
           }
         }
       }
+    }
+  },
+  "advisoryCouncil": {
+    "presets": {
+      "off": "關閉 (0)",
+      "lightweight_1": "輕量 (1)",
+      "ops_infra_2": "維運 (2)",
+      "general_3": "通用 (3)",
+      "engineering_3": "工程 (3)",
+      "product_growth_3": "產品成長 (3)",
+      "executive_5": "決策會 (5)"
+    },
+    "templates": {
+      "lightweight_1": {
+        "label": "單參謀質疑（1 位參謀）",
+        "description": "單一獨立跨廠商參謀，快速覆核關鍵假設。"
+      },
+      "ops_infra_2": {
+        "label": "維運與安全（2 位參謀）",
+        "description": "涵蓋回滾安全性與權限隔離邊界。"
+      },
+      "general_3": {
+        "label": "通用平衡（3 位參謀）",
+        "description": "兼顧架構、風控與執行務實度的三人參謀團。"
+      },
+      "engineering_3": {
+        "label": "工程三人組（3 位參謀）",
+        "description": "涵蓋系統架構、測試回歸與相容性維運。"
+      },
+      "product_growth_3": {
+        "label": "產品與體驗（3 位參謀）",
+        "description": "聚焦使用者體驗、範圍收斂與風險平衡。"
+      },
+      "executive_5": {
+        "label": "五人決策會（5 位參謀）",
+        "description": "面向高風險跨領域決策的五席異構參謀團。"
+      }
+    },
+    "roles": {
+      "devils_advocate": "風控質疑",
+      "reliability_ops": "可靠性參謀",
+      "security_boundary": "安全參謀",
+      "architect": "架構參謀",
+      "risk_auditor": "風控參謀",
+      "pragmatist": "執行參謀",
+      "systems_architect": "系統架構參謀",
+      "qa_verifier": "品質回歸參謀",
+      "compat_ops": "相容維運參謀",
+      "user_advocate": "體驗參謀",
+      "scope_keeper": "範圍參謀",
+      "risk_compliance": "合規風控參謀",
+      "strategy_chair": "戰略參謀",
+      "architecture_lead": "架構參謀",
+      "security_compliance": "安全參謀",
+      "reliability_sre": "可靠性參謀",
+      "delivery_pragmatist": "交付參謀"
+    },
+    "settings": {
+      "title": "參謀團",
+      "help": "為主會話設定最多 {{max}} 位獨立參謀，在關鍵決策前進行跨廠商盲審。",
+      "seatCount": "{{count}}/{{max}} 位參謀",
+      "presetsLabel": "參謀團範本",
+      "empty": "參謀團目前已關閉。選擇預設範本或新增參謀即可啟用。",
+      "defaultRoleLabel": "參謀 {{index}}",
+      "roleLabelAria": "第 {{index}} 位參謀角色名",
+      "modelSelectAria": "第 {{index}} 位參謀模型",
+      "autoModel": "自動（跨廠商優選）",
+      "removeAdvisor": "移除",
+      "removeAdvisorAria": "移除{{label}}",
+      "addAdvisor": "+ 新增參謀",
+      "limitReached": "已達上限（{{max}}/{{max}}）",
+      "saveChanges": "儲存",
+      "advancedTitle": "進階選項",
+      "visibilityLabel": "預設可見性",
+      "visibilityBlind": "盲審（預設）",
+      "visibilityPublic": "公開",
+      "timeoutLabel": "審閱逾時（{{min}}-{{max}}秒）",
+      "appliedNotice": "已套用參謀團設定（{{count}} 位參謀）。",
+      "disabledNotice": "已關閉參謀團。",
+      "savedNotice": "已儲存參謀團設定。",
+      "removedNotice": "已移除參謀。",
+      "advancedUnsupported": "目前顯示預設值（盲審 / 75 秒），待伺服器支援持久化後可修改。"
+    },
+    "timeline": {
+      "inProgress": "參謀團審閱中 {{voted}}/{{total}}",
+      "approved": "參謀團 · {{voted}}/{{total}} 放行",
+      "selfCorrected": "參謀團 · 已自糾（{{count}}/{{total}} 提示風險）",
+      "escalated": "參謀團 · 存在分歧（{{voted}}/{{total}}）",
+      "timeoutClosed": "參謀團 · 逾時收口（{{voted}}/{{total}}）",
+      "detailAria": "參謀團審閱詳情",
+      "noBallotsYet": "正在等待參謀意見…",
+      "optionFallback": "選項 {{index}}"
+    },
+    "banner": {
+      "title": "參謀團",
+      "tally": "{{voted}}/{{total}}",
+      "stanceWithText": "[{{alias}}] {{stance}}",
+      "stanceOption": "[{{alias}}] 選項 {{option}}",
+      "outcome": {
+        "approved": "參謀團 · 已放行",
+        "self_corrected": "參謀團 · 已自糾",
+        "escalated": "參謀團 · 存在分歧，請拍板",
+        "timeout_closed": "參謀團 · 逾時待拍板"
+      }
+    },
+    "driftWatchdog": {
+      "title": "背景防跑偏巡檢",
+      "help": "在上下文壓縮、里程碑完成或連續失敗時靜默核查是否偏離目標，正常時完全不打擾。",
+      "modes": {
+        "auto": "自動",
+        "on": "開啟",
+        "off": "關閉"
+      },
+      "sources": {
+        "org_default_on": "組織樹預設開",
+        "personal_default_off": "個人專案預設關",
+        "explicit_on": "已手動開啟",
+        "explicit_off": "已手動關閉",
+        "no_advisors": "無可用參謀"
+      }
+    },
+    "driftAlert": {
+      "activePill": "跑偏提醒 · {{category}}",
+      "ackedPill": "已確認提醒 · {{category}}",
+      "fromAdvisor": "由參謀「{{advisor}}」提示",
+      "acknowledge": "我知道了",
+      "acknowledged": "已確認",
+      "ackFailed": "確認提醒失敗，請稍後重試。",
+      "classes": {
+        "goal_drift": "目標偏離",
+        "redline_violation": "觸及紅線",
+        "retry_loop": "重複重試",
+        "scope_creep": "範圍擴張"
+      }
+    },
+    "errors": {
+      "generic": "更新參謀團設定失敗，請稍後重試。",
+      "advisory_council_invalid_request": "參謀團設定參數無效。",
+      "advisory_council_scope_forbidden": "僅主會話可設定參謀團。",
+      "advisory_council_not_found": "找不到目標主會話。",
+      "advisory_council_limit_exceeded": "參謀團最多支援 5 位參謀。",
+      "advisory_council_template_not_found": "找不到所選範本。",
+      "advisory_council_daemon_offline": "目標裝置目前離線。",
+      "advisory_council_timeout": "更新參謀團逾時。",
+      "advisory_council_internal_error": "更新參謀團時發生內部錯誤。"
+    },
+    "picker_section_title": "參謀團",
+    "picker_strip_aria": "參謀團成員",
+    "broadcast_label": "參謀團",
+    "broadcast_chip": "@{{label}} ({{count}})",
+    "broadcast_capsule_title": "群發給目前所有參謀團成員",
+    "member_badge": "參謀",
+    "error_empty_council": "目前尚未設定可用的參謀團席位。",
+    "modal": {
+      "tabLabel": "參謀團",
+      "quickActionsTitle": "快捷操作",
+      "currentSection": "目前參謀",
+      "empty": "尚無參謀。可點選上方範本快速啟用，或從下方既有子工作階段一鍵加入。",
+      "advisorBadge": "參謀",
+      "adoptedBadge": "子工作階段加入",
+      "detachButton": "移出參謀團",
+      "adoptSection": "從既有子工作階段加入參謀團",
+      "adoptHint": "加入後會自動置頂並脫離任務對與執行池自動派單；移出後自動取消置頂並回歸一般子工作階段，不會停止或刪除原工作階段。",
+      "adoptSearchPlaceholder": "搜尋子工作階段…",
+      "adoptEmpty": "目前沒有可加入的子工作階段。",
+      "adoptButton": "加入參謀團",
+      "inOpenPairBadge": "任務進行中",
+      "inOpenPairHint": "此子工作階段正在參與未結束的任務對，完成後方可加入參謀團。",
+      "daemonOffline": "節點離線中，暫時無法載入既有子工作階段。",
+      "adoptedNotice": "已將「{{name}}」加入參謀團（已自動置頂並脫離任務對派單）。",
+      "detachedNotice": "已將「{{name}}」移出參謀團（已取消置頂並回歸一般子工作階段）。",
+      "errorInOpenPair": "此子工作階段正在進行任務對，無法加入參謀團。",
+      "errorAlreadyAdvisor": "此子工作階段已在參謀團中。",
+      "errorMaxReached": "參謀團已達 {{max}} 位上限。",
+      "errorInvalidSubSession": "僅支援將此主工作階段下線上的子工作階段加入參謀團。",
+      "errorGeneric": "參謀團操作失敗。"
     }
   }
 }

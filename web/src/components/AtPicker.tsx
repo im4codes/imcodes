@@ -31,11 +31,16 @@ import { MACHINE_IDENTITY_UNAVAILABLE } from '@shared/machine-reference.js';
 import { listAgentSkills } from '../api/agent-skills.js';
 import {
   isQuickCollabAllToken,
+  isQuickCollabCouncilToken,
   isQuickCollabSubSessionKey,
   resolveQuickCollabMainSessionDisplayName,
   type QuickCollabAgentDto,
 } from '@shared/quick-collab-agents.js';
 import { filterQuickCollabAgents } from '../hooks/useQuickCollabAgents.js';
+import {
+  filterAdvisoryCouncilMembers,
+  type AdvisoryCouncilPickerMember,
+} from '../hooks/useAdvisoryCouncilMentions.js';
 import {
   agentSkillDisplayTitle,
   agentSkillSourceLabel,
@@ -92,6 +97,12 @@ interface AtPickerProps {
   onOpenQuickCollabManager?: () => void;
   /** Hide the quick-collab horizontal strip when the current scope does not support it (e.g. external relay). */
   showQuickCollabStrip?: boolean;
+  /** Pinned Advisory Council members owned by this main session (shown in a separate section below quick-collab). */
+  councilMembers?: AdvisoryCouncilPickerMember[];
+  /** Insert the canonical `@(council/council)-(<label>)` broadcast capsule. */
+  onSelectCouncilAll?: () => void;
+  /** Insert a canonical `@(<serverId>/<sessionKey>)-(<alias>)` marker for one advisor. */
+  onSelectCouncilMember?: (member: AdvisoryCouncilPickerMember) => void;
   serverId?: string;
   onSelectAllConfig?: (config: P2pSavedConfig, rounds: number, modeOverride: string) => void;
   /** Launch a Team discussion directly with the chosen combo/mode and round count. */
@@ -232,6 +243,9 @@ export function AtPicker({
   onSelectQuickCollabAll,
   onOpenQuickCollabManager,
   showQuickCollabStrip = true,
+  councilMembers = [],
+  onSelectCouncilAll,
+  onSelectCouncilMember,
   serverId,
   onLaunchTeam,
   onClose,
@@ -257,9 +271,11 @@ export function AtPicker({
     [chooserCategories],
   );
   const [category, setCategory] = useState<Category>('choose');
-  const [focusZone, setFocusZone] = useState<'quick_agents' | 'categories'>(showQuickCollabStrip ? 'quick_agents' : 'categories');
+  const [focusZone, setFocusZone] = useState<'quick_agents' | 'council' | 'categories'>(showQuickCollabStrip ? 'quick_agents' : 'categories');
   const [quickAgentIdx, setQuickAgentIdx] = useState(0);
+  const [councilIdx, setCouncilIdx] = useState(0);
   const quickStripRef = useRef<HTMLDivElement>(null);
+  const councilSectionRef = useRef<HTMLDivElement>(null);
   const filteredQuickAgents = useMemo(
     () => filterQuickCollabAgents(quickCollabAgents, query),
     [quickCollabAgents, query],
@@ -280,6 +296,23 @@ export function AtPicker({
   const quickAllOffset = showQuickAllChip ? 1 : 0;
   // Total horizontal slots = optional @all chip + filtered pinned agents + trailing `+` button.
   const quickSlotCount = quickAllOffset + filteredQuickAgents.length + 1;
+  // Separate Advisory Council section below quick-collab (hidden when no advisors are configured).
+  const filteredCouncilMembers = useMemo(
+    () => filterAdvisoryCouncilMembers(councilMembers, query),
+    [councilMembers, query],
+  );
+  const showCouncilAllChip = useMemo(() => {
+    if (!showQuickCollabStrip || councilMembers.length === 0 || !onSelectCouncilAll) return false;
+    const trimmed = query.trim().toLowerCase();
+    if (!trimmed) return true;
+    const localLabel = t('advisoryCouncil.broadcast_label').toLowerCase();
+    return 'council'.startsWith(trimmed)
+      || isQuickCollabCouncilToken(trimmed)
+      || localLabel.includes(trimmed);
+  }, [showQuickCollabStrip, councilMembers.length, onSelectCouncilAll, query, t]);
+  const councilAllOffset = showCouncilAllChip ? 1 : 0;
+  const councilSlotCount = councilAllOffset + filteredCouncilMembers.length;
+  const showCouncilSection = showQuickCollabStrip && councilMembers.length > 0 && councilSlotCount > 0;
   // Alias list is filtered by the same inline query (name + description) the
   // rest of the picker uses. Selecting one inserts its `;;(name)` marker only.
   const { filtered: aliasResults } = useAliases(category === 'aliases' ? query : undefined);
@@ -470,6 +503,7 @@ export function AtPicker({
     setCategory('choose');
     setFocusZone(showQuickCollabStrip ? 'quick_agents' : 'categories');
     setQuickAgentIdx(0);
+    setCouncilIdx(0);
     setHighlightIdx(0);
     setFileResults([]);
   }, [visible, showQuickCollabStrip]);
@@ -489,18 +523,25 @@ export function AtPicker({
     if (!visible) return;
     setHighlightIdx(0);
     setQuickAgentIdx(0);
+    setCouncilIdx(0);
     if (categoryRef.current === 'choose' && query && showQuickCollabStrip) {
       setFocusZone('quick_agents');
     }
   }, [query, visible, showQuickCollabStrip]);
 
-  // Keep the focused horizontal quick-collab chip scrolled into view.
+  // Keep the focused horizontal quick-collab chip or council row scrolled into view.
   useEffect(() => {
-    if (!visible || category !== 'choose' || focusZone !== 'quick_agents') return;
-    const strip = quickStripRef.current;
-    const active = strip?.querySelector<HTMLElement>('[data-quick-hl="true"]');
-    active?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
-  }, [visible, category, focusZone, quickAgentIdx, filteredQuickAgents.length]);
+    if (!visible || category !== 'choose') return;
+    if (focusZone === 'quick_agents') {
+      const strip = quickStripRef.current;
+      const active = strip?.querySelector<HTMLElement>('[data-quick-hl="true"]');
+      active?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    } else if (focusZone === 'council') {
+      const section = councilSectionRef.current;
+      const active = section?.querySelector<HTMLElement>('[data-council-hl="true"]');
+      active?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    }
+  }, [visible, category, focusZone, quickAgentIdx, councilIdx, filteredQuickAgents.length, filteredCouncilMembers.length]);
 
   useLayoutEffect(() => {
     if (!visible) return;
@@ -541,8 +582,13 @@ export function AtPicker({
           }
           if (e.key === 'ArrowDown') {
             e.preventDefault(); e.stopPropagation();
-            setFocusZone('categories');
-            setHighlightIdx(0);
+            if (showCouncilSection) {
+              setFocusZone('council');
+              setCouncilIdx(0);
+            } else {
+              setFocusZone('categories');
+              setHighlightIdx(0);
+            }
             return;
           }
           if (e.key === 'ArrowUp') {
@@ -565,11 +611,51 @@ export function AtPicker({
           }
           return;
         }
-        // Lower categories zone: ↑ from index 0 returns to the top horizontal quick-collab row.
+        // Continuous vertical navigation through the Advisory Council section:
+        // @council broadcast row first, then each individual advisor.
+        if (showCouncilSection && focusZone === 'council') {
+          if (e.key === 'ArrowDown') {
+            e.preventDefault(); e.stopPropagation();
+            if (councilIdx + 1 < councilSlotCount) {
+              setCouncilIdx((i) => i + 1);
+            } else {
+              setFocusZone('categories');
+              setHighlightIdx(0);
+            }
+            return;
+          }
+          if (e.key === 'ArrowUp') {
+            e.preventDefault(); e.stopPropagation();
+            if (councilIdx > 0) {
+              setCouncilIdx((i) => i - 1);
+            } else {
+              setFocusZone('quick_agents');
+              setQuickAgentIdx(0);
+            }
+            return;
+          }
+          if (e.key === 'Enter') {
+            e.preventDefault(); e.stopPropagation();
+            if (showCouncilAllChip && councilIdx === 0) {
+              onSelectCouncilAll?.();
+            } else {
+              const advisor = filteredCouncilMembers[councilIdx - councilAllOffset];
+              if (advisor) onSelectCouncilMember?.(advisor);
+            }
+            return;
+          }
+          return;
+        }
+        // Lower categories zone: ↑ from index 0 returns to the last council row (if present) or top quick-collab strip.
         if (showQuickCollabStrip && e.key === 'ArrowUp' && activeNavigationIndex <= 0) {
           e.preventDefault(); e.stopPropagation();
-          setFocusZone('quick_agents');
-          setQuickAgentIdx(0);
+          if (showCouncilSection) {
+            setFocusZone('council');
+            setCouncilIdx(councilSlotCount - 1);
+          } else {
+            setFocusZone('quick_agents');
+            setQuickAgentIdx(0);
+          }
           return;
         }
         if (handleNavigationKey(e)) return;
@@ -685,7 +771,7 @@ export function AtPicker({
         }
       }
     },
-    [visible, category, focusZone, showQuickCollabStrip, quickAgentIdx, quickSlotCount, filteredQuickAgents, query, activeNavigationIndex, chooserCategories, fileResults, delegateAgents, aliasResults, machineResults, machineAll, machineGroups.length, activeMachineGroup, setMachineGroup, serverResults, filteredSkills, teamRoundsIdx, teamComboOptions, chooserIndexFor, returnToChooser, handleNavigationKey, onClose, onSelectFile, onSelectDelegateAgent, onSelectAlias, onSelectMachine, onSelectServer, onSelectSkill, onSelectQuickCollabAgent, onOpenQuickCollabManager, onLaunchTeam],
+    [visible, category, focusZone, showQuickCollabStrip, showCouncilSection, quickAgentIdx, quickSlotCount, quickAllOffset, showQuickAllChip, filteredQuickAgents, councilIdx, councilSlotCount, councilAllOffset, showCouncilAllChip, filteredCouncilMembers, query, activeNavigationIndex, chooserCategories, fileResults, delegateAgents, aliasResults, machineResults, machineAll, machineGroups.length, activeMachineGroup, setMachineGroup, serverResults, filteredSkills, teamRoundsIdx, teamComboOptions, chooserIndexFor, returnToChooser, handleNavigationKey, onClose, onSelectFile, onSelectDelegateAgent, onSelectAlias, onSelectMachine, onSelectServer, onSelectSkill, onSelectQuickCollabAgent, onSelectQuickCollabAll, onSelectCouncilAll, onSelectCouncilMember, onOpenQuickCollabManager, onLaunchTeam],
   );
 
   // Keep one capture listener for the lifetime of the open picker. Rebinding a
@@ -704,9 +790,10 @@ export function AtPicker({
 
   if (!visible) return null;
 
-  // ── Category chooser + top horizontal quick-collab strip ──
+  // ── Category chooser + top horizontal quick-collab strip + Advisory Council section ──
   if (category === 'choose') {
     const isQuickZone = showQuickCollabStrip && focusZone === 'quick_agents';
+    const isCouncilZone = showCouncilSection && focusZone === 'council';
     const showExpandedAddHint = quickCollabAgents.length === 0;
     return (
       <div ref={containerRef} class="at-picker" role="listbox" aria-label="@" style={containerStyle}>
@@ -794,8 +881,75 @@ export function AtPicker({
         <div class="quick-collab-strip-divider" aria-hidden="true" />
         </>
         )}
+        {showCouncilSection && (
+          <>
+            <div
+              ref={councilSectionRef}
+              class="at-picker-council-section"
+              data-testid="at-picker-council-section"
+              role="group"
+              aria-label={t('advisoryCouncil.picker_strip_aria')}
+            >
+              <div class="at-picker-council-header">
+                <span>{t('advisoryCouncil.picker_section_title')}</span>
+                <span class="at-picker-council-badge">{councilMembers.length}</span>
+              </div>
+              {showCouncilAllChip && (
+                <button
+                  key="__council_all__"
+                  type="button"
+                  role="option"
+                  aria-selected={isCouncilZone && councilIdx === 0 ? 'true' : 'false'}
+                  data-council-hl={isCouncilZone && councilIdx === 0 ? 'true' : undefined}
+                  data-testid="at-picker-council-all-row"
+                  class={`at-picker-council-row is-broadcast${isCouncilZone && councilIdx === 0 ? ' is-active' : ''}`}
+                  title={t('advisoryCouncil.broadcast_capsule_title')}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onMouseEnter={() => {
+                    setFocusZone('council');
+                    setCouncilIdx(0);
+                  }}
+                  onClick={() => onSelectCouncilAll?.()}
+                >
+                  <span class="at-picker-council-badge">{t('advisoryCouncil.member_badge')}</span>
+                  <span class="at-picker-council-label">
+                    {t('advisoryCouncil.broadcast_chip', { label: t('advisoryCouncil.broadcast_label'), count: councilMembers.length })}
+                  </span>
+                </button>
+              )}
+              {filteredCouncilMembers.map((member, idx) => {
+                const slotIdx = councilAllOffset + idx;
+                const hl = isCouncilZone && councilIdx === slotIdx;
+                return (
+                  <button
+                    key={member.slotId + ':' + member.sessionKey}
+                    type="button"
+                    role="option"
+                    aria-selected={hl ? 'true' : 'false'}
+                    data-council-hl={hl ? 'true' : undefined}
+                    data-testid={`at-picker-council-member-${member.slotId}`}
+                    class={`at-picker-council-row${hl ? ' is-active' : ''}`}
+                    title={member.sessionKey}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onMouseEnter={() => {
+                      setFocusZone('council');
+                      setCouncilIdx(slotIdx);
+                    }}
+                    onClick={() => onSelectCouncilMember?.(member)}
+                  >
+                    <span class={`quick-collab-dot${member.online ? ' is-online' : ''}`} aria-hidden="true" />
+                    <span class="at-picker-council-badge">{t('advisoryCouncil.member_badge')}</span>
+                    <span class="at-picker-council-label">@{member.effectiveAlias}</span>
+                    {member.agentType && <span class="at-picker-council-meta">{member.agentType}</span>}
+                  </button>
+                );
+              })}
+            </div>
+            <div class="quick-collab-strip-divider" aria-hidden="true" />
+          </>
+        )}
         {chooserCategories.map((opt, idx) => {
-          const hl = !isQuickZone && activeNavigationIndex === idx;
+          const hl = !isQuickZone && !isCouncilZone && activeNavigationIndex === idx;
           return (
             <div
               key={opt.id}

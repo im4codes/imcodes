@@ -53,6 +53,11 @@ import { ACCOUNT_WS_CLOSE_CODE, USER_STATUS, isUserStatusActive, userStatusDenia
 import { AUTH_ERROR_CODES } from '../../../shared/auth-error-codes.js';
 import { applyCronExecutionResult } from '../cron/execution-result.js';
 import {
+  handleAdvisoryCouncilWsMessage,
+  registerPendingAdvisoryCouncilRpc,
+  type AdvisoryCouncilRpcOutcome,
+} from './advisory-council-rpc.js';
+import {
   clearPendingIncognitoPinsForHost,
   handleBrowserIncognitoTransportConfigUpdate,
   handleDaemonSubSessionPinAck,
@@ -16150,6 +16155,15 @@ export class WsBridge {
       || handleDaemonSubSessionPinAck(this.subSessionPinSyncHost(), msg)) {
       return;
     }
+    if (this.db && typeof msg.type === 'string' && msg.type.startsWith('advisory_council.')) {
+      void handleAdvisoryCouncilWsMessage(
+        this.db,
+        this.serverId,
+        msg,
+        (frame) => this.broadcastToBrowsers(JSON.stringify(frame)),
+      );
+      return;
+    }
     if (type === SESSION_CONTROL_RPC_MSG.RELABEL_SYNC) {
       if (!this.db || this.daemonNodeRole === NODE_ROLE.CONTROLLED) return;
       const db = this.db;
@@ -24894,6 +24908,34 @@ export class WsBridge {
     }
     return this.machineConfigRequests.request(frame.requestId, timeoutMs, () => {
       this.daemonWs!.send(JSON.stringify(frame));
+    });
+  }
+
+  sendAdvisoryCouncilRpc(params: {
+    sessionName: string;
+    action: import('./advisory-council-rpc.js').AdvisoryCouncilRpcAction;
+    templateId?: string | null;
+    slots?: import('../../../shared/advisory-council.js').AdvisoryCouncilSlotConfig[];
+    slotId?: string;
+    subSessionName?: string;
+    roleLabel?: string;
+    defaultVisibility?: import('../../../shared/advisory-council.js').AdvisoryCouncilVoteVisibility;
+    timeoutSec?: number;
+    driftWatchdogMode?: import('../../../shared/advisory-council.js').AdvisoryDriftWatchdogMode;
+  }): Promise<AdvisoryCouncilRpcOutcome> {
+    return registerPendingAdvisoryCouncilRpc({
+      serverId: this.serverId,
+      sessionName: params.sessionName,
+      sendToDaemon: (payload) => this.sendToDaemon(payload) === true,
+      action: params.action,
+      templateId: params.templateId,
+      slots: params.slots,
+      slotId: params.slotId,
+      subSessionName: params.subSessionName,
+      roleLabel: params.roleLabel,
+      defaultVisibility: params.defaultVisibility,
+      timeoutSec: params.timeoutSec,
+      driftWatchdogMode: params.driftWatchdogMode,
     });
   }
 

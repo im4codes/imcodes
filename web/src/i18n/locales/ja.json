@@ -7529,7 +7529,10 @@
     "identity": "アイデンティティ",
     "identity_title": "@{{target}} のセッション別アイデンティティを編集",
     "identity_modal_title": "セッションアイデンティティ · @{{target}}",
-    "mention_title": "メッセージで @{{target}} をメンション"
+    "mention_title": "メッセージで @{{target}} をメンション",
+    "error_all_and_council_conflict": "同じメッセージ内で @all と @参謀団 を同時に指定できません。",
+    "error_empty_roster": "このウィンドウにクイックコラボメンバーが設定されていません。",
+    "tab_quick_collab": "クイックコラボ"
   },
   "workReports": {
     "title": "業務レポート",
@@ -8929,6 +8932,182 @@
           }
         }
       }
+    }
+  },
+  "advisoryCouncil": {
+    "presets": {
+      "off": "オフ (0)",
+      "lightweight_1": "軽量 (1)",
+      "ops_infra_2": "運用 (2)",
+      "general_3": "標準 (3)",
+      "engineering_3": "開発 (3)",
+      "product_growth_3": "製品・UX (3)",
+      "executive_5": "意思決定 (5)"
+    },
+    "templates": {
+      "lightweight_1": {
+        "label": "単一アドバイザー（1名）",
+        "description": "迅速な仮説確認のための独立アドバイザー1名。"
+      },
+      "ops_infra_2": {
+        "label": "運用・セキュリティ（2名）",
+        "description": "ロールバック安全性と権限境界を検証。"
+      },
+      "general_3": {
+        "label": "バランス構成（3名）",
+        "description": "設計・リスク・実行の三者構成。"
+      },
+      "engineering_3": {
+        "label": "エンジニアリング（3名）",
+        "description": "設計・回帰テスト・互換性運用を重視。"
+      },
+      "product_growth_3": {
+        "label": "製品・UX（3名）",
+        "description": "使いやすさ・スコープ管理・リスク調整。"
+      },
+      "executive_5": {
+        "label": "5名レビュー会議（5名）",
+        "description": "重要判断向けの5席異種構成。"
+      }
+    },
+    "roles": {
+      "devils_advocate": "リスク検証",
+      "reliability_ops": "信頼性アドバイザー",
+      "security_boundary": "セキュリティ",
+      "architect": "設計アドバイザー",
+      "risk_auditor": "リスク管理",
+      "pragmatist": "実行アドバイザー",
+      "systems_architect": "システム設計",
+      "qa_verifier": "QA・回帰検証",
+      "compat_ops": "互換・運用",
+      "user_advocate": "ユーザー視点",
+      "scope_keeper": "スコープ管理",
+      "risk_compliance": "信頼・リスク",
+      "strategy_chair": "戦略アドバイザー",
+      "architecture_lead": "設計リード",
+      "security_compliance": "セキュリティ",
+      "reliability_sre": "信頼性SRE",
+      "delivery_pragmatist": "デリバリー"
+    },
+    "settings": {
+      "title": "アドバイザリー会議",
+      "help": "最大 {{max}} 名の独立アドバイザーを設定し、重要判断前にブラインドレビューを行います。",
+      "seatCount": "{{count}}/{{max}} 名",
+      "presetsLabel": "プリセット",
+      "empty": "アドバイザリー会議はオフです。プリセットを選択するか追加してください。",
+      "defaultRoleLabel": "アドバイザー {{index}}",
+      "roleLabelAria": "アドバイザー {{index}} の役割名",
+      "modelSelectAria": "アドバイザー {{index}} のモデル",
+      "autoModel": "自動（異ベンダー）",
+      "removeAdvisor": "削除",
+      "removeAdvisorAria": "{{label}} を削除",
+      "addAdvisor": "+ アドバイザー追加",
+      "limitReached": "上限に達しました（{{max}}/{{max}}）",
+      "saveChanges": "保存",
+      "advancedTitle": "詳細設定",
+      "visibilityLabel": "既定の公開設定",
+      "visibilityBlind": "ブラインド（既定）",
+      "visibilityPublic": "公開",
+      "timeoutLabel": "タイムアウト（{{min}}-{{max}}秒）",
+      "appliedNotice": "アドバイザリー会議を適用しました（{{count}}名）。",
+      "disabledNotice": "アドバイザリー会議をオフにしました。",
+      "savedNotice": "設定を保存しました。",
+      "removedNotice": "アドバイザーを削除しました。",
+      "advancedUnsupported": "サーバー保存が有効になるまで、既定値を読み取り専用で表示しています。"
+    },
+    "timeline": {
+      "inProgress": "レビュー中 {{voted}}/{{total}}",
+      "approved": "会議 · {{voted}}/{{total}} 承認",
+      "selfCorrected": "会議 · 自己修正（{{count}}/{{total}} がリスク指摘）",
+      "escalated": "会議 · 意見対立（{{voted}}/{{total}}）",
+      "timeoutClosed": "会議 · タイムアウト（{{voted}}/{{total}}）",
+      "detailAria": "レビュー詳細",
+      "noBallotsYet": "意見を待機中…",
+      "optionFallback": "選択肢 {{index}}"
+    },
+    "banner": {
+      "title": "アドバイザリー会議",
+      "tally": "{{voted}}/{{total}}",
+      "stanceWithText": "[{{alias}}] {{stance}}",
+      "stanceOption": "[{{alias}}] 選択肢 {{option}}",
+      "outcome": {
+        "approved": "会議 · 承認済み",
+        "self_corrected": "会議 · 自己修正済み",
+        "escalated": "会議 · 意見対立 — 判断が必要",
+        "timeout_closed": "会議 · タイムアウト — 判断が必要"
+      }
+    },
+    "driftWatchdog": {
+      "title": "バックグラウンド逸脱チェック",
+      "help": "コンテキスト圧縮・マイルストーン完了・連続失敗時に静かに方針ズレを確認し、問題がなければ通知しません。",
+      "modes": {
+        "auto": "自動",
+        "on": "オン",
+        "off": "オフ"
+      },
+      "sources": {
+        "org_default_on": "組織デフォルト: オン",
+        "personal_default_off": "個人デフォルト: オフ",
+        "explicit_on": "手動でオン",
+        "explicit_off": "手動でオフ",
+        "no_advisors": "参謀なし"
+      }
+    },
+    "driftAlert": {
+      "activePill": "逸脱の注意 · {{category}}",
+      "ackedPill": "確認済み · {{category}}",
+      "fromAdvisor": "指摘: {{advisor}}",
+      "acknowledge": "確認しました",
+      "acknowledged": "確認済み",
+      "ackFailed": "確認処理に失敗しました。もう一度お試しください。",
+      "classes": {
+        "goal_drift": "目標からの逸脱",
+        "redline_violation": "ルール違反",
+        "retry_loop": "繰り返しリトライ",
+        "scope_creep": "スコープ拡大"
+      }
+    },
+    "errors": {
+      "generic": "設定を更新できませんでした。もう一度お試しください。",
+      "advisory_council_invalid_request": "設定パラメータが無効です。",
+      "advisory_council_scope_forbidden": "メインセッションのみ設定できます。",
+      "advisory_council_not_found": "対象セッションが見つかりません。",
+      "advisory_council_limit_exceeded": "最大5名まで設定できます。",
+      "advisory_council_template_not_found": "プリセットが見つかりません。",
+      "advisory_council_daemon_offline": "対象マシンがオフラインです。",
+      "advisory_council_timeout": "更新がタイムアウトしました。",
+      "advisory_council_internal_error": "更新中に内部エラーが発生しました。"
+    },
+    "picker_section_title": "参謀団",
+    "picker_strip_aria": "参謀団メンバー",
+    "broadcast_label": "参謀団",
+    "broadcast_chip": "@{{label}} ({{count}})",
+    "broadcast_capsule_title": "参謀団の全メンバーへ一斉送信",
+    "member_badge": "参謀",
+    "error_empty_council": "有効な参謀団メンバーが設定されていません。",
+    "modal": {
+      "tabLabel": "参謀団",
+      "quickActionsTitle": "クイック操作",
+      "currentSection": "現在の参謀",
+      "empty": "参謀はまだいません。上のテンプレートを選ぶか、下の既存サブセッションから追加してください。",
+      "advisorBadge": "参謀",
+      "adoptedBadge": "追加済み",
+      "detachButton": "参謀団から外す",
+      "adoptSection": "既存のサブセッションから追加",
+      "adoptHint": "追加すると自動ピン留めされ、タスクペアと実行プールから除外されます。外すとピン留めが解除され、セッションは停止せずに通常へ戻ります。",
+      "adoptSearchPlaceholder": "サブセッションを検索…",
+      "adoptEmpty": "追加できるサブセッションはありません。",
+      "adoptButton": "参謀団に追加",
+      "inOpenPairBadge": "タスク実行中",
+      "inOpenPairHint": "進行中のタスクが完了するまで参謀団に追加できません。",
+      "daemonOffline": "ノードがオフラインのためサブセッションを取得できません。",
+      "adoptedNotice": "「{{name}}」を参謀団に追加しました（自動ピン留め・タスク割当除外）。",
+      "detachedNotice": "「{{name}}」を参謀団から外しました（ピン留め解除・通常復帰）。",
+      "errorInOpenPair": "このサブセッションは進行中のタスクがあるため追加できません。",
+      "errorAlreadyAdvisor": "このサブセッションは既に参謀団に参加しています。",
+      "errorMaxReached": "参謀団の上限（{{max}} 名）に達しています。",
+      "errorInvalidSubSession": "このメインセッションのアクティブなサブセッションのみ追加できます。",
+      "errorGeneric": "参謀団の操作に失敗しました。"
     }
   }
 }

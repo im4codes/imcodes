@@ -1569,6 +1569,7 @@ export class TaskPairService {
           brain, taskIds: [taskId], messageIdPrefix: taskPairMessageIdPrefix(taskId, 'brain-line-done-no-auditor'), result,
         })));
     }
+    let notifiedList = stored ? [...stored.liveness.notified] : [];
     // An audited pair's PASS (and, as a backstop, its later DONE) gets Brain
     // a notice with the verdict and material by itself -- owner report: two
     // PASSed pairs sat unintegrated for hours because Brain relied on the
@@ -1580,14 +1581,36 @@ export class TaskPairService {
       && ((transition.toStatus === 'passed' && transition.fromStatus !== 'passed')
         || (input.marker.knownVerb === 'DONE' && transition.toStatus === 'done' && transition.fromStatus !== 'done'))) {
       const key = `pass-done-notice:${stored.state.round}`;
-      if (!stored.liveness.notified.includes(key)) {
-        store.saveLiveness(input.project, stored.state.taskId, { ...stored.liveness, notified: [...stored.liveness.notified, key] });
+      if (!notifiedList.includes(key)) {
+        notifiedList = [...notifiedList, key];
+        store.saveLiveness(input.project, stored.state.taskId, { ...stored.liveness, notified: notifiedList });
         this.#track(sendTaskPairMessage(
           stored.state.brain, stored.state.taskId, TASK_PAIR_PASS_DONE_NOTICE_REASON,
           buildPassDoneNoticeMessage(stored.state),
           undefined,
           [{ project: input.project, taskId: stored.state.taskId, epoch: stored.state.scheduling?.epoch ?? 0 }],
         ));
+      }
+    }
+    // Fire Advisory Council background drift milestone check once per pair per round
+    // for ALL completion paths (audited PASS, no-auditor DONE awaiting decision, or DONE -> done).
+    if (stored && stored.state.brain
+      && ((transition.toStatus === 'passed' && transition.fromStatus !== 'passed')
+        || (input.marker.knownVerb === 'DONE' && transition.toStatus === TASK_PAIR_STATUS_AWAITING_BRAIN_DECISION
+          && transition.fromStatus !== TASK_PAIR_STATUS_AWAITING_BRAIN_DECISION
+          && stored.state.auditor === TASK_PAIR_NO_AUDITOR)
+        || (input.marker.knownVerb === 'DONE' && transition.toStatus === 'done' && transition.fromStatus !== 'done'))) {
+      const driftKey = `drift-milestone:${stored.state.round}`;
+      if (!notifiedList.includes(driftKey)) {
+        notifiedList = [...notifiedList, driftKey];
+        store.saveLiveness(input.project, stored.state.taskId, { ...stored.liveness, notified: notifiedList });
+        const milestoneEventKey = `task-pair:${stored.state.taskId}:round:${stored.state.round}`;
+        void import('../advisory-council-drift-watchdog.js')
+          .then(({ defaultAdvisoryCouncilDriftWatchdog }) => defaultAdvisoryCouncilDriftWatchdog.onMilestone(
+            stored.state.brain,
+            { eventKey: milestoneEventKey },
+          ))
+          .catch(() => {});
       }
     }
     if (input.marker.knownVerb === 'DISPATCH' && transition.pair?.executor

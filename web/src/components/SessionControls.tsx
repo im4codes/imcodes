@@ -155,7 +155,9 @@ import {
   QUICK_COLLAB_SEND_STATUS,
   buildQuickCollabAllComposerReference,
   buildQuickCollabComposerReference,
+  buildQuickCollabCouncilComposerReference,
   isQuickCollabAllMarker,
+  isQuickCollabCouncilMarker,
   isQuickCollabSubSessionKey,
   parseLeadingQuickCollabMentions,
   resolveQuickCollabMainSessionDisplayName,
@@ -167,6 +169,7 @@ import {
   QUICK_COLLAB_OPEN_MANAGER_EVENT,
   useQuickCollabAgents,
 } from '../hooks/useQuickCollabAgents.js';
+import { useAdvisoryCouncilMentions } from '../hooks/useAdvisoryCouncilMentions.js';
 import { sendQuickCollabMessage } from '../api/quick-collab.js';
 import {
   buildQuickCollabOriginAttachments,
@@ -6003,6 +6006,24 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     relayCacheScope: quickCollabRelayCacheScope,
     enabled: quickCollabAvailable,
   });
+  const councilMentions = useAdvisoryCouncilMentions(
+    matchedWs,
+    serverId,
+    activeSession?.name,
+    subSessions,
+    {
+      enabled: quickCollabAvailable,
+      isMainSession: !subSessionId,
+      relayOrigin: quickCollabExternalRelayOrigin,
+      accountUserId: quickCollabExplicitAccountUserId,
+    },
+  );
+  const nonAdvisorQuickCollabAgents = useMemo(
+    () => (councilMentions.councilSessionKeys.size > 0
+      ? quickCollab.agents.filter((a) => !councilMentions.councilSessionKeys.has(`${a.targetServerId}\0${a.targetSessionKey}`))
+      : quickCollab.agents),
+    [councilMentions.councilSessionKeys, quickCollab.agents],
+  );
   const quickCollabOpenedFromAtPickerRef = useRef(false);
   useEffect(() => {
     if (!quickCollabAvailable && quickCollabModalOpen) {
@@ -11687,7 +11708,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     ) {
       const rawBody = divRef.current ? readComposerElementText(divRef.current).trim() : '';
       if (rawBody.startsWith('@') && !isSlashControlCommandText(rawBody)) {
-        const parsedMembers = quickCollab.agents.map((a) => ({
+        const parsedMembers = nonAdvisorQuickCollabAgents.map((a) => ({
           serverId: a.targetServerId,
           sessionKey: a.targetSessionKey,
           kind: a.targetKind,
@@ -11695,7 +11716,19 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           defaultName: a.defaultName,
           missing: a.missing,
         }));
-        const parsedLead = parseLeadingQuickCollabMentions(rawBody, parsedMembers);
+        const parsedLead = parseLeadingQuickCollabMentions(rawBody, parsedMembers, councilMentions.councilMembers);
+        if (parsedLead.isAll && parsedLead.isCouncil) {
+          showSendWarning(t('quick_collab.error_all_and_council_conflict'));
+          return;
+        }
+        if (parsedLead.isCouncil && parsedLead.targets.length === 0) {
+          showSendWarning(t('advisoryCouncil.error_empty_council'));
+          return;
+        }
+        if (parsedLead.isAll && parsedLead.targets.length === 0) {
+          showSendWarning(t('quick_collab.error_empty_roster'));
+          return;
+        }
         if (parsedLead.targets.length > 0 && (parsedLead.body.length > 0 || attachments.length > 0 || uploading)) {
           if (
             uploading
@@ -11730,7 +11763,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           const originAttachments = hasAttachments
             ? buildQuickCollabOriginAttachments(sentAttachments)
             : undefined;
-          const bindTargetsSnapshot = !parsedLead.isAll || hasAttachments;
+          const bindTargetsSnapshot = (!parsedLead.isAll && !parsedLead.isCouncil) || hasAttachments;
           void sendQuickCollabMessage(
             {
               hostServerId,
@@ -11739,6 +11772,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               displayText: hostDisplayText,
               ...(originAttachments ? { originAttachments } : {}),
               ...(parsedLead.isAll ? { all: true } : {}),
+              ...(parsedLead.isCouncil ? { council: true } : {}),
               wakeHostOnReply: sentWakeHost,
               targets: bindTargetsSnapshot
                 ? parsedLead.targets.map((tgt) => ({
@@ -11803,7 +11837,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         focusComposerForTyping({ moveCursorToEnd: true });
       }
     }
-  }, [activeSession?.name, attachmentDraftKey, attachments, buildSendPayload, clearSendWarning, draftKey, editingQueuedMessageId, focusComposerForTyping, mountedSkills.length, onSuccessToast, pendingDelegateTarget, publishComposerText, quickCollab.agents, quickCollabAvailable, quickCollabExplicitAccountUserId, quickCollabExternalRelayOrigin, quickCollabWakeHost, quotes?.length, requestSend, serverId, showSendWarning, t, taskQuote, uploading]);
+  }, [activeSession?.name, attachmentDraftKey, attachments, buildSendPayload, clearSendWarning, councilMentions.councilMembers, draftKey, editingQueuedMessageId, focusComposerForTyping, mountedSkills.length, nonAdvisorQuickCollabAgents, onSuccessToast, pendingDelegateTarget, publishComposerText, quickCollabAvailable, quickCollabExplicitAccountUserId, quickCollabExternalRelayOrigin, quickCollabWakeHost, quotes?.length, requestSend, serverId, showSendWarning, t, taskQuote, uploading]);
 
   const handleQuickAgentDelegationDispatch = useCallback((input: {
     sessionName: string;
@@ -19616,7 +19650,76 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               setTimeout(() => { atJustClosedRef.current = false; atSelectionLockRef.current = false; }, 150);
             }}
             showQuickCollabStrip={quickCollabAvailable}
-            quickCollabAgents={quickCollab.agents}
+            quickCollabAgents={nonAdvisorQuickCollabAgents}
+            councilMembers={councilMentions.councilMembers}
+            onSelectCouncilAll={quickCollabAvailable && councilMentions.councilMembers.length > 0 ? () => {
+              const savedButtonSelection = consumeButtonPickerSelection('at');
+              const activeTrigger = consumeActiveButtonTrigger('at');
+              const recordedRange = consumeInlineTriggerRange('at', ['at']);
+              const marker = buildQuickCollabCouncilComposerReference(t('advisoryCouncil.broadcast_label'));
+              const range = resolveTriggerReplaceRange('at', activeTrigger ?? null, {
+                recorded: recordedRange ?? null,
+              });
+              let nextText: string | null = null;
+              if (!range?.stale) {
+                if (range) {
+                  nextText = replaceComposerRange(range.start, range.end, marker, {
+                    trailingSpace: true,
+                    leadingSpaceIfNeeded: false,
+                  });
+                } else if (savedButtonSelection) {
+                  nextText = applyButtonPickerInsertion(marker, savedButtonSelection);
+                } else {
+                  const el = divRef.current;
+                  const text = el ? readComposerElementText(el) : '';
+                  const before = text.replace(TRAILING_AT_TRIGGER_RE, '');
+                  nextText = `${before}${before && !/\s$/u.test(before) ? ' ' : ''}${marker} `;
+                  if (el) {
+                    writeComposerManualText(el, nextText);
+                    focusComposerForTyping();
+                    setComposerCaretOffset(el, nextText.length);
+                  }
+                  setHasText(true);
+                  publishComposerText(nextText);
+                }
+              }
+              if (nextText === null) {
+                setAtPickerOpen(false);
+                setAtPickerStage('choose');
+                return;
+              }
+              atSelectionSnapshotRef.current = nextText;
+              atSelectionLockRef.current = true;
+              setAtPickerOpen(false);
+              setAtPickerStage('choose');
+              atJustClosedRef.current = true;
+              setTimeout(() => { atJustClosedRef.current = false; atSelectionLockRef.current = false; }, 150);
+            } : undefined}
+            onSelectCouncilMember={quickCollabAvailable ? (member) => {
+              const savedButtonSelection = consumeButtonPickerSelection('at');
+              const activeTrigger = consumeActiveButtonTrigger('at');
+              const recordedRange = consumeInlineTriggerRange('at', ['at']);
+              const nextText = insertQuickCollabMarker({
+                targetServerId: member.serverId,
+                targetSessionKey: member.sessionKey,
+                effectiveAlias: member.effectiveAlias,
+              }, {
+                savedButtonSelection,
+                activeTrigger,
+                recordedRange,
+              });
+              if (nextText === null) {
+                setAtPickerOpen(false);
+                setAtPickerStage('choose');
+                return;
+              }
+              atSelectionSnapshotRef.current = nextText;
+              atSelectionLockRef.current = true;
+              setAtPickerOpen(false);
+              setAtPickerStage('choose');
+              atJustClosedRef.current = true;
+              setTimeout(() => { atJustClosedRef.current = false; atSelectionLockRef.current = false; }, 150);
+            } : undefined}
             onSelectQuickCollabAgent={quickCollabAvailable ? (agent) => {
               const savedButtonSelection = consumeButtonPickerSelection('at');
               const activeTrigger = consumeActiveButtonTrigger('at');
@@ -20342,6 +20445,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   if (clickedChip.getAttribute(COMPOSER_TOKEN_KIND_ATTR) === 'quick_collab_ref') {
                     const targetServerId = clickedChip.getAttribute('data-quick-collab-server-id') ?? '';
                     const targetSessionKey = clickedChip.getAttribute('data-quick-collab-session-key') ?? '';
+                    if (isQuickCollabCouncilMarker(targetServerId, targetSessionKey)) {
+                      return;
+                    }
                     if (isQuickCollabAllMarker(targetServerId, targetSessionKey)) {
                       setQuickCollabModalOpen(true);
                       return;
@@ -21826,7 +21932,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         relayOrigin={quickCollabExternalRelayOrigin}
         relayCacheScope={quickCollabRelayCacheScope}
         ws={ws}
-        agents={quickCollab.agents}
+        agents={nonAdvisorQuickCollabAgents}
+        excludedSessionKeys={councilMentions.councilSessionKeys}
+        isMainSession={!subSessionId && !quickCollabExternalRelayOrigin}
+        councilConfig={councilMentions.config}
+        councilMembers={councilMentions.councilMembers}
         loading={quickCollab.loading}
         onClose={() => {
           quickCollabOpenedFromAtPickerRef.current = false;
@@ -21836,6 +21946,41 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         onUpdate={quickCollab.updateAgent}
         onRemove={quickCollab.removeAgent}
         onJump={onCollabJump}
+        onMentionCouncil={councilMentions.councilMembers.length > 0 ? () => {
+          const openedFromAtPicker = quickCollabOpenedFromAtPickerRef.current;
+          quickCollabOpenedFromAtPickerRef.current = false;
+          const marker = buildQuickCollabCouncilComposerReference(t('advisoryCouncil.broadcast_label'));
+          const savedButtonSelection = openedFromAtPicker ? consumeButtonPickerSelection('at') : null;
+          const activeTrigger = openedFromAtPicker ? consumeActiveButtonTrigger('at') : null;
+          const recordedRange = openedFromAtPicker ? consumeInlineTriggerRange('at', ['at']) : null;
+          const range = openedFromAtPicker
+            ? resolveTriggerReplaceRange('at', activeTrigger ?? null, { recorded: recordedRange ?? null })
+            : null;
+          let nextText: string | null = null;
+          if (!range?.stale) {
+            if (range) {
+              nextText = replaceComposerRange(range.start, range.end, marker, { trailingSpace: true, leadingSpaceIfNeeded: false });
+            } else if (savedButtonSelection) {
+              nextText = applyButtonPickerInsertion(marker, savedButtonSelection);
+            } else {
+              const el = divRef.current;
+              const text = el ? readComposerElementText(el) : '';
+              const before = text.replace(TRAILING_AT_TRIGGER_RE, '');
+              nextText = `${before}${before && !/\s$/u.test(before) ? ' ' : ''}${marker} `;
+              if (el) {
+                writeComposerManualText(el, nextText);
+                focusComposerForTyping();
+                setComposerCaretOffset(el, nextText.length);
+              }
+              setHasText(true);
+              publishComposerText(nextText);
+            }
+          }
+          if (nextText !== null) {
+            atSelectionSnapshotRef.current = nextText;
+          }
+          setQuickCollabModalOpen(false);
+        } : undefined}
         onMention={(target) => {
           const openedFromAtPicker = quickCollabOpenedFromAtPickerRef.current;
           quickCollabOpenedFromAtPickerRef.current = false;

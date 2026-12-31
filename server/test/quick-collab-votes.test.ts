@@ -38,6 +38,8 @@ interface VoteRow {
   ballots_json: string;
   status: 'open' | 'closed';
   visibility?: 'blind' | 'public';
+  review_kind?: 'general' | 'council' | null;
+  timeout_at?: number | null;
   winner_index: number | null;
   version: number;
   created_at: number;
@@ -52,6 +54,8 @@ interface SubSessionRow {
   parent_session: string | null;
   closed_at: number | null;
   created_at: number;
+  transport_config?: Record<string, unknown>;
+  execution_clone_metadata?: unknown;
 }
 
 interface MessageRow {
@@ -126,6 +130,8 @@ function createFakeVoteDb() {
     agent_type: string;
     state: string;
     created_at: number;
+    advisory_council_json?: string | null;
+    transport_config?: Record<string, unknown> | null;
   }> = [];
   const subSessions: SubSessionRow[] = [];
   const sessionShares: SessionShareRow[] = [];
@@ -252,6 +258,12 @@ function createFakeVoteDb() {
     if (s.includes('FROM sub_sessions') && s.includes('id = $2')) {
       return subSessions.filter((r) => r.server_id === params[0] && r.id === params[1]) as T[];
     }
+    if (s.includes('FROM sub_sessions') && s.includes('server_id = $1') && s.includes('closed_at IS NULL')) {
+      return subSessions.filter((r) => r.server_id === params[0] && r.closed_at === null && !r.execution_clone_metadata) as T[];
+    }
+    if (s.includes('FROM sub_sessions') && s.includes('server_id = $1') && s.includes('parent_session = $2')) {
+      return subSessions.filter((r) => r.server_id === params[0] && r.parent_session === params[1]) as T[];
+    }
     if (s.includes('FROM sub_sessions')) {
       return [] as T[];
     }
@@ -290,6 +302,10 @@ function createFakeVoteDb() {
       threads.push(row);
       return [row] as T[];
     }
+    if (s.startsWith('SELECT advisory_council_json, transport_config FROM sessions WHERE server_id = $1 AND name = $2')) {
+      const row = sessions.find((r) => r.server_id === params[0] && r.name === params[1]);
+      return (row ? [{ advisory_council_json: row.advisory_council_json ?? null, transport_config: row.transport_config ?? null }] : []) as T[];
+    }
     if (s.startsWith('INSERT INTO quick_collab_votes')) {
       const row: VoteRow = {
         id: String(params[0]),
@@ -303,6 +319,8 @@ function createFakeVoteDb() {
         ballots_json: '[]',
         status: 'open',
         visibility: params[10] === 'public' ? 'public' : 'blind',
+        review_kind: params[11] === 'council' ? 'council' : 'general',
+        timeout_at: params[14] == null ? null : Number(params[14]),
         winner_index: null,
         version: 1,
         created_at: Number(params[9]),
@@ -311,9 +329,9 @@ function createFakeVoteDb() {
       voteStore.push(row);
       return [{ ...row }] as T[];
     }
-    if (s.startsWith('SELECT id, status FROM quick_collab_votes WHERE id = ANY($1::text[])')) {
+    if (s.startsWith('SELECT id, status') && s.includes('FROM quick_collab_votes WHERE id = ANY($1::text[])')) {
       const ids = params[0] as string[];
-      return voteStore.filter((v) => ids.includes(v.id)).map((v) => ({ id: v.id, status: v.status })) as T[];
+      return voteStore.filter((v) => ids.includes(v.id)).map((v) => ({ id: v.id, status: v.status, review_kind: v.review_kind ?? null })) as T[];
     }
     if (s.startsWith('SELECT * FROM quick_collab_votes WHERE id = $1 AND host_server_id = $2')) {
       return voteStore.filter((v) => v.id === params[0] && v.host_server_id === params[1]).map((v) => ({ ...v })) as T[];
@@ -325,7 +343,7 @@ function createFakeVoteDb() {
       return voteStore.filter((v) => v.id === params[0]).map((v) => ({ ...v })) as T[];
     }
     if (s.startsWith('UPDATE quick_collab_votes SET ballots_json = $1')) {
-      const [ballotsJson, status, winnerIndex, closedAt, id] = params as [string, 'open' | 'closed', number | null, number | null, string];
+      const [ballotsJson, status, winnerIndex, closedAt, councilOutcome, id] = params as [string, 'open' | 'closed', number | null, number | null, string | null, string];
       if (!txState?.lockedVoteIds.has(id)) {
         throw new Error(`Missing SELECT ... FOR UPDATE lock before updating vote ${id}`);
       }
@@ -335,11 +353,12 @@ function createFakeVoteDb() {
       target.status = status;
       target.winner_index = winnerIndex;
       target.closed_at = closedAt;
+      (target as VoteRow & { council_outcome?: string | null }).council_outcome = councilOutcome;
       target.version += 1;
       return [{ ...target }] as T[];
     }
     if (s.startsWith('UPDATE quick_collab_votes SET status = $1')) {
-      const [status, winnerIndex, closedAt, id] = params as ['open' | 'closed', number | null, number | null, string];
+      const [status, winnerIndex, closedAt, councilOutcome, id] = params as ['open' | 'closed', number | null, number | null, string | null, string];
       if (!txState?.lockedVoteIds.has(id)) {
         throw new Error(`Missing SELECT ... FOR UPDATE lock before closing vote ${id}`);
       }
@@ -348,6 +367,7 @@ function createFakeVoteDb() {
       target.status = status;
       target.winner_index = winnerIndex;
       target.closed_at = closedAt;
+      (target as VoteRow & { council_outcome?: string | null }).council_outcome = councilOutcome;
       target.version += 1;
       return [{ ...target }] as T[];
     }
@@ -1624,5 +1644,90 @@ describe('quick-collab votes API', () => {
     expect(closedPub.status).toBe(QUICK_COLLAB_VOTE_STATUS.CLOSED);
     expect(closedPub.tally.winnerIndex).toBe(0);
     expect(closedPub.ballots).toHaveLength(1);
+  });
+
+  it('applies host Advisory Council defaultVisibility and timeoutSec when omitted on council votes while honoring explicit overrides and keeping general votes unchanged', async () => {
+    fake.subSessions.push(
+      {
+        id: 'adv_default_1',
+        server_id: 'srv_host',
+        type: 'codex-sdk',
+        label: 'Risk Advisor',
+        parent_session: 'deck_proj_brain',
+        closed_at: null,
+        created_at: 4000,
+        transport_config: { pinned: true, advisor: { slotId: 'slot_1', roleKey: 'risk_auditor', roleLabel: 'Risk Advisor', parentBrainSession: 'deck_proj_brain' } },
+      },
+      {
+        id: 'adv_default_2',
+        server_id: 'srv_host',
+        type: 'agy-sdk',
+        label: 'Pragmatist',
+        parent_session: 'deck_proj_brain',
+        closed_at: null,
+        created_at: 4001,
+        transport_config: { pinned: true, advisor: { slotId: 'slot_2', roleKey: 'pragmatist', roleLabel: 'Pragmatist', parentBrainSession: 'deck_proj_brain' } },
+      },
+    );
+    const hostSession = fake.sessions.find((s) => s.server_id === 'srv_host' && s.name === 'deck_proj_brain')!;
+    hostSession.advisory_council_json = JSON.stringify({
+      templateId: 'general_3',
+      slots: [
+        { slotId: 'slot_1', roleKey: 'risk_auditor', roleLabel: 'Risk Advisor', agentType: 'codex-sdk', sessionName: 'deck_sub_adv_default_1' },
+        { slotId: 'slot_2', roleKey: 'pragmatist', roleLabel: 'Pragmatist', agentType: 'agy-sdk', sessionName: 'deck_sub_adv_default_2' },
+      ],
+      defaultVisibility: 'public',
+      timeoutSec: 300,
+      updatedAt: 5000,
+    });
+
+    // Omitted visibility and timeoutSec on council vote inherit host config (public + 300s).
+    const councilDefaultRes = await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/create`, {
+      method: 'POST',
+      headers: daemonHeaders(),
+      body: JSON.stringify({
+        hostSessionKey: 'deck_proj_brain',
+        question: 'Council review using host defaults?',
+        options: ['Approve', 'Revise'],
+        reviewKind: 'council',
+      }),
+    });
+    expect(councilDefaultRes.status).toBe(201);
+    const councilDefault = ((await councilDefaultRes.json()) as { vote: QuickCollabVoteRecord }).vote;
+    expect(councilDefault.visibility).toBe(QUICK_COLLAB_VOTE_VISIBILITY.PUBLIC);
+    expect(councilDefault.timeoutAt).toBe(councilDefault.createdAt + 300 * 1000);
+
+    // Explicit overrides on council vote take precedence over host config.
+    const councilOverrideRes = await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/create`, {
+      method: 'POST',
+      headers: daemonHeaders(),
+      body: JSON.stringify({
+        hostSessionKey: 'deck_proj_brain',
+        question: 'Council review with explicit overrides?',
+        options: ['Approve', 'Revise'],
+        reviewKind: 'council',
+        visibility: QUICK_COLLAB_VOTE_VISIBILITY.BLIND,
+        timeoutSec: 45,
+      }),
+    });
+    expect(councilOverrideRes.status).toBe(201);
+    const councilOverride = ((await councilOverrideRes.json()) as { vote: QuickCollabVoteRecord }).vote;
+    expect(councilOverride.visibility).toBe(QUICK_COLLAB_VOTE_VISIBILITY.BLIND);
+    expect(councilOverride.timeoutAt).toBe(councilOverride.createdAt + 45 * 1000);
+
+    // General votes remain blind and ignore host council defaults.
+    const generalRes = await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/create`, {
+      method: 'POST',
+      headers: daemonHeaders(),
+      body: JSON.stringify({
+        hostSessionKey: 'deck_proj_brain',
+        question: 'General poll?',
+        options: ['Yes', 'No'],
+      }),
+    });
+    expect(generalRes.status).toBe(201);
+    const generalVote = ((await generalRes.json()) as { vote: QuickCollabVoteRecord }).vote;
+    expect(generalVote.visibility).toBe(QUICK_COLLAB_VOTE_VISIBILITY.BLIND);
+    expect(generalVote.timeoutAt ?? null).toBeNull();
   });
 });

@@ -42,6 +42,18 @@ export const QUICK_COLLAB_ALL_ALIASES = Object.freeze([
   '全員',
   '전체',
 ] as const);
+export const QUICK_COLLAB_COUNCIL_TOKEN = '@council' as const;
+export const QUICK_COLLAB_COUNCIL_SERVER_ID = 'council' as const;
+export const QUICK_COLLAB_COUNCIL_SESSION_KEY = 'council' as const;
+export const QUICK_COLLAB_COUNCIL_ALIASES = Object.freeze([
+  'council',
+  '参谋团',
+  '參謀團',
+  'consejo',
+  'совет',
+  '参謀団',
+  '자문단',
+] as const);
 
 export const QUICK_COLLAB_THREAD_STATUS = Object.freeze({
   ACTIVE: 'active',
@@ -301,6 +313,7 @@ export interface QuickCollabDeliverPayload {
   batchId?: string;
   wakeHostOnReply?: boolean;
   isAll?: boolean;
+  isCouncil?: boolean;
   isWakeup?: boolean;
   turnSeq?: number;
   originServerId: string;
@@ -337,6 +350,7 @@ export interface QuickCollabOutboundPayload {
   threadId?: string;
   batchId?: string;
   isAll?: boolean;
+  isCouncil?: boolean;
   wakeHostOnReply?: boolean;
   originServerId: string;
   originSessionKey: string;
@@ -431,6 +445,7 @@ export interface QuickCollabSendRequest {
   displayText?: string;
   targets?: QuickCollabSendTargetInput[];
   all?: boolean;
+  council?: boolean;
   wakeHostOnReply?: boolean;
   threadId?: string;
 }
@@ -450,6 +465,7 @@ export interface QuickCollabSendResponse {
   threadId?: string;
   batchId?: string;
   isAll?: boolean;
+  isCouncil?: boolean;
   wakeHostOnReply?: boolean;
   results: QuickCollabSendTargetResult[];
 }
@@ -479,6 +495,7 @@ export interface ParsedLeadingQuickCollabMentions<T extends QuickCollabMentionMe
   body: string;
   displayText: string;
   isAll?: boolean;
+  isCouncil?: boolean;
 }
 
 /** True when a token (without leading `@`) refers to the quick-collab `@all` broadcast handle. */
@@ -500,6 +517,28 @@ export function buildQuickCollabAllComposerReference(label = 'all'): string {
     QUICK_COLLAB_ALL_SERVER_ID,
     QUICK_COLLAB_ALL_SESSION_KEY,
     sanitizeQuickCollabAlias(label) ?? 'all',
+  );
+}
+
+/** True when a token (without leading `@`) refers to the Advisory Council `@council` broadcast handle. */
+export function isQuickCollabCouncilToken(token: string | null | undefined): boolean {
+  if (typeof token !== 'string') return false;
+  const lowered = token.trim().toLowerCase();
+  if (!lowered) return false;
+  return (QUICK_COLLAB_COUNCIL_ALIASES as readonly string[]).some((a) => a.toLowerCase() === lowered);
+}
+
+/** True when a canonical marker points at the synthetic `@council` broadcast capsule. */
+export function isQuickCollabCouncilMarker(serverId: string, sessionKey: string): boolean {
+  return serverId === QUICK_COLLAB_COUNCIL_SERVER_ID && sessionKey === QUICK_COLLAB_COUNCIL_SESSION_KEY;
+}
+
+/** Build the clickable composer capsule marker for `@council` Advisory Council broadcast. */
+export function buildQuickCollabCouncilComposerReference(label = 'council'): string {
+  return buildQuickCollabComposerReference(
+    QUICK_COLLAB_COUNCIL_SERVER_ID,
+    QUICK_COLLAB_COUNCIL_SESSION_KEY,
+    sanitizeQuickCollabAlias(label) ?? 'council',
   );
 }
 
@@ -758,28 +797,35 @@ export function extractQuickCollabReferences(text: string): ExtractedQuickCollab
 export function parseLeadingQuickCollabMentions<T extends QuickCollabMentionMember>(
   text: string,
   members: readonly T[],
+  councilMembers?: readonly T[],
 ): ParsedLeadingQuickCollabMentions<T> {
-  // Strictly ignore double-`@` P2P commands (e.g. `@@all(review)`) so quick-collab `@all` never collides.
+  // Strictly ignore double-`@` P2P commands (e.g. `@@all(review)`) so quick-collab `@all`/`@council` never collide.
   if (!text || text.trimStart().startsWith('@@')) {
     return { targets: [], body: text, displayText: text };
   }
   const activeMembers = members.filter((m) => m.missing !== true);
+  const activeCouncilMembers = (councilMembers ?? []).filter((m) => m.missing !== true);
   const byId = new Map<string, T>();
   const candidates: Array<{ aliasLower: string; member: T }> = [];
-  for (const member of members) {
-    byId.set(`${member.serverId}\0${member.sessionKey}`, member);
+  const registerMember = (member: T): void => {
+    const key = `${member.serverId}\0${member.sessionKey}`;
+    if (!byId.has(key)) byId.set(key, member);
     const eff = sanitizeQuickCollabAlias(member.effectiveAlias);
     if (eff) candidates.push({ aliasLower: eff.toLowerCase(), member });
     const def = sanitizeQuickCollabAlias(member.defaultName);
     if (def && (!eff || def.toLowerCase() !== eff.toLowerCase())) {
       candidates.push({ aliasLower: def.toLowerCase(), member });
     }
-  }
+  };
+  for (const member of members) registerMember(member);
+  for (const advisor of councilMembers ?? []) registerMember(advisor);
   candidates.sort((a, b) => b.aliasLower.length - a.aliasLower.length);
   const allAliasesSorted = [...QUICK_COLLAB_ALL_ALIASES].sort((a, b) => b.length - a.length);
+  const councilAliasesSorted = [...QUICK_COLLAB_COUNCIL_ALIASES].sort((a, b) => b.length - a.length);
 
   let pos = 0;
   let isAll = false;
+  let isCouncil = false;
   const targets: T[] = [];
   const seenKeys = new Set<string>();
   const pushMember = (member: T): void => {
@@ -792,13 +838,16 @@ export function parseLeadingQuickCollabMentions<T extends QuickCollabMentionMemb
     while (pos < text.length && /\s/u.test(text[pos]!)) pos += 1;
     if (text[pos] !== '@' || text[pos + 1] === '@') break;
 
-    // 1. Canonical clickable capsule marker: @(<serverId>/<sessionKey>)-(<alias>) or @(all/all)-(<label>)
+    // 1. Canonical clickable capsule marker: @(<serverId>/<sessionKey>)-(<alias>), @(all/all), or @(council/council)
     if (text.startsWith(QUICK_COLLAB_MARKER_PREFIX, pos)) {
       const scan = scanQuickCollabReferenceAt(text, pos);
       if (scan.matched && isTokenBoundaryChar(text[scan.end])) {
         if (isQuickCollabAllMarker(scan.serverId, scan.sessionKey)) {
           isAll = true;
           for (const m of activeMembers) pushMember(m);
+        } else if (isQuickCollabCouncilMarker(scan.serverId, scan.sessionKey)) {
+          isCouncil = true;
+          for (const m of activeCouncilMembers) pushMember(m);
         } else {
           const dedupKey = `${scan.serverId}\0${scan.sessionKey}`;
           const known = byId.get(dedupKey);
@@ -825,14 +874,34 @@ export function parseLeadingQuickCollabMentions<T extends QuickCollabMentionMemb
       break;
     }
 
-    // 2. Leading plain `@all` / localized alias (e.g. `@所有人`) expanding to ALL active pinned members
+    // 2a. Leading plain `@council` / localized alias ALWAYS reserves the council
+    // broadcast domain (even when empty) so it never falls back to a same-named
+    // external member or plain host send. Use an explicit capsule to target a
+    // personal member whose alias happens to equal a broadcast keyword.
     const afterAt = pos + 1;
     const lowerSlice = text.slice(afterAt).toLowerCase();
+    const matchedCouncilAlias = councilAliasesSorted.find((alias) => {
+      if (!lowerSlice.startsWith(alias.toLowerCase())) return false;
+      return isTokenBoundaryChar(text[afterAt + alias.length]);
+    });
+    if (matchedCouncilAlias) {
+      isCouncil = true;
+      for (const m of activeCouncilMembers) pushMember(m);
+      pos = afterAt + matchedCouncilAlias.length;
+      if (pos < text.length && (text[pos] === ',' || text[pos] === '，' || text[pos] === ':' || text[pos] === '：')) {
+        pos += 1;
+      }
+      continue;
+    }
+
+    // 2b. Leading plain `@all` / localized alias ALWAYS reserves the quick-collab
+    // broadcast domain (even when empty) so it never falls back to a same-named
+    // advisor or plain host send.
     const matchedAllAlias = allAliasesSorted.find((alias) => {
       if (!lowerSlice.startsWith(alias.toLowerCase())) return false;
       return isTokenBoundaryChar(text[afterAt + alias.length]);
     });
-    if (matchedAllAlias && activeMembers.length > 0) {
+    if (matchedAllAlias) {
       isAll = true;
       for (const m of activeMembers) pushMember(m);
       pos = afterAt + matchedAllAlias.length;
@@ -842,7 +911,7 @@ export function parseLeadingQuickCollabMentions<T extends QuickCollabMentionMemb
       continue;
     }
 
-    // 3. Plain typed `@<alias>` matching pinned window members
+    // 3. Plain typed `@<alias>` matching pinned window members or individual advisors
     let matched: { aliasLower: string; member: T } | null = null;
     for (const cand of candidates) {
       if (!lowerSlice.startsWith(cand.aliasLower)) continue;
@@ -859,11 +928,17 @@ export function parseLeadingQuickCollabMentions<T extends QuickCollabMentionMemb
     }
   }
 
-  if (targets.length === 0) {
+  if (targets.length === 0 && !isAll && !isCouncil) {
     return { targets: [], body: text, displayText: text };
   }
   const body = text.slice(pos).trim();
-  return { targets, body, displayText: text, ...(isAll ? { isAll: true } : {}) };
+  return {
+    targets,
+    body,
+    displayText: text,
+    ...(isAll ? { isAll: true } : {}),
+    ...(isCouncil ? { isCouncil: true } : {}),
+  };
 }
 
 /**
@@ -957,6 +1032,7 @@ export function buildReferencedQuickCollabAgentsPreamble(
   // 1. Canonical inline capsule markers work even when resolvedAgents is omitted.
   for (const ref of extractQuickCollabReferences(text)) {
     if (isQuickCollabAllMarker(ref.serverId, ref.sessionKey)) continue;
+    if (isQuickCollabCouncilMarker(ref.serverId, ref.sessionKey)) continue;
     const key = `${ref.serverId}\0${ref.sessionKey}`;
     if (seen.has(key)) continue;
     seen.add(key);
@@ -1225,7 +1301,7 @@ export function parseQuickCollabWakeupMentions(
   for (const member of roster) {
     byId.set(`${member.serverId}\0${member.sessionKey}`, member);
     const sanitized = sanitizeQuickCollabAlias(member.alias);
-    if (sanitized && !isQuickCollabAllToken(sanitized)) {
+    if (sanitized && !isQuickCollabAllToken(sanitized) && !isQuickCollabCouncilToken(sanitized)) {
       aliasCandidates.push({ aliasLower: sanitized.toLowerCase(), member });
     }
   }
@@ -1240,9 +1316,10 @@ export function parseQuickCollabWakeupMentions(
     matched.push(member);
   };
 
-  // 1. Canonical markers (skip synthetic @all marker — peer replies never fan-out @all)
+  // 1. Canonical markers (skip synthetic @all / @council markers — peer replies never fan-out broadcasts)
   for (const ref of extractQuickCollabReferences(replyText)) {
     if (isQuickCollabAllMarker(ref.serverId, ref.sessionKey)) continue;
+    if (isQuickCollabCouncilMarker(ref.serverId, ref.sessionKey)) continue;
     const known = byId.get(`${ref.serverId}\0${ref.sessionKey}`);
     if (known) push(known);
   }
@@ -1270,6 +1347,7 @@ export interface ParsedQuickCollabInboundMessage {
   correlationId: string;
   threadId?: string;
   isAll?: boolean;
+  isCouncil?: boolean;
   hostAlias?: string;
   hostServerId?: string;
   hostSessionKey?: string;
@@ -1290,10 +1368,12 @@ function parseQuickCollabToMeta(metaRaw: string): {
   correlationId: string;
   threadId?: string;
   isAll?: boolean;
+  isCouncil?: boolean;
 } | null {
   let correlationId = '';
   let threadId: string | undefined;
   let isAll: boolean | undefined;
+  let isCouncil: boolean | undefined;
   for (const part of metaRaw.split(',')) {
     const trimmed = part.trim();
     if (!trimmed) continue;
@@ -1306,6 +1386,8 @@ function parseQuickCollabToMeta(metaRaw: string): {
       if (value) threadId = value;
     } else if (trimmed === 'broadcast=@all') {
       isAll = true;
+    } else if (trimmed === 'broadcast=@council') {
+      isCouncil = true;
     }
   }
   if (!correlationId) return null;
@@ -1313,6 +1395,7 @@ function parseQuickCollabToMeta(metaRaw: string): {
     correlationId,
     ...(threadId ? { threadId } : {}),
     ...(isAll ? { isAll: true } : {}),
+    ...(isCouncil ? { isCouncil: true } : {}),
   };
 }
 
@@ -1484,6 +1567,7 @@ export function parseQuickCollabInboundMessage(text: string): ParsedQuickCollabI
     correlationId: toMeta.correlationId,
     ...(toMeta.threadId ? { threadId: toMeta.threadId } : {}),
     ...(toMeta.isAll ? { isAll: true } : {}),
+    ...(toMeta.isCouncil ? { isCouncil: true } : {}),
     ...(hostAlias ? { hostAlias } : {}),
     ...(hostServerId ? { hostServerId } : {}),
     ...(hostSessionKey ? { hostSessionKey } : {}),
@@ -1510,7 +1594,9 @@ export function buildQuickCollabInboundText(
   );
   const targetAlias = sanitizeBannerText(payload.targetAlias, payload.targetSessionKey);
   const threadTag = payload.threadId ? `, threadId=${payload.threadId}` : '';
-  const allTag = payload.isAll ? ', broadcast=@all' : '';
+  const allTag = payload.isCouncil
+    ? ', broadcast=@council'
+    : (payload.isAll ? ', broadcast=@all' : '');
   const lines: string[] = [
     QUICK_COLLAB_INBOUND_OPEN_TAG,
     `From: ${fromServer} / ${fromSession} (serverId=${payload.originServerId}, session=${payload.originSessionKey})`,

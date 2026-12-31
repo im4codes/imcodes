@@ -7529,7 +7529,10 @@
     "detail_host": "主控",
     "detail_roster": "群成员",
     "detail_recent_context": "近期上下文",
-    "mention_title": "在消息中 @{{target}}"
+    "mention_title": "在消息中 @{{target}}",
+    "error_all_and_council_conflict": "同一条消息不能同时包含 @所有人 与 @参谋团。",
+    "error_empty_roster": "当前窗口尚未添加普通快速协作成员。",
+    "tab_quick_collab": "快速协作"
   },
   "workReports": {
     "title": "工作汇报",
@@ -8929,6 +8932,182 @@
           }
         }
       }
+    }
+  },
+  "advisoryCouncil": {
+    "presets": {
+      "off": "关闭 (0)",
+      "lightweight_1": "轻量 (1)",
+      "ops_infra_2": "运维 (2)",
+      "general_3": "通用 (3)",
+      "engineering_3": "工程 (3)",
+      "product_growth_3": "产品增长 (3)",
+      "executive_5": "决策会 (5)"
+    },
+    "templates": {
+      "lightweight_1": {
+        "label": "单参谋质疑（1 位参谋）",
+        "description": "单一独立跨厂商参谋，快速复核关键假设。"
+      },
+      "ops_infra_2": {
+        "label": "运维与安全（2 位参谋）",
+        "description": "覆盖回滚安全性与权限隔离边界。"
+      },
+      "general_3": {
+        "label": "通用平衡（3 位参谋）",
+        "description": "兼顾架构、风控与执行务实度的三人参谋团。"
+      },
+      "engineering_3": {
+        "label": "工程三人组（3 位参谋）",
+        "description": "覆盖系统架构、测试回归与兼容性运维。"
+      },
+      "product_growth_3": {
+        "label": "产品与体验（3 位参谋）",
+        "description": "聚焦用户体验、范围收敛与风险平衡。"
+      },
+      "executive_5": {
+        "label": "五人决策会（5 位参谋）",
+        "description": "面向高风险跨领域决策的五席异构参谋团。"
+      }
+    },
+    "roles": {
+      "devils_advocate": "风控质疑",
+      "reliability_ops": "可靠性参谋",
+      "security_boundary": "安全参谋",
+      "architect": "架构参谋",
+      "risk_auditor": "风控参谋",
+      "pragmatist": "执行参谋",
+      "systems_architect": "系统架构参谋",
+      "qa_verifier": "质量回归参谋",
+      "compat_ops": "兼容运维参谋",
+      "user_advocate": "体验参谋",
+      "scope_keeper": "范围参谋",
+      "risk_compliance": "合规风控参谋",
+      "strategy_chair": "战略参谋",
+      "architecture_lead": "架构参谋",
+      "security_compliance": "安全参谋",
+      "reliability_sre": "可靠性参谋",
+      "delivery_pragmatist": "交付参谋"
+    },
+    "settings": {
+      "title": "参谋团",
+      "help": "为主会话配置最多 {{max}} 位独立参谋，在关键决策前进行跨厂商盲审。",
+      "seatCount": "{{count}}/{{max}} 位参谋",
+      "presetsLabel": "参谋团模板",
+      "empty": "参谋团当前已关闭。选择预设模板或添加参谋即可启用。",
+      "defaultRoleLabel": "参谋 {{index}}",
+      "roleLabelAria": "第 {{index}} 位参谋角色名",
+      "modelSelectAria": "第 {{index}} 位参谋模型",
+      "autoModel": "自动（跨厂商优选）",
+      "removeAdvisor": "移除",
+      "removeAdvisorAria": "移除{{label}}",
+      "addAdvisor": "+ 添加参谋",
+      "limitReached": "已达上限（{{max}}/{{max}}）",
+      "saveChanges": "保存",
+      "advancedTitle": "高级选项",
+      "visibilityLabel": "默认可见性",
+      "visibilityBlind": "盲审（默认）",
+      "visibilityPublic": "公开",
+      "timeoutLabel": "审阅超时（{{min}}-{{max}}秒）",
+      "appliedNotice": "已应用参谋团配置（{{count}} 位参谋）。",
+      "disabledNotice": "已关闭参谋团。",
+      "savedNotice": "已保存参谋团设置。",
+      "removedNotice": "已移除参谋。",
+      "advancedUnsupported": "当前展示默认值（盲审 / 75 秒），待服务端支持持久化后可修改。"
+    },
+    "timeline": {
+      "inProgress": "参谋团审阅中 {{voted}}/{{total}}",
+      "approved": "参谋团 · {{voted}}/{{total}} 放行",
+      "selfCorrected": "参谋团 · 已自纠（{{count}}/{{total}} 提示风险）",
+      "escalated": "参谋团 · 存在分歧（{{voted}}/{{total}}）",
+      "timeoutClosed": "参谋团 · 超时收口（{{voted}}/{{total}}）",
+      "detailAria": "参谋团审阅详情",
+      "noBallotsYet": "正在等待参谋意见…",
+      "optionFallback": "选项 {{index}}"
+    },
+    "banner": {
+      "title": "参谋团",
+      "tally": "{{voted}}/{{total}}",
+      "stanceWithText": "[{{alias}}] {{stance}}",
+      "stanceOption": "[{{alias}}] 选项 {{option}}",
+      "outcome": {
+        "approved": "参谋团 · 已放行",
+        "self_corrected": "参谋团 · 已自纠",
+        "escalated": "参谋团 · 存在分歧，请拍板",
+        "timeout_closed": "参谋团 · 超时待拍板"
+      }
+    },
+    "driftWatchdog": {
+      "title": "后台防跑偏巡检",
+      "help": "在上下文压缩、里程碑完成或连续失败时静默核查是否偏离目标，正常时完全不打扰。",
+      "modes": {
+        "auto": "自动",
+        "on": "开启",
+        "off": "关闭"
+      },
+      "sources": {
+        "org_default_on": "组织树默认开",
+        "personal_default_off": "个人项目默认关",
+        "explicit_on": "已手动开启",
+        "explicit_off": "已手动关闭",
+        "no_advisors": "无可用参谋"
+      }
+    },
+    "driftAlert": {
+      "activePill": "跑偏提醒 · {{category}}",
+      "ackedPill": "已确认提醒 · {{category}}",
+      "fromAdvisor": "由参谋「{{advisor}}」提示",
+      "acknowledge": "我知道了",
+      "acknowledged": "已确认",
+      "ackFailed": "确认提醒失败，请稍后重试。",
+      "classes": {
+        "goal_drift": "目标偏离",
+        "redline_violation": "触及红线",
+        "retry_loop": "重复重试",
+        "scope_creep": "范围扩张"
+      }
+    },
+    "errors": {
+      "generic": "更新参谋团设置失败，请稍后重试。",
+      "advisory_council_invalid_request": "参谋团配置参数无效。",
+      "advisory_council_scope_forbidden": "仅主会话可配置参谋团。",
+      "advisory_council_not_found": "未找到目标主会话。",
+      "advisory_council_limit_exceeded": "参谋团最多支持 5 位参谋。",
+      "advisory_council_template_not_found": "未找到所选模板。",
+      "advisory_council_daemon_offline": "目标设备当前离线。",
+      "advisory_council_timeout": "更新参谋团超时。",
+      "advisory_council_internal_error": "更新参谋团时发生内部错误。"
+    },
+    "picker_section_title": "参谋团",
+    "picker_strip_aria": "参谋团成员",
+    "broadcast_label": "参谋团",
+    "broadcast_chip": "@{{label}} ({{count}})",
+    "broadcast_capsule_title": "群发给当前所有参谋团成员",
+    "member_badge": "参谋",
+    "error_empty_council": "当前尚未配置可用的参谋团席位。",
+    "modal": {
+      "tabLabel": "参谋团",
+      "quickActionsTitle": "快捷操作",
+      "currentSection": "当前参谋",
+      "empty": "暂无参谋。可点击上方模板快速启用，或从下方已有子会话一键加入。",
+      "advisorBadge": "参谋",
+      "adoptedBadge": "子会话加入",
+      "detachButton": "移出参谋团",
+      "adoptSection": "从已有子会话加入参谋团",
+      "adoptHint": "加入后会自动置顶并脱离任务对与执行池自动派单；移出后自动取消置顶并回归普通子会话，不会停止或删除原会话。",
+      "adoptSearchPlaceholder": "搜索子会话…",
+      "adoptEmpty": "暂无可加入的子会话。",
+      "adoptButton": "加入参谋团",
+      "inOpenPairBadge": "任务进行中",
+      "inOpenPairHint": "该子会话正在参与未结束的任务对，完成后方可加入参谋团。",
+      "daemonOffline": "当前节点离线，暂时无法读取已有子会话。",
+      "adoptedNotice": "已将「{{name}}」加入参谋团（已自动置顶并脱离任务对派单）。",
+      "detachedNotice": "已将「{{name}}」移出参谋团（已取消置顶并回归普通子会话）。",
+      "errorInOpenPair": "该子会话正在进行任务对，禁止加入参谋团。",
+      "errorAlreadyAdvisor": "该子会话已在参谋团中。",
+      "errorMaxReached": "参谋团已达 {{max}} 位上限。",
+      "errorInvalidSubSession": "仅支持将本主会话下在线的子会话加入参谋团。",
+      "errorGeneric": "参谋团操作失败。"
     }
   }
 }

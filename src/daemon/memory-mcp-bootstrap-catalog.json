@@ -1,5 +1,4 @@
 {
-  "version": 1,
   "dynamic": [
     {
       "name": "search_memory",
@@ -1711,7 +1710,7 @@
     },
     {
       "name": "ask_user",
-      "description": "Ask user an interactive question (UI card + push). Put recommended choice first marked (Recommended). End turn after calling to wait for answer.",
+      "description": "Ask user an interactive question (card+push). Put recommended first marked (Recommended). End turn to wait.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1757,6 +1756,13 @@
               "additionalProperties": false
             },
             "description": "Questions to ask."
+          },
+          "advisoryCouncil": {
+            "type": "object",
+            "propertyNames": {
+              "type": "string"
+            },
+            "additionalProperties": {}
           }
         },
         "required": [
@@ -7045,7 +7051,7 @@
     },
     {
       "name": "ask_user",
-      "description": "Ask user an interactive question (UI card + push). Put recommended choice first marked (Recommended). End turn after calling to wait for answer.",
+      "description": "Ask user an interactive question (card+push). Put recommended first marked (Recommended). End turn to wait.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -7091,6 +7097,13 @@
               "additionalProperties": false
             },
             "description": "Questions to ask."
+          },
+          "advisoryCouncil": {
+            "type": "object",
+            "propertyNames": {
+              "type": "string"
+            },
+            "additionalProperties": {}
           }
         },
         "required": [
@@ -7722,7 +7735,7 @@
     },
     {
       "name": "quick_collab_send",
-      "description": "Send quick-collab message (files, all=true, wakeHostOnReply, threadId, closeThread=true).",
+      "description": "Collab send (files/all/council/wakeHostOnReply/threadId/closeThread).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -7753,6 +7766,9 @@
             "maxLength": 64
           },
           "all": {
+            "type": "boolean"
+          },
+          "council": {
             "type": "boolean"
           },
           "wakeHostOnReply": {
@@ -7872,6 +7888,26 @@
               "public"
             ]
           },
+          "reviewKind": {
+            "type": "string",
+            "enum": [
+              "general",
+              "council"
+            ]
+          },
+          "decisionSummary": {
+            "type": "string",
+            "maxLength": 500
+          },
+          "objectiveAnchor": {
+            "type": "string",
+            "maxLength": 4000
+          },
+          "timeoutSec": {
+            "type": "integer",
+            "minimum": 20,
+            "maximum": 300
+          },
           "threadId": {
             "type": "string",
             "minLength": 1,
@@ -7922,6 +7958,88 @@
         ],
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "advisory_council_manage",
+      "description": "Brain-only: manage 0-5 pinned advisors.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "list_templates",
+              "get",
+              "apply_template",
+              "provision_custom",
+              "remove_slot",
+              "adopt_subsession",
+              "detach_slot"
+            ]
+          },
+          "templateId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "slots": {
+            "maxItems": 5,
+            "type": "array",
+            "items": {
+              "type": "object",
+              "propertyNames": {
+                "type": "string"
+              },
+              "additionalProperties": {}
+            }
+          },
+          "slotId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 48
+          },
+          "subSessionName": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160
+          },
+          "roleLabel": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "driftWatchdogMode": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "on",
+              "off"
+            ]
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "const": "ok"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": {}
       },
       "execution": {
         "taskSupport": "forbidden"

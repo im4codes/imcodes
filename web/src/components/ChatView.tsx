@@ -268,6 +268,15 @@ import {
   type QuickCollabAddApprovalUpdatedFrame,
 } from '@shared/quick-collab-approvals.js';
 import { QuickCollabAddApprovalCard } from './QuickCollabAddApprovalCard.js';
+import {
+  ADVISORY_COUNCIL_WIRE_MSG,
+} from '@shared/advisory-council.js';
+import {
+  ADVISORY_COUNCIL_DRIFT_TIMELINE_EVENT,
+  hasRenderableDriftAlertPayload,
+} from '@shared/advisory-council-drift.js';
+import { AdvisoryCouncilDriftAlertPill } from './AdvisoryCouncilDriftAlertPill.js';
+import { setAdvisoryCouncilDriftAlertUpdate } from '../stores/advisory-council-store.js';
 import { setQuickCollabAddApprovalUpdate } from '../stores/quick-collab-add-approval-store.js';
 import { closeQuickCollabThread } from '../api/quick-collab.js';
 import {
@@ -1329,6 +1338,7 @@ function isVisibleChatTimelineEvent(event: TimelineEvent, showToolCalls: boolean
     (event.type !== 'session.state' || isVisibleSessionStatePayload(event.payload)) &&
     (event.type !== QUICK_COLLAB_VOTE_TIMELINE_EVENT || hasRenderableQuickCollabVotePayload(event.payload)) &&
     (event.type !== QUICK_COLLAB_ADD_APPROVAL_TIMELINE_EVENT || hasRenderableQuickCollabAddApprovalPayload(event.payload)) &&
+    (event.type !== ADVISORY_COUNCIL_DRIFT_TIMELINE_EVENT || hasRenderableDriftAlertPayload(event.payload)) &&
     (showToolCalls || !TOOL_LIKE_EVENT_TYPES.has(event.type) || isAskQuestionToolCallEvent(event))
   );
 }
@@ -5172,6 +5182,16 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         if (vote && typeof vote.id === 'string') {
           setQuickCollabVoteUpdate(vote, {
             serverId: serverId ?? vote.hostServerId,
+            relayOrigin: normalizedPropRelayOrigin,
+          });
+        }
+        return;
+      }
+      if ((msg as { type?: unknown }).type === ADVISORY_COUNCIL_WIRE_MSG.DRIFT_ALERT_UPDATED) {
+        const alert = (msg as { alert?: unknown }).alert;
+        if (alert && typeof alert === 'object') {
+          setAdvisoryCouncilDriftAlertUpdate(alert as Parameters<typeof setAdvisoryCouncilDriftAlertUpdate>[0], {
+            serverId,
             relayOrigin: normalizedPropRelayOrigin,
           });
         }
@@ -12902,6 +12922,19 @@ const ChatEvent = memo(function ChatEvent({
           accountUserId={accountUserId}
           accountReady={accountReady}
           ts={event.ts}
+        />
+      );
+    }
+
+    case ADVISORY_COUNCIL_DRIFT_TIMELINE_EVENT: {
+      if (!hasRenderableDriftAlertPayload(event.payload)) return null;
+      const { alert } = event.payload;
+      return (
+        <AdvisoryCouncilDriftAlertPill
+          eventId={event.eventId}
+          initialAlert={alert}
+          serverId={serverId}
+          relayOrigin={externalRelayOrigin ?? null}
         />
       );
     }

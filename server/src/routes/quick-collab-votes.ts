@@ -16,12 +16,19 @@ import {
   isQuickCollabSubSessionKey,
 } from '../../../shared/quick-collab-agents.js';
 import {
+  ADVISORY_COUNCIL_REVIEW_KIND,
+  computeCouncilVoteOutcome,
+  type AdvisoryCouncilOutcome,
+  type AdvisoryCouncilReviewKind,
+} from '../../../shared/advisory-council.js';
+import {
   QUICK_COLLAB_VOTE_ERRORS,
   QUICK_COLLAB_VOTE_STATUS,
   QUICK_COLLAB_VOTE_WS_MSG,
   computeQuickCollabVoteTally,
   formatQuickCollabVotePrompt,
   formatQuickCollabVoteSummary,
+  normalizeQuickCollabVoteReviewKind,
   normalizeQuickCollabVoteVisibility,
   quickCollabVoteOwnerKey,
   quickCollabVoteVoterKey,
@@ -46,6 +53,7 @@ import {
   resolveMcpQuickCollabCaller,
   setQuickCollabVoteNotifyHandler,
 } from './quick-collab.js';
+import { loadHostAdvisoryCouncilConfig } from './quick-collab-council.js';
 
 interface QuickCollabVoteRow {
   id: string;
@@ -59,6 +67,11 @@ interface QuickCollabVoteRow {
   ballots_json: string;
   status: QuickCollabVoteStatus;
   visibility?: QuickCollabVoteVisibility | string | null;
+  review_kind?: AdvisoryCouncilReviewKind | string | null;
+  decision_summary?: string | null;
+  objective_anchor?: string | null;
+  timeout_at?: number | string | null;
+  council_outcome?: AdvisoryCouncilOutcome | string | null;
   winner_index: number | null;
   version?: number | string | null;
   created_at: number | string;
@@ -103,8 +116,12 @@ function rowToVoteRecord(row: QuickCollabVoteRow): QuickCollabVoteRecord {
     ? QUICK_COLLAB_VOTE_STATUS.CLOSED
     : QUICK_COLLAB_VOTE_STATUS.OPEN;
   const visibility = normalizeQuickCollabVoteVisibility(row.visibility);
+  const reviewKind = normalizeQuickCollabVoteReviewKind(row.review_kind);
   const tally = computeQuickCollabVoteTally(options, ballots, eligibleVoters, status);
   const rawVersion = row.version === null || row.version === undefined ? 1 : toNum(row.version);
+  const councilOutcome = typeof row.council_outcome === 'string' && row.council_outcome
+    ? (row.council_outcome as AdvisoryCouncilOutcome)
+    : null;
   return {
     id: row.id,
     threadId: row.thread_id,
@@ -116,6 +133,13 @@ function rowToVoteRecord(row: QuickCollabVoteRow): QuickCollabVoteRecord {
     ballots,
     status,
     visibility,
+    ...(reviewKind === ADVISORY_COUNCIL_REVIEW_KIND.COUNCIL
+      ? { reviewKind }
+      : (row.review_kind ? { reviewKind } : {})),
+    ...(row.decision_summary ? { decisionSummary: row.decision_summary } : {}),
+    ...(row.objective_anchor ? { objectiveAnchor: row.objective_anchor } : {}),
+    ...(row.timeout_at !== null && row.timeout_at !== undefined ? { timeoutAt: toNum(row.timeout_at) } : {}),
+    ...(councilOutcome ? { councilOutcome } : {}),
     winnerIndex: row.winner_index === null || row.winner_index === undefined ? tally.winnerIndex : toNum(row.winner_index),
     version: rawVersion > 0 ? Math.floor(rawVersion) : 1,
     createdAt: toNum(row.created_at),
@@ -265,7 +289,7 @@ async function insertVoteHostWakeupTx(
   tx: Pick<Database, 'queryOne'>,
   vote: VoteRecordWithOwner,
   now: number,
-  options?: { closedByOwner?: boolean },
+  options?: { closedByOwner?: boolean; closedByTimeout?: boolean },
 ): Promise<string | null> {
   const messageId = `qcm_${randomUUID()}`;
   const batchId = quickCollabVoteWakeupBatchId(vote.id);
@@ -333,6 +357,118 @@ setQuickCollabVoteNotifyHandler(async (db, voteId, serverId) => {
   await deliverQuickCollabVoteUpdatedOnPod(db, voteId, serverId);
 });
 
+const COUNCIL_VOTE_SWEEP_INTERVAL_MS = 10_000;
+const COUNCIL_VOTE_SWEEP_BATCH_LIMIT = 50;
+let councilVoteSweeperTimer: ReturnType<typeof setInterval> | null = null;
+
+function isExpiredCouncilVoteRow(row: QuickCollabVoteRow, now: number): boolean {
+  return row.status === QUICK_COLLAB_VOTE_STATUS.OPEN
+    && normalizeQuickCollabVoteReviewKind(row.review_kind) === ADVISORY_COUNCIL_REVIEW_KIND.COUNCIL
+    && row.timeout_at !== null
+    && row.timeout_at !== undefined
+    && toNum(row.timeout_at) <= now;
+}
+
+async function settleExpiredCouncilVoteTx(
+  tx: Pick<Database, 'queryOne'>,
+  row: QuickCollabVoteRow,
+  now: number,
+): Promise<{ vote: QuickCollabVoteRecord; wakeupMessageId: string | null } | null> {
+  if (!isExpiredCouncilVoteRow(row, now)) return null;
+  const options = safeJsonArray<string>(row.options_json);
+  const eligibleVoters = safeJsonArray<QuickCollabVoteVoter>(row.eligible_voters_json);
+  const ballots = safeJsonArray<QuickCollabVoteBallot>(row.ballots_json);
+  const finalTally = computeQuickCollabVoteTally(options, ballots, eligibleVoters, QUICK_COLLAB_VOTE_STATUS.CLOSED);
+  const councilOutcome = computeCouncilVoteOutcome({
+    totalVotes: finalTally.totalVotes,
+    eligibleCount: finalTally.eligibleCount,
+    winnerIndex: finalTally.winnerIndex,
+    isTie: finalTally.isTie,
+    closedByTimeout: true,
+  });
+  const updatedRow = await tx.queryOne<QuickCollabVoteRow>(
+    `UPDATE quick_collab_votes
+        SET status = $1,
+            winner_index = $2,
+            closed_at = $3,
+            council_outcome = $4,
+            version = version + 1
+      WHERE id = $5
+        AND status = $6
+      RETURNING *`,
+    [
+      QUICK_COLLAB_VOTE_STATUS.CLOSED,
+      finalTally.winnerIndex,
+      now,
+      councilOutcome,
+      row.id,
+      QUICK_COLLAB_VOTE_STATUS.OPEN,
+    ],
+  );
+  if (!updatedRow) return null;
+  const voteWithOwner = withOwnerRef(updatedRow);
+  const wakeupMessageId = await insertVoteHostWakeupTx(tx, voteWithOwner, now, { closedByTimeout: true });
+  return { vote: rowToVoteRecord(updatedRow), wakeupMessageId };
+}
+
+/**
+ * Atomically close expired open council votes with graceful abstention.
+ * Uses `FOR UPDATE SKIP LOCKED` inside a transaction so concurrent multi-pod
+ * sweeps never double-close, double-broadcast, or double-wake.
+ */
+export async function closeExpiredCouncilVotes(
+  db: Database,
+  now = getQuickCollabRuntimeDeps().now(),
+): Promise<QuickCollabVoteRecord[]> {
+  const closedEntries = await db.transaction(async (tx) => {
+    const expiredRows = await tx.query<QuickCollabVoteRow>(
+      `SELECT *
+         FROM quick_collab_votes
+        WHERE status = $1
+          AND review_kind = $2
+          AND timeout_at IS NOT NULL
+          AND timeout_at <= $3
+        ORDER BY timeout_at ASC
+        LIMIT $4
+        FOR UPDATE SKIP LOCKED`,
+      [
+        QUICK_COLLAB_VOTE_STATUS.OPEN,
+        ADVISORY_COUNCIL_REVIEW_KIND.COUNCIL,
+        now,
+        COUNCIL_VOTE_SWEEP_BATCH_LIMIT,
+      ],
+    );
+    const out: Array<{ vote: QuickCollabVoteRecord; wakeupMessageId: string | null }> = [];
+    for (const row of expiredRows) {
+      const settled = await settleExpiredCouncilVoteTx(tx, row, now);
+      if (settled) out.push(settled);
+    }
+    return out;
+  });
+
+  for (const entry of closedEntries) {
+    await broadcastQuickCollabVoteUpdated(db, entry.vote);
+    await deliverVoteWakeup(db, entry.wakeupMessageId, entry.vote.hostServerId, now);
+  }
+  return closedEntries.map((e) => e.vote);
+}
+
+export function startCouncilVoteTimeoutSweeper(db: Database): void {
+  if (councilVoteSweeperTimer) return;
+  councilVoteSweeperTimer = setInterval(() => {
+    void closeExpiredCouncilVotes(db).catch((err) => {
+      logger.warn({ err }, 'Failed to sweep expired council votes');
+    });
+  }, COUNCIL_VOTE_SWEEP_INTERVAL_MS);
+  councilVoteSweeperTimer.unref?.();
+}
+
+export function stopCouncilVoteTimeoutSweeper(): void {
+  if (!councilVoteSweeperTimer) return;
+  clearInterval(councilVoteSweeperTimer);
+  councilVoteSweeperTimer = null;
+}
+
 export const quickCollabVoteRoutes = new Hono<{ Bindings: Env; Variables: { userId: string } }>();
 
 quickCollabVoteRoutes.post('/create', async (c) => {
@@ -369,6 +505,10 @@ quickCollabVoteRoutes.post('/create', async (c) => {
     question: body?.question,
     options: body?.options,
     visibility: body?.visibility,
+    reviewKind: body?.reviewKind,
+    decisionSummary: body?.decisionSummary,
+    objectiveAnchor: body?.objectiveAnchor,
+    timeoutSec: body?.timeoutSec,
   });
   if (!validated.ok) {
     return c.json({ error: QUICK_COLLAB_VOTE_ERRORS.INVALID_REQUEST, message: validated.message }, 400);
@@ -377,7 +517,28 @@ quickCollabVoteRoutes.post('/create', async (c) => {
     return c.json({ error: QUICK_COLLAB_VOTE_ERRORS.INVALID_REQUEST, message: 'includeHost must be a boolean' }, 400);
   }
   const includeHost = body?.includeHost === true;
-  const { question, options, visibility } = validated;
+  const { question, options } = validated;
+  const reviewKind = validated.reviewKind ?? ADVISORY_COUNCIL_REVIEW_KIND.GENERAL;
+  let visibility = validated.visibility;
+  const decisionSummary = reviewKind === ADVISORY_COUNCIL_REVIEW_KIND.COUNCIL ? (validated.decisionSummary ?? null) : null;
+  const objectiveAnchor = reviewKind === ADVISORY_COUNCIL_REVIEW_KIND.COUNCIL ? (validated.objectiveAnchor ?? null) : null;
+  let timeoutSec = reviewKind === ADVISORY_COUNCIL_REVIEW_KIND.COUNCIL ? (validated.timeoutSec ?? null) : null;
+
+  // Apply host Brain's persisted Advisory Council defaults when omitted on council votes.
+  const needsDefaultVisibility = reviewKind === ADVISORY_COUNCIL_REVIEW_KIND.COUNCIL
+    && (body?.visibility === undefined || body?.visibility === null);
+  const needsDefaultTimeout = reviewKind === ADVISORY_COUNCIL_REVIEW_KIND.COUNCIL
+    && (body?.timeoutSec === undefined || body?.timeoutSec === null);
+  if (needsDefaultVisibility || needsDefaultTimeout) {
+    const storedCouncil = await loadHostAdvisoryCouncilConfig(c.env.DB, hostServerId, hostSessionKey);
+    if (needsDefaultVisibility && storedCouncil?.defaultVisibility) {
+      visibility = storedCouncil.defaultVisibility;
+    }
+    if (needsDefaultTimeout && storedCouncil?.timeoutSec !== undefined) {
+      timeoutSec = storedCouncil.timeoutSec;
+    }
+  }
+  const timeoutAt = timeoutSec !== null ? now + timeoutSec * 1000 : null;
 
   const requestedThreadId = typeof body?.threadId === 'string' && body.threadId.trim()
     ? body.threadId.trim()
@@ -393,18 +554,30 @@ quickCollabVoteRoutes.post('/create', async (c) => {
   if (!threadRes.ok) return c.json({ error: threadRes.error, message: threadRes.message }, threadRes.status);
 
   const voteId = `qcv_${randomUUID()}`;
-  const promptBody = formatQuickCollabVotePrompt({ voteId, question, options, visibility });
+  const promptBody = formatQuickCollabVotePrompt({
+    voteId,
+    question,
+    options,
+    visibility,
+    reviewKind,
+    decisionSummary,
+    objectiveAnchor,
+    timeoutAt,
+  });
   let insertedVoteRow: QuickCollabVoteRow | null = null;
 
-  // Reuse executeQuickCollabSendBatch({ all: true }) so active-member filtering,
-  // authorization, thread FOR UPDATE lock, vote insertion, and prompt message inserts
-  // happen atomically against the exact same active member snapshot.
+  // Strictly isolate vote broadcast domains:
+  // - reviewKind === 'council' -> council: true (ONLY live Advisory Council members)
+  // - reviewKind === 'general' -> all: true (ONLY non-advisor Quick-Collab members)
+  // Even older clients omitting `council` automatically stay isolated by `reviewKind`.
+  const isCouncilVote = reviewKind === ADVISORY_COUNCIL_REVIEW_KIND.COUNCIL;
   const sendRes = await executeQuickCollabSendBatch(c.env.DB, {
     userId,
     hostServerId,
     hostSessionKey,
     messageBody: promptBody,
-    all: true,
+    all: !isCouncilVote,
+    council: isCouncilVote,
     wakeHostOnReply: false,
     requestedThreadId: threadRes.thread.thread_id,
     now,
@@ -440,8 +613,9 @@ quickCollabVoteRoutes.post('/create', async (c) => {
         `INSERT INTO quick_collab_votes (
            id, thread_id, user_id, host_server_id, host_session_key,
            question, options_json, eligible_voters_json, ballots_json,
-           status, winner_index, version, created_at, closed_at, visibility
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, '[]', $9, NULL, 1, $10, NULL, $11)
+           status, winner_index, version, created_at, closed_at, visibility,
+           review_kind, decision_summary, objective_anchor, timeout_at, council_outcome
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, '[]', $9, NULL, 1, $10, NULL, $11, $12, $13, $14, $15, NULL)
          RETURNING *`,
         [
           voteId,
@@ -455,6 +629,10 @@ quickCollabVoteRoutes.post('/create', async (c) => {
           QUICK_COLLAB_VOTE_STATUS.OPEN,
           now,
           visibility,
+          reviewKind,
+          decisionSummary,
+          objectiveAnchor,
+          timeoutAt,
         ],
       );
       if (!insertedVoteRow) {
@@ -467,7 +645,9 @@ quickCollabVoteRoutes.post('/create', async (c) => {
     if (sendRes.error === QUICK_COLLAB_ERRORS.TARGET_NOT_FOUND) {
       return c.json({
         error: QUICK_COLLAB_VOTE_ERRORS.NO_ELIGIBLE_VOTERS,
-        message: 'No active group members configured in this window',
+        message: isCouncilVote
+          ? 'No active Advisory Council members configured in this window'
+          : 'No active group members configured in this window',
       }, 400);
     }
     return c.json({ error: sendRes.error, message: sendRes.message }, sendRes.status);
@@ -496,13 +676,37 @@ quickCollabVoteRoutes.get('/:id', async (c) => {
   const authRes = await resolveVoteCaller(c, callerSessionKey);
   if (!authRes.ok) return authRes.response;
 
-  const row = await c.env.DB.queryOne<QuickCollabVoteRow>(
+  let row = await c.env.DB.queryOne<QuickCollabVoteRow>(
     'SELECT * FROM quick_collab_votes WHERE id = $1 LIMIT 1',
     [voteId],
   );
   if (!row) return c.json({ error: QUICK_COLLAB_VOTE_ERRORS.NOT_FOUND }, 404);
   if (row.user_id !== authRes.caller.userId) {
     return c.json({ error: QUICK_COLLAB_VOTE_ERRORS.FORBIDDEN }, 403);
+  }
+  // Settle this exact target row under row lock if expired (never limited by global sweep batch size).
+  if (isExpiredCouncilVoteRow(row, authRes.caller.now)) {
+    const settled = await c.env.DB.transaction(async (tx) => {
+      const locked = await tx.queryOne<QuickCollabVoteRow>(
+        'SELECT * FROM quick_collab_votes WHERE id = $1 FOR UPDATE',
+        [voteId],
+      );
+      if (!locked) return null;
+      return settleExpiredCouncilVoteTx(tx, locked, authRes.caller.now);
+    });
+    if (settled) {
+      await broadcastQuickCollabVoteUpdated(c.env.DB, settled.vote);
+      await deliverVoteWakeup(c.env.DB, settled.wakeupMessageId, settled.vote.hostServerId, authRes.caller.now);
+      row = await c.env.DB.queryOne<QuickCollabVoteRow>(
+        'SELECT * FROM quick_collab_votes WHERE id = $1 LIMIT 1',
+        [voteId],
+      ) ?? row;
+    } else {
+      row = await c.env.DB.queryOne<QuickCollabVoteRow>(
+        'SELECT * FROM quick_collab_votes WHERE id = $1 LIMIT 1',
+        [voteId],
+      ) ?? row;
+    }
   }
   const vote = rowToVoteRecord(row);
   if (authRes.caller.mode === 'daemon') {
@@ -560,6 +764,18 @@ quickCollabVoteRoutes.post('/:id/cast', async (c) => {
       isHuman = false;
     }
 
+    // Settle expired target council row directly under row lock (immune to global sweep batch limits).
+    const expiredSettled = await settleExpiredCouncilVoteTx(tx, row, authRes.caller.now);
+    if (expiredSettled) {
+      return {
+        ok: false as const,
+        status: 409 as const,
+        error: QUICK_COLLAB_VOTE_ERRORS.CLOSED,
+        settledVote: expiredSettled.vote,
+        wakeupMessageId: expiredSettled.wakeupMessageId,
+      };
+    }
+
     if (row.status !== QUICK_COLLAB_VOTE_STATUS.OPEN) {
       return { ok: false as const, status: 409 as const, error: QUICK_COLLAB_VOTE_ERRORS.CLOSED };
     }
@@ -605,6 +821,16 @@ quickCollabVoteRoutes.post('/:id/cast', async (c) => {
       ? computeQuickCollabVoteTally(options, nextBallots, eligibleVoters, nextStatus)
       : openTally;
     const closedAt = shouldClose ? authRes.caller.now : null;
+    const reviewKind = normalizeQuickCollabVoteReviewKind(row.review_kind);
+    const councilOutcome = shouldClose && reviewKind === ADVISORY_COUNCIL_REVIEW_KIND.COUNCIL
+      ? computeCouncilVoteOutcome({
+          totalVotes: finalTally.totalVotes,
+          eligibleCount: finalTally.eligibleCount,
+          winnerIndex: finalTally.winnerIndex,
+          isTie: finalTally.isTie,
+          closedByTimeout: false,
+        })
+      : null;
 
     const updatedRow = await tx.queryOne<QuickCollabVoteRow>(
       `UPDATE quick_collab_votes
@@ -612,14 +838,16 @@ quickCollabVoteRoutes.post('/:id/cast', async (c) => {
               status = $2,
               winner_index = $3,
               closed_at = $4,
+              council_outcome = $5,
               version = version + 1
-        WHERE id = $5
+        WHERE id = $6
         RETURNING *`,
       [
         JSON.stringify(nextBallots),
         nextStatus,
         shouldClose ? finalTally.winnerIndex : null,
         closedAt,
+        councilOutcome,
         voteId,
       ],
     );
@@ -636,6 +864,10 @@ quickCollabVoteRoutes.post('/:id/cast', async (c) => {
   });
 
   if (!txResult.ok) {
+    if ('settledVote' in txResult && txResult.settledVote) {
+      await broadcastQuickCollabVoteUpdated(c.env.DB, txResult.settledVote);
+      await deliverVoteWakeup(c.env.DB, txResult.wakeupMessageId ?? null, txResult.settledVote.hostServerId, authRes.caller.now);
+    }
     return c.json({
       error: txResult.error,
       ...('message' in txResult && txResult.message ? { message: txResult.message } : {}),
@@ -677,20 +909,42 @@ quickCollabVoteRoutes.post('/:id/close', async (c) => {
       return { ok: true as const, vote: rowToVoteRecord(row), didClose: false, wakeupMessageId: null };
     }
 
+    // If an open council vote is already past its deadline, settle via the timeout path.
+    const expiredSettled = await settleExpiredCouncilVoteTx(tx, row, authRes.caller.now);
+    if (expiredSettled) {
+      return {
+        ok: true as const,
+        vote: expiredSettled.vote,
+        didClose: true,
+        wakeupMessageId: expiredSettled.wakeupMessageId,
+      };
+    }
+
     const options = safeJsonArray<string>(row.options_json);
     const eligibleVoters = safeJsonArray<QuickCollabVoteVoter>(row.eligible_voters_json);
     const ballots = safeJsonArray<QuickCollabVoteBallot>(row.ballots_json);
     const finalTally = computeQuickCollabVoteTally(options, ballots, eligibleVoters, QUICK_COLLAB_VOTE_STATUS.CLOSED);
+    const reviewKind = normalizeQuickCollabVoteReviewKind(row.review_kind);
+    const councilOutcome = reviewKind === ADVISORY_COUNCIL_REVIEW_KIND.COUNCIL
+      ? computeCouncilVoteOutcome({
+          totalVotes: finalTally.totalVotes,
+          eligibleCount: finalTally.eligibleCount,
+          winnerIndex: finalTally.winnerIndex,
+          isTie: finalTally.isTie,
+          closedByTimeout: false,
+        })
+      : null;
 
     const updatedRow = await tx.queryOne<QuickCollabVoteRow>(
       `UPDATE quick_collab_votes
           SET status = $1,
               winner_index = $2,
               closed_at = $3,
+              council_outcome = $4,
               version = version + 1
-        WHERE id = $4
+        WHERE id = $5
         RETURNING *`,
-      [QUICK_COLLAB_VOTE_STATUS.CLOSED, finalTally.winnerIndex, authRes.caller.now, voteId],
+      [QUICK_COLLAB_VOTE_STATUS.CLOSED, finalTally.winnerIndex, authRes.caller.now, councilOutcome, voteId],
     );
     const voteWithOwner = withOwnerRef(updatedRow!);
     const wakeupMessageId = authRes.caller.mode === 'web'

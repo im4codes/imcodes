@@ -17,6 +17,7 @@
  *   exposes a valid caret rect next to `contenteditable="false"`. It is stripped
  *   at every read/offset/sync/copy/cut boundary and never appears in plain text.
  */
+import { isQuickCollabCouncilMarker } from '@shared/quick-collab-agents.js';
 import {
   mayContainInlineReferenceToken,
   splitInlineReferenceTokens,
@@ -406,6 +407,9 @@ export function createComposerTokenElement(
     chip.setAttribute('data-quick-collab-session-key', token.sessionKey);
     chip.setAttribute('data-quick-collab-alias', token.label);
     chip.setAttribute('role', 'button');
+    if (isQuickCollabCouncilMarker(token.id, token.sessionKey)) {
+      chip.classList.add('is-council');
+    }
   } else if (token.kind === 'skill') {
     chip.setAttribute('data-skill-name', token.label);
     if (token.source) chip.setAttribute('data-skill-source', token.source);

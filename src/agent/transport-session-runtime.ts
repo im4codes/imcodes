@@ -47,6 +47,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { SessionRecord } from '../store/session-store.js';
 import type { AliasSendAudit } from '../../shared/alias-types.js';
 import type { SessionRuntime } from './session-runtime.js';
+import { ADVISORY_COUNCIL_L1_SOURCE } from '../../shared/advisory-council-drift.js';
+import {
+  activateSilentDriftAdvisorTurn,
+  deactivateSilentDriftAdvisorTurn,
+} from '../daemon/advisory-council-drift-capture.js';
 import { RUNTIME_TYPES } from './session-runtime.js';
 import type { AgentStatus } from './detect.js';
 import type { AgentMessage, MessageDelta } from '../../shared/agent-message.js';
@@ -321,6 +326,8 @@ export interface PendingTransportMessage {
   appendFallbackReason?: TransportAppendFallbackReason;
   /** @internal: distinguishes a human queue steer from an MCP append. */
   activeTurnDeliveryKind?: ProviderActiveTurnDeliveryKind;
+  /** @internal: internal source tag (e.g. `council_l1`) carried across queue/append/turn boundaries. */
+  originSource?: string;
   /** @internal: private peer-audit queue ownership; excluded from public snapshots. */
   peerAudit?: {
     contractVersion: string;
@@ -454,6 +461,7 @@ function publicPendingEntry(entry: PendingTransportMessage): PendingTransportMes
   // hash, and the onDrain consumer needs it to anchor the final user.message.
   delete publicEntry.peerAudit;
   delete publicEntry.delegationReply;
+  delete publicEntry.originSource;
   delete publicEntry.quickCollabWakeupCoverage;
   delete publicEntry.commandMode;
   delete publicEntry.emergency;
@@ -486,6 +494,9 @@ function drainPendingEntry(entry: PendingTransportMessage): PendingTransportMess
   if (typeof entry.askAnswerCommandId === 'string' && entry.askAnswerCommandId) {
     drained.askAnswerCommandId = entry.askAnswerCommandId;
   }
+  if (typeof entry.originSource === 'string' && entry.originSource) {
+    drained.originSource = entry.originSource;
+  }
   return drained;
 }
 
@@ -513,6 +524,8 @@ export interface TransportSendMetadata {
   aliasAudit?: AliasSendAudit;
   /** Author of a non-human message, projected onto its eventual timeline event. */
   messageOrigin?: ChatMessageOrigin;
+  /** Internal source tag (e.g. `council_l1`) preserved on the active turn. */
+  originSource?: string;
   /**
    * Where to place this message when a provider turn is already active.
    * `front` is reserved for out-of-band dialog answers (ask.answer):
@@ -1058,6 +1071,21 @@ export function setQuickCollabMirrorRuntimeHooks(hooks: QuickCollabMirrorRuntime
   quickCollabMirrorHooks = hooks;
 }
 
+export interface AdvisoryCouncilDriftRuntimeHooks {
+  onCompaction?: (sessionKey: string, opts?: { source?: string; eventKey?: string }) => void;
+  onSubstantiveTurn?: (sessionKey: string, opts?: { source?: string }) => void;
+  onTurnFailure?: (sessionKey: string, opts?: { source?: string; failureKey?: string }) => void;
+  onToolSuccess?: (sessionKey: string, opts?: { source?: string }) => void;
+  onHumanMessage?: (sessionKey: string, opts?: { source?: string }) => void;
+}
+
+let advisoryCouncilDriftHooks: AdvisoryCouncilDriftRuntimeHooks | null = null;
+
+/** Register daemon Advisory Council drift watchdog hooks (avoids import cycles). */
+export function setAdvisoryCouncilDriftRuntimeHooks(hooks: AdvisoryCouncilDriftRuntimeHooks | null): void {
+  advisoryCouncilDriftHooks = hooks;
+}
+
 export class TransportSessionRuntime implements SessionRuntime {
   private incognito = false;
   readonly type = RUNTIME_TYPES.TRANSPORT;
@@ -1255,6 +1283,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         | 'clientMessageId'
         | 'text'
         | 'messageOrigin'
+        | 'originSource'
         | 'peerAudit'
         | 'delegationReply'
         | 'supervisionReference'
@@ -1321,7 +1350,10 @@ export class TransportSessionRuntime implements SessionRuntime {
     dispatchId: number | null;
     generation: number;
     outcome: 'inferred' | 'committed';
+    originSource?: string;
   } | null = null;
+  private _activeDispatchOriginSource: string | undefined = undefined;
+  private readonly _runtimeInstanceId = randomUUID().slice(0, 8);
   // Pending backoff timer for the next auto-retry drain. While set, the session
   // counts as having active turn work (so new sends queue in order behind the
   // message being retried) and presents an in-progress status, not idle.
@@ -1535,7 +1567,6 @@ export class TransportSessionRuntime implements SessionRuntime {
         const compacted = isTransportCompactionCompletion(message)
           || this.activeDispatchIsCompactCommand()
           || compactionObserved;
-        if (compacted) this.reinjectAfterCompaction();
         this.clearStalePendingCancelFallbackTimer();
         // Some providers emit onComplete synchronously while sendProviderTurn is
         // still unwinding. In that ordering the acceptance continuation below
@@ -1552,6 +1583,8 @@ export class TransportSessionRuntime implements SessionRuntime {
         const completedEntry = completedEntries.length === 1
           ? completedEntries[0]
           : undefined;
+        const completedTurnOriginSource = this.resolveActiveTurnOriginSource(completedEntries);
+        if (compacted) this.reinjectAfterCompaction('compaction', completedTurnOriginSource);
         const completedTurnEligible = completedEntries.length > 0
           && completedEntries.every(isEligibleInteractiveAskGuardEntry)
           && !this._activeTurnSawIneligibleAppend
@@ -1589,6 +1622,11 @@ export class TransportSessionRuntime implements SessionRuntime {
         } catch (err) {
           logger.warn({ err, sessionKey: this.sessionKey }, 'quick-collab mirror onTurnComplete hook threw');
         }
+        try {
+          advisoryCouncilDriftHooks?.onSubstantiveTurn?.(this.sessionKey, {
+            ...(completedTurnOriginSource ? { source: completedTurnOriginSource } : {}),
+          });
+        } catch { /* non-fatal watchdog hook */ }
         // Provider completion is authoritative terminal evidence for the
         // foreground turn. Some SDKs can deliver the final assistant message
         // without a matching final tool event for every previously-running
@@ -1722,6 +1760,9 @@ export class TransportSessionRuntime implements SessionRuntime {
         // terminalized rather than released back into the durable queue.
         const capacityRetryEligible = this.canRetryBeforeProviderBoundary(error)
           && this.willRetryAsCapacity(error);
+        const errorTurnOriginSource = this.resolveActiveTurnOriginSource();
+        const errorDispatchId = this._activeDispatchId;
+        const errorGeneration = this._activityGeneration;
         // A capacity failure that is about to be retried logs at debug: the episode start (warn) and the periodic count carry it.
         (capacityRetryEligible ? logger.debug : logger.warn).call(
           logger,
@@ -1742,6 +1783,10 @@ export class TransportSessionRuntime implements SessionRuntime {
         // turn and keep the runtime in-progress while the bounded timer owns
         // the next drain; never fail over or switch provider here.
         if (capacityRetryEligible && this.requeueAndScheduleCapacityRetry(error)) {
+          this.emitDriftTurnFailure(
+            `capacity-retry:${this._runtimeInstanceId}:${errorDispatchId ?? errorGeneration}:${this._capacityRetryAttempt}`,
+            errorTurnOriginSource,
+          );
           this.rollbackActiveSummarySyncReservation(this._activeDispatchId ?? undefined);
           this.clearInferredCompactionObservation();
           this._sending = false;
@@ -1805,6 +1850,14 @@ export class TransportSessionRuntime implements SessionRuntime {
         // NOT re-deliver here: queued work drains and moves on. Recoverable errors
         // and cancellations leave the session usable (idle); only genuinely
         // unrecoverable errors surface as a terminal error.
+        if (error.code !== PROVIDER_ERROR_CODES.CANCELLED) {
+          this.emitDriftTurnFailure(
+            errorDispatchId !== null
+              ? `dispatch:${this._runtimeInstanceId}:${errorDispatchId}`
+              : `provider-error:${this._runtimeInstanceId}:${errorGeneration}:${error.code}`,
+            errorTurnOriginSource,
+          );
+        }
         this.setStatus(canDrain ? 'idle' : 'error');
         if (!canDrain) {
           // Let synchronous status listeners preserve the active payload first
@@ -1861,6 +1914,7 @@ export class TransportSessionRuntime implements SessionRuntime {
               dispatchId: this._activeDispatchId,
               generation: this._activityGeneration,
               outcome: 'committed',
+              originSource: this.resolveActiveTurnOriginSource() ?? this._activeDispatchOriginSource,
             };
           } else if (status?.compactionOutcome === 'failed') {
             if (!sameActive || this._compactionObservedDispatch?.outcome !== 'committed') {
@@ -1872,6 +1926,7 @@ export class TransportSessionRuntime implements SessionRuntime {
                 dispatchId: this._activeDispatchId,
                 generation: this._activityGeneration,
                 outcome: 'inferred',
+                originSource: this.resolveActiveTurnOriginSource() ?? this._activeDispatchOriginSource,
               };
             }
           }
@@ -1879,7 +1934,10 @@ export class TransportSessionRuntime implements SessionRuntime {
           // Even when locally cancelled or behind a Stop confirmation barrier, a verified
           // committed compaction must invalidate runtime injection caches without touching
           // session working status, Stop barriers, or next-turn cancellation state.
-          this.reinjectAfterCompaction();
+          const originSource = this._compactionObservedDispatch?.originSource
+            ?? this.resolveActiveTurnOriginSource()
+            ?? this._activeDispatchOriginSource;
+          this.reinjectAfterCompaction('compaction', originSource);
         }
         const canKeepActive = this.hasActiveTurnWork() || activity.backgroundKeepsSessionRunning;
         if (!this._activeDispatchCancelled && status?.status && canKeepActive) {
@@ -2398,7 +2456,35 @@ export class TransportSessionRuntime implements SessionRuntime {
    * Every message that fed the CURRENT turn: the dispatched entries and whatever was appended into the running turn since. The turn's
    * origin class is the weakest of them (a participant anywhere makes it participant-origin).
    */
-  private turnOriginEntries(): Array<Pick<PendingTransportMessage, 'collabMessageId' | 'sharedActor' | 'sharedMachineAuthority' | 'ownerMachineAuthority' | 'authorityIssueSeq'>> {
+  private resolveActiveTurnOriginSource(
+    overrideEntries?: readonly Partial<Pick<PendingTransportMessage, 'originSource'>>[],
+  ): string | undefined {
+    const appended = this._appendedTurnOrigins;
+    const stillSameTurn = appended !== null && (
+      appended.dispatchId !== null
+        ? appended.dispatchId === this._activeDispatchId
+        : appended.turn !== null && appended.turn === this._activeTurn
+    );
+    const baseEntries = overrideEntries ?? this._activeDispatchEntries;
+    const entries: Array<Partial<Pick<PendingTransportMessage, 'originSource'>>> = stillSameTurn
+      ? [...baseEntries, ...appended.entries]
+      : [...baseEntries];
+    if (entries.length === 0) return this._activeDispatchOriginSource;
+    return entries.every((entry) => entry.originSource === ADVISORY_COUNCIL_L1_SOURCE)
+      ? ADVISORY_COUNCIL_L1_SOURCE
+      : undefined;
+  }
+
+  private emitDriftTurnFailure(failureKey: string, source?: string): void {
+    try {
+      advisoryCouncilDriftHooks?.onTurnFailure?.(this.sessionKey, {
+        failureKey,
+        ...(source ? { source } : {}),
+      });
+    } catch { /* non-fatal watchdog hook */ }
+  }
+
+  private turnOriginEntries(): Array<Pick<PendingTransportMessage, 'collabMessageId' | 'sharedActor' | 'sharedMachineAuthority' | 'ownerMachineAuthority' | 'authorityIssueSeq' | 'originSource'>> {
     const appended = this._appendedTurnOrigins;
     const stillSameTurn = appended !== null && (
       appended.dispatchId !== null
@@ -3049,6 +3135,7 @@ export class TransportSessionRuntime implements SessionRuntime {
             providerText?: unknown;
             aliasAudit?: unknown;
             messageOrigin?: unknown;
+            originSource?: unknown;
             messagePreamble?: unknown;
             targetMachineNodeId?: unknown;
             attachmentRefs?: unknown;
@@ -3130,6 +3217,9 @@ export class TransportSessionRuntime implements SessionRuntime {
                 material.activeTurnDeliveryKind as ProviderActiveTurnDeliveryKind,
               )
                 ? { activeTurnDeliveryKind: material.activeTurnDeliveryKind as ProviderActiveTurnDeliveryKind }
+                : {}),
+              ...(typeof material.originSource === 'string' && material.originSource.trim()
+                ? { originSource: material.originSource.trim() }
                 : {}),
               ...(material.peerAudit && typeof material.peerAudit === 'object'
                 ? { peerAudit: material.peerAudit as PendingTransportMessage['peerAudit'] }
@@ -4346,6 +4436,12 @@ export class TransportSessionRuntime implements SessionRuntime {
         this._turnSawAskQuestionTool = false;
       }
       if (wasAskTool && tool.id) this.rememberSeenAskQuestionToolId(tool.id);
+      if (!wasAskTool) {
+        this.emitDriftTurnFailure(
+          `tool-error:${this._runtimeInstanceId}:${tool.id || `${generation}:${tool.name}`}`,
+          this.resolveActiveTurnOriginSource(),
+        );
+      }
     } else if (
       wasAskTool
       && !alreadySeenAskTool
@@ -4363,6 +4459,13 @@ export class TransportSessionRuntime implements SessionRuntime {
       }
     } else if (wasAskTool && tool.id) {
       this.rememberSeenAskQuestionToolId(tool.id);
+    }
+    if (tool.status === 'complete' && !wasAskTool && !isBackgroundedSdkSubagentTool(tool)) {
+      try {
+        advisoryCouncilDriftHooks?.onToolSuccess?.(this.sessionKey, {
+          source: this.resolveActiveTurnOriginSource(),
+        });
+      } catch { /* non-fatal watchdog hook */ }
     }
     this._openTools.delete(tool.id);
     if (wasAskTool && !this.hasPendingAskQuestion()) {
@@ -4820,6 +4923,9 @@ export class TransportSessionRuntime implements SessionRuntime {
           : {}),
       ...(nativeAppendRequested && metadata?.activeTurnDeliveryKind
         ? { activeTurnDeliveryKind: metadata.activeTurnDeliveryKind }
+        : {}),
+      ...(typeof metadata?.originSource === 'string' && metadata.originSource.trim()
+        ? { originSource: metadata.originSource.trim() }
         : {}),
       ...(metadata?.peerAudit ? { peerAudit: { ...metadata.peerAudit } } : {}),
       ...(metadata?.delegationReply ? { delegationReply: { ...metadata.delegationReply } } : {}),
@@ -5737,6 +5843,7 @@ export class TransportSessionRuntime implements SessionRuntime {
             ...(entry.clientMessageId ? { clientMessageId: entry.clientMessageId } : {}),
             ...(typeof entry.text === 'string' ? { text: entry.text } : {}),
             ...(entry.messageOrigin ? { messageOrigin: entry.messageOrigin } : {}),
+            ...(entry.originSource ? { originSource: entry.originSource } : {}),
             ...(entry.peerAudit ? { peerAudit: entry.peerAudit } : {}),
             ...(entry.delegationReply ? { delegationReply: entry.delegationReply } : {}),
             ...(entry.supervisionReference ? { supervisionReference: entry.supervisionReference } : {}),
@@ -5749,6 +5856,10 @@ export class TransportSessionRuntime implements SessionRuntime {
         ],
       };
       this.notifyTurnAdmitted();
+      if (selected.some((entry) => entry.originSource !== ADVISORY_COUNCIL_L1_SOURCE)) {
+        this._activeDispatchOriginSource = undefined;
+        deactivateSilentDriftAdvisorTurn(this.sessionKey);
+      }
       if (selected.some(isUserTriggeredTurnEntry)) {
         this._lastTurnUserTriggered = true;
       }
@@ -7671,6 +7782,26 @@ export class TransportSessionRuntime implements SessionRuntime {
     this._activeDispatchCancelled = false;
     this._activeDispatchProviderStarted = false;
     this._activeDispatchProviderAccepted = false;
+    const initialOriginSource = (dispatchedEntries && dispatchedEntries.length > 0)
+      ? (dispatchedEntries.every((entry) => entry.originSource === ADVISORY_COUNCIL_L1_SOURCE)
+        ? ADVISORY_COUNCIL_L1_SOURCE
+        : undefined)
+      : undefined;
+    this._activeDispatchOriginSource = initialOriginSource;
+    const singleCaptureMsgId = initialOriginSource === ADVISORY_COUNCIL_L1_SOURCE
+      && dispatchedEntries?.length === 1
+      && dispatchedEntries[0]?.clientMessageId
+      ? dispatchedEntries[0].clientMessageId
+      : clientMessageId && initialOriginSource === ADVISORY_COUNCIL_L1_SOURCE
+        ? clientMessageId
+        : undefined;
+    if (singleCaptureMsgId) {
+      activateSilentDriftAdvisorTurn(this.sessionKey, singleCaptureMsgId);
+    } else {
+      // A new non-L1 (or non-captured) turn immediately takes over from any
+      // lingering timed-out silent isolation mark so normal output stays visible.
+      deactivateSilentDriftAdvisorTurn(this.sessionKey);
+    }
     this._activeDispatchHasSideEffectEvidence = false;
     this._compactionObservedDispatch = null;
     this.retireExternalCompletionGrace();
@@ -7774,7 +7905,7 @@ export class TransportSessionRuntime implements SessionRuntime {
           this.cancelActiveDispatchLocally(dispatchId);
           return;
         }
-        if (changed) this.reinjectAfterCompaction();
+        if (changed) this.reinjectAfterCompaction('compaction', this.resolveActiveTurnOriginSource());
       }
       await this.refreshContextBootstrap({ phase: 'dispatch' });
       if (this.isDispatchLocallyCancelled(dispatchId)) {
@@ -8513,7 +8644,15 @@ export class TransportSessionRuntime implements SessionRuntime {
           },
           'transport runtime dispatch failed',
         );
+        const dispatchOriginSource = this.resolveActiveTurnOriginSource();
+        if (singleCaptureMsgId) {
+          deactivateSilentDriftAdvisorTurn(this.sessionKey, singleCaptureMsgId);
+        }
         if (capacityRetryEligible && this.requeueAndScheduleCapacityRetry(providerError)) {
+          this.emitDriftTurnFailure(
+            `capacity-retry:${this._runtimeInstanceId}:${dispatchId}:${this._capacityRetryAttempt}`,
+            dispatchOriginSource,
+          );
           this.rollbackActiveSummarySyncReservation(dispatchId);
           this._sending = false;
           this._activeTurn.reject(providerError);
@@ -8534,6 +8673,9 @@ export class TransportSessionRuntime implements SessionRuntime {
         // must settle the local turn without putting the accepted ids back into
         // the retry FIFO; only pre-acceptance failures may release/requeue.
         if (this._activeDispatchProviderAccepted) {
+          if (providerError.code !== PROVIDER_ERROR_CODES.CANCELLED) {
+            this.emitDriftTurnFailure(`dispatch:${this._runtimeInstanceId}:${dispatchId}`, dispatchOriginSource);
+          }
           this.retireExternalCompletionGrace(dispatchId);
           this.settleActiveDispatchHandoffs(this._activeDispatchEntries, {
             providerStarted: true,
@@ -8551,6 +8693,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         // expiry cannot enqueue the same handoff again.
         if (this.isCapacityRetryError(providerError)
           && !this.canRetryBeforeProviderBoundary(providerError)) {
+          this.emitDriftTurnFailure(`dispatch:${this._runtimeInstanceId}:${dispatchId}`, dispatchOriginSource);
           this.settleActiveDispatchHandoffs(this._activeDispatchEntries, {
             providerStarted: this._activeDispatchProviderStarted,
             providerAccepted: this._activeDispatchProviderAccepted,
@@ -8573,6 +8716,9 @@ export class TransportSessionRuntime implements SessionRuntime {
           return;
         }
         const canDrain = providerError.code === PROVIDER_ERROR_CODES.CANCELLED || providerError.recoverable;
+        if (providerError.code !== PROVIDER_ERROR_CODES.CANCELLED) {
+          this.emitDriftTurnFailure(`dispatch:${this._runtimeInstanceId}:${dispatchId}`, dispatchOriginSource);
+        }
         const providerStartedBeforeFailure = this._activeDispatchProviderStarted;
         const timedOutProviderSessionId = providerError.code === 'TRANSPORT_TURN_TIMEOUT' && providerStartedBeforeFailure
           ? this._providerSessionId
@@ -8891,7 +9037,10 @@ export class TransportSessionRuntime implements SessionRuntime {
     }
   }
 
-  private reinjectAfterCompaction(reason: 'compaction' | 'session_text' = 'compaction'): void {
+  private reinjectAfterCompaction(
+    reason: 'compaction' | 'session_text' = 'compaction',
+    turnOriginSource?: string,
+  ): void {
     this._lastInjectedPreferenceContextSignature = null;
     this._lastInjectedSupervisionContractSignature = null;
     this._preferenceContextInjectionAttempt = null;
@@ -8909,6 +9058,14 @@ export class TransportSessionRuntime implements SessionRuntime {
     this._lastDispatchedUiLocale = undefined;
     this._registeredSystemContractSignatures.clear();
     quickCollabRosterInvalidator?.(this.sessionKey);
+    if (reason === 'compaction') {
+      try {
+        advisoryCouncilDriftHooks?.onCompaction?.(
+          this.sessionKey,
+          turnOriginSource ? { source: turnOriginSource } : undefined,
+        );
+      } catch { /* non-fatal watchdog hook */ }
+    }
   }
 
   private effectiveCompactCapability(): ProviderCapabilities['compact'] {
@@ -9221,6 +9378,13 @@ export class TransportSessionRuntime implements SessionRuntime {
       try {
         quickCollabMirrorHooks?.onTurnFailed?.(this.sessionKey);
       } catch { /* ignore */ }
+      const syncOriginSource = messages.length > 0 && messages.every((m) => m.originSource === ADVISORY_COUNCIL_L1_SOURCE)
+        ? ADVISORY_COUNCIL_L1_SOURCE
+        : undefined;
+      this.emitDriftTurnFailure(
+        `sync-prologue:${this._runtimeInstanceId}:${messages[0]?.clientMessageId ?? Date.now()}`,
+        syncOriginSource,
+      );
       this.closeOpenTools('errored', 'provider_error');
       this.clearStalePendingCancelFallbackTimer();
       this._activeDispatchProviderStarted = false;
@@ -9308,11 +9472,15 @@ export class TransportSessionRuntime implements SessionRuntime {
     if (this._compactionObservedDispatch?.dispatchId === targetDispatchId) {
       const committedBeforeSettle = this._compactionObservedDispatch.outcome === 'committed'
         && this._compactionObservedDispatch.generation === this._activityGeneration;
+      const compactionOriginSource = this._compactionObservedDispatch.originSource
+        ?? this._activeDispatchOriginSource
+        ?? this.resolveActiveTurnOriginSource();
       this._compactionObservedDispatch = null;
       if (committedBeforeSettle) {
-        this.reinjectAfterCompaction();
+        this.reinjectAfterCompaction('compaction', compactionOriginSource);
       }
     }
+    this._activeDispatchOriginSource = undefined;
     if (dispatchId === null || this._activeDispatchId === dispatchId) {
       this._activeDispatchId = null;
       this._activeDispatchHostCollabActivity = undefined;
