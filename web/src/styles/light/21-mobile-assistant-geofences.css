@@ -31,8 +31,16 @@ html[data-theme="light"] .mag-banner.is-err {
   color: #991b1b;
 }
 
+html[data-theme="light"] .mag-banner.is-warn {
+  color: #92400e;
+}
+
 html[data-theme="light"] .mag-help.is-ok {
   color: #166534;
+}
+
+html[data-theme="light"] .mag-help.is-err {
+  color: #991b1b;
 }
 
 html[data-theme="light"] .mag-close-btn:hover {

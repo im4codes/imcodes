@@ -7,6 +7,7 @@
 
 import {
   MOBILE_ASSISTANT_API_PATH,
+  MOBILE_ASSISTANT_COMMAND,
   MOBILE_ASSISTANT_COMMAND_STATUS,
   MOBILE_ASSISTANT_ERROR,
   MOBILE_ASSISTANT_PLUGIN_NAME,
@@ -58,6 +59,19 @@ export interface NativePersonalAssistantCommandResult {
   duplicate?: boolean;
   skipReport?: boolean;
 }
+
+export type NativeCurrentLocationResult =
+  | {
+      ok: true;
+      location: MobileAssistantCachedLocation;
+      locality?: string;
+      address?: string;
+    }
+  | {
+      ok: false;
+      errorCode: string;
+      errorMessage?: string;
+    };
 
 interface NativePersonalAssistantPluginContract {
   getPersonalAssistantStatus?: () => Promise<NativePersonalAssistantStatus>;
@@ -385,6 +399,79 @@ export async function getNativePersonalAssistantStatus(): Promise<NativePersonal
   } catch {
     return null;
   }
+}
+
+function readOptionalTrimmedPlace(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed.slice(0, 300) : undefined;
+}
+
+/**
+ * Fetch a live GPS fix directly from the native mobile assistant plugin
+ * (`location.get_current`). Returns null when the plugin or command method is
+ * unavailable or when auth changed while the request was in flight.
+ */
+export async function getNativePersonalAssistantCurrentLocation(): Promise<NativeCurrentLocationResult | null> {
+  const plugin = getOptionalAssistantPlugin();
+  if (!plugin || typeof plugin.executePersonalAssistantCommand !== 'function') return null;
+
+  const capturedGen = bridgeAuthGeneration;
+  const capturedAuth = activeBridgeAuth ? { ...activeBridgeAuth } : null;
+  let outcome: NativePersonalAssistantCommandResult;
+  try {
+    outcome = await plugin.executePersonalAssistantCommand({
+      commandId: '',
+      command: MOBILE_ASSISTANT_COMMAND.LOCATION_GET_CURRENT,
+      payload: {},
+      ...(capturedAuth ? { userId: capturedAuth.userId, serverOrigin: capturedAuth.serverOrigin } : {}),
+    });
+  } catch (err) {
+    if (capturedGen !== bridgeAuthGeneration) return null;
+    return {
+      ok: false,
+      errorCode: MOBILE_ASSISTANT_ERROR.EXECUTION_FAILED,
+      errorMessage: err instanceof Error ? err.message : String(err),
+    };
+  }
+
+  if (capturedGen !== bridgeAuthGeneration) return null;
+
+  if (outcome?.ok !== true) {
+    return {
+      ok: false,
+      errorCode: typeof outcome?.errorCode === 'string' && outcome.errorCode.trim()
+        ? outcome.errorCode.trim()
+        : MOBILE_ASSISTANT_ERROR.EXECUTION_FAILED,
+      ...(typeof outcome?.errorMessage === 'string' && outcome.errorMessage.trim()
+        ? { errorMessage: outcome.errorMessage.trim() }
+        : {}),
+    };
+  }
+
+  const location = normalizeCachedLocation(outcome.data);
+  if (!location) {
+    return {
+      ok: false,
+      errorCode: MOBILE_ASSISTANT_ERROR.INVALID_REQUEST,
+      errorMessage: 'Invalid location payload',
+    };
+  }
+
+  const dataRecord = outcome.data && typeof outcome.data === 'object' && !Array.isArray(outcome.data)
+    ? (outcome.data as Record<string, unknown>)
+    : null;
+  const locality = dataRecord ? readOptionalTrimmedPlace(dataRecord.locality) : undefined;
+  const address = dataRecord ? readOptionalTrimmedPlace(dataRecord.address) : undefined;
+
+  void syncNativePersonalAssistantDevice().catch(() => undefined);
+
+  return {
+    ok: true,
+    location,
+    ...(locality ? { locality } : {}),
+    ...(address ? { address } : {}),
+  };
 }
 
 export async function setNativePersonalAssistantCapability(

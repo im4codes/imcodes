@@ -12,6 +12,7 @@ import {
   configureNativePersonalAssistantAuth,
   detachNativePersonalAssistantLifecycleListeners,
   drainPendingMobileAssistantCommands,
+  getNativePersonalAssistantCurrentLocation,
   getNativePersonalAssistantStatus,
   handleMobileAssistantPendingWsMessage,
   isAndroidNativePersonalAssistantAvailable,
@@ -869,5 +870,163 @@ describe('web/src/mobile-assistant-bridge', () => {
       customDeviceName: '主力机',
     });
     expect(setNameMock).toHaveBeenCalledWith({ deviceName: '主力机' });
+  });
+
+  it('fetches live native location with optional locality/address and triggers background sync', async () => {
+    expect(await getNativePersonalAssistantCurrentLocation()).toBeNull();
+
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      Plugins: {
+        ImcodesPro: {
+          getPersonalAssistantStatus: vi.fn(async () => ({ supported: true })),
+        },
+      },
+    };
+    expect(await getNativePersonalAssistantCurrentLocation()).toBeNull();
+
+    const executeMock = vi.fn(async () => ({
+      ok: true,
+      data: {
+        latitude: 31.230416,
+        longitude: 121.473701,
+        accuracyMeters: 12.4,
+        timestampMs: 1_700_000_001_000,
+        source: 'gps',
+        locality: '  Shanghai  ',
+        address: '  No. 1 Zhongshan Rd  ',
+      },
+    }));
+    const syncMock = vi.fn(async () => ({
+      supported: true,
+      deviceId: 'iphone-loc-1',
+      platform: 'ios',
+      deviceName: 'My iPhone',
+      capabilities: { location: true },
+    }));
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      Plugins: {
+        ImcodesPro: {
+          configureAuth: vi.fn(async () => ({ ok: true })),
+          executePersonalAssistantCommand: executeMock,
+          syncPersonalAssistantDevice: syncMock,
+          getPersonalAssistantStatus: vi.fn(async () => ({ supported: true })),
+        },
+      },
+    };
+
+    await configureNativePersonalAssistantAuth({
+      serverOrigin: 'https://app.im.codes',
+      userId: 'u-loc',
+      apiKey: 'k-loc',
+    });
+
+    const result = await getNativePersonalAssistantCurrentLocation();
+    expect(executeMock).toHaveBeenCalledWith({
+      commandId: '',
+      command: MOBILE_ASSISTANT_COMMAND.LOCATION_GET_CURRENT,
+      payload: {},
+      userId: 'u-loc',
+      serverOrigin: 'https://app.im.codes',
+    });
+    expect(result).toEqual({
+      ok: true,
+      location: {
+        latitude: 31.230416,
+        longitude: 121.473701,
+        accuracyMeters: 12.4,
+        timestampMs: 1_700_000_001_000,
+        source: 'gps',
+      },
+      locality: 'Shanghai',
+      address: 'No. 1 Zhongshan Rd',
+    });
+    await vi.waitFor(() => expect(syncMock).toHaveBeenCalledTimes(1));
+  });
+
+  it('returns structured errors for native location failures/invalid payloads and discards stale auth-switch results', async () => {
+    const syncMock = vi.fn(async () => ({ supported: false }));
+    let executeImpl: () => Promise<unknown> = async () => ({
+      ok: false,
+      errorCode: 'permission_denied',
+      errorMessage: 'denied by user',
+    });
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'android',
+      Plugins: {
+        MobileAssistant: {
+          configureAuth: vi.fn(async () => ({ ok: true })),
+          clearAuth: vi.fn(async () => ({ ok: true })),
+          executePersonalAssistantCommand: vi.fn(() => executeImpl()),
+          syncPersonalAssistantDevice: syncMock,
+          getPersonalAssistantStatus: vi.fn(async () => ({ supported: true })),
+        },
+      },
+    };
+
+    expect(await getNativePersonalAssistantCurrentLocation()).toEqual({
+      ok: false,
+      errorCode: 'permission_denied',
+      errorMessage: 'denied by user',
+    });
+
+    executeImpl = async () => ({ ok: false, errorCode: MOBILE_ASSISTANT_ERROR.CAPABILITY_DISABLED });
+    expect(await getNativePersonalAssistantCurrentLocation()).toEqual({
+      ok: false,
+      errorCode: MOBILE_ASSISTANT_ERROR.CAPABILITY_DISABLED,
+    });
+
+    executeImpl = async () => ({
+      ok: true,
+      data: { latitude: 999, longitude: 121.5, timestampMs: 1000 },
+    });
+    expect(await getNativePersonalAssistantCurrentLocation()).toMatchObject({
+      ok: false,
+      errorCode: MOBILE_ASSISTANT_ERROR.INVALID_REQUEST,
+    });
+
+    executeImpl = async () => ({
+      ok: true,
+      data: { latitude: Number.NaN, longitude: 121.5, timestampMs: 1000 },
+    });
+    expect(await getNativePersonalAssistantCurrentLocation()).toMatchObject({
+      ok: false,
+      errorCode: MOBILE_ASSISTANT_ERROR.INVALID_REQUEST,
+    });
+
+    executeImpl = async () => {
+      throw new Error('bridge boom');
+    };
+    expect(await getNativePersonalAssistantCurrentLocation()).toEqual({
+      ok: false,
+      errorCode: MOBILE_ASSISTANT_ERROR.EXECUTION_FAILED,
+      errorMessage: 'bridge boom',
+    });
+    expect(syncMock).not.toHaveBeenCalled();
+
+    // Auth switch mid-flight must discard stale coordinates and skip background sync.
+    let resolveInFlight!: (v: unknown) => void;
+    executeImpl = () => new Promise((resolve) => { resolveInFlight = resolve; });
+    await configureNativePersonalAssistantAuth({
+      serverOrigin: 'https://app.im.codes',
+      userId: 'u-1',
+      apiKey: 'k-1',
+    });
+    const pending = getNativePersonalAssistantCurrentLocation();
+    await configureNativePersonalAssistantAuth({
+      serverOrigin: 'https://app.im.codes',
+      userId: 'u-2',
+      apiKey: 'k-2',
+    });
+    resolveInFlight({
+      ok: true,
+      data: { latitude: 31.2, longitude: 121.5, timestampMs: 1000 },
+    });
+    expect(await pending).toBeNull();
+    expect(syncMock).not.toHaveBeenCalled();
   });
 });

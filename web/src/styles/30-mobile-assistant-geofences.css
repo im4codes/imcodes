@@ -35,6 +35,12 @@
   color: #fca5a5;
 }
 
+.mag-banner.is-warn {
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  color: #fcd34d;
+}
+
 .mag-rule-list {
   display: flex;
   flex-direction: column;
@@ -292,6 +298,11 @@
 
 .mag-help.is-ok {
   color: #86efac;
+  opacity: 0.95;
+}
+
+.mag-help.is-err {
+  color: #fca5a5;
   opacity: 0.95;
 }
 

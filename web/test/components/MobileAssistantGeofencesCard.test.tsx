@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { MobileAssistantDeviceSummary } from '@shared/mobile-assistant.js';
 import type { MobileAssistantGeofenceRule } from '@shared/mobile-assistant-geofences.js';
+import { ApiError } from '../../src/api.js';
 
 const apiMocks = vi.hoisted(() => ({
   listDevices: vi.fn(),
@@ -16,6 +17,9 @@ const apiMocks = vi.hoisted(() => ({
   deleteGeofence: vi.fn(),
   fetchChannelSessionOptions: vi.fn(),
   listQuickCollabCandidates: vi.fn(),
+  hasNativePersonalAssistant: vi.fn(),
+  getNativeStatus: vi.fn(),
+  getNativeCurrentLocation: vi.fn(),
 }));
 
 vi.mock('react-i18next', () => ({
@@ -39,6 +43,12 @@ vi.mock('../../src/api/channels.js', () => ({
 
 vi.mock('../../src/api/quick-collab.js', () => ({
   listQuickCollabCandidates: (...args: unknown[]) => apiMocks.listQuickCollabCandidates(...args),
+}));
+
+vi.mock('../../src/mobile-assistant-bridge.js', () => ({
+  hasNativePersonalAssistant: () => apiMocks.hasNativePersonalAssistant(),
+  getNativePersonalAssistantStatus: () => apiMocks.getNativeStatus(),
+  getNativePersonalAssistantCurrentLocation: () => apiMocks.getNativeCurrentLocation(),
 }));
 
 import { MobileAssistantGeofencesCard } from '../../src/components/MobileAssistantGeofencesCard.js';
@@ -90,8 +100,21 @@ const SAMPLE_RULE: MobileAssistantGeofenceRule = {
 };
 
 describe('MobileAssistantGeofencesCard', () => {
+  const originalGeolocation = Object.getOwnPropertyDescriptor(navigator, 'geolocation');
+
+  const setMockGeolocation = (geo: unknown) => {
+    Object.defineProperty(navigator, 'geolocation', {
+      configurable: true,
+      value: geo,
+    });
+  };
+
   beforeEach(() => {
     vi.clearAllMocks();
+    setMockGeolocation(undefined);
+    apiMocks.hasNativePersonalAssistant.mockReturnValue(false);
+    apiMocks.getNativeStatus.mockResolvedValue(null);
+    apiMocks.getNativeCurrentLocation.mockResolvedValue(null);
     apiMocks.listDevices.mockResolvedValue([SAMPLE_DEVICE]);
     apiMocks.listGeofences.mockResolvedValue([SAMPLE_RULE]);
     apiMocks.fetchChannelSessionOptions.mockResolvedValue({
@@ -142,6 +165,11 @@ describe('MobileAssistantGeofencesCard', () => {
 
   afterEach(() => {
     cleanup();
+    if (originalGeolocation) {
+      Object.defineProperty(navigator, 'geolocation', originalGeolocation);
+    } else {
+      Object.defineProperty(navigator, 'geolocation', { configurable: true, value: undefined });
+    }
   });
 
   it('renders on non-Android platforms and displays existing rules', async () => {
@@ -165,8 +193,10 @@ describe('MobileAssistantGeofencesCard', () => {
 
     fireEvent.input(getByTestId('mag-name-input'), { target: { value: 'Office' } });
     fireEvent.click(getByTestId('mag-fill-phone-location-btn'));
-    expect((getByTestId('mag-lat-input') as HTMLInputElement).value).toBe('31.230412');
-    expect((getByTestId('mag-lng-input') as HTMLInputElement).value).toBe('121.473701');
+    await waitFor(() => {
+      expect((getByTestId('mag-lat-input') as HTMLInputElement).value).toBe('31.230412');
+      expect((getByTestId('mag-lng-input') as HTMLInputElement).value).toBe('121.473701');
+    });
 
     fireEvent.click(getByTestId('mag-radius-preset-500'));
     fireEvent.change(getByTestId('mag-event-select'), { target: { value: 'both' } });
@@ -279,6 +309,259 @@ describe('MobileAssistantGeofencesCard', () => {
         targetSessionName: 'deck_sub_worker1',
       }));
     });
+  });
+
+  it('keeps devices and sessions hydrated when geofences API returns 404 or other errors', async () => {
+    apiMocks.listGeofences.mockRejectedValueOnce(new ApiError(404, JSON.stringify({ error: 'not_found' })));
+    const { findByTestId, getByTestId } = render(
+      <MobileAssistantGeofencesCard activeServerId="srv-1" activeSessionName="deck_home_brain" />,
+    );
+    const banner = await findByTestId('mag-error-banner');
+    expect(banner.textContent).toBe('mobile_assistant_geofences.error_server_upgrade_required');
+
+    fireEvent.click(getByTestId('mag-add-btn'));
+    await findByTestId('mag-editor-modal');
+
+    const deviceSelect = getByTestId('mag-device-select') as HTMLSelectElement;
+    const optionValues = Array.from(deviceSelect.options).map((o) => o.value);
+    expect(optionValues).toEqual(['', 'iphone-main']);
+
+    // Sessions also stayed hydrated even though geofences failed.
+    fireEvent.click(getByTestId('mag-session-trigger'));
+    await findByTestId('mag-session-picker-modal');
+    await findByTestId('mag-session-picker-option-srv-1-deck_home_brain');
+
+    // Non-404 error uses generic load error message and still keeps devices.
+    cleanup();
+    apiMocks.listGeofences.mockRejectedValueOnce(new ApiError(500, 'boom'));
+    const second = render(
+      <MobileAssistantGeofencesCard activeServerId="srv-1" activeSessionName="deck_home_brain" />,
+    );
+    const err2 = await second.findByTestId('mag-error-banner');
+    expect(err2.textContent).not.toBe('mobile_assistant_geofences.error_server_upgrade_required');
+    fireEvent.click(second.getByTestId('mag-add-btn'));
+    await second.findByTestId('mag-editor-modal');
+    const secondSelect = second.getByTestId('mag-device-select') as HTMLSelectElement;
+    expect(Array.from(secondSelect.options).map((o) => o.value)).toEqual(['', 'iphone-main']);
+  });
+
+  it('merges local native device status into dropdown even when server list is empty/fails and deduplicates by deviceId', async () => {
+    apiMocks.listGeofences.mockResolvedValue([]);
+    apiMocks.listDevices.mockRejectedValueOnce(new Error('network down'));
+    apiMocks.hasNativePersonalAssistant.mockReturnValue(true);
+    apiMocks.getNativeStatus.mockResolvedValue({
+      supported: true,
+      deviceId: 'local-phone-1',
+      platform: 'ios',
+      deviceName: 'My Local iPhone',
+      capabilities: { location: true, backgroundLocation: true, alarm: true, calendar: true, reminders: true },
+      cachedLocation: { latitude: 39.9042, longitude: 116.4074, timestampMs: 1_700_000_005_000 },
+    });
+
+    const { findByTestId, getByTestId, queryByTestId } = render(
+      <MobileAssistantGeofencesCard activeServerId="srv-1" activeSessionName="deck_home_brain" />,
+    );
+    await findByTestId('mag-empty-state');
+    expect(queryByTestId('mag-devices-error-banner')).toBeNull();
+
+    // When modal opens, refreshDevices runs and merges server duplicate without duplicate <option>.
+    apiMocks.listDevices.mockResolvedValueOnce([
+      {
+        ...SAMPLE_DEVICE,
+        deviceId: 'local-phone-1',
+        deviceName: 'My Local iPhone',
+        cachedLocation: { latitude: 39.9001, longitude: 116.4001, timestampMs: 1_700_000_000_000 },
+      },
+      SAMPLE_DEVICE,
+    ]);
+
+    fireEvent.click(getByTestId('mag-add-btn'));
+    await findByTestId('mag-editor-modal');
+    await waitFor(() => {
+      const select = getByTestId('mag-device-select') as HTMLSelectElement;
+      expect(Array.from(select.options).map((o) => o.value)).toEqual(['', 'local-phone-1', 'iphone-main']);
+    });
+  });
+
+  it('keeps locate button enabled without cached locations, invokes live native GPS with place feedback, and handles errors/fallbacks', async () => {
+    apiMocks.listGeofences.mockResolvedValue([]);
+    apiMocks.listDevices.mockResolvedValue([]);
+    apiMocks.hasNativePersonalAssistant.mockReturnValue(true);
+    apiMocks.getNativeStatus.mockResolvedValue({
+      supported: true,
+      deviceId: 'local-phone-1',
+      platform: 'ios',
+      deviceName: 'My iPhone',
+      capabilities: { location: true },
+      cachedLocation: null,
+    });
+    apiMocks.getNativeCurrentLocation.mockResolvedValueOnce({
+      ok: true,
+      location: { latitude: 31.230416, longitude: 121.473701, accuracyMeters: 8, timestampMs: 1_700_000_010_000 },
+      locality: 'Shanghai',
+    });
+
+    const { findByTestId, getByTestId } = render(
+      <MobileAssistantGeofencesCard activeServerId="srv-1" activeSessionName="deck_home_brain" />,
+    );
+    await findByTestId('mag-empty-state');
+    fireEvent.click(getByTestId('mag-add-btn'));
+    await findByTestId('mag-editor-modal');
+
+    const btn = getByTestId('mag-fill-phone-location-btn') as HTMLButtonElement;
+    expect(btn.disabled).toBe(false);
+
+    fireEvent.click(btn);
+    await waitFor(() => {
+      expect((getByTestId('mag-lat-input') as HTMLInputElement).value).toBe('31.230416');
+      expect((getByTestId('mag-lng-input') as HTMLInputElement).value).toBe('121.473701');
+    });
+    expect(getByTestId('mag-fill-notice').textContent).toContain('Shanghai');
+    expect(apiMocks.getNativeCurrentLocation).toHaveBeenCalledTimes(1);
+
+    // permission_denied shows clear actionable error.
+    apiMocks.getNativeCurrentLocation.mockResolvedValueOnce({ ok: false, errorCode: 'permission_denied' });
+    fireEvent.click(btn);
+    await waitFor(() => {
+      expect(getByTestId('mag-locate-error').textContent).toBe('mobile_assistant_geofences.error_locate_permission');
+    });
+
+    // capability_disabled shows clear actionable error.
+    apiMocks.getNativeCurrentLocation.mockResolvedValueOnce({ ok: false, errorCode: 'capability_disabled' });
+    fireEvent.click(btn);
+    await waitFor(() => {
+      expect(getByTestId('mag-locate-error').textContent).toBe('mobile_assistant_geofences.error_locate_disabled');
+    });
+
+    // Transient timeout falls back to cached device location when available.
+    apiMocks.listDevices.mockResolvedValue([SAMPLE_DEVICE]);
+    fireEvent.click(getByTestId('mag-add-btn'));
+    await waitFor(() => {
+      expect(getByTestId('mag-fill-device-iphone-main')).toBeTruthy();
+    });
+    apiMocks.getNativeCurrentLocation.mockResolvedValueOnce({ ok: false, errorCode: 'location_timeout' });
+    fireEvent.click(getByTestId('mag-fill-phone-location-btn'));
+    await waitFor(() => {
+      expect((getByTestId('mag-lat-input') as HTMLInputElement).value).toBe('31.230412');
+      expect((getByTestId('mag-fill-notice').textContent)).toContain('filled_from_device_fallback');
+    });
+  });
+
+  it('uses browser geolocation on web and falls back to cached device or permission error', async () => {
+    apiMocks.listGeofences.mockResolvedValue([]);
+    apiMocks.listDevices.mockResolvedValue([]);
+
+    const getCurrentPosition = vi.fn((success: (pos: unknown) => void) => {
+      success({ coords: { latitude: 22.543099, longitude: 114.057868 } });
+    });
+    setMockGeolocation({ getCurrentPosition });
+
+    const { findByTestId, getByTestId } = render(
+      <MobileAssistantGeofencesCard activeServerId="srv-1" activeSessionName="deck_home_brain" />,
+    );
+    await findByTestId('mag-empty-state');
+    fireEvent.click(getByTestId('mag-add-btn'));
+    await findByTestId('mag-editor-modal');
+
+    const btn = getByTestId('mag-fill-phone-location-btn') as HTMLButtonElement;
+    expect(btn.disabled).toBe(false);
+    fireEvent.click(btn);
+    await waitFor(() => {
+      expect((getByTestId('mag-lat-input') as HTMLInputElement).value).toBe('22.543099');
+      expect((getByTestId('mag-lng-input') as HTMLInputElement).value).toBe('114.057868');
+    });
+    expect(getByTestId('mag-fill-notice').textContent).toBe('mobile_assistant_geofences.filled_from_browser');
+
+    // Denial with no cached devices shows permission error.
+    getCurrentPosition.mockImplementationOnce((_s: unknown, err: (e: unknown) => void) => {
+      err({ code: 1 });
+    });
+    fireEvent.click(btn);
+    await waitFor(() => {
+      expect(getByTestId('mag-locate-error').textContent).toBe('mobile_assistant_geofences.error_locate_permission');
+    });
+
+    // Invalid/NaN browser coordinates are rejected cleanly.
+    getCurrentPosition.mockImplementationOnce((success: (pos: unknown) => void) => {
+      success({ coords: { latitude: Number.NaN, longitude: 200 } });
+    });
+    fireEvent.click(btn);
+    await waitFor(() => {
+      expect(getByTestId('mag-locate-error').textContent).toBe('mobile_assistant_geofences.error_locate_failed');
+    });
+
+    // Denial with a registered cached device falls back cleanly.
+    cleanup();
+    apiMocks.listDevices.mockResolvedValue([SAMPLE_DEVICE]);
+    getCurrentPosition.mockImplementationOnce((_s: unknown, err: (e: unknown) => void) => {
+      err({ code: 2 });
+    });
+    const second = render(
+      <MobileAssistantGeofencesCard activeServerId="srv-1" activeSessionName="deck_home_brain" />,
+    );
+    await second.findByTestId('mag-empty-state');
+    fireEvent.click(second.getByTestId('mag-add-btn'));
+    await second.findByTestId('mag-editor-modal');
+    fireEvent.click(second.getByTestId('mag-fill-phone-location-btn'));
+    await waitFor(() => {
+      expect((second.getByTestId('mag-lat-input') as HTMLInputElement).value).toBe('31.230412');
+      expect(second.getByTestId('mag-fill-notice').textContent).toContain('filled_from_device_fallback');
+    });
+  });
+
+  it('uses selected remote phone cached location directly and discards stale locate results after closing modal', async () => {
+    apiMocks.listGeofences.mockResolvedValue([]);
+    apiMocks.hasNativePersonalAssistant.mockReturnValue(true);
+    apiMocks.getNativeStatus.mockResolvedValue({
+      supported: true,
+      deviceId: 'local-phone-1',
+      platform: 'ios',
+      deviceName: 'Local iPhone',
+      capabilities: { location: true },
+    });
+    apiMocks.listDevices.mockResolvedValue([
+      SAMPLE_DEVICE,
+      {
+        ...SAMPLE_DEVICE,
+        deviceId: 'local-phone-1',
+        deviceName: 'Local iPhone',
+        cachedLocation: null,
+      },
+    ]);
+
+    const { findByTestId, getByTestId } = render(
+      <MobileAssistantGeofencesCard activeServerId="srv-1" activeSessionName="deck_home_brain" />,
+    );
+    await findByTestId('mag-empty-state');
+    fireEvent.click(getByTestId('mag-add-btn'));
+    await findByTestId('mag-editor-modal');
+
+    // Selecting a different remote device uses its cached location without invoking live native GPS.
+    fireEvent.change(getByTestId('mag-device-select'), { target: { value: 'iphone-main' } });
+    fireEvent.click(getByTestId('mag-fill-phone-location-btn'));
+    expect((getByTestId('mag-lat-input') as HTMLInputElement).value).toBe('31.230412');
+    expect(apiMocks.getNativeCurrentLocation).not.toHaveBeenCalled();
+
+    // Selecting local device triggers live GPS; closing and reopening discards the stale in-flight fix.
+    let resolveStale!: (value: unknown) => void;
+    apiMocks.getNativeCurrentLocation.mockReturnValueOnce(new Promise((resolve) => { resolveStale = resolve; }));
+    fireEvent.change(getByTestId('mag-device-select'), { target: { value: 'local-phone-1' } });
+    fireEvent.click(getByTestId('mag-fill-phone-location-btn'));
+    await waitFor(() => expect(apiMocks.getNativeCurrentLocation).toHaveBeenCalledTimes(1));
+
+    // Close modal via Escape and reopen with empty coordinates.
+    fireEvent.keyDown(document, { key: 'Escape' });
+    fireEvent.click(getByTestId('mag-add-btn'));
+    await findByTestId('mag-editor-modal');
+    expect((getByTestId('mag-lat-input') as HTMLInputElement).value).toBe('');
+
+    resolveStale({
+      ok: true,
+      location: { latitude: 1.234567, longitude: 2.345678, timestampMs: 1_700_000_020_000 },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect((getByTestId('mag-lat-input') as HTMLInputElement).value).toBe('');
+    expect((getByTestId('mag-lng-input') as HTMLInputElement).value).toBe('');
   });
 
   it('keeps all 7 locale files in exact key parity for mobile_assistant_geofences', () => {
