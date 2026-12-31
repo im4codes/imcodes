@@ -859,6 +859,7 @@ function WebRtcRemoteDesktopPanel({
   const [stageFocused, setStageFocused] = useState(false);
   const captureTokenRef = useRef<symbol>(Symbol('remote-desktop-capture'));
   const shouldCaptureRef = useRef(false);
+  const windowBlurredRef = useRef(false);
   const mobileTextOpenRef = useRef(false);
   const clipboardSyncEnabledRef = useRef(true);
   const targetPlatformRef = useRef<RemoteDesktopTargetPlatform>(null);
@@ -2455,7 +2456,8 @@ function WebRtcRemoteDesktopPanel({
       activeElement: typeof document !== 'undefined' ? document.activeElement : null,
       doc: typeof document !== 'undefined' ? document : null,
     });
-    const syncCapture = (windowBlurred = false) => {
+    const syncCapture = (windowBlurred = windowBlurredRef.current) => {
+      windowBlurredRef.current = windowBlurred;
       const shouldCapture = !windowBlurred && shouldCaptureRemoteDesktopForFocus(buildCaptureOptions());
       const wasCapturing = shouldCaptureRef.current;
       shouldCaptureRef.current = shouldCapture;
@@ -2473,9 +2475,16 @@ function WebRtcRemoteDesktopPanel({
     const unregisterController = captureController
       ? captureController.registerPanel(hostKey, buildCaptureOptions)
       : null;
-    const onFocusChange = () => syncCapture(false);
+    const onFocusChange = () => syncCapture();
+    const onWindowFocus = () => syncCapture(false);
     const onWindowBlur = () => syncCapture(true);
-    const onVisibilityChange = () => syncCapture(typeof document !== 'undefined' && document.hidden);
+    const onVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.hidden) {
+        syncCapture(true);
+      } else {
+        syncCapture(windowBlurredRef.current);
+      }
+    };
     const onFallbackPaste = (event: ClipboardEvent) => {
       if (!shouldCaptureRef.current || !inputEnabledRef.current || !clipboardSyncEnabledRef.current) {
         return;
@@ -2612,7 +2621,7 @@ function WebRtcRemoteDesktopPanel({
       document.addEventListener('visibilitychange', onVisibilityChange);
     }
     if (typeof window !== 'undefined') {
-      window.addEventListener('focus', onFocusChange);
+      window.addEventListener('focus', onWindowFocus);
       window.addEventListener('blur', onWindowBlur);
       window.addEventListener('keydown', onFallbackKeyDown, true);
       window.addEventListener('keyup', onFallbackKeyUp, true);
@@ -2625,7 +2634,7 @@ function WebRtcRemoteDesktopPanel({
         document.removeEventListener('visibilitychange', onVisibilityChange);
       }
       if (typeof window !== 'undefined') {
-        window.removeEventListener('focus', onFocusChange);
+        window.removeEventListener('focus', onWindowFocus);
         window.removeEventListener('blur', onWindowBlur);
         window.removeEventListener('keydown', onFallbackKeyDown, true);
         window.removeEventListener('keyup', onFallbackKeyUp, true);
@@ -2642,11 +2651,11 @@ function WebRtcRemoteDesktopPanel({
   }, [captureController, hostKey, isSurfaceVisible, mobileTextOpen]);
 
   useEffect(() => {
-    const ready = isSurfaceVisible && snapshot.inputEnabled && !mobileTextOpen;
-    if (!ready) {
+    if (!isSurfaceVisible || mobileTextOpen) {
       hasAutoFocusedReadyRef.current = false;
       return;
     }
+    if (!snapshot.inputEnabled || windowBlurredRef.current) return;
     if (hasAutoFocusedReadyRef.current || typeof document === 'undefined') return;
     const active = document.activeElement;
     const neutral = active === null || active === document.body || active === document.documentElement;
@@ -6335,7 +6344,14 @@ function WebRtcRemoteDesktopPanel({
             capitals={computerKeyboardCapitals}
             onCapitalsChange={setComputerKeyboardCapitals}
             tab={mobileKeyboardTab}
-            onTabChange={setMobileKeyboardTab}
+            onTabChange={(nextTab) => {
+              // Release stage focus when switching to the mobile IME tab so
+              // focusRemoteDesktopMobileInput can focus the IME textarea.
+              if (nextTab === 'ime' && isDesktopInputFocused()) {
+                (document.activeElement as HTMLElement | null)?.blur?.();
+              }
+              setMobileKeyboardTab(nextTab);
+            }}
             imeInputRef={mobileTextInputRef}
             voiceAvailable={voiceAvailable}
             onVoiceTrigger={() => {

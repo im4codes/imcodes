@@ -8154,7 +8154,8 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
         const rendered = await renderPanel(undefined, [...MAC_TARGET_CAPABILITIES], { embedded: true, active: true });
         const stage = rendered.stage;
 
-        expect(setRemoteDesktopCapture).not.toHaveBeenCalledWith(true);
+        // Visible Remote Desktop auto-engages shortcut capture immediately even before clicking canvas.
+        expect(setRemoteDesktopCapture).toHaveBeenCalledWith(true);
         act(() => {
           stage.focus();
         });
@@ -8218,11 +8219,14 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
         expect(navReadText).toHaveBeenCalledTimes(1);
         expect(pasteText).toHaveBeenCalledWith('from navigator fallback');
 
-        // Blur restores native Edit menu shortcuts
+        // Focusing an external control releases capture; blurring back to neutral body while RD stays visible re-acquires it.
+        const externalInput = document.createElement('input');
+        document.body.appendChild(externalInput);
         act(() => {
-          stage.blur();
+          externalInput.focus();
         });
         expect(setRemoteDesktopCapture).toHaveBeenLastCalledWith(false);
+        externalInput.remove();
 
         // Re-focus then hide embedded tab -> resets to false
         act(() => {
@@ -8290,7 +8294,8 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
             stream: null,
           });
         });
-        expect(setRemoteDesktopCapture).toHaveBeenLastCalledWith(false);
+        // View-only (inputEnabled=false) keeps PC shortcut capture ON while visible so Cmd+R cannot reload IM.codes.
+        expect(setRemoteDesktopCapture).toHaveBeenLastCalledWith(true);
 
         act(() => {
           hook.onSnapshot({
@@ -9443,7 +9448,8 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
           inputEnabled: false,
         });
         expect(getImeInput(rendered.container)).toBeNull();
-        expect(setRemoteDesktopCapture).toHaveBeenLastCalledWith(false);
+        // Visible SWITCHING_DISPLAY keeps PC shortcut capture ON so Cmd+R cannot reload IM.codes.
+        expect(setRemoteDesktopCapture).toHaveBeenLastCalledWith(true);
 
         pushDisplaySnapshot({
           state: REMOTE_DESKTOP_STATE.DIRECT,
@@ -9460,7 +9466,7 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
           selectedDisplayId: 'display-primary',
           inputEnabled: false,
         });
-        expect(setRemoteDesktopCapture).toHaveBeenLastCalledWith(false);
+        expect(setRemoteDesktopCapture).toHaveBeenLastCalledWith(true);
         pushDisplaySnapshot({
           state: REMOTE_DESKTOP_STATE.DIRECT,
           selectedDisplayId: EXTERNAL_DISPLAY_ID,
@@ -9476,7 +9482,7 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
           selectedDisplayId: EXTERNAL_DISPLAY_ID,
           inputEnabled: false,
         });
-        expect(setRemoteDesktopCapture).toHaveBeenLastCalledWith(false);
+        expect(setRemoteDesktopCapture).toHaveBeenLastCalledWith(true);
         act(() => externalButton.focus());
         expect(document.activeElement).toBe(externalButton);
         pushDisplaySnapshot({
@@ -9492,7 +9498,7 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
         expect(document.activeElement).toBe(rendered.stage);
         expect(setRemoteDesktopCapture).toHaveBeenLastCalledWith(true);
 
-        // C2) Focusing another control then blurring back to body during SWITCHING_DISPLAY still cancels restore & capture
+        // C2) Focusing another control then blurring back to body during SWITCHING_DISPLAY still cancels restore
         pushDisplaySnapshot({
           state: REMOTE_DESKTOP_STATE.SWITCHING_DISPLAY,
           selectedDisplayId: 'display-primary',
@@ -9507,7 +9513,7 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
           inputEnabled: true,
         });
         expect(document.activeElement).toBe(document.body);
-        expect(setRemoteDesktopCapture).toHaveBeenLastCalledWith(false);
+        expect(setRemoteDesktopCapture).toHaveBeenLastCalledWith(true);
 
         // C3) Window blur during SWITCHING_DISPLAY cancels pending restore & keeps capture false
         const imeForWinBlur = getImeInput(rendered.container)!;
