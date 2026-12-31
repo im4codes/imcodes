@@ -647,6 +647,132 @@ describe('web/src/mobile-assistant-bridge', () => {
     expect(registerBodies[5]?.pushToken).toBeUndefined();
   });
 
+  it('treats native status null as absent, supports explicit clear, and honors newer same-gen updates', async () => {
+    const registerBodies: Array<Record<string, unknown>> = [];
+    const registerUserIds: Array<string | null | undefined> = [];
+    let releaseClear!: (v: unknown) => void;
+    let statusMode: 'null' | 'hold_clear' = 'null';
+
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      Plugins: {
+        ImcodesPro: {
+          configureAuth: vi.fn(async () => ({ ok: true })),
+          clearAuth: vi.fn(async () => ({ ok: true })),
+          syncPersonalAssistantDevice: vi.fn(() => {
+            if (statusMode === 'hold_clear') {
+              statusMode = 'null';
+              return new Promise((resolve) => { releaseClear = resolve; });
+            }
+            return Promise.resolve({
+              supported: true,
+              deviceId: 'iphone-null-1',
+              platform: 'ios',
+              deviceName: 'Owner iPhone',
+              capabilities: { location: true },
+              pushToken: null,
+              pushBundleId: null,
+            });
+          }),
+        },
+      },
+    };
+
+    const apiFetchImpl = vi.fn(async (path: string, init?: RequestInit & { expectedUserId?: string | null }) => {
+      if (path === MOBILE_ASSISTANT_API_PATH.DEVICES_REGISTER && init?.body) {
+        registerUserIds.push(init.expectedUserId);
+        registerBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+      }
+      return { ok: true, commands: [] };
+    });
+
+    const authA = { serverOrigin: 'https://server-a.im.codes', userId: 'u-alice' };
+    await configureNativePersonalAssistantAuth({ ...authA, apiKey: 'k-alice' });
+
+    const tok1 = '1'.repeat(64);
+    const tok2 = '2'.repeat(64);
+    // 1) Confirm token and bundleId even when plugin status echoes null.
+    await syncNativePersonalAssistantDevice({
+      apiFetchImpl: apiFetchImpl as never,
+      expectedAuth: authA,
+      pushToken: tok1,
+      pushBundleId: 'app.imcodes',
+    });
+    expect(registerBodies[0]?.pushToken).toBe(tok1);
+    expect(registerBodies[0]?.pushBundleId).toBe('app.imcodes');
+    expect(registerUserIds[0]).toBe('u-alice');
+
+    // 2) Ordinary sync receiving native pushToken: null / pushBundleId: null must preserve confirmed values.
+    await syncNativePersonalAssistantDevice({ apiFetchImpl: apiFetchImpl as never });
+    expect(registerBodies[1]?.pushToken).toBe(tok1);
+    expect(registerBodies[1]?.pushBundleId).toBe('app.imcodes');
+
+    // 3) Explicit clear paused in-flight while a newer confirmation arrives must NOT clobber with null.
+    statusMode = 'hold_clear';
+    const clearPromise = syncNativePersonalAssistantDevice({
+      apiFetchImpl: apiFetchImpl as never,
+      expectedAuth: authA,
+      pushToken: null,
+      pushBundleId: null,
+    });
+    const newerPromise = syncNativePersonalAssistantDevice({
+      apiFetchImpl: apiFetchImpl as never,
+      expectedAuth: authA,
+      pushToken: tok2,
+      pushBundleId: 'app.imcodes.pro',
+    });
+    releaseClear({
+      supported: true,
+      deviceId: 'iphone-null-1',
+      platform: 'ios',
+      deviceName: 'Owner iPhone',
+      capabilities: { location: true },
+      pushToken: null,
+      pushBundleId: null,
+    });
+    await Promise.all([clearPromise, newerPromise]);
+    expect('pushToken' in (registerBodies[2] ?? {})).toBe(false);
+    expect('pushBundleId' in (registerBodies[2] ?? {})).toBe(false);
+    expect(registerBodies[3]?.pushToken).toBe(tok2);
+    expect(registerBodies[3]?.pushBundleId).toBe('app.imcodes.pro');
+
+    // 4) Explicit clear with no newer update sends null and clears cache; subsequent null-status sync omits both.
+    await syncNativePersonalAssistantDevice({
+      apiFetchImpl: apiFetchImpl as never,
+      expectedAuth: authA,
+      pushToken: null,
+      pushBundleId: null,
+    });
+    expect(registerBodies[4]?.pushToken).toBeNull();
+    expect(registerBodies[4]?.pushBundleId).toBeNull();
+    await syncNativePersonalAssistantDevice({ apiFetchImpl: apiFetchImpl as never });
+    expect('pushToken' in (registerBodies[5] ?? {})).toBe(false);
+    expect('pushBundleId' in (registerBodies[5] ?? {})).toBe(false);
+
+    // 5) Mismatched expectedAuth (different user or server origin) is rejected before caching or registering.
+    await configureNativePersonalAssistantAuth({
+      serverOrigin: 'https://server-b.im.codes',
+      userId: 'u-bob',
+      apiKey: 'k-bob',
+    });
+    const rejectedUser = await syncNativePersonalAssistantDevice({
+      apiFetchImpl: apiFetchImpl as never,
+      expectedAuth: authA,
+      pushToken: tok1,
+    });
+    const rejectedServer = await syncNativePersonalAssistantDevice({
+      apiFetchImpl: apiFetchImpl as never,
+      expectedAuth: { serverOrigin: 'https://server-a.im.codes', userId: 'u-bob' },
+      pushToken: tok1,
+    });
+    expect(rejectedUser).toBe(false);
+    expect(rejectedServer).toBe(false);
+    await syncNativePersonalAssistantDevice({ apiFetchImpl: apiFetchImpl as never });
+    expect('pushToken' in (registerBodies[6] ?? {})).toBe(false);
+    expect(registerUserIds[6]).toBe('u-bob');
+  });
+
   it('persists custom device name when supported and degrades silently on older plugins', async () => {
     (globalThis as Record<string, unknown>).Capacitor = {
       isNativePlatform: () => true,

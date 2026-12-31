@@ -116,6 +116,8 @@ const completedCommands = new Map<string, number>();
 let cachedLocalDeviceId: string | null = null;
 let cachedLocalPushToken: string | null = null;
 let cachedLocalPushBundleId: string | null = null;
+let pushTokenUpdateSeq = 0;
+let pushBundleIdUpdateSeq = 0;
 let bridgeAuthGeneration = 0;
 let activeBridgeAuth: { serverOrigin: string; userId: string } | null = null;
 let syncInFlight: Promise<boolean> | null = null;
@@ -123,12 +125,33 @@ let resyncPending = false;
 let pendingResyncOptions: MobileAssistantBridgeOptions | null = null;
 let lifecycleCleanup: (() => void) | null = null;
 
+export interface BridgeAuthIdentity {
+  serverOrigin: string;
+  userId: string;
+}
+
 function normalizeBridgeOrigin(raw: string): string {
   try {
     return new URL(raw.trim()).origin;
   } catch {
     return raw.trim().replace(/\/+$/, '');
   }
+}
+
+function normalizeBridgeAuthIdentity(auth: BridgeAuthIdentity | null | undefined): BridgeAuthIdentity | null {
+  if (!auth) return null;
+  const serverOrigin = normalizeBridgeOrigin(auth.serverOrigin);
+  const userId = auth.userId.trim();
+  if (!serverOrigin || !userId) return null;
+  return { serverOrigin, userId };
+}
+
+function isBridgeAuthMatching(expectedAuth: BridgeAuthIdentity | null | undefined): boolean {
+  if (expectedAuth === undefined) return true;
+  const normalized = normalizeBridgeAuthIdentity(expectedAuth);
+  if (!normalized || !activeBridgeAuth) return false;
+  return activeBridgeAuth.serverOrigin === normalized.serverOrigin
+    && activeBridgeAuth.userId === normalized.userId;
 }
 
 function getOptionalAssistantPlugin(): NativePersonalAssistantPluginContract | null {
@@ -363,7 +386,8 @@ export async function setNativePersonalAssistantCapability(
   }
 }
 
-type FetchLike = <T = unknown>(path: string, init?: RequestInit) => Promise<T>;
+type BridgeRequestInit = RequestInit & { expectedUserId?: string | null };
+type FetchLike = <T = unknown>(path: string, init?: BridgeRequestInit) => Promise<T>;
 
 export function hasNativePersonalAssistantDeviceName(): boolean {
   const plugin = getOptionalAssistantPlugin();
@@ -397,27 +421,66 @@ export interface MobileAssistantBridgeOptions {
   apiFetchImpl?: FetchLike;
   pushToken?: string | null;
   pushBundleId?: string | null;
+  expectedAuth?: BridgeAuthIdentity | null;
+  /** Internal sequence stamps assigned when explicit updates enter syncNativePersonalAssistantDevice. */
+  _pushTokenSeq?: number;
+  _pushBundleIdSeq?: number;
+  _pushTokenAuth?: BridgeAuthIdentity | null;
+  _pushBundleIdAuth?: BridgeAuthIdentity | null;
 }
 
-function normalizeOptionalBridgeToken(raw: string | null | undefined): string | null | undefined {
+/** Normalize an explicit caller-supplied token: undefined = omit, null/blank = explicit clear, string = trimmed value. */
+function normalizeExplicitBridgeToken(raw: string | null | undefined): string | null | undefined {
   if (raw === undefined) return undefined;
   if (raw === null) return null;
   const trimmed = raw.trim();
   return trimmed.length > 0 ? trimmed : null;
 }
 
+/** Normalize a passive native-status token: null/blank/undefined are all treated as absent. */
+function normalizePresentBridgeToken(raw: string | null | undefined): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
 function mergeBridgeSyncOptions(
   prev: MobileAssistantBridgeOptions | null,
   next: MobileAssistantBridgeOptions,
 ): MobileAssistantBridgeOptions {
+  const keepNextToken = next.pushToken !== undefined;
+  const keepNextBundleId = next.pushBundleId !== undefined;
   return {
     ...(next.apiFetchImpl ?? prev?.apiFetchImpl ? { apiFetchImpl: next.apiFetchImpl ?? prev?.apiFetchImpl } : {}),
-    ...(next.pushToken !== undefined
-      ? { pushToken: next.pushToken }
-      : (prev?.pushToken !== undefined ? { pushToken: prev.pushToken } : {})),
-    ...(next.pushBundleId !== undefined
-      ? { pushBundleId: next.pushBundleId }
-      : (prev?.pushBundleId !== undefined ? { pushBundleId: prev.pushBundleId } : {})),
+    ...(keepNextToken
+      ? {
+          pushToken: next.pushToken,
+          ...(next._pushTokenSeq !== undefined ? { _pushTokenSeq: next._pushTokenSeq } : {}),
+          ...(next._pushTokenAuth !== undefined ? { _pushTokenAuth: next._pushTokenAuth } : {}),
+        }
+      : (prev?.pushToken !== undefined
+        ? {
+            pushToken: prev.pushToken,
+            ...(prev._pushTokenSeq !== undefined ? { _pushTokenSeq: prev._pushTokenSeq } : {}),
+            ...(prev._pushTokenAuth !== undefined ? { _pushTokenAuth: prev._pushTokenAuth } : {}),
+          }
+        : {})),
+    ...(keepNextBundleId
+      ? {
+          pushBundleId: next.pushBundleId,
+          ...(next._pushBundleIdSeq !== undefined ? { _pushBundleIdSeq: next._pushBundleIdSeq } : {}),
+          ...(next._pushBundleIdAuth !== undefined ? { _pushBundleIdAuth: next._pushBundleIdAuth } : {}),
+        }
+      : (prev?.pushBundleId !== undefined
+        ? {
+            pushBundleId: prev.pushBundleId,
+            ...(prev._pushBundleIdSeq !== undefined ? { _pushBundleIdSeq: prev._pushBundleIdSeq } : {}),
+            ...(prev._pushBundleIdAuth !== undefined ? { _pushBundleIdAuth: prev._pushBundleIdAuth } : {}),
+          }
+        : {})),
+    ...(next.expectedAuth !== undefined
+      ? { expectedAuth: next.expectedAuth }
+      : (prev?.expectedAuth !== undefined ? { expectedAuth: prev.expectedAuth } : {})),
   };
 }
 
@@ -496,22 +559,37 @@ async function runSingleSync(options: MobileAssistantBridgeOptions): Promise<boo
   if (!plugin) return false;
   const capturedGen = bridgeAuthGeneration;
   const capturedAuth = activeBridgeAuth ? { ...activeBridgeAuth } : null;
+  const verifiedAuth = options.expectedAuth !== undefined
+    ? normalizeBridgeAuthIdentity(options.expectedAuth)
+    : capturedAuth;
+  if (options.expectedAuth !== undefined && !isBridgeAuthMatching(options.expectedAuth)) {
+    return false;
+  }
   const fetchFn = options.apiFetchImpl ?? (apiFetch as FetchLike);
 
-  const explicitPushToken = normalizeOptionalBridgeToken(options.pushToken);
-  const explicitPushBundleId = normalizeOptionalBridgeToken(options.pushBundleId);
-  if (explicitPushToken !== undefined && capturedGen === bridgeAuthGeneration) {
+  const rawExplicitPushToken = normalizeExplicitBridgeToken(options.pushToken);
+  const rawExplicitPushBundleId = normalizeExplicitBridgeToken(options.pushBundleId);
+  const explicitPushTokenAllowed = rawExplicitPushToken !== undefined
+    && (options._pushTokenAuth === undefined || isBridgeAuthMatching(options._pushTokenAuth));
+  const explicitPushBundleIdAllowed = rawExplicitPushBundleId !== undefined
+    && (options._pushBundleIdAuth === undefined || isBridgeAuthMatching(options._pushBundleIdAuth));
+  const explicitPushToken = explicitPushTokenAllowed ? rawExplicitPushToken : undefined;
+  const explicitPushBundleId = explicitPushBundleIdAllowed ? rawExplicitPushBundleId : undefined;
+  const capturedTokenSeq = options._pushTokenSeq ?? pushTokenUpdateSeq;
+  const capturedBundleIdSeq = options._pushBundleIdSeq ?? pushBundleIdUpdateSeq;
+
+  if (explicitPushToken !== undefined && capturedGen === bridgeAuthGeneration && capturedTokenSeq === pushTokenUpdateSeq) {
     cachedLocalPushToken = explicitPushToken;
   }
-  if (explicitPushBundleId !== undefined && capturedGen === bridgeAuthGeneration) {
+  if (explicitPushBundleId !== undefined && capturedGen === bridgeAuthGeneration && capturedBundleIdSeq === pushBundleIdUpdateSeq) {
     cachedLocalPushBundleId = explicitPushBundleId;
   }
 
   const pluginSyncArgs: { pushToken?: string | null; pushBundleId?: string | null } = {};
-  const preSyncToken = explicitPushToken !== undefined
+  const preSyncToken = explicitPushToken !== undefined && capturedTokenSeq === pushTokenUpdateSeq
     ? explicitPushToken
     : (cachedLocalPushToken !== null ? cachedLocalPushToken : undefined);
-  const preSyncBundleId = explicitPushBundleId !== undefined
+  const preSyncBundleId = explicitPushBundleId !== undefined && capturedBundleIdSeq === pushBundleIdUpdateSeq
     ? explicitPushBundleId
     : (cachedLocalPushBundleId !== null ? cachedLocalPushBundleId : undefined);
   if (preSyncToken !== undefined) pluginSyncArgs.pushToken = preSyncToken;
@@ -527,7 +605,9 @@ async function runSingleSync(options: MobileAssistantBridgeOptions): Promise<boo
   } else if (typeof plugin.getPersonalAssistantStatus === 'function') {
     status = await plugin.getPersonalAssistantStatus().catch(() => null);
   }
-  if (capturedGen !== bridgeAuthGeneration) return false;
+  if (capturedGen !== bridgeAuthGeneration || (options.expectedAuth !== undefined && !isBridgeAuthMatching(options.expectedAuth))) {
+    return false;
+  }
   if (!status || status.supported === false) {
     cachedLocalDeviceId = null;
     return false;
@@ -540,22 +620,30 @@ async function runSingleSync(options: MobileAssistantBridgeOptions): Promise<boo
   if (!deviceId || !platform || !deviceName || !capabilities) return false;
   cachedLocalDeviceId = deviceId;
 
-  const statusPushToken = normalizeOptionalBridgeToken(status.pushToken);
-  const statusPushBundleId = normalizeOptionalBridgeToken(status.pushBundleId);
-  const effectivePushToken = explicitPushToken !== undefined
-    ? explicitPushToken
-    : (statusPushToken !== undefined
-      ? statusPushToken
-      : (cachedLocalPushToken !== null ? cachedLocalPushToken : undefined));
-  const effectivePushBundleId = explicitPushBundleId !== undefined
-    ? explicitPushBundleId
-    : (statusPushBundleId !== undefined
-      ? statusPushBundleId
-      : (cachedLocalPushBundleId !== null ? cachedLocalPushBundleId : undefined));
-  if (effectivePushToken !== undefined) {
+  const statusPushToken = normalizePresentBridgeToken(status.pushToken);
+  const statusPushBundleId = normalizePresentBridgeToken(status.pushBundleId);
+  const tokenSeqCurrent = capturedTokenSeq === pushTokenUpdateSeq;
+  const bundleIdSeqCurrent = capturedBundleIdSeq === pushBundleIdUpdateSeq;
+
+  const effectivePushToken = tokenSeqCurrent
+    ? (explicitPushToken !== undefined
+      ? explicitPushToken
+      : (statusPushToken !== undefined
+        ? statusPushToken
+        : (cachedLocalPushToken !== null ? cachedLocalPushToken : undefined)))
+    : undefined;
+  const effectivePushBundleId = bundleIdSeqCurrent
+    ? (explicitPushBundleId !== undefined
+      ? explicitPushBundleId
+      : (statusPushBundleId !== undefined
+        ? statusPushBundleId
+        : (cachedLocalPushBundleId !== null ? cachedLocalPushBundleId : undefined)))
+    : undefined;
+
+  if (tokenSeqCurrent && effectivePushToken !== undefined) {
     cachedLocalPushToken = effectivePushToken;
   }
-  if (effectivePushBundleId !== undefined) {
+  if (bundleIdSeqCurrent && effectivePushBundleId !== undefined) {
     cachedLocalPushBundleId = effectivePushBundleId;
   }
 
@@ -563,9 +651,14 @@ async function runSingleSync(options: MobileAssistantBridgeOptions): Promise<boo
     ? normalizeCachedLocation(status.cachedLocation)
     : undefined;
 
+  if (capturedGen !== bridgeAuthGeneration || !isBridgeAuthMatching(verifiedAuth ?? undefined)) {
+    return false;
+  }
+
   await fetchFn(MOBILE_ASSISTANT_API_PATH.DEVICES_REGISTER, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
+    ...(verifiedAuth?.userId ? { expectedUserId: verifiedAuth.userId } : {}),
     body: JSON.stringify({
       deviceId,
       platform,
@@ -578,8 +671,10 @@ async function runSingleSync(options: MobileAssistantBridgeOptions): Promise<boo
     }),
   }).catch(() => undefined);
 
-  if (capturedGen !== bridgeAuthGeneration) return false;
-  await drainPendingMobileAssistantCommands(deviceId, options, capturedGen, capturedAuth);
+  if (capturedGen !== bridgeAuthGeneration || (options.expectedAuth !== undefined && !isBridgeAuthMatching(options.expectedAuth))) {
+    return false;
+  }
+  await drainPendingMobileAssistantCommands(deviceId, options, capturedGen, verifiedAuth);
   return true;
 }
 
@@ -593,15 +688,43 @@ export async function syncNativePersonalAssistantDevice(
   options: MobileAssistantBridgeOptions = {},
 ): Promise<boolean> {
   if (!getOptionalAssistantPlugin()) return false;
+  if (options.expectedAuth !== undefined && !isBridgeAuthMatching(options.expectedAuth)) {
+    return false;
+  }
+
+  const stamped: MobileAssistantBridgeOptions = { ...options };
+  if (options.pushToken !== undefined) {
+    const seq = ++pushTokenUpdateSeq;
+    const normalizedToken = normalizeExplicitBridgeToken(options.pushToken);
+    stamped._pushTokenSeq = seq;
+    stamped._pushTokenAuth = options.expectedAuth !== undefined
+      ? normalizeBridgeAuthIdentity(options.expectedAuth)
+      : (activeBridgeAuth ? { ...activeBridgeAuth } : null);
+    if (normalizedToken !== undefined) {
+      cachedLocalPushToken = normalizedToken;
+    }
+  }
+  if (options.pushBundleId !== undefined) {
+    const seq = ++pushBundleIdUpdateSeq;
+    const normalizedBundleId = normalizeExplicitBridgeToken(options.pushBundleId);
+    stamped._pushBundleIdSeq = seq;
+    stamped._pushBundleIdAuth = options.expectedAuth !== undefined
+      ? normalizeBridgeAuthIdentity(options.expectedAuth)
+      : (activeBridgeAuth ? { ...activeBridgeAuth } : null);
+    if (normalizedBundleId !== undefined) {
+      cachedLocalPushBundleId = normalizedBundleId;
+    }
+  }
+
   if (syncInFlight) {
     resyncPending = true;
-    pendingResyncOptions = mergeBridgeSyncOptions(pendingResyncOptions, options);
+    pendingResyncOptions = mergeBridgeSyncOptions(pendingResyncOptions, stamped);
     return syncInFlight;
   }
 
   syncInFlight = (async () => {
     let lastResult = false;
-    let currentOptions = options;
+    let currentOptions = stamped;
     try {
       while (true) {
         resyncPending = false;
@@ -708,6 +831,8 @@ export function resetMobileAssistantBridgeForTests(): void {
   cachedLocalDeviceId = null;
   cachedLocalPushToken = null;
   cachedLocalPushBundleId = null;
+  pushTokenUpdateSeq = 0;
+  pushBundleIdUpdateSeq = 0;
   bridgeAuthGeneration = 0;
   activeBridgeAuth = null;
   syncInFlight = null;

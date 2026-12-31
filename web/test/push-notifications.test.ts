@@ -2536,4 +2536,122 @@ describe('clearDeliveredAskQuestionNotifications', () => {
       fetchSpy.mockRestore();
     }
   });
+
+  it('drops stale account push confirmation and stale init across account/server switches', async () => {
+    localStorage.clear();
+    const { resetMobileAssistantBridgeForTests } = await import('../src/mobile-assistant-bridge.js');
+    resetMobileAssistantBridgeForTests();
+
+    const registerBodies: Array<{ expectedUserId?: string | null; body: Record<string, unknown> }> = [];
+    apiFetchMock.mockReset().mockImplementation(async (path: string, init?: RequestInit & { expectedUserId?: string | null }) => {
+      if (path === '/api/mobile-assistant/devices/register' && init?.body) {
+        registerBodies.push({
+          expectedUserId: init.expectedUserId,
+          body: JSON.parse(String(init.body)) as Record<string, unknown>,
+        });
+      }
+      return { ok: true, commands: [] };
+    });
+
+    const configureAuthCalls: Array<{ serverOrigin: string; userId: string }> = [];
+    const syncDeviceMock = vi.fn(async () => ({
+      supported: true,
+      deviceId: 'iphone-race-1',
+      platform: 'ios',
+      deviceName: 'Owner iPhone',
+      capabilities: { location: true },
+    }));
+    const replySyncCalls: string[] = [];
+    let releaseReplySyncA!: () => void;
+    let holdReplySyncA = false;
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      Plugins: {
+        PushReplyAuth: {
+          syncAuth: vi.fn(async (opts: { userId: string }) => {
+            replySyncCalls.push(opts.userId);
+            if (holdReplySyncA && opts.userId === 'u-alice') {
+              await new Promise<void>((resolve) => { releaseReplySyncA = resolve; });
+            }
+            return { ok: true };
+          }),
+          clearAuth: vi.fn(async () => ({ ok: true })),
+        },
+        ImcodesPro: {
+          configureAuth: vi.fn(async (opts: { serverOrigin: string; userId: string }) => {
+            configureAuthCalls.push({ serverOrigin: opts.serverOrigin, userId: opts.userId });
+            return { ok: true };
+          }),
+          clearAuth: vi.fn(async () => ({ ok: true })),
+          syncPersonalAssistantDevice: syncDeviceMock,
+        },
+      },
+    };
+
+    pushCheckPermissionsMock.mockReset().mockResolvedValue({ receive: 'granted' });
+    pushRequestPermissionsMock.mockReset().mockResolvedValue({ receive: 'granted' });
+    pushRegisterMock.mockReset().mockResolvedValue(undefined);
+    const activeRegistrationHandlers: Array<(payload: unknown) => unknown> = [];
+    pushAddListenerMock.mockReset().mockImplementation((eventName: string, handler: (payload: unknown) => unknown) => {
+      pushListeners[eventName] = handler;
+      if (eventName === 'registration') activeRegistrationHandlers.push(handler);
+      return Promise.resolve({ remove: vi.fn(async () => {}) });
+    });
+
+    // 1) Stale init for Alice suspended at syncNativePushReplyAuth must abort after Bob initializes.
+    const { initPushNotifications } = await import('../src/push-notifications.js');
+    holdReplySyncA = true;
+    const initAliceStale = initPushNotifications('key-alice', 'https://server-a.im.codes', 'u-alice');
+    await vi.waitFor(() => expect(replySyncCalls).toContain('u-alice'));
+    await initPushNotifications('key-bob', 'https://server-b.im.codes', 'u-bob');
+    releaseReplySyncA();
+    await initAliceStale;
+    expect(configureAuthCalls.map((c) => c.userId)).toEqual(['u-bob']);
+
+    // 2) Stale confirmed push registration for Alice paused during recordRegisteredPushTarget
+    // must NOT bind Alice's token onto Bob's device row when released after switching to Bob.
+    holdReplySyncA = false;
+    registerBodies.length = 0;
+    const regModule = await import('../src/push-token-registry.js');
+    const origRecord = regModule.recordRegisteredPushTarget;
+    let releaseConfirmA!: () => void;
+    let confirmAPaused = false;
+    const tokAlice = 'a'.repeat(64);
+    const recordSpy = vi.spyOn(regModule, 'recordRegisteredPushTarget').mockImplementation(async (input) => {
+      if (input.token === tokAlice && input.confirmed === true) {
+        confirmAPaused = true;
+        await new Promise<void>((resolve) => { releaseConfirmA = resolve; });
+      }
+      return origRecord(input);
+    });
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ ok: true, unregisterToken: 'unreg-a' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    try {
+      await initPushNotifications('key-alice', 'https://server-a.im.codes', 'u-alice');
+      const aliceRegHandler = pushListeners.registration;
+      const aliceRegPromise = aliceRegHandler?.({ value: tokAlice });
+      await vi.waitFor(() => expect(confirmAPaused).toBe(true));
+
+      // Switch both account and server origin to Bob before Alice's confirmation write finishes.
+      await initPushNotifications('key-bob', 'https://server-b.im.codes', 'u-bob');
+      await vi.waitFor(() => expect(registerBodies.some((r) => r.expectedUserId === 'u-bob')).toBe(true));
+      registerBodies.length = 0;
+
+      // Release Alice's confirmation write and flush microtasks.
+      releaseConfirmA();
+      await aliceRegPromise;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      expect(registerBodies.some((r) => r.body.pushToken === tokAlice)).toBe(false);
+    } finally {
+      recordSpy.mockRestore();
+      fetchSpy.mockRestore();
+    }
+  });
 });
