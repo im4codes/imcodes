@@ -1638,12 +1638,48 @@ function doesLabelBelongToOtherPcDeviceName(
   });
 }
 
+function resolveUniqueGroupDeviceId(
+  groupId: string,
+  inputs: ReadonlyArray<BrowserMicDeviceInfo>,
+): string | undefined {
+  const normalized = groupId.trim();
+  if (!normalized) return undefined;
+  const matches = inputs.filter((d) => (d.groupId ?? '').trim() === normalized);
+  return matches.length === 1 ? matches[0]!.deviceId : undefined;
+}
+
 function doesDefaultInputMatchTarget(
   defaultInput: BrowserMicDeviceInfo | undefined,
   targetName: string,
   pcDevices: ReadonlyArray<PcAppMicDeviceInfo>,
+  inputs: ReadonlyArray<BrowserMicDeviceInfo>,
 ): boolean {
   if (!defaultInput) return false;
+  const defaultGroupId = (defaultInput.groupId ?? '').trim();
+  if (defaultGroupId.length > 0) {
+    const sameGroupInputs = inputs.filter((d) => (d.groupId ?? '').trim() === defaultGroupId);
+    if (sameGroupInputs.length > 0) {
+      const hasForeignOrRestricted = sameGroupInputs.some((entry) => {
+        const entryLabel = (entry.label ?? '').trim();
+        if (!entryLabel) return false;
+        if (doesLabelBelongToOtherPcDeviceName(entryLabel, targetName, pcDevices)) return true;
+        const normalizedLabel = entryLabel.toLowerCase();
+        return pcDevices.some((d) => {
+          const name = d.name.trim().toLowerCase();
+          return name.length > 0
+            && isRestrictedOrClosedPcAppMic(d)
+            && (normalizedLabel === name || normalizedLabel.includes(name) || name.includes(normalizedLabel));
+        });
+      });
+      if (hasForeignOrRestricted) return false;
+      const anyMatchesTarget = sameGroupInputs.some((entry) => {
+        const entryLabel = (entry.label ?? '').trim().toLowerCase();
+        if (!entryLabel) return true;
+        return entryLabel === targetName || entryLabel.includes(targetName) || targetName.includes(entryLabel);
+      });
+      if (!anyMatchesTarget) return false;
+    }
+  }
   const rawLabel = (defaultInput.label ?? '').trim();
   if (!rawLabel) return true;
   const stripped = normalizeDefaultInputLabel(rawLabel);
@@ -1673,12 +1709,32 @@ export function resolvePcAppPhysicalFallbackDeviceId(
   pcDevices: ReadonlyArray<PcAppMicDeviceInfo>,
   mediaDevicesList: ReadonlyArray<BrowserMicDeviceInfo>,
 ): string | undefined {
+  const inputs = mediaDevicesList.filter(
+    (d) =>
+      d.kind === 'audioinput'
+      && typeof d.deviceId === 'string'
+      && d.deviceId.trim().length > 0
+      && d.deviceId !== 'communications'
+      && d.deviceId !== 'default',
+  );
   const defaultInput = mediaDevicesList.find(
     (d) => d.kind === 'audioinput' && d.deviceId === 'default',
   );
-  const excludedDefaultGroupId = excludedBrowserDeviceId === 'default'
-    ? (defaultInput?.groupId ?? '').trim()
-    : '';
+  const uniqueDefaultDeviceId = defaultInput
+    ? resolveUniqueGroupDeviceId(defaultInput.groupId ?? '', inputs)
+    : undefined;
+  const excludedIds = new Set<string>();
+  if (excludedBrowserDeviceId) excludedIds.add(excludedBrowserDeviceId);
+  if (excludedBrowserDeviceId === 'default' && uniqueDefaultDeviceId) {
+    excludedIds.add(uniqueDefaultDeviceId);
+  }
+  if (excludedBrowserDeviceId && uniqueDefaultDeviceId === excludedBrowserDeviceId) {
+    excludedIds.add('default');
+  }
+  // When 'default' cannot be uniquely mapped to one concrete browser deviceId
+  // (empty or shared groupId), never return the 'default' alias during failover.
+  const forbidDefaultAlias = Boolean(excludedBrowserDeviceId) && !uniqueDefaultDeviceId;
+
   const candidates = pcDevices
     .filter((d) => {
       if (!d.uid || d.uid === excludedPcUid) return false;
@@ -1691,13 +1747,14 @@ export function resolvePcAppPhysicalFallbackDeviceId(
       pcDevices,
       mediaDevicesList,
       {
-        excludedBrowserDeviceId,
-        excludedGroupId: excludedDefaultGroupId,
+        excludedBrowserDeviceIds: excludedIds,
+        forbidDefaultAlias,
       },
     );
     if (matched.status !== 'matched') continue;
     const deviceId = matched.deviceId;
-    if (!deviceId || deviceId === excludedBrowserDeviceId) continue;
+    if (!deviceId || excludedIds.has(deviceId)) continue;
+    if (forbidDefaultAlias && deviceId === 'default') continue;
     if (isMicDeviceUnhealthy(deviceId)) continue;
     return deviceId;
   }
@@ -1728,11 +1785,16 @@ function matchPcAppMicDeviceDetailed(
   selectedUid: string | null | undefined,
   pcDevices: ReadonlyArray<PcAppMicDeviceInfo>,
   mediaDevicesList: ReadonlyArray<BrowserMicDeviceInfo>,
-  options?: { excludedBrowserDeviceId?: string; excludedGroupId?: string },
+  options?: { excludedBrowserDeviceIds?: ReadonlySet<string>; forbidDefaultAlias?: boolean },
 ): PcAppMicMatchResult {
   const trimmed = typeof selectedUid === 'string' ? selectedUid.trim() : '';
   if (!trimmed || trimmed === 'auto') return { status: 'unmatched' };
   const matchedPc = pcDevices.find((d) => d.uid === trimmed);
+  // Reject explicitly restricted, non-physical, or clamshell-closed built-in
+  // devices BEFORE any single- or multi-candidate match fast path.
+  if (matchedPc && isRestrictedOrClosedPcAppMic(matchedPc)) {
+    return { status: 'unmatched' };
+  }
   const targetName = (matchedPc?.name ?? trimmed).trim().toLowerCase();
   if (!targetName) return { status: 'unmatched' };
   const defaultInput = mediaDevicesList.find(
@@ -1796,27 +1858,32 @@ function matchPcAppMicDeviceDetailed(
     return { status: 'ambiguous' };
   }
 
-  const excludedId = options?.excludedBrowserDeviceId ?? '';
-  const excludedGroupId = (options?.excludedGroupId ?? '').trim();
-  const eligibleCandidates = matchedCandidates.filter((c) => {
-    if (excludedId && c.deviceId === excludedId) return false;
-    if (excludedGroupId && (c.groupId ?? '').trim() === excludedGroupId) return false;
-    return true;
-  });
+  const excludedIds = options?.excludedBrowserDeviceIds;
+  const forbidDefaultAlias = Boolean(options?.forbidDefaultAlias);
+  const eligibleCandidates = matchedCandidates.filter((c) => (
+    !excludedIds || !excludedIds.has(c.deviceId)
+  ));
 
   // Check 2: Disambiguate using OS default flag + Chromium's 'default' entry / groupId.
-  const defaultMatchesTarget = doesDefaultInputMatchTarget(defaultInput, targetName, pcDevices);
+  const defaultMatchesTarget = doesDefaultInputMatchTarget(defaultInput, targetName, pcDevices, inputs);
   const defaultGroupId = (defaultInput?.groupId ?? '').trim();
   if (matchedPc?.isDefault === true && defaultMatchesTarget) {
     if (defaultGroupId.length > 0) {
-      const groupMatches = eligibleCandidates.filter(
+      const groupMatches = matchedCandidates.filter(
         (c) => (c.groupId ?? '').trim() === defaultGroupId,
       );
       if (groupMatches.length === 1) {
-        return { status: 'matched', deviceId: groupMatches[0]!.deviceId };
+        const chosen = groupMatches[0]!.deviceId;
+        if (!excludedIds?.has(chosen)) {
+          return { status: 'matched', deviceId: chosen };
+        }
       }
     }
-    if (defaultInput && (!excludedId || excludedId !== 'default') && !excludedGroupId) {
+    if (
+      defaultInput
+      && !forbidDefaultAlias
+      && !excludedIds?.has('default')
+    ) {
       return { status: 'matched', deviceId: 'default' };
     }
   }
@@ -1834,7 +1901,7 @@ function matchPcAppMicDeviceDetailed(
       const other = matchedCandidates.find(
         (c) => (c.groupId ?? '').trim() !== defaultGroupId,
       );
-      if (other && (!excludedId || other.deviceId !== excludedId)) {
+      if (other && !excludedIds?.has(other.deviceId)) {
         return { status: 'matched', deviceId: other.deviceId };
       }
     }
@@ -1882,6 +1949,15 @@ async function acquireStalledMicFallbackStream(
   }
   const safePcDevices = Array.isArray(pcDevices) ? pcDevices : [];
   const safeBrowserDevices = Array.isArray(browserDevices) ? browserDevices : [];
+  // On initial capture (before any stream has opened), fail closed immediately
+  // if the explicitly selected device is ambiguous so a third unrelated mic is
+  // never opened silently in place of a mixed-safety or unverified collision.
+  if (!stalledDeviceId) {
+    const selectedMatch = matchPcAppMicDeviceDetailed(selectedPcUid, safePcDevices, safeBrowserDevices);
+    if (selectedMatch.status === 'ambiguous') {
+      throw new Error(`mic_ambiguous:${selectedPcUid}`);
+    }
+  }
   const fallbackDeviceId = resolvePcAppPhysicalFallbackDeviceId(
     stalledDeviceId,
     selectedPcUid,

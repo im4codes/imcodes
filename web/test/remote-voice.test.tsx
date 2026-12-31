@@ -13001,7 +13001,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       expect(String(onAmbigErr.mock.calls[0]?.[0] ?? '')).toContain('mic_ambiguous:uid-lg-1');
       cancelRemoteVoiceCapturePrime(tAmbig);
 
-      // 3. Ambiguous dual LG + unique physical BuiltIn mic -> skips ambiguous uid-lg-2 & iPhone, opens { exact: 'builtin-mic' }.
+      // 3. Ambiguous unverified dual LG + third physical BuiltIn mic -> MUST still fail closed as mic_ambiguous (0 getUserMedia calls).
       pcDevices = [
         ...twoLgPc,
         { uid: 'uid-builtin', name: 'MacBook Pro Microphone', transport: 'builtin', isDefault: false, isPhysical: true },
@@ -13011,11 +13011,12 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
         { kind: 'audioinput', deviceId: 'builtin-mic', label: 'MacBook Pro Microphone' },
       ];
       resetRemoteVoiceClientForTesting();
+      const onAmbigThirdErr = vi.fn();
       const tAmbigFb = Symbol('ambig-dual-lg-fallback');
-      expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: tAmbigFb })).toBe(true);
+      expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: tAmbigFb, onError: onAmbigThirdErr })).toBe(true);
       await vi.advanceTimersByTimeAsync(20);
-      expect(fake.getUserMedia).toHaveBeenCalledTimes(1);
-      expect(((fake.getUserMedia.mock.calls[0]?.[0] as MediaStreamConstraints).audio as MediaTrackConstraints).deviceId).toEqual({ exact: 'builtin-mic' });
+      expect(fake.getUserMedia).toHaveBeenCalledTimes(0);
+      expect(String(onAmbigThirdErr.mock.calls[0]?.[0] ?? '')).toContain('mic_ambiguous:uid-lg-1');
       cancelRemoteVoiceCapturePrime(tAmbigFb);
 
       // 4. getInputDevice rejection -> prime AND direct fail closed with mic_selection_unavailable (0 getUserMedia calls).
@@ -13025,7 +13026,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       const tRej = Symbol('read-rejected');
       expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: tRej, onError: onRejErr })).toBe(true);
       await vi.advanceTimersByTimeAsync(20);
-      expect(fake.getUserMedia).toHaveBeenCalledTimes(1);
+      expect(fake.getUserMedia).toHaveBeenCalledTimes(0);
       expect(String(onRejErr.mock.calls[0]?.[0] ?? '')).toContain('mic_selection_unavailable');
       cancelRemoteVoiceCapturePrime(tRej);
 
@@ -13033,7 +13034,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValueOnce({ ticket: 't-rej-direct' });
       const rejDirectRes = await startRemoteVoiceSession({ targetDeviceId: 'dev-official', onResult: vi.fn() });
       expect(rejDirectRes).toMatchObject({ ok: false, reason: 'mic_selection_unavailable' });
-      expect(fake.getUserMedia).toHaveBeenCalledTimes(1);
+      expect(fake.getUserMedia).toHaveBeenCalledTimes(0);
 
       // 5. Cold getInputDevice hang >400ms -> prime AND direct fail closed with mic_selection_unavailable (0 getUserMedia calls).
       getInputDeviceImpl = () => new Promise(() => {});
@@ -13042,7 +13043,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       const tHang = Symbol('read-hang');
       expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: tHang, onError: onHangErr })).toBe(true);
       await vi.advanceTimersByTimeAsync(REMOTE_MIC_RESOLVE_TIMEOUT_MS + 30);
-      expect(fake.getUserMedia).toHaveBeenCalledTimes(1);
+      expect(fake.getUserMedia).toHaveBeenCalledTimes(0);
       expect(String(onHangErr.mock.calls[0]?.[0] ?? '')).toContain('mic_selection_unavailable');
       cancelRemoteVoiceCapturePrime(tHang);
 
@@ -13051,7 +13052,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       const hangDirectP = startRemoteVoiceSession({ targetDeviceId: 'dev-official', onResult: vi.fn(), readyTimeoutMs: 1_000 });
       await vi.advanceTimersByTimeAsync(REMOTE_MIC_RESOLVE_TIMEOUT_MS + 30);
       expect(await hangDirectP).toMatchObject({ ok: false, reason: 'mic_selection_unavailable' });
-      expect(fake.getUserMedia).toHaveBeenCalledTimes(1);
+      expect(fake.getUserMedia).toHaveBeenCalledTimes(0);
 
       // 6. Pending setInputDevice write still active at timeout -> mic_selection_unavailable (0 getUserMedia calls).
       getInputDeviceImpl = async () => 'uid-builtin';
@@ -13062,7 +13063,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       const tWrite = Symbol('pending-write-timeout');
       expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: tWrite, onError: onWriteTimeoutErr })).toBe(true);
       await vi.advanceTimersByTimeAsync(REMOTE_MIC_RESOLVE_TIMEOUT_MS + 30);
-      expect(fake.getUserMedia).toHaveBeenCalledTimes(1);
+      expect(fake.getUserMedia).toHaveBeenCalledTimes(0);
       expect(String(onWriteTimeoutErr.mock.calls[0]?.[0] ?? '')).toContain('mic_selection_unavailable');
       cancelRemoteVoiceCapturePrime(tWrite);
 
@@ -13089,7 +13090,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       await vi.advanceTimersByTimeAsync(30);
       await stopP;
       await cancelP;
-      expect(fake.getUserMedia).toHaveBeenCalledTimes(1);
+      expect(fake.getUserMedia).toHaveBeenCalledTimes(0);
     } finally {
       cancelRemoteVoiceCapturePrime();
       vi.useRealTimers();

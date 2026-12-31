@@ -301,4 +301,91 @@ describe('remote-voice dual identical physical mic matching', () => {
     expect(getUserMedia).not.toHaveBeenCalled();
     cancelRemoteVoiceCapturePrime(token);
   });
+
+  it('fails closed with zero getUserMedia calls on ambiguous collision even when a third unrelated physical mic exists', async () => {
+    const pcDevices: PcAppMicDeviceInfo[] = [
+      { uid: 'uid-phys', name: 'Studio Mic', transport: 'usb', isPhysical: true, isDefault: false },
+      { uid: 'uid-virt', name: 'Studio Mic', transport: 'virtual', isPhysical: false, isDefault: false },
+      { uid: 'uid-desk', name: 'Desk USB Mic', transport: 'usb', isPhysical: true, isDefault: true },
+    ];
+    const browserDevices: BrowserMicDeviceInfo[] = [
+      { kind: 'audioinput', deviceId: 'dev-a', label: 'Studio Mic', groupId: 'grp-a' },
+      { kind: 'audioinput', deviceId: 'dev-b', label: 'Studio Mic', groupId: 'grp-b' },
+      { kind: 'audioinput', deviceId: 'desk-mic', label: 'Desk USB Mic', groupId: 'grp-desk' },
+    ];
+    const getUserMedia = vi.fn();
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: {
+        enumerateDevices: vi.fn(async () => browserDevices),
+        getUserMedia,
+      },
+    });
+    vi.stubGlobal('AudioContext', class FakeAudioContext {
+      state = 'running';
+      sampleRate = 16_000;
+      destination = {};
+      createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
+      createScriptProcessor() { return { connect() {}, disconnect() {}, onaudioprocess: null }; }
+      createGain() { return { gain: { value: 0 }, connect() {}, disconnect() {} }; }
+      resume() { return Promise.resolve(); }
+      close() { return Promise.resolve(); }
+    });
+    vi.stubGlobal('__IMCODES_PC_APP__', {
+      isElectron: true,
+      platform: 'darwin',
+      voice: {
+        getInputDevice: vi.fn(async () => 'uid-phys'),
+        getInputDevices: vi.fn(async () => pcDevices),
+      },
+    });
+    const onError = vi.fn();
+    const token = Symbol('mixed-collision-with-desk');
+    expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: token, onError })).toBe(true);
+    await vi.waitFor(() => {
+      expect(onError).toHaveBeenCalled();
+    });
+    expect(String(onError.mock.calls[0]?.[0] ?? '')).toContain('mic_ambiguous:uid-phys');
+    expect(getUserMedia).not.toHaveBeenCalled();
+    cancelRemoteVoiceCapturePrime(token);
+  });
+
+  it('never returns default alias or skips both twins during failover when groupId is empty or shared', () => {
+    // Direction A: empty groupId, explicit browser-lg-1 stalls -> must return browser-lg-2, never 'default'.
+    const emptyGroupBrowser: BrowserMicDeviceInfo[] = [
+      { kind: 'audioinput', deviceId: 'default', label: 'Default - LG UltraFine Display Audio', groupId: '' },
+      { kind: 'audioinput', deviceId: 'lg-browser-1', label: 'LG UltraFine Display Audio', groupId: '' },
+      { kind: 'audioinput', deviceId: 'lg-browser-2', label: 'LG UltraFine Display Audio', groupId: '' },
+    ];
+    expect(resolvePcAppPhysicalFallbackDeviceId('lg-browser-1', LG_UID_TWIN, M3_PC_DEVICES, emptyGroupBrowser)).toBe('lg-browser-2');
+    expect(resolvePcAppPhysicalFallbackDeviceId('lg-browser-1', LG_UID_DEFAULT, M3_PC_DEVICES, emptyGroupBrowser)).toBe('lg-browser-2');
+
+    // Direction B: shared non-empty groupId, 'default' stalls -> must NOT exclude both LGs; returns concrete lg-browser-1.
+    const sharedGroupBrowser: BrowserMicDeviceInfo[] = [
+      { kind: 'audioinput', deviceId: 'default', label: 'Default - LG UltraFine Display Audio', groupId: 'grp-shared' },
+      { kind: 'audioinput', deviceId: 'lg-browser-1', label: 'LG UltraFine Display Audio', groupId: 'grp-shared' },
+      { kind: 'audioinput', deviceId: 'lg-browser-2', label: 'LG UltraFine Display Audio', groupId: 'grp-shared' },
+    ];
+    expect(resolvePcAppPhysicalFallbackDeviceId('default', LG_UID_DEFAULT, M3_PC_DEVICES, sharedGroupBrowser)).toBe('lg-browser-1');
+  });
+
+  it('rejects explicitly restricted single-candidate mics and empty-label default whose groupId belongs to a restricted device', () => {
+    const singleRestrictedBrowser: BrowserMicDeviceInfo[] = [
+      { kind: 'audioinput', deviceId: 'iphone-id', label: 'KOCA’s iPhone 16 Microphone', groupId: 'grp-ip16' },
+      { kind: 'audioinput', deviceId: 'oray-id', label: 'OrayVirtualAudioDevice', groupId: 'grp-oray' },
+      { kind: 'audioinput', deviceId: 'builtin-id', label: 'MacBook Pro Microphone', groupId: 'grp-builtin' },
+    ];
+    expect(matchPcAppMicDeviceId('66B5E406-7A55-48B0-B28E-F9F600000003', M3_PC_DEVICES, singleRestrictedBrowser)).toBeUndefined();
+    expect(matchPcAppMicDeviceId('OrayVirtualAudioDevice_UID', M3_PC_DEVICES, singleRestrictedBrowser)).toBeUndefined();
+    expect(matchPcAppMicDeviceId('BuiltInMicrophoneDevice', M3_PC_DEVICES, singleRestrictedBrowser)).toBeUndefined();
+
+    // Empty-label 'default' whose groupId uniquely identifies the Continuity iPhone must NEVER return 'default'.
+    const emptyDefaultPointingToIphone: BrowserMicDeviceInfo[] = [
+      { kind: 'audioinput', deviceId: 'default', label: '', groupId: 'grp-ip16' },
+      { kind: 'audioinput', deviceId: 'lg-browser-1', label: 'LG UltraFine Display Audio', groupId: 'grp-lg-1' },
+      { kind: 'audioinput', deviceId: 'lg-browser-2', label: 'LG UltraFine Display Audio', groupId: 'grp-lg-2' },
+      { kind: 'audioinput', deviceId: 'iphone-id', label: 'KOCA’s iPhone 16 Microphone', groupId: 'grp-ip16' },
+    ];
+    expect(matchPcAppMicDeviceId(LG_UID_DEFAULT, M3_PC_DEVICES, emptyDefaultPointingToIphone)).toBe('lg-browser-1');
+  });
 });
