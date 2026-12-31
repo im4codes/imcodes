@@ -642,13 +642,53 @@ describe('MobileAssistantGeofencesCard', () => {
       expect(Array.from(select.options).map((o) => o.value)).toEqual(['', 'iphone-main', 'local-phone-1']);
     });
 
-    // 3) Newer successful empty server list replaces old server snapshot while preserving native device.
-    apiMocks.getNativeStatus.mockRejectedValueOnce(new Error('native error'));
+    // 3) Newer successful empty server list replaces old server snapshot while native bridge failure (null) preserves native device.
+    apiMocks.getNativeStatus.mockResolvedValueOnce(null);
     apiMocks.listDevices.mockResolvedValueOnce([]);
     fireEvent.click(getByTestId('mag-add-btn'));
     await waitFor(() => {
       const select = getByTestId('mag-device-select') as HTMLSelectElement;
       expect(Array.from(select.options).map((o) => o.value)).toEqual(['', 'local-phone-1']);
+    });
+
+    // 4) Dual failure during refresh (server rejected + native bridge returns null) must preserve already-loaded local native device.
+    apiMocks.getNativeStatus.mockResolvedValueOnce(null);
+    apiMocks.listDevices.mockRejectedValueOnce(new Error('server still down'));
+    fireEvent.click(getByTestId('mag-add-btn'));
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    const selectAfterDualFail = getByTestId('mag-device-select') as HTMLSelectElement;
+    expect(Array.from(selectAfterDualFail.options).map((o) => o.value)).toEqual(['', 'local-phone-1']);
+  });
+
+  it('does not let a refresh returning null discard an in-flight initial native device status', async () => {
+    let resolveInitialNative!: (status: unknown) => void;
+    apiMocks.listGeofences.mockResolvedValue([]);
+    apiMocks.listDevices.mockResolvedValue([]);
+    apiMocks.getNativeStatus.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveInitialNative = resolve; }),
+    );
+
+    const { findByTestId, getByTestId } = render(
+      <MobileAssistantGeofencesCard activeServerId="srv-1" activeSessionName="deck_home_brain" />,
+    );
+
+    // Refresh runs while initial native status is still pending and returns null (bridge failure shape).
+    apiMocks.getNativeStatus.mockResolvedValueOnce(null);
+    fireEvent.click(getByTestId('mag-add-btn'));
+    await findByTestId('mag-editor-modal');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    // Initial native status resolves with a valid phone — MUST still populate the dropdown.
+    resolveInitialNative({
+      supported: true,
+      deviceId: 'local-phone-late',
+      platform: 'android',
+      deviceName: 'Late Local Phone',
+      capabilities: { location: true },
+    });
+    await waitFor(() => {
+      const select = getByTestId('mag-device-select') as HTMLSelectElement;
+      expect(Array.from(select.options).map((o) => o.value)).toEqual(['', 'local-phone-late']);
     });
   });
 

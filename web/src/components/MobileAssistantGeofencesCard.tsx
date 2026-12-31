@@ -234,11 +234,14 @@ export function MobileAssistantGeofencesCard({
     }
 
     if (nativeRes.status === 'fulfilled' && seq > lastAppliedNativeDeviceSeqRef.current) {
+      // The native bridge swallows errors and returns null, so only a valid device advances the watermark or replaces state.
       const nextNative = nativeStatusToDeviceSummary(nativeRes.value);
-      lastAppliedNativeDeviceSeqRef.current = seq;
-      latestNativeDeviceRef.current = nextNative;
-      setLocalNativeDeviceId(nextNative?.deviceId ?? null);
-      updated = true;
+      if (nextNative) {
+        lastAppliedNativeDeviceSeqRef.current = seq;
+        latestNativeDeviceRef.current = nextNative;
+        setLocalNativeDeviceId(nextNative.deviceId);
+        updated = true;
+      }
     }
 
     if (updated) {
