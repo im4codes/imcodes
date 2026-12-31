@@ -3079,7 +3079,7 @@ export async function startHookServer(
       const from = typeof body.from === 'string' ? body.from.trim() : '';
       if (!from || authenticatedSender !== from || typeof body.action !== 'string') {
         res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, error: 'invalid_request', message: 'invalid advisory council request' }));
+        res.end(JSON.stringify({ ok: false, error: FS_READ_ERROR_CODES.INVALID_REQUEST, message: 'invalid advisory council request' }));
         return;
       }
       try {
@@ -3106,7 +3106,7 @@ export async function startHookServer(
       } catch (err) {
         const message = err instanceof Error ? err.message : 'advisory council handler failed';
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, error: 'internal_error', message }));
+        res.end(JSON.stringify({ ok: false, error: FS_READ_ERROR_CODES.INTERNAL_ERROR, message }));
       }
       return;
     }
@@ -3132,7 +3132,7 @@ export async function startHookServer(
       const from = typeof body.from === 'string' ? body.from.trim() : '';
       if (!from || authenticatedSender !== from) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, error: 'invalid_request', message: 'invalid provision_department request' }));
+        res.end(JSON.stringify({ ok: false, error: FS_READ_ERROR_CODES.INVALID_REQUEST, message: 'invalid provision_department request' }));
         return;
       }
       try {

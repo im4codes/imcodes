@@ -31,6 +31,7 @@ import { RECENT_TOPIC_MCP_TOOL_NAME_LIST } from '../../shared/recent-topics.js';
 import { WORK_REPORT_MCP_TOOL_NAME_LIST } from '../../shared/work-reports.js';
 import { WORK_PLAN_MCP_TOOL_NAME_LIST } from '../../shared/work-plans.js';
 import { MOBILE_ASSISTANT_MCP_TOOL_NAME_LIST } from '../../shared/mobile-assistant.js';
+import { LOCAL_PREVIEW_BOOKMARKS_MCP_TOOL } from '../../shared/local-preview-bookmarks.js';
 import { ORG_UNIT_MCP_TOOL } from '../../shared/org-units.js';
 import { ALIAS_MCP_TOOLS } from '../../shared/alias-types.js';
 import { MESSAGE_PIN_MCP_TOOLS } from '../../shared/message-pins.js';
@@ -669,6 +670,7 @@ describe('memory MCP stdio server', () => {
         ...WORK_REPORT_MCP_TOOL_NAME_LIST,
         ...WORK_PLAN_MCP_TOOL_NAME_LIST,
         ...MOBILE_ASSISTANT_MCP_TOOL_NAME_LIST,
+        LOCAL_PREVIEW_BOOKMARKS_MCP_TOOL,
         ORG_UNIT_MCP_TOOL,
         ...Object.values(VOICE_HOTWORDS_MCP_TOOLS),
         ...P2P_MCP_TOOL_NAME_LIST,

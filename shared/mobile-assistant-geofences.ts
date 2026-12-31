@@ -10,7 +10,7 @@ import {
   AUTOMATION_WEBHOOK_CLUSTER_MAX_ENVELOPE_BYTES,
   AUTOMATION_WEBHOOK_SESSION_NAME_PATTERN,
   AUTOMATION_WEBHOOK_SKIP_INLINE_ROUTING_FIELD,
-} from './automation-webhooks.js';
+} from './automation-webhook-providers.js';
 import {
   MOBILE_ASSISTANT_API_PREFIX,
   normalizeDeviceId,

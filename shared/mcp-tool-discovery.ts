@@ -226,7 +226,7 @@ export const MCP_TOOL_GROUPS: readonly McpToolGroupDefinition[] = Object.freeze(
       '本地预览',
       '端口收藏',
     ]),
-    summary: 'Open, list, and close E2E encrypted P2P/relay TCP port-forwarding tunnels, and manage synced local web preview bookmarks (port_forward_open, port_forward_list, port_forward_close, local_preview_bookmarks_manage).',
+    summary: 'Open, list, and close E2E TCP port-forwarding tunnels and manage synced local web preview bookmarks (port_forward_*, local_preview_bookmarks_manage).',
     tools: Object.freeze([
       MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_OPEN,
       MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_LIST,

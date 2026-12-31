@@ -88,6 +88,17 @@ vi.mock('../../src/daemon/supervision-automation.js', () => ({ supervisionAutoma
 vi.mock('../../src/daemon/git-remote-clone.js', () => ({
   maybeCloneGitRemoteToDirectory: vi.fn(async ({ targetDir }: { targetDir: string }) => targetDir),
 }));
+vi.mock('../../src/daemon/sdk-execution-pool-probe.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/daemon/sdk-execution-pool-probe.js')>();
+  return {
+    ...actual,
+    // Keep concurrency ordering tests isolated from live host auth/filesystem probes.
+    probeExecutionPoolSdks: vi.fn(async () => ({
+      currentBrain: { provider: 'mock', providerFamily: 'mock' },
+      sdks: [],
+    })),
+  };
+});
 
 import {
   detectInstalledAgents,
@@ -141,11 +152,11 @@ describe('agent-availability concurrent forceRefresh ordering', () => {
 
     // Start initial default probe via command handler (delayed).
     handleWebCommand({ type: AGENT_AVAILABILITY_MSG.DETECT, forceRefresh: false }, serverLink as any);
-    await new Promise((r) => setTimeout(r, 10));
+    await vi.waitFor(() => expect(agyCallCount).toBe(1));
 
     // Trigger manual refresh before the delayed default finishes.
     handleWebCommand({ type: AGENT_AVAILABILITY_MSG.DETECT, forceRefresh: true }, serverLink as any);
-    await new Promise((r) => setTimeout(r, 30));
+    await vi.waitFor(() => expect(sentFrames).toHaveLength(1));
 
     expect(sentFrames).toHaveLength(1);
     expect((sentFrames[0] as any).agents[AGY_SDK_PROVIDER_ID]?.installed).toBe(true);
