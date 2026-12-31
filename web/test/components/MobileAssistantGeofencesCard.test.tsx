@@ -218,6 +218,69 @@ describe('MobileAssistantGeofencesCard', () => {
     expect(queryByTestId('mag-rule-row-mgf_1')).toBeNull();
   });
 
+  it('allows selecting a remote server sub-session when opened with no active session', async () => {
+    apiMocks.listGeofences.mockResolvedValue([]);
+    apiMocks.fetchChannelSessionOptions.mockResolvedValue({
+      servers: [
+        { id: 'srv-1', name: 'Home Mac', online: true },
+        { id: 'srv-2', name: 'Office Mini', online: true },
+      ],
+      sessions: [
+        {
+          serverId: 'srv-1',
+          serverName: 'Home Mac',
+          sessionName: 'deck_home_brain',
+          sessionLabel: 'Home Brain',
+          projectName: 'home',
+          projectDir: '/tmp/home',
+          online: true,
+        },
+        {
+          serverId: 'srv-2',
+          serverName: 'Office Mini',
+          sessionName: 'deck_sub_worker1',
+          sessionLabel: 'Office Worker',
+          projectName: null,
+          projectDir: null,
+          online: true,
+        },
+      ],
+    });
+
+    const { findByTestId, getByTestId } = render(
+      <MobileAssistantGeofencesCard activeServerId={null} activeSessionName={null} />,
+    );
+    await findByTestId('mag-empty-state');
+    expect(apiMocks.fetchChannelSessionOptions).toHaveBeenCalledWith(
+      expect.anything(),
+      null,
+      { includeSubSessions: true },
+    );
+
+    fireEvent.click(getByTestId('mag-add-btn'));
+    await findByTestId('mag-editor-modal');
+    fireEvent.input(getByTestId('mag-name-input'), { target: { value: 'Office Sub' } });
+    fireEvent.click(getByTestId('mag-fill-phone-location-btn'));
+    fireEvent.input(getByTestId('mag-prompt-input'), { target: { value: 'Ping worker' } });
+
+    fireEvent.click(getByTestId('mag-session-trigger'));
+    await findByTestId('mag-session-picker-modal');
+    fireEvent.click(getByTestId('mag-session-picker-show-subs-toggle'));
+    const orphanToggle = await findByTestId('mag-session-picker-orphan-toggle-srv-2');
+    fireEvent.click(orphanToggle);
+    const subOption = await findByTestId('mag-session-picker-option-srv-2-deck_sub_worker1');
+    fireEvent.click(subOption);
+
+    fireEvent.click(getByTestId('mag-save-btn'));
+    await waitFor(() => {
+      expect(apiMocks.createGeofence).toHaveBeenCalledWith(expect.objectContaining({
+        name: 'Office Sub',
+        targetServerId: 'srv-2',
+        targetSessionName: 'deck_sub_worker1',
+      }));
+    });
+  });
+
   it('keeps all 7 locale files in exact key parity for mobile_assistant_geofences', () => {
     const localesDir = path.resolve(process.cwd(), 'src/i18n/locales');
     const locales = ['en', 'zh-CN', 'zh-TW', 'es', 'ru', 'ja', 'ko'];

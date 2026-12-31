@@ -332,21 +332,33 @@ mobileAssistantRoutes.post(MOBILE_ASSISTANT_SUBPATH.DEVICES_LOCATION, requireAut
     return c.json({ ok: false, errorCode: MOBILE_ASSISTANT_ERROR.INVALID_REQUEST, error: 'valid deviceId and location are required' }, 400);
   }
 
-  const updated = await c.env.DB.queryOne<{ device_id: string; device_name?: string }>(
+  const updated = await c.env.DB.queryOne<{
+    device_id: string;
+    device_name?: string;
+    cached_location_json?: string | null;
+    cached_location_at?: number | string | null;
+  }>(
     `UPDATE mobile_assistant_devices
-        SET cached_location_json = $3,
-            cached_location_at = $4,
-            last_seen_at = $5,
-            updated_at = $5
+        SET cached_location_json = CASE
+              WHEN cached_location_at IS NULL OR cached_location_at <= $4 THEN $3
+              ELSE cached_location_json
+            END,
+            cached_location_at = CASE
+              WHEN cached_location_at IS NULL OR cached_location_at <= $4 THEN $4
+              ELSE cached_location_at
+            END,
+            last_seen_at = GREATEST(COALESCE(last_seen_at, 0), $5),
+            updated_at = GREATEST(COALESCE(updated_at, 0), $5)
       WHERE user_id = $1 AND device_id = $2
-      RETURNING device_id, device_name`,
+      RETURNING device_id, device_name, cached_location_json, cached_location_at`,
     [auth.actorUserId, deviceId, JSON.stringify(location), location.timestampMs, now],
   );
   if (!updated) {
     return c.json({ ok: false, errorCode: MOBILE_ASSISTANT_ERROR.NOT_FOUND, error: 'device not registered' }, 404);
   }
 
-  await evaluateMobileAssistantGeofences({
+  // Detach geofence evaluation/dispatch so slow or offline remote daemons never block location acks.
+  void evaluateMobileAssistantGeofences({
     db: c.env.DB,
     userId: auth.actorUserId,
     deviceId,
@@ -357,11 +369,14 @@ mobileAssistantRoutes.post(MOBILE_ASSISTANT_SUBPATH.DEVICES_LOCATION, requireAut
     logger.warn({ userId: auth.actorUserId, deviceId, err }, 'Mobile assistant geofence evaluation failed');
   });
 
+  const persistedLocationAt = toNumberOrNull(updated.cached_location_at) ?? location.timestampMs;
+  const persistedLocation = parseCachedLocationJson(updated.cached_location_json, persistedLocationAt) ?? location;
+
   return c.json({
     ok: true,
     deviceId,
-    cachedLocation: location,
-    cachedLocationAt: location.timestampMs,
+    cachedLocation: persistedLocation,
+    cachedLocationAt: persistedLocationAt,
   });
 });
 
@@ -783,31 +798,27 @@ mobileAssistantRoutes.post(MOBILE_ASSISTANT_SUBPATH.COMMAND_RESULT, requireAuth(
     });
   }
 
-  // Refresh device liveness and opportunistically update cached location on successful location reads.
+  // Refresh device liveness and opportunistically update cached location monotonically.
+  let geofenceLocation: MobileAssistantCachedLocation | null = null;
   if (ok && updated.command === MOBILE_ASSISTANT_COMMAND.LOCATION_GET_CURRENT) {
     const loc = normalizeCachedLocation(resultData, now);
     if (loc) {
+      geofenceLocation = loc;
       await c.env.DB.execute(
         `UPDATE mobile_assistant_devices
-            SET cached_location_json = $3,
-                cached_location_at = $4,
-                last_seen_at = $5,
-                updated_at = $5
+            SET cached_location_json = CASE
+                  WHEN cached_location_at IS NULL OR cached_location_at <= $4 THEN $3
+                  ELSE cached_location_json
+                END,
+                cached_location_at = CASE
+                  WHEN cached_location_at IS NULL OR cached_location_at <= $4 THEN $4
+                  ELSE cached_location_at
+                END,
+                last_seen_at = GREATEST(COALESCE(last_seen_at, 0), $5),
+                updated_at = GREATEST(COALESCE(updated_at, 0), $5)
           WHERE user_id = $1 AND device_id = $2`,
         [auth.actorUserId, updated.device_id, JSON.stringify(loc), loc.timestampMs, now],
       ).catch(() => undefined);
-      await evaluateMobileAssistantGeofences({
-        db: c.env.DB,
-        userId: auth.actorUserId,
-        deviceId: updated.device_id,
-        location: loc,
-        now,
-      }).catch((err) => {
-        logger.warn(
-          { userId: auth.actorUserId, deviceId: updated.device_id, err },
-          'Mobile assistant geofence evaluation failed after location.get_current',
-        );
-      });
     } else {
       await c.env.DB.execute(
         `UPDATE mobile_assistant_devices SET last_seen_at = $3, updated_at = $3 WHERE user_id = $1 AND device_id = $2`,
@@ -831,6 +842,22 @@ mobileAssistantRoutes.post(MOBILE_ASSISTANT_SUBPATH.COMMAND_RESULT, requireAuth(
     ...(errorMessage ? { errorMessage } : {}),
     completedAt: now,
   });
+
+  // Evaluate geofences after publishing command result so slow remote daemons never block location.get_current.
+  if (geofenceLocation) {
+    void evaluateMobileAssistantGeofences({
+      db: c.env.DB,
+      userId: auth.actorUserId,
+      deviceId: updated.device_id,
+      location: geofenceLocation,
+      now,
+    }).catch((err) => {
+      logger.warn(
+        { userId: auth.actorUserId, deviceId: updated.device_id, err },
+        'Mobile assistant geofence evaluation failed after location.get_current',
+      );
+    });
+  }
 
   return c.json({
     ok: true,

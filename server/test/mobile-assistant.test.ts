@@ -139,15 +139,22 @@ function createFakeDb() {
 
   const queryOne = async <T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T | null> => {
     const s = sql.replace(/\s+/g, ' ').trim();
-    if (s.startsWith('UPDATE mobile_assistant_devices SET cached_location_json = $3')) {
+    if (s.startsWith('UPDATE mobile_assistant_devices SET cached_location_json = ')) {
       const [userId, deviceId, locJson, locAt, now] = params as [string, string, string, number, number];
       const rec = devices.get(deviceKey(userId, deviceId));
       if (!rec) return null;
-      rec.cached_location_json = locJson;
-      rec.cached_location_at = locAt;
-      rec.last_seen_at = now;
-      rec.updated_at = now;
-      return { device_id: deviceId } as unknown as T;
+      if (rec.cached_location_at === null || rec.cached_location_at <= locAt) {
+        rec.cached_location_json = locJson;
+        rec.cached_location_at = locAt;
+      }
+      rec.last_seen_at = Math.max(rec.last_seen_at ?? 0, now);
+      rec.updated_at = Math.max(rec.updated_at ?? 0, now);
+      return {
+        device_id: deviceId,
+        device_name: rec.device_name,
+        cached_location_json: rec.cached_location_json,
+        cached_location_at: rec.cached_location_at,
+      } as unknown as T;
     }
     if (s.startsWith('UPDATE mobile_assistant_commands SET status = $3, completed_at = $4 WHERE id = $1 AND user_id = $2 AND status = $5 AND expires_at <= $4')) {
       const [id, userId, nextStatus, now, expectedStatus] = params as [string, string, string, number, string];
@@ -248,7 +255,7 @@ function createFakeDb() {
       });
       return;
     }
-    if (s.startsWith('UPDATE mobile_assistant_devices SET cached_location_json = $3')) {
+    if (s.startsWith('UPDATE mobile_assistant_devices SET cached_location_json = ')) {
       await queryOne(sql, params);
       return;
     }

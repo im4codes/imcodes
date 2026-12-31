@@ -150,7 +150,8 @@
 .mag-modal-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 1200;
+  /* Layer above SettingsPage (9995) and below AgentSessionPickerModal (10040). */
+  z-index: 10010;
   background: rgba(0, 0, 0, 0.62);
   display: flex;
   align-items: center;

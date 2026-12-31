@@ -120,7 +120,8 @@ export function MobileAssistantGeofencesCard({
       const [ruleList, deviceList, sessionResult] = await Promise.all([
         listMobileAssistantGeofences(signal),
         listMobileAssistantDevices(signal).catch(() => [] as MobileAssistantDeviceSummary[]),
-        fetchChannelSessionOptions(signal, serverNamesRef.current).catch(() => ({ servers: [], sessions: [] })),
+        fetchChannelSessionOptions(signal, serverNamesRef.current, { includeSubSessions: true })
+          .catch(() => ({ servers: [], sessions: [] })),
       ]);
       if (signal?.aborted) return;
       setRules(ruleList);

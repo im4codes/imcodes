@@ -240,12 +240,28 @@ interface ServerSessionApiRow {
   state?: unknown;
 }
 
+interface ServerSubSessionApiRow {
+  id?: unknown;
+  label?: unknown;
+  type?: unknown;
+  state?: unknown;
+  closed_at?: unknown;
+  closedAt?: unknown;
+}
+
 const RAW_EXECUTOR_TYPES = new Set(['shell', 'script']);
+
+export interface FetchChannelSessionOptionsConfig {
+  /** Also include active non-raw-executor sub-sessions from `/api/server/:id/sub-sessions`. */
+  includeSubSessions?: boolean;
+}
 
 export async function fetchChannelSessionOptions(
   signal?: AbortSignal,
   fallbackServerNamesById?: Record<string, string> | null,
+  config?: FetchChannelSessionOptionsConfig,
 ): Promise<{ servers: ChannelServerSummary[]; sessions: WorkPlanSessionOption[] }> {
+  const includeSubSessions = Boolean(config?.includeSubSessions);
   const serverRes = await apiFetch<{ servers?: ServerListApiRow[] }>(
     '/api/server',
     signal ? { signal } : undefined,
@@ -297,6 +313,36 @@ export async function fetchChannelSessionOptions(
           projectDir,
           online: srv.online && state !== 'stopped' && state !== 'offline',
         });
+      }
+      if (includeSubSessions) {
+        try {
+          const subRes = await apiFetch<{ subSessions?: ServerSubSessionApiRow[] }>(
+            `/api/server/${encodeURIComponent(srv.id)}/sub-sessions`,
+            signal ? { signal } : undefined,
+          );
+          const subRows = Array.isArray(subRes?.subSessions) ? subRes.subSessions : [];
+          for (const sub of subRows) {
+            if (sub?.closed_at || sub?.closedAt) continue;
+            const rawId = typeof sub?.id === 'string' ? sub.id.trim() : '';
+            if (!rawId) continue;
+            const subType = typeof sub?.type === 'string' ? sub.type.trim() : '';
+            if (RAW_EXECUTOR_TYPES.has(subType)) continue;
+            const sessionName = rawId.startsWith('deck_sub_') ? rawId : `deck_sub_${rawId}`;
+            const sessionLabel = typeof sub?.label === 'string' && sub.label.trim() ? sub.label.trim() : null;
+            const state = typeof sub?.state === 'string' ? sub.state : '';
+            out.push({
+              serverId: srv.id,
+              serverName: srv.name,
+              sessionName,
+              sessionLabel,
+              projectName: null,
+              projectDir: null,
+              online: srv.online && state !== 'stopped' && state !== 'offline',
+            });
+          }
+        } catch {
+          // Keep main sessions if sub-session listing fails for one server.
+        }
       }
       return out;
     }),
