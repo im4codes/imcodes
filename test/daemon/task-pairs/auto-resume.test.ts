@@ -300,13 +300,17 @@ describe('pair_pause timed auto-resume', () => {
 
   it('clamps delays beyond 32-bit setTimeout ceiling without misfiring early and resumes on day 30', async () => {
     const warnSpy = vi.spyOn(process, 'emitWarning').mockImplementation(() => {});
+    const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout');
     try {
       save('t-30d');
-      automation.start(60 * 60_000);
+      // Exercise auto-resume reconciliation directly without starting the 30s
+      // both-idle interval, which would fire ~86,400 fake ticks over 30 days.
       pausePair(P, 't-30d', B, 'manual', [], '30 days', TASK_PAIR_MAX_AUTO_RESUME_SECONDS);
+      await automation.reconcileSuspensions();
       await flushAsync();
 
       expect(warnSpy).not.toHaveBeenCalled();
+      expect(setTimeoutSpy.mock.calls.some(([, ms]) => ms === TASK_PAIR_AUTO_RESUME_MAX_TIMEOUT_MS)).toBe(true);
 
       await vi.advanceTimersByTimeAsync(TASK_PAIR_AUTO_RESUME_MAX_TIMEOUT_MS);
       await flushAsync();
@@ -314,11 +318,13 @@ describe('pair_pause timed auto-resume', () => {
       expect(messages).toEqual([]);
 
       const remaining = TASK_PAIR_MAX_AUTO_RESUME_SECONDS * 1000 - TASK_PAIR_AUTO_RESUME_MAX_TIMEOUT_MS;
+      expect(setTimeoutSpy.mock.calls.some(([, ms]) => ms === remaining)).toBe(true);
       await vi.advanceTimersByTimeAsync(remaining);
       await flushAsync();
       expect(get('t-30d').scheduling?.manual).toBe(false);
       expect(messages).toHaveLength(1);
     } finally {
+      setTimeoutSpy.mockRestore();
       warnSpy.mockRestore();
     }
   });
