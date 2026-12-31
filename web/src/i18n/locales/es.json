@@ -9064,7 +9064,8 @@
         "goal_drift": "Desvío de objetivo",
         "redline_violation": "Regla infringida",
         "retry_loop": "Bucle de reintentos",
-        "scope_creep": "Exceso de alcance"
+        "scope_creep": "Exceso de alcance",
+        "missed_commitment": "Compromiso olvidado"
       }
     },
     "errors": {

@@ -1073,7 +1073,7 @@ export function setQuickCollabMirrorRuntimeHooks(hooks: QuickCollabMirrorRuntime
 
 export interface AdvisoryCouncilDriftRuntimeHooks {
   onCompaction?: (sessionKey: string, opts?: { source?: string; eventKey?: string }) => void;
-  onSubstantiveTurn?: (sessionKey: string, opts?: { source?: string }) => void;
+  onSubstantiveTurn?: (sessionKey: string, opts?: { source?: string; assistantText?: string }) => void;
   onTurnFailure?: (sessionKey: string, opts?: { source?: string; failureKey?: string }) => void;
   onToolSuccess?: (sessionKey: string, opts?: { source?: string }) => void;
   onHumanMessage?: (sessionKey: string, opts?: { source?: string }) => void;
@@ -1625,6 +1625,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         try {
           advisoryCouncilDriftHooks?.onSubstantiveTurn?.(this.sessionKey, {
             ...(completedTurnOriginSource ? { source: completedTurnOriginSource } : {}),
+            ...(typeof message.content === 'string' ? { assistantText: message.content } : {}),
           });
         } catch { /* non-fatal watchdog hook */ }
         // Provider completion is authoritative terminal evidence for the

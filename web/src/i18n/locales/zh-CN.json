@@ -9064,7 +9064,8 @@
         "goal_drift": "目标偏离",
         "redline_violation": "触及红线",
         "retry_loop": "重复重试",
-        "scope_creep": "范围扩张"
+        "scope_creep": "范围扩张",
+        "missed_commitment": "遗漏承诺"
       }
     },
     "errors": {

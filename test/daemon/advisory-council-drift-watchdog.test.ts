@@ -2,9 +2,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ADVISORY_COUNCIL_DRIFT_TIMELINE_EVENT,
   ADVISORY_COUNCIL_L1_SOURCE,
+  ADVISORY_DRIFT_CLASSES,
   ADVISORY_DRIFT_DEFAULTS,
   ADVISORY_DRIFT_SILENT_OK,
+  ADVISORY_DRIFT_TRIGGERS,
 } from '../../shared/advisory-council-drift.js';
+import { ADVISORY_COMMITMENT_DEFAULTS } from '../../shared/advisory-council-commitments.js';
 import type { SessionRecord } from '../../src/store/session-store.js';
 import {
   AdvisoryCouncilDriftWatchdog,
@@ -492,5 +495,188 @@ describe('AdvisoryCouncilDriftWatchdog', () => {
     // council_l1-sourced compaction never self-triggers.
     const l1Compact = await restarted.onCompaction(brain.name, { source: ADVISORY_COUNCIL_L1_SOURCE, now: now + 80 * 60 * 1000 });
     expect(l1Compact).toEqual({ triggered: false, reason: 'self_triggered' });
+  });
+
+  it('tracks deferred commitments on personal auto mode, triggers on topic shift (>=4 turns) & idle timer (15m), suppresses SILENT_OK, notifies Brain, and prunes without loops', async () => {
+    vi.useFakeTimers();
+    try {
+      const baseNow = 100_000_000;
+      vi.setSystemTime(baseNow);
+      const brain = makeBrain(); // personal session (isOrgBound=false), mode='auto'
+      const advisor = makeAdvisor();
+      const stateStore = makeMemoryStateStore();
+      const dispatchToAdvisor = vi.fn(async () =>
+        JSON.stringify({
+          driftClass: ADVISORY_DRIFT_CLASSES.MISSED_COMMITMENT,
+          summary: 'Deferred CI merge was never executed or tracked.',
+        }),
+      );
+      const notifyBrain = vi.fn();
+      const emitTimeline = vi.fn();
+      const broadcastAlert = vi.fn();
+
+      const watchdog = new AdvisoryCouncilDriftWatchdog({
+        getSession: (name) => (name === brain.name ? brain : undefined),
+        listSessions: () => [brain, advisor],
+        stateStore,
+        isOrgBound: () => false,
+        readDigestContext: async () => ({ summary: 'Working on release', activeRules: '', recentTurns: [] }),
+        listOpenTaskPairs: () => [{ title: 'Follow-up release gate', status: 'paused', dependsOn: ['tsk_up'] }],
+        listActiveCrons: () => [{ name: 'CI monitor', schedule: '*/20 * * * *', status: 'active' }],
+        dispatchToAdvisor,
+        notifyBrain,
+        emitTimeline,
+        broadcastAlert,
+      });
+
+      // Normal turn without commitment: 0 timers, 0 advisor calls, empty pendingCommitments.
+      watchdog.recordSubstantiveTurn(brain.name, { assistantText: 'All unit tests passed.' });
+      expect(watchdog.hasPendingCommitmentTimer(brain.name)).toBe(false);
+      expect(watchdog.getStateSnapshot(brain.name).pendingCommitments).toEqual([]);
+      expect(dispatchToAdvisor).not.toHaveBeenCalled();
+
+      // council_l1 turn with commitment phrase: ignored completely.
+      watchdog.recordSubstantiveTurn(brain.name, {
+        source: ADVISORY_COUNCIL_L1_SOURCE,
+        assistantText: 'Later I will merge the release branch.',
+      });
+      expect(watchdog.hasPendingCommitmentTimer(brain.name)).toBe(false);
+      expect(watchdog.getStateSnapshot(brain.name).pendingCommitments).toEqual([]);
+
+      // Real Brain reply with deferred commitment: persisted + single idle timer armed.
+      watchdog.recordSubstantiveTurn(brain.name, {
+        assistantText: '等 CI 绿了我就合入 dev 并推送。',
+      });
+      expect(watchdog.hasPendingCommitmentTimer(brain.name)).toBe(true);
+      expect(watchdog.getStateSnapshot(brain.name).pendingCommitments).toHaveLength(1);
+
+      // 3 follow-up turns do NOT trigger yet; 4th triggers commitment_followup.
+      watchdog.recordSubstantiveTurn(brain.name, { assistantText: 'Turn 1 update.' });
+      watchdog.recordSubstantiveTurn(brain.name, { assistantText: 'Turn 2 update.' });
+      watchdog.recordSubstantiveTurn(brain.name, { assistantText: 'Turn 3 update.' });
+      expect(dispatchToAdvisor).not.toHaveBeenCalled();
+
+      watchdog.recordSubstantiveTurn(brain.name, { assistantText: 'Turn 4 update.' });
+      await vi.waitFor(() => expect(dispatchToAdvisor).toHaveBeenCalledTimes(1));
+      const sentPrompt = dispatchToAdvisor.mock.calls[0]?.[1] ?? '';
+      expect(sentPrompt).toContain('## Tracked Commitments & Active Automation');
+      expect(sentPrompt).toContain('等 CI 绿了我就合入 dev');
+      expect(sentPrompt).toContain('Follow-up release gate');
+      expect(sentPrompt).toContain('dependsOn=1');
+      expect(sentPrompt).toContain('CI monitor');
+
+      await vi.waitFor(() => expect(notifyBrain).toHaveBeenCalledTimes(1));
+      expect(notifyBrain.mock.calls[0]?.[1]).toContain('pair_create(dependsOn)');
+      expect(emitTimeline).toHaveBeenCalledTimes(1);
+      expect(broadcastAlert).toHaveBeenCalledTimes(1);
+      // Evaluated commitment pruned so it cannot re-alert in a loop.
+      expect(watchdog.getStateSnapshot(brain.name).pendingCommitments).toEqual([]);
+      expect(watchdog.hasPendingCommitmentTimer(brain.name)).toBe(false);
+
+      // Acknowledge the alert and advance past cooldown.
+      const alertId = watchdog.getStateSnapshot(brain.name).pendingAlertId!;
+      expect(watchdog.acknowledgeAlert(brain.name, alertId).ok).toBe(true);
+      vi.setSystemTime(baseNow + ADVISORY_DRIFT_DEFAULTS.cooldownMs + 60_000);
+
+      // New commitment followed by idle timeout (15m) triggers SILENT_OK and prunes cleanly.
+      dispatchToAdvisor.mockResolvedValueOnce(ADVISORY_DRIFT_SILENT_OK);
+      watchdog.recordSubstantiveTurn(brain.name, {
+        assistantText: 'Once staging recovers, I will rerun the smoke test.',
+      });
+      expect(watchdog.hasPendingCommitmentTimer(brain.name)).toBe(true);
+      await vi.advanceTimersByTimeAsync(ADVISORY_COMMITMENT_DEFAULTS.commitmentIdleDelayMs + 50);
+      await vi.waitFor(() => expect(dispatchToAdvisor).toHaveBeenCalledTimes(2));
+      expect(watchdog.getStateSnapshot(brain.name).pendingCommitments).toEqual([]);
+      expect(watchdog.hasPendingCommitmentTimer(brain.name)).toBe(false);
+      expect(notifyBrain).toHaveBeenCalledTimes(1);
+
+      // Empty pendingCommitments bails cleanly without calling advisor.
+      const emptyRes = await watchdog.evaluateTrigger(brain.name, ADVISORY_DRIFT_TRIGGERS.COMMITMENT_FOLLOWUP);
+      expect(emptyRes).toEqual({ triggered: false, reason: 'no_pending_commitments' });
+      expect(dispatchToAdvisor).toHaveBeenCalledTimes(2);
+
+      watchdog.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('never arms timers or dispatches commitment_followup when mode=off, advisorCount=0, and preserves legacy SQLite rows', async () => {
+    vi.useFakeTimers();
+    try {
+      const offBrain = makeBrain({
+        transportConfig: {
+          advisoryCouncil: {
+            templateId: 'lightweight_1',
+            slots: [{ slotId: 'slot_1', roleKey: 'devils_advocate', roleLabel: 'Risk Challenger', sessionName: 'deck_sub_adv1' }],
+            driftWatchdogMode: 'off',
+            updatedAt: 1000,
+          },
+        },
+      });
+      const advisor = makeAdvisor();
+      const dispatchToAdvisor = vi.fn(async () => ADVISORY_DRIFT_SILENT_OK);
+
+      const offWatchdog = new AdvisoryCouncilDriftWatchdog({
+        getSession: (name) => (name === offBrain.name ? offBrain : undefined),
+        listSessions: () => [offBrain, advisor],
+        stateStore: makeMemoryStateStore(),
+        dispatchToAdvisor,
+      });
+      offWatchdog.recordSubstantiveTurn(offBrain.name, { assistantText: '等 CI 绿了我就合入 dev。' });
+      expect(offWatchdog.hasPendingCommitmentTimer(offBrain.name)).toBe(false);
+      expect(offWatchdog.getStateSnapshot(offBrain.name).pendingCommitments).toEqual([]);
+      await vi.advanceTimersByTimeAsync(ADVISORY_COMMITMENT_DEFAULTS.commitmentIdleDelayMs + 50);
+      expect(dispatchToAdvisor).not.toHaveBeenCalled();
+
+      const noAdvisorBrain = makeBrain();
+      const noAdvisorWatchdog = new AdvisoryCouncilDriftWatchdog({
+        getSession: (name) => (name === noAdvisorBrain.name ? noAdvisorBrain : undefined),
+        listSessions: () => [noAdvisorBrain],
+        stateStore: makeMemoryStateStore(),
+        dispatchToAdvisor,
+      });
+      noAdvisorWatchdog.recordSubstantiveTurn(noAdvisorBrain.name, { assistantText: 'Later I will push the tag.' });
+      expect(noAdvisorWatchdog.hasPendingCommitmentTimer(noAdvisorBrain.name)).toBe(false);
+      expect(dispatchToAdvisor).not.toHaveBeenCalled();
+
+      // Verify persistence + reload against real isolated SQLite store & legacy rows missing pendingCommitments.
+      const prevHome = process.env.IMCODES_HOME;
+      const { mkdtempSync, rmSync } = await import('node:fs');
+      const { tmpdir } = await import('node:os');
+      const { join } = await import('node:path');
+      const tempHome = mkdtempSync(join(tmpdir(), 'imcodes-drift-mc-'));
+      process.env.IMCODES_HOME = tempHome;
+      try {
+        const sqlWatchdog1 = new AdvisoryCouncilDriftWatchdog({
+          getSession: (name) => (name === noAdvisorBrain.name ? noAdvisorBrain : undefined),
+          listSessions: () => [noAdvisorBrain, advisor],
+          isOrgBound: () => false,
+          now: () => 50_000_000,
+        });
+        sqlWatchdog1.recordSubstantiveTurn(noAdvisorBrain.name, { assistantText: '稍后我会补上测试。' });
+        sqlWatchdog1.dispose();
+
+        // Reload with a fresh instance simulating daemon restart.
+        __resetAdvisoryCouncilDriftWatchdogForTests();
+        const sqlWatchdog2 = new AdvisoryCouncilDriftWatchdog({
+          getSession: (name) => (name === noAdvisorBrain.name ? noAdvisorBrain : undefined),
+          listSessions: () => [noAdvisorBrain, advisor],
+          isOrgBound: () => false,
+          now: () => 50_000_000 + 60_000,
+        });
+        const reloaded = sqlWatchdog2.getStateSnapshot(noAdvisorBrain.name);
+        expect(reloaded.pendingCommitments).toHaveLength(1);
+        expect(reloaded.pendingCommitments?.[0]?.snippet).toContain('稍后我会补上测试');
+        sqlWatchdog2.dispose();
+      } finally {
+        __resetAdvisoryCouncilDriftWatchdogForTests();
+        if (prevHome === undefined) delete process.env.IMCODES_HOME;
+        else process.env.IMCODES_HOME = prevHome;
+        rmSync(tempHome, { recursive: true, force: true });
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

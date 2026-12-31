@@ -12,8 +12,18 @@ import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { isSubSessionRecord } from '../../shared/agent-types.js';
 import {
+  ADVISORY_COMMITMENT_DEFAULTS,
+  appendPendingCommitment,
+  extractDeferredCommitmentSnippet,
+  formatPendingCommitmentsForDigest,
+  normalizePendingCommitments,
+  prunePendingCommitments,
+  type AdvisoryPendingCommitment,
+} from '../../shared/advisory-council-commitments.js';
+import {
   ADVISORY_COUNCIL_DRIFT_TIMELINE_EVENT,
   ADVISORY_COUNCIL_L1_SOURCE,
+  ADVISORY_DRIFT_CLASSES,
   ADVISORY_DRIFT_DEFAULTS,
   ADVISORY_DRIFT_TRIGGERS,
   ADVISORY_DRIFT_WATCHDOG_DEFAULT_MODE,
@@ -23,6 +33,7 @@ import {
   createEmptyDriftWatchdogState,
   isAdvisoryCouncilL1Source,
   isAdvisoryDriftClass,
+  isDriftTriggerEnabledForState,
   normalizeDriftAlertPayload,
   parseDriftWatchdogVerdict,
   resolveDriftWatchdogEffectiveState,
@@ -41,6 +52,7 @@ import {
 import { CHAT_MESSAGE_ORIGINS } from '../../shared/chat-message-origin.js';
 import { MEMORY_MCP_SEND_DELIVERY_MODES } from '../../shared/memory-mcp-contracts.js';
 import { SESSION_IDENTITY_SCOPES, sessionIdentitySessionKey } from '../../shared/session-identity.js';
+import { readPairScheduling } from '../../shared/task-pair-suspension.js';
 import { getSession, listSessions, type SessionRecord } from '../store/session-store.js';
 import { isRealImcodesPath, isUnderTestRunner } from '../util/test-home-guard.js';
 import { suppressSqliteExperimentalWarning } from '../util/suppress-sqlite-warning.js';
@@ -54,11 +66,13 @@ import { imcodesHomeDir } from './hook-port.js';
 import { createSendDispatchId, type SendMessageId } from '../../shared/send-message-id.js';
 import { getLocalSessionIdentityProfile } from './session-identity-local-store.js';
 import { readSessionSummaries, readSessionTextMessages } from './session-history.js';
+import { getInitializedTaskPairStore } from './task-pairs/store.js';
 import { timelineEmitter } from './timeline-emitter.js';
 import type { ContextNamespace } from '../../shared/context-types.js';
 
 const DEFAULT_ADVISOR_DISPATCH_TIMEOUT_MS = 60_000;
 const MAX_TRACKED_DEDUPE_KEYS = 32;
+const MAX_DIGEST_AUTOMATION_ITEMS = 8;
 
 const require = createRequire(import.meta.url);
 suppressSqliteExperimentalWarning();
@@ -143,6 +157,7 @@ function normalizeState(raw: unknown): AdvisoryDriftWatchdogState {
     pendingAlertPayload,
     recentFailureKeys: normalizeKeyList(obj.recentFailureKeys),
     seenEventKeys: normalizeKeyList(obj.seenEventKeys),
+    pendingCommitments: normalizePendingCommitments(obj.pendingCommitments),
   };
 }
 
@@ -233,7 +248,20 @@ const defaultStateStore: DriftWatchdogStateStore = {
 export interface DriftDigestContext {
   summary: string;
   activeRules: string;
+  trackedCommitments?: string | null;
   recentTurns: AdvisoryDriftTurnEntry[];
+}
+
+export interface TrackedTaskPairSummary {
+  title: string;
+  status: string;
+  dependsOn?: readonly string[];
+}
+
+export interface TrackedCronSummary {
+  name: string;
+  schedule?: string;
+  status?: string;
 }
 
 export interface DriftEvaluationResult {
@@ -242,6 +270,7 @@ export interface DriftEvaluationResult {
     | 'not_main_session'
     | 'disabled'
     | 'no_advisor'
+    | 'no_pending_commitments'
     | 'human_active'
     | 'pending_alert_exists'
     | 'cursor_not_advanced'
@@ -263,6 +292,16 @@ export interface AdvisoryCouncilDriftWatchdogDeps {
   isOrgBound?: OrgUnitBindingPredicate;
   getLatestEventSeq?: (sessionName: string) => Promise<number>;
   readDigestContext?: (sessionName: string, brain: SessionRecord) => Promise<DriftDigestContext>;
+  readTrackedCommitments?: (
+    sessionName: string,
+    brain: SessionRecord,
+    pendingCommitments: readonly AdvisoryPendingCommitment[],
+  ) => Promise<string | null> | string | null;
+  listOpenTaskPairs?: (brain: SessionRecord) => Promise<TrackedTaskPairSummary[]> | TrackedTaskPairSummary[];
+  listActiveCrons?: (brain: SessionRecord) => Promise<TrackedCronSummary[]> | TrackedCronSummary[];
+  commitmentIdleDelayMs?: number;
+  commitmentTopicShiftTurns?: number;
+  commitmentTtlMs?: number;
   dispatchToAdvisor?: (
     advisor: SessionRecord,
     prompt: string,
@@ -470,6 +509,103 @@ async function defaultReadDigestContext(
   return { summary, activeRules, recentTurns };
 }
 
+function defaultListOpenTaskPairs(brain: SessionRecord): TrackedTaskPairSummary[] {
+  const store = getInitializedTaskPairStore();
+  if (!store) return [];
+  try {
+    const pairs = store.listPairsForBrain(
+      brain.name,
+      brain.projectName || undefined,
+      false,
+      MAX_DIGEST_AUTOMATION_ITEMS,
+    );
+    return pairs.map((pair) => {
+      const dependsOn = readPairScheduling(pair.state.scheduling)?.dependsOn;
+      return {
+        title: pair.state.title || pair.state.taskId,
+        status: pair.state.status,
+        ...(Array.isArray(dependsOn) && dependsOn.length > 0 ? { dependsOn } : {}),
+      };
+    });
+  } catch {
+    return [];
+  }
+}
+
+async function defaultListActiveCrons(brain: SessionRecord): Promise<TrackedCronSummary[]> {
+  if (isUnderTestRunner() && isRealImcodesPath(imcodesHomeDir())) return [];
+  try {
+    const { cronMcpList } = await import('./cron-mcp-client.js');
+    const res = await cronMcpList({
+      ...(brain.projectName ? { projectName: brain.projectName } : {}),
+      limit: MAX_DIGEST_AUTOMATION_ITEMS,
+    });
+    if (res.status !== 'ok') return [];
+    const body = res.body as Record<string, unknown> | unknown[] | null | undefined;
+    const rawItems = Array.isArray(body)
+      ? body
+      : (Array.isArray(body?.items)
+          ? body.items
+          : (Array.isArray(body?.crons)
+              ? body.crons
+              : (Array.isArray(body?.jobs) ? body.jobs : [])));
+    const out: TrackedCronSummary[] = [];
+    for (const item of rawItems) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const obj = item as Record<string, unknown>;
+      const status = typeof obj.status === 'string' ? obj.status : undefined;
+      if (status && status !== 'active' && status !== 'enabled' && status !== 'running') continue;
+      const name = typeof obj.name === 'string' && obj.name.trim()
+        ? obj.name.trim()
+        : (typeof obj.title === 'string' && obj.title.trim() ? obj.title.trim() : '');
+      if (!name) continue;
+      const schedule = typeof obj.cronExpression === 'string' && obj.cronExpression.trim()
+        ? obj.cronExpression.trim()
+        : (typeof obj.schedule === 'string' && obj.schedule.trim() ? obj.schedule.trim() : undefined);
+      out.push({ name, ...(schedule ? { schedule } : {}), ...(status ? { status } : {}) });
+      if (out.length >= MAX_DIGEST_AUTOMATION_ITEMS) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function formatTrackedAutomationSection(input: {
+  pendingCommitments: readonly AdvisoryPendingCommitment[];
+  openPairs: readonly TrackedTaskPairSummary[];
+  activeCrons: readonly TrackedCronSummary[];
+  now: number;
+  extra?: string | null;
+}): string {
+  const parts: string[] = [];
+  const pendingText = formatPendingCommitmentsForDigest(input.pendingCommitments, input.now);
+  if (pendingText) {
+    parts.push(`Pending verbal commitments:\n${pendingText}`);
+  }
+  if (input.openPairs.length > 0) {
+    const pairLines = input.openPairs
+      .slice(0, MAX_DIGEST_AUTOMATION_ITEMS)
+      .map((p) => {
+        const deps = p.dependsOn && p.dependsOn.length > 0 ? `, dependsOn=${p.dependsOn.length}` : '';
+        return `- [${p.status}${deps}] ${p.title}`;
+      })
+      .join('\n');
+    parts.push(`Open task pairs:\n${pairLines}`);
+  }
+  if (input.activeCrons.length > 0) {
+    const cronLines = input.activeCrons
+      .slice(0, MAX_DIGEST_AUTOMATION_ITEMS)
+      .map((c) => `- [${c.status ?? 'active'}${c.schedule ? ` ${c.schedule}` : ''}] ${c.name}`)
+      .join('\n');
+    parts.push(`Active scheduled crons:\n${cronLines}`);
+  }
+  if (input.extra?.trim()) {
+    parts.push(input.extra.trim());
+  }
+  return parts.join('\n\n');
+}
+
 function defaultBroadcastAlert(alert: AdvisoryDriftAlertPayload): void {
   const link = getActiveServerLink();
   if (!link) return;
@@ -508,9 +644,39 @@ function defaultEmitTimeline(
 export class AdvisoryCouncilDriftWatchdog {
   private readonly deps: AdvisoryCouncilDriftWatchdogDeps;
   private readonly inFlight = new Set<string>();
+  private readonly commitmentTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
   constructor(deps: AdvisoryCouncilDriftWatchdogDeps = {}) {
     this.deps = deps;
+  }
+
+  private clearCommitmentTimer(sessionName: string): void {
+    const timer = this.commitmentTimers.get(sessionName);
+    if (!timer) return;
+    clearTimeout(timer);
+    this.commitmentTimers.delete(sessionName);
+  }
+
+  private scheduleCommitmentIdleTimer(sessionName: string, delayMs: number, eventSeq: number): void {
+    this.clearCommitmentTimer(sessionName);
+    const boundedDelay = Math.max(10, delayMs);
+    const timer = setTimeout(() => {
+      this.commitmentTimers.delete(sessionName);
+      void this.evaluateTrigger(sessionName, ADVISORY_DRIFT_TRIGGERS.COMMITMENT_FOLLOWUP, { eventSeq });
+    }, boundedDelay);
+    timer.unref?.();
+    this.commitmentTimers.set(sessionName, timer);
+  }
+
+  dispose(): void {
+    for (const timer of this.commitmentTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.commitmentTimers.clear();
+  }
+
+  hasPendingCommitmentTimer(sessionName: string): boolean {
+    return this.commitmentTimers.has(sessionName);
   }
 
   private store(): DriftWatchdogStateStore {
@@ -574,20 +740,80 @@ export class AdvisoryCouncilDriftWatchdog {
 
   recordSubstantiveTurn(
     sessionName: string,
-    opts?: { source?: string },
+    opts?: { source?: string; assistantText?: string; now?: number },
   ): void {
     if (!sessionName || isAdvisoryCouncilL1Source(opts?.source)) return;
     const lookup = this.deps.getSession ?? getSession;
+    const listAll = this.deps.listSessions ?? (() => listSessions());
     const brain = lookup(sessionName);
     if (!brain || isSubSessionRecord(brain) || brain.role !== 'brain') return;
+
+    const now = opts?.now ?? this.now();
+    const ttlMs = this.deps.commitmentTtlMs ?? ADVISORY_COMMITMENT_DEFAULTS.commitmentTtlMs;
+    const topicShiftTurns = this.deps.commitmentTopicShiftTurns ?? ADVISORY_COMMITMENT_DEFAULTS.commitmentTopicShiftTurns;
+    const idleDelayMs = this.deps.commitmentIdleDelayMs ?? ADVISORY_COMMITMENT_DEFAULTS.commitmentIdleDelayMs;
+
+    const config = getAdvisoryCouncilConfigFromSession(brain);
+    const liveAdvisors = listAll().filter(
+      (s) => s.parentSession === brain.name && s.state !== 'stopped' && isAdvisoryAdvisorSubSession(s),
+    );
+    const orgPred = this.deps.isOrgBound ?? isSessionOrgBound;
+    const commitmentEnabled = isDriftTriggerEnabledForState({
+      mode: config?.driftWatchdogMode ?? ADVISORY_DRIFT_WATCHDOG_DEFAULT_MODE,
+      isOrgBound: orgPred(brain.name, brain),
+      advisorCount: liveAdvisors.length,
+      trigger: ADVISORY_DRIFT_TRIGGERS.COMMITMENT_FOLLOWUP,
+    });
+
     const state = this.getState(sessionName);
     const nextEventSeq = Math.max(state.currentEventSeq ?? 0, state.lastAuditedEventSeq) + 1;
+
+    const agedPending = prunePendingCommitments(state.pendingCommitments, { now, ttlMs }).map((item) => ({
+      ...item,
+      turnsElapsed: item.turnsElapsed + 1,
+    }));
+    const maturedPending = commitmentEnabled
+      ? agedPending.filter((item) => item.turnsElapsed >= topicShiftTurns)
+      : [];
+
+    let nextPending = agedPending;
+    if (commitmentEnabled) {
+      const snippet = extractDeferredCommitmentSnippet(opts?.assistantText);
+      if (snippet) {
+        nextPending = appendPendingCommitment(
+          agedPending,
+          {
+            id: `acmt_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
+            snippet,
+            capturedAt: now,
+            eventSeq: nextEventSeq,
+          },
+          { now, ttlMs },
+        );
+        this.scheduleCommitmentIdleTimer(sessionName, idleDelayMs, nextEventSeq);
+      } else if (nextPending.length === 0) {
+        this.clearCommitmentTimer(sessionName);
+      }
+    } else {
+      this.clearCommitmentTimer(sessionName);
+    }
+
     this.saveState(sessionName, {
       ...state,
       currentEventSeq: nextEventSeq,
       nonL1TurnsSinceLastAudit: state.nonL1TurnsSinceLastAudit + 1,
       consecutiveRetryCount: 0,
+      pendingCommitments: nextPending,
     });
+
+    if (maturedPending.length > 0) {
+      const maturedMaxSeq = Math.max(...maturedPending.map((item) => item.eventSeq));
+      const targetEventSeq = maturedMaxSeq > state.lastAuditedEventSeq ? maturedMaxSeq : nextEventSeq;
+      void this.evaluateTrigger(sessionName, ADVISORY_DRIFT_TRIGGERS.COMMITMENT_FOLLOWUP, {
+        eventSeq: targetEventSeq,
+        now,
+      });
+    }
   }
 
   /** Reset consecutive failure streak on a valid non-L1 tool success without counting a substantive turn. */
@@ -704,19 +930,20 @@ export class AdvisoryCouncilDriftWatchdog {
       return { triggered: false, reason: 'not_main_session' };
     }
 
-    // Guard 1: Effective state enabled + >=1 idle advisor available.
+    // Guard 1: Effective state enabled for this trigger + >=1 idle advisor available.
     const config = getAdvisoryCouncilConfigFromSession(brain);
     const allSessions = listAll();
     const liveAdvisors = allSessions.filter(
       (s) => s.parentSession === brain.name && s.state !== 'stopped' && isAdvisoryAdvisorSubSession(s),
     );
     const orgPred = this.deps.isOrgBound ?? isSessionOrgBound;
-    const effective = resolveDriftWatchdogEffectiveState({
+    const triggerEnabled = isDriftTriggerEnabledForState({
       mode: config?.driftWatchdogMode ?? ADVISORY_DRIFT_WATCHDOG_DEFAULT_MODE,
       isOrgBound: orgPred(brain.name, brain),
       advisorCount: liveAdvisors.length,
+      trigger,
     });
-    if (!effective.enabled) {
+    if (!triggerEnabled) {
       return { triggered: false, reason: 'disabled' };
     }
     const advisor = selectLightweightDriftAdvisor(brain, allSessions);
@@ -725,7 +952,13 @@ export class AdvisoryCouncilDriftWatchdog {
     }
 
     const now = opts?.now ?? this.now();
+    const ttlMs = this.deps.commitmentTtlMs ?? ADVISORY_COMMITMENT_DEFAULTS.commitmentTtlMs;
     const state = this.getState(cleanSession);
+    const alivePending = prunePendingCommitments(state.pendingCommitments, { now, ttlMs });
+    if (trigger === ADVISORY_DRIFT_TRIGGERS.COMMITMENT_FOLLOWUP && alivePending.length === 0) {
+      this.clearCommitmentTimer(cleanSession);
+      return { triggered: false, reason: 'no_pending_commitments' };
+    }
 
     // Guard 2: 15-minute live human activity suppression.
     if (
@@ -740,7 +973,7 @@ export class AdvisoryCouncilDriftWatchdog {
       return { triggered: false, reason: 'pending_alert_exists' };
     }
 
-    // Guard 4: Monotonic event cursor + cooldown (30m AND 6 non-L1 turns; retry_loop >=3 bypasses 6-turn minimum).
+    // Guard 4: Monotonic event cursor + cooldown (30m AND 6 non-L1 turns; retry_loop >=3 and commitment_followup bypass 6-turn minimum).
     const latestEventSeq = opts?.eventSeq !== undefined
       ? opts.eventSeq
       : this.deps.getLatestEventSeq
@@ -757,6 +990,7 @@ export class AdvisoryCouncilDriftWatchdog {
     }
     if (
       trigger !== ADVISORY_DRIFT_TRIGGERS.RETRY_LOOP
+      && trigger !== ADVISORY_DRIFT_TRIGGERS.COMMITMENT_FOLLOWUP
       && state.nonL1TurnsSinceLastAudit < ADVISORY_DRIFT_DEFAULTS.minTurns
     ) {
       return { triggered: false, reason: 'min_turns_not_met' };
@@ -771,11 +1005,30 @@ export class AdvisoryCouncilDriftWatchdog {
     try {
       const readCtx = this.deps.readDigestContext ?? defaultReadDigestContext;
       const digestCtx = await readCtx(cleanSession, brain);
+      let trackedCommitments: string | null = null;
+      if (this.deps.readTrackedCommitments) {
+        trackedCommitments = await this.deps.readTrackedCommitments(cleanSession, brain, alivePending);
+      } else {
+        const listPairs = this.deps.listOpenTaskPairs ?? defaultListOpenTaskPairs;
+        const listCrons = this.deps.listActiveCrons ?? defaultListActiveCrons;
+        const [openPairs, activeCrons] = await Promise.all([
+          Promise.resolve(listPairs(brain)).catch(() => []),
+          Promise.resolve(listCrons(brain)).catch(() => []),
+        ]);
+        trackedCommitments = formatTrackedAutomationSection({
+          pendingCommitments: alivePending,
+          openPairs,
+          activeCrons,
+          now,
+          extra: digestCtx.trackedCommitments,
+        });
+      }
       const digest = buildBoundedDriftDigest({
         sessionName: cleanSession,
         trigger,
         summary: digestCtx.summary,
         activeRules: digestCtx.activeRules,
+        trackedCommitments,
         recentTurns: digestCtx.recentTurns,
         maxBytes: ADVISORY_DRIFT_DEFAULTS.maxInputBytes,
         maxRecentTurns: ADVISORY_DRIFT_DEFAULTS.maxRecentTurns,
@@ -796,6 +1049,20 @@ export class AdvisoryCouncilDriftWatchdog {
       const verdict = parseDriftWatchdogVerdict(rawReply);
       const refreshed = this.getState(cleanSession);
       const nextCursor = Math.max(refreshed.lastAuditedEventSeq, latestEventSeq);
+      const shouldPruneCommitments =
+        verdict.kind === 'silent_ok'
+        || verdict.driftClass === ADVISORY_DRIFT_CLASSES.MISSED_COMMITMENT;
+      const nextPendingCommitments = shouldPruneCommitments
+        ? prunePendingCommitments(refreshed.pendingCommitments, {
+            now,
+            ttlMs,
+            auditedEventSeq: nextCursor,
+          })
+        : prunePendingCommitments(refreshed.pendingCommitments, { now, ttlMs });
+      if (nextPendingCommitments.length === 0) {
+        this.clearCommitmentTimer(cleanSession);
+      }
+
       const nextBase: AdvisoryDriftWatchdogState = {
         ...refreshed,
         lastAuditedEventSeq: nextCursor,
@@ -803,6 +1070,7 @@ export class AdvisoryCouncilDriftWatchdog {
         lastAuditedAt: now,
         nonL1TurnsSinceLastAudit: 0,
         consecutiveRetryCount: 0,
+        pendingCommitments: nextPendingCommitments,
       };
 
       if (verdict.kind === 'silent_ok') {
@@ -913,12 +1181,18 @@ export class AdvisoryCouncilDriftWatchdog {
             acknowledgedAt: now,
             createdAt: now,
           };
+      const ttlMs = this.deps.commitmentTtlMs ?? ADVISORY_COMMITMENT_DEFAULTS.commitmentTtlMs;
+      const remainingPending = prunePendingCommitments(state.pendingCommitments, { now, ttlMs });
+      if (remainingPending.length === 0) {
+        this.clearCommitmentTimer(cleanSession);
+      }
       this.saveState(cleanSession, {
         ...state,
         pendingAlertId: null,
         pendingAlertClass: null,
         unresolvedRepeatCount: 0,
         pendingAlertPayload: ackedAlert,
+        pendingCommitments: remainingPending,
       });
       const emitFn = this.deps.emitTimeline ?? defaultEmitTimeline;
       emitFn(
@@ -947,6 +1221,7 @@ export class AdvisoryCouncilDriftWatchdog {
 export const defaultAdvisoryCouncilDriftWatchdog = new AdvisoryCouncilDriftWatchdog();
 
 export function __resetAdvisoryCouncilDriftWatchdogForTests(): void {
+  defaultAdvisoryCouncilDriftWatchdog.dispose();
   orgUnitBindingPredicate = null;
   memoryFallbackStates.clear();
   if (sqliteDb) {

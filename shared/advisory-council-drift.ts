@@ -7,6 +7,10 @@
  * source/protocol identifiers carry `council_l1`.
  */
 
+import type { AdvisoryPendingCommitment } from './advisory-council-commitments.js';
+
+export type { AdvisoryPendingCommitment };
+
 export const ADVISORY_COUNCIL_DRIFT_TIMELINE_EVENT = 'advisory_council.drift_alert' as const;
 export const ADVISORY_COUNCIL_L1_SOURCE = 'council_l1' as const;
 export const ADVISORY_DRIFT_SILENT_OK = 'SILENT_OK' as const;
@@ -46,6 +50,7 @@ export const ADVISORY_DRIFT_CLASSES = Object.freeze({
   REDLINE_VIOLATION: 'redline_violation',
   RETRY_LOOP: 'retry_loop',
   SCOPE_CREEP: 'scope_creep',
+  MISSED_COMMITMENT: 'missed_commitment',
 } as const);
 export type AdvisoryDriftClass =
   (typeof ADVISORY_DRIFT_CLASSES)[keyof typeof ADVISORY_DRIFT_CLASSES];
@@ -54,12 +59,14 @@ export const ADVISORY_DRIFT_CLASS_LIST: readonly AdvisoryDriftClass[] = Object.f
   ADVISORY_DRIFT_CLASSES.REDLINE_VIOLATION,
   ADVISORY_DRIFT_CLASSES.RETRY_LOOP,
   ADVISORY_DRIFT_CLASSES.SCOPE_CREEP,
+  ADVISORY_DRIFT_CLASSES.MISSED_COMMITMENT,
 ]);
 
 export const ADVISORY_DRIFT_TRIGGERS = Object.freeze({
   COMPACTION: 'compaction',
   MILESTONE: 'milestone',
   RETRY_LOOP: 'retry_loop',
+  COMMITMENT_FOLLOWUP: 'commitment_followup',
 } as const);
 export type AdvisoryDriftTrigger =
   (typeof ADVISORY_DRIFT_TRIGGERS)[keyof typeof ADVISORY_DRIFT_TRIGGERS];
@@ -104,6 +111,7 @@ export interface AdvisoryDriftWatchdogState {
   pendingAlertPayload?: AdvisoryDriftAlertPayload | null;
   recentFailureKeys?: string[];
   seenEventKeys?: string[];
+  pendingCommitments?: AdvisoryPendingCommitment[];
 }
 
 export interface AdvisoryDriftTurnEntry {
@@ -117,6 +125,7 @@ export interface AdvisoryDriftDigestInput {
   trigger: AdvisoryDriftTrigger;
   summary?: string | null;
   activeRules?: string | null;
+  trackedCommitments?: string | null;
   recentTurns?: readonly AdvisoryDriftTurnEntry[];
   maxBytes?: number;
   maxRecentTurns?: number;
@@ -170,7 +179,8 @@ export function isAdvisoryDriftClass(value: unknown): value is AdvisoryDriftClas
 export function isAdvisoryDriftTrigger(value: unknown): value is AdvisoryDriftTrigger {
   return value === ADVISORY_DRIFT_TRIGGERS.COMPACTION
     || value === ADVISORY_DRIFT_TRIGGERS.MILESTONE
-    || value === ADVISORY_DRIFT_TRIGGERS.RETRY_LOOP;
+    || value === ADVISORY_DRIFT_TRIGGERS.RETRY_LOOP
+    || value === ADVISORY_DRIFT_TRIGGERS.COMMITMENT_FOLLOWUP;
 }
 
 export function isAdvisoryCouncilL1Source(source: unknown): boolean {
@@ -223,6 +233,32 @@ export function resolveDriftWatchdogEffectiveState(params: {
   return { enabled: true, source: ADVISORY_DRIFT_WATCHDOG_SOURCES.ORG_DEFAULT_ON };
 }
 
+/**
+ * Determine whether a specific watchdog trigger is permitted to run.
+ * - `mode === 'off'` or `advisorCount === 0`: always disabled.
+ * - `mode === 'on'` or (`mode === 'auto'` && `isOrgBound`): all triggers enabled.
+ * - `mode === 'auto'` && `!isOrgBound` (personal): ONLY `commitment_followup` enabled
+ *   when advisors exist, avoiding background LLM calls on ordinary turns.
+ */
+export function isDriftTriggerEnabledForState(params: {
+  mode?: AdvisoryDriftWatchdogMode | null;
+  isOrgBound?: boolean;
+  advisorCount?: number;
+  trigger: AdvisoryDriftTrigger;
+}): boolean {
+  const mode: AdvisoryDriftWatchdogMode = isAdvisoryDriftWatchdogMode(params.mode)
+    ? params.mode
+    : ADVISORY_DRIFT_WATCHDOG_DEFAULT_MODE;
+  const hasAdvisors = params.advisorCount === undefined ? true : params.advisorCount > 0;
+  if (mode === ADVISORY_DRIFT_WATCHDOG_MODES.OFF || !hasAdvisors) {
+    return false;
+  }
+  if (mode === ADVISORY_DRIFT_WATCHDOG_MODES.ON || Boolean(params.isOrgBound)) {
+    return true;
+  }
+  return params.trigger === ADVISORY_DRIFT_TRIGGERS.COMMITMENT_FOLLOWUP;
+}
+
 export function advisoryDriftAlertTimelineEventId(alertId: string): string {
   return `advisory-drift:${alertId.trim()}`;
 }
@@ -241,6 +277,7 @@ export function createEmptyDriftWatchdogState(): AdvisoryDriftWatchdogState {
     pendingAlertPayload: null,
     recentFailureKeys: [],
     seenEventKeys: [],
+    pendingCommitments: [],
   };
 }
 
@@ -273,10 +310,12 @@ export function buildBoundedDriftDigest(input: AdvisoryDriftDigestInput): string
     remaining = Math.max(0, remaining - utf8ByteLength(block));
   };
 
-  // Reserve balanced budgets across rules, summary, and recent text turns.
-  const rulesBudget = Math.floor(maxBytes * 0.25);
-  const summaryBudget = Math.floor(maxBytes * 0.3);
+  // Reserve balanced budgets across rules, tracked commitments, summary, and recent text turns.
+  const rulesBudget = Math.floor(maxBytes * 0.22);
+  const commitmentsBudget = Math.floor(maxBytes * 0.2);
+  const summaryBudget = Math.floor(maxBytes * 0.28);
   addSection('Active Rules', input.activeRules ?? '', rulesBudget);
+  addSection('Tracked Commitments & Active Automation', input.trackedCommitments ?? '', commitmentsBudget);
   addSection('Session Summary', input.summary ?? '', summaryBudget);
 
   const turns = (input.recentTurns ?? []).slice(-maxTurns).filter((t) => typeof t.text === 'string' && t.text.trim().length > 0);
@@ -362,7 +401,7 @@ export function parseDriftWatchdogVerdict(raw: string | null | undefined): Parse
     if (fencedJson) return fencedJson;
   }
 
-  const markerMatch = /DRIFT_ALERT\s+(goal_drift|redline_violation|retry_loop|scope_creep)\s*[:\-]\s*(.+)/is.exec(trimmed);
+  const markerMatch = /DRIFT_ALERT\s+(goal_drift|redline_violation|retry_loop|scope_creep|missed_commitment)\s*[:\-]\s*(.+)/is.exec(trimmed);
   if (markerMatch && isAdvisoryDriftClass(markerMatch[1]) && markerMatch[2]?.trim()) {
     return {
       kind: 'alert',
@@ -431,10 +470,11 @@ export function hasRenderableDriftAlertPayload(
 export function buildDriftWatchdogPrompt(digest: string): string {
   return [
     'You are performing a silent background drift check for a main session.',
-    'Review the bounded digest below against the stated rules and recent progress.',
+    'Review the bounded digest below against the stated rules, tracked commitments, active automation, and recent progress.',
     `If everything is aligned and no material issue exists, reply with the exact single token: ${ADVISORY_DRIFT_SILENT_OK}`,
-    'Only if there is concrete, substantive drift (goal_drift, redline_violation, retry_loop, or scope_creep), reply with strict JSON ONLY:',
-    '{"driftClass":"goal_drift|redline_violation|retry_loop|scope_creep","summary":"concise <=240 char reason"}',
+    `For deferred commitments in "Tracked Commitments & Active Automation": if the promised action is already completed, already tracked by an open task pair (including dependsOn) or an active scheduled cron/timer, or still legitimately within its stated waiting window, reply ${ADVISORY_DRIFT_SILENT_OK}. Only report missed_commitment when genuinely forgotten and untracked.`,
+    'Only if there is concrete, substantive drift (goal_drift, redline_violation, retry_loop, scope_creep, or missed_commitment), reply with strict JSON ONLY:',
+    '{"driftClass":"goal_drift|redline_violation|retry_loop|scope_creep|missed_commitment","summary":"concise <=240 char reason"}',
     'Do not edit files, do not run destructive actions, and do not add commentary.',
     '',
     digest,
@@ -442,5 +482,8 @@ export function buildDriftWatchdogPrompt(digest: string): string {
 }
 
 export function buildDriftBrainInterruptMessage(alert: AdvisoryDriftAlertPayload): string {
+  if (alert.driftClass === ADVISORY_DRIFT_CLASSES.MISSED_COMMITMENT) {
+    return `[Background Reminder · ${alert.driftClass}] ${alert.summary} Verify whether this deferred commitment is already done; if not, execute it now or track it explicitly via pair_create(dependsOn) or cron_create_self so it is not dropped again.`;
+  }
   return `[Background Drift Check · ${alert.driftClass}] ${alert.summary}`;
 }

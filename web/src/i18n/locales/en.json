@@ -9064,7 +9064,8 @@
         "goal_drift": "Goal drift",
         "redline_violation": "Rule violation",
         "retry_loop": "Retry loop",
-        "scope_creep": "Scope creep"
+        "scope_creep": "Scope creep",
+        "missed_commitment": "Missed commitment"
       }
     },
     "errors": {

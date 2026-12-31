@@ -9064,7 +9064,8 @@
         "goal_drift": "目標からの逸脱",
         "redline_violation": "ルール違反",
         "retry_loop": "繰り返しリトライ",
-        "scope_creep": "スコープ拡大"
+        "scope_creep": "スコープ拡大",
+        "missed_commitment": "対応漏れ"
       }
     },
     "errors": {

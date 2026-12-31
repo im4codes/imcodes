@@ -801,6 +801,7 @@ export function buildAdvisorRoleIdentity(input: {
     '## Operating Discipline',
     ...(input.roleGuidance ? [`- ${input.roleGuidance}`] : []),
     '- You have full inspection and verification tools (not read-only sandboxed); verify claims against first-hand files, logs, tests, and state before voting.',
+    '- When reviewing the main session, flag genuinely forgotten and untracked verbal deferred promises as `missed_commitment`, but stay `SILENT_OK` if already completed, within its stated waiting window, or tracked by an open task pair or active scheduled job.',
     '- Do NOT edit tracked product branches, push commits, or dispatch Task Pairs unless explicitly instructed by the owner or parent Brain.',
     '- During council blind votes, cast independently via `quick_collab_vote(action="cast", ...)` in one round with a concise substantive rationale (<=240 chars) citing evidence and key risk/trade-off. Do not reveal your option in chat text before close.',
   ];

@@ -3,9 +3,14 @@ import {
   ADVISORY_DRIFT_CLASSES,
   ADVISORY_DRIFT_DEFAULTS,
   ADVISORY_DRIFT_SILENT_OK,
+  ADVISORY_DRIFT_TRIGGERS,
   ADVISORY_DRIFT_WATCHDOG_MODES,
   ADVISORY_DRIFT_WATCHDOG_SOURCES,
   buildBoundedDriftDigest,
+  buildDriftBrainInterruptMessage,
+  buildDriftWatchdogPrompt,
+  isAdvisoryDriftTrigger,
+  isDriftTriggerEnabledForState,
   parseDriftWatchdogVerdict,
   resolveAdvisoryCouncilDriftWatchdogMode,
   resolveDriftWatchdogEffectiveState,
@@ -147,5 +152,70 @@ describe('shared/advisory-council-drift', () => {
       driftClass: 'retry_loop',
       summary: 'Same failing command repeated',
     });
+
+    const parsedMissedJson = parseDriftWatchdogVerdict(JSON.stringify({
+      driftClass: ADVISORY_DRIFT_CLASSES.MISSED_COMMITMENT,
+      summary: 'Promised to rerun CI after freeze lifted.',
+    }));
+    expect(parsedMissedJson).toEqual({
+      kind: 'alert',
+      driftClass: 'missed_commitment',
+      summary: 'Promised to rerun CI after freeze lifted.',
+    });
+
+    const parsedMissedMarker = parseDriftWatchdogVerdict('DRIFT_ALERT missed_commitment: Forgot deferred merge');
+    expect(parsedMissedMarker).toEqual({
+      kind: 'alert',
+      driftClass: 'missed_commitment',
+      summary: 'Forgot deferred merge',
+    });
+  });
+
+  it('supports commitment_followup gating, bounded trackedCommitments digest, prompt guard, and actionable Brain reminder', () => {
+    expect(isAdvisoryDriftTrigger(ADVISORY_DRIFT_TRIGGERS.COMMITMENT_FOLLOWUP)).toBe(true);
+
+    // Personal + auto enables ONLY commitment_followup when advisors exist.
+    expect(isDriftTriggerEnabledForState({ mode: 'auto', isOrgBound: false, advisorCount: 1, trigger: 'commitment_followup' })).toBe(true);
+    expect(isDriftTriggerEnabledForState({ mode: 'auto', isOrgBound: false, advisorCount: 1, trigger: 'milestone' })).toBe(false);
+    expect(isDriftTriggerEnabledForState({ mode: 'auto', isOrgBound: false, advisorCount: 1, trigger: 'compaction' })).toBe(false);
+    expect(isDriftTriggerEnabledForState({ mode: 'auto', isOrgBound: false, advisorCount: 0, trigger: 'commitment_followup' })).toBe(false);
+
+    // Off disables everything including commitment_followup.
+    expect(isDriftTriggerEnabledForState({ mode: 'off', isOrgBound: true, advisorCount: 2, trigger: 'commitment_followup' })).toBe(false);
+
+    // On and org + auto enable all triggers.
+    expect(isDriftTriggerEnabledForState({ mode: 'on', isOrgBound: false, advisorCount: 1, trigger: 'milestone' })).toBe(true);
+    expect(isDriftTriggerEnabledForState({ mode: 'auto', isOrgBound: true, advisorCount: 1, trigger: 'compaction' })).toBe(true);
+
+    const hugeCommitments = '承诺：等 CI 绿了我就合入分支🚀'.repeat(400);
+    const digest = buildBoundedDriftDigest({
+      sessionName: 'deck_app_brain',
+      trigger: 'commitment_followup',
+      activeRules: '红线规则'.repeat(300),
+      trackedCommitments: hugeCommitments,
+      summary: '会话摘要'.repeat(300),
+      recentTurns: Array.from({ length: 10 }, (_, i) => ({ role: 'assistant', text: `reply-${i} ` + '内容'.repeat(200) })),
+    });
+    expect(digest).toContain('## Tracked Commitments & Active Automation');
+    expect(utf8ByteLength(digest)).toBeLessThanOrEqual(ADVISORY_DRIFT_DEFAULTS.maxInputBytes);
+    const loneSurrogate = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+    expect(loneSurrogate.test(digest)).toBe(false);
+
+    const prompt = buildDriftWatchdogPrompt(digest);
+    expect(prompt).toContain('missed_commitment');
+    expect(prompt).toContain('SILENT_OK');
+    expect(prompt).toContain('open task pair');
+
+    const reminder = buildDriftBrainInterruptMessage({
+      alertId: 'adrift_mc1',
+      sessionName: 'deck_app_brain',
+      driftClass: 'missed_commitment',
+      summary: 'Forgot to merge after CI turned green.',
+      trigger: 'commitment_followup',
+      createdAt: 1000,
+    });
+    expect(reminder).toContain('missed_commitment');
+    expect(reminder).toContain('pair_create(dependsOn)');
+    expect(reminder).toContain('cron_create_self');
   });
 });

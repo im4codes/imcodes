@@ -107,6 +107,37 @@ describe('AdvisoryCouncilDriftAlertPill & Phase 2 locale/CSS guards', () => {
     expect(setItemSpy).not.toHaveBeenCalled();
   });
 
+  it('renders and acknowledges missed_commitment alerts cleanly', async () => {
+    const alert = makeAlert({
+      alertId: 'adrift_mc',
+      driftClass: 'missed_commitment',
+      trigger: 'commitment_followup',
+      summary: 'Deferred merge was never scheduled or executed.',
+    });
+    ackMock.mockResolvedValue({
+      ok: true,
+      alert: { ...alert, acknowledged: true, acknowledgedAt: 4000 },
+    });
+
+    const { getByTestId } = render(
+      <AdvisoryCouncilDriftAlertPill
+        eventId="advisory-drift:adrift_mc"
+        initialAlert={alert}
+        serverId="srv_1"
+      />,
+    );
+
+    expect(getByTestId('advisory-council-drift-pill-btn').textContent).toContain('advisoryCouncil.driftAlert.classes.missed_commitment');
+    fireEvent.click(getByTestId('advisory-council-drift-pill-btn'));
+    expect(getByTestId('advisory-council-drift-summary').textContent).toBe(alert.summary);
+
+    fireEvent.click(getByTestId('advisory-council-drift-ack-btn'));
+    await waitFor(() => expect(ackMock).toHaveBeenCalledWith('srv_1', 'adrift_mc', 'deck_app_brain', undefined));
+    await waitFor(() => {
+      expect(getByTestId('advisory-council-drift-pill').className).toContain('is-acked');
+    });
+  });
+
   it('ships complete 7-locale drift copy with ZERO L0/L1/L2 jargon and ZERO 副脑 wording', () => {
     const locales = ['en', 'zh-CN', 'zh-TW', 'es', 'ru', 'ja', 'ko'];
     const flattenValues = (obj: unknown): string[] => {
@@ -121,9 +152,10 @@ describe('AdvisoryCouncilDriftAlertPill & Phase 2 locale/CSS guards', () => {
       ) as { advisoryCouncil?: { driftWatchdog?: unknown; driftAlert?: unknown } };
 
       const dw = json.advisoryCouncil?.driftWatchdog;
-      const da = json.advisoryCouncil?.driftAlert;
+      const da = json.advisoryCouncil?.driftAlert as { classes?: Record<string, string> } | undefined;
       expect(dw, `${loc} missing driftWatchdog`).toBeTruthy();
       expect(da, `${loc} missing driftAlert`).toBeTruthy();
+      expect(da?.classes?.missed_commitment, `${loc} missing missed_commitment class label`).toBeTruthy();
 
       const allStrings = [...flattenValues(dw), ...flattenValues(da)];
       for (const s of allStrings) {

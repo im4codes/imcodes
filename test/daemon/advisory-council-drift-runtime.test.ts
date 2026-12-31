@@ -474,4 +474,26 @@ describe('advisory council drift runtime & milestone hooks', () => {
     expect(compactions.length).toBeGreaterThanOrEqual(3);
     expect(compactions[2]?.source).toBeUndefined();
   });
+
+  it('forwards completed assistantText to onSubstantiveTurn hook', async () => {
+    const fake = makeFakeProvider();
+    const rt = makeRuntime(fake.provider);
+    await rt.initialize({ sessionName: 'deck_app_brain', cwd: '/tmp', agentType: 'claude-code-sdk' });
+
+    const seen: Array<{ source?: string; assistantText?: string }> = [];
+    setAdvisoryCouncilDriftRuntimeHooks({
+      onSubstantiveTurn: (_k, opts) => { seen.push(opts ?? {}); },
+    });
+
+    rt.send('Check status', 'm_assist_text');
+    await vi.waitFor(() => expect(fake.provider.send).toHaveBeenCalledTimes(1));
+    fake.emitComplete({
+      id: 'r_assist_text',
+      role: 'assistant',
+      content: '等 CI 绿了我就合入 dev。',
+      ts: Date.now(),
+    } as AgentMessage);
+
+    expect(seen).toEqual([{ assistantText: '等 CI 绿了我就合入 dev。' }]);
+  });
 });

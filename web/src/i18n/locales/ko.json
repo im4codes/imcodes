@@ -9064,7 +9064,8 @@
         "goal_drift": "목표 이탈",
         "redline_violation": "규칙 위반",
         "retry_loop": "반복 재시도",
-        "scope_creep": "범위 확장"
+        "scope_creep": "범위 확장",
+        "missed_commitment": "누락된 약속"
       }
     },
     "errors": {

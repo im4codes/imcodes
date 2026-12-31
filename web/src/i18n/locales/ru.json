@@ -9064,7 +9064,8 @@
         "goal_drift": "Отклонение от цели",
         "redline_violation": "Нарушение правил",
         "retry_loop": "Цикл повторов",
-        "scope_creep": "Расширение объёма"
+        "scope_creep": "Расширение объёма",
+        "missed_commitment": "Пропущенное обещание"
       }
     },
     "errors": {
