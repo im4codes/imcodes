@@ -51,6 +51,12 @@ import {
   type ActiveVoiceServiceInfo,
 } from '../voice-recognition-backend.js';
 import { VoiceOverlay } from './VoiceOverlay.js';
+import {
+  createInlineVoiceHudLevelChannel,
+  InlineVoiceHud,
+  usePcAppVoiceHudMount,
+  type InlineVoiceHudLevelChannel,
+} from './InlineVoiceHud.js';
 import { hasNativeProPlugin, polishTranscriptViaNativePro, triggerNativeProHapticSignature } from '../pro-extension.js';
 import {
   encodeVoiceHotwordProjectKey,
@@ -4507,65 +4513,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const inlineVoiceServiceLabel = inlineVoiceActive
     ? formatActiveVoiceServiceLabel(activeVoiceService, t, isIosVoiceRuntime)
     : '';
-  const [voiceHudMount, setVoiceHudMount] = useState<{ root: HTMLElement; mode: string } | null>(null);
-  useEffect(() => {
-    if (!inlineVoiceActive && !voiceModelLoading) {
-      setVoiceHudMount(null);
-      return;
-    }
-    if (typeof document === 'undefined' || !document.body) {
-      setVoiceHudMount(null);
-      return;
-    }
-
-    let currentRoot: HTMLElement | null = null;
-    let attrObserver: MutationObserver | null = null;
-
-    const readVisibleHud = (): { root: HTMLElement; mode: string } | null => {
-      const el = document.getElementById('imcodes-voice-hud-root');
-      if (!el) return null;
-      const mode = el.getAttribute('data-mode') ?? '';
-      if (mode === 'hidden' || el.style.display === 'none') return null;
-      return { root: el, mode };
-    };
-
-    const syncHudMount = () => {
-      const el = document.getElementById('imcodes-voice-hud-root');
-      if (el !== currentRoot) {
-        attrObserver?.disconnect();
-        attrObserver = null;
-        currentRoot = el;
-        if (currentRoot && typeof MutationObserver !== 'undefined') {
-          attrObserver = new MutationObserver(() => {
-            syncHudMount();
-          });
-          attrObserver.observe(currentRoot, {
-            attributes: true,
-            attributeFilter: ['data-mode', 'style'],
-          });
-        }
-      }
-      const next = readVisibleHud();
-      setVoiceHudMount((prev) => {
-        if (prev?.root === next?.root && prev?.mode === next?.mode) return prev;
-        return next;
-      });
-    };
-
-    syncHudMount();
-    const bodyObserver = typeof MutationObserver !== 'undefined'
-      ? new MutationObserver(() => {
-          syncHudMount();
-        })
-      : null;
-    bodyObserver?.observe(document.body, { childList: true });
-
-    return () => {
-      bodyObserver?.disconnect();
-      attrObserver?.disconnect();
-      setVoiceHudMount(null);
-    };
-  }, [inlineVoiceActive, voiceModelLoading]);
+  const voiceHudMount = usePcAppVoiceHudMount(inlineVoiceActive || voiceModelLoading);
+  const inlineVoiceHudLevelRef = useRef<InlineVoiceHudLevelChannel | null>(null);
+  if (!inlineVoiceHudLevelRef.current) {
+    inlineVoiceHudLevelRef.current = createInlineVoiceHudLevelChannel();
+  }
   const voiceHoldServiceLabel = voiceHoldHudActive
     ? formatActiveVoiceServiceLabel(activeOrHoldVoiceService, t, isIosVoiceRuntime)
     : '';
@@ -11578,6 +11530,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       setInlineVoiceRecognizing(false);
       setInlineVoiceLevel(0);
       setVoiceModelLoading(false);
+      inlineVoiceHudLevelRef.current?.reset();
     }
     if (wasActive) {
       setVoiceInputAudioLevelHandler(null);
@@ -12071,6 +12024,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     setInlineVoiceRecognizing(false);
     setInlineVoiceLevel(0);
     setVoiceModelLoading(false);
+    inlineVoiceHudLevelRef.current?.reset();
     setVoiceInputAudioLevelHandler(null);
     setVoiceInputModelLoadingHandler(null);
     // Detach the robot badge without rewriting root text so browser-inserted edits stay intact.
@@ -12154,6 +12108,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     setInlineVoiceRecognizing(false);
     setInlineVoiceLevel(0);
     setVoiceModelLoading(false);
+    inlineVoiceHudLevelRef.current?.reset();
     setInlineVoicePermissionTarget(null);
     readVoiceInputMethod<(opts?: { keepIfPrimed?: boolean }) => void>('markVoicePressTimestamp')?.({ keepIfPrimed: true });
     primeVoiceInputGesture({
@@ -12164,11 +12119,15 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
     setVoiceInputModelLoadingHandler((loading) => {
       if (!mountedRef.current || inlineVoiceTokenRef.current !== token || !inlineVoiceActiveRef.current) return;
+      if (loading) {
+        inlineVoiceHudLevelRef.current?.reset();
+      }
       setVoiceModelLoading(loading);
     });
 
     setVoiceInputAudioLevelHandler((rawLevel) => {
       if (!mountedRef.current || inlineVoiceTokenRef.current !== token || !inlineVoiceActiveRef.current) return;
+      inlineVoiceHudLevelRef.current?.push(rawLevel);
       setInlineVoiceLevel(clampVoiceRobotLevel(rawLevel));
     });
 
@@ -18814,7 +18773,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           </div>
         ) : null;
         const showLoadingChip = voiceModelLoading && voiceHudMount?.mode !== 'loading';
-        const showFallbackOverlay = (!voiceHudMount && Boolean(serviceChip)) || showLoadingChip;
+        // When PC App's `#imcodes-voice-hud-root` is absent (Official / remote / browser
+        // inline voice), render the unified bottom voice bar + 16-bar waveform directly
+        // inside `.controls-wrapper` unless VoiceHoldHud or modal VoiceOverlay owns the UI.
+        const inlineHudMode = (!voiceHudMount && !voiceHoldHudActive && !voiceOpen)
+          ? (voiceModelLoading ? 'loading' : (inlineVoiceActive ? 'listening' : 'hidden'))
+          : 'hidden';
         // `#imcodes-voice-hud-root` carries `aria-hidden="true"` in PC App, so keep an
         // accessible zero-height status inside `.controls-wrapper` whenever the model
         // badge is portaled into the HUD or the HUD suppresses the visual loading chip.
@@ -18839,21 +18803,25 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 {srStatusParts.join(' · ')}
               </div>
             )}
-            {showFallbackOverlay && (
+            {voiceHudMount && showLoadingChip && (
               <div class="voice-inline-chips">
-                {!voiceHudMount && serviceChip}
-                {showLoadingChip && (
-                  <div
-                    data-testid="voice-model-loading-chip"
-                    class="voice-model-loading-chip"
-                    role="status"
-                    aria-live="polite"
-                  >
-                    <span class="voice-model-loading-dot" aria-hidden="true" />
-                    <span>{t('voice.loading_model')}</span>
-                  </div>
-                )}
+                <div
+                  data-testid="voice-model-loading-chip"
+                  class="voice-model-loading-chip"
+                  role="status"
+                  aria-live="polite"
+                >
+                  <span class="voice-model-loading-dot" aria-hidden="true" />
+                  <span>{t('voice.loading_model')}</span>
+                </div>
               </div>
+            )}
+            {inlineHudMode !== 'hidden' && (
+              <InlineVoiceHud
+                mode={inlineHudMode}
+                serviceChip={serviceChip}
+                levelChannel={inlineVoiceHudLevelRef.current}
+              />
             )}
           </>
         );

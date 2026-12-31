@@ -1,3 +1,4 @@
+import { createPortal } from 'preact/compat';
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import { PREF_KEY_AUTO_DICTATE_ON_FOCUS } from '../constants/prefs.js';
@@ -12,6 +13,17 @@ import {
   type InlineVoiceSnapshot,
 } from '../util/inline-voice-target.js';
 import { VoiceMicIcon } from './ActionIcons.js';
+import {
+  createInlineVoiceHudLevelChannel,
+  InlineVoiceHud,
+  usePcAppVoiceHudMount,
+  type InlineVoiceHudLevelChannel,
+} from './InlineVoiceHud.js';
+import {
+  formatActiveVoiceServiceLabel,
+  isIosNativePlatform,
+  type ActiveVoiceServiceInfo,
+} from '../voice-recognition-backend.js';
 import * as VoiceInput from './VoiceInput.js';
 
 const INLINE_BTN_SIZE = 28;
@@ -154,8 +166,14 @@ export function GlobalInlineVoiceController() {
   const [status, setStatus] = useState<VoiceStatus>('idle');
   const [level, setLevel] = useState(0);
   const [modelLoading, setModelLoading] = useState(false);
+  const [activeService, setActiveService] = useState<ActiveVoiceServiceInfo | null>(null);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [autoDictateEnabled, setAutoDictateEnabled] = useState(false);
+  const voiceHudMount = usePcAppVoiceHudMount(status === 'listening' || modelLoading);
+  const hudLevelChannelRef = useRef<InlineVoiceHudLevelChannel | null>(null);
+  if (!hudLevelChannelRef.current) {
+    hudLevelChannelRef.current = createInlineVoiceHudLevelChannel();
+  }
 
   const btnRef = useRef<HTMLButtonElement | null>(null);
   const mountedRef = useRef(true);
@@ -208,6 +226,8 @@ export function GlobalInlineVoiceController() {
     setStatus('idle');
     setLevel(0);
     setModelLoading(false);
+    setActiveService(null);
+    hudLevelChannelRef.current?.reset();
   }, []);
 
   const showError = useCallback((msg: string) => {
@@ -353,6 +373,7 @@ export function GlobalInlineVoiceController() {
 
     clearErrorTimer();
     setErrorText(null);
+    setActiveService(VoiceInput.getActiveVoiceService());
 
     const token = ++sessionTokenRef.current;
     const session: ActiveInlineVoiceSession = {
@@ -417,6 +438,9 @@ export function GlobalInlineVoiceController() {
 
     session.serviceUnsub = VoiceInput.subscribeActiveVoiceService((info) => {
       if (sessionTokenRef.current !== token || activeSessionRef.current !== session) return;
+      if (mountedRef.current) {
+        setActiveService(info);
+      }
       if (info !== null) {
         // External session claimed the engine after our draining or naturally ended capture cleared.
         if (
@@ -512,10 +536,12 @@ export function GlobalInlineVoiceController() {
         },
         onLevel: (nextLevel) => {
           if (sessionTokenRef.current !== token || activeSessionRef.current !== session || session.draining || session.pendingGestureConfirm) return;
+          hudLevelChannelRef.current?.push(nextLevel);
           if (mountedRef.current) setLevel(Math.max(0, Math.min(1, nextLevel)));
         },
         onModelLoading: (loading) => {
           if (sessionTokenRef.current !== token || activeSessionRef.current !== session || session.draining || session.pendingGestureConfirm) return;
+          if (loading) hudLevelChannelRef.current?.reset();
           if (mountedRef.current) setModelLoading(Boolean(loading));
         },
       },
@@ -869,10 +895,53 @@ export function GlobalInlineVoiceController() {
     ? t('voice.loading_model')
     : (status === 'starting' ? t('voice.starting') : label);
   const pulseScale = status === 'listening' ? 1 + level * 0.14 : 1;
+  const serviceLabel = (status === 'listening' || modelLoading) && activeService
+    ? formatActiveVoiceServiceLabel(activeService, t, isIosNativePlatform())
+    : '';
+  const overlayPresent = isVoiceOverlayPresent();
+  const globalHudMode = (!voiceHudMount && !overlayPresent)
+    ? (modelLoading ? 'loading' : (status === 'listening' ? 'listening' : 'hidden'))
+    : 'hidden';
+  const portaledServiceChip = voiceHudMount && status === 'listening' && serviceLabel ? (
+    <div
+      data-testid="inline-voice-service-chip"
+      class="voice-active-service-chip"
+      title={serviceLabel}
+    >
+      <span class="voice-active-service-dot" aria-hidden="true" />
+      <span class="voice-active-service-text">{serviceLabel}</span>
+    </div>
+  ) : null;
+  const globalSrStatusParts: string[] = [];
+  if (voiceHudMount && status === 'listening' && serviceLabel) {
+    globalSrStatusParts.push(serviceLabel);
+  }
+  if (voiceHudMount && modelLoading && voiceHudMount.mode === 'loading') {
+    globalSrStatusParts.push(t('voice.loading_model'));
+  }
 
   return (
     <>
       {isTextArea && <AutoDictatePrefObserver onChange={setAutoDictateEnabled} />}
+      {voiceHudMount && portaledServiceChip && createPortal(portaledServiceChip, voiceHudMount.root)}
+      {globalSrStatusParts.length > 0 && (
+        <div
+          data-testid="voice-hud-sr-status"
+          class="voice-sr-status"
+          role="status"
+          aria-live="polite"
+          aria-atomic="true"
+        >
+          {globalSrStatusParts.join(' · ')}
+        </div>
+      )}
+      {globalHudMode !== 'hidden' && (
+        <InlineVoiceHud
+          mode={globalHudMode}
+          serviceLabel={serviceLabel}
+          levelChannel={hudLevelChannelRef.current}
+        />
+      )}
       {anchor && (
         <div
           class="global-inline-voice-anchor"

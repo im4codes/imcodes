@@ -2177,6 +2177,7 @@
     "mic_auto": "自動（物理マイク）",
     "mic_auto_prefix": "自動",
     "loading_model": "音声モデルを読み込み中…",
+    "hud_listening": "お話しください",
     "preparing_wait": "準備中、少々お待ちください…",
     "engine_local": "ローカル端末",
     "shared_provider_offline_option": "共有PC（オフライン・ローカル使用中）",

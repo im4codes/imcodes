@@ -2177,6 +2177,7 @@
     "mic_auto": "자동(물리 마이크)",
     "mic_auto_prefix": "자동",
     "loading_model": "음성 모델 불러오는 중…",
+    "hud_listening": "말씀하세요",
     "preparing_wait": "준비 중입니다. 잠시만 기다려 주세요…",
     "engine_local": "로컬 기기",
     "shared_provider_offline_option": "공유 PC (오프라인 · 로컬 사용 중)",

@@ -2177,6 +2177,7 @@
     "mic_auto": "Auto (Físico)",
     "mic_auto_prefix": "Auto",
     "loading_model": "Cargando modelo de voz…",
+    "hud_listening": "Escuchando",
     "preparing_wait": "Preparando, espera un momento…",
     "engine_local": "Dispositivo local",
     "shared_provider_offline_option": "PC compartido (Sin conexión · usando local)",

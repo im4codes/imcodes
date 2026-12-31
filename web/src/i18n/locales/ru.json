@@ -2177,6 +2177,7 @@
     "mic_auto": "Авто (физический)",
     "mic_auto_prefix": "Авто",
     "loading_model": "Загрузка голосовой модели…",
+    "hud_listening": "Говорите",
     "preparing_wait": "Подготовка, подождите…",
     "engine_local": "Локальное устройство",
     "shared_provider_offline_option": "Общий ПК (офлайн · используется локально)",

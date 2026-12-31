@@ -2177,6 +2177,7 @@
     "mic_auto": "自動（實體麥克風）",
     "mic_auto_prefix": "自動",
     "loading_model": "正在載入語音模型…",
+    "hud_listening": "請說話",
     "preparing_wait": "準備中，請稍候…",
     "engine_local": "本機辨識",
     "shared_provider_offline_option": "共享桌面端（離線 · 暫用本機）",
