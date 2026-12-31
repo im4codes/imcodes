@@ -9,7 +9,6 @@
   justify-content: center;
   padding: 16px;
   background: rgba(2, 6, 23, 0.72);
-  backdrop-filter: blur(6px);
 }
 
 .org-modal-dialog {

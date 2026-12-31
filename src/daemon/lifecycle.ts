@@ -1502,7 +1502,7 @@ export async function startup(): Promise<DaemonContext> {
       handleWebCommand(msg, serverLink!);
     });
     setAdvisoryCouncilOrgBindingPredicate((sessionName, session) => {
-      const currentServerId = getActiveServerLink()?.getServerId() ?? serverLink?.getServerId();
+      const currentServerId = serverLink?.getServerId();
       if (currentServerId && isSessionBoundToLocalOrgUnit(sessionName, session, currentServerId)) {
         return true;
       }

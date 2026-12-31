@@ -1,5 +1,4 @@
 import { readFileSync } from 'node:fs';
-import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
 import type { Database } from '../src/db/client.js';
@@ -228,7 +227,7 @@ describe('server Advisory Council routes, RPC, migration, and timeout auto-close
   });
 
   it('defines idempotent rolling-safe DDL in 185_advisory_council.sql', () => {
-    const sqlPath = path.resolve(process.cwd(), 'src/db/migrations/185_advisory_council.sql');
+    const sqlPath = new URL('../src/db/migrations/185_advisory_council.sql', import.meta.url);
     const sql = readFileSync(sqlPath, 'utf8');
     expect(sql).toContain('-- imcodes:no-transaction');
     expect(sql).toContain("ADD COLUMN IF NOT EXISTS review_kind TEXT NOT NULL DEFAULT 'general'");

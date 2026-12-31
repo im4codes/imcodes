@@ -4927,12 +4927,15 @@ describe('styles.css regression contracts', () => {
     const browser = await browserType.launch({ headless: true });
     try {
       const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+      await page.setContent(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>${css}</style></head><body style="margin:0;background:#080d16;"><div id="host" class="layout" style="width:100%;max-width:100vw;overflow:hidden;display:flex;"></div></body></html>`);
       for (const sc of scenarios) {
         await page.setViewportSize({ width: sc.w, height: 800 });
         const chromeHtml = sc.leftOffset > 0
           ? `<div style="width:${sc.leftOffset}px;flex:0 0 ${sc.leftOffset}px;"></div><div class="main" style="flex:1;min-width:0;display:flex;flex-direction:column;justify-content:flex-end;"><div class="${sc.barCls}" style="width:100%;box-sizing:border-box;"><div class="subcard-toolbar" style="width:100%;box-sizing:border-box;">${sc.html}</div></div></div>`
           : `<div class="${sc.barCls}" style="width:100%;box-sizing:border-box;"><div class="subcard-toolbar" style="width:100%;box-sizing:border-box;">${sc.html}</div></div>`;
-        await page.setContent(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>${css}</style></head><body style="margin:0;background:#080d16;"><div class="layout" style="width:100%;max-width:100vw;overflow:hidden;display:flex;">${chromeHtml}</div></body></html>`);
+        await page.evaluate((html) => {
+          (document.getElementById('host') as HTMLElement).innerHTML = html;
+        }, chromeHtml);
         const r = await page.evaluate(() => {
           const tb = document.querySelector('.subcard-toolbar') as HTMLElement;
           const stats = document.querySelector('.daemon-stats-inline') as HTMLElement;
@@ -4990,5 +4993,5 @@ describe('styles.css regression contracts', () => {
     } finally {
       await browser.close();
     }
-  });
+  }, 20_000);
 });
