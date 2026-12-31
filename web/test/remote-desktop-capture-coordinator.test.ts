@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   acquireRemoteDesktopCapture,
+  createFallbackShortcutTracker,
   createRemoteDesktopCaptureController,
   isRemoteDesktopCaptureActive,
   isRemoteDesktopControlSurfaceElement,
@@ -298,5 +299,104 @@ describe('remote-desktop-capture-coordinator', () => {
     unregA();
     unregB();
     controller.dispose();
+  });
+
+  it('persists window blur across tab switch and panel remount until real focus returns', () => {
+    const controller = createRemoteDesktopCaptureController();
+    const panelA = document.createElement('div');
+    panelA.className = 'remote-desktop-panel';
+    const panelB = document.createElement('div');
+    panelB.className = 'remote-desktop-panel';
+    document.body.append(panelA, panelB);
+
+    let activeTab: 'A' | 'B' = 'A';
+    const unregA = controller.registerPanel('A', () => ({
+      isSurfaceVisible: activeTab === 'A',
+      mobileTextOpen: false,
+      panelEl: panelA,
+      activeElement: document.body,
+      doc: document,
+    }));
+    const unregB = controller.registerPanel('B', () => ({
+      isSurfaceVisible: activeTab === 'B',
+      mobileTextOpen: false,
+      panelEl: panelB,
+      activeElement: document.body,
+      doc: document,
+    }));
+
+    controller.setActiveHost('A', false);
+    expect(setRemoteDesktopCapture.mock.calls).toEqual([[true]]);
+
+    // Real window blur releases capture and persists blurred state.
+    controller.sync(true);
+    expect(controller.isWindowBlurred()).toBe(true);
+    expect(setRemoteDesktopCapture.mock.calls).toEqual([[true], [false]]);
+
+    // Switching tabs or remounting panel while blurred MUST stay false.
+    activeTab = 'B';
+    controller.setActiveHost('B', false);
+    unregB();
+    const unregB2 = controller.registerPanel('B', () => ({
+      isSurfaceVisible: true,
+      mobileTextOpen: false,
+      panelEl: panelB,
+      activeElement: document.body,
+      doc: document,
+    }));
+    expect(setRemoteDesktopCapture.mock.calls).toEqual([[true], [false]]);
+
+    // Only real window focus clears blur and re-acquires capture once.
+    controller.sync(false);
+    expect(controller.isWindowBlurred()).toBe(false);
+    expect(setRemoteDesktopCapture.mock.calls).toEqual([[true], [false], [true]]);
+
+    unregA();
+    unregB2();
+    controller.dispose();
+  });
+
+  it('reconciles fallback synthetic modifiers with remote modifier state across overlapping chords', () => {
+    const tracker = createFallbackShortcutTracker();
+    const sentDown: string[] = [];
+    const sentUp: string[] = [];
+
+    const firstPressed = tracker.pressMissingModifiers(
+      [{ code: 'ControlLeft', key: 'Control' }],
+      (mod) => { sentDown.push(mod.code); return true; },
+    );
+    expect(firstPressed).toEqual([{ code: 'ControlLeft', key: 'Control' }]);
+    tracker.recordForwarded('KeyR', {
+      mappedCode: 'KeyR',
+      mappedKey: 'r',
+      modifiers: { control: true, alt: false },
+      neededModCodes: ['ControlLeft'],
+    });
+
+    // Simulate reconcileModifiers releasing ControlLeft when F5 arrives with ctrlKey=false.
+    tracker.reconcileModifiers({ control: false, alt: false, shift: false, meta: false });
+    expect(tracker.hasModifier('ControlLeft')).toBe(false);
+
+    // Next overlapping Ctrl+Q MUST re-press ControlLeft.
+    const secondPressed = tracker.pressMissingModifiers(
+      [{ code: 'ControlLeft', key: 'Control' }],
+      (mod) => { sentDown.push(mod.code); return true; },
+    );
+    expect(secondPressed).toEqual([{ code: 'ControlLeft', key: 'Control' }]);
+    expect(sentDown).toEqual(['ControlLeft', 'ControlLeft']);
+
+    tracker.recordForwarded('KeyQ', {
+      mappedCode: 'KeyQ',
+      mappedKey: 'q',
+      modifiers: { control: true, alt: false },
+      neededModCodes: ['ControlLeft'],
+    });
+
+    // Releasing KeyR while KeyQ still needs ControlLeft must keep ControlLeft held.
+    tracker.consumeKeyUp('KeyR', (mod) => sentUp.push(mod.code));
+    expect(sentUp).toEqual([]);
+    // Releasing KeyQ finally releases ControlLeft.
+    tracker.consumeKeyUp('KeyQ', (mod) => sentUp.push(mod.code));
+    expect(sentUp).toEqual(['ControlLeft']);
   });
 });

@@ -540,4 +540,120 @@ describe('RemoteDesktopPanel shortcut passthrough integration', () => {
     rdIme.remove();
     view.unmount();
   });
+
+  it('keeps capture false when switching tabs or remounting while window is blurred, and re-presses Ctrl across overlapping toolbar chords', () => {
+    const controller = createRemoteDesktopCaptureController();
+    const winMachine = {
+      ...makeMachine(),
+      os: 'windows',
+      capabilities: [
+        REMOTE_DESKTOP_SESSION_CAPABILITY,
+        REMOTE_DESKTOP_PLATFORM_CAPABILITY.WINDOWS,
+        REMOTE_DESKTOP_ENCODER_CAPABILITY.H264,
+        REMOTE_DESKTOP_LOCAL_DISCLOSURE_CAPABILITY,
+        REMOTE_DESKTOP_INPUT_CAPABILITY,
+      ],
+    };
+    const machineB = {
+      ...winMachine,
+      serverId: 'srv-host-2',
+      nodeId: '9876543210',
+      displayName: 'Host Two',
+    };
+    const fakeA = createFakeManager(makeSnapshot({
+      state: REMOTE_DESKTOP_STATE.DIRECT,
+      inputEnabled: true,
+    }));
+    const fakeB = createFakeManager(makeSnapshot({
+      state: REMOTE_DESKTOP_STATE.DIRECT,
+      inputEnabled: true,
+    }));
+
+    const originalPlatform = Object.getOwnPropertyDescriptor(navigator, 'platform');
+    Object.defineProperty(navigator, 'platform', { value: 'Win32', configurable: true });
+    try {
+      const renderWorkspace = (active: 'A' | 'B') => (
+        <div class="remote-desktop-workspace">
+          <RemoteDesktopPanel
+            machine={winMachine}
+            connectionManager={fakeA.manager}
+            embedded
+            active={active === 'A'}
+            visible={active === 'A'}
+            inputActive={active === 'A'}
+            captureController={controller}
+            onClose={() => {}}
+          />
+          <RemoteDesktopPanel
+            machine={machineB}
+            connectionManager={fakeB.manager}
+            embedded
+            active={active === 'B'}
+            visible={active === 'B'}
+            inputActive={active === 'B'}
+            captureController={controller}
+            onClose={() => {}}
+          />
+        </div>
+      );
+
+      const view = render(renderWorkspace('A'));
+      controller.setActiveHost('srv-host-1:1234567890', false);
+      expect(setRemoteDesktopCapture.mock.calls).toEqual([[true]]);
+
+      // Blur window -> switch A -> B without window focus -> capture MUST stay false.
+      window.dispatchEvent(new Event('blur'));
+      expect(setRemoteDesktopCapture.mock.calls).toEqual([[true], [false]]);
+
+      view.rerender(renderWorkspace('B'));
+      controller.setActiveHost('srv-host-2:9876543210', false);
+      expect(setRemoteDesktopCapture.mock.calls).toEqual([[true], [false]]);
+
+      // Focus returns -> single true call.
+      window.dispatchEvent(new Event('focus'));
+      expect(setRemoteDesktopCapture.mock.calls).toEqual([[true], [false], [true]]);
+
+      // Overlapping toolbar chords on B: Ctrl+R -> release Ctrl (keep R held) -> F5 -> Ctrl+Q.
+      const panelB = view.container.querySelectorAll('.remote-desktop-panel')[1] as HTMLDivElement;
+      const toolbarBtnB = panelB.querySelector('button') as HTMLButtonElement;
+      toolbarBtnB.focus();
+
+      toolbarBtnB.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'r',
+        code: 'KeyR',
+        ctrlKey: true,
+        bubbles: true,
+        cancelable: true,
+      }));
+      // F5 arrives with physical Ctrl already released.
+      toolbarBtnB.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'F5',
+        code: 'F5',
+        ctrlKey: false,
+        bubbles: true,
+        cancelable: true,
+      }));
+      // Ctrl+Q arrives while R is still held -> MUST emit ControlLeft down before KeyQ down.
+      toolbarBtnB.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'q',
+        code: 'KeyQ',
+        ctrlKey: true,
+        bubbles: true,
+        cancelable: true,
+      }));
+
+      expect(fakeB.key.mock.calls.map(([code, , isDown]) => [code, isDown])).toEqual([
+        ['ControlLeft', true],
+        ['KeyR', true],
+        ['F5', true],
+        ['ControlLeft', true],
+        ['KeyQ', true],
+      ]);
+
+      controller.dispose();
+      view.unmount();
+    } finally {
+      if (originalPlatform) Object.defineProperty(navigator, 'platform', originalPlatform);
+    }
+  });
 });

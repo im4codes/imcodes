@@ -58,6 +58,7 @@ import { getPcAppBridge, isPcAppDesktop } from '../native-platform.js';
 import {
   REMOTE_DESKTOP_IME_INPUT_ATTR,
   acquireRemoteDesktopCapture,
+  createFallbackShortcutTracker,
   isProtectedRemoteDesktopShortcutChord,
   isRemoteDesktopImeInputElement,
   isRemoteDesktopLocalExcludedElement,
@@ -66,7 +67,7 @@ import {
   shouldCaptureRemoteDesktopForFocus,
   shouldDeferToStandaloneTabShortcut,
   shouldForwardFallbackRemoteDesktopShortcut,
-  type FallbackModifierKey,
+  type FallbackShortcutTracker,
   type RemoteDesktopCaptureController,
 } from '../remote-desktop-capture-coordinator.js';
 import { recordPerfRender } from '../perf-render-debug.js';
@@ -863,14 +864,7 @@ function WebRtcRemoteDesktopPanel({
   const mobileTextOpenRef = useRef(false);
   const clipboardSyncEnabledRef = useRef(true);
   const targetPlatformRef = useRef<RemoteDesktopTargetPlatform>(null);
-  const fallbackForwardedKeysRef = useRef<Map<string, {
-    mappedCode: string;
-    mappedKey: string;
-    modifiers: { control: boolean; alt: boolean; meta?: boolean };
-    neededModCodes: string[];
-  }>>(new Map());
-  const fallbackSyntheticModifiersRef = useRef<Map<string, FallbackModifierKey>>(new Map());
-  const fallbackUsedCommandBridgeRef = useRef(false);
+  const fallbackTrackerRef = useRef<FallbackShortcutTracker>(createFallbackShortcutTracker());
   const hasAutoFocusedReadyRef = useRef(false);
   const onKeyRef = useRef<(event: KeyboardEvent, down: boolean, fromFallback?: boolean) => void>(() => {});
   const onStagePasteRef = useRef<(event: ClipboardEvent) => void>(() => {});
@@ -2140,6 +2134,7 @@ function WebRtcRemoteDesktopPanel({
     consumedClipboardKeyCodesRef.current.clear();
     nativePasteKeyCodesRef.current.clear();
     forwardedRemoteKeyCodesRef.current.clear();
+    fallbackTrackerRef.current.reset();
     forwardedCommandCodesRef.current.clear();
     suppressedCommandCodesRef.current.clear();
     syntheticCommandControlRef.current = false;
@@ -2417,30 +2412,14 @@ function WebRtcRemoteDesktopPanel({
   clipboardSyncEnabledRef.current = clipboardSyncEnabled;
   targetPlatformRef.current = targetPlatform;
 
-  const releaseFallbackSyntheticModifiers = (keepCodes?: ReadonlySet<string>) => {
-    const client = clientRef.current;
-    const held = [...fallbackSyntheticModifiersRef.current.entries()].reverse();
-    for (const [code, mod] of held) {
-      if (keepCodes?.has(code)) continue;
-      fallbackSyntheticModifiersRef.current.delete(code);
-      client?.key(mod.code, mod.key, false, false, { control: false, alt: false });
-    }
-  };
-
   const releaseFallbackInput = () => {
     const client = clientRef.current;
-    const entries = [...fallbackForwardedKeysRef.current.entries()];
-    fallbackForwardedKeysRef.current.clear();
-    for (const [eventCode, entry] of entries) {
-      forwardedRemoteKeyCodesRef.current.delete(eventCode);
-      client?.key(entry.mappedCode, entry.mappedKey, false, false, entry.modifiers);
-    }
-    releaseFallbackSyntheticModifiers();
-    if (fallbackUsedCommandBridgeRef.current) {
-      fallbackUsedCommandBridgeRef.current = false;
-      if (syntheticCommandControlRef.current) {
-        releaseSyntheticCommandControl(false);
-      }
+    const { releaseCommandBridge } = fallbackTrackerRef.current.releaseAll((code, key, modifiers) => {
+      forwardedRemoteKeyCodesRef.current.delete(code);
+      client?.key(code, key, false, false, modifiers);
+    });
+    if (releaseCommandBridge && syntheticCommandControlRef.current) {
+      releaseSyntheticCommandControl(false);
     }
   };
   releaseFallbackInputRef.current = releaseFallbackInput;
@@ -2456,16 +2435,23 @@ function WebRtcRemoteDesktopPanel({
       activeElement: typeof document !== 'undefined' ? document.activeElement : null,
       doc: typeof document !== 'undefined' ? document : null,
     });
-    const syncCapture = (windowBlurred = windowBlurredRef.current) => {
-      windowBlurredRef.current = windowBlurred;
-      const shouldCapture = !windowBlurred && shouldCaptureRemoteDesktopForFocus(buildCaptureOptions());
+    const syncCapture = (nextWindowBlurred?: boolean) => {
+      if (typeof nextWindowBlurred === 'boolean') {
+        windowBlurredRef.current = nextWindowBlurred;
+      }
+      const blurred = captureController
+        ? (typeof nextWindowBlurred === 'boolean'
+            ? nextWindowBlurred
+            : captureController.isWindowBlurred())
+        : windowBlurredRef.current;
+      const shouldCapture = !blurred && shouldCaptureRemoteDesktopForFocus(buildCaptureOptions());
       const wasCapturing = shouldCaptureRef.current;
       shouldCaptureRef.current = shouldCapture;
       if (!shouldCapture && wasCapturing) {
         releaseFallbackInputRef.current();
       }
       if (captureController) {
-        captureController.sync(windowBlurred);
+        captureController.sync(nextWindowBlurred);
       } else if (shouldCapture) {
         acquireRemoteDesktopCapture(token);
       } else {
@@ -2478,13 +2464,7 @@ function WebRtcRemoteDesktopPanel({
     const onFocusChange = () => syncCapture();
     const onWindowFocus = () => syncCapture(false);
     const onWindowBlur = () => syncCapture(true);
-    const onVisibilityChange = () => {
-      if (typeof document !== 'undefined' && document.hidden) {
-        syncCapture(true);
-      } else {
-        syncCapture(windowBlurredRef.current);
-      }
-    };
+    const onVisibilityChange = () => syncCapture();
     const onFallbackPaste = (event: ClipboardEvent) => {
       if (!shouldCaptureRef.current || !inputEnabledRef.current || !clipboardSyncEnabledRef.current) {
         return;
@@ -2563,58 +2543,52 @@ function WebRtcRemoteDesktopPanel({
             targetPlatform: targetPlatformRef.current,
           })
         : [];
-      const pressedNow: FallbackModifierKey[] = [];
-      for (const mod of neededMods) {
-        if (fallbackSyntheticModifiersRef.current.has(mod.code)) continue;
-        if (client.key(mod.code, mod.key, true, false, {
+      const tracker = fallbackTrackerRef.current;
+      const pressedNow = tracker.pressMissingModifiers(neededMods, (mod) => client.key(
+        mod.code,
+        mod.key,
+        true,
+        false,
+        {
           control: mod.code === 'ControlLeft',
           alt: mod.code === 'AltLeft',
-        })) {
-          fallbackSyntheticModifiersRef.current.set(mod.code, mod);
-          pressedNow.push(mod);
-        }
-      }
+        },
+      ));
       const commandBridgeWasActive = syntheticCommandControlRef.current;
       onKeyRef.current(event, true, true);
       if (!commandBridgeWasActive && syntheticCommandControlRef.current) {
-        fallbackUsedCommandBridgeRef.current = true;
+        tracker.markCommandBridgeUsed();
       }
       if (forwardedRemoteKeyCodesRef.current.has(event.code)) {
-        fallbackForwardedKeysRef.current.set(event.code, {
+        tracker.recordForwarded(event.code, {
           mappedCode: mapped.code,
           mappedKey: mapped.key,
           modifiers: mapped.modifiers,
           neededModCodes: neededMods.map((m) => m.code),
         });
       } else if (pressedNow.length > 0) {
-        const stillNeeded = new Set<string>();
-        for (const entry of fallbackForwardedKeysRef.current.values()) {
-          for (const code of entry.neededModCodes) stillNeeded.add(code);
-        }
-        releaseFallbackSyntheticModifiers(stillNeeded);
+        tracker.releaseUnusedModifiers((mod) => {
+          client.key(mod.code, mod.key, false, false, { control: false, alt: false });
+        }, pressedNow);
       }
     };
     const onFallbackKeyUp = (event: KeyboardEvent) => {
-      if (event.defaultPrevented) return;
-      if (!event.code || !fallbackForwardedKeysRef.current.delete(event.code)) return;
+      if (event.defaultPrevented || !event.code) return;
+      const client = clientRef.current;
+      const result = fallbackTrackerRef.current.consumeKeyUp(event.code, (mod) => {
+        client?.key(mod.code, mod.key, false, false, { control: false, alt: false });
+      });
+      if (!result) return;
       event.preventDefault();
       event.stopPropagation();
       if (inputEnabledRef.current) {
         onKeyRef.current(event, false, true);
       }
-      const stillNeeded = new Set<string>();
-      for (const entry of fallbackForwardedKeysRef.current.values()) {
-        for (const code of entry.neededModCodes) stillNeeded.add(code);
-      }
-      releaseFallbackSyntheticModifiers(stillNeeded);
-      if (fallbackForwardedKeysRef.current.size === 0 && fallbackUsedCommandBridgeRef.current) {
-        fallbackUsedCommandBridgeRef.current = false;
-        if (syntheticCommandControlRef.current) {
-          releaseSyntheticCommandControl(false);
-        }
+      if (result.releaseCommandBridge && syntheticCommandControlRef.current) {
+        releaseSyntheticCommandControl(false);
       }
     };
-    syncCapture(false);
+    syncCapture();
     if (typeof document !== 'undefined') {
       document.addEventListener('focusin', onFocusChange, true);
       document.addEventListener('focusout', onFocusChange, true);
@@ -2655,7 +2629,8 @@ function WebRtcRemoteDesktopPanel({
       hasAutoFocusedReadyRef.current = false;
       return;
     }
-    if (!snapshot.inputEnabled || windowBlurredRef.current) return;
+    const blurred = captureController ? captureController.isWindowBlurred() : windowBlurredRef.current;
+    if (!snapshot.inputEnabled || blurred) return;
     if (hasAutoFocusedReadyRef.current || typeof document === 'undefined') return;
     const active = document.activeElement;
     const neutral = active === null || active === document.body || active === document.documentElement;
@@ -3785,7 +3760,7 @@ function WebRtcRemoteDesktopPanel({
     const shiftKey = modifier('Shift', event.shiftKey);
     const metaKey = modifier('Meta', event.metaKey);
     const controlAsCommand = !commandBridge.appleController && targetPlatform === 'macos';
-    client.reconcileModifiers({
+    const reconciled = {
       control: commandBridge.translateToControl
         ? (ctrlKey || metaKey)
         : (!controlAsCommand && ctrlKey),
@@ -3794,7 +3769,15 @@ function WebRtcRemoteDesktopPanel({
       // Keep the controller's physical Meta state (and Win/Linux Ctrl when
       // mapped to Command on macOS) held across chords and clicks.
       meta: controlAsCommand ? (ctrlKey || metaKey) : metaKey,
-    }, exceptCode);
+    };
+    // Keep fallback's synthetic modifier ledger synchronized with the remote
+    // client's reconciled state so sequential/overlapping chords never skip
+    // re-pressing a modifier that reconcileModifiers already released.
+    const { clearedCommandBridge } = fallbackTrackerRef.current.reconcileModifiers(reconciled, exceptCode);
+    if (clearedCommandBridge && syntheticCommandControlRef.current) {
+      syntheticCommandControlRef.current = false;
+    }
+    client.reconcileModifiers(reconciled, exceptCode);
   };
 
   const resetDesktopExternalImeState = (input = desktopExternalImeInputRef.current) => {
@@ -4242,7 +4225,7 @@ function WebRtcRemoteDesktopPanel({
     } else if (mapped.usesCommandBridge && authoritativeEvent.metaKey
       && forwardedCommandCodesRef.current.size === 0
       && !syntheticCommandControlRef.current
-      && !fallbackSyntheticModifiersRef.current.has(commandBridge.code)) {
+      && !fallbackTrackerRef.current.hasModifier(commandBridge.code)) {
       suppressedCommandCodesRef.current.clear();
       syntheticCommandControlRef.current = client.key(
         commandBridge.code,

@@ -98,6 +98,145 @@ export function shouldDeferToStandaloneTabShortcut(event: KeyboardEvent): boolea
   return false;
 }
 
+export interface FallbackForwardedKeyEntry {
+  mappedCode: string;
+  mappedKey: string;
+  modifiers: { control: boolean; alt: boolean; meta?: boolean };
+  neededModCodes: string[];
+}
+
+export interface FallbackShortcutTracker {
+  hasModifier(code: string): boolean;
+  pressMissingModifiers(
+    neededMods: readonly FallbackModifierKey[],
+    sendKeyDown: (mod: FallbackModifierKey) => boolean,
+  ): FallbackModifierKey[];
+  recordForwarded(eventCode: string, entry: FallbackForwardedKeyEntry): void;
+  markCommandBridgeUsed(): void;
+  isCommandBridgeUsed(): boolean;
+  releaseUnusedModifiers(
+    sendKeyUp: (mod: FallbackModifierKey) => void,
+    extraPressed?: readonly FallbackModifierKey[],
+  ): void;
+  consumeKeyUp(
+    eventCode: string,
+    sendKeyUp: (mod: FallbackModifierKey) => void,
+  ): { entry: FallbackForwardedKeyEntry; releaseCommandBridge: boolean } | null;
+  reconcileModifiers(
+    modifiers: { control: boolean; alt: boolean; shift: boolean; meta: boolean },
+    exceptCode?: string,
+  ): { clearedCommandBridge: boolean };
+  releaseAll(
+    sendKey: (code: string, key: string, modifiers: { control: boolean; alt: boolean; meta?: boolean }) => void,
+  ): { releaseCommandBridge: boolean };
+  reset(): void;
+}
+
+/**
+ * Tracks fallback-forwarded keys and synthetic modifiers alongside the remote
+ * client's modifier ledger so overlapping/sequential chords stay accurate even
+ * when `reconcileModifiers` releases a modifier between chords.
+ */
+export function createFallbackShortcutTracker(): FallbackShortcutTracker {
+  const forwardedKeys = new Map<string, FallbackForwardedKeyEntry>();
+  const syntheticModifiers = new Map<string, FallbackModifierKey>();
+  let usedCommandBridge = false;
+
+  const collectNeededModCodes = (): Set<string> => {
+    const needed = new Set<string>();
+    for (const entry of forwardedKeys.values()) {
+      for (const code of entry.neededModCodes) needed.add(code);
+    }
+    return needed;
+  };
+
+  const releaseUnneeded = (
+    keepCodes: ReadonlySet<string> | undefined,
+    sendKeyUp: (mod: FallbackModifierKey) => void,
+  ) => {
+    const held = [...syntheticModifiers.entries()].reverse();
+    for (const [code, mod] of held) {
+      if (keepCodes?.has(code)) continue;
+      syntheticModifiers.delete(code);
+      sendKeyUp(mod);
+    }
+  };
+
+  return {
+    hasModifier: (code) => syntheticModifiers.has(code),
+    pressMissingModifiers(neededMods, sendKeyDown) {
+      const pressedNow: FallbackModifierKey[] = [];
+      for (const mod of neededMods) {
+        if (syntheticModifiers.has(mod.code)) continue;
+        if (sendKeyDown(mod)) {
+          syntheticModifiers.set(mod.code, mod);
+          pressedNow.push(mod);
+        }
+      }
+      return pressedNow;
+    },
+    recordForwarded(eventCode, entry) {
+      forwardedKeys.set(eventCode, entry);
+    },
+    markCommandBridgeUsed() {
+      usedCommandBridge = true;
+    },
+    isCommandBridgeUsed: () => usedCommandBridge,
+    releaseUnusedModifiers(sendKeyUp, extraPressed) {
+      if (extraPressed && extraPressed.length === 0) return;
+      releaseUnneeded(collectNeededModCodes(), sendKeyUp);
+    },
+    consumeKeyUp(eventCode, sendKeyUp) {
+      const entry = forwardedKeys.get(eventCode);
+      if (!entry) return null;
+      forwardedKeys.delete(eventCode);
+      releaseUnneeded(collectNeededModCodes(), sendKeyUp);
+      const releaseCommandBridge = forwardedKeys.size === 0 && usedCommandBridge;
+      if (releaseCommandBridge) usedCommandBridge = false;
+      return { entry, releaseCommandBridge };
+    },
+    reconcileModifiers(modifiers, exceptCode) {
+      const kindByCode: Readonly<Record<string, keyof typeof modifiers>> = {
+        ControlLeft: 'control',
+        AltLeft: 'alt',
+        ShiftLeft: 'shift',
+        MetaLeft: 'meta',
+      };
+      let clearedCommandBridge = false;
+      for (const code of [...syntheticModifiers.keys()]) {
+        if (code === exceptCode) continue;
+        const kind = kindByCode[code];
+        if (kind && modifiers[kind] === false) {
+          syntheticModifiers.delete(code);
+        }
+      }
+      if (usedCommandBridge && (modifiers.control === false && modifiers.meta === false)) {
+        usedCommandBridge = false;
+        clearedCommandBridge = true;
+      }
+      return { clearedCommandBridge };
+    },
+    releaseAll(sendKey) {
+      const entries = [...forwardedKeys.values()];
+      forwardedKeys.clear();
+      for (const entry of entries) {
+        sendKey(entry.mappedCode, entry.mappedKey, entry.modifiers);
+      }
+      releaseUnneeded(undefined, (mod) => {
+        sendKey(mod.code, mod.key, { control: false, alt: false });
+      });
+      const releaseCommandBridge = usedCommandBridge;
+      usedCommandBridge = false;
+      return { releaseCommandBridge };
+    },
+    reset() {
+      forwardedKeys.clear();
+      syntheticModifiers.clear();
+      usedCommandBridge = false;
+    },
+  };
+}
+
 export interface RemoteDesktopCaptureController {
   registerPanel(
     hostKey: string,
@@ -105,22 +244,28 @@ export interface RemoteDesktopCaptureController {
   ): () => void;
   setActiveHost(hostKey: string | null, minimized?: boolean): void;
   sync(windowBlurred?: boolean): boolean;
+  isWindowBlurred(): boolean;
   dispose(): void;
 }
 
 /**
  * Workspace-level capture owner that coordinates multi-tab handoffs inside one
  * synchronous commit without emitting a transient `false` IPC call between
- * the outgoing tab's cleanup and the incoming tab's mount/activation.
+ * the outgoing tab's cleanup and the incoming tab's mount/activation, while
+ * persisting actual window blur state until a real `focus` event arrives.
  */
 export function createRemoteDesktopCaptureController(): RemoteDesktopCaptureController {
   const token = Symbol('remote-desktop-capture-controller');
   const panels = new Map<string, () => ShouldCaptureRemoteDesktopOptions>();
   let activeHostKey: string | null = null;
   let minimized = false;
+  let windowBlurred = false;
   let disposed = false;
 
-  const sync = (windowBlurred = false): boolean => {
+  const sync = (nextWindowBlurred?: boolean): boolean => {
+    if (typeof nextWindowBlurred === 'boolean') {
+      windowBlurred = nextWindowBlurred;
+    }
     if (disposed || minimized || !activeHostKey || windowBlurred) {
       releaseRemoteDesktopCapture(token);
       return false;
@@ -147,7 +292,7 @@ export function createRemoteDesktopCaptureController(): RemoteDesktopCaptureCont
     registerPanel(hostKey, getOptions) {
       panels.set(hostKey, getOptions);
       if (activeHostKey === hostKey) {
-        sync(false);
+        sync();
       }
       return () => {
         panels.delete(hostKey);
@@ -159,12 +304,14 @@ export function createRemoteDesktopCaptureController(): RemoteDesktopCaptureCont
     setActiveHost(hostKey, nextMinimized = false) {
       activeHostKey = hostKey;
       minimized = nextMinimized;
-      sync(false);
+      sync();
     },
     sync,
+    isWindowBlurred: () => windowBlurred,
     dispose() {
       disposed = true;
       activeHostKey = null;
+      windowBlurred = false;
       panels.clear();
       releaseRemoteDesktopCapture(token);
     },
