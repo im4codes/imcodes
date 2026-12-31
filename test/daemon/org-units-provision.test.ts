@@ -2,6 +2,7 @@ import { createServer } from 'node:http';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { expandTilde } from '../../src/util/expand-tilde.js';
 import {
   ADVISORY_COUNCIL_ERRORS,
   ADVISORY_COUNCIL_MCP_GROUP_ID,
@@ -434,46 +435,64 @@ describe('daemon/org-units-provision', () => {
     }
   });
 
-  it('recovers a landed session when createMainSession throws after registering the session (no _2 duplicate)', async () => {
-    const h = makeHarness();
-    let firstCall = true;
-    const baseCreate = h.deps.createMainSession!;
-    h.deps.createMainSession = async (input) => {
-      if (firstCall) {
-        firstCall = false;
-        await baseCreate(input);
-        throw new Error('post-start timeout');
-      }
-      return baseCreate(input);
-    };
+  it('recovers a landed session with tilde-expanded dir when createMainSession throws or returns internal_error (no _2 duplicate)', async () => {
+    for (const mode of ['throw', 'internal_error'] as const) {
+      __resetOrgUnitProvisionLocksForTests();
+      const h = makeHarness();
+      let firstCall = true;
+      let createCalls = 0;
+      h.deps.createMainSession = async (input) => {
+        createCalls += 1;
+        const expandedDir = expandTilde(input.dir);
+        const sessionName = `deck_${input.project}_brain`;
+        if (firstCall) {
+          firstCall = false;
+          h.sessions.set(sessionName, makeSession({
+            name: sessionName,
+            projectName: input.project,
+            projectDir: expandedDir,
+            agentType: input.agentType,
+          }));
+          if (mode === 'throw') throw new Error('post-start timeout');
+          return { ok: false, error: 'internal_error', message: 'post-start refresh failed' } as never;
+        }
+        h.sessions.set(sessionName, makeSession({
+          name: sessionName,
+          projectName: input.project,
+          projectDir: expandedDir,
+          agentType: input.agentType,
+        }));
+        return { ok: true, sessionName, project: input.project, dir: expandedDir, agentType: input.agentType } as never;
+      };
 
-    const failed = await provisionDepartmentOnDaemon('deck_hq_brain', {
-      kind: ORG_UNIT_KINDS.DEPARTMENT,
-      name: 'Customs',
-      idempotencyKey: 'customs-key',
-    }, h.deps);
-    expect(failed).toMatchObject({
-      ok: false,
-      failedStage: 'head_bound',
-      unitId: 'ou_customs-key',
-      sessionName: 'deck_customs_brain',
-      bound: false,
-    });
+      const failed = await provisionDepartmentOnDaemon('deck_hq_brain', {
+        kind: ORG_UNIT_KINDS.DEPARTMENT,
+        name: 'Customs',
+        idempotencyKey: `customs-${mode}`,
+      }, h.deps);
+      expect(failed, mode).toMatchObject({
+        ok: false,
+        failedStage: 'head_bound',
+        unitId: `ou_customs-${mode}`,
+        sessionName: 'deck_customs_brain',
+        bound: false,
+      });
 
-    const retried = await provisionDepartmentOnDaemon('deck_hq_brain', {
-      kind: ORG_UNIT_KINDS.DEPARTMENT,
-      name: 'Customs',
-      idempotencyKey: 'customs-key',
-    }, h.deps);
-    expect(retried).toMatchObject({
-      ok: true,
-      stage: 'ready',
-      unitId: 'ou_customs-key',
-      sessionName: 'deck_customs_brain',
-      reusedSession: true,
-      bound: true,
-    });
-    expect(h.counts().createSessionCalls).toBe(1);
+      const retried = await provisionDepartmentOnDaemon('deck_hq_brain', {
+        kind: ORG_UNIT_KINDS.DEPARTMENT,
+        name: 'Customs',
+        idempotencyKey: `customs-${mode}`,
+      }, h.deps);
+      expect(retried, mode).toMatchObject({
+        ok: true,
+        stage: 'ready',
+        unitId: `ou_customs-${mode}`,
+        sessionName: 'deck_customs_brain',
+        reusedSession: true,
+        bound: true,
+      });
+      expect(createCalls, mode).toBe(1);
+    }
   });
 
   it('defaultDetectAgentType returns null when SDK probe succeeds with zero logged-in agents', async () => {

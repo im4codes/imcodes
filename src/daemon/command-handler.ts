@@ -1,4 +1,5 @@
 import { R2_RELAY_MSG } from '../../shared/r2-relay.js';
+import { expandTilde } from '../util/expand-tilde.js';
 import { scanTaggedAttachmentReferences } from '../../shared/cross-server-collab.js';
 import { isIncognitoSession, supportsSessionIncognito, SESSION_INCOGNITO_UNSUPPORTED } from '../../shared/session-incognito-types.js';
 import { isIncognitoSessionName, setSessionIncognito, withSessionPrivacy } from '../../shared/session-incognito-context.js';
@@ -3199,12 +3200,6 @@ export function isAcceptedSessionCommand(
   }
   dedup.add(commandId);
   return true;
-}
-
-function expandTilde(p: string): string {
-  if (p === '~') return homedir();
-  if (p.startsWith('~/') || p.startsWith('~\\')) return homedir() + p.slice(1);
-  return p;
 }
 
 /** Set the router context for handling inbound chat messages. Must be called before messages arrive. */

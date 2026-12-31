@@ -27,6 +27,7 @@ import {
   type OrgUnitTreeSnapshot,
 } from '../../shared/org-units.js';
 import { buildDefaultProjectDir, sanitizeProjectName } from '../../shared/sanitize-project-name.js';
+import { expandTilde } from '../util/expand-tilde.js';
 import { SESSION_CREATE_ERROR, type SessionCreateResult } from '../../shared/session-mcp-control.js';
 import { sessionIdentitySessionKey } from '../../shared/session-identity.js';
 import { getSession, listSessions, type SessionRecord } from '../store/session-store.js';
@@ -262,12 +263,27 @@ function isProjectOccupied(
   );
 }
 
+// Explicit pre-launch rejections from `startMainSessionOnDaemon` that guarantee
+// this attempt did NOT create a session and must NEVER recover any existing one.
+const NON_RECOVERABLE_SESSION_START_ERRORS = new Set<string>([
+  SESSION_CREATE_ERROR.DUPLICATE_ACTIVE_SESSION,
+  SESSION_CREATE_ERROR.INVALID_REQUEST,
+  SESSION_CREATE_ERROR.SCOPE_FORBIDDEN,
+  SESSION_CREATE_ERROR.TEST_SESSION_BLOCKED,
+  SESSION_CREATE_ERROR.UNSUPPORTED_AGENT_TYPE,
+]);
+
+function normalizeComparableDir(dir: string): string {
+  return expandTilde(dir.trim());
+}
+
 function findNewlyLandedMainSession(
   unitId: string,
   pending: PendingProvisionSession,
   lookup: (name: string) => SessionRecord | null | undefined,
   listAll: () => SessionRecord[],
 ): SessionRecord | undefined {
+  const normalizedPendingDir = normalizeComparableDir(pending.dir);
   const isOwnedOrNew = (s: SessionRecord): boolean => {
     if (isSubSessionRecord(s) || s.state === 'stopped') return false;
     const reservedOwner = reservedSessionsByUnit.get(s.name);
@@ -276,7 +292,7 @@ function findNewlyLandedMainSession(
       return !pending.preExistingNames.has(s.name);
     }
     if (pending.preExistingNames.has(s.name)) return false;
-    return s.projectName === pending.project && s.projectDir === pending.dir;
+    return s.projectName === pending.project && normalizeComparableDir(s.projectDir) === normalizedPendingDir;
   };
   for (const candidateName of [pending.observedSessionName, pending.expectedSessionName]) {
     if (!candidateName) continue;
@@ -568,7 +584,7 @@ export async function provisionDepartmentOnDaemon(
             const existingSlugs = collectExistingProjectSlugs(allSessionsSnapshot, targetUnit.id);
             project = allocateOrgUnitProjectSlug(targetUnit.name, existingSlugs);
           }
-          dir = input.dir?.trim() ? input.dir.trim() : buildDefaultProjectDir(project);
+          dir = normalizeComparableDir(input.dir?.trim() ? input.dir.trim() : buildDefaultProjectDir(project));
           const expectedSessionName = `deck_${project}_brain`;
           const preExistingNames = new Set(
             allSessionsSnapshot
@@ -642,7 +658,26 @@ export async function provisionDepartmentOnDaemon(
           }
 
           if (!sessionRes.ok || !sessionRes.sessionName) {
-            // Never infer launch success from an explicit rejection (including duplicate_active_session).
+            const isExplicitPreLaunchRejection = !sessionRes.ok && NON_RECOVERABLE_SESSION_START_ERRORS.has(sessionRes.error);
+            if (!isExplicitPreLaunchRejection) {
+              // Post-start errors (e.g. session-list refresh throw caught by startMainSessionOnDaemon)
+              // may return ok:false internal_error even though the new session already landed.
+              const landed = findNewlyLandedMainSession(targetUnit.id, pendingRecord, lookup, listAll);
+              if (landed) {
+                pendingRecord.observedSessionName = landed.name;
+                reservedSessionsByUnit.set(landed.name, targetUnit.id);
+                return {
+                  ok: false,
+                  error: sessionRes.ok ? 'session_create_failed' : sessionRes.error,
+                  message: sessionRes.ok ? 'Department session creation returned no sessionName' : sessionRes.message,
+                  failedStage: 'head_bound',
+                  unitId: targetUnit.id,
+                  ...(idempotencyKey ? { idempotencyKey } : {}),
+                  sessionName: landed.name,
+                  bound: false,
+                };
+              }
+            }
             clearPendingAndReservation(targetUnit.id);
             return {
               ok: false,
