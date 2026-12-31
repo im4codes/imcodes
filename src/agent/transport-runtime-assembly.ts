@@ -56,6 +56,7 @@ import {
   CRON_JOB_NAME_LANGUAGE_RULE,
   CRON_SCRIPT_FIRST_SYSTEM_GUIDANCE,
 } from '../../shared/cron-types.js';
+import { MOBILE_ASSISTANT_SYSTEM_GUIDANCE } from '../../shared/mobile-assistant.js';
 import { BYOK_OCU_WEB_SEARCH_GUIDANCE } from '../../shared/cc-presets.js';
 import { AGY_SDK_PROVIDER_ID } from '../../shared/agy-agent.js';
 import {
@@ -1030,6 +1031,9 @@ export function compileAgentContextArtifact(input: TransportRuntimeAssemblyInput
   const cronJobNameLanguageRule = input.suppressMcpMemorySearchGuidance
     ? undefined
     : CRON_JOB_NAME_LANGUAGE_RULE;
+  const mobileAssistantGuidance = input.suppressMcpMemorySearchGuidance
+    ? undefined
+    : MOBILE_ASSISTANT_SYSTEM_GUIDANCE;
   const automaticSupervision = input.automaticSupervisionEnabled === true;
   const taskPairEngine = input.taskPairEngine ?? 'pairs';
   const effectiveAuditMode = taskPairEngine === 'pairs'
@@ -1097,6 +1101,7 @@ export function compileAgentContextArtifact(input: TransportRuntimeAssemblyInput
     cronControlTrustedSystemClause,
     cronScriptFirstGuidance,
     cronJobNameLanguageRule,
+    mobileAssistantGuidance,
     input.registeredSystemContractText,
     input.description?.trim(),
     input.systemPrompt?.trim(),

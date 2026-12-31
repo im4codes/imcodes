@@ -31,8 +31,10 @@ import {
 } from '../../shared/file-output-contract.js';
 import {
   CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE,
+  CRON_JOB_NAME_LANGUAGE_RULE,
   CRON_SCRIPT_FIRST_SYSTEM_GUIDANCE,
 } from '../../shared/cron-types.js';
+import { MOBILE_ASSISTANT_SYSTEM_GUIDANCE } from '../../shared/mobile-assistant.js';
 import { BYOK_OCU_WEB_SEARCH_GUIDANCE, CUSTOM_PROVIDER_SDK_AGENT_TYPES } from '../../shared/cc-presets.js';
 import { verifyIdentitySpan } from '../../src/agent/priority-preserving-context-cap.js';
 import { AGY_SDK_PROVIDER_ID } from '../../shared/agy-agent.js';
@@ -175,6 +177,27 @@ describe('buildProviderContextPayload', () => {
     expect(suppressed.systemText).not.toContain(CRON_SCRIPT_FIRST_SYSTEM_GUIDANCE);
     expect(CRON_SCRIPT_FIRST_SYSTEM_GUIDANCE.length).toBeGreaterThanOrEqual(700);
     expect(CRON_SCRIPT_FIRST_SYSTEM_GUIDANCE.length).toBeLessThanOrEqual(960);
+  });
+
+  it('injects mobile assistant personal-reminder guidance alongside cron guidance and suppresses it on raw slash controls', () => {
+    for (const providerId of TRANSPORT_SESSION_AGENT_TYPES) {
+      const payload = buildProviderContextPayload(makeProvider('full-normalized-context-injection', providerId), {
+        userMessage: 'Remind me to call Alice tomorrow at 9am',
+      });
+      expect(payload.sessionSystemText, providerId).toContain(MOBILE_ASSISTANT_SYSTEM_GUIDANCE);
+      expect(payload.turnSystemText ?? '', providerId).not.toContain(MOBILE_ASSISTANT_SYSTEM_GUIDANCE);
+      expect(payload.assembledMessage, providerId).not.toContain(MOBILE_ASSISTANT_SYSTEM_GUIDANCE);
+      expect(payload.sessionSystemText!.indexOf(MOBILE_ASSISTANT_SYSTEM_GUIDANCE), providerId)
+        .toBeGreaterThan(payload.sessionSystemText!.indexOf(CRON_JOB_NAME_LANGUAGE_RULE));
+    }
+
+    const suppressed = buildProviderContextPayload(makeProvider('full-normalized-context-injection', AGY_SDK_PROVIDER_ID), {
+      userMessage: '/compact',
+      suppressMcpMemorySearchGuidance: true,
+      suppressAgentProgressGuidance: true,
+      suppressFilePathReportingGuidance: true,
+    });
+    expect(suppressed.systemText).not.toContain(MOBILE_ASSISTANT_SYSTEM_GUIDANCE);
   });
 
   it('places a newly registered IM.codes contract in session system text, not turn or user text', () => {

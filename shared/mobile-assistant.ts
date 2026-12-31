@@ -549,6 +549,10 @@ export function validateIsoTimestamp(value: unknown): string | null {
   return trimmed;
 }
 
+/** Permanent personal mobile assistant guidance injected into managed session system prompts. */
+export const MOBILE_ASSISTANT_SYSTEM_GUIDANCE =
+  'Personal mobile assistant (discover via `mcp_tool_search` `group:mobile-assistant` if hidden): for timed reminders, schedules, or external coordination, distinguish and combine as needed: `cron_create`/`cron_create_self` for work the AI executes (checks, monitoring, summaries, reports); `mobile_calendar_manage` (events & reminders) for things the user personally attends, reviews, follows up on, or coordinates externally (meetings, calls, errands, deadlines); `mobile_alarm_manage` (loud alarm/countdown) for time-critical alerts the user must not miss (wake-ups, timers, urgent deadlines). Calendar/reminder/alarm creates auto-attach a deep link back to this session. Combine them when helpful (e.g. cron prepares a brief + calendar/alarm alerts the user). Use `mobile_assistant_status`/`mobile_location_get` for connected phones and location.';
+
 export type ValidateCommandPayloadResult =
   | { ok: true; payload: Record<string, unknown> }
   | { ok: false; error: string };
@@ -642,6 +646,11 @@ export function validateMobileAssistantCommandPayload(
           return { ok: false, error: 'invalid fireAtMs' };
         }
         out.fireAtMs = input.fireAtMs;
+      }
+      if (input.url !== undefined) {
+        const url = normalizeMobileAssistantDeepLinkUrl(input.url);
+        if (!url) return { ok: false, error: 'invalid url' };
+        out.url = url;
       }
       const hasSchedule =
         (out.hour !== undefined && out.minute !== undefined)

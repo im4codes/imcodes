@@ -167,6 +167,76 @@ public class MobileAssistantAndroidTest {
     }
 
     @Test
+    public void alarmHelper_validatesStoresAndResolvesDeepLinkUrls() throws Exception {
+        long nowMs = 1_700_000_000_000L;
+        String imcodesUrl = "imcodes://session/deck_proj_brain?serverId=srv-1";
+        String httpsUrl = "https://app.im.codes/open?session=deck_proj_brain";
+
+        JSONObject withImcodes = MobileAssistantAlarmHelper.validateAndBuildAlarm(
+                new JSONObject().put("kind", "countdown").put("durationSeconds", 60).put("url", imcodesUrl),
+                nowMs
+        );
+        assertNotNull(withImcodes);
+        assertEquals(imcodesUrl, withImcodes.getString("url"));
+
+        JSONObject withHttps = MobileAssistantAlarmHelper.validateAndBuildAlarm(
+                new JSONObject().put("kind", "countdown").put("durationSeconds", 60).put("url", httpsUrl),
+                nowMs
+        );
+        assertNotNull(withHttps);
+        assertEquals(httpsUrl, withHttps.getString("url"));
+
+        // Older callers omitting url or passing JSON null succeed cleanly without url.
+        JSONObject withoutUrl = MobileAssistantAlarmHelper.validateAndBuildAlarm(
+                new JSONObject().put("kind", "countdown").put("durationSeconds", 60),
+                nowMs
+        );
+        assertNotNull(withoutUrl);
+        assertFalse(withoutUrl.has("url"));
+        JSONObject withNullUrl = MobileAssistantAlarmHelper.validateAndBuildAlarm(
+                new JSONObject().put("kind", "countdown").put("durationSeconds", 60).put("url", JSONObject.NULL),
+                nowMs
+        );
+        assertNotNull(withNullUrl);
+        assertFalse(withNullUrl.has("url"));
+
+        // Invalid schemes, credentials, control chars, whitespace, non-strings, and oversize URLs are rejected.
+        String[] badUrls = {
+                "javascript:alert(1)",
+                "file:///etc/passwd",
+                "http://example.com/a",
+                "https://user:pass@example.com/a",
+                "https://example.com/\r\n",
+                "imcodes://session/has space",
+                "",
+                "   ",
+                "https://app.im.codes/" + "a".repeat(MobileAssistantStore.MAX_URL_CHARS)
+        };
+        for (String bad : badUrls) {
+            assertNull(MobileAssistantAlarmHelper.validateAndBuildAlarm(
+                    new JSONObject().put("kind", "countdown").put("durationSeconds", 60).put("url", bad),
+                    nowMs
+            ));
+        }
+        assertNull(MobileAssistantAlarmHelper.validateAndBuildAlarm(
+                new JSONObject().put("kind", "countdown").put("durationSeconds", 60).put("url", 12345),
+                nowMs
+        ));
+
+        // Receiver deep-link resolution prefers valid EXTRA_URL, falls back to stored alarm record, and fails closed.
+        JSONArray stored = new JSONArray().put(
+                new JSONObject().put("id", "alm_1").put("url", imcodesUrl)
+        ).put(
+                new JSONObject().put("id", "alm_bad").put("url", "javascript:alert(1)")
+        );
+        assertEquals(httpsUrl, MobileAssistantAlarmReceiver.resolveAlarmDeepLinkUrl(httpsUrl, stored, "alm_1"));
+        assertEquals(imcodesUrl, MobileAssistantAlarmReceiver.resolveAlarmDeepLinkUrl(null, stored, "alm_1"));
+        assertEquals(imcodesUrl, MobileAssistantAlarmReceiver.resolveAlarmDeepLinkUrl("javascript:alert(1)", stored, "alm_1"));
+        assertNull(MobileAssistantAlarmReceiver.resolveAlarmDeepLinkUrl(null, stored, "alm_bad"));
+        assertNull(MobileAssistantAlarmReceiver.resolveAlarmDeepLinkUrl("file:///tmp/x", stored, "alm_missing"));
+    }
+
+    @Test
     public void backgroundRunner_enforcesIsolationDedupExpiryAndSilentWakeRouting() throws Exception {
         MobileAssistantStore store = new MobileAssistantStore(new InMemoryBacking());
         assertTrue(store.configureAuth("https://srv.example.com", "u-alice", "secret-key"));

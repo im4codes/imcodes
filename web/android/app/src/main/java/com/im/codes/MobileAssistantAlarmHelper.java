@@ -124,6 +124,18 @@ public final class MobileAssistantAlarmHelper {
             record.put("state", "scheduled");
             record.put("createdAtMs", nowMs);
 
+            if (payload.has("url") && !payload.isNull("url")) {
+                Object rawUrl = payload.opt("url");
+                if (!(rawUrl instanceof String)) {
+                    return null;
+                }
+                String validUrl = MobileAssistantStore.normalizeDeepLinkUrl((String) rawUrl);
+                if (validUrl == null) {
+                    return null;
+                }
+                record.put("url", validUrl);
+            }
+
             if (KIND_COUNTDOWN.equals(kind)) {
                 Integer duration = payload.has("durationSeconds")
                         ? MobileAssistantStore.strictInt(payload, "durationSeconds")
@@ -333,7 +345,8 @@ public final class MobileAssistantAlarmHelper {
             );
         }
         long fireAtMs = record.optLong("fireAtMs", 0L);
-        String mode = scheduleAlarmIntent(context, record.optString("id"), record.optString("label"), fireAtMs, expectedScope);
+        String deepLinkUrl = MobileAssistantStore.sanitizeUrl(record, "url");
+        String mode = scheduleAlarmIntent(context, record.optString("id"), record.optString("label"), fireAtMs, expectedScope, deepLinkUrl);
         try {
             record.put("scheduleMode", mode);
         } catch (JSONException ignored) {
@@ -411,8 +424,19 @@ public final class MobileAssistantAlarmHelper {
     }
 
     public static String scheduleAlarmIntent(Context context, String id, String label, long fireAtMs, @Nullable String accountScope) {
+        return scheduleAlarmIntent(context, id, label, fireAtMs, accountScope, null);
+    }
+
+    public static String scheduleAlarmIntent(
+            Context context,
+            String id,
+            String label,
+            long fireAtMs,
+            @Nullable String accountScope,
+            @Nullable String rawUrl) {
         AlarmManager am = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
         if (am == null || id == null || id.isEmpty()) return "inexact";
+        String validUrl = MobileAssistantStore.normalizeDeepLinkUrl(rawUrl);
         AlarmScheduler systemScheduler = new AlarmScheduler() {
             @Override
             public boolean canScheduleExactAlarms() {
@@ -424,11 +448,12 @@ public final class MobileAssistantAlarmHelper {
 
             @Override
             public void scheduleExact(String alarmId, String alarmLabel, long ts, @Nullable String scope) {
-                PendingIntent pi = buildAlarmPendingIntent(context, alarmId, alarmLabel, scope);
+                PendingIntent pi = buildAlarmPendingIntent(context, alarmId, alarmLabel, scope, validUrl);
+                Intent showLaunch = MobileAssistantCalendarHelper.buildReminderOpenIntent(context, validUrl);
                 PendingIntent showIntent = PendingIntent.getActivity(
                         context,
                         Math.abs((scope + ":" + alarmId).hashCode()),
-                        new Intent(context, MainActivity.class),
+                        showLaunch,
                         PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
                 );
                 am.setAlarmClock(new AlarmManager.AlarmClockInfo(ts, showIntent), pi);
@@ -436,7 +461,7 @@ public final class MobileAssistantAlarmHelper {
 
             @Override
             public void scheduleInexact(String alarmId, String alarmLabel, long ts, @Nullable String scope) {
-                PendingIntent pi = buildAlarmPendingIntent(context, alarmId, alarmLabel, scope);
+                PendingIntent pi = buildAlarmPendingIntent(context, alarmId, alarmLabel, scope, validUrl);
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                     am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, ts, pi);
                 } else {
@@ -455,7 +480,7 @@ public final class MobileAssistantAlarmHelper {
     public static void cancelAlarmIntent(Context context, String id, @Nullable String accountScope) {
         AlarmManager am = (AlarmManager) context.getSystemService(Context.ALARM_SERVICE);
         if (am == null || id == null || id.isEmpty()) return;
-        PendingIntent pi = buildAlarmPendingIntent(context, id, "", accountScope);
+        PendingIntent pi = buildAlarmPendingIntent(context, id, "", accountScope, null);
         am.cancel(pi);
         pi.cancel();
     }
@@ -482,13 +507,21 @@ public final class MobileAssistantAlarmHelper {
         }
     }
 
-    private static PendingIntent buildAlarmPendingIntent(Context context, String id, String label, @Nullable String accountScope) {
+    private static PendingIntent buildAlarmPendingIntent(
+            Context context,
+            String id,
+            String label,
+            @Nullable String accountScope,
+            @Nullable String validUrl) {
         Intent intent = new Intent(context, MobileAssistantAlarmReceiver.class);
         intent.setAction(MobileAssistantAlarmReceiver.ACTION_ALARM_FIRE);
         intent.putExtra(MobileAssistantAlarmReceiver.EXTRA_ALARM_ID, id);
         intent.putExtra(MobileAssistantAlarmReceiver.EXTRA_LABEL, label);
         if (accountScope != null) {
             intent.putExtra(MobileAssistantAlarmReceiver.EXTRA_ACCOUNT_SCOPE, accountScope);
+        }
+        if (validUrl != null) {
+            intent.putExtra(MobileAssistantAlarmReceiver.EXTRA_URL, validUrl);
         }
         int requestCode = Math.abs(("alarm:" + (accountScope != null ? accountScope : "") + ":" + id).hashCode());
         return PendingIntent.getBroadcast(
@@ -549,7 +582,8 @@ public final class MobileAssistantAlarmHelper {
                     obj.optString("id", ""),
                     obj.optString("label", "IM.codes Alarm"),
                     obj.optLong("fireAtMs", 0L),
-                    activeScope
+                    activeScope,
+                    MobileAssistantStore.sanitizeUrl(obj, "url")
             );
         }
 

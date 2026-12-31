@@ -9166,7 +9166,7 @@
     },
     {
       "name": "mobile_assistant_status",
-      "description": "List personal mobile devices & capabilities.",
+      "description": "List phones & capabilities.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -9185,7 +9185,7 @@
     },
     {
       "name": "mobile_location_get",
-      "description": "Get mobile location (cached fallback on timeout).",
+      "description": "Get phone location (cached on timeout).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -9212,7 +9212,7 @@
     },
     {
       "name": "mobile_alarm_manage",
-      "description": "List, create, or cancel mobile alarms.",
+      "description": "User loud alarm/timer (not AI cron).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -9280,6 +9280,10 @@
             "type": "integer",
             "minimum": 0,
             "maximum": 9007199254740991
+          },
+          "url": {
+            "type": "string",
+            "maxLength": 512
           }
         },
         "required": [
@@ -9294,7 +9298,7 @@
     },
     {
       "name": "mobile_calendar_manage",
-      "description": "Manage mobile calendar events & reminders.",
+      "description": "User calendar/reminders (not AI cron).",
       "inputSchema": {
         "type": "object",
         "properties": {

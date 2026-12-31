@@ -58,11 +58,31 @@ describe('mobile-assistant MCP tools', () => {
     await handlers[MOBILE_ASSISTANT_MCP_TOOLS.ALARM_MANAGE]({ action: 'create', hour: 8, minute: 15, label: 'Wake' });
     expect(calls[2]?.body).toMatchObject({
       command: MOBILE_ASSISTANT_COMMAND.ALARM_CREATE,
-      payload: { hour: 8, minute: 15, label: 'Wake' },
+      payload: {
+        hour: 8,
+        minute: 15,
+        label: 'Wake',
+        url: 'imcodes://session/deck_test_brain?serverId=srv-1',
+      },
+    });
+
+    await handlers[MOBILE_ASSISTANT_MCP_TOOLS.ALARM_MANAGE]({
+      action: 'create',
+      durationSeconds: 120,
+      label: 'Custom alarm',
+      url: 'https://app.im.codes/open?session=custom&serverId=srv-9',
+    });
+    expect(calls[3]?.body).toMatchObject({
+      command: MOBILE_ASSISTANT_COMMAND.ALARM_CREATE,
+      payload: {
+        durationSeconds: 120,
+        label: 'Custom alarm',
+        url: 'https://app.im.codes/open?session=custom&serverId=srv-9',
+      },
     });
 
     await handlers[MOBILE_ASSISTANT_MCP_TOOLS.CALENDAR_MANAGE]({ action: 'complete_reminder', id: 'rem-9', completed: true });
-    expect(calls[3]?.body).toMatchObject({
+    expect(calls[4]?.body).toMatchObject({
       command: MOBILE_ASSISTANT_COMMAND.REMINDERS_COMPLETE,
       payload: { id: 'rem-9', completed: true },
     });
@@ -74,7 +94,7 @@ describe('mobile-assistant MCP tools', () => {
       startIso: '2026-12-31T09:00:00Z',
       endIso: '2026-12-31T09:30:00Z',
     });
-    expect(calls[4]?.body).toMatchObject({
+    expect(calls[5]?.body).toMatchObject({
       command: MOBILE_ASSISTANT_COMMAND.CALENDAR_CREATE_EVENT,
       payload: {
         title: 'Review',
@@ -86,7 +106,7 @@ describe('mobile-assistant MCP tools', () => {
       action: 'create_reminder',
       title: 'Ping back',
     });
-    expect(calls[5]?.body).toMatchObject({
+    expect(calls[6]?.body).toMatchObject({
       command: MOBILE_ASSISTANT_COMMAND.REMINDERS_CREATE,
       payload: {
         title: 'Ping back',
@@ -102,7 +122,7 @@ describe('mobile-assistant MCP tools', () => {
       endIso: '2026-12-31T10:30:00Z',
       url: 'https://app.im.codes/open?session=custom&serverId=srv-9',
     });
-    expect((calls[6]?.body?.payload as Record<string, unknown>)?.url).toBe(
+    expect((calls[7]?.body?.payload as Record<string, unknown>)?.url).toBe(
       'https://app.im.codes/open?session=custom&serverId=srv-9',
     );
 
@@ -111,14 +131,14 @@ describe('mobile-assistant MCP tools', () => {
       id: 'ev-1',
       title: 'Renamed only',
     });
-    expect((calls[7]?.body?.payload as Record<string, unknown>)?.url).toBeUndefined();
+    expect((calls[8]?.body?.payload as Record<string, unknown>)?.url).toBeUndefined();
 
     await handlers[MOBILE_ASSISTANT_MCP_TOOLS.CALENDAR_MANAGE]({
       action: 'update_event',
       id: 'ev-1',
       url: 'imcodes://session/deck_other?serverId=srv-2',
     });
-    expect((calls[8]?.body?.payload as Record<string, unknown>)?.url).toBe(
+    expect((calls[9]?.body?.payload as Record<string, unknown>)?.url).toBe(
       'imcodes://session/deck_other?serverId=srv-2',
     );
 
@@ -132,11 +152,17 @@ describe('mobile-assistant MCP tools', () => {
         },
       },
     );
+    await noCallerHandlers[MOBILE_ASSISTANT_MCP_TOOLS.ALARM_MANAGE]({
+      action: 'create',
+      durationSeconds: 60,
+      label: 'No caller alarm',
+    });
+    expect((calls[10]?.body?.payload as Record<string, unknown>)?.url).toBeUndefined();
     await noCallerHandlers[MOBILE_ASSISTANT_MCP_TOOLS.CALENDAR_MANAGE]({
       action: 'create_reminder',
       title: 'No caller',
     });
-    expect((calls[9]?.body?.payload as Record<string, unknown>)?.url).toBeUndefined();
+    expect((calls[11]?.body?.payload as Record<string, unknown>)?.url).toBeUndefined();
   });
 
   it('stays hidden from initial dynamic bootstrap and is discoverable via group:mobile-assistant', async () => {
@@ -159,6 +185,12 @@ describe('mobile-assistant MCP tools', () => {
       for (const name of MOBILE_ASSISTANT_MCP_TOOL_NAME_LIST) {
         expect(text).toContain(name);
       }
+      const listed = (await client.listTools()).tools;
+      const alarmTool = listed.find((t) => t.name === MOBILE_ASSISTANT_MCP_TOOLS.ALARM_MANAGE);
+      const calendarTool = listed.find((t) => t.name === MOBILE_ASSISTANT_MCP_TOOLS.CALENDAR_MANAGE);
+      expect(alarmTool?.description).toContain('not AI cron');
+      expect(calendarTool?.description).toContain('not AI cron');
+      expect((alarmTool?.inputSchema as { properties?: { url?: { maxLength?: number } } })?.properties?.url?.maxLength).toBe(512);
     } finally {
       await client.close();
     }

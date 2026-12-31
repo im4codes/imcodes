@@ -70,10 +70,10 @@ const CALENDAR_ACTIONS = [
 
 // Keep descriptions concise to preserve the static_full MCP surface budget.
 const descriptions: Readonly<Record<MobileAssistantMcpToolName, string>> = {
-  [MOBILE_ASSISTANT_MCP_TOOLS.STATUS]: 'List personal mobile devices & capabilities.',
-  [MOBILE_ASSISTANT_MCP_TOOLS.LOCATION_GET]: 'Get mobile location (cached fallback on timeout).',
-  [MOBILE_ASSISTANT_MCP_TOOLS.ALARM_MANAGE]: 'List, create, or cancel mobile alarms.',
-  [MOBILE_ASSISTANT_MCP_TOOLS.CALENDAR_MANAGE]: 'Manage mobile calendar events & reminders.',
+  [MOBILE_ASSISTANT_MCP_TOOLS.STATUS]: 'List phones & capabilities.',
+  [MOBILE_ASSISTANT_MCP_TOOLS.LOCATION_GET]: 'Get phone location (cached on timeout).',
+  [MOBILE_ASSISTANT_MCP_TOOLS.ALARM_MANAGE]: 'User loud alarm/timer (not AI cron).',
+  [MOBILE_ASSISTANT_MCP_TOOLS.CALENDAR_MANAGE]: 'User calendar/reminders (not AI cron).',
 };
 
 const commonFields = {
@@ -100,6 +100,7 @@ const schemas: Record<MobileAssistantMcpToolName, z.ZodTypeAny> = {
     weekdays: z.array(z.number().int().min(0).max(6)).max(7).optional(),
     durationSeconds: z.number().int().min(1).max(MOBILE_ASSISTANT_LIMITS.MAX_COUNTDOWN_SECONDS).optional(),
     fireAtMs: z.number().int().safe().nonnegative().optional(),
+    url: z.string().max(MOBILE_ASSISTANT_LIMITS.MAX_URL_CHARS).optional(),
   }),
   [MOBILE_ASSISTANT_MCP_TOOLS.CALENDAR_MANAGE]: z.strictObject({
     ...commonFields,
@@ -307,13 +308,18 @@ export function createMobileAssistantMcpToolHandlers(
       switch (args.action) {
         case MOBILE_ASSISTANT_ALARM_ACTION.LIST:
           return invokeCommand(MOBILE_ASSISTANT_COMMAND.ALARM_LIST, {}, args, options);
-        case MOBILE_ASSISTANT_ALARM_ACTION.CREATE:
+        case MOBILE_ASSISTANT_ALARM_ACTION.CREATE: {
+          const payload = pickDefined(args, ['label', 'kind', 'hour', 'minute', 'weekdays', 'durationSeconds', 'fireAtMs', 'url']);
+          if (payload.url === undefined && defaultSessionUrl) {
+            payload.url = defaultSessionUrl;
+          }
           return invokeCommand(
             MOBILE_ASSISTANT_COMMAND.ALARM_CREATE,
-            pickDefined(args, ['label', 'kind', 'hour', 'minute', 'weekdays', 'durationSeconds', 'fireAtMs']),
+            payload,
             args,
             options,
           );
+        }
         case MOBILE_ASSISTANT_ALARM_ACTION.CANCEL:
           return invokeCommand(MOBILE_ASSISTANT_COMMAND.ALARM_CANCEL, pickDefined(args, ['id']), args, options);
         default:

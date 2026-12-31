@@ -8,6 +8,7 @@ import {
   MOBILE_ASSISTANT_MCP_GROUP_ID,
   MOBILE_ASSISTANT_MCP_TOOL_NAME_LIST,
   MOBILE_ASSISTANT_PUBSUB_CHANNEL,
+  MOBILE_ASSISTANT_SYSTEM_GUIDANCE,
   MOBILE_ASSISTANT_WAKE_PUBSUB_CHANNEL,
   MOBILE_ASSISTANT_WAKE_PUSH_TYPE,
   MOBILE_ASSISTANT_WS_MSG,
@@ -291,5 +292,36 @@ describe('shared/mobile-assistant contract', () => {
       title: 'CRLF url',
       url: '\nhttps://example.org/',
     }).ok).toBe(false);
+
+    // Alarm create accepts valid deep links and rejects invalid/malformed URLs.
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.ALARM_CREATE, {
+      durationSeconds: 300,
+      label: 'Check deploy',
+      url: 'imcodes://session/deck_a?serverId=srv-1',
+    })).toEqual({
+      ok: true,
+      payload: {
+        durationSeconds: 300,
+        label: 'Check deploy',
+        url: 'imcodes://session/deck_a?serverId=srv-1',
+      },
+    });
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.ALARM_CREATE, {
+      hour: 9,
+      minute: 0,
+      url: 'https://app.im.codes/open?session=deck_a',
+    }).ok).toBe(true);
+    for (const bad of ['javascript:alert(1)', 'file:///etc/passwd', 'https://u:p@example.com', 'https://example.com/\r\n', '   ', 123]) {
+      expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.ALARM_CREATE, {
+        durationSeconds: 60,
+        url: bad,
+      }).ok).toBe(false);
+    }
+
+    // System prompt guidance clearly distinguishes AI cron vs user calendar/reminders vs loud alarm.
+    expect(MOBILE_ASSISTANT_SYSTEM_GUIDANCE).toContain('cron_create');
+    expect(MOBILE_ASSISTANT_SYSTEM_GUIDANCE).toContain('mobile_calendar_manage');
+    expect(MOBILE_ASSISTANT_SYSTEM_GUIDANCE).toContain('mobile_alarm_manage');
+    expect(MOBILE_ASSISTANT_SYSTEM_GUIDANCE).toContain('group:mobile-assistant');
   });
 });

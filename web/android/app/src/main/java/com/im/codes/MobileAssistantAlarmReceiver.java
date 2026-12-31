@@ -67,6 +67,23 @@ public final class MobileAssistantAlarmReceiver extends BroadcastReceiver {
         return intentScope != null && !intentScope.isEmpty() && intentScope.equals(activeScope);
     }
 
+    @Nullable
+    static String resolveAlarmDeepLinkUrl(
+            @Nullable String intentUrl,
+            @Nullable JSONArray storedAlarms,
+            @Nullable String alarmId) {
+        String valid = MobileAssistantStore.normalizeDeepLinkUrl(intentUrl);
+        if (valid != null) return valid;
+        if (storedAlarms == null || alarmId == null || alarmId.isEmpty()) return null;
+        for (int i = 0; i < storedAlarms.length(); i++) {
+            JSONObject alm = storedAlarms.optJSONObject(i);
+            if (alm != null && alarmId.equals(alm.optString("id", ""))) {
+                return MobileAssistantStore.sanitizeUrl(alm, "url");
+            }
+        }
+        return null;
+    }
+
     private void handleAlarmFire(Context context, Intent intent) {
         String id = intent.getStringExtra(EXTRA_ALARM_ID);
         String label = intent.getStringExtra(EXTRA_LABEL);
@@ -83,6 +100,12 @@ public final class MobileAssistantAlarmReceiver extends BroadcastReceiver {
         ensureChannels(context);
         int notifId = ALARM_NOTIF_BASE + Math.abs(id.hashCode() % 900);
 
+        String deepLinkUrl = resolveAlarmDeepLinkUrl(
+                intent.getStringExtra(EXTRA_URL),
+                store.loadAlarmsForScope(intentScope),
+                id
+        );
+
         Intent dismissIntent = new Intent(context, MobileAssistantAlarmReceiver.class)
                 .setAction(ACTION_ALARM_DISMISS)
                 .putExtra(EXTRA_NOTIFICATION_ID, notifId);
@@ -95,11 +118,13 @@ public final class MobileAssistantAlarmReceiver extends BroadcastReceiver {
                 .putExtra(EXTRA_LABEL, label)
                 .putExtra(EXTRA_ACCOUNT_SCOPE, intentScope)
                 .putExtra(EXTRA_NOTIFICATION_ID, notifId);
+        if (deepLinkUrl != null) {
+            snoozeIntent.putExtra(EXTRA_URL, deepLinkUrl);
+        }
         PendingIntent snoozePi = PendingIntent.getBroadcast(
                 context, notifId + 2, snoozeIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
 
-        Intent openIntent = new Intent(context, MainActivity.class)
-                .setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        Intent openIntent = MobileAssistantCalendarHelper.buildReminderOpenIntent(context, deepLinkUrl);
         PendingIntent openPi = PendingIntent.getActivity(
                 context, notifId, openIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
 
@@ -122,6 +147,7 @@ public final class MobileAssistantAlarmReceiver extends BroadcastReceiver {
 
         // Auto-reschedule repeating weekday alarms atomically; remove one-shot alarms.
         final long[] nextFireOut = { 0L };
+        final String[] nextUrlOut = { deepLinkUrl };
         final String finalLabel = label;
         long nowMs = System.currentTimeMillis();
         MobileAssistantStore.MutationResult mutation = store.mutateAlarmsScoped(intentScope, expectedGen, list -> {
@@ -148,13 +174,17 @@ public final class MobileAssistantAlarmReceiver extends BroadcastReceiver {
                     } catch (JSONException ignored) {
                     }
                     nextFireOut[0] = nextFire;
+                    String storedUrl = MobileAssistantStore.sanitizeUrl(obj, "url");
+                    if (storedUrl != null) {
+                        nextUrlOut[0] = storedUrl;
+                    }
                     updated.put(obj);
                 }
             }
             return updated;
         });
         if (!mutation.scopeMismatch && nextFireOut[0] > 0L && store.isAccountMatching(intentScope, expectedGen)) {
-            MobileAssistantAlarmHelper.scheduleAlarmIntent(context, id, finalLabel, nextFireOut[0], intentScope);
+            MobileAssistantAlarmHelper.scheduleAlarmIntent(context, id, finalLabel, nextFireOut[0], intentScope, nextUrlOut[0]);
         }
     }
 
@@ -169,8 +199,16 @@ public final class MobileAssistantAlarmReceiver extends BroadcastReceiver {
         if (!store.isAccountMatching(intentScope, expectedGen)) {
             return;
         }
+        String deepLinkUrl = MobileAssistantStore.normalizeDeepLinkUrl(intent.getStringExtra(EXTRA_URL));
         long nextFire = System.currentTimeMillis() + MobileAssistantAlarmHelper.SNOOZE_DURATION_MS;
-        MobileAssistantAlarmHelper.scheduleAlarmIntent(context, id + "_snooze", label != null ? label : "IM.codes Alarm", nextFire, intentScope);
+        MobileAssistantAlarmHelper.scheduleAlarmIntent(
+                context,
+                id + "_snooze",
+                label != null ? label : "IM.codes Alarm",
+                nextFire,
+                intentScope,
+                deepLinkUrl
+        );
     }
 
     private void handleReminderFire(Context context, Intent intent) {
