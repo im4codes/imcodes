@@ -854,7 +854,7 @@ describe('MobileAssistantGeofencesCard', () => {
   });
 
   it('keeps all 7 locale files in exact key parity for mobile_assistant_geofences', () => {
-    const localesDir = path.resolve(process.cwd(), 'src/i18n/locales');
+    const localesDir = path.resolve(__dirname, '../../src/i18n/locales');
     const locales = ['en', 'zh-CN', 'zh-TW', 'es', 'ru', 'ja', 'ko'];
     const enJson = JSON.parse(fs.readFileSync(path.join(localesDir, 'en.json'), 'utf8')) as {
       mobile_assistant_geofences?: Record<string, string>;
