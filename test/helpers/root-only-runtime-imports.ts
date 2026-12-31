@@ -34,20 +34,36 @@ export function rootOnlyRuntimeDependencies(root: string, entries: string[]) {
   const rootRequire = createRequire(resolve(root, 'package.json'));
   const pending = entries.map(file => resolve(root, file));
   const visited = new Set<string>();
+  const isFileCache = new Map<string, boolean>();
+  const isFile = (filePath: string): boolean => {
+    const cached = isFileCache.get(filePath);
+    if (cached !== undefined) return cached;
+    let found = false;
+    try {
+      found = existsSync(filePath) && statSync(filePath).isFile();
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') throw err;
+    }
+    isFileCache.set(filePath, found);
+    return found;
+  };
   const packages = new Map<string, string>();
   let serverFiles = 0;
   while (pending.length) {
     const file = pending.pop()!;
-    if (visited.has(file) || !existsSync(file)) continue;
+    if (visited.has(file) || !isFile(file)) continue;
     visited.add(file);
     const inServer = relative(resolve(root, 'server'), file).split(/[\\/]/)[0] !== '..';
     if (inServer) serverFiles++;
     for (const specifier of runtimeImports(readFileSync(file, 'utf8'), file)) {
       if (specifier.startsWith('.')) {
         const target = resolve(dirname(file), specifier);
-        const candidates = [target, target.replace(/\.js$/, '.ts'), target.replace(/\.js$/, '.tsx'),
-          `${target}.ts`, `${target}.tsx`, resolve(target, 'index.ts')];
-        const next = candidates.find(path => existsSync(path) && statSync(path).isFile());
+        // Under TS NodeNext ESM, `.js` specifiers resolve to `.ts`/`.tsx` before `.js`.
+        const candidates = specifier.endsWith('.js')
+          ? [target.replace(/\.js$/, '.ts'), target.replace(/\.js$/, '.tsx'), target]
+          : [target, `${target}.ts`, `${target}.tsx`, resolve(target, 'index.ts')];
+        const next = candidates.find(isFile);
         if (next && !next.endsWith('.json') && !next.endsWith('.d.ts')) pending.push(next);
       } else if (inServer && !isBuiltin(specifier)) {
         // Resolve from ROOT only, even when server/node_modules happens to exist.

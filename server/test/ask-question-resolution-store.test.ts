@@ -3,8 +3,13 @@ import { randomBytes } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+
+const MIGRATION_180_PATH = fileURLToPath(
+  new URL('../src/db/migrations/180_ask_question_resolutions.sql', import.meta.url),
+);
 import {
   ASK_ANSWER_ACK_CAPABILITY_V1,
   ASK_ANSWER_ACK_ERRORS,
@@ -243,10 +248,7 @@ describe('ask-question-resolution-store & migration 180', () => {
   });
 
   it('ships idempotent zero-downtime migration 180_ask_question_resolutions.sql', () => {
-    const sql = readFileSync(
-      resolve(process.cwd(), 'src/db/migrations/180_ask_question_resolutions.sql'),
-      'utf8',
-    );
+    const sql = readFileSync(MIGRATION_180_PATH, 'utf8');
     expect(sql).toContain('-- imcodes:no-transaction');
     expect(sql).toContain('CREATE TABLE IF NOT EXISTS ask_question_resolutions');
     expect(sql).toContain('PRIMARY KEY (server_id, session_name, track_key)');
@@ -768,10 +770,7 @@ describe('ask-question-resolution-store & migration 180', () => {
       const pgLog = join(pgRoot, 'pg.log');
       mkdirSync(pgSockDir, { recursive: true });
       const pgEnv = { ...process.env, LC_ALL: 'C', LANG: 'C' };
-      const sql180 = readFileSync(
-        resolve(process.cwd(), 'src/db/migrations/180_ask_question_resolutions.sql'),
-        'utf8',
-      );
+      const sql180 = readFileSync(MIGRATION_180_PATH, 'utf8');
       const stmts = splitSqlStatements(sql180);
 
       execFileSync(join(binDir, 'initdb'), ['-D', pgDataDir, '-U', 'postgres', '--auth=trust', '--encoding=UTF8', '--locale=C'], {

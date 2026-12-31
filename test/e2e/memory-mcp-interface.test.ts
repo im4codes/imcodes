@@ -20,9 +20,19 @@ import { ALIAS_MCP_TOOLS } from '../../shared/alias-types.js';
 import { MESSAGE_PIN_MCP_TOOLS } from '../../shared/message-pins.js';
 import { MEMORY_FEATURE_FLAGS_BY_NAME, memoryFeatureFlagEnvKey } from '../../shared/feature-flags.js';
 import { MEMORY_MCP_ENV_KEYS, buildMemoryMcpServerEnv } from '../../shared/memory-mcp-env.js';
+import {
+  PROJECT_PREFERENCES_BLOCK_END,
+  PROJECT_PREFERENCES_BLOCK_START,
+  extractProjectPreferencesBlock,
+} from '../../shared/preference-identity-sync.js';
+import { SESSION_IDENTITY_SCOPES, sessionIdentityProjectKey } from '../../shared/session-identity.js';
 import { makeMemoryShortRef } from '../../src/context/memory-short-ref.js';
 import { createMemoryMcpToolHandlers } from '../../src/daemon/memory-mcp-tools.js';
 import { resolveMemoryMcpMaxRssBytes } from '../../src/daemon/memory-mcp-server.js';
+import {
+  getLocalSessionIdentityProfile,
+  resetIdentityStoreCacheForTests,
+} from '../../src/daemon/session-identity-local-store.js';
 import type { McpRuntimeCaller } from '../../src/daemon/memory-mcp-caller.js';
 import {
   archiveEventsForMaterialization,
@@ -102,6 +112,8 @@ describe('memory MCP interface e2e', () => {
 
   afterEach(async () => {
     delete process.env.IMCODES_SERVER_CONFIG_PATH;
+    delete process.env.IMCODES_SESSION_IDENTITIES_DB_PATH;
+    resetIdentityStoreCacheForTests();
     resetContextStoreForTests();
     await cleanupIsolatedSharedContextDb(tempDbDir);
     await rm(projectRoot, { recursive: true, force: true });
@@ -110,6 +122,10 @@ describe('memory MCP interface e2e', () => {
     else process.env.HOME = previousHome;
     await rm(testHome, { recursive: true, force: true });
   });
+
+  function identityDbPath(): string {
+    return join(testHome, '.imcodes', 'identities.sqlite');
+  }
 
   function childEnv(): Record<string, string> {
     return {
@@ -127,6 +143,7 @@ describe('memory MCP interface e2e', () => {
         OPENAI_API_KEY: 'must-not-leak',
       }),
       IMCODES_CONTEXT_DB_PATH: process.env.IMCODES_CONTEXT_DB_PATH!,
+      IMCODES_SESSION_IDENTITIES_DB_PATH: identityDbPath(),
       IMCODES_SERVER_CONFIG_PATH: serverConfigPath,
       [memoryFeatureFlagEnvKey(MEMORY_FEATURE_FLAGS_BY_NAME.namespaceRegistry)]: 'true',
       [memoryFeatureFlagEnvKey(MEMORY_FEATURE_FLAGS_BY_NAME.observationStore)]: 'true',
@@ -179,6 +196,10 @@ describe('memory MCP interface e2e', () => {
         MESSAGE_PIN_MCP_TOOLS.DELETE,
       ]));
 
+      const expectedProjectKey = sessionIdentityProjectKey({
+        contextNamespace: namespace,
+        project: PROJECT_NAME,
+      });
       const saved = structured(await client.callTool({
         name: MEMORY_MCP_TOOL_NAMES.SAVE_PREFERENCE,
         arguments: {
@@ -190,30 +211,46 @@ describe('memory MCP interface e2e', () => {
         },
       }));
 
-      expect(saved).toMatchObject({ status: 'ok', state: 'active' });
+      expect(saved).toMatchObject({
+        status: 'ok',
+        state: 'active',
+        scope: SESSION_IDENTITY_SCOPES.PROJECT,
+        projectKey: expectedProjectKey,
+        action: 'added',
+        deduplicated: false,
+      });
+      const savedSerialized = JSON.stringify(saved);
+      expect(savedSerialized).not.toContain('forged');
+      expect(savedSerialized).not.toContain('evil-project');
+      expect(savedSerialized).not.toContain('evil-server');
+      expect(savedSerialized).not.toContain('evil-root');
+      expect(savedSerialized).not.toContain('must-not-leak');
       expect(JSON.stringify(listed)).not.toContain('must-not-leak');
     });
 
-    resetContextStoreForTests();
-    const observations = listContextObservations({ class: 'preference' });
-    expect(observations).toHaveLength(1);
-    expect(observations[0]).toMatchObject({
-      scope: 'user_private',
-      origin: 'user_note',
-      state: 'active',
+    const expectedProjectKey = sessionIdentityProjectKey({
+      contextNamespace: namespace,
+      project: PROJECT_NAME,
     });
-    expect(observations[0].content).toMatchObject({
-      text: 'Prefer compact MCP answers in e2e verification.',
-      ownerUserId: USER_ID,
-      sourceSessionName: SESSION_NAME,
-      sourceProjectName: PROJECT_NAME,
-      sourceServerId: SERVER_ID,
-    });
-    const serialized = JSON.stringify(observations[0].content);
+    process.env.IMCODES_SESSION_IDENTITIES_DB_PATH = identityDbPath();
+    resetIdentityStoreCacheForTests();
+    const profile = await getLocalSessionIdentityProfile(SESSION_IDENTITY_SCOPES.PROJECT, expectedProjectKey);
+    expect(profile).not.toBeNull();
+    expect(profile?.content).toContain(PROJECT_PREFERENCES_BLOCK_START);
+    expect(profile?.content).toContain(PROJECT_PREFERENCES_BLOCK_END);
+    expect(extractProjectPreferencesBlock(profile?.content).items).toContain(
+      'Prefer compact MCP answers in e2e verification.',
+    );
+    const serialized = profile?.content ?? '';
     expect(serialized).not.toContain('forged');
     expect(serialized).not.toContain('evil-project');
     expect(serialized).not.toContain('evil-server');
     expect(serialized).not.toContain('evil-root');
+    expect(serialized).not.toContain('must-not-leak');
+
+    // `save_preference` writes exclusively to project identity with no dual-write to legacy SQLite observations.
+    resetContextStoreForTests();
+    expect(listContextObservations({ class: 'preference' })).toHaveLength(0);
   });
 
   it('rejects oversized stdio observation writes before persistence', async () => {
