@@ -81,6 +81,9 @@ describe('parseExternalDeepLink', () => {
       { serverId: 'srv-1', sessionName: 'deck_proj_brain' },
       { serverId: 'srv 北京/1', sessionName: '会话 A+B&C' },
       { serverId: 's-9?a=1#b', sessionName: 'deck_special/sub' },
+      { serverId: 'srv-pct', sessionName: '%2e' },
+      { serverId: 'srv-pct2', sessionName: '%2e%2e' },
+      { serverId: 'srv-max', sessionName: 'x'.repeat(256) },
     ];
     for (const c of cases) {
       const url = buildMobileAssistantSessionDeepLink(c);
@@ -93,6 +96,13 @@ describe('parseExternalDeepLink', () => {
         mountRemoteDesktopTargetId: null,
       });
     }
+    expect(buildMobileAssistantSessionDeepLink({ serverId: 'srv-1', sessionName: 'x'.repeat(257) })).toBeNull();
+    expect(buildMobileAssistantSessionDeepLink({ serverId: 's'.repeat(257), sessionName: 'deck_a' })).toBeNull();
+    expect(buildMobileAssistantSessionDeepLink({ serverId: 'srv-1', sessionName: '.' })).toBeNull();
+    expect(buildMobileAssistantSessionDeepLink({ serverId: 'srv-1', sessionName: '..' })).toBeNull();
+    expect(buildMobileAssistantSessionDeepLink({ serverId: ' srv-1', sessionName: 'deck_a' })).toBeNull();
+    expect(buildMobileAssistantSessionDeepLink({ serverId: 'srv-1', sessionName: 'deck_a ' })).toBeNull();
+    expect(buildMobileAssistantSessionDeepLink({ serverId: 'srv-1', sessionName: 'bad\ud800' })).toBeNull();
   });
 
   it('parses session navigation, quick-input prefill aliases, task mode, voice, and cloud doc routes', () => {

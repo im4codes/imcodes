@@ -176,13 +176,20 @@ describe('shared/mobile-assistant contract', () => {
       `imcodes://session/${encodeURIComponent('会话 A+B&C')}?serverId=${encodeURIComponent('srv 北京/1')}`,
     );
 
-    // Missing or control-char inputs return null; over-budget links return null.
+    // Missing, whitespace-padded, >256, path-normalizing, lone-surrogate, or control-char inputs return null.
     expect(buildMobileAssistantSessionDeepLink({ serverId: '', sessionName: 'deck_a' })).toBeNull();
     expect(buildMobileAssistantSessionDeepLink({ serverId: 'srv-1', sessionName: '  ' })).toBeNull();
+    expect(buildMobileAssistantSessionDeepLink({ serverId: ' srv-1', sessionName: 'deck_a' })).toBeNull();
+    expect(buildMobileAssistantSessionDeepLink({ serverId: 'srv-1', sessionName: 'deck_a ' })).toBeNull();
     expect(buildMobileAssistantSessionDeepLink({ serverId: 'srv\n1', sessionName: 'deck_a' })).toBeNull();
-    expect(buildMobileAssistantSessionDeepLink({ serverId: 's'.repeat(600), sessionName: 'deck_a' })).toBeNull();
+    expect(buildMobileAssistantSessionDeepLink({ serverId: 'srv-1', sessionName: '.' })).toBeNull();
+    expect(buildMobileAssistantSessionDeepLink({ serverId: 'srv-1', sessionName: '..' })).toBeNull();
+    expect(buildMobileAssistantSessionDeepLink({ serverId: 'srv-1', sessionName: 'bad\ud800' })).toBeNull();
+    expect(buildMobileAssistantSessionDeepLink({ serverId: 's'.repeat(257), sessionName: 'deck_a' })).toBeNull();
+    expect(buildMobileAssistantSessionDeepLink({ serverId: 'srv-1', sessionName: 'a'.repeat(257) })).toBeNull();
+    expect(buildMobileAssistantSessionDeepLink({ serverId: 's'.repeat(256), sessionName: 'a'.repeat(20) })).toBeTruthy();
 
-    // Allowlist permits only imcodes: and https:.
+    // Allowlist permits only hierarchical imcodes:// and https:// with no implicit trimming.
     expect(normalizeMobileAssistantDeepLinkUrl('imcodes://session/deck_a?serverId=srv-1')).toBe(
       'imcodes://session/deck_a?serverId=srv-1',
     );
@@ -191,6 +198,8 @@ describe('shared/mobile-assistant contract', () => {
     );
     for (const bad of [
       'http://app.im.codes/open?session=deck_a',
+      'https:example.org',
+      'imcodes:session/not-hierarchical',
       'javascript:alert(1)',
       'data:text/html,<script>alert(1)</script>',
       'file:///etc/passwd',
@@ -198,14 +207,20 @@ describe('shared/mobile-assistant contract', () => {
       'https://user:pass@app.im.codes/open',
       'https://@app.im.codes/open',
       'imcodes://session/a\r\nb',
+      'https://example.org/\r\n',
+      '\nhttps://example.org/',
+      ' https://example.org/',
+      'https://example.org/ ',
       'imcodes://session/has space',
+      '\r\n',
+      '   ',
       `https://app.im.codes/${'a'.repeat(MOBILE_ASSISTANT_LIMITS.MAX_URL_CHARS)}`,
       '',
     ]) {
       expect(normalizeMobileAssistantDeepLinkUrl(bad)).toBeNull();
     }
 
-    // Payload validation accepts valid url, rejects invalid url, and allows explicit clear on update_event.
+    // Payload validation accepts valid url, rejects invalid/CRLF url, and allows explicit "" or null clear on update_event.
     expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.CALENDAR_CREATE_EVENT, {
       title: 'Sync',
       startIso: '2026-12-31T09:00:00Z',
@@ -226,6 +241,12 @@ describe('shared/mobile-assistant contract', () => {
       endIso: '2026-12-31T09:30:00Z',
       url: 'javascript:alert(1)',
     }).ok).toBe(false);
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.CALENDAR_CREATE_EVENT, {
+      title: 'Sync',
+      startIso: '2026-12-31T09:00:00Z',
+      endIso: '2026-12-31T09:30:00Z',
+      url: 'https://example.org/\r\n',
+    }).ok).toBe(false);
     expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.CALENDAR_UPDATE_EVENT, {
       id: 'ev-1',
       url: 'https://app.im.codes/open?session=deck_b',
@@ -240,6 +261,21 @@ describe('shared/mobile-assistant contract', () => {
       ok: true,
       payload: { id: 'ev-1', url: '' },
     });
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.CALENDAR_UPDATE_EVENT, {
+      id: 'ev-1',
+      url: null,
+    })).toEqual({
+      ok: true,
+      payload: { id: 'ev-1', url: '' },
+    });
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.CALENDAR_UPDATE_EVENT, {
+      id: 'ev-1',
+      url: '\r\n',
+    }).ok).toBe(false);
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.CALENDAR_UPDATE_EVENT, {
+      id: 'ev-1',
+      url: '   ',
+    }).ok).toBe(false);
     expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.REMINDERS_CREATE, {
       title: 'Check deploy',
       url: 'imcodes://session/deck_a?serverId=srv-1',
@@ -250,6 +286,10 @@ describe('shared/mobile-assistant contract', () => {
     expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.REMINDERS_CREATE, {
       title: 'Bad url',
       url: 'file:///tmp/x',
+    }).ok).toBe(false);
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.REMINDERS_CREATE, {
+      title: 'CRLF url',
+      url: '\nhttps://example.org/',
     }).ok).toBe(false);
   });
 });

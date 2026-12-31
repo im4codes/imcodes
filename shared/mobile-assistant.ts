@@ -217,6 +217,7 @@ export const MOBILE_ASSISTANT_LIMITS = Object.freeze({
   MAX_LOCATION_TEXT_CHARS: 300,
   MAX_NOTES_CHARS: 2_000,
   MAX_URL_CHARS: 512,
+  MAX_DEEP_LINK_ID_CHARS: 256,
   MAX_ISO_CHARS: 64,
   MAX_ERROR_CODE_CHARS: 64,
   MAX_ERROR_MESSAGE_CHARS: 500,
@@ -310,23 +311,25 @@ const ALARM_KIND_SET: ReadonlySet<string> = new Set(Object.values(MOBILE_ASSISTA
 const SAFE_ID_RE = /^[A-Za-z0-9._:-]{1,256}$/;
 const ANY_CONTROL_CHAR_RE = /[\x00-\x1F\x7F]/;
 const ANY_WHITESPACE_OR_CONTROL_RE = /[\s\x00-\x1F\x7F]/;
+const HIERARCHICAL_DEEP_LINK_PREFIX_RE = /^(?:imcodes|https):\/\//i;
 const RAW_AUTHORITY_USERINFO_RE = /^(?:imcodes|https):\/\/[^/?#]*@/i;
 const ALLOWED_DEEP_LINK_PROTOCOLS: ReadonlySet<string> = new Set(['imcodes:', 'https:']);
 
 /**
  * Strictly validate an optional deep-link URL for mobile calendar events and reminders.
- * Allows only `imcodes:` and `https:` schemes with no credentials, whitespace, or control chars.
+ * Allows only hierarchical `imcodes://` and `https://` URLs with no credentials, whitespace,
+ * or control characters (no implicit trimming).
  */
 export function normalizeMobileAssistantDeepLinkUrl(value: unknown): string | null {
   if (typeof value !== 'string') return null;
-  const trimmed = value.trim();
-  if (!trimmed || trimmed.length > MOBILE_ASSISTANT_LIMITS.MAX_URL_CHARS) return null;
-  if (ANY_WHITESPACE_OR_CONTROL_RE.test(trimmed)) return null;
-  if (RAW_AUTHORITY_USERINFO_RE.test(trimmed)) return null;
+  if (!value || value.length > MOBILE_ASSISTANT_LIMITS.MAX_URL_CHARS) return null;
+  if (ANY_WHITESPACE_OR_CONTROL_RE.test(value)) return null;
+  if (!HIERARCHICAL_DEEP_LINK_PREFIX_RE.test(value)) return null;
+  if (RAW_AUTHORITY_USERINFO_RE.test(value)) return null;
 
   let parsed: URL;
   try {
-    parsed = new URL(trimmed);
+    parsed = new URL(value);
   } catch {
     return null;
   }
@@ -340,23 +343,40 @@ export function normalizeMobileAssistantDeepLinkUrl(value: unknown): string | nu
     const hasPath = parsed.pathname.replace(/^\/+/, '').length > 0;
     if (!parsed.hostname && !hasPath) return null;
   }
-  return trimmed;
+  return value;
 }
 
 /**
  * Build a canonical `imcodes://session/<sessionName>?serverId=<serverId>` deep link
  * matching `web/src/native-deep-link.ts` round-trip parsing. Returns null if either
- * identifier is missing, contains control characters, or exceeds `MAX_URL_CHARS`.
+ * identifier is missing, has leading/trailing whitespace, exceeds 256 chars, contains
+ * control characters or lone surrogates, cannot survive path normalization (`.` / `..`),
+ * or produces a URL exceeding `MAX_URL_CHARS`.
  */
 export function buildMobileAssistantSessionDeepLink(args: {
   serverId?: string | null;
   sessionName?: string | null;
 }): string | null {
-  const serverId = typeof args.serverId === 'string' ? args.serverId.trim() : '';
-  const sessionName = typeof args.sessionName === 'string' ? args.sessionName.trim() : '';
+  const serverId = typeof args.serverId === 'string' ? args.serverId : '';
+  const sessionName = typeof args.sessionName === 'string' ? args.sessionName : '';
   if (!serverId || !sessionName) return null;
+  if (serverId !== serverId.trim() || sessionName !== sessionName.trim()) return null;
+  if (
+    serverId.length > MOBILE_ASSISTANT_LIMITS.MAX_DEEP_LINK_ID_CHARS
+    || sessionName.length > MOBILE_ASSISTANT_LIMITS.MAX_DEEP_LINK_ID_CHARS
+  ) {
+    return null;
+  }
   if (ANY_CONTROL_CHAR_RE.test(serverId) || ANY_CONTROL_CHAR_RE.test(sessionName)) return null;
-  const candidate = `imcodes://session/${encodeURIComponent(sessionName)}?serverId=${encodeURIComponent(serverId)}`;
+  if (sessionName === '.' || sessionName === '..') return null;
+
+  let candidate: string;
+  try {
+    candidate = `imcodes://session/${encodeURIComponent(sessionName)}?serverId=${encodeURIComponent(serverId)}`;
+  } catch {
+    // Reject lone UTF-16 surrogates that throw URIError.
+    return null;
+  }
   return normalizeMobileAssistantDeepLinkUrl(candidate);
 }
 
@@ -745,7 +765,7 @@ export function validateMobileAssistantCommandPayload(
         hasField = true;
       }
       if (input.url !== undefined) {
-        if (input.url === null || (typeof input.url === 'string' && input.url.trim() === '')) {
+        if (input.url === null || input.url === '') {
           out.url = '';
         } else {
           const url = normalizeMobileAssistantDeepLinkUrl(input.url);

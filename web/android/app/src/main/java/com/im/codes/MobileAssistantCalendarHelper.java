@@ -67,8 +67,15 @@ public final class MobileAssistantCalendarHelper {
                 == PackageManager.PERMISSION_GRANTED;
     }
 
+    static boolean isValidDeepLinkMarkerLine(@Nullable String line) {
+        if (line == null || !line.startsWith(DEEP_LINK_PREFIX)) return false;
+        String candidate = line.substring(DEEP_LINK_PREFIX.length());
+        return MobileAssistantStore.normalizeDeepLinkUrl(candidate) != null;
+    }
+
     /**
-     * Strips any existing {@code IM.codes: ...} link lines and optionally appends a single
+     * Strips only valid {@code IM.codes: <valid-url>} marker lines (preserving ordinary user
+     * notes that happen to start with {@code IM.codes: }) and optionally appends a single
      * canonical deep-link line so repeated calendar updates remain idempotent.
      */
     static String upsertDeepLinkInDescription(@Nullable String existingDescription, @Nullable String url) {
@@ -78,7 +85,7 @@ public final class MobileAssistantCalendarHelper {
             String[] lines = normalized.split("\n", -1);
             List<String> kept = new ArrayList<>();
             for (String line : lines) {
-                if (line.startsWith(DEEP_LINK_PREFIX)) continue;
+                if (isValidDeepLinkMarkerLine(line)) continue;
                 kept.add(line);
             }
             while (!kept.isEmpty() && kept.get(kept.size() - 1).trim().isEmpty()) {
@@ -105,10 +112,8 @@ public final class MobileAssistantCalendarHelper {
         String normalized = description.replace("\r\n", "\n").replace('\r', '\n');
         String[] lines = normalized.split("\n");
         for (String line : lines) {
-            if (line.startsWith(DEEP_LINK_PREFIX)) {
-                String candidate = line.substring(DEEP_LINK_PREFIX.length());
-                String valid = MobileAssistantStore.normalizeDeepLinkUrl(candidate);
-                if (valid != null) return valid;
+            if (isValidDeepLinkMarkerLine(line)) {
+                return line.substring(DEEP_LINK_PREFIX.length());
             }
         }
         return null;
@@ -327,12 +332,15 @@ public final class MobileAssistantCalendarHelper {
             deepLinkUrl = MobileAssistantStore.sanitizeUrl(payload, "url");
             if (deepLinkUrl == null) {
                 return MobileAssistantStore.errorResult(
-                        MobileAssistantStore.ERROR_INVALID_REQUEST,
+                        MobileAssistantStore.ERROR_INVALID_PAYLOAD,
                         "Invalid deep-link url."
                 );
             }
         }
-        String descriptionToWrite = upsertDeepLinkInDescription(notes, deepLinkUrl);
+        // Without a deep link, preserve caller notes verbatim (legacy behavior).
+        String descriptionToWrite = deepLinkUrl != null
+                ? upsertDeepLinkInDescription(notes, deepLinkUrl)
+                : (notes != null ? notes : "");
         Integer alarmOffsetMinutes = null;
         if (payload.has("alarmOffsetMinutes") && !payload.isNull("alarmOffsetMinutes")) {
             alarmOffsetMinutes = MobileAssistantStore.strictInt(payload, "alarmOffsetMinutes");
@@ -570,11 +578,66 @@ public final class MobileAssistantCalendarHelper {
     }
 
     enum OpKind {
+        ASSERT_DESCRIPTION,
         UPDATE_EVENT,
         ASSERT_EVENT_EXISTS,
         INSERT_EXCEPTION,
         DELETE_REMINDERS,
         INSERT_REMINDER
+    }
+
+    static final class DescriptionRead {
+        enum Status { FOUND, NOT_FOUND, ERROR }
+        final Status status;
+        @Nullable final String value;
+
+        private DescriptionRead(Status status, @Nullable String value) {
+            this.status = status;
+            this.value = value;
+        }
+
+        static DescriptionRead found(@Nullable String value) {
+            return new DescriptionRead(Status.FOUND, value);
+        }
+
+        static DescriptionRead notFound() {
+            return new DescriptionRead(Status.NOT_FOUND, null);
+        }
+
+        static DescriptionRead error() {
+            return new DescriptionRead(Status.ERROR, null);
+        }
+    }
+
+    static final class MasterLoadResult {
+        enum Status { FOUND, NOT_FOUND, ERROR }
+        final Status status;
+        @Nullable final CalendarMasterSnapshot snapshot;
+
+        private MasterLoadResult(Status status, @Nullable CalendarMasterSnapshot snapshot) {
+            this.status = status;
+            this.snapshot = snapshot;
+        }
+
+        static MasterLoadResult found(CalendarMasterSnapshot snapshot) {
+            return new MasterLoadResult(Status.FOUND, snapshot);
+        }
+
+        static MasterLoadResult notFound() {
+            return new MasterLoadResult(Status.NOT_FOUND, null);
+        }
+
+        static MasterLoadResult error() {
+            return new MasterLoadResult(Status.ERROR, null);
+        }
+    }
+
+    static boolean isInvalidUrlField(@Nullable JSONObject payload) {
+        if (payload == null || !payload.has("url")) return false;
+        Object rawUrl = payload.opt("url");
+        if (rawUrl == null || rawUrl == JSONObject.NULL || "".equals(rawUrl)) return false;
+        if (!(rawUrl instanceof String)) return true;
+        return MobileAssistantStore.normalizeDeepLinkUrl((String) rawUrl) == null;
     }
 
     static final class PlannedOp {
@@ -683,9 +746,15 @@ public final class MobileAssistantCalendarHelper {
             if (master.existingExceptionEventId != null) {
                 // Update ONLY the existing exception row — never touch the master series.
                 long excId = master.existingExceptionEventId;
-                String mergedNotes = hasNotesOrUrl
-                        ? mergeDescriptionForUpdate(existingDescription, spec)
-                        : null;
+                String mergedNotes = null;
+                if (hasNotesOrUrl) {
+                    ops.add(new PlannedOp(
+                            OpKind.ASSERT_DESCRIPTION,
+                            excId, null, -1, 1,
+                            null, null, null, null, null, null, existingDescription, null
+                    ));
+                    mergedNotes = mergeDescriptionForUpdate(existingDescription, spec);
+                }
                 ops.add(new PlannedOp(
                         hasEventFields ? OpKind.UPDATE_EVENT : OpKind.ASSERT_EVENT_EXISTS,
                         excId, null, -1, 1,
@@ -723,9 +792,16 @@ public final class MobileAssistantCalendarHelper {
             String effectiveTitle = spec.title != null ? spec.title : master.title;
             boolean effectiveAllDay = spec.allDay != null ? spec.allDay : master.allDay;
             String effectiveLocation = spec.location != null ? spec.location : master.location;
-            String effectiveNotes = hasNotesOrUrl
-                    ? mergeDescriptionForUpdate(master.notes, spec)
-                    : master.notes;
+            String effectiveNotes = master.notes;
+            if (hasNotesOrUrl) {
+                ops.add(new PlannedOp(
+                        OpKind.ASSERT_DESCRIPTION,
+                        spec.eventId, null, -1, 1,
+                        null, null, null, null, null, null, master.notes, null
+                ));
+                effectiveNotes = mergeDescriptionForUpdate(master.notes, spec);
+            }
+            int excOpIndex = ops.size();
             ops.add(new PlannedOp(
                     OpKind.INSERT_EXCEPTION,
                     spec.eventId,
@@ -746,7 +822,7 @@ public final class MobileAssistantCalendarHelper {
                         OpKind.INSERT_REMINDER,
                         -1L,
                         null,
-                        0, // Attach reminder to the newly created exception row, never the master event.
+                        excOpIndex, // Attach reminder to the newly created exception row, never the master event.
                         0,
                         null, null, null, null, null, null, null,
                         Math.abs(spec.alarmOffsetMinutes)
@@ -755,10 +831,16 @@ public final class MobileAssistantCalendarHelper {
             return ops;
         }
 
-        // Non-recurring event: atomic update (or existence assertion) + reminder replacement.
-        String mergedNotes = hasNotesOrUrl
-                ? mergeDescriptionForUpdate(existingDescription, spec)
-                : null;
+        // Non-recurring event: optional optimistic description assertion + atomic update + reminder replacement.
+        String mergedNotes = null;
+        if (hasNotesOrUrl) {
+            ops.add(new PlannedOp(
+                    OpKind.ASSERT_DESCRIPTION,
+                    spec.eventId, null, -1, 1,
+                    null, null, null, null, null, null, existingDescription, null
+            ));
+            mergedNotes = mergeDescriptionForUpdate(existingDescription, spec);
+        }
         ops.add(new PlannedOp(
                 hasEventFields ? OpKind.UPDATE_EVENT : OpKind.ASSERT_EVENT_EXISTS,
                 spec.eventId, null, -1, 1,
@@ -777,10 +859,23 @@ public final class MobileAssistantCalendarHelper {
         if (ops.isEmpty()) {
             return UpdateBatchResult.fail(MobileAssistantStore.ERROR_NOT_FOUND, "Event not found.");
         }
+        boolean hasDescriptionAssert = false;
+        for (PlannedOp op : ops) {
+            if (op.kind == OpKind.ASSERT_DESCRIPTION) {
+                hasDescriptionAssert = true;
+                break;
+            }
+        }
         BatchOpResult[] results;
         try {
             results = runner.apply(ops);
         } catch (OperationApplicationException e) {
+            if (hasDescriptionAssert) {
+                return UpdateBatchResult.fail(
+                        MobileAssistantStore.ERROR_EXECUTION_FAILED,
+                        "Calendar event description changed concurrently."
+                );
+            }
             return UpdateBatchResult.fail(MobileAssistantStore.ERROR_NOT_FOUND, "Event update rolled back.");
         } catch (Throwable t) {
             return UpdateBatchResult.fail(
@@ -797,7 +892,14 @@ public final class MobileAssistantCalendarHelper {
             if (res == null) {
                 return UpdateBatchResult.fail(MobileAssistantStore.ERROR_EXECUTION_FAILED, "Calendar batch step returned null result.");
             }
-            if (op.kind == OpKind.UPDATE_EVENT || op.kind == OpKind.ASSERT_EVENT_EXISTS) {
+            if (op.kind == OpKind.ASSERT_DESCRIPTION) {
+                if (res.count < op.expectedCount) {
+                    return UpdateBatchResult.fail(
+                            MobileAssistantStore.ERROR_EXECUTION_FAILED,
+                            "Calendar event description changed concurrently."
+                    );
+                }
+            } else if (op.kind == OpKind.UPDATE_EVENT || op.kind == OpKind.ASSERT_EVENT_EXISTS) {
                 if (res.count < op.expectedCount) {
                     return UpdateBatchResult.fail(MobileAssistantStore.ERROR_NOT_FOUND, "Event not found.");
                 }
@@ -890,19 +992,13 @@ public final class MobileAssistantCalendarHelper {
         boolean clearUrl = false;
         if (payload.has("url")) {
             Object rawUrl = payload.opt("url");
-            if (rawUrl == null || rawUrl == JSONObject.NULL) {
+            if (rawUrl == null || rawUrl == JSONObject.NULL || "".equals(rawUrl)) {
                 clearUrl = true;
                 hasField = true;
             } else if (rawUrl instanceof String) {
-                String trimmedUrl = ((String) rawUrl).trim();
-                if (trimmedUrl.isEmpty()) {
-                    clearUrl = true;
-                    hasField = true;
-                } else {
-                    url = MobileAssistantStore.normalizeDeepLinkUrl(trimmedUrl);
-                    if (url == null) return null;
-                    hasField = true;
-                }
+                url = MobileAssistantStore.normalizeDeepLinkUrl((String) rawUrl);
+                if (url == null) return null;
+                hasField = true;
             } else {
                 return null;
             }
@@ -930,19 +1026,23 @@ public final class MobileAssistantCalendarHelper {
         return upsertDeepLinkInDescription(baseBody, targetUrl);
     }
 
-    @Nullable
-    private static String loadEventDescription(ContentResolver cr, long eventId) {
+    static DescriptionRead loadEventDescription(ContentResolver cr, long eventId) {
         Uri uri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, eventId);
         try (Cursor c = cr.query(uri, new String[]{ CalendarContract.Events.DESCRIPTION }, null, null, null)) {
-            if (c != null && c.moveToFirst()) {
-                return c.isNull(0) ? null : c.getString(0);
+            if (c == null) {
+                return DescriptionRead.error();
             }
+            if (!c.moveToFirst()) {
+                return DescriptionRead.notFound();
+            }
+            return DescriptionRead.found(c.isNull(0) ? null : c.getString(0));
+        } catch (Throwable t) {
+            Log.w(TAG, "Failed reading event description", t);
+            return DescriptionRead.error();
         }
-        return null;
     }
 
-    @Nullable
-    private static CalendarMasterSnapshot loadMasterSnapshot(ContentResolver cr, long masterEventId, long occurrenceStartMs) {
+    private static MasterLoadResult loadMasterSnapshot(ContentResolver cr, long masterEventId, long occurrenceStartMs) {
         Long existingExceptionId = null;
         try (Cursor excCursor = cr.query(
                 CalendarContract.Events.CONTENT_URI,
@@ -950,9 +1050,15 @@ public final class MobileAssistantCalendarHelper {
                 CalendarContract.Events.ORIGINAL_ID + " = ? AND " + CalendarContract.Events.ORIGINAL_INSTANCE_TIME + " = ?",
                 new String[]{ String.valueOf(masterEventId), String.valueOf(occurrenceStartMs) },
                 null)) {
-            if (excCursor != null && excCursor.moveToFirst()) {
+            if (excCursor == null) {
+                return MasterLoadResult.error();
+            }
+            if (excCursor.moveToFirst()) {
                 existingExceptionId = excCursor.getLong(0);
             }
+        } catch (Throwable t) {
+            Log.w(TAG, "Failed querying existing exception row", t);
+            return MasterLoadResult.error();
         }
         Long instanceBeginMs = null;
         Long instanceEndMs = null;
@@ -968,10 +1074,16 @@ public final class MobileAssistantCalendarHelper {
                 CalendarContract.Instances.EVENT_ID + " = ? AND " + CalendarContract.Instances.BEGIN + " = ?",
                 new String[]{ String.valueOf(masterEventId), String.valueOf(occurrenceStartMs) },
                 null)) {
-            if (instCursor != null && instCursor.moveToFirst() && !instCursor.isNull(0) && !instCursor.isNull(1)) {
+            if (instCursor == null) {
+                return MasterLoadResult.error();
+            }
+            if (instCursor.moveToFirst() && !instCursor.isNull(0) && !instCursor.isNull(1)) {
                 instanceBeginMs = instCursor.getLong(0);
                 instanceEndMs = instCursor.getLong(1);
             }
+        } catch (Throwable t) {
+            Log.w(TAG, "Failed querying calendar instance span", t);
+            return MasterLoadResult.error();
         }
         Uri masterUri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, masterEventId);
         try (Cursor c = cr.query(
@@ -989,8 +1101,11 @@ public final class MobileAssistantCalendarHelper {
                 null,
                 null,
                 null)) {
-            if (c == null || !c.moveToFirst()) {
-                return null;
+            if (c == null) {
+                return MasterLoadResult.error();
+            }
+            if (!c.moveToFirst()) {
+                return MasterLoadResult.notFound();
             }
             String title = c.getString(0) != null ? c.getString(0) : "";
             Long dtStart = c.isNull(1) ? null : c.getLong(1);
@@ -998,10 +1113,10 @@ public final class MobileAssistantCalendarHelper {
             String rfcDuration = c.isNull(3) ? null : c.getString(3);
             boolean allDay = c.getInt(4) == 1;
             String tz = c.getString(5) != null && !c.getString(5).isEmpty() ? c.getString(5) : TimeZone.getDefault().getID();
-            String location = c.getString(6);
-            String notes = c.getString(7);
+            String location = c.isNull(6) ? null : c.getString(6);
+            String notes = c.isNull(7) ? null : c.getString(7);
             Long resolvedDurationMs = resolveMasterDurationMs(instanceBeginMs, instanceEndMs, dtStart, dtEnd, rfcDuration);
-            return new CalendarMasterSnapshot(
+            return MasterLoadResult.found(new CalendarMasterSnapshot(
                     title,
                     resolvedDurationMs,
                     instanceBeginMs,
@@ -1011,7 +1126,10 @@ public final class MobileAssistantCalendarHelper {
                     location,
                     notes,
                     existingExceptionId
-            );
+            ));
+        } catch (Throwable t) {
+            Log.w(TAG, "Failed querying master calendar event", t);
+            return MasterLoadResult.error();
         }
     }
 
@@ -1019,6 +1137,18 @@ public final class MobileAssistantCalendarHelper {
         ArrayList<ContentProviderOperation> cpOps = new ArrayList<>(ops.size());
         for (PlannedOp op : ops) {
             switch (op.kind) {
+                case ASSERT_DESCRIPTION: {
+                    Uri eventUri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, op.targetEventId);
+                    ContentProviderOperation.Builder builder = ContentProviderOperation.newAssertQuery(eventUri)
+                            .withExpectedCount(op.expectedCount);
+                    if (op.notes == null) {
+                        builder.withSelection(CalendarContract.Events.DESCRIPTION + " IS NULL", null);
+                    } else {
+                        builder.withSelection(CalendarContract.Events.DESCRIPTION + " = ?", new String[]{ op.notes });
+                    }
+                    cpOps.add(builder.build());
+                    break;
+                }
                 case UPDATE_EVENT: {
                     Uri eventUri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, op.targetEventId);
                     ContentValues values = new ContentValues();
@@ -1114,6 +1244,12 @@ public final class MobileAssistantCalendarHelper {
         }
         CalendarUpdateSpec spec = validateEventUpdate(payload);
         if (spec == null) {
+            if (isInvalidUrlField(payload)) {
+                return MobileAssistantStore.errorResult(
+                        MobileAssistantStore.ERROR_INVALID_PAYLOAD,
+                        "Invalid deep-link url."
+                );
+            }
             return MobileAssistantStore.errorResult(
                     MobileAssistantStore.ERROR_INVALID_REQUEST,
                     "Valid event id and at least one updatable field are required."
@@ -1121,16 +1257,47 @@ public final class MobileAssistantCalendarHelper {
         }
         try {
             ContentResolver cr = context.getContentResolver();
-            CalendarMasterSnapshot master = spec.isRecurringOccurrence
-                    ? loadMasterSnapshot(cr, spec.eventId, spec.occurrenceStartMs)
-                    : null;
+            CalendarMasterSnapshot master = null;
+            if (spec.isRecurringOccurrence) {
+                MasterLoadResult masterLoad = loadMasterSnapshot(cr, spec.eventId, spec.occurrenceStartMs);
+                if (masterLoad.status == MasterLoadResult.Status.ERROR) {
+                    return MobileAssistantStore.errorResult(
+                            MobileAssistantStore.ERROR_EXECUTION_FAILED,
+                            "Unable to read recurring calendar event snapshot."
+                    );
+                }
+                if (masterLoad.status == MasterLoadResult.Status.NOT_FOUND) {
+                    return MobileAssistantStore.errorResult(
+                            MobileAssistantStore.ERROR_NOT_FOUND,
+                            "Event not found."
+                    );
+                }
+                master = masterLoad.snapshot;
+            }
             boolean needExistingDesc = spec.notes != null || spec.url != null || spec.clearUrl;
             String existingDescription = null;
             if (needExistingDesc) {
+                Long descTargetId = null;
                 if (spec.isRecurringOccurrence && master != null && master.existingExceptionEventId != null) {
-                    existingDescription = loadEventDescription(cr, master.existingExceptionEventId);
+                    descTargetId = master.existingExceptionEventId;
                 } else if (!spec.isRecurringOccurrence) {
-                    existingDescription = loadEventDescription(cr, spec.eventId);
+                    descTargetId = spec.eventId;
+                }
+                if (descTargetId != null) {
+                    DescriptionRead read = loadEventDescription(cr, descTargetId);
+                    if (read.status == DescriptionRead.Status.ERROR) {
+                        return MobileAssistantStore.errorResult(
+                                MobileAssistantStore.ERROR_EXECUTION_FAILED,
+                                "Unable to read existing event description."
+                        );
+                    }
+                    if (read.status == DescriptionRead.Status.NOT_FOUND) {
+                        return MobileAssistantStore.errorResult(
+                                MobileAssistantStore.ERROR_NOT_FOUND,
+                                "Event not found."
+                        );
+                    }
+                    existingDescription = read.value;
                 }
             }
             List<PlannedOp> plan = planEventUpdate(spec, master, existingDescription);
@@ -1372,7 +1539,7 @@ public final class MobileAssistantCalendarHelper {
         if (payload != null && payload.has("url") && !payload.isNull("url")) {
             deepLinkUrl = MobileAssistantStore.sanitizeUrl(payload, "url");
             if (deepLinkUrl == null) {
-                return MobileAssistantStore.errorResult(MobileAssistantStore.ERROR_INVALID_REQUEST, "Invalid deep-link url.");
+                return MobileAssistantStore.errorResult(MobileAssistantStore.ERROR_INVALID_PAYLOAD, "Invalid deep-link url.");
             }
         }
         Long dueMs = null;

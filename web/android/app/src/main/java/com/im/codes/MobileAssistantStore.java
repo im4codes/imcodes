@@ -85,6 +85,7 @@ public final class MobileAssistantStore {
     public static final String ERROR_CAPABILITY_DISABLED = "capability_disabled";
     public static final String ERROR_PERMISSION_DENIED = "permission_denied";
     public static final String ERROR_INVALID_REQUEST = "invalid_request";
+    public static final String ERROR_INVALID_PAYLOAD = "invalid_payload";
     public static final String ERROR_NOT_FOUND = "not_found";
     public static final String ERROR_NO_WRITABLE_CALENDAR = "no_writable_calendar";
     public static final String ERROR_ACCOUNT_MISMATCH = "account_mismatch";
@@ -1050,23 +1051,26 @@ public final class MobileAssistantStore {
     }
 
     /**
-     * Strictly validates a deep-link URL for calendar events and reminders.
-     * Allows only {@code imcodes:} and {@code https:} with no userinfo, whitespace, or control chars.
+     * Strictly validates a hierarchical deep-link URL for calendar events and reminders.
+     * Allows only {@code imcodes://} and {@code https://} with no userinfo, whitespace,
+     * or control characters (no implicit trimming).
      */
     @Nullable
     public static String normalizeDeepLinkUrl(@Nullable String raw) {
-        if (raw == null) return null;
-        String trimmed = raw.trim();
-        if (trimmed.isEmpty() || trimmed.length() > MAX_URL_CHARS) return null;
-        for (int i = 0; i < trimmed.length(); i++) {
-            char ch = trimmed.charAt(i);
+        if (raw == null || raw.isEmpty() || raw.length() > MAX_URL_CHARS) return null;
+        for (int i = 0; i < raw.length(); i++) {
+            char ch = raw.charAt(i);
             if (ch <= 0x1F || ch == 0x7F || Character.isWhitespace(ch)) {
                 return null;
             }
         }
-        if (RAW_AUTHORITY_USERINFO_PATTERN.matcher(trimmed).find()) return null;
+        String lower = raw.toLowerCase(Locale.US);
+        if (!lower.startsWith("imcodes://") && !lower.startsWith("https://")) {
+            return null;
+        }
+        if (RAW_AUTHORITY_USERINFO_PATTERN.matcher(raw).find()) return null;
         try {
-            java.net.URI uri = new java.net.URI(trimmed);
+            java.net.URI uri = new java.net.URI(raw);
             String scheme = uri.getScheme() != null ? uri.getScheme().toLowerCase(Locale.US) : "";
             if (!"imcodes".equals(scheme) && !"https".equals(scheme)) {
                 return null;
@@ -1084,7 +1088,7 @@ public final class MobileAssistantStore {
                 boolean hasPath = rawPath != null && !rawPath.replaceAll("^/+", "").isEmpty();
                 if (!hasHost && !hasPath) return null;
             }
-            return trimmed;
+            return raw;
         } catch (Exception ignored) {
             return null;
         }
