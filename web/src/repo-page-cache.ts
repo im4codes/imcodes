@@ -71,6 +71,7 @@ let lifecycleListenersRegistered = false;
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
 let persistDirty = false;
 let lastPersistedPayload: string | null = null;
+let storageMayContainLegacyKey = false;
 
 function cancelPersistTimer(): void {
   if (persistTimer !== null) {
@@ -591,7 +592,11 @@ function ensureHydrated(): void {
   if (storageHydrated) return;
   storageHydrated = true;
   const raw = readSafeLocalStorageItem(REPO_PAGE_CACHE_STORAGE_KEY);
-  if (!raw) return;
+  if (!raw) {
+    storageMayContainLegacyKey = false;
+    return;
+  }
+  storageMayContainLegacyKey = true;
   try {
     const parsed = JSON.parse(raw);
     if (
@@ -625,11 +630,13 @@ function persistToStorage(): void {
   }
   const { entries, payload } = buildCompactStoragePayload([...repoPageCache.entries()]);
   if (entries.length === 0) {
-    if (lastPersistedPayload !== null) {
+    // Also remove unseeded legacy, corrupt, or oversized keys when flushing an empty snapshot.
+    if (lastPersistedPayload !== null || storageMayContainLegacyKey) {
       try {
         storage.removeItem(REPO_PAGE_CACHE_STORAGE_KEY);
+        storageMayContainLegacyKey = false;
       } catch {
-        // Ignore storage errors during empty cache cleanup.
+        // Keep storageMayContainLegacyKey set so a later flush retries removal.
       }
       lastPersistedPayload = null;
     }
@@ -650,6 +657,7 @@ function persistToStorage(): void {
       }
       storage.setItem(REPO_PAGE_CACHE_STORAGE_KEY, candidatePayload);
       lastPersistedPayload = candidatePayload;
+      storageMayContainLegacyKey = true;
       persistDirty = false;
       return;
     } catch {
@@ -661,6 +669,7 @@ function persistToStorage(): void {
   }
   try {
     storage.removeItem(REPO_PAGE_CACHE_STORAGE_KEY);
+    storageMayContainLegacyKey = false;
   } catch {
     // Graceful fallback: keep working in-memory cache even if storage fails completely.
   }
@@ -726,6 +735,7 @@ export function clearRepoPageCache(): void {
   cancelPersistTimer();
   persistDirty = false;
   lastPersistedPayload = null;
+  storageMayContainLegacyKey = false;
   repoPageCache.clear();
   storageHydrated = true;
   const storage = readStorage();
@@ -733,7 +743,7 @@ export function clearRepoPageCache(): void {
   try {
     storage.removeItem(REPO_PAGE_CACHE_STORAGE_KEY);
   } catch {
-    // Ignore storage errors during cache reset.
+    storageMayContainLegacyKey = true;
   }
 }
 
@@ -741,6 +751,7 @@ export function __resetRepoPageCacheMemoryForTests(): void {
   cancelPersistTimer();
   persistDirty = false;
   lastPersistedPayload = null;
+  storageMayContainLegacyKey = false;
   repoPageCache.clear();
   storageHydrated = false;
 }

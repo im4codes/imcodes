@@ -260,4 +260,46 @@ describe('repo-page-cache persistence bounds, debouncing, short-circuit, and mem
       localStorage.setItem = origSetItem;
     }
   });
+
+  it('removes oversized legacy persisted key when flushing an empty snapshot after mobile memory-warning', () => {
+    const legacyKey = makeRepoPageCacheKey({ serverId: 'srv-mob-legacy', projectDir: '/legacy-big' });
+    const legacyEntry = makeHeavyEntry('legacy-big', { titleSize: 5000, detailSize: 20_000, items: 50 });
+    const legacyRaw = JSON.stringify({ v: 1, entries: [[legacyKey, legacyEntry]] });
+    expect(new TextEncoder().encode(legacyRaw).byteLength).toBeGreaterThan(REPO_PAGE_CACHE_MAX_STORAGE_CHARS);
+    localStorage.setItem(REPO_PAGE_CACHE_STORAGE_KEY, legacyRaw);
+
+    const prevAttr = document.documentElement.getAttribute('data-native-platform');
+    document.documentElement.setAttribute('data-native-platform', 'ios');
+    try {
+      const nextKey = makeRepoPageCacheKey({ serverId: 'srv-mob-legacy', projectDir: '/new-small' });
+      setRepoPageCache(nextKey, makeHeavyEntry('new-small', { titleSize: 8, detailSize: 32, items: 2 }));
+      // Mobile memory-warning trims in-memory cache to 0 before the debounced write fires.
+      window.dispatchEvent(new CustomEvent('imcodes:memory-warning'));
+      expect(getRepoPageCache(nextKey)).toBeNull();
+
+      // Flushing the dirty empty snapshot must remove the oversized legacy key instead of leaving it behind.
+      flushRepoPageCachePersist();
+      expect(localStorage.getItem(REPO_PAGE_CACHE_STORAGE_KEY)).toBeNull();
+    } finally {
+      if (prevAttr === null) {
+        document.documentElement.removeAttribute('data-native-platform');
+      } else {
+        document.documentElement.setAttribute('data-native-platform', prevAttr);
+      }
+    }
+  });
+
+  it('removes stale legacy key when a single uncompactable entry exceeds storage budget', () => {
+    const legacyKey = makeRepoPageCacheKey({ serverId: 'srv-uncomp', projectDir: '/old' });
+    const legacyRaw = JSON.stringify({ v: 1, entries: [[legacyKey, makeHeavyEntry('old', { titleSize: 5000, detailSize: 20_000, items: 50 })]] });
+    expect(new TextEncoder().encode(legacyRaw).byteLength).toBeGreaterThan(REPO_PAGE_CACHE_MAX_STORAGE_CHARS);
+    localStorage.setItem(REPO_PAGE_CACHE_STORAGE_KEY, legacyRaw);
+
+    const hugeKey = makeRepoPageCacheKey({ serverId: 'srv-uncomp', projectDir: '/huge-ctx' });
+    const hugeEntry = makeHeavyEntry('huge-ctx', { titleSize: 0, detailSize: 0, items: 0 });
+    hugeEntry.context = { status: 'ok', repo: 'r'.repeat(REPO_PAGE_CACHE_MAX_STORAGE_CHARS + 1024) };
+    setRepoPageCache(hugeKey, hugeEntry);
+    flushRepoPageCachePersist();
+    expect(localStorage.getItem(REPO_PAGE_CACHE_STORAGE_KEY)).toBeNull();
+  });
 });

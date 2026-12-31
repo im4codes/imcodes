@@ -249,28 +249,6 @@ impl OcrEngine for VisionOcrEngine {
 
             let mut guard = self.worker.lock().await;
             let worker = self.ensure_worker(&mut guard).await?;
-            let stdin = match worker.stdin.as_mut() {
-                Some(stdin) => stdin,
-                None => {
-                    if let Some(old) = guard.take() {
-                        shutdown_worker(old, true).await;
-                    }
-                    return Err("ocr_unavailable: vision helper stdin closed".into());
-                }
-            };
-            if let Err(err) = stdin.write_all(&line).await {
-                if let Some(old) = guard.take() {
-                    shutdown_worker(old, true).await;
-                }
-                return Err(format!("ocr_unavailable: vision helper write failed: {err}"));
-            }
-            if let Err(err) = stdin.flush().await {
-                if let Some(old) = guard.take() {
-                    shutdown_worker(old, true).await;
-                }
-                return Err(format!("ocr_unavailable: vision helper flush failed: {err}"));
-            }
-            let mut response_line = String::new();
             // Allow extra time on the first call after spawning so Apple Vision can finish
             // cold-loading its recognition models on newer macOS versions.
             let timeout_dur = if worker.cold_start {
@@ -278,18 +256,37 @@ impl OcrEngine for VisionOcrEngine {
             } else {
                 self.request_timeout
             };
-            let n = match tokio::time::timeout(
-                timeout_dur,
-                worker.stdout.read_line(&mut response_line),
-            )
-            .await
-            {
-                Ok(Ok(n)) => n,
+            // Bound write, flush, and read under one deadline so a stalled worker whose
+            // stdin pipe fills up cannot hold the mutex indefinitely.
+            let io_result = tokio::time::timeout(timeout_dur, async {
+                let stdin = worker
+                    .stdin
+                    .as_mut()
+                    .ok_or_else(|| "ocr_unavailable: vision helper stdin closed".to_string())?;
+                stdin
+                    .write_all(&line)
+                    .await
+                    .map_err(|err| format!("ocr_unavailable: vision helper write failed: {err}"))?;
+                stdin
+                    .flush()
+                    .await
+                    .map_err(|err| format!("ocr_unavailable: vision helper flush failed: {err}"))?;
+                let mut response_line = String::new();
+                let n = worker
+                    .stdout
+                    .read_line(&mut response_line)
+                    .await
+                    .map_err(|err| format!("ocr_unavailable: vision helper read failed: {err}"))?;
+                Ok::<(usize, String), String>((n, response_line))
+            })
+            .await;
+            let (n, response_line) = match io_result {
+                Ok(Ok(pair)) => pair,
                 Ok(Err(err)) => {
                     if let Some(old) = guard.take() {
                         shutdown_worker(old, true).await;
                     }
-                    return Err(format!("ocr_unavailable: vision helper read failed: {err}"));
+                    return Err(err);
                 }
                 Err(_) => {
                     if let Some(old) = guard.take() {
@@ -481,22 +478,13 @@ mod tests {
     }
 
     fn process_exists(pid: u32) -> bool {
-        // Wait briefly? No, caller already waited on shutdown_worker; check kill(pid, 0) and /proc/<pid>/stat.
+        // Zombies still report kill(pid, 0) == 0 until reaped; treat them as existing so tests
+        // fail if a terminated worker is ever leaked unreaped.
         let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
-        if rc != 0 {
-            return false;
+        if rc == 0 {
+            return true;
         }
-        #[cfg(target_os = "linux")]
-        {
-            if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-                if let Some(after_paren) = stat.rsplit(") ").next() {
-                    if after_paren.starts_with("Z ") {
-                        return false;
-                    }
-                }
-            }
-        }
-        true
+        std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
     }
 
     #[tokio::test]
@@ -648,5 +636,65 @@ done
         assert!(e2.contains("exited unexpectedly"), "unexpected: {e2}");
         let ok = engine.recognize(b"png", &region).await.expect("recovers on third call");
         assert!(ok[0].text.starts_with("ok-"));
+    }
+
+    #[tokio::test]
+    async fn kills_worker_stalled_before_reading_stdin_on_large_frame_and_recovers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("stalled-once");
+        let pid_file = dir.path().join("stalled-pid");
+        let script = write_script(
+            dir.path(),
+            "fake-ocr-stdin-stall.sh",
+            &format!(
+                r#"#!/bin/sh
+if [ ! -f "{marker}" ]; then
+  echo "$$" > "{pid_file}"
+  touch "{marker}"
+  sleep 10
+  exit 0
+fi
+while IFS= read -r _line; do
+  printf '{{"ok":true,"hits":[{{"text":"recovered-large-%s","confidence":1.0,"bbox":[0.0,0.0,1.0,1.0]}}]}}\n' "$$"
+done
+"#,
+                marker = marker.display(),
+                pid_file = pid_file.display(),
+            ),
+        );
+        let engine = VisionOcrEngine::with_limits(
+            script,
+            true,
+            10,
+            Duration::from_secs(60),
+            Duration::from_millis(150),
+            Duration::from_millis(150),
+        );
+        let region = ScanRegion::default();
+        // >512 KiB encoded payload exceeds standard 64 KiB pipe capacity so write_all stalls if unbounded.
+        let large_png = vec![0x42u8; 512 * 1024];
+        let started = Instant::now();
+        let err = engine
+            .recognize(&large_png, &region)
+            .await
+            .expect_err("write stall must time out");
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "timeout exceeded expected bound: {:?}",
+            started.elapsed()
+        );
+        let stalled_pid: u32 = std::fs::read_to_string(&pid_file)
+            .expect("read stalled pid")
+            .trim()
+            .parse()
+            .expect("parse pid");
+        assert!(!process_exists(stalled_pid), "stalled worker pid {stalled_pid} should be reaped");
+
+        let recovered = engine
+            .recognize(b"small", &region)
+            .await
+            .expect("next call recovers after stdin write stall");
+        assert!(recovered[0].text.starts_with("recovered-large-"));
     }
 }
