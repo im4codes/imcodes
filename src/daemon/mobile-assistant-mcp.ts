@@ -11,6 +11,7 @@ import {
   MOBILE_ASSISTANT_MCP_TOOLS,
   MOBILE_ASSISTANT_MCP_TOOL_NAME_LIST,
   buildMobileAssistantSessionDeepLink,
+  normalizeMobileAssistantDeepLinkUrl,
   type MobileAssistantCommand,
   type MobileAssistantMcpToolName,
 } from '../../shared/mobile-assistant.js';
@@ -279,6 +280,26 @@ export function createMobileAssistantMcpToolHandlers(
     sessionName: caller.sessionName,
   });
 
+  const applyValidatedPayloadUrl = (
+    payload: Record<string, unknown>,
+    opts: { defaultUrl?: string | null; allowClear?: boolean },
+  ): ToolResult | null => {
+    if (payload.url === undefined) {
+      if (opts.defaultUrl) payload.url = opts.defaultUrl;
+      return null;
+    }
+    if (opts.allowClear && (payload.url === null || payload.url === '')) {
+      payload.url = '';
+      return null;
+    }
+    const valid = normalizeMobileAssistantDeepLinkUrl(payload.url);
+    if (!valid) {
+      return { status: 'error', reason: MCP_ERROR_REASONS.VALIDATION_FAILED, message: 'invalid url' };
+    }
+    payload.url = valid;
+    return null;
+  };
+
   const handlers: Record<MobileAssistantMcpToolName, ToolHandler> = {
     [MOBILE_ASSISTANT_MCP_TOOLS.STATUS]: async (input) => {
       const args = asRecord(input);
@@ -310,9 +331,8 @@ export function createMobileAssistantMcpToolHandlers(
           return invokeCommand(MOBILE_ASSISTANT_COMMAND.ALARM_LIST, {}, args, options);
         case MOBILE_ASSISTANT_ALARM_ACTION.CREATE: {
           const payload = pickDefined(args, ['label', 'kind', 'hour', 'minute', 'weekdays', 'durationSeconds', 'fireAtMs', 'url']);
-          if (payload.url === undefined && defaultSessionUrl) {
-            payload.url = defaultSessionUrl;
-          }
+          const urlError = applyValidatedPayloadUrl(payload, { defaultUrl: defaultSessionUrl });
+          if (urlError) return urlError;
           return invokeCommand(
             MOBILE_ASSISTANT_COMMAND.ALARM_CREATE,
             payload,
@@ -339,9 +359,8 @@ export function createMobileAssistantMcpToolHandlers(
           );
         case MOBILE_ASSISTANT_CALENDAR_ACTION.CREATE_EVENT: {
           const payload = pickDefined(args, ['title', 'startIso', 'endIso', 'allDay', 'location', 'notes', 'alarmOffsetMinutes', 'url']);
-          if (payload.url === undefined && defaultSessionUrl) {
-            payload.url = defaultSessionUrl;
-          }
+          const urlError = applyValidatedPayloadUrl(payload, { defaultUrl: defaultSessionUrl });
+          if (urlError) return urlError;
           return invokeCommand(
             MOBILE_ASSISTANT_COMMAND.CALENDAR_CREATE_EVENT,
             payload,
@@ -349,13 +368,17 @@ export function createMobileAssistantMcpToolHandlers(
             options,
           );
         }
-        case MOBILE_ASSISTANT_CALENDAR_ACTION.UPDATE_EVENT:
+        case MOBILE_ASSISTANT_CALENDAR_ACTION.UPDATE_EVENT: {
+          const payload = pickDefined(args, ['id', 'title', 'startIso', 'endIso', 'allDay', 'location', 'notes', 'alarmOffsetMinutes', 'url']);
+          const urlError = applyValidatedPayloadUrl(payload, { allowClear: true });
+          if (urlError) return urlError;
           return invokeCommand(
             MOBILE_ASSISTANT_COMMAND.CALENDAR_UPDATE_EVENT,
-            pickDefined(args, ['id', 'title', 'startIso', 'endIso', 'allDay', 'location', 'notes', 'alarmOffsetMinutes', 'url']),
+            payload,
             args,
             options,
           );
+        }
         case MOBILE_ASSISTANT_CALENDAR_ACTION.DELETE_EVENT:
           return invokeCommand(MOBILE_ASSISTANT_COMMAND.CALENDAR_DELETE_EVENT, pickDefined(args, ['id']), args, options);
         case MOBILE_ASSISTANT_CALENDAR_ACTION.LIST_REMINDERS:
@@ -367,9 +390,8 @@ export function createMobileAssistantMcpToolHandlers(
           );
         case MOBILE_ASSISTANT_CALENDAR_ACTION.CREATE_REMINDER: {
           const payload = pickDefined(args, ['title', 'dueIso', 'priority', 'notes', 'url']);
-          if (payload.url === undefined && defaultSessionUrl) {
-            payload.url = defaultSessionUrl;
-          }
+          const urlError = applyValidatedPayloadUrl(payload, { defaultUrl: defaultSessionUrl });
+          if (urlError) return urlError;
           return invokeCommand(
             MOBILE_ASSISTANT_COMMAND.REMINDERS_CREATE,
             payload,

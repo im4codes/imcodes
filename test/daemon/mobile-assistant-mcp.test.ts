@@ -163,6 +163,65 @@ describe('mobile-assistant MCP tools', () => {
       title: 'No caller',
     });
     expect((calls[11]?.body?.payload as Record<string, unknown>)?.url).toBeUndefined();
+
+    // Invalid explicit URLs are rejected at the daemon boundary across all URL-accepting actions without calling fetch.
+    const callsBeforeInvalid = fakeFetch.mock.calls.length;
+    for (const badUrl of [
+      'http://app.im.codes/open?session=a',
+      'javascript:alert(1)',
+      'file:///etc/passwd',
+      'https://user:pass@app.im.codes/open',
+      'https://app.im.codes/open\r\n',
+      '   ',
+      '',
+    ]) {
+      const alarmErr = await handlers[MOBILE_ASSISTANT_MCP_TOOLS.ALARM_MANAGE]({
+        action: 'create',
+        durationSeconds: 60,
+        url: badUrl,
+      });
+      expect(alarmErr).toMatchObject({ status: 'error', reason: 'validation_failed' });
+
+      const eventErr = await handlers[MOBILE_ASSISTANT_MCP_TOOLS.CALENDAR_MANAGE]({
+        action: 'create_event',
+        title: 'Bad',
+        startIso: '2026-12-31T09:00:00Z',
+        endIso: '2026-12-31T09:30:00Z',
+        url: badUrl,
+      });
+      expect(eventErr).toMatchObject({ status: 'error', reason: 'validation_failed' });
+
+      const reminderErr = await handlers[MOBILE_ASSISTANT_MCP_TOOLS.CALENDAR_MANAGE]({
+        action: 'create_reminder',
+        title: 'Bad',
+        url: badUrl,
+      });
+      expect(reminderErr).toMatchObject({ status: 'error', reason: 'validation_failed' });
+
+      if (badUrl !== '') {
+        const updateErr = await handlers[MOBILE_ASSISTANT_MCP_TOOLS.CALENDAR_MANAGE]({
+          action: 'update_event',
+          id: 'ev-1',
+          url: badUrl,
+        });
+        expect(updateErr).toMatchObject({ status: 'error', reason: 'validation_failed' });
+      }
+    }
+    expect(fakeFetch.mock.calls.length).toBe(callsBeforeInvalid);
+
+    // update_event still permits explicit clearing with "" or null.
+    await handlers[MOBILE_ASSISTANT_MCP_TOOLS.CALENDAR_MANAGE]({
+      action: 'update_event',
+      id: 'ev-1',
+      url: '',
+    });
+    expect((calls[12]?.body?.payload as Record<string, unknown>)?.url).toBe('');
+    await handlers[MOBILE_ASSISTANT_MCP_TOOLS.CALENDAR_MANAGE]({
+      action: 'update_event',
+      id: 'ev-1',
+      url: null,
+    });
+    expect((calls[13]?.body?.payload as Record<string, unknown>)?.url).toBe('');
   });
 
   it('stays hidden from initial dynamic bootstrap and is discoverable via group:mobile-assistant', async () => {
