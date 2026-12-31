@@ -6420,7 +6420,8 @@
     "empty_sheet": "This spreadsheet is empty",
     "pdf_page_count": "{{count}} pages",
     "pdf_load_failed": "PDF preview failed: {{error}}",
-    "pdf_retry": "Retry"
+    "pdf_retry": "Retry",
+    "pdf_empty": "This PDF has no pages"
   },
   "doc_share": {
     "share_btn": "Share",

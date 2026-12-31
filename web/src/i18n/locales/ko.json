@@ -6420,7 +6420,8 @@
     "empty_sheet": "이 스프레드시트가 비어 있습니다",
     "pdf_page_count": "총 {{count}}페이지",
     "pdf_load_failed": "PDF 미리보기 실패: {{error}}",
-    "pdf_retry": "다시 시도"
+    "pdf_retry": "다시 시도",
+    "pdf_empty": "이 PDF에는 표시할 페이지가 없습니다"
   },
   "doc_share": {
     "share_btn": "공유",

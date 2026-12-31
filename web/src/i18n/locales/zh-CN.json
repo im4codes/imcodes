@@ -6420,7 +6420,8 @@
     "empty_sheet": "当前表格为空",
     "pdf_page_count": "共 {{count}} 页",
     "pdf_load_failed": "PDF 预览失败：{{error}}",
-    "pdf_retry": "重试"
+    "pdf_retry": "重试",
+    "pdf_empty": "此 PDF 没有可显示的页面"
   },
   "doc_share": {
     "share_btn": "共享权限",

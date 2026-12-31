@@ -7,6 +7,8 @@ const PDF_RESIZE_DEBOUNCE_MS = 150;
 const PDF_RESIZE_THRESHOLD_PX = 6;
 const PDF_DEFAULT_ASPECT_RATIO = 1.414;
 const PDF_OBSERVER_ROOT_MARGIN = '800px 0px';
+const PDF_FALLBACK_VIEWPORT_HEIGHT_PX = 600;
+const PDF_FALLBACK_BUFFER_PAGES = 2;
 
 let pdfWorkerBlobUrl: string | null = null;
 let pdfWorkerSrcPromise: Promise<string> | null = null;
@@ -59,6 +61,17 @@ interface PdfLoadingTaskLike {
   promise: Promise<PdfDocumentLike>;
   destroy?: () => unknown;
 }
+
+interface ActiveRenderEntry {
+  task: PdfRenderTaskLike;
+  canvas: HTMLCanvasElement;
+  handedOff: boolean;
+}
+
+type PdfErrorState =
+  | { kind: 'empty' }
+  | { kind: 'message'; detail: string }
+  | null;
 
 export interface PdfLocalPreviewProps {
   data: ArrayBuffer;
@@ -116,7 +129,7 @@ export function PdfLocalPreview({
   const { t } = useTranslation();
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const pagesHostRef = useRef<HTMLDivElement>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PdfErrorState>(null);
   const [pageCount, setPageCount] = useState<number>(0);
   const [retryKey, setRetryKey] = useState(0);
 
@@ -143,19 +156,27 @@ export function PdfLocalPreview({
 
     const pageSlots = new Map<number, HTMLDivElement>();
     const pageAspectRatios = new Map<number, number>();
+    const pageHeights = new Map<number, number>();
     const mountedCanvases = new Map<number, { canvas: HTMLCanvasElement; lastUsedAt: number }>();
-    const activeRenderTasks = new Map<number, PdfRenderTaskLike>();
+    const activeRenders = new Map<number, ActiveRenderEntry>();
     const intersectingPages = new Set<number>();
     const renderQueue: number[] = [];
     const queuedPages = new Set<number>();
 
     const hasIntersectionObserver = typeof IntersectionObserver === 'function';
 
-    function releaseAllCanvases(): void {
-      for (const [, task] of activeRenderTasks) {
-        safeCancelRenderTask(task);
+    function releaseActiveRender(entry: ActiveRenderEntry): void {
+      safeCancelRenderTask(entry.task);
+      if (!entry.handedOff) {
+        releaseCanvas(entry.canvas);
       }
-      activeRenderTasks.clear();
+    }
+
+    function releaseAllCanvases(): void {
+      for (const [, entry] of activeRenders) {
+        releaseActiveRender(entry);
+      }
+      activeRenders.clear();
       for (const [, entry] of mountedCanvases) {
         releaseCanvas(entry.canvas);
       }
@@ -171,20 +192,27 @@ export function PdfLocalPreview({
       const slot = pageSlots.get(pageNumber);
       if (!slot) return;
       const ratio = pageAspectRatios.get(pageNumber) ?? defaultAspectRatio;
+      const height = Math.max(1, Math.round(width * ratio));
+      pageHeights.set(pageNumber, height);
       slot.style.width = `${width}px`;
-      slot.style.height = `${Math.max(1, Math.round(width * ratio))}px`;
+      slot.style.height = `${height}px`;
     }
 
     function buildPageSlots(numPages: number, width: number): void {
       hostEl.innerHTML = '';
       pageSlots.clear();
+      pageHeights.clear();
       for (let i = 1; i <= numPages; i += 1) {
         const slot = document.createElement('div');
+        // Keep `data-pdf-page-number` strictly on page slots so
+        // `querySelectorAll('[data-pdf-page-number]').length === pdfDoc.numPages`.
         slot.dataset.pdfPageNumber = String(i);
         slot.style.position = 'relative';
         slot.style.width = `${width}px`;
         const ratio = pageAspectRatios.get(i) ?? defaultAspectRatio;
-        slot.style.height = `${Math.max(1, Math.round(width * ratio))}px`;
+        const height = Math.max(1, Math.round(width * ratio));
+        pageHeights.set(i, height);
+        slot.style.height = `${height}px`;
         slot.style.marginBottom = '8px';
         slot.style.borderRadius = '2px';
         slot.style.boxShadow = '0 1px 4px rgba(0,0,0,0.3)';
@@ -223,10 +251,10 @@ export function PdfLocalPreview({
           return a[1].lastUsedAt - b[1].lastUsedAt;
         });
         const [evictPageNum, evictEntry] = candidates[0]!;
-        const inflight = activeRenderTasks.get(evictPageNum);
+        const inflight = activeRenders.get(evictPageNum);
         if (inflight) {
-          safeCancelRenderTask(inflight);
-          activeRenderTasks.delete(evictPageNum);
+          activeRenders.delete(evictPageNum);
+          releaseActiveRender(inflight);
         }
         releaseCanvas(evictEntry.canvas);
         mountedCanvases.delete(evictPageNum);
@@ -240,7 +268,16 @@ export function PdfLocalPreview({
         existing.lastUsedAt = ++useSeq;
         return;
       }
-      if (queuedPages.has(pageNumber)) return;
+      if (queuedPages.has(pageNumber)) {
+        if (highPriority) {
+          const idx = renderQueue.indexOf(pageNumber);
+          if (idx > 0) {
+            renderQueue.splice(idx, 1);
+            renderQueue.unshift(pageNumber);
+          }
+        }
+        return;
+      }
       queuedPages.add(pageNumber);
       if (highPriority) {
         renderQueue.unshift(pageNumber);
@@ -256,6 +293,60 @@ export function PdfLocalPreview({
       enqueuePage(pageNumber - 1, false);
     }
 
+    /**
+     * Unified viewport window calculator for environments without IntersectionObserver.
+     * Uses accumulated actual slot heights (supporting mixed page orientations) and
+     * keeps the visible pages + bounded buffer mounted without ever scanning the whole PDF.
+     */
+    function scheduleFallbackViewportWindow(width: number, generation: number): void {
+      if (cancelled || !pdfDoc || width < 10) return;
+      const numPages = pdfDoc.numPages;
+      const viewportTop = Math.max(0, containerEl.scrollTop || 0);
+      const viewportHeight = containerEl.clientHeight > 0 ? containerEl.clientHeight : PDF_FALLBACK_VIEWPORT_HEIGHT_PX;
+      const viewportBottom = viewportTop + viewportHeight;
+
+      let cursorTop = 0;
+      let firstVisible = -1;
+      let lastVisible = -1;
+
+      for (let i = 1; i <= numPages; i += 1) {
+        const slotHeight = pageHeights.get(i) ?? Math.max(1, Math.round(width * (pageAspectRatios.get(i) ?? defaultAspectRatio)));
+        const slotBottom = cursorTop + slotHeight;
+        if (slotBottom >= viewportTop && cursorTop <= viewportBottom) {
+          if (firstVisible === -1) firstVisible = i;
+          lastVisible = i;
+        }
+        cursorTop = slotBottom + 8;
+        if (firstVisible !== -1 && cursorTop > viewportBottom) break;
+      }
+
+      if (firstVisible === -1) {
+        firstVisible = numPages;
+        lastVisible = numPages;
+      }
+
+      const maxWindow = Math.max(1, canvasCap);
+      const winStart = Math.max(1, firstVisible - PDF_FALLBACK_BUFFER_PAGES);
+      const winEnd = Math.min(numPages, lastVisible + PDF_FALLBACK_BUFFER_PAGES, winStart + maxWindow - 1);
+
+      intersectingPages.clear();
+      clearQueue();
+      const primaryPages: number[] = [];
+      const bufferPages: number[] = [];
+      for (let p = winStart; p <= winEnd; p += 1) {
+        intersectingPages.add(p);
+        if (p >= firstVisible && p <= lastVisible) {
+          primaryPages.push(p);
+        } else {
+          bufferPages.push(p);
+        }
+      }
+      // Enqueue primary pages top-to-bottom before buffer pages so page 1 renders before page 2.
+      for (const p of primaryPages) enqueuePage(p, false);
+      for (const p of bufferPages) enqueuePage(p, false);
+      drainQueue(width, generation);
+    }
+
     async function renderSinglePage(pageNumber: number, width: number, generation: number): Promise<void> {
       if (cancelled || generation !== renderGeneration || !pdfDoc || width < 10) return;
       const slot = pageSlots.get(pageNumber);
@@ -264,6 +355,8 @@ export function PdfLocalPreview({
 
       let page: PdfPageLike | null = null;
       let reusedFirstPage = false;
+      let renderEntry: ActiveRenderEntry | null = null;
+
       try {
         if (pageNumber === 1 && cachedFirstPage) {
           page = cachedFirstPage;
@@ -291,7 +384,6 @@ export function PdfLocalPreview({
         const viewport = page.getViewport({ scale });
 
         const canvas = document.createElement('canvas');
-        canvas.dataset.pdfPageNumber = String(pageNumber);
         canvas.width = viewport.width;
         canvas.height = viewport.height;
         canvas.style.width = `${width}px`;
@@ -306,14 +398,12 @@ export function PdfLocalPreview({
         }
 
         const renderTask = page.render({ canvasContext: ctx, viewport, canvas });
-        activeRenderTasks.set(pageNumber, renderTask);
+        renderEntry = { task: renderTask, canvas, handedOff: false };
+        activeRenders.set(pageNumber, renderEntry);
+
         await renderTask.promise;
-        if (activeRenderTasks.get(pageNumber) === renderTask) {
-          activeRenderTasks.delete(pageNumber);
-        }
-        if (cancelled || generation !== renderGeneration) {
-          releaseCanvas(canvas);
-          safeCleanupPage(page);
+
+        if (cancelled || generation !== renderGeneration || activeRenders.get(pageNumber) !== renderEntry) {
           return;
         }
 
@@ -321,11 +411,22 @@ export function PdfLocalPreview({
         evictIfNeeded(pageNumber);
         slot.innerHTML = '';
         slot.appendChild(canvas);
+        renderEntry.handedOff = true;
         mountedCanvases.set(pageNumber, { canvas, lastUsedAt: ++useSeq });
-        safeCleanupPage(page);
-      } catch {
+      } catch (err) {
+        if (!cancelled && generation === renderGeneration) {
+          setError({ kind: 'message', detail: err instanceof Error ? err.message : String(err) });
+        }
+      } finally {
+        if (renderEntry) {
+          if (activeRenders.get(pageNumber) === renderEntry) {
+            activeRenders.delete(pageNumber);
+          }
+          if (!renderEntry.handedOff) {
+            releaseCanvas(renderEntry.canvas);
+          }
+        }
         if (page) safeCleanupPage(page);
-        // Cancelled or failed individual page render is ignored when superseded/unmounted.
       }
     }
 
@@ -360,19 +461,19 @@ export function PdfLocalPreview({
         applySlotDimensions(i, width);
       }
 
-      if (hasIntersectionObserver && intersectingPages.size > 0) {
-        const sorted = Array.from(intersectingPages).sort((a, b) => a - b);
-        for (const p of sorted) {
-          enqueueWithNeighbors(p, false);
+      if (hasIntersectionObserver) {
+        if (intersectingPages.size > 0) {
+          const sorted = Array.from(intersectingPages).sort((a, b) => a - b);
+          for (const p of sorted) {
+            enqueueWithNeighbors(p, false);
+          }
+        } else {
+          enqueueWithNeighbors(1, true);
         }
-      } else if (hasIntersectionObserver) {
-        enqueueWithNeighbors(1, true);
+        drainQueue(width, generation);
       } else {
-        for (let i = 1; i <= pdfDoc.numPages; i += 1) {
-          enqueuePage(i, false);
-        }
+        scheduleFallbackViewportWindow(width, generation);
       }
-      drainQueue(width, generation);
     }
 
     function setupObservers(numPages: number): void {
@@ -399,7 +500,7 @@ export function PdfLocalPreview({
               drainQueue(currentWidth, renderGeneration);
             }
           },
-          { root: scrollContainer, rootMargin: PDF_OBSERVER_ROOT_MARGIN, threshold: 0 },
+          { root: containerEl, rootMargin: PDF_OBSERVER_ROOT_MARGIN, threshold: 0 },
         );
         for (const slot of pageSlots.values()) {
           intersectionObserver.observe(slot);
@@ -407,16 +508,7 @@ export function PdfLocalPreview({
       } else {
         scrollListener = () => {
           if (cancelled || !pdfDoc || lastWidth < 10) return;
-          const slotHeight = Math.max(1, Math.round(lastWidth * defaultAspectRatio)) + 8;
-          const visibleStart = Math.max(1, Math.floor(containerEl.scrollTop / slotHeight) + 1);
-          const visibleCount = Math.max(1, Math.ceil((containerEl.clientHeight || 600) / slotHeight) + 1);
-          const visibleEnd = Math.min(numPages, visibleStart + visibleCount);
-          intersectingPages.clear();
-          for (let p = visibleStart; p <= visibleEnd; p += 1) {
-            intersectingPages.add(p);
-            enqueuePage(p, true);
-          }
-          drainQueue(lastWidth, renderGeneration);
+          scheduleFallbackViewportWindow(lastWidth, renderGeneration);
         };
         containerEl.addEventListener('scroll', scrollListener, { passive: true });
       }
@@ -438,7 +530,7 @@ export function PdfLocalPreview({
         }
         pdfDoc = loadedDoc;
         if (!pdfDoc.numPages || pdfDoc.numPages <= 0) {
-          setError('empty PDF (0 pages)');
+          setError({ kind: 'empty' });
           return;
         }
 
@@ -455,7 +547,7 @@ export function PdfLocalPreview({
         pageAspectRatios.set(1, defaultAspectRatio);
 
         setPageCount(pdfDoc.numPages);
-        const initialWidth = Math.floor(scrollContainer.clientWidth);
+        const initialWidth = Math.floor(containerEl.clientWidth);
         buildPageSlots(pdfDoc.numPages, Math.max(0, initialWidth));
         setupObservers(pdfDoc.numPages);
 
@@ -465,7 +557,7 @@ export function PdfLocalPreview({
         }
       } catch (e) {
         if (!cancelled) {
-          setError(e instanceof Error ? e.message : String(e));
+          setError({ kind: 'message', detail: e instanceof Error ? e.message : String(e) });
         }
       }
     })();
@@ -482,7 +574,7 @@ export function PdfLocalPreview({
           }, PDF_RESIZE_DEBOUNCE_MS);
         })
       : null;
-    resizeObserver?.observe(scrollContainer);
+    resizeObserver?.observe(containerEl);
 
     return () => {
       cancelled = true;
@@ -491,7 +583,7 @@ export function PdfLocalPreview({
       resizeObserver?.disconnect();
       intersectionObserver?.disconnect();
       if (scrollListener) {
-        scrollContainer.removeEventListener('scroll', scrollListener);
+        containerEl.removeEventListener('scroll', scrollListener);
       }
       clearTimeout(resizeTimer);
       releaseAllCanvases();
@@ -507,10 +599,13 @@ export function PdfLocalPreview({
   }, [data, retryKey, maxRenderedCanvases]);
 
   if (error) {
+    const errorMessage = error.kind === 'empty'
+      ? t('office_preview.pdf_empty')
+      : t('office_preview.pdf_load_failed', { error: error.detail });
     return (
       <div style={{ padding: 24, textAlign: 'center' }} data-testid="pdf-local-preview-error">
         <div style={{ color: 'var(--light-danger, #f87171)', marginBottom: 12, fontSize: 13 }}>
-          {t('office_preview.pdf_load_failed', { error })}
+          {errorMessage}
         </div>
         <button
           type="button"

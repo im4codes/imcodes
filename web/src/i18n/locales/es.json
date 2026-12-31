@@ -6420,7 +6420,8 @@
     "empty_sheet": "Esta hoja de cálculo está vacía",
     "pdf_page_count": "{{count}} páginas",
     "pdf_load_failed": "Error al previsualizar PDF: {{error}}",
-    "pdf_retry": "Reintentar"
+    "pdf_retry": "Reintentar",
+    "pdf_empty": "Este PDF no tiene páginas"
   },
   "doc_share": {
     "share_btn": "Compartir",

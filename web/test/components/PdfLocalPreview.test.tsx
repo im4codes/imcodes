@@ -73,7 +73,7 @@ function installMockIntersectionObserver(): MockIntersectionController {
   };
 }
 
-function installControllableResizeObserver(initialWidth: number) {
+function installControllableResizeObserver(initialWidth: number, clientHeight = 600) {
   let cb: ResizeObserverCallback | null = null;
   const disconnect = vi.fn();
 
@@ -81,6 +81,12 @@ function installControllableResizeObserver(initialWidth: number) {
     configurable: true,
     get() {
       return initialWidth;
+    },
+  });
+  Object.defineProperty(HTMLElement.prototype, 'clientHeight', {
+    configurable: true,
+    get() {
+      return clientHeight;
     },
   });
 
@@ -119,13 +125,13 @@ function deferred<T>() {
 function makeMockPdfDoc(options: {
   numPages: number;
   aspectForPage?: (pageNumber: number) => { w: number; h: number };
-  onRender?: (pageNumber: number, viewport: { width: number; height: number }) => { promise: Promise<void>; cancel?: () => void };
+  onRender?: (pageNumber: number, viewport: { width: number; height: number }, canvas: HTMLCanvasElement) => { promise: Promise<void>; cancel?: () => void };
 }) {
   const cleanupSpy = vi.fn();
   const destroyDocSpy = vi.fn();
   const destroyTaskSpy = vi.fn();
   const renderCancelSpies = new Map<number, ReturnType<typeof vi.fn>>();
-  const renderedViewports: Array<{ pageNumber: number; width: number; height: number }> = [];
+  const renderedViewports: Array<{ pageNumber: number; width: number; height: number; canvas: HTMLCanvasElement }> = [];
 
   const getPage = vi.fn(async (pageNumber: number) => {
     const dim = options.aspectForPage?.(pageNumber) ?? { w: 100, h: 140 };
@@ -133,10 +139,10 @@ function makeMockPdfDoc(options: {
       pageNumber,
       getViewport: ({ scale }: { scale: number }) => ({ width: dim.w * scale, height: dim.h * scale }),
       cleanup: () => cleanupSpy(pageNumber),
-      render: vi.fn(({ viewport }: { viewport: { width: number; height: number } }) => {
-        renderedViewports.push({ pageNumber, width: viewport.width, height: viewport.height });
+      render: vi.fn(({ viewport, canvas }: { viewport: { width: number; height: number }; canvas: HTMLCanvasElement }) => {
+        renderedViewports.push({ pageNumber, width: viewport.width, height: viewport.height, canvas });
         if (options.onRender) {
-          return options.onRender(pageNumber, viewport);
+          return options.onRender(pageNumber, viewport, canvas);
         }
         const cancel = vi.fn();
         renderCancelSpies.set(pageNumber, cancel);
@@ -200,7 +206,7 @@ describe('PdfLocalPreview', () => {
     vi.stubGlobal('ResizeObserver', originalRO);
   });
 
-  it('creates all 54 page slots without the 20-page truncation, renders pages 21 and 54, and uses localized total page count', async () => {
+  it('creates exact 54 [data-pdf-page-number] slots without duplicating onto canvases, renders pages 21 and 54, and uses localized total page count', async () => {
     const io = installMockIntersectionObserver();
     installControllableResizeObserver(400);
     const mock = makeMockPdfDoc({ numPages: 54 });
@@ -212,7 +218,6 @@ describe('PdfLocalPreview', () => {
     const footer = await findByTestId('pdf-local-preview-page-count');
     expect(footer.textContent).toBe('office_preview.pdf_page_count:{"count":54}');
     expect(container.textContent).not.toContain('Showing 20 of 54 pages');
-    expect(container.querySelectorAll('div[data-pdf-page-number]')).toHaveLength(54);
 
     // Jump directly to page 21 and page 54 via IntersectionObserver.
     await act(async () => {
@@ -223,9 +228,11 @@ describe('PdfLocalPreview', () => {
     });
 
     await waitFor(() => {
-      expect(container.querySelector('canvas[data-pdf-page-number="21"]')).not.toBeNull();
-      expect(container.querySelector('canvas[data-pdf-page-number="54"]')).not.toBeNull();
+      expect(container.querySelector('[data-pdf-page-number="21"] canvas')).not.toBeNull();
+      expect(container.querySelector('[data-pdf-page-number="54"] canvas')).not.toBeNull();
     });
+    // Selector count MUST stay strictly 1-to-1 with pdfDoc.numPages even after canvases mount.
+    expect(container.querySelectorAll('[data-pdf-page-number]')).toHaveLength(54);
     expect(mock.cleanupSpy).toHaveBeenCalledWith(21);
     expect(mock.cleanupSpy).toHaveBeenCalledWith(54);
   });
@@ -241,9 +248,9 @@ describe('PdfLocalPreview', () => {
     const { container } = render(<PdfLocalPreview data={makePdfBuffer()} />);
 
     await waitFor(() => {
-      expect(container.querySelector('canvas[data-pdf-page-number="1"]')).not.toBeNull();
+      expect(container.querySelector('[data-pdf-page-number="1"] canvas')).not.toBeNull();
     });
-    const canvas = container.querySelector('canvas[data-pdf-page-number="1"]') as HTMLCanvasElement;
+    const canvas = container.querySelector('[data-pdf-page-number="1"] canvas') as HTMLCanvasElement;
     // width=300, DPR capped to 2 => backing store width=600 (not 900).
     expect(canvas.width).toBe(600);
     expect(canvas.style.width).toBe('300px');
@@ -259,13 +266,13 @@ describe('PdfLocalPreview', () => {
     const { container } = render(<PdfLocalPreview data={makePdfBuffer()} maxRenderedCanvases={3} />);
 
     await waitFor(() => {
-      expect(container.querySelector('canvas[data-pdf-page-number="1"]')).not.toBeNull();
+      expect(container.querySelector('[data-pdf-page-number="1"] canvas')).not.toBeNull();
     });
-    const slot1 = container.querySelector('div[data-pdf-page-number="1"]') as HTMLDivElement;
+    const slot1 = container.querySelector('[data-pdf-page-number="1"]') as HTMLDivElement;
     const savedHeight = slot1.style.height;
-    const initialCanvas1 = container.querySelector('canvas[data-pdf-page-number="1"]') as HTMLCanvasElement;
+    const initialCanvas1 = container.querySelector('[data-pdf-page-number="1"] canvas') as HTMLCanvasElement;
 
-    // Scroll far down so page 1 leaves viewport and pages 8, 9, 10, 11 enter.
+    // Scroll far down so page 1 leaves viewport and pages 8, 10 enter.
     await act(async () => {
       io.emit([
         { pageNumber: 1, isIntersecting: false },
@@ -276,10 +283,9 @@ describe('PdfLocalPreview', () => {
     });
 
     await waitFor(() => {
-      expect(container.querySelector('canvas[data-pdf-page-number="10"]')).not.toBeNull();
-      expect(container.querySelector('canvas[data-pdf-page-number="1"]')).toBeNull();
+      expect(container.querySelector('[data-pdf-page-number="10"] canvas')).not.toBeNull();
+      expect(container.querySelector('[data-pdf-page-number="1"] canvas')).toBeNull();
     });
-    // Hard cap enforced, evicted page 1 backing store zeroed, slot height preserved.
     expect(container.querySelectorAll('canvas').length).toBeLessThanOrEqual(3);
     expect(initialCanvas1.width).toBe(0);
     expect(initialCanvas1.height).toBe(0);
@@ -294,15 +300,17 @@ describe('PdfLocalPreview', () => {
       ]);
     });
     await waitFor(() => {
-      expect(container.querySelector('canvas[data-pdf-page-number="1"]')).not.toBeNull();
+      expect(container.querySelector('[data-pdf-page-number="1"] canvas')).not.toBeNull();
     });
   });
 
-  it('cancels active render tasks and destroys loadingTask and pdfDoc on unmount', async () => {
+  it('cancels active render tasks, zeros in-flight canvas backing store even when cancel rejects, and destroys loadingTask and pdfDoc on unmount', async () => {
     installMockIntersectionObserver();
     installControllableResizeObserver(320);
     const blockedRender = deferred<void>();
-    const cancelSpy = vi.fn();
+    const cancelSpy = vi.fn(() => {
+      blockedRender.reject(new Error('Rendering cancelled'));
+    });
     const mock = makeMockPdfDoc({
       numPages: 2,
       onRender: () => ({ promise: blockedRender.promise, cancel: cancelSpy }),
@@ -313,22 +321,31 @@ describe('PdfLocalPreview', () => {
     const { unmount } = render(<PdfLocalPreview data={makePdfBuffer()} />);
 
     await waitFor(() => expect(mock.renderedViewports.length).toBeGreaterThanOrEqual(1));
+    const inflightCanvas = mock.renderedViewports[0]!.canvas;
+    expect(inflightCanvas.width).toBe(320);
+    expect(inflightCanvas.height).toBe(448);
+
     unmount();
 
     expect(cancelSpy).toHaveBeenCalled();
+    expect(inflightCanvas.width).toBe(0);
+    expect(inflightCanvas.height).toBe(0);
     expect(mock.destroyTaskSpy).toHaveBeenCalled();
     expect(mock.destroyDocSpy).toHaveBeenCalled();
 
-    // Resolving after unmount causes zero errors/DOM mutations.
-    blockedRender.resolve();
-    await Promise.resolve();
+    // Let rejected cancellation settle without unhandled rejections.
+    await new Promise((r) => setTimeout(r, 0));
   });
 
-  it('shows localized error + retry button on failure or 0-page PDF and retries with an intact ArrayBuffer copy', async () => {
+  it('shows localized error on corrupt PDF, 0-page PDF (no hardcoded English), and active-generation page render failure, and retries cleanly', async () => {
     installMockIntersectionObserver();
     installControllableResizeObserver(320);
     const goodMock = makeMockPdfDoc({ numPages: 2 });
     const zeroPageMock = makeMockPdfDoc({ numPages: 0 });
+    const renderFailMock = makeMockPdfDoc({
+      numPages: 2,
+      onRender: () => ({ promise: Promise.reject(new Error('canvas decode boom')), cancel: vi.fn() }),
+    });
     const seenLengths: number[] = [];
 
     pdfjsMocks.getDocument
@@ -342,6 +359,10 @@ describe('PdfLocalPreview', () => {
       })
       .mockImplementationOnce(({ data }: { data: Uint8Array }) => {
         seenLengths.push(data.byteLength);
+        return renderFailMock.loadingTask;
+      })
+      .mockImplementationOnce(({ data }: { data: Uint8Array }) => {
+        seenLengths.push(data.byteLength);
         return goodMock.loadingTask;
       });
 
@@ -349,34 +370,44 @@ describe('PdfLocalPreview', () => {
     const { PdfLocalPreview } = await import('../../src/components/PdfLocalPreview.js');
     const { findByTestId, getByTestId, container } = render(<PdfLocalPreview data={source} />);
 
-    // First attempt: corrupt PDF error -> localized message & Retry button.
+    // Attempt 1: corrupt PDF -> localized error & retry.
     const errEl = await findByTestId('pdf-local-preview-error');
     expect(errEl.textContent).toContain('office_preview.pdf_load_failed:{"error":"corrupt stream"}');
     expect(getByTestId('pdf-local-preview-retry').textContent).toBe('office_preview.pdf_retry');
 
-    // Second attempt: 0-page PDF also renders localized error + retry (no crash).
+    // Attempt 2: 0-page PDF -> dedicated localized key (zero hardcoded English text).
     fireEvent.click(getByTestId('pdf-local-preview-retry'));
     const emptyErrEl = await findByTestId('pdf-local-preview-error');
-    expect(emptyErrEl.textContent).toContain('office_preview.pdf_load_failed');
+    expect(emptyErrEl.textContent).toContain('office_preview.pdf_empty');
+    expect(emptyErrEl.textContent).not.toContain('empty PDF');
 
-    // Third attempt: intact copied bytes succeed and render page 1.
+    // Attempt 3: current-generation page render failure -> localized error + retry (no silent blank page).
+    fireEvent.click(getByTestId('pdf-local-preview-retry'));
+    const renderErrEl = await findByTestId('pdf-local-preview-error');
+    expect(renderErrEl.textContent).toContain('office_preview.pdf_load_failed:{"error":"canvas decode boom"}');
+    expect(renderFailMock.renderedViewports[0]!.canvas.width).toBe(0);
+    expect(renderFailMock.renderedViewports[0]!.canvas.height).toBe(0);
+
+    // Attempt 4: intact copied bytes succeed and render page 1.
     fireEvent.click(getByTestId('pdf-local-preview-retry'));
     await waitFor(() => {
-      expect(container.querySelector('canvas[data-pdf-page-number="1"]')).not.toBeNull();
+      expect(container.querySelector('[data-pdf-page-number="1"] canvas')).not.toBeNull();
     });
-    expect(seenLengths).toEqual([6, 6, 6]);
+    expect(seenLengths).toEqual([6, 6, 6, 6]);
   });
 
-  it('cancels stale in-flight renders on ResizeObserver width change and renders visible pages once at new width', async () => {
+  it('cancels stale in-flight renders on ResizeObserver width change, zeros stale canvas, and renders visible pages once at new width', async () => {
     installMockIntersectionObserver();
     const resize = installControllableResizeObserver(320);
     const blockedRender = deferred<void>();
-    const cancelSpy = vi.fn();
+    const cancelSpy = vi.fn(() => {
+      blockedRender.reject(new Error('cancelled for resize'));
+    });
     let renderCount = 0;
 
     const mock = makeMockPdfDoc({
       numPages: 2,
-      onRender: (_pageNumber, viewport) => {
+      onRender: () => {
         renderCount += 1;
         if (renderCount === 1) {
           return { promise: blockedRender.promise, cancel: cancelSpy };
@@ -387,45 +418,63 @@ describe('PdfLocalPreview', () => {
     pdfjsMocks.getDocument.mockReturnValue(mock.loadingTask);
 
     const { PdfLocalPreview } = await import('../../src/components/PdfLocalPreview.js');
-    const { container } = render(<PdfLocalPreview data={makePdfBuffer()} />);
+    const { container, queryByTestId } = render(<PdfLocalPreview data={makePdfBuffer()} />);
 
     await waitFor(() => expect(renderCount).toBe(1));
+    const staleCanvas = mock.renderedViewports[0]!.canvas;
     resize.trigger(420);
     await new Promise((r) => setTimeout(r, 180));
 
     await waitFor(() => {
-      const c1 = container.querySelector('canvas[data-pdf-page-number="1"]') as HTMLCanvasElement | null;
+      const c1 = container.querySelector('[data-pdf-page-number="1"] canvas') as HTMLCanvasElement | null;
       expect(c1?.style.width).toBe('420px');
     });
     expect(cancelSpy).toHaveBeenCalled();
-
-    // Resolving the stale generation does not duplicate or overwrite canvases.
-    blockedRender.resolve();
-    await new Promise((r) => setTimeout(r, 10));
-    expect(container.querySelectorAll('canvas[data-pdf-page-number="1"]')).toHaveLength(1);
-    expect((container.querySelector('canvas[data-pdf-page-number="1"]') as HTMLCanvasElement).style.width).toBe('420px');
+    expect(staleCanvas.width).toBe(0);
+    expect(staleCanvas.height).toBe(0);
+    expect(queryByTestId('pdf-local-preview-error')).toBeNull();
+    expect(container.querySelectorAll('[data-pdf-page-number="1"] canvas')).toHaveLength(1);
   });
 
-  it('falls back cleanly without IntersectionObserver and still renders beyond page 20 within canvas cap', async () => {
+  it('keeps initial viewport rendered without IntersectionObserver, scrolls to page 25, and recovers page 1 on scroll back', async () => {
     vi.stubGlobal('IntersectionObserver', undefined as unknown as typeof IntersectionObserver);
-    installControllableResizeObserver(320);
+    installControllableResizeObserver(320, 600);
     const mock = makeMockPdfDoc({ numPages: 25 });
     pdfjsMocks.getDocument.mockReturnValue(mock.loadingTask);
 
     const { PdfLocalPreview } = await import('../../src/components/PdfLocalPreview.js');
-    const { container } = render(<PdfLocalPreview data={makePdfBuffer()} maxRenderedCanvases={5} />);
+    const { container, getByTestId } = render(<PdfLocalPreview data={makePdfBuffer()} />);
 
+    // Initial viewport at scrollTop=0 MUST keep page 1 mounted (not evicted by scanning all 25 pages).
     await waitFor(() => {
-      expect(container.querySelector('canvas[data-pdf-page-number="25"]')).not.toBeNull();
-    }, { timeout: 4000 });
-    expect(container.querySelectorAll('canvas').length).toBeLessThanOrEqual(5);
-    expect(container.querySelectorAll('div[data-pdf-page-number]')).toHaveLength(25);
+      expect(container.querySelector('[data-pdf-page-number="1"] canvas')).not.toBeNull();
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(container.querySelector('[data-pdf-page-number="1"] canvas')).not.toBeNull();
+    expect(container.querySelector('[data-pdf-page-number="25"] canvas')).toBeNull();
+    expect(container.querySelectorAll('[data-pdf-page-number]')).toHaveLength(25);
+
+    // Jump to bottom (page 25) -> renders page 25 within default cap.
+    const scroller = getByTestId('pdf-local-preview');
+    scroller.scrollTop = 24 * 456;
+    fireEvent.scroll(scroller);
+    await waitFor(() => {
+      expect(container.querySelector('[data-pdf-page-number="25"] canvas')).not.toBeNull();
+    });
+    expect(container.querySelectorAll('canvas').length).toBeLessThanOrEqual(18);
+
+    // Scroll back to top -> page 1 recovers cleanly.
+    scroller.scrollTop = 0;
+    fireEvent.scroll(scroller);
+    await waitFor(() => {
+      expect(container.querySelector('[data-pdf-page-number="1"] canvas')).not.toBeNull();
+    });
   });
 
   it('has all office_preview.pdf_* keys in exact parity across all 7 locales', () => {
     const localesDir = path.resolve(__dirname, '../../src/i18n/locales');
     const locales = ['en', 'zh-CN', 'zh-TW', 'es', 'ru', 'ja', 'ko'];
-    const requiredKeys = ['pdf_page_count', 'pdf_load_failed', 'pdf_retry'];
+    const requiredKeys = ['pdf_page_count', 'pdf_load_failed', 'pdf_retry', 'pdf_empty'];
     for (const locale of locales) {
       const json = JSON.parse(fs.readFileSync(path.join(localesDir, `${locale}.json`), 'utf8')) as {
         office_preview?: Record<string, string>;

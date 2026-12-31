@@ -214,14 +214,14 @@ describe('OfficePreview PDF worker setup', () => {
     resize.trigger(360);
     await new Promise((resolve) => setTimeout(resolve, 180));
     await waitFor(() => {
-      expect([...container.querySelectorAll('canvas')].map((canvas) => canvas.dataset.pdfPageNumber)).toEqual(['1', '2', '3']);
+      expect([...container.querySelectorAll('canvas')].map((canvas) => canvas.parentElement?.dataset.pdfPageNumber)).toEqual(['1', '2', '3']);
     });
 
     blockedPage.resolve(makePdfPage(2));
     await new Promise((resolve) => setTimeout(resolve, 0));
     await new Promise((resolve) => setTimeout(resolve, 0));
 
-    expect([...container.querySelectorAll('canvas')].map((canvas) => canvas.dataset.pdfPageNumber)).toEqual(['1', '2', '3']);
+    expect([...container.querySelectorAll('canvas')].map((canvas) => canvas.parentElement?.dataset.pdfPageNumber)).toEqual(['1', '2', '3']);
     expect([...container.querySelectorAll('canvas')].map((canvas) => canvas.style.width)).toEqual(['360px', '360px', '360px']);
   });
 });

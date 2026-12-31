@@ -6420,7 +6420,8 @@
     "empty_sheet": "このスプレッドシートは空です",
     "pdf_page_count": "全 {{count}} ページ",
     "pdf_load_failed": "PDF のプレビューに失敗しました: {{error}}",
-    "pdf_retry": "再試行"
+    "pdf_retry": "再試行",
+    "pdf_empty": "この PDF には表示できるページがありません"
   },
   "doc_share": {
     "share_btn": "共有",

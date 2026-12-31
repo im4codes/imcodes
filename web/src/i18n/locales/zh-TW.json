@@ -6420,7 +6420,8 @@
     "empty_sheet": "目前試算表為空",
     "pdf_page_count": "共 {{count}} 頁",
     "pdf_load_failed": "PDF 預覽失敗：{{error}}",
-    "pdf_retry": "重試"
+    "pdf_retry": "重試",
+    "pdf_empty": "此 PDF 沒有可顯示的頁面"
   },
   "doc_share": {
     "share_btn": "共用權限",

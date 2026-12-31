@@ -6420,7 +6420,8 @@
     "empty_sheet": "Эта таблица пуста",
     "pdf_page_count": "{{count}} стр.",
     "pdf_load_failed": "Не удалось открыть PDF: {{error}}",
-    "pdf_retry": "Повторить"
+    "pdf_retry": "Повторить",
+    "pdf_empty": "В этом PDF нет страниц"
   },
   "doc_share": {
     "share_btn": "Доступ",
