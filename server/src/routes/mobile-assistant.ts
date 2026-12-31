@@ -456,11 +456,12 @@ mobileAssistantRoutes.post(MOBILE_ASSISTANT_SUBPATH.INVOKE, requireAuth(), async
     logger.debug({ err, commandId, userId: auth.actorUserId }, 'Mobile assistant wake broadcast error');
   });
 
-  // Wake path 2: silent background APNs push (best-effort, never blocks or fails invoke).
+  // Wake path 2: silent background push / SSE wake (best-effort, never blocks or fails invoke).
   void dispatchMobileAssistantWakePush(
     {
       userId: auth.actorUserId,
       deviceId: targetDevice.device_id,
+      platform: normalizePlatform(targetDevice.platform) ?? 'other',
       commandId,
       command,
       pushToken: targetDevice.push_token,

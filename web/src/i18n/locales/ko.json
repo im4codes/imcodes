@@ -8566,5 +8566,42 @@
     "action_scroll": "스크롤",
     "action_open_url": "URL 열기",
     "action_batch": "일괄 단계({{count}}개)"
+  },
+  "mobile_assistant": {
+    "title": "개인 어시스턴트 (기기 기능)",
+    "desc": "AI 어시스턴트가 허용된 휴대폰 기능을 사용하도록 합니다. 모든 항목은 기본적으로 꺼져 있습니다.",
+    "on": "켜짐",
+    "off": "꺼짐",
+    "self_check_btn": "권한 확인",
+    "self_check_result": "{{ready}}/{{total}}개 권한 준비됨",
+    "open_system_settings": "시스템 설정 열기",
+    "open_alarm_settings": "정확한 알람 허용",
+    "perm": {
+      "granted": "허용됨",
+      "denied": "미허용",
+      "read_only": "읽기 전용"
+    },
+    "cap": {
+      "location": {
+        "title": "위치 (포그라운드)",
+        "desc": "LocationManager로 필요 시 현재 위치를 읽습니다."
+      },
+      "backgroundLocation": {
+        "title": "위치 (백그라운드)",
+        "desc": "허용 시 백그라운드에서 캐시 위치를 주기적으로 갱신합니다."
+      },
+      "alarm": {
+        "title": "알람 및 타이머",
+        "desc": "로컬 알람과 카운트다운 타이머를 생성·조회·취소합니다."
+      },
+      "calendar": {
+        "title": "캘린더",
+        "desc": "기기 캘린더 일정을 조회·생성·삭제합니다."
+      },
+      "reminders": {
+        "title": "미리 알림",
+        "desc": "만기 알림이 있는 로컬 미리 알림을 관리합니다."
+      }
+    }
   }
 }

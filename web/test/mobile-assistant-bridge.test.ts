@@ -6,10 +6,15 @@ import {
   MOBILE_ASSISTANT_WS_MSG,
 } from '@shared/mobile-assistant.js';
 import {
+  clearNativePersonalAssistantAuth,
+  configureNativePersonalAssistantAuth,
   drainPendingMobileAssistantCommands,
   getNativePersonalAssistantStatus,
   handleMobileAssistantPendingWsMessage,
+  isAndroidNativePersonalAssistantAvailable,
+  openNativePersonalAssistantSettings,
   resetMobileAssistantBridgeForTests,
+  runNativePersonalAssistantSelfCheck,
   setNativePersonalAssistantCapability,
   syncNativePersonalAssistantDevice,
 } from '../src/mobile-assistant-bridge.js';
@@ -262,5 +267,54 @@ describe('web/src/mobile-assistant-bridge', () => {
     const count = await drainPendingMobileAssistantCommands('iphone-1', { apiFetchImpl: apiFetchImpl as never });
     expect(count).toBe(1);
     expect(executedIds).toEqual(['macmd_slow']);
+  });
+
+  it('uses Android MobileAssistant plugin when ImcodesPro is absent and supports auth/settings/self-check', async () => {
+    const configureAuth = vi.fn(async () => ({ ok: true }));
+    const clearAuth = vi.fn(async () => ({ ok: true }));
+    const openSystemSettings = vi.fn(async () => ({ ok: true }));
+    const runPermissionSelfCheck = vi.fn(async () => ({
+      supported: true,
+      deviceId: 'android-pixel-1',
+      platform: 'android' as const,
+      deviceName: 'Pixel',
+      capabilities: { location: false, backgroundLocation: false, alarm: true, calendar: false, reminders: false },
+    }));
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'android',
+      Plugins: {
+        MobileAssistant: {
+          getPersonalAssistantStatus: vi.fn(async () => ({
+            supported: true,
+            deviceId: 'android-pixel-1',
+            platform: 'android',
+            deviceName: 'Pixel',
+            capabilities: { location: false, backgroundLocation: false, alarm: true, calendar: false, reminders: false },
+          })),
+          configureAuth,
+          clearAuth,
+          openSystemSettings,
+          runPermissionSelfCheck,
+        },
+      },
+    };
+
+    expect(isAndroidNativePersonalAssistantAvailable()).toBe(true);
+    expect(await configureNativePersonalAssistantAuth({
+      serverOrigin: 'https://app.im.codes',
+      userId: 'u-1',
+      apiKey: 'k-1',
+    })).toBe(true);
+    expect(configureAuth).toHaveBeenCalledWith({
+      serverOrigin: 'https://app.im.codes',
+      userId: 'u-1',
+      apiKey: 'k-1',
+    });
+    expect(await openNativePersonalAssistantSettings('alarm')).toBe(true);
+    expect(openSystemSettings).toHaveBeenCalledWith({ section: 'alarm' });
+    expect((await runNativePersonalAssistantSelfCheck())?.deviceId).toBe('android-pixel-1');
+    await clearNativePersonalAssistantAuth();
+    expect(clearAuth).toHaveBeenCalledTimes(1);
   });
 });

@@ -8566,5 +8566,42 @@
     "action_scroll": "捲動",
     "action_open_url": "開啟連結",
     "action_batch": "批次步驟（{{count}} 步）"
+  },
+  "mobile_assistant": {
+    "title": "貼身助理（本機能力）",
+    "desc": "允許你的 AI 助理按需呼叫已授權的手機能力。所有開關預設關閉。",
+    "on": "已開啟",
+    "off": "已關閉",
+    "self_check_btn": "自檢權限",
+    "self_check_result": "已就緒 {{ready}}/{{total}} 項權限",
+    "open_system_settings": "開啟系統設定",
+    "open_alarm_settings": "允許精確鬧鐘",
+    "perm": {
+      "granted": "已授權",
+      "denied": "未授權",
+      "read_only": "僅可讀"
+    },
+    "cap": {
+      "location": {
+        "title": "定位（前景）",
+        "desc": "按需透過系統 LocationManager 讀取目前裝置位置。"
+      },
+      "backgroundLocation": {
+        "title": "定位（背景）",
+        "desc": "授權後可在背景低功耗更新快取位置。"
+      },
+      "alarm": {
+        "title": "鬧鐘與計時器",
+        "desc": "建立、查詢與取消本機鬧鐘與倒數計時。"
+      },
+      "calendar": {
+        "title": "行事曆",
+        "desc": "查詢、建立與刪除系統行事曆活動。"
+      },
+      "reminders": {
+        "title": "提醒事項",
+        "desc": "管理含到期通知的本機提醒事項。"
+      }
+    }
   }
 }

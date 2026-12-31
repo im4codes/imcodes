@@ -9,7 +9,7 @@
             android:name="com.im.codes.PUSH_FLAVOR"
             android:value="withFcm" />
         <service
-            android:name="com.google.firebase.messaging.FirebaseMessagingService"
+            android:name=".MobileAssistantFcmService"
             android:exported="false">
             <intent-filter>
                 <action android:name="com.google.firebase.MESSAGING_EVENT" />

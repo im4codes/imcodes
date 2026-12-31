@@ -8566,5 +8566,42 @@
     "action_scroll": "Scroll",
     "action_open_url": "Open URL",
     "action_batch": "Batch ({{count}} steps)"
+  },
+  "mobile_assistant": {
+    "title": "Personal Assistant (On-Device)",
+    "desc": "Allow your AI assistant to access authorized phone capabilities. All options are OFF by default.",
+    "on": "On",
+    "off": "Off",
+    "self_check_btn": "Self-check permissions",
+    "self_check_result": "{{ready}}/{{total}} permissions ready",
+    "open_system_settings": "Open System Settings",
+    "open_alarm_settings": "Allow Exact Alarms",
+    "perm": {
+      "granted": "Granted",
+      "denied": "Not granted",
+      "read_only": "Read only"
+    },
+    "cap": {
+      "location": {
+        "title": "Location (foreground)",
+        "desc": "Read current device location on demand via Android LocationManager."
+      },
+      "backgroundLocation": {
+        "title": "Location (background)",
+        "desc": "Periodically update cached location in the background when allowed."
+      },
+      "alarm": {
+        "title": "Alarms & timers",
+        "desc": "Create, list, and cancel local alarms and countdown timers."
+      },
+      "calendar": {
+        "title": "Calendar",
+        "desc": "Read, create, and delete events in your device calendar."
+      },
+      "reminders": {
+        "title": "Reminders",
+        "desc": "Manage local reminders with due-time notifications."
+      }
+    }
   }
 }

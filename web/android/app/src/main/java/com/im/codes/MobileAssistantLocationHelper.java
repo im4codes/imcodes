@@ -1,0 +1,337 @@
+package com.im.codes;
+
+import android.Manifest;
+import android.annotation.SuppressLint;
+import android.content.Context;
+import android.content.pm.PackageManager;
+import android.location.Location;
+import android.location.LocationListener;
+import android.location.LocationManager;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.CancellationSignal;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.Log;
+
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
+import androidx.core.content.ContextCompat;
+
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+
+/**
+ * Pure AOSP {@link LocationManager} helper (zero Play Services / GMS imports).
+ */
+public final class MobileAssistantLocationHelper {
+    private static final String TAG = "MobileAssistantLoc";
+    private static final long BG_MIN_TIME_MS = 15L * 60L * 1000L;
+    private static final float BG_MIN_DISTANCE_M = 250f;
+    private static final ExecutorService UPLOAD_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "imcodes-pa-loc");
+        t.setDaemon(true);
+        return t;
+    });
+
+    private static volatile boolean bgListening = false;
+    @Nullable private static LocationListener bgListener = null;
+
+    private MobileAssistantLocationHelper() {}
+
+    public static boolean hasForegroundLocationPermission(Context context) {
+        return ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION)
+                == PackageManager.PERMISSION_GRANTED
+                || ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
+    public static boolean hasBackgroundLocationPermission(Context context) {
+        if (!hasForegroundLocationPermission(context)) return false;
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return true;
+        return ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
+    public static JSONObject getCurrentLocation(Context context, MobileAssistantStore store, long timeoutMs) {
+        if (!store.isCapabilityEnabled(MobileAssistantStore.CAP_LOCATION)) {
+            return MobileAssistantStore.errorResult(
+                    MobileAssistantStore.ERROR_CAPABILITY_DISABLED,
+                    "Location capability is turned off."
+            );
+        }
+        if (!hasForegroundLocationPermission(context)) {
+            return MobileAssistantStore.errorResult(
+                    MobileAssistantStore.ERROR_PERMISSION_DENIED,
+                    "Location permission not granted."
+            );
+        }
+        LocationManager lm = (LocationManager) context.getSystemService(Context.LOCATION_SERVICE);
+        if (lm == null) {
+            return MobileAssistantStore.errorResult(
+                    MobileAssistantStore.ERROR_EXECUTION_FAILED,
+                    "LocationManager unavailable."
+            );
+        }
+
+        long capturedGen = store.currentAccountGeneration();
+        MobileAssistantStore.AuthCredentials auth = store.loadAuth();
+        String capturedScope = auth != null ? auth.scopeKey() : store.getActiveScope();
+
+        Location fresh = requestSingleFix(lm, context, Math.max(1_500L, Math.min(10_000L, timeoutMs)));
+        if (fresh == null) {
+            fresh = findBestLastKnown(lm);
+        }
+        if (fresh != null) {
+            JSONObject snapshot = toWireSnapshot(fresh);
+            if (capturedGen == store.currentAccountGeneration()
+                    && store.isCapabilityEnabled(MobileAssistantStore.CAP_LOCATION)
+                    && hasForegroundLocationPermission(context)) {
+                store.saveCachedLocation(snapshot, capturedScope, capturedGen);
+            }
+            return MobileAssistantStore.okResult(snapshot);
+        }
+
+        JSONObject cached = store.loadCachedLocation(capturedScope);
+        if (cached != null) {
+            return MobileAssistantStore.okResult(cached);
+        }
+        return MobileAssistantStore.errorResult(
+                MobileAssistantStore.ERROR_DEVICE_TIMEOUT,
+                "Unable to acquire location fix."
+        );
+    }
+
+    @SuppressLint("MissingPermission")
+    @Nullable
+    private static Location requestSingleFix(LocationManager lm, Context context, long timeoutMs) {
+        String provider = chooseBestProvider(lm);
+        if (provider == null) return null;
+
+        AtomicReference<Location> result = new AtomicReference<>();
+        CountDownLatch latch = new CountDownLatch(1);
+        CancellationSignal cancelSignal = new CancellationSignal();
+
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                lm.getCurrentLocation(
+                        provider,
+                        cancelSignal,
+                        ContextCompat.getMainExecutor(context),
+                        location -> {
+                            result.set(location);
+                            latch.countDown();
+                        }
+                );
+            } else {
+                Handler main = new Handler(Looper.getMainLooper());
+                main.post(() -> {
+                    try {
+                        lm.requestSingleUpdate(provider, new LocationListener() {
+                            @Override
+                            public void onLocationChanged(@NonNull Location location) {
+                                result.set(location);
+                                latch.countDown();
+                            }
+
+                            @Override public void onStatusChanged(String p, int s, Bundle e) {}
+                            @Override public void onProviderEnabled(@NonNull String p) {}
+                            @Override public void onProviderDisabled(@NonNull String p) { latch.countDown(); }
+                        }, Looper.getMainLooper());
+                    } catch (Throwable t) {
+                        latch.countDown();
+                    }
+                });
+            }
+            latch.await(timeoutMs, TimeUnit.MILLISECONDS);
+        } catch (Throwable t) {
+            Log.w(TAG, "Single location fix failed", t);
+        } finally {
+            cancelSignal.cancel();
+        }
+        return result.get();
+    }
+
+    @SuppressLint("MissingPermission")
+    @Nullable
+    private static Location findBestLastKnown(LocationManager lm) {
+        List<String> providers;
+        try {
+            providers = lm.getProviders(true);
+        } catch (Throwable t) {
+            return null;
+        }
+        Location best = null;
+        for (String provider : providers) {
+            try {
+                Location candidate = lm.getLastKnownLocation(provider);
+                if (candidate == null) continue;
+                if (best == null || candidate.getTime() > best.getTime()) {
+                    best = candidate;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return best;
+    }
+
+    @Nullable
+    private static String chooseBestProvider(LocationManager lm) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                    && lm.isProviderEnabled(LocationManager.FUSED_PROVIDER)) {
+                return LocationManager.FUSED_PROVIDER;
+            }
+            if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
+                return LocationManager.NETWORK_PROVIDER;
+            }
+            if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+                return LocationManager.GPS_PROVIDER;
+            }
+            if (lm.isProviderEnabled(LocationManager.PASSIVE_PROVIDER)) {
+                return LocationManager.PASSIVE_PROVIDER;
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    public static JSONObject toWireSnapshot(Location loc) {
+        JSONObject out = new JSONObject();
+        try {
+            out.put("latitude", loc.getLatitude());
+            out.put("longitude", loc.getLongitude());
+            out.put("timestampMs", loc.getTime() > 0L ? loc.getTime() : System.currentTimeMillis());
+            if (loc.hasAccuracy() && loc.getAccuracy() >= 0f) {
+                out.put("accuracyMeters", (double) loc.getAccuracy());
+            }
+            if (loc.hasAltitude()) {
+                out.put("altitudeMeters", loc.getAltitude());
+            }
+            if (loc.hasSpeed() && loc.getSpeed() >= 0f) {
+                out.put("speedMps", (double) loc.getSpeed());
+            }
+            if (loc.hasBearing() && loc.getBearing() >= 0f && loc.getBearing() <= 360f) {
+                out.put("headingDegrees", (double) loc.getBearing());
+            }
+            out.put("source", "android-locationmanager");
+        } catch (JSONException ignored) {
+        }
+        return out;
+    }
+
+    @SuppressLint("MissingPermission")
+    public static synchronized void syncBackgroundMonitoring(Context context, MobileAssistantStore store) {
+        LocationManager lm = (LocationManager) context.getSystemService(Context.LOCATION_SERVICE);
+        if (lm == null) return;
+
+        MobileAssistantStore.AuthCredentials auth = store.loadAuth();
+        boolean shouldListen = auth != null
+                && store.isCapabilityEnabled(MobileAssistantStore.CAP_LOCATION)
+                && store.isCapabilityEnabled(MobileAssistantStore.CAP_BACKGROUND_LOCATION)
+                && hasBackgroundLocationPermission(context);
+
+        if (shouldListen && !bgListening) {
+            String provider = chooseBestProvider(lm);
+            if (provider == null) return;
+            final Context appCtx = context.getApplicationContext();
+            bgListener = new LocationListener() {
+                @Override
+                public void onLocationChanged(@NonNull Location location) {
+                    handleBackgroundLocationUpdate(appCtx, location);
+                }
+
+                @Override public void onStatusChanged(String p, int s, Bundle e) {}
+                @Override public void onProviderEnabled(@NonNull String p) {}
+                @Override public void onProviderDisabled(@NonNull String p) {}
+            };
+            try {
+                lm.requestLocationUpdates(provider, BG_MIN_TIME_MS, BG_MIN_DISTANCE_M, bgListener, Looper.getMainLooper());
+                bgListening = true;
+            } catch (Throwable t) {
+                Log.w(TAG, "Failed to start background location updates", t);
+                bgListener = null;
+                bgListening = false;
+            }
+        } else if (!shouldListen && bgListening) {
+            try {
+                if (bgListener != null) {
+                    lm.removeUpdates(bgListener);
+                }
+            } catch (Throwable ignored) {
+            }
+            bgListener = null;
+            bgListening = false;
+        }
+    }
+
+    private static void handleBackgroundLocationUpdate(Context context, Location location) {
+        MobileAssistantStore store = new MobileAssistantStore(context);
+        long capturedGen = store.currentAccountGeneration();
+        MobileAssistantStore.AuthCredentials auth = store.loadAuth();
+        if (auth == null
+                || !store.isCapabilityEnabled(MobileAssistantStore.CAP_LOCATION)
+                || !store.isCapabilityEnabled(MobileAssistantStore.CAP_BACKGROUND_LOCATION)
+                || !hasBackgroundLocationPermission(context)) {
+            syncBackgroundMonitoring(context, store);
+            return;
+        }
+        String capturedScope = auth.scopeKey();
+        JSONObject snapshot = toWireSnapshot(location);
+        if (!store.saveCachedLocation(snapshot, capturedScope, capturedGen)) {
+            return;
+        }
+        UPLOAD_EXECUTOR.execute(() -> postBackgroundLocation(store, auth, snapshot, capturedGen, capturedScope));
+    }
+
+    private static void postBackgroundLocation(
+            MobileAssistantStore store,
+            MobileAssistantStore.AuthCredentials auth,
+            JSONObject snapshot,
+            long expectedGen,
+            String expectedScope) {
+        if (expectedGen != store.currentAccountGeneration()) return;
+        MobileAssistantStore.AuthCredentials live = store.loadAuth();
+        if (live == null || !expectedScope.equals(live.scopeKey())) return;
+        if (!store.isCapabilityEnabled(MobileAssistantStore.CAP_LOCATION)
+                || !store.isCapabilityEnabled(MobileAssistantStore.CAP_BACKGROUND_LOCATION)) {
+            return;
+        }
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL(live.serverUrl + "/api/mobile-assistant/devices/location");
+            JSONObject body = new JSONObject();
+            body.put("deviceId", store.getDeviceId());
+            body.put("location", snapshot);
+            byte[] bytes = body.toString().getBytes(StandardCharsets.UTF_8);
+
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(10_000);
+            conn.setReadTimeout(10_000);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Authorization", "Bearer " + live.apiKey);
+            conn.setRequestProperty("Content-Type", "application/json");
+            conn.setFixedLengthStreamingMode(bytes.length);
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(bytes);
+            }
+            conn.getResponseCode();
+        } catch (Throwable t) {
+            Log.d(TAG, "Background location upload skipped", t);
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+}

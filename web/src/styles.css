@@ -53,6 +53,7 @@
 @import "./styles/26-recent-topics.css";
 @import "./styles/27-quick-collab-approval.css";
 @import "./styles/28-live-control.css";
+@import "./styles/29-mobile-assistant.css";
 /* Feature modules must be imported above this line, before the Global Apple Liquid Glass Shell section in 15-node-terminal-mobile-part2.css. */
 @import "./styles/15-node-terminal-mobile-part1.css";
 @import "./styles/15-node-terminal-mobile-part2.css";

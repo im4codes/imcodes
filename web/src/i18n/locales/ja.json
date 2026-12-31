@@ -8566,5 +8566,42 @@
     "action_scroll": "スクロール",
     "action_open_url": "URLを開く",
     "action_batch": "一括操作（{{count}} ステップ）"
+  },
+  "mobile_assistant": {
+    "title": "パーソナルアシスタント（端末機能）",
+    "desc": "許可した端末機能を AI アシスタントから利用できるようにします。すべて初期状態ではオフです。",
+    "on": "オン",
+    "off": "オフ",
+    "self_check_btn": "権限を確認",
+    "self_check_result": "{{ready}}/{{total}} 件の権限が利用可能",
+    "open_system_settings": "システム設定を開く",
+    "open_alarm_settings": "正確なアラームを許可",
+    "perm": {
+      "granted": "許可済み",
+      "denied": "未許可",
+      "read_only": "読み取り専用"
+    },
+    "cap": {
+      "location": {
+        "title": "位置情報（フォアグラウンド）",
+        "desc": "LocationManager で現在地をオンデマンド取得します。"
+      },
+      "backgroundLocation": {
+        "title": "位置情報（バックグラウンド）",
+        "desc": "許可時にバックグラウンドでキャッシュ位置情報を更新します。"
+      },
+      "alarm": {
+        "title": "アラームとタイマー",
+        "desc": "ローカルのアラームやタイマーを作成・確認・解除します。"
+      },
+      "calendar": {
+        "title": "カレンダー",
+        "desc": "端末カレンダーの予定を確認・作成・削除します。"
+      },
+      "reminders": {
+        "title": "リマインダー",
+        "desc": "期限通知付きのローカルリマインダーを管理します。"
+      }
+    }
   }
 }

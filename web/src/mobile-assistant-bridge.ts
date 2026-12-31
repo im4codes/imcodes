@@ -9,6 +9,7 @@ import {
   MOBILE_ASSISTANT_API_PATH,
   MOBILE_ASSISTANT_COMMAND_STATUS,
   MOBILE_ASSISTANT_ERROR,
+  MOBILE_ASSISTANT_PLUGIN_NAME,
   normalizeCachedLocation,
   normalizeCapabilities,
   normalizeCommandId,
@@ -27,6 +28,11 @@ import { apiFetch } from './api.js';
 import { isNative } from './native.js';
 import { IMCODES_PRO_PLUGIN_NAME } from './pro-extension.js';
 
+export interface NativePersonalAssistantPermissionInfo {
+  enabled: boolean;
+  permission: string;
+}
+
 export interface NativePersonalAssistantStatus {
   supported: boolean;
   deviceId?: string;
@@ -34,6 +40,9 @@ export interface NativePersonalAssistantStatus {
   deviceName?: string;
   osVersion?: string;
   capabilities?: Partial<MobileAssistantCapabilities>;
+  permissions?: Partial<Record<MobileAssistantCapability, NativePersonalAssistantPermissionInfo>>;
+  exactAlarmAllowed?: boolean;
+  notificationsAllowed?: boolean;
   pushToken?: string | null;
   pushBundleId?: string | null;
   cachedLocation?: MobileAssistantCachedLocation | null;
@@ -51,13 +60,32 @@ interface NativePersonalAssistantPluginContract {
   setPersonalAssistantCapability?: (args: {
     capability: MobileAssistantCapability;
     enabled: boolean;
-  }) => Promise<{ ok?: boolean; enabled?: boolean; capabilities?: Partial<MobileAssistantCapabilities> }>;
+  }) => Promise<{
+    ok?: boolean;
+    enabled?: boolean;
+    capabilities?: Partial<MobileAssistantCapabilities>;
+    permissions?: Partial<Record<MobileAssistantCapability, NativePersonalAssistantPermissionInfo>>;
+    exactAlarmAllowed?: boolean;
+    notificationsAllowed?: boolean;
+  }>;
   executePersonalAssistantCommand?: (args: {
     commandId: string;
     command: MobileAssistantCommand;
     payload: Record<string, unknown>;
   }) => Promise<NativePersonalAssistantCommandResult>;
-  syncPersonalAssistantDevice?: () => Promise<NativePersonalAssistantStatus>;
+  syncPersonalAssistantDevice?: (args?: {
+    serverOrigin?: string;
+    userId?: string;
+    apiKey?: string;
+  }) => Promise<NativePersonalAssistantStatus>;
+  configureAuth?: (args: {
+    serverOrigin: string;
+    userId: string;
+    apiKey: string;
+  }) => Promise<{ ok?: boolean }>;
+  clearAuth?: () => Promise<{ ok?: boolean }>;
+  openSystemSettings?: (args?: { section?: string }) => Promise<{ ok?: boolean }>;
+  runPermissionSelfCheck?: () => Promise<NativePersonalAssistantStatus>;
 }
 
 const MAX_RECENT_COMPLETED_COMMANDS = 128;
@@ -69,12 +97,95 @@ function getOptionalAssistantPlugin(): NativePersonalAssistantPluginContract | n
   try {
     if (!isNative()) return null;
     const cap = (globalThis as { Capacitor?: { Plugins?: Record<string, unknown> } }).Capacitor;
-    const plugin = cap?.Plugins?.[IMCODES_PRO_PLUGIN_NAME];
-    if (!plugin || typeof plugin !== 'object') return null;
-    return plugin as NativePersonalAssistantPluginContract;
+    const plugins = cap?.Plugins;
+    if (!plugins || typeof plugins !== 'object') return null;
+    const primary = plugins[IMCODES_PRO_PLUGIN_NAME];
+    if (
+      primary
+      && typeof primary === 'object'
+      && typeof (primary as NativePersonalAssistantPluginContract).getPersonalAssistantStatus === 'function'
+    ) {
+      return primary as NativePersonalAssistantPluginContract;
+    }
+    const androidPlugin = plugins[MOBILE_ASSISTANT_PLUGIN_NAME];
+    if (androidPlugin && typeof androidPlugin === 'object') {
+      return androidPlugin as NativePersonalAssistantPluginContract;
+    }
+    if (primary && typeof primary === 'object') {
+      return primary as NativePersonalAssistantPluginContract;
+    }
+    return null;
   } catch {
     return null;
   }
+}
+
+export function getNativePersonalAssistantPlatform(): string {
+  try {
+    const cap = (globalThis as { Capacitor?: { getPlatform?: () => string } }).Capacitor;
+    const platform = cap?.getPlatform?.();
+    return typeof platform === 'string' && platform ? platform : 'web';
+  } catch {
+    return 'web';
+  }
+}
+
+export function isAndroidNativePersonalAssistantAvailable(): boolean {
+  return isNative() && getNativePersonalAssistantPlatform() === 'android' && hasNativePersonalAssistant();
+}
+
+export async function configureNativePersonalAssistantAuth(args: {
+  serverOrigin: string;
+  userId: string;
+  apiKey: string;
+}): Promise<boolean> {
+  const plugin = getOptionalAssistantPlugin();
+  if (!plugin || typeof plugin.configureAuth !== 'function') return false;
+  try {
+    const res = await plugin.configureAuth(args);
+    return res?.ok !== false;
+  } catch {
+    return false;
+  }
+}
+
+export async function clearNativePersonalAssistantAuth(): Promise<void> {
+  inFlightCommands.clear();
+  completedCommands.clear();
+  cachedLocalDeviceId = null;
+  const plugin = getOptionalAssistantPlugin();
+  if (!plugin || typeof plugin.clearAuth !== 'function') return;
+  try {
+    await plugin.clearAuth();
+  } catch {
+    // Best-effort native cleanup.
+  }
+}
+
+export async function openNativePersonalAssistantSettings(section?: string): Promise<boolean> {
+  const plugin = getOptionalAssistantPlugin();
+  if (!plugin || typeof plugin.openSystemSettings !== 'function') return false;
+  try {
+    const res = await plugin.openSystemSettings(section ? { section } : undefined);
+    return res?.ok !== false;
+  } catch {
+    return false;
+  }
+}
+
+export async function runNativePersonalAssistantSelfCheck(): Promise<NativePersonalAssistantStatus | null> {
+  const plugin = getOptionalAssistantPlugin();
+  if (!plugin) return null;
+  if (typeof plugin.runPermissionSelfCheck === 'function') {
+    try {
+      const res = await plugin.runPermissionSelfCheck();
+      if (!res || typeof res !== 'object' || res.supported === false) return null;
+      return res;
+    } catch {
+      return null;
+    }
+  }
+  return getNativePersonalAssistantStatus();
 }
 
 async function resolveLocalDeviceId(
@@ -126,7 +237,13 @@ export async function getNativePersonalAssistantStatus(): Promise<NativePersonal
 export async function setNativePersonalAssistantCapability(
   capability: MobileAssistantCapability,
   enabled: boolean,
-): Promise<{ ok: boolean; capabilities?: Partial<MobileAssistantCapabilities> } | null> {
+): Promise<{
+  ok: boolean;
+  capabilities?: Partial<MobileAssistantCapabilities>;
+  permissions?: Partial<Record<MobileAssistantCapability, NativePersonalAssistantPermissionInfo>>;
+  exactAlarmAllowed?: boolean;
+  notificationsAllowed?: boolean;
+} | null> {
   const plugin = getOptionalAssistantPlugin();
   if (!plugin || typeof plugin.setPersonalAssistantCapability !== 'function') return null;
   try {
@@ -134,6 +251,9 @@ export async function setNativePersonalAssistantCapability(
     return {
       ok: res?.ok !== false,
       ...(res?.capabilities ? { capabilities: res.capabilities } : {}),
+      ...(res?.permissions ? { permissions: res.permissions } : {}),
+      ...(res?.exactAlarmAllowed !== undefined ? { exactAlarmAllowed: res.exactAlarmAllowed } : {}),
+      ...(res?.notificationsAllowed !== undefined ? { notificationsAllowed: res.notificationsAllowed } : {}),
     };
   } catch {
     return { ok: false };

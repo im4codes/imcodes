@@ -83,6 +83,7 @@ import { KeyboardShortcutsSection } from '../components/KeyboardShortcutsSection
 import { ScreenCaptureSettingsCard } from '../components/ScreenCaptureSettingsCard.js';
 import { LocalAutomationPanel, consumePendingLocalAutomationTab } from '../components/LocalAutomationPanel.js';
 import { ProximityPresenceSettingsCard } from '../components/ProximityPresenceSettingsCard.js';
+import { MobileAssistantSettingsCard } from '../components/MobileAssistantSettingsCard.js';
 import { LOCAL_AUTOMATION_OPEN_EVENT } from '@shared/local-automation.js';
 import { getPcAppBridge, getPcAppScreenCaptureBridge } from '../native-platform.js';
 import { SharedVoiceSection } from '../components/SharedVoiceSection.js';
@@ -2620,6 +2621,8 @@ export function SettingsPage({
               />
 
               <ProximityPresenceSettingsCard onOpenScanner={onOpenQrScanner} />
+
+              <MobileAssistantSettingsCard />
 
               <UiTreeBlocklistSection />
             </div>

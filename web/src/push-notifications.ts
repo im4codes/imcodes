@@ -186,7 +186,11 @@ export async function resetPushBadge(force = false): Promise<void> {
   return resetBadgePromise;
 }
 
-import { syncNativePersonalAssistantDevice } from './mobile-assistant-bridge.js';
+import {
+  clearNativePersonalAssistantAuth,
+  configureNativePersonalAssistantAuth,
+  syncNativePersonalAssistantDevice,
+} from './mobile-assistant-bridge.js';
 
 export async function initPushNotifications(
   apiKey: string,
@@ -196,6 +200,9 @@ export async function initPushNotifications(
   if (!isNative()) return;
 
   await syncNativePushReplyAuth(apiKey, cfWorkerUrl, userId);
+  if (userId) {
+    await configureNativePersonalAssistantAuth({ serverOrigin: cfWorkerUrl, userId, apiKey });
+  }
   void syncNativePersonalAssistantDevice();
 
   const platform = getPlatform();
@@ -525,6 +532,7 @@ export async function stopAndroidBackgroundPushOnLogout(): Promise<void> {
   pushSupported = false;
   await raceWithTimeout(removeApnsFcmListeners().catch(() => undefined), 1_500, () => undefined);
   await clearNativePushReplyAuth();
+  await clearNativePersonalAssistantAuth();
   await enqueueAndroidBgLifecycle(async () => {
     if (androidBgAuthGeneration !== logoutAndroidGen) return;
     const plugin = await getBackgroundPushPlugin();

@@ -8566,5 +8566,42 @@
     "action_scroll": "滚动",
     "action_open_url": "打开链接",
     "action_batch": "批量步骤（{{count}} 步）"
+  },
+  "mobile_assistant": {
+    "title": "贴身助理（本机能力）",
+    "desc": "允许你的 AI 助理按需调用已授权的手机能力。所有开关默认关闭。",
+    "on": "已开启",
+    "off": "已关闭",
+    "self_check_btn": "自检权限",
+    "self_check_result": "已就绪 {{ready}}/{{total}} 项权限",
+    "open_system_settings": "打开系统设置",
+    "open_alarm_settings": "开启精确闹钟",
+    "perm": {
+      "granted": "已授权",
+      "denied": "未授权",
+      "read_only": "仅可读"
+    },
+    "cap": {
+      "location": {
+        "title": "定位（前台）",
+        "desc": "按需通过系统 LocationManager 读取当前设备位置。"
+      },
+      "backgroundLocation": {
+        "title": "定位（后台）",
+        "desc": "授权后可在后台低功耗更新缓存位置。"
+      },
+      "alarm": {
+        "title": "闹钟与计时器",
+        "desc": "创建、查询和取消本机闹钟与倒计时。"
+      },
+      "calendar": {
+        "title": "日历",
+        "desc": "查询、创建和删除系统日历日程。"
+      },
+      "reminders": {
+        "title": "提醒事项",
+        "desc": "管理带到期通知的本机提醒事项。"
+      }
+    }
   }
 }

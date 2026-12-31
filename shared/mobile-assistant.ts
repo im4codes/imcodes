@@ -118,6 +118,8 @@ export const MOBILE_ASSISTANT_PLATFORM = Object.freeze({
 export type MobileAssistantPlatform =
   (typeof MOBILE_ASSISTANT_PLATFORM)[keyof typeof MOBILE_ASSISTANT_PLATFORM];
 
+export const MOBILE_ASSISTANT_PLUGIN_NAME = 'MobileAssistant' as const;
+
 export const MOBILE_ASSISTANT_WAKE_PUSH_TYPE = 'mobile_assistant.command' as const;
 
 export const MOBILE_ASSISTANT_WS_MSG = Object.freeze({

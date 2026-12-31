@@ -8566,5 +8566,42 @@
     "action_scroll": "Desplazar",
     "action_open_url": "Abrir URL",
     "action_batch": "Lote ({{count}} pasos)"
+  },
+  "mobile_assistant": {
+    "title": "Asistente personal (en el dispositivo)",
+    "desc": "Permite que tu asistente de IA use las funciones autorizadas del teléfono. Todas están desactivadas de forma predeterminada.",
+    "on": "Activado",
+    "off": "Desactivado",
+    "self_check_btn": "Comprobar permisos",
+    "self_check_result": "{{ready}}/{{total}} permisos listos",
+    "open_system_settings": "Abrir ajustes del sistema",
+    "open_alarm_settings": "Permitir alarmas exactas",
+    "perm": {
+      "granted": "Concedido",
+      "denied": "No concedido",
+      "read_only": "Solo lectura"
+    },
+    "cap": {
+      "location": {
+        "title": "Ubicación (primer plano)",
+        "desc": "Obtén la ubicación actual bajo demanda mediante LocationManager."
+      },
+      "backgroundLocation": {
+        "title": "Ubicación (segundo plano)",
+        "desc": "Actualiza periódicamente la ubicación en segundo plano si está permitida."
+      },
+      "alarm": {
+        "title": "Alarmas y temporizadores",
+        "desc": "Crea, lista y cancela alarmas y cuentas atrás locales."
+      },
+      "calendar": {
+        "title": "Calendario",
+        "desc": "Consulta, crea y elimina eventos en el calendario del dispositivo."
+      },
+      "reminders": {
+        "title": "Recordatorios",
+        "desc": "Gestiona recordatorios locales con avisos de vencimiento."
+      }
+    }
   }
 }
