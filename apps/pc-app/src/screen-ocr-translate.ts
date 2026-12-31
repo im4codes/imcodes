@@ -73,7 +73,12 @@ export interface ScreenOcrTranslateDeps {
   runWindowsOcr?: (pngBuffer: Buffer, timeoutMs: number) => Promise<PcCaptureOcrResult>;
   ocrTimeoutMs?: number;
   translateTimeoutMs?: number;
+  maxWorkerRequests?: number;
+  workerIdleMs?: number;
 }
+
+export const DEFAULT_VISION_WORKER_MAX_REQUESTS = 200;
+export const DEFAULT_VISION_WORKER_IDLE_MS = 120_000;
 
 export interface ScreenOcrTranslateEngine {
   probeCapabilities: (
@@ -525,6 +530,8 @@ export function createScreenOcrTranslateEngine(deps: ScreenOcrTranslateDeps = {}
   };
   const ocrTimeoutMs = deps.ocrTimeoutMs ?? 30_000;
   const translateTimeoutMs = deps.translateTimeoutMs ?? PC_SCREEN_CAPTURE_LIMITS.llmTranslateTimeoutMs;
+  const maxWorkerRequests = deps.maxWorkerRequests ?? DEFAULT_VISION_WORKER_MAX_REQUESTS;
+  const workerIdleMs = deps.workerIdleMs ?? DEFAULT_VISION_WORKER_IDLE_MS;
   const spawnWorkerFn = deps.spawnWorker ?? ((bin: string) => (
     spawn(bin, [], { stdio: ['pipe', 'pipe', 'pipe'] }) as unknown as ChildProcess & VisionWorkerProcessLike
   ));
@@ -534,6 +541,8 @@ export function createScreenOcrTranslateEngine(deps: ScreenOcrTranslateDeps = {}
   let workerGeneration = 0;
   let worker: VisionWorkerProcessLike | null = null;
   let workerRl: ReadlineInterface | null = null;
+  let workerRequestCount = 0;
+  let workerIdleTimer: ReturnType<typeof setTimeout> | null = null;
   let workerChain: Promise<unknown> = Promise.resolve();
   let pendingQueue: Array<{
     generation: number;
@@ -541,6 +550,24 @@ export function createScreenOcrTranslateEngine(deps: ScreenOcrTranslateDeps = {}
     resolve: (value: any) => void;
     reject: (err: Error) => void;
   }> = [];
+
+  const clearWorkerIdleTimer = (): void => {
+    if (workerIdleTimer !== null) {
+      clearTimeout(workerIdleTimer);
+      workerIdleTimer = null;
+    }
+  };
+
+  const scheduleWorkerIdleRecycle = (): void => {
+    clearWorkerIdleTimer();
+    if (disposed || !worker || workerIdleMs <= 0 || pendingQueue.length > 0) return;
+    workerIdleTimer = setTimeout(() => {
+      workerIdleTimer = null;
+      if (disposed || !worker || pendingQueue.length > 0) return;
+      resetWorker('vision_worker_idle_recycle', false);
+    }, workerIdleMs);
+    if (typeof workerIdleTimer.unref === 'function') workerIdleTimer.unref();
+  };
 
   const rejectGenerationPending = (gen: number, reason: string): void => {
     const keep: typeof pendingQueue = [];
@@ -556,8 +583,10 @@ export function createScreenOcrTranslateEngine(deps: ScreenOcrTranslateDeps = {}
   };
 
   const resetWorker = (reason: string, forceKill = false): void => {
+    clearWorkerIdleTimer();
     const deadGen = workerGeneration;
     workerGeneration += 1;
+    workerRequestCount = 0;
     workerRl?.close();
     workerRl = null;
     const active = worker;
@@ -575,7 +604,13 @@ export function createScreenOcrTranslateEngine(deps: ScreenOcrTranslateDeps = {}
 
   const ensureWorker = (): { proc: VisionWorkerProcessLike; generation: number } | null => {
     if (disposed) return null;
-    if (worker) return { proc: worker, generation: workerGeneration };
+    if (worker && workerRequestCount >= maxWorkerRequests && !pendingQueue.some((p) => p.generation === workerGeneration)) {
+      resetWorker('vision_worker_request_limit', false);
+    }
+    if (worker) {
+      clearWorkerIdleTimer();
+      return { proc: worker, generation: workerGeneration };
+    }
     const binPath = resolveScreenCaptureVisionOcrPath({
       explicitPath: deps.visionOcrBinPath,
       env,
@@ -585,6 +620,8 @@ export function createScreenOcrTranslateEngine(deps: ScreenOcrTranslateDeps = {}
     if (!binPath) return null;
     try {
       const gen = ++workerGeneration;
+      workerRequestCount = 0;
+      clearWorkerIdleTimer();
       const proc = spawnWorkerFn(binPath);
       guardChildStdin(proc.stdin);
       worker = proc;
@@ -600,12 +637,24 @@ export function createScreenOcrTranslateEngine(deps: ScreenOcrTranslateDeps = {}
           if (idx < 0) return;
           const next = pendingQueue.splice(idx, 1)[0]!;
           clearTimeout(next.timer);
+          let parsed: unknown;
           try {
-            next.resolve(JSON.parse(trimmed));
+            parsed = JSON.parse(trimmed);
           } catch {
             next.reject(new Error('invalid_worker_json'));
             // Protocol desync: poison and recycle the worker so subsequent lines cannot misalign.
             resetWorker('vision_worker_protocol_error', true);
+            return;
+          }
+          workerRequestCount += 1;
+          next.resolve(parsed);
+          const hasRemainingForGen = pendingQueue.some((p) => p.generation === gen);
+          if (!hasRemainingForGen) {
+            if (workerRequestCount >= maxWorkerRequests) {
+              resetWorker('vision_worker_request_limit', false);
+            } else {
+              scheduleWorkerIdleRecycle();
+            }
           }
         });
       }

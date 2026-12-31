@@ -91,6 +91,7 @@ import { __resetSessionRepoContextStoreForTests } from '../src/session-repo-cont
 import {
   __resetRepoPageCacheMemoryForTests,
   clearRepoPageCache,
+  flushRepoPageCachePersist,
   getRepoPageCache,
   makeRepoPageCacheKey,
   REPO_PAGE_CACHE_FRESH_TTL_MS,
@@ -1529,6 +1530,7 @@ describe('RepoPage', () => {
     });
     expect(screen.getByText('Loaded persisted detail')).toBeDefined();
     unmount();
+    flushRepoPageCachePersist();
 
     const rawPersisted = localStorage.getItem(REPO_PAGE_CACHE_STORAGE_KEY);
     expect(rawPersisted).toBeTruthy();
@@ -1570,6 +1572,7 @@ describe('RepoPage', () => {
       callbackRuntimeEnabled: false,
       updatedAt: Date.now(),
     });
+    flushRepoPageCachePersist();
     __resetRepoPageCacheMemoryForTests();
     const afterBig = getRepoPageCache(bigDetailKey);
     expect(afterBig?.tabs.issues.items[0]?.title).toBe('Core Issue Kept');
@@ -1613,6 +1616,7 @@ describe('RepoPage', () => {
         callbackRuntimeEnabled: false,
         updatedAt: Date.now(),
       });
+      flushRepoPageCachePersist();
     } finally {
       localStorage.setItem = origSetItem;
     }
@@ -1640,6 +1644,7 @@ describe('RepoPage', () => {
         updatedAt: Date.now(),
       });
     }
+    flushRepoPageCachePersist();
     __resetRepoPageCacheMemoryForTests();
     expect(getRepoPageCache(makeRepoPageCacheKey({ serverId: 'srv-lru-ls', projectDir: '/repo-ls/0' }))).toBeNull();
     expect(getRepoPageCache(makeRepoPageCacheKey({ serverId: 'srv-lru-ls', projectDir: '/repo-ls/' + REPO_PAGE_CACHE_MAX_ENTRIES }))).not.toBeNull();
@@ -1815,6 +1820,7 @@ describe('RepoPage', () => {
     });
     expect(screen.getByText('branch-55')).toBeDefined();
     unmount();
+    flushRepoPageCachePersist();
 
     // Cold boot: Issues keeps 1..50 with page=10, hasMore=true -> Load more asks page 11 & appends 51..55 cleanly
     __resetRepoPageCacheMemoryForTests();
@@ -1884,6 +1890,7 @@ describe('RepoPage', () => {
       callbackRuntimeEnabled: false,
       updatedAt: Date.now(),
     });
+    flushRepoPageCachePersist();
     __resetRepoPageCacheMemoryForTests();
     const spWs = makeWs();
     render(<RepoPage ws={spWs.ws} serverId="srv-sp" projectDir="/sp" initialTab="issues" onBack={vi.fn()} />);
@@ -2385,6 +2392,7 @@ describe('RepoPage', () => {
       ], 2, false);
     });
     unmount();
+    flushRepoPageCachePersist();
 
     // Cold boot must contain ONLY feat/new commits
     __resetRepoPageCacheMemoryForTests();
@@ -2420,6 +2428,7 @@ describe('RepoPage', () => {
       wOv.respondTab('repo.issues_response', PROJECT_DIR, makeIssuesRange(51, 55), 3, false);
     });
     viewOv.unmount();
+    flushRepoPageCachePersist();
 
     __resetRepoPageCacheMemoryForTests();
     const wOvCold = makeWs();
@@ -2580,6 +2589,7 @@ describe('RepoPage', () => {
       });
       // Unmount BEFORE retry timer fires and wipe in-memory cache (simulating close + reload)
       firstView.unmount();
+      flushRepoPageCachePersist();
       __resetRepoPageCacheMemoryForTests();
 
       const hydrated = getRepoPageCache(key);
