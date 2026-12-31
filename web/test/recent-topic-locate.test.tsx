@@ -561,4 +561,52 @@ describe('recent topic message locate integration', () => {
     expect(view.getByTestId('pane-a').textContent).not.toContain('deliverables.locateFailed');
     expect(peekPendingDeliverableSourceJump()).toBeNull();
   });
+
+  it('widens to merged far-history nearby message on missing eventId even when readable tail messages are already visible', async () => {
+    const tail = Array.from({ length: 1_600 }, (_, i) => (
+      makeEvent(`tail_msg_${i}`, 200_000 + i * 1_000, 'user.message', { text: `tail ${i}` })
+    ));
+    const mergedNearby = makeEvent('evt_far_nearby', 1_000, 'user.message', { text: 'real old topic' });
+    const onLoadMessageContext = vi.fn(async (eventId: string | null, eventTs: number) => {
+      expect(eventId).toBe('transport-tool:gone');
+      expect(eventTs).toBe(1_050);
+      view.rerender(h(ChatView, {
+        events: [mergedNearby, ...tail],
+        loading: false,
+        visible: true,
+        sessionId: 'deck_topic_test',
+        serverId: 'srv_1',
+        messagePinsEnabled: true,
+        hasOlderHistory: true,
+        onLoadMessageContext,
+      }));
+      return true;
+    });
+
+    requestDeliverableSourceJump({
+      serverId: 'srv_1',
+      sessionName: 'deck_topic_test',
+      eventId: 'transport-tool:gone',
+      eventTs: 1_050,
+      allowTimestampFallback: true,
+      chatLocateOnly: true,
+    });
+
+    const view = render(h(ChatView, {
+      events: tail,
+      loading: false,
+      visible: true,
+      sessionId: 'deck_topic_test',
+      serverId: 'srv_1',
+      messagePinsEnabled: true,
+      hasOlderHistory: true,
+      onLoadMessageContext,
+    }));
+
+    await waitFor(() => expect(onLoadMessageContext).toHaveBeenCalledTimes(1));
+    await waitFor(() => {
+      expect(view.container.querySelector('[data-event-id="evt_far_nearby"]')?.classList.contains('chat-pin-located')).toBe(true);
+    }, { timeout: 3_000 });
+    expect(peekPendingDeliverableSourceJump()).toBeNull();
+  });
 });

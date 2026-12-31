@@ -335,4 +335,77 @@ describe('locate-anchor helpers', () => {
     expect(mixedAction).toEqual({ kind: 'reveal', eventId: 'visible-user', eventTs: 99_500 });
     expect(performance.now() - startedMixed).toBeLessThan(200);
   });
+
+  it('widens to a closer out-of-window message instead of settling for the visible tail edge', () => {
+    const messages = Array.from({ length: 2_857 }, (_, i) => ({
+      eventId: `e${i}`,
+      type: 'user.message',
+      ts: 100_000 + i * 1_000,
+      payload: { text: `msg ${i}` },
+    }));
+    const tailViewItems = messages.slice(2_757).map((ev) => ({
+      key: ev.eventId,
+      event: { eventId: ev.eventId },
+    }));
+
+    // Timestamp-only request matching e0 (outside windowStartIndex=2757) while e2757 is visible at tail edge.
+    const state = createFallbackLocateState('r-tail-edge', 'srv:sess');
+    expect(decideFallbackLocateAction({
+      req: { eventId: null, eventTs: 100_000 },
+      state,
+      rawEvents: messages,
+      viewItems: tailViewItems,
+      effectiveRenderLimit: 100,
+      windowStartIndex: 2_757,
+      hiddenRenderedItemCount: 0,
+      renderIncrement: 100,
+      loading: false,
+      isBootstrapInFlight: false,
+      hasOlderHistory: true,
+      hasLoadedRangeInfo: true,
+      canLoadContext: true,
+      isTimestampCovered: () => true,
+    })).toEqual({ kind: 'widen', nextLimit: 2_857 });
+
+    // After widening, e0 is visible and revealed directly.
+    expect(decideFallbackLocateAction({
+      req: { eventId: null, eventTs: 100_000 },
+      state,
+      rawEvents: messages,
+      viewItems: messages.map((ev) => ({ key: ev.eventId, event: { eventId: ev.eventId } })),
+      effectiveRenderLimit: 2_857,
+      windowStartIndex: 0,
+      hiddenRenderedItemCount: 0,
+      renderIncrement: 100,
+      loading: false,
+      isBootstrapInFlight: false,
+      hasOlderHistory: true,
+      hasLoadedRangeInfo: true,
+      canLoadContext: true,
+      isTimestampCovered: () => true,
+    })).toEqual({ kind: 'reveal', eventId: 'e0', eventTs: 100_000 });
+
+    // Missing exact ID whose context fetch already returned nearby events at head (outside tail window):
+    // must widen to e0 rather than snapping to visible tail edge e2757.
+    const missingState = createFallbackLocateState('r-missing-head', 'srv:sess');
+    missingState.attemptedIds.add('transport-tool:gone');
+    missingState.attemptedTimestamps.add(100_000);
+    missingState.loadedTimestamps.add(100_000);
+    expect(decideFallbackLocateAction({
+      req: { eventId: 'transport-tool:gone', eventTs: 100_000 },
+      state: missingState,
+      rawEvents: messages,
+      viewItems: tailViewItems,
+      effectiveRenderLimit: 100,
+      windowStartIndex: 2_757,
+      hiddenRenderedItemCount: 0,
+      renderIncrement: 100,
+      loading: false,
+      isBootstrapInFlight: false,
+      hasOlderHistory: true,
+      hasLoadedRangeInfo: true,
+      canLoadContext: true,
+      isTimestampCovered: () => true,
+    })).toEqual({ kind: 'widen', nextLimit: 2_857 });
+  });
 });

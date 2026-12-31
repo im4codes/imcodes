@@ -349,50 +349,25 @@ export function decideFallbackLocateAction(params: {
     }
   }
 
+  const isCandidateEligible = (eventId: string): boolean => {
+    if (visibleIdSet.has(eventId)) return true;
+    if (windowFullyVisible) return false;
+    const idx = rawIndexById.get(eventId);
+    return idx !== undefined && (idx < windowStartIndex || rawEvents.length - idx > effectiveRenderLimit);
+  };
+
   for (const ts of chain.fallbackTimestamps) {
     if (!isTsUsable(ts)) continue;
-    if (windowFullyVisible) {
-      // Single O(N) pass: only consider events actually present in the full visible index.
-      const nearestVisible = findNearestVisibleEventByTimestamp(rawEvents, ts, {
-        skipEventIds: state.skippedRenderIds,
-        isCandidateAllowed: (eventId) => visibleIdSet.has(eventId),
-      });
-      if (nearestVisible) {
-        return { kind: 'reveal', eventId: nearestVisible.eventId, eventTs: nearestVisible.ts };
-      }
-      continue;
-    }
-
-    // Window is still truncated: prefer an already-visible candidate in one pass;
-    // otherwise check once whether an unrendered candidate sits outside the current window.
-    const nearestVisible = findNearestVisibleEventByTimestamp(rawEvents, ts, {
+    // Single O(N) pass comparing already-visible items against unrendered items
+    // outside the current window (while skipping items already confirmed hidden
+    // inside the rendered window).
+    const nearest = findNearestVisibleEventByTimestamp(rawEvents, ts, {
       skipEventIds: state.skippedRenderIds,
-      isCandidateAllowed: (eventId) => visibleIdSet.has(eventId),
+      isCandidateAllowed: isCandidateEligible,
     });
-    if (nearestVisible) {
-      const action = checkRenderable(nearestVisible.eventId, nearestVisible.ts);
-      if (action !== 'skip') return action;
-      continue;
-    }
-    const nearestOutsideWindow = findNearestVisibleEventByTimestamp(rawEvents, ts, {
-      skipEventIds: state.skippedRenderIds,
-      isCandidateAllowed: (eventId) => {
-        const idx = rawIndexById.get(eventId);
-        return idx !== undefined && (idx < windowStartIndex || rawEvents.length - idx > effectiveRenderLimit);
-      },
-    });
-    if (nearestOutsideWindow) {
-      const rawLimit = computeRawSourceRevealLimit(
-        rawEvents,
-        nearestOutsideWindow.eventId,
-        effectiveRenderLimit,
-        windowStartIndex,
-        renderIncrement,
-      );
-      if (rawLimit > effectiveRenderLimit) {
-        return { kind: 'widen', nextLimit: rawLimit };
-      }
-    }
+    if (!nearest) continue;
+    const action = checkRenderable(nearest.eventId, nearest.ts);
+    if (action !== 'skip') return action;
   }
 
   return { kind: 'fail' };
