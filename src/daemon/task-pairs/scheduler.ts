@@ -520,7 +520,7 @@ export class TaskPairAutomation implements TaskPairScheduler {
         const stored = store.getPair(original.project, original.state.taskId) ?? original;
         let s = stored.state.scheduling;
         if (!s || s.manual || s.dependsOn.length || !s.resumePending || (s.resumeRetryAt ?? 0) > this.#now()) continue;
-        const key = `${stored.project}\0${stored.state.taskId}`;
+        const key = `${stored.project}\0${stored.state.taskId}\0${s.epoch}`;
         if (this.#inFlightResumeTasks.has(key)) continue;
         const busy = [stored.state.executor, stored.state.auditor].some((name) => !!name && name !== TASK_PAIR_NO_AUDITOR && this.#liveBusy(name));
         if (busy) continue;
@@ -532,7 +532,7 @@ export class TaskPairAutomation implements TaskPairScheduler {
           s = saved.state.scheduling!;
         }
         this.#inFlightResumeTasks.add(key);
-        const delivery = this.#deliverAdmittedResume(stored.project, stored.state.taskId, stored.state, s)
+        const delivery = this.#deliverAdmittedResume(stored.project, stored.state.taskId, stored.state, s, key)
           .catch((err) => logger.warn({ err, project: stored.project, taskId: stored.state.taskId }, 'pair resume delivery failed'))
           .finally(() => {
             this.#inFlightResumeTasks.delete(key);
@@ -552,64 +552,72 @@ export class TaskPairAutomation implements TaskPairScheduler {
     taskId: string,
     state: TaskPairState,
     s: TaskPairScheduling,
+    dedupKey: string,
   ): Promise<void> {
     const store = getTaskPairStore();
-    let result: 'sent' | 'queued' | 'skipped_pending' | 'no_session' | 'failed' | 'suspended' = 'sent';
-    const side = taskPairSideToAct({ ...state, scheduling: undefined });
-    const target = side === 'auditor' ? state.auditor : side === 'executor' ? state.executor : undefined;
-    if (state.status !== 'queued' && target && target !== TASK_PAIR_NO_AUDITOR) {
-      try {
-        result = await sendTaskPairMessage(
-          target,
-          taskId,
-          TASK_PAIR_RESUME_REASON,
-          `Resume ${taskId} at its existing ${state.status} stage. Preserve its round, material and workspace; do not create a new task or repeat completed work.`,
-          `epoch-${s.epoch}`,
-        );
-      } catch {
-        result = 'failed';
+    let saved: StoredTaskPair | undefined;
+    try {
+      let result: 'sent' | 'queued' | 'skipped_pending' | 'no_session' | 'failed' | 'suspended' = 'sent';
+      const side = taskPairSideToAct({ ...state, scheduling: undefined });
+      const target = side === 'auditor' ? state.auditor : side === 'executor' ? state.executor : undefined;
+      if (state.status !== 'queued' && target && target !== TASK_PAIR_NO_AUDITOR) {
+        try {
+          result = await sendTaskPairMessage(
+            target,
+            taskId,
+            TASK_PAIR_RESUME_REASON,
+            `Resume ${taskId} at its existing ${state.status} stage. Preserve its round, material and workspace; do not create a new task or repeat completed work.`,
+            `epoch-${s.epoch}`,
+          );
+        } catch {
+          result = 'failed';
+        }
       }
-    }
-    if (result !== 'sent' && result !== 'queued' && result !== 'skipped_pending') {
-      // A missing/disconnected target is still waiting, not executing. Release
-      // admission and back off so the save listener cannot spin on its own CAS.
-      store.patchScheduling(
+      if (result !== 'sent' && result !== 'queued' && result !== 'skipped_pending') {
+        // A missing/disconnected target is still waiting, not executing. Release
+        // admission and back off so the save listener cannot spin on its own CAS.
+        store.patchScheduling(
+          project,
+          taskId,
+          s,
+          { ...s, admitted: false, resumeRetryAt: this.#now() + TASK_PAIR_BOTH_IDLE_CHECK_INTERVAL_MS },
+          this.#now(),
+        );
+        return;
+      }
+      saved = store.patchScheduling(
         project,
         taskId,
         s,
-        { ...s, admitted: false, resumeRetryAt: this.#now() + TASK_PAIR_BOTH_IDLE_CHECK_INTERVAL_MS },
+        { ...s, resumePending: false, admitted: false, note: undefined, resumeRetryAt: undefined, resumedAt: this.#now() },
         this.#now(),
       );
-      return;
+      if (!saved) return;
+      emitSchedulingTimelineEvent(saved, {
+        writer: 'daemon',
+        role: 'daemon',
+        verb: 'RESUME',
+        eventId: `resume-settled:${saved.state.taskId}:${s.epoch}`,
+      });
+      const now = this.#now();
+      store.saveLiveness(saved.project, saved.state.taskId, {
+        ...saved.liveness,
+        activityExecutorAt: now,
+        activityAuditorAt: now,
+        lastTickAt: now,
+        phaseStartedAt: now,
+        stageStallPromptAt: undefined,
+        stageStallEscalatedAt: undefined,
+        silenceExecutor: 0,
+        silenceAuditor: 0,
+        bothIdleNudgedAt: undefined,
+        bothIdleNudgeCount: 0,
+      });
+    } finally {
+      // Release the epoch dedup key before entering runQueue so subsequent pause/resume
+      // epochs on the same pair are never blocked by unrelated queue preparation work.
+      this.#inFlightResumeTasks.delete(dedupKey);
     }
-    const saved = store.patchScheduling(
-      project,
-      taskId,
-      s,
-      { ...s, resumePending: false, admitted: false, note: undefined, resumeRetryAt: undefined, resumedAt: this.#now() },
-      this.#now(),
-    );
-    if (!saved) return;
-    emitSchedulingTimelineEvent(saved, {
-      writer: 'daemon',
-      role: 'daemon',
-      verb: 'RESUME',
-      eventId: `resume-settled:${saved.state.taskId}:${s.epoch}`,
-    });
-    const now = this.#now();
-    store.saveLiveness(saved.project, saved.state.taskId, {
-      ...saved.liveness,
-      activityExecutorAt: now,
-      activityAuditorAt: now,
-      lastTickAt: now,
-      phaseStartedAt: now,
-      stageStallPromptAt: undefined,
-      stageStallEscalatedAt: undefined,
-      silenceExecutor: 0,
-      silenceAuditor: 0,
-      bothIdleNudgedAt: undefined,
-      bothIdleNudgeCount: 0,
-    });
     await this.runQueue(saved.project, saved.state.brain);
   }
 

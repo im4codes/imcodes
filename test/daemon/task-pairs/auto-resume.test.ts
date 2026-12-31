@@ -434,6 +434,48 @@ describe('pair_pause timed auto-resume', () => {
     }
   });
 
+  it('does not block a repeated timed pause on the same task when the prior epoch runQueue is still pending', async () => {
+    save('t-repeat');
+    let releaseQueue!: () => void;
+    const blockedQueue = new Promise<void>((resolve) => {
+      releaseQueue = resolve;
+    });
+    let queueCalls = 0;
+    const queueSpy = vi.spyOn(automation, 'runQueue').mockImplementation(async () => {
+      queueCalls += 1;
+      if (queueCalls === 1) {
+        await blockedQueue;
+      }
+    });
+    try {
+      automation.start(60 * 60_000);
+      pausePair(P, 't-repeat', B, 'manual', [], 'cycle 1', 1);
+      await vi.advanceTimersByTimeAsync(1_000);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(get('t-repeat').scheduling?.manual).toBe(false);
+      expect(isTaskPairSuspended(get('t-repeat'))).toBe(false);
+      expect(resumeMessages().filter((m) => m.id.includes('t-repeat'))).toHaveLength(1);
+      expect(queueCalls).toBe(1);
+
+      // Pause the SAME task again for 1s while cycle 1's runQueue is STILL hung.
+      pausePair(P, 't-repeat', B, 'manual', [], 'cycle 2', 1);
+      await vi.advanceTimersByTimeAsync(1_000);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(get('t-repeat').scheduling?.manual).toBe(false);
+      expect(get('t-repeat').scheduling?.autoResumeAt).toBeUndefined();
+      expect(isTaskPairSuspended(get('t-repeat'))).toBe(false);
+      expect(resumeMessages().filter((m) => m.id.includes('t-repeat'))).toHaveLength(2);
+      expect(queueCalls).toBe(2);
+
+      releaseQueue();
+      await flushAsync();
+      expect(resumeMessages().filter((m) => m.id.includes('t-repeat'))).toHaveLength(2);
+    } finally {
+      releaseQueue();
+      queueSpy.mockRestore();
+    }
+  });
+
   it('exposes clear autoResumeSeconds docs and validates wire input via real MCP', async () => {
     const contract = MEMORY_MCP_TOOL_CONTRACTS[MEMORY_MCP_TOOL_NAMES.PAIR_PAUSE];
     expect(contract.description).toContain('timed resume');
