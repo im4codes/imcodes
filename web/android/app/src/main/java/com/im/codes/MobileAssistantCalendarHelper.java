@@ -44,6 +44,8 @@ public final class MobileAssistantCalendarHelper {
     private static final long DEFAULT_SPAN_MS = 7L * 24L * 3600L * 1000L;
     private static final long MAX_SPAN_MS = 366L * 24L * 3600L * 1000L;
     private static final String OCCURRENCE_SEP = "@@";
+    private static final String EXCEPTION_LOOKUP_SELECTION =
+            CalendarContract.Events.ORIGINAL_ID + " = ? AND " + CalendarContract.Events.ORIGINAL_INSTANCE_TIME + " = ?";
     static final String DEEP_LINK_PREFIX = "IM.codes: ";
     private static final Pattern RFC5545_DURATION_PATTERN = Pattern.compile(
             "^P(?:(\\d+)W)?(?:(\\d+)D)?(?:T(?:(\\d+)H)?(?:(\\d+)M)?(?:(\\d+)S)?)?$",
@@ -579,6 +581,7 @@ public final class MobileAssistantCalendarHelper {
 
     enum OpKind {
         ASSERT_DESCRIPTION,
+        ASSERT_NO_EXCEPTION,
         UPDATE_EVENT,
         ASSERT_EVENT_EXISTS,
         INSERT_EXCEPTION,
@@ -793,6 +796,15 @@ public final class MobileAssistantCalendarHelper {
             boolean effectiveAllDay = spec.allDay != null ? spec.allDay : master.allDay;
             String effectiveLocation = spec.location != null ? spec.location : master.location;
             String effectiveNotes = master.notes;
+            // Guard against concurrent first-exception inserts for the same recurring occurrence.
+            ops.add(new PlannedOp(
+                    OpKind.ASSERT_NO_EXCEPTION,
+                    spec.eventId,
+                    spec.occurrenceStartMs,
+                    -1,
+                    0,
+                    null, null, null, null, null, null, null, null
+            ));
             if (hasNotesOrUrl) {
                 ops.add(new PlannedOp(
                         OpKind.ASSERT_DESCRIPTION,
@@ -860,16 +872,30 @@ public final class MobileAssistantCalendarHelper {
             return UpdateBatchResult.fail(MobileAssistantStore.ERROR_NOT_FOUND, "Event not found.");
         }
         boolean hasDescriptionAssert = false;
+        boolean hasExceptionAssert = false;
         for (PlannedOp op : ops) {
             if (op.kind == OpKind.ASSERT_DESCRIPTION) {
                 hasDescriptionAssert = true;
-                break;
+            } else if (op.kind == OpKind.ASSERT_NO_EXCEPTION) {
+                hasExceptionAssert = true;
             }
         }
         BatchOpResult[] results;
         try {
             results = runner.apply(ops);
         } catch (OperationApplicationException e) {
+            if (hasExceptionAssert && hasDescriptionAssert) {
+                return UpdateBatchResult.fail(
+                        MobileAssistantStore.ERROR_EXECUTION_FAILED,
+                        "Calendar event or occurrence exception changed concurrently."
+                );
+            }
+            if (hasExceptionAssert) {
+                return UpdateBatchResult.fail(
+                        MobileAssistantStore.ERROR_EXECUTION_FAILED,
+                        "Calendar occurrence exception changed concurrently."
+                );
+            }
             if (hasDescriptionAssert) {
                 return UpdateBatchResult.fail(
                         MobileAssistantStore.ERROR_EXECUTION_FAILED,
@@ -892,7 +918,14 @@ public final class MobileAssistantCalendarHelper {
             if (res == null) {
                 return UpdateBatchResult.fail(MobileAssistantStore.ERROR_EXECUTION_FAILED, "Calendar batch step returned null result.");
             }
-            if (op.kind == OpKind.ASSERT_DESCRIPTION) {
+            if (op.kind == OpKind.ASSERT_NO_EXCEPTION) {
+                if (res.count != op.expectedCount) {
+                    return UpdateBatchResult.fail(
+                            MobileAssistantStore.ERROR_EXECUTION_FAILED,
+                            "Calendar occurrence exception changed concurrently."
+                    );
+                }
+            } else if (op.kind == OpKind.ASSERT_DESCRIPTION) {
                 if (res.count < op.expectedCount) {
                     return UpdateBatchResult.fail(
                             MobileAssistantStore.ERROR_EXECUTION_FAILED,
@@ -1047,7 +1080,7 @@ public final class MobileAssistantCalendarHelper {
         try (Cursor excCursor = cr.query(
                 CalendarContract.Events.CONTENT_URI,
                 new String[]{ CalendarContract.Events._ID },
-                CalendarContract.Events.ORIGINAL_ID + " = ? AND " + CalendarContract.Events.ORIGINAL_INSTANCE_TIME + " = ?",
+                EXCEPTION_LOOKUP_SELECTION,
                 new String[]{ String.valueOf(masterEventId), String.valueOf(occurrenceStartMs) },
                 null)) {
             if (excCursor == null) {
@@ -1147,6 +1180,16 @@ public final class MobileAssistantCalendarHelper {
                         builder.withSelection(CalendarContract.Events.DESCRIPTION + " = ?", new String[]{ op.notes });
                     }
                     cpOps.add(builder.build());
+                    break;
+                }
+                case ASSERT_NO_EXCEPTION: {
+                    cpOps.add(ContentProviderOperation.newAssertQuery(CalendarContract.Events.CONTENT_URI)
+                            .withSelection(
+                                    EXCEPTION_LOOKUP_SELECTION,
+                                    new String[]{ String.valueOf(op.targetEventId), String.valueOf(op.originalInstanceTime) }
+                            )
+                            .withExpectedCount(op.expectedCount)
+                            .build());
                     break;
                 }
                 case UPDATE_EVENT: {

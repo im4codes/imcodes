@@ -525,12 +525,16 @@ public class MobileAssistantAndroidTest {
         List<MobileAssistantCalendarHelper.PlannedOp> occOps =
                 MobileAssistantCalendarHelper.planEventUpdate(occSpec, masterNoExc);
         assertNotNull(occOps);
-        assertEquals(2, occOps.size());
-        assertEquals(MobileAssistantCalendarHelper.OpKind.INSERT_EXCEPTION, occOps.get(0).kind);
+        assertEquals(3, occOps.size());
+        assertEquals(MobileAssistantCalendarHelper.OpKind.ASSERT_NO_EXCEPTION, occOps.get(0).kind);
         assertEquals(99L, occOps.get(0).targetEventId);
         assertEquals(Long.valueOf(1_700_000_000_000L), occOps.get(0).originalInstanceTime);
-        assertEquals(MobileAssistantCalendarHelper.OpKind.INSERT_REMINDER, occOps.get(1).kind);
-        assertEquals(0, occOps.get(1).backRefOpIndex);
+        assertEquals(0, occOps.get(0).expectedCount);
+        assertEquals(MobileAssistantCalendarHelper.OpKind.INSERT_EXCEPTION, occOps.get(1).kind);
+        assertEquals(99L, occOps.get(1).targetEventId);
+        assertEquals(Long.valueOf(1_700_000_000_000L), occOps.get(1).originalInstanceTime);
+        assertEquals(MobileAssistantCalendarHelper.OpKind.INSERT_REMINDER, occOps.get(2).kind);
+        assertEquals(1, occOps.get(2).backRefOpIndex);
         for (MobileAssistantCalendarHelper.PlannedOp op : occOps) {
             assertFalse("must never rewrite master event", op.kind == MobileAssistantCalendarHelper.OpKind.UPDATE_EVENT);
             assertFalse("must never delete master reminders", op.kind == MobileAssistantCalendarHelper.OpKind.DELETE_REMINDERS);
@@ -737,9 +741,12 @@ public class MobileAssistantAndroidTest {
         List<MobileAssistantCalendarHelper.PlannedOp> titleOps =
                 MobileAssistantCalendarHelper.planEventUpdate(titleOnly, hourlyMaster);
         assertNotNull(titleOps);
-        assertEquals(1, titleOps.size());
-        assertEquals(Long.valueOf(occStart), titleOps.get(0).startAtMs);
-        assertEquals(Long.valueOf(occStart + 3_600_000L), titleOps.get(0).endAtMs);
+        assertEquals(2, titleOps.size());
+        assertEquals(MobileAssistantCalendarHelper.OpKind.ASSERT_NO_EXCEPTION, titleOps.get(0).kind);
+        assertEquals(0, titleOps.get(0).expectedCount);
+        assertEquals(MobileAssistantCalendarHelper.OpKind.INSERT_EXCEPTION, titleOps.get(1).kind);
+        assertEquals(Long.valueOf(occStart), titleOps.get(1).startAtMs);
+        assertEquals(Long.valueOf(occStart + 3_600_000L), titleOps.get(1).endAtMs);
 
         // Reminder-only edit must also preserve 1-hour duration.
         MobileAssistantCalendarHelper.CalendarUpdateSpec remOnly =
@@ -749,8 +756,10 @@ public class MobileAssistantAndroidTest {
         List<MobileAssistantCalendarHelper.PlannedOp> remOps =
                 MobileAssistantCalendarHelper.planEventUpdate(remOnly, hourlyMaster);
         assertNotNull(remOps);
-        assertEquals(2, remOps.size());
-        assertEquals(Long.valueOf(occStart + 3_600_000L), remOps.get(0).endAtMs);
+        assertEquals(3, remOps.size());
+        assertEquals(MobileAssistantCalendarHelper.OpKind.ASSERT_NO_EXCEPTION, remOps.get(0).kind);
+        assertEquals(Long.valueOf(occStart + 3_600_000L), remOps.get(1).endAtMs);
+        assertEquals(1, remOps.get(2).backRefOpIndex);
 
         // All-day recurring instance with NULL DTEND and DURATION=P1D preserves full 24h duration.
         Long oneDayDuration = MobileAssistantCalendarHelper.resolveMasterDurationMs(
@@ -764,8 +773,10 @@ public class MobileAssistantAndroidTest {
         List<MobileAssistantCalendarHelper.PlannedOp> allDayOps =
                 MobileAssistantCalendarHelper.planEventUpdate(titleOnly, allDayMaster);
         assertNotNull(allDayOps);
-        assertEquals(Long.valueOf(occStart + 86_400_000L), allDayOps.get(0).endAtMs);
-        assertEquals(Boolean.TRUE, allDayOps.get(0).allDay);
+        assertEquals(2, allDayOps.size());
+        assertEquals(MobileAssistantCalendarHelper.OpKind.ASSERT_NO_EXCEPTION, allDayOps.get(0).kind);
+        assertEquals(Long.valueOf(occStart + 86_400_000L), allDayOps.get(1).endAtMs);
+        assertEquals(Boolean.TRUE, allDayOps.get(1).allDay);
 
         // Real CalendarContract.Instances (BEGIN, END) takes priority over DURATION (handles DST shifts).
         Long dstInstanceEnd = occStart + 3_600_000L + 3_600_000L; // 2h wall-clock fallback DST span
@@ -780,7 +791,9 @@ public class MobileAssistantAndroidTest {
         List<MobileAssistantCalendarHelper.PlannedOp> dstOps =
                 MobileAssistantCalendarHelper.planEventUpdate(titleOnly, dstMaster);
         assertNotNull(dstOps);
-        assertEquals(dstInstanceEnd, dstOps.get(0).endAtMs);
+        assertEquals(2, dstOps.size());
+        assertEquals(MobileAssistantCalendarHelper.OpKind.ASSERT_NO_EXCEPTION, dstOps.get(0).kind);
+        assertEquals(dstInstanceEnd, dstOps.get(1).endAtMs);
 
         // Unresolvable duration (no Instances, null DTEND, null/invalid DURATION) refuses to write.
         assertNull(MobileAssistantCalendarHelper.resolveMasterDurationMs(
@@ -924,7 +937,7 @@ public class MobileAssistantAndroidTest {
         assertEquals(MobileAssistantCalendarHelper.OpKind.ASSERT_DESCRIPTION, clearedOps.get(0).kind);
         assertEquals("Agenda line 1", clearedOps.get(1).notes);
 
-        // New recurring exception with notes/url + reminder uses ASSERT_DESCRIPTION and backRefOpIndex == 1.
+        // New recurring exception with notes/url + reminder uses ASSERT_NO_EXCEPTION, ASSERT_DESCRIPTION, and backRefOpIndex == 2.
         MobileAssistantCalendarHelper.CalendarUpdateSpec occUrlSpec =
                 MobileAssistantCalendarHelper.validateEventUpdate(
                         new JSONObject()
@@ -938,12 +951,127 @@ public class MobileAssistantAndroidTest {
                 );
         List<MobileAssistantCalendarHelper.PlannedOp> occOps =
                 MobileAssistantCalendarHelper.planEventUpdate(occUrlSpec, occMaster, null);
-        assertEquals(3, occOps.size());
-        assertEquals(MobileAssistantCalendarHelper.OpKind.ASSERT_DESCRIPTION, occOps.get(0).kind);
-        assertEquals(MobileAssistantCalendarHelper.OpKind.INSERT_EXCEPTION, occOps.get(1).kind);
-        assertEquals(ordinaryPrefixed + "\n\nIM.codes: " + updatedUrl, occOps.get(1).notes);
-        assertEquals(MobileAssistantCalendarHelper.OpKind.INSERT_REMINDER, occOps.get(2).kind);
-        assertEquals(1, occOps.get(2).backRefOpIndex);
+        assertEquals(4, occOps.size());
+        assertEquals(MobileAssistantCalendarHelper.OpKind.ASSERT_NO_EXCEPTION, occOps.get(0).kind);
+        assertEquals(99L, occOps.get(0).targetEventId);
+        assertEquals(Long.valueOf(1_700_000_000_000L), occOps.get(0).originalInstanceTime);
+        assertEquals(0, occOps.get(0).expectedCount);
+        assertEquals(MobileAssistantCalendarHelper.OpKind.ASSERT_DESCRIPTION, occOps.get(1).kind);
+        assertEquals(MobileAssistantCalendarHelper.OpKind.INSERT_EXCEPTION, occOps.get(2).kind);
+        assertEquals(ordinaryPrefixed + "\n\nIM.codes: " + updatedUrl, occOps.get(2).notes);
+        assertEquals(MobileAssistantCalendarHelper.OpKind.INSERT_REMINDER, occOps.get(3).kind);
+        assertEquals(2, occOps.get(3).backRefOpIndex);
+
+        // Concurrent first-exception creation for the same recurring occurrence:
+        // both requests read no existing exception and the same master description,
+        // first inserts exception #1 (master unchanged), second MUST fail without creating a duplicate row.
+        final String masterDescInitial = "N0\n\nIM.codes: " + sessionUrl;
+        final List<String> insertedExceptions = new ArrayList<>();
+        final List<Integer> reminderBackRefs = new ArrayList<>();
+        MobileAssistantCalendarHelper.CalendarMasterSnapshot concurrentMaster =
+                new MobileAssistantCalendarHelper.CalendarMasterSnapshot(
+                        "Weekly", 3_600_000L, false, "UTC", null, masterDescInitial, null
+                );
+        MobileAssistantCalendarHelper.CalendarUpdateSpec occTxNotes =
+                MobileAssistantCalendarHelper.validateEventUpdate(
+                        new JSONObject().put("id", "99@@1700000000000").put("notes", "N1").put("alarmOffsetMinutes", 5)
+                );
+        MobileAssistantCalendarHelper.CalendarUpdateSpec occTxUrl =
+                MobileAssistantCalendarHelper.validateEventUpdate(
+                        new JSONObject().put("id", "99@@1700000000000").put("url", updatedUrl)
+                );
+        List<MobileAssistantCalendarHelper.PlannedOp> occOpsNotes =
+                MobileAssistantCalendarHelper.planEventUpdate(occTxNotes, concurrentMaster, null);
+        List<MobileAssistantCalendarHelper.PlannedOp> occOpsUrl =
+                MobileAssistantCalendarHelper.planEventUpdate(occTxUrl, concurrentMaster, null);
+        assertEquals(4, occOpsNotes.size());
+        assertEquals(2, occOpsNotes.get(3).backRefOpIndex);
+        MobileAssistantCalendarHelper.BatchRunner fakeExcDb = ops -> {
+            MobileAssistantCalendarHelper.BatchOpResult[] out = new MobileAssistantCalendarHelper.BatchOpResult[ops.size()];
+            for (int i = 0; i < ops.size(); i++) {
+                MobileAssistantCalendarHelper.PlannedOp op = ops.get(i);
+                if (op.kind == MobileAssistantCalendarHelper.OpKind.ASSERT_NO_EXCEPTION) {
+                    if (insertedExceptions.size() != op.expectedCount) {
+                        throw new android.content.OperationApplicationException("exception already exists");
+                    }
+                    out[i] = new MobileAssistantCalendarHelper.BatchOpResult(false, insertedExceptions.size());
+                } else if (op.kind == MobileAssistantCalendarHelper.OpKind.ASSERT_DESCRIPTION) {
+                    if (!masterDescInitial.equals(op.notes)) {
+                        throw new android.content.OperationApplicationException("master description conflict");
+                    }
+                    out[i] = new MobileAssistantCalendarHelper.BatchOpResult(false, 1);
+                } else if (op.kind == MobileAssistantCalendarHelper.OpKind.INSERT_EXCEPTION) {
+                    insertedExceptions.add(op.notes);
+                    out[i] = new MobileAssistantCalendarHelper.BatchOpResult(true, 1);
+                } else if (op.kind == MobileAssistantCalendarHelper.OpKind.INSERT_REMINDER) {
+                    assertEquals(MobileAssistantCalendarHelper.OpKind.INSERT_EXCEPTION, ops.get(op.backRefOpIndex).kind);
+                    reminderBackRefs.add(op.backRefOpIndex);
+                    out[i] = new MobileAssistantCalendarHelper.BatchOpResult(true, 1);
+                }
+            }
+            return out;
+        };
+        assertTrue(MobileAssistantCalendarHelper.executeUpdatePlan(occOpsNotes, fakeExcDb).ok);
+        assertEquals(1, insertedExceptions.size());
+        assertEquals("N1\n\nIM.codes: " + sessionUrl, insertedExceptions.get(0));
+        assertEquals(1, reminderBackRefs.size());
+        assertEquals(Integer.valueOf(2), reminderBackRefs.get(0));
+        MobileAssistantCalendarHelper.UpdateBatchResult excConflict =
+                MobileAssistantCalendarHelper.executeUpdatePlan(occOpsUrl, fakeExcDb);
+        assertFalse(excConflict.ok);
+        assertEquals(MobileAssistantStore.ERROR_EXECUTION_FAILED, excConflict.errorCode);
+        assertEquals(1, insertedExceptions.size());
+        assertEquals("N1\n\nIM.codes: " + sessionUrl, insertedExceptions.get(0));
+
+        // Non-throwing ASSERT_NO_EXCEPTION count mismatch also fails as conflict.
+        MobileAssistantCalendarHelper.UpdateBatchResult excCountMismatch =
+                MobileAssistantCalendarHelper.executeUpdatePlan(occOpsUrl, ops -> new MobileAssistantCalendarHelper.BatchOpResult[]{
+                        new MobileAssistantCalendarHelper.BatchOpResult(false, 1),
+                        new MobileAssistantCalendarHelper.BatchOpResult(false, 1),
+                        new MobileAssistantCalendarHelper.BatchOpResult(true, 1),
+                });
+        assertFalse(excCountMismatch.ok);
+        assertEquals(MobileAssistantStore.ERROR_EXECUTION_FAILED, excCountMismatch.errorCode);
+
+        // Concurrent non-notes/url first-exception inserts (two title edits) are also guarded.
+        MobileAssistantCalendarHelper.CalendarUpdateSpec occTitleA =
+                MobileAssistantCalendarHelper.validateEventUpdate(
+                        new JSONObject().put("id", "99@@1700000000000").put("title", "Title A")
+                );
+        MobileAssistantCalendarHelper.CalendarUpdateSpec occTitleB =
+                MobileAssistantCalendarHelper.validateEventUpdate(
+                        new JSONObject().put("id", "99@@1700000000000").put("title", "Title B")
+                );
+        final List<String> titleExceptions = new ArrayList<>();
+        MobileAssistantCalendarHelper.BatchRunner fakeTitleExcDb = ops -> {
+            MobileAssistantCalendarHelper.BatchOpResult[] out = new MobileAssistantCalendarHelper.BatchOpResult[ops.size()];
+            for (int i = 0; i < ops.size(); i++) {
+                MobileAssistantCalendarHelper.PlannedOp op = ops.get(i);
+                if (op.kind == MobileAssistantCalendarHelper.OpKind.ASSERT_NO_EXCEPTION) {
+                    if (titleExceptions.size() != op.expectedCount) {
+                        throw new android.content.OperationApplicationException("exception already exists");
+                    }
+                    out[i] = new MobileAssistantCalendarHelper.BatchOpResult(false, 0);
+                } else if (op.kind == MobileAssistantCalendarHelper.OpKind.INSERT_EXCEPTION) {
+                    titleExceptions.add(op.title);
+                    out[i] = new MobileAssistantCalendarHelper.BatchOpResult(true, 1);
+                }
+            }
+            return out;
+        };
+        assertTrue(MobileAssistantCalendarHelper.executeUpdatePlan(
+                MobileAssistantCalendarHelper.planEventUpdate(occTitleA, concurrentMaster, null),
+                fakeTitleExcDb
+        ).ok);
+        MobileAssistantCalendarHelper.UpdateBatchResult titleConflict =
+                MobileAssistantCalendarHelper.executeUpdatePlan(
+                        MobileAssistantCalendarHelper.planEventUpdate(occTitleB, concurrentMaster, null),
+                        fakeTitleExcDb
+                );
+        assertFalse(titleConflict.ok);
+        assertEquals(MobileAssistantStore.ERROR_EXECUTION_FAILED, titleConflict.errorCode);
+        assertEquals(1, titleExceptions.size());
+        assertEquals("Title A", titleExceptions.get(0));
 
         // Interleaved concurrent notes & url updates: second update fails conflict without clobbering first.
         final String[] liveDesc = { "N0\n\nIM.codes: " + sessionUrl };
