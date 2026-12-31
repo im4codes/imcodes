@@ -102,6 +102,7 @@ describe('quick_collab_votes migration 170 & production route concurrency (real 
     );
     expect(indexes).toEqual([
       { indexname: 'idx_quick_collab_votes_host_created', indisvalid: true },
+      { indexname: 'idx_quick_collab_votes_open_timeout', indisvalid: true },
       { indexname: 'idx_quick_collab_votes_thread', indisvalid: true },
       { indexname: 'quick_collab_votes_pkey', indisvalid: true },
     ]);

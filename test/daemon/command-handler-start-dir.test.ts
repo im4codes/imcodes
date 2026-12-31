@@ -171,7 +171,7 @@ describe('command-handler session.start directory creation & session.detect_agen
     await vi.waitFor(() => {
       expect(serverLink.send).toHaveBeenCalledWith(expect.objectContaining({
         type: AGENT_AVAILABILITY_MSG.RESULT,
-        agents: { 'agy-sdk': { installed: true }, codex: { installed: false } },
+        agents: { 'agy-sdk': { installed: true, loggedIn: false }, codex: { installed: false } },
         checkedAt: expect.any(Number),
       }));
     }, { timeout: 3_000, interval: 10 });
