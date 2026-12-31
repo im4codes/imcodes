@@ -259,11 +259,24 @@ describe('remote-voice widened startup timeouts and PC App fallbackReason forwar
     });
   });
 
-  it('forwards fallbackReason to PC App finalizePcmListening when buffered PCM is finalized on empty preFallbackText fallback', async () => {
+  it('forwards fallbackReason to PC App finalizePcmListening (without calling startListening) when released during empty-text fallback handoff', async () => {
     vi.useFakeTimers();
     const audio = setupFakeWebAudio();
+    let releasePerms!: () => void;
     const pc = installFakePcAppBridge({
       supportsPcmFinalize: true,
+      getPermissions: vi.fn(
+        () =>
+          new Promise((resolve) => {
+            releasePerms = () =>
+              resolve({
+                mic: 'granted' as const,
+                speech: 'granted' as const,
+                platform: 'darwin',
+                nativeSpeechAvailable: true,
+              });
+          }),
+      ),
       getSpeechModelStatus: vi.fn(async () => ({
         state: 'ready' as const,
         selectedModel: 'qwen3-0.6b' as const,
@@ -280,28 +293,31 @@ describe('remote-voice widened startup timeouts and PC App fallbackReason forwar
       providers: snap.providers,
     });
     apiMocks.fetchRemoteVoiceProviders.mockResolvedValue(snap);
-    apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValue({ ticket: 't-fin-timeout' });
+    apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValue({ ticket: 't-handoff-release' });
 
     const startP = VoiceInput.startListening(vi.fn(), undefined, vi.fn());
     for (let i = 0; i < 10 && FakeWebSocket.instances.length === 0; i++) {
       await vi.advanceTimersByTimeAsync(10);
     }
     audio.emitSamples(new Float32Array(2_048).fill(0.25));
-    await vi.advanceTimersByTimeAsync(5_100);
-    expect(await startP).toBe(true);
 
-    // Trigger stop immediately so the buffered PCM finalization path runs with empty preFallbackText.
+    // Expire pre-ready WS open timeout so remote voice initiates local fallback handoff with empty preFallbackText.
+    await vi.advanceTimersByTimeAsync(5_100);
+
+    // Release BEFORE local owner finishes attaching (getPermissions is still pending), exercising finish(false) finalizeOwner.
     const stopP = VoiceInput.stopListening(false);
+    await vi.advanceTimersByTimeAsync(20);
+    releasePerms?.();
     await vi.advanceTimersByTimeAsync(50);
     pc.emit({ type: 'end' });
     await stopP;
+    await startP;
 
-    const forwardedViaFinalize = pc.finalizePcmListening.mock.calls.some(
-      (call) => call[0]?.fallbackReason === 'ws_open_timeout',
-    );
-    const forwardedViaStart = pc.startListening.mock.calls.some(
-      (call) => call[0]?.fallbackReason === 'ws_open_timeout',
-    );
-    expect(forwardedViaFinalize || forwardedViaStart).toBe(true);
+    expect(pc.startListening).not.toHaveBeenCalled();
+    expect(pc.finalizePcmListening).toHaveBeenCalledTimes(1);
+    const finalizeArg = pc.finalizePcmListening.mock.calls[0]?.[0];
+    expect(finalizeArg?.fallbackReason).toBe('ws_open_timeout');
+    expect(typeof finalizeArg?.pcmBase64).toBe('string');
+    expect(String(finalizeArg?.pcmBase64).length).toBeGreaterThan(0);
   });
 });

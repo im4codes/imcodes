@@ -133,8 +133,8 @@ describe('voice-ipc fallbackReason logging and sanitization', () => {
     expect(await startIpc(ctx.event, { locale: 'zh-CN', fallbackReason: 12345 })).toEqual({ ok: true });
     await ctx.voice.stopListening({ abort: true });
 
-    // 3. Multiline / control-char / oversized fallbackReason is sanitized to single line <= 120 chars.
-    const dirty = `ws_open_timeout\r\ninjected=1\u0000\t${'x'.repeat(200)}`;
+    // 3. Multiline / C0 / C1 (U+0085 NEL, U+009B CSI) / U+2028 / oversized fallbackReason is sanitized to single line <= 120 chars.
+    const dirty = `ws_open_timeout\r\ninjected=1\u0000\u0085nel\u009bcsi\u2028sep\t${'x'.repeat(200)}`;
     expect(await startIpc(ctx.event, { locale: 'zh-CN', fallbackReason: dirty })).toEqual({ ok: true });
     await ctx.voice.stopListening({ abort: true });
 
@@ -146,8 +146,9 @@ describe('voice-ipc fallbackReason logging and sanitization', () => {
     const match = lines[3]!.match(/fallbackReason=(.+)$/);
     expect(match).not.toBeNull();
     expect(match![1]!.length).toBeLessThanOrEqual(120);
-    expect(match![1]).toContain('ws_open_timeout injected=1');
-    expect(match![1]).not.toMatch(/[\r\n\t\u0000]/);
+    expect(match![1]).toContain('ws_open_timeout injected=1 nel csi sep');
+    // eslint-disable-next-line no-control-regex
+    expect(match![1]).not.toMatch(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/);
     await ctx.voice.dispose();
   });
 

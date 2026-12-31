@@ -190,7 +190,7 @@ function sanitizeVoiceFallbackReason(reason: unknown): string | undefined {
   if (typeof reason !== 'string') return undefined;
   const cleaned = reason
     // eslint-disable-next-line no-control-regex
-    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
   if (!cleaned) return undefined;

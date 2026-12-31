@@ -5424,9 +5424,11 @@ export async function startListening(
             compiledHotwords,
             sessionCtx.scope,
           );
+          if (params.reason) {
+            finalizeOwner.fallbackReason = params.reason;
+          }
           if (preFallbackText) {
             finalizeOwner.preFallbackText = preFallbackText;
-            finalizeOwner.fallbackReason = params.reason;
             finalizeOwner.lastNonEmptyText = preFallbackText;
             if (compiledHotwords) {
               finalizeOwner.lastTrustedRealText = preFallbackText;
