@@ -675,7 +675,8 @@ describe('cloud-docs-reference helpers', () => {
     }
     const noPipeMs = performance.now() - tNoPipe;
     expect(misses).toBe(count);
-    expect(noPipeMs).toBeLessThan(80);
+    // Linear path stays well under 400ms even under V8 coverage instrumentation; quadratic rescan takes multiple seconds.
+    expect(noPipeMs).toBeLessThan(400);
 
     const validTag = '[CloudDoc: a.pdf | id=cdoc_1] ';
     const validNoNewlineText = validTag.repeat(count);
@@ -687,6 +688,6 @@ describe('cloud-docs-reference helpers', () => {
     }
     const validMs = performance.now() - tValid;
     expect(hits).toBe(count);
-    expect(validMs).toBeLessThan(80);
+    expect(validMs).toBeLessThan(400);
   });
 });
