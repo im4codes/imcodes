@@ -30,14 +30,15 @@ import { matchDaemonTokenRoute } from '../../shared/daemon-token-routes.js';
 import { NODE_ROLE } from '../../shared/remote-exec.js';
 
 describe('shared UI-tree app blocklist contract', () => {
-  it('defaults unset/malformed prefs to WeChat and keeps explicit empty arrays empty', () => {
+  it('defaults unset/malformed prefs to empty array and keeps explicit lists intact', () => {
     expect(COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY).toBe('computer_use_ui_tree_blocklist');
-    expect(DEFAULT_UI_TREE_BLOCKLIST_APPS).toEqual(['WeChat']);
-    expect(parseStoredUiTreeBlocklistPref(null)).toEqual(['WeChat']);
-    expect(parseStoredUiTreeBlocklistPref(undefined)).toEqual(['WeChat']);
-    expect(parseStoredUiTreeBlocklistPref('null')).toEqual(['WeChat']);
-    expect(parseStoredUiTreeBlocklistPref('{not-json')).toEqual(['WeChat']);
-    expect(parseStoredUiTreeBlocklistPref({ unexpected: true })).toEqual(['WeChat']);
+    expect(DEFAULT_UI_TREE_BLOCKLIST_APPS).toEqual([]);
+    expect(parseStoredUiTreeBlocklistPref(null)).toEqual([]);
+    expect(parseStoredUiTreeBlocklistPref(undefined)).toEqual([]);
+    expect(parseStoredUiTreeBlocklistPref('null')).toEqual([]);
+    expect(parseStoredUiTreeBlocklistPref('{not-json')).toEqual([]);
+    expect(parseStoredUiTreeBlocklistPref({ unexpected: true })).toEqual([]);
+    expect(parseStoredUiTreeBlocklistPref({ version: 1, apps: ['WeChat'] })).toEqual(['WeChat']);
 
     expect(parseStoredUiTreeBlocklistPref([])).toEqual([]);
     expect(parseStoredUiTreeBlocklistPref({ version: 1, apps: [] })).toEqual([]);
@@ -191,13 +192,13 @@ describe('shared UI-tree app blocklist contract', () => {
       removed: ['WeChat', 'Slack'],
     });
 
-    // reset: restores ['WeChat']
+    // reset: clears to default []
     expect(applyUiTreeBlocklistMutation(['Slack', 'Discord'], {
       action: UI_TREE_BLOCKLIST_ACTIONS.RESET,
     })).toEqual({
       ok: true,
-      apps: ['WeChat'],
-      added: ['WeChat'],
+      apps: [],
+      added: [],
       removed: ['Slack', 'Discord'],
     });
 
@@ -226,8 +227,8 @@ describe('shared UI-tree app blocklist contract', () => {
       apps: ['Telegram'],
     })).toEqual({
       ok: true,
-      apps: ['WeChat'],
-      added: ['WeChat'],
+      apps: [],
+      added: [],
       removed: ['Slack'],
     });
     expect(applyUiTreeBlocklistMutation([], {

@@ -3224,8 +3224,8 @@
     "replay_guide_btn": "重播新手引导",
     "ui_tree_blocklist": {
       "title": "UI 树扫描屏蔽列表",
-      "hint": "UI 树 / 无障碍扫描将跳过列表中的应用（默认保护微信，自动覆盖 WeChat.exe、Weixin.exe、微信与 com.tencent.xinwechat）；可改用截图或 AIKVMbox。",
-      "placeholder": "输入应用或进程名（如 WeChat、Telegram）",
+      "hint": "UI 树 / 无障碍扫描将跳过列表中的应用（默认为空）。可在此或通过 MCP 自动增删；被屏蔽应用可改用截图或 AIKVMbox。",
+      "placeholder": "输入应用或进程名（如 ExampleApp）",
       "add": "添加",
       "remove_aria": "移除 {{app}}",
       "reset_default": "恢复默认",

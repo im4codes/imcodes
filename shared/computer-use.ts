@@ -21,7 +21,7 @@ export const COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY = 'computer_use_ui_tree_blo
 export const COMPUTER_USE_UI_TREE_BLOCKLIST_REVISION_PREF_KEY = 'computer_use_ui_tree_blocklist_revision' as const;
 export const COMPUTER_USE_UI_TREE_BLOCKLIST_API_PATH = '/api/machine/computer-use/ui-tree-blocklist' as const;
 export const CONTROLLED_NODE_UI_TREE_BLOCKLIST_CAPABILITY = 'computer_use.ui_tree_blocklist.v1' as const;
-export const DEFAULT_UI_TREE_BLOCKLIST_APPS = Object.freeze(['WeChat'] as const);
+export const DEFAULT_UI_TREE_BLOCKLIST_APPS: readonly string[] = Object.freeze([]);
 export const UI_TREE_BLOCKLIST_MAX_APPS = 64;
 export const UI_TREE_BLOCKLIST_MAX_APP_LENGTH = 80;
 export const UI_TREE_BLOCKLIST_MCP_TOOLS = Object.freeze({
@@ -82,8 +82,8 @@ export function normalizeUiTreeBlocklistApps(raw: unknown): string[] {
 
 /**
  * Parse a stored `user_preferences` or API payload into the active UI-tree blocklist.
- * Unset (`null`/`undefined`) and malformed payloads fall back to `['WeChat']`;
- * explicit empty arrays (`[]` or `{ version: 1, apps: [] }`) stay empty.
+ * Unset (`null`/`undefined`) and malformed payloads fall back to `[]` (empty by default);
+ * explicit arrays (including empty `[]` or `{ version: 1, apps: [...] }`) are preserved.
  */
 export function parseStoredUiTreeBlocklistPref(raw: unknown): string[] {
   if (raw === null || raw === undefined) return [...DEFAULT_UI_TREE_BLOCKLIST_APPS];
@@ -1575,7 +1575,7 @@ export function computerUseDocs(topic: ComputerUseDocTopic): string {
         'action_batch and browser_batch are GUI_INPUT (execute-class) actions, not read-only; shell_session1 and nested batches are rejected inside action_batch, overall timeoutMs deadline cuts off slow steps, and server audit logs hash/redact all step text/value/script inputs without storing plaintext.',
         `Shell is intentionally split: exec_remote is session-0/SYSTEM; shell_session1 is active-user/session-1. Both are explicit typed methods with bounded JSON arguments/results. exec_remote accepts timeoutMs=${REMOTE_EXEC_MIN_TIMEOUT_MS}..${REMOTE_EXEC_MAX_TIMEOUT_MS} ms and rejects timeout; also put a shell-native timeout in command so the command self-limits.`,
         'If the UI state is ambiguous, call accessibility_tree or get_app_state again instead of guessing.',
-        `If a call returns ${UI_TREE_APP_BLOCKED_ERROR_PREFIX}:<app>, UI tree scanning is disabled for that app by the user's blocklist (WeChat by default). Do not retry accessibility_tree or get_app_state for it; use screenshot or AIKVMbox instead. Inspect or update the list via ${UI_TREE_BLOCKLIST_MCP_TOOLS.GET} / ${UI_TREE_BLOCKLIST_MCP_TOOLS.SET} (modify only when the user explicitly asks).`,
+        `If a call returns ${UI_TREE_APP_BLOCKED_ERROR_PREFIX}:<app>, UI tree scanning is disabled for that app by the user's blocklist (empty by default). Do not retry accessibility_tree or get_app_state for it; use screenshot or AIKVMbox instead. Inspect or update the list via ${UI_TREE_BLOCKLIST_MCP_TOOLS.GET} / ${UI_TREE_BLOCKLIST_MCP_TOOLS.SET} (modify only when the user explicitly asks).`,
         `${COMPUTER_USE_UNLOCK_SCREEN_TOOL} is EXECUTE-class and disabled unless the controlling host explicitly enables both CLI control and MCP auto-unlock. Plaintext unlock passwords are never accepted or transmitted; actually unlocking a locked screen triggers a critical owner push alert and audit entry.`,
       ].join('\n');
   }

@@ -5,7 +5,7 @@ pub const COMPUTER_USE_MSG: &str = "computer.use";
 pub const COMPUTER_USE_RESULT_MSG: &str = "computer.use_result";
 
 pub const COMPUTER_USE_UI_TREE_BLOCKLIST_CAPABILITY: &str = "computer_use.ui_tree_blocklist.v1";
-pub const DEFAULT_UI_TREE_BLOCKLIST_APPS: &[&str] = &["WeChat"];
+pub const DEFAULT_UI_TREE_BLOCKLIST_APPS: &[&str] = &[];
 pub const UI_TREE_BLOCKLIST_MAX_APPS: usize = 64;
 pub const UI_TREE_BLOCKLIST_MAX_APP_LENGTH: usize = 80;
 pub const UI_TREE_APP_BLOCKED_ERROR_PREFIX: &str = "ui_tree_app_blocked";

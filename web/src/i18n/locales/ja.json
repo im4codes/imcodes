@@ -3224,8 +3224,8 @@
     "replay_guide_btn": "ガイドを再再生",
     "ui_tree_blocklist": {
       "title": "UI ツリースキャン除外リスト",
-      "hint": "UI ツリー / アクセシビリティのスキャンはこのリストのアプリをスキップします（既定で WeChat を保護し、WeChat.exe / Weixin.exe / 微信 / com.tencent.xinwechat を対象とします）。代わりにスクリーンショットまたは AIKVMbox を使用してください。",
-      "placeholder": "アプリ名またはプロセス名（例: WeChat, Telegram）",
+      "hint": "UI ツリー / アクセシビリティのスキャンはこのリストのアプリをスキップします（既定で空）。ここまたは MCP から追加・削除でき、ブロックされたアプリにはスクリーンショットまたは AIKVMbox を使用してください。",
+      "placeholder": "アプリ名またはプロセス名（例: ExampleApp）",
       "add": "追加",
       "remove_aria": "{{app}} を削除",
       "reset_default": "既定に戻す",

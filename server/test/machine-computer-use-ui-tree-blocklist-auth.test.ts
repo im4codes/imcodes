@@ -74,7 +74,7 @@ describe('GET /api/machine/computer-use/ui-tree-blocklist with real daemon auth 
       headers: daemonServerAuthHeaders({ serverId: 'srv_real_1', token: rawToken }),
     });
     expect(customRes.status).toBe(200);
-    expect(await customRes.json()).toEqual({ ok: true, apps: ['Telegram'], defaults: ['WeChat'] });
+    expect(await customRes.json()).toEqual({ ok: true, apps: ['Telegram'], defaults: [] });
 
     // Explicit empty list is preserved
     prefs.set(`owner_real:${COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY}`, JSON.stringify({ version: 1, apps: [] }));
@@ -83,6 +83,6 @@ describe('GET /api/machine/computer-use/ui-tree-blocklist with real daemon auth 
       headers: daemonServerAuthHeaders({ serverId: 'srv_real_1', token: rawToken }),
     });
     expect(emptyRes.status).toBe(200);
-    expect(await emptyRes.json()).toEqual({ ok: true, apps: [], defaults: ['WeChat'] });
+    expect(await emptyRes.json()).toEqual({ ok: true, apps: [], defaults: [] });
   });
 });

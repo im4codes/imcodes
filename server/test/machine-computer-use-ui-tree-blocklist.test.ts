@@ -179,25 +179,25 @@ describe('machine computer use UI-tree blocklist routes', () => {
     mockResolveAuth.mockResolvedValueOnce({ userId: 'u1', serverId: 'c1', nodeRole: NODE_ROLE.CONTROLLED });
     expect((await app.request('/ui-tree-blocklist')).status).toBe(403);
 
-    // Unset -> default WeChat
+    // Unset -> default []
     mockResolveAuth.mockResolvedValueOnce({ userId: 'u1', serverId: 's1', nodeRole: NODE_ROLE.FULL });
     const rDefault = await app.request('/ui-tree-blocklist');
     expect(rDefault.status).toBe(200);
-    expect(await rDefault.json()).toEqual({ ok: true, apps: ['WeChat'], defaults: ['WeChat'] });
+    expect(await rDefault.json()).toEqual({ ok: true, apps: [], defaults: [] });
 
     // Custom list
     prefs.set(`u1:${COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY}`, JSON.stringify({ version: 1, apps: ['Telegram', 'Slack'] }));
     mockResolveAuth.mockResolvedValueOnce({ userId: 'u1' });
     const rCustom = await app.request('/ui-tree-blocklist');
     expect(rCustom.status).toBe(200);
-    expect(await rCustom.json()).toEqual({ ok: true, apps: ['Telegram', 'Slack'], defaults: ['WeChat'] });
+    expect(await rCustom.json()).toEqual({ ok: true, apps: ['Telegram', 'Slack'], defaults: [] });
 
     // Explicit empty stays empty
     prefs.set(`u1:${COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY}`, JSON.stringify({ version: 1, apps: [] }));
     mockResolveAuth.mockResolvedValueOnce({ userId: 'u1', serverId: 's1', nodeRole: NODE_ROLE.FULL });
     const rEmpty = await app.request('/ui-tree-blocklist');
     expect(rEmpty.status).toBe(200);
-    expect(await rEmpty.json()).toEqual({ ok: true, apps: [], defaults: ['WeChat'] });
+    expect(await rEmpty.json()).toEqual({ ok: true, apps: [], defaults: [] });
   });
 
   it('supports PUT /ui-tree-blocklist round-trip with advisory lock, validation, and participant denial', async () => {
@@ -272,20 +272,20 @@ describe('machine computer use UI-tree blocklist routes', () => {
     expect(mockBroadcastToUserBrowsers).not.toHaveBeenCalled();
     expect(mockPublishSupervisionDefaultsPush).not.toHaveBeenCalled();
 
-    // Owner FULL daemon adds Telegram & dedupes wechat.exe
+    // Owner FULL daemon explicitly adds WeChat + Telegram & dedupes wechat.exe
     mockResolveAuth.mockResolvedValue({ userId: 'u1', serverId: 's1', nodeRole: NODE_ROLE.FULL });
     const rAdd = await app.request('/ui-tree-blocklist', {
       method: 'PUT',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ action: 'add', apps: ['Telegram', 'wechat.exe'] }),
+      body: JSON.stringify({ action: 'add', apps: ['WeChat', 'Telegram', 'wechat.exe'] }),
     });
     expect(rAdd.status).toBe(200);
     expect(await rAdd.json()).toEqual({
       ok: true,
       apps: ['WeChat', 'Telegram'],
-      added: ['Telegram'],
+      added: ['WeChat', 'Telegram'],
       removed: [],
-      defaults: ['WeChat'],
+      defaults: [],
       revision: 1,
     });
     expect(locks.length).toBe(1);
@@ -314,7 +314,7 @@ describe('machine computer use UI-tree blocklist routes', () => {
       apps: ['Telegram'],
       added: [],
       removed: ['WeChat'],
-      defaults: ['WeChat'],
+      defaults: [],
       revision: 2,
     });
 
@@ -330,7 +330,7 @@ describe('machine computer use UI-tree blocklist routes', () => {
       apps: [],
       added: [],
       removed: ['Telegram'],
-      defaults: ['WeChat'],
+      defaults: [],
       revision: 3,
     });
     expect(JSON.parse(prefs.get(`u1:${COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY}`)!)).toEqual({ version: 1, apps: [] });
@@ -339,11 +339,11 @@ describe('machine computer use UI-tree blocklist routes', () => {
     (db.query as ReturnType<typeof vi.fn>).mockClear();
     (db.queryOne as ReturnType<typeof vi.fn>).mockClear();
     const rGetEmpty = await app.request('/ui-tree-blocklist');
-    expect(await rGetEmpty.json()).toEqual({ ok: true, apps: [], defaults: ['WeChat'], revision: 3 });
+    expect(await rGetEmpty.json()).toEqual({ ok: true, apps: [], defaults: [], revision: 3 });
     expect((db.query as ReturnType<typeof vi.fn>).mock.calls.filter(([sql]) => String(sql).includes('FROM user_preferences'))).toHaveLength(1);
     expect((db.queryOne as ReturnType<typeof vi.fn>).mock.calls.filter(([sql]) => String(sql).includes('FROM user_preferences'))).toHaveLength(0);
 
-    // User JWT resets back to ['WeChat']
+    // User JWT resets back to default []
     mockResolveAuth.mockResolvedValue({ userId: 'u1' });
     const rReset = await app.request('/ui-tree-blocklist', {
       method: 'PUT',
@@ -353,10 +353,10 @@ describe('machine computer use UI-tree blocklist routes', () => {
     expect(rReset.status).toBe(200);
     expect(await rReset.json()).toEqual({
       ok: true,
-      apps: ['WeChat'],
-      added: ['WeChat'],
+      apps: [],
+      added: [],
       removed: [],
-      defaults: ['WeChat'],
+      defaults: [],
       revision: 4,
     });
 
@@ -397,7 +397,7 @@ describe('machine computer use UI-tree blocklist routes', () => {
     expect(mockBroadcastToUserBrowsers).toHaveBeenCalledWith('u1', {
       type: USER_PREF_CHANGED_WS_TYPE,
       key: COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY,
-      value: { version: 1, apps: ['WeChat'] },
+      value: { version: 1, apps: [] },
       userId: 'u1',
       revision: 4,
     });
@@ -419,9 +419,9 @@ describe('machine computer use UI-tree blocklist routes', () => {
     expect(webPut.status).toBe(200);
     expect(await webPut.json()).toEqual({ ok: true, revision: 5 });
     const mcpGet = await prefApp.request('/ui-tree-blocklist');
-    expect(await mcpGet.json()).toEqual({ ok: true, apps: ['Discord', 'Signal'], defaults: ['WeChat'], revision: 5 });
+    expect(await mcpGet.json()).toEqual({ ok: true, apps: ['Discord', 'Signal'], defaults: [], revision: 5 });
 
-    // DELETE /api/preferences/:key advances revision, resets browsers to default ['WeChat'], and matches GET snapshot
+    // DELETE /api/preferences/:key advances revision, resets browsers to default [], and matches GET snapshot
     mockBroadcastToUserBrowsers.mockClear();
     mockPublishSupervisionDefaultsPush.mockClear();
     const webDelete = await prefApp.request(`/api/preferences/${COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY}`, {
@@ -433,7 +433,7 @@ describe('machine computer use UI-tree blocklist routes', () => {
     expect(mockBroadcastToUserBrowsers).toHaveBeenLastCalledWith('u1', {
       type: USER_PREF_CHANGED_WS_TYPE,
       key: COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY,
-      value: { version: 1, apps: ['WeChat'] },
+      value: { version: 1, apps: [] },
       userId: 'u1',
       revision: 6,
     });
@@ -443,7 +443,7 @@ describe('machine computer use UI-tree blocklist routes', () => {
       broadcastUiTreeBlocklistPref: true,
     });
     const getAfterDelete = await prefApp.request('/ui-tree-blocklist');
-    expect(await getAfterDelete.json()).toEqual({ ok: true, apps: ['WeChat'], defaults: ['WeChat'], revision: 6 });
+    expect(await getAfterDelete.json()).toEqual({ ok: true, apps: [], defaults: [], revision: 6 });
 
     // Cross-pod concurrent deliveries serialize per owner: delayed 1st delivery waits, then both converge to latest committed state
     const deliveredEvents: Array<Record<string, unknown>> = [];
@@ -631,7 +631,9 @@ describe('machine computer use UI-tree blocklist routes', () => {
   });
 
   it('omits uiTreeBlocklist and downgrades returnStateAfter on legacy nodes (including step-level batch app), attaches uiTreeBlocklist on capable nodes', async () => {
-    const prefs = new Map<string, string>();
+    const prefs = new Map<string, string>([
+      [`owner_1:${COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY}`, JSON.stringify({ version: 1, apps: ['WeChat'] })],
+    ]);
     const db = makePrefsDb(prefs);
     const dispatched: ComputerUseFrame[] = [];
     const app = makeApp(db, dispatched);

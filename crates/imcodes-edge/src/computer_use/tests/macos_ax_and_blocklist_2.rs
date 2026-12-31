@@ -77,6 +77,7 @@ pub(super) async fn ui_tree_blocklist_round5_real_watch_revocation() {
             "correlationId": "corr-r5-click-real-watch",
             "tool": "click",
             "arguments": { "app": "Notes", "x": 10, "y": 20, "returnStateAfter": "snapshot" },
+            "uiTreeBlocklist": ["WeChat"],
         }))
         .unwrap();
         let res_click = mgr
@@ -124,6 +125,7 @@ pub(super) async fn ui_tree_blocklist_round5_real_watch_revocation() {
                 "element_index": 0,
                 "returnStateAfter": "app_state"
             },
+            "uiTreeBlocklist": ["WeChat"],
         }))
         .unwrap();
         let snap_id = {
@@ -199,6 +201,7 @@ pub(super) async fn ui_tree_blocklist_round5_real_watch_revocation() {
                 "returnStateAfter": "app_state",
                 "steps": [{ "tool": "sleep", "arguments": { "ms": 10 } }]
             },
+            "uiTreeBlocklist": ["WeChat"],
         }))
         .unwrap();
         let res_batch = mgr
@@ -257,6 +260,7 @@ pub(super) async fn ui_tree_blocklist_round5_real_watch_revocation() {
                 "returnStateAfter": "snapshot",
                 "steps": [{ "tool": "sleep", "arguments": { "ms": 10 } }]
             },
+            "uiTreeBlocklist": ["WeChat"],
         }))
         .unwrap();
         let res_batch = mgr

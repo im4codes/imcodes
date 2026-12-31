@@ -2,6 +2,8 @@
  * @vitest-environment jsdom
  */
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/preact';
+import fs from 'node:fs';
+import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY,
@@ -64,23 +66,20 @@ describe('UiTreeBlocklistSection', () => {
     cleanup();
   });
 
-  it('shows WeChat by default, validates duplicates/whitespace/over-length/max-count, and adds apps', async () => {
+  it('starts empty by default, validates duplicates/whitespace/over-length/max-count, and adds apps', async () => {
     const view = render(<UiTreeBlocklistSection />);
-    expect(view.getByTestId('ui-tree-blocklist-chip-WeChat')).toBeTruthy();
+    expect(view.getByTestId('ui-tree-blocklist-empty')).toBeTruthy();
+    expect(view.queryByTestId('ui-tree-blocklist-chip-WeChat')).toBeNull();
 
     const input = view.getByTestId('ui-tree-blocklist-input') as HTMLInputElement;
     const addBtn = view.getByTestId('ui-tree-blocklist-add');
+    const resetBtn = view.getByTestId('ui-tree-blocklist-reset') as HTMLButtonElement;
+    expect(resetBtn.disabled).toBe(true);
 
     // Empty/whitespace rejected
     fireEvent.input(input, { target: { value: '   ' } });
     fireEvent.click(addBtn);
     expect(view.getByTestId('ui-tree-blocklist-error').textContent).toContain('error_empty');
-    expect(prefState.save).not.toHaveBeenCalled();
-
-    // Case/suffix duplicate rejected
-    fireEvent.input(input, { target: { value: 'wechat.exe' } });
-    fireEvent.click(addBtn);
-    expect(view.getByTestId('ui-tree-blocklist-error').textContent).toContain('error_duplicate');
     expect(prefState.save).not.toHaveBeenCalled();
 
     // Over-length rejected
@@ -90,11 +89,16 @@ describe('UiTreeBlocklistSection', () => {
     expect(prefState.save).not.toHaveBeenCalled();
 
     // Valid add via Enter
-    fireEvent.input(input, { target: { value: 'Telegram' } });
+    fireEvent.input(input, { target: { value: 'ExampleApp' } });
     fireEvent.keyDown(input, { key: 'Enter' });
     await waitFor(() => {
-      expect(prefState.save).toHaveBeenCalledWith({ version: 1, apps: ['WeChat', 'Telegram'] }, { rollbackOnError: true });
+      expect(prefState.save).toHaveBeenCalledWith({ version: 1, apps: ['ExampleApp'] }, { rollbackOnError: true });
     });
+
+    // Case/suffix duplicate rejected
+    fireEvent.input(input, { target: { value: 'exampleapp.exe' } });
+    fireEvent.click(addBtn);
+    expect(view.getByTestId('ui-tree-blocklist-error').textContent).toContain('error_duplicate');
 
     // Over max count rejected
     prefState.rawValue = {
@@ -107,24 +111,24 @@ describe('UiTreeBlocklistSection', () => {
     expect(view.getByTestId('ui-tree-blocklist-error').textContent).toContain('error_max_count');
   });
 
-  it('persists empty list when WeChat is removed and does not resurrect it on reload, then restores default', async () => {
+  it('persists empty list when an explicit entry is removed and resets custom list back to empty', async () => {
+    prefState.rawValue = { version: 1, apps: ['WeChat', 'Slack'] };
     const view = render(<UiTreeBlocklistSection />);
     fireEvent.click(view.getByTestId('ui-tree-blocklist-remove-WeChat'));
     await waitFor(() => {
-      expect(prefState.save).toHaveBeenCalledWith({ version: 1, apps: [] }, { rollbackOnError: true });
+      expect(prefState.save).toHaveBeenCalledWith({ version: 1, apps: ['Slack'] }, { rollbackOnError: true });
     });
 
-    // Simulate reload with persisted { version: 1, apps: [] }
+    // Reset clears remaining entries back to default []
+    fireEvent.click(view.getByTestId('ui-tree-blocklist-reset'));
+    await waitFor(() => {
+      expect(prefState.save).toHaveBeenLastCalledWith({ version: 1, apps: [] }, { rollbackOnError: true });
+    });
+
     view.unmount();
     const reloaded = render(<UiTreeBlocklistSection />);
     expect(reloaded.getByTestId('ui-tree-blocklist-empty')).toBeTruthy();
     expect(reloaded.queryByTestId('ui-tree-blocklist-chip-WeChat')).toBeNull();
-
-    // Restore default
-    fireEvent.click(reloaded.getByTestId('ui-tree-blocklist-reset'));
-    await waitFor(() => {
-      expect(prefState.save).toHaveBeenLastCalledWith({ version: 1, apps: ['WeChat'] }, { rollbackOnError: true });
-    });
   });
 
   it('renders collapsible details in compact mode for ControlledNodesPanel', () => {
@@ -136,7 +140,7 @@ describe('UiTreeBlocklistSection', () => {
   it('does not overwrite the existing policy while initial preference load is pending or failed', () => {
     prefState.loaded = false;
     prefState.loading = true;
-    prefState.rawValue = null;
+    prefState.rawValue = { version: 1, apps: ['WeChat'] };
     const view = render(<UiTreeBlocklistSection />);
 
     const removeBtn = view.getByTestId('ui-tree-blocklist-remove-WeChat') as HTMLButtonElement;
@@ -236,5 +240,20 @@ describe('UiTreeBlocklistSection', () => {
     await waitFor(() => {
       expect(addB.disabled).toBe(false);
     });
+  });
+
+  it('keeps hint and placeholder neutral without WeChat/Telegram across all 7 locales', () => {
+    const localesDir = path.resolve(process.cwd(), 'src/i18n/locales');
+    const forbidden = /wechat|weixin|微信|xinwechat|telegram/i;
+    for (const locale of ['en', 'zh-CN', 'zh-TW', 'es', 'ru', 'ja', 'ko']) {
+      const json = JSON.parse(fs.readFileSync(path.join(localesDir, `${locale}.json`), 'utf8')) as {
+        settings?: { ui_tree_blocklist?: { hint?: string; placeholder?: string } };
+      };
+      const block = json.settings?.ui_tree_blocklist;
+      expect(block?.hint, `${locale} hint`).toBeTruthy();
+      expect(block?.placeholder, `${locale} placeholder`).toBeTruthy();
+      expect(forbidden.test(block!.hint!), `${locale} hint must not mention forbidden brands`).toBe(false);
+      expect(forbidden.test(block!.placeholder!), `${locale} placeholder must not mention forbidden brands`).toBe(false);
+    }
   });
 });

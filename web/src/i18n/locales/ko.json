@@ -3224,8 +3224,8 @@
     "replay_guide_btn": "안내 다시 보기",
     "ui_tree_blocklist": {
       "title": "UI 트리 스캔 차단 목록",
-      "hint": "UI 트리 / 접근성 스캔은 이 목록의 앱을 건너뜁니다(기본값은 WeChat 보호: WeChat.exe, Weixin.exe, 微信, com.tencent.xinwechat 포함). 대신 스크린샷 또는 AIKVMbox를 사용하세요.",
-      "placeholder": "앱 또는 프로세스 이름 (예: WeChat, Telegram)",
+      "hint": "UI 트리 / 접근성 스캔은 이 목록의 앱을 건너뜁니다(기본값은 비어 있음). 여기 또는 MCP에서 앱을 추가/삭제할 수 있으며, 차단된 앱에는 스크린샷 또는 AIKVMbox를 사용하세요.",
+      "placeholder": "앱 또는 프로세스 이름 (예: ExampleApp)",
       "add": "추가",
       "remove_aria": "{{app}} 제거",
       "reset_default": "기본값 복원",

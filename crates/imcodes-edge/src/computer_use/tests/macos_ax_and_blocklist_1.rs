@@ -670,10 +670,8 @@ pub(super) fn ui_tree_blocklist_frame_validation_and_defaults() {
     }))
     .unwrap();
     assert_eq!(omitted.ui_tree_blocklist, None);
-    assert_eq!(
-        effective_ui_tree_blocklist(omitted.ui_tree_blocklist.as_deref()),
-        vec!["WeChat".to_string()]
-    );
+    assert!(default_ui_tree_blocklist().is_empty());
+    assert!(effective_ui_tree_blocklist(omitted.ui_tree_blocklist.as_deref()).is_empty());
 
     let cleared = validate_computer_use_frame(&json!({
         "type": COMPUTER_USE_MSG,
@@ -747,6 +745,10 @@ pub(super) fn ui_tree_blocklist_matching_and_alias_expansion() {
     assert_eq!(normalize_ui_tree_app_identifier("微信"), "微信");
 
     let default_list = default_ui_tree_blocklist();
+    assert!(default_list.is_empty());
+    assert!(match_blocked_ui_tree_app(&[Some("WeChat")], &default_list).is_none());
+
+    let explicit_wechat = vec!["WeChat".to_string()];
     for variant in [
         "WeChat",
         "WeChat.exe",
@@ -758,11 +760,11 @@ pub(super) fn ui_tree_blocklist_matching_and_alias_expansion() {
         "com.tencent.xinWeChat.app",
     ] {
         assert!(
-            match_blocked_ui_tree_app(&[Some(variant)], &default_list).is_some(),
-            "expected default blocklist to block {variant}"
+            match_blocked_ui_tree_app(&[Some(variant)], &explicit_wechat).is_some(),
+            "expected explicit WeChat blocklist to block {variant}"
         );
     }
-    assert!(match_blocked_ui_tree_app(&[Some("TextEdit")], &default_list).is_none());
+    assert!(match_blocked_ui_tree_app(&[Some("TextEdit")], &explicit_wechat).is_none());
     assert!(match_blocked_ui_tree_app(&[Some("WeChat")], &[]).is_none());
 
     for seed in ["WeChat", "Weixin.exe", "微信", "com.tencent.xinwechat"] {
@@ -931,12 +933,13 @@ pub(super) async fn ui_tree_blocklist_blocks_fast_and_ocu_paths_without_blocking
     let (_tx, rx) = watch::channel(0u64);
     let (_atx, arx) = watch::channel(true);
 
-    // 1. Explicit Weixin.exe (even with includeImage=true) is blocked with ZERO AX and ZERO OCU calls.
+    // 1. Explicit Weixin.exe (even with includeImage=true) is blocked with ZERO AX and ZERO OCU calls when blocklist includes WeChat.
     let req = validate_computer_use_frame(&json!({
         "type": COMPUTER_USE_MSG,
         "correlationId": "corr-exec-wx1",
         "tool": "get_app_state",
         "arguments": { "app": "Weixin.exe", "includeImage": true },
+        "uiTreeBlocklist": ["WeChat"],
     }))
     .unwrap();
     let res = mgr
@@ -958,6 +961,7 @@ pub(super) async fn ui_tree_blocklist_blocks_fast_and_ocu_paths_without_blocking
             "correlationId": "corr-exec-wx2",
             "tool": "accessibility_tree",
             "arguments": {},
+            "uiTreeBlocklist": ["WeChat"],
         }))
         .unwrap();
         let res_fg = mgr
@@ -969,7 +973,20 @@ pub(super) async fn ui_tree_blocklist_blocks_fast_and_ocu_paths_without_blocking
         assert!(ocu_calls.lock().unwrap().is_empty());
     }
 
-    // 3. Explicit empty uiTreeBlocklist allows WeChat through to AX hook.
+    // 3. Omitted and explicit empty uiTreeBlocklist both allow WeChat through to AX hook.
+    let req_omitted = validate_computer_use_frame(&json!({
+        "type": COMPUTER_USE_MSG,
+        "correlationId": "corr-exec-omitted",
+        "tool": "get_app_state",
+        "arguments": { "app": "WeChat" },
+    }))
+    .unwrap();
+    let res_omitted = mgr
+        .execute(req_omitted, Instant::now() + Duration::from_secs(5), rx.clone(), arx.clone(), None)
+        .await;
+    assert!(res_omitted.ok);
+    assert_eq!(ax_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
     let req_allow = validate_computer_use_frame(&json!({
         "type": COMPUTER_USE_MSG,
         "correlationId": "corr-exec-allow",
@@ -982,14 +999,15 @@ pub(super) async fn ui_tree_blocklist_blocks_fast_and_ocu_paths_without_blocking
         .execute(req_allow, Instant::now() + Duration::from_secs(5), rx.clone(), arx.clone(), None)
         .await;
     assert!(res_allow.ok);
-    assert_eq!(ax_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(ax_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
 
-    // 4. Non-UI-tree tool (screenshot) on WeChat is NOT blocked.
+    // 4. Non-UI-tree tool (screenshot) on WeChat is NOT blocked even when blocklist includes WeChat.
     let req_shot = validate_computer_use_frame(&json!({
         "type": COMPUTER_USE_MSG,
         "correlationId": "corr-exec-shot",
         "tool": "screenshot",
         "arguments": { "app": "WeChat" },
+        "uiTreeBlocklist": ["WeChat"],
     }))
     .unwrap();
     let res_shot = mgr
@@ -1006,6 +1024,7 @@ pub(super) async fn ui_tree_blocklist_blocks_fast_and_ocu_paths_without_blocking
         "correlationId": "corr-exec-click",
         "tool": "click",
         "arguments": { "app": "WeChat", "x": 10, "y": 10, "returnStateAfter": "app_state" },
+        "uiTreeBlocklist": ["WeChat"],
     }))
     .unwrap();
     let res_click = mgr
@@ -1037,6 +1056,7 @@ pub(super) async fn ui_tree_blocklist_blocks_fast_and_ocu_paths_without_blocking
             "returnStateAfter": "app_state",
             "steps": [{ "tool": "sleep", "arguments": { "ms": 10 } }]
         },
+        "uiTreeBlocklist": ["WeChat"],
     }))
     .unwrap();
     let res_batch = mgr
@@ -1070,6 +1090,7 @@ pub(super) async fn ui_tree_blocklist_blocks_fast_and_ocu_paths_without_blocking
         "correlationId": "corr-exec-nostate",
         "tool": "click",
         "arguments": { "app": "Weixin.exe", "x": 5, "y": 5, "returnStateAfter": "none" },
+        "uiTreeBlocklist": ["WeChat"],
     }))
     .unwrap();
     let _ = mgr
@@ -1108,6 +1129,7 @@ pub(super) async fn ui_tree_blocklist_round2_p0_causal_regressions() {
             "correlationId": "corr-r2-p01-win",
             "tool": "get_app_state",
             "arguments": { "app": "Chat Window", "includeImage": true },
+            "uiTreeBlocklist": ["WeChat"],
         }))
         .unwrap();
         let res = mgr
@@ -1196,6 +1218,7 @@ pub(super) async fn ui_tree_blocklist_round2_p0_causal_regressions() {
             "correlationId": "corr-r2-p03-switch",
             "tool": "click",
             "arguments": { "x": 10, "y": 10, "display": 1, "returnStateAfter": "snapshot" },
+            "uiTreeBlocklist": ["WeChat"],
         }))
         .unwrap();
         let res = mgr
@@ -1302,7 +1325,7 @@ pub(super) async fn ui_tree_blocklist_round2_p0_causal_regressions() {
         let fg_res = resolve_macos_cgwindow_foreground_with_ax_fallback(
             Some((5555, "WeChat".to_string(), Some("com.tencent.xinwechat".to_string()))),
             vec![mk_win(3, 801, Some("Toolbar")), mk_win(0, 802, None)],
-            &default_ui_tree_blocklist(),
+            &["WeChat".to_string()],
             Instant::now() + Duration::from_secs(1),
             &mut rx2,
             move |_pid, _dl, _cf| {
@@ -1336,7 +1359,7 @@ pub(super) async fn ui_tree_blocklist_round2_p0_causal_regressions() {
             true,
             None,
             None,
-            &default_ui_tree_blocklist(),
+            &["WeChat".to_string()],
             Instant::now() + Duration::from_secs(1),
             &mut rx2,
         )
@@ -1413,6 +1436,7 @@ pub(super) async fn ui_tree_blocklist_round3_p0_causal_regressions() {
             "correlationId": "corr-r3-p01-switch",
             "tool": "get_app_state",
             "arguments": { "includeImage": true },
+            "uiTreeBlocklist": ["WeChat"],
         }))
         .unwrap();
         let res = mgr
@@ -1441,6 +1465,7 @@ pub(super) async fn ui_tree_blocklist_round3_p0_causal_regressions() {
             "correlationId": "corr-r3-p01-pin",
             "tool": "get_app_state",
             "arguments": { "includeImage": true },
+            "uiTreeBlocklist": ["WeChat"],
         }))
         .unwrap();
         let res = mgr
@@ -1470,6 +1495,7 @@ pub(super) async fn ui_tree_blocklist_round3_p0_causal_regressions() {
             "correlationId": "corr-r3-p02-eof-read",
             "tool": "get_app_state",
             "arguments": { "includeImage": true },
+            "uiTreeBlocklist": ["WeChat"],
         }))
         .unwrap();
         let res_read = mgr
@@ -1484,6 +1510,7 @@ pub(super) async fn ui_tree_blocklist_round3_p0_causal_regressions() {
             "correlationId": "corr-r3-p02-eof-click",
             "tool": "click",
             "arguments": { "x": 10, "y": 10, "returnStateAfter": "app_state" },
+            "uiTreeBlocklist": ["WeChat"],
         }))
         .unwrap();
         let res_click = mgr
@@ -1514,6 +1541,7 @@ pub(super) async fn ui_tree_blocklist_round3_p0_causal_regressions() {
             "correlationId": "corr-r3-p03-timeout",
             "tool": "click",
             "arguments": { "x": 20, "y": 20, "returnStateAfter": "app_state" },
+            "uiTreeBlocklist": ["WeChat"],
         }))
         .unwrap();
         let res_click = mgr
@@ -1584,20 +1612,20 @@ pub(super) async fn ui_tree_blocklist_round4_p0_causal_regressions() {
     // P0 #1: macOS non-empty blocklist with missing frontmost identity MUST return Unverified (never Allowed{None}),
     // while empty blocklist preserves original Allowed{None}.
     {
-        let default_bl = default_ui_tree_blocklist();
+        let explicit_bl = vec!["WeChat".to_string()];
         assert_eq!(
-            classify_macos_frontmost_preflight(None, None, &default_bl),
+            classify_macos_frontmost_preflight(None, None, &explicit_bl),
             UiTreePreflightOutcome::Unverified("target_identity_unavailable".to_string())
         );
         assert_eq!(
-            classify_macos_frontmost_preflight(Some("   "), Some(""), &default_bl),
+            classify_macos_frontmost_preflight(Some("   "), Some(""), &explicit_bl),
             UiTreePreflightOutcome::Unverified("target_identity_unavailable".to_string())
         );
         assert_eq!(
             classify_macos_frontmost_preflight(None, None, &[]),
             UiTreePreflightOutcome::Allowed { canonical_app: None }
         );
-        assert!(ensure_macos_canonical_target_for_blocklist(None, &default_bl).is_err());
+        assert!(ensure_macos_canonical_target_for_blocklist(None, &explicit_bl).is_err());
         assert_eq!(
             ensure_macos_canonical_target_for_blocklist(None, &[]),
             Ok(None)
@@ -1605,7 +1633,7 @@ pub(super) async fn ui_tree_blocklist_round4_p0_causal_regressions() {
         assert_eq!(
             ensure_macos_canonical_target_for_blocklist(
                 Some("com.apple.Notes".to_string()),
-                &default_bl
+                &explicit_bl
             ),
             Ok(Some("com.apple.Notes".to_string()))
         );
@@ -1624,6 +1652,7 @@ pub(super) async fn ui_tree_blocklist_round4_p0_causal_regressions() {
             "correlationId": "corr-r4-p01-mac-none",
             "tool": "get_app_state",
             "arguments": { "includeImage": true },
+            "uiTreeBlocklist": ["WeChat"],
         }))
         .unwrap();
         let res = mgr
@@ -1655,6 +1684,7 @@ pub(super) async fn ui_tree_blocklist_round4_p0_causal_regressions() {
             "correlationId": "corr-r4-p02-closed",
             "tool": "get_app_state",
             "arguments": { "app": "ClosedApp", "includeImage": true },
+            "uiTreeBlocklist": ["WeChat"],
         }))
         .unwrap();
         let res = mgr
@@ -1682,6 +1712,7 @@ pub(super) async fn ui_tree_blocklist_round4_p0_causal_regressions() {
             "correlationId": "corr-r4-p03-revoke",
             "tool": "click",
             "arguments": { "x": 15, "y": 15, "returnStateAfter": "snapshot" },
+            "uiTreeBlocklist": ["WeChat"],
         }))
         .unwrap();
         let res_click = mgr

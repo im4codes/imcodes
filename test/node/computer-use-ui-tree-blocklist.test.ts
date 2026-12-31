@@ -33,7 +33,7 @@ describe('daemon UI-tree blocklist resolver & runner interception', () => {
     setForegroundAppProbeForTest(null);
   });
 
-  it('caches fetched blocklist with TTL, preserves empty list, and falls back to WeChat when offline', async () => {
+  it('caches fetched blocklist with TTL, preserves empty list, and falls back to empty list when offline', async () => {
     let clock = 1_000;
     const fetchMock = vi.fn<typeof globalThis.fetch>()
       .mockResolvedValueOnce(new Response(JSON.stringify({ apps: ['Telegram'] }), { status: 200 }))
@@ -64,14 +64,14 @@ describe('daemon UI-tree blocklist resolver & runner interception', () => {
     expect(await resolver()).toEqual([]);
     expect(fetchMock).toHaveBeenCalledTimes(2);
 
-    // Offline failure after TTL falls back safely to ['WeChat']
+    // Offline failure after TTL falls back safely to [] (default empty)
     clock += UI_TREE_BLOCKLIST_CACHE_TTL_MS;
-    expect(await resolver()).toEqual(['WeChat']);
+    expect(await resolver()).toEqual([]);
     expect(fetchMock).toHaveBeenCalledTimes(3);
 
-    // Unbound daemon falls back to ['WeChat']
+    // Unbound daemon falls back to [] (default empty)
     const unbound = createUiTreeBlocklistResolver(async () => null, fetchMock, () => clock);
-    expect(await unbound()).toEqual(['WeChat']);
+    expect(await unbound()).toEqual([]);
   });
 
   it('blocks explicit and foreground-probed UI-tree calls without invoking open-computer-use', async () => {
@@ -81,11 +81,22 @@ describe('daemon UI-tree blocklist resolver & runner interception', () => {
       return { content: [{ type: 'text', text: 'App: Safari' }] };
     });
 
+    // Default omitted blocklist does NOT block WeChat
+    const defaultAllowRes = await runComputerUseTool({
+      correlationId: 'test-default-allow-wechat',
+      tool: COMPUTER_USE_ACCESSIBILITY_TREE_TOOL,
+      arguments: { app: 'Weixin.exe' },
+    });
+    expect(defaultAllowRes.ok).toBe(true);
+    expect(ocuCalls).toEqual([COMPUTER_USE_ACCESSIBILITY_TREE_TOOL]);
+    ocuCalls.length = 0;
+
     // Explicit WeChat alias hit
     const explicitRes = await runComputerUseTool({
       correlationId: 'test-explicit-1',
       tool: COMPUTER_USE_ACCESSIBILITY_TREE_TOOL,
       arguments: { app: 'Weixin.exe' },
+      uiTreeBlocklist: ['WeChat'],
     });
     expect(explicitRes.ok).toBe(false);
     expect(explicitRes.error).toBe('ui_tree_app_blocked:WeChat');
@@ -97,6 +108,7 @@ describe('daemon UI-tree blocklist resolver & runner interception', () => {
       correlationId: 'test-fg-1',
       tool: 'get_app_state',
       arguments: {},
+      uiTreeBlocklist: ['WeChat'],
     });
     expect(fgRes.ok).toBe(false);
     expect(fgRes.error).toBe('ui_tree_app_blocked:WeChat');
@@ -141,6 +153,7 @@ describe('daemon UI-tree blocklist resolver & runner interception', () => {
       correlationId: 'test-action-return-state',
       tool: 'press_key',
       arguments: { app: 'WeChat.exe', key: 'Return', returnStateAfter: 'app_state' },
+      uiTreeBlocklist: ['WeChat'],
     });
     expect(actionRes.ok).toBe(true);
     expect(actionRes.content.some((item) => item.type === 'text' && item.text?.includes('ui_tree_app_blocked:WeChat'))).toBe(true);
@@ -156,6 +169,7 @@ describe('daemon UI-tree blocklist resolver & runner interception', () => {
         steps: [{ tool: 'click', arguments: { x: 10, y: 10 } }],
         returnStateAfter: 'snapshot',
       },
+      uiTreeBlocklist: ['WeChat'],
     });
     expect(batchRes.ok).toBe(false);
     expect(batchRes.error).toContain('ui_tree_app_blocked:WeChat');
@@ -169,6 +183,7 @@ describe('daemon UI-tree blocklist resolver & runner interception', () => {
       arguments: {
         steps: [{ tool: 'get_app_state', arguments: { app: 'Weixin.exe' } }],
       },
+      uiTreeBlocklist: ['WeChat'],
     });
     expect(batchBlockedStep.ok).toBe(false);
     expect(batchBlockedStep.error).toBe('ui_tree_app_blocked:WeChat');
@@ -190,6 +205,7 @@ describe('daemon UI-tree blocklist resolver & runner interception', () => {
       correlationId: 'test-mcp-retry-blocked',
       tool: 'press_key',
       arguments: { app: 'WeChat.exe', key: 'Return' },
+      uiTreeBlocklist: ['WeChat'],
     });
     expect(blockedRetry.ok).toBe(false);
     expect(clientCalls.map((c) => c.tool)).toEqual(['press_key']);
@@ -258,6 +274,7 @@ describe('daemon UI-tree blocklist resolver & runner interception', () => {
             { tool: 'click', arguments: { x: 20, y: 20 } },
           ],
         },
+        uiTreeBlocklist: ['WeChat'],
       });
       expect(res.ok).toBe(false);
       // Title fallback for WeChat was skipped, so guard fails closed without reading WeChat's UI tree
@@ -304,6 +321,7 @@ describe('daemon UI-tree blocklist resolver & runner interception', () => {
       correlationId: 'test-lock-queued-read',
       tool: 'get_app_state',
       arguments: {},
+      uiTreeBlocklist: ['WeChat'],
     });
 
     // Switch foreground to WeChat before lock is released
@@ -348,6 +366,7 @@ describe('daemon UI-tree blocklist resolver & runner interception', () => {
               correlationId: 'mcp-batch-1234',
               tool: input.tool,
               arguments: input.arguments,
+              uiTreeBlocklist: ['WeChat'],
             });
             return { outcome: result.ok ? 'completed' : 'tool_error', result };
           },
@@ -422,6 +441,7 @@ describe('daemon UI-tree blocklist resolver & runner interception', () => {
       correlationId: 'test-post-action-bind',
       tool: 'press_key',
       arguments: { key: 'Return', returnStateAfter: 'app_state' },
+      uiTreeBlocklist: ['WeChat'],
     });
     expect(res.ok).toBe(true);
     expect(probeCount).toBeGreaterThanOrEqual(1);
@@ -448,6 +468,7 @@ describe('daemon UI-tree blocklist resolver & runner interception', () => {
         correlationId: 'test-cli-retry-blocked',
         tool: 'get_app_state',
         arguments: {},
+        uiTreeBlocklist: ['WeChat'],
       });
       expect(res.ok).toBe(false);
       expect(res.error).toBe('ui_tree_app_blocked:WeChat');

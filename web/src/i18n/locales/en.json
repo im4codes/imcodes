@@ -3224,8 +3224,8 @@
     "replay_guide_btn": "Replay guide",
     "ui_tree_blocklist": {
       "title": "UI Tree Scan Blocklist",
-      "hint": "UI tree / accessibility scans skip apps in this list (WeChat is protected by default, covering WeChat.exe, Weixin.exe, 微信, and com.tencent.xinwechat). Use screenshot or AIKVMbox instead.",
-      "placeholder": "App or process name (e.g. WeChat, Telegram)",
+      "hint": "UI tree / accessibility scans skip apps in this list (empty by default). Add or remove apps here or via MCP, and use screenshot or AIKVMbox for blocked apps.",
+      "placeholder": "App or process name (e.g. ExampleApp)",
       "add": "Add",
       "remove_aria": "Remove {{app}}",
       "reset_default": "Restore default",
