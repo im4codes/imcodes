@@ -9541,7 +9541,7 @@
     },
     {
       "name": "org_units_manage",
-      "description": "Manage org units, identities, bindings, batch init, provision.",
+      "description": "Manage org units & dispatches.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -9554,7 +9554,10 @@
               "delete",
               "bind",
               "batch_init",
-              "provision_department"
+              "provision_department",
+              "dispatch_task",
+              "report_dispatch",
+              "list_dispatches"
             ]
           },
           "id": {
@@ -9768,7 +9771,8 @@
               ],
               "additionalProperties": false
             }
-          }
+          },
+          "dispatch": {}
         },
         "required": [
           "action"

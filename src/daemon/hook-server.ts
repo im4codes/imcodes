@@ -94,6 +94,15 @@ import {
 import { getAuthenticatedCapabilityOwner } from '../capability/capability-authorization.js';
 import { ADVISORY_COUNCIL_HOOK_PATH } from '../../shared/advisory-council.js';
 import { ORG_UNIT_PROVISION_HOOK_PATH } from '../../shared/org-units.js';
+import { isLocalOrgHeadToSubordinateHead } from './session-identity-resolver.js';
+
+function checkLocalOrgHeadToSubordinateHeadSync(fromName: string, toName: string): boolean {
+  try {
+    return isLocalOrgHeadToSubordinateHead(fromName, toName);
+  } catch {
+    return false;
+  }
+}
 import type { ContextNamespace } from '../../shared/context-types.js';
 import {
   MEMORY_MCP_SESSION_RESTART_HOOK_PATH,
@@ -414,6 +423,8 @@ export type ResolveResult = {
   ok: true;
   targets: SessionRecord[];
   crossProjectForced?: true;
+  orgSubordinateDelegation?: true;
+  actualCrossProject?: true;
 } | {
   ok: false;
   error: string;
@@ -548,7 +559,7 @@ export function resolveTarget(
   from: string,
   to: string,
   preResolvedFromRecord?: SessionRecord | null | 'ambiguous',
-  options?: { force?: boolean },
+  options?: { force?: boolean; isOrgSubordinateTarget?: (fromName: string, toName: string) => boolean },
 ): ResolveResult {
   const allSessions = listSessions();
   const fromRecord = preResolvedFromRecord !== undefined
@@ -612,11 +623,29 @@ export function resolveTarget(
 
     if (resolveEffectiveProjectName(canonicalMatch, allSessions) !== callerProjectName) {
       const restricted = isExecutionClone(canonicalMatch) || !isDiscoverableInterAgentSession(canonicalMatch);
+      if (!restricted) {
+        const orgCheck = options?.isOrgSubordinateTarget;
+        let isOrgSubordinate = false;
+        if (orgCheck) {
+          isOrgSubordinate = orgCheck(fromRecord.name, canonicalMatch.name);
+        } else {
+          // Synchronous dynamic lookup via cached local org-units snapshot.
+          isOrgSubordinate = checkLocalOrgHeadToSubordinateHeadSync(fromRecord.name, canonicalMatch.name);
+        }
+        if (isOrgSubordinate) {
+          return {
+            ok: true,
+            targets: [canonicalMatch],
+            orgSubordinateDelegation: true,
+            actualCrossProject: true,
+          };
+        }
+      }
       if (options?.force === true) {
         if (restricted) {
           return { ok: false, error: 'cross-project --force cannot target execution clones or internal sessions', available: availableNames };
         }
-        return { ok: true, targets: [canonicalMatch], crossProjectForced: true };
+        return { ok: true, targets: [canonicalMatch], crossProjectForced: true, actualCrossProject: true };
       }
       return {
         ok: false,
@@ -991,14 +1020,29 @@ async function handleSend(
   if (body.supervision && result.targets.length !== 1) {
     return { status: 400, body: { ok: false, error: 'supervision binding requires one exact target' } };
   }
-  if (result.crossProjectForced) {
+  if (result.crossProjectForced || result.actualCrossProject) {
     if (message.trim() === '/stop') {
-      return { status: 403, body: { ok: false, error: 'cross-project --force cannot be used with /stop' } };
+      return {
+        status: 403,
+        body: {
+          ok: false,
+          error: result.crossProjectForced
+            ? 'cross-project --force cannot be used with /stop'
+            : 'cross-project /stop is not allowed',
+        },
+      };
     }
-    logger.info(
-      { from: canonicalFrom, target: result.targets[0]?.name, commandMode },
-      'Cross-project hook send allowed via --force',
-    );
+    if (result.crossProjectForced) {
+      logger.info(
+        { from: canonicalFrom, target: result.targets[0]?.name, commandMode },
+        'Cross-project hook send allowed via --force',
+      );
+    } else if (result.orgSubordinateDelegation) {
+      logger.info(
+        { from: canonicalFrom, target: result.targets[0]?.name, commandMode },
+        'Cross-project org head delegation allowed without --force',
+      );
+    }
   }
 
   // Transport command liveness mandate (CLAUDE.md): `/stop` is a CONTROL

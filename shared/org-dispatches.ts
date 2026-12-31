@@ -1,0 +1,220 @@
+/**
+ * Shared contract for minimal durable cross-department dispatch attribution (`org_dispatches`).
+ *
+ * Only 3 durable statuses exist (`dispatched | completed | cancelled`). Fine-grained live
+ * progress badges are derived purely from existing session / Task Pair / `ask_user` state
+ * via `deriveOrgDispatchDisplayState` so there is no second complex state machine.
+ */
+
+export const ORG_DISPATCH_API_PATH = '/api/org-dispatches' as const;
+export const ORG_DISPATCH_WS_MSG = 'org_dispatches.updated' as const;
+
+export const ORG_DISPATCH_STATUS = Object.freeze({
+  DISPATCHED: 'dispatched',
+  COMPLETED: 'completed',
+  CANCELLED: 'cancelled',
+} as const);
+
+export type OrgDispatchStatus =
+  (typeof ORG_DISPATCH_STATUS)[keyof typeof ORG_DISPATCH_STATUS];
+
+export const ORG_DISPATCH_STATUS_LIST = Object.freeze([
+  ORG_DISPATCH_STATUS.DISPATCHED,
+  ORG_DISPATCH_STATUS.COMPLETED,
+  ORG_DISPATCH_STATUS.CANCELLED,
+] as const) as readonly OrgDispatchStatus[];
+
+export const ORG_DISPATCH_DERIVED_BADGE = Object.freeze({
+  PENDING_VERIFY: 'pending_verify',
+  IN_PROGRESS: 'in_progress',
+  NEEDS_DECISION: 'needs_decision',
+  COMPLETED: 'completed',
+  CANCELLED: 'cancelled',
+} as const);
+
+export type OrgDispatchDerivedBadge =
+  (typeof ORG_DISPATCH_DERIVED_BADGE)[keyof typeof ORG_DISPATCH_DERIVED_BADGE];
+
+export const ORG_DISPATCH_MAX_ID_CHARS = 128;
+export const ORG_DISPATCH_MAX_TITLE_CHARS = 120;
+export const ORG_DISPATCH_MAX_SUMMARY_CHARS = 1_000;
+export const ORG_DISPATCH_MAX_LIST_LIMIT = 200;
+export const ORG_DISPATCH_DEFAULT_LIST_LIMIT = 50;
+
+export const ORG_DISPATCH_ENVELOPE_START = '<!-- IMCODES_ORG_DISPATCH_START' as const;
+export const ORG_DISPATCH_ENVELOPE_END = 'IMCODES_ORG_DISPATCH_END -->' as const;
+
+export interface OrgDispatchRecord {
+  id: string;
+  userId: string;
+  dispatchId: string;
+  fromUnitId: string | null;
+  fromUnitName?: string | null;
+  fromServerId: string | null;
+  fromSessionKey: string | null;
+  targetUnitId: string;
+  targetUnitName?: string | null;
+  targetServerId: string | null;
+  targetSessionKey: string | null;
+  title: string;
+  summary: string | null;
+  resultSummary: string | null;
+  taskId: string | null;
+  status: OrgDispatchStatus;
+  deliveredAt: number | null;
+  completedAt: number | null;
+  needsDecision?: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface OrgDispatchLiveRuntime {
+  /** Whether the target session exists and is currently running/active. */
+  sessionOnline?: boolean;
+  /** Whether the target session is actively executing a turn right now. */
+  sessionBusy?: boolean;
+  /** Active `ask_user` / owner-decision prompt waiting on this dispatch or session. */
+  hasPendingAskUser?: boolean;
+  /** Whether linked Task Pair / runtime reports active execution. */
+  pairActive?: boolean;
+  /** Whether the target department head is still unassigned or unstarted. */
+  targetUnstarted?: boolean;
+}
+
+export interface OrgDispatchDisplayState {
+  status: OrgDispatchStatus;
+  badge: OrgDispatchDerivedBadge;
+  isTerminal: boolean;
+}
+
+export interface OrgDispatchEnvelope {
+  orgDispatchId: string;
+  fromUnitId?: string | null;
+  toUnitId: string;
+  title: string;
+  replyTo?: string | null;
+}
+
+export function isOrgDispatchStatus(raw: unknown): raw is OrgDispatchStatus {
+  return raw === ORG_DISPATCH_STATUS.DISPATCHED
+    || raw === ORG_DISPATCH_STATUS.COMPLETED
+    || raw === ORG_DISPATCH_STATUS.CANCELLED;
+}
+
+export function isOrgDispatchTerminalStatus(status: OrgDispatchStatus): boolean {
+  return status === ORG_DISPATCH_STATUS.COMPLETED || status === ORG_DISPATCH_STATUS.CANCELLED;
+}
+
+/**
+ * Purely derive live UI attribution badge from the minimal durable ledger status
+ * plus existing authoritative runtime/session/pair/`ask_user` signals.
+ */
+export function deriveOrgDispatchDisplayState(
+  dispatch: Pick<OrgDispatchRecord, 'status' | 'deliveredAt' | 'needsDecision' | 'targetSessionKey'>,
+  liveRuntime: OrgDispatchLiveRuntime = {},
+): OrgDispatchDisplayState {
+  if (dispatch.status === ORG_DISPATCH_STATUS.COMPLETED) {
+    return {
+      status: ORG_DISPATCH_STATUS.COMPLETED,
+      badge: ORG_DISPATCH_DERIVED_BADGE.COMPLETED,
+      isTerminal: true,
+    };
+  }
+  if (dispatch.status === ORG_DISPATCH_STATUS.CANCELLED) {
+    return {
+      status: ORG_DISPATCH_STATUS.CANCELLED,
+      badge: ORG_DISPATCH_DERIVED_BADGE.CANCELLED,
+      isTerminal: true,
+    };
+  }
+  if (dispatch.needsDecision || liveRuntime.hasPendingAskUser) {
+    return {
+      status: ORG_DISPATCH_STATUS.DISPATCHED,
+      badge: ORG_DISPATCH_DERIVED_BADGE.NEEDS_DECISION,
+      isTerminal: false,
+    };
+  }
+  const hasTargetSession = Boolean(dispatch.targetSessionKey?.trim()) && !liveRuntime.targetUnstarted;
+  const isDelivered = typeof dispatch.deliveredAt === 'number' && dispatch.deliveredAt > 0;
+  if (!hasTargetSession || !isDelivered) {
+    return {
+      status: ORG_DISPATCH_STATUS.DISPATCHED,
+      badge: ORG_DISPATCH_DERIVED_BADGE.PENDING_VERIFY,
+      isTerminal: false,
+    };
+  }
+  if (liveRuntime.sessionBusy || liveRuntime.pairActive || liveRuntime.sessionOnline === true) {
+    return {
+      status: ORG_DISPATCH_STATUS.DISPATCHED,
+      badge: ORG_DISPATCH_DERIVED_BADGE.IN_PROGRESS,
+      isTerminal: false,
+    };
+  }
+  return {
+    status: ORG_DISPATCH_STATUS.DISPATCHED,
+    badge: ORG_DISPATCH_DERIVED_BADGE.PENDING_VERIFY,
+    isTerminal: false,
+  };
+}
+
+function sanitizeEnvelopeField(raw: string | null | undefined, maxChars: number): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const cleaned = raw.replace(/[\r\n\0]+/gu, ' ').replace(/-->/gu, '').replace(/\s{2,}/gu, ' ').trim();
+  if (!cleaned) return undefined;
+  const chars = [...cleaned];
+  return chars.length <= maxChars ? cleaned : chars.slice(0, maxChars).join('');
+}
+
+/** Format a compact, deterministic structured envelope header for inter-department dispatches. */
+export function formatOrgDispatchEnvelope(envelope: OrgDispatchEnvelope): string {
+  const payload: Record<string, string> = {
+    orgDispatchId: sanitizeEnvelopeField(envelope.orgDispatchId, ORG_DISPATCH_MAX_ID_CHARS) ?? '',
+    toUnitId: sanitizeEnvelopeField(envelope.toUnitId, ORG_DISPATCH_MAX_ID_CHARS) ?? '',
+    title: sanitizeEnvelopeField(envelope.title, ORG_DISPATCH_MAX_TITLE_CHARS) ?? '',
+  };
+  const fromUnitId = sanitizeEnvelopeField(envelope.fromUnitId, ORG_DISPATCH_MAX_ID_CHARS);
+  if (fromUnitId) payload.fromUnitId = fromUnitId;
+  const replyTo = sanitizeEnvelopeField(envelope.replyTo, ORG_DISPATCH_MAX_ID_CHARS);
+  if (replyTo) payload.replyTo = replyTo;
+  return `${ORG_DISPATCH_ENVELOPE_START} ${JSON.stringify(payload)} ${ORG_DISPATCH_ENVELOPE_END}`;
+}
+
+/** Parse a structured dispatch envelope header if present at the start of a message. */
+export function parseOrgDispatchEnvelope(text: string | null | undefined): OrgDispatchEnvelope | null {
+  if (typeof text !== 'string') return null;
+  const trimmed = text.trimStart();
+  if (!trimmed.startsWith(ORG_DISPATCH_ENVELOPE_START)) return null;
+  const endIdx = trimmed.indexOf(ORG_DISPATCH_ENVELOPE_END);
+  if (endIdx < 0) return null;
+  const rawJson = trimmed.slice(ORG_DISPATCH_ENVELOPE_START.length, endIdx).trim();
+  if (!rawJson) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const rec = parsed as Record<string, unknown>;
+  const orgDispatchId = sanitizeEnvelopeField(rec.orgDispatchId as string | undefined, ORG_DISPATCH_MAX_ID_CHARS);
+  const toUnitId = sanitizeEnvelopeField(rec.toUnitId as string | undefined, ORG_DISPATCH_MAX_ID_CHARS);
+  const title = sanitizeEnvelopeField(rec.title as string | undefined, ORG_DISPATCH_MAX_TITLE_CHARS);
+  if (!orgDispatchId || !toUnitId || !title) return null;
+  const fromUnitId = sanitizeEnvelopeField(rec.fromUnitId as string | undefined, ORG_DISPATCH_MAX_ID_CHARS);
+  const replyTo = sanitizeEnvelopeField(rec.replyTo as string | undefined, ORG_DISPATCH_MAX_ID_CHARS);
+  return {
+    orgDispatchId,
+    ...(fromUnitId ? { fromUnitId } : {}),
+    toUnitId,
+    title,
+    ...(replyTo ? { replyTo } : {}),
+  };
+}
+
+export function truncateOrgDispatchText(raw: unknown, maxChars: number): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.replace(/\0/gu, '').trim();
+  if (!trimmed) return null;
+  const chars = [...trimmed];
+  return chars.length <= maxChars ? trimmed : chars.slice(0, maxChars).join('');
+}

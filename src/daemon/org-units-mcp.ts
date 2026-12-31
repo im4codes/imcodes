@@ -17,6 +17,11 @@ import {
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
 import { sanitizeMcpErrorMessage } from '../../shared/mcp-error-sanitize.js';
 import { daemonApiUrl, type DaemonHttpMethod } from '../../shared/daemon-token-routes.js';
+import {
+  dispatchOrgTask,
+  listOrgDispatchesFromDaemon,
+  reportOrgDispatch,
+} from './org-dispatches-client.js';
 import type { McpRuntimeCaller } from './memory-mcp-caller.js';
 import {
   isSharedMachineAuthorityInvalidationResponse,
@@ -83,6 +88,8 @@ const orgUnitsManageSchema = z.strictObject({
   label: z.string().max(128).nullable().optional(),
   councilTemplateId: z.string().min(1).max(64).optional(),
   nodes: z.array(orgUnitsBatchNodeSchema).min(1).max(100).optional(),
+  // Dispatch payload for `dispatch_task` / `report_dispatch` / `list_dispatches` (validated in handler & server).
+  dispatch: z.unknown().optional(),
 });
 
 async function loadBoundEndpoint(): Promise<OrgUnitsEndpoint | null> {
@@ -289,6 +296,18 @@ export async function invokeOrgUnitsManage(
       }
       return orgUnitsHttpRequest('POST', ORG_UNIT_BATCH_INIT_API_PATH, { nodes: args.nodes }, options);
     }
+    case ORG_UNIT_MCP_ACTIONS.DISPATCH_TASK: {
+      const merged = { ...(args.dispatch && typeof args.dispatch === 'object' ? args.dispatch as Record<string, unknown> : {}), ...args };
+      return dispatchOrgTask(merged, options);
+    }
+    case ORG_UNIT_MCP_ACTIONS.REPORT_DISPATCH: {
+      const merged = { ...(args.dispatch && typeof args.dispatch === 'object' ? args.dispatch as Record<string, unknown> : {}), ...args };
+      return reportOrgDispatch(merged, options);
+    }
+    case ORG_UNIT_MCP_ACTIONS.LIST_DISPATCHES: {
+      const merged = { ...(args.dispatch && typeof args.dispatch === 'object' ? args.dispatch as Record<string, unknown> : {}), ...args };
+      return listOrgDispatchesFromDaemon(merged, options);
+    }
     default:
       return validationError(`Unsupported action: ${String(action)}`);
   }
@@ -303,7 +322,7 @@ export function registerOrgUnitsMcpTool(
   const tool = server.registerTool(
     ORG_UNIT_MCP_TOOL,
     {
-      description: 'Manage org units, identities, bindings, batch init, provision.',
+      description: 'Manage org units & dispatches.',
       inputSchema: orgUnitsManageSchema,
     },
     async (input) => toCallResult(await invokeOrgUnitsManage(input, options, { provisionDepartment: deps.provisionDepartment })),

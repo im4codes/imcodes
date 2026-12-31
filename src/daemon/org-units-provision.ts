@@ -75,6 +75,7 @@ export type ProvisionDepartmentResult =
       agentType?: string;
       bound?: boolean;
       councilApplied?: boolean;
+      recommendedCapabilities?: readonly unknown[];
       unit?: OrgUnitRecord;
     }
   | {
@@ -108,6 +109,8 @@ export interface ProvisionDepartmentDeps {
     targetSessionName: string,
     templateId: string,
   ) => Promise<{ ok: boolean; message?: string }>;
+  /** Optional integration seam for department capability recommendations (e.g. OPC capability packs). */
+  recommendCapabilities?: (unit: OrgUnitRecord) => readonly unknown[];
 }
 
 interface PendingProvisionSession {
@@ -762,6 +765,9 @@ export async function provisionDepartmentOnDaemon(
           headServerId: serverId,
           headSessionKey: sessionName,
         };
+        const recommendedCapabilities = deps.recommendCapabilities
+          ? deps.recommendCapabilities(updatedUnit)
+          : undefined;
         return {
           ok: true,
           stage: 'ready',
@@ -775,6 +781,9 @@ export async function provisionDepartmentOnDaemon(
           ...(agentType ? { agentType } : {}),
           bound: true,
           ...(councilApplied ? { councilApplied: true } : {}),
+          ...(recommendedCapabilities && recommendedCapabilities.length > 0
+            ? { recommendedCapabilities }
+            : {}),
           unit: updatedUnit,
         };
       } catch (err) {

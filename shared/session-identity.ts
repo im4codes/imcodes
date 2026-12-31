@@ -322,13 +322,15 @@ export function sessionIdentityScopeKeyError(scope: SessionIdentityScope, value:
 export function renderSessionIdentityProfiles(
   profiles: readonly SessionIdentityProfile[],
   orgUnitSections?: readonly OrgUnitIdentitySection[],
+  extraOrgBlocks?: readonly string[],
 ): string | undefined {
   const ordered = [...profiles].sort((a, b) => (
     SESSION_IDENTITY_SCOPE_LIST.indexOf(a.scope) - SESSION_IDENTITY_SCOPE_LIST.indexOf(b.scope)
   ));
-  const orgBlocks = orgUnitSections && orgUnitSections.length > 0
-    ? renderOrgUnitIdentitySections(orgUnitSections)
-    : [];
+  const orgBlocks = [
+    ...(orgUnitSections && orgUnitSections.length > 0 ? renderOrgUnitIdentitySections(orgUnitSections) : []),
+    ...(extraOrgBlocks ?? []).filter((block) => block.trim().length > 0),
+  ];
   const parts = ordered
     .map((profile) => profile.content.trim())
     .filter(Boolean);

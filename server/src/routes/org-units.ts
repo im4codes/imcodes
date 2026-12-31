@@ -13,13 +13,16 @@ import {
   batchInitOrgUnits,
   createOrgUnit,
   deleteOrgUnit,
-  getOrgUnitTreeSnapshot,
   updateOrgUnit,
   upsertOrgUnitBinding,
 } from '../db/org-units-queries.js';
+import type { Database } from '../db/client.js';
 import { requireAuth } from '../security/authorization.js';
 import { daemonScopeFailure, resolveDaemonCallerAuthority } from '../security/daemon-scope.js';
-import { fanoutOrgUnitsSnapshot } from '../ws/org-units-notify.js';
+import {
+  fanoutOrgUnitsSnapshot,
+  resolveEffectiveOrgUnitTreeSnapshot,
+} from '../ws/org-units-notify.js';
 
 export const orgUnitsRoutes = new Hono<{
   Bindings: Env;
@@ -54,9 +57,10 @@ function handleOrgUnitError(c: Context, err: unknown): Response {
   throw err;
 }
 
-function notifyOrgUnits(userId: string, snapshot: OrgUnitTreeSnapshot): void {
+async function notifyOrgUnits(db: Database, userId: string, snapshot: OrgUnitTreeSnapshot): Promise<void> {
   try {
-    fanoutOrgUnitsSnapshot(userId, snapshot);
+    const effective = await resolveEffectiveOrgUnitTreeSnapshot(db, userId, snapshot);
+    fanoutOrgUnitsSnapshot(userId, effective);
   } catch {
     // Best-effort live push; PG NOTIFY and daemon connect sync catch up.
   }
@@ -67,7 +71,7 @@ orgUnitsRoutes.use('*', requireAuth());
 orgUnitsRoutes.get('/', async (c) => {
   const actor = await resolveOrgUnitsActorUserId(c);
   if (!actor.ok) return actor.response;
-  const snapshot = await getOrgUnitTreeSnapshot(c.env.DB, actor.userId);
+  const snapshot = await resolveEffectiveOrgUnitTreeSnapshot(c.env.DB, actor.userId);
   return c.json(snapshot);
 });
 
@@ -92,7 +96,7 @@ orgUnitsRoutes.post('/', async (c) => {
       ...(body.idempotencyKey !== undefined ? { idempotencyKey: body.idempotencyKey } : {}),
     });
     if (!result.idempotentReused) {
-      notifyOrgUnits(actor.userId, result.snapshot);
+      await notifyOrgUnits(c.env.DB, actor.userId, result.snapshot);
     }
     return c.json(result, result.idempotentReused ? 200 : 201);
   } catch (err) {
@@ -120,7 +124,7 @@ orgUnitsRoutes.put(ORG_UNIT_BINDINGS_SUBPATH, async (c) => {
       targetKey: body.targetKey,
       unitId: body.unitId,
     });
-    notifyOrgUnits(actor.userId, result.snapshot);
+    await notifyOrgUnits(c.env.DB, actor.userId, result.snapshot);
     return c.json(result);
   } catch (err) {
     return handleOrgUnitError(c, err);
@@ -139,7 +143,7 @@ orgUnitsRoutes.post(ORG_UNIT_BATCH_INIT_SUBPATH, async (c) => {
       userId: actor.userId,
       nodes: body.nodes as OrgUnitBatchInitNodeInput[],
     });
-    notifyOrgUnits(actor.userId, result.snapshot);
+    await notifyOrgUnits(c.env.DB, actor.userId, result.snapshot);
     return c.json(result, 201);
   } catch (err) {
     return handleOrgUnitError(c, err);
@@ -168,7 +172,7 @@ orgUnitsRoutes.patch('/:id', async (c) => {
       ...(Object.prototype.hasOwnProperty.call(body, 'headSessionKey') ? { headSessionKey: body.headSessionKey } : {}),
       ...(Object.prototype.hasOwnProperty.call(body, 'identityContent') ? { identityContent: body.identityContent } : {}),
     });
-    notifyOrgUnits(actor.userId, result.snapshot);
+    await notifyOrgUnits(c.env.DB, actor.userId, result.snapshot);
     return c.json(result);
   } catch (err) {
     return handleOrgUnitError(c, err);
@@ -187,7 +191,7 @@ orgUnitsRoutes.delete('/:id', async (c) => {
       unitId,
       mode: modeParam,
     });
-    notifyOrgUnits(actor.userId, result.snapshot);
+    await notifyOrgUnits(c.env.DB, actor.userId, result.snapshot);
     return c.json(result);
   } catch (err) {
     return handleOrgUnitError(c, err);

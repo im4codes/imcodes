@@ -90,4 +90,64 @@ describe('org_units_manage MCP tool', () => {
     expect((await invokeOrgUnitsManage({ action: ORG_UNIT_MCP_ACTIONS.BATCH_INIT }, { endpoint })).status).toBe('error');
     expect((await invokeOrgUnitsManage({ action: ORG_UNIT_MCP_ACTIONS.LIST }, { endpoint: null })).status).toBe('error');
   });
+
+  it('supports dispatch_task, report_dispatch, and list_dispatches with sticky ?serverId= and envelope', async () => {
+    const calls: Array<{ url: string; method: string; body?: Record<string, unknown> }> = [];
+    const fetchImpl = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
+      calls.push({ url: String(url), method: init?.method ?? 'GET', body });
+      if (String(url).includes('/api/org-dispatches') && init?.method === 'POST' && !String(url).includes('/delivered')) {
+        return new Response(JSON.stringify({
+          dispatch: {
+            id: 'odisp_1',
+            dispatchId: body?.dispatchId ?? 'od_1',
+            fromUnitId: body?.fromUnitId ?? null,
+            targetUnitId: body?.targetUnitId ?? 'u_eng',
+            title: body?.title ?? 'Ship feature',
+            status: 'dispatched',
+          },
+          reused: false,
+        }), { status: 201, headers: { 'Content-Type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({ dispatch: { status: 'completed' }, dispatches: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as unknown as typeof fetch;
+
+    const dispRes = await invokeOrgUnitsManage({
+      action: ORG_UNIT_MCP_ACTIONS.DISPATCH_TASK,
+      dispatchId: 'od_1',
+      fromUnitId: 'u_ceo',
+      targetUnitId: 'u_eng',
+      title: 'Ship feature',
+    }, { endpoint, fetchImpl });
+    expect(dispRes.status).toBe('ok');
+    expect(String(dispRes.envelope)).toContain('IMCODES_ORG_DISPATCH_START');
+    expect(String(dispRes.envelope)).toContain('od_1');
+
+    const reportRes = await invokeOrgUnitsManage({
+      action: ORG_UNIT_MCP_ACTIONS.REPORT_DISPATCH,
+      dispatchId: 'od_1',
+      targetUnitId: 'u_eng',
+      delivered: true,
+      dispatchStatus: 'completed',
+      resultSummary: 'Done',
+    }, { endpoint, fetchImpl });
+    expect(reportRes.status).toBe('ok');
+
+    const listRes = await invokeOrgUnitsManage({
+      action: ORG_UNIT_MCP_ACTIONS.LIST_DISPATCHES,
+      targetUnitId: 'u_eng',
+      dispatchStatus: 'completed',
+    }, { endpoint, fetchImpl });
+    expect(listRes.status).toBe('ok');
+
+    expect(calls.map((c) => c.method)).toEqual(['POST', 'POST', 'PATCH', 'GET']);
+    for (const c of calls) {
+      expect(c.url).toContain('serverId=srv-test');
+      expect(c.url).toContain('/api/org-dispatches');
+    }
+    expect(calls[1]!.url).toContain('/od_1/delivered');
+  });
 });

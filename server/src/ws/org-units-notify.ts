@@ -2,6 +2,7 @@ import type pg from 'pg';
 import type { Database } from '../db/client.js';
 import type { Env } from '../env.js';
 import { getOrgUnitTreeSnapshot } from '../db/org-units-queries.js';
+import { getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
 import {
   ORG_UNIT_NOTIFY_CHANNEL,
   ORG_UNIT_WS,
@@ -73,6 +74,23 @@ export function fanoutOrgUnitsSnapshot(
   return WsBridge.broadcastOrgUnitsUpdate(userId, pushJson, changedJson);
 }
 
+/**
+ * Load the personal org-unit snapshot and optionally pass it through the loaded
+ * plugin snapshot resolver hook (no-op passthrough when omitted).
+ */
+export async function resolveEffectiveOrgUnitTreeSnapshot(
+  db: Database,
+  userId: string,
+  personalOverride?: OrgUnitTreeSnapshot,
+): Promise<OrgUnitTreeSnapshot> {
+  const personal = personalOverride ?? await getOrgUnitTreeSnapshot(db, userId);
+  const plugin = getLoadedEnterpriseServerPlugin();
+  if (typeof plugin?.resolveEffectiveOrgUnitsSnapshot === 'function') {
+    return plugin.resolveEffectiveOrgUnitsSnapshot(db, userId, personal);
+  }
+  return personal;
+}
+
 export async function pushOrgUnitsSnapshotOnDaemonConnect(
   db: Database,
   userId: string,
@@ -80,7 +98,7 @@ export async function pushOrgUnitsSnapshotOnDaemonConnect(
   isStillActive: () => boolean,
 ): Promise<void> {
   try {
-    const snapshot = await getOrgUnitTreeSnapshot(db, userId);
+    const snapshot = await resolveEffectiveOrgUnitTreeSnapshot(db, userId);
     if (!isStillActive()) return;
     send(JSON.stringify(buildOrgUnitsPushMessage(snapshot, userId)));
   } catch (err) {
@@ -101,7 +119,7 @@ export async function handleOrgUnitsNotifyPayload(
   const hasOnlineDaemons = WsBridge.hasOnlineUserIdentityDaemon(payload.userId);
   const hasOpenBrowsers = WsBridge.hasOpenSessionIdentityOwnerBrowsers(payload.userId);
   if (!hasOnlineDaemons && !hasOpenBrowsers) return;
-  const snapshot = await getOrgUnitTreeSnapshot(db, payload.userId);
+  const snapshot = await resolveEffectiveOrgUnitTreeSnapshot(db, payload.userId);
   fanoutOrgUnitsSnapshot(payload.userId, snapshot);
 }
 

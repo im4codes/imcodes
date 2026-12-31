@@ -515,6 +515,15 @@ export interface EnterpriseServerPlugin {
     userId: string,
     personalProfile: EffectiveUserIdentityPayload | null,
   ) => Promise<EffectiveUserIdentityPayload | null>;
+  /**
+   * Optional hook returning the effective org-units tree snapshot for `userId`
+   * (invoked before serving or pushing snapshots). Defaults to returning `personalSnapshot` unchanged.
+   */
+  resolveEffectiveOrgUnitsSnapshot?: (
+    db: Database,
+    userId: string,
+    personalSnapshot: import('../../shared/org-units.js').OrgUnitTreeSnapshot,
+  ) => Promise<import('../../shared/org-units.js').OrgUnitTreeSnapshot>;
   normalizeReportedUserIdentity?: (
     db: Database,
     userId: string,

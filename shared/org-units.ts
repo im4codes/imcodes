@@ -77,7 +77,14 @@ export const ORG_UNIT_MCP_ACTIONS = {
   BIND: 'bind',
   BATCH_INIT: 'batch_init',
   PROVISION_DEPARTMENT: 'provision_department',
+  DISPATCH_TASK: 'dispatch_task',
+  REPORT_DISPATCH: 'report_dispatch',
+  LIST_DISPATCHES: 'list_dispatches',
 } as const;
+
+export const ORG_SUBORDINATES_MAX_ITEMS = 12;
+export const ORG_SUBORDINATES_MAX_BYTES = 2_048;
+export const ORG_SUBORDINATE_DUTY_MAX_CHARS = 40;
 
 export type OrgUnitMcpAction =
   typeof ORG_UNIT_MCP_ACTIONS[keyof typeof ORG_UNIT_MCP_ACTIONS];

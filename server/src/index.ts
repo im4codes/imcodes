@@ -206,7 +206,9 @@ import { VOICE_HOTWORDS_API_PATH } from '../../shared/voice-hotwords.js';
 import { sessionIdentityRoutes } from './routes/session-identities.js';
 import { SESSION_IDENTITY_API_PATH } from '../../shared/session-identity.js';
 import { orgUnitsRoutes } from './routes/org-units.js';
+import { orgDispatchesRoutes } from './routes/org-dispatches.js';
 import { ORG_UNIT_API_PATH } from '../../shared/org-units.js';
+import { ORG_DISPATCH_API_PATH } from '../../shared/org-dispatches.js';
 import { verificationMachineRoutes } from './routes/verification-machines.js';
 import { VERIFICATION_MACHINE_API_PATH } from '../../shared/verification-machine.js';
 import { CLIENT_CAPABILITIES_HEADER, CLIENT_TIMEZONE_HEADER, DEVICE_TIMEZONE_HEADER, EXPECTED_USER_ID_HEADER, SERVER_ID_HEADER } from '../../shared/http-header-names.js';
@@ -1218,6 +1220,7 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
   app.route(ALIAS_API_PATH, aliasRoutes);
   app.route(SESSION_IDENTITY_API_PATH, sessionIdentityRoutes);
   app.route(ORG_UNIT_API_PATH, orgUnitsRoutes);
+  app.route(ORG_DISPATCH_API_PATH, orgDispatchesRoutes);
   app.route(VERIFICATION_MACHINE_API_PATH, verificationMachineRoutes);
   app.route('/api/embedding', embeddingRoutes);
   app.route('/api/auth/passkey', passkeyRoutes);
