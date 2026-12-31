@@ -520,7 +520,7 @@ import { RemoteDesktopWorkspace } from './components/RemoteDesktopWorkspace.js';
 import { RemoteDesktopWall, REMOTE_DESKTOP_WALL_WINDOW_ID } from './components/RemoteDesktopWall.js';
 import { LiveControlHost } from './components/LiveControlHost.js';
 import { liveControlFleetRegistry } from './lib/live-control/fleet-registry.js';
-import { liveControlBrainBridge } from './lib/live-control/brain-bridge.js';
+import { liveControlBrainBridge, resolveBrainStopStrategy } from './lib/live-control/brain-bridge.js';
 import { RemoteDesktopGuestAccess } from './components/remote-desktop-guest-lazy.js';
 import { RemoteDesktopConnectionManager, remoteDesktopHostKey } from './remote-desktop-connection-manager.js';
 import { openRemoteDesktopWallWindow } from './remote-desktop-window.js';
@@ -9843,19 +9843,56 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   activeSessionRef.current = activeSession;
   useEffect(() => {
     liveControlBrainBridge.registerHost({
+      getCurrentScope: () => {
+        const live = activeBoundTargetRef.current;
+        if (!live.serverId) return null;
+        return {
+          accountScope: liveControlFleetRegistry.getAccountScope(),
+          serverId: live.serverId,
+          externalRelayOrigin: live.externalRelayOrigin ?? null,
+          accountUserId: live.externalRelayOrigin ? null : (live.accountUserId ?? authRef.current?.userId ?? null),
+        };
+      },
       getSessions: () => [
-        ...sessionsRef.current.map((s) => ({ name: s.name, project: s.project, state: s.state, isSub: false, label: s.label ?? undefined })),
-        ...subSessionsRef.current.map((s) => ({ name: s.sessionName, state: s.state, isSub: true, label: s.label ?? undefined })),
+        ...sessionsRef.current.map((s) => ({
+          name: s.name,
+          project: s.project,
+          state: s.state,
+          isSub: false,
+          label: s.label ?? undefined,
+          runtimeType: s.runtimeType ?? null,
+          agentType: s.agentType ?? null,
+        })),
+        ...subSessionsRef.current.map((s) => ({
+          name: s.sessionName,
+          state: s.state,
+          isSub: true,
+          label: s.label ?? undefined,
+          runtimeType: s.runtimeType ?? null,
+          agentType: s.type ?? null,
+        })),
       ],
       getActiveSessionName: () => activeSessionRef.current,
-      getCurrentServerId: () => selectedServerIdRef.current,
-      sendMessage: (sessionName, text) => Boolean(getCurrentBoundWsRef.current()?.sendSessionMessage(sessionName, text)),
-      stopSession: (sessionName, isSub) => {
-        const ws = getCurrentBoundWsRef.current();
-        if (!ws) return false;
+      getCurrentServerId: () => activeBoundTargetRef.current.serverId ?? selectedServerIdRef.current,
+      sendMessage: (sessionName, text, scope) => {
+        const ws = scope
+          ? getCurrentBoundWsRef.current(scope.serverId, { externalRelayOrigin: scope.externalRelayOrigin, accountUserId: scope.accountUserId })
+          : getCurrentBoundWsRef.current();
+        return Boolean(ws?.sendSessionMessage(sessionName, text));
+      },
+      stopSession: (sessionName, isSub, scope, target) => {
+        const ws = scope
+          ? getCurrentBoundWsRef.current(scope.serverId, { externalRelayOrigin: scope.externalRelayOrigin, accountUserId: scope.accountUserId })
+          : getCurrentBoundWsRef.current();
+        if (!ws || !ws.connected) return { ok: false, error: 'bound_ws_unavailable' };
         if (isSub) ws.subSessionStop(sessionName);
-        ws.sendSessionCommandUrgent('cancel', { sessionName });
-        return true;
+        const strategy = resolveBrainStopStrategy(target);
+        if (strategy.kind === 'transport') {
+          ws.sendSessionCommandUrgent('cancel', { sessionName });
+        } else {
+          ws.sendInput(sessionName, strategy.interruptKey);
+        }
+        return { ok: true };
       },
     });
     return () => { liveControlBrainBridge.registerHost(null); };
@@ -16776,7 +16813,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           }
         }
         if (liveControlBrainBridge.hasTrackedSessions()) {
-          liveControlBrainBridge.ingestTimelineEvent(event, targetServerId);
+          liveControlBrainBridge.ingestTimelineEvent(event, {
+            accountScope: liveControlFleetRegistry.getAccountScope(),
+            serverId: targetServerId,
+            externalRelayOrigin: activeRelayOriginForSocket ?? null,
+            accountUserId: activeRelayOriginForSocket ? null : (activeAskAccountUserIdRef.current ?? authRef.current?.userId ?? null),
+          });
         }
         // A repeat of an idle edge already handled (idle after idle with only
         // telemetry between) neither flashes nor alerts nor re-renders the app.
@@ -17209,7 +17251,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         const sessionName = msg.session as string;
         if (!sessionName) return;
         if (liveControlBrainBridge.hasTrackedSessions()) {
-          liveControlBrainBridge.ingestSessionEvent({ type: 'idle', sessionName, serverId: targetServerId, project: msg.project });
+          liveControlBrainBridge.ingestSessionEvent({
+            type: 'idle',
+            sessionName,
+            accountScope: liveControlFleetRegistry.getAccountScope(),
+            serverId: targetServerId,
+            externalRelayOrigin: activeRelayOriginForSocket ?? null,
+            accountUserId: activeRelayOriginForSocket ? null : (activeAskAccountUserIdRef.current ?? authRef.current?.userId ?? null),
+            project: msg.project,
+          });
         }
         watchProjectionStore.onSessionIdle(
           sessionName,

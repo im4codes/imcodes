@@ -56,6 +56,8 @@ const DEFAULT_ROLL_UNIT_THRESHOLD = 130;
 const DEFAULT_MAX_ROLLING_RETRIES = 3;
 const DEFAULT_ROLLING_BACKOFF_MS = 500;
 const MAX_ROLLING_BACKOFF_MS = 10_000;
+const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
+const DEFAULT_ROLLING_STABLE_UNITS = 2;
 
 // Valid 16x16 black JPEG placeholder (631 bytes, verified decodable by Pillow & ffmpeg).
 const PLACEHOLDER_BLACK_JPEG_BASE64 =
@@ -174,10 +176,16 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
   private rollUnitThreshold = DEFAULT_ROLL_UNIT_THRESHOLD;
   private maxRollingRetries = DEFAULT_MAX_ROLLING_RETRIES;
   private rollingBackoffMs = DEFAULT_ROLLING_BACKOFF_MS;
+  private rollHandshakeTimeoutMs = DEFAULT_HANDSHAKE_TIMEOUT_MS;
+  private rollingStableUnits = DEFAULT_ROLLING_STABLE_UNITS;
+  private handshakeTimer: ReturnType<typeof setTimeout> | null = null;
+  private legMetricsReceived = 0;
   private lastKvCacheLength = 0;
   private lastWallClockMs: number | undefined;
   private lastGenerateMs: number | undefined;
   private activeTools = new Map<string, { name: string; args: string }>();
+  private pendingToolResults = new Set<string>();
+  private toolExecSeq = 0;
   private unitSeq = 0;
   private eventSeq = 0;
   private bufferedAudio: Float32Array[] = [];
@@ -209,10 +217,27 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     }
   }
 
+  isReady(): boolean {
+    return this.sessionReady && this.ws !== null && this.ws.readyState === WebSocket.OPEN;
+  }
+
+  private clearHandshakeTimer(): void {
+    if (this.handshakeTimer !== null) {
+      clearTimeout(this.handshakeTimer);
+      this.handshakeTimer = null;
+    }
+  }
+
   private clearRollingTimer(): void {
     if (this.rollingRetryTimer !== null) {
       clearTimeout(this.rollingRetryTimer);
       this.rollingRetryTimer = null;
+    }
+  }
+
+  private markLegProgress(): void {
+    if (this.rollingRetryCount > 0 && (this.legMetricsReceived >= 1 || this.unitSeq >= this.rollingStableUnits)) {
+      this.rollingRetryCount = 0;
     }
   }
 
@@ -230,7 +255,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
 
   private shouldRollReconnect(): boolean {
     if (!this.sessionReady || this.manuallyDisconnected || this.rollingInFlight) return false;
-    if (this.assistantSpeaking || this.activeTools.size > 0) return false;
+    if (this.assistantSpeaking || this.activeTools.size > 0 || this.pendingToolResults.size > 0) return false;
     return this.lastKvCacheLength >= this.rollKvThreshold || this.unitSeq >= this.rollUnitThreshold;
   }
 
@@ -244,8 +269,11 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     if (this.rollingRetryCount >= this.maxRollingRetries) {
       this.rollingInFlight = false;
       this.clearRollingTimer();
+      this.clearHandshakeTimer();
       this.stopUnitClock();
       this.invalidateVisionFrame();
+      this.activeTools.clear();
+      this.pendingToolResults.clear();
       const oldWs = this.ws;
       this.ws = null;
       this.wsGeneration += 1;
@@ -265,6 +293,10 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     this.connected = false;
     this.stopUnitClock();
     this.clearRollingTimer();
+    this.clearHandshakeTimer();
+    this.activeTools.clear();
+    // Forced or threshold rollover abandons any stale in-flight replies from older generations.
+    this.pendingToolResults.clear();
     const attemptIdx = this.rollingRetryCount;
     this.rollingRetryCount += 1;
 
@@ -289,7 +321,8 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
         .then(() => {
           if (this.manuallyDisconnected) return;
           this.rollingInFlight = false;
-          this.rollingRetryCount = 0;
+          // Do NOT reset rollingRetryCount here: require real unit progress (markLegProgress)
+          // so rapid session.created -> context_full loops still exhaust maxRollingRetries.
           this.rollingReconnectCount += 1;
           this.emitMetricsSnapshot();
           this.events?.onStateChange?.('connected', 'rolling_reconnected');
@@ -357,6 +390,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
 
     const inputId = `u${this.unitSeq}`;
     this.unitSeq += 1;
+    this.markLegProgress();
     const input: Record<string, unknown> = {
       input_id: inputId,
       audio: float32ToBase64(audio),
@@ -381,7 +415,13 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     this.latestFrameAt = null;
   }
 
-  private emitResolvedToolCall(callId: string, name: string, rawArgs: unknown): void {
+  private emitResolvedToolCall(
+    ws: WebSocket,
+    originGen: number,
+    callId: string,
+    name: string,
+    rawArgs: unknown,
+  ): void {
     if (!name) return;
     let args: Record<string, unknown> = {};
     if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
@@ -389,21 +429,48 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     } else if (typeof rawArgs === 'string' && rawArgs.trim()) {
       args = parseJsonSafe(rawArgs) ?? {};
     }
+
+    this.toolExecSeq += 1;
+    const execToken = `${originGen}:${this.toolExecSeq}:${callId}`;
+    this.pendingToolResults.add(execToken);
+
+    const reply = async (result: unknown): Promise<void> => {
+      this.pendingToolResults.delete(execToken);
+      // Drop stale tool results silently if WS rolled over, closed, or disconnected.
+      if (
+        originGen !== this.wsGeneration
+        || this.ws !== ws
+        || !this.sessionReady
+        || ws.readyState !== WebSocket.OPEN
+      ) {
+        return;
+      }
+      ws.send(JSON.stringify({
+        type: 'input.tool_result',
+        tool_call_id: callId,
+        content: typeof result === 'string' ? result : JSON.stringify(result),
+      }));
+      this.maybeTriggerRollingReconnect();
+    };
+
     if (this.events?.onToolCall) {
-      this.events.onToolCall({ id: callId, name, args });
+      this.events.onToolCall({ id: callId, name, args, reply });
     } else if (this.executor) {
       void this.executor.executeTool(name as never, args)
-        .then((result) => this.sendToolResult(callId, result))
-        .catch((err) => this.sendToolResult(callId, { ok: false, error: err instanceof Error ? err.message : 'tool_error' }));
+        .then((result) => reply(result))
+        .catch((err) => reply({ ok: false, error: err instanceof Error ? err.message : 'tool_error' }));
+    } else {
+      this.pendingToolResults.delete(execToken);
     }
   }
 
-  private handleMessage(data: unknown): void {
+  private handleMessage(ws: WebSocket, originGen: number, data: unknown): void {
     const msg = parseJsonSafe(data);
     if (!msg) return;
     const type = typeof msg.type === 'string' ? msg.type : '';
 
     if (type === 'session.created') {
+      this.clearHandshakeTimer();
       this.sessionReady = true;
       this.startUnitClock();
       this.events?.onStateChange?.('connected');
@@ -417,6 +484,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     if (type === 'session.closed') {
       const reason = typeof msg.reason === 'string' ? msg.reason : 'session_closed';
       if (this.initRejecter) {
+        this.clearHandshakeTimer();
         this.sessionReady = false;
         this.connected = false;
         this.stopUnitClock();
@@ -529,6 +597,8 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
       if (typeof gen === 'number' && Number.isFinite(gen) && gen >= 0) {
         this.lastGenerateMs = gen;
       }
+      this.legMetricsReceived += 1;
+      this.markLegProgress();
       this.emitMetricsSnapshot();
       this.maybeTriggerRollingReconnect();
       return;
@@ -587,7 +657,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
       const rawArgs = callObj.arguments !== undefined
         ? callObj.arguments
         : (accumulated?.args ?? {});
-      this.emitResolvedToolCall(callId, name, rawArgs);
+      this.emitResolvedToolCall(ws, originGen, callId, name, rawArgs);
       this.maybeTriggerRollingReconnect();
       return;
     }
@@ -621,16 +691,19 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     this.initSent = false;
     this.assistantSpeaking = false;
     this.unitSeq = 0;
+    this.legMetricsReceived = 0;
     this.lastKvCacheLength = 0;
     this.lastWallClockMs = undefined;
     this.lastGenerateMs = undefined;
     this.stopUnitClock();
+    this.clearHandshakeTimer();
     this.bufferedAudio = [];
     this.bufferedAudioLen = 0;
     if (!isRolling) {
       this.invalidateVisionFrame();
     }
     this.activeTools.clear();
+    this.pendingToolResults.clear();
     if (!isRolling) {
       this.events?.onStateChange?.('connecting');
     }
@@ -643,6 +716,28 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
       this.ws = ws;
       this.initResolver = resolve;
       this.initRejecter = reject;
+      this.handshakeTimer = setTimeout(() => {
+        this.handshakeTimer = null;
+        if (myGen !== this.wsGeneration || !this.initRejecter) return;
+        const rej = this.initRejecter;
+        this.initResolver = null;
+        this.initRejecter = null;
+        this.connected = false;
+        this.sessionReady = false;
+        this.stopUnitClock();
+        this.ws = null;
+        this.wsGeneration += 1;
+        try {
+          ws.close();
+        } catch {
+          // Ignore close errors.
+        }
+        const err = new Error('live_control_handshake_timeout');
+        if (!isRolling) {
+          this.events?.onStateChange?.('error', err.message);
+        }
+        rej(err);
+      }, this.rollHandshakeTimeoutMs);
 
       ws.addEventListener('open', () => {
         if (myGen !== this.wsGeneration || this.initSent || this.ws !== ws) return;
@@ -678,7 +773,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
 
       ws.addEventListener('message', (event) => {
         if (myGen !== this.wsGeneration || this.ws !== ws) return;
-        this.handleMessage((event as MessageEvent).data);
+        this.handleMessage(ws, myGen, (event as MessageEvent).data);
       });
 
       ws.addEventListener('error', () => {
@@ -686,6 +781,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
         const err = new Error('live_control_ws_error');
         this.events?.onError?.(err);
         if (this.initRejecter) {
+          this.clearHandshakeTimer();
           const rej = this.initRejecter;
           this.initResolver = null;
           this.initRejecter = null;
@@ -699,6 +795,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
 
       ws.addEventListener('close', () => {
         if (myGen !== this.wsGeneration || this.ws !== ws) return;
+        this.clearHandshakeTimer();
         const wasConnected = this.connected;
         this.connected = false;
         this.sessionReady = false;
@@ -738,6 +835,8 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     this.rollUnitThreshold = readPositiveNumber(extra, 'rollUnitThreshold', DEFAULT_ROLL_UNIT_THRESHOLD);
     this.maxRollingRetries = Math.max(1, Math.floor(readPositiveNumber(extra, 'maxRollingRetries', DEFAULT_MAX_ROLLING_RETRIES)));
     this.rollingBackoffMs = readNonNegativeNumber(extra, 'rollingBackoffMs', DEFAULT_ROLLING_BACKOFF_MS);
+    this.rollHandshakeTimeoutMs = readPositiveNumber(extra, 'rollHandshakeTimeoutMs', DEFAULT_HANDSHAKE_TIMEOUT_MS);
+    this.rollingStableUnits = Math.max(1, Math.floor(readPositiveNumber(extra, 'rollingStableUnits', DEFAULT_ROLLING_STABLE_UNITS)));
     await this.openSocket(opts, false);
   }
 
@@ -775,6 +874,9 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
   }
 
   async sendText(text: string): Promise<void> {
+    if (!this.isReady()) {
+      throw new Error('live_control_provider_not_ready');
+    }
     this.eventSeq += 1;
     this.sendJson({
       type: 'input.standalone_event',
@@ -792,6 +894,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     this.manuallyDisconnected = true;
     this.rollingInFlight = false;
     this.clearRollingTimer();
+    this.clearHandshakeTimer();
     this.wsGeneration += 1;
     this.connected = false;
     this.sessionReady = false;
@@ -801,6 +904,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     this.bufferedAudioLen = 0;
     this.invalidateVisionFrame();
     this.activeTools.clear();
+    this.pendingToolResults.clear();
     if (this.initRejecter) {
       const rej = this.initRejecter;
       this.initResolver = null;

@@ -8618,7 +8618,15 @@
     "reason_wall_grid_coordinates_forbidden": "No se permite hacer clic en coordenadas ni elementos desde la vista de muro.",
     "reason_rolling_reconnect_exhausted": "La reconexión continua alcanzó el límite de reintentos.",
     "action_dispatch_to_brain": "Enviar",
-    "action_stop_task": "Detener tarea"
+    "action_stop_task": "Detener tarea",
+    "reason_target_project_mismatch": "La sesión de destino no pertenece al proyecto especificado.",
+    "reason_server_scope_mismatch": "El servidor de destino no coincide con el servidor vinculado.",
+    "reason_bound_ws_unavailable": "La conexión del servidor vinculado original ya no está disponible.",
+    "reason_session_task_in_flight": "Ya hay una tarea en ejecución en esta sesión.",
+    "reason_task_already_finished": "La tarea ya ha finalizado.",
+    "reason_invalid_fleet_action": "Acción o pasos por lotes inválidos.",
+    "reason_specify_either_action_or_batch_steps": "Especifica action o batch_steps, no ambos.",
+    "reason_live_control_handshake_timeout": "Se agotó el tiempo de espera del saludo de sesión."
   },
   "mobile_assistant": {
     "title": "Asistente personal (en el dispositivo)",

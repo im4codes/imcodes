@@ -8618,7 +8618,15 @@
     "reason_wall_grid_coordinates_forbidden": "Нельзя нажимать по координатам или элементам в режиме стены экранов.",
     "reason_rolling_reconnect_exhausted": "Достигнут лимит попыток бесшовного переподключения.",
     "action_dispatch_to_brain": "Отправить",
-    "action_stop_task": "Стоп задачи"
+    "action_stop_task": "Стоп задачи",
+    "reason_target_project_mismatch": "Целевая сессия не принадлежит указанному проекту.",
+    "reason_server_scope_mismatch": "Целевой сервер не совпадает с привязанным сервером.",
+    "reason_bound_ws_unavailable": "Исходное соединение с сервером больше недоступно.",
+    "reason_session_task_in_flight": "В этой сессии уже выполняется отправленная задача.",
+    "reason_task_already_finished": "Задача уже завершена.",
+    "reason_invalid_fleet_action": "Недопустимое пакетное действие или шаги.",
+    "reason_specify_either_action_or_batch_steps": "Укажите либо action, либо batch_steps, но не оба.",
+    "reason_live_control_handshake_timeout": "Таймаут рукопожатия голосовой сессии."
   },
   "mobile_assistant": {
     "title": "Личный ассистент (на устройстве)",

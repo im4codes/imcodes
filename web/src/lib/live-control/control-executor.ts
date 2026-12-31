@@ -876,17 +876,33 @@ export class LiveControlActionExecutor implements LiveControlExecutor {
       return { ok: false, error: 'no_matching_targets', results: [] };
     }
 
-    const hasBatch = Array.isArray(args.batch_steps) && args.batch_steps.length > 0;
-    const hasAction = isLiveControlAction(args.action);
-    if ((hasBatch && hasAction) || (!hasBatch && !hasAction)) {
+    // Enforce mutual exclusion by field presence before validating values so
+    // contradictory payloads like { action: 'press_key', batch_steps: [] } fail closed.
+    const hasActionProp = Object.prototype.hasOwnProperty.call(args, 'action') && args.action !== undefined;
+    const hasBatchProp = Object.prototype.hasOwnProperty.call(args, 'batch_steps') && args.batch_steps !== undefined;
+    if ((hasBatchProp && hasActionProp) || (!hasBatchProp && !hasActionProp)) {
       return { ok: false, error: 'specify_either_action_or_batch_steps' };
     }
 
-    const payloads: LiveControlActionPayload[] = hasBatch
-      ? (args.batch_steps as unknown[]).filter(isPlainRecord).map((s) => s as unknown as LiveControlActionPayload).filter((s) => isLiveControlAction(s.action))
-      : [args as unknown as LiveControlActionPayload];
-    if (payloads.length === 0) {
-      return { ok: false, error: 'invalid_fleet_action' };
+    const hasBatch = hasBatchProp;
+    let payloads: LiveControlActionPayload[];
+    if (hasBatch) {
+      if (!Array.isArray(args.batch_steps) || args.batch_steps.length === 0) {
+        return { ok: false, error: 'invalid_fleet_action' };
+      }
+      const validated: LiveControlActionPayload[] = [];
+      for (const step of args.batch_steps) {
+        if (!isPlainRecord(step) || !isLiveControlAction(step.action)) {
+          return { ok: false, error: 'invalid_fleet_action' };
+        }
+        validated.push(step as unknown as LiveControlActionPayload);
+      }
+      payloads = validated;
+    } else {
+      if (!isLiveControlAction(args.action)) {
+        return { ok: false, error: 'invalid_fleet_action' };
+      }
+      payloads = [args as unknown as LiveControlActionPayload];
     }
 
     if (!isViewAllowedForPayloads(payloads)) {
@@ -992,7 +1008,9 @@ export class LiveControlActionExecutor implements LiveControlExecutor {
               );
               if (treeEnv.outcome === 'completed' && treeEnv.result?.ok === true) {
                 const parsed = parseAccessibilityTreeContent(treeEnv.result.content ?? []);
-                uiTree = { ok: true, elements: compactUiTreeElements(parsed) };
+                uiTree = parsed.length > 0
+                  ? { ok: true, elements: compactUiTreeElements(parsed) }
+                  : { ok: false, error: 'ui_tree_empty' };
               } else {
                 uiTree = { ok: false, error: treeEnv.result?.error || treeEnv.reason || 'ui_tree_unavailable' };
               }

@@ -13,6 +13,7 @@ export interface UiTreeElementBounds {
 
 export interface UiTreeElement {
   element_id: string;
+  native_id?: string;
   role: string;
   name: string;
   bounds?: UiTreeElementBounds;
@@ -108,6 +109,17 @@ function parseBoundsFromLine(line: string): UiTreeElementBounds | undefined {
       return { x: Math.round(x), y: Math.round(y), width: Math.round(width), height: Math.round(height) };
     }
   }
+  // Native macOS AX (macos_native_ax_2.rs) & Windows UIA (windows_sendinput_script.ps1) trailing format: " (x,y wxh)".
+  const compactTuple = line.match(/\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\s*[x×]\s*(\d+(?:\.\d+)?)\s*\)\s*$/i);
+  if (compactTuple) {
+    const x = Number(compactTuple[1]);
+    const y = Number(compactTuple[2]);
+    const width = Number(compactTuple[3]);
+    const height = Number(compactTuple[4]);
+    if (width > 0 && height > 0) {
+      return { x: Math.round(x), y: Math.round(y), width: Math.round(width), height: Math.round(height) };
+    }
+  }
   return undefined;
 }
 
@@ -115,7 +127,14 @@ function parseLineElements(text: string, out: UiTreeElement[], fallbackIdx: { va
   const lines = text.split(/\r?\n/);
   for (const rawLine of lines) {
     const line = rawLine.trim();
-    if (!line || line.startsWith('Snapshot:') || line.startsWith('App:') || line.startsWith('Window:')) continue;
+    if (
+      !line
+      || line.startsWith('Snapshot:')
+      || line.startsWith('App:')
+      || line.startsWith('Window:')
+      || line.startsWith('Focused:')
+      || line.startsWith('truncated:')
+    ) continue;
     const bracketed = line.match(/^\[([^\]]+)\]\s+([A-Za-z0-9_.:-]+)(?:\s+"([^"]*)")?(.*)$/);
     if (bracketed) {
       const id = bracketed[1]!.trim();
@@ -123,12 +142,20 @@ function parseLineElements(text: string, out: UiTreeElement[], fallbackIdx: { va
       const quotedName = bracketed[3]?.trim() ?? '';
       const rest = bracketed[4] ?? '';
       const bounds = parseBoundsFromLine(rest);
-      const fallbackName = quotedName || rest
-        .replace(/\(.*?\)/g, '')
-        .replace(/\[.*?\]/g, '')
-        .trim();
+      const descMatch = rest.match(/\bdesc="([^"]*)"/);
+      const idMatch = rest.match(/\bid="([^"]*)"/);
+      const nativeId = idMatch?.[1]?.trim() || undefined;
+      const fallbackName = quotedName
+        || descMatch?.[1]?.trim()
+        || rest
+          .replace(/\b(?:desc|val|id)="[^"]*"/g, '')
+          .replace(/\bdisabled\b/g, '')
+          .replace(/\(.*?\)/g, '')
+          .replace(/\[.*?\]/g, '')
+          .trim();
       out.push({
         element_id: id,
+        ...(nativeId ? { native_id: nativeId } : {}),
         role,
         name: fallbackName,
         ...(bounds ? { bounds } : {}),
@@ -183,7 +210,7 @@ export function findUiTreeElement(
 ): UiTreeElement | null {
   const id = query.elementId?.trim();
   if (id) {
-    const match = elements.find((el) => el.element_id === id);
+    const match = elements.find((el) => el.element_id === id || (el.native_id !== undefined && el.native_id === id));
     if (match) return match;
   }
   const text = query.targetText?.trim().toLowerCase();

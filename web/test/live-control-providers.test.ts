@@ -166,7 +166,7 @@ describe('Live Control provider registry & drivers', () => {
       ws.emit('message', { data: JSON.stringify({ type: 'response.tool_call.begin', tool_call_id: 'tc_42', name: 'list_machines' }) });
       ws.emit('message', { data: JSON.stringify({ type: 'response.tool_call.delta', tool_call_id: 'tc_42', delta: '{}' }) });
       ws.emit('message', { data: JSON.stringify({ type: 'response.tool_call.done', tool_call_id: 'tc_42' }) });
-      expect(onToolCall).toHaveBeenCalledWith({ id: 'tc_42', name: 'list_machines', args: {} });
+      expect(onToolCall).toHaveBeenCalledWith(expect.objectContaining({ id: 'tc_42', name: 'list_machines', args: {} }));
 
       await provider.sendToolResult('tc_42', { ok: true });
       expect(ws.sent.at(-1)).toEqual({ type: 'input.tool_result', tool_call_id: 'tc_42', content: '{"ok":true}' });
@@ -357,7 +357,8 @@ describe('Live Control provider registry & drivers', () => {
       ws1.emit('message', { data: JSON.stringify({ type: 'response.spoken.end', full_text: 'STALE' }) });
       expect(onTranscript).not.toHaveBeenCalled();
 
-      // context_full close also triggers rolling reconnect with full tools.
+      // Record normal progress on ws2, then context_full triggers rolling reconnect with full tools.
+      ws2.emit('message', { data: JSON.stringify({ type: 'response.unit.metrics', kv_cache_length: 200 }) });
       ws2.emit('message', { data: JSON.stringify({ type: 'session.closed', reason: 'context_full' }) });
       await Promise.resolve();
       await Promise.resolve();
@@ -411,6 +412,192 @@ describe('Live Control provider registry & drivers', () => {
       await vi.advanceTimersByTimeAsync(1_000);
       expect(attempt).toBe(3); // 1 initial + 2 retries max
       expect(onStateChange).toHaveBeenCalledWith('disconnected', 'rolling_reconnect_exhausted');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('defers proactive rollover until async tool replies finish, drops stale replies after forced context_full, and handles no-begin msg.call', async () => {
+    vi.useFakeTimers();
+    try {
+      const sockets: FakeWebSocket[] = [];
+      const capturedCalls: Array<{ id: string; name: string; reply?: (r: unknown) => Promise<void> }> = [];
+      const provider = new MiniCpmOLiveControlProvider({
+        createWebSocket: (url, protocols) => {
+          const sock = new FakeWebSocket(url, protocols);
+          sockets.push(sock);
+          queueMicrotask(() => queueMicrotask(() => {
+            sock.emit('message', { data: JSON.stringify({ type: 'session.created' }) });
+          }));
+          return sock as unknown as WebSocket;
+        },
+      });
+
+      await provider.connect({
+        config: {
+          ...baseConfig('minicpm-o', 'ws://127.0.0.1:8066/v1/realtime'),
+          extraConfig: { rollKvThreshold: 500, rollUnitThreshold: 100, maxRollingRetries: 3, rollingBackoffMs: 0 },
+        },
+        visionSource: dummyVision,
+        executor: dummyExecutor,
+        tools: buildLiveControlToolSchemas(),
+        events: {
+          onToolCall: (call) => { capturedCalls.push(call); },
+        },
+      });
+
+      const ws1 = sockets[0]!;
+      ws1.emit('message', { data: JSON.stringify({ type: 'response.tool_call.begin', tool_call_id: 'tc_a', name: 'list_machines' }) });
+      ws1.emit('message', { data: JSON.stringify({ type: 'response.unit.metrics', kv_cache_length: 600 }) });
+      ws1.emit('message', { data: JSON.stringify({ type: 'response.tool_call.done', tool_call_id: 'tc_a', call: { name: 'list_machines', arguments: {} } }) });
+
+      // Async tool is still running -> MUST stay on ws1 (NO rollover yet!).
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(sockets).toHaveLength(1);
+
+      // Second tool call without begin + reused callId.
+      ws1.emit('message', { data: JSON.stringify({ type: 'response.tool_call.done', tool_call_id: 'tc_a', call: { name: 'inspect_screen', arguments: {} } }) });
+      expect(capturedCalls).toHaveLength(2);
+
+      // First finishes -> second still in-flight -> STILL must stay on ws1!
+      await capturedCalls[0]!.reply!({ ok: true, seq: 1 });
+      await Promise.resolve();
+      expect(sockets).toHaveLength(1);
+      expect(ws1.sent.some((m) => m.type === 'input.tool_result')).toBe(true);
+
+      // Forced context_full rolls over even while second tool is still pending!
+      ws1.emit('message', { data: JSON.stringify({ type: 'session.closed', reason: 'context_full' }) });
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(sockets).toHaveLength(2);
+      const ws2 = sockets[1]!;
+
+      // Late reply from old generation MUST be dropped silently (NEVER sent to ws2!).
+      await capturedCalls[1]!.reply!({ ok: true, seq: 2, stale: true });
+      expect(ws2.sent.some((m) => m.type === 'input.tool_result')).toBe(false);
+
+      // Wait until proactive rollover triggers after reply finishes cleanly on a ready leg:
+      ws2.emit('message', { data: JSON.stringify({ type: 'response.unit.metrics', kv_cache_length: 200 }) });
+      ws2.emit('message', { data: JSON.stringify({ type: 'response.tool_call.done', tool_call_id: 'tc_b', call: { name: 'list_machines', arguments: {} } }) });
+      ws2.emit('message', { data: JSON.stringify({ type: 'response.unit.metrics', kv_cache_length: 700 }) });
+      await Promise.resolve();
+      expect(sockets).toHaveLength(2); // waiting for tc_b
+      await capturedCalls[2]!.reply!({ ok: true, fresh: true });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(sockets).toHaveLength(3); // rolled immediately after tc_b reply!
+
+      await provider.disconnect();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('bounds hanging rolling handshakes and rapid session.created->context_full loops, and cancels timers on disconnect()', async () => {
+    vi.useFakeTimers();
+    try {
+      // Case A: Hanging silent handshake on rolling reconnect times out and exhausts retries.
+      const onStateHang = vi.fn();
+      let hangAttempt = 0;
+      const hangProvider = new MiniCpmOLiveControlProvider({
+        createWebSocket: (url, protocols) => {
+          hangAttempt += 1;
+          const sock = new FakeWebSocket(url, protocols);
+          if (hangAttempt === 1) {
+            queueMicrotask(() => queueMicrotask(() => {
+              sock.emit('message', { data: JSON.stringify({ type: 'session.created' }) });
+            }));
+          }
+          // Subsequent attempts never reply with session.created!
+          return sock as unknown as WebSocket;
+        },
+      });
+      await hangProvider.connect({
+        config: {
+          ...baseConfig('minicpm-o', 'ws://127.0.0.1:8066/v1/realtime'),
+          extraConfig: { maxRollingRetries: 2, rollingBackoffMs: 50, rollHandshakeTimeoutMs: 200 },
+        },
+        visionSource: dummyVision,
+        executor: dummyExecutor,
+        tools: buildLiveControlToolSchemas(),
+        events: { onStateChange: onStateHang },
+      });
+      // Save ref to socket 1 via closing hook
+      onStateHang.mockClear();
+      // Trigger via threshold metric
+      const wsHang = (hangProvider as unknown as { ws: FakeWebSocket }).ws;
+      wsHang.emit('message', { data: JSON.stringify({ type: 'session.closed', reason: 'context_full' }) });
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(hangAttempt).toBe(3);
+      expect(onStateHang).toHaveBeenCalledWith('disconnected', 'rolling_reconnect_exhausted');
+
+      // Case B: Rapid session.created -> immediate context_full (0 progress) still exhausts maxRollingRetries!
+      const onStateLoop = vi.fn();
+      let loopAttempt = 0;
+      const loopProvider = new MiniCpmOLiveControlProvider({
+        createWebSocket: (url, protocols) => {
+          loopAttempt += 1;
+          const sock = new FakeWebSocket(url, protocols);
+          const idx = loopAttempt;
+          queueMicrotask(() => queueMicrotask(() => {
+            sock.emit('message', { data: JSON.stringify({ type: 'session.created' }) });
+            if (idx >= 2) {
+              queueMicrotask(() => {
+                sock.emit('message', { data: JSON.stringify({ type: 'session.closed', reason: 'context_full' }) });
+              });
+            }
+          }));
+          return sock as unknown as WebSocket;
+        },
+      });
+      await loopProvider.connect({
+        config: {
+          ...baseConfig('minicpm-o', 'ws://127.0.0.1:8066/v1/realtime'),
+          extraConfig: { maxRollingRetries: 2, rollingBackoffMs: 20, rollingStableUnits: 2 },
+        },
+        visionSource: dummyVision,
+        executor: dummyExecutor,
+        tools: buildLiveControlToolSchemas(),
+        events: { onStateChange: onStateLoop },
+      });
+      onStateLoop.mockClear();
+      const wsLoop1 = (loopProvider as unknown as { ws: FakeWebSocket }).ws;
+      wsLoop1.emit('message', { data: JSON.stringify({ type: 'session.closed', reason: 'context_full' }) });
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(loopAttempt).toBe(3);
+      expect(onStateLoop).toHaveBeenCalledWith('disconnected', 'rolling_reconnect_exhausted');
+
+      // Case C: disconnect() during retry backoff cancels pending timer with zero new sockets.
+      let cancelAttempt = 0;
+      const cancelProvider = new MiniCpmOLiveControlProvider({
+        createWebSocket: (url, protocols) => {
+          cancelAttempt += 1;
+          const sock = new FakeWebSocket(url, protocols);
+          if (cancelAttempt === 1) {
+            queueMicrotask(() => queueMicrotask(() => {
+              sock.emit('message', { data: JSON.stringify({ type: 'session.created' }) });
+            }));
+          }
+          return sock as unknown as WebSocket;
+        },
+      });
+      await cancelProvider.connect({
+        config: {
+          ...baseConfig('minicpm-o', 'ws://127.0.0.1:8066/v1/realtime'),
+          extraConfig: { maxRollingRetries: 3, rollingBackoffMs: 500, rollHandshakeTimeoutMs: 500 },
+        },
+        visionSource: dummyVision,
+        executor: dummyExecutor,
+        tools: buildLiveControlToolSchemas(),
+      });
+      const wsCancel1 = (cancelProvider as unknown as { ws: FakeWebSocket }).ws;
+      wsCancel1.emit('message', { data: JSON.stringify({ type: 'session.closed', reason: 'context_full' }) });
+      await cancelProvider.disconnect();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(cancelAttempt).toBe(2); // Attempt 2 fired immediately at delay=0, cancelled mid-handshake; ZERO retry #3!
     } finally {
       vi.useRealTimers();
     }

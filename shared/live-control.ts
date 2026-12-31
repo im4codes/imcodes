@@ -438,7 +438,13 @@ export interface LiveControlProviderEvents {
   onStateChange?: (state: 'idle' | 'connecting' | 'connected' | 'disconnected' | 'error', detail?: string) => void;
   onAudioChunk?: (pcmBase64: string, sampleRate: number) => void;
   onTranscript?: (role: 'user' | 'assistant', text: string, final: boolean) => void;
-  onToolCall?: (call: { id: string; name: string; args: Record<string, unknown> }) => void;
+  onToolCall?: (call: {
+    id: string;
+    name: string;
+    args: Record<string, unknown>;
+    /** Origin-bound reply closure that drops stale results after connection rollover. */
+    reply?: (result: unknown) => Promise<void>;
+  }) => void;
   onMetrics?: (metrics: LiveControlSessionMetrics) => void;
   onError?: (error: Error) => void;
 }
@@ -446,6 +452,7 @@ export interface LiveControlProviderEvents {
 export interface LiveControlProvider {
   readonly id: string;
   readonly providerType: LiveControlProviderType;
+  isReady?(): boolean;
   connect(opts: {
     config: LiveControlProviderConfig;
     apiKey?: string;

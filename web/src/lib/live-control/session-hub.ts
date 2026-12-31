@@ -322,6 +322,7 @@ export class LiveControlSessionHub {
                 connectionState: 'connected',
                 connectionDetail: profile.name,
               });
+              liveControlBrainBridge.notifyProviderReady();
               return;
             }
             if ((nextState === 'disconnected' || nextState === 'error') && this.provider === provider) {
@@ -337,6 +338,9 @@ export class LiveControlSessionHub {
               connectionState: nextState,
               connectionDetail: detail ?? profile.name,
             });
+            if (nextState === 'connected') {
+              liveControlBrainBridge.notifyProviderReady();
+            }
           },
           onMetrics: (metrics) => {
             if (!isCurrentEpoch()) return;
@@ -357,22 +361,19 @@ export class LiveControlSessionHub {
           },
           onToolCall: (call) => {
             if (!isCurrentEpoch()) return;
+            const sendReply = (result: unknown) => (
+              call.reply
+                ? call.reply(result)
+                : ((isCurrentEpoch() && this.provider === provider)
+                    ? provider.sendToolResult(call.id, result)
+                    : Promise.resolve())
+            );
             void this.executor.executeTool(call.name as LiveControlToolName, call.args)
-              .then((result) => {
-                if (isCurrentEpoch() && this.provider === provider) {
-                  return provider.sendToolResult(call.id, result);
-                }
-                return undefined;
-              })
-              .catch((err) => {
-                if (isCurrentEpoch() && this.provider === provider) {
-                  return provider.sendToolResult(call.id, {
-                    ok: false,
-                    error: err instanceof Error ? err.message : 'tool_execution_failed',
-                  });
-                }
-                return undefined;
-              });
+              .then((result) => sendReply(result))
+              .catch((err) => sendReply({
+                ok: false,
+                error: err instanceof Error ? err.message : 'tool_execution_failed',
+              }));
           },
           onError: (err) => {
             if (!isCurrentEpoch()) return;
@@ -398,12 +399,22 @@ export class LiveControlSessionHub {
 
     liveControlBrainBridge.bindLiveSession({
       sessionEpoch: myEpoch,
+      isProviderReady: () => (
+        isCurrentEpoch()
+        && this.provider === provider
+        && (provider.isReady ? provider.isReady() : liveControlFleetRegistry.getState().connectionState === 'connected')
+      ),
       isSpeaking: () => liveControlFleetRegistry.getState().assistantSpeaking,
       isPlaybackActive: () => this.audioIo?.isPlaybackActive(350) ?? false,
       injectSpokenEvent: async (text) => {
-        if (isCurrentEpoch() && this.provider === provider && provider.sendText) {
-          await provider.sendText(text);
+        if (!isCurrentEpoch() || this.provider !== provider || !provider.sendText) {
+          return false;
         }
+        if (provider.isReady && !provider.isReady()) {
+          return false;
+        }
+        await provider.sendText(text);
+        return true;
       },
     });
 

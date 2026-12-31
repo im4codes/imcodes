@@ -520,4 +520,137 @@ describe('LiveControlActionExecutor', () => {
     expect(emptyRes.ok).toBe(false);
     expect(emptyRes.error).toBe('ui_tree_empty');
   });
+
+  it('enforces operate_fleet mutual exclusion by field presence before validating values', async () => {
+    liveControlFleetRegistry.setConfirmFleetBroadcast(false);
+    invokeMock.mockClear();
+
+    // Neither present
+    const neither = await executor.executeTool(LIVE_CONTROL_TOOLS.OPERATE_FLEET, {
+      targets: ['#1'],
+    }) as { ok: boolean; error: string };
+    expect(neither).toEqual({ ok: false, error: 'specify_either_action_or_batch_steps' });
+
+    // Valid action + empty batch_steps array -> MUST reject!
+    const actionWithEmptyBatch = await executor.executeTool(LIVE_CONTROL_TOOLS.OPERATE_FLEET, {
+      targets: ['#1'],
+      action: 'press_key',
+      key: 'Enter',
+      batch_steps: [],
+    }) as { ok: boolean; error: string };
+    expect(actionWithEmptyBatch).toEqual({ ok: false, error: 'specify_either_action_or_batch_steps' });
+
+    // Invalid action + valid batch_steps -> MUST reject!
+    const badActionWithBatch = await executor.executeTool(LIVE_CONTROL_TOOLS.OPERATE_FLEET, {
+      targets: ['#1'],
+      action: 'bogus_action',
+      batch_steps: [{ action: 'press_key', key: 'Enter' }],
+    }) as { ok: boolean; error: string };
+    expect(badActionWithBatch).toEqual({ ok: false, error: 'specify_either_action_or_batch_steps' });
+
+    // Both valid -> MUST reject!
+    const bothValid = await executor.executeTool(LIVE_CONTROL_TOOLS.OPERATE_FLEET, {
+      targets: ['#1'],
+      action: 'press_key',
+      key: 'Enter',
+      batch_steps: [{ action: 'press_key', key: 'Escape' }],
+    }) as { ok: boolean; error: string };
+    expect(bothValid).toEqual({ ok: false, error: 'specify_either_action_or_batch_steps' });
+
+    // Batch with a single invalid step -> MUST reject without silently stripping it.
+    const invalidStep = await executor.executeTool(LIVE_CONTROL_TOOLS.OPERATE_FLEET, {
+      targets: ['#1'],
+      batch_steps: [{ action: 'press_key', key: 'Enter' }, { action: 'not_real' }],
+    }) as { ok: boolean; error: string };
+    expect(invalidStep).toEqual({ ok: false, error: 'invalid_fleet_action' });
+
+    expect(invokeMock).not.toHaveBeenCalled();
+
+    // Valid single action succeeds.
+    const validAction = await executor.executeTool(LIVE_CONTROL_TOOLS.OPERATE_FLEET, {
+      targets: ['#1'],
+      action: 'press_key',
+      key: 'Enter',
+    }) as { ok: boolean };
+    expect(validAction.ok).toBe(true);
+
+    // Valid batch_steps succeeds.
+    const validBatch = await executor.executeTool(LIVE_CONTROL_TOOLS.OPERATE_FLEET, {
+      targets: ['#1'],
+      batch_steps: [{ action: 'press_key', key: 'Enter' }],
+    }) as { ok: boolean };
+    expect(validBatch.ok).toBe(true);
+    expect(invokeMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('parses native macOS AX / Windows UIA trailing "(x,y wxh)" bounds including negative coords and fails inspect on empty tree', async () => {
+    const nativeAxContent = [
+      {
+        type: 'text',
+        text: [
+          'App: Demo (pid 123)',
+          'Window: "Main"',
+          'Snapshot: snap_native_1',
+          '[12] AXButton "Save" desc="Save document" id="btn_save" (100,200 80x40)',
+          '[14] AXButton "LeftMonitor" (-200,100 80x40)',
+          'truncated: 5 nodes omitted',
+        ].join('\n'),
+      },
+    ];
+    invokeMock.mockImplementation(async (_target, payload) => {
+      if (payload.tool === 'accessibility_tree') {
+        return {
+          protocol: 'imcodes.computer_use.http.v1',
+          version: 1,
+          outcome: 'completed',
+          result: { correlationId: 'ax-nat', ok: true, tool: 'accessibility_tree', content: nativeAxContent, durationMs: 4 },
+        };
+      }
+      return okEnvelope(payload.tool);
+    });
+
+    await executor.executeTool(LIVE_CONTROL_TOOLS.SWITCH_VIEW, { mode: 'single', target: '#1' });
+    const inspected = await executor.executeTool(LIVE_CONTROL_TOOLS.INSPECT_SCREEN, {
+      target: '#1',
+      include_image: false,
+      include_ui_tree: true,
+    }) as { ok: boolean; uiTree?: { ok: boolean; elements?: Array<{ element_id: string; native_id?: string; bounds?: unknown }> } };
+    expect(inspected.ok).toBe(true);
+    expect(inspected.uiTree?.ok).toBe(true);
+    expect(inspected.uiTree?.elements).toEqual([
+      expect.objectContaining({ element_id: '12', native_id: 'btn_save', bounds: { x: 100, y: 200, width: 80, height: 40 } }),
+      expect.objectContaining({ element_id: '14', bounds: { x: -200, y: 100, width: 80, height: 40 } }),
+    ]);
+
+    // Click by text -> center (140, 220)
+    await executor.executeTool(LIVE_CONTROL_TOOLS.OPERATE_MACHINE, { target: '#1', action: 'click', target_text: 'Save' });
+    expect(invokeMock).toHaveBeenLastCalledWith('srv-win', { tool: 'click', arguments: { x: 140, y: 220, screen: true } }, expect.anything());
+
+    // Click by bracket element_id -> center (140, 220)
+    await executor.executeTool(LIVE_CONTROL_TOOLS.OPERATE_MACHINE, { target: '#1', action: 'click', element_id: '12' });
+    expect(invokeMock).toHaveBeenLastCalledWith('srv-win', { tool: 'click', arguments: { x: 140, y: 220, screen: true } }, expect.anything());
+
+    // Click by native id="..." -> center (140, 220)
+    await executor.executeTool(LIVE_CONTROL_TOOLS.OPERATE_MACHINE, { target: '#1', action: 'click', element_id: 'btn_save' });
+    expect(invokeMock).toHaveBeenLastCalledWith('srv-win', { tool: 'click', arguments: { x: 140, y: 220, screen: true } }, expect.anything());
+
+    // Negative multi-monitor bounds -> center (-160, 120)
+    await executor.executeTool(LIVE_CONTROL_TOOLS.OPERATE_MACHINE, { target: '#1', action: 'click', target_text: 'LeftMonitor' });
+    expect(invokeMock).toHaveBeenLastCalledWith('srv-win', { tool: 'click', arguments: { x: -160, y: 120, screen: true } }, expect.anything());
+
+    // inspect_screen(include_ui_tree=true) with empty tree returns explicit uiTree.ok=false error.
+    invokeMock.mockResolvedValueOnce({
+      protocol: 'imcodes.computer_use.http.v1',
+      version: 1,
+      outcome: 'completed',
+      result: { correlationId: 'ax-empty', ok: true, tool: 'accessibility_tree', content: [], durationMs: 2 },
+    });
+    const emptyInspect = await executor.executeTool(LIVE_CONTROL_TOOLS.INSPECT_SCREEN, {
+      target: '#1',
+      include_image: false,
+      include_ui_tree: true,
+    }) as { ok: boolean; uiTree?: { ok: boolean; error?: string } };
+    expect(emptyInspect.ok).toBe(true);
+    expect(emptyInspect.uiTree).toEqual({ ok: false, error: 'ui_tree_empty' });
+  });
 });

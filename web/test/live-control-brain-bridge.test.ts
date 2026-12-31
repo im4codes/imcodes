@@ -2,7 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   BRAIN_SUMMARY_MAX_CHARS,
   LiveControlBrainBridge,
+  resolveBrainStopStrategy,
   truncateBrainSummary,
+  type BrainTargetScope,
 } from '../src/lib/live-control/brain-bridge.js';
 
 describe('LiveControlBrainBridge', () => {
@@ -12,30 +14,42 @@ describe('LiveControlBrainBridge', () => {
   let injectSpokenEvent: ReturnType<typeof vi.fn>;
   let speaking: boolean;
   let playbackActive: boolean;
+  let providerReady: boolean;
+  let currentScope: BrainTargetScope | null;
 
   beforeEach(() => {
     vi.useFakeTimers();
     bridge = new LiveControlBrainBridge();
     sendMessage = vi.fn(() => true);
-    stopSession = vi.fn(() => true);
-    injectSpokenEvent = vi.fn(async () => {});
+    stopSession = vi.fn(() => ({ ok: true }));
+    injectSpokenEvent = vi.fn(async () => true);
     speaking = false;
     playbackActive = false;
+    providerReady = true;
+    currentScope = {
+      accountScope: 'acct-a',
+      serverId: 'srv-1',
+      externalRelayOrigin: null,
+      accountUserId: 'user-a',
+    };
 
     bridge.registerHost({
+      getCurrentScope: () => currentScope,
       getSessions: () => [
-        { name: 'deck_app_brain', project: 'app', state: 'idle', isSub: false, label: 'Brain' },
-        { name: 'deck_sub_worker1', project: 'app', state: 'running', isSub: true, label: 'W1' },
-        { name: 'deck_other_brain', project: 'other', state: 'running', isSub: false, label: 'Other' },
+        { name: 'deck_app_brain', project: 'app', state: 'idle', isSub: false, label: 'Brain', runtimeType: 'transport', agentType: 'agy-sdk' },
+        { name: 'deck_proc_brain', project: 'proc', state: 'running', isSub: false, label: 'Proc', runtimeType: 'process', agentType: 'codex' },
+        { name: 'deck_sub_worker1', project: 'app', state: 'running', isSub: true, label: 'W1', runtimeType: 'transport', agentType: 'codex-sdk' },
+        { name: 'deck_other_brain', project: 'other', state: 'running', isSub: false, label: 'Other', runtimeType: 'transport', agentType: 'claude-code-sdk' },
       ],
       getActiveSessionName: () => 'deck_app_brain',
-      getCurrentServerId: () => 'srv-1',
+      getCurrentServerId: () => currentScope?.serverId ?? null,
       sendMessage: sendMessage as never,
       stopSession: stopSession as never,
     });
 
     bridge.bindLiveSession({
       sessionEpoch: 1,
+      isProviderReady: () => providerReady,
       isSpeaking: () => speaking,
       isPlaybackActive: () => playbackActive,
       injectSpokenEvent: injectSpokenEvent as never,
@@ -47,60 +61,135 @@ describe('LiveControlBrainBridge', () => {
     vi.useRealTimers();
   });
 
-  it('dispatches asynchronously, tracks whitelist strictly, ignores unrelated sessions, and stops whitelisted tasks', () => {
+  it('dispatches asynchronously, tracks composite scope whitelist, blocks cross-server/wrong-project collisions, and pins stop to original scope', () => {
+    // Reject wrong project & wrong server_id upfront.
+    expect(bridge.dispatchToBrain({ session_name: 'deck_app_brain', project: 'wrong-proj', instruction: 'hi' })).toEqual({
+      ok: false,
+      error: 'target_project_mismatch',
+    });
+    expect(bridge.dispatchToBrain({ server_id: 'srv-2', instruction: 'hi' })).toEqual({
+      ok: false,
+      error: 'server_scope_mismatch',
+    });
+
     const dispatched = bridge.dispatchToBrain({ instruction: 'Run unit tests on auth module' });
-    expect(dispatched).toMatchObject({ ok: true, sessionName: 'deck_app_brain', status: 'dispatched' });
-    expect(sendMessage).toHaveBeenCalledWith('deck_app_brain', 'Run unit tests on auth module');
+    expect(dispatched).toMatchObject({ ok: true, sessionName: 'deck_app_brain', serverId: 'srv-1', status: 'dispatched' });
+    expect(sendMessage).toHaveBeenCalledWith('deck_app_brain', 'Run unit tests on auth module', currentScope);
 
     const taskRef = String(dispatched.taskRef);
     expect(bridge.queryTaskStatus({ task_ref: taskRef })).toMatchObject({ ok: true, status: 'dispatched' });
-    expect(bridge.queryTaskStatus({ session_name: 'deck_other_brain' })).toEqual({ ok: false, error: 'task_not_tracked' });
-    expect(bridge.stopTask({ session_name: 'deck_other_brain' })).toEqual({ ok: false, error: 'task_not_tracked' });
 
-    // Unrelated session terminal event MUST be ignored completely.
-    bridge.ingestTimelineEvent({ type: 'session.state', sessionId: 'deck_other_brain', payload: { state: 'idle', text: 'secret other output' } }, 'srv-1');
+    // Switch active server to srv-2 with a SAME-NAME session deck_app_brain!
+    currentScope = { accountScope: 'acct-a', serverId: 'srv-2', externalRelayOrigin: null, accountUserId: 'user-a' };
+
+    // Events from srv-2 MUST be ignored completely.
+    bridge.ingestTimelineEvent(
+      { type: 'session.state', sessionId: 'deck_app_brain', payload: { state: 'idle', text: 'srv-2 fake done' } },
+      { accountScope: 'acct-a', serverId: 'srv-2', externalRelayOrigin: null, accountUserId: 'user-a' },
+    );
     vi.advanceTimersByTime(1_000);
     expect(injectSpokenEvent).not.toHaveBeenCalled();
 
-    // Stop tracked task succeeds.
-    expect(bridge.stopTask({ task_ref: taskRef })).toMatchObject({ ok: true, status: 'stopped' });
-    expect(stopSession).toHaveBeenCalledWith('deck_app_brain', false);
+    // Unscoped session_name lookup on srv-2 MUST NOT match srv-1's task.
+    expect(bridge.queryTaskStatus({ session_name: 'deck_app_brain' })).toEqual({ ok: false, error: 'task_not_tracked' });
+    expect(bridge.stopTask({ session_name: 'deck_app_brain' })).toEqual({ ok: false, error: 'task_not_tracked' });
+
+    // Explicit task_ref stop MUST pass the ORIGINAL srv-1 scope to stopSession (not srv-2!).
+    expect(bridge.stopTask({ task_ref: taskRef })).toMatchObject({ ok: true, serverId: 'srv-1', status: 'stopped' });
+    expect(stopSession).toHaveBeenCalledWith(
+      'deck_app_brain',
+      false,
+      expect.objectContaining({ serverId: 'srv-1', accountScope: 'acct-a' }),
+      expect.objectContaining({ sessionName: 'deck_app_brain', runtimeType: 'transport' }),
+    );
   });
 
-  it('truncates terminal summaries to <= 150 chars and waits for speaker idle gap before injecting', async () => {
+  it('prevents same-session overwrite, preserves error status across trailing idle, keeps finished tasks read-only, and refuses stopping finished tasks', async () => {
+    const first = bridge.dispatchToBrain({ session_name: 'deck_proc_brain', instruction: 'Task 1' });
+    const ref1 = String(first.taskRef);
+    expect(first.ok).toBe(true);
+
+    // Second dispatch while first is active MUST be rejected instead of overwriting.
+    const dup = bridge.dispatchToBrain({ session_name: 'deck_proc_brain', instruction: 'Task 2' });
+    expect(dup).toEqual({ ok: false, error: 'session_task_in_flight', activeTaskRef: ref1, sessionName: 'deck_proc_brain' });
+
+    // Error terminal event followed by trailing idle MUST keep status='error' and announce once.
+    bridge.ingestSessionEvent({ type: 'error', sessionName: 'deck_proc_brain', serverId: 'srv-1', accountUserId: 'user-a', accountScope: 'acct-a', error: 'Boom' });
+    bridge.ingestSessionEvent({ type: 'idle', sessionName: 'deck_proc_brain', serverId: 'srv-1', accountUserId: 'user-a', accountScope: 'acct-a', text: 'Idle after boom' });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(injectSpokenEvent).toHaveBeenCalledTimes(1);
+    expect(bridge.queryTaskStatus({ task_ref: ref1 })).toMatchObject({ ok: true, status: 'error', summary: 'Boom' });
+
+    // Stopping finished task MUST fail cleanly without calling host.stopSession.
+    stopSession.mockClear();
+    expect(bridge.stopTask({ task_ref: ref1 })).toEqual({ ok: false, error: 'task_already_finished', taskRef: ref1, status: 'error' });
+    expect(stopSession).not.toHaveBeenCalled();
+
+    // New dispatch after terminal state is allowed AND preserves ref1 read-only history.
+    const second = bridge.dispatchToBrain({ session_name: 'deck_proc_brain', instruction: 'Task 2' });
+    expect(second.ok).toBe(true);
+    expect(second.taskRef).not.toBe(ref1);
+    expect(bridge.queryTaskStatus({ task_ref: ref1 })).toMatchObject({ ok: true, status: 'error' });
+    expect(bridge.queryTaskStatus({ task_ref: second.taskRef })).toMatchObject({ ok: true, status: 'dispatched' });
+
+    // Failing host stop (e.g. bound WS unavailable) MUST NOT falsely report stopped.
+    stopSession.mockReturnValueOnce({ ok: false, error: 'bound_ws_unavailable' });
+    expect(bridge.stopTask({ task_ref: second.taskRef })).toEqual({ ok: false, error: 'bound_ws_unavailable' });
+    expect(bridge.queryTaskStatus({ task_ref: second.taskRef })).toMatchObject({ ok: true, status: 'dispatched' });
+
+    // Strategy check for process vs transport sessions.
+    expect(resolveBrainStopStrategy({ sessionName: 'deck_proc_brain', isSub: false, project: 'proc', runtimeType: 'process', agentType: 'codex' }))
+      .toEqual({ kind: 'process', interruptKey: '\x03' });
+    expect(resolveBrainStopStrategy({ sessionName: 'deck_cc_brain', isSub: false, project: 'cc', runtimeType: 'process', agentType: 'claude-code' }))
+      .toEqual({ kind: 'process', interruptKey: '\x1b' });
+    expect(resolveBrainStopStrategy({ sessionName: 'deck_sdk_brain', isSub: false, project: 'sdk', runtimeType: null, agentType: 'agy-sdk' }))
+      .toEqual({ kind: 'transport', interruptKey: '\x1b' });
+  });
+
+  it('keeps terminal reports queued across rolling handshake window and retries failed writes without dropping', async () => {
     const dispatched = bridge.dispatchToBrain({ project: 'app', instruction: 'Summarize report' });
     const taskRef = String(dispatched.taskRef);
 
+    // Simulate rolling reconnect handshake (WS not ready yet).
+    providerReady = false;
     const longText = 'A'.repeat(260);
-    speaking = true;
-    playbackActive = true;
-    bridge.ingestTimelineEvent({ type: 'assistant.text', sessionId: 'deck_app_brain', payload: { text: longText } }, 'srv-1');
-    bridge.ingestTimelineEvent({ type: 'session.state', sessionId: 'deck_app_brain', payload: { state: 'idle' } }, 'srv-1');
+    bridge.ingestTimelineEvent(
+      { type: 'assistant.text', sessionId: 'deck_app_brain', payload: { text: longText } },
+      { accountScope: 'acct-a', serverId: 'srv-1', externalRelayOrigin: null, accountUserId: 'user-a' },
+    );
+    bridge.ingestTimelineEvent(
+      { type: 'session.state', sessionId: 'deck_app_brain', payload: { state: 'idle' } },
+      { accountScope: 'acct-a', serverId: 'srv-1', externalRelayOrigin: null, accountUserId: 'user-a' },
+    );
 
-    // While AI is speaking or playing audio tail, MUST stay queued.
     await vi.advanceTimersByTimeAsync(1_000);
     expect(injectSpokenEvent).not.toHaveBeenCalled();
 
-    // Once speaking and playback stop, summary injects promptly and is <= 150 chars.
-    speaking = false;
-    playbackActive = false;
-    bridge.notifyAudioIdle();
-    await vi.advanceTimersByTimeAsync(300);
+    // First ready write returns false (not written) -> item stays queued and retries!
+    providerReady = true;
+    injectSpokenEvent.mockResolvedValueOnce(false);
+    bridge.notifyProviderReady();
+    await vi.advanceTimersByTimeAsync(10);
     expect(injectSpokenEvent).toHaveBeenCalledTimes(1);
-    const spoken = String(injectSpokenEvent.mock.calls[0]![0]);
-    expect(Array.from(spoken).length).toBeLessThanOrEqual(BRAIN_SUMMARY_MAX_CHARS);
-    expect(spoken).toContain('deck_app_brain');
 
-    const status = bridge.queryTaskStatus({ task_ref: taskRef }) as { summary: string; status: string };
-    expect(status.status).toBe('completed');
-    expect(Array.from(status.summary).length).toBeLessThanOrEqual(BRAIN_SUMMARY_MAX_CHARS);
+    // Next retry succeeds -> dequeues and speaks exactly once!
+    injectSpokenEvent.mockResolvedValueOnce(true);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(injectSpokenEvent).toHaveBeenCalledTimes(2);
+    const spoken = String(injectSpokenEvent.mock.calls[1]![0]);
+    expect(Array.from(spoken).length).toBeLessThanOrEqual(BRAIN_SUMMARY_MAX_CHARS);
     expect(truncateBrainSummary('x'.repeat(200))).toHaveLength(150);
+
+    // No further duplicate sends.
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(injectSpokenEvent).toHaveBeenCalledTimes(2);
+    expect(bridge.queryTaskStatus({ task_ref: taskRef })).toMatchObject({ ok: true, status: 'completed' });
   });
 
   it('clears whitelist and cancels queued spoken reports on disconnect', async () => {
     const dispatched = bridge.dispatchToBrain({ instruction: 'Long task' });
     speaking = true;
-    bridge.ingestSessionEvent({ type: 'idle', sessionName: 'deck_app_brain', serverId: 'srv-1', text: 'Done!' });
+    bridge.ingestSessionEvent({ type: 'idle', sessionName: 'deck_app_brain', serverId: 'srv-1', accountUserId: 'user-a', accountScope: 'acct-a', text: 'Done!' });
 
     bridge.unbindLiveSession();
     speaking = false;

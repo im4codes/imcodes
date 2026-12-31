@@ -8618,7 +8618,15 @@
     "reason_wall_grid_coordinates_forbidden": "Cannot click coordinates or UI elements while viewing desktop wall.",
     "reason_rolling_reconnect_exhausted": "Rolling reconnect reached the retry limit.",
     "action_dispatch_to_brain": "Dispatch",
-    "action_stop_task": "Stop task"
+    "action_stop_task": "Stop task",
+    "reason_target_project_mismatch": "Target session does not belong to the specified project.",
+    "reason_server_scope_mismatch": "Target server does not match the currently bound server.",
+    "reason_bound_ws_unavailable": "Original bound server connection is no longer available.",
+    "reason_session_task_in_flight": "Another live-dispatched task is still running in this session.",
+    "reason_task_already_finished": "Task has already finished.",
+    "reason_invalid_fleet_action": "Invalid fleet action or batch steps.",
+    "reason_specify_either_action_or_batch_steps": "Specify either action or batch_steps, not both.",
+    "reason_live_control_handshake_timeout": "Realtime session handshake timed out."
   },
   "mobile_assistant": {
     "title": "Personal Assistant (On-Device)",

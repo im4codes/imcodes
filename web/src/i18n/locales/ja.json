@@ -8618,7 +8618,15 @@
     "reason_wall_grid_coordinates_forbidden": "ウォール表示中は座標や UI 要素クリックを実行できません。",
     "reason_rolling_reconnect_exhausted": "シームレス再接続の再試行上限に達しました。",
     "action_dispatch_to_brain": "送信",
-    "action_stop_task": "タスク停止"
+    "action_stop_task": "タスク停止",
+    "reason_target_project_mismatch": "対象セッションは指定されたプロジェクトに属していません。",
+    "reason_server_scope_mismatch": "対象サーバーが現在の接続サーバーと一致しません。",
+    "reason_bound_ws_unavailable": "送信元のサーバー接続が利用できません。",
+    "reason_session_task_in_flight": "このセッションでは別の音声タスクが実行中です。",
+    "reason_task_already_finished": "このタスクは既に終了しています。",
+    "reason_invalid_fleet_action": "一括操作またはステップが無効です。",
+    "reason_specify_either_action_or_batch_steps": "action と batch_steps のどちらか一方のみを指定してください。",
+    "reason_live_control_handshake_timeout": "ライブセッションのハンドシェイクがタイムアウトしました。"
   },
   "mobile_assistant": {
     "title": "パーソナルアシスタント（端末機能）",
