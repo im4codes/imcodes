@@ -662,4 +662,31 @@ describe('cloud-docs-reference helpers', () => {
       },
     ]);
   });
+
+  it('keeps uncached scanCloudDocQuoteTagAt linear on short tags before huge tails (no-pipe and valid no-newline)', () => {
+    const count = 20_000;
+    const prefix = '[CloudDoc: x] ';
+    const noPipeText = `${prefix.repeat(count)}${'z'.repeat(32 * count)}`;
+    const tNoPipe = performance.now();
+    let misses = 0;
+    for (let i = 0; i < count; i += 1) {
+      const res = scanCloudDocQuoteTagAt(noPipeText.slice(i * prefix.length), 0);
+      if (!res.matched) misses += 1;
+    }
+    const noPipeMs = performance.now() - tNoPipe;
+    expect(misses).toBe(count);
+    expect(noPipeMs).toBeLessThan(80);
+
+    const validTag = '[CloudDoc: a.pdf | id=cdoc_1] ';
+    const validNoNewlineText = validTag.repeat(count);
+    const tValid = performance.now();
+    let hits = 0;
+    for (let i = 0; i < count; i += 1) {
+      const res = scanCloudDocQuoteTagAt(validNoNewlineText.slice(i * validTag.length), 0);
+      if (res.matched && res.docId === 'cdoc_1') hits += 1;
+    }
+    const validMs = performance.now() - tValid;
+    expect(hits).toBe(count);
+    expect(validMs).toBeLessThan(80);
+  });
 });

@@ -366,11 +366,10 @@ function cachedIndexOf(
   text: string,
   needle: string,
   from: number,
-  cache: CloudDocScanCache | undefined,
+  cache: CloudDocScanCache,
   fromKey: 'pipeFrom' | 'closeFrom' | 'newlineFrom' | 'nestedFrom',
   idxKey: 'pipe' | 'close' | 'newline' | 'nested',
 ): number {
-  if (!cache) return text.indexOf(needle, from);
   const cachedFrom = cache[fromKey];
   const cachedIdx = cache[idxKey];
   if (cachedFrom !== -1 && from >= cachedFrom) {
@@ -425,38 +424,61 @@ export function scanCloudDocQuoteTagAt(
   }
 
   const nameStart = p;
-  const rawPipeIdx = cachedIndexOf(text, '|', nameStart, scanCache, 'pipeFrom', 'pipe');
-  if (rawPipeIdx === -1) {
-    // No `|` exists anywhere ahead, so neither this nor any later tag can match.
-    return { matched: false, nextScanFrom: text.length };
-  }
-
   const nameScanLimit = Math.min(text.length, nameStart + CLOUD_DOC_NAME_MAX_CHARS + 1);
-  const nameCloseIdx = cachedIndexOf(text, ']', nameStart, scanCache, 'closeFrom', 'close');
-  const newlineIdx = cachedIndexOf(text, '\n', nameStart, scanCache, 'newlineFrom', 'newline');
-  let termIdx = -1;
-  if (nameCloseIdx !== -1 && nameCloseIdx < nameScanLimit) termIdx = nameCloseIdx;
-  if (newlineIdx !== -1 && newlineIdx < nameScanLimit && (termIdx === -1 || newlineIdx < termIdx)) {
-    termIdx = newlineIdx;
+  let pipeIdx = -1;
+  let i = nameStart;
+
+  if (scanCache) {
+    // Cached path (used by `splitTextByCloudDocQuoteTags`): monotonic `indexOf` cache
+    // avoids rescanning repeated `[CloudDoc: ` prefixes in O(n) total time.
+    const rawPipeIdx = cachedIndexOf(text, '|', nameStart, scanCache, 'pipeFrom', 'pipe');
+    if (rawPipeIdx === -1) {
+      // No `|` exists anywhere ahead, so neither this nor any later tag can match.
+      return { matched: false, nextScanFrom: text.length };
+    }
+    const nameCloseIdx = cachedIndexOf(text, ']', nameStart, scanCache, 'closeFrom', 'close');
+    const newlineIdx = cachedIndexOf(text, '\n', nameStart, scanCache, 'newlineFrom', 'newline');
+    let termIdx = -1;
+    if (nameCloseIdx !== -1 && nameCloseIdx < nameScanLimit) termIdx = nameCloseIdx;
+    if (newlineIdx !== -1 && newlineIdx < nameScanLimit && (termIdx === -1 || newlineIdx < termIdx)) {
+      termIdx = newlineIdx;
+    }
+
+    i = nameScanLimit;
+    if (rawPipeIdx < nameScanLimit && (termIdx === -1 || rawPipeIdx < termIdx)) {
+      pipeIdx = rawPipeIdx;
+      const nestedBeforePipe = cachedIndexOf(text, CLOUD_DOC_CITATION_PREFIX, nameStart, scanCache, 'nestedFrom', 'nested');
+      if (nestedBeforePipe !== -1 && nestedBeforePipe < pipeIdx) {
+        firstNestedCandidate = nestedBeforePipe;
+      }
+    } else if (termIdx !== -1) {
+      return { matched: false, nextScanFrom: termIdx + 1 };
+    } else {
+      const nestedInWindow = cachedIndexOf(text, CLOUD_DOC_CITATION_PREFIX, nameStart, scanCache, 'nestedFrom', 'nested');
+      if (nestedInWindow !== -1 && nestedInWindow < nameScanLimit) {
+        firstNestedCandidate = nestedInWindow;
+      }
+    }
+  } else {
+    // Uncached path (used by `ChatMarkdown` tokenizer & `parseCloudDocQuoteTag`):
+    // stay strictly bounded to the name window so short tags before a huge tail stay O(1).
+    while (i < nameScanLimit) {
+      const ch = text[i]!;
+      if (ch === '|') {
+        pipeIdx = i;
+        break;
+      }
+      if (ch === ']' || ch === '\n') {
+        return { matched: false, nextScanFrom: i + 1 };
+      }
+      recordNested(i);
+      i += 1;
+    }
   }
 
-  let pipeIdx = -1;
-  let i = nameScanLimit;
-  if (rawPipeIdx < nameScanLimit && (termIdx === -1 || rawPipeIdx < termIdx)) {
-    pipeIdx = rawPipeIdx;
-    const nestedBeforePipe = cachedIndexOf(text, CLOUD_DOC_CITATION_PREFIX, nameStart, scanCache, 'nestedFrom', 'nested');
-    if (nestedBeforePipe !== -1 && nestedBeforePipe < pipeIdx) {
-      firstNestedCandidate = nestedBeforePipe;
-    }
-  } else if (termIdx !== -1) {
-    return { matched: false, nextScanFrom: termIdx + 1 };
-  } else {
-    const nestedInWindow = cachedIndexOf(text, CLOUD_DOC_CITATION_PREFIX, nameStart, scanCache, 'nestedFrom', 'nested');
-    if (nestedInWindow !== -1 && nestedInWindow < nameScanLimit) {
-      firstNestedCandidate = nestedInWindow;
-    }
+  if (pipeIdx === -1) {
     // Allow trailing whitespace past the 300-char non-whitespace name cap before `|`.
-    i = skipCloudDocWhitespace(text, nameScanLimit, activeWsCache);
+    i = skipCloudDocWhitespace(text, i, activeWsCache);
     if (i < text.length && text[i] === '|') {
       pipeIdx = i;
     } else if (i < text.length && (text[i] === ']' || text[i] === '\n')) {
