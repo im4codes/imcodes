@@ -10670,7 +10670,9 @@ describe('App Workspace Aggregate integration', () => {
       const pendingLocate = peekPendingDeliverableSourceJump();
       expect(pendingLocate?.chatLocateOnly).toBe(true);
       expect(pendingLocate?.serverId).toBe('srv-2');
-      expect(pendingLocate?.eventId).toBe('ev-e1');
+      expect(pendingLocate?.eventId).toBe('ev-s1');
+      expect(pendingLocate?.fallbackEventId).toBe('ev-e1');
+      expect(pendingLocate?.allowTimestampFallback).toBe(true);
 
       await waitFor(() => {
         expect(wsInstances.some((w) => w.serverId === 'srv-2' && !w.externalRelayOrigin)).toBe(true);
