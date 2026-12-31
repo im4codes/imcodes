@@ -1582,27 +1582,124 @@ function isDesktopMicEnvironment(): boolean {
 
 const RESTRICTED_PC_APP_MIC_TRANSPORTS = new Set(['continuity', 'airplay', 'virtual']);
 
+export type PcAppMicDeviceInfo = {
+  uid: string;
+  name: string;
+  transport?: string;
+  isPhysical?: boolean;
+  isDefault?: boolean;
+  clamshellClosed?: boolean;
+};
+
+export type BrowserMicDeviceInfo = Pick<MediaDeviceInfo, 'kind' | 'deviceId' | 'label'> & {
+  groupId?: string;
+};
+
+function isSafePhysicalPcAppMic(device: PcAppMicDeviceInfo): boolean {
+  if (device.isPhysical !== true) return false;
+  const transport = (device.transport ?? '').trim().toLowerCase();
+  if (RESTRICTED_PC_APP_MIC_TRANSPORTS.has(transport)) return false;
+  if (transport === 'builtin' && device.clamshellClosed === true) return false;
+  return true;
+}
+
+function isRestrictedOrClosedPcAppMic(device: PcAppMicDeviceInfo): boolean {
+  if (device.isPhysical === false) return true;
+  const transport = (device.transport ?? '').trim().toLowerCase();
+  if (RESTRICTED_PC_APP_MIC_TRANSPORTS.has(transport)) return true;
+  if (transport === 'builtin' && device.clamshellClosed === true) return true;
+  return false;
+}
+
+function normalizeDefaultInputLabel(label: string): string {
+  const normalized = label.trim().toLowerCase();
+  if (!normalized) return '';
+  const dashIdx = normalized.indexOf(' - ');
+  return dashIdx >= 0 ? normalized.slice(dashIdx + 3).trim() : normalized;
+}
+
+function doesLabelBelongToOtherPcDeviceName(
+  rawLabel: string,
+  targetName: string,
+  pcDevices: ReadonlyArray<PcAppMicDeviceInfo>,
+): boolean {
+  const candidateLabel = rawLabel.trim().toLowerCase();
+  if (!candidateLabel) return false;
+  const exactOtherOwners = pcDevices.filter((d) => {
+    const name = d.name.trim().toLowerCase();
+    return name.length > 0 && name !== targetName && name === candidateLabel;
+  });
+  if (exactOtherOwners.length > 0) return true;
+  return pcDevices.some((d) => {
+    const name = d.name.trim().toLowerCase();
+    return name.length > 0
+      && name !== targetName
+      && (candidateLabel.includes(name) || name.includes(candidateLabel));
+  });
+}
+
+function doesDefaultInputMatchTarget(
+  defaultInput: BrowserMicDeviceInfo | undefined,
+  targetName: string,
+  pcDevices: ReadonlyArray<PcAppMicDeviceInfo>,
+): boolean {
+  if (!defaultInput) return false;
+  const rawLabel = (defaultInput.label ?? '').trim();
+  if (!rawLabel) return true;
+  const stripped = normalizeDefaultInputLabel(rawLabel);
+  if (!stripped) return true;
+  const matchesTarget = stripped === targetName
+    || stripped.includes(targetName)
+    || targetName.includes(stripped);
+  if (!matchesTarget) return false;
+  return !doesLabelBelongToOtherPcDeviceName(stripped, targetName, pcDevices);
+}
+
+function collectPcAppMicCandidates(
+  targetName: string,
+  inputs: ReadonlyArray<BrowserMicDeviceInfo>,
+): BrowserMicDeviceInfo[] {
+  const exactMatches = inputs.filter((d) => (d.label ?? '').trim().toLowerCase() === targetName);
+  if (exactMatches.length > 0) return exactMatches;
+  return inputs.filter((d) => {
+    const label = (d.label ?? '').trim().toLowerCase();
+    return label.length > 0 && (label.includes(targetName) || targetName.includes(label));
+  });
+}
+
 export function resolvePcAppPhysicalFallbackDeviceId(
   excludedBrowserDeviceId: string,
   excludedPcUid: string,
-  pcDevices: ReadonlyArray<{ uid: string; name: string; transport?: string; isPhysical?: boolean; isDefault?: boolean; clamshellClosed?: boolean }>,
-  mediaDevicesList: ReadonlyArray<Pick<MediaDeviceInfo, 'kind' | 'deviceId' | 'label'>>,
+  pcDevices: ReadonlyArray<PcAppMicDeviceInfo>,
+  mediaDevicesList: ReadonlyArray<BrowserMicDeviceInfo>,
 ): string | undefined {
+  const defaultInput = mediaDevicesList.find(
+    (d) => d.kind === 'audioinput' && d.deviceId === 'default',
+  );
+  const excludedDefaultGroupId = excludedBrowserDeviceId === 'default'
+    ? (defaultInput?.groupId ?? '').trim()
+    : '';
   const candidates = pcDevices
     .filter((d) => {
       if (!d.uid || d.uid === excludedPcUid) return false;
-      if (!d.isPhysical) return false;
-      const transport = (d.transport ?? '').trim().toLowerCase();
-      if (RESTRICTED_PC_APP_MIC_TRANSPORTS.has(transport)) return false;
-      if (transport === 'builtin' && d.clamshellClosed === true) return false;
-      return true;
+      return isSafePhysicalPcAppMic(d);
     })
     .sort((a, b) => Number(Boolean(b.isDefault)) - Number(Boolean(a.isDefault)));
   for (const candidate of candidates) {
-    const matched = matchPcAppMicDeviceId(candidate.uid, pcDevices, mediaDevicesList);
-    if (!matched || matched === excludedBrowserDeviceId) continue;
-    if (isMicDeviceUnhealthy(matched)) continue;
-    return matched;
+    const matched = matchPcAppMicDeviceDetailed(
+      candidate.uid,
+      pcDevices,
+      mediaDevicesList,
+      {
+        excludedBrowserDeviceId,
+        excludedGroupId: excludedDefaultGroupId,
+      },
+    );
+    if (matched.status !== 'matched') continue;
+    const deviceId = matched.deviceId;
+    if (!deviceId || deviceId === excludedBrowserDeviceId) continue;
+    if (isMicDeviceUnhealthy(deviceId)) continue;
+    return deviceId;
   }
   return undefined;
 }
@@ -1629,14 +1726,20 @@ type PcAppMicMatchResult =
 
 function matchPcAppMicDeviceDetailed(
   selectedUid: string | null | undefined,
-  pcDevices: ReadonlyArray<{ uid: string; name: string }>,
-  mediaDevicesList: ReadonlyArray<Pick<MediaDeviceInfo, 'kind' | 'deviceId' | 'label'>>,
+  pcDevices: ReadonlyArray<PcAppMicDeviceInfo>,
+  mediaDevicesList: ReadonlyArray<BrowserMicDeviceInfo>,
+  options?: { excludedBrowserDeviceId?: string; excludedGroupId?: string },
 ): PcAppMicMatchResult {
   const trimmed = typeof selectedUid === 'string' ? selectedUid.trim() : '';
   if (!trimmed || trimmed === 'auto') return { status: 'unmatched' };
   const matchedPc = pcDevices.find((d) => d.uid === trimmed);
   const targetName = (matchedPc?.name ?? trimmed).trim().toLowerCase();
   if (!targetName) return { status: 'unmatched' };
+  const defaultInput = mediaDevicesList.find(
+    (d) =>
+      d.kind === 'audioinput'
+      && d.deviceId === 'default',
+  );
   const inputs = mediaDevicesList.filter(
     (d) =>
       d.kind === 'audioinput'
@@ -1646,39 +1749,111 @@ function matchPcAppMicDeviceDetailed(
       && d.deviceId !== 'default',
   );
   if (inputs.length === 0) return { status: 'unmatched' };
-  // Multiple distinct CoreAudio UIDs sharing the same display name cannot be disambiguated by Chromium labels alone.
-  const sameNamePcCount = matchedPc
-    ? pcDevices.filter((d) => d.name.trim().toLowerCase() === targetName).length
-    : 1;
-  const exactMatches = inputs.filter((d) => (d.label ?? '').trim().toLowerCase() === targetName);
-  if (exactMatches.length > 0) {
-    if (sameNamePcCount > 1 || exactMatches.length > 1) return { status: 'ambiguous' };
-    return { status: 'matched', deviceId: exactMatches[0]!.deviceId };
+  const sameNamePcDevices = matchedPc
+    ? pcDevices.filter((d) => d.name.trim().toLowerCase() === targetName)
+    : [];
+  const sameNamePcCount = matchedPc ? sameNamePcDevices.length : 1;
+  const matchedCandidates = collectPcAppMicCandidates(targetName, inputs);
+  if (matchedCandidates.length === 0) return { status: 'unmatched' };
+
+  const isExactSingle = sameNamePcCount === 1
+    && matchedCandidates.length === 1
+    && (matchedCandidates[0]!.label ?? '').trim().toLowerCase() === targetName;
+  if (isExactSingle) {
+    return { status: 'matched', deviceId: matchedCandidates[0]!.deviceId };
   }
-  const partialMatches = inputs.filter((d) => {
-    const label = (d.label ?? '').trim().toLowerCase();
-    return label.length > 0 && (label.includes(targetName) || targetName.includes(label));
+
+  if (sameNamePcCount === 1 && matchedCandidates.length === 1) {
+    const candidate = matchedCandidates[0]!;
+    const candidateLabel = (candidate.label ?? '').trim().toLowerCase();
+    // Reverse ownership check against ALL native devices (including Continuity/AirPlay/Virtual):
+    // never let a physical device's substring match steal a browser label owned by another UID.
+    if (matchedPc) {
+      const exactOwners = pcDevices.filter((d) => d.name.trim().toLowerCase() === candidateLabel);
+      if (exactOwners.some((d) => d.uid !== trimmed)) {
+        return { status: 'unmatched' };
+      }
+      const partialOwners = pcDevices.filter((d) => {
+        const name = d.name.trim().toLowerCase();
+        return name.length > 0 && (candidateLabel.includes(name) || name.includes(candidateLabel));
+      });
+      if (partialOwners.some((d) => d.uid !== trimmed)) {
+        return { status: 'ambiguous' };
+      }
+    }
+    return { status: 'matched', deviceId: candidate.deviceId };
+  }
+
+  // Multiple same-name CoreAudio UIDs or multiple matching browser entries:
+  // Check 1: Fail closed if ANY same-name native device is restricted, non-physical,
+  // or a clamshell-closed built-in mic, or if any candidate label belongs to another device name.
+  if (matchedPc && sameNamePcDevices.some(isRestrictedOrClosedPcAppMic)) {
+    return { status: 'ambiguous' };
+  }
+  const hasForeignCandidate = matchedPc && matchedCandidates.some((c) =>
+    doesLabelBelongToOtherPcDeviceName(c.label ?? '', targetName, pcDevices));
+  if (hasForeignCandidate) {
+    return { status: 'ambiguous' };
+  }
+
+  const excludedId = options?.excludedBrowserDeviceId ?? '';
+  const excludedGroupId = (options?.excludedGroupId ?? '').trim();
+  const eligibleCandidates = matchedCandidates.filter((c) => {
+    if (excludedId && c.deviceId === excludedId) return false;
+    if (excludedGroupId && (c.groupId ?? '').trim() === excludedGroupId) return false;
+    return true;
   });
-  if (partialMatches.length === 0) return { status: 'unmatched' };
-  if (sameNamePcCount > 1 || partialMatches.length > 1) return { status: 'ambiguous' };
-  const candidate = partialMatches[0]!;
-  const candidateLabel = (candidate.label ?? '').trim().toLowerCase();
-  // Reverse ownership check against ALL native devices (including Continuity/AirPlay/Virtual):
-  // never let a physical device's substring match steal a browser label owned by another UID.
-  if (matchedPc) {
-    const exactOwners = pcDevices.filter((d) => d.name.trim().toLowerCase() === candidateLabel);
-    if (exactOwners.some((d) => d.uid !== trimmed)) {
-      return { status: 'unmatched' };
+
+  // Check 2: Disambiguate using OS default flag + Chromium's 'default' entry / groupId.
+  const defaultMatchesTarget = doesDefaultInputMatchTarget(defaultInput, targetName, pcDevices);
+  const defaultGroupId = (defaultInput?.groupId ?? '').trim();
+  if (matchedPc?.isDefault === true && defaultMatchesTarget) {
+    if (defaultGroupId.length > 0) {
+      const groupMatches = eligibleCandidates.filter(
+        (c) => (c.groupId ?? '').trim() === defaultGroupId,
+      );
+      if (groupMatches.length === 1) {
+        return { status: 'matched', deviceId: groupMatches[0]!.deviceId };
+      }
     }
-    const partialOwners = pcDevices.filter((d) => {
-      const name = d.name.trim().toLowerCase();
-      return name.length > 0 && (candidateLabel.includes(name) || name.includes(candidateLabel));
-    });
-    if (partialOwners.some((d) => d.uid !== trimmed)) {
-      return { status: 'ambiguous' };
+    if (defaultInput && (!excludedId || excludedId !== 'default') && !excludedGroupId) {
+      return { status: 'matched', deviceId: 'default' };
     }
   }
-  return { status: 'matched', deviceId: candidate.deviceId };
+  if (
+    matchedPc?.isDefault === false
+    && sameNamePcDevices.filter((d) => d.isDefault === true).length === 1
+    && matchedCandidates.length === 2
+    && defaultMatchesTarget
+    && defaultGroupId.length > 0
+  ) {
+    const defaultGroupMatches = matchedCandidates.filter(
+      (c) => (c.groupId ?? '').trim() === defaultGroupId,
+    );
+    if (defaultGroupMatches.length === 1) {
+      const other = matchedCandidates.find(
+        (c) => (c.groupId ?? '').trim() !== defaultGroupId,
+      );
+      if (other && (!excludedId || other.deviceId !== excludedId)) {
+        return { status: 'matched', deviceId: other.deviceId };
+      }
+    }
+  }
+
+  // Check 3: Safe identical-physical-mic fallback when EVERY same-name native device
+  // is explicitly verified safe and physical (never Continuity/AirPlay/Virtual/clamshell-closed).
+  if (
+    matchedPc
+    && sameNamePcDevices.length > 1
+    && sameNamePcDevices.every(isSafePhysicalPcAppMic)
+  ) {
+    const healthy = eligibleCandidates.find((c) => !isMicDeviceUnhealthy(c.deviceId));
+    if (healthy) {
+      return { status: 'matched', deviceId: healthy.deviceId };
+    }
+  }
+
+  return { status: 'ambiguous' };
 }
 
 async function acquireStalledMicFallbackStream(
@@ -1729,8 +1904,8 @@ async function acquireStalledMicFallbackStream(
 
 export function matchPcAppMicDeviceId(
   selectedUid: string | null | undefined,
-  pcDevices: ReadonlyArray<{ uid: string; name: string }>,
-  mediaDevicesList: ReadonlyArray<Pick<MediaDeviceInfo, 'kind' | 'deviceId' | 'label'>>,
+  pcDevices: ReadonlyArray<PcAppMicDeviceInfo>,
+  mediaDevicesList: ReadonlyArray<BrowserMicDeviceInfo>,
 ): string | undefined {
   const res = matchPcAppMicDeviceDetailed(selectedUid, pcDevices, mediaDevicesList);
   return res.status === 'matched' ? res.deviceId : undefined;

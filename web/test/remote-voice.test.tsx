@@ -12950,16 +12950,18 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
     }
   });
 
-  it('counterexamples (tsk_3ac6311678 Round 3): fails closed on unknown selection/reject/timeout/pending-write, rejects ambiguous same-name LG devices, and skips direct getUserMedia after cancel during resolution', async () => {
+  it('counterexamples (tsk_3ac6311678 Round 3): fails closed on unknown selection/reject/timeout/pending-write, rejects ambiguous unverified same-name LG devices, and skips direct getUserMedia after cancel during resolution', async () => {
     vi.useFakeTimers();
     const fake = setupFakeWebAudio({ sampleRate: 16_000 });
     Object.defineProperty(navigator, 'userAgent', {
       configurable: true,
       value: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
     });
+    // Without verified isPhysical metadata and without a Chromium 'default' entry,
+    // duplicate same-name LG CoreAudio UIDs stay fail-closed as ambiguous.
     const twoLgPc = [
-      { uid: 'uid-lg-1', name: 'LG UltraFine Display Audio', transport: 'usb', isDefault: true, isPhysical: true },
-      { uid: 'uid-lg-2', name: 'LG UltraFine Display Audio', transport: 'usb', isDefault: false, isPhysical: true },
+      { uid: 'uid-lg-1', name: 'LG UltraFine Display Audio', transport: 'usb', isDefault: true },
+      { uid: 'uid-lg-2', name: 'LG UltraFine Display Audio', transport: 'usb', isDefault: false },
       { uid: 'uid-iphone', name: 'KOCA iPhone 16 Microphone', transport: 'continuity', isDefault: false, isPhysical: false },
     ];
     const twoLgBrowser = [
@@ -12968,10 +12970,10 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       { kind: 'audioinput' as const, deviceId: 'iphone-cc', label: 'KOCA iPhone 16 Microphone' },
     ];
     try {
-      // 1. Two same-name LGs cannot be disambiguated by Chromium label -> matchPcAppMicDeviceId returns undefined for both.
+      // 1. Two same-name LGs without verified physical metadata or default entry -> undefined for both.
       expect(matchPcAppMicDeviceId('uid-lg-1', twoLgPc, twoLgBrowser)).toBeUndefined();
       expect(matchPcAppMicDeviceId('uid-lg-2', twoLgPc, twoLgBrowser)).toBeUndefined();
-      // Even when only 1 browser device exists, 2 distinct CoreAudio UIDs with the same name remain ambiguous.
+      // Even when only 1 browser device exists, 2 unverified same-name UIDs remain ambiguous.
       expect(matchPcAppMicDeviceId('uid-lg-1', twoLgPc, [twoLgBrowser[0]!])).toBeUndefined();
 
       // 2. Ambiguous dual LG with no unique physical fallback -> mic_ambiguous:<uid>, zero getUserMedia calls.
