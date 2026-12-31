@@ -2948,6 +2948,8 @@ export async function startHookServer(
           ...(typeof body.slotId === 'string' ? { slotId: body.slotId } : {}),
           ...(typeof body.subSessionName === 'string' ? { subSessionName: body.subSessionName } : {}),
           ...(typeof body.roleLabel === 'string' ? { roleLabel: body.roleLabel } : {}),
+          ...(typeof body.roleGuidance === 'string' ? { roleGuidance: body.roleGuidance } : {}),
+          ...(typeof body.sharedIdentity === 'string' ? { sharedIdentity: body.sharedIdentity } : {}),
           ...(body.driftWatchdogMode !== undefined
             ? { driftWatchdogMode: body.driftWatchdogMode as import('../../shared/advisory-council.js').AdvisoryDriftWatchdogMode }
             : {}),

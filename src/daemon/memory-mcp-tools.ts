@@ -102,6 +102,8 @@ import {
 import {
   ADVISORY_COUNCIL_ACTIONS,
   ADVISORY_COUNCIL_ANCHOR_MAX_CHARS,
+  ADVISORY_COUNCIL_INDIVIDUAL_IDENTITY_MAX_CHARS,
+  ADVISORY_COUNCIL_SHARED_IDENTITY_MAX_CHARS,
   ADVISORY_COUNCIL_MAX_ADVISORS,
   ADVISORY_COUNCIL_MAX_TIMEOUT_SEC,
   ADVISORY_COUNCIL_MIN_TIMEOUT_SEC,
@@ -9385,7 +9387,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
           if (!deps.manageAdvisoryCouncil) {
             return error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, 'Advisory Council management is unavailable on this daemon');
           }
-          const args = pickAllowedMcpArgs(input, ['action', 'templateId', 'slots', 'slotId', 'subSessionName', 'roleLabel', 'driftWatchdogMode']);
+          const args = pickAllowedMcpArgs(input, ['action', 'templateId', 'slots', 'slotId', 'subSessionName', 'roleLabel', 'roleGuidance', 'sharedIdentity', 'driftWatchdogMode']);
           const normalized = normalizeAdvisoryCouncilMcpInput(args);
           if (!normalized.ok) {
             return error(MCP_ERROR_REASONS.VALIDATION_FAILED, normalized.message);
@@ -10230,6 +10232,8 @@ const schemas = {
     slotId: z.string().min(1).max(48).optional(),
     subSessionName: z.string().min(1).max(160).optional(),
     roleLabel: z.string().min(1).max(64).optional(),
+    roleGuidance: z.string().max(ADVISORY_COUNCIL_INDIVIDUAL_IDENTITY_MAX_CHARS).optional(),
+    sharedIdentity: z.string().max(ADVISORY_COUNCIL_SHARED_IDENTITY_MAX_CHARS).optional(),
     driftWatchdogMode: z.enum(ADVISORY_DRIFT_WATCHDOG_MODE_LIST as [string, ...string[]]).optional(),
   }),
 } as const;

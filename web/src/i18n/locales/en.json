@@ -9119,6 +9119,23 @@
       "errorMaxReached": "Advisory Council has reached the limit of {{max}} advisors.",
       "errorInvalidSubSession": "Only active sub-sessions belonging to this main session can join Advisory Council.",
       "errorGeneric": "Advisory Council operation failed."
+    },
+    "identity": {
+      "sharedTitle": "Shared Council Identity",
+      "sharedHelp": "Applies to every advisor in this council (created and adopted). Each advisor's individual identity overrides conflicts.",
+      "sharedPlaceholder": "Enter rules, context, or review standards shared by all advisors...",
+      "saveShared": "Save Shared",
+      "clear": "Clear",
+      "configuredBadge": "{{count}} chars",
+      "unsetBadge": "Not set",
+      "sharedSavedNotice": "Shared council identity saved and propagated to all advisors.",
+      "sharedClearedNotice": "Shared council identity cleared from all advisors.",
+      "individualToggle": "{{name}} · Individual Identity",
+      "individualHelp": "Applies only to this advisor without overwriting the shared council identity or other advisors.",
+      "individualPlaceholder": "Enter role-specific focus or instructions for this advisor...",
+      "saveIndividual": "Save Individual",
+      "individualSavedNotice": "Updated individual identity for {{name}}.",
+      "saveFailed": "Could not update council identity. Please try again."
     }
   }
 }

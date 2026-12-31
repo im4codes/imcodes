@@ -13,6 +13,25 @@ import {
   type AdvisoryDriftWatchdogMode,
   type EffectiveDriftWatchdogState,
 } from './advisory-council-drift.js';
+import {
+  ADVISORY_COUNCIL_INDIVIDUAL_IDENTITY_MAX_CHARS,
+  sanitizeCouncilSharedIdentity,
+} from './advisory-council-identity.js';
+
+export {
+  ADVISORY_COUNCIL_INDIVIDUAL_IDENTITY_MAX_CHARS,
+  ADVISORY_COUNCIL_SHARED_IDENTITY_MAX_CHARS,
+  IMCODES_ADVISOR_INDIVIDUAL_IDENTITY_END,
+  IMCODES_ADVISOR_INDIVIDUAL_IDENTITY_START,
+  IMCODES_COUNCIL_SHARED_IDENTITY_END,
+  IMCODES_COUNCIL_SHARED_IDENTITY_START,
+  composeAdvisorSessionIdentity,
+  extractAdvisorIndividualIdentity,
+  extractCouncilSharedIdentity,
+  sanitizeAdvisorIndividualIdentity,
+  sanitizeCouncilSharedIdentity,
+  stripCouncilSharedIdentityBlock,
+} from './advisory-council-identity.js';
 
 export {
   ADVISORY_COUNCIL_DRIFT_TIMELINE_EVENT,
@@ -58,7 +77,7 @@ export const ADVISORY_COUNCIL_ANCHOR_MAX_CHARS = 4000 as const;
 export const ADVISORY_COUNCIL_STANCE_MAX_CHARS = 120 as const;
 export const ADVISORY_COUNCIL_ROLE_KEY_MAX_CHARS = 48 as const;
 export const ADVISORY_COUNCIL_LABEL_MAX_CHARS = 64 as const;
-export const ADVISORY_COUNCIL_GUIDANCE_MAX_CHARS = 800 as const;
+export const ADVISORY_COUNCIL_GUIDANCE_MAX_CHARS = ADVISORY_COUNCIL_INDIVIDUAL_IDENTITY_MAX_CHARS;
 
 export const ADVISORY_COUNCIL_TRANSPORT_CONFIG_KEY = 'advisoryCouncil' as const;
 export const ADVISORY_ADVISOR_TRANSPORT_CONFIG_KEY = 'advisor' as const;
@@ -102,6 +121,7 @@ export const ADVISORY_COUNCIL_ACTION = Object.freeze({
   REMOVE_SLOT: 'remove_slot',
   ADOPT_SUBSESSION: 'adopt_subsession',
   DETACH_SLOT: 'detach_slot',
+  UPDATE_IDENTITIES: 'update_identities',
 } as const);
 export type AdvisoryCouncilAction =
   (typeof ADVISORY_COUNCIL_ACTION)[keyof typeof ADVISORY_COUNCIL_ACTION];
@@ -114,6 +134,7 @@ export const ADVISORY_COUNCIL_ACTIONS = Object.freeze([
   ADVISORY_COUNCIL_ACTION.REMOVE_SLOT,
   ADVISORY_COUNCIL_ACTION.ADOPT_SUBSESSION,
   ADVISORY_COUNCIL_ACTION.DETACH_SLOT,
+  ADVISORY_COUNCIL_ACTION.UPDATE_IDENTITIES,
 ] as const);
 
 export const ADVISORY_COUNCIL_ERRORS = Object.freeze({
@@ -170,6 +191,7 @@ export interface AdoptableSubSessionDto {
 export interface AdvisoryCouncilConfig {
   templateId: string | null;
   slots: AdvisoryCouncilSlotConfig[];
+  sharedIdentity?: string;
   defaultVisibility?: AdvisoryCouncilVoteVisibility;
   timeoutSec?: number;
   driftWatchdogMode?: AdvisoryDriftWatchdogMode;
@@ -622,9 +644,13 @@ export function normalizeAdvisoryCouncilConfig(raw: unknown): AdvisoryCouncilCon
   )
     ? (rawEffective as EffectiveDriftWatchdogState)
     : undefined;
+  const rawShared = obj.sharedIdentity !== undefined && obj.sharedIdentity !== null
+    ? sanitizeCouncilSharedIdentity(obj.sharedIdentity)
+    : null;
   return {
     templateId,
     slots: slotsRes.slots,
+    ...(rawShared && rawShared.ok && rawShared.value ? { sharedIdentity: rawShared.value } : {}),
     ...(hasVisibility ? { defaultVisibility: obj.defaultVisibility as AdvisoryCouncilVoteVisibility } : {}),
     ...(timeoutCheck && timeoutCheck.ok ? { timeoutSec: timeoutCheck.timeoutSec } : {}),
     ...(hasDriftMode ? { driftWatchdogMode: obj.driftWatchdogMode as AdvisoryDriftWatchdogMode } : {}),

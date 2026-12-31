@@ -26,6 +26,7 @@ import {
   ADVISORY_COUNCIL_WIRE_MSG,
   ADVISORY_DRIFT_WATCHDOG_DEFAULT_MODE,
   buildAdvisorRoleIdentity,
+  composeAdvisorSessionIdentity,
   getAdvisorMetadataFromSession,
   getAdvisoryCouncilConfigFromSession,
   getAdvisoryCouncilTemplateById,
@@ -36,6 +37,7 @@ import {
   resolveAdvisoryCouncilDriftWatchdogMode,
   resolveAdvisoryCouncilTimeoutSec,
   resolveDriftWatchdogEffectiveState,
+  sanitizeCouncilSharedIdentity,
   selectHeterogeneousAdvisorModels,
   validateAdvisoryCouncilSlotsInput,
   type AdoptableSubSessionDto,
@@ -63,6 +65,10 @@ import {
   isSessionOrgBound,
   type AdvisoryCouncilDriftWatchdog,
 } from './advisory-council-drift-watchdog.js';
+import {
+  defaultRefreshSessionIdentity,
+  updateAdvisoryCouncilIdentitiesUnlocked,
+} from './advisory-council-identities.js';
 import { SESSION_IDENTITY_SCOPES, sessionIdentitySessionKey } from '../../shared/session-identity.js';
 import { persistSessionRecord } from '../agent/session-manager.js';
 import { getSession, listSessions, upsertSession, type SessionRecord } from '../store/session-store.js';
@@ -71,6 +77,7 @@ import { getActiveServerLink, type ActiveServerLink } from './active-server-link
 import {
   getLocalSessionIdentityProfileStrict,
   putLocalSessionIdentityProfile,
+  removeLocalSessionIdentityProfile,
 } from './session-identity-local-store.js';
 import { createSubSessionFromMcp, type CreateSubSessionFromMcpDeps } from './subsession-mcp-create.js';
 import { stopSubSession } from './subsession-manager.js';
@@ -85,6 +92,7 @@ export interface AdvisoryCouncilManageInput {
   roleKey?: string;
   stance?: string;
   roleGuidance?: string;
+  sharedIdentity?: string;
   driftWatchdogMode?: AdvisoryDriftWatchdogMode;
 }
 
@@ -124,6 +132,11 @@ export interface AdvisoryCouncilProvisionDeps {
     content: string;
     source: 'mcp';
   }) => Promise<unknown>;
+  removeIdentity?: (
+    scope: typeof SESSION_IDENTITY_SCOPES.SESSION,
+    scopeKey: string,
+  ) => Promise<boolean>;
+  refreshSessionIdentity?: (sessionName: string) => Promise<void>;
   createSubSession?: typeof createSubSessionFromMcp;
   createSubSessionDeps?: CreateSubSessionFromMcpDeps;
   stopSubSession?: (sessionName: string, link: unknown) => Promise<{ ok: boolean; message?: string }>;
@@ -418,6 +431,7 @@ async function applyAdvisoryCouncilConfigUnlocked(
   input: {
     templateId?: string | null;
     slots?: AdvisoryCouncilSlotConfig[];
+    sharedIdentity?: string;
     defaultVisibility?: AdvisoryCouncilVoteVisibility;
     timeoutSec?: number;
     driftWatchdogMode?: AdvisoryDriftWatchdogMode;
@@ -430,6 +444,8 @@ async function applyAdvisoryCouncilConfigUnlocked(
   const persistFn = deps.persistSession ?? persistSessionRecord;
   const getIdentityFn = deps.getIdentity ?? getLocalSessionIdentityProfileStrict;
   const putIdentityFn = deps.putIdentity ?? putLocalSessionIdentityProfile;
+  const removeIdentityFn = deps.removeIdentity ?? ((scope, scopeKey) => removeLocalSessionIdentityProfile(scope, scopeKey));
+  const refreshFn = deps.refreshSessionIdentity ?? defaultRefreshSessionIdentity;
   const createFn = deps.createSubSession ?? createSubSessionFromMcp;
   const stopFn = deps.stopSubSession ?? (async (name: string, link: unknown) => {
     const res = await stopSubSession(name, link as Parameters<typeof stopSubSession>[1]);
@@ -445,6 +461,20 @@ async function applyAdvisoryCouncilConfigUnlocked(
   const brain = auth.brain;
 
   const prevConfig = getAdvisoryCouncilConfigFromSession(lookup(brain.name) ?? brain);
+
+  let effectiveSharedIdentity: string | undefined = prevConfig?.sharedIdentity;
+  if (input.sharedIdentity !== undefined) {
+    const sharedRes = sanitizeCouncilSharedIdentity(input.sharedIdentity);
+    if (!sharedRes.ok) {
+      return {
+        ok: false,
+        error: ADVISORY_COUNCIL_ERRORS.INVALID_REQUEST,
+        message: sharedRes.message,
+      };
+    }
+    effectiveSharedIdentity = sharedRes.value;
+  }
+  const sharedIdentityChanged = (effectiveSharedIdentity ?? undefined) !== (prevConfig?.sharedIdentity ?? undefined);
 
   let effectiveVisibility: AdvisoryCouncilVoteVisibility =
     prevConfig?.defaultVisibility ?? ADVISORY_COUNCIL_DEFAULT_VISIBILITY;
@@ -522,14 +552,19 @@ async function applyAdvisoryCouncilConfigUnlocked(
       stance: r.stance,
       roleGuidance: r.roleGuidance,
     }));
-  } else if (input.defaultVisibility !== undefined || input.timeoutSec !== undefined || input.driftWatchdogMode !== undefined) {
+  } else if (
+    input.sharedIdentity !== undefined
+    || input.defaultVisibility !== undefined
+    || input.timeoutSec !== undefined
+    || input.driftWatchdogMode !== undefined
+  ) {
     templateId = prevConfig?.templateId ?? null;
     desiredSlots = prevConfig?.slots ?? [];
   } else {
     return {
       ok: false,
       error: ADVISORY_COUNCIL_ERRORS.INVALID_REQUEST,
-      message: 'Either templateId, slots (0-5 entries), defaultVisibility, timeoutSec, or driftWatchdogMode is required',
+      message: 'Either templateId, slots (0-5 entries), sharedIdentity, defaultVisibility, timeoutSec, or driftWatchdogMode is required',
     };
   }
 
@@ -602,6 +637,7 @@ async function applyAdvisoryCouncilConfigUnlocked(
     const convergedConfig: AdvisoryCouncilConfig = {
       templateId: survivingSlots.length > 0 ? templateHint : null,
       slots: survivingSlots,
+      ...(effectiveSharedIdentity ? { sharedIdentity: effectiveSharedIdentity } : {}),
       defaultVisibility: effectiveVisibility,
       timeoutSec: effectiveTimeoutSec,
       driftWatchdogMode: effectiveDriftMode,
@@ -705,13 +741,17 @@ async function applyAdvisoryCouncilConfigUnlocked(
 
   for (const slot of desiredSlots) {
     const reused = matchedBySlot.get(slot.slotId);
-    const identity = buildAdvisorRoleIdentity({
+    const roleIndividualIdentity = buildAdvisorRoleIdentity({
       roleLabel: slot.roleLabel,
       roleKey: slot.roleKey,
       stance: slot.stance,
       roleGuidance: slot.roleGuidance,
       parentBrainSession: brain.name,
       templateId,
+    });
+    const identity = composeAdvisorSessionIdentity({
+      sharedIdentity: effectiveSharedIdentity,
+      individualIdentity: roleIndividualIdentity,
     });
 
     if (reused) {
@@ -726,10 +766,10 @@ async function applyAdvisoryCouncilConfigUnlocked(
         || (prevMeta?.templateId ?? null) !== templateId;
       const guidanceChanged = (slot.roleGuidance ?? undefined) !== (prevSlot?.roleGuidance ?? undefined);
       // Never overwrite an adopted sub-session's custom identity unless explicit new roleGuidance
-      // is provided; never rewrite any reused advisor's identity on unrelated config updates.
+      // is provided; refreshing sharedIdentity alone always preserves existing individual text.
       const shouldSyncIdentity = isAdopted
-        ? Boolean(slot.roleGuidance && guidanceChanged)
-        : (roleChanged || guidanceChanged);
+        ? (sharedIdentityChanged || Boolean(slot.roleGuidance && guidanceChanged))
+        : (roleChanged || guidanceChanged || sharedIdentityChanged);
 
       let identityChanged = false;
       if (shouldSyncIdentity) {
@@ -743,21 +783,35 @@ async function applyAdvisoryCouncilConfigUnlocked(
             templateId,
           );
         }
-        identityChanged = (existingIdentity?.content ?? null) !== identity;
+        const replaceIndividual = isAdopted
+          ? Boolean(slot.roleGuidance && guidanceChanged)
+          : (roleChanged || guidanceChanged);
+        const nextContent = replaceIndividual
+          ? identity
+          : composeAdvisorSessionIdentity({
+              sharedIdentity: effectiveSharedIdentity,
+              existingContent: existingIdentity?.content ?? '',
+            });
+        identityChanged = nextContent !== (existingIdentity?.content ?? '');
         if (identityChanged) {
           try {
-            await putIdentityFn({
-              scope: SESSION_IDENTITY_SCOPES.SESSION,
-              scopeKey,
-              content: identity,
-              source: 'mcp',
-            });
+            if (nextContent) {
+              await putIdentityFn({
+                scope: SESSION_IDENTITY_SCOPES.SESSION,
+                scopeKey,
+                content: nextContent,
+                source: 'mcp',
+              });
+            } else {
+              await removeIdentityFn(SESSION_IDENTITY_SCOPES.SESSION, scopeKey);
+            }
           } catch (err) {
             return persistConvergedCouncilState(
               `Failed to update identity for reused advisor slot "${slot.slotId}": ${err instanceof Error ? err.message : String(err)}`,
               templateId,
             );
           }
+          await refreshFn(reused.name).catch(() => undefined);
         }
       }
 
@@ -876,6 +930,7 @@ async function applyAdvisoryCouncilConfigUnlocked(
   const nextConfig: AdvisoryCouncilConfig = {
     templateId,
     slots: finalSlots,
+    ...(effectiveSharedIdentity ? { sharedIdentity: effectiveSharedIdentity } : {}),
     defaultVisibility: effectiveVisibility,
     timeoutSec: effectiveTimeoutSec,
     driftWatchdogMode: effectiveDriftMode,
@@ -914,6 +969,7 @@ export async function applyAdvisoryCouncilConfig(
   input: {
     templateId?: string | null;
     slots?: AdvisoryCouncilSlotConfig[];
+    sharedIdentity?: string;
     defaultVisibility?: AdvisoryCouncilVoteVisibility;
     timeoutSec?: number;
     driftWatchdogMode?: AdvisoryDriftWatchdogMode;
@@ -923,6 +979,20 @@ export async function applyAdvisoryCouncilConfig(
   const key = callerName.trim();
   if (!key) return applyAdvisoryCouncilConfigUnlocked(callerName, input, deps);
   return withBrainCouncilLock(key, () => applyAdvisoryCouncilConfigUnlocked(callerName, input, deps));
+}
+
+export async function updateAdvisoryCouncilIdentities(
+  callerName: string,
+  input: {
+    sharedIdentity?: string;
+    slotId?: string;
+    roleGuidance?: string;
+  },
+  deps: AdvisoryCouncilProvisionDeps = {},
+): Promise<AdvisoryCouncilManageResult> {
+  const key = callerName.trim();
+  if (!key) return updateAdvisoryCouncilIdentitiesUnlocked(callerName, input, deps, adoptHelpers);
+  return withBrainCouncilLock(key, () => updateAdvisoryCouncilIdentitiesUnlocked(callerName, input, deps, adoptHelpers));
 }
 
 export async function removeAdvisoryCouncilSlot(
@@ -978,6 +1048,7 @@ const adoptHelpers: AdvisoryCouncilAdoptHelpers = {
   saveSessionLocalAndSync,
   emitCouncilConfigSync,
   resolveServerId: defaultResolveServerId,
+  refreshSessionIdentity: defaultRefreshSessionIdentity,
 };
 
 export function listAdoptableSubSessions(
@@ -1034,6 +1105,7 @@ export async function executeAdvisoryCouncilManage(
         callerName,
         {
           templateId: input.templateId,
+          ...(input.sharedIdentity !== undefined ? { sharedIdentity: input.sharedIdentity } : {}),
           ...(input.driftWatchdogMode !== undefined ? { driftWatchdogMode: input.driftWatchdogMode } : {}),
         },
         deps,
@@ -1051,7 +1123,18 @@ export async function executeAdvisoryCouncilManage(
         {
           templateId: input.templateId ?? null,
           slots: input.slots,
+          ...(input.sharedIdentity !== undefined ? { sharedIdentity: input.sharedIdentity } : {}),
           ...(input.driftWatchdogMode !== undefined ? { driftWatchdogMode: input.driftWatchdogMode } : {}),
+        },
+        deps,
+      );
+    case ADVISORY_COUNCIL_ACTION.UPDATE_IDENTITIES:
+      return updateAdvisoryCouncilIdentities(
+        callerName,
+        {
+          ...(input.sharedIdentity !== undefined ? { sharedIdentity: input.sharedIdentity } : {}),
+          ...(input.slotId !== undefined ? { slotId: input.slotId } : {}),
+          ...(input.roleGuidance !== undefined ? { roleGuidance: input.roleGuidance } : {}),
         },
         deps,
       );
@@ -1100,7 +1183,8 @@ export async function handleAdvisoryCouncilWsApplyRequest(
     | 'remove_slot'
     | 'adopt_subsession'
     | 'detach_slot'
-    | 'list_adoptable';
+    | 'list_adoptable'
+    | 'update_identities';
   const link = (deps.getServerLink ?? (() => getActiveServerLink()))();
 
   // Suppress duplicate CONFIG_SYNC because APPLY_RESULT carries the single authoritative config update.
@@ -1109,6 +1193,16 @@ export async function handleAdvisoryCouncilWsApplyRequest(
   let result: AdvisoryCouncilManageResult;
   if (action === 'remove_slot') {
     result = await removeAdvisoryCouncilSlot(sessionName, typeof msg.slotId === 'string' ? msg.slotId : '', applyDeps);
+  } else if (action === 'update_identities') {
+    result = await updateAdvisoryCouncilIdentities(
+      sessionName,
+      {
+        ...(typeof msg.sharedIdentity === 'string' ? { sharedIdentity: msg.sharedIdentity } : {}),
+        ...(typeof msg.slotId === 'string' ? { slotId: msg.slotId } : {}),
+        ...(typeof msg.roleGuidance === 'string' ? { roleGuidance: msg.roleGuidance } : {}),
+      },
+      applyDeps,
+    );
   } else if (action === 'adopt_subsession') {
     result = await adoptSubSessionIntoCouncil(
       sessionName,
@@ -1116,6 +1210,7 @@ export async function handleAdvisoryCouncilWsApplyRequest(
         subSessionName: typeof msg.subSessionName === 'string' ? msg.subSessionName : '',
         ...(typeof msg.roleLabel === 'string' ? { roleLabel: msg.roleLabel } : {}),
         ...(typeof msg.slotId === 'string' ? { slotId: msg.slotId } : {}),
+        ...(typeof msg.roleGuidance === 'string' ? { roleGuidance: msg.roleGuidance } : {}),
       },
       applyDeps,
     );
@@ -1136,6 +1231,7 @@ export async function handleAdvisoryCouncilWsApplyRequest(
       {
         ...(msg.templateId !== undefined ? { templateId: typeof msg.templateId === 'string' ? msg.templateId : null } : {}),
         ...(Array.isArray(msg.slots) ? { slots: msg.slots as AdvisoryCouncilSlotConfig[] } : {}),
+        ...(typeof msg.sharedIdentity === 'string' ? { sharedIdentity: msg.sharedIdentity } : {}),
         ...(msg.defaultVisibility !== undefined ? { defaultVisibility: msg.defaultVisibility as AdvisoryCouncilVoteVisibility } : {}),
         ...(msg.timeoutSec !== undefined ? { timeoutSec: msg.timeoutSec as number } : {}),
         ...(msg.driftWatchdogMode !== undefined ? { driftWatchdogMode: msg.driftWatchdogMode as AdvisoryDriftWatchdogMode } : {}),

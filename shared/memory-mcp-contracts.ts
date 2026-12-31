@@ -2277,6 +2277,8 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
       templateId: stringSchema('Template id.'),
       slots: { type: 'array', description: `0-${ADVISORY_COUNCIL_MAX_ADVISORS} advisor slots.`, items: { type: 'object', additionalProperties: true } },
       slotId: stringSchema('Slot id to remove.'),
+      sharedIdentity: stringSchema('Shared council identity.'),
+      roleGuidance: stringSchema('Advisor individual identity.'),
     }, ['action']),
     outputSchema: objectSchema({
       status: stringSchema('ok.', { enum: ['ok'] }),

@@ -8,6 +8,8 @@ import {
   ADVISORY_COUNCIL_ERRORS,
   ADVISORY_COUNCIL_MAX_ADVISORS,
   resolveAdvisoryCouncilDriftWatchdogMode,
+  sanitizeAdvisorIndividualIdentity,
+  sanitizeCouncilSharedIdentity,
   type AdvisoryCouncilAction,
   type AdvisoryCouncilSlotConfig,
   type AdvisoryDriftWatchdogMode,
@@ -55,6 +57,25 @@ export function normalizeAdvisoryCouncilMcpInput(
     }
     driftWatchdogMode = modeRes.driftWatchdogMode;
   }
+  let sharedIdentity: string | undefined;
+  if (args.sharedIdentity !== undefined) {
+    const sharedRes = sanitizeCouncilSharedIdentity(args.sharedIdentity);
+    if (!sharedRes.ok) {
+      return { ok: false, message: sharedRes.message };
+    }
+    // Preserve empty string so daemon clears instead of treating it as omitted.
+    sharedIdentity = sharedRes.value ?? '';
+  }
+  const hasRawGuidance = Object.prototype.hasOwnProperty.call(args, 'roleGuidance')
+    && args.roleGuidance !== undefined;
+  let roleGuidance: string | undefined;
+  if (hasRawGuidance) {
+    const indRes = sanitizeAdvisorIndividualIdentity(args.roleGuidance);
+    if (!indRes.ok) {
+      return { ok: false, message: indRes.message };
+    }
+    roleGuidance = indRes.value ?? '';
+  }
   if (action === ADVISORY_COUNCIL_ACTION.APPLY_TEMPLATE && !templateId) {
     return { ok: false, message: 'templateId is required for action="apply_template"' };
   }
@@ -70,6 +91,12 @@ export function normalizeAdvisoryCouncilMcpInput(
   if (action === ADVISORY_COUNCIL_ACTION.DETACH_SLOT && !slotId && !subSessionName) {
     return { ok: false, message: 'slotId or subSessionName is required for action="detach_slot"' };
   }
+  if (action === ADVISORY_COUNCIL_ACTION.UPDATE_IDENTITIES && sharedIdentity === undefined && !slotId) {
+    return { ok: false, message: 'sharedIdentity or slotId is required for action="update_identities"' };
+  }
+  if (action === ADVISORY_COUNCIL_ACTION.UPDATE_IDENTITIES && slotId && roleGuidance === undefined) {
+    return { ok: false, message: 'roleGuidance is required when slotId is set for action="update_identities"' };
+  }
   return {
     ok: true,
     value: {
@@ -79,6 +106,8 @@ export function normalizeAdvisoryCouncilMcpInput(
       ...(slotId !== undefined ? { slotId } : {}),
       ...(subSessionName !== undefined ? { subSessionName } : {}),
       ...(roleLabel !== undefined ? { roleLabel } : {}),
+      ...(roleGuidance !== undefined ? { roleGuidance } : {}),
+      ...(sharedIdentity !== undefined ? { sharedIdentity } : {}),
       ...(driftWatchdogMode !== undefined ? { driftWatchdogMode } : {}),
     },
   };

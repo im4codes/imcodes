@@ -9119,6 +9119,23 @@
       "errorMaxReached": "參謀團已達 {{max}} 位上限。",
       "errorInvalidSubSession": "僅支援將此主工作階段下線上的子工作階段加入參謀團。",
       "errorGeneric": "參謀團操作失敗。"
+    },
+    "identity": {
+      "sharedTitle": "參謀團統一身分（全團共用）",
+      "sharedHelp": "自動套用至本參謀團全部參謀（含新建與加入的子工作階段）；發生衝突時以每位參謀的獨立身分為準。",
+      "sharedPlaceholder": "輸入所有參謀共用的規則、背景或評審標準...",
+      "saveShared": "儲存統一身分",
+      "clear": "清空",
+      "configuredBadge": "{{count}} 字",
+      "unsetBadge": "未設定",
+      "sharedSavedNotice": "已儲存統一身分並同步至全部參謀。",
+      "sharedClearedNotice": "已清空統一身分並自全部參謀移除。",
+      "individualToggle": "{{name}} · 獨立身分",
+      "individualHelp": "僅套用至該參謀本身，不會覆蓋參謀團統一身分或其他參謀。",
+      "individualPlaceholder": "輸入該參謀專屬的關注重點或指令...",
+      "saveIndividual": "儲存獨立身分",
+      "individualSavedNotice": "已更新「{{name}}」的獨立身分。",
+      "saveFailed": "更新參謀身分失敗，請重試。"
     }
   }
 }

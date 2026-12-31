@@ -9119,6 +9119,23 @@
       "errorMaxReached": "参謀団の上限（{{max}} 名）に達しています。",
       "errorInvalidSubSession": "このメインセッションのアクティブなサブセッションのみ追加できます。",
       "errorGeneric": "参謀団の操作に失敗しました。"
+    },
+    "identity": {
+      "sharedTitle": "参謀団の共通アイデンティティ",
+      "sharedHelp": "この参謀団のすべての参謀（新規作成・参加済み）に適用されます。競合時は各参謀の個別アイデンティティが優先されます。",
+      "sharedPlaceholder": "全参謀で共有するルール・背景・レビュー基準を入力...",
+      "saveShared": "共通を保存",
+      "clear": "クリア",
+      "configuredBadge": "{{count}} 文字",
+      "unsetBadge": "未設定",
+      "sharedSavedNotice": "共通アイデンティティを保存し、全参謀に反映しました。",
+      "sharedClearedNotice": "共通アイデンティティを全参謀から削除しました。",
+      "individualToggle": "{{name}} · 個別アイデンティティ",
+      "individualHelp": "この参謀のみに適用され、共通設定や他の参謀は上書きしません。",
+      "individualPlaceholder": "この参謀専用の観点や指示を入力...",
+      "saveIndividual": "個別を保存",
+      "individualSavedNotice": "「{{name}}」の個別アイデンティティを更新しました。",
+      "saveFailed": "アイデンティティの更新に失敗しました。もう一度お試しください。"
     }
   }
 }

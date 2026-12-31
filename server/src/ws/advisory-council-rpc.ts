@@ -23,7 +23,8 @@ export type AdvisoryCouncilRpcAction =
   | 'remove_slot'
   | 'adopt_subsession'
   | 'detach_slot'
-  | 'list_adoptable';
+  | 'list_adoptable'
+  | 'update_identities';
 
 export interface AdvisoryCouncilRpcOutcome {
   ok: boolean;
@@ -60,6 +61,8 @@ export function registerPendingAdvisoryCouncilRpc(params: {
   slotId?: string;
   subSessionName?: string;
   roleLabel?: string;
+  roleGuidance?: string;
+  sharedIdentity?: string;
   defaultVisibility?: AdvisoryCouncilVoteVisibility;
   timeoutSec?: number;
   driftWatchdogMode?: AdvisoryDriftWatchdogMode;
@@ -76,6 +79,8 @@ export function registerPendingAdvisoryCouncilRpc(params: {
     ...(params.slotId !== undefined ? { slotId: params.slotId } : {}),
     ...(params.subSessionName !== undefined ? { subSessionName: params.subSessionName } : {}),
     ...(params.roleLabel !== undefined ? { roleLabel: params.roleLabel } : {}),
+    ...(params.roleGuidance !== undefined ? { roleGuidance: params.roleGuidance } : {}),
+    ...(params.sharedIdentity !== undefined ? { sharedIdentity: params.sharedIdentity } : {}),
     ...(params.defaultVisibility !== undefined ? { defaultVisibility: params.defaultVisibility } : {}),
     ...(params.timeoutSec !== undefined ? { timeoutSec: params.timeoutSec } : {}),
     ...(params.driftWatchdogMode !== undefined ? { driftWatchdogMode: params.driftWatchdogMode } : {}),

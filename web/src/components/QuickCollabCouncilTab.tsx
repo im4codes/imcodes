@@ -29,6 +29,7 @@ import {
 } from '../api/advisory-council.js';
 import type { AdvisoryCouncilPickerMember } from '../hooks/useAdvisoryCouncilMentions.js';
 import type { WsClient } from '../ws-client.js';
+import { AdvisoryCouncilIdentityEditor } from './AdvisoryCouncilIdentityEditor.js';
 
 export interface CouncilIdentityTarget {
   sessionName: string;
@@ -387,6 +388,19 @@ export function QuickCollabCouncilTab({
           </div>
         )}
       </section>
+
+      {/* Two-layer Council Shared Identity & Per-Advisor Individual Identity */}
+      <AdvisoryCouncilIdentityEditor
+        serverId={hostServerId}
+        sessionName={hostSessionKey}
+        relayOrigin={relayOrigin}
+        config={config}
+        disabled={busyKey !== null}
+        testIdPrefix="council-modal-identity-editor"
+        onConfigUpdated={(next) => {
+          onConfigUpdated(next);
+        }}
+      />
 
       {/* Adopt Existing Sub-sessions */}
       <section class="quick-collab-section">

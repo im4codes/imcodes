@@ -9119,6 +9119,23 @@
       "errorMaxReached": "El Consejo Asesor alcanzó el límite de {{max}} asesores.",
       "errorInvalidSubSession": "Solo se pueden incorporar subsesiones activas de esta sesión principal.",
       "errorGeneric": "La operación del Consejo Asesor falló."
+    },
+    "identity": {
+      "sharedTitle": "Identidad compartida del Consejo",
+      "sharedHelp": "Se aplica a todos los asesores de este consejo (creados e incorporados). La identidad individual prevalece en caso de conflicto.",
+      "sharedPlaceholder": "Escribe reglas, contexto o criterios compartidos por todos los asesores...",
+      "saveShared": "Guardar compartida",
+      "clear": "Limpiar",
+      "configuredBadge": "{{count}} car.",
+      "unsetBadge": "Sin definir",
+      "sharedSavedNotice": "Identidad compartida guardada y propagada a todos los asesores.",
+      "sharedClearedNotice": "Identidad compartida eliminada de todos los asesores.",
+      "individualToggle": "{{name}} · Identidad individual",
+      "individualHelp": "Solo afecta a este asesor sin sobrescribir la identidad compartida ni a otros asesores.",
+      "individualPlaceholder": "Escribe el enfoque o instrucciones específicas de este asesor...",
+      "saveIndividual": "Guardar individual",
+      "individualSavedNotice": "Identidad individual actualizada para {{name}}.",
+      "saveFailed": "No se pudo actualizar la identidad del consejo. Inténtalo de nuevo."
     }
   }
 }

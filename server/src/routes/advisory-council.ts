@@ -29,6 +29,8 @@ import {
   resolveAdvisoryCouncilDriftWatchdogMode,
   resolveAdvisoryCouncilTimeoutSec,
   resolveDriftWatchdogEffectiveState,
+  sanitizeAdvisorIndividualIdentity,
+  sanitizeCouncilSharedIdentity,
   validateAdvisoryCouncilSlotsInput,
   type AdvisoryCouncilConfig,
   type AdvisoryCouncilSlotConfig,
@@ -45,6 +47,8 @@ interface AdvisoryCouncilRpcParams {
   slotId?: string;
   subSessionName?: string;
   roleLabel?: string;
+  roleGuidance?: string;
+  sharedIdentity?: string;
   defaultVisibility?: AdvisoryCouncilVoteVisibility;
   timeoutSec?: number;
   driftWatchdogMode?: AdvisoryDriftWatchdogMode;
@@ -195,6 +199,8 @@ async function dispatchToDaemon(
       slotId: params.slotId,
       subSessionName: params.subSessionName,
       roleLabel: params.roleLabel,
+      roleGuidance: params.roleGuidance,
+      sharedIdentity: params.sharedIdentity,
       defaultVisibility: params.defaultVisibility,
       timeoutSec: params.timeoutSec,
       driftWatchdogMode: params.driftWatchdogMode,
@@ -336,9 +342,19 @@ advisoryCouncilRoutes.post('/apply', requireAuth(), async (c: Context<{ Bindings
 
   let templateId: string | null | undefined;
   let slots: AdvisoryCouncilSlotConfig[] | undefined;
+  let sharedIdentity: string | undefined;
   let defaultVisibility: AdvisoryCouncilVoteVisibility | undefined;
   let timeoutSec: number | undefined;
   let driftWatchdogMode: AdvisoryDriftWatchdogMode | undefined;
+
+  if (body?.sharedIdentity !== undefined) {
+    const sharedRes = sanitizeCouncilSharedIdentity(body.sharedIdentity);
+    if (!sharedRes.ok) {
+      return c.json({ error: ADVISORY_COUNCIL_ERRORS.INVALID_REQUEST, message: sharedRes.message }, 400);
+    }
+    // Pass empty string verbatim so the daemon distinguishes explicit clear from omit (preserve).
+    sharedIdentity = sharedRes.value ?? '';
+  }
 
   if (body?.defaultVisibility !== undefined) {
     const visRes = resolveAdvisoryCouncilDefaultVisibility(body.defaultVisibility);
@@ -396,9 +412,17 @@ advisoryCouncilRoutes.post('/apply', requireAuth(), async (c: Context<{ Bindings
       );
     }
     templateId = tpl.id;
-  } else if (defaultVisibility === undefined && timeoutSec === undefined && driftWatchdogMode === undefined) {
+  } else if (
+    sharedIdentity === undefined
+    && defaultVisibility === undefined
+    && timeoutSec === undefined
+    && driftWatchdogMode === undefined
+  ) {
     return c.json(
-      { error: ADVISORY_COUNCIL_ERRORS.INVALID_REQUEST, message: 'templateId, slots (0-5), defaultVisibility, timeoutSec, or driftWatchdogMode is required' },
+      {
+        error: ADVISORY_COUNCIL_ERRORS.INVALID_REQUEST,
+        message: 'templateId, slots (0-5), sharedIdentity, defaultVisibility, timeoutSec, or driftWatchdogMode is required',
+      },
       400,
     );
   }
@@ -408,6 +432,7 @@ advisoryCouncilRoutes.post('/apply', requireAuth(), async (c: Context<{ Bindings
     action: 'apply',
     ...(templateId !== undefined ? { templateId } : {}),
     ...(slots !== undefined ? { slots } : {}),
+    ...(sharedIdentity !== undefined ? { sharedIdentity } : {}),
     ...(defaultVisibility !== undefined ? { defaultVisibility } : {}),
     ...(timeoutSec !== undefined ? { timeoutSec } : {}),
     ...(driftWatchdogMode !== undefined ? { driftWatchdogMode } : {}),
@@ -448,6 +473,65 @@ advisoryCouncilRoutes.get('/adoptable-subsessions', requireAuth(), async (c: Con
   });
 });
 
+advisoryCouncilRoutes.post('/identities', requireAuth(), async (c: Context<{ Bindings: Env; Variables: { userId: string } }>) => {
+  const userId = c.get('userId');
+  const serverId = c.req.query('serverId')?.trim() ?? '';
+  const body = await c.req.json().catch(() => null) as Record<string, unknown> | null;
+  const sessionName = typeof body?.sessionName === 'string' ? body.sessionName.trim() : '';
+
+  const auth = await authorizeOwnedMainSession(c.env.DB, userId, serverId, sessionName);
+  if (!auth.ok) return c.json({ error: auth.error, message: auth.message }, auth.status);
+
+  const hasShared = body !== null && Object.prototype.hasOwnProperty.call(body, 'sharedIdentity') && body.sharedIdentity !== undefined;
+  const rawSlotId = typeof body?.slotId === 'string' ? body.slotId.trim() : '';
+  const rawIndividual = body !== null && Object.prototype.hasOwnProperty.call(body, 'roleGuidance')
+    ? body.roleGuidance
+    : (body !== null && Object.prototype.hasOwnProperty.call(body, 'individualIdentity') ? body.individualIdentity : undefined);
+  const hasSlot = Boolean(rawSlotId);
+
+  if (!hasShared && !hasSlot) {
+    return c.json(
+      { error: ADVISORY_COUNCIL_ERRORS.INVALID_REQUEST, message: 'sharedIdentity or slotId is required' },
+      400,
+    );
+  }
+  if (hasSlot && rawIndividual === undefined) {
+    return c.json(
+      { error: ADVISORY_COUNCIL_ERRORS.INVALID_REQUEST, message: 'roleGuidance is required when slotId is provided' },
+      400,
+    );
+  }
+
+  let sharedIdentity: string | undefined;
+  if (hasShared) {
+    const sharedRes = sanitizeCouncilSharedIdentity(body?.sharedIdentity);
+    if (!sharedRes.ok) {
+      return c.json({ error: ADVISORY_COUNCIL_ERRORS.INVALID_REQUEST, message: sharedRes.message }, 400);
+    }
+    sharedIdentity = sharedRes.value ?? '';
+  }
+
+  let roleGuidance: string | undefined;
+  if (hasSlot) {
+    const indRes = sanitizeAdvisorIndividualIdentity(rawIndividual);
+    if (!indRes.ok) {
+      return c.json({ error: ADVISORY_COUNCIL_ERRORS.INVALID_REQUEST, message: indRes.message }, 400);
+    }
+    roleGuidance = indRes.value ?? '';
+  }
+
+  const rpcRes = await dispatchToDaemon(serverId, {
+    sessionName,
+    action: 'update_identities',
+    ...(sharedIdentity !== undefined ? { sharedIdentity } : {}),
+    ...(hasSlot ? { slotId: rawSlotId, roleGuidance: roleGuidance ?? '' } : {}),
+  });
+  if (!rpcRes.ok) {
+    return c.json({ error: rpcRes.error ?? ADVISORY_COUNCIL_ERRORS.INTERNAL_ERROR, message: rpcRes.message }, statusForRpcError(rpcRes.error));
+  }
+  return c.json(hydrateConfigResponse(serverId, sessionName, auth.session, rpcRes));
+});
+
 advisoryCouncilRoutes.post('/adopt', requireAuth(), async (c: Context<{ Bindings: Env; Variables: { userId: string } }>) => {
   const userId = c.get('userId');
   const serverId = c.req.query('serverId')?.trim() ?? '';
@@ -456,6 +540,14 @@ advisoryCouncilRoutes.post('/adopt', requireAuth(), async (c: Context<{ Bindings
   const subSessionName = typeof body?.subSessionName === 'string' ? body.subSessionName.trim() : '';
   const roleLabel = typeof body?.roleLabel === 'string' && body.roleLabel.trim() ? body.roleLabel.trim() : undefined;
   const slotId = typeof body?.slotId === 'string' && body.slotId.trim() ? body.slotId.trim() : undefined;
+  let roleGuidance: string | undefined;
+  if (body?.roleGuidance !== undefined) {
+    const indRes = sanitizeAdvisorIndividualIdentity(body.roleGuidance);
+    if (!indRes.ok) {
+      return c.json({ error: ADVISORY_COUNCIL_ERRORS.INVALID_REQUEST, message: indRes.message }, 400);
+    }
+    roleGuidance = indRes.value;
+  }
 
   const auth = await authorizeOwnedMainSession(c.env.DB, userId, serverId, sessionName);
   if (!auth.ok) return c.json({ error: auth.error, message: auth.message }, auth.status);
@@ -472,6 +564,7 @@ advisoryCouncilRoutes.post('/adopt', requireAuth(), async (c: Context<{ Bindings
     subSessionName,
     ...(roleLabel ? { roleLabel } : {}),
     ...(slotId ? { slotId } : {}),
+    ...(roleGuidance ? { roleGuidance } : {}),
   });
   if (!rpcRes.ok) {
     return c.json({ error: rpcRes.error ?? ADVISORY_COUNCIL_ERRORS.INTERNAL_ERROR, message: rpcRes.message }, statusForRpcError(rpcRes.error));

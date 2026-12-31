@@ -7979,7 +7979,8 @@
               "provision_custom",
               "remove_slot",
               "adopt_subsession",
-              "detach_slot"
+              "detach_slot",
+              "update_identities"
             ]
           },
           "templateId": {
@@ -8012,6 +8013,14 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 64
+          },
+          "roleGuidance": {
+            "type": "string",
+            "maxLength": 2000
+          },
+          "sharedIdentity": {
+            "type": "string",
+            "maxLength": 4000
           },
           "driftWatchdogMode": {
             "type": "string",

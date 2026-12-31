@@ -42,9 +42,17 @@ export interface ApplyAdvisoryCouncilRequest {
   sessionName: string;
   templateId?: string | null;
   slots?: AdvisoryCouncilSlotConfig[];
+  sharedIdentity?: string;
   defaultVisibility?: QuickCollabVoteVisibility;
   timeoutSec?: number;
   driftWatchdogMode?: AdvisoryDriftWatchdogMode;
+}
+
+export interface UpdateAdvisoryCouncilIdentitiesRequest {
+  sessionName: string;
+  sharedIdentity?: string;
+  slotId?: string;
+  roleGuidance?: string;
 }
 
 export interface AckAdvisoryCouncilDriftAlertResponse {
@@ -85,6 +93,18 @@ export async function applyAdvisoryCouncilConfig(
   relayOrigin?: string | null,
 ): Promise<ApplyAdvisoryCouncilResponse> {
   const path = withQuery(`${ADVISORY_COUNCIL_API_PATH}/apply`, { serverId });
+  return relayApiFetch<ApplyAdvisoryCouncilResponse>(relayOrigin, path, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}
+
+export async function updateAdvisoryCouncilIdentities(
+  serverId: string,
+  body: UpdateAdvisoryCouncilIdentitiesRequest,
+  relayOrigin?: string | null,
+): Promise<ApplyAdvisoryCouncilResponse> {
+  const path = withQuery(`${ADVISORY_COUNCIL_API_PATH}/identities`, { serverId });
   return relayApiFetch<ApplyAdvisoryCouncilResponse>(relayOrigin, path, {
     method: 'POST',
     body: JSON.stringify(body),
@@ -134,6 +154,7 @@ export interface AdoptAdvisoryCouncilSubSessionRequest {
   subSessionName: string;
   roleLabel?: string;
   slotId?: string;
+  roleGuidance?: string;
 }
 
 export interface DetachAdvisoryCouncilSlotRequest {

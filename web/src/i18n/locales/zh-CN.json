@@ -9119,6 +9119,23 @@
       "errorMaxReached": "参谋团已达 {{max}} 位上限。",
       "errorInvalidSubSession": "仅支持将本主会话下在线的子会话加入参谋团。",
       "errorGeneric": "参谋团操作失败。"
+    },
+    "identity": {
+      "sharedTitle": "参谋团统一身份（全团共享）",
+      "sharedHelp": "自动应用于本参谋团全部参谋（含新建与加入的子会话）；发生冲突时以每位参谋的独立身份为准。",
+      "sharedPlaceholder": "输入所有参谋共享的规则、背景或评审标准...",
+      "saveShared": "保存统一身份",
+      "clear": "清空",
+      "configuredBadge": "{{count}} 字",
+      "unsetBadge": "未设置",
+      "sharedSavedNotice": "已保存统一身份并同步给全部参谋。",
+      "sharedClearedNotice": "已清空统一身份并从全部参谋移除。",
+      "individualToggle": "{{name}} · 独立身份",
+      "individualHelp": "仅作用于该参谋自身，不会覆盖参谋团统一身份或其他参谋。",
+      "individualPlaceholder": "输入该参谋专属的关注重点或指令...",
+      "saveIndividual": "保存独立身份",
+      "individualSavedNotice": "已更新「{{name}}」的独立身份。",
+      "saveFailed": "更新参谋身份失败，请重试。"
     }
   }
 }

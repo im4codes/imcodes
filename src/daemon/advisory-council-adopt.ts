@@ -14,12 +14,15 @@ import {
   ADVISORY_COUNCIL_ROLE_KEY_MAX_CHARS,
   ADVISORY_DRIFT_WATCHDOG_DEFAULT_MODE,
   buildAdvisorRoleIdentity,
+  composeAdvisorSessionIdentity,
   getAdvisorMetadataFromSession,
   getAdvisoryCouncilConfigFromSession,
   isAdvisoryAdvisorSubSession,
   patchTransportConfigAdvisor,
   patchTransportConfigAdvisoryCouncil,
   resolveDriftWatchdogEffectiveState,
+  sanitizeAdvisorIndividualIdentity,
+  stripCouncilSharedIdentityBlock,
   type AdoptableSubSessionDto,
   type AdvisoryCouncilConfig,
   type AdvisoryCouncilSlotConfig,
@@ -35,6 +38,7 @@ import { isSessionOrgBound } from './advisory-council-drift-watchdog.js';
 import {
   getLocalSessionIdentityProfileStrict,
   putLocalSessionIdentityProfile,
+  removeLocalSessionIdentityProfile,
 } from './session-identity-local-store.js';
 import { setSubSessionPinOnDaemon } from './subsession-pin.js';
 import { getTaskPairStore } from './task-pairs/store.js';
@@ -83,6 +87,7 @@ export interface AdvisoryCouncilAdoptHelpers {
     config: AdvisoryCouncilConfig,
   ) => boolean;
   resolveServerId: () => Promise<string>;
+  refreshSessionIdentity?: (sessionName: string) => Promise<void>;
 }
 
 const VALID_SLOT_ID_RE = /^[A-Za-z0-9_-]{1,48}$/;
@@ -401,7 +406,20 @@ export async function adoptSubSessionUnlocked(
     ADVISORY_COUNCIL_LABEL_MAX_CHARS,
   );
   const stance = input.stance?.trim() || undefined;
-  const roleGuidance = input.roleGuidance?.trim() || undefined;
+  let roleGuidance: string | undefined;
+  if (input.roleGuidance !== undefined) {
+    const indRes = sanitizeAdvisorIndividualIdentity(input.roleGuidance);
+    if (!indRes.ok) {
+      return {
+        ok: false,
+        error: ADVISORY_COUNCIL_ERRORS.INVALID_REQUEST,
+        message: indRes.message,
+      };
+    }
+    roleGuidance = indRes.value;
+  }
+  const sharedIdentity = prevConfig?.sharedIdentity;
+  const hasSharedIdentity = Boolean(sharedIdentity?.trim());
   const link = getLink();
 
   // Strictly read existing session identity BEFORE pinning so read errors never
@@ -419,7 +437,26 @@ export async function adoptSubSessionUnlocked(
     };
   }
   const previousIdentityContent = existingIdentity?.content ?? null;
-  const needsIdentityWrite = !previousIdentityContent?.trim() || Boolean(roleGuidance);
+  const hasExistingIdentity = Boolean(previousIdentityContent?.trim());
+  const nextIdentityContent = (roleGuidance || !hasExistingIdentity)
+    ? composeAdvisorSessionIdentity({
+        sharedIdentity,
+        individualIdentity: buildAdvisorRoleIdentity({
+          roleLabel,
+          roleKey,
+          stance,
+          roleGuidance,
+          parentBrainSession: brain.name,
+          templateId: prevConfig?.templateId ?? null,
+        }),
+      })
+    : (hasSharedIdentity
+        ? composeAdvisorSessionIdentity({
+            sharedIdentity,
+            existingContent: previousIdentityContent,
+          })
+        : (previousIdentityContent ?? ''));
+  const needsIdentityWrite = Boolean(nextIdentityContent) && nextIdentityContent !== (previousIdentityContent ?? null);
 
   // Re-check live target state and open pairs synchronously AFTER the last await and
   // immediately BEFORE `setSubSessionPinOnDaemon` so no Task Pair can claim the
@@ -509,20 +546,13 @@ export async function adoptSubSessionUnlocked(
     transportConfig: patchTransportConfigAdvisor(target.transportConfig, null, { pin: true }),
   };
 
+  const refreshFn = deps.refreshSessionIdentity ?? helpers.refreshSessionIdentity;
   if (needsIdentityWrite) {
-    const identityContent = buildAdvisorRoleIdentity({
-      roleLabel,
-      roleKey,
-      stance,
-      roleGuidance,
-      parentBrainSession: brain.name,
-      templateId: prevConfig?.templateId ?? null,
-    });
     try {
       await putIdentityFn({
         scope: SESSION_IDENTITY_SCOPES.SESSION,
         scopeKey,
-        content: identityContent,
+        content: nextIdentityContent,
         source: 'mcp',
       });
     } catch (err) {
@@ -532,6 +562,9 @@ export async function adoptSubSessionUnlocked(
         error: ADVISORY_COUNCIL_ERRORS.INTERNAL_ERROR,
         message: `Failed to write advisor identity for "${targetName}": ${err instanceof Error ? err.message : String(err)}`,
       };
+    }
+    if (refreshFn) {
+      await refreshFn(target.name).catch(() => undefined);
     }
   }
 
@@ -587,6 +620,7 @@ export async function adoptSubSessionUnlocked(
   const nextConfig: AdvisoryCouncilConfig = {
     templateId: prevConfig?.templateId ?? null,
     slots: nextSlots,
+    ...(prevConfig?.sharedIdentity ? { sharedIdentity: prevConfig.sharedIdentity } : {}),
     defaultVisibility: prevConfig?.defaultVisibility ?? ADVISORY_COUNCIL_DEFAULT_VISIBILITY,
     timeoutSec: prevConfig?.timeoutSec ?? ADVISORY_COUNCIL_DEFAULT_TIMEOUT_SEC,
     driftWatchdogMode: driftMode,
@@ -626,12 +660,17 @@ export async function detachAdoptedAdvisorRecordUnlocked(
   target: SessionRecord,
   brain: SessionRecord,
   deps: AdvisoryCouncilProvisionDeps,
-  helpers: Pick<AdvisoryCouncilAdoptHelpers, 'saveSessionLocalAndSync'>,
+  helpers: Pick<AdvisoryCouncilAdoptHelpers, 'saveSessionLocalAndSync' | 'resolveServerId' | 'refreshSessionIdentity'>,
 ): Promise<{ ok: true } | { ok: false; error: typeof ADVISORY_COUNCIL_ERRORS.SCOPE_FORBIDDEN | typeof ADVISORY_COUNCIL_ERRORS.INTERNAL_ERROR; message: string }> {
   const lookup = deps.getSession ?? getSession;
   const listAll = deps.listSessions ?? (() => listSessions());
   const upsertFn = deps.upsertSession ?? upsertSession;
   const persistFn = deps.persistSession ?? persistSessionRecord;
+  const getIdentityFn = deps.getIdentity ?? getLocalSessionIdentityProfileStrict;
+  const putIdentityFn = deps.putIdentity ?? putLocalSessionIdentityProfile;
+  const removeIdentityFn = deps.removeIdentity ?? ((scope, scopeKey) => removeLocalSessionIdentityProfile(scope, scopeKey));
+  const resolveServerId = deps.resolveServerId ?? helpers.resolveServerId;
+  const refreshFn = deps.refreshSessionIdentity ?? helpers.refreshSessionIdentity;
   const link = (deps.getServerLink ?? (() => getActiveServerLink()))();
   const now = (deps.now ?? Date.now)();
 
@@ -643,7 +682,57 @@ export async function detachAdoptedAdvisorRecordUnlocked(
     };
   }
 
+  // Strictly read the advisor's session identity and strip ONLY the Council Shared
+  // Identity marked block BEFORE unpinning so detached sessions never retain stale
+  // council-wide rules or lose their own individual identity.
+  const serverId = await resolveServerId().catch(() => '');
+  const scopeKey = sessionIdentitySessionKey(serverId, target.name);
+  let previousIdentityContent: string | null = null;
+  let strippedIdentityContent: string | null = null;
+  let shouldRestoreIdentity = false;
   if (target.state !== 'stopped' && isSubSessionRecord(target) && target.role !== 'brain') {
+    let existingIdentity: { content: string } | null;
+    try {
+      existingIdentity = await getIdentityFn(SESSION_IDENTITY_SCOPES.SESSION, scopeKey);
+    } catch (err) {
+      return {
+        ok: false,
+        error: ADVISORY_COUNCIL_ERRORS.INTERNAL_ERROR,
+        message: `Failed to read advisor identity before detach for "${target.name}": ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+    if (existingIdentity?.content) {
+      const stripped = stripCouncilSharedIdentityBlock(existingIdentity.content);
+      if (stripped !== existingIdentity.content.normalize('NFC').replace(/\r\n?/gu, '\n').trim()) {
+        previousIdentityContent = existingIdentity.content;
+        strippedIdentityContent = stripped;
+        shouldRestoreIdentity = true;
+      }
+    }
+  }
+
+  if (target.state !== 'stopped' && isSubSessionRecord(target) && target.role !== 'brain') {
+    if (shouldRestoreIdentity) {
+      try {
+        if (strippedIdentityContent) {
+          await putIdentityFn({
+            scope: SESSION_IDENTITY_SCOPES.SESSION,
+            scopeKey,
+            content: strippedIdentityContent,
+            source: 'mcp',
+          });
+        } else {
+          await removeIdentityFn(SESSION_IDENTITY_SCOPES.SESSION, scopeKey);
+        }
+      } catch (err) {
+        return {
+          ok: false,
+          error: ADVISORY_COUNCIL_ERRORS.INTERNAL_ERROR,
+          message: `Failed to strip shared council identity for "${target.name}": ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+    }
+
     const unpinRes = await setSubSessionPinOnDaemon(
       {
         callerName: brain.name,
@@ -670,11 +759,23 @@ export async function detachAdoptedAdvisorRecordUnlocked(
       },
     );
     if (!unpinRes.ok) {
+      if (shouldRestoreIdentity && previousIdentityContent !== null) {
+        await putIdentityFn({
+          scope: SESSION_IDENTITY_SCOPES.SESSION,
+          scopeKey,
+          content: previousIdentityContent,
+          source: 'mcp',
+        }).catch(() => undefined);
+      }
       return {
         ok: false,
         error: ADVISORY_COUNCIL_ERRORS.INTERNAL_ERROR,
         message: unpinRes.message ?? 'Failed to unpin detached advisor sub-session',
       };
+    }
+
+    if (shouldRestoreIdentity && refreshFn) {
+      await refreshFn(target.name).catch(() => undefined);
     }
 
     const unpinnedTarget = lookup(target.name) ?? target;
@@ -785,6 +886,7 @@ export async function detachSlotUnlocked(
   const nextConfig: AdvisoryCouncilConfig = {
     templateId: nextSlots.length > 0 ? (prevConfig?.templateId ?? null) : null,
     slots: nextSlots,
+    ...(prevConfig?.sharedIdentity ? { sharedIdentity: prevConfig.sharedIdentity } : {}),
     defaultVisibility: prevConfig?.defaultVisibility ?? ADVISORY_COUNCIL_DEFAULT_VISIBILITY,
     timeoutSec: prevConfig?.timeoutSec ?? ADVISORY_COUNCIL_DEFAULT_TIMEOUT_SEC,
     driftWatchdogMode: driftMode,

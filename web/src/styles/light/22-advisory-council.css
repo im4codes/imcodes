@@ -301,3 +301,36 @@ html[data-theme="light"] .council-modal-limit-badge {
   color: #991b1b;
   border-color: rgba(220, 38, 38, 0.28);
 }
+
+html[data-theme="light"] .advisory-council-identity-toggle {
+  border-color: rgba(100, 116, 139, 0.26);
+  background: #ffffff;
+  color: #0f172a;
+}
+
+html[data-theme="light"] .advisory-council-identity-toggle.is-compact {
+  background: rgba(248, 250, 252, 0.96);
+}
+
+html[data-theme="light"] .advisory-council-identity-toggle:hover {
+  border-color: rgba(79, 70, 229, 0.54);
+}
+
+html[data-theme="light"] .advisory-council-identity-badge {
+  background: rgba(100, 116, 139, 0.14);
+  color: #475569;
+}
+
+html[data-theme="light"] .advisory-council-identity-badge.is-set {
+  background: rgba(79, 70, 229, 0.12);
+  color: #3730a3;
+}
+
+html[data-theme="light"] .advisory-council-identity-panel {
+  border-color: rgba(100, 116, 139, 0.22);
+  background: rgba(248, 250, 252, 0.94);
+}
+
+html[data-theme="light"] .advisory-council-identity-counter {
+  color: #475569;
+}

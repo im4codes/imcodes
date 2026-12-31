@@ -32,6 +32,7 @@ import {
   getAdvisoryCouncilConfig,
   setAdvisoryCouncilConfig,
 } from '../stores/advisory-council-store.js';
+import { AdvisoryCouncilIdentityEditor } from './AdvisoryCouncilIdentityEditor.js';
 
 export interface AdvisoryCouncilModelOption extends AdvisorModelCandidate {
   label: string;
@@ -155,6 +156,7 @@ export function AdvisoryCouncilSettingsSection({
 
   const [templateId, setTemplateId] = useState<string | null>(seedConfig?.templateId ?? null);
   const [slots, setSlots] = useState<AdvisoryCouncilSlotConfig[]>(seedConfig?.slots ?? []);
+  const [sharedIdentity, setSharedIdentity] = useState<string | undefined>(seedConfig?.sharedIdentity);
   const [persistedSlotIds, setPersistedSlotIds] = useState<Set<string>>(
     () => new Set((seedConfig?.slots ?? []).map((s) => s.slotId)),
   );
@@ -186,6 +188,7 @@ export function AdvisoryCouncilSettingsSection({
     const adv = readServerAdvancedFields(next);
     setTemplateId(next.templateId);
     setSlots(next.slots);
+    setSharedIdentity(next.sharedIdentity);
     setPersistedSlotIds(new Set(next.slots.map((s) => s.slotId)));
     setVisibilitySupported(adv.visibilitySupported);
     setTimeoutSupported(adv.timeoutSupported);
@@ -218,6 +221,7 @@ export function AdvisoryCouncilSettingsSection({
     const seedAdv = readServerAdvancedFields(nextSeed);
     setTemplateId(nextSeed?.templateId ?? null);
     setSlots(nextSeed?.slots ?? []);
+    setSharedIdentity(nextSeed?.sharedIdentity);
     setPersistedSlotIds(new Set((nextSeed?.slots ?? []).map((s) => s.slotId)));
     setVisibilitySupported(seedAdv.visibilitySupported);
     setTimeoutSupported(seedAdv.timeoutSupported);
@@ -338,6 +342,7 @@ export function AdvisoryCouncilSettingsSection({
       const savedConfig: AdvisoryCouncilConfig = res?.config ?? {
         templateId: nextTemplateId,
         slots: nextSlots,
+        ...(sharedIdentity ? { sharedIdentity } : {}),
         updatedAt: Date.now(),
       };
       const savedAdv = readServerAdvancedFields(savedConfig);
@@ -396,6 +401,7 @@ export function AdvisoryCouncilSettingsSection({
       const savedConfig: AdvisoryCouncilConfig = res?.config ?? {
         templateId,
         slots: sanitizedSlots,
+        ...(sharedIdentity ? { sharedIdentity } : {}),
         updatedAt: Date.now(),
       };
       const savedAdv = readServerAdvancedFields(savedConfig);
@@ -695,6 +701,27 @@ export function AdvisoryCouncilSettingsSection({
           {t('advisoryCouncil.driftWatchdog.help')}
         </div>
       </div>
+
+      <AdvisoryCouncilIdentityEditor
+        serverId={serverId}
+        sessionName={sessionName}
+        relayOrigin={relayOrigin}
+        config={{
+          templateId,
+          slots,
+          ...(sharedIdentity ? { sharedIdentity } : {}),
+          ...(visibilitySupported ? { defaultVisibility } : {}),
+          ...(timeoutSupported ? { timeoutSec } : {}),
+          ...(driftSupported ? { driftWatchdogMode } : {}),
+          ...(effectiveDriftWatchdog ? { effectiveDriftWatchdog } : {}),
+          updatedAt: seedConfig?.updatedAt ?? 0,
+        }}
+        disabled={busy}
+        testIdPrefix="advisory-council-identity"
+        onConfigUpdated={(next) => {
+          applyServerConfig(next);
+        }}
+      />
 
       <button
         type="button"

@@ -9119,6 +9119,23 @@
       "errorMaxReached": "참모단 최대 인원({{max}}명)에 도달했습니다.",
       "errorInvalidSubSession": "이 메인 세션의 활성 하위 세션만 추가할 수 있습니다.",
       "errorGeneric": "참모단 작업에 실패했습니다."
+    },
+    "identity": {
+      "sharedTitle": "참모단 공통 정체성",
+      "sharedHelp": "이 참모단의 모든 참모(신규 생성 및 편입된 하위 세션)에 적용됩니다. 충돌 시 각 참모의 개별 정체성이 우선합니다.",
+      "sharedPlaceholder": "모든 참모가 공유할 규칙, 배경, 검토 기준을 입력하세요...",
+      "saveShared": "공통 저장",
+      "clear": "지우기",
+      "configuredBadge": "{{count}}자",
+      "unsetBadge": "미설정",
+      "sharedSavedNotice": "공통 정체성을 저장하고 모든 참모에 적용했습니다.",
+      "sharedClearedNotice": "모든 참모에서 공통 정체성을 제거했습니다.",
+      "individualToggle": "{{name}} · 개별 정체성",
+      "individualHelp": "이 참모에만 적용되며 공통 정체성이나 다른 참모를 덮어쓰지 않습니다.",
+      "individualPlaceholder": "이 참모 전용 역할 기준이나 지침을 입력하세요...",
+      "saveIndividual": "개별 저장",
+      "individualSavedNotice": "{{name}}의 개별 정체성을 업데이트했습니다.",
+      "saveFailed": "정체성 업데이트에 실패했습니다. 다시 시도해 주세요."
     }
   }
 }
