@@ -28,8 +28,8 @@ use crate::phone::{
 use crate::protocol::{RpcCommand, RpcEvent, RuleStatus};
 use crate::screen_lock;
 use crate::startup_probe::{
-    should_apply_probe_result, should_evaluate_phone_rules, should_spawn_startup_bt_probe,
-    PendingRefresh,
+    should_apply_probe_result, should_defer_unmatched_rule, should_evaluate_phone_rules,
+    should_spawn_startup_bt_probe, PendingRefreshWaiters,
 };
 use crate::unlock_proof::{
     verify_device_unlocked_for_source, DefaultUsbUnlockVerifier, UnlockGateResult,
@@ -411,7 +411,7 @@ where
     let mut active_bt_rx: Option<oneshot::Receiver<BtProbeResult>> = None;
     let mut active_phone_probe: Option<ProbeSlot<PhoneProbeKind>>;
     let mut active_phone_rx: Option<oneshot::Receiver<PhoneProbeResult>>;
-    let mut pending_refresh: Option<PendingRefresh> = None;
+    let mut pending_refreshes = PendingRefreshWaiters::default();
 
     let mut proximity = ProximityStateMachine::new();
     let mut watcher = KeywordWatcherState::new();
@@ -522,9 +522,6 @@ where
                                 if bt_enabled_changed {
                                     bt_poll_gen = bt_poll_gen.saturating_add(1);
                                     abort_probe(&mut active_bt_probe, &mut active_bt_rx);
-                                    if pending_refresh.as_ref().map(|p| !p.bt_emitted).unwrap_or(false) {
-                                        pending_refresh = None;
-                                    }
                                     if cfg.bluetooth.enabled {
                                         ble_monitor.reset_pause();
                                     } else {
@@ -534,7 +531,16 @@ where
                                             ..Default::default()
                                         };
                                     }
-                                    last_bt_poll = Instant::now() - Duration::from_secs(60);
+                                    // Preserve any in-flight refresh_devices waiters by spawning a
+                                    // fresh BT refresh under the new Bluetooth enabled state.
+                                    if pending_refreshes.needs_bt() {
+                                        last_bt_poll = Instant::now();
+                                        let (slot, rx) = spawn_bt_probe(&bt_lister, bt_poll_gen, BtProbeKind::Refresh);
+                                        active_bt_probe = Some(slot);
+                                        active_bt_rx = Some(rx);
+                                    } else {
+                                        last_bt_poll = Instant::now() - Duration::from_secs(60);
+                                    }
                                 } else if keep_awake_turned_on && cfg.bluetooth.enabled {
                                     last_bt_poll = Instant::now() - Duration::from_secs(60);
                                 }
@@ -604,20 +610,25 @@ where
                         }
                     }
                     RpcCommand::RefreshDevices { id } => {
-                        bt_poll_gen = bt_poll_gen.saturating_add(1);
-                        phone_poll_gen = phone_poll_gen.saturating_add(1);
-                        abort_probe(&mut active_bt_probe, &mut active_bt_rx);
-                        abort_probe(&mut active_phone_probe, &mut active_phone_rx);
+                        pending_refreshes.push(id);
                         ble_monitor.reset_pause();
-                        last_bt_poll = Instant::now();
-                        last_phone_refresh = Instant::now();
-                        pending_refresh = Some(PendingRefresh::new(id));
-                        let (bt_slot, bt_rx) = spawn_bt_probe(&bt_lister, bt_poll_gen, BtProbeKind::Refresh);
-                        active_bt_probe = Some(bt_slot);
-                        active_bt_rx = Some(bt_rx);
-                        let (phone_slot, phone_rx) = spawn_phone_probe(&android, &ios, phone_poll_gen, PhoneProbeKind::Refresh);
-                        active_phone_probe = Some(phone_slot);
-                        active_phone_rx = Some(phone_rx);
+                        if active_bt_probe.as_ref().map(|s| s.kind != BtProbeKind::Refresh).unwrap_or(true) {
+                            bt_poll_gen = bt_poll_gen.saturating_add(1);
+                            abort_probe(&mut active_bt_probe, &mut active_bt_rx);
+                            last_bt_poll = Instant::now();
+                            let (bt_slot, bt_rx) = spawn_bt_probe(&bt_lister, bt_poll_gen, BtProbeKind::Refresh);
+                            active_bt_probe = Some(bt_slot);
+                            active_bt_rx = Some(bt_rx);
+                        }
+                        if active_phone_probe.as_ref().map(|s| s.kind != PhoneProbeKind::Refresh).unwrap_or(true) {
+                            phone_poll_gen = phone_poll_gen.saturating_add(1);
+                            abort_probe(&mut active_phone_probe, &mut active_phone_rx);
+                            pending_refreshes.invalidate_phone_ready();
+                            last_phone_refresh = Instant::now();
+                            let (phone_slot, phone_rx) = spawn_phone_probe(&android, &ios, phone_poll_gen, PhoneProbeKind::Refresh);
+                            active_phone_probe = Some(phone_slot);
+                            active_phone_rx = Some(phone_rx);
+                        }
                     }
                     RpcCommand::NotifyPcLockState { id, locked } => {
                         let seq = lock_signal_seq.unwrap_or_else(|| keep_awake.current_signal_seq());
@@ -751,7 +762,8 @@ where
                         });
                         phone_poll_gen = phone_poll_gen.saturating_add(1);
                         abort_probe(&mut active_phone_probe, &mut active_phone_rx);
-                        let phone_kind = if pending_refresh.is_some() {
+                        pending_refreshes.invalidate_phone_ready();
+                        let phone_kind = if pending_refreshes.needs_phone() {
                             PhoneProbeKind::Refresh
                         } else {
                             PhoneProbeKind::Background
@@ -816,20 +828,12 @@ where
                                 let keep_awake_active = sync_keep_awake(&keep_awake, &ev_tx, &cfg.bluetooth, pc_locked, &bt_devices, &last_ble_snapshot, classic_poll_ok);
                                 let next_status = build_live_proximity_status(&proximity, &cfg.bluetooth, &bt_devices, pc_locked, now, &last_ble_snapshot, &last_proximity_event, keep_awake_active);
                                 update_proximity_status(&ev_tx, &mut last_proximity_status, next_status);
-                                let (emit_bt, emit_phone, req_id, complete) = if let Some(p) = pending_refresh.as_mut() {
-                                    let (eb, ep) = p.on_bt_done();
-                                    (eb, ep, p.id.clone(), p.is_complete())
-                                } else {
-                                    (true, false, None, false)
-                                };
-                                if emit_bt {
-                                    emit_event(&ev_tx, RpcEvent::BluetoothDevices { id: req_id.clone(), devices: bt_devices.clone() });
+                                let (bt_ids, phone_ids) = pending_refreshes.on_bt_done();
+                                for req_id in bt_ids {
+                                    emit_event(&ev_tx, RpcEvent::BluetoothDevices { id: req_id, devices: bt_devices.clone() });
                                 }
-                                if emit_phone {
+                                for req_id in phone_ids {
                                     emit_event(&ev_tx, RpcEvent::PhoneDevices { id: req_id, devices: phone_devices.clone() });
-                                }
-                                if complete {
-                                    pending_refresh = None;
                                 }
                             }
                             BtProbeKind::Tick => {
@@ -975,16 +979,9 @@ where
                         }
                         match outcome.kind {
                             PhoneProbeKind::Refresh => {
-                                let (emit_now, req_id, complete) = if let Some(p) = pending_refresh.as_mut() {
-                                    (p.on_phone_done(), p.id.clone(), p.is_complete())
-                                } else {
-                                    (true, None, false)
-                                };
-                                if emit_now {
+                                let phone_ids = pending_refreshes.on_phone_done();
+                                for req_id in phone_ids {
                                     emit_event(&ev_tx, RpcEvent::PhoneDevices { id: req_id, devices: phone_devices.clone() });
-                                }
-                                if complete {
-                                    pending_refresh = None;
                                 }
                             }
                             PhoneProbeKind::Startup | PhoneProbeKind::Background => {
@@ -1080,12 +1077,23 @@ where
                     if !due {
                         continue;
                     }
-                    last_rule_poll.insert(rule.id.clone(), now);
                     let target = phone_devices.iter().find(|d| {
                         d.connected
                             && rule.device_platform.map(|p| p == d.platform).unwrap_or(true)
                             && rule.device_id.as_deref().map(|id| id == d.id).unwrap_or(true)
                     });
+                    // Defer unmatched rules while any phone refresh is in flight so
+                    // newly added/updated rules never flash false offline status or
+                    // consume their first `check_interval_sec` window.
+                    if target.is_none()
+                        && should_defer_unmatched_rule(
+                            initial_phone_discovery_done,
+                            active_phone_probe.is_some(),
+                        )
+                    {
+                        continue;
+                    }
+                    last_rule_poll.insert(rule.id.clone(), now);
                     let Some(dev) = target else {
                         let disconnected_match = phone_devices.iter().find(|d| {
                             !d.connected

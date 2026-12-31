@@ -5,8 +5,8 @@ use imcodes_local_automation::phone::android::AndroidBackend;
 use imcodes_local_automation::phone::{PhoneBackend, PhoneDeviceInfo};
 use imcodes_local_automation::serve::{run_serve_loop, BtDeviceLister, ServeOptions};
 use imcodes_local_automation::startup_probe::{
-    should_apply_probe_result, should_evaluate_phone_rules, should_spawn_startup_bt_probe,
-    PendingRefresh,
+    should_apply_probe_result, should_defer_unmatched_rule, should_evaluate_phone_rules,
+    should_spawn_startup_bt_probe, PendingRefresh, PendingRefreshWaiters,
 };
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -49,6 +49,51 @@ fn pending_refresh_orders_bt_before_phone_both_arrivals() {
     assert!(!phone_first.is_complete());
     assert_eq!(phone_first.on_bt_done(), (true, true));
     assert!(phone_first.is_complete());
+}
+
+#[test]
+fn pending_refresh_waiters_coalescing_bt_toggle_and_invalidation() {
+    // Coalescing two concurrent refreshes where phone finishes first.
+    let mut waiters = PendingRefreshWaiters::default();
+    waiters.push(Some("r1".into()));
+    waiters.push(Some("r2".into()));
+    assert!(waiters.needs_bt() && waiters.needs_phone());
+    assert!(waiters.on_phone_done().is_empty());
+    let (bt_ids, phone_ids) = waiters.on_bt_done();
+    assert_eq!(bt_ids, vec![Some("r1".into()), Some("r2".into())]);
+    assert_eq!(phone_ids, vec![Some("r1".into()), Some("r2".into())]);
+    assert!(waiters.is_empty());
+
+    // Waiter r1 already emitted BT; r2 arrives while phone is still pending.
+    waiters.push(Some("r1".into()));
+    let (bt_ids, phone_ids) = waiters.on_bt_done();
+    assert_eq!(bt_ids, vec![Some("r1".into())]);
+    assert!(phone_ids.is_empty());
+    waiters.push(Some("r2".into()));
+    assert_eq!(waiters.on_phone_done(), vec![Some("r1".into())]);
+    assert!(waiters.needs_bt());
+    let (bt_ids, phone_ids) = waiters.on_bt_done();
+    assert_eq!(bt_ids, vec![Some("r2".into())]);
+    assert_eq!(phone_ids, vec![Some("r2".into())]);
+    assert!(waiters.is_empty());
+
+    // Phone probe invalidated before BT emits (e.g. pairing replaced phone probe).
+    waiters.push(Some("r3".into()));
+    assert!(waiters.on_phone_done().is_empty());
+    waiters.invalidate_phone_ready();
+    let (bt_ids, phone_ids) = waiters.on_bt_done();
+    assert_eq!(bt_ids, vec![Some("r3".into())]);
+    assert!(phone_ids.is_empty());
+    assert_eq!(waiters.on_phone_done(), vec![Some("r3".into())]);
+    assert!(waiters.is_empty());
+}
+
+#[test]
+fn defer_unmatched_rule_policy() {
+    assert!(should_defer_unmatched_rule(false, false));
+    assert!(should_defer_unmatched_rule(false, true));
+    assert!(should_defer_unmatched_rule(true, true));
+    assert!(!should_defer_unmatched_rule(true, false));
 }
 
 struct NoopIosBackend;
@@ -436,6 +481,179 @@ mod unix_serve_tests {
             .expect("join")
             .expect("serve ok");
     }
+
+    #[tokio::test]
+    async fn upsert_rule_and_update_config_after_startup_defer_unmatched_rule() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let phase2_flag = tmp.path().join("phase2.flag");
+        let phase2_started = tmp.path().join("phase2.started");
+        let phase2_release = tmp.path().join("phase2.release");
+        let stub_adb = tmp.path().join("adb");
+        write_executable(
+            &stub_adb,
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"devices\" ]; then\n  if [ -f \"{}\" ]; then\n    echo started > \"{}\"\n    while [ ! -f \"{}\" ]; do sleep 0.02; done\n    printf 'List of devices attached\\nemulator-1111\\tdevice model:Existing\\nemulator-5554\\tdevice model:NewPhone\\n'\n  else\n    printf 'List of devices attached\\nemulator-1111\\tdevice model:Existing\\n'\n  fi\n  exit 0\nfi\nexit 1\n",
+                phase2_flag.display(),
+                phase2_started.display(),
+                phase2_release.display(),
+            ),
+        );
+
+        let android: Arc<dyn PhoneBackend> =
+            Arc::new(AndroidBackend::new(stub_adb.to_string_lossy().into_owned()));
+        let cfg = r#"{
+            "version": 1,
+            "bluetooth": { "enabled": false },
+            "phoneKeywordRules": [{
+                "id": "rule-existing",
+                "name": "existing",
+                "enabled": true,
+                "devicePlatform": "android",
+                "deviceId": "emulator-1111",
+                "keywords": ["ping"],
+                "detectionMode": "ocr",
+                "checkIntervalSec": 1,
+                "actions": []
+            }]
+        }"#;
+        let opts = make_serve_opts(tmp.path(), cfg, android, empty_bt_lister());
+        let (mut writer, mut lines, serve_task) = spawn_in_process_serve(opts);
+
+        // Wait until initial startup discovery completes with emulator-1111.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                    if v.get("event").and_then(|x| x.as_str()) == Some("phone_devices")
+                        && v.get("devices")
+                            .and_then(|x| x.as_array())
+                            .map(|a| a.iter().any(|d| d.get("id").and_then(|x| x.as_str()) == Some("emulator-1111")))
+                            .unwrap_or(false)
+                    {
+                        return;
+                    }
+                }
+            }
+            panic!("closed before startup phone_devices");
+        })
+        .await
+        .expect("startup phone_devices timeout");
+
+        // Switch adb stub into slow phase2 returning both devices, then add two rules
+        // targeting emulator-5554 via upsert_rule and update_config.
+        std::fs::write(&phase2_flag, "1").expect("set phase2");
+        send_json(
+            &mut writer,
+            r#"{"cmd":"upsert_rule","id":"up-1","rule":{"id":"rule-new-upsert","name":"new-upsert","enabled":true,"devicePlatform":"android","deviceId":"emulator-5554","keywords":["hi"],"detectionMode":"ocr","checkIntervalSec":30,"actions":[]}}"#,
+        )
+        .await;
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !phase2_started.exists() {
+            assert!(Instant::now() < deadline, "phase2 adb refresh did not start");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        send_json(
+            &mut writer,
+            r#"{"cmd":"update_config","id":"uc-1","config":{"version":1,"bluetooth":{"enabled":false},"phoneKeywordRules":[{"id":"rule-existing","name":"existing","enabled":true,"devicePlatform":"android","deviceId":"emulator-1111","keywords":["ping"],"detectionMode":"ocr","checkIntervalSec":1,"actions":[]},{"id":"rule-new-upsert","name":"new-upsert","enabled":true,"devicePlatform":"android","deviceId":"emulator-5554","keywords":["hi"],"detectionMode":"ocr","checkIntervalSec":30,"actions":[]},{"id":"rule-new-cfg","name":"new-cfg","enabled":true,"devicePlatform":"android","deviceId":"emulator-5554","keywords":["yo"],"detectionMode":"ocr","checkIntervalSec":30,"actions":[]}]}}"#,
+        )
+        .await;
+
+        // Wait past >1 tick (400ms) while phase2 is still blocked, checking no false offline occurs
+        // and that the already-connected rule-existing keeps scanning without waiting for phase2.
+        let mut false_offline = false;
+        let mut saw_existing_scan = false;
+        let mut saw_up_ack = false;
+        let mut saw_uc_ack = false;
+        let wait_until = Instant::now() + Duration::from_millis(400);
+        while Instant::now() < wait_until {
+            let rem = wait_until.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(rem, lines.next_line()).await {
+                Ok(Ok(Some(line))) => {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                        match v.get("event").and_then(|x| x.as_str()) {
+                            Some("ack") => {
+                                if v.get("id").and_then(|x| x.as_str()) == Some("up-1") {
+                                    assert_eq!(v.get("ok").and_then(|x| x.as_bool()), Some(true));
+                                    saw_up_ack = true;
+                                }
+                                if v.get("id").and_then(|x| x.as_str()) == Some("uc-1") {
+                                    assert_eq!(v.get("ok").and_then(|x| x.as_bool()), Some(true));
+                                    saw_uc_ack = true;
+                                }
+                            }
+                            Some("rule_status") => {
+                                let status = v.get("status").unwrap_or(&v);
+                                let rid = status.get("ruleId").and_then(|x| x.as_str()).unwrap_or("");
+                                if status.get("lastError").and_then(|x| x.as_str()) == Some("device_not_connected") {
+                                    false_offline = true;
+                                }
+                                if rid == "rule-existing" && status.get("lastScanAtMs").and_then(|x| x.as_u64()).is_some() {
+                                    saw_existing_scan = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+        assert!(saw_up_ack && saw_uc_ack, "acks missing: up={saw_up_ack} uc={saw_uc_ack}");
+        assert!(!false_offline, "emitted false device_not_connected while phase2 refresh in flight");
+        assert!(saw_existing_scan, "existing connected rule should keep scanning during unrelated phone refresh");
+
+        // Release phase2 and verify both newly added rules immediately scan with zero false offline.
+        std::fs::write(&phase2_release, "go").expect("release phase2");
+        let mut saw_5554 = false;
+        let mut upsert_scanned = false;
+        let mut cfg_scanned = false;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                    match v.get("event").and_then(|x| x.as_str()) {
+                        Some("phone_devices") => {
+                            if v.get("devices")
+                                .and_then(|x| x.as_array())
+                                .map(|a| a.iter().any(|d| d.get("id").and_then(|x| x.as_str()) == Some("emulator-5554")))
+                                .unwrap_or(false)
+                            {
+                                saw_5554 = true;
+                            }
+                        }
+                        Some("rule_status") => {
+                            let status = v.get("status").unwrap_or(&v);
+                            let rid = status.get("ruleId").and_then(|x| x.as_str()).unwrap_or("");
+                            if status.get("lastError").and_then(|x| x.as_str()) == Some("device_not_connected") {
+                                false_offline = true;
+                            }
+                            if saw_5554 && status.get("lastScanAtMs").and_then(|x| x.as_u64()).is_some() {
+                                if rid == "rule-new-upsert" {
+                                    upsert_scanned = true;
+                                } else if rid == "rule-new-cfg" {
+                                    cfg_scanned = true;
+                                }
+                                if upsert_scanned && cfg_scanned {
+                                    return;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for immediate scans on both newly added rules");
+        assert!(!false_offline, "must never emit false device_not_connected");
+        assert!(saw_5554 && upsert_scanned && cfg_scanned);
+
+        send_json(&mut writer, r#"{"cmd":"shutdown","id":"sh-defer"}"#).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), serve_task)
+            .await
+            .expect("shutdown timeout")
+            .expect("join")
+            .expect("serve ok");
+    }
 }
 
 #[tokio::test]
@@ -691,6 +909,297 @@ async fn empty_phone_discovery_reports_device_not_connected() {
     assert!(saw_err);
 
     send_json(&mut writer, r#"{"cmd":"shutdown","id":"sh-empty"}"#).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), serve_task)
+        .await
+        .expect("shutdown timeout")
+        .expect("join")
+        .expect("serve ok");
+}
+
+#[tokio::test]
+async fn concurrent_refresh_devices_and_bt_toggle_reply_all_ids_in_order() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let bt_gate = Arc::new(Notify::new());
+    let bt_calls = Arc::new(AtomicUsize::new(0));
+    let bt_refresh_started = Arc::new(Notify::new());
+    let bt_gate_on = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let bt_gate_c = Arc::clone(&bt_gate);
+    let bt_calls_c = Arc::clone(&bt_calls);
+    let bt_started_c = Arc::clone(&bt_refresh_started);
+    let bt_gate_on_c = Arc::clone(&bt_gate_on);
+    let bt_lister: BtDeviceLister = Arc::new(move || {
+        let calls = Arc::clone(&bt_calls_c);
+        let gate = Arc::clone(&bt_gate_c);
+        let started = Arc::clone(&bt_started_c);
+        let gate_on = Arc::clone(&bt_gate_on_c);
+        Box::pin(async move {
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            if n >= 1 && gate_on.load(Ordering::SeqCst) {
+                started.notify_waiters();
+                gate.notified().await;
+            }
+            Ok(Vec::new())
+        })
+    });
+    let phone_gate = Arc::new(Notify::new());
+    let phone_gate_on = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let phone_started = Arc::new(Notify::new());
+    let phone_calls = Arc::new(AtomicUsize::new(0));
+    let phone_gate_c = Arc::clone(&phone_gate);
+    let phone_gate_on_c = Arc::clone(&phone_gate_on);
+    let phone_started_c = Arc::clone(&phone_started);
+    struct GatedPhoneBackend {
+        devices: Vec<PhoneDeviceInfo>,
+        gate: Arc<Notify>,
+        gate_on: Arc<std::sync::atomic::AtomicBool>,
+        started: Arc<Notify>,
+        calls: Arc<AtomicUsize>,
+    }
+    impl PhoneBackend for GatedPhoneBackend {
+        fn platform(&self) -> PhonePlatform {
+            PhonePlatform::Android
+        }
+        fn list_devices<'a>(&'a self) -> BoxFuture<'a, Result<Vec<PhoneDeviceInfo>, String>> {
+            let devices = self.devices.clone();
+            let gate = Arc::clone(&self.gate);
+            let gate_on = Arc::clone(&self.gate_on);
+            let started = Arc::clone(&self.started);
+            let calls = Arc::clone(&self.calls);
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                if gate_on.load(Ordering::SeqCst) {
+                    started.notify_waiters();
+                    gate.notified().await;
+                }
+                Ok(devices)
+            })
+        }
+        fn is_screen_on<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<bool, String>> {
+            Box::pin(async { Ok(true) })
+        }
+        fn read_ui_text<'a>(&'a self, _: &'a str, _: &'a ScanRegion) -> BoxFuture<'a, Result<Vec<TextHit>, String>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn capture_screenshot<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Vec<u8>, String>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn perform_gesture<'a>(&'a self, _: &'a str, _: PhoneGestureKind, _: Option<(f32, f32)>) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn lock_device<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+    let android: Arc<dyn PhoneBackend> = Arc::new(GatedPhoneBackend {
+        devices: vec![PhoneDeviceInfo {
+            id: "emulator-5554".into(),
+            name: "Pixel".into(),
+            platform: PhonePlatform::Android,
+            connected: true,
+            status: Some("ready".into()),
+            capabilities: Vec::new(),
+            os_version: None,
+        }],
+        gate: phone_gate_c,
+        gate_on: phone_gate_on_c,
+        started: phone_started_c,
+        calls: Arc::clone(&phone_calls),
+    });
+    let opts = make_serve_opts(
+        tmp.path(),
+        r#"{"version":1,"bluetooth":{"enabled":false}}"#,
+        android,
+        bt_lister,
+    );
+    let (mut writer, mut lines, serve_task) = spawn_in_process_serve(opts);
+
+    // Wait for initial startup phone_devices (emulator-5554 differs from initial empty list).
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                if v.get("event").and_then(|x| x.as_str()) == Some("phone_devices") {
+                    return;
+                }
+            }
+        }
+        panic!("closed before startup phone_devices");
+    })
+    .await
+    .expect("startup timeout");
+    let wait_bt0 = Instant::now() + Duration::from_secs(2);
+    while bt_calls.load(Ordering::SeqCst) < 1 {
+        assert!(Instant::now() < wait_bt0, "startup BT probe did not run");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Case 1: Concurrent refreshes r1 and r2 while phone finishes first and BT stays blocked.
+    send_json(&mut writer, r#"{"cmd":"refresh_devices","id":"r1"}"#).await;
+    tokio::time::timeout(Duration::from_secs(2), bt_refresh_started.notified())
+        .await
+        .expect("r1 BT probe did not start");
+    send_json(&mut writer, r#"{"cmd":"refresh_devices","id":"r2"}"#).await;
+    send_json(&mut writer, r#"{"cmd":"get_state","id":"gs-coalesce"}"#).await;
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                if v.get("event").and_then(|x| x.as_str()) == Some("state_snapshot")
+                    && v.get("id").and_then(|x| x.as_str()) == Some("gs-coalesce")
+                {
+                    return;
+                }
+            }
+        }
+        panic!("closed before gs-coalesce");
+    })
+    .await
+    .expect("gs-coalesce timeout");
+    assert_eq!(bt_calls.load(Ordering::SeqCst), 2, "concurrent refreshes must coalesce BT probe");
+
+    bt_gate.notify_waiters();
+    let mut seq: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                let ev = v.get("event").and_then(|x| x.as_str()).unwrap_or("");
+                let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                if (id == "r1" || id == "r2") && (ev == "bluetooth_devices" || ev == "phone_devices") {
+                    seq.entry(id.to_string()).or_default().push(ev.to_string());
+                    if seq.get("r1").map(|v| v.len()) == Some(2)
+                        && seq.get("r2").map(|v| v.len()) == Some(2)
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+        panic!("closed before both r1 and r2 completed");
+    })
+    .await
+    .expect("timed out waiting for coalesced r1/r2 replies");
+    assert_eq!(seq.get("r1").map(Vec::as_slice), Some(["bluetooth_devices".into(), "phone_devices".into()].as_slice()));
+    assert_eq!(seq.get("r2").map(Vec::as_slice), Some(["bluetooth_devices".into(), "phone_devices".into()].as_slice()));
+
+    // Case 2: r3 pending while phone finishes first, then update_config toggles bluetooth.enabled false -> true.
+    let bt_calls_before_r3 = bt_calls.load(Ordering::SeqCst);
+    send_json(&mut writer, r#"{"cmd":"refresh_devices","id":"r3"}"#).await;
+    tokio::time::timeout(Duration::from_secs(2), bt_refresh_started.notified())
+        .await
+        .expect("r3 BT probe did not start");
+    send_json(
+        &mut writer,
+        r#"{"cmd":"update_config","id":"uc-bt-on","config":{"version":1,"bluetooth":{"enabled":true,"pollIntervalMs":5000}}}"#,
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                if v.get("event").and_then(|x| x.as_str()) == Some("ack")
+                    && v.get("id").and_then(|x| x.as_str()) == Some("uc-bt-on")
+                {
+                    assert_eq!(v.get("ok").and_then(|x| x.as_bool()), Some(true));
+                    return;
+                }
+            }
+        }
+        panic!("closed before uc-bt-on ack");
+    })
+    .await
+    .expect("uc-bt-on ack timeout");
+
+    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    while bt_calls.load(Ordering::SeqCst) < bt_calls_before_r3 + 2 {
+        assert!(Instant::now() < wait_deadline, "replacement BT refresh probe did not start");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    bt_gate.notify_waiters();
+
+    let r3_order = tokio::time::timeout(Duration::from_secs(2), async {
+        let mut events = Vec::new();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                let ev = v.get("event").and_then(|x| x.as_str()).unwrap_or("");
+                let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                if id == "r3" && (ev == "bluetooth_devices" || ev == "phone_devices") {
+                    events.push(ev.to_string());
+                    if events.len() == 2 {
+                        return events;
+                    }
+                }
+            }
+        }
+        events
+    })
+    .await
+    .expect("r3 dropped after bluetooth toggle");
+    assert_eq!(r3_order, vec!["bluetooth_devices", "phone_devices"]);
+
+    // Case 3: r4 emits bluetooth_devices first while phone is gated, then r5 arrives.
+    // r4 must receive phone_devices once with NO duplicate bluetooth_devices, and r5 must receive both in order.
+    bt_gate_on.store(false, Ordering::SeqCst);
+    phone_gate_on.store(true, Ordering::SeqCst);
+    send_json(&mut writer, r#"{"cmd":"refresh_devices","id":"r4"}"#).await;
+    tokio::time::timeout(Duration::from_secs(2), phone_started.notified())
+        .await
+        .expect("r4 phone probe did not start");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                if v.get("event").and_then(|x| x.as_str()) == Some("bluetooth_devices")
+                    && v.get("id").and_then(|x| x.as_str()) == Some("r4")
+                {
+                    return;
+                }
+            }
+        }
+        panic!("closed before r4 bluetooth_devices");
+    })
+    .await
+    .expect("r4 bluetooth_devices timeout");
+
+    send_json(&mut writer, r#"{"cmd":"refresh_devices","id":"r5"}"#).await;
+    let mut seq3: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    seq3.insert("r4".into(), vec!["bluetooth_devices".into()]);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                let ev = v.get("event").and_then(|x| x.as_str()).unwrap_or("");
+                let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                if id == "r5" && ev == "bluetooth_devices" {
+                    seq3.entry("r5".into()).or_default().push(ev.into());
+                    break;
+                }
+                if id == "r4" && (ev == "bluetooth_devices" || ev == "phone_devices") {
+                    seq3.entry("r4".into()).or_default().push(ev.into());
+                }
+            }
+        }
+    })
+    .await
+    .expect("r5 bluetooth_devices timeout");
+    phone_gate.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                let ev = v.get("event").and_then(|x| x.as_str()).unwrap_or("");
+                let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                if (id == "r4" || id == "r5") && (ev == "bluetooth_devices" || ev == "phone_devices") {
+                    seq3.entry(id.to_string()).or_default().push(ev.to_string());
+                    if seq3.get("r4").map(|v| v.len()) == Some(2)
+                        && seq3.get("r5").map(|v| v.len()) == Some(2)
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+        panic!("closed before r4/r5 completed");
+    })
+    .await
+    .expect("r4/r5 phone_devices timeout");
+    assert_eq!(seq3.get("r4").map(Vec::as_slice), Some(["bluetooth_devices".into(), "phone_devices".into()].as_slice()));
+    assert_eq!(seq3.get("r5").map(Vec::as_slice), Some(["bluetooth_devices".into(), "phone_devices".into()].as_slice()));
+
+    send_json(&mut writer, r#"{"cmd":"shutdown","id":"sh-conc"}"#).await;
     let _ = tokio::time::timeout(Duration::from_secs(2), serve_task)
         .await
         .expect("shutdown timeout")
