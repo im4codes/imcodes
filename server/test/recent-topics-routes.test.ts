@@ -5,10 +5,17 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   RECENT_TOPICS_API_PATH,
   RECENT_TOPIC_ERRORS,
+  RECENT_TOPIC_LIMITS,
   RECENT_TOPIC_STATUSES,
   formatTopicMountQuote,
 } from '../../shared/recent-topics.js';
 import type { Database } from '../src/db/client.js';
+import {
+  enforceRecentTopicRetention,
+  pruneExpiredRecentTopicsIfDue,
+  recordRecentTopic,
+  resetRecentTopicRetentionThrottleForTests,
+} from '../src/db/recent-topics.js';
 import type { Env } from '../src/env.js';
 
 const { authState, authorityState, serverRoles, allowedSessions, notifySpy } = vi.hoisted(() => ({
@@ -124,11 +131,28 @@ function makeInMemoryDb() {
     if (sql.includes('ILIKE')) {
       const m = /ILIKE \$(\d+)/.exec(sql);
       if (m) {
-        const needle = String(params[Number(m[1]) - 1] ?? '').replace(/%/g, '').replace(/\\(.)/g, '$1').toLowerCase();
+        const pattern = String(params[Number(m[1]) - 1] ?? '');
+        let regexSrc = '^';
+        for (let i = 0; i < pattern.length; i += 1) {
+          const ch = pattern[i]!;
+          if (ch === '\\' && i + 1 < pattern.length) {
+            const next = pattern[i + 1]!;
+            regexSrc += next.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            i += 1;
+          } else if (ch === '%') {
+            regexSrc += '.*';
+          } else if (ch === '_') {
+            regexSrc += '.';
+          } else {
+            regexSrc += ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          }
+        }
+        regexSrc += '$';
+        const re = new RegExp(regexSrc, 'i');
         out = out.filter((r) => (
-          r.title.toLowerCase().includes(needle)
-          || r.summary.toLowerCase().includes(needle)
-          || (r.topic_key ?? '').toLowerCase().includes(needle)
+          re.test(r.title)
+          || re.test(r.summary)
+          || re.test(r.topic_key ?? '')
         ));
       }
     }
@@ -177,8 +201,11 @@ function makeInMemoryDb() {
         return rows.filter((r) => ids.has(r.id)).sort((a, b) => a.id.localeCompare(b.id)).map((r) => ({ ...r })) as T[];
       }
       if (sql.includes('FROM recent_topics')) {
-        const filtered = filterRows(sql, params)
-          .sort((a, b) => (a.pinned !== b.pinned ? (a.pinned ? -1 : 1) : b.updated_at - a.updated_at));
+        const filtered = filterRows(sql, params).sort((a, b) => {
+          if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+          if (a.updated_at !== b.updated_at) return b.updated_at - a.updated_at;
+          return b.id.localeCompare(a.id);
+        });
         const limit = Number(params[params.length - 2] ?? 30);
         const offset = Number(params[params.length - 1] ?? 0);
         return filtered.slice(offset, offset + limit).map((r) => ({ ...r })) as T[];
@@ -280,6 +307,30 @@ function makeInMemoryDb() {
       return null;
     },
     execute: async (sql: string, params: unknown[] = []) => {
+      if (sql.startsWith('UPDATE recent_topics') && sql.includes('SET archived = TRUE') && sql.includes('updated_at < $2')) {
+        const uid = params[0] as string;
+        const cutoff = Number(params[1]);
+        let changes = 0;
+        for (const r of rows) {
+          if (r.user_id === uid && !r.archived && !r.pinned && r.updated_at < cutoff) {
+            r.archived = true;
+            changes += 1;
+          }
+        }
+        return { changes };
+      }
+      if (sql.startsWith('UPDATE recent_topics') && sql.includes('SET archived = TRUE') && sql.includes('OFFSET $2')) {
+        const uid = params[0] as string;
+        const offset = Number(params[1]);
+        const candidates = rows
+          .filter((r) => r.user_id === uid && !r.archived && !r.pinned)
+          .sort((a, b) => (a.updated_at !== b.updated_at ? b.updated_at - a.updated_at : b.id.localeCompare(a.id)));
+        const toArchive = candidates.slice(offset);
+        for (const r of toArchive) {
+          r.archived = true;
+        }
+        return { changes: toArchive.length };
+      }
       if (sql.startsWith('UPDATE recent_topics') && sql.includes('SET status = $5')) {
         let changes = 0;
         for (const r of rows) {
@@ -370,6 +421,7 @@ describe('recent-topics HTTP routes', () => {
     serverRoles.clear();
     allowedSessions.clear();
     notifySpy.mockClear();
+    resetRecentTopicRetentionThrottleForTests();
     serverRoles.set('srv-1:user-1', 'owner');
     serverRoles.set('srv-2:user-1', 'owner');
     serverRoles.set('srv-1:user-2', 'none');
@@ -1040,5 +1092,188 @@ describe('recent-topics HTTP routes', () => {
     expect(unpinRes.status).toBe(200);
     const unpinned = (await unpinRes.json() as { topic: { pinned: boolean } }).topic;
     expect(unpinned.pinned).toBe(false);
+  });
+
+  it('auto-archives unpinned topics older than 30 days or beyond 200 cap while exempting pinned and isolating users', async () => {
+    const { db, rows } = makeInMemoryDb();
+    const app = makeApp(db);
+    const now = Date.now() - 5000;
+    const thirtyDaysMs = RECENT_TOPIC_LIMITS.AUTO_ARCHIVE_MAX_AGE_MS;
+
+    const pushRow = (overrides: Partial<StoredTopic> & { id: string }) => {
+      rows.push({
+        user_id: 'user-1',
+        server_id: 'srv-1',
+        server_name: 'mini',
+        session_name: 'deck_cd_brain',
+        project_name: 'imcodes',
+        project_dir: '/repo',
+        topic_key: null,
+        title: overrides.id,
+        summary: '',
+        status: 'active',
+        start_event_id: null,
+        start_event_ts: null,
+        end_event_id: null,
+        end_event_ts: null,
+        turn_count: 1,
+        pinned: false,
+        archived: false,
+        created_at: now,
+        updated_at: now,
+        ...overrides,
+      });
+    };
+
+    // 1) 250 unpinned + 10 pinned (all 60 days old) -> ALL 10 pinned stay unarchived, all 250 unpinned archived.
+    for (let i = 0; i < 250; i += 1) {
+      pushRow({ id: `old_u_${i}`, updated_at: now - 60 * 86_400_000, created_at: now - 60 * 86_400_000 });
+    }
+    for (let i = 0; i < 10; i += 1) {
+      pushRow({ id: `old_p_${i}`, pinned: true, updated_at: now - 60 * 86_400_000, created_at: now - 60 * 86_400_000 });
+    }
+    // User B topic older than 30 days should NOT be touched by User A's retention.
+    pushRow({ id: 'u2_old', user_id: 'user-2', updated_at: now - 60 * 86_400_000, created_at: now - 60 * 86_400_000 });
+
+    await enforceRecentTopicRetention(db, { userId: 'user-1', now });
+    expect(rows.filter((r) => r.id.startsWith('old_p_') && !r.archived)).toHaveLength(10);
+    expect(rows.filter((r) => r.id.startsWith('old_u_') && r.archived)).toHaveLength(250);
+    expect(rows.find((r) => r.id === 'old_u_0')?.updated_at).toBe(now - 60 * 86_400_000);
+    expect(rows.find((r) => r.id === 'u2_old')?.archived).toBe(false);
+
+    // 2) Exact age boundary: now - 30d stays unarchived, now - 30d - 1ms gets archived.
+    rows.length = 0;
+    pushRow({ id: 'edge_keep', updated_at: now - thirtyDaysMs });
+    pushRow({ id: 'edge_archive', updated_at: now - thirtyDaysMs - 1 });
+    await enforceRecentTopicRetention(db, { userId: 'user-1', now });
+    expect(rows.find((r) => r.id === 'edge_keep')?.archived).toBe(false);
+    expect(rows.find((r) => r.id === 'edge_archive')?.archived).toBe(true);
+
+    // 3) Exact count boundary: 200 unpinned within 30d -> 0 archived; 201st inserted -> oldest 1 archived.
+    rows.length = 0;
+    for (let i = 0; i < 200; i += 1) {
+      pushRow({ id: `fresh_${String(i).padStart(3, '0')}`, updated_at: now - (200 - i) * 1000 });
+    }
+    pushRow({ id: 'u2_keep', user_id: 'user-2', updated_at: now - 500_000 });
+    await enforceRecentTopicRetention(db, { userId: 'user-1', now });
+    expect(rows.filter((r) => r.id.startsWith('fresh_') && r.archived)).toHaveLength(0);
+
+    const created201 = await recordRecentTopic(db, {
+      userId: 'user-1',
+      now: now + 1000,
+      input: { serverId: 'srv-1', sessionName: 'deck_cd_brain', title: 'Topic 201' },
+    });
+    expect(created201.status).toBe('ok');
+    expect(rows.find((r) => r.id === 'fresh_000')?.archived).toBe(true);
+    expect(rows.find((r) => r.id === 'fresh_000')?.updated_at).toBe(now - 200_000);
+    expect(rows.filter((r) => r.user_id === 'user-1' && !r.archived && !r.pinned)).toHaveLength(200);
+    expect(rows.find((r) => r.id === 'u2_keep')?.archived).toBe(false);
+
+    // 4) Unpinning a pinned topic when already at 200 unpinned archives the oldest unpinned.
+    pushRow({ id: 'pin_then_unpin', pinned: true, updated_at: now });
+    const unpinRes = await app.request(`${RECENT_TOPICS_API_PATH}/pin_then_unpin`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pinned: false }),
+    });
+    expect(unpinRes.status).toBe(200);
+    expect(rows.find((r) => r.id === 'fresh_001')?.archived).toBe(true);
+    expect(rows.filter((r) => r.user_id === 'user-1' && !r.archived && !r.pinned)).toHaveLength(200);
+
+    // 5) Default GET excludes archived topics; includeArchived=true returns them.
+    const defaultList = await (await app.request(`${RECENT_TOPICS_API_PATH}?pageSize=100`)).json() as { total: number; items: Array<{ id: string }> };
+    expect(defaultList.total).toBe(200);
+    expect(defaultList.items.some((it) => it.id === 'fresh_000')).toBe(false);
+    const archivedList = await (await app.request(`${RECENT_TOPICS_API_PATH}?includeArchived=true&pageSize=100`)).json() as { total: number };
+    expect(archivedList.total).toBe(202);
+  });
+
+  it('throttles retention pruning on GET reads and escapes LIKE wildcards safely in search q', async () => {
+    const { db, rows } = makeInMemoryDb();
+    const app = makeApp(db);
+    const realNow = Date.now();
+
+    rows.push({
+      id: 'stale_1',
+      user_id: 'user-1',
+      server_id: 'srv-1',
+      server_name: 'mini',
+      session_name: 'deck_cd_brain',
+      project_name: 'imcodes',
+      project_dir: '/repo',
+      topic_key: 'wild_100%_key\\x',
+      title: '100% real_match\\path',
+      summary: 'escaped search check',
+      status: 'active',
+      start_event_id: null,
+      start_event_ts: null,
+      end_event_id: null,
+      end_event_ts: null,
+      turn_count: 1,
+      pinned: false,
+      archived: false,
+      created_at: realNow - 40 * 86_400_000,
+      updated_at: realNow - 40 * 86_400_000,
+    });
+    rows.push({
+      id: 'decoy_1',
+      user_id: 'user-1',
+      server_id: 'srv-1',
+      server_name: 'mini',
+      session_name: 'deck_cd_brain',
+      project_name: 'imcodes',
+      project_dir: '/repo',
+      topic_key: 'normal-key',
+      title: '100X realZmatchYpath',
+      summary: 'should not match escaped wildcards',
+      status: 'active',
+      start_event_id: null,
+      start_event_ts: null,
+      end_event_id: null,
+      end_event_ts: null,
+      turn_count: 1,
+      pinned: false,
+      archived: false,
+      created_at: realNow,
+      updated_at: realNow,
+    });
+
+    // includeArchived=true MUST skip automatic retention pruning.
+    const incArch = await (await app.request(`${RECENT_TOPICS_API_PATH}?includeArchived=true`)).json() as { total: number };
+    expect(incArch.total).toBe(2);
+    expect(rows.find((r) => r.id === 'stale_1')?.archived).toBe(false);
+
+    // First default GET prunes stale_1.
+    const firstDefault = await (await app.request(RECENT_TOPICS_API_PATH)).json() as { total: number; items: Array<{ id: string }> };
+    expect(firstDefault.total).toBe(1);
+    expect(firstDefault.items.map((x) => x.id)).toEqual(['decoy_1']);
+    expect(rows.find((r) => r.id === 'stale_1')?.archived).toBe(true);
+
+    // A stale row appearing within the 1h throttle window is NOT pruned yet.
+    rows.push({
+      ...rows[1]!,
+      id: 'stale_throttled',
+      updated_at: realNow - 40 * 86_400_000,
+      created_at: realNow - 40 * 86_400_000,
+    });
+    await pruneExpiredRecentTopicsIfDue(db, 'user-1', realNow + 60_000);
+    expect(rows.find((r) => r.id === 'stale_throttled')?.archived).toBe(false);
+
+    // After 1h window passes, pruneExpiredRecentTopicsIfDue runs again.
+    await pruneExpiredRecentTopicsIfDue(db, 'user-1', realNow + 61 * 60_000);
+    expect(rows.find((r) => r.id === 'stale_throttled')?.archived).toBe(true);
+
+    // Escaped LIKE search with %, _, \ matches ONLY the literal row (not decoy_1).
+    const qWild = encodeURIComponent('100% real_match\\path');
+    const searchRes = await (await app.request(`${RECENT_TOPICS_API_PATH}?includeArchived=true&q=${qWild}`)).json() as {
+      total: number;
+      items: Array<{ id: string }>;
+    };
+    expect(searchRes.total).toBe(1);
+    expect(searchRes.items.map((x) => x.id)).toEqual(['stale_1']);
+
+    // Query > MAX_QUERY_CHARS rejected with 400.
+    const tooLong = await app.request(`${RECENT_TOPICS_API_PATH}?q=${'a'.repeat(RECENT_TOPIC_LIMITS.MAX_QUERY_CHARS + 1)}`);
+    expect(tooLong.status).toBe(400);
   });
 });

@@ -3,7 +3,7 @@
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
-import { RECENT_TOPIC_SCOPES, type RecentTopicRecord } from '@shared/recent-topics.js';
+import { RECENT_TOPIC_LIMITS, RECENT_TOPIC_SCOPES, type RecentTopicRecord } from '@shared/recent-topics.js';
 
 const { fetchMock, updateMock, deleteMock, jumpMock } = vi.hoisted(() => ({
   fetchMock: vi.fn(),
@@ -520,5 +520,330 @@ describe('RecentTopicsPanel & store', () => {
     await waitFor(() => expect(screen.getByTestId('recent-topics-error')).toBeTruthy());
     await new Promise((r) => setTimeout(r, 80));
     expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it('loads multiple pages with deduplication, preserves fixed pageSize=30 on refresh, updates hasMore on delete, and discards stale page 2', async () => {
+    const p1Items = Array.from({ length: 30 }, (_, i) => makeTopic({ id: `t_${i + 1}`, title: `Topic ${i + 1}` }));
+    const p2Items = [
+      // Duplicate ID shifted from page 1 must be deduplicated cleanly.
+      makeTopic({ id: 't_30', title: 'Topic 30 Dup' }),
+      ...Array.from({ length: 29 }, (_, i) => makeTopic({ id: `t_${i + 31}`, title: `Topic ${i + 31}` })),
+    ];
+    const p3Items = Array.from({ length: 5 }, (_, i) => makeTopic({ id: `t_${i + 60}`, title: `Topic ${i + 60}` }));
+
+    fetchMock
+      .mockResolvedValueOnce({
+        items: p1Items,
+        total: 64,
+        page: 1,
+        pageSize: 30,
+        totalPages: 3,
+        counts: { total: 64, pinned: 0, active: 64 },
+      })
+      .mockResolvedValueOnce({
+        items: p2Items,
+        total: 64,
+        page: 2,
+        pageSize: 30,
+        totalPages: 3,
+        counts: { total: 64, pinned: 0, active: 64 },
+      })
+      .mockResolvedValueOnce({
+        items: p3Items,
+        total: 64,
+        page: 3,
+        pageSize: 30,
+        totalPages: 3,
+        counts: { total: 64, pinned: 0, active: 64 },
+      })
+      // Refresh after page 3 fetched: fixed pageSize=30 for pages 1..3.
+      .mockResolvedValueOnce({
+        items: p1Items,
+        total: 64,
+        page: 1,
+        pageSize: 30,
+        totalPages: 3,
+        counts: { total: 64, pinned: 0, active: 64 },
+      })
+      .mockResolvedValueOnce({
+        items: p2Items.slice(1),
+        total: 64,
+        page: 2,
+        pageSize: 30,
+        totalPages: 3,
+        counts: { total: 64, pinned: 0, active: 64 },
+      })
+      .mockResolvedValueOnce({
+        items: p3Items,
+        total: 64,
+        page: 3,
+        pageSize: 30,
+        totalPages: 3,
+        counts: { total: 64, pinned: 0, active: 64 },
+      });
+
+    render(
+      <RecentTopicsPanel
+        authUserId="u1"
+        selectedServerId="srv-1"
+        activeSessionName="deck_cd_brain"
+        visible
+        onJumpTopic={vi.fn()}
+        onQuoteTopic={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => expect(screen.getByTestId('recent-topics-load-more-btn')).toBeTruthy());
+    fireEvent.click(screen.getByTestId('recent-topics-load-more-btn'));
+    await waitFor(() => expect(screen.getByTestId('recent-topic-card-t_59')).toBeTruthy());
+    expect(fetchMock).toHaveBeenLastCalledWith(expect.objectContaining({ page: 2, pageSize: 30 }));
+    // t_30 appears exactly once despite overlap.
+    expect(screen.getAllByTestId('recent-topic-card-t_30')).toHaveLength(1);
+    expect(screen.getByTestId('recent-topics-load-more-btn')).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId('recent-topics-load-more-btn'));
+    await waitFor(() => expect(screen.getByTestId('recent-topic-card-t_64')).toBeTruthy());
+    expect(fetchMock).toHaveBeenLastCalledWith(expect.objectContaining({ page: 3, pageSize: 30 }));
+    expect(screen.queryByTestId('recent-topics-load-more-btn')).toBeNull();
+
+    // Refresh fetches pages 1, 2, 3 with fixed pageSize: 30 (never pageSize: 60 or 90).
+    fetchMock.mockClear();
+    fireEvent.click(screen.getByTestId('recent-topics-refresh-btn'));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+    expect(fetchMock).toHaveBeenNthCalledWith(1, expect.objectContaining({ page: 1, pageSize: 30 }));
+    expect(fetchMock).toHaveBeenNthCalledWith(2, expect.objectContaining({ page: 2, pageSize: 30 }));
+    expect(fetchMock).toHaveBeenNthCalledWith(3, expect.objectContaining({ page: 3, pageSize: 30 }));
+  });
+
+  it('hides Load More after delete drops total to loaded page boundary and discards stale page 2 on scope switch', async () => {
+    const p1 = Array.from({ length: 30 }, (_, i) => makeTopic({ id: `d_${i + 1}`, title: `Del ${i + 1}` }));
+    deleteMock.mockResolvedValue(true);
+
+    let resolvePage2!: (val: unknown) => void;
+    fetchMock
+      .mockResolvedValueOnce({
+        items: p1,
+        total: 31,
+        page: 1,
+        pageSize: 30,
+        totalPages: 2,
+        counts: { total: 31, pinned: 0, active: 31 },
+      })
+      .mockImplementationOnce(() => new Promise((resolve) => { resolvePage2 = resolve; }))
+      .mockResolvedValueOnce({
+        items: [makeTopic({ id: 'srv_only', title: 'Server Only' })],
+        total: 1,
+        page: 1,
+        pageSize: 30,
+        totalPages: 1,
+        counts: { total: 1, pinned: 0, active: 1 },
+      });
+
+    render(
+      <RecentTopicsPanel
+        authUserId="u1"
+        selectedServerId="srv-1"
+        activeSessionName="deck_cd_brain"
+        visible
+        onJumpTopic={vi.fn()}
+        onQuoteTopic={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => expect(screen.getByTestId('recent-topics-load-more-btn')).toBeTruthy());
+
+    // Start page 2 request, then switch scope before it resolves -> stale page 2 discarded.
+    fireEvent.click(screen.getByTestId('recent-topics-load-more-btn'));
+    fireEvent.click(screen.getByTestId('recent-topics-scope-server'));
+    await waitFor(() => expect(screen.getByTestId('recent-topic-card-srv_only')).toBeTruthy());
+    resolvePage2({
+      items: [makeTopic({ id: 'stale_p2', title: 'Stale Page 2' })],
+      total: 31,
+      page: 2,
+      pageSize: 30,
+      totalPages: 2,
+      counts: { total: 31, pinned: 0, active: 31 },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByTestId('recent-topic-card-stale_p2')).toBeNull();
+    expect(screen.getByTestId('recent-topic-card-srv_only')).toBeTruthy();
+
+    // Now test delete boundary: total=31 -> delete 1 -> total=30 -> hasMore=false.
+    cleanup();
+    clearRecentTopicsStore();
+    setRecentTopicsPanelOpen(true);
+    setRecentTopicsCollapsed(false);
+    fetchMock.mockReset();
+    fetchMock.mockResolvedValueOnce({
+      items: p1,
+      total: 31,
+      page: 1,
+      pageSize: 30,
+      totalPages: 2,
+      counts: { total: 31, pinned: 0, active: 31 },
+    });
+    render(
+      <RecentTopicsPanel
+        authUserId="u1"
+        selectedServerId="srv-1"
+        activeSessionName="deck_cd_brain"
+        visible
+        onJumpTopic={vi.fn()}
+        onQuoteTopic={vi.fn()}
+      />,
+    );
+    await waitFor(() => expect(screen.getByTestId('recent-topics-load-more-btn')).toBeTruthy());
+    const card1 = screen.getByTestId('recent-topic-card-d_1');
+    fireEvent.click(card1.querySelector('[data-testid="recent-topic-delete-btn"]')!);
+    await waitFor(() => expect(deleteMock).toHaveBeenCalledWith('d_1'));
+    await waitFor(() => expect(screen.queryByTestId('recent-topics-load-more-btn')).toBeNull());
+  });
+
+  it('debounces search input, clamps >200 chars, clears immediately, shows searchEmpty, forwards q to Load More, and clears on auth switch', async () => {
+    fetchMock.mockResolvedValue({
+      items: [makeTopic({ id: 'base_1', title: 'Base Topic' })],
+      total: 1,
+      page: 1,
+      pageSize: 30,
+      totalPages: 1,
+      counts: { total: 1, pinned: 0, active: 1 },
+    });
+
+    const { rerender } = render(
+      <RecentTopicsPanel
+        authUserId="u1"
+        selectedServerId="srv-1"
+        activeSessionName="deck_cd_brain"
+        visible
+        onJumpTopic={vi.fn()}
+        onQuoteTopic={vi.fn()}
+      />,
+    );
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+
+    const input = screen.getByTestId('recent-topics-search-input') as HTMLInputElement;
+    // Rapid typing should debounce into a single query request.
+    fetchMock.mockResolvedValueOnce({
+      items: [],
+      total: 0,
+      page: 1,
+      pageSize: 30,
+      totalPages: 0,
+      counts: { total: 1, pinned: 0, active: 1 },
+    });
+    fireEvent.input(input, { target: { value: 'a' } });
+    fireEvent.input(input, { target: { value: 'au' } });
+    fireEvent.input(input, { target: { value: 'auth' } });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2), { timeout: 1000 });
+    expect(fetchMock).toHaveBeenLastCalledWith(expect.objectContaining({ q: 'auth', page: 1, pageSize: 30 }));
+    await waitFor(() => expect(screen.getByTestId('recent-topics-search-empty')).toBeTruthy());
+
+    // Clear button resets immediately without waiting for debounce.
+    fetchMock.mockResolvedValueOnce({
+      items: Array.from({ length: 30 }, (_, i) => makeTopic({ id: `m_${i + 1}`, title: `Match ${i + 1}` })),
+      total: 35,
+      page: 1,
+      pageSize: 30,
+      totalPages: 2,
+      counts: { total: 35, pinned: 0, active: 35 },
+    });
+    fireEvent.click(screen.getByTestId('recent-topics-search-clear'));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+    expect(input.value).toBe('');
+    expect(fetchMock).toHaveBeenLastCalledWith(expect.objectContaining({ q: undefined, page: 1, pageSize: 30 }));
+
+    // Search query clamped to MAX_QUERY_CHARS (200) and forwarded on Load More.
+    const longQ = 'x'.repeat(RECENT_TOPIC_LIMITS.MAX_QUERY_CHARS + 25);
+    const expectedQ = 'x'.repeat(RECENT_TOPIC_LIMITS.MAX_QUERY_CHARS);
+    fetchMock.mockResolvedValueOnce({
+      items: Array.from({ length: 30 }, (_, i) => makeTopic({ id: `q_${i + 1}`, title: `Q ${i + 1}` })),
+      total: 35,
+      page: 1,
+      pageSize: 30,
+      totalPages: 2,
+      counts: { total: 35, pinned: 0, active: 35 },
+    });
+    fetchMock.mockResolvedValueOnce({
+      items: Array.from({ length: 5 }, (_, i) => makeTopic({ id: `q_${i + 31}`, title: `Q ${i + 31}` })),
+      total: 35,
+      page: 2,
+      pageSize: 30,
+      totalPages: 2,
+      counts: { total: 35, pinned: 0, active: 35 },
+    });
+    fireEvent.input(input, { target: { value: longQ } });
+    expect(input.value.length).toBe(RECENT_TOPIC_LIMITS.MAX_QUERY_CHARS);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(4), { timeout: 1000 });
+    expect(fetchMock).toHaveBeenLastCalledWith(expect.objectContaining({ q: expectedQ, page: 1, pageSize: 30 }));
+
+    fireEvent.click(screen.getByTestId('recent-topics-load-more-btn'));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(5));
+    expect(fetchMock).toHaveBeenLastCalledWith(expect.objectContaining({ q: expectedQ, page: 2, pageSize: 30 }));
+
+    // Auth account switch clears both store query and search draft input.
+    rerender(
+      <RecentTopicsPanel
+        authUserId="u2"
+        selectedServerId="srv-1"
+        activeSessionName="deck_cd_brain"
+        visible
+        onJumpTopic={vi.fn()}
+        onQuoteTopic={vi.fn()}
+      />,
+    );
+    await waitFor(() => expect(input.value).toBe(''));
+  });
+
+  it('recovers from a failing in-flight loadMore when an invalidation arrived mid-flight', async () => {
+    const p1 = Array.from({ length: 30 }, (_, i) => makeTopic({ id: `lm_${i + 1}`, title: `LM ${i + 1}` }));
+    let rejectLoadMore!: (err: unknown) => void;
+    fetchMock
+      .mockResolvedValueOnce({
+        items: p1,
+        total: 40,
+        page: 1,
+        pageSize: 30,
+        totalPages: 2,
+        counts: { total: 40, pinned: 0, active: 40 },
+      })
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectLoadMore = reject; }))
+      .mockResolvedValueOnce({
+        items: [makeTopic({ id: 'lm_fresh', title: 'LM Fresh' })],
+        total: 1,
+        page: 1,
+        pageSize: 30,
+        totalPages: 1,
+        counts: { total: 1, pinned: 0, active: 1 },
+      });
+
+    render(
+      <RecentTopicsPanel
+        authUserId="u1"
+        selectedServerId="srv-1"
+        activeSessionName="deck_cd_brain"
+        visible
+        onJumpTopic={vi.fn()}
+        onQuoteTopic={vi.fn()}
+      />,
+    );
+    await waitFor(() => expect(screen.getByTestId('recent-topics-load-more-btn')).toBeTruthy());
+
+    fireEvent.click(screen.getByTestId('recent-topics-load-more-btn'));
+    invalidateRecentTopics();
+    rejectLoadMore(new Error('loadMore failed'));
+    await waitFor(() => expect(screen.getByTestId('recent-topic-card-lm_fresh')).toBeTruthy());
+    expect(screen.queryByTestId('recent-topics-error')).toBeNull();
+  });
+
+  it('defines narrow-sidebar anti-clipping CSS for search and load-more in dark and light themes', () => {
+    const darkCss = readFileSync(resolve(__dirname, '../src/styles/26-recent-topics.css'), 'utf8');
+    const lightCss = readFileSync(resolve(__dirname, '../src/styles/light/17-recent-topics.css'), 'utf8');
+    expect(darkCss).toContain('.recent-topics-search-wrap');
+    for (const selector of ['.recent-topics-search-input', '.recent-topics-search-clear', '.recent-topics-load-more-btn']) {
+      expect(darkCss).toContain(selector);
+      expect(lightCss).toContain(selector);
+    }
+    expect(darkCss).toContain('::-webkit-search-cancel-button');
   });
 });

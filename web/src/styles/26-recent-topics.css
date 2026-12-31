@@ -408,3 +408,98 @@
 .recent-topics-resize-handle:hover {
   background: rgba(99, 102, 241, 0.26);
 }
+
+.recent-topics-search-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.recent-topics-search-input {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  height: 24px;
+  padding: 2px 22px 2px 8px;
+  font-size: 11px;
+  line-height: 1.2;
+  color: rgba(241, 245, 249, 0.94);
+  background: rgba(15, 23, 42, 0.48);
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  border-radius: 6px;
+  outline: none;
+}
+
+.recent-topics-search-input::placeholder {
+  color: rgba(148, 163, 184, 0.72);
+}
+
+.recent-topics-search-input:focus {
+  border-color: rgba(129, 140, 248, 0.65);
+}
+
+.recent-topics-search-input::-webkit-search-cancel-button {
+  display: none;
+  -webkit-appearance: none;
+}
+
+.recent-topics-search-clear {
+  position: absolute;
+  right: 3px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: rgba(148, 163, 184, 0.9);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.recent-topics-search-clear:hover {
+  background: rgba(148, 163, 184, 0.18);
+  color: #f8fafc;
+}
+
+.recent-topics-load-more-btn {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  margin-top: 6px;
+  padding: 4px 8px;
+  font-size: 11px;
+  font-weight: 500;
+  color: rgba(203, 213, 225, 0.9);
+  background: rgba(30, 41, 59, 0.56);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.recent-topics-load-more-btn:hover:not(:disabled) {
+  background: rgba(99, 102, 241, 0.18);
+  border-color: rgba(129, 140, 248, 0.42);
+  color: #e0e7ff;
+}
+
+.recent-topics-load-more-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}

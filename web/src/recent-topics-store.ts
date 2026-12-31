@@ -1,4 +1,5 @@
 import {
+  RECENT_TOPIC_LIMITS,
   RECENT_TOPIC_SCOPES,
   isRecentTopicScope,
   type RecentTopicCounts,
@@ -16,6 +17,12 @@ export interface RecentTopicsState {
   items: RecentTopicRecord[];
   counts: RecentTopicCounts;
   scope: RecentTopicScope;
+  query: string;
+  page: number;
+  total: number;
+  totalPages: number;
+  hasMore: boolean;
+  loadingMore: boolean;
   panelOpen: boolean;
   collapsed: boolean;
   showSummary: boolean;
@@ -49,6 +56,7 @@ const DEFAULT_PANEL_HEIGHT = 240;
 const MIN_PANEL_HEIGHT = 120;
 const MAX_PANEL_HEIGHT = 600;
 const RECENT_TOPICS_TTL_MS = 30_000;
+const MAX_REFRESH_PAGES = 4;
 
 function readStorage(key: string): string | null {
   try {
@@ -89,6 +97,12 @@ function emptyState(): RecentTopicsState {
     items: [],
     counts: { total: 0, pinned: 0, active: 0 },
     scope: loadInitialScope(),
+    query: '',
+    page: 1,
+    total: 0,
+    totalPages: 0,
+    hasMore: false,
+    loadingMore: false,
     panelOpen: loadInitialBool(STORAGE_KEY_OPEN, true),
     collapsed: loadInitialBool(STORAGE_KEY_COLLAPSED, true),
     showSummary: loadInitialBool(STORAGE_KEY_SHOW_SUMMARY, false),
@@ -122,10 +136,39 @@ function buildScopeKey(scope: RecentTopicsAuthScope | null | undefined): string 
   return `${base}|${userId}`;
 }
 
-function buildQueryKey(scope: RecentTopicScope, serverId?: string | null, sessionName?: string | null): string {
-  if (scope === RECENT_TOPIC_SCOPES.SERVER) return `${scope}|${serverId ?? ''}`;
-  if (scope === RECENT_TOPIC_SCOPES.SESSION) return `${scope}|${serverId ?? ''}|${sessionName ?? ''}`;
-  return scope;
+function normalizeQuery(raw: string): string {
+  return raw.trim().slice(0, RECENT_TOPIC_LIMITS.MAX_QUERY_CHARS);
+}
+
+function buildQueryKey(
+  scope: RecentTopicScope,
+  serverId?: string | null,
+  sessionName?: string | null,
+  query?: string,
+): string {
+  const q = query ?? '';
+  if (scope === RECENT_TOPIC_SCOPES.SERVER) return `${scope}|${serverId ?? ''}|q:${q}`;
+  if (scope === RECENT_TOPIC_SCOPES.SESSION) return `${scope}|${serverId ?? ''}|${sessionName ?? ''}|q:${q}`;
+  return `${scope}|q:${q}`;
+}
+
+function mergeUniqueTopics(
+  base: RecentTopicRecord[],
+  incoming: RecentTopicRecord[],
+): RecentTopicRecord[] {
+  const seen = new Set<string>();
+  const out: RecentTopicRecord[] = [];
+  for (const item of base) {
+    if (seen.has(item.id)) continue;
+    seen.add(item.id);
+    out.push(item);
+  }
+  for (const item of incoming) {
+    if (seen.has(item.id)) continue;
+    seen.add(item.id);
+    out.push(item);
+  }
+  return out;
 }
 
 function itemsEqual(a: RecentTopicRecord[], b: RecentTopicRecord[]): boolean {
@@ -232,15 +275,58 @@ export function setRecentTopicsScope(scope: RecentTopicScope): void {
   lastQueryKey = null;
   lastFetchAt = 0;
   inflight = null;
+  if (coalesceTimer) {
+    clearTimeout(coalesceTimer);
+    coalesceTimer = null;
+  }
   state = {
     ...state,
     scope,
     items: [],
     counts: { total: 0, pinned: 0, active: 0 },
+    page: 1,
+    total: 0,
+    totalPages: 0,
+    hasMore: false,
     loading: false,
+    loadingMore: false,
     error: null,
   };
   emit();
+}
+
+export function setRecentTopicsQuery(rawQuery: string): void {
+  const query = normalizeQuery(rawQuery);
+  if (state.query === query) return;
+  activeRequestId += 1;
+  activeQueryKey = null;
+  lastQueryKey = null;
+  lastFetchAt = 0;
+  inflight = null;
+  if (coalesceTimer) {
+    clearTimeout(coalesceTimer);
+    coalesceTimer = null;
+  }
+  state = {
+    ...state,
+    query,
+    items: [],
+    page: 1,
+    total: 0,
+    totalPages: 0,
+    hasMore: false,
+    loading: false,
+    loadingMore: false,
+    error: null,
+  };
+  emit();
+  if (visiblePanelCount > 0 && authScopeKey) {
+    void refreshRecentTopics({
+      serverId: lastContext.serverId,
+      sessionName: lastContext.sessionName,
+      force: true,
+    });
+  }
 }
 
 export function setRecentTopicsPanelOpen(open: boolean): void {
@@ -345,13 +431,14 @@ export async function refreshRecentTopics(args: RefreshRecentTopicsArgs = {}): P
     sessionName: args.sessionName ?? null,
   };
   const scope = state.scope;
+  const query = state.query;
   if (scope === RECENT_TOPIC_SCOPES.SERVER && !lastContext.serverId) {
     return;
   }
   if (scope === RECENT_TOPIC_SCOPES.SESSION && (!lastContext.serverId || !lastContext.sessionName)) {
     return;
   }
-  const queryKey = buildQueryKey(scope, lastContext.serverId, lastContext.sessionName);
+  const queryKey = buildQueryKey(scope, lastContext.serverId, lastContext.sessionName, query);
   const now = Date.now();
   if (!args.force && !dirty && lastQueryKey === queryKey && now - lastFetchAt < RECENT_TOPICS_TTL_MS) {
     return;
@@ -360,48 +447,85 @@ export async function refreshRecentTopics(args: RefreshRecentTopicsArgs = {}): P
     return inflight.promise;
   }
 
+  const pageSize = RECENT_TOPIC_LIMITS.DEFAULT_PAGE_SIZE;
+  const isSameQuery = lastQueryKey === queryKey;
+  const pagesToLoad = isSameQuery && state.page > 1
+    ? Math.min(state.page, MAX_REFRESH_PAGES)
+    : 1;
+
   const reqEpoch = epoch;
   const reqInvalidationEpoch = invalidationEpoch;
   const reqId = ++activeRequestId;
   activeQueryKey = queryKey;
-  if (!state.loading || state.error !== null) {
-    state = { ...state, loading: true, error: null };
+  if (!state.loading || state.loadingMore || state.error !== null) {
+    state = { ...state, loading: true, loadingMore: false, error: null };
     emit();
   }
+
+  const reqServerId = scope === RECENT_TOPIC_SCOPES.ALL ? undefined : lastContext.serverId;
+  const reqSessionName = scope === RECENT_TOPIC_SCOPES.SESSION ? lastContext.sessionName : undefined;
+  const reqQuery = query || undefined;
 
   let promise!: Promise<void>;
   promise = (async () => {
     let shouldFollowUp = false;
     try {
-      const res = await fetchRecentTopics({
-        scope,
-        serverId: scope === RECENT_TOPIC_SCOPES.ALL ? undefined : lastContext.serverId,
-        sessionName: scope === RECENT_TOPIC_SCOPES.SESSION ? lastContext.sessionName : undefined,
-      });
-      if (reqEpoch !== epoch || reqId !== activeRequestId || queryKey !== activeQueryKey) return;
-      if (reqInvalidationEpoch !== invalidationEpoch) {
-        // An invalidation occurred while this request was in flight (e.g. while the drawer was closed).
-        // Never let the stale snapshot clear dirty or refresh the TTL; reopen (or visible refresh) will refetch.
-        shouldFollowUp = visiblePanelCount > 0 && Boolean(authScopeKey);
-        state = { ...state, loading: false };
-        emit();
-        return;
+      let mergedItems: RecentTopicRecord[] = [];
+      let lastRes: Awaited<ReturnType<typeof fetchRecentTopics>> | null = null;
+      let fetchedPage = 1;
+
+      for (let p = 1; p <= pagesToLoad; p += 1) {
+        const res = await fetchRecentTopics({
+          scope,
+          serverId: reqServerId,
+          sessionName: reqSessionName,
+          q: reqQuery,
+          page: p,
+          pageSize,
+        });
+        if (reqEpoch !== epoch || reqId !== activeRequestId || queryKey !== activeQueryKey) return;
+        if (reqInvalidationEpoch !== invalidationEpoch) {
+          shouldFollowUp = visiblePanelCount > 0 && Boolean(authScopeKey);
+          state = { ...state, loading: false, loadingMore: false };
+          emit();
+          return;
+        }
+        lastRes = res;
+        fetchedPage = p;
+        const pageItems = Array.isArray(res.items) ? res.items : [];
+        mergedItems = p === 1 ? mergeUniqueTopics([], pageItems) : mergeUniqueTopics(mergedItems, pageItems);
+        const resTotalPages = typeof res.totalPages === 'number'
+          ? res.totalPages
+          : (typeof res.total === 'number' && res.total > 0 ? Math.ceil(res.total / pageSize) : 1);
+        if (pageItems.length === 0 || p >= resTotalPages) {
+          break;
+        }
       }
-      const nextItems = Array.isArray(res.items) ? res.items : [];
-      const sameItems = lastQueryKey === queryKey && itemsEqual(state.items, nextItems);
-      const nextCounts = res.counts ?? {
-        total: nextItems.length,
-        pinned: nextItems.filter((it) => it.pinned).length,
-        active: nextItems.filter((it) => it.status === 'active').length,
+
+      const nextTotal = typeof lastRes?.total === 'number' ? lastRes.total : mergedItems.length;
+      const nextTotalPages = typeof lastRes?.totalPages === 'number'
+        ? lastRes.totalPages
+        : (nextTotal === 0 ? 0 : Math.ceil(nextTotal / pageSize));
+      const nextHasMore = mergedItems.length < nextTotal && fetchedPage < nextTotalPages;
+      const sameItems = isSameQuery && itemsEqual(state.items, mergedItems);
+      const nextCounts = lastRes?.counts ?? {
+        total: nextTotal,
+        pinned: mergedItems.filter((it) => it.pinned).length,
+        active: mergedItems.filter((it) => it.status === 'active').length,
       };
       lastQueryKey = queryKey;
       lastFetchAt = Date.now();
       dirty = false;
       state = {
         ...state,
-        items: sameItems ? state.items : nextItems,
+        items: sameItems ? state.items : mergedItems,
         counts: nextCounts,
+        page: fetchedPage,
+        total: nextTotal,
+        totalPages: nextTotalPages,
+        hasMore: nextHasMore,
         loading: false,
+        loadingMore: false,
         error: null,
         lastSyncedAt: lastFetchAt,
       };
@@ -409,16 +533,116 @@ export async function refreshRecentTopics(args: RefreshRecentTopicsArgs = {}): P
     } catch (err) {
       if (reqEpoch !== epoch || reqId !== activeRequestId || queryKey !== activeQueryKey) return;
       if (reqInvalidationEpoch !== invalidationEpoch) {
-        // A push or reconnect arrived while this failing request was in flight;
-        // defer to the shared follow-up refresh rather than swallowing the invalidation.
         shouldFollowUp = visiblePanelCount > 0 && Boolean(authScopeKey);
-        state = { ...state, loading: false };
+        state = { ...state, loading: false, loadingMore: false };
         emit();
         return;
       }
       state = {
         ...state,
         loading: false,
+        loadingMore: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+      emit();
+    } finally {
+      if (inflight?.requestId === reqId) {
+        inflight = null;
+      }
+      if (
+        shouldFollowUp
+        && reqEpoch === epoch
+        && reqId === activeRequestId
+        && queryKey === activeQueryKey
+        && visiblePanelCount > 0
+        && authScopeKey
+      ) {
+        void refreshRecentTopics({
+          serverId: lastContext.serverId,
+          sessionName: lastContext.sessionName,
+          force: true,
+        });
+      }
+    }
+  })();
+
+  inflight = { key: queryKey, requestId: reqId, promise };
+  return promise;
+}
+
+export async function loadMoreRecentTopics(args: RefreshRecentTopicsArgs = {}): Promise<void> {
+  if (!authScopeKey || state.loading || state.loadingMore || !state.hasMore) return;
+  const serverId = args.serverId !== undefined ? (args.serverId ?? null) : (lastContext.serverId ?? null);
+  const sessionName = args.sessionName !== undefined ? (args.sessionName ?? null) : (lastContext.sessionName ?? null);
+  const scope = state.scope;
+  const query = state.query;
+  if (scope === RECENT_TOPIC_SCOPES.SERVER && !serverId) return;
+  if (scope === RECENT_TOPIC_SCOPES.SESSION && (!serverId || !sessionName)) return;
+
+  const queryKey = buildQueryKey(scope, serverId, sessionName, query);
+  if (lastQueryKey !== queryKey) return;
+
+  lastContext = { serverId, sessionName };
+  const pageSize = RECENT_TOPIC_LIMITS.DEFAULT_PAGE_SIZE;
+  const nextPage = state.page + 1;
+  const reqEpoch = epoch;
+  const reqInvalidationEpoch = invalidationEpoch;
+  const reqId = ++activeRequestId;
+  activeQueryKey = queryKey;
+
+  state = { ...state, loadingMore: true, error: null };
+  emit();
+
+  let promise!: Promise<void>;
+  promise = (async () => {
+    let shouldFollowUp = false;
+    try {
+      const res = await fetchRecentTopics({
+        scope,
+        serverId: scope === RECENT_TOPIC_SCOPES.ALL ? undefined : serverId,
+        sessionName: scope === RECENT_TOPIC_SCOPES.SESSION ? sessionName : undefined,
+        q: query || undefined,
+        page: nextPage,
+        pageSize,
+      });
+      if (reqEpoch !== epoch || reqId !== activeRequestId || queryKey !== activeQueryKey) return;
+      if (reqInvalidationEpoch !== invalidationEpoch) {
+        shouldFollowUp = visiblePanelCount > 0 && Boolean(authScopeKey);
+        state = { ...state, loadingMore: false };
+        emit();
+        return;
+      }
+      const incoming = Array.isArray(res.items) ? res.items : [];
+      const merged = mergeUniqueTopics(state.items, incoming);
+      const nextTotal = typeof res.total === 'number' ? res.total : Math.max(state.total, merged.length);
+      const nextTotalPages = typeof res.totalPages === 'number'
+        ? res.totalPages
+        : (nextTotal === 0 ? 0 : Math.ceil(nextTotal / pageSize));
+      const nextHasMore = merged.length < nextTotal && nextPage < nextTotalPages;
+      state = {
+        ...state,
+        items: merged,
+        counts: res.counts ?? state.counts,
+        page: nextPage,
+        total: nextTotal,
+        totalPages: nextTotalPages,
+        hasMore: nextHasMore,
+        loadingMore: false,
+        error: null,
+        lastSyncedAt: Date.now(),
+      };
+      emit();
+    } catch (err) {
+      if (reqEpoch !== epoch || reqId !== activeRequestId || queryKey !== activeQueryKey) return;
+      if (reqInvalidationEpoch !== invalidationEpoch) {
+        shouldFollowUp = visiblePanelCount > 0 && Boolean(authScopeKey);
+        state = { ...state, loadingMore: false };
+        emit();
+        return;
+      }
+      state = {
+        ...state,
+        loadingMore: false,
         error: err instanceof Error ? err.message : String(err),
       };
       emit();
@@ -479,9 +703,17 @@ export async function removeRecentTopic(id: string): Promise<boolean> {
     if (reqEpoch !== epoch) return false;
     if (!deleted) return false;
     const nextItems = state.items.filter((it) => it.id !== id);
+    const nextTotal = Math.max(0, state.total - 1);
+    const nextTotalPages = nextTotal === 0
+      ? 0
+      : Math.ceil(nextTotal / RECENT_TOPIC_LIMITS.DEFAULT_PAGE_SIZE);
+    const nextHasMore = nextItems.length < nextTotal && state.page < nextTotalPages;
     state = {
       ...state,
       items: nextItems,
+      total: nextTotal,
+      totalPages: nextTotalPages,
+      hasMore: nextHasMore,
       counts: {
         total: Math.max(0, state.counts.total - 1),
         pinned: nextItems.filter((it) => it.pinned).length,

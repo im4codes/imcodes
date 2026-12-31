@@ -15,6 +15,7 @@ import {
   getRecentTopic,
   listRecentTopicOriginSessions,
   listRecentTopics,
+  pruneExpiredRecentTopicsIfDue,
   recordRecentTopic,
   updateRecentTopic,
 } from '../db/recent-topics.js';
@@ -164,6 +165,9 @@ recentTopicsRoutes.get(RECENT_TOPICS_SUBPATH, requireAuth(), async (c) => {
         return c.json({ error: RECENT_TOPIC_ERRORS.FORBIDDEN }, 403);
       }
     } else if (!await authorizeReferencedServers(c.env.DB, authority, [serverId])) {
+      if (!includeArchived) {
+        await pruneExpiredRecentTopicsIfDue(c.env.DB, authority.actorUserId);
+      }
       // Allow session-shared browser participants to query scope=server / all for their OWN topics,
       // authorizing origin sessions BEFORE SQL counting and pagination so unauthorized rows never
       // crowd out valid rows and total/totalPages/counts stay exact.
@@ -197,6 +201,9 @@ recentTopicsRoutes.get(RECENT_TOPICS_SUBPATH, requireAuth(), async (c) => {
     }
   }
 
+  if (!includeArchived) {
+    await pruneExpiredRecentTopicsIfDue(c.env.DB, authority.actorUserId);
+  }
   const result = await listRecentTopics(c.env.DB, {
     userId: authority.actorUserId,
     scope: rawScope,

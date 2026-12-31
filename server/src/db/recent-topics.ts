@@ -45,6 +45,73 @@ const RECENT_TOPIC_COLUMNS = `
   end_event_id, end_event_ts, turn_count, pinned, archived, created_at, updated_at
 `;
 
+const RETENTION_THROTTLE_MS = 60 * 60 * 1000;
+const MAX_RETENTION_THROTTLE_ENTRIES = 2048;
+const lastRetentionRunByUser = new Map<string, number>();
+
+export function resetRecentTopicRetentionThrottleForTests(): void {
+  lastRetentionRunByUser.clear();
+}
+
+export async function enforceRecentTopicRetention(
+  tx: Database,
+  params: { userId: string; now?: number },
+): Promise<void> {
+  const now = params.now ?? Date.now();
+  const cutoffTs = now - RECENT_TOPIC_LIMITS.AUTO_ARCHIVE_MAX_AGE_MS;
+  await tx.execute(
+    `UPDATE recent_topics
+        SET archived = TRUE
+      WHERE user_id = $1
+        AND archived = FALSE
+        AND pinned = FALSE
+        AND updated_at < $2`,
+    [params.userId, cutoffTs],
+  );
+  await tx.execute(
+    `UPDATE recent_topics
+        SET archived = TRUE
+      WHERE user_id = $1
+        AND id IN (
+          SELECT id
+            FROM recent_topics
+           WHERE user_id = $1
+             AND archived = FALSE
+             AND pinned = FALSE
+           ORDER BY updated_at DESC, id DESC
+           OFFSET $2
+        )`,
+    [params.userId, RECENT_TOPIC_LIMITS.MAX_UNPINNED_ACTIVE],
+  );
+}
+
+export async function pruneExpiredRecentTopicsIfDue(
+  db: Database,
+  userId: string,
+  now = Date.now(),
+): Promise<void> {
+  const prev = lastRetentionRunByUser.get(userId);
+  if (prev !== undefined && now >= prev && now - prev < RETENTION_THROTTLE_MS) {
+    return;
+  }
+  lastRetentionRunByUser.delete(userId);
+  lastRetentionRunByUser.set(userId, now);
+  while (lastRetentionRunByUser.size > MAX_RETENTION_THROTTLE_ENTRIES) {
+    const oldestKey = lastRetentionRunByUser.keys().next().value;
+    if (oldestKey === undefined) break;
+    lastRetentionRunByUser.delete(oldestKey);
+  }
+  try {
+    await withWriteTransaction(db, async (tx) => {
+      await enforceRecentTopicRetention(tx, { userId, now });
+    });
+  } catch {
+    if (lastRetentionRunByUser.get(userId) === now) {
+      lastRetentionRunByUser.delete(userId);
+    }
+  }
+}
+
 function toNullableNumber(value: number | string | null | undefined): number | null {
   if (value === null || value === undefined) return null;
   const n = typeof value === 'number' ? value : Number(value);
@@ -607,6 +674,9 @@ export async function recordRecentTopic(
               excludeId: updated.id,
             });
           }
+          if ((Boolean(existing.pinned) && !nextPinned) || (Boolean(existing.archived) && !nextArchived)) {
+            await enforceRecentTopicRetention(tx, { userId, now });
+          }
           const [enriched] = await enrichRecentTopicsMetadata(tx, [toTopicRecord(updated)]);
           return { status: 'ok', topic: enriched!, created: false };
         }
@@ -721,6 +791,7 @@ export async function recordRecentTopic(
             excludeId: inserted.id,
           });
         }
+        await enforceRecentTopicRetention(tx, { userId, now });
         const [enriched] = await enrichRecentTopicsMetadata(tx, [toTopicRecord(inserted)]);
         return { status: 'ok', topic: enriched!, created: true };
       });
@@ -937,6 +1008,8 @@ export async function updateRecentTopic(
       if (!ok) return { status: 'forbidden' };
     }
 
+    const nextPinned = patch.pinned !== undefined ? patch.pinned : Boolean(existing.pinned);
+    const nextArchived = patch.archived !== undefined ? patch.archived : Boolean(existing.archived);
     const anchors = buildUpdateAnchorFields(existing, patch, true);
     const updated = await tx.queryOne<RecentTopicRow>(
       `UPDATE recent_topics
@@ -958,8 +1031,8 @@ export async function updateRecentTopic(
         patch.title !== undefined ? patch.title.trim() : existing.title,
         patch.summary !== undefined ? patch.summary.trim() : existing.summary,
         patch.status ?? existing.status,
-        patch.pinned !== undefined ? patch.pinned : Boolean(existing.pinned),
-        patch.archived !== undefined ? patch.archived : Boolean(existing.archived),
+        nextPinned,
+        nextArchived,
         anchors.startEventId,
         anchors.startEventTs,
         anchors.endEventId,
@@ -968,6 +1041,9 @@ export async function updateRecentTopic(
       ],
     );
     if (!updated) return { status: 'not_found' };
+    if ((Boolean(existing.pinned) && !nextPinned) || (Boolean(existing.archived) && !nextArchived)) {
+      await enforceRecentTopicRetention(tx, { userId, now });
+    }
     const [enriched] = await enrichRecentTopicsMetadata(tx, [toTopicRecord(updated)]);
     return { status: 'ok', topic: enriched!, created: false };
   });

@@ -1,6 +1,7 @@
 import { useTranslation } from 'react-i18next';
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import {
+  RECENT_TOPIC_LIMITS,
   RECENT_TOPIC_SCOPE_LIST,
   RECENT_TOPIC_SCOPES,
   type RecentTopicRecord,
@@ -8,12 +9,14 @@ import {
 import { useVerticalResize } from '../hooks/useVerticalResize.js';
 import {
   getRecentTopicsState,
+  loadMoreRecentTopics,
   refreshRecentTopics,
   registerRecentTopicsPanelVisibility,
   removeRecentTopic,
   setRecentTopicsAuthScope,
   setRecentTopicsCollapsed,
   setRecentTopicsHeight,
+  setRecentTopicsQuery,
   setRecentTopicsScope,
   setRecentTopicsShowSummary,
   subscribeRecentTopicsStore,
@@ -21,6 +24,8 @@ import {
   toggleRecentTopicsPanel,
   type RecentTopicsState,
 } from '../recent-topics-store.js';
+
+const SEARCH_DEBOUNCE_MS = 200;
 
 function useRecentTopicsSnapshot(): RecentTopicsState {
   const [snap, setSnap] = useState<RecentTopicsState>(getRecentTopicsState);
@@ -160,6 +165,9 @@ export function RecentTopicsPanel({
 }: RecentTopicsPanelProps) {
   const { t } = useTranslation();
   const snap = useRecentTopicsSnapshot();
+  const [searchDraft, setSearchDraft] = useState(snap.query);
+  const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const prevSnapQueryRef = useRef(snap.query);
 
   const resize = useVerticalResize({
     height: snap.height,
@@ -168,8 +176,51 @@ export function RecentTopicsPanel({
   });
 
   useEffect(() => {
+    if (debounceRef.current) {
+      clearTimeout(debounceRef.current);
+      debounceRef.current = null;
+    }
+    setSearchDraft('');
     setRecentTopicsAuthScope(authUserId ? { userId: authUserId, baseUrl: authBaseUrl } : null);
   }, [authUserId, authBaseUrl]);
+
+  useEffect(() => {
+    const prev = prevSnapQueryRef.current;
+    prevSnapQueryRef.current = snap.query;
+    if (prev !== snap.query && snap.query === '') {
+      if (debounceRef.current) {
+        clearTimeout(debounceRef.current);
+        debounceRef.current = null;
+      }
+      setSearchDraft('');
+    }
+  }, [snap.query]);
+
+  useEffect(() => () => {
+    if (debounceRef.current) {
+      clearTimeout(debounceRef.current);
+      debounceRef.current = null;
+    }
+  }, []);
+
+  const handleSearchInput = (nextRaw: string) => {
+    const clamped = nextRaw.slice(0, RECENT_TOPIC_LIMITS.MAX_QUERY_CHARS);
+    setSearchDraft(clamped);
+    if (debounceRef.current) clearTimeout(debounceRef.current);
+    debounceRef.current = setTimeout(() => {
+      debounceRef.current = null;
+      setRecentTopicsQuery(clamped);
+    }, SEARCH_DEBOUNCE_MS);
+  };
+
+  const handleSearchClear = () => {
+    if (debounceRef.current) {
+      clearTimeout(debounceRef.current);
+      debounceRef.current = null;
+    }
+    setSearchDraft('');
+    setRecentTopicsQuery('');
+  };
 
   useEffect(() => {
     if (!authUserId || !visible || !snap.panelOpen || snap.collapsed) return;
@@ -245,6 +296,43 @@ export function RecentTopicsPanel({
                 );
               })}
             </div>
+            <div class="recent-topics-search-wrap">
+              <input
+                type="search"
+                class="recent-topics-search-input"
+                data-testid="recent-topics-search-input"
+                maxLength={RECENT_TOPIC_LIMITS.MAX_QUERY_CHARS}
+                value={searchDraft}
+                placeholder={t('recentTopics.searchPlaceholder')}
+                aria-label={t('recentTopics.searchPlaceholder')}
+                onInput={(e) => handleSearchInput((e.currentTarget as HTMLInputElement).value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape' && (searchDraft || snap.query)) {
+                    e.preventDefault();
+                    handleSearchClear();
+                  } else if (e.key === 'Enter') {
+                    e.preventDefault();
+                    if (debounceRef.current) {
+                      clearTimeout(debounceRef.current);
+                      debounceRef.current = null;
+                    }
+                    setRecentTopicsQuery(searchDraft);
+                  }
+                }}
+              />
+              {(searchDraft.length > 0 || snap.query.length > 0) && (
+                <button
+                  type="button"
+                  class="recent-topics-search-clear"
+                  data-testid="recent-topics-search-clear"
+                  title={t('recentTopics.searchClear')}
+                  aria-label={t('recentTopics.searchClear')}
+                  onClick={handleSearchClear}
+                >
+                  ×
+                </button>
+              )}
+            </div>
             <label
               class="recent-topics-summary-toggle"
               title={t('recentTopics.showSummaryHint')}
@@ -280,8 +368,11 @@ export function RecentTopicsPanel({
             )}
 
             {!snap.error && !snap.loading && snap.items.length === 0 && (
-              <div class="recent-topics-empty" data-testid="recent-topics-empty">
-                {t('recentTopics.empty')}
+              <div
+                class="recent-topics-empty"
+                data-testid={snap.query ? 'recent-topics-search-empty' : 'recent-topics-empty'}
+              >
+                {t(snap.query ? 'recentTopics.searchEmpty' : 'recentTopics.empty')}
               </div>
             )}
 
@@ -383,6 +474,18 @@ export function RecentTopicsPanel({
                   );
                 })}
               </ul>
+            )}
+
+            {snap.hasMore && (
+              <button
+                type="button"
+                class="recent-topics-load-more-btn"
+                data-testid="recent-topics-load-more-btn"
+                disabled={snap.loadingMore || snap.loading}
+                onClick={() => void loadMoreRecentTopics({ serverId: selectedServerId, sessionName: activeSessionName })}
+              >
+                {snap.loadingMore ? t('recentTopics.loadingMore') : t('recentTopics.loadMore')}
+              </button>
             )}
           </div>
           <div
