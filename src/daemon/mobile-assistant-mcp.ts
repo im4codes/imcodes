@@ -70,10 +70,10 @@ const CALENDAR_ACTIONS = [
 
 // Keep descriptions concise to preserve the static_full MCP surface budget.
 const descriptions: Readonly<Record<MobileAssistantMcpToolName, string>> = {
-  [MOBILE_ASSISTANT_MCP_TOOLS.STATUS]: 'List registered personal mobile devices and capabilities.',
-  [MOBILE_ASSISTANT_MCP_TOOLS.LOCATION_GET]: 'Read user mobile device location (cached fallback on timeout).',
-  [MOBILE_ASSISTANT_MCP_TOOLS.ALARM_MANAGE]: 'List, create, or cancel alarms on user mobile device.',
-  [MOBILE_ASSISTANT_MCP_TOOLS.CALENDAR_MANAGE]: 'Manage calendar events and reminders on user mobile device.',
+  [MOBILE_ASSISTANT_MCP_TOOLS.STATUS]: 'List personal mobile devices & capabilities.',
+  [MOBILE_ASSISTANT_MCP_TOOLS.LOCATION_GET]: 'Get mobile location (cached fallback on timeout).',
+  [MOBILE_ASSISTANT_MCP_TOOLS.ALARM_MANAGE]: 'List, create, or cancel mobile alarms.',
+  [MOBILE_ASSISTANT_MCP_TOOLS.CALENDAR_MANAGE]: 'Manage mobile calendar events & reminders.',
 };
 
 const commonFields = {

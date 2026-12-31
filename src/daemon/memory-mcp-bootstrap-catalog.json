@@ -9166,7 +9166,7 @@
     },
     {
       "name": "mobile_assistant_status",
-      "description": "List registered personal mobile devices and capabilities.",
+      "description": "List personal mobile devices & capabilities.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -9185,7 +9185,7 @@
     },
     {
       "name": "mobile_location_get",
-      "description": "Read user mobile device location (cached fallback on timeout).",
+      "description": "Get mobile location (cached fallback on timeout).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -9212,7 +9212,7 @@
     },
     {
       "name": "mobile_alarm_manage",
-      "description": "List, create, or cancel alarms on user mobile device.",
+      "description": "List, create, or cancel mobile alarms.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -9294,7 +9294,7 @@
     },
     {
       "name": "mobile_calendar_manage",
-      "description": "Manage calendar events and reminders on user mobile device.",
+      "description": "Manage mobile calendar events & reminders.",
       "inputSchema": {
         "type": "object",
         "properties": {
