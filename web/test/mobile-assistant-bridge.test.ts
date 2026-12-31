@@ -1,6 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { MOBILE_ASSISTANT_API_PATH, MOBILE_ASSISTANT_COMMAND, MOBILE_ASSISTANT_WS_MSG } from '@shared/mobile-assistant.js';
 import {
+  MOBILE_ASSISTANT_API_PATH,
+  MOBILE_ASSISTANT_COMMAND,
+  MOBILE_ASSISTANT_COMMAND_STATUS,
+  MOBILE_ASSISTANT_WS_MSG,
+} from '@shared/mobile-assistant.js';
+import {
+  drainPendingMobileAssistantCommands,
   getNativePersonalAssistantStatus,
   handleMobileAssistantPendingWsMessage,
   resetMobileAssistantBridgeForTests,
@@ -105,5 +111,156 @@ describe('web/src/mobile-assistant-bridge', () => {
     }, { apiFetchImpl: apiFetchImpl as never });
     expect(dup).toBe(false);
     expect(executeMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('skips WS wakes targeting another device, mismatched detail, terminal status, or missing local deviceId', async () => {
+    const executeMock = vi.fn(async () => ({ ok: true, data: {} }));
+    const getStatusMock = vi.fn(async () => ({ supported: true, deviceId: 'iphone-a', platform: 'ios', deviceName: 'A', capabilities: { alarm: true } }));
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          getPersonalAssistantStatus: getStatusMock,
+          executePersonalAssistantCommand: executeMock,
+        },
+      },
+    };
+    const apiFetchImpl = vi.fn(async (path: string) => {
+      if (path === MOBILE_ASSISTANT_API_PATH.commandById('macmd_mismatch_detail')) {
+        return {
+          ok: true,
+          command: {
+            commandId: 'macmd_mismatch_detail',
+            deviceId: 'iphone-b',
+            command: MOBILE_ASSISTANT_COMMAND.ALARM_LIST,
+            payload: {},
+            status: MOBILE_ASSISTANT_COMMAND_STATUS.PENDING,
+            createdAt: Date.now(),
+            expiresAt: Date.now() + 10_000,
+          },
+        };
+      }
+      if (path === MOBILE_ASSISTANT_API_PATH.commandById('macmd_terminal')) {
+        return {
+          ok: true,
+          command: {
+            commandId: 'macmd_terminal',
+            deviceId: 'iphone-a',
+            command: MOBILE_ASSISTANT_COMMAND.ALARM_LIST,
+            payload: {},
+            status: MOBILE_ASSISTANT_COMMAND_STATUS.COMPLETED,
+            createdAt: Date.now(),
+            expiresAt: Date.now() + 10_000,
+          },
+        };
+      }
+      return { ok: true };
+    });
+
+    // Two phones on the same account: phone A ignores wake addressed to phone B without even fetching detail.
+    expect(await handleMobileAssistantPendingWsMessage({
+      type: MOBILE_ASSISTANT_WS_MSG.COMMAND_PENDING,
+      commandId: 'macmd_other',
+      deviceId: 'iphone-b',
+      command: MOBILE_ASSISTANT_COMMAND.ALARM_LIST,
+      expiresAt: Date.now() + 10_000,
+    }, { apiFetchImpl: apiFetchImpl as never })).toBe(false);
+    expect(apiFetchImpl).not.toHaveBeenCalled();
+
+    // Detail mismatch and terminal status are also skipped.
+    expect(await handleMobileAssistantPendingWsMessage({
+      type: MOBILE_ASSISTANT_WS_MSG.COMMAND_PENDING,
+      commandId: 'macmd_mismatch_detail',
+      deviceId: 'iphone-a',
+      command: MOBILE_ASSISTANT_COMMAND.ALARM_LIST,
+      expiresAt: Date.now() + 10_000,
+    }, { apiFetchImpl: apiFetchImpl as never })).toBe(false);
+
+    expect(await handleMobileAssistantPendingWsMessage({
+      type: MOBILE_ASSISTANT_WS_MSG.COMMAND_PENDING,
+      commandId: 'macmd_terminal',
+      deviceId: 'iphone-a',
+      command: MOBILE_ASSISTANT_COMMAND.ALARM_LIST,
+      expiresAt: Date.now() + 10_000,
+    }, { apiFetchImpl: apiFetchImpl as never })).toBe(false);
+
+    // Already-expired wake is skipped before fetching.
+    expect(await handleMobileAssistantPendingWsMessage({
+      type: MOBILE_ASSISTANT_WS_MSG.COMMAND_PENDING,
+      commandId: 'macmd_expired',
+      deviceId: 'iphone-a',
+      command: MOBILE_ASSISTANT_COMMAND.ALARM_LIST,
+      expiresAt: Date.now() - 100,
+    }, { apiFetchImpl: apiFetchImpl as never })).toBe(false);
+
+    // Missing local deviceId is skipped cleanly.
+    resetMobileAssistantBridgeForTests();
+    getStatusMock.mockResolvedValueOnce({ supported: true, deviceId: '', platform: 'ios', deviceName: 'A', capabilities: {} });
+    expect(await handleMobileAssistantPendingWsMessage({
+      type: MOBILE_ASSISTANT_WS_MSG.COMMAND_PENDING,
+      commandId: 'macmd_no_local_id',
+      deviceId: 'iphone-a',
+      command: MOBILE_ASSISTANT_COMMAND.ALARM_LIST,
+      expiresAt: Date.now() + 10_000,
+    }, { apiFetchImpl: apiFetchImpl as never })).toBe(false);
+
+    expect(executeMock).not.toHaveBeenCalled();
+  });
+
+  it('skips queued drain commands that expire while a slow earlier item runs', async () => {
+    const executedIds: string[] = [];
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          executePersonalAssistantCommand: vi.fn(async (args: { commandId: string }) => {
+            executedIds.push(args.commandId);
+            if (args.commandId === 'macmd_slow') {
+              await new Promise((resolve) => setTimeout(resolve, 60));
+            }
+            return { ok: true, data: {} };
+          }),
+        },
+      },
+    };
+    const now = Date.now();
+    const apiFetchImpl = vi.fn(async (path: string) => {
+      if (path.startsWith(MOBILE_ASSISTANT_API_PATH.COMMANDS_PENDING)) {
+        return {
+          ok: true,
+          commands: [
+            {
+              commandId: 'macmd_slow',
+              deviceId: 'iphone-1',
+              command: MOBILE_ASSISTANT_COMMAND.ALARM_LIST,
+              payload: {},
+              createdAt: now,
+              expiresAt: now + 5_000,
+            },
+            {
+              commandId: 'macmd_short_ttl',
+              deviceId: 'iphone-1',
+              command: MOBILE_ASSISTANT_COMMAND.ALARM_LIST,
+              payload: {},
+              createdAt: now,
+              expiresAt: now + 20,
+            },
+            {
+              commandId: 'macmd_wrong_device',
+              deviceId: 'iphone-other',
+              command: MOBILE_ASSISTANT_COMMAND.ALARM_LIST,
+              payload: {},
+              createdAt: now,
+              expiresAt: now + 5_000,
+            },
+          ],
+        };
+      }
+      return { ok: true };
+    });
+
+    const count = await drainPendingMobileAssistantCommands('iphone-1', { apiFetchImpl: apiFetchImpl as never });
+    expect(count).toBe(1);
+    expect(executedIds).toEqual(['macmd_slow']);
   });
 });

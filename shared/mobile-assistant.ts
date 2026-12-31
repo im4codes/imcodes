@@ -125,6 +125,7 @@ export const MOBILE_ASSISTANT_WS_MSG = Object.freeze({
 } as const);
 
 export const MOBILE_ASSISTANT_PUBSUB_CHANNEL = 'imcodes_mobile_assistant_result' as const;
+export const MOBILE_ASSISTANT_WAKE_PUBSUB_CHANNEL = 'imcodes_mobile_assistant_wake' as const;
 
 export const MOBILE_ASSISTANT_MCP_GROUP_ID = 'mobile-assistant' as const;
 
@@ -272,6 +273,15 @@ export interface MobileAssistantResultPubSubMessage {
   errorCode?: string;
   errorMessage?: string;
   completedAt: number;
+}
+
+export interface MobileAssistantWakePubSubMessage {
+  originPodId: string;
+  userId: string;
+  commandId: string;
+  deviceId: string;
+  command: MobileAssistantCommand;
+  expiresAt: number;
 }
 
 export interface MobileAssistantInvokeResponse {
@@ -538,13 +548,13 @@ export function validateMobileAssistantCommandPayload(
       if (input.durationSeconds !== undefined) {
         if (
           typeof input.durationSeconds !== 'number'
-          || !Number.isFinite(input.durationSeconds)
-          || input.durationSeconds <= 0
+          || !Number.isInteger(input.durationSeconds)
+          || input.durationSeconds < 1
           || input.durationSeconds > MOBILE_ASSISTANT_LIMITS.MAX_COUNTDOWN_SECONDS
         ) {
-          return { ok: false, error: 'invalid durationSeconds' };
+          return { ok: false, error: 'durationSeconds must be a positive integer' };
         }
-        out.durationSeconds = Math.trunc(input.durationSeconds);
+        out.durationSeconds = input.durationSeconds;
       }
       if (input.fireAtMs !== undefined) {
         if (typeof input.fireAtMs !== 'number' || !Number.isSafeInteger(input.fireAtMs) || input.fireAtMs < 0) {

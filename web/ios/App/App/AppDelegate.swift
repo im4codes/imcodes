@@ -572,37 +572,39 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         didReceiveRemoteNotification userInfo: [AnyHashable: Any],
         fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
     ) {
-        let pushType = (userInfo["type"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !pushType.isEmpty, let customHandler = Self.backgroundPushHandler(for: pushType) {
-            let payloadUserId = (userInfo["userId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let rawOrigin = (userInfo["serverOrigin"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let payloadOrigin = NotificationReplyAuthStore.normalizeServerUrl(rawOrigin.isEmpty ? nil : rawOrigin)
-            if !rawOrigin.isEmpty && payloadOrigin == nil {
-                completionHandler(.noData)
-                return
-            }
-            let storedCreds = NotificationReplyAuthStore.load()
-            if let creds = storedCreds {
-                if !payloadUserId.isEmpty && payloadUserId != creds.userId {
+        if let rawType = userInfo["type"] as? String {
+            let pushType = rawType.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !pushType.isEmpty, let customHandler = Self.backgroundPushHandler(for: pushType) {
+                let payloadUserId = (userInfo["userId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let rawOrigin = (userInfo["serverOrigin"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let payloadOrigin = NotificationReplyAuthStore.normalizeServerUrl(rawOrigin.isEmpty ? nil : rawOrigin)
+                if !rawOrigin.isEmpty && payloadOrigin == nil {
                     completionHandler(.noData)
                     return
                 }
-                if !rawOrigin.isEmpty && payloadOrigin != creds.serverUrl {
+                let storedCreds = NotificationReplyAuthStore.load()
+                if let creds = storedCreds {
+                    if !payloadUserId.isEmpty && payloadUserId != creds.userId {
+                        completionHandler(.noData)
+                        return
+                    }
+                    if !rawOrigin.isEmpty && payloadOrigin != creds.serverUrl {
+                        completionHandler(.noData)
+                        return
+                    }
+                }
+                let credTuple = storedCreds.map { (serverUrl: $0.serverUrl, apiKey: $0.apiKey, userId: $0.userId) }
+                if customHandler(userInfo, credTuple, completionHandler) {
+                    return
+                }
+                if pushType != Self.askAnswerResolvedPushType {
                     completionHandler(.noData)
                     return
                 }
-            }
-            let credTuple = storedCreds.map { (serverUrl: $0.serverUrl, apiKey: $0.apiKey, userId: $0.userId) }
-            if customHandler(userInfo, credTuple, completionHandler) {
-                return
-            }
-            if pushType != Self.askAnswerResolvedPushType {
-                completionHandler(.noData)
-                return
             }
         }
 
-        guard pushType == Self.askAnswerResolvedPushType else {
+        guard (userInfo["type"] as? String) == Self.askAnswerResolvedPushType else {
             completionHandler(.noData)
             return
         }

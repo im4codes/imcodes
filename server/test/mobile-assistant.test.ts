@@ -1,19 +1,38 @@
+import { generateKeyPairSync } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { Hono } from 'hono';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const { http2ConnectMock } = vi.hoisted(() => ({
+  http2ConnectMock: vi.fn(),
+}));
+
+vi.mock('node:http2', () => ({
+  connect: (...args: unknown[]) => http2ConnectMock(...args),
+}));
+
 import {
   MOBILE_ASSISTANT_API_PATH,
   MOBILE_ASSISTANT_API_PREFIX,
   MOBILE_ASSISTANT_COMMAND,
+  MOBILE_ASSISTANT_COMMAND_STATUS,
   MOBILE_ASSISTANT_ERROR,
   MOBILE_ASSISTANT_PUBSUB_CHANNEL,
+  MOBILE_ASSISTANT_WAKE_PUBSUB_CHANNEL,
+  MOBILE_ASSISTANT_WAKE_PUSH_TYPE,
   MOBILE_ASSISTANT_WS_MSG,
 } from '../../shared/mobile-assistant.js';
+import {
+  APNS_PUSH_TYPE_BACKGROUND,
+  PUSH_RELAY_KIND_MOBILE_ASSISTANT_WAKE,
+} from '../../shared/push-notifications.js';
 import { SHARED_MACHINE_AUTHORITY_HEADER, SHARED_MACHINE_AUTHORITY_TYPE } from '../../shared/shared-machine-authority.js';
 import type { Database } from '../src/db/client.js';
 import type { Env } from '../src/env.js';
 import { mobileAssistantRoutes } from '../src/routes/mobile-assistant.js';
+import { dispatchMobileAssistantWakePush, pushRoutes, setPushRelayConfigForTesting } from '../src/routes/push.js';
 import {
   publishMobileAssistantCommandResult,
   resetMobileAssistantHubForTests,
@@ -77,6 +96,13 @@ function createFakeDb() {
         .map((r) => ({ ...r })) as unknown as T[];
     }
     if (s.includes('FROM mobile_assistant_commands')) {
+      if (s.includes('WHERE id = $1 AND user_id = $2 AND status = $3 AND expires_at > $4')) {
+        const [id, userId, status, now] = params as [string, string, string, number];
+        const rec = commands.get(id);
+        return rec && rec.user_id === userId && rec.status === status && rec.expires_at > now
+          ? ([{ ...rec }] as unknown as T[])
+          : [];
+      }
       if (s.includes('WHERE id = $1 AND user_id = $2')) {
         const rec = commands.get(String(params[0]));
         return rec && rec.user_id === String(params[1]) ? ([{ ...rec }] as unknown as T[]) : [];
@@ -122,6 +148,14 @@ function createFakeDb() {
       rec.updated_at = now;
       return { device_id: deviceId } as unknown as T;
     }
+    if (s.startsWith('UPDATE mobile_assistant_commands SET status = $3, completed_at = $4 WHERE id = $1 AND user_id = $2 AND status = $5 AND expires_at <= $4')) {
+      const [id, userId, nextStatus, now, expectedStatus] = params as [string, string, string, number, string];
+      const rec = commands.get(id);
+      if (!rec || rec.user_id !== userId || rec.status !== expectedStatus || rec.expires_at > now) return null;
+      rec.status = nextStatus;
+      rec.completed_at = now;
+      return { id } as unknown as T;
+    }
     if (s.startsWith('UPDATE mobile_assistant_commands SET status = $3, completed_at = $4 WHERE id = $1 AND user_id = $2 AND status = $5')) {
       const [id, userId, nextStatus, completedAt, expectedStatus] = params as [string, string, string, number, string];
       const rec = commands.get(id);
@@ -131,11 +165,11 @@ function createFakeDb() {
       return { id } as unknown as T;
     }
     if (s.startsWith('UPDATE mobile_assistant_commands SET status = $3, result_json = $4')) {
-      const [id, userId, nextStatus, resultJson, errorCode, errorMessage, completedAt, expectedStatus] = params as [
-        string, string, string, string | null, string | null, string | null, number, string,
+      const [id, userId, nextStatus, resultJson, errorCode, errorMessage, completedAt, expectedStatus, now] = params as [
+        string, string, string, string | null, string | null, string | null, number, string, number,
       ];
       const rec = commands.get(id);
-      if (!rec || rec.user_id !== userId || rec.status !== expectedStatus) return null;
+      if (!rec || rec.user_id !== userId || rec.status !== expectedStatus || rec.expires_at <= now) return null;
       rec.status = nextStatus;
       rec.result_json = resultJson;
       rec.error_code = errorCode;
@@ -287,6 +321,9 @@ describe('mobile-assistant migration and routes', () => {
   });
 
   afterEach(async () => {
+    http2ConnectMock.mockReset();
+    setPushRelayConfigForTesting(null);
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
     resetMobileAssistantHubForTests();
     await stopMobileAssistantCluster();
@@ -512,5 +549,270 @@ describe('mobile-assistant migration and routes', () => {
     const settled = await waiter.promise;
     expect(settled?.ok).toBe(true);
     expect(settled?.data).toEqual({ alarms: ['07:00'] });
+  });
+
+  it('rejects expired and terminal commands on detail and result endpoints (post-restart lost timer)', async () => {
+    const { db, commands } = createFakeDb();
+    const app = makeApp(db);
+
+    const now = Date.now();
+    commands.set('macmd_expired_pending', {
+      id: 'macmd_expired_pending',
+      user_id: 'u-alice',
+      device_id: 'iphone-alice',
+      command: MOBILE_ASSISTANT_COMMAND.ALARM_CREATE,
+      payload_json: JSON.stringify({ hour: 7, minute: 0 }),
+      status: MOBILE_ASSISTANT_COMMAND_STATUS.PENDING,
+      result_json: null,
+      error_code: null,
+      error_message: null,
+      created_at: now - 30_000,
+      expires_at: now - 5_000,
+      completed_at: null,
+    });
+    commands.set('macmd_done', {
+      id: 'macmd_done',
+      user_id: 'u-alice',
+      device_id: 'iphone-alice',
+      command: MOBILE_ASSISTANT_COMMAND.ALARM_CREATE,
+      payload_json: JSON.stringify({ hour: 8, minute: 0 }),
+      status: MOBILE_ASSISTANT_COMMAND_STATUS.COMPLETED,
+      result_json: JSON.stringify({ ok: true }),
+      error_code: null,
+      error_message: null,
+      created_at: now - 10_000,
+      expires_at: now + 30_000,
+      completed_at: now - 2_000,
+    });
+
+    // Detail endpoint must not return payloads for expired or terminal commands.
+    const expiredDetail = await app.request(MOBILE_ASSISTANT_API_PATH.commandById('macmd_expired_pending'), {
+      headers: userBearer('u-alice'),
+    });
+    expect(expiredDetail.status).toBe(410);
+    const expiredDetailBody = (await expiredDetail.json()) as Record<string, unknown>;
+    expect(expiredDetailBody.errorCode).toBe(MOBILE_ASSISTANT_ERROR.COMMAND_EXPIRED);
+    expect(expiredDetailBody.command).toBeUndefined();
+
+    const doneDetail = await app.request(MOBILE_ASSISTANT_API_PATH.commandById('macmd_done'), {
+      headers: userBearer('u-alice'),
+    });
+    expect(doneDetail.status).toBe(409);
+    const doneDetailBody = (await doneDetail.json()) as Record<string, unknown>;
+    expect(doneDetailBody.command).toBeUndefined();
+
+    // Result endpoint must reject expired pending rows (simulating lost timer after pod restart)
+    // and transition status to 'expired' instead of 'completed'.
+    const lateResult = await app.request(MOBILE_ASSISTANT_API_PATH.commandResult('macmd_expired_pending'), {
+      method: 'POST',
+      headers: userBearer('u-alice'),
+      body: JSON.stringify({ ok: true, data: { alarmId: 'late-1' } }),
+    });
+    expect(lateResult.status).toBe(410);
+    expect(commands.get('macmd_expired_pending')?.status).toBe(MOBILE_ASSISTANT_COMMAND_STATUS.EXPIRED);
+  });
+
+  it('forwards foreground WS wakes across pods without loopback when no push token exists', async () => {
+    const { db } = createFakeDb();
+    const { bus } = createFakePubSub();
+    await startMobileAssistantCluster({ bus, podId: 'pod-a' });
+    const app = makeApp(db);
+
+    await app.request(MOBILE_ASSISTANT_API_PATH.DEVICES_REGISTER, {
+      method: 'POST',
+      headers: userBearer('u-alice'),
+      body: JSON.stringify({
+        deviceId: 'iphone-pod-b',
+        platform: 'ios',
+        deviceName: 'Alice iPhone (Pod B)',
+        capabilities: { alarm: true },
+      }),
+    });
+
+    // Pod A has 0 local mobile sockets; subscribe a simulated Pod B consumer on the wake channel.
+    vi.spyOn(WsBridge, 'broadcastToUserMobileSockets').mockReturnValue(0);
+    const seenOnPodB: Array<Record<string, unknown>> = [];
+    const unsubPodB = await bus.subscribe(MOBILE_ASSISTANT_WAKE_PUBSUB_CHANNEL, (raw) => {
+      const msg = JSON.parse(raw) as Record<string, unknown>;
+      if (msg.originPodId === 'pod-b') return;
+      seenOnPodB.push(msg);
+      const commandId = String(msg.commandId);
+      setTimeout(() => {
+        void app.request(MOBILE_ASSISTANT_API_PATH.commandResult(commandId), {
+          method: 'POST',
+          headers: userBearer('u-alice'),
+          body: JSON.stringify({ ok: true, data: { alarms: [{ id: 'a1' }] } }),
+        });
+      }, 10);
+    });
+
+    try {
+      // Loopback check: a message originating from pod-a must NOT trigger pod-a broadcastToUserMobileSockets.
+      const localBroadcastSpy = vi.spyOn(WsBridge, 'broadcastToUserMobileSockets');
+      await bus.publish(MOBILE_ASSISTANT_WAKE_PUBSUB_CHANNEL, JSON.stringify({
+        originPodId: 'pod-a',
+        userId: 'u-alice',
+        commandId: 'macmd_loopback',
+        deviceId: 'iphone-pod-b',
+        command: MOBILE_ASSISTANT_COMMAND.ALARM_LIST,
+        expiresAt: Date.now() + 5_000,
+      }));
+      expect(localBroadcastSpy).not.toHaveBeenCalled();
+      seenOnPodB.length = 0;
+
+      const invokeRes = await app.request(MOBILE_ASSISTANT_API_PATH.INVOKE, {
+        method: 'POST',
+        headers: userBearer('u-alice'),
+        body: JSON.stringify({ command: MOBILE_ASSISTANT_COMMAND.ALARM_LIST, timeoutMs: 3_000 }),
+      });
+      expect(invokeRes.status).toBe(200);
+      const invokeBody = (await invokeRes.json()) as { ok: boolean; data: { alarms: Array<{ id: string }> } };
+      expect(invokeBody.ok).toBe(true);
+      expect(invokeBody.data.alarms).toEqual([{ id: 'a1' }]);
+      expect(seenOnPodB).toHaveLength(1);
+      expect(seenOnPodB[0]).toMatchObject({
+        originPodId: 'pod-a',
+        userId: 'u-alice',
+        deviceId: 'iphone-pod-b',
+        command: MOBILE_ASSISTANT_COMMAND.ALARM_LIST,
+      });
+    } finally {
+      await unsubPodB();
+    }
+  });
+
+  it('dispatches silent APNs wake pushes directly and falls back to push relay cleanly', async () => {
+    const { privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+    const pem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+    const requests: Array<{ headers: Record<string, unknown>; body: string; host: string }> = [];
+
+    http2ConnectMock.mockImplementation((authority: string | URL) => {
+      const host = String(authority);
+      const client = Object.assign(new EventEmitter(), {
+        close: vi.fn(),
+        destroy: vi.fn(),
+        request(headers: Record<string, unknown>) {
+          let body = '';
+          const req = Object.assign(new EventEmitter(), {
+            setEncoding: vi.fn(),
+            close: vi.fn(),
+            end(chunk?: string) {
+              body = chunk ?? '';
+              requests.push({ headers, body, host });
+              queueMicrotask(() => {
+                req.emit('response', { ':status': 200 });
+                req.emit('data', '');
+                req.emit('end');
+              });
+            },
+          });
+          return req;
+        },
+      });
+      return client as never;
+    });
+
+    const db = {
+      query: vi.fn(async () => [{ token: VALID_APNS_TOKEN }]),
+      execute: vi.fn(async () => ({ changes: 1 })),
+    };
+    const directEnv = {
+      DB: db,
+      APNS_KEY: pem,
+      APNS_KEY_ID: 'KEYID12345',
+      APNS_TEAM_ID: 'TEAMID1234',
+      APNS_BUNDLE_ID: 'app.imcodes',
+      SERVER_URL: 'https://im.codes/',
+    } as never;
+
+    const expiresAt = Date.now() + 15_000;
+    await dispatchMobileAssistantWakePush(
+      {
+        userId: 'u-alice',
+        deviceId: 'iphone-alice',
+        commandId: 'macmd_apns_1',
+        command: MOBILE_ASSISTANT_COMMAND.LOCATION_GET_CURRENT,
+        pushBundleId: 'app.imcodes',
+        expiresAt,
+      },
+      directEnv,
+    );
+
+    expect(requests).toHaveLength(1);
+    expect(requests[0]?.headers[':path']).toBe(`/3/device/${VALID_APNS_TOKEN}`);
+    expect(requests[0]?.headers['apns-push-type']).toBe(APNS_PUSH_TYPE_BACKGROUND);
+    expect(requests[0]?.headers['apns-priority']).toBe('5');
+    expect(requests[0]?.headers['apns-topic']).toBe('app.imcodes');
+    expect(JSON.parse(requests[0]!.body)).toEqual({
+      aps: { 'content-available': 1 },
+      type: MOBILE_ASSISTANT_WAKE_PUSH_TYPE,
+      commandId: 'macmd_apns_1',
+      deviceId: 'iphone-alice',
+      command: MOBILE_ASSISTANT_COMMAND.LOCATION_GET_CURRENT,
+      expiresAt,
+      userId: 'u-alice',
+      serverOrigin: 'https://im.codes',
+    });
+
+    // Relay fallback mode when APNs keys are absent.
+    const relayCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string | URL, init?: RequestInit) => {
+      relayCalls.push({ url: String(url), body: JSON.parse(String(init?.body)) as Record<string, unknown> });
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }));
+    const relayEnv = {
+      DB: db,
+      PUSH_RELAY_URL: 'https://relay.example.invalid',
+      SERVER_URL: 'https://selfhosted.example.invalid/',
+    } as never;
+
+    await dispatchMobileAssistantWakePush(
+      {
+        userId: 'u-alice',
+        deviceId: 'iphone-alice',
+        commandId: 'macmd_relay_1',
+        command: MOBILE_ASSISTANT_COMMAND.ALARM_CREATE,
+        pushToken: VALID_APNS_TOKEN,
+        pushBundleId: 'app.imcodes',
+        expiresAt,
+      },
+      relayEnv,
+    );
+    expect(relayCalls).toHaveLength(1);
+    expect(relayCalls[0]?.body).toEqual({
+      kind: PUSH_RELAY_KIND_MOBILE_ASSISTANT_WAKE,
+      token: VALID_APNS_TOKEN,
+      commandId: 'macmd_relay_1',
+      deviceId: 'iphone-alice',
+      command: MOBILE_ASSISTANT_COMMAND.ALARM_CREATE,
+      expiresAt,
+      userId: 'u-alice',
+      bundleId: 'app.imcodes',
+      serverOrigin: 'https://selfhosted.example.invalid',
+    });
+
+    // Verify /relay route accepts the mobile_assistant_wake payload and delivers to APNs.
+    requests.length = 0;
+    const relayApp = new Hono<{ Bindings: Env }>();
+    relayApp.use('*', async (c, next) => {
+      c.env = directEnv;
+      await next();
+    });
+    relayApp.route('/api/push', pushRoutes);
+    const relayRes = await relayApp.request('/api/push/relay', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(relayCalls[0]!.body),
+    });
+    expect(relayRes.status).toBe(200);
+    expect(requests).toHaveLength(1);
+    expect(requests[0]?.headers['apns-push-type']).toBe(APNS_PUSH_TYPE_BACKGROUND);
+    expect(JSON.parse(requests[0]!.body)).toMatchObject({
+      type: MOBILE_ASSISTANT_WAKE_PUSH_TYPE,
+      commandId: 'macmd_relay_1',
+      deviceId: 'iphone-alice',
+      userId: 'u-alice',
+      serverOrigin: 'https://selfhosted.example.invalid',
+    });
   });
 });

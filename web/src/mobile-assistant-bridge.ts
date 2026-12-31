@@ -7,6 +7,8 @@
 
 import {
   MOBILE_ASSISTANT_API_PATH,
+  MOBILE_ASSISTANT_COMMAND_STATUS,
+  MOBILE_ASSISTANT_ERROR,
   normalizeCachedLocation,
   normalizeCapabilities,
   normalizeCommandId,
@@ -61,6 +63,7 @@ interface NativePersonalAssistantPluginContract {
 const MAX_RECENT_COMPLETED_COMMANDS = 128;
 const inFlightCommands = new Set<string>();
 const completedCommands = new Map<string, number>();
+let cachedLocalDeviceId: string | null = null;
 
 function getOptionalAssistantPlugin(): NativePersonalAssistantPluginContract | null {
   try {
@@ -72,6 +75,27 @@ function getOptionalAssistantPlugin(): NativePersonalAssistantPluginContract | n
   } catch {
     return null;
   }
+}
+
+async function resolveLocalDeviceId(
+  plugin: NativePersonalAssistantPluginContract,
+): Promise<string | null> {
+  if (cachedLocalDeviceId) return cachedLocalDeviceId;
+  if (typeof plugin.getPersonalAssistantStatus === 'function') {
+    const status = await plugin.getPersonalAssistantStatus().catch(() => null);
+    if (status && status.supported !== false) {
+      const id = normalizeDeviceId(status.deviceId);
+      if (id) {
+        cachedLocalDeviceId = id;
+        return id;
+      }
+    }
+  }
+  return null;
+}
+
+function isCommandExpired(expiresAt: unknown): boolean {
+  return typeof expiresAt !== 'number' || !Number.isFinite(expiresAt) || expiresAt <= Date.now();
 }
 
 function recordCompletedCommand(commandId: string): void {
@@ -126,9 +150,13 @@ async function executeAndReportCommand(
   plugin: NativePersonalAssistantPluginContract,
   command: MobileAssistantPendingCommand,
   fetchFn: FetchLike,
+  expectedLocalDeviceId: string,
 ): Promise<boolean> {
   const commandId = normalizeCommandId(command.commandId);
-  if (!commandId) return false;
+  const targetDeviceId = normalizeDeviceId(command.deviceId);
+  if (!commandId || !targetDeviceId || !expectedLocalDeviceId) return false;
+  if (targetDeviceId !== expectedLocalDeviceId) return false;
+  if (isCommandExpired(command.expiresAt)) return false;
   if (inFlightCommands.has(commandId) || completedCommands.has(commandId)) return false;
   if (typeof plugin.executePersonalAssistantCommand !== 'function') return false;
 
@@ -144,7 +172,7 @@ async function executeAndReportCommand(
     } catch (err) {
       outcome = {
         ok: false,
-        errorCode: 'execution_failed',
+        errorCode: MOBILE_ASSISTANT_ERROR.EXECUTION_FAILED,
         errorMessage: err instanceof Error ? err.message : String(err),
       };
     }
@@ -185,13 +213,17 @@ export async function syncNativePersonalAssistantDevice(
   } else if (typeof plugin.getPersonalAssistantStatus === 'function') {
     status = await plugin.getPersonalAssistantStatus().catch(() => null);
   }
-  if (!status || status.supported === false) return false;
+  if (!status || status.supported === false) {
+    cachedLocalDeviceId = null;
+    return false;
+  }
 
   const deviceId = normalizeDeviceId(status.deviceId);
   const platform = normalizePlatform(status.platform);
   const deviceName = normalizeDeviceName(status.deviceName);
   const capabilities = normalizeCapabilities(status.capabilities ?? {});
   if (!deviceId || !platform || !deviceName || !capabilities) return false;
+  cachedLocalDeviceId = deviceId;
 
   const cachedLocation = status.cachedLocation
     ? normalizeCachedLocation(status.cachedLocation)
@@ -232,7 +264,7 @@ export async function drainPendingMobileAssistantCommands(
   const commands = Array.isArray(res?.commands) ? res.commands : [];
   let executed = 0;
   for (const cmd of commands) {
-    if (await executeAndReportCommand(plugin, cmd, fetchFn)) {
+    if (await executeAndReportCommand(plugin, cmd, fetchFn, cleanDeviceId)) {
       executed += 1;
     }
   }
@@ -252,30 +284,40 @@ export async function handleMobileAssistantPendingWsMessage(
   const commandId = normalizeCommandId(msg.commandId);
   const deviceId = normalizeDeviceId(msg.deviceId);
   if (!commandId || !deviceId) return false;
+  if (isCommandExpired(msg.expiresAt)) return false;
   if (inFlightCommands.has(commandId) || completedCommands.has(commandId)) return false;
+
+  const localDeviceId = await resolveLocalDeviceId(plugin);
+  if (!localDeviceId || localDeviceId !== deviceId) return false;
 
   const fetchFn = options.apiFetchImpl ?? (apiFetch as FetchLike);
   const detail = await fetchFn<{ ok?: boolean; command?: MobileAssistantPendingCommand & { status?: string } }>(
     MOBILE_ASSISTANT_API_PATH.commandById(commandId),
   ).catch(() => null);
   const cmd = detail?.command;
-  if (!cmd || (cmd.status && cmd.status !== 'pending')) return false;
+  if (!cmd || cmd.status !== MOBILE_ASSISTANT_COMMAND_STATUS.PENDING) return false;
+  if (isCommandExpired(cmd.expiresAt)) return false;
+
+  const detailDeviceId = normalizeDeviceId(cmd.deviceId);
+  if (!detailDeviceId || detailDeviceId !== localDeviceId) return false;
 
   return executeAndReportCommand(
     plugin,
     {
       commandId,
-      deviceId: cmd.deviceId ?? deviceId,
+      deviceId: detailDeviceId,
       command: cmd.command ?? msg.command,
       payload: cmd.payload ?? {},
       createdAt: cmd.createdAt ?? Date.now(),
-      expiresAt: cmd.expiresAt ?? msg.expiresAt,
+      expiresAt: cmd.expiresAt,
     },
     fetchFn,
+    localDeviceId,
   );
 }
 
 export function resetMobileAssistantBridgeForTests(): void {
   inFlightCommands.clear();
   completedCommands.clear();
+  cachedLocalDeviceId = null;
 }

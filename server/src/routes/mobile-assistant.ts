@@ -7,7 +7,6 @@ import {
   MOBILE_ASSISTANT_ERROR,
   MOBILE_ASSISTANT_LIMITS,
   MOBILE_ASSISTANT_SUBPATH,
-  MOBILE_ASSISTANT_WS_MSG,
   clampMobileAssistantListLimit,
   clampMobileAssistantTimeoutMs,
   emptyMobileAssistantCapabilities,
@@ -34,9 +33,9 @@ import { requireAuth } from '../security/authorization.js';
 import { daemonScopeFailure, resolveDaemonCallerAuthority } from '../security/daemon-scope.js';
 import {
   publishMobileAssistantCommandResult,
+  publishMobileAssistantWake,
   registerMobileAssistantWaiter,
 } from '../services/mobile-assistant-hub.js';
-import { WsBridge } from '../ws/bridge.js';
 import logger from '../util/logger.js';
 import { dispatchMobileAssistantWakePush, isValidApnsDeviceToken } from './push.js';
 
@@ -446,13 +445,15 @@ mobileAssistantRoutes.post(MOBILE_ASSISTANT_SUBPATH.INVOKE, requireAuth(), async
     timeoutMs,
   });
 
-  // Wake path 1: live mobile WebSockets for this exact user.
-  WsBridge.broadcastToUserMobileSockets(auth.actorUserId, {
-    type: MOBILE_ASSISTANT_WS_MSG.COMMAND_PENDING,
+  // Wake path 1: live mobile WebSockets on this pod and peer pods via pubsub.
+  void publishMobileAssistantWake({
+    userId: auth.actorUserId,
     commandId,
     deviceId: targetDevice.device_id,
     command,
     expiresAt,
+  }).catch((err) => {
+    logger.debug({ err, commandId, userId: auth.actorUserId }, 'Mobile assistant wake broadcast error');
   });
 
   // Wake path 2: silent background APNs push (best-effort, never blocks or fails invoke).
@@ -617,20 +618,44 @@ mobileAssistantRoutes.get(MOBILE_ASSISTANT_SUBPATH.COMMAND_BY_ID, requireAuth(),
     return c.json({ ok: false, errorCode: MOBILE_ASSISTANT_ERROR.INVALID_REQUEST, error: 'invalid commandId' }, 400);
   }
 
+  const now = Date.now();
+  // Return command details (and payload) ONLY while pending and unexpired.
   const row = await c.env.DB.queryOne<CommandRow>(
     `SELECT id, user_id, device_id, command, payload_json, status, result_json,
             error_code, error_message, created_at, expires_at, completed_at
        FROM mobile_assistant_commands
-      WHERE id = $1 AND user_id = $2`,
-    [commandId, auth.actorUserId],
+      WHERE id = $1 AND user_id = $2 AND status = $3 AND expires_at > $4`,
+    [commandId, auth.actorUserId, MOBILE_ASSISTANT_COMMAND_STATUS.PENDING, now],
   );
   if (!row) {
-    return c.json({ ok: false, errorCode: MOBILE_ASSISTANT_ERROR.NOT_FOUND, error: 'command not found' }, 404);
+    const existing = await c.env.DB.queryOne<{ id: string; status: string; expires_at: number | string }>(
+      `SELECT id, status, expires_at
+         FROM mobile_assistant_commands
+        WHERE id = $1 AND user_id = $2`,
+      [commandId, auth.actorUserId],
+    );
+    if (!existing) {
+      return c.json({ ok: false, errorCode: MOBILE_ASSISTANT_ERROR.NOT_FOUND, error: 'command not found' }, 404);
+    }
+    const expiresAt = toNumberOrNull(existing.expires_at) ?? 0;
+    const isExpired = existing.status === MOBILE_ASSISTANT_COMMAND_STATUS.EXPIRED
+      || (existing.status === MOBILE_ASSISTANT_COMMAND_STATUS.PENDING && expiresAt <= now);
+    if (isExpired) {
+      return c.json({
+        ok: false,
+        errorCode: MOBILE_ASSISTANT_ERROR.COMMAND_EXPIRED,
+        status: MOBILE_ASSISTANT_COMMAND_STATUS.EXPIRED,
+        error: 'command expired',
+      }, 410);
+    }
+    return c.json({
+      ok: false,
+      errorCode: MOBILE_ASSISTANT_ERROR.COMMAND_EXPIRED,
+      status: existing.status,
+      error: 'command is no longer pending',
+    }, 409);
   }
 
-  const now = Date.now();
-  const expiresAt = toNumberOrNull(row.expires_at) ?? 0;
-  const expired = row.status === MOBILE_ASSISTANT_COMMAND_STATUS.PENDING && expiresAt <= now;
   return c.json({
     ok: true,
     command: {
@@ -638,12 +663,9 @@ mobileAssistantRoutes.get(MOBILE_ASSISTANT_SUBPATH.COMMAND_BY_ID, requireAuth(),
       deviceId: row.device_id,
       command: row.command,
       payload: parseObjectJson(row.payload_json),
-      status: expired ? MOBILE_ASSISTANT_COMMAND_STATUS.EXPIRED : row.status,
-      ...(row.result_json !== null ? { data: parseAnyJson(row.result_json) } : {}),
-      ...(row.error_code ? { errorCode: row.error_code } : {}),
-      ...(row.error_message ? { error: row.error_message } : {}),
+      status: row.status,
       createdAt: toNumberOrNull(row.created_at) ?? 0,
-      expiresAt,
+      expiresAt: toNumberOrNull(row.expires_at) ?? 0,
       completedAt: toNumberOrNull(row.completed_at),
     },
   });
@@ -680,7 +702,7 @@ mobileAssistantRoutes.post(MOBILE_ASSISTANT_SUBPATH.COMMAND_RESULT, requireAuth(
   const nextStatus = ok ? MOBILE_ASSISTANT_COMMAND_STATUS.COMPLETED : MOBILE_ASSISTANT_COMMAND_STATUS.FAILED;
   const resultJson = resultData !== undefined ? JSON.stringify(resultData) : null;
 
-  // Atomic pending->terminal update ensures foreground WS and background push races are idempotent.
+  // Atomic pending+unexpired->terminal update prevents late completion after restart/lost timer.
   const updated = await c.env.DB.queryOne<{ id: string; device_id: string; command: string }>(
     `UPDATE mobile_assistant_commands
         SET status = $3,
@@ -688,7 +710,7 @@ mobileAssistantRoutes.post(MOBILE_ASSISTANT_SUBPATH.COMMAND_RESULT, requireAuth(
             error_code = $5,
             error_message = $6,
             completed_at = $7
-      WHERE id = $1 AND user_id = $2 AND status = $8
+      WHERE id = $1 AND user_id = $2 AND status = $8 AND expires_at > $9
       RETURNING id, device_id, command`,
     [
       commandId,
@@ -699,16 +721,39 @@ mobileAssistantRoutes.post(MOBILE_ASSISTANT_SUBPATH.COMMAND_RESULT, requireAuth(
       errorMessage,
       now,
       MOBILE_ASSISTANT_COMMAND_STATUS.PENDING,
+      now,
     ],
   );
 
   if (!updated) {
-    const existing = await c.env.DB.queryOne<{ id: string; status: string }>(
-      `SELECT id, status FROM mobile_assistant_commands WHERE id = $1 AND user_id = $2`,
+    const existing = await c.env.DB.queryOne<{ id: string; status: string; expires_at: number | string }>(
+      `SELECT id, status, expires_at FROM mobile_assistant_commands WHERE id = $1 AND user_id = $2`,
       [commandId, auth.actorUserId],
     );
     if (!existing) {
       return c.json({ ok: false, errorCode: MOBILE_ASSISTANT_ERROR.NOT_FOUND, error: 'command not found' }, 404);
+    }
+    const expiresAt = toNumberOrNull(existing.expires_at) ?? 0;
+    if (existing.status === MOBILE_ASSISTANT_COMMAND_STATUS.PENDING && expiresAt <= now) {
+      await c.env.DB.queryOne<{ id: string }>(
+        `UPDATE mobile_assistant_commands
+            SET status = $3, completed_at = $4
+          WHERE id = $1 AND user_id = $2 AND status = $5 AND expires_at <= $4
+          RETURNING id`,
+        [
+          commandId,
+          auth.actorUserId,
+          MOBILE_ASSISTANT_COMMAND_STATUS.EXPIRED,
+          now,
+          MOBILE_ASSISTANT_COMMAND_STATUS.PENDING,
+        ],
+      );
+      return c.json({
+        ok: false,
+        errorCode: MOBILE_ASSISTANT_ERROR.COMMAND_EXPIRED,
+        status: MOBILE_ASSISTANT_COMMAND_STATUS.EXPIRED,
+        error: 'command expired',
+      }, 410);
     }
     return c.json({
       ok: true,

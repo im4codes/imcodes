@@ -1,11 +1,18 @@
+import crypto from 'node:crypto';
 import {
   MOBILE_ASSISTANT_PUBSUB_CHANNEL,
+  MOBILE_ASSISTANT_WAKE_PUBSUB_CHANNEL,
+  MOBILE_ASSISTANT_WS_MSG,
+  isMobileAssistantCommand,
   normalizeCommandId,
   normalizeDeviceId,
+  type MobileAssistantCommand,
   type MobileAssistantResultPubSubMessage,
+  type MobileAssistantWakePubSubMessage,
 } from '../../../shared/mobile-assistant.js';
 import type { ClusterPubSubBus } from '../enterprise-contract.js';
 import { getClusterPubSubBus } from '../enterprise-host.js';
+import { WsBridge } from '../ws/bridge.js';
 import logger from '../util/logger.js';
 
 export interface MobileAssistantCommandOutcome {
@@ -24,7 +31,8 @@ interface PendingWaiter {
 
 const waiters = new Map<string, PendingWaiter>();
 let clusterBus: ClusterPubSubBus | null = null;
-let clusterUnsubscribe: (() => void | Promise<void>) | null = null;
+let clusterResultUnsubscribe: (() => void | Promise<void>) | null = null;
+let clusterWakeUnsubscribe: (() => void | Promise<void>) | null = null;
 let clusterPodId: string | null = null;
 
 function resolveActiveBus(): ClusterPubSubBus | null {
@@ -76,44 +84,138 @@ function resolveLocalWaiter(msg: MobileAssistantResultPubSubMessage): boolean {
   return true;
 }
 
+function parseWakePubSubPayload(raw: string): MobileAssistantWakePubSubMessage | null {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const rec = parsed as Record<string, unknown>;
+    const originPodId = typeof rec.originPodId === 'string' ? rec.originPodId.trim() : '';
+    const userId = typeof rec.userId === 'string' ? rec.userId.trim() : '';
+    const commandId = normalizeCommandId(rec.commandId);
+    const deviceId = normalizeDeviceId(rec.deviceId);
+    if (!originPodId || !userId || !commandId || !deviceId || !isMobileAssistantCommand(rec.command)) {
+      return null;
+    }
+    if (typeof rec.expiresAt !== 'number' || !Number.isFinite(rec.expiresAt)) return null;
+    return {
+      originPodId,
+      userId,
+      commandId,
+      deviceId,
+      command: rec.command,
+      expiresAt: Math.trunc(rec.expiresAt),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function broadcastWakeLocally(msg: {
+  userId: string;
+  commandId: string;
+  deviceId: string;
+  command: MobileAssistantCommand;
+  expiresAt: number;
+}): number {
+  return WsBridge.broadcastToUserMobileSockets(msg.userId, {
+    type: MOBILE_ASSISTANT_WS_MSG.COMMAND_PENDING,
+    commandId: msg.commandId,
+    deviceId: msg.deviceId,
+    command: msg.command,
+    expiresAt: msg.expiresAt,
+  });
+}
+
 /**
- * Subscribe this pod to cross-pod mobile assistant command completion events.
+ * Subscribe this pod to cross-pod mobile assistant wake and result channels.
  */
 export async function startMobileAssistantCluster(options: {
   bus?: ClusterPubSubBus | null;
   podId?: string | null;
 } = {}): Promise<void> {
   await stopMobileAssistantCluster();
-  clusterPodId = options.podId?.trim() || null;
+  clusterPodId = options.podId?.trim() || crypto.randomUUID();
   const bus = options.bus !== undefined ? options.bus : getClusterPubSubBus();
   clusterBus = bus;
   if (!bus) return;
   try {
-    clusterUnsubscribe = await bus.subscribe(MOBILE_ASSISTANT_PUBSUB_CHANNEL, (payload) => {
+    clusterResultUnsubscribe = await bus.subscribe(MOBILE_ASSISTANT_PUBSUB_CHANNEL, (payload) => {
       const parsed = parsePubSubPayload(payload);
       if (parsed) resolveLocalWaiter(parsed);
     });
   } catch (err) {
     logger.warn(
       { err, channel: MOBILE_ASSISTANT_PUBSUB_CHANNEL, podId: clusterPodId },
-      'Failed to subscribe to mobile assistant cluster channel',
+      'Failed to subscribe to mobile assistant result cluster channel',
     );
-    clusterUnsubscribe = null;
+    clusterResultUnsubscribe = null;
+  }
+  try {
+    clusterWakeUnsubscribe = await bus.subscribe(MOBILE_ASSISTANT_WAKE_PUBSUB_CHANNEL, (payload) => {
+      const parsed = parseWakePubSubPayload(payload);
+      if (!parsed) return;
+      // Avoid loopback broadcasts on the originating pod.
+      if (clusterPodId && parsed.originPodId === clusterPodId) return;
+      if (parsed.expiresAt <= Date.now()) return;
+      broadcastWakeLocally(parsed);
+    });
+  } catch (err) {
+    logger.warn(
+      { err, channel: MOBILE_ASSISTANT_WAKE_PUBSUB_CHANNEL, podId: clusterPodId },
+      'Failed to subscribe to mobile assistant wake cluster channel',
+    );
+    clusterWakeUnsubscribe = null;
   }
 }
 
 export async function stopMobileAssistantCluster(): Promise<void> {
-  const unsub = clusterUnsubscribe;
-  clusterUnsubscribe = null;
+  const unsubResult = clusterResultUnsubscribe;
+  const unsubWake = clusterWakeUnsubscribe;
+  clusterResultUnsubscribe = null;
+  clusterWakeUnsubscribe = null;
   clusterBus = null;
   clusterPodId = null;
-  if (unsub) {
+  for (const unsub of [unsubResult, unsubWake]) {
+    if (!unsub) continue;
     try {
       await unsub();
     } catch {
       // Best-effort teardown during shutdown.
     }
   }
+}
+
+/**
+ * Wake live mobile WebSockets on this pod and forward the wake event to peer pods.
+ */
+export async function publishMobileAssistantWake(params: {
+  userId: string;
+  commandId: string;
+  deviceId: string;
+  command: MobileAssistantCommand;
+  expiresAt: number;
+}): Promise<number> {
+  const sentLocal = broadcastWakeLocally(params);
+  const bus = resolveActiveBus();
+  if (!bus) return sentLocal;
+  const originPodId = clusterPodId ?? crypto.randomUUID();
+  const message: MobileAssistantWakePubSubMessage = {
+    originPodId,
+    userId: params.userId,
+    commandId: params.commandId,
+    deviceId: params.deviceId,
+    command: params.command,
+    expiresAt: params.expiresAt,
+  };
+  try {
+    await bus.publish(MOBILE_ASSISTANT_WAKE_PUBSUB_CHANNEL, JSON.stringify(message));
+  } catch (err) {
+    logger.warn(
+      { err, commandId: params.commandId, podId: originPodId },
+      'Failed to publish mobile assistant wake over pubsub',
+    );
+  }
+  return sentLocal;
 }
 
 export interface MobileAssistantWaitHandle {

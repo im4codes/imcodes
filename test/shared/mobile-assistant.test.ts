@@ -7,6 +7,8 @@ import {
   MOBILE_ASSISTANT_LIMITS,
   MOBILE_ASSISTANT_MCP_GROUP_ID,
   MOBILE_ASSISTANT_MCP_TOOL_NAME_LIST,
+  MOBILE_ASSISTANT_PUBSUB_CHANNEL,
+  MOBILE_ASSISTANT_WAKE_PUBSUB_CHANNEL,
   MOBILE_ASSISTANT_WAKE_PUSH_TYPE,
   MOBILE_ASSISTANT_WS_MSG,
   clampMobileAssistantListLimit,
@@ -49,6 +51,8 @@ describe('shared/mobile-assistant contract', () => {
     expect(daemonPaths).not.toContain(`GET ${MOBILE_ASSISTANT_API_PATH.COMMANDS_PENDING}`);
     expect(MOBILE_ASSISTANT_WAKE_PUSH_TYPE).toBe('mobile_assistant.command');
     expect(MOBILE_ASSISTANT_WS_MSG.COMMAND_PENDING).toBe('mobile_assistant.command_pending');
+    expect(MOBILE_ASSISTANT_PUBSUB_CHANNEL).toBe('imcodes_mobile_assistant_result');
+    expect(MOBILE_ASSISTANT_WAKE_PUBSUB_CHANNEL).toBe('imcodes_mobile_assistant_wake');
   });
 
   it('clamps timeouts, limits, and validates IDs, platforms, capabilities, and coordinates', () => {
@@ -101,6 +105,13 @@ describe('shared/mobile-assistant contract', () => {
     });
     expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.ALARM_CREATE, { hour: 7 }).ok).toBe(false);
     expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.ALARM_CREATE, { label: 'missing time' }).ok).toBe(false);
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.ALARM_CREATE, { durationSeconds: 0.5 }).ok).toBe(false);
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.ALARM_CREATE, { durationSeconds: 0 }).ok).toBe(false);
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.ALARM_CREATE, { durationSeconds: -5 }).ok).toBe(false);
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.ALARM_CREATE, { durationSeconds: 1 })).toEqual({
+      ok: true,
+      payload: { durationSeconds: 1 },
+    });
     expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.ALARM_CANCEL, {}).ok).toBe(false);
     expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.CALENDAR_CREATE_EVENT, {
       title: 'Standup',
