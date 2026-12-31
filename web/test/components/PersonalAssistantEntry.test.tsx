@@ -205,4 +205,41 @@ describe('PersonalAssistant unified entry & Settings tab', () => {
     expect(closeIdx).toBeGreaterThan(assistantIdx);
     expect(actionsSlice).not.toContain('mobile-sidebar-close');
   });
+
+  it('clears settingsTabRequest on every settings close path and plain openSettingsPage so Home -> gear returns to profile', () => {
+    const appSrc = readFileSync(resolve('src/app.tsx'), 'utf8');
+    const setterStart = appSrc.indexOf('const setShowSettingsPage = useStableCallback(');
+    expect(setterStart).toBeGreaterThan(-1);
+    const setterSlice = appSrc.slice(setterStart, setterStart + 260);
+    expect(setterSlice).toContain('if (!next)');
+    expect(setterSlice).toContain('setSettingsTabRequest(null)');
+
+    const openStart = appSrc.indexOf('const openSettingsPage = useCallback(');
+    expect(openStart).toBeGreaterThan(-1);
+    const openSlice = appSrc.slice(openStart, openStart + 220);
+    expect(openSlice).toContain('setSettingsTabRequest(null)');
+
+    const dismissStart = appSrc.indexOf('const dismissAppLevelNavigationOverlays = useStableCallback(');
+    expect(dismissStart).toBeGreaterThan(-1);
+    const dismissSlice = appSrc.slice(dismissStart, dismissStart + 260);
+    expect(dismissSlice).toContain('setShowSettingsPage(false)');
+
+    // Verify remount with cleared tabRequest defaults back to profile tab.
+    const props = {
+      displayName: 'Alice',
+      username: 'alice',
+      hasPassword: true,
+      serverUrl: 'https://app.im.codes',
+      onBack: vi.fn(),
+      onDisplayNameChanged: vi.fn(),
+      onUserAuthUpdated: vi.fn(),
+    };
+    const first = render(<SettingsPage {...props} tabRequest={{ tab: 'assistant', token: 7 }} />);
+    expect(screen.getByRole('tab', { name: 'settings.tab_assistant' }).getAttribute('aria-selected')).toBe('true');
+    first.unmount();
+
+    render(<SettingsPage {...props} tabRequest={null} />);
+    expect(screen.getByRole('tab', { name: 'settings.tab_profile' }).getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByRole('tab', { name: 'settings.tab_assistant' }).getAttribute('aria-selected')).toBe('false');
+  });
 });

@@ -8086,7 +8086,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     rawSetter(next);
   }, []);
   const setShowDownloadsModal = useStableCallback((next: boolean) => updateAppLevelOverlay('downloads', setShowDownloadsModalRaw, next));
-  const setShowSettingsPage = useStableCallback((next: boolean) => updateAppLevelOverlay('settings', setShowSettingsPageRaw, next));
+  const setShowSettingsPage = useStableCallback((next: boolean) => {
+    if (!next) {
+      setSettingsTabRequest(null);
+    }
+    updateAppLevelOverlay('settings', setShowSettingsPageRaw, next);
+  });
   const setShowUsageSummaryPage = useStableCallback((next: boolean) => updateAppLevelOverlay('usageSummary', setShowUsageSummaryPageRaw, next));
   const setShowAdminPage = useStableCallback((next: boolean) => updateAppLevelOverlay('admin', setShowAdminPageRaw, next));
   const setShowEnterpriseConsole = useStableCallback((next: boolean) => updateAppLevelOverlay('enterprise', setShowEnterpriseConsoleRaw, next));
@@ -23782,6 +23787,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   requiresInitialCredentialSetupRef.current = requiresInitialCredentialSetup;
   const openSettingsPage = useCallback(() => {
     if (!authRef.current || requiresInitialCredentialSetupRef.current) return;
+    setSettingsTabRequest(null);
     setShowSettingsPage(true);
   }, []);
   const openSettingsTab = useCallback((tab: SettingsTab) => {

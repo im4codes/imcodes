@@ -101,6 +101,46 @@ describe('MobileAssistantSettingsCard', () => {
     await waitFor(() => expect(setName).toHaveBeenCalledWith({ deviceName: '我的iPhone' }));
   });
 
+  it('requires authorizedAlways or granted for backgroundLocation (never plain authorized) in badges and self-check', async () => {
+    const statusPayload = {
+      supported: true,
+      deviceId: 'ios-dev-bg',
+      platform: 'ios',
+      deviceName: 'iPhone',
+      permissions: {
+        location: { enabled: true, permission: 'authorized' },
+        backgroundLocation: { enabled: true, permission: 'authorized' },
+        alarm: { enabled: true, permission: 'authorized' },
+        calendar: { enabled: true, permission: 'authorizedWhenInUse' },
+        reminders: { enabled: true, permission: 'writeOnly' },
+      },
+    };
+    const selfCheck = vi.fn(async () => statusPayload);
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      Plugins: {
+        MobileAssistant: {
+          getPersonalAssistantStatus: vi.fn(async () => statusPayload),
+          runPermissionSelfCheck: selfCheck,
+        },
+      },
+    };
+
+    const { getByTestId } = render(<MobileAssistantSettingsCard />);
+    await waitFor(() => expect(getByTestId('mobile-assistant-settings-card')).toBeTruthy());
+
+    // Foreground location + alarm accept `authorized`; backgroundLocation must warn; non-location rejects `authorizedWhenInUse`/`writeOnly`.
+    expect(getByTestId('mobile-assistant-row-location').querySelector('.la-pill')?.className).toContain('is-online');
+    expect(getByTestId('mobile-assistant-row-backgroundLocation').querySelector('.la-pill')?.className).toContain('is-warn');
+    expect(getByTestId('mobile-assistant-row-alarm').querySelector('.la-pill')?.className).toContain('is-online');
+    expect(getByTestId('mobile-assistant-row-calendar').querySelector('.la-pill')?.className).toContain('is-warn');
+    expect(getByTestId('mobile-assistant-row-reminders').querySelector('.la-pill')?.className).toContain('is-warn');
+
+    fireEvent.click(getByTestId('mobile-assistant-self-check-btn'));
+    await waitFor(() => expect(getByTestId('mobile-assistant-self-check-result').textContent).toBe('ready:2/5'));
+  });
+
   it('renders all 5 capability toggles on Android native, supports self-check and system settings', async () => {
     const setCap = vi.fn(async () => ({ ok: true }));
     const openSettings = vi.fn(async () => ({ ok: true }));

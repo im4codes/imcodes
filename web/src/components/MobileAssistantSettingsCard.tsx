@@ -22,9 +22,16 @@ import {
 
 function isPermissionReady(cap: MobileAssistantCapability, perm?: string): boolean {
   if (!perm) return false;
-  if (perm === 'granted' || perm === 'authorized' || perm === 'authorizedAlways') return true;
-  if (cap !== MOBILE_ASSISTANT_CAPABILITY.BACKGROUND_LOCATION && perm === 'authorizedWhenInUse') return true;
-  return false;
+  if (cap === MOBILE_ASSISTANT_CAPABILITY.BACKGROUND_LOCATION) {
+    return perm === 'granted' || perm === 'authorizedAlways';
+  }
+  if (cap === MOBILE_ASSISTANT_CAPABILITY.LOCATION) {
+    return perm === 'granted'
+      || perm === 'authorized'
+      || perm === 'authorizedAlways'
+      || perm === 'authorizedWhenInUse';
+  }
+  return perm === 'granted' || perm === 'authorized' || perm === 'authorizedAlways';
 }
 
 export function MobileAssistantSettingsCard() {
