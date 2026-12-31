@@ -9298,8 +9298,251 @@
       "saveIndividual": "儲存獨立身分",
       "individualSavedNotice": "已更新「{{name}}」的獨立身分。",
       "saveFailed": "更新參謀身分失敗，請重試。",
-    "overLimitHint": "該參謀目前的獨立身分超過 {{max}} 字，此處以唯讀方式顯示以避免截斷；如需修改請在工作階段身分編輯器中調整。",
-    "saveSlotFirstHint": "請先儲存參謀席位清單，再編輯此新增參謀的獨立身分。"
+      "overLimitHint": "該參謀目前的獨立身分超過 {{max}} 字，此處以唯讀方式顯示以避免截斷；如需修改請在工作階段身分編輯器中調整。",
+      "saveSlotFirstHint": "請先儲存參謀席位清單，再編輯此新增參謀的獨立身分。"
+    }
+  },
+  "opcCapabilities": {
+    "title": "產業能力包",
+    "subtitle": "為你的業務流程一鍵裝配精選產業技能與推薦外部工具。",
+    "switcherLabel": "產業範本",
+    "sections": {
+      "skillsTitle": "產業核心技能",
+      "skillsProgress": "已安裝 {{installed}} / {{total}}",
+      "mcpsTitle": "推薦外部工具（MCP）",
+      "mcpsSubtitle": "按需連接信箱、文件、瀏覽器、影音、程式碼或收款服務。"
+    },
+    "actions": {
+      "browseMarket": "瀏覽技能市場",
+      "installMissing": "一鍵安裝所有缺少技能（{{count}}）",
+      "allInstalled": "全部技能已就緒",
+      "installing": "安裝中…",
+      "installOne": "安裝",
+      "retry": "重試",
+      "retryFailed": "重試失敗項（{{count}}）",
+      "configureMcp": "設定連線",
+      "askLeadToConfigure": "請總經理協助連線"
+    },
+    "status": {
+      "installed": "已安裝",
+      "pending": "待安裝",
+      "failed": "安裝失敗",
+      "ready": "已就緒",
+      "configured": "已設定",
+      "notConfigured": "未設定",
+      "authRequired": "需要授權"
+    },
+    "states": {
+      "noServer": "請選擇一台線上主機以檢查即時狀態並安裝技能。",
+      "skillsLoadError": "無法讀取此主機的已安裝技能清單。",
+      "mcpLoadError": "無法讀取此主機的已設定 MCP 工具清單。"
+    },
+    "notices": {
+      "installSuccess": "已成功安裝 {{count}} 個技能。",
+      "installPartial": "已安裝 {{succeeded}} 個技能，{{failed}} 個失敗，可於下方重試失敗項目。",
+      "installFailed": "有 {{count}} 個技能安裝失敗，請重試。"
+    },
+    "blueprints": {
+      "foreign_trade_soho": {
+        "title": "外貿 SOHO",
+        "summary": "涵蓋開發信、詢盤分診、報價單、催款跟進與客戶調查。"
+      },
+      "ecommerce_store": {
+        "title": "電商獨立站",
+        "summary": "涵蓋商品文案、轉換率優化、投放廣告、SEO 稽核、發表影片與營運。"
+      },
+      "content_media": {
+        "title": "內容自媒體",
+        "summary": "涵蓋影片創作、字幕生成、內容策略、社群貼文、視覺設計與選題研究。"
+      },
+      "consulting_agency": {
+        "title": "顧問與服務機構",
+        "summary": "涵蓋提案撰寫、簡報製作、協作報告、研究、銷售賦能與請款跟進。"
+      },
+      "indie_saas": {
+        "title": "獨立 SaaS",
+        "summary": "涵蓋腦力激盪、實作規劃、前端設計、端對端測試、SEO 與生命週期郵件。"
+      },
+      "general_owner": {
+        "title": "通用老闆版",
+        "summary": "涵蓋日常辦公文件、信件分診、行事曆協調、研究與網頁任務。"
+      },
+      "blank_custom": {
+        "title": "空白 / 自訂",
+        "summary": "精簡基礎包，包含文件、試算表、PDF 與研究能力。"
+      }
+    },
+    "skills": {
+      "gwsGmail": {
+        "title": "Gmail 郵件管理",
+        "summary": "讀取、搜尋並整理 Gmail 對話。"
+      },
+      "gwsGmailSend": {
+        "title": "Gmail 郵件寄送",
+        "summary": "起草並寄出回覆與開發信件。"
+      },
+      "gwsGmailTriage": {
+        "title": "Gmail 詢盤分診",
+        "summary": "快速分類、標記並篩選重要來信。"
+      },
+      "gwsCalendar": {
+        "title": "Google 日曆",
+        "summary": "查詢空檔、預約會議並管理行程。"
+      },
+      "coldEmail": {
+        "title": "海外開發信",
+        "summary": "撰寫簡潔高回覆率的陌拜郵件。"
+      },
+      "emailSequence": {
+        "title": "郵件跟進序列",
+        "summary": "設計多步驟自動化客戶培育郵件。"
+      },
+      "copywriting": {
+        "title": "行銷文案",
+        "summary": "撰寫高轉換登陸頁、商品與廣告文案。"
+      },
+      "marketingPsychology": {
+        "title": "行銷心理學",
+        "summary": "將説服原則融入文案與轉換流程。"
+      },
+      "pageCro": {
+        "title": "頁面轉換優化",
+        "summary": "診斷登陸頁並提升轉換率。"
+      },
+      "paidAds": {
+        "title": "付費廣告投放",
+        "summary": "規劃與優化付費廣告活動與素材。"
+      },
+      "seoAudit": {
+        "title": "SEO 稽核",
+        "summary": "排查技術與頁面 SEO 問題。"
+      },
+      "contentStrategy": {
+        "title": "內容策略",
+        "summary": "規劃選題行事曆、發布節奏與分發路徑。"
+      },
+      "socialContent": {
+        "title": "社群內容創作",
+        "summary": "將想法改寫為適合各社群平台的貼文。"
+      },
+      "salesEnablement": {
+        "title": "銷售賦能素材",
+        "summary": "製作提案簡報、競品卡與應對指南。"
+      },
+      "docx": {
+        "title": "Word 文件",
+        "summary": "建立、編輯並排版 .docx 文件。"
+      },
+      "xlsx": {
+        "title": "試算表",
+        "summary": "建立、分析並格式化 .xlsx 活頁簿。"
+      },
+      "pptx": {
+        "title": "簡報",
+        "summary": "產生專業的 PowerPoint .pptx 簡報。"
+      },
+      "pdf": {
+        "title": "PDF 處理",
+        "summary": "讀取、擷取、合併與產生 PDF。"
+      },
+      "docCoauthoring": {
+        "title": "文件協作共筆",
+        "summary": "迭代起草並潤飾長篇客戶交付文件。"
+      },
+      "canvasDesign": {
+        "title": "視覺畫布設計",
+        "summary": "製作海報、封面與視覺圖形。"
+      },
+      "frontendDesign": {
+        "title": "前端介面設計",
+        "summary": "打造清晰、響應式的網頁介面。"
+      },
+      "invoiceChase": {
+        "title": "發票催款跟進",
+        "summary": "追蹤逾期帳單並起草得體的付款提醒。"
+      },
+      "agentBrowser": {
+        "title": "智能瀏覽器",
+        "summary": "瀏覽網頁、填寫表單並蒐集市場資訊。"
+      },
+      "productLaunchVideo": {
+        "title": "產品發表影片",
+        "summary": "製作產品宣傳與亮點展示影片。"
+      },
+      "hyperframes": {
+        "title": "Hyperframes 影片",
+        "summary": "編排腳本化動態圖像與影片場景。"
+      },
+      "generalVideo": {
+        "title": "通用影片製作",
+        "summary": "生成並組裝多場景短長影片。"
+      },
+      "remotionCreate": {
+        "title": "Remotion 影片開發",
+        "summary": "以 React 程式化建立影片專案。"
+      },
+      "remotionCaptions": {
+        "title": "Remotion 字幕",
+        "summary": "產生並美化同步的影片字幕。"
+      },
+      "research": {
+        "title": "深度研究",
+        "summary": "蒐集來源、綜合分析並附上引用。"
+      },
+      "brainstorming": {
+        "title": "方案腦力激盪",
+        "summary": "探索產品想法、權衡與架構選項。"
+      },
+      "writingPlans": {
+        "title": "執行計畫撰寫",
+        "summary": "將複雜目標拆解為具體執行步驟。"
+      },
+      "playwrightCli": {
+        "title": "Playwright 命令列",
+        "summary": "執行無頭瀏覽器自動化與 E2E 驗證。"
+      }
+    },
+    "mcps": {
+      "gmailEmail": {
+        "title": "Gmail 信箱",
+        "summary": "連接 Gmail 以讀取、分診、起草與寄送郵件。",
+        "setupPrompt": "請協助我在此主機設定 Gmail 信箱 MCP 工具。先檢查現有設定，搜尋註冊表 \"gmail\"，並逐步引導我完成 OAuth 或權杖授權。"
+      },
+      "imapEmail": {
+        "title": "IMAP 企業信箱",
+        "summary": "透過 IMAP/SMTP 連接標準企業信箱。",
+        "setupPrompt": "請協助我在此主機設定 IMAP 信箱 MCP 工具。搜尋註冊表 \"imap\"，並說明需要的伺服器、連接埠與應用程式密碼欄位。"
+      },
+      "googleWorkspace": {
+        "title": "Google Workspace",
+        "summary": "整合連接 Gmail、雲端硬碟、文件、試算表與日曆。",
+        "setupPrompt": "請協助我在此主機設定 Google Workspace MCP 工具。搜尋註冊表 \"google-workspace\"，並引導我完成授權。"
+      },
+      "playwright": {
+        "title": "Playwright 瀏覽器",
+        "summary": "自動執行網頁瀏覽、檢查與介面驗證。",
+        "setupPrompt": "請協助我在此主機安裝並設定 Playwright MCP 工具，搜尋註冊表 \"playwright\" 並驗證可正常運作。"
+      },
+      "ffmpegVideo": {
+        "title": "FFmpeg 影音處理",
+        "summary": "剪裁、轉檔、擷取音訊並處理影片檔案。",
+        "setupPrompt": "請協助我在此主機安裝並設定 FFmpeg MCP 工具，搜尋註冊表 \"ffmpeg\" 並確認本地執行環境可用。"
+      },
+      "notionKb": {
+        "title": "Notion 知識庫",
+        "summary": "讀寫公司文件、Wiki 與任務資料庫。",
+        "setupPrompt": "請協助我在此主機設定 Notion MCP 工具。搜尋註冊表 \"notion\"，並引導我新增整合權杖。"
+      },
+      "github": {
+        "title": "GitHub",
+        "summary": "管理儲存庫、Issue、Pull Request 與版本發布。",
+        "setupPrompt": "請協助我在此主機設定 GitHub MCP 工具。搜尋註冊表 \"github\"，並引導我安全新增存取權杖。"
+      },
+      "stripe": {
+        "title": "Stripe 收款",
+        "summary": "檢視客戶、帳單、訂閱與付款狀態。",
+        "setupPrompt": "請協助我在此主機設定 Stripe MCP 工具。搜尋註冊表 \"stripe\"，並引導我安全新增受限 API Key。"
+      }
     }
   }
 }

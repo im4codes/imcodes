@@ -1,0 +1,345 @@
+/* OPC 2.0 Industry Capability Pack & One-Click Assembly Panel (Dark Theme) */
+
+.opc-cap-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 16px;
+  border-radius: 14px;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  background: var(--bg-elevated, #0f172a);
+  color: var(--text, #f1f5f9);
+  contain: layout style;
+  min-width: 0;
+}
+
+.opc-cap-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.opc-cap-header-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.opc-cap-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.opc-cap-subtitle,
+.opc-cap-pack-summary {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-muted, #94a3b8);
+}
+
+.opc-cap-switcher {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-bottom: 4px;
+}
+
+.opc-cap-tab {
+  appearance: none;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  background: rgba(30, 41, 59, 0.65);
+  color: var(--text-muted, #cbd5e1);
+  border-radius: 999px;
+  padding: 6px 12px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.2;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
+}
+
+.opc-cap-tab:hover {
+  border-color: rgba(56, 189, 248, 0.5);
+  color: var(--text, #f8fafc);
+}
+
+.opc-cap-tab.is-active {
+  background: rgba(14, 165, 233, 0.22);
+  border-color: rgba(56, 189, 248, 0.72);
+  color: #e0f2fe;
+}
+
+.opc-cap-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.opc-cap-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.opc-cap-section-title-group {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.opc-cap-section-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.opc-cap-section-count {
+  font-size: 12px;
+  color: var(--text-muted, #94a3b8);
+}
+
+.opc-cap-section-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.opc-cap-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 10px;
+  min-width: 0;
+}
+
+.opc-cap-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  background: rgba(15, 23, 42, 0.72);
+  min-width: 0;
+}
+
+.opc-cap-card.is-ready {
+  border-color: rgba(34, 197, 94, 0.4);
+  background: rgba(20, 83, 45, 0.16);
+}
+
+.opc-cap-card.is-failed {
+  border-color: rgba(248, 113, 113, 0.5);
+  background: rgba(127, 29, 29, 0.16);
+}
+
+.opc-cap-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.opc-cap-card-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.opc-cap-card-summary {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-muted, #94a3b8);
+  flex: 1 1 auto;
+}
+
+.opc-cap-card-meta,
+.opc-cap-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.opc-cap-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.opc-cap-source {
+  font-size: 11px;
+  color: #cbd5e1;
+  background: rgba(148, 163, 184, 0.14);
+  padding: 2px 6px;
+  border-radius: 6px;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+
+.opc-cap-badge {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.2;
+  padding: 2px 7px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.opc-cap-badge.is-ready {
+  color: #86efac;
+  background: rgba(34, 197, 94, 0.16);
+}
+
+.opc-cap-badge.is-pending {
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.16);
+}
+
+.opc-cap-badge.is-failed {
+  color: #fca5a5;
+  background: rgba(239, 68, 68, 0.2);
+}
+
+.opc-cap-auth-tag {
+  font-size: 11px;
+  color: #fcd34d;
+  white-space: nowrap;
+}
+
+.opc-cap-ready-mark {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: #86efac;
+}
+
+.opc-cap-btn {
+  appearance: none;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  border-radius: 8px;
+  padding: 6px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.2;
+  cursor: pointer;
+  background: rgba(30, 41, 59, 0.85);
+  color: var(--text, #f1f5f9);
+  white-space: nowrap;
+}
+
+.opc-cap-btn:disabled {
+  opacity: 0.52;
+  cursor: not-allowed;
+}
+
+.opc-cap-btn-primary {
+  background: #0284c7;
+  border-color: #38bdf8;
+  color: #f8fafc;
+}
+
+.opc-cap-btn-primary:hover:not(:disabled) {
+  background: #0369a1;
+}
+
+.opc-cap-btn-secondary:hover:not(:disabled),
+.opc-cap-btn-ghost:hover:not(:disabled) {
+  border-color: rgba(56, 189, 248, 0.55);
+}
+
+.opc-cap-btn-ghost {
+  background: transparent;
+}
+
+.opc-cap-btn-warning {
+  background: rgba(217, 119, 6, 0.24);
+  border-color: rgba(251, 191, 36, 0.55);
+  color: #fde68a;
+}
+
+.opc-cap-btn-link {
+  border: 0;
+  background: transparent;
+  color: #7dd3fc;
+  padding: 2px 4px;
+  text-decoration: underline;
+}
+
+.opc-cap-alert {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.4;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+}
+
+.opc-cap-alert-info {
+  background: rgba(14, 165, 233, 0.12);
+  border-color: rgba(56, 189, 248, 0.35);
+  color: #bae6fd;
+}
+
+.opc-cap-alert-success {
+  background: rgba(34, 197, 94, 0.14);
+  border-color: rgba(74, 222, 128, 0.38);
+  color: #bbf7d0;
+}
+
+.opc-cap-alert-warning {
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(251, 191, 36, 0.42);
+  color: #fde68a;
+}
+
+.opc-cap-alert-error {
+  background: rgba(239, 68, 68, 0.14);
+  border-color: rgba(248, 113, 113, 0.42);
+  color: #fecaca;
+}
+
+@media (max-width: 640px) {
+  .opc-cap-panel {
+    padding: 12px;
+    gap: 12px;
+  }
+
+  .opc-cap-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .opc-cap-section-actions,
+  .opc-cap-card-actions {
+    width: 100%;
+  }
+
+  .opc-cap-section-actions .opc-cap-btn,
+  .opc-cap-card-actions .opc-cap-btn {
+    flex: 1 1 auto;
+    white-space: normal;
+    text-align: center;
+  }
+}

@@ -9298,8 +9298,251 @@
       "saveIndividual": "保存独立身份",
       "individualSavedNotice": "已更新「{{name}}」的独立身份。",
       "saveFailed": "更新参谋身份失败，请重试。",
-    "overLimitHint": "该参谋当前独立身份超过 {{max}} 字，此处以只读方式展示以避免截断；如需修改请在会话身份编辑器中调整。",
-    "saveSlotFirstHint": "请先保存参谋席位列表，再编辑此新增参谋的独立身份。"
+      "overLimitHint": "该参谋当前独立身份超过 {{max}} 字，此处以只读方式展示以避免截断；如需修改请在会话身份编辑器中调整。",
+      "saveSlotFirstHint": "请先保存参谋席位列表，再编辑此新增参谋的独立身份。"
+    }
+  },
+  "opcCapabilities": {
+    "title": "行业能力包",
+    "subtitle": "为你的业务场景一键装配精选行业技能与推荐外部工具。",
+    "switcherLabel": "行业模板",
+    "sections": {
+      "skillsTitle": "行业核心技能",
+      "skillsProgress": "已安装 {{installed}} / {{total}}",
+      "mcpsTitle": "推荐外部工具（MCP）",
+      "mcpsSubtitle": "按需连接邮箱、文档、浏览器、视频、代码托管或收款服务。"
+    },
+    "actions": {
+      "browseMarket": "逛技能市场",
+      "installMissing": "一键安装全部缺失技能（{{count}}）",
+      "allInstalled": "全部技能已就绪",
+      "installing": "安装中…",
+      "installOne": "安装",
+      "retry": "重试",
+      "retryFailed": "重试失败项（{{count}}）",
+      "configureMcp": "配置连接",
+      "askLeadToConfigure": "让总经理帮我连接"
+    },
+    "status": {
+      "installed": "已安装",
+      "pending": "待安装",
+      "failed": "安装失败",
+      "ready": "已就绪",
+      "configured": "已配置",
+      "notConfigured": "未配置",
+      "authRequired": "需要授权"
+    },
+    "states": {
+      "noServer": "请选择一台在线主机以检测实时状态并安装技能。",
+      "skillsLoadError": "无法读取该主机的已安装技能列表。",
+      "mcpLoadError": "无法读取该主机的已配置 MCP 工具列表。"
+    },
+    "notices": {
+      "installSuccess": "已成功安装 {{count}} 个技能。",
+      "installPartial": "已安装 {{succeeded}} 个技能，{{failed}} 个失败，可点击下方重试失败项。",
+      "installFailed": "有 {{count}} 个技能安装失败，请重试。"
+    },
+    "blueprints": {
+      "foreign_trade_soho": {
+        "title": "外贸 SOHO",
+        "summary": "覆盖开发信、询盘分诊、报价单、催款跟进与客户背调。"
+      },
+      "ecommerce_store": {
+        "title": "电商独立站",
+        "summary": "覆盖商品文案、转化率优化、投放广告、SEO 审计、发布视频与店铺运营。"
+      },
+      "content_media": {
+        "title": "内容自媒体",
+        "summary": "覆盖视频创作、字幕生成、内容策略、社媒分发、视觉设计与选题调研。"
+      },
+      "consulting_agency": {
+        "title": "咨询与服务机构",
+        "summary": "覆盖方案撰写、演示文稿、联合修订报告、调研、销售赋能与回款跟进。"
+      },
+      "indie_saas": {
+        "title": "独立 SaaS",
+        "summary": "覆盖需求头脑风暴、实施规划、前端设计、端到端测试、SEO 与生命周期邮件。"
+      },
+      "general_owner": {
+        "title": "通用老板版",
+        "summary": "覆盖日常办公文档、邮件分诊、日程协同、信息调研与网页自动化。"
+      },
+      "blank_custom": {
+        "title": "空白 / 自定义",
+        "summary": "精简基础包，包含文档、表格、PDF 与调研能力。"
+      }
+    },
+    "skills": {
+      "gwsGmail": {
+        "title": "Gmail 邮件管理",
+        "summary": "读取、检索并整理 Gmail 邮件往来。"
+      },
+      "gwsGmailSend": {
+        "title": "Gmail 邮件发送",
+        "summary": "起草并发送回复与客户开发邮件。"
+      },
+      "gwsGmailTriage": {
+        "title": "Gmail 询盘分诊",
+        "summary": "快速归类、标星并筛选高优先级来信。"
+      },
+      "gwsCalendar": {
+        "title": "Google 日历",
+        "summary": "查询忙闲、预约会议并管理日程安排。"
+      },
+      "coldEmail": {
+        "title": "海外开发信",
+        "summary": "撰写简洁高回复率的陌拜开发信。"
+      },
+      "emailSequence": {
+        "title": "邮件跟进序列",
+        "summary": "设计多步骤自动化客户培育与跟进邮件。"
+      },
+      "copywriting": {
+        "title": "营销文案",
+        "summary": "撰写高转化落地页、商品详情与推广文案。"
+      },
+      "marketingPsychology": {
+        "title": "营销心理学",
+        "summary": "将成熟说服原理融入卖点与转化设计。"
+      },
+      "pageCro": {
+        "title": "页面转化优化",
+        "summary": "诊断落地页瓶颈并提出转化率改进方案。"
+      },
+      "paidAds": {
+        "title": "付费广告投放",
+        "summary": "规划与优化广告创意、受众与投放策略。"
+      },
+      "seoAudit": {
+        "title": "SEO 审计",
+        "summary": "排查技术与页面 SEO 问题，提升搜索可见度。"
+      },
+      "contentStrategy": {
+        "title": "内容策略",
+        "summary": "规划选题库、发布节奏与内容增长路径。"
+      },
+      "socialContent": {
+        "title": "社媒内容创作",
+        "summary": "将核心观点改写为适配各平台的社媒贴文。"
+      },
+      "salesEnablement": {
+        "title": "销售赋能物料",
+        "summary": "制作提案材料、竞品对比卡与异议话术。"
+      },
+      "docx": {
+        "title": "Word 文档",
+        "summary": "创建、编辑与排版结构化 .docx 文档。"
+      },
+      "xlsx": {
+        "title": "电子表格",
+        "summary": "制作、分析与格式化 Excel .xlsx 表格。"
+      },
+      "pptx": {
+        "title": "演示文稿",
+        "summary": "生成专业的 PowerPoint .pptx 汇报幻灯片。"
+      },
+      "pdf": {
+        "title": "PDF 处理",
+        "summary": "读取、提取、合并并生成 PDF 文件。"
+      },
+      "docCoauthoring": {
+        "title": "文档协同共创",
+        "summary": "迭代起草并打磨长篇方案与客户交付文档。"
+      },
+      "canvasDesign": {
+        "title": "视觉画布设计",
+        "summary": "创作海报、封面与品牌视觉图形。"
+      },
+      "frontendDesign": {
+        "title": "前端界面设计",
+        "summary": "打造清晰、响应式的网页与产品界面。"
+      },
+      "invoiceChase": {
+        "title": "发票催款跟进",
+        "summary": "跟踪逾期账单并起草得体的催款提醒。"
+      },
+      "agentBrowser": {
+        "title": "智能浏览器",
+        "summary": "浏览网页、填写表单并采集实时市场信息。"
+      },
+      "productLaunchVideo": {
+        "title": "产品发布视频",
+        "summary": "制作产品宣发与卖点展示视频。"
+      },
+      "hyperframes": {
+        "title": "Hyperframes 视频",
+        "summary": "编排脚本化动效与多镜头视频内容。"
+      },
+      "generalVideo": {
+        "title": "通用视频制作",
+        "summary": "生成并剪辑适配多场景的短长视频。"
+      },
+      "remotionCreate": {
+        "title": "Remotion 视频开发",
+        "summary": "通过 React 程序化创建视频工程。"
+      },
+      "remotionCaptions": {
+        "title": "Remotion 字幕",
+        "summary": "生成并美化时间轴同步的视频字幕。"
+      },
+      "research": {
+        "title": "深度调研",
+        "summary": "检索资料、交叉综合并输出带引用的结论。"
+      },
+      "brainstorming": {
+        "title": "方案头脑风暴",
+        "summary": "探索产品思路、权衡方案与架构选型。"
+      },
+      "writingPlans": {
+        "title": "执行规划编写",
+        "summary": "把复杂目标拆解为清晰可执行的步骤。"
+      },
+      "playwrightCli": {
+        "title": "Playwright 命令行",
+        "summary": "执行无头浏览器自动化与端到端校验。"
+      }
+    },
+    "mcps": {
+      "gmailEmail": {
+        "title": "Gmail 邮箱",
+        "summary": "连接 Gmail，支持读取、分诊、起草与发送邮件。",
+        "setupPrompt": "请帮我在这台机器上配置 Gmail 邮箱 MCP 工具。先检查现有 MCP 配置，再在注册表搜索 \"gmail\"，并逐步指导我完成 OAuth 或令牌授权。"
+      },
+      "imapEmail": {
+        "title": "IMAP 企业邮箱",
+        "summary": "通过 IMAP/SMTP 连接常见企业与外贸邮箱。",
+        "setupPrompt": "请帮我在这台机器上配置 IMAP 邮箱 MCP 工具。请在注册表搜索 \"imap\"，并告诉我需要填写的邮箱服务器、端口与授权码。"
+      },
+      "googleWorkspace": {
+        "title": "Google Workspace",
+        "summary": "一次打通 Gmail、云盘、文档、表格与日历。",
+        "setupPrompt": "请帮我在这台机器上配置 Google Workspace MCP 工具。请在注册表搜索 \"google-workspace\"，并引导我完成授权步骤。"
+      },
+      "playwright": {
+        "title": "Playwright 浏览器",
+        "summary": "自动执行网页浏览、巡检与界面验证任务。",
+        "setupPrompt": "请帮我在这台机器上安装并配置 Playwright MCP 工具，在注册表搜索 \"playwright\" 并验证连接可用。"
+      },
+      "ffmpegVideo": {
+        "title": "FFmpeg 视频处理",
+        "summary": "裁剪、转码、提取音频并批量处理视频文件。",
+        "setupPrompt": "请帮我在这台机器上安装并配置 FFmpeg 视频处理 MCP 工具，在注册表搜索 \"ffmpeg\" 并检查本地环境是否就绪。"
+      },
+      "notionKb": {
+        "title": "Notion 知识库",
+        "summary": "读写公司文档、知识库页面与任务数据库。",
+        "setupPrompt": "请帮我在这台机器上配置 Notion MCP 工具。请在注册表搜索 \"notion\"，并指导我填写 Integration Token。"
+      },
+      "github": {
+        "title": "GitHub",
+        "summary": "管理代码仓库、Issue、Pull Request 与版本发布。",
+        "setupPrompt": "请帮我在这台机器上配置 GitHub MCP 工具。请在注册表搜索 \"github\"，并指导我安全添加访问令牌。"
+      },
+      "stripe": {
+        "title": "Stripe 收款",
+        "summary": "查询客户、账单、订阅与支付状态。",
+        "setupPrompt": "请帮我在这台机器上配置 Stripe MCP 工具。请在注册表搜索 \"stripe\"，并指导我安全添加受限 API Key。"
+      }
     }
   }
 }

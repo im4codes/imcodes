@@ -9298,8 +9298,251 @@
       "saveIndividual": "Guardar individual",
       "individualSavedNotice": "Identidad individual actualizada para {{name}}.",
       "saveFailed": "No se pudo actualizar la identidad del consejo. Inténtalo de nuevo.",
-    "overLimitHint": "La identidad individual actual de este asesor supera los {{max}} caracteres. Se muestra en solo lectura para evitar truncarla; edítala desde el editor de identidad de sesión.",
-    "saveSlotFirstHint": "Guarda primero la lista de puestos del consejo antes de editar la identidad individual de este nuevo asesor."
+      "overLimitHint": "La identidad individual actual de este asesor supera los {{max}} caracteres. Se muestra en solo lectura para evitar truncarla; edítala desde el editor de identidad de sesión.",
+      "saveSlotFirstHint": "Guarda primero la lista de puestos del consejo antes de editar la identidad individual de este nuevo asesor."
+    }
+  },
+  "opcCapabilities": {
+    "title": "Paquetes de Capacidades por Sector",
+    "subtitle": "Equipa tu flujo de trabajo con habilidades seleccionadas y herramientas externas recomendadas.",
+    "switcherLabel": "Plantilla de sector",
+    "sections": {
+      "skillsTitle": "Habilidades Clave del Sector",
+      "skillsProgress": "{{installed}} / {{total}} instaladas",
+      "mcpsTitle": "Herramientas Externas Recomendadas (MCP)",
+      "mcpsSubtitle": "Conecta correo, documentos, navegador, video, código o facturación."
+    },
+    "actions": {
+      "browseMarket": "Explorar mercado de habilidades",
+      "installMissing": "Instalar todas las faltantes ({{count}})",
+      "allInstalled": "Todas instaladas",
+      "installing": "Instalando…",
+      "installOne": "Instalar",
+      "retry": "Reintentar",
+      "retryFailed": "Reintentar fallidas ({{count}})",
+      "configureMcp": "Configurar conexión",
+      "askLeadToConfigure": "Pedir al gerente general que conecte"
+    },
+    "status": {
+      "installed": "Instalada",
+      "pending": "Pendiente",
+      "failed": "Fallida",
+      "ready": "Lista",
+      "configured": "Configurada",
+      "notConfigured": "No configurada",
+      "authRequired": "Requiere autorización"
+    },
+    "states": {
+      "noServer": "Selecciona una máquina en línea para ver el estado en vivo e instalar habilidades.",
+      "skillsLoadError": "No se pudieron cargar las habilidades instaladas de esta máquina.",
+      "mcpLoadError": "No se pudieron cargar las herramientas MCP configuradas de esta máquina."
+    },
+    "notices": {
+      "installSuccess": "Se instalaron {{count}} habilidad(es).",
+      "installPartial": "Se instalaron {{succeeded}} habilidad(es) y {{failed}} fallaron. Puedes reintentarlas abajo.",
+      "installFailed": "No se pudieron instalar {{count}} habilidad(es). Inténtalo de nuevo."
+    },
+    "blueprints": {
+      "foreign_trade_soho": {
+        "title": "Comercio Exterior SOHO",
+        "summary": "Prospección por correo, clasificación de consultas, cotizaciones, cobros e investigación."
+      },
+      "ecommerce_store": {
+        "title": "Tienda E-Commerce",
+        "summary": "Redacción comercial, CRO, anuncios pagados, auditorías SEO, videos y operación."
+      },
+      "content_media": {
+        "title": "Contenido y Medios",
+        "summary": "Creación de video, subtítulos, estrategia, redes sociales, diseño visual e investigación."
+      },
+      "consulting_agency": {
+        "title": "Consultoría y Agencia",
+        "summary": "Propuestas, presentaciones, informes colaborativos, investigación, ventas y facturación."
+      },
+      "indie_saas": {
+        "title": "SaaS Independiente",
+        "summary": "Ideación, planes, diseño frontend, pruebas Playwright, SEO y correos de ciclo de vida."
+      },
+      "general_owner": {
+        "title": "Dirección General",
+        "summary": "Documentos diarios, triaje de correo, agenda, investigación y tareas web."
+      },
+      "blank_custom": {
+        "title": "En blanco / Personalizado",
+        "summary": "Base mínima con documentos, hojas de cálculo, PDF e investigación."
+      }
+    },
+    "skills": {
+      "gwsGmail": {
+        "title": "Gestión de Gmail",
+        "summary": "Lee, busca y organiza hilos de Gmail."
+      },
+      "gwsGmailSend": {
+        "title": "Envío de Gmail",
+        "summary": "Redacta y envía respuestas y correos de prospección."
+      },
+      "gwsGmailTriage": {
+        "title": "Triaje de Gmail",
+        "summary": "Prioriza, etiqueta y filtra consultas entrantes."
+      },
+      "gwsCalendar": {
+        "title": "Google Calendar",
+        "summary": "Consulta disponibilidad, agenda reuniones y gestiona eventos."
+      },
+      "coldEmail": {
+        "title": "Correo en Frío",
+        "summary": "Escribe correos concisos con mayor tasa de respuesta."
+      },
+      "emailSequence": {
+        "title": "Secuencia de Correos",
+        "summary": "Diseña campañas de seguimiento en varios pasos."
+      },
+      "copywriting": {
+        "title": "Copywriting",
+        "summary": "Redacta textos persuasivos para páginas, productos y anuncios."
+      },
+      "marketingPsychology": {
+        "title": "Psicología de Marketing",
+        "summary": "Aplica principios de persuasión al mensaje comercial."
+      },
+      "pageCro": {
+        "title": "CRO de Páginas",
+        "summary": "Audita páginas de destino para mejorar la conversión."
+      },
+      "paidAds": {
+        "title": "Anuncios Pagados",
+        "summary": "Planifica y optimiza campañas y creatividades pagadas."
+      },
+      "seoAudit": {
+        "title": "Auditoría SEO",
+        "summary": "Detecta problemas técnicos y de contenido SEO."
+      },
+      "contentStrategy": {
+        "title": "Estrategia de Contenido",
+        "summary": "Planifica temas, calendario editorial y distribución."
+      },
+      "socialContent": {
+        "title": "Contenido Social",
+        "summary": "Adapta ideas en publicaciones para redes sociales."
+      },
+      "salesEnablement": {
+        "title": "Habilitación Comercial",
+        "summary": "Crea presentaciones, comparativas y guías de objeciones."
+      },
+      "docx": {
+        "title": "Documentos Word",
+        "summary": "Crea, edita y da formato a archivos .docx."
+      },
+      "xlsx": {
+        "title": "Hojas de Cálculo",
+        "summary": "Construye y analiza libros de Excel .xlsx."
+      },
+      "pptx": {
+        "title": "Presentaciones",
+        "summary": "Genera presentaciones PowerPoint .pptx pulidas."
+      },
+      "pdf": {
+        "title": "Procesamiento PDF",
+        "summary": "Lee, extrae, combina y genera documentos PDF."
+      },
+      "docCoauthoring": {
+        "title": "Coautoría de Documentos",
+        "summary": "Redacta y refina entregables extensos de forma iterativa."
+      },
+      "canvasDesign": {
+        "title": "Diseño de Lienzo",
+        "summary": "Crea carteles, portadas y gráficos visuales."
+      },
+      "frontendDesign": {
+        "title": "Diseño Frontend",
+        "summary": "Construye interfaces web limpias y responsivas."
+      },
+      "invoiceChase": {
+        "title": "Seguimiento de Facturas",
+        "summary": "Controla vencimientos y redacta recordatorios de cobro."
+      },
+      "agentBrowser": {
+        "title": "Navegador Agente",
+        "summary": "Navega sitios, completa formularios y recopila datos."
+      },
+      "productLaunchVideo": {
+        "title": "Video de Lanzamiento",
+        "summary": "Produce videos promocionales y de presentación."
+      },
+      "hyperframes": {
+        "title": "Video Hyperframes",
+        "summary": "Compone escenas y motion graphics con guion."
+      },
+      "generalVideo": {
+        "title": "Video General",
+        "summary": "Genera y monta videos cortos y largos versátiles."
+      },
+      "remotionCreate": {
+        "title": "Creación Remotion",
+        "summary": "Crea proyectos de video programáticos con React."
+      },
+      "remotionCaptions": {
+        "title": "Subtítulos Remotion",
+        "summary": "Genera y estiliza subtítulos sincronizados."
+      },
+      "research": {
+        "title": "Investigación Profunda",
+        "summary": "Reúne fuentes, sintetiza hallazgos y cita conclusiones."
+      },
+      "brainstorming": {
+        "title": "Lluvia de Ideas",
+        "summary": "Explora ideas, alternativas y decisiones de arquitectura."
+      },
+      "writingPlans": {
+        "title": "Planes de Acción",
+        "summary": "Divide iniciativas complejas en pasos concretos."
+      },
+      "playwrightCli": {
+        "title": "Playwright CLI",
+        "summary": "Ejecuta automatización de navegador y pruebas E2E."
+      }
+    },
+    "mcps": {
+      "gmailEmail": {
+        "title": "Correo Gmail",
+        "summary": "Conecta Gmail para leer, clasificar, redactar y enviar correos.",
+        "setupPrompt": "Por favor ayúdame a configurar el MCP de Gmail en esta máquina. Busca \"gmail\" en el registro y guíame paso a paso con OAuth o el token."
+      },
+      "imapEmail": {
+        "title": "Correo IMAP",
+        "summary": "Conecta buzones corporativos mediante IMAP/SMTP.",
+        "setupPrompt": "Por favor ayúdame a configurar un MCP de correo IMAP en esta máquina. Busca \"imap\" en el registro e indícame el servidor, puerto y contraseña de aplicación necesarios."
+      },
+      "googleWorkspace": {
+        "title": "Google Workspace",
+        "summary": "Conecta Gmail, Drive, Docs, Sheets y Calendar en conjunto.",
+        "setupPrompt": "Por favor ayúdame a configurar el MCP de Google Workspace en esta máquina. Busca \"google-workspace\" en el registro y guíame con la autorización."
+      },
+      "playwright": {
+        "title": "Navegador Playwright",
+        "summary": "Automatiza navegación web, comprobaciones y pruebas UI.",
+        "setupPrompt": "Por favor ayúdame a instalar y configurar el MCP de Playwright buscando \"playwright\" en el registro y verificando que funcione."
+      },
+      "ffmpegVideo": {
+        "title": "Video FFmpeg",
+        "summary": "Recorta, convierte, extrae audio y procesa archivos de video.",
+        "setupPrompt": "Por favor ayúdame a instalar y configurar un MCP de FFmpeg buscando \"ffmpeg\" en el registro y verificando el binario local."
+      },
+      "notionKb": {
+        "title": "Base de Conocimiento Notion",
+        "summary": "Lee y actualiza documentos, wikis y bases de datos.",
+        "setupPrompt": "Por favor ayúdame a configurar el MCP de Notion en esta máquina. Busca \"notion\" en el registro y guíame para añadir mi token de integración."
+      },
+      "github": {
+        "title": "GitHub",
+        "summary": "Gestiona repositorios, issues, pull requests y lanzamientos.",
+        "setupPrompt": "Por favor ayúdame a configurar el MCP de GitHub en esta máquina. Busca \"github\" en el registro y guíame para añadir mi token de acceso."
+      },
+      "stripe": {
+        "title": "Facturación Stripe",
+        "summary": "Consulta clientes, facturas, suscripciones y pagos.",
+        "setupPrompt": "Por favor ayúdame a configurar el MCP de Stripe en esta máquina. Busca \"stripe\" en el registro y guíame para añadir una API key restringida."
+      }
     }
   }
 }

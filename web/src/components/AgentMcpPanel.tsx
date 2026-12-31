@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'preact/hooks';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import {
   AGENT_MCP_ACTION,
@@ -23,6 +23,8 @@ import { MachineSelect, MachineTargets } from './MachinePicker.js';
 interface Props {
   /** The machine the panel opens on. */
   serverId?: string;
+  /** Optional initial MCP Registry search query to prefill and execute. */
+  initialQuery?: string;
 }
 
 interface ValueRow {
@@ -84,7 +86,7 @@ function specOf(form: Form): AgentMcpServerSpec | null {
  * them, searches the official MCP Registry, and adds or removes a server on
  * any set of machines at once -- for every agent found on each.
  */
-export function AgentMcpPanel({ serverId }: Props) {
+export function AgentMcpPanel({ serverId, initialQuery }: Props) {
   const { t } = useTranslation();
   const { machines, onlineMachines, machineName } = useDaemonMachines();
   const { targets, toggle } = useMachineTargets(serverId);
@@ -94,11 +96,19 @@ export function AgentMcpPanel({ serverId }: Props) {
   const [loadError, setLoadError] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [results, setResults] = useState<MachineResult[]>([]);
-  const [query, setQuery] = useState('');
+  const [query, setQuery] = useState(() => initialQuery?.trim() ?? '');
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState(false);
   const [found, setFound] = useState<AgentMcpRegistryServer[] | null>(null);
   const [form, setForm] = useState<Form>(EMPTY_FORM);
+  const mountedRef = useRef(true);
+  const searchSeqRef = useRef(0);
+  const lastInitialQueryRef = useRef('');
+
+  useEffect(() => () => {
+    mountedRef.current = false;
+    searchSeqRef.current += 1;
+  }, []);
 
   useEffect(() => setMachineId(serverId), [serverId]);
 
@@ -146,20 +156,40 @@ export function AgentMcpPanel({ serverId }: Props) {
     }
   };
 
-  const search = async () => {
-    const text = query.trim();
+  const runSearch = useCallback(async (rawQuery: string) => {
+    const text = rawQuery.trim();
     if (!text) return;
+    const seq = ++searchSeqRef.current;
     setSearching(true);
     setSearchError(false);
     try {
-      setFound(await searchAgentMcpRegistry(text.slice(0, AGENT_MCP_REGISTRY.QUERY_CHARS)));
+      const next = await searchAgentMcpRegistry(text.slice(0, AGENT_MCP_REGISTRY.QUERY_CHARS));
+      if (!mountedRef.current || searchSeqRef.current !== seq) return;
+      setFound(next);
     } catch {
+      if (!mountedRef.current || searchSeqRef.current !== seq) return;
       setFound(null);
       setSearchError(true);
     } finally {
-      setSearching(false);
+      if (mountedRef.current && searchSeqRef.current === seq) {
+        setSearching(false);
+      }
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    const trimmed = initialQuery?.trim() ?? '';
+    if (!trimmed) {
+      lastInitialQueryRef.current = '';
+      return;
+    }
+    if (trimmed === lastInitialQueryRef.current) return;
+    lastInitialQueryRef.current = trimmed;
+    setQuery(trimmed);
+    void runSearch(trimmed);
+  }, [initialQuery, runSearch]);
+
+  const search = () => runSearch(query);
 
   const pickRemote = (server: AgentMcpRegistryServer) => {
     if (!server.remote) return;

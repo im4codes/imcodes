@@ -9298,8 +9298,251 @@
       "saveIndividual": "個別を保存",
       "individualSavedNotice": "「{{name}}」の個別アイデンティティを更新しました。",
       "saveFailed": "アイデンティティの更新に失敗しました。もう一度お試しください。",
-    "overLimitHint": "この参謀の既存の個別アイデンティティは {{max}} 文字を超えています。切り捨てを防ぐため読み取り専用で表示しています。セッションのアイデンティティ編集画面から変更してください。",
-    "saveSlotFirstHint": "この新しい参謀の個別アイデンティティを編集する前に、まず席次リストを保存してください。"
+      "overLimitHint": "この参謀の既存の個別アイデンティティは {{max}} 文字を超えています。切り捨てを防ぐため読み取り専用で表示しています。セッションのアイデンティティ編集画面から変更してください。",
+      "saveSlotFirstHint": "この新しい参謀の個別アイデンティティを編集する前に、まず席次リストを保存してください。"
+    }
+  },
+  "opcCapabilities": {
+    "title": "業種別ケイパビリティパック",
+    "subtitle": "業務フローに合わせた厳選スキルと推奨外部ツールをまとめて導入できます。",
+    "switcherLabel": "業種テンプレート",
+    "sections": {
+      "skillsTitle": "業種コアスキル",
+      "skillsProgress": "{{installed}} / {{total}} 導入済み",
+      "mcpsTitle": "推奨外部ツール（MCP）",
+      "mcpsSubtitle": "メール・文書・ブラウザ・動画・コード・決済サービスを連携します。"
+    },
+    "actions": {
+      "browseMarket": "スキルマーケットを見る",
+      "installMissing": "未導入を一括インストール（{{count}}）",
+      "allInstalled": "すべて導入済み",
+      "installing": "インストール中…",
+      "installOne": "インストール",
+      "retry": "再試行",
+      "retryFailed": "失敗分を再試行（{{count}}）",
+      "configureMcp": "接続を設定",
+      "askLeadToConfigure": "総支配人に接続を依頼"
+    },
+    "status": {
+      "installed": "導入済み",
+      "pending": "未導入",
+      "failed": "失敗",
+      "ready": "準備完了",
+      "configured": "設定済み",
+      "notConfigured": "未設定",
+      "authRequired": "認証が必要"
+    },
+    "states": {
+      "noServer": "オンラインのマシンを選択すると、状態確認とスキル導入ができます。",
+      "skillsLoadError": "このマシンの導入済みスキルを読み込めませんでした。",
+      "mcpLoadError": "このマシンの MCP ツール設定を読み込めませんでした。"
+    },
+    "notices": {
+      "installSuccess": "{{count}} 件のスキルをインストールしました。",
+      "installPartial": "{{succeeded}} 件成功、{{failed}} 件失敗しました。下から再試行できます。",
+      "installFailed": "{{count}} 件のインストールに失敗しました。再試行してください。"
+    },
+    "blueprints": {
+      "foreign_trade_soho": {
+        "title": "貿易・海外営業 SOHO",
+        "summary": "営業メール、問い合わせ仕分け、見積・請求フォロー、顧客リサーチに対応。"
+      },
+      "ecommerce_store": {
+        "title": "EC ストア",
+        "summary": "商品コピー、CRO、広告運用、SEO 監査、ローンチ動画、店舗運営に対応。"
+      },
+      "content_media": {
+        "title": "コンテンツ・メディア",
+        "summary": "動画制作、字幕生成、コンテンツ戦略、SNS 投稿、デザイン、調査に対応。"
+      },
+      "consulting_agency": {
+        "title": "コンサル・制作会社",
+        "summary": "提案書、スライド、共同執筆レポート、調査、営業支援、請求管理に対応。"
+      },
+      "indie_saas": {
+        "title": "個人 SaaS",
+        "summary": "企画・計画、フロントエンド設計、Playwright 検証、SEO、メール施策に対応。"
+      },
+      "general_owner": {
+        "title": "汎用オーナー",
+        "summary": "日常の書類作成、メール仕分け、予定調整、リサーチ、Web 操作に対応。"
+      },
+      "blank_custom": {
+        "title": "空白 / カスタム",
+        "summary": "文書・表計算・PDF・調査の最小構成パック。"
+      }
+    },
+    "skills": {
+      "gwsGmail": {
+        "title": "Gmail 管理",
+        "summary": "Gmail のスレッドを閲覧・検索・整理します。"
+      },
+      "gwsGmailSend": {
+        "title": "Gmail 送信",
+        "summary": "返信や営業メールの下書き・送信を行います。"
+      },
+      "gwsGmailTriage": {
+        "title": "Gmail 仕分け",
+        "summary": "受信メールに優先順位を付け整理します。"
+      },
+      "gwsCalendar": {
+        "title": "Google カレンダー",
+        "summary": "空き時間確認や会議予定の管理を行います。"
+      },
+      "coldEmail": {
+        "title": "営業メール作成",
+        "summary": "返信率の高い簡潔なアウトバウンドメールを作成します。"
+      },
+      "emailSequence": {
+        "title": "メールシーケンス",
+        "summary": "段階的な自動フォローアップ施策を設計します。"
+      },
+      "copywriting": {
+        "title": "コピーライティング",
+        "summary": "LP・商品・広告向けの魅力的な文章を作成します。"
+      },
+      "marketingPsychology": {
+        "title": "マーケティング心理学",
+        "summary": "説得の原則を訴求や導線設計に活かします。"
+      },
+      "pageCro": {
+        "title": "ページ CRO",
+        "summary": "LP を診断しコンバージョン率を改善します。"
+      },
+      "paidAds": {
+        "title": "運用型広告",
+        "summary": "有料広告キャンペーンやクリエイティブを最適化します。"
+      },
+      "seoAudit": {
+        "title": "SEO 監査",
+        "summary": "技術面・コンテンツ面の SEO 課題を診断します。"
+      },
+      "contentStrategy": {
+        "title": "コンテンツ戦略",
+        "summary": "企画・配信カレンダー・導線を設計します。"
+      },
+      "socialContent": {
+        "title": "SNS コンテンツ",
+        "summary": "各 SNS 向けに投稿文を最適化します。"
+      },
+      "salesEnablement": {
+        "title": "セールスイネーブルメント",
+        "summary": "提案資料や競合比較、応酬話法を作成します。"
+      },
+      "docx": {
+        "title": "Word 文書",
+        "summary": ".docx ファイルを作成・編集・整形します。"
+      },
+      "xlsx": {
+        "title": "スプレッドシート",
+        "summary": "Excel .xlsx の作成・分析・整形を行います。"
+      },
+      "pptx": {
+        "title": "プレゼン資料",
+        "summary": "PowerPoint .pptx スライドを生成します。"
+      },
+      "pdf": {
+        "title": "PDF 処理",
+        "summary": "PDF の読取・抽出・結合・生成を行います。"
+      },
+      "docCoauthoring": {
+        "title": "共同文書作成",
+        "summary": "長文の提案書や報告書を反復的に仕上げます。"
+      },
+      "canvasDesign": {
+        "title": "キャンバスデザイン",
+        "summary": "ポスター・表紙・ビジュアルを作成します。"
+      },
+      "frontendDesign": {
+        "title": "フロントエンド設計",
+        "summary": "見やすくレスポンシブな Web UI を構築します。"
+      },
+      "invoiceChase": {
+        "title": "請求フォロー",
+        "summary": "未払い請求を追跡し丁寧なリマインドを作成します。"
+      },
+      "agentBrowser": {
+        "title": "エージェントブラウザ",
+        "summary": "Web 閲覧・フォーム入力・情報収集を自動化します。"
+      },
+      "productLaunchVideo": {
+        "title": "製品発表動画",
+        "summary": "プロモーション・製品紹介動画を制作します。"
+      },
+      "hyperframes": {
+        "title": "Hyperframes 動画",
+        "summary": "台本付きのモーショングラフィックスを構成します。"
+      },
+      "generalVideo": {
+        "title": "汎用動画制作",
+        "summary": "短尺・長尺の動画を幅広く制作します。"
+      },
+      "remotionCreate": {
+        "title": "Remotion 作成",
+        "summary": "React ベースで動画をプログラム生成します。"
+      },
+      "remotionCaptions": {
+        "title": "Remotion 字幕",
+        "summary": "同期字幕を生成しデザインを整えます。"
+      },
+      "research": {
+        "title": "詳細リサーチ",
+        "summary": "情報収集・統合・出典付きレポートを作成します。"
+      },
+      "brainstorming": {
+        "title": "ブレスト",
+        "summary": "企画案・トレードオフ・構成案を整理します。"
+      },
+      "writingPlans": {
+        "title": "実行計画作成",
+        "summary": "複雑な施策を具体的な手順へ分解します。"
+      },
+      "playwrightCli": {
+        "title": "Playwright CLI",
+        "summary": "ヘッドレスブラウザ操作と E2E 検証を実行します。"
+      }
+    },
+    "mcps": {
+      "gmailEmail": {
+        "title": "Gmail メール",
+        "summary": "Gmail と連携し閲覧・仕分け・作成・送信を行います。",
+        "setupPrompt": "このマシンで Gmail MCP ツールを設定したいです。レジストリで \"gmail\" を検索し、OAuth またはトークン設定を手順ごとに案内してください。"
+      },
+      "imapEmail": {
+        "title": "IMAP メール",
+        "summary": "IMAP/SMTP で一般的な業務メールを連携します。",
+        "setupPrompt": "このマシンで IMAP メール MCP ツールを設定したいです。レジストリで \"imap\" を検索し、必要なサーバー・ポート・アプリパスワードを教えてください。"
+      },
+      "googleWorkspace": {
+        "title": "Google Workspace",
+        "summary": "Gmail・Drive・Docs・Sheets・Calendar を一括連携します。",
+        "setupPrompt": "このマシンで Google Workspace MCP ツールを設定したいです。レジストリで \"google-workspace\" を検索し、認証手順を案内してください。"
+      },
+      "playwright": {
+        "title": "Playwright ブラウザ",
+        "summary": "Web 閲覧・点検・UI 検証を自動化します。",
+        "setupPrompt": "このマシンに Playwright MCP ツールを導入・設定したいです。レジストリで \"playwright\" を検索し、動作を確認してください。"
+      },
+      "ffmpegVideo": {
+        "title": "FFmpeg 動画処理",
+        "summary": "動画のトリミング・変換・音声抽出を行います。",
+        "setupPrompt": "このマシンに FFmpeg MCP ツールを導入・設定したいです。レジストリで \"ffmpeg\" を検索し、バイナリが使えるか確認してください。"
+      },
+      "notionKb": {
+        "title": "Notion ナレッジベース",
+        "summary": "社内文書・Wiki・タスク DB を読み書きします。",
+        "setupPrompt": "このマシンで Notion MCP ツールを設定したいです。レジストリで \"notion\" を検索し、統合トークンの設定方法を案内してください。"
+      },
+      "github": {
+        "title": "GitHub",
+        "summary": "リポジトリ・Issue・PR・リリースを管理します。",
+        "setupPrompt": "このマシンで GitHub MCP ツールを設定したいです。レジストリで \"github\" を検索し、アクセストークンの安全な登録方法を案内してください。"
+      },
+      "stripe": {
+        "title": "Stripe 決済",
+        "summary": "顧客・請求書・サブスクリプション・決済を確認します。",
+        "setupPrompt": "このマシンで Stripe MCP ツールを設定したいです。レジストリで \"stripe\" を検索し、制限付き API キーの設定方法を案内してください。"
+      }
     }
   }
 }

@@ -9298,8 +9298,251 @@
       "saveIndividual": "Save Individual",
       "individualSavedNotice": "Updated individual identity for {{name}}.",
       "saveFailed": "Could not update council identity. Please try again.",
-    "overLimitHint": "This advisor's existing individual identity exceeds {{max}} characters. It is shown read-only here to avoid truncation; edit it from the session identity editor.",
-    "saveSlotFirstHint": "Save the council slot list before editing this new advisor's individual identity."
+      "overLimitHint": "This advisor's existing individual identity exceeds {{max}} characters. It is shown read-only here to avoid truncation; edit it from the session identity editor.",
+      "saveSlotFirstHint": "Save the council slot list before editing this new advisor's individual identity."
+    }
+  },
+  "opcCapabilities": {
+    "title": "Industry Capability Packs",
+    "subtitle": "Equip your team with curated skills and recommended external tools for your business workflow.",
+    "switcherLabel": "Industry blueprint",
+    "sections": {
+      "skillsTitle": "Industry Core Skills",
+      "skillsProgress": "{{installed}} / {{total}} installed",
+      "mcpsTitle": "Recommended External Tools (MCP)",
+      "mcpsSubtitle": "Connect email, documents, browser, video, code, or billing services."
+    },
+    "actions": {
+      "browseMarket": "Browse Skills Market",
+      "installMissing": "Install All Missing ({{count}})",
+      "allInstalled": "All Skills Installed",
+      "installing": "Installing…",
+      "installOne": "Install",
+      "retry": "Retry",
+      "retryFailed": "Retry Failed ({{count}})",
+      "configureMcp": "Configure Connection",
+      "askLeadToConfigure": "Ask General Manager to Connect"
+    },
+    "status": {
+      "installed": "Installed",
+      "pending": "Pending",
+      "failed": "Failed",
+      "ready": "Ready",
+      "configured": "Configured",
+      "notConfigured": "Not Configured",
+      "authRequired": "Auth required"
+    },
+    "states": {
+      "noServer": "Select an online machine to check live status and install skills.",
+      "skillsLoadError": "Could not load installed skills from this machine.",
+      "mcpLoadError": "Could not load configured MCP tools from this machine."
+    },
+    "notices": {
+      "installSuccess": "Installed {{count}} skill(s).",
+      "installPartial": "Installed {{succeeded}} skill(s), {{failed}} failed. You can retry the failed items below.",
+      "installFailed": "Failed to install {{count}} skill(s). Please retry."
+    },
+    "blueprints": {
+      "foreign_trade_soho": {
+        "title": "Foreign Trade SOHO",
+        "summary": "Email outreach, inquiry triage, quotations, invoice follow-ups, and buyer research."
+      },
+      "ecommerce_store": {
+        "title": "E-Commerce Store",
+        "summary": "Product copywriting, CRO, paid ads, SEO audits, launch videos, and store ops."
+      },
+      "content_media": {
+        "title": "Content & Media",
+        "summary": "Video creation, captions, content strategy, social posts, visual design, and research."
+      },
+      "consulting_agency": {
+        "title": "Consulting & Agency",
+        "summary": "Proposals, pitch decks, co-authored reports, research, sales enablement, and invoicing."
+      },
+      "indie_saas": {
+        "title": "Indie SaaS",
+        "summary": "Planning, frontend design, Playwright E2E checks, SEO, copywriting, and lifecycle emails."
+      },
+      "general_owner": {
+        "title": "General Owner",
+        "summary": "Everyday office docs, inbox triage, calendar coordination, research, and web tasks."
+      },
+      "blank_custom": {
+        "title": "Blank / Custom",
+        "summary": "Minimal essentials for documents, spreadsheets, PDFs, and research."
+      }
+    },
+    "skills": {
+      "gwsGmail": {
+        "title": "Gmail Manager",
+        "summary": "Read, search, and organize Gmail threads."
+      },
+      "gwsGmailSend": {
+        "title": "Gmail Send",
+        "summary": "Draft and send replies and outreach emails."
+      },
+      "gwsGmailTriage": {
+        "title": "Gmail Triage",
+        "summary": "Prioritize, label, and clear incoming inquiries."
+      },
+      "gwsCalendar": {
+        "title": "Google Calendar",
+        "summary": "Check availability, schedule meetings, and manage events."
+      },
+      "coldEmail": {
+        "title": "Cold Email",
+        "summary": "Write concise, high-reply outbound prospecting emails."
+      },
+      "emailSequence": {
+        "title": "Email Sequence",
+        "summary": "Design automated multi-step follow-up campaigns."
+      },
+      "copywriting": {
+        "title": "Copywriting",
+        "summary": "Craft persuasive landing page, product, and ad copy."
+      },
+      "marketingPsychology": {
+        "title": "Marketing Psychology",
+        "summary": "Apply proven persuasion principles to messaging."
+      },
+      "pageCro": {
+        "title": "Page CRO",
+        "summary": "Audit landing pages and improve conversion rates."
+      },
+      "paidAds": {
+        "title": "Paid Ads",
+        "summary": "Plan and optimize paid acquisition campaigns and creatives."
+      },
+      "seoAudit": {
+        "title": "SEO Audit",
+        "summary": "Diagnose technical and on-page search visibility issues."
+      },
+      "contentStrategy": {
+        "title": "Content Strategy",
+        "summary": "Plan editorial calendars, topics, and distribution funnels."
+      },
+      "socialContent": {
+        "title": "Social Content",
+        "summary": "Adapt ideas into engaging posts across social channels."
+      },
+      "salesEnablement": {
+        "title": "Sales Enablement",
+        "summary": "Create pitch assets, battlecards, and objection guides."
+      },
+      "docx": {
+        "title": "Word Documents",
+        "summary": "Create, edit, and format structured .docx files."
+      },
+      "xlsx": {
+        "title": "Spreadsheets",
+        "summary": "Build, analyze, and format Excel .xlsx workbooks."
+      },
+      "pptx": {
+        "title": "Presentations",
+        "summary": "Generate polished PowerPoint .pptx slide decks."
+      },
+      "pdf": {
+        "title": "PDF Processing",
+        "summary": "Read, extract, merge, and generate PDF documents."
+      },
+      "docCoauthoring": {
+        "title": "Doc Co-authoring",
+        "summary": "Iteratively draft and refine long-form client deliverables."
+      },
+      "canvasDesign": {
+        "title": "Canvas Design",
+        "summary": "Create posters, covers, and visual graphics."
+      },
+      "frontendDesign": {
+        "title": "Frontend Design",
+        "summary": "Build crisp, responsive web interfaces and landing pages."
+      },
+      "invoiceChase": {
+        "title": "Invoice Follow-up",
+        "summary": "Track overdue invoices and draft polite payment reminders."
+      },
+      "agentBrowser": {
+        "title": "Agent Browser",
+        "summary": "Browse websites, fill forms, and gather live market data."
+      },
+      "productLaunchVideo": {
+        "title": "Product Launch Video",
+        "summary": "Produce promo and product showcase videos."
+      },
+      "hyperframes": {
+        "title": "Hyperframes Video",
+        "summary": "Compose scripted motion graphics and video scenes."
+      },
+      "generalVideo": {
+        "title": "General Video",
+        "summary": "Generate and assemble versatile short and long videos."
+      },
+      "remotionCreate": {
+        "title": "Remotion Create",
+        "summary": "Build programmatic React-based video projects."
+      },
+      "remotionCaptions": {
+        "title": "Remotion Captions",
+        "summary": "Generate and style synchronized video captions."
+      },
+      "research": {
+        "title": "Deep Research",
+        "summary": "Gather sources, synthesize findings, and cite conclusions."
+      },
+      "brainstorming": {
+        "title": "Brainstorming",
+        "summary": "Explore product ideas, trade-offs, and architecture options."
+      },
+      "writingPlans": {
+        "title": "Writing Plans",
+        "summary": "Break complex initiatives into concrete execution steps."
+      },
+      "playwrightCli": {
+        "title": "Playwright CLI",
+        "summary": "Run headless browser automation and E2E verification."
+      }
+    },
+    "mcps": {
+      "gmailEmail": {
+        "title": "Gmail Email",
+        "summary": "Connect Gmail to read, triage, draft, and send emails.",
+        "setupPrompt": "Please help me configure the Gmail Email MCP tool on this machine. Check existing MCP settings, search the registry for \"gmail\", and guide me step by step through any required OAuth or token setup."
+      },
+      "imapEmail": {
+        "title": "IMAP Email",
+        "summary": "Connect standard business mailboxes via IMAP/SMTP.",
+        "setupPrompt": "Please help me configure an IMAP Email MCP tool on this machine. Search the registry for \"imap\" and tell me the mailbox server, port, and app password fields needed."
+      },
+      "googleWorkspace": {
+        "title": "Google Workspace",
+        "summary": "Connect Gmail, Drive, Docs, Sheets, and Calendar together.",
+        "setupPrompt": "Please help me configure the Google Workspace MCP tool on this machine. Search the registry for \"google-workspace\" and walk me through the authorization steps."
+      },
+      "playwright": {
+        "title": "Playwright Browser",
+        "summary": "Automate web browsing, checks, and UI verification.",
+        "setupPrompt": "Please help me install and configure the Playwright MCP tool on this machine by searching the registry for \"playwright\" and verifying it works."
+      },
+      "ffmpegVideo": {
+        "title": "FFmpeg Video",
+        "summary": "Trim, convert, extract audio, and process video files.",
+        "setupPrompt": "Please help me install and configure an FFmpeg video MCP tool on this machine. Search the registry for \"ffmpeg\" and confirm the required binary is available."
+      },
+      "notionKb": {
+        "title": "Notion Knowledge Base",
+        "summary": "Read and update company docs, wikis, and task databases.",
+        "setupPrompt": "Please help me configure the Notion MCP tool on this machine. Search the registry for \"notion\" and guide me to add my integration token."
+      },
+      "github": {
+        "title": "GitHub",
+        "summary": "Manage repositories, issues, pull requests, and releases.",
+        "setupPrompt": "Please help me configure the GitHub MCP tool on this machine. Search the registry for \"github\" and guide me to add my personal access token."
+      },
+      "stripe": {
+        "title": "Stripe Billing",
+        "summary": "Inspect customers, invoices, subscriptions, and payments.",
+        "setupPrompt": "Please help me configure the Stripe MCP tool on this machine. Search the registry for \"stripe\" and guide me to add a restricted API key safely."
+      }
     }
   }
 }

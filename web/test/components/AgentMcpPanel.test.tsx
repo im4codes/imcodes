@@ -156,4 +156,36 @@ describe('AgentMcpPanel', () => {
     expect(card.textContent).toContain(`${KEY}.builtIn`);
     expect(card.querySelector('button')).toBeNull();
   });
+
+  it('prefills and searches once for initialQuery, re-searches when changed, and ignores stale responses', async () => {
+    let resolveFirst!: (value: Array<Record<string, unknown>>) => void;
+    const firstPromise = new Promise<Array<Record<string, unknown>>>((resolve) => {
+      resolveFirst = resolve;
+    });
+    searchRegistry.mockImplementationOnce(() => firstPromise as never);
+    searchRegistry.mockImplementationOnce(async () => [{ id: 'com.stripe/mcp', description: 'Stripe tools' }] as never);
+
+    const view = render(h(AgentMcpPanel, { serverId: 'mac', initialQuery: '  gmail  ' }));
+    expect((screen.getByLabelText(`${KEY}.searchLabel`) as HTMLInputElement).value).toBe('gmail');
+    await waitFor(() => expect(searchRegistry).toHaveBeenCalledTimes(1));
+    expect(searchRegistry).toHaveBeenCalledWith('gmail');
+
+    // Rerendering with the same trimmed initialQuery must not re-fetch.
+    view.rerender(h(AgentMcpPanel, { serverId: 'mac', initialQuery: 'gmail' }));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(searchRegistry).toHaveBeenCalledTimes(1);
+
+    // Changing initialQuery updates input and triggers a new search.
+    view.rerender(h(AgentMcpPanel, { serverId: 'mac', initialQuery: 'stripe' }));
+    expect((screen.getByLabelText(`${KEY}.searchLabel`) as HTMLInputElement).value).toBe('stripe');
+    expect(await screen.findByText('com.stripe/mcp')).toBeDefined();
+    expect(searchRegistry).toHaveBeenCalledTimes(2);
+    expect(searchRegistry).toHaveBeenLastCalledWith('stripe');
+
+    // Late response from the previous query must not overwrite current results.
+    resolveFirst([{ id: 'com.gmail/stale-mcp', description: 'Old result' }]);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(screen.getByTestId('agent-mcp-search-results').textContent).toContain('com.stripe/mcp');
+    expect(screen.getByTestId('agent-mcp-search-results').textContent).not.toContain('com.gmail/stale-mcp');
+  });
 });

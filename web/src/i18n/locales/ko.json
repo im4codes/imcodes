@@ -9298,8 +9298,251 @@
       "saveIndividual": "개별 저장",
       "individualSavedNotice": "{{name}}의 개별 정체성을 업데이트했습니다.",
       "saveFailed": "정체성 업데이트에 실패했습니다. 다시 시도해 주세요.",
-    "overLimitHint": "이 참모의 기존 개별 정체성이 {{max}}자를 초과했습니다. 잘림을 방지하기 위해 읽기 전용으로 표시됩니다. 세션 정체성 편집기에서 수정하세요.",
-    "saveSlotFirstHint": "이 새 참모의 개별 정체성을 편집하기 전에 먼저 좌석 목록을 저장하세요."
+      "overLimitHint": "이 참모의 기존 개별 정체성이 {{max}}자를 초과했습니다. 잘림을 방지하기 위해 읽기 전용으로 표시됩니다. 세션 정체성 편집기에서 수정하세요.",
+      "saveSlotFirstHint": "이 새 참모의 개별 정체성을 편집하기 전에 먼저 좌석 목록을 저장하세요."
+    }
+  },
+  "opcCapabilities": {
+    "title": "업종별 역량 팩",
+    "subtitle": "업무 흐름에 맞는 엄선된 스킬과 추천 외부 도구를 한 번에 구성하세요.",
+    "switcherLabel": "업종 템플릿",
+    "sections": {
+      "skillsTitle": "업종 핵심 스킬",
+      "skillsProgress": "{{installed}} / {{total}} 설치됨",
+      "mcpsTitle": "추천 외부 도구 (MCP)",
+      "mcpsSubtitle": "이메일, 문서, 브라우저, 영상, 코드, 결제 서비스를 연결합니다."
+    },
+    "actions": {
+      "browseMarket": "스킬 마켓 보기",
+      "installMissing": "누락 스킬 모두 설치 ({{count}})",
+      "allInstalled": "모든 스킬 설치됨",
+      "installing": "설치 중…",
+      "installOne": "설치",
+      "retry": "재시도",
+      "retryFailed": "실패 항목 재시도 ({{count}})",
+      "configureMcp": "연결 설정",
+      "askLeadToConfigure": "총괄 매니저에게 연결 요청"
+    },
+    "status": {
+      "installed": "설치됨",
+      "pending": "대기",
+      "failed": "실패",
+      "ready": "준비됨",
+      "configured": "설정됨",
+      "notConfigured": "미설정",
+      "authRequired": "인증 필요"
+    },
+    "states": {
+      "noServer": "온라인 머신을 선택하면 실시간 상태 확인과 스킬 설치가 가능합니다.",
+      "skillsLoadError": "이 머신의 설치된 스킬 목록을 불러오지 못했습니다.",
+      "mcpLoadError": "이 머신의 설정된 MCP 도구 목록을 불러오지 못했습니다."
+    },
+    "notices": {
+      "installSuccess": "{{count}}개 스킬을 설치했습니다.",
+      "installPartial": "{{succeeded}}개 성공, {{failed}}개 실패했습니다. 아래에서 재시도할 수 있습니다.",
+      "installFailed": "{{count}}개 스킬 설치에 실패했습니다. 다시 시도하세요."
+    },
+    "blueprints": {
+      "foreign_trade_soho": {
+        "title": "무역 SOHO",
+        "summary": "콜드메일, 문의 분류, 견적·청구 팔로업, 바이어 조사를 지원합니다."
+      },
+      "ecommerce_store": {
+        "title": "이커머스 스토어",
+        "summary": "상품 카피, CRO, 유료 광고, SEO 감사, 출시 영상, 스토어 운영을 지원합니다."
+      },
+      "content_media": {
+        "title": "콘텐츠 미디어",
+        "summary": "영상 제작, 자막, 콘텐츠 전략, SNS 발행, 디자인, 리서치를 지원합니다."
+      },
+      "consulting_agency": {
+        "title": "컨설팅·에이전시",
+        "summary": "제안서, 발표 자료, 공동 보고서, 조사, 영업 지원, 청구 관리를 지원합니다."
+      },
+      "indie_saas": {
+        "title": "인디 SaaS",
+        "summary": "기획, 프론트엔드 설계, Playwright 검증, SEO, 이메일 시퀀스를 지원합니다."
+      },
+      "general_owner": {
+        "title": "범용 대표자",
+        "summary": "일상 문서, 메일 정리, 일정 조율, 조사, 웹 작업을 지원합니다."
+      },
+      "blank_custom": {
+        "title": "빈 템플릿 / 사용자 지정",
+        "summary": "문서, 스프레드시트, PDF, 리서치로 구성된 최소 팩입니다."
+      }
+    },
+    "skills": {
+      "gwsGmail": {
+        "title": "Gmail 관리",
+        "summary": "Gmail 스레드를 읽고 검색하며 정리합니다."
+      },
+      "gwsGmailSend": {
+        "title": "Gmail 발송",
+        "summary": "답장 및 영업 이메일을 작성하고 보냅니다."
+      },
+      "gwsGmailTriage": {
+        "title": "Gmail 분류",
+        "summary": "수신 문의의 우선순위를 정하고 정리합니다."
+      },
+      "gwsCalendar": {
+        "title": "Google 캘린더",
+        "summary": "일정 확인, 회의 예약 및 이벤트 관리를 수행합니다."
+      },
+      "coldEmail": {
+        "title": "콜드 이메일",
+        "summary": "회신율을 높이는 간결한 영업 메일을 작성합니다."
+      },
+      "emailSequence": {
+        "title": "이메일 시퀀스",
+        "summary": "단계별 자동 팔로업 캠페인을 설계합니다."
+      },
+      "copywriting": {
+        "title": "카피라이팅",
+        "summary": "랜딩 페이지, 상품, 광고 문구를 작성합니다."
+      },
+      "marketingPsychology": {
+        "title": "마케팅 심리학",
+        "summary": "설득 원칙을 메시지와 전환 설계에 적용합니다."
+      },
+      "pageCro": {
+        "title": "페이지 CRO",
+        "summary": "랜딩 페이지를 진단해 전환율을 개선합니다."
+      },
+      "paidAds": {
+        "title": "유료 광고",
+        "summary": "유료 광고 캠페인과 소재를 최적화합니다."
+      },
+      "seoAudit": {
+        "title": "SEO 감사",
+        "summary": "기술 및 온페이지 SEO 문제를 진단합니다."
+      },
+      "contentStrategy": {
+        "title": "콘텐츠 전략",
+        "summary": "주제, 발행 일정, 배포 전략을 수립합니다."
+      },
+      "socialContent": {
+        "title": "SNS 콘텐츠",
+        "summary": "각 채널에 맞게 게시물을 재구성합니다."
+      },
+      "salesEnablement": {
+        "title": "세일즈 지원",
+        "summary": "제안 자료, 경쟁사 비교, 대응 가이드를 만듭니다."
+      },
+      "docx": {
+        "title": "Word 문서",
+        "summary": ".docx 문서를 생성·편집·서식화합니다."
+      },
+      "xlsx": {
+        "title": "스프레드시트",
+        "summary": "Excel .xlsx 파일을 작성·분석·서식화합니다."
+      },
+      "pptx": {
+        "title": "프레젠테이션",
+        "summary": "PowerPoint .pptx 슬라이드를 생성합니다."
+      },
+      "pdf": {
+        "title": "PDF 처리",
+        "summary": "PDF 읽기, 추출, 병합, 생성을 지원합니다."
+      },
+      "docCoauthoring": {
+        "title": "문서 공동 작성",
+        "summary": "긴 보고서와 고객 문서를 반복 개선합니다."
+      },
+      "canvasDesign": {
+        "title": "캔버스 디자인",
+        "summary": "포스터, 표지, 시각 그래픽을 제작합니다."
+      },
+      "frontendDesign": {
+        "title": "프론트엔드 디자인",
+        "summary": "깔끔하고 반응형인 웹 UI를 구축합니다."
+      },
+      "invoiceChase": {
+        "title": "청구서 팔로업",
+        "summary": "연체 청구서를 추적하고 결제 안내문을 작성합니다."
+      },
+      "agentBrowser": {
+        "title": "에이전트 브라우저",
+        "summary": "웹 탐색, 폼 입력, 시장 데이터 수집을 자동화합니다."
+      },
+      "productLaunchVideo": {
+        "title": "제품 출시 영상",
+        "summary": "홍보 및 제품 소개 영상을 제작합니다."
+      },
+      "hyperframes": {
+        "title": "Hyperframes 영상",
+        "summary": "스크립트 기반 모션 그래픽과 장면을 구성합니다."
+      },
+      "generalVideo": {
+        "title": "범용 영상 제작",
+        "summary": "다양한 길이와 용도의 영상을 제작합니다."
+      },
+      "remotionCreate": {
+        "title": "Remotion 제작",
+        "summary": "React 기반 프로그래밍 영상을 생성합니다."
+      },
+      "remotionCaptions": {
+        "title": "Remotion 자막",
+        "summary": "동기화된 영상 자막을 생성하고 꾸밉니다."
+      },
+      "research": {
+        "title": "심층 리서치",
+        "summary": "자료를 수집·종합하고 출처를 포함해 정리합니다."
+      },
+      "brainstorming": {
+        "title": "브레인스토밍",
+        "summary": "아이디어, 장단점, 아키텍처 옵션을 탐색합니다."
+      },
+      "writingPlans": {
+        "title": "실행 계획 작성",
+        "summary": "복잡한 작업을 구체적 단계로 나눕니다."
+      },
+      "playwrightCli": {
+        "title": "Playwright CLI",
+        "summary": "헤드리스 브라우저 자동화와 E2E 검증을 실행합니다."
+      }
+    },
+    "mcps": {
+      "gmailEmail": {
+        "title": "Gmail 이메일",
+        "summary": "Gmail을 연결해 읽기, 분류, 초안 작성, 발송을 수행합니다.",
+        "setupPrompt": "이 머신에 Gmail MCP 도구를 설정해 주세요. 레지스트리에서 \"gmail\"을 검색하고 OAuth 또는 토큰 설정을 단계별로 안내해 주세요."
+      },
+      "imapEmail": {
+        "title": "IMAP 이메일",
+        "summary": "IMAP/SMTP로 일반 기업 메일함을 연결합니다.",
+        "setupPrompt": "이 머신에 IMAP 이메일 MCP 도구를 설정해 주세요. 레지스트리에서 \"imap\"을 검색하고 필요한 서버, 포트, 앱 비밀번호 항목을 알려주세요."
+      },
+      "googleWorkspace": {
+        "title": "Google Workspace",
+        "summary": "Gmail, Drive, Docs, Sheets, Calendar를 함께 연결합니다.",
+        "setupPrompt": "이 머신에 Google Workspace MCP 도구를 설정해 주세요. 레지스트리에서 \"google-workspace\"를 검색하고 인증 절차를 안내해 주세요."
+      },
+      "playwright": {
+        "title": "Playwright 브라우저",
+        "summary": "웹 탐색, 점검, UI 검증을 자동화합니다.",
+        "setupPrompt": "이 머신에 Playwright MCP 도구를 설치하고 설정해 주세요. 레지스트리에서 \"playwright\"를 검색해 정상 동작을 확인해 주세요."
+      },
+      "ffmpegVideo": {
+        "title": "FFmpeg 영상 처리",
+        "summary": "영상 자르기, 변환, 오디오 추출 및 처리를 수행합니다.",
+        "setupPrompt": "이 머신에 FFmpeg MCP 도구를 설치하고 설정해 주세요. 레지스트리에서 \"ffmpeg\"를 검색하고 로컬 실행 환경을 확인해 주세요."
+      },
+      "notionKb": {
+        "title": "Notion 지식 베이스",
+        "summary": "회사 문서, 위키, 작업 데이터베이스를 읽고 수정합니다.",
+        "setupPrompt": "이 머신에 Notion MCP 도구를 설정해 주세요. 레지스트리에서 \"notion\"을 검색하고 통합 토큰 추가 방법을 안내해 주세요."
+      },
+      "github": {
+        "title": "GitHub",
+        "summary": "저장소, 이슈, PR, 릴리스를 관리합니다.",
+        "setupPrompt": "이 머신에 GitHub MCP 도구를 설정해 주세요. 레지스트리에서 \"github\"를 검색하고 액세스 토큰 추가 방법을 안내해 주세요."
+      },
+      "stripe": {
+        "title": "Stripe 결제",
+        "summary": "고객, 청구서, 구독, 결제 상태를 확인합니다.",
+        "setupPrompt": "이 머신에 Stripe MCP 도구를 설정해 주세요. 레지스트리에서 \"stripe\"를 검색하고 제한된 API 키 추가 방법을 안내해 주세요."
+      }
     }
   }
 }
