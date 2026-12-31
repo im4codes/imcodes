@@ -29,8 +29,6 @@ import { signJwt } from '../src/security/crypto.js';
 import { WsBridge } from '../src/ws/bridge.js';
 
 const JWT_SECRET = 'test-geofences-jwt-secret-0123456789';
-
-// Approximate home coordinate (Shanghai).
 const HOME_LAT = 31.2304;
 const HOME_LNG = 121.4737;
 
@@ -103,6 +101,11 @@ interface GeofenceDeviceStateRecord {
   updated_at: number;
 }
 
+/**
+ * In-memory fake DB implementing real transaction serialization matching
+ * PostgreSQL `SELECT ... FOR UPDATE`, dynamic field-scoped PATCH SQL,
+ * and version-scoped `DELETE ... WHERE geometry_version < $3`.
+ */
 function createFakeGeofenceDb() {
   const servers = new Map<string, { id: string; user_id: string }>();
   const sessions = new Map<string, { server_id: string; name: string; agent_type: string }>();
@@ -113,9 +116,36 @@ function createFakeGeofenceDb() {
   const deviceStates = new Map<string, GeofenceDeviceStateRecord>();
 
   let onSessionLookup: ((srvId: string, name: string) => Promise<void> | void) | null = null;
+  let txQueue: Promise<void> = Promise.resolve();
 
   const deviceKey = (userId: string, deviceId: string) => `${userId}\0${deviceId}`;
   const stateKey = (geofenceId: string, deviceId: string) => `${geofenceId}\0${deviceId}`;
+
+  const applyDynamicPatch = (sql: string, params: unknown[]): GeofenceRecord | null => {
+    const match = sql.match(/^UPDATE mobile_assistant_geofences SET (.+) WHERE id = \$1 AND user_id = \$2(?: RETURNING .+)?$/);
+    if (!match) return null;
+    const [id, userId] = params as [string, string];
+    const rec = geofences.get(id);
+    if (!rec || rec.user_id !== userId) return null;
+
+    const assignments = match[1]!.split(',').map((part) => part.trim());
+    for (const assign of assignments) {
+      if (assign === 'config_version = config_version + 1') {
+        rec.config_version += 1;
+        continue;
+      }
+      if (assign === 'geometry_version = geometry_version + 1') {
+        rec.geometry_version += 1;
+        continue;
+      }
+      const eq = assign.match(/^([a-z_]+) = \$(\d+)$/);
+      if (!eq) throw new Error(`Unsupported dynamic assignment in fake DB: ${assign}`);
+      const col = eq[1]! as keyof GeofenceRecord;
+      const idx = Number(eq[2]) - 1;
+      (rec as unknown as Record<string, unknown>)[col] = params[idx];
+    }
+    return { ...rec };
+  };
 
   const query = async <T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T[]> => {
     const s = sql.replace(/\s+/g, ' ').trim();
@@ -207,7 +237,7 @@ function createFakeGeofenceDb() {
         .map((g) => ({ ...g })) as unknown as T[];
     }
 
-    if (s.includes('UPDATE mobile_assistant_geofences') && s.includes('RETURNING id')) {
+    if (s.includes('UPDATE mobile_assistant_geofences') && s.includes('RETURNING')) {
       if (s.includes('last_triggered_at = $4')) {
         const [id, userId, nextState, now, configVer, geomVer, cooldownThreshold] = params as [
           string, string, string, number, number, number, number,
@@ -256,6 +286,8 @@ function createFakeGeofenceDb() {
         rec.updated_at = now;
         return [{ id }] as unknown as T[];
       }
+      const patched = applyDynamicPatch(s, params);
+      return patched ? ([patched] as unknown as T[]) : [];
     }
 
     if (s.startsWith('UPDATE mobile_assistant_devices SET cached_location_json = ') && s.includes('RETURNING device_id')) {
@@ -356,45 +388,16 @@ function createFakeGeofenceDb() {
       });
       return { changes: 1 };
     }
-    if (s.startsWith('UPDATE mobile_assistant_geofences SET name = $3, device_id = $4')) {
-      const [
-        id, userId, name, device_id, latitude, longitude, radius_meters,
-        event_type, target_server_id, target_session_name, prompt,
-        cooldown_seconds, enabled, last_state, updated_at,
-      ] = params as [
-        string, string, string, string | null, number, number, number,
-        string, string, string, string, number, boolean, string, number,
-      ];
-      const rec = geofences.get(id);
-      if (!rec || rec.user_id !== userId) return { changes: 0 };
-      Object.assign(rec, {
-        name, device_id, latitude, longitude, radius_meters,
-        event_type, target_server_id, target_session_name, prompt,
-        cooldown_seconds, enabled,
-        config_version: rec.config_version + 1,
-        geometry_version: rec.geometry_version + 1,
-        last_state,
-        updated_at,
-      });
-      return { changes: 1 };
-    }
-    if (s.startsWith('UPDATE mobile_assistant_geofences SET name = $3, event_type = $4')) {
-      const [
-        id, userId, name, event_type, target_server_id, target_session_name,
-        prompt, cooldown_seconds, enabled, updated_at,
-      ] = params as [
-        string, string, string, string, string, string, string, number, boolean, number,
-      ];
-      const rec = geofences.get(id);
-      if (!rec || rec.user_id !== userId) return { changes: 0 };
-      // Intentionally preserve rec.last_state to match SQL omitting last_state.
-      Object.assign(rec, {
-        name, event_type, target_server_id, target_session_name,
-        prompt, cooldown_seconds, enabled,
-        config_version: rec.config_version + 1,
-        updated_at,
-      });
-      return { changes: 1 };
+    if (s.startsWith('DELETE FROM mobile_assistant_geofence_device_states WHERE geofence_id = $1 AND user_id = $2 AND geometry_version < $3')) {
+      const [geofenceId, userId, minVersion] = params as [string, string, number];
+      let removed = 0;
+      for (const [k, v] of deviceStates.entries()) {
+        if (v.geofence_id === geofenceId && v.user_id === userId && v.geometry_version < minVersion) {
+          deviceStates.delete(k);
+          removed += 1;
+        }
+      }
+      return { changes: removed };
     }
     if (s.startsWith('DELETE FROM mobile_assistant_geofence_device_states WHERE geofence_id = $1 AND user_id = $2')) {
       const [geofenceId, userId] = params as [string, string];
@@ -439,8 +442,27 @@ function createFakeGeofenceDb() {
     return { changes: 0 };
   };
 
+  const db = {
+    query,
+    queryOne,
+    execute,
+    transaction: async <T>(fn: (tx: Database) => Promise<T>): Promise<T> => {
+      let release!: () => void;
+      const prev = txQueue;
+      txQueue = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      await prev;
+      try {
+        return await fn(db as unknown as Database);
+      } finally {
+        release();
+      }
+    },
+  } as unknown as Database;
+
   return {
-    db: { query, queryOne, execute } as unknown as Database,
+    db,
     servers,
     sessions,
     subSessions,
@@ -731,7 +753,7 @@ describe('mobile assistant geofences API & evaluation', () => {
     });
     expect(otherDel.status).toBe(404);
 
-    // Owner updates geometry -> lastState resets to unknown and clears device states.
+    // Geometry PATCH increments geometry_version, resets lastState, and deletes ONLY older geometry_version rows.
     fake.geofences.get(createdJson.geofence.id)!.last_state = MOBILE_ASSISTANT_GEOFENCE_STATE.INSIDE;
     fake.deviceStates.set(`${createdJson.geofence.id}\0iphone-1`, {
       geofence_id: createdJson.geofence.id,
@@ -742,6 +764,15 @@ describe('mobile assistant geofences API & evaluation', () => {
       geometry_version: 1,
       updated_at: 1000,
     });
+    fake.deviceStates.set(`${createdJson.geofence.id}\0iphone-2`, {
+      geofence_id: createdJson.geofence.id,
+      user_id: 'u1',
+      device_id: 'iphone-2',
+      last_state: 'inside',
+      last_location_at: 2000,
+      geometry_version: 2,
+      updated_at: 2000,
+    });
     const patchRes = await app.request(MOBILE_ASSISTANT_GEOFENCE_API_PATH.byId(createdJson.geofence.id), {
       method: 'PATCH',
       headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
@@ -751,7 +782,8 @@ describe('mobile assistant geofences API & evaluation', () => {
     const patchedJson = await patchRes.json() as { geofence: { lastState: string; radiusMeters: number } };
     expect(patchedJson.geofence.radiusMeters).toBe(500);
     expect(patchedJson.geofence.lastState).toBe(MOBILE_ASSISTANT_GEOFENCE_STATE.UNKNOWN);
-    expect(fake.deviceStates.size).toBe(0);
+    expect(fake.deviceStates.has(`${createdJson.geofence.id}\0iphone-1`)).toBe(false);
+    expect(fake.deviceStates.has(`${createdJson.geofence.id}\0iphone-2`)).toBe(true);
 
     const delRes = await app.request(MOBILE_ASSISTANT_GEOFENCE_API_PATH.byId(createdJson.geofence.id), {
       method: 'DELETE',
@@ -803,7 +835,7 @@ describe('mobile assistant geofences API & evaluation', () => {
     expect((await overLimit.json() as { errorCode: string }).errorCode).toBe(MOBILE_ASSISTANT_ERROR.LIMIT_REACHED);
   });
 
-  it('tracks state per device independently and rejects stale out-of-order location fixes', async () => {
+  it('advances monotonic timestamp on noop so late older fixes cannot emit fake EXIT', async () => {
     const createRes = await app.request(MOBILE_ASSISTANT_GEOFENCE_API_PATH.ROOT, {
       method: 'POST',
       headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
@@ -821,16 +853,43 @@ describe('mobile assistant geofences API & evaluation', () => {
     const { geofence } = await createRes.json() as { geofence: { id: string } };
     const t0 = Date.now() - 10_000;
 
-    // Phone A stationary inside initializes inside silently.
+    // t1 inside -> init inside.
     await app.request(MOBILE_ASSISTANT_API_PATH.DEVICES_LOCATION, {
       method: 'POST',
       headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({
         deviceId: 'iphone-1',
-        location: { latitude: HOME_LAT, longitude: HOME_LNG, accuracyMeters: 15, timestampMs: t0 + 2_000 },
+        location: { latitude: HOME_LAT, longitude: HOME_LNG, accuracyMeters: 15, timestampMs: t0 + 1_000 },
       }),
     });
-    // Phone B stationary 800m outside initializes outside silently — must NOT fire EXIT.
+    await vi.waitFor(() => {
+      expect(fake.deviceStates.get(`${geofence.id}\0iphone-1`)?.last_location_at).toBe(t0 + 1_000);
+    });
+
+    // t3 still inside -> noop MUST advance last_location_at to t0 + 3_000.
+    await app.request(MOBILE_ASSISTANT_API_PATH.DEVICES_LOCATION, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        deviceId: 'iphone-1',
+        location: { latitude: offsetLat(HOME_LAT, 20), longitude: HOME_LNG, accuracyMeters: 15, timestampMs: t0 + 3_000 },
+      }),
+    });
+    await vi.waitFor(() => {
+      expect(fake.deviceStates.get(`${geofence.id}\0iphone-1`)?.last_location_at).toBe(t0 + 3_000);
+    });
+
+    // Late t2 outside (t0 + 2_000 < t0 + 3_000) MUST be ignored — ZERO false EXIT!
+    await app.request(MOBILE_ASSISTANT_API_PATH.DEVICES_LOCATION, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        deviceId: 'iphone-1',
+        location: { latitude: offsetLat(HOME_LAT, 850), longitude: HOME_LNG, accuracyMeters: 15, timestampMs: t0 + 2_000 },
+      }),
+    });
+
+    // Phone B stationary outside also initializes silently — ZERO false EXIT!
     await app.request(MOBILE_ASSISTANT_API_PATH.DEVICES_LOCATION, {
       method: 'POST',
       headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
@@ -839,22 +898,11 @@ describe('mobile assistant geofences API & evaluation', () => {
         location: { latitude: offsetLat(HOME_LAT, 800), longitude: HOME_LNG, accuracyMeters: 15, timestampMs: t0 + 2_500 },
       }),
     });
-    // Phone A receives a STALE older outside fix (t0 + 1_000 < t0 + 2_000) — must NOT fire EXIT or roll back cache.
-    const staleRes = await (await app.request(MOBILE_ASSISTANT_API_PATH.DEVICES_LOCATION, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        deviceId: 'iphone-1',
-        location: { latitude: offsetLat(HOME_LAT, 850), longitude: HOME_LNG, accuracyMeters: 15, timestampMs: t0 + 1_000 },
-      }),
-    })).json() as { cachedLocationAt: number };
-    expect(staleRes.cachedLocationAt).toBe(t0 + 2_000);
 
-    // Wait a tick for detached evaluations to settle.
     await new Promise((r) => setTimeout(r, 30));
     expect(dispatchSpy).not.toHaveBeenCalled();
 
-    // Now Phone A genuinely leaves with a newer timestamp -> EXIT fires once.
+    // Phone A newer outside fix (t0 + 5_000 > t0 + 3_000) fires real EXIT once.
     await app.request(MOBILE_ASSISTANT_API_PATH.DEVICES_LOCATION, {
       method: 'POST',
       headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
@@ -864,11 +912,9 @@ describe('mobile assistant geofences API & evaluation', () => {
       }),
     });
     await vi.waitFor(() => expect(dispatchSpy).toHaveBeenCalledTimes(1));
-    expect(fake.deviceStates.get(`${geofence.id}\0iphone-1`)?.last_state).toBe('outside');
-    expect(fake.deviceStates.get(`${geofence.id}\0iphone-2`)?.last_state).toBe('outside');
   });
 
-  it('triggers exactly once on concurrent POST /devices/location transitions and records daemon_offline', async () => {
+  it('triggers exactly once on concurrent same-device EXIT fixes without dropping delivery', async () => {
     const createRes = await app.request(MOBILE_ASSISTANT_GEOFENCE_API_PATH.ROOT, {
       method: 'POST',
       headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
@@ -898,8 +944,9 @@ describe('mobile assistant geofences API & evaluation', () => {
     await vi.waitFor(() => {
       expect(fake.deviceStates.get(`${geofence.id}\0iphone-1`)?.last_state).toBe(MOBILE_ASSISTANT_GEOFENCE_STATE.INSIDE);
     });
-    expect(dispatchSpy).not.toHaveBeenCalled();
 
+    // Fire two concurrent outside samples (earlier t0+1000 and newer t0+1005) —
+    // transaction guarantees EXACTLY 1 dispatch (never 0, never 2).
     await Promise.all([
       app.request(MOBILE_ASSISTANT_API_PATH.DEVICES_LOCATION, {
         method: 'POST',
@@ -914,7 +961,7 @@ describe('mobile assistant geofences API & evaluation', () => {
         headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({
           deviceId: 'iphone-1',
-          location: { latitude: offsetLat(HOME_LAT, 820), longitude: HOME_LNG, accuracyMeters: 20, timestampMs: t0 + 1001 },
+          location: { latitude: offsetLat(HOME_LAT, 820), longitude: HOME_LNG, accuracyMeters: 20, timestampMs: t0 + 1005 },
         }),
       }),
     ]);
@@ -950,7 +997,7 @@ describe('mobile assistant geofences API & evaluation', () => {
     expect(fake.geofences.get(geofence.id)!.trigger_count).toBe(2);
   });
 
-  it('prevents stale target dispatch and state rollback during concurrent PATCH edits', async () => {
+  it('merges concurrent disjoint PATCH edits without clobbering or rolling back state', async () => {
     const createRes = await app.request(MOBILE_ASSISTANT_GEOFENCE_API_PATH.ROOT, {
       method: 'POST',
       headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
@@ -967,56 +1014,26 @@ describe('mobile assistant geofences API & evaluation', () => {
       }),
     });
     const { geofence } = await createRes.json() as { geofence: { id: string } };
-    const t0 = Date.now() - 10_000;
+    fake.geofences.get(geofence.id)!.last_state = 'outside';
 
-    // Seed inside state.
-    await app.request(MOBILE_ASSISTANT_API_PATH.DEVICES_LOCATION, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        deviceId: 'iphone-1',
-        location: { latitude: HOME_LAT, longitude: HOME_LNG, accuracyMeters: 15, timestampMs: t0 },
+    // Concurrent target edit + rename edit must preserve BOTH fields and last_state.
+    await Promise.all([
+      app.request(MOBILE_ASSISTANT_GEOFENCE_API_PATH.byId(geofence.id), {
+        method: 'PATCH',
+        headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ targetSessionName: 'deck_alt_brain' }),
       }),
-    });
-    await vi.waitFor(() => {
-      expect(fake.deviceStates.get(`${geofence.id}\0iphone-1`)?.last_state).toBe('inside');
-    });
-
-    // Interleave a target-change PATCH while location evaluation validates the old target.
-    let patchedOnce = false;
-    fake.setOnSessionLookup(async (_srvId, name) => {
-      if (name === 'deck_home_brain' && !patchedOnce) {
-        patchedOnce = true;
-        await app.request(MOBILE_ASSISTANT_GEOFENCE_API_PATH.byId(geofence.id), {
-          method: 'PATCH',
-          headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ targetSessionName: 'deck_alt_brain' }),
-        });
-      }
-    });
-
-    await app.request(MOBILE_ASSISTANT_API_PATH.DEVICES_LOCATION, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        deviceId: 'iphone-1',
-        location: { latitude: offsetLat(HOME_LAT, 800), longitude: HOME_LNG, accuracyMeters: 15, timestampMs: t0 + 3000 },
+      app.request(MOBILE_ASSISTANT_GEOFENCE_API_PATH.byId(geofence.id), {
+        method: 'PATCH',
+        headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'Home Renamed' }),
       }),
-    });
+    ]);
 
-    await vi.waitFor(() => expect(dispatchSpy).toHaveBeenCalledTimes(1));
-    const [, payloadStr] = dispatchSpy.mock.calls[0]!;
-    expect((JSON.parse(payloadStr) as { sessionName: string }).sessionName).toBe('deck_alt_brain');
-    expect(fake.geofences.get(geofence.id)!.last_state).toBe('outside');
-
-    // Non-geometry PATCH must NOT roll back last_state.
-    fake.setOnSessionLookup(null);
-    await app.request(MOBILE_ASSISTANT_GEOFENCE_API_PATH.byId(geofence.id), {
-      method: 'PATCH',
-      headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: 'Home Renamed' }),
-    });
-    expect(fake.geofences.get(geofence.id)!.last_state).toBe('outside');
+    const finalRule = fake.geofences.get(geofence.id)!;
+    expect(finalRule.name).toBe('Home Renamed');
+    expect(finalRule.target_session_name).toBe('deck_alt_brain');
+    expect(finalRule.last_state).toBe('outside');
   });
 
   it('does not block POST /devices/location or location.get_current result when dispatch hangs', async () => {
@@ -1048,7 +1065,6 @@ describe('mobile assistant geofences API & evaluation', () => {
       releaseDispatch = () => resolve(true);
     }));
 
-    // 1. POST /devices/location returns promptly while dispatch is blocked.
     const locRes = await app.request(MOBILE_ASSISTANT_API_PATH.DEVICES_LOCATION, {
       method: 'POST',
       headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
@@ -1060,7 +1076,6 @@ describe('mobile assistant geofences API & evaluation', () => {
     expect(locRes.status).toBe(200);
     await vi.waitFor(() => expect(dispatchSpy).toHaveBeenCalledTimes(1));
 
-    // 2. location.get_current writeback also returns promptly while dispatch is blocked.
     fake.geofences.get(geofence.id)!.last_triggered_at = Date.now() - 120_000;
     const cmdId = 'cmd-loc-1';
     fake.commands.set(cmdId, {

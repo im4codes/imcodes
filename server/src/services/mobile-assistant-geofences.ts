@@ -75,6 +75,15 @@ interface PendingDispatchJob {
   now: number;
 }
 
+type RuleEvaluationTxResult =
+  | { kind: 'skip' }
+  | { kind: 'ignored_accuracy' }
+  | { kind: 'ignored_stale' }
+  | { kind: 'noop' }
+  | { kind: 'initialized' }
+  | { kind: 'state_only' }
+  | { kind: 'dispatch'; job: PendingDispatchJob };
+
 export type GeofenceServiceResult<T> =
   | { ok: true; value: T }
   | { ok: false; status: 400 | 403 | 404 | 429; errorCode: MobileAssistantErrorCode; error: string };
@@ -87,8 +96,6 @@ export interface GeofenceEvaluationSummary {
   ignoredAccuracy: number;
   ignoredStale: number;
 }
-
-const MAX_CLAIM_RETRIES = 3;
 
 const GEOFENCE_SELECT_COLUMNS = `
   id, user_id, name, device_id, latitude, longitude, radius_meters,
@@ -149,6 +156,13 @@ function parseOptionalDeviceIdField(
   const deviceId = normalizeDeviceId(raw);
   if (!deviceId) return { ok: false };
   return { ok: true, value: deviceId };
+}
+
+async function runInTransaction<T>(db: Database, fn: (tx: Database) => Promise<T>): Promise<T> {
+  if (typeof db.transaction === 'function') {
+    return db.transaction(fn);
+  }
+  return fn(db);
 }
 
 async function isOwnedServer(db: Database, userId: string, serverId: string): Promise<boolean> {
@@ -474,195 +488,178 @@ export async function updateMobileAssistantGeofence(
   body: Record<string, unknown>,
   now = Date.now(),
 ): Promise<GeofenceServiceResult<MobileAssistantGeofenceRule>> {
-  const existing = await db.queryOne<MobileAssistantGeofenceRow>(
-    `SELECT ${GEOFENCE_SELECT_COLUMNS}
-       FROM mobile_assistant_geofences
-      WHERE id = $1 AND user_id = $2`,
-    [ruleId, userId],
-  );
-  if (!existing) {
-    return { ok: false, status: 404, errorCode: MOBILE_ASSISTANT_ERROR.NOT_FOUND, error: 'geofence not found' };
-  }
-
-  let nextName = existing.name;
-  let nextDeviceId = existing.device_id ?? null;
-  let nextLat = toFiniteNumber(existing.latitude);
-  let nextLng = toFiniteNumber(existing.longitude);
-  let nextRadius = Math.round(toFiniteNumber(existing.radius_meters));
-  let nextEventType = normalizeGeofenceEventType(existing.event_type) ?? MOBILE_ASSISTANT_GEOFENCE_EVENT.BOTH;
-  let nextServerId = existing.target_server_id;
-  let nextSessionName = existing.target_session_name;
-  let nextPrompt = existing.prompt;
-  let nextCooldown = Math.round(toFiniteNumber(existing.cooldown_seconds));
-  let nextEnabled = Boolean(existing.enabled);
-  let resetState = false;
-  let targetChanged = false;
+  // Validate submitted field values upfront before acquiring the row lock.
+  let submittedName: string | undefined;
+  let submittedDeviceId: string | null | undefined;
+  let submittedLat: number | undefined;
+  let submittedLng: number | undefined;
+  let submittedRadius: number | undefined;
+  let submittedEventType: MobileAssistantGeofenceEvent | undefined;
+  let submittedServerId: string | undefined;
+  let submittedSessionName: string | undefined;
+  let submittedPrompt: string | undefined;
+  let submittedCooldown: number | undefined;
+  let submittedEnabled: boolean | undefined;
 
   if (body.name !== undefined) {
     const val = normalizeGeofenceName(body.name);
     if (!val) return { ok: false, status: 400, errorCode: MOBILE_ASSISTANT_ERROR.INVALID_REQUEST, error: 'invalid name' };
-    nextName = val;
+    submittedName = val;
   }
   if (body.deviceId !== undefined) {
     const parsed = parseOptionalDeviceIdField(body.deviceId);
     if (!parsed.ok) return { ok: false, status: 400, errorCode: MOBILE_ASSISTANT_ERROR.INVALID_REQUEST, error: 'invalid deviceId' };
-    const candidate = parsed.value ?? null;
-    if (candidate !== nextDeviceId) {
-      if (candidate && !(await isOwnedDevice(db, userId, candidate))) {
-        return { ok: false, status: 404, errorCode: MOBILE_ASSISTANT_ERROR.NOT_FOUND, error: 'device not registered' };
-      }
-      nextDeviceId = candidate;
-      resetState = true;
-    }
+    submittedDeviceId = parsed.value ?? null;
   }
   if (body.latitude !== undefined) {
     const val = normalizeGeofenceLatitude(body.latitude);
     if (val === null) return { ok: false, status: 400, errorCode: MOBILE_ASSISTANT_ERROR.INVALID_REQUEST, error: 'invalid latitude' };
-    if (val !== nextLat) {
-      nextLat = val;
-      resetState = true;
-    }
+    submittedLat = val;
   }
   if (body.longitude !== undefined) {
     const val = normalizeGeofenceLongitude(body.longitude);
     if (val === null) return { ok: false, status: 400, errorCode: MOBILE_ASSISTANT_ERROR.INVALID_REQUEST, error: 'invalid longitude' };
-    if (val !== nextLng) {
-      nextLng = val;
-      resetState = true;
-    }
+    submittedLng = val;
   }
   if (body.radiusMeters !== undefined) {
     const val = normalizeGeofenceRadiusMeters(body.radiusMeters);
     if (val === null) return { ok: false, status: 400, errorCode: MOBILE_ASSISTANT_ERROR.INVALID_REQUEST, error: 'invalid radiusMeters' };
-    if (val !== nextRadius) {
-      nextRadius = val;
-      resetState = true;
-    }
+    submittedRadius = val;
   }
   if (body.eventType !== undefined) {
     const val = normalizeGeofenceEventType(body.eventType);
     if (!val) return { ok: false, status: 400, errorCode: MOBILE_ASSISTANT_ERROR.INVALID_REQUEST, error: 'invalid eventType' };
-    nextEventType = val;
+    submittedEventType = val;
   }
   if (body.targetServerId !== undefined) {
     const val = normalizeGeofenceServerId(body.targetServerId);
     if (!val) return { ok: false, status: 400, errorCode: MOBILE_ASSISTANT_ERROR.INVALID_REQUEST, error: 'invalid targetServerId' };
-    if (val !== nextServerId) {
-      nextServerId = val;
-      targetChanged = true;
-    }
+    submittedServerId = val;
   }
   if (body.targetSessionName !== undefined) {
     const val = normalizeGeofenceSessionName(body.targetSessionName);
     if (!val) return { ok: false, status: 400, errorCode: MOBILE_ASSISTANT_ERROR.INVALID_REQUEST, error: 'invalid targetSessionName' };
-    if (val !== nextSessionName) {
-      nextSessionName = val;
-      targetChanged = true;
-    }
+    submittedSessionName = val;
   }
   if (body.prompt !== undefined) {
     const val = normalizeGeofencePrompt(body.prompt);
     if (!val) return { ok: false, status: 400, errorCode: MOBILE_ASSISTANT_ERROR.INVALID_REQUEST, error: 'invalid prompt' };
-    nextPrompt = val;
+    submittedPrompt = val;
   }
   if (body.cooldownSeconds !== undefined) {
     const val = normalizeGeofenceCooldownSeconds(body.cooldownSeconds);
     if (val === null) return { ok: false, status: 400, errorCode: MOBILE_ASSISTANT_ERROR.INVALID_REQUEST, error: 'invalid cooldownSeconds' };
-    nextCooldown = val;
+    submittedCooldown = val;
   }
   if (body.enabled !== undefined) {
     if (typeof body.enabled !== 'boolean') {
       return { ok: false, status: 400, errorCode: MOBILE_ASSISTANT_ERROR.INVALID_REQUEST, error: 'enabled must be a boolean' };
     }
-    nextEnabled = body.enabled;
+    submittedEnabled = body.enabled;
   }
 
-  if (targetChanged) {
-    const targetCheck = await validateTargetSession(db, userId, nextServerId, nextSessionName);
-    if (!targetCheck.ok) return targetCheck;
-  }
-
-  if (resetState) {
-    await db.execute(
-      `UPDATE mobile_assistant_geofences
-          SET name = $3,
-              device_id = $4,
-              latitude = $5,
-              longitude = $6,
-              radius_meters = $7,
-              event_type = $8,
-              target_server_id = $9,
-              target_session_name = $10,
-              prompt = $11,
-              cooldown_seconds = $12,
-              enabled = $13,
-              config_version = config_version + 1,
-              geometry_version = geometry_version + 1,
-              last_state = $14,
-              updated_at = $15
-        WHERE id = $1 AND user_id = $2`,
-      [
-        ruleId,
-        userId,
-        nextName,
-        nextDeviceId,
-        nextLat,
-        nextLng,
-        nextRadius,
-        nextEventType,
-        nextServerId,
-        nextSessionName,
-        nextPrompt,
-        nextCooldown,
-        nextEnabled,
-        MOBILE_ASSISTANT_GEOFENCE_STATE.UNKNOWN,
-        now,
-      ],
-    );
-    await db.execute(
-      'DELETE FROM mobile_assistant_geofence_device_states WHERE geofence_id = $1 AND user_id = $2',
+  return runInTransaction(db, async (tx) => {
+    const existing = await tx.queryOne<MobileAssistantGeofenceRow>(
+      `SELECT ${GEOFENCE_SELECT_COLUMNS}
+         FROM mobile_assistant_geofences
+        WHERE id = $1 AND user_id = $2
+        FOR UPDATE`,
       [ruleId, userId],
     );
-  } else {
-    // Non-geometry PATCH intentionally omits `last_state` so concurrent location
-    // transitions committed during this request are never rolled back.
-    await db.execute(
-      `UPDATE mobile_assistant_geofences
-          SET name = $3,
-              event_type = $4,
-              target_server_id = $5,
-              target_session_name = $6,
-              prompt = $7,
-              cooldown_seconds = $8,
-              enabled = $9,
-              config_version = config_version + 1,
-              updated_at = $10
-        WHERE id = $1 AND user_id = $2`,
-      [
-        ruleId,
-        userId,
-        nextName,
-        nextEventType,
-        nextServerId,
-        nextSessionName,
-        nextPrompt,
-        nextCooldown,
-        nextEnabled,
-        now,
-      ],
-    );
-  }
+    if (!existing) {
+      return { ok: false, status: 404, errorCode: MOBILE_ASSISTANT_ERROR.NOT_FOUND, error: 'geofence not found' };
+    }
 
-  const updated = await db.queryOne<MobileAssistantGeofenceRow>(
-    `SELECT ${GEOFENCE_SELECT_COLUMNS}
-       FROM mobile_assistant_geofences
-      WHERE id = $1 AND user_id = $2`,
-    [ruleId, userId],
-  );
-  if (!updated) {
-    return { ok: false, status: 404, errorCode: MOBILE_ASSISTANT_ERROR.NOT_FOUND, error: 'geofence not found' };
-  }
-  return { ok: true, value: toGeofenceRule(updated) };
+    const setClauses: string[] = [];
+    const params: unknown[] = [ruleId, userId];
+    const pushCol = (col: string, val: unknown) => {
+      params.push(val);
+      setClauses.push(`${col} = $${params.length}`);
+    };
+
+    let resetState = false;
+    let targetChanged = false;
+
+    if (submittedName !== undefined) pushCol('name', submittedName);
+    if (submittedDeviceId !== undefined) {
+      const currentDeviceId = existing.device_id ?? null;
+      if (submittedDeviceId !== currentDeviceId) {
+        if (submittedDeviceId && !(await isOwnedDevice(tx, userId, submittedDeviceId))) {
+          return { ok: false, status: 404, errorCode: MOBILE_ASSISTANT_ERROR.NOT_FOUND, error: 'device not registered' };
+        }
+        pushCol('device_id', submittedDeviceId);
+        resetState = true;
+      }
+    }
+    if (submittedLat !== undefined) {
+      pushCol('latitude', submittedLat);
+      if (submittedLat !== toFiniteNumber(existing.latitude)) resetState = true;
+    }
+    if (submittedLng !== undefined) {
+      pushCol('longitude', submittedLng);
+      if (submittedLng !== toFiniteNumber(existing.longitude)) resetState = true;
+    }
+    if (submittedRadius !== undefined) {
+      pushCol('radius_meters', submittedRadius);
+      if (submittedRadius !== Math.round(toFiniteNumber(existing.radius_meters))) resetState = true;
+    }
+    if (submittedEventType !== undefined) pushCol('event_type', submittedEventType);
+    if (submittedServerId !== undefined) {
+      pushCol('target_server_id', submittedServerId);
+      if (submittedServerId !== existing.target_server_id) targetChanged = true;
+    }
+    if (submittedSessionName !== undefined) {
+      pushCol('target_session_name', submittedSessionName);
+      if (submittedSessionName !== existing.target_session_name) targetChanged = true;
+    }
+    if (submittedPrompt !== undefined) pushCol('prompt', submittedPrompt);
+    if (submittedCooldown !== undefined) pushCol('cooldown_seconds', submittedCooldown);
+    if (submittedEnabled !== undefined) pushCol('enabled', submittedEnabled);
+
+    if (targetChanged) {
+      const effectiveServerId = submittedServerId ?? existing.target_server_id;
+      const effectiveSessionName = submittedSessionName ?? existing.target_session_name;
+      const targetCheck = await validateTargetSession(tx, userId, effectiveServerId, effectiveSessionName);
+      if (!targetCheck.ok) return targetCheck;
+    }
+
+    if (setClauses.length === 0) {
+      return { ok: true, value: toGeofenceRule(existing) };
+    }
+
+    setClauses.push('config_version = config_version + 1');
+    if (resetState) {
+      setClauses.push('geometry_version = geometry_version + 1');
+      params.push(MOBILE_ASSISTANT_GEOFENCE_STATE.UNKNOWN);
+      setClauses.push(`last_state = $${params.length}`);
+    }
+    params.push(now);
+    setClauses.push(`updated_at = $${params.length}`);
+
+    const updated = await tx.queryOne<MobileAssistantGeofenceRow>(
+      `UPDATE mobile_assistant_geofences
+          SET ${setClauses.join(', ')}
+        WHERE id = $1 AND user_id = $2
+        RETURNING ${GEOFENCE_SELECT_COLUMNS}`,
+      params,
+    );
+    if (!updated) {
+      return { ok: false, status: 404, errorCode: MOBILE_ASSISTANT_ERROR.NOT_FOUND, error: 'geofence not found' };
+    }
+
+    if (resetState) {
+      const newGeomVersion = toRuleVersion(updated.geometry_version);
+      // Delete ONLY prior geometry versions so concurrent state written for the new
+      // geometry version can never be wiped.
+      await tx.execute(
+        `DELETE FROM mobile_assistant_geofence_device_states
+          WHERE geofence_id = $1 AND user_id = $2 AND geometry_version < $3`,
+        [ruleId, userId, newGeomVersion],
+      );
+    }
+
+    return { ok: true, value: toGeofenceRule(updated) };
+  });
 }
 
 export async function deleteMobileAssistantGeofence(
@@ -670,18 +667,20 @@ export async function deleteMobileAssistantGeofence(
   userId: string,
   ruleId: string,
 ): Promise<boolean> {
-  const deleted = await db.queryOne<{ id: string }>(
-    `DELETE FROM mobile_assistant_geofences
-      WHERE id = $1 AND user_id = $2
-      RETURNING id`,
-    [ruleId, userId],
-  );
-  if (!deleted) return false;
-  await db.execute(
-    'DELETE FROM mobile_assistant_geofence_device_states WHERE geofence_id = $1 AND user_id = $2',
-    [ruleId, userId],
-  ).catch(() => undefined);
-  return true;
+  return runInTransaction(db, async (tx) => {
+    const deleted = await tx.queryOne<{ id: string }>(
+      `DELETE FROM mobile_assistant_geofences
+        WHERE id = $1 AND user_id = $2
+        RETURNING id`,
+      [ruleId, userId],
+    );
+    if (!deleted) return false;
+    await tx.execute(
+      'DELETE FROM mobile_assistant_geofence_device_states WHERE geofence_id = $1 AND user_id = $2',
+      [ruleId, userId],
+    ).catch(() => undefined);
+    return true;
+  });
 }
 
 async function dispatchClaimedGeofenceJob(db: Database, job: PendingDispatchJob): Promise<boolean> {
@@ -714,38 +713,184 @@ async function dispatchClaimedGeofenceJob(db: Database, job: PendingDispatchJob)
   return dispatched;
 }
 
-async function updateRuleSummaryState(
-  db: Database,
+async function evaluateAndClaimRuleInTx(
+  tx: Database,
   input: {
     ruleId: string;
     userId: string;
-    nextState: MobileAssistantGeofenceState;
-    configVersion: number;
-    geometryVersion: number;
+    deviceId: string;
+    deviceName: string;
+    location: MobileAssistantCachedLocation;
     now: number;
   },
-): Promise<void> {
-  await db.queryOne<{ id: string }>(
+): Promise<RuleEvaluationTxResult> {
+  const row = await tx.queryOne<MobileAssistantGeofenceRow>(
+    `SELECT ${GEOFENCE_SELECT_COLUMNS}
+       FROM mobile_assistant_geofences
+      WHERE id = $1 AND user_id = $2
+      FOR UPDATE`,
+    [input.ruleId, input.userId],
+  );
+  if (!row || !row.enabled) return { kind: 'skip' };
+  if (row.device_id && row.device_id !== input.deviceId) return { kind: 'skip' };
+
+  const rule = toGeofenceRule(row);
+  const configVersion = toRuleVersion(row.config_version);
+  const geometryVersion = toRuleVersion(row.geometry_version);
+
+  const devStateRow = await tx.queryOne<DeviceStateRow>(
+    `SELECT geofence_id, user_id, device_id, last_state, last_location_at, geometry_version, updated_at
+       FROM mobile_assistant_geofence_device_states
+      WHERE geofence_id = $1 AND device_id = $2`,
+    [rule.id, input.deviceId],
+  );
+
+  let deviceLastState: MobileAssistantGeofenceState = MOBILE_ASSISTANT_GEOFENCE_STATE.UNKNOWN;
+  if (devStateRow && toRuleVersion(devStateRow.geometry_version) === geometryVersion) {
+    const lastLocationAt = toNullableNumber(devStateRow.last_location_at);
+    if (lastLocationAt !== null && input.location.timestampMs <= lastLocationAt) {
+      return { kind: 'ignored_stale' };
+    }
+    deviceLastState = normalizeGeofenceState(devStateRow.last_state);
+  }
+
+  const evaluation = evaluateGeofenceTransition({
+    fenceLatitude: rule.latitude,
+    fenceLongitude: rule.longitude,
+    radiusMeters: rule.radiusMeters,
+    eventType: rule.eventType,
+    cooldownSeconds: rule.cooldownSeconds,
+    lastState: deviceLastState,
+    lastTriggeredAt: rule.lastTriggeredAt,
+    fixLatitude: input.location.latitude,
+    fixLongitude: input.location.longitude,
+    accuracyMeters: input.location.accuracyMeters,
+    now: input.now,
+  });
+
+  if (evaluation.action === 'ignore_accuracy') {
+    return { kind: 'ignored_accuracy' };
+  }
+
+  // Advance device monotonic timestamp for EVERY accuracy-acceptable sample (including noop)
+  // so an older out-of-order fix arriving after a newer in-state fix cannot trigger a fake transition.
+  if (evaluation.action === 'noop') {
+    const advanced = await upsertMonotonicDeviceState(tx, {
+      geofenceId: rule.id,
+      userId: input.userId,
+      deviceId: input.deviceId,
+      nextState: evaluation.nextState,
+      locationAt: input.location.timestampMs,
+      geometryVersion,
+      now: input.now,
+    });
+    return advanced ? { kind: 'noop' } : { kind: 'ignored_stale' };
+  }
+
+  if (evaluation.action === 'init' || evaluation.action === 'state_only') {
+    const advanced = await upsertMonotonicDeviceState(tx, {
+      geofenceId: rule.id,
+      userId: input.userId,
+      deviceId: input.deviceId,
+      nextState: evaluation.nextState,
+      locationAt: input.location.timestampMs,
+      geometryVersion,
+      now: input.now,
+    });
+    if (!advanced) return { kind: 'ignored_stale' };
+    await tx.queryOne<{ id: string }>(
+      `UPDATE mobile_assistant_geofences
+          SET last_state = $3,
+              updated_at = $4
+        WHERE id = $1
+          AND user_id = $2
+          AND config_version = $5
+          AND geometry_version = $6
+        RETURNING id`,
+      [rule.id, input.userId, evaluation.nextState, input.now, configVersion, geometryVersion],
+    );
+    return evaluation.action === 'init' ? { kind: 'initialized' } : { kind: 'state_only' };
+  }
+
+  // Re-verify server ownership and executor type while holding the rule lock (DB-only, no network).
+  const targetCheck = await validateTargetSession(
+    tx,
+    input.userId,
+    rule.targetServerId,
+    rule.targetSessionName,
+  );
+  if (!targetCheck.ok) {
+    logger.warn(
+      { geofenceId: rule.id, serverId: rule.targetServerId, reason: targetCheck.error },
+      'Skipping mobile assistant geofence dispatch due to invalid target',
+    );
+    return { kind: 'skip' };
+  }
+
+  // Atomically advance device state AND consume rule cooldown in the SAME transaction.
+  const advanced = await upsertMonotonicDeviceState(tx, {
+    geofenceId: rule.id,
+    userId: input.userId,
+    deviceId: input.deviceId,
+    nextState: evaluation.nextState,
+    locationAt: input.location.timestampMs,
+    geometryVersion,
+    now: input.now,
+  });
+  if (!advanced) return { kind: 'ignored_stale' };
+
+  const cooldownThreshold = input.now - rule.cooldownSeconds * 1_000;
+  const claimed = await tx.queryOne<{ id: string }>(
     `UPDATE mobile_assistant_geofences
         SET last_state = $3,
+            last_triggered_at = $4,
             updated_at = $4
       WHERE id = $1
         AND user_id = $2
+        AND enabled = TRUE
         AND config_version = $5
         AND geometry_version = $6
+        AND (last_triggered_at IS NULL OR last_triggered_at <= $7)
       RETURNING id`,
-    [input.ruleId, input.userId, input.nextState, input.now, input.configVersion, input.geometryVersion],
-  ).catch(() => undefined);
+    [rule.id, input.userId, evaluation.nextState, input.now, configVersion, geometryVersion, cooldownThreshold],
+  );
+  if (!claimed) {
+    return { kind: 'state_only' };
+  }
+
+  const commandId = `mgf_${rule.id}_${input.now}_${crypto.randomBytes(4).toString('hex')}`;
+  const { payload: daemonPayload } = buildBoundedGeofenceDaemonPayload({
+    serverId: rule.targetServerId,
+    sessionName: rule.targetSessionName,
+    commandId,
+    message: {
+      ruleName: rule.name,
+      transition: evaluation.transition ?? 'enter',
+      deviceName: input.deviceName,
+      distanceMeters: evaluation.distanceMeters,
+      radiusMeters: rule.radiusMeters,
+      timestampMs: input.location.timestampMs,
+      prompt: rule.prompt,
+    },
+  });
+
+  return {
+    kind: 'dispatch',
+    job: {
+      ruleId: rule.id,
+      userId: input.userId,
+      targetServerId: rule.targetServerId,
+      daemonPayload,
+      now: input.now,
+    },
+  };
 }
 
 /**
  * Evaluate enabled geofence rules for an incoming device location update.
- * Uses per-device monotonic state rows, rule config/geometry version guards,
- * and atomic conditional SQL claims so:
- * - multiple phones never trigger phantom transitions against each other,
- * - out-of-order/duplicate GPS samples are rejected,
- * - concurrent PATCH edits never roll back state or redirect claims to stale targets,
- * - claimed triggers dispatch concurrently in a bounded batch.
+ * Each rule evaluation + device-state advance + cooldown claim executes inside
+ * a short per-rule database transaction (`FOR UPDATE`, zero network I/O), and
+ * claimed dispatches run concurrently after commit.
  */
 export async function evaluateMobileAssistantGeofences(input: {
   db: Database;
@@ -765,8 +910,8 @@ export async function evaluateMobileAssistantGeofences(input: {
     ignoredStale: 0,
   };
 
-  const rows = await input.db.query<MobileAssistantGeofenceRow>(
-    `SELECT ${GEOFENCE_SELECT_COLUMNS}
+  const rows = await input.db.query<{ id: string }>(
+    `SELECT id
        FROM mobile_assistant_geofences
       WHERE user_id = $1
         AND enabled = TRUE
@@ -775,194 +920,36 @@ export async function evaluateMobileAssistantGeofences(input: {
   );
   if (rows.length === 0) return summary;
 
-  let cachedDeviceName: string | null = input.deviceName?.trim() || null;
+  let deviceName = input.deviceName?.trim() || '';
+  if (!deviceName) {
+    const devRow = await input.db.queryOne<{ device_name: string }>(
+      'SELECT device_name FROM mobile_assistant_devices WHERE user_id = $1 AND device_id = $2',
+      [input.userId, input.deviceId],
+    ).catch(() => null);
+    deviceName = devRow?.device_name?.trim() || input.deviceId;
+  }
+
   const jobs: PendingDispatchJob[] = [];
 
-  for (const initialRow of rows) {
+  for (const candidate of rows) {
     summary.evaluated += 1;
-    let currentRow: MobileAssistantGeofenceRow | null = initialRow;
-
-    for (let attempt = 0; attempt < MAX_CLAIM_RETRIES; attempt += 1) {
-      if (!currentRow || !currentRow.enabled) break;
-      if (currentRow.device_id && currentRow.device_id !== input.deviceId) break;
-
-      const rule = toGeofenceRule(currentRow);
-      const configVersion = toRuleVersion(currentRow.config_version);
-      const geometryVersion = toRuleVersion(currentRow.geometry_version);
-
-      const devStateRow = await input.db.queryOne<DeviceStateRow>(
-        `SELECT geofence_id, user_id, device_id, last_state, last_location_at, geometry_version, updated_at
-           FROM mobile_assistant_geofence_device_states
-          WHERE geofence_id = $1 AND device_id = $2`,
-        [rule.id, input.deviceId],
-      );
-
-      let deviceLastState: MobileAssistantGeofenceState = MOBILE_ASSISTANT_GEOFENCE_STATE.UNKNOWN;
-      if (devStateRow && toRuleVersion(devStateRow.geometry_version) === geometryVersion) {
-        const lastLocationAt = toNullableNumber(devStateRow.last_location_at);
-        if (lastLocationAt !== null && input.location.timestampMs <= lastLocationAt) {
-          summary.ignoredStale += 1;
-          break;
-        }
-        deviceLastState = normalizeGeofenceState(devStateRow.last_state);
-      }
-
-      const evaluation = evaluateGeofenceTransition({
-        fenceLatitude: rule.latitude,
-        fenceLongitude: rule.longitude,
-        radiusMeters: rule.radiusMeters,
-        eventType: rule.eventType,
-        cooldownSeconds: rule.cooldownSeconds,
-        lastState: deviceLastState,
-        lastTriggeredAt: rule.lastTriggeredAt,
-        fixLatitude: input.location.latitude,
-        fixLongitude: input.location.longitude,
-        accuracyMeters: input.location.accuracyMeters,
-        now,
-      });
-
-      if (evaluation.action === 'ignore_accuracy') {
-        summary.ignoredAccuracy += 1;
-        break;
-      }
-      if (evaluation.action === 'noop') break;
-
-      if (evaluation.action === 'init' || evaluation.action === 'state_only') {
-        const advanced = await upsertMonotonicDeviceState(input.db, {
-          geofenceId: rule.id,
-          userId: input.userId,
-          deviceId: input.deviceId,
-          nextState: evaluation.nextState,
-          locationAt: input.location.timestampMs,
-          geometryVersion,
-          now,
-        });
-        if (!advanced) {
-          summary.ignoredStale += 1;
-          break;
-        }
-        if (evaluation.action === 'init') summary.initialized += 1;
-        await updateRuleSummaryState(input.db, {
-          ruleId: rule.id,
-          userId: input.userId,
-          nextState: evaluation.nextState,
-          configVersion,
-          geometryVersion,
-          now,
-        });
-        break;
-      }
-
-      // Re-verify server ownership and executor type before claiming/dispatching.
-      const targetCheck = await validateTargetSession(
-        input.db,
-        input.userId,
-        rule.targetServerId,
-        rule.targetSessionName,
-      );
-      if (!targetCheck.ok) {
-        logger.warn(
-          { geofenceId: rule.id, serverId: rule.targetServerId, reason: targetCheck.error },
-          'Skipping mobile assistant geofence dispatch due to invalid target',
-        );
-        break;
-      }
-
-      // Claim the rule-level version + cooldown slot FIRST so a concurrent PATCH
-      // changing the target or geometry fails this claim and retries cleanly.
-      const cooldownThreshold = now - rule.cooldownSeconds * 1_000;
-      const claimed = await input.db.queryOne<{ id: string }>(
-        `UPDATE mobile_assistant_geofences
-            SET last_state = $3,
-                last_triggered_at = $4,
-                updated_at = $4
-          WHERE id = $1
-            AND user_id = $2
-            AND enabled = TRUE
-            AND config_version = $5
-            AND geometry_version = $6
-            AND (last_triggered_at IS NULL OR last_triggered_at <= $7)
-          RETURNING id`,
-        [rule.id, input.userId, evaluation.nextState, now, configVersion, geometryVersion, cooldownThreshold],
-      );
-
-      if (!claimed) {
-        const refreshed = await input.db.queryOne<MobileAssistantGeofenceRow>(
-          `SELECT ${GEOFENCE_SELECT_COLUMNS}
-             FROM mobile_assistant_geofences
-            WHERE id = $1 AND user_id = $2`,
-          [rule.id, input.userId],
-        );
-        if (!refreshed || !refreshed.enabled) break;
-        const nextConfigVer = toRuleVersion(refreshed.config_version);
-        const nextGeomVer = toRuleVersion(refreshed.geometry_version);
-        if (nextConfigVer !== configVersion || nextGeomVer !== geometryVersion) {
-          currentRow = refreshed;
-          continue;
-        }
-        // Same config/geometry version: cooldown was already claimed concurrently.
-        // Still advance this device's monotonic state so it won't re-fire later.
-        await upsertMonotonicDeviceState(input.db, {
-          geofenceId: rule.id,
-          userId: input.userId,
-          deviceId: input.deviceId,
-          nextState: evaluation.nextState,
-          locationAt: input.location.timestampMs,
-          geometryVersion,
-          now,
-        });
-        break;
-      }
-
-      // Guard against a newer sample for this device winning while we awaited validation.
-      const advanced = await upsertMonotonicDeviceState(input.db, {
-        geofenceId: rule.id,
+    const outcome = await runInTransaction(input.db, (tx) =>
+      evaluateAndClaimRuleInTx(tx, {
+        ruleId: candidate.id,
         userId: input.userId,
         deviceId: input.deviceId,
-        nextState: evaluation.nextState,
-        locationAt: input.location.timestampMs,
-        geometryVersion,
+        deviceName,
+        location: input.location,
         now,
-      });
-      if (!advanced) {
-        summary.ignoredStale += 1;
-        break;
-      }
+      }),
+    );
 
+    if (outcome.kind === 'ignored_accuracy') summary.ignoredAccuracy += 1;
+    else if (outcome.kind === 'ignored_stale') summary.ignoredStale += 1;
+    else if (outcome.kind === 'initialized') summary.initialized += 1;
+    else if (outcome.kind === 'dispatch') {
       summary.triggered += 1;
-
-      if (!cachedDeviceName) {
-        const devRow = await input.db.queryOne<{ device_name: string }>(
-          'SELECT device_name FROM mobile_assistant_devices WHERE user_id = $1 AND device_id = $2',
-          [input.userId, input.deviceId],
-        ).catch(() => null);
-        cachedDeviceName = devRow?.device_name?.trim() || input.deviceId;
-      }
-
-      const commandId = `mgf_${rule.id}_${now}_${crypto.randomBytes(4).toString('hex')}`;
-      const { payload: daemonPayload } = buildBoundedGeofenceDaemonPayload({
-        serverId: rule.targetServerId,
-        sessionName: rule.targetSessionName,
-        commandId,
-        message: {
-          ruleName: rule.name,
-          transition: evaluation.transition ?? 'enter',
-          deviceName: cachedDeviceName,
-          distanceMeters: evaluation.distanceMeters,
-          radiusMeters: rule.radiusMeters,
-          timestampMs: input.location.timestampMs,
-          prompt: rule.prompt,
-        },
-      });
-
-      jobs.push({
-        ruleId: rule.id,
-        userId: input.userId,
-        targetServerId: rule.targetServerId,
-        daemonPayload,
-        now,
-      });
-      break;
+      jobs.push(outcome.job);
     }
   }
 
