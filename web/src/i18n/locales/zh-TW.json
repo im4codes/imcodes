@@ -8690,5 +8690,243 @@
     "error_session_required": "請選擇目標 AI 會話。",
     "error_prompt_required": "請輸入觸發時要發送的指令。",
     "error_cooldown_invalid": "冷卻時間須在 {{min}} 到 {{max}} 分鐘之間。"
+  },
+  "orgUnits": {
+    "kind": {
+      "group": "集團",
+      "subsidiary": "子公司",
+      "division": "事業部",
+      "department": "部門",
+      "team": "小組",
+      "custom": "自訂"
+    },
+    "bindingType": {
+      "project": "專案",
+      "session": "工作階段"
+    },
+    "sidebar": {
+      "groupByOrg": "依組織樹分組顯示工作階段",
+      "groupShort": "組織樹",
+      "manageShort": "組織",
+      "ungrouped": "未分組"
+    },
+    "identity": {
+      "chainTitle": "組織繼承鏈（五級身分）",
+      "manageOrg": "管理組織",
+      "inheritedFromParent": "繼承自父層主工作階段的組織節點（唯讀）。",
+      "subSessionReadOnly": "子工作階段自動繼承父層主工作階段的組織綁定。",
+      "bindSelectAria": "綁定組織節點",
+      "unboundOption": "未綁定組織節點",
+      "noUnitsYet": "尚未建立組織節點。",
+      "scopeLabel": "綁定範圍",
+      "scopeSession": "僅目前工作階段",
+      "scopeProject": "整個專案",
+      "inheritedFromProject": "繼承自專案綁定：{{name}}"
+    },
+    "manager": {
+      "title": "組織節點管理",
+      "treeAria": "組織樹",
+      "quickInit": "一鍵初始化",
+      "refresh": "重新整理",
+      "addRoot": "+ 根節點",
+      "addChild": "+ 子節點",
+      "loading": "正在載入組織樹…",
+      "empty": "尚無組織節點，可新增根節點或使用一鍵初始化。",
+      "selectOrCreate": "請選擇節點編輯，或建立新節點。",
+      "inheritancePreview": "實際繼承鏈預覽",
+      "nameLabel": "名稱",
+      "namePlaceholder": "節點名稱",
+      "kindLabel": "類型",
+      "parentLabel": "上級節點",
+      "rootParent": "頂級（根節點）",
+      "headSessionLabel": "負責人主工作階段（可選）",
+      "noHeadSession": "無",
+      "identityLabel": "節點身分說明",
+      "identityPlaceholder": "將由所有下級節點、專案與工作階段繼承的通用規範與背景…",
+      "identityCount": "{{count}} / {{limit}}",
+      "createButton": "建立節點",
+      "saveButton": "儲存變更",
+      "clearIdentity": "清空身分",
+      "deleteButton": "刪除",
+      "deleteConfirmTitle": "確認刪除「{{name}}」？",
+      "deleteModeReparent": "將直屬子節點上移至上級節點",
+      "deleteModeCascade": "同時刪除此節點及全部子節點",
+      "deleteConfirmButton": "確認刪除",
+      "bindingsTitle": "已綁定專案與工作階段",
+      "bindingsEmpty": "尚無綁定至此節點的專案或工作階段。",
+      "unbindButton": "解除綁定",
+      "bindButton": "綁定",
+      "selectProjectPlaceholder": "選擇專案…",
+      "selectSessionPlaceholder": "選擇主工作階段…",
+      "projectKeyPlaceholder": "專案識別",
+      "sessionKeyPlaceholder": "serverId:sessionName"
+    },
+    "wizard": {
+      "title": "一鍵初始化組織結構",
+      "stepStructure": "1. 結構與身分",
+      "stepWorkspace": "2. 工作區預設項",
+      "stepExecute": "3. 執行建立",
+      "blueprintLabel": "選擇組織結構範本",
+      "nodesTitle": "節點與初始身分",
+      "addNode": "+ 新增節點",
+      "removeNode": "移除",
+      "defaultNewUnitName": "節點 {{index}}",
+      "identityPlaceholder": "可選：此節點的初始身分說明…",
+      "spawnMainSession": "同時建立專屬主工作階段",
+      "serverLabel": "目標伺服器",
+      "offlineTag": "離線",
+      "serverOffline": "目標伺服器目前未連線",
+      "agentTypeLabel": "預設代理類型",
+      "baseDirLabel": "工作區根目錄（可選）",
+      "baseDirPlaceholder": "留空使用預設專案目錄",
+      "modelLabel": "預設模型（可選）",
+      "modelPlaceholder": "使用代理預設模型",
+      "workspacePreviewLabel": "工作區目錄預覽",
+      "status": {
+        "pending": "待建立",
+        "creating": "建立中…",
+        "done": "已完成",
+        "error": "失敗"
+      },
+      "retryNode": "重試",
+      "retryBatch": "重試結構建立",
+      "back": "上一步",
+      "next": "下一步",
+      "execute": "開始初始化",
+      "done": "完成"
+    },
+    "notice": {
+      "created": "已建立組織節點。",
+      "saved": "已儲存變更。",
+      "identityCleared": "已清空節點身分。",
+      "deleted": "已刪除組織節點。",
+      "bindingAdded": "已儲存綁定。",
+      "bindingRemoved": "已解除綁定。"
+    },
+    "errors": {
+      "generic": "操作失敗，請重試。",
+      "org_unit_name_required": "節點名稱不可為空。",
+      "org_unit_name_too_long": "節點名稱過長。",
+      "org_unit_name_invalid": "節點名稱包含無效字元。",
+      "org_unit_identity_too_large": "身分內容超過 {{limit}} 字元上限。",
+      "org_unit_invalid_request": "組織單元請求參數無效。",
+      "org_unit_not_found": "找不到對應的組織單元。",
+      "org_unit_parent_not_found": "找不到指定的上級組織單元。",
+      "org_unit_cycle": "無法將組織單元移動到自身或其下級節點下。",
+      "org_unit_max_depth": "組織層級不能超過 {{limit}} 層。",
+      "org_unit_max_count": "已達到組織單元數量上限（{{limit}} 個）。",
+      "org_unit_kind_invalid": "組織單元類型無效。",
+      "org_unit_icon_invalid": "組織單元圖示無效。",
+      "org_unit_identity_invalid": "身份內容包含無效字元。",
+      "org_unit_binding_invalid": "綁定目標無效。",
+      "org_unit_batch_empty": "初始化前請至少新增一個組織單元。",
+      "org_unit_batch_duplicate_ref": "初始化藍圖中存在重複的節點參照。",
+      "org_unit_batch_parent_missing": "初始化藍圖中有節點參照了不存在的上級。",
+      "org_unit_batch_cycle": "初始化藍圖中存在循環層級。",
+      "org_unit_forbidden": "沒有權限修改組織單元。",
+      "server_offline": "目標伺服器目前離線。",
+      "server_no_connection": "目前未連線至所選伺服器，請先切換到該伺服器後再執行。",
+      "project_required": "專案名稱不能為空。",
+      "dir_required": "工作目錄不能為空。",
+      "agent_required": "請選擇智慧體類型。",
+      "timeout": "等待工作階段啟動逾時，重試時會先檢查是否已啟動。",
+      "start_failed": "工作階段啟動失敗。",
+      "project_name_conflict": "已存在同名作用中工作階段且使用不同目錄，無法自動關聯。",
+      "ws_send_failed": "傳送工作階段啟動指令失敗。"
+    },
+    "blueprints": {
+      "flatDepartments": {
+        "title": "扁平部門制",
+        "description": "一個根組織，下設研發、產品與維運三個部門。",
+        "nodes": {
+          "root": {
+            "name": "總組織",
+            "identity": "跨部門共享的目標、品質標準與協作規則。"
+          },
+          "engineering": {
+            "name": "研發部",
+            "identity": "架構設計、程式碼實作、測試覆蓋與可靠性規範。"
+          },
+          "product": {
+            "name": "產品部",
+            "identity": "需求清晰度、優先順序與驗收標準規範。"
+          },
+          "operations": {
+            "name": "維運部",
+            "identity": "發布穩定性、可觀測性與故障回應規範。"
+          }
+        }
+      },
+      "twoTierSubsidiary": {
+        "title": "集團與子公司",
+        "description": "總集團下設多家子公司，子公司內再巢狀設置職能部門。",
+        "nodes": {
+          "group": {
+            "name": "總集團",
+            "identity": "全集團統一規範、安全基線與跨子公司治理規則。"
+          },
+          "subsidiaryA": {
+            "name": "子公司 A",
+            "identity": "子公司 A 的通用產品與工程協作規範。"
+          },
+          "subAEng": {
+            "name": "技術研發部",
+            "identity": "子公司 A 研發建置、審查與測試規範。"
+          },
+          "subAOps": {
+            "name": "維運部",
+            "identity": "子公司 A 的發布與執行維護規範。"
+          },
+          "subsidiaryB": {
+            "name": "子公司 B",
+            "identity": "子公司 B 的通用交付規範與目標。"
+          },
+          "subBDelivery": {
+            "name": "交付部",
+            "identity": "子公司 B 交付追蹤與驗收標準。"
+          }
+        }
+      },
+      "softwareDelivery": {
+        "title": "軟體交付組織",
+        "description": "包含事業部、後端部門、基礎架構組、用戶端事業部與測試組。",
+        "nodes": {
+          "org": {
+            "name": "工程組織",
+            "identity": "工程品質、變更安全與清晰交接規範。"
+          },
+          "platformDiv": {
+            "name": "平台事業部",
+            "identity": "共享介面、資料模型與服務穩定性標準。"
+          },
+          "backendDept": {
+            "name": "後端部門",
+            "identity": "資料庫遷移安全、服務邊界與契約測試規範。"
+          },
+          "infraTeam": {
+            "name": "基礎架構組",
+            "identity": "CI/CD、部署自動化、監控與回滾紀律。"
+          },
+          "clientDiv": {
+            "name": "用戶端事業部",
+            "identity": "介面無障礙、響應式適配、多語言與效能標準。"
+          },
+          "qaTeam": {
+            "name": "測試組",
+            "identity": "回歸驗證、邊界情境覆蓋與發布就緒檢查。"
+          }
+        }
+      },
+      "blankCustom": {
+        "title": "空白根節點",
+        "description": "從單一根節點開始自由建構層級。",
+        "nodes": {
+          "root": {
+            "name": "根組織",
+            "identity": ""
+          }
+        }
+      }
+    }
   }
 }

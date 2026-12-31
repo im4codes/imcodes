@@ -8690,5 +8690,243 @@
     "error_session_required": "送信先 AI セッションを選択してください。",
     "error_prompt_required": "トリガー時に送信するメッセージを入力してください。",
     "error_cooldown_invalid": "クールダウンは {{min}}〜{{max}} 分で指定してください。"
+  },
+  "orgUnits": {
+    "kind": {
+      "group": "グループ",
+      "subsidiary": "子会社",
+      "division": "事業部",
+      "department": "部門",
+      "team": "チーム",
+      "custom": "カスタム"
+    },
+    "bindingType": {
+      "project": "プロジェクト",
+      "session": "セッション"
+    },
+    "sidebar": {
+      "groupByOrg": "組織ツリーでセッションをグループ化",
+      "groupShort": "組織ツリー",
+      "manageShort": "組織",
+      "ungrouped": "未分類"
+    },
+    "identity": {
+      "chainTitle": "組織継承チェーン（5階層）",
+      "manageOrg": "組織管理",
+      "inheritedFromParent": "親メインセッションの組織ノードを継承中（読み取り専用）。",
+      "subSessionReadOnly": "サブセッションは親メインセッションの紐付けを継承します。",
+      "bindSelectAria": "組織ノードを割り当て",
+      "unboundOption": "未割り当て",
+      "noUnitsYet": "組織ノードがまだ作成されていません。",
+      "scopeLabel": "バインド範囲",
+      "scopeSession": "このセッションのみ",
+      "scopeProject": "プロジェクト全体",
+      "inheritedFromProject": "プロジェクトバインドから継承: {{name}}"
+    },
+    "manager": {
+      "title": "組織ノード管理",
+      "treeAria": "組織ツリー",
+      "quickInit": "クイック初期化",
+      "refresh": "更新",
+      "addRoot": "+ ルート",
+      "addChild": "+ 子ノード",
+      "loading": "組織ツリーを読み込み中…",
+      "empty": "組織ノードがありません。ルート追加かクイック初期化をご利用ください。",
+      "selectOrCreate": "編集するノードを選択するか、新規作成してください。",
+      "inheritancePreview": "継承チェーンのプレビュー",
+      "nameLabel": "名前",
+      "namePlaceholder": "ノード名",
+      "kindLabel": "種別",
+      "parentLabel": "親ノード",
+      "rootParent": "最上位（ルート）",
+      "headSessionLabel": "責任メインセッション（任意）",
+      "noHeadSession": "なし",
+      "identityLabel": "ノードのアイデンティティ指示",
+      "identityPlaceholder": "配下のノード・プロジェクト・セッションに継承される共通ルール…",
+      "identityCount": "{{count}} / {{limit}}",
+      "createButton": "作成",
+      "saveButton": "保存",
+      "clearIdentity": "クリア",
+      "deleteButton": "削除",
+      "deleteConfirmTitle": "「{{name}}」を削除しますか？",
+      "deleteModeReparent": "直下の子ノードを親へ移動",
+      "deleteModeCascade": "このノードと配下をすべて削除",
+      "deleteConfirmButton": "削除を確定",
+      "bindingsTitle": "紐付けられたプロジェクト・セッション",
+      "bindingsEmpty": "このノードに紐付いた項目はありません。",
+      "unbindButton": "解除",
+      "bindButton": "紐付け",
+      "selectProjectPlaceholder": "プロジェクトを選択…",
+      "selectSessionPlaceholder": "メインセッションを選択…",
+      "projectKeyPlaceholder": "プロジェクトキー",
+      "sessionKeyPlaceholder": "serverId:sessionName"
+    },
+    "wizard": {
+      "title": "組織クイック初期化",
+      "stepStructure": "1. 構造",
+      "stepWorkspace": "2. 作業ディレクトリ",
+      "stepExecute": "3. 初期化実行",
+      "blueprintLabel": "構成テンプレートを選択",
+      "nodesTitle": "ノードと初期アイデンティティ",
+      "addNode": "+ ノード追加",
+      "removeNode": "削除",
+      "defaultNewUnitName": "ノード {{index}}",
+      "identityPlaceholder": "任意：初期アイデンティティ指示…",
+      "spawnMainSession": "専用メインセッションを作成",
+      "serverLabel": "対象サーバー",
+      "offlineTag": "オフライン",
+      "serverOffline": "対象サーバーに接続されていません",
+      "agentTypeLabel": "デフォルトエージェント",
+      "baseDirLabel": "ベースディレクトリ（任意）",
+      "baseDirPlaceholder": "空欄でデフォルトディレクトリを使用",
+      "modelLabel": "デフォルトモデル（任意）",
+      "modelPlaceholder": "エージェントの既定を使用",
+      "workspacePreviewLabel": "ディレクトリプレビュー",
+      "status": {
+        "pending": "待機中",
+        "creating": "作成中…",
+        "done": "完了",
+        "error": "失敗"
+      },
+      "retryNode": "再試行",
+      "retryBatch": "構成作成を再試行",
+      "back": "戻る",
+      "next": "次へ",
+      "execute": "初期化開始",
+      "done": "完了"
+    },
+    "notice": {
+      "created": "組織ノードを作成しました。",
+      "saved": "変更を保存しました。",
+      "identityCleared": "アイデンティティをクリアしました。",
+      "deleted": "組織ノードを削除しました。",
+      "bindingAdded": "紐付けを保存しました。",
+      "bindingRemoved": "紐付けを解除しました。"
+    },
+    "errors": {
+      "generic": "操作に失敗しました。再試行してください。",
+      "org_unit_name_required": "ノード名は必須です。",
+      "org_unit_name_too_long": "ノード名が長すぎます。",
+      "org_unit_name_invalid": "ノード名に無効な文字が含まれています。",
+      "org_unit_identity_too_large": "内容が {{limit}} 文字の上限を超えています。",
+      "org_unit_invalid_request": "組織ユニットのリクエストが無効です。",
+      "org_unit_not_found": "組織ユニットが見つかりません。",
+      "org_unit_parent_not_found": "親組織ユニットが見つかりません。",
+      "org_unit_cycle": "組織ユニットを自身または下位ノードの下へ移動できません。",
+      "org_unit_max_depth": "組織階層は {{limit}} 階層を超えることはできません。",
+      "org_unit_max_count": "組織ユニットの上限（{{limit}} 件）に達しました。",
+      "org_unit_kind_invalid": "組織ユニットの種類が無効です。",
+      "org_unit_icon_invalid": "組織ユニットのアイコンが無効です。",
+      "org_unit_identity_invalid": "アイデンティティ内容に無効な文字が含まれています。",
+      "org_unit_binding_invalid": "バインド対象が無効です。",
+      "org_unit_batch_empty": "初期化する前に少なくとも 1 つの組織ユニットを追加してください。",
+      "org_unit_batch_duplicate_ref": "初期化テンプレートに重複した参照があります。",
+      "org_unit_batch_parent_missing": "存在しない親ユニットを参照しているノードがあります。",
+      "org_unit_batch_cycle": "初期化テンプレートに循環階層があります。",
+      "org_unit_forbidden": "組織ユニットを変更する権限がありません。",
+      "server_offline": "対象サーバーがオフラインです。",
+      "server_no_connection": "選択したサーバーへの接続がありません。先に切り替えてください。",
+      "project_required": "プロジェクト名は必須です。",
+      "dir_required": "作業ディレクトリは必須です。",
+      "agent_required": "エージェント種類を指定してください。",
+      "timeout": "セッション起動の待機がタイムアウトしました。",
+      "start_failed": "セッションの起動に失敗しました。",
+      "project_name_conflict": "同じプロジェクト名の別ディレクトリを使用するアクティブなセッションが存在します。",
+      "ws_send_failed": "セッション起動コマンドの送信に失敗しました。"
+    },
+    "blueprints": {
+      "flatDepartments": {
+        "title": "フラット部門",
+        "description": "ルート組織の配下に開発・プロダクト・運用部門を配置します。",
+        "nodes": {
+          "root": {
+            "name": "組織",
+            "identity": "全部門共通の目標、品質基準、連携ルール。"
+          },
+          "engineering": {
+            "name": "開発部門",
+            "identity": "設計、実装、テスト、信頼性のガイドライン。"
+          },
+          "product": {
+            "name": "プロダクト部門",
+            "identity": "要件明確化、優先度、受入基準のガイドライン。"
+          },
+          "operations": {
+            "name": "運用部門",
+            "identity": "リリース安定性、可観測性、障害対応のガイドライン。"
+          }
+        }
+      },
+      "twoTierSubsidiary": {
+        "title": "グループ・子会社",
+        "description": "ルートグループ配下に2つの子会社と機能部門を配置します。",
+        "nodes": {
+          "group": {
+            "name": "グループ",
+            "identity": "全体共通基準、セキュリティ、横断ガバナンス。"
+          },
+          "subsidiaryA": {
+            "name": "子会社 A",
+            "identity": "子会社 A 共通のプロダクト・開発規約。"
+          },
+          "subAEng": {
+            "name": "開発部門",
+            "identity": "子会社 A 開発のビルド・レビュー・テスト基準。"
+          },
+          "subAOps": {
+            "name": "運用部門",
+            "identity": "子会社 A のリリース・運用保守基準。"
+          },
+          "subsidiaryB": {
+            "name": "子会社 B",
+            "identity": "子会社 B 共通のデリバリー基準と目標。"
+          },
+          "subBDelivery": {
+            "name": "デリバリー部門",
+            "identity": "子会社 B の進捗管理と検収基準。"
+          }
+        }
+      },
+      "softwareDelivery": {
+        "title": "ソフトウェア開発組織",
+        "description": "事業部・バックエンド部門・インフラ・クライアント・QA チーム。",
+        "nodes": {
+          "org": {
+            "name": "開発組織",
+            "identity": "技術品質、安全な変更、明確な引き継ぎ基準。"
+          },
+          "platformDiv": {
+            "name": "基盤事業部",
+            "identity": "共通 API、データスキーマ、サービス信頼性基準。"
+          },
+          "backendDept": {
+            "name": "バックエンド部門",
+            "identity": "安全な DB マイグレーション、境界設計、契約テスト。"
+          },
+          "infraTeam": {
+            "name": "インフラチーム",
+            "identity": "CI/CD、自動デプロイ、監視、ロールバック基準。"
+          },
+          "clientDiv": {
+            "name": "クライアント事業部",
+            "identity": "UI アクセシビリティ、レスポンシブ、多言語、性能基準。"
+          },
+          "qaTeam": {
+            "name": "QA チーム",
+            "identity": "回帰検証、境界ケース確認、リリース判定。"
+          }
+        }
+      },
+      "blankCustom": {
+        "title": "空のルート",
+        "description": "単一ルートノードから自由に階層を作成します。",
+        "nodes": {
+          "root": {
+            "name": "ルート組織",
+            "identity": ""
+          }
+        }
+      }
+    }
   }
 }

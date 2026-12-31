@@ -1,5 +1,9 @@
-import { createHash } from 'node:crypto';
-import { sessionIdentitySessionKey } from './session-identity.js';
+import { sha256HexSync } from './sha256.js';
+import {
+  sessionIdentityCanonicalProjectKey,
+  sessionIdentityProjectKey,
+  sessionIdentitySessionKey,
+} from './session-identity.js';
 
 /** Recursive organization unit tree and multi-level inherited identity contracts. */
 
@@ -230,7 +234,7 @@ export function orgUnitIdentityContentError(value: unknown): OrgUnitErrorCode | 
 
 export function computeOrgUnitIdentityHash(content: string): string {
   if (!content.trim()) return '';
-  return createHash('sha256').update(content, 'utf8').digest('hex');
+  return sha256HexSync(content);
 }
 
 export function normalizeOrgUnitIcon(value: string | null | undefined): string | null {
@@ -470,6 +474,39 @@ export interface SessionOrgUnitTarget {
   parentSession?: string | null;
   projectKey?: string | null;
   canonicalProjectKey?: string | null;
+}
+
+/**
+ * Extract both the raw project name and the validated cross-device canonical
+ * repository key from a session-like object, matching daemon
+ * `session-identity-resolver.ts` exactly (`local/` and `local:` keys are never
+ * treated as canonical cross-device repo keys).
+ */
+export function extractSessionOrgProjectKeys(session: {
+  project?: unknown;
+  projectName?: unknown;
+  contextNamespace?: { projectId?: unknown } | null;
+} | null | undefined): { projectKey?: string; canonicalProjectKey?: string } {
+  if (!session || typeof session !== 'object') return {};
+  const canonicalProjectKey = sessionIdentityCanonicalProjectKey({
+    contextNamespace: session.contextNamespace,
+  });
+  const explicitProjectName = typeof session.project === 'string' && session.project.trim()
+    ? session.project.trim()
+    : typeof session.projectName === 'string' && session.projectName.trim()
+      ? session.projectName.trim()
+      : '';
+  const projectKey = explicitProjectName
+    || (!canonicalProjectKey
+      ? sessionIdentityProjectKey({
+          contextNamespace: session.contextNamespace,
+          project: explicitProjectName || undefined,
+        })
+      : '');
+  return {
+    ...(projectKey ? { projectKey } : {}),
+    ...(canonicalProjectKey ? { canonicalProjectKey } : {}),
+  };
 }
 
 /**

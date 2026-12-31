@@ -27,6 +27,8 @@ import {
   SessionIdentityRefreshError,
 } from '../session-identity-refresh.js';
 import { FileBrowser, type FileBrowserPreviewState } from './file-browser-lazy.js';
+import { OrgIdentitySection } from './OrgIdentitySection.js';
+import { openOrgUnitsManager } from '../stores/org-units-modal-store.js';
 
 type Draft = { content: string; initial: string; revision: number; sourceFile: string; loaded: boolean };
 type IdentitySlot = SessionSettingIdentityScope | 'project_local';
@@ -48,7 +50,10 @@ const emptySlotNullableState = <T,>(): Record<IdentitySlot, T | null> => ({
 export function SessionIdentityTabs({
   serverId,
   sessionName,
+  parentSession,
   projectKey,
+  orgProjectKey,
+  orgCanonicalProjectKey,
   pairTaskId,
   ws,
   accountUserId,
@@ -56,11 +61,15 @@ export function SessionIdentityTabs({
   pendingSessionIdentity,
   onPendingSessionIdentityChange,
   onGuidedSetup,
+  onOpenOrgManager,
   disabled = false,
 }: {
   serverId: string;
   sessionName?: string;
+  parentSession?: string | null;
   projectKey?: string;
+  orgProjectKey?: string;
+  orgCanonicalProjectKey?: string;
   pairTaskId?: string;
   ws?: WsClient | null;
   accountUserId?: string | null;
@@ -68,6 +77,7 @@ export function SessionIdentityTabs({
   pendingSessionIdentity?: string;
   onPendingSessionIdentityChange?: (content: string, sourceFile: string) => void;
   onGuidedSetup?: () => void;
+  onOpenOrgManager?: (initialUnitId?: string | null) => void;
   disabled?: boolean;
 }) {
   const { t } = useTranslation();
@@ -697,6 +707,18 @@ export function SessionIdentityTabs({
   return (
     <div class="session-settings-field session-identity-tabs">
       <div class="session-settings-label">{t('session.identityTitle')}</div>
+      <OrgIdentitySection
+        serverId={serverId}
+        sessionName={sessionName}
+        parentSession={parentSession}
+        projectKey={orgProjectKey ?? projectKey}
+        canonicalProjectKey={orgProjectKey !== undefined || orgCanonicalProjectKey !== undefined
+          ? orgCanonicalProjectKey
+          : (isCanonicalProjectIdentityKey(resolvedScopeKeys.project) ? resolvedScopeKeys.project : undefined)}
+        accountUserId={accountUserId}
+        disabled={disabled || saving}
+        onOpenOrgManager={onOpenOrgManager ?? openOrgUnitsManager}
+      />
       {enabledScopes.length > 1 && (
         <div class="session-identity-tab-list" role="tablist">
           {enabledScopes.map((scope) => (

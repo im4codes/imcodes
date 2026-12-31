@@ -95,6 +95,7 @@ import {
 import { AGY_MODEL_IDS, CLAUDE_CODE_MODEL_IDS, CODEX_MODEL_IDS, CURSOR_HEADLESS_MODEL_IDS, DEFAULT_CLAUDE_CODE_MODEL_ID, mergeModelSuggestions } from '../../../src/shared/models/options.js';
 import { getKnownQwenModelOptions } from '@shared/qwen-models.js';
 import { SessionIdentityTabs } from './SessionIdentityTabs.js';
+import { useOrgUnitsModalState } from '../stores/org-units-modal-store.js';
 import { hasStarterPromptSender, useHasStarterPromptSender } from '../stores/starter-sender-store.js';
 import { dispatchSessionModelSwitch } from '../session-model-switch.js';
 import { useNonDeveloperMode } from '../hooks/useNonDeveloperMode.js';
@@ -123,6 +124,8 @@ interface Props {
   modelDisplay?: string | null;
   providerId?: string | null;
   projectKey?: string;
+  orgProjectKey?: string;
+  orgCanonicalProjectKey?: string;
   pairTaskId?: string;
   /**
    * Ordinary sub-sessions already loaded by the App's HTTP session APIs and
@@ -1185,6 +1188,8 @@ export function SessionSettingsDialog({
   requestedModel,
   modelDisplay,
   projectKey,
+  orgProjectKey,
+  orgCanonicalProjectKey,
   pairTaskId,
   peerAuditSessions = [],
   onAddPoolSession,
@@ -1522,11 +1527,14 @@ export function SessionSettingsDialog({
     };
   }, []);
 
+  const orgModalState = useOrgUnitsModalState();
+  const hasChildDialog = poolSessionDialogOpen || orgModalState.managerOpen || orgModalState.quickInitOpen;
+
   useEffect(() => {
     if (nonDeveloperMode && surface === 'supervision') return;
     const handleKeyDown = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape' || event.defaultPrevented) return;
-      if (poolSessionDialogOpen) return;
+      if (hasChildDialog) return;
       const overlays = document.querySelectorAll('.dialog-overlay');
       if (overlays.length > 0 && overlays[overlays.length - 1] !== overlayRef.current) return;
       event.preventDefault();
@@ -1535,7 +1543,7 @@ export function SessionSettingsDialog({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [nonDeveloperMode, onClose, poolSessionDialogOpen, surface]);
+  }, [hasChildDialog, nonDeveloperMode, onClose, surface]);
 
   useEffect(() => {
     setEditedExecutionPools((current) => (current?.scopeKey === defaultsScopeKey ? current : null));
@@ -2549,7 +2557,7 @@ export function SessionSettingsDialog({
   }, [globalDefaultsValid, isSupportedTransport]);
 
   const dialog = (
-    <div ref={overlayRef} class={`dialog-overlay session-settings-overlay${poolSessionDialogOpen ? ' has-child-dialog' : ''}`} onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+    <div ref={overlayRef} class={`dialog-overlay session-settings-overlay${hasChildDialog ? ' has-child-dialog' : ''}`} onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <div class="dialog session-settings-dialog">
         <div class="dialog-header session-settings-header">
           <span class="session-settings-title">
@@ -2633,7 +2641,10 @@ export function SessionSettingsDialog({
           <SessionIdentityTabs
             serverId={serverId}
             sessionName={sessionName}
+            parentSession={parentSession}
             projectKey={projectKey}
+            orgProjectKey={orgProjectKey}
+            orgCanonicalProjectKey={orgCanonicalProjectKey}
             pairTaskId={pairTaskId}
             ws={ws}
             disabled={saving}

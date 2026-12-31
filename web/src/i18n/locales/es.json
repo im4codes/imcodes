@@ -8690,5 +8690,243 @@
     "error_session_required": "Selecciona una sesión de IA destino.",
     "error_prompt_required": "Introduce el mensaje a enviar al activarse.",
     "error_cooldown_invalid": "El enfriamiento debe estar entre {{min}} y {{max}} minutos."
+  },
+  "orgUnits": {
+    "kind": {
+      "group": "Grupo",
+      "subsidiary": "Filial",
+      "division": "División",
+      "department": "Departamento",
+      "team": "Equipo",
+      "custom": "Personalizado"
+    },
+    "bindingType": {
+      "project": "Proyecto",
+      "session": "Sesión"
+    },
+    "sidebar": {
+      "groupByOrg": "Agrupar sesiones por árbol organizativo",
+      "groupShort": "Árbol Org",
+      "manageShort": "Org",
+      "ungrouped": "Sin agrupar"
+    },
+    "identity": {
+      "chainTitle": "Herencia organizativa (5 niveles)",
+      "manageOrg": "Gestionar Org",
+      "inheritedFromParent": "Hereda la unidad organizativa de la sesión principal (solo lectura).",
+      "subSessionReadOnly": "Las subsesiones heredan la vinculación de su sesión principal.",
+      "bindSelectAria": "Asignar unidad organizativa",
+      "unboundOption": "Sin unidad organizativa",
+      "noUnitsYet": "Aún no hay unidades organizativas.",
+      "scopeLabel": "Ámbito de vinculación",
+      "scopeSession": "Esta sesión",
+      "scopeProject": "Todo el proyecto",
+      "inheritedFromProject": "Heredado de la vinculación del proyecto: {{name}}"
+    },
+    "manager": {
+      "title": "Unidades organizativas",
+      "treeAria": "Árbol de unidades organizativas",
+      "quickInit": "Configuración rápida",
+      "refresh": "Actualizar",
+      "addRoot": "+ Raíz",
+      "addChild": "+ Hija",
+      "loading": "Cargando unidades organizativas…",
+      "empty": "Sin unidades aún. Cree una raíz o use Configuración rápida.",
+      "selectOrCreate": "Seleccione una unidad para editar o cree una nueva.",
+      "inheritancePreview": "Vista previa de herencia efectiva",
+      "nameLabel": "Nombre",
+      "namePlaceholder": "Nombre de la unidad",
+      "kindLabel": "Tipo",
+      "parentLabel": "Unidad superior",
+      "rootParent": "Nivel superior (Raíz)",
+      "headSessionLabel": "Sesión principal responsable (opcional)",
+      "noHeadSession": "Ninguna",
+      "identityLabel": "Instrucciones de identidad",
+      "identityPlaceholder": "Contexto y reglas compartidas heredadas por unidades, proyectos y sesiones descendientes…",
+      "identityCount": "{{count}} / {{limit}}",
+      "createButton": "Crear unidad",
+      "saveButton": "Guardar cambios",
+      "clearIdentity": "Limpiar identidad",
+      "deleteButton": "Eliminar",
+      "deleteConfirmTitle": "¿Eliminar \"{{name}}\"?",
+      "deleteModeReparent": "Mover unidades hijas al nivel superior",
+      "deleteModeCascade": "Eliminar esta unidad y todas sus descendientes",
+      "deleteConfirmButton": "Confirmar eliminación",
+      "bindingsTitle": "Proyectos y sesiones vinculados",
+      "bindingsEmpty": "No hay proyectos ni sesiones vinculados a esta unidad.",
+      "unbindButton": "Desvincular",
+      "bindButton": "Vincular",
+      "selectProjectPlaceholder": "Seleccionar proyecto…",
+      "selectSessionPlaceholder": "Seleccionar sesión principal…",
+      "projectKeyPlaceholder": "Clave de proyecto",
+      "sessionKeyPlaceholder": "serverId:sessionName"
+    },
+    "wizard": {
+      "title": "Configuración rápida de organización",
+      "stepStructure": "1. Estructura",
+      "stepWorkspace": "2. Espacios",
+      "stepExecute": "3. Inicializar",
+      "blueprintLabel": "Elegir plantilla de estructura",
+      "nodesTitle": "Unidades e identidades iniciales",
+      "addNode": "+ Añadir unidad",
+      "removeNode": "Quitar",
+      "defaultNewUnitName": "Unidad {{index}}",
+      "identityPlaceholder": "Opcional: instrucciones iniciales de identidad…",
+      "spawnMainSession": "Crear sesión principal dedicada",
+      "serverLabel": "Servidor de destino",
+      "offlineTag": "sin conexión",
+      "serverOffline": "El servidor de destino no está conectado",
+      "agentTypeLabel": "Tipo de agente predeterminado",
+      "baseDirLabel": "Directorio base (opcional)",
+      "baseDirPlaceholder": "Vacío para usar el directorio predeterminado",
+      "modelLabel": "Modelo predeterminado (opcional)",
+      "modelPlaceholder": "Usar predeterminado del agente",
+      "workspacePreviewLabel": "Vista previa de directorios",
+      "status": {
+        "pending": "Pendiente",
+        "creating": "Creando…",
+        "done": "Listo",
+        "error": "Error"
+      },
+      "retryNode": "Reintentar",
+      "retryBatch": "Reintentar estructura",
+      "back": "Atrás",
+      "next": "Siguiente",
+      "execute": "Inicializar",
+      "done": "Listo"
+    },
+    "notice": {
+      "created": "Unidad organizativa creada.",
+      "saved": "Cambios guardados.",
+      "identityCleared": "Identidad limpiada.",
+      "deleted": "Unidad organizativa eliminada.",
+      "bindingAdded": "Vinculación guardada.",
+      "bindingRemoved": "Vinculación eliminada."
+    },
+    "errors": {
+      "generic": "La operación falló. Inténtelo de nuevo.",
+      "org_unit_name_required": "El nombre de la unidad es obligatorio.",
+      "org_unit_name_too_long": "El nombre de la unidad es demasiado largo.",
+      "org_unit_name_invalid": "El nombre contiene caracteres no válidos.",
+      "org_unit_identity_too_large": "La identidad supera {{limit}} caracteres.",
+      "org_unit_invalid_request": "Solicitud de unidad organizativa no válida.",
+      "org_unit_not_found": "Unidad organizativa no encontrada.",
+      "org_unit_parent_not_found": "Unidad organizativa superior no encontrada.",
+      "org_unit_cycle": "No se puede mover una unidad organizativa debajo de sí misma o de un descendiente.",
+      "org_unit_max_depth": "La jerarquía organizativa no puede superar los {{limit}} niveles.",
+      "org_unit_max_count": "Se alcanzó el límite de unidades organizativas ({{limit}}).",
+      "org_unit_kind_invalid": "Tipo de unidad organizativa no válido.",
+      "org_unit_icon_invalid": "Icono de unidad organizativa no válido.",
+      "org_unit_identity_invalid": "El contenido de identidad contiene caracteres no válidos.",
+      "org_unit_binding_invalid": "Objetivo de vinculación no válido.",
+      "org_unit_batch_empty": "Agrega al menos una unidad organizativa antes de inicializar.",
+      "org_unit_batch_duplicate_ref": "Referencia de unidad duplicada en la plantilla.",
+      "org_unit_batch_parent_missing": "Una unidad hace referencia a un padre inexistente en la plantilla.",
+      "org_unit_batch_cycle": "La plantilla contiene una jerarquía circular.",
+      "org_unit_forbidden": "No tienes permiso para modificar las unidades organizativas.",
+      "server_offline": "El servidor de destino está desconectado.",
+      "server_no_connection": "No hay conexión activa con el servidor seleccionado. Cambia a ese servidor primero.",
+      "project_required": "El nombre del proyecto es obligatorio.",
+      "dir_required": "El directorio de trabajo es obligatorio.",
+      "agent_required": "Se requiere un tipo de agente.",
+      "timeout": "Tiempo de espera agotado al iniciar la sesión.",
+      "start_failed": "No se pudo iniciar la sesión.",
+      "project_name_conflict": "Otra sesión activa con este nombre de proyecto usa un directorio diferente.",
+      "ws_send_failed": "No se pudo enviar el comando de inicio de sesión."
+    },
+    "blueprints": {
+      "flatDepartments": {
+        "title": "Departamentos planos",
+        "description": "Una organización raíz con Ingeniería, Producto y Operaciones.",
+        "nodes": {
+          "root": {
+            "name": "Organización",
+            "identity": "Objetivos compartidos, estándares de calidad y coordinación."
+          },
+          "engineering": {
+            "name": "Ingeniería",
+            "identity": "Guías de arquitectura, implementación, pruebas y fiabilidad."
+          },
+          "product": {
+            "name": "Producto",
+            "identity": "Claridad de requisitos, priorización y criterios de aceptación."
+          },
+          "operations": {
+            "name": "Operaciones",
+            "identity": "Estabilidad de despliegue, observabilidad y respuesta a incidentes."
+          }
+        }
+      },
+      "twoTierSubsidiary": {
+        "title": "Grupo y filiales",
+        "description": "Grupo raíz con dos filiales y departamentos anidados.",
+        "nodes": {
+          "group": {
+            "name": "Grupo",
+            "identity": "Estándares superiores, seguridad base y gobernanza transversal."
+          },
+          "subsidiaryA": {
+            "name": "Filial A",
+            "identity": "Convenciones compartidas de producto e ingeniería para Filial A."
+          },
+          "subAEng": {
+            "name": "Ingeniería",
+            "identity": "Estándares de compilación, revisión y pruebas de Filial A."
+          },
+          "subAOps": {
+            "name": "Operaciones",
+            "identity": "Convenciones de despliegue y mantenimiento de Filial A."
+          },
+          "subsidiaryB": {
+            "name": "Filial B",
+            "identity": "Convenciones de entrega y objetivos para Filial B."
+          },
+          "subBDelivery": {
+            "name": "Entrega",
+            "identity": "Seguimiento y verificación de entregas de Filial B."
+          }
+        }
+      },
+      "softwareDelivery": {
+        "title": "Entrega de software",
+        "description": "Divisiones, departamento backend, infraestructura, cliente y QA.",
+        "nodes": {
+          "org": {
+            "name": "Org. de ingeniería",
+            "identity": "Calidad técnica, seguridad de cambios y entregas claras."
+          },
+          "platformDiv": {
+            "name": "División Plataforma",
+            "identity": "APIs compartidas, esquemas y fiabilidad de servicios."
+          },
+          "backendDept": {
+            "name": "Depto. Backend",
+            "identity": "Migraciones seguras, límites de servicio y pruebas de contrato."
+          },
+          "infraTeam": {
+            "name": "Equipo Infra",
+            "identity": "CI/CD, automatización de despliegues, monitoreo y reversión."
+          },
+          "clientDiv": {
+            "name": "División Cliente",
+            "identity": "Accesibilidad, adaptabilidad, idiomas y rendimiento de UI."
+          },
+          "qaTeam": {
+            "name": "Equipo QA",
+            "identity": "Regresión, cobertura de bordes y verificación previa a publicación."
+          }
+        }
+      },
+      "blankCustom": {
+        "title": "Raíz en blanco",
+        "description": "Comience con una sola unidad raíz y construya su jerarquía.",
+        "nodes": {
+          "root": {
+            "name": "Organización raíz",
+            "identity": ""
+          }
+        }
+      }
+    }
   }
 }

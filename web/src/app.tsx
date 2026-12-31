@@ -340,6 +340,8 @@ import {
   useQuickData,
 } from './components/QuickInputPanel.js';
 import { NewSessionDialog } from './components/NewSessionDialog.js';
+import { extractSessionOrgProjectKeys } from '@shared/org-units.js';
+import { OrgUnitsModalsHost } from './components/OrgUnitsModalsHost.js';
 import { SubSessionBar, SUBSESSION_BAR_COLLAPSED_MIGRATION_KEY, SUBSESSION_BAR_COLLAPSED_STORAGE_KEY } from './components/SubSessionBar.js';
 import { SubSessionRenameDialog } from './components/SubSessionRenameDialog.js';
 import {
@@ -1970,6 +1972,26 @@ function settingsIdentityProjectKey(
   const parentName = sub?.parentSession ?? target.parentSession;
   const parent = parentName ? sessions.find((session) => session.name === parentName) : undefined;
   return (parent && sessionIdentityProjectKey(parent)) || undefined;
+}
+
+function settingsOrgProjectKeys(
+  target: { sessionName: string; subId?: string; parentSession?: string | null },
+  sessions: ReadonlyArray<{ name: string; project?: string; contextNamespace?: { projectId?: unknown } | null }>,
+  subSessions: ReadonlyArray<{ id: string; sessionName: string; parentSession?: string | null; contextNamespace?: { projectId?: unknown } | null }>,
+): { projectKey?: string; canonicalProjectKey?: string } {
+  const main = sessions.find((session) => session.name === target.sessionName);
+  if (main) return extractSessionOrgProjectKeys(main);
+  const sub = subSessions.find((candidate) => candidate.id === target.subId || candidate.sessionName === target.sessionName);
+  const parentName = sub?.parentSession ?? target.parentSession;
+  const parent = parentName ? sessions.find((session) => session.name === parentName) : undefined;
+  const subKeys = extractSessionOrgProjectKeys(sub);
+  const parentKeys = extractSessionOrgProjectKeys(parent);
+  const projectKey = subKeys.projectKey ?? parentKeys.projectKey;
+  const canonicalProjectKey = subKeys.canonicalProjectKey ?? parentKeys.canonicalProjectKey;
+  return {
+    ...(projectKey ? { projectKey } : {}),
+    ...(canonicalProjectKey ? { canonicalProjectKey } : {}),
+  };
 }
 
 /** Token-usage bars refresh at most this often; the newest value always wins. */
@@ -29202,6 +29224,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             {/* Session tree — hidden via the ⊞ list toggle above */}
             {!mobileHideTabBar && <SessionTree
               serverId={selectedServerId}
+              accountUserId={auth?.userId ?? null}
               sessions={visibleMainSessions}
               subSessions={mergedSubSessions}
               directSharedSubSessions={directSharedSubSessions}
@@ -30811,6 +30834,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               {/* Session tree — collapsible via sidebar toggle */}
               {selectedServerId && !mobileHideTabBar && <SessionTree
                 serverId={selectedServerId}
+                accountUserId={auth?.userId ?? null}
                 sessions={visibleMainSessions}
                 subSessions={mergedSubSessions}
                 directSharedSubSessions={directSharedSubSessions}
@@ -31869,6 +31893,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         />
       )}
 
+      <OrgUnitsModalsHost
+        accountUserId={auth?.userId ?? null}
+        selectedServerId={selectedServerId}
+        servers={servers}
+        sessions={sessions}
+        ws={boundRenderWs}
+        getServerWs={(serverId) => getCurrentBoundWs(serverId)}
+      />
+
       {shareDialogTarget && (
         <ShareSessionDialog
           target={shareDialogTarget}
@@ -32338,6 +32371,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         const settingsPaneKey = isMainSettingsTarget
           ? buildPaneSessionKey(selectedServerId, settingsTarget.sessionName, activeAggregateRelayUrl)
           : null;
+          const orgKeys = settingsOrgProjectKeys(settingsTarget, sessions, subSessions);
         return (
         <SessionSettingsDialog
           surface={settingsTarget.openIntent?.surface === 'supervision' ? 'supervision' : 'session'}
@@ -32359,6 +32393,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           modelDisplay={settingsTarget.modelDisplay}
           providerId={settingsTarget.providerId}
           projectKey={settingsIdentityProjectKey(settingsTarget, sessions, subSessions)}
+          orgProjectKey={orgKeys.projectKey}
+          orgCanonicalProjectKey={orgKeys.canonicalProjectKey}
           peerAuditSessions={peerAuditSettingsSessions}
           poolSessionDialogOpen={poolAddTarget != null}
           onAddPoolSession={canCreateSubSession ? (pool) => {

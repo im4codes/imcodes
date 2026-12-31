@@ -8690,5 +8690,243 @@
     "error_session_required": "请选择目标 AI 会话。",
     "error_prompt_required": "请输入触发时要发送的指令。",
     "error_cooldown_invalid": "冷却时间须在 {{min}} 到 {{max}} 分钟之间。"
+  },
+  "orgUnits": {
+    "kind": {
+      "group": "集团",
+      "subsidiary": "子公司",
+      "division": "事业部",
+      "department": "部门",
+      "team": "小组",
+      "custom": "自定义"
+    },
+    "bindingType": {
+      "project": "项目",
+      "session": "会话"
+    },
+    "sidebar": {
+      "groupByOrg": "按组织树分组显示会话",
+      "groupShort": "组织树",
+      "manageShort": "组织",
+      "ungrouped": "未分组"
+    },
+    "identity": {
+      "chainTitle": "组织继承链（五级身份）",
+      "manageOrg": "管理组织",
+      "inheritedFromParent": "继承自父级主会话的组织节点（只读）。",
+      "subSessionReadOnly": "子会话自动继承父级主会话的组织绑定。",
+      "bindSelectAria": "绑定组织节点",
+      "unboundOption": "未绑定组织节点",
+      "noUnitsYet": "暂未创建组织节点。",
+      "scopeLabel": "绑定范围",
+      "scopeSession": "仅当前会话",
+      "scopeProject": "整个项目",
+      "inheritedFromProject": "继承自项目绑定：{{name}}"
+    },
+    "manager": {
+      "title": "组织节点管理",
+      "treeAria": "组织树",
+      "quickInit": "一键初始化",
+      "refresh": "刷新",
+      "addRoot": "+ 根节点",
+      "addChild": "+ 子节点",
+      "loading": "正在加载组织树…",
+      "empty": "暂无组织节点，可新建根节点或使用一键初始化。",
+      "selectOrCreate": "请选择一个节点进行编辑，或创建新节点。",
+      "inheritancePreview": "实际继承链预览",
+      "nameLabel": "名称",
+      "namePlaceholder": "节点名称",
+      "kindLabel": "类型",
+      "parentLabel": "上级节点",
+      "rootParent": "顶级（根节点）",
+      "headSessionLabel": "负责人主会话（可选）",
+      "noHeadSession": "无",
+      "identityLabel": "节点身份说明",
+      "identityPlaceholder": "将被所有下级节点、项目与会话继承的通用规范与背景…",
+      "identityCount": "{{count}} / {{limit}}",
+      "createButton": "创建节点",
+      "saveButton": "保存修改",
+      "clearIdentity": "清空身份",
+      "deleteButton": "删除",
+      "deleteConfirmTitle": "确认删除「{{name}}」？",
+      "deleteModeReparent": "将直属子节点上移至上级节点",
+      "deleteModeCascade": "同时删除此节点及全部子节点",
+      "deleteConfirmButton": "确认删除",
+      "bindingsTitle": "已绑定项目与会话",
+      "bindingsEmpty": "暂无绑定到此节点的项目或会话。",
+      "unbindButton": "解绑",
+      "bindButton": "绑定",
+      "selectProjectPlaceholder": "选择项目…",
+      "selectSessionPlaceholder": "选择主会话…",
+      "projectKeyPlaceholder": "项目标识",
+      "sessionKeyPlaceholder": "serverId:sessionName"
+    },
+    "wizard": {
+      "title": "一键初始化组织结构",
+      "stepStructure": "1. 结构与身份",
+      "stepWorkspace": "2. 工作区默认项",
+      "stepExecute": "3. 执行创建",
+      "blueprintLabel": "选择组织结构模板",
+      "nodesTitle": "节点与初始身份",
+      "addNode": "+ 添加节点",
+      "removeNode": "移除",
+      "defaultNewUnitName": "节点 {{index}}",
+      "identityPlaceholder": "可选：此节点的初始身份说明…",
+      "spawnMainSession": "同时创建专属主会话",
+      "serverLabel": "目标服务器",
+      "offlineTag": "离线",
+      "serverOffline": "目标服务器当前未连接",
+      "agentTypeLabel": "默认智能体类型",
+      "baseDirLabel": "工作区根目录（可选）",
+      "baseDirPlaceholder": "留空使用默认项目目录",
+      "modelLabel": "默认模型（可选）",
+      "modelPlaceholder": "使用智能体默认模型",
+      "workspacePreviewLabel": "工作区目录预览",
+      "status": {
+        "pending": "待创建",
+        "creating": "创建中…",
+        "done": "已完成",
+        "error": "失败"
+      },
+      "retryNode": "重试",
+      "retryBatch": "重试结构创建",
+      "back": "上一步",
+      "next": "下一步",
+      "execute": "开始初始化",
+      "done": "完成"
+    },
+    "notice": {
+      "created": "已创建组织节点。",
+      "saved": "已保存修改。",
+      "identityCleared": "已清空节点身份。",
+      "deleted": "已删除组织节点。",
+      "bindingAdded": "绑定已保存。",
+      "bindingRemoved": "已解除绑定。"
+    },
+    "errors": {
+      "generic": "操作失败，请重试。",
+      "org_unit_name_required": "节点名称不能为空。",
+      "org_unit_name_too_long": "节点名称过长。",
+      "org_unit_name_invalid": "节点名称包含无效字符。",
+      "org_unit_identity_too_large": "身份内容超出 {{limit}} 字符上限。",
+      "org_unit_invalid_request": "组织单元请求参数无效。",
+      "org_unit_not_found": "未找到对应的组织单元。",
+      "org_unit_parent_not_found": "未找到指定的上级组织单元。",
+      "org_unit_cycle": "不能将组织单元移动到自身或其下级节点下。",
+      "org_unit_max_depth": "组织层级不能超过 {{limit}} 层。",
+      "org_unit_max_count": "已达到组织单元数量上限（{{limit}} 个）。",
+      "org_unit_kind_invalid": "组织单元类型无效。",
+      "org_unit_icon_invalid": "组织单元图标无效。",
+      "org_unit_identity_invalid": "身份内容包含无效字符。",
+      "org_unit_binding_invalid": "绑定目标无效。",
+      "org_unit_batch_empty": "初始化前请至少添加一个组织单元。",
+      "org_unit_batch_duplicate_ref": "初始化蓝图中存在重复的节点引用。",
+      "org_unit_batch_parent_missing": "初始化蓝图中有节点引用了不存在的上级。",
+      "org_unit_batch_cycle": "初始化蓝图中存在循环层级。",
+      "org_unit_forbidden": "没有权限修改组织单元。",
+      "server_offline": "目标服务器当前离线。",
+      "server_no_connection": "当前未连接到所选服务器，请先切换到该服务器后再执行。",
+      "project_required": "项目名称不能为空。",
+      "dir_required": "工作目录不能为空。",
+      "agent_required": "请选择智能体类型。",
+      "timeout": "等待会话启动超时，重试时会先检查是否已启动。",
+      "start_failed": "会话启动失败。",
+      "project_name_conflict": "已存在同名活跃会话且使用不同目录，无法自动关联。",
+      "ws_send_failed": "发送会话启动指令失败。"
+    },
+    "blueprints": {
+      "flatDepartments": {
+        "title": "扁平部门制",
+        "description": "一个根组织，下设研发、产品与运维三个部门。",
+        "nodes": {
+          "root": {
+            "name": "总组织",
+            "identity": "跨部门共享的目标、质量标准与协作规则。"
+          },
+          "engineering": {
+            "name": "研发部",
+            "identity": "架构设计、代码实现、测试覆盖与可靠性规范。"
+          },
+          "product": {
+            "name": "产品部",
+            "identity": "需求清晰度、优先级判断与验收标准规范。"
+          },
+          "operations": {
+            "name": "运维部",
+            "identity": "发布稳定性、可观测性与故障响应规范。"
+          }
+        }
+      },
+      "twoTierSubsidiary": {
+        "title": "集团与子公司",
+        "description": "总集团下设多家子公司，子公司内再嵌套职能部门。",
+        "nodes": {
+          "group": {
+            "name": "总集团",
+            "identity": "全集团统一规范、安全基线与跨子公司治理规则。"
+          },
+          "subsidiaryA": {
+            "name": "子公司 A",
+            "identity": "子公司 A 的通用产品与工程协作规范。"
+          },
+          "subAEng": {
+            "name": "技术研发部",
+            "identity": "子公司 A 研发构建、评审与测试规范。"
+          },
+          "subAOps": {
+            "name": "运维部",
+            "identity": "子公司 A 的发布与运行维护规范。"
+          },
+          "subsidiaryB": {
+            "name": "子公司 B",
+            "identity": "子公司 B 的通用交付规范与目标。"
+          },
+          "subBDelivery": {
+            "name": "交付部",
+            "identity": "子公司 B 交付跟踪与验收标准。"
+          }
+        }
+      },
+      "softwareDelivery": {
+        "title": "软件交付组织",
+        "description": "包含事业部、后端部门、基础架构组、客户端事业部与测试组。",
+        "nodes": {
+          "org": {
+            "name": "工程组织",
+            "identity": "工程质量、变更安全与清晰交接规范。"
+          },
+          "platformDiv": {
+            "name": "平台事业部",
+            "identity": "共享接口、数据模型与服务稳定性标准。"
+          },
+          "backendDept": {
+            "name": "后端部门",
+            "identity": "数据库迁移安全、服务边界与契约测试规范。"
+          },
+          "infraTeam": {
+            "name": "基础架构组",
+            "identity": "CI/CD、部署自动化、监控与回滚纪律。"
+          },
+          "clientDiv": {
+            "name": "客户端事业部",
+            "identity": "界面无障碍、响应式适配、多语言与性能标准。"
+          },
+          "qaTeam": {
+            "name": "测试组",
+            "identity": "回归验证、边界场景覆盖与发布就绪检查。"
+          }
+        }
+      },
+      "blankCustom": {
+        "title": "空白根节点",
+        "description": "从单个根节点开始自由构建层级。",
+        "nodes": {
+          "root": {
+            "name": "根组织",
+            "identity": ""
+          }
+        }
+      }
+    }
   }
 }

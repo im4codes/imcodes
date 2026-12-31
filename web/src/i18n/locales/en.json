@@ -8690,5 +8690,243 @@
     "error_session_required": "Select a target AI session.",
     "error_prompt_required": "Enter the message to send when triggered.",
     "error_cooldown_invalid": "Cooldown must be between {{min}} and {{max}} minutes."
+  },
+  "orgUnits": {
+    "kind": {
+      "group": "Group",
+      "subsidiary": "Subsidiary",
+      "division": "Division",
+      "department": "Department",
+      "team": "Team",
+      "custom": "Custom"
+    },
+    "bindingType": {
+      "project": "Project",
+      "session": "Session"
+    },
+    "sidebar": {
+      "groupByOrg": "Group sessions by organization tree",
+      "groupShort": "Org Tree",
+      "manageShort": "Org",
+      "ungrouped": "Ungrouped"
+    },
+    "identity": {
+      "chainTitle": "Organization Inheritance (5-level)",
+      "manageOrg": "Manage Org",
+      "inheritedFromParent": "Inherits organization unit from its parent main session (read-only).",
+      "subSessionReadOnly": "Sub-sessions inherit organization bindings from their parent main session.",
+      "bindSelectAria": "Assign organization unit",
+      "unboundOption": "No organization unit",
+      "noUnitsYet": "No organization units created yet.",
+      "scopeLabel": "Binding scope",
+      "scopeSession": "This session",
+      "scopeProject": "Entire project",
+      "inheritedFromProject": "Inherited from project binding: {{name}}"
+    },
+    "manager": {
+      "title": "Organization Units",
+      "treeAria": "Organization unit tree",
+      "quickInit": "Quick Setup",
+      "refresh": "Refresh",
+      "addRoot": "+ Root",
+      "addChild": "+ Child",
+      "loading": "Loading organization units…",
+      "empty": "No organization units yet. Add a root unit or use Quick Setup.",
+      "selectOrCreate": "Select a unit to edit or create a new unit.",
+      "inheritancePreview": "Effective Inheritance Preview",
+      "nameLabel": "Name",
+      "namePlaceholder": "Unit name",
+      "kindLabel": "Type",
+      "parentLabel": "Parent Unit",
+      "rootParent": "Top level (Root)",
+      "headSessionLabel": "Head Main Session (optional)",
+      "noHeadSession": "None",
+      "identityLabel": "Unit Identity Instructions",
+      "identityPlaceholder": "Shared context and rules inherited by all descendant units, projects, and sessions…",
+      "identityCount": "{{count}} / {{limit}}",
+      "createButton": "Create Unit",
+      "saveButton": "Save Changes",
+      "clearIdentity": "Clear Identity",
+      "deleteButton": "Delete",
+      "deleteConfirmTitle": "Delete \"{{name}}\"?",
+      "deleteModeReparent": "Move direct child units up to parent",
+      "deleteModeCascade": "Delete this unit and all descendant units",
+      "deleteConfirmButton": "Confirm Delete",
+      "bindingsTitle": "Bound Projects & Sessions",
+      "bindingsEmpty": "No projects or sessions bound to this unit.",
+      "unbindButton": "Unbind",
+      "bindButton": "Bind",
+      "selectProjectPlaceholder": "Select project…",
+      "selectSessionPlaceholder": "Select main session…",
+      "projectKeyPlaceholder": "Project key",
+      "sessionKeyPlaceholder": "serverId:sessionName"
+    },
+    "wizard": {
+      "title": "Quick Organization Setup",
+      "stepStructure": "1. Structure",
+      "stepWorkspace": "2. Workspaces",
+      "stepExecute": "3. Initialize",
+      "blueprintLabel": "Choose structure blueprint",
+      "nodesTitle": "Units & Starter Identities",
+      "addNode": "+ Add Unit",
+      "removeNode": "Remove",
+      "defaultNewUnitName": "Unit {{index}}",
+      "identityPlaceholder": "Optional starter identity instructions for this unit…",
+      "spawnMainSession": "Create dedicated main session",
+      "serverLabel": "Target Server",
+      "offlineTag": "offline",
+      "serverOffline": "Target server is not connected",
+      "agentTypeLabel": "Default Agent Type",
+      "baseDirLabel": "Base Workspace Directory (optional)",
+      "baseDirPlaceholder": "Leave empty for default projects directory",
+      "modelLabel": "Default Model (optional)",
+      "modelPlaceholder": "Use agent default",
+      "workspacePreviewLabel": "Workspace Directories Preview",
+      "status": {
+        "pending": "Pending",
+        "creating": "Creating…",
+        "done": "Done",
+        "error": "Failed"
+      },
+      "retryNode": "Retry",
+      "retryBatch": "Retry Structure",
+      "back": "Back",
+      "next": "Next",
+      "execute": "Initialize",
+      "done": "Done"
+    },
+    "notice": {
+      "created": "Organization unit created.",
+      "saved": "Changes saved.",
+      "identityCleared": "Unit identity cleared.",
+      "deleted": "Organization unit deleted.",
+      "bindingAdded": "Binding saved.",
+      "bindingRemoved": "Binding removed."
+    },
+    "errors": {
+      "generic": "Operation failed. Please try again.",
+      "org_unit_name_required": "Unit name is required.",
+      "org_unit_name_too_long": "Unit name is too long.",
+      "org_unit_name_invalid": "Unit name contains invalid characters.",
+      "org_unit_identity_too_large": "Identity content exceeds {{limit}} characters.",
+      "org_unit_invalid_request": "Invalid organization unit request.",
+      "org_unit_not_found": "Organization unit not found.",
+      "org_unit_parent_not_found": "Parent organization unit not found.",
+      "org_unit_cycle": "An organization unit cannot be moved under itself or a descendant.",
+      "org_unit_max_depth": "Organization hierarchy cannot exceed {{limit}} levels.",
+      "org_unit_max_count": "Organization units limit ({{limit}}) reached.",
+      "org_unit_kind_invalid": "Invalid organization unit type.",
+      "org_unit_icon_invalid": "Invalid organization unit icon.",
+      "org_unit_identity_invalid": "Identity content contains invalid characters.",
+      "org_unit_binding_invalid": "Invalid binding target.",
+      "org_unit_batch_empty": "Add at least one organization unit before initializing.",
+      "org_unit_batch_duplicate_ref": "Duplicate unit reference in initialization blueprint.",
+      "org_unit_batch_parent_missing": "A unit references a missing parent in the blueprint.",
+      "org_unit_batch_cycle": "Initialization blueprint contains a circular hierarchy.",
+      "org_unit_forbidden": "You do not have permission to modify organization units.",
+      "server_offline": "Target server is offline.",
+      "server_no_connection": "No active connection to the selected server. Switch to that server first.",
+      "project_required": "Project name is required.",
+      "dir_required": "Workspace directory is required.",
+      "agent_required": "Agent type is required.",
+      "timeout": "Timed out waiting for session startup.",
+      "start_failed": "Failed to start session.",
+      "project_name_conflict": "Another active session with this project name uses a different directory.",
+      "ws_send_failed": "Failed to send session startup command."
+    },
+    "blueprints": {
+      "flatDepartments": {
+        "title": "Flat Departments",
+        "description": "One root organization with Engineering, Product, and Operations departments.",
+        "nodes": {
+          "root": {
+            "name": "Organization",
+            "identity": "Shared goals, quality standards, and coordination rules across all departments."
+          },
+          "engineering": {
+            "name": "Engineering",
+            "identity": "Architecture, implementation, testing, and technical reliability guidelines."
+          },
+          "product": {
+            "name": "Product",
+            "identity": "Requirements clarity, prioritization, and acceptance criteria guidelines."
+          },
+          "operations": {
+            "name": "Operations",
+            "identity": "Deployment stability, observability, and incident response guidelines."
+          }
+        }
+      },
+      "twoTierSubsidiary": {
+        "title": "Group & Subsidiaries",
+        "description": "Root group with two subsidiaries and nested departments underneath.",
+        "nodes": {
+          "group": {
+            "name": "Holding Group",
+            "identity": "Top-level shared standards, security baselines, and cross-unit governance."
+          },
+          "subsidiaryA": {
+            "name": "Subsidiary A",
+            "identity": "Shared product and engineering conventions for Subsidiary A."
+          },
+          "subAEng": {
+            "name": "Engineering",
+            "identity": "Build, code review, and test standards for Subsidiary A Engineering."
+          },
+          "subAOps": {
+            "name": "Operations",
+            "identity": "Release and runtime maintenance conventions for Subsidiary A."
+          },
+          "subsidiaryB": {
+            "name": "Subsidiary B",
+            "identity": "Shared delivery conventions and objectives for Subsidiary B."
+          },
+          "subBDelivery": {
+            "name": "Delivery",
+            "identity": "Execution tracking and verification standards for Subsidiary B Delivery."
+          }
+        }
+      },
+      "softwareDelivery": {
+        "title": "Software Delivery Org",
+        "description": "Divisions, backend department, infra team, client division, and QA team.",
+        "nodes": {
+          "org": {
+            "name": "Engineering Org",
+            "identity": "Engineering excellence, change safety, and clear handoffs."
+          },
+          "platformDiv": {
+            "name": "Platform Division",
+            "identity": "Shared APIs, data schemas, and service reliability standards."
+          },
+          "backendDept": {
+            "name": "Backend Department",
+            "identity": "Database migration safety, service boundaries, and contract testing."
+          },
+          "infraTeam": {
+            "name": "Infra Team",
+            "identity": "CI/CD, deployment automation, monitoring, and rollback discipline."
+          },
+          "clientDiv": {
+            "name": "Client Division",
+            "identity": "UI accessibility, responsiveness, localization, and performance standards."
+          },
+          "qaTeam": {
+            "name": "QA Team",
+            "identity": "Regression verification, edge-case coverage, and release readiness checks."
+          }
+        }
+      },
+      "blankCustom": {
+        "title": "Blank Root",
+        "description": "Start with a single root unit and build your own hierarchy.",
+        "nodes": {
+          "root": {
+            "name": "Root Organization",
+            "identity": ""
+          }
+        }
+      }
+    }
   }
 }

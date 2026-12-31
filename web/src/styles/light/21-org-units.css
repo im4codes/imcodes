@@ -1,0 +1,192 @@
+/* Light theme overrides for recursive Organization Unit Tree & Quick-Init Wizard */
+
+html[data-theme="light"] .org-modal-backdrop {
+  background: rgba(15, 23, 42, 0.38);
+}
+
+html[data-theme="light"] .org-modal-dialog {
+  background: #ffffff;
+  color: #0f172a;
+  border-color: rgba(100, 116, 139, 0.28);
+  box-shadow: 0 20px 50px rgba(15, 23, 42, 0.18);
+}
+
+html[data-theme="light"] .org-modal-header,
+html[data-theme="light"] .org-modal-footer,
+html[data-theme="light"] .org-manager-sidebar-toolbar,
+html[data-theme="light"] .org-wizard-steps {
+  border-color: rgba(100, 116, 139, 0.2);
+}
+
+html[data-theme="light"] .org-manager-sidebar {
+  border-right-color: rgba(100, 116, 139, 0.2);
+  background: #f8fafc;
+}
+
+html[data-theme="light"] .org-modal-close {
+  color: #475569;
+}
+
+html[data-theme="light"] .org-modal-close:hover {
+  background: rgba(100, 116, 139, 0.14);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .org-tree-row:hover {
+  background: rgba(100, 116, 139, 0.1);
+}
+
+html[data-theme="light"] .org-tree-row.is-selected {
+  background: rgba(2, 132, 199, 0.12);
+  border-color: rgba(2, 132, 199, 0.4);
+}
+
+html[data-theme="light"] .org-kind-badge {
+  background: rgba(100, 116, 139, 0.14);
+  color: #334155;
+}
+
+html[data-theme="light"] .org-kind-badge--group {
+  background: rgba(79, 70, 229, 0.12);
+  color: #3730a3;
+}
+
+html[data-theme="light"] .org-kind-badge--subsidiary {
+  background: rgba(2, 132, 199, 0.12);
+  color: #075985;
+}
+
+html[data-theme="light"] .org-kind-badge--division {
+  background: rgba(14, 165, 233, 0.12);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .org-kind-badge--department {
+  background: rgba(5, 150, 105, 0.12);
+  color: #065f46;
+}
+
+html[data-theme="light"] .org-kind-badge--team {
+  background: rgba(217, 119, 6, 0.14);
+  color: #92400e;
+}
+
+html[data-theme="light"] .org-kind-badge--custom {
+  background: rgba(100, 116, 139, 0.14);
+  color: #334155;
+}
+
+html[data-theme="light"] .org-chain-preview,
+html[data-theme="light"] .org-section-card,
+html[data-theme="light"] .org-draft-node-card,
+html[data-theme="light"] .org-progress-row,
+html[data-theme="light"] .org-identity-section {
+  background: #f8fafc;
+  border-color: rgba(100, 116, 139, 0.22);
+}
+
+html[data-theme="light"] .org-chain-chip {
+  background: rgba(100, 116, 139, 0.14);
+  color: #1e293b;
+}
+
+html[data-theme="light"] .org-chain-chip.is-current {
+  background: rgba(2, 132, 199, 0.14);
+  color: #075985;
+}
+
+html[data-theme="light"] .org-binding-item {
+  background: rgba(100, 116, 139, 0.1);
+}
+
+html[data-theme="light"] .org-error-banner {
+  color: #b91c1c;
+  background: rgba(239, 68, 68, 0.08);
+  border-color: rgba(220, 38, 38, 0.35);
+}
+
+html[data-theme="light"] .org-info-banner {
+  color: #075985;
+  background: rgba(2, 132, 199, 0.08);
+  border-color: rgba(2, 132, 199, 0.3);
+}
+
+html[data-theme="light"] .org-blueprint-card {
+  background: #ffffff;
+  border-color: rgba(100, 116, 139, 0.24);
+}
+
+html[data-theme="light"] .org-blueprint-card.is-selected {
+  background: rgba(2, 132, 199, 0.08);
+  border-color: rgba(2, 132, 199, 0.72);
+}
+
+html[data-theme="light"] .org-wizard-step {
+  color: #475569;
+  background: rgba(100, 116, 139, 0.12);
+}
+
+html[data-theme="light"] .org-wizard-step.is-active {
+  color: #075985;
+  background: rgba(2, 132, 199, 0.16);
+}
+
+html[data-theme="light"] .org-wizard-step.is-done {
+  color: #065f46;
+  background: rgba(5, 150, 105, 0.14);
+}
+
+html[data-theme="light"] .org-progress-status {
+  background: rgba(100, 116, 139, 0.14);
+  color: #334155;
+}
+
+html[data-theme="light"] .org-progress-status.is-creating {
+  background: rgba(2, 132, 199, 0.14);
+  color: #075985;
+}
+
+html[data-theme="light"] .org-progress-status.is-done {
+  background: rgba(5, 150, 105, 0.14);
+  color: #065f46;
+}
+
+html[data-theme="light"] .org-progress-status.is-error {
+  background: rgba(239, 68, 68, 0.14);
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .session-tree-org-btn {
+  color: #475569;
+}
+
+html[data-theme="light"] .session-tree-org-btn:hover {
+  background: rgba(100, 116, 139, 0.14);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .session-tree-org-btn.is-active {
+  background: rgba(2, 132, 199, 0.14);
+  color: #075985;
+  border-color: rgba(2, 132, 199, 0.35);
+}
+
+html[data-theme="light"] .sidebar-org-folder-row {
+  color: #334155;
+}
+
+html[data-theme="light"] .sidebar-org-folder-row:hover {
+  background: rgba(100, 116, 139, 0.1);
+}
+
+html[data-theme="light"] .btn-danger {
+  background: rgba(239, 68, 68, 0.12);
+  color: #b91c1c;
+  border-color: rgba(220, 38, 38, 0.45);
+}
+
+@media (max-width: 720px) {
+  html[data-theme="light"] .org-manager-sidebar {
+    border-bottom-color: rgba(100, 116, 139, 0.2);
+  }
+}

@@ -20,6 +20,8 @@ import {
   handleMobileAssistantPendingWsMessage,
   syncNativePersonalAssistantDevice,
 } from './mobile-assistant-bridge.js';
+import { ORG_UNIT_WS } from '@shared/org-units.js';
+import { handleOrgUnitsWsChanged } from './stores/org-units-store.js';
 import { SUBSESSION_PIN_WIRE_MSG } from '@shared/subsession-pin.js';
 import type { TimelineEvent } from '../../src/shared/timeline/types.js';
 import { markPerfFrame } from './perf-render-debug.js';
@@ -449,6 +451,7 @@ export type ServerMessage =
   | { type: 'share.role_changed'; reason?: string; effectiveRole: ShareRole; target: ShareTarget }
   | MemoryMcpStatusResponseMessage
   | MobileAssistantCommandPendingWsMessage
+  | { type: typeof ORG_UNIT_WS.CHANGED; version?: number; updatedAt?: number }
   | MachineTerminalDaemonMessage;
 
 export type MachineTerminalEventHandler = (msg: MachineTerminalDaemonMessage) => void;
@@ -3778,6 +3781,16 @@ export class WsClient {
       if (isMobileAssistantCommandPendingWsMessage(msg)) {
         void handleMobileAssistantPendingWsMessage(msg);
       }
+      return;
+    }
+    if (msg.type === ORG_UNIT_WS.CHANGED) {
+      if (this.isExternalRelaySocket() || this.shareTarget !== null) {
+        return;
+      }
+      handleOrgUnitsWsChanged(msg, {
+        relayOrigin: null,
+        accountUserId: this.getAccountUserId(),
+      });
       return;
     }
     if (msg.type === TIMELINE_MESSAGES.EVENT) markPerfFrame(msg.event?.type ?? 'other');

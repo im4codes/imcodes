@@ -32,6 +32,9 @@ import { onExecutionCloneGroupReveal } from '../execution-clone-ui.js';
 import { resizeHandleHoverEvents } from './window-resize.js';
 import { ProAiSummaryBadge, ProPrestigeButton } from './ProBadge.js';
 import { openNativeProPaywall, openNativeProSettings } from '../pro-extension.js';
+import { useOrgUnitsSnapshot } from '../stores/org-units-store.js';
+import { openOrgUnitsManager } from '../stores/org-units-modal-store.js';
+import { OrgSidebarTreeView } from './OrgSidebarTreeView.js';
 
 interface Props {
   serverId?: string | null;
@@ -61,6 +64,10 @@ interface Props {
   onNewSession?: () => void;
   /** Open new sub-session dialog. */
   onNewSubSession?: () => void;
+  /** Optional override to open the org-units manager modal. */
+  onOpenOrgManager?: () => void;
+  /** Active account user ID for scoping org-units store. */
+  accountUserId?: string | null;
   /** When set (together with onResizeHeight), the tree renders as a fixed-height,
    *  bottom-resizable popup — the same drag-to-resize as the sidebar pinned panels. */
   height?: number;
@@ -224,6 +231,21 @@ function SessionNode({
 
 // ── Collapse state persistence ────────────────────────────────────────────────
 const LS_EXPANDED_KEY = 'rcc_tree_expanded';
+const LS_GROUP_BY_ORG_KEY = 'imcodes_sidebar_group_by_org';
+function loadGroupByOrg(serverId?: string | null): boolean {
+  try {
+    const key = serverId ? `${LS_GROUP_BY_ORG_KEY}:${serverId}` : LS_GROUP_BY_ORG_KEY;
+    return localStorage.getItem(key) === '1';
+  } catch {
+    return false;
+  }
+}
+function saveGroupByOrg(serverId: string | null | undefined, enabled: boolean): void {
+  try {
+    const key = serverId ? `${LS_GROUP_BY_ORG_KEY}:${serverId}` : LS_GROUP_BY_ORG_KEY;
+    localStorage.setItem(key, enabled ? '1' : '0');
+  } catch { /* ignore */ }
+}
 function expandedStorageKey(serverId?: string | null): string {
   return serverId ? `${LS_EXPANDED_KEY}:${serverId}` : LS_EXPANDED_KEY;
 }
@@ -262,10 +284,18 @@ function SessionTreeInner({
   onSelectSubSession,
   onNewSession,
   onNewSubSession,
+  onOpenOrgManager,
+  accountUserId,
   height,
   onResizeHeight,
 }: Props) {
   const { t } = useTranslation();
+  const orgUnitsState = useOrgUnitsSnapshot({ accountUserId });
+  const hasOrgUnits = orgUnitsState.units.length > 0;
+  const [groupByOrg, setGroupByOrg] = useState<boolean>(() => loadGroupByOrg(serverId));
+  useEffect(() => {
+    setGroupByOrg(loadGroupByOrg(serverId));
+  }, [serverId]);
   const [expanded, setExpanded] = useState<Set<string>>(() => loadExpanded(serverId));
   // Execution-clone groups default to COLLAPSED; this set tracks the ones the
   // user has explicitly EXPANDED (ephemeral — not persisted across reloads,
@@ -377,8 +407,40 @@ function SessionTreeInner({
             {allCollapsed ? '▸' : '▾'} {allCollapsed ? t('sidebar.expand_all', 'Expand all') : t('sidebar.collapse_all', 'Collapse all')}
           </button>
         )}
-        {(showProHeaderBtn || onNewSession) && (
+        {(showProHeaderBtn || onNewSession || hasOrgUnits || onOpenOrgManager) && (
           <div class="session-tree-header-actions">
+            {hasOrgUnits && (
+              <button
+                type="button"
+                class={`session-tree-org-btn${groupByOrg ? ' is-active' : ''}`}
+                data-testid="session-tree-group-by-org-btn"
+                aria-pressed={groupByOrg}
+                onClick={() => {
+                  setGroupByOrg((prev) => {
+                    const next = !prev;
+                    saveGroupByOrg(serverId, next);
+                    return next;
+                  });
+                }}
+                title={t('orgUnits.sidebar.groupByOrg')}
+              >
+                {t('orgUnits.sidebar.groupShort')}
+              </button>
+            )}
+            {(hasOrgUnits || onOpenOrgManager) && (
+              <button
+                type="button"
+                class="session-tree-org-btn"
+                data-testid="session-tree-org-manager-btn"
+                onClick={() => {
+                  if (onOpenOrgManager) onOpenOrgManager();
+                  else openOrgUnitsManager();
+                }}
+                title={t('orgUnits.manager.title')}
+              >
+                {t('orgUnits.sidebar.manageShort')}
+              </button>
+            )}
             {showProHeaderBtn && (
               <ProPrestigeButton
                 proUnlocked={proUnlocked}
@@ -429,9 +491,7 @@ function SessionTreeInner({
             />
           );
         };
-        return (
-          <>
-            {sessions.map((session) => {
+        const renderMainSessionItem = (session: SessionInfo) => {
               const sessionLabel = getSessionLabel(session);
               const isActive = session.name === activeSession;
               const isTransport = isTransportRuntime(session);
@@ -526,15 +586,33 @@ function SessionTreeInner({
                   })}
                 </div>
               );
-            })}
-            {directSubs.length > 0 && (
-              <div class="session-tree-direct-shared" role="group" data-testid="session-tree-direct-shared">
-                <div class="session-tree-direct-shared-header">
-                  {t('share.sharedWithMe.title', 'Collaborative sub-sessions')}
-                </div>
-                {directSubs.map((sub) => renderSubNode(sub))}
-              </div>
-            )}
+        };
+        const renderDirectSharedSection = () => (directSubs.length > 0 ? (
+          <div class="session-tree-direct-shared" role="group" data-testid="session-tree-direct-shared">
+            <div class="session-tree-direct-shared-header">
+              {t('share.sharedWithMe.title', 'Collaborative sub-sessions')}
+            </div>
+            {directSubs.map((sub) => renderSubNode(sub))}
+          </div>
+        ) : null);
+
+        if (hasOrgUnits && groupByOrg) {
+          return (
+            <OrgSidebarTreeView
+              serverId={serverId}
+              units={orgUnitsState.units}
+              bindings={orgUnitsState.bindings}
+              sessions={sessions}
+              renderSessionItem={renderMainSessionItem}
+              renderDirectShared={renderDirectSharedSection}
+            />
+          );
+        }
+
+        return (
+          <>
+            {sessions.map(renderMainSessionItem)}
+            {renderDirectSharedSection()}
           </>
         );
       })()}
