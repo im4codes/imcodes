@@ -275,6 +275,18 @@ export function RecentTopicsPanel({
         </button>
         {!snap.collapsed && (
           <div class="recent-topics-header-actions">
+            <label
+              class="recent-topics-summary-toggle"
+              title={t('recentTopics.showSummaryHint')}
+            >
+              <input
+                type="checkbox"
+                data-testid="recent-topics-summary-toggle"
+                checked={snap.showSummary}
+                onChange={(e) => setRecentTopicsShowSummary((e.currentTarget as HTMLInputElement).checked)}
+              />
+              <span>{t('recentTopics.showSummary')}</span>
+            </label>
             <button
               type="button"
               class="recent-topics-icon-btn"
@@ -349,18 +361,6 @@ export function RecentTopicsPanel({
                 </button>
               )}
             </div>
-            <label
-              class="recent-topics-summary-toggle"
-              title={t('recentTopics.showSummaryHint')}
-            >
-              <input
-                type="checkbox"
-                data-testid="recent-topics-summary-toggle"
-                checked={snap.showSummary}
-                onChange={(e) => setRecentTopicsShowSummary((e.currentTarget as HTMLInputElement).checked)}
-              />
-              <span>{t('recentTopics.showSummary')}</span>
-            </label>
           </div>
 
           <div class="recent-topics-body" style={{ height: `${resize.height}px` }}>

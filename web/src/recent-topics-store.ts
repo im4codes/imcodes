@@ -104,7 +104,7 @@ function emptyState(): RecentTopicsState {
     hasMore: false,
     loadingMore: false,
     panelOpen: loadInitialBool(STORAGE_KEY_OPEN, true),
-    collapsed: loadInitialBool(STORAGE_KEY_COLLAPSED, true),
+    collapsed: loadInitialBool(STORAGE_KEY_COLLAPSED, false),
     showSummary: loadInitialBool(STORAGE_KEY_SHOW_SUMMARY, false),
     height: loadInitialHeight(),
     loading: false,

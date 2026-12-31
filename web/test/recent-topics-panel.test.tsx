@@ -1140,4 +1140,56 @@ describe('RecentTopicsPanel & store', () => {
     }
     expect(darkCss).toContain('::-webkit-search-cancel-button');
   });
+
+  it('defaults panel to open and expanded without writing localStorage, while honoring explicit stored collapsed/closed flags', async () => {
+    localStorage.clear();
+    vi.resetModules();
+    const freshDefault = await import('../src/recent-topics-store.js');
+    expect(freshDefault.getRecentTopicsState().panelOpen).toBe(true);
+    expect(freshDefault.getRecentTopicsState().collapsed).toBe(false);
+    expect(localStorage.getItem('imcodes_recent_topics_collapsed')).toBeNull();
+    expect(localStorage.getItem('imcodes_recent_topics_open')).toBeNull();
+
+    localStorage.setItem('imcodes_recent_topics_collapsed', '1');
+    localStorage.setItem('imcodes_recent_topics_open', '0');
+    vi.resetModules();
+    const freshStored = await import('../src/recent-topics-store.js');
+    expect(freshStored.getRecentTopicsState().panelOpen).toBe(false);
+    expect(freshStored.getRecentTopicsState().collapsed).toBe(true);
+  });
+
+  it('renders summary toggle inside header actions directly before refresh button and hides it when collapsed', async () => {
+    fetchMock.mockResolvedValue({
+      items: [makeTopic()],
+      total: 1,
+      page: 1,
+      pageSize: 30,
+      totalPages: 1,
+      counts: { total: 1, pinned: 0, active: 1 },
+    });
+    const { container } = render(
+      <RecentTopicsPanel
+        authUserId="u1"
+        selectedServerId="srv-1"
+        activeSessionName="deck_cd_brain"
+        onJumpTopic={vi.fn()}
+        onQuoteTopic={vi.fn()}
+      />,
+    );
+
+    const headerActions = container.querySelector('.recent-topics-header-actions') as HTMLElement;
+    const controls = container.querySelector('.recent-topics-controls') as HTMLElement;
+    const summaryLabel = screen.getByTestId('recent-topics-summary-toggle').closest('label') as HTMLElement;
+    const refreshBtn = screen.getByTestId('recent-topics-refresh-btn');
+
+    expect(headerActions).toBeTruthy();
+    expect(headerActions.contains(summaryLabel)).toBe(true);
+    expect(headerActions.contains(refreshBtn)).toBe(true);
+    expect(controls.contains(summaryLabel)).toBe(false);
+    expect(summaryLabel.nextElementSibling).toBe(refreshBtn);
+
+    fireEvent.click(screen.getByTestId('recent-topics-collapse-btn'));
+    expect(container.querySelector('.recent-topics-header-actions')).toBeNull();
+    expect(screen.queryByTestId('recent-topics-summary-toggle')).toBeNull();
+  });
 });

@@ -63,7 +63,8 @@
 .recent-topics-header-actions {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  flex-shrink: 0;
+  gap: 6px;
 }
 
 .recent-topics-icon-btn {
@@ -99,8 +100,11 @@
 .recent-topics-summary-toggle {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  flex-shrink: 0;
+  gap: 4px;
   font-size: 11px;
+  line-height: 1;
+  white-space: nowrap;
   color: rgba(203, 213, 225, 0.8);
   cursor: pointer;
   user-select: none;
