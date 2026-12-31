@@ -326,22 +326,32 @@ export function PdfLocalPreview({
       }
 
       const maxWindow = Math.max(1, canvasCap);
-      const winStart = Math.max(1, firstVisible - PDF_FALLBACK_BUFFER_PAGES);
-      const winEnd = Math.min(numPages, lastVisible + PDF_FALLBACK_BUFFER_PAGES, winStart + maxWindow - 1);
+      const primaryPages: number[] = [];
+      for (let p = firstVisible; p <= lastVisible && primaryPages.length < maxWindow; p += 1) {
+        primaryPages.push(p);
+      }
+      let remaining = maxWindow - primaryPages.length;
+      const bufferPages: number[] = [];
+      for (let offset = 1; offset <= PDF_FALLBACK_BUFFER_PAGES && remaining > 0; offset += 1) {
+        const after = lastVisible + offset;
+        if (after <= numPages && remaining > 0) {
+          bufferPages.push(after);
+          remaining -= 1;
+        }
+        const before = firstVisible - offset;
+        if (before >= 1 && remaining > 0) {
+          bufferPages.push(before);
+          remaining -= 1;
+        }
+      }
 
       intersectingPages.clear();
       clearQueue();
-      const primaryPages: number[] = [];
-      const bufferPages: number[] = [];
-      for (let p = winStart; p <= winEnd; p += 1) {
+      // Keep only visible pages in intersectingPages so eviction drops buffer pages first.
+      for (const p of primaryPages) {
         intersectingPages.add(p);
-        if (p >= firstVisible && p <= lastVisible) {
-          primaryPages.push(p);
-        } else {
-          bufferPages.push(p);
-        }
       }
-      // Enqueue primary pages top-to-bottom before buffer pages so page 1 renders before page 2.
+      // Enqueue primary pages top-to-bottom before buffer pages so visible pages always render first.
       for (const p of primaryPages) enqueuePage(p, false);
       for (const p of bufferPages) enqueuePage(p, false);
       drainQueue(width, generation);

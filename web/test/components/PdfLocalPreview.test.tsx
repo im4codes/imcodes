@@ -436,40 +436,47 @@ describe('PdfLocalPreview', () => {
     expect(container.querySelectorAll('[data-pdf-page-number="1"] canvas')).toHaveLength(1);
   });
 
-  it('keeps initial viewport rendered without IntersectionObserver, scrolls to page 25, and recovers page 1 on scroll back', async () => {
-    vi.stubGlobal('IntersectionObserver', undefined as unknown as typeof IntersectionObserver);
-    installControllableResizeObserver(320, 600);
-    const mock = makeMockPdfDoc({ numPages: 25 });
-    pdfjsMocks.getDocument.mockReturnValue(mock.loadingTask);
+  it.each([18, 2, 1])(
+    'keeps initial viewport rendered without IntersectionObserver, scrolls to page 25, and recovers page 1 on scroll back (maxRenderedCanvases=%i)',
+    async (maxRenderedCanvases) => {
+      vi.stubGlobal('IntersectionObserver', undefined as unknown as typeof IntersectionObserver);
+      installControllableResizeObserver(320, 600);
+      const mock = makeMockPdfDoc({ numPages: 25 });
+      pdfjsMocks.getDocument.mockReturnValue(mock.loadingTask);
 
-    const { PdfLocalPreview } = await import('../../src/components/PdfLocalPreview.js');
-    const { container, getByTestId } = render(<PdfLocalPreview data={makePdfBuffer()} />);
+      const { PdfLocalPreview } = await import('../../src/components/PdfLocalPreview.js');
+      const { container, getByTestId } = render(
+        <PdfLocalPreview data={makePdfBuffer()} maxRenderedCanvases={maxRenderedCanvases} />,
+      );
 
-    // Initial viewport at scrollTop=0 MUST keep page 1 mounted (not evicted by scanning all 25 pages).
-    await waitFor(() => {
+      // Initial viewport at scrollTop=0 MUST keep page 1 mounted (not evicted by scanning all 25 pages).
+      await waitFor(() => {
+        expect(container.querySelector('[data-pdf-page-number="1"] canvas')).not.toBeNull();
+      });
+      await new Promise((r) => setTimeout(r, 30));
       expect(container.querySelector('[data-pdf-page-number="1"] canvas')).not.toBeNull();
-    });
-    await new Promise((r) => setTimeout(r, 30));
-    expect(container.querySelector('[data-pdf-page-number="1"] canvas')).not.toBeNull();
-    expect(container.querySelector('[data-pdf-page-number="25"] canvas')).toBeNull();
-    expect(container.querySelectorAll('[data-pdf-page-number]')).toHaveLength(25);
+      expect(container.querySelector('[data-pdf-page-number="25"] canvas')).toBeNull();
+      expect(container.querySelectorAll('[data-pdf-page-number]')).toHaveLength(25);
+      expect(container.querySelectorAll('canvas').length).toBeLessThanOrEqual(maxRenderedCanvases);
 
-    // Jump to bottom (page 25) -> renders page 25 within default cap.
-    const scroller = getByTestId('pdf-local-preview');
-    scroller.scrollTop = 24 * 456;
-    fireEvent.scroll(scroller);
-    await waitFor(() => {
-      expect(container.querySelector('[data-pdf-page-number="25"] canvas')).not.toBeNull();
-    });
-    expect(container.querySelectorAll('canvas').length).toBeLessThanOrEqual(18);
+      // Jump to bottom (page 25) -> visible page 25 renders even when buffer quota would otherwise fill maxRenderedCanvases.
+      const scroller = getByTestId('pdf-local-preview');
+      scroller.scrollTop = 24 * 456;
+      fireEvent.scroll(scroller);
+      await waitFor(() => {
+        expect(container.querySelector('[data-pdf-page-number="25"] canvas')).not.toBeNull();
+      });
+      expect(container.querySelectorAll('canvas').length).toBeLessThanOrEqual(maxRenderedCanvases);
 
-    // Scroll back to top -> page 1 recovers cleanly.
-    scroller.scrollTop = 0;
-    fireEvent.scroll(scroller);
-    await waitFor(() => {
-      expect(container.querySelector('[data-pdf-page-number="1"] canvas')).not.toBeNull();
-    });
-  });
+      // Scroll back to top -> page 1 recovers cleanly.
+      scroller.scrollTop = 0;
+      fireEvent.scroll(scroller);
+      await waitFor(() => {
+        expect(container.querySelector('[data-pdf-page-number="1"] canvas')).not.toBeNull();
+      });
+      expect(container.querySelectorAll('canvas').length).toBeLessThanOrEqual(maxRenderedCanvases);
+    },
+  );
 
   it('has all office_preview.pdf_* keys in exact parity across all 7 locales', () => {
     const localesDir = path.resolve(__dirname, '../../src/i18n/locales');
