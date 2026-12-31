@@ -2,7 +2,7 @@
 //!
 //! Uses `idevice`'s userspace software TCP/UDP tunnel (`CoreDeviceProxy` -> `jktcp` ->
 //! `RsdHandshake`) so NO TUN device, root privilege, WDA, or Python is required:
-//! - `ScreenCaptureServiceClient` (`com.apple.coredevice.screencaptureservice`): PNG screenshots.
+//! - `ScreenCaptureServiceClient` (`com.apple.coredevice.screencaptureservice`): JPEG-first screenshots with PNG fallback.
 //! - `DisplayServiceClient` (`com.apple.coredevice.displayservice`): lightweight media-stream
 //!   auth gate required by Apple's `dtuhidd` so synthetic HID events are accepted (RTP packets
 //!   received over the tunnel UDP socket are discarded immediately).
@@ -25,7 +25,7 @@ use crate::phone::orientation::{
     map_visual_norm_to_portrait_digitizer, norm_to_u16_digitizer, orientation_from_dimensions,
     ScreenOrientation,
 };
-use crate::phone::{parse_png_dimensions, ForegroundAppInfo};
+use crate::phone::{parse_image_dimensions, ForegroundAppInfo};
 use idevice::pairing_file::PairingFile;
 use idevice::provider::{IdeviceProvider, TcpProvider, UsbmuxdProvider};
 use idevice::remote_pairing::RpPairingFile;
@@ -605,6 +605,25 @@ struct CoreDeviceSession {
     cached_app_metadata: Option<IosAppMetadataCache>,
 }
 
+/// Request a screenshot preferring JPEG to shrink transfer and decode cost,
+/// falling back to PNG when the device rejects or returns an empty JPEG payload.
+async fn capture_jpeg_with_png_fallback<C, F>(ctx: &mut C, mut capture: F) -> Result<Vec<u8>, String>
+where
+    F: for<'a> FnMut(
+        &'a mut C,
+        ImageFormat,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, String>> + Send + 'a>>,
+{
+    match capture(ctx, ImageFormat::Jpeg).await {
+        Ok(bytes) if !bytes.is_empty() => Ok(bytes),
+        Ok(_) | Err(_) => match capture(ctx, ImageFormat::Png).await {
+            Ok(bytes) if !bytes.is_empty() => Ok(bytes),
+            Ok(_) => Err("ios_coredevice_screenshot_empty".to_string()),
+            Err(err) => Err(err),
+        },
+    }
+}
+
 impl CoreDeviceSession {
     async fn connect(transport: CoreDeviceTransport) -> Result<Self, String> {
         let endpoint_key = transport.endpoint_key();
@@ -692,10 +711,7 @@ impl CoreDeviceSession {
         Ok(Some(gate))
     }
 
-    async fn capture_screenshot(&mut self) -> Result<Vec<u8>, String> {
-        if !self.caps.has_screencapture {
-            return Err("ios_coredevice_screencapture_unavailable".to_string());
-        }
+    async fn take_screenshot_with_format(&mut self, format: ImageFormat) -> Result<Vec<u8>, String> {
         let stream = open_service_stream(&mut self.link, &self.handshake, SVC_SCREENCAPTURE).await?;
         let mut client = tokio::time::timeout(
             RSD_OP_TIMEOUT,
@@ -705,18 +721,31 @@ impl CoreDeviceSession {
         .map_err(|_| "ios_coredevice_screencapture_timeout".to_string())?
         .map_err(|e| format!("ios_coredevice_screencapture_connect_failed: {e}"))?;
 
-        let png = tokio::time::timeout(
+        let bytes = tokio::time::timeout(
             RSD_OP_TIMEOUT,
-            client.take_screenshot(None, ImageFormat::Png),
+            client.take_screenshot(None, format),
         )
         .await
         .map_err(|_| "ios_coredevice_screenshot_timeout".to_string())?
         .map_err(|e| format!("ios_coredevice_screenshot_failed: {e}"))?;
 
-        if png.is_empty() {
+        if bytes.is_empty() {
             return Err("ios_coredevice_screenshot_empty".to_string());
         }
-        if let Some((w, h)) = parse_png_dimensions(&png) {
+        Ok(bytes)
+    }
+
+    async fn capture_screenshot(&mut self) -> Result<Vec<u8>, String> {
+        if !self.caps.has_screencapture {
+            return Err("ios_coredevice_screencapture_unavailable".to_string());
+        }
+        // Prefer smaller JPEG frames to reduce USB/Wi-Fi transfer and decode overhead;
+        // fall back cleanly on a fresh stream to PNG when a device rejects or returns empty JPEG.
+        let image = capture_jpeg_with_png_fallback(self, |session, format| {
+            Box::pin(session.take_screenshot_with_format(format))
+        })
+        .await?;
+        if let Some((w, h)) = parse_image_dimensions(&image) {
             let now = Instant::now();
             match &mut self.cached_orientation {
                 Some(cache) => cache.record_png(w, h, now, ORIENTATION_CACHE_TTL),
@@ -731,7 +760,7 @@ impl CoreDeviceSession {
             }
         }
         self.touch();
-        Ok(png)
+        Ok(image)
     }
 
     async fn foreground_app(&mut self) -> Result<Option<ForegroundAppInfo>, String> {
@@ -802,8 +831,8 @@ impl CoreDeviceSession {
             }
         }
         if self.caps.has_screencapture {
-            if let Ok(png) = self.capture_screenshot().await {
-                if let Some((w, h)) = parse_png_dimensions(&png) {
+            if let Ok(image) = self.capture_screenshot().await {
+                if let Some((w, h)) = parse_image_dimensions(&image) {
                     return (
                         orientation_from_dimensions(w, h),
                         infer_ios_logical_portrait_size(w, h),
@@ -1178,10 +1207,10 @@ impl CoreDeviceSessionManager {
         self.last_orientations.lock().ok()?.get(udid).copied()
     }
 
-    /// Update the cached orientation from a screenshot PNG's dimensions when a fallback
-    /// backend (e.g. `devicectl`, `screenshotr`, or WDA) supplied the image.
-    pub fn record_orientation_from_png(&self, udid: &str, png: &[u8]) {
-        if let Some((w, h)) = parse_png_dimensions(png) {
+    /// Update the cached orientation from a screenshot image's dimensions (PNG or JPEG) when a
+    /// fallback backend (e.g. `devicectl`, `screenshotr`, or WDA) supplied the image.
+    pub fn record_orientation_from_png(&self, udid: &str, image: &[u8]) {
+        if let Some((w, h)) = parse_image_dimensions(image) {
             let inferred = orientation_from_dimensions(w, h);
             if let Ok(mut map) = self.last_orientations.lock() {
                 let next = match map.get(udid).copied() {
@@ -1271,7 +1300,7 @@ impl CoreDeviceSessionManager {
             .unwrap_or_default()
     }
 
-    /// Capture a PNG screenshot over CoreDevice `ScreenCaptureServiceClient`, reconnecting once on error.
+    /// Capture a screenshot (JPEG-first with PNG fallback) over CoreDevice `ScreenCaptureServiceClient`, reconnecting once on error.
     pub async fn capture_screenshot(
         &self,
         udid: String,

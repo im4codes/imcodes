@@ -327,3 +327,74 @@ async fn ephemeral_auth_gate_shuts_down_unconditionally_on_ok_and_err() {
     assert_eq!(none_res.unwrap(), 7);
     assert_eq!(stops.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test]
+async fn capture_prefers_jpeg_and_falls_back_to_png_on_error_or_empty() {
+    let mut calls = Vec::<ImageFormat>::new();
+    let ok_jpeg = capture_jpeg_with_png_fallback(&mut calls, |c, fmt| {
+        c.push(fmt);
+        Box::pin(async move {
+            assert_eq!(fmt, ImageFormat::Jpeg);
+            Ok(vec![0xFF, 0xD8, 0xFF, 0xD9])
+        })
+    })
+    .await
+    .expect("jpeg succeeds");
+    assert_eq!(ok_jpeg, vec![0xFF, 0xD8, 0xFF, 0xD9]);
+    assert_eq!(calls, vec![ImageFormat::Jpeg]);
+
+    let mut err_calls = Vec::<ImageFormat>::new();
+    let fallback_on_err = capture_jpeg_with_png_fallback(&mut err_calls, |c, fmt| {
+        c.push(fmt);
+        Box::pin(async move {
+            match fmt {
+                ImageFormat::Jpeg => Err("jpeg_unsupported".to_string()),
+                ImageFormat::Png => Ok(b"\x89PNG\r\n\x1a\n".to_vec()),
+            }
+        })
+    })
+    .await
+    .expect("png fallback succeeds after jpeg error");
+    assert_eq!(fallback_on_err, b"\x89PNG\r\n\x1a\n");
+    assert_eq!(err_calls, vec![ImageFormat::Jpeg, ImageFormat::Png]);
+
+    let mut empty_calls = Vec::<ImageFormat>::new();
+    let fallback_on_empty = capture_jpeg_with_png_fallback(&mut empty_calls, |c, fmt| {
+        c.push(fmt);
+        Box::pin(async move {
+            match fmt {
+                ImageFormat::Jpeg => Ok(Vec::new()),
+                ImageFormat::Png => Ok(b"\x89PNG\r\n\x1a\n".to_vec()),
+            }
+        })
+    })
+    .await
+    .expect("png fallback succeeds after empty jpeg");
+    assert_eq!(fallback_on_empty, b"\x89PNG\r\n\x1a\n");
+    assert_eq!(empty_calls, vec![ImageFormat::Jpeg, ImageFormat::Png]);
+
+    let mut both_empty = Vec::<ImageFormat>::new();
+    let empty_err = capture_jpeg_with_png_fallback(&mut both_empty, |c, fmt| {
+        c.push(fmt);
+        Box::pin(async move { Ok(Vec::new()) })
+    })
+    .await
+    .expect_err("both empty fails cleanly");
+    assert_eq!(empty_err, "ios_coredevice_screenshot_empty");
+    assert_eq!(both_empty, vec![ImageFormat::Jpeg, ImageFormat::Png]);
+}
+
+#[test]
+fn record_orientation_from_png_accepts_jpeg_dimensions() {
+    let mgr = CoreDeviceSessionManager::new();
+    // Minimal landscape JPEG (SOF0 width=2556, height=1179).
+    let mut jpg = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x08, 0x08];
+    jpg.extend_from_slice(&1179u16.to_be_bytes());
+    jpg.extend_from_slice(&2556u16.to_be_bytes());
+    jpg.extend_from_slice(&[0x03, 0xFF, 0xD9]);
+    mgr.record_orientation_from_png("udid-jpg-1", &jpg);
+    assert_eq!(
+        mgr.last_orientation("udid-jpg-1"),
+        Some(ScreenOrientation::LandscapeLeft)
+    );
+}

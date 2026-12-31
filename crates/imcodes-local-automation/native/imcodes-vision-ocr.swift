@@ -16,7 +16,7 @@ import FoundationModels
 // Reads one JSON request per line from stdin and writes one JSON response per line to stdout.
 //
 // Backward-compatible default OCR protocol (when `action` is omitted or "ocr"):
-//   Request:  {"imagePath":"/abs/file.png","roi":[0.0,0.85,1.0,0.15],"fast":true,"languages":["zh-Hans","en-US"]}
+//   Request:  {"imagePath":"/abs/file.png","roi":[0.0,0.85,1.0,0.15],"fast":true,"languages":["zh-Hans","en-US"],"maxDimension":1280}
 //         or  {"imageBase64":"...","roi":[0.0,0.0,1.0,1.0],"fast":false}
 //   Response: {"ok":true,"hits":[{"text":"...","confidence":0.99,"bbox":[x,y,w,h]}],"width":100,"height":100}
 //         or  {"ok":false,"error":"..."}
@@ -39,6 +39,7 @@ struct WorkerRequest: Decodable {
     let roi: [Double]?
     let fast: Bool?
     let languages: [String]?
+    let maxDimension: Int?
     let text: String?
     let sourceText: String?
     let sourceLang: String?
@@ -92,8 +93,34 @@ func loadCGImage(from request: WorkerRequest) -> CGImage? {
         kCGImageSourceShouldCacheImmediately: false,
     ] as CFDictionary
     guard let imageData = data,
-          let source = CGImageSourceCreateWithData(imageData as CFData, sourceOptions),
-          let cgImage = CGImageSourceCreateImageAtIndex(source, 0, sourceOptions) else {
+          let source = CGImageSourceCreateWithData(imageData as CFData, sourceOptions) else {
+        return nil
+    }
+    if let maxDim = request.maxDimension, maxDim > 0 {
+        // Avoid allocating a full-resolution bitmap when downscaling large Retina screenshots.
+        // Skip thumbnail generation if the source is already within maxDim so small images are never upscaled.
+        var shouldDownscale = true
+        if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, sourceOptions) as? [CFString: Any],
+           let pw = props[kCGImagePropertyPixelWidth] as? Int,
+           let ph = props[kCGImagePropertyPixelHeight] as? Int,
+           pw > 0,
+           ph > 0 {
+            shouldDownscale = max(pw, ph) > maxDim
+        }
+        if shouldDownscale {
+            let thumbOptions = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxDim,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCache: false,
+                kCGImageSourceShouldCacheImmediately: false,
+            ] as CFDictionary
+            if let thumb = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions) {
+                return thumb
+            }
+        }
+    }
+    guard let cgImage = CGImageSourceCreateImageAtIndex(source, 0, sourceOptions) else {
         return nil
     }
     return cgImage

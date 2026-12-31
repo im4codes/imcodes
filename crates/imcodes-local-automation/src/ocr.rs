@@ -20,6 +20,7 @@ const IDLE_RECYCLE_SECS: u64 = 120;
 const WORKER_SHUTDOWN_TIMEOUT_MS: u64 = 500;
 const DEFAULT_COLD_START_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 10;
+const DEFAULT_OCR_MAX_DIMENSION: u32 = 1280;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -78,6 +79,8 @@ struct VisionRequest<'a> {
     roi: [f32; 4],
     fast: bool,
     languages: &'a [&'a str],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_dimension: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -242,6 +245,7 @@ impl OcrEngine for VisionOcrEngine {
                 roi: region.to_normalized_rect(),
                 fast: self.fast,
                 languages: &["zh-Hans", "en-US"],
+                max_dimension: Some(DEFAULT_OCR_MAX_DIMENSION),
             };
             let mut line = serde_json::to_vec(&req)
                 .map_err(|e| format!("failed to encode vision ocr request: {e}"))?;
@@ -696,5 +700,62 @@ done
             .await
             .expect("next call recovers after stdin write stall");
         assert!(recovered[0].text.starts_with("recovered-large-"));
+    }
+
+    #[test]
+    fn vision_request_serializes_max_dimension_optionally() {
+        let with_cap = VisionRequest {
+            image_base64: "abc",
+            roi: [0.0, 0.0, 1.0, 1.0],
+            fast: true,
+            languages: &["zh-Hans", "en-US"],
+            max_dimension: Some(DEFAULT_OCR_MAX_DIMENSION),
+        };
+        let with_json = serde_json::to_value(&with_cap).expect("serialize with maxDimension");
+        assert_eq!(with_json["maxDimension"], 1280);
+
+        let without_cap = VisionRequest {
+            image_base64: "abc",
+            roi: [0.0, 0.0, 1.0, 1.0],
+            fast: true,
+            languages: &["zh-Hans", "en-US"],
+            max_dimension: None,
+        };
+        let without_json = serde_json::to_value(&without_cap).expect("serialize without maxDimension");
+        assert!(without_json.get("maxDimension").is_none());
+    }
+
+    #[tokio::test]
+    async fn vision_ocr_engine_sends_default_max_dimension_1280() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let captured = dir.path().join("req.json");
+        let script = write_script(
+            dir.path(),
+            "capture-ocr.sh",
+            &format!(
+                r#"#!/bin/sh
+IFS= read -r line
+printf '%s' "$line" > "{captured}"
+printf '{{"ok":true,"hits":[]}}\n'
+"#,
+                captured = captured.display(),
+            ),
+        );
+        let engine = VisionOcrEngine::with_limits(
+            script,
+            true,
+            10,
+            Duration::from_secs(60),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        let hits = engine
+            .recognize(b"jpeg", &ScanRegion::default())
+            .await
+            .expect("recognize");
+        assert!(hits.is_empty());
+        let raw = std::fs::read_to_string(&captured).expect("read captured request");
+        let req_json: serde_json::Value = serde_json::from_str(&raw).expect("parse request json");
+        assert_eq!(req_json["maxDimension"], 1280);
     }
 }
