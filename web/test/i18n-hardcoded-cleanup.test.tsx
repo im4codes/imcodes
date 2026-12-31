@@ -337,11 +337,11 @@ describe('web i18n hardcoded cleanup', () => {
     }
   });
 
-  it('renders localized expand and collapse toolbar titles in LocalWebPreviewPanel', async () => {
+  it('renders localized navigation and bookmark toolbar titles in LocalWebPreviewPanel', async () => {
     document.cookie = 'rcc_csrf=test-csrf';
     for (const [locale, expected] of [
-      ['en', { collapse: 'Collapse toolbar', expand: 'Expand toolbar' }],
-      ['zh-CN', { collapse: '收起工具栏', expand: '展开工具栏' }],
+      ['en', { back: 'Back', forward: 'Forward', bookmarks: 'Bookmarks' }],
+      ['zh-CN', { back: '后退', forward: '前进', bookmarks: '收藏夹' }],
     ] as const) {
       await i18n.changeLanguage(locale);
       vi.stubGlobal('fetch', vi.fn(async () => new Response(
@@ -370,10 +370,10 @@ describe('web i18n hardcoded cleanup', () => {
         <LocalWebPreviewPanel serverId="srv-1" port={3000} path="/app" />,
       );
       await waitFor(() => {
-        expect(view.getByTitle(expected.collapse)).toBeTruthy();
+        expect(view.getByTitle(expected.back)).toBeTruthy();
+        expect(view.getByTitle(expected.forward)).toBeTruthy();
+        expect(view.getByTitle(expected.bookmarks)).toBeTruthy();
       });
-      fireEvent.click(view.getByTitle(expected.collapse));
-      expect(view.getByTitle(expected.expand)).toBeTruthy();
       cleanup();
       vi.unstubAllGlobals();
     }
