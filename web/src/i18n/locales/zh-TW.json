@@ -8614,6 +8614,7 @@
     "reason_ui_tree_empty": "無障礙 UI 樹未傳回任何元素。",
     "reason_ui_tree_unavailable": "目標主機無障礙 UI 樹不可用。",
     "reason_ui_element_not_found": "未找到符合的 UI 元素。",
+    "reason_ui_element_ambiguous": "該原生 ID 符合多個 UI 元素，請改用快照 element_id。",
     "reason_ui_element_missing_bounds": "目標 UI 元素缺少螢幕座標邊界。",
     "reason_wall_grid_coordinates_forbidden": "桌面牆檢視禁止座標或 UI 元素點擊，請先切到單台。",
     "reason_rolling_reconnect_exhausted": "無感滾動重連已達最大重試次數。",

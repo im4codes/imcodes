@@ -520,7 +520,11 @@ import { RemoteDesktopWorkspace } from './components/RemoteDesktopWorkspace.js';
 import { RemoteDesktopWall, REMOTE_DESKTOP_WALL_WINDOW_ID } from './components/RemoteDesktopWall.js';
 import { LiveControlHost } from './components/LiveControlHost.js';
 import { liveControlFleetRegistry } from './lib/live-control/fleet-registry.js';
-import { liveControlBrainBridge, resolveBrainStopStrategy } from './lib/live-control/brain-bridge.js';
+import { liveControlBrainBridge } from './lib/live-control/brain-bridge.js';
+import {
+  buildLiveControlBrainEventScope,
+  createLiveControlBrainHostAdapter,
+} from './lib/live-control/brain-host-adapter.js';
 import { RemoteDesktopGuestAccess } from './components/remote-desktop-guest-lazy.js';
 import { RemoteDesktopConnectionManager, remoteDesktopHostKey } from './remote-desktop-connection-manager.js';
 import { openRemoteDesktopWallWindow } from './remote-desktop-window.js';
@@ -9842,17 +9846,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const activeSessionRef = useRef(activeSession);
   activeSessionRef.current = activeSession;
   useEffect(() => {
-    liveControlBrainBridge.registerHost({
-      getCurrentScope: () => {
-        const live = activeBoundTargetRef.current;
-        if (!live.serverId) return null;
-        return {
-          accountScope: liveControlFleetRegistry.getAccountScope(),
-          serverId: live.serverId,
-          externalRelayOrigin: live.externalRelayOrigin ?? null,
-          accountUserId: live.externalRelayOrigin ? null : (live.accountUserId ?? authRef.current?.userId ?? null),
-        };
-      },
+    const adapter = createLiveControlBrainHostAdapter<ShareTarget>({
+      getAccountScope: () => liveControlFleetRegistry.getAccountScope(),
+      getAuthUserId: () => authRef.current?.userId ?? null,
+      getActiveBoundTarget: () => activeBoundTargetRef.current,
+      getSelectedServerId: () => selectedServerIdRef.current,
+      getExternalRelayUserId: (origin) => externalRelaysRef.current.find((r) => r.origin === origin)?.userId ?? null,
+      getShareTargetKey: shareTargetKey,
       getSessions: () => [
         ...sessionsRef.current.map((s) => ({
           name: s.name,
@@ -9873,28 +9873,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         })),
       ],
       getActiveSessionName: () => activeSessionRef.current,
-      getCurrentServerId: () => activeBoundTargetRef.current.serverId ?? selectedServerIdRef.current,
-      sendMessage: (sessionName, text, scope) => {
-        const ws = scope
-          ? getCurrentBoundWsRef.current(scope.serverId, { externalRelayOrigin: scope.externalRelayOrigin, accountUserId: scope.accountUserId })
-          : getCurrentBoundWsRef.current();
-        return Boolean(ws?.sendSessionMessage(sessionName, text));
-      },
-      stopSession: (sessionName, isSub, scope, target) => {
-        const ws = scope
-          ? getCurrentBoundWsRef.current(scope.serverId, { externalRelayOrigin: scope.externalRelayOrigin, accountUserId: scope.accountUserId })
-          : getCurrentBoundWsRef.current();
-        if (!ws || !ws.connected) return { ok: false, error: 'bound_ws_unavailable' };
-        if (isSub) ws.subSessionStop(sessionName);
-        const strategy = resolveBrainStopStrategy(target);
-        if (strategy.kind === 'transport') {
-          ws.sendSessionCommandUrgent('cancel', { sessionName });
-        } else {
-          ws.sendInput(sessionName, strategy.interruptKey);
-        }
-        return { ok: true };
-      },
+      getBoundWs: (serverId, opts) => getCurrentBoundWsRef.current(serverId, opts),
     });
+    liveControlBrainBridge.registerHost(adapter);
     return () => { liveControlBrainBridge.registerHost(null); };
   }, []);
   const navigableMainSessionsRef = useRef(navigableMainSessions);
@@ -15786,9 +15767,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const extRelayUserId = isExternalActive
       ? (externalRelaysRef.current.find((r) => r.origin === activeRelayOriginForSocket)?.userId ?? null)
       : null;
+    const wsRawAccountUserId = isExternalActive ? null : selectedServerAccountUserId;
     const wsAccountScopeKey = isExternalActive
       ? buildAggregateWsAccountScope(activeRelayOriginForSocket, extRelayUserId, null)
-      : buildAggregateWsAccountScope(auth.baseUrl, auth.userId, selectedServerAccountUserId);
+      : buildAggregateWsAccountScope(auth.baseUrl, auth.userId, wsRawAccountUserId);
     const wsShareTarget = isExternalActive ? null : selectedShareTarget;
     const wsPoolKey = buildAggregateWsPoolKey(wsAccountScopeKey, targetServerId, wsShareTarget);
     const isMobilePoolRuntime = isConstrainedMobileRuntime() || isMobileDevice() || (isNative() && !isNativeMacDesktop());
@@ -16813,12 +16795,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           }
         }
         if (liveControlBrainBridge.hasTrackedSessions()) {
-          liveControlBrainBridge.ingestTimelineEvent(event, {
+          liveControlBrainBridge.ingestTimelineEvent(event, buildLiveControlBrainEventScope({
             accountScope: liveControlFleetRegistry.getAccountScope(),
             serverId: targetServerId,
             externalRelayOrigin: activeRelayOriginForSocket ?? null,
-            accountUserId: activeRelayOriginForSocket ? null : (activeAskAccountUserIdRef.current ?? authRef.current?.userId ?? null),
-          });
+            rawAccountUserId: wsRawAccountUserId,
+            authUserId: authRef.current?.userId ?? auth.userId ?? null,
+            externalRelayUserId: extRelayUserId,
+            shareTarget: wsShareTarget,
+            getShareTargetKey: shareTargetKey,
+          }));
         }
         // A repeat of an idle edge already handled (idle after idle with only
         // telemetry between) neither flashes nor alerts nor re-renders the app.
@@ -17254,10 +17240,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           liveControlBrainBridge.ingestSessionEvent({
             type: 'idle',
             sessionName,
-            accountScope: liveControlFleetRegistry.getAccountScope(),
-            serverId: targetServerId,
-            externalRelayOrigin: activeRelayOriginForSocket ?? null,
-            accountUserId: activeRelayOriginForSocket ? null : (activeAskAccountUserIdRef.current ?? authRef.current?.userId ?? null),
+            ...buildLiveControlBrainEventScope({
+              accountScope: liveControlFleetRegistry.getAccountScope(),
+              serverId: targetServerId,
+              externalRelayOrigin: activeRelayOriginForSocket ?? null,
+              rawAccountUserId: wsRawAccountUserId,
+              authUserId: authRef.current?.userId ?? auth.userId ?? null,
+              externalRelayUserId: extRelayUserId,
+              shareTarget: wsShareTarget,
+              getShareTargetKey: shareTargetKey,
+            }),
             project: msg.project,
           });
         }

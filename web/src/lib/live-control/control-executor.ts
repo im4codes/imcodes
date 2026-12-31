@@ -41,8 +41,8 @@ import {
 } from './fleet-registry.js';
 import {
   compactUiTreeElements,
-  findUiTreeElement,
   parseAccessibilityTreeContent,
+  resolveUiTreeElement,
   uiTreeElementCenter,
 } from './ui-tree.js';
 import type { VisionSourceRouter } from './vision-router.js';
@@ -509,10 +509,14 @@ export class LiveControlActionExecutor implements LiveControlExecutor {
     if (elements.length === 0) {
       return { error: 'ui_tree_empty' };
     }
-    const matched = findUiTreeElement(elements, {
+    const resolved = resolveUiTreeElement(elements, {
       elementId: payload.element_id,
       targetText: payload.target_text,
     });
+    if (resolved.ambiguous) {
+      return { error: 'ui_element_ambiguous' };
+    }
+    const matched = resolved.element;
     if (!matched) {
       return { error: 'ui_element_not_found' };
     }

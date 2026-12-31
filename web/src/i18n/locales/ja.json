@@ -8614,6 +8614,7 @@
     "reason_ui_tree_empty": "アクセシビリティツリーに要素がありません。",
     "reason_ui_tree_unavailable": "この端末ではアクセシビリティツリーを利用できません。",
     "reason_ui_element_not_found": "対象の UI 要素が見つかりません。",
+    "reason_ui_element_ambiguous": "このネイティブ ID に複数の UI 要素が一致しました。スナップショットの element_id を指定してください。",
     "reason_ui_element_missing_bounds": "対象の UI 要素に画面座標がありません。",
     "reason_wall_grid_coordinates_forbidden": "ウォール表示中は座標や UI 要素クリックを実行できません。",
     "reason_rolling_reconnect_exhausted": "シームレス再接続の再試行上限に達しました。",

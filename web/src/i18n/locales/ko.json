@@ -8614,6 +8614,7 @@
     "reason_ui_tree_empty": "접근성 트리가 빈 결과를 반환했습니다.",
     "reason_ui_tree_unavailable": "이 대상에서는 접근성 트리를 사용할 수 없습니다.",
     "reason_ui_element_not_found": "일치하는 UI 요소를 찾지 못했습니다.",
+    "reason_ui_element_ambiguous": "이 네이티브 ID와 일치하는 UI 요소가 여러 개입니다. 스냅샷 element_id를 사용하세요.",
     "reason_ui_element_missing_bounds": "대상 UI 요소에 화면 좌표 정보가 없습니다.",
     "reason_wall_grid_coordinates_forbidden": "데스크톱 월 보기에서는 좌표나 UI 요소를 클릭할 수 없습니다.",
     "reason_rolling_reconnect_exhausted": "연속 재연결 재시도 횟수를 초과했습니다.",

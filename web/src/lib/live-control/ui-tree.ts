@@ -204,23 +204,43 @@ export function compactUiTreeElements(elements: readonly UiTreeElement[]): UiTre
   return (prioritized.length > 0 ? prioritized : elements).slice(0, MAX_COMPACT_ELEMENTS);
 }
 
-export function findUiTreeElement(
+export interface UiTreeMatchResult {
+  element: UiTreeElement | null;
+  ambiguous?: boolean;
+}
+
+/**
+ * Resolve a UI element strictly prioritizing snapshot `element_id` across the
+ * whole tree before falling back to a unique `native_id` alias. Duplicate
+ * `native_id` matches fail closed as ambiguous to prevent mis-clicks.
+ */
+export function resolveUiTreeElement(
   elements: readonly UiTreeElement[],
   query: { elementId?: string; targetText?: string },
-): UiTreeElement | null {
+): UiTreeMatchResult {
   const id = query.elementId?.trim();
   if (id) {
-    const match = elements.find((el) => el.element_id === id || (el.native_id !== undefined && el.native_id === id));
-    if (match) return match;
+    const exactElementId = elements.find((el) => el.element_id === id);
+    if (exactElementId) return { element: exactElementId };
+    const nativeMatches = elements.filter((el) => el.native_id !== undefined && el.native_id === id);
+    if (nativeMatches.length === 1) return { element: nativeMatches[0]! };
+    if (nativeMatches.length > 1) return { element: null, ambiguous: true };
   }
   const text = query.targetText?.trim().toLowerCase();
   if (text) {
     const exact = elements.find((el) => el.name.trim().toLowerCase() === text);
-    if (exact) return exact;
+    if (exact) return { element: exact };
     const partial = elements.find((el) => el.name.toLowerCase().includes(text));
-    if (partial) return partial;
+    if (partial) return { element: partial };
   }
-  return null;
+  return { element: null };
+}
+
+export function findUiTreeElement(
+  elements: readonly UiTreeElement[],
+  query: { elementId?: string; targetText?: string },
+): UiTreeElement | null {
+  return resolveUiTreeElement(elements, query).element;
 }
 
 export function uiTreeElementCenter(el: UiTreeElement): { x: number; y: number } | null {

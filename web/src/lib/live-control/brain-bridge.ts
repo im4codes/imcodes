@@ -40,11 +40,22 @@ export function resolveBrainStopStrategy(target?: BrainStopTarget | null): {
   return { kind: 'process', interruptKey };
 }
 
+export interface BrainWsRoutingSnapshot {
+  serverId: string;
+  externalRelayOrigin: string | null;
+  /** Raw WS pool account override: `null` for primary owned servers and external relays. */
+  accountUserId: string | null;
+  shareTarget?: unknown;
+  isShare?: boolean;
+}
+
 export interface BrainTargetScope {
   accountScope: string;
   serverId: string;
   externalRelayOrigin: string | null;
   accountUserId: string | null;
+  shareTargetKey?: string | null;
+  routing?: BrainWsRoutingSnapshot;
 }
 
 export interface BrainSessionDescriptor {
@@ -114,6 +125,7 @@ export interface BrainSessionEventInput {
   externalRelayOrigin?: string | null;
   accountUserId?: string | null;
   accountScope?: string | null;
+  shareTargetKey?: string | null;
   project?: string;
   text?: string;
   error?: string;
@@ -124,14 +136,34 @@ export interface BrainEventScope {
   externalRelayOrigin?: string | null;
   accountUserId?: string | null;
   accountScope?: string | null;
+  shareTargetKey?: string | null;
+}
+
+function normalizeShareKey(raw: string | null | undefined): string {
+  const trimmed = raw?.trim();
+  return trimmed ? trimmed : 'owned';
+}
+
+function cloneRouting(routing?: BrainWsRoutingSnapshot): BrainWsRoutingSnapshot | undefined {
+  if (!routing) return undefined;
+  return {
+    serverId: routing.serverId.trim(),
+    externalRelayOrigin: routing.externalRelayOrigin?.trim() || null,
+    accountUserId: routing.accountUserId === undefined ? null : (routing.accountUserId?.trim() || null),
+    ...(routing.shareTarget !== undefined ? { shareTarget: routing.shareTarget } : {}),
+    ...(routing.isShare !== undefined ? { isShare: routing.isShare } : {}),
+  };
 }
 
 function normalizeScope(raw: Partial<BrainTargetScope> & { serverId: string }): BrainTargetScope {
+  const routing = cloneRouting(raw.routing);
   return {
     accountScope: raw.accountScope?.trim() || 'default',
     serverId: raw.serverId.trim(),
     externalRelayOrigin: raw.externalRelayOrigin?.trim() || null,
     accountUserId: raw.accountUserId?.trim() || null,
+    ...(raw.shareTargetKey !== undefined ? { shareTargetKey: normalizeShareKey(raw.shareTargetKey) } : {}),
+    ...(routing ? { routing } : {}),
   };
 }
 
@@ -141,6 +173,7 @@ function scopeSessionKey(scope: BrainTargetScope, sessionName: string): string {
     scope.serverId,
     scope.externalRelayOrigin ?? '',
     scope.accountUserId ?? '',
+    normalizeShareKey(scope.shareTargetKey),
     sessionName,
   ].join('\0');
 }
@@ -163,6 +196,11 @@ function scopesMatch(task: TrackedBrainTask, eventScope: BrainEventScope): boole
   if (eventScope.accountUserId !== undefined) {
     const incomingAcct = eventScope.accountUserId?.trim() || null;
     if (task.scope.accountUserId !== incomingAcct) return false;
+  }
+  if (eventScope.shareTargetKey !== undefined) {
+    if (normalizeShareKey(task.scope.shareTargetKey) !== normalizeShareKey(eventScope.shareTargetKey)) {
+      return false;
+    }
   }
   return true;
 }
@@ -357,7 +395,10 @@ export class LiveControlBrainBridge {
       isSub: target.isSub,
       runtimeType: target.runtimeType,
       agentType: target.agentType,
-      scope: { ...currentScope },
+      scope: {
+        ...currentScope,
+        ...(currentScope.routing ? { routing: cloneRouting(currentScope.routing) } : {}),
+      },
       serverId: currentScope.serverId,
       instructionPreview: truncateBrainSummary(instruction, 80),
       status: 'dispatched',
@@ -547,6 +588,7 @@ export class LiveControlBrainBridge {
       externalRelayOrigin: event.externalRelayOrigin,
       accountUserId: event.accountUserId,
       accountScope: event.accountScope,
+      shareTargetKey: event.shareTargetKey,
     });
     if (!matched) return;
     const { key, task } = matched;

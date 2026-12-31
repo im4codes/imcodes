@@ -8614,6 +8614,7 @@
     "reason_ui_tree_empty": "Accessibility tree returned no elements.",
     "reason_ui_tree_unavailable": "Accessibility tree is unavailable on this target.",
     "reason_ui_element_not_found": "Target UI element was not found.",
+    "reason_ui_element_ambiguous": "Multiple UI elements matched this native ID. Use the snapshot element_id instead.",
     "reason_ui_element_missing_bounds": "Target UI element has no screen bounds.",
     "reason_wall_grid_coordinates_forbidden": "Cannot click coordinates or UI elements while viewing desktop wall.",
     "reason_rolling_reconnect_exhausted": "Rolling reconnect reached the retry limit.",

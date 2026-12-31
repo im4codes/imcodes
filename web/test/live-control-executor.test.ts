@@ -653,4 +653,68 @@ describe('LiveControlActionExecutor', () => {
     expect(emptyInspect.ok).toBe(true);
     expect(emptyInspect.uiTree).toEqual({ ok: false, error: 'ui_tree_empty' });
   });
+
+  it('prioritizes snapshot element_id over numeric native_id collisions and rejects ambiguous native_id aliases', async () => {
+    const collidingContent = [
+      {
+        type: 'text',
+        text: [
+          '[1] Button "Cancel" id="12" (0,10 100x30)',
+          '[12] Button "Save" id="1002" (200,10 100x30)',
+          '[20] Button "DupA" id="dup_btn" (0,60 100x30)',
+          '[21] Button "DupB" id="dup_btn" (200,60 100x30)',
+        ].join('\n'),
+      },
+    ];
+    invokeMock.mockImplementation(async (_target, payload) => {
+      if (payload.tool === 'accessibility_tree') {
+        return {
+          protocol: 'imcodes.computer_use.http.v1',
+          version: 1,
+          outcome: 'completed',
+          result: { correlationId: 'ax-col', ok: true, tool: 'accessibility_tree', content: collidingContent, durationMs: 3 },
+        };
+      }
+      return okEnvelope(payload.tool);
+    });
+
+    await executor.executeTool(LIVE_CONTROL_TOOLS.SWITCH_VIEW, { mode: 'single', target: '#1' });
+
+    // Querying element_id="12" MUST click [12] Save (250,25), NOT [1] Cancel whose native id="12" (50,25).
+    const saveClick = await executor.executeTool(LIVE_CONTROL_TOOLS.OPERATE_MACHINE, {
+      target: '#1',
+      action: 'click',
+      element_id: '12',
+    }) as { ok: boolean };
+    expect(saveClick.ok).toBe(true);
+    expect(invokeMock).toHaveBeenLastCalledWith(
+      'srv-win',
+      { tool: 'click', arguments: { x: 250, y: 25, screen: true } },
+      expect.anything(),
+    );
+
+    // Unique native_id with no matching snapshot element_id falls back cleanly -> [12] Save (250,25).
+    const nativeFallback = await executor.executeTool(LIVE_CONTROL_TOOLS.OPERATE_MACHINE, {
+      target: '#1',
+      action: 'click',
+      element_id: '1002',
+    }) as { ok: boolean };
+    expect(nativeFallback.ok).toBe(true);
+    expect(invokeMock).toHaveBeenLastCalledWith(
+      'srv-win',
+      { tool: 'click', arguments: { x: 250, y: 25, screen: true } },
+      expect.anything(),
+    );
+
+    // Ambiguous duplicate native_id must fail closed without dispatching any click.
+    const clicksBefore = invokeMock.mock.calls.filter(([, p]) => p.tool === 'click').length;
+    const dupClick = await executor.executeTool(LIVE_CONTROL_TOOLS.OPERATE_MACHINE, {
+      target: '#1',
+      action: 'click',
+      element_id: 'dup_btn',
+    }) as { ok: boolean; error?: string };
+    expect(dupClick).toEqual(expect.objectContaining({ ok: false, error: 'ui_element_ambiguous' }));
+    const clicksAfter = invokeMock.mock.calls.filter(([, p]) => p.tool === 'click').length;
+    expect(clicksAfter).toBe(clicksBefore);
+  });
 });

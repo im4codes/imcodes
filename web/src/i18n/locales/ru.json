@@ -8614,6 +8614,7 @@
     "reason_ui_tree_empty": "Дерево доступности вернуло пустой список.",
     "reason_ui_tree_unavailable": "Дерево доступности недоступно на этом узле.",
     "reason_ui_element_not_found": "Целевой элемент интерфейса не найден.",
+    "reason_ui_element_ambiguous": "Этому нативному ID соответствуют несколько элементов интерфейса. Используйте element_id снимка.",
     "reason_ui_element_missing_bounds": "У элемента интерфейса отсутствуют координаты.",
     "reason_wall_grid_coordinates_forbidden": "Нельзя нажимать по координатам или элементам в режиме стены экранов.",
     "reason_rolling_reconnect_exhausted": "Достигнут лимит попыток бесшовного переподключения.",
