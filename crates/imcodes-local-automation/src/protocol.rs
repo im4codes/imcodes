@@ -57,6 +57,12 @@ pub enum RpcCommand {
         #[serde(default, alias = "hostName")]
         host_name: Option<String>,
     },
+    GetForegroundApp {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(alias = "deviceId")]
+        device_id: String,
+    },
     Shutdown {
         #[serde(default)]
         id: Option<String>,
@@ -152,6 +158,16 @@ pub enum RpcEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         pin: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    ForegroundAppResult {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        device_id: String,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        foreground_app: Option<ForegroundAppInfo>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
     Ack {

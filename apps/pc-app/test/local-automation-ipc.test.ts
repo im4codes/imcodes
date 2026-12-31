@@ -229,8 +229,9 @@ describe('PC App local-automation IPC controller', () => {
       PC_APP_LOCAL_AUTOMATION_CHANNELS.openBluetoothSettings,
       PC_APP_LOCAL_AUTOMATION_CHANNELS.testAction,
       PC_APP_LOCAL_AUTOMATION_CHANNELS.pairIosWifi,
+      PC_APP_LOCAL_AUTOMATION_CHANNELS.getPhoneForegroundApp,
     ];
-    expect(handlers.size).toBe(11);
+    expect(handlers.size).toBe(12);
     for (const ch of channels) {
       await expect(handlers.get(ch)!({ senderFrame: null } as PcAppIpcInvokeEventLike)).rejects.toThrow(
         'untrusted_local_automation_ipc_sender',
@@ -1019,6 +1020,82 @@ describe('PC App local-automation IPC controller', () => {
     expect(receivedUpdates[0].bluetooth.lockThresholdDbm).toBe(-72);
     expect(receivedUpdates[0].bluetooth.autoUnlockEnabled).toBe(true);
     expect(receivedUpdates[0].phoneKeywordRules.map((r) => r.id)).toEqual(['rule-disk-1']);
+    controller.stop();
+  });
+
+  it('queries getPhoneForegroundApp over RPC, sanitizes results, and rejects empty deviceId or errors', async () => {
+    const rpcCommands: Array<Record<string, unknown>> = [];
+    const controller = createPcAppLocalAutomationController({
+      isTrustedSender: () => true,
+      userDataDir: tempDir,
+      helperBinaryPath: helperBin,
+      safeStorage: createFakeSafeStorage(),
+      spawnImpl: () => createFakeChild((cmd, emitEvent) => {
+        rpcCommands.push(cmd);
+        if (cmd.cmd === 'get_state') {
+          emitEvent({ event: 'state_snapshot', id: cmd.id, config: createDefaultLocalAutomationConfig(), pcLocked: false });
+        } else if (cmd.cmd === 'get_foreground_app') {
+          if (cmd.deviceId === 'ios-1') {
+            emitEvent({
+              event: 'foreground_app_result',
+              id: cmd.id,
+              deviceId: 'ios-1',
+              ok: true,
+              foregroundApp: { bundleId: '  com.example.app  ', name: `  ${'A'.repeat(200)}  ` },
+            });
+          } else if (cmd.deviceId === 'ios-empty') {
+            emitEvent({
+              event: 'foreground_app_result',
+              id: cmd.id,
+              deviceId: 'ios-empty',
+              ok: true,
+              foregroundApp: { bundleId: '   ', name: null },
+            });
+          } else {
+            emitEvent({
+              event: 'foreground_app_result',
+              id: cmd.id,
+              deviceId: String(cmd.deviceId ?? ''),
+              ok: false,
+              error: 'device_not_connected',
+            });
+          }
+        }
+      }),
+      autoStart: true,
+    });
+
+    // Empty deviceId fails without sending RPC.
+    expect(await controller.getPhoneForegroundApp('   ')).toEqual({ ok: false, error: 'device_id_required' });
+    expect(rpcCommands.filter((c) => c.cmd === 'get_foreground_app')).toHaveLength(0);
+
+    // Valid response is sanitized and length-bounded to 128 chars.
+    const okRes = await controller.getPhoneForegroundApp('ios-1');
+    expect(okRes.ok).toBe(true);
+    if (okRes.ok) {
+      expect(okRes.foregroundApp.bundleId).toBe('com.example.app');
+      expect([...(okRes.foregroundApp.name ?? '')]).toHaveLength(128);
+    }
+
+    // Empty fields and helper error fail cleanly.
+    expect(await controller.getPhoneForegroundApp('ios-empty')).toEqual({
+      ok: false,
+      error: 'foreground_app_unavailable',
+    });
+    expect(await controller.getPhoneForegroundApp('missing')).toEqual({
+      ok: false,
+      error: 'device_not_connected',
+    });
+
+    // Verify IPC handler rejects untrusted sender and forwards valid calls.
+    const { ipcMain, handlers } = createFakeIpcMain();
+    controller.registerIpc(ipcMain);
+    const ipcRes = await handlers.get(PC_APP_LOCAL_AUTOMATION_CHANNELS.getPhoneForegroundApp)!(
+      { senderFrame: null } as PcAppIpcInvokeEventLike,
+      'ios-1',
+    );
+    expect((ipcRes as { ok: boolean }).ok).toBe(true);
+    controller.unregisterIpc(ipcMain);
     controller.stop();
   });
 });

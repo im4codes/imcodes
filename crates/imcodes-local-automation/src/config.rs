@@ -736,5 +736,12 @@ mod tests {
         // > 128 chars rejected
         rule.allowed_apps = vec!["a".repeat(129)];
         assert!(rule.validate_and_normalize().is_err());
+
+        // Multi-word display names are preserved when trimmed.
+        rule.allowed_apps = vec!["  Example App  ".into(), "App Store".into()];
+        rule.blocked_apps = vec!["  com.im.codes  ".into()];
+        rule.validate_and_normalize().unwrap();
+        assert_eq!(rule.allowed_apps, vec!["Example App", "App Store"]);
+        assert_eq!(rule.blocked_apps, vec!["com.im.codes"]);
     }
 }

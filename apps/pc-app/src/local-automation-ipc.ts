@@ -25,6 +25,8 @@ import {
   type LocalAutomationActionResult,
   type LocalAutomationCommandResult,
   type LocalAutomationConfig,
+  type LocalAutomationForegroundAppInfo,
+  type LocalAutomationForegroundAppResult,
   type LocalAutomationIosWifiPairMode,
   type LocalAutomationIosWifiPairingPhase,
   type LocalAutomationIosWifiPairingState,
@@ -130,6 +132,7 @@ export interface PcAppLocalAutomationController {
   openBluetoothSettings: () => Promise<{ ok: boolean; error?: string }>;
   testAction: (actions: LocalAutomationAction[]) => Promise<LocalAutomationCommandResult>;
   pairIosWifi: (options?: LocalAutomationPairIosWifiOptions) => Promise<LocalAutomationCommandResult>;
+  getPhoneForegroundApp: (deviceId: string) => Promise<LocalAutomationForegroundAppResult>;
   notifyPcLockState: (locked: boolean) => void;
   registerIpc: (ipcMain: PcAppIpcMainLike) => void;
   unregisterIpc: (ipcMain: PcAppIpcMainLike) => void;
@@ -150,6 +153,8 @@ interface RpcIncomingEvent {
   pcLocked?: boolean;
   bluetoothDevices?: PairedBluetoothDeviceInfo[];
   phoneDevices?: ConnectedPhoneDeviceInfo[];
+  foregroundApp?: LocalAutomationForegroundAppInfo | null;
+  deviceId?: string | null;
   ruleStatuses?: LocalAutomationRuleStatus[];
   status?: LocalAutomationRuleStatus | LocalAutomationProximityStatus | string;
   proximityStatus?: LocalAutomationProximityStatus | null;
@@ -199,6 +204,15 @@ function sanitizeProximityStatus(raw: LocalAutomationProximityStatus | null | un
   };
 }
 
+function sanitizeForegroundApp(raw: unknown): LocalAutomationForegroundAppInfo | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const candidate = raw as LocalAutomationForegroundAppInfo;
+  const bundleId = sanitizeTextBound(candidate.bundleId, 128);
+  const name = sanitizeTextBound(candidate.name, 128);
+  if (!bundleId && !name) return null;
+  return { bundleId, name };
+}
+
 function sanitizeRuleStatus(raw: LocalAutomationRuleStatus): LocalAutomationRuleStatus {
   const hits = Array.isArray(raw.lastRecognizedTexts) ? raw.lastRecognizedTexts : undefined;
   const totalHits = typeof raw.lastScanTotalHits === 'number' && Number.isFinite(raw.lastScanTotalHits)
@@ -212,12 +226,7 @@ function sanitizeRuleStatus(raw: LocalAutomationRuleStatus): LocalAutomationRule
           : '',
       }))
     : undefined;
-  const foregroundApp = raw.foregroundApp && typeof raw.foregroundApp === 'object'
-    ? {
-        bundleId: sanitizeTextBound(raw.foregroundApp.bundleId, 128),
-        name: sanitizeTextBound(raw.foregroundApp.name, 128),
-      }
-    : undefined;
+  const foregroundApp = sanitizeForegroundApp(raw.foregroundApp) ?? undefined;
   const appFilterStatus = sanitizeTextBound(raw.appFilterStatus, 64);
   return {
     ...raw,
@@ -1157,6 +1166,32 @@ export function createPcAppLocalAutomationController(
     }
   };
 
+  const getPhoneForegroundApp = async (deviceId: string): Promise<LocalAutomationForegroundAppResult> => {
+    const trimmed = sanitizeTextBound(deviceId, 128);
+    if (!trimmed) {
+      return { ok: false, error: 'device_id_required' };
+    }
+    if (!running) {
+      return { ok: false, error: unavailableReason ?? 'helper_not_running' };
+    }
+    try {
+      const res = await sendRpc({ cmd: 'get_foreground_app', deviceId: trimmed }, 12_000);
+      if (res.ok) {
+        const foregroundApp = sanitizeForegroundApp(res.foregroundApp);
+        if (foregroundApp) {
+          return { ok: true, foregroundApp };
+        }
+        return { ok: false, error: 'foreground_app_unavailable' };
+      }
+      return { ok: false, error: res.error ?? 'foreground_app_unavailable' };
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : 'foreground_app_unavailable',
+      };
+    }
+  };
+
   const notifyPcLockState = (locked: boolean): void => {
     pcLocked = Boolean(locked);
     if (running) {
@@ -1186,6 +1221,7 @@ export function createPcAppLocalAutomationController(
       PC_APP_LOCAL_AUTOMATION_CHANNELS.openBluetoothSettings,
       PC_APP_LOCAL_AUTOMATION_CHANNELS.testAction,
       PC_APP_LOCAL_AUTOMATION_CHANNELS.pairIosWifi,
+      PC_APP_LOCAL_AUTOMATION_CHANNELS.getPhoneForegroundApp,
     ]) {
       ipcMain.removeHandler?.(ch);
     }
@@ -1236,6 +1272,10 @@ export function createPcAppLocalAutomationController(
         : undefined;
       return pairIosWifi(raw);
     });
+    ipcMain.handle(PC_APP_LOCAL_AUTOMATION_CHANNELS.getPhoneForegroundApp, async (event, deviceId) => {
+      assertTrusted(event);
+      return getPhoneForegroundApp(typeof deviceId === 'string' ? deviceId : '');
+    });
     registeredIpc = ipcMain;
   };
 
@@ -1252,6 +1292,7 @@ export function createPcAppLocalAutomationController(
       PC_APP_LOCAL_AUTOMATION_CHANNELS.openBluetoothSettings,
       PC_APP_LOCAL_AUTOMATION_CHANNELS.testAction,
       PC_APP_LOCAL_AUTOMATION_CHANNELS.pairIosWifi,
+      PC_APP_LOCAL_AUTOMATION_CHANNELS.getPhoneForegroundApp,
     ]) {
       ipcMain.removeHandler?.(ch);
     }
@@ -1286,6 +1327,7 @@ export function createPcAppLocalAutomationController(
     openBluetoothSettings,
     testAction,
     pairIosWifi,
+    getPhoneForegroundApp,
     notifyPcLockState,
     registerIpc,
     unregisterIpc,

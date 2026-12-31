@@ -17,6 +17,18 @@ html[data-theme="light"] .la-field {
   color: #334155;
 }
 
+html[data-theme="light"] .la-app-filter-feedback.is-ok {
+  color: #059669;
+}
+
+html[data-theme="light"] .la-app-filter-feedback.is-info {
+  color: #0284c7;
+}
+
+html[data-theme="light"] .la-app-filter-feedback.is-err {
+  color: #e11d48;
+}
+
 html[data-theme="light"] .la-section-icon {
   background: #f1f5f9;
   border-color: rgba(15, 23, 42, 0.12);

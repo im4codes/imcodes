@@ -744,6 +744,131 @@ where
                             let _ = done_tx.send((id_task, mode_done, res));
                         }));
                     }
+                    RpcCommand::GetForegroundApp { id, device_id } => {
+                        let target_id = device_id.trim().to_string();
+                        if target_id.is_empty() {
+                            emit_event(&ev_tx, RpcEvent::ForegroundAppResult {
+                                id,
+                                device_id: target_id,
+                                ok: false,
+                                foreground_app: None,
+                                error: Some("device_id_required".into()),
+                            });
+                            continue;
+                        }
+                        let connected_match = phone_devices
+                            .iter()
+                            .find(|d| d.connected && d.id == target_id)
+                            .cloned();
+                        let disconnected_match = if connected_match.is_none() {
+                            phone_devices
+                                .iter()
+                                .find(|d| d.id == target_id)
+                                .cloned()
+                        } else {
+                            None
+                        };
+                        if let Some(dev) = disconnected_match {
+                            emit_event(&ev_tx, RpcEvent::ForegroundAppResult {
+                                id,
+                                device_id: target_id,
+                                ok: false,
+                                foreground_app: None,
+                                error: Some(dev.status.unwrap_or_else(|| "device_disconnected".into())),
+                            });
+                            continue;
+                        }
+                        let ev_fg = ev_tx.clone();
+                        let android_fg = Arc::clone(&android);
+                        let ios_fg = Arc::clone(&ios);
+                        tokio::spawn(async move {
+                            let timeout = Duration::from_secs(8);
+                            let res = tokio::time::timeout(timeout, async {
+                                let dev = match connected_match {
+                                    Some(existing) => existing,
+                                    None => {
+                                        let discovered = list_all_phones(&android_fg, &ios_fg).await;
+                                        match discovered.into_iter().find(|d| d.id == target_id) {
+                                            Some(found) if found.connected => found,
+                                            Some(found) => {
+                                                return Err(
+                                                    found
+                                                        .status
+                                                        .unwrap_or_else(|| "device_disconnected".into()),
+                                                );
+                                            }
+                                            None => return Err("device_not_connected".into()),
+                                        }
+                                    }
+                                };
+                                let backend = match dev.platform {
+                                    PhonePlatform::Android => android_fg.as_ref(),
+                                    PhonePlatform::Ios => ios_fg.as_ref(),
+                                };
+                                backend.foreground_app(&dev.id).await
+                            })
+                            .await;
+                            match res {
+                                Ok(Ok(Some(raw))) => {
+                                    let bundle_id = raw
+                                        .bundle_id
+                                        .map(|s| s.trim().to_string())
+                                        .filter(|s| !s.is_empty());
+                                    let name = raw
+                                        .name
+                                        .map(|s| s.trim().to_string())
+                                        .filter(|s| !s.is_empty());
+                                    if bundle_id.is_none() && name.is_none() {
+                                        emit_event(&ev_fg, RpcEvent::ForegroundAppResult {
+                                            id,
+                                            device_id: target_id,
+                                            ok: false,
+                                            foreground_app: None,
+                                            error: Some("foreground_app_unavailable".into()),
+                                        });
+                                    } else {
+                                        emit_event(&ev_fg, RpcEvent::ForegroundAppResult {
+                                            id,
+                                            device_id: target_id,
+                                            ok: true,
+                                            foreground_app: Some(crate::phone::ForegroundAppInfo {
+                                                bundle_id,
+                                                name,
+                                            }),
+                                            error: None,
+                                        });
+                                    }
+                                }
+                                Ok(Ok(None)) => {
+                                    emit_event(&ev_fg, RpcEvent::ForegroundAppResult {
+                                        id,
+                                        device_id: target_id,
+                                        ok: false,
+                                        foreground_app: None,
+                                        error: Some("foreground_app_unavailable".into()),
+                                    });
+                                }
+                                Ok(Err(err)) => {
+                                    emit_event(&ev_fg, RpcEvent::ForegroundAppResult {
+                                        id,
+                                        device_id: target_id,
+                                        ok: false,
+                                        foreground_app: None,
+                                        error: Some(err),
+                                    });
+                                }
+                                Err(_) => {
+                                    emit_event(&ev_fg, RpcEvent::ForegroundAppResult {
+                                        id,
+                                        device_id: target_id,
+                                        ok: false,
+                                        foreground_app: None,
+                                        error: Some("foreground_app_timeout".into()),
+                                    });
+                                }
+                            }
+                        });
+                    }
                     RpcCommand::Shutdown { id } => {
                         emit_event(&ev_tx, RpcEvent::Ack { id, ok: true, error: None });
                         break;

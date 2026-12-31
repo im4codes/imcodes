@@ -570,6 +570,39 @@
   grid-column: span 2;
 }
 
+.la-field-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.la-app-filter-add-btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  padding: 2px 8px;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.la-app-filter-feedback {
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.la-app-filter-feedback.is-ok {
+  color: #34d399;
+}
+
+.la-app-filter-feedback.is-info {
+  color: #38bdf8;
+}
+
+.la-app-filter-feedback.is-err {
+  color: #fb7185;
+}
+
 .la-field .agent-session-picker-trigger-wrap {
   flex: 0 0 auto;
   width: 100%;

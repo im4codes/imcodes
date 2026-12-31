@@ -21,6 +21,7 @@ export const PC_APP_LOCAL_AUTOMATION_CHANNELS = Object.freeze({
   openBluetoothSettings: 'imcodes:pc-local-automation:open-bluetooth-settings',
   testAction: 'imcodes:pc-local-automation:test-action',
   pairIosWifi: 'imcodes:pc-local-automation:pair-ios-wifi',
+  getPhoneForegroundApp: 'imcodes:pc-local-automation:get-phone-foreground-app',
   changed: 'imcodes:pc-local-automation:changed',
   notifySession: 'imcodes:pc-local-automation:notify-session',
 } as const);
@@ -384,6 +385,62 @@ export interface LocalAutomationState {
 export type LocalAutomationCommandResult =
   | { ok: true; state?: LocalAutomationState; results?: LocalAutomationActionResult[] }
   | { ok: false; error: string };
+
+export type LocalAutomationForegroundAppResult =
+  | { ok: true; foregroundApp: LocalAutomationForegroundAppInfo }
+  | { ok: false; error: string };
+
+export const APP_FILTER_DELIMITER_RE = /[\n,，;；]+/u;
+
+export function parseAppFilterList(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(APP_FILTER_DELIMITER_RE)) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+/**
+ * Append a detected foreground app's `bundleId` and `name` as separate lines
+ * (never space-joined), deduplicating each entry case-insensitively against
+ * existing lines/entries.
+ */
+export function appendForegroundAppToFilterText(
+  currentText: string,
+  app: LocalAutomationForegroundAppInfo,
+): { nextText: string; added: boolean; addedEntries: string[] } {
+  const candidates: string[] = [];
+  const candidateSeen = new Set<string>();
+  for (const raw of [app.bundleId, app.name]) {
+    const trimmed = (raw ?? '').trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (candidateSeen.has(key)) continue;
+    candidateSeen.add(key);
+    candidates.push(trimmed);
+  }
+  if (candidates.length === 0) {
+    return { nextText: currentText, added: false, addedEntries: [] };
+  }
+
+  const existingKeys = new Set(parseAppFilterList(currentText).map((entry) => entry.toLowerCase()));
+  const addedEntries = candidates.filter((entry) => !existingKeys.has(entry.toLowerCase()));
+  if (addedEntries.length === 0) {
+    return { nextText: currentText, added: false, addedEntries: [] };
+  }
+
+  const trimmedCurrent = currentText.trim();
+  const nextText = trimmedCurrent
+    ? `${trimmedCurrent}\n${addedEntries.join('\n')}`
+    : addedEntries.join('\n');
+  return { nextText, added: true, addedEntries };
+}
 
 export function createDefaultBluetoothConfig(): LocalAutomationBluetoothConfig {
   return {

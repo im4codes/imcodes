@@ -4,6 +4,7 @@ import {
   LOCAL_AUTOMATION_DEFAULTS,
   createDefaultLocalAutomationConfig,
   createDefaultPhoneKeywordRule,
+  parseAppFilterList,
   type LocalAutomationAction,
   type LocalAutomationBtLockMode,
   type LocalAutomationConfig,
@@ -30,6 +31,7 @@ import {
 } from './local-automation/PhoneDeviceList.js';
 import { ScanRegionEditor } from './local-automation/ScanRegionEditor.js';
 import { RuleAppFilterFields, RuleAppFilterPills } from './local-automation/RuleAppFilterFields.js';
+import { useAddCurrentForegroundApp } from './local-automation/use-add-current-app.js';
 import { KeepAwakeToggleRow } from './local-automation/KeepAwakeToggleRow.js';
 import {
   enqueueBridgeConfigMutation,
@@ -111,6 +113,20 @@ export function LocalAutomationPanel({
   const [excludeText, setExcludeText] = useState('');
   const [allowedAppsText, setAllowedAppsText] = useState('');
   const [blockedAppsText, setBlockedAppsText] = useState('');
+  const {
+    addingCurrentAppTarget,
+    addCurrentAppFeedback,
+    resetAddCurrentApp,
+    handleAddCurrentApp,
+  } = useAddCurrentForegroundApp({
+    bridge,
+    editingRule,
+    allowedAppsText,
+    blockedAppsText,
+    setAllowedAppsText,
+    setBlockedAppsText,
+    t,
+  });
   const [saving, setSaving] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [togglingUnlock, setTogglingUnlock] = useState(false);
@@ -551,6 +567,7 @@ export function LocalAutomationPanel({
     setExcludeText('');
     setAllowedAppsText('');
     setBlockedAppsText('');
+    resetAddCurrentApp();
   };
 
   const beginEditRule = (rule: LocalAutomationPhoneKeywordRule) => {
@@ -558,6 +575,7 @@ export function LocalAutomationPanel({
     setKeywordsText(formatKeywordList(rule.keywords));
     setExcludeText(formatKeywordList(rule.excludeKeywords));
     setAllowedAppsText(formatKeywordList(rule.allowedApps ?? []));
+    resetAddCurrentApp();
     setBlockedAppsText(formatKeywordList(rule.blockedApps ?? []));
   };
 
@@ -573,8 +591,8 @@ export function LocalAutomationPanel({
       name: editingRule.name.trim(),
       keywords,
       excludeKeywords: parseKeywordList(excludeText),
-      allowedApps: parseKeywordList(allowedAppsText),
-      blockedApps: parseKeywordList(blockedAppsText),
+      allowedApps: parseAppFilterList(allowedAppsText),
+      blockedApps: parseAppFilterList(blockedAppsText),
       checkIntervalSec: Math.max(
         LOCAL_AUTOMATION_DEFAULTS.minPhoneCheckIntervalSec,
         Math.min(
@@ -1394,6 +1412,10 @@ export function LocalAutomationPanel({
                 blockedAppsText={blockedAppsText}
                 onAllowedAppsChange={setAllowedAppsText}
                 onBlockedAppsChange={setBlockedAppsText}
+                canAddCurrentApp={Boolean(bridge.getPhoneForegroundApp)}
+                addingCurrentAppTarget={addingCurrentAppTarget}
+                addCurrentAppFeedback={addCurrentAppFeedback}
+                onAddCurrentApp={(target) => void handleAddCurrentApp(target)}
                 t={t}
               />
 

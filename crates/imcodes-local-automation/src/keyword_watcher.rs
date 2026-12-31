@@ -645,4 +645,36 @@ mod tests {
         assert!(!snap.hits[1].matched);
         assert_eq!(snap.hits[1].text.chars().count(), MAX_RECOGNIZED_TEXT_CHARS);
     }
+
+    #[test]
+    fn app_entry_matches_single_line_bundle_name_and_multiword_names() {
+        let sample = ForegroundAppInfo {
+            bundle_id: Some("com.example.app".into()),
+            name: Some("Example App".into()),
+        };
+        let app_store = ForegroundAppInfo {
+            bundle_id: Some("com.apple.AppStore".into()),
+            name: Some("App Store".into()),
+        };
+        let other = ForegroundAppInfo {
+            bundle_id: Some("com.example.other".into()),
+            name: Some("My App".into()),
+        };
+
+        assert!(app_entry_matches("com.example.app", &sample));
+        assert!(app_entry_matches("COM.EXAMPLE.APP", &sample));
+        assert!(app_entry_matches("Example App", &sample));
+        assert!(app_entry_matches("example app", &sample));
+        assert!(!app_entry_matches("com.example.app", &other));
+
+        assert!(app_entry_matches("App Store", &app_store));
+        assert!(app_entry_matches("com.apple.AppStore", &app_store));
+        assert!(!app_entry_matches("App Store", &other));
+
+        // Fail-closed when foreground app is absent.
+        assert_eq!(
+            evaluate_app_filter(&["com.example.app".into()], &[], None),
+            AppFilterDecision::SkipForegroundUnavailable
+        );
+    }
 }

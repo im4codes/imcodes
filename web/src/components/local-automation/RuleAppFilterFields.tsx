@@ -4,11 +4,23 @@ import {
   type LocalAutomationRuleStatus,
 } from '@shared/local-automation.js';
 
+export type RuleAppFilterTarget = 'allowed' | 'blocked';
+
+export interface RuleAppFilterFeedback {
+  target: RuleAppFilterTarget;
+  kind: 'ok' | 'info' | 'err';
+  text: string;
+}
+
 export interface RuleAppFilterFieldsProps {
   allowedAppsText: string;
   blockedAppsText: string;
   onAllowedAppsChange: (next: string) => void;
   onBlockedAppsChange: (next: string) => void;
+  canAddCurrentApp?: boolean;
+  addingCurrentAppTarget?: RuleAppFilterTarget | null;
+  addCurrentAppFeedback?: RuleAppFilterFeedback | null;
+  onAddCurrentApp?: (target: RuleAppFilterTarget) => void;
   t: (key: string, opts?: Record<string, unknown>) => string;
 }
 
@@ -17,32 +29,90 @@ export function RuleAppFilterFields({
   blockedAppsText,
   onAllowedAppsChange,
   onBlockedAppsChange,
+  canAddCurrentApp = false,
+  addingCurrentAppTarget = null,
+  addCurrentAppFeedback = null,
+  onAddCurrentApp,
   t,
 }: RuleAppFilterFieldsProps) {
+  const renderField = (
+    target: RuleAppFilterTarget,
+    value: string,
+    onChange: (next: string) => void,
+    labelKey: string,
+    placeholderKey: string,
+    hintKey: string,
+    inputId: string,
+    inputTestId: string,
+    btnTestId: string,
+    feedbackTestId: string,
+  ) => {
+    const isLoading = addingCurrentAppTarget === target;
+    const feedback = addCurrentAppFeedback?.target === target ? addCurrentAppFeedback : null;
+    return (
+      <div class="la-field">
+        <div class="la-field-header">
+          <label for={inputId}>{t(labelKey)}</label>
+          <button
+            type="button"
+            class="btn btn-xs la-btn-accent-soft la-app-filter-add-btn"
+            data-testid={btnTestId}
+            disabled={!canAddCurrentApp || addingCurrentAppTarget !== null}
+            onClick={() => onAddCurrentApp?.(target)}
+          >
+            {isLoading
+              ? t('local_automation.add_current_app_loading')
+              : t('local_automation.add_current_app')}
+          </button>
+        </div>
+        <textarea
+          id={inputId}
+          class="settings-input la-textarea"
+          data-testid={inputTestId}
+          placeholder={t(placeholderKey)}
+          value={value}
+          onInput={(e) => onChange((e.currentTarget as HTMLTextAreaElement).value)}
+        />
+        <span class="la-muted">{t(hintKey)}</span>
+        {feedback && (
+          <span
+            class={`la-app-filter-feedback is-${feedback.kind}`}
+            data-testid={feedbackTestId}
+            role="status"
+          >
+            {feedback.text}
+          </span>
+        )}
+      </div>
+    );
+  };
+
   return (
     <div class="la-field-grid la-mt-sm" data-testid="la-rule-app-filters">
-      <label class="la-field">
-        <span>{t('local_automation.allowed_apps_label')}</span>
-        <textarea
-          class="settings-input la-textarea"
-          data-testid="la-rule-allowed-apps"
-          placeholder={t('local_automation.allowed_apps_placeholder')}
-          value={allowedAppsText}
-          onInput={(e) => onAllowedAppsChange((e.currentTarget as HTMLTextAreaElement).value)}
-        />
-        <span class="la-muted">{t('local_automation.allowed_apps_hint')}</span>
-      </label>
-      <label class="la-field">
-        <span>{t('local_automation.blocked_apps_label')}</span>
-        <textarea
-          class="settings-input la-textarea"
-          data-testid="la-rule-blocked-apps"
-          placeholder={t('local_automation.blocked_apps_placeholder')}
-          value={blockedAppsText}
-          onInput={(e) => onBlockedAppsChange((e.currentTarget as HTMLTextAreaElement).value)}
-        />
-        <span class="la-muted">{t('local_automation.blocked_apps_hint')}</span>
-      </label>
+      {renderField(
+        'allowed',
+        allowedAppsText,
+        onAllowedAppsChange,
+        'local_automation.allowed_apps_label',
+        'local_automation.allowed_apps_placeholder',
+        'local_automation.allowed_apps_hint',
+        'la-rule-allowed-apps-input',
+        'la-rule-allowed-apps',
+        'la-add-current-allowed-btn',
+        'la-add-current-allowed-feedback',
+      )}
+      {renderField(
+        'blocked',
+        blockedAppsText,
+        onBlockedAppsChange,
+        'local_automation.blocked_apps_label',
+        'local_automation.blocked_apps_placeholder',
+        'local_automation.blocked_apps_hint',
+        'la-rule-blocked-apps-input',
+        'la-rule-blocked-apps',
+        'la-add-current-blocked-btn',
+        'la-add-current-blocked-feedback',
+      )}
     </div>
   );
 }

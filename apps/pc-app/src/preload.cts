@@ -84,6 +84,7 @@ const LOCAL_AUTOMATION_CHANNELS = {
   openBluetoothSettings: '__IMCODES_SHARED_LOCAL_AUTOMATION_OPEN_BLUETOOTH_SETTINGS__',
   testAction: '__IMCODES_SHARED_LOCAL_AUTOMATION_TEST_ACTION__',
   pairIosWifi: '__IMCODES_SHARED_LOCAL_AUTOMATION_PAIR_IOS_WIFI__',
+  getPhoneForegroundApp: '__IMCODES_SHARED_LOCAL_AUTOMATION_GET_PHONE_FOREGROUND_APP__',
   changed: '__IMCODES_SHARED_LOCAL_AUTOMATION_CHANGED__',
   notifySession: '__IMCODES_SHARED_LOCAL_AUTOMATION_NOTIFY_SESSION__',
 } as const;
@@ -474,6 +475,8 @@ if (isHttpContext) {
     openBluetoothSettings: () => ipcRenderer.invoke(LOCAL_AUTOMATION_CHANNELS.openBluetoothSettings),
     testAction: (actions: unknown[]) => ipcRenderer.invoke(LOCAL_AUTOMATION_CHANNELS.testAction, actions),
     pairIosWifi: (options?: unknown) => ipcRenderer.invoke(LOCAL_AUTOMATION_CHANNELS.pairIosWifi, options ?? {}),
+    getPhoneForegroundApp: (deviceId: string) =>
+      ipcRenderer.invoke(LOCAL_AUTOMATION_CHANNELS.getPhoneForegroundApp, String(deviceId ?? '')),
     onChanged: (listener: (state: unknown) => void) => {
       const wrapped = (_event: unknown, state: unknown) => {
         try {
