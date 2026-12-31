@@ -24,11 +24,29 @@ export type AdvisoryCouncilRpcAction =
   | 'adopt_subsession'
   | 'detach_slot'
   | 'list_adoptable'
-  | 'update_identities';
+  | 'update_identities'
+  | 'get_identities';
+
+/** Single canonical RPC parameter contract shared between REST routes and WsBridge. */
+export interface AdvisoryCouncilRpcParams {
+  sessionName: string;
+  action: AdvisoryCouncilRpcAction;
+  templateId?: string | null;
+  slots?: AdvisoryCouncilSlotConfig[];
+  slotId?: string;
+  subSessionName?: string;
+  roleLabel?: string;
+  roleGuidance?: string;
+  sharedIdentity?: string;
+  defaultVisibility?: AdvisoryCouncilVoteVisibility;
+  timeoutSec?: number;
+  driftWatchdogMode?: AdvisoryDriftWatchdogMode;
+}
 
 export interface AdvisoryCouncilRpcOutcome {
   ok: boolean;
   config?: AdvisoryCouncilConfig;
+  slotIdentities?: Record<string, import('../../../shared/advisory-council.js').AdvisoryCouncilSlotIdentitySnapshot>;
   alert?: AdvisoryDriftAlertPayload;
   adoptableSubSessions?: AdoptableSubSessionDto[];
   adoptedSessionName?: string;
@@ -50,6 +68,20 @@ interface PendingRpc {
 
 const DEFAULT_RPC_TIMEOUT_MS = 30_000;
 const pendingRpcs = new Map<string, PendingRpc>();
+
+export function forwardAdvisoryCouncilRpc(
+  serverId: string,
+  sendToDaemon: (payload: string) => boolean,
+  params: AdvisoryCouncilRpcParams,
+  timeoutMs?: number,
+): Promise<AdvisoryCouncilRpcOutcome> {
+  return registerPendingAdvisoryCouncilRpc({
+    serverId,
+    sendToDaemon,
+    ...params,
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+  });
+}
 
 export function registerPendingAdvisoryCouncilRpc(params: {
   serverId: string;

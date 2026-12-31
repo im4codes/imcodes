@@ -26,10 +26,12 @@ import {
   ADVISORY_COUNCIL_WIRE_MSG,
   ADVISORY_DRIFT_WATCHDOG_DEFAULT_MODE,
   buildAdvisorRoleIdentity,
-  composeAdvisorSessionIdentity,
+  composeAdvisorSessionIdentityDetailed,
+  extractCouncilSharedIdentity,
   getAdvisorMetadataFromSession,
   getAdvisoryCouncilConfigFromSession,
   getAdvisoryCouncilTemplateById,
+  hasManagedCouncilSharedIdentityBlock,
   isAdvisoryAdvisorSubSession,
   patchTransportConfigAdvisor,
   patchTransportConfigAdvisoryCouncil,
@@ -46,6 +48,7 @@ import {
   type AdvisoryCouncilConfig,
   type AdvisoryCouncilErrorCode,
   type AdvisoryCouncilSlotConfig,
+  type AdvisoryCouncilSlotIdentitySnapshot,
   type AdvisoryCouncilTemplate,
   type AdvisoryCouncilVoteVisibility,
   type AdvisoryDriftWatchdogMode,
@@ -67,8 +70,16 @@ import {
 } from './advisory-council-drift-watchdog.js';
 import {
   defaultRefreshSessionIdentity,
+  getAdvisoryCouncilIdentitiesUnlocked,
+  normalizeRefreshResult,
+  rollbackIdentityWritesWithCas,
   updateAdvisoryCouncilIdentitiesUnlocked,
+  writeIdentityWithCasRetry,
+  type AppliedIdentityWrite,
+  type IdentityProfileSnapshot,
+  type RefreshSessionIdentityResult,
 } from './advisory-council-identities.js';
+import type { LocalIdentityDeleteExpected } from './session-identity-local-store.js';
 import { SESSION_IDENTITY_SCOPES, sessionIdentitySessionKey } from '../../shared/session-identity.js';
 import { persistSessionRecord } from '../agent/session-manager.js';
 import { getSession, listSessions, upsertSession, type SessionRecord } from '../store/session-store.js';
@@ -101,6 +112,7 @@ export type AdvisoryCouncilManageResult =
       ok: true;
       templates?: readonly AdvisoryCouncilTemplate[];
       config?: AdvisoryCouncilConfig;
+      slotIdentities?: Record<string, AdvisoryCouncilSlotIdentitySnapshot>;
       adoptableSubSessions?: AdoptableSubSessionDto[];
       adoptedSessionName?: string;
       detachedSessionName?: string;
@@ -115,6 +127,7 @@ export type AdvisoryCouncilManageResult =
       error: AdvisoryCouncilErrorCode;
       message: string;
       config?: AdvisoryCouncilConfig;
+      slotIdentities?: Record<string, AdvisoryCouncilSlotIdentitySnapshot>;
     };
 
 export interface AdvisoryCouncilProvisionDeps {
@@ -125,18 +138,21 @@ export interface AdvisoryCouncilProvisionDeps {
   getIdentity?: (
     scope: typeof SESSION_IDENTITY_SCOPES.SESSION,
     scopeKey: string,
-  ) => Promise<{ content: string } | null>;
+  ) => Promise<IdentityProfileSnapshot | null>;
   putIdentity?: (input: {
     scope: typeof SESSION_IDENTITY_SCOPES.SESSION;
     scopeKey: string;
     content: string;
     source: 'mcp';
+    expectedRevision?: number | null;
+    expectedContentHash?: string | null;
   }) => Promise<unknown>;
   removeIdentity?: (
     scope: typeof SESSION_IDENTITY_SCOPES.SESSION,
     scopeKey: string,
+    expected?: LocalIdentityDeleteExpected,
   ) => Promise<boolean>;
-  refreshSessionIdentity?: (sessionName: string) => Promise<void>;
+  refreshSessionIdentity?: (sessionName: string) => Promise<void | RefreshSessionIdentityResult>;
   createSubSession?: typeof createSubSessionFromMcp;
   createSubSessionDeps?: CreateSubSessionFromMcpDeps;
   stopSubSession?: (sessionName: string, link: unknown) => Promise<{ ok: boolean; message?: string }>;
@@ -737,6 +753,8 @@ async function applyAdvisoryCouncilConfigUnlocked(
   const createdSlots: string[] = [];
   const newlyCreatedNames: string[] = [];
   const rosterErrors: string[] = [];
+  const appliedReusedWrites: AppliedIdentityWrite[] = [];
+  const refreshTargets = new Set<string>();
   let autoModelIdx = 0;
 
   for (const slot of desiredSlots) {
@@ -749,10 +767,10 @@ async function applyAdvisoryCouncilConfigUnlocked(
       parentBrainSession: brain.name,
       templateId,
     });
-    const identity = composeAdvisorSessionIdentity({
+    const identity = composeAdvisorSessionIdentityDetailed({
       sharedIdentity: effectiveSharedIdentity,
       individualIdentity: roleIndividualIdentity,
-    });
+    }).content;
 
     if (reused) {
       // Use the exact same `sessionIdentitySessionKey(serverId, sessionName)` key as
@@ -765,57 +783,67 @@ async function applyAdvisoryCouncilConfigUnlocked(
         || (prevMeta?.stance ?? undefined) !== (slot.stance ?? undefined)
         || (prevMeta?.templateId ?? null) !== templateId;
       const guidanceChanged = (slot.roleGuidance ?? undefined) !== (prevSlot?.roleGuidance ?? undefined);
-      // Never overwrite an adopted sub-session's custom identity unless explicit new roleGuidance
-      // is provided; refreshing sharedIdentity alone always preserves existing individual text.
-      const shouldSyncIdentity = isAdopted
-        ? (sharedIdentityChanged || Boolean(slot.roleGuidance && guidanceChanged))
-        : (roleChanged || guidanceChanged || sharedIdentityChanged);
+      // Clearing previously saved guidance on an adopted slot must remove the old instruction too.
+      const replaceIndividual = isAdopted
+        ? (guidanceChanged && (Boolean(slot.roleGuidance) || Boolean(prevSlot?.roleGuidance)))
+        : (roleChanged || guidanceChanged);
+
+      // Always inspect reused slot's actual stored shared block when sharedIdentity is supplied
+      // or changed so partial-failure retries and missing-roster recoveries converge every seat.
+      const checkIdentity = replaceIndividual
+        || sharedIdentityChanged
+        || input.sharedIdentity !== undefined
+        || !prevSlot;
 
       let identityChanged = false;
-      if (shouldSyncIdentity) {
+      let escapedMarkers = false;
+      if (checkIdentity) {
         const scopeKey = sessionIdentitySessionKey(serverId, reused.name);
-        let existingIdentity: { content: string } | null;
-        try {
-          existingIdentity = await getIdentityFn(SESSION_IDENTITY_SCOPES.SESSION, scopeKey);
-        } catch (err) {
-          return persistConvergedCouncilState(
-            `Failed to read identity for reused advisor slot "${slot.slotId}": ${err instanceof Error ? err.message : String(err)}`,
-            templateId,
-          );
-        }
-        const replaceIndividual = isAdopted
-          ? Boolean(slot.roleGuidance && guidanceChanged)
-          : (roleChanged || guidanceChanged);
-        const nextContent = replaceIndividual
-          ? identity
-          : composeAdvisorSessionIdentity({
-              sharedIdentity: effectiveSharedIdentity,
-              existingContent: existingIdentity?.content ?? '',
-            });
-        identityChanged = nextContent !== (existingIdentity?.content ?? '');
-        if (identityChanged) {
-          try {
-            if (nextContent) {
-              await putIdentityFn({
-                scope: SESSION_IDENTITY_SCOPES.SESSION,
-                scopeKey,
-                content: nextContent,
-                source: 'mcp',
-              });
-            } else {
-              await removeIdentityFn(SESSION_IDENTITY_SCOPES.SESSION, scopeKey);
+        const writeRes = await writeIdentityWithCasRetry({
+          scopeKey,
+          sessionName: reused.name,
+          deps,
+          computeNext: (current) => {
+            const existingContent = current?.content ?? '';
+            const actualShared = extractCouncilSharedIdentity(existingContent);
+            const targetShared = effectiveSharedIdentity ?? '';
+            if (!replaceIndividual && actualShared === targetShared) {
+              return { content: existingContent, escapedExisting: false };
             }
-          } catch (err) {
-            return persistConvergedCouncilState(
-              `Failed to update identity for reused advisor slot "${slot.slotId}": ${err instanceof Error ? err.message : String(err)}`,
-              templateId,
-            );
-          }
-          await refreshFn(reused.name).catch(() => undefined);
+            if (replaceIndividual) {
+              return composeAdvisorSessionIdentityDetailed({
+                sharedIdentity: effectiveSharedIdentity,
+                individualIdentity: roleIndividualIdentity,
+              });
+            }
+            const existingIsManaged = !isAdopted
+              || hasManagedCouncilSharedIdentityBlock(existingContent)
+              || prevMeta?.sharedMarkersEscaped === true;
+            return composeAdvisorSessionIdentityDetailed({
+              sharedIdentity: effectiveSharedIdentity,
+              existingContent,
+              existingIsManaged,
+            });
+          },
+        });
+        if (!writeRes.ok) {
+          await rollbackIdentityWritesWithCas(appliedReusedWrites, deps);
+          return persistConvergedCouncilState(writeRes.message, templateId);
         }
+        identityChanged = writeRes.changed;
+        escapedMarkers = writeRes.escapedExisting && prevMeta?.sharedMarkersEscaped !== true;
+        if (writeRes.changed) {
+          appliedReusedWrites.push({
+            sessionName: reused.name,
+            scopeKey,
+            previous: writeRes.previous,
+            written: writeRes.written,
+          });
+        }
+        refreshTargets.add(reused.name);
       }
 
-      if (identityChanged || advisorMetadataNeedsUpdate(reused, slot, templateId, brain.name)) {
+      if (identityChanged || escapedMarkers || advisorMetadataNeedsUpdate(reused, slot, templateId, brain.name)) {
         const nextTc = patchTransportConfigAdvisor(reused.transportConfig, {
           slotId: slot.slotId,
           roleKey: slot.roleKey,
@@ -824,6 +852,7 @@ async function applyAdvisoryCouncilConfigUnlocked(
           ...(slot.stance ? { stance: slot.stance } : {}),
           parentBrainSession: brain.name,
           ...(isAdopted ? { adopted: true } : {}),
+          ...(prevMeta?.sharedMarkersEscaped || escapedMarkers ? { sharedMarkersEscaped: true } : {}),
         }, { pin: true });
         const updatedAdvisor: SessionRecord = {
           ...reused,
@@ -950,6 +979,26 @@ async function applyAdvisoryCouncilConfigUnlocked(
   saveSessionLocalAndSync(updatedBrain, upsertFn, persistFn);
   if (!deps.suppressConfigSync) {
     emitCouncilConfigSync(link, freshBrain.name, nextConfig);
+  }
+
+  const refreshFailures: string[] = [];
+  for (const sessionName of refreshTargets) {
+    const rawRes = await refreshFn(sessionName).catch((err) => ({
+      ok: false,
+      message: err instanceof Error ? err.message : String(err),
+    }));
+    const res = normalizeRefreshResult(rawRes);
+    if (!res.ok) {
+      refreshFailures.push(`${sessionName}: ${res.message ?? 'runtime refresh failed'}`);
+    }
+  }
+  if (refreshFailures.length > 0) {
+    return {
+      ok: false,
+      error: ADVISORY_COUNCIL_ERRORS.INTERNAL_ERROR,
+      message: `Config saved, but runtime identity refresh failed: ${refreshFailures.join('; ')}`,
+      config: nextConfig,
+    };
   }
 
   const rosterSynced = rosterErrors.length === 0;
@@ -1184,7 +1233,8 @@ export async function handleAdvisoryCouncilWsApplyRequest(
     | 'adopt_subsession'
     | 'detach_slot'
     | 'list_adoptable'
-    | 'update_identities';
+    | 'update_identities'
+    | 'get_identities';
   const link = (deps.getServerLink ?? (() => getActiveServerLink()))();
 
   // Suppress duplicate CONFIG_SYNC because APPLY_RESULT carries the single authoritative config update.
@@ -1193,6 +1243,8 @@ export async function handleAdvisoryCouncilWsApplyRequest(
   let result: AdvisoryCouncilManageResult;
   if (action === 'remove_slot') {
     result = await removeAdvisoryCouncilSlot(sessionName, typeof msg.slotId === 'string' ? msg.slotId : '', applyDeps);
+  } else if (action === 'get_identities') {
+    result = await getAdvisoryCouncilIdentitiesUnlocked(sessionName, applyDeps, adoptHelpers);
   } else if (action === 'update_identities') {
     result = await updateAdvisoryCouncilIdentities(
       sessionName,

@@ -8,12 +8,15 @@ import {
   IMCODES_COUNCIL_SHARED_IDENTITY_END,
   IMCODES_COUNCIL_SHARED_IDENTITY_START,
   composeAdvisorSessionIdentity,
+  composeAdvisorSessionIdentityDetailed,
   extractAdvisorIndividualIdentity,
   extractCouncilSharedIdentity,
+  hasManagedCouncilSharedIdentityBlock,
   normalizeAdvisoryCouncilConfig,
   sanitizeAdvisorIndividualIdentity,
   sanitizeCouncilSharedIdentity,
   stripCouncilSharedIdentityBlock,
+  unescapeCouncilIdentityMarkers,
 } from '../../shared/advisory-council.js';
 
 describe('shared/advisory-council-identity', () => {
@@ -50,17 +53,21 @@ describe('shared/advisory-council-identity', () => {
     expect(iRes.ok).toBe(true);
     if (!sRes.ok || !iRes.ok) return;
 
-    expect(sRes.value).not.toContain(IMCODES_COUNCIL_SHARED_IDENTITY_END);
-    expect(iRes.value).not.toContain(IMCODES_ADVISOR_INDIVIDUAL_IDENTITY_END);
+    // Sanitization preserves clean readable text; composition reversibly escapes markers.
+    expect(sRes.value).toBe(spoofedShared);
+    expect(iRes.value).toBe(spoofedInd);
 
     const composed = composeAdvisorSessionIdentity({
       sharedIdentity: spoofedShared,
       individualIdentity: spoofedInd,
     });
+    expect(composed.split(IMCODES_COUNCIL_SHARED_IDENTITY_END)).toHaveLength(2);
+    expect(composed.split(IMCODES_ADVISOR_INDIVIDUAL_IDENTITY_START)).toHaveLength(2);
+    expect(composed.split(IMCODES_ADVISOR_INDIVIDUAL_IDENTITY_END)).toHaveLength(2);
     expect(extractCouncilSharedIdentity(composed)).toContain('Line 2');
     expect(extractAdvisorIndividualIdentity(composed)).toContain('Role B');
 
-    const stripped = stripCouncilSharedIdentityBlock(composed);
+    const stripped = stripCouncilSharedIdentityBlock(composed, { unescapeBody: true });
     expect(stripped).toContain('Role B');
     expect(stripped).not.toContain('Line 1');
     expect(stripped).not.toContain('Line 2');
@@ -110,5 +117,61 @@ describe('shared/advisory-council-identity', () => {
     expect(legacy).not.toBeNull();
     expect(legacy?.sharedIdentity).toBeUndefined();
     expect(legacy?.slots[0]?.roleGuidance?.length).toBe(700);
+  });
+
+  it('reversibly preserves paired markers and exact whitespace/newlines inside adopted user text (P0 #2)', () => {
+    const rawUserIdentity = [
+      '  Header line with leading spaces  ',
+      IMCODES_COUNCIL_SHARED_IDENTITY_START,
+      'User pasted example rule that must NOT be deleted.',
+      IMCODES_COUNCIL_SHARED_IDENTITY_END,
+      '',
+      'Middle paragraph\n\n  with blank lines and trailing spaces  ',
+      IMCODES_ADVISOR_INDIVIDUAL_IDENTITY_START,
+      'User pasted individual example block.',
+      IMCODES_ADVISOR_INDIVIDUAL_IDENTITY_END,
+      'Footer line.',
+    ].join('\n');
+
+    // First-time adopt: existingIsManaged = false escapes raw markers reversibly without deleting anything.
+    const injected = composeAdvisorSessionIdentityDetailed({
+      sharedIdentity: 'Council rule V1',
+      existingContent: rawUserIdentity,
+      existingIsManaged: false,
+    });
+    expect(injected.escapedExisting).toBe(true);
+    expect(hasManagedCouncilSharedIdentityBlock(injected.content)).toBe(true);
+    expect(extractCouncilSharedIdentity(injected.content)).toBe('Council rule V1');
+    // Pasted text between paired markers is still intact!
+    expect(injected.content).toContain('User pasted example rule that must NOT be deleted.');
+    expect(injected.content).toContain('User pasted individual example block.');
+
+    // Repeated re-composition with updated shared rule is idempotent and keeps user body intact.
+    const updatedOnce = composeAdvisorSessionIdentityDetailed({
+      sharedIdentity: 'Council rule V2',
+      existingContent: injected.content,
+      existingIsManaged: true,
+    });
+    const updatedTwice = composeAdvisorSessionIdentityDetailed({
+      sharedIdentity: 'Council rule V2',
+      existingContent: updatedOnce.content,
+      existingIsManaged: true,
+    });
+    expect(updatedOnce.content).toBe(updatedTwice.content);
+    expect(extractCouncilSharedIdentity(updatedOnce.content)).toBe('Council rule V2');
+
+    // Detach / clear with unescapeBody restores byte-for-byte original text including whitespace & paired markers.
+    const restored = stripCouncilSharedIdentityBlock(updatedOnce.content, { unescapeBody: true });
+    expect(restored).toBe(rawUserIdentity);
+    expect(unescapeCouncilIdentityMarkers(extractAdvisorIndividualIdentity(updatedOnce.content))).toBe(rawUserIdentity);
+
+    const cleared = composeAdvisorSessionIdentityDetailed({
+      sharedIdentity: '',
+      existingContent: updatedOnce.content,
+      existingIsManaged: true,
+      unescapeBodyWhenUnwrapped: true,
+    });
+    expect(cleared.content).toBe(rawUserIdentity);
+    expect(cleared.escapedExisting).toBe(false);
   });
 });

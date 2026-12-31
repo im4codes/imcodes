@@ -7,7 +7,9 @@
  * - Layer 2: Per-advisor Individual Identity (<= 2000 chars), saved per slot without
  *   modifying the shared council block or sibling advisors.
  *
- * Preserves unsaved drafts across parent re-renders and resets cleanly on scope change.
+ * Drafts, open panels, and in-flight request guards are keyed by
+ * `${slot.slotId}\0${slot.sessionName ?? ''}` so rebinding, detaching, or replacing
+ * a slot never leaks an old advisor's draft or late response onto a new advisor.
  */
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
@@ -16,6 +18,7 @@ import {
   ADVISORY_COUNCIL_SHARED_IDENTITY_MAX_CHARS,
   type AdvisoryCouncilConfig,
   type AdvisoryCouncilSlotConfig,
+  type AdvisoryCouncilSlotIdentitySnapshot,
 } from '@shared/advisory-council.js';
 import { updateAdvisoryCouncilIdentities } from '../api/advisory-council.js';
 
@@ -24,13 +27,38 @@ export interface AdvisoryCouncilIdentityEditorProps {
   sessionName: string;
   relayOrigin?: string | null;
   config: AdvisoryCouncilConfig | null;
+  slotIdentities?: Record<string, AdvisoryCouncilSlotIdentitySnapshot>;
+  persistedSlotIds?: ReadonlySet<string>;
   disabled?: boolean;
-  onConfigUpdated: (config: AdvisoryCouncilConfig) => void;
+  onConfigUpdated: (
+    config: AdvisoryCouncilConfig,
+    slotIdentities?: Record<string, AdvisoryCouncilSlotIdentitySnapshot>,
+  ) => void;
   testIdPrefix?: string;
 }
 
 function codePointLen(value: string): number {
   return [...value].length;
+}
+
+function slotBindingKey(slot: AdvisoryCouncilSlotConfig): string {
+  return `${slot.slotId}\0${slot.sessionName ?? ''}`;
+}
+
+function resolveSlotServerValue(
+  slot: AdvisoryCouncilSlotConfig,
+  slotIdentities?: Record<string, AdvisoryCouncilSlotIdentitySnapshot>,
+): { value: string; overLimit: boolean } {
+  const snapshot = slotIdentities?.[slot.slotId];
+  if (snapshot) {
+    if (snapshot.overLimit) {
+      return { value: snapshot.content, overLimit: true };
+    }
+    if (slot.adopted || !slot.roleGuidance) {
+      return { value: snapshot.content || slot.roleGuidance || '', overLimit: false };
+    }
+  }
+  return { value: slot.roleGuidance ?? '', overLimit: false };
 }
 
 function resolveIdentityError(
@@ -50,11 +78,26 @@ function resolveIdentityError(
   return msg || t('advisoryCouncil.identity.saveFailed');
 }
 
+function pruneMapByKeys<T>(prev: Record<string, T>, liveKeys: ReadonlySet<string>): Record<string, T> {
+  let changed = false;
+  const next: Record<string, T> = {};
+  for (const [key, value] of Object.entries(prev)) {
+    if (liveKeys.has(key)) {
+      next[key] = value;
+    } else {
+      changed = true;
+    }
+  }
+  return changed ? next : prev;
+}
+
 export function AdvisoryCouncilIdentityEditor({
   serverId,
   sessionName,
   relayOrigin = null,
   config,
+  slotIdentities,
+  persistedSlotIds,
   disabled = false,
   onConfigUpdated,
   testIdPrefix = 'council-identity',
@@ -63,7 +106,9 @@ export function AdvisoryCouncilIdentityEditor({
   const scopeKey = `${serverId}\0${sessionName}\0${relayOrigin ?? ''}`;
   const scopeRef = useRef({ scopeKey });
   scopeRef.current = { scopeKey };
-  const mutationSeqRef = useRef(0);
+  const sharedSeqRef = useRef(0);
+  const slotSeqRef = useRef<Record<string, number>>({});
+  const liveBindingKeysRef = useRef<Set<string>>(new Set());
 
   const [sharedOpen, setSharedOpen] = useState(false);
   const [sharedDraft, setSharedDraft] = useState<string>(config?.sharedIdentity ?? '');
@@ -71,61 +116,109 @@ export function AdvisoryCouncilIdentityEditor({
   const [openSlots, setOpenSlots] = useState<Record<string, boolean>>({});
   const [slotDrafts, setSlotDrafts] = useState<Record<string, string>>({});
   const [slotDirty, setSlotDirty] = useState<Record<string, boolean>>({});
-  const [savingKey, setSavingKey] = useState<string | null>(null);
+  const [savingKeys, setSavingKeys] = useState<Record<string, boolean>>({});
   const [errorText, setErrorText] = useState('');
   const [noticeText, setNoticeText] = useState('');
+
+  const slots = config?.slots ?? [];
+  const currentLiveKeys = new Set<string>();
+  for (const slot of slots) {
+    currentLiveKeys.add(slotBindingKey(slot));
+  }
+  liveBindingKeysRef.current = currentLiveKeys;
 
   const prevScopeRef = useRef(scopeKey);
   useEffect(() => {
     if (prevScopeRef.current !== scopeKey) {
       prevScopeRef.current = scopeKey;
-      mutationSeqRef.current += 1;
+      sharedSeqRef.current += 1;
+      slotSeqRef.current = {};
       setSharedDraft(config?.sharedIdentity ?? '');
       setSharedDirty(false);
       const nextDrafts: Record<string, string> = {};
       for (const slot of config?.slots ?? []) {
-        nextDrafts[slot.slotId] = slot.roleGuidance ?? '';
+        const key = slotBindingKey(slot);
+        nextDrafts[key] = resolveSlotServerValue(slot, slotIdentities).value;
       }
       setSlotDrafts(nextDrafts);
       setSlotDirty({});
       setOpenSlots({});
-      setSavingKey(null);
+      setSavingKeys({});
       setErrorText('');
       setNoticeText('');
       return;
     }
+
     if (!sharedDirty) {
       setSharedDraft(config?.sharedIdentity ?? '');
     }
-    setSlotDrafts((prev) => {
-      const next: Record<string, string> = { ...prev };
-      const liveIds = new Set<string>();
-      for (const slot of config?.slots ?? []) {
-        liveIds.add(slot.slotId);
-        if (!slotDirty[slot.slotId]) {
-          next[slot.slotId] = slot.roleGuidance ?? '';
+
+    const liveKeys = new Set<string>();
+    for (const slot of config?.slots ?? []) {
+      liveKeys.add(slotBindingKey(slot));
+    }
+
+    // Invalidate sequence numbers for any detached, removed, or rebound slot bindings.
+    for (const key of Object.keys(slotSeqRef.current)) {
+      if (!liveKeys.has(key)) {
+        delete slotSeqRef.current[key];
+      }
+    }
+
+    setSlotDirty((prev) => pruneMapByKeys(prev, liveKeys));
+    setOpenSlots((prev) => pruneMapByKeys(prev, liveKeys));
+    setSavingKeys((prev) => {
+      let changed = false;
+      const next: Record<string, boolean> = {};
+      for (const [key, value] of Object.entries(prev)) {
+        if (key === 'shared' || liveKeys.has(key.slice('slot:'.length))) {
+          next[key] = value;
+        } else {
+          changed = true;
         }
       }
-      for (const existingId of Object.keys(next)) {
-        if (!liveIds.has(existingId) && !slotDirty[existingId]) {
-          delete next[existingId];
+      return changed ? next : prev;
+    });
+    setSlotDrafts((prev) => {
+      const next: Record<string, string> = {};
+      for (const slot of config?.slots ?? []) {
+        const key = slotBindingKey(slot);
+        if (slotDirty[key] && key in prev) {
+          next[key] = prev[key];
+        } else {
+          next[key] = resolveSlotServerValue(slot, slotIdentities).value;
         }
+      }
+      const prevKeys = Object.keys(prev);
+      const nextKeys = Object.keys(next);
+      if (prevKeys.length === nextKeys.length && nextKeys.every((k) => prev[k] === next[k])) {
+        return prev;
       }
       return next;
     });
-  }, [config?.sharedIdentity, config?.slots, scopeKey, sharedDirty, slotDirty]);
+  }, [config?.sharedIdentity, config?.slots, scopeKey, sharedDirty, slotDirty, slotIdentities]);
 
-  const slots = config?.slots ?? [];
   const sharedServerVal = config?.sharedIdentity ?? '';
   const sharedLen = codePointLen(sharedDraft);
-  const busy = disabled || savingKey !== null;
+  const anySaving = Object.values(savingKeys).some(Boolean);
+  const busy = disabled || anySaving;
+
+  const setKeySaving = (key: string, active: boolean) => {
+    setSavingKeys((prev) => {
+      if (active) return { ...prev, [key]: true };
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  };
 
   const handleSaveShared = async (overrideValue?: string) => {
     if (busy || !serverId || !sessionName) return;
     const nextValue = overrideValue !== undefined ? overrideValue : sharedDraft;
     const capturedScope = scopeKey;
-    const capturedSeq = ++mutationSeqRef.current;
-    setSavingKey('shared');
+    const capturedSeq = ++sharedSeqRef.current;
+    setKeySaving('shared', true);
     setErrorText('');
     setNoticeText('');
     try {
@@ -134,8 +227,11 @@ export function AdvisoryCouncilIdentityEditor({
         { sessionName, sharedIdentity: nextValue },
         relayOrigin,
       );
-      if (scopeRef.current.scopeKey !== capturedScope || mutationSeqRef.current !== capturedSeq) {
+      if (scopeRef.current.scopeKey !== capturedScope || sharedSeqRef.current !== capturedSeq) {
         return;
+      }
+      if (res?.config) {
+        onConfigUpdated(res.config, res.slotIdentities);
       }
       if (res?.ok === false) {
         setErrorText(resolveIdentityError({ code: res.error, message: res.message }, t));
@@ -152,29 +248,38 @@ export function AdvisoryCouncilIdentityEditor({
       };
       setSharedDraft(nextConfig.sharedIdentity ?? '');
       setSharedDirty(false);
-      onConfigUpdated(nextConfig);
+      if (!res?.config) {
+        onConfigUpdated(nextConfig, res?.slotIdentities);
+      }
       setNoticeText(
         nextValue.trim()
           ? t('advisoryCouncil.identity.sharedSavedNotice')
           : t('advisoryCouncil.identity.sharedClearedNotice'),
       );
     } catch (err) {
-      if (scopeRef.current.scopeKey === capturedScope && mutationSeqRef.current === capturedSeq) {
+      if (scopeRef.current.scopeKey === capturedScope && sharedSeqRef.current === capturedSeq) {
         setErrorText(resolveIdentityError(err, t));
       }
     } finally {
-      if (scopeRef.current.scopeKey === capturedScope && mutationSeqRef.current === capturedSeq) {
-        setSavingKey(null);
+      if (scopeRef.current.scopeKey === capturedScope && sharedSeqRef.current === capturedSeq) {
+        setKeySaving('shared', false);
       }
     }
   };
 
-  const handleSaveSlot = async (slot: AdvisoryCouncilSlotConfig) => {
-    if (busy || !serverId || !sessionName) return;
-    const draft = slotDrafts[slot.slotId] ?? slot.roleGuidance ?? '';
+  const handleSaveSlot = async (slot: AdvisoryCouncilSlotConfig, overrideValue?: string) => {
+    const bindingKey = slotBindingKey(slot);
+    const isPersisted = !persistedSlotIds || persistedSlotIds.has(slot.slotId);
+    const resolved = resolveSlotServerValue(slot, slotIdentities);
+    if (busy || !serverId || !sessionName || !isPersisted || resolved.overLimit) return;
+    const draft = overrideValue !== undefined
+      ? overrideValue
+      : (slotDrafts[bindingKey] ?? resolved.value);
     const capturedScope = scopeKey;
-    const capturedSeq = ++mutationSeqRef.current;
-    setSavingKey(`slot:${slot.slotId}`);
+    const capturedSeq = (slotSeqRef.current[bindingKey] ?? 0) + 1;
+    slotSeqRef.current[bindingKey] = capturedSeq;
+    const savingId = `slot:${bindingKey}`;
+    setKeySaving(savingId, true);
     setErrorText('');
     setNoticeText('');
     try {
@@ -183,8 +288,19 @@ export function AdvisoryCouncilIdentityEditor({
         { sessionName, slotId: slot.slotId, roleGuidance: draft },
         relayOrigin,
       );
-      if (scopeRef.current.scopeKey !== capturedScope || mutationSeqRef.current !== capturedSeq) {
+      if (
+        scopeRef.current.scopeKey !== capturedScope
+        || !liveBindingKeysRef.current.has(bindingKey)
+        || slotSeqRef.current[bindingKey] !== capturedSeq
+      ) {
         return;
+      }
+      if (res?.config) {
+        const returnedSlot = res.config.slots.find((s) => s.slotId === slot.slotId);
+        if (!returnedSlot || slotBindingKey(returnedSlot) !== bindingKey) {
+          return;
+        }
+        onConfigUpdated(res.config, res.slotIdentities);
       }
       if (res?.ok === false) {
         setErrorText(resolveIdentityError({ code: res.error, message: res.message }, t));
@@ -201,19 +317,32 @@ export function AdvisoryCouncilIdentityEditor({
         updatedAt: Date.now(),
       };
       const savedSlot = nextConfig.slots.find((s) => s.slotId === slot.slotId);
-      setSlotDrafts((prev) => ({ ...prev, [slot.slotId]: savedSlot?.roleGuidance ?? '' }));
-      setSlotDirty((prev) => ({ ...prev, [slot.slotId]: false }));
-      onConfigUpdated(nextConfig);
+      const savedValue = savedSlot
+        ? resolveSlotServerValue(savedSlot, res?.slotIdentities ?? slotIdentities).value
+        : '';
+      setSlotDrafts((prev) => ({ ...prev, [bindingKey]: savedValue }));
+      setSlotDirty((prev) => ({ ...prev, [bindingKey]: false }));
+      if (!res?.config) {
+        onConfigUpdated(nextConfig, res?.slotIdentities);
+      }
       setNoticeText(t('advisoryCouncil.identity.individualSavedNotice', {
         name: slot.roleLabel || slot.roleKey,
       }));
     } catch (err) {
-      if (scopeRef.current.scopeKey === capturedScope && mutationSeqRef.current === capturedSeq) {
+      if (
+        scopeRef.current.scopeKey === capturedScope
+        && liveBindingKeysRef.current.has(bindingKey)
+        && slotSeqRef.current[bindingKey] === capturedSeq
+      ) {
         setErrorText(resolveIdentityError(err, t));
       }
     } finally {
-      if (scopeRef.current.scopeKey === capturedScope && mutationSeqRef.current === capturedSeq) {
-        setSavingKey(null);
+      if (
+        scopeRef.current.scopeKey === capturedScope
+        && liveBindingKeysRef.current.has(bindingKey)
+        && slotSeqRef.current[bindingKey] === capturedSeq
+      ) {
+        setKeySaving(savingId, false);
       }
     }
   };
@@ -284,7 +413,7 @@ export function AdvisoryCouncilIdentityEditor({
                 disabled={busy || sharedLen > ADVISORY_COUNCIL_SHARED_IDENTITY_MAX_CHARS || (!sharedDirty && sharedDraft === sharedServerVal)}
                 onClick={() => { void handleSaveShared(); }}
               >
-                {savingKey === 'shared' ? t('common.loading') : t('advisoryCouncil.identity.saveShared')}
+                {savingKeys.shared ? t('common.loading') : t('advisoryCouncil.identity.saveShared')}
               </button>
             </div>
           </div>
@@ -294,14 +423,19 @@ export function AdvisoryCouncilIdentityEditor({
       {slots.length > 0 && (
         <div class="advisory-council-individual-list" data-testid={`${testIdPrefix}-individual-list`}>
           {slots.map((slot) => {
-            const isOpen = Boolean(openSlots[slot.slotId]);
-            const serverVal = slot.roleGuidance ?? '';
-            const draft = slotDrafts[slot.slotId] ?? serverVal;
+            const bindingKey = slotBindingKey(slot);
+            const isOpen = Boolean(openSlots[bindingKey]);
+            const resolved = resolveSlotServerValue(slot, slotIdentities);
+            const serverVal = resolved.value;
+            const draft = slotDrafts[bindingKey] ?? serverVal;
             const len = codePointLen(draft);
-            const isDirty = Boolean(slotDirty[slot.slotId]);
+            const isDirty = Boolean(slotDirty[bindingKey]);
+            const isPersisted = !persistedSlotIds || persistedSlotIds.has(slot.slotId);
+            const canEdit = isPersisted && !resolved.overLimit;
+            const isSlotSaving = Boolean(savingKeys[`slot:${bindingKey}`]);
             return (
               <div
-                key={slot.slotId}
+                key={bindingKey}
                 class="advisory-council-individual-item"
                 data-testid={`${testIdPrefix}-slot-${slot.slotId}`}
               >
@@ -310,7 +444,7 @@ export function AdvisoryCouncilIdentityEditor({
                   class="advisory-council-identity-toggle is-compact"
                   data-testid={`${testIdPrefix}-slot-toggle-${slot.slotId}`}
                   aria-expanded={isOpen}
-                  onClick={() => setOpenSlots((prev) => ({ ...prev, [slot.slotId]: !prev[slot.slotId] }))}
+                  onClick={() => setOpenSlots((prev) => ({ ...prev, [bindingKey]: !prev[bindingKey] }))}
                 >
                   <span class="advisory-council-identity-toggle-main">
                     <span aria-hidden="true">{isOpen ? '▾' : '▸'}</span>
@@ -332,23 +466,29 @@ export function AdvisoryCouncilIdentityEditor({
                     data-testid={`${testIdPrefix}-slot-panel-${slot.slotId}`}
                   >
                     <div class="advisory-council-settings-help">
-                      {t('advisoryCouncil.identity.individualHelp')}
+                      {!isPersisted
+                        ? t('advisoryCouncil.identity.saveSlotFirstHint')
+                        : resolved.overLimit
+                          ? t('advisoryCouncil.identity.overLimitHint', { max: ADVISORY_COUNCIL_INDIVIDUAL_IDENTITY_MAX_CHARS })
+                          : t('advisoryCouncil.identity.individualHelp')}
                     </div>
                     <textarea
                       class="input advisory-council-identity-textarea"
                       rows={3}
-                      maxLength={ADVISORY_COUNCIL_INDIVIDUAL_IDENTITY_MAX_CHARS}
+                      maxLength={resolved.overLimit ? undefined : ADVISORY_COUNCIL_INDIVIDUAL_IDENTITY_MAX_CHARS}
+                      readOnly={resolved.overLimit}
                       aria-label={t('advisoryCouncil.identity.individualToggle', {
                         name: slot.roleLabel || slot.roleKey,
                       })}
                       data-testid={`${testIdPrefix}-slot-textarea-${slot.slotId}`}
                       placeholder={t('advisoryCouncil.identity.individualPlaceholder')}
                       value={draft}
-                      disabled={busy}
+                      disabled={busy || !isPersisted}
                       onInput={(e) => {
+                        if (!canEdit) return;
                         const value = (e.target as HTMLTextAreaElement).value;
-                        setSlotDrafts((prev) => ({ ...prev, [slot.slotId]: value }));
-                        setSlotDirty((prev) => ({ ...prev, [slot.slotId]: true }));
+                        setSlotDrafts((prev) => ({ ...prev, [bindingKey]: value }));
+                        setSlotDirty((prev) => ({ ...prev, [bindingKey]: true }));
                         setNoticeText('');
                         setErrorText('');
                       }}
@@ -360,15 +500,33 @@ export function AdvisoryCouncilIdentityEditor({
                       >
                         {len}/{ADVISORY_COUNCIL_INDIVIDUAL_IDENTITY_MAX_CHARS}
                       </span>
-                      <button
-                        type="button"
-                        class="btn btn-primary btn-sm"
-                        data-testid={`${testIdPrefix}-slot-save-${slot.slotId}`}
-                        disabled={busy || len > ADVISORY_COUNCIL_INDIVIDUAL_IDENTITY_MAX_CHARS || (!isDirty && draft === serverVal)}
-                        onClick={() => { void handleSaveSlot(slot); }}
-                      >
-                        {savingKey === `slot:${slot.slotId}` ? t('common.loading') : t('advisoryCouncil.identity.saveIndividual')}
-                      </button>
+                      <div class="advisory-council-identity-actions">
+                        {canEdit && (draft.trim() || serverVal) && (
+                          <button
+                            type="button"
+                            class="btn btn-secondary btn-sm"
+                            data-testid={`${testIdPrefix}-slot-clear-${slot.slotId}`}
+                            disabled={busy}
+                            onClick={() => { void handleSaveSlot(slot, ''); }}
+                          >
+                            {t('advisoryCouncil.identity.clear')}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          class="btn btn-primary btn-sm"
+                          data-testid={`${testIdPrefix}-slot-save-${slot.slotId}`}
+                          disabled={
+                            busy
+                            || !canEdit
+                            || len > ADVISORY_COUNCIL_INDIVIDUAL_IDENTITY_MAX_CHARS
+                            || (!isDirty && draft === serverVal)
+                          }
+                          onClick={() => { void handleSaveSlot(slot); }}
+                        >
+                          {isSlotSaving ? t('common.loading') : t('advisoryCouncil.identity.saveIndividual')}
+                        </button>
+                      </div>
                     </div>
                   </div>
                 )}

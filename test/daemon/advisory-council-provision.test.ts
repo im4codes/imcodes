@@ -148,6 +148,7 @@ function makeHarness(extraSessions: SessionRecord[] = []) {
       identityUpdates.push({ scopeKey, identity: content });
       return { ok: true };
     },
+    refreshSessionIdentity: async () => ({ ok: true }),
     createSubSession: async (input: Parameters<typeof createSubSessionFromMcp>[0]) => {
       createCalls += 1;
       if (failCreateAtCall > 0 && createCalls === failCreateAtCall) {

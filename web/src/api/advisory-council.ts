@@ -7,6 +7,7 @@ import {
   type AdoptableSubSessionDto,
   type AdvisoryCouncilConfig,
   type AdvisoryCouncilSlotConfig,
+  type AdvisoryCouncilSlotIdentitySnapshot,
   type AdvisoryCouncilTemplate,
   type AdvisoryDriftAlertPayload,
   type AdvisoryDriftWatchdogMode,
@@ -36,6 +37,7 @@ export interface AdvisoryCouncilConfigResponse {
   sessionName: string;
   maxAdvisors: number;
   config: AdvisoryCouncilConfig;
+  slotIdentities?: Record<string, AdvisoryCouncilSlotIdentitySnapshot>;
 }
 
 export interface ApplyAdvisoryCouncilRequest {
@@ -65,6 +67,7 @@ export interface AckAdvisoryCouncilDriftAlertResponse {
 export interface ApplyAdvisoryCouncilResponse {
   ok?: boolean;
   config?: AdvisoryCouncilConfig;
+  slotIdentities?: Record<string, AdvisoryCouncilSlotIdentitySnapshot>;
   error?: string;
   message?: string;
 }
@@ -82,8 +85,13 @@ export async function fetchAdvisoryCouncilConfig(
   serverId: string,
   sessionName: string,
   relayOrigin?: string | null,
+  options?: { includeIdentities?: boolean },
 ): Promise<AdvisoryCouncilConfigResponse> {
-  const path = withQuery(`${ADVISORY_COUNCIL_API_PATH}/config`, { serverId, sessionName });
+  const path = withQuery(`${ADVISORY_COUNCIL_API_PATH}/config`, {
+    serverId,
+    sessionName,
+    ...(options?.includeIdentities ? { includeIdentities: '1' } : {}),
+  });
   return relayApiFetch<AdvisoryCouncilConfigResponse>(relayOrigin, path);
 }
 

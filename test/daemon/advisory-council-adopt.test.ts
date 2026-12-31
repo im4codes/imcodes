@@ -119,6 +119,7 @@ function makeHarness(extraSessions: SessionRecord[] = [], openPairsBySession: Re
     putIdentity: async ({ scopeKey, content }) => {
       identities.set(scopeKey, content);
     },
+    refreshSessionIdentity: async () => ({ ok: true }),
     stopSubSession: async (sessionName) => {
       stopped.push(sessionName);
       const rec = localStore.get(sessionName);

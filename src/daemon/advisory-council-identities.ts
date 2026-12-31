@@ -1,47 +1,69 @@
 /**
- * Two-layer identity update handler for Advisory Council.
- * Extracted from `advisory-council-provision.ts` to keep modules concise.
+ * Two-layer identity update & runtime refresh module for Advisory Council.
  *
- * Updates Council Shared Identity and/or a single advisor's Individual Identity
- * in place without stopping, recreating, or restarting any live advisor session.
+ * - Uses CAS (`expectedRevision` / `expectedContentHash`) on every write, delete,
+ *   and rollback so concurrent user edits to individual session identities are
+ *   never overwritten or lost.
+ * - Uses `syncSessionIdentity` for full upper-layer resolution and reports refresh
+ *   failures honestly (never silently returning ok=true).
+ * - Merges all live advisors owned by the Brain via `collectCurrentSlots` so
+ *   missing roster entries are healed automatically on retry.
  */
 
 import {
   ADVISORY_COUNCIL_DEFAULT_TIMEOUT_SEC,
   ADVISORY_COUNCIL_DEFAULT_VISIBILITY,
   ADVISORY_COUNCIL_ERRORS,
+  ADVISORY_COUNCIL_INDIVIDUAL_IDENTITY_MAX_CHARS,
   ADVISORY_DRIFT_WATCHDOG_DEFAULT_MODE,
   buildAdvisorRoleIdentity,
-  composeAdvisorSessionIdentity,
+  composeAdvisorSessionIdentityDetailed,
+  extractAdvisorIndividualIdentity,
   getAdvisorMetadataFromSession,
   getAdvisoryCouncilConfigFromSession,
+  hasManagedAdvisorIndividualBlock,
+  hasManagedCouncilSharedIdentityBlock,
+  patchTransportConfigAdvisor,
   patchTransportConfigAdvisoryCouncil,
   resolveDriftWatchdogEffectiveState,
   sanitizeAdvisorIndividualIdentity,
   sanitizeCouncilSharedIdentity,
   type AdvisoryCouncilConfig,
   type AdvisoryCouncilSlotConfig,
+  type AdvisoryCouncilSlotIdentitySnapshot,
 } from '../../shared/advisory-council.js';
 import {
   SESSION_IDENTITY_SCOPES,
-  renderSessionIdentityProfiles,
-  sessionIdentityProjectKey,
   sessionIdentitySessionKey,
 } from '../../shared/session-identity.js';
-import { applyEffectiveSessionIdentity, persistSessionRecord } from '../agent/session-manager.js';
+import { persistSessionRecord } from '../agent/session-manager.js';
 import { getSession, listSessions, upsertSession, type SessionRecord } from '../store/session-store.js';
 import { getActiveServerLink, type ActiveServerLink } from './active-server-link.js';
+import { collectCurrentSlots } from './advisory-council-adopt.js';
 import { isSessionOrgBound } from './advisory-council-drift-watchdog.js';
 import {
+  SessionIdentityRevisionConflictError,
   getLocalSessionIdentityProfileStrict,
   putLocalSessionIdentityProfile,
   removeLocalSessionIdentityProfile,
+  type LocalIdentityDeleteExpected,
 } from './session-identity-local-store.js';
-import { getEffectiveSessionIdentityProfiles } from './session-identity-mcp-client.js';
+import { syncSessionIdentity } from './session-identity-sync.js';
 import type {
   AdvisoryCouncilManageResult,
   AdvisoryCouncilProvisionDeps,
 } from './advisory-council-provision.js';
+
+export interface IdentityProfileSnapshot {
+  content: string;
+  revision?: number;
+  contentHash?: string;
+}
+
+export interface RefreshSessionIdentityResult {
+  ok: boolean;
+  message?: string;
+}
 
 export interface AdvisoryCouncilIdentityHelpers {
   validateBrainCaller: (
@@ -65,19 +87,272 @@ export interface AdvisoryCouncilIdentityHelpers {
   resolveServerId: () => Promise<string>;
 }
 
-export async function defaultRefreshSessionIdentity(sessionName: string): Promise<void> {
-  const session = getSession(sessionName);
-  if (!session || session.state === 'stopped') return;
-  const effective = await getEffectiveSessionIdentityProfiles({
-    projectKey: sessionIdentityProjectKey({
-      contextNamespace: session.contextNamespace,
-      project: session.projectName,
+export async function defaultRefreshSessionIdentity(
+  sessionName: string,
+): Promise<RefreshSessionIdentityResult> {
+  try {
+    const res = await syncSessionIdentity(sessionName);
+    if (res.status !== 'ok') {
+      return { ok: false, message: res.message ?? `Runtime identity sync failed for "${sessionName}"` };
+    }
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, message: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export function normalizeRefreshResult(
+  raw: void | RefreshSessionIdentityResult,
+): RefreshSessionIdentityResult {
+  if (raw && typeof raw === 'object' && typeof raw.ok === 'boolean') {
+    return raw;
+  }
+  return { ok: true };
+}
+
+export function isIdentityConflictError(err: unknown): boolean {
+  return err instanceof SessionIdentityRevisionConflictError
+    || (err instanceof Error && err.name === 'SessionIdentityRevisionConflictError');
+}
+
+export function buildCasExpected(
+  snapshot: IdentityProfileSnapshot | null,
+): LocalIdentityDeleteExpected | undefined {
+  if (snapshot === null) {
+    return { expectedRevision: null, expectedContentHash: null };
+  }
+  const out: LocalIdentityDeleteExpected = {};
+  if (snapshot.revision !== undefined) out.expectedRevision = snapshot.revision;
+  if (snapshot.contentHash !== undefined) out.expectedContentHash = snapshot.contentHash;
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+export interface AppliedIdentityWrite {
+  sessionName: string;
+  scopeKey: string;
+  previous: IdentityProfileSnapshot | null;
+  written: IdentityProfileSnapshot | null;
+  escapedMarkersSet?: boolean;
+  prevMarkersEscaped?: boolean;
+}
+
+/**
+ * Safely revert only writes whose revision/contentHash still match what this call wrote.
+ * Never overwrites a concurrent user edit made after the failed operation.
+ */
+export async function rollbackIdentityWritesWithCas(
+  applied: readonly AppliedIdentityWrite[],
+  deps: Pick<AdvisoryCouncilProvisionDeps, 'putIdentity' | 'removeIdentity'>,
+): Promise<void> {
+  const putIdentityFn = deps.putIdentity ?? putLocalSessionIdentityProfile;
+  const removeIdentityFn = deps.removeIdentity ?? ((scope, scopeKey, expected) => (
+    removeLocalSessionIdentityProfile(scope, scopeKey, expected)
+  ));
+  for (const entry of [...applied].reverse()) {
+    const writtenCas = entry.written ? buildCasExpected(entry.written) : { expectedRevision: null, expectedContentHash: null };
+    try {
+      if (entry.previous !== null) {
+        await putIdentityFn({
+          scope: SESSION_IDENTITY_SCOPES.SESSION,
+          scopeKey: entry.scopeKey,
+          content: entry.previous.content,
+          source: 'mcp',
+          ...(writtenCas ?? {}),
+        });
+      } else if (entry.written !== null) {
+        await removeIdentityFn(SESSION_IDENTITY_SCOPES.SESSION, entry.scopeKey, writtenCas);
+      }
+    } catch {
+      // Skip rollback on CAS conflict or error so newer concurrent edits remain intact.
+    }
+  }
+}
+
+export async function writeIdentityWithCasRetry(params: {
+  scopeKey: string;
+  sessionName: string;
+  computeNext: (current: IdentityProfileSnapshot | null) => {
+    content: string;
+    escapedExisting: boolean;
+  };
+  deps: Pick<AdvisoryCouncilProvisionDeps, 'getIdentity' | 'putIdentity' | 'removeIdentity'>;
+  maxAttempts?: number;
+}): Promise<
+  | {
+      ok: true;
+      changed: boolean;
+      previous: IdentityProfileSnapshot | null;
+      written: IdentityProfileSnapshot | null;
+      escapedExisting: boolean;
+    }
+  | { ok: false; conflict: boolean; message: string }
+> {
+  const getIdentityFn = params.deps.getIdentity ?? getLocalSessionIdentityProfileStrict;
+  const putIdentityFn = params.deps.putIdentity ?? putLocalSessionIdentityProfile;
+  const removeIdentityFn = params.deps.removeIdentity ?? ((scope, scopeKey, expected) => (
+    removeLocalSessionIdentityProfile(scope, scopeKey, expected)
+  ));
+  const maxAttempts = params.maxAttempts ?? 2;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    let current: IdentityProfileSnapshot | null;
+    try {
+      current = await getIdentityFn(SESSION_IDENTITY_SCOPES.SESSION, params.scopeKey);
+    } catch (err) {
+      return {
+        ok: false,
+        conflict: false,
+        message: `Failed to read identity for "${params.sessionName}": ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+
+    const composed = params.computeNext(current);
+    const currentContent = current?.content ?? '';
+    if (composed.content === currentContent) {
+      return {
+        ok: true,
+        changed: false,
+        previous: current,
+        written: current,
+        escapedExisting: composed.escapedExisting,
+      };
+    }
+
+    const cas = buildCasExpected(current);
+    try {
+      if (composed.content) {
+        const res = await putIdentityFn({
+          scope: SESSION_IDENTITY_SCOPES.SESSION,
+          scopeKey: params.scopeKey,
+          content: composed.content,
+          source: 'mcp',
+          ...(cas ?? {}),
+        }) as { revision?: number; contentHash?: string } | undefined;
+        const written: IdentityProfileSnapshot = {
+          content: composed.content,
+          ...(typeof res?.revision === 'number' ? { revision: res.revision } : {}),
+          ...(typeof res?.contentHash === 'string' ? { contentHash: res.contentHash } : {}),
+        };
+        return {
+          ok: true,
+          changed: true,
+          previous: current,
+          written,
+          escapedExisting: composed.escapedExisting,
+        };
+      } else {
+        await removeIdentityFn(SESSION_IDENTITY_SCOPES.SESSION, params.scopeKey, cas);
+        return {
+          ok: true,
+          changed: true,
+          previous: current,
+          written: null,
+          escapedExisting: composed.escapedExisting,
+        };
+      }
+    } catch (err) {
+      if (isIdentityConflictError(err)) {
+        if (attempt + 1 < maxAttempts) continue;
+        return {
+          ok: false,
+          conflict: true,
+          message: `Concurrent identity edit conflict for "${params.sessionName}"; please retry`,
+        };
+      }
+      return {
+        ok: false,
+        conflict: false,
+        message: `Failed to update identity for "${params.sessionName}": ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+  return { ok: false, conflict: true, message: `Concurrent identity edit conflict for "${params.sessionName}"; please retry` };
+}
+
+export async function readSlotIdentitySnapshots(
+  slots: readonly AdvisoryCouncilSlotConfig[],
+  serverId: string,
+  deps: Pick<AdvisoryCouncilProvisionDeps, 'getIdentity'>,
+): Promise<Record<string, AdvisoryCouncilSlotIdentitySnapshot>> {
+  const getIdentityFn = deps.getIdentity ?? getLocalSessionIdentityProfileStrict;
+  const snapshots: Record<string, AdvisoryCouncilSlotIdentitySnapshot> = {};
+  for (const slot of slots) {
+    if (slot.roleGuidance && slot.roleGuidance.trim()) {
+      const len = [...slot.roleGuidance].length;
+      snapshots[slot.slotId] = {
+        content: slot.roleGuidance,
+        source: 'guidance',
+        overLimit: len > ADVISORY_COUNCIL_INDIVIDUAL_IDENTITY_MAX_CHARS,
+      };
+      continue;
+    }
+    if (!slot.sessionName) {
+      snapshots[slot.slotId] = { content: '', source: 'empty', overLimit: false };
+      continue;
+    }
+    try {
+      const existing = await getIdentityFn(
+        SESSION_IDENTITY_SCOPES.SESSION,
+        sessionIdentitySessionKey(serverId, slot.sessionName),
+      );
+      if (!existing?.content) {
+        snapshots[slot.slotId] = { content: '', source: 'empty', overLimit: false };
+        continue;
+      }
+      // Do not surface boilerplate generated for non-adopted role identities when roleGuidance is empty.
+      const isAdopted = slot.adopted === true;
+      if (!isAdopted && hasManagedAdvisorIndividualBlock(existing.content)) {
+        snapshots[slot.slotId] = { content: '', source: 'empty', overLimit: false };
+        continue;
+      }
+      const extracted = extractAdvisorIndividualIdentity(existing.content);
+      snapshots[slot.slotId] = {
+        content: extracted,
+        source: extracted ? 'custom' : 'empty',
+        overLimit: [...extracted].length > ADVISORY_COUNCIL_INDIVIDUAL_IDENTITY_MAX_CHARS,
+      };
+    } catch {
+      snapshots[slot.slotId] = { content: '', source: 'empty', overLimit: false };
+    }
+  }
+  return snapshots;
+}
+
+export async function getAdvisoryCouncilIdentitiesUnlocked(
+  callerName: string,
+  deps: AdvisoryCouncilProvisionDeps,
+  helpers: AdvisoryCouncilIdentityHelpers,
+): Promise<AdvisoryCouncilManageResult> {
+  const lookup = deps.getSession ?? getSession;
+  const listAll = deps.listSessions ?? (() => listSessions());
+  const resolveServerId = deps.resolveServerId ?? helpers.resolveServerId;
+  const orgPred = deps.isOrgBound ?? isSessionOrgBound;
+  const now = (deps.now ?? Date.now)();
+
+  const auth = helpers.validateBrainCaller(callerName, lookup);
+  if (!auth.ok) return auth.result;
+  const brain = auth.brain;
+  const prevConfig = getAdvisoryCouncilConfigFromSession(lookup(brain.name) ?? brain);
+  const liveAdvisors = helpers.findExistingLiveAdvisorsForBrain(brain.name, listAll());
+  const mergedSlots = collectCurrentSlots(prevConfig, liveAdvisors);
+  const serverId = await resolveServerId().catch(() => '');
+  const slotIdentities = await readSlotIdentitySnapshots(mergedSlots, serverId, deps);
+  const mode = prevConfig?.driftWatchdogMode ?? ADVISORY_DRIFT_WATCHDOG_DEFAULT_MODE;
+  const config: AdvisoryCouncilConfig = {
+    templateId: prevConfig?.templateId ?? null,
+    slots: mergedSlots,
+    ...(prevConfig?.sharedIdentity ? { sharedIdentity: prevConfig.sharedIdentity } : {}),
+    defaultVisibility: prevConfig?.defaultVisibility ?? ADVISORY_COUNCIL_DEFAULT_VISIBILITY,
+    timeoutSec: prevConfig?.timeoutSec ?? ADVISORY_COUNCIL_DEFAULT_TIMEOUT_SEC,
+    driftWatchdogMode: mode,
+    effectiveDriftWatchdog: resolveDriftWatchdogEffectiveState({
+      mode,
+      isOrgBound: orgPred(brain.name, brain),
+      advisorCount: mergedSlots.filter((s) => Boolean(s.sessionName)).length,
     }),
-    sessionName: session.name,
-  });
-  if (effective.status !== 'ok') return;
-  const prompt = renderSessionIdentityProfiles(effective.profiles);
-  applyEffectiveSessionIdentity(session.name, prompt, { refresh: true });
+    updatedAt: prevConfig?.updatedAt ?? now,
+  };
+  return { ok: true, config, slotIdentities };
 }
 
 export async function updateAdvisoryCouncilIdentitiesUnlocked(
@@ -94,9 +369,6 @@ export async function updateAdvisoryCouncilIdentitiesUnlocked(
   const listAll = deps.listSessions ?? (() => listSessions());
   const upsertFn = deps.upsertSession ?? upsertSession;
   const persistFn = deps.persistSession ?? persistSessionRecord;
-  const getIdentityFn = deps.getIdentity ?? getLocalSessionIdentityProfileStrict;
-  const putIdentityFn = deps.putIdentity ?? putLocalSessionIdentityProfile;
-  const removeIdentityFn = deps.removeIdentity ?? ((scope, scopeKey) => removeLocalSessionIdentityProfile(scope, scopeKey));
   const refreshFn = deps.refreshSessionIdentity ?? defaultRefreshSessionIdentity;
   const getLink = deps.getServerLink ?? (() => getActiveServerLink());
   const resolveServerId = deps.resolveServerId ?? helpers.resolveServerId;
@@ -145,11 +417,8 @@ export async function updateAdvisoryCouncilIdentitiesUnlocked(
   }
 
   const liveAdvisors = helpers.findExistingLiveAdvisorsForBrain(brain.name, listAll());
-  const baseSlots: AdvisoryCouncilSlotConfig[] = (prevConfig?.slots ?? []).map((slot) => {
-    const bound = (slot.sessionName ? liveAdvisors.find((a) => a.name === slot.sessionName) : undefined)
-      ?? liveAdvisors.find((a) => getAdvisorMetadataFromSession(a)?.slotId === slot.slotId);
-    return bound ? { ...slot, sessionName: bound.name } : { ...slot };
-  });
+  // Merge orphaned live advisors owned by this Brain so missing roster rows are healed.
+  const baseSlots = collectCurrentSlots(prevConfig, liveAdvisors);
 
   if (hasSlot && !baseSlots.some((s) => s.slotId === cleanSlotId)) {
     return {
@@ -167,94 +436,105 @@ export async function updateAdvisoryCouncilIdentitiesUnlocked(
 
   const serverId = await resolveServerId().catch(() => '');
   const link = getLink();
-
-  // Read every affected live advisor's current identity strictly BEFORE mutating anything.
   const targets = nextSlots.filter((slot) => Boolean(slot.sessionName) && (hasShared || slot.slotId === cleanSlotId));
-  const plannedWrites: Array<{
-    sessionName: string;
-    scopeKey: string;
-    previousContent: string | null;
-    nextContent: string;
-  }> = [];
+
+  const appliedWrites: AppliedIdentityWrite[] = [];
+  const metaUpdates: Array<{ sessionName: string; sharedMarkersEscaped: boolean }> = [];
+
   for (const slot of targets) {
     const sessionName = slot.sessionName!;
     const live = liveAdvisors.find((a) => a.name === sessionName);
     if (!live) continue;
-    const scopeKey = sessionIdentitySessionKey(serverId, sessionName);
-    let existing: { content: string } | null;
-    try {
-      existing = await getIdentityFn(SESSION_IDENTITY_SCOPES.SESSION, scopeKey);
-    } catch (err) {
-      return {
-        ok: false,
-        error: ADVISORY_COUNCIL_ERRORS.INTERNAL_ERROR,
-        message: `Failed to read identity for advisor "${slot.slotId}": ${err instanceof Error ? err.message : String(err)}`,
-      };
-    }
-    const previousContent = existing?.content ?? null;
+    const prevMeta = getAdvisorMetadataFromSession(live);
+    const prevSlot = baseSlots.find((s) => s.slotId === slot.slotId);
     const isTargetSlot = hasSlot && slot.slotId === cleanSlotId;
-    const isAdopted = slot.adopted === true || getAdvisorMetadataFromSession(live)?.adopted === true;
-    // Updating sharedIdentity alone always preserves every advisor's existing individual
-    // identity verbatim. Editing a slot's individual guidance rebuilds only that slot's
-    // role identity (or restores custom text when cleared on an adopted slot).
-    const nextContent = isTargetSlot && (!isAdopted || nextIndividualGuidance !== undefined)
-      ? composeAdvisorSessionIdentity({
-          sharedIdentity: nextSharedIdentity,
-          individualIdentity: buildAdvisorRoleIdentity({
-            roleLabel: slot.roleLabel,
-            roleKey: slot.roleKey,
-            stance: slot.stance,
-            roleGuidance: nextIndividualGuidance,
-            parentBrainSession: brain.name,
-            templateId: prevConfig?.templateId ?? null,
-          }),
-        })
-      : composeAdvisorSessionIdentity({
-          sharedIdentity: nextSharedIdentity,
-          existingContent: previousContent ?? '',
-        });
-    if (nextContent !== (previousContent ?? '')) {
-      plannedWrites.push({ sessionName, scopeKey, previousContent, nextContent });
-    }
-  }
+    const isAdopted = slot.adopted === true || prevMeta?.adopted === true;
+    const scopeKey = sessionIdentitySessionKey(serverId, sessionName);
 
-  const appliedWrites: typeof plannedWrites = [];
-  for (const write of plannedWrites) {
-    try {
-      if (write.nextContent) {
-        await putIdentityFn({
-          scope: SESSION_IDENTITY_SCOPES.SESSION,
-          scopeKey: write.scopeKey,
-          content: write.nextContent,
-          source: 'mcp',
-        });
-      } else {
-        await removeIdentityFn(SESSION_IDENTITY_SCOPES.SESSION, write.scopeKey);
-      }
-      appliedWrites.push(write);
-    } catch (err) {
-      for (const prev of appliedWrites.reverse()) {
-        if (prev.previousContent !== null) {
-          await putIdentityFn({
-            scope: SESSION_IDENTITY_SCOPES.SESSION,
-            scopeKey: prev.scopeKey,
-            content: prev.previousContent,
-            source: 'mcp',
-          }).catch(() => undefined);
-        } else {
-          await removeIdentityFn(SESSION_IDENTITY_SCOPES.SESSION, prev.scopeKey).catch(() => undefined);
+    const writeRes = await writeIdentityWithCasRetry({
+      scopeKey,
+      sessionName,
+      deps,
+      computeNext: (current) => {
+        const previousContent = current?.content ?? '';
+        const hasManagedShared = hasManagedCouncilSharedIdentityBlock(previousContent);
+        const hasManagedInd = hasManagedAdvisorIndividualBlock(previousContent);
+        // When a user explicitly clears roleGuidance on an adopted slot:
+        //  - if it was previously managed as role guidance (wrapper or stored roleGuidance),
+        //    rebuild role baseline WITHOUT the old guidance so old instructions are actually removed;
+        //  - if it was pure raw custom text with no roleGuidance, rebuild baseline without old text.
+        const shouldReplaceIndividual = isTargetSlot && (
+          !isAdopted
+          || nextIndividualGuidance !== undefined
+          || Boolean(prevSlot?.roleGuidance)
+          || hasManagedInd
+          || Boolean(previousContent.trim())
+        );
+
+        if (shouldReplaceIndividual) {
+          const detailed = composeAdvisorSessionIdentityDetailed({
+            sharedIdentity: nextSharedIdentity,
+            individualIdentity: buildAdvisorRoleIdentity({
+              roleLabel: slot.roleLabel,
+              roleKey: slot.roleKey,
+              stance: slot.stance,
+              roleGuidance: nextIndividualGuidance,
+              parentBrainSession: brain.name,
+              templateId: prevConfig?.templateId ?? null,
+            }),
+          });
+          return { content: detailed.content, escapedExisting: false };
         }
-      }
+
+        // Updating sharedIdentity alone ALWAYS preserves every advisor's existing individual text.
+        // If this adopted advisor never received a managed shared block before, treat its body
+        // as raw unmanaged text so literal paired markers inside it are reversibly escaped.
+        const existingIsManaged = !isAdopted || hasManagedShared || prevMeta?.sharedMarkersEscaped === true;
+        return composeAdvisorSessionIdentityDetailed({
+          sharedIdentity: nextSharedIdentity,
+          existingContent: previousContent,
+          existingIsManaged,
+          unescapeBodyWhenUnwrapped: prevMeta?.sharedMarkersEscaped === true && !nextSharedIdentity,
+        });
+      },
+    });
+
+    if (!writeRes.ok) {
+      await rollbackIdentityWritesWithCas(appliedWrites, deps);
       return {
         ok: false,
         error: ADVISORY_COUNCIL_ERRORS.INTERNAL_ERROR,
-        message: `Failed to update identity for "${write.sessionName}": ${err instanceof Error ? err.message : String(err)}`,
+        message: writeRes.message,
       };
+    }
+    if (writeRes.changed) {
+      appliedWrites.push({
+        sessionName,
+        scopeKey,
+        previous: writeRes.previous,
+        written: writeRes.written,
+        prevMarkersEscaped: prevMeta?.sharedMarkersEscaped === true,
+      });
+    }
+    if (writeRes.escapedExisting && prevMeta?.sharedMarkersEscaped !== true) {
+      metaUpdates.push({ sessionName, sharedMarkersEscaped: true });
+    } else if (!nextSharedIdentity && prevMeta?.sharedMarkersEscaped === true && isAdopted) {
+      metaUpdates.push({ sessionName, sharedMarkersEscaped: false });
     }
   }
 
-  for (const write of appliedWrites) {
-    await refreshFn(write.sessionName).catch(() => undefined);
+  for (const metaUpd of metaUpdates) {
+    const cur = lookup(metaUpd.sessionName);
+    const meta = cur ? getAdvisorMetadataFromSession(cur) : null;
+    if (!cur || !meta) continue;
+    const { sharedMarkersEscaped: _oldEscaped, ...restMeta } = meta;
+    const nextMeta = metaUpd.sharedMarkersEscaped ? { ...restMeta, sharedMarkersEscaped: true } : restMeta;
+    const nextTc = patchTransportConfigAdvisor(
+      cur.transportConfig,
+      nextMeta,
+      { pin: true },
+    );
+    helpers.saveSessionLocalAndSync({ ...cur, transportConfig: nextTc, updatedAt: now }, upsertFn, persistFn);
   }
 
   const driftMode = prevConfig?.driftWatchdogMode ?? ADVISORY_DRIFT_WATCHDOG_DEFAULT_MODE;
@@ -284,9 +564,36 @@ export async function updateAdvisoryCouncilIdentitiesUnlocked(
     helpers.emitCouncilConfigSync(link, freshBrain.name, nextConfig);
   }
 
+  // Always refresh EVERY affected live advisor (even when disk bytes already matched)
+  // so retrying after a transient runtime refresh failure heals convergence honestly.
+  const refreshFailures: string[] = [];
+  for (const slot of targets) {
+    const sessionName = slot.sessionName!;
+    const rawRes = await refreshFn(sessionName).catch((err) => ({
+      ok: false,
+      message: err instanceof Error ? err.message : String(err),
+    }));
+    const refreshRes = normalizeRefreshResult(rawRes);
+    if (!refreshRes.ok) {
+      refreshFailures.push(`${slot.slotId}: ${refreshRes.message ?? 'runtime refresh failed'}`);
+    }
+  }
+
+  const slotIdentities = await readSlotIdentitySnapshots(nextSlots, serverId, deps);
+  if (refreshFailures.length > 0) {
+    return {
+      ok: false,
+      error: ADVISORY_COUNCIL_ERRORS.INTERNAL_ERROR,
+      message: `Identity saved, but runtime refresh failed: ${refreshFailures.join('; ')}`,
+      config: nextConfig,
+      slotIdentities,
+    };
+  }
+
   return {
     ok: true,
     config: nextConfig,
+    slotIdentities,
     rosterSynced: true,
   };
 }

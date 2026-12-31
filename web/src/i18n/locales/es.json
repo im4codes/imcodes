@@ -9135,7 +9135,9 @@
       "individualPlaceholder": "Escribe el enfoque o instrucciones específicas de este asesor...",
       "saveIndividual": "Guardar individual",
       "individualSavedNotice": "Identidad individual actualizada para {{name}}.",
-      "saveFailed": "No se pudo actualizar la identidad del consejo. Inténtalo de nuevo."
+      "saveFailed": "No se pudo actualizar la identidad del consejo. Inténtalo de nuevo.",
+    "overLimitHint": "La identidad individual actual de este asesor supera los {{max}} caracteres. Se muestra en solo lectura para evitar truncarla; edítala desde el editor de identidad de sesión.",
+    "saveSlotFirstHint": "Guarda primero la lista de puestos del consejo antes de editar la identidad individual de este nuevo asesor."
     }
   }
 }

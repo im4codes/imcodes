@@ -18,6 +18,7 @@ import {
   type AdoptableSubSessionDto,
   type AdvisoryCouncilConfig,
   type AdvisoryCouncilSlotConfig,
+  type AdvisoryCouncilSlotIdentitySnapshot,
 } from '@shared/advisory-council.js';
 import { sanitizeQuickCollabAlias } from '@shared/quick-collab-agents.js';
 import {
@@ -91,6 +92,7 @@ export function QuickCollabCouncilTab({
 }: QuickCollabCouncilTabProps) {
   const { t } = useTranslation();
   const [adoptable, setAdoptable] = useState<AdoptableSubSessionDto[]>([]);
+  const [slotIdentities, setSlotIdentities] = useState<Record<string, AdvisoryCouncilSlotIdentitySnapshot>>({});
   const [adoptableLoading, setAdoptableLoading] = useState(false);
   const [daemonOffline, setDaemonOffline] = useState(false);
   const [search, setSearch] = useState('');
@@ -98,6 +100,7 @@ export function QuickCollabCouncilTab({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
   const reqSeqRef = useRef(0);
+  const configSeqRef = useRef(0);
 
   const loadAdoptable = useCallback(async (opts?: { silent?: boolean }) => {
     if (!hostServerId || !hostSessionKey) return;
@@ -120,11 +123,15 @@ export function QuickCollabCouncilTab({
   }, [hostServerId, hostSessionKey, relayOrigin]);
 
   useEffect(() => {
+    const seq = ++configSeqRef.current;
+    setSlotIdentities({});
     setErrorMsg(null);
     setNoticeMsg(null);
     void loadAdoptable();
-    void fetchAdvisoryCouncilConfig(hostServerId, hostSessionKey, relayOrigin)
+    void fetchAdvisoryCouncilConfig(hostServerId, hostSessionKey, relayOrigin, { includeIdentities: true })
       .then((res) => {
+        if (configSeqRef.current !== seq) return;
+        if (res?.slotIdentities) setSlotIdentities(res.slotIdentities);
         if (res?.config) onConfigUpdated(res.config);
       })
       .catch(() => {
@@ -167,7 +174,12 @@ export function QuickCollabCouncilTab({
         setErrorMsg(mapCouncilError({ code: res.error, message: res.message }, t));
         return;
       }
+      if (res?.slotIdentities) {
+        configSeqRef.current += 1;
+        setSlotIdentities(res.slotIdentities);
+      }
       if (res?.config) {
+        configSeqRef.current += 1;
         onConfigUpdated(res.config);
         setNoticeMsg(t('advisoryCouncil.settings.appliedNotice', { count: res.config.slots.length }));
       }
@@ -199,7 +211,12 @@ export function QuickCollabCouncilTab({
         setErrorMsg(mapCouncilError({ code: res.error, message: res.message }, t));
         return;
       }
+      if (res?.slotIdentities) {
+        configSeqRef.current += 1;
+        setSlotIdentities(res.slotIdentities);
+      }
       if (res?.config) {
+        configSeqRef.current += 1;
         onConfigUpdated(res.config);
       }
       setNoticeMsg(t('advisoryCouncil.modal.adoptedNotice', { name: sub.label || sub.sessionName }));
@@ -232,7 +249,12 @@ export function QuickCollabCouncilTab({
         setErrorMsg(mapCouncilError({ code: res.error, message: res.message }, t));
         return;
       }
+      if (res?.slotIdentities) {
+        configSeqRef.current += 1;
+        setSlotIdentities(res.slotIdentities);
+      }
       if (res?.config) {
+        configSeqRef.current += 1;
         onConfigUpdated(res.config);
       }
       setNoticeMsg(t('advisoryCouncil.modal.detachedNotice', { name: slot.roleLabel || slot.slotId }));
@@ -395,9 +417,14 @@ export function QuickCollabCouncilTab({
         sessionName={hostSessionKey}
         relayOrigin={relayOrigin}
         config={config}
+        slotIdentities={slotIdentities}
         disabled={busyKey !== null}
         testIdPrefix="council-modal-identity-editor"
-        onConfigUpdated={(next) => {
+        onConfigUpdated={(next, nextSlotIdentities) => {
+          configSeqRef.current += 1;
+          if (nextSlotIdentities) {
+            setSlotIdentities(nextSlotIdentities);
+          }
           onConfigUpdated(next);
         }}
       />

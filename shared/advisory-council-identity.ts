@@ -16,14 +16,29 @@ export const IMCODES_COUNCIL_SHARED_IDENTITY_END = '<!-- IMCODES_COUNCIL_SHARED_
 export const IMCODES_ADVISOR_INDIVIDUAL_IDENTITY_START = '<!-- IMCODES_ADVISOR_INDIVIDUAL_IDENTITY_START -->' as const;
 export const IMCODES_ADVISOR_INDIVIDUAL_IDENTITY_END = '<!-- IMCODES_ADVISOR_INDIVIDUAL_IDENTITY_END -->' as const;
 
-const FORGED_MARKER_RE = /<!--\s*(IMCODES_(?:COUNCIL_SHARED|ADVISOR_INDIVIDUAL)_IDENTITY_(?:START|END))\s*-->/giu;
+const ESCAPE_MARKER_RE = /<!--(\\*)(?=\s*IMCODES_(?:COUNCIL_SHARED|ADVISOR_INDIVIDUAL)_IDENTITY_(?:START|END)\s*-->)/giu;
+const UNESCAPE_MARKER_RE = /<!--(\\*)(?:\\)(?=\s*IMCODES_(?:COUNCIL_SHARED|ADVISOR_INDIVIDUAL)_IDENTITY_(?:START|END)\s*-->)/giu;
 
 function normalizeText(raw: string): string {
   return raw.normalize('NFC').replace(/\r\n?/gu, '\n');
 }
 
-function neutralizeMarkers(text: string): string {
-  return text.replace(FORGED_MARKER_RE, '[$1]');
+/**
+ * Reversible escape for literal Council identity markers inside user-supplied text.
+ * Preserves exact original content across `unescapeCouncilIdentityMarkers(escapeCouncilIdentityMarkers(x)) === x`.
+ */
+export function escapeCouncilIdentityMarkers(text: string): string {
+  return text.replace(ESCAPE_MARKER_RE, '<!--$1\\');
+}
+
+/** Reverse one layer of `escapeCouncilIdentityMarkers`. */
+export function unescapeCouncilIdentityMarkers(text: string): string {
+  return text.replace(UNESCAPE_MARKER_RE, '<!--$1');
+}
+
+export function containsRawCouncilIdentityMarker(text: string | null | undefined): boolean {
+  if (typeof text !== 'string' || !text) return false;
+  return /<!--\s*IMCODES_(?:COUNCIL_SHARED|ADVISOR_INDIVIDUAL)_IDENTITY_(?:START|END)\s*-->/iu.test(text);
 }
 
 function sanitizeBoundedIdentity(
@@ -40,14 +55,14 @@ function sanitizeBoundedIdentity(
   if (raw.includes('\0')) {
     return { ok: false, message: `${fieldLabel} contains invalid null byte` };
   }
-  const cleaned = neutralizeMarkers(normalizeText(raw)).trim();
-  if (!cleaned) {
+  const normalized = normalizeText(raw).trim();
+  if (!normalized) {
     return { ok: true, value: undefined };
   }
-  if ([...cleaned].length > maxChars) {
+  if ([...normalized].length > maxChars) {
     return { ok: false, message: `${fieldLabel} exceeds ${maxChars} chars` };
   }
-  return { ok: true, value: cleaned };
+  return { ok: true, value: normalized };
 }
 
 export function sanitizeCouncilSharedIdentity(
@@ -69,10 +84,40 @@ interface MarkedBlockRange {
 }
 
 /**
- * Find the first complete standalone START..END block with no intervening START lines so
- * an orphan unclosed START marker never captures downstream user text.
+ * Match a managed START..END block ONLY when the START line appears at offset 0.
+ * Never scans into downstream user text to avoid deleting pasted marker pairs.
  */
-function findMarkedBlockRange(
+function findLeadingMarkedBlockRange(
+  text: string,
+  startMarker: string,
+  endMarker: string,
+): MarkedBlockRange | null {
+  const lines = text.split('\n');
+  if (lines.length === 0 || lines[0]!.trim() !== startMarker) {
+    return null;
+  }
+  const openInnerStart = lines[0]!.length + 1;
+  let offset = openInnerStart;
+  for (let i = 1; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    const lineStart = offset;
+    const lineEnd = lineStart + line.length;
+    if (line.trim() === endMarker) {
+      const inner = openInnerStart <= lineStart
+        ? text.slice(openInnerStart, Math.max(openInnerStart, lineStart - 1))
+        : '';
+      return { start: 0, end: lineEnd, inner: inner.trim() };
+    }
+    offset = lineEnd + 1;
+  }
+  return null;
+}
+
+/**
+ * Match the first complete standalone START..END block with no intervening START lines.
+ * Used only inside already-managed content for the individual wrapper block.
+ */
+function findFirstStandaloneBlock(
   text: string,
   startMarker: string,
   endMarker: string,
@@ -89,104 +134,148 @@ function findMarkedBlockRange(
       openStartOffset = lineStart;
       openInnerStart = lineEnd + 1;
     } else if (trimmed === endMarker && openStartOffset >= 0) {
-      const inner = openInnerStart <= lineStart ? text.slice(openInnerStart, Math.max(openInnerStart, lineStart - 1)) : '';
-      return {
-        start: openStartOffset,
-        end: lineEnd,
-        inner: inner.trim(),
-      };
+      const inner = openInnerStart <= lineStart
+        ? text.slice(openInnerStart, Math.max(openInnerStart, lineStart - 1))
+        : '';
+      return { start: openStartOffset, end: lineEnd, inner: inner.trim() };
     }
     offset = lineEnd + 1;
   }
   return null;
 }
 
-function removeAllMarkedBlocks(
-  raw: string,
-  startMarker: string,
-  endMarker: string,
-): string {
-  let current = raw;
-  while (true) {
-    const match = findMarkedBlockRange(current, startMarker, endMarker);
-    if (!match) break;
-    const before = current.slice(0, match.start).replace(/\s+$/u, '');
-    const after = current.slice(match.end).replace(/^\s+/u, '');
-    current = before && after ? `${before}\n\n${after}` : `${before}${after}`;
-  }
-  return current.trim();
-}
-
 function wrapBlock(startMarker: string, content: string, endMarker: string): string {
   return `${startMarker}\n${content}\n${endMarker}`;
 }
 
-/** Remove ONLY the Council Shared Identity marked block, preserving individual identity verbatim. */
-export function stripCouncilSharedIdentityBlock(content: string | null | undefined): string {
+/**
+ * Strip ONLY a leading managed Council Shared Identity block at offset 0.
+ * Never deletes paired markers occurring inside user-authored text.
+ * When `unescapeBody` is true (e.g. on detach after managed adoption), reverses
+ * one layer of `escapeCouncilIdentityMarkers` so original text is restored byte-for-byte.
+ */
+export function stripCouncilSharedIdentityBlock(
+  content: string | null | undefined,
+  opts?: { unescapeBody?: boolean },
+): string {
   if (typeof content !== 'string') return '';
   const normalized = normalizeText(content);
-  return removeAllMarkedBlocks(
-    normalized,
+  const leadingTrimmed = normalized.trimStart();
+  const match = findLeadingMarkedBlockRange(
+    leadingTrimmed,
     IMCODES_COUNCIL_SHARED_IDENTITY_START,
     IMCODES_COUNCIL_SHARED_IDENTITY_END,
   );
+  const remainder = match
+    ? leadingTrimmed.slice(match.end).replace(/^\n+/u, '')
+    : normalized;
+  return opts?.unescapeBody ? unescapeCouncilIdentityMarkers(remainder) : remainder;
 }
 
-/** Extract the Council Shared Identity inner text, or empty string when absent. */
+/** Extract the leading Council Shared Identity text (unescaped), or empty string when absent. */
 export function extractCouncilSharedIdentity(content: string | null | undefined): string {
   if (typeof content !== 'string') return '';
-  const normalized = normalizeText(content);
-  const match = findMarkedBlockRange(
+  const normalized = normalizeText(content).trimStart();
+  const match = findLeadingMarkedBlockRange(
     normalized,
     IMCODES_COUNCIL_SHARED_IDENTITY_START,
     IMCODES_COUNCIL_SHARED_IDENTITY_END,
   );
-  return match ? match.inner : '';
+  return match ? unescapeCouncilIdentityMarkers(match.inner) : '';
+}
+
+/** True when `content` begins with a complete managed Council Shared Identity block. */
+export function hasManagedCouncilSharedIdentityBlock(content: string | null | undefined): boolean {
+  if (typeof content !== 'string') return false;
+  const normalized = normalizeText(content).trimStart();
+  return findLeadingMarkedBlockRange(
+    normalized,
+    IMCODES_COUNCIL_SHARED_IDENTITY_START,
+    IMCODES_COUNCIL_SHARED_IDENTITY_END,
+  ) !== null;
+}
+
+/** True when the individual (non-shared) section is wrapped in the managed Advisor Individual block. */
+export function hasManagedAdvisorIndividualBlock(content: string | null | undefined): boolean {
+  const withoutShared = stripCouncilSharedIdentityBlock(content);
+  if (!withoutShared) return false;
+  return findFirstStandaloneBlock(
+    withoutShared,
+    IMCODES_ADVISOR_INDIVIDUAL_IDENTITY_START,
+    IMCODES_ADVISOR_INDIVIDUAL_IDENTITY_END,
+  ) !== null;
 }
 
 /**
- * Extract the clean individual identity with both the Council Shared Identity block and
- * Advisor Individual Identity wrapper markers removed.
+ * Extract the clean individual identity with any leading managed Council Shared block
+ * and Advisor Individual wrapper removed (unescaped).
  */
-export function extractAdvisorIndividualIdentity(content: string | null | undefined): string {
+export function extractAdvisorIndividualIdentity(
+  content: string | null | undefined,
+  opts?: { unescape?: boolean },
+): string {
   const withoutShared = stripCouncilSharedIdentityBlock(content);
   if (!withoutShared) return '';
-  const match = findMarkedBlockRange(
+  const shouldUnescape = opts?.unescape !== false;
+  const match = findFirstStandaloneBlock(
     withoutShared,
     IMCODES_ADVISOR_INDIVIDUAL_IDENTITY_START,
     IMCODES_ADVISOR_INDIVIDUAL_IDENTITY_END,
   );
-  if (!match) return withoutShared;
+  if (!match) {
+    return shouldUnescape ? unescapeCouncilIdentityMarkers(withoutShared) : withoutShared;
+  }
   const before = withoutShared.slice(0, match.start).replace(/\s+$/u, '');
   const after = withoutShared.slice(match.end).replace(/^\s+/u, '');
   const parts = [before, match.inner, after].filter(Boolean);
-  return parts.join('\n\n').trim();
+  const joined = parts.join('\n\n').trim();
+  return shouldUnescape ? unescapeCouncilIdentityMarkers(joined) : joined;
 }
 
 /**
  * Idempotently compose an advisor's `session`-scoped identity from an optional Council
  * Shared Identity block followed by the advisor's individual identity.
  *
- * - When `individualIdentity` is explicitly supplied, it is wrapped inside
+ * - `existingIsManaged = false` (first-time adopt of raw custom session text): NEVER
+ *   strips any marker block from `existingContent`. Escapes literal markers reversibly
+ *   when wrapping with a managed shared block so detach restores the exact original text.
+ * - `existingIsManaged = true` (default): strips ONLY a leading managed shared block
+ *   at offset 0 and preserves the remaining individual section verbatim.
+ * - When `individualIdentity` is explicitly supplied, it is escaped and wrapped inside
  *   `IMCODES_ADVISOR_INDIVIDUAL_IDENTITY_START..END`.
- * - When `individualIdentity` is omitted, any non-shared content in `existingContent`
- *   (including an already-wrapped block or an adopted sub-session's verbatim custom
- *   identity) is preserved intact without adding wrapper noise.
- * - Forged marker sequences inside user-supplied text are neutralized so boundaries
- *   cannot be spoofed or corrupted.
  */
 export function composeAdvisorSessionIdentity(params: {
   sharedIdentity?: string | null;
   individualIdentity?: string | null;
   existingContent?: string | null;
+  existingIsManaged?: boolean;
+}): { content: string; escapedExisting: boolean } | string;
+export function composeAdvisorSessionIdentity(params: {
+  sharedIdentity?: string | null;
+  individualIdentity?: string | null;
+  existingContent?: string | null;
+  existingIsManaged?: boolean;
 }): string {
+  return composeAdvisorSessionIdentityDetailed(params).content;
+}
+
+export function composeAdvisorSessionIdentityDetailed(params: {
+  sharedIdentity?: string | null;
+  individualIdentity?: string | null;
+  existingContent?: string | null;
+  existingIsManaged?: boolean;
+  unescapeBodyWhenUnwrapped?: boolean;
+}): { content: string; escapedExisting: boolean } {
   const sharedClean = typeof params.sharedIdentity === 'string'
-    ? neutralizeMarkers(normalizeText(params.sharedIdentity)).trim()
+    ? escapeCouncilIdentityMarkers(normalizeText(params.sharedIdentity).trim())
     : '';
+  const isManaged = params.existingIsManaged !== false;
 
   let individualSection = '';
+  let escapedExisting = false;
+
   if (typeof params.individualIdentity === 'string') {
-    const cleanInd = neutralizeMarkers(normalizeText(params.individualIdentity)).trim();
+    const cleanInd = escapeCouncilIdentityMarkers(normalizeText(params.individualIdentity).trim());
     if (cleanInd) {
       individualSection = wrapBlock(
         IMCODES_ADVISOR_INDIVIDUAL_IDENTITY_START,
@@ -195,25 +284,29 @@ export function composeAdvisorSessionIdentity(params: {
       );
     }
   } else if (typeof params.existingContent === 'string') {
-    const stripped = stripCouncilSharedIdentityBlock(params.existingContent);
-    if (stripped) {
-      // Preserve an existing genuine individual block verbatim while neutralizing
-      // any forged markers outside/inside unwrapped content.
-      const existingBlock = findMarkedBlockRange(
-        stripped,
-        IMCODES_ADVISOR_INDIVIDUAL_IDENTITY_START,
-        IMCODES_ADVISOR_INDIVIDUAL_IDENTITY_END,
-      );
-      if (existingBlock) {
-        const before = neutralizeMarkers(stripped.slice(0, existingBlock.start)).trim();
-        const inner = neutralizeMarkers(existingBlock.inner).trim();
-        const after = neutralizeMarkers(stripped.slice(existingBlock.end)).trim();
-        const wrapped = inner
-          ? wrapBlock(IMCODES_ADVISOR_INDIVIDUAL_IDENTITY_START, inner, IMCODES_ADVISOR_INDIVIDUAL_IDENTITY_END)
-          : '';
-        individualSection = [before, wrapped, after].filter(Boolean).join('\n\n').trim();
-      } else {
-        individualSection = neutralizeMarkers(stripped).trim();
+    if (!isManaged) {
+      // Raw unmanaged custom identity: NEVER strip marker blocks or line whitespace inside user text.
+      const rawBody = normalizeText(params.existingContent);
+      if (rawBody.trim()) {
+        if (sharedClean) {
+          const escaped = escapeCouncilIdentityMarkers(rawBody);
+          escapedExisting = escaped !== rawBody;
+          individualSection = escaped;
+        } else {
+          // No shared block being injected: leave raw unmanaged text completely untouched.
+          individualSection = rawBody;
+        }
+      }
+    } else {
+      const stripped = stripCouncilSharedIdentityBlock(params.existingContent);
+      if (stripped.trim()) {
+        // Already managed: preserve the entire non-shared individual section verbatim;
+        // unescape only when explicitly unwrapping the shared block back to raw text.
+        if (!sharedClean && params.unescapeBodyWhenUnwrapped) {
+          individualSection = unescapeCouncilIdentityMarkers(stripped);
+        } else {
+          individualSection = stripped;
+        }
       }
     }
   }
@@ -229,5 +322,5 @@ export function composeAdvisorSessionIdentity(params: {
   if (individualSection) {
     sections.push(individualSection);
   }
-  return sections.join('\n\n');
+  return { content: sections.join('\n\n'), escapedExisting };
 }

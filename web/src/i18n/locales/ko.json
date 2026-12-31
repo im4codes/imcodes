@@ -9135,7 +9135,9 @@
       "individualPlaceholder": "이 참모 전용 역할 기준이나 지침을 입력하세요...",
       "saveIndividual": "개별 저장",
       "individualSavedNotice": "{{name}}의 개별 정체성을 업데이트했습니다.",
-      "saveFailed": "정체성 업데이트에 실패했습니다. 다시 시도해 주세요."
+      "saveFailed": "정체성 업데이트에 실패했습니다. 다시 시도해 주세요.",
+    "overLimitHint": "이 참모의 기존 개별 정체성이 {{max}}자를 초과했습니다. 잘림을 방지하기 위해 읽기 전용으로 표시됩니다. 세션 정체성 편집기에서 수정하세요.",
+    "saveSlotFirstHint": "이 새 참모의 개별 정체성을 편집하기 전에 먼저 좌석 목록을 저장하세요."
     }
   }
 }

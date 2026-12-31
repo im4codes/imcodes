@@ -9135,7 +9135,9 @@
       "individualPlaceholder": "Enter role-specific focus or instructions for this advisor...",
       "saveIndividual": "Save Individual",
       "individualSavedNotice": "Updated individual identity for {{name}}.",
-      "saveFailed": "Could not update council identity. Please try again."
+      "saveFailed": "Could not update council identity. Please try again.",
+    "overLimitHint": "This advisor's existing individual identity exceeds {{max}} characters. It is shown read-only here to avoid truncation; edit it from the session identity editor.",
+    "saveSlotFirstHint": "Save the council slot list before editing this new advisor's individual identity."
     }
   }
 }

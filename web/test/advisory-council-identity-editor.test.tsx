@@ -10,10 +10,22 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const apiMocks = vi.hoisted(() => ({
   updateAdvisoryCouncilIdentities: vi.fn(),
+  fetchAdvisoryCouncilConfig: vi.fn(),
+  applyAdvisoryCouncilConfig: vi.fn(),
+  removeAdvisoryCouncilSlot: vi.fn(),
+  fetchAdoptableSubSessions: vi.fn(),
+  adoptAdvisoryCouncilSubSession: vi.fn(),
+  detachAdvisoryCouncilSlot: vi.fn(),
 }));
 
 vi.mock('../src/api/advisory-council.js', () => ({
   updateAdvisoryCouncilIdentities: apiMocks.updateAdvisoryCouncilIdentities,
+  fetchAdvisoryCouncilConfig: apiMocks.fetchAdvisoryCouncilConfig,
+  applyAdvisoryCouncilConfig: apiMocks.applyAdvisoryCouncilConfig,
+  removeAdvisoryCouncilSlot: apiMocks.removeAdvisoryCouncilSlot,
+  fetchAdoptableSubSessions: apiMocks.fetchAdoptableSubSessions,
+  adoptAdvisoryCouncilSubSession: apiMocks.adoptAdvisoryCouncilSubSession,
+  detachAdvisoryCouncilSlot: apiMocks.detachAdvisoryCouncilSlot,
 }));
 
 vi.mock('react-i18next', () => ({
@@ -26,6 +38,9 @@ vi.mock('react-i18next', () => ({
 }));
 
 import { AdvisoryCouncilIdentityEditor } from '../src/components/AdvisoryCouncilIdentityEditor.js';
+import { AdvisoryCouncilSettingsSection } from '../src/components/AdvisoryCouncilSettingsSection.js';
+import { QuickCollabCouncilTab } from '../src/components/QuickCollabCouncilTab.js';
+import { __resetAdvisoryCouncilStoreForTests } from '../src/stores/advisory-council-store.js';
 import type { AdvisoryCouncilConfig } from '@shared/advisory-council.js';
 
 const LOCALES = ['en', 'zh-CN', 'zh-TW', 'es', 'ru', 'ja', 'ko'] as const;
@@ -33,6 +48,7 @@ const LOCALES = ['en', 'zh-CN', 'zh-TW', 'es', 'ru', 'ja', 'ko'] as const;
 describe('AdvisoryCouncilIdentityEditor & 7-locale parity', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    __resetAdvisoryCouncilStoreForTests();
   });
 
   afterEach(() => {
@@ -60,14 +76,11 @@ describe('AdvisoryCouncilIdentityEditor & 7-locale parity', () => {
     }));
 
     fireEvent.click(getByTestId('id-ed-shared-toggle'));
-    const sharedTa = getByTestId('id-ed-shared-textarea') as HTMLTextAreaElement;
-    fireEvent.input(sharedTa, { target: { value: 'Draft shared rule' } });
+    fireEvent.input(getByTestId('id-ed-shared-textarea'), { target: { value: 'Draft shared rule' } });
 
     fireEvent.click(getByTestId('id-ed-slot-toggle-slot_1'));
-    const slotTa = getByTestId('id-ed-slot-textarea-slot_1') as HTMLTextAreaElement;
-    fireEvent.input(slotTa, { target: { value: 'Draft arch guidance' } });
+    fireEvent.input(getByTestId('id-ed-slot-textarea-slot_1'), { target: { value: 'Draft arch guidance' } });
 
-    // Parent re-renders with new object identity & updated timestamp: dirty drafts must survive!
     rerender(h(AdvisoryCouncilIdentityEditor, {
       serverId: 'srv_1',
       sessionName: 'deck_app_brain',
@@ -114,11 +127,176 @@ describe('AdvisoryCouncilIdentityEditor & 7-locale parity', () => {
     });
   });
 
+  it('isolates drafts per session binding and ignores late replies after slot rebind (P0 #8)', async () => {
+    let resolveLate!: (v: unknown) => void;
+    apiMocks.updateAdvisoryCouncilIdentities.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveLate = resolve; }),
+    );
+    const onConfigUpdated = vi.fn();
+    const configA: AdvisoryCouncilConfig = {
+      templateId: null,
+      slots: [{ slotId: 'slot_1', roleKey: 'r', roleLabel: 'Advisor A', roleGuidance: 'Old A', sessionName: 'deck_sub_a' }],
+      updatedAt: 1000,
+    };
+
+    const { getByTestId, rerender } = render(h(AdvisoryCouncilIdentityEditor, {
+      serverId: 'srv_1',
+      sessionName: 'deck_app_brain',
+      config: configA,
+      onConfigUpdated,
+      testIdPrefix: 'id-ed',
+    }));
+
+    fireEvent.click(getByTestId('id-ed-slot-toggle-slot_1'));
+    fireEvent.input(getByTestId('id-ed-slot-textarea-slot_1'), { target: { value: 'Draft for A' } });
+    fireEvent.click(getByTestId('id-ed-slot-save-slot_1'));
+
+    // Rebind slot_1 to deck_sub_b while save for deck_sub_a is still in flight.
+    const configB: AdvisoryCouncilConfig = {
+      templateId: null,
+      slots: [{ slotId: 'slot_1', roleKey: 'r', roleLabel: 'Advisor B', roleGuidance: 'Init B', sessionName: 'deck_sub_b' }],
+      updatedAt: 2000,
+    };
+    rerender(h(AdvisoryCouncilIdentityEditor, {
+      serverId: 'srv_1',
+      sessionName: 'deck_app_brain',
+      config: configB,
+      onConfigUpdated,
+      testIdPrefix: 'id-ed',
+    }));
+
+    // Old late response resolves -> must be discarded!
+    resolveLate({
+      ok: true,
+      config: { ...configA, slots: [{ ...configA.slots[0]!, roleGuidance: 'Draft for A' }], updatedAt: 3000 },
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(onConfigUpdated).not.toHaveBeenCalled();
+
+    // Opening slot_1 now shows Advisor B's value, not Advisor A's draft.
+    fireEvent.click(getByTestId('id-ed-slot-toggle-slot_1'));
+    expect((getByTestId('id-ed-slot-textarea-slot_1') as HTMLTextAreaElement).value).toBe('Init B');
+  });
+
+  it('preserves Settings unsaved drafts when saving shared identity and disables Save for unpersisted slots (P0 #8)', async () => {
+    const initialConfig: AdvisoryCouncilConfig = {
+      templateId: 'lightweight_1',
+      sharedIdentity: 'Shared v1',
+      slots: [{ slotId: 'slot_1', roleKey: 'devils_advocate', roleLabel: 'Risk Challenger', roleGuidance: 'Focus edge', sessionName: 'deck_sub_1' }],
+      updatedAt: 1000,
+    };
+    apiMocks.fetchAdvisoryCouncilConfig.mockResolvedValue({
+      serverId: 'srv_1',
+      sessionName: 'deck_app_brain',
+      maxAdvisors: 5,
+      config: initialConfig,
+    });
+    apiMocks.updateAdvisoryCouncilIdentities.mockResolvedValue({
+      ok: true,
+      config: { ...initialConfig, sharedIdentity: 'Shared v2', updatedAt: 2000 },
+    });
+
+    const { getByTestId } = render(h(AdvisoryCouncilSettingsSection, {
+      serverId: 'srv_1',
+      sessionName: 'deck_app_brain',
+      isMainSession: true,
+      initialConfig,
+    }));
+
+    await waitFor(() => {
+      expect(apiMocks.fetchAdvisoryCouncilConfig).toHaveBeenCalledWith(
+        'srv_1',
+        'deck_app_brain',
+        null,
+        { includeIdentities: true },
+      );
+    });
+
+    // Make Settings dirty by editing slot_1 label and adding a new unpersisted slot_2.
+    fireEvent.input(getByTestId('advisory-council-role-input-slot_1'), { target: { value: 'Renamed Role' } });
+    fireEvent.click(getByTestId('advisory-council-add-btn'));
+
+    // Individual save on unpersisted slot_2 MUST be disabled.
+    fireEvent.click(getByTestId('advisory-council-identity-slot-toggle-slot_2'));
+    expect((getByTestId('advisory-council-identity-slot-save-slot_2') as HTMLButtonElement).disabled).toBe(true);
+
+    // Save Shared Identity -> dirty Settings edits (renamed label + slot_2 + Save button) MUST survive!
+    fireEvent.click(getByTestId('advisory-council-identity-shared-toggle'));
+    fireEvent.input(getByTestId('advisory-council-identity-shared-textarea'), { target: { value: 'Shared v2' } });
+    fireEvent.click(getByTestId('advisory-council-identity-shared-save'));
+
+    await waitFor(() => {
+      expect(apiMocks.updateAdvisoryCouncilIdentities).toHaveBeenCalledWith(
+        'srv_1',
+        { sessionName: 'deck_app_brain', sharedIdentity: 'Shared v2' },
+        null,
+      );
+    });
+    expect((getByTestId('advisory-council-role-input-slot_1') as HTMLInputElement).value).toBe('Renamed Role');
+    expect(getByTestId('advisory-council-slot-slot_2')).toBeTruthy();
+    expect(getByTestId('advisory-council-save-btn')).toBeTruthy();
+  });
+
+  it('displays adopted custom individual identity from slotIdentities in QuickCollabCouncilTab and locks over-limit text (P0 #3)', async () => {
+    const adoptedConfig: AdvisoryCouncilConfig = {
+      templateId: null,
+      slots: [
+        { slotId: 'slot_1', roleKey: 'custom', roleLabel: 'Adopted One', sessionName: 'deck_sub_a', adopted: true },
+        { slotId: 'slot_2', roleKey: 'huge', roleLabel: 'Huge One', sessionName: 'deck_sub_h', adopted: true },
+      ],
+      updatedAt: 1000,
+    };
+    apiMocks.fetchAdoptableSubSessions.mockResolvedValue({
+      serverId: 'srv_1',
+      sessionName: 'deck_app_brain',
+      adoptableSubSessions: [],
+      daemonOffline: false,
+    });
+    apiMocks.fetchAdvisoryCouncilConfig.mockResolvedValue({
+      serverId: 'srv_1',
+      sessionName: 'deck_app_brain',
+      maxAdvisors: 5,
+      config: adoptedConfig,
+      slotIdentities: {
+        slot_1: { content: 'Adopted custom rules loaded live', source: 'custom', overLimit: false },
+        slot_2: { content: 'x'.repeat(2100), source: 'custom', overLimit: true },
+      },
+    });
+
+    const { getByTestId } = render(h(QuickCollabCouncilTab, {
+      hostServerId: 'srv_1',
+      hostSessionKey: 'deck_app_brain',
+      config: adoptedConfig,
+      councilMembers: [],
+      onConfigUpdated: vi.fn(),
+      onCloseModal: vi.fn(),
+    }));
+
+    await waitFor(() => {
+      expect(apiMocks.fetchAdvisoryCouncilConfig).toHaveBeenCalledWith(
+        'srv_1',
+        'deck_app_brain',
+        null,
+        { includeIdentities: true },
+      );
+    });
+
+    fireEvent.click(getByTestId('council-modal-identity-editor-slot-toggle-slot_1'));
+    expect((getByTestId('council-modal-identity-editor-slot-textarea-slot_1') as HTMLTextAreaElement).value).toBe(
+      'Adopted custom rules loaded live',
+    );
+
+    fireEvent.click(getByTestId('council-modal-identity-editor-slot-toggle-slot_2'));
+    expect((getByTestId('council-modal-identity-editor-slot-textarea-slot_2') as HTMLTextAreaElement).readOnly).toBe(true);
+    expect((getByTestId('council-modal-identity-editor-slot-save-slot_2') as HTMLButtonElement).disabled).toBe(true);
+  });
+
   it('ships complete advisoryCouncil.identity keys across all 7 locales without banned jargon', () => {
     const baseDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../src/i18n/locales');
     const enJson = JSON.parse(readFileSync(path.join(baseDir, 'en.json'), 'utf8'));
     const enKeys = Object.keys(enJson.advisoryCouncil.identity).sort();
-    expect(enKeys.length).toBeGreaterThanOrEqual(12);
+    expect(enKeys.length).toBeGreaterThanOrEqual(15);
 
     for (const locale of LOCALES) {
       const json = JSON.parse(readFileSync(path.join(baseDir, `${locale}.json`), 'utf8'));

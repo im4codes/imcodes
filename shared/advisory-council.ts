@@ -26,11 +26,17 @@ export {
   IMCODES_COUNCIL_SHARED_IDENTITY_END,
   IMCODES_COUNCIL_SHARED_IDENTITY_START,
   composeAdvisorSessionIdentity,
+  composeAdvisorSessionIdentityDetailed,
+  containsRawCouncilIdentityMarker,
+  escapeCouncilIdentityMarkers,
   extractAdvisorIndividualIdentity,
   extractCouncilSharedIdentity,
+  hasManagedAdvisorIndividualBlock,
+  hasManagedCouncilSharedIdentityBlock,
   sanitizeAdvisorIndividualIdentity,
   sanitizeCouncilSharedIdentity,
   stripCouncilSharedIdentityBlock,
+  unescapeCouncilIdentityMarkers,
 } from './advisory-council-identity.js';
 
 export {
@@ -162,6 +168,8 @@ export interface AdvisoryAdvisorMetadata {
   stance?: string;
   parentBrainSession?: string;
   adopted?: boolean;
+  /** True when user-authored markers inside an adopted identity were escaped on injection. */
+  sharedMarkersEscaped?: boolean;
 }
 
 export interface AdvisoryCouncilSlotConfig {
@@ -175,6 +183,13 @@ export interface AdvisoryCouncilSlotConfig {
   effort?: string;
   sessionName?: string | null;
   adopted?: boolean;
+}
+
+/** Read-only per-slot identity snapshot returned on demand to UI editors (never stored in transport_config). */
+export interface AdvisoryCouncilSlotIdentitySnapshot {
+  content: string;
+  source: 'guidance' | 'custom' | 'empty';
+  overLimit: boolean;
 }
 
 export interface AdoptableSubSessionDto {
@@ -505,6 +520,7 @@ export function normalizeAdvisorMetadata(raw: unknown): AdvisoryAdvisorMetadata 
     ? obj.parentBrainSession.trim()
     : undefined;
   const adopted = obj.adopted === true;
+  const sharedMarkersEscaped = obj.sharedMarkersEscaped === true;
   return {
     slotId: truncateCodePoints(slotId, ADVISORY_COUNCIL_ROLE_KEY_MAX_CHARS),
     roleKey: truncateCodePoints(roleKey, ADVISORY_COUNCIL_ROLE_KEY_MAX_CHARS),
@@ -513,6 +529,7 @@ export function normalizeAdvisorMetadata(raw: unknown): AdvisoryAdvisorMetadata 
     ...(stance ? { stance } : {}),
     ...(parentBrainSession ? { parentBrainSession } : {}),
     ...(adopted ? { adopted: true } : {}),
+    ...(sharedMarkersEscaped ? { sharedMarkersEscaped: true } : {}),
   };
 }
 

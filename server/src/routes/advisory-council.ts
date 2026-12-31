@@ -9,10 +9,10 @@ import type { Env } from '../env.js';
 import { requireAuth } from '../security/authorization.js';
 import { WsBridge } from '../ws/bridge.js';
 import {
+  forwardAdvisoryCouncilRpc,
   registerPendingAdvisoryCouncilDriftAckRpc,
-  registerPendingAdvisoryCouncilRpc,
-  type AdvisoryCouncilRpcAction,
   type AdvisoryCouncilRpcOutcome,
+  type AdvisoryCouncilRpcParams,
 } from '../ws/advisory-council-rpc.js';
 import { broadcastQuickCollabAgentsUpdated } from './quick-collab.js';
 import {
@@ -38,21 +38,6 @@ import {
   type AdvisoryDriftWatchdogMode,
 } from '../../../shared/advisory-council.js';
 import { isQuickCollabSubSessionKey } from '../../../shared/quick-collab-agents.js';
-
-interface AdvisoryCouncilRpcParams {
-  sessionName: string;
-  action: AdvisoryCouncilRpcAction;
-  templateId?: string | null;
-  slots?: AdvisoryCouncilSlotConfig[];
-  slotId?: string;
-  subSessionName?: string;
-  roleLabel?: string;
-  roleGuidance?: string;
-  sharedIdentity?: string;
-  defaultVisibility?: AdvisoryCouncilVoteVisibility;
-  timeoutSec?: number;
-  driftWatchdogMode?: AdvisoryDriftWatchdogMode;
-}
 
 export interface AdvisoryCouncilRouteDeps {
   getBridge?: (serverId: string) => {
@@ -189,22 +174,11 @@ async function dispatchToDaemon(
   }
   if (typeof bridge.sendToDaemon === 'function') {
     const sendToDaemon = bridge.sendToDaemon.bind(bridge);
-    return registerPendingAdvisoryCouncilRpc({
+    return forwardAdvisoryCouncilRpc(
       serverId,
-      sessionName: params.sessionName,
-      sendToDaemon: (payload) => sendToDaemon(payload) === true,
-      action: params.action,
-      templateId: params.templateId,
-      slots: params.slots,
-      slotId: params.slotId,
-      subSessionName: params.subSessionName,
-      roleLabel: params.roleLabel,
-      roleGuidance: params.roleGuidance,
-      sharedIdentity: params.sharedIdentity,
-      defaultVisibility: params.defaultVisibility,
-      timeoutSec: params.timeoutSec,
-      driftWatchdogMode: params.driftWatchdogMode,
-    });
+      (payload) => sendToDaemon(payload) === true,
+      params,
+    );
   }
   return { ok: false, error: ADVISORY_COUNCIL_ERRORS.DAEMON_OFFLINE, message: 'Target daemon RPC unavailable' };
 }
@@ -320,14 +294,24 @@ advisoryCouncilRoutes.get('/config', requireAuth(), async (c: Context<{ Bindings
   const userId = c.get('userId');
   const serverId = c.req.query('serverId')?.trim() ?? '';
   const sessionName = c.req.query('sessionName')?.trim() ?? '';
+  const includeIdentities = c.req.query('includeIdentities') === '1';
   const auth = await authorizeOwnedMainSession(c.env.DB, userId, serverId, sessionName);
   if (!auth.ok) return c.json({ error: auth.error, message: auth.message }, auth.status);
   const now = (customDeps?.now ?? Date.now)();
+  const stored = readStoredConfig(serverId, sessionName, auth.session, now);
+  let slotIdentities: AdvisoryCouncilRpcOutcome['slotIdentities'];
+  if (includeIdentities) {
+    const liveRes = await dispatchToDaemon(serverId, { sessionName, action: 'get_identities' });
+    if (liveRes.ok && liveRes.slotIdentities) {
+      slotIdentities = liveRes.slotIdentities;
+    }
+  }
   return c.json({
     serverId,
     sessionName,
     maxAdvisors: ADVISORY_COUNCIL_MAX_ADVISORS,
-    config: readStoredConfig(serverId, sessionName, auth.session, now),
+    config: stored,
+    ...(slotIdentities ? { slotIdentities } : {}),
   });
 });
 

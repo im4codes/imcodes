@@ -9135,7 +9135,9 @@
       "individualPlaceholder": "输入该参谋专属的关注重点或指令...",
       "saveIndividual": "保存独立身份",
       "individualSavedNotice": "已更新「{{name}}」的独立身份。",
-      "saveFailed": "更新参谋身份失败，请重试。"
+      "saveFailed": "更新参谋身份失败，请重试。",
+    "overLimitHint": "该参谋当前独立身份超过 {{max}} 字，此处以只读方式展示以避免截断；如需修改请在会话身份编辑器中调整。",
+    "saveSlotFirstHint": "请先保存参谋席位列表，再编辑此新增参谋的独立身份。"
     }
   }
 }

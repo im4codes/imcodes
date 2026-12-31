@@ -53,9 +53,10 @@ import { ACCOUNT_WS_CLOSE_CODE, USER_STATUS, isUserStatusActive, userStatusDenia
 import { AUTH_ERROR_CODES } from '../../../shared/auth-error-codes.js';
 import { applyCronExecutionResult } from '../cron/execution-result.js';
 import {
+  forwardAdvisoryCouncilRpc,
   handleAdvisoryCouncilWsMessage,
-  registerPendingAdvisoryCouncilRpc,
   type AdvisoryCouncilRpcOutcome,
+  type AdvisoryCouncilRpcParams,
 } from './advisory-council-rpc.js';
 import {
   clearPendingIncognitoPinsForHost,
@@ -24911,32 +24912,12 @@ export class WsBridge {
     });
   }
 
-  sendAdvisoryCouncilRpc(params: {
-    sessionName: string;
-    action: import('./advisory-council-rpc.js').AdvisoryCouncilRpcAction;
-    templateId?: string | null;
-    slots?: import('../../../shared/advisory-council.js').AdvisoryCouncilSlotConfig[];
-    slotId?: string;
-    subSessionName?: string;
-    roleLabel?: string;
-    defaultVisibility?: import('../../../shared/advisory-council.js').AdvisoryCouncilVoteVisibility;
-    timeoutSec?: number;
-    driftWatchdogMode?: import('../../../shared/advisory-council.js').AdvisoryDriftWatchdogMode;
-  }): Promise<AdvisoryCouncilRpcOutcome> {
-    return registerPendingAdvisoryCouncilRpc({
-      serverId: this.serverId,
-      sessionName: params.sessionName,
-      sendToDaemon: (payload) => this.sendToDaemon(payload) === true,
-      action: params.action,
-      templateId: params.templateId,
-      slots: params.slots,
-      slotId: params.slotId,
-      subSessionName: params.subSessionName,
-      roleLabel: params.roleLabel,
-      defaultVisibility: params.defaultVisibility,
-      timeoutSec: params.timeoutSec,
-      driftWatchdogMode: params.driftWatchdogMode,
-    });
+  sendAdvisoryCouncilRpc(params: AdvisoryCouncilRpcParams): Promise<AdvisoryCouncilRpcOutcome> {
+    return forwardAdvisoryCouncilRpc(
+      this.serverId,
+      (payload) => this.sendToDaemon(payload) === true,
+      params,
+    );
   }
 
   private subSessionPinSyncHost() {

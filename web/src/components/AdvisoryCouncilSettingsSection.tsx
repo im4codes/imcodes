@@ -13,6 +13,7 @@ import {
   type AdvisorModelCandidate,
   type AdvisoryCouncilConfig,
   type AdvisoryCouncilSlotConfig,
+  type AdvisoryCouncilSlotIdentitySnapshot,
   type AdvisoryDriftWatchdogMode,
   type EffectiveDriftWatchdogState,
 } from '@shared/advisory-council.js';
@@ -157,6 +158,7 @@ export function AdvisoryCouncilSettingsSection({
   const [templateId, setTemplateId] = useState<string | null>(seedConfig?.templateId ?? null);
   const [slots, setSlots] = useState<AdvisoryCouncilSlotConfig[]>(seedConfig?.slots ?? []);
   const [sharedIdentity, setSharedIdentity] = useState<string | undefined>(seedConfig?.sharedIdentity);
+  const [slotIdentities, setSlotIdentities] = useState<Record<string, AdvisoryCouncilSlotIdentitySnapshot>>({});
   const [persistedSlotIds, setPersistedSlotIds] = useState<Set<string>>(
     () => new Set((seedConfig?.slots ?? []).map((s) => s.slotId)),
   );
@@ -184,11 +186,17 @@ export function AdvisoryCouncilSettingsSection({
   const [errorText, setErrorText] = useState('');
   const [noticeText, setNoticeText] = useState('');
 
-  const applyServerConfig = (next: AdvisoryCouncilConfig) => {
+  const applyServerConfig = (
+    next: AdvisoryCouncilConfig,
+    nextSlotIdentities?: Record<string, AdvisoryCouncilSlotIdentitySnapshot>,
+  ) => {
     const adv = readServerAdvancedFields(next);
     setTemplateId(next.templateId);
     setSlots(next.slots);
     setSharedIdentity(next.sharedIdentity);
+    if (nextSlotIdentities) {
+      setSlotIdentities(nextSlotIdentities);
+    }
     setPersistedSlotIds(new Set(next.slots.map((s) => s.slotId)));
     setVisibilitySupported(adv.visibilitySupported);
     setTimeoutSupported(adv.timeoutSupported);
@@ -198,6 +206,31 @@ export function AdvisoryCouncilSettingsSection({
     setDriftWatchdogMode(adv.driftWatchdogMode);
     setEffectiveDriftWatchdog(adv.effectiveDriftWatchdog);
     setDirty(false);
+    setAdvisoryCouncilConfig(scopeRef.current.sessionName, next, {
+      serverId: scopeRef.current.serverId,
+      relayOrigin: scopeRef.current.relayOrigin,
+    });
+  };
+
+  // Merge identity-only saves without clobbering unsaved template/slot/advanced drafts.
+  const mergeIdentityUpdateConfig = (
+    next: AdvisoryCouncilConfig,
+    nextSlotIdentities?: Record<string, AdvisoryCouncilSlotIdentitySnapshot>,
+  ) => {
+    if (!dirty) {
+      applyServerConfig(next, nextSlotIdentities);
+      return;
+    }
+    setSharedIdentity(next.sharedIdentity);
+    if (nextSlotIdentities) {
+      setSlotIdentities(nextSlotIdentities);
+    }
+    setSlots((prev) => prev.map((item) => {
+      const saved = next.slots.find((s) => s.slotId === item.slotId);
+      if (!saved || (saved.sessionName ?? null) !== (item.sessionName ?? null)) return item;
+      const { roleGuidance: _old, ...rest } = item;
+      return saved.roleGuidance ? { ...rest, roleGuidance: saved.roleGuidance } : rest;
+    }));
     setAdvisoryCouncilConfig(scopeRef.current.sessionName, next, {
       serverId: scopeRef.current.serverId,
       relayOrigin: scopeRef.current.relayOrigin,
@@ -222,6 +255,7 @@ export function AdvisoryCouncilSettingsSection({
     setTemplateId(nextSeed?.templateId ?? null);
     setSlots(nextSeed?.slots ?? []);
     setSharedIdentity(nextSeed?.sharedIdentity);
+    setSlotIdentities({});
     setPersistedSlotIds(new Set((nextSeed?.slots ?? []).map((s) => s.slotId)));
     setVisibilitySupported(seedAdv.visibilitySupported);
     setTimeoutSupported(seedAdv.timeoutSupported);
@@ -235,7 +269,12 @@ export function AdvisoryCouncilSettingsSection({
     setNoticeText('');
     setErrorText('');
     setLoading(true);
-    void fetchAdvisoryCouncilConfig(currentServerId, currentSessionName, currentRelayOrigin)
+    void fetchAdvisoryCouncilConfig(
+      currentServerId,
+      currentSessionName,
+      currentRelayOrigin,
+      { includeIdentities: true },
+    )
       .then((res) => {
         if (
           cancelled
@@ -245,7 +284,7 @@ export function AdvisoryCouncilSettingsSection({
         ) {
           return;
         }
-        applyServerConfig(res.config);
+        applyServerConfig(res.config, res.slotIdentities);
       })
       .catch(() => {
         // Keep seeded config quietly if server fetch fails on initial open.
@@ -346,7 +385,7 @@ export function AdvisoryCouncilSettingsSection({
         updatedAt: Date.now(),
       };
       const savedAdv = readServerAdvancedFields(savedConfig);
-      applyServerConfig(savedConfig);
+      applyServerConfig(savedConfig, res?.slotIdentities);
       const advancedConfirmed = (!sentVis || savedAdv.visibilitySupported)
         && (!sentTimeout || savedAdv.timeoutSupported)
         && (!sentDrift || savedAdv.driftSupported);
@@ -405,7 +444,7 @@ export function AdvisoryCouncilSettingsSection({
         updatedAt: Date.now(),
       };
       const savedAdv = readServerAdvancedFields(savedConfig);
-      applyServerConfig(savedConfig);
+      applyServerConfig(savedConfig, res?.slotIdentities);
       const advancedConfirmed = (!sentVis || savedAdv.visibilitySupported)
         && (!sentTimeout || savedAdv.timeoutSupported)
         && (!sentDrift || savedAdv.driftSupported);
@@ -482,7 +521,7 @@ export function AdvisoryCouncilSettingsSection({
         slots: nextSlots,
         updatedAt: Date.now(),
       };
-      applyServerConfig(savedConfig);
+      applyServerConfig(savedConfig, res?.slotIdentities);
       setNoticeText(t('advisoryCouncil.settings.removedNotice'));
     } catch (err) {
       if (scopeRef.current.scopeKey === capturedScopeKey && mutationSeqRef.current === capturedSeq) {
@@ -716,10 +755,12 @@ export function AdvisoryCouncilSettingsSection({
           ...(effectiveDriftWatchdog ? { effectiveDriftWatchdog } : {}),
           updatedAt: seedConfig?.updatedAt ?? 0,
         }}
+        slotIdentities={slotIdentities}
+        persistedSlotIds={persistedSlotIds}
         disabled={busy}
         testIdPrefix="advisory-council-identity"
-        onConfigUpdated={(next) => {
-          applyServerConfig(next);
+        onConfigUpdated={(next, nextSlotIdentities) => {
+          mergeIdentityUpdateConfig(next, nextSlotIdentities);
         }}
       />
 
