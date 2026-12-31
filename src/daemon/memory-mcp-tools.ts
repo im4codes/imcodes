@@ -637,6 +637,7 @@ export interface MemoryMcpToolDeps {
   verificationClientOptions?: VerificationMachineClientOptions;
   aliasClientOptions?: AliasMcpClientOptions;
   voiceHotwordsClientOptions?: import('./voice-hotwords-mcp-client.js').VoiceHotwordsMcpClientOptions;
+  localPreviewBookmarksClientOptions?: import('./local-preview-bookmarks-mcp-tools.js').LocalPreviewBookmarksMcpClientOptions;
   memorySearchOptions?: MemoryMcpSearchOptions;
   applyEffectiveIdentity?: (
     sessionName: string,

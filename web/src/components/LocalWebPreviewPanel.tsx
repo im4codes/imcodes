@@ -11,6 +11,11 @@ import {
   parseTcpTunnelPort,
 } from '@shared/local-tcp-tunnel.js';
 import {
+  defaultLocalPreviewBookmarkTitle,
+  normalizeLocalPreviewBookmarkPath,
+  type LocalPreviewBookmark,
+} from '@shared/local-preview-bookmarks.js';
+import {
   closeLocalTcpTunnel,
   isLocalTcpTunnelSupported,
   navigateLocalTcpTunnel,
@@ -19,20 +24,43 @@ import {
   type OpenedLocalTcpTunnel,
 } from '../local-tcp-tunnel.js';
 import { useLocalPreviewInputHistory } from '../hooks/useLocalPreviewInputHistory.js';
+import { useLocalPreviewBookmarks } from '../hooks/useLocalPreviewBookmarks.js';
 import { DeferredCrossOriginFrame } from '../util/iframe-teardown.js';
+import {
+  LocalPreviewBookmarkEditorModal,
+  LocalPreviewBookmarksView,
+  type BookmarkFilterScope,
+  type PreviewServerOption,
+} from './LocalPreviewBookmarksView.js';
 
 interface Props {
   serverId: string;
+  servers?: PreviewServerOption[];
   port?: string | number;
   path?: string;
   launchToken?: number;
-  onDraftChange?: (draft: { port: string; path: string }) => void;
+  onDraftChange?: (draft: { serverId?: string; port: string; path: string }) => void;
+  onClosePanel?: () => void;
+  isMobile?: boolean;
   offloaded?: boolean;
 }
 
 interface ActivePreview extends OpenedLocalTcpTunnel {
+  targetServerId: string;
   targetPort: number;
   previewUrl: string;
+}
+
+interface EditorModalState {
+  open: boolean;
+  initial: {
+    id?: string;
+    title: string;
+    serverId: string;
+    port: string;
+    path: string;
+    pinned: boolean;
+  };
 }
 
 // Legacy single-value keys — migrated into their respective MRU history lists
@@ -62,17 +90,55 @@ function normalizePathForHistory(raw: string): string | null {
   return normalized || null;
 }
 
+function useCompactMobileViewport(override?: boolean): boolean {
+  const [narrow, setNarrow] = useState(() => {
+    if (override !== undefined) return override;
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      return window.matchMedia('(max-width: 768px)').matches;
+    }
+    return false;
+  });
+
+  useEffect(() => {
+    if (override !== undefined) {
+      setNarrow(override);
+      return;
+    }
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(max-width: 768px)');
+    const sync = () => setNarrow(mq.matches);
+    sync();
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', sync);
+      return () => mq.removeEventListener('change', sync);
+    }
+    return undefined;
+  }, [override]);
+
+  return override ?? narrow;
+}
+
 interface InputWithHistoryProps {
   value: string;
   onValue: (value: string) => void;
   history: string[];
-  /** i18n key for the field's history dropdown aria-label. */
   historyLabelKey: string;
   placeholder?: string;
   inputMode?: 'numeric' | 'text';
+  className?: string;
+  testId?: string;
 }
 
-function InputWithHistory({ value, onValue, history, historyLabelKey, placeholder, inputMode }: InputWithHistoryProps) {
+function InputWithHistory({
+  value,
+  onValue,
+  history,
+  historyLabelKey,
+  placeholder,
+  inputMode,
+  className = 'lpb-compact-input',
+  testId,
+}: InputWithHistoryProps) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const [activeIndex, setActiveIndex] = useState(-1);
@@ -128,9 +194,10 @@ function InputWithHistory({ value, onValue, history, historyLabelKey, placeholde
   }, [hasHistory, history, open, activeIndex, choose, close]);
 
   return (
-    <div ref={containerRef} style={{ position: 'relative', minWidth: 0 }}>
+    <div ref={containerRef} style={{ position: 'relative', minWidth: 0, width: '100%' }}>
       <input
-        class="input"
+        class={className}
+        data-testid={testId}
         inputMode={inputMode}
         placeholder={placeholder}
         value={value}
@@ -147,9 +214,20 @@ function InputWithHistory({ value, onValue, history, historyLabelKey, placeholde
           role="listbox"
           aria-label={t(historyLabelKey)}
           style={{
-            position: 'absolute', top: '100%', left: 0, right: 0, zIndex: 20, margin: '2px 0 0', padding: 4,
-            listStyle: 'none', maxHeight: 180, overflowY: 'auto',
-            background: 'var(--light-bg-elevated, #14181f)', border: '1px solid var(--light-border, rgba(255, 255, 255, 0.16))', borderRadius: 6, boxShadow: 'var(--light-shadow-md, 0 8px 20px rgba(0,0,0,0.48))',
+            position: 'absolute',
+            top: '100%',
+            left: 0,
+            right: 0,
+            zIndex: 30,
+            margin: '2px 0 0',
+            padding: 4,
+            listStyle: 'none',
+            maxHeight: 180,
+            overflowY: 'auto',
+            background: 'var(--light-bg-elevated, #14181f)',
+            border: '1px solid var(--light-border, rgba(255, 255, 255, 0.16))',
+            borderRadius: 6,
+            boxShadow: 'var(--light-shadow-md, 0 8px 20px rgba(0,0,0,0.48))',
           }}
         >
           {history.map((item, index) => (
@@ -160,8 +238,14 @@ function InputWithHistory({ value, onValue, history, historyLabelKey, placeholde
               onMouseDown={(e) => { e.preventDefault(); choose(item); }}
               onMouseEnter={() => setActiveIndex(index)}
               style={{
-                padding: '4px 8px', borderRadius: 4, cursor: 'pointer', fontSize: 12,
-                color: 'var(--light-text, #e2e8f0)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis',
+                padding: '4px 8px',
+                borderRadius: 4,
+                cursor: 'pointer',
+                fontSize: 12,
+                color: 'var(--light-text, #e2e8f0)',
+                whiteSpace: 'nowrap',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
                 background: index === activeIndex ? 'var(--light-bg-active, rgba(255, 255, 255, 0.10))' : 'transparent',
               }}
             >
@@ -174,9 +258,20 @@ function InputWithHistory({ value, onValue, history, historyLabelKey, placeholde
   );
 }
 
-export function LocalWebPreviewPanel({ serverId, port, path, launchToken, onDraftChange, offloaded }: Props) {
+export function LocalWebPreviewPanel({
+  serverId,
+  servers = [],
+  port,
+  path,
+  launchToken,
+  onDraftChange,
+  onClosePanel,
+  isMobile,
+  offloaded,
+}: Props) {
   const { t } = useTranslation();
   const isOffloaded = Boolean(offloaded);
+  const compactMobile = useCompactMobileViewport(isMobile);
   const tRef = useRef(t);
   tRef.current = t;
   const tunnelSupported = isLocalTcpTunnelSupported();
@@ -186,18 +281,30 @@ export function LocalWebPreviewPanel({ serverId, port, path, launchToken, onDraf
   const commitPort = portHistory.commit;
   const commitPath = pathHistory.commit;
 
+  const bookmarksHook = useLocalPreviewBookmarks(tunnelSupported);
+
+  const [activeServerId, setActiveServerId] = useState(serverId);
   const [portText, setPortText] = useState(() => (port !== undefined ? String(port) : (portHistory.mostRecent ?? '')));
   const [pathText, setPathText] = useState(() => (path !== undefined ? path : (pathHistory.mostRecent ?? '/')));
   const [preview, setPreview] = useState<ActivePreview | null>(null);
+  const [inPreviewMode, setInPreviewMode] = useState(false);
   const [reloadNonce, setReloadNonce] = useState(0);
   const [loading, setLoading] = useState(false);
   const [iframeLoaded, setIframeLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [collapsed, setCollapsed] = useState(false);
+  const [bookmarkFilter, setBookmarkFilter] = useState<BookmarkFilterScope>('all');
+  const [manualConnectOpen, setManualConnectOpen] = useState(false);
+  const [addressPopoverOpen, setAddressPopoverOpen] = useState(false);
+  const [editorState, setEditorState] = useState<EditorModalState>({
+    open: false,
+    initial: { title: '', serverId, port: '', path: '/', pinned: false },
+  });
 
+  const activeServerIdRef = useRef(activeServerId);
+  activeServerIdRef.current = activeServerId;
   const requestSeqRef = useRef(0);
   const currentPreviewRef = useRef<ActivePreview | null>(null);
-  const inFlightPortRef = useRef<number | null>(null);
+  const inFlightTargetRef = useRef<{ serverId: string; port: number } | null>(null);
   const pendingOpenSeqsRef = useRef<Set<number>>(new Set());
   const earlyClosedTunnelsRef = useRef<Set<string>>(new Set());
   const autoOpenAttemptedRef = useRef(false);
@@ -215,6 +322,24 @@ export function LocalWebPreviewPanel({ serverId, port, path, launchToken, onDraf
     mountSeqRef.current += 1;
   }
   prevIsOffloadedRef.current = isOffloaded;
+
+  const serverOptions = useMemo<PreviewServerOption[]>(() => {
+    const out: PreviewServerOption[] = [];
+    const seen = new Set<string>();
+    for (const s of servers) {
+      if (!s?.id || seen.has(s.id)) continue;
+      seen.add(s.id);
+      out.push(s);
+    }
+    if (activeServerId && !seen.has(activeServerId)) {
+      out.push({ id: activeServerId, name: activeServerId });
+      seen.add(activeServerId);
+    }
+    if (serverId && !seen.has(serverId)) {
+      out.push({ id: serverId, name: serverId });
+    }
+    return out;
+  }, [servers, activeServerId, serverId]);
 
   const liveFrame = preview && !isOffloaded
     ? { id: `${preview.tunnelId}:${reloadNonce}:${mountSeqRef.current}`, src: preview.previewUrl }
@@ -237,6 +362,12 @@ export function LocalWebPreviewPanel({ serverId, port, path, launchToken, onDraf
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      requestSeqRef.current += 1;
+      const next = currentPreviewRef.current;
+      currentPreviewRef.current = null;
+      if (next) {
+        void closeLocalTcpTunnel(next).catch(() => {});
+      }
     };
   }, []);
 
@@ -246,22 +377,34 @@ export function LocalWebPreviewPanel({ serverId, port, path, launchToken, onDraf
     }
   }, [isOffloaded]);
 
+  // Keep activeServerId aligned when browsing Home and switching chat servers,
+  // but NEVER tear down an active cross-server bookmark preview on chat switch.
+  useEffect(() => {
+    if (!serverId) return;
+    if (!currentPreviewRef.current && inFlightTargetRef.current === null && serverId !== activeServerIdRef.current) {
+      setActiveServerId(serverId);
+    }
+  }, [serverId]);
+
   useEffect(() => {
     if (port === undefined) return;
     const nextPortText = String(port);
     setPortText(nextPortText);
     const nextNum = parsePort(nextPortText);
     const active = currentPreviewRef.current;
+    const inFlight = inFlightTargetRef.current;
     const portChanged = (active && nextNum !== active.targetPort)
-      || (inFlightPortRef.current !== null && nextNum !== inFlightPortRef.current);
+      || (inFlight !== null && nextNum !== inFlight.port);
     if (portChanged) {
       requestSeqRef.current += 1;
-      inFlightPortRef.current = null;
+      inFlightTargetRef.current = null;
       currentPreviewRef.current = null;
       setPreview(null);
+      setInPreviewMode(false);
       setIframeLoaded(false);
       setLoading(false);
       setError(null);
+      setAddressPopoverOpen(false);
       autoOpenAttemptedRef.current = false;
       if (active) {
         void closeLocalTcpTunnel(active).catch(() => {});
@@ -298,21 +441,24 @@ export function LocalWebPreviewPanel({ serverId, port, path, launchToken, onDraf
   onDraftChangeRef.current = onDraftChange;
   useEffect(() => {
     lastEmittedPathRef.current = pathText;
-    onDraftChangeRef.current?.({ port: portText, path: pathText });
-  }, [portText, pathText]);
+    onDraftChangeRef.current?.({ serverId: activeServerId, port: portText, path: pathText });
+  }, [activeServerId, portText, pathText]);
 
   const parsedPort = useMemo(() => parsePort(portText), [portText]);
-  const isReady = tunnelSupported && !!serverId && parsedPort !== null;
+  const isReady = tunnelSupported && !!activeServerId && parsedPort !== null;
 
   const closePreview = useCallback(async (previewToClose: ActivePreview | null = currentPreviewRef.current) => {
     const next = previewToClose;
     requestSeqRef.current += 1;
-    inFlightPortRef.current = null;
+    inFlightTargetRef.current = null;
     currentPreviewRef.current = null;
+    retiringFramesRef.current = [];
     setPreview(null);
+    setInPreviewMode(false);
     setIframeLoaded(false);
     setLoading(false);
     setError(null);
+    setAddressPopoverOpen(false);
     if (!next) return;
     try {
       await closeLocalTcpTunnel(next);
@@ -323,14 +469,15 @@ export function LocalWebPreviewPanel({ serverId, port, path, launchToken, onDraf
 
   const openPreview = useCallback(async (
     _forceRefresh = false,
-    overrides?: { portText?: string; pathText?: string },
+    overrides?: { serverId?: string; portText?: string; pathText?: string },
   ) => {
     if (!tunnelSupported) return null;
+    const targetServerId = (overrides?.serverId ?? activeServerIdRef.current).trim();
     const effectivePortText = overrides?.portText ?? portText;
     const effectivePathText = overrides?.pathText ?? pathText;
     const effectiveNormalizedPath = normalizeLocalWebPreviewPath(effectivePathText);
     const portNum = parsePort(effectivePortText);
-    if (!serverId) {
+    if (!targetServerId) {
       setError(tRef.current('localWebPreview.noServer'));
       return null;
     }
@@ -339,22 +486,28 @@ export function LocalWebPreviewPanel({ serverId, port, path, launchToken, onDraf
       return null;
     }
 
+    if (targetServerId !== activeServerIdRef.current) {
+      activeServerIdRef.current = targetServerId;
+      setActiveServerId(targetServerId);
+    }
+
     const existing = currentPreviewRef.current;
     // Reuse the live tunnel and local loopback port across refreshes, submits,
-    // and same-port chat-link launches; reopen only when closed or port changed.
-    if (existing && existing.targetPort === portNum) {
+    // and same-(serverId, port) chat-link launches; reopen only when closed or target changed.
+    if (existing && existing.targetServerId === targetServerId && existing.targetPort === portNum) {
       const nextUrl = `http://127.0.0.1:${existing.localPort}${effectiveNormalizedPath}`;
       const updated: ActivePreview = { ...existing, previewUrl: nextUrl };
       currentPreviewRef.current = updated;
       setPreview(updated);
       setIframeLoaded(false);
+      setAddressPopoverOpen(false);
       setReloadNonce((n) => n + 1);
       commitPort(effectivePortText);
       commitPath(effectivePathText);
       return updated;
     }
 
-    // Invalidate & close any previous-port tunnel before minting a fresh ticket.
+    // Invalidate & close any previous tunnel before minting a fresh ticket.
     if (existing) {
       currentPreviewRef.current = null;
       setPreview(null);
@@ -363,12 +516,14 @@ export function LocalWebPreviewPanel({ serverId, port, path, launchToken, onDraf
     }
 
     const seq = ++requestSeqRef.current;
-    inFlightPortRef.current = portNum;
+    inFlightTargetRef.current = { serverId: targetServerId, port: portNum };
+    setInPreviewMode(true);
     setLoading(true);
     setError(null);
+    setAddressPopoverOpen(false);
 
     try {
-      const ticketRes = await requestLocalTcpTunnelTicket(serverId, portNum);
+      const ticketRes = await requestLocalTcpTunnelTicket(targetServerId, portNum);
       if (seq !== requestSeqRef.current || !mountedRef.current) {
         return null;
       }
@@ -381,7 +536,7 @@ export function LocalWebPreviewPanel({ serverId, port, path, launchToken, onDraf
       if (closedBeforeDelivery) {
         void closeLocalTcpTunnel(opened).catch(() => {});
         if (seq === requestSeqRef.current && mountedRef.current) {
-          inFlightPortRef.current = null;
+          inFlightTargetRef.current = null;
           setError(tRef.current('localWebPreview.openFailed'));
         }
         return null;
@@ -394,12 +549,13 @@ export function LocalWebPreviewPanel({ serverId, port, path, launchToken, onDraf
       const previewUrl = `http://127.0.0.1:${opened.localPort}${effectiveNormalizedPath}`;
       const nextPreview: ActivePreview = {
         ...opened,
+        targetServerId,
         targetPort: portNum,
         previewUrl,
       };
       const previous = currentPreviewRef.current;
       currentPreviewRef.current = nextPreview;
-      inFlightPortRef.current = null;
+      inFlightTargetRef.current = null;
       setPreview(nextPreview);
       setIframeLoaded(false);
       setReloadNonce((n) => n + 1);
@@ -414,7 +570,7 @@ export function LocalWebPreviewPanel({ serverId, port, path, launchToken, onDraf
       return nextPreview;
     } catch (err) {
       if (seq === requestSeqRef.current && mountedRef.current) {
-        inFlightPortRef.current = null;
+        inFlightTargetRef.current = null;
         const message = err instanceof Error && err.message ? err.message : tRef.current('localWebPreview.openFailed');
         setError(message);
       }
@@ -425,11 +581,11 @@ export function LocalWebPreviewPanel({ serverId, port, path, launchToken, onDraf
         earlyClosedTunnelsRef.current.clear();
       }
       if (seq === requestSeqRef.current && mountedRef.current) {
-        inFlightPortRef.current = null;
+        inFlightTargetRef.current = null;
         setLoading(false);
       }
     }
-  }, [tunnelSupported, pathText, portText, serverId, commitPort, commitPath]);
+  }, [tunnelSupported, pathText, portText, commitPort, commitPath]);
 
   const handleSubmit = useCallback((e: Event) => {
     e.preventDefault();
@@ -452,6 +608,18 @@ export function LocalWebPreviewPanel({ serverId, port, path, launchToken, onDraf
   const handleClosePreview = useCallback(() => {
     void closePreview();
   }, [closePreview]);
+
+  const handleLaunchBookmark = useCallback((bm: LocalPreviewBookmark) => {
+    const nextPort = String(bm.port);
+    const nextPath = normalizeLocalPreviewBookmarkPath(bm.path);
+    setActiveServerId(bm.serverId);
+    setPortText(nextPort);
+    setPathText(nextPath);
+    setManualConnectOpen(false);
+    setAddressPopoverOpen(false);
+    autoOpenAttemptedRef.current = true;
+    void openPreview(false, { serverId: bm.serverId, portText: nextPort, pathText: nextPath });
+  }, [openPreview]);
 
   const navigateHistory = useCallback((delta: -1 | 1) => {
     const active = currentPreviewRef.current;
@@ -483,7 +651,7 @@ export function LocalWebPreviewPanel({ serverId, port, path, launchToken, onDraf
         return;
       }
       requestSeqRef.current += 1;
-      inFlightPortRef.current = null;
+      inFlightTargetRef.current = null;
       currentPreviewRef.current = null;
       setPreview(null);
       setIframeLoaded(false);
@@ -492,35 +660,17 @@ export function LocalWebPreviewPanel({ serverId, port, path, launchToken, onDraf
     });
   }, [tunnelSupported]);
 
-  useEffect(() => {
-    requestSeqRef.current += 1;
-    inFlightPortRef.current = null;
-    const prev = currentPreviewRef.current;
-    currentPreviewRef.current = null;
-    setPreview(null);
-    setLoading(false);
-    setIframeLoaded(false);
-    setError(null);
-    autoOpenAttemptedRef.current = false;
-    if (prev) {
-      void closeLocalTcpTunnel(prev).catch(() => {});
-    }
-    return () => {
-      const next = currentPreviewRef.current;
-      currentPreviewRef.current = null;
-      if (!next) return;
-      void closeLocalTcpTunnel(next).catch(() => {});
-    };
-  }, [serverId]);
-
+  // Only auto-open on mount when an EXPLICIT non-empty `port` prop was provided
+  // (chat link, pinned panel, or tests). Never auto-hijack empty `port` with stale MRU history.
   useEffect(() => {
     if (!tunnelSupported || autoOpenAttemptedRef.current) return;
-    if (port !== undefined && parsePort(String(port)) !== parsedPort) return;
+    const explicitPort = port !== undefined ? parsePort(String(port)) : null;
     autoOpenAttemptedRef.current = true;
-    if (!isReady) return;
-    void openPreview();
-  }, [tunnelSupported, isReady, openPreview, port, parsedPort]);
+    if (explicitPort === null || !activeServerIdRef.current) return;
+    void openPreview(false, { serverId: activeServerIdRef.current, portText: String(explicitPort), pathText });
+  }, [tunnelSupported, openPreview, port, pathText]);
 
+  // Rebind to chat's serverId and open when a chat `127.0.0.1` link fires launchToken.
   useEffect(() => {
     if (launchToken === prevLaunchTokenRef.current) return;
     prevLaunchTokenRef.current = launchToken;
@@ -529,11 +679,63 @@ export function LocalWebPreviewPanel({ serverId, port, path, launchToken, onDraf
     const nextPathText = path !== undefined ? path : pathText;
     const nextPortNum = parsePort(nextPortText);
     if (nextPortNum === null) return;
+    setActiveServerId(serverId);
     setPortText(nextPortText);
     setPathText(nextPathText);
     autoOpenAttemptedRef.current = true;
-    void openPreview(false, { portText: nextPortText, pathText: nextPathText });
+    void openPreview(false, { serverId, portText: nextPortText, pathText: nextPathText });
   }, [launchToken, tunnelSupported, serverId, port, path, portText, pathText, openPreview]);
+
+  const activeBookmark = useMemo(() => {
+    if (preview) {
+      return bookmarksHook.findMatchingBookmark(preview.targetServerId, preview.targetPort, pathText);
+    }
+    return bookmarksHook.findMatchingBookmark(activeServerId, portText, pathText);
+  }, [bookmarksHook, preview, activeServerId, portText, pathText]);
+
+  const openStarEditor = useCallback(() => {
+    if (activeBookmark) {
+      setEditorState({
+        open: true,
+        initial: {
+          id: activeBookmark.id,
+          title: activeBookmark.title,
+          serverId: activeBookmark.serverId,
+          port: String(activeBookmark.port),
+          path: activeBookmark.path,
+          pinned: activeBookmark.pinned,
+        },
+      });
+      return;
+    }
+    const targetSrv = preview?.targetServerId ?? activeServerId;
+    const targetPortNum = preview?.targetPort ?? parsePort(portText);
+    const normalizedPath = normalizeLocalPreviewBookmarkPath(pathText);
+    setEditorState({
+      open: true,
+      initial: {
+        title: targetPortNum !== null ? defaultLocalPreviewBookmarkTitle(targetPortNum, normalizedPath) : '',
+        serverId: targetSrv,
+        port: targetPortNum !== null ? String(targetPortNum) : portText,
+        path: normalizedPath,
+        pinned: false,
+      },
+    });
+  }, [activeBookmark, preview, activeServerId, portText, pathText]);
+
+  const openEditBookmarkModal = useCallback((bm: LocalPreviewBookmark) => {
+    setEditorState({
+      open: true,
+      initial: {
+        id: bm.id,
+        title: bm.title,
+        serverId: bm.serverId,
+        port: String(bm.port),
+        path: bm.path,
+        pinned: bm.pinned,
+      },
+    });
+  }, []);
 
   if (!tunnelSupported) {
     return (
@@ -573,17 +775,213 @@ export function LocalWebPreviewPanel({ serverId, port, path, launchToken, onDraf
     );
   }
 
-  const previewStatus = preview
-    ? `${t('localWebPreview.previewing')} ${preview.previewUrl}`
-    : t('localWebPreview.empty');
+  const showPreviewChrome = Boolean(preview || inPreviewMode);
+  const showManualConnectStrip = !showPreviewChrome && compactMobile && (
+    manualConnectOpen || (!bookmarksHook.loading && bookmarksHook.bookmarks.length === 0)
+  );
+  const previewTitleLabel = activeBookmark?.title
+    ?? (preview ? `:${preview.targetPort}${pathText !== '/' ? pathText : ''}` : `:${portText}`);
+
+  const renderServerSelect = (testId: string, extraClass?: string) => (
+    <select
+      class={`lpb-compact-input${extraClass ? ` ${extraClass}` : ''}`}
+      data-testid={testId}
+      aria-label={t('localWebPreview.bookmarks.fieldServer')}
+      value={activeServerId}
+      onChange={(e) => setActiveServerId((e.currentTarget as HTMLSelectElement).value)}
+    >
+      {serverOptions.map((srv) => (
+        <option key={srv.id} value={srv.id}>{srv.name}</option>
+      ))}
+    </select>
+  );
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: collapsed ? 0 : 8, height: '100%', minHeight: 0, padding: collapsed ? 0 : 10, color: 'var(--light-text-secondary, #cbd5e1)' }}>
-      {!collapsed && (
+    <div class={`lpb-panel${compactMobile ? ' is-mobile' : ' is-desktop'}`} data-testid="lpb-panel">
+      {/* ── State 1: Bookmarks Home ─────────────────────────────────── */}
+      {!showPreviewChrome && compactMobile && (
+        <div class="lpb-mobile-home-bar" data-testid="lpb-mobile-home-bar">
+          <div class="lpb-mobile-home-pills" role="tablist" aria-label={t('localWebPreview.bookmarks.title')}>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={bookmarkFilter === 'all'}
+              class={`lpb-pill${bookmarkFilter === 'all' ? ' is-active' : ''}`}
+              data-testid="lpb-filter-all"
+              onClick={() => setBookmarkFilter('all')}
+            >
+              {t('localWebPreview.bookmarks.filterAll')}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={bookmarkFilter === 'current'}
+              class={`lpb-pill${bookmarkFilter === 'current' ? ' is-active' : ''}`}
+              data-testid="lpb-filter-current"
+              onClick={() => setBookmarkFilter('current')}
+            >
+              {t('localWebPreview.bookmarks.filterCurrent')}
+            </button>
+          </div>
+          <button
+            type="button"
+            class={`lpb-bar-btn${manualConnectOpen ? ' is-active' : ''}`}
+            data-testid="lpb-toggle-manual-connect"
+            aria-label={t('localWebPreview.bookmarks.manualConnect')}
+            title={t('localWebPreview.bookmarks.manualConnect')}
+            onClick={() => setManualConnectOpen((v) => !v)}
+          >
+            ＋
+          </button>
+          {onClosePanel && (
+            <button
+              type="button"
+              class="lpb-bar-btn"
+              data-testid="lpb-close-panel-btn"
+              aria-label={t('common.close')}
+              title={t('common.close')}
+              onClick={onClosePanel}
+            >
+              ✕
+            </button>
+          )}
+        </div>
+      )}
+
+      {!showPreviewChrome && compactMobile && showManualConnectStrip && (
+        <form class="lpb-mobile-connect-bar" onSubmit={handleSubmit} data-testid="lpb-mobile-connect-bar">
+          {renderServerSelect('lpb-connect-server-select')}
+          <InputWithHistory
+            value={portText}
+            onValue={setPortText}
+            history={portHistory.history}
+            historyLabelKey="localWebPreview.portHistoryLabel"
+            placeholder="3000"
+            inputMode="numeric"
+          />
+          <InputWithHistory
+            value={pathText}
+            onValue={setPathText}
+            history={pathHistory.history}
+            historyLabelKey="localWebPreview.pathHistoryLabel"
+            placeholder="/"
+          />
+          <button class="lpb-compact-btn" type="submit" disabled={!isReady || loading}>
+            {loading ? t('common.loading') : t('localWebPreview.open')}
+          </button>
+        </form>
+      )}
+
+      {!showPreviewChrome && !compactMobile && (
+        <form class="lpb-desktop-connect-bar" onSubmit={handleSubmit} data-testid="lpb-desktop-connect-bar">
+          {renderServerSelect('lpb-connect-server-select')}
+          <InputWithHistory
+            value={portText}
+            onValue={setPortText}
+            history={portHistory.history}
+            historyLabelKey="localWebPreview.portHistoryLabel"
+            placeholder="3000"
+            inputMode="numeric"
+          />
+          <InputWithHistory
+            value={pathText}
+            onValue={setPathText}
+            history={pathHistory.history}
+            historyLabelKey="localWebPreview.pathHistoryLabel"
+            placeholder="/"
+          />
+          <button class="lpb-compact-btn" type="submit" disabled={!isReady || loading}>
+            {loading ? t('common.loading') : t('localWebPreview.open')}
+          </button>
+        </form>
+      )}
+
+      {/* ── State 2: Active Preview ultra-slim bar ──────────────────── */}
+      {showPreviewChrome && compactMobile && (
         <>
-          <form onSubmit={handleSubmit} style={{ display: 'grid', gridTemplateColumns: '88px 1fr auto', gap: 8, alignItems: 'end' }}>
-            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
-              <span style={{ fontSize: 11, color: 'var(--light-text-muted, #94a3b8)' }}>{t('localWebPreview.port')}</span>
+          <div class="lpb-preview-bar" data-testid="lpb-mobile-preview-bar">
+            <button
+              type="button"
+              class="lpb-bar-btn"
+              onClick={() => navigateHistory(-1)}
+              title={t('localWebPreview.back')}
+              aria-label={t('localWebPreview.back')}
+            >
+              <span aria-hidden="true">←</span>
+            </button>
+            <button
+              type="button"
+              class="lpb-bar-btn"
+              onClick={() => navigateHistory(1)}
+              title={t('localWebPreview.forward')}
+              aria-label={t('localWebPreview.forward')}
+            >
+              <span aria-hidden="true">→</span>
+            </button>
+            <button
+              type="button"
+              class="lpb-bar-btn"
+              onClick={() => void openPreview(true)}
+              disabled={!isReady || loading}
+              title={t('localWebPreview.refresh')}
+              aria-label={t('localWebPreview.refresh')}
+            >
+              ↻
+            </button>
+            <button
+              type="button"
+              class="lpb-bar-btn"
+              data-testid="lpb-back-to-bookmarks-btn"
+              onClick={handleClosePreview}
+              title={t('localWebPreview.bookmarks.title')}
+              aria-label={t('localWebPreview.bookmarks.title')}
+            >
+              📑
+            </button>
+            <button
+              type="button"
+              class="lpb-preview-bar-title"
+              data-testid="lpb-address-toggle-btn"
+              title={preview?.previewUrl ?? `:${portText}${pathText !== '/' ? pathText : ''}`}
+              onClick={() => setAddressPopoverOpen((v) => !v)}
+            >
+              {previewTitleLabel}
+            </button>
+            <button
+              type="button"
+              class={`lpb-bar-btn${activeBookmark ? ' is-starred' : ''}`}
+              data-testid="lpb-star-btn"
+              title={activeBookmark ? t('localWebPreview.bookmarks.edit') : t('localWebPreview.bookmarks.addCurrent')}
+              aria-label={activeBookmark ? t('localWebPreview.bookmarks.edit') : t('localWebPreview.bookmarks.addCurrent')}
+              onClick={openStarEditor}
+            >
+              {activeBookmark ? '★' : '☆'}
+            </button>
+            <button
+              type="button"
+              class="lpb-bar-btn"
+              onClick={() => void handleOpenInNewTab()}
+              title={t('localWebPreview.openInNewTab')}
+              aria-label={t('localWebPreview.openInNewTab')}
+            >
+              ↗
+            </button>
+            {onClosePanel && (
+              <button
+                type="button"
+                class="lpb-bar-btn"
+                data-testid="lpb-close-panel-btn"
+                onClick={onClosePanel}
+                title={t('common.close')}
+                aria-label={t('common.close')}
+              >
+                ✕
+              </button>
+            )}
+          </div>
+          {addressPopoverOpen && (
+            <form class="lpb-address-popover" onSubmit={handleSubmit} data-testid="lpb-address-popover">
+              {renderServerSelect('lpb-popover-server-select')}
               <InputWithHistory
                 value={portText}
                 onValue={setPortText}
@@ -592,9 +990,6 @@ export function LocalWebPreviewPanel({ serverId, port, path, launchToken, onDraf
                 placeholder="3000"
                 inputMode="numeric"
               />
-            </label>
-            <label style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
-              <span style={{ fontSize: 11, color: 'var(--light-text-muted, #94a3b8)' }}>{t('localWebPreview.path')}</span>
               <InputWithHistory
                 value={pathText}
                 onValue={setPathText}
@@ -602,141 +997,188 @@ export function LocalWebPreviewPanel({ serverId, port, path, launchToken, onDraf
                 historyLabelKey="localWebPreview.pathHistoryLabel"
                 placeholder="/"
               />
-            </label>
-            <button class="btn btn-primary" type="submit" disabled={!isReady || loading}>
-              {loading ? t('common.loading') : t('localWebPreview.open')}
-            </button>
-          </form>
-
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-            <button
-              class="btn btn-secondary"
-              type="button"
-              onClick={() => navigateHistory(-1)}
-              disabled={!preview}
-              title={t('localWebPreview.back')}
-              aria-label={t('localWebPreview.back')}
-              style={{ padding: '4px 10px', lineHeight: 1 }}
-            >
-              <span aria-hidden="true">←</span>
-            </button>
-            <button
-              class="btn btn-secondary"
-              type="button"
-              onClick={() => navigateHistory(1)}
-              disabled={!preview}
-              title={t('localWebPreview.forward')}
-              aria-label={t('localWebPreview.forward')}
-              style={{ padding: '4px 10px', lineHeight: 1 }}
-            >
-              <span aria-hidden="true">→</span>
-            </button>
-            <button class="btn btn-secondary" type="button" onClick={() => void openPreview(true)} disabled={!isReady || loading}>
-              {t('localWebPreview.refresh')}
-            </button>
-            <button class="btn btn-secondary" type="button" onClick={() => void handleOpenInNewTab()} disabled={!isReady || loading}>
-              {t('localWebPreview.openInNewTab')}
-            </button>
-            <button class="btn btn-secondary" type="button" onClick={handleClosePreview} disabled={!preview && !loading}>
-              {t('localWebPreview.closePreview')}
-            </button>
-            <span style={{ fontSize: 11, color: 'var(--light-text-muted, #64748b)' }}>
-              {preview ? preview.previewUrl : t('localWebPreview.sandboxNote')}
-            </span>
-          </div>
-
-          {error && (
-            <div style={{ color: 'var(--light-danger, #fda4af)', fontSize: 12, lineHeight: 1.4, background: 'var(--light-danger-bg, #450a0a)', border: '1px solid var(--light-border, #7f1d1d)', borderRadius: 6, padding: '8px 10px' }}>
-              {error}
-            </div>
+              <button class="lpb-compact-btn" type="submit" disabled={!isReady || loading}>
+                {t('localWebPreview.open')}
+              </button>
+            </form>
           )}
         </>
       )}
 
-      {collapsed && (
-        <div style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '4px 8px', background: 'var(--light-bg-elevated, #14181f)', borderBottom: '1px solid var(--light-border, rgba(255, 255, 255, 0.09))', flexShrink: 0 }}>
+      {showPreviewChrome && !compactMobile && (
+        <div class="lpb-preview-bar is-desktop" data-testid="lpb-desktop-preview-bar">
           <button
-            class="btn btn-secondary"
             type="button"
+            class="lpb-bar-btn"
             onClick={() => navigateHistory(-1)}
-            disabled={!preview}
             title={t('localWebPreview.back')}
             aria-label={t('localWebPreview.back')}
-            style={{ padding: '2px 7px', fontSize: 11, lineHeight: 1 }}
           >
             <span aria-hidden="true">←</span>
           </button>
           <button
-            class="btn btn-secondary"
             type="button"
+            class="lpb-bar-btn"
             onClick={() => navigateHistory(1)}
-            disabled={!preview}
             title={t('localWebPreview.forward')}
             aria-label={t('localWebPreview.forward')}
-            style={{ padding: '2px 7px', fontSize: 11, lineHeight: 1 }}
           >
             <span aria-hidden="true">→</span>
           </button>
-          <button class="btn btn-secondary" type="button" onClick={() => void openPreview(true)} disabled={!isReady || loading} style={{ padding: '2px 8px', fontSize: 11 }}>
+          <button
+            type="button"
+            class="lpb-bar-btn"
+            data-testid="lpb-back-to-bookmarks-btn"
+            onClick={handleClosePreview}
+            title={t('localWebPreview.bookmarks.title')}
+            aria-label={t('localWebPreview.bookmarks.title')}
+          >
+            📑
+          </button>
+          <form class="lpb-preview-inline-form" onSubmit={handleSubmit}>
+            {renderServerSelect('lpb-inline-server-select', 'lpb-preview-inline-server')}
+            <div class="lpb-preview-inline-port">
+              <InputWithHistory
+                value={portText}
+                onValue={setPortText}
+                history={portHistory.history}
+                historyLabelKey="localWebPreview.portHistoryLabel"
+                placeholder="3000"
+                inputMode="numeric"
+              />
+            </div>
+            <div class="lpb-preview-inline-path">
+              <InputWithHistory
+                value={pathText}
+                onValue={setPathText}
+                history={pathHistory.history}
+                historyLabelKey="localWebPreview.pathHistoryLabel"
+                placeholder="/"
+              />
+            </div>
+            <button
+              class="lpb-compact-btn"
+              type="submit"
+              disabled={!isReady || loading}
+            >
+              {loading ? t('common.loading') : t('localWebPreview.open')}
+            </button>
+          </form>
+          <button
+            type="button"
+            class={`lpb-bar-btn${activeBookmark ? ' is-starred' : ''}`}
+            data-testid="lpb-star-btn"
+            title={activeBookmark ? t('localWebPreview.bookmarks.edit') : t('localWebPreview.bookmarks.addCurrent')}
+            aria-label={activeBookmark ? t('localWebPreview.bookmarks.edit') : t('localWebPreview.bookmarks.addCurrent')}
+            onClick={openStarEditor}
+          >
+            {activeBookmark ? '★' : '☆'}
+          </button>
+          <button
+            class="btn btn-secondary"
+            type="button"
+            onClick={() => void openPreview(true)}
+            disabled={!isReady || loading}
+            style={{ padding: '3px 8px', fontSize: 12, flexShrink: 0 }}
+          >
             {t('localWebPreview.refresh')}
           </button>
-          <span style={{ flex: 1, fontSize: 11, color: 'var(--light-text-muted, #64748b)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-            {preview ? preview.previewUrl : `:${portText}${pathText !== '/' ? pathText : ''}`}
-          </span>
-          <button onClick={() => setCollapsed(false)} style={{ background: 'none', border: 'none', color: 'var(--light-text-muted, #94a3b8)', cursor: 'pointer', fontSize: 14, padding: '2px 4px' }} title={t('remote_desktop.expand_toolbar')}>▾</button>
+          <button
+            class="btn btn-secondary"
+            type="button"
+            onClick={() => void handleOpenInNewTab()}
+            disabled={!isReady || loading}
+            style={{ padding: '3px 8px', fontSize: 12, flexShrink: 0 }}
+          >
+            {t('localWebPreview.openInNewTab')}
+          </button>
+          <button
+            class="btn btn-secondary"
+            type="button"
+            onClick={handleClosePreview}
+            disabled={!preview && !loading}
+            style={{ padding: '3px 8px', fontSize: 12, flexShrink: 0 }}
+          >
+            {t('localWebPreview.closePreview')}
+          </button>
         </div>
       )}
 
-      <div style={{ flex: 1, minHeight: 0, position: 'relative', background: 'var(--light-bg, #080b10)', border: collapsed ? 'none' : '1px solid var(--light-border, rgba(255, 255, 255, 0.12))', borderRadius: collapsed ? 0 : 8, overflow: 'hidden' }}>
-        {!collapsed && preview && (
-          <button
-            onClick={() => setCollapsed(true)}
-            style={{ position: 'absolute', top: 4, right: 4, zIndex: 10, background: 'var(--light-bg-elevated, rgba(20,24,31,0.78))', border: '1px solid var(--light-border, rgba(255,255,255,0.14))', borderRadius: 4, color: 'var(--light-text-muted, #94a3b8)', cursor: 'pointer', fontSize: 12, padding: '2px 6px', lineHeight: 1 }}
-            title={t('remote_desktop.collapse_toolbar')}
-          >▴</button>
-        )}
-        {renderedFrames.map((item) => {
-          const isLive = liveFrame?.id === item.id;
-          return (
-            <DeferredCrossOriginFrame
-              key={item.id}
-              src={item.src}
-              title={t('localWebPreview.title')}
-              referrerPolicy="no-referrer"
-              styleText="width:100%;height:100%;border:none;background:var(--light-bg,#080b10);"
-              onLoad={isLive ? () => setIframeLoaded(true) : undefined}
-              externalRef={isLive ? iframeRef : undefined}
-              active={isLive}
-              onRetired={() => {
-                retiringFramesRef.current = retiringFramesRef.current.filter((entry) => entry.id !== item.id);
-                setRetiredIds((prev) => {
-                  const next = new Set(prev);
-                  next.add(item.id);
-                  return next;
-                });
-              }}
-            />
-          );
-        })}
-        {preview && !isOffloaded ? null : preview && isOffloaded ? (
-          <div
-            data-testid="local-web-preview-offloaded"
-            aria-hidden="true"
-            style={{ width: '100%', height: '100%' }}
-          />
-        ) : (
-          <div style={{ width: '100%', height: '100%', display: 'flex', flexDirection: 'column', gap: 8, alignItems: 'center', justifyContent: 'center', color: 'var(--light-text-muted, #64748b)', textAlign: 'center', padding: 24 }}>
-            <div style={{ fontSize: 28 }}>🌐</div>
-            <div style={{ maxWidth: 360, fontSize: 13, lineHeight: 1.5 }}>{previewStatus}</div>
-          </div>
-        )}
+      {error && (
+        <div class="lpb-error" role="alert" data-testid="lpb-preview-error">
+          <span>{error}</span>
+        </div>
+      )}
 
-        {preview && !isOffloaded && !iframeLoaded && (
-          <div style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'var(--light-bg, #080b10)', color: 'var(--light-text-muted, #94a3b8)', pointerEvents: 'none' }}>
-            {t('localWebPreview.opening')}
-          </div>
-        )}
-      </div>
+      {!showPreviewChrome ? (
+        <LocalPreviewBookmarksView
+          bookmarks={bookmarksHook.bookmarks}
+          servers={serverOptions}
+          currentServerId={serverId}
+          filter={bookmarkFilter}
+          onFilterChange={setBookmarkFilter}
+          showFilterBar={!compactMobile}
+          loading={bookmarksHook.loading}
+          saving={bookmarksHook.saving}
+          error={bookmarksHook.error}
+          onRetry={() => void bookmarksHook.refresh()}
+          onLaunch={handleLaunchBookmark}
+          onEdit={openEditBookmarkModal}
+          onTogglePin={(bm) => void bookmarksHook.togglePin(bm)}
+          onDelete={(bm) => void bookmarksHook.deleteBookmark({ id: bm.id })}
+        />
+      ) : (
+        <div class="lpb-iframe-stage">
+          {renderedFrames.map((item) => {
+            const isLive = liveFrame?.id === item.id;
+            return (
+              <DeferredCrossOriginFrame
+                key={item.id}
+                src={item.src}
+                title={t('localWebPreview.title')}
+                referrerPolicy="no-referrer"
+                styleText="width:100%;height:100%;border:none;background:var(--light-bg,#080b10);"
+                onLoad={isLive ? () => setIframeLoaded(true) : undefined}
+                externalRef={isLive ? iframeRef : undefined}
+                active={isLive}
+                onRetired={() => {
+                  retiringFramesRef.current = retiringFramesRef.current.filter((entry) => entry.id !== item.id);
+                  setRetiredIds((prev) => {
+                    const next = new Set(prev);
+                    next.add(item.id);
+                    return next;
+                  });
+                }}
+              />
+            );
+          })}
+          {!isOffloaded ? null : (
+            <div
+              data-testid="local-web-preview-offloaded"
+              aria-hidden="true"
+              style={{ width: '100%', height: '100%' }}
+            />
+          )}
+          {!isOffloaded && preview && !iframeLoaded && (
+            <div class="lpb-opening-overlay">
+              {t('localWebPreview.opening')}
+            </div>
+          )}
+        </div>
+      )}
+
+      <LocalPreviewBookmarkEditorModal
+        open={editorState.open}
+        servers={serverOptions}
+        initial={editorState.initial}
+        saving={bookmarksHook.saving}
+        onSave={async (input) => {
+          const saved = await bookmarksHook.saveBookmark(input);
+          return saved !== null;
+        }}
+        onDelete={async (id) => bookmarksHook.deleteBookmark({ id })}
+        onClose={() => setEditorState((prev) => ({ ...prev, open: false }))}
+      />
     </div>
   );
 }

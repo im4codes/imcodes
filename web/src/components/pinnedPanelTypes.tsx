@@ -393,16 +393,17 @@ registerPanelType(LOCAL_WEB_PREVIEW_PANEL_TYPE, {
     if (!hasPinnedPanelServerProvenance(panel, ctx.serverId)) {
       return <div class="sidebar-pinned-unavailable">No server selected</div>;
     }
-    const serverId = ctx.serverId;
+    const serverId = nonEmptyString(panel.props?.serverId) ?? ctx.serverId;
     return (
       <LocalWebPreviewPanel
         serverId={serverId}
+        servers={ctx.servers}
         port={panel.props?.port as string | number | undefined}
         path={panel.props?.path as string | undefined}
-        onDraftChange={({ port, path }) => {
+        onDraftChange={({ serverId: nextSrv, port, path }) => {
           ctx.updatePanelProps?.(panel.id, {
             ...panel.props,
-            serverId,
+            serverId: nextSrv || serverId,
             port,
             path,
           });

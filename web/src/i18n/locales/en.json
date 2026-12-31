@@ -3750,7 +3750,27 @@
     "pathHistoryLabel": "Recent paths",
     "appRequiredTitle": "IM.codes App Required",
     "appRequiredDesc": "Local web previews run over a direct loopback TCP tunnel (127.0.0.1) in the IM.codes desktop or mobile app.",
-    "downloadApp": "Download IM.codes App"
+    "downloadApp": "Download IM.codes App",
+    "bookmarks": {
+      "title": "Bookmarks",
+      "filterAll": "All",
+      "filterCurrent": "This server",
+      "manualConnect": "Open custom port",
+      "addTitle": "Save preview bookmark",
+      "editTitle": "Edit preview bookmark",
+      "addCurrent": "Bookmark current page",
+      "edit": "Edit bookmark",
+      "pin": "Pin bookmark",
+      "unpin": "Unpin bookmark",
+      "fieldTitle": "Name",
+      "fieldTitlePlaceholder": "e.g. Storybook, Grafana",
+      "fieldServer": "Server",
+      "fieldPinned": "Pin to top",
+      "serverOffline": "Offline",
+      "serverUnavailable": "Unavailable",
+      "emptyTitle": "No saved previews yet",
+      "emptyDesc": "Enter a port to connect, then tap ☆ to save it as a 1-tap card — or ask your AI to save it after deploying."
+    }
   },
   "cron": {
     "title": "Scheduled Tasks",

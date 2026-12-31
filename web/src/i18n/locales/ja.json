@@ -3750,7 +3750,27 @@
     "pathHistoryLabel": "最近のパス",
     "appRequiredTitle": "IM.codes アプリが必要です",
     "appRequiredDesc": "ローカルWebプレビューは IM.codes デスクトップ/モバイルアプリのローカルループバック TCP トンネル (127.0.0.1) 経由で動作します。",
-    "downloadApp": "IM.codes アプリをダウンロード"
+    "downloadApp": "IM.codes アプリをダウンロード",
+    "bookmarks": {
+      "title": "ブックマーク",
+      "filterAll": "すべて",
+      "filterCurrent": "このサーバー",
+      "manualConnect": "ポートを指定して開く",
+      "addTitle": "プレビューを保存",
+      "editTitle": "ブックマークを編集",
+      "addCurrent": "このページを保存",
+      "edit": "ブックマークを編集",
+      "pin": "ピン留め",
+      "unpin": "ピン解除",
+      "fieldTitle": "名前",
+      "fieldTitlePlaceholder": "例: 管理画面, Grafana",
+      "fieldServer": "サーバー",
+      "fieldPinned": "先頭に固定",
+      "serverOffline": "オフライン",
+      "serverUnavailable": "利用不可",
+      "emptyTitle": "保存済みプレビューはありません",
+      "emptyDesc": "ポートを開いて ☆ を押すとワンタップカードとして保存できます。デプロイ後に AI へ保存を依頼することもできます。"
+    }
   },
   "cron": {
     "send_only_when_idle_help": "対象がビジーなら今回の実行をスキップ（すべての頻度で既定オン）",

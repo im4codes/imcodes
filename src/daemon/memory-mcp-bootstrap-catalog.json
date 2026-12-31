@@ -9305,6 +9305,64 @@
       }
     },
     {
+      "name": "local_preview_bookmarks_manage",
+      "description": "Save, list, or delete synced Local Web Preview bookmark cards (visible on user mobile and desktop apps). After deploying a local web app on a loopback port, call action=\"save\" with title, port, and optional path to give the user a 1-tap launch card.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "list",
+              "save",
+              "delete"
+            ]
+          },
+          "id": {
+            "description": "Bookmark id (optional for save/delete).",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "title": {
+            "description": "Short display title for the bookmark card.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 48
+          },
+          "serverId": {
+            "description": "Target server id. Defaults to the current daemon server when omitted.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "port": {
+            "description": "Loopback TCP port (required for save, or delete without id).",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535
+          },
+          "path": {
+            "description": "Initial path starting with \"/\". Defaults to \"/\".",
+            "type": "string",
+            "maxLength": 512
+          },
+          "pinned": {
+            "description": "Pin bookmark card to the top of the list.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
       "name": "mobile_assistant_status",
       "description": "List phones & capabilities.",
       "inputSchema": {

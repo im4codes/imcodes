@@ -3750,7 +3750,27 @@
     "pathHistoryLabel": "최근 경로",
     "appRequiredTitle": "IM.codes 앱이 필요합니다",
     "appRequiredDesc": "로컬 웹 미리보기는 IM.codes 데스크톱 및 모바일 앱의 로컬 루프백 TCP 터널(127.0.0.1)을 통해 작동합니다.",
-    "downloadApp": "IM.codes 앱 다운로드"
+    "downloadApp": "IM.codes 앱 다운로드",
+    "bookmarks": {
+      "title": "즐겨찾기",
+      "filterAll": "전체",
+      "filterCurrent": "이 서버",
+      "manualConnect": "직접 포트 열기",
+      "addTitle": "미리보기 즐겨찾기 저장",
+      "editTitle": "즐겨찾기 편집",
+      "addCurrent": "현재 페이지 저장",
+      "edit": "즐겨찾기 편집",
+      "pin": "상단 고정",
+      "unpin": "고정 해제",
+      "fieldTitle": "이름",
+      "fieldTitlePlaceholder": "예: 관리 화면, Grafana",
+      "fieldServer": "서버",
+      "fieldPinned": "상단에 고정",
+      "serverOffline": "오프라인",
+      "serverUnavailable": "사용 불가",
+      "emptyTitle": "저장된 미리보기가 없습니다",
+      "emptyDesc": "포트를 열고 ☆를 눌러 원탭 카드로 저장하거나, 배포 후 AI에게 저장을 요청하세요."
+    }
   },
   "cron": {
     "send_only_when_idle_help": "대상이 사용 중이면 이번 실행 건너뛰기 (모든 주기에서 기본 켜짐)",

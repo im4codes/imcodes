@@ -1,0 +1,477 @@
+import { useEffect, useMemo, useState } from 'preact/hooks';
+import { useTranslation } from 'react-i18next';
+import {
+  LOCAL_PREVIEW_BOOKMARKS_LIMITS,
+  normalizeLocalPreviewBookmarkPath,
+  type LocalPreviewBookmark,
+} from '@shared/local-preview-bookmarks.js';
+import { parseTcpTunnelPort } from '@shared/local-tcp-tunnel.js';
+import type { LocalPreviewBookmarkSaveInput } from '../api/local-preview-bookmarks.js';
+
+export interface PreviewServerOption {
+  id: string;
+  name: string;
+  online?: boolean;
+}
+
+export type BookmarkFilterScope = 'all' | 'current';
+
+export interface LocalPreviewBookmarkEditorModalProps {
+  open: boolean;
+  servers: PreviewServerOption[];
+  initial: {
+    id?: string;
+    title: string;
+    serverId: string;
+    port: string;
+    path: string;
+    pinned: boolean;
+  };
+  saving: boolean;
+  onSave: (input: LocalPreviewBookmarkSaveInput) => Promise<boolean>;
+  onDelete?: (id: string) => Promise<boolean>;
+  onClose: () => void;
+}
+
+export function LocalPreviewBookmarkEditorModal({
+  open,
+  servers,
+  initial,
+  saving,
+  onSave,
+  onDelete,
+  onClose,
+}: LocalPreviewBookmarkEditorModalProps) {
+  const { t } = useTranslation();
+  const [title, setTitle] = useState(initial.title);
+  const [serverId, setServerId] = useState(initial.serverId);
+  const [portText, setPortText] = useState(initial.port);
+  const [pathText, setPathText] = useState(initial.path);
+  const [pinned, setPinned] = useState(initial.pinned);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    setTitle(initial.title);
+    setServerId(initial.serverId);
+    setPortText(initial.port);
+    setPathText(initial.path);
+    setPinned(initial.pinned);
+    setFormError(null);
+    setConfirmDelete(false);
+  }, [open, initial.id, initial.title, initial.serverId, initial.port, initial.path, initial.pinned]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
+
+  const serverOptions = useMemo(() => {
+    const out = [...servers];
+    if (initial.serverId && !out.some((s) => s.id === initial.serverId)) {
+      out.push({ id: initial.serverId, name: initial.serverId, online: false });
+    }
+    return out;
+  }, [servers, initial.serverId]);
+
+  if (!open) return null;
+
+  const handleSubmit = async (e: Event) => {
+    e.preventDefault();
+    if (saving) return;
+    const cleanServerId = serverId.trim();
+    const port = parseTcpTunnelPort(portText);
+    if (!cleanServerId) {
+      setFormError(t('localWebPreview.noServer'));
+      return;
+    }
+    if (port === null) {
+      setFormError(t('localWebPreview.invalidPort'));
+      return;
+    }
+    setFormError(null);
+    const ok = await onSave({
+      ...(initial.id ? { id: initial.id } : {}),
+      ...(title.trim() ? { title: title.trim() } : {}),
+      serverId: cleanServerId,
+      port,
+      path: normalizeLocalPreviewBookmarkPath(pathText),
+      pinned,
+    });
+    if (ok) onClose();
+  };
+
+  const handleDelete = async () => {
+    if (!initial.id || !onDelete || saving) return;
+    const ok = await onDelete(initial.id);
+    if (ok) onClose();
+  };
+
+  return (
+    <div
+      class="lpb-modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label={initial.id ? t('localWebPreview.bookmarks.editTitle') : t('localWebPreview.bookmarks.addTitle')}
+      data-testid="lpb-editor-modal"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div class="lpb-modal-card">
+        <header class="lpb-modal-header">
+          <h3 class="lpb-modal-title">
+            {initial.id ? t('localWebPreview.bookmarks.editTitle') : t('localWebPreview.bookmarks.addTitle')}
+          </h3>
+          <button
+            type="button"
+            class="lpb-icon-btn"
+            aria-label={t('common.close')}
+            onClick={onClose}
+          >
+            ✕
+          </button>
+        </header>
+
+        <form class="lpb-form" onSubmit={(e) => void handleSubmit(e)}>
+          <label class="lpb-field">
+            <span class="lpb-label">{t('localWebPreview.bookmarks.fieldTitle')}</span>
+            <input
+              type="text"
+              class="lpb-input"
+              data-testid="lpb-title-input"
+              maxLength={LOCAL_PREVIEW_BOOKMARKS_LIMITS.MAX_TITLE_CHARS}
+              placeholder={t('localWebPreview.bookmarks.fieldTitlePlaceholder')}
+              value={title}
+              onInput={(e) => setTitle((e.currentTarget as HTMLInputElement).value)}
+            />
+          </label>
+
+          <label class="lpb-field">
+            <span class="lpb-label">{t('localWebPreview.bookmarks.fieldServer')}</span>
+            <select
+              class="lpb-input"
+              data-testid="lpb-server-select"
+              value={serverId}
+              onChange={(e) => setServerId((e.currentTarget as HTMLSelectElement).value)}
+            >
+              {serverOptions.map((srv) => (
+                <option key={srv.id} value={srv.id}>
+                  {srv.name}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <div class="lpb-grid-2">
+            <label class="lpb-field">
+              <span class="lpb-label">{t('localWebPreview.port')}</span>
+              <input
+                type="text"
+                inputMode="numeric"
+                class="lpb-input"
+                data-testid="lpb-port-input"
+                placeholder="3000"
+                value={portText}
+                onInput={(e) => setPortText((e.currentTarget as HTMLInputElement).value)}
+              />
+            </label>
+            <label class="lpb-field">
+              <span class="lpb-label">{t('localWebPreview.path')}</span>
+              <input
+                type="text"
+                class="lpb-input"
+                data-testid="lpb-path-input"
+                placeholder="/"
+                maxLength={LOCAL_PREVIEW_BOOKMARKS_LIMITS.MAX_PATH_CHARS}
+                value={pathText}
+                onInput={(e) => setPathText((e.currentTarget as HTMLInputElement).value)}
+              />
+            </label>
+          </div>
+
+          <label class="lpb-checkbox-row">
+            <input
+              type="checkbox"
+              data-testid="lpb-pinned-checkbox"
+              checked={pinned}
+              onChange={(e) => setPinned((e.currentTarget as HTMLInputElement).checked)}
+            />
+            <span>{t('localWebPreview.bookmarks.fieldPinned')}</span>
+          </label>
+
+          {formError && (
+            <div class="lpb-error" role="alert" data-testid="lpb-form-error">{formError}</div>
+          )}
+
+          <footer class="lpb-modal-footer">
+            {initial.id && onDelete && (
+              confirmDelete ? (
+                <div class="lpb-delete-confirm">
+                  <button
+                    type="button"
+                    class="lpb-btn is-danger"
+                    data-testid="lpb-confirm-delete-btn"
+                    disabled={saving}
+                    onClick={() => void handleDelete()}
+                  >
+                    {t('common.confirm')}
+                  </button>
+                  <button
+                    type="button"
+                    class="lpb-btn"
+                    disabled={saving}
+                    onClick={() => setConfirmDelete(false)}
+                  >
+                    {t('common.cancel')}
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  class="lpb-btn is-danger-ghost"
+                  data-testid="lpb-modal-delete-btn"
+                  disabled={saving}
+                  onClick={() => setConfirmDelete(true)}
+                >
+                  {t('common.delete')}
+                </button>
+              )
+            )}
+            <div class="lpb-modal-footer-right">
+              <button type="button" class="lpb-btn" disabled={saving} onClick={onClose}>
+                {t('common.cancel')}
+              </button>
+              <button
+                type="submit"
+                class="lpb-btn is-primary"
+                data-testid="lpb-save-btn"
+                disabled={saving}
+              >
+                {saving ? t('common.loading') : t('common.save')}
+              </button>
+            </div>
+          </footer>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+export interface LocalPreviewBookmarksViewProps {
+  bookmarks: LocalPreviewBookmark[];
+  servers: PreviewServerOption[];
+  currentServerId: string;
+  filter: BookmarkFilterScope;
+  onFilterChange?: (filter: BookmarkFilterScope) => void;
+  showFilterBar?: boolean;
+  loading: boolean;
+  saving: boolean;
+  error: string | null;
+  onRetry?: () => void;
+  onLaunch: (bookmark: LocalPreviewBookmark) => void;
+  onEdit: (bookmark: LocalPreviewBookmark) => void;
+  onTogglePin: (bookmark: LocalPreviewBookmark) => void;
+  onDelete: (bookmark: LocalPreviewBookmark) => void;
+}
+
+export function LocalPreviewBookmarksView({
+  bookmarks,
+  servers,
+  currentServerId,
+  filter,
+  onFilterChange,
+  showFilterBar = false,
+  loading,
+  saving,
+  error,
+  onRetry,
+  onLaunch,
+  onEdit,
+  onTogglePin,
+  onDelete,
+}: LocalPreviewBookmarksViewProps) {
+  const { t } = useTranslation();
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  const serverById = useMemo(() => {
+    const map = new Map<string, PreviewServerOption>();
+    for (const s of servers) map.set(s.id, s);
+    return map;
+  }, [servers]);
+
+  const visibleBookmarks = useMemo(() => {
+    if (filter === 'current' && currentServerId) {
+      return bookmarks.filter((b) => b.serverId === currentServerId);
+    }
+    return bookmarks;
+  }, [bookmarks, filter, currentServerId]);
+
+  return (
+    <div class="lpb-view" data-testid="lpb-bookmarks-view">
+      {showFilterBar && onFilterChange && (
+        <div class="lpb-filter-bar" role="tablist" aria-label={t('localWebPreview.bookmarks.title')}>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={filter === 'all'}
+            class={`lpb-pill${filter === 'all' ? ' is-active' : ''}`}
+            data-testid="lpb-filter-all"
+            onClick={() => onFilterChange('all')}
+          >
+            {t('localWebPreview.bookmarks.filterAll')}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={filter === 'current'}
+            class={`lpb-pill${filter === 'current' ? ' is-active' : ''}`}
+            data-testid="lpb-filter-current"
+            onClick={() => onFilterChange('current')}
+          >
+            {t('localWebPreview.bookmarks.filterCurrent')}
+          </button>
+        </div>
+      )}
+
+      {error && (
+        <div class="lpb-error" role="alert" data-testid="lpb-error-banner">
+          <span>{error}</span>
+          {onRetry && (
+            <button type="button" class="lpb-link-btn" onClick={onRetry}>
+              {t('localWebPreview.refresh')}
+            </button>
+          )}
+        </div>
+      )}
+
+      {loading && visibleBookmarks.length === 0 ? (
+        <div class="lpb-empty" data-testid="lpb-loading">{t('common.loading')}</div>
+      ) : visibleBookmarks.length === 0 ? (
+        <div class="lpb-empty" data-testid="lpb-empty">
+          <div class="lpb-empty-title">{t('localWebPreview.bookmarks.emptyTitle')}</div>
+          <div class="lpb-empty-desc">{t('localWebPreview.bookmarks.emptyDesc')}</div>
+        </div>
+      ) : (
+        <div class="lpb-grid" data-testid="lpb-grid">
+          {visibleBookmarks.map((bm) => {
+            const liveServer = serverById.get(bm.serverId);
+            const serverName = liveServer?.name || bm.serverNameSnapshot || bm.serverId;
+            const isMissing = !liveServer && servers.length > 0;
+            const isOffline = Boolean(liveServer && liveServer.online === false);
+            const statusClass = isMissing
+              ? 'is-missing'
+              : isOffline
+                ? 'is-offline'
+                : liveServer?.online
+                  ? 'is-online'
+                  : 'is-unknown';
+            const pathSuffix = bm.path !== '/' ? bm.path : '';
+            const isConfirming = confirmDeleteId === bm.id;
+
+            return (
+              <div
+                key={bm.id}
+                class={`lpb-card${bm.pinned ? ' is-pinned' : ''}${isMissing || isOffline ? ' is-unavailable' : ''}`}
+                data-testid={`lpb-card-${bm.id}`}
+              >
+                <button
+                  type="button"
+                  class="lpb-card-main"
+                  data-testid={`lpb-launch-${bm.id}`}
+                  onClick={() => onLaunch(bm)}
+                >
+                  <div class="lpb-card-title-row">
+                    {bm.pinned && <span class="lpb-pin-mark" aria-hidden="true">📌</span>}
+                    <span class="lpb-card-title">{bm.title}</span>
+                    {isMissing && (
+                      <span class="lpb-badge is-warn">{t('localWebPreview.bookmarks.serverUnavailable')}</span>
+                    )}
+                    {!isMissing && isOffline && (
+                      <span class="lpb-badge is-offline">{t('localWebPreview.bookmarks.serverOffline')}</span>
+                    )}
+                  </div>
+                  <div class="lpb-card-meta">
+                    <span class={`lpb-dot ${statusClass}`} aria-hidden="true" />
+                    <span class="lpb-card-meta-text">{`${serverName} · :${bm.port}${pathSuffix}`}</span>
+                  </div>
+                </button>
+
+                <div class="lpb-card-actions">
+                  {isConfirming ? (
+                    <>
+                      <button
+                        type="button"
+                        class="lpb-chip-danger"
+                        data-testid={`lpb-confirm-del-${bm.id}`}
+                        disabled={saving}
+                        onClick={() => {
+                          setConfirmDeleteId(null);
+                          onDelete(bm);
+                        }}
+                      >
+                        {t('common.confirm')}
+                      </button>
+                      <button
+                        type="button"
+                        class="lpb-icon-btn"
+                        aria-label={t('common.cancel')}
+                        onClick={() => setConfirmDeleteId(null)}
+                      >
+                        ✕
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        class={`lpb-icon-btn${bm.pinned ? ' is-active' : ''}`}
+                        data-testid={`lpb-pin-${bm.id}`}
+                        aria-label={bm.pinned ? t('localWebPreview.bookmarks.unpin') : t('localWebPreview.bookmarks.pin')}
+                        title={bm.pinned ? t('localWebPreview.bookmarks.unpin') : t('localWebPreview.bookmarks.pin')}
+                        disabled={saving}
+                        onClick={() => onTogglePin(bm)}
+                      >
+                        {bm.pinned ? '★' : '☆'}
+                      </button>
+                      <button
+                        type="button"
+                        class="lpb-icon-btn"
+                        data-testid={`lpb-edit-${bm.id}`}
+                        aria-label={t('localWebPreview.bookmarks.edit')}
+                        title={t('localWebPreview.bookmarks.edit')}
+                        disabled={saving}
+                        onClick={() => onEdit(bm)}
+                      >
+                        ✎
+                      </button>
+                      <button
+                        type="button"
+                        class="lpb-icon-btn"
+                        data-testid={`lpb-del-${bm.id}`}
+                        aria-label={t('common.delete')}
+                        title={t('common.delete')}
+                        disabled={saving}
+                        onClick={() => setConfirmDeleteId(bm.id)}
+                      >
+                        🗑
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}

@@ -30,6 +30,9 @@ vi.mock('../src/api.js', () => ({
   normalizeLocalWebPreviewPath: (p: string) => (p && p.trim() ? (p.startsWith('/') ? p : `/${p}`) : '/'),
   buildLocalTcpTunnelWsUrl: () => 'wss://example/api/server/server-1/tcp-tunnel?ticket=t1',
   requestLocalTcpTunnelTicket: vi.fn(),
+  apiFetch: vi.fn(async () => ({ ok: true, bookmarks: [], revision: 0 })),
+  getExpectedUserId: () => 'user-1',
+  onUserPrefChanged: () => () => {},
 }));
 
 const PORT_HISTORY_KEY = 'imcodes_local_preview_port_history';

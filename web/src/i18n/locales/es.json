@@ -3750,7 +3750,27 @@
     "pathHistoryLabel": "Rutas recientes",
     "appRequiredTitle": "Se requiere la app de IM.codes",
     "appRequiredDesc": "Las vistas previas web locales funcionan mediante un túnel TCP de bucle local (127.0.0.1) en la app de escritorio o móvil de IM.codes.",
-    "downloadApp": "Descargar app de IM.codes"
+    "downloadApp": "Descargar app de IM.codes",
+    "bookmarks": {
+      "title": "Marcadores",
+      "filterAll": "Todos",
+      "filterCurrent": "Este servidor",
+      "manualConnect": "Abrir puerto manual",
+      "addTitle": "Guardar marcador",
+      "editTitle": "Editar marcador",
+      "addCurrent": "Guardar página actual",
+      "edit": "Editar marcador",
+      "pin": "Fijar marcador",
+      "unpin": "Desfijar",
+      "fieldTitle": "Nombre",
+      "fieldTitlePlaceholder": "p. ej. Panel, Grafana",
+      "fieldServer": "Servidor",
+      "fieldPinned": "Fijar arriba",
+      "serverOffline": "Sin conexión",
+      "serverUnavailable": "No disponible",
+      "emptyTitle": "Aún no hay marcadores",
+      "emptyDesc": "Abre un puerto y pulsa ☆ para guardarlo, o pide a la IA que lo guarde tras desplegarlo."
+    }
   },
   "cron": {
     "send_only_when_idle_help": "Omitir esta ejecución si el destino está ocupado (activado por defecto con cualquier frecuencia)",

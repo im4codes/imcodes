@@ -46,6 +46,10 @@ import { registerRecentTopicMcpTools, type RecentTopicMcpToolDeps } from './rece
 import { registerWorkReportMcpTools, type WorkReportMcpToolDeps } from './work-report-mcp-tools.js';
 import { registerWorkPlanMcpTools, type WorkPlanMcpToolDeps } from './work-plan-mcp-tools.js';
 import { registerVoiceHotwordsMcpTools, type VoiceHotwordsMcpToolDeps } from './voice-hotwords-mcp-tools.js';
+import {
+  registerLocalPreviewBookmarksMcpTools,
+  type LocalPreviewBookmarksMcpToolDeps,
+} from './local-preview-bookmarks-mcp-tools.js';
 import { registerMobileAssistantMcpTools, type MobileAssistantMcpToolDeps } from './mobile-assistant-mcp.js';
 import { registerOrgUnitsMcpTool, type OrgUnitsMcpToolDeps } from './org-units-mcp.js';
 import { registerSupervisionMcpTools, type SupervisionMcpToolDeps } from './supervision-mcp-tools.js';
@@ -704,6 +708,16 @@ export function createMemoryMcpServer(
   for (const [name, tool] of registerWorkReportMcpTools(server, caller, effectiveExactStoreToolDeps)) registered.set(name, tool);
   for (const [name, tool] of registerWorkPlanMcpTools(server, caller, effectiveExactStoreToolDeps)) registered.set(name, tool);
   for (const [name, tool] of registerVoiceHotwordsMcpTools(server, caller, effectiveExactStoreToolDeps)) registered.set(name, tool);
+  for (const [name, tool] of registerLocalPreviewBookmarksMcpTools(server, caller, {
+    ...(toolDeps.localPreviewBookmarksClientOptions || Object.keys(sharedAuthorityOptions).length > 0
+      ? {
+          localPreviewBookmarksClientOptions: {
+            ...sharedAuthorityOptions,
+            ...toolDeps.localPreviewBookmarksClientOptions,
+          },
+        }
+      : {}),
+  } satisfies LocalPreviewBookmarksMcpToolDeps)) registered.set(name, tool);
   for (const [name, tool] of registerMobileAssistantMcpTools(server, caller, effectiveExactStoreToolDeps)) registered.set(name, tool);
   const rawOrgUnitsToolDeps = (toolDeps as { orgUnitsToolDeps?: OrgUnitsMcpToolDeps }).orgUnitsToolDeps;
   const mergedOrgUnitsDeps = mergeOrgUnitsToolDeps(rawOrgUnitsToolDeps, sharedAuthorityOptions);
@@ -994,6 +1008,11 @@ export function mergeDefaultToolDeps(
       loadSharedMachineAuthority,
       ...(refreshSharedMachineAuthority ? { refreshSharedMachineAuthority } : {}),
       ...toolDeps.voiceHotwordsClientOptions,
+    },
+    localPreviewBookmarksClientOptions: {
+      loadSharedMachineAuthority,
+      ...(refreshSharedMachineAuthority ? { refreshSharedMachineAuthority } : {}),
+      ...toolDeps.localPreviewBookmarksClientOptions,
     },
     memorySearchOptions: {
       loadSharedMachineAuthority,

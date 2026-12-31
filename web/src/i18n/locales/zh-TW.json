@@ -3750,7 +3750,27 @@
     "pathHistoryLabel": "最近使用的路徑",
     "appRequiredTitle": "需要使用 IM.codes 用戶端",
     "appRequiredDesc": "本機網頁預覽透過用戶端內建的本機迴環 TCP 隧道 (127.0.0.1) 直接轉發流量，瀏覽器網頁版不支援。請使用 IM.codes 桌面版或行動版 App。",
-    "downloadApp": "下載 IM.codes 用戶端"
+    "downloadApp": "下載 IM.codes 用戶端",
+    "bookmarks": {
+      "title": "收藏夾",
+      "filterAll": "全部",
+      "filterCurrent": "目前伺服器",
+      "manualConnect": "手動連接連接埠",
+      "addTitle": "收藏預覽位址",
+      "editTitle": "編輯預覽收藏",
+      "addCurrent": "收藏目前頁面",
+      "edit": "編輯收藏",
+      "pin": "置頂收藏",
+      "unpin": "取消置頂",
+      "fieldTitle": "名稱",
+      "fieldTitlePlaceholder": "例如：管理後台、原型預覽",
+      "fieldServer": "伺服器",
+      "fieldPinned": "置頂顯示",
+      "serverOffline": "離線",
+      "serverUnavailable": "不可用",
+      "emptyTitle": "尚無收藏的本機預覽",
+      "emptyDesc": "輸入連接埠開啟預覽後點擊 ☆ 即可收藏為一鍵卡片，也可讓 AI 部署工具後自動幫你收藏。"
+    }
   },
   "cron": {
     "send_only_when_idle_help": "目標忙碌時略過本次執行（所有頻率預設開啟）",

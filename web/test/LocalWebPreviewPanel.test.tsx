@@ -45,7 +45,13 @@ describe('LocalWebPreviewPanel L4 tunnel & App gate', () => {
 
   it('reuses live tunnel on Refresh and same-port launchToken change, passes sequential preferredPorts, recovers after tunnel drop, and switches port cleanly', async () => {
     let ticketSeq = 0;
-    const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => {
+    const fetchMock = vi.fn(async (url: unknown, init?: RequestInit) => {
+      if (String(url).includes('/api/local-preview-bookmarks')) {
+        return new Response(JSON.stringify({ ok: true, bookmarks: [], revision: 0 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
       ticketSeq += 1;
       const body = init?.body ? JSON.parse(String(init.body)) as { port: number } : { port: 3000 };
       return new Response(
@@ -146,7 +152,8 @@ describe('LocalWebPreviewPanel L4 tunnel & App gate', () => {
       expect(closeMock).toHaveBeenCalledWith({ tunnelId: 'tun-2' });
       expect(openMock).toHaveBeenCalledTimes(3);
     });
-    const lastTicketCall = fetchMock.mock.calls[fetchMock.mock.calls.length - 1]!;
+    const ticketCalls = () => fetchMock.mock.calls.filter(([url]) => String(url).includes('/tcp-tunnel/ticket'));
+    const lastTicketCall = ticketCalls()[ticketCalls().length - 1]!;
     expect(JSON.parse(String((lastTicketCall[1] as RequestInit).body))).toEqual({ port: 8080 });
     const thirdCall = openMock.mock.calls[2]?.[0] as { wsUrl: string; preferredPorts?: number[] };
     expect(thirdCall.preferredPorts).toEqual(Array.from({ length: 16 }, (_, i) => 8080 + i));
@@ -185,7 +192,13 @@ describe('LocalWebPreviewPanel L4 tunnel & App gate', () => {
 
   it('navigates live iframe in place on external controlled path change without reopening tunnel or hijacking onDraftChange typing echoes', async () => {
     let ticketSeq = 0;
-    const fetchMock = vi.fn(async () => {
+    const fetchMock = vi.fn(async (url: unknown) => {
+      if (String(url).includes('/api/local-preview-bookmarks')) {
+        return new Response(JSON.stringify({ ok: true, bookmarks: [], revision: 0 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
       ticketSeq += 1;
       return new Response(
         JSON.stringify({
@@ -199,6 +212,7 @@ describe('LocalWebPreviewPanel L4 tunnel & App gate', () => {
         { status: 200, headers: { 'Content-Type': 'application/json' } },
       );
     });
+    const ticketCalls = () => fetchMock.mock.calls.filter(([url]) => String(url).includes('/tcp-tunnel/ticket'));
     vi.stubGlobal('fetch', fetchMock);
 
     const openMock = vi.fn(async () => ({ tunnelId: 'tun-path-1', localPort: 18101 }));
@@ -239,7 +253,7 @@ describe('LocalWebPreviewPanel L4 tunnel & App gate', () => {
       expect(openMock).toHaveBeenCalledTimes(1);
     });
     expect((container.querySelector('iframe') as HTMLIFrameElement).src).toBe('http://127.0.0.1:18101/');
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(ticketCalls()).toHaveLength(1);
 
     // 1. Typing in path input echoes back through onDraftChange -> MUST NOT navigate iframe yet
     const pathInput = container.querySelectorAll('input')[1] as HTMLInputElement;
@@ -248,7 +262,7 @@ describe('LocalWebPreviewPanel L4 tunnel & App gate', () => {
       await Promise.resolve();
     });
     expect((container.querySelector('iframe') as HTMLIFrameElement).src).toBe('http://127.0.0.1:18101/');
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(ticketCalls()).toHaveLength(1);
     expect(openMock).toHaveBeenCalledTimes(1);
     expect(closeMock).not.toHaveBeenCalled();
 
@@ -259,7 +273,7 @@ describe('LocalWebPreviewPanel L4 tunnel & App gate', () => {
     await waitFor(() => {
       expect((container.querySelector('iframe') as HTMLIFrameElement).src).toBe('http://127.0.0.1:18101/docs/en/');
     });
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(ticketCalls()).toHaveLength(1);
     expect(openMock).toHaveBeenCalledTimes(1);
     expect(closeMock).not.toHaveBeenCalled();
 
@@ -268,7 +282,13 @@ describe('LocalWebPreviewPanel L4 tunnel & App gate', () => {
 
   it('preserves uncommitted local path draft when port input is edited with a fixed path prop and no onDraftChange', async () => {
     let ticketSeq = 0;
-    const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => {
+    const fetchMock = vi.fn(async (url: unknown, init?: RequestInit) => {
+      if (String(url).includes('/api/local-preview-bookmarks')) {
+        return new Response(JSON.stringify({ ok: true, bookmarks: [], revision: 0 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
       ticketSeq += 1;
       const body = init?.body ? JSON.parse(String(init.body)) as { port: number } : { port: 3000 };
       return new Response(
@@ -329,15 +349,22 @@ describe('LocalWebPreviewPanel L4 tunnel & App gate', () => {
     await waitFor(() => {
       expect(openMock).toHaveBeenCalledTimes(2);
     });
-    const lastTicketCall = fetchMock.mock.calls[fetchMock.mock.calls.length - 1]!;
+    const ticketCalls = () => fetchMock.mock.calls.filter(([url]) => String(url).includes('/tcp-tunnel/ticket'));
+    const lastTicketCall = ticketCalls()[ticketCalls().length - 1]!;
     expect(JSON.parse(String((lastTicketCall[1] as RequestInit).body))).toEqual({ port: 4000 });
     expect((container.querySelector('iframe') as HTMLIFrameElement).src).toBe('http://127.0.0.1:19002/new-draft');
     unmount();
   });
 
   it('supports Capacitor LocalTcpTunnel native mobile plugin contract', async () => {
-    const fetchMock = vi.fn(async () =>
-      new Response(
+    const fetchMock = vi.fn(async (url: unknown) => {
+      if (String(url).includes('/api/local-preview-bookmarks')) {
+        return new Response(JSON.stringify({ ok: true, bookmarks: [], revision: 0 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(
         JSON.stringify({
           ok: true,
           ticket: 't-cap-1',
@@ -347,8 +374,8 @@ describe('LocalWebPreviewPanel L4 tunnel & App gate', () => {
           expiresAt: Date.now() + 60_000,
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } },
-      ),
-    );
+      );
+    });
     vi.stubGlobal('fetch', fetchMock);
 
     const capOpen = vi.fn(async () => ({ tunnelId: 'cap-tun-1', localPort: 51234 }));
@@ -412,8 +439,14 @@ describe('LocalWebPreviewPanel L4 tunnel & App gate', () => {
   });
 
   it('supports Capacitor registerPlugin resolution when Plugins.LocalTcpTunnel is not pre-populated (Android/iOS native bridge)', async () => {
-    const fetchMock = vi.fn(async () =>
-      new Response(
+    const fetchMock = vi.fn(async (url: unknown) => {
+      if (String(url).includes('/api/local-preview-bookmarks')) {
+        return new Response(JSON.stringify({ ok: true, bookmarks: [], revision: 0 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(
         JSON.stringify({
           ok: true,
           ticket: 't-cap-2',
@@ -423,8 +456,8 @@ describe('LocalWebPreviewPanel L4 tunnel & App gate', () => {
           expiresAt: Date.now() + 60_000,
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } },
-      ),
-    );
+      );
+    });
     vi.stubGlobal('fetch', fetchMock);
 
     const capOpen = vi.fn(async () => ({ tunnelId: 'cap-tun-android', localPort: 52345 }));
@@ -487,7 +520,13 @@ describe('LocalWebPreviewPanel L4 tunnel & App gate', () => {
 
   it('rejects mounting a stale preview when tunnelClosed arrives before open() resolves', async () => {
     let ticketSeq = 0;
-    const fetchMock = vi.fn(async () => {
+    const fetchMock = vi.fn(async (url: unknown) => {
+      if (String(url).includes('/api/local-preview-bookmarks')) {
+        return new Response(JSON.stringify({ ok: true, bookmarks: [], revision: 0 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
       ticketSeq += 1;
       return new Response(
         JSON.stringify({
@@ -583,8 +622,14 @@ describe('LocalWebPreviewPanel L4 tunnel & App gate', () => {
   });
 
   it('shows error on native app_backgrounded rejection and recovers when reopened in foreground', async () => {
-    const fetchMock = vi.fn(async () =>
-      new Response(
+    const fetchMock = vi.fn(async (url: unknown) => {
+      if (String(url).includes('/api/local-preview-bookmarks')) {
+        return new Response(JSON.stringify({ ok: true, bookmarks: [], revision: 0 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(
         JSON.stringify({
           ok: true,
           ticket: 't-bg-1',
@@ -594,8 +639,8 @@ describe('LocalWebPreviewPanel L4 tunnel & App gate', () => {
           expiresAt: Date.now() + 60_000,
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } },
-      ),
-    );
+      );
+    });
     vi.stubGlobal('fetch', fetchMock);
 
     let callSeq = 0;

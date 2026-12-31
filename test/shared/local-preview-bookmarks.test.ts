@@ -1,0 +1,102 @@
+import { describe, expect, it } from 'vitest';
+import {
+  LOCAL_PREVIEW_BOOKMARKS_LIMITS,
+  deleteLocalPreviewBookmark,
+  emptyLocalPreviewBookmarkStore,
+  makeLocalPreviewBookmarkTargetKey,
+  normalizeLocalPreviewBookmarkPath,
+  normalizeLocalPreviewBookmarkStore,
+  upsertLocalPreviewBookmark,
+} from '../../shared/local-preview-bookmarks.js';
+
+describe('shared/local-preview-bookmarks', () => {
+  it('normalizes paths, strips control chars, and clamps length', () => {
+    expect(normalizeLocalPreviewBookmarkPath('')).toBe('/');
+    expect(normalizeLocalPreviewBookmarkPath('docs')).toBe('/docs');
+    expect(normalizeLocalPreviewBookmarkPath(' /a\u0000b\nc ')).toBe('/abc');
+    const longPath = `/${'x'.repeat(LOCAL_PREVIEW_BOOKMARKS_LIMITS.MAX_PATH_CHARS + 50)}`;
+    expect(normalizeLocalPreviewBookmarkPath(longPath)).toHaveLength(LOCAL_PREVIEW_BOOKMARKS_LIMITS.MAX_PATH_CHARS);
+    expect(makeLocalPreviewBookmarkTargetKey(' srv-1 ', 3000, 'docs')).toBe('srv-1:3000:/docs');
+  });
+
+  it('deduplicates by id and target key, sorts pinned desc then updatedAt desc, and drops invalid entries', () => {
+    const normalized = normalizeLocalPreviewBookmarkStore({
+      version: 1,
+      revision: 4,
+      items: [
+        { id: 'bad-port', serverId: 's1', port: 99999, path: '/', title: 'Bad' },
+        { id: 'a', serverId: 's1', port: 3000, path: '/', title: 'Older', pinned: false, updatedAt: 10 },
+        { id: 'a', serverId: 's1', port: 3000, path: '/', title: 'NewerSameId', pinned: false, updatedAt: 20 },
+        { id: 'b', serverId: 's1', port: 3000, path: '/', title: 'NewerSameTarget', pinned: false, updatedAt: 30 },
+        { id: 'c', serverId: 's2', port: 8080, path: '/admin', title: 'Pinned', pinned: true, updatedAt: 5 },
+      ],
+    });
+    expect(normalized.revision).toBe(4);
+    expect(normalized.items.map((i) => i.id)).toEqual(['c', 'b']);
+    expect(normalized.items[1]?.title).toBe('NewerSameTarget');
+  });
+
+  it('upserts idempotently by id or target key, enforces MAX_ITEMS only for new inserts, and bumps revision', () => {
+    let store = emptyLocalPreviewBookmarkStore();
+    for (let i = 0; i < LOCAL_PREVIEW_BOOKMARKS_LIMITS.MAX_ITEMS; i += 1) {
+      const res = upsertLocalPreviewBookmark(store, {
+        title: `App ${i}`,
+        serverId: 'srv-1',
+        port: 3000 + i,
+        path: '/',
+      }, 1000 + i);
+      expect(res.ok).toBe(true);
+      if (!res.ok) return;
+      store = res.store;
+    }
+    expect(store.items).toHaveLength(LOCAL_PREVIEW_BOOKMARKS_LIMITS.MAX_ITEMS);
+    expect(store.revision).toBe(LOCAL_PREVIEW_BOOKMARKS_LIMITS.MAX_ITEMS);
+
+    // 61st distinct bookmark is rejected.
+    const overflow = upsertLocalPreviewBookmark(store, {
+      title: 'Overflow',
+      serverId: 'srv-1',
+      port: 9999,
+      path: '/',
+    }, 5000);
+    expect(overflow).toEqual({ ok: false, error: 'limit_reached' });
+
+    // Updating an existing target succeeds and does not grow count.
+    const updated = upsertLocalPreviewBookmark(store, {
+      title: 'Updated App 0',
+      serverId: 'srv-1',
+      port: 3000,
+      path: '/',
+      pinned: true,
+    }, 5001);
+    expect(updated.ok).toBe(true);
+    if (!updated.ok) return;
+    expect(updated.store.items).toHaveLength(LOCAL_PREVIEW_BOOKMARKS_LIMITS.MAX_ITEMS);
+    expect(updated.store.items[0]?.title).toBe('Updated App 0');
+    expect(updated.store.items[0]?.pinned).toBe(true);
+    expect(updated.store.revision).toBe(store.revision + 1);
+  });
+
+  it('deletes by id or target key and rejects invalid selectors without bumping revision on miss', () => {
+    const first = upsertLocalPreviewBookmark(emptyLocalPreviewBookmarkStore(), {
+      id: 'bm-1',
+      title: 'One',
+      serverId: 'srv-1',
+      port: 5173,
+      path: 'app',
+    }, 100);
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+
+    expect(deleteLocalPreviewBookmark(first.store, {})).toEqual({ ok: false, error: 'invalid_selector' });
+    const miss = deleteLocalPreviewBookmark(first.store, { id: 'missing' });
+    expect(miss).toEqual({ ok: true, deleted: false, store: first.store });
+
+    const byTarget = deleteLocalPreviewBookmark(first.store, { serverId: 'srv-1', port: 5173, path: '/app' });
+    expect(byTarget.ok).toBe(true);
+    if (!byTarget.ok) return;
+    expect(byTarget.deleted).toBe(true);
+    expect(byTarget.store.items).toHaveLength(0);
+    expect(byTarget.store.revision).toBe(first.store.revision + 1);
+  });
+});

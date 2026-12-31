@@ -72,7 +72,7 @@ export interface PanelRenderContext {
   /** Main sessions list — for panels that need session info (e.g., cron manager) */
   sessions?: Array<{ name: string; project: string; role: string; agentType: string; label?: string | null; state: string; runtimeType?: string; projectDir?: string; contextNamespace?: SessionContextBootstrapState['contextNamespace'] }>;
   /** All servers — for cron manager cross-server view */
-  servers?: Array<{ id: string; name: string }>;
+  servers?: Array<{ id: string; name: string; online?: boolean }>;
   /** Translation function for panel headers and status copy. */
   t: TFunction;
   /** Persist declarative pinned-panel props updates. */

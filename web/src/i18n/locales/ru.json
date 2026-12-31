@@ -3750,7 +3750,27 @@
     "pathHistoryLabel": "Недавние пути",
     "appRequiredTitle": "Требуется приложение IM.codes",
     "appRequiredDesc": "Локальный веб‑предпросмотр работает через прямой loopback TCP‑туннель (127.0.0.1) в приложении IM.codes для ПК или телефона.",
-    "downloadApp": "Скачать приложение IM.codes"
+    "downloadApp": "Скачать приложение IM.codes",
+    "bookmarks": {
+      "title": "Закладки",
+      "filterAll": "Все",
+      "filterCurrent": "Этот сервер",
+      "manualConnect": "Открыть порт",
+      "addTitle": "Сохранить закладку",
+      "editTitle": "Изменить закладку",
+      "addCurrent": "В закладки",
+      "edit": "Изменить закладку",
+      "pin": "Закрепить",
+      "unpin": "Открепить",
+      "fieldTitle": "Название",
+      "fieldTitlePlaceholder": "напр. Панель, Grafana",
+      "fieldServer": "Сервер",
+      "fieldPinned": "Закрепить сверху",
+      "serverOffline": "Оффлайн",
+      "serverUnavailable": "Недоступен",
+      "emptyTitle": "Закладок пока нет",
+      "emptyDesc": "Откройте порт и нажмите ☆, чтобы сохранить карточку быстрого запуска, или попросите ИИ сохранить её."
+    }
   },
   "cron": {
     "send_only_when_idle_help": "Пропустить запуск, если получатель занят (по умолчанию включено для любой частоты)",

@@ -10,6 +10,10 @@ import {
 } from '../../../shared/non-developer-mode.js';
 import { WsBridge } from '../ws/bridge.js';
 import {
+  LOCAL_PREVIEW_BOOKMARKS_PREF_KEY,
+  normalizeLocalPreviewBookmarkStore,
+} from '../../../shared/local-preview-bookmarks.js';
+import {
   COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY,
   COMPUTER_USE_UI_TREE_BLOCKLIST_REVISION_PREF_KEY,
   parseStoredUiTreeBlocklistPref,
@@ -437,7 +441,7 @@ export async function deliverSupervisionDefaultsPushLocally(
   db: Database,
   notification: Pick<
     SupervisionDefaultsPushPodNotification,
-    'userId' | 'serverIds' | 'sourceServerId' | 'includeDeviceOverrideServers' | 'broadcastNonDeveloperModePref' | 'broadcastUiTreeBlocklistPref'
+    'userId' | 'serverIds' | 'sourceServerId' | 'includeDeviceOverrideServers' | 'broadcastNonDeveloperModePref' | 'broadcastUiTreeBlocklistPref' | 'broadcastLocalPreviewBookmarksPref'
   >,
   findBridge: (serverId: string) => RebalanceBridgeTarget | undefined,
 ): Promise<number> {
@@ -471,6 +475,20 @@ export async function deliverSupervisionDefaultsPushLocally(
       });
     } catch (err) {
       logger.warn({ err, userId: notification.userId }, 'Failed cross-pod UI-tree blocklist browser pref broadcast');
+    }
+  }
+  if (notification.broadcastLocalPreviewBookmarksPref) {
+    try {
+      const raw = await getUserPref(db, notification.userId, LOCAL_PREVIEW_BOOKMARKS_PREF_KEY);
+      const store = raw ? normalizeLocalPreviewBookmarkStore(JSON.parse(raw)) : normalizeLocalPreviewBookmarkStore(null);
+      broadcastUserPrefChangedToBrowsers(
+        notification.userId,
+        LOCAL_PREVIEW_BOOKMARKS_PREF_KEY,
+        store,
+        store.revision,
+      );
+    } catch (err) {
+      logger.warn({ err, userId: notification.userId }, 'Failed cross-pod local preview bookmarks browser pref broadcast');
     }
   }
   for (const serverId of notification.serverIds) {

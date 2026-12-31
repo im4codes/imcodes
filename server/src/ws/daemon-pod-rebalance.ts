@@ -210,6 +210,7 @@ export interface SupervisionDefaultsPushPodNotification {
   includeDeviceOverrideServers?: boolean;
   broadcastNonDeveloperModePref?: boolean;
   broadcastUiTreeBlocklistPref?: boolean;
+  broadcastLocalPreviewBookmarksPref?: boolean;
 }
 
 export interface CloudDocAutoSummaryPodNotification {
@@ -1209,12 +1210,13 @@ export class DaemonPodRebalancer {
       includeDeviceOverrideServers?: boolean;
       broadcastNonDeveloperModePref?: boolean;
       broadcastUiTreeBlocklistPref?: boolean;
+      broadcastLocalPreviewBookmarksPref?: boolean;
     },
   ): Promise<boolean> {
     const serverIds = [...new Set(input.serverIds.filter((id) => typeof id === 'string' && id.trim().length > 0))];
     if (
       !input.userId.trim()
-      || (serverIds.length === 0 && !input.broadcastNonDeveloperModePref && !input.broadcastUiTreeBlocklistPref)
+      || (serverIds.length === 0 && !input.broadcastNonDeveloperModePref && !input.broadcastUiTreeBlocklistPref && !input.broadcastLocalPreviewBookmarksPref)
     ) {
       return false;
     }
@@ -1227,6 +1229,7 @@ export class DaemonPodRebalancer {
       ...(input.includeDeviceOverrideServers ? { includeDeviceOverrideServers: true } : {}),
       ...(input.broadcastNonDeveloperModePref ? { broadcastNonDeveloperModePref: true } : {}),
       ...(input.broadcastUiTreeBlocklistPref ? { broadcastUiTreeBlocklistPref: true } : {}),
+      ...(input.broadcastLocalPreviewBookmarksPref ? { broadcastLocalPreviewBookmarksPref: true } : {}),
     };
     return this.publishChannelMessage(
       db,
@@ -1527,6 +1530,7 @@ export class DaemonPodRebalancer {
       serverIds.length === 0
       && candidate.broadcastNonDeveloperModePref !== true
       && candidate.broadcastUiTreeBlocklistPref !== true
+      && candidate.broadcastLocalPreviewBookmarksPref !== true
     ) return false;
     await handler(
       db,
@@ -1546,6 +1550,9 @@ export class DaemonPodRebalancer {
           : {}),
         ...(candidate.broadcastUiTreeBlocklistPref === true
           ? { broadcastUiTreeBlocklistPref: true }
+          : {}),
+        ...(candidate.broadcastLocalPreviewBookmarksPref === true
+          ? { broadcastLocalPreviewBookmarksPref: true }
           : {}),
       },
       this.findBridge,

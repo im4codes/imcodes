@@ -3750,7 +3750,27 @@
     "pathHistoryLabel": "最近使用的路径",
     "appRequiredTitle": "请使用 IM.codes 客户端",
     "appRequiredDesc": "本地网页预览通过客户端内置的本地回环 TCP 隧道 (127.0.0.1) 直接转发流量，网页端无法使用。请使用 IM.codes 桌面端或移动端 App。",
-    "downloadApp": "下载 IM.codes 客户端"
+    "downloadApp": "下载 IM.codes 客户端",
+    "bookmarks": {
+      "title": "收藏夹",
+      "filterAll": "全部",
+      "filterCurrent": "当前服务器",
+      "manualConnect": "手动连接端口",
+      "addTitle": "收藏预览地址",
+      "editTitle": "编辑预览收藏",
+      "addCurrent": "收藏当前页面",
+      "edit": "编辑收藏",
+      "pin": "置顶收藏",
+      "unpin": "取消置顶",
+      "fieldTitle": "名称",
+      "fieldTitlePlaceholder": "例如：管理后台、原型预览",
+      "fieldServer": "服务器",
+      "fieldPinned": "置顶显示",
+      "serverOffline": "离线",
+      "serverUnavailable": "不可用",
+      "emptyTitle": "暂无收藏的本地预览",
+      "emptyDesc": "输入端口打开预览后点击 ☆ 即可收藏为一键卡片，也可让 AI 部署工具后自动帮你收藏。"
+    }
   },
   "cron": {
     "title": "定时任务",

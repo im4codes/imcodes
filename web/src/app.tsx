@@ -3547,6 +3547,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     return reserveWorkspaceBottom(workspaceBoundsFromRect(rect));
   }, []);
   const [showDesktopLocalWebPreview, setShowDesktopLocalWebPreview] = useState(false);
+  const [localWebPreviewServerId, setLocalWebPreviewServerId] = useState('');
   const [localWebPreviewPort, setLocalWebPreviewPort] = useState('');
   const [localWebPreviewPath, setLocalWebPreviewPath] = useState('/');
   const [localWebPreviewLaunchToken, setLocalWebPreviewLaunchToken] = useState(0);
@@ -7897,6 +7898,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   });
 
   const openLocalWebPreviewFromChat = useStableCallback<ChatLocalWebPreviewOpenHandler>(({ port, path }) => {
+    setLocalWebPreviewServerId(selectedServerId ?? '');
     setLocalWebPreviewPort(String(port));
     setLocalWebPreviewPath(path);
     // Bump launchToken so LocalWebPreviewPanel reuses the live tunnel on the
@@ -7909,6 +7911,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       kind: DESKTOP_WINDOW_KINDS.localWebPreview,
       serverId: selectedServerId,
     }, { bringToFront: true });
+  });
+
+  const toggleLocalWebPreviewHome = useStableCallback(() => {
+    setShowDesktopLocalWebPreview((prev) => {
+      if (!prev) {
+        setLocalWebPreviewServerId(selectedServerId ?? '');
+        setLocalWebPreviewPort('');
+        setLocalWebPreviewPath('/');
+      }
+      return !prev;
+    });
   });
 
   /** Raise an existing window. No-op (no version bump) if it is already frontmost. */
@@ -29684,7 +29697,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                     {gitChangesCount > 0 && <span class="file-badge">{gitChangesCount}</span>}
                   </button>
                 )}
-                <button class="view-toggle" title={trans('localWebPreview.title')} onClick={() => setShowDesktopLocalWebPreview((o) => !o)} style={{ position: 'relative' }}>
+                <button class="view-toggle" title={trans('localWebPreview.title')} onClick={toggleLocalWebPreviewHome} style={{ position: 'relative' }}>
                   🌐
                 </button>
                 <WorkReportsEntryButton
@@ -29796,7 +29809,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 <button
                   class="view-toggle"
                   title={trans('localWebPreview.title')}
-                  onClick={() => setShowDesktopLocalWebPreview((o) => !o)}
+                  onClick={toggleLocalWebPreviewHome}
                   style={{ position: 'relative' }}
                 >
                   🌐
@@ -29848,7 +29861,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 <button
                   class="view-toggle"
                   title={trans('localWebPreview.title')}
-                  onClick={() => setShowDesktopLocalWebPreview((o) => !o)}
+                  onClick={toggleLocalWebPreviewHome}
                   style={{ position: 'relative' }}
                 >
                   🌐
@@ -30542,44 +30555,61 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               </FloatingPanel>
             )}
 
-            {/* Desktop floating local web preview */}
+            {/* Desktop & mobile floating local web preview */}
             <DeferredCloseHost
-              open={Boolean(showDesktopLocalWebPreview && selectedServerId)}
+              open={Boolean(showDesktopLocalWebPreview && (selectedServerId || localWebPreviewServerId))}
               testId="local-web-preview-retire-host"
             >
-              {selectedServerId && (
-                <FloatingPanel
-                  id={`local-web-preview-${selectedServerId}`}
-                  title={trans('localWebPreview.title')}
-                  onClose={() => setShowDesktopLocalWebPreview(false)}
-                  onPin={
-                    localWebPreviewPort.trim() && /^\d+$/.test(localWebPreviewPort.trim())
-                      ? () => pinPanel(
-                          LOCAL_WEB_PREVIEW_PANEL_TYPE,
-                          { serverId: selectedServerId, port: localWebPreviewPort.trim(), path: normalizeLocalWebPreviewPath(localWebPreviewPath) },
-                          () => setShowDesktopLocalWebPreview(false),
-                        )
-                      : undefined
-                  }
-                  pinTooltip={trans('sidebar.pin_to_sidebar')}
-                  defaultW={860}
-                  defaultH={640}
-                  zIndex={getDesktopWindowZIndex(DESKTOP_WINDOW_IDS.localWebPreview(selectedServerId), 5030)}
-                  onFocus={() => bringDesktopWindowToFront(DESKTOP_WINDOW_IDS.localWebPreview(selectedServerId))}
-                >
-                  <LocalWebPreviewPanel
-                    key={selectedServerId}
-                    serverId={selectedServerId}
-                    port={localWebPreviewPort}
-                    path={localWebPreviewPath}
-                    launchToken={localWebPreviewLaunchToken}
-                    onDraftChange={({ port, path }) => {
-                      setLocalWebPreviewPort(port);
-                      setLocalWebPreviewPath(path);
-                    }}
-                  />
-                </FloatingPanel>
-              )}
+              {(selectedServerId || localWebPreviewServerId) && (() => {
+                const effectivePreviewServerId = localWebPreviewServerId || selectedServerId || '';
+                const previewWindowId = DESKTOP_WINDOW_IDS.localWebPreview(effectivePreviewServerId);
+                return (
+                  <FloatingPanel
+                    id={previewWindowId}
+                    className="local-preview-floating-panel"
+                    hideTitleBar={isMobile}
+                    title={trans('localWebPreview.title')}
+                    onClose={() => setShowDesktopLocalWebPreview(false)}
+                    onPin={
+                      localWebPreviewPort.trim() && /^\d+$/.test(localWebPreviewPort.trim())
+                        ? () => pinPanel(
+                            LOCAL_WEB_PREVIEW_PANEL_TYPE,
+                            {
+                              serverId: effectivePreviewServerId,
+                              port: localWebPreviewPort.trim(),
+                              path: normalizeLocalWebPreviewPath(localWebPreviewPath),
+                            },
+                            () => setShowDesktopLocalWebPreview(false),
+                          )
+                        : undefined
+                    }
+                    pinTooltip={trans('sidebar.pin_to_sidebar')}
+                    defaultW={860}
+                    defaultH={640}
+                    zIndex={getDesktopWindowZIndex(previewWindowId, 5030)}
+                    onFocus={() => bringDesktopWindowToFront(previewWindowId)}
+                  >
+                    <LocalWebPreviewPanel
+                      serverId={selectedServerId || effectivePreviewServerId}
+                      servers={orderedServers.map((s) => ({
+                        id: s.id,
+                        name: s.name,
+                        online: s.status === 'online',
+                      }))}
+                      port={localWebPreviewPort}
+                      path={localWebPreviewPath}
+                      launchToken={localWebPreviewLaunchToken}
+                      isMobile={isMobile}
+                      onClosePanel={() => setShowDesktopLocalWebPreview(false)}
+                      onDraftChange={({ serverId: nextSrv, port, path }) => {
+                        if (nextSrv) setLocalWebPreviewServerId(nextSrv);
+                        setLocalWebPreviewPort(port);
+                        setLocalWebPreviewPath(path);
+                      }}
+                    />
+                  </FloatingPanel>
+                );
+              })()}
             </DeferredCloseHost>
 
             {/* Sub-session bar — hidden on desktop when sidebar is expanded (SessionTree shows sub-sessions there) */}

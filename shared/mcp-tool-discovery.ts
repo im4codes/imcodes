@@ -10,6 +10,7 @@ import { WORK_PLAN_MCP_TOOL_NAME_LIST } from './work-plans.js';
 import { P2P_MCP_TOOL_NAME_LIST } from './p2p-mcp-tools.js';
 import { REMOTE_EXEC_MAX_TIMEOUT_MS } from './remote-exec.js';
 import { VOICE_HOTWORDS_MCP_TOOLS } from './voice-hotwords.js';
+import { LOCAL_PREVIEW_BOOKMARKS_MCP_TOOL } from './local-preview-bookmarks.js';
 import { COLLAB_MCP_TOOL_NAME_LIST } from './cross-server-collab.js';
 import { QUICK_COLLAB_MCP_TOOL_NAME_LIST } from './quick-collab-agents.js';
 import { ADVISORY_COUNCIL_MCP_GROUP_ID, ADVISORY_COUNCIL_MCP_TOOL } from './advisory-council.js';
@@ -210,12 +211,27 @@ export const MCP_TOOL_GROUPS: readonly McpToolGroupDefinition[] = Object.freeze(
   }),
   Object.freeze({
     id: 'port-forwarding',
-    aliases: Object.freeze(['port forward', 'port forwarding', 'p2p', 'tunnel', '端口转发', '端口映射']),
-    summary: 'Open, list, and close E2E encrypted P2P/relay TCP port-forwarding tunnels (port_forward_open, port_forward_list, port_forward_close).',
+    aliases: Object.freeze([
+      'port forward',
+      'port forwarding',
+      'p2p',
+      'tunnel',
+      '端口转发',
+      '端口映射',
+      'local preview',
+      'web preview',
+      'bookmark',
+      'bookmarks',
+      '收藏夹',
+      '本地预览',
+      '端口收藏',
+    ]),
+    summary: 'Open, list, and close E2E encrypted P2P/relay TCP port-forwarding tunnels, and manage synced local web preview bookmarks (port_forward_open, port_forward_list, port_forward_close, local_preview_bookmarks_manage).',
     tools: Object.freeze([
       MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_OPEN,
       MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_LIST,
       MEMORY_MCP_TOOL_NAMES.PORT_FORWARD_CLOSE,
+      LOCAL_PREVIEW_BOOKMARKS_MCP_TOOL,
     ]),
   }),
   Object.freeze({

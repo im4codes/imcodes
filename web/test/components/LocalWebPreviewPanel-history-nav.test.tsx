@@ -32,6 +32,9 @@ vi.mock('../../src/local-tcp-tunnel.js', () => ({
 }));
 
 vi.mock('../../src/api.js', () => ({
+  apiFetch: vi.fn(async () => ({ ok: true, bookmarks: [], revision: 0 })),
+  getExpectedUserId: () => 'test-user',
+  onUserPrefChanged: () => () => {},
   requestLocalTcpTunnelTicket: vi.fn(async () => ({
     ok: true,
     ticket: 't-nav-1',

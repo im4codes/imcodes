@@ -4,6 +4,7 @@ import { getUserPref, setUserPref, deleteUserPref } from '../db/queries.js';
 import { requireAuth } from '../security/authorization.js';
 import { TTS_USER_CONFIG_PREF_KEY } from '../../../shared/tts-config.js';
 import { VOICE_HOTWORDS_PREF_KEY } from '../../../shared/voice-hotwords.js';
+import { LOCAL_PREVIEW_BOOKMARKS_PREF_KEY } from '../../../shared/local-preview-bookmarks.js';
 import {
   COMPUTER_USE_UI_TREE_BLOCKLIST_PREF_KEY,
   COMPUTER_USE_UI_TREE_BLOCKLIST_REVISION_PREF_KEY,
@@ -50,6 +51,7 @@ const MAX_VALUE_BYTES = 65536; // 64KB
 const isReservedPrefKey = (key: string): boolean => (
   key === TTS_USER_CONFIG_PREF_KEY
   || key === VOICE_HOTWORDS_PREF_KEY
+  || key === LOCAL_PREVIEW_BOOKMARKS_PREF_KEY
   || key === SUPERVISION_DEFAULTS_REVISION_PREF_KEY
   || key === COMPUTER_USE_UI_TREE_BLOCKLIST_REVISION_PREF_KEY
 );

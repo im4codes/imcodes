@@ -34,6 +34,7 @@ import { CONTROLLED_NODE_ARTIFACT_UPGRADE_PATH } from './controlled-node-artifac
 import { COMPUTER_USE_UI_TREE_BLOCKLIST_API_PATH } from './computer-use.js';
 import { USAGE_INGEST_ROUTE_SUFFIX } from './usage-analytics.js';
 import { PORT_FORWARD_API_PATH } from './port-forward.js';
+import { LOCAL_PREVIEW_BOOKMARKS_API_PATH } from './local-preview-bookmarks.js';
 import { VOICE_HOTWORDS_API_PATH } from './voice-hotwords.js';
 import { CRON_RESTRICTED_ROUTE_SEGMENT } from './shared-machine-authority.js';
 import { CLI_CONTROL_DAEMON_SUBPATH } from './cli-control.js';
@@ -150,6 +151,10 @@ export const DAEMON_TOKEN_ROUTES: readonly DaemonTokenRoute[] = [
   full('GET', PORT_FORWARD_API_PATH),
   full('DELETE', PORT_FORWARD_API_PATH),
   full('DELETE', `${PORT_FORWARD_API_PATH}/:tunnelId`),
+  full('GET', LOCAL_PREVIEW_BOOKMARKS_API_PATH),
+  full('POST', LOCAL_PREVIEW_BOOKMARKS_API_PATH),
+  full('DELETE', LOCAL_PREVIEW_BOOKMARKS_API_PATH),
+  full('DELETE', `${LOCAL_PREVIEW_BOOKMARKS_API_PATH}/:id`),
   full('GET', `${COLLAB_API_PATH}/targets`),
   full('GET', `${COLLAB_API_PATH}/tasks`),
   full('GET', `${COLLAB_API_PATH}/task`),
