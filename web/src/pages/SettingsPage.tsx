@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'preact/hooks';
+import { openOpcHub } from '../stores/org-units-modal-store.js';
 import { useTranslation } from 'react-i18next';
 import { startAuthentication } from '@simplewebauthn/browser';
 import { ApiError, apiFetch, passwordChange, passkeyVerifyBegin, passwordSetupDirect, passwordSetupWithPasskey, updateDisplayName, type MeResponse } from '../api.js';
@@ -1186,6 +1187,27 @@ export function SettingsPage({
               aria-labelledby="settings-tab-profile"
               aria-label={t('settings.tab_profile')}
             >
+              <div class="settings-card opc-settings-entry-card" data-testid="settings-opc-hub-entry">
+                <div class="opc-settings-entry-row">
+                  <div class="opc-settings-entry-copy">
+                    <h2 class="settings-card-heading" style={{ marginBottom: 4 }}>
+                      {t('opcHub.title')}
+                    </h2>
+                    <div style={{ color: 'var(--light-text-muted, #94a3b8)', fontSize: '12px', lineHeight: 1.45 }}>
+                      {t('opcHub.settingsEntryDesc')}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    class="opc-btn opc-btn-primary"
+                    data-testid="settings-open-opc-hub-btn"
+                    onClick={() => openOpcHub()}
+                  >
+                    {t('opcHub.settingsEntryBtn')}
+                  </button>
+                </div>
+              </div>
+
               <div class="settings-card" data-testid="settings-global-font-size">
                 <h2 class="settings-card-heading">
                   {t('settings.appearance_title', { defaultValue: 'Appearance' })}

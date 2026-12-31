@@ -111,6 +111,7 @@ export interface EnterpriseWebPlugin {
   EnterpriseConsole?: ComponentType<EnterpriseConsoleProps>;
   LoginAuthExtension?: ComponentType<LoginAuthExtensionProps>;
   AccountSecurityExtension?: ComponentType<AccountSecurityExtensionProps>;
+  OrgHubBannerExtension?: ComponentType<{ onOpenConsole?: () => void }>;
 }
 
 export function resolveEnterpriseAccountBadge(

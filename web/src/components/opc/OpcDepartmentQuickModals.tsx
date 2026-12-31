@@ -1,0 +1,299 @@
+import { useEffect, useState } from 'preact/hooks';
+import { useTranslation } from 'react-i18next';
+import { AGENT_SKILLS_ACTION, type AgentSkillEntry } from '@shared/agent-skills.js';
+import {
+  ORG_UNIT_KINDS,
+  orgUnitNameError,
+  type OrgUnitRecord,
+} from '@shared/org-units.js';
+import {
+  groupOpcSkillsBySource,
+  isOpcSkillInstalled,
+  recommendOpcCapabilitiesForDepartment,
+  type OpcRecommendedSkill,
+} from '@shared/opc-capability-packs.js';
+import { createOrgUnitApi, updateOrgUnitApi } from '../../org-units-api.js';
+import { applyOrgUnitsSnapshot } from '../../stores/org-units-store.js';
+import { runAgentSkills } from '../../api/agent-skills.js';
+import { AdvisoryCouncilSettingsSection } from '../AdvisoryCouncilSettingsSection.js';
+
+export interface EditDepartmentModalProps {
+  unit: OrgUnitRecord;
+  accountUserId?: string | null;
+  onClose: () => void;
+}
+
+export function EditDepartmentModal({ unit, accountUserId, onClose }: EditDepartmentModalProps) {
+  const { t } = useTranslation();
+  const [name, setName] = useState(unit.name);
+  const [identity, setIdentity] = useState(unit.identityContent);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+
+  const handleSave = async () => {
+    const err = orgUnitNameError(name);
+    if (err) {
+      setError(t(`orgUnits.errors.${err}`, { defaultValue: err }));
+      return;
+    }
+    setSaving(true);
+    setError('');
+    try {
+      const res = await updateOrgUnitApi(unit.id, {
+        name: name.trim(),
+        identityContent: identity,
+      });
+      applyOrgUnitsSnapshot(res.snapshot, { accountUserId });
+      onClose();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : t('opcHub.errors.saveFailed'));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div class="opc-inline-backdrop" role="dialog" aria-modal="true" data-testid="opc-edit-dept-modal" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+      <div class="opc-inline-dialog">
+        <div class="opc-inline-head">
+          <h3>{t('opcHub.modals.editDeptTitle')}</h3>
+          <button type="button" class="org-modal-close" onClick={onClose} aria-label={t('common.close', 'Close')}>×</button>
+        </div>
+        <div class="opc-inline-body">
+          {error && <div class="org-error-banner" role="alert">{error}</div>}
+          <label class="opc-field">
+            <span>{t('opcHub.modals.deptNameLabel')}</span>
+            <input class="input" data-testid="opc-edit-dept-name" value={name} onInput={(e) => setName((e.target as HTMLInputElement).value)} />
+          </label>
+          <label class="opc-field">
+            <span>{t('opcHub.modals.deptDutyLabel')}</span>
+            <textarea class="input" rows={4} data-testid="opc-edit-dept-duty" value={identity} onInput={(e) => setIdentity((e.target as HTMLTextAreaElement).value)} />
+          </label>
+        </div>
+        <div class="opc-inline-foot">
+          <button type="button" class="opc-btn opc-btn-ghost" onClick={onClose} disabled={saving}>{t('opcHub.actions.cancel')}</button>
+          <button type="button" class="opc-btn opc-btn-primary" data-testid="opc-edit-dept-save" onClick={() => { void handleSave(); }} disabled={saving}>{t('opcHub.actions.save')}</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export interface AddDepartmentModalProps {
+  parentId: string | null;
+  accountUserId?: string | null;
+  onClose: () => void;
+}
+
+export function AddDepartmentModal({ parentId, accountUserId, onClose }: AddDepartmentModalProps) {
+  const { t } = useTranslation();
+  const [name, setName] = useState('');
+  const [identity, setIdentity] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+
+  const handleCreate = async () => {
+    const err = orgUnitNameError(name);
+    if (err) {
+      setError(t(`orgUnits.errors.${err}`, { defaultValue: err }));
+      return;
+    }
+    setSaving(true);
+    setError('');
+    try {
+      const res = await createOrgUnitApi({
+        parentId,
+        kind: ORG_UNIT_KINDS.DEPARTMENT,
+        name: name.trim(),
+        identityContent: identity,
+      });
+      applyOrgUnitsSnapshot(res.snapshot, { accountUserId });
+      onClose();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : t('opcHub.errors.saveFailed'));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div class="opc-inline-backdrop" role="dialog" aria-modal="true" data-testid="opc-add-dept-modal" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+      <div class="opc-inline-dialog">
+        <div class="opc-inline-head">
+          <h3>{t('opcHub.modals.addDeptTitle')}</h3>
+          <button type="button" class="org-modal-close" onClick={onClose} aria-label={t('common.close', 'Close')}>×</button>
+        </div>
+        <div class="opc-inline-body">
+          {error && <div class="org-error-banner" role="alert">{error}</div>}
+          <label class="opc-field">
+            <span>{t('opcHub.modals.deptNameLabel')}</span>
+            <input class="input" data-testid="opc-add-dept-name" value={name} placeholder={t('opcHub.modals.deptNamePlaceholder')} onInput={(e) => setName((e.target as HTMLInputElement).value)} />
+          </label>
+          <label class="opc-field">
+            <span>{t('opcHub.modals.deptDutyLabel')}</span>
+            <textarea class="input" rows={3} data-testid="opc-add-dept-duty" value={identity} placeholder={t('opcHub.modals.deptDutyPlaceholder')} onInput={(e) => setIdentity((e.target as HTMLTextAreaElement).value)} />
+          </label>
+        </div>
+        <div class="opc-inline-foot">
+          <button type="button" class="opc-btn opc-btn-ghost" onClick={onClose} disabled={saving}>{t('opcHub.actions.cancel')}</button>
+          <button type="button" class="opc-btn opc-btn-primary" data-testid="opc-add-dept-save" onClick={() => { void handleCreate(); }} disabled={saving}>{t('opcHub.actions.create')}</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export interface EquipDepartmentSkillsModalProps {
+  unit: OrgUnitRecord;
+  serverId?: string;
+  installedSkills: readonly AgentSkillEntry[];
+  onInstalled: () => void;
+  onClose: () => void;
+}
+
+export function EquipDepartmentSkillsModal({
+  unit,
+  serverId,
+  installedSkills,
+  onInstalled,
+  onClose,
+}: EquipDepartmentSkillsModalProps) {
+  const { t } = useTranslation();
+  const bundle = recommendOpcCapabilitiesForDepartment({
+    departmentName: unit.name,
+    duty: unit.identityContent,
+  });
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(
+    () => new Set(bundle.skills.filter((s) => !isOpcSkillInstalled(s, installedSkills)).map((s) => s.id)),
+  );
+  const [installing, setInstalling] = useState(false);
+  const [notice, setNotice] = useState<string>('');
+
+  useEffect(() => {
+    setSelectedIds(
+      new Set(bundle.skills.filter((s) => !isOpcSkillInstalled(s, installedSkills)).map((s) => s.id)),
+    );
+  }, [unit.id]);
+
+  const toggle = (skill: OpcRecommendedSkill) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(skill.id)) next.delete(skill.id);
+      else next.add(skill.id);
+      return next;
+    });
+  };
+
+  const handleInstall = async () => {
+    if (!serverId) {
+      setNotice(t('opcHub.skills.noServer'));
+      return;
+    }
+    const chosen = bundle.skills.filter((s) => selectedIds.has(s.id) && !isOpcSkillInstalled(s, installedSkills));
+    if (chosen.length === 0) {
+      onClose();
+      return;
+    }
+    setInstalling(true);
+    setNotice('');
+    let okCount = 0;
+    let failCount = 0;
+    const groups = groupOpcSkillsBySource(chosen);
+    const settled = await Promise.allSettled(
+      groups.map(async (group) => {
+        const res = await runAgentSkills(serverId, {
+          action: AGENT_SKILLS_ACTION.ADD,
+          source: group.source,
+          names: group.names,
+        });
+        return { group, res };
+      }),
+    );
+    for (const item of settled) {
+      if (item.status === 'fulfilled' && item.value.res.ok) okCount += item.value.group.names.length;
+      else failCount += item.status === 'fulfilled' ? item.value.group.names.length : 1;
+    }
+    setInstalling(false);
+    setNotice(t('opcHub.skills.installSummary', { ok: okCount, failed: failCount }));
+    onInstalled();
+  };
+
+  return (
+    <div class="opc-inline-backdrop" role="dialog" aria-modal="true" data-testid="opc-equip-skills-modal" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+      <div class="opc-inline-dialog">
+        <div class="opc-inline-head">
+          <h3>{t('opcHub.modals.equipSkillsTitle', { name: unit.name })}</h3>
+          <button type="button" class="org-modal-close" onClick={onClose} aria-label={t('common.close', 'Close')}>×</button>
+        </div>
+        <div class="opc-inline-body">
+          {notice && <div class="opc-notice-bar" role="status">{notice}</div>}
+          {bundle.skills.length === 0 ? (
+            <p class="opc-muted">{t('opcHub.skills.noneRecommended')}</p>
+          ) : (
+            <div class="opc-skill-pick-list">
+              {bundle.skills.map((skill) => {
+                const installed = isOpcSkillInstalled(skill, installedSkills);
+                return (
+                  <label key={skill.id} class={`opc-skill-pick-row${installed ? ' is-installed' : ''}`}>
+                    <input
+                      type="checkbox"
+                      checked={installed || selectedIds.has(skill.id)}
+                      disabled={installed || installing}
+                      onChange={() => toggle(skill)}
+                    />
+                    <span class="opc-skill-pick-copy">
+                      <strong>{t(skill.titleKey, { defaultValue: skill.name })}</strong>
+                      <small>{t(skill.summaryKey, { defaultValue: '' })}</small>
+                    </span>
+                    <span class={`opc-mini-badge${installed ? ' is-ready' : ''}`}>
+                      {installed ? t('opcHub.skills.installed') : t('opcHub.skills.missing')}
+                    </span>
+                  </label>
+                );
+              })}
+            </div>
+          )}
+        </div>
+        <div class="opc-inline-foot">
+          <button type="button" class="opc-btn opc-btn-ghost" onClick={onClose} disabled={installing}>{t('opcHub.actions.close')}</button>
+          <button type="button" class="opc-btn opc-btn-primary" data-testid="opc-equip-skills-confirm" onClick={() => { void handleInstall(); }} disabled={installing || !serverId}>
+            {installing ? t('opcHub.skills.installing') : t('opcHub.skills.equipSelected')}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export interface DepartmentCouncilModalProps {
+  unit: OrgUnitRecord;
+  onClose: () => void;
+}
+
+export function DepartmentCouncilModal({ unit, onClose }: DepartmentCouncilModalProps) {
+  const { t } = useTranslation();
+  return (
+    <div class="opc-inline-backdrop" role="dialog" aria-modal="true" data-testid="opc-council-modal" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+      <div class="opc-inline-dialog opc-inline-dialog--wide">
+        <div class="opc-inline-head">
+          <h3>{t('opcHub.modals.councilTitle', { name: unit.name })}</h3>
+          <button type="button" class="org-modal-close" onClick={onClose} aria-label={t('common.close', 'Close')}>×</button>
+        </div>
+        <div class="opc-inline-body">
+          {unit.headServerId && unit.headSessionKey ? (
+            <AdvisoryCouncilSettingsSection
+              serverId={unit.headServerId}
+              sessionName={unit.headSessionKey}
+              isMainSession={!unit.headSessionKey.startsWith('deck_sub_')}
+            />
+          ) : (
+            <p class="opc-muted">{t('opcHub.modals.councilNeedsSession')}</p>
+          )}
+        </div>
+        <div class="opc-inline-foot">
+          <button type="button" class="opc-btn opc-btn-primary" onClick={onClose}>{t('opcHub.actions.close')}</button>
+        </div>
+      </div>
+    </div>
+  );
+}

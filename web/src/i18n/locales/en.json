@@ -9619,5 +9619,106 @@
         "setupPrompt": "Please help me configure the Stripe MCP tool on this machine. Search the registry for \"stripe\" and guide me to add a restricted API key safely."
       }
     }
+  },
+  "opcHub": {
+    "title": "OPC 2.0 · One-Person Group",
+    "subtitle": "Run multiple AI departments like a real company.",
+    "sidebarEntry": "OPC 2.0",
+    "settingsEntryDesc": "Launch and manage your AI company departments, general rules, tasks, and industry skills in one place.",
+    "settingsEntryBtn": "Open Hub",
+    "advancedManagerBtn": "Advanced (Developer View)",
+    "unknownDepartment": "Department",
+    "status": {
+      "ready": "Ready",
+      "standby": "Standby"
+    },
+    "rules": {
+      "hint": "Saved rules are automatically inherited by every department.",
+      "placeholder": "e.g. Always cite evidence, keep reports concise, ask me before spending money or deleting data.",
+      "saved": "Company rules saved and applied to all departments."
+    },
+    "dept": {
+      "activeTasks": "{{count}} active tasks",
+      "skillReadiness": "Skills {{ready}}/{{total}}"
+    },
+    "sections": {
+      "departments": "My Departments",
+      "runningTasks": "Active Tasks (Department · Owner)",
+      "filterByDept": "Filter tasks by department",
+      "needsDecision": "Waiting for My Decision",
+      "ceoStarters": "One-Sentence Commands for CEO Office"
+    },
+    "filters": {
+      "all": "All",
+      "allDepts": "All Depts"
+    },
+    "empty": {
+      "runningTasks": "No active cross-department tasks right now.",
+      "needsDecision": "Nothing is waiting for your decision."
+    },
+    "actions": {
+      "addDepartment": "+ Add Department",
+      "rerunWizard": "Setup Wizard",
+      "save": "Save",
+      "saving": "Saving...",
+      "cancel": "Cancel",
+      "create": "Create",
+      "close": "Close",
+      "openDepartmentChat": "Open Chat",
+      "activateNow": "Activate",
+      "editDuty": "Edit Duty",
+      "configureCouncil": "Advisors",
+      "equipSkills": "Skills",
+      "pinToWorkbench": "Pin to Workbench"
+    },
+    "dispatchStatus": {
+      "pending_verify": "Pending",
+      "in_progress": "In Progress",
+      "needs_decision": "Needs Decision",
+      "completed": "Completed",
+      "cancelled": "Cancelled"
+    },
+    "skills": {
+      "noServer": "Connect an online machine first to install skills.",
+      "installSummary": "Installed {{ok}} skills ({{failed}} failed).",
+      "packResult": "Skills: {{installed}} installed, {{skipped}} already ready, {{failed}} failed.",
+      "noneRecommended": "No industry skills recommended for this department yet.",
+      "installed": "Installed",
+      "missing": "Missing",
+      "installing": "Installing skills...",
+      "equipSelected": "Equip Selected",
+      "retryFailed": "Retry Failed"
+    },
+    "modals": {
+      "editDeptTitle": "Edit Department",
+      "addDeptTitle": "Add Department",
+      "deptNameLabel": "Department Name",
+      "deptNamePlaceholder": "e.g. Sales & Outreach",
+      "deptDutyLabel": "Responsibility",
+      "deptDutyPlaceholder": "Describe what this department owns and delivers.",
+      "equipSkillsTitle": "Equip Skills · {{name}}",
+      "councilTitle": "Advisors · {{name}}",
+      "councilNeedsSession": "Activate this department first before configuring advisors."
+    },
+    "wizard": {
+      "headline": "Set up your One-Person Group in 30 seconds",
+      "subhead": "Pick your business type and name. We'll assemble CEO Office + core departments automatically.",
+      "noAiLoggedInHint": "No AI account is logged in on this machine yet. Your template choice is saved — log in anytime and click Launch.",
+      "pickIndustry": "Choose business type",
+      "companyNameLabel": "Company / Studio Name",
+      "deptPreviewSummary": "Includes {{count}} departments: {{names}}",
+      "skillPackSummary": "Equip Industry Skill Pack ({{count}}/{{total}} selected)",
+      "advancedOptions": "Advanced options",
+      "launchBtn": "Create & Launch",
+      "launchingTitle": "Launching your departments...",
+      "readyTitle": "Ready {{ready}}/{{total}} departments",
+      "councilReadyBadge": "CEO Advisors Ready",
+      "starterPromptsTitle": "Try asking CEO Office",
+      "optionalMcpHint": "Optional external tool connections:",
+      "enterHub": "Enter OPC 2.0 Hub"
+    },
+    "errors": {
+      "saveFailed": "Failed to save changes."
+    }
   }
 }

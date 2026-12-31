@@ -9619,5 +9619,106 @@
         "setupPrompt": "Помоги настроить MCP Stripe на этой машине. Найди \"stripe\" в реестре и подскажи, как добавить ограниченный API-ключ."
       }
     }
+  },
+  "opcHub": {
+    "title": "OPC 2.0 · Группа одного владельца",
+    "subtitle": "Управляйте ИИ-отделами как настоящей компанией.",
+    "sidebarEntry": "OPC 2.0",
+    "settingsEntryDesc": "Запускайте и управляйте ИИ-отделами, общими правилами, задачами и отраслевыми навыками.",
+    "settingsEntryBtn": "Открыть центр",
+    "advancedManagerBtn": "Расширенно (вид dev)",
+    "unknownDepartment": "Отдел",
+    "status": {
+      "ready": "В работе",
+      "standby": "Ожидание"
+    },
+    "rules": {
+      "hint": "После сохранения все отделы автоматически соблюдают правила.",
+      "placeholder": "Например: согласовывать внешние отправки и расходы; давать краткий итог с доказательствами.",
+      "saved": "Общие правила сохранены для всех отделов."
+    },
+    "dept": {
+      "activeTasks": "Активных: {{count}}",
+      "skillReadiness": "Навыки {{ready}}/{{total}}"
+    },
+    "sections": {
+      "departments": "Мои отделы",
+      "runningTasks": "Активные задачи (отдел · исполнитель)",
+      "filterByDept": "Фильтр по отделу",
+      "needsDecision": "Требуют решения",
+      "ceoStarters": "Команды одной фразой для офиса директора"
+    },
+    "filters": {
+      "all": "Все",
+      "allDepts": "Все отделы"
+    },
+    "empty": {
+      "runningTasks": "Сейчас нет активных межотдельских задач.",
+      "needsDecision": "Нет вопросов, ожидающих вашего решения."
+    },
+    "actions": {
+      "addDepartment": "+ Добавить отдел",
+      "rerunWizard": "Мастер",
+      "save": "Сохранить",
+      "saving": "Сохранение...",
+      "cancel": "Отмена",
+      "create": "Создать",
+      "close": "Закрыть",
+      "openDepartmentChat": "В чат",
+      "activateNow": "Запустить",
+      "editDuty": "Обязанности",
+      "configureCouncil": "Советники",
+      "equipSkills": "Навыки",
+      "pinToWorkbench": "Закрепить"
+    },
+    "dispatchStatus": {
+      "pending_verify": "Ожидает",
+      "in_progress": "В работе",
+      "needs_decision": "Нужно решение",
+      "completed": "Готово",
+      "cancelled": "Отменено"
+    },
+    "skills": {
+      "noServer": "Сначала подключите онлайн-машину для установки навыков.",
+      "installSummary": "Установлено: {{ok}} (ошибок: {{failed}}).",
+      "packResult": "Пакет: установлено {{installed}}, готово {{skipped}}, ошибок {{failed}}.",
+      "noneRecommended": "Для этого отдела пока нет рекомендованных навыков.",
+      "installed": "Готово",
+      "missing": "Нет",
+      "installing": "Установка навыков...",
+      "equipSelected": "Установить выбранные",
+      "retryFailed": "Повторить ошибки"
+    },
+    "modals": {
+      "editDeptTitle": "Изменить отдел",
+      "addDeptTitle": "Новый отдел",
+      "deptNameLabel": "Название отдела",
+      "deptNamePlaceholder": "Например: Продажи",
+      "deptDutyLabel": "Зона ответственности",
+      "deptDutyPlaceholder": "Опишите задачи и результаты отдела.",
+      "equipSkillsTitle": "Навыки отдела · {{name}}",
+      "councilTitle": "Советники · {{name}}",
+      "councilNeedsSession": "Сначала запустите отдел перед настройкой советников."
+    },
+    "wizard": {
+      "headline": "Запустите компанию за 30 секунд",
+      "subhead": "Выберите тип бизнеса и название — мы соберём офис директора и ключевые отделы.",
+      "noAiLoggedInHint": "На этой машине пока не выполнен вход в ИИ. Шаблон сохранён.",
+      "pickIndustry": "Выберите отрасль",
+      "companyNameLabel": "Название компании / студии",
+      "deptPreviewSummary": "Отделов: {{count}} — {{names}}",
+      "skillPackSummary": "Установить отраслевые навыки ({{count}}/{{total}})",
+      "advancedOptions": "Дополнительно",
+      "launchBtn": "Создать и запустить",
+      "launchingTitle": "Запуск отделов...",
+      "readyTitle": "Готово {{ready}}/{{total}} отделов",
+      "councilReadyBadge": "Советники готовы",
+      "starterPromptsTitle": "Попробуйте команду директору",
+      "optionalMcpHint": "Необязательные подключения:",
+      "enterHub": "Перейти в центр OPC 2.0"
+    },
+    "errors": {
+      "saveFailed": "Не удалось сохранить."
+    }
   }
 }

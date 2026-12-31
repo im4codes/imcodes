@@ -1,0 +1,151 @@
+/* OPC 2.0 · One-Person Group Hub — Light Theme */
+
+html[data-theme="light"] .opc-hub-backdrop,
+html[data-theme="light"] .opc-inline-backdrop {
+  background: rgba(15, 23, 42, 0.42);
+}
+
+html[data-theme="light"] .opc-hub-dialog,
+html[data-theme="light"] .opc-inline-dialog {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.14);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .opc-hub-header,
+html[data-theme="light"] .opc-hub-banner-slot,
+html[data-theme="light"] .opc-inline-head,
+html[data-theme="light"] .opc-inline-foot {
+  border-color: rgba(15, 23, 42, 0.12);
+}
+
+html[data-theme="light"] .opc-hub-banner-slot {
+  background: #f8fafc;
+}
+
+html[data-theme="light"] .opc-hub-subtitle,
+html[data-theme="light"] .opc-muted,
+html[data-theme="light"] .opc-blueprint-desc,
+html[data-theme="light"] .opc-skill-pick-copy small,
+html[data-theme="light"] .opc-dept-meta {
+  color: #475569;
+}
+
+html[data-theme="light"] .opc-btn {
+  background: #f1f5f9;
+  border-color: rgba(15, 23, 42, 0.16);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .opc-btn-primary {
+  background: #0284c7;
+  border-color: #0284c7;
+  color: #ffffff;
+}
+
+html[data-theme="light"] .opc-btn-ghost {
+  background: transparent;
+  color: #334155;
+}
+
+html[data-theme="light"] .opc-blueprint-card,
+html[data-theme="light"] .opc-compact-details,
+html[data-theme="light"] .opc-advanced-details,
+html[data-theme="light"] .opc-top-rules-card,
+html[data-theme="light"] .opc-section {
+  background: #f8fafc;
+  border-color: rgba(15, 23, 42, 0.12);
+}
+
+html[data-theme="light"] .opc-blueprint-card.is-selected {
+  background: #e0f2fe;
+  border-color: #0284c7;
+}
+
+html[data-theme="light"] .opc-dept-card,
+html[data-theme="light"] .opc-dispatch-card,
+html[data-theme="light"] .opc-skill-pick-row {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.12);
+}
+
+html[data-theme="light"] .opc-field,
+html[data-theme="light"] .opc-section-label,
+html[data-theme="light"] .opc-dispatch-card-body {
+  color: #334155;
+}
+
+html[data-theme="light"] .opc-preflight-banner,
+html[data-theme="light"] .opc-notice-bar {
+  background: #fef3c7;
+  border-color: #f59e0b;
+  color: #78350f;
+}
+
+html[data-theme="light"] .opc-skill-status-card {
+  background: #e0f2fe;
+  border-color: #7dd3fc;
+  color: #0c4a6e;
+}
+
+html[data-theme="light"] .opc-starter-chip {
+  background: #e0f2fe;
+  border-color: #7dd3fc;
+  color: #0369a1;
+}
+
+html[data-theme="light"] .opc-mini-badge {
+  background: #f1f5f9;
+  border-color: rgba(15, 23, 42, 0.16);
+  color: #334155;
+}
+
+html[data-theme="light"] .opc-mini-badge.is-ready {
+  background: #dcfce7;
+  border-color: #4ade80;
+  color: #166534;
+}
+
+html[data-theme="light"] .opc-mini-badge.is-warn {
+  background: #fef3c7;
+  border-color: #f59e0b;
+  color: #92400e;
+}
+
+html[data-theme="light"] .opc-filter-chip {
+  color: #334155;
+  border-color: rgba(15, 23, 42, 0.18);
+}
+
+html[data-theme="light"] .opc-filter-chip.is-active {
+  background: #e0f2fe;
+  border-color: #0284c7;
+  color: #0369a1;
+}
+
+html[data-theme="light"] .opc-dispatch-dept-badge,
+html[data-theme="light"] .opc-task-dept-badge {
+  background: #e0f2fe;
+  border-color: #7dd3fc;
+  color: #0369a1;
+}
+
+html[data-theme="light"] .opc-dispatch-status-badge {
+  color: #334155;
+  border-color: rgba(15, 23, 42, 0.2);
+}
+
+html[data-theme="light"] .opc-dispatch-status-badge.is-completed {
+  color: #166534;
+  border-color: #4ade80;
+}
+
+html[data-theme="light"] .opc-dispatch-status-badge.is-needs_decision {
+  color: #92400e;
+  border-color: #f59e0b;
+}
+
+html[data-theme="light"] .session-tree-org-btn.is-opc-hub {
+  color: #0369a1;
+  border-color: #0284c7;
+}

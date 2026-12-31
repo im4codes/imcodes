@@ -60,6 +60,7 @@
 @import "./styles/31-advisory-council.css";
 @import "./styles/31-personal-assistant-entry.css";
 @import "./styles/32-opc-capability-pack.css";
+@import "./styles/33-opc-hub.css";
 @import "./styles/34-local-preview-bookmarks.css";
 /* Feature modules must be imported above this line, before the Global Apple Liquid Glass Shell section in 15-node-terminal-mobile-part2.css. */
 @import "./styles/15-node-terminal-mobile-part1.css";

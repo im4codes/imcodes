@@ -276,6 +276,7 @@ import {
   hasRenderableDriftAlertPayload,
 } from '@shared/advisory-council-drift.js';
 import { AdvisoryCouncilDriftAlertPill } from './AdvisoryCouncilDriftAlertPill.js';
+import { OrgDispatchChatStrip } from './opc/OrgDispatchChatStrip.js';
 import { setAdvisoryCouncilDriftAlertUpdate } from '../stores/advisory-council-store.js';
 import { setQuickCollabAddApprovalUpdate } from '../stores/quick-collab-add-approval-store.js';
 import { closeQuickCollabThread } from '../api/quick-collab.js';
@@ -10012,6 +10013,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
             <span class="chat-pinned-last-sent-text">{pinnedExpanded ? pinnedPreviewText : pinnedCompactPreviewText}</span>
           </div>
         )}
+        {!preview && <OrgDispatchChatStrip serverId={serverId} sessionName={sessionId} />}
         <div class="chat-scroll-region">
         <div class={`chat-view${preview ? ' chat-view-preview' : ''}`} ref={scrollRef} style={chatFontStyle} onScroll={preview ? undefined : handleScroll}
           onWheel={preview ? undefined : handleWheel}

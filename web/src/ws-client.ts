@@ -21,7 +21,9 @@ import {
   syncNativePersonalAssistantDevice,
 } from './mobile-assistant-bridge.js';
 import { ORG_UNIT_WS } from '@shared/org-units.js';
+import { ORG_DISPATCH_WS_MSG, type OrgDispatchRecord } from '@shared/org-dispatches.js';
 import { handleOrgUnitsWsChanged } from './stores/org-units-store.js';
+import { handleOrgDispatchesWsUpdated } from './stores/org-dispatches-store.js';
 import { SUBSESSION_PIN_WIRE_MSG } from '@shared/subsession-pin.js';
 import type { TimelineEvent } from '../../src/shared/timeline/types.js';
 import { markPerfFrame } from './perf-render-debug.js';
@@ -452,6 +454,7 @@ export type ServerMessage =
   | MemoryMcpStatusResponseMessage
   | MobileAssistantCommandPendingWsMessage
   | { type: typeof ORG_UNIT_WS.CHANGED; version?: number; updatedAt?: number }
+  | { type: typeof ORG_DISPATCH_WS_MSG; dispatch?: OrgDispatchRecord; updatedAt?: number }
   | MachineTerminalDaemonMessage;
 
 export type MachineTerminalEventHandler = (msg: MachineTerminalDaemonMessage) => void;
@@ -3788,6 +3791,16 @@ export class WsClient {
         return;
       }
       handleOrgUnitsWsChanged(msg, {
+        relayOrigin: null,
+        accountUserId: this.getAccountUserId(),
+      });
+      return;
+    }
+    if (msg.type === ORG_DISPATCH_WS_MSG) {
+      if (this.isExternalRelaySocket() || this.shareTarget !== null) {
+        return;
+      }
+      handleOrgDispatchesWsUpdated(msg, {
         relayOrigin: null,
         accountUserId: this.getAccountUserId(),
       });

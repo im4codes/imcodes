@@ -9619,5 +9619,106 @@
         "setupPrompt": "このマシンで Stripe MCP ツールを設定したいです。レジストリで \"stripe\" を検索し、制限付き API キーの設定方法を案内してください。"
       }
     }
+  },
+  "opcHub": {
+    "title": "OPC 2.0 · 一人グループ",
+    "subtitle": "複数の AI 部門を本物の会社のように統括します。",
+    "sidebarEntry": "OPC 2.0",
+    "settingsEntryDesc": "AI 部門、全社ルール、部門横断タスク、業界スキルをまとめて管理できます。",
+    "settingsEntryBtn": "ハブを開く",
+    "advancedManagerBtn": "詳細管理（開発者向け）",
+    "unknownDepartment": "部門",
+    "status": {
+      "ready": "稼働中",
+      "standby": "待機中"
+    },
+    "rules": {
+      "hint": "保存すると全部門へ自動適用されます。",
+      "placeholder": "例：外部送信や支出の前に確認し、報告は結論と根拠を簡潔に示すこと。",
+      "saved": "全社ルールを保存し、全部門へ反映しました。"
+    },
+    "dept": {
+      "activeTasks": "進行中 {{count}} 件",
+      "skillReadiness": "スキル {{ready}}/{{total}}"
+    },
+    "sections": {
+      "departments": "マイ部門",
+      "runningTasks": "進行中のタスク（部門 · 担当）",
+      "filterByDept": "部門で絞り込み",
+      "needsDecision": "判断待ち・通知",
+      "ceoStarters": "社長室への一言コマンド"
+    },
+    "filters": {
+      "all": "すべて",
+      "allDepts": "全部門"
+    },
+    "empty": {
+      "runningTasks": "現在進行中の部門横断タスクはありません。",
+      "needsDecision": "判断待ちの項目はありません。"
+    },
+    "actions": {
+      "addDepartment": "+ 部門を追加",
+      "rerunWizard": "セットアップ",
+      "save": "保存",
+      "saving": "保存中...",
+      "cancel": "キャンセル",
+      "create": "作成",
+      "close": "閉じる",
+      "openDepartmentChat": "チャットへ",
+      "activateNow": "稼働開始",
+      "editDuty": "役割編集",
+      "configureCouncil": "参謀設定",
+      "equipSkills": "スキル装備",
+      "pinToWorkbench": "ワークベンチに固定"
+    },
+    "dispatchStatus": {
+      "pending_verify": "確認待ち",
+      "in_progress": "対応中",
+      "needs_decision": "要判断",
+      "completed": "完了",
+      "cancelled": "キャンセル"
+    },
+    "skills": {
+      "noServer": "スキル導入前にオンラインマシンへ接続してください。",
+      "installSummary": "{{ok}} 件導入しました（失敗 {{failed}} 件）。",
+      "packResult": "スキル：新規 {{installed}} 件、導入済み {{skipped}} 件、失敗 {{failed}} 件。",
+      "noneRecommended": "この部門向けの推奨スキルはまだありません。",
+      "installed": "導入済",
+      "missing": "未導入",
+      "installing": "スキルを導入中...",
+      "equipSelected": "選択スキルを導入",
+      "retryFailed": "失敗分を再試行"
+    },
+    "modals": {
+      "editDeptTitle": "部門を編集",
+      "addDeptTitle": "部門を追加",
+      "deptNameLabel": "部門名",
+      "deptNamePlaceholder": "例：営業・開拓部門",
+      "deptDutyLabel": "担当業務",
+      "deptDutyPlaceholder": "この部門の責任範囲と成果物を記入してください。",
+      "equipSkillsTitle": "スキル装備 · {{name}}",
+      "councilTitle": "参謀設定 · {{name}}",
+      "councilNeedsSession": "参謀を設定する前にこの部門を稼働させてください。"
+    },
+    "wizard": {
+      "headline": "30 秒で「一人グループ」を立ち上げ",
+      "subhead": "業種と会社名を選ぶだけで社長室と主要部門を自動編成します。",
+      "noAiLoggedInHint": "このマシンにログイン済みの AI がまだありません。選択したテンプレートは保持されます。",
+      "pickIndustry": "業種を選択",
+      "companyNameLabel": "会社・スタジオ名",
+      "deptPreviewSummary": "{{count}} 部門を作成：{{names}}",
+      "skillPackSummary": "業界スキルパックを導入（{{count}}/{{total}} 件選択）",
+      "advancedOptions": "詳細オプション",
+      "launchBtn": "作成して稼働",
+      "launchingTitle": "部門を立ち上げ中...",
+      "readyTitle": "{{ready}}/{{total}} 部門が準備完了",
+      "councilReadyBadge": "社長室参謀を設定済",
+      "starterPromptsTitle": "社長室に一言試してみましょう",
+      "optionalMcpHint": "任意の外部ツール連携：",
+      "enterHub": "OPC 2.0 ハブへ"
+    },
+    "errors": {
+      "saveFailed": "保存に失敗しました。"
+    }
   }
 }

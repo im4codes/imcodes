@@ -9619,5 +9619,106 @@
         "setupPrompt": "Por favor ayúdame a configurar el MCP de Stripe en esta máquina. Busca \"stripe\" en el registro y guíame para añadir una API key restringida."
       }
     }
+  },
+  "opcHub": {
+    "title": "OPC 2.0 · Grupo Unipersonal",
+    "subtitle": "Dirige varios departamentos de IA como una empresa real.",
+    "sidebarEntry": "OPC 2.0",
+    "settingsEntryDesc": "Crea y gestiona tus departamentos de IA, reglas generales, tareas y paquetes de habilidades.",
+    "settingsEntryBtn": "Abrir panel",
+    "advancedManagerBtn": "Avanzado (Vista dev)",
+    "unknownDepartment": "Departamento",
+    "status": {
+      "ready": "Activo",
+      "standby": "En espera"
+    },
+    "rules": {
+      "hint": "Todos los departamentos heredan estas reglas automáticamente.",
+      "placeholder": "Ej.: Pregunta antes de enviar mensajes externos o borrar datos; incluye siempre evidencia.",
+      "saved": "Reglas guardadas y aplicadas a todos los departamentos."
+    },
+    "dept": {
+      "activeTasks": "{{count}} tareas activas",
+      "skillReadiness": "Skills {{ready}}/{{total}}"
+    },
+    "sections": {
+      "departments": "Mis departamentos",
+      "runningTasks": "Tareas en curso (Departamento · Responsable)",
+      "filterByDept": "Filtrar tareas por departamento",
+      "needsDecision": "Pendientes de mi decisión",
+      "ceoStarters": "Órdenes rápidas para la Dirección"
+    },
+    "filters": {
+      "all": "Todo",
+      "allDepts": "Todos los dptos."
+    },
+    "empty": {
+      "runningTasks": "No hay tareas activas entre departamentos.",
+      "needsDecision": "No hay decisiones pendientes."
+    },
+    "actions": {
+      "addDepartment": "+ Nuevo departamento",
+      "rerunWizard": "Asistente",
+      "save": "Guardar",
+      "saving": "Guardando...",
+      "cancel": "Cancelar",
+      "create": "Crear",
+      "close": "Cerrar",
+      "openDepartmentChat": "Abrir chat",
+      "activateNow": "Activar",
+      "editDuty": "Editar función",
+      "configureCouncil": "Asesores",
+      "equipSkills": "Habilidades",
+      "pinToWorkbench": "Fijar al panel"
+    },
+    "dispatchStatus": {
+      "pending_verify": "Pendiente",
+      "in_progress": "En progreso",
+      "needs_decision": "Decisión",
+      "completed": "Completado",
+      "cancelled": "Cancelado"
+    },
+    "skills": {
+      "noServer": "Conecta primero un equipo en línea para instalar habilidades.",
+      "installSummary": "{{ok}} instaladas ({{failed}} fallidas).",
+      "packResult": "Paquete: {{installed}} nuevas, {{skipped}} listas, {{failed}} fallidas.",
+      "noneRecommended": "No hay habilidades recomendadas para este departamento.",
+      "installed": "Instalada",
+      "missing": "Pendiente",
+      "installing": "Instalando habilidades...",
+      "equipSelected": "Equipar seleccionadas",
+      "retryFailed": "Reintentar fallidas"
+    },
+    "modals": {
+      "editDeptTitle": "Editar departamento",
+      "addDeptTitle": "Nuevo departamento",
+      "deptNameLabel": "Nombre del departamento",
+      "deptNamePlaceholder": "Ej.: Ventas y prospección",
+      "deptDutyLabel": "Responsabilidad",
+      "deptDutyPlaceholder": "Describe qué entrega este departamento.",
+      "equipSkillsTitle": "Equipar habilidades · {{name}}",
+      "councilTitle": "Asesores · {{name}}",
+      "councilNeedsSession": "Activa primero este departamento para configurar asesores."
+    },
+    "wizard": {
+      "headline": "Crea tu Grupo Unipersonal en 30 segundos",
+      "subhead": "Elige tu sector y nombre. Montaremos Dirección y departamentos clave automáticamente.",
+      "noAiLoggedInHint": "No hay cuentas de IA iniciadas en este equipo. Tu plantilla queda guardada.",
+      "pickIndustry": "Elige sector",
+      "companyNameLabel": "Nombre de la empresa / estudio",
+      "deptPreviewSummary": "Incluye {{count}} departamentos: {{names}}",
+      "skillPackSummary": "Equipar habilidades del sector ({{count}}/{{total}})",
+      "advancedOptions": "Opciones avanzadas",
+      "launchBtn": "Crear y lanzar",
+      "launchingTitle": "Iniciando departamentos...",
+      "readyTitle": "{{ready}}/{{total}} departamentos listos",
+      "councilReadyBadge": "Asesores listos",
+      "starterPromptsTitle": "Prueba una orden para Dirección",
+      "optionalMcpHint": "Conexiones externas opcionales:",
+      "enterHub": "Entrar al panel OPC 2.0"
+    },
+    "errors": {
+      "saveFailed": "Error al guardar."
+    }
   }
 }

@@ -9619,5 +9619,106 @@
         "setupPrompt": "请帮我在这台机器上配置 Stripe MCP 工具。请在注册表搜索 \"stripe\"，并指导我安全添加受限 API Key。"
       }
     }
+  },
+  "opcHub": {
+    "title": "OPC 2.0 · 一人集团",
+    "subtitle": "像管一家真公司一样统筹多个 AI 部门。",
+    "sidebarEntry": "OPC 2.0 · 一人集团",
+    "settingsEntryDesc": "在一个页面里快速开办并管理你的 AI 部门、公司总规矩、跨部门任务与行业技能包。",
+    "settingsEntryBtn": "进入总控台",
+    "advancedManagerBtn": "高级管理（开发者视图）",
+    "unknownDepartment": "部门",
+    "status": {
+      "ready": "已上岗",
+      "standby": "待上岗"
+    },
+    "rules": {
+      "hint": "保存后所有部门自动遵守。",
+      "placeholder": "例如：凡涉及对外发送、付款或删改重要文件必须先请示我；汇报先给结论和证据。",
+      "saved": "公司总规矩已保存，所有部门自动生效。"
+    },
+    "dept": {
+      "activeTasks": "进行中 {{count}} 项",
+      "skillReadiness": "技能 {{ready}}/{{total}}"
+    },
+    "sections": {
+      "departments": "我的部门",
+      "runningTasks": "正在办的任务（属于哪个部门 · 谁在做）",
+      "filterByDept": "按部门筛选任务",
+      "needsDecision": "待我拍板与提醒",
+      "ceoStarters": "总经理办公室一句话管全公司"
+    },
+    "filters": {
+      "all": "全部",
+      "allDepts": "全部部门"
+    },
+    "empty": {
+      "runningTasks": "当前没有正在推进的跨部门任务。",
+      "needsDecision": "暂无需要你拍板的事项。"
+    },
+    "actions": {
+      "addDepartment": "+ 新增部门",
+      "rerunWizard": "重新开办向导",
+      "save": "保存",
+      "saving": "保存中...",
+      "cancel": "取消",
+      "create": "创建",
+      "close": "关闭",
+      "openDepartmentChat": "去对话",
+      "activateNow": "立即上岗",
+      "editDuty": "改职责",
+      "configureCouncil": "配参谋",
+      "equipSkills": "装备部门技能",
+      "pinToWorkbench": "固定到聚合工作台"
+    },
+    "dispatchStatus": {
+      "pending_verify": "待确认",
+      "in_progress": "办理中",
+      "needs_decision": "待拍板",
+      "completed": "已完成",
+      "cancelled": "已取消"
+    },
+    "skills": {
+      "noServer": "请先连接一台在线机器再安装技能。",
+      "installSummary": "已安装 {{ok}} 项技能（失败 {{failed}} 项）。",
+      "packResult": "技能包：新装 {{installed}} 项，已就绪 {{skipped}} 项，失败 {{failed}} 项。",
+      "noneRecommended": "该部门暂无推荐行业技能。",
+      "installed": "已装备",
+      "missing": "未装备",
+      "installing": "正在装备技能...",
+      "equipSelected": "装备所选技能",
+      "retryFailed": "重试失败项"
+    },
+    "modals": {
+      "editDeptTitle": "修改部门职责",
+      "addDeptTitle": "新增部门",
+      "deptNameLabel": "部门名称",
+      "deptNamePlaceholder": "例如：外贸获客部",
+      "deptDutyLabel": "部门职责",
+      "deptDutyPlaceholder": "说明这个部门负责什么、要交付什么结果。",
+      "equipSkillsTitle": "装备部门技能 · {{name}}",
+      "councilTitle": "配置参谋 · {{name}}",
+      "councilNeedsSession": "请先让该部门上岗后再配置参谋。"
+    },
+    "wizard": {
+      "headline": "30 秒开办你的「一人集团」",
+      "subhead": "选一个业务类型、填个公司名，自动搭好总经理办公室和核心部门。",
+      "noAiLoggedInHint": "当前机器暂未登录 AI 账号。已保留你选中的模板，登录任意 AI 后点击一键开办即可。",
+      "pickIndustry": "选择业务类型",
+      "companyNameLabel": "公司 / 工作室名称",
+      "deptPreviewSummary": "将创建 {{count}} 个部门：{{names}}",
+      "skillPackSummary": "配套行业技能包（已选 {{count}}/{{total}}）",
+      "advancedOptions": "高级选项",
+      "launchBtn": "一键开办并上岗",
+      "launchingTitle": "正在开办你的部门...",
+      "readyTitle": "已就绪 {{ready}}/{{total}} 个部门",
+      "councilReadyBadge": "总经理参谋已配好",
+      "starterPromptsTitle": "马上对总经理说一句话试试",
+      "optionalMcpHint": "可选连接外部工具：",
+      "enterHub": "进入一人集团总控台"
+    },
+    "errors": {
+      "saveFailed": "保存失败。"
+    }
   }
 }

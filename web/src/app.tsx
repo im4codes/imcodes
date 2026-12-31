@@ -152,6 +152,7 @@ import {
   readWorkspaceAggregateViewActive,
   removeWorkspaceAggregateItem,
   reorderWorkspaceAggregateItems,
+  addWorkspaceAggregateItem,
   resolveCurrentServerRailNavId,
   resolveWorkspaceAggregateNavigationTarget,
   resolveWorkspaceAggregateTabs,
@@ -343,6 +344,7 @@ import {
 import { NewSessionDialog } from './components/NewSessionDialog.js';
 import { extractSessionOrgProjectKeys } from '@shared/org-units.js';
 import { OrgUnitsModalsHost } from './components/OrgUnitsModalsHost.js';
+import { registerOpcAppBridge } from './stores/opc-hub-store.js';
 import { SubSessionBar, SUBSESSION_BAR_COLLAPSED_MIGRATION_KEY, SUBSESSION_BAR_COLLAPSED_STORAGE_KEY } from './components/SubSessionBar.js';
 import { SubSessionRenameDialog } from './components/SubSessionRenameDialog.js';
 import {
@@ -7567,6 +7569,40 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       };
     });
   });
+  useEffect(() => {
+    registerOpcAppBridge({
+      pinTargetsToAggregate: (targets, activateView) => {
+        const primaryUrl = authRef.current?.baseUrl;
+        setWorkspaceAggregateRawPref((prev) => {
+          const normalized = normalizeWorkspaceAggregatePreference(prev, primaryUrl);
+          let items = normalized.items;
+          for (const target of targets) {
+            items = addWorkspaceAggregateItem(items, target, primaryUrl);
+          }
+          return { version: 1, items };
+        });
+        if (activateView) {
+          aggregateViewActiveRef.current = true;
+          writeWorkspaceAggregateViewActive(serverPreferenceScope, true);
+          setAggregateViewActiveState(true);
+        }
+      },
+      jumpToSession: (serverId, sessionName) => {
+        if (serverId && serverId !== selectedServerIdRef.current) {
+          setSelectedServerId(serverId);
+        }
+        if (sessionName) {
+          setActiveSession(sessionName);
+        }
+      },
+      openMcpSettings: () => {
+        setShowSharedContextManagement(true);
+      },
+    });
+    return () => {
+      registerOpcAppBridge(null);
+    };
+  }, [serverPreferenceScope]);
   useEffect(() => {
     if (!auth) return;
     watchProjectionStore.setServers(orderedServers.map((server) => ({

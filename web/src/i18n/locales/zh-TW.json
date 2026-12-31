@@ -9619,5 +9619,106 @@
         "setupPrompt": "請協助我在此主機設定 Stripe MCP 工具。搜尋註冊表 \"stripe\"，並引導我安全新增受限 API Key。"
       }
     }
+  },
+  "opcHub": {
+    "title": "OPC 2.0 · 一人集團",
+    "subtitle": "像管一家真公司一樣統籌多個 AI 部門。",
+    "sidebarEntry": "OPC 2.0 · 一人集團",
+    "settingsEntryDesc": "在一個頁面快速開辦並管理你的 AI 部門、公司總規矩、跨部門任務與產業技能包。",
+    "settingsEntryBtn": "進入總控台",
+    "advancedManagerBtn": "進階管理（開發者檢視）",
+    "unknownDepartment": "部門",
+    "status": {
+      "ready": "已上崗",
+      "standby": "待上崗"
+    },
+    "rules": {
+      "hint": "儲存後所有部門自動遵守。",
+      "placeholder": "例如：凡涉及對外傳送、付款或刪改重要檔案必須先請示我；回報先給結論與證據。",
+      "saved": "公司總規矩已儲存，所有部門自動生效。"
+    },
+    "dept": {
+      "activeTasks": "進行中 {{count}} 項",
+      "skillReadiness": "技能 {{ready}}/{{total}}"
+    },
+    "sections": {
+      "departments": "我的部門",
+      "runningTasks": "正在辦的任務（屬於哪個部門 · 誰在做）",
+      "filterByDept": "依部門篩選任務",
+      "needsDecision": "待我拍板與提醒",
+      "ceoStarters": "總經理辦公室一句話管全公司"
+    },
+    "filters": {
+      "all": "全部",
+      "allDepts": "全部部門"
+    },
+    "empty": {
+      "runningTasks": "目前沒有正在推進的跨部門任務。",
+      "needsDecision": "暫無需要你拍板的事項。"
+    },
+    "actions": {
+      "addDepartment": "+ 新增部門",
+      "rerunWizard": "重新開辦精靈",
+      "save": "儲存",
+      "saving": "儲存中...",
+      "cancel": "取消",
+      "create": "建立",
+      "close": "關閉",
+      "openDepartmentChat": "去對話",
+      "activateNow": "立即上崗",
+      "editDuty": "改職責",
+      "configureCouncil": "配參謀",
+      "equipSkills": "裝備部門技能",
+      "pinToWorkbench": "釘選到聚合工作台"
+    },
+    "dispatchStatus": {
+      "pending_verify": "待確認",
+      "in_progress": "辦理中",
+      "needs_decision": "待拍板",
+      "completed": "已完成",
+      "cancelled": "已取消"
+    },
+    "skills": {
+      "noServer": "請先連線一台線上機器再安裝技能。",
+      "installSummary": "已安裝 {{ok}} 項技能（失敗 {{failed}} 項）。",
+      "packResult": "技能包：新裝 {{installed}} 項，已就緒 {{skipped}} 項，失敗 {{failed}} 項。",
+      "noneRecommended": "該部門暫無推薦產業技能。",
+      "installed": "已裝備",
+      "missing": "未裝備",
+      "installing": "正在裝備技能...",
+      "equipSelected": "裝備所選技能",
+      "retryFailed": "重試失敗項"
+    },
+    "modals": {
+      "editDeptTitle": "修改部門職責",
+      "addDeptTitle": "新增部門",
+      "deptNameLabel": "部門名稱",
+      "deptNamePlaceholder": "例如：外貿獲客部",
+      "deptDutyLabel": "部門職責",
+      "deptDutyPlaceholder": "說明這個部門負責什麼、要交付什麼結果。",
+      "equipSkillsTitle": "裝備部門技能 · {{name}}",
+      "councilTitle": "配置參謀 · {{name}}",
+      "councilNeedsSession": "請先讓該部門上崗後再配置參謀。"
+    },
+    "wizard": {
+      "headline": "30 秒開辦你的「一人集團」",
+      "subhead": "選一個業務類型、填個公司名，自動搭好總經理辦公室與核心部門。",
+      "noAiLoggedInHint": "目前機器暫未登入 AI 帳號。已保留你選中的範本，登入任意 AI 後點擊一鍵開辦即可。",
+      "pickIndustry": "選擇業務類型",
+      "companyNameLabel": "公司 / 工作室名稱",
+      "deptPreviewSummary": "將建立 {{count}} 個部門：{{names}}",
+      "skillPackSummary": "配套產業技能包（已選 {{count}}/{{total}}）",
+      "advancedOptions": "進階選項",
+      "launchBtn": "一鍵開辦並上崗",
+      "launchingTitle": "正在開辦你的部門...",
+      "readyTitle": "已就緒 {{ready}}/{{total}} 個部門",
+      "councilReadyBadge": "總經理參謀已配好",
+      "starterPromptsTitle": "馬上對總經理說一句話試試",
+      "optionalMcpHint": "可選連接外部工具：",
+      "enterHub": "進入一人集團總控台"
+    },
+    "errors": {
+      "saveFailed": "儲存失敗。"
+    }
   }
 }

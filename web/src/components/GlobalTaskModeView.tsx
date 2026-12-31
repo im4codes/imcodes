@@ -104,6 +104,8 @@ import {
 } from '../global-task-groups.js';
 import { useAliases } from '../hooks/useAliases.js';
 import { useMachines } from '../hooks/useMachines.js';
+import { useOrgUnitsSnapshot } from '../stores/org-units-store.js';
+import { sessionIdentitySessionKey } from '@shared/session-identity.js';
 
 const LIVE_OVERVIEW_MAX_SUMMARY_CHARACTERS = 280;
 
@@ -1285,6 +1287,34 @@ export function GlobalTaskModeView({
     }
   }, [state.loading, state.tasks.length, state.error]);
   const [statusFilter, setStatusFilter] = useState<GlobalTaskStatusFilter>('all');
+  const [orgDeptFilterId, setOrgDeptFilterId] = useState<string>('all');
+  const orgUnitsState = useOrgUnitsSnapshot();
+  const orgUnitsById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const u of orgUnitsState.units) map.set(u.id, u.name);
+    return map;
+  }, [orgUnitsState.units]);
+  const resolveTaskDept = useCallback((task: GlobalTaskSummaryRow): { id: string; name: string } | null => {
+    if (orgUnitsState.units.length === 0) return null;
+    const sessionKey = task.brainSession ? sessionIdentitySessionKey(task.serverId, task.brainSession) : '';
+    const sessionBinding = sessionKey
+      ? orgUnitsState.bindings.find((b) => b.targetType === 'session' && b.targetKey === sessionKey)
+      : undefined;
+    if (sessionBinding) {
+      const name = orgUnitsById.get(sessionBinding.unitId);
+      if (name) return { id: sessionBinding.unitId, name };
+    }
+    if (task.projectName) {
+      const projBinding = orgUnitsState.bindings.find(
+        (b) => b.targetType === 'project' && b.targetKey === task.projectName,
+      );
+      if (projBinding) {
+        const name = orgUnitsById.get(projBinding.unitId);
+        if (name) return { id: projBinding.unitId, name };
+      }
+    }
+    return null;
+  }, [orgUnitsById, orgUnitsState.bindings, orgUnitsState.units.length]);
   const [selectedGroupScope, setSelectedGroupScope] = useState<SelectedGroupScope>(() => {
     const init = initialGroupId?.trim();
     return init ? { groupId: init } : 'all';
@@ -2041,9 +2071,29 @@ export function GlobalTaskModeView({
     };
   }, [visibleTasks]);
 
+  const availableOrgDeptChips = useMemo(() => {
+    if (orgUnitsState.units.length === 0) return [];
+    const counts = new Map<string, { id: string; name: string; count: number }>();
+    for (const task of visibleTasks) {
+      const dept = resolveTaskDept(task);
+      if (!dept) continue;
+      const existing = counts.get(dept.id);
+      if (existing) existing.count += 1;
+      else counts.set(dept.id, { id: dept.id, name: dept.name, count: 1 });
+    }
+    return [...counts.values()].sort((a, b) => a.name.localeCompare(b.name));
+  }, [orgUnitsState.units.length, resolveTaskDept, visibleTasks]);
+
   const filteredTasks = useMemo(
-    () => visibleTasks.filter((task) => matchesTaskFilter(task, statusFilter)),
-    [visibleTasks, statusFilter],
+    () => visibleTasks.filter((task) => {
+      if (!matchesTaskFilter(task, statusFilter)) return false;
+      if (orgDeptFilterId !== 'all') {
+        const dept = resolveTaskDept(task);
+        if (!dept || dept.id !== orgDeptFilterId) return false;
+      }
+      return true;
+    }),
+    [orgDeptFilterId, resolveTaskDept, statusFilter, visibleTasks],
   );
 
   const activeTasks = useMemo(
@@ -3864,6 +3914,15 @@ export function GlobalTaskModeView({
                 <span class="global-task-dot" aria-hidden="true" />
                 <span class="global-task-tag-text">{task.serverName}</span>
               </span>
+              {(() => {
+                const dept = resolveTaskDept(task);
+                if (!dept) return null;
+                return (
+                  <span class="opc-task-dept-badge" data-testid="task-mode-dept-badge" title={dept.name}>
+                    {dept.name}
+                  </span>
+                );
+              })()}
               <span class="global-task-brain-tag" title={taskBrainLabel}>{taskBrainLabel}</span>
               <span class={`global-task-status-badge is-${tone}`}>{renderTaskStatusLabel(task)}</span>
               {task.round > 0 && (
@@ -4236,6 +4295,31 @@ export function GlobalTaskModeView({
                 </button>
               );
             })}
+            {availableOrgDeptChips.length > 0 && (
+              <>
+                <button
+                  type="button"
+                  class={`global-task-mode-filter-pill opc-task-dept-chip${orgDeptFilterId === 'all' ? ' is-active' : ''}`}
+                  data-testid="task-mode-dept-filter-all"
+                  aria-pressed={orgDeptFilterId === 'all'}
+                  onClick={() => setOrgDeptFilterId('all')}
+                >
+                  {t('opcHub.filters.allDepts')}
+                </button>
+                {availableOrgDeptChips.map((dept) => (
+                  <button
+                    key={dept.id}
+                    type="button"
+                    class={`global-task-mode-filter-pill opc-task-dept-chip${orgDeptFilterId === dept.id ? ' is-active' : ''}`}
+                    data-testid={`task-mode-dept-filter-${dept.id}`}
+                    aria-pressed={orgDeptFilterId === dept.id}
+                    onClick={() => setOrgDeptFilterId(dept.id)}
+                  >
+                    {dept.name} ({dept.count})
+                  </button>
+                ))}
+              </>
+            )}
           </div>
         </div>
 

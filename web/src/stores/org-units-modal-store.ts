@@ -9,12 +9,14 @@ export interface OrgUnitsModalState {
   managerOpen: boolean;
   managerInitialUnitId: string | null;
   quickInitOpen: boolean;
+  opcHubOpen: boolean;
 }
 
 const CLOSED_STATE: OrgUnitsModalState = Object.freeze({
   managerOpen: false,
   managerInitialUnitId: null,
   quickInitOpen: false,
+  opcHubOpen: false,
 });
 
 let state: OrgUnitsModalState = CLOSED_STATE;
@@ -43,6 +45,7 @@ export function openOrgUnitsManager(initialUnitId?: string | null): void {
     managerOpen: true,
     managerInitialUnitId: initialUnitId ?? null,
     quickInitOpen: false,
+    opcHubOpen: false,
   };
   emit();
 }
@@ -53,6 +56,18 @@ export function openOrgQuickInit(): void {
     managerOpen: false,
     managerInitialUnitId: null,
     quickInitOpen: true,
+    opcHubOpen: false,
+  };
+  emit();
+}
+
+export function openOpcHub(): void {
+  ensureCleanup();
+  state = {
+    managerOpen: false,
+    managerInitialUnitId: null,
+    quickInitOpen: false,
+    opcHubOpen: true,
   };
   emit();
 }

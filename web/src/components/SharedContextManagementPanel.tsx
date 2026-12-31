@@ -83,6 +83,7 @@ import {
 } from './RuntimeModelPresetSelector.js';
 import { AgentSkillsPanel } from './AgentSkillsPanel.js';
 import { AgentMcpPanel } from './AgentMcpPanel.js';
+import { consumePendingMcpQuery, useOpcHubTransientState } from '../stores/opc-hub-store.js';
 import { ChatMarkdown } from './ChatMarkdown.js';
 import type { WsClient } from '../ws-client.js';
 import {
@@ -1307,6 +1308,15 @@ export function SharedContextManagementPanel({ serverId, ws, memoryProjectCandid
   const [loadErrors, setLoadErrors] = useState<Partial<Record<PanelLoadSection, unknown>>>({});
   const [notice, setNotice] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<ManagementTab>('memory');
+  const [mcpInitialQuery, setMcpInitialQuery] = useState<string | undefined>(undefined);
+  const opcTransient = useOpcHubTransientState();
+  useEffect(() => {
+    const pending = opcTransient.pendingMcpQuery;
+    if (!pending) return;
+    setActiveTab('mcp');
+    setMcpInitialQuery(pending.query);
+    consumePendingMcpQuery(pending.token);
+  }, [opcTransient.pendingMcpQuery]);
   const [skillsRefreshSignal, setSkillsRefreshSignal] = useState(0);
   const [processingLoading, setProcessingLoading] = useState(false);
   const [processingSaving, setProcessingSaving] = useState(false);
@@ -3380,7 +3390,7 @@ export function SharedContextManagementPanel({ serverId, ws, memoryProjectCandid
 
       {activeTab === 'mcp' && (
         <>
-          <AgentMcpPanel serverId={serverId} />
+          <AgentMcpPanel serverId={serverId} initialQuery={mcpInitialQuery} />
 
           <InfoCard title={t('sharedContext.management.mcpTitle')}>
             <div>{t('sharedContext.management.mcpSummaryLine1')}</div>

@@ -9619,5 +9619,106 @@
         "setupPrompt": "이 머신에 Stripe MCP 도구를 설정해 주세요. 레지스트리에서 \"stripe\"를 검색하고 제한된 API 키 추가 방법을 안내해 주세요."
       }
     }
+  },
+  "opcHub": {
+    "title": "OPC 2.0 · 1인 그룹",
+    "subtitle": "여러 AI 부서를 실제 회사처럼 통합 운영합니다.",
+    "sidebarEntry": "OPC 2.0",
+    "settingsEntryDesc": "AI 부서, 전사 규칙, 부서 간 작업 및 업종 스킬 팩을 한곳에서 관리합니다.",
+    "settingsEntryBtn": "허브 열기",
+    "advancedManagerBtn": "고급 관리(개발자 보기)",
+    "unknownDepartment": "부서",
+    "status": {
+      "ready": "가동 중",
+      "standby": "대기 중"
+    },
+    "rules": {
+      "hint": "저장하면 모든 부서에 자동 적용됩니다.",
+      "placeholder": "예: 외부 발송이나 결제 전 반드시 확인하고 보고는 결론과 근거를 먼저 제시하세요.",
+      "saved": "전사 규칙이 저장되어 모든 부서에 적용되었습니다."
+    },
+    "dept": {
+      "activeTasks": "진행 중 {{count}}건",
+      "skillReadiness": "스킬 {{ready}}/{{total}}"
+    },
+    "sections": {
+      "departments": "내 부서",
+      "runningTasks": "진행 중인 작업 (부서 · 담당)",
+      "filterByDept": "부서별 작업 필터",
+      "needsDecision": "결정 대기 및 알림",
+      "ceoStarters": "대표실 한마디 명령"
+    },
+    "filters": {
+      "all": "전체",
+      "allDepts": "전체 부서"
+    },
+    "empty": {
+      "runningTasks": "현재 진행 중인 부서 간 작업이 없습니다.",
+      "needsDecision": "결정이 필요한 항목이 없습니다."
+    },
+    "actions": {
+      "addDepartment": "+ 부서 추가",
+      "rerunWizard": "설정 마법사",
+      "save": "저장",
+      "saving": "저장 중...",
+      "cancel": "취소",
+      "create": "생성",
+      "close": "닫기",
+      "openDepartmentChat": "대화 열기",
+      "activateNow": "가동하기",
+      "editDuty": "역할 수정",
+      "configureCouncil": "참모 설정",
+      "equipSkills": "스킬 장착",
+      "pinToWorkbench": "워크벤치 고정"
+    },
+    "dispatchStatus": {
+      "pending_verify": "확인 대기",
+      "in_progress": "진행 중",
+      "needs_decision": "결정 필요",
+      "completed": "완료",
+      "cancelled": "취소됨"
+    },
+    "skills": {
+      "noServer": "스킬을 설치하려면 먼저 온라인 기기에 연결하세요.",
+      "installSummary": "{{ok}}개 설치됨 (실패 {{failed}}개).",
+      "packResult": "스킬 팩: 설치 {{installed}}개, 기존 완료 {{skipped}}개, 실패 {{failed}}개.",
+      "noneRecommended": "이 부서에 권장되는 업종 스킬이 아직 없습니다.",
+      "installed": "장착됨",
+      "missing": "미장착",
+      "installing": "스킬 설치 중...",
+      "equipSelected": "선택 항목 장착",
+      "retryFailed": "실패 항목 재시도"
+    },
+    "modals": {
+      "editDeptTitle": "부서 수정",
+      "addDeptTitle": "부서 추가",
+      "deptNameLabel": "부서명",
+      "deptNamePlaceholder": "예: 영업 및 제휴",
+      "deptDutyLabel": "담당 업무",
+      "deptDutyPlaceholder": "이 부서의 책임과 산출물을 입력하세요.",
+      "equipSkillsTitle": "스킬 장착 · {{name}}",
+      "councilTitle": "참모 설정 · {{name}}",
+      "councilNeedsSession": "참모를 설정하기 전에 부서를 먼저 가동하세요."
+    },
+    "wizard": {
+      "headline": "30초 만에 「1인 그룹」을 시작하세요",
+      "subhead": "업종과 회사 이름만 입력하면 대표실과 핵심 부서를 자동으로 구성합니다.",
+      "noAiLoggedInHint": "이 기기에 로그인된 AI 계정이 아직 없습니다. 선택한 템플릿은 유지됩니다.",
+      "pickIndustry": "업종 선택",
+      "companyNameLabel": "회사 / 스튜디오 이름",
+      "deptPreviewSummary": "{{count}}개 부서 생성: {{names}}",
+      "skillPackSummary": "업종 스킬 팩 장착 ({{count}}/{{total}}개 선택)",
+      "advancedOptions": "고급 옵션",
+      "launchBtn": "생성 및 가동",
+      "launchingTitle": "부서를 가동하는 중...",
+      "readyTitle": "{{ready}}/{{total}}개 부서 준비 완료",
+      "councilReadyBadge": "대표실 참모 준비됨",
+      "starterPromptsTitle": "대표실에 한마디로 지시해 보세요",
+      "optionalMcpHint": "선택적 외부 도구 연결:",
+      "enterHub": "OPC 2.0 허브 입장"
+    },
+    "errors": {
+      "saveFailed": "저장에 실패했습니다."
+    }
   }
 }

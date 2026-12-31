@@ -2,8 +2,10 @@ import { useCallback, useMemo } from 'preact/hooks';
 import { extractSessionOrgProjectKeys } from '@shared/org-units.js';
 import { OrgUnitsManagerModal, type OrgManagerSessionOption } from './OrgUnitsManagerModal.js';
 import { OrgQuickInitModal, type OrgQuickInitServerOption } from './OrgQuickInitModal.js';
+import { OpcHubModal } from './opc/OpcHubModal.js';
 import {
   closeOrgUnitsModals,
+  openOpcHub,
   openOrgQuickInit,
   openOrgUnitsManager,
   useOrgUnitsModalState,
@@ -89,22 +91,37 @@ export function OrgUnitsModalsHost({
   }, [modalState.managerOpen, sessions]);
 
   const onlineServers = useMemo<OrgQuickInitServerOption[]>(() => {
-    if (!modalState.quickInitOpen) return [];
+    if (!modalState.quickInitOpen && !modalState.opcHubOpen) return [];
     return servers.map((s) => ({
       id: s.id,
       name: s.name,
       online: s.online ?? s.status === 'online',
     }));
-  }, [modalState.quickInitOpen, servers]);
+  }, [modalState.opcHubOpen, modalState.quickInitOpen, servers]);
 
   const knownProjectNamesByServer = useMemo(() => {
-    if (!modalState.quickInitOpen || !selectedServerId) return undefined;
+    if ((!modalState.quickInitOpen && !modalState.opcHubOpen) || !selectedServerId) return undefined;
     const names = new Set<string>();
     for (const s of sessions) {
       if (s.project?.trim()) names.add(s.project.trim());
     }
     return { [selectedServerId]: [...names] };
-  }, [modalState.quickInitOpen, selectedServerId, sessions]);
+  }, [modalState.opcHubOpen, modalState.quickInitOpen, selectedServerId, sessions]);
+
+  if (modalState.opcHubOpen) {
+    return (
+      <OpcHubModal
+        accountUserId={accountUserId}
+        selectedServerId={selectedServerId}
+        onlineServers={onlineServers}
+        ws={selectedServerId ? resolveServerWs(selectedServerId) : ws}
+        resolveServerWs={resolveServerWs}
+        existingProjectNamesByServer={knownProjectNamesByServer}
+        onOpenAdvancedManager={() => openOrgUnitsManager()}
+        onClose={closeOrgUnitsModals}
+      />
+    );
+  }
 
   if (modalState.managerOpen) {
     return (
@@ -138,4 +155,4 @@ export function OrgUnitsModalsHost({
   return null;
 }
 
-export { openOrgUnitsManager, openOrgQuickInit, closeOrgUnitsModals };
+export { openOpcHub, openOrgUnitsManager, openOrgQuickInit, closeOrgUnitsModals };

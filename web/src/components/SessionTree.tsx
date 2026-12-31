@@ -33,7 +33,8 @@ import { resizeHandleHoverEvents } from './window-resize.js';
 import { ProAiSummaryBadge, ProPrestigeButton } from './ProBadge.js';
 import { openNativeProPaywall, openNativeProSettings } from '../pro-extension.js';
 import { useOrgUnitsSnapshot } from '../stores/org-units-store.js';
-import { openOrgUnitsManager } from '../stores/org-units-modal-store.js';
+import { openOpcHub, openOrgUnitsManager } from '../stores/org-units-modal-store.js';
+import { useOpcHubTransientState } from '../stores/opc-hub-store.js';
 import { OrgSidebarTreeView } from './OrgSidebarTreeView.js';
 
 interface Props {
@@ -292,10 +293,16 @@ function SessionTreeInner({
   const { t } = useTranslation();
   const orgUnitsState = useOrgUnitsSnapshot({ accountUserId });
   const hasOrgUnits = orgUnitsState.units.length > 0;
+  const opcTransient = useOpcHubTransientState();
   const [groupByOrg, setGroupByOrg] = useState<boolean>(() => loadGroupByOrg(serverId));
   useEffect(() => {
     setGroupByOrg(loadGroupByOrg(serverId));
   }, [serverId]);
+  useEffect(() => {
+    if (opcTransient.sidebarGroupByOrgNonce > 0) {
+      setGroupByOrg(loadGroupByOrg(serverId));
+    }
+  }, [opcTransient.sidebarGroupByOrgNonce, serverId]);
   const [expanded, setExpanded] = useState<Set<string>>(() => loadExpanded(serverId));
   // Execution-clone groups default to COLLAPSED; this set tracks the ones the
   // user has explicitly EXPANDED (ephemeral — not persisted across reloads,
@@ -427,7 +434,16 @@ function SessionTreeInner({
                 {t('orgUnits.sidebar.groupShort')}
               </button>
             )}
-            {(hasOrgUnits || onOpenOrgManager) && (
+            <button
+              type="button"
+              class="session-tree-org-btn is-opc-hub"
+              data-testid="session-tree-opc-hub-btn"
+              onClick={() => openOpcHub()}
+              title={t('opcHub.title')}
+            >
+              {t('opcHub.sidebarEntry')}
+            </button>
+            {onOpenOrgManager && hasOrgUnits && (
               <button
                 type="button"
                 class="session-tree-org-btn"
