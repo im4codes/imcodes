@@ -50,22 +50,22 @@ type ToolResult = Record<string, unknown>;
 type ToolHandler = (input?: unknown) => Promise<ToolResult>;
 
 const TOOL_DESCRIPTION =
-  'Save, list, or delete synced Local Web Preview bookmark cards (visible on user mobile and desktop apps). After deploying a local web app on a loopback port, call action="save" with title, port, and optional path to give the user a 1-tap launch card.';
+  'Save/list/delete synced local web preview cards (action="save" with title, port, path?).';
 
 export const localPreviewBookmarksMcpInputSchema = z.strictObject({
   action: z.enum(['list', 'save', 'delete']),
   id: z.string().min(1).max(LOCAL_PREVIEW_BOOKMARKS_LIMITS.MAX_ID_CHARS).optional()
-    .describe('Bookmark id (optional for save/delete).'),
+    .describe('Bookmark id.'),
   title: z.string().min(1).max(LOCAL_PREVIEW_BOOKMARKS_LIMITS.MAX_TITLE_CHARS).optional()
-    .describe('Short display title for the bookmark card.'),
+    .describe('Card title.'),
   serverId: z.string().min(1).max(LOCAL_PREVIEW_BOOKMARKS_LIMITS.MAX_SERVER_ID_CHARS).optional()
-    .describe('Target server id. Defaults to the current daemon server when omitted.'),
+    .describe('Server id (default: current).'),
   port: z.number().int().min(1).max(65_535).optional()
-    .describe('Loopback TCP port (required for save, or delete without id).'),
+    .describe('Loopback port.'),
   path: z.string().max(LOCAL_PREVIEW_BOOKMARKS_LIMITS.MAX_PATH_CHARS).optional()
-    .describe('Initial path starting with "/". Defaults to "/".'),
+    .describe('Path (default "/").'),
   pinned: z.boolean().optional()
-    .describe('Pin bookmark card to the top of the list.'),
+    .describe('Pin to top.'),
 });
 
 function errorResult(reason: MCPErrorReason, message: string): ToolResult {

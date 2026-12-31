@@ -181,7 +181,7 @@ export const CRON_JOB_NAME_LANGUAGE_RULE =
 
 /** Concise shared schema description for cron `name` fields (stays within MCP catalog byte budgets). */
 export const CRON_JOB_NAME_FIELD_DESC =
-  'Short name in user\'s UI language (avoid English slugs for non-English UI).';
+  'Short name in user\'s UI language.';
 
 /** Exact v1 registration retained solely for fail-closed, in-place migration. */
 export const LEGACY_CRON_CONTROL_CONTRACT_V1 = {

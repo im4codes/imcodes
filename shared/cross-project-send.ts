@@ -11,7 +11,7 @@ export const CROSS_PROJECT_FORCE_FIELD = 'force' as const;
 export const CROSS_PROJECT_FORCE_CLI_FLAG = '--force' as const;
 
 export const CROSS_PROJECT_FORCE_DESCRIPTION =
-  'Allow sending to an exact live target in another project; use only with a sufficient reason.' as const;
+  'Allow cross-project exact target with sufficient reason.' as const;
 
 export const CROSS_PROJECT_REJECTION_HINT_MCP =
   'target is outside the caller project; pass force=true only if you have a sufficient reason to send across projects' as const;

@@ -840,7 +840,7 @@
             "type": "boolean"
           },
           "force": {
-            "description": "Allow sending to an exact live target in another project; use only with a sufficient reason.",
+            "description": "Allow cross-project exact target with sufficient reason.",
             "type": "boolean"
           },
           "idempotencyKey": {
@@ -1104,7 +1104,7 @@
             "type": "boolean"
           },
           "force": {
-            "description": "Allow sending to an exact live target in another project; use only with a sufficient reason.",
+            "description": "Allow cross-project exact target with sufficient reason.",
             "type": "boolean"
           },
           "idempotencyKey": {
@@ -1232,13 +1232,13 @@
     },
     {
       "name": "cron_create_self",
-      "description": "Preferred self-wakeup for current session; Identity is automatic. For deterministic/structured tasks (checks, sync, cleanup, remote cmds via imcodes exec), prefer preCheck script-first: 0 tokens on OK, no SILENT needed, wake AI only on anomaly. Min 5m (>=20m default; <20m needs shortIntervalReason).",
+      "description": "Preferred self-wakeup for current session; Identity is automatic. deterministic/structured (imcodes exec): preCheck 0 tokens on OK, no SILENT. Min 5m (<20m: shortIntervalReason).",
       "inputSchema": {
         "type": "object",
         "properties": {
           "cronExpr": {
             "type": "string",
-            "description": "Min 5m (<20m needs shortIntervalReason; >=20m default)."
+            "description": "Min 5m (<20m: shortIntervalReason)."
           },
           "shortIntervalReason": {
             "description": "Required if <20m.",
@@ -1249,7 +1249,7 @@
             "description": "Alert prompt; supports {{exitCode}}, {{stdout}}, {{stderr}}, {{matchedRules}}, {{logFile}}."
           },
           "name": {
-            "description": "Short name in user's UI language (avoid English slugs for non-English UI).",
+            "description": "Short name in user's UI language.",
             "type": "string"
           },
           "timezone": {
@@ -1271,12 +1271,12 @@
             ]
           },
           "preCheck": {
-            "description": "Default for deterministic/structured tasks: 0 tokens on OK, wakes AI only on triggerOn anomaly (owner-only; 512KB log in {{logFile}} on trigger).",
+            "description": "deterministic/structured: 0 tokens on OK, wakes on anomaly ({{logFile}}).",
             "type": "object",
             "properties": {
               "script": {
                 "type": "string",
-                "description": "Shell/PowerShell script (may call imcodes exec <nodeId> -- <cmd>, file, port-forward, rcu, Python from imcodes import Imcodes, or TS $IMCODES_TS_SDK)."
+                "description": "imcodes exec <nodeId> -- <cmd>, from imcodes import Imcodes, $IMCODES_TS_SDK."
               },
               "cwd": {
                 "type": "string"
@@ -1288,7 +1288,7 @@
                 "maximum": 900000
               },
               "asyncCallback": {
-                "description": "Exit 0 after launching; POST JSON result to $IMCODES_CRON_CALLBACK_URL with Bearer $IMCODES_CRON_CALLBACK_TOKEN.",
+                "description": "Exit 0; POST to $IMCODES_CRON_CALLBACK_URL (Bearer $IMCODES_CRON_CALLBACK_TOKEN).",
                 "type": "boolean"
               },
               "callbackTimeoutMs": {
@@ -1350,7 +1350,7 @@
     },
     {
       "name": "cron_update_self",
-      "description": "Update self-wakeup by id (use preCheck script-first for deterministic tasks, or null to clear; owner-only).",
+      "description": "Update self-wakeup (script-first deterministic preCheck or null).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1358,7 +1358,7 @@
             "type": "string"
           },
           "cronExpr": {
-            "description": "Min 5m (<20m needs shortIntervalReason).",
+            "description": "Min 5m (<20m: shortIntervalReason).",
             "type": "string"
           },
           "shortIntervalReason": {
@@ -1369,7 +1369,7 @@
             "type": "string"
           },
           "name": {
-            "description": "Short name in user's UI language (avoid English slugs for non-English UI).",
+            "description": "Short name in user's UI language.",
             "type": "string"
           },
           "timezone": {
@@ -1395,7 +1395,7 @@
             "type": "boolean"
           },
           "preCheck": {
-            "description": "Script-first {script,cwd?,timeoutMs?:1000..900000,asyncCallback?,callbackTimeoutMs?:60000..86400000,triggerOn} (owner-only) or null to clear.",
+            "description": "Script-first {script,cwd?,timeoutMs?,asyncCallback?,triggerOn} or null.",
             "anyOf": [
               {
                 "type": "object",
@@ -1447,17 +1447,17 @@
     },
     {
       "name": "cron_create",
-      "description": "Schedule cross-session send (for deterministic tasks waking only self on anomaly, use cron_create_self + preCheck script-first). Min 5 minutes; <20m needs shortIntervalReason.",
+      "description": "Cross-session send (deterministic tasks: cron_create_self + preCheck). Min 5 minutes (<20m: shortIntervalReason).",
       "inputSchema": {
         "type": "object",
         "properties": {
           "name": {
             "type": "string",
-            "description": "Short name in user's UI language (avoid English slugs for non-English UI)."
+            "description": "Short name in user's UI language."
           },
           "cronExpr": {
             "type": "string",
-            "description": "Min 5m (<20m needs shortIntervalReason)."
+            "description": "Min 5m (<20m: shortIntervalReason)."
           },
           "shortIntervalReason": {
             "description": "Required if <20m.",
@@ -1537,7 +1537,7 @@
     },
     {
       "name": "cron_update",
-      "description": "Update cross-session cron (min 5 minutes; <20m needs shortIntervalReason).",
+      "description": "Update cron (min 5 minutes; <20m: shortIntervalReason).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1545,11 +1545,11 @@
             "type": "string"
           },
           "name": {
-            "description": "Short name in user's UI language (avoid English slugs for non-English UI).",
+            "description": "Short name in user's UI language.",
             "type": "string"
           },
           "cronExpr": {
-            "description": "Min 5m (<20m needs shortIntervalReason).",
+            "description": "Min 5m (<20m: shortIntervalReason).",
             "type": "string"
           },
           "shortIntervalReason": {
@@ -4387,7 +4387,7 @@
             "type": "boolean"
           },
           "force": {
-            "description": "Allow sending to an exact live target in another project; use only with a sufficient reason.",
+            "description": "Allow cross-project exact target with sufficient reason.",
             "type": "boolean"
           },
           "idempotencyKey": {
@@ -4651,7 +4651,7 @@
             "type": "boolean"
           },
           "force": {
-            "description": "Allow sending to an exact live target in another project; use only with a sufficient reason.",
+            "description": "Allow cross-project exact target with sufficient reason.",
             "type": "boolean"
           },
           "idempotencyKey": {
@@ -4936,13 +4936,13 @@
     },
     {
       "name": "cron_create_self",
-      "description": "Preferred self-wakeup for current session; Identity is automatic. For deterministic/structured tasks (checks, sync, cleanup, remote cmds via imcodes exec), prefer preCheck script-first: 0 tokens on OK, no SILENT needed, wake AI only on anomaly. Min 5m (>=20m default; <20m needs shortIntervalReason).",
+      "description": "Preferred self-wakeup for current session; Identity is automatic. deterministic/structured (imcodes exec): preCheck 0 tokens on OK, no SILENT. Min 5m (<20m: shortIntervalReason).",
       "inputSchema": {
         "type": "object",
         "properties": {
           "cronExpr": {
             "type": "string",
-            "description": "Min 5m (<20m needs shortIntervalReason; >=20m default)."
+            "description": "Min 5m (<20m: shortIntervalReason)."
           },
           "shortIntervalReason": {
             "description": "Required if <20m.",
@@ -4953,7 +4953,7 @@
             "description": "Alert prompt; supports {{exitCode}}, {{stdout}}, {{stderr}}, {{matchedRules}}, {{logFile}}."
           },
           "name": {
-            "description": "Short name in user's UI language (avoid English slugs for non-English UI).",
+            "description": "Short name in user's UI language.",
             "type": "string"
           },
           "timezone": {
@@ -4975,12 +4975,12 @@
             ]
           },
           "preCheck": {
-            "description": "Default for deterministic/structured tasks: 0 tokens on OK, wakes AI only on triggerOn anomaly (owner-only; 512KB log in {{logFile}} on trigger).",
+            "description": "deterministic/structured: 0 tokens on OK, wakes on anomaly ({{logFile}}).",
             "type": "object",
             "properties": {
               "script": {
                 "type": "string",
-                "description": "Shell/PowerShell script (may call imcodes exec <nodeId> -- <cmd>, file, port-forward, rcu, Python from imcodes import Imcodes, or TS $IMCODES_TS_SDK)."
+                "description": "imcodes exec <nodeId> -- <cmd>, from imcodes import Imcodes, $IMCODES_TS_SDK."
               },
               "cwd": {
                 "type": "string"
@@ -4992,7 +4992,7 @@
                 "maximum": 900000
               },
               "asyncCallback": {
-                "description": "Exit 0 after launching; POST JSON result to $IMCODES_CRON_CALLBACK_URL with Bearer $IMCODES_CRON_CALLBACK_TOKEN.",
+                "description": "Exit 0; POST to $IMCODES_CRON_CALLBACK_URL (Bearer $IMCODES_CRON_CALLBACK_TOKEN).",
                 "type": "boolean"
               },
               "callbackTimeoutMs": {
@@ -5054,7 +5054,7 @@
     },
     {
       "name": "cron_update_self",
-      "description": "Update self-wakeup by id (use preCheck script-first for deterministic tasks, or null to clear; owner-only).",
+      "description": "Update self-wakeup (script-first deterministic preCheck or null).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -5062,7 +5062,7 @@
             "type": "string"
           },
           "cronExpr": {
-            "description": "Min 5m (<20m needs shortIntervalReason).",
+            "description": "Min 5m (<20m: shortIntervalReason).",
             "type": "string"
           },
           "shortIntervalReason": {
@@ -5073,7 +5073,7 @@
             "type": "string"
           },
           "name": {
-            "description": "Short name in user's UI language (avoid English slugs for non-English UI).",
+            "description": "Short name in user's UI language.",
             "type": "string"
           },
           "timezone": {
@@ -5099,7 +5099,7 @@
             "type": "boolean"
           },
           "preCheck": {
-            "description": "Script-first {script,cwd?,timeoutMs?:1000..900000,asyncCallback?,callbackTimeoutMs?:60000..86400000,triggerOn} (owner-only) or null to clear.",
+            "description": "Script-first {script,cwd?,timeoutMs?,asyncCallback?,triggerOn} or null.",
             "anyOf": [
               {
                 "type": "object",
@@ -5151,17 +5151,17 @@
     },
     {
       "name": "cron_create",
-      "description": "Schedule cross-session send (for deterministic tasks waking only self on anomaly, use cron_create_self + preCheck script-first). Min 5 minutes; <20m needs shortIntervalReason.",
+      "description": "Cross-session send (deterministic tasks: cron_create_self + preCheck). Min 5 minutes (<20m: shortIntervalReason).",
       "inputSchema": {
         "type": "object",
         "properties": {
           "name": {
             "type": "string",
-            "description": "Short name in user's UI language (avoid English slugs for non-English UI)."
+            "description": "Short name in user's UI language."
           },
           "cronExpr": {
             "type": "string",
-            "description": "Min 5m (<20m needs shortIntervalReason)."
+            "description": "Min 5m (<20m: shortIntervalReason)."
           },
           "shortIntervalReason": {
             "description": "Required if <20m.",
@@ -5241,7 +5241,7 @@
     },
     {
       "name": "cron_update",
-      "description": "Update cross-session cron (min 5 minutes; <20m needs shortIntervalReason).",
+      "description": "Update cron (min 5 minutes; <20m: shortIntervalReason).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -5249,11 +5249,11 @@
             "type": "string"
           },
           "name": {
-            "description": "Short name in user's UI language (avoid English slugs for non-English UI).",
+            "description": "Short name in user's UI language.",
             "type": "string"
           },
           "cronExpr": {
-            "description": "Min 5m (<20m needs shortIntervalReason).",
+            "description": "Min 5m (<20m: shortIntervalReason).",
             "type": "string"
           },
           "shortIntervalReason": {
@@ -9306,7 +9306,7 @@
     },
     {
       "name": "local_preview_bookmarks_manage",
-      "description": "Save, list, or delete synced Local Web Preview bookmark cards (visible on user mobile and desktop apps). After deploying a local web app on a loopback port, call action=\"save\" with title, port, and optional path to give the user a 1-tap launch card.",
+      "description": "Save/list/delete synced local web preview cards (action=\"save\" with title, port, path?).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -9319,36 +9319,36 @@
             ]
           },
           "id": {
-            "description": "Bookmark id (optional for save/delete).",
+            "description": "Bookmark id.",
             "type": "string",
             "minLength": 1,
             "maxLength": 64
           },
           "title": {
-            "description": "Short display title for the bookmark card.",
+            "description": "Card title.",
             "type": "string",
             "minLength": 1,
             "maxLength": 48
           },
           "serverId": {
-            "description": "Target server id. Defaults to the current daemon server when omitted.",
+            "description": "Server id (default: current).",
             "type": "string",
             "minLength": 1,
             "maxLength": 128
           },
           "port": {
-            "description": "Loopback TCP port (required for save, or delete without id).",
+            "description": "Loopback port.",
             "type": "integer",
             "minimum": 1,
             "maximum": 65535
           },
           "path": {
-            "description": "Initial path starting with \"/\". Defaults to \"/\".",
+            "description": "Path (default \"/\").",
             "type": "string",
             "maxLength": 512
           },
           "pinned": {
-            "description": "Pin bookmark card to the top of the list.",
+            "description": "Pin to top.",
             "type": "boolean"
           }
         },

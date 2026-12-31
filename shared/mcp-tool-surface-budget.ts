@@ -113,13 +113,9 @@ export const MCP_INJECTED_EXECUTION_BLOCK = Object.freeze({ taskSupport: 'forbid
 // (`group:advisory-council`) plus optional council fields on `quick_collab_vote`
 // keeps the dynamic bootstrap ceiling unchanged at 35,000 while expanding the full
 // static/stdio surface budgets cleanly above measured totals.
-// Adding lazy `local_preview_bookmarks_manage` (`group:port-forwarding`) adds
-// 1,254 raw / 1,162 authored bytes, bringing static_full (135 tools) to
-// 107,840 raw / 93,964 authored bytes and full stdio across all groups to
-// 109,988 raw bytes (dynamic bootstrap remains 34,959 <= 35,000, unchanged).
-export const MCP_TOOL_SURFACE_AUTHORED_BUDGET_BYTES = 96_600;
+export const MCP_TOOL_SURFACE_AUTHORED_BUDGET_BYTES = 95_000;
 // Raw = authored + the MCP SDK framing across all groups.
-export const MCP_TOOL_SURFACE_RAW_BUDGET_BYTES = 110_600;
+export const MCP_TOOL_SURFACE_RAW_BUDGET_BYTES = 109_000;
 /**
  * Default model-visible surface: one discovery tool plus the stable minimal
  * delegation, supervision-task, basic-memory/source-expansion, scheduling,

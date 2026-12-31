@@ -9947,7 +9947,7 @@ const schemas = {
     idempotencyKey: z.string().optional(),
   }),
   [MEMORY_MCP_TOOL_NAMES.CRON_CREATE_SELF]: z.object({
-    cronExpr: z.string().describe(`Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m (<${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason; >=20m default).`),
+    cronExpr: z.string().describe(`Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m (<${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m: shortIntervalReason).`),
     shortIntervalReason: z.string().optional().describe(`Required if <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m.`),
     message: z.string().describe('Alert prompt; supports {{exitCode}}, {{stdout}}, {{stderr}}, {{matchedRules}}, {{logFile}}.'),
     name: z.string().optional().describe(CRON_JOB_NAME_FIELD_DESC),
@@ -9958,10 +9958,10 @@ const schemas = {
       CRON_COMPLETION_POLICY.UNTIL_COMPLETE,
     ]).optional(),
     preCheck: z.object({
-      script: z.string().describe('Shell/PowerShell script (may call imcodes exec <nodeId> -- <cmd>, file, port-forward, rcu, Python from imcodes import Imcodes, or TS $IMCODES_TS_SDK).'),
+      script: z.string().describe('imcodes exec <nodeId> -- <cmd>, from imcodes import Imcodes, $IMCODES_TS_SDK.'),
       cwd: z.string().optional(),
       timeoutMs: z.number().int().min(1000).max(900000).optional().describe('1000..900000 (default 60000).'),
-      asyncCallback: z.boolean().optional().describe('Exit 0 after launching; POST JSON result to $IMCODES_CRON_CALLBACK_URL with Bearer $IMCODES_CRON_CALLBACK_TOKEN.'),
+      asyncCallback: z.boolean().optional().describe('Exit 0; POST to $IMCODES_CRON_CALLBACK_URL (Bearer $IMCODES_CRON_CALLBACK_TOKEN).'),
       callbackTimeoutMs: z.number().int().min(60000).max(86400000).optional().describe('60000..86400000 (default 7200000).'),
       triggerOn: z.object({
         nonZeroExit: z.boolean().optional().describe('Default true.'),
@@ -9971,11 +9971,11 @@ const schemas = {
         outputContains: z.array(z.string()).optional(),
         outputRegex: z.string().optional(),
       }),
-    }).optional().describe('Default for deterministic/structured tasks: 0 tokens on OK, wakes AI only on triggerOn anomaly (owner-only; 512KB log in {{logFile}} on trigger).'),
+    }).optional().describe('deterministic/structured: 0 tokens on OK, wakes on anomaly ({{logFile}}).'),
   }),
   [MEMORY_MCP_TOOL_NAMES.CRON_UPDATE_SELF]: z.object({
     id: z.string(),
-    cronExpr: z.string().optional().describe(`Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m (<${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason).`),
+    cronExpr: z.string().optional().describe(`Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m (<${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m: shortIntervalReason).`),
     shortIntervalReason: z.string().optional().describe(`Required if <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m.`),
     message: z.string().optional(),
     name: z.string().optional().describe(CRON_JOB_NAME_FIELD_DESC),
@@ -9986,7 +9986,7 @@ const schemas = {
       CRON_COMPLETION_POLICY.UNTIL_COMPLETE,
     ]).optional(),
     force: z.boolean().optional().describe('For recurring→until_complete.'),
-    preCheck: z.record(z.string(), z.unknown()).nullable().optional().describe('Script-first {script,cwd?,timeoutMs?:1000..900000,asyncCallback?,callbackTimeoutMs?:60000..86400000,triggerOn} (owner-only) or null to clear.'),
+    preCheck: z.record(z.string(), z.unknown()).nullable().optional().describe('Script-first {script,cwd?,timeoutMs?,asyncCallback?,triggerOn} or null.'),
   }),
   [MEMORY_MCP_TOOL_NAMES.CRON_CANCEL_SELF]: z.object({
     id: z.string().optional(),
@@ -9998,7 +9998,7 @@ const schemas = {
   [MEMORY_MCP_TOOL_NAMES.CRON_RESUME_SELF]: z.object({ id: z.string() }),
   [MEMORY_MCP_TOOL_NAMES.CRON_CREATE]: z.object({
     name: z.string().describe(CRON_JOB_NAME_FIELD_DESC),
-    cronExpr: z.string().describe(`Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m (<${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason).`),
+    cronExpr: z.string().describe(`Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m (<${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m: shortIntervalReason).`),
     shortIntervalReason: z.string().optional().describe(`Required if <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m.`),
     projectName: z.string().optional(),
     targetRole: z.string().optional(),
@@ -10018,7 +10018,7 @@ const schemas = {
   [MEMORY_MCP_TOOL_NAMES.CRON_UPDATE]: z.object({
     id: z.string(),
     name: z.string().optional().describe(CRON_JOB_NAME_FIELD_DESC),
-    cronExpr: z.string().optional().describe(`Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m (<${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason).`),
+    cronExpr: z.string().optional().describe(`Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m (<${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m: shortIntervalReason).`),
     shortIntervalReason: z.string().optional().describe(`Required if <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m.`),
     projectName: z.string().optional(),
     targetRole: z.string().optional(),
