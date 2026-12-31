@@ -112,6 +112,7 @@ export interface DriftWatchdogStateStore {
   get(sessionName: string): AdvisoryDriftWatchdogState | null;
   set(sessionName: string, state: AdvisoryDriftWatchdogState): void;
   delete?(sessionName: string): void;
+  list?(): Array<{ sessionName: string; state: AdvisoryDriftWatchdogState }>;
 }
 
 function normalizeKeyList(raw: unknown): string[] {
@@ -242,6 +243,38 @@ const defaultStateStore: DriftWatchdogStateStore = {
       // ignore cleanup error
     }
     memoryFallbackStates.delete(sessionName);
+  },
+  list(): Array<{ sessionName: string; state: AdvisoryDriftWatchdogState }> {
+    const db = getDefaultStateDb();
+    if (!db) {
+      return [...memoryFallbackStates.entries()].map(([sessionName, state]) => ({
+        sessionName,
+        state: normalizeState(state),
+      }));
+    }
+    try {
+      const rows = db.prepare(
+        'SELECT session_name, state_json FROM advisory_council_drift_state',
+      ).all() as Array<{ session_name?: string; state_json?: string }>;
+      const out: Array<{ sessionName: string; state: AdvisoryDriftWatchdogState }> = [];
+      for (const row of rows) {
+        if (!row.session_name || !row.state_json) continue;
+        try {
+          out.push({
+            sessionName: row.session_name,
+            state: normalizeState(JSON.parse(row.state_json)),
+          });
+        } catch {
+          // Skip malformed state rows.
+        }
+      }
+      return out;
+    } catch {
+      return [...memoryFallbackStates.entries()].map(([sessionName, state]) => ({
+        sessionName,
+        state: normalizeState(state),
+      }));
+    }
   },
 };
 
@@ -657,15 +690,106 @@ export class AdvisoryCouncilDriftWatchdog {
     this.commitmentTimers.delete(sessionName);
   }
 
-  private scheduleCommitmentIdleTimer(sessionName: string, delayMs: number, eventSeq: number): void {
+  private scheduleCommitmentTimerAt(sessionName: string, wakeAtMs: number, eventSeq: number, now: number): void {
     this.clearCommitmentTimer(sessionName);
-    const boundedDelay = Math.max(10, delayMs);
+    const boundedDelay = Math.max(10, wakeAtMs - now);
     const timer = setTimeout(() => {
       this.commitmentTimers.delete(sessionName);
       void this.evaluateTrigger(sessionName, ADVISORY_DRIFT_TRIGGERS.COMMITMENT_FOLLOWUP, { eventSeq });
     }, boundedDelay);
     timer.unref?.();
     this.commitmentTimers.set(sessionName, timer);
+  }
+
+  /**
+   * Recompute and arm the single bounded unref'd commitment follow-up timer from
+   * earliest unevaluated commitment due time, active human quiet deadline, and
+   * cooldown deadline. Never polls; clears the timer when nothing is schedulable.
+   */
+  reconcileCommitmentTimer(sessionName: string, nowOverride?: number): boolean {
+    const cleanSession = sessionName.trim();
+    if (!cleanSession || this.inFlight.has(cleanSession)) return false;
+
+    const lookup = this.deps.getSession ?? getSession;
+    const listAll = this.deps.listSessions ?? (() => listSessions());
+    const brain = lookup(cleanSession);
+    if (!brain || brain.state === 'stopped' || isSubSessionRecord(brain) || brain.role !== 'brain') {
+      this.clearCommitmentTimer(cleanSession);
+      return false;
+    }
+
+    const now = nowOverride ?? this.now();
+    const ttlMs = this.deps.commitmentTtlMs ?? ADVISORY_COMMITMENT_DEFAULTS.commitmentTtlMs;
+    const idleDelayMs = this.deps.commitmentIdleDelayMs ?? ADVISORY_COMMITMENT_DEFAULTS.commitmentIdleDelayMs;
+    const state = this.getState(cleanSession);
+    const rawPending = state.pendingCommitments ?? [];
+    const alivePending = prunePendingCommitments(rawPending, { now, ttlMs });
+    if (alivePending.length !== rawPending.length) {
+      this.saveState(cleanSession, {
+        ...state,
+        pendingCommitments: alivePending,
+      });
+    }
+
+    const config = getAdvisoryCouncilConfigFromSession(brain);
+    const liveAdvisors = listAll().filter(
+      (s) => s.parentSession === brain.name && s.state !== 'stopped' && isAdvisoryAdvisorSubSession(s),
+    );
+    const orgPred = this.deps.isOrgBound ?? isSessionOrgBound;
+    const commitmentEnabled = isDriftTriggerEnabledForState({
+      mode: config?.driftWatchdogMode ?? ADVISORY_DRIFT_WATCHDOG_DEFAULT_MODE,
+      isOrgBound: orgPred(brain.name, brain),
+      advisorCount: liveAdvisors.length,
+      trigger: ADVISORY_DRIFT_TRIGGERS.COMMITMENT_FOLLOWUP,
+    });
+    if (!commitmentEnabled || state.pendingAlertId !== null) {
+      this.clearCommitmentTimer(cleanSession);
+      return false;
+    }
+
+    const unevaluated = alivePending.filter((item) => item.eventSeq > state.lastAuditedEventSeq);
+    if (unevaluated.length === 0) {
+      this.clearCommitmentTimer(cleanSession);
+      return false;
+    }
+
+    const earliestDueAt = Math.min(...unevaluated.map((item) => item.capturedAt + idleDelayMs));
+    const dueByHuman = state.lastHumanMessageAt > 0
+      ? state.lastHumanMessageAt + ADVISORY_DRIFT_DEFAULTS.humanActiveSuppressMs
+      : 0;
+    const dueByCooldown = state.lastAuditedAt > 0
+      ? state.lastAuditedAt + ADVISORY_DRIFT_DEFAULTS.cooldownMs
+      : 0;
+    const nextWakeAt = Math.max(earliestDueAt, dueByHuman, dueByCooldown);
+    const latestExpiryAt = Math.max(...unevaluated.map((item) => item.capturedAt + ttlMs));
+    if (nextWakeAt > latestExpiryAt) {
+      this.clearCommitmentTimer(cleanSession);
+      return false;
+    }
+
+    const dueCommitments = unevaluated.filter((item) => item.capturedAt + idleDelayMs <= nextWakeAt);
+    const targetEventSeq = Math.max(
+      ...(dueCommitments.length > 0 ? dueCommitments : unevaluated).map((item) => item.eventSeq),
+    );
+    this.scheduleCommitmentTimerAt(cleanSession, nextWakeAt, targetEventSeq, now);
+    return true;
+  }
+
+  /**
+   * Restore bounded follow-up timers for persisted non-expired commitments after
+   * daemon startup, pruning expired entries from SQLite without polling.
+   */
+  restorePendingCommitmentTimers(nowOverride?: number): number {
+    const entries = this.store().list?.() ?? [];
+    if (entries.length === 0) return 0;
+    const now = nowOverride ?? this.now();
+    let restored = 0;
+    for (const { sessionName } of entries) {
+      if (this.reconcileCommitmentTimer(sessionName, now)) {
+        restored += 1;
+      }
+    }
+    return restored;
   }
 
   dispose(): void {
@@ -736,6 +860,9 @@ export class AdvisoryCouncilDriftWatchdog {
       nonL1TurnsSinceLastAudit: state.nonL1TurnsSinceLastAudit + 1,
       consecutiveRetryCount: 0,
     });
+    if ((state.pendingCommitments?.length ?? 0) > 0) {
+      this.reconcileCommitmentTimer(sessionName, now);
+    }
   }
 
   recordSubstantiveTurn(
@@ -751,7 +878,6 @@ export class AdvisoryCouncilDriftWatchdog {
     const now = opts?.now ?? this.now();
     const ttlMs = this.deps.commitmentTtlMs ?? ADVISORY_COMMITMENT_DEFAULTS.commitmentTtlMs;
     const topicShiftTurns = this.deps.commitmentTopicShiftTurns ?? ADVISORY_COMMITMENT_DEFAULTS.commitmentTopicShiftTurns;
-    const idleDelayMs = this.deps.commitmentIdleDelayMs ?? ADVISORY_COMMITMENT_DEFAULTS.commitmentIdleDelayMs;
 
     const config = getAdvisoryCouncilConfigFromSession(brain);
     const liveAdvisors = listAll().filter(
@@ -790,12 +916,7 @@ export class AdvisoryCouncilDriftWatchdog {
           },
           { now, ttlMs },
         );
-        this.scheduleCommitmentIdleTimer(sessionName, idleDelayMs, nextEventSeq);
-      } else if (nextPending.length === 0) {
-        this.clearCommitmentTimer(sessionName);
       }
-    } else {
-      this.clearCommitmentTimer(sessionName);
     }
 
     this.saveState(sessionName, {
@@ -805,6 +926,8 @@ export class AdvisoryCouncilDriftWatchdog {
       consecutiveRetryCount: 0,
       pendingCommitments: nextPending,
     });
+
+    this.reconcileCommitmentTimer(sessionName, now);
 
     if (maturedPending.length > 0) {
       const maturedMaxSeq = Math.max(...maturedPending.map((item) => item.eventSeq));
@@ -965,6 +1088,9 @@ export class AdvisoryCouncilDriftWatchdog {
       state.lastHumanMessageAt > 0
       && now - state.lastHumanMessageAt < ADVISORY_DRIFT_DEFAULTS.humanActiveSuppressMs
     ) {
+      if (alivePending.length > 0) {
+        this.reconcileCommitmentTimer(cleanSession, now);
+      }
       return { triggered: false, reason: 'human_active' };
     }
 
@@ -986,6 +1112,9 @@ export class AdvisoryCouncilDriftWatchdog {
       state.lastAuditedAt > 0
       && now - state.lastAuditedAt < ADVISORY_DRIFT_DEFAULTS.cooldownMs
     ) {
+      if (alivePending.length > 0) {
+        this.reconcileCommitmentTimer(cleanSession, now);
+      }
       return { triggered: false, reason: 'cooldown_active' };
     }
     if (
@@ -1001,6 +1130,7 @@ export class AdvisoryCouncilDriftWatchdog {
       return { triggered: false, reason: 'in_flight' };
     }
     this.inFlight.add(cleanSession);
+    let skipAutoRearm = false;
 
     try {
       const readCtx = this.deps.readDigestContext ?? defaultReadDigestContext;
@@ -1141,6 +1271,7 @@ export class AdvisoryCouncilDriftWatchdog {
         digestBytes,
       };
     } catch (err) {
+      skipAutoRearm = true;
       logger.warn({ err, sessionName: cleanSession, trigger }, 'advisory-drift: advisor check failed');
       const refreshed = this.getState(cleanSession);
       // Record cooldown timestamp on failure so a broken advisor cannot retry-storm.
@@ -1151,6 +1282,9 @@ export class AdvisoryCouncilDriftWatchdog {
       return { triggered: false, reason: 'dispatch_failed' };
     } finally {
       this.inFlight.delete(cleanSession);
+      if (!skipAutoRearm) {
+        this.reconcileCommitmentTimer(cleanSession, this.now());
+      }
     }
   }
 
@@ -1183,9 +1317,6 @@ export class AdvisoryCouncilDriftWatchdog {
           };
       const ttlMs = this.deps.commitmentTtlMs ?? ADVISORY_COMMITMENT_DEFAULTS.commitmentTtlMs;
       const remainingPending = prunePendingCommitments(state.pendingCommitments, { now, ttlMs });
-      if (remainingPending.length === 0) {
-        this.clearCommitmentTimer(cleanSession);
-      }
       this.saveState(cleanSession, {
         ...state,
         pendingAlertId: null,
@@ -1194,6 +1325,7 @@ export class AdvisoryCouncilDriftWatchdog {
         pendingAlertPayload: ackedAlert,
         pendingCommitments: remainingPending,
       });
+      this.reconcileCommitmentTimer(cleanSession, now);
       const emitFn = this.deps.emitTimeline ?? defaultEmitTimeline;
       emitFn(
         cleanSession,

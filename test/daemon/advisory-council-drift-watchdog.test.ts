@@ -640,34 +640,91 @@ describe('AdvisoryCouncilDriftWatchdog', () => {
       expect(noAdvisorWatchdog.hasPendingCommitmentTimer(noAdvisorBrain.name)).toBe(false);
       expect(dispatchToAdvisor).not.toHaveBeenCalled();
 
-      // Verify persistence + reload against real isolated SQLite store & legacy rows missing pendingCommitments.
+      // Verify persistence + restart recovery + expiry cleanup against real isolated SQLite store & legacy rows.
       const prevHome = process.env.IMCODES_HOME;
       const { mkdtempSync, rmSync } = await import('node:fs');
       const { tmpdir } = await import('node:os');
       const { join } = await import('node:path');
+      const { createRequire } = await import('node:module');
       const tempHome = mkdtempSync(join(tmpdir(), 'imcodes-drift-mc-'));
       process.env.IMCODES_HOME = tempHome;
       try {
+        const restartBase = 1_700_000_000_000;
+        vi.setSystemTime(restartBase);
+        const expiredBrain = makeBrain({ name: 'deck_expired_brain' });
+        const expiredAdvisor = makeAdvisor({ name: 'deck_sub_exp_adv', parentSession: expiredBrain.name });
+
         const sqlWatchdog1 = new AdvisoryCouncilDriftWatchdog({
-          getSession: (name) => (name === noAdvisorBrain.name ? noAdvisorBrain : undefined),
-          listSessions: () => [noAdvisorBrain, advisor],
+          getSession: (name) => (name === noAdvisorBrain.name ? noAdvisorBrain : name === expiredBrain.name ? expiredBrain : undefined),
+          listSessions: () => [noAdvisorBrain, advisor, expiredBrain, expiredAdvisor],
           isOrgBound: () => false,
-          now: () => 50_000_000,
         });
         sqlWatchdog1.recordSubstantiveTurn(noAdvisorBrain.name, { assistantText: '稍后我会补上测试。' });
+        sqlWatchdog1.recordSubstantiveTurn(expiredBrain.name, {
+          assistantText: '过会儿我再清理旧日志。',
+          now: restartBase - ADVISORY_COMMITMENT_DEFAULTS.commitmentTtlMs - 60_000,
+        });
         sqlWatchdog1.dispose();
 
-        // Reload with a fresh instance simulating daemon restart.
+        // Insert a genuine legacy SQLite row missing `pendingCommitments`.
+        const req = createRequire(import.meta.url);
+        const { DatabaseSync } = req('node:sqlite') as typeof import('node:sqlite');
+        const db = new DatabaseSync(join(tempHome, 'advisory-council-drift.sqlite'));
+        db.prepare(`
+          INSERT OR REPLACE INTO advisory_council_drift_state (session_name, state_json, updated_at)
+          VALUES (?, ?, ?)
+        `).run(
+          'deck_legacy_brain',
+          JSON.stringify({
+            lastAuditedEventSeq: 3,
+            lastAuditedAt: 1000,
+            nonL1TurnsSinceLastAudit: 0,
+            consecutiveRetryCount: 0,
+            lastHumanMessageAt: 0,
+            pendingAlertId: null,
+            pendingAlertClass: null,
+            unresolvedRepeatCount: 0,
+          }),
+          restartBase,
+        );
+        db.close();
+
+        // Reload with a fresh instance simulating daemon restart with NO new messages.
         __resetAdvisoryCouncilDriftWatchdogForTests();
+        const restartDispatch = vi.fn(async () =>
+          JSON.stringify({
+            driftClass: ADVISORY_DRIFT_CLASSES.MISSED_COMMITMENT,
+            summary: 'Restored commitment was still forgotten after restart.',
+          }),
+        );
+        const restartNotify = vi.fn();
         const sqlWatchdog2 = new AdvisoryCouncilDriftWatchdog({
-          getSession: (name) => (name === noAdvisorBrain.name ? noAdvisorBrain : undefined),
-          listSessions: () => [noAdvisorBrain, advisor],
+          getSession: (name) => (name === noAdvisorBrain.name ? noAdvisorBrain : name === expiredBrain.name ? expiredBrain : undefined),
+          listSessions: () => [noAdvisorBrain, advisor, expiredBrain, expiredAdvisor],
           isOrgBound: () => false,
-          now: () => 50_000_000 + 60_000,
+          readDigestContext: async () => ({ summary: '', activeRules: '', recentTurns: [] }),
+          dispatchToAdvisor: restartDispatch,
+          notifyBrain: restartNotify,
+          emitTimeline: vi.fn(),
+          broadcastAlert: vi.fn(),
         });
-        const reloaded = sqlWatchdog2.getStateSnapshot(noAdvisorBrain.name);
-        expect(reloaded.pendingCommitments).toHaveLength(1);
-        expect(reloaded.pendingCommitments?.[0]?.snippet).toContain('稍后我会补上测试');
+        expect(sqlWatchdog2.getStateSnapshot('deck_legacy_brain').pendingCommitments).toEqual([]);
+        const restoredCount = sqlWatchdog2.restorePendingCommitmentTimers();
+        expect(restoredCount).toBe(1);
+        expect(sqlWatchdog2.getStateSnapshot(expiredBrain.name).pendingCommitments).toEqual([]);
+        expect(sqlWatchdog2.hasPendingCommitmentTimer(expiredBrain.name)).toBe(false);
+        expect(sqlWatchdog2.hasPendingCommitmentTimer(noAdvisorBrain.name)).toBe(true);
+
+        // Advance past idle deadline with zero new messages -> fires once and prunes.
+        await vi.advanceTimersByTimeAsync(ADVISORY_COMMITMENT_DEFAULTS.commitmentIdleDelayMs + 100);
+        await vi.waitFor(() => expect(restartDispatch).toHaveBeenCalledTimes(1));
+        await vi.waitFor(() => expect(restartNotify).toHaveBeenCalledTimes(1));
+        expect(sqlWatchdog2.getStateSnapshot(noAdvisorBrain.name).pendingCommitments).toEqual([]);
+        expect(sqlWatchdog2.hasPendingCommitmentTimer(noAdvisorBrain.name)).toBe(false);
+
+        // Ensure it does not fire a second time.
+        await vi.advanceTimersByTimeAsync(ADVISORY_DRIFT_DEFAULTS.cooldownMs + 60_000);
+        expect(restartDispatch).toHaveBeenCalledTimes(1);
         sqlWatchdog2.dispose();
       } finally {
         __resetAdvisoryCouncilDriftWatchdogForTests();
@@ -675,6 +732,91 @@ describe('AdvisoryCouncilDriftWatchdog', () => {
         else process.env.IMCODES_HOME = prevHome;
         rmSync(tempHome, { recursive: true, force: true });
       }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('reschedules the single idle timer across human_active, cooldown, pending_alert/ack, and in-flight arrivals without losing or duplicating reminders', async () => {
+    vi.useFakeTimers();
+    try {
+      const t0 = 200_000_000;
+      vi.setSystemTime(t0);
+      const brain = makeBrain();
+      const advisor = makeAdvisor();
+      const stateStore = makeMemoryStateStore();
+      const dispatchToAdvisor = vi.fn(async () =>
+        JSON.stringify({
+          driftClass: ADVISORY_DRIFT_CLASSES.MISSED_COMMITMENT,
+          summary: 'Deferred commitment still pending.',
+        }),
+      );
+      const notifyBrain = vi.fn();
+
+      const wd = new AdvisoryCouncilDriftWatchdog({
+        getSession: (name) => (name === brain.name ? brain : undefined),
+        listSessions: () => [brain, advisor],
+        stateStore,
+        isOrgBound: () => false,
+        readDigestContext: async () => ({ summary: '', activeRules: '', recentTurns: [] }),
+        dispatchToAdvisor,
+        notifyBrain,
+        emitTimeline: vi.fn(),
+        broadcastAlert: vi.fn(),
+      });
+
+      // 1. Human activity at t=5m shifts t=0 promise deadline from t=15m to t=20m.
+      wd.recordSubstantiveTurn(brain.name, { assistantText: '过会儿我再做 X。' });
+      await vi.advanceTimersByTimeAsync(5 * 60_000);
+      wd.recordHumanMessage(brain.name);
+      await vi.advanceTimersByTimeAsync(10 * 60_000); // t=15m
+      expect(dispatchToAdvisor).not.toHaveBeenCalled();
+      expect(wd.hasPendingCommitmentTimer(brain.name)).toBe(true);
+      await vi.advanceTimersByTimeAsync(5 * 60_000 + 100); // t=20m+
+      await vi.waitFor(() => expect(dispatchToAdvisor).toHaveBeenCalledTimes(1));
+      await vi.waitFor(() => expect(notifyBrain).toHaveBeenCalledTimes(1));
+      expect(wd.getStateSnapshot(brain.name).pendingCommitments).toEqual([]);
+
+      // 2. Pending alert blocks a new commitment; acknowledgeAlert resumes it after cooldown.
+      const alertId1 = wd.getStateSnapshot(brain.name).pendingAlertId!;
+      await vi.advanceTimersByTimeAsync(60_000); // 1m after last audit (in 30m cooldown)
+      wd.recordSubstantiveTurn(brain.name, { assistantText: '后续我再补测试。' });
+      expect(wd.hasPendingCommitmentTimer(brain.name)).toBe(false); // paused while pendingAlertId exists
+      wd.acknowledgeAlert(brain.name, alertId1);
+      expect(wd.hasPendingCommitmentTimer(brain.name)).toBe(true); // re-armed for cooldown end
+
+      await vi.advanceTimersByTimeAsync(15 * 60_000); // t=16m after last audit -> still in cooldown
+      expect(dispatchToAdvisor).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(15 * 60_000); // t=31m after last audit -> cooldown ended
+      await vi.waitFor(() => expect(dispatchToAdvisor).toHaveBeenCalledTimes(2));
+      expect(wd.getStateSnapshot(brain.name).pendingCommitments).toEqual([]);
+
+      // 3. Acknowledge second alert, advance past cooldown, verify earlier commitment deadline is NOT pushed back
+      //    and a second commitment arriving while the first is in-flight survives and fires after cooldown.
+      wd.acknowledgeAlert(brain.name, wd.getStateSnapshot(brain.name).pendingAlertId!);
+      await vi.advanceTimersByTimeAsync(ADVISORY_DRIFT_DEFAULTS.cooldownMs + 60_000);
+
+      let releaseFirst!: (v: string) => void;
+      dispatchToAdvisor.mockImplementationOnce(() => new Promise<string>((resolve) => { releaseFirst = resolve; }));
+      wd.recordSubstantiveTurn(brain.name, { assistantText: '稍后我会补上文档。' });
+      await vi.advanceTimersByTimeAsync(14 * 60_000);
+      wd.recordSubstantiveTurn(brain.name, { assistantText: '晚点我再清理临时分支。' });
+      // Fires at t+15m (NOT pushed to t+29m).
+      await vi.advanceTimersByTimeAsync(60_000 + 50);
+      await vi.waitFor(() => expect(dispatchToAdvisor).toHaveBeenCalledTimes(3));
+      // Commitment arriving while in-flight is preserved after first evaluation resolves.
+      wd.recordSubstantiveTurn(brain.name, { assistantText: '过一会儿我去验证灰度指标。' });
+      releaseFirst(ADVISORY_DRIFT_SILENT_OK);
+      await vi.waitFor(() => expect(wd.getStateSnapshot(brain.name).pendingCommitments?.length).toBe(2));
+      expect(wd.hasPendingCommitmentTimer(brain.name)).toBe(true);
+
+      dispatchToAdvisor.mockResolvedValueOnce(ADVISORY_DRIFT_SILENT_OK);
+      await vi.advanceTimersByTimeAsync(ADVISORY_DRIFT_DEFAULTS.cooldownMs + 100);
+      await vi.waitFor(() => expect(dispatchToAdvisor).toHaveBeenCalledTimes(4));
+      expect(wd.getStateSnapshot(brain.name).pendingCommitments).toEqual([]);
+      expect(wd.hasPendingCommitmentTimer(brain.name)).toBe(false);
+
+      wd.dispose();
     } finally {
       vi.useRealTimers();
     }

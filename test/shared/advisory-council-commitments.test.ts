@@ -12,12 +12,21 @@ describe('shared/advisory-council-commitments', () => {
   it('detects Chinese and English verbal deferred commitments', () => {
     const positives = [
       '过段时间我再把这部分迁移脚本补上。',
+      '过会儿我再做 X。',
+      '过一会儿我去处理这个告警。',
+      '过会我再看看日志。',
+      '后续我再补测试。',
+      '后续我会跟进这个单子。',
+      'CI 已经跑完了，过会儿我再合入 dev。',
+      '我已经修好报错了，后续我再补测试。',
+      '昨天说过稍后部署已经完成了，过会儿我再补监控。',
       '稍后我继续处理这个报错。',
       '等 CI 绿了我就合入 dev 并通知你。',
       '等那边构建完成后，我们再补一轮验证。',
       '我得记得晚点检查一下后台日志。',
       'Once the build finishes, I will merge the branch and notify you.',
       'After the tests pass, we will push the release.',
+      'The build is already green, so later I will merge it.',
       'Later I will follow up on that timeout issue.',
       "I'll clean up the temporary staging files in a bit.",
       'I need to remember to check the deployment metrics after rollout.',
@@ -33,6 +42,11 @@ describe('shared/advisory-council-commitments', () => {
   it('ignores ordinary replies, user instructions, fenced code blocks, and blockquotes', () => {
     const negatives = [
       '已完成修复并通过所有单元测试。',
+      '昨天说过稍后我会部署，已经完成了。',
+      '之前承诺过等 CI 绿了我就合入，刚刚已经合并完了。',
+      '后续步骤请看文档。',
+      '后续已完成。',
+      'Yesterday I said I would deploy later, and it is already done.',
       'All unit tests passed and typecheck is green.',
       'Here is the updated helper function for parsing dates.',
       '已修复完成，稍后你可以刷新页面看看。',

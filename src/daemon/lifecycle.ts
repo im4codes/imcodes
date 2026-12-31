@@ -2058,6 +2058,7 @@ export async function startup(): Promise<DaemonContext> {
   });
   taskPairService.setScheduler(taskPairAutomation);
   taskPairAutomation.start();
+  defaultAdvisoryCouncilDriftWatchdog.restorePendingCommitmentTimers();
   if (creds && serverLink) {
     void import('./repo-callback-monitor.js')
       .then(({ startRepoCallbackMonitor }) => {
