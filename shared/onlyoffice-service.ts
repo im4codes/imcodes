@@ -71,13 +71,10 @@ export function resolveOnlyOfficeEffectiveMode(options: {
   isMobile: boolean;
 }): 'view' | 'edit' {
   if (!options.canEdit) return 'view';
-  const normalized = typeof options.requestedMode === 'string'
-    ? options.requestedMode.trim().toLowerCase()
-    : '';
   if (options.isMobile) {
-    return normalized === 'edit' ? 'edit' : 'view';
+    return options.requestedMode === 'edit' ? 'edit' : 'view';
   }
-  return normalized === 'view' ? 'view' : 'edit';
+  return options.requestedMode === 'view' ? 'view' : 'edit';
 }
 
 function normalizeOnlyOfficeTypeToken(value: unknown): string {

@@ -3142,9 +3142,13 @@ describe('Collabora WOPI routes & dual-engine security/rework counterexamples', 
     expect(resolveOnlyOfficeEffectiveMode({ canEdit: false, isMobile: true, requestedMode: 'edit' })).toBe('view');
     expect(resolveOnlyOfficeEffectiveMode({ canEdit: true, isMobile: true })).toBe('view');
     expect(resolveOnlyOfficeEffectiveMode({ canEdit: true, isMobile: true, requestedMode: 'bogus' })).toBe('view');
+    expect(resolveOnlyOfficeEffectiveMode({ canEdit: true, isMobile: true, requestedMode: 'EDIT' })).toBe('view');
+    expect(resolveOnlyOfficeEffectiveMode({ canEdit: true, isMobile: true, requestedMode: ' edit ' })).toBe('view');
     expect(resolveOnlyOfficeEffectiveMode({ canEdit: true, isMobile: true, requestedMode: 'view' })).toBe('view');
     expect(resolveOnlyOfficeEffectiveMode({ canEdit: true, isMobile: true, requestedMode: 'edit' })).toBe('edit');
     expect(resolveOnlyOfficeEffectiveMode({ canEdit: true, isMobile: false })).toBe('edit');
+    expect(resolveOnlyOfficeEffectiveMode({ canEdit: true, isMobile: false, requestedMode: 'VIEW' })).toBe('edit');
+    expect(resolveOnlyOfficeEffectiveMode({ canEdit: true, isMobile: false, requestedMode: ' view ' })).toBe('edit');
     expect(resolveOnlyOfficeEffectiveMode({ canEdit: true, isMobile: false, requestedMode: 'view' })).toBe('view');
 
     // buildCollaboraEditorUrl unconditionally overwrites existing permission=edit on mode=view
@@ -3207,21 +3211,54 @@ describe('Collabora WOPI routes & dual-engine security/rework counterexamples', 
       expect(new URL(mobOmitBody.collaboraUrl).searchParams.getAll('permission')).toEqual(['readonly']);
       expect(editorSessions.size).toBe(0);
 
-      // Cloud doc: mobile=1 with non-edit mode also defaults to view
-      const mobBadRes = await app.request('/api/cloud-docs/cd_mob_def/onlyoffice/config?mobile=1&mode=invalid', {
-        headers: { Authorization: bearer('owner-1') },
-      });
-      expect(mobBadRes.status).toBe(200);
-      expect((await mobBadRes.json() as { mode: string }).mode).toBe('view');
-      expect(editorSessions.size).toBe(0);
+      // Cloud doc: mobile=1 with non-exact mode (invalid, uppercase, whitespace-padded) defaults to view and admits zero edit sessions
+      for (const badMode of ['invalid', 'EDIT', ' edit ']) {
+        const mobBadRes = await app.request(
+          `/api/cloud-docs/cd_mob_def/onlyoffice/config?mobile=1&mode=${encodeURIComponent(badMode)}`,
+          { headers: { Authorization: bearer('owner-1') } },
+        );
+        expect(mobBadRes.status).toBe(200);
+        const mobBadBody = await mobBadRes.json() as { mode: string; collaboraUrl: string };
+        expect(mobBadBody.mode).toBe('view');
+        expect(new URL(mobBadBody.collaboraUrl).searchParams.getAll('permission')).toEqual(['readonly']);
+        expect(editorSessions.size).toBe(0);
+      }
 
-      // Cloud doc: desktop (no mobile param) with omitted mode keeps legacy edit default
+      // Server file route: mobile=1 with non-exact mode also defaults to view; desktop non-exact 'view' preserves legacy edit default
+      for (const badMode of ['EDIT', ' edit ']) {
+        const srvMobBadRes = await app.request(
+          `/api/server/srv-1/onlyoffice/config?path=${encodeURIComponent('/work/spec.docx')}&mobile=1&mode=${encodeURIComponent(badMode)}`,
+          { headers: { Authorization: bearer('owner-1') } },
+        );
+        expect(srvMobBadRes.status).toBe(200);
+        const srvMobBadBody = await srvMobBadRes.json() as { mode: string; collaboraUrl: string };
+        expect(srvMobBadBody.mode).toBe('view');
+        expect(new URL(srvMobBadBody.collaboraUrl).searchParams.getAll('permission')).toEqual(['readonly']);
+      }
+      for (const legacyNonView of ['VIEW', ' view ']) {
+        const srvDeskNonExact = await app.request(
+          `/api/server/srv-1/onlyoffice/config?path=${encodeURIComponent('/work/spec.docx')}&mode=${encodeURIComponent(legacyNonView)}`,
+          { headers: { Authorization: bearer('owner-1') } },
+        );
+        expect(srvDeskNonExact.status).toBe(200);
+        expect((await srvDeskNonExact.json() as { mode: string }).mode).toBe('edit');
+      }
+
+      // Cloud doc: desktop (no mobile param) with omitted or non-exact 'view' keeps legacy edit default
       const deskOmitRes = await app.request('/api/cloud-docs/cd_mob_def/onlyoffice/config', {
         headers: { Authorization: bearer('owner-1') },
       });
       expect(deskOmitRes.status).toBe(200);
       expect((await deskOmitRes.json() as { mode: string }).mode).toBe('edit');
       expect(editorSessions.size).toBe(1);
+      for (const legacyNonView of ['VIEW', ' view ']) {
+        const deskNonExact = await app.request(
+          `/api/cloud-docs/cd_mob_def/onlyoffice/config?mode=${encodeURIComponent(legacyNonView)}`,
+          { headers: { Authorization: bearer('owner-1') } },
+        );
+        expect(deskNonExact.status).toBe(200);
+        expect((await deskNonExact.json() as { mode: string }).mode).toBe('edit');
+      }
 
       // Cloud doc: explicit mobile=1&mode=edit still grants edit to editor
       const mobEditRes = await app.request('/api/cloud-docs/cd_mob_def/onlyoffice/config?mobile=1&mode=edit', {
