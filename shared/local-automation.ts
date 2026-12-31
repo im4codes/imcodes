@@ -138,6 +138,7 @@ export interface LocalAutomationBluetoothConfig {
   cooldownSeconds: number;
   autoUnlockEnabled: boolean;
   requireDeviceUnlocked: boolean;
+  keepAwakeWhileNear: boolean;
   deviceUnlockProofTimeoutMs: number;
   lockActions: LocalAutomationAction[];
   unlockActions: LocalAutomationAction[];
@@ -314,6 +315,7 @@ export interface LocalAutomationProximityStatus {
   nearStreak: number;
   nearThresholdCount: number;
   cooldownRemainingSec: number;
+  keepAwakeActive?: boolean;
   devices: LocalAutomationProximityDeviceStatus[];
   lastEvent?: LocalAutomationProximityLastEvent | null;
 }
@@ -379,6 +381,7 @@ export function createDefaultBluetoothConfig(): LocalAutomationBluetoothConfig {
     cooldownSeconds: LOCAL_AUTOMATION_DEFAULTS.btCooldownSeconds,
     autoUnlockEnabled: false,
     requireDeviceUnlocked: false,
+    keepAwakeWhileNear: false,
     deviceUnlockProofTimeoutMs: LOCAL_AUTOMATION_DEFAULTS.deviceUnlockProofTimeoutMs,
     lockActions: [],
     unlockActions: [],

@@ -193,6 +193,7 @@ function sanitizeProximityStatus(raw: LocalAutomationProximityStatus | null | un
     ...raw,
     bleError: sanitizeTextBound(raw.bleError),
     bleCompanionName: sanitizeTextBound(raw.bleCompanionName, 128),
+    keepAwakeActive: Boolean(raw.keepAwakeActive),
     devices,
     lastEvent,
   };
@@ -853,6 +854,7 @@ export function createPcAppLocalAutomationController(
       ...config,
       bluetooth: {
         ...config.bluetooth,
+        keepAwakeWhileNear: Boolean(config.bluetooth.keepAwakeWhileNear),
         autoUnlockEnabled: currentConfig.bluetooth.autoUnlockEnabled,
       },
       phoneKeywordRules: currentConfig.phoneKeywordRules,

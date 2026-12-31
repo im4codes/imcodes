@@ -8,9 +8,9 @@ use imcodes_local_automation::ble_proof_client::{
     BtleplugProofClient,
 };
 use imcodes_local_automation::bluetooth::{
-    effective_proximity_actions, list_paired_bluetooth_devices, PairedBluetoothDevice,
-    ProximityEvaluation, ProximityEvent, ProximityEventKind, ProximityLastEvent,
-    ProximityStateMachine, ProximityStatus, ProximityUnlockSource,
+    effective_proximity_actions, list_paired_bluetooth_devices, should_keep_awake_while_near,
+    PairedBluetoothDevice, ProximityEvaluation, ProximityEvent, ProximityEventKind,
+    ProximityLastEvent, ProximityStateMachine, ProximityStatus, ProximityUnlockSource,
 };
 use imcodes_local_automation::config::{
     load_config, save_config_atomic, DetectionMode, LocalAutomationConfig, PhoneKeywordRule,
@@ -99,6 +99,34 @@ fn now_epoch_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+fn sync_keep_awake(
+    guard: &mut screen_lock::DesktopKeepAwakeGuard,
+    ev_tx: &mpsc::UnboundedSender<RpcEvent>,
+    cfg: &imcodes_local_automation::config::BluetoothProximityConfig,
+    pc_locked: bool,
+    bt_devices: &[PairedBluetoothDevice],
+    ble_snapshot: &BleCompanionSnapshot,
+    classic_poll_ok: bool,
+) -> bool {
+    let want = should_keep_awake_while_near(
+        cfg,
+        pc_locked,
+        bt_devices,
+        Some(ble_snapshot.as_presence()),
+        classic_poll_ok,
+    );
+    if let Err(err) = guard.set_active(want) {
+        emit_event(
+            ev_tx,
+            RpcEvent::Log {
+                level: "warn".into(),
+                message: format!("keep-awake assertion update failed (want={want}): {err}"),
+            },
+        );
+    }
+    guard.is_active()
 }
 
 fn update_proximity_status(
@@ -409,13 +437,16 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
         },
         ..Default::default()
     };
+    let initial_classic_res = list_paired_bluetooth_devices().await;
+    let mut classic_poll_ok = initial_classic_res.is_ok();
     let mut bt_devices: Vec<PairedBluetoothDevice> = merge_ble_companion_device(
-        list_paired_bluetooth_devices().await.unwrap_or_default(),
+        initial_classic_res.unwrap_or_default(),
         &last_ble_snapshot,
         has_pair_secret,
     );
     let mut phone_devices: Vec<PhoneDeviceInfo> = list_all_phones(&android, &ios).await;
     let mut proximity = ProximityStateMachine::new();
+    let mut keep_awake_guard = screen_lock::DesktopKeepAwakeGuard::new();
     let mut watcher = KeywordWatcherState::new();
     let mut last_bt_poll = Instant::now() - Duration::from_secs(60);
     let mut last_phone_refresh = Instant::now();
@@ -429,7 +460,16 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
     )>();
     let mut active_pair_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut last_proximity_event: Option<ProximityLastEvent> = None;
-    let init_status = proximity.build_status(
+    let init_keep_awake = sync_keep_awake(
+        &mut keep_awake_guard,
+        &ev_tx,
+        &cfg.bluetooth,
+        pc_locked,
+        &bt_devices,
+        &last_ble_snapshot,
+        classic_poll_ok,
+    );
+    let mut init_status = proximity.build_status(
         &cfg.bluetooth,
         &bt_devices,
         pc_locked,
@@ -443,6 +483,7 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
         last_ble_snapshot.peripheral_name.clone(),
         last_proximity_event.clone(),
     );
+    init_status.keep_awake_active = init_keep_awake;
     let mut last_proximity_status: Option<ProximityStatus> = Some(init_status.clone());
     const PHONE_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
     const PC_LOCK_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -485,7 +526,16 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                 };
                 match cmd {
                     RpcCommand::GetState { id } => {
-                        let status = proximity.build_status(
+                        let keep_awake_active = sync_keep_awake(
+                            &mut keep_awake_guard,
+                            &ev_tx,
+                            &cfg.bluetooth,
+                            pc_locked,
+                            &bt_devices,
+                            &last_ble_snapshot,
+                            classic_poll_ok,
+                        );
+                        let mut status = proximity.build_status(
                             &cfg.bluetooth,
                             &bt_devices,
                             pc_locked,
@@ -499,6 +549,7 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                             last_ble_snapshot.peripheral_name.clone(),
                             last_proximity_event.clone(),
                         );
+                        status.keep_awake_active = keep_awake_active;
                         last_proximity_status = Some(status.clone());
                         emit_event(&ev_tx, RpcEvent::StateSnapshot {
                             id,
@@ -514,6 +565,7 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                         match config.validate_and_normalize().and_then(|_| save_config_atomic(&cfg_path, &config)) {
                             Ok(()) => {
                                 let bt_enabled_changed = config.bluetooth.enabled != cfg.bluetooth.enabled;
+                                let keep_awake_turned_on = config.bluetooth.keep_awake_while_near && !cfg.bluetooth.keep_awake_while_near;
                                 cfg = config;
                                 if bt_enabled_changed {
                                     if cfg.bluetooth.enabled {
@@ -526,8 +578,19 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                                         };
                                     }
                                     last_bt_poll = Instant::now() - Duration::from_secs(60);
+                                } else if keep_awake_turned_on && cfg.bluetooth.enabled {
+                                    last_bt_poll = Instant::now() - Duration::from_secs(60);
                                 }
-                                let next_status = proximity.build_status(
+                                let keep_awake_active = sync_keep_awake(
+                                    &mut keep_awake_guard,
+                                    &ev_tx,
+                                    &cfg.bluetooth,
+                                    pc_locked,
+                                    &bt_devices,
+                                    &last_ble_snapshot,
+                                    classic_poll_ok,
+                                );
+                                let mut next_status = proximity.build_status(
                                     &cfg.bluetooth,
                                     &bt_devices,
                                     pc_locked,
@@ -541,6 +604,7 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                                     last_ble_snapshot.peripheral_name.clone(),
                                     last_proximity_event.clone(),
                                 );
+                                next_status.keep_awake_active = keep_awake_active;
                                 update_proximity_status(&ev_tx, &mut last_proximity_status, next_status);
                                 if has_unmatched_enabled_rule(&cfg.phone_keyword_rules, &phone_devices) {
                                     let refreshed = list_all_phones(&android, &ios).await;
@@ -604,7 +668,9 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                     RpcCommand::RefreshDevices { id } => {
                         ble_monitor.reset_pause();
                         // Enumerate Classic Bluetooth first so the BLE snapshot is captured right before merging.
-                        let classic = list_paired_bluetooth_devices().await.unwrap_or_default();
+                        let classic_res = list_paired_bluetooth_devices().await;
+                        classic_poll_ok = classic_res.is_ok();
+                        let classic = classic_res.unwrap_or_default();
                         let verify_timeout = Duration::from_millis(
                             cfg.bluetooth.device_unlock_proof_timeout_ms.clamp(1_000, 10_000),
                         );
@@ -619,7 +685,16 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                         last_ble_snapshot = ble_monitor.last_snapshot(now_epoch_ms());
                         bt_devices = merge_ble_companion_device(classic, &last_ble_snapshot, has_pair_secret);
                         phone_devices = list_all_phones(&android, &ios).await;
-                        let next_status = proximity.build_status(
+                        let keep_awake_active = sync_keep_awake(
+                            &mut keep_awake_guard,
+                            &ev_tx,
+                            &cfg.bluetooth,
+                            pc_locked,
+                            &bt_devices,
+                            &last_ble_snapshot,
+                            classic_poll_ok,
+                        );
+                        let mut next_status = proximity.build_status(
                             &cfg.bluetooth,
                             &bt_devices,
                             pc_locked,
@@ -633,6 +708,7 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                             last_ble_snapshot.peripheral_name.clone(),
                             last_proximity_event.clone(),
                         );
+                        next_status.keep_awake_active = keep_awake_active;
                         update_proximity_status(&ev_tx, &mut last_proximity_status, next_status);
                         emit_event(&ev_tx, RpcEvent::BluetoothDevices { id: id.clone(), devices: bt_devices.clone() });
                         emit_event(&ev_tx, RpcEvent::PhoneDevices { id, devices: phone_devices.clone() });
@@ -647,6 +723,15 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                             };
                             if locked {
                                 proximity.notify_screen_locked();
+                                let _ = sync_keep_awake(
+                                    &mut keep_awake_guard,
+                                    &ev_tx,
+                                    &cfg.bluetooth,
+                                    pc_locked,
+                                    &bt_devices,
+                                    &last_ble_snapshot,
+                                    classic_poll_ok,
+                                );
                                 let results = execute_actions(&cfg.pc_lock_actions, &ctx, &host).await;
                                 if !results.is_empty() {
                                     emit_event(&ev_tx, RpcEvent::ActionResult { id: None, trigger: ctx.trigger, results });
@@ -658,7 +743,16 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                                     emit_event(&ev_tx, RpcEvent::ActionResult { id: None, trigger: ctx.trigger, results });
                                 }
                             }
-                            let next_status = proximity.build_status(
+                            let keep_awake_active = sync_keep_awake(
+                                &mut keep_awake_guard,
+                                &ev_tx,
+                                &cfg.bluetooth,
+                                pc_locked,
+                                &bt_devices,
+                                &last_ble_snapshot,
+                                classic_poll_ok,
+                            );
+                            let mut next_status = proximity.build_status(
                                 &cfg.bluetooth,
                                 &bt_devices,
                                 pc_locked,
@@ -672,6 +766,7 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                                 last_ble_snapshot.peripheral_name.clone(),
                                 last_proximity_event.clone(),
                             );
+                            next_status.keep_awake_active = keep_awake_active;
                             update_proximity_status(&ev_tx, &mut last_proximity_status, next_status);
                         }
                         emit_event(&ev_tx, RpcEvent::Ack { id, ok: true, error: None });
@@ -696,7 +791,7 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                                 ok: unlock_res.ok,
                                 detail: format!("manual_test: {}", unlock_res.detail),
                             });
-                            let next_status = proximity.build_status(
+                            let mut next_status = proximity.build_status(
                                 &cfg.bluetooth,
                                 &bt_devices,
                                 pc_locked,
@@ -710,6 +805,7 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                                 last_ble_snapshot.peripheral_name.clone(),
                                 last_proximity_event.clone(),
                             );
+                            next_status.keep_awake_active = keep_awake_guard.is_active();
                             update_proximity_status(&ev_tx, &mut last_proximity_status, next_status);
                         } else if let Some(lock_res) = results.iter().find(|r| r.action_type == "lock_pc") {
                             last_proximity_event = Some(ProximityLastEvent {
@@ -722,7 +818,7 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                                 ok: lock_res.ok,
                                 detail: format!("manual_test: {}", lock_res.detail),
                             });
-                            let next_status = proximity.build_status(
+                            let mut next_status = proximity.build_status(
                                 &cfg.bluetooth,
                                 &bt_devices,
                                 pc_locked,
@@ -736,6 +832,7 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                                 last_ble_snapshot.peripheral_name.clone(),
                                 last_proximity_event.clone(),
                             );
+                            next_status.keep_awake_active = keep_awake_guard.is_active();
                             update_proximity_status(&ev_tx, &mut last_proximity_status, next_status);
                         }
                         emit_event(&ev_tx, RpcEvent::ActionResult { id, trigger: "manual_test".into(), results });
@@ -864,6 +961,15 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                             };
                             if pc_locked {
                                 proximity.notify_screen_locked();
+                                let _ = sync_keep_awake(
+                                    &mut keep_awake_guard,
+                                    &ev_tx,
+                                    &cfg.bluetooth,
+                                    pc_locked,
+                                    &bt_devices,
+                                    &last_ble_snapshot,
+                                    classic_poll_ok,
+                                );
                                 let results = execute_actions(&cfg.pc_lock_actions, &ctx, &host).await;
                                 if !results.is_empty() {
                                     emit_event(&ev_tx, RpcEvent::ActionResult { id: None, trigger: ctx.trigger, results });
@@ -875,6 +981,31 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                                     emit_event(&ev_tx, RpcEvent::ActionResult { id: None, trigger: ctx.trigger, results });
                                 }
                             }
+                            let keep_awake_active = sync_keep_awake(
+                                &mut keep_awake_guard,
+                                &ev_tx,
+                                &cfg.bluetooth,
+                                pc_locked,
+                                &bt_devices,
+                                &last_ble_snapshot,
+                                classic_poll_ok,
+                            );
+                            let mut next_status = proximity.build_status(
+                                &cfg.bluetooth,
+                                &bt_devices,
+                                pc_locked,
+                                now,
+                                last_ble_snapshot.ble_state.as_str(),
+                                last_ble_snapshot.ble_error.clone(),
+                                last_ble_snapshot.seen,
+                                last_ble_snapshot.rssi,
+                                last_ble_snapshot.last_seen_ms,
+                                last_ble_snapshot.verified,
+                                last_ble_snapshot.peripheral_name.clone(),
+                                last_proximity_event.clone(),
+                            );
+                            next_status.keep_awake_active = keep_awake_active;
+                            update_proximity_status(&ev_tx, &mut last_proximity_status, next_status);
                         }
                     }
                 }
@@ -884,7 +1015,7 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                 if cfg.bluetooth.enabled && now.saturating_duration_since(last_bt_poll) >= Duration::from_millis(cfg.bluetooth.poll_interval_ms) {
                     last_bt_poll = now;
                     let classic_res = list_paired_bluetooth_devices().await;
-                    let classic_poll_ok = classic_res.is_ok();
+                    classic_poll_ok = classic_res.is_ok();
                     let classic = match classic_res {
                         Ok(list) => list,
                         Err(err) => {
@@ -917,7 +1048,12 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                         emit_event(&ev_tx, RpcEvent::BluetoothDevices { id: None, devices: bt_devices.clone() });
                     }
                     let ble_presence = Some(last_ble_snapshot.as_presence());
-                    if let Some(eval_res) = proximity.evaluate_poll(&cfg.bluetooth, &bt_devices, classic_poll_ok, pc_locked, now, ble_presence) {
+                    let user_idle_sec = tokio::task::spawn_blocking(screen_lock::user_idle_seconds)
+                        .await
+                        .ok()
+                        .flatten();
+                    let mut just_locked = false;
+                    if let Some(eval_res) = proximity.evaluate_poll_with_idle(&cfg.bluetooth, &bt_devices, classic_poll_ok, pc_locked, now, ble_presence, user_idle_sec) {
                         let (ev, triggering_bt_id, allow_usb_fast_path, is_ble_unlock) = match eval_res {
                             ProximityEvaluation::Lock => (ProximityEvent::Lock, None, false, false),
                             ProximityEvaluation::Unlock(ProximityUnlockSource::BleCompanion) => {
@@ -1054,13 +1190,25 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                                 ok: failed.is_none(),
                                 detail,
                             });
+                            if ev == ProximityEvent::Lock && failed.is_none() {
+                                just_locked = true;
+                            }
                             emit_event(&ev_tx, RpcEvent::ActionResult { id: None, trigger: trigger.to_string(), results });
                         }
                     }
-                    let next_status = proximity.build_status(
+                    let keep_awake_active = sync_keep_awake(
+                        &mut keep_awake_guard,
+                        &ev_tx,
+                        &cfg.bluetooth,
+                        pc_locked || just_locked,
+                        &bt_devices,
+                        &last_ble_snapshot,
+                        classic_poll_ok,
+                    );
+                    let mut next_status = proximity.build_status(
                         &cfg.bluetooth,
                         &bt_devices,
-                        pc_locked,
+                        pc_locked || just_locked,
                         now,
                         last_ble_snapshot.ble_state.as_str(),
                         last_ble_snapshot.ble_error.clone(),
@@ -1071,7 +1219,22 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                         last_ble_snapshot.peripheral_name.clone(),
                         last_proximity_event.clone(),
                     );
+                    next_status.keep_awake_active = keep_awake_active;
                     update_proximity_status(&ev_tx, &mut last_proximity_status, next_status);
+                } else if !cfg.bluetooth.enabled && keep_awake_guard.is_active() {
+                    let keep_awake_active = sync_keep_awake(
+                        &mut keep_awake_guard,
+                        &ev_tx,
+                        &cfg.bluetooth,
+                        pc_locked,
+                        &bt_devices,
+                        &last_ble_snapshot,
+                        classic_poll_ok,
+                    );
+                    if let Some(mut next_status) = last_proximity_status.clone() {
+                        next_status.keep_awake_active = keep_awake_active;
+                        update_proximity_status(&ev_tx, &mut last_proximity_status, next_status);
+                    }
                 }
 
                 // Periodic phone refresh when at least one keyword rule is enabled.
@@ -1233,6 +1396,10 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
         handle.abort();
         let _ = handle.await;
     }
+    // Release OS keep-awake assertion explicitly before `process::exit(0)`,
+    // which bypasses stack `Drop` destructors.
+    let _ = keep_awake_guard.set_active(false);
+    drop(keep_awake_guard);
     ble_monitor.stop().await;
     ios_raw.shutdown().await;
     drop(host);

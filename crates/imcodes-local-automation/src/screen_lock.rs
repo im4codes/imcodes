@@ -1,4 +1,90 @@
-//! Native desktop screen lock and lock-state detection.
+//! Native desktop screen lock, lock-state/idle detection, and display keep-awake guard.
+
+/// Return seconds since the last local user input event (keyboard/mouse),
+/// or `None` when the platform does not expose idle-time telemetry.
+pub fn user_idle_seconds() -> Option<f64> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::user_idle_seconds()
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        windows::user_idle_seconds()
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        None
+    }
+}
+
+/// RAII guard holding a native OS display-awake assertion while a monitored
+/// phone is nearby and the PC is unlocked. Releases unconditionally on
+/// deactivation and `Drop` without spawning child processes.
+pub struct DesktopKeepAwakeGuard {
+    #[cfg(target_os = "macos")]
+    inner: macos::KeepAwakeAssertion,
+    #[cfg(target_os = "windows")]
+    inner: windows::KeepAwakeThread,
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    active: bool,
+}
+
+impl Default for DesktopKeepAwakeGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DesktopKeepAwakeGuard {
+    pub fn new() -> Self {
+        Self {
+            #[cfg(target_os = "macos")]
+            inner: macos::KeepAwakeAssertion::new(),
+            #[cfg(target_os = "windows")]
+            inner: windows::KeepAwakeThread::new(),
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            active: false,
+        }
+    }
+
+    /// Engage or release the native display-awake assertion idempotently.
+    pub fn set_active(&mut self, active: bool) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.set_active(active)
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            self.inner.set_active(active)
+        }
+
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            self.active = active;
+            Ok(())
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.is_active()
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            self.inner.is_active()
+        }
+
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            self.active
+        }
+    }
+}
 
 /// Lock the local desktop session natively.
 pub fn lock_pc() -> Result<(), String> {
@@ -75,10 +161,29 @@ mod macos {
     type CFStringEncoding = u32;
 
     const K_CF_STRING_ENCODING_UTF8: CFStringEncoding = 0x0800_0100;
+    const K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE: i32 = 0;
+    const K_CG_ANY_INPUT_EVENT_TYPE: u32 = u32::MAX;
+    type IOPMAssertionID = u32;
+    type IOPMAssertionLevel = u32;
+    type IOReturn = i32;
+    const K_IOPM_ASSERTION_LEVEL_ON: IOPMAssertionLevel = 255;
+    const K_IO_RETURN_SUCCESS: IOReturn = 0;
 
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
         fn CGSessionCopyCurrentDictionary() -> CFDictionaryRef;
+        fn CGEventSourceSecondsSinceLastEventType(source_state_id: i32, event_type: u32) -> f64;
+    }
+
+    #[link(name = "IOKit", kind = "framework")]
+    extern "C" {
+        fn IOPMAssertionCreateWithName(
+            assertion_type: CFStringRef,
+            assertion_level: IOPMAssertionLevel,
+            assertion_name: CFStringRef,
+            assertion_id: *mut IOPMAssertionID,
+        ) -> IOReturn;
+        fn IOPMAssertionRelease(assertion_id: IOPMAssertionID) -> IOReturn;
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -158,13 +263,110 @@ mod macos {
             Ok(locked)
         }
     }
+
+    pub fn user_idle_seconds() -> Option<f64> {
+        let secs = unsafe {
+            CGEventSourceSecondsSinceLastEventType(
+                K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION_STATE,
+                K_CG_ANY_INPUT_EVENT_TYPE,
+            )
+        };
+        if secs.is_finite() && secs >= 0.0 {
+            Some(secs)
+        } else {
+            None
+        }
+    }
+
+    pub struct KeepAwakeAssertion {
+        id: Option<IOPMAssertionID>,
+    }
+
+    impl KeepAwakeAssertion {
+        pub fn new() -> Self {
+            Self { id: None }
+        }
+
+        pub fn is_active(&self) -> bool {
+            self.id.is_some()
+        }
+
+        pub fn set_active(&mut self, active: bool) -> Result<(), String> {
+            if active {
+                if self.id.is_some() {
+                    return Ok(());
+                }
+                unsafe {
+                    let assertion_type = CFStringCreateWithCString(
+                        std::ptr::null(),
+                        c"PreventUserIdleDisplaySleep".as_ptr(),
+                        K_CF_STRING_ENCODING_UTF8,
+                    );
+                    if assertion_type.is_null() {
+                        return Err("failed to allocate IOPM assertion type CFString".into());
+                    }
+                    let assertion_name = CFStringCreateWithCString(
+                        std::ptr::null(),
+                        c"IM.codes phone nearby keep-awake".as_ptr(),
+                        K_CF_STRING_ENCODING_UTF8,
+                    );
+                    if assertion_name.is_null() {
+                        CFRelease(assertion_type);
+                        return Err("failed to allocate IOPM assertion name CFString".into());
+                    }
+                    let mut id: IOPMAssertionID = 0;
+                    let ret = IOPMAssertionCreateWithName(
+                        assertion_type,
+                        K_IOPM_ASSERTION_LEVEL_ON,
+                        assertion_name,
+                        &mut id,
+                    );
+                    CFRelease(assertion_name);
+                    CFRelease(assertion_type);
+                    if ret != K_IO_RETURN_SUCCESS {
+                        return Err(format!("IOPMAssertionCreateWithName failed: {ret}"));
+                    }
+                    self.id = Some(id);
+                }
+                Ok(())
+            } else if let Some(id) = self.id.take() {
+                let ret = unsafe { IOPMAssertionRelease(id) };
+                if ret != K_IO_RETURN_SUCCESS {
+                    return Err(format!("IOPMAssertionRelease failed: {ret}"));
+                }
+                Ok(())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl Drop for KeepAwakeAssertion {
+        fn drop(&mut self) {
+            if let Some(id) = self.id.take() {
+                let _ = unsafe { IOPMAssertionRelease(id) };
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
 mod windows {
     use std::ffi::c_void;
+    use std::sync::mpsc;
+    use std::thread::JoinHandle;
 
     const DESKTOP_SWITCHDESKTOP: u32 = 0x0100;
+    const ES_CONTINUOUS: u32 = 0x8000_0000;
+    const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+    const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
+    const ES_KEEP_AWAKE: u32 = ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED;
+
+    #[repr(C)]
+    struct LASTINPUTINFO {
+        cb_size: u32,
+        dw_time: u32,
+    }
 
     #[link(name = "user32")]
     extern "system" {
@@ -172,6 +374,13 @@ mod windows {
         fn OpenInputDesktop(dw_flags: u32, f_inherit: i32, dw_desired_access: u32) -> *mut c_void;
         fn CloseDesktop(h_desktop: *mut c_void) -> i32;
         fn SwitchDesktop(h_desktop: *mut c_void) -> i32;
+        fn GetLastInputInfo(plii: *mut LASTINPUTINFO) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetTickCount() -> u32;
+        fn SetThreadExecutionState(es_flags: u32) -> u32;
     }
 
     pub fn lock_workstation() -> Result<(), String> {
@@ -192,6 +401,104 @@ mod windows {
             let switched = SwitchDesktop(h);
             CloseDesktop(h);
             Ok(switched == 0)
+        }
+    }
+
+    pub fn user_idle_seconds() -> Option<f64> {
+        let mut lii = LASTINPUTINFO {
+            cb_size: std::mem::size_of::<LASTINPUTINFO>() as u32,
+            dw_time: 0,
+        };
+        let ok = unsafe { GetLastInputInfo(&mut lii) };
+        if ok == 0 {
+            return None;
+        }
+        let elapsed_ms = unsafe { GetTickCount() }.wrapping_sub(lii.dw_time);
+        Some(f64::from(elapsed_ms) / 1000.0)
+    }
+
+    /// Owns a dedicated OS thread because `SetThreadExecutionState` is strictly
+    /// per-thread: asserting and clearing always happen on this same thread.
+    pub struct KeepAwakeThread {
+        stop_tx: Option<mpsc::Sender<()>>,
+        join: Option<JoinHandle<Result<(), String>>>,
+    }
+
+    impl KeepAwakeThread {
+        pub fn new() -> Self {
+            Self {
+                stop_tx: None,
+                join: None,
+            }
+        }
+
+        pub fn is_active(&self) -> bool {
+            self.join.is_some()
+        }
+
+        pub fn set_active(&mut self, active: bool) -> Result<(), String> {
+            if active {
+                if self.join.is_some() {
+                    return Ok(());
+                }
+                let (stop_tx, stop_rx) = mpsc::channel::<()>();
+                let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+                let handle = std::thread::Builder::new()
+                    .name("imcodes-keep-awake".into())
+                    .spawn(move || {
+                        let prev = unsafe { SetThreadExecutionState(ES_KEEP_AWAKE) };
+                        if prev == 0 {
+                            let err = "SetThreadExecutionState enable failed".to_string();
+                            let _ = ready_tx.send(Err(err.clone()));
+                            return Err(err);
+                        }
+                        let _ = ready_tx.send(Ok(()));
+                        let _ = stop_rx.recv();
+                        let clear_prev = unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+                        if clear_prev == 0 {
+                            Err("SetThreadExecutionState clear failed".into())
+                        } else {
+                            Ok(())
+                        }
+                    })
+                    .map_err(|e| format!("failed to spawn keep-awake thread: {e}"))?;
+                match ready_rx.recv() {
+                    Ok(Ok(())) => {
+                        self.stop_tx = Some(stop_tx);
+                        self.join = Some(handle);
+                        Ok(())
+                    }
+                    Ok(Err(err)) => {
+                        drop(stop_tx);
+                        let _ = handle.join();
+                        Err(err)
+                    }
+                    Err(_) => {
+                        drop(stop_tx);
+                        let _ = handle.join();
+                        Err("keep-awake thread exited before acknowledging start".into())
+                    }
+                }
+            } else {
+                self.release()
+            }
+        }
+
+        fn release(&mut self) -> Result<(), String> {
+            drop(self.stop_tx.take());
+            if let Some(handle) = self.join.take() {
+                return match handle.join() {
+                    Ok(res) => res,
+                    Err(_) => Err("keep-awake thread panicked".into()),
+                };
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for KeepAwakeThread {
+        fn drop(&mut self) {
+            let _ = self.release();
         }
     }
 }

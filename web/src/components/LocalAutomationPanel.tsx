@@ -29,6 +29,7 @@ import {
   phoneLacksUiText,
 } from './local-automation/PhoneDeviceList.js';
 import { ScanRegionEditor } from './local-automation/ScanRegionEditor.js';
+import { KeepAwakeToggleRow } from './local-automation/KeepAwakeToggleRow.js';
 import {
   enqueueBridgeConfigMutation,
   getSharedConfigMutationState,
@@ -103,7 +104,7 @@ export function LocalAutomationPanel({
   const serverNamesRef = useRef(serverNamesById);
   serverNamesRef.current = serverNamesById;
   const [draftConfig, setDraftConfig] = useState<LocalAutomationConfig>(createDefaultLocalAutomationConfig);
-  const [pendingToggleOverrides, setPendingToggleOverrides] = useState<Partial<Record<'enabled' | 'requireDeviceUnlocked', boolean>>>({});
+  const [pendingToggleOverrides, setPendingToggleOverrides] = useState<Partial<Record<'enabled' | 'requireDeviceUnlocked' | 'keepAwakeWhileNear', boolean>>>({});
   const [editingRule, setEditingRule] = useState<LocalAutomationPhoneKeywordRule | null>(null);
   const [keywordsText, setKeywordsText] = useState('');
   const [excludeText, setExcludeText] = useState('');
@@ -130,7 +131,7 @@ export function LocalAutomationPanel({
     return enqueueBridgeConfigMutation(bridge, task);
   }, [bridge]);
 
-  const clearPendingToggle = useCallback((field: 'enabled' | 'requireDeviceUnlocked', value: boolean) => {
+  const clearPendingToggle = useCallback((field: 'enabled' | 'requireDeviceUnlocked' | 'keepAwakeWhileNear', value: boolean) => {
     if (!mountedRef.current) return;
     setPendingToggleOverrides((prev) => {
       if (prev[field] !== value) return prev;
@@ -198,6 +199,7 @@ export function LocalAutomationPanel({
                 ...prev.bluetooth,
                 enabled: confirmed.bluetooth.enabled,
                 requireDeviceUnlocked: confirmed.bluetooth.requireDeviceUnlocked,
+                keepAwakeWhileNear: Boolean(confirmed.bluetooth.keepAwakeWhileNear),
                 autoUnlockEnabled: confirmed.bluetooth.autoUnlockEnabled,
               },
             }));
@@ -330,7 +332,7 @@ export function LocalAutomationPanel({
   // handleToggleProximityUnlock). Optimistic visual feedback lives in pendingToggleOverrides
   // so queued full Saves never re-write an unconfirmed toggle that fails and rolls back.
   const handlePersistBluetoothToggle = (
-    field: 'enabled' | 'requireDeviceUnlocked',
+    field: 'enabled' | 'requireDeviceUnlocked' | 'keepAwakeWhileNear',
     nextValue: boolean,
   ) => {
     if (!bridge.updateConfig) {
@@ -861,6 +863,13 @@ export function LocalAutomationPanel({
               {t('local_automation.error_threshold_hysteresis')}
             </p>
           )}
+          <KeepAwakeToggleRow
+            disabled={!configReady}
+            checked={pendingToggleOverrides.keepAwakeWhileNear ?? Boolean(bt.keepAwakeWhileNear)}
+            active={Boolean(state?.proximityStatus?.keepAwakeActive)}
+            onChange={(nextValue) => void handlePersistBluetoothToggle('keepAwakeWhileNear', nextValue)}
+            t={t}
+          />
         </div>
 
         <div class="la-readiness-box">

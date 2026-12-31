@@ -17,6 +17,16 @@ pub const BLE_COMPANION_DEVICE_ID: &str = "ble:imcodes-companion";
 /// transient Classic BT Handoff blip cannot trigger a false lock.
 pub const ARM_HEALTHY_CONSECUTIVE_POLLS: u32 = 2;
 
+/// Suppress proximity away-locks while the local human user produced keyboard or
+/// mouse input more recently than this many seconds ago.
+pub const USER_ACTIVE_LOCK_SUPPRESS_SECONDS: f64 = 15.0;
+
+/// Minimum sustained duration for a `signal_lost` condition (`rssi: None` on a
+/// disconnected Classic BT device or missing beacon) before away-lock fires.
+/// Explicit weak RSSI readings (`Some(rssi < lock_threshold_dbm)`) continue to
+/// lock promptly at `consecutive_weak_count`.
+pub const DEFAULT_SIGNAL_LOST_GRACE_SECONDS: u64 = 25;
+
 /// Minimal decoupled view of the paired BLE companion state for `ProximityStateMachine`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BleCompanionPresence {
@@ -136,6 +146,8 @@ pub struct ProximityStatus {
     pub near_streak: u32,
     pub near_threshold_count: u32,
     pub cooldown_remaining_sec: u64,
+    #[serde(default)]
+    pub keep_awake_active: bool,
     pub devices: Vec<ProximityDeviceStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_event: Option<ProximityLastEvent>,
@@ -196,6 +208,7 @@ pub struct ProximityStateMachine {
     has_observed_rssi_by_id: HashMap<String, bool>,
     weak_streak: u32,
     near_streak: u32,
+    signal_lost_since: Option<Instant>,
     last_lock_at: Option<Instant>,
     last_unlock_at: Option<Instant>,
     last_unlocked_at: Option<Instant>,
@@ -215,6 +228,7 @@ impl ProximityStateMachine {
             has_observed_rssi_by_id: HashMap::new(),
             weak_streak: 0,
             near_streak: 0,
+            signal_lost_since: None,
             last_lock_at: None,
             last_unlock_at: None,
             last_unlocked_at: None,
@@ -227,6 +241,7 @@ impl ProximityStateMachine {
         self.healthy_arm_streak = 0;
         self.was_healthy_since_unlock = false;
         self.has_observed_rssi_by_id.clear();
+        self.signal_lost_since = None;
         self.last_unlocked_at = None;
     }
 
@@ -242,6 +257,7 @@ impl ProximityStateMachine {
         self.healthy_arm_streak = 0;
         self.was_healthy_since_unlock = false;
         self.has_observed_rssi_by_id.clear();
+        self.signal_lost_since = None;
         self.last_unlocked_at = Some(now);
     }
 
@@ -287,7 +303,24 @@ impl ProximityStateMachine {
         screen_locked: bool,
         now: Instant,
     ) -> Option<ProximityEvent> {
-        self.evaluate_with_ble(cfg, devices, screen_locked, now, None)
+        self.evaluate_with_idle(cfg, devices, screen_locked, now, None)
+    }
+
+    /// Evaluate one poll snapshot of OS Bluetooth devices with local user idle time
+    /// so active keyboard/mouse use suppresses proximity away-locks.
+    pub fn evaluate_with_idle(
+        &mut self,
+        cfg: &BluetoothProximityConfig,
+        devices: &[PairedBluetoothDevice],
+        screen_locked: bool,
+        now: Instant,
+        user_idle_sec: Option<f64>,
+    ) -> Option<ProximityEvent> {
+        self.evaluate_poll_with_idle(cfg, devices, true, screen_locked, now, None, user_idle_sec)
+            .map(|res| match res {
+                ProximityEvaluation::Lock => ProximityEvent::Lock,
+                ProximityEvaluation::Unlock(_) => ProximityEvent::Unlock,
+            })
     }
 
     /// Evaluate one poll snapshot of OS Bluetooth devices plus an optional verified
@@ -300,7 +333,7 @@ impl ProximityStateMachine {
         now: Instant,
         ble: Option<BleCompanionPresence>,
     ) -> Option<ProximityEvent> {
-        self.evaluate_poll(cfg, devices, true, screen_locked, now, ble)
+        self.evaluate_poll_with_idle(cfg, devices, true, screen_locked, now, ble, None)
             .map(|res| match res {
                 ProximityEvaluation::Lock => ProximityEvent::Lock,
                 ProximityEvaluation::Unlock(_) => ProximityEvent::Unlock,
@@ -318,10 +351,29 @@ impl ProximityStateMachine {
         now: Instant,
         ble: Option<BleCompanionPresence>,
     ) -> Option<ProximityEvaluation> {
+        self.evaluate_poll_with_idle(cfg, devices, classic_poll_ok, screen_locked, now, ble, None)
+    }
+
+    /// Evaluate one poll snapshot with optional local user idle time (`user_idle_sec`).
+    /// Active users (`< USER_ACTIVE_LOCK_SUPPRESS_SECONDS`) never get proximity-locked,
+    /// and `signal_lost` conditions (`rssi: None` on disconnected Classic devices or
+    /// missing BLE beacons) must persist for `DEFAULT_SIGNAL_LOST_GRACE_SECONDS`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_poll_with_idle(
+        &mut self,
+        cfg: &BluetoothProximityConfig,
+        devices: &[PairedBluetoothDevice],
+        classic_poll_ok: bool,
+        screen_locked: bool,
+        now: Instant,
+        ble: Option<BleCompanionPresence>,
+        user_idle_sec: Option<f64>,
+    ) -> Option<ProximityEvaluation> {
         if !cfg.enabled || cfg.unlock_threshold_dbm <= cfg.lock_threshold_dbm {
             self.weak_streak = 0;
             self.near_streak = 0;
             self.healthy_arm_streak = 0;
+            self.signal_lost_since = None;
             return None;
         }
 
@@ -342,6 +394,7 @@ impl ProximityStateMachine {
         if screen_locked {
             self.weak_streak = 0;
             self.healthy_arm_streak = 0;
+            self.signal_lost_since = None;
             if !cfg.auto_unlock_enabled || cfg.unlock_device_ids.is_empty() {
                 self.near_streak = 0;
                 return None;
@@ -382,6 +435,7 @@ impl ProximityStateMachine {
                     self.healthy_arm_streak = 0;
                     self.was_healthy_since_unlock = false;
                     self.has_observed_rssi_by_id.clear();
+                    self.signal_lost_since = None;
                     self.last_unlock_at = Some(now);
                     return Some(ProximityEvaluation::Unlock(source));
                 }
@@ -396,6 +450,7 @@ impl ProximityStateMachine {
         if cfg.lock_device_ids.is_empty() {
             self.weak_streak = 0;
             self.healthy_arm_streak = 0;
+            self.signal_lost_since = None;
             return None;
         }
 
@@ -409,7 +464,8 @@ impl ProximityStateMachine {
             .unwrap_or(false);
 
         let mut healthy_count = 0usize;
-        let mut weak_count = 0usize;
+        let mut explicit_weak_count = 0usize;
+        let mut signal_lost_count = 0usize;
         let mut considered = 0usize;
         for raw_id in &cfg.lock_device_ids {
             let id = raw_id.trim().to_ascii_lowercase();
@@ -427,10 +483,10 @@ impl ProximityStateMachine {
             if id == BLE_COMPANION_DEVICE_ID {
                 if ble_companion_healthy {
                     healthy_count += 1;
-                } else if ble_companion_weak
-                    || (!ble.map(|b| b.seen && b.verified).unwrap_or(false) && cfg.trigger_on_signal_lost)
-                {
-                    weak_count += 1;
+                } else if ble_companion_weak {
+                    explicit_weak_count += 1;
+                } else if !ble.map(|b| b.seen && b.verified).unwrap_or(false) && cfg.trigger_on_signal_lost {
+                    signal_lost_count += 1;
                 }
                 continue;
             }
@@ -440,7 +496,7 @@ impl ProximityStateMachine {
                 if ble_companion_healthy {
                     healthy_count += 1;
                 } else if ble_companion_weak {
-                    weak_count += 1;
+                    explicit_weak_count += 1;
                 }
                 continue;
             }
@@ -461,17 +517,26 @@ impl ProximityStateMachine {
                         cfg.lock_threshold_dbm,
                         cfg.trigger_on_signal_lost,
                     ) {
-                        weak_count += 1;
+                        if dev.rssi.is_some() {
+                            explicit_weak_count += 1;
+                        } else {
+                            signal_lost_count += 1;
+                        }
                     }
                 }
                 None => {
                     if cfg.trigger_on_signal_lost {
-                        weak_count += 1;
+                        signal_lost_count += 1;
                     }
                 }
             }
         }
 
+        let weak_count = explicit_weak_count + signal_lost_count;
+        let explicit_weak_lock_condition = match cfg.lock_mode {
+            BtLockMode::Any => explicit_weak_count > 0,
+            BtLockMode::All => considered > 0 && explicit_weak_count == considered,
+        };
         let lock_condition = match cfg.lock_mode {
             BtLockMode::Any => weak_count > 0,
             BtLockMode::All => considered > 0 && weak_count == considered,
@@ -489,6 +554,7 @@ impl ProximityStateMachine {
 
         if !self.was_healthy_since_unlock {
             self.weak_streak = 0;
+            self.signal_lost_since = None;
             return None;
         }
 
@@ -498,22 +564,43 @@ impl ProximityStateMachine {
             .unwrap_or(true);
         if !cooled_down {
             self.weak_streak = 0;
+            self.signal_lost_since = None;
+            return None;
+        }
+
+        let user_is_active = user_idle_sec
+            .is_some_and(|s| s.is_finite() && s >= 0.0 && s < USER_ACTIVE_LOCK_SUPPRESS_SECONDS);
+        if user_is_active {
+            self.weak_streak = 0;
+            self.signal_lost_since = None;
             return None;
         }
 
         if lock_condition {
             self.weak_streak = self.weak_streak.saturating_add(1);
-            if self.weak_streak >= cfg.consecutive_weak_count.max(1) {
+            let streak_met = self.weak_streak >= cfg.consecutive_weak_count.max(1);
+            let ready_to_lock = if explicit_weak_lock_condition {
+                self.signal_lost_since = None;
+                streak_met
+            } else {
+                let lost_since = *self.signal_lost_since.get_or_insert(now);
+                streak_met
+                    && now.saturating_duration_since(lost_since)
+                        >= Duration::from_secs(DEFAULT_SIGNAL_LOST_GRACE_SECONDS)
+            };
+            if ready_to_lock {
                 self.weak_streak = 0;
                 self.near_streak = 0;
                 self.healthy_arm_streak = 0;
                 self.was_healthy_since_unlock = false;
                 self.has_observed_rssi_by_id.clear();
+                self.signal_lost_since = None;
                 self.last_lock_at = Some(now);
                 return Some(ProximityEvaluation::Lock);
             }
         } else {
             self.weak_streak = 0;
+            self.signal_lost_since = None;
         }
         None
     }
@@ -638,10 +725,59 @@ impl ProximityStateMachine {
             near_streak: self.near_streak,
             near_threshold_count: cfg.consecutive_near_count.max(1),
             cooldown_remaining_sec: self.cooldown_remaining_sec(cfg, pc_locked, now),
+            keep_awake_active: false,
             devices: device_rows,
             last_event,
         }
     }
+}
+
+/// Return `true` iff the native display keep-awake assertion should be held:
+/// Bluetooth proximity and `keep_awake_while_near` are enabled, the PC is unlocked,
+/// and at least one monitored device across `lock_device_ids` union `unlock_device_ids`
+/// is currently present/healthy via Classic Bluetooth or a verified BLE companion beacon.
+pub fn should_keep_awake_while_near(
+    cfg: &BluetoothProximityConfig,
+    pc_locked: bool,
+    devices: &[PairedBluetoothDevice],
+    ble: Option<BleCompanionPresence>,
+    classic_poll_ok: bool,
+) -> bool {
+    if !cfg.enabled || !cfg.keep_awake_while_near || pc_locked {
+        return false;
+    }
+    if cfg.lock_device_ids.is_empty() && cfg.unlock_device_ids.is_empty() {
+        return false;
+    }
+    let paired_by_id: HashMap<String, &PairedBluetoothDevice> = devices
+        .iter()
+        .filter(|d| d.paired)
+        .map(|d| (d.id.trim().to_ascii_lowercase(), d))
+        .collect();
+    let ble_companion_healthy = ble
+        .filter(|b| b.seen && b.verified)
+        .and_then(|b| b.rssi)
+        .map(|rssi| rssi >= cfg.lock_threshold_dbm)
+        .unwrap_or(false);
+    for raw_id in cfg.lock_device_ids.iter().chain(cfg.unlock_device_ids.iter()) {
+        let id = raw_id.trim().to_ascii_lowercase();
+        if id.is_empty() {
+            continue;
+        }
+        let dev_opt = paired_by_id.get(&id).copied();
+        let ble_eligible = device_allows_ble_companion_fallback(&id, dev_opt);
+        if ble_eligible && ble_companion_healthy {
+            return true;
+        }
+        if classic_poll_ok && id != BLE_COMPANION_DEVICE_ID {
+            if let Some(dev) = dev_opt {
+                if is_device_healthy(dev, cfg.lock_threshold_dbm) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn is_device_near(dev: &PairedBluetoothDevice, unlock_threshold_dbm: i32) -> bool {

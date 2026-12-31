@@ -56,9 +56,10 @@ export function enqueueBridgeConfigMutation(
 
 /**
  * Merge independently owned fields (`bluetooth.enabled`, `bluetooth.requireDeviceUnlocked`,
- * `bluetooth.autoUnlockEnabled`, and `phoneKeywordRules`) strictly from the latest confirmed
- * config/state so a queued full Save or Bluetooth toggle never clobbers a rule update or
- * re-writes an unconfirmed optimistic checkbox override that failed and rolled back.
+ * `bluetooth.keepAwakeWhileNear`, `bluetooth.autoUnlockEnabled`, and `phoneKeywordRules`)
+ * strictly from the latest confirmed config/state so a queued full Save or Bluetooth toggle
+ * never clobbers a rule update or re-writes an unconfirmed optimistic checkbox override that
+ * failed and rolled back.
  */
 export function mergeConfirmedBluetoothFields(
   snapshotDraft: LocalAutomationConfig,
@@ -83,6 +84,7 @@ export function mergeConfirmedBluetoothFields(
       ...snapshotDraft.bluetooth,
       enabled: confirmedBt.enabled,
       requireDeviceUnlocked: confirmedBt.requireDeviceUnlocked,
+      keepAwakeWhileNear: Boolean(confirmedBt.keepAwakeWhileNear),
       autoUnlockEnabled: confirmedAutoUnlock,
     },
   };

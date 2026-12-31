@@ -302,13 +302,17 @@ fn proximity_state_machine_enforces_paired_only_allowlists_hysteresis_and_cooldo
         None
     );
 
-    // Now both weak/lost -> requires 2 consecutive polls
+    // Now both weak/lost -> requires consecutive polls AND sustained signal_lost grace (25s).
     assert_eq!(
         sm.evaluate(&cfg, &weak_both, false, t0 + Duration::from_secs(8)),
         None
     );
     assert_eq!(
         sm.evaluate(&cfg, &weak_both, false, t0 + Duration::from_secs(10)),
+        None
+    );
+    assert_eq!(
+        sm.evaluate(&cfg, &weak_both, false, t0 + Duration::from_secs(33)),
         Some(ProximityEvent::Lock)
     );
 
@@ -322,11 +326,11 @@ fn proximity_state_machine_enforces_paired_only_allowlists_hysteresis_and_cooldo
         minor_type: None,
     }];
     assert_eq!(
-        sm.evaluate(&cfg, &lock_dev_near, true, t0 + Duration::from_secs(12)),
+        sm.evaluate(&cfg, &lock_dev_near, true, t0 + Duration::from_secs(37)),
         None
     );
     assert_eq!(
-        sm.evaluate(&cfg, &lock_dev_near, true, t0 + Duration::from_secs(14)),
+        sm.evaluate(&cfg, &lock_dev_near, true, t0 + Duration::from_secs(39)),
         None
     );
 
@@ -340,11 +344,11 @@ fn proximity_state_machine_enforces_paired_only_allowlists_hysteresis_and_cooldo
         minor_type: None,
     }];
     assert_eq!(
-        sm.evaluate(&cfg, &unlock_mid, true, t0 + Duration::from_secs(16)),
+        sm.evaluate(&cfg, &unlock_mid, true, t0 + Duration::from_secs(41)),
         None
     );
     assert_eq!(
-        sm.evaluate(&cfg, &unlock_mid, true, t0 + Duration::from_secs(18)),
+        sm.evaluate(&cfg, &unlock_mid, true, t0 + Duration::from_secs(43)),
         None
     );
 
@@ -358,30 +362,30 @@ fn proximity_state_machine_enforces_paired_only_allowlists_hysteresis_and_cooldo
         minor_type: None,
     }];
     assert_eq!(
-        sm.evaluate(&cfg, &unlock_near, true, t0 + Duration::from_secs(20)),
+        sm.evaluate(&cfg, &unlock_near, true, t0 + Duration::from_secs(45)),
         None
     );
     assert_eq!(
-        sm.evaluate(&cfg, &unlock_near, true, t0 + Duration::from_secs(22)),
+        sm.evaluate(&cfg, &unlock_near, true, t0 + Duration::from_secs(47)),
         Some(ProximityEvent::Unlock)
     );
 
     // Cooldown suppresses immediate repeat unlock
     assert_eq!(
-        sm.evaluate(&cfg, &unlock_near, true, t0 + Duration::from_secs(25)),
+        sm.evaluate(&cfg, &unlock_near, true, t0 + Duration::from_secs(50)),
         None
     );
     assert_eq!(
-        sm.evaluate(&cfg, &unlock_near, true, t0 + Duration::from_secs(27)),
+        sm.evaluate(&cfg, &unlock_near, true, t0 + Duration::from_secs(52)),
         None
     );
     // After 30s cooldown, unlock can fire again
     assert_eq!(
-        sm.evaluate(&cfg, &unlock_near, true, t0 + Duration::from_secs(53)),
+        sm.evaluate(&cfg, &unlock_near, true, t0 + Duration::from_secs(78)),
         None
     );
     assert_eq!(
-        sm.evaluate(&cfg, &unlock_near, true, t0 + Duration::from_secs(55)),
+        sm.evaluate(&cfg, &unlock_near, true, t0 + Duration::from_secs(80)),
         Some(ProximityEvent::Unlock)
     );
 }
@@ -961,7 +965,7 @@ fn macos_disconnected_paired_device_uses_live_rssi_and_rejects_unpaired() {
     assert_eq!(sm.evaluate_poll(&cfg, &connected_no_rssi, true, false, t0 + Duration::from_secs(32), None), None);
     assert!(sm.is_armed_for_lock());
 
-    // Disconnected AND rssi=None reports Lost and locks after 2 polls when trigger_on_signal_lost=true.
+    // Disconnected AND rssi=None reports Lost and locks only after sustained signal_lost grace (25s).
     let disconnected_lost = vec![PairedBluetoothDevice {
         id: "08:c7:b5:41:69:72".into(),
         name: "KOCA's iPhone 16".into(),
@@ -973,8 +977,9 @@ fn macos_disconnected_paired_device_uses_live_rssi_and_rejects_unpaired() {
     let diag_lost = sm.build_status(&cfg, &disconnected_lost, false, t0 + Duration::from_secs(34), "unavailable", None, false, None, None, false, None, None);
     assert_eq!(diag_lost.devices[0].verdict, ProximityDeviceVerdict::Lost);
     assert_eq!(sm.evaluate_poll(&cfg, &disconnected_lost, true, false, t0 + Duration::from_secs(34), None), None);
+    assert_eq!(sm.evaluate_poll(&cfg, &disconnected_lost, true, false, t0 + Duration::from_secs(36), None), None);
     assert_eq!(
-        sm.evaluate_poll(&cfg, &disconnected_lost, true, false, t0 + Duration::from_secs(36), None),
+        sm.evaluate_poll(&cfg, &disconnected_lost, true, false, t0 + Duration::from_secs(59), None),
         Some(ProximityEvaluation::Lock)
     );
 }
