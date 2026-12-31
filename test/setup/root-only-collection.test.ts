@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { globSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -32,76 +32,114 @@ interface RootOnlyGraphResult {
   serverFiles: number;
 }
 
-function rootOnlyRuntimeDependencies(cwd: string, entries: string[]): Promise<RootOnlyGraphResult> {
+interface RootOnlyWorkerOptions {
+  cwd: string;
+  entries: string[];
+  workerArgs?: string[];
+  timeoutMs?: number;
+  forceKillMs?: number;
+  maxStdoutBytes?: number;
+  maxStderrBytes?: number;
+  onChild?: (child: ReturnType<typeof spawn>) => void;
+}
+
+function runRootOnlyWorker(options: RootOnlyWorkerOptions): Promise<RootOnlyGraphResult> {
+  const timeoutMs = options.timeoutMs ?? ROOT_ONLY_WORKER_TIMEOUT_MS;
+  const forceKillMs = options.forceKillMs ?? 2_000;
+  const maxStdoutBytes = options.maxStdoutBytes ?? ROOT_ONLY_MAX_STDOUT_BYTES;
+  const maxStderrBytes = options.maxStderrBytes ?? ROOT_ONLY_MAX_STDERR_BYTES;
+  const workerArgs = options.workerArgs ?? ['--max-old-space-size=1024', '--import', 'tsx', ROOT_ONLY_WORKER_PATH];
+
   return new Promise((resolvePromise, rejectPromise) => {
-    const child = spawn(
-      process.execPath,
-      ['--max-old-space-size=1024', '--import', 'tsx', ROOT_ONLY_WORKER_PATH],
-      { cwd, stdio: ['pipe', 'pipe', 'pipe'] },
-    );
+    const child = spawn(process.execPath, workerArgs, {
+      cwd: options.cwd,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    options.onChild?.(child);
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
     let stdoutBytes = 0;
     let stderrBytes = 0;
     let settled = false;
-    let timedOut = false;
+    let pendingError: Error | undefined;
     let forceKillTimer: ReturnType<typeof setTimeout> | undefined;
 
     const cleanupTimers = () => {
       clearTimeout(timeoutTimer);
-      if (forceKillTimer) clearTimeout(forceKillTimer);
+      if (forceKillTimer) {
+        clearTimeout(forceKillTimer);
+        forceKillTimer = undefined;
+      }
     };
     const terminateChild = () => {
       if (child.exitCode !== null || child.signalCode !== null) return;
       child.kill('SIGTERM');
-      forceKillTimer = setTimeout(() => {
-        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
-      }, 2_000);
-      forceKillTimer.unref?.();
+      if (!forceKillTimer) {
+        forceKillTimer = setTimeout(() => {
+          forceKillTimer = undefined;
+          if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+        }, forceKillMs);
+        forceKillTimer.unref?.();
+      }
     };
-    const fail = (error: Error) => {
+    const settleReject = (error: Error) => {
       if (settled) return;
       settled = true;
       cleanupTimers();
-      terminateChild();
       rejectPromise(error);
+    };
+    const recordFailureAndTerminate = (error: Error) => {
+      if (!pendingError) pendingError = error;
+      terminateChild();
     };
 
     const timeoutTimer = setTimeout(() => {
-      timedOut = true;
       const stderrText = Buffer.concat(stderrChunks).toString('utf8').trim();
-      fail(new Error(
-        `root-only-runtime-import-worker timed out after ${ROOT_ONLY_WORKER_TIMEOUT_MS}ms`
+      recordFailureAndTerminate(new Error(
+        `root-only-runtime-import-worker timed out after ${timeoutMs}ms`
         + (stderrText ? `\nstderr:\n${stderrText}` : ''),
       ));
-    }, ROOT_ONLY_WORKER_TIMEOUT_MS);
+    }, timeoutMs);
     timeoutTimer.unref?.();
 
-    child.stdout.on('data', (chunk: Buffer) => {
+    child.stdout?.on('data', (chunk: Buffer) => {
       stdoutBytes += chunk.length;
-      if (stdoutBytes > ROOT_ONLY_MAX_STDOUT_BYTES) {
-        fail(new Error(`root-only-runtime-import-worker stdout exceeded ${ROOT_ONLY_MAX_STDOUT_BYTES} bytes`));
+      if (stdoutBytes > maxStdoutBytes) {
+        recordFailureAndTerminate(new Error(
+          `root-only-runtime-import-worker stdout exceeded ${maxStdoutBytes} bytes`,
+        ));
         return;
       }
       stdoutChunks.push(chunk);
     });
-    child.stderr.on('data', (chunk: Buffer) => {
-      if (stderrBytes >= ROOT_ONLY_MAX_STDERR_BYTES) return;
-      const slice = chunk.subarray(0, ROOT_ONLY_MAX_STDERR_BYTES - stderrBytes);
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (stderrBytes >= maxStderrBytes) return;
+      const slice = chunk.subarray(0, maxStderrBytes - stderrBytes);
       stderrBytes += slice.length;
       stderrChunks.push(slice);
     });
-    child.stdin.on('error', () => {
+    child.stdin?.on('error', () => {
       // Ignore EPIPE when the child exits before stdin finishes flushing.
     });
-    child.on('error', (err) => fail(err));
+    child.on('error', (err) => {
+      if (!pendingError) pendingError = err;
+      // When spawn fails before creating a process, `close` may never fire with exit state.
+      if (child.pid === undefined) {
+        settleReject(pendingError);
+        return;
+      }
+      terminateChild();
+    });
     child.on('close', (code, signal) => {
-      if (settled) return;
       cleanupTimers();
+      if (settled) return;
+      if (pendingError) {
+        settleReject(pendingError);
+        return;
+      }
       const stderrText = Buffer.concat(stderrChunks).toString('utf8').trim();
-      if (timedOut || code !== 0) {
-        settled = true;
-        rejectPromise(new Error(
+      if (code !== 0) {
+        settleReject(new Error(
           `root-only-runtime-import-worker exited with code=${String(code)} signal=${String(signal)}`
           + (stderrText ? `\nstderr:\n${stderrText}` : ''),
         ));
@@ -112,16 +150,19 @@ function rootOnlyRuntimeDependencies(cwd: string, entries: string[]): Promise<Ro
         settled = true;
         resolvePromise(parsed);
       } catch (err) {
-        settled = true;
-        rejectPromise(new Error(
+        settleReject(new Error(
           `Failed to parse root-only-runtime-import-worker output: ${(err as Error).message}`
           + (stderrText ? `\nstderr:\n${stderrText}` : ''),
         ));
       }
     });
 
-    child.stdin.end(JSON.stringify({ root: cwd, entries }));
+    child.stdin?.end(JSON.stringify({ root: options.cwd, entries: options.entries }));
   });
+}
+
+function rootOnlyRuntimeDependencies(cwd: string, entries: string[]): Promise<RootOnlyGraphResult> {
+  return runRootOnlyWorker({ cwd, entries });
 }
 
 describe('root-only daemon collection boundary', () => {
@@ -195,4 +236,61 @@ describe('root-only daemon collection boundary', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('waits for child exit and clears all timers on timeout and stdout overflow', async () => {
+    const activeTimers = new Set<ReturnType<typeof setTimeout>>();
+    const realSetTimeout = globalThis.setTimeout;
+    const realClearTimeout = globalThis.clearTimeout;
+    const setSpy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: Parameters<typeof setTimeout>[0], ms?: number, ...args: unknown[]) => {
+      const handle = realSetTimeout(fn, ms, ...(args as []));
+      activeTimers.add(handle);
+      return handle;
+    }) as typeof setTimeout);
+    const clearSpy = vi.spyOn(globalThis, 'clearTimeout').mockImplementation(((handle: ReturnType<typeof setTimeout>) => {
+      activeTimers.delete(handle);
+      return realClearTimeout(handle);
+    }) as typeof clearTimeout);
+    try {
+      // 1) Timeout waits for SIGTERM exit and clears both timeout + SIGKILL timers.
+      let timeoutChild: ReturnType<typeof spawn> | undefined;
+      let timeoutClosed = false;
+      await expect(runRootOnlyWorker({
+        cwd: root,
+        entries: [],
+        workerArgs: ['-e', 'setInterval(() => {}, 1000);'],
+        timeoutMs: 150,
+        forceKillMs: 2_000,
+        onChild: (child) => {
+          timeoutChild = child;
+          child.once('close', () => { timeoutClosed = true; });
+        },
+      })).rejects.toThrow('timed out after 150ms');
+      expect(timeoutClosed).toBe(true);
+      expect(timeoutChild?.exitCode !== null || timeoutChild?.signalCode !== null).toBe(true);
+      expect(activeTimers.size).toBe(0);
+
+      // 2) Stdout overflow waits for child exit and clears all timers.
+      let overflowChild: ReturnType<typeof spawn> | undefined;
+      let overflowClosed = false;
+      await expect(runRootOnlyWorker({
+        cwd: root,
+        entries: [],
+        workerArgs: ['-e', 'process.stdout.write("x".repeat(4096)); setInterval(() => {}, 1000);'],
+        timeoutMs: 5_000,
+        forceKillMs: 2_000,
+        maxStdoutBytes: 128,
+        onChild: (child) => {
+          overflowChild = child;
+          child.once('close', () => { overflowClosed = true; });
+        },
+      })).rejects.toThrow('stdout exceeded 128 bytes');
+      expect(overflowClosed).toBe(true);
+      expect(overflowChild?.exitCode !== null || overflowChild?.signalCode !== null).toBe(true);
+      expect(activeTimers.size).toBe(0);
+    } finally {
+      for (const handle of activeTimers) realClearTimeout(handle);
+      setSpy.mockRestore();
+      clearSpy.mockRestore();
+    }
+  }, 15_000);
 });
