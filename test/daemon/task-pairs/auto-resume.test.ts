@@ -350,11 +350,86 @@ describe('pair_pause timed auto-resume', () => {
     expect(readPairScheduling(projected)?.autoResumeAt).toBe(paused.autoResumeAt);
   });
 
+  it('clears expired manual pause and arms next timer even while another pair delivery is in flight', async () => {
+    const e2 = 'deck_e2e_autoresume_exec2';
+    const a2 = 'deck_e2e_autoresume_aud2';
+    const e3 = 'deck_e2e_autoresume_exec3';
+    const a3 = 'deck_e2e_autoresume_aud3';
+    const ts = Date.now();
+    for (const [name, role] of [[e2, 'w3'], [a2, 'w4'], [e3, 'w5'], [a3, 'w6']]) {
+      upsertSession({
+        name,
+        role,
+        projectName: P,
+        projectDir: process.env.HOME!,
+        agentType: 'codex-sdk',
+        state: 'idle',
+        restarts: 0,
+        restartTimestamps: [],
+        createdAt: ts,
+        updatedAt: ts,
+      } as SessionRecord);
+    }
+
+    let releaseBlockedDelivery!: () => void;
+    let deliveryEntered!: () => void;
+    const blockedPromise = new Promise<void>((resolve) => {
+      releaseBlockedDelivery = resolve;
+    });
+    const enteredPromise = new Promise<void>((resolve) => {
+      deliveryEntered = resolve;
+    });
+    setTaskPairDeliveryDepsForTests({
+      send: async (target, text, id) => {
+        if (id.includes('t-blocked')) {
+          deliveryEntered();
+          await blockedPromise;
+        }
+        messages.push({ target, text, id });
+      },
+    });
+
+    try {
+      save('t-blocked');
+      putTaskPairFixture(getTaskPairStore(), P, { ...state('t-1s'), executor: e2, auditor: a2 });
+      putTaskPairFixture(getTaskPairStore(), P, { ...state('t-5s'), executor: e3, auditor: a3 });
+
+      automation.start(60 * 60_000);
+      // Hang reconciliation inside t-blocked's resume delivery.
+      pausePair(P, 't-blocked', B, 'manual', [], 'blocked');
+      resumePair(P, 't-blocked', B);
+      await enteredPromise;
+
+      // Schedule a 1s and a 5s manual pause while t-blocked's delivery is still pending.
+      pausePair(P, 't-1s', B, 'manual', [], 'expires in 1s', 1);
+      pausePair(P, 't-5s', B, 'manual', [], 'expires in 5s', 5);
+
+      // At t=1s, t-1s MUST clear manual & autoResumeAt even though t-blocked's delivery has NOT finished!
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(get('t-1s').scheduling?.manual).toBe(false);
+      expect(get('t-1s').scheduling?.autoResumeAt).toBeUndefined();
+      expect(get('t-5s').scheduling?.manual).toBe(true);
+
+      // At t=5s, t-5s MUST also clear even while t-blocked is STILL hung (timer re-armed synchronously).
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(get('t-5s').scheduling?.manual).toBe(false);
+      expect(get('t-5s').scheduling?.autoResumeAt).toBeUndefined();
+
+      // Release blocked delivery; all three pairs finish resuming cleanly.
+      releaseBlockedDelivery();
+      await flushAsync();
+      expect(resumeMessages().some((m) => m.id.includes('t-blocked'))).toBe(true);
+      expect(resumeMessages().some((m) => m.id.includes('t-1s'))).toBe(true);
+      expect(resumeMessages().some((m) => m.id.includes('t-5s'))).toBe(true);
+    } finally {
+      releaseBlockedDelivery();
+      for (const id of [e2, a2, e3, a3]) removeSession(id);
+    }
+  });
+
   it('exposes clear autoResumeSeconds docs and validates wire input via real MCP', async () => {
     const contract = MEMORY_MCP_TOOL_CONTRACTS[MEMORY_MCP_TOOL_NAMES.PAIR_PAUSE];
-    expect(contract.description).toContain('autoResumeSeconds');
-    expect(contract.description).toContain('0=off');
-    expect(contract.description).toContain('180');
+    expect(contract.description).toContain('Pause pair');
     const prop = (contract.inputSchema.properties as Record<string, Record<string, unknown>>).autoResumeSeconds;
     expect(prop).toMatchObject({
       type: 'integer',
@@ -362,6 +437,7 @@ describe('pair_pause timed auto-resume', () => {
       maximum: TASK_PAIR_MAX_AUTO_RESUME_SECONDS,
       default: 0,
     });
+    expect(String(prop.description)).toContain('Manual');
     expect(String(prop.description)).toContain('0=');
     expect(String(prop.description)).toContain('180');
 
@@ -383,6 +459,30 @@ describe('pair_pause timed auto-resume', () => {
     await Promise.all([client.connect(ct), server.connect(st)]);
     try {
       await client.callTool({ name: MCP_TOOL_DISCOVERY_NAME, arguments: { query: MEMORY_MCP_TOOL_NAMES.PAIR_PAUSE } });
+      // Verify the LIVE registered MCP tools/list schema exposes default: 0, optional, and manual-only docs.
+      const toolsList = await client.listTools();
+      const livePairPause = toolsList.tools.find((t) => t.name === MEMORY_MCP_TOOL_NAMES.PAIR_PAUSE);
+      expect(livePairPause).toBeDefined();
+      expect(livePairPause!.inputSchema.required ?? []).not.toContain('autoResumeSeconds');
+      const liveProp = (livePairPause!.inputSchema.properties as Record<string, Record<string, unknown>>).autoResumeSeconds;
+      expect(liveProp).toMatchObject({
+        type: 'integer',
+        minimum: 0,
+        maximum: TASK_PAIR_MAX_AUTO_RESUME_SECONDS,
+        default: 0,
+      });
+      expect(String(liveProp.description)).toMatch(/manual/i);
+      expect(String(liveProp.description)).toContain('0=off');
+      expect(String(liveProp.description)).toContain('180');
+
+      const omitted = await client.callTool({
+        name: MEMORY_MCP_TOOL_NAMES.PAIR_PAUSE,
+        arguments: { taskId: 't-mcp', mode: 'manual', note: 'omit timer' },
+      });
+      const parsedOmitted = JSON.parse((omitted.content as Array<{ text: string }>)[0]!.text);
+      expect(parsedOmitted.status).toBe('ok');
+      expect(parsedOmitted.scheduling?.autoResumeAt).toBeUndefined();
+
       const ok = await client.callTool({
         name: MEMORY_MCP_TOOL_NAMES.PAIR_PAUSE,
         arguments: { taskId: 't-mcp', mode: 'manual', autoResumeSeconds: 180, note: 'wait 3m' },

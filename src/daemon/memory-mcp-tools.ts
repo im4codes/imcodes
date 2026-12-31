@@ -9755,7 +9755,7 @@ const schemas = {
     taskIds: z.array(z.string().trim().min(1)).min(1).max(2).optional(),
     limit: z.number().int().min(1).max(40).optional(),
   }).strict(),
-  [MEMORY_MCP_TOOL_NAMES.PAIR_PAUSE]: z.object({ taskId: z.string().min(1), mode: z.enum(TASK_PAIR_PAUSE_MODES).optional(), dependsOn: z.array(z.string().min(1)).max(TASK_PAIR_MAX_DEPENDENCIES).optional(), note: z.string().max(2000).optional(), autoResumeSeconds: z.number().int().min(0).max(TASK_PAIR_MAX_AUTO_RESUME_SECONDS).describe('0=off, 180=180s').optional() }),
+  [MEMORY_MCP_TOOL_NAMES.PAIR_PAUSE]: z.object({ taskId: z.string().min(1), mode: z.enum(TASK_PAIR_PAUSE_MODES).optional(), dependsOn: z.array(z.string().min(1)).max(TASK_PAIR_MAX_DEPENDENCIES).optional(), note: z.string().max(2000).optional(), autoResumeSeconds: z.number().int().min(0).max(TASK_PAIR_MAX_AUTO_RESUME_SECONDS).default(TASK_PAIR_AUTO_RESUME_SECONDS_DEFAULT).optional().describe('Manual pause s: 0=off, 180=180s') }),
   [MEMORY_MCP_TOOL_NAMES.PAIR_RESUME]: z.object({ taskId: z.string().min(1) }),
   [MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]: z.object({
     dependsOn: z.array(z.string().min(1)).max(TASK_PAIR_MAX_DEPENDENCIES).optional(),

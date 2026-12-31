@@ -336,11 +336,17 @@ export class TaskPairAutomation implements TaskPairScheduler {
   #suspensionRefresh?: Promise<void>;
   #suspensionRefreshAgain = false;
   #suspensionStopped = false;
+  #processingAutoResumes = false;
   async waitForSuspensionIdle(): Promise<void> { await this.#suspensionRefresh; }
 
   /** Durable/event-driven dependency reconciliation. Never calls a model merely to check a dependency. */
   reconcileSuspensions(): Promise<void> {
     if (this.#suspensionStopped) return Promise.resolve();
+    if (this.#processingAutoResumes) {
+      if (this.#suspensionRefresh) this.#suspensionRefreshAgain = true;
+      return this.#suspensionRefresh ?? Promise.resolve();
+    }
+    this.#processAutoResumesSync();
     if (this.#suspensionRefresh) { this.#suspensionRefreshAgain = true; return this.#suspensionRefresh; }
     const run = async () => {
       do {
@@ -430,48 +436,68 @@ export class TaskPairAutomation implements TaskPairScheduler {
     this.#autoResumeTimer.unref?.();
   }
 
-  async #reconcileSuspensionsOnce(): Promise<void> {
+  /**
+   * Synchronously clear expired manual-pause timers and arm the next single-shot timer.
+   * Never awaits delivery, dependency base resolution, or queue admission so an in-flight
+   * async reconciliation pass for another pair cannot delay an expired pause or timer arming.
+   */
+  #processAutoResumesSync(): boolean {
+    if (this.#suspensionStopped || this.#processingAutoResumes) return false;
+    this.#processingAutoResumes = true;
     const store = getTaskPairStore();
-    const queues = new Set<string>();
+    let changed = false;
     let earliestAutoResumeAt: number | undefined;
     try {
       for (const original of store.listActivePairsShared()) {
-        if (this.#suspensionStopped) return;
-        this.#healStaleCapacityFlags(original.project, original.state.taskId);
-        if (!original.state.scheduling) continue;
-        let stored = store.getPair(original.project, original.state.taskId) ?? original;
-        let s = stored.state.scheduling;
-        if (!s) continue;
-        if (s.manual && typeof s.autoResumeAt === 'number' && Number.isFinite(s.autoResumeAt)) {
-          const now = this.#now();
-          if (now >= s.autoResumeAt) {
-            const next: TaskPairScheduling = {
-              ...s,
-              epoch: s.epoch + 1,
-              manual: false,
-              autoResumeAt: undefined,
-              resumePending: s.dependsOn.length === 0,
-              admitted: false,
-              since: now,
-              ...(s.dependsOn.length === 0 ? { note: undefined } : {}),
-            };
-            const saved = store.patchScheduling(stored.project, stored.state.taskId, s, next, now);
-            if (!saved) continue;
-            stored = saved;
-            s = next;
-            emitSchedulingTimelineEvent(saved, {
-              writer: 'daemon',
-              role: 'daemon',
-              verb: 'RESUME',
-              eventId: `auto-resume:${saved.state.taskId}:${next.epoch}`,
-            });
-          } else {
-            earliestAutoResumeAt = earliestAutoResumeAt === undefined
-              ? s.autoResumeAt
-              : Math.min(earliestAutoResumeAt, s.autoResumeAt);
-          }
+        if (this.#suspensionStopped) break;
+        const s = original.state.scheduling;
+        if (!s || !s.manual || typeof s.autoResumeAt !== 'number' || !Number.isFinite(s.autoResumeAt)) continue;
+        const now = this.#now();
+        if (now >= s.autoResumeAt) {
+          const next: TaskPairScheduling = {
+            ...s,
+            epoch: s.epoch + 1,
+            manual: false,
+            autoResumeAt: undefined,
+            resumePending: s.dependsOn.length === 0,
+            admitted: false,
+            since: now,
+            ...(s.dependsOn.length === 0 ? { note: undefined } : {}),
+          };
+          const saved = store.patchScheduling(original.project, original.state.taskId, s, next, now);
+          if (!saved) continue;
+          changed = true;
+          emitSchedulingTimelineEvent(saved, {
+            writer: 'daemon',
+            role: 'daemon',
+            verb: 'RESUME',
+            eventId: `auto-resume:${saved.state.taskId}:${next.epoch}`,
+          });
+        } else {
+          earliestAutoResumeAt = earliestAutoResumeAt === undefined
+            ? s.autoResumeAt
+            : Math.min(earliestAutoResumeAt, s.autoResumeAt);
         }
-        if (s.dependsOn.length) {
+      }
+    } finally {
+      this.#processingAutoResumes = false;
+      this.#syncAutoResumeTimer(earliestAutoResumeAt);
+    }
+    return changed;
+  }
+
+  async #reconcileSuspensionsOnce(): Promise<void> {
+    this.#processAutoResumesSync();
+    const store = getTaskPairStore();
+    const queues = new Set<string>();
+    for (const original of store.listActivePairsShared()) {
+      if (this.#suspensionStopped) return;
+      this.#healStaleCapacityFlags(original.project, original.state.taskId);
+      if (!original.state.scheduling) continue;
+      let stored = store.getPair(original.project, original.state.taskId) ?? original;
+      let s = stored.state.scheduling;
+      if (!s) continue;
+      if (s.dependsOn.length) {
         const deps = s.dependsOn.map((id) => store.getPair(stored.project, id));
         if (deps.some((dep) => !dep || dep.state.status === 'cancelled')) {
           if (!s.failureNotified) {
@@ -567,10 +593,7 @@ export class TaskPairAutomation implements TaskPairScheduler {
         phaseStartedAt: now, stageStallPromptAt: undefined, stageStallEscalatedAt: undefined,
         silenceExecutor: 0, silenceAuditor: 0, bothIdleNudgedAt: undefined, bothIdleNudgeCount: 0,
       });
-        queues.add(`${saved.project}\0${saved.state.brain}`);
-      }
-    } finally {
-      this.#syncAutoResumeTimer(earliestAutoResumeAt);
+      queues.add(`${saved.project}\0${saved.state.brain}`);
     }
     for (const key of queues) { const [project, brain] = key.split('\0'); if (project && brain) await this.runQueue(project, brain); }
   }

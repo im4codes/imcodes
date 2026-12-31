@@ -3577,7 +3577,7 @@
     },
     {
       "name": "pair_pause",
-      "description": "Pause pair; autoResumeSeconds 0=off, 180=180s.",
+      "description": "Pause pair (manual/deps).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -3605,10 +3605,11 @@
             "maxLength": 2000
           },
           "autoResumeSeconds": {
+            "description": "Manual pause s: 0=off, 180=180s",
+            "default": 0,
             "type": "integer",
             "minimum": 0,
-            "maximum": 2592000,
-            "description": "0=off, 180=180s"
+            "maximum": 2592000
           }
         },
         "required": [
