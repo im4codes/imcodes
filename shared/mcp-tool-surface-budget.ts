@@ -102,9 +102,16 @@ export const MCP_INJECTED_EXECUTION_BLOCK = Object.freeze({ taskSupport: 'forbid
 // brings the full stdio surface across all groups to 101,688 raw / 88,416 authored
 // bytes (static_full catalog 99,540 raw / 86,356 authored; dynamic bootstrap unchanged
 // at 34,797 <= 35,000). Authored and bootstrap ceilings remain unchanged.
-export const MCP_TOOL_SURFACE_AUTHORED_BUDGET_BYTES = 88_500;
-// Raw = authored + the MCP SDK framing (within 101,700 bytes across all groups).
-export const MCP_TOOL_SURFACE_RAW_BUDGET_BYTES = 101_700;
+// Adding the 4 on-demand personal mobile assistant tools
+// (`mobile_assistant_status`, `mobile_location_get`, `mobile_alarm_manage`,
+// `mobile_calendar_manage` in `group:mobile-assistant`) adds ~2.96 KiB raw /
+// ~2.59 KiB authored to the full surface while leaving the dynamic bootstrap
+// ceiling unchanged at 35,000 (measured 34,848 <= 35,000; static_full 102,496
+// raw / 88,948 authored; full stdio across all groups within 104,800 raw /
+// 91,200 authored).
+export const MCP_TOOL_SURFACE_AUTHORED_BUDGET_BYTES = 91_200;
+// Raw = authored + the MCP SDK framing (within 104,800 bytes across all groups).
+export const MCP_TOOL_SURFACE_RAW_BUDGET_BYTES = 104_800;
 /**
  * Default model-visible surface: one discovery tool plus the stable minimal
  * delegation, supervision-task, basic-memory/source-expansion, scheduling,

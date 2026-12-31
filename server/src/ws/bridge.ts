@@ -26086,6 +26086,28 @@ export class WsBridge {
     return sent;
   }
 
+  /**
+   * Broadcast a payload strictly to live mobile WebSockets owned by `userId`.
+   */
+  static broadcastToUserMobileSockets(
+    userId: string,
+    payload: Record<string, unknown>,
+    bridges: Iterable<WsBridge> = WsBridge.getAll().values(),
+  ): number {
+    const cleanUserId = typeof userId === 'string' ? userId.trim() : '';
+    if (!cleanUserId) return 0;
+    const serialized = JSON.stringify(payload);
+    let sent = 0;
+    for (const bridge of bridges) {
+      for (const ws of bridge.mobileSockets) {
+        if (bridge.browserUserIds.get(ws) !== cleanUserId) continue;
+        if (ws.readyState !== WebSocket.OPEN) continue;
+        if (safeSend(ws, serialized)) sent += 1;
+      }
+    }
+    return sent;
+  }
+
   static broadcastToServerDaemons(
     serverIds: Iterable<string>,
     event: string,

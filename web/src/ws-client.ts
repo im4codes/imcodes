@@ -11,6 +11,12 @@ import {
   requestExternalRelayWsTicket,
 } from './multi-relay.js';
 import { USER_PREF_CHANGED_WS_TYPE, type UserPrefChangedWsMessage } from '@shared/non-developer-mode.js';
+import {
+  MOBILE_ASSISTANT_WS_MSG,
+  isMobileAssistantCommandPendingWsMessage,
+  type MobileAssistantCommandPendingWsMessage,
+} from '@shared/mobile-assistant.js';
+import { handleMobileAssistantPendingWsMessage } from './mobile-assistant-bridge.js';
 import { SUBSESSION_PIN_WIRE_MSG } from '@shared/subsession-pin.js';
 import type { TimelineEvent } from '../../src/shared/timeline/types.js';
 import { markPerfFrame } from './perf-render-debug.js';
@@ -437,6 +443,7 @@ export type ServerMessage =
   | { type: typeof MEMORY_WS.OBSERVATION_PROMOTE_RESPONSE; requestId?: string; success: boolean; audit?: Record<string, unknown>; error?: string; errorCode?: MemoryManagementErrorCode }
   | { type: 'share.role_changed'; reason?: string; effectiveRole: ShareRole; target: ShareTarget }
   | MemoryMcpStatusResponseMessage
+  | MobileAssistantCommandPendingWsMessage
   | MachineTerminalDaemonMessage;
 
 export type MachineTerminalEventHandler = (msg: MachineTerminalDaemonMessage) => void;
@@ -3756,6 +3763,15 @@ export class WsClient {
         accountUserId: socketAccountUserId ?? msg.userId ?? null,
         fromSecondarySocket: socketAccountUserId !== null,
       });
+      return;
+    }
+    if (msg.type === MOBILE_ASSISTANT_WS_MSG.COMMAND_PENDING) {
+      if (this.isExternalRelaySocket() || this.shareTarget !== null) {
+        return;
+      }
+      if (isMobileAssistantCommandPendingWsMessage(msg)) {
+        void handleMobileAssistantPendingWsMessage(msg);
+      }
       return;
     }
     if (msg.type === TIMELINE_MESSAGES.EVENT) markPerfFrame(msg.event?.type ?? 'other');

@@ -1,0 +1,390 @@
+import { z } from 'zod';
+import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
+import type { McpServer, RegisteredTool } from '@modelcontextprotocol/sdk/server/mcp.js';
+import {
+  MOBILE_ASSISTANT_ALARM_ACTION,
+  MOBILE_ASSISTANT_ALARM_KIND,
+  MOBILE_ASSISTANT_API_PATH,
+  MOBILE_ASSISTANT_CALENDAR_ACTION,
+  MOBILE_ASSISTANT_COMMAND,
+  MOBILE_ASSISTANT_LIMITS,
+  MOBILE_ASSISTANT_MCP_TOOLS,
+  MOBILE_ASSISTANT_MCP_TOOL_NAME_LIST,
+  type MobileAssistantCommand,
+  type MobileAssistantMcpToolName,
+} from '../../shared/mobile-assistant.js';
+import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
+import { sanitizeMcpErrorMessage } from '../../shared/mcp-error-sanitize.js';
+import { daemonApiUrl, type DaemonHttpMethod } from '../../shared/daemon-token-routes.js';
+import type { McpRuntimeCaller } from './memory-mcp-caller.js';
+import {
+  isSharedMachineAuthorityInvalidationResponse,
+  resolveDaemonServerAuthHeaders,
+  withSharedMachineAuthorityRetry,
+  type RefreshSharedMachineAuthorityFn,
+} from './shared-machine-authority.js';
+
+type ToolResult = Record<string, unknown>;
+type ToolHandler = (input?: unknown) => Promise<ToolResult>;
+
+export interface MobileAssistantEndpoint {
+  serverId: string;
+  workerUrl: string;
+  token: string;
+}
+
+export interface MobileAssistantClientOptions {
+  endpoint?: MobileAssistantEndpoint | null;
+  fetchImpl?: typeof fetch;
+  loadSharedMachineAuthority?: () => Promise<string | null>;
+  refreshSharedMachineAuthority?: RefreshSharedMachineAuthorityFn;
+}
+
+export interface MobileAssistantMcpToolDeps {
+  mobileAssistantClientOptions?: MobileAssistantClientOptions;
+}
+
+const ALARM_ACTIONS = [
+  MOBILE_ASSISTANT_ALARM_ACTION.LIST,
+  MOBILE_ASSISTANT_ALARM_ACTION.CREATE,
+  MOBILE_ASSISTANT_ALARM_ACTION.CANCEL,
+] as const;
+
+const ALARM_KINDS = [
+  MOBILE_ASSISTANT_ALARM_KIND.FIXED,
+  MOBILE_ASSISTANT_ALARM_KIND.RELATIVE,
+  MOBILE_ASSISTANT_ALARM_KIND.COUNTDOWN,
+] as const;
+
+const CALENDAR_ACTIONS = [
+  MOBILE_ASSISTANT_CALENDAR_ACTION.LIST_EVENTS,
+  MOBILE_ASSISTANT_CALENDAR_ACTION.CREATE_EVENT,
+  MOBILE_ASSISTANT_CALENDAR_ACTION.DELETE_EVENT,
+  MOBILE_ASSISTANT_CALENDAR_ACTION.LIST_REMINDERS,
+  MOBILE_ASSISTANT_CALENDAR_ACTION.CREATE_REMINDER,
+  MOBILE_ASSISTANT_CALENDAR_ACTION.COMPLETE_REMINDER,
+  MOBILE_ASSISTANT_CALENDAR_ACTION.DELETE_REMINDER,
+] as const;
+
+// Keep descriptions concise to preserve the static_full MCP surface budget.
+const descriptions: Readonly<Record<MobileAssistantMcpToolName, string>> = {
+  [MOBILE_ASSISTANT_MCP_TOOLS.STATUS]: 'List registered personal mobile devices and capabilities.',
+  [MOBILE_ASSISTANT_MCP_TOOLS.LOCATION_GET]: 'Read user mobile device location (cached fallback on timeout).',
+  [MOBILE_ASSISTANT_MCP_TOOLS.ALARM_MANAGE]: 'List, create, or cancel alarms on user mobile device.',
+  [MOBILE_ASSISTANT_MCP_TOOLS.CALENDAR_MANAGE]: 'Manage calendar events and reminders on user mobile device.',
+};
+
+const commonFields = {
+  deviceId: z.string().min(1).max(MOBILE_ASSISTANT_LIMITS.MAX_DEVICE_ID_CHARS).optional(),
+  timeoutMs: z.number().int().min(MOBILE_ASSISTANT_LIMITS.MIN_TIMEOUT_MS).max(MOBILE_ASSISTANT_LIMITS.MAX_TIMEOUT_MS).optional(),
+};
+
+const schemas: Record<MobileAssistantMcpToolName, z.ZodTypeAny> = {
+  [MOBILE_ASSISTANT_MCP_TOOLS.STATUS]: z.strictObject({
+    deviceId: commonFields.deviceId,
+  }),
+  [MOBILE_ASSISTANT_MCP_TOOLS.LOCATION_GET]: z.strictObject({
+    ...commonFields,
+    allowCached: z.boolean().optional(),
+  }),
+  [MOBILE_ASSISTANT_MCP_TOOLS.ALARM_MANAGE]: z.strictObject({
+    ...commonFields,
+    action: z.enum(ALARM_ACTIONS),
+    id: z.string().min(1).max(MOBILE_ASSISTANT_LIMITS.MAX_ITEM_ID_CHARS).optional(),
+    label: z.string().min(1).max(MOBILE_ASSISTANT_LIMITS.MAX_LABEL_CHARS).optional(),
+    kind: z.enum(ALARM_KINDS).optional(),
+    hour: z.number().int().min(0).max(23).optional(),
+    minute: z.number().int().min(0).max(59).optional(),
+    weekdays: z.array(z.number().int().min(0).max(6)).max(7).optional(),
+    durationSeconds: z.number().int().min(1).max(MOBILE_ASSISTANT_LIMITS.MAX_COUNTDOWN_SECONDS).optional(),
+    fireAtMs: z.number().int().safe().nonnegative().optional(),
+  }),
+  [MOBILE_ASSISTANT_MCP_TOOLS.CALENDAR_MANAGE]: z.strictObject({
+    ...commonFields,
+    action: z.enum(CALENDAR_ACTIONS),
+    id: z.string().min(1).max(MOBILE_ASSISTANT_LIMITS.MAX_ITEM_ID_CHARS).optional(),
+    title: z.string().min(1).max(MOBILE_ASSISTANT_LIMITS.MAX_TITLE_CHARS).optional(),
+    startIso: z.string().min(1).max(MOBILE_ASSISTANT_LIMITS.MAX_ISO_CHARS).optional(),
+    endIso: z.string().min(1).max(MOBILE_ASSISTANT_LIMITS.MAX_ISO_CHARS).optional(),
+    allDay: z.boolean().optional(),
+    location: z.string().min(1).max(MOBILE_ASSISTANT_LIMITS.MAX_LOCATION_TEXT_CHARS).optional(),
+    notes: z.string().min(1).max(MOBILE_ASSISTANT_LIMITS.MAX_NOTES_CHARS).optional(),
+    alarmOffsetMinutes: z.number().int().min(-MOBILE_ASSISTANT_LIMITS.MAX_ALARM_OFFSET_MINUTES).max(MOBILE_ASSISTANT_LIMITS.MAX_ALARM_OFFSET_MINUTES).optional(),
+    dueIso: z.string().min(1).max(MOBILE_ASSISTANT_LIMITS.MAX_ISO_CHARS).optional(),
+    priority: z.number().int().min(0).max(MOBILE_ASSISTANT_LIMITS.MAX_PRIORITY).optional(),
+    completed: z.boolean().optional(),
+    includeCompleted: z.boolean().optional(),
+    limit: z.number().int().min(1).max(MOBILE_ASSISTANT_LIMITS.MAX_LIST_LIMIT).optional(),
+  }),
+};
+
+async function loadBoundEndpoint(): Promise<MobileAssistantEndpoint | null> {
+  try {
+    const { loadCredentials } = await import('../bind/bind-flow.js');
+    const creds = await loadCredentials();
+    if (!creds?.serverId || !creds.workerUrl || !creds.token) return null;
+    return { serverId: creds.serverId, workerUrl: creds.workerUrl, token: creds.token };
+  } catch {
+    return null;
+  }
+}
+
+async function resolveEndpoint(options: MobileAssistantClientOptions): Promise<MobileAssistantEndpoint | null> {
+  if (options.endpoint !== undefined) return options.endpoint;
+  return loadBoundEndpoint();
+}
+
+function buildStickyUrl(endpoint: MobileAssistantEndpoint, method: DaemonHttpMethod, path: string): string {
+  const base = endpoint.workerUrl.replace(/\/+$/, '');
+  const sep = path.includes('?') ? '&' : '?';
+  return daemonApiUrl(base, method, `${path}${sep}serverId=${encodeURIComponent(endpoint.serverId)}`);
+}
+
+async function mobileAssistantHttpRequest(
+  method: DaemonHttpMethod,
+  path: string,
+  body: Record<string, unknown> | undefined,
+  options: MobileAssistantClientOptions,
+  timeoutMs = MOBILE_ASSISTANT_LIMITS.DEFAULT_TIMEOUT_MS + 5_000,
+): Promise<ToolResult> {
+  const endpoint = await resolveEndpoint(options);
+  if (!endpoint?.serverId || !endpoint.workerUrl || !endpoint.token) {
+    return {
+      status: 'error',
+      reason: MCP_ERROR_REASONS.IDENTITY_REJECTED,
+      message: 'mobile assistant MCP requires a bound daemon server credential',
+    };
+  }
+  const fetchFn = options.fetchImpl ?? fetch;
+  const url = buildStickyUrl(endpoint, method, path);
+
+  try {
+    return await withSharedMachineAuthorityRetry<ToolResult>(options, async (authority) => {
+      const authHeaders = await resolveDaemonServerAuthHeaders(
+        authority !== null || options.loadSharedMachineAuthority
+          ? { ...endpoint, sharedMachineAuthority: authority }
+          : endpoint,
+      );
+      const headers: Record<string, string> = {
+        ...authHeaders,
+        ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      };
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), Math.max(5_000, timeoutMs));
+      timer.unref?.();
+      try {
+        const res = await fetchFn(url, {
+          method,
+          headers,
+          ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+          signal: controller.signal,
+        });
+        const parsed = await res.json().catch(() => null) as Record<string, unknown> | null;
+        if (!res.ok) {
+          return {
+            result: {
+              status: 'error',
+              reason: res.status === 400
+                ? MCP_ERROR_REASONS.VALIDATION_FAILED
+                : res.status === 401 || res.status === 403
+                  ? MCP_ERROR_REASONS.SCOPE_FORBIDDEN
+                  : MCP_ERROR_REASONS.INTERNAL_ERROR,
+              ...(typeof parsed?.errorCode === 'string' ? { errorCode: parsed.errorCode } : {}),
+              message: sanitizeMcpErrorMessage(
+                typeof parsed?.error === 'string' ? parsed.error : `HTTP ${res.status}`,
+              ),
+            },
+            authorityInvalidated: isSharedMachineAuthorityInvalidationResponse(res, parsed),
+          };
+        }
+        if (parsed && parsed.ok === false) {
+          return {
+            result: {
+              status: 'error',
+              reason: MCP_ERROR_REASONS.INTERNAL_ERROR,
+              ...(typeof parsed.errorCode === 'string' ? { errorCode: parsed.errorCode } : {}),
+              message: sanitizeMcpErrorMessage(
+                typeof parsed.error === 'string' ? parsed.error : 'mobile assistant request failed',
+              ),
+            },
+            authorityInvalidated: false,
+          };
+        }
+        return {
+          result: { status: 'ok', ...(parsed ?? {}) },
+          authorityInvalidated: false,
+        };
+      } finally {
+        clearTimeout(timer);
+      }
+    });
+  } catch (err) {
+    return {
+      status: 'error',
+      reason: MCP_ERROR_REASONS.INTERNAL_ERROR,
+      message: sanitizeMcpErrorMessage(err instanceof Error ? err.message : String(err)),
+    };
+  }
+}
+
+function asRecord(input: unknown): Record<string, unknown> {
+  return input && typeof input === 'object' && !Array.isArray(input) ? input as Record<string, unknown> : {};
+}
+
+function pickDefined(source: Record<string, unknown>, keys: readonly string[]): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const key of keys) {
+    if (source[key] !== undefined) out[key] = source[key];
+  }
+  return out;
+}
+
+function invokeCommand(
+  command: MobileAssistantCommand,
+  payload: Record<string, unknown>,
+  args: Record<string, unknown>,
+  options: MobileAssistantClientOptions,
+  extra?: Record<string, unknown>,
+): Promise<ToolResult> {
+  const timeoutMs = typeof args.timeoutMs === 'number'
+    ? args.timeoutMs
+    : MOBILE_ASSISTANT_LIMITS.DEFAULT_TIMEOUT_MS;
+  return mobileAssistantHttpRequest(
+    'POST',
+    MOBILE_ASSISTANT_API_PATH.INVOKE,
+    {
+      command,
+      payload,
+      ...(typeof args.deviceId === 'string' ? { deviceId: args.deviceId } : {}),
+      timeoutMs,
+      ...(extra ?? {}),
+    },
+    options,
+    timeoutMs + 5_000,
+  );
+}
+
+export function createMobileAssistantMcpToolHandlers(
+  _caller: McpRuntimeCaller,
+  deps: MobileAssistantMcpToolDeps = {},
+): Record<MobileAssistantMcpToolName, ToolHandler> {
+  const options = deps.mobileAssistantClientOptions ?? {};
+
+  const handlers: Record<MobileAssistantMcpToolName, ToolHandler> = {
+    [MOBILE_ASSISTANT_MCP_TOOLS.STATUS]: async (input) => {
+      const args = asRecord(input);
+      const res = await mobileAssistantHttpRequest('GET', MOBILE_ASSISTANT_API_PATH.DEVICES, undefined, options);
+      if (res.status === 'ok' && typeof args.deviceId === 'string' && Array.isArray(res.devices)) {
+        return {
+          ...res,
+          devices: res.devices.filter((d) => (d as { deviceId?: string })?.deviceId === args.deviceId),
+        };
+      }
+      return res;
+    },
+
+    [MOBILE_ASSISTANT_MCP_TOOLS.LOCATION_GET]: async (input) => {
+      const args = asRecord(input);
+      return invokeCommand(
+        MOBILE_ASSISTANT_COMMAND.LOCATION_GET_CURRENT,
+        {},
+        args,
+        options,
+        typeof args.allowCached === 'boolean' ? { allowCached: args.allowCached } : undefined,
+      );
+    },
+
+    [MOBILE_ASSISTANT_MCP_TOOLS.ALARM_MANAGE]: async (input) => {
+      const args = asRecord(input);
+      switch (args.action) {
+        case MOBILE_ASSISTANT_ALARM_ACTION.LIST:
+          return invokeCommand(MOBILE_ASSISTANT_COMMAND.ALARM_LIST, {}, args, options);
+        case MOBILE_ASSISTANT_ALARM_ACTION.CREATE:
+          return invokeCommand(
+            MOBILE_ASSISTANT_COMMAND.ALARM_CREATE,
+            pickDefined(args, ['label', 'kind', 'hour', 'minute', 'weekdays', 'durationSeconds', 'fireAtMs']),
+            args,
+            options,
+          );
+        case MOBILE_ASSISTANT_ALARM_ACTION.CANCEL:
+          return invokeCommand(MOBILE_ASSISTANT_COMMAND.ALARM_CANCEL, pickDefined(args, ['id']), args, options);
+        default:
+          return { status: 'error', reason: MCP_ERROR_REASONS.VALIDATION_FAILED, message: 'invalid alarm action' };
+      }
+    },
+
+    [MOBILE_ASSISTANT_MCP_TOOLS.CALENDAR_MANAGE]: async (input) => {
+      const args = asRecord(input);
+      switch (args.action) {
+        case MOBILE_ASSISTANT_CALENDAR_ACTION.LIST_EVENTS:
+          return invokeCommand(
+            MOBILE_ASSISTANT_COMMAND.CALENDAR_LIST_EVENTS,
+            pickDefined(args, ['startIso', 'endIso', 'limit']),
+            args,
+            options,
+          );
+        case MOBILE_ASSISTANT_CALENDAR_ACTION.CREATE_EVENT:
+          return invokeCommand(
+            MOBILE_ASSISTANT_COMMAND.CALENDAR_CREATE_EVENT,
+            pickDefined(args, ['title', 'startIso', 'endIso', 'allDay', 'location', 'notes', 'alarmOffsetMinutes']),
+            args,
+            options,
+          );
+        case MOBILE_ASSISTANT_CALENDAR_ACTION.DELETE_EVENT:
+          return invokeCommand(MOBILE_ASSISTANT_COMMAND.CALENDAR_DELETE_EVENT, pickDefined(args, ['id']), args, options);
+        case MOBILE_ASSISTANT_CALENDAR_ACTION.LIST_REMINDERS:
+          return invokeCommand(
+            MOBILE_ASSISTANT_COMMAND.REMINDERS_LIST,
+            pickDefined(args, ['includeCompleted', 'limit']),
+            args,
+            options,
+          );
+        case MOBILE_ASSISTANT_CALENDAR_ACTION.CREATE_REMINDER:
+          return invokeCommand(
+            MOBILE_ASSISTANT_COMMAND.REMINDERS_CREATE,
+            pickDefined(args, ['title', 'dueIso', 'priority', 'notes']),
+            args,
+            options,
+          );
+        case MOBILE_ASSISTANT_CALENDAR_ACTION.COMPLETE_REMINDER:
+          return invokeCommand(
+            MOBILE_ASSISTANT_COMMAND.REMINDERS_COMPLETE,
+            pickDefined(args, ['id', 'completed']),
+            args,
+            options,
+          );
+        case MOBILE_ASSISTANT_CALENDAR_ACTION.DELETE_REMINDER:
+          return invokeCommand(MOBILE_ASSISTANT_COMMAND.REMINDERS_DELETE, pickDefined(args, ['id']), args, options);
+        default:
+          return { status: 'error', reason: MCP_ERROR_REASONS.VALIDATION_FAILED, message: 'invalid calendar action' };
+      }
+    },
+  };
+
+  return handlers;
+}
+
+function toolResult(result: ToolResult): CallToolResult {
+  return {
+    structuredContent: result,
+    content: [{ type: 'text', text: JSON.stringify(result) }],
+    isError: result.status === 'error',
+  };
+}
+
+export function registerMobileAssistantMcpTools(
+  server: McpServer,
+  caller: McpRuntimeCaller,
+  deps: MobileAssistantMcpToolDeps = {},
+): ReadonlyMap<string, RegisteredTool> {
+  const handlers = createMobileAssistantMcpToolHandlers(caller, deps);
+  const registered = new Map<string, RegisteredTool>();
+  for (const name of MOBILE_ASSISTANT_MCP_TOOL_NAME_LIST) {
+    registered.set(name, server.registerTool(name, {
+      description: descriptions[name],
+      inputSchema: schemas[name],
+    }, async (args: unknown) => toolResult(await handlers[name](args))));
+  }
+  return registered;
+}

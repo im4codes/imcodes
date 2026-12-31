@@ -46,6 +46,7 @@ import { registerRecentTopicMcpTools, type RecentTopicMcpToolDeps } from './rece
 import { registerWorkReportMcpTools, type WorkReportMcpToolDeps } from './work-report-mcp-tools.js';
 import { registerWorkPlanMcpTools, type WorkPlanMcpToolDeps } from './work-plan-mcp-tools.js';
 import { registerVoiceHotwordsMcpTools, type VoiceHotwordsMcpToolDeps } from './voice-hotwords-mcp-tools.js';
+import { registerMobileAssistantMcpTools, type MobileAssistantMcpToolDeps } from './mobile-assistant-mcp.js';
 import { registerSupervisionMcpTools, type SupervisionMcpToolDeps } from './supervision-mcp-tools.js';
 import { createSupervisionMcpToolDeps } from './supervision-registry-port.js';
 import { createDaemonMachineToolDeps } from './machine-mcp-deps.js';
@@ -589,7 +590,7 @@ function installDispatchIdentityGate(
   }) as typeof server.registerTool;
 }
 
-type ExactStoreMcpToolDeps = MessagePinMcpToolDeps & AliasMcpToolDeps & VoiceHotwordsMcpToolDeps & DeliverableMcpToolDeps & RecentTopicMcpToolDeps & WorkReportMcpToolDeps & WorkPlanMcpToolDeps;
+type ExactStoreMcpToolDeps = MessagePinMcpToolDeps & AliasMcpToolDeps & VoiceHotwordsMcpToolDeps & DeliverableMcpToolDeps & RecentTopicMcpToolDeps & WorkReportMcpToolDeps & WorkPlanMcpToolDeps & MobileAssistantMcpToolDeps;
 
 export function createMemoryMcpServer(
   caller: McpRuntimeCaller,
@@ -651,6 +652,11 @@ export function createMemoryMcpServer(
     ...(fallbackRefreshAuthority ? { refreshSharedMachineAuthority: fallbackRefreshAuthority } : {}),
     ...exactStoreToolDeps.recentTopicClientOptions,
   };
+  const mergedMobileAssistantClientOptions = {
+    ...(fallbackLoadAuthority ? { loadSharedMachineAuthority: fallbackLoadAuthority } : {}),
+    ...(fallbackRefreshAuthority ? { refreshSharedMachineAuthority: fallbackRefreshAuthority } : {}),
+    ...exactStoreToolDeps.mobileAssistantClientOptions,
+  };
   const effectiveExactStoreToolDeps: ExactStoreMcpToolDeps = {
     ...(toolDeps.aliasClientOptions ? { aliasClientOptions: toolDeps.aliasClientOptions } : {}),
     ...(toolDeps.voiceHotwordsClientOptions ? { voiceHotwordsClientOptions: toolDeps.voiceHotwordsClientOptions } : {}),
@@ -665,6 +671,9 @@ export function createMemoryMcpServer(
     ...(Object.keys(mergedRecentTopicClientOptions).length > 0
       ? { recentTopicClientOptions: mergedRecentTopicClientOptions }
       : {}),
+    ...(Object.keys(mergedMobileAssistantClientOptions).length > 0
+      ? { mobileAssistantClientOptions: mergedMobileAssistantClientOptions }
+      : {}),
   };
   for (const [name, tool] of registerAliasMcpTools(server, caller, effectiveExactStoreToolDeps)) registered.set(name, tool);
   for (const [name, tool] of registerMessagePinMcpTools(server, caller, effectiveExactStoreToolDeps)) registered.set(name, tool);
@@ -673,6 +682,7 @@ export function createMemoryMcpServer(
   for (const [name, tool] of registerWorkReportMcpTools(server, caller, effectiveExactStoreToolDeps)) registered.set(name, tool);
   for (const [name, tool] of registerWorkPlanMcpTools(server, caller, effectiveExactStoreToolDeps)) registered.set(name, tool);
   for (const [name, tool] of registerVoiceHotwordsMcpTools(server, caller, effectiveExactStoreToolDeps)) registered.set(name, tool);
+  for (const [name, tool] of registerMobileAssistantMcpTools(server, caller, effectiveExactStoreToolDeps)) registered.set(name, tool);
   // Supervision registry: exact server-backed operations, same separation as
   // alias/message-pin tools -- outside the fuzzy-memory contract + firewall.
   for (const [name, tool] of registerSupervisionMcpTools(server, caller, supervisionToolDeps, toolDeps.legacyToolForwarder)) {

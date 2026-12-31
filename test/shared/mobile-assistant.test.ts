@@ -1,0 +1,138 @@
+import { describe, expect, it } from 'vitest';
+import {
+  MOBILE_ASSISTANT_API_PATH,
+  MOBILE_ASSISTANT_COMMAND,
+  MOBILE_ASSISTANT_COMMAND_CAPABILITY,
+  MOBILE_ASSISTANT_COMMAND_LIST,
+  MOBILE_ASSISTANT_LIMITS,
+  MOBILE_ASSISTANT_MCP_GROUP_ID,
+  MOBILE_ASSISTANT_MCP_TOOL_NAME_LIST,
+  MOBILE_ASSISTANT_WAKE_PUSH_TYPE,
+  MOBILE_ASSISTANT_WS_MSG,
+  clampMobileAssistantListLimit,
+  clampMobileAssistantTimeoutMs,
+  exceedsJsonByteLimit,
+  isMobileAssistantCommand,
+  isMobileAssistantCommandPendingWsMessage,
+  normalizeCachedLocation,
+  normalizeCapabilities,
+  normalizeCommandId,
+  normalizeDeviceId,
+  normalizePlatform,
+  validateMobileAssistantCommandPayload,
+} from '../../shared/mobile-assistant.js';
+import { MCP_TOOL_DISCOVERY_DEFAULT_ACTIVE, MCP_TOOL_GROUPS } from '../../shared/mcp-tool-discovery.js';
+import { DAEMON_TOKEN_ROUTES } from '../../shared/daemon-token-routes.js';
+
+describe('shared/mobile-assistant contract', () => {
+  it('maps every command to a valid capability and keeps MCP tools lazy-discoverable', () => {
+    for (const cmd of MOBILE_ASSISTANT_COMMAND_LIST) {
+      expect(isMobileAssistantCommand(cmd)).toBe(true);
+      expect(typeof MOBILE_ASSISTANT_COMMAND_CAPABILITY[cmd]).toBe('string');
+    }
+    expect(isMobileAssistantCommand('unknown.command')).toBe(false);
+
+    const group = MCP_TOOL_GROUPS.find((g) => g.id === MOBILE_ASSISTANT_MCP_GROUP_ID);
+    expect(group).toBeDefined();
+    expect(group?.tools).toEqual(MOBILE_ASSISTANT_MCP_TOOL_NAME_LIST);
+    expect(group?.aliases).toEqual(expect.arrayContaining(['mobile assistant', 'location', 'alarm', 'calendar', 'reminders', '闹钟', '定位', '日历', '提醒事项']));
+    for (const toolName of MOBILE_ASSISTANT_MCP_TOOL_NAME_LIST) {
+      expect(MCP_TOOL_DISCOVERY_DEFAULT_ACTIVE).not.toContain(toolName);
+    }
+
+    // Only devices list and invoke are admitted for FULL daemon tokens; device-side endpoints stay human-only.
+    const daemonPaths = DAEMON_TOKEN_ROUTES.map((r) => `${r.method} ${r.path}`);
+    expect(daemonPaths).toContain(`GET ${MOBILE_ASSISTANT_API_PATH.DEVICES}`);
+    expect(daemonPaths).toContain(`POST ${MOBILE_ASSISTANT_API_PATH.INVOKE}`);
+    expect(daemonPaths).not.toContain(`POST ${MOBILE_ASSISTANT_API_PATH.DEVICES_REGISTER}`);
+    expect(daemonPaths).not.toContain(`POST ${MOBILE_ASSISTANT_API_PATH.DEVICES_LOCATION}`);
+    expect(daemonPaths).not.toContain(`GET ${MOBILE_ASSISTANT_API_PATH.COMMANDS_PENDING}`);
+    expect(MOBILE_ASSISTANT_WAKE_PUSH_TYPE).toBe('mobile_assistant.command');
+    expect(MOBILE_ASSISTANT_WS_MSG.COMMAND_PENDING).toBe('mobile_assistant.command_pending');
+  });
+
+  it('clamps timeouts, limits, and validates IDs, platforms, capabilities, and coordinates', () => {
+    expect(clampMobileAssistantTimeoutMs(undefined)).toBe(MOBILE_ASSISTANT_LIMITS.DEFAULT_TIMEOUT_MS);
+    expect(clampMobileAssistantTimeoutMs(100)).toBe(MOBILE_ASSISTANT_LIMITS.MIN_TIMEOUT_MS);
+    expect(clampMobileAssistantTimeoutMs(999_999)).toBe(MOBILE_ASSISTANT_LIMITS.MAX_TIMEOUT_MS);
+    expect(clampMobileAssistantTimeoutMs(8_500)).toBe(8_500);
+
+    expect(clampMobileAssistantListLimit(undefined)).toBe(MOBILE_ASSISTANT_LIMITS.DEFAULT_LIST_LIMIT);
+    expect(clampMobileAssistantListLimit(0)).toBe(1);
+    expect(clampMobileAssistantListLimit(500)).toBe(MOBILE_ASSISTANT_LIMITS.MAX_LIST_LIMIT);
+    expect(clampMobileAssistantListLimit(Number.NaN)).toBe(MOBILE_ASSISTANT_LIMITS.DEFAULT_LIST_LIMIT);
+
+    expect(normalizeDeviceId('iphone-16_pro:1')).toBe('iphone-16_pro:1');
+    expect(normalizeDeviceId('bad id with spaces')).toBeNull();
+    expect(normalizeDeviceId('x'.repeat(MOBILE_ASSISTANT_LIMITS.MAX_DEVICE_ID_CHARS + 1))).toBeNull();
+    expect(normalizeCommandId('macmd_abc-123')).toBe('macmd_abc-123');
+    expect(normalizeCommandId('../escape')).toBeNull();
+
+    expect(normalizePlatform('iOS')).toBe('ios');
+    expect(normalizePlatform('android')).toBe('android');
+    expect(normalizePlatform('other')).toBe('other');
+    expect(normalizePlatform('windows')).toBeNull();
+
+    expect(normalizeCapabilities({ location: true, alarm: true })).toEqual({
+      location: true,
+      backgroundLocation: false,
+      alarm: true,
+      calendar: false,
+      reminders: false,
+    });
+    expect(normalizeCapabilities({ location: 'yes' })).toBeNull();
+
+    expect(normalizeCachedLocation({ latitude: 31.2, longitude: 121.5, timestampMs: 1_000 })).toEqual({
+      latitude: 31.2,
+      longitude: 121.5,
+      timestampMs: 1_000,
+    });
+    expect(normalizeCachedLocation({ latitude: 91, longitude: 0 })).toBeNull();
+    expect(normalizeCachedLocation({ latitude: 0, longitude: -181 })).toBeNull();
+    expect(exceedsJsonByteLimit({ a: 'x'.repeat(100) }, 50)).toBe(true);
+    expect(exceedsJsonByteLimit({ a: 'ok' }, 50)).toBe(false);
+  });
+
+  it('validates command payloads and WS pending message shapes', () => {
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.LOCATION_GET_CURRENT, {})).toEqual({ ok: true, payload: {} });
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.ALARM_CREATE, { hour: 7, minute: 30, weekdays: [1, 2, 1] })).toEqual({
+      ok: true,
+      payload: { hour: 7, minute: 30, weekdays: [1, 2] },
+    });
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.ALARM_CREATE, { hour: 7 }).ok).toBe(false);
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.ALARM_CREATE, { label: 'missing time' }).ok).toBe(false);
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.ALARM_CANCEL, {}).ok).toBe(false);
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.CALENDAR_CREATE_EVENT, {
+      title: 'Standup',
+      startIso: '2026-12-31T09:00:00Z',
+      endIso: '2026-12-31T08:00:00Z',
+    }).ok).toBe(false);
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.CALENDAR_CREATE_EVENT, {
+      title: 'Standup',
+      startIso: '2026-12-31T09:00:00Z',
+      endIso: '2026-12-31T09:30:00Z',
+      alarmOffsetMinutes: -10,
+    }).ok).toBe(true);
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.REMINDERS_COMPLETE, { id: 'rem-1' })).toEqual({
+      ok: true,
+      payload: { id: 'rem-1', completed: true },
+    });
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.REMINDERS_CREATE, { title: 'Buy milk', priority: 5 }).ok).toBe(true);
+    expect(validateMobileAssistantCommandPayload(MOBILE_ASSISTANT_COMMAND.REMINDERS_CREATE, { title: 'Bad priority', priority: 10 }).ok).toBe(false);
+
+    expect(isMobileAssistantCommandPendingWsMessage({
+      type: MOBILE_ASSISTANT_WS_MSG.COMMAND_PENDING,
+      commandId: 'macmd_1',
+      deviceId: 'dev_1',
+      command: MOBILE_ASSISTANT_COMMAND.ALARM_LIST,
+      expiresAt: Date.now() + 5_000,
+    })).toBe(true);
+    expect(isMobileAssistantCommandPendingWsMessage({
+      type: MOBILE_ASSISTANT_WS_MSG.COMMAND_PENDING,
+      commandId: 'bad id',
+      deviceId: 'dev_1',
+      command: MOBILE_ASSISTANT_COMMAND.ALARM_LIST,
+      expiresAt: Date.now() + 5_000,
+    })).toBe(false);
+  });
+});

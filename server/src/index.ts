@@ -148,6 +148,9 @@ import { teamRoutes } from './routes/team.js';
 import { sharedContextRoutes } from './routes/shared-context.js';
 import { cronApiRoutes, cronRestrictedApiRoutes } from './routes/cron-api.js';
 import { pushRoutes } from './routes/push.js';
+import { mobileAssistantRoutes } from './routes/mobile-assistant.js';
+import { startMobileAssistantCluster, stopMobileAssistantCluster } from './services/mobile-assistant-hub.js';
+import { MOBILE_ASSISTANT_API_PREFIX } from '../../shared/mobile-assistant.js';
 import { quickDataRoutes } from './routes/quick-data.js';
 import { watchRoutes } from './routes/watch.js';
 import { messagePinRoutes } from './routes/message-pins.js';
@@ -1141,6 +1144,7 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
   app.route('/api/server/:serverId/cron', cronApiRoutes);
   app.route('/api/server/:serverId/cron-restricted', cronRestrictedApiRoutes);
   app.route('/api/push', pushRoutes);
+  app.route(MOBILE_ASSISTANT_API_PREFIX, mobileAssistantRoutes);
   app.route('/api/quick-data', quickDataRoutes);
   app.route('/api', watchRoutes);
   app.route('/api', messagePinRoutes);
@@ -2510,6 +2514,7 @@ async function main() {
   }
   await WsBridge.startRemoteDesktopIceUpdateCluster({ bus: clusterPubSub.bus, podId });
   await WsBridge.startRemoteDesktopControlCluster({ bus: clusterPubSub.bus, podId });
+  await startMobileAssistantCluster({ bus: clusterPubSub.bus, podId });
   const guestOutboxAdapter = new PostgresRemoteDesktopGuestOutboxDeliveryAdapter(
     db,
     (serverId) => WsBridge.remoteDesktopGuestOutboxTarget(serverId),
@@ -2607,6 +2612,7 @@ async function main() {
     await defaultPortForwardRouter.stopCluster();
     await WsBridge.stopRemoteDesktopIceUpdateCluster();
     await WsBridge.stopRemoteDesktopControlCluster();
+    await stopMobileAssistantCluster();
     if (fallbackClusterBus) {
       await fallbackClusterBus.stop();
     }

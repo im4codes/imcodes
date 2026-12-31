@@ -44,6 +44,7 @@ import { QUICK_COLLAB_VOTE_API_PATH } from './quick-collab-votes.js';
 import { R2_RELAY_API } from './r2-relay.js';
 import { SESSION_CONTROL_COLLAB_PATHS } from './session-mcp-control.js';
 import { CHANNEL_DAEMON_BOTS_SUBPATH } from './channel-plugins.js';
+import { MOBILE_ASSISTANT_API_PATH } from './mobile-assistant.js';
 
 export const DAEMON_TOKEN_ROUTE_NOT_ALLOWED = 'daemon_token_route_not_allowed';
 export type DaemonHttpMethod = 'GET' | 'HEAD' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
@@ -76,6 +77,8 @@ export const DAEMON_TOKEN_ROUTES: readonly DaemonTokenRoute[] = [
   full('DELETE', `${ALIAS_API_PATH}/:name`),
   full('GET', VOICE_HOTWORDS_API_PATH),
   full('PUT', VOICE_HOTWORDS_API_PATH),
+  full('GET', MOBILE_ASSISTANT_API_PATH.DEVICES),
+  full('POST', MOBILE_ASSISTANT_API_PATH.INVOKE),
   full('GET', MESSAGE_PINS_API_PATH),
   full('GET', `${MESSAGE_PINS_API_PATH}/:id`),
   full('POST', MESSAGE_PINS_API_PATH),

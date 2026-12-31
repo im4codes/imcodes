@@ -59,6 +59,7 @@ import {
   PUSH_PLATFORM_ANDROID_JPUSH,
   PUSH_RELAY_KIND_ASK_RESOLVED_SILENT,
   PUSH_RELAY_KIND_LIVE_ACTIVITY,
+  PUSH_RELAY_KIND_MOBILE_ASSISTANT_WAKE,
   PUSH_REPLY_ACTION_JWT_TYPE,
   DEFAULT_PUSH_NOTIFICATION_TYPES,
   LIVE_ACTIVITY_ATTRIBUTES_TYPE,
@@ -81,6 +82,13 @@ import {
   type PushPlatform,
   type PushNotificationType,
 } from '../../../shared/push-notifications.js';
+import {
+  MOBILE_ASSISTANT_WAKE_PUSH_TYPE,
+  isMobileAssistantCommand,
+  normalizeCommandId,
+  normalizeDeviceId,
+  type MobileAssistantCommand,
+} from '../../../shared/mobile-assistant.js';
 import { REMOTE_DESKTOP_AUDIT_EVENT } from '../../../shared/remote-desktop.js';
 import {
   MAX_LIVE_ACTIVITY_ACTIVE_ITEMS,
@@ -985,6 +993,10 @@ pushRoutes.post('/relay', async (c) => {
     toolUseId?: string;
     questionEventId?: string;
     questionEventIdHash?: string;
+    commandId?: unknown;
+    deviceId?: unknown;
+    command?: unknown;
+    expiresAt?: unknown;
     resolvedAt?: number;
     userId?: string;
     serverOrigin?: string;
@@ -1130,6 +1142,60 @@ pushRoutes.post('/relay', async (c) => {
       logger.warn(
         { err, kind: PUSH_RELAY_KIND_ASK_RESOLVED_SILENT, token: rawToken.slice(0, 10) + '...', unregistered },
         'Ask-resolved silent push relay failed',
+      );
+      return c.json({ error: msg, unregistered }, unregistered ? 410 : 502);
+    }
+  }
+
+  if (body?.kind === PUSH_RELAY_KIND_MOBILE_ASSISTANT_WAKE) {
+    const rawToken = typeof body.token === 'string' ? body.token.trim() : '';
+    if (!isValidApnsDeviceToken(rawToken)) {
+      return c.json({ error: 'invalid_apns_device_token' }, 400);
+    }
+    const commandId = normalizeCommandId(body.commandId);
+    const deviceId = normalizeDeviceId(body.deviceId);
+    if (!commandId || !deviceId || !isMobileAssistantCommand(body.command)) {
+      return c.json({ error: 'invalid_mobile_assistant_payload' }, 400);
+    }
+    if (typeof body.expiresAt !== 'number' || !Number.isFinite(body.expiresAt) || body.expiresAt < 0) {
+      return c.json({ error: 'invalid_expires_at' }, 400);
+    }
+    const parsedServerOrigin = parseValidRelayServerOrigin(body.serverOrigin);
+    if (!parsedServerOrigin.ok) {
+      return c.json({ error: 'invalid_server_origin' }, 400);
+    }
+    const userId = typeof body.userId === 'string' && body.userId.trim()
+      ? body.userId.trim()
+      : undefined;
+    const bundleId = typeof body.bundleId === 'string' && body.bundleId.trim()
+      ? body.bundleId.trim()
+      : undefined;
+    const apnsPayload: MobileAssistantWakeApnsPayload = {
+      commandId,
+      deviceId,
+      command: body.command,
+      expiresAt: Math.trunc(body.expiresAt),
+      ...(userId ? { userId } : {}),
+      ...(parsedServerOrigin.value ? { serverOrigin: parsedServerOrigin.value } : {}),
+    };
+    if (Buffer.byteLength(buildMobileAssistantWakeApnsBody(apnsPayload), 'utf8') > APNS_MAX_PAYLOAD_BYTES) {
+      return c.json({ error: 'payload_too_large' }, 400);
+    }
+    if (!hasApns && !hasFcm && !hasJpush) {
+      return c.json({ error: 'push relay not available on this server' }, 503);
+    }
+    if (!hasApns) {
+      return c.json({ error: `unsupported platform or credential missing: ${PUSH_RELAY_KIND_MOBILE_ASSISTANT_WAKE}` }, 400);
+    }
+    try {
+      await sendApnsMobileAssistantWakePush(rawToken.toLowerCase(), apnsPayload, c.env, bundleId);
+      return c.json({ ok: true });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const unregistered = err instanceof PushError && err.unregistered;
+      logger.warn(
+        { err, kind: PUSH_RELAY_KIND_MOBILE_ASSISTANT_WAKE, token: rawToken.slice(0, 10) + '...', unregistered },
+        'Mobile assistant wake silent push relay failed',
       );
       return c.json({ error: msg, unregistered }, unregistered ? 410 : 502);
     }
@@ -2759,6 +2825,161 @@ export async function dispatchAskResolvedSilentPush(
     logger.warn(
       { userId: params.userId, serverId: params.serverId, err: err instanceof Error ? err.message : err },
       'Ask-resolved silent push dispatch failed',
+    );
+  }
+}
+
+export interface MobileAssistantWakeApnsPayload {
+  commandId: string;
+  deviceId: string;
+  command: MobileAssistantCommand;
+  expiresAt: number;
+  userId?: string;
+  serverOrigin?: string;
+}
+
+export function buildMobileAssistantWakeApnsBody(payload: MobileAssistantWakeApnsPayload): string {
+  return JSON.stringify({
+    aps: {
+      'content-available': 1,
+    },
+    type: MOBILE_ASSISTANT_WAKE_PUSH_TYPE,
+    commandId: payload.commandId,
+    deviceId: payload.deviceId,
+    command: payload.command,
+    expiresAt: payload.expiresAt,
+    ...(payload.userId ? { userId: payload.userId } : {}),
+    ...(payload.serverOrigin ? { serverOrigin: payload.serverOrigin } : {}),
+  });
+}
+
+export async function sendApnsMobileAssistantWakePush(
+  deviceToken: string,
+  payload: MobileAssistantWakeApnsPayload,
+  env: Env,
+  bundleIdOverride?: string,
+): Promise<void> {
+  if (!isValidApnsDeviceToken(deviceToken)) {
+    throw new PushError('Invalid APNs device token', false);
+  }
+  const jsonBody = buildMobileAssistantWakeApnsBody(payload);
+  if (Buffer.byteLength(jsonBody, 'utf8') > APNS_MAX_PAYLOAD_BYTES) {
+    throw new PushError('Mobile assistant wake APNs payload exceeds maximum size', false);
+  }
+  const jwt = await getApnsJwt(env);
+  const validOverride = bundleIdOverride
+    ? normalizeAndValidateLiveActivityBundleId(bundleIdOverride, env.APNS_BUNDLE_ID)
+    : null;
+  const bundleId = validOverride ?? env.APNS_BUNDLE_ID ?? 'app.imcodes';
+  await sendApnsWithSandboxFallback(deviceToken, (host) =>
+    sendApnsRawToHost(
+      host,
+      deviceToken,
+      jwt,
+      {
+        topic: bundleId,
+        pushType: APNS_PUSH_TYPE_BACKGROUND,
+        priority: '5',
+      },
+      jsonBody,
+    ),
+  );
+}
+
+export interface MobileAssistantWakePushParams {
+  userId: string;
+  deviceId: string;
+  commandId: string;
+  command: MobileAssistantCommand;
+  pushToken?: string | null;
+  pushBundleId?: string | null;
+  expiresAt: number;
+}
+
+export async function dispatchMobileAssistantWakePush(
+  params: MobileAssistantWakePushParams,
+  env: Env,
+): Promise<void> {
+  try {
+    const userId = typeof params.userId === 'string' ? params.userId.trim() : '';
+    if (!userId || !env.DB) return;
+
+    const hasApns = !!(env.APNS_KEY && env.APNS_KEY_ID && env.APNS_TEAM_ID);
+    const configuredRelayUrl = env.PUSH_RELAY_URL?.trim();
+    const iosRelayUrl = !hasApns ? (configuredRelayUrl || 'https://app.im.codes') : null;
+    const relayClientSecret = configuredRelayUrl ? (env.PUSH_RELAY_CLIENT_SECRET?.trim() || undefined) : undefined;
+
+    const tokenSet = new Set<string>();
+    const explicitToken = typeof params.pushToken === 'string' ? params.pushToken.trim() : '';
+    if (explicitToken && isValidApnsDeviceToken(explicitToken)) {
+      tokenSet.add(explicitToken);
+    } else {
+      const rows = await env.DB.query<{ token: string }>(
+        'SELECT token FROM push_tokens WHERE user_id = $1 AND platform = $2',
+        [userId, PUSH_PLATFORM_IOS],
+      );
+      for (const r of rows) {
+        const token = typeof r.token === 'string' ? r.token.trim() : '';
+        if (isValidApnsDeviceToken(token)) tokenSet.add(token);
+      }
+    }
+    const validTokens = [...tokenSet];
+    if (validTokens.length === 0) return;
+
+    const serverOrigin = normalizeOriginUrl(env.SERVER_URL);
+    const bundleId = typeof params.pushBundleId === 'string' && params.pushBundleId.trim()
+      ? params.pushBundleId.trim()
+      : undefined;
+    const apnsPayload: MobileAssistantWakeApnsPayload = {
+      commandId: params.commandId,
+      deviceId: params.deviceId,
+      command: params.command,
+      expiresAt: params.expiresAt,
+      userId,
+      ...(serverOrigin ? { serverOrigin } : {}),
+    };
+
+    await mapWithConcurrency(
+      validTokens,
+      PUSH_TOKEN_DISPATCH_CONCURRENCY,
+      async (deviceToken) => {
+        try {
+          if (hasApns) {
+            await sendApnsMobileAssistantWakePush(deviceToken, apnsPayload, env, bundleId);
+          } else if (iosRelayUrl) {
+            await postToPushRelay(
+              iosRelayUrl,
+              {
+                kind: PUSH_RELAY_KIND_MOBILE_ASSISTANT_WAKE,
+                token: deviceToken,
+                commandId: params.commandId,
+                deviceId: params.deviceId,
+                command: params.command,
+                expiresAt: params.expiresAt,
+                userId,
+                ...(bundleId ? { bundleId } : {}),
+                ...(serverOrigin ? { serverOrigin } : {}),
+              },
+              relayClientSecret,
+              { maxAttempts: PUSH_RELAY_MAX_ATTEMPTS },
+            );
+          }
+        } catch (err) {
+          const errMessage = err instanceof Error ? err.message : String(err);
+          logger.debug(
+            { token: deviceToken.slice(0, 10) + '...', err: errMessage, relayed: !hasApns },
+            'Mobile assistant wake silent push failed',
+          );
+          if (err instanceof PushError && err.unregistered) {
+            await env.DB.execute('DELETE FROM push_tokens WHERE token = $1', [deviceToken]).catch(() => {});
+          }
+        }
+      },
+    );
+  } catch (err) {
+    logger.warn(
+      { userId: params.userId, commandId: params.commandId, err: err instanceof Error ? err.message : err },
+      'Mobile assistant wake push dispatch failed',
     );
   }
 }

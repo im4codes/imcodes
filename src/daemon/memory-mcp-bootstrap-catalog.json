@@ -9134,6 +9134,232 @@
       }
     },
     {
+      "name": "mobile_assistant_status",
+      "description": "List registered personal mobile devices and capabilities.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "deviceId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "mobile_location_get",
+      "description": "Read user mobile device location (cached fallback on timeout).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "deviceId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "timeoutMs": {
+            "type": "integer",
+            "minimum": 2000,
+            "maximum": 25000
+          },
+          "allowCached": {
+            "type": "boolean"
+          }
+        },
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "mobile_alarm_manage",
+      "description": "List, create, or cancel alarms on user mobile device.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "deviceId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "timeoutMs": {
+            "type": "integer",
+            "minimum": 2000,
+            "maximum": 25000
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "list",
+              "create",
+              "cancel"
+            ]
+          },
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "fixed",
+              "relative",
+              "countdown"
+            ]
+          },
+          "hour": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 23
+          },
+          "minute": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 59
+          },
+          "weekdays": {
+            "maxItems": 7,
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 6
+            }
+          },
+          "durationSeconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 604800
+          },
+          "fireAtMs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "mobile_calendar_manage",
+      "description": "Manage calendar events and reminders on user mobile device.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "deviceId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "timeoutMs": {
+            "type": "integer",
+            "minimum": 2000,
+            "maximum": 25000
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "list_events",
+              "create_event",
+              "delete_event",
+              "list_reminders",
+              "create_reminder",
+              "complete_reminder",
+              "delete_reminder"
+            ]
+          },
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 300
+          },
+          "startIso": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "endIso": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "allDay": {
+            "type": "boolean"
+          },
+          "location": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 300
+          },
+          "notes": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000
+          },
+          "alarmOffsetMinutes": {
+            "type": "integer",
+            "minimum": -10080,
+            "maximum": 10080
+          },
+          "dueIso": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "priority": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9
+          },
+          "completed": {
+            "type": "boolean"
+          },
+          "includeCompleted": {
+            "type": "boolean"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
       "name": "execution_pool_get",
       "description": "Read execution pool, policy, SDKs, unknown models, and presets.",
       "inputSchema": {

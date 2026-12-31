@@ -186,6 +186,8 @@ export async function resetPushBadge(force = false): Promise<void> {
   return resetBadgePromise;
 }
 
+import { syncNativePersonalAssistantDevice } from './mobile-assistant-bridge.js';
+
 export async function initPushNotifications(
   apiKey: string,
   cfWorkerUrl: string,
@@ -194,6 +196,7 @@ export async function initPushNotifications(
   if (!isNative()) return;
 
   await syncNativePushReplyAuth(apiKey, cfWorkerUrl, userId);
+  void syncNativePersonalAssistantDevice();
 
   const platform = getPlatform();
   if (platform === 'android' && !isFcmBuild()) {

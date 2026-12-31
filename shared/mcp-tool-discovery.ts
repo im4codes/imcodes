@@ -12,6 +12,7 @@ import { REMOTE_EXEC_MAX_TIMEOUT_MS } from './remote-exec.js';
 import { VOICE_HOTWORDS_MCP_TOOLS } from './voice-hotwords.js';
 import { COLLAB_MCP_TOOL_NAME_LIST } from './cross-server-collab.js';
 import { QUICK_COLLAB_MCP_TOOL_NAME_LIST } from './quick-collab-agents.js';
+import { MOBILE_ASSISTANT_MCP_GROUP_ID, MOBILE_ASSISTANT_MCP_TOOL_NAME_LIST } from './mobile-assistant.js';
 export {
   MCP_TOOL_DISCOVERY_DESCRIPTION,
   MCP_TOOL_DISCOVERY_REFRESH_INSTRUCTIONS,
@@ -235,6 +236,29 @@ export const MCP_TOOL_GROUPS: readonly McpToolGroupDefinition[] = Object.freeze(
     aliases: Object.freeze(['cross server', 'cross machine', 'collab', 'quick collab', '@agent', '跨机器', '跨server', '跨机协作', '拉人', '踢人', '快速协作']),
     summary: 'Cross-machine tasks, messaging, history & quick-collab @agent roster/votes (collab_*, quick_collab_*).',
     tools: Object.freeze([...COLLAB_MCP_TOOL_NAME_LIST, ...QUICK_COLLAB_MCP_TOOL_NAME_LIST]),
+  }),
+  Object.freeze({
+    id: MOBILE_ASSISTANT_MCP_GROUP_ID,
+    aliases: Object.freeze([
+      'mobile assistant',
+      'personal assistant',
+      'location',
+      'alarm',
+      'calendar',
+      'reminder',
+      'reminders',
+      '闹钟',
+      '位置',
+      '定位',
+      '日历',
+      '日程',
+      '提醒',
+      '提醒事项',
+      '贴身助理',
+      '手机助理',
+    ]),
+    summary: 'Invoke the user personal mobile device assistant (status, location, alarms, calendar, reminders).',
+    tools: Object.freeze([...MOBILE_ASSISTANT_MCP_TOOL_NAME_LIST]),
   }),
 ]);
 

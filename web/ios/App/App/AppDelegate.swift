@@ -537,12 +537,72 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         NotificationCenter.default.post(name: .capacitorDidFailToRegisterForRemoteNotifications, object: error)
     }
 
+    public typealias BackgroundPushHandler = (
+        _ userInfo: [AnyHashable: Any],
+        _ credentials: (serverUrl: String, apiKey: String, userId: String)?,
+        _ completion: @escaping (UIBackgroundFetchResult) -> Void
+    ) -> Bool
+
+    private static var backgroundPushHandlers: [String: BackgroundPushHandler] = [:]
+
+    /// Register a generic silent background push handler keyed by payload `type`.
+    public static func registerBackgroundPushHandler(type: String, handler: @escaping BackgroundPushHandler) {
+        let trimmed = type.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        replyStateLock.lock()
+        backgroundPushHandlers[trimmed] = handler
+        replyStateLock.unlock()
+    }
+
+    private static func backgroundPushHandler(for type: String) -> BackgroundPushHandler? {
+        replyStateLock.lock()
+        let handler = backgroundPushHandlers[type]
+        replyStateLock.unlock()
+        return handler
+    }
+
+    /// Read stored background credentials (serverUrl, apiKey, userId) if available.
+    public static func currentBackgroundAuthCredentials() -> (serverUrl: String, apiKey: String, userId: String)? {
+        guard let creds = NotificationReplyAuthStore.load() else { return nil }
+        return (serverUrl: creds.serverUrl, apiKey: creds.apiKey, userId: creds.userId)
+    }
+
     func application(
         _ application: UIApplication,
         didReceiveRemoteNotification userInfo: [AnyHashable: Any],
         fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
     ) {
-        guard (userInfo["type"] as? String) == Self.askAnswerResolvedPushType else {
+        let pushType = (userInfo["type"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !pushType.isEmpty, let customHandler = Self.backgroundPushHandler(for: pushType) {
+            let payloadUserId = (userInfo["userId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let rawOrigin = (userInfo["serverOrigin"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let payloadOrigin = NotificationReplyAuthStore.normalizeServerUrl(rawOrigin.isEmpty ? nil : rawOrigin)
+            if !rawOrigin.isEmpty && payloadOrigin == nil {
+                completionHandler(.noData)
+                return
+            }
+            let storedCreds = NotificationReplyAuthStore.load()
+            if let creds = storedCreds {
+                if !payloadUserId.isEmpty && payloadUserId != creds.userId {
+                    completionHandler(.noData)
+                    return
+                }
+                if !rawOrigin.isEmpty && payloadOrigin != creds.serverUrl {
+                    completionHandler(.noData)
+                    return
+                }
+            }
+            let credTuple = storedCreds.map { (serverUrl: $0.serverUrl, apiKey: $0.apiKey, userId: $0.userId) }
+            if customHandler(userInfo, credTuple, completionHandler) {
+                return
+            }
+            if pushType != Self.askAnswerResolvedPushType {
+                completionHandler(.noData)
+                return
+            }
+        }
+
+        guard pushType == Self.askAnswerResolvedPushType else {
             completionHandler(.noData)
             return
         }
