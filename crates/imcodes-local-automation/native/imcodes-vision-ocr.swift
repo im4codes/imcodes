@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreVideo
 import Foundation
 import ImageIO
 import Vision
@@ -130,6 +131,49 @@ func clamp01(_ value: Double) -> Double {
     return min(max(value, 0.0), 1.0)
 }
 
+/// Copy a `CGImage` into a standalone 32BGRA `CVPixelBuffer` so Vision never holds
+/// onto a `CGImage`-backed buffer (avoids a per-frame leak in `VNImageRequestHandler(cgImage:)`
+/// observed on macOS 27.2.1 while keeping normalized ROI crop coordinates identical).
+func makePixelBuffer(from image: CGImage) -> CVPixelBuffer? {
+    let width = image.width
+    let height = image.height
+    guard width > 0, height > 0 else { return nil }
+    var pixelBuffer: CVPixelBuffer?
+    let attrs = [
+        kCVPixelBufferCGImageCompatibilityKey: true,
+        kCVPixelBufferCGBitmapContextCompatibilityKey: true,
+    ] as CFDictionary
+    let status = CVPixelBufferCreate(
+        kCFAllocatorDefault,
+        width,
+        height,
+        kCVPixelFormatType_32BGRA,
+        attrs,
+        &pixelBuffer
+    )
+    guard status == kCVReturnSuccess, let pb = pixelBuffer else { return nil }
+    let lockStatus = CVPixelBufferLockBaseAddress(pb, [])
+    guard lockStatus == kCVReturnSuccess else { return nil }
+    defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+    guard let base = CVPixelBufferGetBaseAddress(pb) else { return nil }
+    let bytesPerRow = CVPixelBufferGetBytesPerRow(pb)
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+    guard let ctx = CGContext(
+        data: base,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: bytesPerRow,
+        space: colorSpace,
+        bitmapInfo: bitmapInfo
+    ) else {
+        return nil
+    }
+    ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+    return pb
+}
+
 func recognize(request: WorkerRequest) -> OcrResponse {
     return autoreleasepool {
         guard let fullImage = loadCGImage(from: request) else {
@@ -173,7 +217,12 @@ func recognize(request: WorkerRequest) -> OcrResponse {
             vnRequest.recognitionLanguages = langs
         }
 
-        let handler = VNImageRequestHandler(cgImage: targetImage, options: [:])
+        let handler: VNImageRequestHandler
+        if let pixelBuffer = makePixelBuffer(from: targetImage) {
+            handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, options: [:])
+        } else {
+            handler = VNImageRequestHandler(cgImage: targetImage, options: [:])
+        }
         do {
             try handler.perform([vnRequest])
         } catch {
