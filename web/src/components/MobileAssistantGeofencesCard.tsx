@@ -203,6 +203,10 @@ export function MobileAssistantGeofencesCard({
   const mountedRef = useRef(true);
   const locateSeqRef = useRef(0);
   const deviceRefreshSeqRef = useRef(0);
+  const lastAppliedServerDevicesSeqRef = useRef(0);
+  const lastAppliedNativeDeviceSeqRef = useRef(0);
+  const latestServerDevicesRef = useRef<MobileAssistantDeviceSummary[]>([]);
+  const latestNativeDeviceRef = useRef<MobileAssistantDeviceSummary | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -219,26 +223,35 @@ export function MobileAssistantGeofencesCard({
     nativeRes: PromiseSettledResult<NativePersonalAssistantStatus | null>,
     isInitialLoad: boolean,
   ) => {
-    if (!mountedRef.current || seq !== deviceRefreshSeqRef.current) return;
-    const nativeDevice = nativeRes.status === 'fulfilled'
-      ? nativeStatusToDeviceSummary(nativeRes.value)
-      : null;
-    if (nativeDevice) {
-      setLocalNativeDeviceId(nativeDevice.deviceId);
-    } else if (isInitialLoad) {
-      setLocalNativeDeviceId(null);
+    if (!mountedRef.current) return;
+
+    let updated = false;
+    const serverSucceeded = devicesRes.status === 'fulfilled' && Array.isArray(devicesRes.value);
+    if (serverSucceeded && seq > lastAppliedServerDevicesSeqRef.current) {
+      lastAppliedServerDevicesSeqRef.current = seq;
+      latestServerDevicesRef.current = devicesRes.value;
+      updated = true;
     }
-    if (devicesRes.status === 'fulfilled' && Array.isArray(devicesRes.value)) {
-      setDevices(mergeDeviceLists(devicesRes.value, nativeDevice));
+
+    if (nativeRes.status === 'fulfilled' && seq > lastAppliedNativeDeviceSeqRef.current) {
+      const nextNative = nativeStatusToDeviceSummary(nativeRes.value);
+      lastAppliedNativeDeviceSeqRef.current = seq;
+      latestNativeDeviceRef.current = nextNative;
+      setLocalNativeDeviceId(nextNative?.deviceId ?? null);
+      updated = true;
+    }
+
+    if (updated) {
+      setDevices(mergeDeviceLists(latestServerDevicesRef.current, latestNativeDeviceRef.current));
+    }
+
+    if (lastAppliedServerDevicesSeqRef.current > 0 || latestNativeDeviceRef.current !== null) {
       setDeviceLoadError(null);
-    } else if (nativeDevice) {
-      setDevices((prev) => mergeDeviceLists(isInitialLoad ? [] : prev, nativeDevice));
-      setDeviceLoadError(null);
-    } else if (isInitialLoad) {
+    } else if (isInitialLoad && devicesRes.status === 'rejected') {
       setDevices([]);
       setDeviceLoadError(
         extractApiErrorMessage(
-          devicesRes.status === 'rejected' ? devicesRes.reason : null,
+          devicesRes.reason,
           tRef.current('mobile_assistant_geofences.error_devices_load'),
         ),
       );

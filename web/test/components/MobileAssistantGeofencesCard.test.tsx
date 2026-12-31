@@ -598,6 +598,60 @@ describe('MobileAssistantGeofencesCard', () => {
     expect(Array.from(selectAfter.options).map((o) => o.value)).toEqual(['', 'iphone-main']);
   });
 
+  it('keeps initial successful device list when a later modal refresh fails, preserves surviving source on partial failure, and accepts newer empty snapshot', async () => {
+    let resolveInitialDevices!: (list: MobileAssistantDeviceSummary[]) => void;
+    let rejectInitialRules!: (err: unknown) => void;
+    apiMocks.listGeofences.mockImplementationOnce(
+      () => new Promise((_resolve, reject) => { rejectInitialRules = reject; }),
+    );
+    apiMocks.listDevices.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveInitialDevices = resolve; }),
+    );
+
+    const { findByTestId, getByTestId } = render(
+      <MobileAssistantGeofencesCard activeServerId="srv-1" activeSessionName="deck_home_brain" />,
+    );
+
+    // 1) Modal opens while initial device query hangs; refresh fails temporarily.
+    apiMocks.listDevices.mockRejectedValueOnce(new Error('temporary refresh failure'));
+    fireEvent.click(getByTestId('mag-add-btn'));
+    await findByTestId('mag-editor-modal');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    // Initial device query succeeds afterwards and rules 404s -> device MUST appear!
+    resolveInitialDevices([SAMPLE_DEVICE]);
+    rejectInitialRules(new ApiError(404, JSON.stringify({ error: 'not_found' })));
+    await findByTestId('mag-error-banner');
+    await waitFor(() => {
+      const select = getByTestId('mag-device-select') as HTMLSelectElement;
+      expect(Array.from(select.options).map((o) => o.value)).toEqual(['', 'iphone-main']);
+    });
+
+    // 2) Partial failure preserves surviving source (native succeeds while server rejects).
+    apiMocks.getNativeStatus.mockResolvedValueOnce({
+      supported: true,
+      deviceId: 'local-phone-1',
+      platform: 'ios',
+      deviceName: 'Local iPhone',
+      capabilities: { location: true },
+    });
+    apiMocks.listDevices.mockRejectedValueOnce(new Error('server down'));
+    fireEvent.click(getByTestId('mag-add-btn'));
+    await waitFor(() => {
+      const select = getByTestId('mag-device-select') as HTMLSelectElement;
+      expect(Array.from(select.options).map((o) => o.value)).toEqual(['', 'iphone-main', 'local-phone-1']);
+    });
+
+    // 3) Newer successful empty server list replaces old server snapshot while preserving native device.
+    apiMocks.getNativeStatus.mockRejectedValueOnce(new Error('native error'));
+    apiMocks.listDevices.mockResolvedValueOnce([]);
+    fireEvent.click(getByTestId('mag-add-btn'));
+    await waitFor(() => {
+      const select = getByTestId('mag-device-select') as HTMLSelectElement;
+      expect(Array.from(select.options).map((o) => o.value)).toEqual(['', 'local-phone-1']);
+    });
+  });
+
   it('cancels pending native/browser locate when user clicks a device chip, edits coordinates, or changes device', async () => {
     apiMocks.listGeofences.mockResolvedValue([]);
     apiMocks.listDevices.mockResolvedValue([SAMPLE_DEVICE]);
