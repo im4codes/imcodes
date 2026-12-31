@@ -205,7 +205,49 @@ describe('server advisory-council /identities route validation & real WsBridge R
       roleGuidance: 'Adopted focus.',
     });
 
-    // GET /config?includeIdentities=1 fetches live slotIdentities via real WsBridge.
+    // GET /config?includeIdentities=1 fetches live slotIdentities via real WsBridge
+    // and MUST NOT persist config or broadcast even if daemon returns a config payload (R3 P0 #2).
+    let configWrites = 0;
+    const trackingDb = {
+      queryOne: async <T>(sql: string, params: unknown[] = []): Promise<T | null> => {
+        const s = sql.replace(/\s+/g, ' ').trim();
+        if (s.startsWith('UPDATE sessions')) configWrites += 1;
+        return db.queryOne<T>(sql, params);
+      },
+      query: db.query,
+      execute: db.execute,
+    } as unknown as Database;
+    const broadcasts: Array<Record<string, unknown>> = [];
+    const roBridge = Object.create(WsBridge.prototype) as WsBridge & {
+      serverId: string;
+      sendToDaemon: (payload: string) => boolean;
+    };
+    roBridge.serverId = 'srv_1';
+    roBridge.sendToDaemon = (payload: string) => {
+      const parsed = JSON.parse(payload) as Record<string, unknown>;
+      outboundFrames.push(parsed);
+      queueMicrotask(() => {
+        void handleAdvisoryCouncilWsMessage(
+          trackingDb,
+          'srv_1',
+          {
+            type: 'advisory_council.apply_result',
+            requestId: String(parsed.requestId),
+            result: {
+              ok: true,
+              config: { templateId: null, slots: [], updatedAt: 99999 },
+              slotIdentities: {
+                slot_1: { content: 'Custom adopted text', source: 'custom', overLimit: false, sessionName: 'deck_sub_1' },
+              },
+            },
+          },
+          (frame) => { broadcasts.push(frame); },
+        );
+      });
+      return true;
+    };
+    setAdvisoryCouncilRouteDepsForTests({ getBridge: () => roBridge });
+
     const cfgRes = await app.request(
       `${ADVISORY_COUNCIL_API_PATH}/config?serverId=srv_1&sessionName=deck_app_brain&includeIdentities=1`,
       { headers: { Authorization: `Bearer ${token}` } },
@@ -215,7 +257,9 @@ describe('server advisory-council /identities route validation & real WsBridge R
       action: 'get_identities',
       sessionName: 'deck_app_brain',
     });
-    const cfgBody = await cfgRes.json() as { slotIdentities?: Record<string, { content: string }> };
+    const cfgBody = await cfgRes.json() as { slotIdentities?: Record<string, { content: string; sessionName?: string }> };
     expect(cfgBody.slotIdentities?.slot_1?.content).toBe('Custom adopted text');
+    expect(configWrites).toBe(0);
+    expect(broadcasts).toHaveLength(0);
   });
 });

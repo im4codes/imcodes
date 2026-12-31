@@ -62,6 +62,7 @@ export interface AdvisoryCouncilRpcOutcome {
 interface PendingRpc {
   serverId: string;
   sessionName: string;
+  action: AdvisoryCouncilRpcAction | 'drift_ack';
   timer: ReturnType<typeof setTimeout>;
   resolve: (outcome: AdvisoryCouncilRpcOutcome) => void;
 }
@@ -132,6 +133,7 @@ export function registerPendingAdvisoryCouncilRpc(params: {
     pendingRpcs.set(requestId, {
       serverId: params.serverId,
       sessionName: params.sessionName,
+      action: params.action,
       timer,
       resolve,
     });
@@ -178,6 +180,7 @@ export function registerPendingAdvisoryCouncilDriftAckRpc(params: {
     pendingRpcs.set(requestId, {
       serverId: params.serverId,
       sessionName: params.sessionName,
+      action: 'drift_ack',
       timer,
       resolve,
     });
@@ -333,6 +336,16 @@ export async function handleAdvisoryCouncilWsMessage(
     const rawResult = (msg.result && typeof msg.result === 'object')
       ? (msg.result as AdvisoryCouncilRpcOutcome)
       : { ok: false, error: ADVISORY_COUNCIL_ERRORS.INTERNAL_ERROR, message: 'Malformed daemon reply' };
+    // `get_identities` is strictly read-only: never persist or broadcast config on its reply.
+    if (pending.action === 'get_identities') {
+      pending.resolve({
+        ok: rawResult.ok,
+        ...(rawResult.slotIdentities ? { slotIdentities: rawResult.slotIdentities } : {}),
+        ...(rawResult.error ? { error: rawResult.error } : {}),
+        ...(rawResult.message ? { message: rawResult.message } : {}),
+      });
+      return true;
+    }
     if (rawResult.config) {
       const normalized = normalizeAdvisoryCouncilConfig(rawResult.config);
       if (normalized) {

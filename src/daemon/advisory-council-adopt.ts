@@ -37,6 +37,7 @@ import { getActiveServerLink, type ActiveServerLink } from './active-server-link
 import { isSessionOrgBound } from './advisory-council-drift-watchdog.js';
 import {
   buildCasExpected,
+  isAdvisorManagedSharedBlock,
   normalizeRefreshResult,
   readSlotIdentitySnapshots,
   type RefreshSessionIdentityResult,
@@ -604,6 +605,7 @@ export async function adoptSubSessionUnlocked(
     ...(stance ? { stance } : {}),
     parentBrainSession: brain.name,
     adopted: true,
+    hasManagedSharedBlock: hasSharedIdentity,
     ...(composed.escapedExisting ? { sharedMarkersEscaped: true } : {}),
   };
   const updatedTarget: SessionRecord = {
@@ -683,7 +685,12 @@ export async function adoptSubSessionUnlocked(
   if (!deps.suppressConfigSync) {
     helpers.emitCouncilConfigSync(link, freshBrain.name, nextConfig);
   }
-  const slotIdentities = await readSlotIdentitySnapshots(nextSlots, serverId, deps);
+  const slotIdentities = await readSlotIdentitySnapshots(
+    nextSlots,
+    serverId,
+    deps,
+    Boolean(prevConfig?.sharedIdentity),
+  );
   if (refreshError) {
     return {
       ok: false,
@@ -758,14 +765,22 @@ export async function detachAdoptedAdvisorRecordUnlocked(
       };
     }
     if (existingIdentity?.content) {
-      const stripped = stripCouncilSharedIdentityBlock(existingIdentity.content, {
-        unescapeBody: prevMeta?.sharedMarkersEscaped === true,
-      });
-      if (stripped !== existingIdentity.content.normalize('NFC').replace(/\r\n?/gu, '\n').trim()) {
-        previousIdentityContent = existingIdentity.content;
-        previousIdentityCas = buildCasExpected(existingIdentity);
-        strippedIdentityContent = stripped;
-        shouldRestoreIdentity = true;
+      const hasManagedShared = isAdvisorManagedSharedBlock(
+        prevMeta,
+        existingIdentity.content,
+        Boolean(getAdvisoryCouncilConfigFromSession(lookup(brain.name) ?? brain)?.sharedIdentity),
+      );
+      if (hasManagedShared) {
+        const stripped = stripCouncilSharedIdentityBlock(existingIdentity.content, {
+          isManaged: true,
+          unescapeBody: prevMeta?.sharedMarkersEscaped === true,
+        });
+        if (stripped !== existingIdentity.content) {
+          previousIdentityContent = existingIdentity.content;
+          previousIdentityCas = buildCasExpected(existingIdentity);
+          strippedIdentityContent = stripped;
+          shouldRestoreIdentity = true;
+        }
       }
     }
   }
@@ -844,7 +859,44 @@ export async function detachAdoptedAdvisorRecordUnlocked(
     }
 
     if (shouldRestoreIdentity && refreshFn) {
-      await refreshFn(target.name).catch(() => undefined);
+      const rawRefresh = await refreshFn(target.name).catch((err) => ({
+        ok: false,
+        message: err instanceof Error ? err.message : String(err),
+      }));
+      const refreshRes = normalizeRefreshResult(rawRefresh);
+      if (!refreshRes.ok) {
+        // Restore previous identity and pin so detach stays atomic and retryable.
+        if (previousIdentityContent !== null) {
+          await putIdentityFn({
+            scope: SESSION_IDENTITY_SCOPES.SESSION,
+            scopeKey,
+            content: previousIdentityContent,
+            source: 'mcp',
+            ...(writtenIdentityCas ?? {}),
+          }).catch(() => undefined);
+        }
+        await setSubSessionPinOnDaemon(
+          {
+            callerName: brain.name,
+            target: target.name,
+            pinned: true,
+          },
+          {
+            getSession: (name) => lookup(name) ?? undefined,
+            listSessions: listAll,
+            upsertSession: upsertFn,
+            persistSession: (rec, name) => persistFn(rec, name),
+            serverLink: link,
+            now: () => now,
+            getActivePairs: () => [],
+          },
+        ).catch(() => undefined);
+        return {
+          ok: false,
+          error: ADVISORY_COUNCIL_ERRORS.INTERNAL_ERROR,
+          message: `Failed to refresh detached advisor identity for "${target.name}": ${refreshRes.message ?? 'runtime refresh failed'}`,
+        };
+      }
     }
 
     const unpinnedTarget = lookup(target.name) ?? target;

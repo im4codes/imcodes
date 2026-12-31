@@ -174,4 +174,44 @@ describe('shared/advisory-council-identity', () => {
     expect(cleared.content).toBe(rawUserIdentity);
     expect(cleared.escapedExisting).toBe(false);
   });
+
+  it('preserves user text starting directly with paired markers and CRLF line endings (Round 3 P0 #1)', () => {
+    const rawCrlfStartingWithMarkers = [
+      IMCODES_COUNCIL_SHARED_IDENTITY_START,
+      'KEEP',
+      IMCODES_COUNCIL_SHARED_IDENTITY_END,
+      'SUFFIX',
+    ].join('\r\n');
+
+    // Unmanaged content starting at offset 0 with START..END is untouched when isManaged=false.
+    expect(stripCouncilSharedIdentityBlock(rawCrlfStartingWithMarkers, { isManaged: false })).toBe(
+      rawCrlfStartingWithMarkers,
+    );
+    expect(extractCouncilSharedIdentity(rawCrlfStartingWithMarkers, { isManaged: false })).toBe('');
+    expect(extractAdvisorIndividualIdentity(rawCrlfStartingWithMarkers, { isManaged: false })).toBe(
+      rawCrlfStartingWithMarkers,
+    );
+
+    // No shared identity injected -> exact original CRLF untouched.
+    const noShared = composeAdvisorSessionIdentityDetailed({
+      sharedIdentity: '',
+      existingContent: rawCrlfStartingWithMarkers,
+      existingIsManaged: false,
+    });
+    expect(noShared.content).toBe(rawCrlfStartingWithMarkers);
+    expect(noShared.escapedExisting).toBe(false);
+
+    // Inject shared block -> KEEP and CRLF remain intact; detach/clear restores byte-for-byte!
+    const injected = composeAdvisorSessionIdentityDetailed({
+      sharedIdentity: 'Managed Shared V1',
+      existingContent: rawCrlfStartingWithMarkers,
+      existingIsManaged: false,
+    });
+    expect(injected.escapedExisting).toBe(true);
+    expect(extractCouncilSharedIdentity(injected.content, { isManaged: true })).toBe('Managed Shared V1');
+    expect(injected.content).toContain('KEEP');
+    expect(stripCouncilSharedIdentityBlock(injected.content, { isManaged: true, unescapeBody: true })).toBe(
+      rawCrlfStartingWithMarkers,
+    );
+  });
 });

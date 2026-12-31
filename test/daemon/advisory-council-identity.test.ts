@@ -241,6 +241,7 @@ describe('daemon two-layer Advisory Council identities', () => {
       content: customText,
       source: 'custom',
       overLimit: false,
+      sessionName: adoptedSub.name,
     });
 
     // Re-applying template without sharedIdentity preserves existing sharedIdentity.
@@ -514,6 +515,171 @@ describe('daemon two-layer Advisory Council identities', () => {
     );
     expect(retried.ok).toBe(true);
     expect(h.refreshed).toContain(sub1);
+  });
+
+  it('preserves user text starting at offset 0 with paired markers + CRLF across adopt, shared update, apply clear, re-inject, and detach (R3 P0 #1)', async () => {
+    const sub = makeSub('deck_sub_offset0', 'Offset0 Sub');
+    const original = [
+      IMCODES_COUNCIL_SHARED_IDENTITY_START,
+      'KEEP',
+      IMCODES_COUNCIL_SHARED_IDENTITY_END,
+      'SUFFIX',
+    ].join('\r\n');
+    const h = makeHarness([sub]);
+    h.setIdentityDirect(sessionIdentitySessionKey('srv_1', sub.name), original);
+
+    // Path A: adopt with NO shared -> detach keeps KEEP & CRLF byte-for-byte.
+    const adoptA = await adoptSubSessionIntoCouncil(
+      'deck_app_brain',
+      { subSessionName: sub.name, roleLabel: 'Offset0 Sub' },
+      h.deps,
+    );
+    expect(adoptA.ok).toBe(true);
+    expect(h.getContent(sub.name)).toBe(original);
+    const detachA = await detachAdvisoryCouncilSlot('deck_app_brain', { subSessionName: sub.name }, h.deps);
+    expect(detachA.ok).toBe(true);
+    expect(h.getContent(sub.name)).toBe(original);
+
+    // Path B: adopt with NO shared -> first set shared -> clear via apply -> verify ZERO leftover escapes -> re-inject -> detach.
+    expect((await adoptSubSessionIntoCouncil('deck_app_brain', { subSessionName: sub.name, roleLabel: 'Offset0 Sub' }, h.deps)).ok).toBe(true);
+    expect((await executeAdvisoryCouncilManage(
+      'deck_app_brain',
+      { action: ADVISORY_COUNCIL_ACTION.UPDATE_IDENTITIES, sharedIdentity: 'Managed Shared V1' },
+      h.deps,
+    )).ok).toBe(true);
+    expect(h.getContent(sub.name)).toContain('KEEP');
+
+    // Clear via applyAdvisoryCouncilConfig -> must unescape cleanly (zero `<!--\`).
+    const clearedViaApply = await applyAdvisoryCouncilConfig(
+      'deck_app_brain',
+      { sharedIdentity: '' },
+      h.deps,
+    );
+    expect(clearedViaApply.ok).toBe(true);
+    expect(h.getContent(sub.name)).toBe(original);
+    expect(h.getContent(sub.name)).not.toContain('<!--\\');
+
+    // Re-inject shared -> detach restores exact original byte-for-byte.
+    expect((await executeAdvisoryCouncilManage(
+      'deck_app_brain',
+      { action: ADVISORY_COUNCIL_ACTION.UPDATE_IDENTITIES, sharedIdentity: 'Managed Shared V2' },
+      h.deps,
+    )).ok).toBe(true);
+    expect((await detachAdvisoryCouncilSlot('deck_app_brain', { subSessionName: sub.name }, h.deps)).ok).toBe(true);
+    expect(h.getContent(sub.name)).toBe(original);
+  });
+
+  it('rolls back reused slot metadata/applied config on apply failure and retries refresh for guidance-only apply (R3 P0 #3)', async () => {
+    const h = makeHarness();
+    const initial = await applyAdvisoryCouncilConfig(
+      'deck_app_brain',
+      { templateId: 'ops_infra_2', sharedIdentity: 'V1' },
+      h.deps,
+    );
+    expect(initial.ok).toBe(true);
+    const [s1, s2] = initial.config!.slots;
+    const sub1 = s1!.sessionName!;
+    const sub2 = s2!.sessionName!;
+
+    // Inject write failure on slot 2 while BOTH slots update shared + roleGuidance.
+    const origPut = h.deps.putIdentity!;
+    let failSlot2 = true;
+    h.deps.putIdentity = async (args) => {
+      if (failSlot2 && args.scopeKey === sessionIdentitySessionKey('srv_1', sub2)) {
+        failSlot2 = false;
+        throw new Error('slot2 write failed');
+      }
+      return origPut(args);
+    };
+    const nextSlots = [
+      { ...s1!, roleGuidance: 'NEW0' },
+      { ...s2!, roleGuidance: 'NEW1' },
+    ];
+    const failedApply = await applyAdvisoryCouncilConfig(
+      'deck_app_brain',
+      { slots: nextSlots, sharedIdentity: 'V2' },
+      h.deps,
+    );
+    expect(failedApply.ok).toBe(false);
+    // Converged config MUST NOT retain NEW0 after rollback!
+    expect(failedApply.config?.slots.find((s) => s.slotId === s1!.slotId)?.roleGuidance).not.toBe('NEW0');
+    expect(h.getContent(sub1)).not.toContain('NEW0');
+
+    // Retry identical apply -> BOTH NEW0 and V2 must land on disk!
+    const retryApply = await applyAdvisoryCouncilConfig(
+      'deck_app_brain',
+      { slots: nextSlots, sharedIdentity: 'V2' },
+      h.deps,
+    );
+    expect(retryApply.ok).toBe(true);
+    expect(h.getContent(sub1)).toContain('NEW0');
+    expect(extractCouncilSharedIdentity(h.getContent(sub1))).toBe('V2');
+    expect(h.getContent(sub2)).toContain('NEW1');
+
+    // Guidance-only apply where runtime refresh fails -> identical retry MUST re-run refresh!
+    let failRefresh = true;
+    h.deps.refreshSessionIdentity = async (name) => {
+      h.refreshed.push(name);
+      if (failRefresh) return { ok: false, message: 'transient refresh fail' };
+      return { ok: true };
+    };
+    const guidSlots = [
+      { ...s1!, roleGuidance: 'GUID_ONLY' },
+      { ...s2!, roleGuidance: 'NEW1' },
+    ];
+    const refreshFailRes = await applyAdvisoryCouncilConfig('deck_app_brain', { slots: guidSlots }, h.deps);
+    expect(refreshFailRes.ok).toBe(false);
+
+    failRefresh = false;
+    h.refreshed.length = 0;
+    const refreshRetryRes = await applyAdvisoryCouncilConfig('deck_app_brain', { slots: guidSlots }, h.deps);
+    expect(refreshRetryRes.ok).toBe(true);
+    expect(h.refreshed).toContain(sub1);
+  });
+
+  it('skips stopped advisors during update_identities refresh and rolls back online detach when refresh fails (R3 P0 #4)', async () => {
+    const onlineSub = makeSub('deck_sub_online', 'Online');
+    const stoppedSub = makeSub('deck_sub_stopped_roster', 'Stopped');
+    const h = makeHarness([onlineSub, stoppedSub]);
+    h.setIdentityDirect(sessionIdentitySessionKey('srv_1', onlineSub.name), 'Online custom');
+    h.setIdentityDirect(sessionIdentitySessionKey('srv_1', stoppedSub.name), 'Stopped custom');
+
+    await executeAdvisoryCouncilManage(
+      'deck_app_brain',
+      { action: ADVISORY_COUNCIL_ACTION.APPLY_TEMPLATE, templateId: 'lightweight_1', sharedIdentity: 'Norm V1' },
+      h.deps,
+    );
+    expect((await adoptSubSessionIntoCouncil('deck_app_brain', { subSessionName: onlineSub.name, roleLabel: 'Online' }, h.deps)).ok).toBe(true);
+    expect((await adoptSubSessionIntoCouncil('deck_app_brain', { subSessionName: stoppedSub.name, roleLabel: 'Stopped' }, h.deps)).ok).toBe(true);
+
+    // Stop stoppedSub while leaving it in Brain roster.
+    const st = h.localStore.get(stoppedSub.name)!;
+    h.localStore.set(stoppedSub.name, { ...st, state: 'stopped' });
+
+    h.deps.refreshSessionIdentity = async (name) => {
+      h.refreshed.push(name);
+      if (name === stoppedSub.name) return { ok: false, message: 'session identity target is unavailable' };
+      return { ok: true };
+    };
+    h.refreshed.length = 0;
+    const updRes = await executeAdvisoryCouncilManage(
+      'deck_app_brain',
+      { action: ADVISORY_COUNCIL_ACTION.UPDATE_IDENTITIES, sharedIdentity: 'Norm V2' },
+      h.deps,
+    );
+    expect(updRes.ok).toBe(true);
+    expect(h.refreshed).toContain(onlineSub.name);
+    expect(h.refreshed).not.toContain(stoppedSub.name);
+
+    // Online detach where refresh fails -> MUST return ok=false, keep slot in roster, and restore identity!
+    const beforeDetachContent = h.getContent(onlineSub.name);
+    h.deps.refreshSessionIdentity = async () => ({ ok: false, message: 'runtime stuck' });
+    const badDetach = await detachAdvisoryCouncilSlot('deck_app_brain', { subSessionName: onlineSub.name }, h.deps);
+    expect(badDetach.ok).toBe(false);
+    expect(h.getContent(onlineSub.name)).toBe(beforeDetachContent);
+    expect(
+      getAdvisoryCouncilConfigFromSession(h.localStore.get('deck_app_brain'))?.slots.some((s) => s.sessionName === onlineSub.name),
+    ).toBe(true);
   });
 
   it('validates MCP update_identities input cleanly', () => {

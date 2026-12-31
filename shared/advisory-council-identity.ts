@@ -86,29 +86,34 @@ interface MarkedBlockRange {
 /**
  * Match a managed START..END block ONLY when the START line appears at offset 0.
  * Never scans into downstream user text to avoid deleting pasted marker pairs.
+ * Operates on exact string offsets without normalizing line endings in the remainder.
  */
 function findLeadingMarkedBlockRange(
   text: string,
   startMarker: string,
   endMarker: string,
 ): MarkedBlockRange | null {
-  const lines = text.split('\n');
-  if (lines.length === 0 || lines[0]!.trim() !== startMarker) {
+  let pos = 0;
+  const len = text.length;
+  const firstNl = text.indexOf('\n');
+  const firstLineEnd = firstNl >= 0 ? firstNl : len;
+  const firstLine = text.slice(0, firstLineEnd).replace(/\r$/u, '');
+  if (firstLine.trim() !== startMarker) {
     return null;
   }
-  const openInnerStart = lines[0]!.length + 1;
-  let offset = openInnerStart;
-  for (let i = 1; i < lines.length; i += 1) {
-    const line = lines[i]!;
-    const lineStart = offset;
-    const lineEnd = lineStart + line.length;
+  const openInnerStart = firstNl >= 0 ? firstNl + 1 : len;
+  pos = openInnerStart;
+  while (pos <= len) {
+    const nextNl = text.indexOf('\n', pos);
+    const lineEnd = nextNl >= 0 ? nextNl : len;
+    const line = text.slice(pos, lineEnd).replace(/\r$/u, '');
     if (line.trim() === endMarker) {
-      const inner = openInnerStart <= lineStart
-        ? text.slice(openInnerStart, Math.max(openInnerStart, lineStart - 1))
-        : '';
-      return { start: 0, end: lineEnd, inner: inner.trim() };
+      const innerEnd = pos > openInnerStart ? pos - 1 : openInnerStart;
+      const inner = text.slice(openInnerStart, innerEnd).replace(/\r$/u, '').trim();
+      return { start: 0, end: nextNl >= 0 ? nextNl + 1 : len, inner };
     }
-    offset = lineEnd + 1;
+    if (nextNl < 0) break;
+    pos = nextNl + 1;
   }
   return null;
 }
@@ -151,33 +156,51 @@ function wrapBlock(startMarker: string, content: string, endMarker: string): str
 /**
  * Strip ONLY a leading managed Council Shared Identity block at offset 0.
  * Never deletes paired markers occurring inside user-authored text.
+ * Preserves original line endings (including CRLF) inside the user body.
+ * When `isManaged` is explicitly `false`, returns the original content untouched.
  * When `unescapeBody` is true (e.g. on detach after managed adoption), reverses
  * one layer of `escapeCouncilIdentityMarkers` so original text is restored byte-for-byte.
  */
 export function stripCouncilSharedIdentityBlock(
   content: string | null | undefined,
-  opts?: { unescapeBody?: boolean },
+  opts?: { unescapeBody?: boolean; isManaged?: boolean },
 ): string {
   if (typeof content !== 'string') return '';
-  const normalized = normalizeText(content);
-  const leadingTrimmed = normalized.trimStart();
+  if (opts?.isManaged === false) return content;
   const match = findLeadingMarkedBlockRange(
-    leadingTrimmed,
+    content,
     IMCODES_COUNCIL_SHARED_IDENTITY_START,
     IMCODES_COUNCIL_SHARED_IDENTITY_END,
   );
-  const remainder = match
-    ? leadingTrimmed.slice(match.end).replace(/^\n+/u, '')
-    : normalized;
+  if (!match) {
+    // Fallback only if there was leading whitespace before a managed block.
+    const leadingTrimmed = content.trimStart();
+    if (leadingTrimmed !== content) {
+      const trimmedMatch = findLeadingMarkedBlockRange(
+        leadingTrimmed,
+        IMCODES_COUNCIL_SHARED_IDENTITY_START,
+        IMCODES_COUNCIL_SHARED_IDENTITY_END,
+      );
+      if (trimmedMatch) {
+        const remainder = leadingTrimmed.slice(trimmedMatch.end).replace(/^(?:\r?\n)+/u, '');
+        return opts?.unescapeBody ? unescapeCouncilIdentityMarkers(remainder) : remainder;
+      }
+    }
+    return content;
+  }
+  const remainder = content.slice(match.end).replace(/^(?:\r?\n)+/u, '');
   return opts?.unescapeBody ? unescapeCouncilIdentityMarkers(remainder) : remainder;
 }
 
 /** Extract the leading Council Shared Identity text (unescaped), or empty string when absent. */
-export function extractCouncilSharedIdentity(content: string | null | undefined): string {
+export function extractCouncilSharedIdentity(
+  content: string | null | undefined,
+  opts?: { isManaged?: boolean },
+): string {
   if (typeof content !== 'string') return '';
-  const normalized = normalizeText(content).trimStart();
+  if (opts?.isManaged === false) return '';
   const match = findLeadingMarkedBlockRange(
-    normalized,
+    content.trimStart(),
     IMCODES_COUNCIL_SHARED_IDENTITY_START,
     IMCODES_COUNCIL_SHARED_IDENTITY_END,
   );
@@ -212,11 +235,14 @@ export function hasManagedAdvisorIndividualBlock(content: string | null | undefi
  */
 export function extractAdvisorIndividualIdentity(
   content: string | null | undefined,
-  opts?: { unescape?: boolean },
+  opts?: { unescape?: boolean; isManaged?: boolean },
 ): string {
-  const withoutShared = stripCouncilSharedIdentityBlock(content);
+  const withoutShared = stripCouncilSharedIdentityBlock(content, { isManaged: opts?.isManaged });
   if (!withoutShared) return '';
   const shouldUnescape = opts?.unescape !== false;
+  if (opts?.isManaged === false) {
+    return withoutShared;
+  }
   const match = findFirstStandaloneBlock(
     withoutShared,
     IMCODES_ADVISOR_INDIVIDUAL_IDENTITY_START,
@@ -285,22 +311,22 @@ export function composeAdvisorSessionIdentityDetailed(params: {
     }
   } else if (typeof params.existingContent === 'string') {
     if (!isManaged) {
-      // Raw unmanaged custom identity: NEVER strip marker blocks or line whitespace inside user text.
-      const rawBody = normalizeText(params.existingContent);
+      // Raw unmanaged custom identity: NEVER strip marker blocks or normalize line endings inside user text.
+      const rawBody = params.existingContent;
       if (rawBody.trim()) {
         if (sharedClean) {
           const escaped = escapeCouncilIdentityMarkers(rawBody);
           escapedExisting = escaped !== rawBody;
           individualSection = escaped;
         } else {
-          // No shared block being injected: leave raw unmanaged text completely untouched.
+          // No shared block being injected: leave raw unmanaged text byte-for-byte untouched.
           individualSection = rawBody;
         }
       }
     } else {
-      const stripped = stripCouncilSharedIdentityBlock(params.existingContent);
+      const stripped = stripCouncilSharedIdentityBlock(params.existingContent, { isManaged: true });
       if (stripped.trim()) {
-        // Already managed: preserve the entire non-shared individual section verbatim;
+        // Already managed: preserve the entire non-shared individual section verbatim (incl. CRLF);
         // unescape only when explicitly unwrapping the shared block back to raw text.
         if (!sharedClean && params.unescapeBodyWhenUnwrapped) {
           individualSection = unescapeCouncilIdentityMarkers(stripped);

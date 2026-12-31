@@ -269,12 +269,26 @@ export async function writeIdentityWithCasRetry(params: {
   return { ok: false, conflict: true, message: `Concurrent identity edit conflict for "${params.sessionName}"; please retry` };
 }
 
+export function isAdvisorManagedSharedBlock(
+  meta: { hasManagedSharedBlock?: boolean } | null | undefined,
+  content: string | null | undefined,
+  configHasSharedIdentity: boolean,
+): boolean {
+  if (meta?.hasManagedSharedBlock === true) return true;
+  if (meta?.hasManagedSharedBlock === false) return false;
+  // Legacy advisors written before explicit tracking only own a shared block when
+  // the Brain config actually carries sharedIdentity and the content starts with it.
+  return configHasSharedIdentity && hasManagedCouncilSharedIdentityBlock(content);
+}
+
 export async function readSlotIdentitySnapshots(
   slots: readonly AdvisoryCouncilSlotConfig[],
   serverId: string,
-  deps: Pick<AdvisoryCouncilProvisionDeps, 'getIdentity'>,
+  deps: Pick<AdvisoryCouncilProvisionDeps, 'getIdentity' | 'getSession'>,
+  configHasSharedIdentity = false,
 ): Promise<Record<string, AdvisoryCouncilSlotIdentitySnapshot>> {
   const getIdentityFn = deps.getIdentity ?? getLocalSessionIdentityProfileStrict;
+  const lookup = deps.getSession ?? getSession;
   const snapshots: Record<string, AdvisoryCouncilSlotIdentitySnapshot> = {};
   for (const slot of slots) {
     if (slot.roleGuidance && slot.roleGuidance.trim()) {
@@ -283,11 +297,12 @@ export async function readSlotIdentitySnapshots(
         content: slot.roleGuidance,
         source: 'guidance',
         overLimit: len > ADVISORY_COUNCIL_INDIVIDUAL_IDENTITY_MAX_CHARS,
+        sessionName: slot.sessionName ?? null,
       };
       continue;
     }
     if (!slot.sessionName) {
-      snapshots[slot.slotId] = { content: '', source: 'empty', overLimit: false };
+      snapshots[slot.slotId] = { content: '', source: 'empty', overLimit: false, sessionName: null };
       continue;
     }
     try {
@@ -296,23 +311,44 @@ export async function readSlotIdentitySnapshots(
         sessionIdentitySessionKey(serverId, slot.sessionName),
       );
       if (!existing?.content) {
-        snapshots[slot.slotId] = { content: '', source: 'empty', overLimit: false };
+        snapshots[slot.slotId] = {
+          content: '',
+          source: 'empty',
+          overLimit: false,
+          sessionName: slot.sessionName,
+        };
         continue;
       }
       // Do not surface boilerplate generated for non-adopted role identities when roleGuidance is empty.
       const isAdopted = slot.adopted === true;
+      const meta = getAdvisorMetadataFromSession(lookup(slot.sessionName));
+      const isManagedShared = isAdvisorManagedSharedBlock(meta, existing.content, configHasSharedIdentity);
       if (!isAdopted && hasManagedAdvisorIndividualBlock(existing.content)) {
-        snapshots[slot.slotId] = { content: '', source: 'empty', overLimit: false };
+        snapshots[slot.slotId] = {
+          content: '',
+          source: 'empty',
+          overLimit: false,
+          sessionName: slot.sessionName,
+        };
         continue;
       }
-      const extracted = extractAdvisorIndividualIdentity(existing.content);
+      const extracted = extractAdvisorIndividualIdentity(existing.content, {
+        isManaged: isManagedShared,
+        unescape: meta?.sharedMarkersEscaped === true,
+      });
       snapshots[slot.slotId] = {
         content: extracted,
         source: extracted ? 'custom' : 'empty',
         overLimit: [...extracted].length > ADVISORY_COUNCIL_INDIVIDUAL_IDENTITY_MAX_CHARS,
+        sessionName: slot.sessionName,
       };
     } catch {
-      snapshots[slot.slotId] = { content: '', source: 'empty', overLimit: false };
+      snapshots[slot.slotId] = {
+        content: '',
+        source: 'empty',
+        overLimit: false,
+        sessionName: slot.sessionName,
+      };
     }
   }
   return snapshots;
@@ -326,8 +362,6 @@ export async function getAdvisoryCouncilIdentitiesUnlocked(
   const lookup = deps.getSession ?? getSession;
   const listAll = deps.listSessions ?? (() => listSessions());
   const resolveServerId = deps.resolveServerId ?? helpers.resolveServerId;
-  const orgPred = deps.isOrgBound ?? isSessionOrgBound;
-  const now = (deps.now ?? Date.now)();
 
   const auth = helpers.validateBrainCaller(callerName, lookup);
   if (!auth.ok) return auth.result;
@@ -336,23 +370,18 @@ export async function getAdvisoryCouncilIdentitiesUnlocked(
   const liveAdvisors = helpers.findExistingLiveAdvisorsForBrain(brain.name, listAll());
   const mergedSlots = collectCurrentSlots(prevConfig, liveAdvisors);
   const serverId = await resolveServerId().catch(() => '');
-  const slotIdentities = await readSlotIdentitySnapshots(mergedSlots, serverId, deps);
-  const mode = prevConfig?.driftWatchdogMode ?? ADVISORY_DRIFT_WATCHDOG_DEFAULT_MODE;
-  const config: AdvisoryCouncilConfig = {
-    templateId: prevConfig?.templateId ?? null,
-    slots: mergedSlots,
-    ...(prevConfig?.sharedIdentity ? { sharedIdentity: prevConfig.sharedIdentity } : {}),
-    defaultVisibility: prevConfig?.defaultVisibility ?? ADVISORY_COUNCIL_DEFAULT_VISIBILITY,
-    timeoutSec: prevConfig?.timeoutSec ?? ADVISORY_COUNCIL_DEFAULT_TIMEOUT_SEC,
-    driftWatchdogMode: mode,
-    effectiveDriftWatchdog: resolveDriftWatchdogEffectiveState({
-      mode,
-      isOrgBound: orgPred(brain.name, brain),
-      advisorCount: mergedSlots.filter((s) => Boolean(s.sessionName)).length,
-    }),
-    updatedAt: prevConfig?.updatedAt ?? now,
+  const slotIdentities = await readSlotIdentitySnapshots(
+    mergedSlots,
+    serverId,
+    deps,
+    Boolean(prevConfig?.sharedIdentity),
+  );
+  // Strictly read-only: return snapshots (and stored config ONLY if it already existed on Brain).
+  return {
+    ok: true,
+    ...(prevConfig ? { config: { ...prevConfig, slots: mergedSlots } } : {}),
+    slotIdentities,
   };
-  return { ok: true, config, slotIdentities };
 }
 
 export async function updateAdvisoryCouncilIdentitiesUnlocked(
@@ -436,15 +465,23 @@ export async function updateAdvisoryCouncilIdentitiesUnlocked(
 
   const serverId = await resolveServerId().catch(() => '');
   const link = getLink();
-  const targets = nextSlots.filter((slot) => Boolean(slot.sessionName) && (hasShared || slot.slotId === cleanSlotId));
+  const candidates = nextSlots.filter((slot) => Boolean(slot.sessionName) && (hasShared || slot.slotId === cleanSlotId));
+  // Write and refresh the exact same set of online (non-stopped) live advisors.
+  const liveTargets: Array<{ slot: AdvisoryCouncilSlotConfig; live: SessionRecord }> = [];
+  for (const slot of candidates) {
+    const live = liveAdvisors.find((a) => a.name === slot.sessionName && a.state !== 'stopped');
+    if (live) liveTargets.push({ slot, live });
+  }
 
   const appliedWrites: AppliedIdentityWrite[] = [];
-  const metaUpdates: Array<{ sessionName: string; sharedMarkersEscaped: boolean }> = [];
+  const metaUpdates: Array<{
+    sessionName: string;
+    hasManagedSharedBlock: boolean;
+    sharedMarkersEscaped: boolean;
+  }> = [];
 
-  for (const slot of targets) {
+  for (const { slot, live } of liveTargets) {
     const sessionName = slot.sessionName!;
-    const live = liveAdvisors.find((a) => a.name === sessionName);
-    if (!live) continue;
     const prevMeta = getAdvisorMetadataFromSession(live);
     const prevSlot = baseSlots.find((s) => s.slotId === slot.slotId);
     const isTargetSlot = hasSlot && slot.slotId === cleanSlotId;
@@ -457,7 +494,11 @@ export async function updateAdvisoryCouncilIdentitiesUnlocked(
       deps,
       computeNext: (current) => {
         const previousContent = current?.content ?? '';
-        const hasManagedShared = hasManagedCouncilSharedIdentityBlock(previousContent);
+        const hasManagedShared = isAdvisorManagedSharedBlock(
+          prevMeta,
+          previousContent,
+          Boolean(prevConfig?.sharedIdentity),
+        );
         const hasManagedInd = hasManagedAdvisorIndividualBlock(previousContent);
         // When a user explicitly clears roleGuidance on an adopted slot:
         //  - if it was previously managed as role guidance (wrapper or stored roleGuidance),
@@ -487,9 +528,9 @@ export async function updateAdvisoryCouncilIdentitiesUnlocked(
         }
 
         // Updating sharedIdentity alone ALWAYS preserves every advisor's existing individual text.
-        // If this adopted advisor never received a managed shared block before, treat its body
-        // as raw unmanaged text so literal paired markers inside it are reversibly escaped.
-        const existingIsManaged = !isAdopted || hasManagedShared || prevMeta?.sharedMarkersEscaped === true;
+        // Only treat the body as managed when the system actually owns a leading shared block;
+        // otherwise escape literal paired markers reversibly (and leave raw text intact on clear).
+        const existingIsManaged = hasManagedShared;
         return composeAdvisorSessionIdentityDetailed({
           sharedIdentity: nextSharedIdentity,
           existingContent: previousContent,
@@ -516,10 +557,19 @@ export async function updateAdvisoryCouncilIdentitiesUnlocked(
         prevMarkersEscaped: prevMeta?.sharedMarkersEscaped === true,
       });
     }
-    if (writeRes.escapedExisting && prevMeta?.sharedMarkersEscaped !== true) {
-      metaUpdates.push({ sessionName, sharedMarkersEscaped: true });
-    } else if (!nextSharedIdentity && prevMeta?.sharedMarkersEscaped === true && isAdopted) {
-      metaUpdates.push({ sessionName, sharedMarkersEscaped: false });
+    const nextHasManaged = Boolean(nextSharedIdentity);
+    const nextEscaped = nextSharedIdentity
+      ? Boolean(prevMeta?.sharedMarkersEscaped || writeRes.escapedExisting)
+      : false;
+    if (
+      prevMeta?.hasManagedSharedBlock !== nextHasManaged
+      || Boolean(prevMeta?.sharedMarkersEscaped) !== nextEscaped
+    ) {
+      metaUpdates.push({
+        sessionName,
+        hasManagedSharedBlock: nextHasManaged,
+        sharedMarkersEscaped: nextEscaped,
+      });
     }
   }
 
@@ -527,8 +577,12 @@ export async function updateAdvisoryCouncilIdentitiesUnlocked(
     const cur = lookup(metaUpd.sessionName);
     const meta = cur ? getAdvisorMetadataFromSession(cur) : null;
     if (!cur || !meta) continue;
-    const { sharedMarkersEscaped: _oldEscaped, ...restMeta } = meta;
-    const nextMeta = metaUpd.sharedMarkersEscaped ? { ...restMeta, sharedMarkersEscaped: true } : restMeta;
+    const { sharedMarkersEscaped: _oldEscaped, hasManagedSharedBlock: _oldManaged, ...restMeta } = meta;
+    const nextMeta = {
+      ...restMeta,
+      hasManagedSharedBlock: metaUpd.hasManagedSharedBlock,
+      ...(metaUpd.sharedMarkersEscaped ? { sharedMarkersEscaped: true } : {}),
+    };
     const nextTc = patchTransportConfigAdvisor(
       cur.transportConfig,
       nextMeta,
@@ -564,22 +618,27 @@ export async function updateAdvisoryCouncilIdentitiesUnlocked(
     helpers.emitCouncilConfigSync(link, freshBrain.name, nextConfig);
   }
 
-  // Always refresh EVERY affected live advisor (even when disk bytes already matched)
-  // so retrying after a transient runtime refresh failure heals convergence honestly.
+  // Always refresh EVERY online live advisor targeted by this update (even when disk bytes
+  // already matched) so retrying after a transient runtime refresh failure heals convergence.
   const refreshFailures: string[] = [];
-  for (const slot of targets) {
+  for (const { slot } of liveTargets) {
     const sessionName = slot.sessionName!;
     const rawRes = await refreshFn(sessionName).catch((err) => ({
       ok: false,
       message: err instanceof Error ? err.message : String(err),
     }));
-    const refreshRes = normalizeRefreshResult(rawRes);
-    if (!refreshRes.ok) {
-      refreshFailures.push(`${slot.slotId}: ${refreshRes.message ?? 'runtime refresh failed'}`);
+    const res = normalizeRefreshResult(rawRes);
+    if (!res.ok) {
+      refreshFailures.push(`${slot.slotId}: ${res.message ?? 'runtime refresh failed'}`);
     }
   }
 
-  const slotIdentities = await readSlotIdentitySnapshots(nextSlots, serverId, deps);
+  const slotIdentities = await readSlotIdentitySnapshots(
+    nextSlots,
+    serverId,
+    deps,
+    Boolean(nextSharedIdentity),
+  );
   if (refreshFailures.length > 0) {
     return {
       ok: false,

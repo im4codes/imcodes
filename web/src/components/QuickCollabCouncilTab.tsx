@@ -30,7 +30,10 @@ import {
 } from '../api/advisory-council.js';
 import type { AdvisoryCouncilPickerMember } from '../hooks/useAdvisoryCouncilMentions.js';
 import type { WsClient } from '../ws-client.js';
-import { AdvisoryCouncilIdentityEditor } from './AdvisoryCouncilIdentityEditor.js';
+import {
+  AdvisoryCouncilIdentityEditor,
+  pruneSlotIdentitiesForSlots,
+} from './AdvisoryCouncilIdentityEditor.js';
 
 export interface CouncilIdentityTarget {
   sessionName: string;
@@ -160,6 +163,12 @@ export function QuickCollabCouncilTab({
     ));
   }, [adoptable, search]);
 
+  // Prune any snapshots whose slot binding changed externally (e.g. reused slot).
+  const slotBindingsKey = (config?.slots ?? []).map((s) => `${s.slotId}:${s.sessionName ?? ''}`).join('|');
+  useEffect(() => {
+    setSlotIdentities((prev) => pruneSlotIdentitiesForSlots(prev, config?.slots ?? []));
+  }, [slotBindingsKey]); // eslint-disable-line react-hooks/exhaustive-deps
+
   const handleApplyTemplate = async (templateId: string) => {
     setBusyKey(`tpl:${templateId}`);
     setErrorMsg(null);
@@ -176,7 +185,9 @@ export function QuickCollabCouncilTab({
       }
       if (res?.slotIdentities) {
         configSeqRef.current += 1;
-        setSlotIdentities(res.slotIdentities);
+        setSlotIdentities(pruneSlotIdentitiesForSlots(res.slotIdentities, res.config?.slots ?? config?.slots ?? []));
+      } else if (res?.config) {
+        setSlotIdentities((prev) => pruneSlotIdentitiesForSlots(prev, res.config!.slots));
       }
       if (res?.config) {
         configSeqRef.current += 1;
@@ -213,7 +224,9 @@ export function QuickCollabCouncilTab({
       }
       if (res?.slotIdentities) {
         configSeqRef.current += 1;
-        setSlotIdentities(res.slotIdentities);
+        setSlotIdentities(pruneSlotIdentitiesForSlots(res.slotIdentities, res.config?.slots ?? config?.slots ?? []));
+      } else if (res?.config) {
+        setSlotIdentities((prev) => pruneSlotIdentitiesForSlots(prev, res.config!.slots));
       }
       if (res?.config) {
         configSeqRef.current += 1;
@@ -251,7 +264,9 @@ export function QuickCollabCouncilTab({
       }
       if (res?.slotIdentities) {
         configSeqRef.current += 1;
-        setSlotIdentities(res.slotIdentities);
+        setSlotIdentities(pruneSlotIdentitiesForSlots(res.slotIdentities, res.config?.slots ?? config?.slots ?? []));
+      } else if (res?.config) {
+        setSlotIdentities((prev) => pruneSlotIdentitiesForSlots(prev, res.config!.slots));
       }
       if (res?.config) {
         configSeqRef.current += 1;

@@ -71,6 +71,7 @@ import {
 import {
   defaultRefreshSessionIdentity,
   getAdvisoryCouncilIdentitiesUnlocked,
+  isAdvisorManagedSharedBlock,
   normalizeRefreshResult,
   rollbackIdentityWritesWithCas,
   updateAdvisoryCouncilIdentitiesUnlocked,
@@ -754,8 +755,18 @@ async function applyAdvisoryCouncilConfigUnlocked(
   const newlyCreatedNames: string[] = [];
   const rosterErrors: string[] = [];
   const appliedReusedWrites: AppliedIdentityWrite[] = [];
+  const appliedReusedRecords: Array<{ sessionName: string; prevRecord: SessionRecord }> = [];
   const refreshTargets = new Set<string>();
   let autoModelIdx = 0;
+
+  const rollbackReusedChanges = async (): Promise<void> => {
+    await rollbackIdentityWritesWithCas(appliedReusedWrites, deps);
+    for (let i = appliedReusedRecords.length - 1; i >= 0; i -= 1) {
+      const entry = appliedReusedRecords[i]!;
+      appliedSlotBySession.delete(entry.sessionName);
+      saveSessionLocalAndSync(entry.prevRecord, upsertFn, persistFn);
+    }
+  };
 
   for (const slot of desiredSlots) {
     const reused = matchedBySlot.get(slot.slotId);
@@ -796,7 +807,13 @@ async function applyAdvisoryCouncilConfigUnlocked(
         || !prevSlot;
 
       let identityChanged = false;
-      let escapedMarkers = false;
+      let nextHasManaged = isAdvisorManagedSharedBlock(
+        prevMeta,
+        undefined,
+        Boolean(prevConfig?.sharedIdentity),
+      );
+      let nextEscaped = Boolean(prevMeta?.sharedMarkersEscaped);
+      let metaChanged = false;
       if (checkIdentity) {
         const scopeKey = sessionIdentitySessionKey(serverId, reused.name);
         const writeRes = await writeIdentityWithCasRetry({
@@ -805,9 +822,16 @@ async function applyAdvisoryCouncilConfigUnlocked(
           deps,
           computeNext: (current) => {
             const existingContent = current?.content ?? '';
-            const actualShared = extractCouncilSharedIdentity(existingContent);
+            const hasManagedShared = isAdvisorManagedSharedBlock(
+              prevMeta,
+              existingContent,
+              Boolean(prevConfig?.sharedIdentity),
+            );
+            const actualShared = extractCouncilSharedIdentity(existingContent, {
+              isManaged: hasManagedShared,
+            });
             const targetShared = effectiveSharedIdentity ?? '';
-            if (!replaceIndividual && actualShared === targetShared) {
+            if (!replaceIndividual && actualShared === targetShared && hasManagedShared === Boolean(effectiveSharedIdentity)) {
               return { content: existingContent, escapedExisting: false };
             }
             if (replaceIndividual) {
@@ -816,34 +840,41 @@ async function applyAdvisoryCouncilConfigUnlocked(
                 individualIdentity: roleIndividualIdentity,
               });
             }
-            const existingIsManaged = !isAdopted
-              || hasManagedCouncilSharedIdentityBlock(existingContent)
-              || prevMeta?.sharedMarkersEscaped === true;
             return composeAdvisorSessionIdentityDetailed({
               sharedIdentity: effectiveSharedIdentity,
               existingContent,
-              existingIsManaged,
+              existingIsManaged: hasManagedShared,
+              unescapeBodyWhenUnwrapped: prevMeta?.sharedMarkersEscaped === true && !effectiveSharedIdentity,
             });
           },
         });
         if (!writeRes.ok) {
-          await rollbackIdentityWritesWithCas(appliedReusedWrites, deps);
+          await rollbackReusedChanges();
           return persistConvergedCouncilState(writeRes.message, templateId);
         }
         identityChanged = writeRes.changed;
-        escapedMarkers = writeRes.escapedExisting && prevMeta?.sharedMarkersEscaped !== true;
+        nextHasManaged = Boolean(effectiveSharedIdentity);
+        nextEscaped = effectiveSharedIdentity
+          ? Boolean(prevMeta?.sharedMarkersEscaped || writeRes.escapedExisting)
+          : false;
+        metaChanged = prevMeta?.hasManagedSharedBlock !== nextHasManaged
+          || Boolean(prevMeta?.sharedMarkersEscaped) !== nextEscaped;
         if (writeRes.changed) {
           appliedReusedWrites.push({
             sessionName: reused.name,
             scopeKey,
             previous: writeRes.previous,
             written: writeRes.written,
+            prevMarkersEscaped: prevMeta?.sharedMarkersEscaped === true,
           });
         }
-        refreshTargets.add(reused.name);
       }
+      // Always schedule runtime refresh for reused live advisors on apply so retrying
+      // after a transient refresh failure converges honestly (sync short-circuits if synced).
+      refreshTargets.add(reused.name);
 
-      if (identityChanged || escapedMarkers || advisorMetadataNeedsUpdate(reused, slot, templateId, brain.name)) {
+      if (identityChanged || metaChanged || advisorMetadataNeedsUpdate(reused, slot, templateId, brain.name)) {
+        appliedReusedRecords.push({ sessionName: reused.name, prevRecord: reused });
         const nextTc = patchTransportConfigAdvisor(reused.transportConfig, {
           slotId: slot.slotId,
           roleKey: slot.roleKey,
@@ -852,7 +883,8 @@ async function applyAdvisoryCouncilConfigUnlocked(
           ...(slot.stance ? { stance: slot.stance } : {}),
           parentBrainSession: brain.name,
           ...(isAdopted ? { adopted: true } : {}),
-          ...(prevMeta?.sharedMarkersEscaped || escapedMarkers ? { sharedMarkersEscaped: true } : {}),
+          hasManagedSharedBlock: nextHasManaged,
+          ...(nextEscaped ? { sharedMarkersEscaped: true } : {}),
         }, { pin: true });
         const updatedAdvisor: SessionRecord = {
           ...reused,
@@ -910,6 +942,7 @@ async function applyAdvisoryCouncilConfigUnlocked(
             templateId,
             stance: slot.stance,
             parentBrainSession: brain.name,
+            hasManagedSharedBlock: Boolean(effectiveSharedIdentity),
           },
         },
         deps.createSubSessionDeps,
@@ -937,6 +970,7 @@ async function applyAdvisoryCouncilConfigUnlocked(
         }
       }
       const suffix = rollbackErrors.length > 0 ? ` (rollback failures: ${rollbackErrors.join('; ')})` : '';
+      await rollbackReusedChanges();
       return persistConvergedCouncilState(
         `Failed to provision advisor slot "${slot.slotId}": ${createRes.message}${suffix}`,
         templateId,

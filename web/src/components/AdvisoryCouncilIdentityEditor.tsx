@@ -45,12 +45,35 @@ function slotBindingKey(slot: AdvisoryCouncilSlotConfig): string {
   return `${slot.slotId}\0${slot.sessionName ?? ''}`;
 }
 
-function resolveSlotServerValue(
+/** Drop any identity snapshots whose backing session no longer matches the slot binding. */
+export function pruneSlotIdentitiesForSlots(
+  prev: Record<string, AdvisoryCouncilSlotIdentitySnapshot>,
+  slots: readonly AdvisoryCouncilSlotConfig[],
+): Record<string, AdvisoryCouncilSlotIdentitySnapshot> {
+  const next: Record<string, AdvisoryCouncilSlotIdentitySnapshot> = {};
+  for (const slot of slots) {
+    const snap = prev[slot.slotId];
+    if (!snap) continue;
+    // Reject snapshots with mismatched sessionName (and keep legacy sessionName-less ones only while unchanged).
+    if (snap.sessionName !== undefined && (snap.sessionName ?? null) !== (slot.sessionName ?? null)) {
+      continue;
+    }
+    next[slot.slotId] = snap;
+  }
+  return next;
+}
+
+export function resolveSlotServerValue(
   slot: AdvisoryCouncilSlotConfig,
   slotIdentities?: Record<string, AdvisoryCouncilSlotIdentitySnapshot>,
 ): { value: string; overLimit: boolean } {
   const snapshot = slotIdentities?.[slot.slotId];
-  if (snapshot) {
+  // Strict session-binding check: never display or submit another advisor's snapshot.
+  const snapshotMatchesBinding = Boolean(
+    snapshot
+    && (snapshot.sessionName ?? null) === (slot.sessionName ?? null),
+  );
+  if (snapshot && snapshotMatchesBinding) {
     if (snapshot.overLimit) {
       return { value: snapshot.content, overLimit: true };
     }

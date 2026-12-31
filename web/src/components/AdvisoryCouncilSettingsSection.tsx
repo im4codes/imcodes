@@ -33,7 +33,10 @@ import {
   getAdvisoryCouncilConfig,
   setAdvisoryCouncilConfig,
 } from '../stores/advisory-council-store.js';
-import { AdvisoryCouncilIdentityEditor } from './AdvisoryCouncilIdentityEditor.js';
+import {
+  AdvisoryCouncilIdentityEditor,
+  pruneSlotIdentitiesForSlots,
+} from './AdvisoryCouncilIdentityEditor.js';
 
 export interface AdvisoryCouncilModelOption extends AdvisorModelCandidate {
   label: string;
@@ -195,7 +198,9 @@ export function AdvisoryCouncilSettingsSection({
     setSlots(next.slots);
     setSharedIdentity(next.sharedIdentity);
     if (nextSlotIdentities) {
-      setSlotIdentities(nextSlotIdentities);
+      setSlotIdentities(pruneSlotIdentitiesForSlots(nextSlotIdentities, next.slots));
+    } else {
+      setSlotIdentities((prev) => pruneSlotIdentitiesForSlots(prev, next.slots));
     }
     setPersistedSlotIds(new Set(next.slots.map((s) => s.slotId)));
     setVisibilitySupported(adv.visibilitySupported);
@@ -223,7 +228,7 @@ export function AdvisoryCouncilSettingsSection({
     }
     setSharedIdentity(next.sharedIdentity);
     if (nextSlotIdentities) {
-      setSlotIdentities(nextSlotIdentities);
+      setSlotIdentities(pruneSlotIdentitiesForSlots(nextSlotIdentities, next.slots));
     }
     setSlots((prev) => prev.map((item) => {
       const saved = next.slots.find((s) => s.slotId === item.slotId);

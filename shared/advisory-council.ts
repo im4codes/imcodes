@@ -168,6 +168,8 @@ export interface AdvisoryAdvisorMetadata {
   stance?: string;
   parentBrainSession?: string;
   adopted?: boolean;
+  /** True when the system currently owns a leading managed Council Shared Identity block. */
+  hasManagedSharedBlock?: boolean;
   /** True when user-authored markers inside an adopted identity were escaped on injection. */
   sharedMarkersEscaped?: boolean;
 }
@@ -190,6 +192,8 @@ export interface AdvisoryCouncilSlotIdentitySnapshot {
   content: string;
   source: 'guidance' | 'custom' | 'empty';
   overLimit: boolean;
+  /** Backing session name this snapshot was read from (prevents stale cross-advisor display on rebind). */
+  sessionName?: string | null;
 }
 
 export interface AdoptableSubSessionDto {
@@ -520,6 +524,9 @@ export function normalizeAdvisorMetadata(raw: unknown): AdvisoryAdvisorMetadata 
     ? obj.parentBrainSession.trim()
     : undefined;
   const adopted = obj.adopted === true;
+  const hasManagedSharedBlock = obj.hasManagedSharedBlock === true
+    ? true
+    : (obj.hasManagedSharedBlock === false ? false : undefined);
   const sharedMarkersEscaped = obj.sharedMarkersEscaped === true;
   return {
     slotId: truncateCodePoints(slotId, ADVISORY_COUNCIL_ROLE_KEY_MAX_CHARS),
@@ -529,6 +536,7 @@ export function normalizeAdvisorMetadata(raw: unknown): AdvisoryAdvisorMetadata 
     ...(stance ? { stance } : {}),
     ...(parentBrainSession ? { parentBrainSession } : {}),
     ...(adopted ? { adopted: true } : {}),
+    ...(hasManagedSharedBlock !== undefined ? { hasManagedSharedBlock } : {}),
     ...(sharedMarkersEscaped ? { sharedMarkersEscaped: true } : {}),
   };
 }

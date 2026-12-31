@@ -37,7 +37,11 @@ vi.mock('react-i18next', () => ({
   }),
 }));
 
-import { AdvisoryCouncilIdentityEditor } from '../src/components/AdvisoryCouncilIdentityEditor.js';
+import {
+  AdvisoryCouncilIdentityEditor,
+  pruneSlotIdentitiesForSlots,
+  resolveSlotServerValue,
+} from '../src/components/AdvisoryCouncilIdentityEditor.js';
 import { AdvisoryCouncilSettingsSection } from '../src/components/AdvisoryCouncilSettingsSection.js';
 import { QuickCollabCouncilTab } from '../src/components/QuickCollabCouncilTab.js';
 import { __resetAdvisoryCouncilStoreForTests } from '../src/stores/advisory-council-store.js';
@@ -259,8 +263,8 @@ describe('AdvisoryCouncilIdentityEditor & 7-locale parity', () => {
       maxAdvisors: 5,
       config: adoptedConfig,
       slotIdentities: {
-        slot_1: { content: 'Adopted custom rules loaded live', source: 'custom', overLimit: false },
-        slot_2: { content: 'x'.repeat(2100), source: 'custom', overLimit: true },
+        slot_1: { content: 'Adopted custom rules loaded live', source: 'custom', overLimit: false, sessionName: 'deck_sub_a' },
+        slot_2: { content: 'x'.repeat(2100), source: 'custom', overLimit: true, sessionName: 'deck_sub_h' },
       },
     });
 
@@ -290,6 +294,33 @@ describe('AdvisoryCouncilIdentityEditor & 7-locale parity', () => {
     fireEvent.click(getByTestId('council-modal-identity-editor-slot-toggle-slot_2'));
     expect((getByTestId('council-modal-identity-editor-slot-textarea-slot_2') as HTMLTextAreaElement).readOnly).toBe(true);
     expect((getByTestId('council-modal-identity-editor-slot-save-slot_2') as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('rejects stale snapshots belonging to a previous session when a slot is rebound (R3 P0 #5)', () => {
+    const slotB = {
+      slotId: 'adopted_1',
+      roleKey: 'custom',
+      roleLabel: 'Advisor B',
+      roleGuidance: 'B text',
+      sessionName: 'deck_sub_b',
+      adopted: true,
+    };
+    const staleSnapshots = {
+      adopted_1: { content: 'A text', source: 'custom' as const, overLimit: false, sessionName: 'deck_sub_a' },
+    };
+    expect(resolveSlotServerValue(slotB, staleSnapshots)).toEqual({ value: 'B text', overLimit: false });
+    expect(pruneSlotIdentitiesForSlots(staleSnapshots, [slotB])).toEqual({});
+
+    const { getByTestId } = render(h(AdvisoryCouncilIdentityEditor, {
+      serverId: 'srv_1',
+      sessionName: 'deck_app_brain',
+      config: { templateId: null, slots: [slotB], updatedAt: 1000 },
+      slotIdentities: staleSnapshots,
+      onConfigUpdated: vi.fn(),
+      testIdPrefix: 'rebind-snap',
+    }));
+    fireEvent.click(getByTestId('rebind-snap-slot-toggle-adopted_1'));
+    expect((getByTestId('rebind-snap-slot-textarea-adopted_1') as HTMLTextAreaElement).value).toBe('B text');
   });
 
   it('ships complete advisoryCouncil.identity keys across all 7 locales without banned jargon', () => {
