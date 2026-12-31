@@ -226,8 +226,8 @@ describe('server Advisory Council routes, RPC, migration, and timeout auto-close
     vi.restoreAllMocks();
   });
 
-  it('defines idempotent rolling-safe DDL in 185_advisory_council.sql', () => {
-    const sqlPath = new URL('../src/db/migrations/185_advisory_council.sql', import.meta.url);
+  it('defines idempotent rolling-safe DDL in 186_advisory_council.sql', () => {
+    const sqlPath = new URL('../src/db/migrations/186_advisory_council.sql', import.meta.url);
     const sql = readFileSync(sqlPath, 'utf8');
     expect(sql).toContain('-- imcodes:no-transaction');
     expect(sql).toContain("ADD COLUMN IF NOT EXISTS review_kind TEXT NOT NULL DEFAULT 'general'");

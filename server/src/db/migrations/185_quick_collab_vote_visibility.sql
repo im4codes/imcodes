@@ -1,4 +1,4 @@
--- 184_quick_collab_vote_visibility.sql
+-- 185_quick_collab_vote_visibility.sql
 -- Add visibility mode ('blind' default, opt-in 'public') to Quick-Collab votes.
 
 ALTER TABLE quick_collab_votes

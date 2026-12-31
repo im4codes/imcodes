@@ -367,8 +367,8 @@ function makeApp(db: ReturnType<typeof createFakeOrgUnitDb>) {
 }
 
 describe('org-units migration, routes, notify & quick-collab subtree auth', () => {
-  it('183_org_units.sql follows no-transaction + INVALID-index recovery + CONCURRENTLY rules', () => {
-    const sqlPath = join(dirname(fileURLToPath(import.meta.url)), '../src/db/migrations/183_org_units.sql');
+  it('184_org_units.sql follows no-transaction + INVALID-index recovery + CONCURRENTLY rules', () => {
+    const sqlPath = join(dirname(fileURLToPath(import.meta.url)), '../src/db/migrations/184_org_units.sql');
     const sql = readFileSync(sqlPath, 'utf8');
     expect(sql.startsWith('-- imcodes:no-transaction')).toBe(true);
     expect(sql).toContain('CREATE TABLE IF NOT EXISTS org_units');

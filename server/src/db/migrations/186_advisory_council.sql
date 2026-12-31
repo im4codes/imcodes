@@ -1,5 +1,5 @@
 -- imcodes:no-transaction
--- 185_advisory_council.sql
+-- 186_advisory_council.sql
 -- Additive schema extensions for Advisory Council (review metadata, timeout auto-close,
 -- deterministic council outcome, and persisted main-session council configuration).
 -- Idempotent and rolling-safe for older server/daemon versions.
