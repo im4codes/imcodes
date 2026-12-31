@@ -5174,13 +5174,9 @@ export class TransportSessionRuntime implements SessionRuntime {
         ...(privateMetadata?.askAnswer !== true ? { askDeferredInternal: true as const } : {}),
         deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.QUEUE,
         ...(queueHandoff
-          ? {
-              askOriginalDeliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
-              ...(privateMetadata?.timelineCommitted ? { timelineCommitted: true } : {}),
-            }
-          : {
-              timelineCommitted: privateMetadata?.timelineCommitted ?? true,
-            }),
+          ? { askOriginalDeliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND }
+          : {}),
+        ...(privateMetadata?.timelineCommitted ? { timelineCommitted: true } : {}),
         ...(supervisionReference ? { supervisionReference } : {}),
         ...(queueHandoff ? { queueHandoff } : {}),
       });
@@ -5197,7 +5193,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     // rejected above and therefore never gets a misleading append receipt.
     const staged = this.send(message, clientMessageId, undefined, undefined, {
       ...privateMetadata,
-      timelineCommitted: privateMetadata?.timelineCommitted ?? true,
+      ...(privateMetadata?.timelineCommitted ? { timelineCommitted: true } : {}),
       deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
       activeTurnDeliveryKind: privateMetadata?.activeTurnDeliveryKind
         ?? PROVIDER_ACTIVE_TURN_DELIVERY_KINDS.MCP_MESSAGE,

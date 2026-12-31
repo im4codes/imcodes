@@ -116,6 +116,23 @@ describe('peer-audit dedicated dispatch', () => {
     );
   });
 
+  it('passes SYSTEM origin and timelineCommitted: true to appendExternalMessageToActiveTurn for peer-audit briefs', async () => {
+    appendExternalMock.mockResolvedValueOnce('queued');
+    const result = await dispatchPeerAuditMessage({ target: target(), brief: 'silent audit brief', attemptId: 'attempt_silent' });
+    expect(result.ok).toBe(true);
+    expect(appendExternalMock).toHaveBeenCalledWith(
+      'silent audit brief',
+      expect.any(String),
+      undefined,
+      undefined,
+      {
+        messageOrigin: CHAT_MESSAGE_ORIGINS.SYSTEM,
+        timelineCommitted: true,
+        peerAudit: { contractVersion: 'peer_audit_v1', attemptHash: expect.any(String) },
+      },
+    );
+  });
+
   it('cancels only the exact queued message id', () => {
     removeMock.mockReturnValue(true);
     expect(cancelQueuedPeerAuditMessage('deck_sub_audit123', 'message_exact')).toBe(true);

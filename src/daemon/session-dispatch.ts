@@ -795,18 +795,21 @@ export async function dispatchPeerAuditMessage(input: {
   if ((target.runtimeType ?? getSessionRuntimeType(target.agentType)) === 'transport') {
     const runtime = getTransportRuntime(target.name);
     if (!runtime) return { ok: false, error: PEER_AUDIT_PREFLIGHT_ERRORS.TARGET_INELIGIBLE };
+    const peerAudit = {
+      contractVersion: PEER_AUDIT_CONTRACT_VERSION,
+      attemptHash: createHash('sha256').update(input.attemptId).digest('base64url'),
+    };
     const privateMetadata = {
-      // If the durable fallback queues, the drain projects it as a daemon
-      // audit brief, not the human's input.
-      peerAudit: {
-        contractVersion: PEER_AUDIT_CONTRACT_VERSION,
-        attemptHash: createHash('sha256').update(input.attemptId).digest('base64url'),
-      },
+      // Peer-audit briefs stay off the visible user timeline and carry SYSTEM
+      // origin so any internal projection never renders as human input.
+      messageOrigin: CHAT_MESSAGE_ORIGINS.SYSTEM,
+      timelineCommitted: true,
+      peerAudit,
     };
     const metadata = {
       deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
       messageOrigin: CHAT_MESSAGE_ORIGINS.SYSTEM,
-      ...privateMetadata,
+      peerAudit,
     };
     const appendExternal = runtime.appendExternalMessageToActiveTurn;
     const appendResult = typeof appendExternal === 'function'
