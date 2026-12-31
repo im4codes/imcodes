@@ -153,7 +153,7 @@ describe('OfficePreview PDF worker setup', () => {
     installFetchStub();
     const createObjectURL = vi.fn(() => 'blob:imcodes-pdf-worker');
     installCreateObjectURL(createObjectURL);
-    const { getPdfWorkerSrc } = await import('../../src/components/OfficePreview.js');
+    const { getPdfWorkerSrc } = await import('../../src/components/PdfLocalPreview.js');
 
     await expect(getPdfWorkerSrc()).resolves.toBe('blob:imcodes-pdf-worker');
     await expect(getPdfWorkerSrc()).resolves.toBe('blob:imcodes-pdf-worker');
@@ -164,7 +164,7 @@ describe('OfficePreview PDF worker setup', () => {
   it('reports an explicit setup error when Blob URLs are unavailable', async () => {
     installFetchStub();
     installCreateObjectURL(undefined);
-    const { getPdfWorkerSrc } = await import('../../src/components/OfficePreview.js');
+    const { getPdfWorkerSrc } = await import('../../src/components/PdfLocalPreview.js');
 
     await expect(getPdfWorkerSrc()).rejects.toThrow('PDF worker Blob URLs are unavailable');
   });

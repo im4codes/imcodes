@@ -90,7 +90,7 @@ async function renderScope(scope: SessionIdentityScope, content: string) {
     ...(scope === SESSION_IDENTITY_SCOPES.SESSION ? { pendingSessionIdentity: content } : {}),
   }));
   if (scope !== SESSION_IDENTITY_SCOPES.SESSION) {
-    fireEvent.click(view.getByText(`session.identityScope_${scope}`));
+    fireEvent.click(view.getByRole('tab', { name: `session.identityScope_${scope}` }));
   }
   await waitFor(() => expect(view.container.textContent).toContain(`"limit":${sessionIdentityMaxChars(scope)}`));
   await waitFor(() => expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value).toBe(content));
@@ -144,13 +144,13 @@ describe('SessionIdentityTabs in shared sessions without pre-known projectKey', 
     }));
 
     // Verify all 4 identity scopes are visible in UI
-    expect(view.getByText('session.identityScope_user')).toBeTruthy();
-    expect(view.getByText('session.identityScope_project')).toBeTruthy();
-    expect(view.getByText('session.identityScope_pair')).toBeTruthy();
-    expect(view.getByText('session.identityScope_session')).toBeTruthy();
+    expect(view.getByRole('tab', { name: 'session.identityScope_user' })).toBeTruthy();
+    expect(view.getByRole('tab', { name: 'session.identityScope_project' })).toBeTruthy();
+    expect(view.getByRole('tab', { name: 'session.identityScope_pair' })).toBeTruthy();
+    expect(view.getByRole('tab', { name: 'session.identityScope_session' })).toBeTruthy();
 
     // Switch to project scope
-    fireEvent.click(view.getByText('session.identityScope_project'));
+    fireEvent.click(view.getByRole('tab', { name: 'session.identityScope_project' }));
 
     await waitFor(() => {
       expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value).toBe('Shared project prompt');
@@ -166,7 +166,7 @@ describe('SessionIdentityTabs in shared sessions without pre-known projectKey', 
     expect(applyButton.disabled).toBe(false);
 
     // Switch to user scope -> loads user prompt
-    fireEvent.click(view.getByText('session.identityScope_user'));
+    fireEvent.click(view.getByRole('tab', { name: 'session.identityScope_user' }));
     await waitFor(() => {
       expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value).toBe('Owner user prompt');
     });
@@ -192,7 +192,7 @@ describe('SessionIdentityTabs in shared sessions without pre-known projectKey', 
     }));
 
     // Switch to pair scope
-    fireEvent.click(view.getByText('session.identityScope_pair'));
+    fireEvent.click(view.getByRole('tab', { name: 'session.identityScope_pair' }));
 
     // Should display the active task ID directly
     await waitFor(() => {
@@ -258,7 +258,7 @@ describe('SessionIdentityTabs in shared sessions without pre-known projectKey', 
       projectKey: 'github.com/im4codes/imcodes',
     }));
 
-    fireEvent.click(view.getByText('session.identityScope_project'));
+    fireEvent.click(view.getByRole('tab', { name: 'session.identityScope_project' }));
 
     await waitFor(() => {
       expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value)
@@ -317,7 +317,7 @@ describe('SessionIdentityTabs in shared sessions without pre-known projectKey', 
       sessionName: 'deck_tmp_brain',
     }));
 
-    fireEvent.click(view.getByText('session.identityScope_project'));
+    fireEvent.click(view.getByRole('tab', { name: 'session.identityScope_project' }));
 
     await waitFor(() => {
       expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value)
@@ -428,18 +428,18 @@ describe('SessionIdentityTabs in shared sessions without pre-known projectKey', 
       expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value).toBe('Session v2');
     });
 
-    fireEvent.click(view.getByText('session.identityScope_user'));
+    fireEvent.click(view.getByRole('tab', { name: 'session.identityScope_user' }));
     await waitFor(() => {
       expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value).toBe('User v2');
     });
 
-    fireEvent.click(view.getByText('session.identityScope_pair'));
+    fireEvent.click(view.getByRole('tab', { name: 'session.identityScope_pair' }));
     await waitFor(() => {
       expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value).toBe('Pair v2');
     });
 
     // Out-of-order fetch guard on project scope: slow v2 arrives AFTER fast v3
-    fireEvent.click(view.getByText('session.identityScope_project'));
+    fireEvent.click(view.getByRole('tab', { name: 'session.identityScope_project' }));
     await waitFor(() => {
       expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value).toBe('Project v1');
     });
@@ -520,7 +520,7 @@ describe('SessionIdentityTabs in shared sessions without pre-known projectKey', 
       ws: mockWs,
     }));
 
-    fireEvent.click(view.getByText('session.identityScope_project'));
+    fireEvent.click(view.getByRole('tab', { name: 'session.identityScope_project' }));
     await waitFor(() => {
       expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value).toBe('Remote v1');
     });
@@ -594,7 +594,7 @@ describe('SessionIdentityTabs in shared sessions without pre-known projectKey', 
       expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).disabled).toBe(false);
     });
 
-    fireEvent.click(view.getByText('session.identityScope_project'));
+    fireEvent.click(view.getByRole('tab', { name: 'session.identityScope_project' }));
     await vi.waitFor(() => {
       expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value).toBe('Cloud');
     });
@@ -651,7 +651,7 @@ describe('SessionIdentityTabs in shared sessions without pre-known projectKey', 
       projectKey: 'github.com/im4codes/imcodes',
       ws: mockWs,
     }));
-    fireEvent.click(view2.getByText('session.identityScope_project'));
+    fireEvent.click(view2.getByRole('tab', { name: 'session.identityScope_project' }));
     await waitFor(() => expect(resolveSlowLocalInit).not.toBeNull());
 
     // Emit CHANGED while slow initial project_local read is STILL pending
@@ -783,7 +783,7 @@ describe('SessionIdentityTabs in shared sessions without pre-known projectKey', 
     expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value).toBe('Saved B');
 
     // 4. Pair manual load sequencing: slow tsk_slow overridden by fast tsk_fast -> late tsk_slow must NOT overwrite tsk_fast
-    fireEvent.click(view.getByText('session.identityScope_pair'));
+    fireEvent.click(view.getByRole('tab', { name: 'session.identityScope_pair' }));
     await waitFor(() => expect(view.getByLabelText('session-identity-pair-task-id')).toBeTruthy());
 
     fireEvent.input(view.getByLabelText('session-identity-pair-task-id'), { target: { value: 'tsk_slow' } });
@@ -851,7 +851,7 @@ describe('SessionIdentityTabs in shared sessions without pre-known projectKey', 
       ws: mockWs,
     }));
 
-    fireEvent.click(view.getByText('session.identityScope_pair'));
+    fireEvent.click(view.getByRole('tab', { name: 'session.identityScope_pair' }));
     await waitFor(() => {
       expect(view.getByText('tsk_default')).toBeTruthy();
       expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value).toBe('Default pair content');
@@ -926,7 +926,7 @@ describe('SessionIdentityTabs in shared sessions without pre-known projectKey', 
       sessionName: 'deck_tmp_brain',
     }));
 
-    fireEvent.click(view.getByText('session.identityScope_project'));
+    fireEvent.click(view.getByRole('tab', { name: 'session.identityScope_project' }));
     await vi.waitFor(() => {
       expect((view.getByLabelText('session-identity-content') as HTMLTextAreaElement).value).toBe('local1');
     });

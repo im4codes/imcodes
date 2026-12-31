@@ -23,6 +23,29 @@ import ru from '../../src/i18n/locales/ru.json';
 import zhCN from '../../src/i18n/locales/zh-CN.json';
 import zhTW from '../../src/i18n/locales/zh-TW.json';
 import { readStylesheetWithImports } from '../helpers/read-css.js';
+
+function extractMediaBlockContaining(css: string, mediaQuery: string, selectorHint: string): string {
+  let searchFrom = 0;
+  while (searchFrom < css.length) {
+    const start = css.indexOf(mediaQuery, searchFrom);
+    if (start === -1) break;
+    const openBrace = css.indexOf('{', start);
+    if (openBrace === -1) break;
+    let depth = 0;
+    let end = openBrace;
+    for (; end < css.length; end += 1) {
+      if (css[end] === '{') depth += 1;
+      else if (css[end] === '}') {
+        depth -= 1;
+        if (depth === 0) break;
+      }
+    }
+    const block = css.slice(start, end + 1);
+    if (block.includes(selectorHint)) return block;
+    searchFrom = end + 1;
+  }
+  throw new Error(`Could not find ${mediaQuery} block containing ${selectorHint}`);
+}
 const voiceOverlayMock = vi.hoisted(() => ({
   renders: [] as Array<{ open: boolean; autoStartListening?: boolean; sessionLabel?: string; initialText?: string }>,
   lastOnSend: null as ((text: string) => 'accepted' | 'pending' | 'rejected') | null,
@@ -936,7 +959,7 @@ describe('GlobalTaskModeView', () => {
     expect(css).toMatch(/\.global-task-card-title\s*\{[^}]*overflow-wrap:\s*anywhere;/s);
     expect(css).toMatch(/\.global-task-quickbar-list\s*\{[^}]*max-height:\s*58px;[^}]*overflow-y:\s*auto;[^}]*overflow-x:\s*hidden;/s);
     expect(css).toMatch(/\.global-task-brain-pill-text\s*\{[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;/s);
-    const mobileBlock = css.slice(css.lastIndexOf('@media (max-width: 720px)'));
+    const mobileBlock = extractMediaBlockContaining(css, '@media (max-width: 720px)', '.global-task-mode-');
     expect(mobileBlock).toMatch(/\.global-task-mode-topbar-left\s*\{\s*display:\s*contents;/);
     expect(mobileBlock).toMatch(/\.global-task-mode-sync-label\s*\{\s*display:\s*none;/);
     expect(mobileBlock).toMatch(/\.global-task-mode-topbar-right\s*\{[^}]*flex-wrap:\s*nowrap;/s);
@@ -2125,7 +2148,7 @@ describe('GlobalTaskModeView', () => {
     expect(css).toMatch(/\.global-task-brain-preview-text\s*\{[^}]*-webkit-line-clamp:\s*1;[^}]*overflow:\s*hidden;/s);
     expect(css).toMatch(/\.global-task-card\.is-expanded\s+\.global-task-brain-preview-text\s*\{[^}]*-webkit-line-clamp:\s*6;/s);
     expect(css).toMatch(/\.global-task-progress-wrap\s*\{[^}]*flex-direction:\s*row;[^}]*align-items:\s*center;/s);
-    const mobileBlock = css.slice(css.lastIndexOf('@media (max-width: 720px)'));
+    const mobileBlock = extractMediaBlockContaining(css, '@media (max-width: 720px)', '.global-task-mode-');
     expect(mobileBlock).toMatch(/\.global-task-mode-grid\s*\{\s*grid-template-columns:\s*minmax\(0,\s*1fr\);/s);
     expect(css).not.toMatch(/\.global-task-card-actions\b/);
     expect(css).toMatch(/\.global-task-reply-btn\s*\{[^}]*margin-left:\s*auto;[^}]*flex:\s*0\s+0\s+auto;/s);
@@ -2275,7 +2298,7 @@ describe('GlobalTaskModeView', () => {
     const { readFileSync } = await import('node:fs');
     const { resolve } = await import('node:path');
     const css = readStylesheetWithImports(resolve(process.cwd().endsWith('/web') ? process.cwd() : resolve(process.cwd(), 'web'), 'src/styles.css'));
-    const mobileBlock = css.slice(css.lastIndexOf('@media (max-width: 720px)'));
+    const mobileBlock = extractMediaBlockContaining(css, '@media (max-width: 720px)', '.global-task-mode-');
     expect(mobileBlock).toMatch(/\.global-task-mode-body\s*\{[^}]*padding:\s*8px;[^}]*gap:\s*6px;/s);
     expect(mobileBlock).toMatch(/\.global-task-quickbar\s*\{[^}]*padding:\s*6px 8px;[^}]*gap:\s*5px;/s);
     expect(mobileBlock).toMatch(/\.global-task-card-surface\s*\{[^}]*padding:\s*5px 7px;[^}]*gap:\s*2\.5px;/s);
@@ -3643,11 +3666,7 @@ describe('GlobalTaskModeView', () => {
     const { resolve } = await import('node:path');
     const css = readStylesheetWithImports(resolve(process.cwd().endsWith('/web') ? process.cwd() : resolve(process.cwd(), 'web'), 'src/styles.css'));
     expect(css).toMatch(/\.global-task-desktop-running-meta\s*\{\s*display:\s*none;\s*\}/s);
-    const desktopStart = css.indexOf('@media (min-width: 721px)');
-    const mobileStart = css.lastIndexOf('@media (max-width: 720px)');
-    expect(desktopStart).toBeGreaterThan(-1);
-    expect(mobileStart).toBeGreaterThan(desktopStart);
-    const desktopBlock = css.slice(desktopStart, mobileStart);
+    const desktopBlock = extractMediaBlockContaining(css, '@media (min-width: 721px)', '.global-task-mode-');
     expect(desktopBlock).toMatch(/\.global-task-mode-grid\.is-active-grid\s*\{[^}]*minmax\(min\(460px,\s*100%\),\s*1fr\)/s);
     expect(desktopBlock).toMatch(/\.global-task-mode-grid\.is-finished-grid\s*\{[^}]*minmax\(min\(380px,\s*100%\),\s*1fr\)/s);
     expect(desktopBlock).toMatch(/\.global-task-card-meta\s*\{[^}]*flex-wrap:\s*wrap;[^}]*overflow:\s*visible;/s);

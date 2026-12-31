@@ -22,6 +22,10 @@ import {
   QUICK_COLLAB_ADD_APPROVAL_STATUS,
 } from '../../../shared/quick-collab-approvals.js';
 import {
+  ADVISORY_DRIFT_CLASSES,
+  ADVISORY_DRIFT_TRIGGERS,
+} from '../../../shared/advisory-council-drift.js';
+import {
   SUPERVISION_EXECUTION_STATES,
   SUPERVISION_EXECUTION_STATUS_MARKERS,
   parseSupervisionExecutionStateDetailsFromText,
@@ -125,6 +129,14 @@ function ev(type: string, hidden = false): TimelineEvent {
         expiresAt: 1_800_001,
         decidedAt: null,
         decidedBy: null,
+      },
+      alert: {
+        alertId: 'drift-contract-1',
+        sessionName: 'session-a',
+        driftClass: ADVISORY_DRIFT_CLASSES.GOAL_DRIFT,
+        summary: 'Drift detected',
+        trigger: ADVISORY_DRIFT_TRIGGERS.MILESTONE,
+        createdAt: 1,
       },
     },
   } as unknown as TimelineEvent;

@@ -25,12 +25,34 @@ const mockListSavedAccounts = vi.fn(async (_url?: string | null) => [] as Array<
 const mockStoreAccountCredentials = vi.fn(async () => undefined);
 const mockClearAllSavedAccounts = vi.fn(async () => undefined);
 
-vi.mock('../src/api.js', async () => {
-  const actual = await vi.importActual<typeof import('../src/api.js')>('../src/api.js');
+vi.mock('../src/api.js', () => {
+  let expectedUserId: string | null = null;
+  const listeners = new Set<(uid: string | null) => void>();
+  class MockApiError extends Error {
+    public code: string | null = null;
+    public errorCode: string | null = null;
+    constructor(public status: number, public body: string) {
+      super(`API ${status}: ${body}`);
+      this.name = 'ApiError';
+    }
+  }
   return {
-    ...actual,
+    ApiError: MockApiError,
     apiFetch: (...args: unknown[]) => mockApiFetch(...args),
     getApiBaseUrl: () => mockGetApiBaseUrl(),
+    getExpectedUserId: () => expectedUserId,
+    configureExpectedUserId: (uid: string | null) => {
+      expectedUserId = uid;
+      for (const listener of [...listeners]) {
+        listener(uid);
+      }
+    },
+    subscribeAuthIdentityChange: (listener: (uid: string | null) => void) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
   };
 });
 

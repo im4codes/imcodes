@@ -2507,9 +2507,12 @@ describe('App shell keyboard shortcuts (touch nav, deep links, Pro & splash)', (
         expect(header?.querySelectorAll('button')[0]).toBe(mobileProBtn);
         const mobileBrandGroup = mobileProBtn.closest('.mobile-sidebar-brand-group');
         expect(mobileBrandGroup).not.toBeNull();
-        expect(mobileBrandGroup?.parentElement).toBe(header);
+        const mobileTopRow = mobileBrandGroup?.parentElement;
+        expect(mobileTopRow?.classList.contains('mobile-sidebar-top-row')).toBe(true);
+        expect(mobileTopRow?.parentElement).toBe(header);
         expect(mobileProBtn.previousElementSibling?.textContent?.trim()).toBe('IM.codes');
-        expect(mobileBrandGroup?.nextElementSibling?.classList.contains('mobile-sidebar-actions')).toBe(true);
+        expect(mobileBrandGroup?.nextElementSibling?.classList.contains('mobile-sidebar-top-right')).toBe(true);
+        expect(mobileTopRow?.nextElementSibling?.classList.contains('mobile-sidebar-actions')).toBe(true);
         const css = readStylesheetWithImports(process.cwd().split(/[\\/]/).pop() === 'web' ? 'src/styles.css' : 'web/src/styles.css');
         expect(css).toContain('.mobile-sidebar-brand-group,\n.sidebar-brand-group { display: inline-flex; align-items: center; gap: 6px; min-width: 0; flex-shrink: 0; white-space: nowrap; }');
 

@@ -5,7 +5,6 @@ import {
   ORG_UNIT_MAX_UNITS_PER_USER,
   ORG_UNIT_NAME_MAX_CHARS,
 } from '@shared/org-units.js';
-import { ApiError } from '../api.js';
 
 export const ORG_UNIT_SPAWN_ERROR_CODES = {
   SERVER_OFFLINE: 'server_offline',
@@ -43,15 +42,33 @@ export class OrgUnitSpawnError extends Error {
   }
 }
 
+function asApiErrorLike(err: unknown): {
+  code?: unknown;
+  errorCode?: unknown;
+  status?: unknown;
+} | null {
+  if (!err || typeof err !== 'object' || err instanceof OrgUnitSpawnError) {
+    return null;
+  }
+  // Avoid runtime value import of ApiError from ../api.js so modules remain
+  // safe when tests partially mock ../api.js without re-exporting ApiError.
+  if ((err as { name?: unknown }).name !== 'ApiError') {
+    return null;
+  }
+  return err as { code?: unknown; errorCode?: unknown; status?: unknown };
+}
+
 export function extractOrgUnitErrorCode(err: unknown): string {
   if (err instanceof OrgUnitSpawnError) {
     return err.code;
   }
-  if (err instanceof ApiError) {
-    const apiCode = (err.code ?? err.errorCode ?? '').trim();
+  const apiErr = asApiErrorLike(err);
+  if (apiErr) {
+    const rawCode = apiErr.code ?? apiErr.errorCode ?? '';
+    const apiCode = typeof rawCode === 'string' ? rawCode.trim() : '';
     if (KNOWN_ERROR_CODES.has(apiCode)) return apiCode;
-    if (err.status === 401 || err.status === 403) return ORG_UNIT_ERRORS.FORBIDDEN;
-    if (err.status === 404) return ORG_UNIT_ERRORS.NOT_FOUND;
+    if (apiErr.status === 401 || apiErr.status === 403) return ORG_UNIT_ERRORS.FORBIDDEN;
+    if (apiErr.status === 404) return ORG_UNIT_ERRORS.NOT_FOUND;
     return 'generic';
   }
   if (typeof err === 'string') {

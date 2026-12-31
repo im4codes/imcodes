@@ -5173,7 +5173,9 @@ describe('App shell', () => {
       expect(screen.queryByTestId('floating-panel-shared-context-management')).toBeNull();
       expect(screen.queryByText('new-session-dialog')).toBeNull();
       expect(screen.queryByText('start-sub-session-dialog')).toBeNull();
-      expect(screen.queryByTestId('local-web-preview')).toBeNull();
+      // Active cross-server Local Web Preview stays open across chat server switches;
+      // it is only reset on account change / logout.
+      expect(screen.getByTestId('local-web-preview')).toBeTruthy();
     }, 30_000);
 
     it('never opens stale srv-1 overlays when unpinning follow-current panels during loading or on a non-empty target server without project_dir', async () => {

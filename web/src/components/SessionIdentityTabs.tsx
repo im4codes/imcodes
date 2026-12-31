@@ -704,21 +704,30 @@ export function SessionIdentityTabs({
     }
   };
 
+  const hasOrgBindingTarget = Boolean(
+    sessionName?.trim()
+    || projectKey?.trim()
+    || orgProjectKey?.trim()
+    || orgCanonicalProjectKey?.trim(),
+  );
+
   return (
     <div class="session-settings-field session-identity-tabs">
       <div class="session-settings-label">{t('session.identityTitle')}</div>
-      <OrgIdentitySection
-        serverId={serverId}
-        sessionName={sessionName}
-        parentSession={parentSession}
-        projectKey={orgProjectKey ?? projectKey}
-        canonicalProjectKey={orgProjectKey !== undefined || orgCanonicalProjectKey !== undefined
-          ? orgCanonicalProjectKey
-          : (isCanonicalProjectIdentityKey(resolvedScopeKeys.project) ? resolvedScopeKeys.project : undefined)}
-        accountUserId={accountUserId}
-        disabled={disabled || saving}
-        onOpenOrgManager={onOpenOrgManager ?? openOrgUnitsManager}
-      />
+      {hasOrgBindingTarget && (
+        <OrgIdentitySection
+          serverId={serverId}
+          sessionName={sessionName}
+          parentSession={parentSession}
+          projectKey={orgProjectKey ?? projectKey}
+          canonicalProjectKey={orgProjectKey !== undefined || orgCanonicalProjectKey !== undefined
+            ? orgCanonicalProjectKey
+            : (isCanonicalProjectIdentityKey(resolvedScopeKeys.project) ? resolvedScopeKeys.project : undefined)}
+          accountUserId={accountUserId}
+          disabled={disabled || saving}
+          onOpenOrgManager={onOpenOrgManager ?? openOrgUnitsManager}
+        />
+      )}
       {enabledScopes.length > 1 && (
         <div class="session-identity-tab-list" role="tablist">
           {enabledScopes.map((scope) => (

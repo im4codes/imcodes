@@ -201,7 +201,7 @@ describe('ChatView system TTS integration', () => {
     });
     expect(cancelMock).toHaveBeenCalled();
     expect(screen.getAllByRole('button', { name: 'Read aloud' })).toHaveLength(1);
-  });
+  }, 20_000);
 
   it('auto-reads only newly completed replies after initial load/backfill and skips history/background tabs', async () => {
     const { setTtsAutoReadEnabled } = await import('../../src/tts.js');

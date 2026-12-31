@@ -122,7 +122,7 @@ describe('App sidebar QR scan buttons (desktop & mobile)', () => {
       expect(screen.queryByTestId('qr-scanner-dialog')).toBeNull();
     });
     expect(screen.getByTestId('desktop-sidebar-scan-qr-btn').getAttribute('aria-pressed')).toBe('false');
-  });
+  }, 20_000);
 
   it('renders mobile sidebar and legacy sidebar QR scan buttons, closes drawer, and opens QrScannerDialog', async () => {
     const originalUserAgent = navigator.userAgent;

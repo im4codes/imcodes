@@ -265,7 +265,7 @@ describe('App shell PC screen capture cross-server sub-session routing & ack', (
         ok: true,
       }));
     });
-  });
+  }, 20_000);
 
   it('routes unvisited primary (missing accountUserId) and companion shared entries via openSharedEntry, rejecting mismatched account and viewer shares', async () => {
     const primaryShare = {

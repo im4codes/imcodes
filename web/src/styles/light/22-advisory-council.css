@@ -39,6 +39,20 @@ html[data-theme="light"] .advisory-council-preset-chip.is-active {
   color: #ffffff;
 }
 
+html[data-theme="light"] .advisory-council-preset-chip:disabled {
+  opacity: 1;
+  border-color: rgba(100, 116, 139, 0.34);
+  background: #e2e8f0;
+  color: #334155;
+}
+
+html[data-theme="light"] .advisory-council-preset-chip.is-active:disabled {
+  opacity: 1;
+  border-color: #4338ca;
+  background: #4338ca;
+  color: #ffffff;
+}
+
 html[data-theme="light"] .advisory-council-advanced-panel {
   border-color: rgba(100, 116, 139, 0.2);
   background: rgba(241, 245, 249, 0.8);
