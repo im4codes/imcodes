@@ -1124,6 +1124,54 @@ function resolveOrgUnitSectionsForSession(
   return buildOrgUnitIdentitySections(sanitized);
 }
 
+/**
+ * Determine whether a session currently belongs to an org unit in the local
+ * org-units snapshot (via unit head assignment or explicit session/project binding).
+ */
+export function isSessionBoundToLocalOrgUnit(
+  sessionName: string,
+  session?: Pick<IdentitySessionRef, 'parentSession' | 'projectName' | 'contextNamespace'> | null,
+  serverId?: string,
+): boolean {
+  const cleanServerId = typeof serverId === 'string' ? serverId.trim() : '';
+  if (!cleanServerId) return false;
+  const cleanSession = sessionName.trim();
+  if (!cleanSession) return false;
+  const snapshot = loadOrgUnitsSnapshotForResolver({}, cleanServerId);
+  if (!snapshot || snapshot.units.length === 0) return false;
+  if (snapshot.units.some((u) => u.headServerId === cleanServerId && u.headSessionKey === cleanSession)) {
+    return true;
+  }
+  if (snapshot.bindings.length === 0) return false;
+  let stored = session;
+  if (!stored) {
+    try {
+      stored = getSession(cleanSession);
+    } catch {
+      stored = null;
+    }
+  }
+  const parentSession = typeof stored?.parentSession === 'string' && stored.parentSession.trim()
+    ? stored.parentSession.trim()
+    : null;
+  const canonicalProjectKey = sessionIdentityCanonicalProjectKey({ contextNamespace: stored?.contextNamespace });
+  const explicitProjectName = typeof stored?.projectName === 'string' && stored.projectName.trim()
+    ? stored.projectName.trim()
+    : '';
+  const projectKey = explicitProjectName
+    || (!canonicalProjectKey
+      ? sessionIdentityProjectKey({ contextNamespace: stored?.contextNamespace, project: stored?.projectName })
+      : '');
+  const leafUnitId = resolveSessionOrgUnitId(snapshot.bindings, {
+    serverId: cleanServerId,
+    sessionName: cleanSession,
+    parentSession,
+    canonicalProjectKey,
+    projectKey,
+  });
+  return leafUnitId !== null && snapshot.units.some((u) => u.id === leafUnitId);
+}
+
 function shareKeyForProfiles(
   applicable: readonly SessionIdentityProfileMeta[],
   overlayContent = '',

@@ -22,6 +22,7 @@ import {
 import { handleOrgUnitsPush } from '../../src/daemon/org-units-sync.js';
 import { requestSessionIdentityResync, syncSessionIdentities } from '../../src/daemon/session-identity-sync.js';
 import {
+  isSessionBoundToLocalOrgUnit,
   resetSessionIdentityResolverCacheForTests,
   resolveDriftedSessionIdentities,
   resolveEffectiveIdentities,
@@ -391,5 +392,23 @@ describe('daemon org-units local cache, sync & resolver', () => {
     expect(sanitized.get('deck_eng_brain')!.prompt).toContain('SAFE_RULE');
     expect(sanitized.get('deck_eng_brain')!.prompt).not.toContain('cdoc_secret123');
     expect(sanitized.get('deck_eng_brain')!.prompt).not.toContain('SECRET');
+  });
+
+  it('detects local org-unit bindings and unit head sessions accurately for drift watchdog auto mode', () => {
+    const snap = makeSnapshot({ version: 10 });
+    snap.bindings.push({
+      userId: 'u1',
+      targetType: ORG_UNIT_BINDING_TARGET_TYPES.PROJECT,
+      targetKey: 'app',
+      unitId: 'ou_d',
+      updatedAt: 100,
+    });
+    replaceLocalOrgUnitsSnapshot(snap, { serverId: 'srv1' });
+
+    expect(isSessionBoundToLocalOrgUnit('deck_eng_brain', { projectName: 'other' }, 'srv1')).toBe(true);
+    expect(isSessionBoundToLocalOrgUnit('deck_hq_brain', { projectName: 'other' }, 'srv1')).toBe(true);
+    expect(isSessionBoundToLocalOrgUnit('deck_proj_brain', { projectName: 'app' }, 'srv1')).toBe(true);
+    expect(isSessionBoundToLocalOrgUnit('deck_personal_brain', { projectName: 'personal' }, 'srv1')).toBe(false);
+    expect(isSessionBoundToLocalOrgUnit('deck_eng_brain', { projectName: 'app' }, 'srv_other')).toBe(false);
   });
 });

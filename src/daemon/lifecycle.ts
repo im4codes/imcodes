@@ -49,7 +49,11 @@ import {
   handleAdvisoryCouncilDriftAckRequest,
   handleAdvisoryCouncilWsApplyRequest,
 } from './advisory-council-provision.js';
-import { defaultAdvisoryCouncilDriftWatchdog } from './advisory-council-drift-watchdog.js';
+import {
+  defaultAdvisoryCouncilDriftWatchdog,
+  setAdvisoryCouncilOrgBindingPredicate,
+} from './advisory-council-drift-watchdog.js';
+import { isSessionBoundToLocalOrgUnit } from './session-identity-resolver.js';
 import { setAdvisoryCouncilDriftRuntimeHooks } from '../agent/transport-session-runtime.js';
 import { QUICK_COLLAB_VOTE_WS_MSG } from '../../shared/quick-collab-votes.js';
 import { handleQuickCollabVoteUpdatedFrame } from './quick-collab-vote-mcp.js';
@@ -1496,6 +1500,18 @@ export async function startup(): Promise<DaemonContext> {
         return;
       }
       handleWebCommand(msg, serverLink!);
+    });
+    setAdvisoryCouncilOrgBindingPredicate((sessionName, session) => {
+      const currentServerId = getActiveServerLink()?.getServerId() ?? serverLink?.getServerId();
+      if (currentServerId && isSessionBoundToLocalOrgUnit(sessionName, session, currentServerId)) {
+        return true;
+      }
+      const tc = session?.transportConfig;
+      if (tc && typeof tc === 'object' && !Array.isArray(tc)) {
+        const raw = (tc as Record<string, unknown>).orgUnitId;
+        return typeof raw === 'string' && raw.trim().length > 0;
+      }
+      return false;
     });
     setAdvisoryCouncilDriftRuntimeHooks({
       onCompaction: (sessionKey, opts) => {
