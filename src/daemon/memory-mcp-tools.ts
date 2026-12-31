@@ -663,6 +663,8 @@ export interface MemoryMcpToolDeps {
   setSubSessionPin?: (request: SubSessionPinInput) => Promise<SubSessionPinResponse> | SubSessionPinResponse;
   /** Daemon-owned Advisory Council provisioning (Brain-only). */
   manageAdvisoryCouncil?: (request: AdvisoryCouncilManageInput) => Promise<AdvisoryCouncilManageResult> | AdvisoryCouncilManageResult;
+  /** Optional org-units MCP tool dependencies (client options + daemon provisioning hook). */
+  orgUnitsToolDeps?: import('./org-units-mcp.js').OrgUnitsMcpToolDeps;
   /** Daemon-owned local creation of a main session (Brain-only). */
   createSession?: (request: SessionCreateRequest) => Promise<SessionCreateResult> | SessionCreateResult;
   /** Daemon-owned model control by exact session name (no ownership check). */

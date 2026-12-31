@@ -714,4 +714,40 @@ describe('daemon/advisory-council-provision', () => {
       expect(got.config?.driftWatchdogMode).toBe('off');
     }
   });
+
+  it('defaultListAvailableModels keeps every valid model per logged-in SDK so single-account setups pick distinct models', async () => {
+    const h = makeHarness();
+    h.sessions.set('deck_app_brain', makeBrainSession({
+      agentType: 'agy-sdk',
+      requestedModel: 'gemini-pro',
+    }));
+    const probeModule = await import('../../src/daemon/sdk-execution-pool-probe.js');
+    const spy = vi.spyOn(probeModule, 'probeExecutionPoolSdks').mockResolvedValue({
+      currentBrain: { agentType: 'agy-sdk', model: 'gemini-pro' },
+      sdks: [
+        {
+          provider: 'agy-sdk',
+          providerFamily: 'google',
+          loggedIn: true,
+          models: ['gemini-pro', 'claude-sonnet', 'gemini-flash'],
+        },
+      ],
+    } as never);
+    try {
+      const depsWithoutListOverride = { ...h.deps };
+      delete depsWithoutListOverride.listAvailableModels;
+      const res = await applyAdvisoryCouncilConfig(
+        'deck_app_brain',
+        { templateId: 'lightweight_1' },
+        depsWithoutListOverride,
+      );
+      expect(res.ok).toBe(true);
+      if (!res.ok) return;
+      const advisor = [...h.sessions.values()].find((s) => s.parentSession === 'deck_app_brain');
+      expect(advisor?.agentType).toBe('agy-sdk');
+      expect(advisor?.requestedModel).toBe('claude-sonnet');
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });

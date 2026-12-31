@@ -14,18 +14,19 @@
  * simultaneous CEO MCP calls and UI on-demand launches never double-spawn the same department.
  */
 
-import { randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { isSubSessionRecord } from '../../shared/agent-types.js';
 import {
   ORG_UNIT_BINDING_TARGET_TYPES,
   ORG_UNIT_ERRORS,
   allocateOrgUnitProjectSlug,
+  normalizeOrgUnitName,
   orgUnitIdempotencyKeyError,
   type OrgUnitKind,
   type OrgUnitRecord,
   type OrgUnitTreeSnapshot,
 } from '../../shared/org-units.js';
-import { buildDefaultProjectDir } from '../../shared/sanitize-project-name.js';
+import { buildDefaultProjectDir, sanitizeProjectName } from '../../shared/sanitize-project-name.js';
 import { sessionIdentitySessionKey } from '../../shared/session-identity.js';
 import { getSession, listSessions, type SessionRecord } from '../store/session-store.js';
 import { invokeOrgUnitsManage, type OrgUnitsClientOptions } from './org-units-mcp.js';
@@ -108,10 +109,17 @@ export interface ProvisionDepartmentDeps {
   ) => Promise<{ ok: boolean; message?: string }>;
 }
 
+interface PendingProvisionSession {
+  project: string;
+  dir: string;
+  expectedSessionName: string;
+  observedSessionName?: string;
+}
+
 const provisionLocks = new Map<string, Promise<void>>();
-// Tracks sessions launched by Stage 2 before Stage 3 (head patch + binding) completes
-// so immediate retries resume strictly at Stage 3 instead of spawning a duplicate session.
-const pendingSessionsByUnit = new Map<string, string>();
+// Tracks planned/launched sessions BEFORE invoking createMainSession so thrown errors,
+// timeouts, or Stage 3 failures recover the landed session instead of spawning `_2`.
+const pendingSessionsByUnit = new Map<string, PendingProvisionSession>();
 
 async function withProvisionLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
   const prev = provisionLocks.get(key) ?? Promise.resolve();
@@ -137,6 +145,20 @@ export function __resetOrgUnitProvisionLocksForTests(): void {
   pendingSessionsByUnit.clear();
 }
 
+function deriveDefaultProvisionIdempotencyKey(
+  callerName: string,
+  input: Pick<ProvisionDepartmentInput, 'parentId' | 'kind' | 'name'>,
+): string {
+  const cleanParent = input.parentId?.trim() ?? '';
+  const cleanKind = input.kind ?? '';
+  const cleanName = normalizeOrgUnitName(input.name ?? '');
+  const hash = createHash('sha256')
+    .update(`${callerName}\0${cleanParent}\0${cleanKind}\0${cleanName}`)
+    .digest('hex')
+    .slice(0, 24);
+  return `dept_auto_${hash}`;
+}
+
 async function defaultResolveServerId(options?: OrgUnitsClientOptions): Promise<string> {
   if (options?.endpoint?.serverId) return options.endpoint.serverId;
   try {
@@ -153,11 +175,12 @@ async function defaultDetectAgentType(caller: SessionRecord): Promise<string | n
     const { probeExecutionPoolSdks } = await import('./sdk-execution-pool-probe.js');
     const probe = await probeExecutionPoolSdks({ callerSessionName: caller.name });
     const loggedIn = probe.sdks.find((s) => s.loggedIn);
-    if (loggedIn?.provider) return loggedIn.provider;
+    // Probe succeeded: an explicit empty / zero-logged-in result must fail with no_available_agent.
+    return loggedIn?.provider ?? null;
   } catch {
-    // Fall back to caller's active agent type below when probe is unavailable.
+    // Fall back to caller's active agent type only when the probe itself throws / is unavailable.
+    return caller.agentType?.trim() || null;
   }
-  return caller.agentType?.trim() || null;
 }
 
 async function defaultCreateMainSession(input: {
@@ -193,11 +216,22 @@ function collectExistingProjectSlugs(sessions: readonly SessionRecord[]): Set<st
   return slugs;
 }
 
-function findUnitInSnapshot(
-  snapshot: OrgUnitTreeSnapshot | undefined,
-  unitId: string,
-): OrgUnitRecord | undefined {
-  return snapshot?.units?.find((u) => u.id === unitId);
+function findLandedMainSession(
+  pending: PendingProvisionSession,
+  lookup: (name: string) => SessionRecord | null | undefined,
+  listAll: () => SessionRecord[],
+): SessionRecord | undefined {
+  for (const candidateName of [pending.observedSessionName, pending.expectedSessionName]) {
+    if (!candidateName) continue;
+    const hit = lookup(candidateName);
+    if (hit && hit.state !== 'stopped' && !isSubSessionRecord(hit)) return hit;
+  }
+  return listAll().find(
+    (s) => !isSubSessionRecord(s)
+      && s.state !== 'stopped'
+      && s.projectName === pending.project
+      && (s.projectDir === pending.dir || s.name === pending.expectedSessionName),
+  );
 }
 
 export async function provisionDepartmentOnDaemon(
@@ -253,12 +287,13 @@ export async function provisionDepartmentOnDaemon(
 
   const idempotencyKey = requestedUnitId
     ? input.idempotencyKey?.trim()
-    : (input.idempotencyKey?.trim() || `dept_${randomUUID()}`);
+    : (input.idempotencyKey?.trim() || deriveDefaultProvisionIdempotencyKey(cleanCaller, input));
   const lockKey = requestedUnitId ? `unit:${requestedUnitId}` : `idem:${idempotencyKey}`;
 
   return withProvisionLock(lockKey, async () => {
     const invoke = deps.invokeOrgUnits ?? invokeOrgUnitsManage;
     const clientOpts = deps.orgUnitsClientOptions;
+    const listAll = deps.listSessions ?? (() => listSessions());
     const serverId = await (deps.resolveServerId ?? (() => defaultResolveServerId(clientOpts)))();
     if (!serverId) {
       return {
@@ -270,34 +305,56 @@ export async function provisionDepartmentOnDaemon(
       };
     }
 
-    // Stage 1: fetch existing unit OR create/reuse deterministically via idempotencyKey.
-    let unit: OrgUnitRecord | undefined;
-    let knownBindings: OrgUnitTreeSnapshot['bindings'] | undefined;
-    let reusedUnit = false;
-    if (requestedUnitId) {
+    const fetchLatestUnitAndBindings = async (unitId: string): Promise<
+      | { ok: true; unit: OrgUnitRecord; bindings: OrgUnitTreeSnapshot['bindings'] }
+      | { ok: false; result: ProvisionDepartmentResult }
+    > => {
       const listRes = await invoke({ action: 'list' }, clientOpts);
       if (listRes.status !== 'ok') {
         return {
           ok: false,
-          error: String(listRes.errorCode ?? listRes.reason ?? ORG_UNIT_ERRORS.INVALID_REQUEST),
-          message: String(listRes.message ?? 'Failed to load org units'),
-          failedStage: 'unit_created',
-          unitId: requestedUnitId,
+          result: {
+            ok: false,
+            error: String(listRes.errorCode ?? listRes.reason ?? ORG_UNIT_ERRORS.INVALID_REQUEST),
+            message: String(listRes.message ?? 'Failed to load org units'),
+            failedStage: 'unit_created',
+            unitId,
+            ...(idempotencyKey ? { idempotencyKey } : {}),
+          },
         };
       }
       const snap = listRes as unknown as OrgUnitTreeSnapshot;
-      unit = findUnitInSnapshot(snap, requestedUnitId);
-      knownBindings = Array.isArray(snap.bindings) ? snap.bindings : undefined;
-      if (!unit) {
+      const found = snap.units?.find((u) => u.id === unitId);
+      if (!found) {
         return {
           ok: false,
-          error: ORG_UNIT_ERRORS.NOT_FOUND,
-          message: `Org unit not found: ${requestedUnitId}`,
-          failedStage: 'unit_created',
-          unitId: requestedUnitId,
+          result: {
+            ok: false,
+            error: ORG_UNIT_ERRORS.NOT_FOUND,
+            message: `Org unit not found: ${unitId}`,
+            failedStage: 'unit_created',
+            unitId,
+            ...(idempotencyKey ? { idempotencyKey } : {}),
+          },
         };
       }
+      return {
+        ok: true,
+        unit: found,
+        bindings: Array.isArray(snap.bindings) ? snap.bindings : [],
+      };
+    };
+
+    // Stage 1: fetch existing unit OR create/reuse deterministically via idempotencyKey.
+    let unitIdForLock: string;
+    let reusedUnit = false;
+    let prefetched: { unit: OrgUnitRecord; bindings: OrgUnitTreeSnapshot['bindings'] } | null = null;
+    if (requestedUnitId) {
+      const loaded = await fetchLatestUnitAndBindings(requestedUnitId);
+      if (!loaded.ok) return loaded.result;
+      unitIdForLock = loaded.unit.id;
       reusedUnit = true;
+      prefetched = { unit: loaded.unit, bindings: loaded.bindings };
     } else {
       const createRes = await invoke({
         action: 'create',
@@ -318,48 +375,270 @@ export async function provisionDepartmentOnDaemon(
           ...(idempotencyKey ? { idempotencyKey } : {}),
         };
       }
-      unit = createRes.unit as OrgUnitRecord;
+      const createdUnit = createRes.unit as OrgUnitRecord;
+      unitIdForLock = createdUnit.id;
       reusedUnit = createRes.idempotentReused === true;
     }
 
-    // Re-acquire per-unit lock if we entered via `idem:` so concurrent unitId wake calls serialize too.
-    const runStagesAfterUnit = async (targetUnit: OrgUnitRecord): Promise<ProvisionDepartmentResult> => {
-      // Refresh live head check if unit already points to a live main session on this server.
-      const existingHeadName = targetUnit.headServerId === serverId && targetUnit.headSessionKey
-        ? targetUnit.headSessionKey.trim()
-        : '';
-      const existingLiveHead = existingHeadName ? lookup(existingHeadName) : undefined;
-      if (existingLiveHead && existingLiveHead.state !== 'stopped') {
-        const expectedBindingKey = sessionIdentitySessionKey(serverId, existingLiveHead.name);
-        const alreadyBound = knownBindings?.some(
-          (b) => b.targetType === ORG_UNIT_BINDING_TARGET_TYPES.SESSION
-            && b.targetKey === expectedBindingKey
-            && b.unitId === targetUnit.id,
-        ) ?? false;
-        if (!alreadyBound) {
-          const bindRetryRes = await invoke({
-            action: 'bind',
-            targetType: ORG_UNIT_BINDING_TARGET_TYPES.SESSION,
-            targetKey: expectedBindingKey,
+    const runStagesAfterUnit = async (unitId: string, alreadyLockedFetched: typeof prefetched): Promise<ProvisionDepartmentResult> => {
+      let currentStage: ProvisionDepartmentStage = 'unit_created';
+      let currentSessionName: string | undefined;
+      let currentBound = false;
+      try {
+        // Always inspect the latest unit + bindings AFTER acquiring the per-unit lock so
+        // interleaved create-by-key and wake-by-unitId callers never act on stale snapshots.
+        let targetUnit: OrgUnitRecord;
+        let knownBindings: OrgUnitTreeSnapshot['bindings'];
+        if (alreadyLockedFetched) {
+          targetUnit = alreadyLockedFetched.unit;
+          knownBindings = alreadyLockedFetched.bindings;
+        } else {
+          const refreshed = await fetchLatestUnitAndBindings(unitId);
+          if (!refreshed.ok) return refreshed.result;
+          targetUnit = refreshed.unit;
+          knownBindings = refreshed.bindings;
+        }
+
+        // Refresh live head check if unit already points to a live main session on this server.
+        const existingHeadName = targetUnit.headServerId === serverId && targetUnit.headSessionKey
+          ? targetUnit.headSessionKey.trim()
+          : '';
+        const existingLiveHead = existingHeadName ? lookup(existingHeadName) : undefined;
+        if (existingLiveHead && existingLiveHead.state !== 'stopped') {
+          currentStage = 'head_bound';
+          currentSessionName = existingLiveHead.name;
+          pendingSessionsByUnit.delete(targetUnit.id);
+          const expectedBindingKey = sessionIdentitySessionKey(serverId, existingLiveHead.name);
+          const alreadyBound = knownBindings.some(
+            (b) => b.targetType === ORG_UNIT_BINDING_TARGET_TYPES.SESSION
+              && b.targetKey === expectedBindingKey
+              && b.unitId === targetUnit.id,
+          );
+          if (!alreadyBound) {
+            const bindRetryRes = await invoke({
+              action: 'bind',
+              targetType: ORG_UNIT_BINDING_TARGET_TYPES.SESSION,
+              targetKey: expectedBindingKey,
+              unitId: targetUnit.id,
+            }, clientOpts);
+            if (bindRetryRes.status !== 'ok') {
+              return {
+                ok: false,
+                error: String(bindRetryRes.errorCode ?? bindRetryRes.reason ?? 'session_bind_failed'),
+                message: String(bindRetryRes.message ?? 'Failed to bind department head session'),
+                failedStage: 'head_bound',
+                unitId: targetUnit.id,
+                ...(idempotencyKey ? { idempotencyKey } : {}),
+                sessionName: existingLiveHead.name,
+                bound: false,
+              };
+            }
+          }
+          currentBound = true;
+          let councilApplied = false;
+          if (input.councilTemplateId?.trim()) {
+            currentStage = 'council_applied';
+            const councilFn = deps.applyCouncilTemplate ?? defaultApplyCouncilTemplate;
+            const councilRes = await councilFn(existingLiveHead.name, input.councilTemplateId.trim());
+            if (!councilRes.ok) {
+              return {
+                ok: false,
+                error: 'council_apply_failed',
+                message: councilRes.message ?? 'Failed to apply Advisory Council template',
+                failedStage: 'council_applied',
+                unitId: targetUnit.id,
+                ...(idempotencyKey ? { idempotencyKey } : {}),
+                sessionName: existingLiveHead.name,
+                bound: true,
+              };
+            }
+            councilApplied = true;
+          }
+          return {
+            ok: true,
+            stage: 'ready',
             unitId: targetUnit.id,
-          }, clientOpts);
-          if (bindRetryRes.status !== 'ok') {
+            ...(idempotencyKey ? { idempotencyKey } : {}),
+            reusedUnit,
+            reusedSession: true,
+            sessionName: existingLiveHead.name,
+            bound: true,
+            ...(councilApplied ? { councilApplied: true } : {}),
+            unit: targetUnit,
+          };
+        }
+
+        if (!spawnMainSession) {
+          return {
+            ok: true,
+            stage: 'unit_created',
+            unitId: targetUnit.id,
+            ...(idempotencyKey ? { idempotencyKey } : {}),
+            reusedUnit,
+            unit: targetUnit,
+          };
+        }
+
+        // Stage 2: allocate collision-free project slug + dir, detect default agentType, launch session.
+        // Record planned session BEFORE createMainSession so throws/timeouts recover cleanly.
+        currentStage = 'session_started';
+        const existingPending = pendingSessionsByUnit.get(targetUnit.id);
+        const recoveredPending = existingPending ? findLandedMainSession(existingPending, lookup, listAll) : undefined;
+        let sessionName: string;
+        let reusedSession = false;
+        let project: string | undefined;
+        let dir: string | undefined;
+        let agentType: string | undefined;
+        if (recoveredPending) {
+          sessionName = recoveredPending.name;
+          reusedSession = true;
+          project = recoveredPending.projectName;
+          dir = recoveredPending.projectDir;
+          agentType = recoveredPending.agentType;
+        } else {
+          if (existingPending) pendingSessionsByUnit.delete(targetUnit.id);
+          const existingSlugs = collectExistingProjectSlugs(listAll());
+          project = input.project?.trim()
+            ? sanitizeProjectName(input.project.trim())
+            : allocateOrgUnitProjectSlug(targetUnit.name, existingSlugs);
+          dir = input.dir?.trim() ? input.dir.trim() : buildDefaultProjectDir(project);
+          agentType = input.agentType?.trim()
+            || await (deps.detectDefaultAgentType ?? defaultDetectAgentType)(caller)
+            || undefined;
+          if (!agentType) {
             return {
               ok: false,
-              error: String(bindRetryRes.errorCode ?? bindRetryRes.reason ?? 'session_bind_failed'),
-              message: String(bindRetryRes.message ?? 'Failed to bind department head session'),
-              failedStage: 'head_bound',
+              error: 'no_available_agent',
+              message: 'No logged-in AI agent is available to launch this department',
+              failedStage: 'session_started',
               unitId: targetUnit.id,
               ...(idempotencyKey ? { idempotencyKey } : {}),
-              sessionName: existingLiveHead.name,
-              bound: false,
             };
           }
+
+          const pendingRecord: PendingProvisionSession = {
+            project,
+            dir,
+            expectedSessionName: `deck_${project}_brain`,
+          };
+          pendingSessionsByUnit.set(targetUnit.id, pendingRecord);
+
+          const createSessionFn = deps.createMainSession ?? defaultCreateMainSession;
+          let sessionRes: SessionCreateResult;
+          try {
+            sessionRes = await createSessionFn({
+              callerName: caller.name,
+              project,
+              dir,
+              agentType,
+              ...(input.model ? { model: input.model } : {}),
+              ...(input.effort ? { effort: input.effort } : {}),
+              label: input.label !== undefined ? input.label : targetUnit.name,
+            });
+          } catch (createErr) {
+            const landed = findLandedMainSession(pendingRecord, lookup, listAll);
+            if (landed) {
+              pendingRecord.observedSessionName = landed.name;
+              return {
+                ok: false,
+                error: 'session_create_failed',
+                message: createErr instanceof Error ? createErr.message : String(createErr),
+                failedStage: 'head_bound',
+                unitId: targetUnit.id,
+                ...(idempotencyKey ? { idempotencyKey } : {}),
+                sessionName: landed.name,
+                bound: false,
+              };
+            }
+            pendingSessionsByUnit.delete(targetUnit.id);
+            return {
+              ok: false,
+              error: 'session_create_failed',
+              message: createErr instanceof Error ? createErr.message : String(createErr),
+              failedStage: 'session_started',
+              unitId: targetUnit.id,
+              ...(idempotencyKey ? { idempotencyKey } : {}),
+            };
+          }
+
+          if (!sessionRes.ok || !sessionRes.sessionName) {
+            const landed = findLandedMainSession(pendingRecord, lookup, listAll);
+            if (landed) {
+              pendingRecord.observedSessionName = landed.name;
+              return {
+                ok: false,
+                error: sessionRes.ok ? 'session_create_failed' : sessionRes.error,
+                message: sessionRes.ok ? 'Department session creation returned no sessionName' : sessionRes.message,
+                failedStage: 'head_bound',
+                unitId: targetUnit.id,
+                ...(idempotencyKey ? { idempotencyKey } : {}),
+                sessionName: landed.name,
+                bound: false,
+              };
+            }
+            pendingSessionsByUnit.delete(targetUnit.id);
+            return {
+              ok: false,
+              error: sessionRes.ok ? 'session_create_failed' : sessionRes.error,
+              message: sessionRes.ok ? 'Department session creation returned no sessionName' : sessionRes.message,
+              failedStage: 'session_started',
+              unitId: targetUnit.id,
+              ...(idempotencyKey ? { idempotencyKey } : {}),
+            };
+          }
+          sessionName = sessionRes.sessionName;
+          pendingRecord.observedSessionName = sessionName;
         }
+
+        // Stage 3: set unit head + upsert session binding.
+        currentStage = 'head_bound';
+        currentSessionName = sessionName;
+        const patchRes = await invoke({
+          action: 'update',
+          id: targetUnit.id,
+          headServerId: serverId,
+          headSessionKey: sessionName,
+        }, clientOpts);
+        if (patchRes.status !== 'ok') {
+          return {
+            ok: false,
+            error: String(patchRes.errorCode ?? patchRes.reason ?? 'head_bind_failed'),
+            message: String(patchRes.message ?? 'Failed to set department head'),
+            failedStage: 'head_bound',
+            unitId: targetUnit.id,
+            ...(idempotencyKey ? { idempotencyKey } : {}),
+            sessionName,
+            bound: false,
+          };
+        }
+
+        const bindRes = await invoke({
+          action: 'bind',
+          targetType: ORG_UNIT_BINDING_TARGET_TYPES.SESSION,
+          targetKey: sessionIdentitySessionKey(serverId, sessionName),
+          unitId: targetUnit.id,
+        }, clientOpts);
+        if (bindRes.status !== 'ok') {
+          return {
+            ok: false,
+            error: String(bindRes.errorCode ?? bindRes.reason ?? 'session_bind_failed'),
+            message: String(bindRes.message ?? 'Failed to bind department head session'),
+            failedStage: 'head_bound',
+            unitId: targetUnit.id,
+            ...(idempotencyKey ? { idempotencyKey } : {}),
+            sessionName,
+            bound: false,
+          };
+        }
+        pendingSessionsByUnit.delete(targetUnit.id);
+        currentBound = true;
+
+        // Stage 4 (optional): apply Advisory Council template on the department head.
         let councilApplied = false;
         if (input.councilTemplateId?.trim()) {
+          currentStage = 'council_applied';
           const councilFn = deps.applyCouncilTemplate ?? defaultApplyCouncilTemplate;
-          const councilRes = await councilFn(existingLiveHead.name, input.councilTemplateId.trim());
+          const councilRes = await councilFn(sessionName, input.councilTemplateId.trim());
           if (!councilRes.ok) {
             return {
               ok: false,
@@ -368,183 +647,50 @@ export async function provisionDepartmentOnDaemon(
               failedStage: 'council_applied',
               unitId: targetUnit.id,
               ...(idempotencyKey ? { idempotencyKey } : {}),
-              sessionName: existingLiveHead.name,
+              sessionName,
               bound: true,
             };
           }
           councilApplied = true;
         }
+
+        const updatedUnit = (patchRes.unit as OrgUnitRecord | undefined) ?? {
+          ...targetUnit,
+          headServerId: serverId,
+          headSessionKey: sessionName,
+        };
         return {
           ok: true,
           stage: 'ready',
           unitId: targetUnit.id,
           ...(idempotencyKey ? { idempotencyKey } : {}),
           reusedUnit,
-          reusedSession: true,
-          sessionName: existingLiveHead.name,
+          reusedSession,
+          sessionName,
+          ...(project ? { project } : {}),
+          ...(dir ? { dir } : {}),
+          ...(agentType ? { agentType } : {}),
           bound: true,
           ...(councilApplied ? { councilApplied: true } : {}),
-          unit: targetUnit,
+          unit: updatedUnit,
         };
-      }
-
-      if (!spawnMainSession) {
-        return {
-          ok: true,
-          stage: 'unit_created',
-          unitId: targetUnit.id,
-          ...(idempotencyKey ? { idempotencyKey } : {}),
-          reusedUnit,
-          unit: targetUnit,
-        };
-      }
-
-      // Stage 2: allocate collision-free project slug + dir, detect default agentType, launch session.
-      // Reuse a session previously started for this exact unit if Stage 3 failed earlier.
-      const pendingName = pendingSessionsByUnit.get(targetUnit.id);
-      const pendingLive = pendingName ? lookup(pendingName) : undefined;
-      let sessionName: string;
-      let reusedSession = false;
-      let project: string | undefined;
-      let dir: string | undefined;
-      let agentType: string | undefined;
-      if (pendingLive && pendingLive.state !== 'stopped' && !isSubSessionRecord(pendingLive)) {
-        sessionName = pendingLive.name;
-        reusedSession = true;
-        project = pendingLive.projectName;
-        dir = pendingLive.projectDir;
-        agentType = pendingLive.agentType;
-      } else {
-        if (pendingName) pendingSessionsByUnit.delete(targetUnit.id);
-        const listAll = deps.listSessions ?? (() => listSessions());
-        const existingSlugs = collectExistingProjectSlugs(listAll());
-        project = input.project?.trim()
-          ? input.project.trim()
-          : allocateOrgUnitProjectSlug(targetUnit.name, existingSlugs);
-        dir = input.dir?.trim() ? input.dir.trim() : buildDefaultProjectDir(project);
-        agentType = input.agentType?.trim()
-          || await (deps.detectDefaultAgentType ?? defaultDetectAgentType)(caller)
-          || undefined;
-        if (!agentType) {
-          return {
-            ok: false,
-            error: 'no_available_agent',
-            message: 'No logged-in AI agent is available to launch this department',
-            failedStage: 'session_started',
-            unitId: targetUnit.id,
-            ...(idempotencyKey ? { idempotencyKey } : {}),
-          };
-        }
-
-        const createSessionFn = deps.createMainSession ?? defaultCreateMainSession;
-        const sessionRes = await createSessionFn({
-          callerName: caller.name,
-          project,
-          dir,
-          agentType,
-          ...(input.model ? { model: input.model } : {}),
-          ...(input.effort ? { effort: input.effort } : {}),
-          label: input.label !== undefined ? input.label : targetUnit.name,
-        });
-        if (!sessionRes.ok || !sessionRes.sessionName) {
-          return {
-            ok: false,
-            error: sessionRes.ok ? 'session_create_failed' : sessionRes.error,
-            message: sessionRes.ok ? 'Department session creation returned no sessionName' : sessionRes.message,
-            failedStage: 'session_started',
-            unitId: targetUnit.id,
-            ...(idempotencyKey ? { idempotencyKey } : {}),
-          };
-        }
-        sessionName = sessionRes.sessionName;
-        pendingSessionsByUnit.set(targetUnit.id, sessionName);
-      }
-
-      // Stage 3: set unit head + upsert session binding.
-      const patchRes = await invoke({
-        action: 'update',
-        id: targetUnit.id,
-        headServerId: serverId,
-        headSessionKey: sessionName,
-      }, clientOpts);
-      if (patchRes.status !== 'ok') {
+      } catch (err) {
         return {
           ok: false,
-          error: String(patchRes.errorCode ?? patchRes.reason ?? 'head_bind_failed'),
-          message: String(patchRes.message ?? 'Failed to set department head'),
-          failedStage: 'head_bound',
-          unitId: targetUnit.id,
+          error: 'provision_failed',
+          message: err instanceof Error ? err.message : String(err),
+          failedStage: currentStage,
+          unitId,
           ...(idempotencyKey ? { idempotencyKey } : {}),
-          sessionName,
-          bound: false,
+          ...(currentSessionName ? { sessionName: currentSessionName } : {}),
+          bound: currentBound,
         };
       }
-
-      const bindRes = await invoke({
-        action: 'bind',
-        targetType: ORG_UNIT_BINDING_TARGET_TYPES.SESSION,
-        targetKey: sessionIdentitySessionKey(serverId, sessionName),
-        unitId: targetUnit.id,
-      }, clientOpts);
-      if (bindRes.status !== 'ok') {
-        return {
-          ok: false,
-          error: String(bindRes.errorCode ?? bindRes.reason ?? 'session_bind_failed'),
-          message: String(bindRes.message ?? 'Failed to bind department head session'),
-          failedStage: 'head_bound',
-          unitId: targetUnit.id,
-          ...(idempotencyKey ? { idempotencyKey } : {}),
-          sessionName,
-          bound: false,
-        };
-      }
-      pendingSessionsByUnit.delete(targetUnit.id);
-
-      // Stage 4 (optional): apply Advisory Council template on the department head.
-      let councilApplied = false;
-      if (input.councilTemplateId?.trim()) {
-        const councilFn = deps.applyCouncilTemplate ?? defaultApplyCouncilTemplate;
-        const councilRes = await councilFn(sessionName, input.councilTemplateId.trim());
-        if (!councilRes.ok) {
-          return {
-            ok: false,
-            error: 'council_apply_failed',
-            message: councilRes.message ?? 'Failed to apply Advisory Council template',
-            failedStage: 'council_applied',
-            unitId: targetUnit.id,
-            ...(idempotencyKey ? { idempotencyKey } : {}),
-            sessionName,
-            bound: true,
-          };
-        }
-        councilApplied = true;
-      }
-
-      const updatedUnit = (patchRes.unit as OrgUnitRecord | undefined) ?? {
-        ...targetUnit,
-        headServerId: serverId,
-        headSessionKey: sessionName,
-      };
-      return {
-        ok: true,
-        stage: 'ready',
-        unitId: targetUnit.id,
-        ...(idempotencyKey ? { idempotencyKey } : {}),
-        reusedUnit,
-        reusedSession,
-        sessionName,
-        ...(project ? { project } : {}),
-        ...(dir ? { dir } : {}),
-        ...(agentType ? { agentType } : {}),
-        bound: true,
-        ...(councilApplied ? { councilApplied: true } : {}),
-        unit: updatedUnit,
-      };
     };
 
     if (!requestedUnitId) {
-      return withProvisionLock(`unit:${unit.id}`, () => runStagesAfterUnit(unit!));
+      return withProvisionLock(`unit:${unitIdForLock}`, () => runStagesAfterUnit(unitIdForLock, null));
     }
-    return runStagesAfterUnit(unit);
+    return runStagesAfterUnit(unitIdForLock, prefetched);
   });
 }

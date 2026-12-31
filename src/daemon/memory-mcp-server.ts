@@ -698,7 +698,7 @@ export function createMemoryMcpServer(
         const response = await postHookSend(port, {
           from: caller.sessionName,
           ...request,
-        }, ORG_UNIT_PROVISION_HOOK_PATH, caller.sessionName, undefined, false);
+        }, ORG_UNIT_PROVISION_HOOK_PATH, caller.sessionName, undefined, true);
         return response as unknown as Record<string, unknown>;
       } catch (hookError) {
         if (hookError instanceof Error && ((hookError as { statusCode?: number }).statusCode === 404 || /status 404\b/u.test(hookError.message))) {
@@ -1258,7 +1258,7 @@ export function mergeDefaultToolDeps(
         const response = await postHookSend(port, {
           from: caller.sessionName,
           ...request,
-        }, ADVISORY_COUNCIL_HOOK_PATH, caller.sessionName, undefined, false, resolveBridgeEnv());
+        }, ADVISORY_COUNCIL_HOOK_PATH, caller.sessionName, undefined, true, resolveBridgeEnv());
         return response as unknown as import('./advisory-council-provision.js').AdvisoryCouncilManageResult;
       } catch (hookError) {
         if (hookError instanceof Error && ((hookError as { statusCode?: number }).statusCode === 404 || /status 404\b/u.test(hookError.message))) {
@@ -1267,6 +1267,26 @@ export function mergeDefaultToolDeps(
         throw hookError;
       }
     }),
+    orgUnitsToolDeps: {
+      ...(((toolDeps as { orgUnitsToolDeps?: OrgUnitsMcpToolDeps }).orgUnitsToolDeps) ?? {}),
+      provisionDepartment: (toolDeps as { orgUnitsToolDeps?: OrgUnitsMcpToolDeps }).orgUnitsToolDeps?.provisionDepartment ?? (async (request) => {
+        const port = await resolveHookPort();
+        if (!port) throw new Error('daemon org-unit provisioning control is unavailable');
+        if (!caller.sessionName) throw new Error('provision_department requires a scoped caller');
+        try {
+          const response = await postHookSend(port, {
+            from: caller.sessionName,
+            ...request,
+          }, ORG_UNIT_PROVISION_HOOK_PATH, caller.sessionName, undefined, true, resolveBridgeEnv());
+          return response as unknown as Record<string, unknown>;
+        } catch (hookError) {
+          if (hookError instanceof Error && ((hookError as { statusCode?: number }).statusCode === 404 || /status 404\b/u.test(hookError.message))) {
+            throw new Error('this daemon does not support provision_department; upgrade the daemon');
+          }
+          throw hookError;
+        }
+      }),
+    },
     createSession: toolDeps.createSession ?? (async (request) => {
       const port = await resolveHookPort();
       if (!port) throw new Error('daemon session create control is unavailable');

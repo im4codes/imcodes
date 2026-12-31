@@ -2930,16 +2930,24 @@ export async function startHookServer(
         res.end(JSON.stringify({ ok: false, error: 'Content-Type must be application/json' }));
         return;
       }
+      let body: Record<string, unknown>;
       try {
-        const body = JSON.parse(await readBody(req, 64 * 1024)) as Record<string, unknown>;
-        const senderHeader = req.headers['x-imcodes-session'];
-        const authenticatedSender = Array.isArray(senderHeader) ? senderHeader[0] : senderHeader;
-        const from = typeof body.from === 'string' ? body.from.trim() : '';
-        if (!from || authenticatedSender !== from || typeof body.action !== 'string') {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: false, error: 'invalid_request', message: 'invalid advisory council request' }));
-          return;
-        }
+        body = JSON.parse(await readBody(req, 64 * 1024)) as Record<string, unknown>;
+      } catch (err) {
+        const status = (err as Error).message === 'body too large' ? 413 : 400;
+        res.writeHead(status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: status === 413 ? 'request body too large' : 'bad request' }));
+        return;
+      }
+      const senderHeader = req.headers['x-imcodes-session'];
+      const authenticatedSender = Array.isArray(senderHeader) ? senderHeader[0] : senderHeader;
+      const from = typeof body.from === 'string' ? body.from.trim() : '';
+      if (!from || authenticatedSender !== from || typeof body.action !== 'string') {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'invalid_request', message: 'invalid advisory council request' }));
+        return;
+      }
+      try {
         const handler = options.manageAdvisoryCouncil ?? (async (callerName, request) => {
           const { executeAdvisoryCouncilManage } = await import('./advisory-council-provision.js');
           return executeAdvisoryCouncilManage(callerName, request);
@@ -2961,9 +2969,9 @@ export async function startHookServer(
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(result));
       } catch (err) {
-        const status = (err as Error).message === 'body too large' ? 413 : 400;
-        res.writeHead(status, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, error: status === 413 ? 'request body too large' : 'bad request' }));
+        const message = err instanceof Error ? err.message : 'advisory council handler failed';
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'internal_error', message }));
       }
       return;
     }
@@ -2975,16 +2983,24 @@ export async function startHookServer(
         res.end(JSON.stringify({ ok: false, error: 'Content-Type must be application/json' }));
         return;
       }
+      let body: Record<string, unknown>;
       try {
-        const body = JSON.parse(await readBody(req, 128 * 1024)) as Record<string, unknown>;
-        const senderHeader = req.headers['x-imcodes-session'];
-        const authenticatedSender = Array.isArray(senderHeader) ? senderHeader[0] : senderHeader;
-        const from = typeof body.from === 'string' ? body.from.trim() : '';
-        if (!from || authenticatedSender !== from) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: false, error: 'invalid_request', message: 'invalid provision_department request' }));
-          return;
-        }
+        body = JSON.parse(await readBody(req, 128 * 1024)) as Record<string, unknown>;
+      } catch (err) {
+        const status = (err as Error).message === 'body too large' ? 413 : 400;
+        res.writeHead(status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: status === 413 ? 'request body too large' : 'bad request' }));
+        return;
+      }
+      const senderHeader = req.headers['x-imcodes-session'];
+      const authenticatedSender = Array.isArray(senderHeader) ? senderHeader[0] : senderHeader;
+      const from = typeof body.from === 'string' ? body.from.trim() : '';
+      if (!from || authenticatedSender !== from) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'invalid_request', message: 'invalid provision_department request' }));
+        return;
+      }
+      try {
         const handler = options.provisionDepartment ?? (async (callerName, request) => {
           const { provisionDepartmentOnDaemon } = await import('./org-units-provision.js');
           return provisionDepartmentOnDaemon(callerName, request);
@@ -3012,9 +3028,16 @@ export async function startHookServer(
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(result));
       } catch (err) {
-        const status = (err as Error).message === 'body too large' ? 413 : 400;
-        res.writeHead(status, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, error: status === 413 ? 'request body too large' : 'bad request' }));
+        const message = err instanceof Error ? err.message : 'provision_department handler failed';
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          ok: false,
+          error: 'provision_failed',
+          message,
+          failedStage: 'unit_created',
+          ...(typeof body.unitId === 'string' && body.unitId.trim() ? { unitId: body.unitId.trim() } : {}),
+          ...(typeof body.idempotencyKey === 'string' && body.idempotencyKey.trim() ? { idempotencyKey: body.idempotencyKey.trim() } : {}),
+        }));
       }
       return;
     }

@@ -1,8 +1,18 @@
+import { createServer } from 'node:http';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  ADVISORY_COUNCIL_ERRORS,
+  ADVISORY_COUNCIL_MCP_GROUP_ID,
+  ADVISORY_COUNCIL_MCP_TOOL,
+} from '../../shared/advisory-council.js';
 import {
   ORG_UNIT_BINDING_TARGET_TYPES,
   ORG_UNIT_ERRORS,
   ORG_UNIT_KINDS,
+  ORG_UNIT_MCP_GROUP,
+  ORG_UNIT_MCP_TOOL,
   ORG_UNIT_PROVISION_HOOK_PATH,
   type OrgUnitBinding,
   type OrgUnitRecord,
@@ -14,6 +24,7 @@ import {
   type ProvisionDepartmentDeps,
 } from '../../src/daemon/org-units-provision.js';
 import { closeHookServer, startHookServer } from '../../src/daemon/hook-server.js';
+import { createMemoryMcpServer, mergeDefaultToolDeps } from '../../src/daemon/memory-mcp-server.js';
 import type { SessionRecord } from '../../src/store/session-store.js';
 
 function makeSession(overrides: Partial<SessionRecord> & Pick<SessionRecord, 'name'>): SessionRecord {
@@ -351,6 +362,252 @@ describe('daemon/org-units-provision', () => {
       });
     } finally {
       await closeHookServer(server);
+    }
+  });
+
+  it('derives stable default idempotencyKey when omitted so lost-reply retries do not duplicate units', async () => {
+    const h = makeHarness();
+    // Simulate lost reply from the first call.
+    await provisionDepartmentOnDaemon('deck_hq_brain', {
+      kind: ORG_UNIT_KINDS.DEPARTMENT,
+      name: 'Finance',
+      parentId: 'ou_hq',
+    }, h.deps);
+    const replay = await provisionDepartmentOnDaemon('deck_hq_brain', {
+      kind: ORG_UNIT_KINDS.DEPARTMENT,
+      name: '  Finance  ',
+      parentId: 'ou_hq',
+    }, h.deps);
+    expect(replay.ok).toBe(true);
+    if (replay.ok) {
+      expect(replay.reusedUnit).toBe(true);
+      expect(replay.reusedSession).toBe(true);
+    }
+    expect(h.units.size).toBe(1);
+    expect(h.counts().createSessionCalls).toBe(1);
+  });
+
+  it('serializes interleaved create-by-key and wake-by-unitId by refreshing latest unit+bindings inside the unit lock', async () => {
+    const h = makeHarness();
+    let releaseCreate!: () => void;
+    const createGate = new Promise<void>((resolve) => { releaseCreate = resolve; });
+    const baseInvoke = h.deps.invokeOrgUnits!;
+    let wakeStarted = false;
+    const wakeReady = new Promise<void>((resolve) => {
+      const check = () => { if (wakeStarted) resolve(); else setTimeout(check, 5); };
+      check();
+    });
+
+    h.deps.invokeOrgUnits = async (rawArgs) => {
+      const args = rawArgs as Record<string, unknown>;
+      if (args.action === 'create') {
+        const created = await baseInvoke(rawArgs);
+        // Let wake-by-unitId run after create returns a head-less unit snapshot.
+        await wakeReady;
+        await createGate;
+        return created;
+      }
+      if (args.action === 'list' && !wakeStarted) {
+        wakeStarted = true;
+      }
+      return baseInvoke(rawArgs);
+    };
+
+    const pCreate = provisionDepartmentOnDaemon('deck_hq_brain', {
+      kind: ORG_UNIT_KINDS.DEPARTMENT,
+      name: 'Logistics',
+      idempotencyKey: 'log-key',
+    }, h.deps);
+    // Wait briefly so create stores unit in h.units without a head.
+    await new Promise((r) => setTimeout(r, 15));
+    const pWake = provisionDepartmentOnDaemon('deck_hq_brain', {
+      unitId: 'ou_log-key',
+    }, h.deps);
+    releaseCreate();
+
+    const [rCreate, rWake] = await Promise.all([pCreate, pWake]);
+    expect(rCreate.ok && rWake.ok).toBe(true);
+    expect(h.counts().createSessionCalls).toBe(1);
+    if (rCreate.ok && rWake.ok) {
+      expect(rCreate.sessionName).toBe(rWake.sessionName);
+      expect(rCreate.reusedSession).toBe(true);
+    }
+  });
+
+  it('recovers a landed session when createMainSession throws after registering the session (no _2 duplicate)', async () => {
+    const h = makeHarness();
+    let firstCall = true;
+    const baseCreate = h.deps.createMainSession!;
+    h.deps.createMainSession = async (input) => {
+      if (firstCall) {
+        firstCall = false;
+        await baseCreate(input);
+        throw new Error('post-start timeout');
+      }
+      return baseCreate(input);
+    };
+
+    const failed = await provisionDepartmentOnDaemon('deck_hq_brain', {
+      kind: ORG_UNIT_KINDS.DEPARTMENT,
+      name: 'Customs',
+      idempotencyKey: 'customs-key',
+    }, h.deps);
+    expect(failed).toMatchObject({
+      ok: false,
+      failedStage: 'head_bound',
+      unitId: 'ou_customs-key',
+      sessionName: 'deck_customs_brain',
+      bound: false,
+    });
+
+    const retried = await provisionDepartmentOnDaemon('deck_hq_brain', {
+      kind: ORG_UNIT_KINDS.DEPARTMENT,
+      name: 'Customs',
+      idempotencyKey: 'customs-key',
+    }, h.deps);
+    expect(retried).toMatchObject({
+      ok: true,
+      stage: 'ready',
+      unitId: 'ou_customs-key',
+      sessionName: 'deck_customs_brain',
+      reusedSession: true,
+      bound: true,
+    });
+    expect(h.counts().createSessionCalls).toBe(1);
+  });
+
+  it('defaultDetectAgentType returns null when SDK probe succeeds with zero logged-in agents', async () => {
+    const h = makeHarness();
+    const probeModule = await import('../../src/daemon/sdk-execution-pool-probe.js');
+    const spy = vi.spyOn(probeModule, 'probeExecutionPoolSdks').mockResolvedValue({
+      currentBrain: { agentType: 'agy-sdk', model: 'gemini-pro' },
+      sdks: [{ provider: 'agy-sdk', providerFamily: 'google', loggedIn: false, models: [] }],
+    } as never);
+    try {
+      const depsWithDefaultDetect = { ...h.deps };
+      delete depsWithDefaultDetect.detectDefaultAgentType;
+      const res = await provisionDepartmentOnDaemon('deck_hq_brain', {
+        kind: ORG_UNIT_KINDS.DEPARTMENT,
+        name: 'ZeroAgent',
+        idempotencyKey: 'zero-agent',
+      }, depsWithDefaultDetect);
+      expect(res).toMatchObject({ ok: false, error: 'no_available_agent', failedStage: 'session_started' });
+      expect(h.counts().createSessionCalls).toBe(0);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('preserves structured errors across real MCP -> hook-server round-trips and distinguishes handler throws & legacy 404', async () => {
+    const { server, port, token } = await startHookServer(async () => ({ ok: true }), {
+      provisionDepartment: async (_caller, req) => {
+        if (req.name === 'ThrowMe') throw new Error('boom inside handler');
+        return {
+          ok: false as const,
+          error: 'council_apply_failed',
+          message: 'council template failed',
+          failedStage: 'council_applied' as const,
+          unitId: 'ou_stage4',
+          sessionName: 'deck_stage4_brain',
+          bound: true,
+        };
+      },
+      manageAdvisoryCouncil: async () => ({
+        ok: false as const,
+        error: ADVISORY_COUNCIL_ERRORS.SCOPE_FORBIDDEN,
+        message: 'not an ancestor',
+      }),
+    });
+
+    const caller = { transport: 'stdio' as const, sessionName: 'deck_hq_brain', serverId: 'srv1', userId: 'u1', isProjectBrain: true };
+    const mcpServer = createMemoryMcpServer(
+      caller,
+      mergeDefaultToolDeps(caller, {}, null, {
+        resolveHookPort: async () => port,
+        hookCredential: token,
+      }),
+    );
+    const client = new Client({ name: 'mcp-hook-roundtrip', version: '1' });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([client.connect(ct), mcpServer.connect(st)]);
+
+    const oldServer = createServer((_req, res) => {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'not found' }));
+    });
+    await new Promise<void>((resolve) => oldServer.listen(0, '127.0.0.1', () => resolve()));
+    const oldPort = (oldServer.address() as { port: number }).port;
+    const oldMcp = createMemoryMcpServer(
+      caller,
+      mergeDefaultToolDeps(caller, {}, null, {
+        resolveHookPort: async () => oldPort,
+        hookCredential: token,
+      }),
+    );
+    const oldClient = new Client({ name: 'mcp-old-daemon', version: '1' });
+    const [oct, ost] = InMemoryTransport.createLinkedPair();
+    await Promise.all([oldClient.connect(oct), oldMcp.connect(ost)]);
+
+    try {
+      await client.callTool({ name: 'mcp_tool_search', arguments: { query: `group:${ORG_UNIT_MCP_GROUP}` } });
+      const staged = await client.callTool({
+        name: ORG_UNIT_MCP_TOOL,
+        arguments: { action: 'provision_department', kind: ORG_UNIT_KINDS.DEPARTMENT, name: 'Stage4' },
+      });
+      expect(staged.isError).toBe(true);
+      const stagedPayload = JSON.parse((staged.content as Array<{ text: string }>)[0]!.text) as Record<string, unknown>;
+      expect(stagedPayload).toMatchObject({
+        status: 'error',
+        error: 'council_apply_failed',
+        failedStage: 'council_applied',
+        unitId: 'ou_stage4',
+        sessionName: 'deck_stage4_brain',
+        bound: true,
+      });
+
+      const thrown = await client.callTool({
+        name: ORG_UNIT_MCP_TOOL,
+        arguments: { action: 'provision_department', kind: ORG_UNIT_KINDS.DEPARTMENT, name: 'ThrowMe', unitId: 'ou_t' },
+      });
+      expect(thrown.isError).toBe(true);
+      const thrownPayload = JSON.parse((thrown.content as Array<{ text: string }>)[0]!.text) as Record<string, unknown>;
+      expect(thrownPayload).toMatchObject({
+        status: 'error',
+        error: 'provision_failed',
+        failedStage: 'unit_created',
+        unitId: 'ou_t',
+      });
+
+      await client.callTool({ name: 'mcp_tool_search', arguments: { query: `group:${ADVISORY_COUNCIL_MCP_GROUP_ID}` } });
+      const forbidden = await client.callTool({
+        name: ADVISORY_COUNCIL_MCP_TOOL,
+        arguments: { action: 'get', targetSession: 'deck_other_brain' },
+      });
+      expect(forbidden.isError).toBe(true);
+      const forbiddenText = (forbidden.content as Array<{ text: string }>)[0]!.text;
+      expect(forbiddenText).toContain('scope_forbidden');
+
+      // Legacy 404 still triggers explicit upgrade message.
+      await oldClient.callTool({ name: 'mcp_tool_search', arguments: { query: `group:${ORG_UNIT_MCP_GROUP}` } });
+      const legacyOrg = await oldClient.callTool({
+        name: ORG_UNIT_MCP_TOOL,
+        arguments: { action: 'provision_department', kind: ORG_UNIT_KINDS.DEPARTMENT, name: 'Old' },
+      });
+      expect(legacyOrg.isError).toBe(true);
+      expect((legacyOrg.content as Array<{ text: string }>)[0]!.text).toContain('upgrade the daemon');
+
+      await oldClient.callTool({ name: 'mcp_tool_search', arguments: { query: `group:${ADVISORY_COUNCIL_MCP_GROUP_ID}` } });
+      const legacyCouncil = await oldClient.callTool({
+        name: ADVISORY_COUNCIL_MCP_TOOL,
+        arguments: { action: 'get', targetSession: 'deck_other_brain' },
+      });
+      expect(legacyCouncil.isError).toBe(true);
+      expect((legacyCouncil.content as Array<{ text: string }>)[0]!.text).toContain('upgrade the daemon');
+    } finally {
+      await client.close();
+      await oldClient.close();
+      await closeHookServer(server);
+      await closeHookServer(oldServer);
     }
   });
 });

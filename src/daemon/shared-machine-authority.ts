@@ -165,7 +165,7 @@ function postHookSendOnce(
             ? Math.max(0, Math.ceil(retryAfterSeconds * 1000))
             : typeof parsed.retryAfterMs === 'number' ? parsed.retryAfterMs : undefined;
           if (retryAfterMs !== undefined) parsed.retryAfterMs = retryAfterMs;
-          if ((statusCode >= 400 || parsed.ok === false) && !acceptStructuredError) {
+          if ((statusCode >= 400 || parsed.ok === false) && (!acceptStructuredError || statusCode === 404)) {
             if (statusCode === 429) {
               const error = new HookRateLimitError(
                 typeof parsed.error === 'string' ? parsed.error : 'rate limit exceeded',

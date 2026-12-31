@@ -147,5 +147,63 @@ describe('advisory_council_manage subtree-authorized targetSession', () => {
         error: ADVISORY_COUNCIL_ERRORS.SCOPE_FORBIDDEN,
       });
     }
+
+    // Same-server stale local cache must NOT grant access when fresh authoritative snapshot revokes hierarchy.
+    const revokedSnapshot: OrgUnitTreeSnapshot = {
+      ...baseSnapshot,
+      version: 2,
+      units: [
+        makeUnit('hq', null, 'deck_hq_brain'),
+        makeUnit('sales', null, 'deck_sales_brain'), // detached from hq
+      ],
+    };
+    expect(await executeAdvisoryCouncilManage('deck_hq_brain', {
+      action: ADVISORY_COUNCIL_ACTION.GET,
+      targetSession: 'deck_sales_brain',
+    }, {
+      ...makeDeps(baseSnapshot),
+      fetchOrgUnitsSnapshot: async () => revokedSnapshot,
+      getCurrentOwnerUserId: async () => 'u1',
+    })).toMatchObject({ ok: false, error: ADVISORY_COUNCIL_ERRORS.SCOPE_FORBIDDEN });
+
+    // Owner mismatch on same server must fail closed.
+    expect(await executeAdvisoryCouncilManage('deck_hq_brain', {
+      action: ADVISORY_COUNCIL_ACTION.GET,
+      targetSession: 'deck_sales_brain',
+    }, {
+      ...makeDeps(baseSnapshot),
+      fetchOrgUnitsSnapshot: async () => ({ ...baseSnapshot, userId: 'u2' }),
+      getCurrentOwnerUserId: async () => 'u1',
+    })).toMatchObject({ ok: false, error: ADVISORY_COUNCIL_ERRORS.SCOPE_FORBIDDEN });
+
+    // Stale version older than known local cache for same server+owner must fail closed.
+    expect(await executeAdvisoryCouncilManage('deck_hq_brain', {
+      action: ADVISORY_COUNCIL_ACTION.GET,
+      targetSession: 'deck_sales_brain',
+    }, {
+      ...makeDeps({ ...baseSnapshot, version: 5 }),
+      fetchOrgUnitsSnapshot: async () => ({ ...baseSnapshot, version: 3 }),
+      getCurrentOwnerUserId: async () => 'u1',
+    })).toMatchObject({ ok: false, error: ADVISORY_COUNCIL_ERRORS.SCOPE_FORBIDDEN });
+
+    // Server snapshot unavailable must fail closed even when local cache exists.
+    expect(await executeAdvisoryCouncilManage('deck_hq_brain', {
+      action: ADVISORY_COUNCIL_ACTION.GET,
+      targetSession: 'deck_sales_brain',
+    }, {
+      ...makeDeps(baseSnapshot),
+      fetchOrgUnitsSnapshot: async () => null,
+      getCurrentOwnerUserId: async () => 'u1',
+    })).toMatchObject({ ok: false, error: ADVISORY_COUNCIL_ERRORS.SCOPE_FORBIDDEN });
+
+    // Fresh authoritative snapshot with matching owner and valid version succeeds.
+    expect(await executeAdvisoryCouncilManage('deck_hq_brain', {
+      action: ADVISORY_COUNCIL_ACTION.GET,
+      targetSession: 'deck_sales_brain',
+    }, {
+      ...makeDeps(baseSnapshot),
+      fetchOrgUnitsSnapshot: async () => ({ ...baseSnapshot, version: 2 }),
+      getCurrentOwnerUserId: async () => 'u1',
+    })).toMatchObject({ ok: true });
   });
 });
