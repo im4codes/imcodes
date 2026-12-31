@@ -60,6 +60,26 @@ export function parseOnlyOfficeMobileParam(value: string | boolean | undefined |
   return normalized === '1' || normalized === 'true';
 }
 
+/**
+ * Resolve the effective ONLYOFFICE/Collabora mode with mobile view-first default.
+ * Non-editable targets always resolve to 'view'. Mobile requests default to 'view'
+ * unless 'edit' is explicitly requested; desktop requests keep legacy 'edit' default.
+ */
+export function resolveOnlyOfficeEffectiveMode(options: {
+  canEdit: boolean;
+  requestedMode?: string | null;
+  isMobile: boolean;
+}): 'view' | 'edit' {
+  if (!options.canEdit) return 'view';
+  const normalized = typeof options.requestedMode === 'string'
+    ? options.requestedMode.trim().toLowerCase()
+    : '';
+  if (options.isMobile) {
+    return normalized === 'edit' ? 'edit' : 'view';
+  }
+  return normalized === 'view' ? 'view' : 'edit';
+}
+
 function normalizeOnlyOfficeTypeToken(value: unknown): string {
   return typeof value === 'string' ? value.trim().toLowerCase() : '';
 }

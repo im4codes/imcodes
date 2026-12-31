@@ -69,7 +69,7 @@ import {
   buildCloudDocOpsEnvelopeSchema,
   buildInspectRequestSchema,
 } from '../services/cloud-doc-ops-schema.js';
-import { buildOnlyOfficeEditorPresentation, parseOnlyOfficeMobileParam } from '../../../shared/onlyoffice-service.js';
+import { buildOnlyOfficeEditorPresentation, parseOnlyOfficeMobileParam, resolveOnlyOfficeEffectiveMode } from '../../../shared/onlyoffice-service.js';
 import { isAnyOfficeEngineEnabled, resolveOfficeEngine } from '../../../shared/office-engine.js';
 import {
   COLLABORA_MOBILE_UI_DEFAULTS,
@@ -3988,9 +3988,13 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
     }
 
     const requestedMode = c.req.query('mode');
+    const isMobile = parseOnlyOfficeMobileParam(c.req.query('mobile'));
     const canUserEdit = access.role === 'editor' && meta.isEditable;
-    const effectiveMode: 'view' | 'edit' =
-      canUserEdit && requestedMode !== 'view' ? 'edit' : 'view';
+    const effectiveMode: 'view' | 'edit' = resolveOnlyOfficeEffectiveMode({
+      canEdit: canUserEdit,
+      requestedMode,
+      isMobile,
+    });
 
     const userRow = await c.env.DB.queryOne<{
       username: string | null;
@@ -4026,7 +4030,6 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
     if (docVersion === null) {
       return c.json({ error: 'cloud_doc_invalid_version' }, 500);
     }
-    const isMobile = parseOnlyOfficeMobileParam(c.req.query('mobile'));
     const requestOrigin = resolveRequestServerOrigin(c, c.env);
     let collaboraDiscovery: Awaited<ReturnType<typeof getCollaboraDiscoveryActionUrl>> | null = null;
     if (engine === 'collabora') {

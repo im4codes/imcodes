@@ -41,7 +41,7 @@ import { FS_READ_ERROR_CODES } from '../../../shared/fs-read-error-codes.js';
 import { FS_GENERIC_ERROR_CODES } from '../../../shared/fs-error-codes.js';
 import { CLOUD_DOCS_MAX_UPLOAD_BYTES, CLOUD_DOC_CONVERT_MAX_TIMEOUT_MS, CLOUD_DOC_ERROR_CODES, ONLYOFFICE_LIVE_PLUGIN_GUID, isConvertTargetType, isInternalUploadTempFilePath, isMarkdownFilePath, type ServerDocStateResponse } from '../../../shared/cloud-docs.js';
 import { attachmentContentDisposition } from '../../../shared/attachment-delivery.js';
-import { buildOnlyOfficeEditorPresentation, parseOnlyOfficeMobileParam } from '../../../shared/onlyoffice-service.js';
+import { buildOnlyOfficeEditorPresentation, parseOnlyOfficeMobileParam, resolveOnlyOfficeEffectiveMode } from '../../../shared/onlyoffice-service.js';
 import { FS_CONDITIONAL_WRITE_CAPABILITY_V1, resolveOfficeEngine } from '../../../shared/office-engine.js';
 import {
   consumeCloudDocWsTicket,
@@ -1743,10 +1743,12 @@ onlyofficeRoutes.get('/server/:id/onlyoffice/config', async (c): Promise<Respons
   }
 
   const requestedMode = c.req.query('mode');
-  const effectiveMode: 'view' | 'edit' =
-    access.role === 'editor' && meta.isEditable && requestedMode !== 'view'
-      ? 'edit'
-      : 'view';
+  const isMobile = parseOnlyOfficeMobileParam(c.req.query('mobile'));
+  const effectiveMode: 'view' | 'edit' = resolveOnlyOfficeEffectiveMode({
+    canEdit: access.role === 'editor' && meta.isEditable,
+    requestedMode,
+    isMobile,
+  });
 
   // Resolve actor display name for collaborative cursor & header
   let actorId = auth?.userId ?? (access.shareId ? `ext:${access.shareId}` : 'ext:guest');
@@ -1850,7 +1852,6 @@ onlyofficeRoutes.get('/server/:id/onlyoffice/config', async (c): Promise<Respons
   }
 
   const canEditDocument = effectiveMode === 'edit' && access.role === 'editor';
-  const isMobile = parseOnlyOfficeMobileParam(c.req.query('mobile'));
 
   if (engine === 'collabora') {
     const requestOrigin = resolveRequestServerOrigin(c, c.env);

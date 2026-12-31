@@ -60,7 +60,7 @@ import { isFileUploadCanceled } from '../download-destination.js';
 import { useCloudDocsZoomGuardRef } from '../hooks/useCloudDocsZoomGuardRef.js';
 import { isImeComposingKeyEvent } from '../ime-keyboard.js';
 import { prewarmOnlyOfficeComponents } from '../onlyoffice-preload.js';
-import { isMobileOnlyOfficeViewport } from '../onlyoffice-viewport.js';
+import { isMobileOnlyOfficeViewport, subscribeOnlyOfficeViewportChange } from '../onlyoffice-viewport.js';
 import { DeferredRetireSlot, useDeferredRetiringItems } from '../util/iframe-teardown.js';
 import type { CompanionAccountInfo } from '@shared/multi-account.js';
 import { enterprisePlugin } from '@enterprise';
@@ -611,33 +611,55 @@ export function CloudDocsPanel({
   const [shareRole, setShareRole] = useState<CloudDocShareRole>('viewer');
   const [shareAllowDownload, setShareAllowDownload] = useState(true);
 
+  const activePreviewRef = useRef<{ docId: string | null; previewSeq: number; editGen: number }>({
+    docId: null,
+    previewSeq: 0,
+    editGen: 0,
+  });
   const [previewTarget, setPreviewTarget] = useState<PreviewTarget | null>(null);
   const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() => isMobileOnlyOfficeViewport());
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const syncViewport = () => setIsMobileViewport(isMobileOnlyOfficeViewport());
-    const mql = typeof window.matchMedia === 'function' ? window.matchMedia('(max-width: 768px)') : null;
-    mql?.addEventListener?.('change', syncViewport);
-    window.addEventListener('resize', syncViewport);
-    return () => {
-      mql?.removeEventListener?.('change', syncViewport);
-      window.removeEventListener('resize', syncViewport);
-    };
-  }, []);
+  useEffect(() => subscribeOnlyOfficeViewportChange(() => {
+    setIsMobileViewport(isMobileOnlyOfficeViewport());
+  }), []);
   const panelRootRef = useCloudDocsZoomGuardRef<HTMLDivElement>();
-  const previewTargetKey = previewTarget
-    ? (previewTarget.kind === 'cloud_doc'
-        ? `cloud_doc:${previewTarget.id}`
-        : `server_file:${previewTarget.serverId}:${previewTarget.path}`)
-    : null;
   const previewTargetReadOnly = previewTarget?.readOnly ?? false;
+  const showPreview = !isAccountScopeTransitionPending && Boolean(previewTarget);
+  const activeStageKey = showPreview && previewTarget
+    ? (previewTarget.kind === 'cloud_doc'
+        ? `${activePreviewRef.current.previewSeq}:${effectiveActiveAccountUserId ?? 'primary'}:cloud_doc:${previewTarget.id}`
+        : `${activePreviewRef.current.previewSeq}:${effectiveActiveAccountUserId ?? 'primary'}:server_file:${previewTarget.serverId}:${previewTarget.path}`)
+    : null;
   const previewInitialMode = useMemo<'view' | 'edit'>(
     () => (previewTargetReadOnly || isMobileOnlyOfficeViewport() ? 'view' : 'edit'),
-    [previewTargetKey, previewTargetReadOnly],
+    [activeStageKey, previewTargetReadOnly, isMobileViewport],
   );
-  const [previewMode, setPreviewMode] = useState<'view' | 'edit'>(previewInitialMode);
-  const [officeControlsState, setOfficeControlsState] = useState<OfficePreviewEmbeddedControlsState | null>(null);
+  const [manualModeOverride, setManualModeOverride] = useState<{
+    stageKey: string;
+    mode: 'view' | 'edit';
+  } | null>(null);
+  const previewMode: 'view' | 'edit' = (
+    !previewTargetReadOnly
+    && activeStageKey !== null
+    && manualModeOverride?.stageKey === activeStageKey
+  )
+    ? manualModeOverride.mode
+    : previewInitialMode;
+  const [officeControlsStateEntry, setOfficeControlsStateEntry] = useState<{
+    stageKey: string;
+    state: OfficePreviewEmbeddedControlsState;
+  } | null>(null);
+  const officeControlsState: OfficePreviewEmbeddedControlsState | null = (
+    activeStageKey !== null && officeControlsStateEntry?.stageKey === activeStageKey
+  )
+    ? officeControlsStateEntry.state
+    : null;
   const activePreviewStageKeyRef = useRef<string | null>(null);
+  activePreviewStageKeyRef.current = activeStageKey;
+  const setActivePreviewMode = useCallback((nextMode: 'view' | 'edit') => {
+    const stageKey = activePreviewStageKeyRef.current;
+    if (!stageKey || previewTargetReadOnly) return;
+    setManualModeOverride({ stageKey, mode: nextMode });
+  }, [previewTargetReadOnly]);
   const previewStageBindingsRef = useRef<Map<string, {
     controlsHandleRef: { current: OfficePreviewControlsHandle | null };
     onModeChange: (nextMode: 'view' | 'edit') => void;
@@ -656,12 +678,12 @@ export function CloudDocsPanel({
       binding = {
         controlsHandleRef: { current: null },
         onModeChange: (nextMode) => {
-          if (activePreviewStageKeyRef.current !== stageKey) return;
-          setPreviewMode(nextMode);
+          if (activePreviewStageKeyRef.current !== stageKey || previewTargetReadOnlyRef.current) return;
+          setManualModeOverride({ stageKey, mode: nextMode });
         },
         onEmbeddedControlsStateChange: (state) => {
           if (activePreviewStageKeyRef.current !== stageKey) return;
-          setOfficeControlsState(state);
+          setOfficeControlsStateEntry((prev) => (state ? { stageKey, state } : (prev?.stageKey === stageKey ? null : prev)));
         },
         onOnlyOfficeOpened: (info) => {
           if (activePreviewStageKeyRef.current !== stageKey) return;
@@ -672,13 +694,15 @@ export function CloudDocsPanel({
     }
     return binding;
   }, []);
+  const previewTargetReadOnlyRef = useRef(previewTargetReadOnly);
+  previewTargetReadOnlyRef.current = previewTargetReadOnly;
   const [previewMoreMenuOpen, setPreviewMoreMenuOpen] = useState(false);
   const previewMoreMenuWrapRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
-    setPreviewMode(previewInitialMode);
-    setOfficeControlsState(null);
+    setManualModeOverride((prev) => (prev && prev.stageKey === activeStageKey ? prev : null));
+    setOfficeControlsStateEntry((prev) => (prev && prev.stageKey === activeStageKey ? prev : null));
     setPreviewMoreMenuOpen(false);
-  }, [previewTargetKey, previewInitialMode]);
+  }, [activeStageKey]);
   useEffect(() => {
     onPreviewActiveChange?.(Boolean(!isAccountScopeTransitionPending && previewTarget));
   }, [onPreviewActiveChange, isAccountScopeTransitionPending, previewTarget]);
@@ -862,11 +886,6 @@ export function CloudDocsPanel({
   const queuedSummaryPollAttemptRef = useRef(0);
   const folderSummaryCursorRef = useRef<Map<string, string>>(new Map());
   const editGenCounterRef = useRef(0);
-  const activePreviewRef = useRef<{ docId: string | null; previewSeq: number; editGen: number }>({
-    docId: null,
-    previewSeq: 0,
-    editGen: 0,
-  });
   type TitleSaveIntent = {
     name: string;
     fallbackMime: string;
@@ -3319,18 +3338,13 @@ export function CloudDocsPanel({
     );
   };
 
-  const showPreview = !isAccountScopeTransitionPending && Boolean(previewTarget);
   handleOnlyOfficeOpenedRef.current = handleOnlyOfficeOpened;
-  const activePreviewItems = showPreview && previewTarget
+  const activePreviewItems = activeStageKey && previewTarget
     ? [{
-        key: previewTarget.kind === 'cloud_doc'
-          ? `${activePreviewRef.current.previewSeq}:${effectiveActiveAccountUserId ?? 'primary'}:cloud_doc:${previewTarget.id}`
-          : `${activePreviewRef.current.previewSeq}:${effectiveActiveAccountUserId ?? 'primary'}:server_file:${previewTarget.serverId}:${previewTarget.path}`,
+        key: activeStageKey,
         target: previewTarget,
       }]
     : [];
-  const activeStageKey = activePreviewItems[0]?.key ?? null;
-  activePreviewStageKeyRef.current = activeStageKey;
   const renderedPreviewStages = useDeferredRetiringItems(activePreviewItems, (item) => item.key);
   const liveStageKeys = new Set(renderedPreviewStages.map((item) => item.key));
   for (const key of Array.from(previewStageBindingsRef.current.keys())) {
@@ -3538,7 +3552,7 @@ export function CloudDocsPanel({
                     aria-label={t('office_preview.mode_view', 'Preview')}
                     title={t('office_preview.mode_view', 'Preview')}
                     aria-pressed={previewMode === 'view'}
-                    onClick={() => setPreviewMode('view')}
+                    onClick={() => setActivePreviewMode('view')}
                   >
                     <PreviewEyeIcon />
                   </button>
@@ -3549,7 +3563,7 @@ export function CloudDocsPanel({
                     aria-label={t('office_preview.mode_edit', 'Collaborate / Edit')}
                     title={t('office_preview.mode_edit', 'Collaborate / Edit')}
                     aria-pressed={previewMode === 'edit'}
-                    onClick={() => setPreviewMode('edit')}
+                    onClick={() => setActivePreviewMode('edit')}
                   >
                     <EditDocIcon />
                   </button>

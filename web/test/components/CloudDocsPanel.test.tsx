@@ -2529,10 +2529,10 @@ describe('CloudDocsPanel', () => {
       expect(preview.getAttribute('data-read-only')).toBe('false');
       expect(preview.getAttribute('data-initial-mode')).toBe('view');
 
-      // Resizing to desktop after mount keeps the open preview's initialMode stable ('view')
+      // Resizing a non-mobile desktop viewport from 375px to 1280px synchronously updates derived initialMode to 'edit'
       setViewport(1280);
       fireEvent(window, new Event('resize'));
-      expect(preview.getAttribute('data-initial-mode')).toBe('view');
+      expect(preview.getAttribute('data-initial-mode')).toBe('edit');
 
       fireEvent.click(screen.getByTestId('cloud-docs-preview-back'));
 

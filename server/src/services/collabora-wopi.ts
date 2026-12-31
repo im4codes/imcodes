@@ -579,7 +579,7 @@ export function buildCollaboraEditorUrl(
   }
   if (params.mode === 'edit') {
     url.searchParams.delete('permission');
-  } else if (params.mode === 'view' && !url.searchParams.has('permission')) {
+  } else if (params.mode === 'view') {
     url.searchParams.set('permission', 'readonly');
   }
   if (params.mobile) {

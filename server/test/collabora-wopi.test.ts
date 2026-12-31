@@ -41,6 +41,7 @@ import {
 } from '../src/routes/collabora-proxy.js';
 import { CLOUD_DOC_ERROR_CODES, CLOUD_DOCS_MAX_UPLOAD_BYTES } from '../../shared/cloud-docs.js';
 import { FS_CONDITIONAL_WRITE_CAPABILITY_V1, resolveOfficeEngine } from '../../shared/office-engine.js';
+import { resolveOnlyOfficeEffectiveMode } from '../../shared/onlyoffice-service.js';
 import { P2P_MSG } from '../../shared/p2p-messages.js';
 import { resolveRequestServerOrigin } from '../src/security/server-url.js';
 import { createProjectFileHandleFromValidatedPath, handleFileDownloadStream } from '../../src/daemon/file-transfer-handler.js';
@@ -3131,6 +3132,120 @@ describe('Collabora WOPI routes & dual-engine security/rework counterexamples', 
         `/api/wopi/files/cd_cd_origin?access_token=${encodeURIComponent(evilQueryCfg.wopiAccessToken)}`,
       );
       expect(await evilQueryInfo.json()).toMatchObject({ PostMessageOrigin: 'https://im.example.com' });
+    } finally {
+      fs.rmSync(tmpStorageDir, { recursive: true, force: true });
+    }
+  });
+
+  it('defaults mobile config requests to view without admitting edit sessions and unconditionally enforces readonly permission on Collabora view URLs', async () => {
+    expect(resolveOnlyOfficeEffectiveMode({ canEdit: false, isMobile: false, requestedMode: 'edit' })).toBe('view');
+    expect(resolveOnlyOfficeEffectiveMode({ canEdit: false, isMobile: true, requestedMode: 'edit' })).toBe('view');
+    expect(resolveOnlyOfficeEffectiveMode({ canEdit: true, isMobile: true })).toBe('view');
+    expect(resolveOnlyOfficeEffectiveMode({ canEdit: true, isMobile: true, requestedMode: 'bogus' })).toBe('view');
+    expect(resolveOnlyOfficeEffectiveMode({ canEdit: true, isMobile: true, requestedMode: 'view' })).toBe('view');
+    expect(resolveOnlyOfficeEffectiveMode({ canEdit: true, isMobile: true, requestedMode: 'edit' })).toBe('edit');
+    expect(resolveOnlyOfficeEffectiveMode({ canEdit: true, isMobile: false })).toBe('edit');
+    expect(resolveOnlyOfficeEffectiveMode({ canEdit: true, isMobile: false, requestedMode: 'view' })).toBe('view');
+
+    // buildCollaboraEditorUrl unconditionally overwrites existing permission=edit on mode=view
+    const overwrittenViewUrl = new URL(buildCollaboraEditorUrl(
+      'https://im.example.com/collabora/browser/deadbeef/cool.html?permission=edit',
+      { wopiSrc: 'https://im.example.com/api/wopi/files/cd_123', mode: 'view', mobile: true },
+    ));
+    expect(overwrittenViewUrl.searchParams.getAll('permission')).toEqual(['readonly']);
+
+    const preservedViewUrl = new URL(buildCollaboraEditorUrl(
+      'https://im.example.com/collabora/browser/deadbeef/cool.html?permission=readonly',
+      { wopiSrc: 'https://im.example.com/api/wopi/files/cd_123', mode: 'view' },
+    ));
+    expect(preservedViewUrl.searchParams.getAll('permission')).toEqual(['readonly']);
+
+    const clearedEditUrl = new URL(buildCollaboraEditorUrl(
+      'https://im.example.com/collabora/browser/deadbeef/cool.html?permission=readonly',
+      { wopiSrc: 'https://im.example.com/api/wopi/files/cd_123', mode: 'edit' },
+    ));
+    expect(clearedEditUrl.searchParams.has('permission')).toBe(false);
+
+    const { db, docs, editorSessions } = createWopiTestDb();
+    const tmpStorageDir = fs.mkdtempSync(path.join(os.tmpdir(), 'imcodes-wopi-mob-def-'));
+    try {
+      const storage = new LocalCloudDocStorage(tmpStorageDir);
+      const initWrite = await storage.write(
+        'owner-1/cd_mob_def_v1',
+        await buildCloudDocBytesFromContent('.docx', 'Mobile default check'),
+      );
+      docs.set('cd_mob_def', {
+        id: 'cd_mob_def',
+        user_id: 'owner-1',
+        folder_id: null,
+        name: 'MobileDefault.docx',
+        ext: '.docx',
+        mime_type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        size_bytes: initWrite.sizeBytes,
+        content_sha256: initWrite.sha256,
+        storage_key: 'owner-1/cd_mob_def_v1',
+        doc_version: 1,
+        ai_index_mode: 'auto',
+        ai_summary: null,
+        ai_summary_source: null,
+        created_at: 1000,
+        updated_at: 1000,
+        last_opened_at: null,
+      });
+
+      vi.stubGlobal('fetch', vi.fn(async () => new Response(UPSTREAM_DISCOVERY_XML, { status: 200 })));
+      const bridge = new WsBridge();
+      const app = buildApp(makeEnv(db, tmpStorageDir), { cloudDocStorage: storage, wsBridge: bridge });
+
+      // Cloud doc: mobile=1 with omitted mode defaults to view and admits zero edit sessions
+      const mobOmitRes = await app.request('/api/cloud-docs/cd_mob_def/onlyoffice/config?mobile=1', {
+        headers: { Authorization: bearer('owner-1') },
+      });
+      expect(mobOmitRes.status).toBe(200);
+      const mobOmitBody = await mobOmitRes.json() as { mode: string; collaboraUrl: string };
+      expect(mobOmitBody.mode).toBe('view');
+      expect(new URL(mobOmitBody.collaboraUrl).searchParams.getAll('permission')).toEqual(['readonly']);
+      expect(editorSessions.size).toBe(0);
+
+      // Cloud doc: mobile=1 with non-edit mode also defaults to view
+      const mobBadRes = await app.request('/api/cloud-docs/cd_mob_def/onlyoffice/config?mobile=1&mode=invalid', {
+        headers: { Authorization: bearer('owner-1') },
+      });
+      expect(mobBadRes.status).toBe(200);
+      expect((await mobBadRes.json() as { mode: string }).mode).toBe('view');
+      expect(editorSessions.size).toBe(0);
+
+      // Cloud doc: desktop (no mobile param) with omitted mode keeps legacy edit default
+      const deskOmitRes = await app.request('/api/cloud-docs/cd_mob_def/onlyoffice/config', {
+        headers: { Authorization: bearer('owner-1') },
+      });
+      expect(deskOmitRes.status).toBe(200);
+      expect((await deskOmitRes.json() as { mode: string }).mode).toBe('edit');
+      expect(editorSessions.size).toBe(1);
+
+      // Cloud doc: explicit mobile=1&mode=edit still grants edit to editor
+      const mobEditRes = await app.request('/api/cloud-docs/cd_mob_def/onlyoffice/config?mobile=1&mode=edit', {
+        headers: { Authorization: bearer('owner-1') },
+      });
+      expect(mobEditRes.status).toBe(200);
+      expect((await mobEditRes.json() as { mode: string }).mode).toBe('edit');
+
+      // Server file route: mobile=1 omitting mode defaults to view; desktop omitting mode defaults to edit
+      const srvMobRes = await app.request(
+        `/api/server/srv-1/onlyoffice/config?path=${encodeURIComponent('/work/spec.docx')}&mobile=1`,
+        { headers: { Authorization: bearer('owner-1') } },
+      );
+      expect(srvMobRes.status).toBe(200);
+      const srvMobBody = await srvMobRes.json() as { mode: string; collaboraUrl: string };
+      expect(srvMobBody.mode).toBe('view');
+      expect(new URL(srvMobBody.collaboraUrl).searchParams.getAll('permission')).toEqual(['readonly']);
+
+      const srvDeskRes = await app.request(
+        `/api/server/srv-1/onlyoffice/config?path=${encodeURIComponent('/work/spec.docx')}`,
+        { headers: { Authorization: bearer('owner-1') } },
+      );
+      expect(srvDeskRes.status).toBe(200);
+      expect((await srvDeskRes.json() as { mode: string }).mode).toBe('edit');
     } finally {
       fs.rmSync(tmpStorageDir, { recursive: true, force: true });
     }

@@ -20,7 +20,7 @@ import {
 import { GLOBAL_TASK_MODE_MSG, type CloudDocLiveOpEvent } from '@shared/global-task-mode.js';
 import { globalTaskModeStore } from '../global-task-mode-store.js';
 import { loadOnlyOfficeScript } from '../onlyoffice-preload.js';
-import { isMobileOnlyOfficeViewport } from '../onlyoffice-viewport.js';
+import { isMobileOnlyOfficeViewport, subscribeOnlyOfficeViewportChange } from '../onlyoffice-viewport.js';
 import { observeOnlyOfficeEditorHostGeometry, syncOnlyOfficeEditorHostGeometry } from '../onlyoffice-zoom.js';
 import { scaledCssFontPx } from '../global-font.js';
 import { isFileUploadCanceled } from '../download-destination.js';
@@ -2643,23 +2643,20 @@ function OfficePreviewDocument({
     forceLocal: false,
   });
   const [isMobileViewport, setIsMobileViewport] = useState<boolean>(isMobileOnlyOfficeViewport);
-  const effectiveInitialMode: 'view' | 'edit' = readOnly
-    ? 'view'
-    : (controlledMode ?? initialMode ?? (isMobileViewport ? 'view' : 'edit'));
-  const [internalMode, setInternalMode] = useState<'view' | 'edit'>(effectiveInitialMode);
+  const [manualInternalMode, setManualInternalMode] = useState<'view' | 'edit' | null>(null);
   const mode: 'view' | 'edit' = readOnly
     ? 'view'
-    : (controlledMode ?? internalMode);
+    : (controlledMode ?? manualInternalMode ?? initialMode ?? (isMobileViewport ? 'view' : 'edit'));
   const updateMode = useCallback((nextMode: 'view' | 'edit') => {
     if (readOnly) return;
-    if (controlledMode === undefined) setInternalMode(nextMode);
+    if (controlledMode === undefined) setManualInternalMode(nextMode);
     onModeChangeProp?.(nextMode);
   }, [readOnly, controlledMode, onModeChangeProp]);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [externalUpdateBanner, setExternalUpdateBanner] = useState(false);
   const [reloadingCollabora, setReloadingCollabora] = useState(false);
   const fallbackRootRef = useCloudDocsZoomGuardRef<HTMLDivElement>();
-  const editSyncStateRef = useRef<OfficeEditSyncState>(effectiveInitialMode === 'view' ? 'clean' : 'unknown');
+  const editSyncStateRef = useRef<OfficeEditSyncState>(mode === 'view' ? 'clean' : 'unknown');
   const saveCollaboraOnReleaseRef = useRef<((editorSessionToken: string) => boolean) | null>(null);
   const loadedRevisionRef = useRef<LoadedDocRevision | null>(null);
   const pendingExternalRevisionRef = useRef<LoadedDocRevision | null>(null);
@@ -3650,17 +3647,9 @@ function OfficePreviewDocument({
     };
   }, [hasRemoteTarget, authDeniedError, scheduleDocStateCheck]);
 
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const syncViewport = () => setIsMobileViewport(isMobileOnlyOfficeViewport());
-    const mql = typeof window.matchMedia === 'function' ? window.matchMedia('(max-width: 768px)') : null;
-    mql?.addEventListener?.('change', syncViewport);
-    window.addEventListener('resize', syncViewport);
-    return () => {
-      mql?.removeEventListener?.('change', syncViewport);
-      window.removeEventListener('resize', syncViewport);
-    };
-  }, []);
+  useEffect(() => subscribeOnlyOfficeViewportChange(() => {
+    setIsMobileViewport(isMobileOnlyOfficeViewport());
+  }), []);
 
   // 1. When `cloudDocId` or `serverId` is provided, query ONLYOFFICE config first
   useEffect(() => {
