@@ -126,6 +126,7 @@ let inflight: { key: string; requestId: number; promise: Promise<void> } | null 
 let lastContext: { serverId?: string | null; sessionName?: string | null } = {};
 let visiblePanelCount = 0;
 let dirty = false;
+let paginationStale = false;
 const listeners = new Set<Listener>();
 let cleanupRegistered = false;
 
@@ -248,6 +249,7 @@ export function clearRecentTopicsStore(): void {
   }
   lastContext = {};
   dirty = false;
+  paginationStale = false;
   state = emptyState();
   emit();
 }
@@ -259,12 +261,13 @@ export function registerRecentTopicsPanelVisibility(): () => void {
   };
 }
 
-export function setRecentTopicsAuthScope(scope: RecentTopicsAuthScope | null | undefined): void {
+export function setRecentTopicsAuthScope(scope: RecentTopicsAuthScope | null | undefined): boolean {
   ensureCleanupRegistered();
   const nextKey = buildScopeKey(scope);
-  if (nextKey === authScopeKey) return;
+  if (nextKey === authScopeKey) return false;
   clearRecentTopicsStore();
   authScopeKey = nextKey;
+  return true;
 }
 
 export function setRecentTopicsScope(scope: RecentTopicScope): void {
@@ -275,6 +278,7 @@ export function setRecentTopicsScope(scope: RecentTopicScope): void {
   lastQueryKey = null;
   lastFetchAt = 0;
   inflight = null;
+  paginationStale = false;
   if (coalesceTimer) {
     clearTimeout(coalesceTimer);
     coalesceTimer = null;
@@ -303,6 +307,7 @@ export function setRecentTopicsQuery(rawQuery: string): void {
   lastQueryKey = null;
   lastFetchAt = 0;
   inflight = null;
+  paginationStale = false;
   if (coalesceTimer) {
     clearTimeout(coalesceTimer);
     coalesceTimer = null;
@@ -516,6 +521,7 @@ export async function refreshRecentTopics(args: RefreshRecentTopicsArgs = {}): P
       lastQueryKey = queryKey;
       lastFetchAt = Date.now();
       dirty = false;
+      paginationStale = false;
       state = {
         ...state,
         items: sameItems ? state.items : mergedItems,
@@ -571,7 +577,7 @@ export async function refreshRecentTopics(args: RefreshRecentTopicsArgs = {}): P
 }
 
 export async function loadMoreRecentTopics(args: RefreshRecentTopicsArgs = {}): Promise<void> {
-  if (!authScopeKey || state.loading || state.loadingMore || !state.hasMore) return;
+  if (!authScopeKey || state.loading || state.loadingMore || paginationStale || !state.hasMore) return;
   const serverId = args.serverId !== undefined ? (args.serverId ?? null) : (lastContext.serverId ?? null);
   const sessionName = args.sessionName !== undefined ? (args.sessionName ?? null) : (lastContext.sessionName ?? null);
   const scope = state.scope;
@@ -673,9 +679,13 @@ export async function loadMoreRecentTopics(args: RefreshRecentTopicsArgs = {}): 
 
 export async function togglePinRecentTopic(topic: RecentTopicRecord): Promise<boolean> {
   const reqEpoch = epoch;
+  const reqQueryKey = buildQueryKey(state.scope, lastContext.serverId, lastContext.sessionName, state.query);
   try {
     const updated = await updateRecentTopic(topic.id, { pinned: !topic.pinned });
     if (reqEpoch !== epoch) return false;
+    const currentQueryKey = buildQueryKey(state.scope, lastContext.serverId, lastContext.sessionName, state.query);
+    if (currentQueryKey !== reqQueryKey) return true;
+    if (!state.items.some((it) => it.id === updated.id)) return true;
     const nextItems = sortTopics(state.items.map((it) => (it.id === updated.id ? updated : it)));
     state = {
       ...state,
@@ -698,16 +708,61 @@ export async function togglePinRecentTopic(topic: RecentTopicRecord): Promise<bo
 
 export async function removeRecentTopic(id: string): Promise<boolean> {
   const reqEpoch = epoch;
+  const reqQueryKey = buildQueryKey(state.scope, lastContext.serverId, lastContext.sessionName, state.query);
   try {
     const deleted = await deleteRecentTopic(id);
     if (reqEpoch !== epoch) return false;
     if (!deleted) return false;
+
+    const currentQueryKey = buildQueryKey(state.scope, lastContext.serverId, lastContext.sessionName, state.query);
+    const hadItem = state.items.some((it) => it.id === id);
+    if (currentQueryKey !== reqQueryKey) {
+      // Query/scope changed while DELETE was in flight. Never decrement counts of the new query.
+      // Only refresh if the new query still happens to display the deleted row.
+      if (hadItem) {
+        invalidationEpoch += 1;
+        dirty = true;
+        paginationStale = state.hasMore || state.items.length < state.total;
+        lastFetchAt = 0;
+        if (visiblePanelCount > 0 && authScopeKey) {
+          if (coalesceTimer) {
+            clearTimeout(coalesceTimer);
+            coalesceTimer = null;
+          }
+          if (!inflight || inflight.key !== currentQueryKey) {
+            void refreshRecentTopics({
+              serverId: lastContext.serverId,
+              sessionName: lastContext.sessionName,
+              force: true,
+            });
+          }
+        }
+      }
+      return true;
+    }
+
+    if (!hadItem) {
+      // A push/refresh already removed this item from the current query view; avoid double-decrementing.
+      return true;
+    }
+
+    const hadMoreBeyondLoaded = state.hasMore || state.items.length < state.total;
     const nextItems = state.items.filter((it) => it.id !== id);
     const nextTotal = Math.max(0, state.total - 1);
     const nextTotalPages = nextTotal === 0
       ? 0
       : Math.ceil(nextTotal / RECENT_TOPIC_LIMITS.DEFAULT_PAGE_SIZE);
-    const nextHasMore = nextItems.length < nextTotal && state.page < nextTotalPages;
+    const nextHasMore = hadMoreBeyondLoaded
+      ? true
+      : (nextItems.length < nextTotal && state.page < nextTotalPages);
+
+    if (hadMoreBeyondLoaded) {
+      invalidationEpoch += 1;
+      dirty = true;
+      paginationStale = true;
+      lastFetchAt = 0;
+    }
+
     state = {
       ...state,
       items: nextItems,
@@ -722,6 +777,20 @@ export async function removeRecentTopic(id: string): Promise<boolean> {
       error: null,
     };
     emit();
+
+    if (hadMoreBeyondLoaded && visiblePanelCount > 0 && authScopeKey) {
+      if (coalesceTimer) {
+        clearTimeout(coalesceTimer);
+        coalesceTimer = null;
+      }
+      if (!inflight || inflight.key !== currentQueryKey) {
+        void refreshRecentTopics({
+          serverId: lastContext.serverId,
+          sessionName: lastContext.sessionName,
+          force: true,
+        });
+      }
+    }
     return true;
   } catch (err) {
     if (reqEpoch !== epoch) return false;

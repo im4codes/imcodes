@@ -91,8 +91,44 @@ interface StoredTopic {
   updated_at: number;
 }
 
-function makeInMemoryDb() {
+function makeInMemoryDb(opts?: {
+  onBeforeOuterArchiveUpdate?: (rows: StoredTopic[]) => void;
+  insertDelayMs?: number;
+}) {
   const rows: StoredTopic[] = [];
+  const executedSqlLog: string[] = [];
+  const userLockTails = new Map<string, Promise<void>>();
+  const activeTxLocks = new Map<object, { held: Set<string>; releases: Array<() => void> }>();
+  let txSeq = 0;
+
+  const acquireUserLock = async (txToken: object, key: string) => {
+    let entry = activeTxLocks.get(txToken);
+    if (!entry) {
+      entry = { held: new Set(), releases: [] };
+      activeTxLocks.set(txToken, entry);
+    }
+    if (entry.held.has(key)) return;
+    entry.held.add(key);
+    const prev = userLockTails.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => { release = resolve; });
+    userLockTails.set(key, prev.then(() => next));
+    await prev;
+    entry.releases.push(() => {
+      release();
+      if (userLockTails.get(key) === next) {
+        userLockTails.delete(key);
+      }
+    });
+  };
+
+  const releaseTxLocks = (txToken: object) => {
+    const entry = activeTxLocks.get(txToken);
+    if (!entry) return;
+    activeTxLocks.delete(txToken);
+    for (const rel of entry.releases) rel();
+  };
+
   const servers = new Map<string, string>([
     ['srv-1', 'mini'],
     ['srv-2', 'server'],
@@ -159,8 +195,9 @@ function makeInMemoryDb() {
     return out;
   };
 
-  const db = {
+  const makeScopedDb = (txToken?: object) => ({
     query: async <T,>(sql: string, params: unknown[] = []): Promise<T[]> => {
+      executedSqlLog.push(sql);
       if (sql.includes('FROM servers')) {
         const ids = params[0] as string[];
         return ids.filter((id) => servers.has(id)).map((id) => ({ id, name: servers.get(id)! })) as T[];
@@ -213,7 +250,17 @@ function makeInMemoryDb() {
       return [];
     },
     queryOne: async <T,>(sql: string, params: unknown[] = []): Promise<T | null> => {
+      executedSqlLog.push(sql);
+      if (sql.includes('pg_advisory_xact_lock')) {
+        if (txToken) {
+          await acquireUserLock(txToken, String(params[0] ?? 'global'));
+        }
+        return {} as T;
+      }
       if (sql.startsWith('INSERT INTO recent_topics')) {
+        if (opts?.insertDelayMs) {
+          await new Promise((r) => setTimeout(r, opts.insertDelayMs));
+        }
         const row: StoredTopic = {
           id: params[0] as string,
           user_id: params[1] as string,
@@ -307,6 +354,7 @@ function makeInMemoryDb() {
       return null;
     },
     execute: async (sql: string, params: unknown[] = []) => {
+      executedSqlLog.push(sql);
       if (sql.startsWith('UPDATE recent_topics') && sql.includes('SET archived = TRUE') && sql.includes('updated_at < $2')) {
         const uid = params[0] as string;
         const cutoff = Number(params[1]);
@@ -325,11 +373,21 @@ function makeInMemoryDb() {
         const candidates = rows
           .filter((r) => r.user_id === uid && !r.archived && !r.pinned)
           .sort((a, b) => (a.updated_at !== b.updated_at ? b.updated_at - a.updated_at : b.id.localeCompare(a.id)));
-        const toArchive = candidates.slice(offset);
-        for (const r of toArchive) {
-          r.archived = true;
+        const candidateIds = new Set(candidates.slice(offset).map((r) => r.id));
+        if (opts?.onBeforeOuterArchiveUpdate) {
+          opts.onBeforeOuterArchiveUpdate(rows);
         }
-        return { changes: toArchive.length };
+        const recheckPinned = sql.includes('AND pinned = FALSE');
+        const recheckArchived = sql.includes('AND archived = FALSE');
+        let changes = 0;
+        for (const r of rows) {
+          if (r.user_id !== uid || !candidateIds.has(r.id)) continue;
+          if (recheckPinned && r.pinned) continue;
+          if (recheckArchived && r.archived) continue;
+          r.archived = true;
+          changes += 1;
+        }
+        return { changes };
       }
       if (sql.startsWith('UPDATE recent_topics') && sql.includes('SET status = $5')) {
         let changes = 0;
@@ -370,10 +428,18 @@ function makeInMemoryDb() {
       }
       return { changes: 0 };
     },
-    transaction: async <T,>(fn: (tx: Database) => Promise<T>) => fn(db as unknown as Database),
-  };
+    transaction: async <T,>(fn: (tx: Database) => Promise<T>) => {
+      const txToken = { id: ++txSeq };
+      try {
+        return await fn(makeScopedDb(txToken) as unknown as Database);
+      } finally {
+        releaseTxLocks(txToken);
+      }
+    },
+  });
 
-  return { db: db as unknown as Database, rows };
+  const db = makeScopedDb();
+  return { db: db as unknown as Database, rows, executedSqlLog };
 }
 
 function makeApp(db: Database) {
@@ -1275,5 +1341,121 @@ describe('recent-topics HTTP routes', () => {
     // Query > MAX_QUERY_CHARS rejected with 400.
     const tooLong = await app.request(`${RECENT_TOPICS_API_PATH}?q=${'a'.repeat(RECENT_TOPIC_LIMITS.MAX_QUERY_CHARS + 1)}`);
     expect(tooLong.status).toBe(400);
+  });
+
+  it('serializes concurrent inserts at 199 topics via per-user advisory lock and re-checks pinned/archived on outer UPDATE', async () => {
+    // 1) Two concurrent inserts starting from 199 unpinned topics must end with strictly 200 unpinned (1 archived).
+    const concurrent = makeInMemoryDb({ insertDelayMs: 15 });
+    const now = Date.now() - 5000;
+    for (let i = 0; i < 199; i += 1) {
+      concurrent.rows.push({
+        id: `c_${String(i).padStart(3, '0')}`,
+        user_id: 'user-1',
+        server_id: 'srv-1',
+        server_name: 'mini',
+        session_name: 'deck_cd_brain',
+        project_name: 'imcodes',
+        project_dir: '/repo',
+        topic_key: null,
+        title: `Topic ${i}`,
+        summary: '',
+        status: 'active',
+        start_event_id: null,
+        start_event_ts: null,
+        end_event_id: null,
+        end_event_ts: null,
+        turn_count: 1,
+        pinned: false,
+        archived: false,
+        created_at: now - (200 - i) * 1000,
+        updated_at: now - (200 - i) * 1000,
+      });
+    }
+
+    const [rA, rB] = await Promise.all([
+      recordRecentTopic(concurrent.db, {
+        userId: 'user-1',
+        now: now + 1000,
+        input: { serverId: 'srv-1', sessionName: 'deck_cd_brain', title: 'Concurrent A' },
+      }),
+      recordRecentTopic(concurrent.db, {
+        userId: 'user-1',
+        now: now + 1001,
+        input: { serverId: 'srv-2', sessionName: 'deck_ops_brain', title: 'Concurrent B' },
+      }),
+    ]);
+    expect(rA.status).toBe('ok');
+    expect(rB.status).toBe('ok');
+    expect(concurrent.rows.filter((r) => r.user_id === 'user-1' && !r.archived && !r.pinned)).toHaveLength(200);
+    expect(concurrent.rows.find((r) => r.id === 'c_000')?.archived).toBe(true);
+    // Advisory lock MUST precede row queries/writes.
+    expect(concurrent.executedSqlLog[0]).toContain('pg_advisory_xact_lock');
+
+    // 2) Lock order verification on update (PATCH) and delete (DELETE).
+    const firstId = 'c_001';
+    const app = makeApp(concurrent.db);
+    concurrent.executedSqlLog.length = 0;
+    const patchRes = await app.request(`${RECENT_TOPICS_API_PATH}/${firstId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pinned: true }),
+    });
+    expect(patchRes.status).toBe(200);
+    const patchLockIdx = concurrent.executedSqlLog.findIndex((s) => s.includes('pg_advisory_xact_lock'));
+    const patchForUpdateIdx = concurrent.executedSqlLog.findIndex((s) => s.includes('FOR UPDATE'));
+    expect(patchLockIdx).toBeGreaterThanOrEqual(0);
+    expect(patchLockIdx).toBeLessThan(patchForUpdateIdx);
+
+    concurrent.executedSqlLog.length = 0;
+    const delRes = await app.request(`${RECENT_TOPICS_API_PATH}/${firstId}`, { method: 'DELETE' });
+    expect(delRes.status).toBe(200);
+    const delLockIdx = concurrent.executedSqlLog.findIndex((s) => s.includes('pg_advisory_xact_lock'));
+    const delForUpdateIdx = concurrent.executedSqlLog.findIndex((s) => s.includes('FOR UPDATE'));
+    expect(delLockIdx).toBeGreaterThanOrEqual(0);
+    expect(delLockIdx).toBeLessThan(delForUpdateIdx);
+
+    // 3) Outer UPDATE re-checks pinned = FALSE and archived = FALSE when a candidate is pinned concurrently.
+    let raceInjected = false;
+    const race = makeInMemoryDb({
+      onBeforeOuterArchiveUpdate: (rs) => {
+        if (raceInjected) return;
+        raceInjected = true;
+        const victim = rs.find((r) => r.id === 'r_000');
+        if (victim) victim.pinned = true;
+      },
+    });
+    for (let i = 0; i < 201; i += 1) {
+      race.rows.push({
+        id: `r_${String(i).padStart(3, '0')}`,
+        user_id: 'user-1',
+        server_id: 'srv-1',
+        server_name: 'mini',
+        session_name: 'deck_cd_brain',
+        project_name: 'imcodes',
+        project_dir: '/repo',
+        topic_key: null,
+        title: `Race ${i}`,
+        summary: '',
+        status: 'active',
+        start_event_id: null,
+        start_event_ts: null,
+        end_event_id: null,
+        end_event_ts: null,
+        turn_count: 1,
+        pinned: false,
+        archived: false,
+        created_at: now - (205 - i) * 1000,
+        updated_at: now - (205 - i) * 1000,
+      });
+    }
+    await enforceRecentTopicRetention(race.db, { userId: 'user-1', now });
+    expect(race.rows.find((r) => r.id === 'r_000')?.pinned).toBe(true);
+    expect(race.rows.find((r) => r.id === 'r_000')?.archived).toBe(false);
+    expect(race.executedSqlLog.some((s) => (
+      s.includes('SET archived = TRUE')
+      && s.includes('AND archived = FALSE')
+      && s.includes('AND pinned = FALSE')
+      && s.includes('OFFSET $2')
+    ))).toBe(true);
   });
 });

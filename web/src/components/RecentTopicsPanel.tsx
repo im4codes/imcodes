@@ -176,23 +176,39 @@ export function RecentTopicsPanel({
   });
 
   useEffect(() => {
-    if (debounceRef.current) {
-      clearTimeout(debounceRef.current);
-      debounceRef.current = null;
+    const changed = setRecentTopicsAuthScope(
+      authUserId ? { userId: authUserId, baseUrl: authBaseUrl } : null,
+    );
+    const committedQuery = getRecentTopicsState().query;
+    if (changed) {
+      if (debounceRef.current) {
+        clearTimeout(debounceRef.current);
+        debounceRef.current = null;
+      }
+      prevSnapQueryRef.current = committedQuery;
+      setSearchDraft(committedQuery);
+      return;
     }
-    setSearchDraft('');
-    setRecentTopicsAuthScope(authUserId ? { userId: authUserId, baseUrl: authBaseUrl } : null);
+    if (!debounceRef.current) {
+      prevSnapQueryRef.current = committedQuery;
+      setSearchDraft(committedQuery);
+    }
   }, [authUserId, authBaseUrl]);
 
   useEffect(() => {
     const prev = prevSnapQueryRef.current;
     prevSnapQueryRef.current = snap.query;
-    if (prev !== snap.query && snap.query === '') {
+    if (prev === snap.query) return;
+    if (snap.query === '') {
       if (debounceRef.current) {
         clearTimeout(debounceRef.current);
         debounceRef.current = null;
       }
       setSearchDraft('');
+      return;
+    }
+    if (!debounceRef.current) {
+      setSearchDraft(snap.query);
     }
   }, [snap.query]);
 

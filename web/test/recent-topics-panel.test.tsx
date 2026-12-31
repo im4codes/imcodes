@@ -34,7 +34,9 @@ vi.mock('../src/deliverable-navigation.js', () => ({
 import { RecentTopicsPanel, RecentTopicsToggleButton } from '../src/components/RecentTopicsPanel.js';
 import {
   clearRecentTopicsStore,
+  getRecentTopicsState,
   invalidateRecentTopics,
+  loadMoreRecentTopics,
   notifyRecentTopicsReconnect,
   setRecentTopicsCollapsed,
   setRecentTopicsPanelOpen,
@@ -668,20 +670,32 @@ describe('RecentTopicsPanel & store', () => {
     expect(screen.queryByTestId('recent-topic-card-stale_p2')).toBeNull();
     expect(screen.getByTestId('recent-topic-card-srv_only')).toBeTruthy();
 
-    // Now test delete boundary: total=31 -> delete 1 -> total=30 -> hasMore=false.
+    // Now test delete backfill boundary: 31 total (1..30 loaded) -> delete d_1 (no push)
+    // -> backfill refreshes page 1 (2..31, total 30, hasMore=false) so d_31 is visible!
     cleanup();
     clearRecentTopicsStore();
     setRecentTopicsPanelOpen(true);
     setRecentTopicsCollapsed(false);
     fetchMock.mockReset();
-    fetchMock.mockResolvedValueOnce({
-      items: p1,
-      total: 31,
-      page: 1,
-      pageSize: 30,
-      totalPages: 2,
-      counts: { total: 31, pinned: 0, active: 31 },
-    });
+    const p1With31 = Array.from({ length: 30 }, (_, i) => makeTopic({ id: `d_${i + 1}`, title: `Del ${i + 1}` }));
+    const refilled30 = Array.from({ length: 30 }, (_, i) => makeTopic({ id: `d_${i + 2}`, title: `Del ${i + 2}` }));
+    fetchMock
+      .mockResolvedValueOnce({
+        items: p1With31,
+        total: 31,
+        page: 1,
+        pageSize: 30,
+        totalPages: 2,
+        counts: { total: 31, pinned: 0, active: 31 },
+      })
+      .mockResolvedValueOnce({
+        items: refilled30,
+        total: 30,
+        page: 1,
+        pageSize: 30,
+        totalPages: 1,
+        counts: { total: 30, pinned: 0, active: 30 },
+      });
     render(
       <RecentTopicsPanel
         authUserId="u1"
@@ -696,7 +710,166 @@ describe('RecentTopicsPanel & store', () => {
     const card1 = screen.getByTestId('recent-topic-card-d_1');
     fireEvent.click(card1.querySelector('[data-testid="recent-topic-delete-btn"]')!);
     await waitFor(() => expect(deleteMock).toHaveBeenCalledWith('d_1'));
-    await waitFor(() => expect(screen.queryByTestId('recent-topics-load-more-btn')).toBeNull());
+    await waitFor(() => expect(screen.getByTestId('recent-topic-card-d_31')).toBeTruthy());
+    expect(screen.queryByTestId('recent-topic-card-d_1')).toBeNull();
+    expect(screen.queryByTestId('recent-topics-load-more-btn')).toBeNull();
+    expect(getRecentTopicsState().total).toBe(30);
+    expect(getRecentTopicsState().counts.total).toBe(30);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenNthCalledWith(2, expect.objectContaining({ page: 1, pageSize: 30 }));
+  });
+
+  it('blocks premature loadMore during delete backfill, avoids double-decrement after push refresh, and isolates late delete across query switch', async () => {
+    const p1 = Array.from({ length: 30 }, (_, i) => makeTopic({ id: `g_${i + 1}`, title: `Gap ${i + 1}` }));
+    const refilled = Array.from({ length: 30 }, (_, i) => makeTopic({ id: `g_${i + 2}`, title: `Gap ${i + 2}` }));
+    const p2AfterBackfill = Array.from({ length: 30 }, (_, i) => makeTopic({ id: `g_${i + 32}`, title: `Gap ${i + 32}` }));
+
+    let resolveBackfill!: (v: unknown) => void;
+    deleteMock.mockResolvedValue(true);
+    fetchMock
+      .mockResolvedValueOnce({
+        items: p1,
+        total: 64,
+        page: 1,
+        pageSize: 30,
+        totalPages: 3,
+        counts: { total: 64, pinned: 0, active: 64 },
+      })
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveBackfill = resolve; }))
+      .mockResolvedValueOnce({
+        items: p2AfterBackfill,
+        total: 63,
+        page: 2,
+        pageSize: 30,
+        totalPages: 3,
+        counts: { total: 63, pinned: 0, active: 63 },
+      });
+
+    render(
+      <RecentTopicsPanel
+        authUserId="u1"
+        selectedServerId="srv-1"
+        activeSessionName="deck_cd_brain"
+        visible
+        onJumpTopic={vi.fn()}
+        onQuoteTopic={vi.fn()}
+      />,
+    );
+    await waitFor(() => expect(screen.getByTestId('recent-topic-card-g_1')).toBeTruthy());
+    fireEvent.click(screen.getByTestId('recent-topic-card-g_1').querySelector('[data-testid="recent-topic-delete-btn"]')!);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+
+    // Attempting loadMore while backfill is pending MUST be a no-op (no stale offset fetch).
+    await loadMoreRecentTopics({ serverId: 'srv-1', sessionName: 'deck_cd_brain' });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    resolveBackfill({
+      items: refilled,
+      total: 63,
+      page: 1,
+      pageSize: 30,
+      totalPages: 3,
+      counts: { total: 63, pinned: 0, active: 63 },
+    });
+    await waitFor(() => expect(screen.getByTestId('recent-topic-card-g_31')).toBeTruthy());
+    fireEvent.click(screen.getByTestId('recent-topics-load-more-btn'));
+    await waitFor(() => expect(screen.getByTestId('recent-topic-card-g_32')).toBeTruthy());
+    expect(fetchMock).toHaveBeenNthCalledWith(3, expect.objectContaining({ page: 2, pageSize: 30 }));
+
+    // Case 2: Push refresh already removed item before DELETE resolves -> NO double decrement.
+    cleanup();
+    clearRecentTopicsStore();
+    setRecentTopicsPanelOpen(true);
+    setRecentTopicsCollapsed(false);
+    fetchMock.mockReset();
+    deleteMock.mockReset();
+    let resolveDeletePush!: (v: boolean) => void;
+    deleteMock.mockImplementationOnce(() => new Promise((resolve) => { resolveDeletePush = resolve; }));
+    fetchMock
+      .mockResolvedValueOnce({
+        items: [makeTopic({ id: 'p_1', title: 'P1' }), makeTopic({ id: 'p_2', title: 'P2' })],
+        total: 2,
+        page: 1,
+        pageSize: 30,
+        totalPages: 1,
+        counts: { total: 2, pinned: 0, active: 2 },
+      })
+      .mockResolvedValueOnce({
+        items: [makeTopic({ id: 'p_2', title: 'P2' })],
+        total: 1,
+        page: 1,
+        pageSize: 30,
+        totalPages: 1,
+        counts: { total: 1, pinned: 0, active: 1 },
+      });
+
+    render(
+      <RecentTopicsPanel
+        authUserId="u1"
+        selectedServerId="srv-1"
+        activeSessionName="deck_cd_brain"
+        visible
+        onJumpTopic={vi.fn()}
+        onQuoteTopic={vi.fn()}
+      />,
+    );
+    await waitFor(() => expect(screen.getByTestId('recent-topic-card-p_1')).toBeTruthy());
+    fireEvent.click(screen.getByTestId('recent-topic-card-p_1').querySelector('[data-testid="recent-topic-delete-btn"]')!);
+    invalidateRecentTopics();
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    expect(getRecentTopicsState().total).toBe(1);
+    resolveDeletePush(true);
+    await new Promise((r) => setTimeout(r, 15));
+    expect(getRecentTopicsState().total).toBe(1);
+    expect(getRecentTopicsState().counts.total).toBe(1);
+
+    // Case 3: Query switches while DELETE is in flight -> late delete does NOT decrement new query's total.
+    cleanup();
+    clearRecentTopicsStore();
+    setRecentTopicsPanelOpen(true);
+    setRecentTopicsCollapsed(false);
+    fetchMock.mockReset();
+    deleteMock.mockReset();
+    let resolveLateDelete!: (v: boolean) => void;
+    deleteMock.mockImplementationOnce(() => new Promise((resolve) => { resolveLateDelete = resolve; }));
+    fetchMock
+      .mockResolvedValueOnce({
+        items: [makeTopic({ id: 'old_1', title: 'Old 1' })],
+        total: 1,
+        page: 1,
+        pageSize: 30,
+        totalPages: 1,
+        counts: { total: 1, pinned: 0, active: 1 },
+      })
+      .mockResolvedValueOnce({
+        items: [makeTopic({ id: 'new_1', title: 'New 1' }), makeTopic({ id: 'new_2', title: 'New 2' })],
+        total: 2,
+        page: 1,
+        pageSize: 30,
+        totalPages: 1,
+        counts: { total: 2, pinned: 0, active: 2 },
+      });
+
+    render(
+      <RecentTopicsPanel
+        authUserId="u1"
+        selectedServerId="srv-1"
+        activeSessionName="deck_cd_brain"
+        visible
+        onJumpTopic={vi.fn()}
+        onQuoteTopic={vi.fn()}
+      />,
+    );
+    await waitFor(() => expect(screen.getByTestId('recent-topic-card-old_1')).toBeTruthy());
+    fireEvent.click(screen.getByTestId('recent-topic-card-old_1').querySelector('[data-testid="recent-topic-delete-btn"]')!);
+    const searchInput = screen.getByTestId('recent-topics-search-input') as HTMLInputElement;
+    fireEvent.input(searchInput, { target: { value: 'new' } });
+    await waitFor(() => expect(screen.getByTestId('recent-topic-card-new_1')).toBeTruthy());
+    expect(getRecentTopicsState().total).toBe(2);
+    resolveLateDelete(true);
+    await new Promise((r) => setTimeout(r, 15));
+    expect(getRecentTopicsState().total).toBe(2);
+    expect(getRecentTopicsState().counts.total).toBe(2);
   });
 
   it('debounces search input, clamps >200 chars, clears immediately, shows searchEmpty, forwards q to Load More, and clears on auth switch', async () => {
@@ -793,6 +966,89 @@ describe('RecentTopicsPanel & store', () => {
       />,
     );
     await waitFor(() => expect(input.value).toBe(''));
+  });
+
+  it('preserves search input draft on same-account remount, syncs external non-empty query across dual panels, and protects active typing draft', async () => {
+    fetchMock.mockResolvedValue({
+      items: [makeTopic({ id: 'sync_1', title: 'Sync Topic' })],
+      total: 1,
+      page: 1,
+      pageSize: 30,
+      totalPages: 1,
+      counts: { total: 1, pinned: 0, active: 1 },
+    });
+
+    const first = render(
+      <RecentTopicsPanel
+        authUserId="u1"
+        selectedServerId="srv-1"
+        activeSessionName="deck_cd_brain"
+        visible
+        onJumpTopic={vi.fn()}
+        onQuoteTopic={vi.fn()}
+      />,
+    );
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+
+    const input1 = screen.getByTestId('recent-topics-search-input') as HTMLInputElement;
+    fireEvent.input(input1, { target: { value: 'filter-me' } });
+    await waitFor(() => expect(getRecentTopicsState().query).toBe('filter-me'), { timeout: 1000 });
+
+    // Unmount and remount with SAME account -> input MUST still show 'filter-me' matching active filter.
+    first.unmount();
+    render(
+      <RecentTopicsPanel
+        authUserId="u1"
+        selectedServerId="srv-1"
+        activeSessionName="deck_cd_brain"
+        visible
+        onJumpTopic={vi.fn()}
+        onQuoteTopic={vi.fn()}
+      />,
+    );
+    const remountedInput = screen.getByTestId('recent-topics-search-input') as HTMLInputElement;
+    expect(remountedInput.value).toBe('filter-me');
+
+    // Dual mounted panels: committing a query on panel A syncs idle panel B;
+    // active typing draft on panel B is NOT overwritten by panel A's commit.
+    cleanup();
+    clearRecentTopicsStore();
+    setRecentTopicsPanelOpen(true);
+    setRecentTopicsCollapsed(false);
+    render(
+      <>
+        <RecentTopicsPanel
+          authUserId="u1"
+          selectedServerId="srv-1"
+          activeSessionName="deck_cd_brain"
+          visible
+          onJumpTopic={vi.fn()}
+          onQuoteTopic={vi.fn()}
+        />
+        <RecentTopicsPanel
+          authUserId="u1"
+          selectedServerId="srv-1"
+          activeSessionName="deck_cd_brain"
+          visible
+          onJumpTopic={vi.fn()}
+          onQuoteTopic={vi.fn()}
+        />
+      </>,
+    );
+    const [dualA, dualB] = screen.getAllByTestId('recent-topics-search-input') as HTMLInputElement[];
+    fireEvent.input(dualA!, { target: { value: 'from-a' } });
+    fireEvent.keyDown(dualA!, { key: 'Enter' });
+    await waitFor(() => expect(dualB!.value).toBe('from-a'));
+
+    // Start typing in dualB (debounce pending), then commit from dualA -> dualB keeps its draft.
+    fireEvent.input(dualB!, { target: { value: 'typing-b' } });
+    fireEvent.input(dualA!, { target: { value: 'from-a-2' } });
+    fireEvent.keyDown(dualA!, { key: 'Enter' });
+    expect(getRecentTopicsState().query).toBe('from-a-2');
+    expect(dualB!.value).toBe('typing-b');
+    // Wait for dualB debounce to finish cleanly before teardown.
+    await waitFor(() => expect(getRecentTopicsState().query).toBe('typing-b'), { timeout: 1000 });
+    expect(dualA!.value).toBe('typing-b');
   });
 
   it('recovers from a failing in-flight loadMore when an invalidation arrived mid-flight', async () => {

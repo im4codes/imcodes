@@ -53,10 +53,18 @@ export function resetRecentTopicRetentionThrottleForTests(): void {
   lastRetentionRunByUser.clear();
 }
 
+async function acquireRecentTopicUserLock(tx: Database, userId: string): Promise<void> {
+  await tx.queryOne(
+    'SELECT pg_advisory_xact_lock(hashtextextended($1, 0))',
+    [`recent_topics_user:${userId}`],
+  );
+}
+
 export async function enforceRecentTopicRetention(
   tx: Database,
   params: { userId: string; now?: number },
 ): Promise<void> {
+  await acquireRecentTopicUserLock(tx, params.userId);
   const now = params.now ?? Date.now();
   const cutoffTs = now - RECENT_TOPIC_LIMITS.AUTO_ARCHIVE_MAX_AGE_MS;
   await tx.execute(
@@ -72,6 +80,8 @@ export async function enforceRecentTopicRetention(
     `UPDATE recent_topics
         SET archived = TRUE
       WHERE user_id = $1
+        AND archived = FALSE
+        AND pinned = FALSE
         AND id IN (
           SELECT id
             FROM recent_topics
@@ -538,6 +548,7 @@ export async function recordRecentTopic(
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       return await withWriteTransaction(db, async (tx) => {
+        await acquireRecentTopicUserLock(tx, userId);
         let existing: RecentTopicRow | null = null;
         if (topicId) {
           existing = await tx.queryOne<RecentTopicRow>(
@@ -989,6 +1000,7 @@ export async function updateRecentTopic(
   const { id, userId, patch, restrictServerId, restrictSessionName, authorizeEffectiveOrigin } = params;
   const now = params.now ?? Date.now();
   return withWriteTransaction(db, async (tx) => {
+    await acquireRecentTopicUserLock(tx, userId);
     const existing = await tx.queryOne<RecentTopicRow>(
       `SELECT ${RECENT_TOPIC_COLUMNS} FROM recent_topics WHERE id = $1 AND user_id = $2 FOR UPDATE`,
       [id, userId],
@@ -1059,6 +1071,7 @@ export async function deleteRecentTopic(
   },
 ): Promise<{ status: 'ok'; deleted: boolean } | { status: 'forbidden' }> {
   return withWriteTransaction(db, async (tx) => {
+    await acquireRecentTopicUserLock(tx, params.userId);
     const existing = await tx.queryOne<Pick<RecentTopicRow, 'id' | 'server_id' | 'session_name'>>(
       'SELECT id, server_id, session_name FROM recent_topics WHERE id = $1 AND user_id = $2 FOR UPDATE',
       [params.id, params.userId],
