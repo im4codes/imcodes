@@ -120,6 +120,7 @@ let pushTokenUpdateSeq = 0;
 let pushBundleIdUpdateSeq = 0;
 let bridgeAuthGeneration = 0;
 let activeBridgeAuth: { serverOrigin: string; userId: string } | null = null;
+let authOpChain: Promise<void> = Promise.resolve();
 let syncInFlight: Promise<boolean> | null = null;
 let resyncPending = false;
 let pendingResyncOptions: MobileAssistantBridgeOptions | null = null;
@@ -195,6 +196,15 @@ export function isAndroidNativePersonalAssistantAvailable(): boolean {
   return isNative() && getNativePersonalAssistantPlatform() === 'android' && hasNativePersonalAssistant();
 }
 
+function enqueueAuthOp<T>(task: () => Promise<T>): Promise<T> {
+  const run = authOpChain.then(task, task);
+  authOpChain = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
 export async function configureNativePersonalAssistantAuth(args: {
   serverOrigin: string;
   userId: string;
@@ -218,18 +228,22 @@ export async function configureNativePersonalAssistantAuth(args: {
       ? { serverOrigin: nextOrigin, userId: nextUserId }
       : null;
   }
-  const plugin = getOptionalAssistantPlugin();
-  if (!plugin || typeof plugin.configureAuth !== 'function') return false;
-  try {
-    const res = await plugin.configureAuth(args);
-    return res?.ok !== false;
-  } catch {
-    return false;
-  }
+  const opGen = bridgeAuthGeneration;
+  return enqueueAuthOp(async () => {
+    if (opGen !== bridgeAuthGeneration) return false;
+    const plugin = getOptionalAssistantPlugin();
+    if (!plugin || typeof plugin.configureAuth !== 'function') return false;
+    try {
+      const res = await plugin.configureAuth(args);
+      return opGen === bridgeAuthGeneration && res?.ok !== false;
+    } catch {
+      return false;
+    }
+  });
 }
 
 export async function clearNativePersonalAssistantAuth(): Promise<void> {
-  bridgeAuthGeneration += 1;
+  const opGen = ++bridgeAuthGeneration;
   activeBridgeAuth = null;
   inFlightCommands.clear();
   completedCommands.clear();
@@ -238,13 +252,16 @@ export async function clearNativePersonalAssistantAuth(): Promise<void> {
   cachedLocalPushBundleId = null;
   resyncPending = false;
   pendingResyncOptions = null;
-  const plugin = getOptionalAssistantPlugin();
-  if (!plugin || typeof plugin.clearAuth !== 'function') return;
-  try {
-    await plugin.clearAuth();
-  } catch {
-    // Best-effort native cleanup.
-  }
+  await enqueueAuthOp(async () => {
+    if (opGen !== bridgeAuthGeneration) return;
+    const plugin = getOptionalAssistantPlugin();
+    if (!plugin || typeof plugin.clearAuth !== 'function') return;
+    try {
+      await plugin.clearAuth();
+    } catch {
+      // Best-effort native cleanup.
+    }
+  });
 }
 
 export function attachNativePersonalAssistantLifecycleListeners(): () => void {
@@ -835,6 +852,7 @@ export function resetMobileAssistantBridgeForTests(): void {
   pushBundleIdUpdateSeq = 0;
   bridgeAuthGeneration = 0;
   activeBridgeAuth = null;
+  authOpChain = Promise.resolve();
   syncInFlight = null;
   resyncPending = false;
   pendingResyncOptions = null;

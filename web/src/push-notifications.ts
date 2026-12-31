@@ -566,15 +566,21 @@ export async function requestAndroidBatteryOptimizationExemption(): Promise<Andr
 }
 
 export async function stopAndroidBackgroundPushOnLogout(): Promise<void> {
-  nativePushGeneration += 1;
+  const logoutPushGen = ++nativePushGeneration;
   const logoutAndroidGen = ++androidBgAuthGeneration;
   activeAndroidBgAuth = null;
   activeLiveActivityLocaleResync = null;
   pushSupported = false;
-  await raceWithTimeout(removeApnsFcmListeners().catch(() => undefined), 1_500, () => undefined);
-  await clearNativePushReplyAuth();
+  // Invalidate assistant generation, cached push token, and lifecycle listeners
+  // synchronously before any await so a slow listener teardown cannot let an
+  // in-flight sync survive or clear a newer login's binding after resuming.
   detachNativePersonalAssistantLifecycleListeners();
-  await clearNativePersonalAssistantAuth();
+  const clearAssistantPromise = clearNativePersonalAssistantAuth();
+  await raceWithTimeout(removeApnsFcmListeners().catch(() => undefined), 1_500, () => undefined);
+  if (nativePushGeneration === logoutPushGen) {
+    await clearNativePushReplyAuth();
+  }
+  await clearAssistantPromise;
   await enqueueAndroidBgLifecycle(async () => {
     if (androidBgAuthGeneration !== logoutAndroidGen) return;
     const plugin = await getBackgroundPushPlugin();

@@ -773,6 +773,67 @@ describe('web/src/mobile-assistant-bridge', () => {
     expect(registerUserIds[6]).toBe('u-bob');
   });
 
+  it('serializes native clearAuth/configureAuth by generation so a late logout never clears a newer login', async () => {
+    let nativeAuthOwner: string | null = null;
+    const callOrder: string[] = [];
+    let releaseClear!: () => void;
+    let clearStarted = false;
+
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      Plugins: {
+        ImcodesPro: {
+          configureAuth: vi.fn(async (opts: { userId: string }) => {
+            callOrder.push(`configure:${opts.userId}`);
+            nativeAuthOwner = opts.userId;
+            return { ok: true };
+          }),
+          clearAuth: vi.fn(async () => {
+            callOrder.push('clear:start');
+            clearStarted = true;
+            await new Promise<void>((resolve) => { releaseClear = resolve; });
+            nativeAuthOwner = null;
+            callOrder.push('clear:end');
+            return { ok: true };
+          }),
+        },
+      },
+    };
+
+    await configureNativePersonalAssistantAuth({
+      serverOrigin: 'https://server-a.im.codes',
+      userId: 'u-alice',
+      apiKey: 'k-alice',
+    });
+    expect(nativeAuthOwner).toBe('u-alice');
+
+    // Case 1: clearAuth already executing in native code; subsequent configureAuth(bob) waits and wins FIFO.
+    const clearPromise = clearNativePersonalAssistantAuth();
+    await vi.waitFor(() => expect(clearStarted).toBe(true));
+    const bobPromise = configureNativePersonalAssistantAuth({
+      serverOrigin: 'https://server-b.im.codes',
+      userId: 'u-bob',
+      apiKey: 'k-bob',
+    });
+    releaseClear();
+    await Promise.all([clearPromise, bobPromise]);
+    expect(nativeAuthOwner).toBe('u-bob');
+    expect(callOrder).toEqual(['configure:u-alice', 'clear:start', 'clear:end', 'configure:u-bob']);
+
+    // Case 2: queued stale clearAuth followed synchronously by configureAuth(carol) skips native clearAuth entirely.
+    callOrder.length = 0;
+    const skippedClear = clearNativePersonalAssistantAuth();
+    const carolPromise = configureNativePersonalAssistantAuth({
+      serverOrigin: 'https://server-c.im.codes',
+      userId: 'u-carol',
+      apiKey: 'k-carol',
+    });
+    await Promise.all([skippedClear, carolPromise]);
+    expect(nativeAuthOwner).toBe('u-carol');
+    expect(callOrder).toEqual(['configure:u-carol']);
+  });
+
   it('persists custom device name when supported and degrades silently on older plugins', async () => {
     (globalThis as Record<string, unknown>).Capacitor = {
       isNativePlatform: () => true,
