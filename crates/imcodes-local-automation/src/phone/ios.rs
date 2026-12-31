@@ -19,7 +19,8 @@
 use crate::config::{PhoneGestureKind, PhonePlatform, ScanRegion};
 use crate::ocr::{BoxFuture, TextHit};
 use crate::phone::ios_coredevice::{
-    CoreDeviceCaps, CoreDeviceSessionManager, CoreDeviceTransport, IosProvider,
+    is_wifi_pre_command_error, CoreDeviceCaps, CoreDeviceSessionManager, CoreDeviceTransport,
+    IosProvider,
 };
 use crate::phone::ios_macos_native_tunnel::MACOS_LOCAL_NETWORK_PERMISSION_ERR;
 use crate::phone::ios_mdns::{
@@ -690,12 +691,13 @@ impl IosBackend {
                         Ok(()) => return Ok(()),
                         Err(err) => {
                             let rejected = err.starts_with("ios_wifi_remote_pairing_rejected");
+                            let can_failover = is_wifi_pre_command_error(&err);
                             if rejected {
                                 self.coredevice.evict_session(device_id).await;
                             } else {
                                 self.invalidate_wifi_state(device_id).await;
                             }
-                            if attempt == 0 {
+                            if attempt == 0 && can_failover {
                                 tried_rp.insert((normalize_ip_addr(active_ep.addr), active_port));
                                 if let Some((new_ep, new_port, new_ports, _)) = self
                                     .resolve_mdns_wifi_fallback(device_id, &tried_rp)
@@ -865,8 +867,12 @@ impl IosBackend {
                             {
                                 Ok(()) => return Ok(()),
                                 Err(err) => {
+                                    let can_failover = is_wifi_pre_command_error(&err);
                                     record_err(err);
                                     self.invalidate_wifi_state(device_id).await;
+                                    if !can_failover {
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -1190,18 +1196,73 @@ impl PhoneBackend for IosBackend {
                         .as_ref()
                         .and_then(|m| m.device_name.clone())
                         .filter(|s| !s.trim().is_empty());
-                    if let Some((ep, rp_port, ports, hostname)) = self
-                        .resolve_persisted_wifi_device(
-                            &rec.udid,
-                            &rec.pairing_file,
-                            rec.meta.as_ref(),
-                            Some(&mdns_services),
-                            &excluded,
-                            !excluded.is_empty(),
-                        )
-                        .await
-                    {
-                        if ports.rp_49152 {
+                    // Try up to all matching endpoints from this single mDNS batch (capped)
+                    // without issuing another browse so a stale TCP-open service cannot hide
+                    // a live RemotePairing SRV later in the same batch.
+                    let max_candidates = mdns_services.len().clamp(1, 4) + 1;
+                    let mut best_info: Option<PhoneDeviceInfo> = None;
+                    let mut resolved_ready = false;
+                    for attempt in 0..max_candidates {
+                        let prefer_mdns = attempt > 0 || !excluded.is_empty();
+                        let Some((ep, rp_port, ports, hostname)) = self
+                            .resolve_persisted_wifi_device(
+                                &rec.udid,
+                                &rec.pairing_file,
+                                rec.meta.as_ref(),
+                                Some(&mdns_services),
+                                &excluded,
+                                prefer_mdns,
+                            )
+                            .await
+                        else {
+                            break;
+                        };
+                        if !ports.rp_49152 {
+                            if best_info.is_none() && deferred_entry.is_none() {
+                                let lockdown_provider = match (ports.lockdown_62078, mux_opt.as_mut())
+                                {
+                                    (true, Some(mux)) => self
+                                        .build_wifi_provider(mux, &rec.udid, ep, rp_port)
+                                        .await
+                                        .ok(),
+                                    _ => None,
+                                };
+                                best_info = Some(
+                                    self.build_wifi_device_info(
+                                        &rec.udid,
+                                        Some(ep),
+                                        rp_port,
+                                        ports,
+                                        lockdown_provider.as_ref(),
+                                        fallback_name.clone(),
+                                        None,
+                                        false,
+                                    )
+                                    .await,
+                                );
+                            }
+                            break;
+                        }
+                        let lockdown_provider = match (ports.lockdown_62078, mux_opt.as_mut()) {
+                            (true, Some(mux)) => self
+                                .build_wifi_provider(mux, &rec.udid, ep, rp_port)
+                                .await
+                                .ok(),
+                            _ => None,
+                        };
+                        let info = self
+                            .build_wifi_device_info(
+                                &rec.udid,
+                                Some(ep),
+                                rp_port,
+                                ports,
+                                lockdown_provider.as_ref(),
+                                fallback_name.clone(),
+                                None,
+                                false,
+                            )
+                            .await;
+                        if info.status.as_deref() == Some("coredevice_ready") {
                             self.cache_wifi_endpoint_with_port(&rec.udid, ep, rp_port);
                             self.maybe_refresh_paired_meta(
                                 &rec.udid,
@@ -1209,63 +1270,32 @@ impl PhoneBackend for IosBackend {
                                 rp_port,
                                 hostname.as_deref(),
                             );
-                            let lockdown_provider = match (ports.lockdown_62078, mux_opt.as_mut()) {
-                                (true, Some(mux)) => self
-                                    .build_wifi_provider(mux, &rec.udid, ep, rp_port)
-                                    .await
-                                    .ok(),
-                                _ => None,
-                            };
-                            let info = self
-                                .build_wifi_device_info(
-                                    &rec.udid,
-                                    Some(ep),
-                                    rp_port,
-                                    ports,
-                                    lockdown_provider.as_ref(),
-                                    fallback_name,
-                                    None,
-                                    false,
-                                )
-                                .await;
                             out.push(info);
-                        } else if let Some((deferred_info, _)) = deferred_entry {
-                            out.push(deferred_info);
-                        } else {
-                            let lockdown_provider = match (ports.lockdown_62078, mux_opt.as_mut()) {
-                                (true, Some(mux)) => self
-                                    .build_wifi_provider(mux, &rec.udid, ep, rp_port)
-                                    .await
-                                    .ok(),
-                                _ => None,
-                            };
-                            let info = self
-                                .build_wifi_device_info(
-                                    &rec.udid,
-                                    Some(ep),
-                                    rp_port,
-                                    ports,
-                                    lockdown_provider.as_ref(),
-                                    fallback_name,
-                                    None,
-                                    false,
-                                )
-                                .await;
-                            out.push(info);
+                            resolved_ready = true;
+                            break;
                         }
-                    } else if let Some((deferred_info, _)) = deferred_entry {
-                        out.push(deferred_info);
-                    } else {
-                        self.invalidate_wifi_state(&rec.udid).await;
-                        out.push(PhoneDeviceInfo {
-                            platform: PhonePlatform::Ios,
-                            id: rec.udid.clone(),
-                            name: fallback_name.unwrap_or(rec.udid),
-                            connected: false,
-                            status: Some("wifi_unreachable".to_string()),
-                            os_version: None,
-                            capabilities: vec!["wifi".to_string()],
-                        });
+                        excluded.insert((normalize_ip_addr(ep.addr), rp_port));
+                        if best_info.is_none() {
+                            best_info = Some(info);
+                        }
+                    }
+                    if !resolved_ready {
+                        if let Some((deferred_info, _)) = deferred_entry {
+                            out.push(deferred_info);
+                        } else if let Some(info) = best_info {
+                            out.push(info);
+                        } else {
+                            self.invalidate_wifi_state(&rec.udid).await;
+                            out.push(PhoneDeviceInfo {
+                                platform: PhonePlatform::Ios,
+                                id: rec.udid.clone(),
+                                name: fallback_name.unwrap_or(rec.udid),
+                                connected: false,
+                                status: Some("wifi_unreachable".to_string()),
+                                os_version: None,
+                                capabilities: vec!["wifi".to_string()],
+                            });
+                        }
                     }
                 }
             }

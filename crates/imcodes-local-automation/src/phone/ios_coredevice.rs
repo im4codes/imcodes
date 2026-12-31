@@ -1135,6 +1135,17 @@ pub struct CoreDeviceSessionManager {
     last_orientations: Arc<std::sync::Mutex<HashMap<String, ScreenOrientation>>>,
 }
 
+/// Returns true strictly for failures guaranteed to happen BEFORE any HID or
+/// CoreDevice command bytes are sent on a `WifiRemotePairing` transport (TCP connect,
+/// RemotePairing handshake/verify, TLS-PSK tunnel, RSD connect/handshake).
+/// Callers may safely switch to another mDNS endpoint only for these errors.
+pub fn is_wifi_pre_command_error(err: &str) -> bool {
+    err.starts_with("ios_wifi_rp_")
+        || err.starts_with("ios_wifi_remote_pairing_rejected")
+        || err.starts_with("ios_coredevice_rsd_connect_")
+        || err.starts_with("ios_coredevice_rsd_handshake_")
+}
+
 impl CoreDeviceSessionManager {
     pub fn new() -> Self {
         Self::default()
@@ -1291,6 +1302,7 @@ impl CoreDeviceSessionManager {
         self.evict_expired().await;
         let slot = self.device_slots.slot(&udid).await;
         let mut guard = slot.lock().await;
+        let is_wifi_rp = matches!(transport, CoreDeviceTransport::WifiRemotePairing { .. });
         for attempt in 0..2 {
             let res = {
                 let session = Self::ensure_slot_session(&mut guard, &transport).await?;
@@ -1304,6 +1316,7 @@ impl CoreDeviceSessionManager {
                 Ok(()) => return Ok(()),
                 Err(err)
                     if attempt == 0
+                        && !is_wifi_rp
                         && !err.starts_with("ios_wda_or_rsd_required")
                         && !err.starts_with("ios_wifi_remote_pairing_rejected")
                         && !err.starts_with(MACOS_LOCAL_NETWORK_PERMISSION_ERR) =>

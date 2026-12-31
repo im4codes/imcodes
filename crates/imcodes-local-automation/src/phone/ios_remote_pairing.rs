@@ -335,6 +335,19 @@ pub fn save_pairing_with_meta(
     file: &RpPairingFile,
     meta: &PairedIosDeviceMeta,
 ) -> Result<PathBuf, String> {
+    save_pairing_with_meta_inner(data_dir, udid, file, meta, write_private_file_atomic)
+}
+
+fn save_pairing_with_meta_inner<FW>(
+    data_dir: &Path,
+    udid: &str,
+    file: &RpPairingFile,
+    meta: &PairedIosDeviceMeta,
+    mut write_file: FW,
+) -> Result<PathBuf, String>
+where
+    FW: FnMut(&Path, &[u8]) -> Result<(), String>,
+{
     let stem = sanitize_udid_stem(udid)?;
     if meta.udid != stem {
         return Err(format!(
@@ -359,21 +372,46 @@ pub fn save_pairing_with_meta(
     let meta_json = serde_json::to_vec_pretty(meta)
         .map_err(|e| format!("ios_pairing_meta_save_failed: serialize error: {e}"))?;
     let previous_plist = match std::fs::symlink_metadata(&plist_target) {
-        Ok(m) if m.is_file() && !m.file_type().is_symlink() => std::fs::read(&plist_target).ok(),
-        Ok(_) | Err(_) => None,
+        Ok(m) if m.is_file() && !m.file_type().is_symlink() => {
+            let bytes = std::fs::read(&plist_target).map_err(|e| {
+                format!(
+                    "ios_pairing_meta_save_failed: failed to read existing pairing file {}: {e}",
+                    plist_target.display()
+                )
+            })?;
+            Some(bytes)
+        }
+        Ok(_) => {
+            return Err(format!(
+                "ios_pairing_meta_save_failed: existing pairing path is not a regular file: {}",
+                plist_target.display()
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(format!(
+                "ios_pairing_meta_save_failed: failed to stat existing pairing file {}: {e}",
+                plist_target.display()
+            ));
+        }
     };
 
-    write_private_file_atomic(&plist_target, &plist_bytes)?;
-    if let Err(err) = write_private_file_atomic(&meta_target, &meta_json) {
-        match previous_plist {
-            Some(prev) => {
-                let _ = write_private_file_atomic(&plist_target, &prev);
-            }
-            None => {
-                let _ = std::fs::remove_file(&plist_target);
-            }
-        }
-        return Err(format!("ios_pairing_meta_save_failed: {err}"));
+    write_file(&plist_target, &plist_bytes)?;
+    if let Err(err) = write_file(&meta_target, &meta_json) {
+        let rollback_res = match previous_plist {
+            Some(prev) => write_private_file_atomic(&plist_target, &prev),
+            None => match std::fs::remove_file(&plist_target) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(format!("failed to remove new pairing file: {e}")),
+            },
+        };
+        return match rollback_res {
+            Ok(()) => Err(format!("ios_pairing_meta_save_failed: {err}")),
+            Err(rb_err) => Err(format!(
+                "ios_pairing_meta_save_failed: {err}; rollback_failed: {rb_err}"
+            )),
+        };
     }
     Ok(plist_target)
 }
@@ -1151,7 +1189,84 @@ mod tests {
             std::fs::remove_file(&meta_path).unwrap();
         }
 
-        // Case 4: Normal path persists both .plist and .meta.json.
+        // Case 4: Real post-first-write fault injection (plist write #1 succeeds on disk,
+        // meta write #2 fails).
+        let mut calls = 0usize;
+        let err_fresh = save_pairing_with_meta_inner(
+            dir.path(),
+            "00008140-001148123CC080FF",
+            &new_rp,
+            &PairedIosDeviceMeta {
+                udid: "00008140-001148123CC080FF".to_string(),
+                ..meta.clone()
+            },
+            |path, bytes| {
+                calls += 1;
+                if calls == 1 {
+                    write_private_file_atomic(path, bytes)
+                } else {
+                    Err("injected meta write failure".to_string())
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(calls, 2);
+        assert!(err_fresh.contains("ios_pairing_meta_save_failed"));
+        assert!(!has_pairing_file(dir.path(), "00008140-001148123CC080FF"));
+
+        let mut repair_calls = 0usize;
+        let err_repair = save_pairing_with_meta_inner(
+            dir.path(),
+            udid,
+            &new_rp,
+            &meta,
+            |path, bytes| {
+                repair_calls += 1;
+                if repair_calls == 1 {
+                    write_private_file_atomic(path, bytes)
+                } else {
+                    Err("injected repair meta failure".to_string())
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(repair_calls, 2);
+        assert!(err_repair.contains("ios_pairing_meta_save_failed"));
+        assert_eq!(
+            std::fs::read(pairing_file_path(dir.path(), udid).unwrap()).unwrap(),
+            orig_bytes,
+            "existing plist must be restored byte-for-byte when second write fails"
+        );
+
+        // Case 5: Unreadable existing plist must abort BEFORE any replacement write (Unix).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let plist_path = pairing_file_path(dir.path(), udid).unwrap();
+            let orig_mode = std::fs::metadata(&plist_path).unwrap().permissions().mode();
+            std::fs::set_permissions(&plist_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let mut write_count = 0usize;
+            let unread_res = save_pairing_with_meta_inner(
+                dir.path(),
+                udid,
+                &new_rp,
+                &meta,
+                |_, _| {
+                    write_count += 1;
+                    Ok(())
+                },
+            );
+            std::fs::set_permissions(&plist_path, std::fs::Permissions::from_mode(orig_mode))
+                .unwrap();
+            // Root ignores 0o000 read denial; assert guard when running as non-root.
+            if let Err(err) = unread_res {
+                assert_eq!(write_count, 0, "must not replace unreadable existing plist");
+                assert!(err.contains("ios_pairing_meta_save_failed"));
+                assert_eq!(std::fs::read(&plist_path).unwrap(), orig_bytes);
+            }
+        }
+
+        // Case 6: Normal path persists both .plist and .meta.json.
         save_pairing_with_meta(dir.path(), udid, &new_rp, &meta).unwrap();
         assert_eq!(
             load_pairing_file(dir.path(), udid).unwrap().unwrap().identifier,

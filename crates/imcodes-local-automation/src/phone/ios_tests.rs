@@ -366,7 +366,10 @@ async fn stale_tcp_reachable_endpoint_falls_back_to_live_mdns_on_resolve_list_an
         .iter()
         .any(|h| h.eq_ignore_ascii_case("Migrated-Phone.local")));
 
-    // 2. list_devices() must run exactly ONE bounded mDNS browse and emit the device once.
+    // 2. list_devices() must run exactly ONE bounded mDNS browse, try stale_port then
+    //    live_port from the SAME batch, and emit the device once.
+    stale_accepts.store(0, Ordering::SeqCst);
+    live_accepts.store(0, Ordering::SeqCst);
     backend.mdns_browse_count.store(0, Ordering::SeqCst);
     let listed = backend.list_devices().await.unwrap();
     let matches: Vec<_> = listed.iter().filter(|d| d.id == udid).collect();
@@ -376,7 +379,107 @@ async fn stale_tcp_reachable_endpoint_falls_back_to_live_mdns_on_resolve_list_an
         1,
         "list_devices must perform at most one bounded mDNS browse"
     );
+    assert!(
+        stale_accepts.load(Ordering::SeqCst) >= 1 && live_accepts.load(Ordering::SeqCst) >= 1,
+        "list_devices must advance past stale TCP-open SRV to the later live SRV in the same batch"
+    );
 
     stale_task.abort();
     live_task.abort();
+}
+
+#[tokio::test]
+async fn probe_candidates_prefers_rp_over_earlier_lockdown_only_endpoint() {
+    let ep_lockdown_only = WifiEndpoint {
+        addr: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
+        scope_id: None,
+    };
+    let ep_rp_live = WifiEndpoint {
+        addr: IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 1, 2, 3, 4)),
+        scope_id: Some(7),
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut probed = Vec::new();
+    let found = IosBackend::probe_candidates_with(
+        &[ep_lockdown_only, ep_rp_live],
+        51234,
+        deadline,
+        |ep, port| {
+            probed.push((ep, port));
+            async move {
+                if ep == ep_lockdown_only {
+                    WifiPortProbe {
+                        rp_49152: false,
+                        lockdown_62078: true,
+                    }
+                } else {
+                    WifiPortProbe {
+                        rp_49152: true,
+                        lockdown_62078: false,
+                    }
+                }
+            }
+        },
+    )
+    .await
+    .expect("must return live RemotePairing candidate");
+
+    assert_eq!(probed, vec![(ep_lockdown_only, 51234), (ep_rp_live, 51234)]);
+    assert_eq!(found.0, ep_rp_live);
+    assert!(found.1.rp_49152);
+
+    // When only 62078 is open across all candidates, retain the 62078 fallback.
+    let fallback = IosBackend::probe_candidates_with(
+        &[ep_lockdown_only],
+        51234,
+        deadline,
+        |_, _| async {
+            WifiPortProbe {
+                rp_49152: false,
+                lockdown_62078: true,
+            }
+        },
+    )
+    .await
+    .expect("must keep 62078 fallback when no RP port is open");
+    assert_eq!(fallback.0, ep_lockdown_only);
+    assert!(fallback.1.lockdown_62078);
+    assert!(!fallback.1.rp_49152);
+}
+
+#[test]
+fn wifi_endpoint_failover_only_allows_pre_command_errors() {
+    for pre in [
+        "ios_wifi_rp_connect_timeout",
+        "ios_wifi_rp_connect_failed: reset",
+        "ios_wifi_rp_handshake_timeout",
+        "ios_wifi_rp_handshake_failed: eof",
+        "ios_wifi_rp_verify_timeout",
+        "ios_wifi_rp_tls_psk_failed: bad psk",
+        "ios_wifi_remote_pairing_rejected: unknown",
+        "ios_coredevice_rsd_connect_failed: refused",
+        "ios_coredevice_rsd_handshake_timeout",
+    ] {
+        assert!(
+            is_wifi_pre_command_error(pre),
+            "expected pre-command failover to be allowed for {pre}"
+        );
+    }
+
+    for post in [
+        "ios_coredevice_power_down_failed: pipe",
+        "ios_coredevice_power_up_failed: timeout",
+        "ios_coredevice_power_timeout",
+        "ios_coredevice_home_down_failed: pipe",
+        "ios_coredevice_home_up_failed: eof",
+        "ios_coredevice_indigo_home_timeout",
+        "ios_coredevice_hid_failed",
+        "ios_wda_or_rsd_required: CoreDevice HID service unavailable",
+        "macos_local_network_permission_required: eperm",
+    ] {
+        assert!(
+            !is_wifi_pre_command_error(post),
+            "must NOT fail over and replay after possible command start for {post}"
+        );
+    }
 }

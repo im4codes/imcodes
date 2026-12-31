@@ -60,27 +60,44 @@ impl IosBackend {
             .collect()
     }
 
+    pub(super) async fn probe_candidates_with<F, Fut>(
+        endpoints: &[WifiEndpoint],
+        rp_port: u16,
+        deadline: Instant,
+        mut probe: F,
+    ) -> Option<(WifiEndpoint, WifiPortProbe)>
+    where
+        F: FnMut(WifiEndpoint, u16) -> Fut,
+        Fut: std::future::Future<Output = WifiPortProbe>,
+    {
+        let port = if rp_port == 0 {
+            DEFAULT_REMOTE_PAIRING_PORT
+        } else {
+            rp_port
+        };
+        let mut lockdown_fallback: Option<(WifiEndpoint, WifiPortProbe)> = None;
+        for &ep in endpoints {
+            if deadline.saturating_duration_since(Instant::now()).is_zero() {
+                break;
+            }
+            let ports = probe(ep, port).await;
+            if ports.rp_49152 {
+                return Some((ep, ports));
+            }
+            if ports.lockdown_62078 && lockdown_fallback.is_none() {
+                lockdown_fallback = Some((ep, ports));
+            }
+        }
+        lockdown_fallback
+    }
+
     pub(super) async fn probe_candidates_for_port(
         &self,
         endpoints: &[WifiEndpoint],
         rp_port: u16,
         deadline: Instant,
     ) -> Option<(WifiEndpoint, WifiPortProbe)> {
-        let port = if rp_port == 0 {
-            DEFAULT_REMOTE_PAIRING_PORT
-        } else {
-            rp_port
-        };
-        for &ep in endpoints {
-            if deadline.saturating_duration_since(Instant::now()).is_zero() {
-                return None;
-            }
-            let ports = probe_wifi_ports_with_port(ep, port).await;
-            if ports.any_open() {
-                return Some((ep, ports));
-            }
-        }
-        None
+        Self::probe_candidates_with(endpoints, rp_port, deadline, probe_wifi_ports_with_port).await
     }
 
     pub(super) async fn discover_wifi_endpoint_with_ports(
