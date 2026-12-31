@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -282,11 +283,22 @@ describe('main-process-guard', () => {
 
   it('holds Electron ready until delayed main.js import and synchronous pre-ready setup complete', async (ctx) => {
     const pcAppRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-    const electronBin = path.join(pcAppRoot, 'node_modules', '.bin', process.platform === 'win32' ? 'electron.cmd' : 'electron');
-    if (!existsSync(electronBin)) {
+    const require = createRequire(import.meta.url);
+    let electronBin: string | null = null;
+    try {
+      const resolved: unknown = require('electron');
+      if (typeof resolved === 'string' && resolved.length > 0 && existsSync(resolved)) {
+        electronBin = resolved;
+      }
+    } catch {
+      electronBin = null;
+    }
+    if (!electronBin) {
       ctx.skip();
       return;
     }
+    // Never invoke npm's Windows .cmd/.bat shim via spawn/spawnSync without a shell (CVE-2024-27980 EINVAL).
+    expect(electronBin.toLowerCase()).not.toMatch(/\.(cmd|bat)$/);
 
     const transpile = (relPath: string): string => {
       const source = readFileSync(path.join(pcAppRoot, relPath), 'utf8');
