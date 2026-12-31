@@ -562,3 +562,113 @@ async fn shutdown_rpc_flushes_ack_and_exits_while_stdin_stays_open() {
     drop(stdin);
     assert!(status.success(), "expected exit 0, got {status}");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn queued_lock_then_unlock_during_slow_action_runs_both_configured_actions_in_order() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::process::Command;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cfg_path = tmp.path().join("local-automation.json");
+    std::fs::write(
+        &cfg_path,
+        r#"{
+            "version": 1,
+            "bluetooth": { "enabled": false },
+            "pcLockActions": [{ "type": "notify_session", "messageTemplate": "LOCKED" }],
+            "pcUnlockActions": [{ "type": "notify_session", "messageTemplate": "UNLOCKED" }]
+        }"#,
+    )
+    .expect("write cfg");
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&data_dir).expect("mkdir data");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_imcodes-local-automation"))
+        .args([
+            "serve",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn helper");
+
+    let mut stdin = child.stdin.take().expect("stdin");
+    let stdout = child.stdout.take().expect("stdout");
+    let mut lines = BufReader::new(stdout).lines();
+
+    // Wait for initial state_snapshot so we know starting pcLocked deterministically.
+    let initial_locked = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                if v.get("event").and_then(|x| x.as_str()) == Some("state_snapshot") {
+                    return v.get("pcLocked").and_then(|x| x.as_bool()).unwrap_or(false);
+                }
+            }
+        }
+        false
+    })
+    .await
+    .expect("initial state_snapshot timed out");
+
+    // Block main loop briefly with a slow action, then enqueue two opposite lock notifications.
+    let first = !initial_locked;
+    let second = initial_locked;
+    let batch = format!(
+        "{}\n{}\n{}\n{}\n",
+        r#"{"cmd":"trigger_action_test","id":"slow-1","actions":[{"type":"run_command","command":"/bin/sh","args":["-c","sleep 0.4"],"timeoutSec":5}]}"#,
+        format!(r#"{{"cmd":"notify_pc_lock_state","id":"n-1","locked":{first}}}"#),
+        format!(r#"{{"cmd":"notify_pc_lock_state","id":"n-2","locked":{second}}}"#),
+        r#"{"cmd":"shutdown","id":"sh-2"}"#,
+    );
+    stdin.write_all(batch.as_bytes()).await.expect("write batch");
+    stdin.flush().await.expect("flush batch");
+
+    let mut triggers = Vec::new();
+    let mut saw_shutdown_ack = false;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                match v.get("event").and_then(|x| x.as_str()) {
+                    Some("action_result") => {
+                        if let Some(trig) = v.get("trigger").and_then(|x| x.as_str()) {
+                            if trig == "pc_locked" || trig == "pc_unlocked" {
+                                triggers.push(trig.to_string());
+                            }
+                        }
+                    }
+                    Some("ack")
+                        if v.get("id").and_then(|x| x.as_str()) == Some("sh-2")
+                            && v.get("ok").and_then(|x| x.as_bool()) == Some(true) =>
+                    {
+                        saw_shutdown_ack = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for fifo action results");
+
+    let expected = if first {
+        vec!["pc_locked".to_string(), "pc_unlocked".to_string()]
+    } else {
+        vec!["pc_unlocked".to_string(), "pc_locked".to_string()]
+    };
+    assert_eq!(triggers, expected, "both queued state transitions must fire configured actions in FIFO order");
+    assert!(saw_shutdown_ack);
+
+    let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .expect("helper exit timed out")
+        .expect("wait child");
+    assert!(status.success());
+}

@@ -704,11 +704,11 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                     }
                     RpcCommand::NotifyPcLockState { id, locked } => {
                         let seq = lock_signal_seq.unwrap_or_else(|| keep_awake.current_signal_seq());
-                        let applied = keep_awake.reconcile_observed_lock(locked, seq);
-                        let changed = applied && locked != pc_locked;
-                        if applied {
-                            pc_locked = locked;
-                        }
+                        // Keep-awake tracks only the latest external generation, while observed
+                        // pc_locked transitions and configured actions stay FIFO-ordered.
+                        let _ = keep_awake.reconcile_observed_lock(locked, seq);
+                        let changed = locked != pc_locked;
+                        pc_locked = locked;
                         if changed {
                             let ctx = ActionContext {
                                 trigger: if locked { "pc_locked" } else { "pc_unlocked" }.to_string(),
