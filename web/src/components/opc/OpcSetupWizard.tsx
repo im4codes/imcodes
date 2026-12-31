@@ -501,7 +501,7 @@ export function OpcSetupWizard({
           {effectiveSelectedSkills.length > 0 && (
             <div class="opc-skill-status-card" data-testid="opc-wizard-skill-status">
               <span>
-                {launch.skillInstallState.installing
+                {!launch.skillInstallState.done
                   ? t('opcHub.skills.installing')
                   : t('opcHub.skills.packResult', {
                       installed: launch.skillInstallState.installedCount,
@@ -509,7 +509,7 @@ export function OpcSetupWizard({
                       failed: launch.skillInstallState.failedSkills.length,
                     })}
               </span>
-              {launch.skillInstallState.failedSkills.length > 0 && !launch.skillInstallState.installing && (
+              {launch.skillInstallState.done && launch.skillInstallState.failedSkills.length > 0 && (
                 <button
                   type="button"
                   class="opc-btn opc-btn-ghost opc-btn-xs"

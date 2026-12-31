@@ -671,6 +671,18 @@
   flex: 1 1 200px;
 }
 
+.session-tree-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.session-tree-empty .session-tree-header-actions {
+  margin-left: 0;
+  justify-content: center;
+}
+
 .session-tree-org-btn.is-opc-hub {
   border-color: rgba(56, 189, 248, 0.45);
   color: #bae6fd;
@@ -691,6 +703,23 @@
   .opc-hub-dialog {
     max-height: 94vh;
     border-radius: 12px;
+  }
+  .opc-hub-header {
+    flex-wrap: wrap;
+    gap: 8px 10px;
+    padding: 12px 14px;
+  }
+  .opc-hub-title-group {
+    flex: 1 1 100%;
+  }
+  .opc-hub-title {
+    font-size: 16px;
+    white-space: nowrap;
+  }
+  .opc-hub-header-actions {
+    width: 100%;
+    justify-content: flex-end;
+    gap: 6px;
   }
   .opc-blueprint-grid,
   .opc-dept-grid,

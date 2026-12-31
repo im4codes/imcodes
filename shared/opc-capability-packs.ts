@@ -612,7 +612,7 @@ const DEPARTMENT_KEYWORD_RULES: readonly DepartmentKeywordRule[] = [
     mcps: ['notion-kb', 'google-workspace'],
   },
   {
-    keywords: ['研发', '开发', '工程', '产品', '技术', '测试', '质检', '自动化', '浏览器', '爬虫', 'engineering', 'dev', 'software', 'product', 'qa', 'test', 'testing', 'automation', 'browser', 'playwright', 'github', 'saas', 'code'],
+    keywords: ['研发', '软件开发', '应用开发', '系统开发', '后端开发', '前端开发', '全栈开发', '代码开发', '程序开发', '工程', '产品', '技术', '测试', '质检', '自动化', '浏览器', '爬虫', 'engineering', 'dev', 'software', 'product', 'qa', 'test', 'testing', 'automation', 'browser', 'playwright', 'github', 'saas', 'code'],
     skills: ['brainstorming', 'writing-plans', 'frontend-design', 'playwright-cli', 'agent-browser'],
     mcps: ['github', 'playwright'],
   },
@@ -661,6 +661,7 @@ export function recommendOpcCapabilitiesForDepartment(input: {
   blueprintId?: string;
   departmentName?: string;
   duty?: string;
+  packOnlyWhenMatched?: boolean;
 }): OpcCapabilityBundle {
   const haystack = `${input.departmentName ?? ''} ${input.duty ?? ''}`.trim().toLowerCase();
   if (!haystack) {
@@ -723,9 +724,14 @@ export function recommendOpcCapabilitiesForDepartment(input: {
     }
   }
 
+  const packOnly = input.packOnlyWhenMatched === true;
   return {
-    skills: [...preferredSkills, ...otherSkills],
-    mcps: [...preferredMcps, ...otherMcps],
+    skills: packOnly && preferredSkills.length > 0
+      ? preferredSkills
+      : [...preferredSkills, ...otherSkills],
+    mcps: packOnly && preferredMcps.length > 0
+      ? preferredMcps
+      : [...preferredMcps, ...otherMcps],
   };
 }
 

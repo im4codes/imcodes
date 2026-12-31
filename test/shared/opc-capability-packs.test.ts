@@ -184,6 +184,47 @@ describe('opc-capability-packs', () => {
     });
     expect(video.skills.map((s) => s.id)).toEqual(expect.arrayContaining(['remotion-captions', 'social-content']));
     expect(video.mcps.map((m) => m.id)).toContain('ffmpeg-video');
+
+    // Bare '开发' must NOT match '开发信' in foreign trade departments.
+    const coldOutreach = recommendOpcCapabilitiesForDepartment({
+      blueprintId: 'foreign_trade_soho',
+      departmentName: '海外获客与开发信部',
+      duty: '开发信撰写、询盘回复与跟单',
+    });
+    for (const engSkill of ['brainstorming', 'writing-plans', 'frontend-design', 'playwright-cli']) {
+      expect(coldOutreach.skills.map((s) => s.id)).not.toContain(engSkill);
+    }
+    expect(coldOutreach.skills.map((s) => s.id)).toEqual(expect.arrayContaining(['gws-gmail', 'cold-email', 'email-sequence']));
+
+    // Explicit Chinese software-development terms still match engineering skills.
+    const softwareEng = recommendOpcCapabilitiesForDepartment({
+      departmentName: '软件开发部',
+      duty: '负责前端开发与自动化测试',
+    });
+    expect(softwareEng.skills.map((s) => s.id)).toEqual(expect.arrayContaining(['brainstorming', 'writing-plans', 'frontend-design', 'playwright-cli']));
+
+    // packOnlyWhenMatched scopes matched departments strictly to the active industry pack.
+    const foreignTradePackSkillIds = new Set(getOpcCapabilityPack('foreign_trade_soho').skills.map((s) => s.id));
+    const foreignTradePackMcpIds = new Set(getOpcCapabilityPack('foreign_trade_soho').mcps.map((m) => m.id));
+    const scopedOutreach = recommendOpcCapabilitiesForDepartment({
+      blueprintId: 'foreign_trade_soho',
+      departmentName: '海外获客与开发信部',
+      duty: '负责外贸开发信、邮件跟进与客户报价',
+      packOnlyWhenMatched: true,
+    });
+    expect(scopedOutreach.skills.length).toBeGreaterThan(0);
+    expect(scopedOutreach.skills.every((s) => foreignTradePackSkillIds.has(s.id))).toBe(true);
+    expect(scopedOutreach.mcps.every((m) => foreignTradePackMcpIds.has(m.id))).toBe(true);
+
+    // Custom out-of-pack department still falls back to cross-pack recommendations.
+    const customVideo = recommendOpcCapabilitiesForDepartment({
+      blueprintId: 'foreign_trade_soho',
+      departmentName: '短视频拍摄部',
+      duty: '拍摄剪辑字幕',
+      packOnlyWhenMatched: true,
+    });
+    expect(customVideo.skills.map((s) => s.id)).toEqual(expect.arrayContaining(['hyperframes', 'remotion-captions']));
+    expect(customVideo.mcps.map((m) => m.id)).toContain('ffmpeg-video');
   });
 
   it('reuses groupAgentSkillSelectionsBySource and matches installed skills/MCPs without false positives', () => {

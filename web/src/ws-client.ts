@@ -3792,7 +3792,7 @@ export class WsClient {
       }
       handleOrgUnitsWsChanged(msg, {
         relayOrigin: null,
-        accountUserId: this.getAccountUserId(),
+        accountUserId: this.getAccountUserId() ?? undefined,
       });
       return;
     }
@@ -3802,7 +3802,7 @@ export class WsClient {
       }
       handleOrgDispatchesWsUpdated(msg, {
         relayOrigin: null,
-        accountUserId: this.getAccountUserId(),
+        accountUserId: this.getAccountUserId() ?? undefined,
       });
       return;
     }

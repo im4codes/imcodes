@@ -491,8 +491,10 @@ export function OpcCompanyDashboard({
               : null;
             const advisorCount = councilCfg?.slots?.length ?? 0;
             const recBundle = recommendOpcCapabilitiesForDepartment({
+              blueprintId: activeBlueprintId,
               departmentName: unit.name,
               duty: unit.identityContent,
+              packOnlyWhenMatched: activeBlueprintId !== OPC_CAPABILITY_BLUEPRINT_IDS.BLANK_CUSTOM,
             });
             const unitSkillServerId = boundServerId || selectedServerId?.trim() || '';
             const unitInstalledSkills = unitSkillServerId ? (skillsByServer[unitSkillServerId] ?? []) : [];
@@ -774,8 +776,10 @@ export function OpcCompanyDashboard({
         const equipInstalledSkills = equipServerId ? (skillsByServer[equipServerId] ?? []) : [];
         return (
           <EquipDepartmentSkillsModal
-            key={`${equippingUnit.id}:${equipServerId ?? ''}`}
+            key={`${equippingUnit.id}:${equipServerId ?? ''}:${activeBlueprintId}`}
             unit={equippingUnit}
+            blueprintId={activeBlueprintId}
+            packOnlyWhenMatched={activeBlueprintId !== OPC_CAPABILITY_BLUEPRINT_IDS.BLANK_CUSTOM}
             serverId={equipServerId}
             installedSkills={equipInstalledSkills}
             onInstalled={() => { void refreshSkillsForServer(equipServerId); }}

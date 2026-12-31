@@ -32103,15 +32103,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         />
       )}
 
-      <OrgUnitsModalsHost
-        accountUserId={auth?.userId ?? null}
-        selectedServerId={selectedServerId}
-        servers={servers}
-        sessions={sessions}
-        ws={boundRenderWs}
-        getServerWs={(serverId) => getCurrentBoundWs(serverId)}
-      />
-
       {shareDialogTarget && (
         <ShareSessionDialog
           target={shareDialogTarget}
@@ -32987,6 +32978,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         </div>
       )}
     </div>
+    <OrgUnitsModalsHost
+      accountUserId={auth?.userId ?? null}
+      selectedServerId={selectedServerId}
+      servers={servers}
+      sessions={sessions}
+      ws={boundRenderWs}
+      getServerWs={(serverId) => getCurrentBoundWs(serverId)}
+    />
     </AskQuestionDismissContext.Provider>
     </NodeGroupsNavContext.Provider>
     </ChatMachinePresenceProvider>

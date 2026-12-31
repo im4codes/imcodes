@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import { AGENT_SKILLS_ACTION, type AgentSkillEntry } from '@shared/agent-skills.js';
 import {
@@ -17,6 +17,24 @@ import { applyOrgUnitsSnapshot } from '../../stores/org-units-store.js';
 import { runAgentSkills } from '../../api/agent-skills.js';
 import { AdvisoryCouncilSettingsSection } from '../AdvisoryCouncilSettingsSection.js';
 
+function useTopmostOverlayEscape(
+  overlayRef: { current: HTMLDivElement | null },
+  onClose: () => void,
+): void {
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      const overlays = document.querySelectorAll('.dialog-overlay');
+      if (overlays.length > 0 && overlays[overlays.length - 1] !== overlayRef.current) return;
+      e.preventDefault();
+      e.stopPropagation();
+      onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose, overlayRef]);
+}
+
 export interface EditDepartmentModalProps {
   unit: OrgUnitRecord;
   accountUserId?: string | null;
@@ -29,6 +47,8 @@ export function EditDepartmentModal({ unit, accountUserId, onClose }: EditDepart
   const [identity, setIdentity] = useState(unit.identityContent);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+  const overlayRef = useRef<HTMLDivElement | null>(null);
+  useTopmostOverlayEscape(overlayRef, onClose);
 
   const handleSave = async () => {
     const err = orgUnitNameError(name);
@@ -53,7 +73,7 @@ export function EditDepartmentModal({ unit, accountUserId, onClose }: EditDepart
   };
 
   return (
-    <div class="opc-inline-backdrop" role="dialog" aria-modal="true" data-testid="opc-edit-dept-modal" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+    <div ref={overlayRef} class="dialog-overlay opc-inline-backdrop" role="dialog" aria-modal="true" data-testid="opc-edit-dept-modal" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <div class="opc-inline-dialog">
         <div class="opc-inline-head">
           <h3>{t('opcHub.modals.editDeptTitle')}</h3>
@@ -91,6 +111,8 @@ export function AddDepartmentModal({ parentId, accountUserId, onClose }: AddDepa
   const [identity, setIdentity] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+  const overlayRef = useRef<HTMLDivElement | null>(null);
+  useTopmostOverlayEscape(overlayRef, onClose);
 
   const handleCreate = async () => {
     const err = orgUnitNameError(name);
@@ -117,7 +139,7 @@ export function AddDepartmentModal({ parentId, accountUserId, onClose }: AddDepa
   };
 
   return (
-    <div class="opc-inline-backdrop" role="dialog" aria-modal="true" data-testid="opc-add-dept-modal" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+    <div ref={overlayRef} class="dialog-overlay opc-inline-backdrop" role="dialog" aria-modal="true" data-testid="opc-add-dept-modal" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <div class="opc-inline-dialog">
         <div class="opc-inline-head">
           <h3>{t('opcHub.modals.addDeptTitle')}</h3>
@@ -145,6 +167,8 @@ export function AddDepartmentModal({ parentId, accountUserId, onClose }: AddDepa
 
 export interface EquipDepartmentSkillsModalProps {
   unit: OrgUnitRecord;
+  blueprintId?: string;
+  packOnlyWhenMatched?: boolean;
   serverId?: string;
   installedSkills: readonly AgentSkillEntry[];
   onInstalled: () => void;
@@ -153,15 +177,21 @@ export interface EquipDepartmentSkillsModalProps {
 
 export function EquipDepartmentSkillsModal({
   unit,
+  blueprintId,
+  packOnlyWhenMatched = false,
   serverId,
   installedSkills,
   onInstalled,
   onClose,
 }: EquipDepartmentSkillsModalProps) {
   const { t } = useTranslation();
+  const overlayRef = useRef<HTMLDivElement | null>(null);
+  useTopmostOverlayEscape(overlayRef, onClose);
   const bundle = recommendOpcCapabilitiesForDepartment({
+    blueprintId,
     departmentName: unit.name,
     duty: unit.identityContent,
+    packOnlyWhenMatched,
   });
   const [selectedIds, setSelectedIds] = useState<Set<string>>(
     () => new Set(bundle.skills.filter((s) => !isOpcSkillInstalled(s, installedSkills)).map((s) => s.id)),
@@ -219,7 +249,7 @@ export function EquipDepartmentSkillsModal({
   };
 
   return (
-    <div class="opc-inline-backdrop" role="dialog" aria-modal="true" data-testid="opc-equip-skills-modal" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+    <div ref={overlayRef} class="dialog-overlay opc-inline-backdrop" role="dialog" aria-modal="true" data-testid="opc-equip-skills-modal" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <div class="opc-inline-dialog">
         <div class="opc-inline-head">
           <h3>{t('opcHub.modals.equipSkillsTitle', { name: unit.name })}</h3>
@@ -272,8 +302,10 @@ export interface DepartmentCouncilModalProps {
 
 export function DepartmentCouncilModal({ unit, onClose }: DepartmentCouncilModalProps) {
   const { t } = useTranslation();
+  const overlayRef = useRef<HTMLDivElement | null>(null);
+  useTopmostOverlayEscape(overlayRef, onClose);
   return (
-    <div class="opc-inline-backdrop" role="dialog" aria-modal="true" data-testid="opc-council-modal" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+    <div ref={overlayRef} class="dialog-overlay opc-inline-backdrop" role="dialog" aria-modal="true" data-testid="opc-council-modal" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <div class="opc-inline-dialog opc-inline-dialog--wide">
         <div class="opc-inline-head">
           <h3>{t('opcHub.modals.councilTitle', { name: unit.name })}</h3>
