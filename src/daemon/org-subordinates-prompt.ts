@@ -9,6 +9,8 @@
  *   - Contains strictly static fields (`name | duty | unitId | head coordinate or unstarted`)
  *     — ZERO dynamic online/busy/version fields so routine runtime churn never invalidates
  *     the CEO / division head prompt prefix cache.
+ *   - NEVER truncates `unit.id` or `headServerId:headSessionKey` coordinates, and ALWAYS keeps
+ *     a non-empty static duty for every displayed subordinate.
  *   - Deterministically sorted, capped at `ORG_SUBORDINATES_MAX_ITEMS` (12), and strictly
  *     bounded to `<= ORG_SUBORDINATES_MAX_BYTES` (2,048 UTF-8 bytes) by dropping whole lines
  *     and reserving budget for the delegation contract, omitted counter, and closing tag.
@@ -43,6 +45,7 @@ const DELEGATION_CONTRACT_LINES = [
 
 const OPEN_TAG_PREFIX = '<org_subordinates';
 const CLOSE_TAG = '</org_subordinates>';
+const MIN_DUTY_MAX_CHARS = 12;
 
 function truncateCodePoints(raw: string, maxChars: number): string {
   if (maxChars <= 0) return '';
@@ -84,23 +87,17 @@ function formatSubordinateLine(
   opts: {
     nameMaxChars: number;
     dutyMaxChars: number;
-    headMaxChars: number;
     includeSource: boolean;
   },
 ): string {
   const { unit, sourceHead } = entry;
   const name = escapeXmlText(truncateCodePoints(unit.name.trim(), opts.nameMaxChars));
-  const dutyRaw = opts.dutyMaxChars > 0
-    ? (summarizeOrgUnitDuty(unit.identityContent, opts.dutyMaxChars) || 'general')
-    : '';
+  // Always keep a non-empty static duty and verbatim unitId & head coordinates.
+  const duty = escapeXmlText(summarizeOrgUnitDuty(unit.identityContent, opts.dutyMaxChars) || 'general');
   const headRaw = unit.headServerId?.trim() && unit.headSessionKey?.trim()
     ? `${unit.headServerId.trim()}:${unit.headSessionKey.trim()}`
     : 'unstarted';
-  const head = escapeXmlText(truncateCodePoints(headRaw, opts.headMaxChars));
-  const parts = [name];
-  if (dutyRaw) parts.push(escapeXmlText(dutyRaw));
-  parts.push(escapeXmlText(truncateCodePoints(unit.id, 64)));
-  parts.push(head);
+  const parts = [name, duty, escapeXmlText(unit.id), escapeXmlText(headRaw)];
   if (opts.includeSource) {
     parts.push(`via:${escapeXmlText(truncateCodePoints(sourceHead.name.trim(), 20))}`);
   }
@@ -109,15 +106,12 @@ function formatSubordinateLine(
 
 function buildOpenTag(activeHeads: readonly OrgUnitRecord[]): string {
   const primary = activeHeads[0]!;
-  const headIdAttr = `headUnitId="${escapeOrgUnitXmlAttr(truncateCodePoints(primary.id, 64))}"`;
+  const headIdAttr = `headUnitId="${escapeOrgUnitXmlAttr(primary.id)}"`;
   const headNameAttr = `headUnitName="${escapeOrgUnitXmlAttr(truncateCodePoints(primary.name.trim(), 48))}"`;
   if (activeHeads.length === 1) {
     return `${OPEN_TAG_PREFIX} ${headIdAttr} ${headNameAttr}>`;
   }
-  const idsCsv = activeHeads
-    .map((h) => truncateCodePoints(h.id, 64))
-    .join(',')
-    .slice(0, 160);
+  const idsCsv = activeHeads.map((h) => h.id).join(',');
   return `${OPEN_TAG_PREFIX} ${headIdAttr} ${headNameAttr} headUnitIds="${escapeOrgUnitXmlAttr(idsCsv)}">`;
 }
 
@@ -188,14 +182,12 @@ export function buildOrgSubordinatesSection(
   let selected = allEntries.slice(0, initialCount);
   let dutyMaxChars = ORG_SUBORDINATE_DUTY_MAX_CHARS;
   let nameMaxChars = 32;
-  let headMaxChars = 128;
 
   const tryRender = () => renderEnvelope(
     openTag,
     selected.map((entry) => formatSubordinateLine(entry, {
       nameMaxChars,
       dutyMaxChars,
-      headMaxChars,
       includeSource,
     })),
     allEntries.length - selected.length,
@@ -203,20 +195,19 @@ export function buildOrgSubordinatesSection(
 
   let content = tryRender();
 
-  // Phase 1: shrink duty summaries while keeping selected entries intact.
-  while (byteLen(content) > ORG_SUBORDINATES_MAX_BYTES && dutyMaxChars > 0) {
-    dutyMaxChars = dutyMaxChars <= 8 ? 0 : Math.max(8, dutyMaxChars - 8);
+  // Phase 1: shrink duty summaries gently down to MIN_DUTY_MAX_CHARS (never drop duties to empty).
+  while (byteLen(content) > ORG_SUBORDINATES_MAX_BYTES && dutyMaxChars > MIN_DUTY_MAX_CHARS) {
+    dutyMaxChars = Math.max(MIN_DUTY_MAX_CHARS, dutyMaxChars - 8);
     content = tryRender();
   }
 
-  // Phase 2: compact overly long unit names / head coordinates before dropping whole lines.
-  while (byteLen(content) > ORG_SUBORDINATES_MAX_BYTES && (nameMaxChars > 16 || headMaxChars > 48)) {
+  // Phase 2: trim overly long display names while keeping unitId and head coordinates verbatim.
+  while (byteLen(content) > ORG_SUBORDINATES_MAX_BYTES && nameMaxChars > 16) {
     nameMaxChars = Math.max(16, nameMaxChars - 8);
-    headMaxChars = Math.max(48, headMaxChars - 32);
     content = tryRender();
   }
 
-  // Phase 3: drop trailing WHOLE lines (never slicing contract or closing tag).
+  // Phase 3: drop trailing WHOLE lines (never slicing contract, closing tag, duties, or coordinates).
   while (byteLen(content) > ORG_SUBORDINATES_MAX_BYTES && selected.length > 0) {
     selected = selected.slice(0, selected.length - 1);
     content = tryRender();

@@ -12,7 +12,10 @@ import {
 } from '../../src/daemon/org-subordinates-prompt.js';
 import { isLocalOrgHeadToSubordinateHead } from '../../src/daemon/session-identity-resolver.js';
 import * as sessionStore from '../../src/store/session-store.js';
-import { resolveTarget } from '../../src/daemon/hook-server.js';
+import { resolveTarget, handleStop } from '../../src/daemon/hook-server.js';
+import * as hookCred from '../../src/daemon/hook-session-credential.js';
+import * as commandHandler from '../../src/daemon/command-handler.js';
+import { HOOK_SESSION_CREDENTIAL_HEADER } from '../../shared/hook-session-credential.js';
 import { dispatchSendMessage } from '../../src/daemon/send-tool.js';
 import {
   closeOrgUnitsLocalStoreForTests,
@@ -351,6 +354,7 @@ describe('org-subordinates-prompt & prefix-cache invariants', () => {
     const spy = vi.spyOn(sessionStore, 'listSessions').mockReturnValue([ceoSession, engSession]);
     try {
       const allowed = resolveTarget('deck_ceo_brain', 'deck_eng_brain', ceoSession, {
+        allowOrgSubordinateDelegation: true,
         isOrgSubordinateTarget: (from, to) => from === 'deck_ceo_brain' && to === 'deck_eng_brain',
       });
       expect(allowed.ok).toBe(true);
@@ -360,13 +364,122 @@ describe('org-subordinates-prompt & prefix-cache invariants', () => {
         expect(allowed.targets.map((t) => t.name)).toEqual(['deck_eng_brain']);
       }
 
+      // Default (opt-in flag omitted, e.g. /stop) must NOT bypass cross-project rejection.
+      const defaultDenied = resolveTarget('deck_ceo_brain', 'deck_eng_brain', ceoSession, {
+        isOrgSubordinateTarget: (from, to) => from === 'deck_ceo_brain' && to === 'deck_eng_brain',
+      });
+      expect(defaultDenied.ok).toBe(false);
+
       // Non-subordinate cross-project target without --force still rejected.
       const denied = resolveTarget('deck_ceo_brain', 'deck_eng_brain', ceoSession, {
+        allowOrgSubordinateDelegation: true,
         isOrgSubordinateTarget: () => false,
       });
       expect(denied.ok).toBe(false);
     } finally {
       spy.mockRestore();
+    }
+  });
+
+  it('rejects cross-project /stop via handleStop even for a direct org subordinate head and allows same-project stop', async () => {
+    const tmpRoot = mkdtempSync(path.join(tmpdir(), 'imcodes-org-stop-'));
+    const prevHome = process.env.IMCODES_HOME;
+    process.env.IMCODES_HOME = tmpRoot;
+    closeOrgUnitsLocalStoreForTests();
+    const ceoSession = {
+      name: 'deck_ceo_brain',
+      projectName: 'ceo',
+      role: 'brain' as const,
+      agentType: 'claude-code-sdk' as const,
+      projectDir: tmpRoot,
+      state: 'idle' as const,
+      restarts: 0,
+      restartTimestamps: [],
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    const engSession = { ...ceoSession, name: 'deck_eng_brain', projectName: 'eng' };
+    const peerSameProj = { ...ceoSession, name: 'deck_ceo_w1', projectName: 'ceo', role: 'w1' as const, parentSession: 'deck_ceo_brain' };
+    const all = [ceoSession, engSession, peerSameProj];
+    const spy = vi.spyOn(sessionStore, 'listSessions').mockReturnValue(all);
+    const getSpy = vi.spyOn(sessionStore, 'getSession').mockImplementation((name) => all.find((s) => s.name === name));
+    const credSpy = vi.spyOn(hookCred, 'getEffectiveHookCredential').mockReturnValue('test-hook-cred');
+    const matchSpy = vi.spyOn(hookCred, 'hookCredentialMatches').mockImplementation((name, headers) => (
+      name === 'deck_ceo_brain' && headers[HOOK_SESSION_CREDENTIAL_HEADER] === 'test-hook-cred'
+    ));
+    const stopSpy = vi.spyOn(commandHandler, 'stopSessionNow').mockReturnValue(true);
+    try {
+      replaceLocalOrgUnitsSnapshot({
+        userId: 'u_owner',
+        serverId: 'srv_local',
+        version: 1,
+        updatedAt: 1000,
+        bindings: [],
+        units: [
+          makeUnit({ id: 'u_ceo', name: 'CEO', kind: 'group', headServerId: 'srv_local', headSessionKey: 'deck_ceo_brain' }),
+          makeUnit({ id: 'u_eng', name: 'Eng', parentId: 'u_ceo', headServerId: 'srv_local', headSessionKey: 'deck_eng_brain' }),
+        ],
+      }, { serverId: 'srv_local' });
+
+      const headers = { [HOOK_SESSION_CREDENTIAL_HEADER]: 'test-hook-cred' };
+      const crossStop = await handleStop({ from: 'deck_ceo_brain', to: 'deck_eng_brain' }, headers);
+      expect(crossStop.status).toBe(404);
+      expect(crossStop.body.ok).toBe(false);
+      expect(stopSpy).not.toHaveBeenCalled();
+
+      const sameProjStop = await handleStop({ from: 'deck_ceo_brain', to: 'deck_ceo_w1' }, headers);
+      expect(sameProjStop.status).toBe(200);
+      expect(sameProjStop.body.ok).toBe(true);
+      expect(stopSpy).toHaveBeenCalledTimes(1);
+      expect(stopSpy).toHaveBeenCalledWith('deck_ceo_w1');
+    } finally {
+      stopSpy.mockRestore();
+      matchSpy.mockRestore();
+      credSpy.mockRestore();
+      getSpy.mockRestore();
+      spy.mockRestore();
+      closeOrgUnitsLocalStoreForTests();
+      if (prevHome === undefined) delete process.env.IMCODES_HOME;
+      else process.env.IMCODES_HOME = prevHome;
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps full verbatim coordinates and non-empty duties for every displayed department in a normal 12-department org', () => {
+    const ceo = makeUnit({
+      id: 'u_ceo',
+      name: 'CEO Office',
+      kind: 'group',
+      headServerId: '6f380811d06730a7d21cba1c876185ac',
+      headSessionKey: 'deck_ceo_brain',
+    });
+    const children = Array.from({ length: 12 }, (_, idx) => makeUnit({
+      id: `u_dept_${idx}`,
+      name: `Department ${idx}`,
+      parentId: 'u_ceo',
+      sortOrder: idx,
+      headServerId: '6f380811d06730a7d21cba1c876185ac',
+      headSessionKey: `deck_department_${idx}_head_session`,
+      identityContent: `Duty ${idx} workflows, quality checks, and deliveries.`,
+    }));
+    const sec = buildOrgSubordinatesSection({
+      userId: 'u_owner',
+      serverId: '6f380811d06730a7d21cba1c876185ac',
+      version: 1,
+      updatedAt: 1000,
+      bindings: [],
+      units: [ceo, ...children],
+    }, { serverId: '6f380811d06730a7d21cba1c876185ac', sessionName: 'deck_ceo_brain' });
+
+    expect(sec).not.toBeNull();
+    expect(Buffer.byteLength(sec!.content, 'utf8')).toBeLessThanOrEqual(ORG_SUBORDINATES_MAX_BYTES);
+    expect(sec!.subordinateCount).toBeGreaterThanOrEqual(1);
+    expect(sec!.subordinateCount + sec!.truncatedCount).toBe(12);
+    expect(sec!.content.trimEnd().endsWith('</org_subordinates>')).toBe(true);
+    for (let i = 0; i < sec!.subordinateCount; i++) {
+      expect(sec!.content).toContain(`u_dept_${i}`);
+      expect(sec!.content).toContain(`6f380811d06730a7d21cba1c876185ac:deck_department_${i}_head_session`);
+      expect(sec!.content).toContain(`Duty ${i}`);
     }
   });
 });

@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
   ORG_DISPATCH_DERIVED_BADGE,
+  ORG_DISPATCH_MAX_ID_CHARS,
   ORG_DISPATCH_STATUS,
+  buildOrgDispatchDeliveryKey,
   deriveOrgDispatchDisplayState,
   formatOrgDispatchEnvelope,
   isOrgDispatchStatus,
@@ -88,5 +90,31 @@ describe('shared/org-dispatches', () => {
     });
     expect(parseOrgDispatchEnvelope('regular message without envelope')).toBeNull();
     expect(parseOrgDispatchEnvelope('<!-- IMCODES_ORG_DISPATCH_START {bad json IMCODES_ORG_DISPATCH_END -->')).toBeNull();
+
+    // Preserve exact internal whitespace in valid IDs (e.g. "release  42").
+    const spaced = formatOrgDispatchEnvelope({
+      orgDispatchId: 'release  42',
+      fromUnitId: 'unit  ceo',
+      toUnitId: 'unit  eng',
+      title: 'Roll out  patch',
+      replyTo: 'deck_ceo  1',
+    });
+    expect(parseOrgDispatchEnvelope(spaced)).toEqual({
+      orgDispatchId: 'release  42',
+      fromUnitId: 'unit  ceo',
+      toUnitId: 'unit  eng',
+      title: 'Roll out patch',
+      replyTo: 'deck_ceo  1',
+    });
+
+    // Fixed-length collision-free delivery keys for max-length 128-char IDs.
+    const longId = 'a'.repeat(ORG_DISPATCH_MAX_ID_CHARS);
+    const k1 = buildOrgDispatchDeliveryKey(longId, 'u_dept_1');
+    const k2 = buildOrgDispatchDeliveryKey(longId, 'u_dept_2');
+    expect(k1).not.toBe(k2);
+    expect(k1.length).toBeLessThanOrEqual(ORG_DISPATCH_MAX_ID_CHARS);
+    expect(k2.length).toBeLessThanOrEqual(ORG_DISPATCH_MAX_ID_CHARS);
+    // Unambiguous length-prefixed encoding prevents delimiter shift collisions.
+    expect(buildOrgDispatchDeliveryKey('a|b', 'c')).not.toBe(buildOrgDispatchDeliveryKey('a', 'b|c'));
   });
 });

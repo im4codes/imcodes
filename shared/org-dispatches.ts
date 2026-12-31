@@ -1,3 +1,5 @@
+import { sha256HexSync } from './sha256.js';
+
 /**
  * Shared contract for minimal durable cross-department dispatch attribution (`org_dispatches`).
  *
@@ -167,6 +169,15 @@ export function deriveOrgDispatchDisplayState(
   };
 }
 
+function sanitizeEnvelopeId(raw: string | null | undefined, maxChars: number): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  // Preserve exact internal whitespace (e.g. "release  42") so IDs round-trip losslessly.
+  const cleaned = raw.replace(/[\r\n\0]/gu, '').replace(/-->/gu, '').trim();
+  if (!cleaned) return undefined;
+  const chars = [...cleaned];
+  return chars.length <= maxChars ? cleaned : chars.slice(0, maxChars).join('');
+}
+
 function sanitizeEnvelopeField(raw: string | null | undefined, maxChars: number): string | undefined {
   if (typeof raw !== 'string') return undefined;
   const cleaned = raw.replace(/[\r\n\0]+/gu, ' ').replace(/-->/gu, '').replace(/\s{2,}/gu, ' ').trim();
@@ -175,16 +186,25 @@ function sanitizeEnvelopeField(raw: string | null | undefined, maxChars: number)
   return chars.length <= maxChars ? cleaned : chars.slice(0, maxChars).join('');
 }
 
+/**
+ * Build a fixed-length, collision-free idempotency/delivery key for a composite
+ * `(dispatchId, targetUnitId)` pair, strictly bounded under 128 chars.
+ */
+export function buildOrgDispatchDeliveryKey(dispatchId: string, targetUnitId: string): string {
+  const canonical = `${dispatchId.length}:${dispatchId}|${targetUnitId.length}:${targetUnitId}`;
+  return `od_${sha256HexSync(canonical).slice(0, 32)}`;
+}
+
 /** Format a compact, deterministic structured envelope header for inter-department dispatches. */
 export function formatOrgDispatchEnvelope(envelope: OrgDispatchEnvelope): string {
   const payload: Record<string, string> = {
-    orgDispatchId: sanitizeEnvelopeField(envelope.orgDispatchId, ORG_DISPATCH_MAX_ID_CHARS) ?? '',
-    toUnitId: sanitizeEnvelopeField(envelope.toUnitId, ORG_DISPATCH_MAX_ID_CHARS) ?? '',
+    orgDispatchId: sanitizeEnvelopeId(envelope.orgDispatchId, ORG_DISPATCH_MAX_ID_CHARS) ?? '',
+    toUnitId: sanitizeEnvelopeId(envelope.toUnitId, ORG_DISPATCH_MAX_ID_CHARS) ?? '',
     title: sanitizeEnvelopeField(envelope.title, ORG_DISPATCH_MAX_TITLE_CHARS) ?? '',
   };
-  const fromUnitId = sanitizeEnvelopeField(envelope.fromUnitId, ORG_DISPATCH_MAX_ID_CHARS);
+  const fromUnitId = sanitizeEnvelopeId(envelope.fromUnitId, ORG_DISPATCH_MAX_ID_CHARS);
   if (fromUnitId) payload.fromUnitId = fromUnitId;
-  const replyTo = sanitizeEnvelopeField(envelope.replyTo, ORG_DISPATCH_MAX_ID_CHARS);
+  const replyTo = sanitizeEnvelopeId(envelope.replyTo, ORG_DISPATCH_MAX_ID_CHARS);
   if (replyTo) payload.replyTo = replyTo;
   const reportAction = sanitizeEnvelopeField(envelope.reportAction, ORG_DISPATCH_MAX_TITLE_CHARS);
   if (reportAction) payload.reportAction = reportAction;
@@ -208,12 +228,12 @@ export function parseOrgDispatchEnvelope(text: string | null | undefined): OrgDi
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
   const rec = parsed as Record<string, unknown>;
-  const orgDispatchId = sanitizeEnvelopeField(rec.orgDispatchId as string | undefined, ORG_DISPATCH_MAX_ID_CHARS);
-  const toUnitId = sanitizeEnvelopeField(rec.toUnitId as string | undefined, ORG_DISPATCH_MAX_ID_CHARS);
+  const orgDispatchId = sanitizeEnvelopeId(rec.orgDispatchId as string | undefined, ORG_DISPATCH_MAX_ID_CHARS);
+  const toUnitId = sanitizeEnvelopeId(rec.toUnitId as string | undefined, ORG_DISPATCH_MAX_ID_CHARS);
   const title = sanitizeEnvelopeField(rec.title as string | undefined, ORG_DISPATCH_MAX_TITLE_CHARS);
   if (!orgDispatchId || !toUnitId || !title) return null;
-  const fromUnitId = sanitizeEnvelopeField(rec.fromUnitId as string | undefined, ORG_DISPATCH_MAX_ID_CHARS);
-  const replyTo = sanitizeEnvelopeField(rec.replyTo as string | undefined, ORG_DISPATCH_MAX_ID_CHARS);
+  const fromUnitId = sanitizeEnvelopeId(rec.fromUnitId as string | undefined, ORG_DISPATCH_MAX_ID_CHARS);
+  const replyTo = sanitizeEnvelopeId(rec.replyTo as string | undefined, ORG_DISPATCH_MAX_ID_CHARS);
   const reportAction = sanitizeEnvelopeField(rec.reportAction as string | undefined, ORG_DISPATCH_MAX_TITLE_CHARS);
   return {
     orgDispatchId,

@@ -10,6 +10,7 @@ import {
   ORG_DISPATCH_API_PATH,
   ORG_DISPATCH_REPORT_ACTION,
   ORG_DISPATCH_STATUS,
+  buildOrgDispatchDeliveryKey,
   formatOrgDispatchEnvelope,
   isOrgDispatchTerminalStatus,
   validateOptionalOrgDispatchId,
@@ -29,6 +30,23 @@ import {
 import type { OrgUnitsClientOptions } from './org-units-mcp.js';
 
 type ToolResult = Record<string, unknown>;
+
+interface PendingOrSentDelivery {
+  targetServerId?: string;
+  targetSessionKey: string;
+  status: string;
+  expiresAt: number;
+}
+
+const DISPATCH_DELIVERY_STATE_TTL_MS = 10 * 60 * 1_000;
+const inflightDispatchDeliveries = new Map<string, Promise<ToolResult>>();
+const deliveredPendingAckCache = new Map<string, PendingOrSentDelivery>();
+
+function pruneDeliveryCache(now: number): void {
+  for (const [k, v] of deliveredPendingAckCache) {
+    if (v.expiresAt <= now) deliveredPendingAckCache.delete(k);
+  }
+}
 
 async function loadBoundEndpoint() {
   try {
@@ -158,13 +176,92 @@ function buildDispatchDeliveryMessage(params: {
   title: string;
   summary?: string;
 }): string {
-  const receiptCall = `${ORG_DISPATCH_REPORT_ACTION} with dispatch={ dispatchId: "${params.dispatchId}", targetUnitId: "${params.targetUnitId}", status: "completed", resultSummary: "..." }`;
+  const baseKey = `dispatchId: "${params.dispatchId}", targetUnitId: "${params.targetUnitId}"`;
   return [
     params.envelope,
     `Task: ${params.title}`,
     ...(params.summary ? [`Details: ${params.summary}`] : []),
-    `Receipt: Report completion, blockers, or escalation via ${receiptCall}. Do not re-dispatch on receipts.`,
+    `Receipt (${ORG_DISPATCH_REPORT_ACTION}):`,
+    `- Completed: dispatch={ ${baseKey}, status: "completed", resultSummary: "..." }`,
+    `- Blocked (keep open): dispatch={ ${baseKey}, resultSummary: "Blocked: ..." }`,
+    `- Escalation / decision needed (keep open): dispatch={ ${baseKey}, needsDecision: true, resultSummary: "Decision needed: ..." }`,
+    'Never mark blockers or escalations as completed, and never re-dispatch on receipts.',
   ].join('\n');
+}
+
+function resolvePairedTargetCoords(params: {
+  snapshot: OrgUnitTreeSnapshot | null;
+  targetUnitId: string;
+  argServerId?: string;
+  argSessionKey?: string;
+  rowServerId?: string | null;
+  rowSessionKey?: string | null;
+}): { targetServerId?: string; targetSessionKey?: string } {
+  // When retrying an un-ACKed row and the effective org snapshot knows this unit,
+  // ALWAYS resolve the head as a single atomic pair from the current snapshot
+  // (never mix new serverId with old sessionKey, or deliver to a removed head).
+  if (params.snapshot) {
+    const unit = params.snapshot.units.find((u) => u.id === params.targetUnitId);
+    if (unit) {
+      const s = cleanStr(unit.headServerId);
+      const k = cleanStr(unit.headSessionKey);
+      if (s && k) return { targetServerId: s, targetSessionKey: k };
+      return {};
+    }
+  }
+  if (params.argSessionKey) {
+    return {
+      ...(params.argServerId ? { targetServerId: params.argServerId } : {}),
+      targetSessionKey: params.argSessionKey,
+    };
+  }
+  if (cleanStr(params.rowSessionKey)) {
+    return {
+      ...(cleanStr(params.rowServerId) ? { targetServerId: cleanStr(params.rowServerId) } : {}),
+      targetSessionKey: cleanStr(params.rowSessionKey),
+    };
+  }
+  return {};
+}
+
+async function ackDeliveredDispatch(params: {
+  dispatchId: string;
+  targetUnitId: string;
+  targetServerId?: string;
+  targetSessionKey?: string;
+  envelope: string;
+  deliveryStatus: string;
+  options: OrgUnitsClientOptions;
+  cacheKey: string;
+}): Promise<ToolResult> {
+  const acked = await orgDispatchesHttpRequest(
+    'POST',
+    `${ORG_DISPATCH_API_PATH}/${encodeURIComponent(params.dispatchId)}/delivered`,
+    {
+      targetUnitId: params.targetUnitId,
+      ...(params.targetServerId ? { targetServerId: params.targetServerId } : {}),
+      ...(params.targetSessionKey ? { targetSessionKey: params.targetSessionKey } : {}),
+    },
+    params.options,
+  );
+  if (acked.status !== 'ok') {
+    return {
+      ...acked,
+      dispatchId: params.dispatchId,
+      targetUnitId: params.targetUnitId,
+      envelope: params.envelope,
+      deliveryStatus: 'ack_failed',
+      retryable: true,
+    };
+  }
+  deliveredPendingAckCache.delete(params.cacheKey);
+  return {
+    ...acked,
+    dispatchId: params.dispatchId,
+    targetUnitId: params.targetUnitId,
+    envelope: params.envelope,
+    deliveryStatus: params.deliveryStatus,
+  };
 }
 
 export async function dispatchOrgTask(
@@ -219,8 +316,12 @@ export async function dispatchOrgTask(
 
   const fromServerId = cleanStr(args.fromServerId) ?? currentServerId;
   const fromSessionKey = cleanStr(args.fromSessionKey) ?? callerSession;
-  const targetServerId = cleanStr(args.targetServerId) ?? cleanStr(targetUnit?.headServerId);
-  const targetSessionKey = cleanStr(args.targetSessionKey) ?? cleanStr(targetUnit?.headSessionKey);
+  const initialCoords = resolvePairedTargetCoords({
+    snapshot,
+    targetUnitId,
+    argServerId: cleanStr(args.targetServerId),
+    argSessionKey: cleanStr(args.targetSessionKey),
+  });
   const summary = cleanStr(args.summary) ?? cleanStr(args.identityContent);
   const taskIdRes = validateOptionalOrgDispatchId(args.taskId, 'taskId');
   if (!taskIdRes.ok) {
@@ -231,176 +332,208 @@ export async function dispatchOrgTask(
     };
   }
 
-  const body: Record<string, unknown> = {
-    dispatchId,
-    targetUnitId,
-    title,
-    ...(resolvedFromUnitId ? { fromUnitId: resolvedFromUnitId } : {}),
-    ...(fromServerId ? { fromServerId } : {}),
-    ...(fromSessionKey ? { fromSessionKey } : {}),
-    ...(targetServerId ? { targetServerId } : {}),
-    ...(targetSessionKey ? { targetSessionKey } : {}),
-    ...(summary ? { summary } : {}),
-    ...(taskIdRes.value ? { taskId: taskIdRes.value } : {}),
-  };
-
-  // Step 1: Write-before-deliver into the durable server ledger.
-  const created = await orgDispatchesHttpRequest('POST', ORG_DISPATCH_API_PATH, body, options);
-  if (created.status !== 'ok') return created;
-
-  const dispatch = created.dispatch as OrgDispatchRecord | undefined;
-  const effectiveDispatchId = dispatch?.dispatchId ?? dispatchId;
-  const effectiveTargetUnitId = dispatch?.targetUnitId ?? targetUnitId;
-  const effectiveFromUnitId = dispatch?.fromUnitId ?? resolvedFromUnitId ?? null;
-  const effectiveReplyTo = dispatch?.fromSessionKey ?? fromSessionKey ?? null;
-  const effectiveTitle = dispatch?.title ?? title;
-
-  const envelope = formatOrgDispatchEnvelope({
-    orgDispatchId: effectiveDispatchId,
-    fromUnitId: effectiveFromUnitId,
-    toUnitId: effectiveTargetUnitId,
-    title: effectiveTitle,
-    replyTo: effectiveReplyTo,
-    reportAction: ORG_DISPATCH_REPORT_ACTION,
-  });
-
-  // Step 2: Skip re-delivery if already delivered or already terminal.
-  if (dispatch && (isOrgDispatchTerminalStatus(dispatch.status) || (typeof dispatch.deliveredAt === 'number' && dispatch.deliveredAt > 0))) {
-    return {
-      ...created,
-      dispatchId: effectiveDispatchId,
-      targetUnitId: effectiveTargetUnitId,
-      envelope,
-      deliveryStatus: 'already_delivered',
-    };
+  const deliveryKey = buildOrgDispatchDeliveryKey(dispatchId, targetUnitId);
+  const cacheKey = `${currentServerId ?? ''}\0${deliveryKey}`;
+  const existingInflight = inflightDispatchDeliveries.get(cacheKey);
+  if (existingInflight) {
+    return existingInflight;
   }
 
-  if (options.autoDeliver === false) {
-    return {
-      ...created,
-      dispatchId: effectiveDispatchId,
-      targetUnitId: effectiveTargetUnitId,
-      envelope,
-      deliveryStatus: 'pending_delivery',
-      nextStep: `Send envelope to target head and ACK via ${ORG_DISPATCH_REPORT_ACTION} with dispatch={ dispatchId: "${effectiveDispatchId}", targetUnitId: "${effectiveTargetUnitId}", delivered: true }.`,
+  const run = async (): Promise<ToolResult> => {
+    const body: Record<string, unknown> = {
+      dispatchId,
+      targetUnitId,
+      title,
+      ...(resolvedFromUnitId ? { fromUnitId: resolvedFromUnitId } : {}),
+      ...(fromServerId ? { fromServerId } : {}),
+      ...(fromSessionKey ? { fromSessionKey } : {}),
+      ...(initialCoords.targetServerId ? { targetServerId: initialCoords.targetServerId } : {}),
+      ...(initialCoords.targetSessionKey ? { targetSessionKey: initialCoords.targetSessionKey } : {}),
+      ...(summary ? { summary } : {}),
+      ...(taskIdRes.value ? { taskId: taskIdRes.value } : {}),
     };
-  }
 
-  const effectiveTargetServerId = dispatch?.targetServerId ?? targetServerId;
-  const effectiveTargetSessionKey = dispatch?.targetSessionKey ?? targetSessionKey;
-  if (!effectiveTargetSessionKey) {
-    return {
-      ...created,
-      dispatchId: effectiveDispatchId,
-      targetUnitId: effectiveTargetUnitId,
-      envelope,
-      deliveryStatus: 'pending_target',
-      nextStep: 'Target unit has no active head session; run org_units_manage(action="provision_department") then retry dispatch_task with the same dispatchId.',
-    };
-  }
+    // Step 1: Write-before-deliver into the durable server ledger.
+    const created = await orgDispatchesHttpRequest('POST', ORG_DISPATCH_API_PATH, body, options);
+    if (created.status !== 'ok') return created;
 
-  const isCrossServer = Boolean(
-    effectiveTargetServerId
-    && currentServerId
-    && effectiveTargetServerId !== currentServerId,
-  );
-  const deliveryMessage = buildDispatchDeliveryMessage({
-    envelope,
-    dispatchId: effectiveDispatchId,
-    targetUnitId: effectiveTargetUnitId,
-    title: effectiveTitle,
-    summary: dispatch?.summary ?? summary,
-  });
-  const deliveryIdempotencyKey = `org_dispatch:${effectiveDispatchId}:${effectiveTargetUnitId}`;
+    const dispatch = created.dispatch as OrgDispatchRecord | undefined;
+    const effectiveDispatchId = dispatch?.dispatchId ?? dispatchId;
+    const effectiveTargetUnitId = dispatch?.targetUnitId ?? targetUnitId;
+    const effectiveFromUnitId = dispatch?.fromUnitId ?? resolvedFromUnitId ?? null;
+    const effectiveReplyTo = dispatch?.fromSessionKey ?? fromSessionKey ?? null;
+    const effectiveTitle = dispatch?.title ?? title;
 
-  let deliveryResult: { ok: boolean; status?: string; error?: string };
-  if (isCrossServer) {
-    if (!options.deliverCollabMessage) {
+    const envelope = formatOrgDispatchEnvelope({
+      orgDispatchId: effectiveDispatchId,
+      fromUnitId: effectiveFromUnitId,
+      toUnitId: effectiveTargetUnitId,
+      title: effectiveTitle,
+      replyTo: effectiveReplyTo,
+      reportAction: ORG_DISPATCH_REPORT_ACTION,
+    });
+
+    // Step 2: Skip re-delivery if already ACKed in ledger or already terminal.
+    if (dispatch && (isOrgDispatchTerminalStatus(dispatch.status) || (typeof dispatch.deliveredAt === 'number' && dispatch.deliveredAt > 0))) {
+      deliveredPendingAckCache.delete(cacheKey);
+      return {
+        ...created,
+        dispatchId: effectiveDispatchId,
+        targetUnitId: effectiveTargetUnitId,
+        envelope,
+        deliveryStatus: 'already_delivered',
+      };
+    }
+
+    // If a prior send already succeeded locally and only the ACK failed, retry ACK only!
+    const now = Date.now();
+    pruneDeliveryCache(now);
+    const pendingAck = deliveredPendingAckCache.get(cacheKey);
+    if (pendingAck && pendingAck.expiresAt > now) {
+      return ackDeliveredDispatch({
+        dispatchId: effectiveDispatchId,
+        targetUnitId: effectiveTargetUnitId,
+        targetServerId: pendingAck.targetServerId,
+        targetSessionKey: pendingAck.targetSessionKey,
+        envelope,
+        deliveryStatus: pendingAck.status,
+        options,
+        cacheKey,
+      });
+    }
+
+    if (options.autoDeliver === false) {
       return {
         ...created,
         dispatchId: effectiveDispatchId,
         targetUnitId: effectiveTargetUnitId,
         envelope,
         deliveryStatus: 'pending_delivery',
-        nextStep: `Send envelope via collab_send to ${effectiveTargetServerId}:${effectiveTargetSessionKey} and ACK via ${ORG_DISPATCH_REPORT_ACTION} with delivered=true.`,
+        nextStep: `Send envelope to target head and ACK via ${ORG_DISPATCH_REPORT_ACTION} with dispatch={ dispatchId: "${effectiveDispatchId}", targetUnitId: "${effectiveTargetUnitId}", delivered: true }.`,
       };
     }
-    try {
-      deliveryResult = await options.deliverCollabMessage({
-        targetServer: effectiveTargetServerId!,
-        targetServerId: effectiveTargetServerId!,
-        targetSession: effectiveTargetSessionKey,
-        message: deliveryMessage,
-        idempotencyKey: deliveryIdempotencyKey,
-      });
-    } catch (err) {
-      deliveryResult = { ok: false, error: err instanceof Error ? err.message : String(err) };
-    }
-  } else {
-    if (!options.deliverLocalMessage) {
+
+    // Always resolve current un-ACKed target head as an atomic pair.
+    const liveCoords = resolvePairedTargetCoords({
+      snapshot,
+      targetUnitId: effectiveTargetUnitId,
+      argServerId: cleanStr(args.targetServerId),
+      argSessionKey: cleanStr(args.targetSessionKey),
+      rowServerId: dispatch?.targetServerId,
+      rowSessionKey: dispatch?.targetSessionKey,
+    });
+    const effectiveTargetServerId = liveCoords.targetServerId;
+    const effectiveTargetSessionKey = liveCoords.targetSessionKey;
+    if (!effectiveTargetSessionKey) {
       return {
         ...created,
         dispatchId: effectiveDispatchId,
         targetUnitId: effectiveTargetUnitId,
         envelope,
-        deliveryStatus: 'pending_delivery',
-        nextStep: `Send envelope via send_im_message to ${effectiveTargetSessionKey} and ACK via ${ORG_DISPATCH_REPORT_ACTION} with delivered=true.`,
+        deliveryStatus: 'pending_target',
+        nextStep: 'Target unit has no active head session; run org_units_manage(action="provision_department") then retry dispatch_task with the same dispatchId.',
       };
     }
-    try {
-      deliveryResult = await options.deliverLocalMessage({
-        target: effectiveTargetSessionKey,
-        message: deliveryMessage,
-        idempotencyKey: deliveryIdempotencyKey,
-      });
-    } catch (err) {
-      deliveryResult = { ok: false, error: err instanceof Error ? err.message : String(err) };
+
+    const isCrossServer = Boolean(
+      effectiveTargetServerId
+      && currentServerId
+      && effectiveTargetServerId !== currentServerId,
+    );
+    const deliveryMessage = buildDispatchDeliveryMessage({
+      envelope,
+      dispatchId: effectiveDispatchId,
+      targetUnitId: effectiveTargetUnitId,
+      title: effectiveTitle,
+      summary: dispatch?.summary ?? summary,
+    });
+
+    let deliveryResult: { ok: boolean; status?: string; error?: string };
+    if (isCrossServer) {
+      if (!options.deliverCollabMessage) {
+        return {
+          ...created,
+          dispatchId: effectiveDispatchId,
+          targetUnitId: effectiveTargetUnitId,
+          envelope,
+          deliveryStatus: 'pending_delivery',
+          nextStep: `Send envelope via collab_send to ${effectiveTargetServerId}:${effectiveTargetSessionKey} and ACK via ${ORG_DISPATCH_REPORT_ACTION} with delivered=true.`,
+        };
+      }
+      try {
+        deliveryResult = await options.deliverCollabMessage({
+          targetServer: effectiveTargetServerId!,
+          targetServerId: effectiveTargetServerId!,
+          targetSession: effectiveTargetSessionKey,
+          message: deliveryMessage,
+          idempotencyKey: deliveryKey,
+        });
+      } catch (err) {
+        deliveryResult = { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    } else {
+      if (!options.deliverLocalMessage) {
+        return {
+          ...created,
+          dispatchId: effectiveDispatchId,
+          targetUnitId: effectiveTargetUnitId,
+          envelope,
+          deliveryStatus: 'pending_delivery',
+          nextStep: `Send envelope via send_im_message to ${effectiveTargetSessionKey} and ACK via ${ORG_DISPATCH_REPORT_ACTION} with delivered=true.`,
+        };
+      }
+      try {
+        deliveryResult = await options.deliverLocalMessage({
+          target: effectiveTargetSessionKey,
+          message: deliveryMessage,
+          idempotencyKey: deliveryKey,
+        });
+      } catch (err) {
+        deliveryResult = { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
     }
-  }
 
-  if (!deliveryResult.ok) {
-    return {
-      status: 'error',
-      reason: MCP_ERROR_REASONS.INTERNAL_ERROR,
-      errorCode: 'org_dispatch_delivery_failed',
-      dispatch,
+    if (!deliveryResult.ok) {
+      return {
+        status: 'error',
+        reason: MCP_ERROR_REASONS.INTERNAL_ERROR,
+        errorCode: 'org_dispatch_delivery_failed',
+        dispatch,
+        dispatchId: effectiveDispatchId,
+        targetUnitId: effectiveTargetUnitId,
+        envelope,
+        deliveryStatus: 'failed',
+        retryable: true,
+        message: sanitizeMcpErrorMessage(deliveryResult.error ?? 'dispatch delivery failed'),
+      };
+    }
+
+    // Record successful send before attempting ACK so ACK failures never trigger re-delivery.
+    deliveredPendingAckCache.set(cacheKey, {
+      targetServerId: effectiveTargetServerId,
+      targetSessionKey: effectiveTargetSessionKey,
+      status: deliveryResult.status ?? 'delivered',
+      expiresAt: Date.now() + DISPATCH_DELIVERY_STATE_TTL_MS,
+    });
+
+    // Step 3: ACK confirmed delivery with the actual delivered head coordinates.
+    return ackDeliveredDispatch({
       dispatchId: effectiveDispatchId,
       targetUnitId: effectiveTargetUnitId,
+      targetServerId: effectiveTargetServerId,
+      targetSessionKey: effectiveTargetSessionKey,
       envelope,
-      deliveryStatus: 'failed',
-      retryable: true,
-      message: sanitizeMcpErrorMessage(deliveryResult.error ?? 'dispatch delivery failed'),
-    };
-  }
-
-  // Step 3: ACK confirmed delivery against the full composite key.
-  const acked = await orgDispatchesHttpRequest(
-    'POST',
-    `${ORG_DISPATCH_API_PATH}/${encodeURIComponent(effectiveDispatchId)}/delivered`,
-    {
-      targetUnitId: effectiveTargetUnitId,
-      ...(effectiveTargetServerId ? { targetServerId: effectiveTargetServerId } : {}),
-      ...(effectiveTargetSessionKey ? { targetSessionKey: effectiveTargetSessionKey } : {}),
-    },
-    options,
-  );
-  if (acked.status !== 'ok') {
-    return {
-      ...acked,
-      dispatchId: effectiveDispatchId,
-      targetUnitId: effectiveTargetUnitId,
-      envelope,
-      deliveryStatus: 'ack_failed',
-      retryable: true,
-    };
-  }
-  return {
-    ...acked,
-    dispatchId: effectiveDispatchId,
-    targetUnitId: effectiveTargetUnitId,
-    envelope,
-    deliveryStatus: deliveryResult.status ?? 'delivered',
+      deliveryStatus: deliveryResult.status ?? 'delivered',
+      options,
+      cacheKey,
+    });
   };
+
+  const promise = run().finally(() => {
+    inflightDispatchDeliveries.delete(cacheKey);
+  });
+  inflightDispatchDeliveries.set(cacheKey, promise);
+  return promise;
 }
 
 export async function reportOrgDispatch(

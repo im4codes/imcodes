@@ -559,7 +559,11 @@ export function resolveTarget(
   from: string,
   to: string,
   preResolvedFromRecord?: SessionRecord | null | 'ambiguous',
-  options?: { force?: boolean; isOrgSubordinateTarget?: (fromName: string, toName: string) => boolean },
+  options?: {
+    force?: boolean;
+    allowOrgSubordinateDelegation?: boolean;
+    isOrgSubordinateTarget?: (fromName: string, toName: string) => boolean;
+  },
 ): ResolveResult {
   const allSessions = listSessions();
   const fromRecord = preResolvedFromRecord !== undefined
@@ -623,7 +627,7 @@ export function resolveTarget(
 
     if (resolveEffectiveProjectName(canonicalMatch, allSessions) !== callerProjectName) {
       const restricted = isExecutionClone(canonicalMatch) || !isDiscoverableInterAgentSession(canonicalMatch);
-      if (!restricted) {
+      if (!restricted && options?.allowOrgSubordinateDelegation === true) {
         const orgCheck = options?.isOrgSubordinateTarget;
         let isOrgSubordinate = false;
         if (orgCheck) {
@@ -889,6 +893,25 @@ interface SendRequest {
   enmergacy?: boolean;
   supervision?: { taskId: string; assignmentId: string; auditAttemptId?: string; auditRevision?: string };
   messageId?: SendMessageId;
+  idempotencyKey?: string;
+}
+
+const HOOK_SEND_IDEMPOTENCY_TTL_MS = 10 * 60 * 1_000;
+const HOOK_SEND_IDEMPOTENCY_MAX_ENTRIES = 512;
+const hookSendIdempotencyCache = new Map<
+  string,
+  { expiresAt: number; promise: Promise<{ status: number; body: Record<string, unknown> }> }
+>();
+
+function pruneHookSendIdempotencyCache(now: number): void {
+  for (const [k, v] of hookSendIdempotencyCache) {
+    if (v.expiresAt <= now) hookSendIdempotencyCache.delete(k);
+  }
+  while (hookSendIdempotencyCache.size >= HOOK_SEND_IDEMPOTENCY_MAX_ENTRIES) {
+    const oldest = hookSendIdempotencyCache.keys().next().value;
+    if (oldest === undefined) break;
+    hookSendIdempotencyCache.delete(oldest);
+  }
 }
 
 const SUPERVISION_SEND_BINDING_KEYS = new Set(['taskId', 'assignmentId', 'auditAttemptId', 'auditRevision']);
@@ -909,7 +932,7 @@ function validSupervisionSendBinding(value: unknown): value is NonNullable<SendR
     && (record.auditRevision === undefined || validBoundedString(record.auditRevision));
 }
 
-async function handleSend(
+export async function handleSend(
   body: SendRequest,
   commandMode = false,
   headers: http.IncomingHttpHeaders = {},
@@ -1012,8 +1035,17 @@ async function handleSend(
     return { status: 400, body: { ok: false, error: '--force requires one exact non-supervised target session' } };
   }
 
-  // Resolve target
-  const result = resolveTarget(canonicalFrom, to, resolvedSenderArg, { force: body.force === true });
+  // Resolve target (org-subordinate cross-project exemption applies ONLY to ordinary non-stop sends).
+  const allowOrgSubordinateDelegation = !commandMode
+    && !callbackMode
+    && message.trim() !== '/stop'
+    && body.supervision === undefined
+    && to !== '*'
+    && to !== '--all';
+  const result = resolveTarget(canonicalFrom, to, resolvedSenderArg, {
+    force: body.force === true,
+    allowOrgSubordinateDelegation,
+  });
   if (!result.ok) {
     return { status: 404, body: { ok: false, error: result.error, available: result.available } };
   }
@@ -1076,6 +1108,65 @@ async function handleSend(
     };
   }
 
+  const rawIdempotencyKey = typeof body.idempotencyKey === 'string' ? body.idempotencyKey.trim() : '';
+  const idemCacheKey = rawIdempotencyKey && rawIdempotencyKey.length <= 128 && message.trim() !== '/stop' && result.targets.length === 1
+    ? `${canonicalFrom}\0${result.targets[0]!.name}\0${rawIdempotencyKey}`
+    : '';
+  if (idemCacheKey) {
+    const now = Date.now();
+    const existing = hookSendIdempotencyCache.get(idemCacheKey);
+    if (existing && existing.expiresAt > now) {
+      return existing.promise;
+    }
+    if (existing) hookSendIdempotencyCache.delete(idemCacheKey);
+    pruneHookSendIdempotencyCache(now);
+    const executeSend = async (): Promise<{ status: number; body: Record<string, unknown> }> => {
+      const outcome = await dispatchValidatedHookSend({
+        body,
+        message,
+        commandMode,
+        callbackMode,
+        hasCallbackWebhook,
+        hasCallbackDoc,
+        canonicalFrom,
+        senderRecord,
+        result,
+      });
+      if (outcome.status < 200 || outcome.status >= 300 || outcome.body.ok !== true) {
+        hookSendIdempotencyCache.delete(idemCacheKey);
+      }
+      return outcome;
+    };
+    const promise = executeSend();
+    hookSendIdempotencyCache.set(idemCacheKey, { expiresAt: now + HOOK_SEND_IDEMPOTENCY_TTL_MS, promise });
+    return promise;
+  }
+
+  return dispatchValidatedHookSend({
+    body,
+    message,
+    commandMode,
+    callbackMode,
+    hasCallbackWebhook,
+    hasCallbackDoc,
+    canonicalFrom,
+    senderRecord,
+    result,
+  });
+}
+
+async function dispatchValidatedHookSend(params: {
+  body: SendRequest;
+  message: string;
+  commandMode: boolean;
+  callbackMode: boolean;
+  hasCallbackWebhook: boolean;
+  hasCallbackDoc: boolean;
+  canonicalFrom: string;
+  senderRecord: SessionRecord | null;
+  result: Extract<ResolveResult, { ok: true }>;
+}): Promise<{ status: number; body: Record<string, unknown> }> {
+  const { body, message, commandMode, callbackMode, hasCallbackWebhook, hasCallbackDoc, canonicalFrom, senderRecord, result } = params;
   // Atomically reserve watcher slots BEFORE rate-limit/dispatch awaits so concurrent
   // webhook requests cannot race past MAX_ACTIVE_WATCHERS. Doc-only sends consume zero slots.
   const callbackReservation = hasCallbackWebhook ? reserveSendCallbackSlots(result.targets.length) : null;
@@ -1230,7 +1321,7 @@ interface StopRequest {
  * send_stop MCP tool so a busy session (which would otherwise just queue a
  * message) can be interrupted.
  */
-async function handleStop(
+export async function handleStop(
   body: StopRequest,
   headers: http.IncomingHttpHeaders = {},
 ): Promise<{ status: number; body: Record<string, unknown> }> {

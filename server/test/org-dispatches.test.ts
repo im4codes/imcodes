@@ -415,6 +415,48 @@ describe('server org-dispatches migration, queries, routes & snapshot hook', () 
     expect(finished.resultSummary).toBe('Waiting on owner');
   });
 
+  it('keeps blocker and escalation receipts open (dispatched) so completion can follow cleanly', async () => {
+    const { db } = createInMemoryDispatchDb();
+    await createOrReuseOrgDispatch(db, {
+      userId: 'u_owner',
+      dispatchId: 'od_receipt_flow',
+      targetUnitId: 'u_eng',
+      title: 'Receipt flow',
+      now: 1000,
+    });
+    const blocked = await updateOrgDispatchOutcome(db, {
+      userId: 'u_owner',
+      dispatchId: 'od_receipt_flow',
+      targetUnitId: 'u_eng',
+      resultSummary: 'Blocked: waiting on staging DB',
+      now: 1100,
+    });
+    expect(blocked.status).toBe('dispatched');
+    expect(blocked.needsDecision).toBe(false);
+
+    const escalated = await updateOrgDispatchOutcome(db, {
+      userId: 'u_owner',
+      dispatchId: 'od_receipt_flow',
+      targetUnitId: 'u_eng',
+      needsDecision: true,
+      resultSummary: 'Decision needed: approve schema change',
+      now: 1200,
+    });
+    expect(escalated.status).toBe('dispatched');
+    expect(escalated.needsDecision).toBe(true);
+
+    const completed = await updateOrgDispatchOutcome(db, {
+      userId: 'u_owner',
+      dispatchId: 'od_receipt_flow',
+      targetUnitId: 'u_eng',
+      status: 'completed',
+      resultSummary: 'Approved and shipped',
+      now: 1300,
+    });
+    expect(completed.status).toBe('completed');
+    expect(completed.needsDecision).toBe(false);
+  });
+
   it('serves /api/org-dispatches, emits cross-pod PG NOTIFY, and pushes only to owning user on other pods', async () => {
     const { db, notifies } = createInMemoryDispatchDb();
     const broadcastSpy = vi.spyOn(WsBridge, 'broadcastToUserBrowsers').mockReturnValue(1);

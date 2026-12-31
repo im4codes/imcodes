@@ -196,6 +196,24 @@ export interface MemoryMcpDaemonBridgeDeps {
 }
 
 const MEMORY_MCP_DEFAULT_MAX_CONCURRENT = 8;
+
+export function mergeOrgUnitsToolDeps(
+  rawOrgUnitsToolDeps: OrgUnitsMcpToolDeps | undefined,
+  sharedAuthorityOptions: {
+    loadSharedMachineAuthority?: () => Promise<string | null>;
+    refreshSharedMachineAuthority?: NonNullable<OrgUnitsMcpToolDeps['orgUnitsClientOptions']>['refreshSharedMachineAuthority'];
+  },
+): OrgUnitsMcpToolDeps {
+  const mergedClientOptions = {
+    ...(sharedAuthorityOptions.loadSharedMachineAuthority ? { loadSharedMachineAuthority: sharedAuthorityOptions.loadSharedMachineAuthority } : {}),
+    ...(sharedAuthorityOptions.refreshSharedMachineAuthority ? { refreshSharedMachineAuthority: sharedAuthorityOptions.refreshSharedMachineAuthority } : {}),
+    ...(rawOrgUnitsToolDeps?.orgUnitsClientOptions ?? {}),
+  };
+  return {
+    ...(rawOrgUnitsToolDeps ?? {}),
+    ...(Object.keys(mergedClientOptions).length > 0 ? { orgUnitsClientOptions: mergedClientOptions } : {}),
+  };
+}
 // The semantic-search path starts both the embedding and context-store workers
 // after the stdio server baseline is measured. Budget the model explicitly and
 // leave room for the second worker, SQLite/native allocations, and result data.
@@ -688,8 +706,9 @@ export function createMemoryMcpServer(
   for (const [name, tool] of registerVoiceHotwordsMcpTools(server, caller, effectiveExactStoreToolDeps)) registered.set(name, tool);
   for (const [name, tool] of registerMobileAssistantMcpTools(server, caller, effectiveExactStoreToolDeps)) registered.set(name, tool);
   const rawOrgUnitsToolDeps = (toolDeps as { orgUnitsToolDeps?: OrgUnitsMcpToolDeps }).orgUnitsToolDeps;
+  const mergedOrgUnitsDeps = mergeOrgUnitsToolDeps(rawOrgUnitsToolDeps, sharedAuthorityOptions);
   const resolvedOrgUnitsToolDeps: OrgUnitsMcpToolDeps = {
-    ...(rawOrgUnitsToolDeps ?? (Object.keys(sharedAuthorityOptions).length > 0 ? { orgUnitsClientOptions: sharedAuthorityOptions } : {})),
+    ...mergedOrgUnitsDeps,
     provisionDepartment: rawOrgUnitsToolDeps?.provisionDepartment ?? (async (request) => {
       const port = await resolveLiveHookPort();
       if (!port) throw new Error('daemon org-unit provisioning control is unavailable');
