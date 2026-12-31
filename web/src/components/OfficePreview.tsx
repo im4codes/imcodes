@@ -22,8 +22,8 @@ import { globalTaskModeStore } from '../global-task-mode-store.js';
 import { loadOnlyOfficeScript } from '../onlyoffice-preload.js';
 import { isMobileOnlyOfficeViewport, subscribeOnlyOfficeViewportChange } from '../onlyoffice-viewport.js';
 import { observeOnlyOfficeEditorHostGeometry, syncOnlyOfficeEditorHostGeometry } from '../onlyoffice-zoom.js';
-import { scaledCssFontPx } from '../global-font.js';
 import { isFileUploadCanceled } from '../download-destination.js';
+import { PdfLocalPreview as PdfPreview, getPdfWorkerSrc } from './PdfLocalPreview.js';
 import { installIframeZoomGuard } from '../cloud-docs-zoom-guard.js';
 import { useCloudDocsZoomGuardRef } from '../hooks/useCloudDocsZoomGuardRef.js';
 import { HTML_PREVIEW_SANDBOX } from '@shared/html-preview.js';
@@ -34,6 +34,7 @@ import { OFFSCREEN_HIDE_STYLE, teardownHostIframesWithSettled, teardownIframeEle
 export { loadOnlyOfficeScript };
 export { isMobileOnlyOfficeViewport };
 export { observeOnlyOfficeEditorHostGeometry, syncOnlyOfficeEditorHostGeometry };
+export { getPdfWorkerSrc };
 export const COLLABORA_LOAD_TIMEOUT_MS = 15_000;
 export const COLLABORA_MOBILE_UI_DEFAULTS =
   'UIMode=compact;TextRuler=false;TextSidebar=false;SpreadsheetSidebar=false;PresentationSidebar=false;TextStatusbar=false;SpreadsheetStatusbar=false;PresentationStatusbar=false';
@@ -281,130 +282,6 @@ export function isLocallyPreviewableFormat(filePath: string, mimeType = ''): boo
     return true;
   }
   return false;
-}
-
-let pdfWorkerBlobUrl: string | null = null;
-let pdfWorkerSrcPromise: Promise<string> | null = null;
-
-export function getPdfWorkerSrc(): Promise<string> {
-  if (pdfWorkerBlobUrl) return Promise.resolve(pdfWorkerBlobUrl);
-  if (!pdfWorkerSrcPromise) {
-    pdfWorkerSrcPromise = (async () => {
-      if (
-        typeof Blob === 'undefined'
-        || typeof URL === 'undefined'
-        || typeof URL.createObjectURL !== 'function'
-      ) {
-        throw new Error('PDF worker Blob URLs are unavailable in this browser');
-      }
-      const { default: pdfWorkerSource } = await import('pdfjs-dist/build/pdf.worker.min.mjs?raw');
-      pdfWorkerBlobUrl = URL.createObjectURL(new Blob([pdfWorkerSource], { type: 'text/javascript' }));
-      return pdfWorkerBlobUrl;
-    })().catch((err) => {
-      pdfWorkerSrcPromise = null;
-      throw err;
-    });
-  }
-  return pdfWorkerSrcPromise;
-}
-
-function PdfPreview({ data }: { data: ArrayBuffer }) {
-  const containerRef = useRef<HTMLDivElement>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [retryKey, setRetryKey] = useState(0);
-
-  useEffect(() => {
-    const container = containerRef.current;
-    if (!container) return;
-    let cancelled = false;
-    let pdfDoc: any = null;
-    let renderGeneration = 0;
-
-    async function renderPages(width: number) {
-      if (cancelled || !pdfDoc || !container || width < 10) return;
-      const generation = ++renderGeneration;
-      container.innerHTML = '';
-      const dpr = window.devicePixelRatio || 1;
-      const maxPages = Math.min(pdfDoc.numPages, 20);
-      for (let i = 1; i <= maxPages; i++) {
-        const page = await pdfDoc.getPage(i);
-        if (cancelled || generation !== renderGeneration) return;
-        const baseViewport = page.getViewport({ scale: 1 });
-        const scale = (width / baseViewport.width) * dpr;
-        const viewport = page.getViewport({ scale });
-        const canvas = document.createElement('canvas');
-        canvas.dataset.pdfPageNumber = String(i);
-        canvas.width = viewport.width;
-        canvas.height = viewport.height;
-        canvas.style.width = `${width}px`;
-        canvas.style.height = `${Math.round(viewport.height / dpr)}px`;
-        canvas.style.display = 'block';
-        canvas.style.marginBottom = '8px';
-        canvas.style.borderRadius = '2px';
-        canvas.style.boxShadow = '0 1px 4px rgba(0,0,0,0.3)';
-        const ctx = canvas.getContext('2d')!;
-        await page.render({ canvasContext: ctx, viewport, canvas } as any).promise;
-        if (cancelled || generation !== renderGeneration) return;
-        container.appendChild(canvas);
-      }
-      if (cancelled || generation !== renderGeneration) return;
-      if (pdfDoc.numPages > maxPages) {
-        const note = document.createElement('div');
-        note.style.cssText = `text-align:center;color:#64748b;padding:12px;font-size:${scaledCssFontPx(12)}`;
-        note.textContent = `Showing ${maxPages} of ${pdfDoc.numPages} pages`;
-        container.appendChild(note);
-      }
-    }
-
-    // Load PDF once, then render reactively via ResizeObserver
-    (async () => {
-      try {
-        const pdfjsLib = await import('pdfjs-dist');
-        const workerSrc = await getPdfWorkerSrc();
-        if (cancelled) return;
-        pdfjsLib.GlobalWorkerOptions.workerSrc = workerSrc;
-        pdfDoc = await pdfjsLib.getDocument({ data: new Uint8Array(data) }).promise;
-        if (cancelled) return;
-        // Initial render at current width
-        const w = container.clientWidth;
-        if (w > 10) await renderPages(w);
-      } catch (e) {
-        if (!cancelled) setError(`PDF preview failed: ${e instanceof Error ? e.message : String(e)}`);
-      }
-    })();
-
-    // ResizeObserver re-renders when container width changes
-    let lastWidth = 0;
-    let resizeTimer: ReturnType<typeof setTimeout>;
-    const observer = new ResizeObserver(([entry]) => {
-      const w = Math.floor(entry.contentRect.width);
-      if (w < 10 || Math.abs(w - lastWidth) < 6) return;
-      lastWidth = w;
-      clearTimeout(resizeTimer);
-      resizeTimer = setTimeout(() => { if (pdfDoc) renderPages(w); }, 150);
-    });
-    observer.observe(container);
-
-    return () => {
-      cancelled = true;
-      renderGeneration += 1;
-      observer.disconnect();
-      clearTimeout(resizeTimer);
-    };
-  }, [data, retryKey]);
-
-  if (error) {
-    return (
-      <div style={{ padding: 24, textAlign: 'center' }}>
-        <div style={{ color: 'var(--light-danger, #f87171)', marginBottom: 12, fontSize: 13 }}>{error}</div>
-        <button onClick={() => { setError(null); setRetryKey((k) => k + 1); }}
-          style={{ padding: '6px 16px', background: 'var(--light-bg-subtle, rgba(255, 255, 255, 0.08))', color: 'var(--light-text, #e2e8f0)', border: '1px solid var(--light-border, rgba(255, 255, 255, 0.14))', borderRadius: 4, cursor: 'pointer', fontSize: 12 }}>
-          Retry
-        </button>
-      </div>
-    );
-  }
-  return <div ref={containerRef} style={{ overflow: 'auto', width: '100%', height: '100%' }} />;
 }
 
 const DOCX_BASE64_RASTER_MIMES: Array<[string, string]> = [

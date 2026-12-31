@@ -6417,7 +6417,10 @@
     "external_update_banner": "Документ обновлён извне",
     "reload_latest": "Загрузить последнюю версию",
     "keep_editing": "Продолжить редактирование",
-    "empty_sheet": "Эта таблица пуста"
+    "empty_sheet": "Эта таблица пуста",
+    "pdf_page_count": "{{count}} стр.",
+    "pdf_load_failed": "Не удалось открыть PDF: {{error}}",
+    "pdf_retry": "Повторить"
   },
   "doc_share": {
     "share_btn": "Доступ",

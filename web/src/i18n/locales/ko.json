@@ -6417,7 +6417,10 @@
     "external_update_banner": "문서가 외부에서 업데이트되었습니다",
     "reload_latest": "최신 버전 다시 불러오기",
     "keep_editing": "계속 편집",
-    "empty_sheet": "이 스프레드시트가 비어 있습니다"
+    "empty_sheet": "이 스프레드시트가 비어 있습니다",
+    "pdf_page_count": "총 {{count}}페이지",
+    "pdf_load_failed": "PDF 미리보기 실패: {{error}}",
+    "pdf_retry": "다시 시도"
   },
   "doc_share": {
     "share_btn": "공유",

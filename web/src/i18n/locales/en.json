@@ -6417,7 +6417,10 @@
     "external_update_banner": "Updated externally",
     "reload_latest": "Reload Latest",
     "keep_editing": "Keep Editing",
-    "empty_sheet": "This spreadsheet is empty"
+    "empty_sheet": "This spreadsheet is empty",
+    "pdf_page_count": "{{count}} pages",
+    "pdf_load_failed": "PDF preview failed: {{error}}",
+    "pdf_retry": "Retry"
   },
   "doc_share": {
     "share_btn": "Share",

@@ -6417,7 +6417,10 @@
     "external_update_banner": "文档已在外部更新",
     "reload_latest": "重新加载最新版本",
     "keep_editing": "继续编辑",
-    "empty_sheet": "当前表格为空"
+    "empty_sheet": "当前表格为空",
+    "pdf_page_count": "共 {{count}} 页",
+    "pdf_load_failed": "PDF 预览失败：{{error}}",
+    "pdf_retry": "重试"
   },
   "doc_share": {
     "share_btn": "共享权限",
