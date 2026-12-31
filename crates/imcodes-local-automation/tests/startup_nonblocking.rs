@@ -222,6 +222,7 @@ fn make_serve_opts(
         ios_backend_override: Some(Arc::new(NoopIosBackend)),
         bt_lister_override: Some(bt_lister),
         ocr_override: Some(Arc::new(NoopOcr)),
+        phone_refresh_interval: None,
     }
 }
 
@@ -1200,6 +1201,138 @@ async fn concurrent_refresh_devices_and_bt_toggle_reply_all_ids_in_order() {
     assert_eq!(seq3.get("r5").map(Vec::as_slice), Some(["bluetooth_devices".into(), "phone_devices".into()].as_slice()));
 
     send_json(&mut writer, r#"{"cmd":"shutdown","id":"sh-conc"}"#).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), serve_task)
+        .await
+        .expect("shutdown timeout")
+        .expect("join")
+        .expect("serve ok");
+}
+
+#[tokio::test]
+async fn slow_phone_probe_past_refresh_interval_still_reports_offline_before_next_poll() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let phone_calls = Arc::new(AtomicUsize::new(0));
+    struct DelayedPhoneBackend {
+        delay: Duration,
+        devices: Vec<PhoneDeviceInfo>,
+        calls: Arc<AtomicUsize>,
+    }
+    impl PhoneBackend for DelayedPhoneBackend {
+        fn platform(&self) -> PhonePlatform {
+            PhonePlatform::Android
+        }
+        fn list_devices<'a>(&'a self) -> BoxFuture<'a, Result<Vec<PhoneDeviceInfo>, String>> {
+            let delay = self.delay;
+            let devices = self.devices.clone();
+            let calls = Arc::clone(&self.calls);
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(delay).await;
+                Ok(devices)
+            })
+        }
+        fn is_screen_on<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<bool, String>> {
+            Box::pin(async { Ok(true) })
+        }
+        fn read_ui_text<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a ScanRegion,
+        ) -> BoxFuture<'a, Result<Vec<TextHit>, String>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn capture_screenshot<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Vec<u8>, String>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn perform_gesture<'a>(
+            &'a self,
+            _: &'a str,
+            _: PhoneGestureKind,
+            _: Option<(f32, f32)>,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn lock_device<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    // Probe delay (160ms) strictly exceeds phone_refresh_interval (100ms), returning only an
+    // unrelated connected device (emulator-1111) so emulator-5554 remains unmatched.
+    // With last_phone_refresh updated on completion and rules evaluated before periodic refresh,
+    // the 250ms tick reports offline at probe #2 without immediately spawning probe #3.
+    let android: Arc<dyn PhoneBackend> = Arc::new(DelayedPhoneBackend {
+        delay: Duration::from_millis(160),
+        devices: vec![PhoneDeviceInfo {
+            id: "emulator-1111".into(),
+            name: "Other".into(),
+            platform: PhonePlatform::Android,
+            connected: true,
+            status: Some("ready".into()),
+            capabilities: Vec::new(),
+            os_version: None,
+        }],
+        calls: Arc::clone(&phone_calls),
+    });
+    let mut opts = make_serve_opts(
+        tmp.path(),
+        r#"{"version":1,"bluetooth":{"enabled":false}}"#,
+        android,
+        empty_bt_lister(),
+    );
+    opts.phone_refresh_interval = Some(Duration::from_millis(100));
+    let (mut writer, mut lines, serve_task) = spawn_in_process_serve(opts);
+
+    // Wait for initial state_snapshot, then add an unmatched rule for emulator-5554 while
+    // startup probe #1 is in flight (this spawns replacement probe #2 taking 160ms > 50ms).
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                if v.get("event").and_then(|x| x.as_str()) == Some("state_snapshot") {
+                    return;
+                }
+            }
+        }
+        panic!("closed before snapshot");
+    })
+    .await
+    .expect("snapshot timeout");
+
+    send_json(
+        &mut writer,
+        r#"{"cmd":"upsert_rule","id":"up-slow","rule":{"id":"rule-missing","name":"missing","enabled":true,"devicePlatform":"android","deviceId":"emulator-5554","keywords":["hi"],"detectionMode":"ocr","checkIntervalSec":30,"actions":[]}}"#,
+    )
+    .await;
+
+    // Must observe rule_status(device_not_connected) after probe #2 completes and BEFORE
+    // any 3rd periodic refresh starts.
+    let mut calls_when_reported = 0usize;
+    let saw_offline = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                if v.get("event").and_then(|x| x.as_str()) == Some("rule_status") {
+                    let status = v.get("status").unwrap_or(&v);
+                    if status.get("ruleId").and_then(|x| x.as_str()) == Some("rule-missing")
+                        && status.get("lastError").and_then(|x| x.as_str())
+                            == Some("device_not_connected")
+                    {
+                        calls_when_reported = phone_calls.load(Ordering::SeqCst);
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    })
+    .await
+    .expect("slow probe starved unmatched rule_status");
+    assert!(saw_offline);
+    assert_eq!(
+        calls_when_reported, 2,
+        "expected rule_status immediately after probe #2 completed before next periodic refresh"
+    );
+
+    send_json(&mut writer, r#"{"cmd":"shutdown","id":"sh-slow-refresh"}"#).await;
     let _ = tokio::time::timeout(Duration::from_secs(2), serve_task)
         .await
         .expect("shutdown timeout")

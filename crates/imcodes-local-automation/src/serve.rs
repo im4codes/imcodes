@@ -58,6 +58,7 @@ pub struct ServeOptions {
     pub ios_backend_override: Option<Arc<dyn PhoneBackend>>,
     pub bt_lister_override: Option<BtDeviceLister>,
     pub ocr_override: Option<Arc<dyn OcrEngine>>,
+    pub phone_refresh_interval: Option<Duration>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -449,6 +450,7 @@ where
     let mut last_proximity_status: Option<ProximityStatus> = Some(init_status.clone());
     const PHONE_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
     const PC_LOCK_POLL_INTERVAL: Duration = Duration::from_secs(1);
+    let phone_refresh_interval = opts.phone_refresh_interval.unwrap_or(PHONE_REFRESH_INTERVAL);
 
     emit_event(
         &ev_tx,
@@ -973,6 +975,9 @@ where
                 if let Ok(outcome) = phone_done {
                     if should_apply_probe_result(outcome.generation, phone_poll_gen) {
                         initial_phone_discovery_done = true;
+                        // Anchor periodic phone refreshes to completion time so slow or
+                        // timed-out probes never immediately restart and starve unmatched rules.
+                        last_phone_refresh = Instant::now();
                         let changed = outcome.devices != phone_devices;
                         if changed {
                             phone_devices = outcome.devices;
@@ -1044,216 +1049,218 @@ where
                     }
                 }
 
+                // Phone keyword rule polling runs BEFORE periodic phone refresh so due
+                // rules always observe a just-completed probe snapshot (including reporting
+                // real offline status) before the next background refresh can start.
+                // Initial empty state is still gated until first discovery completes.
+                if should_evaluate_phone_rules(initial_phone_discovery_done) {
+                    let mut tick_foreground_cache: HashMap<
+                        (PhonePlatform, String),
+                        Result<Option<crate::phone::ForegroundAppInfo>, String>,
+                    > = HashMap::new();
+                    for rule in &cfg.phone_keyword_rules {
+                        if !rule.enabled {
+                            continue;
+                        }
+                        let interval = Duration::from_secs_f64(rule.check_interval_sec);
+                        let due = last_rule_poll
+                            .get(&rule.id)
+                            .map(|t| now.saturating_duration_since(*t) >= interval)
+                            .unwrap_or(true);
+                        if !due {
+                            continue;
+                        }
+                        let target = phone_devices.iter().find(|d| {
+                            d.connected
+                                && rule.device_platform.map(|p| p == d.platform).unwrap_or(true)
+                                && rule.device_id.as_deref().map(|id| id == d.id).unwrap_or(true)
+                        });
+                        // Defer unmatched rules while any phone refresh is in flight so
+                        // newly added/updated rules never flash false offline status or
+                        // consume their first `check_interval_sec` window.
+                        if target.is_none()
+                            && should_defer_unmatched_rule(
+                                initial_phone_discovery_done,
+                                active_phone_probe.is_some(),
+                            )
+                        {
+                            continue;
+                        }
+                        last_rule_poll.insert(rule.id.clone(), now);
+                        let Some(dev) = target else {
+                            let disconnected_match = phone_devices.iter().find(|d| {
+                                !d.connected
+                                    && rule.device_platform.map(|p| p == d.platform).unwrap_or(true)
+                                    && rule.device_id.as_deref().map(|id| id == d.id).unwrap_or(true)
+                            });
+                            let err_msg = match disconnected_match {
+                                Some(d) => d.status.clone().unwrap_or_else(|| "device_disconnected".to_string()),
+                                None => "device_not_connected".to_string(),
+                            };
+                            let mut next_status = rule_statuses.get(&rule.id).cloned().unwrap_or_else(|| RuleStatus {
+                                rule_id: rule.id.clone(),
+                                ..Default::default()
+                            });
+                            next_status.last_error = Some(err_msg);
+                            update_rule_status(&ev_tx, &mut rule_statuses, next_status);
+                            continue;
+                        };
+                        let backend = match dev.platform {
+                            PhonePlatform::Android => android.as_ref(),
+                            PhonePlatform::Ios => ios.as_ref(),
+                        };
+                        let effective_rule = effective_runtime_rule(rule, dev);
+                        let prefetched_fg = if effective_rule.has_app_filter() {
+                            let cache_key = (dev.platform, dev.id.clone());
+                            let entry = match tick_foreground_cache.get(&cache_key) {
+                                Some(existing) => existing.clone(),
+                                None => {
+                                    let fetched = backend.foreground_app(&dev.id).await;
+                                    tick_foreground_cache.insert(cache_key, fetched.clone());
+                                    fetched
+                                }
+                            };
+                            Some(entry)
+                        } else {
+                            None
+                        };
+                        let scan_ts = now_epoch_ms();
+                        match watcher
+                            .evaluate_rule_once_with_app_context(
+                                &effective_rule,
+                                &dev.id,
+                                backend,
+                                ocr.as_ref(),
+                                pc_locked,
+                                now,
+                                prefetched_fg.as_ref(),
+                            )
+                            .await
+                        {
+                            Ok((RuleEvaluation::Matched(matched), dbg, fg_app)) => {
+                                let orientation = backend.last_orientation(&dev.id);
+                                emit_event(&ev_tx, RpcEvent::RuleTriggered {
+                                    rule_id: rule.id.clone(),
+                                    device_id: dev.id.clone(),
+                                    matched: matched.clone(),
+                                });
+                                let ctx = ActionContext {
+                                    trigger: format!("phone_keyword:{}", rule.id),
+                                    device_name: dev.name.clone(),
+                                    keyword: matched.keyword.clone(),
+                                    matched_text: matched.matched_text.clone(),
+                                    matched_bbox: Some(matched.bbox),
+                                };
+                                let results = execute_actions(&rule.actions, &ctx, &host).await;
+                                let keep_awake_active = sync_keep_awake(&keep_awake, &ev_tx, &cfg.bluetooth, pc_locked, &bt_devices, &last_ble_snapshot, classic_poll_ok);
+                                if last_proximity_status.as_ref().map(|s| s.keep_awake_active) != Some(keep_awake_active) {
+                                    let next_status = build_live_proximity_status(&proximity, &cfg.bluetooth, &bt_devices, pc_locked, Instant::now(), &last_ble_snapshot, &last_proximity_event, keep_awake_active);
+                                    update_proximity_status(&ev_tx, &mut last_proximity_status, next_status);
+                                }
+                                let failed_detail = results.iter().find(|r| !r.ok).map(|r| format!("{}: {}", r.action_type, r.detail));
+                                let all_ok = failed_detail.is_none();
+                                let detail = failed_detail.clone().or_else(|| results.last().map(|r| r.detail.clone()));
+                                let (last_source, last_scan_total_hits, last_recognized_texts) = dbg
+                                    .map(|d| (d.source, d.total_hits, d.hits))
+                                    .unwrap_or((Some(matched.source), 0, Vec::new()));
+                                update_rule_status(&ev_tx, &mut rule_statuses, RuleStatus {
+                                    rule_id: rule.id.clone(),
+                                    last_error: failed_detail,
+                                    last_triggered_at_ms: Some(scan_ts),
+                                    last_matched_text: Some(matched.matched_text),
+                                    last_action_ok: if results.is_empty() { None } else { Some(all_ok) },
+                                    last_action_detail: detail,
+                                    last_scan_at_ms: Some(scan_ts),
+                                    last_source,
+                                    last_orientation: orientation,
+                                    last_scan_total_hits,
+                                    last_recognized_texts,
+                                    foreground_app: fg_app,
+                                    app_filter_status: None,
+                                });
+                                emit_event(&ev_tx, RpcEvent::ActionResult { id: None, trigger: ctx.trigger, results });
+                            }
+                            Ok((RuleEvaluation::NoMatch, dbg, fg_app)) => {
+                                let orientation = backend.last_orientation(&dev.id);
+                                let mut next_status = rule_statuses.get(&rule.id).cloned().unwrap_or_else(|| RuleStatus {
+                                    rule_id: rule.id.clone(),
+                                    ..Default::default()
+                                });
+                                next_status.last_error = None;
+                                next_status.last_scan_at_ms = Some(scan_ts);
+                                next_status.last_orientation = orientation.or(next_status.last_orientation);
+                                next_status.foreground_app = fg_app;
+                                next_status.app_filter_status = None;
+                                if let Some(d) = dbg {
+                                    next_status.last_source = d.source;
+                                    next_status.last_scan_total_hits = d.total_hits;
+                                    next_status.last_recognized_texts = d.hits;
+                                }
+                                update_rule_status(&ev_tx, &mut rule_statuses, next_status);
+                            }
+                            Ok((RuleEvaluation::SkippedAppBlocked { app, .. }, _, _)) => {
+                                let mut next_status = rule_statuses.get(&rule.id).cloned().unwrap_or_else(|| RuleStatus {
+                                    rule_id: rule.id.clone(),
+                                    ..Default::default()
+                                });
+                                next_status.last_error = None;
+                                next_status.last_scan_at_ms = Some(scan_ts);
+                                next_status.foreground_app = app;
+                                next_status.app_filter_status = Some("blocked".into());
+                                update_rule_status(&ev_tx, &mut rule_statuses, next_status);
+                            }
+                            Ok((RuleEvaluation::SkippedAppNotAllowed { app }, _, _)) => {
+                                let mut next_status = rule_statuses.get(&rule.id).cloned().unwrap_or_else(|| RuleStatus {
+                                    rule_id: rule.id.clone(),
+                                    ..Default::default()
+                                });
+                                next_status.last_error = None;
+                                next_status.last_scan_at_ms = Some(scan_ts);
+                                next_status.foreground_app = app;
+                                next_status.app_filter_status = Some("not_allowed".into());
+                                update_rule_status(&ev_tx, &mut rule_statuses, next_status);
+                            }
+                            Ok((RuleEvaluation::SkippedAppForegroundUnavailable, _, _)) => {
+                                let mut next_status = rule_statuses.get(&rule.id).cloned().unwrap_or_else(|| RuleStatus {
+                                    rule_id: rule.id.clone(),
+                                    ..Default::default()
+                                });
+                                next_status.last_error = None;
+                                next_status.last_scan_at_ms = Some(scan_ts);
+                                next_status.foreground_app = None;
+                                next_status.app_filter_status = Some(APP_FILTER_FOREGROUND_UNAVAILABLE.into());
+                                update_rule_status(&ev_tx, &mut rule_statuses, next_status);
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                let orientation = backend.last_orientation(&dev.id);
+                                let mut next_status = rule_statuses.get(&rule.id).cloned().unwrap_or_else(|| RuleStatus {
+                                    rule_id: rule.id.clone(),
+                                    ..Default::default()
+                                });
+                                next_status.last_error = Some(err.clone());
+                                next_status.last_scan_at_ms = Some(scan_ts);
+                                if orientation.is_some() {
+                                    next_status.last_orientation = orientation;
+                                }
+                                update_rule_status(&ev_tx, &mut rule_statuses, next_status);
+                                emit_event(&ev_tx, RpcEvent::Log { level: "warn".into(), message: format!("rule '{}' failed: {err}", rule.id) });
+                            }
+                        }
+                    }
+                }
+
                 // Single-flight periodic phone refresh when at least one keyword rule is enabled.
+                // Runs after rule evaluation so slow probes never starve unmatched rules.
+                let refresh_now = Instant::now();
                 if active_phone_probe.is_none()
-                    && should_refresh_phones(&cfg.phone_keyword_rules, last_phone_refresh, now, PHONE_REFRESH_INTERVAL)
+                    && should_refresh_phones(&cfg.phone_keyword_rules, last_phone_refresh, refresh_now, phone_refresh_interval)
                 {
-                    last_phone_refresh = now;
+                    last_phone_refresh = refresh_now;
                     phone_poll_gen = phone_poll_gen.saturating_add(1);
                     let (slot, rx) = spawn_phone_probe(&android, &ios, phone_poll_gen, PhoneProbeKind::Background);
                     active_phone_probe = Some(slot);
                     active_phone_rx = Some(rx);
-                }
-
-                // Phone keyword rule polling waits until initial phone discovery completes so
-                // connected devices never flash false `device_not_connected` errors or skip
-                // their first scan for a full `check_interval_sec`.
-                if !should_evaluate_phone_rules(initial_phone_discovery_done) {
-                    continue;
-                }
-                let mut tick_foreground_cache: HashMap<
-                    (PhonePlatform, String),
-                    Result<Option<crate::phone::ForegroundAppInfo>, String>,
-                > = HashMap::new();
-                for rule in &cfg.phone_keyword_rules {
-                    if !rule.enabled {
-                        continue;
-                    }
-                    let interval = Duration::from_secs_f64(rule.check_interval_sec);
-                    let due = last_rule_poll
-                        .get(&rule.id)
-                        .map(|t| now.saturating_duration_since(*t) >= interval)
-                        .unwrap_or(true);
-                    if !due {
-                        continue;
-                    }
-                    let target = phone_devices.iter().find(|d| {
-                        d.connected
-                            && rule.device_platform.map(|p| p == d.platform).unwrap_or(true)
-                            && rule.device_id.as_deref().map(|id| id == d.id).unwrap_or(true)
-                    });
-                    // Defer unmatched rules while any phone refresh is in flight so
-                    // newly added/updated rules never flash false offline status or
-                    // consume their first `check_interval_sec` window.
-                    if target.is_none()
-                        && should_defer_unmatched_rule(
-                            initial_phone_discovery_done,
-                            active_phone_probe.is_some(),
-                        )
-                    {
-                        continue;
-                    }
-                    last_rule_poll.insert(rule.id.clone(), now);
-                    let Some(dev) = target else {
-                        let disconnected_match = phone_devices.iter().find(|d| {
-                            !d.connected
-                                && rule.device_platform.map(|p| p == d.platform).unwrap_or(true)
-                                && rule.device_id.as_deref().map(|id| id == d.id).unwrap_or(true)
-                        });
-                        let err_msg = match disconnected_match {
-                            Some(d) => d.status.clone().unwrap_or_else(|| "device_disconnected".to_string()),
-                            None => "device_not_connected".to_string(),
-                        };
-                        let mut next_status = rule_statuses.get(&rule.id).cloned().unwrap_or_else(|| RuleStatus {
-                            rule_id: rule.id.clone(),
-                            ..Default::default()
-                        });
-                        next_status.last_error = Some(err_msg);
-                        update_rule_status(&ev_tx, &mut rule_statuses, next_status);
-                        continue;
-                    };
-                    let backend = match dev.platform {
-                        PhonePlatform::Android => android.as_ref(),
-                        PhonePlatform::Ios => ios.as_ref(),
-                    };
-                    let effective_rule = effective_runtime_rule(rule, dev);
-                    let prefetched_fg = if effective_rule.has_app_filter() {
-                        let cache_key = (dev.platform, dev.id.clone());
-                        let entry = match tick_foreground_cache.get(&cache_key) {
-                            Some(existing) => existing.clone(),
-                            None => {
-                                let fetched = backend.foreground_app(&dev.id).await;
-                                tick_foreground_cache.insert(cache_key, fetched.clone());
-                                fetched
-                            }
-                        };
-                        Some(entry)
-                    } else {
-                        None
-                    };
-                    let scan_ts = now_epoch_ms();
-                    match watcher
-                        .evaluate_rule_once_with_app_context(
-                            &effective_rule,
-                            &dev.id,
-                            backend,
-                            ocr.as_ref(),
-                            pc_locked,
-                            now,
-                            prefetched_fg.as_ref(),
-                        )
-                        .await
-                    {
-                        Ok((RuleEvaluation::Matched(matched), dbg, fg_app)) => {
-                            let orientation = backend.last_orientation(&dev.id);
-                            emit_event(&ev_tx, RpcEvent::RuleTriggered {
-                                rule_id: rule.id.clone(),
-                                device_id: dev.id.clone(),
-                                matched: matched.clone(),
-                            });
-                            let ctx = ActionContext {
-                                trigger: format!("phone_keyword:{}", rule.id),
-                                device_name: dev.name.clone(),
-                                keyword: matched.keyword.clone(),
-                                matched_text: matched.matched_text.clone(),
-                                matched_bbox: Some(matched.bbox),
-                            };
-                            let results = execute_actions(&rule.actions, &ctx, &host).await;
-                            let keep_awake_active = sync_keep_awake(&keep_awake, &ev_tx, &cfg.bluetooth, pc_locked, &bt_devices, &last_ble_snapshot, classic_poll_ok);
-                            if last_proximity_status.as_ref().map(|s| s.keep_awake_active) != Some(keep_awake_active) {
-                                let next_status = build_live_proximity_status(&proximity, &cfg.bluetooth, &bt_devices, pc_locked, Instant::now(), &last_ble_snapshot, &last_proximity_event, keep_awake_active);
-                                update_proximity_status(&ev_tx, &mut last_proximity_status, next_status);
-                            }
-                            let failed_detail = results.iter().find(|r| !r.ok).map(|r| format!("{}: {}", r.action_type, r.detail));
-                            let all_ok = failed_detail.is_none();
-                            let detail = failed_detail.clone().or_else(|| results.last().map(|r| r.detail.clone()));
-                            let (last_source, last_scan_total_hits, last_recognized_texts) = dbg
-                                .map(|d| (d.source, d.total_hits, d.hits))
-                                .unwrap_or((Some(matched.source), 0, Vec::new()));
-                            update_rule_status(&ev_tx, &mut rule_statuses, RuleStatus {
-                                rule_id: rule.id.clone(),
-                                last_error: failed_detail,
-                                last_triggered_at_ms: Some(scan_ts),
-                                last_matched_text: Some(matched.matched_text),
-                                last_action_ok: if results.is_empty() { None } else { Some(all_ok) },
-                                last_action_detail: detail,
-                                last_scan_at_ms: Some(scan_ts),
-                                last_source,
-                                last_orientation: orientation,
-                                last_scan_total_hits,
-                                last_recognized_texts,
-                                foreground_app: fg_app,
-                                app_filter_status: None,
-                            });
-                            emit_event(&ev_tx, RpcEvent::ActionResult { id: None, trigger: ctx.trigger, results });
-                        }
-                        Ok((RuleEvaluation::NoMatch, dbg, fg_app)) => {
-                            let orientation = backend.last_orientation(&dev.id);
-                            let mut next_status = rule_statuses.get(&rule.id).cloned().unwrap_or_else(|| RuleStatus {
-                                rule_id: rule.id.clone(),
-                                ..Default::default()
-                            });
-                            next_status.last_error = None;
-                            next_status.last_scan_at_ms = Some(scan_ts);
-                            next_status.last_orientation = orientation.or(next_status.last_orientation);
-                            next_status.foreground_app = fg_app;
-                            next_status.app_filter_status = None;
-                            if let Some(d) = dbg {
-                                next_status.last_source = d.source;
-                                next_status.last_scan_total_hits = d.total_hits;
-                                next_status.last_recognized_texts = d.hits;
-                            }
-                            update_rule_status(&ev_tx, &mut rule_statuses, next_status);
-                        }
-                        Ok((RuleEvaluation::SkippedAppBlocked { app, .. }, _, _)) => {
-                            let mut next_status = rule_statuses.get(&rule.id).cloned().unwrap_or_else(|| RuleStatus {
-                                rule_id: rule.id.clone(),
-                                ..Default::default()
-                            });
-                            next_status.last_error = None;
-                            next_status.last_scan_at_ms = Some(scan_ts);
-                            next_status.foreground_app = app;
-                            next_status.app_filter_status = Some("blocked".into());
-                            update_rule_status(&ev_tx, &mut rule_statuses, next_status);
-                        }
-                        Ok((RuleEvaluation::SkippedAppNotAllowed { app }, _, _)) => {
-                            let mut next_status = rule_statuses.get(&rule.id).cloned().unwrap_or_else(|| RuleStatus {
-                                rule_id: rule.id.clone(),
-                                ..Default::default()
-                            });
-                            next_status.last_error = None;
-                            next_status.last_scan_at_ms = Some(scan_ts);
-                            next_status.foreground_app = app;
-                            next_status.app_filter_status = Some("not_allowed".into());
-                            update_rule_status(&ev_tx, &mut rule_statuses, next_status);
-                        }
-                        Ok((RuleEvaluation::SkippedAppForegroundUnavailable, _, _)) => {
-                            let mut next_status = rule_statuses.get(&rule.id).cloned().unwrap_or_else(|| RuleStatus {
-                                rule_id: rule.id.clone(),
-                                ..Default::default()
-                            });
-                            next_status.last_error = None;
-                            next_status.last_scan_at_ms = Some(scan_ts);
-                            next_status.foreground_app = None;
-                            next_status.app_filter_status = Some(APP_FILTER_FOREGROUND_UNAVAILABLE.into());
-                            update_rule_status(&ev_tx, &mut rule_statuses, next_status);
-                        }
-                        Ok(_) => {}
-                        Err(err) => {
-                            let orientation = backend.last_orientation(&dev.id);
-                            let mut next_status = rule_statuses.get(&rule.id).cloned().unwrap_or_else(|| RuleStatus {
-                                rule_id: rule.id.clone(),
-                                ..Default::default()
-                            });
-                            next_status.last_error = Some(err.clone());
-                            next_status.last_scan_at_ms = Some(scan_ts);
-                            if orientation.is_some() {
-                                next_status.last_orientation = orientation;
-                            }
-                            update_rule_status(&ev_tx, &mut rule_statuses, next_status);
-                            emit_event(&ev_tx, RpcEvent::Log { level: "warn".into(), message: format!("rule '{}' failed: {err}", rule.id) });
-                        }
-                    }
                 }
             }
         }

@@ -291,6 +291,7 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
             ios_backend_override: None,
             bt_lister_override: None,
             ocr_override: None,
+            phone_refresh_interval: None,
         },
         tokio::io::stdin(),
         tokio::io::stdout(),
