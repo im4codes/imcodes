@@ -1166,7 +1166,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.PAIR_PAUSE]: {
     name: MEMORY_MCP_TOOL_NAMES.PAIR_PAUSE,
-    description: 'Pause pair (manual/deps).',
+    description: 'Pause pair; timed resume.',
     inputSchema: objectSchema({
       taskId: stringSchema('Pair id.'),
       mode: { type: 'string', enum: [...TASK_PAIR_PAUSE_MODES] },

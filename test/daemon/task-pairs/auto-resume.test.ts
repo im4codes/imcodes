@@ -404,23 +404,30 @@ describe('pair_pause timed auto-resume', () => {
       pausePair(P, 't-1s', B, 'manual', [], 'expires in 1s', 1);
       pausePair(P, 't-5s', B, 'manual', [], 'expires in 5s', 5);
 
-      // At t=1s, t-1s MUST clear manual & autoResumeAt even though t-blocked's delivery has NOT finished!
+      // At t=1s, t-1s MUST clear manual & autoResumeAt, deliver resume, and exit suspension
+      // even though t-blocked's delivery has NOT finished yet!
       await vi.advanceTimersByTimeAsync(1_000);
+      await vi.advanceTimersByTimeAsync(0);
       expect(get('t-1s').scheduling?.manual).toBe(false);
       expect(get('t-1s').scheduling?.autoResumeAt).toBeUndefined();
+      expect(isTaskPairSuspended(get('t-1s'))).toBe(false);
+      expect(resumeMessages().some((m) => m.id.includes('t-1s'))).toBe(true);
       expect(get('t-5s').scheduling?.manual).toBe(true);
 
-      // At t=5s, t-5s MUST also clear even while t-blocked is STILL hung (timer re-armed synchronously).
+      // At t=5s, t-5s MUST also clear, deliver resume, and exit suspension while t-blocked is STILL hung.
       await vi.advanceTimersByTimeAsync(4_000);
+      await vi.advanceTimersByTimeAsync(0);
       expect(get('t-5s').scheduling?.manual).toBe(false);
       expect(get('t-5s').scheduling?.autoResumeAt).toBeUndefined();
+      expect(isTaskPairSuspended(get('t-5s'))).toBe(false);
+      expect(resumeMessages().some((m) => m.id.includes('t-5s'))).toBe(true);
 
-      // Release blocked delivery; all three pairs finish resuming cleanly.
+      // Release blocked delivery; t-blocked finishes resuming cleanly without duplicating t-1s/t-5s.
       releaseBlockedDelivery();
       await flushAsync();
-      expect(resumeMessages().some((m) => m.id.includes('t-blocked'))).toBe(true);
-      expect(resumeMessages().some((m) => m.id.includes('t-1s'))).toBe(true);
-      expect(resumeMessages().some((m) => m.id.includes('t-5s'))).toBe(true);
+      expect(resumeMessages().filter((m) => m.id.includes('t-blocked'))).toHaveLength(1);
+      expect(resumeMessages().filter((m) => m.id.includes('t-1s'))).toHaveLength(1);
+      expect(resumeMessages().filter((m) => m.id.includes('t-5s'))).toHaveLength(1);
     } finally {
       releaseBlockedDelivery();
       for (const id of [e2, a2, e3, a3]) removeSession(id);
@@ -429,7 +436,7 @@ describe('pair_pause timed auto-resume', () => {
 
   it('exposes clear autoResumeSeconds docs and validates wire input via real MCP', async () => {
     const contract = MEMORY_MCP_TOOL_CONTRACTS[MEMORY_MCP_TOOL_NAMES.PAIR_PAUSE];
-    expect(contract.description).toContain('Pause pair');
+    expect(contract.description).toContain('timed resume');
     const prop = (contract.inputSchema.properties as Record<string, Record<string, unknown>>).autoResumeSeconds;
     expect(prop).toMatchObject({
       type: 'integer',
@@ -463,6 +470,7 @@ describe('pair_pause timed auto-resume', () => {
       const toolsList = await client.listTools();
       const livePairPause = toolsList.tools.find((t) => t.name === MEMORY_MCP_TOOL_NAMES.PAIR_PAUSE);
       expect(livePairPause).toBeDefined();
+      expect(livePairPause!.description).toContain('timed resume');
       expect(livePairPause!.inputSchema.required ?? []).not.toContain('autoResumeSeconds');
       const liveProp = (livePairPause!.inputSchema.properties as Record<string, Record<string, unknown>>).autoResumeSeconds;
       expect(liveProp).toMatchObject({
