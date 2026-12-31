@@ -170,6 +170,8 @@ export interface AdvisoryAdvisorMetadata {
   adopted?: boolean;
   /** True when the system currently owns a leading managed Council Shared Identity block. */
   hasManagedSharedBlock?: boolean;
+  /** True when the system generated the advisor's individual identity wrapper block. */
+  hasManagedIndividualBlock?: boolean;
   /** True when user-authored markers inside an adopted identity were escaped on injection. */
   sharedMarkersEscaped?: boolean;
 }
@@ -527,6 +529,9 @@ export function normalizeAdvisorMetadata(raw: unknown): AdvisoryAdvisorMetadata 
   const hasManagedSharedBlock = obj.hasManagedSharedBlock === true
     ? true
     : (obj.hasManagedSharedBlock === false ? false : undefined);
+  const hasManagedIndividualBlock = obj.hasManagedIndividualBlock === true
+    ? true
+    : (obj.hasManagedIndividualBlock === false ? false : undefined);
   const sharedMarkersEscaped = obj.sharedMarkersEscaped === true;
   return {
     slotId: truncateCodePoints(slotId, ADVISORY_COUNCIL_ROLE_KEY_MAX_CHARS),
@@ -537,6 +542,7 @@ export function normalizeAdvisorMetadata(raw: unknown): AdvisoryAdvisorMetadata 
     ...(parentBrainSession ? { parentBrainSession } : {}),
     ...(adopted ? { adopted: true } : {}),
     ...(hasManagedSharedBlock !== undefined ? { hasManagedSharedBlock } : {}),
+    ...(hasManagedIndividualBlock !== undefined ? { hasManagedIndividualBlock } : {}),
     ...(sharedMarkersEscaped ? { sharedMarkersEscaped: true } : {}),
   };
 }

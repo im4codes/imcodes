@@ -559,14 +559,135 @@ describe('daemon two-layer Advisory Council identities', () => {
     expect(h.getContent(sub.name)).toBe(original);
     expect(h.getContent(sub.name)).not.toContain('<!--\\');
 
-    // Re-inject shared -> detach restores exact original byte-for-byte.
+    // Re-inject shared -> update V2 -> V3 (no double-escaping!) -> detach restores exact original byte-for-byte.
     expect((await executeAdvisoryCouncilManage(
       'deck_app_brain',
       { action: ADVISORY_COUNCIL_ACTION.UPDATE_IDENTITIES, sharedIdentity: 'Managed Shared V2' },
       h.deps,
     )).ok).toBe(true);
+    expect((await executeAdvisoryCouncilManage(
+      'deck_app_brain',
+      { action: ADVISORY_COUNCIL_ACTION.UPDATE_IDENTITIES, sharedIdentity: 'Managed Shared V3' },
+      h.deps,
+    )).ok).toBe(true);
+    expect(h.getContent(sub.name)).not.toContain('<!--\\\\');
     expect((await detachAdvisoryCouncilSlot('deck_app_brain', { subSessionName: sub.name }, h.deps)).ok).toBe(true);
     expect(h.getContent(sub.name)).toBe(original);
+  });
+
+  it('keeps prevConfig.sharedIdentity on failed apply rollback so omitted-shared re-apply and single-slot edit never diverge (R4 P0 #1)', async () => {
+    const h = makeHarness();
+    const initial = await applyAdvisoryCouncilConfig(
+      'deck_app_brain',
+      { templateId: 'ops_infra_2', sharedIdentity: 'V1' },
+      h.deps,
+    );
+    expect(initial.ok).toBe(true);
+    const [s1, s2] = initial.config!.slots;
+    const sub1 = s1!.sessionName!;
+    const sub2 = s2!.sessionName!;
+
+    // Fail on slot 2 while applying V2.
+    const origPut = h.deps.putIdentity!;
+    let failSlot2 = true;
+    h.deps.putIdentity = async (args) => {
+      if (failSlot2 && args.scopeKey === sessionIdentitySessionKey('srv_1', sub2)) {
+        failSlot2 = false;
+        throw new Error('slot2 write failed');
+      }
+      return origPut(args);
+    };
+    const failed = await applyAdvisoryCouncilConfig(
+      'deck_app_brain',
+      { templateId: 'ops_infra_2', sharedIdentity: 'V2' },
+      h.deps,
+    );
+    expect(failed.ok).toBe(false);
+    // Persisted config AND both live advisors must stay on V1!
+    expect(failed.config?.sharedIdentity).toBe('V1');
+    expect(getAdvisoryCouncilConfigFromSession(h.localStore.get('deck_app_brain'))?.sharedIdentity).toBe('V1');
+    expect(extractCouncilSharedIdentity(h.getContent(sub1))).toBe('V1');
+    expect(extractCouncilSharedIdentity(h.getContent(sub2))).toBe('V1');
+
+    // Re-applying same template while omitting sharedIdentity preserves consistent V1 everywhere.
+    const reApplyOmit = await applyAdvisoryCouncilConfig(
+      'deck_app_brain',
+      { templateId: 'ops_infra_2' },
+      h.deps,
+    );
+    expect(reApplyOmit.ok).toBe(true);
+    expect(reApplyOmit.config?.sharedIdentity).toBe('V1');
+    expect(extractCouncilSharedIdentity(h.getContent(sub1))).toBe('V1');
+    expect(extractCouncilSharedIdentity(h.getContent(sub2))).toBe('V1');
+
+    // Editing only slot 1's individual identity keeps V1 on both advisors (never V2/V1 split).
+    const editOne = await executeAdvisoryCouncilManage(
+      'deck_app_brain',
+      { action: ADVISORY_COUNCIL_ACTION.UPDATE_IDENTITIES, slotId: s1!.slotId, roleGuidance: 'Focus rollback safety.' },
+      h.deps,
+    );
+    expect(editOne.ok).toBe(true);
+    expect(extractCouncilSharedIdentity(h.getContent(sub1))).toBe('V1');
+    expect(extractCouncilSharedIdentity(h.getContent(sub2))).toBe('V1');
+  });
+
+  it('never escapes system-generated individual block or leaks boilerplate snapshot when setting sharedIdentity on a blank created advisor (R4 P0 #2)', async () => {
+    const h = makeHarness();
+    const initial = await applyAdvisoryCouncilConfig(
+      'deck_app_brain',
+      {
+        slots: [{ slotId: 'slot_1', roleKey: 'custom_role', roleLabel: 'Custom Role' }],
+      },
+      h.deps,
+    );
+    expect(initial.ok).toBe(true);
+    const sub1 = initial.config!.slots[0]!.sessionName!;
+    const originalIndividualBlock = h.getContent(sub1)!;
+    expect(originalIndividualBlock).toContain('<!-- IMCODES_ADVISOR_INDIVIDUAL_IDENTITY_START -->');
+    expect(originalIndividualBlock).not.toContain('<!--\\');
+
+    // First-time sharedIdentity injection via update_identities.
+    const updShared = await executeAdvisoryCouncilManage(
+      'deck_app_brain',
+      { action: ADVISORY_COUNCIL_ACTION.UPDATE_IDENTITIES, sharedIdentity: 'First Council Rule' },
+      h.deps,
+    );
+    expect(updShared.ok).toBe(true);
+    const afterInject = h.getContent(sub1)!;
+    expect(extractCouncilSharedIdentity(afterInject)).toBe('First Council Rule');
+    expect(afterInject).not.toContain('<!--\\');
+    expect(stripCouncilSharedIdentityBlock(afterInject, { isManaged: true })).toBe(originalIndividualBlock);
+    expect(updShared.slotIdentities?.slot_1).toEqual({
+      content: '',
+      source: 'empty',
+      overLimit: false,
+      sessionName: sub1,
+    });
+
+    // Clearing sharedIdentity restores the exact original individual wrapper bytes and keeps snapshot empty.
+    const clrShared = await executeAdvisoryCouncilManage(
+      'deck_app_brain',
+      { action: ADVISORY_COUNCIL_ACTION.UPDATE_IDENTITIES, sharedIdentity: '' },
+      h.deps,
+    );
+    expect(clrShared.ok).toBe(true);
+    expect(h.getContent(sub1)).toBe(originalIndividualBlock);
+    expect(clrShared.slotIdentities?.slot_1).toEqual({
+      content: '',
+      source: 'empty',
+      overLimit: false,
+      sessionName: sub1,
+    });
+
+    // Editing individual identity once produces exactly ONE role description block.
+    const editOnce = await executeAdvisoryCouncilManage(
+      'deck_app_brain',
+      { action: ADVISORY_COUNCIL_ACTION.UPDATE_IDENTITIES, slotId: 'slot_1', roleGuidance: 'Focus on SQL locks.' },
+      h.deps,
+    );
+    expect(editOnce.ok).toBe(true);
+    expect(h.getContent(sub1)!.split('# Advisory Council Member')).toHaveLength(2);
+    expect(editOnce.slotIdentities?.slot_1?.content).toBe('Focus on SQL locks.');
   });
 
   it('rolls back reused slot metadata/applied config on apply failure and retries refresh for guidance-only apply (R3 P0 #3)', async () => {

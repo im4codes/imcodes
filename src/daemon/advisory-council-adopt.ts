@@ -606,6 +606,7 @@ export async function adoptSubSessionUnlocked(
     parentBrainSession: brain.name,
     adopted: true,
     hasManagedSharedBlock: hasSharedIdentity,
+    hasManagedIndividualBlock: Boolean(roleGuidance || !hasExistingIdentity),
     ...(composed.escapedExisting ? { sharedMarkersEscaped: true } : {}),
   };
   const updatedTarget: SessionRecord = {

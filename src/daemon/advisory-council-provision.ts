@@ -71,6 +71,7 @@ import {
 import {
   defaultRefreshSessionIdentity,
   getAdvisoryCouncilIdentitiesUnlocked,
+  isAdvisorManagedIndividualBlock,
   isAdvisorManagedSharedBlock,
   normalizeRefreshResult,
   rollbackIdentityWritesWithCas,
@@ -654,7 +655,8 @@ async function applyAdvisoryCouncilConfigUnlocked(
     const convergedConfig: AdvisoryCouncilConfig = {
       templateId: survivingSlots.length > 0 ? templateHint : null,
       slots: survivingSlots,
-      ...(effectiveSharedIdentity ? { sharedIdentity: effectiveSharedIdentity } : {}),
+      // Keep previously committed sharedIdentity on rollback so omitted-shared retries stay consistent.
+      ...(prevConfig?.sharedIdentity ? { sharedIdentity: prevConfig.sharedIdentity } : {}),
       defaultVisibility: effectiveVisibility,
       timeoutSec: effectiveTimeoutSec,
       driftWatchdogMode: effectiveDriftMode,
@@ -812,6 +814,7 @@ async function applyAdvisoryCouncilConfigUnlocked(
         undefined,
         Boolean(prevConfig?.sharedIdentity),
       );
+      let nextHasManagedIndividual = !isAdopted || prevMeta?.hasManagedIndividualBlock === true;
       let nextEscaped = Boolean(prevMeta?.sharedMarkersEscaped);
       let metaChanged = false;
       if (checkIdentity) {
@@ -827,6 +830,8 @@ async function applyAdvisoryCouncilConfigUnlocked(
               existingContent,
               Boolean(prevConfig?.sharedIdentity),
             );
+            const hasManagedInd = isAdvisorManagedIndividualBlock(prevMeta, slot);
+            nextHasManagedIndividual = replaceIndividual ? true : hasManagedInd;
             const actualShared = extractCouncilSharedIdentity(existingContent, {
               isManaged: hasManagedShared,
             });
@@ -844,6 +849,8 @@ async function applyAdvisoryCouncilConfigUnlocked(
               sharedIdentity: effectiveSharedIdentity,
               existingContent,
               existingIsManaged: hasManagedShared,
+              existingIndividualIsManaged: hasManagedInd,
+              existingBodyAlreadyEscaped: prevMeta?.sharedMarkersEscaped === true,
               unescapeBodyWhenUnwrapped: prevMeta?.sharedMarkersEscaped === true && !effectiveSharedIdentity,
             });
           },
@@ -854,10 +861,11 @@ async function applyAdvisoryCouncilConfigUnlocked(
         }
         identityChanged = writeRes.changed;
         nextHasManaged = Boolean(effectiveSharedIdentity);
-        nextEscaped = effectiveSharedIdentity
-          ? Boolean(prevMeta?.sharedMarkersEscaped || writeRes.escapedExisting)
-          : false;
+        nextEscaped = (replaceIndividual || !effectiveSharedIdentity)
+          ? false
+          : Boolean(prevMeta?.sharedMarkersEscaped || writeRes.escapedExisting);
         metaChanged = prevMeta?.hasManagedSharedBlock !== nextHasManaged
+          || prevMeta?.hasManagedIndividualBlock !== nextHasManagedIndividual
           || Boolean(prevMeta?.sharedMarkersEscaped) !== nextEscaped;
         if (writeRes.changed) {
           appliedReusedWrites.push({
@@ -884,6 +892,7 @@ async function applyAdvisoryCouncilConfigUnlocked(
           parentBrainSession: brain.name,
           ...(isAdopted ? { adopted: true } : {}),
           hasManagedSharedBlock: nextHasManaged,
+          hasManagedIndividualBlock: nextHasManagedIndividual,
           ...(nextEscaped ? { sharedMarkersEscaped: true } : {}),
         }, { pin: true });
         const updatedAdvisor: SessionRecord = {
@@ -943,6 +952,7 @@ async function applyAdvisoryCouncilConfigUnlocked(
             stance: slot.stance,
             parentBrainSession: brain.name,
             hasManagedSharedBlock: Boolean(effectiveSharedIdentity),
+            hasManagedIndividualBlock: true,
           },
         },
         deps.createSubSessionDeps,

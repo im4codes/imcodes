@@ -151,11 +151,15 @@ describe('shared/advisory-council-identity', () => {
       sharedIdentity: 'Council rule V2',
       existingContent: injected.content,
       existingIsManaged: true,
+      existingIndividualIsManaged: false,
+      existingBodyAlreadyEscaped: true,
     });
     const updatedTwice = composeAdvisorSessionIdentityDetailed({
       sharedIdentity: 'Council rule V2',
       existingContent: updatedOnce.content,
       existingIsManaged: true,
+      existingIndividualIsManaged: false,
+      existingBodyAlreadyEscaped: true,
     });
     expect(updatedOnce.content).toBe(updatedTwice.content);
     expect(extractCouncilSharedIdentity(updatedOnce.content)).toBe('Council rule V2');
@@ -169,6 +173,7 @@ describe('shared/advisory-council-identity', () => {
       sharedIdentity: '',
       existingContent: updatedOnce.content,
       existingIsManaged: true,
+      existingIndividualIsManaged: false,
       unescapeBodyWhenUnwrapped: true,
     });
     expect(cleared.content).toBe(rawUserIdentity);

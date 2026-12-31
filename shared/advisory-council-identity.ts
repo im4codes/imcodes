@@ -290,12 +290,18 @@ export function composeAdvisorSessionIdentityDetailed(params: {
   individualIdentity?: string | null;
   existingContent?: string | null;
   existingIsManaged?: boolean;
+  /** Independent ownership flag for the non-shared individual section; defaults to `existingIsManaged`. */
+  existingIndividualIsManaged?: boolean;
+  /** True when `existingContent`'s user body was already escaped once on a prior injection. */
+  existingBodyAlreadyEscaped?: boolean;
   unescapeBodyWhenUnwrapped?: boolean;
 }): { content: string; escapedExisting: boolean } {
   const sharedClean = typeof params.sharedIdentity === 'string'
     ? escapeCouncilIdentityMarkers(normalizeText(params.sharedIdentity).trim())
     : '';
-  const isManaged = params.existingIsManaged !== false;
+  const sharedIsManaged = params.existingIsManaged !== false;
+  const individualIsManaged = params.existingIndividualIsManaged ?? sharedIsManaged;
+  const bodyAlreadyEscaped = params.existingBodyAlreadyEscaped === true;
 
   let individualSection = '';
   let escapedExisting = false;
@@ -310,29 +316,30 @@ export function composeAdvisorSessionIdentityDetailed(params: {
       );
     }
   } else if (typeof params.existingContent === 'string') {
-    if (!isManaged) {
-      // Raw unmanaged custom identity: NEVER strip marker blocks or normalize line endings inside user text.
-      const rawBody = params.existingContent;
-      if (rawBody.trim()) {
-        if (sharedClean) {
-          const escaped = escapeCouncilIdentityMarkers(rawBody);
-          escapedExisting = escaped !== rawBody;
+    // Strip a leading shared block ONLY when the system actually owns it.
+    const body = sharedIsManaged
+      ? stripCouncilSharedIdentityBlock(params.existingContent, { isManaged: true })
+      : params.existingContent;
+    if (body.trim()) {
+      if (individualIsManaged) {
+        // System-generated individual wrapper: preserve verbatim (never backslash-escape its markers!).
+        individualSection = body;
+      } else if (sharedClean) {
+        if (bodyAlreadyEscaped) {
+          // Already escaped once on prior injection: keep verbatim (never double-escape).
+          individualSection = body;
+        } else {
+          // Raw unmanaged custom text being wrapped with a shared block: escape literal markers reversibly.
+          const escaped = escapeCouncilIdentityMarkers(body);
+          escapedExisting = escaped !== body;
           individualSection = escaped;
-        } else {
-          // No shared block being injected: leave raw unmanaged text byte-for-byte untouched.
-          individualSection = rawBody;
         }
-      }
-    } else {
-      const stripped = stripCouncilSharedIdentityBlock(params.existingContent, { isManaged: true });
-      if (stripped.trim()) {
-        // Already managed: preserve the entire non-shared individual section verbatim (incl. CRLF);
-        // unescape only when explicitly unwrapping the shared block back to raw text.
-        if (!sharedClean && params.unescapeBodyWhenUnwrapped) {
-          individualSection = unescapeCouncilIdentityMarkers(stripped);
-        } else {
-          individualSection = stripped;
-        }
+      } else if (params.unescapeBodyWhenUnwrapped && sharedIsManaged) {
+        // Unwrapping a previously escaped adopted body back to raw text.
+        individualSection = unescapeCouncilIdentityMarkers(body);
+      } else {
+        // No shared block injected: leave raw unmanaged text byte-for-byte untouched.
+        individualSection = body;
       }
     }
   }

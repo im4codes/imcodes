@@ -281,6 +281,22 @@ export function isAdvisorManagedSharedBlock(
   return configHasSharedIdentity && hasManagedCouncilSharedIdentityBlock(content);
 }
 
+/**
+ * Determine whether an advisor's non-shared individual body is a system-generated
+ * `IMCODES_ADVISOR_INDIVIDUAL_IDENTITY` wrapper (true) vs raw user-authored text (false).
+ */
+export function isAdvisorManagedIndividualBlock(
+  meta: { adopted?: boolean; hasManagedIndividualBlock?: boolean; sharedMarkersEscaped?: boolean } | null | undefined,
+  slot: { adopted?: boolean; roleGuidance?: string } | null | undefined,
+): boolean {
+  if (meta?.hasManagedIndividualBlock === true) return true;
+  if (meta?.hasManagedIndividualBlock === false) return false;
+  if (meta?.sharedMarkersEscaped === true) return false;
+  const isAdopted = slot?.adopted === true || meta?.adopted === true;
+  if (!isAdopted) return true;
+  return Boolean(slot?.roleGuidance && slot.roleGuidance.trim());
+}
+
 export async function readSlotIdentitySnapshots(
   slots: readonly AdvisoryCouncilSlotConfig[],
   serverId: string,
@@ -319,11 +335,11 @@ export async function readSlotIdentitySnapshots(
         };
         continue;
       }
-      // Do not surface boilerplate generated for non-adopted role identities when roleGuidance is empty.
-      const isAdopted = slot.adopted === true;
+      // Do not surface boilerplate generated for non-adopted (or system-managed) role identities when roleGuidance is empty.
       const meta = getAdvisorMetadataFromSession(lookup(slot.sessionName));
       const isManagedShared = isAdvisorManagedSharedBlock(meta, existing.content, configHasSharedIdentity);
-      if (!isAdopted && hasManagedAdvisorIndividualBlock(existing.content)) {
+      const isManagedIndividual = isAdvisorManagedIndividualBlock(meta, slot);
+      if (isManagedIndividual && hasManagedAdvisorIndividualBlock(existing.content)) {
         snapshots[slot.slotId] = {
           content: '',
           source: 'empty',
@@ -477,6 +493,7 @@ export async function updateAdvisoryCouncilIdentitiesUnlocked(
   const metaUpdates: Array<{
     sessionName: string;
     hasManagedSharedBlock: boolean;
+    hasManagedIndividualBlock: boolean;
     sharedMarkersEscaped: boolean;
   }> = [];
 
@@ -488,6 +505,8 @@ export async function updateAdvisoryCouncilIdentitiesUnlocked(
     const isAdopted = slot.adopted === true || prevMeta?.adopted === true;
     const scopeKey = sessionIdentitySessionKey(serverId, sessionName);
 
+    let replacedIndividualThisSlot = false;
+    let nextHasManagedIndividual = !isAdopted || prevMeta?.hasManagedIndividualBlock === true;
     const writeRes = await writeIdentityWithCasRetry({
       scopeKey,
       sessionName,
@@ -499,7 +518,8 @@ export async function updateAdvisoryCouncilIdentitiesUnlocked(
           previousContent,
           Boolean(prevConfig?.sharedIdentity),
         );
-        const hasManagedInd = hasManagedAdvisorIndividualBlock(previousContent);
+        const hasManagedInd = isAdvisorManagedIndividualBlock(prevMeta, slot);
+        nextHasManagedIndividual = hasManagedInd;
         // When a user explicitly clears roleGuidance on an adopted slot:
         //  - if it was previously managed as role guidance (wrapper or stored roleGuidance),
         //    rebuild role baseline WITHOUT the old guidance so old instructions are actually removed;
@@ -513,6 +533,8 @@ export async function updateAdvisoryCouncilIdentitiesUnlocked(
         );
 
         if (shouldReplaceIndividual) {
+          replacedIndividualThisSlot = true;
+          nextHasManagedIndividual = true;
           const detailed = composeAdvisorSessionIdentityDetailed({
             sharedIdentity: nextSharedIdentity,
             individualIdentity: buildAdvisorRoleIdentity({
@@ -528,13 +550,14 @@ export async function updateAdvisoryCouncilIdentitiesUnlocked(
         }
 
         // Updating sharedIdentity alone ALWAYS preserves every advisor's existing individual text.
-        // Only treat the body as managed when the system actually owns a leading shared block;
-        // otherwise escape literal paired markers reversibly (and leave raw text intact on clear).
-        const existingIsManaged = hasManagedShared;
+        // Keep shared-block ownership and individual-body ownership strictly separate so system-
+        // generated individual wrappers are NEVER backslash-escaped when injecting sharedIdentity.
         return composeAdvisorSessionIdentityDetailed({
           sharedIdentity: nextSharedIdentity,
           existingContent: previousContent,
-          existingIsManaged,
+          existingIsManaged: hasManagedShared,
+          existingIndividualIsManaged: hasManagedInd,
+          existingBodyAlreadyEscaped: prevMeta?.sharedMarkersEscaped === true,
           unescapeBodyWhenUnwrapped: prevMeta?.sharedMarkersEscaped === true && !nextSharedIdentity,
         });
       },
@@ -558,16 +581,18 @@ export async function updateAdvisoryCouncilIdentitiesUnlocked(
       });
     }
     const nextHasManaged = Boolean(nextSharedIdentity);
-    const nextEscaped = nextSharedIdentity
-      ? Boolean(prevMeta?.sharedMarkersEscaped || writeRes.escapedExisting)
-      : false;
+    const nextEscaped = (replacedIndividualThisSlot || !nextSharedIdentity)
+      ? false
+      : Boolean(prevMeta?.sharedMarkersEscaped || writeRes.escapedExisting);
     if (
       prevMeta?.hasManagedSharedBlock !== nextHasManaged
+      || prevMeta?.hasManagedIndividualBlock !== nextHasManagedIndividual
       || Boolean(prevMeta?.sharedMarkersEscaped) !== nextEscaped
     ) {
       metaUpdates.push({
         sessionName,
         hasManagedSharedBlock: nextHasManaged,
+        hasManagedIndividualBlock: nextHasManagedIndividual,
         sharedMarkersEscaped: nextEscaped,
       });
     }
@@ -577,10 +602,16 @@ export async function updateAdvisoryCouncilIdentitiesUnlocked(
     const cur = lookup(metaUpd.sessionName);
     const meta = cur ? getAdvisorMetadataFromSession(cur) : null;
     if (!cur || !meta) continue;
-    const { sharedMarkersEscaped: _oldEscaped, hasManagedSharedBlock: _oldManaged, ...restMeta } = meta;
+    const {
+      sharedMarkersEscaped: _oldEscaped,
+      hasManagedSharedBlock: _oldManaged,
+      hasManagedIndividualBlock: _oldInd,
+      ...restMeta
+    } = meta;
     const nextMeta = {
       ...restMeta,
       hasManagedSharedBlock: metaUpd.hasManagedSharedBlock,
+      hasManagedIndividualBlock: metaUpd.hasManagedIndividualBlock,
       ...(metaUpd.sharedMarkersEscaped ? { sharedMarkersEscaped: true } : {}),
     };
     const nextTc = patchTransportConfigAdvisor(
