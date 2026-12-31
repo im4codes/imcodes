@@ -483,3 +483,172 @@ fn wifi_endpoint_failover_only_allows_pre_command_errors() {
         );
     }
 }
+
+#[tokio::test]
+async fn closed_first_srv_and_multi_addr_srv_still_reach_later_live_endpoint() {
+    use crate::phone::ios_remote_pairing::{save_pairing_file, PairedIosDeviceMeta};
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine as _;
+    use idevice::remote_pairing::compute_auth_tag;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let backend = IosBackend::with_data_dir(dir.path().to_path_buf());
+    let udid = "00008140-001148123CC080BB";
+    let alt_irk = [0x77u8; 16];
+    let mut rp = RpPairingFile::generate("IM.codes-multi-srv");
+    rp.alt_irk = Some(alt_irk.to_vec());
+    save_pairing_file(dir.path(), udid, &rp).unwrap();
+
+    // Closed port simulates a stale SRV whose RemotePairing port is completely closed.
+    let closed_port = {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().port()
+    };
+
+    // Live listener on a non-default SRV port simulates the real reachable iPhone.
+    let live_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let live_port = live_listener.local_addr().unwrap().port();
+    let live_accepts = Arc::new(AtomicUsize::new(0));
+    let live_accepts_bg = live_accepts.clone();
+    let live_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = live_listener.accept().await {
+            live_accepts_bg.fetch_add(1, Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+
+    let service_id = "MULTI-SRV-DEVICE";
+    let auth_tag = B64.encode(compute_auth_tag(&alt_irk, service_id));
+    let meta = PairedIosDeviceMeta {
+        udid: udid.to_string(),
+        device_name: Some("Multi SRV iPhone".to_string()),
+        model: Some("iPhone17,3".to_string()),
+        last_ip: None,
+        last_port: None,
+        mdns_hostnames: vec!["Fallback-Host.local".to_string()],
+        updated_at_ms: 1,
+    };
+
+    // SRV 1 matches on Priority 1 (authTag) but has ALL RP ports closed.
+    // SRV 2 matches on Priority 1 (authTag) with multiple addresses where only the later IPv4 works.
+    let services = vec![
+        DiscoveredRemotePairingService {
+            instance_name: service_id.to_string(),
+            hostname: "Dead-SRV.local".to_string(),
+            port: closed_port,
+            endpoints: vec![WifiEndpoint {
+                addr: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+                scope_id: None,
+            }],
+            txt: HashMap::from([
+                ("identifier".to_string(), service_id.to_string()),
+                ("authTag".to_string(), auth_tag.clone()),
+            ]),
+        },
+        DiscoveredRemotePairingService {
+            instance_name: service_id.to_string(),
+            hostname: "Live-MultiAddr-SRV.local".to_string(),
+            port: live_port,
+            endpoints: vec![
+                WifiEndpoint {
+                    addr: IpAddr::V6(Ipv6Addr::LOCALHOST),
+                    scope_id: None,
+                },
+                WifiEndpoint {
+                    addr: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+                    scope_id: None,
+                },
+            ],
+            txt: HashMap::from([
+                ("identifier".to_string(), service_id.to_string()),
+                ("authTag".to_string(), auth_tag.clone()),
+            ]),
+        },
+        // Priority 2 hostname-only entry must stay ranked after Priority 1 authTag matches.
+        DiscoveredRemotePairingService {
+            instance_name: "HOST-ONLY".to_string(),
+            hostname: "Fallback-Host.local".to_string(),
+            port: closed_port,
+            endpoints: vec![WifiEndpoint {
+                addr: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+                scope_id: None,
+            }],
+            txt: HashMap::new(),
+        },
+    ];
+
+    let all_matches = match_discovered_services_for_pairing(&rp, Some(&meta), &services);
+    assert_eq!(all_matches.len(), 3);
+    assert_eq!(all_matches[0].hostname, "Dead-SRV.local");
+    assert_eq!(all_matches[1].hostname, "Live-MultiAddr-SRV.local");
+    assert_eq!(all_matches[2].hostname, "Fallback-Host.local");
+    assert_eq!(
+        all_matches[2].match_kind,
+        crate::phone::ios_mdns::RemotePairingMatchKind::Hostname
+    );
+
+    *backend.mdns_services_override.lock().unwrap() = Some(services.clone());
+
+    // 1. Supplied-batch resolution skips dead SRV 1 and probes SRV 2's later live IPv4 endpoint.
+    let empty = HashSet::new();
+    let (ep, port, ports, host) = backend
+        .resolve_persisted_wifi_device(udid, &rp, Some(&meta), Some(&services), &empty, true)
+        .await
+        .expect("must advance past closed SRV 1 to live SRV 2");
+    assert_eq!(ep.addr, IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)));
+    assert_eq!(port, live_port);
+    assert!(ports.rp_49152);
+    assert_eq!(host.as_deref(), Some("Live-MultiAddr-SRV.local"));
+
+    // 2. Control failover browse path (mdns_services = None) also advances past closed SRV 1.
+    let (fb_ep, fb_port, fb_ports, _) = backend
+        .resolve_mdns_wifi_fallback(udid, &empty)
+        .await
+        .expect("control mDNS fallback must advance past closed SRV 1 to live SRV 2");
+    assert_eq!(fb_ep.addr, IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)));
+    assert_eq!(fb_port, live_port);
+    assert!(fb_ports.rp_49152);
+
+    // 3. list_devices() performs exactly 1 mDNS browse and reaches live_port.
+    live_accepts.store(0, Ordering::SeqCst);
+    backend.mdns_browse_count.store(0, Ordering::SeqCst);
+    let listed = backend.list_devices().await.unwrap();
+    let matches: Vec<_> = listed.iter().filter(|d| d.id == udid).collect();
+    assert_eq!(matches.len(), 1);
+    assert_eq!(backend.mdns_browse_count.load(Ordering::SeqCst), 1);
+    assert!(live_accepts.load(Ordering::SeqCst) >= 1);
+
+    // 4. Single SRV publishing 3 endpoints must yield matched_endpoints == 3 (not capped by srv count).
+    let single_srv_3_addrs = vec![DiscoveredRemotePairingService {
+        instance_name: service_id.to_string(),
+        hostname: "Three-Addrs.local".to_string(),
+        port: live_port,
+        endpoints: vec![
+            WifiEndpoint {
+                addr: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
+                scope_id: None,
+            },
+            WifiEndpoint {
+                addr: IpAddr::V6(Ipv6Addr::LOCALHOST),
+                scope_id: None,
+            },
+            WifiEndpoint {
+                addr: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+                scope_id: None,
+            },
+        ],
+        txt: HashMap::from([
+            ("identifier".to_string(), service_id.to_string()),
+            ("authTag".to_string(), auth_tag),
+        ]),
+    }];
+    let count: usize = match_discovered_services_for_pairing(&rp, None, &single_srv_3_addrs)
+        .iter()
+        .map(|m| m.endpoints.len())
+        .sum();
+    assert_eq!(count, 3);
+
+    live_task.abort();
+}

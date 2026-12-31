@@ -155,6 +155,33 @@ impl IosBackend {
         let _ = update_paired_device_endpoint(&self.data_dir, udid, ep.addr, rp_port, hostname);
     }
 
+    pub(super) async fn probe_matched_services(
+        &self,
+        matches: &[crate::phone::ios_mdns::MatchedRemotePairingService],
+        deadline: Instant,
+    ) -> Option<(WifiEndpoint, u16, WifiPortProbe, Option<String>)> {
+        let mut lockdown_fallback: Option<(WifiEndpoint, u16, WifiPortProbe, Option<String>)> =
+            None;
+        for matched in matches {
+            if deadline.saturating_duration_since(Instant::now()).is_zero() {
+                break;
+            }
+            if let Some((ep, ports)) = self
+                .probe_candidates_for_port(&matched.endpoints, matched.port, deadline)
+                .await
+            {
+                if ports.rp_49152 {
+                    return Some((ep, matched.port, ports, Some(matched.hostname.clone())));
+                }
+                if lockdown_fallback.is_none() && ports.lockdown_62078 {
+                    lockdown_fallback =
+                        Some((ep, matched.port, ports, Some(matched.hostname.clone())));
+                }
+            }
+        }
+        lockdown_fallback
+    }
+
     pub(super) async fn resolve_persisted_wifi_device(
         &self,
         device_id: &str,
@@ -164,7 +191,28 @@ impl IosBackend {
         excluded: &HashSet<(IpAddr, u16)>,
         prefer_mdns: bool,
     ) -> Option<(WifiEndpoint, u16, WifiPortProbe, Option<String>)> {
-        let deadline = Instant::now() + WIFI_DISCOVERY_BUDGET;
+        self.resolve_persisted_wifi_device_with_deadline(
+            device_id,
+            rp,
+            meta,
+            mdns_services,
+            excluded,
+            prefer_mdns,
+            Instant::now() + WIFI_DISCOVERY_BUDGET,
+        )
+        .await
+    }
+
+    pub(super) async fn resolve_persisted_wifi_device_with_deadline(
+        &self,
+        device_id: &str,
+        rp: &RpPairingFile,
+        meta: Option<&PairedIosDeviceMeta>,
+        mdns_services: Option<&[DiscoveredRemotePairingService]>,
+        excluded: &HashSet<(IpAddr, u16)>,
+        prefer_mdns: bool,
+        deadline: Instant,
+    ) -> Option<(WifiEndpoint, u16, WifiPortProbe, Option<String>)> {
         let preferred_port = self.preferred_rp_port(device_id, meta);
         let mut lockdown_fallback: Option<(WifiEndpoint, u16, WifiPortProbe, Option<String>)> =
             None;
@@ -175,19 +223,18 @@ impl IosBackend {
                 }
             };
 
-        // 1. Live mDNS match (authTag > hostname > IP) when browse results are supplied.
+        // 1. Live mDNS matches in strict priority order (authTag > hostname > IP);
+        //    keep probing subsequent matching SRVs when an earlier SRV has no live RP port.
         if let Some(services) = mdns_services {
             let filtered = Self::filter_excluded_services(services, excluded);
-            if let Some(matched) = match_discovered_service_for_pairing(rp, meta, &filtered) {
-                if let Some((ep, ports)) = self
-                    .probe_candidates_for_port(&matched.endpoints, matched.port, deadline)
-                    .await
-                {
-                    if ports.rp_49152 {
-                        return Some((ep, matched.port, ports, Some(matched.hostname)));
-                    }
-                    record_fallback(ep, matched.port, ports, Some(matched.hostname));
+            let matches = match_discovered_services_for_pairing(rp, meta, &filtered);
+            if let Some((ep, port, ports, host)) =
+                self.probe_matched_services(&matches, deadline).await
+            {
+                if ports.rp_49152 {
+                    return Some((ep, port, ports, host));
                 }
+                record_fallback(ep, port, ports, host);
             }
         }
 
@@ -276,17 +323,15 @@ impl IosBackend {
         if mdns_services.is_none() {
             let services = self.browse_remotepairing().await;
             let filtered = Self::filter_excluded_services(&services, excluded);
-            if let Some(matched) = match_discovered_service_for_pairing(rp, meta, &filtered) {
-                let browse_deadline = Instant::now() + WIFI_DISCOVERY_BUDGET;
-                if let Some((ep, ports)) = self
-                    .probe_candidates_for_port(&matched.endpoints, matched.port, browse_deadline)
-                    .await
-                {
-                    if ports.rp_49152 {
-                        return Some((ep, matched.port, ports, Some(matched.hostname)));
-                    }
-                    record_fallback(ep, matched.port, ports, Some(matched.hostname));
+            let matches = match_discovered_services_for_pairing(rp, meta, &filtered);
+            let browse_deadline = Instant::now() + WIFI_DISCOVERY_BUDGET;
+            if let Some((ep, port, ports, host)) =
+                self.probe_matched_services(&matches, browse_deadline).await
+            {
+                if ports.rp_49152 {
+                    return Some((ep, port, ports, host));
                 }
+                record_fallback(ep, port, ports, host);
             }
         }
 

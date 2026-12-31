@@ -351,21 +351,25 @@ fn normalize_hostname(host: &str) -> String {
     host.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
-/// Match a discovered `_remotepairing._tcp.local.` service to a persisted paired device.
-///
-/// Priority:
+/// Match all discovered `_remotepairing._tcp.local.` services for a persisted paired device,
+/// ordered strictly by identity priority:
 /// 1. Cryptographic `authTag` verification via `PeerDevice::validate_auth_tag(alt_irk, id, tag)`
 ///    (immune to DHCP IP and hostname changes).
 /// 2. Case-insensitive `.local` hostname match against `meta.mdns_hostnames`.
 /// 3. Normalized IP match against `meta.last_ip`.
-pub fn match_discovered_service_for_pairing(
+///
+/// Each input service appears at most once (under its highest-priority match kind).
+pub fn match_discovered_services_for_pairing(
     rp: &RpPairingFile,
     meta: Option<&PairedIosDeviceMeta>,
     services: &[DiscoveredRemotePairingService],
-) -> Option<MatchedRemotePairingService> {
+) -> Vec<MatchedRemotePairingService> {
+    let mut matched = Vec::new();
+    let mut seen_indices = vec![false; services.len()];
+
     // Priority 1: cryptographic authTag match.
     if let Some(alt_irk) = rp.alt_irk().filter(|k| k.len() == 16) {
-        for svc in services {
+        for (idx, svc) in services.iter().enumerate() {
             let Some(auth_tag) = txt_value_ci(&svc.txt, "authTag").filter(|s| !s.is_empty()) else {
                 continue;
             };
@@ -380,7 +384,8 @@ pub fn match_discovered_service_for_pairing(
                 .iter()
                 .any(|cand| PeerDevice::validate_auth_tag(alt_irk, cand, auth_tag))
             {
-                return Some(MatchedRemotePairingService {
+                seen_indices[idx] = true;
+                matched.push(MatchedRemotePairingService {
                     endpoints: svc.endpoints.clone(),
                     port: svc.port,
                     hostname: svc.hostname.clone(),
@@ -390,7 +395,9 @@ pub fn match_discovered_service_for_pairing(
         }
     }
 
-    let meta = meta?;
+    let Some(meta) = meta else {
+        return matched;
+    };
 
     // Priority 2: `.local` hostname match.
     if !meta.mdns_hostnames.is_empty() {
@@ -400,10 +407,14 @@ pub fn match_discovered_service_for_pairing(
             .map(|h| normalize_hostname(h))
             .filter(|h| !h.is_empty())
             .collect();
-        for svc in services {
+        for (idx, svc) in services.iter().enumerate() {
+            if seen_indices[idx] {
+                continue;
+            }
             let host = normalize_hostname(&svc.hostname);
             if !host.is_empty() && wanted.iter().any(|w| w == &host) {
-                return Some(MatchedRemotePairingService {
+                seen_indices[idx] = true;
+                matched.push(MatchedRemotePairingService {
                     endpoints: svc.endpoints.clone(),
                     port: svc.port,
                     hostname: svc.hostname.clone(),
@@ -420,13 +431,17 @@ pub fn match_discovered_service_for_pairing(
         .and_then(|s| s.trim().parse::<IpAddr>().ok())
         .map(normalize_ip_addr)
     {
-        for svc in services {
+        for (idx, svc) in services.iter().enumerate() {
+            if seen_indices[idx] {
+                continue;
+            }
             if svc
                 .endpoints
                 .iter()
                 .any(|ep| normalize_ip_addr(ep.addr) == last_ip)
             {
-                return Some(MatchedRemotePairingService {
+                seen_indices[idx] = true;
+                matched.push(MatchedRemotePairingService {
                     endpoints: svc.endpoints.clone(),
                     port: svc.port,
                     hostname: svc.hostname.clone(),
@@ -436,7 +451,18 @@ pub fn match_discovered_service_for_pairing(
         }
     }
 
-    None
+    matched
+}
+
+/// Match the highest-priority discovered `_remotepairing._tcp.local.` service to a paired device.
+pub fn match_discovered_service_for_pairing(
+    rp: &RpPairingFile,
+    meta: Option<&PairedIosDeviceMeta>,
+    services: &[DiscoveredRemotePairingService],
+) -> Option<MatchedRemotePairingService> {
+    match_discovered_services_for_pairing(rp, meta, services)
+        .into_iter()
+        .next()
 }
 
 /// Find the live SRV port advertised by `_remotepairing._tcp.local.` matching `target_addr`.

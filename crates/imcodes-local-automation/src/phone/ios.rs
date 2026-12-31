@@ -24,7 +24,7 @@ use crate::phone::ios_coredevice::{
 };
 use crate::phone::ios_macos_native_tunnel::MACOS_LOCAL_NETWORK_PERMISSION_ERR;
 use crate::phone::ios_mdns::{
-    browse_remotepairing_services, match_discovered_service_for_pairing, normalize_ip_addr,
+    browse_remotepairing_services, match_discovered_services_for_pairing, normalize_ip_addr,
     DiscoveredRemotePairingService, DEFAULT_MDNS_BROWSE_TIMEOUT,
 };
 use crate::phone::ios_remote_pairing::{
@@ -64,6 +64,7 @@ const DEFAULT_LABEL: &str = "imcodes-local-automation";
 const WDA_TIMEOUT: Duration = Duration::from_secs(6);
 const WIFI_RESOLVE_TIMEOUT: Duration = Duration::from_millis(1500);
 const WIFI_DISCOVERY_BUDGET: Duration = Duration::from_secs(4);
+const MAX_LIST_CANDIDATES_PER_DEVICE: usize = 8;
 
 pub struct IosBackend {
     coredevice: CoreDeviceSessionManager,
@@ -1196,25 +1197,44 @@ impl PhoneBackend for IosBackend {
                         .as_ref()
                         .and_then(|m| m.device_name.clone())
                         .filter(|s| !s.trim().is_empty());
-                    // Try up to all matching endpoints from this single mDNS batch (capped)
-                    // without issuing another browse so a stale TCP-open service cannot hide
-                    // a live RemotePairing SRV later in the same batch.
-                    let max_candidates = mdns_services.len().clamp(1, 4) + 1;
+                    // Try all eligible endpoints across matching SRVs from this single mDNS
+                    // batch, bounded by both endpoint count and a shared per-device deadline so
+                    // a single SRV with multiple addresses or a dead earlier SRV cannot hide a
+                    // live RemotePairing endpoint later in the batch.
+                    let matched_endpoints: usize = match_discovered_services_for_pairing(
+                        &rec.pairing_file,
+                        rec.meta.as_ref(),
+                        &mdns_services,
+                    )
+                    .iter()
+                    .map(|m| m.endpoints.len())
+                    .sum();
+                    let max_candidates =
+                        matched_endpoints.clamp(1, MAX_LIST_CANDIDATES_PER_DEVICE) + 1;
+                    // Track discovery-probe budget separately from CoreDevice handshake time so
+                    // slow platform tunnel probes on candidate 1 cannot starve candidate 2.
+                    let mut probe_budget_left = WIFI_DISCOVERY_BUDGET;
                     let mut best_info: Option<PhoneDeviceInfo> = None;
                     let mut resolved_ready = false;
                     for attempt in 0..max_candidates {
+                        if probe_budget_left.is_zero() {
+                            break;
+                        }
                         let prefer_mdns = attempt > 0 || !excluded.is_empty();
-                        let Some((ep, rp_port, ports, hostname)) = self
-                            .resolve_persisted_wifi_device(
+                        let probe_start = Instant::now();
+                        let resolved = self
+                            .resolve_persisted_wifi_device_with_deadline(
                                 &rec.udid,
                                 &rec.pairing_file,
                                 rec.meta.as_ref(),
                                 Some(&mdns_services),
                                 &excluded,
                                 prefer_mdns,
+                                probe_start + probe_budget_left,
                             )
-                            .await
-                        else {
+                            .await;
+                        probe_budget_left = probe_budget_left.saturating_sub(probe_start.elapsed());
+                        let Some((ep, rp_port, ports, hostname)) = resolved else {
                             break;
                         };
                         if !ports.rp_49152 {
