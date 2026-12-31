@@ -34,6 +34,7 @@ public final class MobileAssistantAlarmReceiver extends BroadcastReceiver {
     public static final String EXTRA_LABEL = "label";
     public static final String EXTRA_NOTIFICATION_ID = "notification_id";
     public static final String EXTRA_ACCOUNT_SCOPE = "account_scope";
+    public static final String EXTRA_URL = "deep_link_url";
 
     private static final String ALARM_CHANNEL_ID = "imcodes_pa_alarms";
     private static final String REMINDER_CHANNEL_ID = "imcodes_pa_reminders";
@@ -188,6 +189,21 @@ public final class MobileAssistantAlarmReceiver extends BroadcastReceiver {
         ensureChannels(context);
         int notifId = REMINDER_NOTIF_BASE + Math.abs(id.hashCode() % 900);
 
+        String deepLinkUrl = MobileAssistantStore.normalizeDeepLinkUrl(intent.getStringExtra(EXTRA_URL));
+        if (deepLinkUrl == null) {
+            JSONArray storedReminders = store.loadRemindersForScope(intentScope);
+            for (int i = 0; i < storedReminders.length(); i++) {
+                JSONObject rem = storedReminders.optJSONObject(i);
+                if (rem != null && id.equals(rem.optString("id", ""))) {
+                    deepLinkUrl = MobileAssistantCalendarHelper.resolveReminderLaunchUrl(rem);
+                    break;
+                }
+            }
+        }
+        Intent openIntent = MobileAssistantCalendarHelper.buildReminderOpenIntent(context, deepLinkUrl);
+        PendingIntent openPi = PendingIntent.getActivity(
+                context, notifId, openIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
         Intent completeIntent = new Intent(context, MobileAssistantAlarmReceiver.class)
                 .setAction(ACTION_REMINDER_COMPLETE)
                 .putExtra(EXTRA_REMINDER_ID, id)
@@ -203,6 +219,7 @@ public final class MobileAssistantAlarmReceiver extends BroadcastReceiver {
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setCategory(NotificationCompat.CATEGORY_REMINDER)
                 .setAutoCancel(true)
+                .setContentIntent(openPi)
                 .addAction(0, context.getString(android.R.string.ok), completePi);
 
         NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);

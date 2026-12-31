@@ -10,6 +10,7 @@ import {
   MOBILE_ASSISTANT_LIMITS,
   MOBILE_ASSISTANT_MCP_TOOLS,
   MOBILE_ASSISTANT_MCP_TOOL_NAME_LIST,
+  buildMobileAssistantSessionDeepLink,
   type MobileAssistantCommand,
   type MobileAssistantMcpToolName,
 } from '../../shared/mobile-assistant.js';
@@ -110,6 +111,7 @@ const schemas: Record<MobileAssistantMcpToolName, z.ZodTypeAny> = {
     allDay: z.boolean().optional(),
     location: z.string().min(1).max(MOBILE_ASSISTANT_LIMITS.MAX_LOCATION_TEXT_CHARS).optional(),
     notes: z.string().min(1).max(MOBILE_ASSISTANT_LIMITS.MAX_NOTES_CHARS).optional(),
+    url: z.string().max(MOBILE_ASSISTANT_LIMITS.MAX_URL_CHARS).optional(),
     alarmOffsetMinutes: z.number().int().min(-MOBILE_ASSISTANT_LIMITS.MAX_ALARM_OFFSET_MINUTES).max(MOBILE_ASSISTANT_LIMITS.MAX_ALARM_OFFSET_MINUTES).optional(),
     dueIso: z.string().min(1).max(MOBILE_ASSISTANT_LIMITS.MAX_ISO_CHARS).optional(),
     priority: z.number().int().min(0).max(MOBILE_ASSISTANT_LIMITS.MAX_PRIORITY).optional(),
@@ -267,10 +269,14 @@ function invokeCommand(
 }
 
 export function createMobileAssistantMcpToolHandlers(
-  _caller: McpRuntimeCaller,
+  caller: McpRuntimeCaller,
   deps: MobileAssistantMcpToolDeps = {},
 ): Record<MobileAssistantMcpToolName, ToolHandler> {
   const options = deps.mobileAssistantClientOptions ?? {};
+  const defaultSessionUrl = buildMobileAssistantSessionDeepLink({
+    serverId: caller.serverId,
+    sessionName: caller.sessionName,
+  });
 
   const handlers: Record<MobileAssistantMcpToolName, ToolHandler> = {
     [MOBILE_ASSISTANT_MCP_TOOLS.STATUS]: async (input) => {
@@ -325,17 +331,22 @@ export function createMobileAssistantMcpToolHandlers(
             args,
             options,
           );
-        case MOBILE_ASSISTANT_CALENDAR_ACTION.CREATE_EVENT:
+        case MOBILE_ASSISTANT_CALENDAR_ACTION.CREATE_EVENT: {
+          const payload = pickDefined(args, ['title', 'startIso', 'endIso', 'allDay', 'location', 'notes', 'alarmOffsetMinutes', 'url']);
+          if (payload.url === undefined && defaultSessionUrl) {
+            payload.url = defaultSessionUrl;
+          }
           return invokeCommand(
             MOBILE_ASSISTANT_COMMAND.CALENDAR_CREATE_EVENT,
-            pickDefined(args, ['title', 'startIso', 'endIso', 'allDay', 'location', 'notes', 'alarmOffsetMinutes']),
+            payload,
             args,
             options,
           );
+        }
         case MOBILE_ASSISTANT_CALENDAR_ACTION.UPDATE_EVENT:
           return invokeCommand(
             MOBILE_ASSISTANT_COMMAND.CALENDAR_UPDATE_EVENT,
-            pickDefined(args, ['id', 'title', 'startIso', 'endIso', 'allDay', 'location', 'notes', 'alarmOffsetMinutes']),
+            pickDefined(args, ['id', 'title', 'startIso', 'endIso', 'allDay', 'location', 'notes', 'alarmOffsetMinutes', 'url']),
             args,
             options,
           );
@@ -348,13 +359,18 @@ export function createMobileAssistantMcpToolHandlers(
             args,
             options,
           );
-        case MOBILE_ASSISTANT_CALENDAR_ACTION.CREATE_REMINDER:
+        case MOBILE_ASSISTANT_CALENDAR_ACTION.CREATE_REMINDER: {
+          const payload = pickDefined(args, ['title', 'dueIso', 'priority', 'notes', 'url']);
+          if (payload.url === undefined && defaultSessionUrl) {
+            payload.url = defaultSessionUrl;
+          }
           return invokeCommand(
             MOBILE_ASSISTANT_COMMAND.REMINDERS_CREATE,
-            pickDefined(args, ['title', 'dueIso', 'priority', 'notes']),
+            payload,
             args,
             options,
           );
+        }
         case MOBILE_ASSISTANT_CALENDAR_ACTION.COMPLETE_REMINDER:
           return invokeCommand(
             MOBILE_ASSISTANT_COMMAND.REMINDERS_COMPLETE,

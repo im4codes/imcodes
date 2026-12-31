@@ -566,7 +566,8 @@ public final class MobileAssistantAlarmHelper {
                         rem.optString("id", ""),
                         rem.optString("title", "Reminder"),
                         dueAtMs,
-                        activeScope
+                        activeScope,
+                        rem.optString("url", null)
                 );
             }
         }

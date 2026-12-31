@@ -9354,6 +9354,10 @@
             "minLength": 1,
             "maxLength": 2000
           },
+          "url": {
+            "type": "string",
+            "maxLength": 512
+          },
           "alarmOffsetMinutes": {
             "type": "integer",
             "minimum": -10080,

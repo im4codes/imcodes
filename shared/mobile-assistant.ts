@@ -216,6 +216,7 @@ export const MOBILE_ASSISTANT_LIMITS = Object.freeze({
   MAX_TITLE_CHARS: 300,
   MAX_LOCATION_TEXT_CHARS: 300,
   MAX_NOTES_CHARS: 2_000,
+  MAX_URL_CHARS: 512,
   MAX_ISO_CHARS: 64,
   MAX_ERROR_CODE_CHARS: 64,
   MAX_ERROR_MESSAGE_CHARS: 500,
@@ -307,6 +308,57 @@ export interface MobileAssistantInvokeResponse {
 const COMMAND_SET: ReadonlySet<string> = new Set(MOBILE_ASSISTANT_COMMAND_LIST);
 const ALARM_KIND_SET: ReadonlySet<string> = new Set(Object.values(MOBILE_ASSISTANT_ALARM_KIND));
 const SAFE_ID_RE = /^[A-Za-z0-9._:-]{1,256}$/;
+const ANY_CONTROL_CHAR_RE = /[\x00-\x1F\x7F]/;
+const ANY_WHITESPACE_OR_CONTROL_RE = /[\s\x00-\x1F\x7F]/;
+const RAW_AUTHORITY_USERINFO_RE = /^(?:imcodes|https):\/\/[^/?#]*@/i;
+const ALLOWED_DEEP_LINK_PROTOCOLS: ReadonlySet<string> = new Set(['imcodes:', 'https:']);
+
+/**
+ * Strictly validate an optional deep-link URL for mobile calendar events and reminders.
+ * Allows only `imcodes:` and `https:` schemes with no credentials, whitespace, or control chars.
+ */
+export function normalizeMobileAssistantDeepLinkUrl(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > MOBILE_ASSISTANT_LIMITS.MAX_URL_CHARS) return null;
+  if (ANY_WHITESPACE_OR_CONTROL_RE.test(trimmed)) return null;
+  if (RAW_AUTHORITY_USERINFO_RE.test(trimmed)) return null;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+
+  const protocol = parsed.protocol.toLowerCase();
+  if (!ALLOWED_DEEP_LINK_PROTOCOLS.has(protocol)) return null;
+  if (parsed.username || parsed.password) return null;
+  if (protocol === 'https:') {
+    if (!parsed.hostname) return null;
+  } else {
+    const hasPath = parsed.pathname.replace(/^\/+/, '').length > 0;
+    if (!parsed.hostname && !hasPath) return null;
+  }
+  return trimmed;
+}
+
+/**
+ * Build a canonical `imcodes://session/<sessionName>?serverId=<serverId>` deep link
+ * matching `web/src/native-deep-link.ts` round-trip parsing. Returns null if either
+ * identifier is missing, contains control characters, or exceeds `MAX_URL_CHARS`.
+ */
+export function buildMobileAssistantSessionDeepLink(args: {
+  serverId?: string | null;
+  sessionName?: string | null;
+}): string | null {
+  const serverId = typeof args.serverId === 'string' ? args.serverId.trim() : '';
+  const sessionName = typeof args.sessionName === 'string' ? args.sessionName.trim() : '';
+  if (!serverId || !sessionName) return null;
+  if (ANY_CONTROL_CHAR_RE.test(serverId) || ANY_CONTROL_CHAR_RE.test(sessionName)) return null;
+  const candidate = `imcodes://session/${encodeURIComponent(sessionName)}?serverId=${encodeURIComponent(serverId)}`;
+  return normalizeMobileAssistantDeepLinkUrl(candidate);
+}
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
@@ -626,6 +678,11 @@ export function validateMobileAssistantCommandPayload(
         if (!notes) return { ok: false, error: 'invalid notes' };
         out.notes = notes;
       }
+      if (input.url !== undefined) {
+        const url = normalizeMobileAssistantDeepLinkUrl(input.url);
+        if (!url) return { ok: false, error: 'invalid url' };
+        out.url = url;
+      }
       if (input.alarmOffsetMinutes !== undefined) {
         if (
           typeof input.alarmOffsetMinutes !== 'number'
@@ -687,6 +744,16 @@ export function validateMobileAssistantCommandPayload(
         out.notes = notes;
         hasField = true;
       }
+      if (input.url !== undefined) {
+        if (input.url === null || (typeof input.url === 'string' && input.url.trim() === '')) {
+          out.url = '';
+        } else {
+          const url = normalizeMobileAssistantDeepLinkUrl(input.url);
+          if (!url) return { ok: false, error: 'invalid url' };
+          out.url = url;
+        }
+        hasField = true;
+      }
       if (input.alarmOffsetMinutes !== undefined) {
         if (
           typeof input.alarmOffsetMinutes !== 'number'
@@ -742,6 +809,11 @@ export function validateMobileAssistantCommandPayload(
         const notes = readBoundedTrimmedString(input.notes, MOBILE_ASSISTANT_LIMITS.MAX_NOTES_CHARS);
         if (!notes) return { ok: false, error: 'invalid notes' };
         out.notes = notes;
+      }
+      if (input.url !== undefined) {
+        const url = normalizeMobileAssistantDeepLinkUrl(input.url);
+        if (!url) return { ok: false, error: 'invalid url' };
+        out.url = url;
       }
       return { ok: true, payload: out };
     }

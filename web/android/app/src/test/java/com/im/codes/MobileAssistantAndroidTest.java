@@ -831,4 +831,80 @@ public class MobileAssistantAndroidTest {
         assertEquals("Xiaomi 24069RA21C", MobileAssistantPlugin.resolveDefaultDeviceName("Xiaomi", "24069RA21C"));
         assertEquals("Android", MobileAssistantPlugin.resolveDefaultDeviceName("  ", null));
     }
+
+    @Test
+    public void deepLink_validatesAllowlistUpdatesDescriptionIdempotentlyAndPlansReminderLaunch() throws Exception {
+        String sessionUrl = "imcodes://session/deck_proj_brain?serverId=srv-1";
+        String httpsUrl = "https://app.im.codes/open?session=deck_proj_brain&serverId=srv-1";
+        String updatedUrl = "imcodes://session/deck_other?serverId=srv-2";
+
+        // Strict allowlist.
+        assertEquals(sessionUrl, MobileAssistantStore.normalizeDeepLinkUrl(sessionUrl));
+        assertEquals(httpsUrl, MobileAssistantStore.normalizeDeepLinkUrl(httpsUrl));
+        assertNull(MobileAssistantStore.normalizeDeepLinkUrl("http://app.im.codes/open?session=a"));
+        assertNull(MobileAssistantStore.normalizeDeepLinkUrl("javascript:alert(1)"));
+        assertNull(MobileAssistantStore.normalizeDeepLinkUrl("data:text/html,<h1>x</h1>"));
+        assertNull(MobileAssistantStore.normalizeDeepLinkUrl("file:///etc/passwd"));
+        assertNull(MobileAssistantStore.normalizeDeepLinkUrl("intent://scan/#Intent;scheme=zxing;end"));
+        assertNull(MobileAssistantStore.normalizeDeepLinkUrl("https://user:pass@app.im.codes/open"));
+        assertNull(MobileAssistantStore.normalizeDeepLinkUrl("https://@app.im.codes/open"));
+        assertNull(MobileAssistantStore.normalizeDeepLinkUrl("imcodes://session/a\r\nb"));
+        assertNull(MobileAssistantStore.normalizeDeepLinkUrl("imcodes://session/has space"));
+        StringBuilder tooLong = new StringBuilder("https://app.im.codes/");
+        for (int i = 0; i < MobileAssistantStore.MAX_URL_CHARS; i++) tooLong.append('a');
+        assertNull(MobileAssistantStore.normalizeDeepLinkUrl(tooLong.toString()));
+
+        // Description upsert: empty notes, append, idempotent repeat update, clear.
+        assertEquals("IM.codes: " + sessionUrl,
+                MobileAssistantCalendarHelper.upsertDeepLinkInDescription(null, sessionUrl));
+        String appended = MobileAssistantCalendarHelper.upsertDeepLinkInDescription("Agenda line 1", sessionUrl);
+        assertEquals("Agenda line 1\n\nIM.codes: " + sessionUrl, appended);
+        assertEquals(sessionUrl, MobileAssistantCalendarHelper.extractDeepLinkFromDescription(appended));
+        assertNull(MobileAssistantCalendarHelper.extractDeepLinkFromDescription("IM.codes: javascript:alert(1)"));
+
+        // Duplicate stale IM.codes lines collapse to exactly one line on update.
+        String dupDesc = "Agenda\nIM.codes: " + sessionUrl + "\nIM.codes: " + sessionUrl;
+        String replaced = MobileAssistantCalendarHelper.upsertDeepLinkInDescription(dupDesc, updatedUrl);
+        assertEquals("Agenda\n\nIM.codes: " + updatedUrl, replaced);
+        assertEquals(1, replaced.split("IM\\.codes: ", -1).length - 1);
+        assertEquals("Agenda", MobileAssistantCalendarHelper.upsertDeepLinkInDescription(replaced, null));
+
+        // validateEventUpdate & planEventUpdate handle set, replace, notes-only preserve, and clear.
+        assertNull(MobileAssistantCalendarHelper.validateEventUpdate(
+                new JSONObject().put("id", "42").put("url", "javascript:alert(1)")));
+        MobileAssistantCalendarHelper.CalendarUpdateSpec notesOnlySpec =
+                MobileAssistantCalendarHelper.validateEventUpdate(
+                        new JSONObject().put("id", "42").put("notes", "New notes"));
+        List<MobileAssistantCalendarHelper.PlannedOp> preservedOps =
+                MobileAssistantCalendarHelper.planEventUpdate(notesOnlySpec, null, appended);
+        assertEquals("New notes\n\nIM.codes: " + sessionUrl, preservedOps.get(0).notes);
+
+        MobileAssistantCalendarHelper.CalendarUpdateSpec clearUrlSpec =
+                MobileAssistantCalendarHelper.validateEventUpdate(
+                        new JSONObject().put("id", "42").put("url", ""));
+        assertTrue(clearUrlSpec.clearUrl);
+        List<MobileAssistantCalendarHelper.PlannedOp> clearedOps =
+                MobileAssistantCalendarHelper.planEventUpdate(clearUrlSpec, null, appended);
+        assertEquals("Agenda line 1", clearedOps.get(0).notes);
+
+        // Reminder launch planning & stored URL validation.
+        JSONObject rem = new JSONObject().put("id", "rem_1").put("url", sessionUrl);
+        assertEquals(sessionUrl, MobileAssistantCalendarHelper.resolveReminderLaunchUrl(rem));
+        MobileAssistantCalendarHelper.ReminderLaunchSpec imcodesLaunch =
+                MobileAssistantCalendarHelper.planReminderLaunch(sessionUrl, "com.im.codes");
+        assertTrue(imcodesLaunch.isDeepLink);
+        assertEquals(sessionUrl, imcodesLaunch.uri);
+        assertEquals("com.im.codes", imcodesLaunch.scopedPackage);
+
+        MobileAssistantCalendarHelper.ReminderLaunchSpec httpsLaunch =
+                MobileAssistantCalendarHelper.planReminderLaunch(httpsUrl, "com.im.codes");
+        assertTrue(httpsLaunch.isDeepLink);
+        assertEquals(httpsUrl, httpsLaunch.uri);
+        assertNull(httpsLaunch.scopedPackage);
+
+        MobileAssistantCalendarHelper.ReminderLaunchSpec badLaunch =
+                MobileAssistantCalendarHelper.planReminderLaunch("javascript:alert(1)", "com.im.codes");
+        assertFalse(badLaunch.isDeepLink);
+        assertNull(badLaunch.uri);
+    }
 }

@@ -77,6 +77,7 @@ public final class MobileAssistantStore {
     public static final int MAX_DEVICE_NAME_CHARS = 120;
     public static final int MAX_TITLE_CHARS = 300;
     public static final int MAX_NOTES_CHARS = 2_000;
+    public static final int MAX_URL_CHARS = 512;
     public static final int MAX_LOCATION_CHARS = 300;
     public static final int MAX_PRIORITY = 9;
     public static final long MAX_SAFE_EPOCH_MS = 9_007_199_254_740_991L;
@@ -107,6 +108,7 @@ public final class MobileAssistantStore {
     private static final String KEY_DEDUP_JSON = "dedup_json";
 
     private static final Pattern SAFE_ID_PATTERN = Pattern.compile("^[A-Za-z0-9._:-]{1,128}$");
+    private static final Pattern RAW_AUTHORITY_USERINFO_PATTERN = Pattern.compile("^(?:imcodes|https)://[^/?#]*@", Pattern.CASE_INSENSITIVE);
     private static final AtomicLong ACCOUNT_GENERATION = new AtomicLong(1L);
     private static final Object STORE_LOCK = new Object();
     private static final Set<String> IN_FLIGHT_COMMANDS = new HashSet<>();
@@ -1045,6 +1047,55 @@ public final class MobileAssistantStore {
         String trimmed = ((String) raw).trim();
         if (trimmed.isEmpty()) return null;
         return trimmed.length() <= maxLen ? trimmed : trimmed.substring(0, maxLen);
+    }
+
+    /**
+     * Strictly validates a deep-link URL for calendar events and reminders.
+     * Allows only {@code imcodes:} and {@code https:} with no userinfo, whitespace, or control chars.
+     */
+    @Nullable
+    public static String normalizeDeepLinkUrl(@Nullable String raw) {
+        if (raw == null) return null;
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty() || trimmed.length() > MAX_URL_CHARS) return null;
+        for (int i = 0; i < trimmed.length(); i++) {
+            char ch = trimmed.charAt(i);
+            if (ch <= 0x1F || ch == 0x7F || Character.isWhitespace(ch)) {
+                return null;
+            }
+        }
+        if (RAW_AUTHORITY_USERINFO_PATTERN.matcher(trimmed).find()) return null;
+        try {
+            java.net.URI uri = new java.net.URI(trimmed);
+            String scheme = uri.getScheme() != null ? uri.getScheme().toLowerCase(Locale.US) : "";
+            if (!"imcodes".equals(scheme) && !"https".equals(scheme)) {
+                return null;
+            }
+            if (uri.getRawUserInfo() != null) {
+                return null;
+            }
+            if ("https".equals(scheme)) {
+                String host = uri.getHost();
+                if (host == null || host.isEmpty()) return null;
+            } else {
+                String host = uri.getHost();
+                String rawPath = uri.getRawPath();
+                boolean hasHost = host != null && !host.isEmpty();
+                boolean hasPath = rawPath != null && !rawPath.replaceAll("^/+", "").isEmpty();
+                if (!hasHost && !hasPath) return null;
+            }
+            return trimmed;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    @Nullable
+    public static String sanitizeUrl(@Nullable JSONObject obj, String key) {
+        if (obj == null || !obj.has(key) || obj.isNull(key)) return null;
+        Object raw = obj.opt(key);
+        if (!(raw instanceof String)) return null;
+        return normalizeDeepLinkUrl((String) raw);
     }
 
     public static int clampListLimit(@Nullable JSONObject obj) {
