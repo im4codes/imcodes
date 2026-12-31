@@ -15093,7 +15093,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   /** Generic pin: close the source floating window + add to sidebar pinnedPanels. */
   const pinPanel = useStableCallback((type: string, props: Record<string, unknown>, closeSource?: () => void) => {
     const id = type === LOCAL_WEB_PREVIEW_PANEL_TYPE
-      ? `${type}:${props.serverId ?? selectedServerId ?? ''}:${props.port ?? ''}:${String(props.path ?? '/')}`
+      ? `${type}:${props.targetServerId ?? props.serverId ?? selectedServerId ?? ''}:${props.port ?? ''}:${String(props.path ?? '/')}`
       : type === SHARED_CONTEXT_MANAGEMENT_PANEL_TYPE || type === SHARED_CONTEXT_DIAGNOSTICS_PANEL_TYPE
         ? `${type}:${props.serverId ?? selectedServerId ?? ''}`
       : `${type}:${props.sessionName ?? Date.now()}`;
@@ -15348,10 +15348,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     } else if (panel.type === LOCAL_WEB_PREVIEW_PANEL_TYPE) {
       removePanel();
       if (isPinnedPanelForServer(panel, selectedServerId)) {
-        const panelServerId = typeof panel.props?.serverId === 'string' && panel.props.serverId.trim()
-          ? panel.props.serverId.trim()
-          : (selectedServerId ?? '');
-        setLocalWebPreviewServerId(panelServerId);
+        const panelTargetServerId = (typeof panel.props?.targetServerId === 'string' && panel.props.targetServerId.trim())
+          ? panel.props.targetServerId.trim()
+          : (typeof panel.props?.serverId === 'string' && panel.props.serverId.trim()
+            ? panel.props.serverId.trim()
+            : (selectedServerId ?? ''));
+        setLocalWebPreviewServerId(panelTargetServerId);
         setLocalWebPreviewPort(String(panel.props?.port ?? ''));
         setLocalWebPreviewPath(String(panel.props?.path ?? '/'));
         setLocalWebPreviewLaunchToken((token) => token + 1);
@@ -30584,7 +30586,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                         ? () => pinPanel(
                             LOCAL_WEB_PREVIEW_PANEL_TYPE,
                             {
-                              serverId: effectivePreviewServerId,
+                              serverId: selectedServerId || effectivePreviewServerId,
+                              targetServerId: effectivePreviewServerId,
                               port: localWebPreviewPort.trim(),
                               path: normalizeLocalWebPreviewPath(localWebPreviewPath),
                             },

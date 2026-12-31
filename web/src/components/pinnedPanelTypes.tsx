@@ -393,17 +393,22 @@ registerPanelType(LOCAL_WEB_PREVIEW_PANEL_TYPE, {
     if (!hasPinnedPanelServerProvenance(panel, ctx.serverId)) {
       return <div class="sidebar-pinned-unavailable">No server selected</div>;
     }
-    const serverId = nonEmptyString(panel.props?.serverId) ?? ctx.serverId;
+    const ownerServerId = nonEmptyString(panel.props?.serverId) ?? ctx.serverId;
+    const targetServerId = nonEmptyString(panel.props?.targetServerId) ?? ownerServerId;
     return (
       <LocalWebPreviewPanel
-        serverId={serverId}
+        serverId={ownerServerId}
+        launchServerId={targetServerId}
         servers={ctx.servers}
         port={panel.props?.port as string | number | undefined}
         path={panel.props?.path as string | undefined}
-        onDraftChange={({ serverId: nextSrv, port, path }) => {
+        onDraftChange={({ serverId: nextTargetSrv, port, path }) => {
+          // Preserve `panel.props.serverId` as the sidebar owner/visibility provenance
+          // so opening a cross-server bookmark never unmounts this pinned panel.
           ctx.updatePanelProps?.(panel.id, {
             ...panel.props,
-            serverId: nextSrv || serverId,
+            serverId: ownerServerId,
+            targetServerId: nextTargetSrv || targetServerId,
             port,
             path,
           });

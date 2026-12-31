@@ -321,10 +321,19 @@ localPreviewBookmarksRoutes.post('/', async (c) => {
       ...(pinned !== undefined ? { pinned } : {}),
     });
     if (!upserted.ok) {
+      const isConflict = upserted.error === LOCAL_PREVIEW_BOOKMARK_ERRORS.CONFLICT;
+      const existingConflict = isConflict
+        ? current.items.find(
+          (item) => makeLocalPreviewBookmarkTargetKey(item.serverId, item.port, item.path) === targetKey,
+        )
+        : undefined;
       return {
         ok: false as const,
-        status: 400,
-        body: { error: upserted.error },
+        status: isConflict ? 409 : 400,
+        body: {
+          error: upserted.error,
+          ...(existingConflict ? { bookmark: existingConflict } : {}),
+        },
       };
     }
 

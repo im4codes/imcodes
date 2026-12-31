@@ -289,7 +289,7 @@ export function LocalWebPreviewPanel({
   const bookmarksHook = useLocalPreviewBookmarks(true);
   const [browserLaunchNotice, setBrowserLaunchNotice] = useState(false);
 
-  const [activeServerId, setActiveServerId] = useState(serverId);
+  const [activeServerId, setActiveServerId] = useState(() => (launchServerId || serverId));
   const [portText, setPortText] = useState(() => (port !== undefined ? String(port) : (portHistory.mostRecent ?? '')));
   const [pathText, setPathText] = useState(() => (path !== undefined ? path : (pathHistory.mostRecent ?? '/')));
   const [preview, setPreview] = useState<ActivePreview | null>(null);

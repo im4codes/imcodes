@@ -69,7 +69,7 @@ export interface LocalPreviewBookmarkDeleteSelector {
 
 export type LocalPreviewBookmarkUpsertResult =
   | { ok: true; store: LocalPreviewBookmarkStore; bookmark: LocalPreviewBookmark }
-  | { ok: false; error: 'invalid_server_id' | 'invalid_port' | 'limit_reached' };
+  | { ok: false; error: 'invalid_server_id' | 'invalid_port' | 'limit_reached' | 'bookmark_conflict' };
 
 export type LocalPreviewBookmarkDeleteResult =
   | { ok: true; deleted: boolean; store: LocalPreviewBookmarkStore }
@@ -267,6 +267,11 @@ export function upsertLocalPreviewBookmark(
   const existingByTarget = store.items.find(
     (item) => makeLocalPreviewBookmarkTargetKey(item.serverId, item.port, item.path) === targetKey,
   );
+  // Editing an existing bookmark must never silently delete a distinct card
+  // that already owns the requested target triple.
+  if (existingById && existingByTarget && existingById.id !== existingByTarget.id) {
+    return { ok: false, error: LOCAL_PREVIEW_BOOKMARK_ERRORS.CONFLICT };
+  }
   const baseExisting = existingById ?? existingByTarget;
 
   const hasExplicitTitle = typeof input.title === 'string' && stripControlChars(input.title).trim().length > 0;

@@ -58,6 +58,8 @@ vi.mock('../../src/api.js', () => ({
 import { ApiError } from '../../src/api.js';
 import { FloatingPanel } from '../../src/components/FloatingPanel.js';
 import { LocalWebPreviewPanel } from '../../src/components/LocalWebPreviewPanel.js';
+import { getPanelType } from '../../src/components/PinnedPanelRegistry.js';
+import { LOCAL_WEB_PREVIEW_PANEL_TYPE } from '../../src/components/pinnedPanelTypes.js';
 
 const SAMPLE_BOOKMARKS: LocalPreviewBookmark[] = [
   {
@@ -393,6 +395,55 @@ describe('LocalPreviewBookmarks & Mobile zero-blank preview panel', () => {
     } finally {
       Object.defineProperty(navigator, 'userAgent', { value: origUA, configurable: true });
     }
+  });
+
+  it('keeps sidebar-pinned preview mounted on chat server A when launching a cross-server bookmark B', async () => {
+    const def = getPanelType(LOCAL_WEB_PREVIEW_PANEL_TYPE);
+    expect(def).toBeTruthy();
+    let panel = {
+      id: 'localwebpreview:srv-local::/',
+      type: LOCAL_WEB_PREVIEW_PANEL_TYPE,
+      props: { serverId: 'srv-local', port: '', path: '/' } as Record<string, unknown>,
+    };
+    const isPinnedForChatServer = (p: typeof panel, chatServerId: string) => p.props?.serverId === chatServerId;
+    let rerenderHost: (() => void) | null = null;
+
+    const Host = () => {
+      const visible = isPinnedForChatServer(panel, 'srv-local');
+      if (!visible) return <div data-testid="pinned-unmounted" />;
+      return (
+        <div data-testid="pinned-mounted">
+          {def!.render(panel as never, {
+            serverId: 'srv-local',
+            servers: [
+              { id: 'srv-local', name: 'Dev Mac', online: true },
+              { id: 'srv-remote', name: 'Prod Mini', online: true },
+            ],
+            t: (key: string) => key,
+            updatePanelProps: (_id, nextProps) => {
+              if (JSON.stringify(nextProps) === JSON.stringify(panel.props)) return;
+              panel = { ...panel, props: nextProps };
+              rerenderHost?.();
+            },
+          } as never)}
+        </div>
+      );
+    };
+
+    const { findByTestId, getByTestId, queryByTestId, rerender } = render(<Host />);
+    rerenderHost = () => rerender(<Host />);
+    await findByTestId('lpb-card-bm-remote');
+    fireEvent.click(getByTestId('lpb-launch-bm-remote'));
+
+    await waitFor(() => {
+      expect(apiMocks.requestLocalTcpTunnelTicket).toHaveBeenCalledWith('srv-remote', 3001);
+    });
+    expect(queryByTestId('pinned-unmounted')).toBeNull();
+    expect(getByTestId('pinned-mounted')).toBeTruthy();
+    expect(panel.props.serverId).toBe('srv-local');
+    expect(panel.props.targetServerId).toBe('srv-remote');
+    expect(panel.props.port).toBe('3001');
+    expect(panel.props.path).toBe('/dash');
   });
 
   it('keeps all 7 locale files in exact key parity for localWebPreview.bookmarks', () => {

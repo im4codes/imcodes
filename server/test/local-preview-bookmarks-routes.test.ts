@@ -455,4 +455,55 @@ describe('local preview bookmarks routes', () => {
       }),
     }, env)).status).toBe(404);
   });
+
+  it('returns 409 bookmark_conflict and preserves both cards and revision when editing card A onto card B target', async () => {
+    const { db } = makeMemDb([
+      { id: 'srv-1', user_id: 'user-1', name: 'Office Mac', node_role: 'full', revoked_at: null },
+    ]);
+    const env = makeEnv(db);
+    const app = buildApp(env);
+    const headers = humanHeaders('user-1');
+
+    // Browser opens card A.
+    const cardA = await (await app.request(LOCAL_PREVIEW_BOOKMARKS_API_PATH, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ id: 'bm-a', serverId: 'srv-1', port: 3000, path: '/a', title: 'Card A' }),
+    }, env)).json() as { bookmark: { id: string; updatedAt: number }; revision: number };
+
+    // AI creates card B at target /b while browser editor for A is still open.
+    const cardB = await (await app.request(LOCAL_PREVIEW_BOOKMARKS_API_PATH, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ id: 'bm-b', serverId: 'srv-1', port: 4000, path: '/b', title: 'Card B', pinned: true }),
+    }, env)).json() as { bookmark: { id: string; updatedAt: number }; revision: number };
+
+    // Browser tries to rebind card A (still matching A's expectedUpdatedAt) onto B's target triple.
+    const rebindRes = await app.request(LOCAL_PREVIEW_BOOKMARKS_API_PATH, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        id: cardA.bookmark.id,
+        serverId: 'srv-1',
+        port: 4000,
+        path: '/b',
+        title: 'Card A Moved',
+        expectedUpdatedAt: cardA.bookmark.updatedAt,
+      }),
+    }, env);
+    expect(rebindRes.status).toBe(409);
+    const rebindJson = await rebindRes.json() as { error: string; bookmark?: { id: string } };
+    expect(rebindJson.error).toBe('bookmark_conflict');
+    expect(rebindJson.bookmark?.id).toBe('bm-b');
+
+    // Verify both cards and revision remain intact.
+    const afterList = await (await app.request(LOCAL_PREVIEW_BOOKMARKS_API_PATH, { headers }, env)).json() as {
+      revision: number;
+      bookmarks: Array<{ id: string; title: string; pinned: boolean; port: number; path: string }>;
+    };
+    expect(afterList.revision).toBe(cardB.revision);
+    expect(afterList.bookmarks.map((b) => b.id)).toEqual(['bm-b', 'bm-a']);
+    expect(afterList.bookmarks[0]).toMatchObject({ id: 'bm-b', title: 'Card B', pinned: true, port: 4000, path: '/b' });
+    expect(afterList.bookmarks[1]).toMatchObject({ id: 'bm-a', title: 'Card A', pinned: false, port: 3000, path: '/a' });
+  });
 });

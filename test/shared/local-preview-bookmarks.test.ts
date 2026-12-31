@@ -132,4 +132,40 @@ describe('shared/local-preview-bookmarks', () => {
       error: 'bookmark_not_found',
     });
   });
+
+  it('returns bookmark_conflict instead of silently deleting another card when rebinding an existing id to a taken target', () => {
+    const aRes = upsertLocalPreviewBookmark(emptyLocalPreviewBookmarkStore(), {
+      id: 'bm-a',
+      title: 'Card A',
+      serverId: 'srv-1',
+      port: 3000,
+      path: '/a',
+      pinned: false,
+    }, 100);
+    expect(aRes.ok).toBe(true);
+    if (!aRes.ok) return;
+
+    const bRes = upsertLocalPreviewBookmark(aRes.store, {
+      id: 'bm-b',
+      title: 'Card B',
+      serverId: 'srv-1',
+      port: 4000,
+      path: '/b',
+      pinned: true,
+    }, 200);
+    expect(bRes.ok).toBe(true);
+    if (!bRes.ok) return;
+
+    const collide = upsertLocalPreviewBookmark(bRes.store, {
+      id: 'bm-a',
+      title: 'Card A Rebound',
+      serverId: 'srv-1',
+      port: 4000,
+      path: '/b',
+    }, 300);
+    expect(collide).toEqual({ ok: false, error: 'bookmark_conflict' });
+    // Store remains untouched with both cards and original revision.
+    expect(bRes.store.items).toHaveLength(2);
+    expect(bRes.store.revision).toBe(2);
+  });
 });
