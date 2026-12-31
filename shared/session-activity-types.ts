@@ -118,6 +118,12 @@ export interface ProviderActiveWorkSnapshot {
    */
   lastBackgroundProgressAt?: number;
   /**
+   * Epoch-ms timestamp of the latest non-empty reasoning/thought chunk observed
+   * during an in-flight turn (omitted when none/idle). Prevents silence
+   * watchdogs from terminating a live thinking turn.
+   */
+  lastThinkingAt?: number;
+  /**
    * Epoch-ms timestamp of the latest AGY transcript `ERROR_MESSAGE` matching a
    * stream idle timeout during the current in-flight turn (omitted when 0/none).
    */

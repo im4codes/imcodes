@@ -150,6 +150,7 @@ function makeMockProvider(providerId = 'agy-sdk') {
   let activeToolCount = 0;
   let activeBackgroundCount = 0;
   let backgroundProgressAt: number | undefined;
+  let lastThinkingAt: number | undefined;
   let streamTimeoutCount: number | undefined;
   let lastStreamTimeoutAt: number | undefined;
   let pendingAskQuestion = false;
@@ -179,6 +180,9 @@ function makeMockProvider(providerId = 'agy-sdk') {
         backgroundWorkCount: activeBackgroundCount,
         ...(backgroundProgressAt !== undefined ? { lastBackgroundProgressAt: backgroundProgressAt } : {}),
       } : {}),
+      ...(includeSnapshotFields && lastThinkingAt !== undefined ? {
+        lastThinkingAt,
+      } : {}),
       ...(includeSnapshotFields && streamTimeoutCount !== undefined ? {
         streamTimeoutCount,
         ...(lastStreamTimeoutAt !== undefined ? { lastStreamTimeoutAt } : {}),
@@ -200,6 +204,9 @@ function makeMockProvider(providerId = 'agy-sdk') {
     setBackground: (count: number, progressAt?: number) => {
       activeBackgroundCount = count;
       backgroundProgressAt = progressAt;
+    },
+    setLastThinkingAt: (at: number | undefined) => {
+      lastThinkingAt = at;
     },
     setStreamTimeout: (count: number | undefined, at: number | undefined) => {
       streamTimeoutCount = count;
@@ -684,6 +691,148 @@ describe('AgyAcpProvider ERROR_MESSAGE handling', () => {
     expect(statuses[statuses.length - 1]).toEqual({ status: null, label: null });
   });
 
+  it('tracks lastThinkingAt and clears stream timeout status hint on non-empty agent_thought_chunk in both authoritative and standard ACP paths while ignoring blank, replaying, cancelled, or idle chunks', () => {
+    // 1) Authoritative native-foreground path
+    {
+      const provider = new AgyAcpProvider('agy');
+      const state = makeAgyState('native-thought-auth-1');
+      state.agyForeground.authoritative = true;
+      const statuses: ProviderStatusUpdate[] = [];
+      provider.onStatus((_sid, s) => statuses.push(s));
+      (provider as any).sessions.set(state.routeId, state);
+      (provider as any).acpToRoute.set(state.acpSessionId, state.routeId);
+
+      (provider as any).handleAgyTranscriptRow(state.routeId, state, state.acpSessionId, SAMPLE_STREAM_TIMEOUT_ROW);
+      expect(provider.getActiveWorkSnapshot(state.routeId)?.streamTimeoutCount).toBe(1);
+      expect(provider.getActiveWorkSnapshot(state.routeId)?.lastThinkingAt).toBeUndefined();
+      expect(statuses[statuses.length - 1]).toEqual({ status: 'thinking', label: 'Stream timeout — retrying...' });
+
+      // Blank/whitespace thought chunk must NOT clear or advance lastThinkingAt.
+      (provider as any).handleSessionUpdate({
+        sessionId: state.acpSessionId,
+        update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '   \n\t  ' } },
+      });
+      expect(state.agyStreamTimeoutCount).toBe(1);
+      expect(state.lastThoughtAt).toBeUndefined();
+
+      // Replaying must NOT clear or advance lastThinkingAt.
+      state.replaying = true;
+      (provider as any).handleSessionUpdate({
+        sessionId: state.acpSessionId,
+        update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'thinking on replay' } },
+      });
+      expect(state.agyStreamTimeoutCount).toBe(1);
+      expect(state.lastThoughtAt).toBeUndefined();
+      state.replaying = false;
+
+      // Cancelled must NOT clear or advance lastThinkingAt.
+      state.cancelled = true;
+      (provider as any).handleSessionUpdate({
+        sessionId: state.acpSessionId,
+        update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'late thought' } },
+      });
+      expect(state.agyStreamTimeoutCount).toBe(1);
+      expect(state.lastThoughtAt).toBeUndefined();
+      state.cancelled = false;
+
+      // Idle (!promptInFlight) must NOT clear or advance lastThinkingAt.
+      state.promptInFlight = false;
+      (provider as any).handleSessionUpdate({
+        sessionId: state.acpSessionId,
+        update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'idle thought' } },
+      });
+      expect(state.agyStreamTimeoutCount).toBe(1);
+      expect(state.lastThoughtAt).toBeUndefined();
+      state.promptInFlight = true;
+
+      // Live non-empty thought chunk sets lastThinkingAt, clears timeout, and clears retrying status.
+      const thoughtAt = Date.now();
+      (provider as any).handleSessionUpdate({
+        sessionId: state.acpSessionId,
+        update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 're-evaluating plan' } },
+      });
+      expect(provider.getActiveWorkSnapshot(state.routeId)?.streamTimeoutCount).toBeUndefined();
+      expect(provider.getActiveWorkSnapshot(state.routeId)?.lastStreamTimeoutAt).toBeUndefined();
+      expect(provider.getActiveWorkSnapshot(state.routeId)?.lastThinkingAt).toBe(thoughtAt);
+      expect(statuses[statuses.length - 1]).toEqual({ status: null, label: null });
+
+      // Lifecycle settle/cancel clears lastThoughtAt cleanly.
+      (provider as any).settleTurn(state.routeId, state, 1, 'end_turn');
+      expect(state.lastThoughtAt).toBeUndefined();
+      expect(provider.getActiveWorkSnapshot(state.routeId)?.lastThinkingAt).toBeUndefined();
+    }
+
+    // 2) Standard ACP path (authoritative = false)
+    {
+      const provider = new AgyAcpProvider('agy');
+      const state = makeAgyState('native-thought-acp-1');
+      state.agyForeground.authoritative = false;
+      const statuses: ProviderStatusUpdate[] = [];
+      provider.onStatus((_sid, s) => statuses.push(s));
+      (provider as any).sessions.set(state.routeId, state);
+      (provider as any).acpToRoute.set(state.acpSessionId, state.routeId);
+
+      (provider as any).handleAgyTranscriptRow(state.routeId, state, state.acpSessionId, SAMPLE_STREAM_TIMEOUT_ROW);
+      expect(provider.getActiveWorkSnapshot(state.routeId)?.streamTimeoutCount).toBe(1);
+      expect(provider.getActiveWorkSnapshot(state.routeId)?.lastThinkingAt).toBeUndefined();
+
+      // Blank/whitespace thought chunk must NOT clear or advance lastThinkingAt.
+      (provider as any).handleSessionUpdate({
+        sessionId: state.acpSessionId,
+        update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '   ' } },
+      });
+      expect(state.agyStreamTimeoutCount).toBe(1);
+      expect(state.lastThoughtAt).toBeUndefined();
+
+      // Replaying must NOT clear or advance lastThinkingAt.
+      state.replaying = true;
+      (provider as any).handleSessionUpdate({
+        sessionId: state.acpSessionId,
+        update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'replayed thought' } },
+      });
+      expect(state.agyStreamTimeoutCount).toBe(1);
+      expect(state.lastThoughtAt).toBeUndefined();
+      state.replaying = false;
+
+      // Cancelled must NOT clear or advance lastThinkingAt.
+      state.cancelled = true;
+      (provider as any).handleSessionUpdate({
+        sessionId: state.acpSessionId,
+        update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'cancelled thought' } },
+      });
+      expect(state.agyStreamTimeoutCount).toBe(1);
+      expect(state.lastThoughtAt).toBeUndefined();
+      state.cancelled = false;
+
+      // Idle (!promptInFlight && stoppedByCancel) must NOT clear or advance lastThinkingAt.
+      state.promptInFlight = false;
+      state.stoppedByCancel = true;
+      (provider as any).handleSessionUpdate({
+        sessionId: state.acpSessionId,
+        update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'idle thought' } },
+      });
+      expect(state.agyStreamTimeoutCount).toBe(1);
+      expect(state.lastThoughtAt).toBeUndefined();
+      state.stoppedByCancel = false;
+      state.promptInFlight = true;
+
+      // Live non-empty thought chunk sets lastThinkingAt, clears timeout, and emits normal Thinking... status.
+      const thoughtAt = Date.now();
+      (provider as any).handleSessionUpdate({
+        sessionId: state.acpSessionId,
+        update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'thinking after attempt 2' } },
+      });
+      expect(provider.getActiveWorkSnapshot(state.routeId)?.streamTimeoutCount).toBeUndefined();
+      expect(provider.getActiveWorkSnapshot(state.routeId)?.lastStreamTimeoutAt).toBeUndefined();
+      expect(provider.getActiveWorkSnapshot(state.routeId)?.lastThinkingAt).toBe(thoughtAt);
+      expect(statuses[statuses.length - 1]).toEqual({ status: 'thinking', label: 'Thinking...' });
+
+      // cancel clears lastThoughtAt cleanly.
+      void provider.cancel(state.routeId);
+      expect(state.lastThoughtAt).toBeUndefined();
+    }
+  });
+
   it('surfaces ERROR_MESSAGE via real settleOwnedAcpPrompt in both default ACP and authoritative modes without breaking successful retries, steering, or cancel', async () => {
     // 1) Default ACP mode (authoritative = false): no output + ERROR_MESSAGE -> throws classified error, no blank completion.
     {
@@ -832,8 +981,7 @@ describe('AgyAcpProvider ERROR_MESSAGE handling', () => {
   });
 });
 
-describe('recoverAgyStalledSession stream timeout fast recovery', () => {
-  const originalGraceEnv = process.env.IMCODES_AGY_STREAM_TIMEOUT_RETRY_GRACE_MS;
+describe('recoverAgyStalledSession stream timeout observability and 12m/20m silence safety net', () => {
   let fakeNowMs = new Date('2026-12-30T06:00:00Z').getTime();
   let nowSpy: ReturnType<typeof vi.spyOn>;
 
@@ -847,7 +995,6 @@ describe('recoverAgyStalledSession stream timeout fast recovery', () => {
     handoffSessionConversationMock.mockReset();
     stopGenRef.value = 0;
     resetTokenRef.value = 1;
-    delete process.env.IMCODES_AGY_STREAM_TIMEOUT_RETRY_GRACE_MS;
     sessionRecordsRef.set(SESSION, { name: SESSION, agentType: 'agy-sdk', projectDir: '/tmp/proj', state: 'running', sessionInstanceId: 'inst-1', createdAt: 1 });
   });
 
@@ -858,8 +1005,6 @@ describe('recoverAgyStalledSession stream timeout fast recovery', () => {
     resetAgyWatchdogStateForTests();
     resetTransportQueueStoreForTests();
     resetContextStoreClientForTests();
-    if (originalGraceEnv === undefined) delete process.env.IMCODES_AGY_STREAM_TIMEOUT_RETRY_GRACE_MS;
-    else process.env.IMCODES_AGY_STREAM_TIMEOUT_RETRY_GRACE_MS = originalGraceEnv;
     vi.restoreAllMocks();
   });
 
@@ -867,6 +1012,12 @@ describe('recoverAgyStalledSession stream timeout fast recovery', () => {
     fakeNowMs += ms;
   };
   const flushDispatch = () => new Promise<void>((resolve) => setTimeout(resolve, 15));
+  const expectNoChatTimelineEmits = () => {
+    const chatCalls = timelineEmitMock.mock.calls.filter(
+      ([session, type]) => session === SESSION && (type === 'assistant.text' || type === 'user.message'),
+    );
+    expect(chatCalls).toEqual([]);
+  };
 
   let activeRuntime: TransportSessionRuntime | undefined;
 
@@ -874,7 +1025,6 @@ describe('recoverAgyStalledSession stream timeout fast recovery', () => {
     const config: SessionConfig = { sessionKey: SESSION };
     const runtime = new TransportSessionRuntime(mock.provider, SESSION);
     activeRuntime = runtime;
-    // Stub ask-question helper to match runtime contract when provider supports it.
     (runtime as any).hasPendingAskQuestion = () => mock.hasPendingAskQuestion();
     await runtime.initialize(config);
     expect(runtime.send('start working', 'cmd-base')).toBe('sent');
@@ -886,42 +1036,68 @@ describe('recoverAgyStalledSession stream timeout fast recovery', () => {
     return runtime;
   }
 
-  it('propagates stream timeout fields in diagnostic snapshot and omits them when absent/non-AGY', async () => {
+  it('propagates stream timeout and lastThinkingAt fields in diagnostic snapshot and omits them when absent/older', async () => {
     const mock = makeMockProvider('agy-sdk');
     const runtime = await createStartedRuntime(mock);
 
     expect(runtime.getDiagnosticSnapshot().streamTimeoutCount).toBeUndefined();
     expect(runtime.getDiagnosticSnapshot().lastStreamTimeoutAt).toBeUndefined();
+    expect(runtime.getDiagnosticSnapshot().lastThinkingAt).toBeUndefined();
 
     const timeoutAt = Date.now();
     mock.setStreamTimeout(1, timeoutAt);
-    expect(runtime.getDiagnosticSnapshot()).toMatchObject({
+    mock.setLastThinkingAt(timeoutAt + 500);
+    expect(runtime.getDiagnosticSnapshot(timeoutAt + 500)).toMatchObject({
       streamTimeoutCount: 1,
       lastStreamTimeoutAt: timeoutAt,
+      lastThinkingAt: timeoutAt + 500,
     });
 
-    // Older/partial snapshots omit both fields without breaking behavior.
+    // Older/partial snapshots omit all optional fields without breaking behavior.
     mock.setIncludeSnapshotFields(false);
     expect(runtime.getDiagnosticSnapshot().streamTimeoutCount).toBeUndefined();
     expect(runtime.getDiagnosticSnapshot().lastStreamTimeoutAt).toBeUndefined();
+    expect(runtime.getDiagnosticSnapshot().lastThinkingAt).toBeUndefined();
   });
 
-  it('recovers count=1 after 60s grace (not 30s), honours env override, and ignores status heartbeats', async () => {
+  it('never triggers fast recovery for streamTimeoutCount 1 or >=2 at 30s, 60s, 2m, or 11m59s (with or without active tool), and still recovers at 12m/20m silence', async () => {
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => logger);
     const mock = makeMockProvider('agy-sdk');
     const runtime = await createStartedRuntime(mock);
-    const timeoutAt = Date.now();
-    mock.setStreamTimeout(1, timeoutAt);
+    const startAt = Date.now();
+    mock.setStreamTimeout(1, startAt);
 
-    // At 30s: still inside 60s retry grace.
+    // 30s, 60s, 2m with count=1: zero recovery, zero cancel, zero chat emits.
     advanceMs(30_000);
-    // Emit retrying status — must NOT refresh lastProviderOutputAt.
+    mock.emitStatus('agy-sess-1', { status: 'thinking', label: 'Stream timeout — retrying...' });
+    expect(await recoverAgyStalledSession({ name: SESSION, agentType: 'agy-sdk' }, Date.now())).toBe(false);
+    advanceMs(30_000);
+    expect(await recoverAgyStalledSession({ name: SESSION, agentType: 'agy-sdk' }, Date.now())).toBe(false);
+    advanceMs(60_000);
+    expect(await recoverAgyStalledSession({ name: SESSION, agentType: 'agy-sdk' }, Date.now())).toBe(false);
+
+    // Escalate to count=3 and test at 2m and 11m59s: still zero fast kill!
+    mock.setStreamTimeout(3, Date.now());
+    expect(await recoverAgyStalledSession({ name: SESSION, agentType: 'agy-sdk' }, Date.now())).toBe(false);
+    advanceMs(10 * 60_000 - 1_000); // 11m59s since startAt
+    // Status-only heartbeat does NOT refresh lastProviderOutputAt or lastThinkingAt.
     mock.emitStatus('agy-sess-1', { status: 'thinking', label: 'Stream timeout — retrying...' });
     expect(await recoverAgyStalledSession({ name: SESSION, agentType: 'agy-sdk' }, Date.now())).toBe(false);
     expect(handoffSessionConversationMock).not.toHaveBeenCalled();
+    expect(mock.provider.cancel).not.toHaveBeenCalled();
+    expectNoChatTimelineEmits();
 
-    // At 60s: triggers fast handoff bypassing 12m wait.
-    advanceMs(30_000);
-    handoffSessionConversationMock.mockResolvedValueOnce(undefined);
+    // With active tool open at 12m, streamTimeoutCount>=2 MUST NOT bypass 20m ceiling.
+    mock.setActiveToolCount(1);
+    advanceMs(1_000); // exactly 12m since startAt
+    expect(await recoverAgyStalledSession({ name: SESSION, agentType: 'agy-sdk' }, Date.now())).toBe(false);
+    expect(handoffSessionConversationMock).not.toHaveBeenCalled();
+
+    // Drop tool at 12m -> standard 12m watchdog recovers cleanly with diagnostic timeout fields logged.
+    mock.setActiveToolCount(0);
+    handoffSessionConversationMock.mockImplementationOnce(async (_rec, _link, _arg, opts) => {
+      opts?.onOutcome?.({ status: 'completed' });
+    });
     expect(await recoverAgyStalledSession({ name: SESSION, agentType: 'agy-sdk' }, Date.now())).toBe(true);
     expect(handoffSessionConversationMock).toHaveBeenCalledTimes(1);
     expect(handoffSessionConversationMock).toHaveBeenCalledWith(
@@ -933,125 +1109,93 @@ describe('recoverAgyStalledSession stream timeout fast recovery', () => {
         preservePendingMessages: true,
         cancelOrigin: PROVIDER_CANCEL_ORIGINS.STALE_WATCHDOG,
         noticeCode: DAEMON_USER_NOTICE_CODE.AGY_WATCHDOG_HANDOFF_RECOVERED,
+        noticeParams: { minutes: 12 },
       }),
     );
-
-    // Verify env override.
-    expect(runtime.getDiagnosticSnapshot().streamTimeoutCount).toBe(1);
-    resetAgyWatchdogStateForTests();
-    process.env.IMCODES_AGY_STREAM_TIMEOUT_RETRY_GRACE_MS = '15000';
-    const freshAt = Date.now();
-    mock.setStreamTimeout(1, freshAt);
-    advanceMs(10_000);
-    expect(await recoverAgyStalledSession({ name: SESSION, agentType: 'agy-sdk' }, Date.now())).toBe(false);
-    advanceMs(5_000);
-    expect(await recoverAgyStalledSession({ name: SESSION, agentType: 'agy-sdk' }, Date.now())).toBe(true);
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sessionName: SESSION,
+        streamTimeoutCount: 3,
+      }),
+      'agy watchdog handing off stalled active turn to a fresh session with forced auto-continuation',
+    );
+    expect(runtime.getDiagnosticSnapshot().lastThinkingAt).toBeUndefined();
   });
 
-  it('recovers count>=2 immediately and preserves unacked steering replay order without duplicate bubbles', async () => {
+  it('counts live lastThinkingAt as active progress past 12m for both recoverAgyStalledSession and recoverSilentActiveTurn, clamps prior-turn timestamps, and does not clear unacked appends', async () => {
     const mock = makeMockProvider('agy-sdk');
     const runtime = await createStartedRuntime(mock);
+    const dispatchStart = (runtime as any)._activeDispatchStartedAt as number;
 
-    // Enqueue two active-turn steering messages while turn is in flight.
+    // Prior-turn lastThinkingAt strictly OLDER than _activeDispatchStartedAt must be ignored (clamped).
+    mock.setLastThinkingAt(dispatchStart - 60_000);
+    expect(runtime.getProviderOutputSilenceMs(dispatchStart + 12 * 60_000)).toBe(12 * 60_000);
+
+    // Live thinking chunk 11m into turn keeps both recoverAgyStalledSession and recoverSilentActiveTurn alive at 12m.
+    advanceMs(11 * 60_000);
+    const thinkingAt = Date.now();
+    mock.setLastThinkingAt(thinkingAt);
+    advanceMs(2 * 60_000); // 13m since dispatch start, only 2m since thinkingAt
+    expect(runtime.getProviderOutputSilenceMs(Date.now())).toBe(2 * 60_000);
+    expect(runtime.recoverSilentActiveTurn({ staleMs: 12 * 60_000, nowMs: Date.now() })).toBe(false);
+    expect(await recoverAgyStalledSession({ name: SESSION, agentType: 'agy-sdk' }, Date.now())).toBe(false);
+    expect(handoffSessionConversationMock).not.toHaveBeenCalled();
+
+    // Once thinking stops for 12m (14m since thinkingAt, 25m since dispatch start), watchdog recovers cleanly.
+    advanceMs(10 * 60_000); // 12m since thinkingAt
+    handoffSessionConversationMock.mockImplementationOnce(async (_rec, _link, _arg, opts) => {
+      opts?.onOutcome?.({ status: 'completed' });
+    });
+    expect(await recoverAgyStalledSession({ name: SESSION, agentType: 'agy-sdk' }, Date.now())).toBe(true);
+    expect(handoffSessionConversationMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not clear unacknowledged active appends on live thought chunks, so stuck appends still recover at 12m', async () => {
+    const mock = makeMockProvider('agy-sdk');
+    const runtime = await createStartedRuntime(mock);
     expect(runtime.send('steer-1', 'steer-msg-1', undefined, undefined, {
       deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
       timelineCommitted: true,
     })).toBe('queued');
-    expect(runtime.send('steer-2', 'steer-msg-2', undefined, undefined, {
-      deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
-      timelineCommitted: true,
-    })).toBe('queued');
-    for (let i = 0; i < 40 && (mock.provider.notifyActiveDelegation as ReturnType<typeof vi.fn>).mock.calls.length < 2; i += 1) {
+    for (let i = 0; i < 40 && (runtime.getDiagnosticSnapshot().unacknowledgedActiveAppendCount ?? 0) < 1; i += 1) {
       await flushDispatch();
     }
-    expect(mock.provider.notifyActiveDelegation).toHaveBeenCalledTimes(2);
-    const beforeDiag = runtime.getDiagnosticSnapshot();
-    expect(beforeDiag.unacknowledgedActiveAppendCount).toBe(2);
-
-    // Two consecutive stream timeouts trigger immediately (< 60s).
-    mock.setStreamTimeout(2, Date.now());
+    expect(mock.provider.notifyActiveDelegation).toHaveBeenCalledTimes(1);
+    expect(runtime.getDiagnosticSnapshot().unacknowledgedActiveAppendCount).toBe(1);
+    advanceMs(12 * 60_000);
+    mock.setLastThinkingAt(Date.now()); // live thinking keeps providerOutputSilenceMs = 0, but appendTimedOut = true
+    expect(runtime.getDiagnosticSnapshot(Date.now()).providerOutputSilenceMs).toBe(0);
+    expect(runtime.getDiagnosticSnapshot(Date.now()).unacknowledgedActiveAppendCount).toBe(1);
     handoffSessionConversationMock.mockImplementationOnce(async (_rec, _link, _arg, opts) => {
       opts?.onOutcome?.({ status: 'completed' });
     });
-
     expect(await recoverAgyStalledSession({ name: SESSION, agentType: 'agy-sdk' }, Date.now())).toBe(true);
     expect(handoffSessionConversationMock).toHaveBeenCalledTimes(1);
-    expect(handoffSessionConversationMock).toHaveBeenCalledWith(
-      expect.objectContaining({ name: SESSION }),
-      undefined,
-      undefined,
-      expect.objectContaining({
-        forceAutoContinue: true,
-        preservePendingMessages: true,
-        cancelOrigin: PROVIDER_CANCEL_ORIGINS.STALE_WATCHDOG,
-      }),
-    );
-
-    // Verify incognito fallback cancels with STALE_WATCHDOG and replays unacked steering in order with zero duplicate bubbles.
-    resetAgyWatchdogStateForTests();
-    sessionRecordsRef.set(SESSION, { name: SESSION, agentType: 'agy-sdk', projectDir: '/tmp/proj', state: 'running', sessionInstanceId: 'inst-1', createdAt: 1, incognito: true });
-    const drainedTimelineEntries: unknown[] = [];
-    const drainedMetaIds: string[] = [];
-    runtime.onDrain = (entries, _merged, _count, meta) => {
-      drainedTimelineEntries.push(...entries);
-      for (const item of meta.entries) drainedMetaIds.push(item.clientMessageId);
-    };
-    mock.setStreamTimeout(2, Date.now());
-    expect(await recoverAgyStalledSession({ name: SESSION, agentType: 'agy-sdk' }, Date.now())).toBe(true);
-    expect(mock.provider.cancel).toHaveBeenCalledWith('agy-sess-1', {
-      origin: PROVIDER_CANCEL_ORIGINS.STALE_WATCHDOG,
-    });
-    for (let i = 0; i < 40 && (mock.provider.send as ReturnType<typeof vi.fn>).mock.calls.length < 2; i += 1) {
-      await flushDispatch();
-    }
-    expect(mock.provider.send).toHaveBeenLastCalledWith('agy-sess-1', expect.objectContaining({
-      userMessage: 'steer-1\n\nsteer-2',
-    }));
-    expect(drainedMetaIds).toEqual(['steer-msg-1', 'steer-msg-2']);
-    expect(drainedTimelineEntries).toHaveLength(0);
-    const userMessageCalls = timelineEmitMock.mock.calls.filter(
-      ([session, type]) => session === SESSION && type === 'user.message',
-    );
-    expect(userMessageCalls).toEqual([]);
   });
 
-  it('bypasses stale tool/background entries below 20m ceiling, but protects live newer background progress, resumed output, and ask_question', async () => {
+  it('recovers at 20m ceiling when an active tool hangs even after stream timeout ERROR_MESSAGE', async () => {
     const mock = makeMockProvider('agy-sdk');
     const runtime = await createStartedRuntime(mock);
-
-    const t0 = Date.now();
-    // Stale tool & stale background progress BEFORE streamTimeoutAt -> MUST still recover fast.
+    const startAt = Date.now();
     mock.setActiveToolCount(1);
-    mock.setBackground(1, t0 - 5_000);
-    mock.setStreamTimeout(2, t0);
-    // Live ask_question blocks recovery.
-    mock.setPendingAskQuestion(true);
-    expect(await recoverAgyStalledSession({ name: SESSION, agentType: 'agy-sdk' }, Date.now())).toBe(false);
-    mock.setPendingAskQuestion(false);
+    mock.setStreamTimeout(2, startAt);
 
-    // Live background progress strictly NEWER than streamTimeoutAt blocks recovery.
-    mock.setBackground(1, t0 + 1_000);
-    advanceMs(2_000);
+    // At 19m59s with active tool: still protected!
+    advanceMs(20 * 60_000 - 1_000);
     expect(await recoverAgyStalledSession({ name: SESSION, agentType: 'agy-sdk' }, Date.now())).toBe(false);
+    expect(handoffSessionConversationMock).not.toHaveBeenCalled();
 
-    // Provider output strictly NEWER than streamTimeoutAt blocks recovery.
-    mock.setBackground(0);
-    mock.emitDelta('agy-sess-1', 'resumed output');
-    expect(runtime.getDiagnosticSnapshot().lastProviderOutputAt).toBeGreaterThan(t0);
-    expect(await recoverAgyStalledSession({ name: SESSION, agentType: 'agy-sdk' }, Date.now())).toBe(false);
-
-    // Fresh timeout with stale tool + stale background (older than timeout) recovers immediately.
-    const t2 = Date.now() + 1_000;
-    fakeNowMs = t2;
-    nowSpy.mockImplementation(() => fakeNowMs);
-    mock.setActiveToolCount(1);
-    mock.setBackground(1, t2 - 5_000);
-    mock.setStreamTimeout(2, t2);
+    // At 20m with active tool: recovers via standard 20m ceiling.
+    advanceMs(1_000);
+    handoffSessionConversationMock.mockImplementationOnce(async (_rec, _link, _arg, opts) => {
+      opts?.onOutcome?.({ status: 'completed' });
+    });
     expect(await recoverAgyStalledSession({ name: SESSION, agentType: 'agy-sdk' }, Date.now())).toBe(true);
     expect(handoffSessionConversationMock).toHaveBeenCalledTimes(1);
+    expect(runtime.getDiagnosticSnapshot().streamTimeoutCount).toBe(2);
   });
 
-  it('does not trigger handoff after authoritative handleSessionUpdate clears stream timeout inside grace window', async () => {
+  it('clears stream timeout status hint on authoritative agent_thought_chunk and keeps thinking turn alive past 12m', async () => {
     const provider = new AgyAcpProvider('agy');
     const state = makeAgyState('native-auth-1');
     state.agyForeground.authoritative = true;
@@ -1068,29 +1212,36 @@ describe('recoverAgyStalledSession stream timeout fast recovery', () => {
       (provider as any).sessions.set(state.acpSessionId, state);
     });
     vi.spyOn(provider, 'cancel').mockResolvedValue(undefined);
-    // Point runtime's providerSessionId at routeId so getActiveWorkSnapshot hits `state`.
     await runtime.initialize(config);
     (runtime as any)._providerSessionId = state.routeId;
     (runtime as any)._activeTurn = true;
     (runtime as any)._sending = true;
     (runtime as any)._activeDispatchStartedAt = Date.now();
-    (runtime as any)._lastProviderOutputAt = Date.now() - 1_000;
+    (runtime as any)._lastProviderOutputAt = Date.now();
     runtimeRef.current = runtime;
 
+    // Stream timeout emitted, then attempt 2 streams reasoning at 10m.
     (provider as any).handleAgyTranscriptRow(state.routeId, state, state.acpSessionId, SAMPLE_STREAM_TIMEOUT_ROW);
     expect(runtime.getDiagnosticSnapshot(Date.now()).streamTimeoutCount).toBe(1);
-
-    // Real ACP update arrives 20s later inside authoritative native branch (emits no delta to runtime).
-    advanceMs(20_000);
+    advanceMs(10 * 60_000);
     (provider as any).handleSessionUpdate({
       sessionId: state.acpSessionId,
-      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'native turn resumed' } },
+      update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'deep reasoning in attempt 2' } },
     });
     expect(runtime.getDiagnosticSnapshot(Date.now()).streamTimeoutCount).toBeUndefined();
+    expect(runtime.getDiagnosticSnapshot(Date.now()).lastThinkingAt).toBe(Date.now());
 
-    // Advance past 60s grace window: watchdog must NOT hand off the recovered turn.
-    advanceMs(60_000);
+    // Advance 3m (13m since dispatch start, only 3m since last thought): must NOT trigger 12m watchdog.
+    advanceMs(3 * 60_000);
     expect(await recoverAgyStalledSession({ name: SESSION, agentType: 'agy-sdk' }, Date.now())).toBe(false);
     expect(handoffSessionConversationMock).not.toHaveBeenCalled();
+
+    // Advance another 9m (12m since last thought): recovers cleanly via standard 12m watchdog.
+    advanceMs(9 * 60_000);
+    handoffSessionConversationMock.mockImplementationOnce(async (_rec, _link, _arg, opts) => {
+      opts?.onOutcome?.({ status: 'completed' });
+    });
+    expect(await recoverAgyStalledSession({ name: SESSION, agentType: 'agy-sdk' }, Date.now())).toBe(true);
+    expect(handoffSessionConversationMock).toHaveBeenCalledTimes(1);
   });
 });

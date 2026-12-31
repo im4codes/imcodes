@@ -477,6 +477,7 @@ interface KimiSdkSessionState {
   agyLastNativeTranscriptStep?: number;
   agyStreamTimeoutAt?: number;
   agyStreamTimeoutCount?: number;
+  lastThoughtAt?: number;
   incognito?: boolean;
   disposed?: boolean;
   lastActivityAt?: number;
@@ -1466,6 +1467,7 @@ export class KimiSdkProvider implements TransportProvider {
       state.agySlotBIdentityOverride = undefined;
       state.agyContextUsageMetaSeeded = undefined;
       clearAgyStreamTimeoutState(state);
+      state.lastThoughtAt = undefined;
       state.hibernatedByImcodes = opts?.hibernationReason
         ? { reason: opts.hibernationReason, at: Date.now() }
         : undefined;
@@ -1600,6 +1602,7 @@ export class KimiSdkProvider implements TransportProvider {
           streamTimeoutCount: state.agyStreamTimeoutCount,
         } : {}),
       } : {}),
+      ...(state.promptInFlight && state.lastThoughtAt !== undefined ? { lastThinkingAt: state.lastThoughtAt } : {}),
       activeToolCount,
       busyReasons,
       providerDiagnosticGeneration: state.acpSessionId ?? null,
@@ -1621,6 +1624,7 @@ export class KimiSdkProvider implements TransportProvider {
       const states = [...this.sessions.values()];
       for (const state of states) {
         state.cancelled = true;
+        state.lastThoughtAt = undefined;
         state.coldStartRetryWake?.();
         this.clearCancelGraceTimer(state);
         this.interruptAndCloseAgyBridges(state.routeId, state);
@@ -1919,6 +1923,7 @@ export class KimiSdkProvider implements TransportProvider {
     const state = this.sessions.get(sessionId);
     if (!state) return;
     state.cancelled = true;
+    state.lastThoughtAt = undefined;
     state.coldStartRetryWake?.();
     this.clearCancelGraceTimer(state);
     this.cancelPendingApprovals(sessionId);
@@ -1953,6 +1958,7 @@ export class KimiSdkProvider implements TransportProvider {
     const state = this.sessions.get(sessionId);
     if (!state) return;
     state.cancelled = true;
+    state.lastThoughtAt = undefined;
     state.coldStartRetryWake?.();
     this.clearCancelGraceTimer(state);
     this.cancelPendingApprovals(sessionId);
@@ -3824,6 +3830,7 @@ export class KimiSdkProvider implements TransportProvider {
     state.agySuppressedAcpText = undefined;
     state.agyLastEmittedStepIndex = undefined;
     clearAgyStreamTimeoutState(state);
+    state.lastThoughtAt = undefined;
     state.agyPendingNativeQuestion = undefined;
     state.agyPendingNativeQuestionAtTurnStart = undefined;
     // NOTE: currentText/currentMessageId are cleared AFTER ensureSessionReady
@@ -3979,6 +3986,7 @@ export class KimiSdkProvider implements TransportProvider {
       || [...this.pendingApprovals.values()].some((approval) => approval.routeId === sessionId);
     this.interruptAndCloseAgyBridges(sessionId, state);
     clearAgyStreamTimeoutState(state);
+    state.lastThoughtAt = undefined;
     this.cancelPendingApprovals(sessionId);
     this.retireOpenToolCalls(sessionId, state, {
       terminalStatus: 'cancelled',
@@ -4808,6 +4816,7 @@ export class KimiSdkProvider implements TransportProvider {
     if (this.id === AGY_SDK_PROVIDER_ID) {
       state.agySuppressedAcpText = undefined;
       clearAgyStreamTimeoutState(state);
+      state.lastThoughtAt = undefined;
       state.agyPendingNativeQuestionAtTurnStart = state.agyPendingNativeQuestion;
       (state.agyForeground ??= new AgyForegroundOwnership()).beginTurn();
     }
@@ -5121,6 +5130,7 @@ export class KimiSdkProvider implements TransportProvider {
     state.agySuppressedAcpText = undefined;
     state.agyLastEmittedStepIndex = undefined;
     clearAgyStreamTimeoutState(state);
+    state.lastThoughtAt = undefined;
     state.agyPendingNativeQuestion = undefined;
     state.agyPendingNativeQuestionAtTurnStart = undefined;
     this.retireOpenToolCalls(sessionId, state, {
@@ -6239,6 +6249,7 @@ export class KimiSdkProvider implements TransportProvider {
     if (!state.promptInFlight) {
       state.agySuppressedAcpText = undefined;
       clearAgyStreamTimeoutState(state);
+      state.lastThoughtAt = undefined;
       if (this.id === AGY_SDK_PROVIDER_ID && state.agyPendingNativeQuestion) {
         clearAgyNativeToolOrderPreservingPendingQuestion(state);
       } else {
@@ -6553,7 +6564,21 @@ export class KimiSdkProvider implements TransportProvider {
         }
         return;
       }
-      if (['agent_thought_chunk','usage_update','plan','plan_update','plan_removed','turn_completed'].includes(update.sessionUpdate)) return;
+      if (update.sessionUpdate === 'agent_thought_chunk') {
+        if (
+          state.promptInFlight
+          && !state.cancelled
+          && extractTextFromContent(update.content).trim()
+        ) {
+          state.lastThoughtAt = Date.now();
+          if (state.agyStreamTimeoutCount) {
+            clearAgyStreamTimeoutState(state);
+            this.clearStatus(routeId, state);
+          }
+        }
+        return;
+      }
+      if (['usage_update','plan','plan_update','plan_removed','turn_completed'].includes(update.sessionUpdate)) return;
       if (!state.promptInFlight && (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update')) {
         // Tool IDs remain attributable, but an unowned delayed tool update
         // must not create an ACP autonomous generation waiting for a terminal
@@ -6612,6 +6637,12 @@ export class KimiSdkProvider implements TransportProvider {
         // ACP thought chunks map to our transient "thinking" status. We
         // intentionally do NOT append the thought text to the main content
         // stream — it's reasoning, not the assistant message.
+        if (extractTextFromContent(update.content).trim()) {
+          state.lastThoughtAt = Date.now();
+          if (state.agyStreamTimeoutCount) {
+            clearAgyStreamTimeoutState(state);
+          }
+        }
         this.emitStatus(routeId, state, { status: 'thinking', label: 'Thinking...' });
         return;
       case 'tool_call':
@@ -6705,6 +6736,7 @@ export class KimiSdkProvider implements TransportProvider {
     state.agySuppressedAcpText = undefined;
     state.agyLastEmittedStepIndex = undefined;
     clearAgyStreamTimeoutState(state);
+    state.lastThoughtAt = undefined;
     state.agyPendingNativeQuestionAtTurnStart = undefined;
     state.steeringTerminal = undefined;
     state.steeringFailure = undefined;
@@ -7612,6 +7644,7 @@ export class KimiSdkProvider implements TransportProvider {
     state.agySuppressedAcpText = undefined;
     state.agyLastEmittedStepIndex = undefined;
     clearAgyStreamTimeoutState(state);
+    state.lastThoughtAt = undefined;
     state.agyPendingNativeQuestion = undefined;
     state.agyPendingNativeQuestionAtTurnStart = undefined;
     this.retireOpenToolCalls(routeId, state, {

@@ -736,6 +736,7 @@ export interface TransportRuntimeDiagnosticSnapshot {
   backgroundWorkCount: number;
   backgroundKeepsSessionRunning?: boolean;
   lastBackgroundProgressAt?: number | null;
+  lastThinkingAt?: number | null;
   lastStreamTimeoutAt?: number | null;
   streamTimeoutCount?: number;
   activeToolCount: number;
@@ -2640,12 +2641,22 @@ export class TransportSessionRuntime implements SessionRuntime {
     }
   }
 
-  getProviderOutputSilenceMs(nowMs: number = Date.now()): number | null {
+  getProviderOutputSilenceMs(nowMs: number = Date.now(), liveThinkingAt?: number | null): number | null {
+    const resolvedThinkingAt = liveThinkingAt === undefined
+      ? this.getActivitySnapshot().lastThinkingAt
+      : liveThinkingAt;
+    const validThinkingAt = typeof resolvedThinkingAt === 'number'
+      && Number.isFinite(resolvedThinkingAt)
+      && resolvedThinkingAt > 0
+      ? resolvedThinkingAt
+      : 0;
     if (this._activeDispatchStartedAt > 0) {
-      const anchor = Math.max(this._lastProviderOutputAt, this._activeDispatchStartedAt);
+      const clampedThinkingAt = validThinkingAt >= this._activeDispatchStartedAt ? validThinkingAt : 0;
+      const anchor = Math.max(this._lastProviderOutputAt, this._activeDispatchStartedAt, clampedThinkingAt);
       return Math.max(0, nowMs - anchor);
     }
-    return this._lastProviderOutputAt > 0 ? Math.max(0, nowMs - this._lastProviderOutputAt) : null;
+    const anchor = Math.max(this._lastProviderOutputAt, validThinkingAt);
+    return anchor > 0 ? Math.max(0, nowMs - anchor) : null;
   }
 
   /**
@@ -2719,7 +2730,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       lastProviderOutputAt: this._lastProviderOutputAt,
       lastProviderOutputAgeMs: this._lastProviderOutputAt > 0 ? Math.max(0, nowMs - this._lastProviderOutputAt) : null,
       ...(this._activeDispatchStartedAt > 0 ? { activeDispatchStartedAt: this._activeDispatchStartedAt } : {}),
-      providerOutputSilenceMs: this.getProviderOutputSilenceMs(nowMs),
+      providerOutputSilenceMs: this.getProviderOutputSilenceMs(nowMs, activitySnapshot.lastThinkingAt),
       unacknowledgedActiveAppendCount: this._unacknowledgedActiveAppends.length,
       oldestUnacknowledgedActiveAppendAt: oldestUnacked,
       activityGeneration: this.currentActivityGeneration(),
@@ -2728,6 +2739,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       backgroundWorkCount: activitySnapshot.backgroundWorkCount,
       ...(activitySnapshot.backgroundKeepsSessionRunning ? { backgroundKeepsSessionRunning: true } : {}),
       ...(activitySnapshot.lastBackgroundProgressAt !== null ? { lastBackgroundProgressAt: activitySnapshot.lastBackgroundProgressAt } : {}),
+      ...(activitySnapshot.lastThinkingAt !== null ? { lastThinkingAt: activitySnapshot.lastThinkingAt } : {}),
       ...(activitySnapshot.streamTimeoutCount > 0 && activitySnapshot.lastStreamTimeoutAt !== null
         ? {
             lastStreamTimeoutAt: activitySnapshot.lastStreamTimeoutAt,
@@ -3299,11 +3311,12 @@ export class TransportSessionRuntime implements SessionRuntime {
     // work. Only the truly phantom case (provider quiet with NO tool open) uses
     // a long last-resort threshold; while a tool is open, require a long
     // tool-aware silence as well.
-    const activeToolCount = this.getActivitySnapshot().activeToolCount;
+    const activitySnapshot = this.getActivitySnapshot();
+    const activeToolCount = activitySnapshot.activeToolCount;
     const staleMs = activeToolCount > 0
       ? Math.max(baseStaleMs, TRANSPORT_STALE_ACTIVE_TURN_WITH_TOOL_MS)
       : Math.max(baseStaleMs, TRANSPORT_STALE_SILENT_ACTIVE_TURN_MS);
-    const silenceMs = this.getProviderOutputSilenceMs(nowMs) ?? Math.max(0, nowMs - this._lastActivityAt);
+    const silenceMs = this.getProviderOutputSilenceMs(nowMs, activitySnapshot.lastThinkingAt) ?? Math.max(0, nowMs - this._lastActivityAt);
     if (silenceMs < staleMs) return false;
     const reason = options?.reason ?? 'stale-active-turn-silent';
     logger.warn(
@@ -4129,6 +4142,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     backgroundWorkCount: number;
     backgroundKeepsSessionRunning: boolean;
     lastBackgroundProgressAt: number | null;
+    lastThinkingAt: number | null;
     lastStreamTimeoutAt: number | null;
     streamTimeoutCount: number;
     activeToolCount: number;
@@ -4140,6 +4154,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     let backgroundWorkCount = 0;
     let backgroundKeepsSessionRunning = false;
     let lastBackgroundProgressAt: number | null = null;
+    let lastThinkingAt: number | null = null;
     let lastStreamTimeoutAt: number | null = null;
     let streamTimeoutCount = 0;
     const add = (reason: SessionActivityBusyReason, count = 1) => {
@@ -4180,6 +4195,13 @@ export class TransportSessionRuntime implements SessionRuntime {
             lastBackgroundProgressAt = providerSnapshot.lastBackgroundProgressAt;
           }
           if (
+            typeof providerSnapshot.lastThinkingAt === 'number'
+            && Number.isFinite(providerSnapshot.lastThinkingAt)
+            && providerSnapshot.lastThinkingAt > 0
+          ) {
+            lastThinkingAt = providerSnapshot.lastThinkingAt;
+          }
+          if (
             typeof providerSnapshot.streamTimeoutCount === 'number'
             && Number.isFinite(providerSnapshot.streamTimeoutCount)
             && providerSnapshot.streamTimeoutCount > 0
@@ -4207,6 +4229,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       backgroundWorkCount,
       backgroundKeepsSessionRunning,
       lastBackgroundProgressAt,
+      lastThinkingAt,
       lastStreamTimeoutAt,
       streamTimeoutCount,
       activeToolCount: Math.max(openToolCount, Math.max(0, providerSnapshot?.activeToolCount ?? 0)),
