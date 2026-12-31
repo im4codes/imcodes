@@ -469,4 +469,256 @@ describe('SessionControls unified InlineVoiceHud integration', () => {
       expect(screen.queryByTestId('inline-voice-hud')).toBeNull();
     });
   });
+
+  it('never flashes a duplicate Web HUD on the first frame when PC App #imcodes-voice-hud-root is already visible (listening and loading)', async () => {
+    let listeningCb: ((listening: boolean) => void) | null = null;
+    let modelLoadingCb: ((loading: boolean) => void) | null = null;
+    let serviceCb: ((info: { kind: 'remote_http_asr'; label: string } | null) => void) | null = null;
+
+    vi.spyOn(VoiceInput, 'isAvailable').mockReturnValue(true);
+    vi.spyOn(VoiceInput, 'getActiveVoiceService').mockReturnValue({ kind: 'remote_http_asr', label: 'Official' });
+    vi.spyOn(VoiceInput, 'subscribeActiveVoiceService').mockImplementation((cb) => {
+      serviceCb = cb as typeof serviceCb;
+      return () => {
+        serviceCb = null;
+      };
+    });
+    vi.spyOn(VoiceInput, 'onAudioLevel').mockImplementation(() => {});
+    vi.spyOn(VoiceInput, 'onModelLoading').mockImplementation((cb) => {
+      modelLoadingCb = cb;
+    });
+    vi.spyOn(VoiceInput, 'startListening').mockImplementation(async (_onPartial, onListening) => {
+      listeningCb = onListening;
+      serviceCb?.({ kind: 'remote_http_asr', label: 'Official' });
+      onListening(true);
+      return true;
+    });
+    vi.spyOn(VoiceInput, 'stopListening').mockImplementation(async () => {
+      listeningCb?.(false);
+      serviceCb?.(null);
+      return '';
+    });
+
+    const nativeHud = document.createElement('div');
+    nativeHud.id = PC_APP_VOICE_HUD_ROOT_ID;
+    nativeHud.setAttribute('aria-hidden', 'true');
+    nativeHud.setAttribute('data-mode', 'listening');
+    nativeHud.style.display = 'flex';
+    document.body.appendChild(nativeHud);
+
+    const { container } = render(
+      <SessionControls
+        ws={makeWs()}
+        activeSession={{
+          name: 'deck_app_brain',
+          project: 'app',
+          role: 'brain',
+          state: 'idle',
+          projectDir: '/work/app',
+          agentType: 'claude-code',
+        } as never}
+        quickData={quickData}
+        serverId="srv1"
+        sessions={[]}
+        subSessions={[]}
+        onSend={vi.fn()}
+      />,
+    );
+
+    const composer = container.querySelector('[contenteditable="true"]') as HTMLElement;
+    composer.focus();
+    fireEvent.focus(composer);
+    const micBtn = container.querySelector('button[data-voice-trigger="desktop"]') as HTMLButtonElement;
+
+    // Check synchronously on the very first frame (no waitFor!).
+    let sawDuplicateOnFirstFrame = false;
+    await act(async () => {
+      fireEvent.click(micBtn);
+      await Promise.resolve();
+      if (document.querySelector('[data-testid="inline-voice-hud"], .inline-voice-hud-bar')) {
+        sawDuplicateOnFirstFrame = true;
+      }
+    });
+    expect(sawDuplicateOnFirstFrame).toBe(false);
+    expect(nativeHud.querySelector('[data-testid="inline-voice-service-chip"]')).not.toBeNull();
+    expect(screen.getByTestId('voice-hud-sr-status').textContent).toContain('Official');
+
+    // Switch native HUD to loading mode and activate loading -> still zero duplicate Web HUD or loading chip.
+    nativeHud.setAttribute('data-mode', 'loading');
+    act(() => {
+      modelLoadingCb?.(true);
+    });
+    expect(document.querySelector('[data-testid="inline-voice-hud"], .inline-voice-hud-bar')).toBeNull();
+    expect(screen.queryByTestId('voice-model-loading-chip')).toBeNull();
+    expect(screen.getByTestId('voice-hud-sr-status').textContent).toContain('voice.loading_model');
+
+    fireEvent.click(micBtn);
+    await waitFor(() => {
+      expect(nativeHud.querySelector('[data-testid="inline-voice-service-chip"]')).toBeNull();
+    });
+  });
+});
+
+describe('GlobalInlineVoiceController mutual-exclusion counterexamples', () => {
+  beforeEach(() => {
+    document.body.innerHTML = '';
+    vi.useRealTimers();
+  });
+
+  afterEach(() => {
+    cleanup();
+    document.getElementById(PC_APP_VOICE_HUD_ROOT_ID)?.remove();
+    vi.restoreAllMocks();
+  });
+
+  function setupMockTextarea(): HTMLTextAreaElement {
+    const textarea = document.createElement('textarea');
+    vi.spyOn(textarea, 'getBoundingClientRect').mockReturnValue({
+      top: 100,
+      left: 50,
+      right: 350,
+      bottom: 200,
+      width: 300,
+      height: 100,
+      x: 50,
+      y: 100,
+      toJSON: () => ({}),
+    });
+    document.body.appendChild(textarea);
+    return textarea;
+  }
+
+  it('never flashes a duplicate Web HUD on the first frame when native #imcodes-voice-hud-root is already visible (listening and loading)', async () => {
+    let listeningCb: ((listening: boolean) => void) | null = null;
+    let loadingCb: ((loading: boolean) => void) | null = null;
+    let serviceCb: ((info: { kind: 'remote_http_asr'; label: string } | null) => void) | null = null;
+
+    vi.spyOn(VoiceInput, 'isAvailable').mockReturnValue(true);
+    vi.spyOn(VoiceInput, 'hasActiveVoiceSession').mockReturnValue(false);
+    vi.spyOn(VoiceInput, 'needsPointerDownGesturePrime').mockReturnValue(false);
+    vi.spyOn(VoiceInput, 'getActiveVoiceService').mockReturnValue({ kind: 'remote_http_asr', label: 'Official' });
+    vi.spyOn(VoiceInput, 'subscribeActiveVoiceService').mockImplementation((cb) => {
+      serviceCb = cb as typeof serviceCb;
+      return () => {
+        serviceCb = null;
+      };
+    });
+    vi.spyOn(VoiceInput, 'startListening').mockImplementation(async (_onResult, onListening, _onError, opts) => {
+      listeningCb = onListening;
+      loadingCb = opts?.onModelLoading ?? null;
+      serviceCb?.({ kind: 'remote_http_asr', label: 'Official' });
+      onListening(true);
+      return true;
+    });
+    vi.spyOn(VoiceInput, 'stopListening').mockImplementation(async () => {
+      listeningCb?.(false);
+      serviceCb?.(null);
+      return '';
+    });
+
+    const nativeHud = document.createElement('div');
+    nativeHud.id = PC_APP_VOICE_HUD_ROOT_ID;
+    nativeHud.setAttribute('aria-hidden', 'true');
+    nativeHud.setAttribute('data-mode', 'listening');
+    nativeHud.style.display = 'flex';
+    document.body.appendChild(nativeHud);
+
+    const textarea = setupMockTextarea();
+    render(<GlobalInlineVoiceController />);
+    fireFocusIn(textarea);
+    const btn = await screen.findByTestId('global-inline-voice-btn');
+
+    // Assert synchronously without waitFor: zero duplicate Web bars on frame 1!
+    await act(async () => {
+      fireEvent.click(btn);
+      await Promise.resolve();
+    });
+    expect(document.querySelector('[data-testid="inline-voice-hud"]')).toBeNull();
+    expect(document.querySelectorAll('.inline-voice-hud-bar')).toHaveLength(0);
+    expect(nativeHud.querySelector('[data-testid="inline-voice-service-chip"]')).not.toBeNull();
+
+    // Loading mode while native HUD is visible in loading mode -> still zero Web HUD bars or loading chip.
+    nativeHud.setAttribute('data-mode', 'loading');
+    act(() => {
+      loadingCb?.(true);
+    });
+    expect(document.querySelector('[data-testid="inline-voice-hud"]')).toBeNull();
+    expect(screen.queryByTestId('voice-model-loading-chip')).toBeNull();
+    expect(screen.getByTestId('voice-hud-sr-status').textContent).toContain('voice.loading_model');
+
+    fireEvent.click(btn);
+    await waitFor(() => {
+      expect(nativeHud.querySelector('[data-testid="inline-voice-service-chip"]')).toBeNull();
+    });
+  });
+
+  it('suppresses InlineVoiceHud while .voice-hold-hud is visible (pre-existing ended phase and dynamic insertion) and only restores if still listening', async () => {
+    let listeningCb: ((listening: boolean) => void) | null = null;
+    let serviceCb: ((info: { kind: 'remote_http_asr'; label: string } | null) => void) | null = null;
+
+    vi.spyOn(VoiceInput, 'isAvailable').mockReturnValue(true);
+    vi.spyOn(VoiceInput, 'hasActiveVoiceSession').mockReturnValue(false);
+    vi.spyOn(VoiceInput, 'needsPointerDownGesturePrime').mockReturnValue(false);
+    vi.spyOn(VoiceInput, 'getActiveVoiceService').mockReturnValue({ kind: 'remote_http_asr', label: 'Official' });
+    vi.spyOn(VoiceInput, 'subscribeActiveVoiceService').mockImplementation((cb) => {
+      serviceCb = cb as typeof serviceCb;
+      return () => {
+        serviceCb = null;
+      };
+    });
+    vi.spyOn(VoiceInput, 'startListening').mockImplementation(async (_onResult, onListening) => {
+      listeningCb = onListening;
+      serviceCb?.({ kind: 'remote_http_asr', label: 'Official' });
+      onListening(true);
+      return true;
+    });
+    vi.spyOn(VoiceInput, 'stopListening').mockImplementation(async () => {
+      listeningCb?.(false);
+      serviceCb?.(null);
+      return '';
+    });
+
+    // Pre-existing .voice-hold-hud in ended phase (engine idle, HUD still visible).
+    const holdHud = document.createElement('div');
+    holdHud.className = 'voice-hold-hud';
+    holdHud.setAttribute('data-phase', 'ended');
+    document.body.appendChild(holdHud);
+
+    const textarea = setupMockTextarea();
+    render(<GlobalInlineVoiceController />);
+    fireFocusIn(textarea);
+    const btn = await screen.findByTestId('global-inline-voice-btn');
+
+    await act(async () => {
+      fireEvent.click(btn);
+      await Promise.resolve();
+    });
+    expect(document.querySelector('[data-testid="inline-voice-hud"]')).toBeNull();
+    expect(document.querySelectorAll('.inline-voice-hud-bar')).toHaveLength(0);
+
+    // Removing .voice-hold-hud while still listening restores InlineVoiceHud.
+    holdHud.remove();
+    await waitFor(() => {
+      expect(screen.getByTestId('inline-voice-hud')).not.toBeNull();
+      expect(document.querySelectorAll('.inline-voice-hud-bar')).toHaveLength(INLINE_VOICE_HUD_BAR_COUNT);
+    });
+
+    // Dynamically inserting .voice-hold-hud mid-dictation hides InlineVoiceHud again.
+    const holdHud2 = document.createElement('div');
+    holdHud2.className = 'voice-hold-hud';
+    holdHud2.setAttribute('data-phase', 'recording');
+    document.body.appendChild(holdHud2);
+    await waitFor(() => {
+      expect(screen.queryByTestId('inline-voice-hud')).toBeNull();
+      expect(document.querySelectorAll('.inline-voice-hud-bar')).toHaveLength(0);
+    });
+
+    // Stop dictation, then remove .voice-hold-hud -> must stay hidden.
+    fireEvent.click(btn);
+    holdHud2.remove();
+    await waitFor(() => {
+      expect(screen.queryByTestId('inline-voice-hud')).toBeNull();
+      expect(document.querySelectorAll('.inline-voice-hud-bar')).toHaveLength(0);
+    });
+  });
 });

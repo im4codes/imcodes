@@ -1,7 +1,9 @@
 import type { ComponentChildren } from 'preact';
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import { normalizeVoiceWaveformLevel } from '../voice-waveform.js';
+
+const useIsoLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
 
 export const PC_APP_VOICE_HUD_ROOT_ID = 'imcodes-voice-hud-root';
 export const INLINE_VOICE_HUD_BAR_COUNT = 16;
@@ -92,14 +94,69 @@ export function computeInlineVoiceHudBars(
   return out;
 }
 
+const COMPETING_VOICE_OVERLAY_SELECTOR = '.voice-overlay, .voice-hold-hud';
+
+function samePcAppVoiceHudMount(
+  a: PcAppVoiceHudMount | null,
+  b: PcAppVoiceHudMount | null,
+): boolean {
+  return a?.root === b?.root && a?.mode === b?.mode;
+}
+
+/**
+ * Synchronously read PC App's main-process `#imcodes-voice-hud-root` if it is
+ * currently mounted and visible.
+ */
+export function readVisiblePcAppVoiceHud(): PcAppVoiceHudMount | null {
+  if (typeof document === 'undefined' || !document.body) return null;
+  const el = document.getElementById(PC_APP_VOICE_HUD_ROOT_ID);
+  if (!el) return null;
+  const mode = el.getAttribute('data-mode') ?? '';
+  if (mode === 'hidden' || el.style.display === 'none') return null;
+  return { root: el, mode };
+}
+
+function isCompetingOverlayElementHidden(el: Element): boolean {
+  if (el.hasAttribute('hidden')) return true;
+  if (el instanceof HTMLElement && (el.style.display === 'none' || el.style.visibility === 'hidden')) {
+    return true;
+  }
+  return false;
+}
+
+function nodeMatchesOrContainsCompetingOverlay(node: Node): boolean {
+  if (!(node instanceof Element)) return false;
+  return (
+    node.classList.contains('voice-overlay')
+    || node.classList.contains('voice-hold-hud')
+    || node.querySelector(COMPETING_VOICE_OVERLAY_SELECTOR) !== null
+  );
+}
+
+/**
+ * Synchronously return true if a modal `.voice-overlay` or `.voice-hold-hud`
+ * (including `data-phase="ended"` while still visible) is present and visible.
+ */
+export function isCompetingVoiceOverlayVisible(): boolean {
+  if (typeof document === 'undefined' || !document.body) return false;
+  const nodes = document.querySelectorAll(COMPETING_VOICE_OVERLAY_SELECTOR);
+  for (const node of nodes) {
+    if (!isCompetingOverlayElementHidden(node)) return true;
+  }
+  return false;
+}
+
 /**
  * Observe PC App's main-process `#imcodes-voice-hud-root` so Web inline voice
- * yields immediately whenever the native local voice HUD is visible.
+ * yields immediately (including on the very first frame) whenever the native
+ * local voice HUD is visible.
  */
 export function usePcAppVoiceHudMount(active: boolean): PcAppVoiceHudMount | null {
-  const [mount, setMount] = useState<PcAppVoiceHudMount | null>(null);
+  const [, setMount] = useState<PcAppVoiceHudMount | null>(() => (
+    active ? readVisiblePcAppVoiceHud() : null
+  ));
 
-  useEffect(() => {
+  useIsoLayoutEffect(() => {
     if (!active) {
       setMount(null);
       return;
@@ -111,14 +168,6 @@ export function usePcAppVoiceHudMount(active: boolean): PcAppVoiceHudMount | nul
 
     let currentRoot: HTMLElement | null = null;
     let attrObserver: MutationObserver | null = null;
-
-    const readVisibleHud = (): PcAppVoiceHudMount | null => {
-      const el = document.getElementById(PC_APP_VOICE_HUD_ROOT_ID);
-      if (!el) return null;
-      const mode = el.getAttribute('data-mode') ?? '';
-      if (mode === 'hidden' || el.style.display === 'none') return null;
-      return { root: el, mode };
-    };
 
     const syncHudMount = () => {
       const el = document.getElementById(PC_APP_VOICE_HUD_ROOT_ID);
@@ -136,11 +185,8 @@ export function usePcAppVoiceHudMount(active: boolean): PcAppVoiceHudMount | nul
           });
         }
       }
-      const next = readVisibleHud();
-      setMount((prev) => {
-        if (prev?.root === next?.root && prev?.mode === next?.mode) return prev;
-        return next;
-      });
+      const next = readVisiblePcAppVoiceHud();
+      setMount((prev) => (samePcAppVoiceHudMount(prev, next) ? prev : next));
     };
 
     syncHudMount();
@@ -158,7 +204,84 @@ export function usePcAppVoiceHudMount(active: boolean): PcAppVoiceHudMount | nul
     };
   }, [active]);
 
-  return mount;
+  // Read live DOM directly while active so initial activation never flashes a
+  // duplicate Web HUD before observers/effects flush.
+  return active ? readVisiblePcAppVoiceHud() : null;
+}
+
+/**
+ * Observe `.voice-overlay` and `.voice-hold-hud` visibility while inline voice
+ * is active so duplicate HUD bars never render alongside them.
+ */
+export function useCompetingVoiceOverlayVisible(active: boolean): boolean {
+  const [, setVisible] = useState<boolean>(() => (
+    active ? isCompetingVoiceOverlayVisible() : false
+  ));
+
+  useIsoLayoutEffect(() => {
+    if (!active) {
+      setVisible(false);
+      return;
+    }
+    if (typeof document === 'undefined' || !document.body) {
+      setVisible(false);
+      return;
+    }
+
+    const sync = () => {
+      const next = isCompetingVoiceOverlayVisible();
+      setVisible((prev) => (prev === next ? prev : next));
+    };
+
+    sync();
+    const observer = typeof MutationObserver !== 'undefined'
+      ? new MutationObserver((records) => {
+          let relevant = false;
+          for (const r of records) {
+            if (r.type === 'childList') {
+              for (const n of r.addedNodes) {
+                if (nodeMatchesOrContainsCompetingOverlay(n)) {
+                  relevant = true;
+                  break;
+                }
+              }
+              if (!relevant) {
+                for (const n of r.removedNodes) {
+                  if (nodeMatchesOrContainsCompetingOverlay(n)) {
+                    relevant = true;
+                    break;
+                  }
+                }
+              }
+            } else if (r.type === 'attributes' && r.target instanceof Element) {
+              if (
+                r.target.classList.contains('voice-overlay')
+                || r.target.classList.contains('voice-hold-hud')
+                || (r.attributeName === 'class' && r.oldValue && /\b(?:voice-overlay|voice-hold-hud)\b/.test(r.oldValue))
+              ) {
+                relevant = true;
+              }
+            }
+            if (relevant) break;
+          }
+          if (relevant) sync();
+        })
+      : null;
+    observer?.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeOldValue: true,
+      attributeFilter: ['style', 'hidden', 'class'],
+    });
+
+    return () => {
+      observer?.disconnect();
+      setVisible(false);
+    };
+  }, [active]);
+
+  return active ? isCompetingVoiceOverlayVisible() : false;
 }
 
 export interface InlineVoiceHudProps {

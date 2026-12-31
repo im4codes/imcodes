@@ -16,6 +16,7 @@ import { VoiceMicIcon } from './ActionIcons.js';
 import {
   createInlineVoiceHudLevelChannel,
   InlineVoiceHud,
+  useCompetingVoiceOverlayVisible,
   usePcAppVoiceHudMount,
   type InlineVoiceHudLevelChannel,
 } from './InlineVoiceHud.js';
@@ -169,7 +170,9 @@ export function GlobalInlineVoiceController() {
   const [activeService, setActiveService] = useState<ActiveVoiceServiceInfo | null>(null);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [autoDictateEnabled, setAutoDictateEnabled] = useState(false);
-  const voiceHudMount = usePcAppVoiceHudMount(status === 'listening' || modelLoading);
+  const hudActive = status === 'listening' || modelLoading;
+  const voiceHudMount = usePcAppVoiceHudMount(hudActive);
+  const competingOverlayVisible = useCompetingVoiceOverlayVisible(hudActive);
   const hudLevelChannelRef = useRef<InlineVoiceHudLevelChannel | null>(null);
   if (!hudLevelChannelRef.current) {
     hudLevelChannelRef.current = createInlineVoiceHudLevelChannel();
@@ -898,8 +901,7 @@ export function GlobalInlineVoiceController() {
   const serviceLabel = (status === 'listening' || modelLoading) && activeService
     ? formatActiveVoiceServiceLabel(activeService, t, isIosNativePlatform())
     : '';
-  const overlayPresent = isVoiceOverlayPresent();
-  const globalHudMode = (!voiceHudMount && !overlayPresent)
+  const globalHudMode = (!voiceHudMount && !competingOverlayVisible)
     ? (modelLoading ? 'loading' : (status === 'listening' ? 'listening' : 'hidden'))
     : 'hidden';
   const portaledServiceChip = voiceHudMount && status === 'listening' && serviceLabel ? (
