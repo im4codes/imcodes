@@ -18,13 +18,16 @@ import {
 import { setTaskPairWorkspaceDepsForTests } from '../../../src/daemon/task-pairs/workspace.js';
 import {
   beginTaskPairWorkspaceCleanup,
+  isTaskPairWorkspaceCleanupActive,
   resetTaskPairWorktreeProbesForTests,
+  runWithTaskPairWorkspaceCleanup,
   setTaskPairWorktreeProbeHooksForTests,
 } from '../../../src/daemon/task-pairs/worktree-probe-tracker.js';
 import { refreshTaskPairWorkspaceHead, taskPairService, type TaskPairScheduler } from '../../../src/daemon/task-pairs/service.js';
 import {
   TASK_PAIR_INTEGRATION_REMINDER_GRACE_MS,
   TASK_PAIR_NO_AUDITOR,
+  TASK_PAIR_WORKSPACE_RETENTION_MS,
   type TaskPairState,
 } from '../../../shared/task-pair.js';
 import { createTaskPairGitTemplate, type TaskPairGitTemplate } from '../../helpers/task-pair-git-fixture.js';
@@ -461,5 +464,293 @@ describe('task-pair worktree probe vs terminal cleanup race', () => {
     await taskPairService.waitForIdle();
     expect(pair('RACE-REAL-PROC').workspace?.status).toBe('ended');
     expect(existsSync(wtPath)).toBe(true);
+  });
+
+  it('serializes CANCEL strip cleanup against concurrent sweepWorkspaces so strip git subprocesses never self-trip active_process', async () => {
+    git(project, 'remote', 'remove', 'origin');
+    const wtPath = await opened('RACE-CANCEL-SWEEP');
+    await taskPairService.waitForIdle();
+
+    let activeStrip = 0;
+    let markStripEntered!: () => void;
+    const stripEntered = new Promise<void>((resolve) => { markStripEntered = resolve; });
+    let releaseStrip!: () => void;
+    const stripGate = new Promise<void>((resolve) => { releaseStrip = resolve; });
+    let queueWaited = false;
+    const releaseHasProcessChecks: number[] = [];
+
+    setTaskPairWorktreeProbeHooksForTests({
+      onCleanupQueueWait: (proj, id) => {
+        if (proj === PROJECT && id === 'RACE-CANCEL-SWEEP') queueWaited = true;
+      },
+    });
+    setTaskPairHygieneDepsForTests({
+      hasProcessInside: async () => false,
+      listIgnored: async () => {
+        activeStrip += 1;
+        markStripEntered();
+        try {
+          await stripGate;
+          return [];
+        } finally {
+          activeStrip -= 1;
+        }
+      },
+    });
+    setTaskPairWorkspaceDepsForTests({
+      worktreesRoot,
+      worksRoot,
+      hasProcessInside: async () => {
+        releaseHasProcessChecks.push(activeStrip);
+        return activeStrip > 0;
+      },
+    });
+
+    marker(BRAIN, '<!-- IMCODES_TASK CANCEL RACE-CANCEL-SWEEP -->');
+    await stripEntered;
+    const cleanEnd = pair('RACE-CANCEL-SWEEP').workspace!.endedAt!;
+    const sweepPromise = taskPairService.sweepWorkspaces(cleanEnd + TASK_PAIR_WORKSPACE_RETENTION_MS, { force: true });
+    try {
+      await vi.waitFor(() => expect(queueWaited || releaseHasProcessChecks.length > 0).toBe(true), { timeout: 5_000, interval: 10 });
+      expect(queueWaited).toBe(true);
+      expect(releaseHasProcessChecks).toEqual([]);
+      expect(activeStrip).toBe(1);
+    } finally {
+      releaseStrip();
+      await sweepPromise;
+      await taskPairService.waitForIdle();
+    }
+
+    expect(releaseHasProcessChecks.length).toBeGreaterThan(0);
+    expect(releaseHasProcessChecks.every((count) => count === 0)).toBe(true);
+    expect(pair('RACE-CANCEL-SWEEP').workspace?.status).toBe('removed');
+    expect(existsSync(join(wtPath, '..'))).toBe(false);
+  });
+
+  it('serializes CANCEL strip cleanup against concurrent gcWorkspaces so strip git subprocesses never self-trip active_process', async () => {
+    git(project, 'remote', 'remove', 'origin');
+    const wtPath = await opened('RACE-CANCEL-GC');
+    await taskPairService.waitForIdle();
+
+    let activeStrip = 0;
+    let markStripEntered!: () => void;
+    const stripEntered = new Promise<void>((resolve) => { markStripEntered = resolve; });
+    let releaseStrip!: () => void;
+    const stripGate = new Promise<void>((resolve) => { releaseStrip = resolve; });
+    let queueWaited = false;
+    const releaseHasProcessChecks: number[] = [];
+
+    setTaskPairWorktreeProbeHooksForTests({
+      onCleanupQueueWait: (proj, id) => {
+        if (proj === PROJECT && id === 'RACE-CANCEL-GC') queueWaited = true;
+      },
+    });
+    setTaskPairHygieneDepsForTests({
+      hasProcessInside: async () => false,
+      listIgnored: async () => {
+        activeStrip += 1;
+        markStripEntered();
+        try {
+          await stripGate;
+          return [];
+        } finally {
+          activeStrip -= 1;
+        }
+      },
+    });
+    setTaskPairWorkspaceDepsForTests({
+      worktreesRoot,
+      worksRoot,
+      hasProcessInside: async () => {
+        releaseHasProcessChecks.push(activeStrip);
+        return activeStrip > 0;
+      },
+    });
+
+    marker(BRAIN, '<!-- IMCODES_TASK CANCEL RACE-CANCEL-GC -->');
+    await stripEntered;
+    const cleanEnd = pair('RACE-CANCEL-GC').workspace!.endedAt!;
+    const gcPromise = taskPairService.gcWorkspaces(PROJECT, BRAIN, {
+      dryRun: false,
+      minAgeMs: 0,
+      now: cleanEnd + TASK_PAIR_WORKSPACE_RETENTION_MS,
+    });
+    let entries: Awaited<typeof gcPromise> = [];
+    try {
+      await vi.waitFor(() => expect(queueWaited || releaseHasProcessChecks.length > 0).toBe(true), { timeout: 5_000, interval: 10 });
+      expect(queueWaited).toBe(true);
+      expect(releaseHasProcessChecks).toEqual([]);
+      expect(activeStrip).toBe(1);
+    } finally {
+      releaseStrip();
+      entries = await gcPromise;
+      await taskPairService.waitForIdle();
+    }
+
+    expect(releaseHasProcessChecks.length).toBeGreaterThan(0);
+    expect(releaseHasProcessChecks.every((count) => count === 0)).toBe(true);
+    expect(entries.find((e) => e.taskId === 'RACE-CANCEL-GC')?.action).toBe('removed');
+    expect(pair('RACE-CANCEL-GC').workspace?.status).toBe('removed');
+    expect(existsSync(join(wtPath, '..'))).toBe(false);
+  });
+
+  it('does not AB-BA deadlock when DONE cleanup completes while sweepWorkspaces holds #sweepTail', async () => {
+    const wtA = await opened('DL-A');
+    marker(BRAIN, '<!-- IMCODES_TASK CANCEL DL-A -->');
+    await taskPairService.waitForIdle();
+    const endedA = pair('DL-A').workspace!.endedAt!;
+
+    const wtB = await opened('DL-B');
+    await taskPairService.waitForIdle();
+
+    let markSweepHoldingTail!: () => void;
+    const sweepHoldingTail = new Promise<void>((resolve) => { markSweepHoldingTail = resolve; });
+    let releaseSweepA!: () => void;
+    const sweepAGate = new Promise<void>((resolve) => { releaseSweepA = resolve; });
+    let markStripBFinished!: () => void;
+    const stripBFinished = new Promise<void>((resolve) => { markStripBFinished = resolve; });
+    let releaseBChecks = 0;
+
+    setTaskPairHygieneDepsForTests({
+      hasProcessInside: async () => false,
+      listIgnored: async (repoPath) => {
+        if (repoPath === wtB) markStripBFinished();
+        return [];
+      },
+    });
+    setTaskPairWorkspaceDepsForTests({
+      worktreesRoot,
+      worksRoot,
+      hasProcessInside: async (targetPath) => {
+        if (targetPath === wtA) {
+          markSweepHoldingTail();
+          await sweepAGate;
+        }
+        if (targetPath === wtB) releaseBChecks += 1;
+        return false;
+      },
+    });
+
+    const sweepPromise = taskPairService.sweepWorkspaces(endedA + TASK_PAIR_WORKSPACE_RETENTION_MS, { force: true });
+    try {
+      await sweepHoldingTail;
+      // DONE cleanup for DL-B must strip, release pairLock, and enqueue behind #sweepTail without deadlocking.
+      marker(BRAIN, '<!-- IMCODES_TASK DONE DL-B force=true -->');
+      await stripBFinished;
+      // Wait briefly so DL-B exits its pairLock before releasing DL-A's sweep.
+      await vi.waitFor(() => expect(isTaskPairWorkspaceCleanupActive(PROJECT, 'DL-B')).toBe(false), { timeout: 5_000, interval: 10 });
+    } finally {
+      releaseSweepA();
+      await sweepPromise;
+      await taskPairService.waitForIdle();
+    }
+
+    expect(pair('DL-A').workspace?.status).toBe('removed');
+    expect(pair('DL-B').workspace?.status).toBe('removed');
+    expect(existsSync(wtA)).toBe(false);
+    expect(existsSync(wtB)).toBe(false);
+    // Second sweep queued by DL-B short-circuits because DL-B is already removed.
+    const checksAfterFirstSweep = releaseBChecks;
+    expect(checksAfterFirstSweep).toBeGreaterThan(0);
+    // Calling sweep again on already-removed DL-B must not re-probe.
+    await taskPairService.sweepWorkspaces(endedA + TASK_PAIR_WORKSPACE_RETENTION_MS + 60_000, { force: true });
+    expect(releaseBChecks).toBe(checksAfterFirstSweep);
+  });
+
+  it('supports re-entrant nested cleanups, recovers after errors, and invalidates detached tokens on outer exit', async () => {
+    const events: string[] = [];
+
+    // 1) Re-entrancy on same (project, taskId) never self-deadlocks.
+    const nested = await runWithTaskPairWorkspaceCleanup(PROJECT, 'LOCK-REENT', async () => {
+      events.push('outer-start');
+      const inner = await runWithTaskPairWorkspaceCleanup(PROJECT, 'LOCK-REENT', async () => {
+        events.push('inner');
+        return 'ok';
+      });
+      events.push('outer-end');
+      return inner;
+    });
+    expect(nested).toBe('ok');
+    expect(events).toEqual(['outer-start', 'inner', 'outer-end']);
+    expect(isTaskPairWorkspaceCleanupActive(PROJECT, 'LOCK-REENT')).toBe(false);
+
+    // 2) Error in first caller releases mutex and cleans depth so queued caller succeeds.
+    let markFirstEntered!: () => void;
+    const firstEntered = new Promise<void>((resolve) => { markFirstEntered = resolve; });
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+
+    const first = runWithTaskPairWorkspaceCleanup(PROJECT, 'LOCK-ERR', async () => {
+      markFirstEntered();
+      await firstGate;
+      throw new Error('boom');
+    });
+    await firstEntered;
+    const second = runWithTaskPairWorkspaceCleanup(PROJECT, 'LOCK-ERR', async () => 'recovered');
+    releaseFirst();
+    await expect(first).rejects.toThrow('boom');
+    await expect(second).resolves.toBe('recovered');
+    expect(isTaskPairWorkspaceCleanupActive(PROJECT, 'LOCK-ERR')).toBe(false);
+
+    // 3) Detached async work spawned inside outer cleanup cannot bypass mutex after outer exits.
+    let startDetached!: () => void;
+    const detachedTrigger = new Promise<void>((resolve) => { startDetached = resolve; });
+    let markHolder2Entered!: () => void;
+    const holder2Entered = new Promise<void>((resolve) => { markHolder2Entered = resolve; });
+    let releaseHolder2!: () => void;
+    const holder2Gate = new Promise<void>((resolve) => { releaseHolder2 = resolve; });
+    let detachedEntered = false;
+    let detachedPromise!: Promise<void>;
+
+    await runWithTaskPairWorkspaceCleanup(PROJECT, 'LOCK-DETACH', async () => {
+      detachedPromise = (async () => {
+        await detachedTrigger;
+        await runWithTaskPairWorkspaceCleanup(PROJECT, 'LOCK-DETACH', async () => {
+          detachedEntered = true;
+        });
+      })();
+    });
+
+    const holder2 = runWithTaskPairWorkspaceCleanup(PROJECT, 'LOCK-DETACH', async () => {
+      markHolder2Entered();
+      await holder2Gate;
+    });
+    await holder2Entered;
+    startDetached();
+    // Give detached task ticks to attempt acquiring the lock; it must wait behind holder2.
+    await new Promise<void>((resolve) => setTimeout(resolve, 30));
+    expect(detachedEntered).toBe(false);
+    releaseHolder2();
+    await holder2;
+    await detachedPromise;
+    expect(detachedEntered).toBe(true);
+    expect(isTaskPairWorkspaceCleanupActive(PROJECT, 'LOCK-DETACH')).toBe(false);
+  });
+
+  it('keeps cleanups for distinct (project, taskId) keys concurrent', async () => {
+    let waited = false;
+    setTaskPairWorktreeProbeHooksForTests({
+      onCleanupQueueWait: () => { waited = true; },
+    });
+    let bothEnteredCount = 0;
+    let markAllEntered!: () => void;
+    const allEntered = new Promise<void>((resolve) => { markAllEntered = resolve; });
+    let releaseAll!: () => void;
+    const gate = new Promise<void>((resolve) => { releaseAll = resolve; });
+
+    const enter = async (proj: string, id: string) => runWithTaskPairWorkspaceCleanup(proj, id, async () => {
+      bothEnteredCount += 1;
+      if (bothEnteredCount === 3) markAllEntered();
+      await gate;
+    });
+
+    const p1 = enter(PROJECT, 'PAR-1');
+    const p2 = enter(PROJECT, 'PAR-2');
+    const p3 = enter('other-project', 'PAR-1');
+    await allEntered;
+    releaseAll();
+    await Promise.all([p1, p2, p3]);
+    expect(waited).toBe(false);
+    expect(bothEnteredCount).toBe(3);
   });
 });

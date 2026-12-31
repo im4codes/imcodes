@@ -2852,6 +2852,7 @@ export class TaskPairService {
   }
 
   async #cleanupClosedWorkspace(project: string, taskId: string, now: number): Promise<void> {
+    let shouldSweep = false;
     await runWithTaskPairWorkspaceCleanup(project, taskId, async () => {
       const preRefresh = getTaskPairStore().getPair(project, taskId)?.state;
       if (
@@ -2876,13 +2877,17 @@ export class TaskPairService {
       // allowing the immediate removal pass to skip that safety signal.
       const latestStored = getTaskPairStore().getPair(project, taskId);
       const latest = latestStored?.state;
-      if (!stripped || latest?.status !== 'done' || latest.workspace?.nonGit) return;
-      // A terminal transition is already serialized through the pair store. Run
-      // one bounded, fail-safe sweep now so clean merged worktrees do not wait
-      // for the hourly scheduler. Dirty/unmerged/locked/unknown workspaces still
-      // go through the same release gate and remain retained.
-      await this.sweepWorkspaces(now, { force: true, announceKept: false });
+      shouldSweep = Boolean(stripped && latest?.status === 'done' && !latest.workspace?.nonGit);
     });
+    if (!shouldSweep) return;
+    // Run outside the per-pair cleanup lock to keep lock ordering strictly
+    // acyclic (`#sweepTail -> pairLock`, never `pairLock -> #sweepTail`) and
+    // prevent `#stripBacklogInBackground()` from inheriting this pair's token.
+    // A terminal transition is already serialized through the pair store. Run
+    // one bounded, fail-safe sweep now so clean merged worktrees do not wait
+    // for the hourly scheduler. Dirty/unmerged/locked/unknown workspaces still
+    // go through the same release gate and remain retained.
+    await this.sweepWorkspaces(now, { force: true, announceKept: false });
   }
 
   async #endWorkspaceRetention(project: string, taskId: string, now: number): Promise<void> {
@@ -3222,6 +3227,7 @@ export class TaskPairService {
     return await runWithTaskPairWorkspaceCleanup(stored.project, pair.taskId, async () => {
       const refreshed = store.getPair(stored.project, pair.taskId)?.state;
       if (!refreshed?.workspace || !isTerminalTaskPairStatus(refreshed.status)
+        || refreshed.workspace.status === 'removed'
         || refreshed.workspace.endedAt !== workspace.endedAt) return undefined;
       const releaseDeps = {
         now,

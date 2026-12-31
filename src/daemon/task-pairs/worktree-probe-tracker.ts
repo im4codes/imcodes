@@ -1,8 +1,13 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+
 const probesByPair = new Map<string, Set<Promise<unknown>>>();
 const cleanupDepthByPair = new Map<string, number>();
+const cleanupTailByPair = new Map<string, Promise<void>>();
+const activeCleanupTokens = new AsyncLocalStorage<Map<string, { active: boolean }>>();
 
 export interface TaskPairWorktreeProbeTestHooks {
   onDrainWait?: (project: string, taskId: string) => void;
+  onCleanupQueueWait?: (project: string, taskId: string) => void;
 }
 
 let testHooks: TaskPairWorktreeProbeTestHooks | undefined;
@@ -90,26 +95,61 @@ export async function awaitTaskPairWorktreeProbes(
 }
 
 /**
- * Enter cleanup admission, drain all in-flight advisory probes for the pair,
- * execute `fn`, and release admission on exit. Re-entrant for nested cleanup
- * helpers (`#cleanupClosedWorkspace` -> `#stripClosedWorkspace` / `#releaseEndedWorkspace`).
+ * Serialize cleanup admission per `(project, taskId)` with a FIFO async mutex,
+ * drain all in-flight advisory probes for the pair, execute `fn`, and release
+ * admission on exit. Re-entrant via a scoped `AsyncLocalStorage` token for
+ * nested cleanup helpers (`#cleanupClosedWorkspace` -> `#stripClosedWorkspace`
+ * / `#releaseEndedWorkspace`); tokens are invalidated in `finally` so detached
+ * async work cannot bypass the mutex after the outer cleanup exits.
  */
 export async function runWithTaskPairWorkspaceCleanup<T>(
   project: string,
   taskId: string,
   fn: () => Promise<T>,
 ): Promise<T> {
+  const key = pairProbeKey(project, taskId);
+  const held = activeCleanupTokens.getStore();
+  if (held?.get(key)?.active) {
+    const release = beginTaskPairWorkspaceCleanup(project, taskId);
+    try {
+      await awaitTaskPairWorktreeProbes(project, taskId);
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+  // Keep cleanup depth elevated before waiting on `prev` so advisory probes
+  // cannot slip in during lock handoff between queued cleanups.
   const release = beginTaskPairWorkspaceCleanup(project, taskId);
+  const prev = cleanupTailByPair.get(key);
+  let unlock!: () => void;
+  const tail = new Promise<void>((resolve) => {
+    unlock = resolve;
+  });
+  cleanupTailByPair.set(key, tail);
+  const token = { active: true };
+  const nextHeld = new Map(held);
+  nextHeld.set(key, token);
   try {
-    await awaitTaskPairWorktreeProbes(project, taskId);
-    return await fn();
+    if (prev) {
+      testHooks?.onCleanupQueueWait?.(project, taskId);
+      await prev;
+    }
+    return await activeCleanupTokens.run(nextHeld, async () => {
+      await awaitTaskPairWorktreeProbes(project, taskId);
+      return await fn();
+    });
   } finally {
+    token.active = false;
     release();
+    unlock();
+    if (cleanupTailByPair.get(key) === tail) cleanupTailByPair.delete(key);
   }
 }
 
 export function resetTaskPairWorktreeProbesForTests(): void {
   probesByPair.clear();
   cleanupDepthByPair.clear();
+  cleanupTailByPair.clear();
   testHooks = undefined;
 }

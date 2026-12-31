@@ -706,7 +706,7 @@ async function checkFinalMutableGate(
   targetPath: string,
   deps: TaskPairWorkspaceDeps,
 ): Promise<'ok' | 'skipped' | 'active_process'> {
-  if (await (deps.hasProcessInside ?? defaultHasProcessInside)(targetPath)) return 'active_process';
+  if (await (deps.hasProcessInside ?? testDeps?.hasProcessInside ?? defaultHasProcessInside)(targetPath)) return 'active_process';
   if (!(await removalAllowed(deps))) return 'skipped';
   return 'ok';
 }
