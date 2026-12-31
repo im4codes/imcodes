@@ -8850,6 +8850,168 @@
       "ws_send_failed": "セッション起動コマンドの送信に失敗しました。"
     },
     "blueprints": {
+      "foreignTradeSoho": {
+        "title": "貿易 SOHO / 越境ビジネス",
+        "description": "社長室・海外開拓・調達見積を即時起動、書類物流と為替リスクは必要時に起動。",
+        "starterPrompts": {
+          "leadOutreach": "対象市場向けに高返信の英語営業メール 3 通と WhatsApp 追客文を作成して。",
+          "piQuote": "仕入値・MOQ・運賃・為替バッファから FOB/CIF 見積と PI を作成して。",
+          "shipmentCheck": "パッキングリスト・インボイス・B/L の整合性を確認し差異を列挙して。"
+        },
+        "nodes": {
+          "hq": {
+            "name": "社長室",
+            "identity": "貿易業務・粗利・履行リスクを統括。重要判断のみオーナーへエスカレーション。"
+          },
+          "outboundSales": {
+            "name": "海外開拓・営業部",
+            "identity": "Google/LinkedIn/WhatsApp で新規バイヤー開拓と商談フォローを担当。"
+          },
+          "sourcingQuote": {
+            "name": "調達見積・進行管理部",
+            "identity": "工場見積、価格設計、PI 作成、生産・PSI 検品の進行管理を担当。"
+          },
+          "docsLogisticsRisk": {
+            "name": "書類物流・為替リスク部",
+            "identity": "船積書類・通関・ブッキング・決済条件と為替リスクを確認。"
+          }
+        }
+      },
+      "ecommerceStore": {
+        "title": "EC・ネットショップ",
+        "description": "社長室・商品視覚・広告CSを即時起動、在庫と利益経理は必要時に起動。",
+        "starterPrompts": {
+          "productPick": "競合の低評価レビューを分析し、差別化ポイント 3 点と SEO タイトルを作成。",
+          "adRoiReview": "今週の表示・CTR・転換・返品データから広告 ROAS を振り返り改善案を提示。",
+          "afterSalesReply": "配送遅延・破損クレームへの謝罪交換対応とリピート案内文を作成。"
+        },
+        "nodes": {
+          "hq": {
+            "name": "社長室",
+            "identity": "商品選定・広告・CS・純利益を統括し、大型施策のみオーナーへ確認。"
+          },
+          "merchandisingVisuals": {
+            "name": "商品選定・ビジュアル部",
+            "identity": "レビュー分析、SEO タイトル、商品ページ・動画台本を作成。"
+          },
+          "growthSupport": {
+            "name": "広告成長・顧客サポート部",
+            "identity": "広告 ROI 改善、24 時間 CS 対応、リピート促進を担当。"
+          },
+          "supplyFinance": {
+            "name": "在庫・利益財務部",
+            "identity": "補充アラート、倉庫照合、手数料・返品込みの純利益を管理。"
+          }
+        }
+      },
+      "contentMedia": {
+        "title": "コンテンツ・IP 運用",
+        "description": "社長室・企画調査・制作配信を即時起動、収益化と経理は必要時に起動。",
+        "starterPrompts": {
+          "weeklyTopics": "今週のトレンドとヒット事例 3 本を分解し、週間企画とフック案を提示。",
+          "repurposePost": "長文記事を動画台本・図解要約・各 SNS 投稿・固定コメントに変換。",
+          "sponsorQuote": "案件依頼を精査し、料金プラン・納品範囲・リスク条項を整理。"
+        },
+        "nodes": {
+          "hq": {
+            "name": "社長室",
+            "identity": "企画・制作・配信・収益化のリズムと品質・コンプライアンスを統括。"
+          },
+          "trendEditorial": {
+            "name": "トレンド・企画編集部",
+            "identity": "話題追跡、ヒット構成分析、週間カレンダーとフック作成を担当。"
+          },
+          "productionDistribution": {
+            "name": "制作・マルチ配信部",
+            "identity": "台本作成、媒体別リパーパス、投稿計画とコメント対応を担当。"
+          },
+          "monetizationFinance": {
+            "name": "収益化・商務財務部",
+            "identity": "タイアップ見積、ファネル転換、月次売上レビューを管理。"
+          }
+        }
+      },
+      "consultingAgency": {
+        "title": "コンサル・制作代理スタジオ",
+        "description": "社長室・提案営業・納品ナレッジを即時起動、契約請求と更新は必要時に起動。",
+        "starterPrompts": {
+          "clientProposal": "課題ヒアリング項目を整理し、提案書と 3 段階見積を作成。",
+          "deliveryPlan": "マイルストーン、成果物一覧、SOP 品質基準を策定。",
+          "renewalCheck": "今期の成果をまとめ、四半期レビューと契約更新メールを作成。"
+        },
+        "nodes": {
+          "hq": {
+            "name": "社長室",
+            "identity": "顧客開拓・納品品質・利益率を統括し、スコープ逸脱を防止。"
+          },
+          "bizdevProposal": {
+            "name": "顧客開拓・提案見積部",
+            "identity": "顧客調査、課題整理、提案書と段階別見積を担当。"
+          },
+          "deliveryKnowledge": {
+            "name": "プロジェクト納品・知見部",
+            "identity": "進行管理、成果物 QA、事例の SOP テンプレート化を担当。"
+          },
+          "billingRenewal": {
+            "name": "契約請求・更新管理部",
+            "identity": "契約リスク確認、請求リマインド、四半期レビューと更新対応。"
+          }
+        }
+      },
+      "indieSaas": {
+        "title": "個人開発 / AI アプリ / SaaS",
+        "description": "社長室・開発QA監査・成長CSを即時起動、クラウド運用と安全点検は必要時に起動。",
+        "starterPrompts": {
+          "shipFeature": "機能要望をタスクと受入基準に分解し、実装後に独立監査を実施。",
+          "landingPage": "課題に刺さる LP ファーストビュー・SEO・SNS 告知文を作成。",
+          "opsAudit": "監視アラート・バックアップ・ロールバック計画を点検し優先リスクを整理。"
+        },
+        "nodes": {
+          "hq": {
+            "name": "社長室",
+            "identity": "開発・成長・安定運用を統括し、リリース前の独立監査を徹底。"
+          },
+          "productRdQa": {
+            "name": "製品開発・品質監査部",
+            "identity": "要件分解、実装、テスト、クロスモデル監査で回帰ゼロを担保。"
+          },
+          "growthSupport": {
+            "name": "グロース・サポート部",
+            "identity": "LP・SEO・SNS 発信・問い合わせ対応と要望整理を担当。"
+          },
+          "cloudOpsSecurity": {
+            "name": "クラウド運用・安全点検部",
+            "identity": "監視・ロールバック・バックアップ・自動障害対応を担当。"
+          }
+        }
+      },
+      "generalOwner": {
+        "title": "総合スモールビジネス",
+        "description": "社長室・営業顧客・管理経理を即時起動、ツール連携自動化は必要時に起動。",
+        "starterPrompts": {
+          "dailyPriorities": "進行中タスクと顧客案件を整理し、今日の最優先 3 件を提案。",
+          "delegateTask": "目標を部門別タスクと受入基準に分解して割り当て。",
+          "expenseOrganize": "領収書と請求を分類集計し、異常支出と未回収項目を抽出。"
+        },
+        "nodes": {
+          "hq": {
+            "name": "社長室",
+            "identity": "業務・管理・ツール支援を統括し、進捗確認と重要判断を連携。"
+          },
+          "businessClients": {
+            "name": "営業・顧客対応部",
+            "identity": "顧客連絡、見積フォロー、日常文案と対外折衝を担当。"
+          },
+          "adminOpsFinance": {
+            "name": "管理・経理アシスタント部",
+            "identity": "日程通知、領収書整理、契約保管、期限管理を担当。"
+          },
+          "toolsAutomation": {
+            "name": "ツール連携・自動化部",
+            "identity": "チャット・表計算・外部ツールの連携と自動化スクリプトを構築。"
+          }
+        }
+      },
       "flatDepartments": {
         "title": "フラット部門",
         "description": "ルート組織の配下に開発・プロダクト・運用部門を配置します。",

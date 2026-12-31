@@ -36,6 +36,9 @@ export function normalizeAdvisoryCouncilMcpInput(
   const roleLabel = typeof args.roleLabel === 'string' && args.roleLabel.trim()
     ? args.roleLabel.trim()
     : undefined;
+  const targetSession = typeof args.targetSession === 'string' && args.targetSession.trim()
+    ? args.targetSession.trim()
+    : undefined;
   let slots: AdvisoryCouncilSlotConfig[] | undefined;
   if (args.slots !== undefined) {
     if (!Array.isArray(args.slots)) {
@@ -108,6 +111,7 @@ export function normalizeAdvisoryCouncilMcpInput(
       ...(roleLabel !== undefined ? { roleLabel } : {}),
       ...(roleGuidance !== undefined ? { roleGuidance } : {}),
       ...(sharedIdentity !== undefined ? { sharedIdentity } : {}),
+      ...(targetSession !== undefined ? { targetSession } : {}),
       ...(driftWatchdogMode !== undefined ? { driftWatchdogMode } : {}),
     },
   };

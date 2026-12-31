@@ -159,6 +159,10 @@ function createFakeOrgUnitDb(
           const row = units.get(String(params[1]));
           return row && row.user_id === String(params[0]) ? ({ id: row.id } as T) : null;
         }
+        if (s.startsWith('SELECT id, user_id, parent_id, kind')) {
+          const row = units.get(String(params[0]));
+          return row && row.user_id === String(params[1]) ? ({ ...row } as T) : null;
+        }
         if (s.startsWith('SELECT project_name, project_dir FROM sessions')) {
           return (sessions.find((r) => r.server_id === params[0] && r.name === params[1]) ?? null) as T | null;
         }
@@ -808,5 +812,82 @@ describe('org-units migration, routes, notify & quick-collab subtree auth', () =
         `ABA(${label}) /mcp/list`,
       ).toEqual(expectedAllowed ? ['deck_remote_conflict'] : []);
     }
+  });
+
+  it('POST /api/org-units handles idempotencyKey deterministically, rejects mismatched payload with 409, and isolates users', async () => {
+    const db = createFakeOrgUnitDb();
+    const app = makeApp(db);
+
+    const first = await app.request('/api/org-units', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-test-user': 'user-a' },
+      body: JSON.stringify({
+        kind: ORG_UNIT_KINDS.DEPARTMENT,
+        name: 'Sales',
+        idempotencyKey: 'sales-init-1',
+      }),
+    });
+    expect(first.status).toBe(201);
+    const firstJson = await first.json() as { unit: { id: string }; snapshot: { units: unknown[] }; idempotentReused?: boolean };
+    expect(firstJson.unit.id).toMatch(/^ou_idem_[0-9a-f]{24}$/);
+    expect(firstJson.idempotentReused).toBeUndefined();
+    expect(firstJson.snapshot.units).toHaveLength(1);
+    const notifiesAfterFirst = db.notifies.length;
+
+    const retry = await app.request('/api/org-units', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-test-user': 'user-a' },
+      body: JSON.stringify({
+        kind: ORG_UNIT_KINDS.DEPARTMENT,
+        name: 'Sales',
+        idempotencyKey: '  sales-init-1  ',
+      }),
+    });
+    expect(retry.status).toBe(200);
+    const retryJson = await retry.json() as { unit: { id: string }; snapshot: { units: unknown[] }; idempotentReused?: boolean };
+    expect(retryJson.unit.id).toBe(firstJson.unit.id);
+    expect(retryJson.idempotentReused).toBe(true);
+    expect(retryJson.snapshot.units).toHaveLength(1);
+    expect(db.notifies.length).toBe(notifiesAfterFirst);
+
+    // Same key, different name -> 409 conflict without mutating or duplicating.
+    const conflictName = await app.request('/api/org-units', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-test-user': 'user-a' },
+      body: JSON.stringify({
+        kind: ORG_UNIT_KINDS.DEPARTMENT,
+        name: 'Marketing',
+        idempotencyKey: 'sales-init-1',
+      }),
+    });
+    expect(conflictName.status).toBe(409);
+    expect(await conflictName.json()).toEqual({ error: ORG_UNIT_ERRORS.IDEMPOTENCY_CONFLICT });
+
+    // Same key, different kind -> 409.
+    const conflictKind = await app.request('/api/org-units', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-test-user': 'user-a' },
+      body: JSON.stringify({
+        kind: ORG_UNIT_KINDS.TEAM,
+        name: 'Sales',
+        idempotencyKey: 'sales-init-1',
+      }),
+    });
+    expect(conflictKind.status).toBe(409);
+
+    // Different user using the exact same idempotencyKey creates its own distinct unit.
+    const otherUser = await app.request('/api/org-units', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-test-user': 'user-b' },
+      body: JSON.stringify({
+        kind: ORG_UNIT_KINDS.DEPARTMENT,
+        name: 'Sales',
+        idempotencyKey: 'sales-init-1',
+      }),
+    });
+    expect(otherUser.status).toBe(201);
+    const otherJson = await otherUser.json() as { unit: { id: string } };
+    expect(otherJson.unit.id).toMatch(/^ou_idem_[0-9a-f]{24}$/);
+    expect(otherJson.unit.id).not.toBe(firstJson.unit.id);
   });
 });

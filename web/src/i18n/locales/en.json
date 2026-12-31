@@ -8850,6 +8850,168 @@
       "ws_send_failed": "Failed to send session startup command."
     },
     "blueprints": {
+      "foreignTradeSoho": {
+        "title": "Foreign Trade SOHO",
+        "description": "CEO Office with Outbound Sales and Sourcing & Quotes active now; Docs, Logistics & FX Risk on demand.",
+        "starterPrompts": {
+          "leadOutreach": "Write 3 high-reply cold emails plus WhatsApp follow-ups tailored to our target buyers.",
+          "piQuote": "Calculate tiered FOB/CIF pricing with MOQ, freight, and FX buffer, then draft a PI.",
+          "shipmentCheck": "Cross-check packing list, invoice, and bill of lading fields for discrepancies."
+        },
+        "nodes": {
+          "hq": {
+            "name": "CEO Office",
+            "identity": "Oversee foreign trade operations, margins, and fulfillment risk. Delegate execution to department heads and escalate only key trade-offs."
+          },
+          "outboundSales": {
+            "name": "Outbound Sales & Leads",
+            "identity": "Drive targeted buyer leads, tailored outreach emails, and inquiry follow-ups. Cover Google, LinkedIn, and WhatsApp channels."
+          },
+          "sourcingQuote": {
+            "name": "Sourcing & Quotes",
+            "identity": "Handle factory quotes, margin buffers, PI drafts, and production tracking. Verify MOQ, freight, FX, and PSI inspections."
+          },
+          "docsLogisticsRisk": {
+            "name": "Docs, Logistics & FX Risk",
+            "identity": "Audit packing lists, invoices, bills of lading, and customs docs. Manage bookings, payment terms, and FX settlement risk."
+          }
+        }
+      },
+      "ecommerceStore": {
+        "title": "E-Commerce Store",
+        "description": "CEO Office with Merchandising & Visuals and Growth & Support active now; Supply & Profit Finance on demand.",
+        "starterPrompts": {
+          "productPick": "Analyze competitor negative reviews to find 3 product hooks, SEO titles, and hero copy.",
+          "adRoiReview": "Review this week’s impressions, CTR, conversion, and refund data to optimize ad ROAS.",
+          "afterSalesReply": "Draft a calm refund/replacement response and VIP repeat-order follow-up message."
+        },
+        "nodes": {
+          "hq": {
+            "name": "CEO Office",
+            "identity": "Coordinate store selection, ads, support, and net profit discipline. Escalate only major launches and budget shifts."
+          },
+          "merchandisingVisuals": {
+            "name": "Merchandising & Visuals",
+            "identity": "Handle niche sourcing, review teardowns, SEO titles, and listing copy. Draft high-converting detail pages and short-video scripts."
+          },
+          "growthSupport": {
+            "name": "Growth & Customer Support",
+            "identity": "Run ad ROI reviews, 24/7 pre/post-sales replies, and retention flows. Resolve complaints quickly and drive repeat orders."
+          },
+          "supplyFinance": {
+            "name": "Supply Chain & Profit Finance",
+            "identity": "Track restock alerts, dropshipping/warehouse reconciliation, and net profit. Account for platform fees, returns, and ad spend."
+          }
+        }
+      },
+      "contentMedia": {
+        "title": "Content & Media IP",
+        "description": "CEO Office with Trend Radar and Production & Distribution active now; Monetization & Finance on demand.",
+        "starterPrompts": {
+          "weeklyTopics": "Track this week’s trending topics, dissect 3 hit formats, and propose a weekly calendar with hooks.",
+          "repurposePost": "Turn this article into a video script, carousel summary, multi-channel posts, and pinned comment.",
+          "sponsorQuote": "Review this brand sponsorship brief and suggest pricing tiers, deliverables, and risk clauses."
+        },
+        "nodes": {
+          "hq": {
+            "name": "CEO Office",
+            "identity": "Coordinate editorial cadence, production quality, and monetization. Protect brand voice and compliance."
+          },
+          "trendEditorial": {
+            "name": "Trend Radar & Editorial",
+            "identity": "Track trending topics, analyze hit content, and maintain the topic calendar. Craft strong opening hooks and titles."
+          },
+          "productionDistribution": {
+            "name": "Production & Distribution",
+            "identity": "Write scripts, repurpose content across platforms, and manage schedules. Adapt formatting and draft pinned comments."
+          },
+          "monetizationFinance": {
+            "name": "Monetization & Finance",
+            "identity": "Handle sponsorship quotes, funnel conversion, and monthly revenue reviews. Track community offers and payouts."
+          }
+        }
+      },
+      "consultingAgency": {
+        "title": "Consulting & Agency Studio",
+        "description": "CEO Office with Client Proposals and Delivery & Knowledge active now; Billing & Renewals on demand.",
+        "starterPrompts": {
+          "clientProposal": "Prepare a discovery checklist, tailored proposal, and 3-tier pricing sheet for this client.",
+          "deliveryPlan": "Build a milestone schedule, deliverable list, and QA SOP for this engagement.",
+          "renewalCheck": "Summarize engagement impact and draft a quarterly review plus renewal email."
+        },
+        "nodes": {
+          "hq": {
+            "name": "CEO Office",
+            "identity": "Oversee client growth, delivery quality, and margins. Keep scope tight and coordinate specialists on schedule."
+          },
+          "bizdevProposal": {
+            "name": "Client Growth & Proposals",
+            "identity": "Run client research, discovery checklists, custom proposals, and tiered quotes. Define clear scope and terms."
+          },
+          "deliveryKnowledge": {
+            "name": "Delivery & Knowledge Base",
+            "identity": "Manage delivery schedules, report/plan QA, and reusable case libraries. Turn engagements into SOP templates."
+          },
+          "billingRenewal": {
+            "name": "Contracts, Billing & Renewals",
+            "identity": "Review contract risk, track invoicing reminders, and follow up on renewals. Prepare quarterly value reviews."
+          }
+        }
+      },
+      "indieSaas": {
+        "title": "Indie Software & SaaS",
+        "description": "CEO Office with Product R&D/QA and Growth & Support active now; Cloud Ops & Security on demand.",
+        "starterPrompts": {
+          "shipFeature": "Break this feature request into tasks and acceptance criteria, implement it, and run cross-model audit.",
+          "landingPage": "Refine landing page hero copy, SEO keywords, and social launch posts around the core pain point.",
+          "opsAudit": "Check current alerts, backup status, and rollback plans, listing prioritized operational risks."
+        },
+        "nodes": {
+          "hq": {
+            "name": "CEO Office",
+            "identity": "Coordinate product delivery, growth support, and service reliability. Guard scope and require independent audit before ship."
+          },
+          "productRdQa": {
+            "name": "Product R&D & QA Audit",
+            "identity": "Handle requirement breakdown, full-stack code, tests, and cross-model audit. Ensure zero regressions before release."
+          },
+          "growthSupport": {
+            "name": "Growth & User Support",
+            "identity": "Manage landing pages, SEO, social posts, and support tickets. Organize recurring feedback to guide roadmap."
+          },
+          "cloudOpsSecurity": {
+            "name": "Cloud Ops & Security",
+            "identity": "Monitor alerts, rollbacks, backups, and automated incident triage. Isolate severe issues and notify the owner."
+          }
+        }
+      },
+      "generalOwner": {
+        "title": "General Small Business",
+        "description": "CEO Office with Business & Clients and Admin & Finance active now; Tools & Automation on demand.",
+        "starterPrompts": {
+          "dailyPriorities": "Review all active tasks and client items, then pick today’s top 3 priorities.",
+          "delegateTask": "Split this goal into department tasks with acceptance criteria and dispatch them.",
+          "expenseOrganize": "Categorize these bills and receipts, flagging anomalies and overdue receivables."
+        },
+        "nodes": {
+          "hq": {
+            "name": "CEO Office",
+            "identity": "Coordinate business execution, admin ops, and tooling support. Delegate clearly, track outcomes, and escalate key decisions."
+          },
+          "businessClients": {
+            "name": "Business & Clients",
+            "identity": "Handle client comms, quote follow-ups, copywriting, and external outreach. Keep responses prompt and clear."
+          },
+          "adminOpsFinance": {
+            "name": "Admin, Ops & Finance",
+            "identity": "Manage schedules, receipt bookkeeping, contract filing, and follow-ups. Surface upcoming deadlines early."
+          },
+          "toolsAutomation": {
+            "name": "Tools & Automation",
+            "identity": "Connect messaging apps, spreadsheets, and third-party tools with scripts. Eliminate repetitive manual tasks."
+          }
+        }
+      },
       "flatDepartments": {
         "title": "Flat Departments",
         "description": "One root organization with Engineering, Product, and Operations departments.",

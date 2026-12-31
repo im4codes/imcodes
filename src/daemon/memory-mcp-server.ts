@@ -79,6 +79,7 @@ import { cloneExtraPreservingSymbols, readAbortSignalSafely, registerMcpToolDisc
 import { createRemoteMcpExtensionsClient, type RemoteMcpExtensionsClient } from './mcp-extensions-client.js';
 import { isMemoryScope, validateMemoryScopeIdentity } from '../../shared/memory-scope.js';
 import { ADVISORY_COUNCIL_HOOK_PATH } from '../../shared/advisory-council.js';
+import { ORG_UNIT_PROVISION_HOOK_PATH } from '../../shared/org-units.js';
 import type { ContextNamespace } from '../../shared/context-types.js';
 import {
   MEMORY_MCP_SEND_DELIVERY_MODES,
@@ -686,11 +687,31 @@ export function createMemoryMcpServer(
   for (const [name, tool] of registerWorkPlanMcpTools(server, caller, effectiveExactStoreToolDeps)) registered.set(name, tool);
   for (const [name, tool] of registerVoiceHotwordsMcpTools(server, caller, effectiveExactStoreToolDeps)) registered.set(name, tool);
   for (const [name, tool] of registerMobileAssistantMcpTools(server, caller, effectiveExactStoreToolDeps)) registered.set(name, tool);
+  const rawOrgUnitsToolDeps = (toolDeps as { orgUnitsToolDeps?: OrgUnitsMcpToolDeps }).orgUnitsToolDeps;
+  const resolvedOrgUnitsToolDeps: OrgUnitsMcpToolDeps = {
+    ...(rawOrgUnitsToolDeps ?? (Object.keys(sharedAuthorityOptions).length > 0 ? { orgUnitsClientOptions: sharedAuthorityOptions } : {})),
+    provisionDepartment: rawOrgUnitsToolDeps?.provisionDepartment ?? (async (request) => {
+      const port = await resolveLiveHookPort();
+      if (!port) throw new Error('daemon org-unit provisioning control is unavailable');
+      if (!caller.sessionName) throw new Error('provision_department requires a scoped caller');
+      try {
+        const response = await postHookSend(port, {
+          from: caller.sessionName,
+          ...request,
+        }, ORG_UNIT_PROVISION_HOOK_PATH, caller.sessionName, undefined, false);
+        return response as unknown as Record<string, unknown>;
+      } catch (hookError) {
+        if (hookError instanceof Error && ((hookError as { statusCode?: number }).statusCode === 404 || /status 404\b/u.test(hookError.message))) {
+          throw new Error('this daemon does not support provision_department; upgrade the daemon');
+        }
+        throw hookError;
+      }
+    }),
+  };
   for (const [name, tool] of registerOrgUnitsMcpTool(
     server,
     caller,
-    (toolDeps as { orgUnitsToolDeps?: OrgUnitsMcpToolDeps }).orgUnitsToolDeps
-      ?? (Object.keys(sharedAuthorityOptions).length > 0 ? { orgUnitsClientOptions: sharedAuthorityOptions } : {}),
+    resolvedOrgUnitsToolDeps,
   )) {
     registered.set(name, tool);
   }

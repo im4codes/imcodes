@@ -1,4 +1,5 @@
 import { sha256HexSync } from './sha256.js';
+import { sanitizeProjectName } from './sanitize-project-name.js';
 import {
   sessionIdentityCanonicalProjectKey,
   sessionIdentityProjectKey,
@@ -49,6 +50,8 @@ export const ORG_UNIT_ICON_MAX_CHARS = 32;
 export const ORG_UNIT_IDENTITY_MAX_CHARS = 100_000;
 export const ORG_UNIT_REF_ID_MAX_CHARS = 128;
 export const ORG_UNIT_TARGET_KEY_MAX_CHARS = 512;
+export const ORG_UNIT_IDEMPOTENCY_KEY_MAX_CHARS = 128;
+export const ORG_UNIT_PROVISION_HOOK_PATH = '/org-units/provision' as const;
 
 export const ORG_UNIT_API_PATH = '/api/org-units' as const;
 export const ORG_UNIT_BINDINGS_SUBPATH = '/bindings' as const;
@@ -73,6 +76,7 @@ export const ORG_UNIT_MCP_ACTIONS = {
   DELETE: 'delete',
   BIND: 'bind',
   BATCH_INIT: 'batch_init',
+  PROVISION_DEPARTMENT: 'provision_department',
 } as const;
 
 export type OrgUnitMcpAction =
@@ -101,6 +105,7 @@ export const ORG_UNIT_ERRORS = {
   BATCH_DUPLICATE_REF: 'org_unit_batch_duplicate_ref',
   BATCH_PARENT_MISSING: 'org_unit_batch_parent_missing',
   BATCH_CYCLE: 'org_unit_batch_cycle',
+  IDEMPOTENCY_CONFLICT: 'org_unit_idempotency_conflict',
   FORBIDDEN: 'org_unit_forbidden',
 } as const;
 
@@ -235,6 +240,96 @@ export function orgUnitIdentityContentError(value: unknown): OrgUnitErrorCode | 
 export function computeOrgUnitIdentityHash(content: string): string {
   if (!content.trim()) return '';
   return sha256HexSync(content);
+}
+
+/**
+ * Derive a deterministic, user-scoped org-unit ID from an idempotency key.
+ * Eliminates the need for a separate idempotency table while preventing
+ * cross-user key collisions.
+ */
+export function deriveIdempotentOrgUnitId(userId: string, idempotencyKey: string): string {
+  const cleanUser = userId.trim();
+  const cleanKey = idempotencyKey.trim();
+  return `ou_idem_${sha256HexSync(`${cleanUser}:${cleanKey}`).slice(0, 24)}`;
+}
+
+export function orgUnitIdempotencyKeyError(value: unknown): OrgUnitErrorCode | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string') return ORG_UNIT_ERRORS.INVALID_REQUEST;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (/[\u0000-\u001f\u007f]/u.test(trimmed)) return ORG_UNIT_ERRORS.INVALID_REQUEST;
+  if (Array.from(trimmed).length > ORG_UNIT_IDEMPOTENCY_KEY_MAX_CHARS) {
+    return ORG_UNIT_ERRORS.INVALID_REQUEST;
+  }
+  return null;
+}
+
+/**
+ * Allocate a collision-free project slug for an org-unit department workspace.
+ * Shared between daemon provisioning and Web UI so naming stays deterministic.
+ */
+export function allocateOrgUnitProjectSlug(
+  name: string,
+  existingSlugs: ReadonlySet<string>,
+): string {
+  const base = sanitizeProjectName(name);
+  if (!existingSlugs.has(base)) return base;
+  for (let i = 2; i <= 999; i += 1) {
+    const candidate = `${base}_${i}`;
+    if (!existingSlugs.has(candidate)) return candidate;
+  }
+  return `${base}_${Date.now().toString(36)}`;
+}
+
+/**
+ * True ONLY when `callerSessionKey` heads an ancestor org unit on `serverId`
+ * and `targetSessionKey` belongs to a strict descendant unit (as unit head or
+ * session binding). Rejects self, same-unit, superior, peer, and unbound targets.
+ */
+export function isStrictOrgUnitSubtreeTarget(
+  snapshot: OrgUnitTreeSnapshot,
+  serverId: string,
+  callerSessionKey: string,
+  targetSessionKey: string,
+): boolean {
+  const cleanServerId = serverId.trim();
+  const cleanCaller = callerSessionKey.trim();
+  const cleanTarget = targetSessionKey.trim();
+  if (!cleanServerId || !cleanCaller || !cleanTarget || cleanCaller === cleanTarget) {
+    return false;
+  }
+  const callerHeadUnitIds = snapshot.units
+    .filter((u) => u.headServerId === cleanServerId && u.headSessionKey === cleanCaller)
+    .map((u) => u.id);
+  if (callerHeadUnitIds.length === 0) return false;
+
+  const targetUnitIds = new Set<string>();
+  for (const unit of snapshot.units) {
+    if (unit.headServerId === cleanServerId && unit.headSessionKey === cleanTarget) {
+      targetUnitIds.add(unit.id);
+    }
+  }
+  const targetBindingKey = sessionIdentitySessionKey(cleanServerId, cleanTarget);
+  for (const binding of snapshot.bindings) {
+    if (
+      binding.targetType === ORG_UNIT_BINDING_TARGET_TYPES.SESSION
+      && binding.targetKey === targetBindingKey
+    ) {
+      targetUnitIds.add(binding.unitId);
+    }
+  }
+  if (targetUnitIds.size === 0) return false;
+
+  for (const ancestorId of callerHeadUnitIds) {
+    for (const candidateId of targetUnitIds) {
+      if (candidateId === ancestorId) continue;
+      if (isOrgUnitInSubtree(snapshot.units, ancestorId, candidateId)) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 export function normalizeOrgUnitIcon(value: string | null | undefined): string | null {

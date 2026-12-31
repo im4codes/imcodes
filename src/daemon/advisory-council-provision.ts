@@ -83,6 +83,11 @@ import {
 } from './advisory-council-identities.js';
 import type { LocalIdentityDeleteExpected } from './session-identity-local-store.js';
 import { SESSION_IDENTITY_SCOPES, sessionIdentitySessionKey } from '../../shared/session-identity.js';
+import {
+  isStrictOrgUnitSubtreeTarget,
+  type OrgUnitTreeSnapshot,
+} from '../../shared/org-units.js';
+import { getLocalOrgUnitsSnapshot } from './org-units-local-store.js';
 import { persistSessionRecord } from '../agent/session-manager.js';
 import { getSession, listSessions, upsertSession, type SessionRecord } from '../store/session-store.js';
 import logger from '../util/logger.js';
@@ -106,6 +111,7 @@ export interface AdvisoryCouncilManageInput {
   stance?: string;
   roleGuidance?: string;
   sharedIdentity?: string;
+  targetSession?: string;
   driftWatchdogMode?: AdvisoryDriftWatchdogMode;
 }
 
@@ -167,6 +173,7 @@ export interface AdvisoryCouncilProvisionDeps {
   getServerLink?: () => ActiveServerLink | null;
   resolveServerId?: () => Promise<string>;
   isOrgBound?: (sessionName: string, session?: SessionRecord | null) => boolean;
+  getOrgUnitsSnapshot?: () => OrgUnitTreeSnapshot | null;
   getOpenPairs?: (sessionName: string) => OpenPairRef[];
   driftWatchdog?: AdvisoryCouncilDriftWatchdog;
   suppressConfigSync?: boolean;
@@ -1207,19 +1214,112 @@ export async function detachAdvisoryCouncilSlot(
   return withBrainCouncilLock(key, () => detachSlotUnlocked(callerName, input, deps, adoptHelpers));
 }
 
+async function authorizeCouncilTarget(
+  authenticatedCaller: string,
+  targetSessionRaw: string | undefined,
+  deps: AdvisoryCouncilProvisionDeps,
+): Promise<{ ok: true; effectiveSession: string } | { ok: false; result: AdvisoryCouncilManageResult }> {
+  const caller = authenticatedCaller.trim();
+  const target = targetSessionRaw?.trim() || caller;
+  if (!target || target === caller) {
+    return { ok: true, effectiveSession: caller };
+  }
+  const lookup = deps.getSession ?? getSession;
+  const callerRecord = caller ? lookup(caller) : undefined;
+  const targetRecord = lookup(target);
+  if (!callerRecord || callerRecord.state === 'stopped' || isSubSessionRecord(callerRecord) || callerRecord.role !== 'brain') {
+    return {
+      ok: false,
+      result: {
+        ok: false,
+        error: ADVISORY_COUNCIL_ERRORS.SCOPE_FORBIDDEN,
+        message: 'Only active main (Brain) sessions may manage a subordinate Advisory Council',
+      },
+    };
+  }
+  if (!targetRecord || targetRecord.state === 'stopped' || isSubSessionRecord(targetRecord) || targetRecord.role !== 'brain') {
+    return {
+      ok: false,
+      result: {
+        ok: false,
+        error: ADVISORY_COUNCIL_ERRORS.SCOPE_FORBIDDEN,
+        message: 'targetSession must be an active subordinate main session on this server',
+      },
+    };
+  }
+  const resolveServerId = deps.resolveServerId ?? defaultResolveServerId;
+  const serverId = (await resolveServerId().catch(() => '')).trim();
+  if (!serverId) {
+    return {
+      ok: false,
+      result: {
+        ok: false,
+        error: ADVISORY_COUNCIL_ERRORS.SCOPE_FORBIDDEN,
+        message: 'Server identity unavailable for org-unit subtree authorization',
+      },
+    };
+  }
+  let snapshot: OrgUnitTreeSnapshot | null;
+  if (deps.getOrgUnitsSnapshot) {
+    snapshot = deps.getOrgUnitsSnapshot();
+  } else {
+    try {
+      snapshot = getLocalOrgUnitsSnapshot();
+    } catch {
+      snapshot = null;
+    }
+  }
+  // Fail closed when cache is empty, missing owner metadata, or bound to another server.
+  if (
+    !snapshot
+    || !snapshot.userId?.trim()
+    || !snapshot.serverId?.trim()
+    || snapshot.serverId.trim() !== serverId
+  ) {
+    return {
+      ok: false,
+      result: {
+        ok: false,
+        error: ADVISORY_COUNCIL_ERRORS.SCOPE_FORBIDDEN,
+        message: 'Org-unit snapshot unavailable or mismatched for subtree authorization',
+      },
+    };
+  }
+  const scopedSnapshot: OrgUnitTreeSnapshot = {
+    ...snapshot,
+    units: snapshot.units.filter((u) => !u.userId || u.userId === snapshot!.userId),
+    bindings: snapshot.bindings.filter((b) => !b.userId || b.userId === snapshot!.userId),
+  };
+  if (!isStrictOrgUnitSubtreeTarget(scopedSnapshot, serverId, caller, target)) {
+    return {
+      ok: false,
+      result: {
+        ok: false,
+        error: ADVISORY_COUNCIL_ERRORS.SCOPE_FORBIDDEN,
+        message: `Caller "${caller}" is not an ancestor org-unit head of "${target}"`,
+      },
+    };
+  }
+  return { ok: true, effectiveSession: target };
+}
+
 export async function executeAdvisoryCouncilManage(
   callerName: string,
   input: AdvisoryCouncilManageInput,
   deps: AdvisoryCouncilProvisionDeps = {},
 ): Promise<AdvisoryCouncilManageResult> {
+  const authTarget = await authorizeCouncilTarget(callerName, input.targetSession, deps);
+  if (!authTarget.ok) return authTarget.result;
+  const effectiveCaller = authTarget.effectiveSession;
+
   switch (input.action) {
     case ADVISORY_COUNCIL_ACTION.LIST_TEMPLATES: {
-      const auth = validateBrainCaller(callerName, deps.getSession ?? getSession);
+      const auth = validateBrainCaller(effectiveCaller, deps.getSession ?? getSession);
       if (!auth.ok) return auth.result;
       return { ok: true, templates: ADVISORY_COUNCIL_TEMPLATES };
     }
     case ADVISORY_COUNCIL_ACTION.GET:
-      return getAdvisoryCouncilConfig(callerName, deps);
+      return getAdvisoryCouncilConfig(effectiveCaller, deps);
     case ADVISORY_COUNCIL_ACTION.APPLY_TEMPLATE:
       if (!input.templateId?.trim()) {
         return {
@@ -1229,7 +1329,7 @@ export async function executeAdvisoryCouncilManage(
         };
       }
       return applyAdvisoryCouncilConfig(
-        callerName,
+        effectiveCaller,
         {
           templateId: input.templateId,
           ...(input.sharedIdentity !== undefined ? { sharedIdentity: input.sharedIdentity } : {}),
@@ -1246,7 +1346,7 @@ export async function executeAdvisoryCouncilManage(
         };
       }
       return applyAdvisoryCouncilConfig(
-        callerName,
+        effectiveCaller,
         {
           templateId: input.templateId ?? null,
           slots: input.slots,
@@ -1257,7 +1357,7 @@ export async function executeAdvisoryCouncilManage(
       );
     case ADVISORY_COUNCIL_ACTION.UPDATE_IDENTITIES:
       return updateAdvisoryCouncilIdentities(
-        callerName,
+        effectiveCaller,
         {
           ...(input.sharedIdentity !== undefined ? { sharedIdentity: input.sharedIdentity } : {}),
           ...(input.slotId !== undefined ? { slotId: input.slotId } : {}),
@@ -1266,10 +1366,10 @@ export async function executeAdvisoryCouncilManage(
         deps,
       );
     case ADVISORY_COUNCIL_ACTION.REMOVE_SLOT:
-      return removeAdvisoryCouncilSlot(callerName, input.slotId ?? '', deps);
+      return removeAdvisoryCouncilSlot(effectiveCaller, input.slotId ?? '', deps);
     case ADVISORY_COUNCIL_ACTION.ADOPT_SUBSESSION:
       return adoptSubSessionIntoCouncil(
-        callerName,
+        effectiveCaller,
         {
           subSessionName: input.subSessionName ?? '',
           ...(input.roleLabel !== undefined ? { roleLabel: input.roleLabel } : {}),
@@ -1282,7 +1382,7 @@ export async function executeAdvisoryCouncilManage(
       );
     case ADVISORY_COUNCIL_ACTION.DETACH_SLOT:
       return detachAdvisoryCouncilSlot(
-        callerName,
+        effectiveCaller,
         {
           ...(input.slotId !== undefined ? { slotId: input.slotId } : {}),
           ...(input.subSessionName !== undefined ? { subSessionName: input.subSessionName } : {}),

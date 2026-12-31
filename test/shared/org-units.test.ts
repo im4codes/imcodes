@@ -1,3 +1,6 @@
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   ORG_UNIT_BINDING_TARGET_TYPES,
@@ -6,10 +9,14 @@ import {
   ORG_UNIT_IDENTITY_MAX_CHARS,
   ORG_UNIT_MAX_DEPTH,
   ORG_UNIT_MAX_UNITS_PER_USER,
+  allocateOrgUnitProjectSlug,
   buildOrgUnitIdentitySections,
   collectOrgUnitSubtreeIds,
   computeOrgUnitIdentityHash,
+  deriveIdempotentOrgUnitId,
   isOrgUnitInSubtree,
+  isStrictOrgUnitSubtreeTarget,
+  orgUnitIdempotencyKeyError,
   orgUnitIdentityContentError,
   renderOrgUnitIdentitySections,
   resolveOrgUnitAncestorChain,
@@ -18,12 +25,15 @@ import {
   validateOrgUnitTreeOperation,
   type OrgUnitBinding,
   type OrgUnitRecord,
+  type OrgUnitTreeSnapshot,
 } from '../../shared/org-units.js';
 import {
   ORG_INIT_BLUEPRINTS,
+  ORG_INIT_BLUEPRINT_IDS,
   getOrgInitBlueprintById,
   validateOrgInitBlueprint,
 } from '../../shared/org-init-blueprints.js';
+import { getMcpToolGroupById } from '../../shared/mcp-tool-discovery.js';
 import {
   SESSION_IDENTITY_SCOPES,
   renderSessionIdentityProfiles,
@@ -237,12 +247,110 @@ describe('shared/org-units contracts & helpers', () => {
       { refId: 'a', parentRefId: 'missing', kind: ORG_UNIT_KINDS.GROUP, name: 'A' },
     ])).toMatchObject({ ok: false, code: ORG_UNIT_ERRORS.BATCH_PARENT_MISSING });
 
-    expect(ORG_INIT_BLUEPRINTS.length).toBeGreaterThanOrEqual(4);
+    expect(ORG_INIT_BLUEPRINTS.length).toBe(10);
     for (const bp of ORG_INIT_BLUEPRINTS) {
       expect(validateOrgInitBlueprint(bp)).toEqual({ ok: true });
     }
     expect(getOrgInitBlueprintById('two_tier_subsidiary_departments')?.nodes.some(
       (n) => n.kind === ORG_UNIT_KINDS.SUBSIDIARY,
     )).toBe(true);
+  });
+
+  it('defines 6 researched OPC 2.0 blueprints with <=3 launch nodes, workbenchRefIds, 3 starterPrompts, and 7-locale parity', () => {
+    const opcIds = [
+      ORG_INIT_BLUEPRINT_IDS.FOREIGN_TRADE_SOHO,
+      ORG_INIT_BLUEPRINT_IDS.ECOMMERCE_STORE,
+      ORG_INIT_BLUEPRINT_IDS.CONTENT_MEDIA,
+      ORG_INIT_BLUEPRINT_IDS.CONSULTING_AGENCY,
+      ORG_INIT_BLUEPRINT_IDS.INDIE_SAAS,
+      ORG_INIT_BLUEPRINT_IDS.GENERAL_OWNER,
+    ];
+    const localesDir = join(dirname(fileURLToPath(import.meta.url)), '../../web/src/i18n/locales');
+    const locales = ['en', 'zh-CN', 'zh-TW', 'es', 'ru', 'ja', 'ko'].map((code) => ({
+      code,
+      data: JSON.parse(readFileSync(join(localesDir, `${code}.json`), 'utf8')) as Record<string, unknown>,
+    }));
+    const lookupKey = (obj: Record<string, unknown>, path: string): unknown => {
+      let cur: unknown = obj;
+      for (const part of path.split('.')) {
+        if (!cur || typeof cur !== 'object') return undefined;
+        cur = (cur as Record<string, unknown>)[part];
+      }
+      return cur;
+    };
+
+    for (const id of opcIds) {
+      const bp = getOrgInitBlueprintById(id);
+      expect(bp, `blueprint ${id}`).toBeDefined();
+      expect(bp!.audience).toBe('opc_business');
+      expect(bp!.defaultRootCouncilTemplateId).toBe('lightweight_1');
+      const launchNodes = bp!.nodes.filter((n) => n.recommendedSpawnMain);
+      expect(launchNodes.length).toBeGreaterThanOrEqual(1);
+      expect(launchNodes.length).toBeLessThanOrEqual(3);
+      expect(bp!.workbenchRefIds).toEqual(launchNodes.map((n) => n.refId));
+      expect(bp!.starterPromptKeys).toHaveLength(3);
+
+      const keysToCheck = [
+        bp!.titleKey,
+        bp!.descriptionKey,
+        ...bp!.starterPromptKeys!,
+        ...bp!.nodes.flatMap((n) => [n.nameKey, n.identityKey]),
+      ];
+      for (const locale of locales) {
+        for (const key of keysToCheck) {
+          const val = lookupKey(locale.data, key);
+          expect(typeof val === 'string' && val.trim().length > 0, `${locale.code} missing ${key}`).toBe(true);
+        }
+      }
+    }
+  });
+
+  it('derives user-scoped deterministic idempotency IDs, allocates collision-free project slugs, checks strict subtree targets, and exposes OPC aliases', () => {
+    expect(orgUnitIdempotencyKeyError(undefined)).toBeNull();
+    expect(orgUnitIdempotencyKeyError('dept-sales-1')).toBeNull();
+    expect(orgUnitIdempotencyKeyError('x'.repeat(129))).toBe(ORG_UNIT_ERRORS.INVALID_REQUEST);
+
+    const a1 = deriveIdempotentOrgUnitId('user-a', 'sales-key');
+    const a2 = deriveIdempotentOrgUnitId('user-a', '  sales-key  ');
+    const b1 = deriveIdempotentOrgUnitId('user-b', 'sales-key');
+    expect(a1).toMatch(/^ou_idem_[0-9a-f]{24}$/);
+    expect(a1).toBe(a2);
+    expect(a1).not.toBe(b1);
+
+    const used = new Set<string>(['sales_dept', 'sales_dept_2']);
+    expect(allocateOrgUnitProjectSlug('Sales Dept', used)).toBe('sales_dept_3');
+    expect(allocateOrgUnitProjectSlug('!!!', new Set())).toBe('proj');
+    expect(allocateOrgUnitProjectSlug('!!!', new Set(['proj']))).toBe('proj_2');
+
+    const snap: OrgUnitTreeSnapshot = {
+      userId: 'u1',
+      serverId: 'srv1',
+      version: 1,
+      updatedAt: 1,
+      units: [
+        makeUnit({ id: 'hq', parentId: null, kind: ORG_UNIT_KINDS.GROUP, name: 'HQ', headServerId: 'srv1', headSessionKey: 'deck_hq' }),
+        makeUnit({ id: 'd1', parentId: 'hq', kind: ORG_UNIT_KINDS.DEPARTMENT, name: 'D1', headServerId: 'srv1', headSessionKey: 'deck_d1' }),
+        makeUnit({ id: 'd2', parentId: 'hq', kind: ORG_UNIT_KINDS.DEPARTMENT, name: 'D2', headServerId: 'srv1', headSessionKey: 'deck_d2' }),
+        makeUnit({ id: 't1', parentId: 'd1', kind: ORG_UNIT_KINDS.TEAM, name: 'T1', headServerId: 'srv1', headSessionKey: 'deck_t1' }),
+      ],
+      bindings: [
+        { userId: 'u1', targetType: ORG_UNIT_BINDING_TARGET_TYPES.SESSION, targetKey: 'srv1:deck_hq', unitId: 'hq', updatedAt: 1 },
+        { userId: 'u1', targetType: ORG_UNIT_BINDING_TARGET_TYPES.SESSION, targetKey: 'srv1:deck_d1', unitId: 'd1', updatedAt: 1 },
+        { userId: 'u1', targetType: ORG_UNIT_BINDING_TARGET_TYPES.SESSION, targetKey: 'srv1:deck_d2', unitId: 'd2', updatedAt: 1 },
+        { userId: 'u1', targetType: ORG_UNIT_BINDING_TARGET_TYPES.SESSION, targetKey: 'srv1:deck_t1', unitId: 't1', updatedAt: 1 },
+      ],
+    };
+    expect(isStrictOrgUnitSubtreeTarget(snap, 'srv1', 'deck_hq', 'deck_d1')).toBe(true);
+    expect(isStrictOrgUnitSubtreeTarget(snap, 'srv1', 'deck_hq', 'deck_t1')).toBe(true);
+    expect(isStrictOrgUnitSubtreeTarget(snap, 'srv1', 'deck_d1', 'deck_t1')).toBe(true);
+    expect(isStrictOrgUnitSubtreeTarget(snap, 'srv1', 'deck_hq', 'deck_hq')).toBe(false);
+    expect(isStrictOrgUnitSubtreeTarget(snap, 'srv1', 'deck_d1', 'deck_hq')).toBe(false);
+    expect(isStrictOrgUnitSubtreeTarget(snap, 'srv1', 'deck_d1', 'deck_d2')).toBe(false);
+    expect(isStrictOrgUnitSubtreeTarget(snap, 'srv1', 'deck_hq', 'deck_unbound')).toBe(false);
+
+    const orgGroup = getMcpToolGroupById('org-units');
+    expect(orgGroup?.aliases).toEqual(
+      expect.arrayContaining(['OPC', '一人集团', '一人公司', '建部门', '总经理办公室']),
+    );
   });
 });

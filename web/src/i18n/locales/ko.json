@@ -8850,6 +8850,168 @@
       "ws_send_failed": "세션 시작 명령 전송에 실패했습니다."
     },
     "blueprints": {
+      "foreignTradeSoho": {
+        "title": "무역 SOHO / 해외 진출",
+        "description": "사장실·해외영업·소싱견적 즉시 실행, 서류물류·환리스크는 필요 시 실행.",
+        "starterPrompts": {
+          "leadOutreach": "타깃 바이어에 맞춘 고응답 콜드메일 3통과 WhatsApp 후속 문구를 작성해 줘.",
+          "piQuote": "공장가·MOQ·운임·환율 버퍼를 반영해 FOB/CIF 견적과 PI를 작성해 줘.",
+          "shipmentCheck": "패킹리스트·인보이스·B/L 항목 일치 여부를 대조하고 오류를 정리해 줘."
+        },
+        "nodes": {
+          "hq": {
+            "name": "사장실",
+            "identity": "무역 운영·마진·이행 리스크를 총괄하며 핵심 의사결정만 보고합니다."
+          },
+          "outboundSales": {
+            "name": "해외 영업·리드부",
+            "identity": "Google·LinkedIn·WhatsApp 기반 바이어 발굴과 문의 대응을 담당합니다."
+          },
+          "sourcingQuote": {
+            "name": "소싱·견적·진행부",
+            "identity": "공장 견적, 마진 계산, PI 발행, 생산 및 PSI 검수를 관리합니다."
+          },
+          "docsLogisticsRisk": {
+            "name": "서류·물류·환리스크부",
+            "identity": "선적 서류·통관·부킹·결제 조건 및 환리스크를 점검합니다."
+          }
+        }
+      },
+      "ecommerceStore": {
+        "title": "이커머스 스토어",
+        "description": "사장실·상품비주얼·광고CS 즉시 실행, 재고·수익재무는 필요 시 실행.",
+        "starterPrompts": {
+          "productPick": "경쟁사 부정 리뷰를 분석해 차별화 포인트 3개와 SEO 제목을 제안해 줘.",
+          "adRoiReview": "이번 주 노출·CTR·전환·환불 데이터로 광고 ROAS 개선안을 정리해 줘.",
+          "afterSalesReply": "배송 지연·파손 민원 응대와 재구매 유도 메시지를 작성해 줘."
+        },
+        "nodes": {
+          "hq": {
+            "name": "사장실",
+            "identity": "소싱·광고·CS·순이익을 총괄하며 큰 예산 변경만 확인받습니다."
+          },
+          "merchandisingVisuals": {
+            "name": "상품선정·비주얼부",
+            "identity": "리뷰 분석, SEO 제목, 상세페이지와 숏폼 스크립트를 제작합니다."
+          },
+          "growthSupport": {
+            "name": "성장·고객지원부",
+            "identity": "광고 ROI 분석, 24시간 응대, 재구매 캠페인을 담당합니다."
+          },
+          "supplyFinance": {
+            "name": "공급망·수익재무부",
+            "identity": "재입고 알림, 창고 정산, 수수료·반품 반영 순이익을 관리합니다."
+          }
+        }
+      },
+      "contentMedia": {
+        "title": "콘텐츠·IP 스튜디오",
+        "description": "사장실·트렌드기획·제작배포 즉시 실행, 수익화·재무는 필요 시 실행.",
+        "starterPrompts": {
+          "weeklyTopics": "이번 주 트렌드와 흥행 사례 3건을 분석해 주간 캘린더와 훅을 제안해 줘.",
+          "repurposePost": "이 글을 영상 대본·요약 카드·멀티채널 포스트·고정 댓글로 변환해 줘.",
+          "sponsorQuote": "협찬 의뢰서를 검토하고 견적 구간·납품 범위·리스크 조항을 제안해 줘."
+        },
+        "nodes": {
+          "hq": {
+            "name": "사장실",
+            "identity": "기획·제작·배포·수익화 리듬과 브랜드 품질·규정을 총괄합니다."
+          },
+          "trendEditorial": {
+            "name": "트렌드·기획부",
+            "identity": "이슈 추적, 흥행 구조 분석, 주간 기획과 훅 작성을 담당합니다."
+          },
+          "productionDistribution": {
+            "name": "제작·멀티배포부",
+            "identity": "대본 작성, 채널별 가공, 발행 일정과 댓글 소통을 담당합니다."
+          },
+          "monetizationFinance": {
+            "name": "수익화·비즈니스재무부",
+            "identity": "협찬 견적, 퍼널 전환, 월간 매출 리뷰를 관리합니다."
+          }
+        }
+      },
+      "consultingAgency": {
+        "title": "컨설팅·에이전시 스튜디오",
+        "description": "사장실·제안영업·납품지식 즉시 실행, 계약수금·갱신은 필요 시 실행.",
+        "starterPrompts": {
+          "clientProposal": "진단 체크리스트를 정리하고 맞춤 제안서와 3단계 견적서를 작성해 줘.",
+          "deliveryPlan": "단계별 마일스톤, 산출물 목록, SOP 품질 기준을 수립해 줘.",
+          "renewalCheck": "이번 분기 성과를 요약하고 분기 리뷰 및 갱신 메일을 작성해 줘."
+        },
+        "nodes": {
+          "hq": {
+            "name": "사장실",
+            "identity": "고객 확보·납품 품질·마진을 총괄하며 범위 이탈을 방지합니다."
+          },
+          "bizdevProposal": {
+            "name": "고객확보·제안견적부",
+            "identity": "고객 리서치, 진단, 맞춤 제안과 단계별 견적을 담당합니다."
+          },
+          "deliveryKnowledge": {
+            "name": "납품·지식관리부",
+            "identity": "일정 관리, 산출물 QA, 사례의 SOP 템플릿화를 담당합니다."
+          },
+          "billingRenewal": {
+            "name": "계약·수금·갱신부",
+            "identity": "계약 리스크, 청구 알림, 분기 리뷰 및 갱신 영업을 담당합니다."
+          }
+        }
+      },
+      "indieSaas": {
+        "title": "인디 소프트웨어 / SaaS",
+        "description": "사장실·개발QA감사·성장CS 즉시 실행, 클라우드운영·보안점검은 필요 시 실행.",
+        "starterPrompts": {
+          "shipFeature": "기능 요청을 작업과 완료 기준으로 분해해 구현 후 독립 감사를 실행해 줘.",
+          "landingPage": "핵심 불편점을 중심으로 랜딩 문구·SEO 키워드·출시 포스트를 다듬어 줘.",
+          "opsAudit": "알림·백업·롤백 계획을 점검하고 우선 대응 리스크를 정리해 줘."
+        },
+        "nodes": {
+          "hq": {
+            "name": "사장실",
+            "identity": "개발·성장·안정성을 총괄하며 배포 전 독립 감사를 요구합니다."
+          },
+          "productRdQa": {
+            "name": "제품개발·품질감사부",
+            "identity": "요구사항 분해, 풀스택 개발, 테스트, 독립 감사로 회귀를 방지합니다."
+          },
+          "growthSupport": {
+            "name": "성장·고객지원부",
+            "identity": "랜딩·SEO·SNS·티켓 응대와 피드백 정리를 담당합니다."
+          },
+          "cloudOpsSecurity": {
+            "name": "클라우드운영·보안부",
+            "identity": "모니터링, 롤백, 백업, 장애 자동 점검을 담당합니다."
+          }
+        }
+      },
+      "generalOwner": {
+        "title": "종합 소상공인 / 만능 총괄",
+        "description": "사장실·영업고객·행정재무 즉시 실행, 도구연동·자동화는 필요 시 실행.",
+        "starterPrompts": {
+          "dailyPriorities": "현재 할 일과 고객 건을 정리하고 오늘 최우선 3가지를 제안해 줘.",
+          "delegateTask": "이 목표를 부서별 작업과 완료 기준으로 나눠 배정해 줘.",
+          "expenseOrganize": "영수증과 청구서를 분류 집계하고 이상 지출·미수금을 표시해 줘."
+        },
+        "nodes": {
+          "hq": {
+            "name": "사장실",
+            "identity": "업무·행정·도구 지원을 총괄하며 결과를 챙기고 핵심 결정만 보고합니다."
+          },
+          "businessClients": {
+            "name": "영업·고객부",
+            "identity": "고객 소통, 견적 확인, 일상 문안과 대외 연락을 담당합니다."
+          },
+          "adminOpsFinance": {
+            "name": "행정·운영·재무부",
+            "identity": "일정 알림, 영수증 정리, 계약 보관, 만기 관리를 담당합니다."
+          },
+          "toolsAutomation": {
+            "name": "도구연동·자동화부",
+            "identity": "메신저·시트·외부 앱 연동과 자동화 스크립트로 반복 작업을 줄입니다."
+          }
+        }
+      },
       "flatDepartments": {
         "title": "수평 부서형",
         "description": "루트 조직 아래 개발, 제품, 운영 부서를 둡니다.",

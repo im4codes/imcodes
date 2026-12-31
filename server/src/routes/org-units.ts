@@ -48,7 +48,7 @@ function handleOrgUnitError(c: Context, err: unknown): Response {
   if (err instanceof OrgUnitValidationError) {
     return c.json(
       { error: err.code, ...(err.refId ? { refId: err.refId } : {}) },
-      err.status as 400 | 403 | 404,
+      err.status as 400 | 403 | 404 | 409,
     );
   }
   throw err;
@@ -89,9 +89,12 @@ orgUnitsRoutes.post('/', async (c) => {
       headServerId: body.headServerId,
       headSessionKey: body.headSessionKey,
       identityContent: body.identityContent,
+      ...(body.idempotencyKey !== undefined ? { idempotencyKey: body.idempotencyKey } : {}),
     });
-    notifyOrgUnits(actor.userId, result.snapshot);
-    return c.json(result, 201);
+    if (!result.idempotentReused) {
+      notifyOrgUnits(actor.userId, result.snapshot);
+    }
+    return c.json(result, result.idempotentReused ? 200 : 201);
   } catch (err) {
     return handleOrgUnitError(c, err);
   }

@@ -93,6 +93,7 @@ import {
 } from '../../shared/agent-delegation.js';
 import { getAuthenticatedCapabilityOwner } from '../capability/capability-authorization.js';
 import { ADVISORY_COUNCIL_HOOK_PATH } from '../../shared/advisory-council.js';
+import { ORG_UNIT_PROVISION_HOOK_PATH } from '../../shared/org-units.js';
 import type { ContextNamespace } from '../../shared/context-types.js';
 import {
   MEMORY_MCP_SESSION_RESTART_HOOK_PATH,
@@ -1326,6 +1327,8 @@ export interface HookServerOptions {
   setSubSessionPin?: (callerSessionName: string, request: { target?: string; pinned: unknown }) => Promise<import('../../shared/subsession-pin.js').SubSessionPinResponse>;
   /** Test seam; production is executeAdvisoryCouncilManage. */
   manageAdvisoryCouncil?: (callerSessionName: string, request: import('./advisory-council-provision.js').AdvisoryCouncilManageInput) => Promise<import('./advisory-council-provision.js').AdvisoryCouncilManageResult>;
+  /** Test seam; production is provisionDepartmentOnDaemon. */
+  provisionDepartment?: (callerSessionName: string, request: import('./org-units-provision.js').ProvisionDepartmentInput) => Promise<import('./org-units-provision.js').ProvisionDepartmentResult>;
   /** Test seam; production is createMainSessionFromMcp. */
   createSession?: (callerSessionName: string, request: import('../../shared/session-mcp-control.js').SessionCreateRequest) => Promise<import('../../shared/session-mcp-control.js').SessionCreateResult>;
   /** Test seam; production schedules the command-handler's exclusive relaunch. */
@@ -2950,9 +2953,61 @@ export async function startHookServer(
           ...(typeof body.roleLabel === 'string' ? { roleLabel: body.roleLabel } : {}),
           ...(typeof body.roleGuidance === 'string' ? { roleGuidance: body.roleGuidance } : {}),
           ...(typeof body.sharedIdentity === 'string' ? { sharedIdentity: body.sharedIdentity } : {}),
+          ...(typeof body.targetSession === 'string' ? { targetSession: body.targetSession } : {}),
           ...(body.driftWatchdogMode !== undefined
             ? { driftWatchdogMode: body.driftWatchdogMode as import('../../shared/advisory-council.js').AdvisoryDriftWatchdogMode }
             : {}),
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(result));
+      } catch (err) {
+        const status = (err as Error).message === 'body too large' ? 413 : 400;
+        res.writeHead(status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: status === 413 ? 'request body too large' : 'bad request' }));
+      }
+      return;
+    }
+
+    if (url === ORG_UNIT_PROVISION_HOOK_PATH) {
+      const contentType = req.headers['content-type'] ?? '';
+      if (!contentType.includes('application/json')) {
+        res.writeHead(415, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'Content-Type must be application/json' }));
+        return;
+      }
+      try {
+        const body = JSON.parse(await readBody(req, 128 * 1024)) as Record<string, unknown>;
+        const senderHeader = req.headers['x-imcodes-session'];
+        const authenticatedSender = Array.isArray(senderHeader) ? senderHeader[0] : senderHeader;
+        const from = typeof body.from === 'string' ? body.from.trim() : '';
+        if (!from || authenticatedSender !== from) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'invalid_request', message: 'invalid provision_department request' }));
+          return;
+        }
+        const handler = options.provisionDepartment ?? (async (callerName, request) => {
+          const { provisionDepartmentOnDaemon } = await import('./org-units-provision.js');
+          return provisionDepartmentOnDaemon(callerName, request);
+        });
+        const result = await handler(from, {
+          ...(typeof body.unitId === 'string' ? { unitId: body.unitId } : {}),
+          ...(typeof body.idempotencyKey === 'string' ? { idempotencyKey: body.idempotencyKey } : {}),
+          ...(body.parentId === null || typeof body.parentId === 'string' ? { parentId: body.parentId } : {}),
+          ...(typeof body.kind === 'string' ? { kind: body.kind as import('../../shared/org-units.js').OrgUnitKind } : {}),
+          ...(typeof body.name === 'string' ? { name: body.name } : {}),
+          ...(body.icon === null || typeof body.icon === 'string' ? { icon: body.icon } : {}),
+          ...(typeof body.sortOrder === 'number' ? { sortOrder: body.sortOrder } : {}),
+          ...(typeof body.identityContent === 'string' ? { identityContent: body.identityContent } : {}),
+          ...(body.headServerId === null || typeof body.headServerId === 'string' ? { headServerId: body.headServerId } : {}),
+          ...(body.headSessionKey === null || typeof body.headSessionKey === 'string' ? { headSessionKey: body.headSessionKey } : {}),
+          ...(typeof body.spawnMainSession === 'boolean' ? { spawnMainSession: body.spawnMainSession } : {}),
+          ...(typeof body.project === 'string' ? { project: body.project } : {}),
+          ...(typeof body.dir === 'string' ? { dir: body.dir } : {}),
+          ...(typeof body.agentType === 'string' ? { agentType: body.agentType } : {}),
+          ...(typeof body.model === 'string' ? { model: body.model } : {}),
+          ...(typeof body.effort === 'string' ? { effort: body.effort } : {}),
+          ...('label' in body ? { label: body.label as string | null } : {}),
+          ...(typeof body.councilTemplateId === 'string' ? { councilTemplateId: body.councilTemplateId } : {}),
         });
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(result));

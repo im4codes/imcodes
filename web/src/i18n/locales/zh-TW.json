@@ -8850,6 +8850,168 @@
       "ws_send_failed": "傳送工作階段啟動指令失敗。"
     },
     "blueprints": {
+      "foreignTradeSoho": {
+        "title": "外貿 SOHO / 跨境出海",
+        "description": "總經理辦公室 + 海外獲客 + 詢報價跟單立即上崗，單證物流與結匯風控按需開啟。",
+        "starterPrompts": {
+          "leadOutreach": "依目標市場與賣點，產出 3 封高回覆率開發信與 WhatsApp 跟進話術。",
+          "piQuote": "依出廠價、MOQ、運費與匯率安全墊，核算 FOB/CIF 報價並起草 PI。",
+          "shipmentCheck": "核對箱單、發票與提單關鍵欄位是否一致，列出異常項目。"
+        },
+        "nodes": {
+          "hq": {
+            "name": "總經理辦公室",
+            "identity": "統籌外貿業務與部門協作，嚴控毛利與履約風險。僅將關鍵決策上報老闆。"
+          },
+          "outboundSales": {
+            "name": "海外獲客與開發信部",
+            "identity": "負責精準海外線索、客製開發信與詢盤跟進。涵蓋 Google、LinkedIn 與 WhatsApp。"
+          },
+          "sourcingQuote": {
+            "name": "詢報價與供應鏈跟單部",
+            "identity": "負責工廠詢價、安全墊核價、PI 與出貨跟單。把關 MOQ、運費匯率與 PSI 驗貨。"
+          },
+          "docsLogisticsRisk": {
+            "name": "單證物流與結匯風控部",
+            "identity": "負責箱單發票提單報關核對、訂艙與結匯風控。把關帳期與收款安全。"
+          }
+        }
+      },
+      "ecommerceStore": {
+        "title": "跨境 / 國內電商",
+        "description": "總經理辦公室 + 選品視覺 + 投放客服立即上崗，供應鏈備貨與利潤財務按需開啟。",
+        "starterPrompts": {
+          "productPick": "拆解此品類競品負評，整理 3 個差異化賣點與 SEO 標題。",
+          "adRoiReview": "依本週曝光、點擊、轉換與退款數據，覆盤投放 ROI 與調整建議。",
+          "afterSalesReply": "針對物流延遲與破損投訴，起草安撫退換貨與回購話術。"
+        },
+        "nodes": {
+          "hq": {
+            "name": "總經理辦公室",
+            "identity": "統籌電商選品、投放、客服與利潤盤點。嚴控 ROI 並僅上報重大決策。"
+          },
+          "merchandisingVisuals": {
+            "name": "選品測款與商品視覺部",
+            "identity": "負責細分選品、競品負評拆解、SEO 標題與腳本。產出詳情頁與短影音文案。"
+          },
+          "growthSupport": {
+            "name": "投放增長與客服售後部",
+            "identity": "負責投放 ROI 覆盤、7×24 售前售後與私域回購。化解負評推動回購。"
+          },
+          "supplyFinance": {
+            "name": "供應鏈備貨與利潤財務部",
+            "identity": "負責補貨預警、倉配對帳與真實淨利核算。盯緊平台抽成與退貨率。"
+          }
+        }
+      },
+      "contentMedia": {
+        "title": "自媒體 IP 與內容變現",
+        "description": "總經理辦公室 + 熱點選題 + 製作分發立即上崗，私域變現與商務財務按需開啟。",
+        "starterPrompts": {
+          "weeklyTopics": "追蹤本週熱點並拆解 3 條爆款，產出週選題日曆與鉤子標題。",
+          "repurposePost": "將此長文拆為口播腳本、圖文摘要、多平台貼文與置頂留言。",
+          "sponsorQuote": "審核此品牌商案需求，提供報價分級、交付邊界與風險提醒。"
+        },
+        "nodes": {
+          "hq": {
+            "name": "總經理辦公室",
+            "identity": "統籌選題、製作分發與商務變現節奏。確保穩定品質並守住合規底線。"
+          },
+          "trendEditorial": {
+            "name": "熱點雷達與選題策劃部",
+            "identity": "負責全網熱點追蹤、爆款拆解與週選題日曆。打磨高留存鉤子與標題。"
+          },
+          "productionDistribution": {
+            "name": "內容製作與多平台分發部",
+            "identity": "負責口播圖文腳本、一魚多吃改寫與排程發佈。兼顧平台適配與互動。"
+          },
+          "monetizationFinance": {
+            "name": "私域變現與商務財務部",
+            "identity": "負責商案報價審核、知識漏斗與月度營收覆盤。追蹤社群轉化與回款。"
+          }
+        }
+      },
+      "consultingAgency": {
+        "title": "顧問 / 設計 / 代理服務工作室",
+        "description": "總經理辦公室 + 客戶提案 + 專案交付立即上崗，回款合約與續約按需開啟。",
+        "starterPrompts": {
+          "clientProposal": "依客戶背景整理需求診斷清單，起草客製提案與三檔報價。",
+          "deliveryPlan": "為此專案制定里程碑、交付清單與 SOP 品質驗收標準。",
+          "renewalCheck": "整理本期成果並起草季度覆盤與續約跟進信件。"
+        },
+        "nodes": {
+          "hq": {
+            "name": "總經理辦公室",
+            "identity": "統籌客戶拓展、專案交付與利潤管理。守住範圍邊界並按期履約。"
+          },
+          "bizdevProposal": {
+            "name": "客戶拓展與方案報價部",
+            "identity": "負責客戶背調、需求診斷、客製提案與分級報價。定義清晰合作範圍。"
+          },
+          "deliveryKnowledge": {
+            "name": "專案交付與知識沉澱部",
+            "identity": "負責排期、報告品質把關與案例庫沉澱。轉化為可複用 SOP 模板。"
+          },
+          "billingRenewal": {
+            "name": "回款合約與客戶續約部",
+            "identity": "負責合約風控、開票催款提醒與續約跟進。推動長期季度覆盤合作。"
+          }
+        }
+      },
+      "indieSaas": {
+        "title": "獨立軟體 / AI 應用 / SaaS",
+        "description": "總經理辦公室 + 產品研發品質審計 + 增長客服立即上崗，雲運維與安全巡檢按需開啟。",
+        "starterPrompts": {
+          "shipFeature": "將需求拆解為任務與驗收清單，實作並執行跨模型獨立審計。",
+          "landingPage": "圍繞核心痛點打磨首屏文案、SEO 關鍵字與海外社群貼文。",
+          "opsAudit": "巡檢告警、備份與回滾預案，列出優先處理隱患。"
+        },
+        "nodes": {
+          "hq": {
+            "name": "總經理辦公室",
+            "identity": "統籌產品迭代、增長支援與服務穩定。交付前強制要求獨立審計驗收。"
+          },
+          "productRdQa": {
+            "name": "產品研發與品質審計部",
+            "identity": "負責需求拆解、全棧實作、測試與獨立審計。確保發布零明顯回歸。"
+          },
+          "growthSupport": {
+            "name": "增長行銷與用戶支援部",
+            "identity": "負責落地頁、SEO、社群發布與工單客服。歸檔回饋反哺產品。"
+          },
+          "cloudOpsSecurity": {
+            "name": "雲運維與安全巡檢部",
+            "identity": "負責監控告警、回滾、備份與自動排障。重大故障即時止損通知。"
+          }
+        }
+      },
+      "generalOwner": {
+        "title": "綜合小老闆 / 個人全能總管",
+        "description": "總經理辦公室 + 業務客戶 + 行政財務立即上崗，技術與工具對接按需開啟。",
+        "starterPrompts": {
+          "dailyPriorities": "盤點當前所有待辦與客戶事項，排出今日優先 3 件事。",
+          "delegateTask": "把此目標拆成明確任務並分派對應部門附驗收標準。",
+          "expenseOrganize": "整理帳單與票據分類彙總，標出異常支出與待催款項。"
+        },
+        "nodes": {
+          "hq": {
+            "name": "總經理辦公室",
+            "identity": "統籌業務推進、日常行政與工具支援。清晰派工督辦並上報關鍵事項。"
+          },
+          "businessClients": {
+            "name": "業務拓展與客戶部",
+            "identity": "負責客戶溝通、報價追蹤、日常文案與對外聯絡。維持專業即時回覆。"
+          },
+          "adminOpsFinance": {
+            "name": "行政營運與財務助手部",
+            "identity": "負責日程提醒、票據帳務整理與合約歸檔。持續督辦到期事項。"
+          },
+          "toolsAutomation": {
+            "name": "技術與工具對接部",
+            "identity": "負責通訊軟體、試算表與第三方工具串接自動化。減少重複手工。"
+          }
+        }
+      },
       "flatDepartments": {
         "title": "扁平部門制",
         "description": "一個根組織，下設研發、產品與維運三個部門。",

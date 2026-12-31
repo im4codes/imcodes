@@ -8850,6 +8850,168 @@
       "ws_send_failed": "No se pudo enviar el comando de inicio de sesión."
     },
     "blueprints": {
+      "foreignTradeSoho": {
+        "title": "Comercio Exterior SOHO",
+        "description": "Dirección general con Ventas B2B y Compras/Cotizaciones activos; Documentación y Riesgo bajo demanda.",
+        "starterPrompts": {
+          "leadOutreach": "Redacta 3 correos fríos de alta respuesta y seguimiento por WhatsApp.",
+          "piQuote": "Calcula precios FOB/CIF con MOQ, flete y margen cambiario y prepara una PI.",
+          "shipmentCheck": "Verifica consistencia entre packing list, factura y BL marcando discrepancias."
+        },
+        "nodes": {
+          "hq": {
+            "name": "Dirección General",
+            "identity": "Supervisa comercio exterior, márgenes y entregas. Delega y escala solo decisiones clave."
+          },
+          "outboundSales": {
+            "name": "Ventas y Prospección B2B",
+            "identity": "Gestiona prospectos, correos personalizados y consultas. Cubre Google, LinkedIn y WhatsApp."
+          },
+          "sourcingQuote": {
+            "name": "Compras y Cotizaciones",
+            "identity": "Gestiona cotizaciones de fábrica, márgenes, PI y producción. Controla MOQ, flete e inspección PSI."
+          },
+          "docsLogisticsRisk": {
+            "name": "Documentos, Logística y FX",
+            "identity": "Revisa documentos de embarque y aduanas. Controla reservas, plazos de pago y riesgo cambiario."
+          }
+        }
+      },
+      "ecommerceStore": {
+        "title": "Tienda E-Commerce",
+        "description": "Dirección general con Catálogo/Visuales y Crecimiento/Soporte activos; Finanzas y Stock bajo demanda.",
+        "starterPrompts": {
+          "productPick": "Analiza reseñas negativas de competidores para 3 ganchos, títulos SEO y portada.",
+          "adRoiReview": "Revisa impresiones, CTR, conversión y devoluciones de la semana para optimizar ROAS.",
+          "afterSalesReply": "Redacta respuesta ante retraso/daño y mensaje de recompra VIP."
+        },
+        "nodes": {
+          "hq": {
+            "name": "Dirección General",
+            "identity": "Coordina selección, anuncios, soporte y beneficio neto. Escala solo cambios de presupuesto."
+          },
+          "merchandisingVisuals": {
+            "name": "Catálogo y Visuales",
+            "identity": "Gestiona selección de productos, SEO y guiones visuales. Optimiza fichas de conversión."
+          },
+          "growthSupport": {
+            "name": "Crecimiento y Soporte",
+            "identity": "Analiza ROI publicitario, atiende 24/7 y activa recompra. Resuelve quejas rápidamente."
+          },
+          "supplyFinance": {
+            "name": "Inventario y Finanzas",
+            "identity": "Controla alertas de stock, conciliación logística y margen neto. Incluye comisiones y devoluciones."
+          }
+        }
+      },
+      "contentMedia": {
+        "title": "IP de Contenido y Medios",
+        "description": "Dirección general con Tendencias y Producción/Distribución activos; Monetización bajo demanda.",
+        "starterPrompts": {
+          "weeklyTopics": "Detecta tendencias semanales, analiza 3 formatos virales y arma calendario con ganchos.",
+          "repurposePost": "Convierte este artículo en guion de video, resumen visual, posts y comentario fijado.",
+          "sponsorQuote": "Revisa este brief de patrocinio y sugiere tarifas, entregables y cláusulas."
+        },
+        "nodes": {
+          "hq": {
+            "name": "Dirección General",
+            "identity": "Coordina calendario editorial, calidad y monetización. Protege la voz de marca."
+          },
+          "trendEditorial": {
+            "name": "Tendencias y Guiones",
+            "identity": "Rastrea temas virales, analiza formatos y planifica guiones. Diseña ganchos y títulos."
+          },
+          "productionDistribution": {
+            "name": "Producción y Distribución",
+            "identity": "Adapta contenido multicanal, programa entregas y comentarios fijados."
+          },
+          "monetizationFinance": {
+            "name": "Monetización y Finanzas",
+            "identity": "Gestiona patrocinios, embudos de venta y revisión mensual de ingresos."
+          }
+        }
+      },
+      "consultingAgency": {
+        "title": "Consultoría y Agencia",
+        "description": "Dirección general con Propuestas y Entrega/Conocimiento activos; Contratos y Cobros bajo demanda.",
+        "starterPrompts": {
+          "clientProposal": "Prepara diagnóstico, propuesta personalizada y 3 niveles de precio.",
+          "deliveryPlan": "Define hitos, entregables y estándares SOP de control de calidad.",
+          "renewalCheck": "Resume resultados del periodo y redacta revisión trimestral de renovación."
+        },
+        "nodes": {
+          "hq": {
+            "name": "Dirección General",
+            "identity": "Supervisa clientes, calidad de entrega y margen. Mantiene alcance bajo control."
+          },
+          "bizdevProposal": {
+            "name": "Crecimiento y Propuestas",
+            "identity": "Investiga clientes, prepara diagnóstico, propuestas y cotizaciones por niveles."
+          },
+          "deliveryKnowledge": {
+            "name": "Entrega y Conocimiento",
+            "identity": "Gestiona cronogramas, QA de informes y biblioteca de casos SOP."
+          },
+          "billingRenewal": {
+            "name": "Contratos, Cobros y Renovación",
+            "identity": "Revisa riesgos contractuales, facturación y seguimiento de renovaciones."
+          }
+        }
+      },
+      "indieSaas": {
+        "title": "Software Indie y SaaS",
+        "description": "Dirección general con Producto/I+D/QA y Crecimiento/Soporte activos; Cloud Ops bajo demanda.",
+        "starterPrompts": {
+          "shipFeature": "Divide esta función en tareas con aceptación, impleméntala y audítala.",
+          "landingPage": "Mejora el copy de landing, palabras SEO y posts de lanzamiento.",
+          "opsAudit": "Revisa alertas, copias de seguridad y planes de rollback priorizando riesgos."
+        },
+        "nodes": {
+          "hq": {
+            "name": "Dirección General",
+            "identity": "Coordina iteración de producto, crecimiento y estabilidad. Exige auditoría independiente."
+          },
+          "productRdQa": {
+            "name": "Producto, I+D y Auditoría",
+            "identity": "Desglosa requisitos, programa full-stack, prueba y audita sin regresiones."
+          },
+          "growthSupport": {
+            "name": "Crecimiento y Soporte",
+            "identity": "Gestiona landing, SEO, redes y tickets. Clasifica feedback recurrente."
+          },
+          "cloudOpsSecurity": {
+            "name": "Cloud Ops y Seguridad",
+            "identity": "Supervisa alertas, rollbacks, respaldos y respuesta automática ante fallos."
+          }
+        }
+      },
+      "generalOwner": {
+        "title": "Negocio General",
+        "description": "Dirección general con Clientes y Administración/Finanzas activos; Herramientas bajo demanda.",
+        "starterPrompts": {
+          "dailyPriorities": "Revisa pendientes y clientes, y prioriza las 3 acciones clave de hoy.",
+          "delegateTask": "Divide este objetivo en tareas por departamento con criterios claros.",
+          "expenseOrganize": "Clasifica facturas y gastos señalando anomalías y cobros pendientes."
+        },
+        "nodes": {
+          "hq": {
+            "name": "Dirección General",
+            "identity": "Coordina negocio, administración y herramientas. Delega y da seguimiento a resultados."
+          },
+          "businessClients": {
+            "name": "Negocio y Clientes",
+            "identity": "Atiende clientes, seguimiento de presupuestos y redacción comercial."
+          },
+          "adminOpsFinance": {
+            "name": "Administración y Finanzas",
+            "identity": "Gestiona agenda, contabilidad básica, contratos y vencimientos."
+          },
+          "toolsAutomation": {
+            "name": "Herramientas y Automatización",
+            "identity": "Integra mensajería, hojas de cálculo y scripts para ahorrar tiempo manual."
+          }
+        }
+      },
       "flatDepartments": {
         "title": "Departamentos planos",
         "description": "Una organización raíz con Ingeniería, Producto y Operaciones.",

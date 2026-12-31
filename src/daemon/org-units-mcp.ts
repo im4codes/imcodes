@@ -12,6 +12,7 @@ import {
   ORG_UNIT_MCP_ACTION_LIST,
   ORG_UNIT_MCP_TOOL,
   ORG_UNIT_NAME_MAX_CHARS,
+  ORG_UNIT_IDEMPOTENCY_KEY_MAX_CHARS,
 } from '../../shared/org-units.js';
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
 import { sanitizeMcpErrorMessage } from '../../shared/mcp-error-sanitize.js';
@@ -41,6 +42,7 @@ export interface OrgUnitsClientOptions {
 
 export interface OrgUnitsMcpToolDeps {
   orgUnitsClientOptions?: OrgUnitsClientOptions;
+  provisionDepartment?: (args: Record<string, unknown>) => Promise<ToolResult>;
 }
 
 const orgUnitsBatchNodeSchema = z.strictObject({
@@ -71,6 +73,15 @@ const orgUnitsManageSchema = z.strictObject({
   targetType: z.enum(ORG_UNIT_BINDING_TARGET_TYPE_LIST as [string, ...string[]]).optional(),
   targetKey: z.string().min(1).optional(),
   unitId: z.string().nullable().optional(),
+  idempotencyKey: z.string().min(1).max(ORG_UNIT_IDEMPOTENCY_KEY_MAX_CHARS).optional(),
+  spawnMainSession: z.boolean().optional(),
+  project: z.string().min(1).max(128).optional(),
+  dir: z.string().max(512).optional(),
+  agentType: z.string().min(1).max(64).optional(),
+  model: z.string().min(1).max(128).optional(),
+  effort: z.string().min(1).max(32).optional(),
+  label: z.string().max(128).nullable().optional(),
+  councilTemplateId: z.string().min(1).max(64).optional(),
   nodes: z.array(orgUnitsBatchNodeSchema).min(1).max(100).optional(),
 });
 
@@ -183,6 +194,7 @@ function validationError(message: string): ToolResult {
 export async function invokeOrgUnitsManage(
   rawArgs: unknown,
   options: OrgUnitsClientOptions = {},
+  deps: { provisionDepartment?: (args: Record<string, unknown>) => Promise<ToolResult> } = {},
 ): Promise<ToolResult> {
   const args = (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)
     ? rawArgs
@@ -195,10 +207,40 @@ export async function invokeOrgUnitsManage(
     case ORG_UNIT_MCP_ACTIONS.CREATE: {
       if (!args.kind || !args.name) return validationError('kind and name are required');
       const body: Record<string, unknown> = { kind: args.kind, name: args.name };
-      for (const key of ['parentId', 'icon', 'sortOrder', 'headServerId', 'headSessionKey', 'identityContent']) {
+      for (const key of ['parentId', 'icon', 'sortOrder', 'headServerId', 'headSessionKey', 'identityContent', 'idempotencyKey']) {
         if (args[key] !== undefined) body[key] = args[key];
       }
       return orgUnitsHttpRequest('POST', ORG_UNIT_API_PATH, body, options);
+    }
+    case ORG_UNIT_MCP_ACTIONS.PROVISION_DEPARTMENT: {
+      if (!deps.provisionDepartment) {
+        return {
+          status: 'error',
+          reason: MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE,
+          message: 'provision_department is unavailable in this daemon context',
+        };
+      }
+      try {
+        const res = await deps.provisionDepartment(args);
+        if (res.ok === false) {
+          return {
+            status: 'error',
+            reason: res.error === 'org_unit_forbidden'
+              ? MCP_ERROR_REASONS.SCOPE_FORBIDDEN
+              : res.error === 'org_unit_invalid_request' || res.error === 'org_unit_idempotency_conflict'
+                ? MCP_ERROR_REASONS.VALIDATION_FAILED
+                : MCP_ERROR_REASONS.INTERNAL_ERROR,
+            ...res,
+          };
+        }
+        return { status: 'ok', ...res };
+      } catch (err) {
+        return {
+          status: 'error',
+          reason: MCP_ERROR_REASONS.INTERNAL_ERROR,
+          message: sanitizeMcpErrorMessage(err instanceof Error ? err.message : String(err)),
+        };
+      }
     }
     case ORG_UNIT_MCP_ACTIONS.UPDATE: {
       const id = typeof args.id === 'string' ? args.id.trim() : '';
@@ -261,10 +303,10 @@ export function registerOrgUnitsMcpTool(
   const tool = server.registerTool(
     ORG_UNIT_MCP_TOOL,
     {
-      description: 'Manage org units, identities, bindings, batch init.',
+      description: 'Manage org units, identities, bindings, batch init, provision.',
       inputSchema: orgUnitsManageSchema,
     },
-    async (input) => toCallResult(await invokeOrgUnitsManage(input, options)),
+    async (input) => toCallResult(await invokeOrgUnitsManage(input, options, { provisionDepartment: deps.provisionDepartment })),
   );
   return [[ORG_UNIT_MCP_TOOL, tool]];
 }

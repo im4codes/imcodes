@@ -8022,6 +8022,11 @@
             "type": "string",
             "maxLength": 4000
           },
+          "targetSession": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 160
+          },
           "driftWatchdogMode": {
             "type": "string",
             "enum": [
@@ -9536,7 +9541,7 @@
     },
     {
       "name": "org_units_manage",
-      "description": "Manage org units, identities, bindings, batch init.",
+      "description": "Manage org units, identities, bindings, batch init, provision.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -9548,7 +9553,8 @@
               "update",
               "delete",
               "bind",
-              "batch_init"
+              "batch_init",
+              "provision_department"
             ]
           },
           "id": {
@@ -9631,6 +9637,54 @@
               "string",
               "null"
             ]
+          },
+          "idempotencyKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "spawnMainSession": {
+            "type": "boolean"
+          },
+          "project": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "dir": {
+            "type": "string",
+            "maxLength": 512
+          },
+          "agentType": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "model": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "effort": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 32
+          },
+          "label": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "councilTemplateId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
           },
           "nodes": {
             "minItems": 1,

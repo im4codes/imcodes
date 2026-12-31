@@ -761,6 +761,8 @@ export function selectHeterogeneousAdvisorModels(
 ): Array<{ agentType: string; model?: string; providerFamily?: string }> {
   if (slotCount <= 0) return [];
   const brainFamily = (brain.providerFamily ?? '').trim().toLowerCase();
+  const brainModel = (brain.model ?? '').trim().toLowerCase();
+  const isDistinctModel = (c: AdvisorModelCandidate) => !brainModel || c.model.trim().toLowerCase() !== brainModel;
   const seen = new Set<string>();
   const deduped: AdvisorModelCandidate[] = [];
   for (const c of available) {
@@ -779,6 +781,13 @@ export function selectHeterogeneousAdvisorModels(
     }));
   }
 
+  // Order same-family candidates so distinct models from the Brain are always preferred
+  // before falling back to the Brain's own model (critical for single-account multi-model setups).
+  const distinctModelFirst = [
+    ...deduped.filter(isDistinctModel),
+    ...deduped.filter((c) => !isDistinctModel(c)),
+  ];
+
   const chosen: AdvisorModelCandidate[] = [];
   const usedFamilies = new Set<string>();
   const usedKeys = new Set<string>();
@@ -795,9 +804,9 @@ export function selectHeterogeneousAdvisorModels(
     chosen.push(c);
   }
 
-  // Pass 2: Brain's own family if distinct from already-picked families
+  // Pass 2: Brain's own family if distinct from already-picked families (prefer distinct model != Brain's model)
   if (chosen.length < slotCount) {
-    for (const c of deduped) {
+    for (const c of distinctModelFirst) {
       if (chosen.length >= slotCount) break;
       const fam = c.providerFamily.toLowerCase();
       if (usedFamilies.has(fam)) continue;
@@ -807,9 +816,9 @@ export function selectHeterogeneousAdvisorModels(
     }
   }
 
-  // Pass 3: distinct models not yet chosen
+  // Pass 3: distinct models not yet chosen (prefer distinct model != Brain's model)
   if (chosen.length < slotCount) {
-    for (const c of deduped) {
+    for (const c of distinctModelFirst) {
       if (chosen.length >= slotCount) break;
       const key = pickKey(c);
       if (usedKeys.has(key)) continue;
@@ -818,10 +827,10 @@ export function selectHeterogeneousAdvisorModels(
     }
   }
 
-  // Pass 4: cycle evenly across deduped candidates (cross-vendor first)
+  // Pass 4: cycle evenly (cross-vendor first, distinct models from Brain ahead of Brain's model)
   const crossFirst = [
-    ...deduped.filter((c) => !brainFamily || c.providerFamily.toLowerCase() !== brainFamily),
-    ...deduped.filter((c) => brainFamily && c.providerFamily.toLowerCase() === brainFamily),
+    ...distinctModelFirst.filter((c) => !brainFamily || c.providerFamily.toLowerCase() !== brainFamily),
+    ...distinctModelFirst.filter((c) => brainFamily && c.providerFamily.toLowerCase() === brainFamily),
   ];
   let idx = 0;
   while (chosen.length < slotCount) {

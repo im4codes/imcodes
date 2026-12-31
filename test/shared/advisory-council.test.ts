@@ -219,6 +219,49 @@ describe('shared/advisory-council', () => {
       { agentType: 'codex-sdk', model: 'gpt-5', providerFamily: 'openai' },
       { agentType: 'codex-sdk', model: 'gpt-5', providerFamily: 'openai' },
     ]);
+
+    // Single-account multi-model: strictly prefer distinct models from Brain before reusing Brain's model.
+    const singleAccountMultiModel = [
+      { agentType: 'agy-sdk', providerFamily: 'google', model: 'gemini-pro' },
+      { agentType: 'agy-sdk', providerFamily: 'google', model: 'claude-sonnet' },
+      { agentType: 'agy-sdk', providerFamily: 'google', model: 'gemini-flash' },
+    ];
+    const pickedSingle2 = selectHeterogeneousAdvisorModels(2, singleAccountMultiModel, {
+      agentType: 'agy-sdk',
+      providerFamily: 'google',
+      model: 'gemini-pro',
+    });
+    expect(pickedSingle2.map((p) => p.model)).toEqual(['claude-sonnet', 'gemini-flash']);
+
+    const pickedSingle3 = selectHeterogeneousAdvisorModels(3, singleAccountMultiModel, {
+      agentType: 'agy-sdk',
+      providerFamily: 'google',
+      model: 'gemini-pro',
+    });
+    expect(pickedSingle3.map((p) => p.model)).toEqual(['claude-sonnet', 'gemini-flash', 'gemini-pro']);
+
+    // Case-insensitive model match still deprioritizes Brain's exact model.
+    const pickedCase = selectHeterogeneousAdvisorModels(2, singleAccountMultiModel, {
+      agentType: 'agy-sdk',
+      providerFamily: 'google',
+      model: 'GEMINI-PRO',
+    });
+    expect(pickedCase.map((p) => p.model)).toEqual(['claude-sonnet', 'gemini-flash']);
+
+    // Single-account single-model: fills all requested slots cleanly with the sole available model.
+    const singleAccountSingleModel = [
+      { agentType: 'codex-sdk', providerFamily: 'openai', model: 'gpt-5' },
+    ];
+    const pickedSole = selectHeterogeneousAdvisorModels(3, singleAccountSingleModel, {
+      agentType: 'codex-sdk',
+      providerFamily: 'openai',
+      model: 'gpt-5',
+    });
+    expect(pickedSole).toEqual([
+      { agentType: 'codex-sdk', model: 'gpt-5', providerFamily: 'openai' },
+      { agentType: 'codex-sdk', model: 'gpt-5', providerFamily: 'openai' },
+      { agentType: 'codex-sdk', model: 'gpt-5', providerFamily: 'openai' },
+    ]);
   });
 
   it('builds non-read-only role identity and classifies council outcomes deterministically', () => {

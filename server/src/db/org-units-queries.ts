@@ -8,6 +8,7 @@ import {
   ORG_UNIT_NOTIFY_CHANNEL,
   collectOrgUnitSubtreeIds,
   computeOrgUnitIdentityHash,
+  deriveIdempotentOrgUnitId,
   isOrgUnitDeleteMode,
   isOrgUnitInSubtree,
   isOrgUnitKind,
@@ -15,6 +16,7 @@ import {
   normalizeOrgUnitIdentityContent,
   normalizeOrgUnitName,
   orgUnitIconError,
+  orgUnitIdempotencyKeyError,
   orgUnitIdentityContentError,
   orgUnitNameError,
   resolveSessionOrgUnitId,
@@ -232,12 +234,13 @@ export interface CreateOrgUnitInput {
   headServerId?: unknown;
   headSessionKey?: unknown;
   identityContent?: unknown;
+  idempotencyKey?: unknown;
 }
 
 export async function createOrgUnit(
   db: Database,
   input: CreateOrgUnitInput,
-): Promise<{ unit: OrgUnitRecord; snapshot: OrgUnitTreeSnapshot }> {
+): Promise<{ unit: OrgUnitRecord; snapshot: OrgUnitTreeSnapshot; idempotentReused?: boolean }> {
   if (!isOrgUnitKind(input.kind)) {
     throw new OrgUnitValidationError(ORG_UNIT_ERRORS.KIND_INVALID, 400);
   }
@@ -245,6 +248,8 @@ export async function createOrgUnit(
   if (nameErr) throw new OrgUnitValidationError(nameErr, 400);
   const iconErr = orgUnitIconError(input.icon);
   if (iconErr) throw new OrgUnitValidationError(iconErr, 400);
+  const idemErr = orgUnitIdempotencyKeyError(input.idempotencyKey);
+  if (idemErr) throw new OrgUnitValidationError(idemErr, 400);
   const identityRaw = input.identityContent === undefined ? '' : input.identityContent;
   const identityErr = orgUnitIdentityContentError(identityRaw);
   if (identityErr) throw new OrgUnitValidationError(identityErr, 400);
@@ -264,8 +269,37 @@ export async function createOrgUnit(
   const icon = normalizeOrgUnitIcon(input.icon as string | null | undefined);
   const identityContent = normalizeOrgUnitIdentityContent(identityRaw as string);
   const identityHash = computeOrgUnitIdentityHash(identityContent);
+  const cleanIdempotencyKey = typeof input.idempotencyKey === 'string' && input.idempotencyKey.trim()
+    ? input.idempotencyKey.trim()
+    : null;
 
   return runIdentityTransaction(db, lockKeyForUser(input.userId), async (tx) => {
+    const id = cleanIdempotencyKey
+      ? deriveIdempotentOrgUnitId(input.userId, cleanIdempotencyKey)
+      : `ou_${crypto.randomBytes(12).toString('hex')}`;
+
+    if (cleanIdempotencyKey) {
+      const existingUnit = await tx.queryOne<OrgUnitRow>(
+        `SELECT id, user_id, parent_id, kind, name, icon, sort_order,
+                head_server_id, head_session_key, identity_content, identity_hash,
+                identity_revision, created_at, updated_at
+           FROM org_units
+          WHERE id = $1 AND user_id = $2
+          LIMIT 1`,
+        [id, input.userId],
+      );
+      if (existingUnit) {
+        const samePayload = (existingUnit.parent_id ?? null) === parentId
+          && existingUnit.kind === input.kind
+          && existingUnit.name === name;
+        if (!samePayload) {
+          throw new OrgUnitValidationError(ORG_UNIT_ERRORS.IDEMPOTENCY_CONFLICT, 409);
+        }
+        const snapshot = await readSnapshotOnDb(tx, input.userId);
+        return { unit: mapOrgUnitRow(existingUnit), snapshot, idempotentReused: true };
+      }
+    }
+
     const existing = await tx.query<{ id: string; parent_id: string | null }>(
       `SELECT id, parent_id FROM org_units WHERE user_id = $1`,
       [input.userId],
@@ -279,7 +313,6 @@ export async function createOrgUnit(
     }
 
     const now = Date.now();
-    const id = `ou_${crypto.randomBytes(12).toString('hex')}`;
     const row = await tx.queryOne<OrgUnitRow>(
       `INSERT INTO org_units
          (id, user_id, parent_id, kind, name, icon, sort_order,
