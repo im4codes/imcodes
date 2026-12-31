@@ -11,8 +11,8 @@ import {
 } from './reconnect-send-outbox-types.js';
 
 const PENDING_OPTIMISTIC_STORAGE_PREFIX = 'imcodes:pending-optimistic:v1:';
-const PENDING_SETTLED_STORAGE_PREFIX = 'imcodes:pending-settled:v1:';
-const MAX_PERSISTED_SETTLED_RECORDS = 500;
+export const PENDING_SETTLED_STORAGE_PREFIX = 'imcodes:pending-settled:v1:';
+const MAX_PERSISTED_SETTLED_RECORDS = 64;
 
 interface StoredPendingEntry {
   event: TimelineEvent;
@@ -21,6 +21,7 @@ interface StoredPendingEntry {
 
 const memoryByCacheKey = new Map<string, Map<string, StoredPendingEntry>>();
 const settledMemoryByCacheKey = new Map<string, Map<string, ReconnectOutboxSettledOutcome>>();
+const settledNeedsPersistByCacheKey = new Set<string>();
 let nextPendingSeq = 1;
 
 function pendingStorageKey(cacheKey: string): string {
@@ -46,6 +47,83 @@ function isValidSettledOutcome(value: unknown): value is ReconnectOutboxSettledO
     return true;
   }
   return false;
+}
+
+function isSameSettledOutcome(
+  a: ReconnectOutboxSettledOutcome,
+  b: ReconnectOutboxSettledOutcome,
+): boolean {
+  if (a === b) return true;
+  if (typeof a === 'object' && typeof b === 'object') {
+    return a.terminalError === b.terminalError;
+  }
+  return false;
+}
+
+function safeGlobalLocalStorage(): Storage | null {
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+function trimSettledMap(map: Map<string, ReconnectOutboxSettledOutcome>): boolean {
+  let trimmed = false;
+  while (map.size > MAX_PERSISTED_SETTLED_RECORDS) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+    trimmed = true;
+  }
+  return trimmed;
+}
+
+function parseSettledEntries(raw: string): { map: Map<string, ReconnectOutboxSettledOutcome>; changed: boolean } | 'corrupt' {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch {
+    return 'corrupt';
+  }
+  if (!Array.isArray(parsed)) return 'corrupt';
+  const map = new Map<string, ReconnectOutboxSettledOutcome>();
+  let changed = false;
+  for (const item of parsed) {
+    if (!item || typeof item !== 'object') {
+      changed = true;
+      continue;
+    }
+    const rec = item as { key?: unknown; outcome?: unknown };
+    if (typeof rec.key === 'string' && isValidSettledOutcome(rec.outcome)) {
+      if (map.has(rec.key)) {
+        map.delete(rec.key);
+        changed = true;
+      }
+      map.set(rec.key, rec.outcome);
+    } else {
+      changed = true;
+    }
+  }
+  if (trimSettledMap(map)) changed = true;
+  return { map, changed };
+}
+
+function applySettledOutcome(
+  settledMap: Map<string, ReconnectOutboxSettledOutcome>,
+  recordKey: string,
+  outcome: ReconnectOutboxSettledOutcome,
+): boolean {
+  const prev = settledMap.get(recordKey);
+  if (
+    prev !== undefined
+    && (outcomePriority(prev) > outcomePriority(outcome) || isSameSettledOutcome(prev, outcome))
+  ) {
+    return false;
+  }
+  if (prev !== undefined) settledMap.delete(recordKey);
+  settledMap.set(recordKey, outcome);
+  return true;
 }
 
 function loadPendingFromStorage(cacheKey: string): Map<string, StoredPendingEntry> {
@@ -99,20 +177,19 @@ function persistPendingToStorage(cacheKey: string, map: Map<string, StoredPendin
 function loadSettledFromStorage(cacheKey: string): Map<string, ReconnectOutboxSettledOutcome> {
   const cached = settledMemoryByCacheKey.get(cacheKey);
   if (cached) return cached;
-  const loaded = new Map<string, ReconnectOutboxSettledOutcome>();
+  let loaded = new Map<string, ReconnectOutboxSettledOutcome>();
+  let needsCompaction = false;
   try {
-    if (typeof localStorage !== 'undefined') {
-      const raw = localStorage.getItem(settledStorageKey(cacheKey));
+    const storage = safeGlobalLocalStorage();
+    if (storage) {
+      const raw = storage.getItem(settledStorageKey(cacheKey));
       if (raw) {
-        const parsed = JSON.parse(raw) as unknown;
-        if (Array.isArray(parsed)) {
-          for (const item of parsed) {
-            if (!item || typeof item !== 'object') continue;
-            const rec = item as { key?: unknown; outcome?: unknown };
-            if (typeof rec.key === 'string' && isValidSettledOutcome(rec.outcome)) {
-              loaded.set(rec.key, rec.outcome);
-            }
-          }
+        const parsed = parseSettledEntries(raw);
+        if (parsed === 'corrupt') {
+          needsCompaction = true;
+        } else {
+          loaded = parsed.map;
+          needsCompaction = parsed.changed;
         }
       }
     }
@@ -120,6 +197,9 @@ function loadSettledFromStorage(cacheKey: string): Map<string, ReconnectOutboxSe
     // Ignore storage read/JSON errors.
   }
   settledMemoryByCacheKey.set(cacheKey, loaded);
+  // Keep reads strictly write-free: flush deferred compaction on the next real
+  // settlement batch, startup compaction, or quota-pressure sweep.
+  if (needsCompaction) settledNeedsPersistByCacheKey.add(cacheKey);
   return loaded;
 }
 
@@ -129,10 +209,12 @@ function persistSettledToStorage(cacheKey: string, map: Map<string, ReconnectOut
     const key = settledStorageKey(cacheKey);
     if (map.size === 0) {
       localStorage.removeItem(key);
+      settledNeedsPersistByCacheKey.delete(cacheKey);
       return;
     }
     const items = [...map.entries()].map(([recordKey, outcome]) => ({ key: recordKey, outcome }));
     localStorage.setItem(key, JSON.stringify(items));
+    settledNeedsPersistByCacheKey.delete(cacheKey);
   } catch {
     // Best-effort persistence.
   }
@@ -163,6 +245,17 @@ export function savePendingOptimisticCommand(
   const existing = map.get(recordKey);
   map.set(recordKey, { event, seq: existing?.seq ?? nextPendingSeq++ });
   persistPendingToStorage(cacheKey, map);
+}
+
+export function hasPendingOptimisticCommand(
+  cacheKey: string | null | undefined,
+  scope: ReconnectSendScope,
+  commandId: string,
+  ws?: ReconnectOutboxWsClient | null,
+): boolean {
+  if (!cacheKey || !commandId) return false;
+  const map = loadPendingFromStorage(cacheKey);
+  return map.has(makeRecordKey(scope, commandId, ws));
 }
 
 export function getPendingOptimisticCommand(
@@ -210,31 +303,111 @@ export function deletePendingOptimisticCommand(
   persistPendingToStorage(cacheKey, map);
 }
 
+export interface SettledPendingCommandEntry {
+  scope: ReconnectSendScope;
+  commandId: string;
+  outcome: ReconnectOutboxSettledOutcome;
+  onlyIfTracked?: boolean;
+}
+
+export function recordSettledPendingOptimisticCommandsBatch(
+  cacheKey: string | null | undefined,
+  entries: readonly SettledPendingCommandEntry[],
+  opts?: { isIncognito?: boolean; ws?: ReconnectOutboxWsClient | null },
+): boolean {
+  if (!cacheKey || entries.length === 0) return false;
+  const pendingMap = loadPendingFromStorage(cacheKey);
+  const settledMap = opts?.isIncognito ? null : loadSettledFromStorage(cacheKey);
+  let pendingDirty = false;
+  let settledDirty = false;
+  for (const entry of entries) {
+    if (!entry.commandId) continue;
+    const recordKey = makeRecordKey(entry.scope, entry.commandId, opts?.ws);
+    const wasInPending = pendingMap.delete(recordKey);
+    if (wasInPending) pendingDirty = true;
+    if (!settledMap) continue;
+    if (entry.onlyIfTracked && !wasInPending && !settledMap.has(recordKey)) continue;
+    if (applySettledOutcome(settledMap, recordKey, entry.outcome)) {
+      settledDirty = true;
+    }
+  }
+  if (pendingDirty) persistPendingToStorage(cacheKey, pendingMap);
+  if (settledDirty && settledMap) {
+    trimSettledMap(settledMap);
+    persistSettledToStorage(cacheKey, settledMap);
+  }
+  return settledDirty;
+}
+
 export function recordSettledPendingOptimisticCommand(
   cacheKey: string | null | undefined,
   scope: ReconnectSendScope,
   commandId: string,
   outcome: ReconnectOutboxSettledOutcome,
-  opts?: { isIncognito?: boolean; ws?: ReconnectOutboxWsClient | null },
-): void {
-  if (!cacheKey || !commandId) return;
-  const recordKey = makeRecordKey(scope, commandId, opts?.ws);
-  const pendingMap = loadPendingFromStorage(cacheKey);
-  if (pendingMap.delete(recordKey)) {
-    persistPendingToStorage(cacheKey, pendingMap);
+  opts?: { isIncognito?: boolean; ws?: ReconnectOutboxWsClient | null; onlyIfTracked?: boolean },
+): boolean {
+  if (!cacheKey || !commandId) return false;
+  return recordSettledPendingOptimisticCommandsBatch(
+    cacheKey,
+    [{ scope, commandId, outcome, onlyIfTracked: opts?.onlyIfTracked }],
+    { isIncognito: opts?.isIncognito, ws: opts?.ws },
+  );
+}
+
+/**
+ * Synchronously compact legacy oversized, duplicate, or corrupt
+ * `imcodes:pending-settled:v1:*` keys down to the newest 64 entries without
+ * touching active `imcodes:pending-optimistic:v1:*` queues.
+ * Returns the number of storage keys rewritten or removed.
+ */
+export function compactOversizedPendingSettledStorage(storage?: Storage): number {
+  const globalStorage = safeGlobalLocalStorage();
+  const target = storage ?? globalStorage;
+  if (!target || typeof target.key !== 'function') return 0;
+  let len = 0;
+  try { len = typeof target.length === 'number' ? target.length : 0; } catch { return 0; }
+  const keys: string[] = [];
+  for (let i = 0; i < len; i += 1) {
+    let key: string | null = null;
+    try { key = target.key(i); } catch { continue; }
+    if (key && key.startsWith(PENDING_SETTLED_STORAGE_PREFIX)) keys.push(key);
   }
-  if (opts?.isIncognito) return;
-  const settledMap = loadSettledFromStorage(cacheKey);
-  const prev = settledMap.get(recordKey);
-  if (prev && outcomePriority(prev) > outcomePriority(outcome)) return;
-  if (prev) settledMap.delete(recordKey);
-  settledMap.set(recordKey, outcome);
-  while (settledMap.size > MAX_PERSISTED_SETTLED_RECORDS) {
-    const oldest = settledMap.keys().next().value;
-    if (oldest === undefined) break;
-    settledMap.delete(oldest);
+  let compactedCount = 0;
+  for (const key of keys) {
+    let raw: string | null = null;
+    try { raw = target.getItem(key); } catch { continue; }
+    if (!raw) continue;
+    const cacheKey = key.slice(PENDING_SETTLED_STORAGE_PREFIX.length);
+    const parsed = parseSettledEntries(raw);
+    if (parsed === 'corrupt') {
+      if (target === globalStorage) {
+        settledMemoryByCacheKey.delete(cacheKey);
+        settledNeedsPersistByCacheKey.delete(cacheKey);
+      }
+      try {
+        target.removeItem(key);
+        compactedCount += 1;
+      } catch {
+        // Best-effort cleanup.
+      }
+      continue;
+    }
+    if (!parsed.changed) continue;
+    if (target === globalStorage) settledMemoryByCacheKey.set(cacheKey, parsed.map);
+    try {
+      if (parsed.map.size === 0) {
+        target.removeItem(key);
+      } else {
+        const items = [...parsed.map.entries()].map(([recordKey, outcome]) => ({ key: recordKey, outcome }));
+        target.setItem(key, JSON.stringify(items));
+      }
+      if (target === globalStorage) settledNeedsPersistByCacheKey.delete(cacheKey);
+      compactedCount += 1;
+    } catch {
+      // Best-effort compaction.
+    }
   }
-  persistSettledToStorage(cacheKey, settledMap);
+  return compactedCount;
 }
 
 /**
@@ -262,6 +435,7 @@ export function restoreFullPendingOptimisticEvents(
     origin: SerializedOptimisticOriginScope;
   }> = [];
   let pendingDirty = false;
+  let settledDirty = false;
   for (const [recordKey, rec] of [...map.entries()]) {
     const cmdId = typeof rec.event.payload.commandId === 'string' ? rec.event.payload.commandId : '';
     if (!cmdId) continue;
@@ -282,12 +456,18 @@ export function restoreFullPendingOptimisticEvents(
     if (echoed) {
       map.delete(recordKey);
       pendingDirty = true;
-      recordSettledPendingOptimisticCommand(cacheKey, origin, cmdId, 'echo', { ws });
+      if (applySettledOutcome(settledMap, recordKey, 'echo')) {
+        settledDirty = true;
+      }
       continue;
     }
     matching.push({ recordKey, commandId: cmdId, event: rec.event, seq: rec.seq, origin });
   }
   if (pendingDirty) persistPendingToStorage(cacheKey, map);
+  if (settledDirty) {
+    trimSettledMap(settledMap);
+    persistSettledToStorage(cacheKey, settledMap);
+  }
   if (matching.length === 0) return events;
 
   matching.sort((a, b) => (a.seq - b.seq) || ((a.event.ts ?? 0) - (b.event.ts ?? 0)));
@@ -338,11 +518,13 @@ export function restoreFullPendingOptimisticEvents(
 export function resetPendingOptimisticMemoryForTests(): void {
   memoryByCacheKey.clear();
   settledMemoryByCacheKey.clear();
+  settledNeedsPersistByCacheKey.clear();
 }
 
 export function clearPersistedPendingOptimisticForTests(): void {
   memoryByCacheKey.clear();
   settledMemoryByCacheKey.clear();
+  settledNeedsPersistByCacheKey.clear();
   nextPendingSeq = 1;
   try {
     if (typeof localStorage === 'undefined') return;

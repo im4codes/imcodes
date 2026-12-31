@@ -29,11 +29,14 @@ import {
   getPendingOptimisticCommand,
   getPendingOptimisticCommandSeq,
   getPersistedPendingSettledOutcome,
+  hasPendingOptimisticCommand,
   isTruncatedTimelinePreview,
   recordSettledPendingOptimisticCommand,
+  recordSettledPendingOptimisticCommandsBatch,
   resetPendingOptimisticMemoryForTests,
   restoreFullPendingOptimisticEvents,
   savePendingOptimisticCommand,
+  type SettledPendingCommandEntry,
 } from '../util/pending-optimistic-store.js';
 import {
   formatSessionSendErrorMessage,
@@ -5826,24 +5829,32 @@ export function useTimeline(
   const autoRetryTimersRef = useRef(new Map<string, ReturnType<typeof setTimeout>>());
   const autoRetryPayloadsRef = useRef(new Map<string, { text: string; extra: Record<string, unknown> }>());
 
-  const rememberSettledCommandId = useCallback((commandId: string) => {
-    if (!commandId) return;
-    const settledScope = getCommandOutboxScope(commandId);
-    settleReconnectOutboxEntry(settledScope, commandId, wsRef.current, 'echo');
-    recordSettledPendingOptimisticCommand(cacheKeyRef.current, settledScope, commandId, 'echo', {
-      isIncognito: Boolean(cacheKeyRef.current && isCacheKeyIncognito(cacheKeyRef.current)),
-      ws: wsRef.current,
-    });
-    optimisticScopesByCommandRef.current.delete(commandId);
-    transientFailedCommandIdsRef.current.delete(commandId);
-    if (settledCommandIdsRef.current.has(commandId)) return;
+  const addInMemorySettledCommandId = useCallback((commandId: string) => {
+    if (!commandId || settledCommandIdsRef.current.has(commandId)) return;
     settledCommandIdsRef.current.add(commandId);
     settledCommandOrderRef.current.push(commandId);
     while (settledCommandOrderRef.current.length > 500) {
       const old = settledCommandOrderRef.current.shift();
       if (old) settledCommandIdsRef.current.delete(old);
     }
-  }, [currentOutboxScope]);
+  }, []);
+
+  const rememberSettledCommandId = useCallback((
+    commandId: string,
+    options?: { onlyIfTracked?: boolean },
+  ) => {
+    if (!commandId) return;
+    const settledScope = getCommandOutboxScope(commandId);
+    const settledOutbox = settleReconnectOutboxEntry(settledScope, commandId, wsRef.current, 'echo');
+    recordSettledPendingOptimisticCommand(cacheKeyRef.current, settledScope, commandId, 'echo', {
+      isIncognito: Boolean(cacheKeyRef.current && isCacheKeyIncognito(cacheKeyRef.current)),
+      ws: wsRef.current,
+      onlyIfTracked: options?.onlyIfTracked === true && !settledOutbox,
+    });
+    optimisticScopesByCommandRef.current.delete(commandId);
+    transientFailedCommandIdsRef.current.delete(commandId);
+    addInMemorySettledCommandId(commandId);
+  }, [addInMemorySettledCommandId, currentOutboxScope]);
 
   const clearOptimisticTimer = useCallback((commandId: string) => {
     const timer = optimisticTimersRef.current.get(commandId);
@@ -6969,15 +6980,38 @@ export function useTimeline(
     options?: { updateCache?: boolean },
   ) => {
     recordHookOwnedBareEvents(incoming);
+    const isIncognito = Boolean(cacheKeyRef.current && isCacheKeyIncognito(cacheKeyRef.current));
+    const settledBatch: SettledPendingCommandEntry[] = [];
     for (const event of incoming) {
       if (event.type !== 'user.message' || isLocalOptimisticUserMessage(event)) continue;
       const incomingCommandId = getUserMessageCommandId(event);
-      if (incomingCommandId) {
-        optimisticIdsByCommandRef.current.delete(incomingCommandId);
-        clearOptimisticTimer(incomingCommandId);
-        clearAutoRetryState(incomingCommandId);
-        rememberSettledCommandId(incomingCommandId);
+      if (!incomingCommandId) continue;
+      const wasLocallyOptimistic = optimisticIdsByCommandRef.current.delete(incomingCommandId);
+      clearOptimisticTimer(incomingCommandId);
+      clearAutoRetryState(incomingCommandId);
+      const settledScope = getCommandOutboxScope(incomingCommandId);
+      const settledOutbox = settleReconnectOutboxEntry(settledScope, incomingCommandId, wsRef.current, 'echo');
+      const isLocallyTracked = wasLocallyOptimistic
+        || settledOutbox
+        || hasPendingOptimisticCommand(cacheKeyRef.current, settledScope, incomingCommandId, wsRef.current)
+        || getPersistedPendingSettledOutcome(cacheKeyRef.current, settledScope, incomingCommandId, wsRef.current) !== undefined;
+      if (isLocallyTracked) {
+        settledBatch.push({
+          scope: settledScope,
+          commandId: incomingCommandId,
+          outcome: 'echo',
+          onlyIfTracked: !wasLocallyOptimistic && !settledOutbox,
+        });
       }
+      optimisticScopesByCommandRef.current.delete(incomingCommandId);
+      transientFailedCommandIdsRef.current.delete(incomingCommandId);
+      addInMemorySettledCommandId(incomingCommandId);
+    }
+    if (settledBatch.length > 0) {
+      recordSettledPendingOptimisticCommandsBatch(cacheKeyRef.current, settledBatch, {
+        isIncognito,
+        ws: wsRef.current,
+      });
     }
     setEvents((prev) => {
       const effectiveMax = maxEvents === MAX_MEMORY_EVENTS
@@ -7009,7 +7043,7 @@ export function useTimeline(
       }
       return result;
     });
-  }, [clearAutoRetryState, clearOptimisticTimer, recordHookOwnedBareEvents, rememberSettledCommandId]);
+  }, [addInMemorySettledCommandId, clearAutoRetryState, clearOptimisticTimer, getCommandOutboxScope, recordHookOwnedBareEvents]);
 
   // Phase-2 split-key heal: read the bare-sessionId segment in the background
   // and idempotently merge it under the raw in-memory owner. Fire-and-forget
@@ -9307,7 +9341,7 @@ export function useTimeline(
                 }
               }
               clearAutoRetryState(echoCommandId);
-              rememberSettledCommandId(echoCommandId);
+              rememberSettledCommandId(echoCommandId, { onlyIfTracked: true });
             }
             // 2) Fallback to text-based cleanup for legacy emit paths (tmux
             //    JSONL scrapers, etc.) that don't propagate commandId.
@@ -10085,7 +10119,15 @@ export function useTimeline(
       });
       if (confirmedExists) {
         dropEventIds.add(rawEvent.eventId);
-        if (cmdId) rememberSettledCommandId(cmdId);
+        if (cmdId) {
+          const alreadyPersistedEcho = getPersistedPendingSettledOutcome(
+            cacheKeyRef.current,
+            hydrateScope,
+            cmdId,
+            wsRef.current,
+          ) === 'echo';
+          rememberSettledCommandId(cmdId, { onlyIfTracked: alreadyPersistedEcho });
+        }
         continue;
       }
 
@@ -10099,7 +10141,7 @@ export function useTimeline(
           ?? getPersistedPendingSettledOutcome(cacheKeyRef.current, hydrateScope, cmdId, wsRef.current);
         if (settledOutcome === 'echo') {
           dropEventIds.add(rawEvent.eventId);
-          rememberSettledCommandId(cmdId);
+          rememberSettledCommandId(cmdId, { onlyIfTracked: true });
           continue;
         }
         if (settledOutcome === 'accepted' || settledOutcome === 'duplicate_retried') {
