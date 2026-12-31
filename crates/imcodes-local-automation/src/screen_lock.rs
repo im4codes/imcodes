@@ -1,5 +1,74 @@
 //! Native desktop screen lock, lock-state/idle detection, and display keep-awake guard.
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+/// Duration to suppress keep-awake after a helper-initiated `LockPc` request
+/// succeeds asynchronously before an OS lock state change is observed.
+pub const LOCK_REQUEST_KEEP_AWAKE_SUPPRESS_MS: u64 = 10_000;
+
+/// Thread-safe keep-awake suppression latch decoupled from observed OS `pc_locked`.
+///
+/// Updated synchronously by `ActionHost::on_pc_locked` and the stdin reader task
+/// so slow follow-up actions or `ble_monitor.stop().await` never keep display
+/// awake asserted, while leaving observed `pc_locked` transitions and configured
+/// `pc_lock_actions` / `pc_unlock_actions` to the main event loop.
+pub struct KeepAwakeLockSuppressor {
+    lock_requested_at_ms: AtomicU64,
+    external_locked: AtomicBool,
+    external_seq: AtomicU64,
+}
+
+impl KeepAwakeLockSuppressor {
+    pub fn new(initial_locked: bool) -> Self {
+        Self {
+            lock_requested_at_ms: AtomicU64::new(0),
+            external_locked: AtomicBool::new(initial_locked),
+            external_seq: AtomicU64::new(0),
+        }
+    }
+
+    /// Suppress keep-awake temporarily after a helper-initiated `LockPc` request
+    /// returns `Ok`, without fabricating an observed OS lock transition.
+    pub fn record_lock_request(&self, now_ms: u64) {
+        self.lock_requested_at_ms.store(now_ms.max(1), Ordering::Release);
+    }
+
+    /// Apply an external `NotifyPcLockState` signal immediately on receipt and
+    /// return its monotonic sequence number for FIFO reconciliation.
+    pub fn note_external_lock_signal(&self, locked: bool) -> u64 {
+        let seq = self.external_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        self.external_locked.store(locked, Ordering::Release);
+        self.lock_requested_at_ms.store(0, Ordering::Release);
+        seq
+    }
+
+    /// Reconcile the suppressor after the main loop observes a real OS lock
+    /// state change or processes a queued `NotifyPcLockState` command.
+    pub fn reconcile_observed_lock(&self, locked: bool, signal_seq: Option<u64>) {
+        self.lock_requested_at_ms.store(0, Ordering::Release);
+        match signal_seq {
+            None => self.external_locked.store(locked, Ordering::Release),
+            Some(seq) if seq == self.external_seq.load(Ordering::Acquire) => {
+                self.external_locked.store(locked, Ordering::Release);
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// Return `true` iff keep-awake must remain suppressed due to an external
+    /// lock signal or a recent helper-initiated `LockPc` request.
+    pub fn is_suppressed(&self, now_ms: u64) -> bool {
+        if self.external_locked.load(Ordering::Acquire) {
+            return true;
+        }
+        let req_at = self.lock_requested_at_ms.load(Ordering::Acquire);
+        if req_at == 0 {
+            return false;
+        }
+        now_ms.saturating_sub(req_at) < LOCK_REQUEST_KEEP_AWAKE_SUPPRESS_MS
+    }
+}
+
 /// Return seconds since the last local user input event (keyboard/mouse),
 /// or `None` when the platform does not expose idle-time telemetry.
 pub fn user_idle_seconds() -> Option<f64> {

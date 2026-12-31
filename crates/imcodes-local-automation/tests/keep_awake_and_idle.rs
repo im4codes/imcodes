@@ -8,8 +8,10 @@ use imcodes_local_automation::config::{
     AutomationAction, BluetoothProximityConfig, BtLockMode, LocalAutomationConfig, PhonePlatform,
 };
 use imcodes_local_automation::phone::PhoneBackend;
-use imcodes_local_automation::screen_lock::{user_idle_seconds, DesktopKeepAwakeGuard};
-use std::sync::atomic::{AtomicBool, Ordering};
+use imcodes_local_automation::screen_lock::{
+    user_idle_seconds, DesktopKeepAwakeGuard, KeepAwakeLockSuppressor,
+    LOCK_REQUEST_KEEP_AWAKE_SUPPRESS_MS,
+};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -346,11 +348,63 @@ fn windows_classic_bluetooth_json_connected_state_drives_keep_awake() {
     assert!(parse_windows_bluetooth_json("   ").expect("empty parses").is_empty());
 }
 
+#[test]
+fn config_change_and_bt_toggle_reset_lock_tracking_without_disrupting_unrelated_edits() {
+    let a = "08:c7:b5:41:69:72";
+    let b = "11:22:33:44:55:66";
+    let cfg_a = bt_cfg(&[a], &[]);
+    let cfg_b = bt_cfg(&[b], &[]);
+    let lost_a = [phone(a, false, None)];
+    let lost_b = [phone(b, false, None)];
+
+    // 1. Switching monitored lock_device_ids at 24s resets timer, streak, and arming.
+    let mut sm = ProximityStateMachine::new();
+    let t0 = Instant::now();
+    arm_state_machine(&mut sm, &cfg_a, a, t0);
+    assert_eq!(sm.evaluate_with_idle(&cfg_a, &lost_a, false, t0 + Duration::from_secs(4), None), None);
+    assert_eq!(sm.evaluate_with_idle(&cfg_a, &lost_a, false, t0 + Duration::from_secs(6), None), None);
+    assert_eq!(sm.evaluate_with_idle(&cfg_a, &lost_a, false, t0 + Duration::from_secs(28), None), None);
+    sm.reset_streaks_on_config_change(&cfg_a, &cfg_b);
+    assert!(!sm.is_armed_for_lock());
+    assert_eq!(sm.evaluate_with_idle(&cfg_b, &lost_b, false, t0 + Duration::from_secs(30), None), None);
+
+    // 2. Rapid BT disable -> enable at 24s clears stale tracking.
+    let mut sm2 = ProximityStateMachine::new();
+    let t1 = Instant::now();
+    arm_state_machine(&mut sm2, &cfg_a, a, t1);
+    assert_eq!(sm2.evaluate_with_idle(&cfg_a, &lost_a, false, t1 + Duration::from_secs(4), None), None);
+    assert_eq!(sm2.evaluate_with_idle(&cfg_a, &lost_a, false, t1 + Duration::from_secs(6), None), None);
+    assert_eq!(sm2.evaluate_with_idle(&cfg_a, &lost_a, false, t1 + Duration::from_secs(28), None), None);
+    let mut cfg_off = cfg_a.clone();
+    cfg_off.enabled = false;
+    sm2.reset_streaks_on_config_change(&cfg_a, &cfg_off);
+    sm2.reset_streaks_on_config_change(&cfg_off, &cfg_a);
+    assert!(!sm2.is_armed_for_lock());
+    assert_eq!(sm2.evaluate_with_idle(&cfg_a, &lost_a, false, t1 + Duration::from_secs(30), None), None);
+
+    // 3. Positive control: unrelated toggle (keep_awake_while_near) preserves tracking.
+    let mut sm3 = ProximityStateMachine::new();
+    let t2 = Instant::now();
+    arm_state_machine(&mut sm3, &cfg_a, a, t2);
+    assert_eq!(sm3.evaluate_with_idle(&cfg_a, &lost_a, false, t2 + Duration::from_secs(4), None), None);
+    assert_eq!(sm3.evaluate_with_idle(&cfg_a, &lost_a, false, t2 + Duration::from_secs(6), None), None);
+    assert_eq!(sm3.evaluate_with_idle(&cfg_a, &lost_a, false, t2 + Duration::from_secs(28), None), None);
+    let mut cfg_ka_off = cfg_a.clone();
+    cfg_ka_off.keep_awake_while_near = false;
+    sm3.reset_streaks_on_config_change(&cfg_a, &cfg_ka_off);
+    assert!(sm3.is_armed_for_lock());
+    assert_eq!(
+        sm3.evaluate_with_idle(&cfg_ka_off, &lost_a, false, t2 + Duration::from_secs(29), None),
+        Some(ProximityEvent::Lock)
+    );
+}
+
 struct PendingFollowupHost {
-    known_locked: Arc<AtomicBool>,
+    suppressor: Arc<KeepAwakeLockSuppressor>,
     guard: Arc<Mutex<DesktopKeepAwakeGuard>>,
     followup_entered: Arc<tokio::sync::Notify>,
     followup_release: Arc<tokio::sync::Notify>,
+    request_ts_ms: u64,
 }
 
 impl ActionHost for PendingFollowupHost {
@@ -359,7 +413,7 @@ impl ActionHost for PendingFollowupHost {
     }
 
     fn on_pc_locked(&self) {
-        self.known_locked.store(true, Ordering::Release);
+        self.suppressor.record_lock_request(self.request_ts_ms);
         if let Ok(mut g) = self.guard.lock() {
             let _ = g.set_active(false);
         }
@@ -385,8 +439,9 @@ impl ActionHost for PendingFollowupHost {
 }
 
 #[tokio::test]
-async fn lock_pc_action_releases_keep_awake_immediately_before_pending_or_failing_followup() {
-    let known_locked = Arc::new(AtomicBool::new(false));
+async fn lock_pc_action_releases_keep_awake_without_swallowing_os_lock_transition() {
+    let req_ms = 1_700_000_000_000u64;
+    let suppressor = Arc::new(KeepAwakeLockSuppressor::new(false));
     let guard = Arc::new(Mutex::new(DesktopKeepAwakeGuard::new()));
     guard.lock().unwrap().set_active(true).expect("engage keep-awake");
     assert!(guard.lock().unwrap().is_active());
@@ -394,10 +449,11 @@ async fn lock_pc_action_releases_keep_awake_immediately_before_pending_or_failin
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let host = Arc::new(PendingFollowupHost {
-        known_locked: Arc::clone(&known_locked),
+        suppressor: Arc::clone(&suppressor),
         guard: Arc::clone(&guard),
         followup_entered: Arc::clone(&entered),
         followup_release: Arc::clone(&release),
+        request_ts_ms: req_ms,
     });
 
     let actions = vec![AutomationAction::LockPc, AutomationAction::UnlockPc];
@@ -408,30 +464,43 @@ async fn lock_pc_action_releases_keep_awake_immediately_before_pending_or_failin
     let host_task = Arc::clone(&host);
     let task = tokio::spawn(async move { execute_actions(&actions, &ctx, host_task.as_ref()).await });
 
-    // Wait while follow-up action #2 is actively suspended.
+    // While follow-up action #2 is suspended, keep-awake is already released and suppressed.
     entered.notified().await;
-    assert!(
-        known_locked.load(Ordering::Acquire),
-        "known_locked must flip true immediately after LockPc succeeds"
-    );
-    assert!(
-        !guard.lock().unwrap().is_active(),
-        "keep-awake assertion must be released BEFORE follow-up action finishes"
-    );
+    assert!(suppressor.is_suppressed(req_ms + 500));
+    assert!(!guard.lock().unwrap().is_active());
     let id = "08:c7:b5:41:69:72";
     let cfg = bt_cfg(&[id], &[]);
     let healthy = [phone(id, false, Some(-68))];
-    assert!(
-        !should_keep_awake_while_near(&cfg, known_locked.load(Ordering::Acquire), &healthy, None, true),
-        "GetState must not re-enable keep-awake after LockPc succeeded"
-    );
+    assert!(!should_keep_awake_while_near(
+        &cfg,
+        suppressor.is_suppressed(req_ms + 500),
+        &healthy,
+        None,
+        true
+    ));
 
-    // Let follow-up action fail and verify LockPc outcome and released state stick.
+    // After follow-up action fails, suppression persists until OS lock arrives or TTL expires.
     release.notify_one();
     let results = task.await.expect("action task joins");
     assert_eq!(results.len(), 2);
     assert!(results[0].ok && results[0].action_type == "lock_pc");
     assert!(!results[1].ok);
-    assert!(known_locked.load(Ordering::Acquire));
+    assert!(suppressor.is_suppressed(req_ms + 2_000));
     assert!(!guard.lock().unwrap().is_active());
+
+    // If OS never actually locked (e.g. async LockWorkStation rejected), TTL expires cleanly
+    // without fabricating a pc_locked -> pc_unlocked transition.
+    assert!(!suppressor.is_suppressed(req_ms + LOCK_REQUEST_KEEP_AWAKE_SUPPRESS_MS));
+
+    // If external lock signal arrives while another slow action is running, it suppresses
+    // immediately and FIFO sequence prevents a stale unlock from clearing a newer lock.
+    let seq_unlock_old = suppressor.note_external_lock_signal(false);
+    let seq_lock_new = suppressor.note_external_lock_signal(true);
+    assert!(suppressor.is_suppressed(req_ms + LOCK_REQUEST_KEEP_AWAKE_SUPPRESS_MS + 1));
+    suppressor.reconcile_observed_lock(false, Some(seq_unlock_old));
+    assert!(suppressor.is_suppressed(req_ms + LOCK_REQUEST_KEEP_AWAKE_SUPPRESS_MS + 1));
+    suppressor.reconcile_observed_lock(true, Some(seq_lock_new));
+    assert!(suppressor.is_suppressed(req_ms + LOCK_REQUEST_KEEP_AWAKE_SUPPRESS_MS + 1));
+    suppressor.reconcile_observed_lock(false, None);
+    assert!(!suppressor.is_suppressed(req_ms + LOCK_REQUEST_KEEP_AWAKE_SUPPRESS_MS + 1));
 }

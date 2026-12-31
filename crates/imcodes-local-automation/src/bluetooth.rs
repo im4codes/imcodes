@@ -237,6 +237,45 @@ impl ProximityStateMachine {
         }
     }
 
+    /// Reset away-lock tracking (streaks, loss grace timer, and arming state)
+    /// without clearing cooldown timestamps.
+    pub fn reset_lock_tracking(&mut self) {
+        self.weak_streak = 0;
+        self.explicit_weak_streak = 0;
+        self.healthy_arm_streak = 0;
+        self.was_healthy_since_unlock = false;
+        self.has_observed_rssi_by_id.clear();
+        self.signal_lost_since = None;
+    }
+
+    /// Reset away-lock tracking whenever Bluetooth enablement or any field that
+    /// affects lock detection changes, while preserving state across unrelated
+    /// edits such as `keep_awake_while_near`.
+    pub fn reset_streaks_on_config_change(
+        &mut self,
+        prev: &BluetoothProximityConfig,
+        next: &BluetoothProximityConfig,
+    ) {
+        let norm_ids = |ids: &[String]| -> HashSet<String> {
+            ids.iter()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        };
+        let lock_cfg_changed = prev.enabled != next.enabled
+            || prev.lock_mode != next.lock_mode
+            || prev.lock_threshold_dbm != next.lock_threshold_dbm
+            || prev.trigger_on_signal_lost != next.trigger_on_signal_lost
+            || prev.consecutive_weak_count != next.consecutive_weak_count
+            || norm_ids(&prev.lock_device_ids) != norm_ids(&next.lock_device_ids);
+        if lock_cfg_changed {
+            self.reset_lock_tracking();
+        }
+        if !next.enabled {
+            self.near_streak = 0;
+        }
+    }
+
     pub fn notify_screen_locked(&mut self) {
         self.weak_streak = 0;
         self.explicit_weak_streak = 0;
