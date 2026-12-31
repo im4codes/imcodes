@@ -19,7 +19,8 @@ import { randomBytes, createHash, createCipheriv } from 'node:crypto';
 import { gunzipSync } from 'node:zlib';
 import { mkdtemp, readFile, writeFile, mkdir, rm, readdir, rename, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createDatabase, type Database } from '../src/db/client.js';
 import { runMigrations } from '../src/db/migrate.js';
 import { splitSqlStatements } from '../src/db/sql-lexer.js';
@@ -7296,10 +7297,7 @@ describe('Controlled-node grouped rollout readiness & single-entry mixed-replica
 
   it('upgrades pre-142 PG18 schema with active/revoked rows cleanly, recovers invalid concurrent desktop index on retry, preserves pre-142 rolling SQL, and serializes concurrent mints of both editions', async () => {
     const isoDbName = `enroll_mig142_${hex(4)}`;
-    const migrationsDir = join(process.cwd(), 'src/db/migrations');
-    const resolvedMigrationsDir = (await readdir(migrationsDir).catch(() => null))
-      ? migrationsDir
-      : join(process.cwd(), 'server/src/db/migrations');
+    const resolvedMigrationsDir = resolve(dirname(fileURLToPath(import.meta.url)), '../src/db/migrations');
     const pre142Dir = await mkdtemp(join(tmpdir(), 'imcodes-pre142-'));
     const migrationFiles = (await readdir(resolvedMigrationsDir))
       .filter((f) => f.endsWith('.sql'))

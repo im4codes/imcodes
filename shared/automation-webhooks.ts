@@ -12,6 +12,8 @@ import { isSensitiveKey, isSensitiveValue, REDACTED, redactObject, scrubSensitiv
 import {
   AUTOMATION_WEBHOOK_MAX_FILTER_ITEM_CHARS,
   AUTOMATION_WEBHOOK_MAX_PAYLOAD_EXCERPT_CHARS,
+  AUTOMATION_WEBHOOK_SOURCE,
+  AUTOMATION_WEBHOOK_TRIGGER_TAG,
   asRecord,
   asTrimmedString,
   getAutomationWebhookProviderSpec,
@@ -43,6 +45,8 @@ export {
   AUTOMATION_WEBHOOK_REPLAY_WINDOW_SECONDS,
   AUTOMATION_WEBHOOK_SENTRY_RESOURCES,
   AUTOMATION_WEBHOOK_SIGNATURE_PREFIX,
+  AUTOMATION_WEBHOOK_SOURCE,
+  AUTOMATION_WEBHOOK_TRIGGER_TAG,
   asRecord,
   asTrimmedString,
   extractLabels,
@@ -66,14 +70,11 @@ export {
 
 export const AUTOMATION_WEBHOOK_INBOUND_SUBPATH = '/automation' as const;
 export const AUTOMATION_WEBHOOK_INBOUND_PREFIX = '/webhook/automation' as const;
-export const AUTOMATION_WEBHOOK_SOURCE = 'automation_webhook' as const;
 export const AUTOMATION_WEBHOOK_SKIP_INLINE_ROUTING_FIELD = 'skipInlineRouting' as const;
 export const AUTOMATION_WEBHOOK_DAEMON_SEND_TYPE = SHARE_BROWSER_COMMANDS.SESSION_SEND;
 /** Safe UTF-8 budget below PG_CLUSTER_PUBSUB_MAX_PAYLOAD_BYTES (7900 bytes). */
 export const AUTOMATION_WEBHOOK_CLUSTER_MAX_ENVELOPE_BYTES = 7600;
 export const AUTOMATION_WEBHOOK_DELIVERY_TTL_MS = 10 * 60_000;
-
-export const AUTOMATION_WEBHOOK_TRIGGER_TAG = 'imcodes-webhook-trigger' as const;
 
 export const AUTOMATION_WEBHOOK_MAX_BODY_BYTES = 256 * 1024;
 export const AUTOMATION_WEBHOOK_MAX_TEMPLATE_CHARS = 4000;

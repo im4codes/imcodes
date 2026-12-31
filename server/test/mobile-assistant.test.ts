@@ -1,7 +1,8 @@
 import { generateKeyPairSync } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Hono } from 'hono';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -330,7 +331,10 @@ describe('mobile-assistant migration and routes', () => {
   });
 
   it('ships an idempotent 181_mobile_assistant.sql migration with concurrent index guard', () => {
-    const sql = readFileSync(resolve('src/db/migrations/181_mobile_assistant.sql'), 'utf8');
+    const sql = readFileSync(
+      resolve(dirname(fileURLToPath(import.meta.url)), '../src/db/migrations/181_mobile_assistant.sql'),
+      'utf8',
+    );
     expect(sql).toContain('-- imcodes:no-transaction');
     expect(sql).toContain('CREATE TABLE IF NOT EXISTS mobile_assistant_devices');
     expect(sql).toContain('CREATE TABLE IF NOT EXISTS mobile_assistant_commands');

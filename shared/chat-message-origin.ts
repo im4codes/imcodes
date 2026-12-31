@@ -14,7 +14,7 @@
  */
 import { AGENT_DELEGATION_COMPLETION_NOTIFICATION_MARKER } from './agent-delegation.js';
 import { parseDelegationProtocolMessage } from './agent-delegation-markers.js';
-import { AUTOMATION_WEBHOOK_SOURCE, AUTOMATION_WEBHOOK_TRIGGER_TAG } from './automation-webhooks.js';
+import { AUTOMATION_WEBHOOK_SOURCE, AUTOMATION_WEBHOOK_TRIGGER_TAG } from './automation-webhook-providers.js';
 import { CRON_CONTROL_PROTOCOL, CRON_RUN_TIMELINE } from './cron-types.js';
 import { parseCollabInboundMessage } from './cross-server-collab-markers.js';
 import { parseQuickCollabInboundMessage } from './quick-collab-agents.js';

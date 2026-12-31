@@ -7,6 +7,8 @@
  */
 
 export const AUTOMATION_WEBHOOK_API_PATH = '/api/automation-webhooks' as const;
+export const AUTOMATION_WEBHOOK_SOURCE = 'automation_webhook' as const;
+export const AUTOMATION_WEBHOOK_TRIGGER_TAG = 'imcodes-webhook-trigger' as const;
 
 export const AUTOMATION_WEBHOOK_PROVIDERS = {
   GITHUB: 'github',
