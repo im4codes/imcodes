@@ -2954,6 +2954,7 @@
     "tab_settings": "Configuración",
     "tab_profile": "Perfil",
     "tab_notifications": "Notificaciones",
+    "tab_assistant": "Asistente personal",
     "tab_security": "Seguridad",
     "tab_guide": "Guía de uso",
     "tab_shortcuts": "Atajos",
@@ -8597,6 +8598,7 @@
   },
   "mobile_assistant": {
     "title": "Asistente personal (en el dispositivo)",
+    "button_title": "Asistente personal",
     "desc": "Permite que tu asistente de IA use las funciones autorizadas del teléfono. Todas están desactivadas de forma predeterminada.",
     "on": "Activado",
     "off": "Desactivado",
@@ -8608,12 +8610,20 @@
       "granted": "Concedido",
       "denied": "No concedido",
       "read_only": "Solo lectura",
-      "inexact": "Aproximado"
+      "inexact": "Aproximado",
+      "authorized": "Autorizado",
+      "authorizedAlways": "Siempre permitido",
+      "authorizedWhenInUse": "Al usar la app",
+      "restricted": "Restringido",
+      "writeOnly": "Solo escritura",
+      "notDetermined": "No solicitado",
+      "not_requested": "No solicitado",
+      "unavailable": "No disponible"
     },
     "cap": {
       "location": {
         "title": "Ubicación (primer plano)",
-        "desc": "Obtén la ubicación actual bajo demanda mediante LocationManager."
+        "desc": "Obtén la ubicación actual bajo demanda."
       },
       "backgroundLocation": {
         "title": "Ubicación (segundo plano)",

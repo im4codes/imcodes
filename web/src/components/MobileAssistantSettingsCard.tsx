@@ -8,8 +8,10 @@ import {
 } from '@shared/mobile-assistant.js';
 import {
   getNativePersonalAssistantStatus,
+  hasNativePersonalAssistant,
   hasNativePersonalAssistantDeviceName,
-  isAndroidNativePersonalAssistantAvailable,
+  hasNativePersonalAssistantOpenSettings,
+  hasNativePersonalAssistantSelfCheck,
   openNativePersonalAssistantSettings,
   runNativePersonalAssistantSelfCheck,
   setNativePersonalAssistantCapability,
@@ -18,9 +20,16 @@ import {
   type NativePersonalAssistantStatus,
 } from '../mobile-assistant-bridge.js';
 
+function isPermissionReady(cap: MobileAssistantCapability, perm?: string): boolean {
+  if (!perm) return false;
+  if (perm === 'granted' || perm === 'authorized' || perm === 'authorizedAlways') return true;
+  if (cap !== MOBILE_ASSISTANT_CAPABILITY.BACKGROUND_LOCATION && perm === 'authorizedWhenInUse') return true;
+  return false;
+}
+
 export function MobileAssistantSettingsCard() {
   const { t } = useTranslation();
-  const [available] = useState<boolean>(() => isAndroidNativePersonalAssistantAvailable());
+  const [available] = useState<boolean>(() => hasNativePersonalAssistant());
   const [status, setStatus] = useState<NativePersonalAssistantStatus | null>(null);
   const [busyCap, setBusyCap] = useState<string | null>(null);
   const [selfCheckMsg, setSelfCheckMsg] = useState<string | null>(null);
@@ -56,6 +65,8 @@ export function MobileAssistantSettingsCard() {
   if (!available) return null;
 
   const canRenameDevice = hasNativePersonalAssistantDeviceName();
+  const canOpenSettings = hasNativePersonalAssistantOpenSettings();
+  const canSelfCheck = hasNativePersonalAssistantSelfCheck();
 
   const applyDeviceName = async (nextName: string) => {
     const trimmed = nextName.trim().slice(0, MOBILE_ASSISTANT_LIMITS.MAX_DEVICE_NAME_CHARS);
@@ -101,7 +112,7 @@ export function MobileAssistantSettingsCard() {
         seqRef.current += 1;
         setStatus(checked);
         const readyCount = MOBILE_ASSISTANT_CAPABILITY_LIST.filter(
-          (cap) => checked.permissions?.[cap]?.permission === 'granted',
+          (cap) => isPermissionReady(cap, checked.permissions?.[cap]?.permission),
         ).length;
         setSelfCheckMsg(t('mobile_assistant.self_check_result', {
           ready: readyCount,
@@ -113,9 +124,8 @@ export function MobileAssistantSettingsCard() {
     }
   };
 
-  const getPermissionBadgeClass = (perm?: string): string => {
-    if (perm === 'granted') return 'is-online';
-    if (perm === 'read_only') return 'is-warn';
+  const getPermissionBadgeClass = (cap: MobileAssistantCapability, perm?: string): string => {
+    if (isPermissionReady(cap, perm)) return 'is-online';
     return 'is-warn';
   };
 
@@ -204,7 +214,7 @@ export function MobileAssistantSettingsCard() {
               <div class="ma-cap-info">
                 <div class="ma-cap-title-line">
                   <span class="ma-cap-title">{t(`mobile_assistant.cap.${cap}.title`)}</span>
-                  <span class={`la-pill ${getPermissionBadgeClass(perm)}`}>
+                  <span class={`la-pill ${getPermissionBadgeClass(cap, perm)}`}>
                     {t(`mobile_assistant.perm.${perm}`, { defaultValue: perm })}
                   </span>
                 </div>
@@ -231,37 +241,43 @@ export function MobileAssistantSettingsCard() {
         </p>
       )}
 
-      <div class="ma-actions">
-        <button
-          type="button"
-          class="settings-btn-primary"
-          disabled={busyCap !== null}
-          data-testid="mobile-assistant-self-check-btn"
-          onClick={() => void handleSelfCheck()}
-        >
-          {t('mobile_assistant.self_check_btn')}
-        </button>
-        <button
-          type="button"
-          class="settings-btn-secondary"
-          disabled={busyCap !== null}
-          data-testid="mobile-assistant-open-settings-btn"
-          onClick={() => void openNativePersonalAssistantSettings()}
-        >
-          {t('mobile_assistant.open_system_settings')}
-        </button>
-        {!exactAlarmAllowed && (
-          <button
-            type="button"
-            class="settings-btn-secondary"
-            disabled={busyCap !== null}
-            data-testid="mobile-assistant-open-alarm-settings-btn"
-            onClick={() => void openNativePersonalAssistantSettings(MOBILE_ASSISTANT_CAPABILITY.ALARM)}
-          >
-            {t('mobile_assistant.open_alarm_settings')}
-          </button>
-        )}
-      </div>
+      {(canSelfCheck || canOpenSettings) && (
+        <div class="ma-actions">
+          {canSelfCheck && (
+            <button
+              type="button"
+              class="settings-btn-primary"
+              disabled={busyCap !== null}
+              data-testid="mobile-assistant-self-check-btn"
+              onClick={() => void handleSelfCheck()}
+            >
+              {t('mobile_assistant.self_check_btn')}
+            </button>
+          )}
+          {canOpenSettings && (
+            <button
+              type="button"
+              class="settings-btn-secondary"
+              disabled={busyCap !== null}
+              data-testid="mobile-assistant-open-settings-btn"
+              onClick={() => void openNativePersonalAssistantSettings()}
+            >
+              {t('mobile_assistant.open_system_settings')}
+            </button>
+          )}
+          {canOpenSettings && !exactAlarmAllowed && (
+            <button
+              type="button"
+              class="settings-btn-secondary"
+              disabled={busyCap !== null}
+              data-testid="mobile-assistant-open-alarm-settings-btn"
+              onClick={() => void openNativePersonalAssistantSettings(MOBILE_ASSISTANT_CAPABILITY.ALARM)}
+            >
+              {t('mobile_assistant.open_alarm_settings')}
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 }

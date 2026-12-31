@@ -2954,6 +2954,7 @@
     "tab_settings": "設定",
     "tab_profile": "プロフィール",
     "tab_notifications": "通知",
+    "tab_assistant": "パーソナルアシスタント",
     "tab_security": "セキュリティ",
     "tab_guide": "利用ガイド",
     "tab_shortcuts": "ショートカット",
@@ -8597,6 +8598,7 @@
   },
   "mobile_assistant": {
     "title": "パーソナルアシスタント（端末機能）",
+    "button_title": "パーソナルアシスタント",
     "desc": "許可した端末機能を AI アシスタントから利用できるようにします。すべて初期状態ではオフです。",
     "on": "オン",
     "off": "オフ",
@@ -8608,12 +8610,20 @@
       "granted": "許可済み",
       "denied": "未許可",
       "read_only": "読み取り専用",
-      "inexact": "おおよそ"
+      "inexact": "おおよそ",
+      "authorized": "許可済み",
+      "authorizedAlways": "常に許可",
+      "authorizedWhenInUse": "使用中のみ",
+      "restricted": "制限あり",
+      "writeOnly": "書き込みのみ",
+      "notDetermined": "未要求",
+      "not_requested": "未要求",
+      "unavailable": "利用不可"
     },
     "cap": {
       "location": {
         "title": "位置情報（フォアグラウンド）",
-        "desc": "LocationManager で現在地をオンデマンド取得します。"
+        "desc": "現在地をオンデマンド取得します。"
       },
       "backgroundLocation": {
         "title": "位置情報（バックグラウンド）",

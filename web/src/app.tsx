@@ -463,7 +463,8 @@ import { ingestSessionRepoContext, clearSessionRepoContexts } from './session-re
 import { FloatingPanel } from './components/FloatingPanel.js';
 import { ClientDownloadsModal } from './components/ClientDownloadsModal.js';
 import { InitialCredentialSetupModal } from './components/InitialCredentialSetupModal.js';
-import { SettingsPage } from './pages/SettingsPage.js';
+import { SettingsPage, type SettingsTab } from './pages/SettingsPage.js';
+import { PersonalAssistantButton } from './components/PersonalAssistantButton.js';
 import { markPendingLocalAutomationTab } from './components/LocalAutomationPanel.js';
 import { LocalAutomationToolbarButton } from './components/LocalAutomationToolbarButton.js';
 import { useLocalAutomationNotifySession } from './hooks/useLocalAutomationNotifySession.js';
@@ -8049,6 +8050,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     projectKey?: VoiceHotwordProjectInput;
     token: number;
   } | null>(null);
+  const [settingsTabRequest, setSettingsTabRequest] = useState<{
+    tab: SettingsTab;
+    token: number;
+  } | null>(null);
+  const settingsTabRequestTokenRef = useRef(0);
   const [showUsageSummaryPage, setShowUsageSummaryPageRaw] = useState(false);
   const [showCronManager, setShowCronManager] = useState(false);
   const [showCcPresetManager, setShowCcPresetManager] = useState(false);
@@ -23778,6 +23784,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (!authRef.current || requiresInitialCredentialSetupRef.current) return;
     setShowSettingsPage(true);
   }, []);
+  const openSettingsTab = useCallback((tab: SettingsTab) => {
+    if (!authRef.current || requiresInitialCredentialSetupRef.current) return;
+    settingsTabRequestTokenRef.current += 1;
+    setSettingsTabRequest({ tab, token: settingsTabRequestTokenRef.current });
+    setShowSettingsPage(true);
+  }, []);
   const hasBlockingNavigationOverlay = showNewUserGuidePrompt
     || requiresInitialCredentialSetup
     || showNewUserGuide
@@ -29040,6 +29052,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             sidebarCollapsed={sidebarCollapsed}
             onToggleSidebar={handleToggleSidebar}
             onDownloads={() => setShowDownloadsModal(true)}
+            onPersonalAssistant={() => openSettingsTab('assistant')}
+            personalAssistantActive={showSettingsPage && settingsTabRequest?.tab === 'assistant'}
             onSettings={openSettingsPage}
             onHome={handleBackToDashboard}
             onAddServer={handleOpenApiKeys}
@@ -29323,6 +29337,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: '14px', padding: '2px 4px', color: 'var(--light-text-muted, #94a3b8)' }}
               >&#x1f6e1;</button>
             )}
+            <PersonalAssistantButton
+              variant="desktop-rail"
+              testId="sidebar-assistant-btn"
+              active={showSettingsPage && settingsTabRequest?.tab === 'assistant'}
+              title={trans('mobile_assistant.button_title')}
+              onClick={() => openSettingsTab('assistant')}
+            />
             <button
               onClick={openSettingsPage}
               title="Settings"
@@ -30669,24 +30690,36 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         <div ref={sidebarOverlayRef} class={`mobile-sidebar-overlay${mobileSidebarOpen ? ' open' : ''}`} onPointerDown={(e) => { if (e.target === e.currentTarget) closeSidebar(); }}>
           <div ref={sidebarPanelRef} class="mobile-sidebar-panel">
             <div class="mobile-sidebar-header">
-              <div class="mobile-sidebar-brand-group">
-                <span style={{ fontWeight: 700, fontSize: 14, color: 'var(--light-text, #e2e8f0)' }}>IM.codes</span>
-                {hasNativeProPlugin() && (
-                  <button
-                    type="button"
-                    class={`mobile-sidebar-hdr-btn mobile-sidebar-pro-btn ${nativeProUnlocked ? 'is-pro-unlocked' : 'is-pro-locked'}`}
-                    data-testid="mobile-pro-settings-btn"
-                    onClick={() => {
-                      void openNativeProSettings();
-                      closeSidebar();
-                    }}
-                    title={trans('settings.pro_extension_manage')}
-                    aria-label={trans('settings.pro_extension_manage')}
-                  >
-                    <ProCrownGlyph size={10} />
-                    <span>Pro</span>
-                  </button>
-                )}
+              <div class="mobile-sidebar-top-row">
+                <div class="mobile-sidebar-brand-group">
+                  <span style={{ fontWeight: 700, fontSize: 14, color: 'var(--light-text, #e2e8f0)' }}>IM.codes</span>
+                  {hasNativeProPlugin() && (
+                    <button
+                      type="button"
+                      class={`mobile-sidebar-hdr-btn mobile-sidebar-pro-btn ${nativeProUnlocked ? 'is-pro-unlocked' : 'is-pro-locked'}`}
+                      data-testid="mobile-pro-settings-btn"
+                      onClick={() => {
+                        void openNativeProSettings();
+                        closeSidebar();
+                      }}
+                      title={trans('settings.pro_extension_manage')}
+                      aria-label={trans('settings.pro_extension_manage')}
+                    >
+                      <ProCrownGlyph size={10} />
+                      <span>Pro</span>
+                    </button>
+                  )}
+                </div>
+                <div class="mobile-sidebar-top-right">
+                  <PersonalAssistantButton
+                    variant="mobile-header"
+                    testId="mobile-sidebar-assistant-btn"
+                    active={showSettingsPage && settingsTabRequest?.tab === 'assistant'}
+                    title={trans('mobile_assistant.button_title')}
+                    onClick={() => { openSettingsTab('assistant'); closeSidebar(); }}
+                  />
+                  <button class="mobile-sidebar-close" onClick={() => closeSidebar()}>✕</button>
+                </div>
               </div>
               <div class="mobile-sidebar-actions" style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', justifyContent: 'flex-end', minWidth: 0 }}>
                 <button
@@ -30783,7 +30816,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                     title="Session tabs"
                   >⊞</button>
                 )}
-                <button class="mobile-sidebar-close" onClick={() => closeSidebar()}>✕</button>
               </div>
             </div>
             <div class="mobile-sidebar-body">
@@ -31272,6 +31304,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             activeSessionName={activeSession}
             serverNamesById={voiceHotwordServerNamesById}
             focusTarget={settingsFocusTarget}
+            tabRequest={settingsTabRequest}
             shortcutOverrides={shortcutOverrides}
             onChangeShortcutOverrides={setShortcutOverrides}
             onOpenSidebar={isMobile ? toggleMobileSidebar : undefined}
@@ -31279,6 +31312,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             onBack={() => {
               setShowSettingsPage(false);
               setSettingsFocusTarget(null);
+              setSettingsTabRequest(null);
             }}
             onReplayNewUserGuide={handleReplayNewUserGuide}
             onOpenQrScanner={() => setShowQrScanner(true)}

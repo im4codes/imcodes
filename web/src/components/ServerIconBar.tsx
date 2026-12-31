@@ -9,6 +9,7 @@ import { PushStatusBadge } from './PushStatusBadge.js';
 import { isDaemonUpgradeAvailable } from '@shared/daemon-upgrade.js';
 import { buildServerIconLabels } from '@shared/server-icon-label.js';
 import { WorkspaceIcon } from './SessionActionMenuIcon.js';
+import { PersonalAssistantButton } from './PersonalAssistantButton.js';
 
 interface ServerInfo {
   id: string;
@@ -35,6 +36,8 @@ interface Props {
   sidebarCollapsed?: boolean;
   onToggleSidebar?: () => void;
   onDownloads?: () => void;
+  onPersonalAssistant?: () => void;
+  personalAssistantActive?: boolean;
   onSettings?: () => void;
   onHome?: () => void;
   isAdmin?: boolean;
@@ -62,6 +65,8 @@ export function ServerIconBar({
   sidebarCollapsed,
   onToggleSidebar,
   onDownloads,
+  onPersonalAssistant,
+  personalAssistantActive = false,
   onSettings,
   onHome,
   isAdmin,
@@ -290,6 +295,15 @@ export function ServerIconBar({
             <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
           </svg>
         </button>
+      )}
+      {onPersonalAssistant && (
+        <PersonalAssistantButton
+          variant="desktop-rail"
+          testId="server-icon-personal-assistant"
+          active={personalAssistantActive}
+          title={t('mobile_assistant.button_title')}
+          onClick={onPersonalAssistant}
+        />
       )}
       {onSettings && (
         <button class="server-icon" data-onboarding="settings-page" onClick={onSettings} title={t('common.settings', 'Settings')}>

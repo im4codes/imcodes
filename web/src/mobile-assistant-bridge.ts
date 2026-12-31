@@ -305,6 +305,16 @@ export function detachNativePersonalAssistantLifecycleListeners(): void {
   }
 }
 
+export function hasNativePersonalAssistantOpenSettings(): boolean {
+  const plugin = getOptionalAssistantPlugin();
+  return Boolean(plugin && typeof plugin.openSystemSettings === 'function');
+}
+
+export function hasNativePersonalAssistantSelfCheck(): boolean {
+  const plugin = getOptionalAssistantPlugin();
+  return Boolean(plugin && typeof plugin.runPermissionSelfCheck === 'function');
+}
+
 export async function openNativePersonalAssistantSettings(section?: string): Promise<boolean> {
   const plugin = getOptionalAssistantPlugin();
   if (!plugin || typeof plugin.openSystemSettings !== 'function') return false;

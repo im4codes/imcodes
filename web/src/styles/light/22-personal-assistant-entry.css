@@ -1,0 +1,23 @@
+/* Unified personal assistant entry points and mobile sidebar top row (light theme) */
+
+html[data-theme="light"] .personal-assistant-btn.is-mobile-header {
+  border-color: rgba(2, 132, 199, 0.34);
+  background: linear-gradient(135deg, rgba(224, 242, 254, 0.95), rgba(241, 245, 249, 0.95));
+  color: #0369a1;
+}
+
+html[data-theme="light"] .personal-assistant-btn.is-mobile-header:hover,
+html[data-theme="light"] .personal-assistant-btn.is-mobile-header.active {
+  border-color: rgba(2, 132, 199, 0.68);
+  background: linear-gradient(135deg, rgba(186, 230, 253, 0.95), rgba(224, 242, 254, 0.95));
+  color: #0c4a6e;
+}
+
+html[data-theme="light"] .personal-assistant-btn.is-desktop-rail {
+  color: #0284c7;
+}
+
+html[data-theme="light"] .personal-assistant-btn.is-desktop-rail:hover,
+html[data-theme="light"] .personal-assistant-btn.is-desktop-rail.active {
+  color: #0c4a6e;
+}

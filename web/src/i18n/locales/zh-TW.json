@@ -2954,6 +2954,7 @@
     "tab_settings": "設定",
     "tab_profile": "個人資訊",
     "tab_notifications": "通知",
+    "tab_assistant": "貼身助理",
     "tab_security": "安全設定",
     "tab_guide": "使用指南",
     "tab_shortcuts": "快捷鍵",
@@ -8597,6 +8598,7 @@
   },
   "mobile_assistant": {
     "title": "貼身助理（本機能力）",
+    "button_title": "貼身助理",
     "desc": "允許你的 AI 助理按需呼叫已授權的手機能力。所有開關預設關閉。",
     "on": "已開啟",
     "off": "已關閉",
@@ -8608,12 +8610,20 @@
       "granted": "已授權",
       "denied": "未授權",
       "read_only": "僅可讀",
-      "inexact": "非精確"
+      "inexact": "非精確",
+      "authorized": "已授權",
+      "authorizedAlways": "一律允許",
+      "authorizedWhenInUse": "使用期間",
+      "restricted": "受限制",
+      "writeOnly": "僅寫入",
+      "notDetermined": "未要求",
+      "not_requested": "未要求",
+      "unavailable": "無法使用"
     },
     "cap": {
       "location": {
         "title": "定位（前景）",
-        "desc": "按需透過系統 LocationManager 讀取目前裝置位置。"
+        "desc": "按需讀取目前裝置位置。"
       },
       "backgroundLocation": {
         "title": "定位（背景）",

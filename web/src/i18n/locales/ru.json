@@ -2954,6 +2954,7 @@
     "tab_settings": "Настройки",
     "tab_profile": "Профиль",
     "tab_notifications": "Уведомления",
+    "tab_assistant": "Личный ассистент",
     "tab_security": "Безопасность",
     "tab_guide": "Руководство",
     "tab_shortcuts": "Клавиши",
@@ -8597,6 +8598,7 @@
   },
   "mobile_assistant": {
     "title": "Личный ассистент (на устройстве)",
+    "button_title": "Личный ассистент",
     "desc": "Разрешите ИИ-ассистенту использовать выбранные функции телефона. По умолчанию всё выключено.",
     "on": "Вкл",
     "off": "Выкл",
@@ -8608,12 +8610,20 @@
       "granted": "Выдано",
       "denied": "Не выдано",
       "read_only": "Только чтение",
-      "inexact": "Неточно"
+      "inexact": "Неточно",
+      "authorized": "Разрешено",
+      "authorizedAlways": "Всегда разрешено",
+      "authorizedWhenInUse": "При использовании",
+      "restricted": "Ограничено",
+      "writeOnly": "Только запись",
+      "notDetermined": "Не запрашивалось",
+      "not_requested": "Не запрашивалось",
+      "unavailable": "Недоступно"
     },
     "cap": {
       "location": {
         "title": "Геолокация (активное окно)",
-        "desc": "Запрос текущих координат через системный LocationManager."
+        "desc": "Запрос текущих координат по требованию."
       },
       "backgroundLocation": {
         "title": "Геолокация (в фоне)",

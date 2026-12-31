@@ -2954,6 +2954,7 @@
     "tab_settings": "Settings",
     "tab_profile": "Profile",
     "tab_notifications": "Notifications",
+    "tab_assistant": "Personal Assistant",
     "tab_security": "Security",
     "tab_guide": "User Guide",
     "tab_shortcuts": "Shortcuts",
@@ -8597,6 +8598,7 @@
   },
   "mobile_assistant": {
     "title": "Personal Assistant (On-Device)",
+    "button_title": "Personal Assistant",
     "desc": "Allow your AI assistant to access authorized phone capabilities. All options are OFF by default.",
     "on": "On",
     "off": "Off",
@@ -8608,12 +8610,20 @@
       "granted": "Granted",
       "denied": "Not granted",
       "read_only": "Read only",
-      "inexact": "Inexact"
+      "inexact": "Inexact",
+      "authorized": "Authorized",
+      "authorizedAlways": "Always allowed",
+      "authorizedWhenInUse": "While using",
+      "restricted": "Restricted",
+      "writeOnly": "Write only",
+      "notDetermined": "Not requested",
+      "not_requested": "Not requested",
+      "unavailable": "Unavailable"
     },
     "cap": {
       "location": {
         "title": "Location (foreground)",
-        "desc": "Read current device location on demand via Android LocationManager."
+        "desc": "Read current device location on demand."
       },
       "backgroundLocation": {
         "title": "Location (background)",

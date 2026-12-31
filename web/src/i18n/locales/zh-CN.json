@@ -2954,6 +2954,7 @@
     "tab_settings": "设置",
     "tab_profile": "个人信息",
     "tab_notifications": "通知",
+    "tab_assistant": "贴身助理",
     "tab_security": "安全设置",
     "tab_guide": "使用指南",
     "tab_shortcuts": "快捷键",
@@ -8597,6 +8598,7 @@
   },
   "mobile_assistant": {
     "title": "贴身助理（本机能力）",
+    "button_title": "贴身助理",
     "desc": "允许你的 AI 助理按需调用已授权的手机能力。所有开关默认关闭。",
     "on": "已开启",
     "off": "已关闭",
@@ -8608,12 +8610,20 @@
       "granted": "已授权",
       "denied": "未授权",
       "read_only": "仅可读",
-      "inexact": "非精确"
+      "inexact": "非精确",
+      "authorized": "已授权",
+      "authorizedAlways": "始终允许",
+      "authorizedWhenInUse": "仅使用期间",
+      "restricted": "受限制",
+      "writeOnly": "仅写入",
+      "notDetermined": "未请求",
+      "not_requested": "未请求",
+      "unavailable": "不可用"
     },
     "cap": {
       "location": {
         "title": "定位（前台）",
-        "desc": "按需通过系统 LocationManager 读取当前设备位置。"
+        "desc": "按需读取当前设备位置。"
       },
       "backgroundLocation": {
         "title": "定位（后台）",

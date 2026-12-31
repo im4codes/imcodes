@@ -85,6 +85,7 @@ import { LocalAutomationPanel, consumePendingLocalAutomationTab } from '../compo
 import { ProximityPresenceSettingsCard } from '../components/ProximityPresenceSettingsCard.js';
 import { MobileAssistantSettingsCard } from '../components/MobileAssistantSettingsCard.js';
 import { MobileAssistantGeofencesCard } from '../components/MobileAssistantGeofencesCard.js';
+import { PersonalAssistantIcon } from '../components/PersonalAssistantButton.js';
 import { LOCAL_AUTOMATION_OPEN_EVENT } from '@shared/local-automation.js';
 import { getPcAppBridge, getPcAppScreenCaptureBridge } from '../native-platform.js';
 import { SharedVoiceSection } from '../components/SharedVoiceSection.js';
@@ -150,11 +151,12 @@ interface PushServerItem {
   online: boolean;
 }
 
-export type SettingsTab = 'profile' | 'notifications' | 'security' | 'shortcuts' | 'channels' | 'guide' | 'automation';
+export type SettingsTab = 'profile' | 'notifications' | 'assistant' | 'security' | 'shortcuts' | 'channels' | 'guide' | 'automation';
 
 const SETTINGS_TABS: ReadonlyArray<{ id: SettingsTab; labelKey: string }> = [
   { id: 'profile', labelKey: 'settings.tab_profile' },
   { id: 'notifications', labelKey: 'settings.tab_notifications' },
+  { id: 'assistant', labelKey: 'settings.tab_assistant' },
   { id: 'security', labelKey: 'settings.tab_security' },
   { id: 'shortcuts', labelKey: 'settings.tab_shortcuts' },
   { id: 'channels', labelKey: 'settings.tab_channels' },
@@ -182,6 +184,7 @@ interface Props {
     token: number;
   } | null;
   initialTab?: SettingsTab;
+  tabRequest?: { tab: SettingsTab; token: number } | null;
   shortcutOverrides?: KeyboardShortcutOverrides;
   onChangeShortcutOverrides?: (
     value: KeyboardShortcutOverrides | ((prev: KeyboardShortcutOverrides) => KeyboardShortcutOverrides),
@@ -222,6 +225,7 @@ export function SettingsPage({
   serverNamesById,
   focusTarget = null,
   initialTab = 'profile',
+  tabRequest = null,
   shortcutOverrides,
   onChangeShortcutOverrides,
   onBack,
@@ -388,10 +392,19 @@ export function SettingsPage({
 
   const [activeTab, setActiveTab] = useState<SettingsTab>(() => {
     if (hasLocalAutomation && consumePendingLocalAutomationTab()) return 'automation';
+    if (tabRequest?.tab && (tabRequest.tab !== 'automation' || hasLocalAutomation)) return tabRequest.tab;
     if (focusTarget?.section === 'voice-hotwords') return 'profile';
     if (initialTab === 'automation' && !hasLocalAutomation) return 'profile';
     return initialTab;
   });
+  const lastTabRequestTokenRef = useRef<number>(tabRequest?.token ?? 0);
+  useEffect(() => {
+    if (!tabRequest || tabRequest.token === lastTabRequestTokenRef.current) return;
+    lastTabRequestTokenRef.current = tabRequest.token;
+    if (tabRequest.tab === 'automation' && !hasLocalAutomation) return;
+    setActiveTab(tabRequest.tab);
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+  }, [tabRequest, hasLocalAutomation]);
   const voiceHotwordsRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
 
@@ -1133,9 +1146,10 @@ export function SettingsPage({
                   id={`settings-tab-${tab.id}`}
                   aria-selected={selected}
                   aria-controls={`settings-tabpanel-${tab.id}`}
-                  class={`settings-tab-btn${selected ? ' is-active' : ''}`}
+                  class={`settings-tab-btn${tab.id === 'assistant' ? ' settings-tab-assistant' : ''}${selected ? ' is-active' : ''}`}
                   onClick={() => handleSelectTab(tab.id)}
                 >
+                  {tab.id === 'assistant' && <PersonalAssistantIcon size={14} className="settings-tab-assistant-icon" />}
                   {t(tab.labelKey)}
                 </button>
               );
@@ -2623,6 +2637,18 @@ export function SettingsPage({
 
               <ProximityPresenceSettingsCard onOpenScanner={onOpenQrScanner} />
 
+              <UiTreeBlocklistSection />
+            </div>
+          )}
+
+          {activeTab === 'assistant' && (
+            <div
+              role="tabpanel"
+              id="settings-tabpanel-assistant"
+              aria-labelledby="settings-tab-assistant"
+              aria-label={t('settings.tab_assistant')}
+              data-testid="settings-tabpanel-assistant"
+            >
               <MobileAssistantSettingsCard />
 
               <MobileAssistantGeofencesCard
@@ -2630,8 +2656,6 @@ export function SettingsPage({
                 activeSessionName={activeSessionName}
                 serverNamesById={serverNamesById}
               />
-
-              <UiTreeBlocklistSection />
             </div>
           )}
 

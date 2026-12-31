@@ -2954,6 +2954,7 @@
     "tab_settings": "설정",
     "tab_profile": "프로필",
     "tab_notifications": "알림",
+    "tab_assistant": "개인 비서",
     "tab_security": "보안",
     "tab_guide": "사용 가이드",
     "tab_shortcuts": "단축키",
@@ -8597,6 +8598,7 @@
   },
   "mobile_assistant": {
     "title": "개인 어시스턴트 (기기 기능)",
+    "button_title": "개인 비서",
     "desc": "AI 어시스턴트가 허용된 휴대폰 기능을 사용하도록 합니다. 모든 항목은 기본적으로 꺼져 있습니다.",
     "on": "켜짐",
     "off": "꺼짐",
@@ -8608,12 +8610,20 @@
       "granted": "허용됨",
       "denied": "미허용",
       "read_only": "읽기 전용",
-      "inexact": "비정밀"
+      "inexact": "비정밀",
+      "authorized": "허용됨",
+      "authorizedAlways": "항상 허용",
+      "authorizedWhenInUse": "사용 중만 허용",
+      "restricted": "제한됨",
+      "writeOnly": "쓰기 전용",
+      "notDetermined": "미요청",
+      "not_requested": "미요청",
+      "unavailable": "사용 불가"
     },
     "cap": {
       "location": {
         "title": "위치 (포그라운드)",
-        "desc": "LocationManager로 필요 시 현재 위치를 읽습니다."
+        "desc": "필요 시 현재 위치를 읽습니다."
       },
       "backgroundLocation": {
         "title": "위치 (백그라운드)",

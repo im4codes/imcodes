@@ -3,7 +3,7 @@
  */
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { render, fireEvent, waitFor } from '@testing-library/preact';
+import { cleanup, render, fireEvent, waitFor } from '@testing-library/preact';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MOBILE_ASSISTANT_CAPABILITY_LIST } from '@shared/mobile-assistant.js';
 
@@ -30,6 +30,7 @@ describe('MobileAssistantSettingsCard', () => {
   });
 
   afterEach(() => {
+    cleanup();
     resetMobileAssistantBridgeForTests();
     if (originalCapacitor === undefined) {
       delete (globalThis as Record<string, unknown>).Capacitor;
@@ -38,21 +39,66 @@ describe('MobileAssistantSettingsCard', () => {
     }
   });
 
-  it('renders nothing on web and iOS', () => {
+  it('renders nothing on web, and renders unified permissions + device name on iOS native while hiding unsupported buttons', async () => {
     const { container: webContainer } = render(<MobileAssistantSettingsCard />);
     expect(webContainer.innerHTML).toBe('');
 
+    const setCap = vi.fn(async () => ({ ok: true }));
+    const setName = vi.fn(async ({ deviceName }: { deviceName: string }) => ({
+      ok: true,
+      deviceName,
+      defaultDeviceName: 'iPhone',
+      customDeviceName: deviceName || null,
+    }));
+    const syncDevice = vi.fn(async () => ({ supported: true }));
     (globalThis as Record<string, unknown>).Capacitor = {
       isNativePlatform: () => true,
       getPlatform: () => 'ios',
       Plugins: {
         MobileAssistant: {
-          getPersonalAssistantStatus: vi.fn(async () => ({ supported: true })),
+          getPersonalAssistantStatus: vi.fn(async () => ({
+            supported: true,
+            deviceId: 'ios-dev-1',
+            platform: 'ios',
+            deviceName: 'iPhone',
+            defaultDeviceName: 'iPhone',
+            customDeviceName: null,
+            osVersion: 'iOS 27.2',
+            permissions: {
+              location: { enabled: true, permission: 'authorizedWhenInUse' },
+              backgroundLocation: { enabled: true, permission: 'authorizedWhenInUse' },
+              alarm: { enabled: true, permission: 'authorized' },
+              calendar: { enabled: false, permission: 'notDetermined' },
+              reminders: { enabled: false, permission: 'denied' },
+            },
+          })),
+          setPersonalAssistantCapability: setCap,
+          setPersonalAssistantDeviceName: setName,
+          syncPersonalAssistantDevice: syncDevice,
         },
       },
     };
-    const { container: iosContainer } = render(<MobileAssistantSettingsCard />);
-    expect(iosContainer.innerHTML).toBe('');
+    const { getByTestId, queryByTestId } = render(<MobileAssistantSettingsCard />);
+    await waitFor(() => expect(getByTestId('mobile-assistant-settings-card')).toBeTruthy());
+
+    // Foreground location WhenInUse is green; backgroundLocation WhenInUse warns; alarm authorized is green.
+    expect(getByTestId('mobile-assistant-row-location').querySelector('.la-pill')?.className).toContain('is-online');
+    expect(getByTestId('mobile-assistant-row-backgroundLocation').querySelector('.la-pill')?.className).toContain('is-warn');
+    expect(getByTestId('mobile-assistant-row-alarm').querySelector('.la-pill')?.className).toContain('is-online');
+    expect(getByTestId('mobile-assistant-row-calendar').querySelector('.la-pill')?.className).toContain('is-warn');
+    expect(getByTestId('mobile-assistant-row-reminders').querySelector('.la-pill')?.className).toContain('is-warn');
+
+    // Unsupported native action buttons are hidden instead of dead.
+    expect(queryByTestId('mobile-assistant-self-check-btn')).toBeNull();
+    expect(queryByTestId('mobile-assistant-open-settings-btn')).toBeNull();
+    expect(queryByTestId('mobile-assistant-open-alarm-settings-btn')).toBeNull();
+
+    // Toggling and renaming work on iOS just like Android.
+    fireEvent.click(getByTestId('mobile-assistant-toggle-calendar'));
+    await waitFor(() => expect(setCap).toHaveBeenCalledWith({ capability: 'calendar', enabled: true }));
+    fireEvent.input(getByTestId('mobile-assistant-device-name-input'), { target: { value: '我的iPhone' } });
+    fireEvent.click(getByTestId('mobile-assistant-device-name-save-btn'));
+    await waitFor(() => expect(setName).toHaveBeenCalledWith({ deviceName: '我的iPhone' }));
   });
 
   it('renders all 5 capability toggles on Android native, supports self-check and system settings', async () => {
