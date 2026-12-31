@@ -369,7 +369,36 @@ describe('RemoteDesktopPanel shortcut passthrough integration', () => {
         ['KeyR', true],
       ]);
 
-      // Focusing external composer releases KeyR, ShiftLeft, ControlLeft immediately.
+      // Normal keyup on toolbar MUST release primary KeyR BEFORE ShiftLeft and ControlLeft.
+      const normalUp = new KeyboardEvent('keyup', {
+        key: 'R',
+        code: 'KeyR',
+        ctrlKey: true,
+        shiftKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      toolbarBtn.dispatchEvent(normalUp);
+      expect(normalUp.defaultPrevented).toBe(true);
+      expect(fake.key.mock.calls.map(([code, , isDown]) => [code, isDown])).toEqual([
+        ['ControlLeft', true],
+        ['ShiftLeft', true],
+        ['KeyR', true],
+        ['KeyR', false],
+        ['ShiftLeft', false],
+        ['ControlLeft', false],
+      ]);
+
+      // Second Ctrl+Shift+R followed by focusing external composer releases KeyR, ShiftLeft, ControlLeft.
+      fake.key.mockClear();
+      toolbarBtn.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'R',
+        code: 'KeyR',
+        ctrlKey: true,
+        shiftKey: true,
+        bubbles: true,
+        cancelable: true,
+      }));
       const composer = document.createElement('div');
       composer.className = 'controls-input';
       composer.contentEditable = 'true';

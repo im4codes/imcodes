@@ -118,10 +118,11 @@ export interface FallbackShortcutTracker {
     sendKeyUp: (mod: FallbackModifierKey) => void,
     extraPressed?: readonly FallbackModifierKey[],
   ): void;
-  consumeKeyUp(
-    eventCode: string,
-    sendKeyUp: (mod: FallbackModifierKey) => void,
-  ): { entry: FallbackForwardedKeyEntry; releaseCommandBridge: boolean } | null;
+  consumeKeyUp(eventCode: string): {
+    entry: FallbackForwardedKeyEntry;
+    modsToRelease: FallbackModifierKey[];
+    releaseCommandBridge: boolean;
+  } | null;
   reconcileModifiers(
     modifiers: { control: boolean; alt: boolean; shift: boolean; meta: boolean },
     exceptCode?: string,
@@ -186,14 +187,17 @@ export function createFallbackShortcutTracker(): FallbackShortcutTracker {
       if (extraPressed && extraPressed.length === 0) return;
       releaseUnneeded(collectNeededModCodes(), sendKeyUp);
     },
-    consumeKeyUp(eventCode, sendKeyUp) {
+    consumeKeyUp(eventCode) {
       const entry = forwardedKeys.get(eventCode);
       if (!entry) return null;
       forwardedKeys.delete(eventCode);
-      releaseUnneeded(collectNeededModCodes(), sendKeyUp);
+      const modsToRelease: FallbackModifierKey[] = [];
+      releaseUnneeded(collectNeededModCodes(), (mod) => {
+        modsToRelease.push(mod);
+      });
       const releaseCommandBridge = forwardedKeys.size === 0 && usedCommandBridge;
       if (releaseCommandBridge) usedCommandBridge = false;
-      return { entry, releaseCommandBridge };
+      return { entry, modsToRelease, releaseCommandBridge };
     },
     reconcileModifiers(modifiers, exceptCode) {
       const kindByCode: Readonly<Record<string, keyof typeof modifiers>> = {

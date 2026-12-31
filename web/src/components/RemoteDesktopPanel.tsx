@@ -2574,15 +2574,18 @@ function WebRtcRemoteDesktopPanel({
     };
     const onFallbackKeyUp = (event: KeyboardEvent) => {
       if (event.defaultPrevented || !event.code) return;
-      const client = clientRef.current;
-      const result = fallbackTrackerRef.current.consumeKeyUp(event.code, (mod) => {
-        client?.key(mod.code, mod.key, false, false, { control: false, alt: false });
-      });
+      const result = fallbackTrackerRef.current.consumeKeyUp(event.code);
       if (!result) return;
       event.preventDefault();
       event.stopPropagation();
+      const client = clientRef.current;
+      // Release the primary key first so remote keyup preserves the active
+      // chord modifiers, then release any unneeded synthetic modifiers LIFO.
       if (inputEnabledRef.current) {
         onKeyRef.current(event, false, true);
+      }
+      for (const mod of result.modsToRelease) {
+        client?.key(mod.code, mod.key, false, false, { control: false, alt: false });
       }
       if (result.releaseCommandBridge && syntheticCommandControlRef.current) {
         releaseSyntheticCommandControl(false);

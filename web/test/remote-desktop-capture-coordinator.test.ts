@@ -359,7 +359,6 @@ describe('remote-desktop-capture-coordinator', () => {
   it('reconciles fallback synthetic modifiers with remote modifier state across overlapping chords', () => {
     const tracker = createFallbackShortcutTracker();
     const sentDown: string[] = [];
-    const sentUp: string[] = [];
 
     const firstPressed = tracker.pressMissingModifiers(
       [{ code: 'ControlLeft', key: 'Control' }],
@@ -393,10 +392,10 @@ describe('remote-desktop-capture-coordinator', () => {
     });
 
     // Releasing KeyR while KeyQ still needs ControlLeft must keep ControlLeft held.
-    tracker.consumeKeyUp('KeyR', (mod) => sentUp.push(mod.code));
-    expect(sentUp).toEqual([]);
-    // Releasing KeyQ finally releases ControlLeft.
-    tracker.consumeKeyUp('KeyQ', (mod) => sentUp.push(mod.code));
-    expect(sentUp).toEqual(['ControlLeft']);
+    const rUp = tracker.consumeKeyUp('KeyR');
+    expect(rUp?.modsToRelease).toEqual([]);
+    // Releasing KeyQ finally returns ControlLeft to release after KeyQ up.
+    const qUp = tracker.consumeKeyUp('KeyQ');
+    expect(qUp?.modsToRelease).toEqual([{ code: 'ControlLeft', key: 'Control' }]);
   });
 });
