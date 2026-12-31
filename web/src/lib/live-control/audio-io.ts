@@ -13,6 +13,7 @@ export type LivePcmEncoding = 'float32le' | 'int16le';
 export interface LiveAudioCaptureOptions {
   sampleRate?: number;
   encoding?: LivePcmEncoding;
+  shouldSuppressCapture?: () => boolean;
   onChunk: (pcmBase64: string, sampleRate: number) => void;
   onError?: (error: Error) => void;
 }
@@ -109,6 +110,10 @@ export class LiveAudioIo {
   private workletNode: AudioWorkletNode | null = null;
   private activeSources = new Set<AudioBufferSourceNode>();
   private nextPlaybackTime = 0;
+  private hasEnqueuedPlayback = false;
+  private scheduledEndWallMs = 0;
+  private lastPlaybackEndedAtMs = 0;
+  private tailSuppressed = false;
   private muted = false;
   private disposed = false;
 
@@ -118,6 +123,19 @@ export class LiveAudioIo {
 
   isMuted(): boolean {
     return this.muted;
+  }
+
+  /**
+   * Returns true while audio playback buffers are actively playing OR within
+   * `tailMs` after playback completion to prevent speaker echo feedback.
+   * Immediately cleared by `interrupt()`.
+   */
+  isPlaybackActive(tailMs = 350): boolean {
+    if (this.disposed || this.tailSuppressed || !this.hasEnqueuedPlayback) return false;
+    if (this.activeSources.size > 0) return true;
+    const endWallMs = Math.max(this.scheduledEndWallMs, this.lastPlaybackEndedAtMs);
+    if (endWallMs <= 0) return false;
+    return Date.now() < endWallMs + Math.max(0, tailMs);
   }
 
   async startCapture(options: LiveAudioCaptureOptions): Promise<boolean> {
@@ -156,7 +174,7 @@ export class LiveAudioIo {
       this.micSource = source;
 
       const emitSamples = (raw: Float32Array) => {
-        if (this.disposed || this.muted) return;
+        if (this.disposed || this.muted || options.shouldSuppressCapture?.()) return;
         const pcm = resampleFloat32(raw, ctx.sampleRate, targetRate);
         options.onChunk(encodePcmBase64(pcm, encoding), targetRate);
       };
@@ -210,9 +228,16 @@ export class LiveAudioIo {
     node.connect(ctx.destination);
     const startAt = Math.max(ctx.currentTime, this.nextPlaybackTime);
     this.nextPlaybackTime = startAt + buffer.duration;
+    this.hasEnqueuedPlayback = true;
+    this.tailSuppressed = false;
+    const remainingMs = Math.max(0, (this.nextPlaybackTime - ctx.currentTime) * 1_000);
+    this.scheduledEndWallMs = Math.max(this.scheduledEndWallMs, Date.now() + remainingMs);
     this.activeSources.add(node);
     node.addEventListener('ended', () => {
       this.activeSources.delete(node);
+      if (this.activeSources.size === 0 && !this.tailSuppressed) {
+        this.lastPlaybackEndedAtMs = Date.now();
+      }
     });
     node.start(startAt);
   }
@@ -227,6 +252,9 @@ export class LiveAudioIo {
       }
     }
     this.activeSources.clear();
+    this.tailSuppressed = true;
+    this.scheduledEndWallMs = 0;
+    this.lastPlaybackEndedAtMs = 0;
     if (this.playbackCtx) {
       this.nextPlaybackTime = this.playbackCtx.currentTime;
     }

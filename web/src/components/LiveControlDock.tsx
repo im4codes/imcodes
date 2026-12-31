@@ -152,6 +152,16 @@ export function LiveControlDock() {
             {t(state.muted ? 'live_control.unmute' : 'live_control.mute')}
           </button>
 
+          <button
+            type="button"
+            class={`live-control-btn${state.headphoneFullDuplex ? ' is-active' : ''}`}
+            aria-pressed={state.headphoneFullDuplex}
+            title={t('live_control.headphone_mode_hint')}
+            onClick={() => liveControlSessionHub.toggleHeadphoneFullDuplex()}
+          >
+            {t(state.headphoneFullDuplex ? 'live_control.headphone_mode_on' : 'live_control.headphone_mode_off')}
+          </button>
+
           {state.assistantSpeaking && (
             <button
               type="button"

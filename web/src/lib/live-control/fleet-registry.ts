@@ -19,6 +19,7 @@ import type {
   LiveControlFleetOsFilter,
   LiveControlProviderConfig,
   LiveControlProviderType,
+  LiveControlSessionMetrics,
   LiveControlTargetDescriptor,
   LiveControlTargetHighlight,
   LiveControlViewMode,
@@ -105,6 +106,7 @@ export interface LiveControlUiState {
   viewMode: LiveControlViewMode;
   focusedTargetId: string | null;
   muted: boolean;
+  headphoneFullDuplex: boolean;
   assistantSpeaking: boolean;
   localScreenActive: boolean;
   localScreenDenied: boolean;
@@ -120,6 +122,7 @@ export interface LiveControlUiState {
   profiles: LiveControlProviderConfig[];
   transcript: LiveControlTranscriptEntry[];
   actionLog: LiveControlActionLogEntry[];
+  lastMetrics: LiveControlSessionMetrics | null;
   lastError: string | null;
   lastFallbackReason: string | null;
   targetsVersion: number;
@@ -154,6 +157,7 @@ const DEFAULT_CAROUSEL_INTERVAL_MS = 3_000;
 const LOCAL_NODE_PREF_KEY = 'imcodes.liveControl.manualLocalNodeId';
 const CONFIRM_BROADCAST_PREF_KEY = 'imcodes.liveControl.confirmFleetBroadcast';
 const CAROUSEL_INTERVAL_PREF_KEY = 'imcodes.liveControl.carouselIntervalMs';
+const HEADPHONE_FULL_DUPLEX_PREF_KEY = 'imcodes.liveControl.headphoneFullDuplex';
 
 type Listener = () => void;
 type ResetHandler = () => void;
@@ -193,6 +197,10 @@ function readInitialConfirmBroadcast(): boolean {
   return stored === null ? true : stored !== 'false';
 }
 
+function readInitialHeadphoneFullDuplex(): boolean {
+  return readStorage(HEADPHONE_FULL_DUPLEX_PREF_KEY) === 'true';
+}
+
 function readInitialCarouselInterval(): number {
   const stored = Number(readStorage(CAROUSEL_INTERVAL_PREF_KEY));
   if (Number.isFinite(stored) && stored >= 1_000 && stored <= 30_000) return Math.round(stored);
@@ -214,6 +222,7 @@ function createInitialUiState(): LiveControlUiState {
     viewMode: 'single',
     focusedTargetId: null,
     muted: false,
+    headphoneFullDuplex: readInitialHeadphoneFullDuplex(),
     assistantSpeaking: false,
     localScreenActive: false,
     localScreenDenied: false,
@@ -229,6 +238,7 @@ function createInitialUiState(): LiveControlUiState {
     profiles: [],
     transcript: [],
     actionLog: [],
+    lastMetrics: null,
     lastError: null,
     lastFallbackReason: null,
     targetsVersion: 0,
@@ -501,6 +511,11 @@ class LiveControlFleetRegistry {
     this.patchState({ confirmFleetBroadcast: enabled });
   }
 
+  setHeadphoneFullDuplex(enabled: boolean): void {
+    writeStorage(HEADPHONE_FULL_DUPLEX_PREF_KEY, String(enabled));
+    this.patchState({ headphoneFullDuplex: enabled });
+  }
+
   setCarouselIntervalMs(ms: number): void {
     const clamped = Math.max(1_000, Math.min(30_000, Math.round(ms)));
     writeStorage(CAROUSEL_INTERVAL_PREF_KEY, String(clamped));
@@ -623,6 +638,18 @@ class LiveControlFleetRegistry {
     const all = this.getAllRegisteredTargets();
     const nameExact = all.find((item) => item.displayName.trim().toLowerCase() === lower);
     if (nameExact) return nameExact;
+    // Fuzzy slot prefix emitted by realtime models (e.g. "#1 m3-mac (online)").
+    // Runs only after exact ID/name matches so real names starting with "#N" still win.
+    const fuzzySlotMatch = trimmed.match(/^#(\d+)(?:\s+.*)?$/);
+    if (fuzzySlotMatch) {
+      const slotNum = Number(fuzzySlotMatch[1]);
+      if (slotNum === 0) return this.getLocalTarget() ?? undefined;
+      for (const item of this.wallTargets.values()) {
+        if (item.slot === slotNum) return item;
+      }
+      // Explicit #slot syntax with no matching slot must fail closed instead of substring-matching trailing words.
+      return undefined;
+    }
     return all.find((item) => item.displayName.toLowerCase().includes(lower));
   }
 
@@ -771,9 +798,18 @@ class LiveControlFleetRegistry {
   }
 
   appendTranscript(role: LiveControlTranscriptEntry['role'], text: string, final: boolean): void {
-    if (!text && final) return;
     const current = this.uiState.transcript;
     const last = current[current.length - 1];
+    if (!text && final) {
+      if (last && last.role === role && !last.final) {
+        const next = [
+          ...current.slice(0, -1),
+          { ...last, final: true, timestamp: Date.now() },
+        ];
+        this.patchState({ transcript: next });
+      }
+      return;
+    }
     let next: LiveControlTranscriptEntry[];
     if (last && last.role === role && !last.final) {
       next = [

@@ -401,4 +401,123 @@ describe('LiveControlActionExecutor', () => {
     expect(liveControlFleetRegistry.getState().actionLog).toHaveLength(0);
     expect(liveControlFleetRegistry.getTargetHighlightState('host-win').highlight).toBe('acting');
   });
+
+  it('supports fuzzy #N target labels while keeping exact matches primary and rejecting invalid #99 foo', () => {
+    expect(liveControlFleetRegistry.getRegisteredTarget('#1 m3-mac (online)')?.hostKey).toBe('host-win');
+    expect(liveControlFleetRegistry.getRegisteredTarget('#2 Mac Mini (online)')?.hostKey).toBe('host-mac');
+    expect(liveControlFleetRegistry.getRegisteredTarget('#99 Win10')).toBeUndefined();
+
+    // Exact machine display name starting with "#1" must beat slot #1 fuzzy prefix.
+    cleanups.push(liveControlFleetRegistry.registerWallTarget({
+      hostKey: 'host-custom',
+      serverId: 'srv-custom',
+      displayName: '#1 Custom',
+      online: true,
+      canView: true,
+      canExecute: true,
+      slot: 7,
+    }));
+    expect(liveControlFleetRegistry.getRegisteredTarget('#1 Custom')?.hostKey).toBe('host-custom');
+    expect(liveControlFleetRegistry.getRegisteredTarget('#1 other-label')?.hostKey).toBe('host-win');
+  });
+
+  it('supports inspect_screen(include_ui_tree) and UI-tree clicking while enforcing wall_grid and fail-closed guards', async () => {
+    const axContent = [
+      {
+        type: 'text',
+        text: 'Snapshot: snap_1\n[12] AXButton "Save" (x=100, y=200, w=80, h=40)\n[13] AXTextField "Search" (x=300, y=50, w=200, h=30)',
+      },
+    ];
+    invokeMock.mockImplementation(async (_target, payload) => {
+      if (payload.tool === 'accessibility_tree') {
+        return {
+          protocol: 'imcodes.computer_use.http.v1',
+          version: 1,
+          outcome: 'completed',
+          result: { correlationId: 'ax', ok: true, tool: 'accessibility_tree', content: axContent, durationMs: 5 },
+        };
+      }
+      return okEnvelope(payload.tool);
+    });
+
+    await executor.executeTool(LIVE_CONTROL_TOOLS.SWITCH_VIEW, { mode: 'single', target: '#1' });
+    const inspected = await executor.executeTool(LIVE_CONTROL_TOOLS.INSPECT_SCREEN, {
+      target: '#1',
+      include_image: false,
+      include_ui_tree: true,
+    }) as { ok: boolean; uiTree?: { ok: boolean; elements?: Array<{ element_id: string; name: string }> } };
+    expect(inspected.ok).toBe(true);
+    expect(inspected.uiTree?.ok).toBe(true);
+    expect(inspected.uiTree?.elements).toEqual([
+      expect.objectContaining({ element_id: '12', role: 'AXButton', name: 'Save', bounds: { x: 100, y: 200, width: 80, height: 40 } }),
+      expect.objectContaining({ element_id: '13', role: 'AXTextField', name: 'Search' }),
+    ]);
+
+    // Click by target_text dispatches exact physical center (140, 220) without double-normalizing.
+    const clickedText = await executor.executeTool(LIVE_CONTROL_TOOLS.OPERATE_MACHINE, {
+      target: '#1',
+      action: 'click',
+      target_text: 'Save',
+    }) as { ok: boolean };
+    expect(clickedText.ok).toBe(true);
+    expect(invokeMock).toHaveBeenLastCalledWith(
+      'srv-win',
+      { tool: 'click', arguments: { x: 140, y: 220, screen: true } },
+      expect.anything(),
+    );
+
+    // Click by element_id works too.
+    const clickedId = await executor.executeTool(LIVE_CONTROL_TOOLS.OPERATE_MACHINE, {
+      target: '#1',
+      action: 'click',
+      element_id: '13',
+    }) as { ok: boolean };
+    expect(clickedId.ok).toBe(true);
+    expect(invokeMock).toHaveBeenLastCalledWith(
+      'srv-win',
+      { tool: 'click', arguments: { x: 400, y: 65, screen: true } },
+      expect.anything(),
+    );
+
+    // Missing element fails closed (never clicks 0,0).
+    invokeMock.mockClear();
+    const missing = await executor.executeTool(LIVE_CONTROL_TOOLS.OPERATE_MACHINE, {
+      target: '#1',
+      action: 'click',
+      target_text: 'DoesNotExist',
+    }) as { ok: boolean; error: string };
+    expect(missing.ok).toBe(false);
+    expect(missing.error).toBe('ui_element_not_found');
+    expect(invokeMock).toHaveBeenCalledTimes(1); // Only accessibility_tree, never click!
+
+    // wall_grid MUST block target_text / element_id / use_ui_tree clicks.
+    await executor.executeTool(LIVE_CONTROL_TOOLS.SWITCH_VIEW, { mode: 'wall_grid' });
+    invokeMock.mockClear();
+    for (const extra of [{ target_text: 'Save' }, { element_id: '12' }, { use_ui_tree: true }]) {
+      const blocked = await executor.executeTool(LIVE_CONTROL_TOOLS.OPERATE_MACHINE, {
+        target: '#1',
+        action: 'click',
+        ...extra,
+      }) as { ok: boolean; error: string };
+      expect(blocked.ok).toBe(false);
+      expect(blocked.error).toBe('wall_grid_coordinates_forbidden');
+    }
+    expect(invokeMock).not.toHaveBeenCalled();
+
+    // Empty tree fails closed.
+    await executor.executeTool(LIVE_CONTROL_TOOLS.SWITCH_VIEW, { mode: 'single', target: '#1' });
+    invokeMock.mockResolvedValueOnce({
+      protocol: 'imcodes.computer_use.http.v1',
+      version: 1,
+      outcome: 'completed',
+      result: { correlationId: 'ax-empty', ok: true, tool: 'accessibility_tree', content: [], durationMs: 2 },
+    });
+    const emptyRes = await executor.executeTool(LIVE_CONTROL_TOOLS.OPERATE_MACHINE, {
+      target: '#1',
+      action: 'click',
+      target_text: 'Save',
+    }) as { ok: boolean; error: string };
+    expect(emptyRes.ok).toBe(false);
+    expect(emptyRes.error).toBe('ui_tree_empty');
+  });
 });

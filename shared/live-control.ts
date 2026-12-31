@@ -71,6 +71,9 @@ export const LIVE_CONTROL_TOOLS = Object.freeze({
   OPERATE_MACHINE: 'operate_machine',
   OPERATE_FLEET: 'operate_fleet',
   STOP_ACTIONS: 'stop_actions',
+  DISPATCH_TO_BRAIN: 'dispatch_to_brain',
+  QUERY_TASK_STATUS: 'query_task_status',
+  STOP_TASK: 'stop_task',
 } as const);
 export type LiveControlToolName = (typeof LIVE_CONTROL_TOOLS)[keyof typeof LIVE_CONTROL_TOOLS];
 export const LIVE_CONTROL_TOOL_LIST: readonly LiveControlToolName[] = Object.values(LIVE_CONTROL_TOOLS);
@@ -169,19 +172,23 @@ export function buildLiveControlToolSchemas(): LiveControlToolSchema[] {
     },
     {
       name: LIVE_CONTROL_TOOLS.INSPECT_SCREEN,
-      description: 'Inspect the current screen state (and optionally a high-resolution image) of a target machine.',
+      description: 'Inspect the current screen state (and optionally a high-resolution image or accessibility tree) of a target machine.',
       parameters: {
         type: 'object',
         additionalProperties: false,
         properties: {
           target: targetProp,
           include_image: { type: 'boolean' },
+          include_ui_tree: {
+            type: 'boolean',
+            description: 'When true, also return compact accessibility tree elements for precise targeting.',
+          },
         },
       },
     },
     {
       name: LIVE_CONTROL_TOOLS.OPERATE_MACHINE,
-      description: 'Execute a single computer-control action on one machine using normalized [0, 1000] coordinates.',
+      description: 'Execute a single computer-control action on one machine using normalized [0, 1000] coordinates or accessibility tree element targeting.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -189,24 +196,32 @@ export function buildLiveControlToolSchemas(): LiveControlToolSchema[] {
         properties: {
           target: targetProp,
           ...actionFields,
+          target_text: {
+            type: 'string',
+            description: 'Optional visible UI element label/text to resolve via accessibility tree before pointer action.',
+          },
+          element_id: {
+            type: 'string',
+            description: 'Optional UI element id/index returned by inspect_screen(include_ui_tree=true).',
+          },
+          use_ui_tree: {
+            type: 'boolean',
+            description: 'When true, resolve the pointer target through the accessibility tree before acting.',
+          },
         },
       },
     },
     {
       name: LIVE_CONTROL_TOOLS.OPERATE_FLEET,
-      description: 'Execute a single action or batch_steps across multiple machines selected by all, selector array, or OS filter.',
+      description: 'Execute a single action or batch_steps across multiple machines selected by all, selector array, or OS filter. Supply either action or batch_steps (not both).',
       parameters: {
         type: 'object',
         additionalProperties: false,
         required: ['targets'],
-        oneOf: [
-          { required: ['action'], not: { required: ['batch_steps'] } },
-          { required: ['batch_steps'], not: { required: ['action'] } },
-        ],
         properties: {
           targets: {
             oneOf: [
-              { const: 'all' },
+              { type: 'string', enum: ['all'] },
               { type: 'array', minItems: 1, items: { type: 'string' } },
               {
                 type: 'object',
@@ -243,6 +258,65 @@ export function buildLiveControlToolSchemas(): LiveControlToolSchema[] {
         additionalProperties: false,
         properties: {
           target: targetProp,
+        },
+      },
+    },
+    {
+      name: LIVE_CONTROL_TOOLS.DISPATCH_TO_BRAIN,
+      description: 'Dispatch an asynchronous instruction to the Brain or an authorized coding session and return immediately with a task reference.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['instruction'],
+        properties: {
+          instruction: {
+            type: 'string',
+            description: 'Task instruction to send asynchronously to the target session.',
+          },
+          session_name: {
+            type: 'string',
+            description: 'Optional target session name (defaults to the active session).',
+          },
+          project: {
+            type: 'string',
+            description: 'Optional project name to select a matching session.',
+          },
+        },
+      },
+    },
+    {
+      name: LIVE_CONTROL_TOOLS.QUERY_TASK_STATUS,
+      description: 'Query the live status and latest summary of a Brain task dispatched during this live session.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          task_ref: {
+            type: 'string',
+            description: 'Task reference returned by dispatch_to_brain.',
+          },
+          session_name: {
+            type: 'string',
+            description: 'Session name tracked in this live session whitelist.',
+          },
+        },
+      },
+    },
+    {
+      name: LIVE_CONTROL_TOOLS.STOP_TASK,
+      description: 'Immediately stop a running Brain task tracked in this live session.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          task_ref: {
+            type: 'string',
+            description: 'Task reference returned by dispatch_to_brain.',
+          },
+          session_name: {
+            type: 'string',
+            description: 'Session name tracked in this live session whitelist.',
+          },
         },
       },
     },
@@ -294,6 +368,18 @@ export interface LiveControlActionPayload {
   delta_x?: number;
   delta_y?: number;
   url?: string;
+  target_text?: string;
+  element_id?: string;
+  use_ui_tree?: boolean;
+}
+
+export interface LiveControlSessionMetrics {
+  unitSeq: number;
+  kvCacheLength?: number;
+  wallClockMs?: number;
+  generateMs?: number;
+  reconnectCount?: number;
+  timestamp: number;
 }
 
 export interface LiveControlExecutionResult {
@@ -353,6 +439,7 @@ export interface LiveControlProviderEvents {
   onAudioChunk?: (pcmBase64: string, sampleRate: number) => void;
   onTranscript?: (role: 'user' | 'assistant', text: string, final: boolean) => void;
   onToolCall?: (call: { id: string; name: string; args: Record<string, unknown> }) => void;
+  onMetrics?: (metrics: LiveControlSessionMetrics) => void;
   onError?: (error: Error) => void;
 }
 
@@ -366,6 +453,7 @@ export interface LiveControlProvider {
     executor: LiveControlExecutor;
     tools: LiveControlToolSchema[];
     events?: LiveControlProviderEvents;
+    getContextSummary?: () => string;
   }): Promise<void>;
   sendAudioChunk(pcmBase64: string, sampleRate: number): Promise<void>;
   sendVisionFrame(frame: LiveVisionFrame): Promise<void>;

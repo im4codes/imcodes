@@ -28,6 +28,7 @@ import {
 import { VisionSourceRouter } from './vision-router.js';
 import { LiveControlActionExecutor } from './control-executor.js';
 import { LiveAudioIo } from './audio-io.js';
+import { liveControlBrainBridge } from './brain-bridge.js';
 import { createLiveControlProvider } from './provider-registry.js';
 
 export interface SaveLiveControlConfigOptions {
@@ -54,7 +55,15 @@ export class LiveControlSessionHub {
   constructor() {
     this.executor = new LiveControlActionExecutor({
       visionRouter: this.visionRouter,
+      brainHandlers: {
+        dispatchToBrain: (args) => liveControlBrainBridge.dispatchToBrain(args),
+        queryTaskStatus: (args) => liveControlBrainBridge.queryTaskStatus(args),
+        stopTask: (args) => liveControlBrainBridge.stopTask(args),
+      },
       onPreempt: (target, hostKey) => {
+        this.audioIo?.interrupt();
+        liveControlFleetRegistry.patchState({ assistantSpeaking: false });
+        liveControlBrainBridge.notifyAudioIdle();
         if (this.provider?.sendText) {
           void this.provider.sendText(
             `Human took manual control of ${target?.displayName ?? hostKey}. Stop sending actions to that machine immediately.`,
@@ -108,6 +117,9 @@ export class LiveControlSessionHub {
 
   preemptTarget(hostKey: string): void {
     if (liveControlFleetRegistry.getState().connectionState !== 'connected') return;
+    this.audioIo?.interrupt();
+    liveControlFleetRegistry.patchState({ assistantSpeaking: false });
+    liveControlBrainBridge.notifyAudioIdle();
     this.executor.preemptTarget(hostKey);
   }
 
@@ -196,6 +208,7 @@ export class LiveControlSessionHub {
         this.topologyUnsub = null;
       }
       this.lastTopologyFingerprint = '';
+      liveControlBrainBridge.unbindLiveSession();
       this.visionRouter.stop({ releaseLocalStream: releaseLocal });
       if (this.audioIo) {
         this.audioIo.dispose();
@@ -213,6 +226,7 @@ export class LiveControlSessionHub {
         connectionDetail: detail,
         assistantSpeaking: false,
         pendingFleetConfirmation: null,
+        lastMetrics: null,
         ...(clearTransient ? { transcript: [], actionLog: [], lastFallbackReason: null } : {}),
         ...(errorCode !== null ? { lastError: errorCode } : {}),
       });
@@ -287,12 +301,27 @@ export class LiveControlSessionHub {
         visionSource: this.visionRouter,
         executor: this.executor,
         tools: buildLiveControlToolSchemas(),
+        getContextSummary: () => {
+          const cur = liveControlFleetRegistry.getState();
+          const focused = cur.focusedTargetId
+            ? (liveControlFleetRegistry.getRegisteredTarget(cur.focusedTargetId)?.displayName ?? cur.focusedTargetId)
+            : null;
+          return liveControlBrainBridge.buildReconnectContextSummary(cur.viewMode, focused, cur.transcript);
+        },
         events: {
           onStateChange: (nextState, detail) => {
             if (!isCurrentEpoch()) return;
             if (detail === 'interrupted') {
               this.audioIo?.interrupt();
               liveControlFleetRegistry.patchState({ assistantSpeaking: false });
+              liveControlBrainBridge.notifyAudioIdle();
+              return;
+            }
+            if (detail === 'rolling_reconnected') {
+              liveControlFleetRegistry.patchState({
+                connectionState: 'connected',
+                connectionDetail: profile.name,
+              });
               return;
             }
             if ((nextState === 'disconnected' || nextState === 'error') && this.provider === provider) {
@@ -309,6 +338,10 @@ export class LiveControlSessionHub {
               connectionDetail: detail ?? profile.name,
             });
           },
+          onMetrics: (metrics) => {
+            if (!isCurrentEpoch()) return;
+            liveControlFleetRegistry.patchState({ lastMetrics: metrics });
+          },
           onAudioChunk: (pcmBase64, sampleRate) => {
             if (!isCurrentEpoch()) return;
             liveControlFleetRegistry.patchState({ assistantSpeaking: true });
@@ -319,6 +352,7 @@ export class LiveControlSessionHub {
             liveControlFleetRegistry.appendTranscript(role, text, final);
             if (role === 'assistant' && final) {
               liveControlFleetRegistry.patchState({ assistantSpeaking: false });
+              liveControlBrainBridge.notifyAudioIdle();
             }
           },
           onToolCall: (call) => {
@@ -362,6 +396,17 @@ export class LiveControlSessionHub {
       return;
     }
 
+    liveControlBrainBridge.bindLiveSession({
+      sessionEpoch: myEpoch,
+      isSpeaking: () => liveControlFleetRegistry.getState().assistantSpeaking,
+      isPlaybackActive: () => this.audioIo?.isPlaybackActive(350) ?? false,
+      injectSpokenEvent: async (text) => {
+        if (isCurrentEpoch() && this.provider === provider && provider.sendText) {
+          await provider.sendText(text);
+        }
+      },
+    });
+
     this.sourceChangeUnsub = this.visionRouter.onSourceChange(() => {
       if (isCurrentEpoch() && this.provider === provider) {
         (provider as { invalidateVisionFrame?: () => void }).invalidateVisionFrame?.();
@@ -388,6 +433,11 @@ export class LiveControlSessionHub {
     void audioIo.startCapture({
       sampleRate: captureSampleRate,
       encoding: captureEncoding,
+      shouldSuppressCapture: () => {
+        const cur = liveControlFleetRegistry.getState();
+        if (cur.headphoneFullDuplex) return false;
+        return cur.assistantSpeaking || (this.audioIo?.isPlaybackActive(350) ?? false);
+      },
       onChunk: (pcmBase64, sampleRate) => {
         if (isCurrentEpoch() && this.provider === provider) {
           void provider.sendAudioChunk(pcmBase64, sampleRate).catch(() => {});
@@ -406,9 +456,15 @@ export class LiveControlSessionHub {
     liveControlFleetRegistry.patchState({ muted: next });
   }
 
+  toggleHeadphoneFullDuplex(): void {
+    const next = !liveControlFleetRegistry.getState().headphoneFullDuplex;
+    liveControlFleetRegistry.setHeadphoneFullDuplex(next);
+  }
+
   interruptSpeech(): void {
     this.audioIo?.interrupt();
     liveControlFleetRegistry.patchState({ assistantSpeaking: false });
+    liveControlBrainBridge.notifyAudioIdle();
     void this.provider?.interrupt?.().catch(() => {});
   }
 

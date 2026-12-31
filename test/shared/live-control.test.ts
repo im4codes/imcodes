@@ -39,7 +39,7 @@ describe('shared/live-control contracts and pure helpers', () => {
     expect(LIVE_CONTROL_TARGET_HIGHLIGHT).toEqual(['idle', 'viewing', 'acting']);
   });
 
-  it('defines all 6 unified multi-machine tool schemas with normalized [0, 1000] coordinates', () => {
+  it('defines all 9 flat unified tool schemas strictly compatible with strict function-calling parsers', () => {
     const schemas = buildLiveControlToolSchemas();
     expect(schemas.map((s) => s.name)).toEqual([
       LIVE_CONTROL_TOOLS.LIST_MACHINES,
@@ -48,58 +48,72 @@ describe('shared/live-control contracts and pure helpers', () => {
       LIVE_CONTROL_TOOLS.OPERATE_MACHINE,
       LIVE_CONTROL_TOOLS.OPERATE_FLEET,
       LIVE_CONTROL_TOOLS.STOP_ACTIONS,
+      LIVE_CONTROL_TOOLS.DISPATCH_TO_BRAIN,
+      LIVE_CONTROL_TOOLS.QUERY_TASK_STATUS,
+      LIVE_CONTROL_TOOLS.STOP_TASK,
     ]);
-    expect(LIVE_CONTROL_TOOL_LIST).toHaveLength(6);
+    expect(LIVE_CONTROL_TOOL_LIST).toHaveLength(9);
+
+    const assertStrictSchemaNode = (node: unknown, path: string, isRoot = false): void => {
+      expect(node && typeof node === 'object' && !Array.isArray(node), `${path} must be object`).toBe(true);
+      const rec = node as Record<string, unknown>;
+      expect('const' in rec, `${path} must not use const`).toBe(false);
+      expect('not' in rec, `${path} must not use not`).toBe(false);
+      if (isRoot) {
+        expect('oneOf' in rec, `${path} root must not use oneOf`).toBe(false);
+      }
+      if (Array.isArray(rec.oneOf)) {
+        for (let i = 0; i < rec.oneOf.length; i += 1) {
+          assertStrictSchemaNode(rec.oneOf[i], `${path}.oneOf[${i}]`, false);
+        }
+      } else {
+        expect(typeof rec.type === 'string' && rec.type.length > 0, `${path} must declare type`).toBe(true);
+      }
+      if (rec.properties && typeof rec.properties === 'object' && !Array.isArray(rec.properties)) {
+        for (const [k, v] of Object.entries(rec.properties as Record<string, unknown>)) {
+          assertStrictSchemaNode(v, `${path}.properties.${k}`, false);
+        }
+      }
+      if (rec.items !== undefined) {
+        assertStrictSchemaNode(rec.items, `${path}.items`, false);
+      }
+    };
+
+    for (const schema of schemas) {
+      assertStrictSchemaNode(schema.parameters, schema.name, true);
+    }
+
+    const inspect = schemas.find((s) => s.name === LIVE_CONTROL_TOOLS.INSPECT_SCREEN)!;
+    const inspectProps = (inspect.parameters as { properties: Record<string, { type?: string }> }).properties;
+    expect(inspectProps.include_ui_tree?.type).toBe('boolean');
 
     const operate = schemas.find((s) => s.name === LIVE_CONTROL_TOOLS.OPERATE_MACHINE)!;
-    const props = (operate.parameters as { properties: Record<string, { minimum?: number; maximum?: number; enum?: string[] }> }).properties;
+    const props = (operate.parameters as { properties: Record<string, { type?: string; minimum?: number; maximum?: number; enum?: string[] }> }).properties;
     expect(props.action?.enum).toEqual([...LIVE_CONTROL_ACTIONS]);
     expect(props.x).toMatchObject({ minimum: 0, maximum: 1000 });
     expect(props.y).toMatchObject({ minimum: 0, maximum: 1000 });
     expect(props.end_x).toMatchObject({ minimum: 0, maximum: 1000 });
     expect(props.end_y).toMatchObject({ minimum: 0, maximum: 1000 });
+    expect(props.target_text?.type).toBe('string');
+    expect(props.element_id?.type).toBe('string');
+    expect(props.use_ui_tree?.type).toBe('boolean');
 
     const fleet = schemas.find((s) => s.name === LIVE_CONTROL_TOOLS.OPERATE_FLEET)!;
     const fleetParams = fleet.parameters as {
       required?: string[];
-      oneOf?: Array<{ required?: string[]; not?: { required?: string[] } }>;
       properties: {
         batch_steps?: { minItems?: number };
-        targets?: unknown;
+        targets?: { oneOf?: Array<Record<string, unknown>> };
         confirm_token?: unknown;
       };
     };
     expect(fleetParams.required).toEqual(['targets']);
-    expect(fleetParams.properties.targets).toBeTruthy();
+    expect(fleetParams.properties.targets?.oneOf?.[0]).toEqual({ type: 'string', enum: ['all'] });
     expect(fleetParams.properties.batch_steps?.minItems).toBe(1);
     expect(fleetParams.properties.confirm_token).toBeTruthy();
-    expect(fleetParams.oneOf).toEqual([
-      { required: ['action'], not: { required: ['batch_steps'] } },
-      { required: ['batch_steps'], not: { required: ['action'] } },
-    ]);
 
-    // Causal schema evaluator for the operate_fleet contract:
-    const matchesFleetSchema = (payload: Record<string, unknown>): boolean => {
-      if (!('targets' in payload)) return false;
-      const branches = fleetParams.oneOf ?? [];
-      const matched = branches.filter((branch) => {
-        const hasAllReq = (branch.required ?? []).every((k) => payload[k] !== undefined);
-        const hasNoForbidden = !(branch.not?.required ?? []).some((k) => payload[k] !== undefined);
-        return hasAllReq && hasNoForbidden;
-      });
-      if (matched.length !== 1) return false;
-      if (payload.batch_steps !== undefined) {
-        if (!Array.isArray(payload.batch_steps) || payload.batch_steps.length < (fleetParams.properties.batch_steps?.minItems ?? 1)) {
-          return false;
-        }
-      }
-      return true;
-    };
-    expect(matchesFleetSchema({ targets: 'all' })).toBe(false);
-    expect(matchesFleetSchema({ targets: 'all', action: 'click', batch_steps: [{ action: 'click' }] })).toBe(false);
-    expect(matchesFleetSchema({ targets: 'all', batch_steps: [] })).toBe(false);
-    expect(matchesFleetSchema({ targets: 'all', action: 'click', x: 100, y: 200 })).toBe(true);
-    expect(matchesFleetSchema({ targets: ['local'], batch_steps: [{ action: 'press_key', key: 'Enter' }] })).toBe(true);
+    const dispatch = schemas.find((s) => s.name === LIVE_CONTROL_TOOLS.DISPATCH_TO_BRAIN)!;
+    expect((dispatch.parameters as { required?: string[] }).required).toEqual(['instruction']);
   });
 
   it('converts coordinates bidirectionally across 4K, HiDPI, 1x1, and clamps extreme/non-finite inputs', () => {

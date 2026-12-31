@@ -520,6 +520,7 @@ import { RemoteDesktopWorkspace } from './components/RemoteDesktopWorkspace.js';
 import { RemoteDesktopWall, REMOTE_DESKTOP_WALL_WINDOW_ID } from './components/RemoteDesktopWall.js';
 import { LiveControlHost } from './components/LiveControlHost.js';
 import { liveControlFleetRegistry } from './lib/live-control/fleet-registry.js';
+import { liveControlBrainBridge } from './lib/live-control/brain-bridge.js';
 import { RemoteDesktopGuestAccess } from './components/remote-desktop-guest-lazy.js';
 import { RemoteDesktopConnectionManager, remoteDesktopHostKey } from './remote-desktop-connection-manager.js';
 import { openRemoteDesktopWallWindow } from './remote-desktop-window.js';
@@ -9840,6 +9841,25 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   const activeSessionRef = useRef(activeSession);
   activeSessionRef.current = activeSession;
+  useEffect(() => {
+    liveControlBrainBridge.registerHost({
+      getSessions: () => [
+        ...sessionsRef.current.map((s) => ({ name: s.name, project: s.project, state: s.state, isSub: false, label: s.label ?? undefined })),
+        ...subSessionsRef.current.map((s) => ({ name: s.sessionName, state: s.state, isSub: true, label: s.label ?? undefined })),
+      ],
+      getActiveSessionName: () => activeSessionRef.current,
+      getCurrentServerId: () => selectedServerIdRef.current,
+      sendMessage: (sessionName, text) => Boolean(getCurrentBoundWsRef.current()?.sendSessionMessage(sessionName, text)),
+      stopSession: (sessionName, isSub) => {
+        const ws = getCurrentBoundWsRef.current();
+        if (!ws) return false;
+        if (isSub) ws.subSessionStop(sessionName);
+        ws.sendSessionCommandUrgent('cancel', { sessionName });
+        return true;
+      },
+    });
+    return () => { liveControlBrainBridge.registerHost(null); };
+  }, []);
   const navigableMainSessionsRef = useRef(navigableMainSessions);
   navigableMainSessionsRef.current = navigableMainSessions;
 
@@ -16755,6 +16775,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             setSessions((prev) => markSessionRunningIfNeeded(prev, event.sessionId));
           }
         }
+        if (liveControlBrainBridge.hasTrackedSessions()) {
+          liveControlBrainBridge.ingestTimelineEvent(event, targetServerId);
+        }
         // A repeat of an idle edge already handled (idle after idle with only
         // telemetry between) neither flashes nor alerts nor re-renders the app.
         const idleScopeKey = `${activeAskAccountUserIdRef.current ?? ''}\0${buildPaneSessionKey(targetServerId, event.sessionId, activeRelayOriginForSocket)}`;
@@ -17185,6 +17208,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (msg.type === 'session.idle') {
         const sessionName = msg.session as string;
         if (!sessionName) return;
+        if (liveControlBrainBridge.hasTrackedSessions()) {
+          liveControlBrainBridge.ingestSessionEvent({ type: 'idle', sessionName, serverId: targetServerId, project: msg.project });
+        }
         watchProjectionStore.onSessionIdle(
           sessionName,
           undefined,

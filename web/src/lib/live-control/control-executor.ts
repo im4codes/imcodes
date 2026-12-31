@@ -28,14 +28,30 @@ import {
   type LiveControlToolName,
   type LiveControlViewMode,
 } from '@shared/live-control.js';
-import type { ComputerUseHttpEnvelope, ComputerUseToolName } from '@shared/computer-use.js';
+import {
+  COMPUTER_USE_ACCESSIBILITY_TREE_TOOL,
+  type ComputerUseHttpEnvelope,
+  type ComputerUseToolName,
+} from '@shared/computer-use.js';
 import { invokeLiveControlComputerUse } from '../../api/live-control.js';
 import {
   liveControlFleetRegistry,
   type FrozenFleetTarget,
   type RegisteredLiveTarget,
 } from './fleet-registry.js';
+import {
+  compactUiTreeElements,
+  findUiTreeElement,
+  parseAccessibilityTreeContent,
+  uiTreeElementCenter,
+} from './ui-tree.js';
 import type { VisionSourceRouter } from './vision-router.js';
+
+export interface LiveControlBrainToolHandlers {
+  dispatchToBrain: (args: Record<string, unknown>) => Record<string, unknown>;
+  queryTaskStatus: (args: Record<string, unknown>) => Record<string, unknown>;
+  stopTask: (args: Record<string, unknown>) => Record<string, unknown>;
+}
 
 export interface LiveControlExecutorOptions {
   visionRouter: VisionSourceRouter;
@@ -46,6 +62,7 @@ export interface LiveControlExecutorOptions {
     signalOrOptions?: AbortSignal | { signal?: AbortSignal; accountUserId?: string | null },
   ) => Promise<ComputerUseHttpEnvelope>;
   onPreempt?: (target: RegisteredLiveTarget | null, hostKey: string) => void;
+  brainHandlers?: LiveControlBrainToolHandlers;
 }
 
 interface CancelScope {
@@ -86,8 +103,15 @@ function randomConfirmToken(): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
+function payloadRequestsUiTree(payload: LiveControlActionPayload): boolean {
+  if (typeof payload.target_text === 'string' && payload.target_text.trim().length > 0) return true;
+  if (typeof payload.element_id === 'string' && payload.element_id.trim().length > 0) return true;
+  return payload.use_ui_tree === true;
+}
+
 function actionUsesCoordinates(payload: LiveControlActionPayload): boolean {
   if (POINTER_COORD_ACTIONS.has(payload.action)) return true;
+  if (payloadRequestsUiTree(payload)) return true;
   if (payload.action === 'scroll' && (typeof payload.x === 'number' || typeof payload.y === 'number')) {
     return true;
   }
@@ -106,7 +130,10 @@ function actionI18nParams(payload: LiveControlActionPayload): Record<string, str
     case 'click':
     case 'double_click':
     case 'right_click':
-      return { actionKind: payload.action, detail: `${payload.x ?? '?'}, ${payload.y ?? '?'}` };
+      return {
+        actionKind: payload.action,
+        detail: payload.target_text || payload.element_id || `${payload.x ?? '?'}, ${payload.y ?? '?'}`,
+      };
     case 'drag':
       return {
         actionKind: 'drag',
@@ -275,6 +302,7 @@ export class LiveControlActionExecutor implements LiveControlExecutor {
   private readonly fleetConcurrency: number;
   private readonly invokeComputerUseFn: NonNullable<LiveControlExecutorOptions['invokeComputerUse']>;
   private readonly onPreempt?: LiveControlExecutorOptions['onPreempt'];
+  private readonly brainHandlers?: LiveControlBrainToolHandlers;
   private readonly inflightControllers = new Map<string, Set<AbortController>>();
   private readonly activeJobControllers = new Set<AbortController>();
   private readonly targetCancelEpochs = new Map<string, number>();
@@ -285,6 +313,7 @@ export class LiveControlActionExecutor implements LiveControlExecutor {
     this.fleetConcurrency = Math.max(1, options.fleetConcurrency ?? DEFAULT_FLEET_CONCURRENCY);
     this.invokeComputerUseFn = options.invokeComputerUse ?? invokeLiveControlComputerUse;
     this.onPreempt = options.onPreempt;
+    this.brainHandlers = options.brainHandlers;
   }
 
   private getTargetEpoch(hostKey: string): number {
@@ -462,6 +491,53 @@ export class LiveControlActionExecutor implements LiveControlExecutor {
     return [];
   }
 
+  private async resolveUiTreeAction(
+    target: RegisteredLiveTarget,
+    payload: LiveControlActionPayload & { action: 'click' | 'double_click' | 'right_click' | 'scroll' },
+    signal: AbortSignal,
+  ): Promise<{ tool: ComputerUseToolName; args: Record<string, unknown> } | { error: string }> {
+    const rcuTargetId = target.serverId || target.nodeId || target.hostKey;
+    const treeEnv = await this.invokeComputerUseFn(
+      rcuTargetId,
+      { tool: COMPUTER_USE_ACCESSIBILITY_TREE_TOOL, arguments: { maxNodes: 200 } },
+      { signal, accountUserId: target.accountUserId },
+    );
+    if (treeEnv.outcome !== 'completed' || treeEnv.result?.ok !== true) {
+      return { error: treeEnv.result?.error || treeEnv.reason || 'ui_tree_unavailable' };
+    }
+    const elements = parseAccessibilityTreeContent(treeEnv.result.content ?? []);
+    if (elements.length === 0) {
+      return { error: 'ui_tree_empty' };
+    }
+    const matched = findUiTreeElement(elements, {
+      elementId: payload.element_id,
+      targetText: payload.target_text,
+    });
+    if (!matched) {
+      return { error: 'ui_element_not_found' };
+    }
+    const center = uiTreeElementCenter(matched);
+    if (!center) {
+      return { error: 'ui_element_missing_bounds' };
+    }
+    if (payload.action === 'scroll') {
+      return {
+        tool: 'scroll',
+        args: {
+          x: center.x,
+          y: center.y,
+          screen: true,
+          delta_x: typeof payload.delta_x === 'number' && Number.isFinite(payload.delta_x) ? payload.delta_x : 0,
+          delta_y: typeof payload.delta_y === 'number' && Number.isFinite(payload.delta_y) ? payload.delta_y : 0,
+        },
+      };
+    }
+    return {
+      tool: payload.action,
+      args: { x: center.x, y: center.y, screen: true },
+    };
+  }
+
   private async dispatchSingleAction(
     target: RegisteredLiveTarget,
     payload: LiveControlActionPayload,
@@ -479,6 +555,59 @@ export class LiveControlActionExecutor implements LiveControlExecutor {
     }
     if (!target.canExecute) {
       return { ok: false, targetId: target.hostKey, error: 'execute_not_permitted', durationMs: 0 };
+    }
+
+    if (
+      payloadRequestsUiTree(payload)
+      && (payload.action === 'click' || payload.action === 'double_click' || payload.action === 'right_click' || payload.action === 'scroll')
+    ) {
+      const uiPayload = payload as LiveControlActionPayload & { action: 'click' | 'double_click' | 'right_click' | 'scroll' };
+      const controller = this.registerController(target.hostKey);
+      liveControlFleetRegistry.setTargetHighlight(target.hostKey, 'acting');
+      try {
+        const mappedUi = await this.resolveUiTreeAction(target, uiPayload, controller.signal);
+        if (controller.signal.aborted || this.isCancelled(scope, target.hostKey)) {
+          return { ok: false, targetId: target.hostKey, error: 'aborted', durationMs: Date.now() - started };
+        }
+        if ('error' in mappedUi) {
+          return { ok: false, targetId: target.hostKey, error: mappedUi.error, durationMs: Date.now() - started };
+        }
+        if (!isViewAllowedForPayloads([payload])) {
+          return { ok: false, targetId: target.hostKey, error: 'wall_grid_coordinates_forbidden', durationMs: Date.now() - started };
+        }
+        const rcuTargetId = target.serverId || target.nodeId || target.hostKey;
+        const env = await this.invokeComputerUseFn(
+          rcuTargetId,
+          { tool: mappedUi.tool, arguments: mappedUi.args },
+          { signal: controller.signal, accountUserId: target.accountUserId },
+        );
+        if (env.outcome === 'completed' && env.result?.ok === true) {
+          return { ok: true, targetId: target.hostKey, durationMs: Date.now() - started };
+        }
+        return {
+          ok: false,
+          targetId: target.hostKey,
+          error: env.result?.error || env.reason || env.outcome,
+          durationMs: Date.now() - started,
+        };
+      } catch (err) {
+        if (controller.signal.aborted || this.isCancelled(scope, target.hostKey)) {
+          return { ok: false, targetId: target.hostKey, error: 'aborted', durationMs: Date.now() - started };
+        }
+        return {
+          ok: false,
+          targetId: target.hostKey,
+          error: err instanceof Error ? err.message : 'execution_failed',
+          durationMs: Date.now() - started,
+        };
+      } finally {
+        this.unregisterController(target.hostKey, controller);
+        if (!this.isCancelled(scope, target.hostKey)) {
+          const isFocused = liveControlFleetRegistry.getState().focusedTargetId === target.hostKey
+            && liveControlFleetRegistry.getState().viewMode !== 'wall_grid';
+          liveControlFleetRegistry.setTargetHighlight(target.hostKey, isFocused ? 'viewing' : 'idle');
+        }
+      }
     }
 
     const physicalSize = this.visionRouter.getPhysicalDimensions(target.hostKey);
@@ -840,6 +969,7 @@ export class LiveControlActionExecutor implements LiveControlExecutor {
       case LIVE_CONTROL_TOOLS.INSPECT_SCREEN: {
         const targetRef = typeof args.target === 'string' ? args.target : undefined;
         const includeImage = args.include_image !== false;
+        const includeUiTree = args.include_ui_tree === true;
         const frame = await this.visionRouter.captureFrame(targetRef, { maxWidth: 1_280, quality: 0.8 });
         if (!frame) {
           return { ok: false, error: 'screen_unavailable' };
@@ -847,6 +977,30 @@ export class LiveControlActionExecutor implements LiveControlExecutor {
         const physical = frame.targetId !== 'wall_grid'
           ? this.visionRouter.getPhysicalDimensions(frame.targetId)
           : null;
+        let uiTree: { ok: boolean; elements?: unknown[]; error?: string } | undefined;
+        if (includeUiTree && frame.targetId !== 'wall_grid') {
+          const target = this.resolveSingleTarget(targetRef ?? frame.targetId);
+          if (!target) {
+            uiTree = { ok: false, error: 'target_not_found' };
+          } else {
+            try {
+              const rcuTargetId = target.serverId || target.nodeId || target.hostKey;
+              const treeEnv = await this.invokeComputerUseFn(
+                rcuTargetId,
+                { tool: COMPUTER_USE_ACCESSIBILITY_TREE_TOOL, arguments: { maxNodes: 200 } },
+                { accountUserId: target.accountUserId },
+              );
+              if (treeEnv.outcome === 'completed' && treeEnv.result?.ok === true) {
+                const parsed = parseAccessibilityTreeContent(treeEnv.result.content ?? []);
+                uiTree = { ok: true, elements: compactUiTreeElements(parsed) };
+              } else {
+                uiTree = { ok: false, error: treeEnv.result?.error || treeEnv.reason || 'ui_tree_unavailable' };
+              }
+            } catch (err) {
+              uiTree = { ok: false, error: err instanceof Error ? err.message : 'ui_tree_unavailable' };
+            }
+          }
+        }
         return {
           ok: true,
           targetId: frame.targetId,
@@ -855,6 +1009,7 @@ export class LiveControlActionExecutor implements LiveControlExecutor {
           ...(physical ? { physicalWidth: physical.width, physicalHeight: physical.height } : {}),
           capturedAt: frame.capturedAt,
           ...(includeImage ? { image: frame } : {}),
+          ...(uiTree ? { uiTree } : {}),
         };
       }
       case LIVE_CONTROL_TOOLS.OPERATE_MACHINE: {
@@ -903,6 +1058,42 @@ export class LiveControlActionExecutor implements LiveControlExecutor {
         const targetId = typeof args.target === 'string' && args.target.trim() ? args.target.trim() : undefined;
         await this.stopActions(targetId);
         return { ok: true, stopped: targetId ?? 'all' };
+      }
+      case LIVE_CONTROL_TOOLS.DISPATCH_TO_BRAIN: {
+        if (!this.brainHandlers) return { ok: false, error: 'brain_bridge_unavailable' };
+        const res = this.brainHandlers.dispatchToBrain(args);
+        liveControlFleetRegistry.appendActionLog({
+          tool,
+          summaryKey: res.ok ? 'live_control.log_brain_dispatch' : 'live_control.log_action_fail',
+          summaryParams: {
+            target: String(res.sessionName ?? ''),
+            error: String(res.error ?? ''),
+            actionKind: 'dispatch_to_brain',
+            detail: String(res.taskRef ?? ''),
+          },
+          ok: res.ok === true,
+        });
+        return res;
+      }
+      case LIVE_CONTROL_TOOLS.QUERY_TASK_STATUS: {
+        if (!this.brainHandlers) return { ok: false, error: 'brain_bridge_unavailable' };
+        return this.brainHandlers.queryTaskStatus(args);
+      }
+      case LIVE_CONTROL_TOOLS.STOP_TASK: {
+        if (!this.brainHandlers) return { ok: false, error: 'brain_bridge_unavailable' };
+        const res = this.brainHandlers.stopTask(args);
+        liveControlFleetRegistry.appendActionLog({
+          tool,
+          summaryKey: res.ok ? 'live_control.log_brain_stop' : 'live_control.log_action_fail',
+          summaryParams: {
+            target: String(res.sessionName ?? ''),
+            error: String(res.error ?? ''),
+            actionKind: 'stop_task',
+            detail: String(res.taskRef ?? ''),
+          },
+          ok: res.ok === true,
+        });
+        return res;
       }
     }
   }

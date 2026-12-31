@@ -20,6 +20,7 @@ import type {
   LiveControlProvider,
   LiveControlProviderConfig,
   LiveControlProviderEvents,
+  LiveControlSessionMetrics,
   LiveControlToolSchema,
   LiveVisionFrame,
   LiveVisionSource,
@@ -27,6 +28,16 @@ import type {
 
 export interface MiniCpmOProviderOptions {
   createWebSocket?: (url: string, protocols?: string | string[]) => WebSocket;
+}
+
+interface MiniCpmOConnectOptions {
+  config: LiveControlProviderConfig;
+  apiKey?: string;
+  visionSource: LiveVisionSource;
+  executor: LiveControlExecutor;
+  tools: LiveControlToolSchema[];
+  events?: LiveControlProviderEvents;
+  getContextSummary?: () => string;
 }
 
 const DEFAULT_SYSTEM_PROMPT = [
@@ -40,6 +51,11 @@ const UNIT_AUDIO_SAMPLES = 16_000; // 1.0s unit @ 16kHz float32le
 const MAX_BUFFERED_AUDIO_SAMPLES = UNIT_AUDIO_SAMPLES * 2; // Bounded 2s cap — drop oldest
 const UNIT_TICK_MS = 1_000;
 const MAX_FRAME_AGE_MS = 4_000; // Stale frames revert to valid black placeholder JPEG
+const DEFAULT_ROLL_KV_THRESHOLD = 5_500;
+const DEFAULT_ROLL_UNIT_THRESHOLD = 130;
+const DEFAULT_MAX_ROLLING_RETRIES = 3;
+const DEFAULT_ROLLING_BACKOFF_MS = 500;
+const MAX_ROLLING_BACKOFF_MS = 10_000;
 
 // Valid 16x16 black JPEG placeholder (631 bytes, verified decodable by Pillow & ffmpeg).
 const PLACEHOLDER_BLACK_JPEG_BASE64 =
@@ -65,6 +81,52 @@ function parseJsonSafe(raw: unknown): Record<string, unknown> | null {
   } catch {
     return null;
   }
+}
+
+function extractStepsText(steps: unknown, allowedKinds: ReadonlySet<string>): string {
+  if (!Array.isArray(steps)) return '';
+  let out = '';
+  for (const item of steps) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const kind = typeof rec.kind === 'string' ? rec.kind : '';
+    if (kind && !allowedKinds.has(kind)) continue;
+    if (typeof rec.text === 'string' && rec.text.length > 0) {
+      out += rec.text;
+    } else if (typeof rec.delta === 'string' && rec.delta.length > 0) {
+      out += rec.delta;
+    }
+  }
+  return out;
+}
+
+const SPOKEN_STEP_KINDS = new Set(['text']);
+const TOOL_STEP_KINDS = new Set(['text', 'arguments', 'function_call']);
+
+function formatErrorValue(err: unknown, fallbackMessage?: unknown): string {
+  if (typeof err === 'object' && err !== null && !Array.isArray(err)) {
+    const rec = err as Record<string, unknown>;
+    const parts: string[] = [];
+    if (typeof rec.code === 'string' && rec.code.trim()) parts.push(rec.code.trim());
+    if (typeof rec.type === 'string' && rec.type.trim() && rec.type.trim() !== rec.code) {
+      parts.push(rec.type.trim());
+    }
+    if (typeof rec.message === 'string' && rec.message.trim()) parts.push(rec.message.trim());
+    if (parts.length > 0) return parts.join(': ');
+  }
+  if (typeof fallbackMessage === 'string' && fallbackMessage.trim()) return fallbackMessage.trim();
+  if (typeof err === 'string' && err.trim()) return err.trim();
+  return 'minicpm_o_error';
+}
+
+function readPositiveNumber(extra: Record<string, unknown> | null | undefined, key: string, fallback: number): number {
+  const val = extra?.[key];
+  return typeof val === 'number' && Number.isFinite(val) && val > 0 ? val : fallback;
+}
+
+function readNonNegativeNumber(extra: Record<string, unknown> | null | undefined, key: string, fallback: number): number {
+  const val = extra?.[key];
+  return typeof val === 'number' && Number.isFinite(val) && val >= 0 ? val : fallback;
 }
 
 function base64ToFloat32(base64: string): Float32Array {
@@ -96,10 +158,25 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
 
   private readonly createWebSocket: (url: string, protocols?: string | string[]) => WebSocket;
   private ws: WebSocket | null = null;
+  private wsGeneration = 0;
+  private connectOpts: MiniCpmOConnectOptions | null = null;
   private events: LiveControlProviderEvents | undefined;
   private executor: LiveControlExecutor | null = null;
   private connected = false;
   private sessionReady = false;
+  private manuallyDisconnected = false;
+  private assistantSpeaking = false;
+  private rollingInFlight = false;
+  private rollingRetryCount = 0;
+  private rollingReconnectCount = 0;
+  private rollingRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private rollKvThreshold = DEFAULT_ROLL_KV_THRESHOLD;
+  private rollUnitThreshold = DEFAULT_ROLL_UNIT_THRESHOLD;
+  private maxRollingRetries = DEFAULT_MAX_ROLLING_RETRIES;
+  private rollingBackoffMs = DEFAULT_ROLLING_BACKOFF_MS;
+  private lastKvCacheLength = 0;
+  private lastWallClockMs: number | undefined;
+  private lastGenerateMs: number | undefined;
   private activeTools = new Map<string, { name: string; args: string }>();
   private unitSeq = 0;
   private eventSeq = 0;
@@ -129,6 +206,107 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     if (this.unitTimer !== null) {
       clearInterval(this.unitTimer);
       this.unitTimer = null;
+    }
+  }
+
+  private clearRollingTimer(): void {
+    if (this.rollingRetryTimer !== null) {
+      clearTimeout(this.rollingRetryTimer);
+      this.rollingRetryTimer = null;
+    }
+  }
+
+  private emitMetricsSnapshot(): void {
+    const metrics: LiveControlSessionMetrics = {
+      unitSeq: this.unitSeq,
+      ...(this.lastKvCacheLength > 0 ? { kvCacheLength: this.lastKvCacheLength } : {}),
+      ...(this.lastWallClockMs !== undefined ? { wallClockMs: this.lastWallClockMs } : {}),
+      ...(this.lastGenerateMs !== undefined ? { generateMs: this.lastGenerateMs } : {}),
+      reconnectCount: this.rollingReconnectCount,
+      timestamp: Date.now(),
+    };
+    this.events?.onMetrics?.(metrics);
+  }
+
+  private shouldRollReconnect(): boolean {
+    if (!this.sessionReady || this.manuallyDisconnected || this.rollingInFlight) return false;
+    if (this.assistantSpeaking || this.activeTools.size > 0) return false;
+    return this.lastKvCacheLength >= this.rollKvThreshold || this.unitSeq >= this.rollUnitThreshold;
+  }
+
+  private maybeTriggerRollingReconnect(): void {
+    if (!this.shouldRollReconnect()) return;
+    this.scheduleRollingReconnect('threshold');
+  }
+
+  private scheduleRollingReconnect(reason: 'threshold' | 'context_full' | 'retry'): void {
+    if (this.manuallyDisconnected || !this.connectOpts) return;
+    if (this.rollingRetryCount >= this.maxRollingRetries) {
+      this.rollingInFlight = false;
+      this.clearRollingTimer();
+      this.stopUnitClock();
+      this.invalidateVisionFrame();
+      const oldWs = this.ws;
+      this.ws = null;
+      this.wsGeneration += 1;
+      if (oldWs) {
+        try {
+          oldWs.close();
+        } catch {
+          // Ignore close errors.
+        }
+      }
+      this.events?.onStateChange?.('disconnected', 'rolling_reconnect_exhausted');
+      return;
+    }
+
+    this.rollingInFlight = true;
+    this.sessionReady = false;
+    this.connected = false;
+    this.stopUnitClock();
+    this.clearRollingTimer();
+    const attemptIdx = this.rollingRetryCount;
+    this.rollingRetryCount += 1;
+
+    // Bump generation before closing old WS so its close/error/message callbacks are ignored.
+    this.wsGeneration += 1;
+    const oldWs = this.ws;
+    this.ws = null;
+    if (oldWs) {
+      try {
+        oldWs.close();
+      } catch {
+        // Ignore close errors.
+      }
+    }
+
+    const delayMs = reason === 'retry' || attemptIdx > 0
+      ? Math.min(MAX_ROLLING_BACKOFF_MS, this.rollingBackoffMs * (2 ** Math.max(0, attemptIdx - (reason === 'retry' ? 0 : 1))))
+      : 0;
+    const run = () => {
+      if (this.manuallyDisconnected || !this.connectOpts) return;
+      void this.openSocket(this.connectOpts, true)
+        .then(() => {
+          if (this.manuallyDisconnected) return;
+          this.rollingInFlight = false;
+          this.rollingRetryCount = 0;
+          this.rollingReconnectCount += 1;
+          this.emitMetricsSnapshot();
+          this.events?.onStateChange?.('connected', 'rolling_reconnected');
+        })
+        .catch(() => {
+          if (this.manuallyDisconnected) return;
+          this.scheduleRollingReconnect('retry');
+        });
+    };
+
+    if (delayMs <= 0) {
+      run();
+    } else {
+      this.rollingRetryTimer = setTimeout(() => {
+        this.rollingRetryTimer = null;
+        run();
+      }, delayMs);
     }
   }
 
@@ -193,6 +371,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
       input.video_frames = [fresh ? this.latestFrameBase64! : PLACEHOLDER_BLACK_JPEG_BASE64];
     }
     this.sendJson({ type: 'input.append', input });
+    this.maybeTriggerRollingReconnect();
   }
 
   /** Immediately drop cached video frame on view/target switch, rebind, carousel, or share end. */
@@ -237,31 +416,48 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
 
     if (type === 'session.closed') {
       const reason = typeof msg.reason === 'string' ? msg.reason : 'session_closed';
+      if (this.initRejecter) {
+        this.sessionReady = false;
+        this.connected = false;
+        this.stopUnitClock();
+        this.invalidateVisionFrame();
+        const reject = this.initRejecter;
+        this.initResolver = null;
+        this.initRejecter = null;
+        if (!this.rollingInFlight) {
+          this.events?.onStateChange?.('error', reason);
+        }
+        reject(new Error(reason));
+        return;
+      }
+      if (reason === 'context_full' && !this.manuallyDisconnected && this.connectOpts) {
+        this.scheduleRollingReconnect('context_full');
+        return;
+      }
       this.sessionReady = false;
       this.connected = false;
       this.stopUnitClock();
       this.invalidateVisionFrame();
-      if (this.initRejecter) {
-        const reject = this.initRejecter;
-        this.initResolver = null;
-        this.initRejecter = null;
-        this.events?.onStateChange?.('error', reason);
-        reject(new Error(reason));
-      } else {
-        this.events?.onStateChange?.('disconnected', reason);
-      }
+      this.events?.onStateChange?.('disconnected', reason);
       return;
     }
 
     if (type === 'response.spoken.delta') {
-      const delta = typeof msg.delta === 'string'
-        ? msg.delta
-        : (typeof msg.text === 'string' ? msg.text : '');
-      if (delta.length > 0) this.events?.onTranscript?.('assistant', delta, false);
+      const stepsText = extractStepsText(msg.steps, SPOKEN_STEP_KINDS);
+      const delta = stepsText.length > 0
+        ? stepsText
+        : (typeof msg.delta === 'string'
+          ? msg.delta
+          : (typeof msg.text === 'string' ? msg.text : ''));
+      if (delta.length > 0) {
+        this.assistantSpeaking = true;
+        this.events?.onTranscript?.('assistant', delta, false);
+      }
       const audio = typeof msg.audio_base64 === 'string'
         ? msg.audio_base64
         : (typeof msg.audio === 'string' ? msg.audio : '');
       if (audio.length > 0) {
+        this.assistantSpeaking = true;
         const sampleRate = typeof msg.sample_rate === 'number' && msg.sample_rate > 0 ? msg.sample_rate : 24_000;
         this.events?.onAudioChunk?.(audio, sampleRate);
       }
@@ -273,6 +469,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
         ? msg.audio_base64
         : (typeof msg.audio === 'string' ? msg.audio : '');
       if (audio.length > 0) {
+        this.assistantSpeaking = true;
         const sampleRate = typeof msg.sample_rate === 'number' && msg.sample_rate > 0 ? msg.sample_rate : 24_000;
         this.events?.onAudioChunk?.(audio, sampleRate);
       }
@@ -283,10 +480,18 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
       const kind = typeof msg.kind === 'string' ? msg.kind : '';
       if (kind === 'text') {
         const text = typeof msg.delta === 'string' ? msg.delta : (typeof msg.text === 'string' ? msg.text : '');
-        if (text.length > 0) this.events?.onTranscript?.('assistant', text, false);
+        if (text.length > 0) {
+          this.assistantSpeaking = true;
+          this.events?.onTranscript?.('assistant', text, false);
+        }
       } else if (kind === 'audio') {
-        const audio = typeof msg.audio_base64 === 'string' ? msg.audio_base64 : (typeof msg.delta === 'string' ? msg.delta : '');
+        const audio = typeof msg.audio_base64 === 'string'
+          ? msg.audio_base64
+          : (typeof msg.audio === 'string'
+            ? msg.audio
+            : (typeof msg.delta === 'string' ? msg.delta : ''));
         if (audio.length > 0) {
+          this.assistantSpeaking = true;
           const sampleRate = typeof msg.sample_rate === 'number' && msg.sample_rate > 0 ? msg.sample_rate : 24_000;
           this.events?.onAudioChunk?.(audio, sampleRate);
         }
@@ -294,11 +499,38 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
       return;
     }
 
-    if (type === 'response.spoken.done' || type === 'response.unit.committed' || type === 'response.done') {
-      const text = typeof msg.text === 'string' ? msg.text : '';
-      if (type === 'response.spoken.done' || text) {
+    if (type === 'response.spoken.end' || type === 'response.spoken.done' || type === 'response.unit.committed' || type === 'response.done') {
+      const text = type === 'response.spoken.end'
+        ? (typeof msg.full_text === 'string' ? msg.full_text : (typeof msg.text === 'string' ? msg.text : ''))
+        : (typeof msg.text === 'string' ? msg.text : '');
+      if (type === 'response.spoken.end' || type === 'response.spoken.done' || type === 'response.done') {
+        this.assistantSpeaking = false;
+      }
+      if (type === 'response.spoken.end' || type === 'response.spoken.done' || text) {
         this.events?.onTranscript?.('assistant', text, true);
       }
+      this.maybeTriggerRollingReconnect();
+      return;
+    }
+
+    if (type === 'response.unit.metrics') {
+      const metricsObj = (msg.metrics && typeof msg.metrics === 'object' && !Array.isArray(msg.metrics))
+        ? (msg.metrics as Record<string, unknown>)
+        : msg;
+      const kv = metricsObj.kv_cache_length;
+      if (typeof kv === 'number' && Number.isFinite(kv) && kv >= 0) {
+        this.lastKvCacheLength = kv;
+      }
+      const wall = metricsObj.wall_clock_ms;
+      if (typeof wall === 'number' && Number.isFinite(wall) && wall >= 0) {
+        this.lastWallClockMs = wall;
+      }
+      const gen = metricsObj.generate_ms;
+      if (typeof gen === 'number' && Number.isFinite(gen) && gen >= 0) {
+        this.lastGenerateMs = gen;
+      }
+      this.emitMetricsSnapshot();
+      this.maybeTriggerRollingReconnect();
       return;
     }
 
@@ -319,7 +551,10 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     if (type === 'response.tool_call.delta') {
       const callId = String(msg.tool_call_id ?? msg.call_id ?? msg.id ?? '');
       const existing = this.activeTools.get(callId);
-      if (existing) existing.args += String(msg.delta ?? msg.arguments ?? '');
+      if (existing) {
+        const stepsArgs = extractStepsText(msg.steps, TOOL_STEP_KINDS);
+        existing.args += stepsArgs.length > 0 ? stepsArgs : String(msg.delta ?? msg.arguments ?? '');
+      }
       return;
     }
 
@@ -336,6 +571,16 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
       );
       const accumulated = this.activeTools.get(callId);
       this.activeTools.delete(callId);
+
+      // Check error BEFORE emitting a tool call so failed generations never trigger empty calls.
+      const toolError = callObj.error !== undefined ? callObj.error : msg.error;
+      if (toolError !== undefined && toolError !== null && toolError !== '' && toolError !== false) {
+        const errMsg = formatErrorValue(toolError, callObj.message ?? msg.message);
+        this.events?.onError?.(new Error(errMsg));
+        this.maybeTriggerRollingReconnect();
+        return;
+      }
+
       const name = typeof callObj.name === 'string' && callObj.name
         ? callObj.name
         : (accumulated?.name ?? '');
@@ -343,18 +588,19 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
         ? callObj.arguments
         : (accumulated?.args ?? {});
       this.emitResolvedToolCall(callId, name, rawArgs);
+      this.maybeTriggerRollingReconnect();
       return;
     }
 
     if (type === 'response.interrupted') {
+      this.assistantSpeaking = false;
       this.events?.onStateChange?.('connected', 'interrupted');
+      this.maybeTriggerRollingReconnect();
       return;
     }
 
     if (type === 'error') {
-      const errMsg = typeof msg.message === 'string'
-        ? msg.message
-        : (typeof msg.error === 'string' ? msg.error : 'minicpm_o_error');
+      const errMsg = formatErrorValue(msg.error, msg.message);
       const err = new Error(errMsg);
       this.events?.onError?.(err);
       if (this.initRejecter) {
@@ -362,32 +608,35 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
         this.initResolver = null;
         this.initRejecter = null;
         this.stopUnitClock();
-        this.events?.onStateChange?.('error', errMsg);
+        if (!this.rollingInFlight) {
+          this.events?.onStateChange?.('error', errMsg);
+        }
         reject(err);
       }
     }
   }
 
-  async connect(opts: {
-    config: LiveControlProviderConfig;
-    apiKey?: string;
-    visionSource: LiveVisionSource;
-    executor: LiveControlExecutor;
-    tools: LiveControlToolSchema[];
-    events?: LiveControlProviderEvents;
-  }): Promise<void> {
-    this.events = opts.events;
-    this.executor = opts.executor;
+  private async openSocket(opts: MiniCpmOConnectOptions, isRolling: boolean): Promise<void> {
     this.sessionReady = false;
     this.initSent = false;
+    this.assistantSpeaking = false;
+    this.unitSeq = 0;
+    this.lastKvCacheLength = 0;
+    this.lastWallClockMs = undefined;
+    this.lastGenerateMs = undefined;
     this.stopUnitClock();
     this.bufferedAudio = [];
     this.bufferedAudioLen = 0;
-    this.invalidateVisionFrame();
+    if (!isRolling) {
+      this.invalidateVisionFrame();
+    }
     this.activeTools.clear();
-    this.inputMode = opts.config.extraConfig?.inputMode === 'audio' ? 'audio' : 'omni';
-    this.events?.onStateChange?.('connecting');
+    if (!isRolling) {
+      this.events?.onStateChange?.('connecting');
+    }
 
+    this.wsGeneration += 1;
+    const myGen = this.wsGeneration;
     const url = normalizeRealtimeWsUrl(opts.config.endpointUrl);
     await new Promise<void>((resolve, reject) => {
       const ws = this.createWebSocket(url, ['map.realtime']);
@@ -396,16 +645,21 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
       this.initRejecter = reject;
 
       ws.addEventListener('open', () => {
-        if (this.initSent || this.ws !== ws) return;
+        if (myGen !== this.wsGeneration || this.initSent || this.ws !== ws) return;
         this.initSent = true;
         this.connected = true;
+        const segments: Array<{ kind: 'text'; text: string }> = [{ kind: 'text', text: DEFAULT_SYSTEM_PROMPT }];
+        const contextSummary = isRolling ? (opts.getContextSummary?.().trim() ?? '') : '';
+        if (contextSummary) {
+          segments.push({ kind: 'text', text: contextSummary });
+        }
         const payload: Record<string, unknown> = {
           mode: 'full_duplex',
           input_mode: this.inputMode,
           fc_duplex: true,
           generate_audio: true,
           system: {
-            segments: [{ kind: 'text', text: DEFAULT_SYSTEM_PROMPT }],
+            segments,
             tools: opts.tools.map((tool) => ({
               type: 'function',
               function: {
@@ -423,12 +677,12 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
       });
 
       ws.addEventListener('message', (event) => {
-        if (this.ws !== ws) return;
+        if (myGen !== this.wsGeneration || this.ws !== ws) return;
         this.handleMessage((event as MessageEvent).data);
       });
 
       ws.addEventListener('error', () => {
-        if (this.ws !== ws) return;
+        if (myGen !== this.wsGeneration || this.ws !== ws) return;
         const err = new Error('live_control_ws_error');
         this.events?.onError?.(err);
         if (this.initRejecter) {
@@ -436,13 +690,15 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
           this.initResolver = null;
           this.initRejecter = null;
           this.stopUnitClock();
-          this.events?.onStateChange?.('error', err.message);
+          if (!isRolling) {
+            this.events?.onStateChange?.('error', err.message);
+          }
           rej(err);
         }
       });
 
       ws.addEventListener('close', () => {
-        if (this.ws !== ws) return;
+        if (myGen !== this.wsGeneration || this.ws !== ws) return;
         const wasConnected = this.connected;
         this.connected = false;
         this.sessionReady = false;
@@ -454,15 +710,35 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
           this.initResolver = null;
           this.initRejecter = null;
           const err = new Error('live_control_ws_closed_before_ready');
-          this.events?.onStateChange?.('error', err.message);
+          if (!isRolling) {
+            this.events?.onStateChange?.('error', err.message);
+          }
           rej(err);
           return;
         }
-        if (wasConnected) {
+        if (wasConnected && !this.rollingInFlight) {
           this.events?.onStateChange?.('disconnected');
         }
       });
     });
+  }
+
+  async connect(opts: MiniCpmOConnectOptions): Promise<void> {
+    this.connectOpts = opts;
+    this.events = opts.events;
+    this.executor = opts.executor;
+    this.manuallyDisconnected = false;
+    this.rollingInFlight = false;
+    this.rollingRetryCount = 0;
+    this.rollingReconnectCount = 0;
+    this.clearRollingTimer();
+    const extra = opts.config.extraConfig;
+    this.inputMode = extra?.inputMode === 'audio' ? 'audio' : 'omni';
+    this.rollKvThreshold = readPositiveNumber(extra, 'rollKvThreshold', DEFAULT_ROLL_KV_THRESHOLD);
+    this.rollUnitThreshold = readPositiveNumber(extra, 'rollUnitThreshold', DEFAULT_ROLL_UNIT_THRESHOLD);
+    this.maxRollingRetries = Math.max(1, Math.floor(readPositiveNumber(extra, 'maxRollingRetries', DEFAULT_MAX_ROLLING_RETRIES)));
+    this.rollingBackoffMs = readNonNegativeNumber(extra, 'rollingBackoffMs', DEFAULT_ROLLING_BACKOFF_MS);
+    await this.openSocket(opts, false);
   }
 
   async sendAudioChunk(pcmBase64: string, _sampleRate: number): Promise<void> {
@@ -508,12 +784,18 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
   }
 
   async interrupt(): Promise<void> {
+    this.assistantSpeaking = false;
     this.sendJson({ type: 'response.interrupt' });
   }
 
   async disconnect(): Promise<void> {
+    this.manuallyDisconnected = true;
+    this.rollingInFlight = false;
+    this.clearRollingTimer();
+    this.wsGeneration += 1;
     this.connected = false;
     this.sessionReady = false;
+    this.assistantSpeaking = false;
     this.stopUnitClock();
     this.bufferedAudio = [];
     this.bufferedAudioLen = 0;

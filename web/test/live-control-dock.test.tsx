@@ -143,12 +143,93 @@ describe('LiveControlDock & LiveControlSettingsModal', () => {
     expect(resolveScopedAccountUserId('/api/live-control/computer-use?serverId=srv-unregistered')).toBeNull();
   });
 
+  it('toggles headphone full-duplex mode and clears playback echo gate immediately on interrupt()', async () => {
+    vi.useFakeTimers();
+    try {
+      const { LiveAudioIo } = await import('../src/lib/live-control/audio-io.js');
+      const fakeNodes: Array<{ onended?: () => void }> = [];
+      class FakeAudioContext {
+        state = 'running';
+        currentTime = 0;
+        destination = {};
+        createBuffer() {
+          return { duration: 0.2, copyToChannel: () => {} };
+        }
+        createBufferSource() {
+          const listeners = new Map<string, () => void>();
+          const node = {
+            buffer: null,
+            connect: () => {},
+            disconnect: () => {},
+            stop: () => {},
+            start: () => {},
+            addEventListener: (ev: string, fn: () => void) => { listeners.set(ev, fn); },
+            get onended() { return listeners.get('ended'); },
+          };
+          fakeNodes.push(node);
+          return node;
+        }
+        resume() { return Promise.resolve(); }
+        close() { return Promise.resolve(); }
+      }
+      const prevAudioCtx = (window as unknown as { AudioContext?: unknown }).AudioContext;
+      (window as unknown as { AudioContext: unknown }).AudioContext = FakeAudioContext;
+      try {
+        const audio = new LiveAudioIo();
+        expect(audio.isPlaybackActive(350)).toBe(false);
+        // 1 sample float32le
+        audio.enqueuePlayback('AAAAAA==', 24_000, 'float32le');
+        expect(audio.isPlaybackActive(350)).toBe(true);
+
+        // Playback node ends -> still active inside 350ms tail window.
+        fakeNodes[0]?.onended?.();
+        vi.advanceTimersByTime(300);
+        expect(audio.isPlaybackActive(350)).toBe(true);
+        vi.advanceTimersByTime(300);
+        expect(audio.isPlaybackActive(350)).toBe(false);
+
+        // Interrupt immediately clears tail window.
+        audio.enqueuePlayback('AAAAAA==', 24_000, 'float32le');
+        expect(audio.isPlaybackActive(350)).toBe(true);
+        audio.interrupt();
+        expect(audio.isPlaybackActive(350)).toBe(false);
+        audio.dispose();
+      } finally {
+        (window as unknown as { AudioContext?: unknown }).AudioContext = prevAudioCtx;
+      }
+
+      render(<LiveControlHost />);
+      act(() => { liveControlSessionHub.openDock('single'); });
+      const btn = screen.getByRole('button', { name: 'Speaker' });
+      expect(btn.getAttribute('aria-pressed')).toBe('false');
+      fireEvent.click(btn);
+      expect(liveControlFleetRegistry.getState().headphoneFullDuplex).toBe(true);
+      expect(screen.getByRole('button', { name: 'Headphones' }).getAttribute('aria-pressed')).toBe('true');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('finalizes streaming transcript entries when spoken.end omits full_text', () => {
+    liveControlFleetRegistry.appendTranscript('assistant', 'Hello ', false);
+    liveControlFleetRegistry.appendTranscript('assistant', 'world', false);
+    liveControlFleetRegistry.appendTranscript('assistant', '', true);
+    const entries = liveControlFleetRegistry.getState().transcript;
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({ role: 'assistant', text: 'Hello world', final: true });
+
+    // Next turn starts a separate entry instead of concatenating onto the previous one.
+    liveControlFleetRegistry.appendTranscript('assistant', 'Next turn', false);
+    expect(liveControlFleetRegistry.getState().transcript).toHaveLength(2);
+    expect(liveControlFleetRegistry.getState().transcript[1]?.text).toBe('Next turn');
+  });
+
   it('keeps live_control i18n keysets identical across all 7 locales', () => {
     const baseKeys = Object.keys((en as { live_control: Record<string, string> }).live_control).sort();
     for (const bundle of [zhCN, zhTW, es, ru, ja, ko]) {
       const keys = Object.keys((bundle as { live_control: Record<string, string> }).live_control).sort();
       expect(keys).toEqual(baseKeys);
     }
-    expect(baseKeys.length).toBeGreaterThanOrEqual(115);
+    expect(baseKeys.length).toBeGreaterThanOrEqual(135);
   });
 });

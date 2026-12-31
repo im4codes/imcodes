@@ -316,4 +316,56 @@ describe('VisionSourceRouter', () => {
     expect(onChange).toHaveBeenCalledTimes(4);
     unsub();
   });
+
+  it('deduplicates unchanged stationary frames inside keepalive window and resets on invalidateVisionFrame()', async () => {
+    vi.useFakeTimers();
+    try {
+      const emitted: string[] = [];
+      const dedupRouter = new VisionSourceRouter({
+        dedupKeepaliveMs: 2_500,
+        captureScreenshot: vi.fn(async (targetId) => ({
+          frame: {
+            targetId,
+            width: 960,
+            height: 540,
+            mimeType: 'image/jpeg',
+            dataBase64: 'U0FNRV9GUkFNRQ==',
+            capturedAt: Date.now(),
+          },
+          physicalWidth: 1920,
+          physicalHeight: 1080,
+        })),
+      });
+      cleanups.push(liveControlFleetRegistry.registerWallTarget({
+        hostKey: 'host-dedup', serverId: 'srv-dedup', displayName: 'Dedup', online: true, canView: true, canExecute: true, slot: 1,
+      }));
+      dedupRouter.subscribeFrames((frame) => { emitted.push(frame.dataBase64); });
+      dedupRouter.setViewMode('single', '#1');
+      dedupRouter.start();
+
+      // t=1s: emits first frame.
+      await vi.advanceTimersByTimeAsync(1_050);
+      expect(emitted).toHaveLength(1);
+
+      // t=2s: identical frame suppressed inside 2.5s keepalive window.
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(emitted).toHaveLength(1);
+
+      // t=3s: delta is 2000ms (< 2500ms), still deduplicated.
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(emitted).toHaveLength(1);
+
+      // t=4s: delta is 3000ms (>= 2500ms) -> keepalive re-emit keeps provider TTL alive.
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(emitted).toHaveLength(2);
+
+      // invalidateVisionFrame resets fingerprint immediately so next tick emits.
+      dedupRouter.invalidateVisionFrame();
+      await vi.advanceTimersByTimeAsync(1_050);
+      expect(emitted).toHaveLength(3);
+      dedupRouter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

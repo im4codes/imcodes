@@ -39,6 +39,8 @@ export interface VisionRouterOptions {
   wallWidth?: number;
   wallHeight?: number;
   quality?: number;
+  /** Minimum interval before re-emitting an identical stationary frame (keeps provider frame TTL alive). */
+  dedupKeepaliveMs?: number;
   captureScreenshot?: (
     targetServerId: string,
     opts?: { signal?: AbortSignal; accountUserId?: string | null },
@@ -53,6 +55,18 @@ const DEFAULT_SINGLE_MAX_WIDTH = 960;
 const DEFAULT_WALL_WIDTH = 1_024;
 const DEFAULT_WALL_HEIGHT = 768;
 const DEFAULT_QUALITY = 0.72;
+const DEFAULT_DEDUP_KEEPALIVE_MS = 2_500;
+
+function computeFrameFingerprint(frame: LiveVisionFrame): string {
+  const b64 = frame.dataBase64;
+  const len = b64.length;
+  if (len === 0) return '';
+  const mid = len >> 1;
+  const head = b64.slice(0, 64);
+  const center = b64.slice(Math.max(0, mid - 32), Math.min(len, mid + 32));
+  const tail = b64.slice(Math.max(0, len - 64));
+  return `${frame.targetId}|${frame.width}x${frame.height}|${len}|${head}|${center}|${tail}`;
+}
 
 function parseSizeFromTextMetadata(content: ReadonlyArray<{ type: string; text?: string }>): { width: number; height: number } | null {
   for (const item of content) {
@@ -191,6 +205,7 @@ export class VisionSourceRouter implements LiveVisionSource {
   private readonly wallWidth: number;
   private readonly wallHeight: number;
   private readonly quality: number;
+  private readonly dedupKeepaliveMs: number;
   private readonly captureScreenshotFn: NonNullable<VisionRouterOptions['captureScreenshot']>;
   private readonly frameListeners = new Set<(frame: LiveVisionFrame) => void>();
   private readonly sourceChangeListeners = new Set<() => void>();
@@ -210,6 +225,8 @@ export class VisionSourceRouter implements LiveVisionSource {
   private activeScreenshotAbort: AbortController | null = null;
   private visibilityListener: (() => void) | null = null;
   private lastFocusedHighlight: string | null = null;
+  private lastEmittedFingerprint: string | null = null;
+  private lastEmittedAt = 0;
   private physicalSizeByTarget = new Map<string, { displayKey: string; width: number; height: number }>();
   private localTargetUnsub: (() => void) | null = null;
 
@@ -218,6 +235,7 @@ export class VisionSourceRouter implements LiveVisionSource {
     this.wallWidth = options.wallWidth ?? DEFAULT_WALL_WIDTH;
     this.wallHeight = options.wallHeight ?? DEFAULT_WALL_HEIGHT;
     this.quality = options.quality ?? DEFAULT_QUALITY;
+    this.dedupKeepaliveMs = Math.max(0, options.dedupKeepaliveMs ?? DEFAULT_DEDUP_KEEPALIVE_MS);
     this.captureScreenshotFn = options.captureScreenshot ?? defaultRcuScreenshot;
     if (options.defaultFps && options.defaultFps > 0) {
       liveControlFleetRegistry.patchState({ fps: options.defaultFps });
@@ -309,7 +327,25 @@ export class VisionSourceRouter implements LiveVisionSource {
     }
   }
 
+  invalidateVisionFrame(): void {
+    this.lastEmittedFingerprint = null;
+    this.lastEmittedAt = 0;
+    this.bumpCaptureEpoch();
+  }
+
   private emitFrame(frame: LiveVisionFrame): void {
+    const fp = computeFrameFingerprint(frame);
+    const now = Date.now();
+    if (
+      fp
+      && this.dedupKeepaliveMs > 0
+      && fp === this.lastEmittedFingerprint
+      && (now - this.lastEmittedAt) < this.dedupKeepaliveMs
+    ) {
+      return;
+    }
+    this.lastEmittedFingerprint = fp || null;
+    this.lastEmittedAt = now;
     for (const listener of this.frameListeners) {
       listener(frame);
     }
@@ -324,6 +360,8 @@ export class VisionSourceRouter implements LiveVisionSource {
 
   private bumpCaptureEpoch(): number {
     this.captureEpoch += 1;
+    this.lastEmittedFingerprint = null;
+    this.lastEmittedAt = 0;
     this.abortPendingScreenshot();
     this.emitSourceChange();
     return this.captureEpoch;

@@ -275,4 +275,144 @@ describe('Live Control provider registry & drivers', () => {
     expect(onAudioChunk).toHaveBeenCalledWith('QklO', 24000);
     expect(onToolCall).toHaveBeenCalledWith({ id: 'g9', name: 'list_machines', args: {} });
   });
+
+  it('parses MiniCPM-o real wire fields (steps, output.delta.audio, spoken.end, object error, tool_call error, metrics) and performs rolling reconnect cleanly', async () => {
+    vi.useFakeTimers();
+    try {
+      const sockets: FakeWebSocket[] = [];
+      const onTranscript = vi.fn();
+      const onAudioChunk = vi.fn();
+      const onToolCall = vi.fn();
+      const onError = vi.fn();
+      const onMetrics = vi.fn();
+      const onStateChange = vi.fn();
+
+      const provider = new MiniCpmOLiveControlProvider({
+        createWebSocket: (url, protocols) => {
+          const sock = new FakeWebSocket(url, protocols);
+          sockets.push(sock);
+          queueMicrotask(() => queueMicrotask(() => {
+            sock.emit('message', { data: JSON.stringify({ type: 'session.created' }) });
+          }));
+          return sock as unknown as WebSocket;
+        },
+      });
+
+      await provider.connect({
+        config: {
+          ...baseConfig('minicpm-o', 'ws://127.0.0.1:8066/v1/realtime'),
+          extraConfig: { rollKvThreshold: 500, rollUnitThreshold: 10, maxRollingRetries: 2, rollingBackoffMs: 100 },
+        },
+        visionSource: dummyVision,
+        executor: dummyExecutor,
+        tools: buildLiveControlToolSchemas(),
+        getContextSummary: () => 'view=single, target=m3-mac, last=ok',
+        events: { onTranscript, onAudioChunk, onToolCall, onError, onMetrics, onStateChange },
+      });
+
+      const ws1 = sockets[0]!;
+      ws1.emit('message', {
+        data: JSON.stringify({
+          type: 'response.spoken.delta',
+          steps: [{ kind: 'audio', data: 'skip' }, { kind: 'text', text: 'Hello ' }, { kind: 'text', text: 'world' }],
+        }),
+      });
+      expect(onTranscript).toHaveBeenCalledWith('assistant', 'Hello world', false);
+
+      ws1.emit('message', { data: JSON.stringify({ type: 'response.output.delta', kind: 'audio', audio: 'TVBB', sample_rate: 24000 }) });
+      expect(onAudioChunk).toHaveBeenCalledWith('TVBB', 24000);
+
+      ws1.emit('message', { data: JSON.stringify({ type: 'response.spoken.end', full_text: 'Hello world!' }) });
+      expect(onTranscript).toHaveBeenCalledWith('assistant', 'Hello world!', true);
+
+      ws1.emit('message', { data: JSON.stringify({ type: 'error', error: { code: 'bad_arg', message: 'invalid schema' } }) });
+      expect(onError).toHaveBeenLastCalledWith(expect.objectContaining({ message: 'bad_arg: invalid schema' }));
+
+      // tool_call.delta via steps + tool_call.done with error must NOT emit an empty tool call.
+      ws1.emit('message', { data: JSON.stringify({ type: 'response.tool_call.begin', tool_call_id: 'tc_err', name: 'operate_machine' }) });
+      ws1.emit('message', { data: JSON.stringify({ type: 'response.tool_call.delta', tool_call_id: 'tc_err', steps: [{ kind: 'text', text: '{"action":' }] }) });
+      ws1.emit('message', { data: JSON.stringify({ type: 'response.tool_call.done', tool_call_id: 'tc_err', error: { code: 'fc_fail', message: 'truncated' } }) });
+      expect(onToolCall).not.toHaveBeenCalled();
+      expect(onError).toHaveBeenLastCalledWith(expect.objectContaining({ message: 'fc_fail: truncated' }));
+
+      // Metrics crossing rollKvThreshold while idle triggers seamless rolling reconnect WITHOUT disconnected flash.
+      onStateChange.mockClear();
+      ws1.emit('message', { data: JSON.stringify({ type: 'response.unit.metrics', kv_cache_length: 600, wall_clock_ms: 820, generate_ms: 310 }) });
+      expect(onMetrics).toHaveBeenCalledWith(expect.objectContaining({ kvCacheLength: 600, wallClockMs: 820, generateMs: 310 }));
+
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(sockets).toHaveLength(2);
+      const ws2 = sockets[1]!;
+      const initPayload = ws2.sent[0]?.payload as { system: { segments: Array<{ text: string }>; tools: unknown[] } };
+      expect(initPayload.system.tools).toHaveLength(9);
+      expect(initPayload.system.segments.map((s) => s.text).join(' ')).toContain('view=single, target=m3-mac');
+      expect(onStateChange.mock.calls.some(([s]) => s === 'disconnected')).toBe(false);
+      expect(onStateChange).toHaveBeenCalledWith('connected', 'rolling_reconnected');
+
+      // Stale callbacks from old ws1 MUST be ignored (wsGeneration isolation).
+      onTranscript.mockClear();
+      ws1.emit('message', { data: JSON.stringify({ type: 'response.spoken.end', full_text: 'STALE' }) });
+      expect(onTranscript).not.toHaveBeenCalled();
+
+      // context_full close also triggers rolling reconnect with full tools.
+      ws2.emit('message', { data: JSON.stringify({ type: 'session.closed', reason: 'context_full' }) });
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(sockets).toHaveLength(3);
+
+      await provider.disconnect();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('caps rolling reconnect retries cleanly when reconnect attempts keep failing', async () => {
+    vi.useFakeTimers();
+    try {
+      const sockets: FakeWebSocket[] = [];
+      const onStateChange = vi.fn();
+      let attempt = 0;
+
+      const provider = new MiniCpmOLiveControlProvider({
+        createWebSocket: (url, protocols) => {
+          attempt += 1;
+          const sock = new FakeWebSocket(url, protocols);
+          sockets.push(sock);
+          const idx = attempt;
+          queueMicrotask(() => queueMicrotask(() => {
+            if (idx === 1) {
+              sock.emit('message', { data: JSON.stringify({ type: 'session.created' }) });
+            } else {
+              sock.emit('message', { data: JSON.stringify({ type: 'session.closed', reason: 'boom' }) });
+            }
+          }));
+          return sock as unknown as WebSocket;
+        },
+      });
+
+      await provider.connect({
+        config: {
+          ...baseConfig('minicpm-o', 'ws://127.0.0.1:8066/v1/realtime'),
+          extraConfig: { maxRollingRetries: 2, rollingBackoffMs: 50 },
+        },
+        visionSource: dummyVision,
+        executor: dummyExecutor,
+        tools: buildLiveControlToolSchemas(),
+        events: { onStateChange },
+      });
+
+      onStateChange.mockClear();
+      sockets[0]!.emit('message', { data: JSON.stringify({ type: 'session.closed', reason: 'context_full' }) });
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(attempt).toBe(3); // 1 initial + 2 retries max
+      expect(onStateChange).toHaveBeenCalledWith('disconnected', 'rolling_reconnect_exhausted');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
