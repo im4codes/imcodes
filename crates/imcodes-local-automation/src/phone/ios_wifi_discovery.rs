@@ -326,6 +326,7 @@ pub async fn list_devicectl_entries() -> Vec<DevicectlDeviceEntry> {
             .args(["devicectl", "list", "devices", "--json-output", &tmp_str])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
             .status(),
     )
     .await;
@@ -358,6 +359,7 @@ pub async fn capture_devicectl_screenshot(device_id: &str) -> Result<Vec<u8>, St
                 "--timeout",
                 "20",
             ])
+            .kill_on_drop(true)
             .output(),
     )
     .await

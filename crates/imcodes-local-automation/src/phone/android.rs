@@ -44,7 +44,10 @@ impl AndroidBackend {
     async fn run_adb(&self, args: &[&str]) -> Result<Vec<u8>, String> {
         let output = tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            Command::new(&self.adb_bin).args(args).output(),
+            Command::new(&self.adb_bin)
+                .args(args)
+                .kill_on_drop(true)
+                .output(),
         )
         .await
         .map_err(|_| "adb command timed out".to_string())?

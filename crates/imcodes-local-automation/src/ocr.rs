@@ -285,6 +285,7 @@ $hits | ConvertTo-Json -Compress
             );
             let out = Command::new("powershell")
                 .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+                .kill_on_drop(true)
                 .output()
                 .await
                 .map_err(|e| format!("ocr_unavailable: failed to run Windows OCR: {e}"))?;

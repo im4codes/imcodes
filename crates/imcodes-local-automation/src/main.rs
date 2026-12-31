@@ -32,6 +32,9 @@ use imcodes_local_automation::phone::{
 };
 use imcodes_local_automation::protocol::{RpcCommand, RpcEvent, RuleStatus};
 use imcodes_local_automation::screen_lock;
+use imcodes_local_automation::startup_probe::{
+    should_apply_startup_probe_result, should_spawn_startup_bt_probe,
+};
 use imcodes_local_automation::unlock_proof::{
     parse_secret_base64url, verify_device_unlocked_for_source, DefaultUsbUnlockVerifier,
     UnlockGateResult, UNLOCK_BLOCKED_PHONE_LOCKED, UNLOCK_BLOCKED_PROOF_FAILED,
@@ -515,14 +518,12 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
         },
         ..Default::default()
     };
-    let initial_classic_res = list_paired_bluetooth_devices().await;
-    let mut classic_poll_ok = initial_classic_res.is_ok();
-    let mut bt_devices: Vec<PairedBluetoothDevice> = merge_ble_companion_device(
-        initial_classic_res.unwrap_or_default(),
-        &last_ble_snapshot,
-        has_pair_secret,
-    );
-    let mut phone_devices: Vec<PhoneDeviceInfo> = list_all_phones(&android, &ios).await;
+    let mut classic_poll_ok = false;
+    let mut bt_devices: Vec<PairedBluetoothDevice> =
+        merge_ble_companion_device(Vec::new(), &last_ble_snapshot, has_pair_secret);
+    let mut phone_devices: Vec<PhoneDeviceInfo> = Vec::new();
+    let mut bt_poll_gen: u64 = 0;
+    let mut phone_poll_gen: u64 = 0;
     let mut proximity = ProximityStateMachine::new();
     let mut watcher = KeywordWatcherState::new();
     let mut last_bt_poll = Instant::now() - Duration::from_secs(60);
@@ -543,6 +544,7 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
     const PHONE_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
     const PC_LOCK_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
+    // Emit initial state immediately so RPC clients never block on slow OS/hardware discovery.
     emit_event(
         &ev_tx,
         RpcEvent::StateSnapshot {
@@ -555,6 +557,30 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
             proximity_status: Some(init_status),
         },
     );
+
+    // Run initial discovery in abortable background tasks returning over oneshot channels.
+    // When bluetooth.enabled is true, last_bt_poll is already 60s in the past so the first
+    // tick runs the regular BT+BLE poll without issuing a duplicate system_profiler call.
+    let (mut init_bt_rx, mut init_bt_handle) = if should_spawn_startup_bt_probe(cfg.bluetooth.enabled) {
+        let (tx, rx) = tokio::sync::oneshot::channel::<Result<Vec<PairedBluetoothDevice>, String>>();
+        let handle = tokio::spawn(async move {
+            let res = list_paired_bluetooth_devices().await;
+            let _ = tx.send(res);
+        });
+        (Some(rx), Some(handle))
+    } else {
+        (None, None)
+    };
+    let (mut init_phones_rx, mut init_phones_handle) = {
+        let (tx, rx) = tokio::sync::oneshot::channel::<Vec<PhoneDeviceInfo>>();
+        let android_init = Arc::clone(&android);
+        let ios_init = Arc::clone(&ios);
+        let handle = tokio::spawn(async move {
+            let devices = list_all_phones(&android_init, &ios_init).await;
+            let _ = tx.send(devices);
+        });
+        (Some(rx), Some(handle))
+    };
 
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -604,6 +630,11 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                                 // Update/release keep-awake BEFORE awaiting BLE scanner teardown.
                                 let keep_awake_active = sync_keep_awake(&keep_awake, &ev_tx, &cfg.bluetooth, pc_locked, &bt_devices, &last_ble_snapshot, classic_poll_ok);
                                 if bt_enabled_changed {
+                                    bt_poll_gen = bt_poll_gen.saturating_add(1);
+                                    init_bt_rx = None;
+                                    if let Some(handle) = init_bt_handle.take() {
+                                        handle.abort();
+                                    }
                                     if cfg.bluetooth.enabled {
                                         ble_monitor.reset_pause();
                                     } else {
@@ -620,6 +651,11 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                                 let next_status = build_live_proximity_status(&proximity, &cfg.bluetooth, &bt_devices, pc_locked, Instant::now(), &last_ble_snapshot, &last_proximity_event, keep_awake_active);
                                 update_proximity_status(&ev_tx, &mut last_proximity_status, next_status);
                                 if has_unmatched_enabled_rule(&cfg.phone_keyword_rules, &phone_devices) {
+                                    phone_poll_gen = phone_poll_gen.saturating_add(1);
+                                    init_phones_rx = None;
+                                    if let Some(handle) = init_phones_handle.take() {
+                                        handle.abort();
+                                    }
                                     let refreshed = list_all_phones(&android, &ios).await;
                                     last_phone_refresh = Instant::now();
                                     if refreshed != phone_devices {
@@ -649,6 +685,11 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                             Ok(()) => {
                                 cfg = next;
                                 if has_unmatched_enabled_rule(&cfg.phone_keyword_rules, &phone_devices) {
+                                    phone_poll_gen = phone_poll_gen.saturating_add(1);
+                                    init_phones_rx = None;
+                                    if let Some(handle) = init_phones_handle.take() {
+                                        handle.abort();
+                                    }
                                     let refreshed = list_all_phones(&android, &ios).await;
                                     last_phone_refresh = Instant::now();
                                     if refreshed != phone_devices {
@@ -679,6 +720,16 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                         }
                     }
                     RpcCommand::RefreshDevices { id } => {
+                        bt_poll_gen = bt_poll_gen.saturating_add(1);
+                        phone_poll_gen = phone_poll_gen.saturating_add(1);
+                        init_bt_rx = None;
+                        if let Some(handle) = init_bt_handle.take() {
+                            handle.abort();
+                        }
+                        init_phones_rx = None;
+                        if let Some(handle) = init_phones_handle.take() {
+                            handle.abort();
+                        }
                         ble_monitor.reset_pause();
                         // Enumerate Classic Bluetooth first so the BLE snapshot is captured right before merging.
                         let classic_res = list_paired_bluetooth_devices().await;
@@ -865,6 +916,11 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                                 error: None,
                             },
                         );
+                        phone_poll_gen = phone_poll_gen.saturating_add(1);
+                        init_phones_rx = None;
+                        if let Some(handle) = init_phones_handle.take() {
+                            handle.abort();
+                        }
                         phone_devices = list_all_phones(&android, &ios).await;
                         last_phone_refresh = Instant::now();
                         emit_event(&ev_tx, RpcEvent::PhoneDevices { id: None, devices: phone_devices.clone() });
@@ -883,6 +939,47 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                             },
                         );
                         emit_event(&ev_tx, RpcEvent::Ack { id, ok: false, error: Some(err) });
+                    }
+                }
+            }
+            init_bt_res = async {
+                match init_bt_rx.as_mut() {
+                    Some(rx) => rx.await,
+                    None => std::future::pending().await,
+                }
+            }, if init_bt_rx.is_some() => {
+                init_bt_rx = None;
+                init_bt_handle = None;
+                if let Ok(classic_res) = init_bt_res {
+                    if should_apply_startup_probe_result(bt_poll_gen) {
+                        classic_poll_ok = classic_res.is_ok();
+                        let merged = merge_ble_companion_device(
+                            classic_res.unwrap_or_default(),
+                            &last_ble_snapshot,
+                            has_pair_secret,
+                        );
+                        if merged != bt_devices {
+                            bt_devices = merged;
+                            emit_event(&ev_tx, RpcEvent::BluetoothDevices { id: None, devices: bt_devices.clone() });
+                        }
+                        let keep_awake_active = sync_keep_awake(&keep_awake, &ev_tx, &cfg.bluetooth, pc_locked, &bt_devices, &last_ble_snapshot, classic_poll_ok);
+                        let next_status = build_live_proximity_status(&proximity, &cfg.bluetooth, &bt_devices, pc_locked, Instant::now(), &last_ble_snapshot, &last_proximity_event, keep_awake_active);
+                        update_proximity_status(&ev_tx, &mut last_proximity_status, next_status);
+                    }
+                }
+            }
+            init_phones_res = async {
+                match init_phones_rx.as_mut() {
+                    Some(rx) => rx.await,
+                    None => std::future::pending().await,
+                }
+            }, if init_phones_rx.is_some() => {
+                init_phones_rx = None;
+                init_phones_handle = None;
+                if let Ok(refreshed) = init_phones_res {
+                    if should_apply_startup_probe_result(phone_poll_gen) && refreshed != phone_devices {
+                        phone_devices = refreshed;
+                        emit_event(&ev_tx, RpcEvent::PhoneDevices { id: None, devices: phone_devices.clone() });
                     }
                 }
             }
@@ -923,6 +1020,11 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                 // so the BLE snapshot reflects live freshness right at evaluation time).
                 if cfg.bluetooth.enabled && now.saturating_duration_since(last_bt_poll) >= Duration::from_millis(cfg.bluetooth.poll_interval_ms) {
                     last_bt_poll = now;
+                    bt_poll_gen = bt_poll_gen.saturating_add(1);
+                    init_bt_rx = None;
+                    if let Some(handle) = init_bt_handle.take() {
+                        handle.abort();
+                    }
                     let classic_res = list_paired_bluetooth_devices().await;
                     classic_poll_ok = classic_res.is_ok();
                     let classic = match classic_res {
@@ -1115,6 +1217,11 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                 // Periodic phone refresh when at least one keyword rule is enabled.
                 if should_refresh_phones(&cfg.phone_keyword_rules, last_phone_refresh, now, PHONE_REFRESH_INTERVAL) {
                     last_phone_refresh = now;
+                    phone_poll_gen = phone_poll_gen.saturating_add(1);
+                    init_phones_rx = None;
+                    if let Some(handle) = init_phones_handle.take() {
+                        handle.abort();
+                    }
                     let refreshed = list_all_phones(&android, &ios).await;
                     if refreshed != phone_devices {
                         phone_devices = refreshed;
@@ -1347,6 +1454,14 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
         }
     }
 
+    if let Some(handle) = init_bt_handle.take() {
+        handle.abort();
+        let _ = handle.await;
+    }
+    if let Some(handle) = init_phones_handle.take() {
+        handle.abort();
+        let _ = handle.await;
+    }
     if let Some(handle) = active_pair_task.take() {
         handle.abort();
         let _ = handle.await;

@@ -303,6 +303,7 @@ impl DefaultUsbUnlockVerifier {
             timeout,
             tokio::process::Command::new(&self.adb_bin)
                 .args(&full_args)
+                .kill_on_drop(true)
                 .output(),
         )
         .await

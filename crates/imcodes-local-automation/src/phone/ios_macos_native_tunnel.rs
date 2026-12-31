@@ -1109,6 +1109,7 @@ mod macos {
                 ])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
+                .kill_on_drop(true)
                 .status(),
         )
         .await
