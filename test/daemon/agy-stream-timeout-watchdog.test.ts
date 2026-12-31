@@ -707,13 +707,14 @@ describe('AgyAcpProvider ERROR_MESSAGE handling', () => {
       expect(provider.getActiveWorkSnapshot(state.routeId)?.lastThinkingAt).toBeUndefined();
       expect(statuses[statuses.length - 1]).toEqual({ status: 'thinking', label: 'Stream timeout — retrying...' });
 
-      // Blank/whitespace thought chunk must NOT clear or advance lastThinkingAt.
+      // Blank/whitespace thought chunk must NOT clear, advance lastThinkingAt, or overwrite status hint.
       (provider as any).handleSessionUpdate({
         sessionId: state.acpSessionId,
         update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '   \n\t  ' } },
       });
       expect(state.agyStreamTimeoutCount).toBe(1);
       expect(state.lastThoughtAt).toBeUndefined();
+      expect(statuses[statuses.length - 1]).toEqual({ status: 'thinking', label: 'Stream timeout — retrying...' });
 
       // Replaying must NOT clear or advance lastThinkingAt.
       state.replaying = true;
@@ -776,15 +777,16 @@ describe('AgyAcpProvider ERROR_MESSAGE handling', () => {
       expect(provider.getActiveWorkSnapshot(state.routeId)?.streamTimeoutCount).toBe(1);
       expect(provider.getActiveWorkSnapshot(state.routeId)?.lastThinkingAt).toBeUndefined();
 
-      // Blank/whitespace thought chunk must NOT clear or advance lastThinkingAt.
+      // Blank/whitespace thought chunk must NOT clear, advance lastThinkingAt, or overwrite stream-timeout status hint.
       (provider as any).handleSessionUpdate({
         sessionId: state.acpSessionId,
         update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '   ' } },
       });
       expect(state.agyStreamTimeoutCount).toBe(1);
       expect(state.lastThoughtAt).toBeUndefined();
+      expect(statuses[statuses.length - 1]).toEqual({ status: 'thinking', label: 'Stream timeout — retrying...' });
 
-      // Replaying must NOT clear or advance lastThinkingAt.
+      // Replaying must NOT clear, advance lastThinkingAt, or overwrite stream-timeout status hint.
       state.replaying = true;
       (provider as any).handleSessionUpdate({
         sessionId: state.acpSessionId,
@@ -792,9 +794,10 @@ describe('AgyAcpProvider ERROR_MESSAGE handling', () => {
       });
       expect(state.agyStreamTimeoutCount).toBe(1);
       expect(state.lastThoughtAt).toBeUndefined();
+      expect(statuses[statuses.length - 1]).toEqual({ status: 'thinking', label: 'Stream timeout — retrying...' });
       state.replaying = false;
 
-      // Cancelled must NOT clear or advance lastThinkingAt.
+      // Cancelled must NOT clear, advance lastThinkingAt, or overwrite stream-timeout status hint.
       state.cancelled = true;
       (provider as any).handleSessionUpdate({
         sessionId: state.acpSessionId,
@@ -802,18 +805,26 @@ describe('AgyAcpProvider ERROR_MESSAGE handling', () => {
       });
       expect(state.agyStreamTimeoutCount).toBe(1);
       expect(state.lastThoughtAt).toBeUndefined();
+      expect(statuses[statuses.length - 1]).toEqual({ status: 'thinking', label: 'Stream timeout — retrying...' });
       state.cancelled = false;
 
-      // Idle (!promptInFlight && stoppedByCancel) must NOT clear or advance lastThinkingAt.
+      // Normal loaded idle with armed stream timeout (!promptInFlight, !cancelled, !stoppedByCancel, agyStreamTimeoutCount=1)
+      // must NOT start an autonomous turn, clear timeout, advance lastThinkingAt, or overwrite stream-timeout status hint.
       state.promptInFlight = false;
-      state.stoppedByCancel = true;
+      state.loaded = true;
+      state.cancelled = false;
+      state.stoppedByCancel = false;
+      const startAutoSpy = vi.spyOn(provider as any, 'startAutonomousTurn');
       (provider as any).handleSessionUpdate({
         sessionId: state.acpSessionId,
-        update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'idle thought' } },
+        update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'delayed idle thought' } },
       });
+      expect(startAutoSpy).not.toHaveBeenCalled();
+      expect(state.promptInFlight).toBe(false);
+      expect(state.autonomousTurnGeneration).toBeUndefined();
       expect(state.agyStreamTimeoutCount).toBe(1);
       expect(state.lastThoughtAt).toBeUndefined();
-      state.stoppedByCancel = false;
+      expect(statuses[statuses.length - 1]).toEqual({ status: 'thinking', label: 'Stream timeout — retrying...' });
       state.promptInFlight = true;
 
       // Live non-empty thought chunk sets lastThinkingAt, clears timeout, and emits normal Thinking... status.

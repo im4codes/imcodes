@@ -6610,6 +6610,33 @@ export class KimiSdkProvider implements TransportProvider {
       }
       return;
     }
+    if (this.id === AGY_SDK_PROVIDER_ID && update.sessionUpdate === 'agent_thought_chunk') {
+      // Ignore blank, cancelled, stopped, unloaded, or post-stream-timeout idle
+      // thought chunks so they never overwrite a stream-timeout hint, start a
+      // spurious autonomous turn, or refresh lastThinkingAt. A non-empty thought
+      // chunk on a clean loaded idle session (no armed stream timeout) falls
+      // through to startAutonomousTurn for native scheduled wakeups.
+      const hasThoughtText = Boolean(extractTextFromContent(update.content).trim());
+      if (
+        !hasThoughtText
+        || state.cancelled
+        || (!state.promptInFlight && (
+          !state.loaded
+          || state.stoppedByCancel
+          || Boolean(state.agyStreamTimeoutCount)
+        ))
+      ) {
+        return;
+      }
+      if (state.promptInFlight) {
+        state.lastThoughtAt = Date.now();
+        if (state.agyStreamTimeoutCount) {
+          clearAgyStreamTimeoutState(state);
+        }
+        this.emitStatus(routeId, state, { status: 'thinking', label: 'Thinking...' });
+        return;
+      }
+    }
     const turnScopedUpdate = update.sessionUpdate === 'agent_message_chunk'
       || update.sessionUpdate === 'agent_thought_chunk'
       || update.sessionUpdate === 'tool_call'
@@ -6639,9 +6666,6 @@ export class KimiSdkProvider implements TransportProvider {
         // stream — it's reasoning, not the assistant message.
         if (extractTextFromContent(update.content).trim()) {
           state.lastThoughtAt = Date.now();
-          if (state.agyStreamTimeoutCount) {
-            clearAgyStreamTimeoutState(state);
-          }
         }
         this.emitStatus(routeId, state, { status: 'thinking', label: 'Thinking...' });
         return;
