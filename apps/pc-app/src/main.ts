@@ -758,7 +758,3 @@ export async function startPcApp(): Promise<void> {
     }
   });
 }
-
-void startPcApp().catch((err) => {
-  mainCrashGuard.reportError('startup', err);
-});

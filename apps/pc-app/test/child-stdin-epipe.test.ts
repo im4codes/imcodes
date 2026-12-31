@@ -22,6 +22,57 @@ afterEach(() => {
   }
 });
 
+const CLOSE_STDIN_KEEP_ALIVE_SCRIPT = [
+  "import fs from 'node:fs';",
+  'fs.closeSync(0);',
+  "process.stdout.write('STDIN_CLOSED\\n');",
+  'setTimeout(() => process.exit(0), 5000);',
+].join(' ');
+
+function waitForStdoutToken(stream: NodeJS.ReadableStream | null, token: string, timeoutMs = 4000): Promise<void> {
+  if (!stream) return Promise.reject(new Error('missing_stdout'));
+  return new Promise((resolve, reject) => {
+    let buf = '';
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error(`timeout_waiting_for_${token}`));
+    }, timeoutMs);
+    const onData = (chunk: Buffer | string) => {
+      buf += String(chunk);
+      if (buf.includes(token)) {
+        cleanup();
+        resolve();
+      }
+    };
+    const onEnd = () => {
+      cleanup();
+      reject(new Error(`stdout_ended_before_${token}`));
+    };
+    const cleanup = () => {
+      clearTimeout(timer);
+      stream.off('data', onData);
+      stream.off('end', onEnd);
+    };
+    stream.on('data', onData);
+    stream.on('end', onEnd);
+  });
+}
+
+function waitForErrorEvent(emitter: EventEmitter, timeoutMs = 4000): Promise<NodeJS.ErrnoException> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      emitter.off('error', onErr);
+      reject(new Error('timeout_waiting_for_epipe'));
+    }, timeoutMs);
+    const onErr = (err: NodeJS.ErrnoException) => {
+      clearTimeout(timer);
+      emitter.off('error', onErr);
+      resolve(err);
+    };
+    emitter.on('error', onErr);
+  });
+}
+
 describe('child-stdin EPIPE guards', () => {
   it('attaches exactly one error listener across repeated guard/write/end calls', () => {
     const emitter = new EventEmitter();
@@ -82,24 +133,58 @@ describe('child-stdin EPIPE guards', () => {
     expect(onError).toHaveBeenCalledWith(syncErr);
   });
 
-  it('suppresses real OS async EPIPE when writing to an exited child stdin', async () => {
+  it('reproduces real OS async EPIPE unguarded in an isolated subprocess and suppresses it when guarded', async () => {
+    // Control proof: unguarded write to a live child whose fd 0 is closed triggers uncaught EPIPE.
+    const controlScript = [
+      "import { spawn } from 'node:child_process';",
+      "const c = spawn(process.execPath, ['--input-type=module', '-e', " + JSON.stringify(CLOSE_STDIN_KEEP_ALIVE_SCRIPT) + "], { stdio: ['pipe', 'pipe', 'pipe'] });",
+      "process.on('uncaughtException', (err) => {",
+      "  process.stdout.write(`UNCAUGHT:${err?.code ?? err?.message}\\n`);",
+      '  try { c.kill("SIGKILL"); } catch {}',
+      '  process.exit(0);',
+      '});',
+      "c.stdout.on('data', (d) => {",
+      "  if (String(d).includes('STDIN_CLOSED')) {",
+      "    c.stdin.write('trigger-epipe\\n');",
+      '  }',
+      '});',
+    ].join('\n');
+
+    const controlOut = await new Promise<string>((resolve, reject) => {
+      const runner = spawn(process.execPath, ['--input-type=module', '-e', controlScript], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      runner.stdout.on('data', (d) => {
+        stdout += String(d);
+      });
+      runner.once('error', reject);
+      runner.once('exit', () => resolve(stdout));
+    });
+    expect(controlOut).toContain('UNCAUGHT:EPIPE');
+
+    // Guarded proof: live child closes fd 0, parent verifies actual async EPIPE is emitted
+    // while zero uncaughtException fires.
     const uncaught: unknown[] = [];
     const onUncaught = (err: unknown) => uncaught.push(err);
     process.on('uncaughtException', onUncaught);
-
+    const child = spawn(process.execPath, ['--input-type=module', '-e', CLOSE_STDIN_KEEP_ALIVE_SCRIPT], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
     try {
-      const child = spawn(process.execPath, ['-e', 'process.exit(0)'], {
-        stdio: ['pipe', 'pipe', 'pipe'],
-      });
-      await new Promise<void>((resolve) => {
-        child.once('exit', () => resolve());
-      });
+      await waitForStdoutToken(child.stdout, 'STDIN_CLOSED');
+      expect(child.stdin.destroyed).toBe(false);
+      expect(child.stdin.writableEnded).toBe(false);
       guardChildStdin(child.stdin);
-      safeWriteChildStdin(child.stdin, `${JSON.stringify({ cmd: 'shutdown' })}\n`, { end: true });
-      await new Promise((resolve) => setTimeout(resolve, 60));
+      const errPromise = waitForErrorEvent(child.stdin);
+      expect(safeWriteChildStdin(child.stdin, `${JSON.stringify({ cmd: 'shutdown' })}\n`, { end: true })).toBe(true);
+      const observedErr = await errPromise;
+      expect(observedErr.code).toBe('EPIPE');
+      await new Promise((resolve) => setTimeout(resolve, 40));
       expect(uncaught).toEqual([]);
     } finally {
       process.off('uncaughtException', onUncaught);
+      try { child.kill('SIGKILL'); } catch { /* already exited */ }
     }
   });
 
@@ -154,27 +239,28 @@ describe('child-stdin EPIPE guards', () => {
     }
   });
 
-  it('local-automation-ipc stop() survives real dying child pipe teardown', async () => {
+  it('local-automation-ipc stop() survives real OS async EPIPE from a live child with closed fd 0', async () => {
     const uncaught: unknown[] = [];
     const onUncaught = (err: unknown) => uncaught.push(err);
     process.on('uncaughtException', onUncaught);
 
+    let spawnedChild: ReturnType<typeof spawn> | null = null;
     try {
       const userDataDir = makeTempDir('imcodes-stdin-la-real-');
       const fakeBin = path.join(userDataDir, 'fake-real-helper');
       writeFileSync(fakeBin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
 
-      let spawnedChild: ReturnType<typeof spawn> | null = null;
       const controller = createPcAppLocalAutomationController({
         isTrustedSender: () => true,
         userDataDir,
         helperBinaryPath: fakeBin,
         autoStart: false,
         spawnImpl: (_cmd, _args, opts) => {
-          const child = spawn(process.execPath, ['-e', 'process.exit(0)'], {
-            env: opts.env,
-            stdio: opts.stdio,
-          });
+          const child = spawn(
+            process.execPath,
+            ['--input-type=module', '-e', CLOSE_STDIN_KEEP_ALIVE_SCRIPT],
+            { env: opts.env, stdio: opts.stdio },
+          );
           spawnedChild = child;
           return child;
         },
@@ -182,13 +268,22 @@ describe('child-stdin EPIPE guards', () => {
 
       controller.start();
       expect(spawnedChild).not.toBeNull();
-      // Give the child a moment to exit before stop() writes shutdown to its broken pipe.
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      const childStdin = spawnedChild!.stdin!;
+      // Guard listener must already be attached right after spawn.
+      expect(childStdin.listenerCount('error')).toBe(1);
+      await waitForStdoutToken(spawnedChild!.stdout, 'STDIN_CLOSED');
+      expect(childStdin.destroyed).toBe(false);
+      expect(childStdin.writableEnded).toBe(false);
+
+      const errPromise = waitForErrorEvent(childStdin);
       controller.stop();
-      await new Promise((resolve) => setTimeout(resolve, 60));
+      const observedErr = await errPromise;
+      expect(observedErr.code).toBe('EPIPE');
+      await new Promise((resolve) => setTimeout(resolve, 40));
       expect(uncaught).toEqual([]);
     } finally {
       process.off('uncaughtException', onUncaught);
+      try { spawnedChild?.kill('SIGKILL'); } catch { /* already exited */ }
     }
   });
 

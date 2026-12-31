@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "description": "IM.codes PC App V1 Electron shell",
-  "main": "./dist/src/main.js",
+  "main": "./dist/src/bootstrap.js",
   "scripts": {
     "build": "node scripts/write-build-config.mjs && tsc -p tsconfig.json && node scripts/write-build-config.mjs --inject-preload",
     "typecheck": "node scripts/write-build-config.mjs && tsc --noEmit -p tsconfig.json",

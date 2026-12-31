@@ -1,11 +1,13 @@
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  bootWithCrashGuard,
   installMainProcessCrashGuard,
   runGuardedSync,
+  truncateUtf8ToBytes,
   type CrashGuardProcessLike,
 } from '../src/main-process-guard.js';
 
@@ -169,5 +171,91 @@ describe('main-process-guard', () => {
     );
     runGuardedSync('before-quit.b', () => reported.push('ran-b'), () => {});
     expect(reported).toEqual(['before-quit.a', 'ran-b']);
+  });
+
+  it('caps UTF-8 multibyte records strictly by bytes and fails closed when rotation cannot free space', () => {
+    const dir = makeTempDir('imcodes-crash-guard-utf8-');
+    const logPath = path.join(dir, 'pc-app-crash-guard.log');
+    const mock = makeMockProcess();
+    const maxLogBytes = 512;
+
+    const guard = installMainProcessCrashGuard({
+      targetProcess: mock.proc,
+      resolveLogFilePath: () => logPath,
+      dedupWindowMs: 0,
+      maxLogBytes,
+      writeStderr: false,
+    });
+
+    try {
+      // Exact counterexample from Round 1 audit: 300 CJK chars (900 UTF-8 bytes) > 512 bytes.
+      guard.reportError('utf8-cjk', new Error('界'.repeat(300)));
+      expect(statSync(logPath).size).toBeLessThanOrEqual(maxLogBytes);
+      const cjkText = readFileSync(logPath, 'utf8');
+      expect(cjkText).toContain('...(truncated)\n');
+      expect(cjkText).not.toContain('\uFFFD');
+
+      // 4-byte emoji characters must also stay strictly within maxLogBytes without splitting pairs.
+      guard.reportError('utf8-emoji', new Error('🚀'.repeat(200)));
+      expect(statSync(logPath).size).toBeLessThanOrEqual(maxLogBytes);
+      const emojiText = readFileSync(logPath, 'utf8');
+      expect(emojiText).toContain('...(truncated)\n');
+      expect(emojiText).not.toContain('\uFFFD');
+
+      expect(Buffer.byteLength(truncateUtf8ToBytes('界🚀a', 7), 'utf8')).toBeLessThanOrEqual(7);
+      expect(truncateUtf8ToBytes('界🚀a', 7)).toBe('界🚀');
+    } finally {
+      guard.uninstall();
+    }
+
+    // Fail-closed rotation check (skip when running as root, which bypasses chmod 0o555).
+    if (process.getuid?.() !== 0) {
+      const roDir = makeTempDir('imcodes-crash-guard-ro-');
+      const roLog = path.join(roDir, 'pc-app-crash-guard.log');
+      writeFileSync(roLog, 'x'.repeat(500), { encoding: 'utf8', mode: 0o600 });
+      chmodSync(roDir, 0o555);
+      const mockRo = makeMockProcess();
+      const guardRo = installMainProcessCrashGuard({
+        targetProcess: mockRo.proc,
+        resolveLogFilePath: () => roLog,
+        dedupWindowMs: 0,
+        maxLogBytes: 512,
+        writeStderr: false,
+      });
+      try {
+        guardRo.reportError('ro-rot', new Error('y'.repeat(120)));
+        expect(statSync(roLog).size).toBe(500);
+      } finally {
+        guardRo.uninstall();
+        chmodSync(roDir, 0o755);
+      }
+    }
+  });
+
+  it('catches static dependency import failure and startPcApp rejection in bootWithCrashGuard', async () => {
+    const dir = makeTempDir('imcodes-crash-guard-boot-');
+    const logPath = path.join(dir, 'pc-app-crash-guard.log');
+    const mock = makeMockProcess();
+    const guard = installMainProcessCrashGuard({
+      targetProcess: mock.proc,
+      resolveLogFilePath: () => logPath,
+      dedupWindowMs: 0,
+      writeStderr: false,
+    });
+    try {
+      await bootWithCrashGuard(
+        () => Promise.reject(Object.assign(new Error("Cannot find module './missing-dep.js'"), { code: 'ERR_MODULE_NOT_FOUND' })),
+        guard,
+      );
+      await bootWithCrashGuard(
+        () => Promise.resolve({ startPcApp: () => Promise.reject(new Error('startup boom')) }),
+        guard,
+      );
+      const text = readFileSync(logPath, 'utf8');
+      expect(text).toContain('source=bootstrap.import code=ERR_MODULE_NOT_FOUND');
+      expect(text).toContain('source=startup Error: startup boom');
+    } finally {
+      guard.uninstall();
+    }
   });
 });

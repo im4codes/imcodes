@@ -108,11 +108,33 @@ function extractErrorFields(err: unknown): {
   };
 }
 
+const TRUNCATION_SUFFIX = '...(truncated)\n';
+const TRUNCATION_SUFFIX_BYTES = Buffer.byteLength(TRUNCATION_SUFFIX, 'utf8');
+
+/**
+ * Truncate a string to at most `maxBytes` UTF-8 bytes without splitting code points.
+ */
+export function truncateUtf8ToBytes(input: string, maxBytes: number): string {
+  if (maxBytes <= 0) return '';
+  if (Buffer.byteLength(input, 'utf8') <= maxBytes) return input;
+  let used = 0;
+  let out = '';
+  for (const ch of input) {
+    const chBytes = Buffer.byteLength(ch, 'utf8');
+    if (used + chBytes > maxBytes) break;
+    out += ch;
+    used += chBytes;
+  }
+  return out;
+}
+
 function appendBoundedLog(filePath: string, entry: string, maxLogBytes: number): void {
   const safeMax = Math.max(256, maxLogBytes);
   const boundedEntry = Buffer.byteLength(entry, 'utf8') <= safeMax
     ? entry
-    : `${entry.slice(0, Math.max(128, Math.floor(safeMax / 2)))}...(truncated)\n`;
+    : `${truncateUtf8ToBytes(entry, safeMax - TRUNCATION_SUFFIX_BYTES)}${TRUNCATION_SUFFIX}`;
+  const entryBytes = Buffer.byteLength(boundedEntry, 'utf8');
+  if (entryBytes > safeMax) return;
   try {
     mkdirSync(dirname(filePath), { recursive: true });
     let currentSize = 0;
@@ -121,7 +143,7 @@ function appendBoundedLog(filePath: string, entry: string, maxLogBytes: number):
     } catch {
       currentSize = 0;
     }
-    if (currentSize + Buffer.byteLength(boundedEntry, 'utf8') > safeMax) {
+    if (currentSize + entryBytes > safeMax) {
       const backupPath = `${filePath}.1`;
       try {
         renameSync(filePath, backupPath);
@@ -131,6 +153,16 @@ function appendBoundedLog(filePath: string, entry: string, maxLogBytes: number):
         } catch {
           // Ignore rotation cleanup errors.
         }
+      }
+      // Fail closed: if rotation/removal failed and appending would still exceed `safeMax`, skip writing.
+      let sizeAfterRotate = 0;
+      try {
+        sizeAfterRotate = statSync(filePath).size;
+      } catch {
+        sizeAfterRotate = 0;
+      }
+      if (sizeAfterRotate + entryBytes > safeMax) {
+        return;
       }
     }
     appendFileSync(filePath, boundedEntry, { encoding: 'utf8', mode: 0o600 });
@@ -148,6 +180,32 @@ export function runGuardedSync(
     fn();
   } catch (err) {
     reportError(source, err);
+  }
+}
+
+/**
+ * Dynamically load and start the main app module under an already-installed crash guard so
+ * even static dependency-graph evaluation failures during startup are contained cleanly.
+ */
+export async function bootWithCrashGuard(
+  loadMain: () => Promise<{ startPcApp?: () => Promise<void> }>,
+  guard: Pick<MainProcessCrashGuardHandle, 'reportError'>,
+): Promise<void> {
+  let mod: { startPcApp?: () => Promise<void> };
+  try {
+    mod = await loadMain();
+  } catch (err) {
+    guard.reportError('bootstrap.import', err);
+    return;
+  }
+  if (typeof mod?.startPcApp !== 'function') {
+    guard.reportError('bootstrap.missingStart', new Error('main module missing startPcApp export'));
+    return;
+  }
+  try {
+    await mod.startPcApp();
+  } catch (err) {
+    guard.reportError('startup', err);
   }
 }
 
