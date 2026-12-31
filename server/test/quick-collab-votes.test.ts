@@ -13,6 +13,7 @@ import {
   QUICK_COLLAB_VOTE_API_PATH,
   QUICK_COLLAB_VOTE_ERRORS,
   QUICK_COLLAB_VOTE_STATUS,
+  QUICK_COLLAB_VOTE_VISIBILITY,
   QUICK_COLLAB_VOTE_WS_MSG,
   quickCollabVoteOwnerKey,
   quickCollabVoteVoterKey,
@@ -36,6 +37,7 @@ interface VoteRow {
   eligible_voters_json: string;
   ballots_json: string;
   status: 'open' | 'closed';
+  visibility?: 'blind' | 'public';
   winner_index: number | null;
   version: number;
   created_at: number;
@@ -300,6 +302,7 @@ function createFakeVoteDb() {
         eligible_voters_json: String(params[7]),
         ballots_json: '[]',
         status: 'open',
+        visibility: params[10] === 'public' ? 'public' : 'blind',
         winner_index: null,
         version: 1,
         created_at: Number(params[9]),
@@ -1479,5 +1482,147 @@ describe('quick-collab votes API', () => {
       message?: { recentContext?: Array<{ text: string }> };
     } | undefined;
     expect(afterCloseDelivery?.message?.recentContext?.some((item) => item.text.includes('SECRET_SPOILER'))).toBe(true);
+  });
+
+  it('defaults omitted visibility to blind, rejects invalid visibility with 400, serves live unredacted public ballots, and falls back legacy rows to blind', async () => {
+    // 1. Invalid visibility values must return HTTP 400 without silently coercing.
+    for (const badVisibility of ['secret', 'PUBLIC', '', 123, true]) {
+      const badRes = await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/create`, {
+        method: 'POST',
+        headers: daemonHeaders(),
+        body: JSON.stringify({
+          hostSessionKey: 'deck_proj_brain',
+          question: 'Bad visibility?',
+          options: ['A', 'B'],
+          visibility: badVisibility,
+        }),
+      });
+      expect(badRes.status).toBe(400);
+      expect(((await badRes.json()) as { error: string }).error).toBe(QUICK_COLLAB_VOTE_ERRORS.INVALID_REQUEST);
+    }
+
+    // 2. Default (omitted visibility) is blind and hides peer ballots while open.
+    const blindCreateRes = await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/create`, {
+      method: 'POST',
+      headers: daemonHeaders(),
+      body: JSON.stringify({
+        hostSessionKey: 'deck_proj_brain',
+        question: 'Default blind poll?',
+        options: ['Alpha', 'Beta'],
+      }),
+    });
+    expect(blindCreateRes.status).toBe(201);
+    const blindVote = ((await blindCreateRes.json()) as { vote: QuickCollabVoteRecord }).vote;
+    expect(blindVote.visibility).toBe(QUICK_COLLAB_VOTE_VISIBILITY.BLIND);
+    expect(blindVote.blindRedacted).toBe(true);
+    const blindPrompt = fake.messages.find((m) => m.body.includes(blindVote.id))?.body ?? '';
+    expect(blindPrompt).toContain('Blind ballot');
+
+    const aliceBlindCast = await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${blindVote.id}/cast`, {
+      method: 'POST',
+      headers: daemonHeaders(),
+      body: JSON.stringify({
+        voterSessionKey: 'deck_alpha_brain',
+        optionIndex: 0,
+        reason: 'Blind choice rationale',
+      }),
+    });
+    expect(aliceBlindCast.status).toBe(200);
+
+    const bobBlindGet = await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${blindVote.id}?sessionKey=deck_beta_brain`, {
+      method: 'GET',
+      headers: daemonHeaders('srv_peer', peerToken),
+    });
+    expect(bobBlindGet.status).toBe(200);
+    const bobBlindView = ((await bobBlindGet.json()) as { vote: QuickCollabVoteRecord }).vote;
+    expect(bobBlindView.visibility).toBe(QUICK_COLLAB_VOTE_VISIBILITY.BLIND);
+    expect(bobBlindView.blindRedacted).toBe(true);
+    expect(bobBlindView.ballots).toHaveLength(0);
+    expect(bobBlindView.tally.totalVotes).toBe(1);
+    expect(bobBlindView.tally.options.every((o) => o.count === 0 && o.percent === 0 && o.ballots.length === 0)).toBe(true);
+
+    // 3. Explicit public visibility reveals live peer ballots/counts/percentages/reasons while open.
+    const pubCreateRes = await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/create`, {
+      method: 'POST',
+      headers: daemonHeaders(),
+      body: JSON.stringify({
+        hostSessionKey: 'deck_proj_brain',
+        question: 'Public live poll?',
+        options: ['Ship now', 'Wait'],
+        visibility: QUICK_COLLAB_VOTE_VISIBILITY.PUBLIC,
+      }),
+    });
+    expect(pubCreateRes.status).toBe(201);
+    const pubVote = ((await pubCreateRes.json()) as { vote: QuickCollabVoteRecord }).vote;
+    expect(pubVote.visibility).toBe(QUICK_COLLAB_VOTE_VISIBILITY.PUBLIC);
+    expect(pubVote.blindRedacted).toBe(false);
+    const pubPrompt = fake.messages.find((m) => m.body.includes(pubVote.id))?.body ?? '';
+    expect(pubPrompt).toContain('Public ballot');
+    expect(pubPrompt).not.toContain('Blind ballot');
+
+    const alicePubCast = await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${pubVote.id}/cast`, {
+      method: 'POST',
+      headers: daemonHeaders(),
+      body: JSON.stringify({
+        voterSessionKey: 'deck_alpha_brain',
+        optionIndex: 0,
+        reason: 'Tests green and rollback ready',
+      }),
+    });
+    expect(alicePubCast.status).toBe(200);
+    const alicePubView = ((await alicePubCast.json()) as { vote: QuickCollabVoteRecord }).vote;
+    expect(alicePubView.blindRedacted).toBe(false);
+    expect(alicePubView.tally.options[0]?.count).toBe(1);
+    expect(alicePubView.tally.options[0]?.percent).toBe(100);
+
+    const bobPubGet = await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${pubVote.id}?sessionKey=deck_beta_brain`, {
+      method: 'GET',
+      headers: daemonHeaders('srv_peer', peerToken),
+    });
+    expect(bobPubGet.status).toBe(200);
+    const bobPubView = ((await bobPubGet.json()) as { vote: QuickCollabVoteRecord }).vote;
+    expect(bobPubView.visibility).toBe(QUICK_COLLAB_VOTE_VISIBILITY.PUBLIC);
+    expect(bobPubView.blindRedacted).toBe(false);
+    expect(bobPubView.ballots).toHaveLength(1);
+    expect(bobPubView.ballots[0]?.alias).toBe('Alice');
+    expect(bobPubView.ballots[0]?.reason).toBe('Tests green and rollback ready');
+    expect(bobPubView.tally.options[0]?.count).toBe(1);
+    expect(bobPubView.tally.options[0]?.percent).toBe(100);
+
+    // 4. Legacy DB row missing visibility column falls back safely to blind while open.
+    const storedBlind = fake.votes.find((v) => v.id === blindVote.id)!;
+    delete storedBlind.visibility;
+    const legacyGet = await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${blindVote.id}?sessionKey=deck_beta_brain`, {
+      method: 'GET',
+      headers: daemonHeaders('srv_peer', peerToken),
+    });
+    expect(legacyGet.status).toBe(200);
+    const legacyView = ((await legacyGet.json()) as { vote: QuickCollabVoteRecord }).vote;
+    expect(legacyView.visibility).toBe(QUICK_COLLAB_VOTE_VISIBILITY.BLIND);
+    expect(legacyView.blindRedacted).toBe(true);
+    expect(legacyView.ballots).toHaveLength(0);
+
+    // 5. Closing either blind or public vote reveals full authoritative tally/winner.
+    const closeBlindRes = await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${blindVote.id}/close`, {
+      method: 'POST',
+      headers: webHeaders(),
+      body: JSON.stringify({}),
+    });
+    expect(closeBlindRes.status).toBe(200);
+    const closedBlind = ((await closeBlindRes.json()) as { vote: QuickCollabVoteRecord }).vote;
+    expect(closedBlind.status).toBe(QUICK_COLLAB_VOTE_STATUS.CLOSED);
+    expect(closedBlind.tally.winnerIndex).toBe(0);
+    expect(closedBlind.ballots).toHaveLength(1);
+
+    const closePubRes = await app.request(`${QUICK_COLLAB_VOTE_API_PATH}/${pubVote.id}/close`, {
+      method: 'POST',
+      headers: webHeaders(),
+      body: JSON.stringify({}),
+    });
+    expect(closePubRes.status).toBe(200);
+    const closedPub = ((await closePubRes.json()) as { vote: QuickCollabVoteRecord }).vote;
+    expect(closedPub.status).toBe(QUICK_COLLAB_VOTE_STATUS.CLOSED);
+    expect(closedPub.tally.winnerIndex).toBe(0);
+    expect(closedPub.ballots).toHaveLength(1);
   });
 });

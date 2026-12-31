@@ -7742,7 +7742,9 @@
     "option_count": "{{count}} ({{percent}}%)",
     "human_label": "Владелец",
     "ai_label": "ИИ",
-    "action_failed": "Ошибка голосования"
+    "action_failed": "Ошибка голосования",
+    "visibility_blind": "Тайное",
+    "visibility_public": "Открытое"
   },
   "quick_collab_approval": {
     "badge": "Согласование",

@@ -7,13 +7,18 @@ import {
   QUICK_COLLAB_VOTE_MCP_TOOL,
   QUICK_COLLAB_VOTE_STATUS,
   QUICK_COLLAB_VOTE_TIMELINE_EVENT,
+  QUICK_COLLAB_VOTE_VISIBILITY,
+  QUICK_COLLAB_VOTE_VISIBILITIES,
   QUICK_COLLAB_VOTE_WS_MSG,
   computeQuickCollabVoteTally,
   extractQuickCollabVoteIdFromPrompt,
   formatQuickCollabVotePrompt,
   formatQuickCollabVoteSummary,
+  normalizeQuickCollabVoteRecord,
+  normalizeQuickCollabVoteVisibility,
   quickCollabVoteTimelineEventId,
   redactQuickCollabVoteForBlindViewer,
+  validateQuickCollabVoteCreateInput,
   validateQuickCollabVoteReason,
   type QuickCollabVoteRecord,
 } from '../../shared/quick-collab-votes.js';
@@ -70,6 +75,8 @@ describe('quick_collab_vote daemon MCP & timeline updates', () => {
     const contract = MEMORY_MCP_TOOL_CONTRACTS[MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_VOTE];
     const actionProp = (contract.inputSchema as { properties?: { action?: { enum?: string[] } } }).properties?.action;
     expect(actionProp?.enum).toEqual([...QUICK_COLLAB_VOTE_ACTIONS]);
+    const visibilityProp = (contract.inputSchema as { properties?: { visibility?: { enum?: string[] } } }).properties?.visibility;
+    expect(visibilityProp?.enum).toEqual([...QUICK_COLLAB_VOTE_VISIBILITIES]);
   });
 
   it('dispatches create, cast, status, and close actions with daemon auth and authority headers', async () => {
@@ -173,6 +180,12 @@ describe('quick_collab_vote daemon MCP & timeline updates', () => {
       .rejects.toThrow(/non-negative integer/);
     await expect(executeQuickCollabVoteMcp('deck_w1', { action: QUICK_COLLAB_VOTE_ACTION.STATUS }, deps))
       .rejects.toThrow(/voteId is required/);
+    await expect(executeQuickCollabVoteMcp('deck_proj_brain', {
+      action: QUICK_COLLAB_VOTE_ACTION.CREATE,
+      question: 'Q?',
+      options: ['A', 'B'],
+      visibility: 'secret' as never,
+    }, deps)).rejects.toThrow(/visibility must be "blind" or "public"/);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
@@ -338,10 +351,48 @@ describe('quick_collab_vote daemon MCP & timeline updates', () => {
 
     const closedVote = makeVote({ ...openVote, status: QUICK_COLLAB_VOTE_STATUS.CLOSED });
     const revealed = redactQuickCollabVoteForBlindViewer(closedVote, 'srv_1/deck_w1');
-    expect(revealed.blindRedacted).toBeUndefined();
+    expect(revealed.blindRedacted).toBe(false);
     expect(revealed.ballots).toHaveLength(2);
     expect(revealed.tally.options[0]?.count).toBe(1);
     expect(revealed.tally.options[1]?.count).toBe(1);
+
+    // Public open vote is unredacted live (blindRedacted: false) and prompt states public rules.
+    const publicOpen = makeVote({ ...openVote, visibility: QUICK_COLLAB_VOTE_VISIBILITY.PUBLIC });
+    const publicView = redactQuickCollabVoteForBlindViewer(publicOpen, 'srv_1/deck_w1');
+    expect(publicView.visibility).toBe(QUICK_COLLAB_VOTE_VISIBILITY.PUBLIC);
+    expect(publicView.blindRedacted).toBe(false);
+    expect(publicView.ballots).toHaveLength(2);
+    expect(publicView.tally.options[0]?.count).toBe(1);
+    expect(publicView.tally.options[1]?.count).toBe(1);
+
+    const publicPrompt = formatQuickCollabVotePrompt({
+      voteId: 'qcv_pub',
+      question: 'Public poll?',
+      options: ['A', 'B'],
+      visibility: QUICK_COLLAB_VOTE_VISIBILITY.PUBLIC,
+    });
+    expect(publicPrompt).toContain('Public ballot');
+    expect(publicPrompt).toContain('visible live while open');
+    expect(publicPrompt).not.toContain('Blind ballot');
+
+    // Legacy missing visibility normalizes to blind; invalid visibility rejected on create.
+    expect(normalizeQuickCollabVoteVisibility(undefined)).toBe(QUICK_COLLAB_VOTE_VISIBILITY.BLIND);
+    expect(normalizeQuickCollabVoteVisibility('garbage')).toBe(QUICK_COLLAB_VOTE_VISIBILITY.BLIND);
+    expect(normalizeQuickCollabVoteRecord(makeVote({ visibility: undefined })).visibility).toBe(QUICK_COLLAB_VOTE_VISIBILITY.BLIND);
+    expect(validateQuickCollabVoteCreateInput({ question: 'Q?', options: ['A', 'B'], visibility: 'secret' }).ok).toBe(false);
+    expect(validateQuickCollabVoteCreateInput({ question: 'Q?', options: ['A', 'B'], visibility: 123 }).ok).toBe(false);
+    expect(validateQuickCollabVoteCreateInput({ question: 'Q?', options: ['A', 'B'] })).toEqual({
+      ok: true,
+      question: 'Q?',
+      options: ['A', 'B'],
+      visibility: QUICK_COLLAB_VOTE_VISIBILITY.BLIND,
+    });
+    expect(validateQuickCollabVoteCreateInput({ question: 'Q?', options: ['A', 'B'], visibility: 'public' })).toEqual({
+      ok: true,
+      question: 'Q?',
+      options: ['A', 'B'],
+      visibility: QUICK_COLLAB_VOTE_VISIBILITY.PUBLIC,
+    });
 
     const summary = formatQuickCollabVoteSummary(closedVote);
     expect(summary).toContain('key divergences');

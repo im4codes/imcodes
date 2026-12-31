@@ -7742,7 +7742,9 @@
     "option_count": "{{count}} ({{percent}}%)",
     "human_label": "Owner",
     "ai_label": "AI",
-    "action_failed": "Vote action failed"
+    "action_failed": "Vote action failed",
+    "visibility_blind": "Blind",
+    "visibility_public": "Public"
   },
   "quick_collab_approval": {
     "badge": "Approval",

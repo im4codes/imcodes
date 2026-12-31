@@ -22,6 +22,7 @@ import {
   computeQuickCollabVoteTally,
   formatQuickCollabVotePrompt,
   formatQuickCollabVoteSummary,
+  normalizeQuickCollabVoteVisibility,
   quickCollabVoteOwnerKey,
   quickCollabVoteVoterKey,
   quickCollabVoteWakeupBatchId,
@@ -32,6 +33,7 @@ import {
   type QuickCollabVoteRecord,
   type QuickCollabVoteStatus,
   type QuickCollabVoteUpdatedFrame,
+  type QuickCollabVoteVisibility,
   type QuickCollabVoteVoter,
 } from '../../../shared/quick-collab-votes.js';
 import logger from '../util/logger.js';
@@ -56,6 +58,7 @@ interface QuickCollabVoteRow {
   eligible_voters_json: string;
   ballots_json: string;
   status: QuickCollabVoteStatus;
+  visibility?: QuickCollabVoteVisibility | string | null;
   winner_index: number | null;
   version?: number | string | null;
   created_at: number | string;
@@ -99,6 +102,7 @@ function rowToVoteRecord(row: QuickCollabVoteRow): QuickCollabVoteRecord {
   const status: QuickCollabVoteStatus = row.status === QUICK_COLLAB_VOTE_STATUS.CLOSED
     ? QUICK_COLLAB_VOTE_STATUS.CLOSED
     : QUICK_COLLAB_VOTE_STATUS.OPEN;
+  const visibility = normalizeQuickCollabVoteVisibility(row.visibility);
   const tally = computeQuickCollabVoteTally(options, ballots, eligibleVoters, status);
   const rawVersion = row.version === null || row.version === undefined ? 1 : toNum(row.version);
   return {
@@ -111,6 +115,7 @@ function rowToVoteRecord(row: QuickCollabVoteRow): QuickCollabVoteRecord {
     eligibleVoters,
     ballots,
     status,
+    visibility,
     winnerIndex: row.winner_index === null || row.winner_index === undefined ? tally.winnerIndex : toNum(row.winner_index),
     version: rawVersion > 0 ? Math.floor(rawVersion) : 1,
     createdAt: toNum(row.created_at),
@@ -363,6 +368,7 @@ quickCollabVoteRoutes.post('/create', async (c) => {
   const validated = validateQuickCollabVoteCreateInput({
     question: body?.question,
     options: body?.options,
+    visibility: body?.visibility,
   });
   if (!validated.ok) {
     return c.json({ error: QUICK_COLLAB_VOTE_ERRORS.INVALID_REQUEST, message: validated.message }, 400);
@@ -371,7 +377,7 @@ quickCollabVoteRoutes.post('/create', async (c) => {
     return c.json({ error: QUICK_COLLAB_VOTE_ERRORS.INVALID_REQUEST, message: 'includeHost must be a boolean' }, 400);
   }
   const includeHost = body?.includeHost === true;
-  const { question, options } = validated;
+  const { question, options, visibility } = validated;
 
   const requestedThreadId = typeof body?.threadId === 'string' && body.threadId.trim()
     ? body.threadId.trim()
@@ -387,7 +393,7 @@ quickCollabVoteRoutes.post('/create', async (c) => {
   if (!threadRes.ok) return c.json({ error: threadRes.error, message: threadRes.message }, threadRes.status);
 
   const voteId = `qcv_${randomUUID()}`;
-  const promptBody = formatQuickCollabVotePrompt({ voteId, question, options });
+  const promptBody = formatQuickCollabVotePrompt({ voteId, question, options, visibility });
   let insertedVoteRow: QuickCollabVoteRow | null = null;
 
   // Reuse executeQuickCollabSendBatch({ all: true }) so active-member filtering,
@@ -434,8 +440,8 @@ quickCollabVoteRoutes.post('/create', async (c) => {
         `INSERT INTO quick_collab_votes (
            id, thread_id, user_id, host_server_id, host_session_key,
            question, options_json, eligible_voters_json, ballots_json,
-           status, winner_index, version, created_at, closed_at
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, '[]', $9, NULL, 1, $10, NULL)
+           status, winner_index, version, created_at, closed_at, visibility
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, '[]', $9, NULL, 1, $10, NULL, $11)
          RETURNING *`,
         [
           voteId,
@@ -448,6 +454,7 @@ quickCollabVoteRoutes.post('/create', async (c) => {
           JSON.stringify(eligibleVoters),
           QUICK_COLLAB_VOTE_STATUS.OPEN,
           now,
+          visibility,
         ],
       );
       if (!insertedVoteRow) {

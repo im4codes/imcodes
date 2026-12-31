@@ -129,7 +129,7 @@ import {
 import { CALLBACK_MAX_METADATA_BYTES, CALLBACK_MAX_RELATED_TASK_ID_CHARS, CALLBACK_MAX_SOURCE_CHARS, CALLBACK_MAX_SUMMARY_CHARS, CALLBACK_MCP_TOOLS, CALLBACK_UPDATE_STATUSES } from './callback-types.js';
 import { COLLAB_ATTACHMENT_RELAY_LIMITS, COLLAB_LIMITS, COLLAB_MCP_TOOLS, COLLAB_SEND_OUTCOMES } from './cross-server-collab.js';
 import { QUICK_COLLAB_LIMITS, QUICK_COLLAB_MCP_TOOLS } from './quick-collab-agents.js';
-import { QUICK_COLLAB_VOTE_ACTIONS } from './quick-collab-votes.js';
+import { QUICK_COLLAB_VOTE_ACTIONS, QUICK_COLLAB_VOTE_VISIBILITIES } from './quick-collab-votes.js';
 export {
   MEMORY_MCP_SEND_DELIVERY_MODES,
   type MemoryMcpSendDeliveryMode,
@@ -2235,11 +2235,12 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_VOTE]: {
     name: MEMORY_MCP_TOOL_NAMES.QUICK_COLLAB_VOTE,
-    description: 'Blind group vote (create/cast/status/close); cast needs substantive reason, oppose only on real risk/flaw.',
+    description: 'Group vote (default blind|public); real reason, oppose real flaw.',
     inputSchema: objectSchema({
       action: stringSchema(QUICK_COLLAB_VOTE_ACTIONS.join('|'), { enum: [...QUICK_COLLAB_VOTE_ACTIONS] }),
       question: stringSchema('Question.'),
       options: { type: 'array', description: '2-8 neutral choices.', items: { type: 'string' } },
+      visibility: stringSchema('blind|public.', { enum: [...QUICK_COLLAB_VOTE_VISIBILITIES] }),
       threadId: stringSchema('Thread id.'),
       includeHost: booleanSchema('Include host in quorum.'),
       voteId: stringSchema('Vote id.'),

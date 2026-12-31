@@ -32,6 +32,23 @@
   color: #cbd5e1;
 }
 
+.chat-quick-collab-vote-visibility {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+}
+
+.chat-quick-collab-vote-visibility.is-blind {
+  background: rgba(139, 92, 246, 0.2);
+  color: #ddd6fe;
+}
+
+.chat-quick-collab-vote-visibility.is-public {
+  background: rgba(56, 189, 248, 0.2);
+  color: #bae6fd;
+}
+
 .chat-quick-collab-vote-outcome {
   font-size: 11px;
   color: var(--text-muted, #94a3b8);

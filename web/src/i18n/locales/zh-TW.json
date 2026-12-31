@@ -7742,7 +7742,9 @@
     "option_count": "{{count}} 票 ({{percent}}%)",
     "human_label": "人類",
     "ai_label": "AI",
-    "action_failed": "投票操作失敗"
+    "action_failed": "投票操作失敗",
+    "visibility_blind": "盲投",
+    "visibility_public": "公開"
   },
   "quick_collab_approval": {
     "badge": "審批",

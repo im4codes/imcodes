@@ -7837,7 +7837,7 @@
     },
     {
       "name": "quick_collab_vote",
-      "description": "Blind group vote (create/cast/status/close); cast needs substantive reason, oppose only on real risk/flaw.",
+      "description": "Group vote (default blind|public); real reason, oppose real flaw.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -7864,6 +7864,13 @@
               "minLength": 1,
               "maxLength": 120
             }
+          },
+          "visibility": {
+            "type": "string",
+            "enum": [
+              "blind",
+              "public"
+            ]
           },
           "threadId": {
             "type": "string",

@@ -7742,7 +7742,9 @@
     "option_count": "{{count}} 票 ({{percent}}%)",
     "human_label": "オーナー",
     "ai_label": "AI",
-    "action_failed": "投票操作に失敗しました"
+    "action_failed": "投票操作に失敗しました",
+    "visibility_blind": "ブラインド",
+    "visibility_public": "公開"
   },
   "quick_collab_approval": {
     "badge": "承認",

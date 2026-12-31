@@ -16,6 +16,7 @@ import {
   type QuickCollabVoteAction,
   type QuickCollabVoteRecord,
   type QuickCollabVoteUpdatedFrame,
+  type QuickCollabVoteVisibility,
 } from '../../shared/quick-collab-votes.js';
 import { timelineEmitter } from './timeline-emitter.js';
 import {
@@ -33,6 +34,7 @@ export interface QuickCollabVoteMcpInput {
   action: QuickCollabVoteAction;
   question?: string;
   options?: string[];
+  visibility?: QuickCollabVoteVisibility;
   threadId?: string;
   includeHost?: boolean;
   voteId?: string;
@@ -45,6 +47,7 @@ export async function clientQuickCollabVoteCreate(
     hostSessionKey: string;
     question: string;
     options: string[];
+    visibility?: QuickCollabVoteVisibility;
     threadId?: string;
     includeHost?: boolean;
   },
@@ -116,6 +119,7 @@ export async function executeQuickCollabVoteMcp(
     const validated = validateQuickCollabVoteCreateInput({
       question: input.question,
       options: input.options,
+      visibility: input.visibility,
     });
     if (!validated.ok) {
       throw new QuickCollabClientError('validation_failed', validated.message);
@@ -128,6 +132,7 @@ export async function executeQuickCollabVoteMcp(
         hostSessionKey: sessionName,
         question: validated.question,
         options: validated.options,
+        ...(input.visibility !== undefined && input.visibility !== null ? { visibility: validated.visibility } : {}),
         ...(input.threadId ? { threadId: input.threadId } : {}),
         ...(input.includeHost !== undefined ? { includeHost: input.includeHost } : {}),
       },

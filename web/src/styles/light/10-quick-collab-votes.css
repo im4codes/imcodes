@@ -24,6 +24,16 @@ html[data-theme="light"] .chat-quick-collab-vote-status.is-closed {
   color: #334155;
 }
 
+html[data-theme="light"] .chat-quick-collab-vote-visibility.is-blind {
+  background: rgba(124, 58, 237, 0.14);
+  color: #5b21b6;
+}
+
+html[data-theme="light"] .chat-quick-collab-vote-visibility.is-public {
+  background: rgba(2, 132, 199, 0.14);
+  color: #075985;
+}
+
 html[data-theme="light"] .chat-quick-collab-vote-outcome {
   color: #475569;
 }

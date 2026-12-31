@@ -7742,7 +7742,9 @@
     "option_count": "{{count}} ({{percent}}%)",
     "human_label": "Propietario",
     "ai_label": "IA",
-    "action_failed": "No se pudo completar la votación"
+    "action_failed": "No se pudo completar la votación",
+    "visibility_blind": "Ciega",
+    "visibility_public": "Pública"
   },
   "quick_collab_approval": {
     "badge": "Aprobación",

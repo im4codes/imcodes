@@ -2,8 +2,10 @@ import { useEffect, useMemo, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import {
   QUICK_COLLAB_VOTE_STATUS,
+  QUICK_COLLAB_VOTE_VISIBILITY,
   QUICK_COLLAB_VOTE_WS_MSG,
   normalizeQuickCollabVoteRecord,
+  normalizeQuickCollabVoteVisibility,
   quickCollabVoteOwnerKey,
   shouldAcceptQuickCollabVoteSnapshot,
   type QuickCollabVoteRecord,
@@ -76,6 +78,11 @@ export function QuickCollabVoteCard({
   }, [currentUserId, vote.ballots]);
 
   const isClosed = vote.status === QUICK_COLLAB_VOTE_STATUS.CLOSED;
+  const visibility = normalizeQuickCollabVoteVisibility(vote.visibility);
+  const isPublic = visibility === QUICK_COLLAB_VOTE_VISIBILITY.PUBLIC;
+  const visibilityLabel = isPublic
+    ? t('quick_collab_vote.visibility_public')
+    : t('quick_collab_vote.visibility_blind');
   const canInteract = !isClosed && pendingAction === null;
 
   const handleCast = async (optionIndex: number) => {
@@ -139,6 +146,9 @@ export function QuickCollabVoteCard({
         </span>
         <span class={`chat-quick-collab-vote-status${isClosed ? ' is-closed' : ' is-open'}`}>
           {statusLabel}
+        </span>
+        <span class={`chat-quick-collab-vote-visibility${isPublic ? ' is-public' : ' is-blind'}`}>
+          {visibilityLabel}
         </span>
         <span class="chat-quick-collab-vote-outcome">{outcomeText}</span>
         {!isClosed && (

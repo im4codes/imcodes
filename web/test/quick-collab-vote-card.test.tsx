@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/preact';
 import {
   QUICK_COLLAB_VOTE_STATUS,
+  QUICK_COLLAB_VOTE_VISIBILITY,
   QUICK_COLLAB_VOTE_WS_MSG,
   computeQuickCollabVoteTally,
   formatQuickCollabVoteSummary,
@@ -123,6 +124,7 @@ describe('QuickCollabVoteCard', () => {
     );
 
     expect(getByText('Which approach?')).toBeTruthy();
+    expect(getByText('quick_collab_vote.visibility_blind')).toBeTruthy();
     expect(getByText('Alice')).toBeTruthy();
     expect(getByText('Lower latency')).toBeTruthy();
     expect(getByText('quick_collab_vote.ai_label')).toBeTruthy();
@@ -369,5 +371,36 @@ describe('QuickCollabVoteCard', () => {
       />,
     );
     expect(renderedEmpty.getByText('quick_collab_vote.outcome_none')).toBeTruthy();
+  });
+
+  it('displays public visibility pill for public votes and defaults legacy omitted visibility to blind', () => {
+    const publicVote = makeVote({
+      id: 'qcv_pub_1',
+      visibility: QUICK_COLLAB_VOTE_VISIBILITY.PUBLIC,
+    });
+    const pubRender = render(
+      <QuickCollabVoteCard
+        eventId="quick-collab-vote:qcv_pub_1"
+        initialVote={publicVote}
+        serverId="srv_1"
+      />,
+    );
+    const pubPill = pubRender.getByText('quick_collab_vote.visibility_public');
+    expect(pubPill.className).toContain('is-public');
+    expect(pubRender.queryByText('quick_collab_vote.visibility_blind')).toBeNull();
+
+    cleanup();
+    const legacyVote = makeVote({ id: 'qcv_legacy_1' });
+    delete legacyVote.visibility;
+    const legacyRender = render(
+      <QuickCollabVoteCard
+        eventId="quick-collab-vote:qcv_legacy_1"
+        initialVote={legacyVote}
+        serverId="srv_1"
+      />,
+    );
+    const blindPill = legacyRender.getByText('quick_collab_vote.visibility_blind');
+    expect(blindPill.className).toContain('is-blind');
+    expect(legacyRender.queryByText('quick_collab_vote.visibility_public')).toBeNull();
   });
 });

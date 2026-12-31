@@ -7742,7 +7742,9 @@
     "option_count": "{{count}}표 ({{percent}}%)",
     "human_label": "소유자",
     "ai_label": "AI",
-    "action_failed": "투표 작업에 실패했습니다"
+    "action_failed": "투표 작업에 실패했습니다",
+    "visibility_blind": "비밀투표",
+    "visibility_public": "공개투표"
   },
   "quick_collab_approval": {
     "badge": "승인",

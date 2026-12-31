@@ -98,6 +98,41 @@ export const QUICK_COLLAB_VOTE_ACTIONS = Object.freeze([
   QUICK_COLLAB_VOTE_ACTION.CLOSE,
 ] as const);
 
+export const QUICK_COLLAB_VOTE_VISIBILITY = Object.freeze({
+  BLIND: 'blind',
+  PUBLIC: 'public',
+} as const);
+export type QuickCollabVoteVisibility =
+  (typeof QUICK_COLLAB_VOTE_VISIBILITY)[keyof typeof QUICK_COLLAB_VOTE_VISIBILITY];
+
+export const QUICK_COLLAB_VOTE_VISIBILITIES = Object.freeze([
+  QUICK_COLLAB_VOTE_VISIBILITY.BLIND,
+  QUICK_COLLAB_VOTE_VISIBILITY.PUBLIC,
+] as const);
+
+export const DEFAULT_QUICK_COLLAB_VOTE_VISIBILITY: QuickCollabVoteVisibility =
+  QUICK_COLLAB_VOTE_VISIBILITY.BLIND;
+
+export function normalizeQuickCollabVoteVisibility(raw: unknown): QuickCollabVoteVisibility {
+  return raw === QUICK_COLLAB_VOTE_VISIBILITY.PUBLIC
+    ? QUICK_COLLAB_VOTE_VISIBILITY.PUBLIC
+    : DEFAULT_QUICK_COLLAB_VOTE_VISIBILITY;
+}
+
+export function validateQuickCollabVoteVisibility(
+  raw: unknown,
+):
+  | { ok: true; visibility: QuickCollabVoteVisibility }
+  | { ok: false; message: string } {
+  if (raw === undefined || raw === null) {
+    return { ok: true, visibility: DEFAULT_QUICK_COLLAB_VOTE_VISIBILITY };
+  }
+  if (raw === QUICK_COLLAB_VOTE_VISIBILITY.BLIND || raw === QUICK_COLLAB_VOTE_VISIBILITY.PUBLIC) {
+    return { ok: true, visibility: raw };
+  }
+  return { ok: false, message: 'visibility must be "blind" or "public"' };
+}
+
 export const QUICK_COLLAB_VOTE_LIMITS = Object.freeze({
   MIN_OPTIONS: 2,
   MAX_OPTIONS: 8,
@@ -161,6 +196,7 @@ export interface QuickCollabVoteRecord {
   eligibleVoters: QuickCollabVoteVoter[];
   ballots: QuickCollabVoteBallot[];
   status: QuickCollabVoteStatus;
+  visibility?: QuickCollabVoteVisibility;
   winnerIndex: number | null;
   version?: number;
   createdAt: number;
@@ -226,7 +262,8 @@ export function extractQuickCollabVoteIdFromPrompt(text: string | null | undefin
 }
 
 /**
- * Redact other voters' selections and reasons while a vote is still `open`.
+ * Redact other voters' selections and reasons while a blind vote is still `open`.
+ * Public votes and closed votes are returned unredacted with `blindRedacted: false`.
  * Preserves progress counts (`totalVotes`, `eligibleCount`, `eligibleVotedCount`)
  * and the caller's own ballot so agents can verify their vote landed without
  * observing peer choices before reveal.
@@ -236,8 +273,11 @@ export function redactQuickCollabVoteForBlindViewer(
   viewerVoterKey: string,
 ): QuickCollabVoteRecord {
   const normalized = normalizeQuickCollabVoteRecord(vote);
-  if (normalized.status !== QUICK_COLLAB_VOTE_STATUS.OPEN) {
-    return normalized;
+  if (
+    normalized.visibility === QUICK_COLLAB_VOTE_VISIBILITY.PUBLIC
+    || normalized.status !== QUICK_COLLAB_VOTE_STATUS.OPEN
+  ) {
+    return { ...normalized, blindRedacted: false };
   }
   const ownBallots = normalized.ballots.filter((b) => b.voterKey === viewerVoterKey);
   return {
@@ -270,9 +310,14 @@ function codePointLength(value: string): number {
 export function validateQuickCollabVoteCreateInput(input: {
   question: unknown;
   options: unknown;
+  visibility?: unknown;
 }):
-  | { ok: true; question: string; options: string[] }
+  | { ok: true; question: string; options: string[]; visibility: QuickCollabVoteVisibility }
   | { ok: false; message: string } {
+  const visibilityRes = validateQuickCollabVoteVisibility(input.visibility);
+  if (!visibilityRes.ok) {
+    return visibilityRes;
+  }
   if (typeof input.question !== 'string') {
     return { ok: false, message: 'question is required' };
   }
@@ -321,7 +366,7 @@ export function validateQuickCollabVoteCreateInput(input: {
     }
     options.push(trimmed);
   }
-  return { ok: true, question, options };
+  return { ok: true, question, options, visibility: visibilityRes.visibility };
 }
 
 export function validateQuickCollabVoteReason(
@@ -474,10 +519,11 @@ export function normalizeQuickCollabVoteRecord(raw: QuickCollabVoteRecord): Quic
   const status = raw.status === QUICK_COLLAB_VOTE_STATUS.CLOSED
     ? QUICK_COLLAB_VOTE_STATUS.CLOSED
     : QUICK_COLLAB_VOTE_STATUS.OPEN;
+  const visibility = normalizeQuickCollabVoteVisibility(raw.visibility);
   const tally = hasValidQuickCollabVoteTally(raw.tally) && raw.tally.options.length === options.length
     ? raw.tally
     : computeQuickCollabVoteTally(options, ballots, eligibleVoters, status);
-  return { ...raw, options, ballots, eligibleVoters, status, tally };
+  return { ...raw, options, ballots, eligibleVoters, status, visibility, tally };
 }
 
 function validVersion(vote: QuickCollabVoteRecord): number | null {
@@ -595,15 +641,23 @@ export function formatQuickCollabVotePrompt(input: {
   voteId: string;
   question: string;
   options: readonly string[];
+  visibility?: QuickCollabVoteVisibility;
 }): string {
+  const isPublic = normalizeQuickCollabVoteVisibility(input.visibility) === QUICK_COLLAB_VOTE_VISIBILITY.PUBLIC;
+  const rulesHeader = isPublic
+    ? '[Voting Rules — Public, Independent & Convergence-Focused]'
+    : '[Voting Rules — Blind, Independent & Convergence-Focused]';
+  const visibilityRule = isPublic
+    ? '1. Public ballot: Ballots and reasons are visible live while open. Still judge independently from first-hand evidence and give a substantive reason.'
+    : '1. Blind ballot: Other voters\' choices are hidden until close. Do NOT reveal or hint your chosen option in your reply text (a brief ack like "Ballot cast" suffices).';
   const lines = [
     `${QUICK_COLLAB_VOTE_PROMPT_PREFIX} voteId: ${input.voteId}`,
     `Question: ${input.question}`,
     'Options:',
     ...input.options.map((opt, idx) => `${idx}: ${opt}`),
     '',
-    '[Voting Rules — Blind, Independent & Convergence-Focused]',
-    '1. Blind ballot: Other voters\' choices are hidden until close. Do NOT reveal or hint your chosen option in your reply text (a brief ack like "Ballot cast" suffices).',
+    rulesHeader,
+    visibilityRule,
     '2. Independent evidence: Decide from first-hand code, files, and facts—do not defer to host framing or prior chat. Check at least 1 substantive risk or alternative trade-off before voting.',
     '3. Materiality & anti-nitpick (aligned with audit_convergence_v1): Oppose or choose an alternative ONLY for substantive issues (P0/P1 defects, unmet acceptance criteria, missing key evidence, or high-impact architectural/trade-off divergence). Do NOT oppose merely for contrarianism, style/wording/P3-P4 nitpicks, out-of-scope hypotheses, or settled product trade-offs; note minor improvements as non-blocking follow-ups inside reason without stalling convergence.',
     '4. Substantive reason required: Cite key evidence and the main risk/trade-off in reason (bare "ok", "agree", "+1", "同意", "同上" are rejected).',

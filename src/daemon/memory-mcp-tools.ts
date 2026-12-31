@@ -103,6 +103,8 @@ import {
   QUICK_COLLAB_VOTE_ACTIONS,
   QUICK_COLLAB_VOTE_ERRORS,
   QUICK_COLLAB_VOTE_LIMITS,
+  QUICK_COLLAB_VOTE_VISIBILITIES,
+  type QuickCollabVoteVisibility,
 } from '../../shared/quick-collab-votes.js';
 import { executeQuickCollabVoteMcp } from './quick-collab-vote-mcp.js';
 import {
@@ -9296,6 +9298,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
             'action',
             'question',
             'options',
+            'visibility',
             'threadId',
             'includeHost',
             'voteId',
@@ -9306,6 +9309,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
           const options = Array.isArray(args.options)
             ? args.options.filter((item): item is string => typeof item === 'string')
             : undefined;
+          const visibility = stringArg(args, 'visibility') as QuickCollabVoteVisibility | undefined;
           const optionIndex = typeof args.optionIndex === 'number' ? args.optionIndex : undefined;
           const includeHost = typeof args.includeHost === 'boolean' ? args.includeHost : undefined;
           try {
@@ -9315,6 +9319,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
                 action,
                 ...(stringArg(args, 'question') ? { question: stringArg(args, 'question') } : {}),
                 ...(options ? { options } : {}),
+                ...(visibility !== undefined ? { visibility } : {}),
                 ...(stringArg(args, 'threadId') ? { threadId: stringArg(args, 'threadId') } : {}),
                 ...(includeHost !== undefined ? { includeHost } : {}),
                 ...(stringArg(args, 'voteId') ? { voteId: stringArg(args, 'voteId') } : {}),
@@ -10150,6 +10155,7 @@ const schemas = {
     action: z.enum(QUICK_COLLAB_VOTE_ACTIONS),
     question: z.string().min(1).max(QUICK_COLLAB_VOTE_LIMITS.MAX_QUESTION_CHARS).optional(),
     options: z.array(z.string().min(1).max(QUICK_COLLAB_VOTE_LIMITS.MAX_OPTION_CHARS)).min(QUICK_COLLAB_VOTE_LIMITS.MIN_OPTIONS).max(QUICK_COLLAB_VOTE_LIMITS.MAX_OPTIONS).optional(),
+    visibility: z.enum(QUICK_COLLAB_VOTE_VISIBILITIES).optional(),
     threadId: z.string().min(1).max(128).optional(),
     includeHost: z.boolean().optional(),
     voteId: z.string().min(1).max(128).optional(),
