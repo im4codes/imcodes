@@ -21,6 +21,7 @@ import { __resetPrefCacheForTests } from '../../src/hooks/usePref.js';
 import { PREF_KEY_AUTO_DICTATE_ON_FOCUS } from '../../src/constants/prefs.js';
 import { setFileRelayUser } from '../../src/r2-relay-preference.js';
 import { loadAgyModelPreference } from '../../src/agy-model-preference.js';
+import { resetReconnectOutboxForTests } from '../../src/util/reconnect-send-outbox.js';
 
 if (!HTMLElement.prototype.scrollIntoView) {
   HTMLElement.prototype.scrollIntoView = vi.fn();
@@ -869,7 +870,9 @@ describe('SessionControls (attachments & uploads)', () => {
       seq: 1,
     }]));
     const ws = makeWs();
-    ws.sendSessionCommandUrgent.mockImplementationOnce(() => { throw new Error('local voice send failed'); });
+    ws.sendSessionCommandUrgent.mockImplementationOnce(() => {
+      throw Object.assign(new Error('local voice send rejected'), { status: 403 });
+    });
     const onSend = vi.fn();
     render(
       <SessionControls
@@ -887,7 +890,7 @@ describe('SessionControls (attachments & uploads)', () => {
     expect(onSend).toHaveBeenCalledWith(
       sessionName,
       '#1:(/tmp/voice-retry.png) voice combo message',
-      expect.objectContaining({ localFailure: 'local voice send failed' }),
+      expect.objectContaining({ localFailure: 'local voice send rejected' }),
     );
     expect(screen.getByText('voice-overlay-send')).toBeTruthy();
     expect(screen.getByTestId('attachment-tag-1').textContent).toBe('#1');
@@ -930,7 +933,9 @@ describe('SessionControls (attachments & uploads)', () => {
 
   it('retains a voice combo and attachments when confirmed local send rejects', async () => {
     const ws = makeWs();
-    ws.sendSessionCommandUrgent.mockImplementationOnce(() => { throw new Error('confirmed voice combo failed'); });
+    ws.sendSessionCommandUrgent.mockImplementationOnce(() => {
+      throw Object.assign(new Error('confirmed voice combo forbidden'), { status: 403 });
+    });
     const { dialog, onSend } = await openVoiceComboConfirmation(ws, 'voice-combo-reject');
 
     fireEvent.click(within(dialog).getByRole('button', { name: /^send$/i }));
@@ -938,7 +943,7 @@ describe('SessionControls (attachments & uploads)', () => {
     expect(onSend).toHaveBeenCalledWith(
       'voice-combo-reject',
       expect.stringContaining('voice combo message'),
-      expect.objectContaining({ localFailure: 'confirmed voice combo failed' }),
+      expect.objectContaining({ localFailure: 'confirmed voice combo forbidden' }),
     );
     expect(screen.getByText('voice-overlay-send')).toBeTruthy();
     expect(screen.getByTestId('attachment-tag-1').textContent).toBe('#1');
@@ -2269,19 +2274,42 @@ describe('SessionControls (attachments & uploads)', () => {
       commandId: expect.any(String),
     }));
     expect(ws.sendSessionCommand).not.toHaveBeenCalled();
-    expect(sendSessionViaHttpMock).toHaveBeenCalledWith('srv-http-fail', expect.objectContaining({
-      sessionName: 'qwen-session',
-      text: 'http reject test',
-      commandId: expect.any(String),
-    }));
+    expect(sendSessionViaHttpMock).toHaveBeenCalledWith(
+      'srv-http-fail',
+      expect.objectContaining({
+        sessionName: 'qwen-session',
+        text: 'http reject test',
+        commandId: expect.any(String),
+      }),
+    );
     const commandId = onSend.mock.calls[0]?.[2]?.commandId;
     expect(commandId).toEqual(expect.any(String));
 
+    // Transient 503 stays queued in reconnect outbox instead of calling onSendFailed.
     await act(async () => {
-      rejectHttp(new Error('503 relay restarting'));
+      rejectHttp(Object.assign(new Error('503 relay restarting'), { status: 503 }));
     });
+    expect(onSendFailed).not.toHaveBeenCalled();
 
-    expect(onSendFailed).toHaveBeenCalledWith(commandId, '503 relay restarting');
+    // Terminal HTTP 403 surfaces failure immediately via onSendFailed.
+    resetReconnectOutboxForTests();
+    ws.sendSessionCommandUrgent.mockImplementationOnce(() => {
+      throw new Error('ws disconnected');
+    });
+    let rejectTerminalHttp!: (err: unknown) => void;
+    sendSessionViaHttpMock.mockImplementationOnce(() => new Promise<void>((_, reject) => {
+      rejectTerminalHttp = reject;
+    }));
+    const terminalInput = screen.getByRole('textbox') as HTMLDivElement;
+    terminalInput.textContent = 'http terminal reject test';
+    fireEvent.input(terminalInput);
+    fireEvent.keyDown(terminalInput, { key: 'Enter', shiftKey: false });
+    const terminalCommandId = onSend.mock.calls[1]?.[2]?.commandId;
+    expect(terminalCommandId).toEqual(expect.any(String));
+    await act(async () => {
+      rejectTerminalHttp(Object.assign(new Error('403 forbidden'), { status: 403 }));
+    });
+    expect(onSendFailed).toHaveBeenCalledWith(terminalCommandId, '403 forbidden');
   });
 
   it('renders task-jump quote badge strictly from provenance, dismisses cleanly on ×, preserves identical-text manual quotes, and prepends then clears on send', async () => {

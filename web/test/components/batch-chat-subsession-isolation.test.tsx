@@ -597,7 +597,10 @@ describe('Batch 6 — SubSessionCard / ChatView / SessionControls / CronManager 
     expect(sendSessionViaHttpMock).toHaveBeenCalledWith(
       'srv-1',
       expect.objectContaining({ sessionName: 'deck_sub_w1', text: 'hello ext relay' }),
-      { externalRelayOrigin: 'https://relay-send.example' },
+      expect.objectContaining({
+        externalRelayOrigin: 'https://relay-send.example',
+        signal: expect.any(AbortSignal),
+      }),
     );
   });
 

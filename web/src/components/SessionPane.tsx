@@ -38,7 +38,8 @@ import {
   hasPendingReconnectOutboxEntries,
   markReconnectOutboxEntryHttpAccepted,
   markReconnectOutboxEntryRetryable,
-  resolveWsAccountUserId,
+  resolveMatchedReconnectWs,
+  resolveScopedAccountUserId,
 } from '../util/reconnect-send-outbox.js';
 import {
   formatSessionSendErrorMessage,
@@ -398,9 +399,10 @@ export function SessionPane({
       : undefined;
     const newCommandId = globalThis.crypto?.randomUUID?.()
       ?? `cmd-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    const scopedWs = resolveMatchedReconnectWs(ws, serverId, externalRelayOrigin);
     const retryScope = {
       externalRelayOrigin,
-      accountUserId: resolveWsAccountUserId(ws),
+      accountUserId: resolveScopedAccountUserId(ws, serverId, externalRelayOrigin),
       serverId,
       sessionName,
     };
@@ -417,11 +419,11 @@ export function SessionPane({
       }, (err) => {
         markOptimisticFailed(newCommandId, formatSessionSendErrorMessage(err));
       }, () => {
-        markReconnectOutboxEntryHttpAccepted(retryScope, newCommandId, ws);
+        markReconnectOutboxEntryHttpAccepted(retryScope, newCommandId, scopedWs);
       }, {
         ...(externalRelayOrigin !== undefined ? { externalRelayOrigin } : {}),
         onTransientHttpFailure: () => {
-          markReconnectOutboxEntryRetryable(retryScope, newCommandId, undefined, ws);
+          markReconnectOutboxEntryRetryable(retryScope, newCommandId, undefined, scopedWs);
         },
       });
       requestActiveTimelineRefreshAfterUserAction();
@@ -663,24 +665,25 @@ export function SessionPane({
     starterSendInFlightRef.current = true;
     const commandId = globalThis.crypto?.randomUUID?.()
       ?? `cmd-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    const scopedWs = resolveMatchedReconnectWs(ws, serverId, externalRelayOrigin);
     const starterScope = {
       externalRelayOrigin,
-      accountUserId: resolveWsAccountUserId(ws),
+      accountUserId: resolveScopedAccountUserId(ws, serverId, externalRelayOrigin),
       serverId,
       sessionName,
     };
     try {
-      if (!ws || !ws.connected || hasPendingReconnectOutboxEntries(starterScope, ws)) {
+      if (!ws || !ws.connected || hasPendingReconnectOutboxEntries(starterScope, scopedWs)) {
         enqueueReconnectOutboxEntry({
           scope: starterScope,
           commandId,
           text: trimmed,
           initialNextRetryAtMs: Date.now(),
-          ws,
+          ws: scopedWs,
           onTerminalError: (id, termErr) => markOptimisticFailed(id, formatSessionSendErrorMessage(termErr)),
         });
         if (ws?.connected || serverId) {
-          void flushReconnectOutboxForScope(starterScope, { ws });
+          void flushReconnectOutboxForScope(starterScope, { ws: scopedWs });
         }
       } else {
         dispatchSessionSend(ws, serverId, {
@@ -690,11 +693,11 @@ export function SessionPane({
         }, (err) => {
           markOptimisticFailed(commandId, formatSessionSendErrorMessage(err));
         }, () => {
-          markReconnectOutboxEntryHttpAccepted(starterScope, commandId, ws);
+          markReconnectOutboxEntryHttpAccepted(starterScope, commandId, scopedWs);
         }, {
           ...(externalRelayOrigin !== undefined ? { externalRelayOrigin } : {}),
           onTransientHttpFailure: () => {
-            markReconnectOutboxEntryRetryable(starterScope, commandId, undefined, ws);
+            markReconnectOutboxEntryRetryable(starterScope, commandId, undefined, scopedWs);
           },
         });
       }
@@ -723,7 +726,7 @@ export function SessionPane({
         scope: starterScope,
         commandId,
         text: trimmed,
-        ws,
+        ws: scopedWs,
         onTerminalError: (id, termErr) => markOptimisticFailed(id, formatSessionSendErrorMessage(termErr)),
       });
       addOptimisticUserMessage(trimmed, commandId);

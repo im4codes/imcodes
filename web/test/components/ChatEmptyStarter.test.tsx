@@ -944,9 +944,10 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
     const ws = { connected: true } as unknown as WsClient;
     const keyA = buildPaneSessionKey('srv_a', 'deck_demo_brain', 'https://relay-a.example');
 
+    // Truly unreachable target (no ws AND no serverId) disables starter and skips registration.
     const { getByTestId, rerender } = render(
       <SessionPane
-        serverId="srv_a"
+        serverId={undefined as unknown as string}
         serverName="Server A"
         externalRelayOrigin="https://relay-a.example"
         session={makeSession()}
@@ -970,6 +971,27 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
     expect(invokeStarterPromptSender(keyA, 'should not send')).toBe(false);
     expect(dispatchSessionSendMock).not.toHaveBeenCalled();
     expect(addOptimisticUserMessageMock).not.toHaveBeenCalled();
+
+    // Disconnected with serverId stays reachable for reconnect-outbox queueing.
+    rerender(
+      <SessionPane
+        serverId="srv_a"
+        serverName="Server A"
+        externalRelayOrigin="https://relay-a.example"
+        session={makeSession()}
+        sessions={[makeSession()]}
+        subSessions={[]}
+        ws={null}
+        connected={false}
+        isActive={true}
+        viewMode="chat"
+        quickData={{} as never}
+        starterSenderKey={keyA}
+        onSettings={vi.fn()}
+      />,
+    );
+    expect(getByTestId('mock-chat-view').getAttribute('data-starter-disabled')).toBe('false');
+    expect(hasStarterPromptSender(keyA)).toBe(true);
 
     let capturedOnError: ((err: unknown) => void) | undefined;
     dispatchSessionSendMock.mockImplementationOnce((_ws, _srv, _payload, onError) => {
@@ -1000,7 +1022,10 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
       sessionName: 'deck_demo_brain',
       text: CHAT_STARTER_GUIDED_IDENTITY_PROMPT_KEY,
     });
-    expect(dispatchSessionSendMock.mock.calls[0]?.[5]).toEqual({ externalRelayOrigin: 'https://relay-a.example' });
+    expect(dispatchSessionSendMock.mock.calls[0]?.[5]).toEqual({
+      externalRelayOrigin: 'https://relay-a.example',
+      onTransientHttpFailure: expect.any(Function),
+    });
     expect(addOptimisticUserMessageMock).toHaveBeenCalledTimes(1);
 
     capturedOnError?.(new Error('HTTP 503'));
@@ -1012,14 +1037,15 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
     dispatchSessionSendMock.mockClear();
     addOptimisticUserMessageMock.mockClear();
     dispatchSessionSendMock.mockImplementationOnce(() => {
-      throw new Error('sync boom');
+      throw new Error('Message too large');
     });
     expect(invokeStarterPromptSender(keyA, 'Retry prompt')).toBe(false);
-    expect(addOptimisticUserMessageMock).not.toHaveBeenCalled();
+    expect(addOptimisticUserMessageMock).toHaveBeenCalledTimes(1);
+    expect(markOptimisticFailedMock).toHaveBeenCalledWith(expect.any(String), 'Message too large');
 
     expect(invokeStarterPromptSender(keyA, 'Immediate retry after throw')).toBe(true);
     expect(dispatchSessionSendMock).toHaveBeenCalledTimes(2);
-    expect(addOptimisticUserMessageMock).toHaveBeenCalledTimes(1);
+    expect(addOptimisticUserMessageMock).toHaveBeenCalledTimes(2);
 
     rerender(
       <SessionPane
@@ -1224,7 +1250,10 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
     expect(dispatchSessionSendMock).toHaveBeenCalledTimes(1);
     expect(dispatchSessionSendMock.mock.calls[0]?.[0]).toBe(wsB);
     expect(dispatchSessionSendMock.mock.calls[0]?.[1]).toBe('srv_b');
-    expect(dispatchSessionSendMock.mock.calls[0]?.[5]).toEqual({ externalRelayOrigin: 'https://relay-b.example' });
+    expect(dispatchSessionSendMock.mock.calls[0]?.[5]).toEqual({
+      externalRelayOrigin: 'https://relay-b.example',
+      onTransientHttpFailure: expect.any(Function),
+    });
   });
 
   it('unregisters synchronously at commit via useLayoutEffect before passive effects flush on disconnect and grant revoke', () => {
@@ -1276,6 +1305,7 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
       const btnBeforeDisconnect = dialogRoot.querySelector('[data-testid="race-guided-btn"]') as HTMLButtonElement;
       expect(btnBeforeDisconnect).toBeTruthy();
 
+      // With serverId still present, disconnecting keeps starter registered for offline queue.
       preactRender(
         <SessionPane
           serverId="srv_race"
@@ -1284,6 +1314,25 @@ describe('ChatEmptyStarter (3-question AskQuestion onboarding series)', () => {
           sessions={[makeSession()]}
           subSessions={[]}
           ws={ws}
+          connected={false}
+          isActive={true}
+          viewMode="chat"
+          quickData={{} as never}
+          starterSenderKey={key}
+        />,
+        paneRoot,
+      );
+      expect(hasStarterPromptSender(key)).toBe(true);
+
+      // Dropping both ws and serverId makes target unreachable and unregisters synchronously via useLayoutEffect.
+      preactRender(
+        <SessionPane
+          serverId={undefined as unknown as string}
+          serverName="Race"
+          session={makeSession({ sharedState: { targetKind: 'main', status: 'active', effectiveRole: 'participant' } as never })}
+          sessions={[makeSession()]}
+          subSessions={[]}
+          ws={null}
           connected={false}
           isActive={true}
           viewMode="chat"

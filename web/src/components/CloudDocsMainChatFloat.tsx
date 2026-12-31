@@ -11,7 +11,8 @@ import { dispatchSessionSend } from '../session-send-transport.js';
 import {
   markReconnectOutboxEntryHttpAccepted,
   markReconnectOutboxEntryRetryable,
-  resolveWsAccountUserId,
+  resolveMatchedReconnectWs,
+  resolveScopedAccountUserId,
 } from '../util/reconnect-send-outbox.js';
 import {
   formatSessionSendErrorMessage,
@@ -1485,6 +1486,13 @@ export function CloudDocsMainChatFloat({
       : undefined;
     const newCommandId = globalThis.crypto?.randomUUID?.()
       ?? `cmd-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    const scopedWs = resolveMatchedReconnectWs(mainChat.ws, mainChat.serverId, mainChat.externalRelayOrigin);
+    const retryScope = {
+      externalRelayOrigin: mainChat.externalRelayOrigin,
+      accountUserId: resolveScopedAccountUserId(mainChat.ws, mainChat.serverId, mainChat.externalRelayOrigin),
+      serverId: mainChat.serverId,
+      sessionName,
+    };
     try {
       dispatchSessionSend(mainChat.ws, mainChat.serverId, {
         sessionName,
@@ -1494,21 +1502,11 @@ export function CloudDocsMainChatFloat({
       }, (err) => {
         markOptimisticFailed(newCommandId, formatSessionSendErrorMessage(err));
       }, () => {
-        markReconnectOutboxEntryHttpAccepted({
-          externalRelayOrigin: mainChat.externalRelayOrigin,
-          accountUserId: resolveWsAccountUserId(mainChat.ws),
-          serverId: mainChat.serverId,
-          sessionName,
-        }, newCommandId, mainChat.ws);
+        markReconnectOutboxEntryHttpAccepted(retryScope, newCommandId, scopedWs);
       }, {
         ...(mainChat.externalRelayOrigin !== undefined ? { externalRelayOrigin: mainChat.externalRelayOrigin } : {}),
         onTransientHttpFailure: () => {
-          markReconnectOutboxEntryRetryable({
-            externalRelayOrigin: mainChat.externalRelayOrigin,
-            accountUserId: resolveWsAccountUserId(mainChat.ws),
-            serverId: mainChat.serverId,
-            sessionName,
-          }, newCommandId, undefined, mainChat.ws);
+          markReconnectOutboxEntryRetryable(retryScope, newCommandId, undefined, scopedWs);
         },
       });
       requestActiveTimelineRefreshAfterUserAction();

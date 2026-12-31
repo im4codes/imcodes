@@ -26,7 +26,8 @@ import {
   hasPendingReconnectOutboxEntries,
   markReconnectOutboxEntryHttpAccepted,
   markReconnectOutboxEntryRetryable,
-  resolveWsAccountUserId,
+  resolveMatchedReconnectWs,
+  resolveScopedAccountUserId,
 } from '../util/reconnect-send-outbox.js';
 import {
   formatSessionSendErrorMessage,
@@ -292,6 +293,13 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
     const newCommandId = globalThis.crypto?.randomUUID?.()
       ?? `cmd-${Date.now()}-${Math.random().toString(16).slice(2)}`;
     try {
+      const scopedWs = resolveMatchedReconnectWs(ws, serverId, normalizedPropRelayOrigin);
+      const retryScope = {
+        externalRelayOrigin: normalizedPropRelayOrigin,
+        accountUserId: resolveScopedAccountUserId(ws, serverId, normalizedPropRelayOrigin),
+        serverId,
+        sessionName: sub.sessionName,
+      };
       // Retry replays the ORIGINAL send verbatim: `resendExtra` already carries
       // the alias A′ map from the first compose, so we do NOT re-resolve here.
       dispatchSessionSend(ws, serverId, {
@@ -302,21 +310,11 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
       }, (err) => {
         markOptimisticFailed?.(newCommandId, formatSessionSendErrorMessage(err));
       }, () => {
-        markReconnectOutboxEntryHttpAccepted({
-          externalRelayOrigin: normalizedPropRelayOrigin,
-          accountUserId: resolveWsAccountUserId(ws),
-          serverId,
-          sessionName: sub.sessionName,
-        }, newCommandId, ws);
+        markReconnectOutboxEntryHttpAccepted(retryScope, newCommandId, scopedWs);
       }, {
         ...(normalizedPropRelayOrigin !== undefined ? { externalRelayOrigin: normalizedPropRelayOrigin } : {}),
         onTransientHttpFailure: () => {
-          markReconnectOutboxEntryRetryable({
-            externalRelayOrigin: normalizedPropRelayOrigin,
-            accountUserId: resolveWsAccountUserId(ws),
-            serverId,
-            sessionName: sub.sessionName,
-          }, newCommandId, undefined, ws);
+          markReconnectOutboxEntryRetryable(retryScope, newCommandId, undefined, scopedWs);
         },
       });
     } catch {
@@ -362,9 +360,10 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
     const commandId = globalThis.crypto?.randomUUID?.()
       ?? `cmd-${Date.now()}-${Math.random().toString(16).slice(2)}`;
     const hasResendExtra = Object.keys(resendExtra).length > 0;
+    const scopedWs = resolveMatchedReconnectWs(ws, serverId, normalizedPropRelayOrigin);
     const cardScope = {
       externalRelayOrigin: normalizedPropRelayOrigin,
-      accountUserId: resolveWsAccountUserId(ws),
+      accountUserId: resolveScopedAccountUserId(ws, serverId, normalizedPropRelayOrigin),
       serverId,
       sessionName: sub.sessionName,
     };
@@ -372,21 +371,21 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
     try {
       // Single-flight FIFO: when disconnected or a head entry is still pending/in-flight,
       // enqueue FIRST and let the serial outbox dispatcher send in strict order.
-      if (!ws || !ws.connected || hasPendingReconnectOutboxEntries(cardScope, ws)) {
+      if (!ws || !ws.connected || hasPendingReconnectOutboxEntries(cardScope, scopedWs)) {
         enqueueReconnectOutboxEntry({
           scope: cardScope,
           commandId,
           text,
           extra: hasResendExtra ? resendExtra : undefined,
           initialNextRetryAtMs: Date.now(),
-          ws,
+          ws: scopedWs,
           onTerminalError: (id, termErr) => {
             sendSettled = true;
             markOptimisticFailed?.(id, formatSessionSendErrorMessage(termErr));
           },
         });
         if (ws?.connected || serverId) {
-          void flushReconnectOutboxForScope(cardScope, { ws });
+          void flushReconnectOutboxForScope(cardScope, { ws: scopedWs });
         }
         requestActiveTimelineRefreshAfterUserAction();
       } else {
@@ -394,7 +393,7 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
           sendSettled = true;
           markOptimisticFailed?.(commandId, formatSessionSendErrorMessage(err));
         }, () => {
-          markReconnectOutboxEntryHttpAccepted(cardScope, commandId, ws);
+          markReconnectOutboxEntryHttpAccepted(cardScope, commandId, scopedWs);
         }, {
           ...(normalizedPropRelayOrigin !== undefined ? { externalRelayOrigin: normalizedPropRelayOrigin } : {}),
           onTransientHttpFailure: () => {
@@ -404,11 +403,11 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
               commandId,
               text,
               extra: hasResendExtra ? resendExtra : undefined,
-              ws,
+              ws: scopedWs,
               everOfflineOrFailed: true,
               onTerminalError: (id, termErr) => markOptimisticFailed?.(id, formatSessionSendErrorMessage(termErr)),
             });
-            markReconnectOutboxEntryRetryable(cardScope, commandId, undefined, ws);
+            markReconnectOutboxEntryRetryable(cardScope, commandId, undefined, scopedWs);
           },
         });
         requestActiveTimelineRefreshAfterUserAction();
@@ -430,7 +429,7 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
         commandId,
         text,
         extra: hasResendExtra ? resendExtra : undefined,
-        ws,
+        ws: scopedWs,
         onTerminalError: (id, termErr) => markOptimisticFailed?.(id, formatSessionSendErrorMessage(termErr)),
       });
     }

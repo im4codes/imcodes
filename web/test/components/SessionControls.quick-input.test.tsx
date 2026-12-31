@@ -1781,7 +1781,7 @@ describe('inline ^ controlled-node paste filtering', () => {
       input.textContent = 'check $$(deploy@project/deploy) now';
       fireEvent.input(input);
 
-      // Disconnected state disables Send button and retains mounted chips on click
+      // Disconnected state with serverId keeps Send enabled for reconnect-outbox queueing and retains mounted chips on submit
       view.rerender(
         <SessionControls
           ws={ws}
@@ -1795,7 +1795,7 @@ describe('inline ^ controlled-node paste filtering', () => {
         />,
       );
       const disconnectedSendBtn = document.querySelector('button.btn.btn-primary') as HTMLButtonElement;
-      expect(disconnectedSendBtn.disabled).toBe(true);
+      expect(disconnectedSendBtn.disabled).toBe(false);
       expect(screen.getAllByTestId('composer-mounted-skill-deploy')).toHaveLength(2);
       expect(ws.sendSessionCommandUrgent).not.toHaveBeenCalled();
 

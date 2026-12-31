@@ -42,7 +42,8 @@ import { dispatchSessionSend } from '../session-send-transport.js';
 import {
   markReconnectOutboxEntryHttpAccepted,
   markReconnectOutboxEntryRetryable,
-  resolveWsAccountUserId,
+  resolveMatchedReconnectWs,
+  resolveScopedAccountUserId,
 } from '../util/reconnect-send-outbox.js';
 import {
   formatSessionSendErrorMessage,
@@ -582,6 +583,13 @@ export function SubSessionWindow({
     const newCommandId = globalThis.crypto?.randomUUID?.()
       ?? `cmd-${Date.now()}-${Math.random().toString(16).slice(2)}`;
     try {
+      const scopedWs = resolveMatchedReconnectWs(ws, serverId, normalizedPropRelayOrigin);
+      const retryScope = {
+        externalRelayOrigin: normalizedPropRelayOrigin,
+        accountUserId: resolveScopedAccountUserId(ws, serverId, normalizedPropRelayOrigin),
+        serverId,
+        sessionName: sub.sessionName,
+      };
       // Retry replays the ORIGINAL send verbatim: `resendExtra` already carries
       // the alias A′ map resolved when the user first composed it, so we do NOT
       // re-resolve here (Cx1-2/Cx1-3).
@@ -593,21 +601,11 @@ export function SubSessionWindow({
       }, (err) => {
         markOptimisticFailed(newCommandId, formatSessionSendErrorMessage(err));
       }, () => {
-        markReconnectOutboxEntryHttpAccepted({
-          externalRelayOrigin: normalizedPropRelayOrigin,
-          accountUserId: resolveWsAccountUserId(ws),
-          serverId,
-          sessionName: sub.sessionName,
-        }, newCommandId, ws);
+        markReconnectOutboxEntryHttpAccepted(retryScope, newCommandId, scopedWs);
       }, {
         ...(normalizedPropRelayOrigin !== undefined ? { externalRelayOrigin: normalizedPropRelayOrigin } : {}),
         onTransientHttpFailure: () => {
-          markReconnectOutboxEntryRetryable({
-            externalRelayOrigin: normalizedPropRelayOrigin,
-            accountUserId: resolveWsAccountUserId(ws),
-            serverId,
-            sessionName: sub.sessionName,
-          }, newCommandId, undefined, ws);
+          markReconnectOutboxEntryRetryable(retryScope, newCommandId, undefined, scopedWs);
         },
       });
       requestActiveTimelineRefreshAfterUserAction();

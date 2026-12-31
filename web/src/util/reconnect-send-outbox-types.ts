@@ -1,4 +1,5 @@
 import type { SessionSendClient } from '../session-send-transport.js';
+import { doesWsMatchTarget } from '../ws-target-guard.js';
 import { normalizeSendScopeRelay } from './send-error-classification.js';
 
 /** Maximum entries dispatched in a single WS flush pass (no eviction — remaining batches follow immediately). */
@@ -204,6 +205,42 @@ export function resolveWsAccountUserId(
   return undefined;
 }
 
+/**
+ * Return `ws` only when it matches `(serverId, externalRelayOrigin)`.
+ * Prevents reading `accountUserId` or building reconnect-outbox scopes from a
+ * socket belonging to a different server or relay.
+ */
+export function resolveMatchedReconnectWs<T extends ReconnectOutboxWsClient>(
+  ws: T | null | undefined,
+  serverId: string | null | undefined,
+  externalRelayOrigin?: string | null,
+): T | null {
+  if (!ws) return null;
+  if (!doesWsMatchTarget(ws, serverId, externalRelayOrigin)) return null;
+  return ws;
+}
+
+/**
+ * Resolve `accountUserId` for a reconnect-outbox scope safely:
+ * - For an external relay target, always return `null` (never leak primary WS account).
+ * - For a primary/local target, only read from `ws` when it matches `(serverId, externalRelayOrigin)`.
+ */
+export function resolveScopedAccountUserId(
+  ws: ReconnectOutboxWsClient | null | undefined,
+  serverId: string | null | undefined,
+  externalRelayOrigin?: string | null,
+): string | null | undefined {
+  const explicitRelay = externalRelayOrigin !== undefined
+    ? normalizeSendScopeRelay(externalRelayOrigin)
+    : undefined;
+  const matched = resolveMatchedReconnectWs(ws, serverId, externalRelayOrigin);
+  const effectiveRelay = explicitRelay !== undefined
+    ? explicitRelay
+    : (matched?.getExternalRelayOrigin?.() ? normalizeSendScopeRelay(matched.getExternalRelayOrigin()!) : null);
+  if (effectiveRelay) return null;
+  return resolveWsAccountUserId(matched);
+}
+
 export function resolveCanonicalScope(
   scope: ReconnectSendScope,
   ws?: ReconnectOutboxWsClient | null,
@@ -211,8 +248,9 @@ export function resolveCanonicalScope(
   const explicitRelay = scope.externalRelayOrigin !== undefined
     ? normalizeSendScopeRelay(scope.externalRelayOrigin)
     : undefined;
-  const wsRelay = ws?.getExternalRelayOrigin?.()
-    ? normalizeSendScopeRelay(ws.getExternalRelayOrigin()!)
+  const matchedWs = resolveMatchedReconnectWs(ws, scope.serverId, explicitRelay);
+  const wsRelay = matchedWs?.getExternalRelayOrigin?.()
+    ? normalizeSendScopeRelay(matchedWs.getExternalRelayOrigin()!)
     : null;
   const relay = explicitRelay !== undefined ? explicitRelay : wsRelay;
 
@@ -223,7 +261,7 @@ export function resolveCanonicalScope(
       account = scope.accountUserId?.trim() || null;
       accountPinned = true;
     } else {
-      const wsAccount = resolveWsAccountUserId(ws);
+      const wsAccount = resolveWsAccountUserId(matchedWs);
       if (wsAccount !== undefined) {
         account = wsAccount;
         accountPinned = true;

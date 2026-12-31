@@ -366,7 +366,10 @@ describe('Cross-server & cross-relay composer / main-chat float isolation', () =
     expect(sendSessionViaHttpMock).toHaveBeenCalledWith(
       'srv-1',
       expect.objectContaining({ sessionName: 'deck_cd_brain' }),
-      { externalRelayOrigin: 'https://relay-b.example' },
+      expect.objectContaining({
+        externalRelayOrigin: 'https://relay-b.example',
+        signal: expect.any(AbortSignal),
+      }),
     );
   });
 
