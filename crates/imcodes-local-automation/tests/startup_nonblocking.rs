@@ -1,6 +1,19 @@
+use imcodes_local_automation::bluetooth::PairedBluetoothDevice;
+use imcodes_local_automation::config::{PhoneGestureKind, PhonePlatform, ScanRegion};
+use imcodes_local_automation::ocr::{BoxFuture, OcrEngine, TextHit};
+use imcodes_local_automation::phone::android::AndroidBackend;
+use imcodes_local_automation::phone::{PhoneBackend, PhoneDeviceInfo};
+use imcodes_local_automation::serve::{run_serve_loop, BtDeviceLister, ServeOptions};
 use imcodes_local_automation::startup_probe::{
-    should_apply_startup_probe_result, should_spawn_startup_bt_probe,
+    should_apply_probe_result, should_evaluate_phone_rules, should_spawn_startup_bt_probe,
+    PendingRefresh,
 };
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::Notify;
 
 #[test]
 fn startup_probe_bt_spawn_policy() {
@@ -10,19 +23,195 @@ fn startup_probe_bt_spawn_policy() {
 
 #[test]
 fn startup_probe_generation_guard() {
-    assert!(should_apply_startup_probe_result(0));
-    assert!(!should_apply_startup_probe_result(1));
-    assert!(!should_apply_startup_probe_result(42));
-    assert!(!should_apply_startup_probe_result(u64::MAX));
+    assert!(should_apply_probe_result(0, 0));
+    assert!(!should_apply_probe_result(0, 1));
+    assert!(should_apply_probe_result(5, 5));
+    assert!(!should_apply_probe_result(5, 6));
+    assert!(!should_apply_probe_result(0, u64::MAX));
+}
+
+#[test]
+fn startup_probe_phone_rule_gating() {
+    assert!(!should_evaluate_phone_rules(false));
+    assert!(should_evaluate_phone_rules(true));
+}
+
+#[test]
+fn pending_refresh_orders_bt_before_phone_both_arrivals() {
+    let mut bt_first = PendingRefresh::new(Some("r1".into()));
+    assert_eq!(bt_first.on_bt_done(), (true, false));
+    assert!(!bt_first.is_complete());
+    assert!(bt_first.on_phone_done());
+    assert!(bt_first.is_complete());
+
+    let mut phone_first = PendingRefresh::new(Some("r2".into()));
+    assert!(!phone_first.on_phone_done());
+    assert!(!phone_first.is_complete());
+    assert_eq!(phone_first.on_bt_done(), (true, true));
+    assert!(phone_first.is_complete());
+}
+
+struct NoopIosBackend;
+
+impl PhoneBackend for NoopIosBackend {
+    fn platform(&self) -> PhonePlatform {
+        PhonePlatform::Ios
+    }
+    fn list_devices<'a>(&'a self) -> BoxFuture<'a, Result<Vec<PhoneDeviceInfo>, String>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn is_screen_on<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<bool, String>> {
+        Box::pin(async { Err("noop".into()) })
+    }
+    fn read_ui_text<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a ScanRegion,
+    ) -> BoxFuture<'a, Result<Vec<TextHit>, String>> {
+        Box::pin(async { Err("noop".into()) })
+    }
+    fn capture_screenshot<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Vec<u8>, String>> {
+        Box::pin(async { Err("noop".into()) })
+    }
+    fn perform_gesture<'a>(
+        &'a self,
+        _: &'a str,
+        _: PhoneGestureKind,
+        _: Option<(f32, f32)>,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Err("noop".into()) })
+    }
+    fn lock_device<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Err("noop".into()) })
+    }
+}
+
+struct StaticPhoneBackend {
+    platform: PhonePlatform,
+    devices: Vec<PhoneDeviceInfo>,
+    started: Option<Arc<Notify>>,
+    gate: Option<Arc<Notify>>,
+    calls: Arc<AtomicUsize>,
+}
+
+impl PhoneBackend for StaticPhoneBackend {
+    fn platform(&self) -> PhonePlatform {
+        self.platform
+    }
+    fn list_devices<'a>(&'a self) -> BoxFuture<'a, Result<Vec<PhoneDeviceInfo>, String>> {
+        let devices = self.devices.clone();
+        let started = self.started.clone();
+        let gate = self.gate.clone();
+        let calls = Arc::clone(&self.calls);
+        Box::pin(async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(s) = started {
+                s.notify_waiters();
+            }
+            if let Some(g) = gate {
+                g.notified().await;
+            }
+            Ok(devices)
+        })
+    }
+    fn is_screen_on<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<bool, String>> {
+        Box::pin(async { Ok(true) })
+    }
+    fn read_ui_text<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a ScanRegion,
+    ) -> BoxFuture<'a, Result<Vec<TextHit>, String>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn capture_screenshot<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Vec<u8>, String>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn perform_gesture<'a>(
+        &'a self,
+        _: &'a str,
+        _: PhoneGestureKind,
+        _: Option<(f32, f32)>,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn lock_device<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+struct NoopOcr;
+
+impl OcrEngine for NoopOcr {
+    fn recognize<'a>(
+        &'a self,
+        _: &'a [u8],
+        _: &'a ScanRegion,
+    ) -> BoxFuture<'a, Result<Vec<TextHit>, String>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+fn empty_bt_lister() -> BtDeviceLister {
+    Arc::new(|| Box::pin(async { Ok(Vec::<PairedBluetoothDevice>::new()) }))
+}
+
+fn make_serve_opts(
+    tmp: &Path,
+    cfg_json: &str,
+    android: Arc<dyn PhoneBackend>,
+    bt_lister: BtDeviceLister,
+) -> ServeOptions {
+    let cfg_path = tmp.join("local-automation.json");
+    std::fs::write(&cfg_path, cfg_json).expect("write cfg");
+    let data_dir = tmp.join("data");
+    std::fs::create_dir_all(&data_dir).expect("mkdir data");
+    ServeOptions {
+        cfg_path,
+        data_dir,
+        ocr_bin: None,
+        edge_panel_url: "http://127.0.0.1:1".into(),
+        unlock_token: None,
+        unlock_proof_secret: None,
+        android_backend_override: Some(android),
+        ios_backend_override: Some(Arc::new(NoopIosBackend)),
+        bt_lister_override: Some(bt_lister),
+        ocr_override: Some(Arc::new(NoopOcr)),
+    }
+}
+
+fn spawn_in_process_serve(
+    opts: ServeOptions,
+) -> (
+    tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+    tokio::task::JoinHandle<Result<(), String>>,
+) {
+    let (client_in, server_in) = tokio::io::duplex(64 * 1024);
+    let (server_out, client_out) = tokio::io::duplex(64 * 1024);
+    let (_, client_writer) = tokio::io::split(client_in);
+    let (client_reader, _) = tokio::io::split(client_out);
+    let task = tokio::spawn(run_serve_loop(opts, server_in, server_out));
+    (
+        client_writer,
+        BufReader::new(client_reader).lines(),
+        task,
+    )
+}
+
+async fn send_json(
+    writer: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    line: &str,
+) {
+    writer.write_all(line.as_bytes()).await.expect("write rpc");
+    writer.write_all(b"\n").await.expect("write nl");
+    writer.flush().await.expect("flush rpc");
 }
 
 #[cfg(unix)]
 mod unix_serve_tests {
+    use super::*;
     use std::os::unix::fs::PermissionsExt;
-    use std::path::Path;
-    use std::time::{Duration, Instant};
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::process::Command;
 
     fn write_executable(path: &Path, content: &str) {
         std::fs::write(path, content).expect("write stub script");
@@ -41,12 +230,10 @@ mod unix_serve_tests {
     }
 
     #[tokio::test]
-    async fn serve_emits_snapshot_and_shuts_down_promptly_with_slow_adb() {
+    async fn slow_adb_emits_snapshot_and_shuts_down_killing_child() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let bin_dir = tmp.path().join("bin");
-        std::fs::create_dir_all(&bin_dir).expect("mkdir bin");
         let pid_file = tmp.path().join("adb.pid");
-        let stub_adb = bin_dir.join("adb");
+        let stub_adb = tmp.path().join("adb");
         write_executable(
             &stub_adb,
             &format!(
@@ -55,33 +242,16 @@ mod unix_serve_tests {
             ),
         );
 
-        let cfg_path = tmp.path().join("local-automation.json");
-        std::fs::write(&cfg_path, r#"{"version":1,"bluetooth":{"enabled":false}}"#)
-            .expect("write cfg");
-        let data_dir = tmp.path().join("data");
-        std::fs::create_dir_all(&data_dir).expect("mkdir data");
-        let path_env = format!("{}:/usr/bin:/bin", bin_dir.display());
-
+        let android: Arc<dyn PhoneBackend> =
+            Arc::new(AndroidBackend::new(stub_adb.to_string_lossy().into_owned()));
+        let opts = make_serve_opts(
+            tmp.path(),
+            r#"{"version":1,"bluetooth":{"enabled":false}}"#,
+            android,
+            empty_bt_lister(),
+        );
         let t0 = Instant::now();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_imcodes-local-automation"))
-            .args([
-                "serve",
-                "--config",
-                cfg_path.to_str().unwrap(),
-                "--data-dir",
-                data_dir.to_str().unwrap(),
-            ])
-            .env("PATH", path_env)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .expect("spawn helper");
-
-        let mut stdin = child.stdin.take().expect("stdin");
-        let stdout = child.stdout.take().expect("stdout");
-        let mut lines = BufReader::new(stdout).lines();
+        let (mut writer, mut lines, serve_task) = spawn_in_process_serve(opts);
 
         let snapshot = tokio::time::timeout(Duration::from_secs(2), async {
             while let Ok(Some(line)) = lines.next_line().await {
@@ -94,22 +264,14 @@ mod unix_serve_tests {
             None
         })
         .await
-        .expect("initial state_snapshot timed out under slow stub adb")
-        .expect("expected state_snapshot event");
-        assert!(
-            t0.elapsed() < Duration::from_secs(2),
-            "initial snapshot blocked for {:?}",
-            t0.elapsed()
-        );
+        .expect("initial state_snapshot timed out")
+        .expect("expected state_snapshot");
+        assert!(t0.elapsed() < Duration::from_secs(2));
         assert_eq!(
-            snapshot
-                .get("phoneDevices")
-                .and_then(|x| x.as_array())
-                .map(|a| a.len()),
+            snapshot.get("phoneDevices").and_then(|x| x.as_array()).map(|a| a.len()),
             Some(0)
         );
 
-        // Wait until the background startup phone probe actually spawned stub adb.
         let pid_deadline = Instant::now() + Duration::from_secs(2);
         let adb_pid: i32 = loop {
             if let Ok(raw) = std::fs::read_to_string(&pid_file) {
@@ -117,147 +279,421 @@ mod unix_serve_tests {
                     break pid;
                 }
             }
-            assert!(
-                Instant::now() < pid_deadline,
-                "expected background startup probe to spawn stub adb"
-            );
+            assert!(Instant::now() < pid_deadline, "stub adb did not start");
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
 
         let shutdown_start = Instant::now();
-        stdin
-            .write_all(b"{\"cmd\":\"shutdown\",\"id\":\"sh-slow-adb\"}\n")
-            .await
-            .expect("write shutdown");
-        stdin.flush().await.expect("flush shutdown");
+        send_json(&mut writer, r#"{"cmd":"get_state","id":"gs-1"}"#).await;
+        send_json(&mut writer, r#"{"cmd":"shutdown","id":"sh-slow-adb"}"#).await;
 
-        let ack_ok = tokio::time::timeout(Duration::from_secs(2), async {
+        let (saw_gs, saw_ack) = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut gs = false;
+            let mut ack = false;
             while let Ok(Some(line)) = lines.next_line().await {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                    if v.get("event").and_then(|x| x.as_str()) == Some("state_snapshot")
+                        && v.get("id").and_then(|x| x.as_str()) == Some("gs-1")
+                    {
+                        gs = true;
+                    }
                     if v.get("event").and_then(|x| x.as_str()) == Some("ack")
                         && v.get("id").and_then(|x| x.as_str()) == Some("sh-slow-adb")
                         && v.get("ok").and_then(|x| x.as_bool()) == Some(true)
                     {
-                        return true;
+                        ack = true;
+                    }
+                    if gs && ack {
+                        return (true, true);
                     }
                 }
             }
-            false
+            (gs, ack)
         })
         .await
-        .expect("shutdown ack timed out");
-        assert!(ack_ok, "expected shutdown ack ok=true");
+        .expect("get_state / shutdown ack timed out");
+        assert!(saw_gs && saw_ack);
 
-        let status = tokio::time::timeout(Duration::from_secs(2), child.wait())
+        let res = tokio::time::timeout(Duration::from_secs(2), serve_task)
             .await
-            .expect("helper hung exiting while stdin stayed open")
-            .expect("wait child");
-        drop(stdin);
-        assert!(status.success(), "expected exit 0, got {status}");
-        assert!(
-            shutdown_start.elapsed() < Duration::from_secs(2),
-            "shutdown took {:?}",
-            shutdown_start.elapsed()
-        );
+            .expect("serve loop hung on shutdown")
+            .expect("serve join");
+        assert!(res.is_ok(), "serve returned {res:?}");
+        assert!(shutdown_start.elapsed() < Duration::from_secs(2));
+        drop(writer);
 
-        // Verify the in-flight stub adb subprocess was terminated via abort + kill_on_drop(true).
         let kill_deadline = Instant::now() + Duration::from_millis(1000);
         while process_is_alive(adb_pid) {
             if Instant::now() >= kill_deadline {
                 let _ = std::process::Command::new("kill")
                     .args(["-9", &adb_pid.to_string()])
                     .status();
-                panic!("stub adb subprocess pid {adb_pid} leaked after shutdown");
+                panic!("stub adb pid {adb_pid} leaked after shutdown");
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
 
     #[tokio::test]
-    async fn serve_emits_background_phone_devices_after_immediate_snapshot() {
+    async fn delayed_phone_discovery_no_false_offline_and_runs_rule_immediately() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let bin_dir = tmp.path().join("bin");
-        std::fs::create_dir_all(&bin_dir).expect("mkdir bin");
-        let stub_adb = bin_dir.join("adb");
+        let started_file = tmp.path().join("adb.started");
+        let release_file = tmp.path().join("adb.release");
+        let stub_adb = tmp.path().join("adb");
         write_executable(
             &stub_adb,
-            "#!/bin/sh\nif [ \"$1\" = \"devices\" ]; then\n  sleep 0.45\n  printf 'List of devices attached\\nemulator-5554\\tdevice model:Pixel_Test\\n'\n  exit 0\nfi\nexit 1\n",
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"devices\" ]; then\n  echo started > \"{}\"\n  while [ ! -f \"{}\" ]; do sleep 0.02; done\n  printf 'List of devices attached\\nemulator-5554\\tdevice model:Pixel_Test\\n'\n  exit 0\nfi\nexit 1\n",
+                started_file.display(),
+                release_file.display(),
+            ),
         );
 
-        let cfg_path = tmp.path().join("local-automation.json");
-        std::fs::write(&cfg_path, r#"{"version":1,"bluetooth":{"enabled":false}}"#)
-            .expect("write cfg");
-        let data_dir = tmp.path().join("data");
-        std::fs::create_dir_all(&data_dir).expect("mkdir data");
-        let path_env = format!("{}:/usr/bin:/bin", bin_dir.display());
+        let android: Arc<dyn PhoneBackend> =
+            Arc::new(AndroidBackend::new(stub_adb.to_string_lossy().into_owned()));
+        let cfg = r#"{
+            "version": 1,
+            "bluetooth": { "enabled": false },
+            "phoneKeywordRules": [{
+                "id": "rule-1",
+                "name": "test",
+                "enabled": true,
+                "devicePlatform": "android",
+                "deviceId": "emulator-5554",
+                "keywords": ["hello"],
+                "detectionMode": "ocr",
+                "checkIntervalSec": 30,
+                "actions": []
+            }]
+        }"#;
+        let opts = make_serve_opts(tmp.path(), cfg, android, empty_bt_lister());
+        let (mut writer, mut lines, serve_task) = spawn_in_process_serve(opts);
 
-        let t0 = Instant::now();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_imcodes-local-automation"))
-            .args([
-                "serve",
-                "--config",
-                cfg_path.to_str().unwrap(),
-                "--data-dir",
-                data_dir.to_str().unwrap(),
-            ])
-            .env("PATH", path_env)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .expect("spawn helper");
-
-        let mut stdin = child.stdin.take().expect("stdin");
-        let stdout = child.stdout.take().expect("stdout");
-        let mut lines = BufReader::new(stdout).lines();
-
+        // Wait for initial snapshot and stub adb startup.
+        let deadline = Instant::now() + Duration::from_secs(2);
         let mut saw_snapshot = false;
-        let mut snapshot_elapsed = Duration::ZERO;
-        let found_phone = tokio::time::timeout(Duration::from_secs(5), async {
+        while !saw_snapshot {
+            let line = tokio::time::timeout(Duration::from_secs(2), lines.next_line())
+                .await
+                .expect("snapshot timeout")
+                .expect("read ok")
+                .expect("line");
+            let v: serde_json::Value = serde_json::from_str(&line).expect("json");
+            if v.get("event").and_then(|x| x.as_str()) == Some("state_snapshot") {
+                saw_snapshot = true;
+            }
+            assert!(Instant::now() < deadline);
+        }
+        while !started_file.exists() {
+            assert!(Instant::now() < deadline, "adb did not start");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Wait past >1 tick (350ms) while adb is still running, then release adb.
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        std::fs::write(&release_file, "go").expect("release adb");
+
+        let mut saw_phone = false;
+        let mut saw_scan_after_phone = false;
+        let mut false_offline = false;
+        tokio::time::timeout(Duration::from_secs(3), async {
             while let Ok(Some(line)) = lines.next_line().await {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
                     match v.get("event").and_then(|x| x.as_str()) {
-                        Some("state_snapshot") if !saw_snapshot => {
-                            saw_snapshot = true;
-                            snapshot_elapsed = t0.elapsed();
-                        }
                         Some("phone_devices") => {
-                            if let Some(arr) = v.get("devices").and_then(|x| x.as_array()) {
-                                if arr
-                                    .iter()
-                                    .any(|d| d.get("id").and_then(|x| x.as_str()) == Some("emulator-5554"))
-                                {
-                                    return true;
-                                }
+                            if v.get("devices")
+                                .and_then(|x| x.as_array())
+                                .map(|a| a.iter().any(|d| d.get("id").and_then(|x| x.as_str()) == Some("emulator-5554")))
+                                .unwrap_or(false)
+                            {
+                                saw_phone = true;
+                            }
+                        }
+                        Some("rule_status") => {
+                            let status = v.get("status").unwrap_or(&v);
+                            if status.get("lastError").and_then(|x| x.as_str()) == Some("device_not_connected") {
+                                false_offline = true;
+                            }
+                            if saw_phone && status.get("lastScanAtMs").and_then(|x| x.as_u64()).is_some() {
+                                saw_scan_after_phone = true;
+                                break;
                             }
                         }
                         _ => {}
                     }
                 }
             }
-            false
         })
         .await
-        .expect("timed out waiting for async phone_devices event");
-        assert!(saw_snapshot, "expected initial state_snapshot");
-        assert!(
-            snapshot_elapsed < Duration::from_millis(350),
-            "expected snapshot before 450ms stub adb finished, got {:?}",
-            snapshot_elapsed
-        );
-        assert!(found_phone, "expected background phone_devices with emulator-5554");
+        .expect("timed out waiting for immediate rule scan after delayed phone discovery");
+        assert!(!false_offline, "must not emit false device_not_connected before startup discovery completes");
+        assert!(saw_phone && saw_scan_after_phone, "saw_phone={saw_phone}, saw_scan_after_phone={saw_scan_after_phone}");
 
-        stdin
-            .write_all(b"{\"cmd\":\"shutdown\",\"id\":\"sh-bg-phone\"}\n")
+        send_json(&mut writer, r#"{"cmd":"shutdown","id":"sh-rule"}"#).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), serve_task)
             .await
-            .expect("write shutdown");
-        stdin.flush().await.expect("flush shutdown");
-        let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
-            .await
-            .expect("wait shutdown")
-            .expect("child status");
-        drop(stdin);
-        assert!(status.success(), "expected exit 0, got {status}");
+            .expect("shutdown timeout")
+            .expect("join")
+            .expect("serve ok");
     }
+}
+
+#[tokio::test]
+async fn slow_bt_first_tick_does_not_block_get_state_or_shutdown_and_is_single_flight() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let bt_calls = Arc::new(AtomicUsize::new(0));
+    let bt_started = Arc::new(Notify::new());
+    let bt_calls_c = Arc::clone(&bt_calls);
+    let bt_started_c = Arc::clone(&bt_started);
+    let bt_lister: BtDeviceLister = Arc::new(move || {
+        let calls = Arc::clone(&bt_calls_c);
+        let started = Arc::clone(&bt_started_c);
+        Box::pin(async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            started.notify_waiters();
+            // Block until aborted on shutdown.
+            std::future::pending::<()>().await;
+            Ok(Vec::new())
+        })
+    });
+    let android: Arc<dyn PhoneBackend> = Arc::new(StaticPhoneBackend {
+        platform: PhonePlatform::Android,
+        devices: Vec::new(),
+        started: None,
+        gate: None,
+        calls: Arc::new(AtomicUsize::new(0)),
+    });
+    let opts = make_serve_opts(
+        tmp.path(),
+        r#"{"version":1,"bluetooth":{"enabled":true,"pollIntervalMs":100}}"#,
+        android,
+        bt_lister,
+    );
+    let (mut writer, mut lines, serve_task) = spawn_in_process_serve(opts);
+
+    // Wait for initial snapshot and first-tick BT probe start.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                if v.get("event").and_then(|x| x.as_str()) == Some("state_snapshot") {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("snapshot timeout");
+    tokio::time::timeout(Duration::from_secs(2), bt_started.notified())
+        .await
+        .expect("expected first-tick BT probe to start");
+
+    // Wait past another tick interval to assert single-flight (no duplicate BT probes).
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert_eq!(bt_calls.load(Ordering::SeqCst), 1, "expected single-flight BT probe");
+
+    send_json(&mut writer, r#"{"cmd":"get_state","id":"gs-bt"}"#).await;
+    send_json(&mut writer, r#"{"cmd":"shutdown","id":"sh-bt"}"#).await;
+    let (saw_gs, saw_ack) = tokio::time::timeout(Duration::from_secs(2), async {
+        let mut gs = false;
+        let mut ack = false;
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                if v.get("event").and_then(|x| x.as_str()) == Some("state_snapshot")
+                    && v.get("id").and_then(|x| x.as_str()) == Some("gs-bt")
+                {
+                    gs = true;
+                }
+                if v.get("event").and_then(|x| x.as_str()) == Some("ack")
+                    && v.get("id").and_then(|x| x.as_str()) == Some("sh-bt")
+                    && v.get("ok").and_then(|x| x.as_bool()) == Some(true)
+                {
+                    ack = true;
+                }
+                if gs && ack {
+                    return (true, true);
+                }
+            }
+        }
+        (gs, ack)
+    })
+    .await
+    .expect("get_state / shutdown blocked by slow BT probe");
+    assert!(saw_gs && saw_ack);
+
+    let res = tokio::time::timeout(Duration::from_secs(2), serve_task)
+        .await
+        .expect("serve hung shutting down with blocked BT probe")
+        .expect("join");
+    assert!(res.is_ok());
+}
+
+#[tokio::test]
+async fn slow_refresh_devices_does_not_block_and_orders_bt_before_phone() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let bt_gate = Arc::new(Notify::new());
+    let bt_calls = Arc::new(AtomicUsize::new(0));
+    let bt_refresh_started = Arc::new(Notify::new());
+    let bt_gate_c = Arc::clone(&bt_gate);
+    let bt_calls_c = Arc::clone(&bt_calls);
+    let bt_started_c = Arc::clone(&bt_refresh_started);
+    let bt_lister: BtDeviceLister = Arc::new(move || {
+        let calls = Arc::clone(&bt_calls_c);
+        let gate = Arc::clone(&bt_gate_c);
+        let started = Arc::clone(&bt_started_c);
+        Box::pin(async move {
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            if n >= 1 {
+                started.notify_waiters();
+                gate.notified().await;
+            }
+            Ok(Vec::new())
+        })
+    });
+    let phone_calls = Arc::new(AtomicUsize::new(0));
+    let android: Arc<dyn PhoneBackend> = Arc::new(StaticPhoneBackend {
+        platform: PhonePlatform::Android,
+        devices: vec![PhoneDeviceInfo {
+            id: "emulator-5554".into(),
+            name: "Pixel".into(),
+            platform: PhonePlatform::Android,
+            connected: true,
+            status: Some("ready".into()),
+            capabilities: Vec::new(),
+            os_version: None,
+        }],
+        started: None,
+        gate: None,
+        calls: Arc::clone(&phone_calls),
+    });
+    let opts = make_serve_opts(
+        tmp.path(),
+        r#"{"version":1,"bluetooth":{"enabled":false}}"#,
+        android,
+        bt_lister,
+    );
+    let (mut writer, mut lines, serve_task) = spawn_in_process_serve(opts);
+
+    // Wait for initial snapshot and startup probes to finish.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let mut saw_phone = false;
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                if v.get("event").and_then(|x| x.as_str()) == Some("phone_devices") {
+                    saw_phone = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_phone);
+    })
+    .await
+    .expect("startup phone_devices timeout");
+
+    // Manual refresh: phone finishes immediately, BT stays blocked until we release it.
+    send_json(&mut writer, r#"{"cmd":"refresh_devices","id":"ref-ord"}"#).await;
+    tokio::time::timeout(Duration::from_secs(2), bt_refresh_started.notified())
+        .await
+        .expect("refresh BT probe did not start");
+
+    // get_state MUST respond immediately even while refresh_devices BT probe is blocked!
+    send_json(&mut writer, r#"{"cmd":"get_state","id":"gs-during-ref"}"#).await;
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                if v.get("event").and_then(|x| x.as_str()) == Some("state_snapshot")
+                    && v.get("id").and_then(|x| x.as_str()) == Some("gs-during-ref")
+                {
+                    return;
+                }
+            }
+        }
+        panic!("closed before get_state");
+    })
+    .await
+    .expect("get_state blocked by slow refresh_devices");
+
+    // Release BT and assert exact BluetoothDevices -> PhoneDevices order with id="ref-ord".
+    bt_gate.notify_waiters();
+    let order = tokio::time::timeout(Duration::from_secs(2), async {
+        let mut events = Vec::new();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                let ev = v.get("event").and_then(|x| x.as_str()).unwrap_or("");
+                let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                if id == "ref-ord" && (ev == "bluetooth_devices" || ev == "phone_devices") {
+                    events.push(ev.to_string());
+                    if events.len() == 2 {
+                        return events;
+                    }
+                }
+            }
+        }
+        events
+    })
+    .await
+    .expect("refresh events timeout");
+    assert_eq!(order, vec!["bluetooth_devices", "phone_devices"]);
+
+    send_json(&mut writer, r#"{"cmd":"shutdown","id":"sh-ref"}"#).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), serve_task)
+        .await
+        .expect("shutdown timeout")
+        .expect("join")
+        .expect("serve ok");
+}
+
+#[tokio::test]
+async fn empty_phone_discovery_reports_device_not_connected() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let android: Arc<dyn PhoneBackend> = Arc::new(StaticPhoneBackend {
+        platform: PhonePlatform::Android,
+        devices: Vec::new(),
+        started: None,
+        gate: None,
+        calls: Arc::new(AtomicUsize::new(0)),
+    });
+    let cfg = r#"{
+        "version": 1,
+        "bluetooth": { "enabled": false },
+        "phoneKeywordRules": [{
+            "id": "rule-missing",
+            "name": "test",
+            "enabled": true,
+            "devicePlatform": "android",
+            "deviceId": "emulator-9999",
+            "keywords": ["hello"],
+            "detectionMode": "ocr",
+            "checkIntervalSec": 30,
+            "actions": []
+        }]
+    }"#;
+    let opts = make_serve_opts(tmp.path(), cfg, android, empty_bt_lister());
+    let (mut writer, mut lines, serve_task) = spawn_in_process_serve(opts);
+
+    let saw_err = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                if v.get("event").and_then(|x| x.as_str()) == Some("rule_status") {
+                    let status = v.get("status").unwrap_or(&v);
+                    if status.get("ruleId").and_then(|x| x.as_str()) == Some("rule-missing")
+                        && status.get("lastError").and_then(|x| x.as_str())
+                            == Some("device_not_connected")
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    })
+    .await
+    .expect("timed out waiting for genuine device_not_connected");
+    assert!(saw_err);
+
+    send_json(&mut writer, r#"{"cmd":"shutdown","id":"sh-empty"}"#).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), serve_task)
+        .await
+        .expect("shutdown timeout")
+        .expect("join")
+        .expect("serve ok");
 }
