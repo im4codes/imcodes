@@ -187,10 +187,11 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
   const normalizedPropRelayOrigin = externalRelayOriginProp !== undefined
     ? (externalRelayOriginProp ? normalizeRelayOrigin(externalRelayOriginProp) : null)
     : undefined;
+  const wsMatchesTarget = ws ? doesWsMatchTarget(ws, serverId, normalizedPropRelayOrigin) : false;
+  const matchedWs = wsMatchesTarget ? ws : null;
   const resolvedExternalRelayOrigin = normalizedPropRelayOrigin !== undefined
     ? normalizedPropRelayOrigin
-    : (ws?.getExternalRelayOrigin?.() ? normalizeRelayOrigin(ws.getExternalRelayOrigin()) : null);
-  const wsMatchesTarget = ws ? doesWsMatchTarget(ws, serverId, normalizedPropRelayOrigin) : false;
+    : (matchedWs?.getExternalRelayOrigin?.() ? normalizeRelayOrigin(matchedWs.getExternalRelayOrigin()) : null);
   // Shared alias data so the compact card's plain-text composer resolves
   // `;;(name)` markers the same way the main SessionControls composer does
   // (audit finding Cx1-2). The value map rides out-of-band in `extra`; markers
@@ -361,6 +362,9 @@ function SubSessionCardImpl({ sub, ws, connected, isOpen, isFocused, idleFlashTo
       ?? `cmd-${Date.now()}-${Math.random().toString(16).slice(2)}`;
     const hasResendExtra = Object.keys(resendExtra).length > 0;
     const scopedWs = resolveMatchedReconnectWs(ws, serverId, normalizedPropRelayOrigin);
+    if (!serverId && !scopedWs) {
+      return;
+    }
     const cardScope = {
       externalRelayOrigin: normalizedPropRelayOrigin,
       accountUserId: resolveScopedAccountUserId(ws, serverId, normalizedPropRelayOrigin),

@@ -10710,6 +10710,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       showSendWarning(formatSessionSendErrorMessage(mismatchErr));
       return null;
     }
+    if (!scopedWs && !serverId) {
+      // Truly unreachable: neither a matching WebSocket nor a serverId for HTTP/outbox delivery.
+      return null;
+    }
     // Single-flight FIFO: when disconnected or when this scope already has a
     // pending/in-flight outbox head, enqueue FIRST and let the serial outbox
     // dispatcher send in strict order instead of racing a second HTTP POST.
@@ -16401,7 +16405,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     ? pendingUploadChoice
     : null;
   const sendBlockedByUpload = uploadRows.some(blocksComposerUploadSend) || activePendingUploadChoice !== null;
-  const sendDisabled = inputDisabled || sendBlockedByUpload || (!hasText && attachments.length === 0 && !hasMountedSkills && !pendingDelegateTarget);
+  const hasSendTarget = Boolean(serverId || matchedWs);
+  const sendDisabled = inputDisabled || sendBlockedByUpload || !hasSendTarget || (!hasText && attachments.length === 0 && !hasMountedSkills && !pendingDelegateTarget);
 
   const showTerminalPasteButton = !hideShortcuts && !compact && isShellLike;
   const terminalControlsHidesComposer = showTerminalPasteButton && shellKeyboardOpen;

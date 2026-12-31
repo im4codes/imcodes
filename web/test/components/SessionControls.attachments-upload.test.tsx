@@ -21,7 +21,7 @@ import { __resetPrefCacheForTests } from '../../src/hooks/usePref.js';
 import { PREF_KEY_AUTO_DICTATE_ON_FOCUS } from '../../src/constants/prefs.js';
 import { setFileRelayUser } from '../../src/r2-relay-preference.js';
 import { loadAgyModelPreference } from '../../src/agy-model-preference.js';
-import { resetReconnectOutboxForTests } from '../../src/util/reconnect-send-outbox.js';
+import { getReconnectOutboxEntry, resetReconnectOutboxForTests } from '../../src/util/reconnect-send-outbox.js';
 
 if (!HTMLElement.prototype.scrollIntoView) {
   HTMLElement.prototype.scrollIntoView = vi.fn();
@@ -2285,11 +2285,22 @@ describe('SessionControls (attachments & uploads)', () => {
     const commandId = onSend.mock.calls[0]?.[2]?.commandId;
     expect(commandId).toEqual(expect.any(String));
 
-    // Transient 503 stays queued in reconnect outbox instead of calling onSendFailed.
+    // Transient 503 stays queued in reconnect outbox with exact commandId/scope/payload instead of calling onSendFailed.
     await act(async () => {
       rejectHttp(Object.assign(new Error('503 relay restarting'), { status: 503 }));
     });
     expect(onSendFailed).not.toHaveBeenCalled();
+    const queuedAfter503 = getReconnectOutboxEntry(
+      { serverId: 'srv-http-fail', sessionName: 'qwen-session' },
+      commandId,
+      ws as any,
+    );
+    expect(queuedAfter503).toEqual(expect.objectContaining({
+      commandId,
+      serverId: 'srv-http-fail',
+      sessionName: 'qwen-session',
+      text: 'http reject test',
+    }));
 
     // Terminal HTTP 403 surfaces failure immediately via onSendFailed.
     resetReconnectOutboxForTests();

@@ -666,6 +666,7 @@ export function SessionPane({
     const commandId = globalThis.crypto?.randomUUID?.()
       ?? `cmd-${Date.now()}-${Math.random().toString(16).slice(2)}`;
     const scopedWs = resolveMatchedReconnectWs(ws, serverId, externalRelayOrigin);
+    if (!serverId && !scopedWs) return false;
     const starterScope = {
       externalRelayOrigin,
       accountUserId: resolveScopedAccountUserId(ws, serverId, externalRelayOrigin),
