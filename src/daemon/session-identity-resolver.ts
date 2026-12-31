@@ -1,13 +1,26 @@
+import { existsSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import {
   SESSION_IDENTITY_SCOPES,
   SESSION_IDENTITY_SCOPE_LIST,
   renderSessionIdentityProfiles,
+  sessionIdentityCanonicalProjectKey,
   sessionIdentityLocalProjectOverrideKey,
   sessionIdentityProjectKey,
   sessionIdentitySessionKey,
   type SessionIdentityProfile,
 } from '../../shared/session-identity.js';
+import {
+  buildOrgUnitIdentitySections,
+  resolveOrgUnitAncestorChain,
+  resolveSessionOrgUnitId,
+  type OrgUnitIdentitySection,
+  type OrgUnitTreeSnapshot,
+} from '../../shared/org-units.js';
+import {
+  getLocalOrgUnitsSnapshot,
+  localOrgUnitsDbPath,
+} from './org-units-local-store.js';
 import type { CloudDocIdentityAuthorizationTarget } from '../../shared/cloud-docs.js';
 import { identityPromptHash } from '../util/identity-prompt-hash.js';
 import { incrementCounter } from '../util/metrics.js';
@@ -823,6 +836,7 @@ export function hasSessionIdentityProofChanged(
 export interface IdentitySessionRef {
   name: string;
   projectName?: string;
+  parentSession?: string | null;
   contextNamespace?: { projectId?: unknown; enterpriseId?: unknown } | null;
   pairTaskId?: string;
   sessionInstanceId?: string;
@@ -865,6 +879,8 @@ export interface IdentityResolverDeps {
   listProfiles?: () => Promise<readonly SessionIdentityProfile[]>;
   listMetadata?: () => Promise<readonly SessionIdentityProfileMeta[]>;
   getProfilesByKeys?: (keys: readonly SessionIdentityProfileKey[]) => Promise<readonly SessionIdentityProfile[]>;
+  /** Optional org-unit tree snapshot seam for unit-identity inheritance tests. */
+  getOrgUnitsSnapshot?: () => OrgUnitTreeSnapshot | null;
   /** This daemon's bound serverId (the SESSION-scope key is `<serverId>:<sessionName>`). */
   boundServerId?: () => Promise<string | undefined>;
   pairTaskIdForSession?: (sessionName: string) => string | undefined;
@@ -1021,14 +1037,111 @@ async function resolveAllSessionKeys<T extends IdentitySessionRef>(
   return { serverId, entries };
 }
 
-function shareKeyForProfiles(applicable: readonly SessionIdentityProfileMeta[], overlayContent = ''): string {
+function loadOrgUnitsSnapshotForResolver(
+  deps: Pick<IdentityResolverDeps, 'getOrgUnitsSnapshot'>,
+  serverId?: string,
+): OrgUnitTreeSnapshot | null {
+  let snapshot: OrgUnitTreeSnapshot | null;
+  if (deps.getOrgUnitsSnapshot) {
+    snapshot = deps.getOrgUnitsSnapshot();
+  } else {
+    try {
+      if (!existsSync(localOrgUnitsDbPath())) return null;
+      snapshot = getLocalOrgUnitsSnapshot();
+    } catch {
+      return null;
+    }
+  }
+  if (!snapshot) return null;
+  // Require verified owner serverId & userId for production cache reads; never leak unbound or ownerless rows.
+  if (!deps.getOrgUnitsSnapshot && (!snapshot.serverId?.trim() || !snapshot.userId?.trim())) {
+    return null;
+  }
+  if (serverId !== undefined) {
+    const cleanServerId = serverId.trim();
+    if (!cleanServerId) return null;
+    if (snapshot.serverId?.trim() && snapshot.serverId.trim() !== cleanServerId) {
+      return null;
+    }
+  }
+  if (snapshot.userId) {
+    const owner = snapshot.userId;
+    return {
+      ...snapshot,
+      units: snapshot.units.filter((u) => !u.userId || u.userId === owner),
+      bindings: snapshot.bindings.filter((b) => !b.userId || b.userId === owner),
+    };
+  }
+  return snapshot;
+}
+
+function resolveOrgUnitSectionsForSession(
+  snapshot: OrgUnitTreeSnapshot | null,
+  session: IdentitySessionRef,
+  serverId: string,
+): OrgUnitIdentitySection[] {
+  const cleanServerId = serverId.trim();
+  if (!cleanServerId) return [];
+  if (!snapshot || snapshot.units.length === 0 || snapshot.bindings.length === 0) return [];
+  if (!snapshot.serverId?.trim() || snapshot.serverId.trim() !== cleanServerId) return [];
+  if (snapshot.userId !== undefined && !snapshot.userId.trim()) return [];
+  let parentSession: string | null = null;
+  if (session.parentSession !== undefined) {
+    parentSession = typeof session.parentSession === 'string' && session.parentSession.trim()
+      ? session.parentSession.trim()
+      : null;
+  } else {
+    try {
+      const storedParent = getSession(session.name)?.parentSession;
+      parentSession = typeof storedParent === 'string' && storedParent.trim() ? storedParent.trim() : null;
+    } catch {
+      parentSession = null;
+    }
+  }
+  const canonicalProjectKey = sessionIdentityCanonicalProjectKey({ contextNamespace: session.contextNamespace });
+  // Keep canonicalProjectKey and fallback projectName distinct so a project-name
+  // binding still applies when contextNamespace.projectId is a canonical repo key.
+  const explicitProjectName = typeof session.projectName === 'string' && session.projectName.trim()
+    ? session.projectName.trim()
+    : '';
+  const projectKey = explicitProjectName
+    || (!canonicalProjectKey
+      ? sessionIdentityProjectKey({ contextNamespace: session.contextNamespace, project: session.projectName })
+      : '');
+  const leafUnitId = resolveSessionOrgUnitId(snapshot.bindings, {
+    serverId: cleanServerId,
+    sessionName: session.name,
+    parentSession,
+    canonicalProjectKey,
+    projectKey,
+  });
+  if (!leafUnitId) return [];
+  const chain = resolveOrgUnitAncestorChain(snapshot.units, leafUnitId);
+  const sanitized = chain.map((unit) => {
+    const { stripped, protectedOverlay } = stripProtectedCloudDocsFromUserIdentity(unit.identityContent);
+    return protectedOverlay === null ? unit : { ...unit, identityContent: stripped };
+  });
+  return buildOrgUnitIdentitySections(sanitized);
+}
+
+function shareKeyForProfiles(
+  applicable: readonly SessionIdentityProfileMeta[],
+  overlayContent = '',
+  orgUnitSections?: readonly OrgUnitIdentitySection[],
+): string {
   const ordered = [...applicable].sort((a, b) => (
     (SESSION_IDENTITY_SCOPE_LIST.indexOf(a.scope) - SESSION_IDENTITY_SCOPE_LIST.indexOf(b.scope))
     || (a.scopeKey < b.scopeKey ? -1 : a.scopeKey > b.scopeKey ? 1 : 0)
   ));
-  const baseKey = ordered.map((profile) => `${profile.scope}\0${profile.scopeKey}\0${profile.contentHash}`).join('\n');
-  if (!overlayContent) return baseKey;
-  return `${baseKey}\n__overlay__\0${identityPromptHash(overlayContent) ?? ''}`;
+  let key = ordered.map((profile) => `${profile.scope}\0${profile.scopeKey}\0${profile.contentHash}`).join('\n');
+  if (orgUnitSections && orgUnitSections.length > 0) {
+    const orgPart = orgUnitSections
+      .map((sec) => `${sec.id}\0${sec.kind}\0${sec.name}\0${identityPromptHash(sec.content) ?? ''}`)
+      .join('\n');
+    key = `${key}\n__org_units__\0${orgPart}`;
+  }
+  if (!overlayContent) return key;
+  return `${key}\n__overlay__\0${identityPromptHash(overlayContent) ?? ''}`;
 }
 
 export function readVerifiedTargetBindingSync(
@@ -1557,6 +1670,7 @@ function assembleConsistentGroups(
   fetched: readonly SessionIdentityProfile[],
   groupOverlays?: ReadonlyMap<string, string>,
   cacheAllowed = true,
+  groupOrgUnits?: ReadonlyMap<string, OrgUnitIdentitySection[]>,
 ): { rendered: Map<string, ResolvedIdentity>; plainRendered: Map<string, ResolvedIdentity>; inconsistentShareKeys: Set<string> } {
   const byKey = new Map<string, SessionIdentityProfile>();
   for (const profile of fetched) {
@@ -1582,13 +1696,14 @@ function assembleConsistentGroups(
     }
     // Enforce read-boundary stripping across ALL scopes so cached/mocked profiles can never smuggle protected CloudDocs.
     const plainProfiles = sanitizeProfilesAtReadBoundary(resolvedProfiles);
-    const plainPrompt = renderSessionIdentityProfiles(plainProfiles);
+    const orgUnitSections = groupOrgUnits?.get(shareKey);
+    const plainPrompt = renderSessionIdentityProfiles(plainProfiles, orgUnitSections);
     const plainResolved: ResolvedIdentity = { prompt: plainPrompt, hash: identityPromptHash(plainPrompt) };
     plainRendered.set(shareKey, plainResolved);
 
     const overlayContent = groupOverlays?.get(shareKey) ?? '';
     const prompt = overlayContent
-      ? renderSessionIdentityProfiles(applyOverlayToProfiles(plainProfiles, overlayContent))
+      ? renderSessionIdentityProfiles(applyOverlayToProfiles(plainProfiles, overlayContent), orgUnitSections)
       : plainPrompt;
     const resolved: ResolvedIdentity = { prompt, hash: identityPromptHash(prompt) };
     rendered.set(shareKey, resolved);
@@ -1639,33 +1754,38 @@ function evaluateDriftPlan(
   overlayBySession: ReadonlyMap<string, string>,
   proofsBySession: ReadonlyMap<string, IdentityAuthorizationSnapshot>,
   entriesBySession: ReadonlyMap<string, ProtectedCloudDocEntry[]>,
+  orgUnitsSnapshot: OrgUnitTreeSnapshot | null,
 ): {
   candidates: Array<{ session: IdentityDriftSessionRef; shareKey: string }>;
   groupsToLoad: Map<string, SessionIdentityProfileMeta[]>;
   groupOverlays: Map<string, string>;
+  groupOrgUnits: Map<string, OrgUnitIdentitySection[]>;
   emptyDrifted: Array<{ name: string; resolved: ResolvedIdentity; plainResolved: ResolvedIdentity }>;
 } {
   const candidates: Array<{ session: IdentityDriftSessionRef; shareKey: string }> = [];
   const groupsToLoad = new Map<string, SessionIdentityProfileMeta[]>();
   const groupOverlays = new Map<string, string>();
+  const groupOrgUnits = new Map<string, OrgUnitIdentitySection[]>();
   const emptyDrifted: Array<{ name: string; resolved: ResolvedIdentity; plainResolved: ResolvedIdentity }> = [];
 
   for (const { session, pairTaskId } of entries) {
     const applicable = profilesForSession(metadata, session, serverId, pairTaskId);
+    const orgUnitSections = resolveOrgUnitSectionsForSession(orgUnitsSnapshot, session, serverId);
     const overlayContent = overlayBySession.get(session.name) ?? '';
-    const shareKey = shareKeyForProfiles(applicable, overlayContent);
+    const shareKey = shareKeyForProfiles(applicable, overlayContent, orgUnitSections);
     const cached = getCachedShareHash(shareKey);
     const hasProtected = (entriesBySession.get(session.name)?.length ?? 0) > 0;
+    const isEmpty = applicable.length === 0 && !overlayContent && orgUnitSections.length === 0;
     const proofChanged = hasSessionIdentityProofChanged(
       session.name,
       proofsBySession.get(session.name),
       hasProtected,
-      cached.hit ? cached.hash : (applicable.length === 0 && !overlayContent ? undefined : null),
+      cached.hit ? cached.hash : (isEmpty ? undefined : null),
     );
     if (cached.hit && !overlayContent && session.appliedIdentityHash === cached.hash && !proofChanged) {
       continue;
     }
-    if (applicable.length === 0 && !overlayContent) {
+    if (isEmpty) {
       setCachedShareHash(shareKey, undefined);
       if (session.appliedIdentityHash !== undefined || proofChanged) {
         const empty = { prompt: undefined, hash: undefined };
@@ -1677,9 +1797,10 @@ function evaluateDriftPlan(
     if (!groupsToLoad.has(shareKey)) {
       groupsToLoad.set(shareKey, applicable);
       groupOverlays.set(shareKey, overlayContent);
+      groupOrgUnits.set(shareKey, orgUnitSections);
     }
   }
-  return { candidates, groupsToLoad, groupOverlays, emptyDrifted };
+  return { candidates, groupsToLoad, groupOverlays, groupOrgUnits, emptyDrifted };
 }
 
 function finalizeDriftedMap(
@@ -1758,6 +1879,7 @@ export async function resolveEffectiveIdentitiesWithSnapshot(
   proofs: Map<string, IdentityAuthorizationSnapshot>;
   snapshot: IdentityAuthorizationSnapshot;
 }> {
+  const orgUnitsSnapshot = loadOrgUnitsSnapshotForResolver(deps);
   if (deps.listProfiles) {
     const [profiles, { serverId, entries }] = await Promise.all([
       deps.listProfiles(),
@@ -1776,21 +1898,22 @@ export async function resolveEffectiveIdentitiesWithSnapshot(
     const details = new Map<string, ResolvedIdentityDetails>();
     for (const { session, pairTaskId } of entries) {
       const applicable = profilesForSession(profiles, session, serverId, pairTaskId);
+      const orgUnitSections = resolveOrgUnitSectionsForSession(orgUnitsSnapshot, session, serverId);
       const plainProfiles = sanitizeProfilesAtReadBoundary(applicable);
-      const baseKey = shareKeyForProfiles(applicable, '');
+      const baseKey = shareKeyForProfiles(applicable, '', orgUnitSections);
       let plainResolved = plainRendered.get(baseKey);
       if (!plainResolved) {
-        const plainPrompt = renderSessionIdentityProfiles(plainProfiles);
+        const plainPrompt = renderSessionIdentityProfiles(plainProfiles, orgUnitSections);
         plainResolved = { prompt: plainPrompt, hash: identityPromptHash(plainPrompt) };
         plainRendered.set(baseKey, plainResolved);
       }
 
       const overlayContent = currentOverlays.overlays.get(session.name) ?? '';
-      const shareKey = shareKeyForProfiles(applicable, overlayContent);
+      const shareKey = shareKeyForProfiles(applicable, overlayContent, orgUnitSections);
       let resolved = rendered.get(shareKey);
       if (!resolved) {
         const prompt = overlayContent
-          ? renderSessionIdentityProfiles(applyOverlayToProfiles(plainProfiles, overlayContent))
+          ? renderSessionIdentityProfiles(applyOverlayToProfiles(plainProfiles, overlayContent), orgUnitSections)
           : plainResolved.prompt;
         resolved = { prompt, hash: identityPromptHash(prompt) };
         rendered.set(shareKey, resolved);
@@ -1822,18 +1945,21 @@ export async function resolveEffectiveIdentitiesWithSnapshot(
   ) => {
     const groups = new Map<string, SessionIdentityProfileMeta[]>();
     const groupOverlays = new Map<string, string>();
+    const groupOrgUnits = new Map<string, OrgUnitIdentitySection[]>();
     const sessionShareKeys: Array<{ session: IdentitySessionRef; shareKey: string }> = [];
     for (const { session, pairTaskId } of entries) {
       const applicable = profilesForSession(metadata, session, serverId, pairTaskId);
+      const orgUnitSections = resolveOrgUnitSectionsForSession(orgUnitsSnapshot, session, serverId);
       const overlayContent = overlays.get(session.name) ?? '';
-      const shareKey = shareKeyForProfiles(applicable, overlayContent);
+      const shareKey = shareKeyForProfiles(applicable, overlayContent, orgUnitSections);
       sessionShareKeys.push({ session, shareKey });
       if (!groups.has(shareKey)) {
         groups.set(shareKey, applicable);
         groupOverlays.set(shareKey, overlayContent);
+        groupOrgUnits.set(shareKey, orgUnitSections);
       }
     }
-    return { groups, groupOverlays, sessionShareKeys };
+    return { groups, groupOverlays, groupOrgUnits, sessionShareKeys };
   };
 
   const materializeStoreResult = (
@@ -1861,6 +1987,7 @@ export async function resolveEffectiveIdentitiesWithSnapshot(
         fetched,
         activeGroups.groupOverlays,
         !postOverlays.hadStaleProof,
+        activeGroups.groupOrgUnits,
       );
       if (inconsistentShareKeys.size > 0) {
         return null;
@@ -1947,6 +2074,7 @@ export async function resolveDriftedSessionIdentitiesWithSnapshot(
   proofs: Map<string, IdentityAuthorizationSnapshot>;
   snapshot: IdentityAuthorizationSnapshot;
 }> {
+  const orgUnitsSnapshot = loadOrgUnitsSnapshotForResolver(deps);
   if (deps.listProfiles) {
     const [profiles, { serverId, entries }] = await Promise.all([
       deps.listProfiles(),
@@ -1965,21 +2093,22 @@ export async function resolveDriftedSessionIdentitiesWithSnapshot(
     const details = new Map<string, ResolvedIdentityDetails>();
     for (const { session, pairTaskId } of entries) {
       const applicable = profilesForSession(profiles, session, serverId, pairTaskId);
+      const orgUnitSections = resolveOrgUnitSectionsForSession(orgUnitsSnapshot, session, serverId);
       const plainProfiles = sanitizeProfilesAtReadBoundary(applicable);
-      const baseKey = shareKeyForProfiles(applicable, '');
+      const baseKey = shareKeyForProfiles(applicable, '', orgUnitSections);
       let plainResolved = plainRendered.get(baseKey);
       if (!plainResolved) {
-        const plainPrompt = renderSessionIdentityProfiles(plainProfiles);
+        const plainPrompt = renderSessionIdentityProfiles(plainProfiles, orgUnitSections);
         plainResolved = { prompt: plainPrompt, hash: identityPromptHash(plainPrompt) };
         plainRendered.set(baseKey, plainResolved);
       }
 
       const overlayContent = currentOverlays.overlays.get(session.name) ?? '';
-      const shareKey = shareKeyForProfiles(applicable, overlayContent);
+      const shareKey = shareKeyForProfiles(applicable, overlayContent, orgUnitSections);
       let resolved = rendered.get(shareKey);
       if (!resolved) {
         const prompt = overlayContent
-          ? renderSessionIdentityProfiles(applyOverlayToProfiles(plainProfiles, overlayContent))
+          ? renderSessionIdentityProfiles(applyOverlayToProfiles(plainProfiles, overlayContent), orgUnitSections)
           : plainResolved.prompt;
         resolved = { prompt, hash: identityPromptHash(prompt) };
         rendered.set(shareKey, resolved);
@@ -2023,6 +2152,7 @@ export async function resolveDriftedSessionIdentitiesWithSnapshot(
       initialOverlays.overlays,
       initialOverlays.proofsBySession,
       initialOverlays.entriesBySession,
+      orgUnitsSnapshot,
     );
     const keys = collectGroupKeys(plan.groupsToLoad);
     const runWithFetched = (fetched: readonly SessionIdentityProfile[]) => {
@@ -2042,6 +2172,7 @@ export async function resolveDriftedSessionIdentitiesWithSnapshot(
           postOverlays.overlays,
           postOverlays.proofsBySession,
           postOverlays.entriesBySession,
+          orgUnitsSnapshot,
         );
       }
       const { rendered, plainRendered, inconsistentShareKeys } = assembleConsistentGroups(
@@ -2049,6 +2180,7 @@ export async function resolveDriftedSessionIdentitiesWithSnapshot(
         fetched,
         activePlan.groupOverlays,
         !postOverlays.hadStaleProof,
+        activePlan.groupOrgUnits,
       );
       if (inconsistentShareKeys.size > 0) {
         return {

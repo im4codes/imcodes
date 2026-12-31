@@ -45,6 +45,11 @@ import { R2_RELAY_API } from './r2-relay.js';
 import { SESSION_CONTROL_COLLAB_PATHS } from './session-mcp-control.js';
 import { CHANNEL_DAEMON_BOTS_SUBPATH } from './channel-plugins.js';
 import { MOBILE_ASSISTANT_API_PATH } from './mobile-assistant.js';
+import {
+  ORG_UNIT_API_PATH,
+  ORG_UNIT_BATCH_INIT_API_PATH,
+  ORG_UNIT_BINDINGS_API_PATH,
+} from './org-units.js';
 
 export const DAEMON_TOKEN_ROUTE_NOT_ALLOWED = 'daemon_token_route_not_allowed';
 export type DaemonHttpMethod = 'GET' | 'HEAD' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
@@ -79,6 +84,12 @@ export const DAEMON_TOKEN_ROUTES: readonly DaemonTokenRoute[] = [
   full('PUT', VOICE_HOTWORDS_API_PATH),
   full('GET', MOBILE_ASSISTANT_API_PATH.DEVICES),
   full('POST', MOBILE_ASSISTANT_API_PATH.INVOKE),
+  full('GET', ORG_UNIT_API_PATH),
+  full('POST', ORG_UNIT_API_PATH),
+  full('PATCH', `${ORG_UNIT_API_PATH}/:id`),
+  full('DELETE', `${ORG_UNIT_API_PATH}/:id`),
+  full('PUT', ORG_UNIT_BINDINGS_API_PATH),
+  full('POST', ORG_UNIT_BATCH_INIT_API_PATH),
   full('GET', MESSAGE_PINS_API_PATH),
   full('GET', `${MESSAGE_PINS_API_PATH}/:id`),
   full('POST', MESSAGE_PINS_API_PATH),

@@ -37,6 +37,7 @@ import {
 } from './quick-collab-approvals.js';
 import {
   filterDefaultMcpCandidates,
+  isAuthorizedOrgUnitHeadMainTarget,
   isOwnQuickCollabSubSession,
   isSameProjectMainSession,
 } from './quick-collab-mcp-policy.js';
@@ -4094,8 +4095,10 @@ quickCollabRoutes.post('/mcp/list', async (c) => {
   if (includeExternal) {
     return c.json({ agents, candidates });
   }
-  // Default MCP candidate view exposes ONLY own sub-sessions and same-project main sessions.
+  // Default MCP candidate view exposes own sub-sessions, same-project main sessions,
+  // and org-unit subtree main sessions headed by the caller.
   const filteredCandidates = await filterDefaultMcpCandidates(c.env.DB, {
+    userId: resolved.actingUserId,
     hostServerId: resolved.serverId,
     hostSessionKey: resolved.hostSessionKey,
     candidates,
@@ -4176,8 +4179,20 @@ quickCollabRoutes.post('/mcp/add', async (c) => {
       targetServerId,
       targetSessionKey,
     );
+  // Tier 2b: Main session inside an org-unit subtree headed by this caller (same user).
+  const isSubtreeHeadTarget =
+    !isOwnSubSession
+    && !isSameProjMain
+    && targetAuth.info.kind === QUICK_COLLAB_TARGET_KINDS.MAIN
+    && await isAuthorizedOrgUnitHeadMainTarget(c.env.DB, {
+      userId: resolved.actingUserId,
+      hostServerId: resolved.serverId,
+      hostSessionKey: resolved.hostSessionKey,
+      targetServerId,
+      targetSessionKey,
+    });
 
-  if (isOwnSubSession || isSameProjMain) {
+  if (isOwnSubSession || isSameProjMain || isSubtreeHeadTarget) {
     const res = await addQuickCollabAgentRecord(c.env.DB, {
       userId: resolved.actingUserId,
       hostServerId: resolved.serverId,

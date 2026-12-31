@@ -13,6 +13,7 @@ import { VOICE_HOTWORDS_MCP_TOOLS } from './voice-hotwords.js';
 import { COLLAB_MCP_TOOL_NAME_LIST } from './cross-server-collab.js';
 import { QUICK_COLLAB_MCP_TOOL_NAME_LIST } from './quick-collab-agents.js';
 import { MOBILE_ASSISTANT_MCP_GROUP_ID, MOBILE_ASSISTANT_MCP_TOOL_NAME_LIST } from './mobile-assistant.js';
+import { ORG_UNIT_MCP_GROUP, ORG_UNIT_MCP_TOOL } from './org-units.js';
 export {
   MCP_TOOL_DISCOVERY_DESCRIPTION,
   MCP_TOOL_DISCOVERY_REFRESH_INSTRUCTIONS,
@@ -259,6 +260,12 @@ export const MCP_TOOL_GROUPS: readonly McpToolGroupDefinition[] = Object.freeze(
     ]),
     summary: 'Invoke the user personal mobile device assistant (status, location, alarms, calendar, reminders).',
     tools: Object.freeze([...MOBILE_ASSISTANT_MCP_TOOL_NAME_LIST]),
+  }),
+  Object.freeze({
+    id: ORG_UNIT_MCP_GROUP,
+    aliases: Object.freeze(['org unit', 'org units', '组织树', '部门']),
+    summary: 'Manage recursive org units, inherited identities, bindings, and batch init.',
+    tools: Object.freeze([ORG_UNIT_MCP_TOOL]),
   }),
 ]);
 

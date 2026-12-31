@@ -6,7 +6,7 @@ export const CLOUD_DOC_ID_ATTR_RE = /\bdocId\s*=\s*["']([^"']+)["']/i;
 const CLOUD_DOC_TOKEN_ID_GLOBAL_RE = /\[CloudDoc:\s*[^\]|]+\|\s*id=([^\]\s]+)\s*\]/gi;
 export const PROTECTED_CLOUD_DOC_SECTION_HEADING_RE = /^#{2,6}\s+(?:Protected Cloud Docs|Shared Cloud Docs|Enterprise Cloud Docs)\b/i;
 const MARKDOWN_HEADING_RE = /^#{1,6}\s+\S/;
-const ORG_IDENTITY_BOUNDARY_RE = /^<\/(?:enterprise_identity|department_identity|user)\b|^<!--\s*imcodes-org-identity:end\s*-->/i;
+const ORG_IDENTITY_BOUNDARY_RE = /^<\/(?:enterprise_identity|department_identity|org_unit|user)\b|^<!--\s*imcodes-org-identity:end\s*-->/i;
 const INDENTED_CONTINUATION_RE = /^[ \t]+\S/;
 
 export function extractCloudDocIdsFromText(text: string): string[] {

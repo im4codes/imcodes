@@ -1,0 +1,192 @@
+import { Hono, type Context } from 'hono';
+import type { Env } from '../env.js';
+import {
+  ORG_UNIT_BATCH_INIT_SUBPATH,
+  ORG_UNIT_BINDINGS_SUBPATH,
+  ORG_UNIT_DELETE_MODES,
+  ORG_UNIT_ERRORS,
+  type OrgUnitBatchInitNodeInput,
+  type OrgUnitTreeSnapshot,
+} from '../../../shared/org-units.js';
+import {
+  OrgUnitValidationError,
+  batchInitOrgUnits,
+  createOrgUnit,
+  deleteOrgUnit,
+  getOrgUnitTreeSnapshot,
+  updateOrgUnit,
+  upsertOrgUnitBinding,
+} from '../db/org-units-queries.js';
+import { requireAuth } from '../security/authorization.js';
+import { daemonScopeFailure, resolveDaemonCallerAuthority } from '../security/daemon-scope.js';
+import { fanoutOrgUnitsSnapshot } from '../ws/org-units-notify.js';
+
+export const orgUnitsRoutes = new Hono<{
+  Bindings: Env;
+  Variables: { userId: string; role: string };
+}>();
+
+async function resolveOrgUnitsActorUserId(
+  c: Context<{ Bindings: Env; Variables: { userId: string; role: string } }>,
+): Promise<{ ok: true; userId: string } | { ok: false; response: Response }> {
+  const serverId = c.req.query('serverId')?.trim() || undefined;
+  const authority = await resolveDaemonCallerAuthority(c, {
+    targetServerId: serverId,
+    allowOwnerCrossServer: true,
+  });
+  if (!authority.ok) {
+    return { ok: false, response: daemonScopeFailure(c, authority) };
+  }
+  // Org unit tree mutations are owner-level; reject participant-scoped daemon callers.
+  if (authority.kind === 'participant_daemon') {
+    return { ok: false, response: c.json({ error: ORG_UNIT_ERRORS.FORBIDDEN }, 403) };
+  }
+  return { ok: true, userId: authority.actorUserId };
+}
+
+function handleOrgUnitError(c: Context, err: unknown): Response {
+  if (err instanceof OrgUnitValidationError) {
+    return c.json(
+      { error: err.code, ...(err.refId ? { refId: err.refId } : {}) },
+      err.status as 400 | 403 | 404,
+    );
+  }
+  throw err;
+}
+
+function notifyOrgUnits(userId: string, snapshot: OrgUnitTreeSnapshot): void {
+  try {
+    fanoutOrgUnitsSnapshot(userId, snapshot);
+  } catch {
+    // Best-effort live push; PG NOTIFY and daemon connect sync catch up.
+  }
+}
+
+orgUnitsRoutes.use('*', requireAuth());
+
+orgUnitsRoutes.get('/', async (c) => {
+  const actor = await resolveOrgUnitsActorUserId(c);
+  if (!actor.ok) return actor.response;
+  const snapshot = await getOrgUnitTreeSnapshot(c.env.DB, actor.userId);
+  return c.json(snapshot);
+});
+
+orgUnitsRoutes.post('/', async (c) => {
+  const actor = await resolveOrgUnitsActorUserId(c);
+  if (!actor.ok) return actor.response;
+  const body = await c.req.json().catch(() => null) as Record<string, unknown> | null;
+  if (!body || typeof body !== 'object') {
+    return c.json({ error: ORG_UNIT_ERRORS.INVALID_REQUEST }, 400);
+  }
+  try {
+    const result = await createOrgUnit(c.env.DB, {
+      userId: actor.userId,
+      parentId: body.parentId as string | null | undefined,
+      kind: body.kind,
+      name: body.name,
+      icon: body.icon,
+      sortOrder: body.sortOrder,
+      headServerId: body.headServerId,
+      headSessionKey: body.headSessionKey,
+      identityContent: body.identityContent,
+    });
+    notifyOrgUnits(actor.userId, result.snapshot);
+    return c.json(result, 201);
+  } catch (err) {
+    return handleOrgUnitError(c, err);
+  }
+});
+
+orgUnitsRoutes.put(ORG_UNIT_BINDINGS_SUBPATH, async (c) => {
+  const actor = await resolveOrgUnitsActorUserId(c);
+  if (!actor.ok) return actor.response;
+  const body = await c.req.json().catch(() => null) as Record<string, unknown> | null;
+  if (!body || typeof body !== 'object') {
+    return c.json({ error: ORG_UNIT_ERRORS.INVALID_REQUEST }, 400);
+  }
+  if (!Object.prototype.hasOwnProperty.call(body, 'unitId')) {
+    return c.json({ error: ORG_UNIT_ERRORS.BINDING_INVALID }, 400);
+  }
+  if (body.unitId !== null && (typeof body.unitId !== 'string' || !body.unitId.trim())) {
+    return c.json({ error: ORG_UNIT_ERRORS.BINDING_INVALID }, 400);
+  }
+  try {
+    const result = await upsertOrgUnitBinding(c.env.DB, {
+      userId: actor.userId,
+      targetType: body.targetType,
+      targetKey: body.targetKey,
+      unitId: body.unitId,
+    });
+    notifyOrgUnits(actor.userId, result.snapshot);
+    return c.json(result);
+  } catch (err) {
+    return handleOrgUnitError(c, err);
+  }
+});
+
+orgUnitsRoutes.post(ORG_UNIT_BATCH_INIT_SUBPATH, async (c) => {
+  const actor = await resolveOrgUnitsActorUserId(c);
+  if (!actor.ok) return actor.response;
+  const body = await c.req.json().catch(() => null) as Record<string, unknown> | null;
+  if (!body || typeof body !== 'object' || !Array.isArray(body.nodes)) {
+    return c.json({ error: ORG_UNIT_ERRORS.INVALID_REQUEST }, 400);
+  }
+  try {
+    const result = await batchInitOrgUnits(c.env.DB, {
+      userId: actor.userId,
+      nodes: body.nodes as OrgUnitBatchInitNodeInput[],
+    });
+    notifyOrgUnits(actor.userId, result.snapshot);
+    return c.json(result, 201);
+  } catch (err) {
+    return handleOrgUnitError(c, err);
+  }
+});
+
+orgUnitsRoutes.patch('/:id', async (c) => {
+  const actor = await resolveOrgUnitsActorUserId(c);
+  if (!actor.ok) return actor.response;
+  const unitId = c.req.param('id')?.trim();
+  if (!unitId) return c.json({ error: ORG_UNIT_ERRORS.NOT_FOUND }, 404);
+  const body = await c.req.json().catch(() => null) as Record<string, unknown> | null;
+  if (!body || typeof body !== 'object') {
+    return c.json({ error: ORG_UNIT_ERRORS.INVALID_REQUEST }, 400);
+  }
+  try {
+    const result = await updateOrgUnit(c.env.DB, {
+      userId: actor.userId,
+      unitId,
+      ...(Object.prototype.hasOwnProperty.call(body, 'parentId') ? { parentId: body.parentId as string | null } : {}),
+      ...(Object.prototype.hasOwnProperty.call(body, 'kind') ? { kind: body.kind } : {}),
+      ...(Object.prototype.hasOwnProperty.call(body, 'name') ? { name: body.name } : {}),
+      ...(Object.prototype.hasOwnProperty.call(body, 'icon') ? { icon: body.icon } : {}),
+      ...(Object.prototype.hasOwnProperty.call(body, 'sortOrder') ? { sortOrder: body.sortOrder } : {}),
+      ...(Object.prototype.hasOwnProperty.call(body, 'headServerId') ? { headServerId: body.headServerId } : {}),
+      ...(Object.prototype.hasOwnProperty.call(body, 'headSessionKey') ? { headSessionKey: body.headSessionKey } : {}),
+      ...(Object.prototype.hasOwnProperty.call(body, 'identityContent') ? { identityContent: body.identityContent } : {}),
+    });
+    notifyOrgUnits(actor.userId, result.snapshot);
+    return c.json(result);
+  } catch (err) {
+    return handleOrgUnitError(c, err);
+  }
+});
+
+orgUnitsRoutes.delete('/:id', async (c) => {
+  const actor = await resolveOrgUnitsActorUserId(c);
+  if (!actor.ok) return actor.response;
+  const unitId = c.req.param('id')?.trim();
+  if (!unitId) return c.json({ error: ORG_UNIT_ERRORS.NOT_FOUND }, 404);
+  const modeParam = c.req.query('mode')?.trim() || ORG_UNIT_DELETE_MODES.REPARENT;
+  try {
+    const result = await deleteOrgUnit(c.env.DB, {
+      userId: actor.userId,
+      unitId,
+      mode: modeParam,
+    });
+    notifyOrgUnits(actor.userId, result.snapshot);
+    return c.json(result);
+  } catch (err) {
+    return handleOrgUnitError(c, err);
+  }
+});

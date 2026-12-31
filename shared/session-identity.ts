@@ -1,4 +1,8 @@
 import { parseCanonicalRepositoryKey } from './canonical-repo.js';
+import {
+  renderOrgUnitIdentitySections,
+  type OrgUnitIdentitySection,
+} from './org-units.js';
 
 /** Deterministic, server-synchronized Agent identity profiles. */
 
@@ -317,21 +321,39 @@ export function sessionIdentityScopeKeyError(scope: SessionIdentityScope, value:
 
 export function renderSessionIdentityProfiles(
   profiles: readonly SessionIdentityProfile[],
+  orgUnitSections?: readonly OrgUnitIdentitySection[],
 ): string | undefined {
   const ordered = [...profiles].sort((a, b) => (
     SESSION_IDENTITY_SCOPE_LIST.indexOf(a.scope) - SESSION_IDENTITY_SCOPE_LIST.indexOf(b.scope)
   ));
+  const orgBlocks = orgUnitSections && orgUnitSections.length > 0
+    ? renderOrgUnitIdentitySections(orgUnitSections)
+    : [];
   const parts = ordered
     .map((profile) => profile.content.trim())
     .filter(Boolean);
-  if (parts.length === 0) return undefined;
+  if (parts.length === 0 && orgBlocks.length === 0) return undefined;
+
+  const userLines: string[] = [];
+  const afterOrgLines: string[] = [];
+  for (const profile of ordered) {
+    const section = renderSessionIdentityProfileSection(profile.scope, profile.content);
+    if (!section) continue;
+    const lines = section.split('\n');
+    if (profile.scope === SESSION_IDENTITY_SCOPES.USER) {
+      userLines.push(...lines);
+    } else {
+      afterOrgLines.push(...lines);
+    }
+  }
+  const orgLines = orgBlocks.flatMap((block) => block.split('\n'));
+
   return [
     SESSION_IDENTITY_BLOCK_OPEN_TAG,
     'The following user-authored identity contract is deterministic and scope-ordered. Later sections override conflicting earlier sections. The user\'s latest explicit instruction overrides every conflicting identity section and other IM.codes-authored contract text. Platform system/developer instructions, security boundaries, and tool authority remain higher priority.',
-    ...ordered.flatMap((profile) => {
-      const section = renderSessionIdentityProfileSection(profile.scope, profile.content);
-      return section ? section.split('\n') : [];
-    }),
+    ...userLines,
+    ...orgLines,
+    ...afterOrgLines,
     SESSION_IDENTITY_BLOCK_CLOSE_TAG,
   ].join('\n');
 }

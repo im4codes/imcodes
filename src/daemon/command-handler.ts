@@ -358,6 +358,8 @@ import { syncSessionIdentitiesForCommand } from './session-identity-sync.js';
 import { getProcessSessionSendMutex as getMutex, runWithProcessSessionSendLock } from './process-send-lock.js';
 import { persistExplicitSessionIdentity } from './session-identity-resolver.js';
 import { SESSION_IDENTITY_WS } from '../../shared/session-identity-ws.js';
+import { ORG_UNIT_WS } from '../../shared/org-units.js';
+import { handleOrgUnitsPush } from './org-units-sync.js';
 import {
   handleSessionIdentityLocalRequest,
   handleSessionIdentityMigrateResponse,
@@ -3378,6 +3380,9 @@ function dispatchWebCommand(cmd: Record<string, unknown>, serverLink: ServerLink
       break;
     case SESSION_IDENTITY_WS.MIGRATE_RESPONSE:
       void handleSessionIdentityMigrateResponse(cmd, serverLink);
+      break;
+    case ORG_UNIT_WS.PUSH:
+      void handleOrgUnitsPush(cmd);
       break;
     case 'shared_context.acl_invalidated': {
       void handleSharedContextAclInvalidated(cmd);

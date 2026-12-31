@@ -110,6 +110,8 @@ export interface SessionIdentityRefreshAck {
 }
 
 let syncInFlight: Promise<SessionIdentitySyncResult> | null = null;
+let pendingResyncDeps: SessionIdentitySyncDeps | null = null;
+let hasPendingResync = false;
 let syncTimer: ReturnType<typeof setInterval> | null = null;
 
 function applyTargetSyncIdentity(
@@ -152,6 +154,22 @@ function applyTargetSyncIdentity(
   return true;
 }
 
+/**
+ * Request an immediate identity resync that coalesces with any in-flight pass:
+ * if a sync is already running (and may have read a stale org-unit snapshot),
+ * schedules one trailing pass right after it finishes before resolving.
+ */
+export function requestSessionIdentityResync(
+  deps: SessionIdentitySyncDeps = {},
+): Promise<SessionIdentitySyncResult> {
+  if (syncInFlight) {
+    hasPendingResync = true;
+    pendingResyncDeps = deps;
+    return syncInFlight;
+  }
+  return syncSessionIdentities(deps);
+}
+
 /** Recompute every live session's identity prompt from the local cache and apply on drift. */
 export async function syncSessionIdentities(
   deps: SessionIdentitySyncDeps = {},
@@ -160,23 +178,35 @@ export async function syncSessionIdentities(
   // rather than report a false success before that sync has applied anything.
   if (syncInFlight) return syncInFlight;
   syncInFlight = (async () => {
-    const sessions = (deps.listLocalSessions ?? listSessions)().filter((session) => session.state !== 'stopped');
-    // Throws when the identity store is unreadable: nothing is applied on a failed read (never "no identity").
-    const { details, proofs } = await resolveDriftedFresh(sessions, deps);
-    let changed = 0;
-    for (const session of sessions) {
-      const identity = details.get(session.name);
-      if (!identity) continue;
-      const targetProof = identity.proof ?? proofs.get(session.name);
-      if (applyTargetSyncIdentity(session, identity, targetProof, deps)) {
-        changed += 1;
+    let activeDeps = deps;
+    let lastResult: SessionIdentitySyncResult = { status: 'ok', checked: 0, changed: 0 };
+    do {
+      hasPendingResync = false;
+      pendingResyncDeps = null;
+      const sessions = (activeDeps.listLocalSessions ?? listSessions)().filter((session) => session.state !== 'stopped');
+      // Throws when the identity store is unreadable: nothing is applied on a failed read (never "no identity").
+      const { details, proofs } = await resolveDriftedFresh(sessions, activeDeps);
+      let changed = 0;
+      for (const session of sessions) {
+        const identity = details.get(session.name);
+        if (!identity) continue;
+        const targetProof = identity.proof ?? proofs.get(session.name);
+        if (applyTargetSyncIdentity(session, identity, targetProof, activeDeps)) {
+          changed += 1;
+        }
       }
-    }
-    return { status: 'ok', checked: sessions.length, changed };
+      lastResult = { status: 'ok', checked: sessions.length, changed };
+      if (hasPendingResync) {
+        activeDeps = pendingResyncDeps ?? activeDeps;
+      }
+    } while (hasPendingResync);
+    return lastResult;
   })();
   try {
     return await syncInFlight;
   } finally {
+    hasPendingResync = false;
+    pendingResyncDeps = null;
     syncInFlight = null;
   }
 }

@@ -449,6 +449,11 @@ import {
   SESSION_IDENTITY_WS,
   type SessionIdentityChangedMessage,
 } from '../../../shared/session-identity-ws.js';
+import { pushOrgUnitsSnapshotOnDaemonConnect } from './org-units-notify.js';
+import {
+  SessionCanonicalKeySyncQueue,
+  resolveSessionListCanonicalKeyForPersist,
+} from '../db/org-units-queries.js';
 import {
   getClusterPubSubBus,
   getLoadedEnterpriseServerPlugin,
@@ -5106,6 +5111,7 @@ export class WsBridge {
   private mainIdentityProjectKeys = new Map<string, string>();
   private subIdentityProjectKeys = new Map<string, string>();
   private mainCanonicalProjectKeys = new Map<string, string>();
+  private canonicalKeySyncQueue = new SessionCanonicalKeySyncQueue();
   private subCanonicalProjectKeys = new Map<string, string>();
   private syncedCanonicalProjectKeys = new Set<string>();
   private pendingProjectSyncBatches = new Map<string, { totalChunks: number; chunks: Map<number, string[]> }>();
@@ -9144,6 +9150,7 @@ export class WsBridge {
         this.syncedCanonicalProjectKeys.clear();
         this.pendingProjectSyncBatches.clear();
         this.mainCanonicalProjectKeys.clear();
+      this.canonicalKeySyncQueue.reset();
         this.subCanonicalProjectKeys.clear();
         const baseServerName = typeof server.name === 'string' && server.name.trim() ? server.name.trim() : null;
         this.serverName = pendingClaimForGen?.serverName?.trim()
@@ -9882,9 +9889,22 @@ export class WsBridge {
           && this.daemonClaimState !== SERVER_CLAIM_STATE.UNCLAIMED
           && typeof server.user_id === 'string'
           && server.user_id.trim()
-          && typeof getLoadedEnterpriseServerPlugin()?.composeEffectiveUserIdentity === 'function'
         ) {
-          void this.syncEffectiveUserIdentityOnConnect(db, server.user_id, ws, connectionGeneration);
+          if (typeof getLoadedEnterpriseServerPlugin()?.composeEffectiveUserIdentity === 'function') {
+            void this.syncEffectiveUserIdentityOnConnect(db, server.user_id, ws, connectionGeneration);
+          }
+          void pushOrgUnitsSnapshotOnDaemonConnect(
+            db,
+            server.user_id,
+            (payload) => this.sendToDaemon(payload),
+            () => (
+              this.daemonWs === ws
+              && this.daemonGeneration === connectionGeneration
+              && this.authenticated
+              && this.daemonNodeRole === NODE_ROLE.FULL
+              && this.db === db
+            ),
+          );
         }
         // Do not arm an auto-upgrade timer until the auth turn has fully
         // yielded. daemon.upgrade_blocked is sent immediately after auth by a
@@ -10684,6 +10704,7 @@ export class WsBridge {
       this.lastProjectIdentityPushed.clear();
       this.syncedCanonicalProjectKeys.clear();
       this.mainCanonicalProjectKeys.clear();
+      this.canonicalKeySyncQueue.reset();
       this.subCanonicalProjectKeys.clear();
         this.daemonClaimState = SERVER_CLAIM_STATE.CLAIMED;
         this.pendingClaimTransition = null;
@@ -16858,6 +16879,7 @@ export class WsBridge {
       notifyBrain: boolean;
       hadPriorInMemory: boolean;
     }> = [];
+    const canonicalKeyUpdates: Array<{ name: string; canonicalProjectKey: string | null }> = [];
     for (const item of rawSessions) {
       if (!item || typeof item !== 'object') continue;
       const row = item as Record<string, unknown>;
@@ -16873,6 +16895,12 @@ export class WsBridge {
       if (name && identityProjectKey) this.mainIdentityProjectKeys.set(name, identityProjectKey);
       if (name && canonicalProjectKey && state !== 'stopped') {
         this.mainCanonicalProjectKeys.set(name, canonicalProjectKey);
+      }
+      if (name) {
+        canonicalKeyUpdates.push({
+          name,
+          canonicalProjectKey: resolveSessionListCanonicalKeyForPersist(row, canonicalProjectKey),
+        });
       }
       const project = typeof row.project === 'string' ? row.project : '';
       const projectDir = typeof row.projectDir === 'string' && row.projectDir.trim() ? row.projectDir.trim() : undefined;
@@ -16921,6 +16949,15 @@ export class WsBridge {
       if (!this.activeMainSessions.has(knownName)) {
         this.lastKnownMainSessionStates.delete(knownName);
       }
+    }
+    this.canonicalKeySyncQueue.prune(new Set(this.activeMainSessions.keys()));
+    if (canonicalKeyUpdates.length > 0 && this.db) {
+      void this.canonicalKeySyncQueue.enqueue(
+        this.db,
+        this.serverId,
+        canonicalKeyUpdates,
+        (err) => logger.warn({ err, serverId: this.serverId }, 'failed to persist session canonical project keys'),
+      );
     }
     if (stateSyncUpdates.length > 0) {
       this.enqueueMainSessionStateUpdates(stateSyncUpdates);
@@ -20811,6 +20848,7 @@ export class WsBridge {
       this.lastProjectIdentityPushed.clear();
       this.syncedCanonicalProjectKeys.clear();
       this.mainCanonicalProjectKeys.clear();
+      this.canonicalKeySyncQueue.reset();
       this.subCanonicalProjectKeys.clear();
       this.daemonClaimState = SERVER_CLAIM_STATE.CLAIMED;
       this.pendingClaimTransition = null;
@@ -25971,6 +26009,13 @@ export class WsBridge {
     return false;
   }
 
+  static getMainCanonicalProjectKey(serverId: string, sessionName: string): string | null {
+    const bridge = WsBridge.instances.get(serverId);
+    if (!bridge) return null;
+    const key = bridge.mainCanonicalProjectKeys.get(sessionName);
+    return key && key.trim() ? key.trim() : null;
+  }
+
   static hasOnlineUserIdentityDaemon(userId: string, excludeServerId?: string): boolean {
     const cleanUserId = typeof userId === 'string' ? userId.trim() : '';
     if (!cleanUserId) return false;
@@ -25982,6 +26027,49 @@ export class WsBridge {
       return true;
     }
     return false;
+  }
+
+  /**
+   * Broadcast an org-units snapshot to owner FULL daemons and metadata-only
+   * change notification to direct owner browser sockets (never shared sockets).
+   */
+  static broadcastOrgUnitsUpdate(
+    userId: string,
+    pushJson: string,
+    changedJson: string,
+  ): { daemons: number; browsers: number } {
+    const cleanOwnerId = typeof userId === 'string' ? userId.trim() : '';
+    if (!cleanOwnerId) return { daemons: 0, browsers: 0 };
+    let daemons = 0;
+    let browsers = 0;
+    for (const bridge of WsBridge.instances.values()) {
+      if (bridge.daemonClaimState === SERVER_CLAIM_STATE.UNCLAIMED) continue;
+      if (
+        bridge.authenticated
+        && bridge.daemonWs
+        && bridge.db
+        && bridge.daemonNodeRole === NODE_ROLE.FULL
+        && bridge.daemonOwnerUserId === cleanOwnerId
+      ) {
+        try {
+          bridge.sendToDaemon(pushJson);
+          daemons += 1;
+        } catch {
+          // Best-effort live push.
+        }
+      }
+      const knownOwner = bridge.daemonOwnerUserId ?? bridge.verifiedServerOwnerUserId;
+      if (knownOwner !== null && knownOwner !== cleanOwnerId) continue;
+      for (const ws of bridge.browserSockets) {
+        if (bridge.controlledTargetBrowserSockets.has(ws)) continue;
+        if (bridge.standardGroupBrowserSockets.has(ws)) continue;
+        if (bridge.browserShareStates.has(ws)) continue;
+        if (ws.readyState !== WebSocket.OPEN) continue;
+        if (bridge.browserUserIds.get(ws) !== cleanOwnerId) continue;
+        if (safeSend(ws, changedJson)) browsers += 1;
+      }
+    }
+    return { daemons, browsers };
   }
 
   /**

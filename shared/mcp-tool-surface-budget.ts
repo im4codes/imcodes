@@ -109,9 +109,13 @@ export const MCP_INJECTED_EXECUTION_BLOCK = Object.freeze({ taskSupport: 'forbid
 // ceiling unchanged at 35,000 (measured 34,848 <= 35,000; static_full 102,496
 // raw / 88,948 authored; full stdio across all groups within 104,800 raw /
 // 91,200 authored).
-export const MCP_TOOL_SURFACE_AUTHORED_BUDGET_BYTES = 91_200;
-// Raw = authored + the MCP SDK framing (within 104,800 bytes across all groups).
-export const MCP_TOOL_SURFACE_RAW_BUDGET_BYTES = 104_800;
+// Adding the single compact on-demand `org_units_manage` tool
+// (`group:org-units`) brings dynamic bootstrap to 34,896 <= 35,000 (unchanged),
+// static_full to 104,469 raw / 90,825 authored, and full stdio across all
+// groups within 107,000 raw / 93,200 authored.
+export const MCP_TOOL_SURFACE_AUTHORED_BUDGET_BYTES = 93_200;
+// Raw = authored + the MCP SDK framing (within 107,000 bytes across all groups).
+export const MCP_TOOL_SURFACE_RAW_BUDGET_BYTES = 107_000;
 /**
  * Default model-visible surface: one discovery tool plus the stable minimal
  * delegation, supervision-task, basic-memory/source-expansion, scheduling,

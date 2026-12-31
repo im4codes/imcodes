@@ -13,6 +13,14 @@
  */
 import type { Database } from '../db/client.js';
 import {
+  buildOrgUnitHeadSubtreeChecker,
+  buildServerSessionOrgUnitTarget,
+  getOrgUnitTreeSnapshot,
+  isOrgUnitHeadSubtreeTarget,
+  resolveServerCanonicalProjectKey,
+} from '../db/org-units-queries.js';
+import { WsBridge } from '../ws/bridge.js';
+import {
   buildCollabCallerProjectKeys,
   doesSessionMatchProject,
 } from '../../../shared/cross-server-collab.js';
@@ -44,6 +52,7 @@ export interface SessionProjectRow {
   name?: string;
   project_name: string | null;
   project_dir?: string | null;
+  canonical_project_key?: string | null;
 }
 
 export async function computeHostProjectKeys(
@@ -97,23 +106,52 @@ export async function isSameProjectMainSession(
   );
 }
 
+export async function isAuthorizedOrgUnitHeadMainTarget(
+  db: Pick<Database, 'query' | 'queryOne'>,
+  input: {
+    userId: string;
+    hostServerId: string;
+    hostSessionKey: string;
+    targetServerId: string;
+    targetSessionKey: string;
+    targetCanonicalProjectKey?: string | null;
+    resolveCanonicalProjectKey?: (serverId: string, sessionName: string) => string | null;
+  },
+): Promise<boolean> {
+  if (!input.userId) return false;
+  return isOrgUnitHeadSubtreeTarget(db, {
+    userId: input.userId,
+    hostServerId: input.hostServerId,
+    hostSessionKey: input.hostSessionKey,
+    targetServerId: input.targetServerId,
+    targetSessionKey: input.targetSessionKey,
+    ...(input.targetCanonicalProjectKey !== undefined
+      ? { targetCanonicalProjectKey: input.targetCanonicalProjectKey }
+      : {}),
+    resolveCanonicalProjectKey: input.resolveCanonicalProjectKey ?? WsBridge.getMainCanonicalProjectKey,
+  });
+}
+
 /**
  * Filter a full `QuickCollabCandidatesResponse` down to the default MCP view
- * using the exact same Tier-1 and Tier-2 rules enforced by `/mcp/add`.
+ * using the exact same Tier-1, Tier-2, and org-unit head-subtree rules enforced
+ * by `/mcp/add`.
  *
  * Does NOT leak `project_dir` in the returned candidate objects.
- * Uses at most 2 queries total (1 for host project keys + 1 batched prefetch
- * across all candidate main sessions) regardless of how many hosts/sessions exist.
+ * Uses at most O(1) batched DB queries regardless of how many hosts/sessions exist.
  */
 export async function filterDefaultMcpCandidates(
   db: Pick<Database, 'query' | 'queryOne'>,
   input: {
+    userId?: string;
     hostServerId: string;
     hostSessionKey: string;
     candidates: QuickCollabCandidatesResponse;
+    resolveCanonicalProjectKey?: (serverId: string, sessionName: string) => string | null;
   },
 ): Promise<QuickCollabCandidatesResponse> {
-  const { hostServerId, hostSessionKey, candidates } = input;
+  const { userId, hostServerId, hostSessionKey, candidates } = input;
+  const resolveCanonicalKey = input.resolveCanonicalProjectKey ?? WsBridge.getMainCanonicalProjectKey;
 
   // Tier 1: only sub-sessions whose direct parentSession is THIS calling window.
   const currentSubs = candidates.currentSubs.filter((cand) => isOwnQuickCollabSubSession({
@@ -145,13 +183,20 @@ export async function filterDefaultMcpCandidates(
     return { currentSubs, sameServer: [], remoteServers: [] };
   }
 
-  const hostKeys = await computeHostProjectKeys(db, hostServerId, hostSessionKey);
-  if (hostKeys.length === 0) {
+  const [hostKeys, orgUnitSubtreeChecker] = await Promise.all([
+    computeHostProjectKeys(db, hostServerId, hostSessionKey),
+    userId
+      ? getOrgUnitTreeSnapshot(db, userId)
+          .then((snapshot) => buildOrgUnitHeadSubtreeChecker(snapshot, hostServerId, hostSessionKey))
+          .catch(() => null)
+      : Promise.resolve(null),
+  ]);
+  if (hostKeys.length === 0 && !orgUnitSubtreeChecker) {
     return { currentSubs, sameServer: [], remoteServers: [] };
   }
 
   const rows = await db.query<SessionProjectRow>(
-    `SELECT server_id, name, project_name, project_dir
+    `SELECT server_id, name, project_name, project_dir, canonical_project_key
        FROM sessions
       WHERE server_id = ANY($1::text[])
         AND name = ANY($2::text[])`,
@@ -164,22 +209,43 @@ export async function filterDefaultMcpCandidates(
     }
   }
 
-  const matchesHostProject = (serverId: string, sessionKey: string): boolean => {
+  const matchesHostProjectOrSubtree = (serverId: string, sessionKey: string): boolean => {
     const row = projectByKey.get(`${serverId}\0${sessionKey}`);
-    if (!row) return false;
-    return doesSessionMatchProject(
-      { projectName: row.project_name, projectDir: row.project_dir },
-      hostKeys,
-    );
+    if (
+      hostKeys.length > 0
+      && row
+      && doesSessionMatchProject(
+        { projectName: row.project_name, projectDir: row.project_dir },
+        hostKeys,
+      )
+    ) {
+      return true;
+    }
+    if (orgUnitSubtreeChecker) {
+      const { canonicalProjectKey, canonicalKeyKnown } = resolveServerCanonicalProjectKey({
+        liveCanonicalKey: resolveCanonicalKey(serverId, sessionKey),
+        persistedCanonicalKey: row?.canonical_project_key,
+      });
+      return orgUnitSubtreeChecker(
+        buildServerSessionOrgUnitTarget({
+          serverId,
+          sessionName: sessionKey,
+          projectName: row?.project_name ?? null,
+          canonicalProjectKey,
+        }),
+        { canonicalKeyKnown },
+      );
+    }
+    return false;
   };
 
   const sameServer = candidates.sameServer.filter(
-    (cand) => cand.kind === QUICK_COLLAB_TARGET_KINDS.MAIN && matchesHostProject(cand.serverId, cand.sessionKey),
+    (cand) => cand.kind === QUICK_COLLAB_TARGET_KINDS.MAIN && matchesHostProjectOrSubtree(cand.serverId, cand.sessionKey),
   );
   const remoteServers: QuickCollabCandidatesResponse['remoteServers'] = [];
   for (const srv of candidates.remoteServers) {
     const matched = srv.sessions.filter(
-      (cand) => cand.kind === QUICK_COLLAB_TARGET_KINDS.MAIN && matchesHostProject(cand.serverId, cand.sessionKey),
+      (cand) => cand.kind === QUICK_COLLAB_TARGET_KINDS.MAIN && matchesHostProjectOrSubtree(cand.serverId, cand.sessionKey),
     );
     if (matched.length > 0) {
       remoteServers.push({ ...srv, sessions: matched });
