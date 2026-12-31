@@ -17,7 +17,9 @@ use imcodes_local_automation::config::{
     PhonePlatform,
 };
 use imcodes_local_automation::edge_unlock::DEFAULT_EDGE_PANEL_BASE_URL;
-use imcodes_local_automation::keyword_watcher::{KeywordWatcherState, RuleEvaluation};
+use imcodes_local_automation::keyword_watcher::{
+    KeywordWatcherState, RuleEvaluation, APP_FILTER_FOREGROUND_UNAVAILABLE,
+};
 use imcodes_local_automation::ocr::default_ocr_engine;
 use imcodes_local_automation::phone::android::AndroidBackend;
 use imcodes_local_automation::phone::ios::IosBackend;
@@ -1121,6 +1123,10 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                 }
 
                 // Phone keyword rule polling.
+                let mut tick_foreground_cache: std::collections::HashMap<
+                    (PhonePlatform, String),
+                    Result<Option<imcodes_local_automation::phone::ForegroundAppInfo>, String>,
+                > = std::collections::HashMap::new();
                 for rule in &cfg.phone_keyword_rules {
                     if !rule.enabled {
                         continue;
@@ -1168,9 +1174,34 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                         PhonePlatform::Ios => ios.as_ref(),
                     };
                     let effective_rule = effective_runtime_rule(rule, dev);
+                    let prefetched_fg = if effective_rule.has_app_filter() {
+                        let cache_key = (dev.platform, dev.id.clone());
+                        let entry = match tick_foreground_cache.get(&cache_key) {
+                            Some(existing) => existing.clone(),
+                            None => {
+                                let fetched = backend.foreground_app(&dev.id).await;
+                                tick_foreground_cache.insert(cache_key, fetched.clone());
+                                fetched
+                            }
+                        };
+                        Some(entry)
+                    } else {
+                        None
+                    };
                     let scan_ts = now_epoch_ms();
-                    match watcher.evaluate_rule_once_with_debug(&effective_rule, &dev.id, backend, ocr.as_ref(), pc_locked, now).await {
-                        Ok((RuleEvaluation::Matched(matched), dbg)) => {
+                    match watcher
+                        .evaluate_rule_once_with_app_context(
+                            &effective_rule,
+                            &dev.id,
+                            backend,
+                            ocr.as_ref(),
+                            pc_locked,
+                            now,
+                            prefetched_fg.as_ref(),
+                        )
+                        .await
+                    {
+                        Ok((RuleEvaluation::Matched(matched), dbg, fg_app)) => {
                             let orientation = backend.last_orientation(&dev.id);
                             emit_event(&ev_tx, RpcEvent::RuleTriggered {
                                 rule_id: rule.id.clone(),
@@ -1216,6 +1247,8 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                                     last_orientation: orientation,
                                     last_scan_total_hits,
                                     last_recognized_texts,
+                                    foreground_app: fg_app,
+                                    app_filter_status: None,
                                 },
                             );
                             emit_event(&ev_tx, RpcEvent::ActionResult {
@@ -1224,7 +1257,7 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                                 results,
                             });
                         }
-                        Ok((RuleEvaluation::NoMatch, dbg)) => {
+                        Ok((RuleEvaluation::NoMatch, dbg, fg_app)) => {
                             let orientation = backend.last_orientation(&dev.id);
                             let mut next_status = rule_statuses
                                 .get(&rule.id)
@@ -1236,11 +1269,55 @@ async fn handle_serve(args: &[String]) -> Result<(), String> {
                             next_status.last_error = None;
                             next_status.last_scan_at_ms = Some(scan_ts);
                             next_status.last_orientation = orientation.or(next_status.last_orientation);
+                            next_status.foreground_app = fg_app;
+                            next_status.app_filter_status = None;
                             if let Some(d) = dbg {
                                 next_status.last_source = d.source;
                                 next_status.last_scan_total_hits = d.total_hits;
                                 next_status.last_recognized_texts = d.hits;
                             }
+                            update_rule_status(&ev_tx, &mut rule_statuses, next_status);
+                        }
+                        Ok((RuleEvaluation::SkippedAppBlocked { app, .. }, _, _)) => {
+                            let mut next_status = rule_statuses
+                                .get(&rule.id)
+                                .cloned()
+                                .unwrap_or_else(|| RuleStatus {
+                                    rule_id: rule.id.clone(),
+                                    ..Default::default()
+                                });
+                            next_status.last_error = None;
+                            next_status.last_scan_at_ms = Some(scan_ts);
+                            next_status.foreground_app = app;
+                            next_status.app_filter_status = Some("blocked".into());
+                            update_rule_status(&ev_tx, &mut rule_statuses, next_status);
+                        }
+                        Ok((RuleEvaluation::SkippedAppNotAllowed { app }, _, _)) => {
+                            let mut next_status = rule_statuses
+                                .get(&rule.id)
+                                .cloned()
+                                .unwrap_or_else(|| RuleStatus {
+                                    rule_id: rule.id.clone(),
+                                    ..Default::default()
+                                });
+                            next_status.last_error = None;
+                            next_status.last_scan_at_ms = Some(scan_ts);
+                            next_status.foreground_app = app;
+                            next_status.app_filter_status = Some("not_allowed".into());
+                            update_rule_status(&ev_tx, &mut rule_statuses, next_status);
+                        }
+                        Ok((RuleEvaluation::SkippedAppForegroundUnavailable, _, _)) => {
+                            let mut next_status = rule_statuses
+                                .get(&rule.id)
+                                .cloned()
+                                .unwrap_or_else(|| RuleStatus {
+                                    rule_id: rule.id.clone(),
+                                    ..Default::default()
+                                });
+                            next_status.last_error = None;
+                            next_status.last_scan_at_ms = Some(scan_ts);
+                            next_status.foreground_app = None;
+                            next_status.app_filter_status = Some(APP_FILTER_FOREGROUND_UNAVAILABLE.into());
                             update_rule_status(&ev_tx, &mut rule_statuses, next_status);
                         }
                         Ok(_) => {}

@@ -11,6 +11,7 @@ fn capability_mapping_reports_coredevice_screenshot_and_hid() {
         has_display_service: true,
         has_orientation_service: true,
         has_device_info: true,
+        ..Default::default()
     };
     let list = full.to_capability_strings();
     assert!(list.contains(&"ocr".to_string()));

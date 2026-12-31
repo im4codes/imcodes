@@ -1493,6 +1493,7 @@ dependencies = [
  "libc",
  "mdns-sd",
  "objc2-core-bluetooth",
+ "plist",
  "regex",
  "reqwest",
  "ring",

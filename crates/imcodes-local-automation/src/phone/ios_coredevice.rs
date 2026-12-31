@@ -15,6 +15,7 @@
 //! [`crate::phone::orientation::map_visual_norm_to_portrait_digitizer`].
 
 use crate::config::PhoneGestureKind;
+use crate::phone::ios_foreground::{query_dvt_foreground_app, IosAppMetadataCache};
 use crate::phone::ios_macos_native_tunnel::{
     connect_macos_native_rsd, MacosNativeTunnelHandle, MACOS_LOCAL_NETWORK_PERMISSION_ERR,
 };
@@ -24,7 +25,7 @@ use crate::phone::orientation::{
     map_visual_norm_to_portrait_digitizer, norm_to_u16_digitizer, orientation_from_dimensions,
     ScreenOrientation,
 };
-use crate::phone::parse_png_dimensions;
+use crate::phone::{parse_png_dimensions, ForegroundAppInfo};
 use idevice::pairing_file::PairingFile;
 use idevice::provider::{IdeviceProvider, TcpProvider, UsbmuxdProvider};
 use idevice::remote_pairing::RpPairingFile;
@@ -150,7 +151,7 @@ impl IdeviceProvider for IosProvider {
 }
 
 const RSD_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(6);
-const RSD_OP_TIMEOUT: Duration = Duration::from_secs(12);
+pub(super) const RSD_OP_TIMEOUT: Duration = Duration::from_secs(12);
 const INDIGO_BUTTON_TIMEOUT: Duration = Duration::from_secs(4);
 const DISPLAY_AUTH_SETTLE_DELAY: Duration = Duration::from_millis(250);
 const DEVICEINFO_TIMEOUT: Duration = Duration::from_secs(3);
@@ -190,6 +191,8 @@ const SVC_HID_INDIGO: &str = "com.apple.coredevice.hid.indigo";
 const SVC_DISPLAY: &str = "com.apple.coredevice.displayservice";
 const SVC_DEVICECONTROL: &str = "com.apple.coredevice.devicecontrol";
 const SVC_DEVICEINFO: &str = "com.apple.coredevice.deviceinfo";
+pub(super) const SVC_APPSERVICE: &str = "com.apple.coredevice.appservice";
+pub(super) const SVC_DVT_SERVICEHUB: &str = "com.apple.instruments.dtservicehub";
 const FEATURE_GET_DISPLAY_INFO: &str = "com.apple.coredevice.feature.getdisplayinfo";
 
 /// Consumer Page Home/Menu button usage for `IndigoHidClient::send_button`.
@@ -198,14 +201,14 @@ const HID_USAGE_CONSUMER_MENU: u64 = 0x40;
 /// Consumer Page Power/Sleep button usage for `IndigoHidClient::send_button`.
 const HID_USAGE_CONSUMER_POWER: u64 = 0x30;
 
-type RsdStream = Box<dyn ReadWrite + 'static>;
+pub(super) type RsdStream = Box<dyn ReadWrite + 'static>;
 
 enum RtpUdpSocket {
     Userspace(UdpSocketHandle),
     Native(tokio::net::UdpSocket),
 }
 
-enum CoreDeviceTunnelLink {
+pub(super) enum CoreDeviceTunnelLink {
     Userspace(AdapterHandle),
     NativeKernel {
         tunnel_ip: IpAddr,
@@ -293,7 +296,7 @@ impl CoreDeviceTunnelLink {
     }
 }
 
-async fn open_service_stream(
+pub(super) async fn open_service_stream(
     link: &mut CoreDeviceTunnelLink,
     handshake: &RsdHandshake,
     service_name: &str,
@@ -381,6 +384,8 @@ pub struct CoreDeviceCaps {
     pub has_display_service: bool,
     pub has_orientation_service: bool,
     pub has_device_info: bool,
+    pub has_app_service: bool,
+    pub has_dvt_servicehub: bool,
 }
 
 impl CoreDeviceCaps {
@@ -392,6 +397,8 @@ impl CoreDeviceCaps {
             has_display_service: handshake.services.contains_key(SVC_DISPLAY),
             has_orientation_service: handshake.services.contains_key(SVC_DEVICECONTROL),
             has_device_info: handshake.services.contains_key(SVC_DEVICEINFO),
+            has_app_service: handshake.services.contains_key(SVC_APPSERVICE),
+            has_dvt_servicehub: handshake.services.contains_key(SVC_DVT_SERVICEHUB),
         }
     }
 
@@ -595,6 +602,7 @@ struct CoreDeviceSession {
     endpoint_key: String,
     last_used: Instant,
     cached_orientation: Option<OrientationCache>,
+    cached_app_metadata: Option<IosAppMetadataCache>,
 }
 
 impl CoreDeviceSession {
@@ -664,6 +672,7 @@ impl CoreDeviceSession {
             endpoint_key,
             last_used: Instant::now(),
             cached_orientation: None,
+            cached_app_metadata: None,
         })
     }
 
@@ -723,6 +732,19 @@ impl CoreDeviceSession {
         }
         self.touch();
         Ok(png)
+    }
+
+    async fn foreground_app(&mut self) -> Result<Option<ForegroundAppInfo>, String> {
+        let res = query_dvt_foreground_app(
+            &mut self.link,
+            &self.handshake,
+            self.caps.has_app_service,
+            self.caps.has_dvt_servicehub,
+            &mut self.cached_app_metadata,
+        )
+        .await;
+        self.touch();
+        res
     }
 
     async fn query_deviceinfo_orientation(&mut self) -> Option<ScreenOrientation> {
@@ -1289,6 +1311,44 @@ impl CoreDeviceSessionManager {
             }
         }
         Err("ios_coredevice_screenshot_failed".to_string())
+    }
+
+    /// Query the active foreground app over CoreDevice/DVT (`sysmontap` + cached `list_apps`).
+    pub async fn foreground_app(
+        &self,
+        udid: String,
+        transport: CoreDeviceTransport,
+    ) -> Result<Option<ForegroundAppInfo>, String> {
+        self.evict_expired().await;
+        let slot = self.device_slots.slot(&udid).await;
+        let mut guard = slot.lock().await;
+        for attempt in 0..2 {
+            let res = {
+                let session = Self::ensure_slot_session(&mut guard, &transport).await?;
+                session.foreground_app().await
+            };
+            match res {
+                Ok(app) => return Ok(app),
+                Err(err)
+                    if attempt == 0
+                        && !err.contains("unavailable")
+                        && !err.starts_with("ios_wifi_remote_pairing_rejected")
+                        && !err.starts_with(MACOS_LOCAL_NETWORK_PERMISSION_ERR) =>
+                {
+                    if let Some(old) = guard.take() {
+                        old.shutdown().await;
+                    }
+                    continue;
+                }
+                Err(err) => {
+                    if let Some(old) = guard.take() {
+                        old.shutdown().await;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Execute a gesture over CoreDevice RSD HID, automatically adapting to landscape orientation.

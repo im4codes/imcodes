@@ -212,10 +212,19 @@ function sanitizeRuleStatus(raw: LocalAutomationRuleStatus): LocalAutomationRule
           : '',
       }))
     : undefined;
+  const foregroundApp = raw.foregroundApp && typeof raw.foregroundApp === 'object'
+    ? {
+        bundleId: sanitizeTextBound(raw.foregroundApp.bundleId, 128),
+        name: sanitizeTextBound(raw.foregroundApp.name, 128),
+      }
+    : undefined;
+  const appFilterStatus = sanitizeTextBound(raw.appFilterStatus, 64);
   return {
     ...raw,
     ...(typeof totalHits === 'number' ? { lastScanTotalHits: totalHits } : {}),
     ...(boundedHits !== undefined ? { lastRecognizedTexts: boundedHits } : {}),
+    ...(foregroundApp !== undefined ? { foregroundApp } : {}),
+    ...(raw.appFilterStatus !== undefined ? { appFilterStatus } : {}),
   };
 }
 

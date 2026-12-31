@@ -1,7 +1,8 @@
 import { useState } from 'preact/hooks';
-import type {
-  LocalAutomationPhoneKeywordRule,
-  LocalAutomationRuleStatus,
+import {
+  LOCAL_AUTOMATION_APP_FILTER_STATUS,
+  type LocalAutomationPhoneKeywordRule,
+  type LocalAutomationRuleStatus,
 } from '@shared/local-automation.js';
 import { ChevronIcon, ScanTextIcon, WarningIcon } from './local-automation/LocalAutomationIcons.js';
 
@@ -51,6 +52,10 @@ export function LocalAutomationRuleInspector({
   const scanTime = status?.lastScanAtMs
     ? new Date(status.lastScanAtMs).toLocaleTimeString()
     : '--';
+  const fgLabel = status?.foregroundApp?.name && status?.foregroundApp?.bundleId
+    ? `${status.foregroundApp.name} (${status.foregroundApp.bundleId})`
+    : status?.foregroundApp?.name || status?.foregroundApp?.bundleId || null;
+  const filterStatus = status?.appFilterStatus ?? null;
 
   return (
     <div class={`la-inspector ${open ? 'is-open' : ''}`}>
@@ -99,7 +104,29 @@ export function LocalAutomationRuleInspector({
             <span class="la-inspector-meta-chip la-tabular">
               {t('local_automation.inspector_hit_count', { count: totalHits })}
             </span>
+            {fgLabel && (
+              <span class="la-inspector-meta-chip" data-testid={`la-inspector-fg-app-${rule.id}`}>
+                {t('local_automation.inspector_foreground_app', { app: fgLabel })}
+              </span>
+            )}
           </div>
+
+          {filterStatus === LOCAL_AUTOMATION_APP_FILTER_STATUS.foregroundUnavailable && (
+            <div class="la-inspector-alert is-warn" data-testid={`la-inspector-app-filter-${rule.id}`}>
+              <WarningIcon size={13} />
+              <span>{t('local_automation.app_filter_foreground_unavailable')}</span>
+            </div>
+          )}
+          {filterStatus === LOCAL_AUTOMATION_APP_FILTER_STATUS.blocked && (
+            <div class="la-inspector-alert is-info" data-testid={`la-inspector-app-filter-${rule.id}`}>
+              <span>{t('local_automation.app_filter_skipped_blocked', { app: fgLabel ?? '--' })}</span>
+            </div>
+          )}
+          {filterStatus === LOCAL_AUTOMATION_APP_FILTER_STATUS.notAllowed && (
+            <div class="la-inspector-alert is-info" data-testid={`la-inspector-app-filter-${rule.id}`}>
+              <span>{t('local_automation.app_filter_skipped_not_allowed', { app: fgLabel ?? '--' })}</span>
+            </div>
+          )}
 
           {status?.lastError && (
             <div class="la-inspector-alert is-err" data-testid={`la-inspector-error-${rule.id}`}>

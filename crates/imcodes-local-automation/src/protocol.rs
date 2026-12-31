@@ -5,7 +5,7 @@ use crate::bluetooth::{PairedBluetoothDevice, ProximityStatus};
 use crate::config::{AutomationAction, LocalAutomationConfig, PhoneKeywordRule};
 use crate::keyword_watcher::{DetectionSource, KeywordMatch, RecognizedTextEntry};
 use crate::phone::ios_remote_pairing::IosWifiPairMode;
-use crate::phone::PhoneDeviceInfo;
+use crate::phone::{ForegroundAppInfo, PhoneDeviceInfo};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -87,6 +87,10 @@ pub struct RuleStatus {
     pub last_scan_total_hits: usize,
     #[serde(default)]
     pub last_recognized_texts: Vec<RecognizedTextEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground_app: Option<ForegroundAppInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_filter_status: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

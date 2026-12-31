@@ -32,6 +32,8 @@ pub const DEFAULT_ACTION_TIMEOUT_SEC: u64 = 10;
 pub const MAX_ACTION_TIMEOUT_SEC: u64 = 120;
 pub const MAX_REGEX_BYTES: usize = 256;
 pub const MAX_REGEX_SIZE_LIMIT: usize = 100_000;
+pub const MAX_APP_FILTER_ENTRIES: usize = 64;
+pub const MAX_APP_FILTER_ENTRY_CHARS: usize = 128;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
@@ -173,6 +175,10 @@ pub struct PhoneKeywordRule {
     pub match_mode: MatchMode,
     pub keywords: Vec<String>,
     pub exclude_keywords: Vec<String>,
+    #[serde(default)]
+    pub allowed_apps: Vec<String>,
+    #[serde(default)]
+    pub blocked_apps: Vec<String>,
     pub actions: Vec<AutomationAction>,
 }
 
@@ -192,8 +198,16 @@ impl Default for PhoneKeywordRule {
             match_mode: MatchMode::Any,
             keywords: Vec::new(),
             exclude_keywords: Vec::new(),
+            allowed_apps: Vec::new(),
+            blocked_apps: Vec::new(),
             actions: Vec::new(),
         }
+    }
+}
+
+impl PhoneKeywordRule {
+    pub fn has_app_filter(&self) -> bool {
+        !self.allowed_apps.is_empty() || !self.blocked_apps.is_empty()
     }
 }
 
@@ -451,6 +465,8 @@ impl PhoneKeywordRule {
             .map(|k| k.trim().to_string())
             .filter(|k| !k.is_empty())
             .collect();
+        self.allowed_apps = normalize_app_filter_list(&self.allowed_apps, "allowedApps")?;
+        self.blocked_apps = normalize_app_filter_list(&self.blocked_apps, "blockedApps")?;
         if let Some(ref mut dev_id) = self.device_id {
             let trimmed = dev_id.trim();
             if trimmed.is_empty() {
@@ -553,6 +569,32 @@ fn normalize_id_list(ids: &[String]) -> Vec<String> {
     out
 }
 
+fn normalize_app_filter_list(entries: &[String], field: &str) -> Result<Vec<String>, ConfigError> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in entries {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.chars().count() > MAX_APP_FILTER_ENTRY_CHARS {
+            return Err(ConfigError(format!(
+                "{field} entry exceeds {MAX_APP_FILTER_ENTRY_CHARS} characters"
+            )));
+        }
+        let key = trimmed.to_lowercase();
+        if seen.insert(key) {
+            out.push(trimmed.to_string());
+        }
+    }
+    if out.len() > MAX_APP_FILTER_ENTRIES {
+        return Err(ConfigError(format!(
+            "{field} exceeds maximum of {MAX_APP_FILTER_ENTRIES} entries"
+        )));
+    }
+    Ok(out)
+}
+
 fn reject_symlink(path: &Path) -> Result<(), ConfigError> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => Err(ConfigError(format!(
@@ -653,4 +695,46 @@ fn open_private_file(path: &Path) -> Result<std::fs::File, ConfigError> {
         .create_new(true)
         .open(path)
         .map_err(|e| ConfigError(format!("failed to create temp config: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_rule_without_app_filters_defaults_empty_and_normalizes_lists() {
+        let legacy_json = r#"{
+            "id": "r1",
+            "name": "legacy",
+            "keywords": ["确认"],
+            "excludeKeywords": [],
+            "actions": []
+        }"#;
+        let mut rule: PhoneKeywordRule = serde_json::from_str(legacy_json).unwrap();
+        assert!(rule.allowed_apps.is_empty());
+        assert!(rule.blocked_apps.is_empty());
+        assert!(!rule.has_app_filter());
+        rule.validate_and_normalize().unwrap();
+
+        rule.allowed_apps = vec![
+            "  淘宝 ".into(),
+            "".into(),
+            "TAOBAO".into(),
+            "taobao".into(),
+            "  ".into(),
+        ];
+        rule.blocked_apps = vec!["IM.codes".into(), "im.codes".into()];
+        rule.validate_and_normalize().unwrap();
+        assert_eq!(rule.allowed_apps, vec!["淘宝", "TAOBAO"]);
+        assert_eq!(rule.blocked_apps, vec!["IM.codes"]);
+        assert!(rule.has_app_filter());
+
+        // > 64 entries rejected
+        rule.allowed_apps = (0..65).map(|i| format!("com.example.app{i}")).collect();
+        assert!(rule.validate_and_normalize().is_err());
+
+        // > 128 chars rejected
+        rule.allowed_apps = vec!["a".repeat(129)];
+        assert!(rule.validate_and_normalize().is_err());
+    }
 }

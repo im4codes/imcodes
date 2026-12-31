@@ -45,7 +45,8 @@ use crate::phone::orientation::{
     directional_gesture_norm, oriented_viewport_dimensions, parse_wda_orientation,
 };
 use crate::phone::xml_tree::parse_ios_wda_source_xml;
-use crate::phone::{filter_hits_by_region, PhoneBackend, PhoneDeviceInfo};
+use crate::phone::ios_foreground::{probe_usb_foreground_app, query_wda_foreground_app};
+use crate::phone::{filter_hits_by_region, ForegroundAppInfo, PhoneBackend, PhoneDeviceInfo};
 use idevice::provider::TcpProvider;
 use idevice::remote_pairing::RpPairingFile;
 use idevice::services::diagnostics_relay::DiagnosticsRelayClient;
@@ -1013,6 +1014,58 @@ impl IosBackend {
             capabilities,
         }
     }
+
+    async fn foreground_app_inner(
+        &self,
+        device_id: &str,
+    ) -> Result<Option<ForegroundAppInfo>, String> {
+        match self.resolve_device(device_id).await {
+            Ok(ResolvedIosDevice::Usb(usb_provider)) => {
+                probe_usb_foreground_app(&self.coredevice, device_id, usb_provider).await
+            }
+            Ok(ResolvedIosDevice::Wifi {
+                endpoint,
+                rp_port,
+                ports,
+                lockdown_provider,
+            }) => {
+                if let Some(ref provider) = lockdown_provider {
+                    if let Ok(Some(app)) = query_wda_foreground_app(provider).await {
+                        return Ok(Some(app));
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                if let Ok(Some(app)) = self
+                    .coredevice
+                    .foreground_app(
+                        device_id.to_string(),
+                        CoreDeviceTransport::MacosNativeWiFi { udid: device_id.to_string() },
+                    )
+                    .await
+                {
+                    return Ok(Some(app));
+                }
+                let Some(pairing_file) = self.load_rp_pairing(device_id) else {
+                    return Ok(None);
+                };
+                if !ports.rp_49152 {
+                    return Ok(None);
+                }
+                let transport = CoreDeviceTransport::WifiRemotePairing {
+                    addr: endpoint.socket_addr(rp_port),
+                    pairing_file,
+                    sending_host: self.sending_host.clone(),
+                };
+                Ok(self
+                    .coredevice
+                    .foreground_app(device_id.to_string(), transport)
+                    .await
+                    .ok()
+                    .flatten())
+            }
+            Err(_) => Ok(None),
+        }
+    }
 }
 
 impl PhoneBackend for IosBackend {
@@ -1423,6 +1476,13 @@ impl PhoneBackend for IosBackend {
         self.coredevice
             .last_orientation(device_id)
             .map(|o| o.as_wire_str().to_string())
+    }
+
+    fn foreground_app<'a>(
+        &'a self,
+        device_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<ForegroundAppInfo>, String>> {
+        Box::pin(self.foreground_app_inner(device_id))
     }
 }
 

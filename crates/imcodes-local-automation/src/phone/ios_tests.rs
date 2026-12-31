@@ -10,6 +10,7 @@ fn classifies_wifi_device_status_for_ready_pairing_required_and_unreachable() {
         has_display_service: true,
         has_orientation_service: true,
         has_device_info: true,
+        ..Default::default()
     };
     let (conn, status, caps) = classify_wifi_device_status(Some(&full_caps), true, true, true);
     assert!(conn);

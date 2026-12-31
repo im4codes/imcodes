@@ -29,6 +29,7 @@ import {
   phoneLacksUiText,
 } from './local-automation/PhoneDeviceList.js';
 import { ScanRegionEditor } from './local-automation/ScanRegionEditor.js';
+import { RuleAppFilterFields, RuleAppFilterPills } from './local-automation/RuleAppFilterFields.js';
 import { KeepAwakeToggleRow } from './local-automation/KeepAwakeToggleRow.js';
 import {
   enqueueBridgeConfigMutation,
@@ -108,6 +109,8 @@ export function LocalAutomationPanel({
   const [editingRule, setEditingRule] = useState<LocalAutomationPhoneKeywordRule | null>(null);
   const [keywordsText, setKeywordsText] = useState('');
   const [excludeText, setExcludeText] = useState('');
+  const [allowedAppsText, setAllowedAppsText] = useState('');
+  const [blockedAppsText, setBlockedAppsText] = useState('');
   const [saving, setSaving] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [togglingUnlock, setTogglingUnlock] = useState(false);
@@ -546,12 +549,16 @@ export function LocalAutomationPanel({
     setEditingRule(created);
     setKeywordsText('');
     setExcludeText('');
+    setAllowedAppsText('');
+    setBlockedAppsText('');
   };
 
   const beginEditRule = (rule: LocalAutomationPhoneKeywordRule) => {
     setEditingRule({ ...rule, actions: [...rule.actions] });
     setKeywordsText(formatKeywordList(rule.keywords));
     setExcludeText(formatKeywordList(rule.excludeKeywords));
+    setAllowedAppsText(formatKeywordList(rule.allowedApps ?? []));
+    setBlockedAppsText(formatKeywordList(rule.blockedApps ?? []));
   };
 
   const handleSaveRule = async () => {
@@ -566,6 +573,8 @@ export function LocalAutomationPanel({
       name: editingRule.name.trim(),
       keywords,
       excludeKeywords: parseKeywordList(excludeText),
+      allowedApps: parseKeywordList(allowedAppsText),
+      blockedApps: parseKeywordList(blockedAppsText),
       checkIntervalSec: Math.max(
         LOCAL_AUTOMATION_DEFAULTS.minPhoneCheckIntervalSec,
         Math.min(
@@ -1175,6 +1184,7 @@ export function LocalAutomationPanel({
                         <span class="la-pill is-accent">{t(`local_automation.detection_${rule.detectionMode}`)}</span>
                         <span class="la-pill la-tabular">{rule.checkIntervalSec}s</span>
                         <span class="la-pill la-pill-keywords">{rule.keywords.join(', ')}</span>
+                        <RuleAppFilterPills rule={rule} status={rs} t={t} />
                         {hasErr && (
                           <span class="la-pill is-err" data-testid={`la-rule-error-${rule.id}`}>
                             <span class="la-pill-dot is-err" aria-hidden="true" />
@@ -1379,6 +1389,13 @@ export function LocalAutomationPanel({
                   />
                 </label>
               </div>
+              <RuleAppFilterFields
+                allowedAppsText={allowedAppsText}
+                blockedAppsText={blockedAppsText}
+                onAllowedAppsChange={setAllowedAppsText}
+                onBlockedAppsChange={setBlockedAppsText}
+                t={t}
+              />
 
               <label class="la-switch-label la-mt-sm">
                 <input

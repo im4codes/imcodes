@@ -7,7 +7,7 @@ use crate::phone::orientation::{
     parse_android_rotation_from_dumpsys, ScreenOrientation,
 };
 use crate::phone::xml_tree::parse_android_uiautomator_xml;
-use crate::phone::{filter_hits_by_region, PhoneBackend, PhoneDeviceInfo};
+use crate::phone::{filter_hits_by_region, ForegroundAppInfo, PhoneBackend, PhoneDeviceInfo};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use tokio::process::Command;
@@ -173,6 +173,53 @@ pub fn parse_dumpsys_screen_on(raw: &str) -> bool {
     false
 }
 
+/// Parse active foreground Android package from `dumpsys activity activities`
+/// or `dumpsys window displays` output (supports Android 10–16 formats).
+pub fn parse_android_foreground_app(raw: &str) -> Option<ForegroundAppInfo> {
+    fn extract_pkg(line: &str) -> Option<String> {
+        let candidate = line.split_whitespace().find_map(|tok| {
+            let clean = tok
+                .trim_matches(|c: char| matches!(c, '{' | '}' | ',' | ';' | ')'))
+                .trim();
+            let (pkg, activity) = clean.split_once('/')?;
+            if pkg.is_empty() || activity.is_empty() || !pkg.contains('.') {
+                return None;
+            }
+            if pkg
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            {
+                Some(pkg.to_string())
+            } else {
+                None
+            }
+        });
+        candidate
+    }
+
+    let prefixes = [
+        "topResumedActivity=",
+        "mResumedActivity:",
+        "ResumedActivity:",
+        "mCurrentFocus=",
+        "mFocusedApp=",
+    ];
+    for prefix in prefixes {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with(prefix) || trimmed.contains(prefix) {
+                if let Some(pkg) = extract_pkg(trimmed) {
+                    return Some(ForegroundAppInfo {
+                        bundle_id: Some(pkg),
+                        name: None,
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Convert normalized `(x, y)` coordinates in `0..=1` to integer pixel coordinates.
 pub fn norm_to_pixels(x: f32, y: f32, width: u32, height: u32) -> (u32, u32) {
     let max_x = width.saturating_sub(1);
@@ -322,5 +369,65 @@ impl PhoneBackend for AndroidBackend {
             .ok()?
             .get(device_id)
             .map(|o| o.as_wire_str().to_string())
+    }
+
+    fn foreground_app<'a>(
+        &'a self,
+        device_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<ForegroundAppInfo>, String>> {
+        Box::pin(async move {
+            if let Ok(out) = self
+                .run_adb(&["-s", device_id, "shell", "dumpsys", "activity", "activities"])
+                .await
+            {
+                if let Some(info) = parse_android_foreground_app(&String::from_utf8_lossy(&out)) {
+                    return Ok(Some(info));
+                }
+            }
+            if let Ok(out) = self
+                .run_adb(&["-s", device_id, "shell", "dumpsys", "window", "displays"])
+                .await
+            {
+                if let Some(info) = parse_android_foreground_app(&String::from_utf8_lossy(&out)) {
+                    return Ok(Some(info));
+                }
+            }
+            Ok(None)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_android_10_to_16_foreground_app_formats() {
+        let a10 = "mResumedActivity: ActivityRecord{a1b2c3 u0 com.taobao.taobao/com.taobao.tao.TBMainActivity t42}";
+        assert_eq!(
+            parse_android_foreground_app(a10).and_then(|a| a.bundle_id),
+            Some("com.taobao.taobao".into())
+        );
+
+        let a12 = "  topResumedActivity=ActivityRecord{9d8e7f u0 com.ss.android.ugc.aweme/.splash.SplashActivity t101}";
+        assert_eq!(
+            parse_android_foreground_app(a12).and_then(|a| a.bundle_id),
+            Some("com.ss.android.ugc.aweme".into())
+        );
+
+        let a14_win = "  mCurrentFocus=Window{12345 u0 com.tencent.mm/com.tencent.mm.ui.LauncherUI}";
+        assert_eq!(
+            parse_android_foreground_app(a14_win).and_then(|a| a.bundle_id),
+            Some("com.tencent.mm".into())
+        );
+
+        let a16_focused_fallback = "  mCurrentFocus=Window{aaa u0 NotificationShade}\n  mFocusedApp=ActivityRecord{bbb u0 codes.im.app/.MainActivity t9}";
+        assert_eq!(
+            parse_android_foreground_app(a16_focused_fallback).and_then(|a| a.bundle_id),
+            Some("codes.im.app".into())
+        );
+
+        let none_case = "  mCurrentFocus=null\n  mFocusedApp=null";
+        assert_eq!(parse_android_foreground_app(none_case), None);
     }
 }

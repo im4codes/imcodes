@@ -46,6 +46,14 @@ export const LOCAL_AUTOMATION_PHONE_STATUS = Object.freeze({
 export type LocalAutomationPhoneStatus =
   (typeof LOCAL_AUTOMATION_PHONE_STATUS)[keyof typeof LOCAL_AUTOMATION_PHONE_STATUS];
 
+export const LOCAL_AUTOMATION_APP_FILTER_STATUS = Object.freeze({
+  foregroundUnavailable: 'app_filter_foreground_unavailable',
+  blocked: 'blocked',
+  notAllowed: 'not_allowed',
+} as const);
+export type LocalAutomationAppFilterStatus =
+  (typeof LOCAL_AUTOMATION_APP_FILTER_STATUS)[keyof typeof LOCAL_AUTOMATION_APP_FILTER_STATUS];
+
 export const LOCAL_AUTOMATION_OPEN_EVENT = 'imcodes:open-local-automation' as const;
 export const LOCAL_AUTOMATION_OPEN_PENDING_KEY = '__imcodes_pending_open_local_automation__' as const;
 export const BLE_COMPANION_DEVICE_ID = 'ble:imcodes-companion' as const;
@@ -74,6 +82,8 @@ export const LOCAL_AUTOMATION_DEFAULTS = Object.freeze({
   iosWifiPairMinTimeoutSec: 5,
   iosWifiPairMaxTimeoutSec: 300,
   iosWifiPairRpcTimeoutBufferSec: 15,
+  maxAppFilterEntries: 64,
+  maxAppFilterEntryChars: 128,
 } as const);
 
 export type LocalAutomationBtLockMode = 'any' | 'all';
@@ -158,6 +168,8 @@ export interface LocalAutomationPhoneKeywordRule {
   matchMode: LocalAutomationMatchMode;
   keywords: string[];
   excludeKeywords: string[];
+  allowedApps?: string[];
+  blockedApps?: string[];
   actions: LocalAutomationAction[];
 }
 
@@ -203,6 +215,11 @@ export type LocalAutomationScreenOrientation =
   | 'landscape_right'
   | 'portrait_upside_down';
 
+export interface LocalAutomationForegroundAppInfo {
+  bundleId?: string | null;
+  name?: string | null;
+}
+
 export interface LocalAutomationRuleStatus {
   ruleId: string;
   lastError?: string | null;
@@ -215,6 +232,8 @@ export interface LocalAutomationRuleStatus {
   lastOrientation?: LocalAutomationScreenOrientation | string | null;
   lastScanTotalHits?: number;
   lastRecognizedTexts?: LocalAutomationRecognizedTextEntry[];
+  foregroundApp?: LocalAutomationForegroundAppInfo | null;
+  appFilterStatus?: LocalAutomationAppFilterStatus | string | null;
 }
 
 export interface LocalAutomationActionResult {
@@ -413,6 +432,8 @@ export function createDefaultPhoneKeywordRule(id: string, name = ''): LocalAutom
     matchMode: 'any',
     keywords: [],
     excludeKeywords: [],
+    allowedApps: [],
+    blockedApps: [],
     actions: [],
   };
 }

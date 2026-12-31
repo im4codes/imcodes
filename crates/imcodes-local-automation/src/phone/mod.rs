@@ -3,6 +3,7 @@
 pub mod android;
 pub mod ios;
 pub mod ios_coredevice;
+pub mod ios_foreground;
 pub mod ios_macos_native_tunnel;
 pub mod ios_mdns;
 pub mod ios_remote_pairing;
@@ -14,6 +15,15 @@ use crate::config::{PhoneGestureKind, PhoneKeywordRule, PhonePlatform, ScanRegio
 use crate::ocr::{BoxFuture, TextHit};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ForegroundAppInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -133,5 +143,14 @@ pub trait PhoneBackend: Send + Sync {
     /// `landscape_right`, `portrait_upside_down`), if known without extra I/O.
     fn last_orientation(&self, _device_id: &str) -> Option<String> {
         None
+    }
+
+    /// Identify the active foreground app (package/bundle ID and/or display name).
+    /// Returns `Ok(None)` when unsupported or when no foreground app can be determined.
+    fn foreground_app<'a>(
+        &'a self,
+        _device_id: &'a str,
+    ) -> BoxFuture<'a, Result<Option<ForegroundAppInfo>, String>> {
+        Box::pin(async { Ok(None) })
     }
 }

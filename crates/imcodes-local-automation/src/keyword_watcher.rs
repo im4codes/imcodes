@@ -8,13 +8,71 @@
 
 use crate::config::{compile_bounded_regex, DetectionMode, MatchMode, PhoneKeywordRule};
 use crate::ocr::{OcrEngine, TextHit};
-use crate::phone::{filter_hits_by_region, PhoneBackend};
+use crate::phone::{filter_hits_by_region, ForegroundAppInfo, PhoneBackend};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 pub const MAX_LAST_RECOGNIZED_TEXTS: usize = 40;
 pub const MAX_RECOGNIZED_TEXT_CHARS: usize = 200;
+pub const APP_FILTER_FOREGROUND_UNAVAILABLE: &str = "app_filter_foreground_unavailable";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppFilterDecision {
+    Allow,
+    SkipBlocked { matched: String },
+    SkipNotAllowed,
+    SkipForegroundUnavailable,
+}
+
+fn app_entry_matches(entry: &str, app: &ForegroundAppInfo) -> bool {
+    let needle = entry.trim().to_lowercase();
+    if needle.is_empty() {
+        return false;
+    }
+    for candidate in [app.bundle_id.as_deref(), app.name.as_deref()] {
+        let Some(raw) = candidate else {
+            continue;
+        };
+        let hay = raw.trim().to_lowercase();
+        if hay.is_empty() {
+            continue;
+        }
+        if hay == needle || hay.contains(&needle) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Evaluate per-rule allowlist/blocklist against the active foreground app.
+/// - Both empty -> `Allow` (callers should skip `foreground_app()` entirely).
+/// - `blocked_apps` is checked FIRST and overrides `allowed_apps`.
+/// - Missing/empty foreground app fails closed for both allowlist and blocklist.
+pub fn evaluate_app_filter(
+    allowed_apps: &[String],
+    blocked_apps: &[String],
+    foreground_app: Option<&ForegroundAppInfo>,
+) -> AppFilterDecision {
+    if allowed_apps.is_empty() && blocked_apps.is_empty() {
+        return AppFilterDecision::Allow;
+    }
+    let Some(app) = foreground_app.filter(|a| {
+        a.bundle_id.as_deref().map(str::trim).is_some_and(|s| !s.is_empty())
+            || a.name.as_deref().map(str::trim).is_some_and(|s| !s.is_empty())
+    }) else {
+        return AppFilterDecision::SkipForegroundUnavailable;
+    };
+    if let Some(matched) = blocked_apps.iter().find(|entry| app_entry_matches(entry, app)) {
+        return AppFilterDecision::SkipBlocked {
+            matched: matched.clone(),
+        };
+    }
+    if !allowed_apps.is_empty() && !allowed_apps.iter().any(|entry| app_entry_matches(entry, app)) {
+        return AppFilterDecision::SkipNotAllowed;
+    }
+    AppFilterDecision::Allow
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -112,6 +170,14 @@ pub enum RuleEvaluation {
     SkippedPcLocked,
     SkippedPhoneScreenOff,
     SkippedCooldown,
+    SkippedAppBlocked {
+        app: Option<ForegroundAppInfo>,
+        matched: String,
+    },
+    SkippedAppNotAllowed {
+        app: Option<ForegroundAppInfo>,
+    },
+    SkippedAppForegroundUnavailable,
     NoMatch,
     Matched(KeywordMatch),
 }
@@ -242,22 +308,76 @@ impl KeywordWatcherState {
         pc_locked: bool,
         now: Instant,
     ) -> Result<(RuleEvaluation, Option<ScanDebugSnapshot>), String> {
+        let (eval, dbg, _fg) = self
+            .evaluate_rule_once_with_app_context(
+                rule, device_id, backend, ocr, pc_locked, now, None,
+            )
+            .await?;
+        Ok((eval, dbg))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn evaluate_rule_once_with_app_context(
+        &mut self,
+        rule: &PhoneKeywordRule,
+        device_id: &str,
+        backend: &dyn PhoneBackend,
+        ocr: &dyn OcrEngine,
+        pc_locked: bool,
+        now: Instant,
+        prefetched_foreground: Option<&Result<Option<ForegroundAppInfo>, String>>,
+    ) -> Result<(RuleEvaluation, Option<ScanDebugSnapshot>, Option<ForegroundAppInfo>), String> {
         if !rule.enabled {
-            return Ok((RuleEvaluation::SkippedDisabled, None));
+            return Ok((RuleEvaluation::SkippedDisabled, None, None));
         }
         if rule.pause_when_pc_locked && pc_locked {
-            return Ok((RuleEvaluation::SkippedPcLocked, None));
+            return Ok((RuleEvaluation::SkippedPcLocked, None, None));
         }
         let cooldown = Duration::from_secs_f64(rule.cooldown_sec.max(0.0));
         if let Some(last) = self.last_triggered.get(&rule.id) {
             if now.saturating_duration_since(*last) < cooldown {
-                return Ok((RuleEvaluation::SkippedCooldown, None));
+                return Ok((RuleEvaluation::SkippedCooldown, None, None));
             }
         }
         let screen_on = backend.is_screen_on(device_id).await?;
         if !screen_on {
-            return Ok((RuleEvaluation::SkippedPhoneScreenOff, None));
+            return Ok((RuleEvaluation::SkippedPhoneScreenOff, None, None));
         }
+
+        let detected_app: Option<ForegroundAppInfo> = if rule.has_app_filter() {
+            let fg_res = match prefetched_foreground {
+                Some(cached) => cached.clone(),
+                None => backend.foreground_app(device_id).await,
+            };
+            let fg_info = fg_res.ok().flatten();
+            match evaluate_app_filter(&rule.allowed_apps, &rule.blocked_apps, fg_info.as_ref()) {
+                AppFilterDecision::Allow => fg_info,
+                AppFilterDecision::SkipBlocked { matched } => {
+                    return Ok((
+                        RuleEvaluation::SkippedAppBlocked {
+                            app: fg_info.clone(),
+                            matched,
+                        },
+                        None,
+                        fg_info,
+                    ));
+                }
+                AppFilterDecision::SkipNotAllowed => {
+                    return Ok((
+                        RuleEvaluation::SkippedAppNotAllowed {
+                            app: fg_info.clone(),
+                        },
+                        None,
+                        fg_info,
+                    ));
+                }
+                AppFilterDecision::SkipForegroundUnavailable => {
+                    return Ok((RuleEvaluation::SkippedAppForegroundUnavailable, None, None));
+                }
+            }
+        } else {
+            None
+        };
 
         let (matched, debug) = match rule.detection_mode {
             DetectionMode::UiText => {
@@ -308,9 +428,9 @@ impl KeywordWatcherState {
 
         if let Some(m) = matched {
             self.last_triggered.insert(rule.id.clone(), now);
-            Ok((RuleEvaluation::Matched(m), debug))
+            Ok((RuleEvaluation::Matched(m), debug, detected_app))
         } else {
-            Ok((RuleEvaluation::NoMatch, debug))
+            Ok((RuleEvaluation::NoMatch, debug, detected_app))
         }
     }
 }
@@ -318,6 +438,181 @@ impl KeywordWatcherState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{PhoneGestureKind, PhonePlatform, ScanRegion};
+    use crate::ocr::BoxFuture;
+    use crate::phone::PhoneDeviceInfo;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct CountingPhoneBackend {
+        fg_result: Result<Option<ForegroundAppInfo>, String>,
+        fg_calls: Arc<AtomicUsize>,
+        ui_calls: Arc<AtomicUsize>,
+        shot_calls: Arc<AtomicUsize>,
+    }
+
+    impl PhoneBackend for CountingPhoneBackend {
+        fn platform(&self) -> PhonePlatform {
+            PhonePlatform::Ios
+        }
+        fn list_devices<'a>(&'a self) -> BoxFuture<'a, Result<Vec<PhoneDeviceInfo>, String>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn is_screen_on<'a>(&'a self, _id: &'a str) -> BoxFuture<'a, Result<bool, String>> {
+            Box::pin(async { Ok(true) })
+        }
+        fn read_ui_text<'a>(&'a self, _id: &'a str, _r: &'a ScanRegion) -> BoxFuture<'a, Result<Vec<TextHit>, String>> {
+            self.ui_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Ok(vec![TextHit {
+                    text: "确认".into(),
+                    confidence: 0.99,
+                    bbox: [0.1, 0.9, 0.2, 0.05],
+                }])
+            })
+        }
+        fn capture_screenshot<'a>(&'a self, _id: &'a str) -> BoxFuture<'a, Result<Vec<u8>, String>> {
+            self.shot_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(vec![1, 2, 3]) })
+        }
+        fn perform_gesture<'a>(&'a self, _id: &'a str, _g: PhoneGestureKind, _c: Option<(f32, f32)>) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn lock_device<'a>(&'a self, _id: &'a str) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn foreground_app<'a>(&'a self, _id: &'a str) -> BoxFuture<'a, Result<Option<ForegroundAppInfo>, String>> {
+            self.fg_calls.fetch_add(1, Ordering::SeqCst);
+            let res = self.fg_result.clone();
+            Box::pin(async move { res })
+        }
+    }
+
+    struct StubOcr {
+        ocr_calls: Arc<AtomicUsize>,
+    }
+
+    impl OcrEngine for StubOcr {
+        fn recognize<'a>(&'a self, _png: &'a [u8], _region: &'a ScanRegion) -> BoxFuture<'a, Result<Vec<TextHit>, String>> {
+            self.ocr_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Ok(vec![TextHit {
+                    text: "确认".into(),
+                    confidence: 0.99,
+                    bbox: [0.1, 0.9, 0.2, 0.05],
+                }])
+            })
+        }
+    }
+
+    #[test]
+    fn evaluate_app_filter_handles_precedence_unicode_and_fail_closed() {
+        let taobao = ForegroundAppInfo {
+            bundle_id: Some("com.taobao.taobao".into()),
+            name: Some("淘宝".into()),
+        };
+        let imcodes = ForegroundAppInfo {
+            bundle_id: Some("codes.im.ios".into()),
+            name: Some("IM.codes".into()),
+        };
+
+        assert_eq!(evaluate_app_filter(&[], &[], None), AppFilterDecision::Allow);
+        assert_eq!(
+            evaluate_app_filter(&["淘宝".into()], &["taobao".into()], Some(&taobao)),
+            AppFilterDecision::SkipBlocked { matched: "taobao".into() }
+        );
+        assert_eq!(
+            evaluate_app_filter(&["抖音".into()], &[], Some(&taobao)),
+            AppFilterDecision::SkipNotAllowed
+        );
+        assert_eq!(
+            evaluate_app_filter(&["com.taobao.taobao".into()], &[], Some(&taobao)),
+            AppFilterDecision::Allow
+        );
+        assert_eq!(
+            evaluate_app_filter(&["im.codes".into()], &[], Some(&imcodes)),
+            AppFilterDecision::Allow
+        );
+        assert_eq!(
+            evaluate_app_filter(&[], &["codes.im.ios".into()], Some(&imcodes)),
+            AppFilterDecision::SkipBlocked { matched: "codes.im.ios".into() }
+        );
+        assert_eq!(
+            evaluate_app_filter(&["抖音".into()], &[], None),
+            AppFilterDecision::SkipForegroundUnavailable
+        );
+        assert_eq!(
+            evaluate_app_filter(&[], &["淘宝".into()], None),
+            AppFilterDecision::SkipForegroundUnavailable
+        );
+    }
+
+    #[tokio::test]
+    async fn watcher_skips_foreground_when_empty_and_skips_capture_when_blocked_or_unavailable() {
+        let mut state = KeywordWatcherState::new();
+        let ocr_calls = Arc::new(AtomicUsize::new(0));
+        let ocr = StubOcr { ocr_calls: ocr_calls.clone() };
+
+        // Empty lists: never call foreground_app().
+        let fg_calls = Arc::new(AtomicUsize::new(0));
+        let ui_calls = Arc::new(AtomicUsize::new(0));
+        let shot_calls = Arc::new(AtomicUsize::new(0));
+        let backend = CountingPhoneBackend {
+            fg_result: Ok(Some(ForegroundAppInfo {
+                bundle_id: Some("com.taobao.taobao".into()),
+                name: Some("淘宝".into()),
+            })),
+            fg_calls: fg_calls.clone(),
+            ui_calls: ui_calls.clone(),
+            shot_calls: shot_calls.clone(),
+        };
+        let plain_rule = PhoneKeywordRule {
+            id: "plain".into(),
+            detection_mode: DetectionMode::Ocr,
+            keywords: vec!["确认".into()],
+            ..Default::default()
+        };
+        let (eval, _, _) = state
+            .evaluate_rule_once_with_app_context(&plain_rule, "dev", &backend, &ocr, false, Instant::now(), None)
+            .await
+            .unwrap();
+        assert!(matches!(eval, RuleEvaluation::Matched(_)));
+        assert_eq!(fg_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(shot_calls.load(Ordering::SeqCst), 1);
+
+        // Blocked app: skip BEFORE screenshot / UI text / OCR.
+        let blocked_rule = PhoneKeywordRule {
+            id: "blocked".into(),
+            detection_mode: DetectionMode::Ocr,
+            keywords: vec!["确认".into()],
+            blocked_apps: vec!["淘宝".into()],
+            ..Default::default()
+        };
+        let (eval, _, fg) = state
+            .evaluate_rule_once_with_app_context(&blocked_rule, "dev", &backend, &ocr, false, Instant::now(), None)
+            .await
+            .unwrap();
+        assert!(matches!(eval, RuleEvaluation::SkippedAppBlocked { .. }));
+        assert_eq!(fg.and_then(|f| f.name), Some("淘宝".into()));
+        assert_eq!(fg_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(shot_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(ui_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(ocr_calls.load(Ordering::SeqCst), 1);
+
+        // Unavailable foreground app with blocklist: fail closed BEFORE capture.
+        let unavail_backend = CountingPhoneBackend {
+            fg_result: Ok(None),
+            fg_calls: fg_calls.clone(),
+            ui_calls: ui_calls.clone(),
+            shot_calls: shot_calls.clone(),
+        };
+        let (eval, _, _) = state
+            .evaluate_rule_once_with_app_context(&blocked_rule, "dev", &unavail_backend, &ocr, false, Instant::now(), None)
+            .await
+            .unwrap();
+        assert_eq!(eval, RuleEvaluation::SkippedAppForegroundUnavailable);
+        assert_eq!(shot_calls.load(Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn debug_snapshot_bounds_items_and_utf8_text_and_highlights_matches() {
