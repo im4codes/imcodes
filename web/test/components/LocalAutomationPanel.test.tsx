@@ -5,6 +5,7 @@ import { h } from 'preact';
 import { render, cleanup, act, fireEvent, screen, waitFor, within } from '@testing-library/preact';
 import {
   createDefaultLocalAutomationConfig,
+  LOCAL_AUTOMATION_DEFAULTS,
   type LocalAutomationState,
 } from '@shared/local-automation.js';
 import type { PcAppLocalAutomationBridge } from '../../src/native-platform.js';
@@ -169,7 +170,9 @@ describe('LocalAutomationPanel', () => {
     expect(screen.getByText('-52 dBm')).toBeTruthy();
 
     fireEvent.click(screen.getByTestId('la-bt-lock-bt-paired-1'));
-    fireEvent.input(screen.getByTestId('la-unlock-threshold'), { target: { value: '-80' } });
+    fireEvent.input(screen.getByTestId('la-unlock-threshold'), {
+      target: { value: String(LOCAL_AUTOMATION_DEFAULTS.btLockThresholdDbm - 5) },
+    });
     await waitFor(() => {
       expect(screen.getByTestId('la-threshold-error')).toBeTruthy();
     });
@@ -283,7 +286,7 @@ describe('LocalAutomationPanel', () => {
 
     // User edits lockThresholdDbm locally without saving yet
     fireEvent.input(screen.getByTestId('la-lock-threshold'), { target: { value: '-82' } });
-    // Incoming device telemetry update arrives with old config (-75)
+    // Incoming device telemetry update arrives with default config (-90)
     onChangedCb?.(makeBaseState({
       proximityUnlockEnabled: true,
       bluetoothDevices: [{ id: 'bt-paired-1', name: 'Pixel Watch', paired: true, connected: true, rssi: -61 }],
@@ -678,7 +681,7 @@ describe('LocalAutomationPanel', () => {
     // Strict serialization: second IPC must wait for the first to settle.
     expect(calls[0].cfg.bluetooth.requireDeviceUnlocked).toBe(true);
     expect(calls[0].cfg.bluetooth.enabled).toBe(false);
-    expect(calls[0].cfg.bluetooth.lockThresholdDbm).toBe(-75);
+    expect(calls[0].cfg.bluetooth.lockThresholdDbm).toBe(LOCAL_AUTOMATION_DEFAULTS.btLockThresholdDbm);
 
     // Resolve IPC #1 -> IPC #2 fires merged onto confirmed config (keeps requireDeviceUnlocked: true!).
     persistedConfig = calls[0].cfg;
@@ -686,7 +689,7 @@ describe('LocalAutomationPanel', () => {
     await waitFor(() => expect(calls).toHaveLength(2));
     expect(calls[1].cfg.bluetooth.requireDeviceUnlocked).toBe(true);
     expect(calls[1].cfg.bluetooth.enabled).toBe(true);
-    expect(calls[1].cfg.bluetooth.lockThresholdDbm).toBe(-75);
+    expect(calls[1].cfg.bluetooth.lockThresholdDbm).toBe(LOCAL_AUTOMATION_DEFAULTS.btLockThresholdDbm);
 
     // Resolve IPC #2 -> both toggles stay checked AND unrelated dirty draft (-70) is preserved.
     persistedConfig = calls[1].cfg;
@@ -748,7 +751,7 @@ describe('LocalAutomationPanel', () => {
     await waitFor(() => expect(updateCalls).toHaveLength(1));
     expect(updateCalls[0].cfg.bluetooth.lockThresholdDbm).toBe(-70);
 
-    // Resolve Save -> instant toggle runs on top of confirmed -70 config (never reverts to -75!).
+    // Resolve Save -> instant toggle runs on top of confirmed -70 config (never reverts to default -90!).
     persistedConfig = updateCalls[0].cfg;
     updateCalls[0].resolve({ ok: true, state: makeBaseState({ config: persistedConfig }) });
     await waitFor(() => expect(updateCalls).toHaveLength(2));

@@ -55,7 +55,7 @@ export const LOCAL_AUTOMATION_DEFAULTS = Object.freeze({
   btPollIntervalMs: 2000,
   minBtPollIntervalMs: 1000,
   maxBtPollIntervalMs: 15_000,
-  btLockThresholdDbm: -75,
+  btLockThresholdDbm: -90,
   btUnlockThresholdDbm: -58,
   btConsecutiveWeakCount: 3,
   btConsecutiveNearCount: 2,

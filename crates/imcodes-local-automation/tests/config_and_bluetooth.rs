@@ -15,6 +15,7 @@ fn config_defaults_and_validation_enforce_bounds_and_hysteresis() {
     let mut cfg = LocalAutomationConfig::default();
     assert_eq!(cfg.bluetooth.enabled, false);
     assert_eq!(cfg.bluetooth.auto_unlock_enabled, false);
+    assert_eq!(cfg.bluetooth.lock_threshold_dbm, -90);
     assert!(cfg.bluetooth.unlock_threshold_dbm > cfg.bluetooth.lock_threshold_dbm);
 
     let default_rule = PhoneKeywordRule {
