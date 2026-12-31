@@ -1,6 +1,6 @@
 /**
  * Daemon HTTP client for cross-department dispatch ledger actions (`org_units_manage`):
- *   - `dispatch_task` (per-caller auth write-before-deliver -> coalesced send -> durable ACK)
+ *   - `dispatch_task` (per-caller auth write-before-deliver -> latest ledger/tree check -> coalesced send -> strict durable ACK)
  *   - `report_dispatch` (monotonic outcome/escalation report back to ledger; never re-dispatches)
  *   - `list_dispatches` (filtered listing enriched with department names)
  */
@@ -12,6 +12,7 @@ import {
   ORG_DISPATCH_STATUS,
   buildOrgDispatchDeliveryKey,
   formatOrgDispatchEnvelope,
+  isOrgDispatchStatus,
   isOrgDispatchTerminalStatus,
   validateOptionalOrgDispatchId,
   validateOrgDispatchId,
@@ -25,6 +26,7 @@ import { getLocalOrgUnitsSnapshot } from './org-units-local-store.js';
 import {
   createFileOrgDispatchPendingAckStore,
   type OrgDispatchPendingAckStore,
+  type PendingOrgDispatchAck,
 } from './org-dispatches-pending-store.js';
 import {
   isSharedMachineAuthorityInvalidationResponse,
@@ -232,13 +234,20 @@ function isValidDispatchRow(
   raw: unknown,
   expectedDispatchId: string,
   expectedTargetUnitId: string,
+  expectedRowId?: string,
 ): raw is OrgDispatchRecord {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
   const r = raw as Record<string, unknown>;
-  return typeof r.id === 'string' && r.id.trim().length > 0
-    && r.dispatchId === expectedDispatchId
+  if (typeof r.id !== 'string' || !r.id.trim()) return false;
+  if (expectedRowId && r.id !== expectedRowId) return false;
+  return r.dispatchId === expectedDispatchId
     && r.targetUnitId === expectedTargetUnitId
-    && typeof r.status === 'string';
+    && isOrgDispatchStatus(r.status);
+}
+
+function isConfirmedDeliveredOrTerminal(dispatch: OrgDispatchRecord): boolean {
+  return isOrgDispatchTerminalStatus(dispatch.status)
+    || (typeof dispatch.deliveredAt === 'number' && dispatch.deliveredAt > 0);
 }
 
 function resolvePairedTargetCoords(params: {
@@ -274,35 +283,48 @@ function resolvePairedTargetCoords(params: {
   return {};
 }
 
-function safePendingGet(store: OrgDispatchPendingAckStore, key: string) {
+function readPendingAckSafe(
+  store: OrgDispatchPendingAckStore,
+  key: string,
+): { ok: true; entry: PendingOrgDispatchAck | null } | { ok: false; error: string } {
   try {
-    return store.get(key);
-  } catch {
-    return null;
+    return { ok: true, entry: store.get(key) };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
 }
 
 function safePendingSet(
   store: OrgDispatchPendingAckStore,
   key: string,
-  entry: Parameters<OrgDispatchPendingAckStore['set']>[1],
+  entry: PendingOrgDispatchAck,
 ): void {
-  try {
-    store.set(key, entry);
-  } catch {
-    // Best-effort durable persistence in constrained environments.
-  }
+  store.set(key, entry);
 }
 
 function safePendingDelete(store: OrgDispatchPendingAckStore, key: string): void {
   try {
     store.delete(key);
   } catch {
-    // Best-effort cleanup.
+    // Best-effort cleanup after server has already confirmed delivery/terminal state.
   }
 }
 
+async function fetchLatestDispatchRow(
+  dispatchId: string,
+  targetUnitId: string,
+  expectedRowId: string,
+  options: OrgUnitsClientOptions,
+): Promise<OrgDispatchRecord | null> {
+  const qs = new URLSearchParams({ dispatchId, targetUnitId, limit: '1' });
+  const res = await orgDispatchesHttpRequest('GET', `${ORG_DISPATCH_API_PATH}?${qs.toString()}`, undefined, options);
+  if (res.status !== 'ok' || !Array.isArray(res.dispatches)) return null;
+  const hit = res.dispatches.find((r) => isValidDispatchRow(r, dispatchId, targetUnitId, expectedRowId));
+  return hit ?? null;
+}
+
 async function ackDeliveredDispatch(params: {
+  rowId: string;
   dispatchId: string;
   targetUnitId: string;
   targetServerId?: string;
@@ -332,8 +354,10 @@ async function ackDeliveredDispatch(params: {
       retryable: true,
     };
   }
-  const ackDispatch = acked.dispatch;
-  if (!ackDispatch || typeof ackDispatch !== 'object' || Array.isArray(ackDispatch)) {
+  // Never clear durable pending-ACK unless the server returns the EXACT matching row
+  // confirmed as delivered (deliveredAt > 0) or terminal (completed/cancelled).
+  if (!isValidDispatchRow(acked.dispatch, params.dispatchId, params.targetUnitId, params.rowId)
+    || !isConfirmedDeliveredOrTerminal(acked.dispatch)) {
     return {
       status: 'error',
       reason: MCP_ERROR_REASONS.INTERNAL_ERROR,
@@ -343,24 +367,7 @@ async function ackDeliveredDispatch(params: {
       envelope: params.envelope,
       deliveryStatus: 'ack_failed',
       retryable: true,
-      message: 'ACK response missing dispatch record',
-    };
-  }
-  const rec = ackDispatch as Record<string, unknown>;
-  if (
-    (rec.dispatchId !== undefined && rec.dispatchId !== params.dispatchId)
-    || (rec.targetUnitId !== undefined && rec.targetUnitId !== params.targetUnitId)
-  ) {
-    return {
-      status: 'error',
-      reason: MCP_ERROR_REASONS.INTERNAL_ERROR,
-      errorCode: 'org_dispatch_invalid_response',
-      dispatchId: params.dispatchId,
-      targetUnitId: params.targetUnitId,
-      envelope: params.envelope,
-      deliveryStatus: 'ack_failed',
-      retryable: true,
-      message: 'ACK response dispatch key mismatch',
+      message: 'ACK response missing confirmed matching dispatch record',
     };
   }
   safePendingDelete(resolvePendingStore(params.options), params.storeKey);
@@ -456,7 +463,6 @@ export async function dispatchOrgTask(
   };
 
   // Step 1: EVERY caller independently authenticates & writes/reuses in the durable server ledger.
-  // Never coalesce BEFORE caller auth so one caller's auth failure cannot poison or bypass another's.
   const created = await orgDispatchesHttpRequest('POST', ORG_DISPATCH_API_PATH, body, options);
   if (created.status !== 'ok') return created;
 
@@ -470,6 +476,7 @@ export async function dispatchOrgTask(
     };
   }
   const dispatch = created.dispatch;
+  const reusedRow = created.reused === true;
   const storeKey = pendingAckKey(currentServerId, dispatch.id);
   const pendingStore = resolvePendingStore(options);
 
@@ -482,8 +489,8 @@ export async function dispatchOrgTask(
     reportAction: ORG_DISPATCH_REPORT_ACTION,
   });
 
-  // Step 2: Skip re-delivery if already ACKed in ledger or already terminal.
-  if (isOrgDispatchTerminalStatus(dispatch.status) || (typeof dispatch.deliveredAt === 'number' && dispatch.deliveredAt > 0)) {
+  // Step 2: Skip re-delivery immediately if already ACKed in ledger or terminal.
+  if (isConfirmedDeliveredOrTerminal(dispatch)) {
     safePendingDelete(pendingStore, storeKey);
     return {
       ...created,
@@ -494,24 +501,56 @@ export async function dispatchOrgTask(
     };
   }
 
-  // Step 3: Coalesce physical delivery/ACK strictly by verified authoritative ledger row ID.
+  // Step 3: Serialize/coalesce delivery & ACK strictly by verified ledger row ID.
   const existingInflight = inflightRowDeliveries.get(storeKey);
   if (existingInflight) {
     return existingInflight;
   }
 
   const runDelivery = async (): Promise<ToolResult> => {
+    // On reused un-ACKed rows (e.g. staggered overlapping callers where Caller A
+    // delivered & ACKed before Caller B's create HTTP response returned), re-read
+    // the authoritative ledger row BEFORE sending!
+    if (reusedRow) {
+      const latest = await fetchLatestDispatchRow(dispatch.dispatchId, dispatch.targetUnitId, dispatch.id, options);
+      if (latest && isConfirmedDeliveredOrTerminal(latest)) {
+        safePendingDelete(pendingStore, storeKey);
+        return {
+          status: 'ok',
+          dispatch: latest,
+          reused: true,
+          dispatchId: latest.dispatchId,
+          targetUnitId: latest.targetUnitId,
+          envelope,
+          deliveryStatus: 'already_delivered',
+        };
+      }
+    }
+
     // If a prior attempt already delivered this row and only ACK failed (even across restarts / >10m),
     // replay ACK ONLY with the original delivered recipient coordinates.
-    const pendingAck = safePendingGet(pendingStore, storeKey);
-    if (pendingAck) {
-      return ackDeliveredDispatch({
+    const pendingRead = readPendingAckSafe(pendingStore, storeKey);
+    if (!pendingRead.ok) {
+      return {
+        status: 'error',
+        reason: MCP_ERROR_REASONS.INTERNAL_ERROR,
+        errorCode: 'org_dispatch_pending_store_error',
         dispatchId: dispatch.dispatchId,
         targetUnitId: dispatch.targetUnitId,
-        targetServerId: pendingAck.targetServerId,
-        targetSessionKey: pendingAck.targetSessionKey,
         envelope,
-        deliveryStatus: pendingAck.status,
+        retryable: true,
+        message: sanitizeMcpErrorMessage(pendingRead.error),
+      };
+    }
+    if (pendingRead.entry) {
+      return ackDeliveredDispatch({
+        rowId: dispatch.id,
+        dispatchId: dispatch.dispatchId,
+        targetUnitId: dispatch.targetUnitId,
+        targetServerId: pendingRead.entry.targetServerId,
+        targetSessionKey: pendingRead.entry.targetSessionKey,
+        envelope,
+        deliveryStatus: pendingRead.entry.status,
         options,
         storeKey,
       });
@@ -528,9 +567,11 @@ export async function dispatchOrgTask(
       };
     }
 
-    // Re-resolve current un-ACKed target head atomically from the effective snapshot.
+    // Re-read the local org snapshot RIGHT BEFORE physical delivery so deletions
+    // or head swaps that happened during Step 1 create wait are respected!
+    const freshSnapshotState = loadMatchingLocalSnapshot(options, currentServerId);
     const liveCoords = resolvePairedTargetCoords({
-      snapshotState,
+      snapshotState: freshSnapshotState,
       targetUnitId: dispatch.targetUnitId,
       argServerId: cleanStr(args.targetServerId),
       argSessionKey: cleanStr(args.targetSessionKey),
@@ -635,19 +676,34 @@ export async function dispatchOrgTask(
       };
     }
 
-    // Durably persist pending-ACK record BEFORE hitting server ACK so restarts / long outages never re-deliver.
-    safePendingSet(pendingStore, storeKey, {
-      serverId: currentServerId ?? '',
-      rowId: dispatch.id,
-      dispatchId: dispatch.dispatchId,
-      targetUnitId: dispatch.targetUnitId,
-      ...(effectiveTargetServerId ? { targetServerId: effectiveTargetServerId } : {}),
-      targetSessionKey: effectiveTargetSessionKey,
-      status: deliveryResult.status ?? 'delivered',
-      sentAt: Date.now(),
-    });
+    // Durably persist per-row pending-ACK record BEFORE hitting server ACK so restarts / long outages never re-deliver.
+    try {
+      safePendingSet(pendingStore, storeKey, {
+        serverId: currentServerId ?? '',
+        rowId: dispatch.id,
+        dispatchId: dispatch.dispatchId,
+        targetUnitId: dispatch.targetUnitId,
+        ...(effectiveTargetServerId ? { targetServerId: effectiveTargetServerId } : {}),
+        targetSessionKey: effectiveTargetSessionKey,
+        status: deliveryResult.status ?? 'delivered',
+        sentAt: Date.now(),
+      });
+    } catch (err) {
+      return {
+        status: 'error',
+        reason: MCP_ERROR_REASONS.INTERNAL_ERROR,
+        errorCode: 'org_dispatch_pending_store_error',
+        dispatchId: dispatch.dispatchId,
+        targetUnitId: dispatch.targetUnitId,
+        envelope,
+        deliveryStatus: 'ack_failed',
+        retryable: true,
+        message: sanitizeMcpErrorMessage(err instanceof Error ? err.message : String(err)),
+      };
+    }
 
     return ackDeliveredDispatch({
+      rowId: dispatch.id,
       dispatchId: dispatch.dispatchId,
       targetUnitId: dispatch.targetUnitId,
       targetServerId: effectiveTargetServerId,

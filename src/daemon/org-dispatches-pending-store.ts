@@ -1,18 +1,19 @@
 /**
- * Small durable store for confirmed-sent org dispatches whose ledger ACK has not
- * yet succeeded. Survives process restarts and arbitrarily long outages so a
- * subsequent retry only replays the ACK (preserving the original recipient)
- * instead of re-delivering the task to a potentially swapped head.
+ * Per-row durable store for confirmed-sent org dispatches whose ledger ACK has
+ * not yet succeeded. Each ledger row is stored in its own atomically written
+ * file so concurrent processes NEVER overwrite each other's pending records.
+ * Records never expire by TTL or capacity eviction and are removed only after
+ * the server confirms the ACK (or reports the row already delivered/terminal).
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { resolveImcodesHome } from '../util/windows-daemon-lock.js';
 import { assertNotRealImcodesPathInTests } from '../util/test-home-guard.js';
+import { sha256HexSync } from '../../shared/sha256.js';
 
-const PENDING_FILE = 'org-dispatches-pending-ack.json';
-const MAX_PENDING_ENTRIES = 1_000;
+const PENDING_DIR = 'org-dispatches-pending-ack';
 
 export interface PendingOrgDispatchAck {
   serverId: string;
@@ -31,64 +32,70 @@ export interface OrgDispatchPendingAckStore {
   delete(key: string): void;
 }
 
-export function orgDispatchPendingAckPath(): string {
-  const envPath = process.env.IMCODES_ORG_DISPATCHES_PENDING_PATH?.trim();
+export function orgDispatchPendingAckDir(): string {
+  const envPath = process.env.IMCODES_ORG_DISPATCHES_PENDING_DIR?.trim();
   if (envPath) return envPath;
-  return join(resolveImcodesHome(), PENDING_FILE);
+  return join(resolveImcodesHome(), PENDING_DIR);
 }
 
-function readAll(filePath: string): Record<string, PendingOrgDispatchAck> {
-  try {
-    if (!existsSync(filePath)) return {};
-    const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
-    return parsed as Record<string, PendingOrgDispatchAck>;
-  } catch {
-    return {};
-  }
+function rowFilePath(dir: string, key: string): string {
+  return join(dir, `${sha256HexSync(key)}.json`);
 }
 
-function writeAllAtomic(filePath: string, data: Record<string, PendingOrgDispatchAck>): void {
-  assertNotRealImcodesPathInTests(filePath, 'org-dispatches-pending-ack');
-  const dir = dirname(filePath);
-  mkdirSync(dir, { recursive: true });
-  const keys = Object.keys(data);
-  if (keys.length > MAX_PENDING_ENTRIES) {
-    const ordered = keys.sort((a, b) => (data[a]?.sentAt ?? 0) - (data[b]?.sentAt ?? 0));
-    for (const oldKey of ordered.slice(0, keys.length - MAX_PENDING_ENTRIES)) {
-      delete data[oldKey];
-    }
-  }
-  const tmpPath = `${filePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
-  writeFileSync(tmpPath, JSON.stringify(data), 'utf8');
-  renameSync(tmpPath, filePath);
+function isEnoent(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' && (err as { code?: string }).code === 'ENOENT');
+}
+
+function isValidPendingEntry(raw: unknown): raw is PendingOrgDispatchAck {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  const r = raw as Record<string, unknown>;
+  return typeof r.rowId === 'string' && r.rowId.trim().length > 0
+    && typeof r.dispatchId === 'string' && r.dispatchId.trim().length > 0
+    && typeof r.targetUnitId === 'string' && r.targetUnitId.trim().length > 0
+    && typeof r.targetSessionKey === 'string' && r.targetSessionKey.trim().length > 0
+    && typeof r.status === 'string';
 }
 
 export function createFileOrgDispatchPendingAckStore(
-  pathResolver: () => string = orgDispatchPendingAckPath,
+  dirResolver: () => string = orgDispatchPendingAckDir,
 ): OrgDispatchPendingAckStore {
   return {
     get(key: string): PendingOrgDispatchAck | null {
-      const filePath = pathResolver();
-      assertNotRealImcodesPathInTests(filePath, 'org-dispatches-pending-ack');
-      const all = readAll(filePath);
-      const hit = all[key];
-      return hit && typeof hit === 'object' ? hit : null;
+      const dir = dirResolver();
+      assertNotRealImcodesPathInTests(dir, 'org-dispatches-pending-ack');
+      const filePath = rowFilePath(dir, key);
+      let rawText: string;
+      try {
+        rawText = readFileSync(filePath, 'utf8');
+      } catch (err) {
+        if (isEnoent(err)) return null;
+        throw err;
+      }
+      const parsed = JSON.parse(rawText) as unknown;
+      if (!isValidPendingEntry(parsed)) {
+        throw new Error(`Invalid pending ACK record at ${filePath}`);
+      }
+      return parsed;
     },
     set(key: string, entry: PendingOrgDispatchAck): void {
-      const filePath = pathResolver();
-      const all = readAll(filePath);
-      all[key] = entry;
-      writeAllAtomic(filePath, all);
+      const dir = dirResolver();
+      assertNotRealImcodesPathInTests(dir, 'org-dispatches-pending-ack');
+      mkdirSync(dir, { recursive: true });
+      const filePath = rowFilePath(dir, key);
+      const tmpPath = `${filePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+      writeFileSync(tmpPath, JSON.stringify(entry), 'utf8');
+      renameSync(tmpPath, filePath);
     },
     delete(key: string): void {
-      const filePath = pathResolver();
-      assertNotRealImcodesPathInTests(filePath, 'org-dispatches-pending-ack');
+      const dir = dirResolver();
+      assertNotRealImcodesPathInTests(dir, 'org-dispatches-pending-ack');
+      const filePath = rowFilePath(dir, key);
       if (!existsSync(filePath)) return;
-      const all = readAll(filePath);
-      if (!(key in all)) return;
-      delete all[key];
-      writeAllAtomic(filePath, all);
+      try {
+        unlinkSync(filePath);
+      } catch (err) {
+        if (!isEnoent(err)) throw err;
+      }
     },
   };
 }

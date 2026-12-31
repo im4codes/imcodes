@@ -1,7 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+
+const execFileAsync = promisify(execFile);
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import {
   ORG_UNIT_KINDS,
@@ -526,9 +530,10 @@ describe('org_units_manage MCP tool', () => {
   it('prevents sending to deleted departments (incl. empty tree), persists pending ACK across restart/>11m, rejects truncated 200 JSON, and keeps caller auth independent on concurrency', async () => {
     const tmpRoot = mkdtempSync(path.join(tmpdir(), 'imcodes-org-pending-'));
     try {
-      const pendingFile = path.join(tmpRoot, 'pending-ack.json');
+      const pendingDir = path.join(tmpRoot, 'pending-ack-dir');
       const ledger = new Map<string, Record<string, unknown>>();
       let failAck = false;
+      let returnEmptyAckDispatch = false;
       let returnTruncated200 = false;
       const fetchImpl = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
         const u = String(url);
@@ -538,6 +543,10 @@ describe('org_units_manage MCP tool', () => {
           return new Response('{"dispatch": {"id": "trunc', { status: 200, headers: { 'Content-Type': 'application/json' } });
         }
         if (method === 'POST' && u.includes('/delivered')) {
+          if (returnEmptyAckDispatch) {
+            returnEmptyAckDispatch = false;
+            return new Response(JSON.stringify({ dispatch: {} }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+          }
           if (failAck) {
             failAck = false;
             return new Response(JSON.stringify({ error: 'down' }), { status: 503, headers: { 'Content-Type': 'application/json' } });
@@ -616,7 +625,7 @@ describe('org_units_manage MCP tool', () => {
       // 2. Durable pending ACK survives fresh store instance (restart) + >11m clock advance + head swap.
       snap = { userId: 'u_owner', serverId: 'srv-test', version: 4, updatedAt: 4, bindings: [], units: [unitCeo, unitEng] };
       failAck = true;
-      const store1 = createFileOrgDispatchPendingAckStore(() => pendingFile);
+      const store1 = createFileOrgDispatchPendingAckStore(() => pendingDir);
       const sentAckFail = await invokeOrgUnitsManage(
         { action: ORG_UNIT_MCP_ACTIONS.DISPATCH_TASK, dispatch: { dispatchId: 'od_restart', targetUnitId: 'u_eng', title: 'Restart ACK' } },
         { ...delOpts, pendingAckStore: store1 },
@@ -629,7 +638,17 @@ describe('org_units_manage MCP tool', () => {
       Date.now = () => realNow() + 11 * 60 * 1_000;
       try {
         snap = { ...snap, version: 5, units: [unitCeo, { ...unitEng, headServerId: 'srv-remote', headSessionKey: 'deck_eng_new' }] };
-        const store2 = createFileOrgDispatchPendingAckStore(() => pendingFile);
+        const store2 = createFileOrgDispatchPendingAckStore(() => pendingDir);
+        // Empty `{}` ACK response must NOT clear pending ACK!
+        returnEmptyAckDispatch = true;
+        const emptyAckRes = await invokeOrgUnitsManage(
+          { action: ORG_UNIT_MCP_ACTIONS.DISPATCH_TASK, dispatch: { dispatchId: 'od_restart', targetUnitId: 'u_eng', title: 'Restart ACK' } },
+          { ...delOpts, pendingAckStore: store2 },
+        );
+        expect(emptyAckRes.deliveryStatus).toBe('ack_failed');
+        expect(localSent).toHaveLength(sendsBeforeRestart);
+        expect(collabSent).toHaveLength(0);
+
         const reAck = await invokeOrgUnitsManage(
           { action: ORG_UNIT_MCP_ACTIONS.DISPATCH_TASK, dispatch: { dispatchId: 'od_restart', targetUnitId: 'u_eng', title: 'Restart ACK' } },
           { ...delOpts, pendingAckStore: store2 },
@@ -719,6 +738,136 @@ describe('org_units_manage MCP tool', () => {
       expect(d1.status).toBe('ok');
       expect(d2.status).toBe('ok');
       expect(dualDeliveries).toBe(1);
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('prevents staggered overlapping create double-delivery, survives two-process pending-ACK writes, and re-reads snapshot after create wait', async () => {
+    const tmpRoot = mkdtempSync(path.join(tmpdir(), 'imcodes-org-r5-'));
+    try {
+      // 1. Two real child processes concurrently writing 30 distinct keys each -> 60/60 preserved.
+      const pendingDir = path.join(tmpRoot, 'pending');
+      const modulePath = path.resolve(process.cwd(), 'src/daemon/org-dispatches-pending-store.ts');
+      const script = (prefix: string) => `
+        import { createFileOrgDispatchPendingAckStore } from ${JSON.stringify(modulePath)};
+        const store = createFileOrgDispatchPendingAckStore(() => process.env.IMCODES_ORG_DISPATCHES_PENDING_DIR);
+        for (let i = 0; i < 30; i++) {
+          const k = ${JSON.stringify(prefix)} + '_' + i;
+          store.set(k, { serverId: 's', rowId: k, dispatchId: k, targetUnitId: 'u', targetSessionKey: 'sess', status: 'delivered', sentAt: Date.now() });
+        }
+      `;
+      const env = { ...process.env, IMCODES_ORG_DISPATCHES_PENDING_DIR: pendingDir };
+      await Promise.all([
+        execFileAsync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script('pA')], { env }),
+        execFileAsync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script('pB')], { env }),
+      ]);
+      const checkStore = createFileOrgDispatchPendingAckStore(() => pendingDir);
+      let found = 0;
+      for (const prefix of ['pA', 'pB']) {
+        for (let i = 0; i < 30; i++) {
+          if (checkStore.get(`${prefix}_${i}`)?.rowId === `${prefix}_${i}`) found += 1;
+        }
+      }
+      expect(found).toBe(60);
+
+      // 2. Staggered overlapping callers: B receives stale reused row AFTER A already delivered & ACKed.
+      const unitCeo = { id: 'u_ceo', userId: 'u_owner', parentId: null, kind: 'group' as const, name: 'CEO', icon: null, sortOrder: 0, headServerId: 'srv-test', headSessionKey: 'deck_ceo', identityContent: '', identityHash: 'h0', createdAt: 1, updatedAt: 1 };
+      const unitEng = { id: 'u_eng', userId: 'u_owner', parentId: 'u_ceo', kind: 'department' as const, name: 'Eng', icon: null, sortOrder: 1, headServerId: 'srv-test', headSessionKey: 'deck_eng', identityContent: '', identityHash: 'h1', createdAt: 1, updatedAt: 1 };
+      const rowState: Record<string, unknown> = {
+        id: 'row_stagger',
+        dispatchId: 'od_stagger',
+        targetUnitId: 'u_eng',
+        targetServerId: 'srv-test',
+        targetSessionKey: 'deck_eng',
+        title: 'Stagger',
+        status: 'dispatched',
+        deliveredAt: null,
+      };
+      let postCount = 0;
+      let releaseBCreate!: () => void;
+      const bCreateGate = new Promise<void>((r) => { releaseBCreate = r; });
+      const staggerFetch = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+        const u = String(url);
+        const method = init?.method ?? 'GET';
+        if (method === 'GET') {
+          return new Response(JSON.stringify({ dispatches: [{ ...rowState }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        if (method === 'POST' && u.includes('/delivered')) {
+          rowState.deliveredAt = 5000;
+          return new Response(JSON.stringify({ dispatch: { ...rowState } }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        postCount += 1;
+        if (postCount === 1) {
+          return new Response(JSON.stringify({ dispatch: { ...rowState, deliveredAt: null }, reused: false }), { status: 201, headers: { 'Content-Type': 'application/json' } });
+        }
+        // Hold B's stale reused response until after A finishes ACK.
+        const staleSnapshot = { ...rowState, deliveredAt: null };
+        await bCreateGate;
+        return new Response(JSON.stringify({ dispatch: staleSnapshot, reused: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }) as unknown as typeof fetch;
+
+      let staggerSends = 0;
+      const memStore = createInMemoryOrgDispatchPendingAckStore();
+      const baseSnap: OrgUnitTreeSnapshot = { userId: 'u_owner', serverId: 'srv-test', version: 1, updatedAt: 1, bindings: [], units: [unitCeo, unitEng] };
+      const callA = invokeOrgUnitsManage(
+        { action: ORG_UNIT_MCP_ACTIONS.DISPATCH_TASK, dispatch: { dispatchId: 'od_stagger', targetUnitId: 'u_eng', title: 'Stagger' } },
+        {
+          endpoint,
+          fetchImpl: staggerFetch,
+          pendingAckStore: memStore,
+          callerSessionName: 'deck_a',
+          resolveLocalOrgUnitsSnapshot: () => baseSnap,
+          deliverLocalMessage: async () => { staggerSends += 1; return { ok: true }; },
+        },
+      );
+      const callB = invokeOrgUnitsManage(
+        { action: ORG_UNIT_MCP_ACTIONS.DISPATCH_TASK, dispatch: { dispatchId: 'od_stagger', targetUnitId: 'u_eng', title: 'Stagger' } },
+        {
+          endpoint,
+          fetchImpl: staggerFetch,
+          pendingAckStore: memStore,
+          callerSessionName: 'deck_b',
+          resolveLocalOrgUnitsSnapshot: () => baseSnap,
+          deliverLocalMessage: async () => { staggerSends += 1; return { ok: true }; },
+        },
+      );
+      const resA = await callA;
+      expect(resA.status).toBe('ok');
+      expect(resA.deliveryStatus).toBe('delivered');
+      releaseBCreate();
+      const resB = await callB;
+      expect(resB.status).toBe('ok');
+      expect(resB.deliveryStatus).toBe('already_delivered');
+      expect(staggerSends).toBe(1);
+
+      // 3. Target department deleted DURING Step 1 create wait -> re-reads snapshot and returns target_missing (0 sends).
+      let liveSnap: OrgUnitTreeSnapshot = { ...baseSnap };
+      let delDuringWaitSends = 0;
+      const waitFetch = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+        if ((init?.method ?? 'GET') === 'POST') {
+          // Mutate snapshot BEFORE create response returns.
+          liveSnap = { ...liveSnap, version: 2, units: [unitCeo] };
+          return new Response(JSON.stringify({
+            dispatch: { id: 'row_wait', dispatchId: 'od_wait', targetUnitId: 'u_eng', targetServerId: 'srv-test', targetSessionKey: 'deck_eng', title: 'Wait', status: 'dispatched', deliveredAt: null },
+            reused: false,
+          }), { status: 201, headers: { 'Content-Type': 'application/json' } });
+        }
+        return new Response(JSON.stringify({ dispatches: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }) as unknown as typeof fetch;
+      const delWaitRes = await invokeOrgUnitsManage(
+        { action: ORG_UNIT_MCP_ACTIONS.DISPATCH_TASK, dispatch: { dispatchId: 'od_wait', targetUnitId: 'u_eng', title: 'Wait' } },
+        {
+          endpoint,
+          fetchImpl: waitFetch,
+          pendingAckStore: createInMemoryOrgDispatchPendingAckStore(),
+          callerSessionName: 'deck_ceo',
+          resolveLocalOrgUnitsSnapshot: () => liveSnap,
+          deliverLocalMessage: async () => { delDuringWaitSends += 1; return { ok: true }; },
+        },
+      );
+      expect(delWaitRes.deliveryStatus).toBe('target_missing');
+      expect(delDuringWaitSends).toBe(0);
     } finally {
       rmSync(tmpRoot, { recursive: true, force: true });
     }
