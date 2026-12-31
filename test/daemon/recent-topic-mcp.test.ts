@@ -108,24 +108,44 @@ describe('recent-topic MCP tools', () => {
     expect(calls[1]?.defaultEndEventId).toBe('ev-a1');
     expect(calls[1]?.defaultEndEventTs).toBe(120);
 
-    // 3) Explicit startEventId NOT in timeline tail: must NOT borrow ev-u1 timestamp 100.
-    await handlers[RECENT_TOPIC_MCP_TOOLS.RECORD]({
+    // 3) Explicit unknown/unverified startEventId must be rejected (even with startEventTs).
+    const rUnknown = await handlers[RECENT_TOPIC_MCP_TOOLS.RECORD]({
       topicKey: 'key-explicit-unknown',
       title: '显式未知起点',
       startEventId: 'different-start',
     });
-    expect(calls[2]?.startEventId).toBe('different-start');
-    expect(calls[2]?.startEventTs).toBeUndefined();
-    expect(calls[2]?.defaultStartEventId).toBeUndefined();
+    expect(rUnknown.status).toBe('error');
+    expect(rUnknown.reason).toBe(MCP_ERROR_REASONS.VALIDATION_FAILED);
+    expect(calls).toHaveLength(2);
 
-    // 4) Explicit startEventId matching ev-a1 in tail: pairs ev-a1's exact timestamp 120.
-    await handlers[RECENT_TOPIC_MCP_TOOLS.RECORD]({
-      topicKey: 'key-explicit-known',
-      title: '显式已知起点',
+    const rUnknownWithTs = await handlers[RECENT_TOPIC_MCP_TOOLS.RECORD]({
+      topicKey: 'key-explicit-unknown-ts',
+      title: '显式未知起点带时间',
+      startEventId: 'different-start',
+      startEventTs: 999,
+    });
+    expect(rUnknownWithTs.status).toBe('error');
+    expect(rUnknownWithTs.reason).toBe(MCP_ERROR_REASONS.VALIDATION_FAILED);
+    expect(calls).toHaveLength(2);
+
+    // 4) Explicit startEventId pointing to assistant.text (ev-a1) must be rejected.
+    const rAssistant = await handlers[RECENT_TOPIC_MCP_TOOLS.RECORD]({
+      topicKey: 'key-explicit-assistant',
+      title: '助手事件不能当起点',
       startEventId: 'ev-a1',
     });
-    expect(calls[3]?.startEventId).toBe('ev-a1');
-    expect(calls[3]?.startEventTs).toBe(120);
+    expect(rAssistant.status).toBe('error');
+    expect(rAssistant.reason).toBe(MCP_ERROR_REASONS.VALIDATION_FAILED);
+    expect(calls).toHaveLength(2);
+
+    // 4b) Explicit startEventId pointing to valid human ev-u1 succeeds and pairs ts 100.
+    await handlers[RECENT_TOPIC_MCP_TOOLS.RECORD]({
+      topicKey: 'key-explicit-known',
+      title: '显式已知人工起点',
+      startEventId: 'ev-u1',
+    });
+    expect(calls[2]?.startEventId).toBe('ev-u1');
+    expect(calls[2]?.startEventTs).toBe(100);
 
     // 5) topicId update: passes only defaultEnd candidate (no startEventId / defaultStartEventId).
     await handlers[RECENT_TOPIC_MCP_TOOLS.RECORD]({
@@ -133,22 +153,22 @@ describe('recent-topic MCP tools', () => {
       summary: '补齐单测并通过',
       status: 'done',
     });
-    expect(calls[4]?.startEventId).toBeUndefined();
-    expect(calls[4]?.startEventTs).toBeUndefined();
-    expect(calls[4]?.defaultStartEventId).toBeUndefined();
-    expect(calls[4]?.endEventId).toBeUndefined();
-    expect(calls[4]?.defaultEndEventId).toBe('ev-a1');
-    expect(calls[4]?.defaultEndEventTs).toBe(120);
+    expect(calls[3]?.startEventId).toBeUndefined();
+    expect(calls[3]?.startEventTs).toBeUndefined();
+    expect(calls[3]?.defaultStartEventId).toBeUndefined();
+    expect(calls[3]?.endEventId).toBeUndefined();
+    expect(calls[3]?.defaultEndEventId).toBe('ev-a1');
+    expect(calls[3]?.defaultEndEventTs).toBe(120);
 
     // 6) Explicit endEventTs-only must NOT emit defaultEndEventId/defaultEndEventTs.
     await handlers[RECENT_TOPIC_MCP_TOOLS.RECORD]({
       topicId: 'rtop_1',
       endEventTs: 999,
     });
-    expect(calls[5]?.endEventId).toBeUndefined();
-    expect(calls[5]?.endEventTs).toBe(999);
-    expect(calls[5]?.defaultEndEventId).toBeUndefined();
-    expect(calls[5]?.defaultEndEventTs).toBeUndefined();
+    expect(calls[4]?.endEventId).toBeUndefined();
+    expect(calls[4]?.endEventTs).toBe(999);
+    expect(calls[4]?.defaultEndEventId).toBeUndefined();
+    expect(calls[4]?.defaultEndEventTs).toBeUndefined();
   });
 
   it('does not synthesize Date.now() defaultEndEventTs on update when timeline tail is empty', async () => {
@@ -316,6 +336,75 @@ describe('recent-topic MCP tools', () => {
     expect(emptyRes.status).toBe('error');
     expect(emptyRes.code).toBe(RECENT_TOPIC_ERRORS.USER_TRIGGER_REQUIRED);
     expect(recordSpy).not.toHaveBeenCalled();
+  });
+
+  it('rejects non-human explicit startEventId/startEventTs (even with ts) and verifies older human start via SQLite lookup', async () => {
+    const calls: Array<Record<string, unknown>> = [];
+    const olderHuman = makeEvent('ev-human-old', 'user.message', 10);
+    const sysEvent = {
+      ...makeEvent('ev-sys', 'user.message', 150),
+      payload: { automation: true, messageOrigin: CHAT_MESSAGE_ORIGINS.SYSTEM, text: 'pair wake' },
+    };
+    const tail = [
+      makeEvent('ev-human-recent', 'user.message', 100),
+      makeEvent('ev-assistant', 'assistant.text', 120),
+      sysEvent,
+    ];
+    const readPreferredSpy = vi.spyOn(timelineStore, 'readByTypesPreferred').mockImplementation(
+      async (_session, types, opts) => {
+        if (types.length === 1 && types[0] === 'user.message' && (opts?.limit ?? 0) >= 500) {
+          return [olderHuman, makeEvent('ev-human-recent', 'user.message', 100), sysEvent];
+        }
+        return tail;
+      },
+    );
+    try {
+      const handlers = createRecentTopicMcpToolHandlers(makeCaller(), {
+        isUserTriggeredTurn: () => true,
+        recordRecentTopic: vi.fn(async (input) => {
+          calls.push(input as unknown as Record<string, unknown>);
+          return { status: 'ok' as const, created: true, topic: { id: 'rtop_ok' } as never };
+        }),
+      });
+
+      // System user.message with explicit timestamp MUST be rejected (cannot bypass lookup).
+      const rSys = await handlers[RECENT_TOPIC_MCP_TOOLS.RECORD]({
+        title: 'bad sys start',
+        startEventId: 'ev-sys',
+        startEventTs: 150,
+      });
+      expect(rSys.status).toBe('error');
+      expect(rSys.reason).toBe(MCP_ERROR_REASONS.VALIDATION_FAILED);
+
+      // Assistant event MUST be rejected.
+      const rAssist = await handlers[RECENT_TOPIC_MCP_TOOLS.RECORD]({
+        title: 'bad assistant start',
+        startEventId: 'ev-assistant',
+        startEventTs: 120,
+      });
+      expect(rAssist.status).toBe('error');
+      expect(rAssist.reason).toBe(MCP_ERROR_REASONS.VALIDATION_FAILED);
+
+      // startEventTs-only pointing to system event MUST be rejected.
+      const rSysTs = await handlers[RECENT_TOPIC_MCP_TOOLS.RECORD]({
+        title: 'bad sys ts',
+        startEventTs: 150,
+      });
+      expect(rSysTs.status).toBe('error');
+      expect(rSysTs.reason).toBe(MCP_ERROR_REASONS.VALIDATION_FAILED);
+
+      // Older human event beyond 40-event tail IS found via bounded SQLite user.message lookup.
+      const rOlder = await handlers[RECENT_TOPIC_MCP_TOOLS.RECORD]({
+        title: 'older human start',
+        startEventId: 'ev-human-old',
+      });
+      expect(rOlder.status).toBe('ok');
+      expect(calls[0]?.startEventId).toBe('ev-human-old');
+      expect(calls[0]?.startEventTs).toBe(10);
+      expect(readPreferredSpy).toHaveBeenCalledWith('deck_cd_brain', ['user.message'], { limit: 500 });
+    } finally {
+      readPreferredSpy.mockRestore();
+    }
   });
 
   it('uses canonical RECENT_TOPICS_API_PATH and serverId query string in HTTP client', async () => {

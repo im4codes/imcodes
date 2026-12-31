@@ -540,13 +540,16 @@ export async function recordRecentTopic(
           const mergedRows = mergeCheck.rows;
 
           const anchors = buildUpdateAnchorFields(existing, input, sameOrigin);
-          const mergedStart = pickEarliestStartAnchor(anchors, mergedRows);
+          const mergedStart = mergedRows.length > 0
+            ? pickEarliestStartAnchor(anchors, [existing, ...mergedRows])
+            : anchors;
           const mergedTurnSum = mergedRows.reduce((sum, r) => sum + Math.max(1, Number(r.turn_count ?? 1)), 0);
           const nextTitle = input.title?.trim() || existing.title;
           const nextSummary = input.summary !== undefined ? input.summary.trim() : existing.summary;
           const nextStatus = input.status ?? existing.status;
-          const nextPinned = (input.pinned !== undefined ? input.pinned : Boolean(existing.pinned))
-            || mergedRows.some((r) => Boolean(r.pinned));
+          const nextPinned = mergedRows.length > 0
+            ? (Boolean(existing.pinned) || Boolean(input.pinned) || mergedRows.some((r) => Boolean(r.pinned)))
+            : (input.pinned !== undefined ? input.pinned : Boolean(existing.pinned));
           const nextArchived = input.archived !== undefined ? input.archived : Boolean(existing.archived);
           const nextServerName = input.serverName !== undefined ? (input.serverName ?? null) : existing.server_name;
           const nextProjectName = input.projectName !== undefined ? (input.projectName ?? null) : existing.project_name;

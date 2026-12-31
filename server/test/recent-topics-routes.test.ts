@@ -983,4 +983,62 @@ describe('recent-topics HTTP routes', () => {
       topicId: t2.id,
     }));
   });
+
+  it('preserves original target earliest start anchor and pinned=true during merge even when request passes later start and pinned=false', async () => {
+    const { db, rows } = makeInMemoryDb();
+    const app = makeApp(db);
+
+    const post = (body: Record<string, unknown>) => app.request(RECENT_TOPICS_API_PATH, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+
+    const target = (await (await post({
+      serverId: 'srv-1',
+      sessionName: 'deck_cd_brain',
+      title: 'Target Earlier Pinned',
+      startEventId: 'ev-100',
+      startEventTs: 100,
+      pinned: true,
+    })).json() as { topic: { id: string } }).topic;
+
+    const source = (await (await post({
+      serverId: 'srv-1',
+      sessionName: 'deck_cd_brain',
+      title: 'Source Later Unpinned',
+      startEventId: 'ev-200',
+      startEventTs: 200,
+      pinned: false,
+    })).json() as { topic: { id: string } }).topic;
+
+    const mergedRes = await post({
+      topicId: target.id,
+      serverId: 'srv-1',
+      sessionName: 'deck_cd_brain',
+      title: 'Merged Target',
+      startEventId: 'ev-300',
+      startEventTs: 300,
+      pinned: false,
+      mergeTopicIds: [source.id],
+    });
+    expect(mergedRes.status).toBe(200);
+    const merged = (await mergedRes.json() as { topic: { startEventId: string; startEventTs: number; pinned: boolean; turnCount: number } }).topic;
+    expect(merged.startEventId).toBe('ev-100');
+    expect(merged.startEventTs).toBe(100);
+    expect(merged.pinned).toBe(true);
+    expect(merged.turnCount).toBe(3);
+    expect(rows.some((r) => r.id === source.id)).toBe(false);
+
+    // Ordinary non-merge update still allows explicitly unpinning.
+    const unpinRes = await post({
+      topicId: target.id,
+      serverId: 'srv-1',
+      sessionName: 'deck_cd_brain',
+      pinned: false,
+    });
+    expect(unpinRes.status).toBe(200);
+    const unpinned = (await unpinRes.json() as { topic: { pinned: boolean } }).topic;
+    expect(unpinned.pinned).toBe(false);
+  });
 });

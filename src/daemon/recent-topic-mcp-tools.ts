@@ -174,6 +174,59 @@ export function createRecentTopicMcpToolHandlers(
   const readTail = deps.readTimelineTail ?? (async (sessionName: string, limit: number) => (
     withProjectionBusyRetry(() => timelineStore.readByTypesPreferred(sessionName, ['user.message', 'assistant.text'], { limit }))
   ));
+  const readUserMessages = deps.readTimelineTail ?? (async (sessionName: string, limit: number) => (
+    withProjectionBusyRetry(() => timelineStore.readByTypesPreferred(sessionName, ['user.message'], { limit }))
+  ));
+
+  const verifyExplicitStartAnchor = async (
+    sessionName: string,
+    tailEvents: readonly TimelineEvent[],
+    explicitStartId?: string,
+    explicitStartTs?: number,
+  ): Promise<{ ok: true; eventId?: string; eventTs?: number } | { ok: false; message: string }> => {
+    const findMatch = (events: readonly TimelineEvent[]): { found: boolean; event?: TimelineEvent } => {
+      for (let i = events.length - 1; i >= 0; i -= 1) {
+        const ev = events[i];
+        if (!ev) continue;
+        if (explicitStartId) {
+          if (ev.eventId === explicitStartId) return { found: true, event: ev };
+        } else if (explicitStartTs !== undefined && ev.ts === explicitStartTs) {
+          if (!ev.hidden && ev.type === 'user.message' && isHumanUserMessage(ev)) {
+            return { found: true, event: ev };
+          }
+        }
+      }
+      return { found: false };
+    };
+
+    let matched = findMatch(tailEvents);
+    if (!matched.found) {
+      try {
+        const wider = await readUserMessages(sessionName, 500);
+        matched = findMatch(wider);
+      } catch {
+        return { ok: false, message: 'startEventId/startEventTs could not be verified as a human user.message' };
+      }
+    }
+    if (!matched.found || !matched.event) {
+      return {
+        ok: false,
+        message: explicitStartId
+          ? 'startEventId could not be verified as a human user.message'
+          : 'startEventTs must match a human user.message',
+      };
+    }
+    const ev = matched.event;
+    if (ev.hidden || ev.type !== 'user.message' || !isHumanUserMessage(ev)) {
+      return { ok: false, message: 'startEventId must refer to a human user.message' };
+    }
+    const verifiedTs = typeof ev.ts === 'number' && Number.isSafeInteger(ev.ts) && ev.ts >= 0 ? ev.ts : undefined;
+    return {
+      ok: true,
+      ...(explicitStartId ? { eventId: explicitStartId } : {}),
+      ...(explicitStartId ? { eventTs: verifiedTs ?? explicitStartTs } : { eventTs: explicitStartTs }),
+    };
+  };
 
   const requireHumanUserTriggeredTurn = async (): Promise<{ allowed: true; preloadedEvents?: TimelineEvent[] } | { allowed: false; error: ToolResult }> => {
     const sessionName = caller.sessionName?.trim() || '';
@@ -245,6 +298,7 @@ export function createRecentTopicMcpToolHandlers(
       const needsTail = Boolean(
         !explicitStartId
         || !explicitEndId
+        || explicitStartTs !== undefined
         || (explicitStartId && explicitStartTs === undefined)
         || (explicitEndId && explicitEndTs === undefined),
       );
@@ -252,11 +306,23 @@ export function createRecentTopicMcpToolHandlers(
         ? await resolveTimelineAnchors(caller.sessionName, readTail, gate.preloadedEvents)
         : { events: [], latestUserEvent: null, latestVisibleEvent: null };
 
+      let verifiedStartId = explicitStartId;
+      let verifiedStartTs = explicitStartTs;
+      if (explicitStartId || explicitStartTs !== undefined) {
+        const check = await verifyExplicitStartAnchor(
+          caller.sessionName!,
+          anchors.events,
+          explicitStartId,
+          explicitStartTs,
+        );
+        if (!check.ok) return validation(check.message);
+        verifiedStartId = check.eventId;
+        verifiedStartTs = check.eventTs;
+      }
+
       const now = Date.now();
       // Only pair timestamps with the exact same eventId; never borrow a different event's timestamp.
-      const resolvedExplicitStartTs = explicitStartId
-        ? (explicitStartTs ?? lookupEventTs(anchors.events, explicitStartId))
-        : explicitStartTs;
+      const resolvedExplicitStartTs = verifiedStartTs;
       const resolvedExplicitEndTs = explicitEndId
         ? (explicitEndTs ?? lookupEventTs(anchors.events, explicitEndId))
         : explicitEndTs;
@@ -270,11 +336,11 @@ export function createRecentTopicMcpToolHandlers(
       // populate start_event_id on INSERT (or when missing) without overwriting an existing start,
       // and updates never synthesize a timestamp without a matching eventId or overwrite with foreign events.
       const startEventId = !hasExistingTarget
-        ? (explicitStartId ?? (explicitStartTs === undefined ? candidateStartId : undefined))
-        : explicitStartId;
+        ? (verifiedStartId ?? (verifiedStartTs === undefined ? candidateStartId : undefined))
+        : verifiedStartId;
       const startEventTs = !hasExistingTarget
-        ? (explicitStartId ? resolvedExplicitStartTs : (explicitStartTs ?? candidateStartTs))
-        : (explicitStartId ? resolvedExplicitStartTs : explicitStartTs);
+        ? (verifiedStartId ? resolvedExplicitStartTs : (verifiedStartTs ?? candidateStartTs))
+        : (verifiedStartId ? resolvedExplicitStartTs : verifiedStartTs);
       const endEventId = !hasExistingTarget
         ? (explicitEndId ?? (explicitEndTs === undefined ? candidateEndId : undefined))
         : explicitEndId;

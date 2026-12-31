@@ -2026,6 +2026,9 @@ async function dispatchHandoffAutoContinuation(opts: {
         suppressTimeline: true,
         consumePendingHandoff: !packMissing,
         requirePendingHandoff: !packMissing,
+        userMessageMetadata: {
+          messageOrigin: CHAT_MESSAGE_ORIGINS.SYSTEM,
+        },
         beforeTyping: () => isStillValid(),
         onTyped: () => {
           timelineEmitter.emit(sessionName, 'user.message', {

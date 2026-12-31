@@ -476,4 +476,49 @@ describe('RecentTopicsPanel & store', () => {
     expect(css).toContain('overflow-x: hidden;');
     expect(css).toContain('overflow-wrap: anywhere;');
   });
+
+  it('recovers from a failing in-flight GET when a push or reconnect invalidation arrived mid-flight, and does not loop on ordinary failure', async () => {
+    let rejectFirst!: (err: unknown) => void;
+    fetchMock
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectFirst = reject; }))
+      .mockResolvedValueOnce({
+        items: [makeTopic({ id: 'rtop_recovered', title: 'Recovered After Failure' })],
+        total: 1,
+        page: 1,
+        pageSize: 30,
+        totalPages: 1,
+        counts: { total: 1, pinned: 0, active: 1 },
+      })
+      .mockRejectedValueOnce(new Error('network down'));
+
+    render(
+      <RecentTopicsPanel
+        authUserId="u1"
+        selectedServerId="srv-1"
+        activeSessionName="deck_cd_brain"
+        visible
+        onJumpTopic={vi.fn()}
+        onQuoteTopic={vi.fn()}
+      />,
+    );
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+
+    // Push + reconnect arrive while GET #1 is in flight.
+    invalidateRecentTopics();
+    notifyRecentTopicsReconnect({ isReconnect: true });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // GET #1 fails -> shared follow-up triggers GET #2 automatically and clears error.
+    rejectFirst(new Error('stale get failed'));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.getByText('Recovered After Failure')).toBeTruthy());
+    expect(screen.queryByTestId('recent-topics-error')).toBeNull();
+
+    // Ordinary failure with NO new invalidation surfaces error and does NOT retry loop.
+    invalidateRecentTopics();
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(screen.getByTestId('recent-topics-error')).toBeTruthy());
+    await new Promise((r) => setTimeout(r, 80));
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
 });

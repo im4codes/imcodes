@@ -371,6 +371,7 @@ export async function refreshRecentTopics(args: RefreshRecentTopicsArgs = {}): P
 
   let promise!: Promise<void>;
   promise = (async () => {
+    let shouldFollowUp = false;
     try {
       const res = await fetchRecentTopics({
         scope,
@@ -381,15 +382,9 @@ export async function refreshRecentTopics(args: RefreshRecentTopicsArgs = {}): P
       if (reqInvalidationEpoch !== invalidationEpoch) {
         // An invalidation occurred while this request was in flight (e.g. while the drawer was closed).
         // Never let the stale snapshot clear dirty or refresh the TTL; reopen (or visible refresh) will refetch.
+        shouldFollowUp = visiblePanelCount > 0 && Boolean(authScopeKey);
         state = { ...state, loading: false };
         emit();
-        if (visiblePanelCount > 0 && authScopeKey) {
-          void refreshRecentTopics({
-            serverId: lastContext.serverId,
-            sessionName: lastContext.sessionName,
-            force: true,
-          });
-        }
         return;
       }
       const nextItems = Array.isArray(res.items) ? res.items : [];
@@ -413,6 +408,14 @@ export async function refreshRecentTopics(args: RefreshRecentTopicsArgs = {}): P
       emit();
     } catch (err) {
       if (reqEpoch !== epoch || reqId !== activeRequestId || queryKey !== activeQueryKey) return;
+      if (reqInvalidationEpoch !== invalidationEpoch) {
+        // A push or reconnect arrived while this failing request was in flight;
+        // defer to the shared follow-up refresh rather than swallowing the invalidation.
+        shouldFollowUp = visiblePanelCount > 0 && Boolean(authScopeKey);
+        state = { ...state, loading: false };
+        emit();
+        return;
+      }
       state = {
         ...state,
         loading: false,
@@ -422,6 +425,20 @@ export async function refreshRecentTopics(args: RefreshRecentTopicsArgs = {}): P
     } finally {
       if (inflight?.requestId === reqId) {
         inflight = null;
+      }
+      if (
+        shouldFollowUp
+        && reqEpoch === epoch
+        && reqId === activeRequestId
+        && queryKey === activeQueryKey
+        && visiblePanelCount > 0
+        && authScopeKey
+      ) {
+        void refreshRecentTopics({
+          serverId: lastContext.serverId,
+          sessionName: lastContext.sessionName,
+          force: true,
+        });
       }
     }
   })();
