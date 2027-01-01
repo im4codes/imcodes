@@ -145,6 +145,7 @@ export class GeminiLiveControlProvider implements LiveControlProvider {
   private connected = false;
   private setupReady = false;
   private suppressCurrentTurn = false;
+  private toolEpoch = 0;
   private pendingCallNames = new Map<string, string>();
   private messageQueue: Promise<void> = Promise.resolve();
   private setupResolver: (() => void) | null = null;
@@ -249,9 +250,16 @@ export class GeminiLiveControlProvider implements LiveControlProvider {
       if (this.events?.onToolCall) {
         this.events.onToolCall({ id, name, args });
       } else if (this.executor) {
+        const callEpoch = this.toolEpoch;
         void this.executor.executeTool(name as never, args)
-          .then((result) => this.sendToolResult(id, result))
-          .catch((err) => this.sendToolResult(id, { ok: false, error: err instanceof Error ? err.message : 'tool_error' }));
+          .then((result) => {
+            if (callEpoch !== this.toolEpoch) return;
+            return this.sendToolResult(id, result);
+          })
+          .catch((err) => {
+            if (callEpoch !== this.toolEpoch) return;
+            return this.sendToolResult(id, { ok: false, error: err instanceof Error ? err.message : 'tool_error' });
+          });
       }
     }
   }
@@ -280,6 +288,7 @@ export class GeminiLiveControlProvider implements LiveControlProvider {
     this.executor = opts.executor;
     this.setupReady = false;
     this.suppressCurrentTurn = false;
+    this.toolEpoch += 1;
     this.pendingCallNames.clear();
     this.messageQueue = Promise.resolve();
     this.events?.onStateChange?.('connecting');
@@ -417,6 +426,7 @@ export class GeminiLiveControlProvider implements LiveControlProvider {
   }
 
   async interrupt(): Promise<void> {
+    this.toolEpoch += 1;
     if (!this.setupReady) return;
     this.pendingCallNames.clear();
     this.suppressCurrentTurn = true;
@@ -432,6 +442,7 @@ export class GeminiLiveControlProvider implements LiveControlProvider {
     this.connected = false;
     this.setupReady = false;
     this.suppressCurrentTurn = false;
+    this.toolEpoch += 1;
     this.pendingCallNames.clear();
     if (this.setupRejecter) {
       const rej = this.setupRejecter;

@@ -469,66 +469,176 @@ describe('Live Control interrupt and emergencyStop safety', () => {
     await provider.disconnect();
   });
 
-  it('LiveControlSessionHub.emergencyStop drops aborted in-flight tool replies for both success and error paths', async () => {
-    const restoreProvider = () => registerLiveControlProvider('openai-realtime', () => new OpenAiRealtimeLiveControlProvider());
-    let capturedEvents: LiveControlProviderEvents | undefined;
-    const sendToolResult = vi.fn(async () => {});
-    const interrupt = vi.fn(async () => {});
-    const disconnect = vi.fn(async () => {});
-    const fakeProvider: LiveControlProvider = {
-      id: 'fake-openai',
-      providerType: 'openai-realtime',
-      connect: async (opts) => {
-        capturedEvents = opts.events;
-        opts.events?.onStateChange?.('connected');
-      },
-      sendAudioChunk: async () => {},
-      sendVisionFrame: async () => {},
-      sendToolResult,
-      interrupt,
-      disconnect,
+  it.each(['emergencyStop', 'interruptSpeech'] as const)(
+    'LiveControlSessionHub.%s cancels active actions and drops aborted in-flight tool replies for both success and error paths',
+    async (action) => {
+      const restoreProvider = () => registerLiveControlProvider('openai-realtime', () => new OpenAiRealtimeLiveControlProvider());
+      let capturedEvents: LiveControlProviderEvents | undefined;
+      const sendToolResult = vi.fn(async () => {});
+      const interrupt = vi.fn(async () => {});
+      const disconnect = vi.fn(async () => {});
+      const fakeProvider: LiveControlProvider = {
+        id: 'fake-openai',
+        providerType: 'openai-realtime',
+        connect: async (opts) => {
+          capturedEvents = opts.events;
+          opts.events?.onStateChange?.('connected');
+        },
+        sendAudioChunk: async () => {},
+        sendVisionFrame: async () => {},
+        sendToolResult,
+        interrupt,
+        disconnect,
+      };
+
+      registerLiveControlProvider('openai-realtime', () => fakeProvider);
+      const hub = new LiveControlSessionHub();
+      try {
+        liveControlFleetRegistry.patchState({
+          activeProfileId: 'prof_openai-realtime',
+          profiles: [baseConfig('openai-realtime', 'wss://example.invalid/v1/realtime')],
+        });
+        await hub.connect('prof_openai-realtime');
+        expect(capturedEvents?.onToolCall).toBeTypeOf('function');
+
+        let resolveToolOk!: (v: { ok: boolean; data: string }) => void;
+        let rejectToolErr!: (e: Error) => void;
+        const toolSpy = vi.spyOn(hub.executor, 'executeTool')
+          .mockImplementationOnce(() => new Promise((res) => { resolveToolOk = res; }))
+          .mockImplementationOnce(() => new Promise((_, rej) => { rejectToolErr = rej; }));
+        const stopActionsSpy = vi.spyOn(hub.executor, 'stopActions').mockResolvedValue(undefined);
+
+        const replySpyOk = vi.fn(async () => {});
+        capturedEvents!.onToolCall!({ id: 'tc_ok', name: 'inspect_screen', args: {}, reply: replySpyOk });
+        capturedEvents!.onToolCall!({ id: 'tc_err', name: 'inspect_screen', args: {} });
+
+        if (action === 'emergencyStop') {
+          await hub.emergencyStop();
+        } else {
+          hub.interruptSpeech();
+        }
+        expect(interrupt).toHaveBeenCalledTimes(1);
+        expect(stopActionsSpy).toHaveBeenCalledTimes(1);
+
+        resolveToolOk({ ok: true, data: 'late' });
+        rejectToolErr(new Error('aborted_by_stop'));
+        await flushMicrotasks();
+
+        expect(replySpyOk).not.toHaveBeenCalled();
+        expect(sendToolResult).not.toHaveBeenCalled();
+
+        // Post-stop/post-interrupt new tool call replies normally.
+        toolSpy.mockResolvedValueOnce({ ok: true, message: 'after_stop' });
+        capturedEvents!.onToolCall!({ id: 'tc_after', name: 'list_machines', args: {} });
+        await flushMicrotasks();
+        expect(sendToolResult).toHaveBeenCalledWith('tc_after', { ok: true, message: 'after_stop' });
+
+        await hub.disconnect();
+      } finally {
+        restoreProvider();
+      }
+    },
+  );
+
+  it('OpenAI Realtime and Gemini Live direct-executor fallback drop aborted tool replies after interrupt()', async () => {
+    // OpenAI Realtime direct executor path: must not clear suppression or send response.create.
+    let oaiWs!: FakeWebSocket;
+    let resolveOaiOk!: (v: { ok: boolean }) => void;
+    let rejectOaiErr!: (e: Error) => void;
+    const oaiExec: LiveControlExecutor = {
+      executeTool: vi.fn()
+        .mockImplementationOnce(() => new Promise((res) => { resolveOaiOk = res; }))
+        .mockImplementationOnce(() => new Promise((_, rej) => { rejectOaiErr = rej; })),
+      stopActions: async () => {},
+      preemptTarget: () => {},
     };
+    const oai = new OpenAiRealtimeLiveControlProvider({
+      createWebSocket: (url, protocols) => {
+        oaiWs = new FakeWebSocket(url, protocols);
+        return oaiWs as unknown as WebSocket;
+      },
+    });
+    const oaiAudio = vi.fn();
+    const oaiConnect = oai.connect({
+      config: baseConfig('openai-realtime', 'wss://example.invalid/v1/realtime'),
+      visionSource: dummyVision,
+      executor: oaiExec,
+      tools: buildLiveControlToolSchemas(),
+      events: { onAudioChunk: oaiAudio },
+    });
+    await flushMicrotasks();
+    oaiWs.emit('message', { data: JSON.stringify({ type: 'session.updated' }) });
+    await oaiConnect;
+    oaiWs.emit('message', {
+      data: JSON.stringify({ type: 'response.function_call_arguments.done', call_id: 'fc_1', name: 'inspect_screen', arguments: '{}' }),
+    });
+    oaiWs.emit('message', {
+      data: JSON.stringify({ type: 'response.function_call_arguments.done', call_id: 'fc_2', name: 'inspect_screen', arguments: '{}' }),
+    });
+    await oai.interrupt();
+    resolveOaiOk({ ok: true });
+    rejectOaiErr(new Error('aborted'));
+    await flushMicrotasks();
+    expect(oaiWs.sent.some((m) => m.type === 'response.create')).toBe(false);
+    expect(oaiWs.sent.some((m) => m.type === 'conversation.item.create')).toBe(false);
+    // Suppression remains intact for late audio arriving after aborted tool settled.
+    oaiWs.emit('message', { data: JSON.stringify({ type: 'response.output_audio.delta', delta: 'TEFURQ==' }) });
+    expect(oaiAudio).not.toHaveBeenCalled();
+    await oai.disconnect();
 
-    registerLiveControlProvider('openai-realtime', () => fakeProvider);
-    const hub = new LiveControlSessionHub();
-    try {
-      liveControlFleetRegistry.patchState({
-        activeProfileId: 'prof_openai-realtime',
-        profiles: [baseConfig('openai-realtime', 'wss://example.invalid/v1/realtime')],
-      });
-      await hub.connect('prof_openai-realtime');
-      expect(capturedEvents?.onToolCall).toBeTypeOf('function');
-
-      let resolveToolOk!: (v: { ok: boolean; data: string }) => void;
-      let rejectToolErr!: (e: Error) => void;
-      const toolSpy = vi.spyOn(hub.executor, 'executeTool')
-        .mockImplementationOnce(() => new Promise((res) => { resolveToolOk = res; }))
-        .mockImplementationOnce(() => new Promise((_, rej) => { rejectToolErr = rej; }));
-      vi.spyOn(hub.executor, 'stopActions').mockResolvedValue(undefined);
-
-      const replySpyOk = vi.fn(async () => {});
-      capturedEvents!.onToolCall!({ id: 'tc_ok', name: 'inspect_screen', args: {}, reply: replySpyOk });
-      capturedEvents!.onToolCall!({ id: 'tc_err', name: 'inspect_screen', args: {} });
-
-      await hub.emergencyStop();
-      expect(interrupt).toHaveBeenCalledTimes(1);
-
-      resolveToolOk({ ok: true, data: 'late' });
-      rejectToolErr(new Error('aborted_by_stop'));
-      await flushMicrotasks();
-
-      expect(replySpyOk).not.toHaveBeenCalled();
-      expect(sendToolResult).not.toHaveBeenCalled();
-
-      // Post-stop new tool call replies normally.
-      toolSpy.mockResolvedValueOnce({ ok: true, message: 'after_stop' });
-      capturedEvents!.onToolCall!({ id: 'tc_after', name: 'list_machines', args: {} });
-      await flushMicrotasks();
-      expect(sendToolResult).toHaveBeenCalledWith('tc_after', { ok: true, message: 'after_stop' });
-
-      await hub.disconnect();
-    } finally {
-      restoreProvider();
-    }
+    // Gemini Live direct executor path: must not clear suppression or send toolResponse.
+    let gemWs!: FakeWebSocket;
+    let resolveGemOk!: (v: { ok: boolean }) => void;
+    let rejectGemErr!: (e: Error) => void;
+    const gemExec: LiveControlExecutor = {
+      executeTool: vi.fn()
+        .mockImplementationOnce(() => new Promise((res) => { resolveGemOk = res; }))
+        .mockImplementationOnce(() => new Promise((_, rej) => { rejectGemErr = rej; })),
+      stopActions: async () => {},
+      preemptTarget: () => {},
+    };
+    const gem = new GeminiLiveControlProvider({
+      createWebSocket: (url) => {
+        gemWs = new FakeWebSocket(url);
+        return gemWs as unknown as WebSocket;
+      },
+    });
+    const gemAudio = vi.fn();
+    const gemConnect = gem.connect({
+      config: baseConfig('gemini-live', 'wss://example.invalid/ws'),
+      visionSource: dummyVision,
+      executor: gemExec,
+      tools: buildLiveControlToolSchemas(),
+      events: { onAudioChunk: gemAudio },
+    });
+    await flushMicrotasks();
+    gemWs.emit('message', { data: JSON.stringify({ setupComplete: {} }) });
+    await gemConnect;
+    gemWs.emit('message', {
+      data: JSON.stringify({
+        toolCall: {
+          functionCalls: [
+            { id: 'gl_1', name: 'inspect_screen', args: {} },
+            { id: 'gl_2', name: 'inspect_screen', args: {} },
+          ],
+        },
+      }),
+    });
+    await flushMicrotasks();
+    await gem.interrupt();
+    resolveGemOk({ ok: true });
+    rejectGemErr(new Error('aborted'));
+    await flushMicrotasks();
+    expect(gemWs.sent.some((m) => 'toolResponse' in m)).toBe(false);
+    gemWs.emit('message', {
+      data: JSON.stringify({
+        serverContent: {
+          modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: 'TEFURQ==' } }] },
+        },
+      }),
+    });
+    await flushMicrotasks();
+    expect(gemAudio).not.toHaveBeenCalled();
+    await gem.disconnect();
   });
 });

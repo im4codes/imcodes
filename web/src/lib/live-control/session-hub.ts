@@ -529,17 +529,21 @@ export class LiveControlSessionHub {
     liveControlFleetRegistry.setHeadphoneFullDuplex(next);
   }
 
-  interruptSpeech(): void {
+  private beginInterrupt(): Promise<void> {
+    this.stopEpoch += 1;
     this.audioIo?.interrupt();
     liveControlFleetRegistry.patchState({ assistantSpeaking: false });
     liveControlBrainBridge.notifyAudioIdle();
     void this.provider?.interrupt?.().catch(() => {});
+    return this.executor.stopActions().catch(() => {});
+  }
+
+  interruptSpeech(): void {
+    void this.beginInterrupt();
   }
 
   async emergencyStop(): Promise<void> {
-    this.stopEpoch += 1;
-    this.interruptSpeech();
-    await this.executor.stopActions();
+    await this.beginInterrupt();
   }
 
   async confirmFleetBroadcast(): Promise<void> {

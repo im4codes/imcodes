@@ -89,6 +89,7 @@ export class OpenAiRealtimeLiveControlProvider implements LiveControlProvider {
   private suppressUntilNewResponse = false;
   private currentResponseId: string | null = null;
   private suppressedResponseIds = new Set<string>();
+  private toolEpoch = 0;
   private readyResolver: (() => void) | null = null;
   private readyRejecter: ((err: Error) => void) | null = null;
 
@@ -210,9 +211,16 @@ export class OpenAiRealtimeLiveControlProvider implements LiveControlProvider {
       if (this.events?.onToolCall) {
         this.events.onToolCall({ id: callId, name, args });
       } else if (this.executor) {
+        const callEpoch = this.toolEpoch;
         void this.executor.executeTool(name as never, args)
-          .then((result) => this.sendToolResult(callId, result))
-          .catch((err) => this.sendToolResult(callId, { ok: false, error: err instanceof Error ? err.message : 'tool_error' }));
+          .then((result) => {
+            if (callEpoch !== this.toolEpoch) return;
+            return this.sendToolResult(callId, result);
+          })
+          .catch((err) => {
+            if (callEpoch !== this.toolEpoch) return;
+            return this.sendToolResult(callId, { ok: false, error: err instanceof Error ? err.message : 'tool_error' });
+          });
       }
       return;
     }
@@ -242,6 +250,7 @@ export class OpenAiRealtimeLiveControlProvider implements LiveControlProvider {
     this.suppressUntilNewResponse = false;
     this.currentResponseId = null;
     this.suppressedResponseIds.clear();
+    this.toolEpoch += 1;
     this.events?.onStateChange?.('connecting');
 
     const { url, hostname } = normalizeEndpoint(opts.config.endpointUrl, opts.config.model);
@@ -377,6 +386,7 @@ export class OpenAiRealtimeLiveControlProvider implements LiveControlProvider {
   }
 
   async interrupt(): Promise<void> {
+    this.toolEpoch += 1;
     if (!this.sessionReady) return;
     this.suppressUntilNewResponse = true;
     if (this.currentResponseId) {
@@ -396,6 +406,7 @@ export class OpenAiRealtimeLiveControlProvider implements LiveControlProvider {
     this.suppressUntilNewResponse = false;
     this.currentResponseId = null;
     this.suppressedResponseIds.clear();
+    this.toolEpoch += 1;
     if (this.readyRejecter) {
       const rej = this.readyRejecter;
       this.readyResolver = null;
