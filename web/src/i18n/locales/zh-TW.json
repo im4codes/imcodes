@@ -8935,7 +8935,7 @@
     "blueprints": {
       "foreignTradeSoho": {
         "title": "外貿 SOHO / 跨境出海",
-        "description": "總經理辦公室 + 海外獲客 + 詢報價跟單立即上崗，單證物流與結匯風控按需開啟。",
+        "description": "董事長辦公室 + 海外獲客 + 詢報價跟單立即上崗，單證物流與結匯風控按需開啟。",
         "starterPrompts": {
           "leadOutreach": "依目標市場與賣點，產出 3 封高回覆率開發信與 WhatsApp 跟進話術。",
           "piQuote": "依出廠價、MOQ、運費與匯率安全墊，核算 FOB/CIF 報價並起草 PI。",
@@ -8943,8 +8943,8 @@
         },
         "nodes": {
           "hq": {
-            "name": "總經理辦公室",
-            "identity": "統籌外貿業務與部門協作，嚴控毛利與履約風險。僅將關鍵決策上報老闆。"
+            "name": "董事長辦公室",
+            "identity": "統籌外貿業務與部門協作，嚴控毛利與履約風險。僅將關鍵決策上報董事長。"
           },
           "outboundSales": {
             "name": "海外獲客與開發信部",
@@ -8962,7 +8962,7 @@
       },
       "ecommerceStore": {
         "title": "跨境 / 國內電商",
-        "description": "總經理辦公室 + 選品視覺 + 投放客服立即上崗，供應鏈備貨與利潤財務按需開啟。",
+        "description": "董事長辦公室 + 選品視覺 + 投放客服立即上崗，供應鏈備貨與利潤財務按需開啟。",
         "starterPrompts": {
           "productPick": "拆解此品類競品負評，整理 3 個差異化賣點與 SEO 標題。",
           "adRoiReview": "依本週曝光、點擊、轉換與退款數據，覆盤投放 ROI 與調整建議。",
@@ -8970,7 +8970,7 @@
         },
         "nodes": {
           "hq": {
-            "name": "總經理辦公室",
+            "name": "董事長辦公室",
             "identity": "統籌電商選品、投放、客服與利潤盤點。嚴控 ROI，上線前要求視覺驗收，並將重大決策與缺失視覺門禁上報。"
           },
           "merchandisingVisuals": {
@@ -8989,7 +8989,7 @@
       },
       "contentMedia": {
         "title": "自媒體 IP 與內容變現",
-        "description": "總經理辦公室 + 熱點選題 + 製作分發立即上崗，私域變現與商務財務按需開啟。",
+        "description": "董事長辦公室 + 熱點選題 + 製作分發立即上崗，私域變現與商務財務按需開啟。",
         "starterPrompts": {
           "weeklyTopics": "追蹤本週熱點並拆解 3 條爆款，產出週選題日曆與鉤子標題。",
           "repurposePost": "將此長文拆為口播腳本、圖文摘要、多平台貼文與置頂留言。",
@@ -8997,7 +8997,7 @@
         },
         "nodes": {
           "hq": {
-            "name": "總經理辦公室",
+            "name": "董事長辦公室",
             "identity": "統籌選題、製作分發與商務變現節奏。確保穩定品質並守住合規底線，發布前落實視覺驗收門禁並提醒缺少的環節或工具。"
           },
           "trendEditorial": {
@@ -9016,7 +9016,7 @@
       },
       "consultingAgency": {
         "title": "顧問 / 設計 / 代理服務工作室",
-        "description": "總經理辦公室 + 客戶提案 + 專案交付立即上崗，回款合約與續約按需開啟。",
+        "description": "董事長辦公室 + 客戶提案 + 專案交付立即上崗，回款合約與續約按需開啟。",
         "starterPrompts": {
           "clientProposal": "依客戶背景整理需求診斷清單，起草客製提案與三檔報價。",
           "deliveryPlan": "為此專案制定里程碑、交付清單與 SOP 品質驗收標準。",
@@ -9024,7 +9024,7 @@
         },
         "nodes": {
           "hq": {
-            "name": "總經理辦公室",
+            "name": "董事長辦公室",
             "identity": "統籌客戶拓展、專案交付與利潤管理。守住範圍邊界並按期履約。"
           },
           "bizdevProposal": {
@@ -9043,7 +9043,7 @@
       },
       "indieSaas": {
         "title": "獨立軟體 / AI 應用 / SaaS",
-        "description": "總經理辦公室 + 產品研發品質審計 + 增長客服立即上崗，雲運維與安全巡檢按需開啟。",
+        "description": "董事長辦公室 + 產品研發品質審計 + 增長客服立即上崗，雲運維與安全巡檢按需開啟。",
         "starterPrompts": {
           "shipFeature": "將需求拆解為任務與驗收清單，實作並執行跨模型獨立審計。",
           "landingPage": "圍繞核心痛點打磨首屏文案、SEO 關鍵字與海外社群貼文。",
@@ -9051,7 +9051,7 @@
         },
         "nodes": {
           "hq": {
-            "name": "總經理辦公室",
+            "name": "董事長辦公室",
             "identity": "統籌產品迭代、增長支援與服務穩定。交付前強制要求獨立審計驗收。"
           },
           "productRdQa": {
@@ -9069,8 +9069,8 @@
         }
       },
       "generalOwner": {
-        "title": "綜合小老闆 / 個人全能總管",
-        "description": "總經理辦公室 + 業務客戶 + 行政財務立即上崗，技術與工具對接按需開啟。",
+        "title": "通用董事長 / 全能集團總管",
+        "description": "董事長辦公室 + 業務客戶 + 行政財務立即上崗，技術與工具對接按需開啟。",
         "starterPrompts": {
           "dailyPriorities": "盤點當前所有待辦與客戶事項，排出今日優先 3 件事。",
           "delegateTask": "把此目標拆成明確任務並分派對應部門附驗收標準。",
@@ -9078,7 +9078,7 @@
         },
         "nodes": {
           "hq": {
-            "name": "總經理辦公室",
+            "name": "董事長辦公室",
             "identity": "統籌業務推進、日常行政與工具支援。清晰派工督辦，要求視覺與發布任務附視覺驗收憑證，缺失門禁主動提醒並上報關鍵事項。"
           },
           "businessClients": {
@@ -9404,7 +9404,7 @@
       "retry": "重試",
       "retryFailed": "重試失敗項（{{count}}）",
       "configureMcp": "設定連線",
-      "askLeadToConfigure": "請總經理協助連線"
+      "askLeadToConfigure": "請董事長辦公室協助連線"
     },
     "status": {
       "installed": "已安裝",
@@ -9447,7 +9447,7 @@
         "summary": "涵蓋腦力激盪、實作規劃、前端設計、端對端測試、SEO 與生命週期郵件。"
       },
       "general_owner": {
-        "title": "通用老闆版",
+        "title": "通用董事長版",
         "summary": "涵蓋日常辦公文件、信件分診、行事曆協調、研究與網頁任務。"
       },
       "blank_custom": {
@@ -9657,7 +9657,7 @@
       "runningTasks": "正在辦的任務（屬於哪個部門 · 誰在做）",
       "filterByDept": "依部門篩選任務",
       "needsDecision": "待我拍板與提醒",
-      "ceoStarters": "總經理辦公室一句話管全公司"
+      "ceoStarters": "董事長辦公室一句話管全集團"
     },
     "filters": {
       "all": "全部",
@@ -9713,7 +9713,7 @@
     },
     "wizard": {
       "headline": "30 秒開辦你的「一人集團」",
-      "subhead": "選一個業務類型、填個公司名，自動搭好總經理辦公室與核心部門。",
+      "subhead": "選一個業務類型、填個公司名，自動搭好董事長辦公室與核心部門。",
       "noAiLoggedInHint": "目前機器暫未登入 AI 帳號。已保留你選中的範本，登入任意 AI 後點擊一鍵開辦即可。",
       "pickIndustry": "選擇業務類型",
       "companyNameLabel": "公司 / 工作室名稱",
@@ -9723,8 +9723,8 @@
       "launchBtn": "一鍵開辦並上崗",
       "launchingTitle": "正在開辦你的部門...",
       "readyTitle": "已就緒 {{ready}}/{{total}} 個部門",
-      "councilReadyBadge": "總經理參謀已配好",
-      "starterPromptsTitle": "馬上對總經理說一句話試試",
+      "councilReadyBadge": "董事長辦公室參謀已配好",
+      "starterPromptsTitle": "馬上對董事長辦公室說一句話試試",
       "optionalMcpHint": "可選連接外部工具：",
       "enterHub": "進入一人集團總控台"
     },

@@ -8935,7 +8935,7 @@
     "blueprints": {
       "foreignTradeSoho": {
         "title": "Foreign Trade SOHO",
-        "description": "CEO Office with Outbound Sales and Sourcing & Quotes active now; Docs, Logistics & FX Risk on demand.",
+        "description": "Chairman's Office with Outbound Sales and Sourcing & Quotes active now; Docs, Logistics & FX Risk on demand.",
         "starterPrompts": {
           "leadOutreach": "Write 3 high-reply cold emails plus WhatsApp follow-ups tailored to our target buyers.",
           "piQuote": "Calculate tiered FOB/CIF pricing with MOQ, freight, and FX buffer, then draft a PI.",
@@ -8943,7 +8943,7 @@
         },
         "nodes": {
           "hq": {
-            "name": "CEO Office",
+            "name": "Chairman's Office",
             "identity": "Oversee foreign trade operations, margins, and fulfillment risk. Delegate execution to department heads and escalate only key trade-offs."
           },
           "outboundSales": {
@@ -8962,7 +8962,7 @@
       },
       "ecommerceStore": {
         "title": "E-Commerce Store",
-        "description": "CEO Office with Merchandising & Visuals and Growth & Support active now; Supply & Profit Finance on demand.",
+        "description": "Chairman's Office with Merchandising & Visuals and Growth & Support active now; Supply & Profit Finance on demand.",
         "starterPrompts": {
           "productPick": "Analyze competitor negative reviews to find 3 product hooks, SEO titles, and hero copy.",
           "adRoiReview": "Review this week’s impressions, CTR, conversion, and refund data to optimize ad ROAS.",
@@ -8970,7 +8970,7 @@
         },
         "nodes": {
           "hq": {
-            "name": "CEO Office",
+            "name": "Chairman's Office",
             "identity": "Coordinate store selection, ads, support, and net profit discipline. Escalate major launches, budget shifts, and any missing visual acceptance gate before assets go live."
           },
           "merchandisingVisuals": {
@@ -8989,7 +8989,7 @@
       },
       "contentMedia": {
         "title": "Content & Media IP",
-        "description": "CEO Office with Trend Radar and Production & Distribution active now; Monetization & Finance on demand.",
+        "description": "Chairman's Office with Trend Radar and Production & Distribution active now; Monetization & Finance on demand.",
         "starterPrompts": {
           "weeklyTopics": "Track this week’s trending topics, dissect 3 hit formats, and propose a weekly calendar with hooks.",
           "repurposePost": "Turn this article into a video script, carousel summary, multi-channel posts, and pinned comment.",
@@ -8997,7 +8997,7 @@
         },
         "nodes": {
           "hq": {
-            "name": "CEO Office",
+            "name": "Chairman's Office",
             "identity": "Coordinate editorial cadence, production quality, and monetization. Protect brand voice, enforce visual acceptance gates before publishing, and flag missing visual checks or tools."
           },
           "trendEditorial": {
@@ -9016,7 +9016,7 @@
       },
       "consultingAgency": {
         "title": "Consulting & Agency Studio",
-        "description": "CEO Office with Client Proposals and Delivery & Knowledge active now; Billing & Renewals on demand.",
+        "description": "Chairman's Office with Client Proposals and Delivery & Knowledge active now; Billing & Renewals on demand.",
         "starterPrompts": {
           "clientProposal": "Prepare a discovery checklist, tailored proposal, and 3-tier pricing sheet for this client.",
           "deliveryPlan": "Build a milestone schedule, deliverable list, and QA SOP for this engagement.",
@@ -9024,7 +9024,7 @@
         },
         "nodes": {
           "hq": {
-            "name": "CEO Office",
+            "name": "Chairman's Office",
             "identity": "Oversee client growth, delivery quality, and margins. Keep scope tight and coordinate specialists on schedule."
           },
           "bizdevProposal": {
@@ -9043,7 +9043,7 @@
       },
       "indieSaas": {
         "title": "Indie Software & SaaS",
-        "description": "CEO Office with Product R&D/QA and Growth & Support active now; Cloud Ops & Security on demand.",
+        "description": "Chairman's Office with Product R&D/QA and Growth & Support active now; Cloud Ops & Security on demand.",
         "starterPrompts": {
           "shipFeature": "Break this feature request into tasks and acceptance criteria, implement it, and run cross-model audit.",
           "landingPage": "Refine landing page hero copy, SEO keywords, and social launch posts around the core pain point.",
@@ -9051,7 +9051,7 @@
         },
         "nodes": {
           "hq": {
-            "name": "CEO Office",
+            "name": "Chairman's Office",
             "identity": "Coordinate product delivery, growth support, and service reliability. Guard scope and require independent audit before ship."
           },
           "productRdQa": {
@@ -9064,13 +9064,13 @@
           },
           "cloudOpsSecurity": {
             "name": "Cloud Ops & Security",
-            "identity": "Monitor alerts, rollbacks, backups, and automated incident triage. Isolate severe issues and notify the owner."
+            "identity": "Monitor alerts, rollbacks, backups, and automated incident triage. Isolate severe issues and notify the Chairman."
           }
         }
       },
       "generalOwner": {
-        "title": "General Small Business",
-        "description": "CEO Office with Business & Clients and Admin & Finance active now; Tools & Automation on demand.",
+        "title": "General Chairman / All-in-One Group",
+        "description": "Chairman's Office with Business & Clients and Admin & Finance active now; Tools & Automation on demand.",
         "starterPrompts": {
           "dailyPriorities": "Review all active tasks and client items, then pick today’s top 3 priorities.",
           "delegateTask": "Split this goal into department tasks with acceptance criteria and dispatch them.",
@@ -9078,7 +9078,7 @@
         },
         "nodes": {
           "hq": {
-            "name": "CEO Office",
+            "name": "Chairman's Office",
             "identity": "Coordinate business execution, admin ops, and tooling support. Delegate clearly, require visual proof on visual/publishing flows, flag missing visual gates, and escalate key decisions."
           },
           "businessClients": {
@@ -9091,7 +9091,7 @@
           },
           "toolsAutomation": {
             "name": "Tools & Automation",
-            "identity": "Connect messaging apps, spreadsheets, and third-party tools with scripts. Embed visual sampling and fail-closed gates into visual/publishing automations, and warn the owner when visual checks or tools are missing."
+            "identity": "Connect messaging apps, spreadsheets, and third-party tools with scripts. Embed visual sampling and fail-closed gates into visual/publishing automations, and warn the Chairman when visual checks or tools are missing."
           }
         }
       },
@@ -9404,7 +9404,7 @@
       "retry": "Retry",
       "retryFailed": "Retry Failed ({{count}})",
       "configureMcp": "Configure Connection",
-      "askLeadToConfigure": "Ask General Manager to Connect"
+      "askLeadToConfigure": "Ask Chairman's Office to Connect"
     },
     "status": {
       "installed": "Installed",
@@ -9447,7 +9447,7 @@
         "summary": "Planning, frontend design, Playwright E2E checks, SEO, copywriting, and lifecycle emails."
       },
       "general_owner": {
-        "title": "General Owner",
+        "title": "General Chairman",
         "summary": "Everyday office docs, inbox triage, calendar coordination, research, and web tasks."
       },
       "blank_custom": {
@@ -9657,7 +9657,7 @@
       "runningTasks": "Active Tasks (Department · Owner)",
       "filterByDept": "Filter tasks by department",
       "needsDecision": "Waiting for My Decision",
-      "ceoStarters": "One-Sentence Commands for CEO Office"
+      "ceoStarters": "One-Sentence Commands for Chairman's Office"
     },
     "filters": {
       "all": "All",
@@ -9713,7 +9713,7 @@
     },
     "wizard": {
       "headline": "Set up your One-Person Group in 30 seconds",
-      "subhead": "Pick your business type and name. We'll assemble CEO Office + core departments automatically.",
+      "subhead": "Pick your business type and name. We'll assemble Chairman's Office + core departments automatically.",
       "noAiLoggedInHint": "No AI account is logged in on this machine yet. Your template choice is saved — log in anytime and click Launch.",
       "pickIndustry": "Choose business type",
       "companyNameLabel": "Company / Studio Name",
@@ -9723,8 +9723,8 @@
       "launchBtn": "Create & Launch",
       "launchingTitle": "Launching your departments...",
       "readyTitle": "Ready {{ready}}/{{total}} departments",
-      "councilReadyBadge": "CEO Advisors Ready",
-      "starterPromptsTitle": "Try asking CEO Office",
+      "councilReadyBadge": "Chairman's Office Advisors Ready",
+      "starterPromptsTitle": "Try asking Chairman's Office",
       "optionalMcpHint": "Optional external tool connections:",
       "enterHub": "Enter OPC 2.0 Hub"
     },

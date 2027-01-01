@@ -280,7 +280,7 @@ export const MCP_TOOL_GROUPS: readonly McpToolGroupDefinition[] = Object.freeze(
   }),
   Object.freeze({
     id: ORG_UNIT_MCP_GROUP,
-    aliases: Object.freeze(['org unit', 'org units', '组织树', '部门', 'OPC', '一人集团', '一人公司', '建部门', '总经理办公室']),
+    aliases: Object.freeze(['org unit', 'org units', '组织树', '部门', 'OPC', '一人集团', '一人公司', '建部门', '董事长办公室', '董办', '董事长', 'Chairman', "Chairman's Office", '总经理办公室']),
     summary: 'Manage recursive org units, inherited identities, bindings, and batch init.',
     tools: Object.freeze([ORG_UNIT_MCP_TOOL]),
   }),

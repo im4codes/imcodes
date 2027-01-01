@@ -8935,7 +8935,7 @@
     "blueprints": {
       "foreignTradeSoho": {
         "title": "Comercio Exterior SOHO",
-        "description": "Dirección general con Ventas B2B y Compras/Cotizaciones activos; Documentación y Riesgo bajo demanda.",
+        "description": "Oficina de Presidencia con Ventas B2B y Compras/Cotizaciones activos; Documentación y Riesgo bajo demanda.",
         "starterPrompts": {
           "leadOutreach": "Redacta 3 correos fríos de alta respuesta y seguimiento por WhatsApp.",
           "piQuote": "Calcula precios FOB/CIF con MOQ, flete y margen cambiario y prepara una PI.",
@@ -8943,7 +8943,7 @@
         },
         "nodes": {
           "hq": {
-            "name": "Dirección General",
+            "name": "Oficina de Presidencia",
             "identity": "Supervisa comercio exterior, márgenes y entregas. Delega y escala solo decisiones clave."
           },
           "outboundSales": {
@@ -8962,7 +8962,7 @@
       },
       "ecommerceStore": {
         "title": "Tienda E-Commerce",
-        "description": "Dirección general con Catálogo/Visuales y Crecimiento/Soporte activos; Finanzas y Stock bajo demanda.",
+        "description": "Oficina de Presidencia con Catálogo/Visuales y Crecimiento/Soporte activos; Finanzas y Stock bajo demanda.",
         "starterPrompts": {
           "productPick": "Analiza reseñas negativas de competidores para 3 ganchos, títulos SEO y portada.",
           "adRoiReview": "Revisa impresiones, CTR, conversión y devoluciones de la semana para optimizar ROAS.",
@@ -8970,7 +8970,7 @@
         },
         "nodes": {
           "hq": {
-            "name": "Dirección General",
+            "name": "Oficina de Presidencia",
             "identity": "Coordina selección, anuncios, soporte y beneficio neto. Escala cambios de presupuesto y exige control visual antes de lanzar piezas; avisa si falta."
           },
           "merchandisingVisuals": {
@@ -8989,7 +8989,7 @@
       },
       "contentMedia": {
         "title": "IP de Contenido y Medios",
-        "description": "Dirección general con Tendencias y Producción/Distribución activos; Monetización bajo demanda.",
+        "description": "Oficina de Presidencia con Tendencias y Producción/Distribución activos; Monetización bajo demanda.",
         "starterPrompts": {
           "weeklyTopics": "Detecta tendencias semanales, analiza 3 formatos virales y arma calendario con ganchos.",
           "repurposePost": "Convierte este artículo en guion de video, resumen visual, posts y comentario fijado.",
@@ -8997,7 +8997,7 @@
         },
         "nodes": {
           "hq": {
-            "name": "Dirección General",
+            "name": "Oficina de Presidencia",
             "identity": "Coordina calendario editorial, calidad y monetización. Protege la marca, exige revisión visual antes de publicar y avisa si faltan controles o herramientas visuales."
           },
           "trendEditorial": {
@@ -9016,7 +9016,7 @@
       },
       "consultingAgency": {
         "title": "Consultoría y Agencia",
-        "description": "Dirección general con Propuestas y Entrega/Conocimiento activos; Contratos y Cobros bajo demanda.",
+        "description": "Oficina de Presidencia con Propuestas y Entrega/Conocimiento activos; Contratos y Cobros bajo demanda.",
         "starterPrompts": {
           "clientProposal": "Prepara diagnóstico, propuesta personalizada y 3 niveles de precio.",
           "deliveryPlan": "Define hitos, entregables y estándares SOP de control de calidad.",
@@ -9024,7 +9024,7 @@
         },
         "nodes": {
           "hq": {
-            "name": "Dirección General",
+            "name": "Oficina de Presidencia",
             "identity": "Supervisa clientes, calidad de entrega y margen. Mantiene alcance bajo control."
           },
           "bizdevProposal": {
@@ -9043,7 +9043,7 @@
       },
       "indieSaas": {
         "title": "Software Indie y SaaS",
-        "description": "Dirección general con Producto/I+D/QA y Crecimiento/Soporte activos; Cloud Ops bajo demanda.",
+        "description": "Oficina de Presidencia con Producto/I+D/QA y Crecimiento/Soporte activos; Cloud Ops bajo demanda.",
         "starterPrompts": {
           "shipFeature": "Divide esta función en tareas con aceptación, impleméntala y audítala.",
           "landingPage": "Mejora el copy de landing, palabras SEO y posts de lanzamiento.",
@@ -9051,7 +9051,7 @@
         },
         "nodes": {
           "hq": {
-            "name": "Dirección General",
+            "name": "Oficina de Presidencia",
             "identity": "Coordina iteración de producto, crecimiento y estabilidad. Exige auditoría independiente."
           },
           "productRdQa": {
@@ -9069,8 +9069,8 @@
         }
       },
       "generalOwner": {
-        "title": "Negocio General",
-        "description": "Dirección general con Clientes y Administración/Finanzas activos; Herramientas bajo demanda.",
+        "title": "Presidencia General / Grupo Todo en Uno",
+        "description": "Oficina de Presidencia con Clientes y Administración/Finanzas activos; Herramientas bajo demanda.",
         "starterPrompts": {
           "dailyPriorities": "Revisa pendientes y clientes, y prioriza las 3 acciones clave de hoy.",
           "delegateTask": "Divide este objetivo en tareas por departamento con criterios claros.",
@@ -9078,7 +9078,7 @@
         },
         "nodes": {
           "hq": {
-            "name": "Dirección General",
+            "name": "Oficina de Presidencia",
             "identity": "Coordina negocio, administración y herramientas. Delega, exige evidencia visual en flujos visuales o de publicación y avisa si faltan controles."
           },
           "businessClients": {
@@ -9404,7 +9404,7 @@
       "retry": "Reintentar",
       "retryFailed": "Reintentar fallidas ({{count}})",
       "configureMcp": "Configurar conexión",
-      "askLeadToConfigure": "Pedir al gerente general que conecte"
+      "askLeadToConfigure": "Pedir a Oficina de Presidencia que conecte"
     },
     "status": {
       "installed": "Instalada",
@@ -9447,7 +9447,7 @@
         "summary": "Ideación, planes, diseño frontend, pruebas Playwright, SEO y correos de ciclo de vida."
       },
       "general_owner": {
-        "title": "Dirección General",
+        "title": "Presidencia General",
         "summary": "Documentos diarios, triaje de correo, agenda, investigación y tareas web."
       },
       "blank_custom": {
@@ -9657,7 +9657,7 @@
       "runningTasks": "Tareas en curso (Departamento · Responsable)",
       "filterByDept": "Filtrar tareas por departamento",
       "needsDecision": "Pendientes de mi decisión",
-      "ceoStarters": "Órdenes rápidas para la Dirección"
+      "ceoStarters": "Órdenes rápidas para Oficina de Presidencia"
     },
     "filters": {
       "all": "Todo",
@@ -9713,7 +9713,7 @@
     },
     "wizard": {
       "headline": "Crea tu Grupo Unipersonal en 30 segundos",
-      "subhead": "Elige tu sector y nombre. Montaremos Dirección y departamentos clave automáticamente.",
+      "subhead": "Elige tu sector y nombre. Montaremos Oficina de Presidencia y departamentos clave automáticamente.",
       "noAiLoggedInHint": "No hay cuentas de IA iniciadas en este equipo. Tu plantilla queda guardada.",
       "pickIndustry": "Elige sector",
       "companyNameLabel": "Nombre de la empresa / estudio",
@@ -9723,8 +9723,8 @@
       "launchBtn": "Crear y lanzar",
       "launchingTitle": "Iniciando departamentos...",
       "readyTitle": "{{ready}}/{{total}} departamentos listos",
-      "councilReadyBadge": "Asesores listos",
-      "starterPromptsTitle": "Prueba una orden para Dirección",
+      "councilReadyBadge": "Asesores de Presidencia listos",
+      "starterPromptsTitle": "Prueba una orden para Oficina de Presidencia",
       "optionalMcpHint": "Conexiones externas opcionales:",
       "enterHub": "Entrar al panel OPC 2.0"
     },

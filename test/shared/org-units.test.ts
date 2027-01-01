@@ -350,7 +350,53 @@ describe('shared/org-units contracts & helpers', () => {
 
     const orgGroup = getMcpToolGroupById('org-units');
     expect(orgGroup?.aliases).toEqual(
-      expect.arrayContaining(['OPC', '一人集团', '一人公司', '建部门', '总经理办公室']),
+      expect.arrayContaining(['OPC', '一人集团', '一人公司', '建部门', '董事长办公室', '董办', '董事长', 'Chairman', "Chairman's Office", '总经理办公室']),
     );
+  });
+
+  it('uses Chairman / Chairman\'s Office terminology across all 7 locales for OPC blueprints, hub, and capabilities', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const expectedHqByLocale: Record<string, string> = {
+      'en': "Chairman's Office",
+      'zh-CN': '董事长办公室',
+      'zh-TW': '董事長辦公室',
+      'ja': '会長室',
+      'ko': '회장실',
+      'es': 'Oficina de Presidencia',
+      'ru': 'Офис председателя',
+    };
+    const opcBlueprints = [
+      'foreignTradeSoho',
+      'ecommerceStore',
+      'contentMedia',
+      'consultingAgency',
+      'indieSaas',
+      'generalOwner',
+    ];
+    const forbidden = /总经理办公室|總經理辦公室|CEO Office|社長室|사장실|Dirección General|Офис директора|老板|老闆|オーナー|오너|\bthe owner\b/i;
+
+    for (const [loc, expectedHq] of Object.entries(expectedHqByLocale)) {
+      const raw = fs.readFileSync(path.resolve(process.cwd(), `web/src/i18n/locales/${loc}.json`), 'utf8');
+      const data = JSON.parse(raw);
+      for (const bp of opcBlueprints) {
+        const blueprint = data.orgUnits.blueprints[bp];
+        expect(blueprint.nodes.hq.name, `${loc}.${bp}.hq.name`).toBe(expectedHq);
+        expect(blueprint.description, `${loc}.${bp}.description`).not.toMatch(forbidden);
+        for (const [nodeKey, node] of Object.entries(blueprint.nodes as Record<string, { identity?: string }>)) {
+          if (node.identity) {
+            expect(node.identity, `${loc}.${bp}.nodes.${nodeKey}.identity`).not.toMatch(forbidden);
+          }
+        }
+      }
+      expect(data.opcHub.sections.ceoStarters, `${loc}.ceoStarters`).not.toMatch(forbidden);
+      expect(data.opcHub.wizard.subhead, `${loc}.wizard.subhead`).not.toMatch(forbidden);
+      expect(data.opcHub.wizard.councilReadyBadge, `${loc}.wizard.councilReadyBadge`).not.toMatch(forbidden);
+      expect(data.opcHub.wizard.starterPromptsTitle, `${loc}.wizard.starterPromptsTitle`).not.toMatch(forbidden);
+      expect(data.opcCapabilities.actions.askLeadToConfigure, `${loc}.askLeadToConfigure`).not.toMatch(forbidden);
+      expect(data.opcCapabilities.blueprints.general_owner.title, `${loc}.general_owner.title`).not.toMatch(forbidden);
+      // Task assignee "Owner" in runningTasks must remain intact.
+      expect(data.opcHub.sections.runningTasks).toBeTruthy();
+    }
   });
 });

@@ -8935,7 +8935,7 @@
     "blueprints": {
       "foreignTradeSoho": {
         "title": "貿易 SOHO / 越境ビジネス",
-        "description": "社長室・海外開拓・調達見積を即時起動、書類物流と為替リスクは必要時に起動。",
+        "description": "会長室・海外開拓・調達見積を即時起動、書類物流と為替リスクは必要時に起動。",
         "starterPrompts": {
           "leadOutreach": "対象市場向けに高返信の英語営業メール 3 通と WhatsApp 追客文を作成して。",
           "piQuote": "仕入値・MOQ・運賃・為替バッファから FOB/CIF 見積と PI を作成して。",
@@ -8943,8 +8943,8 @@
         },
         "nodes": {
           "hq": {
-            "name": "社長室",
-            "identity": "貿易業務・粗利・履行リスクを統括。重要判断のみオーナーへエスカレーション。"
+            "name": "会長室",
+            "identity": "貿易業務・粗利・履行リスクを統括。重要判断のみ会長へエスカレーション。"
           },
           "outboundSales": {
             "name": "海外開拓・営業部",
@@ -8962,7 +8962,7 @@
       },
       "ecommerceStore": {
         "title": "EC・ネットショップ",
-        "description": "社長室・商品視覚・広告CSを即時起動、在庫と利益経理は必要時に起動。",
+        "description": "会長室・商品視覚・広告CSを即時起動、在庫と利益経理は必要時に起動。",
         "starterPrompts": {
           "productPick": "競合の低評価レビューを分析し、差別化ポイント 3 点と SEO タイトルを作成。",
           "adRoiReview": "今週の表示・CTR・転換・返品データから広告 ROAS を振り返り改善案を提示。",
@@ -8970,8 +8970,8 @@
         },
         "nodes": {
           "hq": {
-            "name": "社長室",
-            "identity": "商品選定・広告・CS・純利益を統括し、大型施策や視覚検収ゲートの不足をオーナーへ共有。"
+            "name": "会長室",
+            "identity": "商品選定・広告・CS・純利益を統括し、大型施策や視覚検収ゲートの不足を会長へ共有。"
           },
           "merchandisingVisuals": {
             "name": "商品選定・ビジュアル部",
@@ -8989,7 +8989,7 @@
       },
       "contentMedia": {
         "title": "コンテンツ・IP 運用",
-        "description": "社長室・企画調査・制作配信を即時起動、収益化と経理は必要時に起動。",
+        "description": "会長室・企画調査・制作配信を即時起動、収益化と経理は必要時に起動。",
         "starterPrompts": {
           "weeklyTopics": "今週のトレンドとヒット事例 3 本を分解し、週間企画とフック案を提示。",
           "repurposePost": "長文記事を動画台本・図解要約・各 SNS 投稿・固定コメントに変換。",
@@ -8997,7 +8997,7 @@
         },
         "nodes": {
           "hq": {
-            "name": "社長室",
+            "name": "会長室",
             "identity": "企画・制作・配信・収益化と品質・法令順守を統括。公開前の視覚検収ゲートを徹底し、不足する確認工程やツールを必ず警告。"
           },
           "trendEditorial": {
@@ -9016,7 +9016,7 @@
       },
       "consultingAgency": {
         "title": "コンサル・制作代理スタジオ",
-        "description": "社長室・提案営業・納品ナレッジを即時起動、契約請求と更新は必要時に起動。",
+        "description": "会長室・提案営業・納品ナレッジを即時起動、契約請求と更新は必要時に起動。",
         "starterPrompts": {
           "clientProposal": "課題ヒアリング項目を整理し、提案書と 3 段階見積を作成。",
           "deliveryPlan": "マイルストーン、成果物一覧、SOP 品質基準を策定。",
@@ -9024,7 +9024,7 @@
         },
         "nodes": {
           "hq": {
-            "name": "社長室",
+            "name": "会長室",
             "identity": "顧客開拓・納品品質・利益率を統括し、スコープ逸脱を防止。"
           },
           "bizdevProposal": {
@@ -9043,7 +9043,7 @@
       },
       "indieSaas": {
         "title": "個人開発 / AI アプリ / SaaS",
-        "description": "社長室・開発QA監査・成長CSを即時起動、クラウド運用と安全点検は必要時に起動。",
+        "description": "会長室・開発QA監査・成長CSを即時起動、クラウド運用と安全点検は必要時に起動。",
         "starterPrompts": {
           "shipFeature": "機能要望をタスクと受入基準に分解し、実装後に独立監査を実施。",
           "landingPage": "課題に刺さる LP ファーストビュー・SEO・SNS 告知文を作成。",
@@ -9051,7 +9051,7 @@
         },
         "nodes": {
           "hq": {
-            "name": "社長室",
+            "name": "会長室",
             "identity": "開発・成長・安定運用を統括し、リリース前の独立監査を徹底。"
           },
           "productRdQa": {
@@ -9069,8 +9069,8 @@
         }
       },
       "generalOwner": {
-        "title": "総合スモールビジネス",
-        "description": "社長室・営業顧客・管理経理を即時起動、ツール連携自動化は必要時に起動。",
+        "title": "汎用会長 / オールインワングループ",
+        "description": "会長室・営業顧客・管理経理を即時起動、ツール連携自動化は必要時に起動。",
         "starterPrompts": {
           "dailyPriorities": "進行中タスクと顧客案件を整理し、今日の最優先 3 件を提案。",
           "delegateTask": "目標を部門別タスクと受入基準に分解して割り当て。",
@@ -9078,7 +9078,7 @@
         },
         "nodes": {
           "hq": {
-            "name": "社長室",
+            "name": "会長室",
             "identity": "業務・管理・ツール支援を統括。視覚・公開タスクには視覚証跡を求め、不足するゲートを必ず共有。"
           },
           "businessClients": {
@@ -9404,7 +9404,7 @@
       "retry": "再試行",
       "retryFailed": "失敗分を再試行（{{count}}）",
       "configureMcp": "接続を設定",
-      "askLeadToConfigure": "総支配人に接続を依頼"
+      "askLeadToConfigure": "会長室に接続を依頼"
     },
     "status": {
       "installed": "導入済み",
@@ -9447,7 +9447,7 @@
         "summary": "企画・計画、フロントエンド設計、Playwright 検証、SEO、メール施策に対応。"
       },
       "general_owner": {
-        "title": "汎用オーナー",
+        "title": "汎用会長版",
         "summary": "日常の書類作成、メール仕分け、予定調整、リサーチ、Web 操作に対応。"
       },
       "blank_custom": {
@@ -9657,7 +9657,7 @@
       "runningTasks": "進行中のタスク（部門 · 担当）",
       "filterByDept": "部門で絞り込み",
       "needsDecision": "判断待ち・通知",
-      "ceoStarters": "社長室への一言コマンド"
+      "ceoStarters": "会長室への一言コマンド"
     },
     "filters": {
       "all": "すべて",
@@ -9713,7 +9713,7 @@
     },
     "wizard": {
       "headline": "30 秒で「一人グループ」を立ち上げ",
-      "subhead": "業種と会社名を選ぶだけで社長室と主要部門を自動編成します。",
+      "subhead": "業種と会社名を選ぶだけで会長室と主要部門を自動編成します。",
       "noAiLoggedInHint": "このマシンにログイン済みの AI がまだありません。選択したテンプレートは保持されます。",
       "pickIndustry": "業種を選択",
       "companyNameLabel": "会社・スタジオ名",
@@ -9723,8 +9723,8 @@
       "launchBtn": "作成して稼働",
       "launchingTitle": "部門を立ち上げ中...",
       "readyTitle": "{{ready}}/{{total}} 部門が準備完了",
-      "councilReadyBadge": "社長室参謀を設定済",
-      "starterPromptsTitle": "社長室に一言試してみましょう",
+      "councilReadyBadge": "会長室参謀を設定済",
+      "starterPromptsTitle": "会長室に一言試してみましょう",
       "optionalMcpHint": "任意の外部ツール連携：",
       "enterHub": "OPC 2.0 ハブへ"
     },
