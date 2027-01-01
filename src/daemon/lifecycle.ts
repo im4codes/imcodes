@@ -38,7 +38,8 @@ import { ServerLink, setServerLinkDisconnectSecurityHandler, setServerLinkReconn
 import { DaemonRemoteDesktop } from './remote-desktop-daemon.js';
 import { closeDaemonRemoteDesktop, refreshDaemonRemoteDesktop, setDaemonRemoteDesktop } from './remote-desktop-registry.js';
 import { handleWebCommand, handoffSessionConversation, getSessionHandoffStopGeneration, isSessionResetTokenCurrent, closeDaemonPortForwards, pushSessionModelProjection, setRouterContext, refreshCodexQuotaMetadata, refreshClaudeSdkSubQuotaMetadata, refreshAgyQuotaMetadataForSessions, refreshGrokQuotaMetadataForSessions, refreshMuseQuotaMetadataForSessions, type WatchdogHandoffOutcome } from './command-handler.js';
-import { buildAgyWatchdogHandoffNote } from './agy-watchdog-handoff-hint.js';
+import { buildAgyWatchdogHandoffNote, formatRecentToolCallsForHandoff } from './agy-watchdog-handoff-hint.js';
+import { transportQueueSnapshotToPayload } from '../../shared/transport-queue-wire.js';
 import { getActiveServerLink } from './active-server-link.js';
 import { COLLAB_WS_MSG } from '../../shared/cross-server-collab.js';
 import { QUICK_COLLAB_WS_MSG } from '../../shared/quick-collab-agents.js';
@@ -3335,7 +3336,9 @@ function startHealthPoller(): void {
  * and idempotent: a live runtime rehydrates and drains when idle; a missing
  * runtime is launched once and its normal restore path performs the drain.
  */
-async function reconcileDurableTransportQueues(): Promise<void> {
+const MAX_PRUNE_BROADCAST_SESSIONS_PER_SWEEP = 50;
+
+export async function reconcileDurableTransportQueues(): Promise<void> {
   if (transportQueueSweepInFlight) return transportQueueSweepInFlight;
   const run = (async () => {
     // Restore-backoff entries of sessions deleted in the meantime must not linger.
@@ -3348,6 +3351,21 @@ async function reconcileDurableTransportQueues(): Promise<void> {
         { prunedCount: pruned.prunedCount, sessions: pruned.sessions },
         'transport queue expired terminal rows pruned',
       );
+      const seenSessions = new Set<string>();
+      for (const sessionName of pruned.sessions) {
+        if (seenSessions.has(sessionName)) continue;
+        seenSessions.add(sessionName);
+        if (seenSessions.size > MAX_PRUNE_BROADCAST_SESSIONS_PER_SWEEP) break;
+        const runtime = getTransportRuntime(sessionName);
+        const snapshot = store.readSnapshotSafely(sessionName, 'prune_expired_terminal');
+        const liveState = (runtime?.pendingCount ?? 0) > 0
+          ? 'queued'
+          : (runtime?.sending ? 'running' : (getSession(sessionName)?.state === 'running' ? 'running' : 'idle'));
+        timelineEmitter.emit(sessionName, 'session.state', {
+          state: liveState,
+          ...transportQueueSnapshotToPayload(snapshot),
+        }, { source: 'daemon', confidence: 'high' });
+      }
     }
     if (stale.length > 0) {
       const bySender = new Map<string, Array<{ sessionName: string; createdAt: number; firstLine: string }>>();
@@ -3884,10 +3902,22 @@ export async function recoverAgyStalledSession(
         },
         'agy watchdog handing off stalled active turn to a fresh session with forced auto-continuation',
       );
+      let recentToolEvents = timelineEmitter.getRecentToolCallEvents(s.name, 5);
+      if (recentToolEvents.length === 0) {
+        try {
+          const fallbackEvents = await timelineStore.readByTypesPreferred(s.name, ['tool.call'], { limit: 5 });
+          if (Array.isArray(fallbackEvents)) {
+            recentToolEvents = fallbackEvents;
+          }
+        } catch {
+          // Never block watchdog recovery when the SQLite projection is busy or unavailable.
+        }
+      }
       const handoffNote = buildAgyWatchdogHandoffNote({
         minutes,
         streamTimeoutCount,
         retryableErrorCount,
+        recentToolCalls: formatRecentToolCallsForHandoff(recentToolEvents),
       });
       let handoffOutcome: WatchdogHandoffOutcome | undefined;
       try {

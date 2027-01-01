@@ -38,6 +38,7 @@ import { attachMemoryShortRefs } from '../context/memory-recall-refs.js';
 import {
   buildFilePathReportingPrompt,
   buildTransportImcodesIdentityPrompt,
+  LARGE_MEDIA_INSPECTION_GUIDANCE,
   REAL_DEVICE_TESTING_SYSTEM_GUIDANCE,
 } from '../../shared/transport-runtime-prompts.js';
 import { CAPABILITY_AI_SYSTEM_INSTRUCTIONS } from '../../shared/capability-management.js';
@@ -1013,6 +1014,9 @@ export function compileAgentContextArtifact(input: TransportRuntimeAssemblyInput
   const realDeviceTestingGuidance = input.suppressMcpMemorySearchGuidance
     ? undefined
     : REAL_DEVICE_TESTING_SYSTEM_GUIDANCE;
+  const largeMediaInspectionGuidance = input.suppressMcpMemorySearchGuidance
+    ? undefined
+    : LARGE_MEDIA_INSPECTION_GUIDANCE;
   // Any session can audit, implement or orchestrate an audit, and audit messages
   // reference this contract by id only -- so its body belongs to the stable
   // system prompt of every managed session, never to a message.
@@ -1109,6 +1113,7 @@ export function compileAgentContextArtifact(input: TransportRuntimeAssemblyInput
     identityPart,
     filePathReportingGuidance,
     realDeviceTestingGuidance,
+    largeMediaInspectionGuidance,
     auditConvergenceContract,
     taskPairContract,
     quickCollabContract,

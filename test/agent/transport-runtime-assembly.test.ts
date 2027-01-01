@@ -11,7 +11,10 @@ import { CAPABILITY_AI_SYSTEM_INSTRUCTIONS } from '../../shared/capability-manag
 import { MCP_TOOL_DISCOVERY_REFRESH_INSTRUCTIONS } from '../../shared/mcp-tool-discovery.js';
 import { TRANSPORT_SESSION_AGENT_TYPES } from '../../shared/agent-types.js';
 import { SUPERVISION_CONTRACT_IDS } from '../../shared/supervision-config.js';
-import { REAL_DEVICE_TESTING_SYSTEM_GUIDANCE } from '../../shared/transport-runtime-prompts.js';
+import {
+  LARGE_MEDIA_INSPECTION_GUIDANCE,
+  REAL_DEVICE_TESTING_SYSTEM_GUIDANCE,
+} from '../../shared/transport-runtime-prompts.js';
 import { VERIFICATION_MACHINE_MCP_TOOLS } from '../../shared/verification-machine.js';
 import { ALIAS_MCP_TOOLS } from '../../shared/alias-types.js';
 import { MEMORY_MCP_TOOL_NAMES } from '../../shared/memory-mcp-contracts.js';
@@ -1240,6 +1243,8 @@ describe('buildProviderContextPayload', () => {
       expect(systemText).toContain('imcodes send');
       expect(systemText).toContain('[display name](/absolute/full/path)');
       expect(systemText).toContain(REAL_DEVICE_TESTING_SYSTEM_GUIDANCE);
+      expect(systemText).toContain(LARGE_MEDIA_INSPECTION_GUIDANCE);
+      expect(systemText.split(LARGE_MEDIA_INSPECTION_GUIDANCE)).toHaveLength(2);
       expect(systemText).toContain(SSH_TARGET_ROUTING_GUIDANCE);
       expect(systemText.split(SSH_TARGET_ROUTING_GUIDANCE)).toHaveLength(2);
       expect(systemText).toContain('perform it before audit');

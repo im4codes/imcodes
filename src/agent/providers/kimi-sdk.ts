@@ -440,6 +440,7 @@ interface KimiSdkSessionState {
   agyTurnOutputTokens?: number;
   agyTurnOutputComplete?: boolean;
   agyNativeUsedInTurn?: boolean;
+  agyAuthoritativeLiveUsedTokens?: number;
   agyCompactedInTurn?: boolean;
   agyCompactedOverlapGeneration?: number;
   agyContextUsage?: AgyContextUsage;
@@ -3290,6 +3291,7 @@ export class KimiSdkProvider implements TransportProvider {
     if (isAgyCompactionTranscriptRow(row)) {
       state.agyLatestStepUsage = undefined;
       state.agyNativeUsedInTurn = undefined;
+      state.agyAuthoritativeLiveUsedTokens = undefined;
       state.agyCompactedInTurn = true;
       state.agyCompactedOverlapGeneration = state.promptInFlight ? state.turnGeneration : undefined;
       (state.agyContextUsage ??= new AgyContextUsage()).resetToSummary(countTokensFallback(row.content ?? ''));
@@ -3525,6 +3527,25 @@ export class KimiSdkProvider implements TransportProvider {
     if (this.id !== AGY_SDK_PROVIDER_ID) return;
     const usage = new AgyContextUsage().normalize(u);
     if (Object.keys(usage).length === 0) return;
+    const used = typeof usage.input_tokens === 'number' && Number.isFinite(usage.input_tokens)
+      ? usage.input_tokens
+      : undefined;
+    const rawUsed = typeof u.used === 'number' && Number.isFinite(u.used) ? u.used : undefined;
+    const priorPositive = Math.max(
+      state.agyAuthoritativeLiveUsedTokens ?? 0,
+      typeof state.lastTurnUsage?.input_tokens === 'number' && Number.isFinite(state.lastTurnUsage.input_tokens)
+        ? state.lastTurnUsage.input_tokens
+        : 0,
+    );
+    if (
+      priorPositive > 0
+      && ((used !== undefined && used <= 0) || (used === undefined && rawUsed !== undefined && rawUsed <= 0))
+    ) {
+      return;
+    }
+    if (used !== undefined && used > 0) {
+      state.agyAuthoritativeLiveUsedTokens = Math.max(state.agyAuthoritativeLiveUsedTokens ?? 0, used);
+    }
     for (const cb of this.usageCallbacks) cb(routeId, {
       messageId: state.currentMessageId ?? undefined,
       finalized: false,
@@ -3877,6 +3898,7 @@ export class KimiSdkProvider implements TransportProvider {
     state.agyTurnOutputTokens = undefined;
     state.agyTurnOutputComplete = undefined;
     state.agyNativeUsedInTurn = undefined;
+    state.agyAuthoritativeLiveUsedTokens = undefined;
     state.agyCompactedInTurn = undefined;
     state.agyCompactedOverlapGeneration = undefined;
     state.agyCompactControl = undefined;
@@ -6380,6 +6402,7 @@ export class KimiSdkProvider implements TransportProvider {
     state.agyTurnOutputTokens = undefined;
     state.agyTurnOutputComplete = undefined;
     state.agyNativeUsedInTurn = undefined;
+    state.agyAuthoritativeLiveUsedTokens = undefined;
     state.agyCompactedInTurn = undefined;
     state.agyCompactedOverlapGeneration = undefined;
     state.agyCompactControl = undefined;
@@ -6811,6 +6834,7 @@ export class KimiSdkProvider implements TransportProvider {
     state.agyTurnOutputTokens = undefined;
     state.agyTurnOutputComplete = undefined;
     state.agyNativeUsedInTurn = undefined;
+    state.agyAuthoritativeLiveUsedTokens = undefined;
     state.agyCompactedInTurn = undefined;
     state.agyCompactedOverlapGeneration = undefined;
     state.agyCompactControl = undefined;

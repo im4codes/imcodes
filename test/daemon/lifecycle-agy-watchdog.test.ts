@@ -22,6 +22,8 @@ import { DAEMON_USER_NOTICE_CODE } from '../../shared/daemon-user-notices.js';
 
 const runtimeRef = vi.hoisted(() => ({ current: undefined as TransportSessionRuntime | undefined }));
 const timelineEmitMock = vi.hoisted(() => vi.fn());
+const getRecentToolCallEventsMock = vi.hoisted(() => vi.fn<() => any[]>(() => []));
+const readByTypesPreferredMock = vi.hoisted(() => vi.fn<() => Promise<any[]>>(async () => []));
 const sessionRecordsRef = vi.hoisted(() => new Map<string, any>());
 const handoffSessionConversationMock = vi.hoisted(() => vi.fn());
 const stopGenRef = vi.hoisted(() => ({ value: 0 }));
@@ -29,7 +31,7 @@ const resetTokenRef = vi.hoisted(() => ({ value: 1 }));
 
 vi.mock('../../src/daemon/timeline-store.js', () => ({
   timelineStore: {
-    readByTypesPreferred: vi.fn(),
+    readByTypesPreferred: readByTypesPreferredMock,
     append: vi.fn(),
     cleanup: vi.fn(),
     truncateAll: vi.fn(),
@@ -41,6 +43,7 @@ vi.mock('../../src/daemon/timeline-emitter.js', () => ({
   timelineEmitter: {
     emit: timelineEmitMock,
     forgetSession: vi.fn(),
+    getRecentToolCallEvents: getRecentToolCallEventsMock,
   },
 }));
 
@@ -68,6 +71,7 @@ vi.mock('../../src/daemon/command-handler.js', async (importOriginal) => ({
 }));
 
 const {
+  reconcileDurableTransportQueues,
   recoverAgyStalledSession,
   resetAgyWatchdogStateForTests,
   runSessionWatchdogRecoverySweep,
@@ -1688,5 +1692,114 @@ describe('agy stale active-turn watchdog', () => {
     // After cooldown, transitions continuation -> relaunch and rebuilds cleanly!
     expect(await recoverAgyStalledSession({ name: config.sessionKey, agentType: 'agy-sdk' }, t0 + 60_000)).toBe(true);
     expect(handoffSessionConversationMock).toHaveBeenCalledTimes(8);
+  });
+
+  it('passes unredacted recent tool calls (ring-buffer first, SQLite fallback) into watchdog handoffNote without logging raw paths to daemon.log', async () => {
+    resetAgyWatchdogStateForTests();
+    handoffSessionConversationMock.mockClear();
+    getRecentToolCallEventsMock.mockReset();
+    readByTypesPreferredMock.mockReset();
+    const { default: logger } = await import('../../src/util/logger.js');
+    const warnSpy = vi.spyOn(logger, 'warn');
+
+    const secretPath = '/home/k/private-video/raw-capture-2027.mp4';
+    const baseRec = {
+      name: SESSION,
+      projectName: 'agy-watchdog',
+      role: 'brain',
+      agentType: 'agy-sdk',
+      runtimeType: 'transport',
+      projectDir: '/tmp/agy-watchdog',
+      state: 'running',
+      restarts: 0,
+      restartTimestamps: [],
+      sessionInstanceId: 'inst-tools-1',
+      createdAt: 1_000,
+      updatedAt: 1_000,
+    };
+    const makeStalled = (gen: string) => ({
+      sending: true,
+      pendingCount: 0,
+      getDiagnosticSnapshot: () => ({
+        pendingCount: 0,
+        sending: true,
+        activityGeneration: gen,
+        pendingVersion: 1,
+        activeToolCount: 0,
+        backgroundWorkCount: 0,
+        lastActivityAgeMs: 13 * 60_000,
+        lastProviderOutputAgeMs: 13 * 60_000,
+        providerOutputSilenceMs: 13 * 60_000,
+        streamTimeoutCount: 2,
+        retryableErrorCount: 0,
+      }),
+    });
+
+    sessionRecordsRef.set(SESSION, baseRec);
+    handoffSessionConversationMock.mockImplementation(async (_r, _l, _t, opts) => {
+      opts?.onOutcome?.({ status: 'completed' });
+    });
+
+    // 1. Ring buffer hit -> does not query SQLite fallback; raw path stays in handoffNote and NEVER in logger.warn.
+    getRecentToolCallEventsMock.mockReturnValueOnce([
+      { sessionId: SESSION, type: 'tool.call', epoch: 1, seq: 1, ts: 1, eventId: 'tc1', source: 'daemon', confidence: 'high', payload: { tool: 'read_file', input: { Path: secretPath, VideoOptions: { StartTime: 0, EndTime: 60000 } } } },
+    ]);
+    runtimeRef.current = makeStalled('gen-ring-1') as unknown as TransportSessionRuntime;
+    warnSpy.mockClear();
+    expect(await recoverAgyStalledSession({ name: SESSION, agentType: 'agy-sdk' }, 1_000_000)).toBe(true);
+    expect(readByTypesPreferredMock).not.toHaveBeenCalled();
+    const ringNote = String(handoffSessionConversationMock.mock.calls.at(-1)?.[3]?.handoffNote ?? '');
+    expect(ringNote).toContain(secretPath);
+    expect(ringNote).toContain('VideoOptions={"StartTime":0,"EndTime":60000}');
+    for (const call of warnSpy.mock.calls) {
+      expect(JSON.stringify(call)).not.toContain(secretPath);
+      expect(JSON.stringify(call)).not.toContain('Recent tool calls immediately before the stall');
+    }
+
+    // 2. Empty ring buffer -> falls back to SQLite readByTypesPreferred.
+    resetAgyWatchdogStateForTests();
+    getRecentToolCallEventsMock.mockReturnValueOnce([]);
+    readByTypesPreferredMock.mockResolvedValueOnce([
+      { sessionId: SESSION, type: 'tool.call', epoch: 1, seq: 2, ts: 2, eventId: 'tc2', source: 'daemon', confidence: 'high', payload: { tool: 'run_command', input: { CommandLine: 'npm test -- --run' } } },
+    ]);
+    runtimeRef.current = makeStalled('gen-sqlite-1') as unknown as TransportSessionRuntime;
+    expect(await recoverAgyStalledSession({ name: SESSION, agentType: 'agy-sdk' }, 2_000_000)).toBe(true);
+    expect(readByTypesPreferredMock).toHaveBeenCalledWith(SESSION, ['tool.call'], { limit: 5 });
+    const sqliteNote = String(handoffSessionConversationMock.mock.calls.at(-1)?.[3]?.handoffNote ?? '');
+    expect(sqliteNote).toContain('run_command: CommandLine=npm test -- --run');
+    warnSpy.mockRestore();
+  });
+
+  it('reconcileDurableTransportQueues emits refreshed session.state snapshots preserving live state and capping broadcasts at 50 sessions per sweep', async () => {
+    const { getTransportQueueStore } = await import('../../src/daemon/transport-queue-store.js');
+    resetTransportQueueStoreForTests();
+    timelineEmitMock.mockClear();
+
+    const store = getTransportQueueStore();
+    const oldTs = Date.now() - 25 * 60 * 60 * 1000;
+    const db = (store as any).db;
+    for (let i = 0; i < 55; i += 1) {
+      const name = `deck_prune_bcast_${i}_brain`;
+      store.enqueue({ sessionName: name, clientMessageId: `old-${i}`, text: `old-${i}`, now: oldTs - 10 });
+      db.prepare('UPDATE queue_entries SET status = ?, updated_at = ? WHERE session_name = ? AND client_message_id = ?')
+        .run('failed', oldTs, name, `old-${i}`);
+      sessionRecordsRef.set(name, { name, state: i === 0 ? 'running' : 'idle', runtimeType: 'transport' });
+    }
+    runtimeRef.current = undefined;
+
+    await reconcileDurableTransportQueues();
+    const emitted = timelineEmitMock.mock.calls.filter((c) => c[1] === 'session.state');
+    expect(emitted).toHaveLength(50);
+    expect(emitted[0]?.[0]).toBe('deck_prune_bcast_0_brain');
+    expect(emitted[0]?.[2]).toMatchObject({
+      state: 'running',
+      failedMessageEntries: [],
+    });
+    expect(typeof emitted[0]?.[2]?.pendingMessageVersion).toBe('number');
+    expect(emitted[1]?.[2]).toMatchObject({
+      state: 'idle',
+      failedMessageEntries: [],
+    });
+    resetTransportQueueStoreForTests();
   });
 });

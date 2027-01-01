@@ -2453,6 +2453,62 @@ export class TransportQueueStore {
     }
   }
 
+  /**
+   * Delete terminal failed/expired/capacity_evicted/cancelled rows (and any
+   * orphaned private material) for a single session without touching live
+   * `queued` or `handoff_inflight` entries. Bumps `pending_message_version`
+   * only when at least one row was deleted.
+   */
+  clearTerminalFailedEntries(
+    sessionNameInput: string,
+    now = Date.now(),
+  ): { clearedCount: number; snapshot: QueueSnapshot } {
+    const sessionName = normalizeSessionName(sessionNameInput);
+    const statuses = [...FAILED_QUEUE_ENTRY_STATUSES];
+    const placeholders = statuses.map(() => '?').join(', ');
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const rows = this.db.prepare(`
+        SELECT client_message_id AS clientMessageId
+        FROM queue_entries
+        WHERE session_name = ? AND status IN (${placeholders})
+      `).all(sessionName, ...statuses) as unknown as Array<{ clientMessageId?: unknown }>;
+      const deletedIds = rows
+        .map((row) => readString(row.clientMessageId))
+        .filter((id): id is string => Boolean(id));
+      if (deletedIds.length === 0) {
+        this.db.exec('COMMIT');
+        return {
+          clearedCount: 0,
+          snapshot: this.readSnapshot(sessionName, 'clear_terminal_failed_noop'),
+        };
+      }
+      const deleted = this.db.prepare(`
+        DELETE FROM queue_entries
+        WHERE session_name = ? AND status IN (${placeholders})
+      `).run(sessionName, ...statuses);
+      this.db.prepare(`
+        DELETE FROM queue_private_material
+        WHERE session_name = ? AND client_message_id NOT IN (
+          SELECT client_message_id FROM queue_entries WHERE session_name = ?
+        )
+      `).run(sessionName, sessionName);
+      const clearedCount = Number(deleted.changes ?? 0);
+      const version = clearedCount > 0 ? this.bumpVersion(sessionName, now) : undefined;
+      this.db.exec('COMMIT');
+      for (const id of deletedIds) this.clearMemoryAuthorities(sessionName, id);
+      return {
+        clearedCount,
+        snapshot: version !== undefined
+          ? this.readSnapshot(sessionName, 'clear_terminal_failed', version)
+          : this.readSnapshot(sessionName, 'clear_terminal_failed_noop'),
+      };
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
   cleanup(sessionNameInput: string, now = Date.now()): QueueSnapshot {
     const sessionName = normalizeSessionName(sessionNameInput);
     this.db.exec('BEGIN IMMEDIATE');

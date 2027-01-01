@@ -543,6 +543,24 @@ export class TimelineEmitter {
   }
 
   /**
+   * Return up to the latest `limit` non-hidden `tool.call` events for
+   * `sessionId` in chronological order from the live in-memory ring buffer
+   * (matching the current daemon epoch).
+   */
+  getRecentToolCallEvents(sessionId: string, limit = 5): TimelineEvent[] {
+    const buf = this.buffer.get(sessionId);
+    if (!buf || buf.length === 0 || limit <= 0) return [];
+    const out: TimelineEvent[] = [];
+    for (let i = buf.length - 1; i >= 0 && out.length < limit; i -= 1) {
+      const event = buf[i];
+      if (!event || event.type !== 'tool.call' || event.hidden === true || event.epoch !== this.epoch) continue;
+      out.push(event);
+    }
+    out.reverse();
+    return out;
+  }
+
+  /**
    * Return the newest in-memory `usage.update` event for `sessionId` matching
    * the current daemon epoch (including streaming deltas not persisted to SQLite).
    */

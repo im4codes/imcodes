@@ -55,6 +55,7 @@ vi.mock('../../src/daemon/timeline-emitter.js', () => ({
   timelineEmitter: {
     emit: timelineEmitMock,
     forgetSession: vi.fn(),
+    getRecentToolCallEvents: vi.fn(() => []),
   },
 }));
 

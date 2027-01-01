@@ -1226,4 +1226,68 @@ describe('process session /clear handling', () => {
     }, { timeout: 2000 });
     expect(sendKeysDelayedEnterMock).not.toHaveBeenCalled();
   });
+
+  it('clearTransportConversation emits refreshed session.state queue snapshot on /clear without affecting watchdog handoff preservation', async () => {
+    const { getTransportQueueStore, resetTransportQueueStoreForTests } = await import('../../src/daemon/transport-queue-store.js');
+    resetTransportQueueStoreForTests();
+    const store = getTransportQueueStore();
+    const db = (store as any).db;
+    const sessionName = 'deck_clear_queue_brain';
+    const now = Date.now();
+    const rec = {
+      name: sessionName,
+      projectName: 'clear-queue',
+      role: 'brain',
+      agentType: 'claude-code-sdk',
+      runtimeType: 'transport',
+      projectDir: '/tmp/clear-queue',
+      state: 'idle',
+      restarts: 0,
+      restartTimestamps: [],
+      sessionInstanceId: 'inst-clear-q-1',
+      createdAt: now,
+      updatedAt: now,
+    } as any;
+    getSessionMock.mockReturnValue(rec);
+    getTransportRuntimeMock.mockReturnValue(undefined);
+    emitMock.mockClear();
+
+    const insert = (id: string, status: string) => {
+      store.enqueue({ sessionName, clientMessageId: id, text: `msg-${id}`, now });
+      db.prepare('UPDATE queue_entries SET status = ?, updated_at = ? WHERE session_name = ? AND client_message_id = ?')
+        .run(status, now, sessionName, id);
+    };
+    insert('q-live', 'queued');
+    insert('q-handoff', 'handoff_inflight');
+    insert('q-failed-recent', 'failed');
+
+    // Watchdog handoff with preservePendingMessages MUST keep recent terminal failed rows intact.
+    await handoffSessionConversation(rec, serverLink as any, undefined, { preservePendingMessages: true });
+    const afterHandoff = db.prepare('SELECT client_message_id AS id FROM queue_entries WHERE session_name = ? ORDER BY client_message_id')
+      .all(sessionName)
+      .map((r: { id: string }) => r.id);
+    expect(afterHandoff).toEqual(['q-failed-recent', 'q-handoff', 'q-live']);
+
+    // Explicit /clear clears prior-conversation rows via clearResend(user_clear) and MUST emit
+    // the refreshed queue snapshot so clients immediately drop stale failed pills.
+    emitMock.mockClear();
+    await clearTransportConversation(rec, serverLink as any);
+    const afterClear = db.prepare('SELECT client_message_id AS id FROM queue_entries WHERE session_name = ? ORDER BY client_message_id')
+      .all(sessionName)
+      .map((r: { id: string }) => r.id);
+    expect(afterClear).toEqual([]);
+    expect(emitMock).toHaveBeenCalledWith(
+      sessionName,
+      'session.state',
+      expect.objectContaining({
+        failedMessageEntries: [],
+        pendingMessageEntries: [],
+        pendingMessageVersion: expect.any(Number),
+        queueEpoch: expect.any(String),
+        queueAuthorityId: expect.any(String),
+      }),
+      expect.objectContaining({ source: 'daemon', confidence: 'high' }),
+    );
+    resetTransportQueueStoreForTests();
+  });
 });

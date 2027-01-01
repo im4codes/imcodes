@@ -2144,12 +2144,31 @@ export async function clearTransportConversation(
 ): Promise<void> {
   const sessionName = record.name;
   const token = admitAndAllocateSessionResetToken(sessionName, record.sessionInstanceId, resetToken);
+  let resetQueueSnapshot: ReturnType<typeof clearResend>;
   await runSerializedSessionReset(sessionName, record, async (currentRecord) => {
     // Fresh conversation must not replay stale queued messages from the prior
     // offline window — drop anything we had buffered for resend.
-    clearResend(sessionName);
+    resetQueueSnapshot = clearResend(sessionName);
     await relaunchFreshTransportConversation(currentRecord);
   }, token);
+  if (isSessionResetOwnerCurrent(sessionName, record.sessionInstanceId, token)) {
+    try {
+      const cleared = getTransportQueueStore().clearTerminalFailedEntries(sessionName);
+      const snapshotToEmit = cleared.clearedCount > 0 ? cleared.snapshot : resetQueueSnapshot;
+      if (snapshotToEmit) {
+        const runtime = getTransportRuntime(sessionName);
+        const state = (runtime?.pendingCount ?? 0) > 0
+          ? 'queued'
+          : (runtime?.sending ? 'running' : 'idle');
+        timelineEmitter.emit(sessionName, 'session.state', {
+          state,
+          ...transportQueueSnapshotToPayload(snapshotToEmit),
+        }, { source: 'daemon', confidence: 'high' });
+      }
+    } catch (err) {
+      logger.warn({ err, sessionName }, 'failed to clear terminal transport queue rows on /clear');
+    }
+  }
   await finalizeConversationReset(sessionName, serverLink, record.sessionInstanceId, token);
 }
 
