@@ -5190,6 +5190,15 @@ export function CloudDocsPanel({
       </div>
       </>
       {previewStageNodes}
+      {mainChat && !standalone && isMobileViewport && (
+        <CloudDocsMainChatFloat
+          mainChat={mainChat}
+          activePreviewQuote={null}
+          onOpenDoc={handleOpenDocFromMiniChat}
+          onRemoteDesktopClick={onRemoteDesktopClick}
+          heightStorageKey={CLOUD_DOCS_MINI_CHAT_HEIGHT_STORAGE_KEY}
+        />
+      )}
       <>
       {!isAccountScopeTransitionPending && renderContextMenu()}
       {!isAccountScopeTransitionPending && renderShareModal()}

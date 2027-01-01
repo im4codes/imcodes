@@ -28,6 +28,7 @@ import { NativePdfPreviewHost } from './NativePdfPreviewHost.js';
 import { installIframeZoomGuard } from '../cloud-docs-zoom-guard.js';
 import { useCloudDocsZoomGuardRef } from '../hooks/useCloudDocsZoomGuardRef.js';
 import { HTML_PREVIEW_SANDBOX } from '@shared/html-preview.js';
+import { CLOUD_DOC_ERROR_CODES } from '@shared/cloud-docs.js';
 import { isOnlyOfficePdfDocument, normalizeOnlyOfficeClientEditorConfig } from '@shared/onlyoffice-service.js';
 import { createSafeHtmlPreviewDocument } from '../util/html-safe-preview.js';
 import { OFFSCREEN_HIDE_STYLE, teardownHostIframesWithSettled, teardownIframeElement, useHostIframesTeardownRef, useIframeTeardownRef, useImperativeIframeHost } from '../util/iframe-teardown.js';
@@ -267,18 +268,21 @@ export function isPdfDocument(filePath: string, mimeType = ''): boolean {
 }
 
 function isDownloadForbiddenError(err: unknown): boolean {
-  if (!(err instanceof ApiError)) return false;
-  if (err.status !== 403) return false;
-  const msg = err.message || '';
-  return /download_forbidden/i.test(msg);
+  if (!(err instanceof ApiError) || err.status !== 403) return false;
+  const code = CLOUD_DOC_ERROR_CODES.DOWNLOAD_FORBIDDEN;
+  return (
+    err.code === code
+    || err.errorCode === code
+    || err.message === code
+    || err.message === `API 403: ${code}`
+  );
 }
 
 async function fetchArrayBuffer(url: string, signal: AbortSignal): Promise<ArrayBuffer> {
   const res = await fetch(url, { credentials: 'include', signal });
   if (!res.ok) {
-    const err = new Error(`HTTP ${res.status}`) as Error & { status?: number };
-    err.status = res.status;
-    throw err;
+    const body = typeof res.text === 'function' ? await res.text().catch(() => '') : '';
+    throw new ApiError(res.status, body || `HTTP ${res.status}`);
   }
   return res.arrayBuffer();
 }
@@ -2142,7 +2146,8 @@ function OnlyOfficeEmbeddedEditor({
     ? t('office_preview.exit_fullscreen', 'Exit Fullscreen')
     : t('office_preview.fullscreen', 'Fullscreen');
   const showToolbar = !(hideToolbarOnMobile && isCompactMobile && !isFullscreen && Boolean(onEmbeddedControlsStateChange));
-  const hideRolePillInMobileFullscreen = isFullscreen && isCompactMobile && !canEdit;
+  const hideNonEssentialInMobileFullscreen = isFullscreen && isCompactMobile;
+  const hideRolePillInMobileFullscreen = hideNonEssentialInMobileFullscreen && !canEdit;
 
   return (
     <div
@@ -2247,7 +2252,7 @@ function OnlyOfficeEmbeddedEditor({
           )}
         </div>
         <div className="office-preview-toolbar-actions" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-          {onOpenShare && ooConfig.canManageShare && (
+          {!hideNonEssentialInMobileFullscreen && onOpenShare && ooConfig.canManageShare && (
             <button
               type="button"
               className="office-preview-tool-btn is-primary"
@@ -2269,7 +2274,7 @@ function OnlyOfficeEmbeddedEditor({
               <span className="office-preview-btn-label">{shareLabel}</span>
             </button>
           )}
-          {allowDownload && onDownload ? (
+          {!hideNonEssentialInMobileFullscreen && allowDownload && onDownload ? (
             <button
               type="button"
               className="office-preview-tool-btn"
@@ -2290,7 +2295,7 @@ function OnlyOfficeEmbeddedEditor({
               <span className="office-preview-btn-icon" aria-hidden="true"><DownloadOutlineIcon /></span>
               <span className="office-preview-btn-label">{downloadLabel}</span>
             </button>
-          ) : allowDownload && effectiveDownloadUrl ? (
+          ) : !hideNonEssentialInMobileFullscreen && allowDownload && effectiveDownloadUrl ? (
             <a
               className="office-preview-tool-btn"
               href={effectiveDownloadUrl}
@@ -2311,7 +2316,7 @@ function OnlyOfficeEmbeddedEditor({
               <span className="office-preview-btn-label">{downloadLabel}</span>
             </a>
           ) : null}
-          {onFallbackLocal && (
+          {!hideNonEssentialInMobileFullscreen && onFallbackLocal && (
             <button
               type="button"
               className="office-preview-tool-btn is-muted"
@@ -3752,9 +3757,6 @@ function OfficePreviewDocument({
           }
           return;
         }
-        if (useNativeMobilePdf && res.allowDownload === false) {
-          setPreferOnlyOffice(true);
-        }
         setActiveSlot(usesEmbedded ? {
           slotKey: ++slotKeyCounterRef.current,
           config: res,
@@ -3828,15 +3830,23 @@ function OfficePreviewDocument({
       .then((buf) => { if (!controller.signal.aborted) setData(buf); })
       .catch((e: unknown) => {
         if (controller.signal.aborted) return;
-        const status = (e as { status?: number })?.status;
-        if (useNativeMobilePdf && hasRemoteTarget && status === 403) {
-          setPreferOnlyOffice(true);
-          return;
+        if (useNativeMobilePdf && hasRemoteTarget) {
+          if (isDownloadForbiddenError(e)) {
+            setPreferOnlyOffice(true);
+            return;
+          }
+          const { denied, msg } = isAuthDeniedConfigError(e);
+          if (denied) {
+            setData(null);
+            setAuthDeniedError(msg || 'Access denied');
+            setOoState({ loading: false, config: null, forceLocal: false });
+            return;
+          }
         }
         setError(e instanceof Error ? e.message : String(e));
       });
     return () => controller.abort();
-  }, [effectiveSrcUrl, canLocalPreview, ooState.loading, useOnlyOffice, authDeniedError, ooRetryKey, useNativeMobilePdf, hasRemoteTarget]);
+  }, [effectiveSrcUrl, canLocalPreview, ooState.loading, useOnlyOffice, authDeniedError, ooRetryKey, useNativeMobilePdf, hasRemoteTarget, isAuthDeniedConfigError]);
 
   if (authDeniedError) {
     return (
@@ -3877,7 +3887,7 @@ function OfficePreviewDocument({
         onEmbeddedControlsStateChange={onEmbeddedControlsStateChange}
         controlsHandleRef={controlsHandleRef}
         onFallbackLocal={
-          effectiveSrcUrl && canLocalPreview
+          effectiveSrcUrl && canLocalPreview && !(isPdf && ooState.config.allowDownload === false)
             ? () => {
                 setFallbackNotice(null);
                 setOoState((s) => ({ ...s, forceLocal: true }));
@@ -3885,7 +3895,7 @@ function OfficePreviewDocument({
             : undefined
         }
         onAutoFallbackLocal={
-          effectiveSrcUrl && canLocalPreview
+          effectiveSrcUrl && canLocalPreview && !(isPdf && ooState.config.allowDownload === false)
             ? (reason) => {
                 setFallbackNotice(reason);
                 setOoState((s) => ({ ...s, forceLocal: true }));

@@ -2,6 +2,30 @@
  * Scoped to `.is-mobile` / `.is-mobile-unified` (not gated strictly by max-width: 768px)
  * so landscape phones (844-932px), zoomed WebViews, and iPads all render edge-to-edge. */
 
+.floating-panel:has(.cloud-docs-preview-header.is-mobile-unified) {
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100% !important;
+  height: var(--vvh, 100%) !important;
+  max-height: var(--vvh, 100%) !important;
+  transform: none !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  z-index: 9990 !important;
+}
+
+.floating-panel:has(.cloud-docs-preview-header.is-mobile-unified) > .floating-panel-titlebar,
+.floating-panel:has(.cloud-docs-preview-header.is-mobile-unified) > .resize-handle-layer,
+.floating-panel:has(.cloud-docs-preview-header.is-mobile-unified) > [data-testid="floating-bottom-drag"] {
+  display: none !important;
+}
+
+.floating-panel:has(.cloud-docs-preview-header.is-mobile-unified) > .floating-panel-content {
+  padding-top: max(var(--sat, 0px), var(--safe-area-inset-top, 0px), env(safe-area-inset-top, 0px));
+  padding-bottom: max(var(--sab, 0px), var(--safe-area-inset-bottom, 0px), env(safe-area-inset-bottom, 0px));
+}
+
 .floating-panel.is-mobile.cloud-docs-floating-panel:has(.cloud-docs-preview-header) > .floating-panel-titlebar {
   display: none !important;
 }

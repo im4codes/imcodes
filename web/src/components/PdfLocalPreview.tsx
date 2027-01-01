@@ -157,6 +157,7 @@ export function PdfLocalPreview({
     let resizeTimer: ReturnType<typeof setTimeout> | undefined;
     let intersectionObserver: IntersectionObserver | null = null;
     let scrollListener: (() => void) | null = null;
+    let pageIndicatorRaf: number | null = null;
     let activeDrainGeneration = 0;
     let useSeq = 0;
 
@@ -230,13 +231,39 @@ export function PdfLocalPreview({
     }
 
     function syncCurrentPageIndicator(): void {
-      if (intersectingPages.size === 0) return;
-      let minVisible = Number.POSITIVE_INFINITY;
-      for (const p of intersectingPages) {
-        if (p < minVisible) minVisible = p;
+      if (!pdfDoc) return;
+      const viewportTop = Math.max(0, containerEl.scrollTop || 0);
+      const viewportHeight = containerEl.clientHeight > 0 ? containerEl.clientHeight : PDF_FALLBACK_VIEWPORT_HEIGHT_PX;
+      const viewportMid = viewportTop + viewportHeight / 2;
+      let cursorTop = 0;
+      let resolved = 1;
+      for (let i = 1; i <= pdfDoc.numPages; i += 1) {
+        const slotHeight = pageHeights.get(i) ?? Math.max(1, Math.round(lastWidth * (pageAspectRatios.get(i) ?? defaultAspectRatio)));
+        const slotBottom = cursorTop + slotHeight;
+        if (slotBottom >= viewportMid) {
+          resolved = i;
+          break;
+        }
+        resolved = i;
+        cursorTop = slotBottom + 8;
       }
-      if (Number.isFinite(minVisible)) {
-        setCurrentPage((prev) => (prev === minVisible ? prev : minVisible));
+      setCurrentPage((prev) => (prev === resolved ? prev : resolved));
+    }
+
+    function schedulePageIndicatorSync(): void {
+      if (typeof requestAnimationFrame !== 'function') {
+        syncCurrentPageIndicator();
+        return;
+      }
+      if (pageIndicatorRaf !== null) return;
+      let ranSynchronously = false;
+      const id = requestAnimationFrame(() => {
+        ranSynchronously = true;
+        pageIndicatorRaf = null;
+        if (!cancelled) syncCurrentPageIndicator();
+      });
+      if (!ranSynchronously) {
+        pageIndicatorRaf = id;
       }
     }
 
@@ -527,13 +554,17 @@ export function PdfLocalPreview({
             if (addedAny && currentWidth >= 10) {
               drainQueue(currentWidth, renderGeneration);
             }
-            syncCurrentPageIndicator();
           },
           { root: containerEl, rootMargin: PDF_OBSERVER_ROOT_MARGIN, threshold: 0 },
         );
         for (const slot of pageSlots.values()) {
           intersectionObserver.observe(slot);
         }
+        scrollListener = () => {
+          if (cancelled || !pdfDoc) return;
+          schedulePageIndicatorSync();
+        };
+        containerEl.addEventListener('scroll', scrollListener, { passive: true });
       } else {
         scrollListener = () => {
           if (cancelled || !pdfDoc || lastWidth < 10) return;
@@ -613,6 +644,10 @@ export function PdfLocalPreview({
       clearQueue();
       resizeObserver?.disconnect();
       intersectionObserver?.disconnect();
+      if (pageIndicatorRaf !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(pageIndicatorRaf);
+        pageIndicatorRaf = null;
+      }
       if (scrollListener) {
         containerEl.removeEventListener('scroll', scrollListener);
       }

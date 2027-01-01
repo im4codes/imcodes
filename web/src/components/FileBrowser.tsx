@@ -85,6 +85,8 @@ import { FS_READ_ERROR_CODES, isMissingFileReadError } from '../../../shared/fs-
 import { resolveFilePreviewVersionFromResponse } from '../../../shared/file-preview-version.js';
 import { isPreviewHandleRefreshableFailure } from '../../../shared/direct-file-transfer.js';
 import { FileEditor, FileEditorContent } from './file-editor-lazy.js';
+import type { OfficePreviewControlsHandle, OfficePreviewEmbeddedControlsState } from './OfficePreview.js';
+import { FileBrowserMobileOfficeControls } from './FileBrowserMobileOfficeControls.js';
 const FilePreviewPane = lazy(() => import('./FilePreviewPane.js'));
 const OfficePreview = lazy(() => import('./OfficePreview.js'));
 import { HtmlFullscreenPreview, openHtmlPreviewInNewWindow, type HtmlFullscreenPreviewState } from './HtmlFullscreenPreview.js';
@@ -846,6 +848,12 @@ export function FileBrowser({
   const [macosFdaPrompt, setMacosFdaPrompt] = useState<{ requesting: boolean; requestFailed: boolean; target: MacosFullDiskAccessTarget } | null>(null);
   const [showHidden, setShowHidden] = useState(() => DEFAULT_SHOW_HIDDEN_FILES || hasHiddenPathSegment(highlightPath));
   const [preview, setPreview] = useState<FileBrowserPreviewState>(() => initialPreview ?? { status: 'idle' });
+  const [officeControlsState, setOfficeControlsState] = useState<OfficePreviewEmbeddedControlsState | null>(null);
+  const officeControlsHandleRef = useRef<OfficePreviewControlsHandle | null>(null);
+  const activeOfficePreviewPath = preview.status === 'office' ? preview.path : null;
+  useEffect(() => {
+    setOfficeControlsState(null);
+  }, [activeOfficePreviewPath]);
   const previewRef = useRef<FileBrowserPreviewState>(preview);
   previewRef.current = preview;
   const [showDiff, setShowDiff] = useState(() => {
@@ -3944,6 +3952,12 @@ export function FileBrowser({
               : t('office_preview.open_in_cloud_doc', 'Cloud Doc Preview')}
           </button>
         )}
+        {preview.status === 'office' && (
+          <FileBrowserMobileOfficeControls
+            state={officeControlsState}
+            controlsHandleRef={officeControlsHandleRef}
+          />
+        )}
         {preview.status === 'office'
           && serverId
           && !(activeSharedDocServerId && activeSharedDocServerId !== serverId)
@@ -4168,6 +4182,8 @@ export function FileBrowser({
               readOnly={effectivePreviewReadOnly}
               initialMode={effectivePreviewReadOnly ? 'view' : undefined}
               hideToolbarOnMobile
+              onEmbeddedControlsStateChange={setOfficeControlsState}
+              controlsHandleRef={officeControlsHandleRef}
               onOpenShare={serverId && !effectivePreviewReadOnly ? () => setShareDialogTarget({ path: preview.path, kind: 'file' }) : undefined}
               onOnlyOfficeOpened={handleOnlyOfficeOpened}
             />
