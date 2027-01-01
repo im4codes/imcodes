@@ -24,6 +24,8 @@ pub mod remote_desktop;
 pub mod service;
 pub mod terminal;
 pub mod terminal_screen;
+#[cfg(all(test, unix))]
+pub(crate) mod test_exec_script;
 pub mod upgrade;
 pub mod user_context;
 pub mod windows_file_transfer;

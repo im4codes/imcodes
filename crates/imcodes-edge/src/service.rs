@@ -3393,11 +3393,10 @@ pub(crate) struct MockSystemdRun {
 #[cfg(all(test, target_os = "linux"))]
 impl MockSystemdRun {
     pub fn new(mode: &str) -> Self {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("imcodes_sd219_ctl_{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         let bin = dir.join(format!("systemd-run-{mode}"));
-        fs::write(
+        crate::test_exec_script::write_executable_test_script(
             &bin,
             r#"#!/bin/sh
 printf '%s\n' CALL >> "$0.log"
@@ -3447,9 +3446,7 @@ while [ "$#" -gt 0 ]; do
 done
 exit 1
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         Self { bin, dir }
     }
 
@@ -7026,7 +7023,6 @@ mod tests {
         log_path: &Path,
         state_dir: &Path,
     ) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         fs::create_dir_all(state_dir).unwrap();
         let script = dir.join("mock-systemctl");
         let body = format!(
@@ -7128,10 +7124,7 @@ exit 0
             log = log_path.display(),
             state = state_dir.display(),
         );
-        fs::write(&script, body).unwrap();
-        let mut perms = fs::metadata(&script).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&script, perms).unwrap();
+        crate::test_exec_script::write_executable_test_script(&script, &body);
         script
     }
 
@@ -7978,14 +7971,13 @@ exit 0
 
             // Causal counterexample: hanging `systemctl show` discovery times out within the shared budget,
             // skips `systemd-run`, returns `None`, and causes exec/PTY wrapper to fall back directly.
-            use std::os::unix::fs::PermissionsExt;
             let hang_dir = std::env::temp_dir().join(format!("imcodes_hang_ctl_{}", Uuid::new_v4()));
             fs::create_dir_all(&hang_dir).unwrap();
             let hang_ctl = hang_dir.join("mock-hanging-systemctl");
-            fs::write(&hang_ctl, "#!/bin/sh\nsleep 30\n").unwrap();
-            let mut perms = fs::metadata(&hang_ctl).unwrap().permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&hang_ctl, perms).unwrap();
+            crate::test_exec_script::write_executable_test_script(
+                &hang_ctl,
+                "#!/bin/sh\nsleep 30\n",
+            );
 
             let hang_started = std::time::Instant::now();
             let scope_res = init_systemd_transient_scope_with(
@@ -8187,8 +8179,6 @@ exit 0
     #[cfg(target_os = "linux")]
     #[test]
     fn systemd_219_main_pid_detection_works_without_invocation_id_or_value_flag() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = std::env::temp_dir().join(format!("imcodes_sd219_ctl_{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         let log_path = dir.join("ctl.log");
@@ -8208,10 +8198,7 @@ printf 'MainPID=%s\\n' \"{pid}\"
             log = log_path.display(),
             pid = self_pid,
         );
-        fs::write(&ctl, script).unwrap();
-        let mut perms = fs::metadata(&ctl).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&ctl, perms).unwrap();
+        crate::test_exec_script::write_executable_test_script(&ctl, &script);
 
         // CentOS 7 / systemd 219: no INVOCATION_ID, cgroup + WATCHDOG_USEC/NOTIFY_SOCKET present.
         assert_eq!(
@@ -8815,27 +8802,15 @@ systemd-run [OPTIONS...] COMMAND [ARGS...]
     #[cfg(target_os = "linux")]
     #[test]
     fn probes_and_caches_systemd_run_working_directory_with_fail_closed_fallbacks() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = std::env::temp_dir().join(format!("imcodes_sd_wd_probe_{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
 
         let write_script = |name: &str, body: &str| -> PathBuf {
             let p = dir.join(name);
-            fs::write(
+            crate::test_exec_script::write_executable_test_script(
                 &p,
-                format!("#!/bin/sh\nif [ \"$1\" = \"--warmup\" ]; then exit 0; fi\n{body}\n"),
-            )
-            .unwrap();
-            let mut perms = fs::metadata(&p).unwrap().permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&p, perms).unwrap();
-            for _ in 0..10 {
-                match std::process::Command::new(&p).arg("--warmup").status() {
-                    Ok(st) if st.success() => break,
-                    _ => std::thread::sleep(Duration::from_millis(5)),
-                }
-            }
+                &format!("#!/bin/sh\n{body}\n"),
+            );
             p
         };
 
