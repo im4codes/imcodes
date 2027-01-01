@@ -3117,7 +3117,7 @@ describe('cloud docs & recent documents', () => {
     const desktopClaims = verifyJwt(desktopBody.config.token, ooSecret) as Record<string, unknown>;
     expect(desktopClaims.type).toBeUndefined();
 
-    // 2. Mobile + view (uses embedded shell to strip ONLYOFFICE CE desktop ribbon/sidebars)
+    // 2. Mobile + view (spreadsheet omits fit-to-width zoom; uses embedded shell to strip ONLYOFFICE CE desktop ribbon/sidebars)
     const mobileViewRes = await app.request(`/api/cloud-docs/${doc.id}/onlyoffice/config?mode=view&mobile=1`, {
       headers: bearerHeader('owner-1'),
     });
@@ -3149,7 +3149,7 @@ describe('cloud docs & recent documents', () => {
       mobileViewBody.config.editorConfig.customization,
     );
 
-    // 3. Mobile + edit (keeps desktop type for Community Edition editing compatibility)
+    // 3. Mobile + edit (spreadsheet keeps desktop type for CE editing compatibility and omits page-width zoom)
     const mobileEditRes = await app.request(`/api/cloud-docs/${doc.id}/onlyoffice/config?mode=edit&mobile=true`, {
       headers: bearerHeader('owner-1'),
     });
@@ -3181,6 +3181,26 @@ describe('cloud docs & recent documents', () => {
       mobileEditBody.config.editorConfig.customization,
     );
 
+    // 3b. Mobile + DOCX (page-based document gets fit-to-width zoom: -2 in both embedded view and desktop edit)
+    const docxCreateRes = await app.request('/api/cloud-docs/blank', {
+      method: 'POST',
+      headers: { ...bearerHeader('owner-1'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'docx', name: 'MobileDoc.docx' }),
+    });
+    expect(docxCreateRes.status).toBe(201);
+    const { doc: docxDoc } = (await docxCreateRes.json()) as { doc: { id: string } };
+    const mobileDocxViewRes = await app.request(`/api/cloud-docs/${docxDoc.id}/onlyoffice/config?mode=view&mobile=1`, {
+      headers: bearerHeader('owner-1'),
+    });
+    expect(mobileDocxViewRes.status).toBe(200);
+    const mobileDocxViewBody = (await mobileDocxViewRes.json()) as {
+      config: { type?: string; editorConfig: { mode: string; customization: Record<string, unknown> }; token: string };
+    };
+    expect(mobileDocxViewBody.config.type).toBe('embedded');
+    expect(mobileDocxViewBody.config.editorConfig.customization.zoom).toBe(-2);
+    const mobileDocxViewClaims = verifyJwt(mobileDocxViewBody.config.token, ooSecret) as Record<string, unknown>;
+    expect((mobileDocxViewClaims.editorConfig as { customization: Record<string, unknown> }).customization.zoom).toBe(-2);
+
     // 4. Mobile + PDF (case-insensitive via shared helper & real route): omits toolbarNoTabs to avoid CE 10.0 index_loader.html 404
     const pdfForm = new FormData();
     pdfForm.set('file', new File([Buffer.from('%PDF-1.4\n')], 'MobileReport.PDF', { type: 'application/pdf' }));
@@ -3202,6 +3222,7 @@ describe('cloud docs & recent documents', () => {
       forcesave: true,
       compactHeader: true,
       compactToolbar: true,
+      zoom: -2,
       hideRightMenu: true,
       hideRulers: true,
       layout: {

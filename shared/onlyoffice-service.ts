@@ -33,6 +33,8 @@ export function isOnlyOfficeEnabledValue(value: string | boolean | undefined | n
   return normalized !== 'false' && normalized !== '0' && normalized !== 'no' && normalized !== 'off';
 }
 
+export const ONLYOFFICE_MOBILE_FIT_WIDTH_ZOOM = -2 as const;
+
 export interface OnlyOfficeEditorPresentation {
   type?: 'desktop' | 'mobile' | 'embedded';
   customization: {
@@ -43,6 +45,7 @@ export interface OnlyOfficeEditorPresentation {
     toolbarHideFileName?: boolean;
     hideRightMenu?: boolean;
     hideRulers?: boolean;
+    zoom?: number;
     layout?: {
       leftMenu?: boolean;
       rightMenu?: boolean;
@@ -91,6 +94,29 @@ export function isOnlyOfficePdfDocument(info: {
   );
 }
 
+const ONLYOFFICE_SPREADSHEET_FILE_TYPES = new Set([
+  'xlsx',
+  'xls',
+  'xlsm',
+  'xlsb',
+  'xltx',
+  'xltm',
+  'ods',
+  'fods',
+  'ots',
+  'csv',
+]);
+
+export function isOnlyOfficeSpreadsheetDocument(info: {
+  fileType?: unknown;
+  documentType?: unknown;
+}): boolean {
+  return (
+    normalizeOnlyOfficeTypeToken(info.documentType) === 'cell'
+    || ONLYOFFICE_SPREADSHEET_FILE_TYPES.has(normalizeOnlyOfficeTypeToken(info.fileType))
+  );
+}
+
 export function buildOnlyOfficeEditorPresentation(options: {
   mode: 'view' | 'edit';
   mobile: boolean;
@@ -109,6 +135,10 @@ export function buildOnlyOfficeEditorPresentation(options: {
     fileType: options.fileType,
     documentType: options.documentType,
   });
+  const isSpreadsheet = isOnlyOfficeSpreadsheetDocument({
+    fileType: options.fileType,
+    documentType: options.documentType,
+  });
   return {
     type: options.mode === 'view' ? 'embedded' : 'desktop',
     customization: {
@@ -116,6 +146,7 @@ export function buildOnlyOfficeEditorPresentation(options: {
       compactHeader: true,
       compactToolbar: true,
       ...(isPdf ? {} : { toolbarNoTabs: true }),
+      ...(isSpreadsheet ? {} : { zoom: ONLYOFFICE_MOBILE_FIT_WIDTH_ZOOM }),
       hideRightMenu: true,
       hideRulers: true,
       layout: {

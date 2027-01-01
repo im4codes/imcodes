@@ -2769,6 +2769,7 @@ describe('Document Sharing & ONLYOFFICE Integration Routes', () => {
       compactHeader: true,
       compactToolbar: true,
       toolbarNoTabs: true,
+      zoom: -2,
       hideRightMenu: true,
       hideRulers: true,
       layout: {
@@ -2806,6 +2807,7 @@ describe('Document Sharing & ONLYOFFICE Integration Routes', () => {
       compactHeader: true,
       compactToolbar: true,
       toolbarNoTabs: true,
+      zoom: -2,
       hideRightMenu: true,
       hideRulers: true,
       layout: {
@@ -2828,6 +2830,7 @@ describe('Document Sharing & ONLYOFFICE Integration Routes', () => {
       forcesave: true,
       compactHeader: true,
       compactToolbar: true,
+      zoom: -2,
       hideRightMenu: true,
       hideRulers: true,
       layout: {
@@ -2871,34 +2874,43 @@ describe('Document Sharing & ONLYOFFICE Integration Routes', () => {
       ).toBe(false);
     }
 
-    // 5. Shared helper direct boundary checks (uppercase PDF documentType/fileType vs non-PDF & desktop)
+    // 5. Shared helper direct boundary checks (uppercase PDF documentType/fileType vs non-PDF, spreadsheet & desktop)
     const {
+      ONLYOFFICE_MOBILE_FIT_WIDTH_ZOOM,
       isOnlyOfficePdfDocument,
+      isOnlyOfficeSpreadsheetDocument,
       buildOnlyOfficeEditorPresentation,
       normalizeOnlyOfficeClientEditorConfig,
     } = await import('../../shared/onlyoffice-service.js');
     expect(isOnlyOfficePdfDocument({ fileType: 'PDF' })).toBe(true);
     expect(isOnlyOfficePdfDocument({ documentType: 'PDF' })).toBe(true);
     expect(isOnlyOfficePdfDocument({ fileType: 'docx', documentType: 'word' })).toBe(false);
-    expect(
-      buildOnlyOfficeEditorPresentation({ mode: 'view', mobile: true, documentType: 'PDF' }).type,
-    ).toBe('embedded');
-    expect(
-      buildOnlyOfficeEditorPresentation({ mode: 'view', mobile: true, documentType: 'PDF' }).customization.toolbarNoTabs,
-    ).toBeUndefined();
+    expect(isOnlyOfficeSpreadsheetDocument({ fileType: 'xlsx', documentType: 'cell' })).toBe(true);
+    expect(isOnlyOfficeSpreadsheetDocument({ fileType: 'CSV' })).toBe(true);
+    expect(isOnlyOfficeSpreadsheetDocument({ fileType: 'docx', documentType: 'word' })).toBe(false);
+    const mobilePdfPres = buildOnlyOfficeEditorPresentation({ mode: 'view', mobile: true, documentType: 'PDF' });
+    expect(mobilePdfPres.type).toBe('embedded');
+    expect(mobilePdfPres.customization.toolbarNoTabs).toBeUndefined();
+    expect(mobilePdfPres.customization.zoom).toBe(ONLYOFFICE_MOBILE_FIT_WIDTH_ZOOM);
     expect(
       buildOnlyOfficeEditorPresentation({ mode: 'edit', mobile: true, fileType: 'docx', documentType: 'word' }).type,
     ).toBe('desktop');
     for (const nonPdf of [
-      { fileType: 'docx', documentType: 'word' },
-      { fileType: 'xlsx', documentType: 'cell' },
-      { fileType: 'pptx', documentType: 'slide' },
-      { fileType: 'md', documentType: 'word' },
-      { fileType: 'txt', documentType: 'word' },
+      { fileType: 'docx', documentType: 'word', expectFitWidth: true },
+      { fileType: 'xlsx', documentType: 'cell', expectFitWidth: false },
+      { fileType: 'pptx', documentType: 'slide', expectFitWidth: true },
+      { fileType: 'md', documentType: 'word', expectFitWidth: true },
+      { fileType: 'txt', documentType: 'word', expectFitWidth: true },
     ]) {
-      const pres = buildOnlyOfficeEditorPresentation({ mode: 'view', mobile: true, ...nonPdf });
+      const pres = buildOnlyOfficeEditorPresentation({
+        mode: 'view',
+        mobile: true,
+        fileType: nonPdf.fileType,
+        documentType: nonPdf.documentType,
+      });
       expect(pres.type).toBe('embedded');
       expect(pres.customization.toolbarNoTabs).toBe(true);
+      expect(pres.customization.zoom).toBe(nonPdf.expectFitWidth ? ONLYOFFICE_MOBILE_FIT_WIDTH_ZOOM : undefined);
     }
     expect(
       buildOnlyOfficeEditorPresentation({ mode: 'view', mobile: false, fileType: 'pdf', documentType: 'pdf' }),
