@@ -33,7 +33,13 @@ pub(super) fn build_macos_aidesk_click_payload(
     req.insert("y".to_string(), json!(args.y));
     req.insert("button".to_string(), json!(btn_str));
     req.insert("clicks".to_string(), json!(args.clicks));
-    req.insert("smooth".to_string(), json!(args.smooth));
+    // Aqua helper has no smooth-animation path for screen-coordinate clicks; downgrade to normal native click.
+    let effective_smooth = if args.coords_are_screen {
+        false
+    } else {
+        args.smooth
+    };
+    req.insert("smooth".to_string(), json!(effective_smooth));
     req.insert("timeoutMs".to_string(), json!(rem_ms));
     Ok(req)
 }
@@ -118,7 +124,23 @@ pub(super) fn build_macos_aidesk_extra_input_payload(
         }
         "scroll" => {
             let _ = validate_and_insert_raw_point_for_aidesk(args, "x", "y", "x", "y", coords_are_screen, &mut payload)?;
-            for k in ["deltaX", "deltaY", "dx", "dy", "direction", "amount", "unit"] {
+            if let Some(v) = args
+                .get("delta_x")
+                .filter(|v| !v.is_null())
+                .or_else(|| args.get("deltaX").filter(|v| !v.is_null()))
+                .or_else(|| args.get("dx").filter(|v| !v.is_null()))
+            {
+                payload.insert("deltaX".to_string(), v.clone());
+            }
+            if let Some(v) = args
+                .get("delta_y")
+                .filter(|v| !v.is_null())
+                .or_else(|| args.get("deltaY").filter(|v| !v.is_null()))
+                .or_else(|| args.get("dy").filter(|v| !v.is_null()))
+            {
+                payload.insert("deltaY".to_string(), v.clone());
+            }
+            for k in ["direction", "amount", "unit"] {
                 if let Some(v) = args.get(k) {
                     payload.insert(k.to_string(), v.clone());
                 }
@@ -815,7 +837,12 @@ pub(super) async fn run_direct_macos_click(
         }),
     );
     payload_obj.insert("clicks".to_string(), json!(args.clicks));
-    payload_obj.insert("smooth".to_string(), json!(args.smooth));
+    let effective_smooth = if args.coords_are_screen {
+        false
+    } else {
+        args.smooth
+    };
+    payload_obj.insert("smooth".to_string(), json!(effective_smooth));
     payload_obj.insert("timeoutMs".to_string(), json!(rem_ms));
     let Ok(payload) = serde_json::to_vec(&payload_obj) else {
         return DirectInputOutcome::Fallback("macos_cgevent_click_serialize_failed".to_string());

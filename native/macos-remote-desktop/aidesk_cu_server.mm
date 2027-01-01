@@ -2322,7 +2322,10 @@ NSString* RunClickDispatchSequence(
 void HandleClick(NSDictionary* req) {
   id reqId = req[@"id"] ?: @(0);
   auto deadline = ComputeInputDeadline(req);
-  if ([req[@"smooth"] isKindOfClass:[NSNumber class]] && [(NSNumber*)req[@"smooth"] boolValue]) {
+  BOOL isScreenReq = [req[@"screenCoords"] isKindOfClass:[NSNumber class]] &&
+                     [(NSNumber*)req[@"screenCoords"] boolValue];
+  if (!isScreenReq && [req[@"smooth"] isKindOfClass:[NSNumber class]] &&
+      [(NSNumber*)req[@"smooth"] boolValue]) {
     WriteJsonLine(@{@"id" : reqId, @"ok" : @(false), @"code" : @"macos_smooth_uses_ocu"});
     return;
   }

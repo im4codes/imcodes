@@ -532,6 +532,83 @@ pub(super) fn resolve_macos_bundle_pid(bundle_id: &str) -> Option<i64> {
     None
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn classify_macos_cgevent_precheck_error(code: &str) -> DirectInputOutcome {
+    if is_aidesk_cu_fatal_preflight_error(code) {
+        DirectInputOutcome::Fatal {
+            error: code.to_string(),
+            timed_out: false,
+            cancelled: false,
+        }
+    } else {
+        DirectInputOutcome::Fallback(code.to_string())
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn resolve_macos_cgevent_click_point(
+    args: &CoordinateClickArgs,
+    windows: &[WindowBoundsEntry],
+    bundle_pid: Option<i64>,
+) -> Result<(f64, f64), DirectInputOutcome> {
+    if !args.x.is_finite() || !args.y.is_finite() {
+        return Err(classify_macos_cgevent_precheck_error("invalid_coordinates"));
+    }
+    if let Some(app_name) = args.app.as_deref() {
+        resolve_target_window_screen_point_with_coords(
+            windows,
+            app_name,
+            args.x,
+            args.y,
+            args.coords_are_screen,
+            bundle_pid,
+        )
+        .map_err(classify_macos_cgevent_precheck_error)
+    } else if args.coords_are_screen {
+        Ok((args.x, args.y))
+    } else {
+        Err(classify_macos_cgevent_precheck_error("window_not_found"))
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn classify_macos_cgevent_aqua_exit(code_num: i32, stderr_tag: &str) -> DirectInputOutcome {
+    if code_num == 5 {
+        return DirectInputOutcome::Fatal {
+            error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+            timed_out: false,
+            cancelled: false,
+        };
+    }
+    if code_num == 6 {
+        return DirectInputOutcome::Fatal {
+            error: "deadline_exceeded".to_string(),
+            timed_out: true,
+            cancelled: false,
+        };
+    }
+    let safe_tag = if stderr_tag.is_empty() {
+        "macos_cgevent_failed".to_string()
+    } else {
+        stderr_tag.to_string()
+    };
+    if code_num == 2 || code_num == 4 {
+        DirectInputOutcome::Fallback(safe_tag)
+    } else if is_aidesk_cu_fatal_preflight_error(&safe_tag) {
+        DirectInputOutcome::Fatal {
+            error: safe_tag,
+            timed_out: false,
+            cancelled: false,
+        }
+    } else {
+        DirectInputOutcome::Fatal {
+            error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+            timed_out: false,
+            cancelled: false,
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub(super) fn macos_cgevent_click_cancellable(
     args: &CoordinateClickArgs,
@@ -556,43 +633,29 @@ pub(super) fn macos_cgevent_click_cancellable(
         };
     }
     if !args.x.is_finite() || !args.y.is_finite() {
-        return DirectInputOutcome::Fallback("invalid_click_coordinates".to_string());
+        return classify_macos_cgevent_precheck_error("invalid_coordinates");
     }
     let (screen_x, screen_y) = if let Some(app_name) = args.app.as_deref() {
         let windows = match query_macos_on_screen_windows() {
             Ok(w) => w,
             Err(e) => return DirectInputOutcome::Fallback(e),
         };
-        let direct_match = resolve_target_window_screen_point_with_coords(
-            &windows,
-            app_name,
-            args.x,
-            args.y,
-            args.coords_are_screen,
-            None,
-        );
-        match direct_match {
+        match resolve_macos_cgevent_click_point(args, &windows, None) {
             Ok(pt) => pt,
-            Err("window_not_found") => {
+            Err(DirectInputOutcome::Fatal { error, .. }) if error == "window_not_found" => {
                 let pid = resolve_macos_bundle_pid(app_name);
-                match resolve_target_window_screen_point_with_coords(
-                    &windows,
-                    app_name,
-                    args.x,
-                    args.y,
-                    args.coords_are_screen,
-                    pid,
-                ) {
+                match resolve_macos_cgevent_click_point(args, &windows, pid) {
                     Ok(pt) => pt,
-                    Err(e) => return DirectInputOutcome::Fallback(e.to_string()),
+                    Err(outcome) => return outcome,
                 }
             }
-            Err(other) => return DirectInputOutcome::Fallback(other.to_string()),
+            Err(outcome) => return outcome,
         }
-    } else if args.coords_are_screen {
-        (args.x, args.y)
     } else {
-        return DirectInputOutcome::Fallback("window_not_found".to_string());
+        match resolve_macos_cgevent_click_point(args, &[], None) {
+            Ok(pt) => pt,
+            Err(outcome) => return outcome,
+        }
     };
 
     let (down_type, up_type, cg_button) = match args.button {
@@ -967,20 +1030,7 @@ pub(super) async fn run_macos_cgevent_internal_via_aqua(
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':'))
         .take(64)
         .collect::<String>();
-    let safe_tag = if tag.is_empty() {
-        "macos_cgevent_failed".to_string()
-    } else {
-        tag
-    };
-    if code_num == 2 || code_num == 4 {
-        DirectInputOutcome::Fallback(safe_tag)
-    } else {
-        DirectInputOutcome::Fatal {
-            error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
-            timed_out: false,
-            cancelled: false,
-        }
-    }
+    classify_macos_cgevent_aqua_exit(code_num, &tag)
 }
 
 #[cfg(any(target_os = "macos", test))]

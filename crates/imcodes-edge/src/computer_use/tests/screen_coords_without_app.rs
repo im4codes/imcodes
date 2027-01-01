@@ -23,22 +23,27 @@ pub(super) fn screen_coords_click_parser_and_boundaries() {
         assert_eq!(parsed.clicks, expected_clicks);
     }
 
-    // Missing app without screen=true must still not match fast coordinate click.
+    // Omitted screen defaults to false; screen=false without app does not match fast coordinate click.
     let mut no_screen = Map::new();
     no_screen.insert("x".to_string(), json!(100.0));
     no_screen.insert("y".to_string(), json!(200.0));
+    assert_eq!(parse_screen_coords_flag(&no_screen), Some(false));
     assert!(parse_fast_coordinate_click_args("click", &no_screen).is_none());
 
     let mut screen_false = no_screen.clone();
     screen_false.insert("screen".to_string(), json!(false));
+    assert_eq!(parse_screen_coords_flag(&screen_false), Some(false));
     assert!(parse_fast_coordinate_click_args("click", &screen_false).is_none());
 
-    let mut screen_null = no_screen.clone();
-    screen_null.insert("screen".to_string(), json!(null));
-    assert!(parse_fast_coordinate_click_args("click", &screen_null).is_none());
-
-    // Non-boolean screen values must be rejected even when app is present.
-    for bad_screen in [json!("bad"), json!("true"), json!(1), json!([]), json!({})] {
+    // Explicit null and all other non-boolean screen values must be rejected with or without app.
+    for bad_screen in [
+        json!(null),
+        json!("bad"),
+        json!("true"),
+        json!(1),
+        json!([]),
+        json!({}),
+    ] {
         let mut bad_no_app = no_screen.clone();
         bad_no_app.insert("screen".to_string(), bad_screen.clone());
         assert!(parse_fast_coordinate_click_args("click", &bad_no_app).is_none());
@@ -46,6 +51,7 @@ pub(super) fn screen_coords_click_parser_and_boundaries() {
 
         let mut bad_with_app = bad_no_app;
         bad_with_app.insert("app".to_string(), json!("Calc"));
+        assert_eq!(parse_screen_coords_flag(&bad_with_app), None);
         assert!(parse_fast_coordinate_click_args("click", &bad_with_app).is_none());
     }
 
@@ -113,6 +119,101 @@ pub(super) fn screen_coords_window_bounds_and_occlusion_for_app_plus_screen() {
         resolve_target_window_screen_point_with_coords(&windows, "Editor", -5.0, 100.0, false, None),
         Err("coords_out_of_window")
     );
+
+    // CGEvent resolver & Aqua exit-code mapping preserve explicit preflight errors as Fatal (never Fallback/OCU replay).
+    let app_screen_oob = CoordinateClickArgs {
+        app: Some("Editor".to_string()),
+        coords_are_screen: true,
+        x: -1300.0,
+        y: 100.0,
+        button: CoordinateClickButton::Left,
+        clicks: 1,
+        smooth: false,
+    };
+    assert_eq!(
+        resolve_macos_cgevent_click_point(&app_screen_oob, &windows, None),
+        Err(DirectInputOutcome::Fatal {
+            error: "coords_out_of_window".to_string(),
+            timed_out: false,
+            cancelled: false,
+        })
+    );
+    let app_screen_occ = CoordinateClickArgs {
+        x: -800.0,
+        y: 150.0,
+        ..app_screen_oob.clone()
+    };
+    assert_eq!(
+        resolve_macos_cgevent_click_point(&app_screen_occ, &windows, None),
+        Err(DirectInputOutcome::Fatal {
+            error: "window_occluded".to_string(),
+            timed_out: false,
+            cancelled: false,
+        })
+    );
+    let app_screen_missing = CoordinateClickArgs {
+        app: Some("Missing".to_string()),
+        ..app_screen_oob.clone()
+    };
+    assert_eq!(
+        resolve_macos_cgevent_click_point(&app_screen_missing, &windows, None),
+        Err(DirectInputOutcome::Fatal {
+            error: "window_not_found".to_string(),
+            timed_out: false,
+            cancelled: false,
+        })
+    );
+    assert_eq!(
+        resolve_macos_cgevent_click_point(
+            &CoordinateClickArgs {
+                app: None,
+                coords_are_screen: true,
+                x: -200.0,
+                y: 150.0,
+                ..app_screen_oob.clone()
+            },
+            &windows,
+            None,
+        ),
+        Ok((-200.0, 150.0))
+    );
+    assert_eq!(
+        resolve_macos_cgevent_click_point(
+            &CoordinateClickArgs {
+                app: None,
+                coords_are_screen: false,
+                x: 10.0,
+                y: 20.0,
+                ..app_screen_oob
+            },
+            &windows,
+            None,
+        ),
+        Err(DirectInputOutcome::Fatal {
+            error: "window_not_found".to_string(),
+            timed_out: false,
+            cancelled: false,
+        })
+    );
+    for code in ["coords_out_of_window", "window_occluded", "window_not_found", "invalid_coordinates"] {
+        assert_eq!(
+            classify_macos_cgevent_aqua_exit(3, code),
+            DirectInputOutcome::Fatal {
+                error: code.to_string(),
+                timed_out: false,
+                cancelled: false,
+            },
+            "exit 3 tag={code}"
+        );
+    }
+    assert_eq!(
+        classify_macos_cgevent_aqua_exit(3, "unexpected_error"),
+        DirectInputOutcome::Fatal {
+            error: DIRECT_INPUT_PARTIAL_DELIVERY_ERROR.to_string(),
+            timed_out: false,
+            cancelled: false,
+        }
+    );
 }
 
 #[test]
@@ -155,6 +256,7 @@ pub(super) fn screen_coords_windows_and_macos_payload_contracts() {
     let mac_app_screen = build_macos_aidesk_click_payload(
         &CoordinateClickArgs {
             app: Some("LibreOffice".to_string()),
+            smooth: true,
             ..screen_click.clone()
         },
         4500,
@@ -162,6 +264,70 @@ pub(super) fn screen_coords_windows_and_macos_payload_contracts() {
     .unwrap();
     assert_eq!(mac_app_screen.get("app").and_then(|v| v.as_str()), Some("LibreOffice"));
     assert_eq!(mac_app_screen.get("screenCoords").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(
+        mac_app_screen.get("smooth").and_then(|v| v.as_bool()),
+        Some(false),
+        "screen=true macOS Aqua click must downgrade smooth=true to false"
+    );
+
+    // macOS scroll payload must map delta_x/delta_y -> deltaX/deltaY (matching HandleScroll), preserving aliases and direction/amount.
+    let mut scroll_snake = Map::new();
+    scroll_snake.insert("x".to_string(), json!(12.0));
+    scroll_snake.insert("y".to_string(), json!(25.0));
+    scroll_snake.insert("screen".to_string(), json!(true));
+    scroll_snake.insert("delta_x".to_string(), json!(4));
+    scroll_snake.insert("delta_y".to_string(), json!(8));
+    let scroll_payload = build_macos_aidesk_extra_input_payload("scroll", &scroll_snake, true, 4500).unwrap();
+    assert_eq!(scroll_payload.get("screenCoords").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(scroll_payload.get("x").and_then(|v| v.as_f64()), Some(12.0));
+    assert_eq!(scroll_payload.get("y").and_then(|v| v.as_f64()), Some(25.0));
+    assert_eq!(scroll_payload.get("deltaX").and_then(|v| v.as_i64()), Some(4));
+    assert_eq!(scroll_payload.get("deltaY").and_then(|v| v.as_i64()), Some(8));
+
+    let mut scroll_priority = Map::new();
+    scroll_priority.insert("delta_x".to_string(), json!(-6));
+    scroll_priority.insert("deltaX".to_string(), json!(99));
+    scroll_priority.insert("dx".to_string(), json!(88));
+    scroll_priority.insert("delta_y".to_string(), json!(null));
+    scroll_priority.insert("deltaY".to_string(), json!(5));
+    let priority_payload = build_macos_aidesk_extra_input_payload("scroll", &scroll_priority, true, 4500).unwrap();
+    assert_eq!(priority_payload.get("deltaX").and_then(|v| v.as_i64()), Some(-6));
+    assert_eq!(priority_payload.get("deltaY").and_then(|v| v.as_i64()), Some(5));
+
+    let mut scroll_dir = Map::new();
+    scroll_dir.insert("direction".to_string(), json!("up"));
+    scroll_dir.insert("amount".to_string(), json!(6));
+    let dir_payload = build_macos_aidesk_extra_input_payload("scroll", &scroll_dir, true, 4500).unwrap();
+    assert_eq!(dir_payload.get("direction").and_then(|v| v.as_str()), Some("up"));
+    assert_eq!(dir_payload.get("amount").and_then(|v| v.as_i64()), Some(6));
+    assert!(!dir_payload.contains_key("deltaX"));
+    assert!(!dir_payload.contains_key("deltaY"));
+
+    // macOS smooth click: screen=true stays on native path; window-relative keeps legacy OCU smooth path.
+    assert!(should_use_direct_coordinate_click_for_platform(
+        true,
+        &CoordinateClickArgs {
+            smooth: true,
+            ..screen_click.clone()
+        }
+    ));
+    assert!(should_use_direct_coordinate_click_for_platform(
+        true,
+        &CoordinateClickArgs {
+            app: Some("LibreOffice".to_string()),
+            smooth: true,
+            ..screen_click.clone()
+        }
+    ));
+    assert!(!should_use_direct_coordinate_click_for_platform(
+        true,
+        &CoordinateClickArgs {
+            app: Some("LibreOffice".to_string()),
+            coords_are_screen: false,
+            smooth: true,
+            ..screen_click.clone()
+        }
+    ));
 
     assert_eq!(
         build_macos_aidesk_click_payload(
@@ -214,6 +380,7 @@ pub(super) fn screen_coords_windows_and_macos_payload_contracts() {
     assert!(helper_body.contains("if (app.length == 0)"));
     assert!(helper_body.contains("x < bounds.origin.x || y < bounds.origin.y"));
     assert!(helper_body.contains("if (checkOcclusion)"));
+    assert!(mac_src.contains("if (!isScreenReq && [req[@\"smooth\"] isKindOfClass:[NSNumber class]]"));
 }
 
 #[tokio::test]
@@ -291,10 +458,13 @@ pub(super) async fn screen_coords_dispatch_and_action_batch_propagate_and_valida
     );
     assert!(ocu_calls.lock().unwrap().is_empty());
 
-    // 2. Non-boolean screen flag fails closed on both click and extra-input pointer tools.
+    // 2. Non-boolean screen flag (including explicit null, with or without app) fails closed on click and extra-input pointer tools.
     click_calls.lock().unwrap().clear();
     extra_calls.lock().unwrap().clear();
     for (corr, tool, arguments) in [
+        ("corr_null_click_no_app", "click", json!({ "x": 10, "y": 20, "screen": null })),
+        ("corr_null_click_app", "click", json!({ "app": "Calc", "x": 10, "y": 20, "screen": null })),
+        ("corr_null_drag", "drag", json!({ "app": "Calc", "from_x": 1, "from_y": 2, "to_x": 3, "to_y": 4, "screen": null })),
         ("corr_bad_click", "click", json!({ "x": 10, "y": 20, "screen": "bad" })),
         ("corr_bad_drag", "drag", json!({ "from_x": 1, "from_y": 2, "to_x": 3, "to_y": 4, "screen": "bad" })),
         ("corr_bad_move", "move", json!({ "x": 10, "y": 20, "screen": 1 })),
@@ -359,36 +529,100 @@ pub(super) async fn screen_coords_dispatch_and_action_batch_propagate_and_valida
     );
     assert!(ocu_calls.lock().unwrap().is_empty());
 
-    // 4. action_batch rejects non-boolean screen flag before dispatch.
+    // 4. action_batch rejects non-boolean screen flag (including explicit null with app) before dispatch.
     click_calls.lock().unwrap().clear();
     extra_calls.lock().unwrap().clear();
-    mgr.dispatch(
-        json!({
-            "type": "computer.use",
-            "correlationId": "corr_batch_screen_bad",
-            "tool": "action_batch",
-            "arguments": {
-                "returnStateAfter": "none",
-                "steps": [
-                    { "tool": "drag", "arguments": { "from_x": 10, "from_y": 20, "to_x": 30, "to_y": 40, "screen": "bad" } }
-                ]
-            },
-            "timeoutMs": 3000
-        }),
-        out_tx.clone(),
-        auth_rx.clone(),
-    )
-    .await;
-    let batch_bad = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(batch_bad["ok"], false, "{batch_bad}");
-    assert!(
-        batch_bad["error"].as_str().unwrap_or("").contains("invalid_screen_flag"),
-        "{batch_bad}"
-    );
+    for (corr, step) in [
+        (
+            "corr_batch_screen_bad",
+            json!({ "tool": "drag", "arguments": { "from_x": 10, "from_y": 20, "to_x": 30, "to_y": 40, "screen": "bad" } }),
+        ),
+        (
+            "corr_batch_screen_null",
+            json!({ "tool": "click", "arguments": { "app": "Calc", "x": 10, "y": 20, "screen": null } }),
+        ),
+    ] {
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": corr,
+                "tool": "action_batch",
+                "arguments": {
+                    "returnStateAfter": "none",
+                    "steps": [step]
+                },
+                "timeoutMs": 3000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let batch_bad = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch_bad["ok"], false, "{batch_bad}");
+        assert!(
+            batch_bad["error"].as_str().unwrap_or("").contains("invalid_screen_flag"),
+            "{batch_bad}"
+        );
+    }
     assert!(click_calls.lock().unwrap().is_empty());
     assert!(extra_calls.lock().unwrap().is_empty());
     assert!(ocu_calls.lock().unwrap().is_empty());
+
+    // 5. macOS platform override: screen=true + smooth=true stays on native click path (both single & batch, with & without app) with 0 OCU calls.
+    {
+        let _mac_guard = DirectClickPlatformOverrideGuard::install(true);
+        click_calls.lock().unwrap().clear();
+        ocu_calls.lock().unwrap().clear();
+        for (corr, arguments) in [
+            ("corr_mac_sm_no_app", json!({ "x": 10, "y": 20, "screen": true, "smooth": true })),
+            ("corr_mac_sm_app", json!({ "app": "LibreOffice", "x": 10, "y": 20, "screen": true, "smooth": true })),
+        ] {
+            mgr.dispatch(
+                json!({
+                    "type": "computer.use",
+                    "correlationId": corr,
+                    "tool": "click",
+                    "arguments": arguments,
+                    "timeoutMs": 3000
+                }),
+                out_tx.clone(),
+                auth_rx.clone(),
+            )
+            .await;
+            let resp = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(resp["ok"], true, "{corr}: {resp}");
+        }
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_mac_sm_batch",
+                "tool": "action_batch",
+                "arguments": {
+                    "returnStateAfter": "none",
+                    "steps": [
+                        { "tool": "click", "arguments": { "x": 1, "y": 2, "screen": true, "smooth": true } },
+                        { "tool": "click", "arguments": { "app": "LibreOffice", "x": 3, "y": 4, "screen": true, "smooth": true } }
+                    ]
+                },
+                "timeoutMs": 3000
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let batch_mac = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch_mac["ok"], true, "{batch_mac}");
+        assert_eq!(click_calls.lock().unwrap().len(), 4);
+        assert!(click_calls.lock().unwrap().iter().all(|c| c.coords_are_screen && c.smooth));
+        assert!(ocu_calls.lock().unwrap().is_empty());
+    }
 }

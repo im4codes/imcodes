@@ -779,7 +779,7 @@ pub(super) struct CoordinateClickArgs {
 
 pub(super) fn parse_screen_coords_flag(args: &Map<String, Value>) -> Option<bool> {
     match args.get("screen") {
-        None | Some(Value::Null) => Some(false),
+        None => Some(false),
         Some(Value::Bool(b)) => Some(*b),
         Some(_) => None,
     }
@@ -868,7 +868,7 @@ pub(super) fn parse_fast_coordinate_click_args(tool: &str, args: &Map<String, Va
 }
 
 pub(super) fn should_use_direct_coordinate_click_for_platform(is_macos: bool, parsed: &CoordinateClickArgs) -> bool {
-    if is_macos {
+    if is_macos && !parsed.coords_are_screen {
         !parsed.smooth
     } else {
         true
