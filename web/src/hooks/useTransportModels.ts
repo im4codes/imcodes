@@ -366,6 +366,29 @@ function buildInitialModelState(
   };
 }
 
+export function resolveTransportModelCatalogKey(
+  ws: WsClient | null | undefined,
+  agentType: string | undefined | null,
+  options?: {
+    ccPreset?: string | null;
+    sessionName?: string | null;
+    targetScope?: string | null;
+  },
+): { scope: string; catalogIdentity: string } {
+  const explicitRelayOrigin = ws?.getExternalRelayOrigin?.() ?? null;
+  const explicitAccountUserId = ws?.getExplicitAccountUserId?.();
+  const baseTargetScope = options?.targetScope?.trim() ?? '';
+  const authScope = getCurrentAuthScopeKey(explicitRelayOrigin, explicitAccountUserId);
+  const scope = baseTargetScope ? `${authScope}\0${baseTargetScope}` : authScope;
+  const catalogIdentity = buildTransportModelCatalogIdentity({
+    agentType,
+    ccPreset: options?.ccPreset,
+    sessionName: options?.sessionName,
+    targetScope: scope,
+  });
+  return { scope, catalogIdentity };
+}
+
 export function useTransportModels(
   ws: WsClient | null,
   agentType: string | undefined | null,
@@ -378,16 +401,10 @@ export function useTransportModels(
   // catalogue identity: two nodes or shared owner machines can resolve to
   // completely different providers and model sets. Never retain or fall back
   // to another node's entries while switching targets.
-  const explicitRelayOrigin = ws?.getExternalRelayOrigin?.() ?? null;
-  const explicitAccountUserId = ws?.getExplicitAccountUserId?.();
-  const baseTargetScope = targetScope?.trim() ?? '';
-  const authScope = getCurrentAuthScopeKey(explicitRelayOrigin, explicitAccountUserId);
-  const scope = baseTargetScope ? `${authScope}\0${baseTargetScope}` : authScope;
-  const catalogIdentity = buildTransportModelCatalogIdentity({
-    agentType,
+  const { scope, catalogIdentity } = resolveTransportModelCatalogKey(ws, agentType, {
     ccPreset,
     sessionName,
-    targetScope: scope,
+    targetScope,
   });
   const [stateEntry, setStateEntry] = useState<{ identity: string; state: TransportModelState }>(() => ({
     identity: catalogIdentity,
@@ -575,4 +592,114 @@ export function useTransportModels(
     ...activeState,
     refresh: () => fetchModels(true),
   };
+}
+
+/**
+ * On-demand dynamic model loader for a batch of transport agent types bound to
+ * a single target WS/server scope (e.g. the department Advisory Council modal).
+ * Writes responses straight into the canonical scoped cache so pickers and
+ * model helpers read the exact same authoritative catalog.
+ */
+export function useTransportModelsForAgents(
+  ws: WsClient | null | undefined,
+  agentTypes: readonly string[],
+  targetScope?: string | null,
+): Readonly<Record<string, CachedTransportModelCatalog | null>> {
+  const agentsKey = agentTypes.filter((a) => supportsDynamicTransportModels(a)).sort().join('\0');
+  const scopeKey = targetScope?.trim() ?? '';
+  const wsConnected = Boolean(ws && ws.connected !== false);
+  const [catalogs, setCatalogs] = useState<Record<string, CachedTransportModelCatalog | null>>({});
+
+  useEffect(() => {
+    ensureAuthCleanup();
+    if (!agentsKey) {
+      setCatalogs({});
+      return undefined;
+    }
+    const types = agentsKey.split('\0').filter(Boolean);
+    const initial: Record<string, CachedTransportModelCatalog | null> = {};
+    for (const agentType of types) {
+      const { scope, catalogIdentity } = resolveTransportModelCatalogKey(ws, agentType, {
+        targetScope: scopeKey || null,
+      });
+      initial[agentType] = readCachedTransportModels(catalogIdentity, agentType, scope);
+    }
+    setCatalogs(initial);
+
+    if (!ws || !wsConnected) {
+      return undefined;
+    }
+
+    const startCatalogGen = catalogCacheGeneration;
+    const validSet = new Set(types);
+    const unsub = typeof ws.onMessage === 'function'
+      ? ws.onMessage((msg) => {
+          if (catalogCacheGeneration !== startCatalogGen) return;
+          const raw = msg as unknown as Record<string, unknown>;
+          if (raw.type === DAEMON_MSG.RECONNECTED) {
+            for (const agentType of types) {
+              const force = agentType === 'grok-sdk'
+                || agentType === HERMES_AGENT_PROVIDER_ID
+                || agentType === AGY_SDK_PROVIDER_ID
+                || agentType === 'opencode-sdk';
+              if (typeof ws.requestTransportModels === 'function') {
+                ws.requestTransportModels({ agentType, ...(force ? { force: true } : {}) });
+              } else {
+                ws.send({
+                  type: TRANSPORT_MSG.LIST_MODELS,
+                  requestId: `models-${agentType}-${Date.now()}`,
+                  agentType,
+                  ...(force ? { force: true } : {}),
+                });
+              }
+            }
+            return;
+          }
+          if (raw.type !== TRANSPORT_MSG.MODELS_RESPONSE) return;
+          const replyAgent = typeof raw.agentType === 'string' ? raw.agentType : '';
+          if (!validSet.has(replyAgent)) return;
+          const replyPreset = typeof raw.ccPreset === 'string' ? raw.ccPreset.trim() : '';
+          if (replyPreset) return;
+          if (typeof raw.error === 'string' && raw.error.length > 0) return;
+          const catalog = normalizeCatalog({
+            models: validTransportModels(raw.models),
+            ...(typeof raw.defaultModel === 'string' ? { defaultModel: raw.defaultModel } : {}),
+            ...(typeof raw.isAuthenticated === 'boolean' ? { isAuthenticated: raw.isAuthenticated } : {}),
+          }, replyAgent);
+          if (!catalog) return;
+          const { scope, catalogIdentity } = resolveTransportModelCatalogKey(ws, replyAgent, {
+            targetScope: scopeKey || null,
+          });
+          writeCachedTransportModels(catalogIdentity, replyAgent, catalog, scope);
+          setCatalogs((prev) => ({ ...prev, [replyAgent]: { ...catalog, hasLiveCatalog: true } }));
+        })
+      : undefined;
+
+    for (const agentType of types) {
+      const force = agentType === 'grok-sdk'
+        || agentType === HERMES_AGENT_PROVIDER_ID
+        || agentType === AGY_SDK_PROVIDER_ID
+        || agentType === 'opencode-sdk';
+      try {
+        if (typeof ws.requestTransportModels === 'function') {
+          ws.requestTransportModels({ agentType, ...(force ? { force: true } : {}) });
+        } else {
+          ws.send({
+            type: TRANSPORT_MSG.LIST_MODELS,
+            requestId: `models-${agentType}-${Math.random().toString(36).slice(2)}-${Date.now()}`,
+            agentType,
+            ...(force ? { force: true } : {}),
+          });
+        }
+      } catch {
+        // Ignore transient send errors; cached/fallback entries remain usable.
+      }
+    }
+
+    return () => {
+      unsub?.();
+    };
+  }, [ws, wsConnected, agentsKey, scopeKey]);
+
+  return catalogs;
 }

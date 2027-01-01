@@ -9,7 +9,10 @@ import {
   formatTransportModelLabel,
   getStaticFallbackModels,
   readCachedTransportModels,
+  resolveTransportModelCatalogKey,
+  type CachedTransportModelCatalog,
 } from '../../hooks/useTransportModels.js';
+import type { WsClient } from '../../ws-client.js';
 import {
   buildSelectableOrgAgentTypes,
   isAgentAvailabilityEntryUsable,
@@ -53,14 +56,22 @@ export function buildDepartmentCouncilContext(input: {
   serverSessions?: readonly DepartmentCouncilSessionMeta[];
   availability?: AgentAvailabilityMap | null;
   availabilityDetecting?: boolean;
+  availabilityFailed?: boolean;
   hasHostConnection?: boolean;
+  targetWs?: WsClient | null;
+  targetServerId?: string | null;
+  dynamicCatalogs?: Readonly<Record<string, CachedTransportModelCatalog | null>>;
 }): DepartmentCouncilModelContext {
   const {
     unit,
     serverSessions = [],
     availability,
     availabilityDetecting = false,
+    availabilityFailed = false,
     hasHostConnection = true,
+    targetWs = null,
+    targetServerId,
+    dynamicCatalogs,
   } = input;
 
   const boundSessionName = unit.headSessionKey?.trim() ?? '';
@@ -127,6 +138,16 @@ export function buildDepartmentCouncilContext(input: {
     };
   }
 
+  if (availabilityFailed) {
+    return {
+      brainAgentType,
+      brainProviderFamily,
+      brainModel,
+      availableModels: [],
+      availabilityStatus: 'unavailable',
+    };
+  }
+
   if (availability) {
     const usableAgents = selectableAgents.filter((a) => isAgentAvailabilityEntryUsable(availability[a.id]));
     if (usableAgents.length === 0) {
@@ -157,10 +178,31 @@ export function buildDepartmentCouncilContext(input: {
       pushOption(sAgent, sFamily, sModel);
     }
 
+    const effectiveTargetScope = targetServerId?.trim() || unit.headServerId?.trim() || null;
     for (const agent of usableAgents) {
-      const cached = readCachedTransportModels(agent.id);
+      const liveLoaded = dynamicCatalogs?.[agent.id];
+      const { scope, catalogIdentity } = resolveTransportModelCatalogKey(targetWs, agent.id, {
+        targetScope: effectiveTargetScope,
+      });
+      const scopedCached = readCachedTransportModels(catalogIdentity, agent.id, scope);
+      const sessionScopedCached = (boundSessionName && brainAgentType === agent.id)
+        ? (() => {
+            const key = resolveTransportModelCatalogKey(targetWs, agent.id, {
+              sessionName: boundSessionName,
+              targetScope: effectiveTargetScope,
+            });
+            return readCachedTransportModels(key.catalogIdentity, agent.id, key.scope);
+          })()
+        : null;
+      const preferredCatalog = (liveLoaded?.hasLiveCatalog && liveLoaded.models.length > 0)
+        ? liveLoaded
+        : (sessionScopedCached?.hasLiveCatalog && sessionScopedCached.models.length > 0)
+          ? sessionScopedCached
+          : (scopedCached?.hasLiveCatalog && scopedCached.models.length > 0)
+            ? scopedCached
+            : (liveLoaded?.models.length ? liveLoaded : (scopedCached?.models.length ? scopedCached : null));
       const fallback = getStaticFallbackModels(agent.id);
-      const models = (cached?.models?.length ? cached.models : fallback?.models) ?? [];
+      const models = (preferredCatalog?.models?.length ? preferredCatalog.models : fallback?.models) ?? [];
       const family = resolvePeerAuditProviderFamily({ agentType: agent.id });
       for (const m of models) {
         pushOption(agent.id, family, m.id, formatTransportModelLabel(m));

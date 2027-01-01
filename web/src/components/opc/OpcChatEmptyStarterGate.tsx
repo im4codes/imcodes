@@ -25,6 +25,7 @@ export interface OpcChatEmptyStarterGateProps {
   sessionId: string;
   starterSkipScopeKey: string;
   accountUserId?: string | null;
+  accountReady?: boolean;
   externalRelayOrigin?: string | null;
   sessions?: readonly OpcChatEmptyStarterSessionRef[];
   nonDeveloperMode: boolean;
@@ -39,6 +40,7 @@ export function OpcChatEmptyStarterGate({
   sessionId,
   starterSkipScopeKey,
   accountUserId,
+  accountReady = true,
   externalRelayOrigin,
   sessions,
   nonDeveloperMode,
@@ -54,7 +56,7 @@ export function OpcChatEmptyStarterGate({
       accountUserId,
       relayOrigin: externalRelayOrigin,
     },
-    { autoFetch: Boolean(serverId) },
+    { autoFetch: Boolean(serverId && accountReady && accountKey) },
   );
 
   const sessionKeys = useMemo(() => {
@@ -63,8 +65,12 @@ export function OpcChatEmptyStarterGate({
     return match ? extractSessionOrgProjectKeys(match) : undefined;
   }, [sessionId, sessions]);
 
+  const effectiveAccountKey = accountReady && accountKey && orgUnitsState.accountKey === accountKey
+    ? accountKey
+    : '';
+
   const result = resolveChatStarterMode({
-    accountKey,
+    accountKey: effectiveAccountKey,
     serverId,
     sessionId,
     projectKey: sessionKeys?.projectKey,
@@ -105,7 +111,7 @@ export function OpcChatEmptyStarterGate({
     return res;
   }, [accountKey, onboardingKind, onSelectPrompt]);
 
-  if (result.mode === 'suppress') {
+  if (!accountReady || !accountKey || orgUnitsState.accountKey !== accountKey || result.mode === 'suppress') {
     return <>{fallback}</>;
   }
 

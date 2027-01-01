@@ -35,7 +35,9 @@ interface AvailabilityStoreEntry {
   checkedAt: number;
   lastRequestedAt: number;
   detectSeq: number;
+  resultSeq: number;
   detecting: boolean;
+  lastProbeFailed: boolean;
   detectTimer: ReturnType<typeof setTimeout> | null;
   installStates: Partial<Record<string, AgentInstallState>>;
   ackTimers: Map<string, ReturnType<typeof setTimeout>>;
@@ -57,7 +59,9 @@ function getOrCreateStore(ws: WsClient): AvailabilityStoreEntry {
       checkedAt: 0,
       lastRequestedAt: 0,
       detectSeq: 0,
+      resultSeq: 0,
       detecting: false,
+      lastProbeFailed: false,
       detectTimer: null,
       installStates: {},
       ackTimers: new Map(),
@@ -159,12 +163,14 @@ function requestDetect(store: AvailabilityStoreEntry, ws: WsClient, forceRefresh
   store.detectSeq += 1;
   store.lastRequestedAt = Date.now();
   store.detecting = true;
+  store.lastProbeFailed = false;
   store.needsInstallSync = false;
   clearDetectTimer(store);
   store.detectTimer = setTimeout(() => {
     store.detectTimer = null;
     if (!store.detecting) return;
     store.detecting = false;
+    store.lastProbeFailed = true;
     notifyStore(store);
     cleanupWsSubscriptionIfIdle(store);
   }, DEFAULT_DETECT_TIMEOUT_MS);
@@ -174,6 +180,7 @@ function requestDetect(store: AvailabilityStoreEntry, ws: WsClient, forceRefresh
   } catch {
     clearDetectTimer(store);
     store.detecting = false;
+    store.lastProbeFailed = true;
     notifyStore(store);
   }
 }
@@ -190,8 +197,10 @@ function ensureWsSubscription(store: AvailabilityStoreEntry, ws: WsClient): void
       }
       const nextAgents = msg.agents ?? {};
       store.agents = nextAgents;
+      store.resultSeq += 1;
       clearDetectTimer(store);
       store.detecting = false;
+      store.lastProbeFailed = false;
       store.needsInstallSync = false;
 
       for (const [agentId, state] of Object.entries(store.installStates)) {
@@ -255,6 +264,12 @@ function ensureWsSubscription(store: AvailabilityStoreEntry, ws: WsClient): void
 
     if (msg.type === MSG_DAEMON_OFFLINE) {
       let changed = failUnackedInstalls(store, { errorCode: 'offline' });
+      if (store.detecting) {
+        clearDetectTimer(store);
+        store.detecting = false;
+        store.lastProbeFailed = true;
+        changed = true;
+      }
       if (hasActiveRunningInstall(store)) {
         store.needsInstallSync = true;
         changed = true;
@@ -281,6 +296,7 @@ export interface UseAgentAvailabilityOptions {
 export interface UseAgentAvailabilityResult {
   availability: AgentAvailabilityMap | null;
   detecting: boolean;
+  probeFailed: boolean;
   installStates: Partial<Record<string, AgentInstallState>>;
   refresh: (forceRefresh?: boolean) => void;
   installAgent: (agentId: SessionAgentType) => void;
@@ -339,6 +355,12 @@ export function useAgentAvailability(
 
     if (!isConnected) {
       let changed = failUnackedInstalls(store, { errorCode: 'offline' });
+      if (store.detecting) {
+        clearDetectTimer(store);
+        store.detecting = false;
+        store.lastProbeFailed = true;
+        changed = true;
+      }
       if (hasActiveRunningInstall(store)) {
         store.needsInstallSync = true;
         changed = true;
@@ -419,6 +441,7 @@ export function useAgentAvailability(
   return {
     availability: store?.agents ?? null,
     detecting: store?.detecting ?? false,
+    probeFailed: store?.lastProbeFailed ?? false,
     installStates: store?.installStates ?? {},
     refresh,
     installAgent,
@@ -426,22 +449,26 @@ export function useAgentAvailability(
 }
 
 /**
- * Imperatively probe live agent availability for a specific WS connection,
- * reusing the exact same per-WS cache and detection protocol as `useAgentAvailability`.
+ * Imperatively probe live agent availability for a specific connected WS.
+ * - Never returns stale cached availability after disconnect, error, or timeout.
+ * - Defaults to `force: true` so activation always validates live login state.
+ * - Coalesces onto an already in-flight probe without sending a duplicate request.
  */
 export function probeAgentAvailability(
   ws: WsClient | null | undefined,
   options?: { force?: boolean; timeoutMs?: number },
 ): Promise<AgentAvailabilityMap | null> {
-  if (!ws) return Promise.resolve(null);
+  if (!ws || ws.connected === false) return Promise.resolve(null);
   const store = getOrCreateStore(ws);
-  if (!options?.force && store.agents) {
+  const force = options?.force !== false;
+  if (!force && store.agents && Date.now() - store.checkedAt <= DEFAULT_STALE_MS) {
     return Promise.resolve(store.agents);
   }
   if (typeof ws.detectAgents !== 'function') {
     return Promise.resolve(store.agents ?? null);
   }
   const timeoutMs = options?.timeoutMs ?? DEFAULT_DETECT_TIMEOUT_MS;
+  const startResultSeq = store.resultSeq;
   return new Promise<AgentAvailabilityMap | null>((resolve) => {
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
@@ -457,17 +484,21 @@ export function probeAgentAvailability(
       resolve(result);
     };
     const onChange = () => {
+      if (ws.connected === false) {
+        finish(null);
+        return;
+      }
       if (!store.detecting) {
-        finish(store.agents ?? null);
+        finish(store.resultSeq > startResultSeq ? (store.agents ?? null) : null);
       }
     };
     store.subscribers.add(onChange);
     ensureWsSubscription(store, ws);
     timer = setTimeout(() => {
-      finish(store.agents ?? null);
+      finish(null);
     }, timeoutMs);
     if (!store.detecting) {
-      requestDetect(store, ws, Boolean(options?.force));
+      requestDetect(store, ws, force);
     }
   });
 }

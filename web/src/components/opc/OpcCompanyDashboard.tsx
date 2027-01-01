@@ -54,7 +54,7 @@ import {
 } from './OpcDepartmentQuickModals.js';
 import { OrgDispatchChatCard } from './OrgDispatchChatCard.js';
 import type { DepartmentCouncilSessionMeta } from './opc-council-models.js';
-import { resolveDepartmentTargetServerId } from './opc-target-server.js';
+import { isUsableConnectedWs, resolveDepartmentTargetServerId } from './opc-target-server.js';
 
 export interface OpcCompanyDashboardProps {
   accountUserId?: string | null;
@@ -256,7 +256,7 @@ export function OpcCompanyDashboard({
   const [editingUnit, setEditingUnit] = useState<OrgUnitRecord | null>(null);
   const [addingDept, setAddingDept] = useState(false);
   const [equippingUnit, setEquippingUnit] = useState<OrgUnitRecord | null>(null);
-  const [councilUnit, setCouncilUnit] = useState<OrgUnitRecord | null>(null);
+  const [councilUnitId, setCouncilUnitId] = useState<string | null>(null);
 
   useEffect(() => {
     setCompanyRulesDraft(rootUnit?.identityContent ?? '');
@@ -301,56 +301,65 @@ export function OpcCompanyDashboard({
 
   const handleActivateDepartment = async (unit: OrgUnitRecord) => {
     if (activatingUnitId) return;
-    setActivatingUnitId(unit.id);
+    const latestUnit = unitsById.get(unit.id) ?? unit;
+    setActivatingUnitId(latestUnit.id);
     setActivationErrors((prev) => {
       const next = { ...prev };
-      delete next[unit.id];
+      delete next[latestUnit.id];
       return next;
     });
     try {
       const targetSrvId = resolveDepartmentTargetServerId({
-        unit,
+        unit: latestUnit,
         rootUnit,
         selectedServerId,
         onlineServers,
       });
       if (!targetSrvId) {
-        setActivationErrors((prev) => ({ ...prev, [unit.id]: t('orgUnits.errors.server_offline') }));
+        setActivationErrors((prev) => ({ ...prev, [latestUnit.id]: t('orgUnits.errors.server_offline') }));
         return;
       }
-      const boundSrv = unit.headServerId?.trim();
-      const boundSess = unit.headSessionKey?.trim();
-      if (boundSrv && boundSess && !resolveServerSessionsEntry(boundSrv).loaded) {
-        const fresh = await loadSessionsForServer(boundSrv);
-        if (!fresh) {
-          setActivationErrors((prev) => ({ ...prev, [unit.id]: t('orgUnits.errors.generic') }));
+      const boundSrv = latestUnit.headServerId?.trim();
+      const boundSess = latestUnit.headSessionKey?.trim();
+      if (boundSrv && boundSess) {
+        const entry = resolveServerSessionsEntry(boundSrv);
+        if (entry.loaded && entry.sessions.some((s) => s.name === boundSess && s.state !== 'stopped')) {
+          jumpToUnit(latestUnit);
           return;
         }
-        if (fresh.some((s) => s.name === boundSess && s.state !== 'stopped')) {
-          jumpToUnit(unit);
-          return;
+        if (!entry.loaded) {
+          const fresh = await loadSessionsForServer(boundSrv);
+          if (!fresh) {
+            setActivationErrors((prev) => ({ ...prev, [latestUnit.id]: t('orgUnits.errors.generic') }));
+            return;
+          }
+          if (fresh.some((s) => s.name === boundSess && s.state !== 'stopped')) {
+            jumpToUnit(latestUnit);
+            return;
+          }
         }
       }
-      let targetWs = resolveServerWs
+      const candidateWs = resolveServerWs
         ? resolveServerWs(targetSrvId)
         : (targetSrvId === selectedServerId ? (ws ?? null) : null);
+      let targetWs = isUsableConnectedWs(candidateWs) ? candidateWs : null;
       let releaseWs: (() => void) | null = null;
       if (!targetWs && acquireServerWs) {
         const acquired = await acquireServerWs(targetSrvId);
-        targetWs = acquired.ws;
+        targetWs = isUsableConnectedWs(acquired.ws) ? acquired.ws : null;
         releaseWs = acquired.release;
       }
       if (!targetWs) {
-        setActivationErrors((prev) => ({ ...prev, [unit.id]: t('orgUnits.errors.server_no_connection') }));
+        setActivationErrors((prev) => ({ ...prev, [latestUnit.id]: t('orgUnits.errors.server_no_connection') }));
         return;
       }
       try {
-        const probedAvailability = await probeAgentAvailability(targetWs as never);
+        const probedAvailability = await probeAgentAvailability(targetWs as never, { force: true });
         if (!probedAvailability) {
-          setActivationErrors((prev) => ({ ...prev, [unit.id]: t('opcHub.wizard.noAiLoggedInHint') }));
+          setActivationErrors((prev) => ({ ...prev, [latestUnit.id]: t('opcHub.wizard.noAiLoggedInHint') }));
           return;
         }
-        const res = await launch.activateExistingUnit(unit, {
+        const res = await launch.activateExistingUnit(latestUnit, {
           preflightExisting: Boolean(boundSrv && boundSess),
           targetServerIdOverride: targetSrvId,
           availabilityOverride: probedAvailability,
@@ -358,7 +367,7 @@ export function OpcCompanyDashboard({
           wsOverride: targetWs,
         });
         if (!res.ok) {
-          setActivationErrors((prev) => ({ ...prev, [unit.id]: res.error }));
+          setActivationErrors((prev) => ({ ...prev, [latestUnit.id]: res.error }));
         } else {
           // Optimistically mark the activated session live on its actual server and reconcile via refresh.
           setSessionsByServer((prev) => {
@@ -647,7 +656,7 @@ export function OpcCompanyDashboard({
                   <button type="button" class="opc-btn opc-btn-ghost opc-btn-xs" onClick={() => setEditingUnit(unit)}>
                     {t('opcHub.actions.editDuty')}
                   </button>
-                  <button type="button" class="opc-btn opc-btn-ghost opc-btn-xs" onClick={() => setCouncilUnit(unit)}>
+                  <button type="button" class="opc-btn opc-btn-ghost opc-btn-xs" onClick={() => setCouncilUnitId(unit.id)}>
                     {t('opcHub.actions.configureCouncil')}
                   </button>
                   <button type="button" class="opc-btn opc-btn-ghost opc-btn-xs" onClick={() => setEquippingUnit(unit)}>
@@ -879,13 +888,16 @@ export function OpcCompanyDashboard({
           />
         );
       })()}
-      {councilUnit && (() => {
+      {(() => {
+        const councilUnit = councilUnitId ? (unitsById.get(councilUnitId) ?? null) : null;
+        if (!councilUnit) return null;
         const councilServerId = councilUnit.headServerId?.trim() ?? '';
-        const councilHostWs = councilServerId
+        const rawCouncilHostWs = councilServerId
           ? (resolveServerWs
             ? resolveServerWs(councilServerId)
             : (councilServerId === selectedServerId ? (ws ?? null) : null))
           : null;
+        const councilHostWs = isUsableConnectedWs(rawCouncilHostWs) ? rawCouncilHostWs : null;
         const councilServerSessions = councilServerId
           ? resolveServerSessionsEntry(councilServerId).sessions
           : [];
@@ -898,7 +910,7 @@ export function OpcCompanyDashboard({
             activating={activatingUnitId === councilUnit.id}
             activationError={activationErrors[councilUnit.id]}
             onActivateUnit={(u) => { void handleActivateDepartment(u); }}
-            onClose={() => setCouncilUnit(null)}
+            onClose={() => setCouncilUnitId(null)}
           />
         );
       })()}

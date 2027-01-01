@@ -17,12 +17,18 @@ import { createOrgUnitApi, updateOrgUnitApi } from '../../org-units-api.js';
 import { applyOrgUnitsSnapshot } from '../../stores/org-units-store.js';
 import { runAgentSkills } from '../../api/agent-skills.js';
 import { useAgentAvailability } from '../../hooks/useAgentAvailability.js';
-import type { OrgQuickLaunchWsLike } from '../../hooks/useOrgUnitQuickLaunch.js';
+import {
+  buildSelectableOrgAgentTypes,
+  isAgentAvailabilityEntryUsable,
+  type OrgQuickLaunchWsLike,
+} from '../../hooks/useOrgUnitQuickLaunch.js';
+import { useTransportModelsForAgents } from '../../hooks/useTransportModels.js';
 import { AdvisoryCouncilSettingsSection } from '../AdvisoryCouncilSettingsSection.js';
 import {
   buildDepartmentCouncilContext,
   type DepartmentCouncilSessionMeta,
 } from './opc-council-models.js';
+import { isUsableConnectedWs } from './opc-target-server.js';
 
 function renderInPortal(node: preact.JSX.Element) {
   return typeof document !== 'undefined' ? createPortal(node, document.body) : node;
@@ -333,28 +339,40 @@ export function DepartmentCouncilModal({
   useTopmostOverlayEscape(overlayRef, onClose);
   const [acquiredWs, setAcquiredWs] = useState<OrgQuickLaunchWsLike | null>(null);
   const [acquiring, setAcquiring] = useState(false);
+  const [acquireAttempt, setAcquireAttempt] = useState(0);
+  const [acquireFailed, setAcquireFailed] = useState(false);
+  const usableHostWs = isUsableConnectedWs(hostWs) ? hostWs : null;
 
   useEffect(() => {
     const serverId = unit.headServerId?.trim() ?? '';
-    if (!serverId || !unit.headSessionKey || hostWs || !acquireServerWs) {
+    if (!serverId || !unit.headSessionKey || usableHostWs || !acquireServerWs) {
       setAcquiredWs(null);
       setAcquiring(false);
+      setAcquireFailed(false);
       return undefined;
     }
     let cancelled = false;
     let releaseFn: (() => void) | null = null;
     setAcquiring(true);
+    setAcquireFailed(false);
     void acquireServerWs(serverId).then((res) => {
       if (cancelled) {
         res.release();
         return;
       }
       releaseFn = res.release;
-      setAcquiredWs(res.ws);
+      if (isUsableConnectedWs(res.ws)) {
+        setAcquiredWs(res.ws);
+        setAcquireFailed(false);
+      } else {
+        setAcquiredWs(null);
+        setAcquireFailed(true);
+      }
       setAcquiring(false);
     }).catch(() => {
       if (!cancelled) {
         setAcquiredWs(null);
+        setAcquireFailed(true);
         setAcquiring(false);
       }
     });
@@ -363,23 +381,64 @@ export function DepartmentCouncilModal({
       releaseFn?.();
       setAcquiredWs(null);
     };
-  }, [acquireServerWs, hostWs, unit.headServerId, unit.headSessionKey]);
+  }, [acquireAttempt, acquireServerWs, usableHostWs, unit.headServerId, unit.headSessionKey]);
 
-  const effectiveWs = hostWs ?? acquiredWs;
+  const effectiveWs = usableHostWs ?? (isUsableConnectedWs(acquiredWs) ? acquiredWs : null);
   const availabilityState = useAgentAvailability(
     (effectiveWs ?? null) as never,
     { enabled: Boolean(unit.headServerId && unit.headSessionKey && effectiveWs) },
+  );
+  const usableAgentIds = useMemo(() => {
+    if (!effectiveWs || availabilityState.detecting || availabilityState.probeFailed || !availabilityState.availability) {
+      return [];
+    }
+    return buildSelectableOrgAgentTypes()
+      .filter((a) => isAgentAvailabilityEntryUsable(availabilityState.availability?.[a.id]))
+      .map((a) => a.id);
+  }, [availabilityState.availability, availabilityState.detecting, availabilityState.probeFailed, effectiveWs]);
+  const dynamicCatalogs = useTransportModelsForAgents(
+    effectiveWs as never,
+    usableAgentIds,
+    unit.headServerId,
+  );
+  const hasFailedProbe = Boolean(
+    acquireFailed
+    || availabilityState.probeFailed
+    || (!acquiring && effectiveWs && !availabilityState.detecting && !availabilityState.availability),
   );
   const councilCtx = useMemo(
     () => buildDepartmentCouncilContext({
       unit,
       serverSessions,
-      availability: effectiveWs && !availabilityState.detecting ? availabilityState.availability : null,
+      availability: effectiveWs && !availabilityState.detecting && !availabilityState.probeFailed
+        ? availabilityState.availability
+        : null,
       availabilityDetecting: acquiring || Boolean(effectiveWs && availabilityState.detecting),
+      availabilityFailed: hasFailedProbe,
       hasHostConnection: Boolean(effectiveWs),
+      targetWs: effectiveWs as never,
+      targetServerId: unit.headServerId,
+      dynamicCatalogs,
     }),
-    [acquiring, availabilityState.availability, availabilityState.detecting, effectiveWs, serverSessions, unit],
+    [
+      acquiring,
+      availabilityState.availability,
+      availabilityState.detecting,
+      availabilityState.probeFailed,
+      dynamicCatalogs,
+      effectiveWs,
+      hasFailedProbe,
+      serverSessions,
+      unit,
+    ],
   );
+  const handleRetryCouncilProbe = () => {
+    if (effectiveWs) {
+      availabilityState.refresh(true);
+    } else if (acquireServerWs) {
+      setAcquireAttempt((n) => n + 1);
+    }
+  };
   return renderInPortal(
     <div ref={overlayRef} class="dialog-overlay opc-inline-backdrop" role="dialog" aria-modal="true" data-testid="opc-council-modal" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <div class="opc-inline-dialog opc-inline-dialog--wide">
@@ -397,7 +456,15 @@ export function DepartmentCouncilModal({
               )}
               {councilCtx.availabilityStatus === 'unavailable' && (
                 <div class="org-error-banner" role="alert" data-testid="opc-council-models-unavailable">
-                  {t('orgUnits.errors.server_no_connection')}
+                  <span>{t('orgUnits.errors.server_no_connection')}</span>
+                  <button
+                    type="button"
+                    class="opc-btn opc-btn-ghost opc-btn-xs"
+                    data-testid="opc-council-models-retry-btn"
+                    onClick={handleRetryCouncilProbe}
+                  >
+                    {t('common.retry', 'Retry')}
+                  </button>
                 </div>
               )}
               {councilCtx.availabilityStatus === 'empty' && (

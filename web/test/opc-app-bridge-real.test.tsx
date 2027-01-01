@@ -120,6 +120,22 @@ describe('Real App() production registerOpcAppBridge integration', () => {
               createdAt: 1000,
               updatedAt: 1000,
             },
+            {
+              id: 'u_sales',
+              userId: 'user-1',
+              parentId: 'u_hq',
+              kind: ORG_UNIT_KINDS.DEPARTMENT,
+              name: 'Sales Dept',
+              icon: null,
+              sortOrder: 10,
+              headServerId: 'srv-2',
+              headSessionKey: 'deck_sales_brain',
+              identityContent: '',
+              identityHash: '',
+              identityRevision: 1,
+              createdAt: 1000,
+              updatedAt: 1000,
+            },
           ],
           bindings: [],
         };
@@ -142,10 +158,10 @@ describe('Real App() production registerOpcAppBridge integration', () => {
     setupAppShellAfterEach();
   });
 
-  it('dismisses Settings and OPC Hub on jumpToSession (single & cross-server), openMcpSettings, pinTargetsToAggregate (with persistent global toast), and Escape layering', async () => {
+  it('opens Settings -> OPC Hub, enforces Escape layering, pins with persistent toast, jumps across servers dismissing Settings & Hub, prefills Chairman draft, and opens MCP panel', async () => {
     const [
       { App },
-      { getOpcAppBridge, requestCeoPromptDraft, requestOpenMcpWithQuery },
+      { getOpcAppBridge, useOpcHubTransientState, requestCeoPromptDraft, requestOpenMcpWithQuery },
       { __resetOrgUnitsStoreForTests, applyOrgUnitsSnapshot },
       { openOpcHub },
     ] = await Promise.all([
@@ -154,6 +170,11 @@ describe('Real App() production registerOpcAppBridge integration', () => {
       import('../src/stores/org-units-store.js'),
       import('../src/stores/org-units-modal-store.js'),
     ]);
+    let latestTransient: ReturnType<typeof useOpcHubTransientState> | null = null;
+    function TransientProbe() {
+      latestTransient = useOpcHubTransientState();
+      return null;
+    }
     __resetOrgUnitsStoreForTests();
     applyOrgUnitsSnapshot(
       {
@@ -176,13 +197,29 @@ describe('Real App() production registerOpcAppBridge integration', () => {
             createdAt: 1000,
             updatedAt: 1000,
           },
+          {
+            id: 'u_sales',
+            userId: 'user-1',
+            parentId: 'u_hq',
+            kind: ORG_UNIT_KINDS.DEPARTMENT,
+            name: 'Sales Dept',
+            icon: null,
+            sortOrder: 10,
+            headServerId: 'srv-2',
+            headSessionKey: 'deck_sales_brain',
+            identityContent: '',
+            identityHash: '',
+            identityRevision: 1,
+            createdAt: 1000,
+            updatedAt: 1000,
+          },
         ],
         bindings: [],
       },
       { accountUserId: 'user-1' },
     );
 
-    const { queryByTestId } = render(<App />);
+    const { queryByTestId } = render(<><App /><TransientProbe /></>);
 
     await waitFor(() => {
       expect(typeof getOpcAppBridge().jumpToSession).toBe('function');
@@ -190,7 +227,14 @@ describe('Real App() production registerOpcAppBridge integration', () => {
       expect(typeof getOpcAppBridge().openMcpSettings).toBe('function');
     });
 
-    // 1. Open OPC Hub -> open Add Dept child modal -> Escape closes child ONLY -> 2nd Escape closes Hub
+    // 1. Wait for authenticated App shell -> open real Settings view -> open OPC Hub -> Escape closes child ONLY -> 2nd Escape closes Hub
+    await waitFor(() => {
+      expect(screen.getByText('server-settings')).toBeTruthy();
+    }, { timeout: 10_000 });
+    fireEvent.click(screen.getByText('server-settings'));
+    await waitFor(() => {
+      expect(screen.getByText('settings-page')).toBeTruthy();
+    });
     act(() => { openOpcHub(); });
     await waitFor(() => {
       expect(screen.getByTestId('opc-hub-modal')).toBeTruthy();
@@ -204,7 +248,7 @@ describe('Real App() production registerOpcAppBridge integration', () => {
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(queryByTestId('opc-hub-modal')).toBeNull();
 
-    // 2. Pin target & activate workbench -> closes Hub AND renders global toast surviving Hub unmount
+    // 2. Pin target & activate workbench -> closes BOTH Settings & Hub AND renders persistent global toast
     act(() => { openOpcHub(); });
     await waitFor(() => {
       expect(screen.getByTestId('opc-hub-modal')).toBeTruthy();
@@ -217,24 +261,55 @@ describe('Real App() production registerOpcAppBridge integration', () => {
     });
     await waitFor(() => {
       expect(queryByTestId('opc-hub-modal')).toBeNull();
+      expect(screen.queryByText('settings-page')).toBeNull();
     });
     expect(getOpcAppBridge().isAggregateItemPinned?.('srv-2', 'deck_sales_brain')).toBe(true);
-    // Global toast survives closing OPC Hub!
     expect(document.querySelector('.toast-success')?.textContent).toContain('opcHub.status.pinnedToast');
 
-    // 3. Cross-server jumpToSession closes Hub and updates target server/session
+    // 3. Open Settings -> OPC Hub -> click real cross-server "Go to Chat" button for Sales Dept (srv-2)
+    fireEvent.click(screen.getByText('server-settings'));
+    await waitFor(() => {
+      expect(screen.getByText('settings-page')).toBeTruthy();
+    });
+    act(() => { openOpcHub(); });
+    await waitFor(() => {
+      expect(screen.getByTestId('opc-dept-primary-btn-u_sales')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId('opc-dept-primary-btn-u_sales'));
+    await waitFor(() => {
+      expect(queryByTestId('opc-hub-modal')).toBeNull();
+      expect(screen.queryByText('settings-page')).toBeNull();
+      expect(document.title).toContain('Host 2 · sales');
+    });
+
+    // 4. Cross-server Chairman/dispatch draft prefill dismisses Hub & Settings and populates pendingCeoDraft
+    fireEvent.click(screen.getByText('server-settings'));
+    await waitFor(() => {
+      expect(screen.getByText('settings-page')).toBeTruthy();
+    });
     act(() => { openOpcHub(); });
     await waitFor(() => {
       expect(screen.getByTestId('opc-hub-modal')).toBeTruthy();
     });
     act(() => {
-      requestCeoPromptDraft({ serverId: 'srv-1', sessionName: 'deck_hq_brain', prompt: 'Brief me' });
+      requestCeoPromptDraft({ serverId: 'srv-1', sessionName: 'deck_hq_brain', prompt: 'Brief me on Q4' });
     });
     await waitFor(() => {
       expect(queryByTestId('opc-hub-modal')).toBeNull();
+      expect(screen.queryByText('settings-page')).toBeNull();
+      expect(document.title).toContain('Host 1 · hq');
+    });
+    expect(latestTransient!.pendingCeoDraft).toMatchObject({
+      serverId: 'srv-1',
+      sessionName: 'deck_hq_brain',
+      prompt: 'Brief me on Q4',
     });
 
-    // 4. openMcpSettings closes Hub and opens SharedContextManagementPanel
+    // 5. openMcpSettings closes Hub & Settings, renders SharedContextManagementPanel visible, sets query
+    fireEvent.click(screen.getByText('server-settings'));
+    await waitFor(() => {
+      expect(screen.getByText('settings-page')).toBeTruthy();
+    });
     act(() => { openOpcHub(); });
     await waitFor(() => {
       expect(screen.getByTestId('opc-hub-modal')).toBeTruthy();
@@ -244,6 +319,9 @@ describe('Real App() production registerOpcAppBridge integration', () => {
     });
     await waitFor(() => {
       expect(queryByTestId('opc-hub-modal')).toBeNull();
+      expect(screen.queryByText('settings-page')).toBeNull();
+      expect(screen.getByText('shared-context-management')).toBeTruthy();
     });
-  }, 20_000);
+    expect(latestTransient!.pendingMcpQuery?.query).toBe('github');
+  }, 30_000);
 });

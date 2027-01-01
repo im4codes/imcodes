@@ -54,9 +54,9 @@ vi.mock('../src/api/advisory-council.js', () => ({
 
 vi.mock('../src/hooks/useAgentAvailability.js', () => ({
   useAgentAvailability: (ws: object | null) => {
-    if (!ws) return { detecting: false, availability: null, installStates: {}, refresh: vi.fn(), installAgent: vi.fn() };
+    if (!ws) return { detecting: false, probeFailed: false, availability: null, installStates: {}, refresh: vi.fn(), installAgent: vi.fn() };
     const entry = mockWsAvailability.get(ws) ?? { detecting: false, availability: null };
-    return { ...entry, installStates: {}, refresh: vi.fn(), installAgent: vi.fn() };
+    return { ...entry, probeFailed: false, installStates: {}, refresh: vi.fn(), installAgent: vi.fn() };
   },
   probeAgentAvailability: async (ws: object | null) => {
     if (!ws) return null;

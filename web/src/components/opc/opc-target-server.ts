@@ -1,6 +1,12 @@
 import type { OrgUnitRecord } from '@shared/org-units.js';
 import type { OrgQuickLaunchServerOption } from '../../hooks/useOrgUnitQuickLaunch.js';
 
+export function isUsableConnectedWs<T extends { connected?: boolean }>(
+  ws: T | null | undefined,
+): ws is T {
+  return Boolean(ws && ws.connected !== false);
+}
+
 export function isOrgLaunchServerOnline(
   serverId: string | null | undefined,
   onlineServers: readonly OrgQuickLaunchServerOption[] = [],
