@@ -725,6 +725,7 @@ import {
 } from '../../../shared/session-mcp-control.js';
 import { SUPERVISION_AUTO_RESOLVE_MSG } from '../../../shared/supervision-auto-resolve.js';
 import { EXECUTION_POOL_SWITCH_MODELS_MSG } from '../../../shared/execution-pool-mcp.js';
+import { IMPORTANT_MEMORY_COMPACTION_WS } from '../../../shared/important-memory-compaction.js';
 import {
   GLOBAL_TASK_FLEET_SNAPSHOT_MSG,
   isGlobalTaskTerminalStatus,
@@ -14997,7 +14998,8 @@ export class WsBridge {
       || type === SESSION_CONTROL_RPC_MSG.RENAME_RESPONSE
       || type === SESSION_CONTROL_RPC_MSG.CREATE_RESPONSE
       || type === SUPERVISION_AUTO_RESOLVE_MSG.RESPONSE
-      || type === EXECUTION_POOL_SWITCH_MODELS_MSG.RESPONSE) {
+      || type === EXECUTION_POOL_SWITCH_MODELS_MSG.RESPONSE
+      || type === IMPORTANT_MEMORY_COMPACTION_WS.RESPONSE) {
       const requestId = typeof msg.requestId === 'string' ? msg.requestId : undefined;
       if (requestId) this.machineConfigRequests.resolve(requestId, msg);
       return;

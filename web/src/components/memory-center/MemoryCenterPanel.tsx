@@ -181,7 +181,16 @@ export function MemoryCenterPanel({
               availableProjects={availableProjects}
             />
           )}
-          {activeTab === 'identity' && <IdentityRulesTab onOpenIdentityEditor={onOpenIdentityEditor} />}
+          {activeTab === 'identity' && (
+            <IdentityRulesTab
+              onOpenIdentityEditor={onOpenIdentityEditor}
+              serverId={state.serverId}
+              projectKey={state.projectKey}
+              canonicalProjectKey={state.canonicalProjectKey}
+              accountUserId={state.accountUserId}
+              sharedSession={state.sharedSession}
+            />
+          )}
           {activeTab === 'history' && <AutoHistoryTab onOpenLegacyHistory={onOpenLegacyHistory} />}
         </div>
       </div>

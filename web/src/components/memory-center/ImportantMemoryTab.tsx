@@ -28,6 +28,14 @@ import {
   restoreImportantMemoryApi,
   subscribeImportantMemoriesUpdated,
 } from './important-memory-api.js';
+import { ConflictBanner } from './ConflictBanner.js';
+import {
+  CompactionStatusPanels,
+  CompactionToolbarButtons,
+  useCompactionController,
+} from './CompactionControls.js';
+import { fetchConflictGroupsApi } from './important-memory-compaction-api.js';
+import type { ConflictGroupSummary } from '@shared/important-memory-compaction.js';
 
 export interface ImportantMemoryTabProps {
   initialScopeType: ImportantMemoryScopeType;
@@ -120,6 +128,7 @@ export function ImportantMemoryTab({
   const [tierFilter, setTierFilter] = useState<'all' | ImportantMemoryTier>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [items, setItems] = useState<ImportantMemoryRecord[]>([]);
+  const [conflictGroups, setConflictGroups] = useState<ConflictGroupSummary[]>([]);
   const [unfilteredAlwaysTokens, setUnfilteredAlwaysTokens] = useState<number>(0);
   const [fetchedIdentityTokens, setFetchedIdentityTokens] = useState<number>(0);
   const [loading, setLoading] = useState(true);
@@ -218,6 +227,7 @@ export function ImportantMemoryTab({
     if (prevAccountRef.current !== accountUserId) {
       prevAccountRef.current = accountUserId;
       setItems([]);
+      setConflictGroups([]);
       setEditor(null);
       setSimilarHints([]);
       setError(null);
@@ -266,7 +276,31 @@ export function ImportantMemoryTab({
     sharedSession,
   }), [serverId, accountUserId, sharedSession]);
 
+  const conflictScopeToken = `${accountUserId ?? ''}\0${sharedSession ? '1' : '0'}\0${scopeType}\0${activeScopeId}\0${viewTrash ? '1' : '0'}`;
+  const conflictScopeTokenRef = useRef(conflictScopeToken);
+  conflictScopeTokenRef.current = conflictScopeToken;
+  const prevConflictScopeTokenRef = useRef(conflictScopeToken);
+  const conflictReqGenRef = useRef(0);
+
+  // Immediately clear stale conflict groups whenever account, shared state, scope, or trash tab changes.
+  useEffect(() => {
+    if (prevConflictScopeTokenRef.current !== conflictScopeToken) {
+      prevConflictScopeTokenRef.current = conflictScopeToken;
+      conflictReqGenRef.current += 1;
+      setConflictGroups([]);
+    }
+  }, [conflictScopeToken]);
+
+  const compaction = useCompactionController({
+    scopeType,
+    scopeId: activeScopeId,
+    mutationOpts,
+    onError: setError,
+  });
+
   const loadItems = useCallback(async () => {
+    const reqScopeToken = conflictScopeTokenRef.current;
+    const reqConflictGen = ++conflictReqGenRef.current;
     setLoading(true);
     setError(null);
     try {
@@ -283,8 +317,24 @@ export function ImportantMemoryTab({
         serverId,
         accountUserId,
       });
+      if (reqScopeToken !== conflictScopeTokenRef.current) return;
       const loaded = Array.isArray(data.memories) ? data.memories : [];
       setItems(loaded);
+      // Fetch complete conflict groups independently of list filters/pagination,
+      // guarded by generation + scope token so late responses from old scopes never overwrite!
+      if (!viewTrash) {
+        void fetchConflictGroupsApi({ scopeType, scopeId: activeScopeId }, mutationOpts)
+          .then((res) => {
+            if (reqConflictGen !== conflictReqGenRef.current || reqScopeToken !== conflictScopeTokenRef.current) return;
+            setConflictGroups(Array.isArray(res.groups) ? res.groups : []);
+          })
+          .catch(() => {
+            if (reqConflictGen !== conflictReqGenRef.current || reqScopeToken !== conflictScopeTokenRef.current) return;
+            setConflictGroups([]);
+          });
+      } else {
+        setConflictGroups([]);
+      }
       // Always compute the combined budget from ALL pages of the unfiltered
       // active inherited pool (independent of showInherited, filters, or trash).
       void fetchAllActiveImportantMemories({
@@ -556,6 +606,7 @@ export function ImportantMemoryTab({
         </div>
 
         <div class="mc-toolbar-actions">
+          <CompactionToolbarButtons controller={compaction} disabled={missingCreateScopeId || viewTrash} />
           <button type="button" class="mc-btn mc-btn-secondary mc-btn-sm" data-testid="mc-export-btn" onClick={handleExport}>
             {t('memoryCenter.exportMarkdown')}
           </button>
@@ -570,6 +621,18 @@ export function ImportantMemoryTab({
           </button>
         </div>
       </div>
+
+      <CompactionStatusPanels controller={compaction} />
+
+      {!viewTrash && (
+        <ConflictBanner
+          groups={conflictGroups}
+          mutationOpts={mutationOpts}
+          scopeToken={conflictScopeToken}
+          onError={setError}
+          onResolved={() => { void loadItems(); }}
+        />
+      )}
 
       {scopeType === IMPORTANT_MEMORY_SCOPE_TYPES.ORG_UNIT && (
         <div class="mc-filters">

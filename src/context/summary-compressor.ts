@@ -1232,6 +1232,52 @@ export async function summarizeTextWithCompressionModel(
   });
 }
 
+export interface StructuredCompressionPromptInput {
+  systemPrompt: string;
+  userPrompt: string;
+  maxTokens?: number;
+  modelConfig?: ContextModelConfig;
+  autoFallbackTiers?: readonly CompressionRuntimeTier[];
+  serverProxyCredentials?: ServerProxyCredentials;
+  fetchImpl?: typeof fetch;
+}
+
+/**
+ * Run an isolated single-shot structured prompt through the existing low-tier
+ * subscription compression channel (breaker, backup, and fallback tiers shared;
+ * zero extra paid API key required).
+ */
+export async function runStructuredCompressionPrompt(
+  input: StructuredCompressionPromptInput,
+): Promise<{ text: string; model: string; backend: string } | null> {
+  if (!acceptingCompression) return null;
+  const safeUser = redactSensitiveText(input.userPrompt.trim()).trim();
+  if (!safeUser) return null;
+
+  return enqueueExclusive(async () => {
+    if (!acceptingCompression) return null;
+    const modelConfig = input.modelConfig ?? getContextModelConfig();
+    const executionTiers = buildCompressionExecutionTiers(modelConfig, input.autoFallbackTiers);
+    const probeNow = Date.now();
+    if (!executionTiers.some((tier) => breakerWouldAllow(tier.backend, probeNow))) {
+      return null;
+    }
+    const executed = await executeWithPrimaryAndBackupBreaker(modelConfig, safeUser, {
+      purpose: 'cloud_doc_summary',
+      systemPrompt: input.systemPrompt,
+      maxTokens: Math.max(128, Math.min(input.maxTokens ?? 1600, 4096)),
+      serverProxyCredentials: input.serverProxyCredentials,
+      fetchImpl: input.fetchImpl,
+    }, executionTiers);
+    if (!executed.ok || !executed.text.trim()) return null;
+    return {
+      text: executed.text.trim(),
+      model: executed.model,
+      backend: executed.backend,
+    };
+  });
+}
+
 // ── Provider send with completion wait ───────────────────────────────────────
 
 // MiniMax/Qwen-compatible endpoints can legitimately take well over 60s when

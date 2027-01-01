@@ -1,0 +1,118 @@
+/* Light theme overrides for Phase 3: Important Memory Conflict Banner, Compaction Controls & Legacy Cleanup. */
+
+html[data-theme="light"] .mc-conflict-banner {
+  background: #fffbeb;
+  border-color: #f59e0b;
+}
+
+html[data-theme="light"] .mc-conflict-header {
+  color: #92400e;
+}
+
+html[data-theme="light"] .mc-conflict-group {
+  background: #ffffff;
+  border-color: #fcd34d;
+}
+
+html[data-theme="light"] .mc-conflict-side {
+  background: #f8fafc;
+  border-color: rgba(15, 23, 42, 0.1);
+}
+
+html[data-theme="light"] .mc-conflict-side-title {
+  color: #0f172a;
+}
+
+html[data-theme="light"] .mc-conflict-side-content {
+  color: #334155;
+}
+
+html[data-theme="light"] .mc-compaction-toast.is-ok {
+  background: #ecfdf5;
+  border-color: #6ee7b7;
+  color: #065f46;
+}
+
+html[data-theme="light"] .mc-compaction-toast.is-info {
+  background: #eff6ff;
+  border-color: #93c5fd;
+  color: #1e40af;
+}
+
+html[data-theme="light"] .mc-compaction-toast.is-warn {
+  background: #fffbeb;
+  border-color: #fcd34d;
+  color: #92400e;
+}
+
+html[data-theme="light"] .mc-compaction-history {
+  background: #f8fafc;
+  border-color: rgba(15, 23, 42, 0.12);
+}
+
+html[data-theme="light"] .mc-compaction-history-title {
+  color: #0f172a;
+}
+
+html[data-theme="light"] .mc-compaction-run-row {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.1);
+}
+
+html[data-theme="light"] .mc-compaction-run-meta {
+  color: #475569;
+}
+
+html[data-theme="light"] .mc-compaction-run-tokens {
+  color: #1d4ed8;
+}
+
+html[data-theme="light"] .mc-compaction-run-summary {
+  color: #1e293b;
+}
+
+html[data-theme="light"] .mc-legacy-banner {
+  background: #eff6ff;
+  border-color: #93c5fd;
+}
+
+html[data-theme="light"] .mc-legacy-banner-text {
+  color: #1e3a8a;
+}
+
+html[data-theme="light"] .mc-legacy-banner-text strong {
+  color: #0f172a;
+}
+
+html[data-theme="light"] .mc-legacy-modal {
+  background: #ffffff;
+  color: #0f172a;
+  border-color: rgba(15, 23, 42, 0.14);
+}
+
+html[data-theme="light"] .mc-legacy-item-row {
+  background: #f8fafc;
+  border-color: rgba(15, 23, 42, 0.1);
+}
+
+html[data-theme="light"] .mc-legacy-item-raw {
+  color: #0f172a;
+}
+
+html[data-theme="light"] .mc-legacy-item-reason {
+  color: #64748b;
+}
+
+html[data-theme="light"] .mc-legacy-diff-title {
+  color: #334155;
+}
+
+html[data-theme="light"] .mc-legacy-diff-pre {
+  background: #f1f5f9;
+  border-color: rgba(15, 23, 42, 0.1);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .mc-legacy-modal-footer {
+  border-top-color: rgba(15, 23, 42, 0.08);
+}

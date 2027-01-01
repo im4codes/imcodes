@@ -217,6 +217,7 @@ import { SESSION_IDENTITY_API_PATH } from '../../shared/session-identity.js';
 import { orgUnitsRoutes } from './routes/org-units.js';
 import { orgDispatchesRoutes } from './routes/org-dispatches.js';
 import { importantMemoriesRoutes } from './routes/important-memories.js';
+import { importantMemoryCompactionRoutes } from './routes/important-memory-compaction.js';
 import { knowledgeMountsRoutes } from './routes/knowledge-mounts.js';
 import { KNOWLEDGE_MOUNT_API_PATH } from '../../shared/knowledge-mounts.js';
 import { ORG_UNIT_API_PATH } from '../../shared/org-units.js';
@@ -1239,6 +1240,7 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
   app.route(SESSION_IDENTITY_API_PATH, sessionIdentityRoutes);
   app.route(ORG_UNIT_API_PATH, orgUnitsRoutes);
   app.route(ORG_DISPATCH_API_PATH, orgDispatchesRoutes);
+  app.route(IMPORTANT_MEMORY_API_PATH, importantMemoryCompactionRoutes);
   app.route(IMPORTANT_MEMORY_API_PATH, importantMemoriesRoutes);
   app.route(KNOWLEDGE_MOUNT_API_PATH, knowledgeMountsRoutes);
   app.route(VERIFICATION_MACHINE_API_PATH, verificationMachineRoutes);

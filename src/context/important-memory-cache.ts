@@ -447,6 +447,21 @@ export interface SyncImportantMemoriesOptions {
   dbPath?: string;
 }
 
+export interface ImportantMemoryRevisionHint {
+  userId?: string;
+  scopeType: string;
+  scopeId: string;
+  revision: number;
+}
+
+export interface FetchImportantMemoriesSnapshotResult {
+  previous: ImportantMemoryRecord[];
+  collected: ImportantMemoryRecord[];
+  revisions: ImportantMemoryRevisionHint[];
+  allPagesOk: boolean;
+  ok: boolean;
+}
+
 export interface SyncImportantMemoriesDiffResult {
   previous: ImportantMemoryRecord[];
   current: ImportantMemoryRecord[];
@@ -467,23 +482,22 @@ function readAllCachedActiveForUser(userId: string, dbPath?: string): ImportantM
 }
 
 /**
- * Full-page HTTP sync from cloud-authoritative Postgres into the local SQLite
- * read cache with atomic reconciliation (removes deleted/superseded/moved rows,
- * including clearing the user's cache when the server returns an empty active set).
- * Returns `{ previous, current, reconciled }` so the daemon sync hub can emit
- * one-shot `<memory-delta>` updates for Web/cross-device changes.
+ * Fetch all active pages from cloud-authoritative Postgres WITHOUT mutating
+ * the local SQLite cache, so callers can resolve concurrent run metadata and
+ * discard stale snapshots before committing any cache transition.
  */
-export async function syncImportantMemoriesWithDiff(
+export async function fetchImportantMemoriesSnapshot(
   options: SyncImportantMemoriesOptions,
-): Promise<SyncImportantMemoriesDiffResult> {
+): Promise<FetchImportantMemoriesSnapshotResult> {
   const cleanUserId = options.userId?.trim();
   if (!cleanUserId) {
-    return { previous: [], current: [], reconciled: false };
+    return { previous: [], collected: [], revisions: [], allPagesOk: false, ok: false };
   }
   const previous = readAllCachedActiveForUser(cleanUserId, options.dbPath);
   const fetchFn = options.fetchImpl ?? fetch;
   const pageSize = 200;
   const collected: ImportantMemoryRecord[] = [];
+  let revisions: ImportantMemoryRevisionHint[] = [];
   let offset = 0;
   let allPagesOk = false;
 
@@ -507,7 +521,7 @@ export async function syncImportantMemoriesWithDiff(
       const url = `${options.workerUrl.replace(/\/+$/, '')}${IMPORTANT_MEMORY_API_PATH}?${params.toString()}`;
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? SYNC_TIMEOUT_MS);
-      let data: (ImportantMemoryListResponse & { hasMore?: boolean; nextOffset?: number | null }) | null = null;
+      let data: (ImportantMemoryListResponse & { hasMore?: boolean; nextOffset?: number | null; revisions?: ImportantMemoryRevisionHint[] }) | null = null;
       try {
         const resp = await fetchFn(url, {
           method: 'GET',
@@ -518,11 +532,19 @@ export async function syncImportantMemoriesWithDiff(
           signal: controller.signal,
         });
         if (!resp.ok) {
-          return { previous, current: listCachedImportantMemories({ ...options, userId: cleanUserId }), reconciled: false };
+          return { previous, collected: [], revisions: [], allPagesOk: false, ok: false };
         }
-        data = await resp.json() as ImportantMemoryListResponse & { hasMore?: boolean; nextOffset?: number | null };
+        data = await resp.json() as ImportantMemoryListResponse & { hasMore?: boolean; nextOffset?: number | null; revisions?: ImportantMemoryRevisionHint[] };
       } finally {
         clearTimeout(timer);
+      }
+      if (Array.isArray(data?.revisions)) {
+        revisions = data.revisions.map((r) => ({
+          userId: r.userId,
+          scopeType: r.scopeType,
+          scopeId: r.scopeId,
+          revision: Number(r.revision ?? 0),
+        }));
       }
       const memories = Array.isArray(data?.memories) ? data.memories : [];
       const safePage = options.sharedSession
@@ -539,19 +561,49 @@ export async function syncImportantMemoriesWithDiff(
       }
       offset += memories.length;
     }
-    if (allPagesOk && !options.sharedSession) {
-      // Explicit userId guarantees empty cloud response atomically clears ONLY this user's rows.
-      upsertCachedImportantMemories(collected, {
-        dbPath: options.dbPath,
-        replaceScope: { userId: cleanUserId },
-      });
-      return { previous, current: collected, reconciled: true };
-    }
-    upsertCachedImportantMemories(collected, { dbPath: options.dbPath });
-    return { previous, current: collected, reconciled: false };
+    return { previous, collected, revisions, allPagesOk, ok: true };
   } catch {
-    return { previous, current: listCachedImportantMemories({ ...options, userId: cleanUserId }), reconciled: false };
+    return { previous, collected: [], revisions: [], allPagesOk: false, ok: false };
   }
+}
+
+/** Atomically publish a fetched full-page snapshot into local SQLite cache. */
+export function applyImportantMemoriesSnapshot(
+  snapshot: FetchImportantMemoriesSnapshotResult,
+  options: SyncImportantMemoriesOptions,
+): SyncImportantMemoriesDiffResult {
+  const cleanUserId = options.userId?.trim();
+  if (!cleanUserId || !snapshot.ok) {
+    return {
+      previous: snapshot.previous,
+      current: cleanUserId ? listCachedImportantMemories({ ...options, userId: cleanUserId }) : [],
+      reconciled: false,
+    };
+  }
+  if (snapshot.allPagesOk && !options.sharedSession) {
+    // Explicit userId guarantees empty cloud response atomically clears ONLY this user's rows.
+    upsertCachedImportantMemories(snapshot.collected, {
+      dbPath: options.dbPath,
+      replaceScope: { userId: cleanUserId },
+    });
+    return { previous: snapshot.previous, current: snapshot.collected, reconciled: true };
+  }
+  upsertCachedImportantMemories(snapshot.collected, { dbPath: options.dbPath });
+  return { previous: snapshot.previous, current: snapshot.collected, reconciled: false };
+}
+
+/**
+ * Full-page HTTP sync from cloud-authoritative Postgres into the local SQLite
+ * read cache with atomic reconciliation (removes deleted/superseded/moved rows,
+ * including clearing the user's cache when the server returns an empty active set).
+ * Returns `{ previous, current, reconciled }` so the daemon sync hub can emit
+ * one-shot `<memory-delta>` updates for Web/cross-device changes.
+ */
+export async function syncImportantMemoriesWithDiff(
+  options: SyncImportantMemoriesOptions,
+): Promise<SyncImportantMemoriesDiffResult> {
+  const snapshot = await fetchImportantMemoriesSnapshot(options);
+  return applyImportantMemoriesSnapshot(snapshot, options);
 }
 
 /**

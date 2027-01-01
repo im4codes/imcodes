@@ -28,7 +28,16 @@ export function parseImportantMemoryNotifyPayload(rawPayload: string | undefined
   const scopeId = typeof record.scopeId === 'string' ? record.scopeId.trim() : '';
   const action = record.action;
   if (!userId || !isImportantMemoryScopeType(scopeType)) return null;
-  if (action !== 'save' && action !== 'update' && action !== 'delete' && action !== 'restore' && action !== 'import') {
+  if (
+    action !== 'save'
+    && action !== 'update'
+    && action !== 'delete'
+    && action !== 'restore'
+    && action !== 'import'
+    && action !== 'compact'
+    && action !== 'revert'
+    && action !== 'conflict_resolve'
+  ) {
     return null;
   }
   const originPodId = typeof record.originPodId === 'string' && record.originPodId.trim()
@@ -37,6 +46,16 @@ export function parseImportantMemoryNotifyPayload(rawPayload: string | undefined
   const revision = typeof record.revision === 'number' && Number.isFinite(record.revision)
     ? Math.trunc(record.revision)
     : undefined;
+  const silentCompaction = record.silentCompaction === true ? true : undefined;
+  const compactionRunId = typeof record.compactionRunId === 'string' && record.compactionRunId.trim()
+    ? record.compactionRunId.trim()
+    : undefined;
+  const affectedIds = Array.isArray(record.affectedIds)
+    ? record.affectedIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0).map((id) => id.trim())
+    : undefined;
+  const afterIds = Array.isArray(record.afterIds)
+    ? record.afterIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0).map((id) => id.trim())
+    : undefined;
   return {
     userId,
     scopeType,
@@ -44,6 +63,10 @@ export function parseImportantMemoryNotifyPayload(rawPayload: string | undefined
     action,
     ...(revision !== undefined ? { revision } : {}),
     ...(originPodId ? { originPodId } : {}),
+    ...(silentCompaction ? { silentCompaction } : {}),
+    ...(compactionRunId ? { compactionRunId } : {}),
+    ...(affectedIds && affectedIds.length > 0 ? { affectedIds } : {}),
+    ...(afterIds && afterIds.length > 0 ? { afterIds } : {}),
   };
 }
 
@@ -51,11 +74,14 @@ export async function emitImportantMemoryNotify(
   db: { execute: (sql: string, params?: unknown[]) => Promise<unknown> },
   payload: ImportantMemoryNotifyPayload,
 ): Promise<void> {
+  // Never stuff large affectedIds/afterIds arrays into pg_notify (8000B hard cap);
+  // keep the cross-pod notification strictly compact with compactionRunId reference.
+  const { affectedIds: _a, afterIds: _b, ...compact } = payload;
   await db.execute('SELECT pg_notify($1, $2)', [
     IMPORTANT_MEMORY_NOTIFY_CHANNEL,
     JSON.stringify({
-      ...payload,
-      originPodId: payload.originPodId ?? getPodIdentity(),
+      ...compact,
+      originPodId: compact.originPodId ?? getPodIdentity(),
     }),
   ]);
 }
@@ -71,6 +97,10 @@ export function broadcastImportantMemoryLocal(
     scopeId: payload.scopeId,
     action: payload.action,
     ...(payload.revision !== undefined ? { revision: payload.revision } : {}),
+    ...(payload.silentCompaction === true ? { silentCompaction: true } : {}),
+    ...(payload.compactionRunId ? { compactionRunId: payload.compactionRunId } : {}),
+    ...(payload.affectedIds && payload.affectedIds.length > 0 ? { affectedIds: payload.affectedIds } : {}),
+    ...(payload.afterIds && payload.afterIds.length > 0 ? { afterIds: payload.afterIds } : {}),
   };
   if (broadcastFn) return broadcastFn(userId, msg);
   const res = WsBridge.broadcastImportantMemoryChanged(userId, JSON.stringify(msg));

@@ -1,10 +1,23 @@
 import { useTranslation } from 'react-i18next';
+import { LegacyPreferencesCleanupSection } from './LegacyPreferencesCleanupModal.js';
 
 export interface IdentityRulesTabProps {
   onOpenIdentityEditor?: () => void;
+  serverId?: string | null;
+  projectKey?: string | null;
+  canonicalProjectKey?: string | null;
+  accountUserId?: string | null;
+  sharedSession?: boolean;
 }
 
-export function IdentityRulesTab({ onOpenIdentityEditor }: IdentityRulesTabProps) {
+export function IdentityRulesTab({
+  onOpenIdentityEditor,
+  serverId = null,
+  projectKey = null,
+  canonicalProjectKey = null,
+  accountUserId = null,
+  sharedSession = false,
+}: IdentityRulesTabProps) {
   const { t } = useTranslation();
   const scopes = [
     { key: 'user', title: t('memoryCenter.identityUserTitle'), desc: t('memoryCenter.identityUserDesc') },
@@ -28,6 +41,13 @@ export function IdentityRulesTab({ onOpenIdentityEditor }: IdentityRulesTabProps
           </button>
         )}
       </div>
+      <LegacyPreferencesCleanupSection
+        serverId={serverId}
+        projectKey={projectKey}
+        canonicalProjectKey={canonicalProjectKey}
+        accountUserId={accountUserId}
+        sharedSession={sharedSession}
+      />
       <div class="mc-scope-grid">
         {scopes.map((s) => (
           <div key={s.key} class="mc-scope-card">

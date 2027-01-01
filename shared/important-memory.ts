@@ -196,8 +196,14 @@ export interface ImportantMemoryNotifyPayload {
   scopeType: ImportantMemoryScopeType;
   scopeId: string;
   revision?: number;
-  action: 'save' | 'update' | 'delete' | 'restore' | 'import';
+  action: 'save' | 'update' | 'delete' | 'restore' | 'import' | 'compact' | 'revert' | 'conflict_resolve';
   originPodId?: string;
+  /** True for pure semantic-preserving compaction so live sessions emit ZERO `<memory-delta>`. */
+  silentCompaction?: boolean;
+  /** Run ID and affected row IDs for per-run silent compaction correlation during mixed writes. */
+  compactionRunId?: string;
+  affectedIds?: string[];
+  afterIds?: string[];
 }
 
 export type ImportantMemoryReceiptOperation = 'save' | 'update' | 'delete' | 'restore';
@@ -442,14 +448,30 @@ function scopeSpecificityRank(
  * - Exempts `locked === true` items from overflow demotion; non-locked overflow
  *   entries move to `effectiveOnDemand` instead of being deleted.
  */
-export function selectEffectiveAlwaysMemories(
+export interface EffectiveInheritedFilterResult {
+  eligible: Array<{ item: ImportantMemoryRecord; rank: number }>;
+  overriddenIds: string[];
+  expiredIds: string[];
+  alwaysCandidates: Array<{ item: ImportantMemoryRecord; rank: number; tokens: number }>;
+  effectiveOnDemand: ImportantMemoryRecord[];
+}
+
+/**
+ * Filter active records by scope visibility, narrower-scope `topicKey` override
+ * (including `on_demand` entries shadowing broader `always` entries), and
+ * expiration so prompt injection and compaction budget share one source of truth.
+ */
+export function filterEffectiveInheritedMemories(
   items: readonly ImportantMemoryRecord[],
-  options: ImportantMemorySelectionOptions = {},
-): ImportantMemorySelectionResult {
+  options: {
+    orgUnitAncestorIds?: readonly string[];
+    projectKey?: string | null;
+    sharedSession?: boolean;
+    now?: number;
+  } = {},
+): EffectiveInheritedFilterResult {
   const now = options.now ?? Date.now();
   const sharedSession = options.sharedSession === true;
-  const identityTokens = Math.max(0, Math.ceil(options.identityTokens ?? 0));
-  const budgetTokens = computeEffectiveAlwaysBudget(identityTokens);
   const projectKey = options.projectKey?.trim() || null;
   const orgIndexById = new Map<string, number>();
   (options.orgUnitAncestorIds ?? []).forEach((id, idx) => {
@@ -507,6 +529,18 @@ export function selectEffectiveAlwaysMemories(
       effectiveOnDemand.push(item);
     }
   }
+
+  return { eligible, overriddenIds, expiredIds, alwaysCandidates, effectiveOnDemand };
+}
+
+export function selectEffectiveAlwaysMemories(
+  items: readonly ImportantMemoryRecord[],
+  options: ImportantMemorySelectionOptions = {},
+): ImportantMemorySelectionResult {
+  const identityTokens = Math.max(0, Math.ceil(options.identityTokens ?? 0));
+  const budgetTokens = computeEffectiveAlwaysBudget(identityTokens);
+  const { overriddenIds, expiredIds, alwaysCandidates, effectiveOnDemand } =
+    filterEffectiveInheritedMemories(items, options);
 
   // Locked first, then narrower scope priority, then newest update, then stable id.
   alwaysCandidates.sort((a, b) => (
@@ -588,13 +622,15 @@ export function renderImportantMemoriesBlock(
         `category="${escapeAttr(item.category)}"`,
         ...(item.topicKey ? [`topic="${escapeAttr(item.topicKey)}"`] : []),
         ...(item.locked ? ['locked="true"'] : []),
+        ...(item.conflictGroupId ? [`conflict="unresolved" conflictGroup="${escapeAttr(item.conflictGroupId)}"`] : []),
       ].join(' ');
       let compactContent = item.content.trim().replace(/\r\n/gu, '\n');
       if (maxContentChars !== undefined && [...compactContent].length > maxContentChars) {
         const sliced = [...compactContent].slice(0, Math.max(0, maxContentChars)).join('');
         compactContent = `${sliced}… [truncated; use memory_manage list id=${item.id}]`;
       }
-      return `- [${attrs}] ${item.title.trim()}: ${compactContent}`;
+      const conflictNote = item.conflictGroupId ? ' [CONFLICT: unresolved — confirm with user before relying solely on this entry]' : '';
+      return `- [${attrs}] ${item.title.trim()}: ${compactContent}${conflictNote}`;
     });
     return `${IMPORTANT_MEMORY_BLOCK_OPEN}\n${lines.join('\n')}\n${IMPORTANT_MEMORY_BLOCK_CLOSE}`;
   };

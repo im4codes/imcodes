@@ -42,6 +42,10 @@ import {
   IMPORTANT_MEMORY_MUTATION_HOOK_PATH,
   type ImportantMemoryMutationHookPayload,
 } from './important-memory-sync.js';
+import {
+  runImportantMemoryCompactionNow,
+  type RunCompactionResult,
+} from '../context/important-memory-consolidator.js';
 import type { McpRuntimeCaller } from './memory-mcp-caller.js';
 import {
   isSharedMachineAuthorityInvalidationResponse,
@@ -79,6 +83,12 @@ export interface ImportantMemoryMcpClientOptions {
   resolveCallContext?: () => Promise<ImportantMemoryCallContext>;
   /** Cross-process callback notifying the live daemon process of a mutation. */
   notifyDaemonMutation?: (payload: ImportantMemoryMutationHookPayload) => Promise<void> | void;
+  /** Optional override for triggering async/manual compaction (used in tests). */
+  runCompaction?: (
+    scopeType: ImportantMemoryScopeType,
+    scopeId: string,
+    options?: { sharedSession?: boolean },
+  ) => Promise<RunCompactionResult>;
   dbPath?: string;
   emitReceiptEvent?: (sessionName: string, payload: ImportantMemoryReceiptPayload) => void;
 }
@@ -270,11 +280,29 @@ export async function executeImportantMemoryManage(
   };
 
   if (action === IMPORTANT_MEMORY_ACTIONS.COMPACT) {
+    const rawScope = typeof rawArgs.scopeType === 'string'
+      ? rawArgs.scopeType
+      : (typeof rawArgs.scope === 'string' ? rawArgs.scope : undefined);
+    const { scopeType, scopeId } = resolveDefaultScope(
+      rawScope,
+      typeof rawArgs.scopeId === 'string' ? rawArgs.scopeId : undefined,
+      resolvedOpts,
+    );
+    if (sharedSession && scopeType === IMPORTANT_MEMORY_SCOPE_TYPES.USER) {
+      return { status: 'error', error: 'important_memory_forbidden', message: 'Cannot compact user-private scope from a shared session' };
+    }
+    if (scopeType !== IMPORTANT_MEMORY_SCOPE_TYPES.USER && !scopeId) {
+      return { status: 'error', error: 'important_memory_invalid_scope', message: `scopeId is required for scope=${scopeType}` };
+    }
+    const runner = options.runCompaction ?? ((st, sid, opts) => runImportantMemoryCompactionNow(st, sid, 'manual', opts));
+    const compactResult = await runner(scopeType, scopeId, { sharedSession });
+    const { status: compactStatus, ...restCompact } = compactResult;
     return {
-      status: 'ok',
+      status: compactStatus === 'failed' ? 'error' : 'ok',
       action: IMPORTANT_MEMORY_ACTIONS.COMPACT,
       queued: false,
-      message: 'Background compaction engine is scheduled for Phase 3; writes are currently stored immediately with O(1) topicKey upsert.',
+      compactStatus,
+      ...restCompact,
     };
   }
 
