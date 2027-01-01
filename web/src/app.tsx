@@ -9983,7 +9983,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     selectedShareTarget,
     selectedShareCoverageRole,
     externalRelays,
-    accountRemountKey,
     auth?.userId,
     syncLiveControlCurrentChatScope,
   ]);
