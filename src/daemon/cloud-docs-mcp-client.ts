@@ -47,6 +47,10 @@ import {
   type SharedCloudFolderItem,
 } from '../../shared/cloud-docs.js';
 import {
+  KNOWLEDGE_MOUNT_ORG_UNITS_HEADER,
+  KNOWLEDGE_MOUNT_PROJECT_KEY_HEADER,
+} from '../../shared/knowledge-mounts.js';
+import {
   CLOUD_DOC_INDEX_STATUS_API_PATH,
   CLOUD_DOC_ROOT_FOLDER_KEY,
   CLOUD_DOC_SEARCH_API_PATH,
@@ -396,7 +400,9 @@ export async function fetchCloudSkillDocsIndex(
   const tokenDigest = computeCloudSkillDocsAuthorityDigest(cleanToken);
   const sessionScope = creds.sessionName?.trim() ?? '';
   const historyScope = creds.actorHistoryIsolated === true ? 'isolated' : 'shared';
-  const cacheKey = `${cleanServerUrl}::${cleanServerId}::tok:${tokenDigest}::sess:${sessionScope}::hist:${historyScope}`;
+  const orgScope = creds.orgUnitIds && creds.orgUnitIds.length > 0 ? [...creds.orgUnitIds].sort().join(',') : '';
+  const projScope = creds.projectKey?.trim() ?? '';
+  const cacheKey = `${cleanServerUrl}::${cleanServerId}::tok:${tokenDigest}::sess:${sessionScope}::hist:${historyScope}::org:${orgScope}::proj:${projScope}`;
   const startEpoch = currentSkillDocsEpoch(cleanServerId);
   const inflightKey = `${cacheKey}::${startEpoch}`;
 
@@ -771,6 +777,8 @@ export interface CloudDocsHttpCredentials {
   refreshSharedMachineAuthority?: RefreshSharedMachineAuthorityFn;
   sessionName?: string;
   actorHistoryIsolated?: boolean;
+  orgUnitIds?: readonly string[];
+  projectKey?: string | null;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
   signal?: AbortSignal;
@@ -866,6 +874,12 @@ async function executeCloudDocsFetch<T extends object>(
             ...(creds.sessionName?.trim() ? { [CLOUD_DOCS_SESSION_NAME_HEADER]: creds.sessionName.trim() } : {}),
             ...(creds.actorHistoryIsolated !== undefined
               ? { [CLOUD_DOCS_HISTORY_ISOLATED_HEADER]: creds.actorHistoryIsolated ? '1' : '0' }
+              : {}),
+            ...(creds.orgUnitIds && creds.orgUnitIds.length > 0
+              ? { [KNOWLEDGE_MOUNT_ORG_UNITS_HEADER]: creds.orgUnitIds.join(',') }
+              : {}),
+            ...(creds.projectKey?.trim()
+              ? { [KNOWLEDGE_MOUNT_PROJECT_KEY_HEADER]: creds.projectKey.trim() }
               : {}),
             ...(init.jsonBody !== undefined ? { 'Content-Type': 'application/json' } : {}),
           },

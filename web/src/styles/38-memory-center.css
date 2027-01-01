@@ -688,7 +688,10 @@
   }
 
   .mc-tabs {
-    padding: 6px 14px 0;
+    padding: 6px 14px 4px;
+    flex-shrink: 0;
+    flex-wrap: wrap;
+    overflow: visible;
   }
 
   .mc-tab {

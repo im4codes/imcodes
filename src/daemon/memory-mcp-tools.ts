@@ -12,6 +12,7 @@ import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-aut
 import { SESSION_INCOGNITO_MEMORY_DISABLED } from '../../shared/session-incognito-types.js';
 import { TASK_PAIR_DECISION_LIMITS, validateTaskPairDecisionDetails, type TaskPairDecisionDetails } from '../../shared/task-pair-decision.js';
 import { splitCliArgs } from '../cli/cloud-docs.js';
+import { SEARCH_MEMORY_SOURCE_LIST } from '../../shared/knowledge-mounts.js';
 import type { CloudDocsToolDeps } from './cloud-docs-mcp-deps.js';
 import {
   PORT_FORWARD_LIMITS,
@@ -4712,14 +4713,20 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
     [MEMORY_MCP_TOOL_NAMES.SEARCH_MEMORY]: async (input) => {
       const gate = memoryGate(deps, MEMORY_FEATURE_FLAGS_BY_NAME.quickSearch, MEMORY_MCP_DISABLED_FLAGS.QUICK_SEARCH, { items: [] });
       if (gate) return gate;
-      const args = pickAllowedMcpArgs(input, ['query', 'limit']);
+      const args = pickAllowedMcpArgs(input, ['query', 'limit', 'sources', 'includeKnowledge']);
       const query = stringArg(args, 'query');
       if (!query) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'query is required');
       const limit = numberArg(args, 'limit');
+      const hasExplicitSourceArgs = args.sources !== undefined || args.includeKnowledge !== undefined;
       try {
         const scopedCaller = memoryCaller();
         const projectId = callerProjectId(scopedCaller);
         const { resolveEffectiveSharedSession } = await import('../../shared/important-memory.js');
+        const { SEARCH_MEMORY_SOURCES, normalizeSearchMemorySources } = await import('../../shared/knowledge-mounts.js');
+        const activeSources = normalizeSearchMemorySources(args.sources, args.includeKnowledge);
+        const wantMemory = activeSources.includes(SEARCH_MEMORY_SOURCES.MEMORY);
+        const wantKnowledge = activeSources.includes(SEARCH_MEMORY_SOURCES.KNOWLEDGE);
+        const wantHistory = activeSources.includes(SEARCH_MEMORY_SOURCES.HISTORY);
         const sharedSession = resolveEffectiveSharedSession({
           participantTurn: caller.isParticipantTurn,
           namespaceScope: scopedCaller.namespace.scope,
@@ -4758,56 +4765,135 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
         }
         const effectiveLimit = Math.max(1, limit ?? 10);
         let importantHits: Array<Record<string, unknown>> = [];
-        try {
-          // Always filter by owner userId even in shared sessions (and exclude user scope simultaneously).
-          const found = searchCachedImportantMemories({
+        if (wantMemory) {
+          try {
+            // Always filter by owner userId even in shared sessions (and exclude user scope simultaneously).
+            const found = searchCachedImportantMemories({
+              query,
+              userId: scopedCaller.userId,
+              orgUnitIds,
+              projectKey: projectId || null,
+              sharedSession,
+              limit: effectiveLimit,
+              dbPath: deps.importantMemoryClientOptions?.dbPath,
+            });
+            importantHits = found.map(({ record, score }) => ({
+              id: record.id,
+              memoryId: record.id,
+              recordKind: 'important_memory',
+              scopeType: record.scopeType,
+              scopeId: record.scopeId,
+              tier: record.tier,
+              title: record.title,
+              content: record.content,
+              summary: `${record.title}: ${record.content.slice(0, 200)}`,
+              category: record.category,
+              topicKey: record.topicKey,
+              locked: record.locked,
+              updatedAt: record.updatedAt,
+              relevanceScore: score,
+              source: 'important_memory',
+            }));
+          } catch {
+            importantHits = [];
+          }
+        }
+        const degradedReasons: string[] = [];
+        let knowledgeHits: Array<Record<string, unknown>> = [];
+        const knowledgePromise = wantKnowledge
+          ? (async () => {
+              try {
+                const { searchMountedKnowledgeForMemoryTool } = await import('./search-memory-knowledge.js');
+                const credentials = await resolveMemoryMcpCredentials(participantSearchOptions ?? {}).catch(() => null);
+                const kRes = await searchMountedKnowledgeForMemoryTool({
+                  query,
+                  limit: effectiveLimit,
+                  orgUnitIds,
+                  projectKey: projectId || null,
+                  sessionName: caller.sessionName ?? undefined,
+                  sharedSession,
+                  credentials: credentials ?? null,
+                  loadSharedMachineAuthority: participantSearchOptions?.loadSharedMachineAuthority,
+                  refreshSharedMachineAuthority: participantSearchOptions?.refreshSharedMachineAuthority,
+                  requireSharedMachineAuthority: participantSearchOptions?.requireSharedMachineAuthority,
+                  fetchImpl: participantSearchOptions?.fetchImpl,
+                });
+                if (kRes.degradedReason) degradedReasons.push(kRes.degradedReason);
+                knowledgeHits = kRes.hits as unknown as Array<Record<string, unknown>>;
+              } catch {
+                degradedReasons.push('knowledge_search_failed');
+              }
+            })()
+          : Promise.resolve();
+        let historyItems: Array<Record<string, unknown>> = [];
+        let localUnavailable = false;
+        let historyResult: MemoryMcpSearchResult | null = null;
+        if (wantHistory && projectId) {
+          historyResult = await searchMemory({
             query,
-            userId: scopedCaller.userId,
-            orgUnitIds,
-            projectKey: projectId || null,
-            sharedSession,
-            limit: effectiveLimit,
-            dbPath: deps.importantMemoryClientOptions?.dbPath,
+            namespace: scopedCaller.namespace,
+            currentEnterpriseId: scopedCaller.namespace.enterpriseId,
+            repo: projectId,
+            includeLegacyPersonalOwner: !caller.isParticipantTurn,
+            limit,
           });
-          importantHits = found.map(({ record, score }) => ({
-            id: record.id,
-            memoryId: record.id,
-            recordKind: 'important_memory',
-            scopeType: record.scopeType,
-            scopeId: record.scopeId,
-            tier: record.tier,
-            title: record.title,
-            content: record.content,
-            summary: `${record.title}: ${record.content.slice(0, 200)}`,
-            category: record.category,
-            topicKey: record.topicKey,
-            locked: record.locked,
-            updatedAt: record.updatedAt,
-            relevanceScore: score,
-            source: 'important_memory',
-          }));
-        } catch {
-          importantHits = [];
+          localUnavailable = Boolean(historyResult.localUnavailable);
+          historyItems = historyResult.items
+            .filter((item) => item.projectId === projectId)
+            .map((item) => compactSearchHit(item, scopedCaller.namespace));
         }
-        if (!projectId) {
-          if (importantHits.length > 0) return { status: 'ok', items: importantHits.slice(0, effectiveLimit) };
-          return { status: 'ok', reason: MEMORY_PROJECT_SCOPE_REASON.UNAVAILABLE, items: [] };
+        await knowledgePromise;
+        const mergedDegradedReasons: string[] = [];
+        if (historyResult?.degradedReasons) {
+          for (const r of historyResult.degradedReasons) {
+            if (r && !mergedDegradedReasons.includes(r)) mergedDegradedReasons.push(r);
+          }
         }
-        const result = await searchMemory({
-          query,
-          namespace: scopedCaller.namespace,
-          currentEnterpriseId: scopedCaller.namespace.enterpriseId,
-          repo: projectId,
-          includeLegacyPersonalOwner: !caller.isParticipantTurn,
-          limit,
-        });
-        const historyItems = result.items
-          .filter((item) => item.projectId === projectId)
-          .map((item) => compactSearchHit(item, scopedCaller.namespace));
-        const items = [...importantHits, ...historyItems].slice(0, effectiveLimit);
+        for (const r of degradedReasons) {
+          if (r && !mergedDegradedReasons.includes(r)) mergedDegradedReasons.push(r);
+        }
+        if (
+          !projectId
+          && (wantHistory || !hasExplicitSourceArgs)
+          && importantHits.length === 0
+          && knowledgeHits.length === 0
+        ) {
+          return {
+            status: 'ok',
+            reason: MEMORY_PROJECT_SCOPE_REASON.UNAVAILABLE,
+            items: [],
+            ...(hasExplicitSourceArgs ? { sources: activeSources } : {}),
+          };
+        }
+        // Preserve important memories at top while guaranteeing room for knowledge & history hits.
+        const buckets = [importantHits, knowledgeHits, historyItems].filter((b) => b.length > 0);
+        const items: Array<Record<string, unknown>> = [];
+        if (buckets.length === 1) {
+          items.push(...buckets[0]!.slice(0, effectiveLimit));
+        } else {
+          const perBucketReserve = Math.max(1, Math.floor(effectiveLimit / buckets.length));
+          const used = new Set<Record<string, unknown>>();
+          for (const bucket of buckets) {
+            for (const item of bucket.slice(0, perBucketReserve)) {
+              if (items.length >= effectiveLimit) break;
+              items.push(item);
+              used.add(item);
+            }
+          }
+          for (const bucket of buckets) {
+            for (const item of bucket) {
+              if (items.length >= effectiveLimit) break;
+              if (used.has(item)) continue;
+              items.push(item);
+              used.add(item);
+            }
+          }
+        }
         return {
           status: 'ok',
-          ...(result.localUnavailable ? localUnavailableToolFields(result) : {}),
+          sources: activeSources,
+          ...(localUnavailable && historyResult ? localUnavailableToolFields(historyResult) : {}),
+          ...(mergedDegradedReasons.length > 0 ? { degradedReasons: mergedDegradedReasons } : {}),
           items,
         };
       } catch (err) {
@@ -9842,6 +9928,8 @@ const schemas = {
   [MEMORY_MCP_TOOL_NAMES.SEARCH_MEMORY]: z.object({
     query: z.string(),
     limit: z.number().int().min(1).max(100).optional(),
+    sources: z.array(z.enum(SEARCH_MEMORY_SOURCE_LIST)).max(3).optional(),
+    includeKnowledge: z.boolean().optional(),
   }),
   [MEMORY_MCP_TOOL_NAMES.LIST_MEMORY_SUMMARIES]: z.object({
     projectionClass: z.enum(['recent_summary', 'durable_memory_candidate']).optional().describe('Default recent_summary.'),

@@ -171,7 +171,15 @@ import {
 import { normalizeStrictUiLocaleTag } from '../../shared/ui-locale.js';
 import { clampUserSessionText } from '../../shared/user-session-text-caps.js';
 import { resolveRuntimeAuthoredContext, getSharedContextRuntimeCredentials } from '../context/shared-context-runtime.js';
-import { ackPendingMemoryDelta, type ImportantMemoryResetReason } from '../context/important-memory-injection.js';
+import { ackPendingMemoryDelta, getSessionImportantMemorySnapshot, type ImportantMemoryResetReason } from '../context/important-memory-injection.js';
+import { ackPendingKnowledgeDelta, resetSessionKnowledgeState } from '../context/knowledge-mounts-injection.js';
+import {
+  reconcileKnowledgeSessionForTurn,
+  registerResumedKnowledgeSessionForRuntime,
+  resolveKnowledgeDocsPrefixForSession,
+} from '../daemon/knowledge-mounts-sync.js';
+import { COMBINED_IDENTITY_AND_MEMORY_MAX_TOKENS, estimateMemoryTokens } from '../../shared/important-memory.js';
+import { KNOWLEDGE_MOUNT_L0_MAX_TOKENS } from '../../shared/knowledge-mounts.js';
 import {
   registerResumedImportantMemorySessionForRuntime,
   resolveImportantMemoryPrefixForSession,
@@ -1250,6 +1258,8 @@ export class TransportSessionRuntime implements SessionRuntime {
   private _startupMemoryTimelineEmitted = false;
   private _startupMemoryInjected = false;
   private _importantMemoryRefreshReason: ImportantMemoryResetReason | null = 'session_start';
+  private _knowledgeDocsNeedsRefresh = true;
+  private _lastBoundaryImportantMemoryTokens = 0;
   private _lastImportantMemoryModel: string | undefined;
   private _importantMemoryProjectName: string | undefined;
   private _managedSkillsStartupDelivered = false;
@@ -4807,12 +4817,18 @@ export class TransportSessionRuntime implements SessionRuntime {
     this._importantMemoryProjectName = config.projectName;
     if (this._lastImportantMemoryModel !== undefined && effectiveModelKey !== this._lastImportantMemoryModel) {
       this._importantMemoryRefreshReason = 'model_switch';
+      this._knowledgeDocsNeedsRefresh = true;
+      this._lastBoundaryImportantMemoryTokens = 0;
     } else if (!alreadyInjected) {
       this._importantMemoryRefreshReason = 'session_start';
+      this._knowledgeDocsNeedsRefresh = true;
+      this._lastBoundaryImportantMemoryTokens = 0;
     } else if (this._lastImportantMemoryModel === undefined) {
       this._importantMemoryRefreshReason = null;
+      this._knowledgeDocsNeedsRefresh = false;
+      this._lastBoundaryImportantMemoryTokens = 0;
       // Register resumed session baseline so future Web/MCP/cross-device mutations
-      // still emit one-shot `<memory-delta>` without re-injecting the stable prefix.
+      // still emit one-shot `<memory-delta>` and `<knowledge-delta>` without re-injecting prefixes.
       try {
         const resumedParentSession = (() => {
           try {
@@ -4822,6 +4838,15 @@ export class TransportSessionRuntime implements SessionRuntime {
           }
         })();
         registerResumedImportantMemorySessionForRuntime({
+          sessionName: config.sessionName ?? this.sessionKey,
+          serverId: this._serverId ?? config.serverId,
+          trustedOwnerId: this._trustedOwnerId ?? config.trustedOwnerId,
+          contextNamespace: this._contextNamespace ?? config.contextNamespace,
+          projectName: this._importantMemoryProjectName,
+          parentSession: resumedParentSession,
+          participantRestricted: this.requiresSharedMachineAuthority(),
+        });
+        registerResumedKnowledgeSessionForRuntime({
           sessionName: config.sessionName ?? this.sessionKey,
           serverId: this._serverId ?? config.serverId,
           trustedOwnerId: this._trustedOwnerId ?? config.trustedOwnerId,
@@ -4994,7 +5019,10 @@ export class TransportSessionRuntime implements SessionRuntime {
       // the timeline replay.
       this._startupMemoryTimelineEmitted = false;
       this._startupMemoryInjected = false;
-    this._importantMemoryRefreshReason = 'clear';
+      this._importantMemoryRefreshReason = 'clear';
+      this._knowledgeDocsNeedsRefresh = true;
+      this._lastBoundaryImportantMemoryTokens = 0;
+      resetSessionKnowledgeState(config.sessionName ?? this.sessionKey);
       this._managedSkillsStartupDelivered = false;
     }
     // Provider session is now bound and the runtime is fully configured
@@ -8626,35 +8654,133 @@ export class TransportSessionRuntime implements SessionRuntime {
       const pairTurnCwd = suppressTurnContext ? undefined : this.resolvePairTurnCwd();
       const providerTakesTurnCwd = this.provider.capabilities?.turnCwd === true;
       let pendingImportantMemoryRefresh = false;
+      let pendingKnowledgeDocsRefresh = false;
+      let pendingBoundaryImportantMemoryTokens: number | null = null;
+      let knowledgeDeltaContext: {
+        ok: boolean;
+        sharedSession?: boolean;
+        userId?: string | null;
+        audienceDigest?: string | null;
+        orgUnitAncestorIds?: readonly string[];
+        projectKey?: string | null;
+      } = { ok: false };
       let effectiveMessagePreamble = messagePreamble;
-      if (!suppressMemoryContext && this._importantMemoryRefreshReason) {
-        try {
-          const identityForBudget = this.resolveCurrentTurnIdentityPrompt() ?? '';
-          const imemSessionName = this._sessionIdentity?.sessionName ?? this.sessionKey;
-          const prefixParentSession = (() => {
-            try {
-              return getSession(imemSessionName)?.parentSession?.trim() || getSession(this.sessionKey)?.parentSession?.trim() || null;
-            } catch {
-              return null;
+      if (!suppressMemoryContext) {
+        const imemSessionName = this._sessionIdentity?.sessionName ?? this.sessionKey;
+        const prefixParentSession = (() => {
+          try {
+            return getSession(imemSessionName)?.parentSession?.trim() || getSession(this.sessionKey)?.parentSession?.trim() || null;
+          } catch {
+            return null;
+          }
+        })();
+        const turnOrigin = this.getTurnOriginSummary();
+        const canResolveKnowledgeForOrigin = turnOrigin.state !== 'mixed'
+          && !(turnOrigin.state === 'participant' && !turnOrigin.authority?.trim());
+        const turnKnowledgeAuthority = turnOrigin.state === 'participant' || turnOrigin.state === 'owner'
+          ? (turnOrigin.authority?.trim() || null)
+          : undefined;
+        const participantRestrictedTurn = this.requiresSharedMachineAuthority() || turnOrigin.state === 'participant';
+
+        if (this._importantMemoryRefreshReason) {
+          try {
+            const identityForBudget = this.resolveCurrentTurnIdentityPrompt() ?? '';
+            const prefixResult = resolveImportantMemoryPrefixForSession({
+              sessionName: imemSessionName,
+              reason: this._importantMemoryRefreshReason,
+              identityText: identityForBudget,
+              serverId: this._serverId,
+              trustedOwnerId: this._trustedOwnerId,
+              contextNamespace: this._contextNamespace,
+              projectName: this._importantMemoryProjectName,
+              parentSession: prefixParentSession,
+              participantRestricted: this.requiresSharedMachineAuthority(),
+            });
+            pendingBoundaryImportantMemoryTokens = prefixResult.usedTokens;
+            if (prefixResult.prefixText) {
+              effectiveMessagePreamble = [prefixResult.prefixText, effectiveMessagePreamble].filter(Boolean).join('\n\n');
             }
-          })();
-          const prefixResult = resolveImportantMemoryPrefixForSession({
+            const remainingKnowledgeTokens = Math.max(
+              0,
+              Math.min(
+                KNOWLEDGE_MOUNT_L0_MAX_TOKENS,
+                COMBINED_IDENTITY_AND_MEMORY_MAX_TOKENS - estimateMemoryTokens(identityForBudget) - prefixResult.usedTokens,
+              ),
+            );
+            if (this._knowledgeDocsNeedsRefresh && canResolveKnowledgeForOrigin) {
+              const knowledgeResult = await resolveKnowledgeDocsPrefixForSession({
+                sessionName: imemSessionName,
+                serverId: this._serverId,
+                trustedOwnerId: this._trustedOwnerId,
+                contextNamespace: this._contextNamespace,
+                projectName: this._importantMemoryProjectName,
+                parentSession: prefixParentSession,
+                participantRestricted: participantRestrictedTurn,
+                sharedMachineAuthority: turnKnowledgeAuthority,
+                maxTokens: remainingKnowledgeTokens,
+                timeoutMs: 2_500,
+              }).catch(() => ({ prefixText: '', usedTokens: 0, ok: false, audienceDigest: undefined }));
+              if (knowledgeResult.prefixText) {
+                effectiveMessagePreamble = [effectiveMessagePreamble, knowledgeResult.prefixText].filter(Boolean).join('\n\n');
+              }
+              if (knowledgeResult.ok) {
+                pendingKnowledgeDocsRefresh = true;
+              }
+            }
+            pendingImportantMemoryRefresh = true;
+          } catch {
+            // Non-fatal; never block turn dispatch.
+          }
+        } else if (this._knowledgeDocsNeedsRefresh && canResolveKnowledgeForOrigin) {
+          // Retry fresh L0 injection when an earlier boundary fetch timed out or failed,
+          // subtracting the already-sent important memory token cost from the shared 10k budget.
+          try {
+            const identityForBudget = this.resolveCurrentTurnIdentityPrompt() ?? '';
+            const sentImportantTokens = Math.max(
+              this._lastBoundaryImportantMemoryTokens,
+              estimateMemoryTokens(getSessionImportantMemorySnapshot(imemSessionName)?.prefixText ?? ''),
+            );
+            const remainingKnowledgeTokens = Math.max(
+              0,
+              Math.min(
+                KNOWLEDGE_MOUNT_L0_MAX_TOKENS,
+                COMBINED_IDENTITY_AND_MEMORY_MAX_TOKENS - estimateMemoryTokens(identityForBudget) - sentImportantTokens,
+              ),
+            );
+            const knowledgeResult = await resolveKnowledgeDocsPrefixForSession({
+              sessionName: imemSessionName,
+              serverId: this._serverId,
+              trustedOwnerId: this._trustedOwnerId,
+              contextNamespace: this._contextNamespace,
+              projectName: this._importantMemoryProjectName,
+              parentSession: prefixParentSession,
+              participantRestricted: participantRestrictedTurn,
+              sharedMachineAuthority: turnKnowledgeAuthority,
+              maxTokens: remainingKnowledgeTokens,
+              timeoutMs: 2_500,
+            }).catch(() => ({ prefixText: '', usedTokens: 0, ok: false, audienceDigest: undefined }));
+            if (knowledgeResult.prefixText) {
+              effectiveMessagePreamble = [effectiveMessagePreamble, knowledgeResult.prefixText].filter(Boolean).join('\n\n');
+            }
+            if (knowledgeResult.ok) {
+              pendingKnowledgeDocsRefresh = true;
+            }
+          } catch {
+            // Non-fatal; retry on a later turn.
+          }
+        } else if (canResolveKnowledgeForOrigin) {
+          // Ordinary turn: no-op unless dirty, shared-session, or scope/audience changed.
+          knowledgeDeltaContext = await reconcileKnowledgeSessionForTurn({
             sessionName: imemSessionName,
-            reason: this._importantMemoryRefreshReason,
-            identityText: identityForBudget,
             serverId: this._serverId,
             trustedOwnerId: this._trustedOwnerId,
             contextNamespace: this._contextNamespace,
             projectName: this._importantMemoryProjectName,
             parentSession: prefixParentSession,
-            participantRestricted: this.requiresSharedMachineAuthority(),
-          });
-          if (prefixResult.prefixText) {
-            effectiveMessagePreamble = [prefixResult.prefixText, effectiveMessagePreamble].filter(Boolean).join('\n\n');
-          }
-          pendingImportantMemoryRefresh = true;
-        } catch {
-          // Non-fatal; never block turn dispatch.
+            participantRestricted: participantRestrictedTurn,
+            sharedMachineAuthority: turnKnowledgeAuthority,
+            timeoutMs: 2_500,
+          }).catch(() => ({ ok: false }));
         }
       }
       const dispatchResult = await dispatchSharedContextSend(this.provider, this._providerSessionId!, {
@@ -8669,6 +8795,7 @@ export class TransportSessionRuntime implements SessionRuntime {
         ...(pairTurnCwd && providerTakesTurnCwd ? { turnCwd: pairTurnCwd } : {}),
         ...(this.requiresSharedMachineAuthority() ? { participantRestricted: true } : {}),
         ...(suppressMemoryContext ? { suppressImportantMemory: true } : {}),
+        knowledgeDeltaContext,
         ...(expectedCloudSkillDocsBinding !== undefined ? { expectedCloudSkillDocsBinding } : {}),
         ...(expectedExternalMcpExtensionsBinding !== undefined ? { expectedExternalMcpExtensionsBinding } : {}),
         // Session-level system prompt, identity, and IM.codes contracts are invariant
@@ -8823,12 +8950,32 @@ export class TransportSessionRuntime implements SessionRuntime {
         this._activeDispatchProviderAccepted = true;
         if (pendingImportantMemoryRefresh) {
           this._importantMemoryRefreshReason = null;
+          if (pendingBoundaryImportantMemoryTokens !== null) {
+            this._lastBoundaryImportantMemoryTokens = pendingBoundaryImportantMemoryTokens;
+          }
+        }
+        if (pendingKnowledgeDocsRefresh) {
+          this._knowledgeDocsNeedsRefresh = false;
         }
         if (!suppressMemoryContext && dispatchResult.payload?.pendingMemoryDeltaUpToSeq && dispatchResult.payload.pendingMemoryDeltaUpToSeq > 0) {
           ackPendingMemoryDelta(
             this._sessionIdentity?.sessionName ?? this.sessionKey,
             dispatchResult.payload.pendingMemoryDeltaUpToSeq,
           );
+        }
+        if (!suppressMemoryContext) {
+          const deliveredSeqs = dispatchResult.payload?.pendingKnowledgeDeltaDeliveredSeqs;
+          if (Array.isArray(deliveredSeqs) && deliveredSeqs.length > 0) {
+            ackPendingKnowledgeDelta(
+              this._sessionIdentity?.sessionName ?? this.sessionKey,
+              deliveredSeqs,
+            );
+          } else if (dispatchResult.payload?.pendingKnowledgeDeltaUpToSeq && dispatchResult.payload.pendingKnowledgeDeltaUpToSeq > 0) {
+            ackPendingKnowledgeDelta(
+              this._sessionIdentity?.sessionName ?? this.sessionKey,
+              dispatchResult.payload.pendingKnowledgeDeltaUpToSeq,
+            );
+          }
         }
         this.commitActiveDispatchHostCollabActivity();
         // A direct dispatch never passed through the durable queue, so nothing
@@ -9466,6 +9613,8 @@ export class TransportSessionRuntime implements SessionRuntime {
     this._supervisionContractInjectionAttempt = null;
     if (reason === 'compaction') {
       this._importantMemoryRefreshReason = 'compact';
+      this._knowledgeDocsNeedsRefresh = true;
+      this._lastBoundaryImportantMemoryTokens = 0;
       this.clearCloudSkillDocsDeliveryState();
     }
     // Codex resumes the SAME thread with fresh baseInstructions; message-side
@@ -10441,6 +10590,7 @@ export class TransportSessionRuntime implements SessionRuntime {
             sessionId: this._skillSessionId ?? this.sessionKey,
             turnOrigin,
             actorHistoryIsolated: false,
+            contextNamespace: this._contextNamespace,
             forceRefresh: actorState.needsReplacement === true,
             timeoutMs: Math.min(getTransportContextBudgetMs(), BOOTSTRAP_BACKEND_FETCH_TIMEOUT_MS),
           });
@@ -10698,6 +10848,9 @@ export class TransportSessionRuntime implements SessionRuntime {
     }
     this._startupMemoryInjected = false;
     this._importantMemoryRefreshReason = 'clear';
+    this._knowledgeDocsNeedsRefresh = true;
+    this._lastBoundaryImportantMemoryTokens = 0;
+    resetSessionKnowledgeState(this._sessionIdentity?.sessionName ?? this.sessionKey);
     this._hasNonOwnerTurnInThread = markShared;
     this._deliveredPrivateCloudSkillDocsInThread = false;
     this._threadCloudSkillDocsScope = null;
@@ -11010,6 +11163,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       sessionId: this._skillSessionId ?? this.sessionKey,
       turnOrigin,
       actorHistoryIsolated: providerIsolatesHistory,
+      contextNamespace: this._contextNamespace,
       forceRefresh: actorEntry?.needsReplacement === true || (isSharedPersistentThread && !actorDelivered),
       timeoutMs: Math.min(getTransportContextBudgetMs(), BOOTSTRAP_BACKEND_FETCH_TIMEOUT_MS),
     });

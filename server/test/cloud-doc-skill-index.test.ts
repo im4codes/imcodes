@@ -14,6 +14,7 @@ import { resolveOnlyOfficeJwtSecret } from '../src/routes/onlyoffice.js';
 import {
   listCloudDocSkillIndexRecipientUserIds,
   listCloudSkillDocsIndex,
+  listCommonCloudSkillDocsIndex,
   listSharedCloudItemsForUser,
   resolveCloudDocAccess,
   resolveCloudDocFolderAccess,
@@ -220,11 +221,17 @@ function createSkillIndexTestDb() {
       }
       if (s.includes('FROM cloud_doc_folders WHERE user_id = $1')) {
         const uid = params[0] as string;
-        return [...folders.values()].filter((f) => f.user_id === uid).sort((a, b) => a.name.localeCompare(b.name)) as unknown as T[];
+        const pinOnly = s.includes("ai_index_mode = 'pin'");
+        return [...folders.values()]
+          .filter((f) => f.user_id === uid && (!pinOnly || f.ai_index_mode === 'pin'))
+          .sort((a, b) => a.name.localeCompare(b.name)) as unknown as T[];
       }
       if (s.includes('FROM cloud_docs WHERE user_id = $1')) {
         const uid = params[0] as string;
-        return [...docs.values()].filter((d) => d.user_id === uid).sort((a, b) => Number(b.updated_at) - Number(a.updated_at)) as unknown as T[];
+        const pinOnly = s.includes("ai_index_mode = 'pin'");
+        return [...docs.values()]
+          .filter((d) => d.user_id === uid && (!pinOnly || d.ai_index_mode === 'pin'))
+          .sort((a, b) => Number(b.updated_at) - Number(a.updated_at)) as unknown as T[];
       }
       return [] as T[];
     },
@@ -1433,7 +1440,10 @@ describe('Cloud Docs AI Skill Auto-Index & Shared Query Enhancements', () => {
     const unsharedIdx = (await unsharedRes.json()) as Awaited<ReturnType<typeof listCloudSkillDocsIndex>>;
     expect(unsharedIdx.visibility).toBe('actor_private');
     expect(unsharedIdx.audienceDigest).toMatch(/^private:[a-f0-9]{16}$/);
-    expect(unsharedIdx.docs.map((d) => d.id)).toContain('doc_owner_private');
+    // Phase 2 deduplicates personal legacy `pin` docs out of legacy skill-index (served by `<knowledge-docs>` L0).
+    expect(unsharedIdx.docs.map((d) => d.id)).not.toContain('doc_owner_private');
+    const rawPrivate = await listCloudSkillDocsIndex(mem.db, 'owner-1');
+    expect(rawPrivate.docs.map((d) => d.id)).toContain('doc_owner_private');
 
     const sharedCommonRes = await app.request('/api/cloud-docs/skill-index', {
       headers: {
@@ -1447,9 +1457,16 @@ describe('Cloud Docs AI Skill Auto-Index & Shared Query Enhancements', () => {
     const sharedCommonIdx = (await sharedCommonRes.json()) as Awaited<ReturnType<typeof listCloudSkillDocsIndex>>;
     expect(sharedCommonIdx.visibility).toBe('shared_common');
     expect(sharedCommonIdx.audienceDigest).toMatch(/^shared:[a-f0-9]{16}$/);
-    expect(sharedCommonIdx.docs.map((d) => d.id)).toEqual(['doc_direct']);
-    expect(sharedCommonIdx.docs[0]!.folderPath).toBeNull();
-    expect(sharedCommonIdx.docs[0]!.folderId).toBeNull();
+    // Phase 2 skips personal `pin` docs in shared sessions (consistent with empty shared L0).
+    expect(sharedCommonIdx.docs).toEqual([]);
+    const rawCommon = await listCommonCloudSkillDocsIndex(mem.db, {
+      ownerUserId: 'owner-1',
+      actingUserId: 'owner-1',
+      collaboratorUserIds: ['user-bob'],
+    });
+    expect(rawCommon.docs.map((d) => d.id)).toEqual(['doc_direct']);
+    expect(rawCommon.docs[0]!.folderPath).toBeNull();
+    expect(rawCommon.docs[0]!.folderId).toBeNull();
 
     // Adding a 3rd audience member (carol) must change audienceDigest even if doc_direct stays common or contracts
     mem.subSessionShares.push({
@@ -1472,7 +1489,7 @@ describe('Cloud Docs AI Skill Auto-Index & Shared Query Enhancements', () => {
     expect(sharedExpandedAudienceIdx.visibility).toBe('shared_common');
     expect(sharedExpandedAudienceIdx.audienceDigest).toMatch(/^shared:[a-f0-9]{16}$/);
     expect(sharedExpandedAudienceIdx.audienceDigest).not.toBe(sharedCommonIdx.audienceDigest);
-    expect(sharedExpandedAudienceIdx.docs.map((d) => d.id)).toEqual(['doc_direct']);
+    expect(sharedExpandedAudienceIdx.docs).toEqual([]);
 
     // History-isolated provider on same shared sub-session retains actor_private view
     const isolatedRes = await app.request('/api/cloud-docs/skill-index', {
@@ -1486,7 +1503,7 @@ describe('Cloud Docs AI Skill Auto-Index & Shared Query Enhancements', () => {
     expect(isolatedRes.status).toBe(200);
     const isolatedIdx = (await isolatedRes.json()) as Awaited<ReturnType<typeof listCloudSkillDocsIndex>>;
     expect(isolatedIdx.visibility).toBe('actor_private');
-    expect(isolatedIdx.docs.map((d) => d.id)).toContain('doc_owner_private');
+    expect(isolatedIdx.docs.map((d) => d.id)).not.toContain('doc_owner_private');
 
     // R2 P0 #2: Wide folder tree (> 2000 sibling folders + grandchild with direct doc share) must NOT truncate BFS
     for (let i = 0; i < 2005; i += 1) {

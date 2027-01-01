@@ -597,15 +597,221 @@ export async function generateFolderWikiIndex(
     });
 
     const dto = rowToCloudDocItem(inserted);
-    return {
-      ok: true,
-      action: CLOUD_DOC_WIKI_ACTIONS.CREATED,
-      doc: dto,
-      citation: formatCloudDocCitation(dto.name, dto.id),
-      folderId: targetFolderId,
-      folderName,
-      docCount: docList.length,
-      folderCount,
-    };
+  return {
+    ok: true,
+    action: CLOUD_DOC_WIKI_ACTIONS.CREATED,
+    doc: dto,
+    citation: formatCloudDocCitation(dto.name, dto.id),
+    folderId: targetFolderId,
+    folderName,
+    docCount: docList.length,
+    folderCount,
+  };
   });
+}
+
+export interface FolderOutlineDocSummary {
+  docId: string;
+  name: string;
+  ext: string;
+  citation: string;
+  folderId: string | null;
+  groupPath: string;
+  summary: string;
+  indexStatus: CloudDocVectorIndexStatus;
+  indexedChunks: number;
+  headings: string[];
+  updatedAt: number;
+}
+
+export type BuildFolderOutlineResult =
+  | {
+      ok: true;
+      folderId: string | null;
+      folderName: string;
+      docCount: number;
+      folderCount: number;
+      indexedCount: number;
+      lexicalOnlyCount: number;
+      pendingCount: number;
+      unsupportedCount: number;
+      totalChunks: number;
+      docs: FolderOutlineDocSummary[];
+      visibility: 'actor_private' | 'shared_common';
+      audienceDigest?: string;
+      markdown: string;
+    }
+  | { ok: false; status: 400 | 403 | 404 | 500; error: string };
+
+/**
+ * Zero-LLM, zero-write, real-time ACL-filtered folder L1 outline.
+ * Reuses the exact same `resolveAccessibleCloudDocsForSearch` + `cloud_doc_chunks.heading_path`
+ * pipeline as `generateFolderWikiIndex`, without creating/mutating any document
+ * and without leaking titles, counts, or headings of inaccessible docs.
+ */
+export async function buildFolderOutlineReadOnly(
+  db: Database,
+  params: {
+    userId: string;
+    folderId: string | null;
+    sharedAudience?: CloudDocSharedSessionAudience;
+    sharedMode?: boolean;
+    /** Optional effective mounted doc-ID set; applied BEFORE counting, heading lookup, and rendering. */
+    allowedDocIds?: ReadonlySet<string>;
+  },
+): Promise<BuildFolderOutlineResult> {
+  const isRoot = !params.folderId || params.folderId === CLOUD_DOC_ROOT_FOLDER_KEY;
+  let targetFolderId: string | null = null;
+  let folderName = '根目录';
+
+  const audienceUsers = params.sharedAudience
+    ? [...new Set(
+        [
+          params.sharedAudience.ownerUserId,
+          params.sharedAudience.actingUserId,
+          ...params.sharedAudience.collaboratorUserIds,
+        ]
+          .filter((s): s is string => typeof s === 'string')
+          .map((s) => s.trim())
+          .filter(Boolean),
+      )]
+    : [];
+  const multiUserShared = Boolean(params.sharedMode)
+    || Boolean(params.sharedAudience && (!params.sharedAudience.ownerUserId || audienceUsers.length > 1));
+
+  if (multiUserShared && (!params.sharedAudience?.ownerUserId || audienceUsers.length <= 1)) {
+    return { ok: false, status: 403, error: CLOUD_DOC_SEARCH_ERROR_CODES.SHARED_AUDIENCE_UNAVAILABLE };
+  }
+
+  if (!isRoot) {
+    const access = await resolveCloudDocFolderAccess(db, params.folderId!, params.userId);
+    if (!access.allowed) {
+      return {
+        ok: false,
+        status: access.reason === 'not_found' ? 404 : 403,
+        error: access.reason === 'not_found'
+          ? CLOUD_DOC_SEARCH_ERROR_CODES.FOLDER_NOT_FOUND
+          : CLOUD_DOC_SEARCH_ERROR_CODES.FORBIDDEN,
+      };
+    }
+    // In multi-user shared mode, EVERY audience member must have access to the folder itself
+    // so an unshared folder name/title is never leaked.
+    if (multiUserShared) {
+      for (const uid of audienceUsers) {
+        if (uid === params.userId) continue;
+        const memberAccess = await resolveCloudDocFolderAccess(db, params.folderId!, uid);
+        if (!memberAccess.allowed) {
+          return { ok: false, status: 403, error: CLOUD_DOC_SEARCH_ERROR_CODES.FORBIDDEN };
+        }
+      }
+    }
+    targetFolderId = access.folder.id;
+    folderName = access.folder.name;
+  }
+
+  const accessible = await resolveAccessibleCloudDocsForSearch(db, {
+    userId: params.userId,
+    ...(targetFolderId !== null ? { folderId: targetFolderId } : {}),
+    sharedAudience: params.sharedAudience,
+  });
+
+  // In multi-user shared sessions, fail closed if audience check returned fail_closed.
+  if (accessible.audienceDigest === 'fail_closed') {
+    return { ok: false, status: 403, error: CLOUD_DOC_SEARCH_ERROR_CODES.SHARED_AUDIENCE_UNAVAILABLE };
+  }
+
+  const effectiveAccessibleDocs = params.allowedDocIds
+    ? accessible.docs.filter((d) => params.allowedDocIds!.has(d.id))
+    : accessible.docs;
+
+  const docIds = effectiveAccessibleDocs.map((d) => d.id);
+  const headingsByDoc = new Map<string, string[]>();
+  const subfolderSet = new Set<string>();
+  for (const d of effectiveAccessibleDocs) {
+    const scopeFolderId = d.internalFolderId ?? d.folderId;
+    if (scopeFolderId && scopeFolderId !== targetFolderId) subfolderSet.add(scopeFolderId);
+  }
+
+  if (docIds.length > 0) {
+    const headingRows = await db.query<{ doc_id: string; heading_path: string }>(
+      `SELECT c.doc_id, c.heading_path
+         FROM cloud_doc_chunks c
+         JOIN cloud_docs d ON d.id = c.doc_id
+        WHERE c.doc_id = ANY($1::text[])
+          AND c.content_sha256 = d.content_sha256
+          AND c.heading_path <> ''
+        ORDER BY c.doc_id ASC, c.chunk_index ASC`,
+      [docIds],
+    );
+    for (const hr of headingRows) {
+      const list = headingsByDoc.get(hr.doc_id) ?? [];
+      if (list.length >= CLOUD_DOC_MAX_WIKI_OUTLINE_HEADINGS) continue;
+      if (!list.includes(hr.heading_path)) {
+        list.push(hr.heading_path);
+        headingsByDoc.set(hr.doc_id, list);
+      }
+    }
+  }
+
+  const docs: FolderOutlineDocSummary[] = effectiveAccessibleDocs
+    .map((d) => ({
+      docId: d.id,
+      name: d.name,
+      ext: d.ext,
+      citation: formatCloudDocCitation(d.name, d.id),
+      folderId: d.folderId,
+      groupPath: d.folderPath ?? '',
+      summary: (d.aiSummary ?? '').trim(),
+      indexStatus: d.indexStatus,
+      indexedChunks: d.indexedChunks,
+      headings: headingsByDoc.get(d.id) ?? [],
+      updatedAt: d.updatedAt,
+    }))
+    .sort((a, b) => a.groupPath.localeCompare(b.groupPath) || a.name.localeCompare(b.name));
+
+  let indexedCount = 0;
+  let lexicalOnlyCount = 0;
+  let pendingCount = 0;
+  let unsupportedCount = 0;
+  let totalChunks = 0;
+  for (const d of docs) {
+    if (d.indexStatus === CLOUD_DOC_VECTOR_INDEX_STATUSES.INDEXED) indexedCount += 1;
+    else if (d.indexStatus === CLOUD_DOC_VECTOR_INDEX_STATUSES.LEXICAL_ONLY) lexicalOnlyCount += 1;
+    else if (d.indexStatus === CLOUD_DOC_VECTOR_INDEX_STATUSES.UNSUPPORTED) unsupportedCount += 1;
+    else if (d.indexStatus === CLOUD_DOC_VECTOR_INDEX_STATUSES.PENDING) pendingCount += 1;
+    totalChunks += d.indexedChunks;
+  }
+
+  const lines: string[] = [
+    `# ${folderName} — L1 Outline (${docs.length} docs, ${subfolderSet.size} subfolders)`,
+    '',
+  ];
+  for (const d of docs) {
+    const badge = statusBadge(d.indexStatus);
+    const groupPrefix = d.groupPath ? `[${d.groupPath}] ` : '';
+    lines.push(`- ${groupPrefix}${d.citation} · \`${badge}\``);
+    if (d.summary) {
+      lines.push(`  - ${d.summary.replace(/\s+/g, ' ').slice(0, 220)}`);
+    }
+    if (d.headings.length > 0) {
+      lines.push(`  - Headings: ${d.headings.join(' / ')}`);
+    }
+  }
+
+  return {
+    ok: true,
+    folderId: targetFolderId,
+    folderName,
+    docCount: docs.length,
+    folderCount: subfolderSet.size,
+    indexedCount,
+    lexicalOnlyCount,
+    pendingCount,
+    unsupportedCount,
+    totalChunks,
+    docs,
+    visibility: accessible.visibility,
+    ...(accessible.audienceDigest ? { audienceDigest: accessible.audienceDigest } : {}),
+    markdown: lines.join('\n'),
+  };
 }

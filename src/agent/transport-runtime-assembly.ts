@@ -1,5 +1,6 @@
 import { SSH_TARGET_ROUTING_GUIDANCE } from '../../shared/ssh-target-guidance.js';
 import { peekPendingMemoryDelta } from '../context/important-memory-injection.js';
+import { peekPendingKnowledgeDelta } from '../context/knowledge-mounts-injection.js';
 import { resolveEffectiveSharedSession } from '../../shared/important-memory.js';
 import type { TransportProvider } from './transport-provider.js';
 import type { TransportAttachment } from '../../shared/transport-attachments.js';
@@ -155,6 +156,15 @@ export interface TransportRuntimeAssemblyInput {
   maxAdvisoryAuthoredChars?: number;
   /** True when control/slash/incognito turns must NOT peek or consume Important Memory deltas. */
   suppressImportantMemory?: boolean;
+  /** Reconciled knowledge scope/audience verification for fail-closed `<knowledge-delta>` gating. */
+  knowledgeDeltaContext?: {
+    ok: boolean;
+    sharedSession?: boolean;
+    userId?: string | null;
+    audienceDigest?: string | null;
+    orgUnitAncestorIds?: readonly string[];
+    projectKey?: string | null;
+  };
   sourceSurface?: ContextSendSurface;
   startupMemory?: TransportMemoryRecallArtifact;
   memoryRecall?: TransportMemoryRecallArtifact;
@@ -558,6 +568,8 @@ export function buildProviderContextPayload(
     memoryRecall: sanitizedRecall.memoryRecall,
   });
   const pendingMemoryDeltaUpToSeq = compiledContextInput.pendingMemoryDeltaUpToSeq ?? 0;
+  const pendingKnowledgeDeltaUpToSeq = compiledContextInput.pendingKnowledgeDeltaUpToSeq ?? 0;
+  const pendingKnowledgeDeltaDeliveredSeqs = compiledContextInput.pendingKnowledgeDeltaDeliveredSeqs;
   const compiledContext = compileAgentContextArtifact(compiledContextInput);
   const diagnostics = buildContextDiagnostics({
     authority,
@@ -607,6 +619,8 @@ export function buildProviderContextPayload(
     systemText: compiledContext.systemText,
     messagePreamble: compiledContext.messagePreamble,
     ...(pendingMemoryDeltaUpToSeq > 0 ? { pendingMemoryDeltaUpToSeq } : {}),
+    ...(pendingKnowledgeDeltaUpToSeq > 0 ? { pendingKnowledgeDeltaUpToSeq } : {}),
+    ...(pendingKnowledgeDeltaDeliveredSeqs && pendingKnowledgeDeltaDeliveredSeqs.length > 0 ? { pendingKnowledgeDeltaDeliveredSeqs } : {}),
     attachments: input.attachments,
     ...(startupMemory ? { startupMemory } : {}),
     ...(memoryRecall ? { memoryRecall } : {}),
@@ -1164,24 +1178,47 @@ export function compileAgentContextArtifact(input: TransportRuntimeAssemblyInput
 
 function composeTransportMemoryInputs(
   input: TransportRuntimeAssemblyInput,
-): TransportRuntimeAssemblyInput & { pendingMemoryDeltaUpToSeq?: number } {
+): TransportRuntimeAssemblyInput & {
+  pendingMemoryDeltaUpToSeq?: number;
+  pendingKnowledgeDeltaUpToSeq?: number;
+  pendingKnowledgeDeltaDeliveredSeqs?: number[];
+} {
   const startupMemoryText = input.startupMemory?.injectedText?.trim();
   const memoryRecallText = input.memoryRecall?.injectedText?.trim();
+  const sharedSession = resolveEffectiveSharedSession({
+    participantRestricted: input.participantRestricted,
+    namespaceScope: input.namespace?.scope,
+  });
   const pendingMemoryDelta = (!input.suppressImportantMemory && input.sessionIdentity?.sessionName)
     ? peekPendingMemoryDelta(input.sessionIdentity.sessionName, {
-        sharedSession: resolveEffectiveSharedSession({
-          participantRestricted: input.participantRestricted,
-          namespaceScope: input.namespace?.scope,
-        }),
+        sharedSession,
         userId: input.namespace?.userId ?? null,
       })
     : { text: '', upToSeq: 0 };
+  const kCtx = input.knowledgeDeltaContext;
+  const allowKnowledgeDelta = !input.suppressImportantMemory
+    && Boolean(input.sessionIdentity?.sessionName)
+    && (kCtx ? kCtx.ok === true : true);
+  const pendingKnowledgeDelta = allowKnowledgeDelta
+    ? peekPendingKnowledgeDelta(input.sessionIdentity!.sessionName, {
+        sharedSession: kCtx?.sharedSession ?? sharedSession,
+        userId: kCtx?.userId !== undefined ? kCtx.userId : (input.namespace?.userId ?? null),
+        ...(kCtx?.audienceDigest !== undefined ? { audienceDigest: kCtx.audienceDigest } : {}),
+        ...(kCtx?.orgUnitAncestorIds !== undefined ? { orgUnitAncestorIds: kCtx.orgUnitAncestorIds } : {}),
+        ...(kCtx?.projectKey !== undefined ? { projectKey: kCtx.projectKey } : {}),
+      })
+    : { text: '', upToSeq: 0, deliveredSeqs: [] as number[], requiresReconcile: false };
+  const safeKnowledgeDelta = pendingKnowledgeDelta.requiresReconcile
+    ? { text: '', upToSeq: 0, deliveredSeqs: [] as number[], requiresReconcile: true }
+    : pendingKnowledgeDelta;
   const pendingMemoryDeltaText = pendingMemoryDelta.text.trim();
+  const pendingKnowledgeDeltaText = safeKnowledgeDelta.text.trim();
   const uniqueMessagePreambleParts = dedupeTransportMemorySections([
     input.messagePreamble?.trim(),
     startupMemoryText,
     memoryRecallText,
     pendingMemoryDeltaText || undefined,
+    pendingKnowledgeDeltaText || undefined,
   ]);
   const uniqueSystemPromptParts = dedupeTransportMemorySections([
     input.systemPrompt?.trim(),
@@ -1191,6 +1228,8 @@ function composeTransportMemoryInputs(
     systemPrompt: uniqueSystemPromptParts.join('\n\n') || undefined,
     messagePreamble: uniqueMessagePreambleParts.join('\n\n') || undefined,
     pendingMemoryDeltaUpToSeq: pendingMemoryDelta.upToSeq,
+    pendingKnowledgeDeltaUpToSeq: safeKnowledgeDelta.upToSeq,
+    pendingKnowledgeDeltaDeliveredSeqs: safeKnowledgeDelta.deliveredSeqs,
   };
 }
 

@@ -179,7 +179,7 @@ describe('MemoryCenterPanel & MemoryReceiptCapsule', () => {
 
     // 4-tab navigation and callbacks.
     fireEvent.click(getByTestId('mc-tab-knowledge'));
-    expect(getByTestId('mc-knowledge-placeholder')).toBeTruthy();
+    expect(getByTestId('mc-knowledge-tab')).toBeTruthy();
 
     fireEvent.click(getByTestId('mc-tab-identity'));
     fireEvent.click(getByTestId('mc-open-identity-editor'));

@@ -577,6 +577,64 @@ export {
  * Wraps registration like the resource guard, so EVERY tool of this server passes through it -- a tool registered by any module is
  * covered without changing its original authority checks. Only exec_remote asks the turn per call.
  */
+async function resolveCallerKnowledgeScopeContext(
+  caller: Parameters<typeof registerImportantMemoryMcpTool>[1],
+  participantTurnRequired?: () => Promise<boolean>,
+): Promise<{
+  sharedSession: boolean;
+  userId: string | undefined;
+  defaultProjectKey: string | null;
+  defaultOrgUnitId: string | null;
+  orgUnitAncestorIds: string[];
+}> {
+  // Evaluate participant/shared-session authority LIVE per tool invocation.
+  // Never coerce the async predicate function itself with Boolean(fn).
+  const participantTurn = participantTurnRequired
+    ? await participantTurnRequired()
+    : Boolean(caller.isParticipantTurn);
+  const { resolveEffectiveSharedSession } = await import('../../shared/important-memory.js');
+  const sharedSession = resolveEffectiveSharedSession({
+    participantTurn,
+    namespaceScope: caller.namespace?.scope,
+  });
+  let orgUnitAncestorIds: string[] = [];
+  let defaultOrgUnitId: string | null = null;
+  try {
+    const snap = getLocalOrgUnitsSnapshot();
+    const parentSession = await (async () => {
+      try {
+        if (!caller.sessionName) return null;
+        const store = await loadStore();
+        return store.sessions[caller.sessionName]?.parentSession?.trim() || null;
+      } catch {
+        return null;
+      }
+    })();
+    const boundId = snap
+      ? resolveSessionOrgUnitId(snap.bindings, {
+          serverId: caller.serverId ?? null,
+          sessionName: caller.sessionName ?? null,
+          parentSession,
+          projectKey: caller.projectName ?? null,
+          canonicalProjectKey: caller.namespace?.projectId ?? null,
+        })
+      : null;
+    if (snap && boundId) {
+      defaultOrgUnitId = boundId;
+      orgUnitAncestorIds = resolveOrgUnitAncestorChain(snap.units, boundId).map((u) => u.id);
+    }
+  } catch {
+    // Non-fatal; org units cache may be empty in unit tests.
+  }
+  return {
+    sharedSession,
+    userId: caller.userId || undefined,
+    defaultProjectKey: caller.namespace?.projectId || caller.projectName || null,
+    defaultOrgUnitId,
+    orgUnitAncestorIds,
+  };
+}
+
 function installParticipantTurnGate(server: McpServer, participantTurnRequired: (() => Promise<boolean>) | undefined): void {
   if (!participantTurnRequired) return;
   const original = server.registerTool.bind(server);
@@ -761,54 +819,8 @@ export function createMemoryMcpServer(
     importantMemoryClientOptions: {
       ...sharedAuthorityOptions,
       ...(rawImportantMemoryToolDeps?.importantMemoryClientOptions ?? {}),
-      resolveCallContext: rawImportantMemoryToolDeps?.importantMemoryClientOptions?.resolveCallContext ?? (async () => {
-        // Evaluate participant/shared-session authority LIVE per tool invocation.
-        // Never coerce the async predicate function itself with Boolean(fn).
-        const participantTurn = toolDeps.participantTurnRequired
-          ? await toolDeps.participantTurnRequired()
-          : Boolean(caller.isParticipantTurn);
-        const { resolveEffectiveSharedSession } = await import('../../shared/important-memory.js');
-        const sharedSession = resolveEffectiveSharedSession({
-          participantTurn,
-          namespaceScope: caller.namespace?.scope,
-        });
-        let orgUnitAncestorIds: string[] = [];
-        let defaultOrgUnitId: string | null = null;
-        try {
-          const snap = getLocalOrgUnitsSnapshot();
-          const parentSession = await (async () => {
-            try {
-              if (!caller.sessionName) return null;
-              const store = await loadStore();
-              return store.sessions[caller.sessionName]?.parentSession?.trim() || null;
-            } catch {
-              return null;
-            }
-          })();
-          const boundId = snap
-            ? resolveSessionOrgUnitId(snap.bindings, {
-                serverId: caller.serverId ?? null,
-                sessionName: caller.sessionName ?? null,
-                parentSession,
-                projectKey: caller.projectName ?? null,
-                canonicalProjectKey: caller.namespace?.projectId ?? null,
-              })
-            : null;
-          if (snap && boundId) {
-            defaultOrgUnitId = boundId;
-            orgUnitAncestorIds = resolveOrgUnitAncestorChain(snap.units, boundId).map((u) => u.id);
-          }
-        } catch {
-          // Non-fatal; org units cache may be empty in unit tests.
-        }
-        return {
-          sharedSession,
-          userId: caller.userId || undefined,
-          defaultProjectKey: caller.namespace?.projectId || caller.projectName || null,
-          defaultOrgUnitId,
-          orgUnitAncestorIds,
-        };
-      }),
+      resolveCallContext: rawImportantMemoryToolDeps?.importantMemoryClientOptions?.resolveCallContext
+        ?? (() => resolveCallerKnowledgeScopeContext(caller, toolDeps.participantTurnRequired)),
       notifyDaemonMutation: rawImportantMemoryToolDeps?.importantMemoryClientOptions?.notifyDaemonMutation ?? (async (payload) => {
         const port = await resolveLiveHookPort().catch(() => null);
         if (!port || !caller.sessionName) return;
@@ -1536,6 +1548,16 @@ export function mergeDefaultToolDeps(
       ...(caller.sessionName ? { sessionName: caller.sessionName } : {}),
       loadSharedMachineAuthority,
       ...(refreshSharedMachineAuthority ? { refreshSharedMachineAuthority } : {}),
+      resolveDefaultMountScope: async () => {
+        const participantTurnFn = toolDeps.participantTurnRequired
+          ?? (postSharedMachineAuthorityHook ? participantTurnFromAuthorityHook(postSharedMachineAuthorityHook) : undefined);
+        const ctx = await resolveCallerKnowledgeScopeContext(caller, participantTurnFn);
+        return {
+          orgUnitIds: ctx.orgUnitAncestorIds,
+          projectKey: ctx.defaultProjectKey,
+          sharedSession: ctx.sharedSession,
+        };
+      },
     }),
     collabDeps: toolDeps.collabDeps ?? {
       clientDeps: {

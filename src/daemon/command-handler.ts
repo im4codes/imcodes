@@ -368,6 +368,8 @@ import { ORG_UNIT_WS } from '../../shared/org-units.js';
 import { handleOrgUnitsPush } from './org-units-sync.js';
 import { IMPORTANT_MEMORY_WS_MSG } from '../../shared/important-memory.js';
 import { handleImportantMemoryInvalidated } from './important-memory-sync.js';
+import { KNOWLEDGE_MOUNT_WS_MSG } from '../../shared/knowledge-mounts.js';
+import { handleKnowledgeMountsInvalidated } from './knowledge-mounts-sync.js';
 import {
   handleSessionIdentityLocalRequest,
   handleSessionIdentityMigrateResponse,
@@ -3435,6 +3437,9 @@ function dispatchWebCommand(cmd: Record<string, unknown>, serverLink: ServerLink
       break;
     case IMPORTANT_MEMORY_WS_MSG:
       handleImportantMemoryInvalidated(cmd as unknown as Record<string, unknown>);
+      break;
+    case KNOWLEDGE_MOUNT_WS_MSG:
+      handleKnowledgeMountsInvalidated(cmd as unknown as Record<string, unknown>);
       break;
     case 'shared_context.acl_invalidated': {
       void handleSharedContextAclInvalidated(cmd);

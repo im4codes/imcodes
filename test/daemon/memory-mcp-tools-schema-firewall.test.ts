@@ -282,6 +282,7 @@ describe('memory MCP tool schema firewall', () => {
     await handlers[MEMORY_MCP_TOOL_NAMES.SEARCH_MEMORY]({
       query: 'hello',
       limit: 3,
+      sources: ['history'],
       userId: 'mallory',
       namespace: { scope: 'org_shared' },
       embedding: [1, 2, 3],
@@ -528,7 +529,7 @@ describe('memory MCP tool schema firewall', () => {
       isMemoryFeatureEnabled: () => true,
     });
 
-    await expect(handlers[MEMORY_MCP_TOOL_NAMES.SEARCH_MEMORY]({ query: 'semantic recall' })).resolves.toMatchObject({
+    await expect(handlers[MEMORY_MCP_TOOL_NAMES.SEARCH_MEMORY]({ query: 'semantic recall', sources: ['history'] })).resolves.toMatchObject({
       status: 'ok',
       reason: MEMORY_MCP_DEGRADED_REASON.SEMANTIC_EMBEDDING_UNAVAILABLE,
       degradedReasons: [MEMORY_MCP_DEGRADED_REASON.SEMANTIC_EMBEDDING_UNAVAILABLE],
@@ -552,7 +553,7 @@ describe('memory MCP tool schema firewall', () => {
       },
     });
 
-    await handlers[MEMORY_MCP_TOOL_NAMES.SEARCH_MEMORY]({ query: 'recent task', limit: 5 });
+    await handlers[MEMORY_MCP_TOOL_NAMES.SEARCH_MEMORY]({ query: 'recent task', limit: 5, sources: ['history'] });
 
     expect(searchMemory).toHaveBeenCalledWith(expect.objectContaining({
       repo: 'github.com/im4codes/imcodes',
@@ -581,7 +582,7 @@ describe('memory MCP tool schema firewall', () => {
       },
     });
 
-    await handlers[MEMORY_MCP_TOOL_NAMES.SEARCH_MEMORY]({ query: 'recent task', limit: 5 });
+    await handlers[MEMORY_MCP_TOOL_NAMES.SEARCH_MEMORY]({ query: 'recent task', limit: 5, sources: ['history'] });
 
     const forwarded = searchMemory.mock.calls[0]?.[0];
     expect(forwarded?.repo).toMatch(/^local\/[0-9a-f]{12}$/);
@@ -665,7 +666,7 @@ describe('memory MCP tool schema firewall', () => {
       isMemoryFeatureEnabled: () => true,
     });
 
-    await expect(handlers[MEMORY_MCP_TOOL_NAMES.SEARCH_MEMORY]({ query: 'provider readiness', limit: 5 })).resolves.toMatchObject({
+    await expect(handlers[MEMORY_MCP_TOOL_NAMES.SEARCH_MEMORY]({ query: 'provider readiness', limit: 5, sources: ['history'] })).resolves.toMatchObject({
       status: 'ok',
       items: [
         {
@@ -732,7 +733,7 @@ describe('memory MCP tool schema firewall', () => {
       isMemoryFeatureEnabled: () => true,
     });
 
-    await expect(handlers[MEMORY_MCP_TOOL_NAMES.SEARCH_MEMORY]({ query: 'alpha.test.im.codes' })).resolves.toMatchObject({
+    await expect(handlers[MEMORY_MCP_TOOL_NAMES.SEARCH_MEMORY]({ query: 'alpha.test.im.codes', sources: ['history'] })).resolves.toMatchObject({
       status: 'ok',
       items: [
         {

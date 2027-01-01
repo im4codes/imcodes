@@ -1,6 +1,10 @@
 import {
   closeSupersededOnlyOfficeRooms, parseExternalCloudDocFlush, prepareCloudDocCollaborativeWrite,
 } from '../services/cloud-doc-collaborative-write.js';
+import {
+  KNOWLEDGE_MOUNT_ORG_UNITS_HEADER,
+  KNOWLEDGE_MOUNT_PROJECT_KEY_HEADER,
+} from '../../../shared/knowledge-mounts.js';
 import { lockCloudDocCommit } from '../services/cloud-doc-commit.js';
 import { scheduleCloudDocVectorIndex } from '../cloud-docs/vector-index.js';
 import {
@@ -145,11 +149,12 @@ import {
   listCloudDocFolders,
   listCloudDocIdsForShareTarget,
   listCloudDocSkillIndexRecipientUserIds,
-  listCommonCloudSkillDocsIndex,
+  collectCommonCloudSkillDocsCandidates,
+  collectMatchedCloudSkillDocsForUser,
   listCloudDocSharesForTarget,
   listCloudDocSummaryBatchPlan,
   listCloudDocs,
-  listCloudSkillDocsIndex,
+  packMatchedSkillCandidates,
   listRecentDocumentsRaw,
   listSharedCloudItemsForUser,
   listUserTeamsForCloudDocs,
@@ -2197,6 +2202,74 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
   routes.get('/cloud-docs/skill-index', async (c): Promise<Response> => {
     const auth = await resolveRegularUserAuth(c);
     if (auth instanceof Response) return auth;
+    const rawOrgUnitsHeader = c.req.header(KNOWLEDGE_MOUNT_ORG_UNITS_HEADER)?.trim() ?? '';
+    const projectKeyHeader = c.req.header(KNOWLEDGE_MOUNT_PROJECT_KEY_HEADER)?.trim() || null;
+    const orgUnitAncestorIds = rawOrgUnitsHeader
+      ? rawOrgUnitsHeader.split(',').map((s) => s.trim()).filter(Boolean)
+      : [];
+    const ownerUserId = auth.daemonOwnerUserId ?? auth.userId;
+
+    const isMissingKnowledgeMountsSchemaError = (err: unknown): boolean => {
+      const msg = err instanceof Error ? err.message : String(err ?? '');
+      return /(?:no such table|does not exist).*(?:knowledge_mounts|knowledge_scope_prefs)|(?:knowledge_mounts|knowledge_scope_prefs).*(?:no such table|does not exist)/i.test(msg);
+    };
+
+    const filterAndPackCandidates = async (
+      rawCandidates: Parameters<typeof packMatchedSkillCandidates>[0],
+      sharedAudience?: { ownerUserId: string; actingUserId: string; collaboratorUserIds: string[] },
+      sharedMode = false,
+      extraMeta?: { visibility?: 'actor_private' | 'shared_common'; audienceDigest?: string },
+    ) => {
+      try {
+        const { filterLegacySkillCandidates } = await import('../cloud-docs/scoped-knowledge-resolver.js');
+        const filtered = await filterLegacySkillCandidates(c.env.DB, {
+          ownerUserId,
+          actorUserId: auth.userId,
+          orgUnitAncestorIds,
+          projectKey: projectKeyHeader,
+          ...(sharedAudience ? { sharedAudience } : {}),
+          sharedMode,
+          candidates: rawCandidates,
+        });
+        if (filtered.failClosed) {
+          return {
+            docs: [],
+            foldedFolders: [],
+            totalMatched: 0,
+            truncated: false,
+            visibility: 'shared_common' as const,
+            audienceDigest: 'fail_closed',
+          };
+        }
+        const packed = packMatchedSkillCandidates(filtered.candidates);
+        return {
+          ...packed,
+          ...(filtered.optedOut ? { truncated: false } : {}),
+          ...(extraMeta?.visibility ? { visibility: extraMeta.visibility } : {}),
+          ...(extraMeta?.audienceDigest ? { audienceDigest: extraMeta.audienceDigest } : {}),
+        };
+      } catch (err) {
+        const hasExplicitScope = sharedMode || orgUnitAncestorIds.length > 0 || Boolean(projectKeyHeader);
+        if (!hasExplicitScope && isMissingKnowledgeMountsSchemaError(err)) {
+          // Legacy isolated DB schemas without knowledge_mounts tables retain pre-mount index.
+          const packed = packMatchedSkillCandidates(rawCandidates);
+          return {
+            ...packed,
+            ...(extraMeta?.visibility ? { visibility: extraMeta.visibility } : {}),
+            ...(extraMeta?.audienceDigest ? { audienceDigest: extraMeta.audienceDigest } : {}),
+          };
+        }
+        return {
+          docs: [],
+          foldedFolders: [],
+          totalMatched: 0,
+          truncated: false,
+          visibility: (sharedMode ? 'shared_common' : extraMeta?.visibility) ?? 'shared_common',
+          audienceDigest: 'fail_closed',
+        };
+      }
+    };
+
     if (auth.serverId) {
       const historyIsolated = c.req.header(CLOUD_DOCS_HISTORY_ISOLATED_HEADER) === '1';
       if (!historyIsolated) {
@@ -2217,12 +2290,34 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
             });
           }
           if (audience.collaboratorUserIds.length > 0) {
-            const commonIndex = await listCommonCloudSkillDocsIndex(c.env.DB, {
+            const collectedCommon = await collectCommonCloudSkillDocsCandidates(c.env.DB, {
               ownerUserId: audience.ownerUserId,
               actingUserId: auth.userId,
               collaboratorUserIds: audience.collaboratorUserIds,
             });
-            return c.json(commonIndex);
+            if (collectedCommon.tooLarge) {
+              return c.json({
+                docs: [],
+                foldedFolders: [],
+                totalMatched: 0,
+                truncated: false,
+                visibility: 'shared_common',
+              });
+            }
+            const filteredCommon = await filterAndPackCandidates(
+              collectedCommon.candidates,
+              {
+                ownerUserId: audience.ownerUserId,
+                actingUserId: auth.userId,
+                collaboratorUserIds: audience.collaboratorUserIds,
+              },
+              true,
+              {
+                visibility: collectedCommon.visibility,
+                audienceDigest: collectedCommon.audienceDigest,
+              },
+            );
+            return c.json(filteredCommon);
           }
         } catch {
           return c.json({
@@ -2235,15 +2330,21 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
           });
         }
       }
-      const index = await listCloudSkillDocsIndex(c.env.DB, auth.userId);
-      return c.json({
-        ...index,
-        visibility: 'actor_private',
-        audienceDigest: `private:${createHash('sha256').update(`private\0${auth.userId}`, 'utf8').digest('hex').slice(0, 16)}`,
-      });
+      const privateCandidates = await collectMatchedCloudSkillDocsForUser(c.env.DB, auth.userId);
+      const filteredPrivate = await filterAndPackCandidates(
+        privateCandidates,
+        undefined,
+        false,
+        {
+          visibility: 'actor_private',
+          audienceDigest: `private:${createHash('sha256').update(`private\0${auth.userId}`, 'utf8').digest('hex').slice(0, 16)}`,
+        },
+      );
+      return c.json(filteredPrivate);
     }
-    const index = await listCloudSkillDocsIndex(c.env.DB, auth.userId);
-    return c.json(index);
+    const candidates = await collectMatchedCloudSkillDocsForUser(c.env.DB, auth.userId);
+    const filtered = await filterAndPackCandidates(candidates);
+    return c.json(filtered);
   });
 
   // ── Cloud Docs: Exact per-doc & per-target authorization for session identity ──

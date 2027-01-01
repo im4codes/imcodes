@@ -122,6 +122,12 @@ export interface CloudDocsCliExecutionResult {
   errorReason?: MCPErrorReason;
 }
 
+export interface KnowledgeMountCliDefaults {
+  orgUnitIds?: string[];
+  projectKey?: string | null;
+  sharedSession?: boolean;
+}
+
 export interface CloudDocsToolDeps {
   runCli: (argv: string[], opts?: { signal?: AbortSignal }) => Promise<CloudDocsCliExecutionResult>;
 }
@@ -130,6 +136,7 @@ export interface DaemonCloudDocsToolDepsOverrides {
   loadCredential?: (homeDir?: string) => Promise<DaemonCredential | null>;
   loadSharedMachineAuthority?: () => Promise<string | null>;
   refreshSharedMachineAuthority?: RefreshSharedMachineAuthorityFn;
+  resolveDefaultMountScope?: () => Promise<KnowledgeMountCliDefaults | null> | KnowledgeMountCliDefaults | null;
   fetchImpl?: typeof fetch;
   env?: Record<string, string | undefined>;
   sessionName?: string;
@@ -150,6 +157,7 @@ export function createDaemonCloudDocsToolDeps(
         ...(overrides.loadCredential ? { loadCredential: overrides.loadCredential } : {}),
         ...(overrides.loadSharedMachineAuthority ? { loadSharedMachineAuthority: overrides.loadSharedMachineAuthority } : {}),
         ...(overrides.refreshSharedMachineAuthority ? { refreshSharedMachineAuthority: overrides.refreshSharedMachineAuthority } : {}),
+        ...(overrides.resolveDefaultMountScope ? { resolveDefaultMountScope: overrides.resolveDefaultMountScope } : {}),
         ...(opts?.signal ? { signal: opts.signal } : {}),
       });
     },

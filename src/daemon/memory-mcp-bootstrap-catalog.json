@@ -14,6 +14,21 @@
             "type": "integer",
             "minimum": 1,
             "maximum": 100
+          },
+          "sources": {
+            "maxItems": 3,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "memory",
+                "knowledge",
+                "history"
+              ]
+            }
+          },
+          "includeKnowledge": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -2489,6 +2504,21 @@
             "type": "integer",
             "minimum": 1,
             "maximum": 100
+          },
+          "sources": {
+            "maxItems": 3,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "memory",
+                "knowledge",
+                "history"
+              ]
+            }
+          },
+          "includeKnowledge": {
+            "type": "boolean"
           }
         },
         "required": [

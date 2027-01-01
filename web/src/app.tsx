@@ -505,6 +505,7 @@ import type { ClientUserMeResponse } from '@shared/enterprise-contract.js';
 import { CronManager } from './pages/CronManager.js';
 import { SharedContextManagementPanel } from './components/SharedContextManagementPanel.js';
 import { MemoryCenterPanel } from './components/memory-center/MemoryCenterPanel.js';
+import { buildKnowledgeProjectOptions } from './components/memory-center/knowledge-mount-api.js';
 import { clearMemoryCenterState, closeMemoryCenterPanel, openMemoryCenterPanel } from './components/memory-center/memory-center-store.js';
 import { ControlledNodesPanel } from './components/ControlledNodesPanel.js';
 import { ControlledNodeQuickMenu } from './components/ControlledNodeQuickMenu.js';
@@ -31721,6 +31722,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         </FloatingPanel>
       )}
       <MemoryCenterPanel
+        availableProjects={buildKnowledgeProjectOptions(
+          sessions,
+          activeSessionInfo
+            ? { ...activeSessionInfo, parentSession: subSessions.find((sub) => sub.sessionName === activeSession)?.parentSession ?? null }
+            : null,
+          selectedServerId,
+        )}
         onOpenIdentityEditor={() => {
           closeMemoryCenterPanel();
           const target = activeSessionInfo ?? sessions[0] ?? null;
@@ -31750,6 +31758,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           closeMemoryCenterPanel();
           setSharedContextManagementProps((prev) => ({ ...prev, serverId: selectedServerId }));
           setShowSharedContextManagement(true);
+        }}
+        onOpenCloudDoc={(docId) => {
+          closeMemoryCenterPanel();
+          setCloudDocsRequest({ docId, seq: ++cloudDocsRequestSeqRef.current });
+          setShowCloudDocs(true);
         }}
       />
       {showControlledNodes && !mobileRemoteSurfaceActive && (
@@ -31818,6 +31831,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             docRequest={cloudDocsRequest}
             onQuoteDoc={handleQuoteCloudDoc}
             mainChat={cloudDocsMainChatContext}
+            mountContext={{
+              projectKey: activeSessionInfo?.contextNamespace?.projectId || activeSessionInfo?.project || null,
+              canonicalProjectKey: activeSessionInfo?.contextNamespace?.projectId || null,
+              sessionName: activeSessionInfo?.name ?? null,
+              parentSession: subSessions.find((sub) => sub.sessionName === activeSession)?.parentSession ?? null,
+              serverId: selectedServerId ?? null,
+              sharedSession: isMultiUserSharedSession(activeSessionInfo),
+            }}
             onRemoteDesktopClick={handleOpenRemoteDesktopRef}
             companionAccounts={companionAccounts}
             primaryAccount={auth && primaryAccountBadge ? { userId: auth.userId, badge: primaryAccountBadge } : null}

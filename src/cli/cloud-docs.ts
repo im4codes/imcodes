@@ -54,11 +54,13 @@ import {
 import {
   resolveCloudDocsCredentials,
   type CloudDocsCliExecutionResult,
+  type KnowledgeMountCliDefaults,
 } from '../daemon/cloud-docs-mcp-deps.js';
 import type { DaemonCredential } from '../daemon/machine-mcp-deps.js';
 import type { RefreshSharedMachineAuthorityFn } from '../daemon/shared-machine-authority.js';
 import { getCloudDocsGuideText } from './cloud-docs-guide.js';
 import { registerCloudDocSearchCommands } from './cloud-docs-search-commands.js';
+import { registerCloudDocMountCommands } from './cloud-docs-mount-commands.js';
 
 export type CloudDocsCliResult = CloudDocsCliExecutionResult;
 
@@ -71,6 +73,7 @@ export interface RunCloudDocsCliOptions {
   loadCredential?: (homeDir?: string) => Promise<DaemonCredential | null>;
   loadSharedMachineAuthority?: () => Promise<string | null>;
   refreshSharedMachineAuthority?: RefreshSharedMachineAuthorityFn;
+  resolveDefaultMountScope?: () => Promise<KnowledgeMountCliDefaults | null> | KnowledgeMountCliDefaults | null;
   cwd?: string;
 }
 
@@ -1723,7 +1726,7 @@ export async function runCloudDocsCli(
     });
   });
 
-  registerCloudDocSearchCommands({
+  const searchCmdDeps = {
     program,
     addAuthAndFormatOptions,
     configureCmd,
@@ -1734,6 +1737,10 @@ export async function runCloudDocsCli(
     succeed,
     parsePositiveInt,
     isCloudDocRecordId,
+  };
+  registerCloudDocSearchCommands(searchCmdDeps);
+  registerCloudDocMountCommands(searchCmdDeps, {
+    resolveDefaultMountScope: options.resolveDefaultMountScope,
   });
 
   const effectiveArgv = argv.length > 0 ? argv : ['--help'];

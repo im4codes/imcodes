@@ -24,6 +24,8 @@ import { ORG_UNIT_WS } from '@shared/org-units.js';
 import { ORG_DISPATCH_WS_MSG, type OrgDispatchRecord } from '@shared/org-dispatches.js';
 import { IMPORTANT_MEMORY_WS_MSG } from '@shared/important-memory.js';
 import { notifyImportantMemoriesUpdated } from './components/memory-center/important-memory-api.js';
+import { KNOWLEDGE_MOUNT_WS_MSG } from '@shared/knowledge-mounts.js';
+import { notifyKnowledgeMountsUpdated } from './components/memory-center/knowledge-mount-api.js';
 import { handleOrgUnitsWsChanged } from './stores/org-units-store.js';
 import { handleOrgDispatchesWsUpdated } from './stores/org-dispatches-store.js';
 import { SUBSESSION_PIN_WIRE_MSG } from '@shared/subsession-pin.js';
@@ -462,6 +464,7 @@ export type ServerMessage =
   | { type: typeof ORG_UNIT_WS.CHANGED; version?: number; updatedAt?: number }
   | { type: typeof ORG_DISPATCH_WS_MSG; dispatch?: OrgDispatchRecord; updatedAt?: number }
   | { type: typeof IMPORTANT_MEMORY_WS_MSG; scopeType?: string; scopeId?: string; revision?: number; action?: string }
+  | { type: typeof KNOWLEDGE_MOUNT_WS_MSG; scopeType?: string; scopeId?: string; action?: string }
   | MachineTerminalDaemonMessage;
 
 export type MachineTerminalEventHandler = (msg: MachineTerminalDaemonMessage) => void;
@@ -3838,6 +3841,13 @@ export class WsClient {
         return;
       }
       notifyImportantMemoriesUpdated();
+      return;
+    }
+    if (msg.type === KNOWLEDGE_MOUNT_WS_MSG) {
+      if (this.isExternalRelaySocket() || this.shareTarget !== null) {
+        return;
+      }
+      notifyKnowledgeMountsUpdated();
       return;
     }
     if (msg.type === TIMELINE_MESSAGES.EVENT) markPerfFrame(msg.event?.type ?? 'other');

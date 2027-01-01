@@ -1,5 +1,7 @@
 import { CloudDocsGlyphIcon } from './CloudDocsGlyphIcon.js';
 import { CloudDocsKnowledgeSearch } from './CloudDocsKnowledgeSearch.js';
+import { openMemoryCenterPanel } from './memory-center/memory-center-store.js';
+import { KNOWLEDGE_MOUNT_TARGET_TYPES } from '@shared/knowledge-mounts.js';
 import { runCloudDocFolderWikiWithNotice, runCloudDocReindexWithNotice } from '../cloud-docs-search-api.js';
 export { CloudDocsGlyphIcon };
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
@@ -80,6 +82,15 @@ export type CloudDocsViewMode = 'list' | 'grid';
 export type CloudDocsSortBy = 'updated' | 'name' | 'size';
 export type CloudDocsTypeFilter = 'all' | 'word' | 'cell' | 'slide' | 'pdf';
 
+export interface CloudDocsMountContext {
+  projectKey?: string | null;
+  canonicalProjectKey?: string | null;
+  sessionName?: string | null;
+  parentSession?: string | null;
+  serverId?: string | null;
+  sharedSession?: boolean;
+}
+
 export interface CloudDocsPanelProps {
   onClose?: () => void;
   onCloseMobilePanel?: () => void;
@@ -93,6 +104,7 @@ export interface CloudDocsPanelProps {
   docRequest?: { docId: string; seq: number } | null;
   onQuoteDoc?: (target: CloudDocQuoteTarget) => void;
   mainChat?: CloudDocsMainChatContext | null;
+  mountContext?: CloudDocsMountContext | null;
   onRemoteDesktopClick?: (targetId: string) => void;
   companionAccounts?: CompanionAccountInfo[];
   primaryAccount?: { userId?: string | null; badge: string; label?: string } | null;
@@ -538,6 +550,7 @@ export function CloudDocsPanel({
   docRequest = null,
   onQuoteDoc,
   mainChat = null,
+  mountContext = null,
   onRemoteDesktopClick,
   companionAccounts,
   primaryAccount = null,
@@ -2909,6 +2922,32 @@ export function CloudDocsPanel({
           type="button"
           role="menuitem"
           class="cloud-docs-popover-item"
+          data-testid="cloud-docs-ctx-mount"
+          onClick={() => runAction(() => {
+            openMemoryCenterPanel({
+              tab: 'knowledge',
+              projectKey: mountContext?.projectKey ?? null,
+              canonicalProjectKey: mountContext?.canonicalProjectKey ?? null,
+              sessionName: mountContext?.sessionName ?? null,
+              parentSession: mountContext?.parentSession ?? null,
+              serverId: mountContext?.serverId ?? null,
+              sharedSession: mountContext?.sharedSession ?? false,
+              scopeType: mountContext?.projectKey ? 'project' : undefined,
+              accountUserId: effectiveActiveAccountRef.current ?? null,
+              pendingMountTarget: {
+                targetType: KNOWLEDGE_MOUNT_TARGET_TYPES.CLOUD_DOC,
+                targetId: doc.id,
+                targetName: doc.name,
+              },
+            });
+          })}
+        >
+          <span>{t('cloud_docs.actions.mount_to_scope')}</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          class="cloud-docs-popover-item"
           data-testid="cloud-docs-ctx-generate-summary"
           disabled={busy || generatingDocIds.has(doc.id)}
           onClick={() => runAction(() => { void handleGenerateDocSummary(doc.id); })}
@@ -2992,6 +3031,32 @@ export function CloudDocsPanel({
           onClick={() => runAction(() => { void handleToggleFolderAiIndex(folder); })}
         >
           <span>{getAiIndexToggleLabel(normalizeCloudDocAiIndexMode(folder.aiIndexMode), getFolderAutoIndexed(folder))}</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          class="cloud-docs-popover-item"
+          data-testid="cloud-docs-ctx-mount"
+          onClick={() => runAction(() => {
+            openMemoryCenterPanel({
+              tab: 'knowledge',
+              projectKey: mountContext?.projectKey ?? null,
+              canonicalProjectKey: mountContext?.canonicalProjectKey ?? null,
+              sessionName: mountContext?.sessionName ?? null,
+              parentSession: mountContext?.parentSession ?? null,
+              serverId: mountContext?.serverId ?? null,
+              sharedSession: mountContext?.sharedSession ?? false,
+              scopeType: mountContext?.projectKey ? 'project' : undefined,
+              accountUserId: effectiveActiveAccountRef.current ?? null,
+              pendingMountTarget: {
+                targetType: KNOWLEDGE_MOUNT_TARGET_TYPES.CLOUD_FOLDER,
+                targetId: folder.id,
+                targetName: folder.name,
+              },
+            });
+          })}
+        >
+          <span>{t('cloud_docs.actions.mount_to_scope')}</span>
         </button>
         <button
           type="button"
@@ -4325,21 +4390,50 @@ export function CloudDocsPanel({
               </span>
             ))}
           </div>
-          <button
-            type="button"
-            class="cloud-docs-btn"
-            data-testid="cloud-docs-generate-folder-summaries-btn"
-            onClick={() => void handleGenerateFolderSummaries(currentFolderId)}
-            disabled={busy || generatingFolderId !== null || (folders.length === 0 && docs.length === 0)}
-            title={t('cloud_docs.ai_summary.generate_folder', 'Generate / Update Folder Summaries')}
-          >
-            <SparklesIcon />
-            <span>
-              {generatingFolderId !== null
-                ? t('cloud_docs.ai_summary.generating', 'Generating...')
-                : t('cloud_docs.ai_summary.generate_folder', 'Generate / Update Folder Summaries')}
-            </span>
-          </button>
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'flex-end', gap: 6, flexShrink: 1, minWidth: 0 }}>
+            <button
+              type="button"
+              class="cloud-docs-btn"
+              data-testid="cloud-docs-mount-header-btn"
+              style={{ whiteSpace: 'normal', textAlign: 'center' }}
+              onClick={() => openMemoryCenterPanel({
+                tab: 'knowledge',
+                projectKey: mountContext?.projectKey ?? null,
+                canonicalProjectKey: mountContext?.canonicalProjectKey ?? null,
+                sessionName: mountContext?.sessionName ?? null,
+                parentSession: mountContext?.parentSession ?? null,
+                serverId: mountContext?.serverId ?? null,
+                sharedSession: mountContext?.sharedSession ?? false,
+                scopeType: mountContext?.projectKey ? 'project' : undefined,
+                accountUserId: effectiveActiveAccountRef.current ?? null,
+                ...(currentFolderId ? {
+                  pendingMountTarget: {
+                    targetType: KNOWLEDGE_MOUNT_TARGET_TYPES.CLOUD_FOLDER,
+                    targetId: currentFolderId,
+                    targetName: breadcrumbs.find((b) => b.id === currentFolderId)?.name,
+                  },
+                } : {}),
+              })}
+              title={t('cloud_docs.actions.mount_to_scope')}
+            >
+              <span>{t('cloud_docs.actions.mount_to_scope')}</span>
+            </button>
+            <button
+              type="button"
+              class="cloud-docs-btn"
+              data-testid="cloud-docs-generate-folder-summaries-btn"
+              onClick={() => void handleGenerateFolderSummaries(currentFolderId)}
+              disabled={busy || generatingFolderId !== null || (folders.length === 0 && docs.length === 0)}
+              title={t('cloud_docs.ai_summary.generate_folder', 'Generate / Update Folder Summaries')}
+            >
+              <SparklesIcon />
+              <span>
+                {generatingFolderId !== null
+                  ? t('cloud_docs.ai_summary.generating', 'Generating...')
+                  : t('cloud_docs.ai_summary.generate_folder', 'Generate / Update Folder Summaries')}
+              </span>
+            </button>
+          </div>
         </div>
       )}
 

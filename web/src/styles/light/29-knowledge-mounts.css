@@ -1,0 +1,28 @@
+/* Light theme overrides for Tab 2: Knowledge Base Mounts. */
+
+html[data-theme="light"] .km-row {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.09);
+}
+
+html[data-theme="light"] .km-row-title {
+  color: #0f172a;
+}
+
+html[data-theme="light"] .km-row-title-btn {
+  color: #1d4ed8;
+}
+
+html[data-theme="light"] .km-row-summary {
+  color: #475569;
+}
+
+html[data-theme="light"] .km-picker-row {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.1);
+}
+
+html[data-theme="light"] .km-outline-pre {
+  background: #f1f5f9;
+  color: #0f172a;
+}

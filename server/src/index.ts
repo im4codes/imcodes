@@ -57,6 +57,7 @@ import { startSessionIdentityNotifyListener } from './ws/session-identity-notify
 import { startOrgUnitsNotifyListener } from './ws/org-units-notify.js';
 import { startOrgDispatchesNotifyListener } from './ws/org-dispatches-notify.js';
 import { startImportantMemoriesNotifyListener } from './ws/important-memories-notify.js';
+import { startKnowledgeMountsNotifyListener } from './ws/knowledge-mounts-notify.js';
 import {
   COMPANION_REVOKED_WS_REASON,
   parseCompanionTicketClaims,
@@ -216,6 +217,8 @@ import { SESSION_IDENTITY_API_PATH } from '../../shared/session-identity.js';
 import { orgUnitsRoutes } from './routes/org-units.js';
 import { orgDispatchesRoutes } from './routes/org-dispatches.js';
 import { importantMemoriesRoutes } from './routes/important-memories.js';
+import { knowledgeMountsRoutes } from './routes/knowledge-mounts.js';
+import { KNOWLEDGE_MOUNT_API_PATH } from '../../shared/knowledge-mounts.js';
 import { ORG_UNIT_API_PATH } from '../../shared/org-units.js';
 import { ORG_DISPATCH_API_PATH } from '../../shared/org-dispatches.js';
 import { IMPORTANT_MEMORY_API_PATH } from '../../shared/important-memory.js';
@@ -1237,6 +1240,7 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
   app.route(ORG_UNIT_API_PATH, orgUnitsRoutes);
   app.route(ORG_DISPATCH_API_PATH, orgDispatchesRoutes);
   app.route(IMPORTANT_MEMORY_API_PATH, importantMemoriesRoutes);
+  app.route(KNOWLEDGE_MOUNT_API_PATH, knowledgeMountsRoutes);
   app.route(VERIFICATION_MACHINE_API_PATH, verificationMachineRoutes);
   app.route('/api/embedding', embeddingRoutes);
   app.route('/api/auth/passkey', passkeyRoutes);
@@ -2632,6 +2636,7 @@ async function main() {
   const stopOrgUnitsNotify = startOrgUnitsNotifyListener(db, env);
   const stopOrgDispatchesNotify = startOrgDispatchesNotifyListener(db, env);
   const stopImportantMemoriesNotify = startImportantMemoriesNotifyListener(env);
+  const stopKnowledgeMountsNotify = startKnowledgeMountsNotifyListener(env);
   startCouncilVoteTimeoutSweeper(db);
 
   // Graceful shutdown — terminate the embedding worker so it doesn't keep
@@ -2651,6 +2656,7 @@ async function main() {
     stopOrgUnitsNotify();
     stopOrgDispatchesNotify();
     stopImportantMemoriesNotify();
+    stopKnowledgeMountsNotify();
     stopCouncilVoteTimeoutSweeper();
     await defaultPortForwardRouter.stopCluster();
     await WsBridge.stopRemoteDesktopIceUpdateCluster();

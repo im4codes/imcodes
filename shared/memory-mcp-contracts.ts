@@ -1,4 +1,5 @@
 import { SESSION_TEXT_HISTORY_DEFAULT_LIMIT, SESSION_TEXT_HISTORY_MAX_LIMIT, SESSION_HISTORY_KINDS } from './session-history.js';
+import { SEARCH_MEMORY_SOURCE_LIST } from './knowledge-mounts.js';
 import {
   TASK_PAIR_AUTO_RESUME_SECONDS_DEFAULT,
   TASK_PAIR_MAX_AUTO_RESUME_SECONDS,
@@ -719,6 +720,8 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
     inputSchema: objectSchema({
       query: stringSchema('Text query (no embeddings/vectors/identity fields).'),
       limit: numberSchema(`Max hits (default ${MEMORY_MCP_CAPS.SEARCH_MEMORY_DEFAULT_LIMIT}, max ${MEMORY_MCP_CAPS.SEARCH_MEMORY_MAX_LIMIT}).`, { minimum: 1, maximum: MEMORY_MCP_CAPS.SEARCH_MEMORY_MAX_LIMIT }),
+      sources: { type: 'array', items: { type: 'string', enum: [...SEARCH_MEMORY_SOURCE_LIST] }, maxItems: 3 },
+      includeKnowledge: { type: 'boolean' },
     }, ['query']),
     outputSchema: objectSchema({
       status: stringSchema('ok, disabled, or error.'),

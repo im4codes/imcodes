@@ -2326,9 +2326,32 @@ export async function listSharedCloudItemsForUser(
   return { sharedFolders, sharedDocs };
 }
 
-type MatchedSkillCandidate = CloudSkillDocIndexItem & { folderName: string | null };
+export type MatchedSkillCandidate = CloudSkillDocIndexItem & {
+  folderName: string | null;
+  /** Internal mutually-accessible folder ID used for scoping even when display path is hidden. */
+  internalFolderId?: string | null;
+  /** True when the candidate matched via a personally-pinned ancestor folder. */
+  includedByPinnedFolder?: boolean;
+};
 
-async function collectMatchedCloudSkillDocsForUser(
+function isFolderChainPinned(
+  folderId: string | null | undefined,
+  folderMap: ReadonlyMap<string, { parentId: string | null; aiIndexMode?: CloudDocAiIndexMode }> | undefined,
+): boolean {
+  if (!folderId || !folderMap) return false;
+  let cur: string | null = folderId;
+  const visited = new Set<string>();
+  while (cur && !visited.has(cur)) {
+    visited.add(cur);
+    const node = folderMap.get(cur);
+    if (!node) break;
+    if (normalizeCloudDocAiIndexMode(node.aiIndexMode) === 'pin') return true;
+    cur = node.parentId ?? null;
+  }
+  return false;
+}
+
+export async function collectMatchedCloudSkillDocsForUser(
   db: Database,
   userId: string,
 ): Promise<MatchedSkillCandidate[]> {
@@ -2393,10 +2416,12 @@ async function collectMatchedCloudSkillDocsForUser(
       id: doc.id,
       name: doc.name,
       folderId: doc.folderId,
+      internalFolderId: doc.folderId,
       folderPath: folderEval?.folderPath || null,
       folderName: folder?.name ?? null,
       summary: sanitizeCloudDocAiSummary(doc.aiSummary ?? ''),
       aiIndexMode: docMode,
+      includedByPinnedFolder: isFolderChainPinned(doc.folderId, ownFolderMap),
       shared: false,
       ownerName: null,
       updatedAt: doc.updatedAt,
@@ -2413,15 +2438,19 @@ async function collectMatchedCloudSkillDocsForUser(
     seenDocIds.add(doc.id);
     const docMode = normalizeCloudDocAiIndexMode(doc.aiIndexMode);
     const visibleFolder = doc.folderId ? sharedFolderMap.get(doc.folderId) : undefined;
+    const ownerFolderMap = shared.ownerFolderMapsByOwner.get(doc.userId);
     matched.push({
       id: doc.id,
       name: doc.name,
       folderId: visibleFolder ? visibleFolder.id : null,
+      internalFolderId: visibleFolder ? visibleFolder.id : null,
       // Display paths use only authorized/visible shared folders (never leak private ancestor names)
       folderPath: folderEval?.folderPath || null,
       folderName: visibleFolder?.name ?? null,
       summary: sanitizeCloudDocAiSummary(doc.aiSummary ?? ''),
       aiIndexMode: docMode,
+      includedByPinnedFolder: isFolderChainPinned(doc.folderId, sharedFolderMap)
+        || isFolderChainPinned(doc.folderId, ownerFolderMap),
       shared: true,
       ownerName: doc.ownerName,
       updatedAt: doc.updatedAt,
@@ -2437,10 +2466,10 @@ async function collectMatchedCloudSkillDocsForUser(
   return matched;
 }
 
-function packMatchedSkillCandidates(matched: MatchedSkillCandidate[]): CloudSkillDocIndexResponse {
+export function packMatchedSkillCandidates(matched: MatchedSkillCandidate[]): CloudSkillDocIndexResponse {
   return packCloudSkillDocsIndex({
     candidates: matched,
-    stripCandidate: ({ folderName: _fn, ...rest }) => rest,
+    stripCandidate: ({ folderName: _fn, internalFolderId: _ifid, includedByPinnedFolder: _ipf, ...rest }) => rest,
     buildOverflowFolders: (overflow) => {
       const byFolder = new Map<string, CloudSkillDocIndexFolderSummary>();
       for (const doc of overflow) {
@@ -2489,25 +2518,30 @@ export async function listCloudSkillDocsIndex(
  * Used for shared persistent threads so actor-private summaries or private folder names
  * never enter shared conversation history.
  */
-export async function listCommonCloudSkillDocsIndex(
+export async function collectCommonCloudSkillDocsCandidates(
   db: Database,
   params: {
     ownerUserId: string;
     actingUserId: string;
     collaboratorUserIds: readonly string[];
   },
-): Promise<CloudSkillDocIndexResponse> {
+): Promise<{
+  candidates: MatchedSkillCandidate[];
+  visibility: 'actor_private' | 'shared_common';
+  audienceDigest?: string;
+  tooLarge?: boolean;
+}> {
   const audience = [...new Set(
     [params.ownerUserId, params.actingUserId, ...params.collaboratorUserIds]
       .map((id) => id.trim())
       .filter(Boolean),
   )];
   if (audience.length <= 1) {
-    const index = await listCloudSkillDocsIndex(db, params.actingUserId);
-    return { ...index, visibility: 'actor_private' };
+    const candidates = await collectMatchedCloudSkillDocsForUser(db, params.actingUserId);
+    return { candidates, visibility: 'actor_private' };
   }
   if (audience.length > 20) {
-    return { docs: [], foldedFolders: [], totalMatched: 0, truncated: false, visibility: 'shared_common' };
+    return { candidates: [], visibility: 'shared_common', tooLarge: true };
   }
 
   const perUserLists = await Promise.all(
@@ -2521,15 +2555,21 @@ export async function listCommonCloudSkillDocsIndex(
     const views = perUserMaps.map((m) => m.get(baseItem.id));
     if (views.some((v) => !v)) continue;
     const validViews = views as MatchedSkillCandidate[];
-    const allShareFolder = validViews.every(
+    const allShareFolderId = validViews.every(
+      (v) => (v.internalFolderId ?? v.folderId) !== null
+        && (v.internalFolderId ?? v.folderId) === (baseItem.internalFolderId ?? baseItem.folderId),
+    );
+    const allShareFolder = allShareFolderId && validViews.every(
       (v) => v.folderId !== null && v.folderId === baseItem.folderId && v.folderPath === baseItem.folderPath,
     );
     const actingView = perUserMaps[audience.indexOf(params.actingUserId)]?.get(baseItem.id) ?? baseItem;
     commonCandidates.push({
       ...actingView,
       folderId: allShareFolder ? actingView.folderId : null,
+      internalFolderId: allShareFolderId ? (actingView.internalFolderId ?? actingView.folderId) : null,
       folderPath: allShareFolder ? actingView.folderPath : null,
       folderName: allShareFolder ? actingView.folderName : null,
+      includedByPinnedFolder: validViews.some((v) => v.includedByPinnedFolder === true),
       shared: true,
     });
   }
@@ -2541,9 +2581,28 @@ export async function listCommonCloudSkillDocsIndex(
   ));
 
   return {
-    ...packMatchedSkillCandidates(commonCandidates),
+    candidates: commonCandidates,
     visibility: 'shared_common',
     audienceDigest: computeCloudSkillAudienceDigest('shared', audience),
+  };
+}
+
+export async function listCommonCloudSkillDocsIndex(
+  db: Database,
+  params: {
+    ownerUserId: string;
+    actingUserId: string;
+    collaboratorUserIds: readonly string[];
+  },
+): Promise<CloudSkillDocIndexResponse> {
+  const collected = await collectCommonCloudSkillDocsCandidates(db, params);
+  if (collected.tooLarge) {
+    return { docs: [], foldedFolders: [], totalMatched: 0, truncated: false, visibility: 'shared_common' };
+  }
+  return {
+    ...packMatchedSkillCandidates(collected.candidates),
+    visibility: collected.visibility,
+    ...(collected.audienceDigest ? { audienceDigest: collected.audienceDigest } : {}),
   };
 }
 

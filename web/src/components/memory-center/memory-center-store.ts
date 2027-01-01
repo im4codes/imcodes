@@ -1,8 +1,15 @@
 import { useEffect, useState } from 'preact/hooks';
 import type { ImportantMemoryScopeType } from '@shared/important-memory.js';
+import type { KnowledgeMountTargetType } from '@shared/knowledge-mounts.js';
 import { registerAuthScopedCleanup } from '../../stores/auth-scope.js';
 
 export type MemoryCenterTab = 'important' | 'knowledge' | 'identity' | 'history';
+
+export interface PendingKnowledgeMountTarget {
+  targetType: KnowledgeMountTargetType;
+  targetId: string;
+  targetName?: string;
+}
 
 export interface MemoryCenterOpenOptions {
   tab?: MemoryCenterTab;
@@ -19,6 +26,7 @@ export interface MemoryCenterOpenOptions {
   sharedSession?: boolean;
   accountUserId?: string | null;
   identityTokens?: number;
+  pendingMountTarget?: PendingKnowledgeMountTarget | null;
 }
 
 export interface MemoryCenterState {
@@ -37,6 +45,7 @@ export interface MemoryCenterState {
   sharedSession: boolean;
   accountUserId: string | null;
   identityTokens: number;
+  pendingMountTarget: PendingKnowledgeMountTarget | null;
 }
 
 const DEFAULT_STATE: MemoryCenterState = {
@@ -55,6 +64,7 @@ const DEFAULT_STATE: MemoryCenterState = {
   sharedSession: false,
   accountUserId: null,
   identityTokens: 0,
+  pendingMountTarget: null,
 };
 
 let currentState: MemoryCenterState = DEFAULT_STATE;
@@ -119,7 +129,14 @@ export function openMemoryCenterPanel(options: MemoryCenterOpenOptions = {}): vo
     identityTokens: Number.isFinite(options.identityTokens) && (options.identityTokens ?? 0) > 0
       ? Math.trunc(options.identityTokens!)
       : 0,
+    pendingMountTarget: options.pendingMountTarget ?? null,
   };
+  emit();
+}
+
+export function consumePendingMountTarget(): void {
+  if (!currentState.pendingMountTarget) return;
+  currentState = { ...currentState, pendingMountTarget: null };
   emit();
 }
 
@@ -131,7 +148,7 @@ export function consumeFocusMemoryId(): void {
 
 export function closeMemoryCenterPanel(): void {
   if (!currentState.open) return;
-  currentState = { ...currentState, open: false, focusMemoryId: null };
+  currentState = { ...currentState, open: false, focusMemoryId: null, pendingMountTarget: null };
   emit();
 }
 

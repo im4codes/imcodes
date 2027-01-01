@@ -2,19 +2,32 @@ import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { createPortal } from 'preact/compat';
 import { useTranslation } from 'react-i18next';
 import { ImportantMemoryTab } from './ImportantMemoryTab.js';
-import { KnowledgeMountPlaceholderTab } from './KnowledgeMountPlaceholderTab.js';
+import { KnowledgeMountTab } from './KnowledgeMountTab.js';
 import { IdentityRulesTab } from './IdentityRulesTab.js';
 import { AutoHistoryTab } from './AutoHistoryTab.js';
 import {
   closeMemoryCenterPanel,
   consumeFocusMemoryId,
+  consumePendingMountTarget,
   useMemoryCenterState,
   type MemoryCenterTab,
 } from './memory-center-store.js';
 
+export interface KnowledgeProjectOption {
+  key: string;
+  label: string;
+  projectName?: string | null;
+  canonicalProjectKey?: string | null;
+  sessionName?: string | null;
+  parentSession?: string | null;
+  serverId?: string | null;
+}
+
 export interface MemoryCenterPanelProps {
   onOpenIdentityEditor?: () => void;
   onOpenLegacyHistory?: () => void;
+  onOpenCloudDoc?: (docId: string) => void;
+  availableProjects?: readonly KnowledgeProjectOption[];
 }
 
 /**
@@ -24,6 +37,8 @@ export interface MemoryCenterPanelProps {
 export function MemoryCenterPanel({
   onOpenIdentityEditor,
   onOpenLegacyHistory,
+  onOpenCloudDoc,
+  availableProjects,
 }: MemoryCenterPanelProps) {
   const { t } = useTranslation();
   const state = useMemoryCenterState();
@@ -147,7 +162,25 @@ export function MemoryCenterPanel({
               onDirtyChange={setEditorDirty}
             />
           )}
-          {activeTab === 'knowledge' && <KnowledgeMountPlaceholderTab />}
+          {activeTab === 'knowledge' && (
+            <KnowledgeMountTab
+              initialScopeType={state.scopeType}
+              initialScopeId={state.scopeId}
+              projectKey={state.projectKey}
+              canonicalProjectKey={state.canonicalProjectKey}
+              sessionName={state.sessionName}
+              parentSession={state.parentSession}
+              orgUnitId={state.orgUnitId}
+              orgUnitIds={state.orgUnitIds}
+              serverId={state.serverId}
+              sharedSession={state.sharedSession}
+              accountUserId={state.accountUserId}
+              pendingMountTarget={state.pendingMountTarget}
+              onConsumePendingMountTarget={consumePendingMountTarget}
+              onOpenCloudDoc={onOpenCloudDoc}
+              availableProjects={availableProjects}
+            />
+          )}
           {activeTab === 'identity' && <IdentityRulesTab onOpenIdentityEditor={onOpenIdentityEditor} />}
           {activeTab === 'history' && <AutoHistoryTab onOpenLegacyHistory={onOpenLegacyHistory} />}
         </div>

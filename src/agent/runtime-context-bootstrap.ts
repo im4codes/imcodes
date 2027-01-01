@@ -324,6 +324,7 @@ export async function fetchTurnScopedCloudSkillDocs(options: {
   sessionId?: string;
   turnOrigin?: CanonicalCloudTurnAuthority;
   actorHistoryIsolated?: boolean;
+  contextNamespace?: ContextNamespace;
   forceRefresh?: boolean;
   timeoutMs?: number;
 }): Promise<{ index: CloudSkillDocIndexResponse | null; binding?: CloudSkillDocsBinding }> {
@@ -356,6 +357,27 @@ export async function fetchTurnScopedCloudSkillDocs(options: {
     }
   }
 
+  let scopeOrgUnitIds: string[] = [];
+  let scopeProjectKey: string | null = null;
+  if (options.sessionId) {
+    try {
+      const session = getSession(options.sessionId);
+      const { resolveSessionKnowledgeScopeContext } = await import('../daemon/knowledge-mounts-sync.js');
+      const ctx = resolveSessionKnowledgeScopeContext({
+        sessionName: options.sessionId,
+        serverId: credentials.serverId,
+        contextNamespace: options.contextNamespace ?? session?.contextNamespace ?? null,
+        projectName: session?.projectName ?? null,
+        parentSession: session?.parentSession ?? null,
+        participantRestricted: Boolean(sharedMachineAuthority),
+      });
+      scopeOrgUnitIds = ctx.orgUnitAncestorIds;
+      scopeProjectKey = ctx.projectKey;
+    } catch {
+      // Optional scope lookup; continue safely in isolated unit tests.
+    }
+  }
+
   const epoch = readCloudSkillDocsCacheEpoch(credentials.serverId);
   const index = await fetchCloudSkillDocsIndex({
     serverUrl: credentials.workerUrl,
@@ -364,6 +386,8 @@ export async function fetchTurnScopedCloudSkillDocs(options: {
     ...(sharedMachineAuthority ? { sharedMachineAuthority } : {}),
     ...(options.sessionId ? { sessionName: options.sessionId } : {}),
     ...(options.actorHistoryIsolated !== undefined ? { actorHistoryIsolated: options.actorHistoryIsolated } : {}),
+    ...(scopeOrgUnitIds.length > 0 ? { orgUnitIds: scopeOrgUnitIds } : {}),
+    ...(scopeProjectKey ? { projectKey: scopeProjectKey } : {}),
     timeoutMs: options.timeoutMs ?? BOOTSTRAP_BACKEND_FETCH_TIMEOUT_MS,
   }, { forceRefresh: options.forceRefresh }).catch(() => null);
 
@@ -410,7 +434,7 @@ async function buildTransportStartupMemoryForBootstrap(
             .catch(() => [])
         : Promise.resolve([] as MemorySearchResultItem[]),
       includeCloudSkillDocs
-        ? fetchTurnScopedCloudSkillDocs({ sessionId, actorHistoryIsolated })
+        ? fetchTurnScopedCloudSkillDocs({ sessionId, actorHistoryIsolated, contextNamespace: namespace })
         : Promise.resolve({ index: null, binding: undefined }),
       fetchTurnScopedExternalMcpHint({ sessionId }),
     ]);

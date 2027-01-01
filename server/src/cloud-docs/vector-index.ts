@@ -781,6 +781,8 @@ export interface AccessibleCloudDocEntry {
   name: string;
   ext: string;
   folderId: string | null;
+  /** Internal mutually-accessible folder ID used for scoping even when display path is hidden. */
+  internalFolderId?: string | null;
   folderPath: string | null;
   aiSummary: string;
   updatedAt: number;
@@ -884,6 +886,7 @@ interface UserAccessibleSnapshot {
     name: string;
     ext: string;
     folderId: string | null;
+    internalFolderId?: string | null;
     folderPath: string | null;
     aiSummary: string;
     updatedAt: number;
@@ -994,12 +997,16 @@ export async function resolveAccessibleCloudDocsForSearch(
         const views = snapshots.map((s) => s.docs.get(docId));
         if (views.some((v) => !v)) continue;
         const actingDoc = actingSnap.docs.get(docId) ?? baseDoc;
-        const allShareFolder = views.every(
-          (v) => v!.folderId !== null && v!.folderId === baseDoc.folderId && v!.folderPath === baseDoc.folderPath,
+        const allShareFolderId = views.every(
+          (v) => v!.folderId !== null && v!.folderId === baseDoc.folderId,
+        );
+        const allShareFolder = allShareFolderId && views.every(
+          (v) => v!.folderPath === baseDoc.folderPath,
         );
         candidateDocs.push({
           ...actingDoc,
           folderId: allShareFolder ? actingDoc.folderId : null,
+          internalFolderId: allShareFolderId ? actingDoc.folderId : null,
           folderPath: allShareFolder ? actingDoc.folderPath : null,
           shared: true,
         });
@@ -1017,15 +1024,19 @@ export async function resolveAccessibleCloudDocsForSearch(
   }
 
   // Optional folder filter (recursive over accessible subtree, or `root` for folderId === null).
+  // Use internal mutually-accessible `internalFolderId` so display path redaction never drops valid subtree members.
   if (params.folderId !== undefined && params.folderId !== null && params.folderId !== '') {
     if (params.folderId === CLOUD_DOC_ROOT_FOLDER_KEY) {
-      candidateDocs = candidateDocs.filter((d) => d.folderId === null);
+      candidateDocs = candidateDocs.filter((d) => (d.internalFolderId ?? d.folderId) === null);
     } else {
       const subtree = collectSubtreeFolderIds(params.folderId, candidateFolders);
       if (!subtree) {
         return { docs: [], visibility, ...(audienceDigest ? { audienceDigest } : {}) };
       }
-      candidateDocs = candidateDocs.filter((d) => d.folderId !== null && subtree.has(d.folderId));
+      candidateDocs = candidateDocs.filter((d) => {
+        const scopeFolderId = d.internalFolderId ?? d.folderId;
+        return scopeFolderId !== null && subtree.has(scopeFolderId);
+      });
     }
   }
 
@@ -1088,6 +1099,8 @@ export async function searchCloudDocChunks(
     limit?: number;
     maxChunksPerDoc?: number;
     sharedAudience?: CloudDocSharedSessionAudience;
+    /** Optional pre-resolved mount scope restriction intersected AFTER live ACL. */
+    allowedDocIds?: ReadonlySet<string>;
   },
 ): Promise<CloudDocSearchResponse> {
   const query = params.query.trim().slice(0, CLOUD_DOC_SEARCH_MAX_QUERY_CHARS);
@@ -1104,7 +1117,11 @@ export async function searchCloudDocChunks(
     sharedAudience: params.sharedAudience,
   });
 
-  if (!query || accessible.docs.length === 0) {
+  const scopedDocs = params.allowedDocIds
+    ? accessible.docs.filter((d) => params.allowedDocIds!.has(d.id))
+    : accessible.docs;
+
+  if (!query || scopedDocs.length === 0) {
     return {
       query,
       requestedMode,
@@ -1114,13 +1131,13 @@ export async function searchCloudDocChunks(
       embeddingAvailable: isEmbeddingPoolAvailable(),
       visibility: accessible.visibility,
       ...(accessible.audienceDigest ? { audienceDigest: accessible.audienceDigest } : {}),
-      totalAccessibleDocs: accessible.docs.length,
+      totalAccessibleDocs: scopedDocs.length,
       hits: [],
     };
   }
 
-  const docById = new Map(accessible.docs.map((d) => [d.id, d]));
-  const docIds = accessible.docs.map((d) => d.id);
+  const docById = new Map(scopedDocs.map((d) => [d.id, d]));
+  const docIds = scopedDocs.map((d) => d.id);
   const queryLower = query.toLowerCase();
   const tokens = tokenizeCloudDocQuery(query);
   const candidateLimit = Math.max(limit * 6, 40);
@@ -1296,7 +1313,7 @@ export async function searchCloudDocChunks(
     }
 
     // Metadata fallback for accessible docs without chunk hits (pending/unsupported/empty/pre-backfill).
-    for (const doc of accessible.docs) {
+    for (const doc of scopedDocs) {
       if (docsWithChunkHit.has(doc.id)) continue;
       const metaScore = scoreLexicalCandidate(queryLower, tokens, doc.name, doc.aiSummary);
       if (metaScore <= 0) continue;
@@ -1374,7 +1391,7 @@ export async function searchCloudDocChunks(
     embeddingAvailable,
     visibility: accessible.visibility,
     ...(accessible.audienceDigest ? { audienceDigest: accessible.audienceDigest } : {}),
-    totalAccessibleDocs: accessible.docs.length,
+    totalAccessibleDocs: scopedDocs.length,
     hits,
   };
 }
