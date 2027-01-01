@@ -1226,6 +1226,72 @@ export function isLocalOrgHeadToSubordinateHead(
   ));
 }
 
+/**
+ * True when `fromSessionName` is the exact head session of an org unit on this daemon
+ * and `toSessionName` is the exact head session of its direct parent or any ancestor
+ * unit in the same org tree (cycle-safe, same server).
+ */
+export function isLocalOrgSubordinateToAncestorHead(
+  fromSessionName: string,
+  toSessionName: string,
+  snapshotOverride?: OrgUnitTreeSnapshot | null,
+  expectedServerId?: string | null,
+): boolean {
+  const cleanFrom = fromSessionName.trim();
+  const cleanTo = toSessionName.trim();
+  if (!cleanFrom || !cleanTo || cleanFrom === cleanTo) return false;
+  if (expectedServerId !== undefined) {
+    const cleanExpected = typeof expectedServerId === 'string' ? expectedServerId.trim() : '';
+    if (!cleanExpected) return false;
+  }
+  const snapshot = snapshotOverride !== undefined
+    ? snapshotOverride
+    : loadOrgUnitsSnapshotForResolver({}, expectedServerId ?? undefined);
+  const cleanServerId = snapshot?.serverId?.trim();
+  if (!snapshot || !cleanServerId || snapshot.units.length === 0) return false;
+  if (expectedServerId !== undefined && cleanServerId !== (expectedServerId ?? '').trim()) return false;
+  const byId = new Map(snapshot.units.map((unit) => [unit.id, unit] as const));
+  const visited = new Set<string>();
+  const queue: string[] = [];
+  for (const unit of snapshot.units) {
+    if (unit.headServerId?.trim() === cleanServerId && unit.headSessionKey?.trim() === cleanFrom) {
+      if (unit.parentId && !visited.has(unit.parentId)) {
+        visited.add(unit.parentId);
+        queue.push(unit.parentId);
+      }
+    }
+  }
+  while (queue.length > 0) {
+    const ancestorId = queue.shift()!;
+    const ancestor = byId.get(ancestorId);
+    if (!ancestor) continue;
+    if (ancestor.headServerId?.trim() === cleanServerId && ancestor.headSessionKey?.trim() === cleanTo) {
+      return true;
+    }
+    if (ancestor.parentId && !visited.has(ancestor.parentId)) {
+      visited.add(ancestor.parentId);
+      queue.push(ancestor.parentId);
+    }
+  }
+  return false;
+}
+
+/**
+ * Bidirectional local org-hierarchy direct messaging predicate:
+ * allows parent head -> direct subordinate head OR subordinate head -> parent/ancestor head.
+ */
+export function isLocalOrgHierarchyDirectPair(
+  fromSessionName: string,
+  toSessionName: string,
+  snapshotOverride?: OrgUnitTreeSnapshot | null,
+  expectedServerId?: string | null,
+): boolean {
+  return (
+    isLocalOrgHeadToSubordinateHead(fromSessionName, toSessionName, snapshotOverride, expectedServerId)
+    || isLocalOrgSubordinateToAncestorHead(fromSessionName, toSessionName, snapshotOverride, expectedServerId)
+  );
+}
+
 function shareKeyForProfiles(
   applicable: readonly SessionIdentityProfileMeta[],
   overlayContent = '',

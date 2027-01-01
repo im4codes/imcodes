@@ -95,11 +95,11 @@ import {
 import { getAuthenticatedCapabilityOwner } from '../capability/capability-authorization.js';
 import { ADVISORY_COUNCIL_HOOK_PATH } from '../../shared/advisory-council.js';
 import { ORG_UNIT_PROVISION_HOOK_PATH } from '../../shared/org-units.js';
-import { isLocalOrgHeadToSubordinateHead } from './session-identity-resolver.js';
+import { isLocalOrgHierarchyDirectPair } from './session-identity-resolver.js';
 
-function checkLocalOrgHeadToSubordinateHeadSync(fromName: string, toName: string): boolean {
+function checkLocalOrgHierarchyDirectPairSync(fromName: string, toName: string): boolean {
   try {
-    return isLocalOrgHeadToSubordinateHead(fromName, toName);
+    return isLocalOrgHierarchyDirectPair(fromName, toName);
   } catch {
     return false;
   }
@@ -637,7 +637,7 @@ export function resolveTarget(
           isOrgSubordinate = orgCheck(fromRecord.name, canonicalMatch.name);
         } else {
           // Synchronous dynamic lookup via cached local org-units snapshot.
-          isOrgSubordinate = checkLocalOrgHeadToSubordinateHeadSync(fromRecord.name, canonicalMatch.name);
+          isOrgSubordinate = checkLocalOrgHierarchyDirectPairSync(fromRecord.name, canonicalMatch.name);
         }
         if (isOrgSubordinate) {
           return {

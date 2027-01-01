@@ -41,7 +41,7 @@ const DELEGATION_CONTRACT_LINES = [
   '3. Category C (unstarted department): Run `org_units_manage(action="provision_department")` before delegating; equip needed Skills/MCP once active.',
   '4. Category D (owner-level decision/approval): Ask the owner directly via `ask_user`.',
   'Visual gate: require actual visual proof before completing visual/publishing tasks; flag missing gates/tools to the owner.',
-  'Upward & anti-loop: Report final outcomes, blockers, or escalations concisely; never re-dispatch on receipts or start ping-pong loops.',
+  'Upward & anti-loop: `report_dispatch` auto-notifies the dispatcher (avoid duplicate sends); direct `send_im_message` to parent/ancestor heads is also allowed; never re-dispatch on receipts.',
 ].join('\n');
 
 const OPEN_TAG_PREFIX = '<org_subordinates';

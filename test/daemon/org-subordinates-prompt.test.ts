@@ -10,7 +10,11 @@ import {
   buildOrgSubordinatesSection,
   summarizeOrgUnitDuty,
 } from '../../src/daemon/org-subordinates-prompt.js';
-import { isLocalOrgHeadToSubordinateHead } from '../../src/daemon/session-identity-resolver.js';
+import {
+  isLocalOrgHeadToSubordinateHead,
+  isLocalOrgHierarchyDirectPair,
+  isLocalOrgSubordinateToAncestorHead,
+} from '../../src/daemon/session-identity-resolver.js';
 import * as sessionStore from '../../src/store/session-store.js';
 import { resolveTarget, handleStop } from '../../src/daemon/hook-server.js';
 import * as hookCred from '../../src/daemon/hook-session-credential.js';
@@ -481,6 +485,150 @@ describe('org-subordinates-prompt & prefix-cache invariants', () => {
       expect(sec!.content).toContain(`u_dept_${i}`);
       expect(sec!.content).toContain(`${fakeServerId}:deck_department_${i}_head_session`);
       expect(sec!.content).toContain(`Duty ${i}`);
+    }
+    expect(sec!.content).toContain('report_dispatch');
+    expect(sec!.content).toContain('parent/ancestor heads');
+  });
+
+  it('allows bidirectional org-hierarchy reporting (subordinate -> parent/ancestor) while blocking unrelated branches, clones, and cross-project /stop', async () => {
+    const tmpRoot = mkdtempSync(path.join(tmpdir(), 'imcodes-org-upward-'));
+    const prevHome = process.env.IMCODES_HOME;
+    process.env.IMCODES_HOME = tmpRoot;
+    closeOrgUnitsLocalStoreForTests();
+    const snapshot: OrgUnitTreeSnapshot = {
+      userId: 'u_owner',
+      serverId: 'srv_local',
+      version: 2,
+      updatedAt: 1000,
+      bindings: [],
+      units: [
+        makeUnit({ id: 'u_root', name: 'Chairman Office', kind: 'group', headServerId: 'srv_local', headSessionKey: 'deck_chair_brain' }),
+        makeUnit({ id: 'u_div_a', name: 'Div A', kind: 'group', parentId: 'u_root', headServerId: 'srv_local', headSessionKey: 'deck_diva_brain' }),
+        makeUnit({ id: 'u_dept_a1', name: 'Dept A1', parentId: 'u_div_a', headServerId: 'srv_local', headSessionKey: 'deck_a1_brain' }),
+        makeUnit({ id: 'u_div_b', name: 'Div B', kind: 'group', parentId: 'u_root', headServerId: 'srv_local', headSessionKey: 'deck_divb_brain' }),
+        makeUnit({ id: 'u_dept_b1', name: 'Dept B1', parentId: 'u_div_b', headServerId: 'srv_local', headSessionKey: 'deck_b1_brain' }),
+      ],
+    };
+
+    // Pure predicates (multi-level upward + direct downward; sibling/unrelated/self/server-mismatch rejected).
+    expect(isLocalOrgSubordinateToAncestorHead('deck_a1_brain', 'deck_diva_brain', snapshot, 'srv_local')).toBe(true);
+    expect(isLocalOrgSubordinateToAncestorHead('deck_a1_brain', 'deck_chair_brain', snapshot, 'srv_local')).toBe(true);
+    expect(isLocalOrgSubordinateToAncestorHead('deck_diva_brain', 'deck_chair_brain', snapshot, 'srv_local')).toBe(true);
+    expect(isLocalOrgSubordinateToAncestorHead('deck_chair_brain', 'deck_a1_brain', snapshot, 'srv_local')).toBe(false);
+    expect(isLocalOrgSubordinateToAncestorHead('deck_b1_brain', 'deck_diva_brain', snapshot, 'srv_local')).toBe(false);
+    expect(isLocalOrgSubordinateToAncestorHead('deck_a1_brain', 'deck_b1_brain', snapshot, 'srv_local')).toBe(false);
+    expect(isLocalOrgSubordinateToAncestorHead('deck_random_brain', 'deck_chair_brain', snapshot, 'srv_local')).toBe(false);
+    expect(isLocalOrgSubordinateToAncestorHead('deck_a1_brain', 'deck_a1_brain', snapshot, 'srv_local')).toBe(false);
+    expect(isLocalOrgSubordinateToAncestorHead('deck_a1_brain', 'deck_chair_brain', snapshot, 'srv_other')).toBe(false);
+
+    // Cycle safety: A <-> B cycle terminates without infinite loop.
+    const cyclic: OrgUnitTreeSnapshot = {
+      ...snapshot,
+      units: [
+        makeUnit({ id: 'c1', name: 'C1', parentId: 'c2', headServerId: 'srv_local', headSessionKey: 'deck_c1_brain' }),
+        makeUnit({ id: 'c2', name: 'C2', parentId: 'c1', headServerId: 'srv_local', headSessionKey: 'deck_c2_brain' }),
+      ],
+    };
+    expect(isLocalOrgSubordinateToAncestorHead('deck_c1_brain', 'deck_c2_brain', cyclic, 'srv_local')).toBe(true);
+    expect(isLocalOrgSubordinateToAncestorHead('deck_c1_brain', 'deck_nobody_brain', cyclic, 'srv_local')).toBe(false);
+
+    // Combined bidirectional helper.
+    expect(isLocalOrgHierarchyDirectPair('deck_chair_brain', 'deck_diva_brain', snapshot, 'srv_local')).toBe(true);
+    expect(isLocalOrgHierarchyDirectPair('deck_a1_brain', 'deck_diva_brain', snapshot, 'srv_local')).toBe(true);
+    expect(isLocalOrgHierarchyDirectPair('deck_a1_brain', 'deck_chair_brain', snapshot, 'srv_local')).toBe(true);
+    expect(isLocalOrgHierarchyDirectPair('deck_b1_brain', 'deck_diva_brain', snapshot, 'srv_local')).toBe(false);
+
+    const makeSess = (name: string, projectName: string, extra: Record<string, unknown> = {}) => ({
+      name,
+      projectName,
+      role: 'brain' as const,
+      agentType: 'claude-code-sdk' as const,
+      projectDir: tmpRoot,
+      state: 'idle' as const,
+      restarts: 0,
+      restartTimestamps: [],
+      createdAt: 1000,
+      updatedAt: 1000,
+      ...extra,
+    });
+    const chair = makeSess('deck_chair_brain', 'chair');
+    const divA = makeSess('deck_diva_brain', 'diva');
+    const a1 = makeSess('deck_a1_brain', 'a1');
+    const b1 = makeSess('deck_b1_brain', 'b1');
+    const unrelated = makeSess('deck_random_brain', 'random');
+    const cloneSess = makeSess('deck_clone_brain', 'clone', { executionClone: { kind: 'execution_clone', ephemeral: true, creatorSessionName: 'deck_chair_brain' } });
+    const all = [chair, divA, a1, b1, unrelated, cloneSess];
+
+    const listSpy = vi.spyOn(sessionStore, 'listSessions').mockReturnValue(all as any);
+    const getSpy = vi.spyOn(sessionStore, 'getSession').mockImplementation((name) => (all as any).find((s: any) => s.name === name));
+    const delivered: Array<{ target: string; message: string }> = [];
+    try {
+      replaceLocalOrgUnitsSnapshot(snapshot, { serverId: 'srv_local' });
+
+      // hook-server resolveTarget allows upward reporting without --force.
+      expect(resolveTarget('deck_a1_brain', 'deck_diva_brain', a1 as any, { allowOrgSubordinateDelegation: true }).ok).toBe(true);
+      expect(resolveTarget('deck_a1_brain', 'deck_chair_brain', a1 as any, { allowOrgSubordinateDelegation: true }).ok).toBe(true);
+      expect(resolveTarget('deck_b1_brain', 'deck_diva_brain', b1 as any, { allowOrgSubordinateDelegation: true }).ok).toBe(false);
+      expect(resolveTarget('deck_random_brain', 'deck_chair_brain', unrelated as any, { allowOrgSubordinateDelegation: true }).ok).toBe(false);
+      expect(resolveTarget('deck_a1_brain', 'deck_clone_brain', a1 as any, { allowOrgSubordinateDelegation: true }).ok).toBe(false);
+
+      // send-tool dispatchSendMessage allows upward reporting without force=true, blocks unrelated/sibling/clone/cross-project /stop.
+      const sendDeps = {
+        boundServerId: 'srv_local',
+        listSessions: () => all as any,
+        dispatchMessage: async (target: { name: string }, message: string) => {
+          delivered.push({ target: target.name, message });
+          return 'sent' as const;
+        },
+        cancelSession: async () => true,
+        isDispatchEnabled: () => true,
+        exactTargetOnly: true,
+      };
+      const upToParent = await dispatchSendMessage(
+        { sessionName: 'deck_a1_brain', projectName: 'a1', projectRoot: tmpRoot },
+        { target: 'deck_diva_brain', message: 'Status report to Div A' },
+        sendDeps as any,
+      );
+      expect(upToParent.status).toBe('accepted');
+      const upToChair = await dispatchSendMessage(
+        { sessionName: 'deck_a1_brain', projectName: 'a1', projectRoot: tmpRoot },
+        { target: 'deck_chair_brain', message: 'Status report to Chairman' },
+        sendDeps as any,
+      );
+      expect(upToChair.status).toBe('accepted');
+      expect(delivered.map((d) => d.target)).toEqual(['deck_diva_brain', 'deck_chair_brain']);
+      const blockedStop = await dispatchSendMessage(
+        { sessionName: 'deck_a1_brain', projectName: 'a1', projectRoot: tmpRoot },
+        { target: 'deck_chair_brain', message: '/stop' },
+        sendDeps as any,
+      );
+      expect(blockedStop.status).toBe('error');
+      const blockedSibling = await dispatchSendMessage(
+        { sessionName: 'deck_b1_brain', projectName: 'b1', projectRoot: tmpRoot },
+        { target: 'deck_diva_brain', message: 'Unauthorized sibling report' },
+        sendDeps as any,
+      );
+      expect(blockedSibling.status).toBe('error');
+      const blockedUnrelated = await dispatchSendMessage(
+        { sessionName: 'deck_random_brain', projectName: 'random', projectRoot: tmpRoot },
+        { target: 'deck_chair_brain', message: 'Unauthorized cross-project send' },
+        sendDeps as any,
+      );
+      expect(blockedUnrelated.status).toBe('error');
+      const blockedClone = await dispatchSendMessage(
+        { sessionName: 'deck_a1_brain', projectName: 'a1', projectRoot: tmpRoot },
+        { target: 'deck_clone_brain', message: 'Must not reach clone' },
+        sendDeps as any,
+      );
+      expect(blockedClone.status).toBe('error');
+      expect(delivered).toHaveLength(2);
+    } finally {
+      listSpy.mockRestore();
+      getSpy.mockRestore();
+      closeOrgUnitsLocalStoreForTests();
+      if (prevHome === undefined) delete process.env.IMCODES_HOME;
+      else process.env.IMCODES_HOME = prevHome;
+      rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
 });

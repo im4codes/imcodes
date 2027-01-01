@@ -14,12 +14,13 @@ import {
   ORG_UNIT_MCP_TOOL,
   type OrgUnitTreeSnapshot,
 } from '../../shared/org-units.js';
-import { ORG_DISPATCH_REPORT_ACTION, parseOrgDispatchEnvelope } from '../../shared/org-dispatches.js';
+import { ORG_DISPATCH_REPORT_ACTION, ORG_DISPATCH_REPORT_PREFIX, parseOrgDispatchEnvelope } from '../../shared/org-dispatches.js';
 import {
   MCP_TOOL_DISCOVERY_DEFAULT_ACTIVE,
   getMcpToolGroupById,
 } from '../../shared/mcp-tool-discovery.js';
 import { invokeOrgUnitsManage, registerOrgUnitsMcpTool } from '../../src/daemon/org-units-mcp.js';
+import { resetDeliveredOrgDispatchReportsForTests } from '../../src/daemon/org-dispatches-client.js';
 import { mergeOrgUnitsToolDeps } from '../../src/daemon/memory-mcp-server.js';
 import {
   createFileOrgDispatchPendingAckStore,
@@ -1043,6 +1044,177 @@ describe('org_units_manage MCP tool', () => {
       expect(dblSends).toBe(1);
     } finally {
       rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('automatically delivers idempotent upward reports on report_dispatch (same-server, cross-server, version skew, offline retry, and self-skip)', async () => {
+    resetDeliveredOrgDispatchReportsForTests();
+    const localSent: Array<{ target: string; message: string; idempotencyKey: string }> = [];
+    const collabSent: Array<{ targetServer: string; targetSession: string; message: string; idempotencyKey: string }> = [];
+    let failLocal = false;
+    let nextPatchResponse: Record<string, unknown> = {};
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify(nextPatchResponse), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    })) as unknown as typeof fetch;
+
+    const baseOpts = {
+      endpoint: { serverId: 'srv-sub', workerUrl: 'https://example.test', token: 'tok' },
+      fetchImpl: fetchMock,
+      callerSessionName: 'deck_sales_brain',
+      deliverLocalMessage: async (req: { target: string; message: string; idempotencyKey: string }) => {
+        if (failLocal) return { ok: false, error: 'origin session stopped' };
+        localSent.push(req);
+        return { ok: true, status: 'delivered' };
+      },
+      deliverCollabMessage: async (req: { targetServer: string; targetServerId?: string; targetSession: string; message: string; idempotencyKey: string }) => {
+        collabSent.push(req);
+        return { ok: true, status: 'queued' };
+      },
+    };
+
+    try {
+      // 1. Same-server completed report notifies origin dispatcher automatically.
+      const baseDispatch = {
+        id: 'row_up_1',
+        dispatchId: 'od_up_1',
+        targetUnitId: 'u_sales',
+        targetUnitName: 'Sales Dept',
+        fromServerId: 'srv-sub',
+        fromSessionKey: 'deck_chair_brain',
+        title: 'Dept roll call',
+        status: 'completed',
+        needsDecision: false,
+        resultSummary: 'All checked in',
+      };
+      nextPatchResponse = { dispatch: baseDispatch, changed: true };
+      const r1 = await invokeOrgUnitsManage({
+        action: ORG_UNIT_MCP_ACTIONS.REPORT_DISPATCH,
+        dispatch: { dispatchId: 'od_up_1', targetUnitId: 'u_sales', status: 'completed', resultSummary: 'All checked in' },
+      }, baseOpts);
+      expect(r1.status).toBe('ok');
+      expect(r1.originNotified).toBe(true);
+      expect(localSent).toHaveLength(1);
+      expect(localSent[0]!.target).toBe('deck_chair_brain');
+      expect(localSent[0]!.message).toContain(ORG_DISPATCH_REPORT_PREFIX);
+      expect(localSent[0]!.message).toContain('Sales Dept (u_sales)');
+      expect(localSent[0]!.message).toContain('All checked in');
+
+      // 2. Server changed:false skips duplicate notification.
+      nextPatchResponse = { dispatch: baseDispatch, changed: false };
+      const r2 = await invokeOrgUnitsManage({
+        action: ORG_UNIT_MCP_ACTIONS.REPORT_DISPATCH,
+        dispatch: { dispatchId: 'od_up_1', targetUnitId: 'u_sales', status: 'completed', resultSummary: 'All checked in' },
+      }, baseOpts);
+      expect(r2.status).toBe('ok');
+      expect(r2.originNotified).toBe(false);
+      expect(r2.originNotifySkipped).toBe('unchanged');
+      expect(localSent).toHaveLength(1);
+
+      // 3. Repeated non-terminal needsDecision report with changed:true is deduplicated locally.
+      const escDispatch = {
+        ...baseDispatch,
+        id: 'row_up_2',
+        dispatchId: 'od_up_2',
+        status: 'dispatched',
+        needsDecision: true,
+        resultSummary: 'Need pricing approval',
+      };
+      nextPatchResponse = { dispatch: escDispatch, changed: true };
+      const e1 = await invokeOrgUnitsManage({
+        action: ORG_UNIT_MCP_ACTIONS.REPORT_DISPATCH,
+        dispatch: { dispatchId: 'od_up_2', targetUnitId: 'u_sales', needsDecision: true, resultSummary: 'Need pricing approval' },
+      }, baseOpts);
+      const e2 = await invokeOrgUnitsManage({
+        action: ORG_UNIT_MCP_ACTIONS.REPORT_DISPATCH,
+        dispatch: { dispatchId: 'od_up_2', targetUnitId: 'u_sales', needsDecision: true, resultSummary: 'Need pricing approval' },
+      }, baseOpts);
+      expect(e1.originNotified).toBe(true);
+      expect(e2.originNotified).toBe(false);
+      expect(e2.originNotifySkipped).toBe('duplicate');
+      expect(localSent).toHaveLength(2);
+
+      // 4. Subsequent completion transition notifies again with new fingerprint.
+      nextPatchResponse = {
+        dispatch: { ...escDispatch, status: 'completed', needsDecision: false, resultSummary: 'Approved and closed' },
+        changed: true,
+      };
+      const e3 = await invokeOrgUnitsManage({
+        action: ORG_UNIT_MCP_ACTIONS.REPORT_DISPATCH,
+        dispatch: { dispatchId: 'od_up_2', targetUnitId: 'u_sales', status: 'completed', resultSummary: 'Approved and closed' },
+      }, baseOpts);
+      expect(e3.originNotified).toBe(true);
+      expect(localSent).toHaveLength(3);
+
+      // 5. Older server omitting `changed` still delivers once via local fingerprint dedup.
+      const oldServerDispatch = { ...baseDispatch, id: 'row_up_3', dispatchId: 'od_up_3', resultSummary: 'Legacy server ok' };
+      nextPatchResponse = { dispatch: oldServerDispatch };
+      const o1 = await invokeOrgUnitsManage({
+        action: ORG_UNIT_MCP_ACTIONS.REPORT_DISPATCH,
+        dispatch: { dispatchId: 'od_up_3', targetUnitId: 'u_sales', status: 'completed', resultSummary: 'Legacy server ok' },
+      }, baseOpts);
+      const o2 = await invokeOrgUnitsManage({
+        action: ORG_UNIT_MCP_ACTIONS.REPORT_DISPATCH,
+        dispatch: { dispatchId: 'od_up_3', targetUnitId: 'u_sales', status: 'completed', resultSummary: 'Legacy server ok' },
+      }, baseOpts);
+      expect(o1.originNotified).toBe(true);
+      expect(o2.originNotified).toBe(false);
+      expect(o2.originNotifySkipped).toBe('duplicate');
+      expect(localSent).toHaveLength(4);
+
+      // 6. Cross-server origin routes via deliverCollabMessage only (never local).
+      nextPatchResponse = {
+        dispatch: { ...baseDispatch, id: 'row_up_4', dispatchId: 'od_up_4', fromServerId: 'srv-chairman', fromSessionKey: 'deck_chair_brain', resultSummary: 'Cross-server done' },
+        changed: true,
+      };
+      const c1 = await invokeOrgUnitsManage({
+        action: ORG_UNIT_MCP_ACTIONS.REPORT_DISPATCH,
+        dispatch: { dispatchId: 'od_up_4', targetUnitId: 'u_sales', status: 'completed', resultSummary: 'Cross-server done' },
+      }, baseOpts);
+      expect(c1.status).toBe('ok');
+      expect(c1.originNotified).toBe(true);
+      expect(c1.originDeliveryStatus).toBe('queued');
+      expect(localSent).toHaveLength(4);
+      expect(collabSent).toHaveLength(1);
+      expect(collabSent[0]!.targetServer).toBe('srv-chairman');
+      expect(collabSent[0]!.targetSession).toBe('deck_chair_brain');
+
+      // 7. Offline/failed origin delivery degrades cleanly (status ok) and stays retryable.
+      failLocal = true;
+      nextPatchResponse = {
+        dispatch: { ...baseDispatch, id: 'row_up_5', dispatchId: 'od_up_5', resultSummary: 'Retryable notify' },
+        changed: true,
+      };
+      const f1 = await invokeOrgUnitsManage({
+        action: ORG_UNIT_MCP_ACTIONS.REPORT_DISPATCH,
+        dispatch: { dispatchId: 'od_up_5', targetUnitId: 'u_sales', status: 'completed', resultSummary: 'Retryable notify' },
+      }, baseOpts);
+      expect(f1.status).toBe('ok');
+      expect(f1.originNotified).toBe(false);
+      expect(String(f1.originNotifyError)).toContain('origin session stopped');
+      failLocal = false;
+      const f2 = await invokeOrgUnitsManage({
+        action: ORG_UNIT_MCP_ACTIONS.REPORT_DISPATCH,
+        dispatch: { dispatchId: 'od_up_5', targetUnitId: 'u_sales', status: 'completed', resultSummary: 'Retryable notify' },
+      }, baseOpts);
+      expect(f2.originNotified).toBe(true);
+      expect(localSent).toHaveLength(5);
+
+      // 8. Self-reporting on the same server never self-delivers.
+      nextPatchResponse = {
+        dispatch: { ...baseDispatch, id: 'row_up_6', dispatchId: 'od_up_6', fromSessionKey: 'deck_sales_brain', resultSummary: 'Self close' },
+        changed: true,
+      };
+      const s1 = await invokeOrgUnitsManage({
+        action: ORG_UNIT_MCP_ACTIONS.REPORT_DISPATCH,
+        dispatch: { dispatchId: 'od_up_6', targetUnitId: 'u_sales', status: 'completed', resultSummary: 'Self close' },
+      }, baseOpts);
+      expect(s1.status).toBe('ok');
+      expect(s1.originNotified).toBe(false);
+      expect(s1.originNotifySkipped).toBe('self');
+      expect(localSent).toHaveLength(5);
+    } finally {
+      resetDeliveredOrgDispatchReportsForTests();
     }
   });
 });

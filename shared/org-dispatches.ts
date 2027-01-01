@@ -54,6 +54,9 @@ export const ORG_DISPATCH_DEFAULT_LIST_LIMIT = 50;
 
 export const ORG_DISPATCH_ENVELOPE_START = '<!-- IMCODES_ORG_DISPATCH_START' as const;
 export const ORG_DISPATCH_ENVELOPE_END = 'IMCODES_ORG_DISPATCH_END -->' as const;
+export const ORG_DISPATCH_REPORT_PREFIX = '[OrgDispatchReport]' as const;
+export const ORG_DISPATCH_REPORT_IDEMPOTENCY_PREFIX = 'odr_' as const;
+export const ORG_DISPATCH_RECEIPT_FOOTER_LINE = 'Never mark blockers or escalations as completed, and never re-dispatch on receipts.' as const;
 
 export interface OrgDispatchRecord {
   id: string;
@@ -116,7 +119,7 @@ export interface ParsedOrgDispatchDeliveryMessage {
 }
 
 const KNOWN_RECEIPT_BULLET_RE = /^-\s+(?:Completed|Blocked(?:\s*\(keep open\))?|Escalation\s*\/\s*decision needed(?:\s*\(keep open\))?):\s*dispatch=\{[\s\S]*\}\s*$/u;
-const KNOWN_RECEIPT_FOOTER_LINE = 'Never mark blockers or escalations as completed, and never re-dispatch on receipts.';
+const KNOWN_RECEIPT_FOOTER_LINE = ORG_DISPATCH_RECEIPT_FOOTER_LINE;
 
 function isReceiptInstructionTail(tail: string): boolean {
   const lines = tail.split('\n');
@@ -317,6 +320,52 @@ function sanitizeEnvelopeField(raw: string | null | undefined, maxChars: number)
 export function buildOrgDispatchDeliveryKey(dispatchId: string, targetUnitId: string): string {
   const canonical = `${dispatchId.length}:${dispatchId}|${targetUnitId.length}:${targetUnitId}`;
   return `od_${sha256HexSync(canonical).slice(0, 32)}`;
+}
+
+/**
+ * Build a deterministic, fixed-length idempotency and dedup key for an upward
+ * dispatch report notification so identical retries never spam the origin.
+ */
+export function buildOrgDispatchReportDeliveryKey(
+  dispatch: Pick<OrgDispatchRecord, 'dispatchId' | 'targetUnitId' | 'status' | 'needsDecision' | 'resultSummary'>,
+): string {
+  const parts = [
+    dispatch.dispatchId,
+    dispatch.targetUnitId,
+    dispatch.status,
+    dispatch.needsDecision ? '1' : '0',
+    (dispatch.resultSummary ?? '').trim(),
+  ];
+  const canonical = parts.map((part) => `${part.length}:${part}`).join('|');
+  return `${ORG_DISPATCH_REPORT_IDEMPOTENCY_PREFIX}${sha256HexSync(canonical).slice(0, 32)}`;
+}
+
+/**
+ * Format a concise upward completion/cancellation/escalation report delivered
+ * back to the originating dispatcher session when `report_dispatch` succeeds.
+ * Intentionally does NOT use `ORG_DISPATCH_ENVELOPE_START` so receivers never
+ * mistake a report for a new inbound task dispatch.
+ */
+export function formatOrgDispatchReportMessage(
+  dispatch: Pick<
+    OrgDispatchRecord,
+    'dispatchId' | 'targetUnitId' | 'targetUnitName' | 'title' | 'status' | 'needsDecision' | 'resultSummary' | 'taskId'
+  >,
+): string {
+  const statusLabel = dispatch.needsDecision ? ORG_DISPATCH_DERIVED_BADGE.NEEDS_DECISION : dispatch.status;
+  const unitName = dispatch.targetUnitName?.trim();
+  const unitLabel = unitName ? `${unitName} (${dispatch.targetUnitId})` : dispatch.targetUnitId;
+  const summary = dispatch.resultSummary?.trim();
+  const taskId = dispatch.taskId?.trim();
+  return [
+    `${ORG_DISPATCH_REPORT_PREFIX} ${statusLabel} — ${dispatch.title}`,
+    `From Unit: ${unitLabel}`,
+    `Dispatch ID: ${dispatch.dispatchId}`,
+    `Status: ${statusLabel}`,
+    ...(taskId ? [`Task ID: ${taskId}`] : []),
+    ...(summary ? [`Summary: ${summary}`] : []),
+    'This is an upward status report. Do not re-dispatch on this report; summarize or decide directly.',
+  ].join('\n');
 }
 
 /** Format a compact, deterministic structured envelope header for inter-department dispatches. */

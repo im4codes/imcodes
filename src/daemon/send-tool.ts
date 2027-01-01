@@ -614,7 +614,7 @@ export interface HookSendDispatchResult {
   messages: SendMessageDelivery[];
 }
 
-import { isLocalOrgHeadToSubordinateHead } from './session-identity-resolver.js';
+import { isLocalOrgHierarchyDirectPair } from './session-identity-resolver.js';
 
 export interface SendToolDeps {
   now?: () => number;
@@ -1498,7 +1498,7 @@ export async function dispatchSendMessage(
   const orgSubordinateCheck = (fromName: string, toName: string): boolean => {
     try {
       if (deps?.isOrgSubordinateTarget) return deps.isOrgSubordinateTarget(fromName, toName);
-      return isLocalOrgHeadToSubordinateHead(fromName, toName, undefined, deps?.boundServerId);
+      return isLocalOrgHierarchyDirectPair(fromName, toName, undefined, deps?.boundServerId);
     } catch {
       return false;
     }

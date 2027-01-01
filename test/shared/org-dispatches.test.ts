@@ -3,11 +3,15 @@ import {
   ORG_DISPATCH_DERIVED_BADGE,
   ORG_DISPATCH_MAX_ID_CHARS,
   ORG_DISPATCH_REPORT_ACTION,
+  ORG_DISPATCH_REPORT_IDEMPOTENCY_PREFIX,
+  ORG_DISPATCH_REPORT_PREFIX,
   ORG_DISPATCH_STATUS,
   buildOrgDispatchDeliveryKey,
+  buildOrgDispatchReportDeliveryKey,
   deriveOrgDispatchDisplayState,
   formatOrgDispatchEnvelope,
   formatOrgDispatchPreviewText,
+  formatOrgDispatchReportMessage,
   isOrgDispatchStatus,
   isOrgDispatchTerminalStatus,
   parseOrgDispatchDeliveryMessage,
@@ -263,5 +267,45 @@ describe('shared/org-dispatches', () => {
     expect(parseOrgDispatchDeliveryMessage('<!-- IMCODES_ORG_DISPATCH_START {"orgDispatchId":"1","toUnitId":"2","title":"Unclosed"}')).toBeNull();
     expect(parseOrgDispatchDeliveryMessage('')).toBeNull();
     expect(parseOrgDispatchDeliveryMessage(null)).toBeNull();
+  });
+
+  it('formats upward org-dispatch reports and builds collision-safe report delivery keys without matching inbound dispatch envelopes', () => {
+    const completed = {
+      dispatchId: 'od_rpt_1',
+      targetUnitId: 'u_sales',
+      targetUnitName: 'Sales Dept',
+      title: 'Dept Roll Call',
+      status: ORG_DISPATCH_STATUS.COMPLETED,
+      needsDecision: false,
+      resultSummary: 'All members checked in.',
+      taskId: 'tsk_abc',
+    };
+    const msg = formatOrgDispatchReportMessage(completed);
+    expect(msg).toContain(`${ORG_DISPATCH_REPORT_PREFIX} completed — Dept Roll Call`);
+    expect(msg).toContain('From Unit: Sales Dept (u_sales)');
+    expect(msg).toContain('Dispatch ID: od_rpt_1');
+    expect(msg).toContain('Task ID: tsk_abc');
+    expect(msg).toContain('Summary: All members checked in.');
+    expect(msg).toContain('Do not re-dispatch on this report');
+    // Upward report MUST NEVER be misparsed as a new inbound task dispatch card.
+    expect(parseOrgDispatchDeliveryMessage(msg)).toBeNull();
+
+    const escalation = {
+      ...completed,
+      status: ORG_DISPATCH_STATUS.DISPATCHED,
+      needsDecision: true,
+      resultSummary: 'Need budget approval',
+    };
+    expect(formatOrgDispatchReportMessage(escalation)).toContain(`${ORG_DISPATCH_REPORT_PREFIX} needs_decision`);
+
+    const k1 = buildOrgDispatchReportDeliveryKey(completed);
+    const k1Dup = buildOrgDispatchReportDeliveryKey({ ...completed });
+    const k2 = buildOrgDispatchReportDeliveryKey(escalation);
+    const k3 = buildOrgDispatchReportDeliveryKey({ ...completed, resultSummary: 'Updated summary' });
+    expect(k1.startsWith(ORG_DISPATCH_REPORT_IDEMPOTENCY_PREFIX)).toBe(true);
+    expect(k1).toBe(k1Dup);
+    expect(k1).not.toBe(k2);
+    expect(k1).not.toBe(k3);
+    expect(k1.length).toBeLessThan(64);
   });
 });

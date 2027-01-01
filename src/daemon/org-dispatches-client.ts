@@ -8,10 +8,13 @@
 import { randomUUID } from 'node:crypto';
 import {
   ORG_DISPATCH_API_PATH,
+  ORG_DISPATCH_RECEIPT_FOOTER_LINE,
   ORG_DISPATCH_REPORT_ACTION,
   ORG_DISPATCH_STATUS,
   buildOrgDispatchDeliveryKey,
+  buildOrgDispatchReportDeliveryKey,
   formatOrgDispatchEnvelope,
+  formatOrgDispatchReportMessage,
   isOrgDispatchStatus,
   isOrgDispatchTerminalStatus,
   validateOptionalOrgDispatchId,
@@ -42,6 +45,23 @@ const defaultPendingAckStore = createFileOrgDispatchPendingAckStore();
 const inflightRowDeliveries = new Map<string, Promise<ToolResult>>();
 // Secondary in-process safety net used only when BOTH local durable persist AND immediate server ACK fail.
 const deliveredPendingAckFallback = new Map<string, PendingOrgDispatchAck>();
+// Bounded in-process dedup cache for upward report notifications already delivered to origin.
+const MAX_DELIVERED_REPORT_FINGERPRINTS = 500;
+const deliveredReportFingerprints = new Set<string>();
+
+function rememberDeliveredReportFingerprint(key: string): void {
+  if (deliveredReportFingerprints.has(key)) return;
+  if (deliveredReportFingerprints.size >= MAX_DELIVERED_REPORT_FINGERPRINTS) {
+    const oldest = deliveredReportFingerprints.values().next().value;
+    if (oldest !== undefined) deliveredReportFingerprints.delete(oldest);
+  }
+  deliveredReportFingerprints.add(key);
+}
+
+/** Test helper to reset in-memory upward report dedup cache. */
+export function resetDeliveredOrgDispatchReportsForTests(): void {
+  deliveredReportFingerprints.clear();
+}
 
 async function loadBoundEndpoint() {
   try {
@@ -228,7 +248,7 @@ function buildDispatchDeliveryMessage(params: {
     `- Completed: dispatch={ ${baseKey}, status: "completed", resultSummary: "..." }`,
     `- Blocked (keep open): dispatch={ ${baseKey}, resultSummary: "Blocked: ..." }`,
     `- Escalation / decision needed (keep open): dispatch={ ${baseKey}, needsDecision: true, resultSummary: "Decision needed: ..." }`,
-    'Never mark blockers or escalations as completed, and never re-dispatch on receipts.',
+    ORG_DISPATCH_RECEIPT_FOOTER_LINE,
   ].join('\n');
 }
 
@@ -833,12 +853,105 @@ export async function reportOrgDispatch(
     }
   }
 
-  return orgDispatchesHttpRequest(
+  const patchRes = await orgDispatchesHttpRequest(
     'PATCH',
     `${ORG_DISPATCH_API_PATH}/${encodeURIComponent(dispatchId)}`,
     body,
     options,
   );
+  if (patchRes.status !== 'ok') return patchRes;
+
+  const updatedDispatch = patchRes.dispatch;
+  if (!isValidDispatchRow(updatedDispatch, dispatchId, targetUnitId ?? (updatedDispatch as OrgDispatchRecord | undefined)?.targetUnitId ?? '')) {
+    return patchRes;
+  }
+
+  const hasSubstantiveReport =
+    updatedDispatch.status === ORG_DISPATCH_STATUS.COMPLETED
+    || updatedDispatch.status === ORG_DISPATCH_STATUS.CANCELLED
+    || updatedDispatch.needsDecision === true
+    || Boolean(updatedDispatch.resultSummary?.trim());
+  if (!hasSubstantiveReport) {
+    return patchRes;
+  }
+
+  const originSession = cleanStr(updatedDispatch.fromSessionKey);
+  if (!originSession) {
+    return { ...patchRes, originNotified: false, originNotifySkipped: 'missing_origin' };
+  }
+
+  const endpoint = await resolveEndpoint(options);
+  const currentServerId = cleanStr(endpoint?.serverId);
+  const originServerId = cleanStr(updatedDispatch.fromServerId);
+  const callerSession = cleanStr(options.callerSessionName);
+  const isCrossServer = Boolean(originServerId && currentServerId && originServerId !== currentServerId);
+
+  if (callerSession && originSession === callerSession && !isCrossServer) {
+    return { ...patchRes, originNotified: false, originNotifySkipped: 'self' };
+  }
+
+  if (patchRes.changed === false) {
+    return { ...patchRes, originNotified: false, originNotifySkipped: 'unchanged' };
+  }
+
+  const reportDeliveryKey = buildOrgDispatchReportDeliveryKey(updatedDispatch);
+  if (deliveredReportFingerprints.has(reportDeliveryKey)) {
+    return { ...patchRes, originNotified: false, originNotifySkipped: 'duplicate' };
+  }
+
+  const reportMessage = formatOrgDispatchReportMessage(updatedDispatch);
+  let deliveryResult: { ok: boolean; status?: string; error?: string };
+  if (isCrossServer) {
+    if (!options.deliverCollabMessage) {
+      return {
+        ...patchRes,
+        originNotified: false,
+        originNotifyError: 'cross-server collab delivery is unavailable',
+      };
+    }
+    try {
+      deliveryResult = await options.deliverCollabMessage({
+        targetServer: originServerId!,
+        targetServerId: originServerId!,
+        targetSession: originSession,
+        message: reportMessage,
+        idempotencyKey: reportDeliveryKey,
+      });
+    } catch (err) {
+      deliveryResult = { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  } else {
+    if (!options.deliverLocalMessage) {
+      return {
+        ...patchRes,
+        originNotified: false,
+        originNotifyError: 'local daemon delivery is unavailable',
+      };
+    }
+    try {
+      deliveryResult = await options.deliverLocalMessage({
+        target: originSession,
+        message: reportMessage,
+        idempotencyKey: reportDeliveryKey,
+      });
+    } catch (err) {
+      deliveryResult = { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  if (!deliveryResult.ok) {
+    return {
+      ...patchRes,
+      originNotified: false,
+      originNotifyError: sanitizeMcpErrorMessage(deliveryResult.error ?? 'origin report notification failed'),
+    };
+  }
+  rememberDeliveredReportFingerprint(reportDeliveryKey);
+  return {
+    ...patchRes,
+    originNotified: true,
+    originDeliveryStatus: deliveryResult.status ?? 'delivered',
+  };
 }
 
 export async function listOrgDispatchesFromDaemon(

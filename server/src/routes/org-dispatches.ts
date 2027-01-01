@@ -159,7 +159,7 @@ orgDispatchesRoutes.patch('/:dispatchId', async (c) => {
     if (changed) {
       await broadcastOrgDispatchUpdate(c.env.DB, actor.userId, dispatch);
     }
-    return c.json({ dispatch });
+    return c.json({ dispatch, changed });
   } catch (err) {
     return handleError(c, err);
   }

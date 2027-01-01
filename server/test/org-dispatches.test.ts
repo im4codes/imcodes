@@ -512,6 +512,20 @@ describe('server org-dispatches migration, queries, routes & snapshot hook', () 
       body: JSON.stringify({ targetUnitId: 'u_eng', status: 'completed', resultSummary: 'All green' }),
     });
     expect(patchRes.status).toBe(200);
+    const patchBody = await patchRes.json() as { dispatch: { status: string }; changed: boolean };
+    expect(patchBody.dispatch.status).toBe('completed');
+    expect(patchBody.changed).toBe(true);
+
+    const dupPatchRes = await app.request(`${ORG_DISPATCH_API_PATH}/od_rest_1?serverId=srv_1`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ targetUnitId: 'u_eng', status: 'completed', resultSummary: 'Duplicate retry' }),
+    });
+    expect(dupPatchRes.status).toBe(200);
+    const dupPatchBody = await dupPatchRes.json() as { dispatch: { status: string; resultSummary: string }; changed: boolean };
+    expect(dupPatchBody.changed).toBe(false);
+    expect(dupPatchBody.dispatch.status).toBe('completed');
+    expect(dupPatchBody.dispatch.resultSummary).toBe('All green');
 
     // Simulate Pod B reporting and Pod A receiving PG notify.
     const podAPushed: Array<{ userId: string; payload: Record<string, unknown> }> = [];
