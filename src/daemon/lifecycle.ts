@@ -1647,6 +1647,11 @@ export async function startup(): Promise<DaemonContext> {
                   quotaUsageLabel: session.quotaUsageLabel ?? null,
                   quotaMeta: session.quotaMeta ?? null,
                 });
+                // Omit expired windows rather than serializing null so the server
+                // never interprets local expiry as an explicit clear.
+                if (pq.allExpired) {
+                  return pq.quotaUsageLabel !== null ? { quotaUsageLabel: pq.quotaUsageLabel } : {};
+                }
                 return {
                   quotaLabel: pq.quotaLabel,
                   quotaUsageLabel: pq.quotaUsageLabel,

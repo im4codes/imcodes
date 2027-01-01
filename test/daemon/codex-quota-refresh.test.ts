@@ -49,10 +49,11 @@ describe('refreshCodexQuotaMetadataForSessions', () => {
   });
 
   it('force-refreshes codex quota metadata and broadcasts every codex session', async () => {
+    const futureReset = Math.floor(Date.now() / 1000) + 5 * 3600;
     vi.mocked(getCodexRuntimeConfig).mockResolvedValue({
       planLabel: 'Plus',
       quotaLabel: '5h 0% 5h00m',
-      quotaMeta: { primary: { usedPercent: 0, windowDurationMins: 300, resetsAt: 2000 } },
+      quotaMeta: { primary: { usedPercent: 0, windowDurationMins: 300, resetsAt: futureReset } },
       availableModels: ['gpt-5.5'],
     });
     vi.mocked(listSessions).mockReturnValue([
@@ -152,5 +153,59 @@ describe('mergeCodexDisplayMetadata expiry hygiene', () => {
     expect(merged.quotaMeta?.primary?.usedPercent).toBe(12);
     expect(merged.quotaLabel).toContain('7d 12%');
     expect(merged.quotaLabel).not.toContain('100%');
+  });
+
+  it('prunes expired runtime quotaMeta (both all-expired fallback and partial-expired label rebuild)', () => {
+    const nowSec = 1_800_000_000;
+    const nowMs = nowSec * 1000;
+    const allExpiredRuntime = mergeCodexDisplayMetadata(
+      {
+        quotaLabel: '7d 100% 11/20 21:54',
+        quotaMeta: {
+          primary: { usedPercent: 100, windowDurationMins: 10_080, resetsAt: nowSec - 10 },
+        },
+      },
+      {
+        quotaLabel: '7d 33% 1/6 09:49',
+        quotaMeta: {
+          primary: { usedPercent: 33, windowDurationMins: 10_080, resetsAt: nowSec + 5 * 86_400 },
+        },
+      },
+      nowMs,
+    );
+    expect(allExpiredRuntime.quotaMeta?.primary?.usedPercent).toBe(33);
+    expect(allExpiredRuntime.quotaLabel).toBe('7d 33% 1/6 09:49');
+
+    const allExpiredBoth = mergeCodexDisplayMetadata(
+      {
+        quotaLabel: '7d 100% 11/20 21:54',
+        quotaMeta: {
+          primary: { usedPercent: 100, windowDurationMins: 10_080, resetsAt: nowSec - 10 },
+        },
+      },
+      {
+        quotaUsageLabel: '4/5',
+      },
+      nowMs,
+    );
+    expect(allExpiredBoth.quotaMeta).toBeUndefined();
+    expect(allExpiredBoth.quotaLabel).toBeUndefined();
+    expect(allExpiredBoth.quotaUsageLabel).toBe('4/5');
+
+    const partialRuntime = mergeCodexDisplayMetadata(
+      {
+        quotaLabel: '5h 80% 0m · 7d 22% 4d00h',
+        quotaMeta: {
+          primary: { usedPercent: 80, windowDurationMins: 300, resetsAt: nowSec - 1 },
+          secondary: { usedPercent: 22, windowDurationMins: 10_080, resetsAt: nowSec + 4 * 86_400 },
+        },
+      },
+      null,
+      nowMs,
+    );
+    expect(partialRuntime.quotaMeta?.primary).toBeUndefined();
+    expect(partialRuntime.quotaMeta?.secondary?.usedPercent).toBe(22);
+    expect(partialRuntime.quotaLabel).not.toContain('5h');
+    expect(partialRuntime.quotaLabel).toContain('7d 22%');
   });
 });

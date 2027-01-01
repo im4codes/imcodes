@@ -71,13 +71,18 @@ vi.mock('../../src/agent/notify-setup.js', () => ({
   setupOpenCodePlugin: vi.fn().mockResolvedValue(undefined),
 }));
 
+const { FUTURE_RESET_5H, FUTURE_RESET_7D } = vi.hoisted(() => ({
+  FUTURE_RESET_5H: Math.floor(Date.now() / 1000) + 2 * 3600,
+  FUTURE_RESET_7D: Math.floor(Date.now() / 1000) + 2 * 86_400,
+}));
+
 vi.mock('../../src/agent/codex-runtime-config.js', () => ({
   getCodexRuntimeConfig: vi.fn().mockResolvedValue({
     planLabel: 'Pro',
     quotaLabel: '5h 11% 2h03m 4/5 13:00 · 7d 50% 1d04h 4/7 14:00',
     quotaMeta: {
-      primary: { usedPercent: 11, windowDurationMins: 300, resetsAt: 1_700_000_000 },
-      secondary: { usedPercent: 50, windowDurationMins: 10080, resetsAt: 1_700_100_000 },
+      primary: { usedPercent: 11, windowDurationMins: 300, resetsAt: FUTURE_RESET_5H },
+      secondary: { usedPercent: 50, windowDurationMins: 10080, resetsAt: FUTURE_RESET_7D },
     },
   }),
 }));
@@ -129,8 +134,8 @@ describe('launchSession — Codex ID handling', () => {
     expect(lastRecord.codexSessionId).toBe('new-codex-uuid');
     expect(lastRecord.state).toBe('idle');
     expect(lastRecord.quotaMeta).toEqual({
-      primary: { usedPercent: 11, windowDurationMins: 300, resetsAt: 1_700_000_000 },
-      secondary: { usedPercent: 50, windowDurationMins: 10080, resetsAt: 1_700_100_000 },
+      primary: { usedPercent: 11, windowDurationMins: 300, resetsAt: FUTURE_RESET_5H },
+      secondary: { usedPercent: 50, windowDurationMins: 10080, resetsAt: FUTURE_RESET_7D },
     });
     expect(onSessionEvent).toHaveBeenCalledWith('started', 'deck_codex_brain', 'idle');
   });

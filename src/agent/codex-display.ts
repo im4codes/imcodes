@@ -61,16 +61,23 @@ export function mergeCodexDisplayMetadata(
       ? runtime.availableModels
       : existing?.codexAvailableModels);
   const planLabel = nonEmpty(runtime?.planLabel) ?? nonEmpty(existing?.planLabel);
-  const runtimeHasMeta = hasQuotaWindows(runtime?.quotaMeta);
+  const runtimePruned = hasQuotaWindows(runtime?.quotaMeta)
+    ? pruneExpiredSessionQuotaFields({
+        quotaLabel: runtime?.quotaLabel ?? null,
+        quotaUsageLabel: runtime?.quotaUsageLabel ?? null,
+        quotaMeta: runtime!.quotaMeta,
+      }, nowMs)
+    : null;
+  const runtimeHasActiveMeta = Boolean(runtimePruned && !runtimePruned.allExpired && runtimePruned.quotaMeta);
   const runtimeQuotaLabel = nonEmpty(runtime?.quotaLabel);
   const runtimeQuotaUsageLabel = nonEmpty(runtime?.quotaUsageLabel);
 
   let quotaLabel: string | undefined;
   let quotaMeta: ProviderQuotaMeta | undefined;
   let quotaUsageLabel: string | undefined;
-  if (runtimeHasMeta) {
-    quotaMeta = runtime!.quotaMeta;
-    quotaLabel = runtimeQuotaLabel ?? formatProviderQuotaLabel(runtime!.quotaMeta, nowMs);
+  if (runtimeHasActiveMeta) {
+    quotaMeta = runtimePruned!.quotaMeta!;
+    quotaLabel = runtimePruned!.quotaLabel ?? formatProviderQuotaLabel(quotaMeta, nowMs);
     quotaUsageLabel = runtimeQuotaUsageLabel ?? nonEmpty(existing?.quotaUsageLabel);
   } else {
     const prunedExisting = pruneExpiredSessionQuotaFields({
@@ -79,7 +86,7 @@ export function mergeCodexDisplayMetadata(
       quotaMeta: existing?.quotaMeta ?? null,
     }, nowMs);
     quotaMeta = prunedExisting.quotaMeta ?? undefined;
-    quotaLabel = runtimeQuotaLabel ?? (prunedExisting.quotaLabel ?? undefined);
+    quotaLabel = (!runtimePruned?.allExpired ? runtimeQuotaLabel : undefined) ?? (prunedExisting.quotaLabel ?? undefined);
     quotaUsageLabel = runtimeQuotaUsageLabel ?? (prunedExisting.quotaUsageLabel ?? undefined);
   }
 

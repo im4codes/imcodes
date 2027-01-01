@@ -7,10 +7,13 @@ import {
   formatProviderQuotaTitle,
   formatResetDateTime,
   isProviderQuotaWindowExpired,
+  projectSessionQuotaForBroadcast,
   providerQuotaMetaEquals,
   pruneExpiredProviderQuotaMeta,
   pruneExpiredSessionQuotaFields,
+  pruneLiveQuotaCandidate,
   sanitizeProviderQuotaGroup,
+  shouldReplaceActiveQuotaWithPartialSnapshot,
   sanitizeProviderQuotaMeta,
   sanitizeProviderQuotaText,
   stripPercentDecimals,
@@ -460,6 +463,38 @@ describe('provider-quota groups and formatting contract', () => {
         allExpired: true,
         hadExpiredWindows: true,
       });
+
+      expect(pruneLiveQuotaCandidate({
+        quotaLabel: '7d 99% expired',
+        quotaMeta: { secondary: { usedPercent: 99, windowDurationMins: 10_080, resetsAt: nowSec - 1 } },
+      }, nowMs)).toBeNull();
+
+      const projected = projectSessionQuotaForBroadcast({
+        name: 'deck_proj_brain',
+        quotaLabel: '7d 100% 11/20 21:54',
+        quotaUsageLabel: '4/5',
+        quotaMeta: { primary: { usedPercent: 100, windowDurationMins: 10_080, resetsAt: nowSec - 5 } },
+      }, nowMs);
+      expect(projected).not.toHaveProperty('quotaLabel');
+      expect(projected).not.toHaveProperty('quotaMeta');
+      expect(projected.quotaUsageLabel).toBe('4/5');
+
+      // Partial-expired replacement guard: reject stale/same-cycle, allow strictly newer or empty/expired DB
+      expect(shouldReplaceActiveQuotaWithPartialSnapshot(
+        { primary: { usedPercent: 33, windowDurationMins: 10_080, resetsAt: nowSec + 5 * 86_400 } },
+        { secondary: { usedPercent: 28, windowDurationMins: 10_080, resetsAt: nowSec + 2 * 86_400 } },
+        nowMs,
+      )).toBe(false);
+      expect(shouldReplaceActiveQuotaWithPartialSnapshot(
+        { primary: { usedPercent: 33, windowDurationMins: 10_080, resetsAt: nowSec + 5 * 86_400 } },
+        { secondary: { usedPercent: 10, windowDurationMins: 10_080, resetsAt: nowSec + 12 * 86_400 } },
+        nowMs,
+      )).toBe(true);
+      expect(shouldReplaceActiveQuotaWithPartialSnapshot(
+        { primary: { usedPercent: 99, windowDurationMins: 10_080, resetsAt: nowSec - 5 } },
+        { secondary: { usedPercent: 28, windowDurationMins: 10_080, resetsAt: nowSec + 2 * 86_400 } },
+        nowMs,
+      )).toBe(true);
     });
   });
 });

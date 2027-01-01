@@ -354,6 +354,141 @@ export function pruneExpiredSessionQuotaFields(
   };
 }
 
+/**
+ * Prune a live/cached provider quota candidate (`{ quotaLabel, quotaMeta }`) by
+ * reset timestamp. Returns `null` when all structured windows have expired so
+ * callers never let a disk-restored cache re-inject dead quota over pruned data.
+ */
+export function pruneLiveQuotaCandidate<T extends { quotaLabel?: string | null; quotaMeta?: ProviderQuotaMeta | null }>(
+  quota: T | null | undefined,
+  nowMs = Date.now(),
+): { quotaLabel: string; quotaMeta: ProviderQuotaMeta } | null {
+  if (!quota) return null;
+  const pruned = pruneExpiredSessionQuotaFields({
+    quotaLabel: quota.quotaLabel ?? null,
+    quotaMeta: quota.quotaMeta ?? null,
+  }, nowMs);
+  if (pruned.allExpired || !pruned.quotaMeta) return null;
+  return {
+    quotaLabel: pruned.quotaLabel ?? '',
+    quotaMeta: pruned.quotaMeta,
+  };
+}
+
+/**
+ * Project a raw session object's quota fields for browser broadcast without
+ * mutating the raw input (so persistence layers keep exact update intent).
+ * Returns the original reference unchanged when nothing expired.
+ */
+export function projectSessionQuotaForBroadcast<T extends Record<string, unknown>>(
+  session: T,
+  nowMs = Date.now(),
+): T {
+  const hasLabel = 'quotaLabel' in session;
+  const hasMeta = 'quotaMeta' in session;
+  if (!hasLabel && !hasMeta) return session;
+  const rawMeta = coerceProviderQuotaMeta(session.quotaMeta) ?? null;
+  const pruned = pruneExpiredSessionQuotaFields({
+    quotaLabel: typeof session.quotaLabel === 'string' ? session.quotaLabel : null,
+    quotaUsageLabel: typeof session.quotaUsageLabel === 'string' ? session.quotaUsageLabel : null,
+    quotaMeta: rawMeta,
+  }, nowMs);
+  if (!pruned.hadExpiredWindows) return session;
+  const next: Record<string, unknown> = { ...session };
+  if (pruned.allExpired) {
+    delete next.quotaLabel;
+    delete next.quotaMeta;
+  } else {
+    next.quotaLabel = pruned.quotaLabel;
+    next.quotaMeta = pruned.quotaMeta;
+  }
+  return next as T;
+}
+
+function getWindowResetForCycleComparison(
+  primary: ProviderQuotaWindow | null | undefined,
+  secondary: ProviderQuotaWindow | null | undefined,
+): { sevenDay: number | null; fiveHour: number | null; any: number | null } {
+  let sevenDay: number | null = null;
+  let fiveHour: number | null = null;
+  let any: number | null = null;
+  for (const w of [primary, secondary]) {
+    if (!w || typeof w.resetsAt !== 'number' || !Number.isFinite(w.resetsAt) || w.resetsAt <= 0) continue;
+    if (any === null || w.resetsAt > any) any = w.resetsAt;
+    if (typeof w.windowDurationMins === 'number' && Number.isFinite(w.windowDurationMins)) {
+      if (Math.abs(w.windowDurationMins - PROVIDER_QUOTA_WINDOW_MINS.SEVEN_DAY) <= PROVIDER_QUOTA_WINDOW_TOLERANCE_MINS) {
+        if (sevenDay === null || w.resetsAt > sevenDay) sevenDay = w.resetsAt;
+      } else if (Math.abs(w.windowDurationMins - PROVIDER_QUOTA_WINDOW_MINS.FIVE_HOUR) <= PROVIDER_QUOTA_WINDOW_TOLERANCE_MINS) {
+        if (fiveHour === null || w.resetsAt > fiveHour) fiveHour = w.resetsAt;
+      }
+    }
+  }
+  if (sevenDay === null && secondary && secondary.windowDurationMins === undefined && typeof secondary.resetsAt === 'number' && secondary.resetsAt > 0) {
+    sevenDay = secondary.resetsAt;
+  }
+  if (fiveHour === null && primary && primary.windowDurationMins === undefined && typeof primary.resetsAt === 'number' && primary.resetsAt > 0) {
+    fiveHour = primary.resetsAt;
+  }
+  return { sevenDay, fiveHour, any };
+}
+
+function isCycleStrictlyNewer(incomingReset: number | null, existingReset: number | null): boolean {
+  return incomingReset !== null
+    && existingReset !== null
+    && (incomingReset - existingReset) > PROVIDER_QUOTA_CYCLE_SEPARATION_SECS;
+}
+
+/**
+ * Decide whether a partially expired incoming snapshot (whose expired windows
+ * were already stripped) may replace an existing DB row's active quota windows.
+ *
+ * Allows replacement only when the existing row has no active structured windows
+ * OR when the incoming remaining active windows clearly belong to a strictly
+ * newer reset cycle (> 900s ahead). For grouped quotas (`agy-sdk`), every active
+ * existing group must still be present and strictly newer.
+ */
+export function shouldReplaceActiveQuotaWithPartialSnapshot(
+  existingRawMeta: unknown,
+  incomingMeta: ProviderQuotaMeta | null | undefined,
+  nowMs = Date.now(),
+): boolean {
+  const existingPruned = pruneExpiredProviderQuotaMeta(coerceProviderQuotaMeta(existingRawMeta), nowMs);
+  if (!existingPruned.meta) return true;
+  const incomingPruned = pruneExpiredProviderQuotaMeta(incomingMeta, nowMs);
+  if (!incomingPruned.meta) return false;
+
+  const existingGroups = existingPruned.meta.groups;
+  const incomingGroups = incomingPruned.meta.groups;
+  if ((existingGroups && existingGroups.length > 0) || (incomingGroups && incomingGroups.length > 0)) {
+    if (!existingGroups?.length || !incomingGroups?.length) return false;
+    const incomingById = new Map(incomingGroups.map((g) => [g.id, g]));
+    for (const eg of existingGroups) {
+      const ig = incomingById.get(eg.id);
+      if (!ig) return false;
+      const eCycle = getWindowResetForCycleComparison(eg.primary, eg.secondary);
+      const iCycle = getWindowResetForCycleComparison(ig.primary, ig.secondary);
+      const groupNewer = (eCycle.sevenDay !== null && iCycle.sevenDay !== null)
+        ? isCycleStrictlyNewer(iCycle.sevenDay, eCycle.sevenDay)
+        : (eCycle.fiveHour !== null && iCycle.fiveHour !== null)
+            ? isCycleStrictlyNewer(iCycle.fiveHour, eCycle.fiveHour)
+            : isCycleStrictlyNewer(iCycle.any, eCycle.any);
+      if (!groupNewer) return false;
+    }
+    return true;
+  }
+
+  const eCycle = getWindowResetForCycleComparison(existingPruned.meta.primary, existingPruned.meta.secondary);
+  const iCycle = getWindowResetForCycleComparison(incomingPruned.meta.primary, incomingPruned.meta.secondary);
+  if (eCycle.sevenDay !== null && iCycle.sevenDay !== null) {
+    return isCycleStrictlyNewer(iCycle.sevenDay, eCycle.sevenDay);
+  }
+  if (eCycle.sevenDay !== null && iCycle.sevenDay === null) return false;
+  if (eCycle.fiveHour !== null && iCycle.fiveHour !== null) {
+    return isCycleStrictlyNewer(iCycle.fiveHour, eCycle.fiveHour);
+  }
+  return isCycleStrictlyNewer(iCycle.any, eCycle.any);
+}
+
 /** Strip NUL bytes and unpaired UTF-16 surrogates, trim, and truncate on Unicode code-point boundaries. */
 export function sanitizePgSafeQuotaText(value: unknown, maxChars: number): string | undefined {
   if (typeof value !== 'string' || maxChars <= 0) return undefined;

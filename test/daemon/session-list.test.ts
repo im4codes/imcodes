@@ -1,7 +1,15 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { getTransportRuntimeMock, getCodexRuntimeConfigMock } = vi.hoisted(() => ({
+const { getTransportRuntimeMock, getCodexRuntimeConfigMock, peekClaudeUsageQuotaCachedMock } = vi.hoisted(() => ({
   getTransportRuntimeMock: vi.fn(() => undefined),
+  peekClaudeUsageQuotaCachedMock: vi.fn(() => null as null | {
+    quotaLabel: string;
+    quotaMeta: {
+      primary?: { usedPercent?: number; windowDurationMins?: number; resetsAt?: number };
+      secondary?: { usedPercent?: number; windowDurationMins?: number; resetsAt?: number };
+    };
+    fetchedAt: number;
+  }),
   getCodexRuntimeConfigMock: vi.fn(async () => ({
     planLabel: 'Pro',
     quotaLabel: '5h 11% 2h03m 4/6 14:40 · 7d 50% 1d04h 4/8 15:48',
@@ -28,6 +36,11 @@ vi.mock('../../src/agent/codex-runtime-config.js', () => ({
   getCodexRuntimeConfig: getCodexRuntimeConfigMock,
 }));
 
+vi.mock('../../src/agent/claude-usage-quota.js', () => ({
+  getClaudeUsageQuota: vi.fn(async () => null),
+  peekClaudeUsageQuotaCached: peekClaudeUsageQuotaCachedMock,
+}));
+
 vi.mock('../../src/agent/session-manager.js', () => ({
   getTransportRuntime: getTransportRuntimeMock,
 }));
@@ -37,6 +50,8 @@ describe('buildSessionList', () => {
     vi.resetModules();
     getTransportRuntimeMock.mockReset();
     getTransportRuntimeMock.mockReturnValue(undefined);
+    peekClaudeUsageQuotaCachedMock.mockReset();
+    peekClaudeUsageQuotaCachedMock.mockReturnValue(null);
     getCodexRuntimeConfigMock.mockReset();
     getCodexRuntimeConfigMock.mockResolvedValue({
       planLabel: 'Pro',
@@ -158,6 +173,39 @@ describe('buildSessionList', () => {
     expect(codexItem?.quotaMeta).toBeUndefined();
     expect(claudeItem?.quotaLabel).toBeUndefined();
     expect(claudeItem?.quotaMeta).toBeUndefined();
+  });
+
+  it('does not let an expired disk-restored Claude usage cache re-inject stale quota in session_list', async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    peekClaudeUsageQuotaCachedMock.mockReturnValue({
+      quotaLabel: '7d 99% 10/1 00:00',
+      quotaMeta: {
+        secondary: { usedPercent: 99, windowDurationMins: 10_080, resetsAt: nowSec - 120 },
+      },
+      fetchedAt: Date.now(),
+    });
+    const store = await import('../../src/store/session-store.js');
+    store.upsertSession({
+      name: 'deck_claude_cached_expired',
+      projectName: 'demo',
+      role: 'brain',
+      agentType: 'claude-code-sdk',
+      runtimeType: 'transport',
+      state: 'idle',
+      restarts: 0,
+      restartTimestamps: [],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      projectDir: '/tmp/demo',
+      quotaLabel: '7d 100% 10/1 00:00',
+      quotaMeta: { secondary: { usedPercent: 100, windowDurationMins: 10_080, resetsAt: nowSec - 300 } },
+    });
+
+    const { buildSessionList } = await import('../../src/daemon/session-list.js');
+    const sessions = await buildSessionList();
+    const item = sessions.find((s) => s.name === 'deck_claude_cached_expired');
+    expect(item?.quotaLabel).toBeUndefined();
+    expect(item?.quotaMeta).toBeUndefined();
   });
 
   it('projects persisted error reasons in session_list items', async () => {

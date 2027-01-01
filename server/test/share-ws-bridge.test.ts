@@ -723,6 +723,7 @@ describe('WsBridge share-scoped sockets', () => {
     member.sent.length = 0;
     shared.sent.length = 0;
     reconnectedParticipant.sent.length = 0;
+    const futureSessionReset = Math.floor(Date.now() / 1000) + 5 * 86_400;
     daemon.emit('message', JSON.stringify({
       type: 'session_list',
       sessions: [
@@ -750,7 +751,7 @@ describe('WsBridge share-scoped sockets', () => {
           },
           quotaLabel: '7d 55% 5d05h 9/26 18:39',
           quotaMeta: {
-            primary: { usedPercent: 55, windowDurationMins: 10_080, resetsAt: 1_790_419_157 },
+            primary: { usedPercent: 55, windowDurationMins: 10_080, resetsAt: futureSessionReset },
           },
           codexCreditsBalance: '99.00',
           effort: 'max',
@@ -785,7 +786,7 @@ describe('WsBridge share-scoped sockets', () => {
       },
       quotaLabel: '7d 55% 5d05h 9/26 18:39',
       quotaMeta: {
-        primary: { usedPercent: 55, windowDurationMins: 10_080, resetsAt: 1_790_419_157 },
+        primary: { usedPercent: 55, windowDurationMins: 10_080, resetsAt: futureSessionReset },
       },
     }]);
     expect((participantList?.sessions as Array<Record<string, unknown>>)[0]).not.toHaveProperty('codexCreditsBalance');
@@ -811,6 +812,7 @@ describe('WsBridge share-scoped sockets', () => {
       connectedAt: now,
       coveredSessionNames: ['deck_proj_brain', 'deck_sub_child'],
     };
+    const futureSessionReset = Math.floor(Date.now() / 1000) + 5 * 86_400;
     const filtered = filterShareDaemonMessage({
       type: 'subsession.created',
       id: 'child',
@@ -825,7 +827,7 @@ describe('WsBridge share-scoped sockets', () => {
       requestedModel: 'private-model',
       quotaLabel: '7d 55% 5d05h 9/26 18:39',
       quotaMeta: {
-        primary: { usedPercent: 55, windowDurationMins: 10_080, resetsAt: 1_790_419_157 },
+        primary: { usedPercent: 55, windowDurationMins: 10_080, resetsAt: futureSessionReset },
       },
       codexCreditsBalance: '99.00',
       supervisionHeartbeat: {
@@ -843,7 +845,7 @@ describe('WsBridge share-scoped sockets', () => {
       },
       quotaLabel: '7d 55% 5d05h 9/26 18:39',
       quotaMeta: {
-        primary: { usedPercent: 55, windowDurationMins: 10_080, resetsAt: 1_790_419_157 },
+        primary: { usedPercent: 55, windowDurationMins: 10_080, resetsAt: futureSessionReset },
       },
     });
     expect(filtered).not.toHaveProperty('transportConfig');
@@ -859,7 +861,7 @@ describe('WsBridge share-scoped sockets', () => {
       sessionType: 'codex-sdk',
       quotaLabel: '7d 55% 5d05h 9/26 18:39',
       quotaMeta: {
-        primary: { usedPercent: 55, windowDurationMins: 10_080, resetsAt: 1_790_419_157 },
+        primary: { usedPercent: 55, windowDurationMins: 10_080, resetsAt: futureSessionReset },
       },
     }, {
       ...state,

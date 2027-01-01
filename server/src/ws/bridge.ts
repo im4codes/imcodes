@@ -897,6 +897,7 @@ import {
 import { isVisibleSessionStatePayload } from '../../../shared/session-activity-types.js';
 import {
   coerceProviderQuotaMeta,
+  projectSessionQuotaForBroadcast,
   pruneExpiredSessionQuotaFields,
   sanitizeProviderQuotaText,
   type ProviderQuotaMeta,
@@ -1899,12 +1900,16 @@ interface ObservedSessionQuotaState {
   observedAt: number;
   observedSeq: number;
   staleAgentTypeToClear: string | null;
+  usageLabelOnly: boolean;
+  partialExpiredGuard: boolean;
 }
 
 interface RawSessionQuotaInput {
   key: string;
   agentType?: string | null;
   hasExplicitQuotaFields: boolean;
+  hasExplicitWindowFields?: boolean;
+  hasExplicitUsageLabelField?: boolean;
   rawQuotaLabel: unknown;
   rawQuotaUsageLabel: unknown;
   rawQuotaMeta: unknown;
@@ -1947,10 +1952,20 @@ function observeSessionQuotaInputs(
       // Never stamp NOW onto an expired snapshot or overwrite a fresher active DB row.
       continue;
     }
+    const hasWindowFields = input.hasExplicitWindowFields ?? input.hasExplicitQuotaFields;
+    const hasUsageLabelOnlyShape = Boolean(input.hasExplicitUsageLabelField && !hasWindowFields);
+    const usageLabelOnly = Boolean(
+      !agentTypeChanged
+      && (
+        (pruned?.allExpired && pruned.quotaUsageLabel)
+        || hasUsageLabelOnlyShape
+      ),
+    );
+    const partialExpiredGuard = Boolean(pruned && !pruned.allExpired && pruned.hadExpiredWindows && !agentTypeChanged);
     const quotaLabel = pruned ? pruned.quotaLabel : null;
     const quotaUsageLabel = pruned ? pruned.quotaUsageLabel : null;
     const quotaMeta = pruned ? pruned.quotaMeta : null;
-    const signature = `${quotaLabel ?? ''}|${quotaUsageLabel ?? ''}|${quotaMeta ? JSON.stringify(quotaMeta) : ''}`;
+    const signature = `${usageLabelOnly ? 'u:' : partialExpiredGuard ? 'p:' : ''}${quotaLabel ?? ''}|${quotaUsageLabel ?? ''}|${quotaMeta ? JSON.stringify(quotaMeta) : ''}`;
     const staleAgentTypeToClear = !trackOldProviderClear
       ? null
       : (agentTypeChanged
@@ -1995,6 +2010,8 @@ function observeSessionQuotaInputs(
         observedAt,
         observedSeq: nextSeq(),
         staleAgentTypeToClear,
+        usageLabelOnly,
+        partialExpiredGuard,
       });
     }
     dirtyKeys.push(input.key);
@@ -2037,9 +2054,13 @@ function collectPendingSessionQuotaWrites(
       quotaLabel: latest.quotaLabel,
       quotaUsageLabel: latest.quotaUsageLabel,
       quotaMeta: latest.quotaMeta,
-      quotaUpdatedAt: Math.max(latest.observedAt, (prevPersisted?.updatedAt ?? 0) + 1),
+      quotaUpdatedAt: latest.usageLabelOnly
+        ? (prevPersisted?.updatedAt ?? 0)
+        : Math.max(latest.observedAt, (prevPersisted?.updatedAt ?? 0) + 1),
       expectedAgentType: latest.agentType,
       expectedSwitchVersion: null,
+      usageLabelOnly: latest.usageLabelOnly,
+      partialExpiredGuard: latest.partialExpiredGuard,
       signature: latest.signature,
       observedSeq: latest.observedSeq,
       agentType: latest.agentType,
@@ -15347,10 +15368,11 @@ export class WsBridge {
       this.replaceActiveMainSessions(reconciledRawSessions);
       this.pruneMainSessionRecentText(reconciledRawSessions);
       this.persistMainSessionsQuotaFromList(reconciledRawSessions, priorAgentTypeSnapshot);
+        const broadcastNowMs = Date.now();
         const sessions = Array.isArray(reconciledRawSessions)
           ? reconciledRawSessions.map((rawSession) => {
               if (!rawSession || typeof rawSession !== 'object') return rawSession;
-              const session = rawSession as Record<string, unknown>;
+              const session = projectSessionQuotaForBroadcast(rawSession as Record<string, unknown>, broadcastNowMs);
               const name = typeof session.name === 'string' ? session.name : '';
               return {
                 ...session,
@@ -15861,6 +15883,8 @@ export class WsBridge {
           key: id,
           agentType: normalizeQuotaAgentType(item.sessionType) ?? fallbackType,
           hasExplicitQuotaFields: 'quotaLabel' in item || 'quotaUsageLabel' in item || 'quotaMeta' in item,
+          hasExplicitWindowFields: 'quotaLabel' in item || 'quotaMeta' in item,
+          hasExplicitUsageLabelField: 'quotaUsageLabel' in item,
           rawQuotaLabel: item.quotaLabel,
           rawQuotaUsageLabel: item.quotaUsageLabel,
           rawQuotaMeta: item.quotaMeta,
@@ -16720,6 +16744,7 @@ export class WsBridge {
     const runtimeType = typeof item.runtimeType === 'string'
       ? item.runtimeType
       : (agentType ? getSessionRuntimeType(agentType) : undefined);
+    const projectedIncognito = projectSessionQuotaForBroadcast(item);
     const payload: Record<string, unknown> = {
       type: 'subsession.created',
       id,
@@ -16750,9 +16775,9 @@ export class WsBridge {
       ...(item.codexCreditsHasCredits !== undefined ? { codexCreditsHasCredits: item.codexCreditsHasCredits } : {}),
       ...(item.codexCreditsUnlimited !== undefined ? { codexCreditsUnlimited: item.codexCreditsUnlimited } : {}),
       ...(item.planLabel !== undefined ? { planLabel: item.planLabel } : {}),
-      ...(item.quotaLabel !== undefined ? { quotaLabel: item.quotaLabel } : {}),
-      ...(item.quotaUsageLabel !== undefined ? { quotaUsageLabel: item.quotaUsageLabel } : {}),
-      ...(item.quotaMeta !== undefined ? { quotaMeta: item.quotaMeta } : {}),
+      ...(projectedIncognito.quotaLabel !== undefined ? { quotaLabel: projectedIncognito.quotaLabel } : {}),
+      ...(projectedIncognito.quotaUsageLabel !== undefined ? { quotaUsageLabel: projectedIncognito.quotaUsageLabel } : {}),
+      ...(projectedIncognito.quotaMeta !== undefined ? { quotaMeta: projectedIncognito.quotaMeta } : {}),
       ...(item.effort !== undefined ? { effort: item.effort } : {}),
       ...(item.transportConfig !== undefined ? { transportConfig: item.transportConfig } : {}),
       incognito: true,
@@ -17039,6 +17064,8 @@ export class WsBridge {
         key: name,
         agentType: confirmedAgentType,
         hasExplicitQuotaFields: 'quotaLabel' in row || 'quotaUsageLabel' in row || 'quotaMeta' in row,
+        hasExplicitWindowFields: 'quotaLabel' in row || 'quotaMeta' in row,
+        hasExplicitUsageLabelField: 'quotaUsageLabel' in row,
         rawQuotaLabel: row.quotaLabel,
         rawQuotaUsageLabel: row.quotaUsageLabel,
         rawQuotaMeta: row.quotaMeta,
@@ -17104,6 +17131,7 @@ export class WsBridge {
         const committedWatermarks = new Map<string, number>();
         const committed = await updateSessionsQuotaBatch(db, this.serverId, toPersist, committedWatermarks);
         for (const item of toPersist) {
+          if (item.usageLabelOnly) continue;
           if (committed === null || committed.has(item.key)) {
             this.persistedMainSessionQuota.set(item.key, {
               signature: item.signature,
@@ -17168,6 +17196,7 @@ export class WsBridge {
     const committedWatermarks = new Map<string, number>();
     const committed = await updateSubSessionsQuotaBatch(db, this.serverId, sqlItems, committedWatermarks);
     for (const item of sqlItems) {
+      if (item.usageLabelOnly) continue;
       if (committed === null || committed.has(item.key)) {
         const fallbackUpdatedAt = item.expectedSwitchVersion != null
           ? Math.max(item.quotaUpdatedAt, item.expectedSwitchVersion + 1)

@@ -16,7 +16,10 @@ import type {
 } from '../../../shared/tab-sharing.js';
 import { EXECUTION_CLONE_KIND } from '../../../shared/execution-clone.js';
 import { MACHINE_PRESENCE_STALENESS_MS, NODE_ROLE, type NodeRole } from '../../../shared/remote-exec.js';
-import type { ProviderQuotaMeta } from '../../../shared/provider-quota.js';
+import {
+  shouldReplaceActiveQuotaWithPartialSnapshot,
+  type ProviderQuotaMeta,
+} from '../../../shared/provider-quota.js';
 import { deleteTokenUsageFactsForServer, deleteTokenUsageFactsForUser } from './token-usage-queries.js';
 import { preserveWorkReportServerNamesTx } from '../work-reports/server-counts.js';
 import { insertControlledServerWithNodeId } from '../services/controlled-node-identity.js';
@@ -2666,6 +2669,39 @@ export interface SessionQuotaPersistItem {
   quotaUpdatedAt: number;
   expectedAgentType?: string | null;
   expectedSwitchVersion?: number | null;
+  usageLabelOnly?: boolean;
+  partialExpiredGuard?: boolean;
+}
+
+async function updateEntityQuotaUsageLabelOnlyBatch(
+  db: Database,
+  table: 'sessions' | 'sub_sessions',
+  serverId: string,
+  items: readonly SessionQuotaPersistItem[],
+): Promise<void> {
+  if (items.length === 0) return;
+  const keyCol = table === 'sessions' ? 'name' : 'id';
+  const agentCol = table === 'sessions' ? 'agent_type' : 'type';
+  const params: unknown[] = [serverId];
+  const tuples: string[] = [];
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i]!;
+    const base = 1 + i * 3;
+    tuples.push(`($${base + 1}::text, $${base + 2}::text, $${base + 3}::text)`);
+    params.push(item.key, item.quotaUsageLabel, item.expectedAgentType ?? null);
+  }
+  const sql = `UPDATE ${table} AS t
+     SET quota_usage_label = v.quota_usage_label
+    FROM (VALUES ${tuples.join(', ')}) AS v(entity_key, quota_usage_label, expected_agent_type)
+   WHERE t.server_id = $1
+     AND t.${keyCol} = v.entity_key
+     AND (v.expected_agent_type IS NULL OR t.${agentCol} = v.expected_agent_type)
+     AND t.quota_usage_label IS DISTINCT FROM v.quota_usage_label`;
+  if (typeof db.query === 'function') {
+    await db.query(sql, params);
+  } else {
+    await db.execute(sql, params);
+  }
 }
 
 async function updateEntityQuotaBatch(
@@ -2681,11 +2717,64 @@ async function updateEntityQuotaBatch(
     if (!entry.key) continue;
     deduped.set(entry.key, entry);
   }
-  const items = [...deduped.values()];
-  if (items.length === 0) return new Set();
+  const allItems = [...deduped.values()];
+  if (allItems.length === 0) return new Set();
 
   const keyCol = table === 'sessions' ? 'name' : 'id';
   const agentCol = table === 'sessions' ? 'agent_type' : 'type';
+  const usageLabelOnlyItems: SessionQuotaPersistItem[] = [];
+  const partialItems: SessionQuotaPersistItem[] = [];
+  const items: SessionQuotaPersistItem[] = [];
+
+  for (const item of allItems) {
+    if (item.usageLabelOnly) {
+      usageLabelOnlyItems.push(item);
+    } else if (item.partialExpiredGuard) {
+      partialItems.push(item);
+    } else {
+      items.push(item);
+    }
+  }
+
+  // Guard partially expired mixed snapshots: only replace an existing active DB
+  // window when the DB has no active windows or the remaining incoming cycle is
+  // strictly newer (> 900s ahead). Otherwise preserve the DB window & timestamp
+  // and update only quota_usage_label if present and changed.
+  if (partialItems.length > 0 && typeof db.query === 'function') {
+    const placeholders = partialItems.map((_, idx) => `$${idx + 2}`).join(', ');
+    const existingRows = await db.query<{
+      entity_key?: unknown;
+      quota_meta?: unknown;
+      quota_usage_label?: unknown;
+    }>(
+      `SELECT ${keyCol} AS entity_key, quota_meta, quota_usage_label FROM ${table} WHERE server_id = $1 AND ${keyCol} IN (${placeholders})`,
+      [serverId, ...partialItems.map((i) => i.key)],
+    );
+    const existingByKey = new Map<string, { quota_meta?: unknown; quota_usage_label?: unknown }>();
+    for (const row of existingRows) {
+      if (typeof row?.entity_key === 'string') existingByKey.set(row.entity_key, row);
+    }
+    for (const item of partialItems) {
+      const existing = existingByKey.get(item.key);
+      if (!existing || shouldReplaceActiveQuotaWithPartialSnapshot(existing.quota_meta, item.quotaMeta)) {
+        items.push(item);
+      } else if (item.quotaUsageLabel !== null && item.quotaUsageLabel !== (existing.quota_usage_label ?? null)) {
+        usageLabelOnlyItems.push({ ...item, usageLabelOnly: true });
+      }
+    }
+  } else if (partialItems.length > 0) {
+    // Fallback when only execute() is available: never let partial-expired frames
+    // overwrite active windows blindly; preserve window fields and update usage label only.
+    for (const item of partialItems) {
+      if (item.quotaUsageLabel !== null) usageLabelOnlyItems.push({ ...item, usageLabelOnly: true });
+    }
+  }
+
+  if (usageLabelOnlyItems.length > 0) {
+    await updateEntityQuotaUsageLabelOnlyBatch(db, table, serverId, usageLabelOnlyItems);
+  }
+  if (items.length === 0) return new Set();
+
   const params: unknown[] = [serverId];
   const tuples: string[] = [];
   for (let i = 0; i < items.length; i += 1) {

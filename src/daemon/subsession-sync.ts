@@ -24,7 +24,10 @@ import {
 import { isIncognitoSession } from '../../shared/session-incognito-types.js';
 import { isIncognitoSessionName } from '../../shared/session-incognito-context.js';
 import { peekSessionLabelVersion } from './session-rename.js';
-import { pruneExpiredSessionQuotaFields } from '../../shared/provider-quota.js';
+import {
+  pruneExpiredSessionQuotaFields,
+  pruneLiveQuotaCandidate,
+} from '../../shared/provider-quota.js';
 
 /**
  * Runtime-identity fields that MUST NOT replicate to Postgres for an execution
@@ -286,7 +289,28 @@ export async function buildSubSessionSyncPayload(
     quotaUsageLabel: freshDisplay.quotaUsageLabel ?? r.quotaUsageLabel ?? null,
     quotaMeta: freshDisplay.quotaMeta ?? r.quotaMeta ?? null,
   }, nowMs);
-  const liveQuota = usageQuota ?? agyUsageQuota ?? grokUsageQuota ?? museUsageQuota ?? null;
+  const liveQuota = pruneLiveQuotaCandidate(
+    usageQuota ?? agyUsageQuota ?? grokUsageQuota ?? museUsageQuota ?? null,
+    nowMs,
+  );
+  // When local persisted windows expired and no active live window replaced them,
+  // omit quotaLabel/quotaMeta instead of sending null so the server never mistakes
+  // local expiry for an explicit clear.
+  const quotaFields = liveQuota
+    ? {
+        quotaLabel: liveQuota.quotaLabel,
+        quotaUsageLabel: fallbackQuota.quotaUsageLabel,
+        quotaMeta: liveQuota.quotaMeta,
+      }
+    : fallbackQuota.allExpired
+      ? {
+          ...(fallbackQuota.quotaUsageLabel !== null ? { quotaUsageLabel: fallbackQuota.quotaUsageLabel } : {}),
+        }
+      : {
+          quotaLabel: fallbackQuota.quotaLabel,
+          quotaUsageLabel: fallbackQuota.quotaUsageLabel,
+          quotaMeta: fallbackQuota.quotaMeta,
+        };
 
   return {
     type: 'subsession.sync',
@@ -336,9 +360,7 @@ export async function buildSubSessionSyncPayload(
     codexAvailableModels: freshDisplay.codexAvailableModels ?? r.codexAvailableModels ?? null,
     modelDisplay: freshDisplay.modelDisplay ?? r.modelDisplay ?? null,
     planLabel: freshDisplay.planLabel ?? r.planLabel ?? null,
-    quotaLabel: liveQuota?.quotaLabel ?? fallbackQuota.quotaLabel,
-    quotaUsageLabel: fallbackQuota.quotaUsageLabel,
-    quotaMeta: liveQuota?.quotaMeta ?? fallbackQuota.quotaMeta,
+    ...quotaFields,
     codexCreditsBalance: freshDisplay.codexCreditsBalance ?? r.codexCreditsBalance ?? null,
     codexCreditsHasCredits: freshDisplay.codexCreditsHasCredits ?? r.codexCreditsHasCredits ?? null,
     codexCreditsUnlimited: freshDisplay.codexCreditsUnlimited ?? r.codexCreditsUnlimited ?? null,

@@ -354,6 +354,20 @@ function makeCollabTestEnv() {
         const ids = new Set((params[0] as string[]) ?? []);
         return sessions.filter((s) => ids.has(s.server_id)) as T[];
       }
+      if (sql.startsWith('SELECT name AS entity_key, quota_meta, quota_usage_label FROM sessions WHERE server_id = $1 AND name IN (')) {
+        const serverId = String(params[0]);
+        const keys = new Set(params.slice(1).map(String));
+        return sessions
+          .filter((s) => s.server_id === serverId && keys.has(s.name))
+          .map((s) => ({ entity_key: s.name, quota_meta: s.quota_meta ?? null, quota_usage_label: s.quota_usage_label ?? null })) as T[];
+      }
+      if (sql.startsWith('SELECT id AS entity_key, quota_meta, quota_usage_label FROM sub_sessions WHERE server_id = $1 AND id IN (')) {
+        const serverId = String(params[0]);
+        const keys = new Set(params.slice(1).map(String));
+        return subSessions
+          .filter((s) => s.server_id === serverId && keys.has(s.id))
+          .map((s) => ({ entity_key: s.id, quota_meta: s.quota_meta ?? null, quota_usage_label: s.quota_usage_label ?? null })) as T[];
+      }
       if (sql.includes('FROM sessions') && sql.includes('WHERE server_id = $1')) {
         const [serverId] = params as [string];
         return sessions
@@ -364,6 +378,32 @@ function makeCollabTestEnv() {
         const [serverId] = params as [string];
         return subSessions
           .filter((s) => s.server_id === serverId && s.closed_at == null && typeof s.type === 'string' && s.type.length > 0) as T[];
+      }
+      if (sql.startsWith('UPDATE sessions AS t') && sql.includes('SET quota_usage_label = v.quota_usage_label')) {
+        const serverId = String(params[0]);
+        for (let i = 1; i < params.length; i += 3) {
+          const key = String(params[i]);
+          const qUsage = params[i + 1] as string | null;
+          const expectedAgentType = params[i + 2] as string | null;
+          const row = sessions.find((s) => s.server_id === serverId && s.name === key);
+          if (row && (expectedAgentType == null || row.agent_type === expectedAgentType) && (row.quota_usage_label ?? null) !== qUsage) {
+            row.quota_usage_label = qUsage;
+          }
+        }
+        return [] as T[];
+      }
+      if (sql.startsWith('UPDATE sub_sessions AS t') && sql.includes('SET quota_usage_label = v.quota_usage_label')) {
+        const serverId = String(params[0]);
+        for (let i = 1; i < params.length; i += 3) {
+          const key = String(params[i]);
+          const qUsage = params[i + 1] as string | null;
+          const expectedAgentType = params[i + 2] as string | null;
+          const row = subSessions.find((s) => s.server_id === serverId && s.id === key);
+          if (row && (expectedAgentType == null || row.type === expectedAgentType) && (row.quota_usage_label ?? null) !== qUsage) {
+            row.quota_usage_label = qUsage;
+          }
+        }
+        return [] as T[];
       }
       if (sql.startsWith('UPDATE sessions AS t') && sql.includes('RETURNING t.name AS entity_key')) {
         const serverId = String(params[0]);
@@ -2926,6 +2966,134 @@ describe('cross-server collaboration routes and guards', () => {
         sevenDayResetsAt: activeReset,
       }),
     ]);
+
+    // Round 2 P0 #1/#2 regressions:
+    // (a) older daemon sends all-expired window + non-null quotaUsageLabel -> updates ONLY quota_usage_label
+    // (b) older daemon sends expired 5h + older active 7d 28% -> preserves DB's active 7d 33% & timestamp
+    // (c) new daemon omits expired quotaLabel/quotaMeta on subsession.sync -> preserves DB's active 7d 33%
+    // (d) older daemon session_list broadcast strips expired main-session quota for browsers
+    // (e) explicit clear (null/null/null without expired windows) still clears DB row
+    ctx.subSessions.push({
+      id: 'sub-keep-33',
+      server_id: 'srv-stale',
+      name: 'deck_sub_sub-keep-33',
+      type: 'codex-sdk',
+      parent_session: 'deck_stale_active',
+      closed_at: null,
+      quota_label: '7d 33%',
+      quota_usage_label: '1/5',
+      quota_meta: { primary: { usedPercent: 33, windowDurationMins: 10_080, resetsAt: activeReset } },
+      quota_updated_at: now - 5_000,
+    });
+    const browserSent: Array<Record<string, unknown>> = [];
+    const mockBrowser = Object.assign(new EventEmitter(), {
+      readyState: 1,
+      send: (raw: string) => { browserSent.push(JSON.parse(raw)); },
+      close: () => {},
+      terminate: () => {},
+    });
+    const conn2 = await attachMockDaemonBridge(ctx, 'srv-stale', tok);
+    WsBridge.get('srv-stale').handleBrowserConnection(mockBrowser as never, 'owner-user', ctx.db, ctx.env);
+
+    conn2.emitRaw({
+      type: 'session_list',
+      sessions: [
+        {
+          name: 'deck_stale_active',
+          state: 'idle',
+          project: 'imcodes',
+          agentType: 'codex-sdk',
+          quotaLabel: '7d 100% 11/20 21:54',
+          quotaUsageLabel: '4/5',
+          quotaMeta: { primary: { usedPercent: 100, windowDurationMins: 10_080, resetsAt: expiredReset } },
+        },
+        {
+          name: 'deck_stale_expired_db',
+          state: 'idle',
+          project: 'imcodes',
+          agentType: 'claude-code-sdk',
+          quotaLabel: '5h 90% 0m · 7d 28% 2d00h',
+          quotaMeta: {
+            primary: { usedPercent: 90, windowDurationMins: 300, resetsAt: expiredReset },
+            secondary: { usedPercent: 28, windowDurationMins: 10_080, resetsAt: nowSec + 2 * 86_400 },
+          },
+        },
+      ],
+    });
+    conn2.emitRaw({
+      type: 'subsession.sync',
+      id: 'sub-keep-33',
+      sessionType: 'codex-sdk',
+      parentSession: 'deck_stale_active',
+      cwd: '/home/k/codedeck',
+      // Omitted quotaLabel/quotaMeta (new daemon expired-omission semantics)
+      quotaUsageLabel: '4/5',
+    });
+    await new Promise((r) => setTimeout(r, 60));
+
+    // (a) Active main session kept 7d 33% & timestamp, updated only quota_usage_label -> '4/5'
+    const activeAfterUsageOnly = ctx.sessions.find((s) => s.name === 'deck_stale_active');
+    expect(activeAfterUsageOnly?.quota_label).toBe('7d 33%');
+    expect(activeAfterUsageOnly?.quota_meta).toEqual({ primary: { usedPercent: 33, windowDurationMins: 10_080, resetsAt: activeReset } });
+    expect(activeAfterUsageOnly?.quota_updated_at).toBe(now - 5_000);
+    expect(activeAfterUsageOnly?.quota_usage_label).toBe('4/5');
+
+    // (b) Partial-expired mixed frame sent against active DB window MUST NOT downgrade 7d 33% to 28%
+    conn2.emitRaw({
+      type: 'session_list',
+      sessions: [
+        {
+          name: 'deck_stale_active',
+          state: 'idle',
+          project: 'imcodes',
+          agentType: 'codex-sdk',
+          quotaLabel: '5h 90% 0m · 7d 28% 2d00h',
+          quotaMeta: {
+            primary: { usedPercent: 90, windowDurationMins: 300, resetsAt: expiredReset },
+            secondary: { usedPercent: 28, windowDurationMins: 10_080, resetsAt: nowSec + 2 * 86_400 },
+          },
+        },
+      ],
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    const activeAfterPartial = ctx.sessions.find((s) => s.name === 'deck_stale_active');
+    expect(activeAfterPartial?.quota_label).toBe('7d 33%');
+    expect(activeAfterPartial?.quota_updated_at).toBe(now - 5_000);
+
+    // (c) New daemon omitted quotaLabel/quotaMeta on subsession.sync -> DB active 7d 33% preserved, usage label updated
+    const subAfterOmit = ctx.subSessions.find((s) => s.id === 'sub-keep-33');
+    expect(subAfterOmit?.quota_label).toBe('7d 33%');
+    expect(subAfterOmit?.quota_updated_at).toBe(now - 5_000);
+    expect(subAfterOmit?.quota_usage_label).toBe('4/5');
+
+    // (d) Browser session_list broadcast strips expired main-session quotaLabel/quotaMeta
+    const listBroadcast = browserSent.find((m) => m.type === 'session_list') as { sessions?: Array<Record<string, unknown>> } | undefined;
+    const broadcastedActive = listBroadcast?.sessions?.find((s) => s.name === 'deck_stale_active');
+    expect(broadcastedActive).toBeDefined();
+    expect(broadcastedActive).not.toHaveProperty('quotaLabel');
+    expect(broadcastedActive).not.toHaveProperty('quotaMeta');
+    expect(broadcastedActive?.quotaUsageLabel).toBe('4/5');
+    const broadcastedPartial = listBroadcast?.sessions?.find((s) => s.name === 'deck_stale_expired_db');
+    expect(String(broadcastedPartial?.quotaLabel ?? '')).not.toContain('5h');
+    expect(String(broadcastedPartial?.quotaLabel ?? '')).toContain('7d 28%');
+
+    // (e) Explicit clear (null/null/null without expired windows) still clears DB row cleanly
+    conn2.emitRaw({
+      type: 'subsession.sync',
+      id: 'sub-keep-33',
+      sessionType: 'codex-sdk',
+      parentSession: 'deck_stale_active',
+      cwd: '/home/k/codedeck',
+      quotaLabel: null,
+      quotaUsageLabel: null,
+      quotaMeta: null,
+    });
+    await vi.waitFor(() => {
+      const cleared = ctx.subSessions.find((s) => s.id === 'sub-keep-33');
+      expect(cleared?.quota_label).toBeNull();
+      expect(cleared?.quota_usage_label).toBeNull();
+      expect(cleared?.quota_meta).toBeNull();
+    });
   });
 
   it('prevents A->B->A fast queue drop, preserves omitted quota fields, executes cold explicit clear once, clears on provider switch, and isolates subsession quota failures', async () => {

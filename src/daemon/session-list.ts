@@ -17,6 +17,7 @@ import { getMuseUsageQuota, peekMuseUsageQuotaCached } from '../agent/muse-usage
 import {
   providerQuotaMetaEquals,
   pruneExpiredSessionQuotaFields,
+  pruneLiveQuotaCandidate,
 } from '../../shared/provider-quota.js';
 import { QWEN_AUTH_TYPES } from '../../shared/qwen-auth.js';
 import { getTransportRuntime } from '../agent/session-manager.js';
@@ -355,6 +356,10 @@ export async function buildSessionList(): Promise<SessionListItem[]> {
   }
 
   const nowMs = Date.now();
+  const prunedClaudeUsageQuota = pruneLiveQuotaCandidate(claudeUsageQuota, nowMs);
+  const prunedAgyUsageQuota = pruneLiveQuotaCandidate(agyUsageQuota, nowMs);
+  const prunedGrokUsageQuota = pruneLiveQuotaCandidate(grokUsageQuota, nowMs);
+  const prunedMuseUsageQuota = pruneLiveQuotaCandidate(museUsageQuota, nowMs);
   return sessions.map((s) => {
     if (s.agentType === CLAUDE_CODE_CLI_SDK_AGENT_TYPE) {
       const hydrated: Partial<SessionRecord> = { permissionLabel: getPermissionLabel(s.agentType) };
@@ -372,14 +377,14 @@ export async function buildSessionList(): Promise<SessionListItem[]> {
       // Override with the proactive /api/oauth/usage quota when available
       // (display-only; the rate_limit_event quota on the record stays the
       // fallback when B is unreachable, e.g. a headless macOS Keychain).
-      const quotaOverride = claudeUsageQuota
-        ? { quotaLabel: claudeUsageQuota.quotaLabel, quotaMeta: claudeUsageQuota.quotaMeta }
+      const quotaOverride = prunedClaudeUsageQuota
+        ? { quotaLabel: prunedClaudeUsageQuota.quotaLabel, quotaMeta: prunedClaudeUsageQuota.quotaMeta }
         : {};
-      return { ...baseItem(s), ...hydrated, ...quotaOverride };
+      return { ...baseItem(s, nowMs), ...hydrated, ...quotaOverride };
     }
     if (s.agentType === 'agy-sdk') {
-      const quotaOverride = agyUsageQuota
-        ? { quotaLabel: agyUsageQuota.quotaLabel, quotaMeta: agyUsageQuota.quotaMeta }
+      const quotaOverride = prunedAgyUsageQuota
+        ? { quotaLabel: prunedAgyUsageQuota.quotaLabel, quotaMeta: prunedAgyUsageQuota.quotaMeta }
         : {};
       const hydrated: Partial<SessionRecord> = {
         permissionLabel: getPermissionLabel(s.agentType),
@@ -387,7 +392,7 @@ export async function buildSessionList(): Promise<SessionListItem[]> {
       };
       if (
         hydrated.permissionLabel !== s.permissionLabel
-        || (agyUsageQuota && (
+        || (prunedAgyUsageQuota && (
           hydrated.quotaLabel !== s.quotaLabel
           || !providerQuotaMetaEquals(hydrated.quotaMeta, s.quotaMeta)
         ))
@@ -440,8 +445,8 @@ export async function buildSessionList(): Promise<SessionListItem[]> {
       return { ...baseItem(s, nowMs), ...hydrated };
     }
     if (s.agentType === 'grok-sdk') {
-      const quotaOverride = grokUsageQuota
-        ? { quotaLabel: grokUsageQuota.quotaLabel, quotaMeta: grokUsageQuota.quotaMeta }
+      const quotaOverride = prunedGrokUsageQuota
+        ? { quotaLabel: prunedGrokUsageQuota.quotaLabel, quotaMeta: prunedGrokUsageQuota.quotaMeta }
         : {};
       const hydrated: Partial<SessionRecord> = {
         ...(grokSdkRuntime?.planLabel ? { planLabel: grokSdkRuntime.planLabel } : {}),
@@ -457,8 +462,8 @@ export async function buildSessionList(): Promise<SessionListItem[]> {
       return { ...baseItem(s, nowMs), ...hydrated };
     }
     if (s.agentType === 'muse-code-sdk') {
-      const quotaOverride = museUsageQuota
-        ? { quotaLabel: museUsageQuota.quotaLabel, quotaMeta: museUsageQuota.quotaMeta }
+      const quotaOverride = prunedMuseUsageQuota
+        ? { quotaLabel: prunedMuseUsageQuota.quotaLabel, quotaMeta: prunedMuseUsageQuota.quotaMeta }
         : {};
       const hydrated: Partial<SessionRecord> = {
         ...quotaOverride,
@@ -471,7 +476,7 @@ export async function buildSessionList(): Promise<SessionListItem[]> {
       }
       return { ...baseItem(s, nowMs), ...hydrated };
     }
-    if (s.agentType !== 'qwen') return baseItem(s);
+    if (s.agentType !== 'qwen') return baseItem(s, nowMs);
 
     // Preset-backed qwen sessions run `qwen --auth-type anthropic` against a
     // user-provided API key. The user-level `~/.qwen/settings.json` tier

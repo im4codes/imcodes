@@ -126,7 +126,7 @@ describe('subsession-sync transport queue projection', () => {
     });
   });
 
-  it('prunes expired persisted quotaMeta and quotaLabel during subsession.sync while preserving quotaUsageLabel', async () => {
+  it('omits expired persisted quotaMeta and quotaLabel during subsession.sync while preserving quotaUsageLabel', async () => {
     const expiredReset = Math.floor(Date.now() / 1000) - 86_400 * 30;
     upsertSession({
       name: 'deck_sub_expiredquota',
@@ -150,9 +150,49 @@ describe('subsession-sync transport queue projection', () => {
     });
 
     const payload = await buildSubSessionSyncPayload('expiredquota');
-    expect(payload?.quotaLabel).toBeNull();
-    expect(payload?.quotaMeta).toBeNull();
+    expect(payload).not.toHaveProperty('quotaLabel');
+    expect(payload).not.toHaveProperty('quotaMeta');
     expect(payload?.quotaUsageLabel).toBe('4/5');
+  });
+
+  it('does not let an expired disk-restored live quota cache override active or omitted fields in subsession.sync', async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    upsertSession({
+      name: 'deck_sub_claudeexpiredcache',
+      projectName: 'demo',
+      role: 'w1',
+      agentType: 'claude-code-sdk',
+      runtimeType: 'transport',
+      providerId: 'claude-code-sdk',
+      providerSessionId: 'provider-sub-claude',
+      parentSession: 'deck_demo_brain',
+      state: 'idle',
+      restarts: 0,
+      restartTimestamps: [],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      quotaLabel: '7d 33% 5d00h',
+      quotaMeta: {
+        secondary: { windowDurationMins: 10_080, usedPercent: 33, resetsAt: nowSec + 5 * 86_400 },
+      },
+    });
+
+    const payload = await buildSubSessionSyncPayload('claudeexpiredcache', undefined, {
+      sharedCache: {
+        claudeUsageQuotaChecked: true,
+        claudeUsageQuota: {
+          quotaLabel: '7d 99% 10/1 00:00',
+          quotaMeta: {
+            secondary: { windowDurationMins: 10_080, usedPercent: 99, resetsAt: nowSec - 60 },
+          },
+          fetchedAt: Date.now(),
+        },
+      },
+    });
+    expect(payload?.quotaLabel).toBe('7d 33% 5d00h');
+    expect(payload?.quotaMeta).toEqual({
+      secondary: { windowDurationMins: 10_080, usedPercent: 33, resetsAt: nowSec + 5 * 86_400 },
+    });
   });
 
   it('batches handleWebCommand subsession.rebuild_all when supportsSyncBatch is true and falls back cleanly when omitted', async () => {
