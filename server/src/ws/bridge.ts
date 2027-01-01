@@ -4322,6 +4322,9 @@ export class WsBridge {
   private providerStatus = new Map<string, boolean>();
   /** Cached advanced P2P capabilities for the current authenticated daemon socket. */
   private daemonP2pWorkflowCapabilities: DaemonP2pWorkflowCapabilities | null = null;
+  private lastPersistedFullCapsGeneration = -1;
+  private lastPersistedFullCapsJson: string | null = null;
+  private fullCapsPersistQueue: Promise<void> = Promise.resolve();
   private pendingPreAuthDaemonHello: {
     ws: WebSocket;
     generation: number;
@@ -16453,7 +16456,6 @@ export class WsBridge {
       return;
     }
     const hadCollabParticipantInbound = existing?.capabilities.includes(COLLAB_PARTICIPANT_INBOUND_CAPABILITY_V1) ?? false;
-    const hadLiveControlP2p = existing?.capabilities.includes(LIVE_CONTROL_P2P_CAPABILITY) ?? false;
     const sortedCapabilities = [...new Set(capabilities)].sort();
     const timelineProtocolRevision = sortedCapabilities.includes(TIMELINE_PROTOCOL_CAPABILITY)
       && typeof msg.timelineProtocolRevision === 'number'
@@ -16491,7 +16493,9 @@ export class WsBridge {
       });
     }
     // Persist remote desktop / local-consent / live-control P2P capabilities for
-    // FULL nodes so DB-only and cross-pod lookups see them accurately.
+    // FULL nodes on every connection's first valid hello (including empty [])
+    // and whenever the filtered snapshot changes, serialized in order so a
+    // downgraded/no-P2P reconnect never leaves stale capabilities in DB.
     if (this.db && this.daemonNodeRole === NODE_ROLE.FULL) {
       const rdCaps = sortedCapabilities.filter(
         (cap) => cap === REMOTE_DESKTOP_CAPABILITY
@@ -16500,18 +16504,36 @@ export class WsBridge {
           || cap.startsWith('remote.desktop.')
           || cap.startsWith('remote_desktop.'),
       );
-      if (rdCaps.length > 0 || hadLiveControlP2p) {
-        void this.db.execute(
-          'UPDATE servers SET controlled_capabilities = $2 WHERE id = $1',
-          [this.serverId, JSON.stringify(rdCaps)],
-        ).then(() => {
-          if (!this.db || resolveRemoteDesktopSessionProfile(rdCaps) === null) return;
-          return provisionCanonicalHostIdentityForServer({
-            db: this.db,
-            serverId: this.serverId,
-            now: Date.now(),
-          });
-        }).catch(() => {});
+      const capsJson = JSON.stringify(rdCaps);
+      const writeGen = this.daemonGeneration;
+      const writeEpoch = helloEpoch;
+      const needsSync = this.lastPersistedFullCapsGeneration !== writeGen
+        || this.lastPersistedFullCapsJson !== capsJson;
+      if (needsSync) {
+        this.lastPersistedFullCapsGeneration = writeGen;
+        this.lastPersistedFullCapsJson = capsJson;
+        const db = this.db;
+        this.fullCapsPersistQueue = this.fullCapsPersistQueue
+          .then(async () => {
+            if (
+              this.daemonNodeRole !== NODE_ROLE.FULL
+              || this.daemonGeneration !== writeGen
+              || (this.daemonP2pWorkflowCapabilities?.helloEpoch ?? -1) > writeEpoch
+            ) {
+              return;
+            }
+            await db.execute(
+              'UPDATE servers SET controlled_capabilities = $2 WHERE id = $1',
+              [this.serverId, capsJson],
+            );
+            if (resolveRemoteDesktopSessionProfile(rdCaps) === null) return;
+            await provisionCanonicalHostIdentityForServer({
+              db,
+              serverId: this.serverId,
+              now: Date.now(),
+            });
+          })
+          .catch(() => {});
       }
     }
     if (this.daemonClaimState === SERVER_CLAIM_STATE.UNCLAIMED) {

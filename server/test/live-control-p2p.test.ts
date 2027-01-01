@@ -14,6 +14,7 @@ import {
   type SignalingSocketLike,
 } from '../src/ws/live-control-p2p-router.js';
 import { createLiveControlRoutes } from '../src/routes/live-control.js';
+import { WsBridge } from '../src/ws/bridge.js';
 
 const mockResolveAuth = vi.fn();
 vi.mock('../src/security/authorization.js', () => ({
@@ -460,5 +461,81 @@ describe('live-control P2P signaling routes and router', () => {
     expect(ws.sent.at(-1)).toMatchObject({ type: LIVE_CONTROL_P2P_MSG.ERROR, code: LIVE_CONTROL_P2P_ERROR.INVALID_REQUEST });
     expect(ws.readyState).toBe(3);
     expect(sentToHost).toHaveLength(0);
+  });
+
+  it('overwrites stale FULL daemon P2P capability in DB on downgraded reconnect hello', async () => {
+    const dbState = new Map<string, string>();
+    const mockDb = {
+      execute: vi.fn(async (sql: string, params: unknown[] = []) => {
+        if (sql.includes('UPDATE servers SET controlled_capabilities')) {
+          dbState.set(String(params[0]), String(params[1]));
+        }
+        return { rowCount: 1 };
+      }),
+      query: vi.fn(async (sql: string, params: unknown[] = []) => {
+        if (sql.includes('WHERE user_id = $1 AND revoked_at IS NULL')) {
+          const stored = dbState.get('srv-full-downgrade');
+          return [{
+            id: 'srv-full-downgrade',
+            user_id: String(params[0]),
+            node_id: null,
+            display_name: 'full-host',
+            ref_name: null,
+            os: 'linux',
+            node_role: 'full',
+            status: 'online',
+            last_heartbeat_at: Date.now(),
+            exec_enabled: true,
+            revoked_at: null,
+            controlled_capabilities: stored ? JSON.parse(stored) : [],
+          }];
+        }
+        return [];
+      }),
+    };
+
+    const bridge = Object.create(WsBridge.prototype) as Record<string, unknown>;
+    bridge.serverId = 'srv-full-downgrade';
+    bridge.db = mockDb;
+    bridge.daemonNodeRole = 'full';
+    bridge.daemonClaimState = 'claimed';
+    bridge.daemonGeneration = 1;
+    bridge.daemonP2pWorkflowCapabilities = null;
+    bridge.lastPersistedFullCapsGeneration = -1;
+    bridge.lastPersistedFullCapsJson = null;
+    bridge.fullCapsPersistQueue = Promise.resolve();
+    bridge.broadcastToBrowsers = () => {};
+    bridge.isDaemonConnected = () => true;
+
+    const invokeHello = (bridge.handleDaemonP2pWorkflowHello as (msg: Record<string, unknown>) => void).bind(bridge);
+
+    // Generation 1 advertises P2P capability -> persisted to DB.
+    invokeHello({
+      daemonId: 'd-1',
+      helloEpoch: 1,
+      sentAt: Date.now(),
+      capabilities: [LIVE_CONTROL_P2P_CAPABILITY],
+    });
+    await (bridge.fullCapsPersistQueue as Promise<void>);
+    expect(dbState.get('srv-full-downgrade')).toBe(JSON.stringify([LIVE_CONTROL_P2P_CAPABILITY]));
+
+    // Simulate reconnect (generation 2, capabilities cleared) with older daemon advertising only install_here.
+    bridge.daemonGeneration = 2;
+    bridge.daemonP2pWorkflowCapabilities = null;
+    invokeHello({
+      daemonId: 'd-1',
+      helloEpoch: 1,
+      sentAt: Date.now(),
+      capabilities: ['controlled_node.install_here.v1'],
+    });
+    await (bridge.fullCapsPersistQueue as Promise<void>);
+    expect(dbState.get('srv-full-downgrade')).toBe('[]');
+
+    // Cross-pod GET /shared-hosts reads DB and now accurately reports p2pSupported: false.
+    mockResolveAuth.mockResolvedValueOnce({ userId: 'user-a' });
+    const res = await app.request('/api/live-control/shared-hosts', {}, { DB: mockDb } as unknown as Env);
+    expect(res.status).toBe(200);
+    const body = await res.json() as { hosts: Array<{ serverId: string; p2pSupported: boolean }> };
+    expect(body.hosts[0]).toMatchObject({ serverId: 'srv-full-downgrade', p2pSupported: false });
   });
 });

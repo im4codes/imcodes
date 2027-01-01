@@ -267,14 +267,14 @@ async fn e2e_webrtc_datachannel_bridges_large_frame_reset_and_takeover() {
         })
     }));
 
-    let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<(u8, Vec<u8>)>();
+    let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<(u8, u32, Vec<u8>)>();
     let client_reasm = Arc::new(Mutex::new(Reassembler::default()));
     dc.on_message(Box::new(move |msg: DataChannelMessage| {
         let reasm = Arc::clone(&client_reasm);
         let ftx = frame_tx.clone();
         Box::pin(async move {
             if let PushResult::Complete(assembled) = reasm.lock().await.push(&msg.data, Instant::now()) {
-                let _ = ftx.send((assembled.frame_type, assembled.payload));
+                let _ = ftx.send((assembled.frame_type, assembled.msg_id, assembled.payload));
             }
         })
     }));
@@ -367,7 +367,7 @@ async fn e2e_webrtc_datachannel_bridges_large_frame_reset_and_takeover() {
     }
 
     // 3. First UPSTREAM_READY arrives on initial connect, then send a 200KB frame.
-    let (init_ft, _) = tokio::time::timeout(Duration::from_secs(5), frame_rx.recv())
+    let (init_ft, _, _) = tokio::time::timeout(Duration::from_secs(5), frame_rx.recv())
         .await
         .expect("timed out waiting for initial UPSTREAM_READY")
         .expect("frame channel closed");
@@ -377,7 +377,7 @@ async fn e2e_webrtc_datachannel_bridges_large_frame_reset_and_takeover() {
     for chunk in encode_text_chunks(&big_msg, 1).unwrap() {
         dc.send(&Bytes::from(chunk)).await.unwrap();
     }
-    let (ft, payload) = tokio::time::timeout(Duration::from_secs(10), frame_rx.recv())
+    let (ft, _, payload) = tokio::time::timeout(Duration::from_secs(10), frame_rx.recv())
         .await
         .expect("timed out receiving echoed 200KB frame")
         .expect("frame channel closed");
@@ -391,23 +391,24 @@ async fn e2e_webrtc_datachannel_bridges_large_frame_reset_and_takeover() {
     dc.send(&Bytes::from(encode_control_frame(FRAME_PING, 77, None).unwrap()))
         .await
         .unwrap();
-    let (ft_pong, _) = tokio::time::timeout(Duration::from_secs(5), frame_rx.recv())
+    let (ft_pong, _, _) = tokio::time::timeout(Duration::from_secs(5), frame_rx.recv())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(ft_pong, FRAME_PONG);
 
-    // 5. RESET_UPSTREAM -> UPSTREAM_READY and subsequent message lands on connection #2.
+    // 5. RESET_UPSTREAM -> UPSTREAM_READY echoing exact msg_id 88 and subsequent message lands on connection #2.
     dc.send(&Bytes::from(encode_control_frame(FRAME_RESET_UPSTREAM, 88, None).unwrap()))
         .await
         .unwrap();
     let mut got_ready = false;
     for _ in 0..3 {
-        let (ft_next, _) = tokio::time::timeout(Duration::from_secs(5), frame_rx.recv())
+        let (ft_next, id_next, _) = tokio::time::timeout(Duration::from_secs(5), frame_rx.recv())
             .await
             .unwrap()
             .unwrap();
         if ft_next == FRAME_UPSTREAM_READY {
+            assert_eq!(id_next, 88);
             got_ready = true;
             break;
         }
@@ -418,7 +419,7 @@ async fn e2e_webrtc_datachannel_bridges_large_frame_reset_and_takeover() {
     for chunk in encode_text_chunks("after-reset", 2).unwrap() {
         dc.send(&Bytes::from(chunk)).await.unwrap();
     }
-    let (ft2, payload2) = tokio::time::timeout(Duration::from_secs(5), frame_rx.recv())
+    let (ft2, _, payload2) = tokio::time::timeout(Duration::from_secs(5), frame_rx.recv())
         .await
         .unwrap()
         .unwrap();

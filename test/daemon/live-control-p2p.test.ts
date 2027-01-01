@@ -289,14 +289,14 @@ describe('daemon/live-control-p2p', () => {
         return gotPong;
       });
 
-      // RESET_UPSTREAM -> UPSTREAM_READY + connection #2
+      // RESET_UPSTREAM -> UPSTREAM_READY echoing exact reset msgId + connection #2
       dc.triggerMessage(encodeLiveControlP2pControlFrame(LIVE_CONTROL_P2P_FRAME_TYPE.RESET_UPSTREAM, 8));
       let gotResetReady = false;
       await waitFor(() => {
         while (dc.sent.length > 0) {
           const res = reasm.push(dc.sent.shift()!);
           if (res.kind === 'complete' && res.message.frameType === LIVE_CONTROL_P2P_FRAME_TYPE.UPSTREAM_READY) {
-            gotResetReady = true;
+            gotResetReady = res.message.msgId === 8;
           }
         }
         return gotResetReady;

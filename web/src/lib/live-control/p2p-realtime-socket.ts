@@ -47,6 +47,7 @@ export interface P2pRealtimeWebSocketOptions {
   subprotocol?: string | null;
   takeover?: boolean;
   handshakeTimeoutMs?: number;
+  resetTimeoutMs?: number;
   fetchTicket?: (hostServerId: string) => Promise<LiveControlP2pTicketResponse>;
   createSignalingSocket?: (url: string) => WebSocket;
   createPeerConnection?: (config: RTCConfiguration) => RTCPeerConnection;
@@ -124,8 +125,11 @@ export class P2pRealtimeWebSocket implements WebSocket {
   private closedFlag = false;
   private openedFlag = false;
   private dcOpen = false;
-  private upstreamReady = false;
+  private dcUpstreamReady = false;
+  private signalingUpstreamConnected = false;
   private resettingUpstream = false;
+  private activeResetMsgId: number | null = null;
+  private resetTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingOutbound: string[] = [];
   private pendingOutboundBytes = 0;
   private handshakeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -250,10 +254,22 @@ export class P2pRealtimeWebSocket implements WebSocket {
     if (this.readyState !== WS_OPEN || !this.dc || this.dc.readyState !== 'open') {
       return false;
     }
+    // Allow only one in-flight reset at a time so callers cannot strand or clobber correlation state.
+    if (this.activeResetMsgId !== null) {
+      return false;
+    }
+    const resetMsgId = this.msgSeq++ >>> 0;
+    this.activeResetMsgId = resetMsgId;
     this.resettingUpstream = true;
+    const timeoutMs = this.opts.resetTimeoutMs ?? (LIVE_CONTROL_P2P_HANDSHAKE_TIMEOUT_MS > 10_000 ? 10_000 : LIVE_CONTROL_P2P_HANDSHAKE_TIMEOUT_MS);
+    this.resetTimer = setTimeout(() => {
+      this.resetTimer = null;
+      if (this.closedFlag || this.activeResetMsgId !== resetMsgId) return;
+      this.fail(LIVE_CONTROL_P2P_ERROR.UPSTREAM_CONNECT_FAILED, 'upstream_reset_timeout');
+    }, timeoutMs);
     const frame = encodeLiveControlP2pControlFrame(
       LIVE_CONTROL_P2P_FRAME_TYPE.RESET_UPSTREAM,
-      this.msgSeq++ >>> 0,
+      resetMsgId,
     );
     this.dc.send(frame as unknown as ArrayBufferView<ArrayBuffer>);
     return true;
@@ -286,6 +302,13 @@ export class P2pRealtimeWebSocket implements WebSocket {
     }
   }
 
+  private clearResetTimer(): void {
+    if (this.resetTimer) {
+      clearTimeout(this.resetTimer);
+      this.resetTimer = null;
+    }
+  }
+
   private cleanupSignalingSocket(): void {
     const ws = this.signalingWs;
     this.signalingWs = null;
@@ -305,6 +328,9 @@ export class P2pRealtimeWebSocket implements WebSocket {
 
   private cleanupResources(): void {
     this.clearHandshakeTimer();
+    this.clearResetTimer();
+    this.activeResetMsgId = null;
+    this.resettingUpstream = false;
     this.pendingOutbound = [];
     this.pendingOutboundBytes = 0;
     this.reassembler.clear();
@@ -352,13 +378,22 @@ export class P2pRealtimeWebSocket implements WebSocket {
   }
 
   private maybeCompleteOpen(): void {
-    if (this.closedFlag || this.openedFlag || !this.dcOpen || !this.upstreamReady) {
+    // Require ALL THREE signals before firing open and closing signaling WS:
+    // 1. DataChannel is open
+    // 2. Host's initial DataChannel UPSTREAM_READY frame has arrived (prevents late initial READY colliding with reset)
+    // 3. Server-relayed signaling STATUS.UPSTREAM_CONNECTED has arrived (guarantees server marked session established)
+    if (
+      this.closedFlag
+      || this.openedFlag
+      || !this.dcOpen
+      || !this.dcUpstreamReady
+      || !this.signalingUpstreamConnected
+    ) {
       return;
     }
     this.openedFlag = true;
     this.readyState = WS_OPEN;
     this.clearHandshakeTimer();
-    // Only close signaling WS once BOTH DataChannel and host upstream WS are live.
     this.cleanupSignalingSocket();
     if (this.pc) {
       void this.detectRouteKind(this.pc);
@@ -497,7 +532,7 @@ export class P2pRealtimeWebSocket implements WebSocket {
     if (type === LIVE_CONTROL_P2P_MSG.STATUS) {
       const state = typeof msg.state === 'string' ? msg.state : '';
       if (state === LIVE_CONTROL_P2P_STATUS.UPSTREAM_CONNECTED) {
-        this.upstreamReady = true;
+        this.signalingUpstreamConnected = true;
         this.maybeCompleteOpen();
       } else if (state === LIVE_CONTROL_P2P_STATUS.UPSTREAM_CLOSED && !this.openedFlag) {
         this.fail(
@@ -568,28 +603,33 @@ export class P2pRealtimeWebSocket implements WebSocket {
             this.dispatchEvent(new MessageEvent('message', { data: decoded.text }));
           }
         } else if (frameType === LIVE_CONTROL_P2P_FRAME_TYPE.UPSTREAM_READY) {
-          this.upstreamReady = true;
-          const wasResetting = this.resettingUpstream;
-          this.resettingUpstream = false;
           if (!this.openedFlag) {
+            this.dcUpstreamReady = true;
             this.maybeCompleteOpen();
-          } else if (wasResetting) {
+            this.opts.onUpstreamStatus?.('ready');
+          } else if (this.resettingUpstream && res.message.msgId === this.activeResetMsgId) {
+            this.clearResetTimer();
+            this.activeResetMsgId = null;
+            this.resettingUpstream = false;
             this.flushPendingOutbound();
+            this.opts.onUpstreamStatus?.('ready');
           }
-          this.opts.onUpstreamStatus?.('ready');
+          // Ignore stale/mismatched UPSTREAM_READY frames during an active reset.
         } else if (frameType === LIVE_CONTROL_P2P_FRAME_TYPE.UPSTREAM_CLOSED) {
           const decoded = decodeLiveControlP2pUtf8(payload);
           const detail = decoded.ok ? decoded.text : undefined;
-          this.opts.onUpstreamStatus?.('closed', detail);
           if (!this.openedFlag) {
+            this.opts.onUpstreamStatus?.('closed', detail);
             this.fail(LIVE_CONTROL_P2P_ERROR.UPSTREAM_CONNECT_FAILED, detail || 'Upstream connect failed');
-          } else if (!this.resettingUpstream) {
-            // Unexpected non-reset upstream close MUST propagate so provider can recover.
-            this.closedFlag = true;
-            this.readyState = WS_CLOSED;
-            this.cleanupResources();
-            this.emitError(LIVE_CONTROL_P2P_ERROR.UPSTREAM_CONNECT_FAILED, detail || 'Upstream closed');
-            this.emitClose(1006, LIVE_CONTROL_P2P_STATUS.UPSTREAM_CLOSED);
+          } else if (this.resettingUpstream) {
+            // Only fail the active reset when the CLOSED frame correlates to it (or untagged legacy 0).
+            if (res.message.msgId === this.activeResetMsgId || res.message.msgId === 0) {
+              this.opts.onUpstreamStatus?.('closed', detail);
+              this.fail(LIVE_CONTROL_P2P_ERROR.UPSTREAM_CONNECT_FAILED, detail || 'Upstream reset failed');
+            }
+          } else {
+            this.opts.onUpstreamStatus?.('closed', detail);
+            this.fail(LIVE_CONTROL_P2P_ERROR.UPSTREAM_CONNECT_FAILED, detail || 'Upstream closed');
           }
         }
       };

@@ -504,11 +504,12 @@ async fn run_upstream_coordinator(
     out_tx: Arc<Mutex<Option<mpsc::UnboundedSender<Value>>>>,
     msg_seq: Arc<AtomicU32>,
     mut upstream_tx_rx: mpsc::UnboundedReceiver<String>,
-    mut reset_rx: mpsc::Receiver<()>,
+    mut reset_rx: mpsc::Receiver<u32>,
     mut cancel_rx: watch::Receiver<bool>,
 ) {
     let mut pending_outbound: VecDeque<String> = VecDeque::new();
     let mut pending_bytes: usize = 0;
+    let mut active_reset_msg_id: Option<u32> = None;
 
     loop {
         if *cancel_rx.borrow() || dc_weak.strong_count() == 0 {
@@ -526,7 +527,8 @@ async fn run_upstream_coordinator(
                     }
                 }
                 reset = reset_rx.recv() => {
-                    if reset.is_none() { return; }
+                    let Some(reset_id) = reset else { return; };
+                    active_reset_msg_id = Some(reset_id);
                     pending_outbound.clear();
                     pending_bytes = 0;
                 }
@@ -537,6 +539,9 @@ async fn run_upstream_coordinator(
         let ws = match ws {
             Ok(stream) => stream,
             Err(err) => {
+                let fail_id = active_reset_msg_id
+                    .take()
+                    .unwrap_or_else(|| msg_seq.fetch_add(1, Ordering::Relaxed));
                 emit_signal_async(
                     &out_tx,
                     json!({
@@ -547,17 +552,12 @@ async fn run_upstream_coordinator(
                     }),
                 )
                 .await;
-                send_dc_control(
-                    &dc_weak,
-                    FRAME_UPSTREAM_CLOSED,
-                    msg_seq.fetch_add(1, Ordering::Relaxed),
-                    Some(&err),
-                )
-                .await;
+                send_dc_control(&dc_weak, FRAME_UPSTREAM_CLOSED, fail_id, Some(&err)).await;
                 tokio::select! {
                     _ = cancel_rx.changed() => return,
                     reset = reset_rx.recv() => {
-                        if reset.is_none() { return; }
+                        let Some(reset_id) = reset else { return; };
+                        active_reset_msg_id = Some(reset_id);
                         pending_outbound.clear();
                         pending_bytes = 0;
                         continue;
@@ -575,14 +575,10 @@ async fn run_upstream_coordinator(
             }
         }
 
-        // Announce readiness on BOTH initial connect and RESET_UPSTREAM reconnect.
-        send_dc_control(
-            &dc_weak,
-            FRAME_UPSTREAM_READY,
-            msg_seq.fetch_add(1, Ordering::Relaxed),
-            None,
-        )
-        .await;
+        // Notify server signaling FIRST so established=true lands before DC UPSTREAM_READY triggers signaling close.
+        let ready_id = active_reset_msg_id
+            .take()
+            .unwrap_or_else(|| msg_seq.fetch_add(1, Ordering::Relaxed));
         emit_signal_async(
             &out_tx,
             json!({
@@ -592,6 +588,7 @@ async fn run_upstream_coordinator(
             }),
         )
         .await;
+        send_dc_control(&dc_weak, FRAME_UPSTREAM_READY, ready_id, None).await;
 
         let mut should_reconnect = false;
         let mut close_reason = String::from(STATUS_UPSTREAM_CLOSED);
@@ -604,9 +601,10 @@ async fn run_upstream_coordinator(
                 }
                 reset = reset_rx.recv() => {
                     let _ = ws_sink.close().await;
-                    if reset.is_none() {
+                    let Some(reset_id) = reset else {
                         return;
-                    }
+                    };
+                    active_reset_msg_id = Some(reset_id);
                     should_reconnect = true;
                     break;
                 }
@@ -681,7 +679,8 @@ async fn run_upstream_coordinator(
         tokio::select! {
             _ = cancel_rx.changed() => return,
             reset = reset_rx.recv() => {
-                if reset.is_none() { return; }
+                let Some(reset_id) = reset else { return; };
+                active_reset_msg_id = Some(reset_id);
                 pending_outbound.clear();
                 pending_bytes = 0;
                 while upstream_tx_rx.try_recv().is_ok() {}
@@ -1132,7 +1131,7 @@ impl LiveControlP2pManager {
                 let msg_seq = Arc::new(AtomicU32::new(1));
                 let reassembler = Arc::new(Mutex::new(Reassembler::default()));
                 let (upstream_tx, upstream_rx) = mpsc::unbounded_channel::<String>();
-                let (reset_tx, reset_rx) = mpsc::channel::<()>(8);
+                let (reset_tx, reset_rx) = mpsc::channel::<u32>(8);
 
                 let open_dc_weak = weak_dc.clone();
                 let open_out = Arc::clone(&out);
@@ -1213,7 +1212,7 @@ impl LiveControlP2pManager {
                                     }
                                 }
                                 FRAME_RESET_UPSTREAM => {
-                                    let _ = rtx.try_send(());
+                                    let _ = rtx.try_send(assembled.msg_id);
                                 }
                                 FRAME_PING => {
                                     send_dc_control(&dc_w, FRAME_PONG, assembled.msg_id, None)
