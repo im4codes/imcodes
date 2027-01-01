@@ -165,6 +165,7 @@ import {
 } from './latency-tracer.js';
 import { getDefaultTimelineHistoryWorkerPool, shouldUseTimelineHistoryWorkerPool, TimelineHistoryPoolError } from './timeline-history-pool.js';
 import {
+  compareTimelineEventsForHistory,
   mergeLiveUsageIntoHistoryEvents,
   mergeSubstantiveAndStateEvents,
   resolveLatestUsageFallbackEvent,
@@ -10076,6 +10077,8 @@ interface TimelineHistoryRequestParams {
   /** Same-daemon cursor boundary. Only paired with epoch matching the live daemon. */
   afterSeq?: number;
   epoch?: number;
+  /** Original client-requested epoch before stale-epoch normalization; blocks live-epoch overlay when stale. */
+  requestedEpoch?: number;
   beforeTs?: number;
   maxResponseBytes: number;
   /** `text`: only user.message/assistant.text rows (no tool/state rows) — see TIMELINE_HISTORY_CONTENT_FILTERS. */
@@ -10149,6 +10152,7 @@ function timelineHistoryInflightKey(params: TimelineHistoryRequestParams): strin
     afterTs: params.afterTs ?? null,
     afterSeq: params.afterSeq ?? null,
     epoch: params.epoch ?? null,
+    requestedEpoch: params.requestedEpoch ?? null,
     beforeTs: params.beforeTs ?? null,
     maxResponseBytes: params.maxResponseBytes,
     contentFilter: params.contentFilter ?? null,
@@ -10357,10 +10361,15 @@ async function buildTimelineHistoryOnMain(params: TimelineHistoryRequestParams):
     afterTs: params.afterTs,
     afterSeq: params.afterSeq,
     beforeTs: params.beforeTs,
-    requestedEpoch: params.epoch,
+    requestedEpoch: params.requestedEpoch ?? params.epoch,
     currentEpoch: timelineEmitter.epoch,
     stateTypes: historyTypes.stateTypes,
-    existingEvents: usageFallback.event ? [usageFallback.event, ...stateEvents] : stateEvents,
+    contentTypes: historyTypes.contentTypes,
+    existingEvents: [
+      ...(usageFallback.event ? [usageFallback.event] : []),
+      ...selection.selectedSubstantive,
+      ...stateEvents,
+    ],
     liveUsageEvent,
   });
   const pinnedUsageEvent = preferredLiveUsage ?? usageFallback.event;
@@ -10433,6 +10442,10 @@ async function buildTimelineHistoryOnMain(params: TimelineHistoryRequestParams):
     }
   }
 
+  if (preferredLiveUsage && !trimmed.some((event) => event.type === 'usage.update' && compareTimelineEventsForHistory(event, preferredLiveUsage) >= 0)) {
+    trimmed = mergeLiveUsageIntoHistoryEvents(trimmed, preferredLiveUsage);
+  }
+
   const tSanitize = Date.now();
   const sanitized = shapeTimelineEventsForTransport(trimmed, {
     maxResponseBytes: params.maxResponseBytes,
@@ -10492,9 +10505,10 @@ async function buildTimelineHistoryWithWorker(params: TimelineHistoryRequestPara
     afterTs: params.afterTs,
     afterSeq: params.afterSeq,
     beforeTs: params.beforeTs,
-    requestedEpoch: params.epoch,
+    requestedEpoch: params.requestedEpoch ?? params.epoch,
     currentEpoch: timelineEmitter.epoch,
     stateTypes: historyTypes.stateTypes,
+    contentTypes: historyTypes.contentTypes,
     existingEvents: result.events,
     liveUsageEvent,
   });
@@ -10537,7 +10551,7 @@ async function handleTimelineHistory(cmd: Record<string, unknown>, serverLink: S
   const cursor = cmd.cursor && typeof cmd.cursor === 'object' && !Array.isArray(cmd.cursor)
     ? cmd.cursor as Record<string, unknown>
     : undefined;
-  const requestedEpoch = optionalFiniteNumber(cursor?.epoch);
+  const requestedEpoch = optionalFiniteNumber(cursor?.epoch) ?? optionalFiniteNumber(cmd.epoch);
   const hasNewerEpochCursor = cursor?.direction === TIMELINE_CURSOR_DIRECTIONS.NEWER
     && requestedEpoch !== undefined;
   const sameEpochCursor = hasNewerEpochCursor
@@ -10596,6 +10610,7 @@ async function handleTimelineHistory(cmd: Record<string, unknown>, serverLink: S
   const contentFilter = isTimelineHistoryContentFilter(cmd.contentFilter) ? cmd.contentFilter : undefined;
   const params: TimelineHistoryRequestParams = {
     sessionName, requestId, limit, afterTs, afterSeq, epoch, beforeTs, maxResponseBytes,
+    ...(requestedEpoch !== undefined ? { requestedEpoch } : {}),
     ...(contentFilter ? { contentFilter } : {}),
   };
   const tStart = Date.now();

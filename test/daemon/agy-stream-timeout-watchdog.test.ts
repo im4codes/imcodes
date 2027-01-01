@@ -1259,4 +1259,77 @@ describe('recoverAgyStalledSession stream timeout observability and 12m/20m sile
     expect(await recoverAgyStalledSession({ name: SESSION, agentType: 'agy-sdk' }, Date.now())).toBe(true);
     expect(handoffSessionConversationMock).toHaveBeenCalledTimes(1);
   });
+
+  it('preserves redacted handoffNote across failed_post_teardown relaunch retry and continuation_failed retry without duplicating pending pack notes', async () => {
+    const provider = makeMockProvider();
+    const config: SessionConfig = { sessionKey: SESSION };
+    const runtime = new TransportSessionRuntime(provider.provider, SESSION);
+    activeRuntime = runtime;
+    await runtime.initialize(config);
+    (runtime as any)._activeTurn = true;
+    (runtime as any)._sending = true;
+    (runtime as any)._activeDispatchStartedAt = Date.now();
+    (runtime as any)._lastProviderOutputAt = Date.now();
+    provider.setStreamTimeout(2, Date.now());
+    await provider.provider.send('agy-sess-1', 'work');
+    runtimeRef.current = runtime;
+
+    advanceMs(12 * 60_000);
+    let capturedInitialNote: string | undefined;
+    handoffSessionConversationMock.mockImplementationOnce(async (_rec, _link, _arg, opts) => {
+      capturedInitialNote = opts?.handoffNote;
+      runtimeRef.current = undefined;
+      opts?.onOutcome?.({ status: 'failed_post_teardown', error: new Error('boom'), resetToken: 1 });
+    });
+    expect(await recoverAgyStalledSession({ name: SESSION, agentType: 'agy-sdk' }, Date.now())).toBe(false);
+    expect(capturedInitialNote).toContain('2 upstream stream idle timeouts');
+
+    // Relaunch retry (after cooldown) must carry the exact same redacted handoffNote.
+    advanceMs(5 * 60_000);
+    let capturedRelaunchNote: string | undefined;
+    handoffSessionConversationMock.mockImplementationOnce(async (_rec, _link, _arg, opts) => {
+      capturedRelaunchNote = opts?.handoffNote;
+      runtimeRef.current = runtime;
+      opts?.onOutcome?.({ status: 'continuation_failed', error: new Error('send rejected'), resetToken: 1, targetRuntime: runtime });
+    });
+    expect(await recoverAgyStalledSession({ name: SESSION, agentType: 'agy-sdk' }, Date.now())).toBe(false);
+    expect(capturedRelaunchNote).toContain('2 upstream stream idle timeouts');
+
+    // Continuation retry with NO pending pack must include the recovery note in the sent prompt.
+    (runtime as any)._activeTurn = false;
+    (runtime as any)._sending = false;
+    await provider.provider.cancel('agy-sess-1');
+    const sentPrompts: string[] = [];
+    vi.spyOn(runtime, 'send').mockImplementation((msg: string) => {
+      sentPrompts.push(msg);
+      return 'sent';
+    });
+    advanceMs(5 * 60_000);
+    expect(await recoverAgyStalledSession({ name: SESSION, agentType: 'agy-sdk' }, Date.now())).toBe(true);
+    expect(sentPrompts).toHaveLength(1);
+    expect(sentPrompts[0]).toContain(capturedRelaunchNote!);
+
+    // When a pending handoff pack/fallback note is already on the runtime, continuation retry
+    // must NOT duplicate the note inside the prompt body.
+    resetAgyWatchdogStateForTests();
+    (runtime as any)._activeTurn = true;
+    (runtime as any)._sending = true;
+    (runtime as any)._activeDispatchStartedAt = Date.now();
+    (runtime as any)._lastProviderOutputAt = Date.now();
+    provider.setStreamTimeout(1, Date.now());
+    await provider.provider.send('agy-sess-1', 'work-2');
+    runtime.setPendingHandoffFallbackNote('Watchdog recovery note: test');
+    advanceMs(12 * 60_000);
+    handoffSessionConversationMock.mockImplementationOnce(async (_rec, _link, _arg, opts) => {
+      opts?.onOutcome?.({ status: 'continuation_failed', error: new Error('send rejected'), resetToken: 1, targetRuntime: runtime });
+    });
+    expect(await recoverAgyStalledSession({ name: SESSION, agentType: 'agy-sdk' }, Date.now())).toBe(false);
+    (runtime as any)._activeTurn = false;
+    (runtime as any)._sending = false;
+    await provider.provider.cancel('agy-sess-1');
+    sentPrompts.length = 0;
+    advanceMs(5 * 60_000);
+    expect(await recoverAgyStalledSession({ name: SESSION, agentType: 'agy-sdk' }, Date.now())).toBe(true);
+    expect(sentPrompts).toEqual(['Continue the interrupted work.']);
+  });
 });

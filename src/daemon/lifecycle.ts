@@ -2969,6 +2969,7 @@ interface AgyPendingRecoveryState {
   attempts: number;
   lastAttemptAt: number;
   minutes: number;
+  handoffNote?: string;
 }
 let agyAutoContinuedByRuntime = new WeakMap<object, Map<string, AgyWatchdogGenerationState>>();
 const agyPendingPostTeardownRecoveries = new Map<string, AgyPendingRecoveryState>();
@@ -3674,7 +3675,14 @@ export async function recoverAgyStalledSession(
           };
           if (pendingRecovery.mode === 'continuation' && runtime) {
             const commandId = `auto-agy-handoff-continue-retry:${nowMs}:${pendingRecovery.attempts}`;
-            const continueText = 'Continue the interrupted work.';
+            const hasPendingPack = Boolean(
+              typeof (runtime as { hasPendingHandoff?: () => boolean }).hasPendingHandoff === 'function'
+              && runtime.hasPendingHandoff?.(),
+            );
+            const trimmedNote = pendingRecovery.handoffNote?.trim();
+            const continueText = !hasPendingPack && trimmedNote
+              ? `Continue the interrupted work.\n\n${trimmedNote}`
+              : 'Continue the interrupted work.';
             timelineEmitter.emit(
               s.name,
               'user.message',
@@ -3707,6 +3715,8 @@ export async function recoverAgyStalledSession(
           }
 
           if (pendingRecovery.mode === 'relaunch' && liveRecord && !runtime) {
+            const retryHandoffNote = pendingRecovery.handoffNote
+              ?? buildAgyWatchdogHandoffNote({ minutes: pendingRecovery.minutes });
             let retryOutcome: WatchdogHandoffOutcome | undefined;
             try {
               await handoffSessionConversation(
@@ -3720,6 +3730,7 @@ export async function recoverAgyStalledSession(
                   noticeCode: DAEMON_USER_NOTICE_CODE.AGY_WATCHDOG_HANDOFF_RECOVERED,
                   noticeParams: { minutes: pendingRecovery.minutes },
                   noticeFallbackText: `⚠️ Antigravity watchdog stopped a stalled turn after ${pendingRecovery.minutes} minute(s) without output, handed off to a fresh conversation, and resumed automatically.`,
+                  handoffNote: retryHandoffNote,
                   onOutcome: (outcome) => { retryOutcome = outcome; },
                 },
               );
@@ -3934,6 +3945,7 @@ export async function recoverAgyStalledSession(
           attempts: 1,
           lastAttemptAt: nowMs,
           minutes,
+          handoffNote,
         });
         logger.warn(
           { sessionName: s.name, generationKey, err: resolvedOutcome.error },
@@ -3955,6 +3967,7 @@ export async function recoverAgyStalledSession(
             attempts: 1,
             lastAttemptAt: nowMs,
             minutes,
+            handoffNote,
           });
           logger.warn(
             { sessionName: s.name, generationKey, err: resolvedOutcome.error },
@@ -3970,6 +3983,7 @@ export async function recoverAgyStalledSession(
             attempts: 1,
             lastAttemptAt: nowMs,
             minutes,
+            handoffNote,
           });
           logger.warn(
             { sessionName: s.name, generationKey, err: resolvedOutcome.error },

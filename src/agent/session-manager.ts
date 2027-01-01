@@ -2235,6 +2235,10 @@ export async function relaunchSessionWithSettings(
     });
     const trackedBuild = guardedPromise.then((pack) => ({ tracked: true as const, pack }));
     pendingHandoffBuilds.set(record.name, trackedBuild);
+    const fallbackHandoffNote = options?.handoffNote?.trim();
+    if (fallbackHandoffNote && typeof rt.setPendingHandoffFallbackNote === 'function') {
+      rt.setPendingHandoffFallbackNote(fallbackHandoffNote);
+    }
     rt.setPendingHandoffConsumedHandler(() => {
       if (!checkCurrent()) return;
       handoffConsumed = true;

@@ -314,11 +314,26 @@ describe('AGY authoritative usage_update and live timeline history overlay', () 
       beforeTs: undefined,
       requestedEpoch: undefined,
       currentEpoch: emitter.epoch,
-      stateTypes: ['usage.update', 'session.state'],
+      stateTypes: ['session.state'],
+      contentTypes: ['user.message', 'usage.update'],
       existingEvents: [resetEvent],
       liveUsageEvent: latestLive,
     });
     expect(preferred).toEqual(emittedLive);
+
+    // Filtered text-only views omit usage.update even when live usage exists.
+    expect(resolvePreferredLiveUsageEvent({
+      preserveTextFloor: true,
+      afterTs: undefined,
+      afterSeq: undefined,
+      beforeTs: undefined,
+      requestedEpoch: undefined,
+      currentEpoch: emitter.epoch,
+      stateTypes: [],
+      contentTypes: ['user.message', 'assistant.text'],
+      existingEvents: [resetEvent],
+      liveUsageEvent: latestLive,
+    })).toBeUndefined();
 
     const merged = mergeLiveUsageIntoHistoryEvents([resetEvent], preferred!);
     expect(merged.map((e) => e.eventId)).toEqual(['usage-reset-1', 'usage-live-1']);

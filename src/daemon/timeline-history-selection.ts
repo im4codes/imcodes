@@ -173,6 +173,7 @@ export function resolvePreferredLiveUsageEvent(options: {
   requestedEpoch: number | undefined;
   currentEpoch: number;
   stateTypes: readonly TimelineEventType[];
+  contentTypes?: readonly TimelineEventType[];
   existingEvents: readonly TimelineEvent[];
   liveUsageEvent: TimelineEvent | null | undefined;
 }): TimelineEvent | undefined {
@@ -184,11 +185,12 @@ export function resolvePreferredLiveUsageEvent(options: {
     requestedEpoch,
     currentEpoch,
     stateTypes,
+    contentTypes = [],
     existingEvents,
     liveUsageEvent,
   } = options;
   if (!preserveTextFloor || beforeTs !== undefined) return undefined;
-  if (!stateTypes.includes('usage.update')) return undefined;
+  if (!stateTypes.includes('usage.update') && !contentTypes.includes('usage.update')) return undefined;
   if (requestedEpoch !== undefined && requestedEpoch !== currentEpoch) return undefined;
   if (!liveUsageEvent || liveUsageEvent.type !== 'usage.update' || liveUsageEvent.epoch !== currentEpoch) {
     return undefined;

@@ -1215,6 +1215,8 @@ export class TransportSessionRuntime implements SessionRuntime {
   private _pendingHandoff: CrossVendorHandoffPack | null = null;
   private _pendingHandoffReady: Promise<CrossVendorHandoffPack | undefined> | undefined;
   private _pendingHandoffWaitMs: number = CROSS_VENDOR_HANDOFF_DEFAULTS.providerWaitMs;
+  private _pendingHandoffFallbackNote: string | null = null;
+  private _deliveredHandoffFallbackNote: string | null = null;
   private _onPendingHandoffConsumed?: () => void;
   /** Last provider-visible preference context block injected into this provider conversation.
    *  Preferences are stable session context, not per-turn recall; repeat injection
@@ -4832,6 +4834,20 @@ export class TransportSessionRuntime implements SessionRuntime {
     this._pendingHandoffReady = undefined;
   }
 
+  /**
+   * Register a one-shot redacted recovery note to inject if the first real
+   * dispatch outraces an async handoff pack build (or if the build fails).
+   */
+  setPendingHandoffFallbackNote(note: string | undefined): void {
+    this._pendingHandoffFallbackNote = note?.trim() || null;
+    this._deliveredHandoffFallbackNote = null;
+  }
+
+  /** True when a handoff pack, async pack build, or undelivered fallback note is pending. */
+  hasPendingHandoff(): boolean {
+    return Boolean(this._pendingHandoff || this._pendingHandoffReady || this._pendingHandoffFallbackNote);
+  }
+
   setPendingHandoffReady(
     ready: Promise<CrossVendorHandoffPack | undefined>,
     providerWaitMs: number = CROSS_VENDOR_HANDOFF_DEFAULTS.providerWaitMs,
@@ -8213,8 +8229,20 @@ export class TransportSessionRuntime implements SessionRuntime {
           );
       summarySyncReservation = memoryRecallResult.summaryReservation;
       const memoryRecall = memoryRecallResult.artifact;
-      const handoffPreamble = !suppressTurnContext && this._pendingHandoff
-        ? `[${this._pendingHandoff.sourceAgentType} handoff — ${this._pendingHandoff.cutoff.ts}]\n${this._pendingHandoff.text}`
+      const pendingFallbackNote = !this._pendingHandoff && this._pendingHandoffFallbackNote
+        ? this._pendingHandoffFallbackNote
+        : null;
+      const renderedPackText = this._pendingHandoff
+        ? (this._deliveredHandoffFallbackNote && this._pendingHandoff.text.endsWith(this._deliveredHandoffFallbackNote)
+            ? this._pendingHandoff.text.slice(0, this._pendingHandoff.text.length - this._deliveredHandoffFallbackNote.length).trimEnd()
+            : this._pendingHandoff.text)
+        : '';
+      const droppedDuplicateNoteOnlyPack = Boolean(this._pendingHandoff && !renderedPackText && this._deliveredHandoffFallbackNote);
+      const fallbackNoteAlreadyInMessage = Boolean(pendingFallbackNote && message.includes(pendingFallbackNote));
+      const handoffPreamble = !suppressTurnContext
+        ? (this._pendingHandoff && renderedPackText
+            ? `[${this._pendingHandoff.sourceAgentType} handoff — ${this._pendingHandoff.cutoff.ts}]\n${renderedPackText}`
+            : (pendingFallbackNote && !fallbackNoteAlreadyInMessage ? pendingFallbackNote : undefined))
         : undefined;
       const baseMessagePreamble = suppressTurnContext
         ? undefined
@@ -8476,13 +8504,18 @@ export class TransportSessionRuntime implements SessionRuntime {
       // Provider acceptance is the durability boundary for a one-shot handoff.
       // STOP may race with an already accepted send, so consume it before the
       // cancellation branch to prevent duplicate injection on the next retry.
-      if (handoffPreamble && this._pendingHandoff) {
+      if ((handoffPreamble || droppedDuplicateNoteOnlyPack) && this._pendingHandoff) {
         this._pendingHandoff = null;
+        this._pendingHandoffFallbackNote = null;
+        this._deliveredHandoffFallbackNote = null;
         try {
           this._onPendingHandoffConsumed?.();
         } catch (err) {
           logger.warn({ err, sessionKey: this.sessionKey }, 'failed to persist consumed cross-vendor handoff');
         }
+      } else if ((handoffPreamble || fallbackNoteAlreadyInMessage) && pendingFallbackNote && this._pendingHandoffFallbackNote === pendingFallbackNote) {
+        this._pendingHandoffFallbackNote = null;
+        this._deliveredHandoffFallbackNote = pendingFallbackNote;
       }
       if (this.isDispatchLocallyCancelled(dispatchId) || this._confirmingStopDispatchIds.has(dispatchId)) {
         this.rollbackActiveSummarySyncReservation(dispatchId);
