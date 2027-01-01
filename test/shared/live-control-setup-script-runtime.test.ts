@@ -199,6 +199,34 @@ describe.skipIf(process.platform === 'win32')('shared/live-control-setup-script 
     return dir;
   };
 
+  async function waitForReadyAndLockReleased(
+    dir: string,
+    timeoutMs = 15_000,
+    intervalMs = 150,
+  ): Promise<void> {
+    const statePath = join(dir, 'setup-state.json');
+    const lockPath = join(dir, '.lock');
+    const deadline = Date.now() + timeoutMs;
+    let lastState: { phase?: string; error?: string | null } | null = null;
+    let lastLockExists = false;
+    while (Date.now() < deadline) {
+      if (existsSync(statePath)) {
+        lastState = JSON.parse(readFileSync(statePath, 'utf8')) as { phase?: string; error?: string | null };
+        if (lastState.phase === 'failed') {
+          throw new Error(`Detached run failed: ${JSON.stringify(lastState)}`);
+        }
+        lastLockExists = existsSync(lockPath);
+        if (lastState.phase === 'ready' && !lastLockExists) {
+          return;
+        }
+      }
+      await new Promise((r) => setTimeout(r, intervalMs));
+    }
+    throw new Error(
+      `Timed out waiting for ready with .lock released (lastState=${JSON.stringify(lastState)}, lockExists=${lastLockExists})`,
+    );
+  }
+
   afterEach(async () => {
     for (const s of servers.splice(0)) {
       await new Promise<void>((resolve) => s.close(() => resolve()));
@@ -406,17 +434,8 @@ describe.skipIf(process.platform === 'win32')('shared/live-control-setup-script 
     expect(parsed).toMatchObject({ ok: true, action: 'start', pending: true, started: true });
     expect(parsed?.pid).toBeGreaterThan(0);
 
-    // Poll setup-state.json until ready (slow backend takes ~2.5s).
-    let state: { phase?: string } | null = null;
-    for (let i = 0; i < 40; i += 1) {
-      await new Promise((r) => setTimeout(r, 300));
-      if (existsSync(join(dir, 'setup-state.json'))) {
-        state = JSON.parse(readFileSync(join(dir, 'setup-state.json'), 'utf8')) as { phase?: string };
-        if (state.phase === 'ready' || state.phase === 'failed') break;
-      }
-    }
-    expect(state?.phase).toBe('ready');
-    expect(existsSync(join(dir, '.lock'))).toBe(false);
+    // Poll setup-state.json until ready AND .lock is released by the EXIT trap (slow backend takes ~2.5s).
+    await waitForReadyAndLockReleased(dir);
 
     const stop = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'stop', installDir: dir, port }));
     expect(stop.code).toBe(0);
@@ -629,14 +648,12 @@ describe.skipIf(process.platform === 'win32')('shared/live-control-setup-script 
     }
   }, 20_000);
 
-  it('spawns, restarts, and stops cleanly even when nohup fails with exit 127 (macOS LaunchDaemon simulation), handles spaces/env, and cleans up locks on spawn failure', async () => {
-    const baseDir = mkTemp();
-    const dir = join(baseDir, 'minicpm-o-nohup-test');
-    mkdirSync(dir, { recursive: true });
-    const spacedDir = join(baseDir, 'MiniCPM o dir');
+  it('spawns, restarts, stops, and deploys cleanly even when nohup fails with exit 127 (macOS LaunchDaemon simulation), handles spaces/env, and cleans up locks on spawn failure', async () => {
+    // Keep the managed dir directly in tempDirs so afterEach always stops detached children even on assertion failure.
+    const dir = mkTemp();
+    const shimDir = mkTemp();
+    const spacedDir = join(mkTemp(), 'MiniCPM o dir');
     mkdirSync(spacedDir, { recursive: true });
-    const shimDir = join(baseDir, 'broken-nohup-bin');
-    mkdirSync(shimDir, { recursive: true });
     const fakeNohup = join(shimDir, 'nohup');
     writeFileSync(fakeNohup, '#!/usr/bin/env bash\necho "nohup: can\'t detach from console: No such process" >&2\nexit 127\n');
     chmodSync(fakeNohup, 0o755);
@@ -702,22 +719,23 @@ describe.skipIf(process.platform === 'win32')('shared/live-control-setup-script 
     expect(moeCache).toBe('1');
     expect(argRest).toBe('arg with space & $sym');
 
-    // 2. Spawn failure returns non-zero without leaving an empty PID file or leaking .lock.
-    const badSpawn = await runBash(
-      [
-        'set -eu',
-        `LC_DIR='${dir}'`,
-        `LC_PORT=${port}`,
-        'LC_QUANT=Q4_K_M',
-        'LC_MIRROR=modelscope',
-        helpers,
-        'if lc_spawn_detached "$LC_DIR/bad.log" "/nonexistent/imcodes-missing-bin-xyz"; then echo UNEXPECTED_OK; else echo FAIL_CLOSED; fi',
-      ].join('\n'),
-      brokenEnv,
-    );
-    expect(badSpawn.code).toBe(0);
-    expect(badSpawn.stdout.trim()).toBe('FAIL_CLOSED');
+    // 2. Real launcher spawn failures (unwritable log path = directory) fail closed with spawn_failed,
+    //    preserve setup-state.json error, and leave zero leaked .lock.
+    mkdirSync(join(dir, 'control.log'), { recursive: true });
+    const badCtrl = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'start', installDir: dir, port, detached: true, waitSeconds: 20 }), brokenEnv);
+    expect(badCtrl.code).toBe(1);
+    expect(parseMiniCpmControlOutput(badCtrl.stdout)).toMatchObject({ ok: false, error: 'spawn_failed' });
+    expect(JSON.parse(readFileSync(join(dir, 'setup-state.json'), 'utf8'))).toMatchObject({ phase: 'failed', error: 'spawn_failed' });
     expect(existsSync(join(dir, '.lock'))).toBe(false);
+    rmSync(join(dir, 'control.log'), { recursive: true, force: true });
+
+    mkdirSync(join(dir, 'setup.log'), { recursive: true });
+    const badDeploy = await runBash(buildMiniCpmDeployScript({ os: 'linux', installDir: dir, port, quant: 'Q4_K_M', mirror: 'modelscope', waitSeconds: 20 }), brokenEnv);
+    expect(badDeploy.code).toBe(1);
+    expect(parseMiniCpmDeployOutput(badDeploy.stdout)).toMatchObject({ ok: false, started: false, error: 'spawn_failed' });
+    expect(JSON.parse(readFileSync(join(dir, 'setup-state.json'), 'utf8'))).toMatchObject({ phase: 'failed', error: 'spawn_failed' });
+    expect(existsSync(join(dir, '.lock'))).toBe(false);
+    rmSync(join(dir, 'setup.log'), { recursive: true, force: true });
 
     // 3. Restart & stop succeed cleanly under broken nohup shim.
     const restartRes = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'restart', installDir: dir, port, waitSeconds: 20 }), brokenEnv);
@@ -728,32 +746,28 @@ describe.skipIf(process.platform === 'win32')('shared/live-control-setup-script 
     expect(stopRes.code, stopRes.stderr).toBe(0);
     expect(parseMiniCpmControlOutput(stopRes.stdout)).toMatchObject({ ok: true, action: 'stop' });
 
-    // 4. Detached start succeeds cleanly, hands off lock, and reaches ready under broken nohup shim.
+    // 4. Detached start succeeds cleanly, hands off lock, reaches ready, and releases .lock under broken nohup shim.
     const detachedRes = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'start', installDir: dir, port, detached: true, waitSeconds: 20 }), brokenEnv);
     expect(detachedRes.code, detachedRes.stderr).toBe(0);
     const detachedParsed = parseMiniCpmControlOutput(detachedRes.stdout);
     expect(detachedParsed).toMatchObject({ ok: true, action: 'start', started: true });
     expect(detachedParsed?.pid).toBeGreaterThan(0);
+    await waitForReadyAndLockReleased(dir);
 
-    let ready = false;
-    for (let i = 0; i < 40; i += 1) {
-      await new Promise((r) => setTimeout(r, 250));
-      const statePath = join(dir, 'setup-state.json');
-      if (existsSync(statePath)) {
-        const st = JSON.parse(readFileSync(statePath, 'utf8')) as { phase?: string; error?: string | null };
-        if (st.phase === 'ready') {
-          ready = true;
-          break;
-        }
-        if (st.phase === 'failed') {
-          throw new Error(`Detached start failed: ${st.error ?? 'unknown'}`);
-        }
-      }
-    }
-    expect(ready).toBe(true);
-    expect(existsSync(join(dir, '.lock'))).toBe(false);
+    const stopAfterDetached = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'stop', installDir: dir, port }), brokenEnv);
+    expect(stopAfterDetached.code, stopAfterDetached.stderr).toBe(0);
+
+    // 5. Real deploy script handoff succeeds cleanly under broken nohup shim (pre-populated repo markers & stub assets).
+    mkdirSync(join(dir, 'llama.cpp-omni', '.git'), { recursive: true });
+    mkdirSync(join(dir, 'MiniCPM-o-Demo', '.git'), { recursive: true });
+    const deployRes = await runBash(buildMiniCpmDeployScript({ os: 'linux', installDir: dir, port, quant: 'Q4_K_M', mirror: 'modelscope', waitSeconds: 20 }), brokenEnv);
+    expect(deployRes.code, deployRes.stderr).toBe(0);
+    const deployParsed = parseMiniCpmDeployOutput(deployRes.stdout);
+    expect(deployParsed).toMatchObject({ ok: true, started: true });
+    expect(deployParsed?.pid).toBeGreaterThan(0);
+    await waitForReadyAndLockReleased(dir);
 
     const finalStop = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'stop', installDir: dir, port }), brokenEnv);
     expect(finalStop.code, finalStop.stderr).toBe(0);
-  }, 45_000);
+  }, 60_000);
 });
