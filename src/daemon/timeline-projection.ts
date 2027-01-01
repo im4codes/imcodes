@@ -306,7 +306,7 @@ class TimelineProjectionClient {
 
   private async executeRead<
     TResult,
-    TOp extends 'queryHistory' | 'queryByTypes' | 'queryCompletedTextTail' | 'queryLatest',
+    TOp extends 'queryHistory' | 'queryByTypes' | 'queryCompletedTextTail' | 'queryLatest' | 'hasEventId',
   >(type: TOp, payload: ProjectionWorkerRequestMap[TOp]): Promise<{ result: TResult; gen: number }> {
     const requestGen = this.lifecycleGeneration;
     if (this.writerSchemaReady) {
@@ -406,6 +406,21 @@ class TimelineProjectionClient {
     } catch (err) {
       if (err instanceof TimelineProjectionBusyError) throw err;
       logger.debug({ err, sessionId }, 'TimelineProjection: queryCompletedTextTail unavailable');
+      return null;
+    }
+  }
+
+  async hasEventId(sessionId: string, eventId: string): Promise<boolean | null> {
+    try {
+      const { result, gen } = await this.executeRead<
+        { exists: boolean; staleFileMeta?: { size: number; mtimeMs: number } },
+        'hasEventId'
+      >('hasEventId', { sessionId, eventId });
+      this.scheduleBackgroundSyncIfStale(sessionId, result.staleFileMeta, gen);
+      return result.exists;
+    } catch (err) {
+      if (err instanceof TimelineProjectionBusyError) throw err;
+      logger.debug({ err, sessionId, eventId }, 'TimelineProjection: hasEventId unavailable');
       return null;
     }
   }

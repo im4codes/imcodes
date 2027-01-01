@@ -167,6 +167,40 @@
   flex-wrap: wrap;
 }
 
+/* Allow chat-mode live captions to wrap cleanly so mobile users never lose trailing speech */
+.live-control-dock[data-entry-context="chat"] .live-control-live-strip {
+  align-items: flex-start;
+  height: auto;
+  min-height: 26px;
+  padding: 5px 8px;
+  overflow: visible;
+}
+
+.live-control-dock[data-entry-context="chat"] .live-control-mic-meter {
+  min-height: 16px;
+  align-items: center;
+}
+
+.live-control-dock[data-entry-context="chat"] .live-control-live-caption {
+  align-items: flex-start;
+  white-space: normal;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: visible;
+}
+
+.live-control-dock[data-entry-context="chat"] .live-control-live-role {
+  line-height: 1.4;
+}
+
+.live-control-dock[data-entry-context="chat"] .live-control-live-text {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: unset;
+  word-break: break-word;
+  line-height: 1.4;
+}
+
 /* Collapsed durable voice summary timeline card */
 .live-voice-summary-card {
   width: 100%;

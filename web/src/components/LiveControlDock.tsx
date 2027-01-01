@@ -12,6 +12,7 @@ import {
   useLiveControlTargets,
 } from '../lib/live-control/session-hub.js';
 import { LiveChatMediaButtons, LiveChatMediaPreview } from './LiveChatMediaControls.js';
+import { isSameBoundChatIdentity } from '../lib/live-control/brain-bridge.js';
 
 const WALL_VIEW_MODES: readonly LiveControlViewMode[] = ['wall_grid', 'single', 'carousel'];
 const AUTO_SCROLL_BOTTOM_THRESHOLD_PX = 48;
@@ -169,7 +170,13 @@ export function LiveControlDock() {
   const showRebindButton = isChatContext
     && Boolean(state.currentChatSessionName)
     && Boolean(state.boundChatSession)
-    && state.currentChatSessionName !== state.boundChatSession?.sessionName;
+    && !isSameBoundChatIdentity(state.boundChatSession, {
+      sessionName: state.currentChatSessionName,
+      serverId: state.currentChatServerId,
+      externalRelayOrigin: state.currentChatExternalRelayOrigin,
+      accountUserId: state.currentChatAccountUserId,
+      shareTargetKey: state.currentChatShareTargetKey,
+    });
   const showLogToggle = canShowLog;
   const showInterrupt = isActiveCall && state.assistantSpeaking;
   const showSettings = true;
@@ -276,6 +283,15 @@ export function LiveControlDock() {
                 liveControlSessionHub.rebindChatSession(
                   state.currentChatSessionName!,
                   state.currentChatSessionLabel ?? state.currentChatSessionName!,
+                  state.currentChatServerId
+                    ? {
+                        accountScope: liveControlFleetRegistry.getAccountScope(),
+                        serverId: state.currentChatServerId,
+                        externalRelayOrigin: state.currentChatExternalRelayOrigin ?? null,
+                        accountUserId: state.currentChatAccountUserId ?? null,
+                        shareTargetKey: state.currentChatShareTargetKey ?? 'owned',
+                      }
+                    : null,
                 );
               }}
             >

@@ -9955,11 +9955,22 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         ?? subSessionsRef.current.find((s) => s.sessionName === activeSession)?.label
         ?? activeSession)
       : null;
+    const liveTarget = activeBoundTargetRef.current;
+    const relayOrigin = liveTarget.externalRelayOrigin ?? null;
+    const shareKey = (!relayOrigin && liveTarget.shareTarget)
+      ? (shareTargetKey(liveTarget.shareTarget) ?? 'share')
+      : 'owned';
     liveControlFleetRegistry.patchState({
       currentChatSessionName: activeSession || null,
       currentChatSessionLabel: label,
+      currentChatServerId: liveTarget.serverId ?? selectedServerIdRef.current ?? null,
+      currentChatExternalRelayOrigin: relayOrigin,
+      currentChatAccountUserId: relayOrigin
+        ? (externalRelaysRef.current.find((r) => r.origin === relayOrigin)?.userId ?? null)
+        : (liveTarget.accountUserId ?? authRef.current?.userId ?? null),
+      currentChatShareTargetKey: shareKey,
     });
-  }, [activeSession]);
+  }, [activeSession, selectedServerId]);
   useEffect(() => {
     const adapter = createLiveControlBrainHostAdapter<ShareTarget>({
       getAccountScope: () => liveControlFleetRegistry.getAccountScope(),
@@ -9968,9 +9979,24 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       getSelectedServerId: () => selectedServerIdRef.current,
       getExternalRelayUserId: (origin) => externalRelaysRef.current.find((r) => r.origin === origin)?.userId ?? null,
       getShareTargetKey: shareTargetKey,
-      isReadOnlyShareTarget: (shareTarget) => Boolean(
-        shareTarget && selectedShareCoverageRoleRef.current && selectedShareCoverageRoleRef.current !== 'participant',
-      ),
+      isReadOnlyShareTarget: (shareTarget) => {
+        if (!shareTarget) return false;
+        const activeTarget = activeBoundTargetRef.current.shareTarget;
+        if (activeTarget && shareTargetKey(shareTarget) === shareTargetKey(activeTarget)) {
+          return Boolean(selectedShareCoverageRoleRef.current && selectedShareCoverageRoleRef.current !== 'participant');
+        }
+        return false;
+      },
+      canWriteVoiceSummaryTarget: (shareTarget) => {
+        if (!shareTarget) return true;
+        // Server share-policy only permits whole-server participants (not tab shares or viewers).
+        if (shareTarget.kind !== 'server') return false;
+        const activeTarget = activeBoundTargetRef.current.shareTarget;
+        if (activeTarget && shareTargetKey(shareTarget) === shareTargetKey(activeTarget)) {
+          return selectedShareCoverageRoleRef.current === 'participant';
+        }
+        return false;
+      },
       getSessions: () => [
         ...sessionsRef.current.map((s) => ({
           name: s.name,

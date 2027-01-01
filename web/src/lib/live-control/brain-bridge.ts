@@ -29,9 +29,12 @@ import { liveControlFleetRegistry, type LiveControlTranscriptEntry } from './fle
 import {
   buildChatHistorySeedSummary,
   buildVoiceDiscussionContext,
-  extractCleanChatTurns,
-  getScopedTimelineEventsForChat,
+  CHAT_HISTORY_INITIAL_MAX_CHARS,
   CHAT_HISTORY_ROLLING_MAX_CHARS,
+  dedupeTimelineEvents,
+  extractCleanChatTurns,
+  fitHistoryTurnsToBudget,
+  getScopedTimelineEventsForChat,
 } from './chat-history-bridge.js';
 
 export const BRAIN_SUMMARY_MAX_CHARS = 150;
@@ -106,6 +109,7 @@ export interface BrainHostAdapter {
     target?: BrainStopTarget,
   ) => BrainStopResult;
   isReadOnlyShare?: (scope?: BrainTargetScope) => boolean;
+  canWriteVoiceSummary?: (scope?: BrainTargetScope) => boolean;
   sendVoiceSummary?: (
     sessionName: string,
     payload: LiveControlVoiceSummaryPayload,
@@ -123,7 +127,18 @@ export interface PinnedChatSessionState {
   label: string;
   project?: string;
   scope: BrainTargetScope;
+  canWriteVoiceSummary: boolean;
 }
+
+interface PendingVoiceSummaryEntry {
+  callId: string;
+  accountScope: string;
+  sessionName: string;
+  scope: BrainTargetScope;
+  payload: LiveControlVoiceSummaryPayload;
+}
+
+const MAX_PENDING_VOICE_SUMMARIES = 16;
 
 export interface LiveBrainBinding {
   sessionEpoch: number;
@@ -187,6 +202,19 @@ function cloneRouting(routing?: BrainWsRoutingSnapshot): BrainWsRoutingSnapshot 
     ...(routing.shareTarget !== undefined ? { shareTarget: routing.shareTarget } : {}),
     ...(routing.isShare !== undefined ? { isShare: routing.isShare } : {}),
   };
+}
+
+export function isSameBoundChatIdentity(
+  a: { sessionName?: string | null; serverId?: string | null; externalRelayOrigin?: string | null; accountUserId?: string | null; shareTargetKey?: string | null } | null | undefined,
+  b: { sessionName?: string | null; serverId?: string | null; externalRelayOrigin?: string | null; accountUserId?: string | null; shareTargetKey?: string | null } | null | undefined,
+): boolean {
+  if (!a || !b) return false;
+  if ((a.sessionName?.trim() || '') !== (b.sessionName?.trim() || '')) return false;
+  if ((a.serverId?.trim() || '') !== (b.serverId?.trim() || '')) return false;
+  if ((a.externalRelayOrigin?.trim() || '') !== (b.externalRelayOrigin?.trim() || '')) return false;
+  if (a.accountUserId && b.accountUserId && a.accountUserId.trim() !== b.accountUserId.trim()) return false;
+  if (normalizeShareKey(a.shareTargetKey) !== normalizeShareKey(b.shareTargetKey)) return false;
+  return true;
 }
 
 function normalizeScope(raw: Partial<BrainTargetScope> & { serverId: string }): BrainTargetScope {
@@ -465,21 +493,24 @@ export class LiveControlBrainBridge {
   private pinnedChatRunning = false;
   private pinnedChatLastText = '';
   private sentVoiceSummaryCallIds = new Set<string>();
+  private pendingVoiceSummaries: PendingVoiceSummaryEntry[] = [];
   private pinnedChatDispatchCount = 0;
 
   registerHost(adapter: BrainHostAdapter | null): void {
     this.host = adapter;
   }
 
-  private clearSessionState(): void {
+  private clearSessionState(opts?: { preservePinnedChatState?: boolean }): void {
     this.clearDrainTimer();
     this.spokenQueue.length = 0;
     this.tasksByRef.clear();
     this.activeRefByScopeSession.clear();
     this.recentTerminalByKey.clear();
     this.injectInFlight = false;
-    this.pinnedChatRunning = false;
-    this.pinnedChatLastText = '';
+    if (!opts?.preservePinnedChatState) {
+      this.pinnedChatRunning = false;
+      this.pinnedChatLastText = '';
+    }
     this.bridgeEpoch += 1;
   }
 
@@ -491,6 +522,9 @@ export class LiveControlBrainBridge {
     const hostSession = this.host?.getSessions(scope).find((s) => s.name === cleanName);
     const resolvedLabel = label?.trim() || hostSession?.label?.trim() || cleanName;
     const busy = hostSession?.state === 'running' || hostSession?.state === 'streaming';
+    const canWrite = this.host?.canWriteVoiceSummary
+      ? Boolean(this.host.canWriteVoiceSummary(scope))
+      : !this.host?.isReadOnlyShare?.(scope);
     this.pinnedChat = {
       sessionName: cleanName,
       label: resolvedLabel,
@@ -499,6 +533,7 @@ export class LiveControlBrainBridge {
         ...scope,
         ...(scope.routing ? { routing: cloneRouting(scope.routing) } : {}),
       },
+      canWriteVoiceSummary: canWrite,
     };
     this.pinnedChatRunning = busy;
     this.pinnedChatLastText = '';
@@ -537,13 +572,29 @@ export class LiveControlBrainBridge {
     });
   }
 
+  clearPendingVoiceSummariesForAccountReset(): void {
+    this.pendingVoiceSummaries = [];
+    this.sentVoiceSummaryCallIds.clear();
+  }
+
+  getPendingVoiceSummaryCount(): number {
+    return this.pendingVoiceSummaries.length;
+  }
+
   getCurrentScope(): BrainTargetScope | null {
     return this.readCurrentScope();
   }
 
   isCurrentScopeReadOnlyShare(scope?: BrainTargetScope | null): boolean {
     if (!this.host?.isReadOnlyShare) return false;
-    return Boolean(this.host.isReadOnlyShare(scope ?? this.pinnedChat?.scope ?? this.readCurrentScope() ?? undefined));
+    return Boolean(this.host.isReadOnlyShare(scope ?? this.readCurrentScope() ?? undefined));
+  }
+
+  canWriteVoiceSummaryForScope(scope?: BrainTargetScope | null): boolean {
+    if (this.host?.canWriteVoiceSummary) {
+      return Boolean(this.host.canWriteVoiceSummary(scope ?? this.readCurrentScope() ?? undefined));
+    }
+    return !this.isCurrentScopeReadOnlyShare(scope);
   }
 
   buildInitialChatHistorySeed(sessionName?: string, label?: string): string {
@@ -569,24 +620,54 @@ export class LiveControlBrainBridge {
       : undefined;
 
     let events = getScopedTimelineEventsForChat(scope, sessionName);
-    let turns = extractCleanChatTurns(events, { limit, beforeTs });
+    let turns = extractCleanChatTurns(dedupeTimelineEvents(events), { limit, beforeTs });
     if (turns.length < limit && this.host?.fetchOlderTimelineEvents) {
       try {
         const older = await this.host.fetchOlderTimelineEvents(sessionName, { beforeTs, limit: limit * 3 }, scope);
         if (Array.isArray(older) && older.length > 0) {
-          events = [...older, ...events];
+          events = dedupeTimelineEvents([...older, ...events]);
           turns = extractCleanChatTurns(events, { limit, beforeTs });
         }
       } catch {
         // Return whatever clean turns are already cached.
       }
     }
+    const fitted = fitHistoryTurnsToBudget(turns, CHAT_HISTORY_INITIAL_MAX_CHARS);
     return {
       ok: true,
       sessionName,
-      turns,
-      count: turns.length,
+      turns: fitted,
+      count: fitted.length,
     };
+  }
+
+  flushPendingVoiceSummaries(): number {
+    if (!this.host?.sendVoiceSummary || this.pendingVoiceSummaries.length === 0) return 0;
+    const currentAccount = this.readCurrentScope()?.accountScope ?? liveControlFleetRegistry.getAccountScope();
+    let flushed = 0;
+    const remaining: PendingVoiceSummaryEntry[] = [];
+    for (const item of this.pendingVoiceSummaries) {
+      if (item.accountScope !== currentAccount) continue;
+      if (this.sentVoiceSummaryCallIds.has(item.callId)) continue;
+      const sent = this.host.sendVoiceSummary(item.sessionName, item.payload, item.scope);
+      if (sent) {
+        this.rememberSentCallId(item.callId);
+        flushed += 1;
+      } else {
+        remaining.push(item);
+      }
+    }
+    this.pendingVoiceSummaries = remaining;
+    return flushed;
+  }
+
+  private rememberSentCallId(callId: string): void {
+    this.sentVoiceSummaryCallIds.add(callId);
+    while (this.sentVoiceSummaryCallIds.size > 128) {
+      const oldest = this.sentVoiceSummaryCallIds.values().next().value;
+      if (oldest === undefined) break;
+      this.sentVoiceSummaryCallIds.delete(oldest);
+    }
   }
 
   sendVoiceSummaryOnHangup(meta: {
@@ -601,7 +682,7 @@ export class LiveControlBrainBridge {
   }): boolean {
     if (!this.pinnedChat || !this.host?.sendVoiceSummary) return false;
     if (!meta.callId || this.sentVoiceSummaryCallIds.has(meta.callId)) return false;
-    if (this.host.isReadOnlyShare?.(this.pinnedChat.scope)) return false;
+    if (!this.pinnedChat.canWriteVoiceSummary) return false;
     const payload = buildVoiceCallSummaryPayload({
       callId: meta.callId,
       startedAt: meta.startedAt,
@@ -615,14 +696,26 @@ export class LiveControlBrainBridge {
     if (!payload) return false;
     const sent = this.host.sendVoiceSummary(this.pinnedChat.sessionName, payload, this.pinnedChat.scope);
     if (sent) {
-      this.sentVoiceSummaryCallIds.add(meta.callId);
-      while (this.sentVoiceSummaryCallIds.size > 128) {
-        const oldest = this.sentVoiceSummaryCallIds.values().next().value;
-        if (oldest === undefined) break;
-        this.sentVoiceSummaryCallIds.delete(oldest);
+      this.rememberSentCallId(meta.callId);
+      return true;
+    }
+    // Retain bounded account-scoped pending summary for retry once the bound WS reconnects.
+    if (!this.pendingVoiceSummaries.some((p) => p.callId === meta.callId)) {
+      this.pendingVoiceSummaries.push({
+        callId: meta.callId,
+        accountScope: this.pinnedChat.scope.accountScope,
+        sessionName: this.pinnedChat.sessionName,
+        scope: {
+          ...this.pinnedChat.scope,
+          ...(this.pinnedChat.scope.routing ? { routing: cloneRouting(this.pinnedChat.scope.routing) } : {}),
+        },
+        payload,
+      });
+      while (this.pendingVoiceSummaries.length > MAX_PENDING_VOICE_SUMMARIES) {
+        this.pendingVoiceSummaries.shift();
       }
     }
-    return sent;
+    return false;
   }
 
   /** Clear all tracked tasks, spoken queues, and completion cooldowns while keeping host/binding. */
@@ -630,13 +723,22 @@ export class LiveControlBrainBridge {
     this.clearSessionState();
   }
 
-  bindLiveSession(binding: LiveBrainBinding): void {
-    this.clearSessionState();
+  bindLiveSession(binding: LiveBrainBinding, opts?: { preservePinnedChatState?: boolean }): void {
+    this.clearSessionState({ preservePinnedChatState: opts?.preservePinnedChatState });
     this.binding = binding;
+    if (opts?.preservePinnedChatState && this.pinnedChat && this.host) {
+      const hostSession = this.host.getSessions(this.pinnedChat.scope)
+        .find((s) => s.name === this.pinnedChat!.sessionName);
+      if (hostSession?.state === 'running' || hostSession?.state === 'streaming') {
+        this.pinnedChatRunning = true;
+        liveControlFleetRegistry.patchState({ chatBoundSessionBusy: true });
+      }
+    }
+    this.flushPendingVoiceSummaries();
   }
 
-  unbindLiveSession(): void {
-    this.clearSessionState();
+  unbindLiveSession(opts?: { preservePinnedChatState?: boolean }): void {
+    this.clearSessionState({ preservePinnedChatState: opts?.preservePinnedChatState });
     this.binding = null;
   }
 
@@ -1089,6 +1191,7 @@ export class LiveControlBrainBridge {
   }
 
   ingestSessionEvent(event: BrainSessionEventInput): void {
+    this.flushPendingVoiceSummaries();
     const matched = this.findActiveTaskForEvent(event.sessionName, {
       serverId: event.serverId,
       externalRelayOrigin: event.externalRelayOrigin,
@@ -1231,6 +1334,7 @@ export class LiveControlBrainBridge {
 
   /** Trigger drain immediately when a provider finishes connecting or rolling reconnect. */
   notifyProviderReady(): void {
+    this.flushPendingVoiceSummaries();
     if (this.spokenQueue.length > 0 && !this.injectInFlight) {
       this.clearDrainTimer();
       this.scheduleSpokenDrain();

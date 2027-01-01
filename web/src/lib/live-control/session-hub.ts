@@ -39,7 +39,11 @@ import { P2pRealtimeWebSocket } from './p2p-realtime-socket.js';
 import { VisionSourceRouter } from './vision-router.js';
 import { LiveControlActionExecutor } from './control-executor.js';
 import { LiveAudioIo } from './audio-io.js';
-import { liveControlBrainBridge, type BrainTargetScope } from './brain-bridge.js';
+import {
+  isSameBoundChatIdentity,
+  liveControlBrainBridge,
+  type BrainTargetScope,
+} from './brain-bridge.js';
 import { createLiveControlProvider } from './provider-registry.js';
 import {
   ChatMediaCaptureController,
@@ -135,7 +139,8 @@ export class LiveControlSessionHub {
       this.sessionEpoch += 1;
       this.chatMedia?.resetForAccountSwitch();
       liveControlBrainBridge.clearPinnedChatSession();
-      void this.cleanupSession('idle', null);
+      liveControlBrainBridge.clearPendingVoiceSummariesForAccountReset();
+      void this.cleanupSession('idle', null, null, { persistVoiceSummary: false });
     });
   }
 
@@ -181,7 +186,37 @@ export class LiveControlSessionHub {
   ): boolean {
     const cleanName = sessionName.trim();
     if (!cleanName) return false;
-    if (liveControlBrainBridge.isCurrentScopeReadOnlyShare(scope)) return false;
+    if (!liveControlBrainBridge.canWriteVoiceSummaryForScope(scope)) return false;
+
+    const prevState = liveControlFleetRegistry.getState();
+    const isActiveSession = prevState.connectionState === 'connected' || prevState.connectionState === 'connecting';
+    const resolvedScope = scope ?? liveControlBrainBridge.getCurrentScope();
+    const targetIdentity = {
+      sessionName: cleanName,
+      serverId: resolvedScope?.serverId ?? null,
+      externalRelayOrigin: resolvedScope?.externalRelayOrigin ?? null,
+      accountUserId: resolvedScope?.accountUserId ?? null,
+      shareTargetKey: resolvedScope?.shareTargetKey ?? null,
+    };
+
+    // Active chat call: rebind in place if target changed, keeping live media/audio consistent.
+    if (prevState.open && prevState.entryContext === 'chat' && isActiveSession) {
+      if (!isSameBoundChatIdentity(prevState.boundChatSession, targetIdentity)) {
+        return this.rebindChatSession(cleanName, label, scope);
+      }
+      return true;
+    }
+
+    // Switching from desktop/wall/local into chat: settle and tear down previous mode first.
+    if (prevState.entryContext !== 'chat' && (this.provider !== null || isActiveSession)) {
+      this.sessionEpoch += 1;
+      void this.cleanupSession('idle', null, null, {
+        releaseLocalStream: true,
+        clearTransient: true,
+        persistVoiceSummary: false,
+      });
+    }
+
     const pinned = liveControlBrainBridge.pinChatSession(cleanName, label, scope);
     if (!pinned) return false;
     const hasLocalFallback = Boolean(canUseLocalLiveControl() && liveControlFleetRegistry.getLocalTarget());
@@ -262,11 +297,16 @@ export class LiveControlSessionHub {
   rebindChatSession(sessionName: string, label?: string, scope?: BrainTargetScope | null): boolean {
     const cleanName = sessionName.trim();
     if (!cleanName) return false;
-    if (liveControlBrainBridge.isCurrentScopeReadOnlyShare(scope)) return false;
+    if (!liveControlBrainBridge.canWriteVoiceSummaryForScope(scope)) return false;
     const pinned = liveControlBrainBridge.pinChatSession(cleanName, label, scope);
     if (!pinned) return false;
+    const seed = liveControlBrainBridge.buildInitialChatHistorySeed(pinned.sessionName, pinned.label);
+    const nextPrompt = buildChatSystemPrompt(pinned.label, pinned.sessionName);
+    this.provider?.updateChatContext?.({
+      systemPromptOverride: nextPrompt,
+      initialContextSummary: seed,
+    });
     if (this.provider?.sendText && this.provider.isReady?.() !== false) {
-      const seed = liveControlBrainBridge.buildInitialChatHistorySeed(pinned.sessionName, pinned.label);
       const notice = seed
         ? `Conversation rebound to chat session "${pinned.label}" (${pinned.sessionName}).\n${seed}`
         : `Conversation rebound to chat session "${pinned.label}" (${pinned.sessionName}).`;
@@ -292,6 +332,16 @@ export class LiveControlSessionHub {
       ? (entryContext === 'wall' ? 'wall_grid' : 'single')
       : initialMode;
     const prevState = liveControlFleetRegistry.getState();
+    // Switching from chat mode back into remote desktop/wall/local: settle & release chat capture and pin.
+    if (prevState.entryContext === 'chat') {
+      this.sessionEpoch += 1;
+      void this.cleanupSession('idle', null, null, {
+        releaseLocalStream: true,
+        clearTransient: true,
+        persistVoiceSummary: true,
+      });
+      liveControlBrainBridge.clearPinnedChatSession();
+    }
     const clearFallback = entryContext !== 'local'
       && prevState.lastFallbackReason !== null
       && LOCAL_DISPLAY_FALLBACK_REASONS.has(prevState.lastFallbackReason);
@@ -434,7 +484,12 @@ export class LiveControlSessionHub {
     nextState: 'idle' | 'disconnected' | 'error',
     errorCode: string | null,
     detail: string | null = null,
-    options?: { releaseLocalStream?: boolean; clearTransient?: boolean; persistVoiceSummary?: boolean },
+    options?: {
+      releaseLocalStream?: boolean;
+      clearTransient?: boolean;
+      persistVoiceSummary?: boolean;
+      preservePinnedChatState?: boolean;
+    },
   ): Promise<void> {
     if (this.cleaningUp) return;
     this.cleaningUp = true;
@@ -482,7 +537,9 @@ export class LiveControlSessionHub {
         this.resumeUnsub = null;
       }
       this.lastTopologyFingerprint = '';
-      liveControlBrainBridge.unbindLiveSession();
+      liveControlBrainBridge.unbindLiveSession({
+        preservePinnedChatState: options?.preservePinnedChatState === true,
+      });
       this.visionRouter.stop({ releaseLocalStream: releaseLocal });
       if (this.audioIo) {
         this.audioIo.dispose();
@@ -530,6 +587,7 @@ export class LiveControlSessionHub {
       releaseLocalStream: !preservePreConnectShare,
       clearTransient: false,
       persistVoiceSummary: false,
+      preservePinnedChatState: liveControlFleetRegistry.getState().entryContext === 'chat',
     });
     const myEpoch = this.sessionEpoch + 1;
     this.sessionEpoch = myEpoch;
@@ -812,16 +870,23 @@ export class LiveControlSessionHub {
       isSpeaking: () => liveControlFleetRegistry.getState().assistantSpeaking,
       isPlaybackActive: () => this.audioIo?.isPlaybackActive(350) ?? false,
       injectSpokenEvent: async (text) => {
-        if (!isCurrentEpoch() || this.provider !== provider || !provider.sendText) {
+        if (!isCurrentEpoch() || this.provider !== provider) {
           return false;
         }
         if (provider.isReady && !provider.isReady()) {
           return false;
         }
-        await provider.sendText(text);
-        return true;
+        if (provider.sendSpokenEvent) {
+          await provider.sendSpokenEvent(text);
+          return true;
+        }
+        if (provider.sendText) {
+          await provider.sendText(text);
+          return true;
+        }
+        return false;
       },
-    });
+    }, { preservePinnedChatState: isChatMode });
 
     if (!isChatMode) {
       this.sourceChangeUnsub = this.visionRouter.onSourceChange(() => {

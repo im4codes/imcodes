@@ -147,6 +147,10 @@ export interface LiveControlUiState {
   chatBoundSessionBusy: boolean;
   currentChatSessionName: string | null;
   currentChatSessionLabel: string | null;
+  currentChatServerId: string | null;
+  currentChatExternalRelayOrigin: string | null;
+  currentChatAccountUserId: string | null;
+  currentChatShareTargetKey: string | null;
   activeCallId: string | null;
   activeRouteKind: 'direct' | 'relay' | 'unknown' | null;
   busyTakeoverPending: boolean;
@@ -290,6 +294,10 @@ function createInitialUiState(): LiveControlUiState {
     chatBoundSessionBusy: false,
     currentChatSessionName: null,
     currentChatSessionLabel: null,
+    currentChatServerId: null,
+    currentChatExternalRelayOrigin: null,
+    currentChatAccountUserId: null,
+    currentChatShareTargetKey: null,
     activeCallId: null,
     activeRouteKind: null,
     busyTakeoverPending: false,

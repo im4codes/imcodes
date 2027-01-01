@@ -47,7 +47,7 @@ export interface ChatMediaCaptureOptions {
 }
 
 const DEFAULT_FRAME_INTERVAL_MS = 1_000;
-const DEFAULT_KEEPALIVE_MS = 5_000;
+const DEFAULT_KEEPALIVE_MS = 2_500;
 const DEFAULT_MAX_WIDTH = 864;
 const DEFAULT_JPEG_QUALITY = 0.72;
 

@@ -285,6 +285,9 @@ export class OpenAiRealtimeLiveControlProvider implements LiveControlProvider {
             audio: {
               input: {
                 format: { type: 'audio/pcm', rate: 24_000 },
+                ...(opts.systemPromptOverride || opts.inputModeOverride
+                  ? { transcription: { model: 'gpt-4o-mini-transcribe' } }
+                  : {}),
               },
               output: {
                 format: { type: 'audio/pcm', rate: 24_000 },
@@ -389,6 +392,12 @@ export class OpenAiRealtimeLiveControlProvider implements LiveControlProvider {
         content: [{ type: 'input_text', text }],
       },
     });
+  }
+
+  async sendSpokenEvent(text: string): Promise<void> {
+    if (!this.sessionReady) return;
+    await this.sendText(text);
+    this.sendJson({ type: 'response.create' });
   }
 
   async interrupt(): Promise<void> {

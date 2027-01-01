@@ -414,6 +414,21 @@ class TimelineStore {
     return events;
   }
 
+  async hasEventIdPreferred(sessionName: string, eventId: string): Promise<boolean> {
+    if (this.isPrivateSession(sessionName)) return false;
+    let exists: boolean | null;
+    try {
+      exists = await timelineProjection.hasEventId(sessionName, eventId);
+    } catch (err) {
+      if (err instanceof TimelineProjectionBusyError) {
+        throw new TimelinePreferredReadError(TIMELINE_HISTORY_ERROR_REASONS.PROJECTION_BUSY);
+      }
+      throw err;
+    }
+    if (exists === null) throw new TimelinePreferredReadError(TIMELINE_HISTORY_ERROR_REASONS.PROJECTION_UNAVAILABLE);
+    return exists;
+  }
+
   async readCompletedTextTail(sessionName: string, limit = 50, options?: TimelineTextTailOptions): Promise<TimelineEvent[]> {
     if (this.isPrivateSession(sessionName)) return [];
     let events: TimelineEvent[] | null;

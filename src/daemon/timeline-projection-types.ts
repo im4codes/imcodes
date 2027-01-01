@@ -57,6 +57,7 @@ export interface ProjectionWorkerRequestMap {
   queryByTypes: Required<Pick<TimelineProjectionQuery, 'sessionId' | 'types'>> & Omit<TimelineProjectionQuery, 'types'>;
   queryCompletedTextTail: { sessionId: string; limit?: number; options?: TimelineTextTailOptions };
   queryLatest: { sessionId: string; includeMeta?: boolean };
+  hasEventId: { sessionId: string; eventId: string };
   syncIfStale: { sessionId: string; expectedSize: number; expectedMtimeMs: number };
   rebuildSession: { sessionId: string };
   pruneSessionToAuthoritative: { sessionId: string; keepLast: number };
@@ -72,6 +73,7 @@ export interface ProjectionWorkerResponseMap {
   queryByTypes: TimelineProjectionQueryResult | TimelineProjectionNeedsWriterResult;
   queryCompletedTextTail: TimelineProjectionCompletedText | TimelineProjectionNeedsWriterResult;
   queryLatest: { epoch: number; seq: number } | TimelineProjectionLatestEnvelope | TimelineProjectionNeedsWriterResult | null;
+  hasEventId: { exists: boolean; staleFileMeta?: { size: number; mtimeMs: number } } | TimelineProjectionNeedsWriterResult;
   syncIfStale: boolean;
   rebuildSession: boolean;
   pruneSessionToAuthoritative: boolean;

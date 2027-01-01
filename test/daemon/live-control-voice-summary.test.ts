@@ -12,6 +12,7 @@ import {
 
 const mockGetSession = vi.fn();
 const mockEmit = vi.fn();
+const mockHasEventIdPreferred = vi.fn();
 const mockReadByTypesPreferred = vi.fn();
 const mockReadCompletedTextTail = vi.fn();
 
@@ -27,6 +28,7 @@ vi.mock('../../src/daemon/timeline-emitter.js', () => ({
 
 vi.mock('../../src/daemon/timeline-store.js', () => ({
   timelineStore: {
+    hasEventIdPreferred: (...args: unknown[]) => mockHasEventIdPreferred(...args),
     readByTypesPreferred: (...args: unknown[]) => mockReadByTypesPreferred(...args),
     readCompletedTextTail: (...args: unknown[]) => mockReadCompletedTextTail(...args),
   },
@@ -34,6 +36,7 @@ vi.mock('../../src/daemon/timeline-store.js', () => ({
 
 import {
   __resetVoiceSummaryDedupForTests,
+  deriveVoiceSummaryEventId,
   handleAppendVoiceSummary,
 } from '../../src/daemon/live-control-voice-summary.js';
 import { readSessionTextMessages } from '../../src/daemon/session-history.js';
@@ -43,6 +46,7 @@ describe('live-control voice summary shared contract & daemon handler', () => {
     vi.clearAllMocks();
     __resetVoiceSummaryDedupForTests();
     mockGetSession.mockReturnValue({ name: 'deck_test_brain' });
+    mockHasEventIdPreferred.mockResolvedValue(false);
     mockReadByTypesPreferred.mockResolvedValue([]);
     mockReadCompletedTextTail.mockResolvedValue([]);
   });
@@ -95,7 +99,7 @@ describe('live-control voice summary shared contract & daemon handler', () => {
     expect(bytes).toBeLessThanOrEqual(LIVE_CONTROL_VOICE_SUMMARY_LIMITS.maxTotalBytes);
   });
 
-  it('persists once idempotently with zero wakeup and checks session ownership', async () => {
+  it('persists once idempotently with deterministic eventId and checks session ownership', async () => {
     const send = vi.fn();
     const serverLink = { send } as never;
 
@@ -124,6 +128,7 @@ describe('live-control voice summary shared contract & daemon handler', () => {
     expect(missing.error).toBe(LIVE_CONTROL_VOICE_SUMMARY_ERRORS.SESSION_NOT_FOUND);
     expect(mockEmit).not.toHaveBeenCalled();
 
+    const expectedEventId = deriveVoiceSummaryEventId('deck_test_brain', 'vc_dedup_1');
     const first = await handleAppendVoiceSummary({
       type: LIVE_CONTROL_VOICE_SUMMARY_COMMAND,
       commandId: 'cmd_1',
@@ -136,7 +141,7 @@ describe('live-control voice summary shared contract & daemon handler', () => {
       'deck_test_brain',
       LIVE_CONTROL_VOICE_SUMMARY_TIMELINE_EVENT,
       payload,
-      { source: 'daemon', confidence: 'high' },
+      { source: 'daemon', confidence: 'high', eventId: expectedEventId },
     );
 
     const dup = await handleAppendVoiceSummary({
@@ -149,16 +154,74 @@ describe('live-control voice summary shared contract & daemon handler', () => {
     expect(mockEmit).toHaveBeenCalledTimes(1);
   });
 
-  it('deduplicates against already-persisted SQLite timeline rows after restart', async () => {
+  it('serializes concurrent same-callId requests so only one emit fires', async () => {
+    let resolveLookup!: (v: boolean) => void;
+    mockHasEventIdPreferred.mockImplementationOnce(
+      () => new Promise<boolean>((resolve) => { resolveLookup = resolve; }),
+    );
     const serverLink = { send: vi.fn() } as never;
-    mockReadByTypesPreferred.mockResolvedValueOnce([
-      {
-        eventId: 'ev_existing',
-        type: LIVE_CONTROL_VOICE_SUMMARY_TIMELINE_EVENT,
-        ts: 2000,
-        payload: { callId: 'vc_restart_1' },
+    const cmd = {
+      type: LIVE_CONTROL_VOICE_SUMMARY_COMMAND,
+      sessionName: 'deck_test_brain',
+      payload: {
+        callId: 'vc_race_1',
+        startedAt: 1000,
+        endedAt: 2000,
+        turns: [{ role: 'user', text: 'Concurrent retry', ts: 1500 }],
       },
-    ]);
+    };
+
+    const p1 = handleAppendVoiceSummary({ ...cmd, commandId: 'c1' }, serverLink);
+    const p2 = handleAppendVoiceSummary({ ...cmd, commandId: 'c2' }, serverLink);
+    resolveLookup(false);
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect([r1.deduplicated, r2.deduplicated].sort()).toEqual([false, true]);
+    expect(mockEmit).toHaveBeenCalledTimes(1);
+    expect(mockHasEventIdPreferred).toHaveBeenCalledTimes(1);
+  });
+
+  it('fails closed when exact lookup errors and isolates identical callIds across sessions', async () => {
+    const serverLink = { send: vi.fn() } as never;
+    mockHasEventIdPreferred.mockRejectedValueOnce(new Error('projection_busy'));
+    const failed = await handleAppendVoiceSummary({
+      type: LIVE_CONTROL_VOICE_SUMMARY_COMMAND,
+      commandId: 'cmd_fail',
+      sessionName: 'deck_test_brain',
+      payload: {
+        callId: 'vc_err_1',
+        startedAt: 1000,
+        endedAt: 2000,
+        turns: [{ role: 'user', text: 'Should not emit on lookup failure', ts: 1500 }],
+      },
+    }, serverLink);
+    expect(failed.ok).toBe(false);
+    expect(mockEmit).not.toHaveBeenCalled();
+
+    mockHasEventIdPreferred.mockResolvedValue(false);
+    mockGetSession.mockReturnValue({ name: 'other' });
+    const s1 = await handleAppendVoiceSummary({
+      type: LIVE_CONTROL_VOICE_SUMMARY_COMMAND,
+      commandId: 's1',
+      sessionName: 'deck_a_brain',
+      payload: { callId: 'vc_shared', startedAt: 1, endedAt: 2, turns: [{ role: 'user', text: 'A', ts: 1 }] },
+    }, serverLink);
+    const s2 = await handleAppendVoiceSummary({
+      type: LIVE_CONTROL_VOICE_SUMMARY_COMMAND,
+      commandId: 's2',
+      sessionName: 'deck_b_brain',
+      payload: { callId: 'vc_shared', startedAt: 1, endedAt: 2, turns: [{ role: 'user', text: 'B', ts: 1 }] },
+    }, serverLink);
+    expect(s1.deduplicated).toBe(false);
+    expect(s2.deduplicated).toBe(false);
+    expect(mockEmit).toHaveBeenCalledTimes(2);
+    expect(deriveVoiceSummaryEventId('deck_a_brain', 'vc_shared'))
+      .not.toBe(deriveVoiceSummaryEventId('deck_b_brain', 'vc_shared'));
+  });
+
+  it('deduplicates against already-persisted SQLite timeline rows after restart (no 100-row cap)', async () => {
+    const serverLink = { send: vi.fn() } as never;
+    const expectedEventId = deriveVoiceSummaryEventId('deck_test_brain', 'vc_restart_1');
+    mockHasEventIdPreferred.mockResolvedValueOnce(true);
     const res = await handleAppendVoiceSummary({
       type: LIVE_CONTROL_VOICE_SUMMARY_COMMAND,
       commandId: 'cmd_restart',
@@ -171,6 +234,7 @@ describe('live-control voice summary shared contract & daemon handler', () => {
       },
     }, serverLink);
     expect(res).toEqual({ ok: true, deduplicated: true });
+    expect(mockHasEventIdPreferred).toHaveBeenCalledWith('deck_test_brain', expectedEventId);
     expect(mockEmit).not.toHaveBeenCalled();
   });
 

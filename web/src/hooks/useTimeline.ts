@@ -1803,7 +1803,7 @@ function subscribeCache(cacheKey: string, listener: (events: TimelineEvent[]) =>
   return store.subscribe(wrapped);
 }
 
-function scopeRelayServerId(
+export function scopeRelayServerId(
   serverId: string | null | undefined,
   externalRelayOrigin?: string | null,
 ): string | null | undefined {
@@ -1816,7 +1816,7 @@ function scopeRelayServerId(
   return serverId ? `relay:${normalized}\0${serverId}` : `relay:${normalized}`;
 }
 
-function scopeCacheKey(serverId: string | null | undefined, sessionId: string): string {
+export function scopeCacheKey(serverId: string | null | undefined, sessionId: string): string {
   return scopeIncognitoTimelineCacheKey(serverId, sessionId);
 }
 

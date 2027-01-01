@@ -11,7 +11,7 @@
  *   (~1,600 chars), and distilled voice-discussion context (~600 chars).
  */
 import type { TimelineEvent } from '../../ws-client.js';
-import { getCachedTimelineEvents } from '../../hooks/useTimeline.js';
+import { getCachedTimelineEvents, scopeRelayServerId } from '../../hooks/useTimeline.js';
 import {
   LIVE_CONTROL_VOICE_SUMMARY_TIMELINE_EVENT,
   formatVoiceSummaryForHistory,
@@ -94,24 +94,37 @@ export function extractCleanChatTurns(
   return turns.slice(-limit);
 }
 
+export function dedupeTimelineEvents(events: readonly TimelineEvent[]): TimelineEvent[] {
+  const seen = new Set<string>();
+  const out: TimelineEvent[] = [];
+  for (const ev of events) {
+    if (!ev) continue;
+    const key = ev.eventId ? `id:${ev.eventId}` : `ts:${ev.ts}:${ev.type}:${ev.seq ?? 0}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(ev);
+  }
+  return out;
+}
+
+export function fitHistoryTurnsToBudget(
+  turns: readonly CleanChatTurn[],
+  maxChars = CHAT_HISTORY_INITIAL_MAX_CHARS,
+): CleanChatTurn[] {
+  return fitTurnsToCharBudget(turns, maxChars);
+}
+
 /**
- * Resolve timeline cache events matching the exact bound target scope.
- * Never falls back to an unrelated server or account cache key.
+ * Resolve timeline cache events matching the exact bound target scope using
+ * `useTimeline`'s canonical `scopeRelayServerId` helper (never hand-roll keys).
  */
 export function getScopedTimelineEventsForChat(
   scope: BrainTargetScope | null | undefined,
   sessionName: string,
 ): TimelineEvent[] {
   if (!scope || !sessionName) return [];
-  const serverId = scope.externalRelayOrigin
-    ? `relay:${scope.externalRelayOrigin}:${scope.serverId}`
-    : scope.serverId;
-  const scoped = getCachedTimelineEvents(serverId, sessionName);
-  if (scoped.length > 0) return scoped;
-  if (!scope.externalRelayOrigin) {
-    return getCachedTimelineEvents(scope.serverId, sessionName);
-  }
-  return [];
+  const scopedServerId = scopeRelayServerId(scope.serverId, scope.externalRelayOrigin);
+  return getCachedTimelineEvents(scopedServerId, sessionName);
 }
 
 function fitTurnsToCharBudget(turns: readonly CleanChatTurn[], maxChars: number): CleanChatTurn[] {

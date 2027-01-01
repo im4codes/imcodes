@@ -1,5 +1,5 @@
 import { useTranslation } from 'react-i18next';
-import { liveControlBrainBridge } from '../lib/live-control/brain-bridge.js';
+import { isSameBoundChatIdentity, liveControlBrainBridge } from '../lib/live-control/brain-bridge.js';
 import { liveControlSessionHub, useLiveControlState } from '../lib/live-control/session-hub.js';
 
 export interface LiveChatVoiceTriggerProps {
@@ -27,12 +27,30 @@ export function LiveChatVoiceTrigger({
   const state = useLiveControlState();
 
   const currentScope = liveControlBrainBridge.getCurrentScope();
-  const isReadOnly = readOnly || liveControlBrainBridge.isCurrentScopeReadOnlyShare(currentScope);
-  if (isReadOnly || !sessionId) return null;
+  const targetScope = currentScope && currentScope.serverId === (serverId ?? currentScope.serverId)
+    && (currentScope.externalRelayOrigin ?? null) === (externalRelayOrigin ?? null)
+    ? currentScope
+    : (serverId
+        ? {
+            accountScope: currentScope?.accountScope ?? 'default',
+            serverId,
+            externalRelayOrigin: externalRelayOrigin ?? null,
+            accountUserId: currentScope?.accountUserId ?? null,
+            shareTargetKey: 'owned',
+          }
+        : currentScope);
+  const canWrite = !readOnly && liveControlBrainBridge.canWriteVoiceSummaryForScope(targetScope);
+  if (!canWrite || !sessionId) return null;
 
   const isCallOnThisSession = state.open
     && state.entryContext === 'chat'
-    && state.boundChatSession?.sessionName === sessionId;
+    && isSameBoundChatIdentity(state.boundChatSession, {
+      sessionName: sessionId,
+      serverId: targetScope?.serverId ?? serverId ?? null,
+      externalRelayOrigin: targetScope?.externalRelayOrigin ?? externalRelayOrigin ?? null,
+      accountUserId: targetScope?.accountUserId ?? null,
+      shareTargetKey: targetScope?.shareTargetKey ?? null,
+    });
   const isActiveOnThisSession = isCallOnThisSession
     && (state.connectionState === 'connected' || state.connectionState === 'connecting');
 
@@ -41,17 +59,7 @@ export function LiveChatVoiceTrigger({
       liveControlSessionHub.closeDock();
       return;
     }
-    const baseScope = currentScope && currentScope.serverId === (serverId ?? currentScope.serverId)
-      ? currentScope
-      : (serverId
-          ? {
-              accountScope: currentScope?.accountScope ?? 'default',
-              serverId,
-              externalRelayOrigin: externalRelayOrigin ?? null,
-              accountUserId: currentScope?.accountUserId ?? null,
-            }
-          : null);
-    liveControlSessionHub.openChatCall(sessionId, sessionLabel || sessionId, baseScope);
+    liveControlSessionHub.openChatCall(sessionId, sessionLabel || sessionId, targetScope);
   };
 
   const label = isActiveOnThisSession

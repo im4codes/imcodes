@@ -2,13 +2,18 @@
  * Strictly non-triggering durable timeline persistence for realtime chat voice
  * call summaries (`live_control.append_voice_summary`).
  *
- * Security & liveness invariants:
+ * Security, atomicity & liveness invariants:
  * - Verifies session ownership before writing.
  * - Validates and bounds every field via `sanitizeLiveControlVoiceSummaryPayload`.
- * - Deduplicates by `(sessionName, callId)` against both an in-memory bounded
- *   set and persisted SQLite timeline rows so retries/reconnects never duplicate.
+ * - Uses a deterministic `eventId` derived from `(sessionName, callId)`.
+ * - Serializes concurrent requests for the same `(sessionName, callId)` with an
+ *   in-flight promise lock so two concurrent commands can never both emit.
+ * - Checks exact persisted SQLite rows via `timelineStore.hasEventIdPreferred`
+ *   (no 100-row tail cap) and fails closed on lookup errors instead of treating
+ *   failures as non-existent.
  * - NEVER touches any agent send queue, PTY, or transport provider.
  */
+import { createHash } from 'node:crypto';
 import {
   LIVE_CONTROL_VOICE_SUMMARY_ERRORS,
   LIVE_CONTROL_VOICE_SUMMARY_TIMELINE_EVENT,
@@ -22,9 +27,17 @@ import type { ServerLink } from './server-link.js';
 import logger from '../util/logger.js';
 
 const MAX_SEEN_CALL_IDS_PER_SESSION = 256;
-const MAX_PERSISTED_LOOKUP_LIMIT = 100;
 
 const seenCallIdsBySession = new Map<string, Set<string>>();
+const inFlightByKey = new Map<string, Promise<{ ok: boolean; deduplicated?: boolean; error?: LiveControlVoiceSummaryErrorCode }>>();
+
+export function deriveVoiceSummaryEventId(sessionName: string, callId: string): string {
+  const hash = createHash('sha256')
+    .update(`${sessionName}\0${callId}`)
+    .digest('hex')
+    .slice(0, 24);
+  return `lcvs_${hash}`;
+}
 
 function rememberCallId(sessionName: string, callId: string): void {
   let set = seenCallIdsBySession.get(sessionName);
@@ -41,28 +54,11 @@ function rememberCallId(sessionName: string, callId: string): void {
   }
 }
 
-async function hasExistingCallId(sessionName: string, callId: string): Promise<boolean> {
-  if (seenCallIdsBySession.get(sessionName)?.has(callId)) {
-    return true;
+async function checkPersistedEventId(sessionName: string, eventId: string): Promise<boolean> {
+  if (typeof timelineStore.hasEventIdPreferred === 'function') {
+    return timelineStore.hasEventIdPreferred(sessionName, eventId);
   }
-  if (typeof timelineStore.readByTypesPreferred !== 'function') {
-    return false;
-  }
-  try {
-    const existing = await timelineStore.readByTypesPreferred(
-      sessionName,
-      [LIVE_CONTROL_VOICE_SUMMARY_TIMELINE_EVENT],
-      { limit: MAX_PERSISTED_LOOKUP_LIMIT },
-    );
-    for (const ev of existing) {
-      const id = typeof ev.payload?.callId === 'string' ? ev.payload.callId.trim() : '';
-      if (id) rememberCallId(sessionName, id);
-      if (id === callId) return true;
-    }
-  } catch (err) {
-    logger.warn({ err, sessionName }, 'voice summary dedup lookup failed');
-  }
-  return false;
+  throw new Error('timeline_store_lookup_unavailable');
 }
 
 function sendAck(
@@ -110,22 +106,59 @@ export async function handleAppendVoiceSummary(
   }
 
   const { callId } = sanitized.payload;
-  if (await hasExistingCallId(sessionName, callId)) {
-    sendAck(serverLink, commandId, sessionName, 'accepted');
-    return { ok: true, deduplicated: true };
+  const lockKey = `${sessionName}\0${callId}`;
+  const existingFlight = inFlightByKey.get(lockKey);
+  if (existingFlight) {
+    const firstResult = await existingFlight;
+    if (firstResult.ok) {
+      sendAck(serverLink, commandId, sessionName, 'accepted');
+      return { ok: true, deduplicated: true };
+    }
+    sendAck(serverLink, commandId, sessionName, 'error', firstResult.error);
+    return firstResult;
   }
 
-  rememberCallId(sessionName, callId);
-  timelineEmitter.emit(
-    sessionName,
-    LIVE_CONTROL_VOICE_SUMMARY_TIMELINE_EVENT,
-    sanitized.payload as unknown as Record<string, unknown>,
-    { source: 'daemon', confidence: 'high' },
-  );
-  sendAck(serverLink, commandId, sessionName, 'accepted');
-  return { ok: true, deduplicated: false };
+  const work = (async (): Promise<{ ok: boolean; deduplicated?: boolean; error?: LiveControlVoiceSummaryErrorCode }> => {
+    if (seenCallIdsBySession.get(sessionName)?.has(callId)) {
+      return { ok: true, deduplicated: true };
+    }
+    const eventId = deriveVoiceSummaryEventId(sessionName, callId);
+    let alreadyExists: boolean;
+    try {
+      alreadyExists = await checkPersistedEventId(sessionName, eventId);
+    } catch (err) {
+      // Fail closed: never risk duplicating a durable card when lookup fails.
+      logger.warn({ err, sessionName, callId }, 'voice summary exact dedup lookup failed');
+      return { ok: false, error: LIVE_CONTROL_VOICE_SUMMARY_ERRORS.INVALID_REQUEST };
+    }
+    if (alreadyExists) {
+      rememberCallId(sessionName, callId);
+      return { ok: true, deduplicated: true };
+    }
+
+    rememberCallId(sessionName, callId);
+    timelineEmitter.emit(
+      sessionName,
+      LIVE_CONTROL_VOICE_SUMMARY_TIMELINE_EVENT,
+      sanitized.payload as unknown as Record<string, unknown>,
+      { source: 'daemon', confidence: 'high', eventId },
+    );
+    return { ok: true, deduplicated: false };
+  })();
+
+  inFlightByKey.set(lockKey, work);
+  try {
+    const result = await work;
+    sendAck(serverLink, commandId, sessionName, result.ok ? 'accepted' : 'error', result.error);
+    return result;
+  } finally {
+    if (inFlightByKey.get(lockKey) === work) {
+      inFlightByKey.delete(lockKey);
+    }
+  }
 }
 
 export function __resetVoiceSummaryDedupForTests(): void {
   seenCallIdsBySession.clear();
+  inFlightByKey.clear();
 }

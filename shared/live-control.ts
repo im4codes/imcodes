@@ -582,6 +582,10 @@ export interface LiveControlProvider {
   sendVisionFrame(frame: LiveVisionFrame): Promise<void>;
   sendToolResult(callId: string, result: unknown): Promise<void>;
   sendText?(text: string): Promise<void>;
+  /** Inject a standalone event and request an immediate spoken reply when supported by the provider. */
+  sendSpokenEvent?(text: string): Promise<void>;
+  /** Update the chat prompt/seed used on subsequent rolling reconnects after an explicit session rebind. */
+  updateChatContext?(ctx: { systemPromptOverride?: string; initialContextSummary?: string }): void;
   /** Dynamically switch input mode on an active session (e.g. audio <-> multimodal rolling switch). */
   setInputMode?(mode: 'audio' | 'multimodal'): Promise<void> | void;
   interrupt?(): Promise<void>;

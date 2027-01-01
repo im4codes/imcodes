@@ -9689,7 +9689,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               sessionLabel={sessions?.find((s) => s.name === sessionId)?.label || sessionId}
               serverId={serverId}
               externalRelayOrigin={resolvedExternalRelayOrigin}
-              connected={ws ? ws.connected : true}
+              connected={Boolean(ws?.connected)}
               readOnly={readOnlyFiles}
             />
           )}

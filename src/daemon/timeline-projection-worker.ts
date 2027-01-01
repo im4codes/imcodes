@@ -191,6 +191,8 @@ function ensureDb(): DatabaseSyncInstance {
       ON timeline_projection_events(session_id, type, ts DESC, append_ordinal DESC);
     CREATE INDEX IF NOT EXISTS idx_timeline_projection_events_session_streaming_ts
       ON timeline_projection_events(session_id, streaming, ts DESC, append_ordinal DESC);
+    CREATE INDEX IF NOT EXISTS idx_timeline_projection_events_session_event_id
+      ON timeline_projection_events(session_id, event_id);
 
     CREATE TABLE IF NOT EXISTS timeline_projection_sessions (
       session_id TEXT PRIMARY KEY,
@@ -1183,6 +1185,25 @@ async function handleQueryHistory(
   };
 }
 
+async function handleHasEventId(sessionId: string, eventId: string): Promise<
+  | { exists: boolean; staleFileMeta?: { size: number; mtimeMs: number } }
+  | { source: 'needs_writer' }
+> {
+  const access = await prepareReadAccess(sessionId);
+  if (access.route === 'needs_writer') return { source: 'needs_writer' };
+  if (access.route === 'empty') return { exists: false };
+  const row = ensureDb().prepare(`
+    SELECT 1 AS found
+    FROM timeline_projection_events
+    WHERE session_id = ? AND event_id = ?
+    LIMIT 1
+  `).get(sessionId, eventId) as { found: number } | undefined;
+  return {
+    exists: Boolean(row?.found),
+    ...(access.staleFileMeta ? { staleFileMeta: access.staleFileMeta } : {}),
+  };
+}
+
 async function handleQueryLatest(sessionId: string, includeMeta = false): Promise<
   | { epoch: number; seq: number }
   | { latest: { epoch: number; seq: number } | null; staleFileMeta?: { size: number; mtimeMs: number } }
@@ -1720,6 +1741,8 @@ async function handleRequest(message: WorkerRequest): Promise<unknown> {
       return handleQueryHistory(message.payload.sessionId, message.payload.afterTs, message.payload.afterSeq, message.payload.epoch, message.payload.beforeTs, message.payload.limit);
     case 'queryLatest':
       return handleQueryLatest(message.payload.sessionId, Boolean(message.payload.includeMeta));
+    case 'hasEventId':
+      return handleHasEventId(message.payload.sessionId, message.payload.eventId);
     case 'queryCompletedTextTail':
       return handleQueryCompletedTextTail(message.payload.sessionId, message.payload.limit, message.payload.options);
     case 'queryByTypes':

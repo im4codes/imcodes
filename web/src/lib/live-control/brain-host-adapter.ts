@@ -14,7 +14,13 @@
  *    `sendMessage` and `stopSession` always target the original bound socket.
  */
 import type { LiveControlVoiceSummaryPayload } from '@shared/live-control-voice-summary.js';
-import type { TimelineEvent } from '../../ws-client.js';
+import {
+  TIMELINE_CURSOR_DIRECTIONS,
+  TIMELINE_MESSAGES,
+  TIMELINE_PROTOCOL_REVISION,
+  type TimelineCursor,
+} from '@shared/timeline-protocol.js';
+import type { ServerMessage, TimelineEvent } from '../../ws-client.js';
 import {
   resolveBrainStopStrategy,
   type BrainEventScope,
@@ -33,6 +39,9 @@ export interface LiveControlBoundWsClient {
   sendVoiceSummary?: (sessionName: string, payload: LiveControlVoiceSummaryPayload) => boolean;
   sendLiveControlVoiceSummary?: (sessionName: string, payload: LiveControlVoiceSummaryPayload) => boolean;
   requestTimelinePage?: (sessionName: string, beforeTs?: number, limit?: number) => Promise<TimelineEvent[]>;
+  sendTimelinePageRequest?: (sessionName: string, cursor: TimelineCursor, limit?: number, budgetBytes?: number) => string;
+  supportsTimelineProtocolRevision?: (minRevision?: typeof TIMELINE_PROTOCOL_REVISION) => boolean;
+  onMessage?: (handler: (msg: ServerMessage) => void) => () => void;
 }
 
 export interface LiveControlBoundTargetSnapshot<TShareTarget = unknown> {
@@ -51,6 +60,7 @@ export interface LiveControlBrainHostDeps<TShareTarget = unknown> {
   getExternalRelayUserId?: (origin: string) => string | null;
   getShareTargetKey?: (shareTarget: TShareTarget) => string | null;
   isReadOnlyShareTarget?: (shareTarget: TShareTarget | null | undefined) => boolean;
+  canWriteVoiceSummaryTarget?: (shareTarget: TShareTarget | null | undefined) => boolean;
   getSessions: () => BrainSessionDescriptor[];
   getActiveSessionName: () => string | null;
   getBoundWs: (
@@ -189,9 +199,33 @@ export function createLiveControlBrainHostAdapter<TShareTarget = unknown>(
       return { ok: true };
     },
     isReadOnlyShare: (scope) => {
-      const shareTarget = (scope?.routing?.shareTarget ?? deps.getActiveBoundTarget().shareTarget ?? null) as TShareTarget | null;
-      if (!shareTarget) return false;
-      return Boolean(deps.isReadOnlyShareTarget?.(shareTarget));
+      if (scope) {
+        // Explicit owned scope must NEVER inherit a currently viewed read-only tab's role.
+        if (scope.routing?.isShare === false || scope.shareTargetKey === 'owned') return false;
+        const shareTarget = (scope.routing?.shareTarget ?? null) as TShareTarget | null;
+        if (!shareTarget) return false;
+        return Boolean(deps.isReadOnlyShareTarget?.(shareTarget));
+      }
+      const activeShare = deps.getActiveBoundTarget().shareTarget ?? null;
+      if (!activeShare) return false;
+      return Boolean(deps.isReadOnlyShareTarget?.(activeShare));
+    },
+    canWriteVoiceSummary: (scope) => {
+      if (scope) {
+        if (scope.routing?.isShare === false || scope.shareTargetKey === 'owned') return true;
+        const shareTarget = (scope.routing?.shareTarget ?? null) as TShareTarget | null;
+        if (!shareTarget) return true;
+        if (deps.canWriteVoiceSummaryTarget) {
+          return Boolean(deps.canWriteVoiceSummaryTarget(shareTarget));
+        }
+        return !deps.isReadOnlyShareTarget?.(shareTarget);
+      }
+      const activeShare = deps.getActiveBoundTarget().shareTarget ?? null;
+      if (!activeShare) return true;
+      if (deps.canWriteVoiceSummaryTarget) {
+        return Boolean(deps.canWriteVoiceSummaryTarget(activeShare));
+      }
+      return !deps.isReadOnlyShareTarget?.(activeShare);
     },
     sendVoiceSummary: (sessionName, payload, scope) => {
       const ws = lookupWsByScope(scope);
@@ -206,8 +240,58 @@ export function createLiveControlBrainHostAdapter<TShareTarget = unknown>(
     },
     fetchOlderTimelineEvents: async (sessionName, opts, scope) => {
       const ws = lookupWsByScope(scope);
-      if (!ws?.connected || typeof ws.requestTimelinePage !== 'function') return [];
-      return ws.requestTimelinePage(sessionName, opts?.beforeTs, opts?.limit);
+      if (!ws?.connected) return [];
+      if (typeof ws.requestTimelinePage === 'function') {
+        return ws.requestTimelinePage(sessionName, opts?.beforeTs, opts?.limit);
+      }
+      if (
+        typeof ws.sendTimelinePageRequest !== 'function'
+        || typeof ws.onMessage !== 'function'
+      ) {
+        return [];
+      }
+      if (
+        typeof ws.supportsTimelineProtocolRevision === 'function'
+        && !ws.supportsTimelineProtocolRevision(TIMELINE_PROTOCOL_REVISION)
+      ) {
+        return [];
+      }
+      const cursor: TimelineCursor = {
+        epoch: 0,
+        direction: TIMELINE_CURSOR_DIRECTIONS.OLDER,
+        ...(typeof opts?.beforeTs === 'number' && Number.isFinite(opts.beforeTs)
+          ? { beforeTs: opts.beforeTs }
+          : {}),
+      };
+      const limit = Math.max(1, Math.min(80, opts?.limit ?? 24));
+      return new Promise<TimelineEvent[]>((resolve) => {
+        let settled = false;
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        let off: (() => void) | null = null;
+        const finish = (events: TimelineEvent[]) => {
+          if (settled) return;
+          settled = true;
+          if (timer !== null) clearTimeout(timer);
+          off?.();
+          resolve(events);
+        };
+        let requestId = '';
+        off = ws.onMessage!((msg) => {
+          if (!msg || typeof msg !== 'object') return;
+          const rec = msg as unknown as Record<string, unknown>;
+          if (rec.type !== TIMELINE_MESSAGES.PAGE) return;
+          if (requestId && rec.requestId !== requestId) return;
+          if (typeof rec.sessionName === 'string' && rec.sessionName !== sessionName) return;
+          const events = Array.isArray(rec.events) ? (rec.events as TimelineEvent[]) : [];
+          finish(events);
+        });
+        timer = setTimeout(() => finish([]), 4_000);
+        try {
+          requestId = ws.sendTimelinePageRequest!(sessionName, cursor, limit, 256 * 1024);
+        } catch {
+          finish([]);
+        }
+      });
     },
   };
 }
