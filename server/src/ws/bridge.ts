@@ -280,6 +280,7 @@ import {
 } from '../../../shared/kvm.js';
 import { defaultPortForwardRouter } from './port-forward-router.js';
 import { defaultLiveControlP2pRouter } from './live-control-p2p-router.js';
+import { LIVE_CONTROL_P2P_CAPABILITY } from '../../../shared/live-control-p2p.js';
 import { PORT_FORWARD_LIMITS, PORT_FORWARD_MSG } from '../../../shared/port-forward.js';
 import type {
   RemoteDesktopGuestDeliveryResult,
@@ -16452,6 +16453,7 @@ export class WsBridge {
       return;
     }
     const hadCollabParticipantInbound = existing?.capabilities.includes(COLLAB_PARTICIPANT_INBOUND_CAPABILITY_V1) ?? false;
+    const hadLiveControlP2p = existing?.capabilities.includes(LIVE_CONTROL_P2P_CAPABILITY) ?? false;
     const sortedCapabilities = [...new Set(capabilities)].sort();
     const timelineProtocolRevision = sortedCapabilities.includes(TIMELINE_PROTOCOL_CAPABILITY)
       && typeof msg.timelineProtocolRevision === 'number'
@@ -16488,16 +16490,17 @@ export class WsBridge {
         logger.warn({ err, serverId: this.serverId }, 'Post-hello cross-server collab drain failed');
       });
     }
-    // Persist remote desktop / local-consent capabilities for FULL nodes so
-    // DB-only attended direct checks see them even while unclaimed.
+    // Persist remote desktop / local-consent / live-control P2P capabilities for
+    // FULL nodes so DB-only and cross-pod lookups see them accurately.
     if (this.db && this.daemonNodeRole === NODE_ROLE.FULL) {
       const rdCaps = sortedCapabilities.filter(
         (cap) => cap === REMOTE_DESKTOP_CAPABILITY
           || cap === REMOTE_DESKTOP_LOCAL_CONSENT_CAPABILITY
+          || cap === LIVE_CONTROL_P2P_CAPABILITY
           || cap.startsWith('remote.desktop.')
           || cap.startsWith('remote_desktop.'),
       );
-      if (rdCaps.length > 0) {
+      if (rdCaps.length > 0 || hadLiveControlP2p) {
         void this.db.execute(
           'UPDATE servers SET controlled_capabilities = $2 WHERE id = $1',
           [this.serverId, JSON.stringify(rdCaps)],

@@ -1,24 +1,15 @@
 //! Account-shared Live Control WebRTC P2P direct DataChannel bridge for
 //! `imcodes-edge`.
 //!
-//! Security & resource invariants:
-//! - Strictly connects ONLY to loopback `ws://127.0.0.1:{local_port}{ws_path}`
-//!   after strict port/path/subprotocol validation (zero SSRF).
-//! - Single active session: a new `prepare` without `takeover: true` fails
-//!   immediately with `provider_busy`; `takeover: true` cleanly tears down the
-//!   previous PeerConnection, upstream WebSocket, and tasks first.
-//! - Binary framing (`version = 0x01`, 10-byte header, max 16 KiB chunk,
-//!   8 MiB max reassembled message, 15s TTL, max 8 concurrent incomplete
-//!   messages) is byte-identical to `shared/live-control-p2p.ts`.
-//! - `RESET_UPSTREAM (0x02)` reconnects the local loopback WS in place on the
-//!   open DataChannel and replies `UPSTREAM_READY (0x06)`.
+//! Wire constants are auto-generated at build time from
+//! `shared/live-control-p2p-protocol.json` via `build.rs`.
 
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch, Mutex};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -35,45 +26,7 @@ use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::peer_connection::RTCPeerConnection;
 
-pub const LIVE_CONTROL_P2P_CAPABILITY: &str = "live.control.p2p.v1";
-pub const LIVE_CONTROL_P2P_CHANNEL: &str = "imcodes-lc-realtime";
-pub const LIVE_CONTROL_P2P_DEFAULT_PORT: u16 = 8066;
-pub const LIVE_CONTROL_P2P_DEFAULT_WS_PATH: &str = "/v1/realtime";
-pub const LIVE_CONTROL_P2P_MIN_PORT: u16 = 1024;
-pub const LIVE_CONTROL_P2P_MAX_WS_PATH_CHARS: usize = 256;
-pub const LIVE_CONTROL_P2P_MAX_SUBPROTOCOL_CHARS: usize = 64;
-
-pub const LIVE_CONTROL_P2P_FRAME_VERSION: u8 = 0x01;
-pub const LIVE_CONTROL_P2P_FRAME_HEADER_BYTES: usize = 10;
-pub const LIVE_CONTROL_P2P_MAX_CHUNK_BYTES: usize = 16_384;
-pub const LIVE_CONTROL_P2P_MAX_PAYLOAD_BYTES: usize =
-    LIVE_CONTROL_P2P_MAX_CHUNK_BYTES - LIVE_CONTROL_P2P_FRAME_HEADER_BYTES;
-pub const LIVE_CONTROL_P2P_MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
-pub const LIVE_CONTROL_P2P_REASSEMBLY_TTL: Duration = Duration::from_secs(15);
-pub const LIVE_CONTROL_P2P_MAX_CONCURRENT_MESSAGES: usize = 8;
-pub const LIVE_CONTROL_P2P_DISCONNECT_GRACE: Duration = Duration::from_secs(5);
-const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-
-pub const FRAME_TEXT: u8 = 0x01;
-pub const FRAME_RESET_UPSTREAM: u8 = 0x02;
-pub const FRAME_PING: u8 = 0x03;
-pub const FRAME_PONG: u8 = 0x04;
-pub const FRAME_UPSTREAM_CLOSED: u8 = 0x05;
-pub const FRAME_UPSTREAM_READY: u8 = 0x06;
-
-pub const MSG_PREFIX: &str = "live_control_p2p.";
-pub const MSG_PREPARE: &str = "live_control_p2p.prepare";
-pub const MSG_OFFER: &str = "live_control_p2p.offer";
-pub const MSG_ANSWER: &str = "live_control_p2p.answer";
-pub const MSG_ICE: &str = "live_control_p2p.ice";
-pub const MSG_STOP: &str = "live_control_p2p.stop";
-pub const MSG_STATUS: &str = "live_control_p2p.status";
-pub const MSG_ERROR: &str = "live_control_p2p.error";
-
-pub const ERR_PROVIDER_BUSY: &str = "provider_busy";
-pub const ERR_UPSTREAM_CONNECT_FAILED: &str = "upstream_connect_failed";
-pub const ERR_P2P_CONNECT_FAILED: &str = "p2p_connect_failed";
-pub const ERR_INVALID_REQUEST: &str = "invalid_request";
+include!(concat!(env!("OUT_DIR"), "/live_control_p2p_protocol.rs"));
 
 pub fn is_valid_frame_type(t: u8) -> bool {
     matches!(
@@ -475,7 +428,10 @@ async fn emit_signal_async(out_tx: &Arc<Mutex<Option<mpsc::UnboundedSender<Value
     }
 }
 
-async fn send_dc_text(dc: &Arc<RTCDataChannel>, msg_seq: &AtomicU32, text: &str) -> Result<(), String> {
+async fn send_dc_text(dc_weak: &Weak<RTCDataChannel>, msg_seq: &AtomicU32, text: &str) -> Result<(), String> {
+    let Some(dc) = dc_weak.upgrade() else {
+        return Err("dc_dropped".to_string());
+    };
     let msg_id = msg_seq.fetch_add(1, Ordering::Relaxed);
     let chunks = encode_text_chunks(text, msg_id)?;
     for chunk in chunks {
@@ -486,10 +442,29 @@ async fn send_dc_text(dc: &Arc<RTCDataChannel>, msg_seq: &AtomicU32, text: &str)
     Ok(())
 }
 
-async fn send_dc_control(dc: &Arc<RTCDataChannel>, frame_type: u8, msg_id: u32, reason: Option<&str>) {
+async fn send_dc_control(dc_weak: &Weak<RTCDataChannel>, frame_type: u8, msg_id: u32, reason: Option<&str>) {
+    let Some(dc) = dc_weak.upgrade() else {
+        return;
+    };
     if let Ok(frame) = encode_control_frame(frame_type, msg_id, reason) {
         let _ = dc.send(&Bytes::from(frame)).await;
     }
+}
+
+fn push_bounded(queue: &mut VecDeque<String>, queued_bytes: &mut usize, text: String) {
+    let len = text.len();
+    if len > MAX_PENDING_OUTBOUND_BYTES {
+        return;
+    }
+    while queue.len() >= MAX_PENDING_OUTBOUND_FRAMES || *queued_bytes + len > MAX_PENDING_OUTBOUND_BYTES {
+        if let Some(old) = queue.pop_front() {
+            *queued_bytes = queued_bytes.saturating_sub(old.len());
+        } else {
+            break;
+        }
+    }
+    *queued_bytes += len;
+    queue.push_back(text);
 }
 
 type UpstreamWsStream = tokio_tungstenite::WebSocketStream<
@@ -519,24 +494,47 @@ async fn connect_upstream_ws(
     Ok(stream)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_upstream_coordinator(
     session_id: String,
     local_port: u16,
     ws_path: String,
     subprotocol: Option<String>,
-    dc: Arc<RTCDataChannel>,
+    dc_weak: Weak<RTCDataChannel>,
     out_tx: Arc<Mutex<Option<mpsc::UnboundedSender<Value>>>>,
     msg_seq: Arc<AtomicU32>,
     mut upstream_tx_rx: mpsc::UnboundedReceiver<String>,
     mut reset_rx: mpsc::Receiver<()>,
     mut cancel_rx: watch::Receiver<bool>,
 ) {
-    let mut first_connect = true;
+    let mut pending_outbound: VecDeque<String> = VecDeque::new();
+    let mut pending_bytes: usize = 0;
+
     loop {
-        if *cancel_rx.borrow() {
+        if *cancel_rx.borrow() || dc_weak.strong_count() == 0 {
             return;
         }
-        let ws = match connect_upstream_ws(local_port, &ws_path, subprotocol.as_deref()).await {
+        // Drain outbound frames arriving while dialing so early session.init is preserved.
+        let connect_fut = connect_upstream_ws(local_port, &ws_path, subprotocol.as_deref());
+        tokio::pin!(connect_fut);
+        let ws = loop {
+            tokio::select! {
+                _ = cancel_rx.changed() => return,
+                outbound = upstream_tx_rx.recv() => {
+                    if let Some(text) = outbound {
+                        push_bounded(&mut pending_outbound, &mut pending_bytes, text);
+                    }
+                }
+                reset = reset_rx.recv() => {
+                    if reset.is_none() { return; }
+                    pending_outbound.clear();
+                    pending_bytes = 0;
+                }
+                res = &mut connect_fut => break res,
+            }
+        };
+
+        let ws = match ws {
             Ok(stream) => stream,
             Err(err) => {
                 emit_signal_async(
@@ -550,47 +548,53 @@ async fn run_upstream_coordinator(
                 )
                 .await;
                 send_dc_control(
-                    &dc,
+                    &dc_weak,
                     FRAME_UPSTREAM_CLOSED,
                     msg_seq.fetch_add(1, Ordering::Relaxed),
                     Some(&err),
                 )
                 .await;
-                // Wait for a RESET_UPSTREAM request or session cancellation.
                 tokio::select! {
                     _ = cancel_rx.changed() => return,
                     reset = reset_rx.recv() => {
                         if reset.is_none() { return; }
-                        first_connect = false;
+                        pending_outbound.clear();
+                        pending_bytes = 0;
                         continue;
                     }
                 }
             }
         };
 
+        let (mut ws_sink, mut ws_read) = ws.split();
+        // Flush any buffered frames (e.g. session.init) before announcing upstream ready.
+        while let Some(text) = pending_outbound.pop_front() {
+            pending_bytes = pending_bytes.saturating_sub(text.len());
+            if ws_sink.send(WsMessage::Text(text.into())).await.is_err() {
+                break;
+            }
+        }
+
+        // Announce readiness on BOTH initial connect and RESET_UPSTREAM reconnect.
+        send_dc_control(
+            &dc_weak,
+            FRAME_UPSTREAM_READY,
+            msg_seq.fetch_add(1, Ordering::Relaxed),
+            None,
+        )
+        .await;
         emit_signal_async(
             &out_tx,
             json!({
                 "type": MSG_STATUS,
                 "sessionId": session_id,
-                "state": "upstream_connected",
+                "state": STATUS_UPSTREAM_CONNECTED,
             }),
         )
         .await;
-        if !first_connect {
-            send_dc_control(
-                &dc,
-                FRAME_UPSTREAM_READY,
-                msg_seq.fetch_add(1, Ordering::Relaxed),
-                None,
-            )
-            .await;
-        }
-        first_connect = false;
 
-        let (mut ws_sink, mut ws_read) = ws.split();
         let mut should_reconnect = false;
-        let mut close_reason = String::from("upstream_closed");
+        let mut close_reason = String::from(STATUS_UPSTREAM_CLOSED);
 
         loop {
             tokio::select! {
@@ -619,14 +623,14 @@ async fn run_upstream_coordinator(
                 inbound = ws_read.next() => {
                     match inbound {
                         Some(Ok(WsMessage::Text(txt))) => {
-                            if send_dc_text(&dc, &msg_seq, &txt).await.is_err() {
+                            if send_dc_text(&dc_weak, &msg_seq, &txt).await.is_err() {
                                 let _ = ws_sink.close().await;
                                 return;
                             }
                         }
                         Some(Ok(WsMessage::Binary(bin))) => {
                             if let Ok(txt) = std::str::from_utf8(&bin) {
-                                if send_dc_text(&dc, &msg_seq, txt).await.is_err() {
+                                if send_dc_text(&dc_weak, &msg_seq, txt).await.is_err() {
                                     let _ = ws_sink.close().await;
                                     return;
                                 }
@@ -650,13 +654,14 @@ async fn run_upstream_coordinator(
         }
 
         if should_reconnect {
-            // Drain any stale queued outbound frames from the old upstream turn.
+            pending_outbound.clear();
+            pending_bytes = 0;
             while upstream_tx_rx.try_recv().is_ok() {}
             continue;
         }
 
         send_dc_control(
-            &dc,
+            &dc_weak,
             FRAME_UPSTREAM_CLOSED,
             msg_seq.fetch_add(1, Ordering::Relaxed),
             Some(&close_reason),
@@ -667,17 +672,18 @@ async fn run_upstream_coordinator(
             json!({
                 "type": MSG_STATUS,
                 "sessionId": session_id,
-                "state": "upstream_closed",
+                "state": STATUS_UPSTREAM_CLOSED,
                 "detail": close_reason,
             }),
         )
         .await;
 
-        // Wait for an explicit RESET_UPSTREAM or cancel/teardown.
         tokio::select! {
             _ = cancel_rx.changed() => return,
             reset = reset_rx.recv() => {
                 if reset.is_none() { return; }
+                pending_outbound.clear();
+                pending_bytes = 0;
                 while upstream_tx_rx.try_recv().is_ok() {}
             }
         }
@@ -687,6 +693,8 @@ async fn run_upstream_coordinator(
 struct ActiveSession {
     session_id: String,
     pc: Arc<RTCPeerConnection>,
+    dc_weak: Option<Weak<RTCDataChannel>>,
+    dc_opened: Arc<AtomicBool>,
     pending_ice: Vec<RTCIceCandidateInit>,
     remote_desc_set: bool,
     cancel_tx: watch::Sender<bool>,
@@ -703,6 +711,9 @@ async fn teardown_session(
         return;
     }
     let _ = session.cancel_tx.send(true);
+    if let Some(dc) = session.dc_weak.and_then(|w| w.upgrade()) {
+        let _ = dc.close().await;
+    }
     let _ = session.pc.close().await;
     if emit_signal_flag {
         emit_signal_async(
@@ -710,7 +721,7 @@ async fn teardown_session(
             json!({
                 "type": MSG_STATUS,
                 "sessionId": session.session_id,
-                "state": "closed",
+                "state": STATUS_CLOSED,
                 "detail": reason,
             }),
         )
@@ -721,6 +732,7 @@ async fn teardown_session(
 pub struct LiveControlP2pManager {
     out_tx: Arc<Mutex<Option<mpsc::UnboundedSender<Value>>>>,
     active: Arc<Mutex<Option<ActiveSession>>>,
+    prepare_timeout: Duration,
 }
 
 impl Default for LiveControlP2pManager {
@@ -734,7 +746,13 @@ impl LiveControlP2pManager {
         Self {
             out_tx: Arc::new(Mutex::new(None)),
             active: Arc::new(Mutex::new(None)),
+            prepare_timeout: LIVE_CONTROL_P2P_HANDSHAKE_TIMEOUT,
         }
+    }
+
+    pub fn with_prepare_timeout(mut self, timeout: Duration) -> Self {
+        self.prepare_timeout = timeout;
+        self
     }
 
     pub async fn set_outbound(&self, tx: mpsc::UnboundedSender<Value>) {
@@ -758,8 +776,35 @@ impl LiveControlP2pManager {
             .map(|s| s.session_id.clone())
     }
 
+    pub async fn active_dc_weak(&self) -> Option<Weak<RTCDataChannel>> {
+        self.active
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|s| s.dc_weak.clone())
+    }
+
     pub async fn close_all(&self, reason: &str) {
         let taken = self.active.lock().await.take();
+        if let Some(session) = taken {
+            teardown_session(session, &self.out_tx, reason, false).await;
+        }
+    }
+
+    /// Tear down only unestablished sessions (before DataChannel opens) when
+    /// the signaling WebSocket drops transiently. Established P2P sessions remain live.
+    pub async fn close_pending(&self, reason: &str) {
+        let taken = {
+            let mut guard = self.active.lock().await;
+            if guard
+                .as_ref()
+                .is_some_and(|s| !s.dc_opened.load(Ordering::Acquire))
+            {
+                guard.take()
+            } else {
+                None
+            }
+        };
         if let Some(session) = taken {
             teardown_session(session, &self.out_tx, reason, false).await;
         }
@@ -796,52 +841,109 @@ impl LiveControlP2pManager {
         true
     }
 
+    async fn fail_and_teardown(&self, session_id: &str, code: &str, message: String) {
+        let taken = {
+            let mut guard = self.active.lock().await;
+            if guard.as_ref().is_some_and(|s| s.session_id == session_id) {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        emit_signal_async(
+            &self.out_tx,
+            json!({ "type": MSG_ERROR, "sessionId": session_id, "code": code, "message": message }),
+        )
+        .await;
+        if let Some(sess) = taken {
+            teardown_session(sess, &self.out_tx, code, true).await;
+        }
+    }
+
     async fn handle_prepare(&self, parsed: &Value, session_id: String) {
-        let raw_port = parsed
-            .get("localPort")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(LIVE_CONTROL_P2P_DEFAULT_PORT as u64);
-        let local_port = match validate_local_port(raw_port) {
-            Ok(p) => p,
-            Err(e) => {
+        // Strict validation: only absent or explicit null uses defaults.
+        // Wrong JSON types (strings/floats/negatives/booleans) MUST fail closed
+        // BEFORE touching or evicting any existing active session.
+        let local_port = match parsed.get("localPort") {
+            None | Some(Value::Null) => LIVE_CONTROL_P2P_DEFAULT_PORT,
+            Some(v) => match v.as_u64() {
+                Some(raw) => match validate_local_port(raw) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        emit_signal_async(
+                            &self.out_tx,
+                            json!({ "type": MSG_ERROR, "sessionId": session_id, "code": ERR_INVALID_REQUEST, "message": e }),
+                        )
+                        .await;
+                        return;
+                    }
+                },
+                None => {
+                    emit_signal_async(
+                        &self.out_tx,
+                        json!({ "type": MSG_ERROR, "sessionId": session_id, "code": ERR_INVALID_REQUEST, "message": "localPort must be an integer" }),
+                    )
+                    .await;
+                    return;
+                }
+            },
+        };
+        let ws_path = match parsed.get("wsPath") {
+            None | Some(Value::Null) => LIVE_CONTROL_P2P_DEFAULT_WS_PATH.to_string(),
+            Some(Value::String(raw)) => match validate_ws_path(raw) {
+                Ok(p) => p,
+                Err(e) => {
+                    emit_signal_async(
+                        &self.out_tx,
+                        json!({ "type": MSG_ERROR, "sessionId": session_id, "code": ERR_INVALID_REQUEST, "message": e }),
+                    )
+                    .await;
+                    return;
+                }
+            },
+            Some(_) => {
                 emit_signal_async(
                     &self.out_tx,
-                    json!({ "type": MSG_ERROR, "sessionId": session_id, "code": ERR_INVALID_REQUEST, "message": e }),
+                    json!({ "type": MSG_ERROR, "sessionId": session_id, "code": ERR_INVALID_REQUEST, "message": "wsPath must be a string" }),
                 )
                 .await;
                 return;
             }
         };
-        let raw_path = parsed
-            .get("wsPath")
-            .and_then(|v| v.as_str())
-            .unwrap_or(LIVE_CONTROL_P2P_DEFAULT_WS_PATH);
-        let ws_path = match validate_ws_path(raw_path) {
-            Ok(p) => p,
-            Err(e) => {
+        let subprotocol = match parsed.get("subprotocol") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(raw)) => match validate_subprotocol(Some(raw)) {
+                Ok(p) => p,
+                Err(e) => {
+                    emit_signal_async(
+                        &self.out_tx,
+                        json!({ "type": MSG_ERROR, "sessionId": session_id, "code": ERR_INVALID_REQUEST, "message": e }),
+                    )
+                    .await;
+                    return;
+                }
+            },
+            Some(_) => {
                 emit_signal_async(
                     &self.out_tx,
-                    json!({ "type": MSG_ERROR, "sessionId": session_id, "code": ERR_INVALID_REQUEST, "message": e }),
+                    json!({ "type": MSG_ERROR, "sessionId": session_id, "code": ERR_INVALID_REQUEST, "message": "subprotocol must be a string or null" }),
                 )
                 .await;
                 return;
             }
         };
-        let subprotocol = match validate_subprotocol(parsed.get("subprotocol").and_then(|v| v.as_str())) {
-            Ok(p) => p,
-            Err(e) => {
+        let takeover = match parsed.get("takeover") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => {
                 emit_signal_async(
                     &self.out_tx,
-                    json!({ "type": MSG_ERROR, "sessionId": session_id, "code": ERR_INVALID_REQUEST, "message": e }),
+                    json!({ "type": MSG_ERROR, "sessionId": session_id, "code": ERR_INVALID_REQUEST, "message": "takeover must be a boolean" }),
                 )
                 .await;
                 return;
             }
         };
-        let takeover = parsed
-            .get("takeover")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
         let ice_servers = parse_ice_servers(parsed.get("iceServers"));
 
         let previous = {
@@ -900,6 +1002,7 @@ impl LiveControlP2pManager {
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let closed = Arc::new(AtomicBool::new(false));
+        let dc_opened = Arc::new(AtomicBool::new(false));
         let disconnect_gen = Arc::new(AtomicU64::new(0));
 
         // Trickle ICE callback
@@ -993,7 +1096,8 @@ impl LiveControlP2pManager {
             })
         }));
 
-        // DataChannel bridge handler
+        // DataChannel bridge handler — captures ONLY Weak<RTCDataChannel> inside
+        // callbacks so there is zero Arc reference cycle on takeover/close.
         let dc_sid = session_id.clone();
         let dc_out_tx = Arc::clone(&self.out_tx);
         let dc_active = Arc::clone(&self.active);
@@ -1002,6 +1106,7 @@ impl LiveControlP2pManager {
         let dc_subproto = subprotocol.clone();
         let dc_cancel_rx = cancel_rx.clone();
         let dc_closed = Arc::clone(&closed);
+        let dc_opened_flag = Arc::clone(&dc_opened);
         pc.on_data_channel(Box::new(move |dc: Arc<RTCDataChannel>| {
             let label = dc.label().to_string();
             if label != LIVE_CONTROL_P2P_CHANNEL {
@@ -1014,27 +1119,35 @@ impl LiveControlP2pManager {
             let subproto = dc_subproto.clone();
             let cancel_r = dc_cancel_rx.clone();
             let closed_flag = Arc::clone(&dc_closed);
+            let opened_flag = Arc::clone(&dc_opened_flag);
             Box::pin(async move {
+                let weak_dc = Arc::downgrade(&dc);
+                {
+                    let mut guard = active.lock().await;
+                    if let Some(sess) = guard.as_mut().filter(|s| s.session_id == sid) {
+                        sess.dc_weak = Some(weak_dc.clone());
+                    }
+                }
+
                 let msg_seq = Arc::new(AtomicU32::new(1));
                 let reassembler = Arc::new(Mutex::new(Reassembler::default()));
                 let (upstream_tx, upstream_rx) = mpsc::unbounded_channel::<String>();
                 let (reset_tx, reset_rx) = mpsc::channel::<()>(8);
 
-                let open_dc = Arc::clone(&dc);
+                let open_dc_weak = weak_dc.clone();
                 let open_out = Arc::clone(&out);
                 let open_sid = sid.clone();
                 let open_path = path.clone();
                 let open_subproto = subproto.clone();
                 let open_seq = Arc::clone(&msg_seq);
                 let open_cancel = cancel_r.clone();
-                let started = Arc::new(AtomicBool::new(false));
-                let open_started = Arc::clone(&started);
+                let open_started = Arc::clone(&opened_flag);
                 let upstream_rx_slot = Arc::new(Mutex::new(Some(upstream_rx)));
                 let reset_rx_slot = Arc::new(Mutex::new(Some(reset_rx)));
                 let open_urx = Arc::clone(&upstream_rx_slot);
                 let open_rrx = Arc::clone(&reset_rx_slot);
                 dc.on_open(Box::new(move || {
-                    let dc_inner = Arc::clone(&open_dc);
+                    let dc_w = open_dc_weak.clone();
                     let out_inner = Arc::clone(&open_out);
                     let sid_inner = open_sid.clone();
                     let path_inner = open_path.clone();
@@ -1053,7 +1166,7 @@ impl LiveControlP2pManager {
                             json!({
                                 "type": MSG_STATUS,
                                 "sessionId": sid_inner,
-                                "state": "ready",
+                                "state": STATUS_READY,
                             }),
                         )
                         .await;
@@ -1065,7 +1178,7 @@ impl LiveControlP2pManager {
                                 dc_port,
                                 path_inner,
                                 sub_inner,
-                                dc_inner,
+                                dc_w,
                                 out_inner,
                                 seq_inner,
                                 urx,
@@ -1077,13 +1190,13 @@ impl LiveControlP2pManager {
                 }));
 
                 let msg_reassembler = Arc::clone(&reassembler);
-                let msg_dc = Arc::clone(&dc);
+                let msg_dc_weak = weak_dc.clone();
                 let msg_upstream_tx = upstream_tx.clone();
                 let msg_reset_tx = reset_tx.clone();
                 let msg_closed = Arc::clone(&closed_flag);
                 dc.on_message(Box::new(move |msg: DataChannelMessage| {
                     let reasm = Arc::clone(&msg_reassembler);
-                    let dc_inner = Arc::clone(&msg_dc);
+                    let dc_w = msg_dc_weak.clone();
                     let utx = msg_upstream_tx.clone();
                     let rtx = msg_reset_tx.clone();
                     let is_closed = Arc::clone(&msg_closed);
@@ -1103,7 +1216,7 @@ impl LiveControlP2pManager {
                                     let _ = rtx.try_send(());
                                 }
                                 FRAME_PING => {
-                                    send_dc_control(&dc_inner, FRAME_PONG, assembled.msg_id, None)
+                                    send_dc_control(&dc_w, FRAME_PONG, assembled.msg_id, None)
                                         .await;
                                 }
                                 _ => {}
@@ -1139,10 +1252,50 @@ impl LiveControlP2pManager {
         *self.active.lock().await = Some(ActiveSession {
             session_id: session_id.clone(),
             pc,
+            dc_weak: None,
+            dc_opened: Arc::clone(&dc_opened),
             pending_ice: Vec::new(),
             remote_desc_set: false,
             cancel_tx,
-            closed,
+            closed: Arc::clone(&closed),
+        });
+
+        // Arm per-session prepare timeout so stalled handshakes never occupy the single-active slot forever.
+        let timeout_active = Arc::clone(&self.active);
+        let timeout_out = Arc::clone(&self.out_tx);
+        let timeout_sid = session_id.clone();
+        let timeout_opened = Arc::clone(&dc_opened);
+        let mut timeout_cancel = cancel_rx;
+        let timeout_dur = self.prepare_timeout;
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = timeout_cancel.changed() => return,
+                _ = tokio::time::sleep(timeout_dur) => {}
+            }
+            if timeout_opened.load(Ordering::Acquire) {
+                return;
+            }
+            let taken = {
+                let mut guard = timeout_active.lock().await;
+                if guard.as_ref().is_some_and(|s| s.session_id == timeout_sid) {
+                    guard.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(sess) = taken {
+                emit_signal_async(
+                    &timeout_out,
+                    json!({
+                        "type": MSG_ERROR,
+                        "sessionId": timeout_sid,
+                        "code": ERR_HANDSHAKE_TIMEOUT,
+                        "message": "Prepare handshake timed out",
+                    }),
+                )
+                .await;
+                teardown_session(sess, &timeout_out, ERR_HANDSHAKE_TIMEOUT, true).await;
+            }
         });
 
         emit_signal_async(
@@ -1150,7 +1303,7 @@ impl LiveControlP2pManager {
             json!({
                 "type": MSG_STATUS,
                 "sessionId": session_id,
-                "state": "preparing",
+                "state": STATUS_PREPARING,
             }),
         )
         .await;
@@ -1162,11 +1315,7 @@ impl LiveControlP2pManager {
             .and_then(|v| v.get("sdp"))
             .and_then(|v| v.as_str())
         else {
-            emit_signal_async(
-                &self.out_tx,
-                json!({ "type": MSG_ERROR, "sessionId": session_id, "code": ERR_INVALID_REQUEST, "message": "missing SDP offer" }),
-            )
-            .await;
+            self.fail_and_teardown(&session_id, ERR_INVALID_REQUEST, "missing SDP offer".to_string()).await;
             return;
         };
 
@@ -1174,6 +1323,9 @@ impl LiveControlP2pManager {
             let guard = self.active.lock().await;
             match guard.as_ref() {
                 Some(s) if s.session_id == session_id && !s.closed.load(Ordering::Acquire) => {
+                    if s.remote_desc_set {
+                        return;
+                    }
                     Arc::clone(&s.pc)
                 }
                 _ => {
@@ -1191,20 +1343,12 @@ impl LiveControlP2pManager {
         let offer = match RTCSessionDescription::offer(sdp_str.to_string()) {
             Ok(o) => o,
             Err(e) => {
-                emit_signal_async(
-                    &self.out_tx,
-                    json!({ "type": MSG_ERROR, "sessionId": session_id, "code": ERR_INVALID_REQUEST, "message": format!("bad_offer:{e}") }),
-                )
-                .await;
+                self.fail_and_teardown(&session_id, ERR_INVALID_REQUEST, format!("bad_offer:{e}")).await;
                 return;
             }
         };
         if let Err(e) = pc.set_remote_description(offer).await {
-            emit_signal_async(
-                &self.out_tx,
-                json!({ "type": MSG_ERROR, "sessionId": session_id, "code": ERR_P2P_CONNECT_FAILED, "message": format!("set_remote_desc:{e}") }),
-            )
-            .await;
+            self.fail_and_teardown(&session_id, ERR_P2P_CONNECT_FAILED, format!("set_remote_desc:{e}")).await;
             return;
         }
 
@@ -1224,20 +1368,12 @@ impl LiveControlP2pManager {
         let answer = match pc.create_answer(None).await {
             Ok(a) => a,
             Err(e) => {
-                emit_signal_async(
-                    &self.out_tx,
-                    json!({ "type": MSG_ERROR, "sessionId": session_id, "code": ERR_P2P_CONNECT_FAILED, "message": format!("create_answer:{e}") }),
-                )
-                .await;
+                self.fail_and_teardown(&session_id, ERR_P2P_CONNECT_FAILED, format!("create_answer:{e}")).await;
                 return;
             }
         };
         if let Err(e) = pc.set_local_description(answer.clone()).await {
-            emit_signal_async(
-                &self.out_tx,
-                json!({ "type": MSG_ERROR, "sessionId": session_id, "code": ERR_P2P_CONNECT_FAILED, "message": format!("set_local_desc:{e}") }),
-            )
-            .await;
+            self.fail_and_teardown(&session_id, ERR_P2P_CONNECT_FAILED, format!("set_local_desc:{e}")).await;
             return;
         }
 

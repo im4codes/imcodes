@@ -133,6 +133,15 @@ function toPublicConfig(
       hasApiKey,
       maskedApiKey: decrypted ? maskLiveControlApiKey(decrypted) : null,
       extraConfig: profile.extraConfig ?? null,
+      transport: profile.transport ?? 'direct',
+      ...(profile.transport === 'p2p'
+        ? {
+            hostServerId: profile.hostServerId ?? null,
+            hostDisplayName: profile.hostDisplayName ?? null,
+            localPort: profile.localPort ?? null,
+            wsPath: profile.wsPath ?? null,
+          }
+        : {}),
     };
   });
   return {
@@ -321,6 +330,15 @@ export function createLiveControlRoutes(dispatcher?: ComputerUseDispatcher, deps
         speed: entry.speed,
         apiKeyEncrypted,
         extraConfig: entry.extraConfig,
+        transport: entry.transport,
+        ...(entry.transport === 'p2p'
+          ? {
+              hostServerId: entry.hostServerId,
+              hostDisplayName: entry.hostDisplayName,
+              localPort: entry.localPort,
+              wsPath: entry.wsPath,
+            }
+          : {}),
       };
     });
 

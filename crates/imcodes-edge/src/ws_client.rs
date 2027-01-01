@@ -2438,6 +2438,7 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
                     terminal_manager.clear_metered_sink();
                 } else {
                     bridge.on_disconnected();
+                    live_control_p2p.close_pending("ws_disconnected").await;
                     terminal_manager.detach_transport("ws_disconnected").await;
                 }
                 exec_worker.cancel_all().await;
@@ -2453,6 +2454,7 @@ async fn run_ws_loop_with_heartbeat_and_a11y(
                     return exit;
                 }
                 if credential_changed {
+                    live_control_p2p.close_all("cred_changed").await;
                     backoff_ms = INITIAL_BACKOFF_MS;
                     continue;
                 }

@@ -3,13 +3,18 @@
  * MiniCPM-o realtime connections.
  *
  * Compatible with `MiniCpmOLiveControlProvider`'s `createWebSocket` hook:
- * - Pulls a single-use signaling ticket (`fetchLiveControlP2pTicket`).
- * - Opens lightweight signaling WS, exchanges SDP/ICE, and creates ordered
- *   DataChannel `imcodes-lc-realtime`.
- * - Closes the signaling WS once the DataChannel opens so the IM.codes server
- *   carries zero ongoing connection or media overhead.
- * - Fragments/reassembles messages via `shared/live-control-p2p.ts` (16 KiB
- *   chunks, byte-compatible with Rust and Node Daemon hosts).
+ * - Pulls a single-use signaling ticket (`fetchLiveControlP2pTicket`) and builds
+ *   the signaling WS URL from the active API base origin (`buildApiWsUrl`) so
+ *   split-origin / native mobile / PC clients always hit the ticket-issuing host.
+ * - Fires `open` and closes the signaling WS ONLY after BOTH the ordered
+ *   DataChannel (`imcodes-lc-realtime`) AND the host's local upstream WS are
+ *   ready (`dcOpen && upstreamReady`), preventing premature signaling teardown
+ *   and lost initial `session.init` frames.
+ * - Buffers bounded outbound payloads during `resetUpstream()` until
+ *   `UPSTREAM_READY` arrives, and maps initial refusal or unexpected upstream
+ *   close to standard WebSocket `error`/`close` events.
+ * - Checks BOTH local and remote candidates on the selected candidate pair
+ *   (preferring `transport.selectedCandidatePairId`) in `getRouteKind()`.
  */
 import {
   LIVE_CONTROL_P2P_CHANNEL,
@@ -18,7 +23,11 @@ import {
   LIVE_CONTROL_P2P_DEFAULT_WS_PATH,
   LIVE_CONTROL_P2P_ERROR,
   LIVE_CONTROL_P2P_FRAME_TYPE,
+  LIVE_CONTROL_P2P_HANDSHAKE_TIMEOUT_MS,
+  LIVE_CONTROL_P2P_MAX_PENDING_OUTBOUND_BYTES,
+  LIVE_CONTROL_P2P_MAX_PENDING_OUTBOUND_FRAMES,
   LIVE_CONTROL_P2P_MSG,
+  LIVE_CONTROL_P2P_STATUS,
   LiveControlP2pReassembler,
   decodeLiveControlP2pUtf8,
   encodeLiveControlP2pControlFrame,
@@ -26,6 +35,7 @@ import {
   type LiveControlP2pErrorCode,
   type LiveControlP2pTicketResponse,
 } from '@shared/live-control-p2p.js';
+import { buildApiWsUrl } from '../../api.js';
 import { fetchLiveControlP2pTicket } from '../../api/live-control.js';
 
 export type P2pRouteKind = 'direct' | 'relay' | 'unknown';
@@ -36,6 +46,7 @@ export interface P2pRealtimeWebSocketOptions {
   wsPath?: string;
   subprotocol?: string | null;
   takeover?: boolean;
+  handshakeTimeoutMs?: number;
   fetchTicket?: (hostServerId: string) => Promise<LiveControlP2pTicketResponse>;
   createSignalingSocket?: (url: string) => WebSocket;
   createPeerConnection?: (config: RTCConfiguration) => RTCPeerConnection;
@@ -72,13 +83,6 @@ function mapP2pErrorCode(raw: unknown): LiveControlP2pErrorCode {
   return LIVE_CONTROL_P2P_ERROR.P2P_CONNECT_FAILED;
 }
 
-function defaultSignalingUrl(wsPath: string, ticket: string): string {
-  const proto = typeof window !== 'undefined' && window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const host = typeof window !== 'undefined' ? window.location.host : '127.0.0.1';
-  const sep = wsPath.includes('?') ? '&' : '?';
-  return `${proto}//${host}${wsPath}${sep}ticket=${encodeURIComponent(ticket)}`;
-}
-
 function toUint8Array(data: unknown): Uint8Array | null {
   if (data instanceof Uint8Array) return data;
   if (data instanceof ArrayBuffer) return new Uint8Array(data);
@@ -86,6 +90,10 @@ function toUint8Array(data: unknown): Uint8Array | null {
     return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
   }
   return null;
+}
+
+function utf8ByteLength(text: string): number {
+  return new TextEncoder().encode(text).byteLength;
 }
 
 export class P2pRealtimeWebSocket implements WebSocket {
@@ -115,6 +123,12 @@ export class P2pRealtimeWebSocket implements WebSocket {
   private routeKind: P2pRouteKind = 'unknown';
   private closedFlag = false;
   private openedFlag = false;
+  private dcOpen = false;
+  private upstreamReady = false;
+  private resettingUpstream = false;
+  private pendingOutbound: string[] = [];
+  private pendingOutboundBytes = 0;
+  private handshakeTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingIce: RTCIceCandidateInit[] = [];
   private remoteDescSet = false;
   private lastErrorCode: LiveControlP2pErrorCode | null = null;
@@ -181,6 +195,43 @@ export class P2pRealtimeWebSocket implements WebSocket {
     return !event.defaultPrevented;
   }
 
+  private sendRawTextNow(text: string): void {
+    if (!this.dc || this.dc.readyState !== 'open') {
+      throw new Error('P2pRealtimeWebSocket is not open');
+    }
+    const chunks = encodeLiveControlP2pTextChunks(text, this.msgSeq++ >>> 0);
+    for (const chunk of chunks) {
+      this.dc.send(chunk as unknown as ArrayBufferView<ArrayBuffer>);
+    }
+  }
+
+  private bufferOutbound(text: string): void {
+    const len = utf8ByteLength(text);
+    if (len > LIVE_CONTROL_P2P_MAX_PENDING_OUTBOUND_BYTES) return;
+    while (
+      this.pendingOutbound.length >= LIVE_CONTROL_P2P_MAX_PENDING_OUTBOUND_FRAMES
+      || this.pendingOutboundBytes + len > LIVE_CONTROL_P2P_MAX_PENDING_OUTBOUND_BYTES
+    ) {
+      const dropped = this.pendingOutbound.shift();
+      if (dropped !== undefined) {
+        this.pendingOutboundBytes = Math.max(0, this.pendingOutboundBytes - utf8ByteLength(dropped));
+      } else {
+        break;
+      }
+    }
+    this.pendingOutbound.push(text);
+    this.pendingOutboundBytes += len;
+  }
+
+  private flushPendingOutbound(): void {
+    if (!this.dc || this.dc.readyState !== 'open') return;
+    while (this.pendingOutbound.length > 0) {
+      const text = this.pendingOutbound.shift()!;
+      this.pendingOutboundBytes = Math.max(0, this.pendingOutboundBytes - utf8ByteLength(text));
+      this.sendRawTextNow(text);
+    }
+  }
+
   send(data: string | ArrayBufferLike | Blob | ArrayBufferView): void {
     if (this.readyState !== WS_OPEN || !this.dc || this.dc.readyState !== 'open') {
       throw new Error('P2pRealtimeWebSocket is not open');
@@ -188,16 +239,18 @@ export class P2pRealtimeWebSocket implements WebSocket {
     const text = typeof data === 'string'
       ? data
       : new TextDecoder().decode(toUint8Array(data) ?? new Uint8Array(0));
-    const chunks = encodeLiveControlP2pTextChunks(text, this.msgSeq++ >>> 0);
-    for (const chunk of chunks) {
-      this.dc.send(chunk as unknown as ArrayBufferView<ArrayBuffer>);
+    if (this.resettingUpstream) {
+      this.bufferOutbound(text);
+      return;
     }
+    this.sendRawTextNow(text);
   }
 
   resetUpstream(): boolean {
     if (this.readyState !== WS_OPEN || !this.dc || this.dc.readyState !== 'open') {
       return false;
     }
+    this.resettingUpstream = true;
     const frame = encodeLiveControlP2pControlFrame(
       LIVE_CONTROL_P2P_FRAME_TYPE.RESET_UPSTREAM,
       this.msgSeq++ >>> 0,
@@ -226,6 +279,13 @@ export class P2pRealtimeWebSocket implements WebSocket {
     this.emitClose(code, reason);
   }
 
+  private clearHandshakeTimer(): void {
+    if (this.handshakeTimer) {
+      clearTimeout(this.handshakeTimer);
+      this.handshakeTimer = null;
+    }
+  }
+
   private cleanupSignalingSocket(): void {
     const ws = this.signalingWs;
     this.signalingWs = null;
@@ -244,6 +304,9 @@ export class P2pRealtimeWebSocket implements WebSocket {
   }
 
   private cleanupResources(): void {
+    this.clearHandshakeTimer();
+    this.pendingOutbound = [];
+    this.pendingOutboundBytes = 0;
     this.reassembler.clear();
     this.cleanupSignalingSocket();
     const dc = this.dc;
@@ -288,31 +351,74 @@ export class P2pRealtimeWebSocket implements WebSocket {
     this.emitClose(1006, code);
   }
 
+  private maybeCompleteOpen(): void {
+    if (this.closedFlag || this.openedFlag || !this.dcOpen || !this.upstreamReady) {
+      return;
+    }
+    this.openedFlag = true;
+    this.readyState = WS_OPEN;
+    this.clearHandshakeTimer();
+    // Only close signaling WS once BOTH DataChannel and host upstream WS are live.
+    this.cleanupSignalingSocket();
+    if (this.pc) {
+      void this.detectRouteKind(this.pc);
+    }
+    this.dispatchEvent(new Event('open'));
+  }
+
   private async detectRouteKind(pc: RTCPeerConnection): Promise<void> {
     if (typeof pc.getStats !== 'function') return;
     try {
       const stats = await pc.getStats();
-      let selectedLocalId: string | null = null;
+      const byId = new Map<string, Record<string, unknown>>();
       const entries: Array<Record<string, unknown>> = [];
       stats.forEach((report) => {
-        entries.push(report as unknown as Record<string, unknown>);
+        const rec = report as unknown as Record<string, unknown>;
+        entries.push(rec);
+        if (typeof rec.id === 'string') {
+          byId.set(rec.id, rec);
+        }
       });
+
+      let selectedPair: Record<string, unknown> | undefined;
       for (const r of entries) {
-        if (r.type === 'candidate-pair' && (r.selected === true || (r.nominated === true && r.state === 'succeeded'))) {
-          if (typeof r.localCandidateId === 'string') {
-            selectedLocalId = r.localCandidateId;
+        if (r.type === 'transport' && typeof r.selectedCandidatePairId === 'string') {
+          const found = byId.get(r.selectedCandidatePairId);
+          if (found) {
+            selectedPair = found;
             break;
           }
         }
       }
-      if (!selectedLocalId) return;
-      for (const r of entries) {
-        if (r.id === selectedLocalId && r.type === 'local-candidate') {
-          const candType = typeof r.candidateType === 'string' ? r.candidateType.toLowerCase() : '';
-          this.routeKind = candType === 'relay' ? 'relay' : 'direct';
-          this.opts.onRouteKind?.(this.routeKind);
-          break;
+      if (!selectedPair) {
+        selectedPair = entries.find((r) => r.type === 'candidate-pair' && r.selected === true);
+      }
+      if (!selectedPair) {
+        const nominated = entries.filter(
+          (r) => r.type === 'candidate-pair' && r.nominated === true && r.state === 'succeeded',
+        );
+        // If multiple nominated pairs exist without an authoritative selected pair, stay unknown.
+        if (nominated.length === 1) {
+          selectedPair = nominated[0];
         }
+      }
+      if (!selectedPair) return;
+
+      const localCand = typeof selectedPair.localCandidateId === 'string'
+        ? byId.get(selectedPair.localCandidateId)
+        : undefined;
+      const remoteCand = typeof selectedPair.remoteCandidateId === 'string'
+        ? byId.get(selectedPair.remoteCandidateId)
+        : undefined;
+      const localType = typeof localCand?.candidateType === 'string' ? localCand.candidateType.toLowerCase() : '';
+      const remoteType = typeof remoteCand?.candidateType === 'string' ? remoteCand.candidateType.toLowerCase() : '';
+
+      if (localType === 'relay' || remoteType === 'relay') {
+        this.routeKind = 'relay';
+        this.opts.onRouteKind?.('relay');
+      } else if (localType && remoteType) {
+        this.routeKind = 'direct';
+        this.opts.onRouteKind?.('direct');
       }
     } catch {
       // keep unknown route kind
@@ -320,6 +426,13 @@ export class P2pRealtimeWebSocket implements WebSocket {
   }
 
   private async start(): Promise<void> {
+    this.handshakeTimer = setTimeout(() => {
+      this.handshakeTimer = null;
+      if (!this.openedFlag && !this.closedFlag) {
+        this.fail(LIVE_CONTROL_P2P_ERROR.HANDSHAKE_TIMEOUT, 'P2P live-control handshake timed out');
+      }
+    }, this.opts.handshakeTimeoutMs ?? LIVE_CONTROL_P2P_HANDSHAKE_TIMEOUT_MS);
+
     let ticket: LiveControlP2pTicketResponse;
     try {
       const fetcher = this.opts.fetchTicket ?? ((id: string) => fetchLiveControlP2pTicket(id));
@@ -330,7 +443,7 @@ export class P2pRealtimeWebSocket implements WebSocket {
     }
     if (this.closedFlag) return;
 
-    const sigUrl = defaultSignalingUrl(ticket.wsPath, ticket.ticket);
+    const sigUrl = buildApiWsUrl(ticket.wsPath, ticket.ticket);
     const sigWs = this.opts.createSignalingSocket
       ? this.opts.createSignalingSocket(sigUrl)
       : new WebSocket(sigUrl);
@@ -368,7 +481,7 @@ export class P2pRealtimeWebSocket implements WebSocket {
       if (this.openedFlag || this.closedFlag) return;
       this.fail(
         mapP2pErrorCode(ev.reason),
-        ev.reason || 'Signaling closed before DataChannel opened',
+        ev.reason || 'Signaling closed before DataChannel and upstream were ready',
       );
     };
   }
@@ -378,6 +491,20 @@ export class P2pRealtimeWebSocket implements WebSocket {
     if (type === LIVE_CONTROL_P2P_MSG.ERROR) {
       const code = mapP2pErrorCode(msg.code);
       this.fail(code, typeof msg.message === 'string' ? msg.message : code);
+      return;
+    }
+
+    if (type === LIVE_CONTROL_P2P_MSG.STATUS) {
+      const state = typeof msg.state === 'string' ? msg.state : '';
+      if (state === LIVE_CONTROL_P2P_STATUS.UPSTREAM_CONNECTED) {
+        this.upstreamReady = true;
+        this.maybeCompleteOpen();
+      } else if (state === LIVE_CONTROL_P2P_STATUS.UPSTREAM_CLOSED && !this.openedFlag) {
+        this.fail(
+          LIVE_CONTROL_P2P_ERROR.UPSTREAM_CONNECT_FAILED,
+          typeof msg.detail === 'string' ? msg.detail : 'Upstream closed before ready',
+        );
+      }
       return;
     }
 
@@ -423,13 +550,9 @@ export class P2pRealtimeWebSocket implements WebSocket {
       this.dc = dc;
 
       dc.onopen = () => {
-        if (this.closedFlag || this.openedFlag) return;
-        this.openedFlag = true;
-        this.readyState = WS_OPEN;
-        // Close signaling WS once P2P DataChannel is live so server holds zero ongoing load.
-        this.cleanupSignalingSocket();
-        void this.detectRouteKind(pc);
-        this.dispatchEvent(new Event('open'));
+        if (this.closedFlag) return;
+        this.dcOpen = true;
+        this.maybeCompleteOpen();
       };
 
       dc.onmessage = (ev: MessageEvent) => {
@@ -445,10 +568,29 @@ export class P2pRealtimeWebSocket implements WebSocket {
             this.dispatchEvent(new MessageEvent('message', { data: decoded.text }));
           }
         } else if (frameType === LIVE_CONTROL_P2P_FRAME_TYPE.UPSTREAM_READY) {
+          this.upstreamReady = true;
+          const wasResetting = this.resettingUpstream;
+          this.resettingUpstream = false;
+          if (!this.openedFlag) {
+            this.maybeCompleteOpen();
+          } else if (wasResetting) {
+            this.flushPendingOutbound();
+          }
           this.opts.onUpstreamStatus?.('ready');
         } else if (frameType === LIVE_CONTROL_P2P_FRAME_TYPE.UPSTREAM_CLOSED) {
           const decoded = decodeLiveControlP2pUtf8(payload);
-          this.opts.onUpstreamStatus?.('closed', decoded.ok ? decoded.text : undefined);
+          const detail = decoded.ok ? decoded.text : undefined;
+          this.opts.onUpstreamStatus?.('closed', detail);
+          if (!this.openedFlag) {
+            this.fail(LIVE_CONTROL_P2P_ERROR.UPSTREAM_CONNECT_FAILED, detail || 'Upstream connect failed');
+          } else if (!this.resettingUpstream) {
+            // Unexpected non-reset upstream close MUST propagate so provider can recover.
+            this.closedFlag = true;
+            this.readyState = WS_CLOSED;
+            this.cleanupResources();
+            this.emitError(LIVE_CONTROL_P2P_ERROR.UPSTREAM_CONNECT_FAILED, detail || 'Upstream closed');
+            this.emitClose(1006, LIVE_CONTROL_P2P_STATUS.UPSTREAM_CLOSED);
+          }
         }
       };
 

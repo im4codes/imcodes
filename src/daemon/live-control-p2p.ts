@@ -7,12 +7,12 @@
  *   reassembler, and strict loopback validation (zero hardcoded duplicates).
  * - Advertises `LIVE_CONTROL_P2P_CAPABILITY` only when `node-datachannel` loads;
  *   degrades silently otherwise.
- * - Dials ONLY `ws://127.0.0.1:{localPort}{wsPath}` with optional
- *   `Sec-WebSocket-Protocol` (zero SSRF).
- * - Single active session: returns `provider_busy` without `takeover: true`,
- *   gracefully tears down the previous session when `takeover: true`.
- * - Supports `RESET_UPSTREAM (0x02)` -> `UPSTREAM_READY (0x06)` in-place WS
- *   reconnect and `PING` -> `PONG`.
+ * - Uses `node-datachannel` automatic answer generation via
+ *   `onLocalDescription` (never calls duplicate `setLocalDescription('answer')`).
+ * - Safely terminates still-CONNECTING upstream sockets without removing the
+ *   error listener first (zero uncaught exceptions on reset/stop/takeover/timeout).
+ * - Buffers bounded outbound TEXT frames while upstream is connecting/resetting
+ *   and emits `UPSTREAM_READY (0x06)` on BOTH initial connect and reset reconnect.
  */
 import WebSocket from 'ws';
 import {
@@ -22,8 +22,13 @@ import {
   LIVE_CONTROL_P2P_DISCONNECT_GRACE_MS,
   LIVE_CONTROL_P2P_ERROR,
   LIVE_CONTROL_P2P_FRAME_TYPE,
+  LIVE_CONTROL_P2P_HANDSHAKE_TIMEOUT_MS,
+  LIVE_CONTROL_P2P_MAX_PENDING_OUTBOUND_BYTES,
+  LIVE_CONTROL_P2P_MAX_PENDING_OUTBOUND_FRAMES,
   LIVE_CONTROL_P2P_MSG,
   LIVE_CONTROL_P2P_MSG_PREFIX,
+  LIVE_CONTROL_P2P_STATUS,
+  LIVE_CONTROL_P2P_UPSTREAM_CONNECT_TIMEOUT_MS,
   LiveControlP2pReassembler,
   buildLiveControlP2pLoopbackUrl,
   decodeLiveControlP2pUtf8,
@@ -75,7 +80,6 @@ export interface DaemonNodeDataChannelLike {
 }
 
 const TURN_URL_RE = /^(turns?):(\[[0-9a-f:]+\]|[^:/?#]+)(?::(\d+))?(?:\?transport=(udp|tcp))?$/i;
-const UPSTREAM_CONNECT_TIMEOUT_MS = 5_000;
 
 let loadedRtc: DaemonNodeDataChannelLike | null = null;
 let loadAttempted = false;
@@ -136,11 +140,17 @@ interface DaemonLiveControlP2pSession {
   subprotocol: string | null;
   peer: DaemonP2pPeerConnectionLike;
   dc: DaemonP2pDataChannelLike | null;
+  dcOpened: boolean;
   upstream: WebSocket | null;
+  upstreamOpen: boolean;
   upstreamConnectTimer: ReturnType<typeof setTimeout> | null;
+  prepareTimer: ReturnType<typeof setTimeout> | null;
   disconnectTimer: ReturnType<typeof setTimeout> | null;
+  pendingOutbound: string[];
+  pendingOutboundBytes: number;
   pendingIce: Array<{ candidate: string; mid: string }>;
   remoteDescSet: boolean;
+  answerEmitted: boolean;
   msgSeq: number;
   reassembler: LiveControlP2pReassembler;
   closed: boolean;
@@ -151,6 +161,8 @@ export interface DaemonLiveControlP2pOptions {
   getRtc?: () => DaemonNodeDataChannelLike | null;
   createUpstreamWebSocket?: (url: string, subprotocol: string | null) => WebSocket;
   disconnectGraceMs?: number;
+  handshakeTimeoutMs?: number;
+  upstreamConnectTimeoutMs?: number;
   deferNativeClose?: boolean;
 }
 
@@ -161,11 +173,31 @@ function toUint8Array(raw: string | Buffer | ArrayBuffer): Uint8Array | null {
   return null;
 }
 
+function pushBoundedOutbound(session: DaemonLiveControlP2pSession, text: string): void {
+  const bytes = Buffer.byteLength(text, 'utf8');
+  if (bytes > LIVE_CONTROL_P2P_MAX_PENDING_OUTBOUND_BYTES) return;
+  while (
+    session.pendingOutbound.length >= LIVE_CONTROL_P2P_MAX_PENDING_OUTBOUND_FRAMES
+    || session.pendingOutboundBytes + bytes > LIVE_CONTROL_P2P_MAX_PENDING_OUTBOUND_BYTES
+  ) {
+    const dropped = session.pendingOutbound.shift();
+    if (dropped !== undefined) {
+      session.pendingOutboundBytes = Math.max(0, session.pendingOutboundBytes - Buffer.byteLength(dropped, 'utf8'));
+    } else {
+      break;
+    }
+  }
+  session.pendingOutbound.push(text);
+  session.pendingOutboundBytes += bytes;
+}
+
 export class DaemonLiveControlP2pManager {
   private active: DaemonLiveControlP2pSession | null = null;
   private readonly getRtc: () => DaemonNodeDataChannelLike | null;
   private readonly createUpstreamWs: (url: string, subprotocol: string | null) => WebSocket;
   private readonly disconnectGraceMs: number;
+  private readonly handshakeTimeoutMs: number;
+  private readonly upstreamConnectTimeoutMs: number;
   private readonly deferNativeClose: boolean;
 
   constructor(opts: DaemonLiveControlP2pOptions = {}) {
@@ -174,6 +206,8 @@ export class DaemonLiveControlP2pManager {
       subprotocol ? new WebSocket(url, subprotocol) : new WebSocket(url)
     ));
     this.disconnectGraceMs = opts.disconnectGraceMs ?? LIVE_CONTROL_P2P_DISCONNECT_GRACE_MS;
+    this.handshakeTimeoutMs = opts.handshakeTimeoutMs ?? LIVE_CONTROL_P2P_HANDSHAKE_TIMEOUT_MS;
+    this.upstreamConnectTimeoutMs = opts.upstreamConnectTimeoutMs ?? LIVE_CONTROL_P2P_UPSTREAM_CONNECT_TIMEOUT_MS;
     this.deferNativeClose = opts.deferNativeClose ?? true;
   }
 
@@ -193,22 +227,43 @@ export class DaemonLiveControlP2pManager {
     }
   }
 
+  /** Close only unestablished sessions when signaling WS drops transiently. */
+  closePending(reason = 'ws_disconnected'): void {
+    if (this.active && !this.active.dcOpened) {
+      const sess = this.active;
+      this.active = null;
+      this.teardownSession(sess, reason, false);
+    }
+  }
+
   private clearUpstream(session: DaemonLiveControlP2pSession): void {
     if (session.upstreamConnectTimer) {
       clearTimeout(session.upstreamConnectTimer);
       session.upstreamConnectTimer = null;
     }
+    session.upstreamOpen = false;
     const ws = session.upstream;
     session.upstream = null;
-    if (ws) {
+    if (!ws) return;
+    // Keep a no-op error listener attached until close finishes so aborting a
+    // CONNECTING WebSocket never triggers an uncaught exception in Node.js.
+    const swallow = () => {};
+    ws.on('error', swallow);
+    ws.once('close', () => {
       ws.removeAllListeners();
-      try {
-        if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+    });
+    try {
+      if (ws.readyState === WebSocket.CONNECTING) {
+        if (typeof ws.terminate === 'function') {
+          ws.terminate();
+        } else {
           ws.close();
         }
-      } catch {
-        // ignore close error
+      } else if (ws.readyState === WebSocket.OPEN) {
+        ws.close();
       }
+    } catch {
+      // ignore close error
     }
   }
 
@@ -244,6 +299,10 @@ export class DaemonLiveControlP2pManager {
   private connectUpstream(session: DaemonLiveControlP2pSession, isReset: boolean): void {
     if (session.closed) return;
     this.clearUpstream(session);
+    if (isReset) {
+      session.pendingOutbound = [];
+      session.pendingOutboundBytes = 0;
+    }
     const url = buildLiveControlP2pLoopbackUrl(session.localPort, session.wsPath);
     let ws: WebSocket;
     try {
@@ -277,7 +336,7 @@ export class DaemonLiveControlP2pManager {
           'upstream_connect_timeout',
         );
       }
-    }, UPSTREAM_CONNECT_TIMEOUT_MS);
+    }, this.upstreamConnectTimeoutMs);
     session.upstreamConnectTimer.unref?.();
 
     ws.on('open', () => {
@@ -286,14 +345,24 @@ export class DaemonLiveControlP2pManager {
         clearTimeout(session.upstreamConnectTimer);
         session.upstreamConnectTimer = null;
       }
+      session.upstreamOpen = true;
+      // Flush any buffered frames (such as early session.init) before signaling ready.
+      while (session.pendingOutbound.length > 0 && ws.readyState === WebSocket.OPEN) {
+        const text = session.pendingOutbound.shift()!;
+        session.pendingOutboundBytes = Math.max(0, session.pendingOutboundBytes - Buffer.byteLength(text, 'utf8'));
+        try {
+          ws.send(text);
+        } catch {
+          break;
+        }
+      }
+      // Announce UPSTREAM_READY on BOTH initial connect and reset reconnect.
+      this.sendDcControl(session, LIVE_CONTROL_P2P_FRAME_TYPE.UPSTREAM_READY, session.msgSeq++);
       session.sendSignal({
         type: LIVE_CONTROL_P2P_MSG.STATUS,
         sessionId: session.sessionId,
-        state: 'upstream_connected',
+        state: LIVE_CONTROL_P2P_STATUS.UPSTREAM_CONNECTED,
       });
-      if (isReset) {
-        this.sendDcControl(session, LIVE_CONTROL_P2P_FRAME_TYPE.UPSTREAM_READY, session.msgSeq++);
-      }
     });
 
     ws.on('message', (data: WebSocket.RawData, isBinary: boolean) => {
@@ -329,11 +398,16 @@ export class DaemonLiveControlP2pManager {
     ws.on('close', () => {
       if (session.upstream !== ws || session.closed) return;
       this.clearUpstream(session);
-      this.sendDcControl(session, LIVE_CONTROL_P2P_FRAME_TYPE.UPSTREAM_CLOSED, session.msgSeq++, 'upstream_closed');
+      this.sendDcControl(
+        session,
+        LIVE_CONTROL_P2P_FRAME_TYPE.UPSTREAM_CLOSED,
+        session.msgSeq++,
+        LIVE_CONTROL_P2P_STATUS.UPSTREAM_CLOSED,
+      );
       session.sendSignal({
         type: LIVE_CONTROL_P2P_MSG.STATUS,
         sessionId: session.sessionId,
-        state: 'upstream_closed',
+        state: LIVE_CONTROL_P2P_STATUS.UPSTREAM_CLOSED,
       });
     });
   }
@@ -344,10 +418,16 @@ export class DaemonLiveControlP2pManager {
     if (this.active === session) {
       this.active = null;
     }
+    if (session.prepareTimer) {
+      clearTimeout(session.prepareTimer);
+      session.prepareTimer = null;
+    }
     if (session.disconnectTimer) {
       clearTimeout(session.disconnectTimer);
       session.disconnectTimer = null;
     }
+    session.pendingOutbound = [];
+    session.pendingOutboundBytes = 0;
     session.reassembler.clear();
     this.clearUpstream(session);
     const dc = session.dc;
@@ -367,7 +447,7 @@ export class DaemonLiveControlP2pManager {
       session.sendSignal({
         type: LIVE_CONTROL_P2P_MSG.STATUS,
         sessionId: session.sessionId,
-        state: 'closed',
+        state: LIVE_CONTROL_P2P_STATUS.CLOSED,
         detail: reason,
       });
     }
@@ -415,6 +495,7 @@ export class DaemonLiveControlP2pManager {
       });
       return;
     }
+    // Validate ALL fields before touching or evicting any active session.
     const portRes = msg.localPort === undefined || msg.localPort === null
       ? { ok: true as const, port: LIVE_CONTROL_P2P_DEFAULT_PORT }
       : validateLiveControlP2pLocalPort(msg.localPort);
@@ -432,6 +513,10 @@ export class DaemonLiveControlP2pManager {
     const subRes = validateLiveControlP2pSubprotocol(msg.subprotocol);
     if (!subRes.ok) {
       sendSignal({ type: LIVE_CONTROL_P2P_MSG.ERROR, sessionId, code: LIVE_CONTROL_P2P_ERROR.INVALID_REQUEST, message: subRes.error });
+      return;
+    }
+    if (msg.takeover !== undefined && msg.takeover !== null && typeof msg.takeover !== 'boolean') {
+      sendSignal({ type: LIVE_CONTROL_P2P_MSG.ERROR, sessionId, code: LIVE_CONTROL_P2P_ERROR.INVALID_REQUEST, message: 'takeover must be a boolean' });
       return;
     }
     const takeover = msg.takeover === true;
@@ -470,11 +555,17 @@ export class DaemonLiveControlP2pManager {
       subprotocol: subRes.subprotocol,
       peer,
       dc: null,
+      dcOpened: false,
       upstream: null,
+      upstreamOpen: false,
       upstreamConnectTimer: null,
+      prepareTimer: null,
       disconnectTimer: null,
+      pendingOutbound: [],
+      pendingOutboundBytes: 0,
       pendingIce: [],
       remoteDescSet: false,
+      answerEmitted: false,
       msgSeq: 1,
       reassembler: new LiveControlP2pReassembler(),
       closed: false,
@@ -482,8 +573,22 @@ export class DaemonLiveControlP2pManager {
     };
     this.active = session;
 
+    session.prepareTimer = setTimeout(() => {
+      session.prepareTimer = null;
+      if (session.closed || session.dcOpened || this.active !== session) return;
+      session.sendSignal({
+        type: LIVE_CONTROL_P2P_MSG.ERROR,
+        sessionId,
+        code: LIVE_CONTROL_P2P_ERROR.HANDSHAKE_TIMEOUT,
+        message: 'Prepare handshake timed out',
+      });
+      this.teardownSession(session, LIVE_CONTROL_P2P_ERROR.HANDSHAKE_TIMEOUT, true);
+    }, this.handshakeTimeoutMs);
+    session.prepareTimer.unref?.();
+
     peer.onLocalDescription((sdp, type) => {
-      if (session.closed || type !== 'answer') return;
+      if (session.closed || type !== 'answer' || session.answerEmitted) return;
+      session.answerEmitted = true;
       session.sendSignal({
         type: LIVE_CONTROL_P2P_MSG.ANSWER,
         sessionId,
@@ -529,11 +634,16 @@ export class DaemonLiveControlP2pManager {
       session.dc = dc;
 
       dc.onOpen(() => {
-        if (session.closed) return;
+        if (session.closed || session.dcOpened) return;
+        session.dcOpened = true;
+        if (session.prepareTimer) {
+          clearTimeout(session.prepareTimer);
+          session.prepareTimer = null;
+        }
         session.sendSignal({
           type: LIVE_CONTROL_P2P_MSG.STATUS,
           sessionId,
-          state: 'ready',
+          state: LIVE_CONTROL_P2P_STATUS.READY,
         });
         this.connectUpstream(session, false);
       });
@@ -546,12 +656,16 @@ export class DaemonLiveControlP2pManager {
         if (res.kind !== 'complete') return;
         if (res.message.frameType === LIVE_CONTROL_P2P_FRAME_TYPE.TEXT) {
           const decoded = decodeLiveControlP2pUtf8(res.message.payload);
-          if (decoded.ok && session.upstream?.readyState === WebSocket.OPEN) {
+          if (!decoded.ok) return;
+          if (session.upstreamOpen && session.upstream?.readyState === WebSocket.OPEN) {
             try {
               session.upstream.send(decoded.text);
             } catch {
               // ignore send error on closing upstream
             }
+          } else {
+            // Preserve early frames (e.g. session.init) while upstream is dialing/resetting.
+            pushBoundedOutbound(session, decoded.text);
           }
         } else if (res.message.frameType === LIVE_CONTROL_P2P_FRAME_TYPE.RESET_UPSTREAM) {
           this.connectUpstream(session, true);
@@ -574,7 +688,7 @@ export class DaemonLiveControlP2pManager {
     sendSignal({
       type: LIVE_CONTROL_P2P_MSG.STATUS,
       sessionId,
-      state: 'preparing',
+      state: LIVE_CONTROL_P2P_STATUS.PREPARING,
     });
   }
 
@@ -593,6 +707,7 @@ export class DaemonLiveControlP2pManager {
       });
       return;
     }
+    if (session.remoteDescSet) return;
     const sdpObj = msg.sdp as { sdp?: unknown } | undefined;
     const sdp = typeof sdpObj?.sdp === 'string' ? sdpObj.sdp : '';
     if (!sdp) {
@@ -602,16 +717,18 @@ export class DaemonLiveControlP2pManager {
         code: LIVE_CONTROL_P2P_ERROR.INVALID_REQUEST,
         message: 'Missing SDP offer',
       });
+      this.teardownSession(session, LIVE_CONTROL_P2P_ERROR.INVALID_REQUEST, true);
       return;
     }
     try {
+      // node-datachannel auto-generates the answer and emits it via onLocalDescription;
+      // do NOT call setLocalDescription('answer') manually (causes SIGABRT in 0.32.3).
       session.peer.setRemoteDescription(sdp, 'offer');
       session.remoteDescSet = true;
       const queued = session.pendingIce.splice(0, session.pendingIce.length);
       for (const item of queued) {
         session.peer.addRemoteCandidate(item.candidate, item.mid);
       }
-      session.peer.setLocalDescription('answer');
     } catch (err) {
       sendSignal({
         type: LIVE_CONTROL_P2P_MSG.ERROR,
@@ -619,6 +736,7 @@ export class DaemonLiveControlP2pManager {
         code: LIVE_CONTROL_P2P_ERROR.P2P_CONNECT_FAILED,
         message: err instanceof Error ? err.message : String(err),
       });
+      this.teardownSession(session, LIVE_CONTROL_P2P_ERROR.P2P_CONNECT_FAILED, true);
     }
   }
 

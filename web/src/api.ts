@@ -699,13 +699,18 @@ export function normalizeLocalWebPreviewPath(path: string): string {
   }
 }
 
-/** Build the WebSocket URL for opening an L4 TCP tunnel on the server. */
-export function buildLocalTcpTunnelWsUrl(wsPath: string, ticket: string): string {
+/** Build a WebSocket URL anchored to the active API base origin with a single-use ticket. */
+export function buildApiWsUrl(wsPath: string, ticket: string): string {
   const base = getApiBaseUrl() || (typeof window !== 'undefined' ? window.location.origin : 'https://localhost');
   const url = new URL(wsPath, base);
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
   url.searchParams.set('ticket', ticket);
   return url.toString();
+}
+
+/** Build the WebSocket URL for opening an L4 TCP tunnel on the server. */
+export function buildLocalTcpTunnelWsUrl(wsPath: string, ticket: string): string {
+  return buildApiWsUrl(wsPath, ticket);
 }
 
 /** Register a callback invoked when the session expires and refresh fails. */

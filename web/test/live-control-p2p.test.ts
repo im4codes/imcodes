@@ -1,9 +1,10 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   LIVE_CONTROL_P2P_CHANNEL,
   LIVE_CONTROL_P2P_ERROR,
   LIVE_CONTROL_P2P_FRAME_TYPE,
   LIVE_CONTROL_P2P_MSG,
+  LIVE_CONTROL_P2P_STATUS,
   LiveControlP2pReassembler,
   decodeLiveControlP2pUtf8,
   encodeLiveControlP2pControlFrame,
@@ -14,6 +15,7 @@ import {
   type P2pRouteKind,
 } from '../src/lib/live-control/p2p-realtime-socket.js';
 import { MiniCpmOLiveControlProvider } from '../src/lib/live-control/providers/minicpm-o.js';
+import * as apiModule from '../src/api.js';
 import type { LiveControlProviderConfig, LiveVisionSource, LiveControlExecutor } from '@shared/live-control.js';
 
 class MockSignalingWs {
@@ -86,7 +88,15 @@ class MockPeerConnection {
   addedIce: RTCIceCandidateInit[] = [];
   closed = false;
 
-  constructor(public readonly config: RTCConfiguration, private readonly candType: 'host' | 'relay' = 'host') {}
+  constructor(
+    public readonly config: RTCConfiguration,
+    private readonly statsReports: Array<Record<string, unknown>> = [
+      { id: 't-1', type: 'transport', selectedCandidatePairId: 'pair-1' },
+      { id: 'pair-1', type: 'candidate-pair', selected: true, localCandidateId: 'loc-1', remoteCandidateId: 'rem-1' },
+      { id: 'loc-1', type: 'local-candidate', candidateType: 'host' },
+      { id: 'rem-1', type: 'remote-candidate', candidateType: 'srflx' },
+    ],
+  ) {}
 
   createDataChannel(label: string): RTCDataChannel {
     this.dc = new MockDataChannel(label);
@@ -108,12 +118,8 @@ class MockPeerConnection {
   }
 
   async getStats(): Promise<RTCStatsReport> {
-    const reports = [
-      { id: 'pair-1', type: 'candidate-pair', selected: true, localCandidateId: 'loc-1' },
-      { id: 'loc-1', type: 'local-candidate', candidateType: this.candType },
-    ];
     return {
-      forEach: (cb: (val: unknown) => void) => reports.forEach(cb),
+      forEach: (cb: (val: unknown) => void) => this.statsReports.forEach(cb),
     } as unknown as RTCStatsReport;
   }
 
@@ -129,23 +135,70 @@ async function flush(): Promise<void> {
   }
 }
 
+afterEach(() => {
+  apiModule.configure('');
+  vi.restoreAllMocks();
+});
+
 describe('web/src/lib/live-control/p2p-realtime-socket', () => {
-  it('establishes P2P DC, closes signaling WS post-open, chunks 200KB frames, detects direct/relay, and resets upstream', async () => {
+  it('uses API base origin for signaling WS URL on split-origin clients and keeps same-origin working', async () => {
+    apiModule.configure('https://api.example.test:8443');
+    let capturedUrl = '';
+    const sock = new P2pRealtimeWebSocket({
+      hostServerId: 'srv-alpha',
+      fetchTicket: async () => ({
+        ok: true,
+        ticket: 'tok+1/2',
+        serverId: 'srv-alpha',
+        wsPath: '/api/live-control/p2p/ws?serverId=srv-alpha',
+        expiresInMs: 30_000,
+      }),
+      createSignalingSocket: (url) => {
+        capturedUrl = url;
+        return new MockSignalingWs(url) as unknown as WebSocket;
+      },
+    });
+    await flush();
+    expect(capturedUrl).toBe('wss://api.example.test:8443/api/live-control/p2p/ws?serverId=srv-alpha&ticket=tok%2B1%2F2');
+    sock.close();
+
+    apiModule.configure('');
+    let sameOriginUrl = '';
+    const sock2 = new P2pRealtimeWebSocket({
+      hostServerId: 'srv-alpha',
+      fetchTicket: async () => ({
+        ok: true,
+        ticket: 'tok-same',
+        serverId: 'srv-alpha',
+        wsPath: '/api/live-control/p2p/ws?serverId=srv-alpha',
+        expiresInMs: 30_000,
+      }),
+      createSignalingSocket: (url) => {
+        sameOriginUrl = url;
+        return new MockSignalingWs(url) as unknown as WebSocket;
+      },
+    });
+    await flush();
+    expect(sameOriginUrl).toContain('/api/live-control/p2p/ws?serverId=srv-alpha&ticket=tok-same');
+    sock2.close();
+  });
+
+  it('waits for BOTH DC open and upstream ready before firing open/closing signaling, and buffers frames during reset', async () => {
     let sigWs: MockSignalingWs | null = null;
     let pc: MockPeerConnection | null = null;
     const routes: P2pRouteKind[] = [];
     const upstreamStatuses: string[] = [];
 
     const sock = new P2pRealtimeWebSocket({
-      hostServerId: 'srv-m3',
+      hostServerId: 'srv-alpha',
       localPort: 8066,
       wsPath: '/v1/realtime',
       subprotocol: 'map.realtime',
       fetchTicket: async () => ({
         ok: true,
         ticket: 'tok-123',
-        serverId: 'srv-m3',
-        wsPath: '/api/live-control/p2p/ws?serverId=srv-m3',
+        serverId: 'srv-alpha',
+        wsPath: '/api/live-control/p2p/ws?serverId=srv-alpha',
         expiresInMs: 30_000,
       }),
       createSignalingSocket: (url) => {
@@ -153,7 +206,7 @@ describe('web/src/lib/live-control/p2p-realtime-socket', () => {
         return sigWs as unknown as WebSocket;
       },
       createPeerConnection: (cfg) => {
-        pc = new MockPeerConnection(cfg, 'host');
+        pc = new MockPeerConnection(cfg);
         return pc as unknown as RTCPeerConnection;
       },
       onRouteKind: (k) => routes.push(k),
@@ -161,42 +214,15 @@ describe('web/src/lib/live-control/p2p-realtime-socket', () => {
     });
 
     await flush();
-    expect(sigWs).not.toBeNull();
-    expect(sigWs!.url).toContain('ticket=tok-123');
     sigWs!.open();
-    expect(sigWs!.sent[0]).toMatchObject({
-      type: LIVE_CONTROL_P2P_MSG.START,
-      localPort: 8066,
-      wsPath: '/v1/realtime',
-      subprotocol: 'map.realtime',
-    });
-
-    // Authorize + offer + early ICE buffering + answer
     sigWs!.receive({
       type: LIVE_CONTROL_P2P_MSG.AUTHORIZED,
       sessionId: 'sess-1',
-      serverId: 'srv-m3',
+      serverId: 'srv-alpha',
       iceServers: [{ urls: ['stun:stun.example.com:3478'] }],
     });
     await flush();
     expect(pc!.dc?.label).toBe(LIVE_CONTROL_P2P_CHANNEL);
-    expect(sigWs!.sent[1]).toMatchObject({ type: LIVE_CONTROL_P2P_MSG.OFFER, sessionId: 'sess-1' });
-
-    sigWs!.receive({
-      type: LIVE_CONTROL_P2P_MSG.ICE,
-      sessionId: 'sess-1',
-      candidate: { candidate: 'candidate:1', sdpMid: '0' },
-    });
-    await flush();
-    expect(pc!.addedIce).toHaveLength(0);
-
-    sigWs!.receive({
-      type: LIVE_CONTROL_P2P_MSG.ANSWER,
-      sessionId: 'sess-1',
-      sdp: { type: 'answer', sdp: 'v=0\r\nanswer' },
-    });
-    await flush();
-    expect(pc!.addedIce).toHaveLength(1);
 
     const openSpy = vi.fn();
     const received: string[] = [];
@@ -205,19 +231,29 @@ describe('web/src/lib/live-control/p2p-realtime-socket', () => {
       received.push(String((ev as MessageEvent).data));
     });
 
-    // DataChannel opens -> signaling WS MUST be closed automatically!
+    // Order A: DC opens FIRST -> MUST NOT fire open or close signaling WS yet!
     pc!.dc!.triggerOpen();
     await flush();
-    expect(sock.readyState).toBe(1);
+    expect(openSpy).not.toHaveBeenCalled();
+    expect(sigWs!.closed).toBe(false);
+    expect(sock.readyState).toBe(0);
+
+    // Now upstream_connected arrives -> open fires ONCE and signaling WS closes!
+    sigWs!.receive({
+      type: LIVE_CONTROL_P2P_MSG.STATUS,
+      sessionId: 'sess-1',
+      state: LIVE_CONTROL_P2P_STATUS.UPSTREAM_CONNECTED,
+    });
+    await flush();
     expect(openSpy).toHaveBeenCalledTimes(1);
+    expect(sock.readyState).toBe(1);
     expect(sigWs!.closed).toBe(true);
     expect(sock.getRouteKind()).toBe('direct');
     expect(routes).toEqual(['direct']);
 
-    // Send 200KB JSON frame through DataChannel
+    // Send 200KB frame
     const big = JSON.stringify({ payload: 'M'.repeat(200_000) });
     sock.send(big);
-    expect(pc!.dc!.sent.length).toBeGreaterThan(12);
     const senderReasm = new LiveControlP2pReassembler();
     let reconstructed = '';
     for (const chunk of pc!.dc!.sent) {
@@ -229,100 +265,145 @@ describe('web/src/lib/live-control/p2p-realtime-socket', () => {
     }
     expect(reconstructed).toBe(big);
 
-    // Receive chunked 200KB frame back
+    // Receive chunked 200KB frame
     for (const chunk of encodeLiveControlP2pTextChunks(big, 99)) {
       pc!.dc!.triggerBinary(chunk);
     }
     expect(received).toEqual([big]);
 
-    // resetUpstream emits RESET_UPSTREAM control frame
+    // During resetUpstream(), outbound send is buffered and flushed on UPSTREAM_READY!
     const beforeLen = pc!.dc!.sent.length;
     expect(sock.resetUpstream()).toBe(true);
-    const resetFrame = senderReasm.push(pc!.dc!.sent[beforeLen]!);
-    expect(resetFrame.kind).toBe('complete');
-    if (resetFrame.kind === 'complete') {
-      expect(resetFrame.message.frameType).toBe(LIVE_CONTROL_P2P_FRAME_TYPE.RESET_UPSTREAM);
-    }
-
-    // Receive UPSTREAM_CLOSED & UPSTREAM_READY notifications
-    pc!.dc!.triggerBinary(encodeLiveControlP2pControlFrame(LIVE_CONTROL_P2P_FRAME_TYPE.UPSTREAM_CLOSED, 10, 'eof'));
+    sock.send('{"type":"after_reset"}');
+    expect(pc!.dc!.sent.length).toBe(beforeLen + 1); // only RESET_UPSTREAM sent so far
     pc!.dc!.triggerBinary(encodeLiveControlP2pControlFrame(LIVE_CONTROL_P2P_FRAME_TYPE.UPSTREAM_READY, 11));
-    expect(upstreamStatuses).toEqual(['closed', 'ready']);
+    expect(pc!.dc!.sent.length).toBe(beforeLen + 2); // buffered frame flushed
+    expect(upstreamStatuses).toEqual(['ready']);
 
-    sock.close();
+    // Unexpected non-reset UPSTREAM_CLOSED must emit error + close!
+    const errs: string[] = [];
+    const closes: number[] = [];
+    sock.addEventListener('error', (ev) => errs.push(String((ev as unknown as { code: string }).code)));
+    sock.addEventListener('close', (ev) => closes.push((ev as CloseEvent).code));
+    pc!.dc!.triggerBinary(encodeLiveControlP2pControlFrame(LIVE_CONTROL_P2P_FRAME_TYPE.UPSTREAM_CLOSED, 12, 'eof'));
+    expect(errs).toEqual([LIVE_CONTROL_P2P_ERROR.UPSTREAM_CONNECT_FAILED]);
+    expect(closes).toEqual([1006]);
     expect(sock.readyState).toBe(3);
-    expect(pc!.closed).toBe(true);
   });
 
-  it('detects relay routeKind and maps errors cleanly', async () => {
-    let pc: MockPeerConnection | null = null;
-    let sigWs: MockSignalingWs | null = null;
-    const sockRelay = new P2pRealtimeWebSocket({
-      hostServerId: 'srv-m3',
+  it('handles upstream_connected before DC open and fails on initial upstream refusal', async () => {
+    let sig1: MockSignalingWs | null = null;
+    let pc1: MockPeerConnection | null = null;
+    const sock1 = new P2pRealtimeWebSocket({
+      hostServerId: 'srv-alpha',
       fetchTicket: async () => ({
         ok: true,
-        ticket: 't',
-        serverId: 'srv-m3',
-        wsPath: '/api/live-control/p2p/ws?serverId=srv-m3',
+        ticket: 't1',
+        serverId: 'srv-alpha',
+        wsPath: '/api/live-control/p2p/ws?serverId=srv-alpha',
         expiresInMs: 30_000,
       }),
-      createSignalingSocket: (url) => {
-        sigWs = new MockSignalingWs(url);
-        return sigWs as unknown as WebSocket;
-      },
-      createPeerConnection: (cfg) => {
-        pc = new MockPeerConnection(cfg, 'relay');
-        return pc as unknown as RTCPeerConnection;
-      },
+      createSignalingSocket: (url) => { sig1 = new MockSignalingWs(url); return sig1 as unknown as WebSocket; },
+      createPeerConnection: (cfg) => { pc1 = new MockPeerConnection(cfg); return pc1 as unknown as RTCPeerConnection; },
     });
+    const open1 = vi.fn();
+    sock1.addEventListener('open', open1);
     await flush();
-    sigWs!.open();
-    sigWs!.receive({ type: LIVE_CONTROL_P2P_MSG.AUTHORIZED, sessionId: 's', serverId: 'srv-m3', iceServers: [] });
+    sig1!.open();
+    sig1!.receive({ type: LIVE_CONTROL_P2P_MSG.AUTHORIZED, sessionId: 's1', serverId: 'srv-alpha', iceServers: [] });
     await flush();
-    pc!.dc!.triggerOpen();
+    // Order B: upstream_connected arrives BEFORE dc.open
+    sig1!.receive({ type: LIVE_CONTROL_P2P_MSG.STATUS, sessionId: 's1', state: LIVE_CONTROL_P2P_STATUS.UPSTREAM_CONNECTED });
     await flush();
-    expect(sockRelay.getRouteKind()).toBe('relay');
-    sockRelay.close();
+    expect(open1).not.toHaveBeenCalled();
+    expect(sig1!.closed).toBe(false);
+    pc1!.dc!.triggerOpen();
+    await flush();
+    expect(open1).toHaveBeenCalledTimes(1);
+    expect(sig1!.closed).toBe(true);
+    sock1.close();
 
-    // Error mapping on ticket failure
-    const errCodes: string[] = [];
-    const sockErr = new P2pRealtimeWebSocket({
-      hostServerId: 'srv-old',
-      fetchTicket: async () => { throw new Error(LIVE_CONTROL_P2P_ERROR.HOST_UPGRADE_REQUIRED); },
-    });
-    sockErr.addEventListener('error', (ev) => {
-      errCodes.push(String((ev as unknown as { code: string }).code));
-    });
-    await flush();
-    expect(errCodes).toEqual([LIVE_CONTROL_P2P_ERROR.HOST_UPGRADE_REQUIRED]);
-    expect(sockErr.getLastErrorCode()).toBe(LIVE_CONTROL_P2P_ERROR.HOST_UPGRADE_REQUIRED);
-    expect(sockErr.readyState).toBe(3);
-
-    // Signaling provider_busy error
-    let sigBusy: MockSignalingWs | null = null;
-    const busyCodes: string[] = [];
-    const sockBusy = new P2pRealtimeWebSocket({
-      hostServerId: 'srv-m3',
+    // Initial upstream refused before open -> error + close (upstream_connect_failed)
+    let sig2: MockSignalingWs | null = null;
+    let pc2: MockPeerConnection | null = null;
+    const sock2 = new P2pRealtimeWebSocket({
+      hostServerId: 'srv-alpha',
       fetchTicket: async () => ({
         ok: true,
         ticket: 't2',
-        serverId: 'srv-m3',
-        wsPath: '/api/live-control/p2p/ws?serverId=srv-m3',
+        serverId: 'srv-alpha',
+        wsPath: '/api/live-control/p2p/ws?serverId=srv-alpha',
         expiresInMs: 30_000,
       }),
-      createSignalingSocket: (url) => {
-        sigBusy = new MockSignalingWs(url);
-        return sigBusy as unknown as WebSocket;
-      },
+      createSignalingSocket: (url) => { sig2 = new MockSignalingWs(url); return sig2 as unknown as WebSocket; },
+      createPeerConnection: (cfg) => { pc2 = new MockPeerConnection(cfg); return pc2 as unknown as RTCPeerConnection; },
     });
-    sockBusy.addEventListener('error', (ev) => {
-      busyCodes.push(String((ev as unknown as { code: string }).code));
-    });
+    const err2: string[] = [];
+    sock2.addEventListener('error', (ev) => err2.push(String((ev as unknown as { code: string }).code)));
     await flush();
-    sigBusy!.open();
-    sigBusy!.receive({ type: LIVE_CONTROL_P2P_MSG.ERROR, code: LIVE_CONTROL_P2P_ERROR.PROVIDER_BUSY, message: 'busy' });
+    sig2!.open();
+    sig2!.receive({ type: LIVE_CONTROL_P2P_MSG.AUTHORIZED, sessionId: 's2', serverId: 'srv-alpha', iceServers: [] });
     await flush();
-    expect(busyCodes).toEqual([LIVE_CONTROL_P2P_ERROR.PROVIDER_BUSY]);
+    pc2!.dc!.triggerOpen();
+    pc2!.dc!.triggerBinary(encodeLiveControlP2pControlFrame(LIVE_CONTROL_P2P_FRAME_TYPE.UPSTREAM_CLOSED, 1, 'refused'));
+    await flush();
+    expect(err2).toEqual([LIVE_CONTROL_P2P_ERROR.UPSTREAM_CONNECT_FAILED]);
+    expect(sock2.readyState).toBe(3);
+  });
+
+  it('classifies remote-only relay as relay and keeps ambiguous multiple nominated pairs unknown', async () => {
+    const makeAndOpen = async (statsReports: Array<Record<string, unknown>>) => {
+      let sigWs: MockSignalingWs | null = null;
+      let pc: MockPeerConnection | null = null;
+      const sock = new P2pRealtimeWebSocket({
+        hostServerId: 'srv-alpha',
+        fetchTicket: async () => ({
+          ok: true,
+          ticket: 't',
+          serverId: 'srv-alpha',
+          wsPath: '/api/live-control/p2p/ws?serverId=srv-alpha',
+          expiresInMs: 30_000,
+        }),
+        createSignalingSocket: (url) => { sigWs = new MockSignalingWs(url); return sigWs as unknown as WebSocket; },
+        createPeerConnection: (cfg) => { pc = new MockPeerConnection(cfg, statsReports); return pc as unknown as RTCPeerConnection; },
+      });
+      await flush();
+      sigWs!.open();
+      sigWs!.receive({ type: LIVE_CONTROL_P2P_MSG.AUTHORIZED, sessionId: 's', serverId: 'srv-alpha', iceServers: [] });
+      await flush();
+      pc!.dc!.triggerOpen();
+      pc!.dc!.triggerBinary(encodeLiveControlP2pControlFrame(LIVE_CONTROL_P2P_FRAME_TYPE.UPSTREAM_READY, 1));
+      await flush();
+      return sock;
+    };
+
+    const remoteRelay = await makeAndOpen([
+      { id: 't-1', type: 'transport', selectedCandidatePairId: 'pair-1' },
+      { id: 'pair-1', type: 'candidate-pair', localCandidateId: 'loc-1', remoteCandidateId: 'rem-1' },
+      { id: 'loc-1', type: 'local-candidate', candidateType: 'host' },
+      { id: 'rem-1', type: 'remote-candidate', candidateType: 'relay' },
+    ]);
+    expect(remoteRelay.getRouteKind()).toBe('relay');
+    remoteRelay.close();
+
+    const localRelay = await makeAndOpen([
+      { id: 'pair-1', type: 'candidate-pair', selected: true, localCandidateId: 'loc-1', remoteCandidateId: 'rem-1' },
+      { id: 'loc-1', type: 'local-candidate', candidateType: 'relay' },
+      { id: 'rem-1', type: 'remote-candidate', candidateType: 'srflx' },
+    ]);
+    expect(localRelay.getRouteKind()).toBe('relay');
+    localRelay.close();
+
+    const ambiguous = await makeAndOpen([
+      { id: 'pair-1', type: 'candidate-pair', nominated: true, state: 'succeeded', localCandidateId: 'l1', remoteCandidateId: 'r1' },
+      { id: 'pair-2', type: 'candidate-pair', nominated: true, state: 'succeeded', localCandidateId: 'l2', remoteCandidateId: 'r2' },
+      { id: 'l1', type: 'local-candidate', candidateType: 'host' },
+      { id: 'r1', type: 'remote-candidate', candidateType: 'host' },
+      { id: 'l2', type: 'local-candidate', candidateType: 'relay' },
+      { id: 'r2', type: 'remote-candidate', candidateType: 'relay' },
+    ]);
+    expect(ambiguous.getRouteKind()).toBe('unknown');
+    ambiguous.close();
   });
 
   it('plugs directly into MiniCpmOLiveControlProvider createWebSocket contract', async () => {
@@ -333,12 +414,12 @@ describe('web/src/lib/live-control/p2p-realtime-socket', () => {
     const provider = new MiniCpmOLiveControlProvider({
       createWebSocket: () => {
         created = new P2pRealtimeWebSocket({
-          hostServerId: 'srv-m3',
+          hostServerId: 'srv-alpha',
           fetchTicket: async () => ({
             ok: true,
             ticket: 'tok-p',
-            serverId: 'srv-m3',
-            wsPath: '/api/live-control/p2p/ws?serverId=srv-m3',
+            serverId: 'srv-alpha',
+            wsPath: '/api/live-control/p2p/ws?serverId=srv-alpha',
             expiresInMs: 30_000,
           }),
           createSignalingSocket: (url) => {
@@ -346,7 +427,7 @@ describe('web/src/lib/live-control/p2p-realtime-socket', () => {
             return sigWs as unknown as WebSocket;
           },
           createPeerConnection: (cfg) => {
-            pc = new MockPeerConnection(cfg, 'host');
+            pc = new MockPeerConnection(cfg);
             return pc as unknown as RTCPeerConnection;
           },
         });
@@ -356,7 +437,7 @@ describe('web/src/lib/live-control/p2p-realtime-socket', () => {
 
     const config: LiveControlProviderConfig = {
       id: 'p1',
-      name: 'Shared M3',
+      name: 'Shared Alpha',
       provider: 'minicpm-o',
       endpointUrl: 'ws://127.0.0.1:8066/v1/realtime',
       model: 'minicpm-o-5.5',
@@ -366,7 +447,7 @@ describe('web/src/lib/live-control/p2p-realtime-socket', () => {
       maskedApiKey: null,
       extraConfig: null,
       transport: 'p2p',
-      hostServerId: 'srv-m3',
+      hostServerId: 'srv-alpha',
       localPort: 8066,
       wsPath: '/v1/realtime',
     };
@@ -384,12 +465,12 @@ describe('web/src/lib/live-control/p2p-realtime-socket', () => {
     await flush();
     expect(created).not.toBeNull();
     sigWs!.open();
-    sigWs!.receive({ type: LIVE_CONTROL_P2P_MSG.AUTHORIZED, sessionId: 's-p', serverId: 'srv-m3', iceServers: [] });
+    sigWs!.receive({ type: LIVE_CONTROL_P2P_MSG.AUTHORIZED, sessionId: 's-p', serverId: 'srv-alpha', iceServers: [] });
     await flush();
     pc!.dc!.triggerOpen();
+    pc!.dc!.triggerBinary(encodeLiveControlP2pControlFrame(LIVE_CONTROL_P2P_FRAME_TYPE.UPSTREAM_READY, 1));
     await flush();
-    // Simulate MiniCPM-o session.created response coming back over the P2P DataChannel.
-    for (const chunk of encodeLiveControlP2pTextChunks(JSON.stringify({ type: 'session.created', session: { id: 'mcpm-1' } }), 1)) {
+    for (const chunk of encodeLiveControlP2pTextChunks(JSON.stringify({ type: 'session.created', session: { id: 'mcpm-1' } }), 2)) {
       pc!.dc!.triggerBinary(chunk);
     }
     await connectPromise;

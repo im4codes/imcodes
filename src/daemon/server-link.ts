@@ -81,7 +81,7 @@ import {
 } from '../../shared/direct-file-transfer.js';
 import { MACHINE_DIRECT_FILE_TRANSFER_CAPABILITY } from '../../shared/machine-direct-file-transfer-capabilities.js';
 import { getDirectConnectivityRuntimeStatus, isDirectFileTransferAvailable } from './direct-file-transfer.js';
-import { isLiveControlP2pAvailable } from './live-control-p2p.js';
+import { isLiveControlP2pAvailable, defaultDaemonLiveControlP2pManager } from './live-control-p2p.js';
 import { LIVE_CONTROL_P2P_CAPABILITY } from '../../shared/live-control-p2p.js';
 import {
   classifyServerSendPlane,
@@ -939,6 +939,7 @@ export class ServerLink {
       const errorMessage = (event as ErrorEvent).message ?? 'unknown';
       clearServerLinkSecurity('socket_error');
       this.clearPendingTurnAuthorityRefreshes('ws_disconnected');
+      defaultDaemonLiveControlP2pManager.closePending('ws_disconnected');
       cleanupTcpTunnelsForLink(this);
       void cleanupStagedTempFilesForLink(this).catch(() => {});
       logger.warn({ error: errorMessage }, 'ServerLink: error');
@@ -1054,6 +1055,7 @@ export class ServerLink {
       logger.info({ code: event.code, reason: event.reason }, 'ServerLink: closed');
       clearServerLinkSecurity('socket_close');
       this.clearPendingTurnAuthorityRefreshes('ws_disconnected');
+      defaultDaemonLiveControlP2pManager.closePending('ws_disconnected');
       cleanupTcpTunnelsForLink(this);
       void cleanupStagedTempFilesForLink(this).catch(() => {});
       this.recordRuntimeLinkStatus({

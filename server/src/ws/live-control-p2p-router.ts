@@ -27,6 +27,7 @@ import {
   LIVE_CONTROL_P2P_HANDSHAKE_TIMEOUT_MS,
   LIVE_CONTROL_P2P_MSG,
   LIVE_CONTROL_P2P_MSG_PREFIX,
+  LIVE_CONTROL_P2P_STATUS,
   LIVE_CONTROL_P2P_TICKET_TTL_MS,
   validateLiveControlP2pLocalPort,
   validateLiveControlP2pSubprotocol,
@@ -50,13 +51,7 @@ const HOST_ALLOWED_TYPES = new Set<string>([
   LIVE_CONTROL_P2P_MSG.STOP,
 ]);
 
-const VALID_STATUS_STATES = new Set<string>([
-  'preparing',
-  'ready',
-  'upstream_connected',
-  'upstream_closed',
-  'closed',
-]);
+const VALID_STATUS_STATES = new Set<string>(Object.values(LIVE_CONTROL_P2P_STATUS));
 
 const VALID_ERROR_CODES = new Set<string>(Object.values(LIVE_CONTROL_P2P_ERROR));
 
@@ -576,7 +571,9 @@ export class LiveControlP2pRouter {
     if (msg.type === LIVE_CONTROL_P2P_MSG.STATUS) {
       const state = typeof msg.state === 'string' ? msg.state : '';
       if (!VALID_STATUS_STATES.has(state)) return true;
-      if (state === 'ready' || state === 'upstream_connected') {
+      // Only consider the session fully established once the host has BOTH
+      // opened the DataChannel and connected to its local upstream WS.
+      if (state === LIVE_CONTROL_P2P_STATUS.UPSTREAM_CONNECTED) {
         session.established = true;
         if (session.handshakeTimer) {
           clearTimeout(session.handshakeTimer);
@@ -591,7 +588,7 @@ export class LiveControlP2pRouter {
           ...(typeof msg.detail === 'string' ? { detail: msg.detail.slice(0, MAX_REASON_CHARS) } : {}),
         });
       }
-      if (state === 'closed') {
+      if (state === LIVE_CONTROL_P2P_STATUS.CLOSED) {
         this.removeSession(sessionId);
       }
       return true;
@@ -610,6 +607,7 @@ export class LiveControlP2pRouter {
         || code === LIVE_CONTROL_P2P_ERROR.PROVIDER_BUSY
         || code === LIVE_CONTROL_P2P_ERROR.P2P_CONNECT_FAILED
         || code === LIVE_CONTROL_P2P_ERROR.INVALID_REQUEST
+        || code === LIVE_CONTROL_P2P_ERROR.HANDSHAKE_TIMEOUT
       ) {
         this.removeSession(sessionId);
       }

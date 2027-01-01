@@ -366,7 +366,13 @@ async fn e2e_webrtc_datachannel_bridges_large_frame_reset_and_takeover() {
         }
     }
 
-    // 3. Send a 200KB JSON frame through DataChannel -> loopback WS -> back through DataChannel.
+    // 3. First UPSTREAM_READY arrives on initial connect, then send a 200KB frame.
+    let (init_ft, _) = tokio::time::timeout(Duration::from_secs(5), frame_rx.recv())
+        .await
+        .expect("timed out waiting for initial UPSTREAM_READY")
+        .expect("frame channel closed");
+    assert_eq!(init_ft, FRAME_UPSTREAM_READY);
+
     let big_msg = "Z".repeat(200_000);
     for chunk in encode_text_chunks(&big_msg, 1).unwrap() {
         dc.send(&Bytes::from(chunk)).await.unwrap();
@@ -421,11 +427,90 @@ async fn e2e_webrtc_datachannel_bridges_large_frame_reset_and_takeover() {
     assert_eq!(parsed2["echoConn"].as_u64(), Some(2));
     assert_eq!(parsed2["payload"].as_str(), Some("after-reset"));
 
-    // 6. Clean stop tears down PeerConnection and manager state.
+    // 6. Clean stop tears down PeerConnection and manager state; Weak<RTCDataChannel> drops cleanly.
+    let host_dc_weak = manager.active_dc_weak().await;
     manager
         .handle_inbound_message(&json!({ "type": MSG_STOP, "sessionId": "sess-2" }), &out_tx)
         .await;
     assert!(!manager.is_active().await);
     let _ = client_pc.close().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    if let Some(weak) = host_dc_weak {
+        assert!(weak.upgrade().is_none(), "expected host RTCDataChannel Weak to be released after stop");
+    }
     server_task.abort();
+}
+
+#[tokio::test]
+async fn prepare_rejects_invalid_types_without_evicting_active_session_and_times_out() {
+    let manager = LiveControlP2pManager::new().with_prepare_timeout(Duration::from_millis(120));
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
+    manager.set_outbound(out_tx.clone()).await;
+
+    manager
+        .handle_inbound_message(
+            &json!({
+                "type": MSG_PREPARE,
+                "sessionId": "active-1",
+                "localPort": 8066,
+                "wsPath": "/v1/realtime",
+            }),
+            &out_tx,
+        )
+        .await;
+    assert_eq!(manager.active_session_id().await.as_deref(), Some("active-1"));
+
+    // Invalid types even with takeover=true must fail closed without evicting active-1.
+    for bad in [
+        json!({ "type": MSG_PREPARE, "sessionId": "bad-neg", "localPort": -1, "takeover": true }),
+        json!({ "type": MSG_PREPARE, "sessionId": "bad-flt", "localPort": 8066.5, "takeover": true }),
+        json!({ "type": MSG_PREPARE, "sessionId": "bad-str", "localPort": "8066", "takeover": true }),
+        json!({ "type": MSG_PREPARE, "sessionId": "bad-bool", "localPort": true, "takeover": true }),
+        json!({ "type": MSG_PREPARE, "sessionId": "bad-path", "wsPath": 123, "takeover": true }),
+        json!({ "type": MSG_PREPARE, "sessionId": "bad-sub", "subprotocol": 456, "takeover": true }),
+        json!({ "type": MSG_PREPARE, "sessionId": "bad-tk", "takeover": "yes" }),
+    ] {
+        let sid = bad["sessionId"].as_str().unwrap().to_string();
+        manager.handle_inbound_message(&bad, &out_tx).await;
+        let mut saw_err = false;
+        while let Ok(msg) = out_rx.try_recv() {
+            if msg.get("sessionId").and_then(|v| v.as_str()) == Some(sid.as_str())
+                && msg.get("type").and_then(|v| v.as_str()) == Some(MSG_ERROR)
+            {
+                saw_err = true;
+            }
+        }
+        assert!(saw_err, "expected INVALID_REQUEST for {sid}");
+        assert_eq!(manager.active_session_id().await.as_deref(), Some("active-1"));
+    }
+
+    // Wait for prepare timeout to release single-active slot automatically.
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    assert!(!manager.is_active().await, "prepare timeout must release active slot");
+
+    // Bad offer tears down session so a subsequent normal prepare works without takeover.
+    manager
+        .handle_inbound_message(
+            &json!({ "type": MSG_PREPARE, "sessionId": "offer-fail", "localPort": 8066, "wsPath": "/v1/realtime" }),
+            &out_tx,
+        )
+        .await;
+    manager
+        .handle_inbound_message(
+            &json!({ "type": MSG_OFFER, "sessionId": "offer-fail", "sdp": { "type": "offer", "sdp": "invalid-sdp" } }),
+            &out_tx,
+        )
+        .await;
+    assert!(!manager.is_active().await, "failed offer must release active slot");
+
+    // close_pending releases unestablished sessions on transient WS disconnect.
+    manager
+        .handle_inbound_message(
+            &json!({ "type": MSG_PREPARE, "sessionId": "pending-1", "localPort": 8066, "wsPath": "/v1/realtime" }),
+            &out_tx,
+        )
+        .await;
+    assert!(manager.is_active().await);
+    manager.close_pending("ws_disconnected").await;
+    assert!(!manager.is_active().await);
 }

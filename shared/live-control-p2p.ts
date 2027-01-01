@@ -2,81 +2,98 @@
  * Shared neutral contracts, binary chunking/reassembly codec, and strict
  * loopback validation helpers for account-shared Live Control WebRTC P2P
  * direct DataChannel transport.
+ *
+ * All cross-language wire constants live in `shared/live-control-p2p-protocol.json`
+ * (single source of truth consumed directly by both TypeScript and Rust build.rs).
  */
+import protocolSpec from './live-control-p2p-protocol.json' with { type: 'json' };
 
-export const LIVE_CONTROL_P2P_CAPABILITY = 'live.control.p2p.v1' as const;
-export const LIVE_CONTROL_P2P_SIGNALING_PATH = '/api/live-control/p2p/ws' as const;
-export const LIVE_CONTROL_P2P_TICKET_PATH = '/api/live-control/p2p/ticket' as const;
-export const LIVE_CONTROL_P2P_SHARED_HOSTS_PATH = '/api/live-control/shared-hosts' as const;
-export const LIVE_CONTROL_P2P_CHANNEL = 'imcodes-lc-realtime' as const;
+export const LIVE_CONTROL_P2P_CAPABILITY = protocolSpec.capability;
+export const LIVE_CONTROL_P2P_SIGNALING_PATH = protocolSpec.signalingPath;
+export const LIVE_CONTROL_P2P_TICKET_PATH = protocolSpec.ticketPath;
+export const LIVE_CONTROL_P2P_SHARED_HOSTS_PATH = protocolSpec.sharedHostsPath;
+export const LIVE_CONTROL_P2P_CHANNEL = protocolSpec.channel;
 
-export const LIVE_CONTROL_P2P_DEFAULT_PORT = 8066;
-export const LIVE_CONTROL_P2P_DEFAULT_WS_PATH = '/v1/realtime' as const;
-export const LIVE_CONTROL_P2P_DEFAULT_SUBPROTOCOL = 'map.realtime' as const;
+export const LIVE_CONTROL_P2P_DEFAULT_PORT = protocolSpec.defaultPort;
+export const LIVE_CONTROL_P2P_DEFAULT_WS_PATH = protocolSpec.defaultWsPath;
+export const LIVE_CONTROL_P2P_DEFAULT_SUBPROTOCOL = protocolSpec.defaultSubprotocol;
 
-export const LIVE_CONTROL_P2P_MIN_PORT = 1024;
-export const LIVE_CONTROL_P2P_MAX_PORT = 65_535;
-export const LIVE_CONTROL_P2P_MAX_WS_PATH_CHARS = 256;
-export const LIVE_CONTROL_P2P_MAX_SUBPROTOCOL_CHARS = 64;
-export const LIVE_CONTROL_P2P_MAX_HOST_SERVER_ID_CHARS = 128;
-export const LIVE_CONTROL_P2P_MAX_HOST_DISPLAY_NAME_CHARS = 120;
+export const LIVE_CONTROL_P2P_MIN_PORT = protocolSpec.minPort;
+export const LIVE_CONTROL_P2P_MAX_PORT = protocolSpec.maxPort;
+export const LIVE_CONTROL_P2P_MAX_WS_PATH_CHARS = protocolSpec.maxWsPathChars;
+export const LIVE_CONTROL_P2P_MAX_SUBPROTOCOL_CHARS = protocolSpec.maxSubprotocolChars;
+export const LIVE_CONTROL_P2P_MAX_HOST_SERVER_ID_CHARS = protocolSpec.maxHostServerIdChars;
+export const LIVE_CONTROL_P2P_MAX_HOST_DISPLAY_NAME_CHARS = protocolSpec.maxHostDisplayNameChars;
 
-export const LIVE_CONTROL_P2P_TICKET_TTL_MS = 30_000;
-export const LIVE_CONTROL_P2P_HANDSHAKE_TIMEOUT_MS = 30_000;
-export const LIVE_CONTROL_P2P_DISCONNECT_GRACE_MS = 5_000;
+export const LIVE_CONTROL_P2P_TICKET_TTL_MS = protocolSpec.ticketTtlMs;
+export const LIVE_CONTROL_P2P_HANDSHAKE_TIMEOUT_MS = protocolSpec.handshakeTimeoutMs;
+export const LIVE_CONTROL_P2P_DISCONNECT_GRACE_MS = protocolSpec.disconnectGraceMs;
+export const LIVE_CONTROL_P2P_UPSTREAM_CONNECT_TIMEOUT_MS = protocolSpec.upstreamConnectTimeoutMs;
+export const LIVE_CONTROL_P2P_MAX_PENDING_OUTBOUND_FRAMES = protocolSpec.maxPendingOutboundFrames;
+export const LIVE_CONTROL_P2P_MAX_PENDING_OUTBOUND_BYTES = protocolSpec.maxPendingOutboundBytes;
 
 export const LIVE_CONTROL_P2P_TRANSPORTS = ['direct', 'p2p'] as const;
 export type LiveControlTransport = (typeof LIVE_CONTROL_P2P_TRANSPORTS)[number];
 
-export const LIVE_CONTROL_P2P_MSG_PREFIX = 'live_control_p2p.' as const;
+export const LIVE_CONTROL_P2P_MSG_PREFIX = protocolSpec.msgPrefix;
 export const LIVE_CONTROL_P2P_MSG = Object.freeze({
-  START: 'live_control_p2p.start',
-  AUTHORIZED: 'live_control_p2p.authorized',
-  PREPARE: 'live_control_p2p.prepare',
-  OFFER: 'live_control_p2p.offer',
-  ANSWER: 'live_control_p2p.answer',
-  ICE: 'live_control_p2p.ice',
-  STOP: 'live_control_p2p.stop',
-  STATUS: 'live_control_p2p.status',
-  ERROR: 'live_control_p2p.error',
-} as const);
+  START: protocolSpec.messages.START as 'live_control_p2p.start',
+  AUTHORIZED: protocolSpec.messages.AUTHORIZED as 'live_control_p2p.authorized',
+  PREPARE: protocolSpec.messages.PREPARE as 'live_control_p2p.prepare',
+  OFFER: protocolSpec.messages.OFFER as 'live_control_p2p.offer',
+  ANSWER: protocolSpec.messages.ANSWER as 'live_control_p2p.answer',
+  ICE: protocolSpec.messages.ICE as 'live_control_p2p.ice',
+  STOP: protocolSpec.messages.STOP as 'live_control_p2p.stop',
+  STATUS: protocolSpec.messages.STATUS as 'live_control_p2p.status',
+  ERROR: protocolSpec.messages.ERROR as 'live_control_p2p.error',
+});
 export type LiveControlP2pMessageType =
   (typeof LIVE_CONTROL_P2P_MSG)[keyof typeof LIVE_CONTROL_P2P_MSG];
 
 export const LIVE_CONTROL_P2P_ERROR = Object.freeze({
-  HOST_OFFLINE: 'host_offline',
-  HOST_UPGRADE_REQUIRED: 'host_upgrade_required',
-  PROVIDER_BUSY: 'provider_busy',
-  UPSTREAM_CONNECT_FAILED: 'upstream_connect_failed',
-  P2P_CONNECT_FAILED: 'p2p_connect_failed',
-  INVALID_REQUEST: 'invalid_request',
-  HANDSHAKE_TIMEOUT: 'handshake_timeout',
-  UNAUTHORIZED: 'unauthorized',
-  FORBIDDEN: 'forbidden',
-  INVALID_TICKET: 'invalid_ticket',
-  SESSION_CLOSED: 'session_closed',
-  INTERNAL_ERROR: 'internal_error',
-} as const);
+  HOST_OFFLINE: protocolSpec.errors.HOST_OFFLINE as 'host_offline',
+  HOST_UPGRADE_REQUIRED: protocolSpec.errors.HOST_UPGRADE_REQUIRED as 'host_upgrade_required',
+  PROVIDER_BUSY: protocolSpec.errors.PROVIDER_BUSY as 'provider_busy',
+  UPSTREAM_CONNECT_FAILED: protocolSpec.errors.UPSTREAM_CONNECT_FAILED as 'upstream_connect_failed',
+  P2P_CONNECT_FAILED: protocolSpec.errors.P2P_CONNECT_FAILED as 'p2p_connect_failed',
+  INVALID_REQUEST: protocolSpec.errors.INVALID_REQUEST as 'invalid_request',
+  HANDSHAKE_TIMEOUT: protocolSpec.errors.HANDSHAKE_TIMEOUT as 'handshake_timeout',
+  UNAUTHORIZED: protocolSpec.errors.UNAUTHORIZED as 'unauthorized',
+  FORBIDDEN: protocolSpec.errors.FORBIDDEN as 'forbidden',
+  INVALID_TICKET: protocolSpec.errors.INVALID_TICKET as 'invalid_ticket',
+  SESSION_CLOSED: protocolSpec.errors.SESSION_CLOSED as 'session_closed',
+  INTERNAL_ERROR: protocolSpec.errors.INTERNAL_ERROR as 'internal_error',
+});
 export type LiveControlP2pErrorCode =
   (typeof LIVE_CONTROL_P2P_ERROR)[keyof typeof LIVE_CONTROL_P2P_ERROR];
 
-export const LIVE_CONTROL_P2P_FRAME_VERSION = 0x01;
-export const LIVE_CONTROL_P2P_FRAME_HEADER_BYTES = 10;
-export const LIVE_CONTROL_P2P_MAX_CHUNK_BYTES = 16_384;
+export const LIVE_CONTROL_P2P_STATUS = Object.freeze({
+  PREPARING: protocolSpec.statuses.PREPARING as 'preparing',
+  READY: protocolSpec.statuses.READY as 'ready',
+  UPSTREAM_CONNECTED: protocolSpec.statuses.UPSTREAM_CONNECTED as 'upstream_connected',
+  UPSTREAM_CLOSED: protocolSpec.statuses.UPSTREAM_CLOSED as 'upstream_closed',
+  CLOSED: protocolSpec.statuses.CLOSED as 'closed',
+});
+export type LiveControlP2pStatusState =
+  (typeof LIVE_CONTROL_P2P_STATUS)[keyof typeof LIVE_CONTROL_P2P_STATUS];
+
+export const LIVE_CONTROL_P2P_FRAME_VERSION = protocolSpec.frameVersion;
+export const LIVE_CONTROL_P2P_FRAME_HEADER_BYTES = protocolSpec.frameHeaderBytes;
+export const LIVE_CONTROL_P2P_MAX_CHUNK_BYTES = protocolSpec.maxChunkBytes;
 export const LIVE_CONTROL_P2P_MAX_PAYLOAD_BYTES =
   LIVE_CONTROL_P2P_MAX_CHUNK_BYTES - LIVE_CONTROL_P2P_FRAME_HEADER_BYTES;
-export const LIVE_CONTROL_P2P_MAX_MESSAGE_BYTES = 8 * 1024 * 1024;
-export const LIVE_CONTROL_P2P_REASSEMBLY_TTL_MS = 15_000;
-export const LIVE_CONTROL_P2P_MAX_CONCURRENT_MESSAGES = 8;
+export const LIVE_CONTROL_P2P_MAX_MESSAGE_BYTES = protocolSpec.maxMessageBytes;
+export const LIVE_CONTROL_P2P_REASSEMBLY_TTL_MS = protocolSpec.reassemblyTtlMs;
+export const LIVE_CONTROL_P2P_MAX_CONCURRENT_MESSAGES = protocolSpec.maxConcurrentMessages;
 
 export const LIVE_CONTROL_P2P_FRAME_TYPE = Object.freeze({
-  TEXT: 0x01,
-  RESET_UPSTREAM: 0x02,
-  PING: 0x03,
-  PONG: 0x04,
-  UPSTREAM_CLOSED: 0x05,
-  UPSTREAM_READY: 0x06,
-} as const);
+  TEXT: protocolSpec.frameTypes.TEXT as 0x01,
+  RESET_UPSTREAM: protocolSpec.frameTypes.RESET_UPSTREAM as 0x02,
+  PING: protocolSpec.frameTypes.PING as 0x03,
+  PONG: protocolSpec.frameTypes.PONG as 0x04,
+  UPSTREAM_CLOSED: protocolSpec.frameTypes.UPSTREAM_CLOSED as 0x05,
+  UPSTREAM_READY: protocolSpec.frameTypes.UPSTREAM_READY as 0x06,
+});
 export type LiveControlP2pFrameType =
   (typeof LIVE_CONTROL_P2P_FRAME_TYPE)[keyof typeof LIVE_CONTROL_P2P_FRAME_TYPE];
 
@@ -543,7 +560,7 @@ export interface LiveControlP2pSignalingStop {
 export interface LiveControlP2pSignalingStatus {
   type: typeof LIVE_CONTROL_P2P_MSG.STATUS;
   sessionId: string;
-  state: 'preparing' | 'ready' | 'upstream_connected' | 'upstream_closed' | 'closed';
+  state: LiveControlP2pStatusState;
   detail?: string;
 }
 

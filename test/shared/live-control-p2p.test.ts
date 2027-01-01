@@ -233,12 +233,12 @@ describe('shared/live-control-p2p', () => {
       activeProfileId: 'p2p-1',
       profiles: [{
         id: 'p2p-1',
-        name: 'Shared M3',
+        name: 'Shared Alpha',
         provider: 'minicpm-o',
         model: 'minicpm-o-5.5',
         transport: 'p2p',
-        hostServerId: '4668926325',
-        hostDisplayName: 'm3',
+        hostServerId: '9000000001',
+        hostDisplayName: 'alpha-host',
         localPort: 8066,
         wsPath: '/v1/realtime',
         endpointUrl: 'wss://evil.example.com/override',
@@ -248,8 +248,8 @@ describe('shared/live-control-p2p', () => {
     if (updated.ok) {
       expect(updated.profiles[0]).toMatchObject({
         transport: 'p2p',
-        hostServerId: '4668926325',
-        hostDisplayName: 'm3',
+        hostServerId: '9000000001',
+        hostDisplayName: 'alpha-host',
         localPort: 8066,
         wsPath: '/v1/realtime',
         endpointUrl: 'ws://127.0.0.1:8066/v1/realtime',
@@ -273,7 +273,7 @@ describe('shared/live-control-p2p', () => {
         provider: 'minicpm-o',
         model: 'minicpm-o-5.5',
         transport: 'p2p',
-        hostServerId: '4668926325',
+        hostServerId: '9000000001',
         localPort: 22,
       }],
     }, legacy).ok).toBe(false);
@@ -284,7 +284,7 @@ describe('shared/live-control-p2p', () => {
         provider: 'minicpm-o',
         model: 'minicpm-o-5.5',
         transport: 'p2p',
-        hostServerId: '4668926325',
+        hostServerId: '9000000001',
         wsPath: '//evil.com/x',
       }],
     }, legacy).ok).toBe(false);

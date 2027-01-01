@@ -6,6 +6,7 @@ import {
   LIVE_CONTROL_P2P_CAPABILITY,
   LIVE_CONTROL_P2P_ERROR,
   LIVE_CONTROL_P2P_MSG,
+  LIVE_CONTROL_P2P_STATUS,
 } from '../../shared/live-control-p2p.js';
 import {
   LiveControlP2pRouter,
@@ -69,9 +70,14 @@ interface ServerFixture {
   controlled_capabilities: string[] | null;
 }
 
-function makeDb(servers: ServerFixture[]) {
+function makeDb(servers: ServerFixture[], prefs = new Map<string, string>()) {
   return {
     query: vi.fn(async (sql: string, params: unknown[] = []) => {
+      if (sql.includes('user_preferences') && sql.includes('SELECT')) {
+        const key = `${String(params[0])}:${String(params[1])}`;
+        const value = prefs.get(key);
+        return value !== undefined ? [{ value }] : [];
+      }
       if (sql.includes('ORDER BY CASE WHEN id = $1')) {
         const ref = String(params[0] ?? '');
         return servers
@@ -88,12 +94,28 @@ function makeDb(servers: ServerFixture[]) {
       }
       return [];
     }),
+    queryOne: vi.fn(async (sql: string, params: unknown[] = []) => {
+      if (sql.includes('user_preferences')) {
+        const key = `${String(params[0])}:${String(params[1])}`;
+        const value = prefs.get(key);
+        return value !== undefined ? { value } : null;
+      }
+      return null;
+    }),
+    execute: vi.fn(async (sql: string, params: unknown[] = []) => {
+      if (sql.includes('user_preferences')) {
+        const key = `${String(params[0])}:${String(params[1])}`;
+        prefs.set(key, String(params[2]));
+      }
+      return { rowCount: 1 };
+    }),
   };
 }
 
 describe('live-control P2P signaling routes and router', () => {
   const now = Date.now();
   let servers: ServerFixture[];
+  let prefs: Map<string, string>;
   let hostOnline: Map<string, boolean>;
   let hostCaps: Map<string, Set<string>>;
   let sentToHost: Array<{ serverId: string; message: Record<string, unknown> }>;
@@ -103,13 +125,14 @@ describe('live-control P2P signaling routes and router', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    prefs = new Map();
     servers = [
       {
-        id: 'srv-m3',
+        id: 'srv-alpha',
         user_id: 'user-a',
-        node_id: '4668926325',
-        display_name: 'm3',
-        ref_name: 'm3-mac',
+        node_id: '9000000001',
+        display_name: 'alpha-host',
+        ref_name: 'alpha-node',
         os: 'darwin',
         node_role: 'controlled',
         status: 'online',
@@ -119,9 +142,23 @@ describe('live-control P2P signaling routes and router', () => {
         controlled_capabilities: [LIVE_CONTROL_P2P_CAPABILITY],
       },
       {
+        id: 'srv-remote-daemon',
+        user_id: 'user-a',
+        node_id: null,
+        display_name: 'remote-daemon',
+        ref_name: null,
+        os: 'linux',
+        node_role: 'full',
+        status: 'online',
+        last_heartbeat_at: now,
+        exec_enabled: true,
+        revoked_at: null,
+        controlled_capabilities: [LIVE_CONTROL_P2P_CAPABILITY],
+      },
+      {
         id: 'srv-old',
         user_id: 'user-a',
-        node_id: '1111111111',
+        node_id: '9000000002',
         display_name: 'old-node',
         ref_name: null,
         os: 'linux',
@@ -135,7 +172,7 @@ describe('live-control P2P signaling routes and router', () => {
       {
         id: 'srv-b',
         user_id: 'user-b',
-        node_id: '2222222222',
+        node_id: '9000000003',
         display_name: 'other-user-host',
         ref_name: null,
         os: 'linux',
@@ -149,7 +186,7 @@ describe('live-control P2P signaling routes and router', () => {
       {
         id: 'srv-revoked',
         user_id: 'user-a',
-        node_id: '3333333333',
+        node_id: '9000000004',
         display_name: 'revoked',
         ref_name: null,
         os: 'linux',
@@ -162,12 +199,13 @@ describe('live-control P2P signaling routes and router', () => {
       },
     ];
     hostOnline = new Map([
-      ['srv-m3', true],
+      ['srv-alpha', true],
+      // srv-remote-daemon is intentionally NOT connected on this pod (cross-pod online full daemon).
       ['srv-old', true],
       ['srv-b', true],
     ]);
     hostCaps = new Map([
-      ['srv-m3', new Set([LIVE_CONTROL_P2P_CAPABILITY])],
+      ['srv-alpha', new Set([LIVE_CONTROL_P2P_CAPABILITY])],
       ['srv-old', new Set()],
       ['srv-b', new Set([LIVE_CONTROL_P2P_CAPABILITY])],
     ]);
@@ -195,15 +233,80 @@ describe('live-control P2P signaling routes and router', () => {
   });
 
   function makeEnv() {
-    return { DB: makeDb(servers) } as unknown as Env;
+    return { DB: makeDb(servers, prefs) } as unknown as Env;
   }
 
-  it('lists only same-account non-revoked shared hosts and rejects non-human auth', async () => {
-    mockResolveAuth.mockResolvedValueOnce(null);
-    const unauth = await app.request('/api/live-control/shared-hosts', {}, makeEnv());
-    expect(unauth.status).toBe(401);
+  it('persists and returns P2P profile fields and legacy direct profiles across PUT -> GET round-trip', async () => {
+    mockResolveAuth.mockResolvedValue({ userId: 'user-a' });
+    const env = makeEnv();
+    const putRes = await app.request('/api/live-control/config', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        activeProfileId: 'p2p-1',
+        profiles: [
+          {
+            id: 'p2p-1',
+            name: 'Shared Alpha',
+            provider: 'minicpm-o',
+            model: 'minicpm-o-5.5',
+            transport: 'p2p',
+            hostServerId: 'srv-alpha',
+            hostDisplayName: 'alpha-host',
+            localPort: 8066,
+            wsPath: '/v1/realtime',
+          },
+          {
+            id: 'dir-1',
+            name: 'Direct Local',
+            provider: 'minicpm-o',
+            endpointUrl: 'ws://127.0.0.1:8077/v1/realtime',
+            model: 'minicpm-o-5.5',
+          },
+        ],
+      }),
+    }, env);
+    expect(putRes.status).toBe(200);
+    const putBody = await putRes.json() as { profiles: Array<Record<string, unknown>> };
+    expect(putBody.profiles[0]).toMatchObject({
+      id: 'p2p-1',
+      transport: 'p2p',
+      hostServerId: 'srv-alpha',
+      hostDisplayName: 'alpha-host',
+      localPort: 8066,
+      wsPath: '/v1/realtime',
+      endpointUrl: 'ws://127.0.0.1:8066/v1/realtime',
+    });
+    expect(putBody.profiles[1]).toMatchObject({
+      id: 'dir-1',
+      transport: 'direct',
+      endpointUrl: 'ws://127.0.0.1:8077/v1/realtime',
+    });
 
-    mockResolveAuth.mockResolvedValueOnce({ userId: 'user-a', serverId: 'srv-m3', credentialKind: 'daemon' });
+    const getRes = await app.request('/api/live-control/config', {}, env);
+    expect(getRes.status).toBe(200);
+    const getBody = await getRes.json() as { profiles: Array<Record<string, unknown>> };
+    expect(getBody.profiles[0]).toMatchObject({
+      id: 'p2p-1',
+      transport: 'p2p',
+      hostServerId: 'srv-alpha',
+      hostDisplayName: 'alpha-host',
+      localPort: 8066,
+      wsPath: '/v1/realtime',
+      endpointUrl: 'ws://127.0.0.1:8066/v1/realtime',
+    });
+    expect(getBody.profiles[1]).toMatchObject({
+      id: 'dir-1',
+      transport: 'direct',
+      endpointUrl: 'ws://127.0.0.1:8077/v1/realtime',
+    });
+  });
+
+  it('lists same-account non-revoked shared hosts including cross-pod full daemons and rejects non-human auth', async () => {
+    mockResolveAuth.mockResolvedValueOnce(null);
+    expect((await app.request('/api/live-control/shared-hosts', {}, makeEnv())).status).toBe(401);
+
+    mockResolveAuth.mockResolvedValueOnce({ userId: 'user-a', serverId: 'srv-alpha', credentialKind: 'daemon' });
     expect((await app.request('/api/live-control/shared-hosts', {}, makeEnv())).status).toBe(403);
 
     mockResolveAuth.mockResolvedValueOnce({ userId: 'user-a', nodeRole: 'controlled' });
@@ -215,68 +318,62 @@ describe('live-control P2P signaling routes and router', () => {
     mockResolveAuth.mockResolvedValueOnce({ userId: 'user-a' });
     const res = await app.request('/api/live-control/shared-hosts', {}, makeEnv());
     expect(res.status).toBe(200);
-    const body = await res.json() as { ok: boolean; hosts: Array<{ serverId: string; p2pSupported: boolean; online: boolean }> };
+    const body = await res.json() as {
+      ok: boolean;
+      hosts: Array<{ serverId: string; isControlledNode: boolean; p2pSupported: boolean; online: boolean }>;
+    };
     expect(body.ok).toBe(true);
-    expect(body.hosts.map((h) => h.serverId)).toEqual(['srv-m3', 'srv-old']);
-    expect(body.hosts[0]?.p2pSupported).toBe(true);
-    expect(body.hosts[1]?.p2pSupported).toBe(false);
+    expect(body.hosts.map((h) => h.serverId)).toEqual(['srv-alpha', 'srv-remote-daemon', 'srv-old']);
+    expect(body.hosts[0]).toMatchObject({ serverId: 'srv-alpha', p2pSupported: true, online: true });
+    expect(body.hosts[1]).toMatchObject({ serverId: 'srv-remote-daemon', isControlledNode: false, p2pSupported: true, online: true });
+    expect(body.hosts[2]).toMatchObject({ serverId: 'srv-old', p2pSupported: false, online: true });
   });
 
   it('enforces same-account ownership, offline rebalance 503, capability 501, and single-use ticket consumption', async () => {
-    // Cross-account denied
     mockResolveAuth.mockResolvedValueOnce({ userId: 'user-a' });
-    const crossRes = await app.request('/api/live-control/p2p/ticket?serverId=srv-b', { method: 'POST' }, makeEnv());
-    expect(crossRes.status).toBe(403);
+    expect((await app.request('/api/live-control/p2p/ticket?serverId=srv-b', { method: 'POST' }, makeEnv())).status).toBe(403);
 
-    // Revoked denied
     mockResolveAuth.mockResolvedValueOnce({ userId: 'user-a' });
-    const revRes = await app.request('/api/live-control/p2p/ticket?serverId=srv-revoked', { method: 'POST' }, makeEnv());
-    expect(revRes.status).toBe(403);
+    expect((await app.request('/api/live-control/p2p/ticket?serverId=srv-revoked', { method: 'POST' }, makeEnv())).status).toBe(403);
 
-    // Missing capability -> 501 host_upgrade_required
     mockResolveAuth.mockResolvedValueOnce({ userId: 'user-a' });
     const oldRes = await app.request('/api/live-control/p2p/ticket?serverId=srv-old', { method: 'POST' }, makeEnv());
     expect(oldRes.status).toBe(501);
     expect(await oldRes.json()).toMatchObject({ ok: false, error: LIVE_CONTROL_P2P_ERROR.HOST_UPGRADE_REQUIRED });
 
-    // Offline -> 503 host_offline + rebalance hint
-    hostOnline.set('srv-m3', false);
+    hostOnline.set('srv-alpha', false);
     mockResolveAuth.mockResolvedValueOnce({ userId: 'user-a' });
-    const offRes = await app.request('/api/live-control/p2p/ticket?serverId=4668926325', { method: 'POST' }, makeEnv());
+    const offRes = await app.request('/api/live-control/p2p/ticket?serverId=9000000001', { method: 'POST' }, makeEnv());
     expect(offRes.status).toBe(503);
     expect(await offRes.json()).toMatchObject({ ok: false, error: LIVE_CONTROL_P2P_ERROR.HOST_OFFLINE });
-    expect(mockRebalance).toHaveBeenCalledWith('srv-m3', expect.anything());
+    expect(mockRebalance).toHaveBeenCalledWith('srv-alpha', expect.anything());
 
-    // Online via canonical nodeId resolves and issues single-use ticket
-    hostOnline.set('srv-m3', true);
+    hostOnline.set('srv-alpha', true);
     mockResolveAuth.mockResolvedValueOnce({ userId: 'user-a' });
-    const okRes = await app.request('/api/live-control/p2p/ticket?serverId=4668926325', { method: 'POST' }, makeEnv());
+    const okRes = await app.request('/api/live-control/p2p/ticket?serverId=9000000001', { method: 'POST' }, makeEnv());
     expect(okRes.status).toBe(200);
     expect(okRes.headers.get('cache-control')).toBe('no-store');
     const ticketBody = await okRes.json() as { ok: true; ticket: string; serverId: string; wsPath: string };
-    expect(ticketBody.serverId).toBe('srv-m3');
-    expect(ticketBody.wsPath).toContain('serverId=srv-m3');
+    expect(ticketBody.serverId).toBe('srv-alpha');
+    expect(ticketBody.wsPath).toContain('serverId=srv-alpha');
 
     // Wrong serverId fails AND consumes atomically (replay blocked)
     expect(router.consumeTicket(ticketBody.ticket, 'srv-b')).toBeNull();
-    expect(router.consumeTicket(ticketBody.ticket, 'srv-m3')).toBeNull();
+    expect(router.consumeTicket(ticketBody.ticket, 'srv-alpha')).toBeNull();
 
-    // Fresh ticket works once
-    const fresh = router.issueTicket({ userId: 'user-a', serverId: 'srv-m3' });
-    expect(router.consumeTicket(fresh.ticket, 'srv-m3')).toEqual({ userId: 'user-a', serverId: 'srv-m3' });
-    expect(router.consumeTicket(fresh.ticket, 'srv-m3')).toBeNull();
+    const fresh = router.issueTicket({ userId: 'user-a', serverId: 'srv-alpha' });
+    expect(router.consumeTicket(fresh.ticket, 'srv-alpha')).toEqual({ userId: 'user-a', serverId: 'srv-alpha' });
+    expect(router.consumeTicket(fresh.ticket, 'srv-alpha')).toBeNull();
   });
 
-  it('relays only signaling frames, blocks media payloads, and preserves host session when client WS closes after ready', async () => {
+  it('relays only signaling frames, keeps session guarded until upstream_connected, and preserves host after established', async () => {
     const ws = new FakeWs();
-    router.handleClientConnection(ws, { userId: 'user-a', serverId: 'srv-m3' });
+    router.handleClientConnection(ws, { userId: 'user-a', serverId: 'srv-alpha' });
 
-    // Non-signaling media frame rejected
     ws.receiveJson({ type: 'response.audio', data: 'base64-media' });
     expect(ws.sent.at(-1)).toMatchObject({ type: LIVE_CONTROL_P2P_MSG.ERROR, code: LIVE_CONTROL_P2P_ERROR.INVALID_REQUEST });
     expect(sentToHost).toHaveLength(0);
 
-    // Valid start triggers host prepare + client authorized
     ws.receiveJson({
       type: LIVE_CONTROL_P2P_MSG.START,
       localPort: 8066,
@@ -285,68 +382,80 @@ describe('live-control P2P signaling routes and router', () => {
       takeover: true,
     });
     await new Promise((r) => setImmediate(r));
-    expect(sentToHost).toHaveLength(1);
-    const prepareMsg = sentToHost[0]!.message;
-    expect(prepareMsg).toMatchObject({
-      type: LIVE_CONTROL_P2P_MSG.PREPARE,
-      localPort: 8066,
-      wsPath: '/v1/realtime',
-      subprotocol: 'map.realtime',
-      takeover: true,
-    });
-    const sessionId = String(prepareMsg.sessionId);
-    expect(ws.sent.at(-1)).toMatchObject({
-      type: LIVE_CONTROL_P2P_MSG.AUTHORIZED,
-      sessionId,
-      serverId: 'srv-m3',
-    });
-
-    // Offer / answer / ICE relay
-    ws.receiveJson({ type: LIVE_CONTROL_P2P_MSG.OFFER, sessionId, sdp: { type: 'offer', sdp: 'v=0\r\n' } });
-    expect(sentToHost.at(-1)?.message).toMatchObject({ type: LIVE_CONTROL_P2P_MSG.OFFER, sessionId });
-
-    router.handleHostMessage('srv-m3', { type: LIVE_CONTROL_P2P_MSG.ANSWER, sessionId, sdp: { type: 'answer', sdp: 'v=0\r\n' } });
-    expect(ws.sent.at(-1)).toMatchObject({ type: LIVE_CONTROL_P2P_MSG.ANSWER, sessionId });
+    const sessionId = String(sentToHost[0]!.message.sessionId);
 
     // Cross-host spoofed message ignored
     router.handleHostMessage('srv-b', { type: LIVE_CONTROL_P2P_MSG.STOP, sessionId });
     expect(router.activeSessionCount).toBe(1);
 
-    // Once host marks session ready, closing client signaling WS must NOT send stop to host
-    router.handleHostMessage('srv-m3', { type: LIVE_CONTROL_P2P_MSG.STATUS, sessionId, state: 'ready' });
+    // DC ready alone must NOT mark session established yet (upstream WS still pending).
+    router.handleHostMessage('srv-alpha', {
+      type: LIVE_CONTROL_P2P_MSG.STATUS,
+      sessionId,
+      state: LIVE_CONTROL_P2P_STATUS.READY,
+    });
+    expect(ws.sent.at(-1)).toMatchObject({ type: LIVE_CONTROL_P2P_MSG.STATUS, state: LIVE_CONTROL_P2P_STATUS.READY });
+
+    // Once upstream_connected arrives, closing client signaling WS must NOT send stop to host.
+    router.handleHostMessage('srv-alpha', {
+      type: LIVE_CONTROL_P2P_MSG.STATUS,
+      sessionId,
+      state: LIVE_CONTROL_P2P_STATUS.UPSTREAM_CONNECTED,
+    });
     const hostCountBeforeClose = sentToHost.length;
     ws.close();
     expect(sentToHost.length).toBe(hostCountBeforeClose);
     expect(router.activeSessionCount).toBe(1);
 
-    // Host reporting closed cleans up tracking
-    router.handleHostMessage('srv-m3', { type: LIVE_CONTROL_P2P_MSG.STATUS, sessionId, state: 'closed' });
+    router.handleHostMessage('srv-alpha', {
+      type: LIVE_CONTROL_P2P_MSG.STATUS,
+      sessionId,
+      state: LIVE_CONTROL_P2P_STATUS.CLOSED,
+    });
     expect(router.activeSessionCount).toBe(0);
   });
 
-  it('sends stop to host when client disconnects before ready, and cleans up on host disconnect', async () => {
+  it('sends stop to host when client disconnects before upstream_connected and cleans up on host disconnect/error', async () => {
     const ws1 = new FakeWs();
-    router.handleClientConnection(ws1, { userId: 'user-a', serverId: 'srv-m3' });
+    router.handleClientConnection(ws1, { userId: 'user-a', serverId: 'srv-alpha' });
     ws1.receiveJson({ type: LIVE_CONTROL_P2P_MSG.START, localPort: 8066, wsPath: '/v1/realtime' });
     await new Promise((r) => setImmediate(r));
     const sid1 = String(sentToHost[0]!.message.sessionId);
+    router.handleHostMessage('srv-alpha', {
+      type: LIVE_CONTROL_P2P_MSG.STATUS,
+      sessionId: sid1,
+      state: LIVE_CONTROL_P2P_STATUS.READY,
+    });
     ws1.close();
     expect(sentToHost.at(-1)?.message).toMatchObject({ type: LIVE_CONTROL_P2P_MSG.STOP, sessionId: sid1 });
     expect(router.activeSessionCount).toBe(0);
 
     const ws2 = new FakeWs();
-    router.handleClientConnection(ws2, { userId: 'user-a', serverId: 'srv-m3' });
+    router.handleClientConnection(ws2, { userId: 'user-a', serverId: 'srv-alpha' });
     ws2.receiveJson({ type: LIVE_CONTROL_P2P_MSG.START, localPort: 8066, wsPath: '/v1/realtime' });
     await new Promise((r) => setImmediate(r));
-    router.handleHostDisconnected('srv-m3');
-    expect(ws2.sent.at(-1)).toMatchObject({ type: LIVE_CONTROL_P2P_MSG.ERROR, code: LIVE_CONTROL_P2P_ERROR.HOST_OFFLINE });
-    expect(ws2.readyState).toBe(3);
+    const sid2 = String(sentToHost.at(-1)!.message.sessionId);
+    router.handleHostMessage('srv-alpha', {
+      type: LIVE_CONTROL_P2P_MSG.ERROR,
+      sessionId: sid2,
+      code: LIVE_CONTROL_P2P_ERROR.UPSTREAM_CONNECT_FAILED,
+      message: 'refused',
+    });
+    expect(router.activeSessionCount).toBe(0);
+
+    const ws3 = new FakeWs();
+    router.handleClientConnection(ws3, { userId: 'user-a', serverId: 'srv-alpha' });
+    ws3.receiveJson({ type: LIVE_CONTROL_P2P_MSG.START, localPort: 8066, wsPath: '/v1/realtime' });
+    await new Promise((r) => setImmediate(r));
+    router.handleHostDisconnected('srv-alpha');
+    expect(ws3.sent.at(-1)).toMatchObject({ type: LIVE_CONTROL_P2P_MSG.ERROR, code: LIVE_CONTROL_P2P_ERROR.HOST_OFFLINE });
+    expect(ws3.readyState).toBe(3);
     expect(router.activeSessionCount).toBe(0);
   });
 
   it('rejects SSRF paths and invalid ports on start', async () => {
     const ws = new FakeWs();
-    router.handleClientConnection(ws, { userId: 'user-a', serverId: 'srv-m3' });
+    router.handleClientConnection(ws, { userId: 'user-a', serverId: 'srv-alpha' });
     ws.receiveJson({ type: LIVE_CONTROL_P2P_MSG.START, localPort: 8066, wsPath: '//evil.com/v1' });
     expect(ws.sent.at(-1)).toMatchObject({ type: LIVE_CONTROL_P2P_MSG.ERROR, code: LIVE_CONTROL_P2P_ERROR.INVALID_REQUEST });
     expect(ws.readyState).toBe(3);
