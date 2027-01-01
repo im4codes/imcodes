@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  LIVE_CONTROL_SETUP_BACKEND_PORT,
   LIVE_CONTROL_SETUP_CONFIG_FILE,
   LIVE_CONTROL_SETUP_MANAGED_BY,
   LIVE_CONTROL_SETUP_MANAGED_MARKER,
@@ -67,7 +68,16 @@ function startHealthServer(body: string): Promise<{ server: Server; port: number
   });
 }
 
-function writeManagedFixture(dir: string, quant: LiveControlSetupQuant, port: number, healthBody: string) {
+function writeManagedFixture(
+  dir: string,
+  quant: LiveControlSetupQuant,
+  port: number,
+  healthBody: string,
+  opts: {
+    backendMode?: 'healthy' | 'down' | 'init_fail' | 'slow';
+  } = {},
+) {
+  const backendMode = opts.backendMode ?? 'healthy';
   mkdirSync(join(dir, 'pids'), { recursive: true });
   writeFileSync(
     join(dir, LIVE_CONTROL_SETUP_MANAGED_MARKER),
@@ -82,35 +92,74 @@ function writeManagedFixture(dir: string, quant: LiveControlSetupQuant, port: nu
   const venvBin = join(dir, '.venv', 'bin');
   mkdirSync(venvBin, { recursive: true });
   const fakePy = join(venvBin, 'python');
-  writeFileSync(
-    fakePy,
-    `#!/usr/bin/env bash\nexec python3 "$@"\n`,
-  );
+  writeFileSync(fakePy, `#!/usr/bin/env bash\nexec python3 "$@"\n`);
   chmodSync(fakePy, 0o755);
 
-  // Create mock llama-omni-server that logs its args and stays alive.
+  // Create mock llama-omni-server that logs args, serves /health & POST /v1/stream/omni_init on --port.
   const omniDir = join(dir, 'llama.cpp-omni', 'build', 'bin');
   mkdirSync(omniDir, { recursive: true });
   const omniBin = join(omniDir, 'llama-omni-server');
+  const eventsLog = join(dir, 'events.log');
+  const argsLog = join(dir, 'llama-args.log');
+  const initBodyLog = join(dir, 'omni-init.json');
   writeFileSync(
     omniBin,
-    `#!/usr/bin/env bash\necho "$@" >> "${join(dir, 'llama-args.log')}"\ntrap 'exit 0' TERM INT\nwhile true; do sleep 1; done\n`,
+    [
+      '#!/usr/bin/env python3',
+      'import http.server, json, signal, sys, time',
+      `ARGS_LOG = ${JSON.stringify(argsLog)}`,
+      `EVENTS_LOG = ${JSON.stringify(eventsLog)}`,
+      `INIT_LOG = ${JSON.stringify(initBodyLog)}`,
+      `MODE = ${JSON.stringify(backendMode)}`,
+      'args = sys.argv[1:]',
+      'open(ARGS_LOG, "a").write(" ".join(args) + "\\n")',
+      `bport = int(args[args.index("--port") + 1]) if "--port" in args else ${LIVE_CONTROL_SETUP_BACKEND_PORT}`,
+      'if MODE == "down":',
+      '    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))',
+      '    while True: time.sleep(1)',
+      'if MODE == "slow":',
+      '    time.sleep(2.5)',
+      'class H(http.server.BaseHTTPRequestHandler):',
+      '    def do_GET(self):',
+      '        if self.path == "/health":',
+      '            open(EVENTS_LOG, "a").write("backend_health\\n")',
+      '            self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(b\'{"status":"ok"}\')',
+      '        else:',
+      '            self.send_response(404); self.end_headers()',
+      '    def do_POST(self):',
+      '        if self.path == "/v1/stream/omni_init":',
+      '            ln = int(self.headers.get("Content-Length", "0"))',
+      '            body = self.rfile.read(ln).decode("utf-8")',
+      '            open(INIT_LOG, "a").write(body + "\\n")',
+      '            open(EVENTS_LOG, "a").write("omni_init\\n")',
+      '            ok = MODE != "init_fail"',
+      '            self.send_response(200 if ok else 500); self.send_header("Content-Type", "application/json"); self.end_headers()',
+      '            self.wfile.write(b\'{"success":true}\' if ok else b\'{"success":false,"error":"init_boom"}\')',
+      '        else:',
+      '            self.send_response(404); self.end_headers()',
+      '    def log_message(self, *a): pass',
+      'srv = http.server.HTTPServer(("127.0.0.1", bport), H)',
+      'signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))',
+      'srv.serve_forever()',
+    ].join('\n'),
   );
   chmodSync(omniBin, 0o755);
 
-  // Create mock gateway.py serving healthBody on --port.
+  // Create mock gateway.py serving healthBody on --port and logging health checks.
   const cppDir = join(dir, 'MiniCPM-o-Demo', 'cpp');
   mkdirSync(cppDir, { recursive: true });
   writeFileSync(
     join(cppDir, 'gateway.py'),
     [
       'import http.server, signal, sys',
+      `EVENTS_LOG = ${JSON.stringify(eventsLog)}`,
       'args = sys.argv[1:]',
       'port = int(args[args.index("--port") + 1])',
       `BODY = ${JSON.stringify(healthBody)}.encode("utf-8")`,
       'class H(http.server.BaseHTTPRequestHandler):',
       '    def do_GET(self):',
       '        if self.path == "/health":',
+      '            open(EVENTS_LOG, "a").write("gateway_health\\n")',
       '            self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(BODY)',
       '        else:',
       '            self.send_response(404); self.end_headers()',
@@ -149,9 +198,9 @@ describe.skipIf(process.platform === 'win32')('shared/live-control-setup-script 
       await new Promise<void>((resolve) => s.close(() => resolve()));
     }
     for (const dir of tempDirs.splice(0)) {
-      // Stop any leftover fixture services via generated stop script before cleanup.
       try {
         if (existsSync(join(dir, LIVE_CONTROL_SETUP_MANAGED_MARKER))) {
+          rmSync(join(dir, '.lock'), { recursive: true, force: true });
           await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'stop', installDir: dir, port: 8066 }));
         }
       } catch {
@@ -182,21 +231,46 @@ describe.skipIf(process.platform === 'win32')('shared/live-control-setup-script 
     expect(parseMiniCpmControlOutput(stopRes.stdout)).toMatchObject({ ok: false, error: 'directory_not_managed' });
   });
 
-  it('serializes concurrent deploy and control via atomic .lock', async () => {
+  it('enforces unified active lock across deploy and control and reclaims stale locks', async () => {
     const dir = mkTemp();
     writeFileSync(
       join(dir, LIVE_CONTROL_SETUP_MANAGED_MARKER),
       JSON.stringify({ managedBy: LIVE_CONTROL_SETUP_MANAGED_BY, installDir: dir }),
     );
-    mkdirSync(join(dir, '.lock'));
+    mkdirSync(join(dir, '.lock'), { recursive: true });
 
-    const deployRes = await runBash(buildMiniCpmDeployScript({ os: 'linux', installDir: dir, port: 18066 }));
-    expect(deployRes.code).toBe(0);
-    expect(parseMiniCpmDeployOutput(deployRes.stdout)).toMatchObject({ ok: true, started: false, alreadyRunning: true, lockBusy: true });
+    // 1. Live matching deploy lock blocks BOTH deploy and control start/stop.
+    const holder = spawn('bash', ['-c', 'sleep 30; true # deploy.sh'], { stdio: 'ignore' });
+    try {
+      expect(holder.pid).toBeDefined();
+      writeFileSync(
+        join(dir, '.lock', 'owner.json'),
+        JSON.stringify({ role: 'deploy', pid: holder.pid, startTime: '', command: 'deploy.sh', needle: 'deploy.sh' }),
+      );
+      const deployRes = await runBash(buildMiniCpmDeployScript({ os: 'linux', installDir: dir, port: 18066 }));
+      expect(deployRes.code).toBe(1);
+      expect(parseMiniCpmDeployOutput(deployRes.stdout)).toMatchObject({ ok: false, started: false, alreadyRunning: true, lockBusy: true, error: 'lock_busy' });
 
-    const ctrlRes = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'start', installDir: dir, port: 18066 }));
-    expect(ctrlRes.code).toBe(1);
-    expect(parseMiniCpmControlOutput(ctrlRes.stdout)).toMatchObject({ ok: false, error: 'lock_busy' });
+      const startRes = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'start', installDir: dir, port: 18066 }));
+      expect(startRes.code).toBe(1);
+      expect(parseMiniCpmControlOutput(startRes.stdout)).toMatchObject({ ok: false, error: 'lock_busy' });
+
+      const stopRes = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'stop', installDir: dir, port: 18066 }));
+      expect(stopRes.code).toBe(1);
+      expect(parseMiniCpmControlOutput(stopRes.stdout)).toMatchObject({ ok: false, error: 'lock_busy' });
+    } finally {
+      try { holder.kill('SIGKILL'); } catch { /* ignore */ }
+    }
+
+    // 2. Stale lock (dead PID or mismatched startTime) is automatically reclaimed!
+    writeFileSync(
+      join(dir, '.lock', 'owner.json'),
+      JSON.stringify({ role: 'deploy', pid: 999999, startTime: 'Mon Jan  1 00:00:00 1990', command: 'deploy.sh', needle: 'deploy.sh' }),
+    );
+    const stopAfterStale = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'stop', installDir: dir, port: 18066 }));
+    expect(stopAfterStale.code).toBe(0);
+    expect(parseMiniCpmControlOutput(stopAfterStale.stdout)?.ok).toBe(true);
+    expect(existsSync(join(dir, '.lock'))).toBe(false);
   });
 
   it('never kills a recycled/unrelated PID on stop', async () => {
@@ -216,7 +290,6 @@ describe.skipIf(process.platform === 'win32')('shared/live-control-setup-script 
       const stopRes = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'stop', installDir: dir, port: 18066 }));
       expect(stopRes.code).toBe(0);
       expect(parseMiniCpmControlOutput(stopRes.stdout)?.ok).toBe(true);
-      // Stale record deleted, unrelated sleep process still alive!
       expect(existsSync(join(dir, 'pids', 'gateway.json'))).toBe(false);
       expect(() => process.kill(sleeper.pid!, 0)).not.toThrow();
     } finally {
@@ -229,50 +302,80 @@ describe.skipIf(process.platform === 'win32')('shared/live-control-setup-script 
     const port = await getUnusedPort();
     writeManagedFixture(dir, 'Q4_K_M', port, '{"status":"healthy","workers":1,"available_workers":1}');
 
-    // Remove one auxiliary asset -> must fail with missing_model_assets.
     rmSync(join(dir, 'models', 'MiniCPM-o-5_5-gguf', 'token2wav-gguf', 'prompt_cache.gguf'));
-    const partialRes = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'start', installDir: dir, port }));
+    const partialRes = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'start', installDir: dir, port, waitSeconds: 10 }));
     expect(partialRes.code).toBe(1);
     expect(parseMiniCpmControlOutput(partialRes.stdout)).toMatchObject({ ok: false, error: 'missing_model_assets' });
 
-    // Remove llama-omni-server -> must fail with missing_binaries.
     rmSync(join(dir, 'llama.cpp-omni', 'build', 'bin', 'llama-omni-server'));
-    const noBinRes = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'start', installDir: dir, port }));
+    const noBinRes = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'start', installDir: dir, port, waitSeconds: 10 }));
     expect(noBinRes.code).toBe(1);
     expect(parseMiniCpmControlOutput(noBinRes.stdout)).toMatchObject({ ok: false, error: 'missing_binaries' });
   });
 
-  it('rejects HTTP 200 without workers >= 1 as not ready', async () => {
+  it('rejects HTTP 200 without workers >= 1, uninitialized backend, and failed omni_init', async () => {
     const srv = await startHealthServer('{"status":"healthy","workers":0,"available_workers":0}');
     servers.push(srv.server);
     const statusRes = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'status', installDir: mkTemp(), port: srv.port }));
     expect(statusRes.code).toBe(0);
     expect(parseMiniCpmControlOutput(statusRes.stdout)?.health.ok).toBe(false);
-  });
 
-  it('uses persisted Q8_0 config, reuses healthy instances idempotently, restarts, and stops cleanly', async () => {
+    // Gateway healthy with workers=1, but backend llama-omni-server NOT listening -> MUST fail!
+    const downDir = mkTemp();
+    const downPort = await getUnusedPort();
+    writeManagedFixture(downDir, 'Q4_K_M', downPort, '{"status":"healthy","workers":1,"available_workers":1}', { backendMode: 'down' });
+    const downRes = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'start', installDir: downDir, port: downPort, waitSeconds: 3 }));
+    expect(downRes.code).toBe(1);
+    expect(parseMiniCpmControlOutput(downRes.stdout)).toMatchObject({ ok: false, error: 'backend_health_timeout' });
+    await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'stop', installDir: downDir, port: downPort }));
+
+    // Backend /health ok, but POST /v1/stream/omni_init fails -> MUST fail!
+    const failInitDir = mkTemp();
+    const failInitPort = await getUnusedPort();
+    writeManagedFixture(failInitDir, 'Q4_K_M', failInitPort, '{"status":"healthy","workers":1,"available_workers":1}', { backendMode: 'init_fail' });
+    const failInitRes = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'start', installDir: failInitDir, port: failInitPort, waitSeconds: 10 }));
+    expect(failInitRes.code).toBe(1);
+    expect(parseMiniCpmControlOutput(failInitRes.stdout)).toMatchObject({ ok: false, error: 'omni_init_failed' });
+    await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'stop', installDir: failInitDir, port: failInitPort }));
+  }, 30_000);
+
+  it('orders backend health -> omni_init -> gateway health, reuses Q8_0 without re-init, restarts, and stops cleanly', async () => {
     const dir = mkTemp();
     const port = await getUnusedPort();
     writeManagedFixture(dir, 'Q8_0', port, '{"status":"healthy","workers":1,"available_workers":1}');
 
-    const start1 = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'start', installDir: dir, port }));
+    const start1 = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'start', installDir: dir, port, waitSeconds: 15 }));
     expect(start1.code).toBe(0);
     const start1Parsed = parseMiniCpmControlOutput(start1.stdout);
     expect(start1Parsed).toMatchObject({ ok: true, action: 'start', quant: 'Q8_0' });
     expect(start1Parsed?.health.ok).toBe(true);
     expect(readFileSync(join(dir, 'llama-args.log'), 'utf8')).toContain('MiniCPM-o-5_5-Q8_0.gguf');
 
-    const pid1 = JSON.parse(readFileSync(join(dir, 'pids', 'gateway.json'), 'utf8')) as { pid: number; startTime: string };
+    // Verify exact order: backend_health -> omni_init -> gateway_health.
+    const events = readFileSync(join(dir, 'events.log'), 'utf8').trim().split('\n');
+    const firstBh = events.indexOf('backend_health');
+    const firstInit = events.indexOf('omni_init');
+    const firstGw = events.indexOf('gateway_health');
+    expect(firstBh).toBeGreaterThanOrEqual(0);
+    expect(firstInit).toBeGreaterThan(firstBh);
+    expect(firstGw).toBeGreaterThan(firstInit);
+
+    const initPayload = JSON.parse(readFileSync(join(dir, 'omni-init.json'), 'utf8').trim().split('\n')[0]!);
+    expect(initPayload).toMatchObject({ media_type: 2, use_tts: true, duplex_mode: true, fc_mode: true });
+
+    const pid1 = JSON.parse(readFileSync(join(dir, 'pids', 'gateway.json'), 'utf8')) as { pid: number };
     expect(pid1.pid).toBeGreaterThan(0);
 
-    // Second start is idempotent and keeps the exact same gateway PID.
-    const start2 = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'start', installDir: dir, port }));
+    // Second start is idempotent, keeps same gateway PID, and does NOT call omni_init again.
+    const initCountBefore = readFileSync(join(dir, 'omni-init.json'), 'utf8').trim().split('\n').length;
+    const start2 = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'start', installDir: dir, port, waitSeconds: 15 }));
     expect(start2.code).toBe(0);
     const pid2 = JSON.parse(readFileSync(join(dir, 'pids', 'gateway.json'), 'utf8')) as { pid: number };
     expect(pid2.pid).toBe(pid1.pid);
+    expect(readFileSync(join(dir, 'omni-init.json'), 'utf8').trim().split('\n').length).toBe(initCountBefore);
 
     // Restart keeps Q8_0 and produces a new healthy gateway PID.
-    const restart = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'restart', installDir: dir, port }));
+    const restart = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'restart', installDir: dir, port, waitSeconds: 15 }));
     expect(restart.code).toBe(0);
     expect(parseMiniCpmControlOutput(restart.stdout)).toMatchObject({ ok: true, action: 'restart', quant: 'Q8_0' });
     const pid3 = JSON.parse(readFileSync(join(dir, 'pids', 'gateway.json'), 'utf8')) as { pid: number };
@@ -284,5 +387,32 @@ describe.skipIf(process.platform === 'win32')('shared/live-control-setup-script 
     expect(existsSync(join(dir, 'pids', 'gateway.json'))).toBe(false);
     expect(existsSync(join(dir, 'pids', 'worker.json'))).toBe(false);
     expect(existsSync(join(dir, 'pids', 'llama.json'))).toBe(false);
+  }, 30_000);
+
+  it('launches detached remote control cleanly for slow startups and releases lock on ready', async () => {
+    const dir = mkTemp();
+    const port = await getUnusedPort();
+    writeManagedFixture(dir, 'Q4_K_M', port, '{"status":"healthy","workers":1,"available_workers":1}', { backendMode: 'slow' });
+
+    const launched = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'start', installDir: dir, port, detached: true, waitSeconds: 20 }));
+    expect(launched.code).toBe(0);
+    const parsed = parseMiniCpmControlOutput(launched.stdout);
+    expect(parsed).toMatchObject({ ok: true, action: 'start', pending: true, started: true });
+    expect(parsed?.pid).toBeGreaterThan(0);
+
+    // Poll setup-state.json until ready (slow backend takes ~2.5s).
+    let state: { phase?: string } | null = null;
+    for (let i = 0; i < 40; i += 1) {
+      await new Promise((r) => setTimeout(r, 300));
+      if (existsSync(join(dir, 'setup-state.json'))) {
+        state = JSON.parse(readFileSync(join(dir, 'setup-state.json'), 'utf8')) as { phase?: string };
+        if (state.phase === 'ready' || state.phase === 'failed') break;
+      }
+    }
+    expect(state?.phase).toBe('ready');
+    expect(existsSync(join(dir, '.lock'))).toBe(false);
+
+    const stop = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'stop', installDir: dir, port }));
+    expect(stop.code).toBe(0);
   }, 30_000);
 });

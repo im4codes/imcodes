@@ -169,6 +169,9 @@ describe('live-control setup routes (/api/live-control/setup)', () => {
     }, { DB: db } as unknown as Env);
     expect(ctrlRes.status).toBe(200);
     expect((await ctrlRes.json()).control.health.ok).toBe(true);
+    // Long-running restart must run detached so cold model loads never hit the 20s HTTP timeout.
+    const restartFrame = execDispatcher.mock.calls[2]![2] as { command: string };
+    expect(restartFrame.command).toContain('control.sh');
 
     execDispatcher.mockResolvedValueOnce({ online: false });
     const offlineRes = await app.request('/api/live-control/setup/probe?serverId=srv-mac-ok', {

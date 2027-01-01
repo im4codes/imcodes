@@ -163,9 +163,11 @@ export interface LiveControlSetupDeployResponse {
     ok: boolean;
     started: boolean;
     alreadyRunning?: boolean;
+    lockBusy?: boolean;
     pid?: number | null;
     installDir?: string;
     port?: number;
+    error?: string;
   };
   oneLineCommand: string;
 }
@@ -178,6 +180,10 @@ export interface LiveControlSetupControlResponse {
     action: string;
     port: number;
     installDir: string;
+    pending?: boolean;
+    started?: boolean;
+    pid?: number | null;
+    error?: string;
     health: LiveControlSetupHealthInfo;
   };
 }

@@ -70,25 +70,57 @@ describe('shared/live-control-setup-script', () => {
     expect(macDeploy).not.toContain('/Users/k/minicpm-o-5_5-bench');
     expect(macDeploy).not.toContain('python3 -m pip install');
 
+    const decodeScriptB64 = (script: string, marker: string) => {
+      const matches = [...script.matchAll(/FromBase64String\('([A-Za-z0-9+/=]+)'\)/g)];
+      const decoded = matches.map((m) => Buffer.from(m[1]!, 'base64').toString('utf8'));
+      return decoded.find((s) => s.includes(marker)) ?? null;
+    };
+
     const winDeploy = buildMiniCpmDeployScript({ os: 'win32', mirror: 'modelscope', quant: 'Q4_K_M' });
     expect(winDeploy).toContain('Start-Process');
     expect(winDeploy).toContain('FromBase64String');
     expect(winDeploy).toContain('Enter-LcLock');
-    const winB64Match = winDeploy.match(/FromBase64String\('([A-Za-z0-9+/=]+)'\)/);
-    expect(winB64Match).not.toBeNull();
-    const decodedWinDeploy = Buffer.from(winB64Match![1]!, 'base64').toString('utf8');
-    expect(decodedWinDeploy).not.toContain('%USERPROFILE%');
-    expect(decodedWinDeploy).toContain('LASTEXITCODE');
-    expect(decodedWinDeploy).toContain('llama-omni-server');
-    expect(decodedWinDeploy).toContain('gateway.py');
-    expect(decodedWinDeploy).toContain('worker.py');
-    expect(decodedWinDeploy).toContain('Test-LcHealthReady');
+    const decodedWinDeploy = decodeScriptB64(winDeploy, 'param([Parameter(Mandatory=$true)][string]$InstallDir)');
+    expect(decodedWinDeploy).not.toBeNull();
+    expect(decodedWinDeploy!).not.toContain('%USERPROFILE%');
+    expect(decodedWinDeploy!).toContain('LASTEXITCODE');
+    expect(decodedWinDeploy!).toContain('llama-omni-server');
+    expect(decodedWinDeploy!).toContain('gateway.py');
+    expect(decodedWinDeploy!).toContain('worker.py');
+    expect(decodedWinDeploy!).toContain('Test-LcHealthReady');
+    expect(decodedWinDeploy!).toContain('Invoke-LcOmniInit');
+    expect(decodedWinDeploy!).not.toMatch(/Start-Process[^\n]*-ArgumentList\s+@\(/);
 
-    const winRestart = buildMiniCpmControlScript({ os: 'win32', action: 'restart', port: 8066 });
+    const winRestart = buildMiniCpmControlScript({ os: 'win32', action: 'restart', port: 8066, installDir: 'C:\\Users\\Alice Smith\\Mini CPM o' });
     expect(winRestart).toContain('Stop-LcPidFile');
     expect(winRestart).toContain('Start-Process');
+    expect(winRestart).toContain('Join-LcWinArgs');
+    expect(winRestart).toContain('Invoke-LcOmniInit');
     expect(winRestart).toContain('Test-LcHealthReady');
     expect(winRestart).toContain('managed-config.json');
+    expect(winRestart).not.toMatch(/Start-Process[^\n]*-ArgumentList\s+@\(/);
+
+    const winDetachedRestart = buildMiniCpmControlScript({ os: 'win32', action: 'restart', port: 8066, detached: true, installDir: 'C:\\Users\\Alice Smith\\Mini CPM o' });
+    expect(winDetachedRestart).toContain('Join-LcWinArgs');
+    expect(winDetachedRestart).toContain("Enter-LcLock $lockDir 'launcher'");
+    expect(winDetachedRestart).not.toMatch(/Start-Process[^\n]*-ArgumentList\s+@\(/);
+    const decodedWinCtrl = decodeScriptB64(winDetachedRestart, 'param([Parameter(Mandatory=$true)][string]$InstallDir)');
+    expect(decodedWinCtrl).not.toBeNull();
+    expect(decodedWinCtrl!).toContain('Invoke-LcStartAndVerify');
+    expect(decodedWinCtrl!).toContain('Enter-LcInheritedOrAcquireLock');
+    expect(decodedWinCtrl!).not.toMatch(/Start-Process[^\n]*-ArgumentList\s+@\(/);
+
+    const winDeploySpace = buildMiniCpmDeployScript({ os: 'win32', mirror: 'modelscope', quant: 'Q4_K_M', installDir: 'C:\\Users\\Alice Smith\\Mini CPM o' });
+    expect(winDeploySpace).toContain('Join-LcWinArgs');
+    expect(winDeploySpace).toContain('Format-LcWinArg');
+    expect(winDeploySpace).toContain("Set-LcLockOwner $lockDir 'deploy'");
+    expect(winDeploySpace).not.toMatch(/Start-Process[^\n]*-ArgumentList\s+@\(/);
+    const decodedWinDeploySpace = decodeScriptB64(winDeploySpace, 'param([Parameter(Mandatory=$true)][string]$InstallDir)');
+    expect(decodedWinDeploySpace).not.toBeNull();
+    expect(decodedWinDeploySpace!).not.toMatch(/Start-Process[^\n]*-ArgumentList\s+@\(/);
+    expect(decodedWinDeploySpace!).toContain('Invoke-LcStartAndVerify');
+    expect(decodedWinDeploySpace!).toContain('Enter-LcInheritedOrAcquireLock');
+    expect(decodedWinDeploySpace!).not.toContain('.deploy.lock');
 
     const macStop = buildMiniCpmControlScript({ os: 'darwin', action: 'stop', port: 8066 });
     expect(macStop).toContain('lc_stop_pid_file');

@@ -25,13 +25,21 @@ import {
 } from '@shared/live-control-setup-script.js';
 import {
   controlLiveControlSetup,
-  deployLiveControlSetup,
   listSharedLiveControlHosts,
   probeLiveControlSetup,
   type LiveControlProfileUpdate,
 } from '../api/live-control.js';
 import { liveControlFleetRegistry } from '../lib/live-control/fleet-registry.js';
 import { liveControlSessionHub, useLiveControlState } from '../lib/live-control/session-hub.js';
+import {
+  hasAutoBoundDeployKey,
+  launchTrackedMiniCpmDeploy,
+  markAutoBoundDeployKey,
+  readPendingDeploy,
+  subscribePendingDeploy,
+  unmarkAutoBoundDeployKey,
+  writePendingDeploy,
+} from '../lib/live-control/setup-tracker.js';
 
 const ACTIVE_SETUP_PHASES = new Set([
   'preflight',
@@ -45,51 +53,6 @@ const ACTIVE_SETUP_PHASES = new Set([
 
 const POLL_INTERVAL_MS = 4_000;
 const MAX_TRANSIENT_POLL_FAILURES = 5;
-const PENDING_DEPLOY_STORAGE_KEY = 'imcodes.liveControl.pendingDeploy';
-
-interface PendingDeployRecord {
-  serverId: string;
-  displayName: string;
-  port: number;
-  installDir: string;
-  deployKey: string;
-}
-
-function readPendingDeploy(): PendingDeployRecord | null {
-  if (typeof window === 'undefined') return null;
-  try {
-    const raw = window.localStorage.getItem(PENDING_DEPLOY_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<PendingDeployRecord>;
-    if (
-      typeof parsed.serverId === 'string' && parsed.serverId
-      && typeof parsed.port === 'number' && Number.isInteger(parsed.port)
-      && typeof parsed.installDir === 'string' && parsed.installDir
-      && typeof parsed.deployKey === 'string' && parsed.deployKey
-    ) {
-      return {
-        serverId: parsed.serverId,
-        displayName: typeof parsed.displayName === 'string' ? parsed.displayName : parsed.serverId,
-        port: parsed.port,
-        installDir: parsed.installDir,
-        deployKey: parsed.deployKey,
-      };
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-function writePendingDeploy(rec: PendingDeployRecord | null): void {
-  if (typeof window === 'undefined') return;
-  try {
-    if (!rec) window.localStorage.removeItem(PENDING_DEPLOY_STORAGE_KEY);
-    else window.localStorage.setItem(PENDING_DEPLOY_STORAGE_KEY, JSON.stringify(rec));
-  } catch {
-    // Ignore restricted storage.
-  }
-}
 
 function formatBytesGiB(bytes: number | null | undefined): string {
   if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) return '—';
@@ -119,7 +82,7 @@ export function LiveControlSetupWizard({ onBound }: LiveControlSetupWizardProps 
   const [installDir, setInstallDir] = useState('');
   const [mirror, setMirror] = useState<LiveControlSetupMirror>(() => defaultMirrorForLocale(i18n.language));
   const [quant, setQuant] = useState<LiveControlSetupQuant>(LIVE_CONTROL_SETUP_DEFAULT_QUANT);
-  const [probe, setProbe] = useState<LiveControlSetupProbeResult | null>(null);
+  const [probeEntry, setProbeEntry] = useState<{ targetKey: string; result: LiveControlSetupProbeResult } | null>(null);
   const [probing, setProbing] = useState(false);
   const [deploying, setDeploying] = useState(false);
   const [controlling, setControlling] = useState<LiveControlSetupAction | null>(null);
@@ -134,8 +97,6 @@ export function LiveControlSetupWizard({ onBound }: LiveControlSetupWizardProps 
   const probeReqSeqRef = useRef(0);
   const activeTargetKeyRef = useRef('');
   const transientPollFailuresRef = useRef(0);
-  const pendingDeployRef = useRef<PendingDeployRecord | null>(readPendingDeploy());
-  const autoBoundKeysRef = useRef(new Set<string>());
   const hostsRef = useRef<LiveControlSharedHost[]>([]);
   hostsRef.current = hosts;
 
@@ -148,6 +109,10 @@ export function LiveControlSetupWizard({ onBound }: LiveControlSetupWizardProps 
     : LIVE_CONTROL_P2P_DEFAULT_PORT;
   const currentTargetKey = selectedHostId ? makeTargetKey(selectedHostId, effectivePort, effectiveDir) : '';
   activeTargetKeyRef.current = currentTargetKey;
+  // Never render or bind a probe belonging to a different host, port, or install directory.
+  const probe = probeEntry && currentTargetKey && probeEntry.targetKey === currentTargetKey
+    ? probeEntry.result
+    : null;
 
   const oneLineCommand = (() => {
     try {
@@ -174,7 +139,7 @@ export function LiveControlSetupWizard({ onBound }: LiveControlSetupWizardProps 
     probeReqSeqRef.current += 1;
     clearPollTimer();
     transientPollFailuresRef.current = 0;
-    setProbe(null);
+    setProbeEntry(null);
     setProbing(false);
     setWizardError(null);
     setWizardNotice(null);
@@ -182,8 +147,18 @@ export function LiveControlSetupWizard({ onBound }: LiveControlSetupWizardProps 
 
   useEffect(() => {
     mountedRef.current = true;
+    const unsubscribe = subscribePendingDeploy((rec) => {
+      if (!mountedRef.current || !rec) return;
+      const targetKey = makeTargetKey(rec.serverId, rec.port, rec.installDir);
+      if (activeTargetKeyRef.current === targetKey) {
+        transientPollFailuresRef.current = 0;
+        setWizardNotice(t('live_control.setup_deploy_started'));
+        void runProbe(rec.serverId, rec.port, rec.installDir, true);
+      }
+    });
     return () => {
       mountedRef.current = false;
+      unsubscribe();
       probeReqSeqRef.current += 1;
       clearPollTimer();
     };
@@ -265,19 +240,20 @@ export function LiveControlSetupWizard({ onBound }: LiveControlSetupWizardProps 
         return;
       }
       transientPollFailuresRef.current = 0;
-      setProbe(res.probe);
+      setProbeEntry({ targetKey: expectedKey, result: res.probe });
       setWizardError(null);
 
-      const pending = pendingDeployRef.current;
+      const pending = readPendingDeploy();
       const matchesPending = Boolean(
         pending
         && pending.serverId === targetId
         && pending.port === port
         && pending.installDir.trim() === dir.trim(),
       );
-      const isReadyHealthy = res.probe.health.ok
-        && res.probe.health.workers !== null && res.probe.health.workers >= 1
-        && (!res.probe.setupState || res.probe.setupState.phase === 'ready');
+      // Auto-bind requires explicit matching setupState.phase === 'ready' AND healthy gateway with workers >= 1.
+      const isReadyForAutoBind = res.probe.setupState?.phase === 'ready'
+        && res.probe.health.ok
+        && res.probe.health.workers !== null && res.probe.health.workers >= 1;
 
       if (res.probe.setupState && ACTIVE_SETUP_PHASES.has(res.probe.setupState.phase)) {
         clearPollTimer();
@@ -288,8 +264,7 @@ export function LiveControlSetupWizard({ onBound }: LiveControlSetupWizardProps 
       }
 
       clearPollTimer();
-      // Auto-bind EXACTLY ONCE when a user-initiated pending deploy completes healthy on a P2P-capable host.
-      if (matchesPending && pending && isReadyHealthy && !autoBoundKeysRef.current.has(pending.deployKey)) {
+      if (matchesPending && pending && isReadyForAutoBind && !hasAutoBoundDeployKey(pending.deployKey)) {
         const hostObj = hostsRef.current.find((h) => h.serverId === targetId);
         if (hostObj?.p2pSupported) {
           if (!liveControlFleetRegistry.getState().configLoaded) {
@@ -298,17 +273,15 @@ export function LiveControlSetupWizard({ onBound }: LiveControlSetupWizardProps 
             }, POLL_INTERVAL_MS);
             return;
           }
-          autoBoundKeysRef.current.add(pending.deployKey);
+          markAutoBoundDeployKey(pending.deployKey);
           const ok = await bindHostAsSharedP2p(hostObj, port);
           if (ok) {
-            pendingDeployRef.current = null;
             writePendingDeploy(null);
           } else {
-            autoBoundKeysRef.current.delete(pending.deployKey);
+            unmarkAutoBoundDeployKey(pending.deployKey);
           }
         }
       } else if (matchesPending && res.probe.setupState?.phase === 'failed') {
-        pendingDeployRef.current = null;
         writePendingDeploy(null);
       }
     } catch (err) {
@@ -321,7 +294,7 @@ export function LiveControlSetupWizard({ onBound }: LiveControlSetupWizardProps 
       }
       clearPollTimer();
       const msg = err instanceof Error ? err.message : t('live_control.setup_probe_failed');
-      const pending = pendingDeployRef.current;
+      const pending = readPendingDeploy();
       const matchesPending = Boolean(
         pending
         && pending.serverId === targetId
@@ -354,7 +327,7 @@ export function LiveControlSetupWizard({ onBound }: LiveControlSetupWizardProps 
       if (!mountedRef.current) return;
       hostsRef.current = list;
       setHosts(list);
-      const pending = pendingDeployRef.current;
+      const pending = readPendingDeploy();
       const currentBound = state.profiles.find((p) => p.id === state.activeProfileId && p.transport === 'p2p')?.hostServerId;
       let nextSelected = selectedHostId;
       if (!nextSelected || !list.some((h) => h.serverId === nextSelected)) {
@@ -368,6 +341,10 @@ export function LiveControlSetupWizard({ onBound }: LiveControlSetupWizardProps 
         } else {
           const preferred = list.find((h) => h.online && h.p2pSupported) ?? list.find((h) => h.online) ?? list[0];
           nextSelected = preferred?.serverId ?? '';
+        }
+        // Auto-switching away from a removed host must invalidate any previous probe immediately.
+        if (nextSelected !== selectedHostId) {
+          invalidateProbe();
         }
         setSelectedHostId(nextSelected);
       }
@@ -404,7 +381,9 @@ export function LiveControlSetupWizard({ onBound }: LiveControlSetupWizardProps 
   };
 
   const handleBindSharedP2p = async () => {
-    if (!selectedHost) return;
+    if (!selectedHost || !probe || !probe.health.ok) return;
+    const expectedKey = makeTargetKey(selectedHost.serverId, effectivePort, effectiveDir);
+    if (activeTargetKeyRef.current !== expectedKey) return;
     await bindHostAsSharedP2p(selectedHost, effectivePort);
   };
 
@@ -414,31 +393,23 @@ export function LiveControlSetupWizard({ onBound }: LiveControlSetupWizardProps 
     setDeployOpen(true);
     setWizardError(null);
     setWizardNotice(null);
-    try {
-      await deployLiveControlSetup(selectedHost.serverId, {
-        mirror,
-        quant,
-        installDir: effectiveDir,
-        port: effectivePort,
-      });
-      if (!mountedRef.current) return;
-      const rec: PendingDeployRecord = {
-        serverId: selectedHost.serverId,
-        displayName: selectedHost.displayName,
-        port: effectivePort,
-        installDir: effectiveDir,
-        deployKey: `${selectedHost.serverId}:${effectivePort}:${Date.now()}`,
-      };
-      pendingDeployRef.current = rec;
-      writePendingDeploy(rec);
-      transientPollFailuresRef.current = 0;
-      setWizardNotice(t('live_control.setup_deploy_started'));
-      void runProbe(selectedHost.serverId, effectivePort, effectiveDir, true);
-    } catch (err) {
-      if (!mountedRef.current) return;
-      setWizardError(err instanceof Error ? err.message : t('live_control.setup_deploy_failed'));
-    } finally {
-      if (mountedRef.current) setDeploying(false);
+    const targetId = selectedHost.serverId;
+    const displayName = selectedHost.displayName;
+    const targetPort = effectivePort;
+    const targetDir = effectiveDir;
+    const outcome = await launchTrackedMiniCpmDeploy({
+      serverId: targetId,
+      displayName,
+      port: targetPort,
+      installDir: targetDir,
+      mirror,
+      quant,
+    });
+    if (!mountedRef.current) return;
+    setDeploying(false);
+    if (!outcome.ok) {
+      setWizardError(outcome.error || t('live_control.setup_deploy_failed'));
+      return;
     }
   };
 
@@ -458,7 +429,15 @@ export function LiveControlSetupWizard({ onBound }: LiveControlSetupWizardProps 
         port: targetPort,
       });
       if (!mountedRef.current || activeTargetKeyRef.current !== expectedKey) return;
-      setProbe((prev) => (prev ? { ...prev, health: res.control.health } : prev));
+      if (!res.control.ok) {
+        setWizardError(res.control.error || t('live_control.setup_control_failed'));
+        return;
+      }
+      setProbeEntry((prev) => (
+        prev && prev.targetKey === expectedKey
+          ? { targetKey: expectedKey, result: { ...prev.result, health: res.control.health } }
+          : prev
+      ));
       void runProbe(targetId, targetPort, targetDir, true);
     } catch (err) {
       if (!mountedRef.current) return;

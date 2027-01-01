@@ -1,24 +1,20 @@
 /**
  * Shared cross-platform MiniCPM-o probe, deploy, control, and one-line command
  * generator reused identically by the server setup API and the `imcodes` CLI.
- *
- * Security & reliability invariants:
- * - Every interpolated input (installDir, port, mirror, quant, action, os) is
- *   strictly allowlist-validated before emitting any shell or PowerShell code.
- * - Scripts refuse to modify non-empty unmanaged directories lacking
- *   `.imcodes-managed.json`, preventing accidental overwrites of manual installs.
- * - Deploy and control serialize via atomic locks (`.lock` / `.deploy.lock`).
- * - PID records store `{ pid, name, command, startTime }`; stop verifies both
- *   command identity and start time so recycled PIDs never kill other processes.
- * - Only verified quants (`Q4_K_M`, `Q8_0`) and the exact required multimodal
- *   asset list are fetched/checked; dependencies install only into `<dir>/.venv`.
- * - Deploy and control report success only after required processes are alive
- *   and `/health` reports healthy with `workers >= 1`.
  */
 import {
   LIVE_CONTROL_P2P_DEFAULT_PORT,
   validateLiveControlP2pLocalPort,
 } from './live-control-p2p.js';
+import {
+  buildPosixControlTemplate,
+  buildPosixDeployTemplate,
+  buildWinControlTemplate,
+  buildWinDeployTemplate,
+  type SetupTemplateConfig,
+} from './live-control-setup-templates.js';
+
+export { LIVE_CONTROL_SETUP_OMNI_INIT_PAYLOAD } from './live-control-setup-templates.js';
 
 export const LIVE_CONTROL_SETUP_PROBE_MARKER = '__IMCODES_LC_PROBE__' as const;
 export const LIVE_CONTROL_SETUP_CONTROL_MARKER = '__IMCODES_LC_CTRL__' as const;
@@ -77,7 +73,6 @@ export function getMiniCpmRequiredModelFiles(quant: LiveControlSetupQuant): stri
 
 const SAFE_POSIX_DIR_RE = /^(?:~\/|\/)[A-Za-z0-9._/@+-]+$/;
 const SAFE_WIN_DIR_RE = /^(?:%USERPROFILE%[\\/]|[A-Za-z]:[\\/])[A-Za-z0-9._/\\@+\- ]+$/;
-// Reject shell metacharacters, quotes, backticks, variables (except leading ~ or %USERPROFILE%), newlines.
 const FORBIDDEN_PATH_CHARS_RE = /[`$&;|<>'"\r\n\t*?[\]{}()!]/;
 
 const MODELSCOPE_REPO_ID = 'OpenBMB/MiniCPM-o-5_5-gguf';
@@ -235,13 +230,16 @@ function psExpandDirExpr(installDir: string): string {
   return `[System.IO.Path]::GetFullPath(${psSingleQuote(installDir.replace(/\//g, '\\'))})`;
 }
 
-function normalizeValidatedOptions(opts: {
+function buildTemplateConfig(opts: {
   os?: string | null;
   port?: number;
   installDir?: string;
   mirror?: LiveControlSetupMirror;
   quant?: LiveControlSetupQuant;
-}) {
+  action?: LiveControlSetupAction;
+  detached?: boolean;
+  waitSeconds?: number;
+}): SetupTemplateConfig {
   const os = normalizeSetupOs(opts.os);
   const portRes = validateSetupPort(opts.port);
   if (!portRes.ok) throw new Error(portRes.error);
@@ -251,230 +249,37 @@ function normalizeValidatedOptions(opts: {
   if (!mirrorRes.ok) throw new Error(mirrorRes.error);
   const quantRes = validateSetupQuant(opts.quant);
   if (!quantRes.ok) throw new Error(quantRes.error);
+
   return {
     os,
     port: portRes.port,
     installDir: dirRes.installDir,
     mirror: mirrorRes.mirror,
     quant: quantRes.quant,
+    ...(opts.action ? { action: opts.action } : {}),
+    ...(opts.detached !== undefined ? { detached: opts.detached } : {}),
+    ...(opts.waitSeconds !== undefined ? { waitSeconds: opts.waitSeconds } : {}),
+    dirExpr: os === 'win32' ? psExpandDirExpr(dirRes.installDir) : posixExpandDirExpr(dirRes.installDir),
+    probeMarker: LIVE_CONTROL_SETUP_PROBE_MARKER,
+    deployMarker: LIVE_CONTROL_SETUP_DEPLOY_MARKER,
+    controlMarker: LIVE_CONTROL_SETUP_CONTROL_MARKER,
+    managedBy: LIVE_CONTROL_SETUP_MANAGED_BY,
+    managedMarker: LIVE_CONTROL_SETUP_MANAGED_MARKER,
+    configFile: LIVE_CONTROL_SETUP_CONFIG_FILE,
+    internalGatewayPort: LIVE_CONTROL_SETUP_INTERNAL_GATEWAY_PORT,
+    workerPort: LIVE_CONTROL_SETUP_WORKER_PORT,
+    backendPort: LIVE_CONTROL_SETUP_BACKEND_PORT,
+    quantFiles: {
+      Q4_K_M: LIVE_CONTROL_SETUP_QUANT_INFO.Q4_K_M.fileName,
+      Q8_0: LIVE_CONTROL_SETUP_QUANT_INFO.Q8_0.fileName,
+    },
+    requiredAssets: LIVE_CONTROL_SETUP_REQUIRED_ASSETS,
+    requiredFiles: getMiniCpmRequiredModelFiles(quantRes.quant),
+    repoId: mirrorRes.mirror === 'modelscope' ? MODELSCOPE_REPO_ID : HUGGINGFACE_REPO_ID,
+    llamaRepoUrl: LLAMA_OMNI_REPO_URL,
+    demoRepoUrl: MINICPM_DEMO_REPO_URL,
   };
 }
-
-// Inline POSIX Python helper embedded safely via heredoc/single-quote strings for
-// atomic JSON IO, managed-dir checks, strict health+worker checks, and PID identity.
-const POSIX_HELPER_LINES = [
-  'lc_check_managed() {',
-  '  python3 - "$LC_DIR" <<\'__LC_MANAGED_PY__\'',
-  'import json, os, sys',
-  'd = sys.argv[1]',
-  `marker = os.path.join(d, "${LIVE_CONTROL_SETUP_MANAGED_MARKER}")`,
-  'if not os.path.exists(d):',
-  '    sys.exit(0)',
-  'if not os.path.isdir(d):',
-  '    sys.exit(2)',
-  'if os.path.isfile(marker):',
-  '    try:',
-  '        obj = json.load(open(marker, "r", encoding="utf-8"))',
-  `        sys.exit(0 if obj.get("managedBy") == "${LIVE_CONTROL_SETUP_MANAGED_BY}" else 2)`,
-  '    except Exception:',
-  '        sys.exit(2)',
-  'entries = os.listdir(d)',
-  'sys.exit(2 if entries else 0)',
-  '__LC_MANAGED_PY__',
-  '}',
-  'lc_pid_info() {',
-  '  local pid="$1"',
-  '  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || return 1',
-  '  LC_ST=$(ps -p "$pid" -o lstart= 2>/dev/null | sed "s/^ *//;s/ *$//" || true)',
-  '  LC_CMD=$(ps -p "$pid" -o args= 2>/dev/null | sed "s/^ *//;s/ *$//" || true)',
-  '  [ -n "$LC_CMD" ] || return 1',
-  '}',
-  'lc_record_pid() {',
-  '  local name="$1" pid="$2" needle="$3"',
-  '  mkdir -p "$LC_DIR/pids"',
-  '  lc_pid_info "$pid" || { LC_ST=""; LC_CMD="$needle"; }',
-  '  python3 - "$LC_DIR/pids/$name.json" "$name" "$pid" "$LC_ST" "$LC_CMD" <<\'__LC_RPID_PY__\'',
-  'import json, os, sys',
-  'path, name, pid, st, cmd = sys.argv[1:6]',
-  'tmp = path + ".tmp"',
-  'with open(tmp, "w", encoding="utf-8") as f:',
-  '    json.dump({"pid": int(pid), "name": name, "startTime": st, "command": cmd}, f)',
-  'os.replace(tmp, path)',
-  '__LC_RPID_PY__',
-  '}',
-  'lc_verify_pid_file() {',
-  '  local pf="$1" needle="$2"',
-  '  [ -f "$pf" ] || return 1',
-  '  python3 - "$pf" "$needle" <<\'__LC_VPID_PY__\'',
-  'import json, os, subprocess, sys',
-  'pf, needle = sys.argv[1], sys.argv[2]',
-  'try:',
-  '    rec = json.load(open(pf, "r", encoding="utf-8"))',
-  '    pid = int(rec.get("pid", 0))',
-  '    if pid <= 0:',
-  '        sys.exit(1)',
-  '    os.kill(pid, 0)',
-  '    exp_st = (rec.get("startTime") or "").strip()',
-  '    act_st = subprocess.check_output(["ps", "-p", str(pid), "-o", "lstart="], text=True, stderr=subprocess.DEVNULL).strip()',
-  '    act_cmd = subprocess.check_output(["ps", "-p", str(pid), "-o", "args="], text=True, stderr=subprocess.DEVNULL).strip()',
-  '    if exp_st and act_st and act_st != exp_st:',
-  '        sys.exit(1)',
-  '    if needle not in act_cmd:',
-  '        sys.exit(1)',
-  '    sys.stdout.write(str(pid))',
-  '    sys.exit(0)',
-  'except Exception:',
-  '    sys.exit(1)',
-  '__LC_VPID_PY__',
-  '}',
-  'lc_stop_pid_file() {',
-  '  local pf="$1" needle="$2"',
-  '  [ -f "$pf" ] || return 0',
-  '  local vpid',
-  '  vpid=$(lc_verify_pid_file "$pf" "$needle" 2>/dev/null || true)',
-  '  if [ -n "$vpid" ]; then',
-  '    kill "$vpid" 2>/dev/null || true',
-  '    local i=0',
-  '    while [ "$i" -lt 10 ] && kill -0 "$vpid" 2>/dev/null; do sleep 0.2; i=$((i+1)); done',
-  '    if kill -0 "$vpid" 2>/dev/null && [ -n "$(lc_verify_pid_file "$pf" "$needle" 2>/dev/null || true)" ]; then',
-  '      kill -9 "$vpid" 2>/dev/null || true',
-  '    fi',
-  '  fi',
-  '  rm -f "$pf"',
-  '}',
-  'lc_health_ready() {',
-  '  local port="$1"',
-  '  local raw',
-  '  raw=$(curl -fsS --max-time 3 "http://127.0.0.1:$port/health" 2>/dev/null || true)',
-  '  [ -n "$raw" ] || return 1',
-  '  python3 - "$raw" <<\'__LC_HEALTH_PY__\'',
-  'import json, sys',
-  'try:',
-  '    d = json.loads(sys.argv[1])',
-  '    st = d.get("status")',
-  '    w = d.get("workers")',
-  '    ok_status = (st in ("healthy", "ok")) or (d.get("ok") is True)',
-  '    ok_workers = isinstance(w, (int, float)) and not isinstance(w, bool) and w >= 1',
-  '    sys.exit(0 if (ok_status and ok_workers) else 1)',
-  'except Exception:',
-  '    sys.exit(1)',
-  '__LC_HEALTH_PY__',
-  '}',
-  'lc_required_files_ok() {',
-  '  local model_dir="$1" quant="$2"',
-  '  python3 - "$model_dir" "$quant" <<\'__LC_FILES_PY__\'',
-  'import json, os, sys',
-  'model_dir, quant = sys.argv[1], sys.argv[2]',
-  `quant_map = ${JSON.stringify({ Q4_K_M: LIVE_CONTROL_SETUP_QUANT_INFO.Q4_K_M.fileName, Q8_0: LIVE_CONTROL_SETUP_QUANT_INFO.Q8_0.fileName })}`,
-  `aux = ${JSON.stringify(LIVE_CONTROL_SETUP_REQUIRED_ASSETS)}`,
-  'main_file = quant_map.get(quant)',
-  'if not main_file:',
-  '    sys.exit(1)',
-  'missing = [rel for rel in [main_file, *aux] if not (os.path.isfile(os.path.join(model_dir, rel)) and os.path.getsize(os.path.join(model_dir, rel)) > 0)]',
-  'if missing:',
-  '    sys.stderr.write("missing model files: " + ", ".join(missing) + "\\n")',
-  '    sys.exit(1)',
-  'sys.exit(0)',
-  '__LC_FILES_PY__',
-  '}',
-  'lc_all_services_alive() {',
-  '  [ -n "$(lc_verify_pid_file "$LC_DIR/pids/llama.json" "llama-omni-server" 2>/dev/null || true)" ] \\',
-  '  && [ -n "$(lc_verify_pid_file "$LC_DIR/pids/gateway.json" "gateway.py" 2>/dev/null || true)" ] \\',
-  '  && [ -n "$(lc_verify_pid_file "$LC_DIR/pids/worker.json" "worker.py" 2>/dev/null || true)" ]',
-  '}',
-];
-
-// Shared Windows PowerShell helper functions embedded into deploy & control scripts.
-const WIN_HELPER_LINES = [
-  `function Test-LcManagedDir([string]$d) {`,
-  `  if (-not (Test-Path -LiteralPath $d)) { return $true }`,
-  `  if (-not (Test-Path -LiteralPath $d -PathType Container)) { return $false }`,
-  `  $marker = Join-Path $d '${LIVE_CONTROL_SETUP_MANAGED_MARKER}'`,
-  `  if (Test-Path -LiteralPath $marker) {`,
-  `    try { $obj = Get-Content -Raw -LiteralPath $marker | ConvertFrom-Json; return ($obj.managedBy -eq '${LIVE_CONTROL_SETUP_MANAGED_BY}') } catch { return $false }`,
-  `  }`,
-  `  return (@(Get-ChildItem -LiteralPath $d -Force).Count -eq 0)`,
-  `}`,
-  `function Enter-LcLock([string]$lockPath) {`,
-  `  try { return [System.IO.File]::Open($lockPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None) } catch { return $null }`,
-  `}`,
-  `function Exit-LcLock($stream, [string]$lockPath) {`,
-  `  if ($stream) { try { $stream.Dispose() } catch {} }`,
-  `  if ($lockPath -and (Test-Path -LiteralPath $lockPath)) { Remove-Item -LiteralPath $lockPath -Force -ErrorAction SilentlyContinue }`,
-  `}`,
-  `function Get-LcProcessInfo([int]$procId) {`,
-  `  if ($procId -le 0) { return $null }`,
-  `  try {`,
-  `    $p = Get-CimInstance Win32_Process -Filter "ProcessId=$procId" -ErrorAction Stop`,
-  `    if (-not $p) { return $null }`,
-  `    $st = if ($p.CreationDate) { ([datetime]$p.CreationDate).ToUniversalTime().ToString('o') } else { '' }`,
-  `    return [ordered]@{ pid = [int]$procId; startTime = $st; command = [string]$p.CommandLine }`,
-  `  } catch { return $null }`,
-  `}`,
-  `function Save-LcPidRecord([string]$pidsDir, [string]$name, [int]$procId, [string]$needle) {`,
-  `  New-Item -ItemType Directory -Force -Path $pidsDir | Out-Null`,
-  `  $info = Get-LcProcessInfo $procId`,
-  `  $rec = [ordered]@{ pid = [int]$procId; name = $name; startTime = if ($info) { $info.startTime } else { '' }; command = if ($info -and $info.command) { $info.command } else { $needle } }`,
-  `  $target = Join-Path $pidsDir ($name + '.json')`,
-  `  $tmp = $target + '.tmp'`,
-  `  $rec | ConvertTo-Json -Compress | Set-Content -Encoding UTF8 -LiteralPath $tmp`,
-  `  Move-Item -Force -LiteralPath $tmp -Destination $target`,
-  `}`,
-  `function Resolve-LcVerifiedPid([string]$pidFile, [string]$needle) {`,
-  `  if (-not (Test-Path -LiteralPath $pidFile)) { return 0 }`,
-  `  try {`,
-  `    $rec = Get-Content -Raw -LiteralPath $pidFile | ConvertFrom-Json`,
-  `    $pidVal = [int]$rec.pid`,
-  `    if ($pidVal -le 0) { return 0 }`,
-  `    $info = Get-LcProcessInfo $pidVal`,
-  `    if (-not $info) { return 0 }`,
-  `    if ($rec.startTime -and $info.startTime -and ($info.startTime -ne $rec.startTime)) { return 0 }`,
-  `    if (-not ($info.command -and $info.command.Contains($needle))) { return 0 }`,
-  `    return $pidVal`,
-  `  } catch { return 0 }`,
-  `}`,
-  `function Stop-LcPidFile([string]$pidFile, [string]$needle) {`,
-  `  if (-not (Test-Path -LiteralPath $pidFile)) { return }`,
-  `  $vpid = Resolve-LcVerifiedPid $pidFile $needle`,
-  `  if ($vpid -gt 0) { Stop-Process -Id $vpid -Force -ErrorAction SilentlyContinue }`,
-  `  Remove-Item -LiteralPath $pidFile -Force -ErrorAction SilentlyContinue`,
-  `}`,
-  `function Get-LcHealthRaw([int]$port) {`,
-  `  try { $resp = Invoke-WebRequest -Uri "http://127.0.0.1:$port/health" -TimeoutSec 3 -UseBasicParsing; return [string]$resp.Content } catch { return '' }`,
-  `}`,
-  `function Test-LcHealthReady([string]$raw) {`,
-  `  if (-not $raw) { return $false }`,
-  `  try {`,
-  `    $d = $raw | ConvertFrom-Json`,
-  `    $okSt = ($d.status -eq 'healthy' -or $d.status -eq 'ok' -or $d.ok -eq $true)`,
-  `    $w = $d.workers`,
-  `    $okW = ($null -ne $w) -and ([double]$w -ge 1)`,
-  `    return ($okSt -and $okW)`,
-  `  } catch { return $false }`,
-  `}`,
-  `function Get-LcRequiredFiles([string]$quant) {`,
-  `  $main = if ($quant -eq 'Q8_0') { '${LIVE_CONTROL_SETUP_QUANT_INFO.Q8_0.fileName}' } else { '${LIVE_CONTROL_SETUP_QUANT_INFO.Q4_K_M.fileName}' }`,
-  `  return @($main, ${LIVE_CONTROL_SETUP_REQUIRED_ASSETS.map((f) => `'${f}'`).join(', ')})`,
-  `}`,
-  `function Test-LcRequiredFiles([string]$modelDir, [string]$quant) {`,
-  `  foreach ($rel in (Get-LcRequiredFiles $quant)) {`,
-  `    $p = Join-Path $modelDir ($rel -replace '/', '\\')`,
-  `    if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { return $false }`,
-  `    if ((Get-Item -LiteralPath $p).Length -le 0) { return $false }`,
-  `  }`,
-  `  return $true`,
-  `}`,
-  `function Find-LcOmniBinary([string]$d) {`,
-  `  foreach ($rel in @('llama.cpp-omni\\build\\bin\\Release\\llama-omni-server.exe', 'llama.cpp-omni\\build\\bin\\llama-omni-server.exe', 'llama.cpp-omni\\build\\bin\\llama-omni-server')) {`,
-  `    $p = Join-Path $d $rel`,
-  `    if (Test-Path -LiteralPath $p -PathType Leaf) { return $p }`,
-  `  }`,
-  `  return ''`,
-  `}`,
-  `function Test-LcAllServicesAlive([string]$pidsDir) {`,
-  `  return ((Resolve-LcVerifiedPid (Join-Path $pidsDir 'llama.json') 'llama-omni-server') -gt 0) -and ((Resolve-LcVerifiedPid (Join-Path $pidsDir 'gateway.json') 'gateway.py') -gt 0) -and ((Resolve-LcVerifiedPid (Join-Path $pidsDir 'worker.json') 'worker.py') -gt 0)`,
-  `}`,
-];
 
 /**
  * Generates a read-only probe script detecting hardware, `127.0.0.1:<port>/health`,
@@ -485,12 +290,11 @@ export function buildMiniCpmProbeScript(opts: {
   port?: number;
   installDir?: string;
 } = {}): string {
-  const cfg = normalizeValidatedOptions(opts);
+  const cfg = buildTemplateConfig(opts);
   if (cfg.os === 'win32') {
-    const dirExpr = psExpandDirExpr(cfg.installDir);
     return [
       `$ErrorActionPreference = 'SilentlyContinue'`,
-      `$dir = ${dirExpr}`,
+      `$dir = ${cfg.dirExpr}`,
       `$port = ${cfg.port}`,
       `$healthRaw = ''`,
       `try { $resp = Invoke-WebRequest -Uri "http://127.0.0.1:$port/health" -TimeoutSec 3 -UseBasicParsing; $healthRaw = [string]$resp.Content } catch {}`,
@@ -503,19 +307,18 @@ export function buildMiniCpmProbeScript(opts: {
       `$procs = @(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'llama-omni|gateway\\.py|worker\\.py' } | Select-Object -First 8 | ForEach-Object { [string]$_.Name + ' ' + [string]$_.ProcessId })`,
       `$stateObj = $null`,
       `$statePath = Join-Path $dir 'setup-state.json'`,
-      `if (Test-Path $statePath) { try { $stateObj = Get-Content -Raw -Path $statePath | ConvertFrom-Json } catch {} }`,
+      `if (Test-Path -LiteralPath $statePath) { try { $stateObj = Get-Content -Raw -LiteralPath $statePath | ConvertFrom-Json } catch {} }`,
       `$logTail = @()`,
       `$logPath = Join-Path $dir 'setup.log'`,
-      `if (Test-Path $logPath) { $logTail = @(Get-Content -Path $logPath -Tail 30) }`,
+      `if (Test-Path -LiteralPath $logPath) { $logTail = @(Get-Content -LiteralPath $logPath -Tail 30) }`,
       `$payload = [ordered]@{ ok = $true; port = $port; installDir = $dir; os = 'win32'; arch = [string]$env:PROCESSOR_ARCHITECTURE; cpu = $cpu; gpu = $gpu; memoryBytes = $mem; diskFreeBytes = $diskFree; healthRaw = $healthRaw; processes = $procs; setupState = $stateObj; logTail = $logTail }`,
       `Write-Output ('${LIVE_CONTROL_SETUP_PROBE_MARKER}' + ($payload | ConvertTo-Json -Compress -Depth 6))`,
     ].join('; ');
   }
 
-  const dirExpr = posixExpandDirExpr(cfg.installDir);
   return [
     'set +e',
-    `LC_DIR=${dirExpr}`,
+    `LC_DIR=${cfg.dirExpr}`,
     `LC_PORT=${cfg.port}`,
     'LC_HEALTH=$(curl -fsS --max-time 3 "http://127.0.0.1:${LC_PORT}/health" 2>/dev/null || true)',
     'LC_OS=$(uname -s 2>/dev/null || echo unknown)',
@@ -581,490 +384,32 @@ export function buildMiniCpmProbeScript(opts: {
   ].join('\n');
 }
 
-function buildWinDeployScript(cfg: ReturnType<typeof normalizeValidatedOptions>): string {
-  const dirExpr = psExpandDirExpr(cfg.installDir);
-  const repoId = cfg.mirror === 'modelscope' ? MODELSCOPE_REPO_ID : HUGGINGFACE_REPO_ID;
-  const requiredFiles = getMiniCpmRequiredModelFiles(cfg.quant);
-  const pyPkg = cfg.mirror === 'modelscope' ? 'modelscope' : 'huggingface_hub';
-  const pyDownload = cfg.mirror === 'modelscope'
-    ? `import sys\nfrom modelscope import snapshot_download\nsnapshot_download(${JSON.stringify(repoId)}, local_dir=sys.argv[1], allow_patterns=${JSON.stringify(requiredFiles)})\n`
-    : `import sys\nfrom huggingface_hub import snapshot_download\nsnapshot_download(${JSON.stringify(repoId)}, local_dir=sys.argv[1], allow_patterns=${JSON.stringify(requiredFiles)})\n`;
-  const dlScriptB64 = Buffer.from(pyDownload, 'utf8').toString('base64');
-
-  const innerBody = [
-    `param([Parameter(Mandatory=$true)][string]$InstallDir)`,
-    `$ErrorActionPreference = 'Stop'`,
-    `$dir = [System.IO.Path]::GetFullPath($InstallDir)`,
-    `$port = ${cfg.port}`,
-    `$quant = '${cfg.quant}'`,
-    `$mirror = '${cfg.mirror}'`,
-    `$log = Join-Path $dir 'setup.log'`,
-    `$state = Join-Path $dir 'setup-state.json'`,
-    `$pidsDir = Join-Path $dir 'pids'`,
-    ...WIN_HELPER_LINES,
-    `function Set-State($phase,$pct,$msg,$err=$null){`,
-    `  $obj = [ordered]@{ phase=$phase; percent=$pct; message=$msg; updatedAt=(Get-Date).ToUniversalTime().ToString('o'); pid=$PID; port=$port; quant=$quant; mirror=$mirror; installDir=$dir; error=$err }`,
-    `  $tmp = $state + '.tmp'`,
-    `  $obj | ConvertTo-Json -Compress | Set-Content -Encoding UTF8 -LiteralPath $tmp`,
-    `  Move-Item -Force -LiteralPath $tmp -Destination $state`,
-    `}`,
-    `function Invoke-Checked([string]$label, [scriptblock]$block) {`,
-    `  $global:LASTEXITCODE = 0`,
-    `  & $block *>> $log`,
-    `  if ($LASTEXITCODE -ne 0) { throw "$label failed (exit $LASTEXITCODE)" }`,
-    `}`,
-    `$lockPath = Join-Path $dir '.deploy.lock'`,
-    `$lockStream = Enter-LcLock $lockPath`,
-    `if (-not $lockStream) { exit 0 }`,
-    `try {`,
-    `  if (-not (Test-LcManagedDir $dir)) { Set-State 'failed' 0 'Directory is not managed by IM.codes' 'directory_not_managed'; exit 1 }`,
-    `  Set-State 'preflight' 5 'Checking prerequisites'`,
-    `  if (-not (Get-Command git -ErrorAction SilentlyContinue)) { throw 'git is required' }`,
-    `  if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) { throw 'cmake is required' }`,
-    `  if (-not (Get-Command python -ErrorAction SilentlyContinue)) { throw 'python is required' }`,
-    `  Set-State 'dependencies' 15 'Preparing isolated Python venv'`,
-    `  $venvDir = Join-Path $dir '.venv'`,
-    `  $venvPy = Join-Path $venvDir 'Scripts\\python.exe'`,
-    `  if (-not (Test-Path -LiteralPath $venvPy)) { Invoke-Checked 'python venv' { python -m venv $venvDir } }`,
-    `  Set-State 'clone' 25 'Cloning MiniCPM-o repositories'`,
-    `  $omniDir = Join-Path $dir 'llama.cpp-omni'`,
-    `  $demoDir = Join-Path $dir 'MiniCPM-o-Demo'`,
-    `  if (-not (Test-Path -LiteralPath (Join-Path $omniDir '.git'))) { Invoke-Checked 'git clone llama.cpp-omni' { git clone --depth 1 '${LLAMA_OMNI_REPO_URL}' $omniDir } }`,
-    `  if (-not (Test-Path -LiteralPath (Join-Path $demoDir '.git'))) { Invoke-Checked 'git clone MiniCPM-o-Demo' { git clone --depth 1 '${MINICPM_DEMO_REPO_URL}' $demoDir } }`,
-    `  Set-State 'build' 40 'Building llama-omni-server (CUDA)'`,
-    `  $omniBin = Find-LcOmniBinary $dir`,
-    `  if (-not $omniBin) {`,
-    `    $buildDir = Join-Path $omniDir 'build'`,
-    `    Invoke-Checked 'cmake configure' { cmake -S $omniDir -B $buildDir -DGGML_CUDA=ON -DCMAKE_BUILD_TYPE=Release }`,
-    `    Invoke-Checked 'cmake build' { cmake --build $buildDir --config Release --target llama-omni-server -j }`,
-    `    $omniBin = Find-LcOmniBinary $dir`,
-    `  }`,
-    `  if (-not $omniBin) { throw 'llama-omni-server binary missing after build' }`,
-    `  Set-State 'download' 60 'Downloading required model assets ($mirror)'`,
-    `  $modelDir = Join-Path $dir 'models\\MiniCPM-o-5_5-gguf'`,
-    `  New-Item -ItemType Directory -Force -Path $modelDir | Out-Null`,
-    `  if (-not (Test-LcRequiredFiles $modelDir $quant)) {`,
-    `    Invoke-Checked 'pip install ${pyPkg}' { & $venvPy -m pip install -q ${pyPkg} }`,
-    `    $dlScript = Join-Path $dir 'download.py'`,
-    `    [System.IO.File]::WriteAllText($dlScript, [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${dlScriptB64}')), [System.Text.UTF8Encoding]::new($false))`,
-    `    Invoke-Checked 'snapshot_download' { & $venvPy $dlScript $modelDir }`,
-    `    if (-not (Test-LcRequiredFiles $modelDir $quant)) { throw 'Required model assets incomplete after download' }`,
-    `  }`,
-    `  $reqPath = Join-Path $demoDir 'cpp\\requirements.txt'`,
-    `  if (Test-Path -LiteralPath $reqPath) { Invoke-Checked 'pip install requirements' { & $venvPy -m pip install -q -r $reqPath } }`,
-    `  Set-State 'start' 82 'Starting MiniCPM-o services'`,
-    `  if ((Test-LcAllServicesAlive $pidsDir) -and (Test-LcHealthReady (Get-LcHealthRaw $port))) { Set-State 'ready' 100 'MiniCPM-o is already healthy and ready'; exit 0 }`,
-    `  $gwScript = Join-Path $demoDir 'cpp\\gateway.py'`,
-    `  $wkScript = Join-Path $demoDir 'cpp\\worker.py'`,
-    `  if (-not (Test-Path -LiteralPath $gwScript)) { throw 'gateway.py missing' }`,
-    `  if (-not (Test-Path -LiteralPath $wkScript)) { throw 'worker.py missing' }`,
-    `  $mainModel = Join-Path $modelDir ((Get-LcRequiredFiles $quant)[0])`,
-    `  New-Item -ItemType Directory -Force -Path $pidsDir | Out-Null`,
-    `  if ((Resolve-LcVerifiedPid (Join-Path $pidsDir 'llama.json') 'llama-omni-server') -le 0) {`,
-    `    $p = Start-Process -FilePath $omniBin -ArgumentList @('-m',$mainModel,'-ngl','99','-c','16384','-b','2048','-ub','512','-t','4','--host','127.0.0.1','--port','${LIVE_CONTROL_SETUP_BACKEND_PORT}') -RedirectStandardOutput (Join-Path $dir 'llama.log') -RedirectStandardError (Join-Path $dir 'llama.err.log') -WindowStyle Hidden -PassThru`,
-    `    Save-LcPidRecord $pidsDir 'llama' $p.Id 'llama-omni-server'`,
-    `  }`,
-    `  if ((Resolve-LcVerifiedPid (Join-Path $pidsDir 'gateway.json') 'gateway.py') -le 0) {`,
-    `    $p = Start-Process -FilePath $venvPy -ArgumentList @($gwScript,'--host','127.0.0.1','--port',"$port",'--internal-host','127.0.0.1','--internal-port','${LIVE_CONTROL_SETUP_INTERNAL_GATEWAY_PORT}','--http') -RedirectStandardOutput (Join-Path $dir 'gateway.log') -RedirectStandardError (Join-Path $dir 'gateway.err.log') -WindowStyle Hidden -PassThru`,
-    `    Save-LcPidRecord $pidsDir 'gateway' $p.Id 'gateway.py'`,
-    `  }`,
-    `  if ((Resolve-LcVerifiedPid (Join-Path $pidsDir 'worker.json') 'worker.py') -le 0) {`,
-    `    $p = Start-Process -FilePath $venvPy -ArgumentList @($wkScript,'--host','127.0.0.1','--port','${LIVE_CONTROL_SETUP_WORKER_PORT}','--backend-server-url','http://127.0.0.1:${LIVE_CONTROL_SETUP_BACKEND_PORT}','--gateway-url','http://127.0.0.1:${LIVE_CONTROL_SETUP_INTERNAL_GATEWAY_PORT}','--worker-id','local-cpp') -RedirectStandardOutput (Join-Path $dir 'worker.log') -RedirectStandardError (Join-Path $dir 'worker.err.log') -WindowStyle Hidden -PassThru`,
-    `    Save-LcPidRecord $pidsDir 'worker' $p.Id 'worker.py'`,
-    `  }`,
-    `  Set-State 'verify' 92 'Waiting for /health and registered worker'`,
-    `  $ready = $false`,
-    `  for ($i = 0; $i -lt 60; $i++) {`,
-    `    if (-not (Test-LcAllServicesAlive $pidsDir)) { throw 'One or more managed processes exited during startup' }`,
-    `    if (Test-LcHealthReady (Get-LcHealthRaw $port)) { $ready = $true; break }`,
-    `    Start-Sleep -Seconds 3`,
-    `  }`,
-    `  if (-not $ready) { throw 'Health check timed out or worker unavailable' }`,
-    `  Set-State 'ready' 100 'MiniCPM-o is healthy and ready'`,
-    `} catch {`,
-    `  $msg = [string]$_.Exception.Message`,
-    `  Add-Content -LiteralPath $log -Value $msg -ErrorAction SilentlyContinue`,
-    `  Set-State 'failed' 0 'Setup failed' $msg`,
-    `  exit 1`,
-    `} finally { Exit-LcLock $lockStream $lockPath }`,
-  ].join('\n');
-
-  const bodyB64 = Buffer.from(innerBody, 'utf8').toString('base64');
-
-  return [
-    `$ErrorActionPreference = 'Stop'`,
-    `$dir = ${dirExpr}`,
-    ...WIN_HELPER_LINES,
-    `if (-not (Test-LcManagedDir $dir)) { Write-Output ('${LIVE_CONTROL_SETUP_DEPLOY_MARKER}' + (@{ ok = $false; started = $false; error = 'directory_not_managed'; installDir = $dir; port = ${cfg.port} } | ConvertTo-Json -Compress)); exit 1 }`,
-    `New-Item -ItemType Directory -Force -Path $dir | Out-Null`,
-    `$lockPath = Join-Path $dir '.lock'`,
-    `$lockStream = Enter-LcLock $lockPath`,
-    `if (-not $lockStream) { Write-Output ('${LIVE_CONTROL_SETUP_DEPLOY_MARKER}' + (@{ ok = $true; started = $false; alreadyRunning = $true; lockBusy = $true; installDir = $dir; port = ${cfg.port} } | ConvertTo-Json -Compress)); exit 0 }`,
-    `try {`,
-    `  $pidsDir = Join-Path $dir 'pids'`,
-    `  $deployPidFile = Join-Path $pidsDir 'deploy.json'`,
-    `  $existingPid = Resolve-LcVerifiedPid $deployPidFile 'deploy.ps1'`,
-    `  if ($existingPid -gt 0) { Write-Output ('${LIVE_CONTROL_SETUP_DEPLOY_MARKER}' + (@{ ok = $true; started = $false; alreadyRunning = $true; pid = $existingPid; installDir = $dir; port = ${cfg.port} } | ConvertTo-Json -Compress)); exit 0 }`,
-    `  $markerObj = [ordered]@{ managedBy = '${LIVE_CONTROL_SETUP_MANAGED_BY}'; installDir = $dir; createdAt = (Get-Date).ToUniversalTime().ToString('o') }`,
-    `  $markerObj | ConvertTo-Json -Compress | Set-Content -Encoding UTF8 -LiteralPath (Join-Path $dir '${LIVE_CONTROL_SETUP_MANAGED_MARKER}')`,
-    `  $cfgObj = [ordered]@{ managedBy = '${LIVE_CONTROL_SETUP_MANAGED_BY}'; installDir = $dir; port = ${cfg.port}; quant = '${cfg.quant}'; mirror = '${cfg.mirror}'; updatedAt = (Get-Date).ToUniversalTime().ToString('o') }`,
-    `  $cfgObj | ConvertTo-Json -Compress | Set-Content -Encoding UTF8 -LiteralPath (Join-Path $dir '${LIVE_CONTROL_SETUP_CONFIG_FILE}')`,
-    `  $scriptPath = Join-Path $dir 'deploy.ps1'`,
-    `  [System.IO.File]::WriteAllText($scriptPath, [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${bodyB64}')), [System.Text.UTF8Encoding]::new($false))`,
-    `  $statePath = Join-Path $dir 'setup-state.json'`,
-    `  ([ordered]@{ phase = 'preflight'; percent = 2; message = 'Launching detached installer'; updatedAt = (Get-Date).ToUniversalTime().ToString('o'); port = ${cfg.port}; quant = '${cfg.quant}'; mirror = '${cfg.mirror}'; installDir = $dir; error = $null } | ConvertTo-Json -Compress) | Set-Content -Encoding UTF8 -LiteralPath $statePath`,
-    `  $proc = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',$scriptPath,'-InstallDir',$dir) -WindowStyle Hidden -PassThru`,
-    `  Save-LcPidRecord $pidsDir 'deploy' $proc.Id 'deploy.ps1'`,
-    `  Write-Output ('${LIVE_CONTROL_SETUP_DEPLOY_MARKER}' + (@{ ok = $true; started = $true; pid = $proc.Id; installDir = $dir; port = ${cfg.port}; mirror = '${cfg.mirror}'; quant = '${cfg.quant}' } | ConvertTo-Json -Compress))`,
-    `} finally { Exit-LcLock $lockStream $lockPath }`,
-  ].join('\n');
-}
-
-/**
- * Generates an idempotent, resumable, background-detached deploy script that
- * tracks progress in `<installDir>/setup-state.json` and `<installDir>/setup.log`.
- */
 export function buildMiniCpmDeployScript(opts: {
   os?: string | null;
   mirror?: LiveControlSetupMirror;
   quant?: LiveControlSetupQuant;
   installDir?: string;
   port?: number;
+  waitSeconds?: number;
 } = {}): string {
-  const cfg = normalizeValidatedOptions(opts);
-  if (cfg.os === 'win32') {
-    return buildWinDeployScript(cfg);
-  }
-
-  const repoId = cfg.mirror === 'modelscope' ? MODELSCOPE_REPO_ID : HUGGINGFACE_REPO_ID;
-  const dirExpr = posixExpandDirExpr(cfg.installDir);
-  const cmakeBackendFlag = cfg.os === 'darwin' ? '-DGGML_METAL=ON' : '-DGGML_CUDA=ON';
-  const requiredFilesJson = JSON.stringify(getMiniCpmRequiredModelFiles(cfg.quant));
-  const downloadPkg = cfg.mirror === 'modelscope' ? 'modelscope' : 'huggingface_hub';
-  const downloadSnippet = cfg.mirror === 'modelscope'
-    ? `"$VENV/bin/pip" install -q modelscope >>"$LOG" 2>&1\n  "$VENV/bin/python" - "$MODEL_DIR" <<'__LC_DL_PY__'\nimport json, sys\nfrom modelscope import snapshot_download\nsnapshot_download("${repoId}", local_dir=sys.argv[1], allow_patterns=json.loads('${requiredFilesJson}'))\n__LC_DL_PY__`
-    : `"$VENV/bin/pip" install -q huggingface_hub >>"$LOG" 2>&1\n  "$VENV/bin/python" - "$MODEL_DIR" <<'__LC_DL_PY__'\nimport json, sys\nfrom huggingface_hub import snapshot_download\nsnapshot_download("${repoId}", local_dir=sys.argv[1], allow_patterns=json.loads('${requiredFilesJson}'))\n__LC_DL_PY__`;
-
-  return [
-    'set -eu',
-    `LC_DIR=${dirExpr}`,
-    `LC_PORT=${cfg.port}`,
-    `LC_QUANT="${cfg.quant}"`,
-    `LC_MIRROR="${cfg.mirror}"`,
-    ...POSIX_HELPER_LINES,
-    'if ! lc_check_managed; then',
-    `  printf '%s{"ok":false,"started":false,"error":"directory_not_managed","installDir":"%s","port":%s}\\n' '${LIVE_CONTROL_SETUP_DEPLOY_MARKER}' "$LC_DIR" "$LC_PORT"`,
-    '  exit 1',
-    'fi',
-    'mkdir -p "$LC_DIR"',
-    'LC_LOCK="$LC_DIR/.lock"',
-    'if ! mkdir "$LC_LOCK" 2>/dev/null; then',
-    `  printf '%s{"ok":true,"started":false,"alreadyRunning":true,"lockBusy":true,"installDir":"%s","port":%s}\\n' '${LIVE_CONTROL_SETUP_DEPLOY_MARKER}' "$LC_DIR" "$LC_PORT"`,
-    '  exit 0',
-    'fi',
-    'trap \'rm -rf "$LC_LOCK"\' EXIT',
-    'EXISTING_PID=$(lc_verify_pid_file "$LC_DIR/pids/deploy.json" "deploy.sh" 2>/dev/null || true)',
-    'if [ -n "$EXISTING_PID" ]; then',
-    `  printf '%s{"ok":true,"started":false,"alreadyRunning":true,"pid":%s,"installDir":"%s","port":%s}\\n' '${LIVE_CONTROL_SETUP_DEPLOY_MARKER}' "$EXISTING_PID" "$LC_DIR" "$LC_PORT"`,
-    '  exit 0',
-    'fi',
-    `python3 - "$LC_DIR" "$LC_PORT" "$LC_QUANT" "$LC_MIRROR" <<'__LC_META_PY__'`,
-    'import datetime, json, os, sys',
-    'd, port, quant, mirror = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]',
-    'now = datetime.datetime.now(datetime.timezone.utc).isoformat()',
-    'for fn, obj in [',
-    `    ("${LIVE_CONTROL_SETUP_MANAGED_MARKER}", {"managedBy": "${LIVE_CONTROL_SETUP_MANAGED_BY}", "installDir": d, "createdAt": now}),`,
-    `    ("${LIVE_CONTROL_SETUP_CONFIG_FILE}", {"managedBy": "${LIVE_CONTROL_SETUP_MANAGED_BY}", "installDir": d, "port": port, "quant": quant, "mirror": mirror, "updatedAt": now}),`,
-    ']:',
-    '    p = os.path.join(d, fn)',
-    '    t = p + ".tmp"',
-    '    open(t, "w", encoding="utf-8").write(json.dumps(obj))',
-    '    os.replace(t, p)',
-    '__LC_META_PY__',
-    'LC_SCRIPT="$LC_DIR/deploy.sh"',
-    'LC_LOG="$LC_DIR/setup.log"',
-    'cat >"$LC_SCRIPT" <<\'__IMCODES_SETUP_EOF__\'',
-    '#!/usr/bin/env bash',
-    'set -euo pipefail',
-    `LC_DIR=${dirExpr}`,
-    `LC_PORT=${cfg.port}`,
-    `LC_INTERNAL_PORT=${LIVE_CONTROL_SETUP_INTERNAL_GATEWAY_PORT}`,
-    `LC_WORKER_PORT=${LIVE_CONTROL_SETUP_WORKER_PORT}`,
-    `LC_BACKEND_PORT=${LIVE_CONTROL_SETUP_BACKEND_PORT}`,
-    `LC_QUANT="${cfg.quant}"`,
-    `LC_MIRROR="${cfg.mirror}"`,
-    `LC_MODEL_FILE="${LIVE_CONTROL_SETUP_QUANT_INFO[cfg.quant].fileName}"`,
-    'LOG="$LC_DIR/setup.log"',
-    ...POSIX_HELPER_LINES,
-    'LC_DEPLOY_LOCK="$LC_DIR/.deploy.lock"',
-    'if ! mkdir "$LC_DEPLOY_LOCK" 2>/dev/null; then exit 0; fi',
-    'write_state() {',
-    '  local phase="$1" pct="$2" msg="$3" err="${4:-}"',
-    '  LC_P="$phase" LC_PCT="$pct" LC_M="$msg" LC_E="$err" LC_DIR="$LC_DIR" LC_PORT="$LC_PORT" LC_QUANT="$LC_QUANT" LC_MIRROR="$LC_MIRROR" python3 -c \'import datetime, json, os; obj={"phase":os.environ["LC_P"],"percent":int(os.environ["LC_PCT"]),"message":os.environ["LC_M"],"updatedAt":datetime.datetime.now(datetime.timezone.utc).isoformat(),"pid":os.getpid(),"error":os.environ.get("LC_E") or None,"port":int(os.environ["LC_PORT"]),"quant":os.environ["LC_QUANT"],"mirror":os.environ["LC_MIRROR"],"installDir":os.environ["LC_DIR"]}; tmp=os.path.join(os.environ["LC_DIR"],"setup-state.json.tmp"); open(tmp,"w",encoding="utf-8").write(json.dumps(obj)); os.replace(tmp,os.path.join(os.environ["LC_DIR"],"setup-state.json"))\'',
-    '}',
-    'cleanup() {',
-    '  local rc=$?',
-    '  rm -rf "$LC_DEPLOY_LOCK"',
-    '  if [ "$rc" -ne 0 ]; then write_state "failed" 0 "Setup failed (exit $rc)" "exit_$rc"; fi',
-    '}',
-    'trap cleanup EXIT',
-    'if ! lc_check_managed; then echo "directory_not_managed" >>"$LOG"; exit 1; fi',
-    'write_state "preflight" 5 "Checking hardware and tools"',
-    'command -v git >/dev/null || { echo "git is required" >>"$LOG"; exit 1; }',
-    'command -v cmake >/dev/null || { echo "cmake is required" >>"$LOG"; exit 1; }',
-    'command -v python3 >/dev/null || { echo "python3 is required" >>"$LOG"; exit 1; }',
-    'command -v curl >/dev/null || { echo "curl is required" >>"$LOG"; exit 1; }',
-    'write_state "dependencies" 15 "Preparing isolated Python virtual environment"',
-    'VENV="$LC_DIR/.venv"',
-    'if [ ! -x "$VENV/bin/python" ]; then python3 -m venv "$VENV" >>"$LOG" 2>&1; fi',
-    'write_state "clone" 25 "Cloning MiniCPM-o repositories"',
-    `if [ ! -d "$LC_DIR/llama.cpp-omni/.git" ]; then git clone --depth 1 "${LLAMA_OMNI_REPO_URL}" "$LC_DIR/llama.cpp-omni" >>"$LOG" 2>&1; fi`,
-    `if [ ! -d "$LC_DIR/MiniCPM-o-Demo/.git" ]; then git clone --depth 1 "${MINICPM_DEMO_REPO_URL}" "$LC_DIR/MiniCPM-o-Demo" >>"$LOG" 2>&1; fi`,
-    'write_state "build" 40 "Building llama-omni-server"',
-    'OMNI_BIN="$LC_DIR/llama.cpp-omni/build/bin/llama-omni-server"',
-    'if [ ! -x "$OMNI_BIN" ]; then',
-    `  cmake -S "$LC_DIR/llama.cpp-omni" -B "$LC_DIR/llama.cpp-omni/build" ${cmakeBackendFlag} -DCMAKE_BUILD_TYPE=Release >>"$LOG" 2>&1`,
-    '  JOBS=$(command -v nproc >/dev/null && nproc || sysctl -n hw.ncpu 2>/dev/null || echo 4)',
-    '  cmake --build "$LC_DIR/llama.cpp-omni/build" --target llama-omni-server -j "$JOBS" >>"$LOG" 2>&1',
-    'fi',
-    '[ -x "$OMNI_BIN" ] || { echo "llama-omni-server binary missing" >>"$LOG"; exit 1; }',
-    `write_state "download" 60 "Downloading model weights ($LC_MIRROR / ${downloadPkg})"`,
-    'MODEL_DIR="$LC_DIR/models/MiniCPM-o-5_5-gguf"',
-    'mkdir -p "$MODEL_DIR"',
-    'if ! lc_required_files_ok "$MODEL_DIR" "$LC_QUANT" 2>/dev/null; then',
-    `  ${downloadSnippet}`,
-    '  lc_required_files_ok "$MODEL_DIR" "$LC_QUANT" >>"$LOG" 2>&1',
-    'fi',
-    'if [ -f "$LC_DIR/MiniCPM-o-Demo/cpp/requirements.txt" ]; then "$VENV/bin/pip" install -q -r "$LC_DIR/MiniCPM-o-Demo/cpp/requirements.txt" >>"$LOG" 2>&1; fi',
-    'write_state "start" 82 "Starting MiniCPM-o services"',
-    'if lc_all_services_alive && lc_health_ready "$LC_PORT"; then',
-    '  write_state "ready" 100 "MiniCPM-o is already healthy and ready"',
-    '  trap \'rm -rf "$LC_DEPLOY_LOCK"\' EXIT',
-    '  exit 0',
-    'fi',
-    'mkdir -p "$LC_DIR/pids"',
-    'export OMNI_HOST=127.0.0.1 LLAMA_MOE_CACHE=1',
-    'MODEL_PATH="$MODEL_DIR/$LC_MODEL_FILE"',
-    '[ -f "$MODEL_PATH" ] || { echo "main model missing: $MODEL_PATH" >>"$LOG"; exit 1; }',
-    '[ -f "$LC_DIR/MiniCPM-o-Demo/cpp/gateway.py" ] || { echo "gateway.py missing" >>"$LOG"; exit 1; }',
-    '[ -f "$LC_DIR/MiniCPM-o-Demo/cpp/worker.py" ] || { echo "worker.py missing" >>"$LOG"; exit 1; }',
-    'if [ -z "$(lc_verify_pid_file "$LC_DIR/pids/llama.json" "llama-omni-server" 2>/dev/null || true)" ]; then',
-    '  nohup "$OMNI_BIN" -m "$MODEL_PATH" -ngl 99 -c 16384 -b 2048 -ub 512 -t 4 --host 127.0.0.1 --port "$LC_BACKEND_PORT" >>"$LC_DIR/llama.log" 2>&1 </dev/null &',
-    '  lc_record_pid llama $! "llama-omni-server"',
-    'fi',
-    'if [ -z "$(lc_verify_pid_file "$LC_DIR/pids/gateway.json" "gateway.py" 2>/dev/null || true)" ]; then',
-    '  nohup "$VENV/bin/python" "$LC_DIR/MiniCPM-o-Demo/cpp/gateway.py" --host 127.0.0.1 --port "$LC_PORT" --internal-host 127.0.0.1 --internal-port "$LC_INTERNAL_PORT" --http >>"$LC_DIR/gateway.log" 2>&1 </dev/null &',
-    '  lc_record_pid gateway $! "gateway.py"',
-    'fi',
-    'if [ -z "$(lc_verify_pid_file "$LC_DIR/pids/worker.json" "worker.py" 2>/dev/null || true)" ]; then',
-    '  nohup "$VENV/bin/python" "$LC_DIR/MiniCPM-o-Demo/cpp/worker.py" --host 127.0.0.1 --port "$LC_WORKER_PORT" --backend-server-url "http://127.0.0.1:$LC_BACKEND_PORT" --gateway-url "http://127.0.0.1:$LC_INTERNAL_PORT" --worker-id local-cpp >>"$LC_DIR/worker.log" 2>&1 </dev/null &',
-    '  lc_record_pid worker $! "worker.py"',
-    'fi',
-    'write_state "verify" 92 "Waiting for /health and registered worker"',
-    'for i in $(seq 1 60); do',
-    '  if ! lc_all_services_alive; then',
-    '    write_state "failed" 92 "Managed service exited during startup" "process_exited"',
-    '    trap \'rm -rf "$LC_DEPLOY_LOCK"\' EXIT',
-    '    exit 1',
-    '  fi',
-    '  if lc_health_ready "$LC_PORT"; then',
-    '    write_state "ready" 100 "MiniCPM-o is healthy and ready"',
-    '    trap \'rm -rf "$LC_DEPLOY_LOCK"\' EXIT',
-    '    exit 0',
-    '  fi',
-    '  sleep 3',
-    'done',
-    'write_state "failed" 92 "Health check timed out or worker unavailable" "health_timeout"',
-    'trap \'rm -rf "$LC_DEPLOY_LOCK"\' EXIT',
-    'exit 1',
-    '__IMCODES_SETUP_EOF__',
-    'chmod +x "$LC_SCRIPT"',
-    `LC_PORT=${cfg.port} LC_DIR="$LC_DIR" python3 -c 'import datetime,json,os; open(os.path.join(os.environ["LC_DIR"],"setup-state.json"),"w",encoding="utf-8").write(json.dumps({"phase":"preflight","percent":2,"message":"Launching detached installer","updatedAt":datetime.datetime.now(datetime.timezone.utc).isoformat(),"port":int(os.environ["LC_PORT"]),"quant":"${cfg.quant}","mirror":"${cfg.mirror}","installDir":os.environ["LC_DIR"]}))'`,
-    'nohup bash "$LC_SCRIPT" >>"$LC_LOG" 2>&1 </dev/null &',
-    'LC_NEW_PID=$!',
-    'lc_record_pid deploy "$LC_NEW_PID" "deploy.sh"',
-    `printf '%s{"ok":true,"started":true,"pid":%s,"installDir":"%s","port":%s,"mirror":"${cfg.mirror}","quant":"${cfg.quant}"}\\n' '${LIVE_CONTROL_SETUP_DEPLOY_MARKER}' "$LC_NEW_PID" "$LC_DIR" "$LC_PORT"`,
-  ].join('\n');
+  const cfg = buildTemplateConfig(opts);
+  return cfg.os === 'win32' ? buildWinDeployTemplate(cfg) : buildPosixDeployTemplate(cfg);
 }
 
-function buildWinControlScript(cfg: ReturnType<typeof normalizeValidatedOptions>, action: LiveControlSetupAction): string {
-  const dirExpr = psExpandDirExpr(cfg.installDir);
-  return [
-    `$ErrorActionPreference = 'Stop'`,
-    `$dir = ${dirExpr}`,
-    `$pidsDir = Join-Path $dir 'pids'`,
-    `$port = ${cfg.port}`,
-    `$action = '${action}'`,
-    `$quant = '${cfg.quant}'`,
-    ...WIN_HELPER_LINES,
-    `$cfgPath = Join-Path $dir '${LIVE_CONTROL_SETUP_CONFIG_FILE}'`,
-    `if (Test-Path -LiteralPath $cfgPath) { try { $c = Get-Content -Raw -LiteralPath $cfgPath | ConvertFrom-Json; if ($c.quant -eq 'Q4_K_M' -or $c.quant -eq 'Q8_0') { $quant = [string]$c.quant } } catch {} }`,
-    `if ($action -eq 'status') {`,
-    `  $h = Get-LcHealthRaw $port`,
-    `  Write-Output ('${LIVE_CONTROL_SETUP_CONTROL_MARKER}' + (@{ ok = $true; action = $action; port = $port; installDir = $dir; quant = $quant; healthRaw = $h } | ConvertTo-Json -Compress))`,
-    `  exit 0`,
-    `}`,
-    `if (-not (Test-LcManagedDir $dir)) { Write-Output ('${LIVE_CONTROL_SETUP_CONTROL_MARKER}' + (@{ ok = $false; action = $action; port = $port; installDir = $dir; error = 'directory_not_managed'; healthRaw = '' } | ConvertTo-Json -Compress)); exit 1 }`,
-    `New-Item -ItemType Directory -Force -Path $dir | Out-Null`,
-    `$lockPath = Join-Path $dir '.lock'`,
-    `$lockStream = Enter-LcLock $lockPath`,
-    `if (-not $lockStream) { Write-Output ('${LIVE_CONTROL_SETUP_CONTROL_MARKER}' + (@{ ok = $false; action = $action; port = $port; installDir = $dir; error = 'lock_busy'; healthRaw = '' } | ConvertTo-Json -Compress)); exit 1 }`,
-    `$errMsg = $null`,
-    `try {`,
-    `  if ($action -eq 'stop' -or $action -eq 'restart') {`,
-    `    Stop-LcPidFile (Join-Path $pidsDir 'worker.json') 'worker.py'`,
-    `    Stop-LcPidFile (Join-Path $pidsDir 'gateway.json') 'gateway.py'`,
-    `    Stop-LcPidFile (Join-Path $pidsDir 'llama.json') 'llama-omni-server'`,
-    `  }`,
-    `  if ($action -eq 'restart') { Start-Sleep -Seconds 1 }`,
-    `  if ($action -eq 'start' -or $action -eq 'restart') {`,
-    `    if ((Test-LcAllServicesAlive $pidsDir) -and (Test-LcHealthReady (Get-LcHealthRaw $port))) {`,
-    `    } else {`,
-    `      $omniBin = Find-LcOmniBinary $dir`,
-    `      $venvPy = Join-Path $dir '.venv\\Scripts\\python.exe'`,
-    `      $gwScript = Join-Path $dir 'MiniCPM-o-Demo\\cpp\\gateway.py'`,
-    `      $wkScript = Join-Path $dir 'MiniCPM-o-Demo\\cpp\\worker.py'`,
-    `      $modelDir = Join-Path $dir 'models\\MiniCPM-o-5_5-gguf'`,
-    `      if (-not $omniBin -or -not (Test-Path -LiteralPath $venvPy) -or -not (Test-Path -LiteralPath $gwScript) -or -not (Test-Path -LiteralPath $wkScript)) { throw 'missing_binaries' }`,
-    `      if (-not (Test-LcRequiredFiles $modelDir $quant)) { throw 'missing_model_assets' }`,
-    `      $mainModel = Join-Path $modelDir ((Get-LcRequiredFiles $quant)[0])`,
-    `      New-Item -ItemType Directory -Force -Path $pidsDir | Out-Null`,
-    `      if ((Resolve-LcVerifiedPid (Join-Path $pidsDir 'llama.json') 'llama-omni-server') -le 0) {`,
-    `        $p = Start-Process -FilePath $omniBin -ArgumentList @('-m',$mainModel,'-ngl','99','-c','16384','-b','2048','-ub','512','-t','4','--host','127.0.0.1','--port','${LIVE_CONTROL_SETUP_BACKEND_PORT}') -RedirectStandardOutput (Join-Path $dir 'llama.log') -RedirectStandardError (Join-Path $dir 'llama.err.log') -WindowStyle Hidden -PassThru`,
-    `        Save-LcPidRecord $pidsDir 'llama' $p.Id 'llama-omni-server'`,
-    `      }`,
-    `      if ((Resolve-LcVerifiedPid (Join-Path $pidsDir 'gateway.json') 'gateway.py') -le 0) {`,
-    `        $p = Start-Process -FilePath $venvPy -ArgumentList @($gwScript,'--host','127.0.0.1','--port',"$port",'--internal-host','127.0.0.1','--internal-port','${LIVE_CONTROL_SETUP_INTERNAL_GATEWAY_PORT}','--http') -RedirectStandardOutput (Join-Path $dir 'gateway.log') -RedirectStandardError (Join-Path $dir 'gateway.err.log') -WindowStyle Hidden -PassThru`,
-    `        Save-LcPidRecord $pidsDir 'gateway' $p.Id 'gateway.py'`,
-    `      }`,
-    `      if ((Resolve-LcVerifiedPid (Join-Path $pidsDir 'worker.json') 'worker.py') -le 0) {`,
-    `        $p = Start-Process -FilePath $venvPy -ArgumentList @($wkScript,'--host','127.0.0.1','--port','${LIVE_CONTROL_SETUP_WORKER_PORT}','--backend-server-url','http://127.0.0.1:${LIVE_CONTROL_SETUP_BACKEND_PORT}','--gateway-url','http://127.0.0.1:${LIVE_CONTROL_SETUP_INTERNAL_GATEWAY_PORT}','--worker-id','local-cpp') -RedirectStandardOutput (Join-Path $dir 'worker.log') -RedirectStandardError (Join-Path $dir 'worker.err.log') -WindowStyle Hidden -PassThru`,
-    `        Save-LcPidRecord $pidsDir 'worker' $p.Id 'worker.py'`,
-    `      }`,
-    `      $ready = $false`,
-    `      for ($i = 0; $i -lt 30; $i++) {`,
-    `        if (-not (Test-LcAllServicesAlive $pidsDir)) { throw 'process_exited' }`,
-    `        if (Test-LcHealthReady (Get-LcHealthRaw $port)) { $ready = $true; break }`,
-    `        Start-Sleep -Seconds 1`,
-    `      }`,
-    `      if (-not $ready) { throw 'health_failed' }`,
-    `    }`,
-    `  }`,
-    `} catch { $errMsg = [string]$_.Exception.Message } finally { Exit-LcLock $lockStream $lockPath }`,
-    `$healthRaw = Get-LcHealthRaw $port`,
-    `$isOk = ($null -eq $errMsg)`,
-    `Write-Output ('${LIVE_CONTROL_SETUP_CONTROL_MARKER}' + (@{ ok = $isOk; action = $action; port = $port; installDir = $dir; quant = $quant; error = $errMsg; healthRaw = $healthRaw } | ConvertTo-Json -Compress))`,
-    `if (-not $isOk) { exit 1 }`,
-  ].join('\n');
-}
-
-/**
- * Generates a start/stop/restart/status script scoped strictly to a managed `<installDir>`.
- */
 export function buildMiniCpmControlScript(opts: {
   os?: string | null;
   action: LiveControlSetupAction;
   installDir?: string;
   port?: number;
+  detached?: boolean;
+  waitSeconds?: number;
 }): string {
   const actionRes = validateSetupAction(opts.action);
   if (!actionRes.ok) throw new Error(actionRes.error);
-  const cfg = normalizeValidatedOptions(opts);
-  const action = actionRes.action;
-
-  if (cfg.os === 'win32') {
-    return buildWinControlScript(cfg, action);
-  }
-
-  const dirExpr = posixExpandDirExpr(cfg.installDir);
-  return [
-    'set +e',
-    `LC_DIR=${dirExpr}`,
-    `LC_PORT=${cfg.port}`,
-    `LC_ACTION=${action}`,
-    `LC_QUANT="${cfg.quant}"`,
-    'LC_PIDS="$LC_DIR/pids"',
-    ...POSIX_HELPER_LINES,
-    'emit_ctrl() {',
-    '  local ok_flag="$1" err_msg="${2:-}"',
-    '  local hraw',
-    '  hraw=$(curl -fsS --max-time 3 "http://127.0.0.1:$LC_PORT/health" 2>/dev/null || true)',
-    `  LC_OK="$ok_flag" LC_ERR="$err_msg" LC_ACTION="$LC_ACTION" LC_PORT="$LC_PORT" LC_DIR="$LC_DIR" LC_QUANT="$LC_QUANT" LC_HEALTH="$hraw" python3 - <<'__LC_CTRL_PY__'`,
-    'import json, os',
-    'out = {',
-    '    "ok": os.environ["LC_OK"] == "1",',
-    '    "action": os.environ["LC_ACTION"],',
-    '    "port": int(os.environ["LC_PORT"]),',
-    '    "installDir": os.environ["LC_DIR"],',
-    '    "quant": os.environ["LC_QUANT"],',
-    '    "healthRaw": os.environ.get("LC_HEALTH", ""),',
-    '}',
-    'if os.environ.get("LC_ERR"):',
-    '    out["error"] = os.environ["LC_ERR"]',
-    `print("${LIVE_CONTROL_SETUP_CONTROL_MARKER}" + json.dumps(out))`,
-    '__LC_CTRL_PY__',
-    '}',
-    `if [ -f "$LC_DIR/${LIVE_CONTROL_SETUP_CONFIG_FILE}" ]; then`,
-    `  LC_CFG_QUANT=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1],"r",encoding="utf-8")); q=d.get("quant",""); print(q if q in ("Q4_K_M","Q8_0") else "")' "$LC_DIR/${LIVE_CONTROL_SETUP_CONFIG_FILE}" 2>/dev/null || true)`,
-    '  if [ -n "$LC_CFG_QUANT" ]; then LC_QUANT="$LC_CFG_QUANT"; fi',
-    'fi',
-    'if [ "$LC_ACTION" = "status" ]; then emit_ctrl 1 ""; exit 0; fi',
-    'if ! lc_check_managed; then emit_ctrl 0 "directory_not_managed"; exit 1; fi',
-    'mkdir -p "$LC_DIR"',
-    'LC_LOCK="$LC_DIR/.lock"',
-    'if ! mkdir "$LC_LOCK" 2>/dev/null; then emit_ctrl 0 "lock_busy"; exit 1; fi',
-    'trap \'rm -rf "$LC_LOCK"\' EXIT',
-    'stop_managed() {',
-    '  lc_stop_pid_file "$LC_PIDS/worker.json" "worker.py"',
-    '  lc_stop_pid_file "$LC_PIDS/gateway.json" "gateway.py"',
-    '  lc_stop_pid_file "$LC_PIDS/llama.json" "llama-omni-server"',
-    '}',
-    'start_managed() {',
-    '  if lc_all_services_alive && lc_health_ready "$LC_PORT"; then return 0; fi',
-    '  VENV="$LC_DIR/.venv"',
-    '  OMNI_BIN="$LC_DIR/llama.cpp-omni/build/bin/llama-omni-server"',
-    '  GW_SCRIPT="$LC_DIR/MiniCPM-o-Demo/cpp/gateway.py"',
-    '  WK_SCRIPT="$LC_DIR/MiniCPM-o-Demo/cpp/worker.py"',
-    '  MODEL_DIR="$LC_DIR/models/MiniCPM-o-5_5-gguf"',
-    '  if [ ! -x "$OMNI_BIN" ] || [ ! -x "$VENV/bin/python" ] || [ ! -f "$GW_SCRIPT" ] || [ ! -f "$WK_SCRIPT" ]; then',
-    '    echo "missing_binaries"; return 1',
-    '  fi',
-    '  if ! lc_required_files_ok "$MODEL_DIR" "$LC_QUANT" 2>/dev/null; then',
-    '    echo "missing_model_assets"; return 1',
-    '  fi',
-    `  if [ "$LC_QUANT" = "Q8_0" ]; then MODEL_FILE="${LIVE_CONTROL_SETUP_QUANT_INFO.Q8_0.fileName}"; else MODEL_FILE="${LIVE_CONTROL_SETUP_QUANT_INFO.Q4_K_M.fileName}"; fi`,
-    '  MODEL_PATH="$MODEL_DIR/$MODEL_FILE"',
-    '  mkdir -p "$LC_PIDS"',
-    '  if [ -z "$(lc_verify_pid_file "$LC_PIDS/llama.json" "llama-omni-server" 2>/dev/null || true)" ]; then',
-    `    nohup "$OMNI_BIN" -m "$MODEL_PATH" -ngl 99 -c 16384 -b 2048 -ub 512 -t 4 --host 127.0.0.1 --port ${LIVE_CONTROL_SETUP_BACKEND_PORT} >>"$LC_DIR/llama.log" 2>&1 </dev/null &`,
-    '    lc_record_pid llama $! "llama-omni-server"',
-    '  fi',
-    '  if [ -z "$(lc_verify_pid_file "$LC_PIDS/gateway.json" "gateway.py" 2>/dev/null || true)" ]; then',
-    `    nohup "$VENV/bin/python" "$GW_SCRIPT" --host 127.0.0.1 --port "$LC_PORT" --internal-host 127.0.0.1 --internal-port ${LIVE_CONTROL_SETUP_INTERNAL_GATEWAY_PORT} --http >>"$LC_DIR/gateway.log" 2>&1 </dev/null &`,
-    '    lc_record_pid gateway $! "gateway.py"',
-    '  fi',
-    '  if [ -z "$(lc_verify_pid_file "$LC_PIDS/worker.json" "worker.py" 2>/dev/null || true)" ]; then',
-    `    nohup "$VENV/bin/python" "$WK_SCRIPT" --host 127.0.0.1 --port ${LIVE_CONTROL_SETUP_WORKER_PORT} --backend-server-url "http://127.0.0.1:${LIVE_CONTROL_SETUP_BACKEND_PORT}" --gateway-url "http://127.0.0.1:${LIVE_CONTROL_SETUP_INTERNAL_GATEWAY_PORT}" --worker-id local-cpp >>"$LC_DIR/worker.log" 2>&1 </dev/null &`,
-    '    lc_record_pid worker $! "worker.py"',
-    '  fi',
-    '  for i in $(seq 1 30); do',
-    '    if ! lc_all_services_alive; then echo "process_exited"; return 1; fi',
-    '    if lc_health_ready "$LC_PORT"; then return 0; fi',
-    '    sleep 1',
-    '  done',
-    '  echo "health_failed"; return 1',
-    '}',
-    'if [ "$LC_ACTION" = "stop" ]; then stop_managed; emit_ctrl 1 ""; exit 0; fi',
-    'if [ "$LC_ACTION" = "restart" ]; then stop_managed; sleep 1; fi',
-    'LC_START_ERR=$(start_managed)',
-    'if [ $? -ne 0 ]; then emit_ctrl 0 "${LC_START_ERR:-start_failed}"; exit 1; fi',
-    'emit_ctrl 1 ""',
-  ].join('\n');
+  const cfg = buildTemplateConfig({ ...opts, action: actionRes.action });
+  return cfg.os === 'win32' ? buildWinControlTemplate(cfg) : buildPosixControlTemplate(cfg);
 }
 
-/**
- * Generates a single-line copyable CLI command for manual or non-exec machines.
- */
 export function buildMiniCpmOneLineCommand(opts: {
   os?: string | null;
   mirror?: LiveControlSetupMirror;
@@ -1072,7 +417,7 @@ export function buildMiniCpmOneLineCommand(opts: {
   installDir?: string;
   port?: number;
 } = {}): string {
-  const cfg = normalizeValidatedOptions(opts);
+  const cfg = buildTemplateConfig(opts);
   const quote = (val: string) => (cfg.os === 'win32' ? `"${val}"` : `'${val}'`);
   return [
     'imcodes live-control setup-minicpm',
@@ -1197,6 +542,9 @@ export function parseMiniCpmControlOutput(stdout: string): {
   port: number;
   installDir: string;
   quant?: string;
+  pending?: boolean;
+  started?: boolean;
+  pid?: number | null;
   error?: string;
   health: LiveControlSetupHealthInfo;
 } | null {
@@ -1208,6 +556,9 @@ export function parseMiniCpmControlOutput(stdout: string): {
     port: typeof raw.port === 'number' && Number.isFinite(raw.port) ? raw.port : LIVE_CONTROL_P2P_DEFAULT_PORT,
     installDir: typeof raw.installDir === 'string' ? raw.installDir : LIVE_CONTROL_SETUP_DEFAULT_DIR_POSIX,
     ...(typeof raw.quant === 'string' ? { quant: raw.quant } : {}),
+    ...(raw.pending === true ? { pending: true } : {}),
+    ...(raw.started === true ? { started: true } : {}),
+    ...(typeof raw.pid === 'number' && Number.isFinite(raw.pid) ? { pid: raw.pid } : {}),
     ...(typeof raw.error === 'string' && raw.error ? { error: raw.error } : {}),
     health: parseHealthRaw(raw.healthRaw),
   };

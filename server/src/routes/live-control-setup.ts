@@ -338,11 +338,15 @@ export function createLiveControlSetupRoutes(deps: LiveControlSetupRouteDeps) {
     const dirRes = validateSetupInstallDir(body?.installDir, os);
     if (!dirRes.ok) return c.json({ ok: false, error: LIVE_CONTROL_CONFIG_ERRORS.INVALID_REQUEST, message: dirRes.error }, 400);
 
+    // Run start/restart detached so cold model loads never exceed HTTP/remote-exec timeouts.
+    const isLongControl = actionRes.action === 'start' || actionRes.action === 'restart';
     const script = buildMiniCpmControlScript({
       os,
       action: actionRes.action,
       installDir: dirRes.installDir,
       port: portRes.port,
+      detached: isLongControl,
+      waitSeconds: isLongControl ? 180 : 30,
     });
     const exec = await runSetupCommand(c, dispatcher, resolved.auth, resolved.host, script, CONTROL_TIMEOUT_MS, `control:${actionRes.action}`);
     if (!exec.ok) return exec.response;

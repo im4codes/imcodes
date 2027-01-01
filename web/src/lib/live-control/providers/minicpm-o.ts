@@ -234,6 +234,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
   private rollingRetryCount = 0;
   private rollingReconnectCount = 0;
   private rollingRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingRollingRun: (() => void) | null = null;
   private rollKvThreshold = DEFAULT_ROLL_KV_THRESHOLD;
   private rollUnitThreshold = DEFAULT_ROLL_UNIT_THRESHOLD;
   private maxRollingRetries = DEFAULT_MAX_ROLLING_RETRIES;
@@ -302,6 +303,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
       clearTimeout(this.rollingRetryTimer);
       this.rollingRetryTimer = null;
     }
+    this.pendingRollingRun = null;
   }
 
   private clearSpeakingStuckTimer(): void {
@@ -427,9 +429,25 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
   onResume(): void {
     if (this.manuallyDisconnected || !this.connectOpts) return;
     if (this.rollingInFlight && this.rollingRetryTimer !== null) {
+      const pendingRun = this.pendingRollingRun;
       this.clearRollingTimer();
+      if (pendingRun) {
+        pendingRun();
+        return;
+      }
       const myRollSeq = this.rollingSeq;
       if (myRollSeq === this.rollingSeq && !this.manuallyDisconnected && this.connectOpts) {
+        // Release any lingering socket before opening a replacement connection.
+        const oldWs = this.ws;
+        this.wsGeneration += 1;
+        this.ws = null;
+        if (oldWs) {
+          try {
+            oldWs.close();
+          } catch {
+            // Ignore close errors.
+          }
+        }
         void this.openSocket(this.connectOpts, true)
           .then(() => this.finishRollingSuccess(myRollSeq))
           .catch((err) => this.handleRollingFailure(myRollSeq, err));
@@ -681,10 +699,23 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     const delayMs = Math.max(backoffDelayMs, releaseDelayMs);
     const run = () => {
       if (this.manuallyDisconnected || !this.connectOpts || myRollSeq !== this.rollingSeq) return;
+      this.pendingRollingRun = null;
       const attemptPromise = canResetInPlace
-        ? this.tryInPlaceUpstreamReset(this.connectOpts).then((didReset) => (
-            didReset ? undefined : this.openSocket(this.connectOpts!, true)
-          ))
+        ? this.tryInPlaceUpstreamReset(this.connectOpts).then((didReset) => {
+            if (didReset) return undefined;
+            // Fallback to a fresh socket: bump generation and release old channel first.
+            const staleWs = this.ws;
+            this.wsGeneration += 1;
+            this.ws = null;
+            if (staleWs) {
+              try {
+                staleWs.close();
+              } catch {
+                // Ignore close errors.
+              }
+            }
+            return this.openSocket(this.connectOpts!, true);
+          })
         : this.openSocket(this.connectOpts, true);
       void attemptPromise
         .then(() => this.finishRollingSuccess(myRollSeq))
@@ -694,6 +725,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     if (delayMs <= 0) {
       run();
     } else {
+      this.pendingRollingRun = run;
       this.rollingRetryTimer = setTimeout(() => {
         this.rollingRetryTimer = null;
         run();
@@ -1216,7 +1248,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
           this.initResolver = null;
           this.initRejecter = null;
           this.stopUnitClock();
-          if (!isRolling) {
+          if (!isRolling && !this.rollingInFlight) {
             this.events?.onStateChange?.('error', err.message);
           }
           rej(err);
@@ -1242,10 +1274,19 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
             ? String((event as { reason?: unknown }).reason ?? '').trim()
             : '';
           const err = new Error(lastSocketErrorCode || closeReason || 'live_control_ws_closed_before_ready');
-          if (!isRolling) {
+          if (!isRolling && !this.rollingInFlight) {
             this.events?.onStateChange?.('error', err.message);
           }
           rej(err);
+          return;
+        }
+        if (this.rollingInFlight) {
+          const closeReason = (event && typeof event === 'object' && 'reason' in event
+            ? String((event as { reason?: unknown }).reason ?? '').trim()
+            : '') || (lastSocketErrorCode && isNonRecoverableCloseReason(lastSocketErrorCode) ? lastSocketErrorCode : '');
+          if (closeReason && isNonRecoverableCloseReason(closeReason)) {
+            this.abortRollingForFatalError(closeReason);
+          }
           return;
         }
         if (wasConnected && !this.rollingInFlight) {
