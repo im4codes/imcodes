@@ -2,7 +2,7 @@
  * @vitest-environment jsdom
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, waitFor } from '@testing-library/preact';
+import { cleanup, fireEvent, render, waitFor, within } from '@testing-library/preact';
 import { ORG_UNIT_BINDING_TARGET_TYPES, ORG_UNIT_KINDS, type OrgUnitRecord, type OrgUnitTreeSnapshot } from '@shared/org-units.js';
 
 const mockCreate = vi.fn();
@@ -498,5 +498,251 @@ describe('OrgUnitsManagerModal', () => {
     } finally {
       settingsOverlay.remove();
     }
+  });
+
+  it('keeps explicit active session selectable in both pickers when local list is empty and remote fetch omits that server, and omits fake self when activeSessionKey is absent', async () => {
+    const units: OrgUnitRecord[] = [makeUnit('g1', null, ORG_UNIT_KINDS.GROUP, 'Holding Group')];
+    const snapshot: OrgUnitTreeSnapshot = { version: 1, updatedAt: 1000, units, bindings: [] };
+    applyOrgUnitsSnapshot(snapshot, { accountUserId: 'u1' });
+
+    mockFetchChannelSessionOptions.mockResolvedValue({
+      servers: [{ id: 's2', name: 'RemoteTwo', online: true }],
+      sessions: [
+        { serverId: 's2', serverName: 'RemoteTwo', sessionName: 'deck_r2_brain', sessionLabel: 'Remote Two', projectName: 'r2', online: true },
+      ],
+    });
+    // Quick-Collab candidates omit the active host session itself as usual.
+    mockListQuickCollabCandidates.mockResolvedValue({
+      currentSubs: [],
+      sameServer: [],
+      remoteServers: [
+        {
+          serverId: 's2',
+          serverName: 'RemoteTwo',
+          online: true,
+          sessions: [
+            { serverId: 's2', serverName: 'RemoteTwo', sessionKey: 'deck_r2_brain', sessionId: null, kind: 'main', defaultName: 'RemoteTwo:Remote Two', online: true, alreadyAdded: false, projectName: 'r2', sessionLabel: 'Remote Two', subLabel: null, parentSession: null, state: 'idle', agentType: 'codex-sdk' },
+          ],
+        },
+      ],
+    });
+
+    const view = render(
+      <OrgUnitsManagerModal
+        accountUserId="u1"
+        activeServerId="s1"
+        activeSessionKey="deck_chair_brain"
+        serverNamesById={{ s1: 'LocalOne', s2: 'RemoteTwo' }}
+        initialUnitId="g1"
+        knownMainSessions={[]}
+        onClose={() => {}}
+      />,
+    );
+
+    // Wait for remote tab to populate, then verify active self session exists in sameServer tab for HEAD picker.
+    fireEvent.click(view.getByTestId('org-unit-head-picker-trigger'));
+    await waitFor(() => {
+      expect(view.getByTestId('org-unit-head-picker-tab-remoteServers').textContent).toContain('(1)');
+    });
+    fireEvent.click(view.getByTestId('org-unit-head-picker-tab-sameServer'));
+    await waitFor(() => {
+      const selfOpt = view.getByTestId('org-unit-head-picker-option-s1-deck_chair_brain');
+      expect(selfOpt).toBeTruthy();
+      expect(selfOpt.querySelector('.quick-collab-dot')?.className).toContain('is-unknown');
+    });
+    fireEvent.click(view.getByTestId('org-unit-head-picker-close'));
+
+    // Same invariant holds for SESSION binding picker.
+    const typeSelect = view.getByTestId('org-binding-type-select') as HTMLSelectElement;
+    typeSelect.value = ORG_UNIT_BINDING_TARGET_TYPES.SESSION;
+    typeSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    await waitFor(() => {
+      expect(view.getByTestId('org-binding-session-picker-trigger')).toBeTruthy();
+    });
+    fireEvent.click(view.getByTestId('org-binding-session-picker-trigger'));
+    await waitFor(() => {
+      expect(view.getByTestId('org-binding-session-picker-tab-remoteServers').textContent).toContain('(1)');
+    });
+    fireEvent.click(view.getByTestId('org-binding-session-picker-tab-sameServer'));
+    await waitFor(() => {
+      expect(view.getByTestId('org-binding-session-picker-option-s1-deck_chair_brain')).toBeTruthy();
+    });
+    view.unmount();
+
+    // Without activeSessionKey, sameServer tab stays empty (never fabricates a self session from knownMainSessions or remote).
+    const noActiveView = render(
+      <OrgUnitsManagerModal
+        accountUserId="u1"
+        activeServerId="s1"
+        activeSessionKey={null}
+        initialUnitId="g1"
+        knownMainSessions={[]}
+        onClose={() => {}}
+      />,
+    );
+    fireEvent.click(noActiveView.getByTestId('org-unit-head-picker-trigger'));
+    await waitFor(() => {
+      expect(noActiveView.getByTestId('org-unit-head-picker-tab-remoteServers').textContent).toContain('(1)');
+    });
+    expect(noActiveView.getByTestId('org-unit-head-picker-tab-sameServer').textContent).toContain('(0)');
+    expect(noActiveView.queryByTestId('org-unit-head-picker-option-s1-deck_chair_brain')).toBeNull();
+  });
+
+  it('tracks live online/offline transitions over stale remote snapshots in both picker candidates and selected triggers', async () => {
+    const units: OrgUnitRecord[] = [makeUnit('g1', null, ORG_UNIT_KINDS.GROUP, 'Live Group')];
+    const snapshot: OrgUnitTreeSnapshot = { version: 1, updatedAt: 1000, units, bindings: [] };
+    applyOrgUnitsSnapshot(snapshot, { accountUserId: 'u1' });
+
+    mockFetchChannelSessionOptions.mockResolvedValue({
+      servers: [{ id: 's1', name: 'LocalOne', online: true }],
+      sessions: [
+        { serverId: 's1', serverName: 'LocalOne', sessionName: 'deck_chair_brain', sessionLabel: 'Chairman', projectName: 'chair', online: true },
+      ],
+    });
+    mockListQuickCollabCandidates.mockResolvedValue({ currentSubs: [], sameServer: [], remoteServers: [] });
+
+    const renderWithOnline = (online: boolean) => (
+      <OrgUnitsManagerModal
+        accountUserId="u1"
+        activeServerId="s1"
+        activeSessionKey="deck_chair_brain"
+        serverNamesById={{ s1: 'LocalOne' }}
+        initialUnitId="g1"
+        knownMainSessions={[
+          { serverId: 's1', serverName: 'LocalOne', sessionKey: 'deck_chair_brain', label: 'Chairman', project: 'chair', online },
+        ]}
+        onClose={() => {}}
+      />
+    );
+
+    const view = render(renderWithOnline(true));
+
+    // Wait for remote snapshot to load (online=true), then select Chairman as head & binding.
+    fireEvent.click(view.getByTestId('org-unit-head-picker-trigger'));
+    await waitFor(() => {
+      expect(mockFetchChannelSessionOptions).toHaveBeenCalledTimes(1);
+      expect(view.getByTestId('org-unit-head-picker-option-s1-deck_chair_brain').querySelector('.quick-collab-dot')?.getAttribute('title')).toBe('quick_collab.online');
+    });
+    fireEvent.click(view.getByTestId('org-unit-head-picker-option-s1-deck_chair_brain'));
+    await waitFor(() => {
+      expect(view.getByTestId('org-unit-head-picker-trigger').querySelector('.quick-collab-dot')?.getAttribute('title')).toBe('quick_collab.online');
+    });
+
+    const typeSelect = view.getByTestId('org-binding-type-select') as HTMLSelectElement;
+    typeSelect.value = ORG_UNIT_BINDING_TARGET_TYPES.SESSION;
+    typeSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    await waitFor(() => {
+      expect(view.getByTestId('org-binding-session-picker-trigger')).toBeTruthy();
+    });
+    fireEvent.click(view.getByTestId('org-binding-session-picker-trigger'));
+    await waitFor(() => {
+      expect(view.getByTestId('org-binding-session-picker-option-s1-deck_chair_brain')).toBeTruthy();
+    });
+    fireEvent.click(view.getByTestId('org-binding-session-picker-option-s1-deck_chair_brain'));
+    await waitFor(() => {
+      expect(view.getByTestId('org-binding-session-picker-trigger').querySelector('.quick-collab-dot')?.getAttribute('title')).toBe('quick_collab.online');
+    });
+
+    // Live transition: online -> offline MUST win over stale remoteSessions snapshot AND stale picked option cache.
+    view.rerender(renderWithOnline(false));
+    await waitFor(() => {
+      expect(view.getByTestId('org-unit-head-picker-trigger').querySelector('.quick-collab-dot')?.getAttribute('title')).toBe('quick_collab.offline');
+      expect(view.getByTestId('org-binding-session-picker-trigger').querySelector('.quick-collab-dot')?.getAttribute('title')).toBe('quick_collab.offline');
+    });
+    fireEvent.click(view.getByTestId('org-unit-head-picker-trigger'));
+    await waitFor(() => {
+      expect(view.getByTestId('org-unit-head-picker-option-s1-deck_chair_brain').querySelector('.quick-collab-dot')?.getAttribute('title')).toBe('quick_collab.offline');
+    });
+
+    // Reverse transition: offline -> online MUST immediately flip both candidate and triggers back online.
+    view.rerender(renderWithOnline(true));
+    await waitFor(() => {
+      expect(view.getByTestId('org-unit-head-picker-option-s1-deck_chair_brain').querySelector('.quick-collab-dot')?.getAttribute('title')).toBe('quick_collab.online');
+      expect(view.getByTestId('org-unit-head-picker-trigger').querySelector('.quick-collab-dot')?.getAttribute('title')).toBe('quick_collab.online');
+      expect(view.getByTestId('org-binding-session-picker-trigger').querySelector('.quick-collab-dot')?.getAttribute('title')).toBe('quick_collab.online');
+    });
+  });
+
+  it('supports cross-server search + save head session and clearing head session from inside the picker modal', async () => {
+    const units: OrgUnitRecord[] = [
+      makeUnit('g1', null, ORG_UNIT_KINDS.GROUP, 'Global Group'),
+    ];
+    const snapshot: OrgUnitTreeSnapshot = { version: 1, updatedAt: 1000, units, bindings: [] };
+    applyOrgUnitsSnapshot(snapshot, { accountUserId: 'u1' });
+
+    mockFetchChannelSessionOptions.mockResolvedValue({
+      servers: [
+        { id: 'srv_1', name: 'MainBox', online: true },
+        { id: 'srv_2', name: 'TokyoBox', online: true },
+      ],
+      sessions: [
+        { serverId: 'srv_1', serverName: 'MainBox', sessionName: 'deck_chair_brain', sessionLabel: 'Chairman', projectName: 'chair', online: true },
+        { serverId: 'srv_2', serverName: 'TokyoBox', sessionName: 'deck_jp_brain', sessionLabel: 'Tokyo Lead', projectName: 'jp', online: true },
+        { serverId: 'srv_2', serverName: 'TokyoBox', sessionName: 'deck_other_brain', sessionLabel: 'Other', projectName: 'other', online: true },
+      ],
+    });
+    mockUpdate
+      .mockResolvedValueOnce({
+        unit: { ...units[0]!, headServerId: 'srv_2', headSessionKey: 'deck_jp_brain' },
+        snapshot: {
+          ...snapshot,
+          version: 2,
+          units: [{ ...units[0]!, headServerId: 'srv_2', headSessionKey: 'deck_jp_brain' }],
+        },
+      })
+      .mockResolvedValueOnce({
+        unit: { ...units[0]!, headServerId: null, headSessionKey: null },
+        snapshot: { ...snapshot, version: 3, units },
+      });
+
+    const view = render(
+      <OrgUnitsManagerModal
+        accountUserId="u1"
+        activeServerId="srv_1"
+        activeSessionKey="deck_chair_brain"
+        serverNamesById={{ srv_1: 'MainBox', srv_2: 'TokyoBox' }}
+        initialUnitId="g1"
+        knownMainSessions={[
+          { serverId: 'srv_1', serverName: 'MainBox', sessionKey: 'deck_chair_brain', label: 'Chairman', project: 'chair', online: true },
+        ]}
+        onClose={() => {}}
+      />,
+    );
+
+    // Search cross-server session and save as Head Session.
+    fireEvent.click(view.getByTestId('org-unit-head-picker-trigger'));
+    await waitFor(() => {
+      expect(view.getByTestId('org-unit-head-picker-tab-remoteServers')).toBeTruthy();
+    });
+    fireEvent.click(view.getByTestId('org-unit-head-picker-tab-remoteServers'));
+    const searchInput = view.getByTestId('org-unit-head-picker-search-input') as HTMLInputElement;
+    fireEvent.input(searchInput, { target: { value: 'Tokyo Lead' } });
+    await waitFor(() => {
+      expect(view.getByTestId('org-unit-head-picker-option-srv_2-deck_jp_brain')).toBeTruthy();
+      expect(view.queryByTestId('org-unit-head-picker-option-srv_2-deck_other_brain')).toBeNull();
+    });
+    fireEvent.click(view.getByTestId('org-unit-head-picker-option-srv_2-deck_jp_brain'));
+    fireEvent.click(view.getByTestId('org-save-unit-btn'));
+    await waitFor(() => {
+      expect(mockUpdate).toHaveBeenCalledWith('g1', expect.objectContaining({
+        headServerId: 'srv_2',
+        headSessionKey: 'deck_jp_brain',
+      }));
+    });
+
+    // Clear Head Session from INSIDE the picker modal header and save null/null.
+    fireEvent.click(view.getByTestId('org-unit-head-picker-trigger'));
+    const pickerModal = await waitFor(() => view.getByTestId('org-unit-head-picker-modal'));
+    fireEvent.click(within(pickerModal).getByTestId('org-unit-head-picker-clear'));
+    await waitFor(() => {
+      expect(view.queryByTestId('org-unit-head-picker-modal')).toBeNull();
+    });
+    fireEvent.click(view.getByTestId('org-save-unit-btn'));
+    await waitFor(() => {
+      expect(mockUpdate).toHaveBeenCalledWith('g1', expect.objectContaining({
+        headServerId: null,
+        headSessionKey: null,
+      }));
+    });
   });
 });

@@ -74,6 +74,27 @@ function parseSessionBindingKey(raw: string): { serverId: string; sessionName: s
   return { serverId, sessionName };
 }
 
+function mergeSelectedOptionWithLive(
+  picked: WorkPlanSessionOption | null,
+  live: WorkPlanSessionOption | null,
+): WorkPlanSessionOption | null {
+  if (!live) return picked;
+  if (!picked || picked.serverId !== live.serverId || picked.sessionName !== live.sessionName) {
+    return live;
+  }
+  return {
+    ...picked,
+    ...live,
+    serverName: live.serverName && live.serverName !== live.serverId
+      ? live.serverName
+      : (picked.serverName || live.serverName || live.serverId),
+    sessionLabel: live.sessionLabel || picked.sessionLabel || null,
+    projectName: live.projectName || picked.projectName || null,
+    projectDir: live.projectDir || picked.projectDir || null,
+    online: typeof live.online === 'boolean' ? live.online : picked.online,
+  };
+}
+
 function encodeHeadValue(serverId: string | null | undefined, sessionKey: string | null | undefined): string {
   if (!serverId || !sessionKey) return '';
   return `${serverId}\0${sessionKey}`;
@@ -456,6 +477,9 @@ export function OrgUnitsManagerModal({
     return map;
   }, [knownMainSessions, remoteServerNames, serverNamesById]);
 
+  const cleanActiveServer = activeServerId?.trim() || '';
+  const cleanActiveSession = activeSessionKey?.trim() || '';
+
   const availableSessions = useMemo<WorkPlanSessionOption[]>(() => {
     const byKey = new Map<string, WorkPlanSessionOption>();
     const upsert = (opt: WorkPlanSessionOption) => {
@@ -469,15 +493,23 @@ export function OrgUnitsManagerModal({
         });
         return;
       }
+      const nextServerName = opt.serverName && opt.serverName !== opt.serverId
+        ? opt.serverName
+        : (existing.serverName || opt.serverName || effectiveServerNamesById[opt.serverId] || opt.serverId);
       byKey.set(key, {
         ...existing,
-        serverName: opt.serverName || existing.serverName || effectiveServerNamesById[opt.serverId] || opt.serverId,
-        sessionLabel: existing.sessionLabel || opt.sessionLabel || null,
-        projectName: existing.projectName || opt.projectName || null,
-        projectDir: existing.projectDir || opt.projectDir || null,
+        serverName: nextServerName,
+        sessionLabel: opt.sessionLabel || existing.sessionLabel || null,
+        projectName: opt.projectName || existing.projectName || null,
+        projectDir: opt.projectDir || existing.projectDir || null,
         online: typeof opt.online === 'boolean' ? opt.online : existing.online,
       });
     };
+    // Seed from the channel snapshot first, then overlay live knownMainSessions
+    // so fresh online/offline transitions always override stale snapshot values.
+    for (const s of remoteSessions) {
+      upsert(s);
+    }
     for (const s of knownMainSessions) {
       upsert({
         serverId: s.serverId,
@@ -488,43 +520,43 @@ export function OrgUnitsManagerModal({
         online: typeof s.online === 'boolean' ? s.online : null,
       });
     }
-    for (const s of remoteSessions) {
-      upsert(s);
+    // Always keep the explicit active (serverId, sessionKey) pair selectable even when
+    // knownMainSessions has not loaded yet or a partial remote fetch omitted that server.
+    if (cleanActiveServer && cleanActiveSession && !byKey.has(`${cleanActiveServer}\0${cleanActiveSession}`)) {
+      const fallbackActive = resolveSelectedSessionOption(
+        cleanActiveServer,
+        cleanActiveSession,
+        [],
+        effectiveServerNamesById,
+      );
+      if (fallbackActive) upsert(fallbackActive);
     }
     return [...byKey.values()];
-  }, [effectiveServerNamesById, knownMainSessions, remoteSessions]);
+  }, [cleanActiveServer, cleanActiveSession, effectiveServerNamesById, knownMainSessions, remoteSessions]);
 
   const decodedHead = useMemo(() => decodeHeadValue(draftHead), [draftHead]);
   const selectedHeadOption = useMemo<WorkPlanSessionOption | null>(() => {
     if (!decodedHead.headServerId || !decodedHead.headSessionKey) return null;
-    if (
-      pickedHeadOption
-      && pickedHeadOption.serverId === decodedHead.headServerId
-      && pickedHeadOption.sessionName === decodedHead.headSessionKey
-    ) {
-      return pickedHeadOption;
-    }
-    return resolveSelectedSessionOption(
+    const live = resolveSelectedSessionOption(
       decodedHead.headServerId,
       decodedHead.headSessionKey,
       availableSessions,
       effectiveServerNamesById,
     );
+    return mergeSelectedOptionWithLive(pickedHeadOption, live);
   }, [availableSessions, decodedHead.headServerId, decodedHead.headSessionKey, effectiveServerNamesById, pickedHeadOption]);
 
   const selectedBindingOption = useMemo<WorkPlanSessionOption | null>(() => {
     if (bindType !== ORG_UNIT_BINDING_TARGET_TYPES.SESSION || !bindKey.trim()) return null;
-    if (pickedBindingOption && sessionIdentitySessionKey(pickedBindingOption.serverId, pickedBindingOption.sessionName) === bindKey.trim()) {
-      return pickedBindingOption;
-    }
     const parsed = parseSessionBindingKey(bindKey);
     if (!parsed) return null;
-    return resolveSelectedSessionOption(
+    const live = resolveSelectedSessionOption(
       parsed.serverId,
       parsed.sessionName,
       availableSessions,
       effectiveServerNamesById,
     );
+    return mergeSelectedOptionWithLive(pickedBindingOption, live);
   }, [availableSessions, bindKey, bindType, effectiveServerNamesById, pickedBindingOption]);
 
   const formatBindingLabel = (targetType: OrgUnitBindingTargetType, targetKey: string): string => {
@@ -544,8 +576,8 @@ export function OrgUnitsManagerModal({
       : targetKey;
   };
 
-  const effectiveHostServerId = activeServerId?.trim() || knownMainSessions[0]?.serverId || null;
-  const effectiveHostSessionKey = activeSessionKey?.trim() || null;
+  const effectiveHostServerId = cleanActiveServer || knownMainSessions[0]?.serverId || null;
+  const effectiveHostSessionKey = cleanActiveServer && cleanActiveSession ? cleanActiveSession : null;
 
   const activeError = localError || (storeError ? resolveOrgUnitErrorMessage(t, storeError) : '');
 
