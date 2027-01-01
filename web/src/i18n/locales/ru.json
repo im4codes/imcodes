@@ -8669,7 +8669,8 @@
     "live_strip_listening": "Слушаю... говорите в любой момент.",
     "mic_listening": "Слушаю",
     "mic_muted": "Без звука",
-    "mic_speaking": "Говорю"
+    "mic_speaking": "Говорю",
+    "more_actions": "Ещё"
   },
   "mobile_assistant": {
     "title": "Личный ассистент (на устройстве)",

@@ -8669,7 +8669,8 @@
     "live_strip_listening": "Listening... speak naturally anytime.",
     "mic_listening": "Listening",
     "mic_muted": "Muted",
-    "mic_speaking": "Speaking"
+    "mic_speaking": "Speaking",
+    "more_actions": "More controls"
   },
   "mobile_assistant": {
     "title": "Personal Assistant (On-Device)",

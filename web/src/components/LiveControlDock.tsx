@@ -79,6 +79,7 @@ export function LiveControlDock() {
   const state = useLiveControlState();
   const targets = useLiveControlTargets();
   const [logExpanded, setLogExpanded] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const transcriptScrollRef = useRef<HTMLDivElement | null>(null);
   const actionScrollRef = useRef<HTMLDivElement | null>(null);
   const transcriptPinnedRef = useRef(true);
@@ -122,6 +123,12 @@ export function LiveControlDock() {
     if (el) el.scrollTop = el.scrollHeight;
   }, [drawerVisible, state.actionLog.length, lastActionId]);
 
+  useEffect(() => {
+    if (!state.open || logExpanded) {
+      setMobileMenuOpen(false);
+    }
+  }, [state.open, logExpanded]);
+
   if (!state.open) return null;
 
   const connected = state.connectionState === 'connected';
@@ -155,7 +162,7 @@ export function LiveControlDock() {
 
   return (
     <aside
-      class="live-control-dock"
+      class={`live-control-dock${mobileMenuOpen ? ' is-mobile-menu-open' : ''}`}
       data-state={state.connectionState}
       data-view-mode={state.viewMode}
       aria-label={t('live_control.title')}
@@ -167,119 +174,148 @@ export function LiveControlDock() {
           <span class="live-control-status-text">{statusLabel}</span>
         </div>
 
-        <div class="live-control-view-pills" role="tablist" aria-label={t('live_control.view_mode_label')}>
-          {LIVE_CONTROL_VIEW_MODES.map((mode) => (
-            <button
-              key={mode}
-              type="button"
-              role="tab"
-              aria-selected={state.viewMode === mode}
-              class={`live-control-pill${state.viewMode === mode ? ' is-active' : ''}`}
-              onClick={() => handleViewChange(mode)}
-            >
-              {t(`live_control.view_${mode}`)}
-            </button>
-          ))}
-        </div>
-
-        <select
-          class="live-control-target-select"
-          aria-label={t('live_control.target_label')}
-          value={state.focusedTargetId ?? ''}
-          onChange={(e) => {
-            const val = (e.currentTarget as HTMLSelectElement).value;
-            if (val) liveControlSessionHub.switchView('single', val);
-          }}
-        >
-          <option value="">{t('live_control.target_auto')}</option>
-          {targets.map((target) => (
-            <option key={target.id} value={target.id}>
-              {target.selector} {target.selector === '#0' && target.name === '#0' ? t('live_control.this_computer') : target.name}
-            </option>
-          ))}
-        </select>
-
         <div class="live-control-actions">
-          {!connected && !connecting ? (
+          <div class="live-control-secondary-controls" id="live-control-secondary-menu">
+            <div class="live-control-view-pills" role="tablist" aria-label={t('live_control.view_mode_label')}>
+              {LIVE_CONTROL_VIEW_MODES.map((mode) => (
+                <button
+                  key={mode}
+                  type="button"
+                  role="tab"
+                  aria-selected={state.viewMode === mode}
+                  class={`live-control-pill${state.viewMode === mode ? ' is-active' : ''}`}
+                  onClick={() => handleViewChange(mode)}
+                >
+                  {t(`live_control.view_${mode}`)}
+                </button>
+              ))}
+            </div>
+
+            <select
+              class="live-control-target-select"
+              aria-label={t('live_control.target_label')}
+              value={state.focusedTargetId ?? ''}
+              onChange={(e) => {
+                const val = (e.currentTarget as HTMLSelectElement).value;
+                if (val) liveControlSessionHub.switchView('single', val);
+              }}
+            >
+              <option value="">{t('live_control.target_auto')}</option>
+              {targets.map((target) => (
+                <option key={target.id} value={target.id}>
+                  {target.selector} {target.selector === '#0' && target.name === '#0' ? t('live_control.this_computer') : target.name}
+                </option>
+              ))}
+            </select>
+
             <button
               type="button"
-              class="live-control-btn is-primary"
-              onClick={() => { void liveControlSessionHub.connect(); }}
+              class={`live-control-btn${state.headphoneFullDuplex ? ' is-active' : ''}`}
+              aria-pressed={state.headphoneFullDuplex}
+              title={t('live_control.headphone_mode_hint')}
+              onClick={() => liveControlSessionHub.toggleHeadphoneFullDuplex()}
             >
-              {t('live_control.connect')}
+              {t(state.headphoneFullDuplex ? 'live_control.headphone_mode_on' : 'live_control.headphone_mode_off')}
             </button>
-          ) : (
+
+            {state.assistantSpeaking && (
+              <button
+                type="button"
+                class="live-control-btn"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  liveControlSessionHub.interruptSpeech();
+                }}
+              >
+                {t('live_control.interrupt')}
+              </button>
+            )}
+
             <button
               type="button"
               class="live-control-btn"
-              onClick={() => { void liveControlSessionHub.disconnect(); }}
+              aria-expanded={logExpanded}
+              onClick={() => {
+                setMobileMenuOpen(false);
+                setLogExpanded((prev) => !prev);
+              }}
             >
-              {t('live_control.disconnect')}
+              {t('live_control.activity')}
             </button>
-          )}
 
-          <button
-            type="button"
-            class={`live-control-btn${state.muted ? ' is-active' : ''}`}
-            disabled={!connected}
-            aria-pressed={state.muted}
-            onClick={() => liveControlSessionHub.toggleMute()}
-          >
-            {t(state.muted ? 'live_control.unmute' : 'live_control.mute')}
-          </button>
-
-          <button
-            type="button"
-            class={`live-control-btn${state.headphoneFullDuplex ? ' is-active' : ''}`}
-            aria-pressed={state.headphoneFullDuplex}
-            title={t('live_control.headphone_mode_hint')}
-            onClick={() => liveControlSessionHub.toggleHeadphoneFullDuplex()}
-          >
-            {t(state.headphoneFullDuplex ? 'live_control.headphone_mode_on' : 'live_control.headphone_mode_off')}
-          </button>
-
-          {state.assistantSpeaking && (
             <button
               type="button"
               class="live-control-btn"
-              onClick={() => liveControlSessionHub.interruptSpeech()}
+              aria-label={t('live_control.settings_title')}
+              onClick={() => {
+                setMobileMenuOpen(false);
+                liveControlSessionHub.setSettingsOpen(true);
+              }}
             >
-              {t('live_control.interrupt')}
+              {t('live_control.settings_short')}
             </button>
-          )}
+          </div>
 
-          <button
-            type="button"
-            class="live-control-btn is-danger"
-            onClick={() => { void liveControlSessionHub.emergencyStop(); }}
-          >
-            {t('live_control.stop')}
-          </button>
+          <div class="live-control-primary-actions">
+            {!connected && !connecting ? (
+              <button
+                type="button"
+                class="live-control-btn is-primary"
+                onClick={() => { void liveControlSessionHub.connect(); }}
+              >
+                {t('live_control.connect')}
+              </button>
+            ) : (
+              <button
+                type="button"
+                class="live-control-btn"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  void liveControlSessionHub.disconnect();
+                }}
+              >
+                {t('live_control.disconnect')}
+              </button>
+            )}
 
-          <button
-            type="button"
-            class="live-control-btn"
-            aria-expanded={logExpanded}
-            onClick={() => setLogExpanded((prev) => !prev)}
-          >
-            {t('live_control.activity')}
-          </button>
+            <button
+              type="button"
+              class={`live-control-btn${state.muted ? ' is-active' : ''}`}
+              disabled={!connected}
+              aria-pressed={state.muted}
+              onClick={() => liveControlSessionHub.toggleMute()}
+            >
+              {t(state.muted ? 'live_control.unmute' : 'live_control.mute')}
+            </button>
 
-          <button
-            type="button"
-            class="live-control-btn"
-            aria-label={t('live_control.settings_title')}
-            onClick={() => liveControlSessionHub.setSettingsOpen(true)}
-          >
-            {t('live_control.settings_short')}
-          </button>
+            <button
+              type="button"
+              class="live-control-btn is-danger"
+              onClick={() => {
+                setMobileMenuOpen(false);
+                void liveControlSessionHub.emergencyStop();
+              }}
+            >
+              {t('live_control.stop')}
+            </button>
 
-          <button
-            type="button"
-            class="live-control-icon-btn"
-            aria-label={t('window.close')}
-            onClick={() => liveControlSessionHub.closeDock()}
-          >×</button>
+            <button
+              type="button"
+              class={`live-control-icon-btn live-control-mobile-more-btn${mobileMenuOpen ? ' is-active' : ''}`}
+              aria-label={t('live_control.more_actions')}
+              aria-expanded={mobileMenuOpen}
+              aria-controls="live-control-secondary-menu"
+              title={t('live_control.more_actions')}
+              onClick={() => setMobileMenuOpen((prev) => !prev)}
+            >⋯</button>
+
+            <button
+              type="button"
+              class="live-control-icon-btn"
+              aria-label={t('window.close')}
+              onClick={() => liveControlSessionHub.closeDock()}
+            >×</button>
+          </div>
         </div>
       </div>
 

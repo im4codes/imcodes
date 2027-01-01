@@ -674,6 +674,8 @@ describe('Live Control interrupt and emergencyStop safety', () => {
     expect(sysPrompt).toContain('Chinese for Chinese');
     expect(sysPrompt).toContain('English for English');
     expect(sysPrompt).toContain('never read raw internal IDs');
+    expect(sysPrompt).toContain('watch or narrate live screen or video changes');
+    expect(sysPrompt).toContain('without clicking or switching windows unless asked to operate');
 
     ws.emit('message', { data: JSON.stringify({ type: 'session.created' }) });
     await connectPromise;

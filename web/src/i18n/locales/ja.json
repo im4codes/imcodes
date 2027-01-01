@@ -8669,7 +8669,8 @@
     "live_strip_listening": "聞き取り中…いつでも話しかけてください。",
     "mic_listening": "聞き取り中",
     "mic_muted": "ミュート",
-    "mic_speaking": "発話中"
+    "mic_speaking": "発話中",
+    "more_actions": "その他の操作"
   },
   "mobile_assistant": {
     "title": "パーソナルアシスタント（端末機能）",

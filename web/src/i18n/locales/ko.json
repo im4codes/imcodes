@@ -8669,7 +8669,8 @@
     "live_strip_listening": "듣는 중... 언제든 말씀하세요.",
     "mic_listening": "듣는 중",
     "mic_muted": "음소거",
-    "mic_speaking": "말하는 중"
+    "mic_speaking": "말하는 중",
+    "more_actions": "더 보기"
   },
   "mobile_assistant": {
     "title": "개인 어시스턴트 (기기 기능)",

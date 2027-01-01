@@ -8669,7 +8669,8 @@
     "live_strip_listening": "聆聽中，隨時開口即可。",
     "mic_listening": "聆聽中",
     "mic_muted": "已靜音",
-    "mic_speaking": "播報中"
+    "mic_speaking": "播報中",
+    "more_actions": "更多操作"
   },
   "mobile_assistant": {
     "title": "貼身助理（本機能力）",

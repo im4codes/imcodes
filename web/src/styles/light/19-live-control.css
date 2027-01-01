@@ -170,3 +170,17 @@ html[data-theme="light"] .live-control-live-action-pill.is-error {
   border-color: #f87171;
   color: #991b1b;
 }
+
+html[data-theme="light"] .live-control-mobile-more-btn.is-active {
+  background: #e0f2fe;
+  border-color: #0284c7;
+  color: #0369a1;
+}
+
+@media (max-width: 640px) {
+  html[data-theme="light"] .live-control-secondary-controls {
+    background: rgba(255, 255, 255, 0.98);
+    border-color: rgba(15, 23, 42, 0.16);
+    box-shadow: 0 14px 36px rgba(15, 23, 42, 0.18);
+  }
+}

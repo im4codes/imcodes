@@ -8669,7 +8669,8 @@
     "live_strip_listening": "Escuchando... habla cuando quieras.",
     "mic_listening": "Escuchando",
     "mic_muted": "Silenciado",
-    "mic_speaking": "Hablando"
+    "mic_speaking": "Hablando",
+    "more_actions": "Más controles"
   },
   "mobile_assistant": {
     "title": "Asistente personal (en el dispositivo)",

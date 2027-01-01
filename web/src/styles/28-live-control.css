@@ -105,7 +105,32 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.live-control-primary-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   margin-left: auto;
+  flex: 0 0 auto;
+}
+
+.live-control-secondary-controls {
+  display: contents;
+}
+
+.live-control-mobile-more-btn {
+  display: none;
+  align-items: center;
+  justify-content: center;
+}
+
+.live-control-mobile-more-btn.is-active {
+  background: rgba(56, 189, 248, 0.22);
+  border-color: rgba(56, 189, 248, 0.55);
+  color: #e0f2fe;
 }
 
 .live-control-btn {
@@ -587,24 +612,115 @@
 }
 
 @media (max-width: 640px) {
+  .live-control-dock {
+    bottom: calc(10px + env(safe-area-inset-bottom, 0px));
+    padding: 6px 8px;
+    gap: 4px;
+    border-radius: 12px;
+    overflow: visible;
+  }
+  .live-control-dock-row {
+    flex-wrap: nowrap;
+    gap: 4px;
+    min-width: 0;
+  }
+  .live-control-brand {
+    flex: 0 1 auto;
+    min-width: 0;
+    font-size: 12px;
+  }
+  .live-control-brand strong {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .live-control-status-text {
+    display: none;
+  }
+  .live-control-actions {
+    flex-wrap: nowrap;
+    justify-content: flex-end;
+    gap: 4px;
+  }
+  .live-control-primary-actions {
+    gap: 4px;
+  }
+  .live-control-btn {
+    height: 26px;
+    padding: 0 7px;
+    font-size: 11px;
+  }
+  .live-control-icon-btn {
+    width: 26px;
+    height: 26px;
+    font-size: 14px;
+  }
+  .live-control-mobile-more-btn {
+    display: inline-flex;
+  }
+  .live-control-secondary-controls {
+    display: none;
+    position: absolute;
+    right: 0;
+    bottom: calc(100% + 6px);
+    width: min(320px, calc(var(--imcodes-ui-vw, 100vw) - 24px));
+    padding: 10px;
+    border-radius: 12px;
+    background: rgba(15, 23, 42, 0.97);
+    border: 1px solid rgba(148, 163, 184, 0.3);
+    box-shadow: 0 14px 36px rgba(2, 6, 23, 0.55);
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    z-index: 10050;
+  }
+  .live-control-dock.is-mobile-menu-open .live-control-secondary-controls {
+    display: flex;
+  }
+  .live-control-secondary-controls .live-control-view-pills {
+    width: 100%;
+    justify-content: space-between;
+  }
+  .live-control-secondary-controls .live-control-pill {
+    flex: 1 1 0;
+    text-align: center;
+    padding: 4px 6px;
+  }
+  .live-control-secondary-controls .live-control-target-select {
+    flex: 1 1 100%;
+    max-width: 100%;
+  }
   .live-control-drawer {
     grid-template-columns: minmax(0, 1fr);
   }
   .live-control-form-row {
     grid-template-columns: minmax(0, 1fr);
   }
-  .live-control-actions {
-    margin-left: 0;
-  }
   .live-control-live-strip {
-    flex-wrap: wrap;
-    gap: 4px 8px;
+    flex-wrap: nowrap;
+    min-height: 24px;
+    height: 26px;
+    padding: 2px 7px;
+    gap: 6px;
+    font-size: 11px;
+  }
+  .live-control-mic-meter {
+    gap: 4px;
+  }
+  .live-control-mic-track {
+    width: 28px;
+    flex: 0 0 28px;
+  }
+  .live-control-mic-label {
+    display: none;
   }
   .live-control-live-caption {
-    flex: 1 1 140px;
+    flex: 1 1 auto;
+    min-width: 0;
   }
   .live-control-live-action-pill {
-    flex: 1 1 100%;
-    max-width: 100%;
+    flex: 0 1 108px;
+    max-width: 108px;
+    padding: 1px 6px;
+    font-size: 10px;
   }
 }
