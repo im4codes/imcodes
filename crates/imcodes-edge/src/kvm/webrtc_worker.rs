@@ -330,11 +330,13 @@ impl ActiveKvmSession {
         self.mode.lock().unwrap().clone()
     }
 
-    fn control_state_snapshot(&self) -> (String, u64, u64) {
+    fn control_state_snapshot(&self) -> (String, u64, u64, Arc<AtomicBool>) {
+        // Lock order: always acquire `mode` before `control_cancel_flag`.
         let mode = self.mode.lock().unwrap();
         let epoch = self.input_epoch.load(Ordering::Acquire);
         let gen = self.authority_generation.load(Ordering::Acquire);
-        (mode.clone(), epoch, gen)
+        let cancel_flag = Arc::clone(&self.control_cancel_flag.lock().unwrap());
+        (mode.clone(), epoch, gen, cancel_flag)
     }
 
     fn set_control_state(&self, next_mode: String, next_epoch: u64) {
@@ -346,10 +348,6 @@ impl ActiveKvmSession {
         let mut flag_slot = self.control_cancel_flag.lock().unwrap();
         flag_slot.store(true, Ordering::Release);
         *flag_slot = Arc::new(AtomicBool::new(next_cancelled));
-    }
-
-    fn current_control_cancel_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.control_cancel_flag.lock().unwrap())
     }
 
     fn has_unlock_authority(
@@ -481,6 +479,11 @@ impl ActiveKvmSession {
     }
 
     #[cfg(test)]
+    pub(crate) fn test_control_state_snapshot(&self) -> (String, u64, u64, Arc<AtomicBool>) {
+        self.control_state_snapshot()
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_set_control_state(&self, next_mode: &str, next_epoch: u64) {
         self.set_control_state(next_mode.to_string(), next_epoch);
     }
@@ -511,10 +514,13 @@ impl ActiveKvmSession {
     }
 
     async fn shutdown(&self, kvm: &KvmPlugin) {
-        self.control_cancel_flag
-            .lock()
-            .unwrap()
-            .store(true, Ordering::Release);
+        {
+            let _mode = self.mode.lock().unwrap();
+            self.control_cancel_flag
+                .lock()
+                .unwrap()
+                .store(true, Ordering::Release);
+        }
         let _ = self.stop_tx.send_replace(true);
         let tasks = {
             let mut g = self.tasks.lock().await;
@@ -1688,7 +1694,7 @@ async fn handle_data_channel_message(
     }
     let msg_type = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
     let seq = obj.get("sequence").and_then(|v| v.as_u64());
-    let (current_mode, epoch, authority_gen) = sess.control_state_snapshot();
+    let (current_mode, epoch, authority_gen, control_cancel_flag) = sess.control_state_snapshot();
     let msg_epoch = obj.get("inputEpoch").and_then(|v| v.as_u64()).unwrap_or(0);
     let rev = sess.layout_revision.load(Ordering::Acquire);
     let can_control =
@@ -1834,25 +1840,18 @@ async fn handle_data_channel_message(
                         let allow_clipboard = match obj.get("allowClipboard") {
                             Some(Value::Bool(b)) => *b,
                             Some(_) => return,
-                            None => true,
+                            None => false,
                         };
-                        let cancel_flag = sess.current_control_cancel_flag();
-                        if kvm
-                            .hid_controller()
-                            .send_type_text_with_options(
-                                t,
-                                target_os,
-                                allow_clipboard,
-                                Some(Arc::clone(&cancel_flag)),
-                            )
-                            .await
-                            .is_ok()
-                            && !cancel_flag.load(Ordering::Acquire)
-                        {
-                            if let Some(s) = seq {
-                                send_input_ack(sess, s).await;
-                            }
-                        }
+                        dispatch_dc_text_with_flag(
+                            kvm,
+                            sess,
+                            t,
+                            target_os,
+                            allow_clipboard,
+                            control_cancel_flag,
+                            seq,
+                        )
+                        .await;
                     }
                 }
                 _ => {}
@@ -2395,6 +2394,41 @@ fn build_quality_msg(
         "droppedFrames": dropped_frames,
         "rttMs": 0,
     })
+}
+
+async fn dispatch_dc_text_with_flag(
+    kvm: &Arc<KvmPlugin>,
+    sess: &Arc<ActiveKvmSession>,
+    text: &str,
+    target_os: Option<&str>,
+    allow_clipboard: bool,
+    cancel_flag: Arc<AtomicBool>,
+    seq: Option<u64>,
+) {
+    if kvm
+        .hid_controller()
+        .send_type_text_with_options(text, target_os, allow_clipboard, Some(Arc::clone(&cancel_flag)))
+        .await
+        .is_ok()
+        && !cancel_flag.load(Ordering::Acquire)
+    {
+        if let Some(s) = seq {
+            send_input_ack(sess, s).await;
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn test_dispatch_dc_text_with_flag(
+    kvm: &Arc<KvmPlugin>,
+    sess: &Arc<ActiveKvmSession>,
+    text: &str,
+    target_os: Option<&str>,
+    allow_clipboard: bool,
+    cancel_flag: Arc<AtomicBool>,
+    seq: Option<u64>,
+) {
+    dispatch_dc_text_with_flag(kvm, sess, text, target_os, allow_clipboard, cancel_flag, seq).await;
 }
 
 #[cfg(test)]

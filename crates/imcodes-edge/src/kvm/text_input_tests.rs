@@ -401,12 +401,12 @@ async fn websocket_hid_gen_bump_cancels_queued_serial_bridge_call() {
     let rx1 = hid.enqueue_ws_message(
         1,
         1,
-        serde_json::json!({ "event": "type_text", "text": "first" }),
+        serde_json::json!({ "event": "type_text", "text": "first", "allowClipboard": true }),
     );
     let rx2 = hid.enqueue_ws_message(
         1,
         1,
-        serde_json::json!({ "event": "type_text", "text": "second" }),
+        serde_json::json!({ "event": "type_text", "text": "second", "allowClipboard": true }),
     );
     tokio::time::timeout(Duration::from_secs(5), entered_rx)
         .await
@@ -483,7 +483,7 @@ async fn webrtc_datachannel_text_routes_through_bridge_and_cancels_on_mode_epoch
         }
     }
 
-    // 1. Valid DataChannel text routes through ui_bridge set_clipboard + physical Ctrl+V + emits input_ack.
+    // 1. Valid DataChannel text with explicit allowClipboard: true routes through set_clipboard + Ctrl+V + input_ack.
     let (driver, cmds) = RecordingHidDriver::new();
     let mut plugin = KvmPlugin::from_driver(Arc::new(driver));
     plugin.probe_capabilities().await;
@@ -510,6 +510,7 @@ async fn webrtc_datachannel_text_routes_through_bridge_and_cancels_on_mode_epoch
             "kind": "text",
             "text": "你好DC",
             "targetOs": "windows",
+            "allowClipboard": true,
         }),
     )
     .await;
@@ -549,6 +550,7 @@ async fn webrtc_datachannel_text_routes_through_bridge_and_cancels_on_mode_epoch
                 "inputEpoch": 3,
                 "kind": "text",
                 "text": "hold",
+                "allowClipboard": true,
             }),
         )
         .await;
@@ -563,6 +565,66 @@ async fn webrtc_datachannel_text_routes_through_bridge_and_cancels_on_mode_epoch
     assert!(!ops2.lock().unwrap().iter().any(|(op, _)| op == OP_SET_CLIPBOARD));
     assert!(cmds2.lock().unwrap().is_empty());
     assert!(sess2.test_sent_control_msgs().is_empty());
+
+    // 3. Atomic snapshot race: epoch rotates AFTER control_state_snapshot and BEFORE dispatch;
+    //    old message holds epoch 7's flag and must NOT inherit epoch 8's permission.
+    use crate::kvm::webrtc_worker::test_dispatch_dc_text_with_flag;
+    let (driver3, cmds3) = RecordingHidDriver::new();
+    let mut plugin3 = KvmPlugin::from_driver(Arc::new(driver3));
+    plugin3.probe_capabilities().await;
+    let ops3 = Arc::new(StdMutex::new(Vec::new()));
+    plugin3.set_ui_bridge_for_test(Arc::new(UsbUiBridgeClient::from_transport(Arc::new(
+        DcBridgeTransport {
+            entered_tx: StdMutex::new(None),
+            release_rx: StdMutex::new(None),
+            block_text: None,
+            ops: Arc::clone(&ops3),
+        },
+    ))));
+    let kvm3 = Arc::new(plugin3);
+    let sess3 = test_new_kvm_control_session("sess-dc-3", "control", 7);
+    let (mode3, epoch3, _gen3, flag3) = sess3.test_control_state_snapshot();
+    assert_eq!(mode3, "control");
+    assert_eq!(epoch3, 7);
+    sess3.test_set_control_state("control", 8);
+    test_dispatch_dc_text_with_flag(&kvm3, &sess3, "stale", Some("windows"), true, flag3, Some(31)).await;
+    assert!(!ops3.lock().unwrap().iter().any(|(op, _)| op == OP_SET_CLIPBOARD));
+    assert!(cmds3.lock().unwrap().is_empty());
+    assert!(sess3.test_sent_control_msgs().is_empty());
+
+    // 4. Omitted allowClipboard on DataChannel defaults to false (safe version-skew for old clients/servers).
+    let (driver4, cmds4) = RecordingHidDriver::new();
+    let mut plugin4 = KvmPlugin::from_driver(Arc::new(driver4));
+    plugin4.probe_capabilities().await;
+    let ops4 = Arc::new(StdMutex::new(Vec::new()));
+    plugin4.set_ui_bridge_for_test(Arc::new(UsbUiBridgeClient::from_transport(Arc::new(
+        DcBridgeTransport {
+            entered_tx: StdMutex::new(None),
+            release_rx: StdMutex::new(None),
+            block_text: None,
+            ops: Arc::clone(&ops4),
+        },
+    ))));
+    let kvm4 = Arc::new(plugin4);
+    let sess4 = test_new_kvm_control_session("sess-dc-4", "control", 9);
+    test_dispatch_data_channel_json(
+        &kvm4,
+        &sess4,
+        "imcodes-rd-keyboard",
+        &serde_json::json!({
+            "type": "remote_desktop.data.keyboard",
+            "sessionId": "sess-dc-4",
+            "sequence": 41,
+            "inputEpoch": 9,
+            "kind": "text",
+            "text": "legacy-dc",
+            "targetOs": "windows",
+        }),
+    )
+    .await;
+    assert!(!ops4.lock().unwrap().iter().any(|(op, _)| op == OP_SET_CLIPBOARD));
+    assert!(ops4.lock().unwrap().iter().any(|(op, t)| op == OP_TYPE_TEXT && t.as_deref() == Some("legacy-dc")));
+    assert!(cmds4.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -682,6 +744,7 @@ async fn unified_ws_and_direct_type_text_prefer_clipboard_ctrl_v_and_fallback_sa
         "event": "type_text",
         "text": "你好世界🎉",
         "targetOs": "windows",
+        "allowClipboard": true,
     }))
     .await
     .unwrap();
@@ -696,6 +759,37 @@ async fn unified_ws_and_direct_type_text_prefer_clipboard_ctrl_v_and_fallback_sa
             KvmHidCommand::Key { key: "ControlLeft".into(), action: KvmInputAction::Released },
         ]
     );
+
+    // 1b. Legacy WS payload omitting `allowClipboard` (old client or old server stripping field)
+    //     MUST skip clipboard and fall through to ordered OP_TYPE_TEXT.
+    let (omit_driver, omit_cmds) = RecordingHidDriver::new();
+    let omit_hid = KvmHidController::new(Arc::new(omit_driver));
+    let omit_tx = Arc::new(MockBridgeTransport::new(vec![
+        Ok(BridgeResponse::ok_ping_with_caps(
+            "p".into(),
+            "windows",
+            true,
+            false,
+            vec![
+                CAP_UI_TREE.to_string(),
+                CAP_TYPE_TEXT.to_string(),
+                CAP_SET_CLIPBOARD.to_string(),
+            ],
+        )),
+        Ok(BridgeResponse::ok_type_text("t".into(), true)),
+    ]));
+    omit_hid.set_ui_bridge(Some(Arc::new(UsbUiBridgeClient::from_transport(
+        Arc::clone(&omit_tx) as Arc<dyn SerialBridgeTransport>,
+    ))));
+    omit_hid
+        .handle_message(&serde_json::json!({
+            "event": "type_text",
+            "text": "旧端分片",
+        }))
+        .await
+        .unwrap();
+    assert_eq!(omit_tx.ops(), vec!["ping", OP_TYPE_TEXT]);
+    assert!(omit_cmds.lock().unwrap().is_empty());
 
     // 2. Legacy bridge advertising only [ui_tree, type_text] falls through to OP_TYPE_TEXT with zero HID keys.
     let (legacy_driver, legacy_cmds) = RecordingHidDriver::new();

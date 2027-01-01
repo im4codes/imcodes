@@ -949,12 +949,7 @@ fn open_clipboard_with_retry(owner: HWND) -> Result<ClipboardGuard, SetClipboard
     )))
 }
 
-fn set_clipboard_text_with_owner(text: &str, owner: HWND) -> Result<(), SetClipboardError> {
-    // Allocate and populate the payload BEFORE opening or emptying the clipboard so
-    // allocation/lock failures never wipe the user's existing clipboard contents.
-    let mut hmem = allocate_clipboard_utf16_hglobal(text)?;
-    let _clip = open_clipboard_with_retry(owner)?;
-
+fn set_clipboard_hglobal_while_open(mut hmem: OwnedHGlobal) -> Result<(), SetClipboardError> {
     if unsafe { EmptyClipboard() } == FALSE {
         let err = unsafe { GetLastError() };
         return Err(SetClipboardError::Failed(format!(
@@ -975,6 +970,14 @@ fn set_clipboard_text_with_owner(text: &str, owner: HWND) -> Result<(), SetClipb
     Ok(())
 }
 
+fn set_clipboard_text_with_owner(text: &str, owner: HWND) -> Result<(), SetClipboardError> {
+    // Allocate and populate the payload BEFORE opening or emptying the clipboard so
+    // allocation/lock failures never wipe the user's existing clipboard contents.
+    let hmem = allocate_clipboard_utf16_hglobal(text)?;
+    let _clip = open_clipboard_with_retry(owner)?;
+    set_clipboard_hglobal_while_open(hmem)
+}
+
 fn set_clipboard_text_via_win32(text: &str) -> Result<(), SetClipboardError> {
     let owner = MessageWindowGuard::create()?;
     set_clipboard_text_with_owner(text, owner.0)
@@ -988,7 +991,6 @@ mod tests {
     extern "system" {
         fn GetClipboardData(format: DWORD) -> HANDLE;
         fn IsClipboardFormatAvailable(format: DWORD) -> BOOL;
-        fn CountClipboardFormats() -> i32;
         fn EnumClipboardFormats(format: DWORD) -> DWORD;
         fn GetClipboardOwner() -> HWND;
     }
@@ -1013,54 +1015,7 @@ mod tests {
         assert!(!clipboard_formats_are_safe_to_restore(&[0xC123])); // registered HTML/custom
     }
 
-    fn inspect_and_snapshot_plain_text_clipboard() -> Result<Option<Option<String>>, String> {
-        if unsafe { CountClipboardFormats() } == 0 {
-            return Ok(Some(None));
-        }
-        let owner = MessageWindowGuard::create().map_err(|e| format!("{e:?}"))?;
-        let _clip = open_clipboard_with_retry(owner.0).map_err(|e| format!("{e:?}"))?;
-        let mut formats = Vec::new();
-        let mut fmt = 0u32;
-        loop {
-            fmt = unsafe { EnumClipboardFormats(fmt) };
-            if fmt == 0 {
-                break;
-            }
-            formats.push(fmt);
-        }
-        if !clipboard_formats_are_safe_to_restore(&formats) {
-            return Ok(None);
-        }
-        if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) } == FALSE {
-            return Ok(Some(None));
-        }
-        let hmem = unsafe { GetClipboardData(CF_UNICODETEXT) };
-        if hmem.is_null() {
-            return Err(format!(
-                "GetClipboardData(CF_UNICODETEXT) failed: win32 error {}",
-                unsafe { GetLastError() }
-            ));
-        }
-        let locked = unsafe { GlobalLock(hmem) } as *const u16;
-        if locked.is_null() {
-            return Err(format!("GlobalLock failed: win32 error {}", unsafe {
-                GetLastError()
-            }));
-        }
-        let mut len = 0usize;
-        unsafe {
-            while *locked.add(len) != 0 {
-                len += 1;
-            }
-            let slice = std::slice::from_raw_parts(locked, len);
-            let s = String::from_utf16_lossy(slice);
-            let _ = GlobalUnlock(hmem);
-            Ok(Some(Some(s)))
-        }
-    }
-
-    fn read_clipboard_utf16_text(owner: HWND) -> Result<Option<String>, String> {
-        let _clip = open_clipboard_with_retry(owner).map_err(|e| format!("{e:?}"))?;
+    fn read_clipboard_utf16_text_while_open() -> Result<Option<String>, String> {
         if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) } == FALSE {
             return Ok(None);
         }
@@ -1089,42 +1044,81 @@ mod tests {
         }
     }
 
-    struct ClipboardRestoreGuard(Option<String>);
-    impl Drop for ClipboardRestoreGuard {
+    struct SingleLockRestoreGuard {
+        orig_hmem: Option<OwnedHGlobal>,
+        armed: bool,
+    }
+    impl Drop for SingleLockRestoreGuard {
         fn drop(&mut self) {
-            if let Some(prev) = self.0.take() {
-                let _ = set_clipboard_text_via_win32(&prev);
-            } else if let Ok(owner) = MessageWindowGuard::create() {
-                if let Ok(_clip) = open_clipboard_with_retry(owner.0) {
-                    unsafe {
-                        let _ = EmptyClipboard();
-                    }
+            if !self.armed {
+                return;
+            }
+            if let Some(orig) = self.orig_hmem.take() {
+                let _ = set_clipboard_hglobal_while_open(orig);
+            } else {
+                unsafe {
+                    let _ = EmptyClipboard();
                 }
             }
         }
     }
 
+    /// Run explicitly against an isolated or plain-text desktop session:
+    /// `cargo test -- --ignored --nocapture win32_set_clipboard_roundtrips`
     #[test]
+    #[ignore = "touches live desktop clipboard; run explicitly with --ignored --nocapture"]
     fn win32_set_clipboard_roundtrips_chinese_crlf_and_emoji_with_valid_owner() {
-        let Some(original) =
-            inspect_and_snapshot_plain_text_clipboard().expect("inspect clipboard safely")
-        else {
-            eprintln!("SKIP: clipboard contains non-text formats; refusing to clobber user data");
-            return;
-        };
-        let _restore = ClipboardRestoreGuard(original);
-
-        let owner = MessageWindowGuard::create().expect("create HWND_MESSAGE owner");
         let sample = "Hi中文测试！123\n第二行🎉";
-        set_clipboard_text_with_owner(sample, owner.0).expect("set clipboard via win32");
+        let sample_hmem = allocate_clipboard_utf16_hglobal(sample).expect("alloc sample HGLOBAL");
+        let owner = MessageWindowGuard::create().expect("create HWND_MESSAGE owner");
+
+        // Hold ONE OpenClipboard lock across inspect -> snapshot -> write -> readback -> restore
+        // so no other process can interleave non-text formats between check and EmptyClipboard.
+        let _clip = open_clipboard_with_retry(owner.0).expect("open clipboard with owner");
+
+        let mut formats = Vec::new();
+        let mut fmt = 0u32;
+        loop {
+            fmt = unsafe { EnumClipboardFormats(fmt) };
+            if fmt == 0 {
+                break;
+            }
+            formats.push(fmt);
+        }
+        if !clipboard_formats_are_safe_to_restore(&formats) {
+            panic!("ABORT_UNSAFE_CLIPBOARD_FORMATS={formats:?}: refusing to clobber non-text user clipboard");
+        }
+        let restore_hmem = if formats.is_empty() {
+            None
+        } else if let Some(orig_text) =
+            read_clipboard_utf16_text_while_open().expect("snapshot CF_UNICODETEXT")
+        {
+            Some(
+                allocate_clipboard_utf16_hglobal(&orig_text)
+                    .expect("pre-allocate restore HGLOBAL"),
+            )
+        } else {
+            panic!("ABORT_UNSAFE_CLIPBOARD_FORMATS={formats:?}: missing CF_UNICODETEXT");
+        };
+        let had_original_text = restore_hmem.is_some();
+        // Declared AFTER `_clip`, so Drop restores BEFORE `_clip` calls CloseClipboard().
+        let _restore = SingleLockRestoreGuard {
+            orig_hmem: restore_hmem,
+            armed: true,
+        };
+
+        set_clipboard_hglobal_while_open(sample_hmem).expect("set clipboard via win32");
         let recorded_owner = unsafe { GetClipboardOwner() };
         assert!(!recorded_owner.is_null(), "clipboard owner must be non-null");
         assert_eq!(recorded_owner, owner.0);
 
-        let readback = read_clipboard_utf16_text(owner.0)
+        let readback = read_clipboard_utf16_text_while_open()
             .expect("readback clipboard")
             .expect("expected CF_UNICODETEXT");
         assert_eq!(readback, "Hi中文测试！123\r\n第二行🎉");
+        println!(
+            "VERIFIED_WIN32_CLIPBOARD_ROUNDTRIP: owner_non_null=true had_original_text={had_original_text} sample_utf16_matched=true"
+        );
     }
 }
 

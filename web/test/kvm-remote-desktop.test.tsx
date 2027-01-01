@@ -273,11 +273,13 @@ describe('KvmRemoteDesktopClient + KvmRemoteDesktopView', () => {
       event: KVM_HID_EVENT.TYPE_TEXT,
       text: '你好',
       targetOs: KVM_TARGET_OS.LINUX,
+      allowClipboard: true,
     });
     expect(textMsgs).toContainEqual({
       type: KVM_MSG.HID,
       event: KVM_HID_EVENT.TYPE_TEXT,
       text: 'hello',
+      allowClipboard: true,
     });
     client.dispose();
   });
@@ -4530,7 +4532,7 @@ describe('AIKVM target OS detection and system-aligned keyboard mapping', () => 
     });
     (client as unknown as { socket: WebSocket }).socket = fakeWs;
 
-    // Single chunk omits allowClipboard to keep the fast Ctrl+V path.
+    // Single chunk explicitly sends allowClipboard: true to keep the fast Ctrl+V path.
     expect(client.sendTypeText('你好', KVM_TARGET_OS.WINDOWS)).toBe(true);
     expect(sent).toHaveLength(1);
     expect(sent[0]).toEqual({
@@ -4538,8 +4540,8 @@ describe('AIKVM target OS detection and system-aligned keyboard mapping', () => 
       event: KVM_HID_EVENT.TYPE_TEXT,
       text: '你好',
       targetOs: KVM_TARGET_OS.WINDOWS,
+      allowClipboard: true,
     });
-    expect('allowClipboard' in sent[0]!).toBe(false);
 
     // Multi-chunk (>4096 bytes) sets allowClipboard: false on every chunk.
     sent.length = 0;

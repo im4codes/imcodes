@@ -581,7 +581,8 @@ export class KvmRemoteDesktopClient {
   sendTypeText(text: string, targetOs?: KvmTargetOs | null): boolean {
     if (!text) return false;
     const chunks = splitUtf8Chunks(text, KVM_LIMITS.HID_MAX_TYPE_TEXT_BYTES);
-    // Avoid clipboard overwrites across multi-chunk pastes: only a single chunk may use Ctrl+V.
+    // Explicitly opt into clipboard Ctrl+V ONLY for single-chunk pastes so older clients/servers
+    // that omit `allowClipboard` safely fall back to ordered text input.
     const allowClipboard = chunks.length === 1;
     let ok = true;
     for (const chunk of chunks) {
@@ -590,7 +591,7 @@ export class KvmRemoteDesktopClient {
         event: KVM_HID_EVENT.TYPE_TEXT,
         text: chunk,
         ...(targetOs ? { targetOs } : {}),
-        ...(allowClipboard ? {} : { allowClipboard: false }),
+        allowClipboard,
       })) {
         ok = false;
       }

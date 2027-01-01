@@ -956,7 +956,7 @@ impl HidWorkerInner {
                     Some(v) => v.as_bool().ok_or_else(|| {
                         KvmError::new(KVM_ERROR_INVALID_REQUEST, "Invalid allowClipboard")
                     })?,
-                    None => true,
+                    None => false,
                 };
                 self.type_text_inner(text, target_os, true, allow_clipboard, cancel_ctx)
                     .await?;
