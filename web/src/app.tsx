@@ -3160,11 +3160,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     targetServerIdOverride?: string | null,
     opts?: { externalRelayOrigin?: string | null; accountUserId?: string | null; shareTarget?: ShareTarget | null; isShare?: boolean },
   ) => WsClient | null>(() => null);
+  const syncLiveControlCurrentChatScopeRef = useRef<() => void>(() => {});
   const syncActiveBoundTargetSnapshot = useCallback((next: ActiveBoundTargetSnapshot) => {
     activeBoundTargetRef.current = next;
     selectedServerIdRef.current = next.serverId;
     activeAggregateRelayUrlRef.current = next.externalRelayOrigin;
     selectedShareTargetRef.current = next.shareTarget;
+    syncLiveControlCurrentChatScopeRef.current();
   }, []);
   const [selectedServerName, setSelectedServerName] = useState<string | null>(
     () => localStorage.getItem('rcc_server_name'),
@@ -9949,28 +9951,42 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   const activeSessionRef = useRef(activeSession);
   activeSessionRef.current = activeSession;
-  useEffect(() => {
-    const label = activeSession
-      ? (sessionsRef.current.find((s) => s.name === activeSession)?.label
-        ?? subSessionsRef.current.find((s) => s.sessionName === activeSession)?.label
-        ?? activeSession)
+  const syncLiveControlCurrentChatScope = useCallback(() => {
+    const curSession = activeSessionRef.current;
+    const label = curSession
+      ? (sessionsRef.current.find((s) => s.name === curSession)?.label
+        ?? subSessionsRef.current.find((s) => s.sessionName === curSession)?.label
+        ?? curSession)
       : null;
-    const liveTarget = activeBoundTargetRef.current;
-    const relayOrigin = liveTarget.externalRelayOrigin ?? null;
-    const shareKey = (!relayOrigin && liveTarget.shareTarget)
-      ? (shareTargetKey(liveTarget.shareTarget) ?? 'share')
-      : 'owned';
+    const fullScope = liveControlBrainBridge.getCurrentScope();
+    const canWrite = fullScope
+      ? liveControlBrainBridge.canWriteVoiceSummaryForScope(fullScope)
+      : false;
     liveControlFleetRegistry.patchState({
-      currentChatSessionName: activeSession || null,
+      currentChatSessionName: curSession || null,
       currentChatSessionLabel: label,
-      currentChatServerId: liveTarget.serverId ?? selectedServerIdRef.current ?? null,
-      currentChatExternalRelayOrigin: relayOrigin,
-      currentChatAccountUserId: relayOrigin
-        ? (externalRelaysRef.current.find((r) => r.origin === relayOrigin)?.userId ?? null)
-        : (liveTarget.accountUserId ?? authRef.current?.userId ?? null),
-      currentChatShareTargetKey: shareKey,
+      currentChatServerId: fullScope?.serverId ?? null,
+      currentChatExternalRelayOrigin: fullScope?.externalRelayOrigin ?? null,
+      currentChatAccountUserId: fullScope?.accountUserId ?? null,
+      currentChatShareTargetKey: fullScope?.shareTargetKey ?? null,
+      currentChatScope: fullScope,
+      currentChatCanWriteVoiceSummary: canWrite,
     });
-  }, [activeSession, selectedServerId]);
+  }, []);
+  syncLiveControlCurrentChatScopeRef.current = syncLiveControlCurrentChatScope;
+  useEffect(() => {
+    syncLiveControlCurrentChatScope();
+  }, [
+    activeSession,
+    selectedServerId,
+    activeAggregateRelayUrl,
+    selectedShareTarget,
+    selectedShareCoverageRole,
+    externalRelays,
+    accountRemountKey,
+    auth?.userId,
+    syncLiveControlCurrentChatScope,
+  ]);
   useEffect(() => {
     const adapter = createLiveControlBrainHostAdapter<ShareTarget>({
       getAccountScope: () => liveControlFleetRegistry.getAccountScope(),
@@ -10020,8 +10036,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       getBoundWs: (serverId, opts) => getCurrentBoundWsRef.current(serverId, opts),
     });
     liveControlBrainBridge.registerHost(adapter);
+    syncLiveControlCurrentChatScope();
     return () => { liveControlBrainBridge.registerHost(null); };
-  }, []);
+  }, [syncLiveControlCurrentChatScope]);
   const navigableMainSessionsRef = useRef(navigableMainSessions);
   navigableMainSessionsRef.current = navigableMainSessions;
 
@@ -16046,6 +16063,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         hasOpenedMainSocket = true;
         notifyQuickDataReconnect({ isReconnect });
         notifyRecentTopicsReconnect({ isReconnect });
+        liveControlBrainBridge.flushPendingVoiceSummaries();
         if (isReconnect) {
           ws.requestAskResolvedSnapshot?.();
         }
@@ -16062,6 +16080,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           const roleChanged = selectedShareCoverageRoleRef.current !== nextRole;
           selectedShareCoverageRoleRef.current = nextRole;
           setSelectedShareCoverageRole(nextRole);
+          syncLiveControlCurrentChatScopeRef.current();
           if (currentTarget.kind === 'server' || currentTarget.kind === 'main') {
             setSessions((prev) => prev.map((session) => {
               if (!session.sharedState) return session;
@@ -16565,6 +16584,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         if (msg.event === 'connected') {
           setConnected(true);
           setConnecting(false);
+          liveControlBrainBridge.flushPendingVoiceSummaries();
           const isProbeRecovered = msg.reason === 'probe_recovered';
           if (!isProbeRecovered) void checkForAppUpdate();
           // `probe_recovered` only proves the socket is alive; control-plane

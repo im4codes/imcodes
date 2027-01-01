@@ -492,6 +492,9 @@ export class LiveControlBrainBridge {
   private pinnedChat: PinnedChatSessionState | null = null;
   private pinnedChatRunning = false;
   private pinnedChatLastText = '';
+  private chatConnectingCallEpoch: number | null = null;
+  private pendingPinnedChatReport: string | null = null;
+  private pendingPinnedChatTerminal = false;
   private sentVoiceSummaryCallIds = new Set<string>();
   private pendingVoiceSummaries: PendingVoiceSummaryEntry[] = [];
   private pinnedChatDispatchCount = 0;
@@ -510,8 +513,31 @@ export class LiveControlBrainBridge {
     if (!opts?.preservePinnedChatState) {
       this.pinnedChatRunning = false;
       this.pinnedChatLastText = '';
+      this.chatConnectingCallEpoch = null;
+      this.pendingPinnedChatReport = null;
+      this.pendingPinnedChatTerminal = false;
     }
     this.bridgeEpoch += 1;
+  }
+
+  /** Keep passive pinned-chat terminal listening active while the provider handshake is in flight. */
+  beginChatConnectWatch(callEpoch: number): void {
+    if (!this.pinnedChat) {
+      this.chatConnectingCallEpoch = null;
+      this.pendingPinnedChatReport = null;
+      this.pendingPinnedChatTerminal = false;
+      return;
+    }
+    this.chatConnectingCallEpoch = callEpoch;
+    this.pendingPinnedChatReport = null;
+    this.pendingPinnedChatTerminal = false;
+  }
+
+  cancelChatConnectWatch(callEpoch?: number): void {
+    if (callEpoch !== undefined && this.chatConnectingCallEpoch !== callEpoch) return;
+    this.chatConnectingCallEpoch = null;
+    this.pendingPinnedChatReport = null;
+    this.pendingPinnedChatTerminal = false;
   }
 
   pinChatSession(sessionName: string, label?: string, explicitScope?: BrainTargetScope | null): PinnedChatSessionState | null {
@@ -537,6 +563,8 @@ export class LiveControlBrainBridge {
     };
     this.pinnedChatRunning = busy;
     this.pinnedChatLastText = '';
+    this.pendingPinnedChatReport = null;
+    this.pendingPinnedChatTerminal = false;
     this.pinnedChatDispatchCount = 0;
     liveControlFleetRegistry.patchState({
       boundChatSession: {
@@ -565,6 +593,9 @@ export class LiveControlBrainBridge {
     this.pinnedChat = null;
     this.pinnedChatRunning = false;
     this.pinnedChatLastText = '';
+    this.chatConnectingCallEpoch = null;
+    this.pendingPinnedChatReport = null;
+    this.pendingPinnedChatTerminal = false;
     this.pinnedChatDispatchCount = 0;
     liveControlFleetRegistry.patchState({
       boundChatSession: null,
@@ -575,6 +606,9 @@ export class LiveControlBrainBridge {
   clearPendingVoiceSummariesForAccountReset(): void {
     this.pendingVoiceSummaries = [];
     this.sentVoiceSummaryCallIds.clear();
+    this.chatConnectingCallEpoch = null;
+    this.pendingPinnedChatReport = null;
+    this.pendingPinnedChatTerminal = false;
   }
 
   getPendingVoiceSummaryCount(): number {
@@ -724,14 +758,36 @@ export class LiveControlBrainBridge {
   }
 
   bindLiveSession(binding: LiveBrainBinding, opts?: { preservePinnedChatState?: boolean }): void {
+    const preservedReport = opts?.preservePinnedChatState ? this.pendingPinnedChatReport : null;
+    const preservedTerminal = opts?.preservePinnedChatState ? this.pendingPinnedChatTerminal : false;
+    const wasRunningBeforeBind = opts?.preservePinnedChatState ? this.pinnedChatRunning : false;
+    const lastTextBeforeBind = opts?.preservePinnedChatState ? this.pinnedChatLastText : '';
     this.clearSessionState({ preservePinnedChatState: opts?.preservePinnedChatState });
+    this.chatConnectingCallEpoch = null;
+    this.pendingPinnedChatReport = null;
+    this.pendingPinnedChatTerminal = false;
     this.binding = binding;
-    if (opts?.preservePinnedChatState && this.pinnedChat && this.host) {
-      const hostSession = this.host.getSessions(this.pinnedChat.scope)
+    if (opts?.preservePinnedChatState && this.pinnedChat) {
+      const hostSession = this.host?.getSessions(this.pinnedChat.scope)
         .find((s) => s.name === this.pinnedChat!.sessionName);
-      if (hostSession?.state === 'running' || hostSession?.state === 'streaming') {
+      const isLiveRunning = hostSession?.state === 'running' || hostSession?.state === 'streaming';
+      if (isLiveRunning) {
         this.pinnedChatRunning = true;
         liveControlFleetRegistry.patchState({ chatBoundSessionBusy: true });
+      } else if (preservedReport) {
+        this.pinnedChatRunning = false;
+        this.pinnedChatLastText = '';
+        liveControlFleetRegistry.patchState({ chatBoundSessionBusy: false });
+        this.enqueueSpokenReport(preservedReport);
+      } else if (wasRunningBeforeBind && !preservedTerminal) {
+        const summary = truncateBrainSummary(lastTextBeforeBind || 'Task completed', BRAIN_SUMMARY_MAX_CHARS);
+        this.pinnedChatRunning = false;
+        this.pinnedChatLastText = '';
+        liveControlFleetRegistry.patchState({ chatBoundSessionBusy: false });
+        this.enqueueSpokenReport(formatTerminalSpokenReport(this.pinnedChat.sessionName, 'done', summary));
+      } else {
+        this.pinnedChatRunning = false;
+        liveControlFleetRegistry.patchState({ chatBoundSessionBusy: false });
       }
     }
     this.flushPendingVoiceSummaries();
@@ -743,7 +799,10 @@ export class LiveControlBrainBridge {
   }
 
   hasTrackedSessions(): boolean {
-    return this.binding !== null && (this.activeRefByScopeSession.size > 0 || this.pinnedChat !== null);
+    if (this.binding !== null && (this.activeRefByScopeSession.size > 0 || this.pinnedChat !== null)) {
+      return true;
+    }
+    return this.chatConnectingCallEpoch !== null && this.pinnedChat !== null;
   }
 
   listTrackedTasks(): TrackedBrainTask[] {
@@ -1120,7 +1179,7 @@ export class LiveControlBrainBridge {
     task.updatedAt = Date.now();
     task.announcedTerminalStatus = 'stopped';
     this.activeRefByScopeSession.delete(key);
-    if (this.pinnedChat && task.sessionName === this.pinnedChat.sessionName) {
+    if (this.pinnedChat && task.sessionName === this.pinnedChat.sessionName && scopesMatch(task, this.pinnedChat.scope)) {
       this.pinnedChatRunning = false;
       liveControlFleetRegistry.patchState({ chatBoundSessionBusy: false });
     }
@@ -1200,11 +1259,13 @@ export class LiveControlBrainBridge {
       shareTargetKey: event.shareTargetKey,
     });
     if (!matched) {
-      // Passive auto-watch for the pinned chat session (handles tasks started before the call or typed manually).
+      // Passive auto-watch for the pinned chat session (handles tasks started before the call,
+      // finishing during connect handshake, or typed manually).
       const pinned = this.pinnedChat;
+      const canPassiveWatch = this.binding !== null || this.chatConnectingCallEpoch !== null;
       if (
         pinned
-        && this.binding
+        && canPassiveWatch
         && event.sessionName === pinned.sessionName
         && scopesMatch({ scope: pinned.scope } as TrackedBrainTask, {
           serverId: event.serverId,
@@ -1216,6 +1277,8 @@ export class LiveControlBrainBridge {
       ) {
         if (event.type === 'running') {
           this.pinnedChatRunning = true;
+          this.pendingPinnedChatReport = null;
+          this.pendingPinnedChatTerminal = false;
           liveControlFleetRegistry.patchState({ chatBoundSessionBusy: true });
         } else if (event.type === 'text' && typeof event.text === 'string' && event.text.trim()) {
           this.pinnedChatLastText = truncateBrainSummary(event.text, BRAIN_SUMMARY_MAX_CHARS);
@@ -1229,7 +1292,13 @@ export class LiveControlBrainBridge {
               BRAIN_SUMMARY_MAX_CHARS,
             );
             this.pinnedChatLastText = '';
-            this.enqueueSpokenReport(formatTerminalSpokenReport(pinned.sessionName, event.type === 'error' ? 'failed' : 'done', summary));
+            const report = formatTerminalSpokenReport(pinned.sessionName, event.type === 'error' ? 'failed' : 'done', summary);
+            if (this.binding) {
+              this.enqueueSpokenReport(report);
+            } else {
+              this.pendingPinnedChatReport = report;
+              this.pendingPinnedChatTerminal = true;
+            }
           }
         }
       }

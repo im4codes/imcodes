@@ -12,7 +12,7 @@ import {
   useLiveControlTargets,
 } from '../lib/live-control/session-hub.js';
 import { LiveChatMediaButtons, LiveChatMediaPreview } from './LiveChatMediaControls.js';
-import { isSameBoundChatIdentity } from '../lib/live-control/brain-bridge.js';
+import { isSameBoundChatIdentity, liveControlBrainBridge } from '../lib/live-control/brain-bridge.js';
 
 const WALL_VIEW_MODES: readonly LiveControlViewMode[] = ['wall_grid', 'single', 'carousel'];
 const AUTO_SCROLL_BOTTOM_THRESHOLD_PX = 48;
@@ -167,15 +167,20 @@ export function LiveControlDock() {
   const isWallContext = state.entryContext === 'wall';
   const isChatContext = state.entryContext === 'chat';
   const isSingleRemoteContext = !isLocalContext && !isWallContext && !isChatContext;
+  const rebindScope = state.currentChatScope;
+  const canRebindTarget = Boolean(rebindScope)
+    && state.currentChatCanWriteVoiceSummary !== false
+    && liveControlBrainBridge.canWriteVoiceSummaryForScope(rebindScope);
   const showRebindButton = isChatContext
+    && canRebindTarget
     && Boolean(state.currentChatSessionName)
     && Boolean(state.boundChatSession)
     && !isSameBoundChatIdentity(state.boundChatSession, {
       sessionName: state.currentChatSessionName,
-      serverId: state.currentChatServerId,
-      externalRelayOrigin: state.currentChatExternalRelayOrigin,
-      accountUserId: state.currentChatAccountUserId,
-      shareTargetKey: state.currentChatShareTargetKey,
+      serverId: rebindScope!.serverId,
+      externalRelayOrigin: rebindScope!.externalRelayOrigin,
+      accountUserId: rebindScope!.accountUserId,
+      shareTargetKey: rebindScope!.shareTargetKey,
     });
   const showLogToggle = canShowLog;
   const showInterrupt = isActiveCall && state.assistantSpeaking;
@@ -274,7 +279,7 @@ export function LiveControlDock() {
             </span>
           )}
 
-          {showRebindButton && state.currentChatSessionName && (
+          {showRebindButton && state.currentChatSessionName && rebindScope && (
             <button
               type="button"
               class="live-chat-rebind-btn"
@@ -283,15 +288,7 @@ export function LiveControlDock() {
                 liveControlSessionHub.rebindChatSession(
                   state.currentChatSessionName!,
                   state.currentChatSessionLabel ?? state.currentChatSessionName!,
-                  state.currentChatServerId
-                    ? {
-                        accountScope: liveControlFleetRegistry.getAccountScope(),
-                        serverId: state.currentChatServerId,
-                        externalRelayOrigin: state.currentChatExternalRelayOrigin ?? null,
-                        accountUserId: state.currentChatAccountUserId ?? null,
-                        shareTargetKey: state.currentChatShareTargetKey ?? 'owned',
-                      }
-                    : null,
+                  rebindScope,
                 );
               }}
             >

@@ -25,6 +25,7 @@ import type {
   LiveControlTargetHighlight,
   LiveControlViewMode,
 } from '@shared/live-control.js';
+import type { BrainTargetScope } from './brain-bridge.js';
 import { listControllableMachines, type MachineListItem } from '../../api/machines.js';
 import { getPcAppBridge, type PcAppLocalNodeStatus } from '../../native-platform.js';
 import {
@@ -151,6 +152,8 @@ export interface LiveControlUiState {
   currentChatExternalRelayOrigin: string | null;
   currentChatAccountUserId: string | null;
   currentChatShareTargetKey: string | null;
+  currentChatScope: BrainTargetScope | null;
+  currentChatCanWriteVoiceSummary: boolean;
   activeCallId: string | null;
   activeRouteKind: 'direct' | 'relay' | 'unknown' | null;
   busyTakeoverPending: boolean;
@@ -298,6 +301,8 @@ function createInitialUiState(): LiveControlUiState {
     currentChatExternalRelayOrigin: null,
     currentChatAccountUserId: null,
     currentChatShareTargetKey: null,
+    currentChatScope: null,
+    currentChatCanWriteVoiceSummary: false,
     activeCallId: null,
     activeRouteKind: null,
     busyTakeoverPending: false,

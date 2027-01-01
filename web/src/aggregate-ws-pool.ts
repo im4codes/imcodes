@@ -14,6 +14,7 @@ import {
   ASK_ANSWER_RESOLVED_SNAPSHOT_MSG,
   type AskAnswerResolvedItem,
 } from '@shared/ask-answer.js';
+import { liveControlBrainBridge } from './lib/live-control/brain-bridge.js';
 import { DAEMON_MSG } from '@shared/daemon-events.js';
 import { MSG_DAEMON_ONLINE, MSG_DAEMON_OFFLINE } from '@shared/ack-protocol.js';
 import { SUBSESSION_CREATED_BATCH_MSG } from '@shared/scale-limits.js';
@@ -387,6 +388,7 @@ function applyBackgroundMessageToSnapshot<T extends AggregatePooledWsLike>(
         try { entry.ws.requestSessionList?.(); } catch { /* best-effort */ }
       }
       try { entry.ws.requestAskResolvedSnapshot?.(); } catch { /* best-effort */ }
+      try { liveControlBrainBridge.flushPendingVoiceSummaries(); } catch { /* best-effort */ }
       if (entry.onBackgroundRefreshSubSessions) {
         try { entry.onBackgroundRefreshSubSessions(); } catch { /* best-effort */ }
       }
