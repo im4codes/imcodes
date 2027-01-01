@@ -10010,14 +10010,14 @@
       "option_a_desc": "无需复制任何密钥、地址或 JSON 模板。",
       "option_a_step1": "打开苹果「快捷指令」→「自动化」→ 点右上角 + → 选择「信息」。",
       "option_a_step2": "发件人留空（或指定号码），勾选「立即运行」，点击下一步。",
-      "option_a_step3": "添加动作「IM.codes：转发短信到 IM.codes」，将「快捷指令输入」的发件人与内容传入并保存。",
+      "option_a_step3": "添加动作「IM.codes：转发短信到 IM.codes」，传入发件人与内容（可选传入「附件」参数转发图片、PDF 或文件）并保存。",
       "option_a_filter_note": "所有黑名单、白名单与验证码过滤都在本页面统一管理。",
       "option_b_title": "方案 B — 未装 App 的备用 iPhone（Webhook）",
       "option_b_desc": "生成专属 Webhook 地址，配合快捷指令「获取 URL 内容」或任意 HTTP 工具上报。",
       "option_b_step1": "在下方新建 Webhook 并复制一次性地址。",
       "option_b_step2": "打开「快捷指令」→「自动化」→ + →「信息」→「立即运行」。",
-      "option_b_step3": "添加动作「获取 URL 内容」，粘贴地址，方法选 POST，请求体选 JSON。",
-      "option_b_step4": "添加字段 sender（快捷指令输入→发件人）与 body（快捷指令输入→内容），完成后可点击下方测试。",
+      "option_b_step3": "添加动作「获取 URL 内容」，粘贴地址，方法选 POST，请求体选 JSON（如需传文件则选「表单」）。",
+      "option_b_step4": "添加字段 sender（发件人）与 body（内容）；表单模式可追加可选 file / attachments 文件字段（照片、PDF 等），完成后可点击下方测试。",
       "json_template_label": "最小 JSON 请求体",
       "copy_json": "复制 JSON",
       "copy_url": "复制地址",
@@ -10082,14 +10082,17 @@
     "inbox": {
       "title": "4. 近期短信收件箱",
       "desc": "支持关键词检索、单条删除以及一键清空。",
-      "search_placeholder": "搜索发件人或短信内容…",
+      "search_placeholder": "搜索发件人、短信内容或文件名…",
       "refresh": "刷新",
       "clear_all": "清空全部",
       "confirm_clear": "确认清空",
       "empty": "暂时没有已入库的短信。",
       "source_android": "Android",
       "source_ios_shortcut": "iPhone 快捷指令",
-      "source_webhook": "Webhook"
+      "source_webhook": "Webhook",
+      "attachment_only": "仅附件",
+      "download_attachment": "下载 {{name}}",
+      "attachment_download_failed": "下载附件失败。"
     }
   },
   "memoryCenter": {

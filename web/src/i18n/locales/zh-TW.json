@@ -10010,14 +10010,14 @@
       "option_a_desc": "免複製任何金鑰、網址或 JSON 範本。",
       "option_a_step1": "開啟 Apple「捷徑」→「自動化」→ 點 + → 選擇「訊息」。",
       "option_a_step2": "寄件人留空（或指定號碼），選取「立即執行」後點下一步。",
-      "option_a_step3": "加入動作「IM.codes：轉發簡訊到 IM.codes」，帶入寄件人與內容後儲存。",
+      "option_a_step3": "加入動作「IM.codes：轉發簡訊到 IM.codes」，帶入寄件人與內容（可選帶入「附件」參數轉發圖片、PDF 或檔案）後儲存。",
       "option_a_filter_note": "所有黑名單、白名單與驗證碼過濾皆在此頁面統一管理。",
       "option_b_title": "方案 B — 未裝 App 的備用 iPhone（Webhook）",
       "option_b_desc": "產生專屬 Webhook 網址，搭配捷徑「取得 URL 內容」或任何 HTTP 工具回傳。",
       "option_b_step1": "於下方建立 Webhook 並複製一次性網址。",
       "option_b_step2": "開啟「捷徑」→「自動化」→ + →「訊息」→「立即執行」。",
-      "option_b_step3": "加入「取得 URL 內容」，貼上網址，方法設為 POST，請求主體設為 JSON。",
-      "option_b_step4": "加入 sender 與 body 欄位，完成後可點下方測試。",
+      "option_b_step3": "加入「取得 URL 內容」，貼上網址，方法設為 POST，請求主體設為 JSON（需附帶檔案時請改選「表單」）。",
+      "option_b_step4": "加入 sender 與 body 欄位；表單模式可追加可選 file / attachments 檔案欄位（照片、PDF 等），完成後可點下方測試。",
       "json_template_label": "最小 JSON 主體",
       "copy_json": "複製 JSON",
       "copy_url": "複製網址",
@@ -10082,14 +10082,17 @@
     "inbox": {
       "title": "4. 近期簡訊收件匣",
       "desc": "支援搜尋、單則刪除與清空全部。",
-      "search_placeholder": "搜尋寄件人或內容…",
+      "search_placeholder": "搜尋寄件人、內容或檔名…",
       "refresh": "重新整理",
       "clear_all": "清空全部",
       "confirm_clear": "確認清空",
       "empty": "目前沒有已保存的簡訊。",
       "source_android": "Android",
       "source_ios_shortcut": "iPhone 捷徑",
-      "source_webhook": "Webhook"
+      "source_webhook": "Webhook",
+      "attachment_only": "僅附件",
+      "download_attachment": "下載 {{name}}",
+      "attachment_download_failed": "下載附件失敗。"
     }
   },
   "memoryCenter": {

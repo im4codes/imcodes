@@ -140,6 +140,21 @@ html[data-theme="light"] .mas-msg-row {
   border-color: rgba(15, 23, 42, 0.1);
 }
 
+html[data-theme="light"] .mas-att-chip {
+  background: rgba(37, 99, 235, 0.08);
+  border-color: rgba(37, 99, 235, 0.3);
+  color: #1e3a8a;
+}
+
+html[data-theme="light"] .mas-att-chip:hover:not(:disabled) {
+  background: rgba(37, 99, 235, 0.14);
+  border-color: rgba(37, 99, 235, 0.52);
+}
+
+html[data-theme="light"] .mas-att-chip:focus-visible {
+  outline-color: #2563eb;
+}
+
 html[data-theme="light"] .mas-icon-del-btn {
   color: #991b1b;
   background: rgba(220, 38, 38, 0.08);

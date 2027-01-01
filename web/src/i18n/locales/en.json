@@ -10010,14 +10010,14 @@
       "option_a_desc": "No tokens, URLs, or JSON payloads required.",
       "option_a_step1": "Open Apple Shortcuts → Automation → tap + → choose Message.",
       "option_a_step2": "Leave Sender blank (or choose specific senders), select Run Immediately, and tap Next.",
-      "option_a_step3": "Add action \"IM.codes: Forward SMS to IM.codes\", map Sender and Message from Shortcut Input, and save.",
+      "option_a_step3": "Add action \"IM.codes: Forward SMS to IM.codes\", map Sender and Message (plus optional Attachments for photos, PDFs, or files), and save.",
       "option_a_filter_note": "All blacklist, whitelist, and OTP filtering is managed centrally right here in IM.codes.",
       "option_b_title": "Option B — Spare iPhone Without IM.codes App (Webhook)",
       "option_b_desc": "Generate a dedicated webhook URL for Shortcuts Get Contents of URL or any HTTP sender.",
       "option_b_step1": "Create a webhook below and copy the one-time URL.",
       "option_b_step2": "In Shortcuts → Automation → + → Message → Run Immediately.",
-      "option_b_step3": "Add action \"Get Contents of URL\", paste the URL, set Method to POST and Request Body to JSON.",
-      "option_b_step4": "Add keys \"sender\" (Shortcut Input → Sender) and \"body\" (Shortcut Input → Content), then test below.",
+      "option_b_step3": "Add action \"Get Contents of URL\", paste the URL, set Method to POST and Request Body to JSON (or Form to attach files).",
+      "option_b_step4": "Add keys \"sender\" (Shortcut Input → Sender) and \"body\" (Shortcut Input → Content). With Form upload, add optional \"file\" / \"attachments\" parts for photos or PDFs, then test below.",
       "json_template_label": "Minimal JSON body",
       "copy_json": "Copy JSON",
       "copy_url": "Copy URL",
@@ -10082,14 +10082,17 @@
     "inbox": {
       "title": "4. Recent SMS Inbox",
       "desc": "Inspect, search, delete individual messages, or clear the inbox at any time.",
-      "search_placeholder": "Search sender or message text…",
+      "search_placeholder": "Search sender, message text, or filename…",
       "refresh": "Refresh",
       "clear_all": "Clear All",
       "confirm_clear": "Confirm Clear",
       "empty": "No SMS messages stored yet.",
       "source_android": "Android",
       "source_ios_shortcut": "iPhone Shortcut",
-      "source_webhook": "Webhook"
+      "source_webhook": "Webhook",
+      "attachment_only": "Attachment only",
+      "download_attachment": "Download {{name}}",
+      "attachment_download_failed": "Failed to download attachment."
     }
   },
   "memoryCenter": {

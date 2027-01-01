@@ -10010,14 +10010,14 @@
       "option_a_desc": "토큰, URL, JSON 설정이 필요 없습니다.",
       "option_a_step1": "단축어 → 자동화 → + → 메시지 선택.",
       "option_a_step2": "보낸 사람을 비우고 즉시 실행 선택 후 다음.",
-      "option_a_step3": "\"IM.codes: SMS 전달\" 동작을 추가하고 발신자와 본문을 연결해 저장.",
+      "option_a_step3": "\"IM.codes: SMS 전달\" 동작을 추가하고 발신자와 본문(선택 사항으로 사진·PDF·파일용 첨부파일 포함)을 연결해 저장.",
       "option_a_filter_note": "모든 블랙/화이트리스트 및 OTP 필터링은 여기서 통합 관리됩니다.",
       "option_b_title": "옵션 B — 앱 없는 보조 iPhone (Webhook)",
       "option_b_desc": "URL 콘텐츠 가져오기용 전용 Webhook URL을 생성합니다.",
       "option_b_step1": "아래에서 Webhook을 만들고 1회성 URL을 복사하세요.",
       "option_b_step2": "단축어 → 자동화 → + → 메시지 → 즉시 실행.",
-      "option_b_step3": "URL 콘텐츠 가져오기 추가, POST / JSON 설정.",
-      "option_b_step4": "sender, body 값을 연결한 뒤 아래에서 테스트하세요.",
+      "option_b_step3": "URL 콘텐츠 가져오기 추가, POST / JSON(파일 첨부 시 양식) 설정.",
+      "option_b_step4": "sender, body 값을 연결하고 양식 전송 시 선택적으로 file / attachments(사진·PDF 등)를 추가한 뒤 아래에서 테스트하세요.",
       "json_template_label": "최소 JSON",
       "copy_json": "JSON 복사",
       "copy_url": "URL 복사",
@@ -10082,14 +10082,17 @@
     "inbox": {
       "title": "4. 최근 SMS 받은편지함",
       "desc": "검색, 개별 삭제 및 전체 비우기를 지원합니다.",
-      "search_placeholder": "발신자 또는 내용 검색…",
+      "search_placeholder": "발신자, 내용 또는 파일명 검색…",
       "refresh": "새로고침",
       "clear_all": "전체 비우기",
       "confirm_clear": "비우기 확인",
       "empty": "저장된 SMS가 없습니다.",
       "source_android": "Android",
       "source_ios_shortcut": "iPhone 단축어",
-      "source_webhook": "Webhook"
+      "source_webhook": "Webhook",
+      "attachment_only": "첨부파일만 있음",
+      "download_attachment": "{{name}} 다운로드",
+      "attachment_download_failed": "첨부파일 다운로드에 실패했습니다."
     }
   },
   "memoryCenter": {

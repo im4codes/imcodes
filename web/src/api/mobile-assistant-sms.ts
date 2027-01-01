@@ -1,5 +1,7 @@
 import {
   MOBILE_ASSISTANT_SMS_API_PATH,
+  normalizeSmsAttachmentId,
+  type MobileAssistantSmsAttachment,
   type MobileAssistantSmsFilterConfig,
   type MobileAssistantSmsFilterReason,
   type MobileAssistantSmsLiveSyncStatus,
@@ -7,7 +9,10 @@ import {
   type MobileAssistantSmsRule,
   type MobileAssistantSmsWebhook,
 } from '@shared/mobile-assistant-sms.js';
-import { apiFetch } from '../api.js';
+import { sanitizeUploadFilename } from '@shared/upload-filename.js';
+import { ApiError, apiFetch, getApiBaseUrl, getApiKey } from '../api.js';
+
+export type { MobileAssistantSmsAttachment };
 
 export interface SmsFilterSettingsResponse {
   defaultConfig: MobileAssistantSmsFilterConfig;
@@ -322,4 +327,77 @@ export async function deleteSmsRule(id: string): Promise<void> {
   await apiFetch<{ ok: boolean }>(MOBILE_ASSISTANT_SMS_API_PATH.ruleById(id), {
     method: 'DELETE',
   });
+}
+
+/** Format attachment byte count in human-readable B / KB / MB units (never raw multi-digit bytes). */
+export function formatSmsAttachmentSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function parseAttachmentFilenameFromDisposition(header: string | null, fallback: string): string {
+  if (!header) return fallback;
+  const utf8Match = /filename\*\s*=\s*UTF-8''([^;]+)/i.exec(header);
+  if (utf8Match?.[1]) {
+    try {
+      return decodeURIComponent(utf8Match[1].trim().replace(/^"(.*)"$/, '$1'));
+    } catch {
+      // Fall through to plain filename parameter.
+    }
+  }
+  const plainMatch = /filename\s*=\s*"((?:\\.|[^"\\])*)"|filename\s*=\s*([^;\s]+)/i.exec(header);
+  const raw = plainMatch?.[1]?.replace(/\\(.)/g, '$1') ?? plainMatch?.[2];
+  return raw && raw.trim() ? raw.trim() : fallback;
+}
+
+/**
+ * Authenticated SMS attachment download: sends Bearer auth on API-key/native
+ * runtimes or session cookies on web (never puts tokens in URLs), reads a Blob,
+ * and saves it via a short-lived revoked object URL.
+ */
+export async function downloadMobileAssistantSmsAttachment(
+  attachmentId: string,
+  filename: string,
+  signal?: AbortSignal,
+): Promise<{ filename: string; sizeBytes: number; mimeType: string }> {
+  const validId = normalizeSmsAttachmentId(attachmentId);
+  if (!validId) {
+    throw new ApiError(400, 'invalid_attachment_id');
+  }
+  const url = `${getApiBaseUrl()}${MOBILE_ASSISTANT_SMS_API_PATH.attachmentById(validId)}`;
+  const bearer = getApiKey()?.trim() || '';
+  const headers = new Headers();
+  if (bearer) {
+    headers.set('Authorization', `Bearer ${bearer}`);
+  }
+  const response = await fetch(url, {
+    method: 'GET',
+    headers,
+    ...(signal ? { signal } : {}),
+    credentials: bearer ? 'omit' : 'include',
+    cache: 'no-store',
+  });
+  if (!response.ok) {
+    const errBody = await response.json().catch(() => null) as { errorCode?: string; error?: string } | null;
+    throw new ApiError(response.status, errBody?.errorCode || errBody?.error || `HTTP ${response.status}`);
+  }
+  const blob = await response.blob();
+  const safeName = sanitizeUploadFilename(
+    parseAttachmentFilenameFromDisposition(response.headers.get('Content-Disposition'), filename),
+  );
+  if (
+    typeof document !== 'undefined'
+    && typeof URL !== 'undefined'
+    && typeof URL.createObjectURL === 'function'
+  ) {
+    const { saveBlobViaDownloadAnchor } = await import('../browser-download.js');
+    saveBlobViaDownloadAnchor(blob, safeName);
+  }
+  return {
+    filename: safeName,
+    sizeBytes: blob.size,
+    mimeType: blob.type || response.headers.get('Content-Type') || 'application/octet-stream',
+  };
 }

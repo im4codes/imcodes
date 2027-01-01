@@ -2,9 +2,16 @@ import { useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import {
   MOBILE_ASSISTANT_SMS_SOURCE,
+  type MobileAssistantSmsAttachment,
   type MobileAssistantSmsMessage,
   type MobileAssistantSmsSource,
 } from '@shared/mobile-assistant-sms.js';
+import { sanitizeUploadFilename } from '@shared/upload-filename.js';
+import {
+  downloadMobileAssistantSmsAttachment,
+  formatSmsAttachmentSize,
+} from '../api/mobile-assistant-sms.js';
+import { extractApiErrorMessage } from '../util/channel-plugins-ui.js';
 
 export interface MobileAssistantSmsInboxSectionProps {
   messages: MobileAssistantSmsMessage[];
@@ -35,6 +42,33 @@ function formatMessageTime(ms: number): string {
   }
 }
 
+function AttachmentIcon({ mimeType }: { mimeType: string }) {
+  const lower = (mimeType || '').toLowerCase();
+  if (lower.startsWith('image/')) {
+    return (
+      <svg class="mas-att-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+        <rect x="2" y="2.5" width="12" height="11" rx="2" />
+        <circle cx="5.5" cy="6" r="1.1" fill="currentColor" stroke="none" />
+        <path d="M3.5 11.5L6.8 8.2L9.4 10.6L11.2 9L13 11.5" stroke-linecap="round" stroke-linejoin="round" />
+      </svg>
+    );
+  }
+  if (lower === 'application/pdf') {
+    return (
+      <svg class="mas-att-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+        <path d="M4 2h5l3 3v9H4V2z" stroke-linejoin="round" />
+        <path d="M9 2v3h3" stroke-linejoin="round" />
+        <path d="M6 9.5h4M6 11.8h2.5" stroke-linecap="round" />
+      </svg>
+    );
+  }
+  return (
+    <svg class="mas-att-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+      <path d="M10.8 4.8L6.1 9.5a1.5 1.5 0 002.1 2.1l4.8-4.8a3 3 0 00-4.2-4.2L4 7.4a4.5 4.5 0 006.4 6.4l3.6-3.6" stroke-linecap="round" stroke-linejoin="round" />
+    </svg>
+  );
+}
+
 export function MobileAssistantSmsInboxSection({
   messages,
   loading,
@@ -47,6 +81,8 @@ export function MobileAssistantSmsInboxSection({
   const { t } = useTranslation();
   const [confirmClear, setConfirmClear] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
   const [clearing, setClearing] = useState(false);
 
   const handleDelete = async (id: string) => {
@@ -65,6 +101,18 @@ export function MobileAssistantSmsInboxSection({
       setConfirmClear(false);
     } finally {
       setClearing(false);
+    }
+  };
+
+  const handleDownloadAttachment = async (att: MobileAssistantSmsAttachment) => {
+    setDownloadingId(att.id);
+    setDownloadError(null);
+    try {
+      await downloadMobileAssistantSmsAttachment(att.id, att.filename);
+    } catch (err) {
+      setDownloadError(extractApiErrorMessage(err, t('mobile_assistant_sms.inbox.attachment_download_failed')));
+    } finally {
+      setDownloadingId(null);
     }
   };
 
@@ -130,35 +178,76 @@ export function MobileAssistantSmsInboxSection({
         />
       </div>
 
+      {downloadError && (
+        <div class="mas-banner is-err" role="alert" data-testid="mas-inbox-download-error">
+          {downloadError}
+        </div>
+      )}
+
       {messages.length === 0 ? (
         <p class="mas-muted" data-testid="mas-inbox-empty">{t('mobile_assistant_sms.inbox.empty')}</p>
       ) : (
         <div class="mas-item-list" data-testid="mas-inbox-list">
-          {messages.map((msg) => (
-            <div key={msg.id} class="mas-msg-row" data-testid={`mas-inbox-row-${msg.id}`}>
-              <div class="mas-msg-top">
-                <div class="mas-msg-meta-left">
-                  <span class="mas-msg-sender">{msg.sender}</span>
-                  <span class="mas-badge">{t(sourceLabelKey(msg.source))}</span>
-                  {msg.deviceName && <span class="mas-msg-device">{msg.deviceName}</span>}
+          {messages.map((msg) => {
+            const attachments = Array.isArray(msg.attachments) ? msg.attachments : [];
+            const hasBody = Boolean(msg.body && msg.body.trim().length > 0);
+            return (
+              <div key={msg.id} class="mas-msg-row" data-testid={`mas-inbox-row-${msg.id}`}>
+                <div class="mas-msg-top">
+                  <div class="mas-msg-meta-left">
+                    <span class="mas-msg-sender">{msg.sender}</span>
+                    <span class="mas-badge">{t(sourceLabelKey(msg.source))}</span>
+                    {msg.deviceName && <span class="mas-msg-device">{msg.deviceName}</span>}
+                  </div>
+                  <div class="mas-msg-meta-right">
+                    <span class="mas-msg-time">{formatMessageTime(msg.receivedAt)}</span>
+                    <button
+                      type="button"
+                      class="mas-icon-del-btn"
+                      aria-label={t('common.delete')}
+                      data-testid={`mas-inbox-delete-${msg.id}`}
+                      disabled={busyId === msg.id}
+                      onClick={() => void handleDelete(msg.id)}
+                    >
+                      ×
+                    </button>
+                  </div>
                 </div>
-                <div class="mas-msg-meta-right">
-                  <span class="mas-msg-time">{formatMessageTime(msg.receivedAt)}</span>
-                  <button
-                    type="button"
-                    class="mas-icon-del-btn"
-                    aria-label={t('common.delete')}
-                    data-testid={`mas-inbox-delete-${msg.id}`}
-                    disabled={busyId === msg.id}
-                    onClick={() => void handleDelete(msg.id)}
-                  >
-                    ×
-                  </button>
-                </div>
+                {hasBody ? (
+                  <p class="mas-msg-body">{msg.body}</p>
+                ) : attachments.length > 0 ? (
+                  <p class="mas-msg-body mas-msg-attachment-only" data-testid={`mas-inbox-attachment-only-${msg.id}`}>
+                    {t('mobile_assistant_sms.inbox.attachment_only')}
+                  </p>
+                ) : null}
+                {attachments.length > 0 && (
+                  <div class="mas-att-list" data-testid={`mas-inbox-attachments-${msg.id}`}>
+                    {attachments.map((att) => {
+                      const safeName = sanitizeUploadFilename(att.filename);
+                      const isDownloading = downloadingId === att.id;
+                      return (
+                        <button
+                          key={att.id}
+                          type="button"
+                          class="mas-att-chip"
+                          data-testid={`mas-att-chip-${att.id}`}
+                          aria-label={t('mobile_assistant_sms.inbox.download_attachment', { name: safeName })}
+                          title={safeName}
+                          disabled={isDownloading}
+                          onClick={() => void handleDownloadAttachment(att)}
+                        >
+                          <AttachmentIcon mimeType={att.mimeType} />
+                          <span class="mas-att-name">{safeName}</span>
+                          <span class="mas-att-size">{formatSmsAttachmentSize(att.sizeBytes)}</span>
+                          <span class="mas-att-action" aria-hidden="true">{isDownloading ? '…' : '↓'}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
-              <p class="mas-msg-body">{msg.body}</p>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
     </section>

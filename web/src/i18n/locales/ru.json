@@ -10010,14 +10010,14 @@
       "option_a_desc": "Не нужны токены, URL или JSON.",
       "option_a_step1": "Команды → Автоматизация → + → Сообщение.",
       "option_a_step2": "Оставьте отправителя пустым, выберите «Запускать немедленно».",
-      "option_a_step3": "Добавьте «IM.codes: переслать SMS в IM.codes», передайте отправителя и текст.",
+      "option_a_step3": "Добавьте «IM.codes: переслать SMS в IM.codes», передайте отправителя и текст (а также необязательные «Вложения» для фото, PDF или файлов).",
       "option_a_filter_note": "Вся фильтрация настраивается прямо здесь в IM.codes.",
       "option_b_title": "Вариант B — запасной iPhone без приложения (Webhook)",
       "option_b_desc": "Создайте URL для действия «Получить содержимое URL».",
       "option_b_step1": "Создайте webhook ниже и скопируйте одноразовый URL.",
       "option_b_step2": "Команды → Автоматизация → + → Сообщение → Запускать немедленно.",
-      "option_b_step3": "Добавьте «Получить содержимое URL», метод POST, тело JSON.",
-      "option_b_step4": "Передайте поля sender и body и нажмите тест ниже.",
+      "option_b_step3": "Добавьте «Получить содержимое URL», метод POST, тело JSON (или Форма для передачи файлов).",
+      "option_b_step4": "Передайте поля sender и body; в режиме Форма можно добавить необязательные file / attachments (фото, PDF и т. д.) и проверить ниже.",
       "json_template_label": "Минимальный JSON",
       "copy_json": "Копировать JSON",
       "copy_url": "Копировать URL",
@@ -10082,14 +10082,17 @@
     "inbox": {
       "title": "4. Недавние SMS",
       "desc": "Поиск, удаление отдельных сообщений или очистка всех.",
-      "search_placeholder": "Поиск по отправителю или тексту…",
+      "search_placeholder": "Поиск по отправителю, тексту или имени файла…",
       "refresh": "Обновить",
       "clear_all": "Очистить всё",
       "confirm_clear": "Подтвердить",
       "empty": "Сохранённых SMS пока нет.",
       "source_android": "Android",
       "source_ios_shortcut": "Команда iPhone",
-      "source_webhook": "Webhook"
+      "source_webhook": "Webhook",
+      "attachment_only": "Только вложение",
+      "download_attachment": "Скачать {{name}}",
+      "attachment_download_failed": "Не удалось скачать вложение."
     }
   },
   "memoryCenter": {

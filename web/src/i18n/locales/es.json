@@ -10010,14 +10010,14 @@
       "option_a_desc": "Sin tokens, URLs ni plantillas JSON.",
       "option_a_step1": "Abre Atajos → Automatización → + → Mensaje.",
       "option_a_step2": "Deja Remitente vacío (o elige algunos), marca Ejecutar inmediatamente y pulsa Siguiente.",
-      "option_a_step3": "Añade \"IM.codes: Reenviar SMS a IM.codes\", enlaza Remitente y Mensaje y guarda.",
+      "option_a_step3": "Añade \"IM.codes: Reenviar SMS a IM.codes\", enlaza Remitente y Mensaje (más el parámetro opcional Adjuntos para fotos, PDF o archivos) y guarda.",
       "option_a_filter_note": "Todo el filtrado se gestiona aquí mismo en IM.codes.",
       "option_b_title": "Opción B — iPhone secundario sin app (Webhook)",
       "option_b_desc": "Crea una URL dedicada para Obtener contenido de URL en Atajos.",
       "option_b_step1": "Crea un webhook abajo y copia la URL de un solo uso.",
       "option_b_step2": "Atajos → Automatización → + → Mensaje → Ejecutar inmediatamente.",
-      "option_b_step3": "Añade \"Obtener contenido de URL\", método POST, cuerpo JSON.",
-      "option_b_step4": "Añade sender y body desde la entrada del atajo y prueba abajo.",
+      "option_b_step3": "Añade \"Obtener contenido de URL\", método POST, cuerpo JSON (o Formulario para adjuntar archivos).",
+      "option_b_step4": "Añade sender y body; con Formulario puedes añadir campos opcionales file / attachments para fotos o PDF, y prueba abajo.",
       "json_template_label": "JSON mínimo",
       "copy_json": "Copiar JSON",
       "copy_url": "Copiar URL",
@@ -10082,14 +10082,17 @@
     "inbox": {
       "title": "4. Bandeja reciente de SMS",
       "desc": "Busca, borra mensajes individuales o vacía toda la bandeja.",
-      "search_placeholder": "Buscar remitente o texto…",
+      "search_placeholder": "Buscar remitente, texto o nombre de archivo…",
       "refresh": "Actualizar",
       "clear_all": "Vaciar todo",
       "confirm_clear": "Confirmar",
       "empty": "Aún no hay SMS guardados.",
       "source_android": "Android",
       "source_ios_shortcut": "Atajo iPhone",
-      "source_webhook": "Webhook"
+      "source_webhook": "Webhook",
+      "attachment_only": "Solo archivo adjunto",
+      "download_attachment": "Descargar {{name}}",
+      "attachment_download_failed": "No se pudo descargar el archivo adjunto."
     }
   },
   "memoryCenter": {
