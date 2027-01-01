@@ -182,6 +182,7 @@ function formatCompositeAliasIfRaw(input: {
   projectName: string;
   subFallbackLabel: string;
   serverId: string;
+  truncatedAliasMinChars: number;
 }): string | null {
   if (!input.label.includes(':')) return null;
   const parts = input.label.split(':').map((p) => p.trim()).filter(Boolean);
@@ -196,6 +197,8 @@ function formatCompositeAliasIfRaw(input: {
     const id = extractRawSubSessionId(part);
     if (id) detectedSubIds.add(id);
   }
+  const isAliasAtTruncationLimit = input.truncatedAliasMinChars > 0
+    && [...input.label].length >= input.truncatedAliasMinChars;
 
   let modified = false;
   let sawSubSegment = false;
@@ -233,6 +236,21 @@ function formatCompositeAliasIfRaw(input: {
         if (decodedProject) outParts.push(decodedProject);
       } else if (input.sessionMainSlug) {
         outParts.push(decodedProject || decodeSanitizedProjectSlug(input.sessionMainSlug));
+      }
+      continue;
+    }
+    // Truncated auto-generated alias (no canonical sessionKey available): recover from
+    // project context when present, otherwise omit the truncated raw `deck_*` tail.
+    if (
+      i === parts.length - 1
+      && isAliasAtTruncationLimit
+      && /^deck_[a-z0-9_]+$/.test(seg)
+    ) {
+      modified = true;
+      if (decodedProject) {
+        outParts.push(decodedProject);
+      } else if (input.sessionMainSlug) {
+        outParts.push(decodeSanitizedProjectSlug(input.sessionMainSlug));
       }
       continue;
     }
@@ -280,6 +298,8 @@ export function formatReadableSessionDisplayName(input: {
   projectName?: string | null;
   subFallbackLabel?: string;
   serverId?: string | null;
+  /** When positive, trailing `deck_[a-z0-9_]+` segments in aliases at/above this length are treated as truncated raw keys. */
+  truncatedAliasMinChars?: number;
   maxChars?: number;
 }): string {
   const maxChars = input.maxChars ?? 128;
@@ -288,6 +308,7 @@ export function formatReadableSessionDisplayName(input: {
   const fullProject = normalizeDisplayValue(input.projectName);
   const fullSubFallback = normalizeDisplayValue(input.subFallbackLabel);
   const fullServerId = normalizeDisplayValue(input.serverId);
+  const truncatedAliasMinChars = input.truncatedAliasMinChars ?? 0;
 
   const sessionMainSlug = extractRawMainSessionProjectSlug(fullSession);
   const sessionSubId = extractRawSubSessionId(fullSession);
@@ -301,6 +322,7 @@ export function formatReadableSessionDisplayName(input: {
       projectName: fullProject,
       subFallbackLabel: fullSubFallback,
       serverId: fullServerId,
+      truncatedAliasMinChars,
     });
     if (compositeFormatted !== null) {
       return truncateDisplayValue(compositeFormatted, maxChars);
@@ -308,6 +330,19 @@ export function formatReadableSessionDisplayName(input: {
 
     if (!isRawSessionNameToken(fullLabel)) {
       if (sessionSubId && fullLabel === sessionSubId) {
+        return truncateDisplayValue(fullSubFallback, maxChars);
+      }
+      if (
+        truncatedAliasMinChars > 0
+        && [...fullLabel].length >= truncatedAliasMinChars
+        && /^deck_[a-z0-9_]+$/.test(fullLabel)
+      ) {
+        if (fullProject && fullProject !== 'unknown-project' && !isRawSessionNameToken(fullProject)) {
+          return truncateDisplayValue(decodeSanitizedProjectSlug(fullProject), maxChars);
+        }
+        if (sessionMainSlug) {
+          return truncateDisplayValue(decodeSanitizedProjectSlug(sessionMainSlug), maxChars);
+        }
         return truncateDisplayValue(fullSubFallback, maxChars);
       }
       const decodedBare = maybeDecodeBareSlug(fullLabel, sessionMainSlug);
@@ -327,6 +362,7 @@ export function formatReadableSessionDisplayName(input: {
       projectName: fullProject,
       subFallbackLabel: fullSubFallback,
       serverId: fullServerId,
+      truncatedAliasMinChars,
     });
     if (compositeFormatted !== null) {
       return truncateDisplayValue(compositeFormatted, maxChars);

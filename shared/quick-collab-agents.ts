@@ -1163,9 +1163,39 @@ export function formatQuickCollabSessionDisplayName(
     projectName,
     subFallbackLabel,
     serverId,
+    truncatedAliasMinChars: QUICK_COLLAB_LIMITS.MAX_ALIAS_CHARS,
   });
   if (formatted) return formatted;
   return isRawSessionNameToken(key) && subFallbackLabel !== undefined ? subFallbackLabel : key;
+}
+
+/**
+ * UI-only display formatter for Quick-Collab alias strings that lack a separate
+ * canonical `sessionKey` (for example reply `wokeTargets` and inbound `toAlias`).
+ * Never treats a composite `server:session[:sub]` alias as a canonical session key.
+ */
+export function formatQuickCollabAliasDisplayName(
+  alias: string | null | undefined,
+  options?: {
+    sessionKey?: string | null;
+    projectName?: string | null;
+    serverId?: string | null;
+    subFallbackLabel?: string;
+    fallbackLabel?: string;
+  },
+): string {
+  const rawAlias = typeof alias === 'string' ? alias.trim() : '';
+  if (!rawAlias) return options?.fallbackLabel ?? options?.subFallbackLabel ?? '';
+  const formatted = formatReadableSessionDisplayName({
+    sessionName: options?.sessionKey ?? null,
+    label: rawAlias,
+    projectName: options?.projectName ?? null,
+    serverId: options?.serverId ?? null,
+    subFallbackLabel: options?.subFallbackLabel,
+    truncatedAliasMinChars: QUICK_COLLAB_LIMITS.MAX_ALIAS_CHARS,
+  });
+  if (formatted) return formatted;
+  return options?.fallbackLabel ?? options?.subFallbackLabel ?? '';
 }
 
 /**

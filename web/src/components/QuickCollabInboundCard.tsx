@@ -2,6 +2,7 @@ import { useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import type { CollabJumpTarget } from '@shared/cross-server-collab-markers.js';
 import {
+  formatQuickCollabAliasDisplayName,
   formatQuickCollabSessionDisplayName,
   type ParsedQuickCollabInboundMessage,
 } from '@shared/quick-collab-agents.js';
@@ -67,11 +68,9 @@ export function QuickCollabInboundCard({
     subFallbackLabel,
     message.fromServerId,
   );
-  const visibleToAlias = formatQuickCollabSessionDisplayName(
+  const visibleToAlias = formatQuickCollabAliasDisplayName(
     message.toAlias,
-    message.toAlias,
-    null,
-    subFallbackLabel,
+    { subFallbackLabel },
   );
   const visibleFromServerName = message.fromServerName?.trim() && message.fromServerName.trim() !== message.fromServerId
     ? message.fromServerName.trim()
@@ -120,9 +119,11 @@ export function QuickCollabInboundCard({
             </svg>
             <span>{t('quick_collab.inbound_badge')}</span>
           </span>
-          <span class="chat-quick-collab-inbound-target">
-            → @{visibleToAlias}
-          </span>
+          {visibleToAlias && (
+            <span class="chat-quick-collab-inbound-target">
+              → @{visibleToAlias}
+            </span>
+          )}
           {message.isAll && (
             <span class="chat-quick-collab-inbound-all">@all</span>
           )}

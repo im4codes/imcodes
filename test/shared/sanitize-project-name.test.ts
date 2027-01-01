@@ -72,8 +72,12 @@ describe('decodeSanitizedProjectSlug', () => {
 });
 
 import {
+  QUICK_COLLAB_LIMITS,
+  QUICK_COLLAB_TARGET_KINDS,
+  buildQuickCollabDefaultName,
   buildQuickCollabGroupRosterPreamble,
   buildQuickCollabInboundText,
+  formatQuickCollabAliasDisplayName,
   formatQuickCollabSessionDisplayName,
   resolveQuickCollabMainSessionDisplayName,
 } from '../../shared/quick-collab-agents.js';
@@ -207,5 +211,49 @@ describe('formatReadableSessionDisplayName', () => {
     );
     expect(roster).toContain(`[Host] @${rawChineseSlug}`);
     expect(roster).not.toContain('[Host] @董事长办公室');
+  });
+
+  it('handles alias-only composite, truncated MAX_ALIAS_CHARS, and custom-colon inputs via formatQuickCollabAliasDisplayName', () => {
+    expect(formatQuickCollabAliasDisplayName('office:deck_cd_brain', { subFallbackLabel: '子会话' })).toBe('office:cd');
+    expect(formatQuickCollabAliasDisplayName('office:deck_sub_abc123:abc123', { subFallbackLabel: '子会话' })).toBe('office:子会话');
+    expect(formatQuickCollabAliasDisplayName('u8463_u4e8b_u957f_u529e_u516c_u5ba4', { subFallbackLabel: '子会话' })).toBe('董事长办公室');
+    expect(formatQuickCollabAliasDisplayName('My Team: Notes', { subFallbackLabel: '子会话' })).toBe('My Team: Notes');
+    expect(formatQuickCollabAliasDisplayName('office:deck_notes', { subFallbackLabel: '子会话' })).toBe('office:deck_notes');
+
+    const longProject = '董事长办公室技术与工具对接部';
+    const longSessionKey = `deck_${sanitizeProjectName(longProject)}_brain`;
+    const truncatedComposite = buildQuickCollabDefaultName({
+      serverName: 'office',
+      serverId: 'srv-office',
+      sessionKey: longSessionKey,
+      targetKind: QUICK_COLLAB_TARGET_KINDS.MAIN,
+    });
+    expect([...truncatedComposite].length).toBe(QUICK_COLLAB_LIMITS.MAX_ALIAS_CHARS);
+    // Without context: omit truncated raw segment without guessing.
+    expect(formatQuickCollabAliasDisplayName(truncatedComposite, { subFallbackLabel: '子会话' })).toBe('office');
+    // With canonical sessionKey or projectName context: recover readable name.
+    expect(formatQuickCollabAliasDisplayName(truncatedComposite, {
+      sessionKey: longSessionKey,
+      subFallbackLabel: '子会话',
+    })).toBe(`office:${longProject}`);
+    expect(formatQuickCollabAliasDisplayName(truncatedComposite, {
+      projectName: longProject,
+      subFallbackLabel: '子会话',
+    })).toBe(`office:${longProject}`);
+
+    // Bare truncated deck_* with no server prefix: recover from context or fall back.
+    const bareTruncated = buildQuickCollabDefaultName({
+      serverName: '',
+      serverId: '',
+      sessionKey: longSessionKey,
+      targetKind: QUICK_COLLAB_TARGET_KINDS.MAIN,
+    }).split(':').slice(1).join(':').slice(0, QUICK_COLLAB_LIMITS.MAX_ALIAS_CHARS);
+    const paddedBareTruncated = `${bareTruncated}${'a'.repeat(Math.max(0, QUICK_COLLAB_LIMITS.MAX_ALIAS_CHARS - bareTruncated.length))}`;
+    expect([...paddedBareTruncated].length).toBe(QUICK_COLLAB_LIMITS.MAX_ALIAS_CHARS);
+    expect(formatQuickCollabAliasDisplayName(paddedBareTruncated, { subFallbackLabel: '子会话' })).toBe('子会话');
+    expect(formatQuickCollabAliasDisplayName(paddedBareTruncated, {
+      projectName: longProject,
+      subFallbackLabel: '子会话',
+    })).toBe(longProject);
   });
 });

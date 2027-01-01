@@ -255,6 +255,8 @@ import {
   QUICK_COLLAB_TIMELINE_EVENTS,
   QUICK_COLLAB_WS_MSG,
   buildQuickCollabOriginMirrorBanner,
+  formatQuickCollabAliasDisplayName,
+  formatQuickCollabSessionDisplayName,
   type QuickCollabMirrorReplyPayload,
   type QuickCollabOutboundPayload,
 } from '@shared/quick-collab-agents.js';
@@ -12911,11 +12913,13 @@ const ChatEvent = memo(function ChatEvent({
       const replyText = typeof payload.replyText === 'string' ? payload.replyText : '';
       const fromServerId = typeof payload.fromServerId === 'string' ? payload.fromServerId : '';
       const fromSessionKey = typeof payload.fromSessionKey === 'string' ? payload.fromSessionKey : '';
-      const fromAlias = formatReadableSessionDisplayName({
-        sessionName: fromSessionKey,
-        label: typeof payload.fromAlias === 'string' ? payload.fromAlias : null,
-        subFallbackLabel: t('quick_collab_approval.kind_sub'),
-      });
+      const fromAlias = formatQuickCollabSessionDisplayName(
+        fromSessionKey,
+        typeof payload.fromAlias === 'string' ? payload.fromAlias : null,
+        null,
+        t('quick_collab_approval.kind_sub'),
+        fromServerId,
+      );
       const bannerText = typeof payload.banner === 'string' && payload.banner.trim()
         ? payload.banner
         : (fromServerId && fromSessionKey && payload.fromKind
@@ -13101,7 +13105,9 @@ function QuickCollabReplyThreadMeta({
         <span class="chat-quick-collab-card-woke" data-testid="quick-collab-woke-targets">
           {t('quick_collab.woke_targets_badge', {
             targets: wokeTargets
-              .map((w) => `@${formatReadableSessionDisplayName({ sessionName: w, subFallbackLabel: t('quick_collab_approval.kind_sub') })}`)
+              .map((w) => formatQuickCollabAliasDisplayName(w, { subFallbackLabel: t('quick_collab_approval.kind_sub') }))
+              .filter(Boolean)
+              .map((w) => `@${w}`)
               .join(', '),
           })}
         </span>
