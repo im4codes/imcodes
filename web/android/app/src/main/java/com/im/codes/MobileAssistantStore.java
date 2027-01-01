@@ -882,7 +882,21 @@ public final class MobileAssistantStore {
             List<AckedPushFingerprint> merged = readAckedPushFingerprintsLocked(expectedScope, nowMs);
             for (AckedPushFingerprint entry : additions) {
                 if (entry == null || entry.fingerprint == null || entry.fingerprint.isEmpty()) continue;
-                merged.add(entry);
+                int existingIdx = -1;
+                if (entry.sourceMsgId != null && !entry.sourceMsgId.isEmpty()) {
+                    for (int i = 0; i < merged.size(); i++) {
+                        if (entry.sourceMsgId.equals(merged.get(i).sourceMsgId)) {
+                            existingIdx = i;
+                            break;
+                        }
+                    }
+                }
+                if (existingIdx >= 0) {
+                    // Upsert by non-empty sourceMsgId so duplicate ACKs never mint extra credits.
+                    merged.set(existingIdx, entry);
+                } else {
+                    merged.add(entry);
+                }
             }
             writeAckedPushFingerprintsLocked(expectedScope, merged, nowMs);
             return true;

@@ -413,6 +413,13 @@ final class MobileAssistantSmsSync {
                 for (MobileAssistantSmsHelper.SmsMessageRecord msg : batch) {
                     if (msg == null || msg.id <= lastId) continue;
                     if (msg.id > batchMaxId) batchMaxId = msg.id;
+                    // Consume any matching fallback fingerprint BEFORE filtering so a filtered
+                    // late inbox row still retires its own credit once the watermark advances past it.
+                    int matchedIdx = findBestAckedPushMatch(msg, ackedEntries, consumedAcked);
+                    if (matchedIdx >= 0) {
+                        consumedAcked[matchedIdx] = true;
+                        dedupModified = true;
+                    }
                     MobileAssistantSmsHelper.FilterDecision decision = MobileAssistantSmsHelper.evaluateSmsFilter(msg.sender, msg.body, snapshot.config);
                     if (decision == MobileAssistantSmsHelper.FilterDecision.DROP_OTP) {
                         batchFilteredOtp++;
@@ -424,11 +431,7 @@ final class MobileAssistantSmsSync {
                         batchFiltered.add(msg);
                         continue;
                     }
-                    int matchedIdx = findBestAckedPushMatch(msg, ackedEntries, consumedAcked);
                     if (matchedIdx >= 0) {
-                        // Consume 1-to-1 so a second identical independent SMS is still uploaded.
-                        consumedAcked[matchedIdx] = true;
-                        dedupModified = true;
                         batchAckedPushDuplicates++;
                         batchDeduped.add(msg);
                         continue;
