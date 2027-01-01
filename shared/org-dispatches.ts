@@ -57,6 +57,7 @@ export const ORG_DISPATCH_ENVELOPE_END = 'IMCODES_ORG_DISPATCH_END -->' as const
 export const ORG_DISPATCH_REPORT_PREFIX = '[OrgDispatchReport]' as const;
 export const ORG_DISPATCH_REPORT_IDEMPOTENCY_PREFIX = 'odr_' as const;
 export const ORG_DISPATCH_RECEIPT_FOOTER_LINE = 'Never mark blockers or escalations as completed, and never re-dispatch on receipts.' as const;
+export const ORG_DISPATCH_RECEIPT_AUTO_NOTIFY_LINE = 'Submitting report_dispatch automatically notifies the originating dispatcher; do not send a duplicate direct report when notified or queued (use direct messages only for follow-up).' as const;
 
 export interface OrgDispatchRecord {
   id: string;
@@ -131,7 +132,7 @@ function isReceiptInstructionTail(tail: string): boolean {
       sawBullet = true;
       continue;
     }
-    if (line === KNOWN_RECEIPT_FOOTER_LINE) {
+    if (line === KNOWN_RECEIPT_FOOTER_LINE || line === ORG_DISPATCH_RECEIPT_AUTO_NOTIFY_LINE) {
       continue;
     }
     return false;

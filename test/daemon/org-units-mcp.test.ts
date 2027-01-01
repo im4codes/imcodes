@@ -14,7 +14,8 @@ import {
   ORG_UNIT_MCP_TOOL,
   type OrgUnitTreeSnapshot,
 } from '../../shared/org-units.js';
-import { ORG_DISPATCH_REPORT_ACTION, ORG_DISPATCH_REPORT_PREFIX, parseOrgDispatchEnvelope } from '../../shared/org-dispatches.js';
+import { ORG_DISPATCH_RECEIPT_AUTO_NOTIFY_LINE, ORG_DISPATCH_REPORT_ACTION, ORG_DISPATCH_REPORT_PREFIX, parseOrgDispatchEnvelope } from '../../shared/org-dispatches.js';
+import { COLLAB_SEND_OUTCOMES } from '../../shared/cross-server-collab.js';
 import {
   MCP_TOOL_DISCOVERY_DEFAULT_ACTIVE,
   getMcpToolGroupById,
@@ -327,6 +328,8 @@ describe('org_units_manage MCP tool', () => {
     // Verify receipt instructions distinguish completion vs blocker vs escalation (never completed for blockers/escalations).
     expect(localCalls[0]!.message).toContain('Blocked (keep open)');
     expect(localCalls[0]!.message).toContain('needsDecision: true');
+    expect(localCalls[0]!.message).toContain(ORG_DISPATCH_RECEIPT_AUTO_NOTIFY_LINE);
+    expect(collabCalls[0]!.message).toContain(ORG_DISPATCH_RECEIPT_AUTO_NOTIFY_LINE);
     expect(localCalls[0]!.message).not.toMatch(/Blocked.*status:\s*"completed"/);
     expect(localCalls[0]!.message).not.toMatch(/Escalation.*status:\s*"completed"/);
   });
@@ -1052,6 +1055,7 @@ describe('org_units_manage MCP tool', () => {
     const localSent: Array<{ target: string; message: string; idempotencyKey: string }> = [];
     const collabSent: Array<{ targetServer: string; targetSession: string; message: string; idempotencyKey: string }> = [];
     let failLocal = false;
+    let nextCollabStatus: string = COLLAB_SEND_OUTCOMES.DISPATCHED;
     let nextPatchResponse: Record<string, unknown> = {};
     const fetchMock = vi.fn(async () => new Response(JSON.stringify(nextPatchResponse), {
       status: 200,
@@ -1069,7 +1073,7 @@ describe('org_units_manage MCP tool', () => {
       },
       deliverCollabMessage: async (req: { targetServer: string; targetServerId?: string; targetSession: string; message: string; idempotencyKey: string }) => {
         collabSent.push(req);
-        return { ok: true, status: 'queued' };
+        return { ok: true, status: nextCollabStatus };
       },
     };
 
@@ -1162,7 +1166,8 @@ describe('org_units_manage MCP tool', () => {
       expect(o2.originNotifySkipped).toBe('duplicate');
       expect(localSent).toHaveLength(4);
 
-      // 6. Cross-server origin routes via deliverCollabMessage only (never local).
+      // 6. Cross-server origin with DISPATCHED routes via deliverCollabMessage only and marks originNotified=true.
+      nextCollabStatus = COLLAB_SEND_OUTCOMES.DISPATCHED;
       nextPatchResponse = {
         dispatch: { ...baseDispatch, id: 'row_up_4', dispatchId: 'od_up_4', fromServerId: 'srv-chairman', fromSessionKey: 'deck_chair_brain', resultSummary: 'Cross-server done' },
         changed: true,
@@ -1173,11 +1178,37 @@ describe('org_units_manage MCP tool', () => {
       }, baseOpts);
       expect(c1.status).toBe('ok');
       expect(c1.originNotified).toBe(true);
-      expect(c1.originDeliveryStatus).toBe('queued');
+      expect(c1.originDeliveryStatus).toBe(COLLAB_SEND_OUTCOMES.DISPATCHED);
       expect(localSent).toHaveLength(4);
       expect(collabSent).toHaveLength(1);
       expect(collabSent[0]!.targetServer).toBe('srv-chairman');
       expect(collabSent[0]!.targetSession).toBe('deck_chair_brain');
+
+      // 6b. Cross-server origin with QUEUED_OFFLINE keeps status='ok', reports originNotified=false with clear reason,
+      //     and STILL deduplicates identical retries so it never queues duplicates.
+      nextCollabStatus = COLLAB_SEND_OUTCOMES.QUEUED_OFFLINE;
+      nextPatchResponse = {
+        dispatch: { ...baseDispatch, id: 'row_up_4b', dispatchId: 'od_up_4b', fromServerId: 'srv-chairman', fromSessionKey: 'deck_chair_brain', resultSummary: 'Queued while offline' },
+        changed: true,
+      };
+      const cOff1 = await invokeOrgUnitsManage({
+        action: ORG_UNIT_MCP_ACTIONS.REPORT_DISPATCH,
+        dispatch: { dispatchId: 'od_up_4b', targetUnitId: 'u_sales', status: 'completed', resultSummary: 'Queued while offline' },
+      }, baseOpts);
+      expect(cOff1.status).toBe('ok');
+      expect(cOff1.originNotified).toBe(false);
+      expect(cOff1.originDeliveryStatus).toBe(COLLAB_SEND_OUTCOMES.QUEUED_OFFLINE);
+      expect(String(cOff1.originNotifyError)).toMatch(/offline/i);
+      expect(String(cOff1.originNotifyError)).toMatch(/do not resend/i);
+      expect(collabSent).toHaveLength(2);
+      const cOffDup = await invokeOrgUnitsManage({
+        action: ORG_UNIT_MCP_ACTIONS.REPORT_DISPATCH,
+        dispatch: { dispatchId: 'od_up_4b', targetUnitId: 'u_sales', status: 'completed', resultSummary: 'Queued while offline' },
+      }, baseOpts);
+      expect(cOffDup.status).toBe('ok');
+      expect(cOffDup.originNotified).toBe(false);
+      expect(cOffDup.originNotifySkipped).toBe('duplicate');
+      expect(collabSent).toHaveLength(2);
 
       // 7. Offline/failed origin delivery degrades cleanly (status ok) and stays retryable.
       failLocal = true;

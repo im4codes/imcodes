@@ -6,6 +6,8 @@ import { cleanup, fireEvent, render } from '@testing-library/preact';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  ORG_DISPATCH_RECEIPT_AUTO_NOTIFY_LINE,
+  ORG_DISPATCH_RECEIPT_FOOTER_LINE,
   ORG_DISPATCH_REPORT_ACTION,
   formatOrgDispatchEnvelope,
   parseOrgDispatchDeliveryMessage,
@@ -83,7 +85,8 @@ function makeDeliveryMessage(overrides?: {
     ...(details ? [`Details: ${details}`] : []),
     `Receipt (${ORG_DISPATCH_REPORT_ACTION}):`,
     `- Completed: dispatch={ dispatchId: "${dispatchId}", targetUnitId: "${toUnitId}", status: "completed", resultSummary: "..." }`,
-    'Never mark blockers or escalations as completed, and never re-dispatch on receipts.',
+    ORG_DISPATCH_RECEIPT_FOOTER_LINE,
+    ORG_DISPATCH_RECEIPT_AUTO_NOTIFY_LINE,
   ].join('\n');
 }
 

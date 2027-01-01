@@ -8,6 +8,7 @@
 import { randomUUID } from 'node:crypto';
 import {
   ORG_DISPATCH_API_PATH,
+  ORG_DISPATCH_RECEIPT_AUTO_NOTIFY_LINE,
   ORG_DISPATCH_RECEIPT_FOOTER_LINE,
   ORG_DISPATCH_REPORT_ACTION,
   ORG_DISPATCH_STATUS,
@@ -21,6 +22,7 @@ import {
   validateOrgDispatchId,
   type OrgDispatchRecord,
 } from '../../shared/org-dispatches.js';
+import { COLLAB_SEND_OUTCOMES } from '../../shared/cross-server-collab.js';
 import type { OrgUnitTreeSnapshot } from '../../shared/org-units.js';
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
 import { sanitizeMcpErrorMessage } from '../../shared/mcp-error-sanitize.js';
@@ -249,6 +251,7 @@ function buildDispatchDeliveryMessage(params: {
     `- Blocked (keep open): dispatch={ ${baseKey}, resultSummary: "Blocked: ..." }`,
     `- Escalation / decision needed (keep open): dispatch={ ${baseKey}, needsDecision: true, resultSummary: "Decision needed: ..." }`,
     ORG_DISPATCH_RECEIPT_FOOTER_LINE,
+    ORG_DISPATCH_RECEIPT_AUTO_NOTIFY_LINE,
   ].join('\n');
 }
 
@@ -947,6 +950,14 @@ export async function reportOrgDispatch(
     };
   }
   rememberDeliveredReportFingerprint(reportDeliveryKey);
+  if (isCrossServer && deliveryResult.status === COLLAB_SEND_OUTCOMES.QUEUED_OFFLINE) {
+    return {
+      ...patchRes,
+      originNotified: false,
+      originDeliveryStatus: COLLAB_SEND_OUTCOMES.QUEUED_OFFLINE,
+      originNotifyError: 'Origin server is offline; report is queued for delivery on reconnect (do not resend).',
+    };
+  }
   return {
     ...patchRes,
     originNotified: true,

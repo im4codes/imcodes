@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import {
   ORG_DISPATCH_DERIVED_BADGE,
   ORG_DISPATCH_MAX_ID_CHARS,
+  ORG_DISPATCH_RECEIPT_AUTO_NOTIFY_LINE,
+  ORG_DISPATCH_RECEIPT_FOOTER_LINE,
   ORG_DISPATCH_REPORT_ACTION,
   ORG_DISPATCH_REPORT_IDEMPOTENCY_PREFIX,
   ORG_DISPATCH_REPORT_PREFIX,
@@ -258,6 +260,30 @@ describe('shared/org-dispatches', () => {
     const mixedParsed = parseOrgDispatchDeliveryMessage(mixedKnownAndCustom);
     expect(mixedParsed?.details).toContain('- send PDF copy to finance');
     expect(mixedParsed?.receiptProtocol).toBeUndefined();
+
+    // New auto-notify receipt tail parses cleanly alongside legacy receipt tails.
+    const withAutoNotify = [
+      envelope,
+      'Task: Roll call',
+      'Details: Please report in.',
+      `Receipt (${ORG_DISPATCH_REPORT_ACTION}):`,
+      '- Completed: dispatch={ dispatchId: "od_1", targetUnitId: "u_sales", status: "completed", resultSummary: "..." }',
+      ORG_DISPATCH_RECEIPT_FOOTER_LINE,
+      ORG_DISPATCH_RECEIPT_AUTO_NOTIFY_LINE,
+    ].join('\n');
+    const autoNotifyParsed = parseOrgDispatchDeliveryMessage(withAutoNotify);
+    expect(autoNotifyParsed?.details).toBe('Please report in.');
+    expect(autoNotifyParsed?.receiptProtocol).toContain(ORG_DISPATCH_RECEIPT_AUTO_NOTIFY_LINE);
+
+    // Auto-notify line alone without known dispatch bullets must NOT be stripped.
+    const autoNotifyOnly = [
+      envelope,
+      'Task: Auto notify only',
+      `Details: Keep note\nReceipt (${ORG_DISPATCH_REPORT_ACTION}):\n${ORG_DISPATCH_RECEIPT_AUTO_NOTIFY_LINE}`,
+    ].join('\n');
+    const autoNotifyOnlyParsed = parseOrgDispatchDeliveryMessage(autoNotifyOnly);
+    expect(autoNotifyOnlyParsed?.details).toContain(ORG_DISPATCH_RECEIPT_AUTO_NOTIFY_LINE);
+    expect(autoNotifyOnlyParsed?.receiptProtocol).toBeUndefined();
 
     // Mid-message mention must NEVER match
     expect(parseOrgDispatchDeliveryMessage(`FYI here is the marker:\n${envelope}\nTask: Fake`)).toBeNull();
