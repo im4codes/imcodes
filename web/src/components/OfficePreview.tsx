@@ -59,6 +59,7 @@ export interface OfficePreviewControlsHandle {
   fallbackLocal: () => void;
   openInOnlyOffice?: () => void;
   triggerDownload?: () => void;
+  setMode?: (nextMode: 'view' | 'edit') => void;
 }
 export const COLLABORA_RELOAD_UNMOUNT_WAIT_MS = 400;
 export const COLLABORA_VIEWPORT_CAPTURE_TIMEOUT_MS = 250;
@@ -2095,6 +2096,8 @@ function OnlyOfficeEmbeddedEditor({
   const hasDownloadAction = Boolean(onDownload);
   const onDownloadRef = useRef(onDownload);
   onDownloadRef.current = onDownload;
+  const onModeChangeRef = useRef(onModeChange);
+  onModeChangeRef.current = onModeChange;
 
   useEffect(() => {
     if (!controlsHandleRef) return;
@@ -2102,6 +2105,7 @@ function OnlyOfficeEmbeddedEditor({
       toggleFullscreen: () => onToggleFullscreenRef.current(),
       fallbackLocal: () => onFallbackLocalRef.current?.(),
       triggerDownload: () => onDownloadRef.current?.(),
+      setMode: (nextMode) => onModeChangeRef.current(nextMode),
     };
     controlsHandleRef.current = handle;
     return () => {
@@ -3835,8 +3839,9 @@ function OfficePreviewDocument({
             setPreferOnlyOffice(true);
             return;
           }
+          const isByteNotFound = e instanceof ApiError && e.status === 404;
           const { denied, msg } = isAuthDeniedConfigError(e);
-          if (denied) {
+          if (denied || isByteNotFound) {
             setData(null);
             setAuthDeniedError(msg || 'Access denied');
             setOoState({ loading: false, config: null, forceLocal: false });

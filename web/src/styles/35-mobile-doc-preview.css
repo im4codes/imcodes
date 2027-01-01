@@ -21,8 +21,11 @@
   display: none !important;
 }
 
-.floating-panel:has(.cloud-docs-preview-header.is-mobile-unified) > .floating-panel-content {
+.floating-panel:not(:has(> .floating-panel-safe-area)):has(.cloud-docs-preview-header.is-mobile-unified) > .floating-panel-content {
   padding-top: max(var(--sat, 0px), var(--safe-area-inset-top, 0px), env(safe-area-inset-top, 0px));
+}
+
+.floating-panel:has(.cloud-docs-preview-header.is-mobile-unified) > .floating-panel-content {
   padding-bottom: max(var(--sab, 0px), var(--safe-area-inset-bottom, 0px), env(safe-area-inset-bottom, 0px));
 }
 

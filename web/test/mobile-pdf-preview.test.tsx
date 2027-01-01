@@ -435,6 +435,38 @@ describe('Mobile PDF native preview & clean full-screen chrome', () => {
     });
     vDlForb.unmount();
 
+    // 4b. Server-file PDF with srcUrl returning 404 ENOENT -> authDeniedError (no Retry button)
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: false,
+      status: 404,
+      text: async () => JSON.stringify({ error: 'ENOENT' }),
+    })));
+    const vSrvSrc404 = render(
+      <OfficePreview
+        srcUrl="https://im.example.com/api/server/srv-1/file?dl=1"
+        serverId="srv-1"
+        mimeType="application/pdf"
+        path="/docs/gone.pdf"
+      />,
+    );
+    await waitFor(() => expect(vSrvSrc404.getByTestId('office-preview-auth-error')).toBeTruthy());
+    expect(vSrvSrc404.queryByTestId('office-preview-retry-onlyoffice')).toBeNull();
+    vSrvSrc404.unmount();
+
+    // 4c. Server-file PDF without srcUrl (config returns fileUrl) where fileUrl GET returns 404 ENOENT -> authDeniedError
+    fetchOnlyOfficeConfigMock.mockClear();
+    const vSrvUrl404 = render(
+      <OfficePreview
+        serverId="srv-1"
+        mimeType="application/pdf"
+        path="/docs/gone-recent.pdf"
+      />,
+    );
+    await waitFor(() => expect(vSrvUrl404.getByTestId('office-preview-auth-error')).toBeTruthy());
+    expect(fetchOnlyOfficeConfigMock).toHaveBeenCalledTimes(1);
+    expect(vSrvUrl404.queryByTestId('office-preview-retry-onlyoffice')).toBeNull();
+    vSrvUrl404.unmount();
+
     // 5. Restricted server-file PDF (allowDownload=false): SINGLE config fetch, NO local fallback button
     fetchOnlyOfficeConfigMock.mockClear();
     fetchOnlyOfficeConfigMock.mockResolvedValueOnce({
@@ -549,6 +581,9 @@ describe('Mobile PDF native preview & clean full-screen chrome', () => {
     const css = fs.readFileSync(resolve(dir, '../src/styles/35-mobile-doc-preview.css'), 'utf-8');
     expect(css).toContain('.floating-panel:has(.cloud-docs-preview-header.is-mobile-unified)');
     expect(css).toContain('.floating-panel:has(.cloud-docs-preview-header.is-mobile-unified) > .floating-panel-titlebar');
+    // Top safe-area padding MUST apply only when no direct .floating-panel-safe-area sibling exists (prevents 2x 94px on phones!)
+    expect(css).toContain('.floating-panel:not(:has(> .floating-panel-safe-area)):has(.cloud-docs-preview-header.is-mobile-unified) > .floating-panel-content');
+    expect(css).not.toMatch(/\.floating-panel:has\(\.cloud-docs-preview-header\.is-mobile-unified\)\s*>\s*\.floating-panel-content\s*\{[^}]*padding-top:/);
   });
 
   it('resets preferOnlyOffice when switching rapidly from PDF A to PDF B', async () => {

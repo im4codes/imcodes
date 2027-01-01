@@ -3956,6 +3956,7 @@ export function FileBrowser({
           <FileBrowserMobileOfficeControls
             state={officeControlsState}
             controlsHandleRef={officeControlsHandleRef}
+            hasNativeDownload={Boolean(serverId && preview.downloadId)}
           />
         )}
         {preview.status === 'office'
