@@ -198,6 +198,10 @@ html[data-theme="light"] .agent-session-picker-clear:hover:not(:disabled) {
   color: #b91c1c;
 }
 
+html[data-theme="light"] .agent-session-picker-row {
+  color: #0f172a;
+}
+
 html[data-theme="light"] .agent-session-picker-row:hover {
   background: #f0f9ff;
   border-color: rgba(2, 132, 199, 0.48);

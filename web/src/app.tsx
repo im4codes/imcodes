@@ -33090,6 +33090,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     <OrgUnitsModalsHost
       accountUserId={auth?.userId ?? null}
       selectedServerId={selectedServerId}
+      activeSession={activeSession}
       servers={servers}
       sessions={sessions}
       ws={boundRenderWs}

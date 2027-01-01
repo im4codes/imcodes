@@ -290,6 +290,16 @@
   min-width: 0;
 }
 
+.org-form-field .agent-session-picker-trigger-wrap {
+  flex: 0 0 auto;
+  width: 100%;
+}
+
+.org-binding-session-picker-wrap {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+
 .org-form-field--full {
   grid-column: 1 / -1;
 }

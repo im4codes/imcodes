@@ -25,6 +25,7 @@ export interface OrgUnitsHostServerLike {
 export interface OrgUnitsModalsHostProps {
   accountUserId?: string | null;
   selectedServerId: string | null;
+  activeSession?: string | null;
   servers: readonly OrgUnitsHostServerLike[];
   sessions: readonly SessionInfo[];
   ws: WsClient | null;
@@ -39,6 +40,7 @@ export interface OrgUnitsModalsHostProps {
 export function OrgUnitsModalsHost({
   accountUserId,
   selectedServerId,
+  activeSession = null,
   servers,
   sessions,
   ws,
@@ -63,9 +65,19 @@ export function OrgUnitsModalsHost({
     return null;
   }, [getServerWs, selectedServerId, ws]);
 
+  const serverNamesById = useMemo<Record<string, string>>(() => {
+    const map: Record<string, string> = {};
+    for (const srv of servers) {
+      if (srv.id && srv.name) map[srv.id] = srv.name;
+    }
+    return map;
+  }, [servers]);
+
   const knownMainSessions = useMemo<OrgManagerSessionOption[]>(() => {
     if (!modalState.managerOpen || !selectedServerId) return [];
-    const serverName = servers.find((s) => s.id === selectedServerId)?.name;
+    const server = servers.find((s) => s.id === selectedServerId);
+    const serverName = server?.name;
+    const serverOnline = server ? (server.online ?? server.status === 'online') : null;
     return sessions
       .filter((s) => s.role === 'brain' && !s.name.startsWith('deck_sub_'))
       .map((s) => ({
@@ -74,6 +86,7 @@ export function OrgUnitsModalsHost({
         sessionKey: s.name,
         label: s.label ? formatLabel(s.label) : s.project,
         project: s.project,
+        online: serverOnline === null ? null : (serverOnline && s.state !== 'stopped'),
       }));
   }, [modalState.managerOpen, selectedServerId, servers, sessions]);
 
@@ -131,6 +144,9 @@ export function OrgUnitsModalsHost({
     return (
       <OrgUnitsManagerModal
         accountUserId={accountUserId}
+        activeServerId={selectedServerId}
+        activeSessionKey={activeSession}
+        serverNamesById={serverNamesById}
         initialUnitId={modalState.managerInitialUnitId}
         knownMainSessions={knownMainSessions}
         knownProjects={knownProjects}

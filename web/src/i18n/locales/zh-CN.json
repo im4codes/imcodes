@@ -9024,6 +9024,8 @@
       "bindButton": "绑定",
       "selectProjectPlaceholder": "选择项目…",
       "selectSessionPlaceholder": "选择主会话…",
+      "pickHeadSessionTitle": "选择负责人会话",
+      "pickBindingSessionTitle": "选择要绑定的会话",
       "projectKeyPlaceholder": "项目标识",
       "sessionKeyPlaceholder": "serverId:sessionName"
     },

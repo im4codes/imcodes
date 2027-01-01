@@ -3,13 +3,15 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/preact';
-import { ORG_UNIT_KINDS, type OrgUnitRecord, type OrgUnitTreeSnapshot } from '@shared/org-units.js';
+import { ORG_UNIT_BINDING_TARGET_TYPES, ORG_UNIT_KINDS, type OrgUnitRecord, type OrgUnitTreeSnapshot } from '@shared/org-units.js';
 
 const mockCreate = vi.fn();
 const mockUpdate = vi.fn();
 const mockDelete = vi.fn();
 const mockBind = vi.fn();
 const mockFetch = vi.fn();
+const mockFetchChannelSessionOptions = vi.fn();
+const mockListQuickCollabCandidates = vi.fn();
 
 vi.mock('../src/org-units-api.js', () => ({
   fetchOrgUnitTreeSnapshot: (...args: unknown[]) => mockFetch(...args),
@@ -17,6 +19,14 @@ vi.mock('../src/org-units-api.js', () => ({
   updateOrgUnitApi: (...args: unknown[]) => mockUpdate(...args),
   deleteOrgUnitApi: (...args: unknown[]) => mockDelete(...args),
   upsertOrgUnitBindingApi: (...args: unknown[]) => mockBind(...args),
+}));
+
+vi.mock('../src/api/channels.js', () => ({
+  fetchChannelSessionOptions: (...args: unknown[]) => mockFetchChannelSessionOptions(...args),
+}));
+
+vi.mock('../src/api/quick-collab.js', () => ({
+  listQuickCollabCandidates: (...args: unknown[]) => mockListQuickCollabCandidates(...args),
 }));
 
 vi.mock('react-i18next', () => ({
@@ -32,7 +42,15 @@ import { __resetOrgUnitsStoreForTests, applyOrgUnitsSnapshot } from '../src/stor
 import { ApiError } from '../src/api.js';
 import zhCN from '../src/i18n/locales/zh-CN.json';
 
-function makeUnit(id: string, parentId: string | null, kind: OrgUnitRecord['kind'], name: string, identityContent = ''): OrgUnitRecord {
+function makeUnit(
+  id: string,
+  parentId: string | null,
+  kind: OrgUnitRecord['kind'],
+  name: string,
+  identityContent = '',
+  headServerId: string | null = null,
+  headSessionKey: string | null = null,
+): OrgUnitRecord {
   return {
     id,
     userId: 'u1',
@@ -41,8 +59,8 @@ function makeUnit(id: string, parentId: string | null, kind: OrgUnitRecord['kind
     name,
     icon: null,
     sortOrder: 0,
-    headServerId: null,
-    headSessionKey: null,
+    headServerId,
+    headSessionKey,
     identityContent,
     identityHash: '',
     identityRevision: 1,
@@ -59,13 +77,17 @@ describe('OrgUnitsManagerModal', () => {
     mockDelete.mockReset();
     mockBind.mockReset();
     mockFetch.mockReset();
+    mockFetchChannelSessionOptions.mockReset();
+    mockListQuickCollabCandidates.mockReset();
+    mockFetchChannelSessionOptions.mockResolvedValue({ servers: [], sessions: [] });
+    mockListQuickCollabCandidates.mockResolvedValue({ currentSubs: [], sameServer: [], remoteServers: [] });
   });
 
   afterEach(() => {
     cleanup();
   });
 
-  it('renders recursive tree, live inheritance preview, cycle/depth-safe parent picker, identity count/save/clear, bindings, and delete modes', async () => {
+  it('renders recursive tree, live inheritance preview, cycle/depth-safe parent picker, unified head picker (select + clear), identity count/save/clear, bindings, and delete modes', async () => {
     const units: OrgUnitRecord[] = [
       makeUnit('g1', null, ORG_UNIT_KINDS.GROUP, 'Holding Group', 'Top rules'),
       makeUnit('s1', 'g1', ORG_UNIT_KINDS.SUBSIDIARY, 'Sub A', 'Sub rules'),
@@ -104,15 +126,25 @@ describe('OrgUnitsManagerModal', () => {
       snapshot: { ...snapshot, version: 4, units: units.filter((u) => u.id !== 's1') },
     });
 
-    const { getByTestId, getByText } = render(
+    const { getByTestId, getByText, queryByTestId } = render(
       <OrgUnitsManagerModal
         accountUserId="u1"
+        activeServerId="srv_1"
+        activeSessionKey="deck_chair_brain"
+        serverNamesById={{ srv_1: 'MainBox', srv_2: 'RemoteBox' }}
         initialUnitId="s1"
-        knownMainSessions={[{ serverId: 'srv_1', serverName: 'MainBox', sessionKey: 'deck_eng_brain', label: 'Eng Lead' }]}
+        knownMainSessions={[
+          { serverId: 'srv_1', serverName: 'MainBox', sessionKey: 'deck_chair_brain', label: 'Chairman', online: true },
+          { serverId: 'srv_1', serverName: 'MainBox', sessionKey: 'deck_eng_brain', label: 'Eng Lead', online: true },
+        ]}
         knownProjects={[{ key: 'repo-beta', label: 'repo-beta' }]}
         onClose={() => {}}
       />,
     );
+
+    // No native head <select> remains.
+    expect(queryByTestId('org-unit-head-select')).toBeNull();
+    expect(getByTestId('org-unit-head-picker-trigger')).toBeTruthy();
 
     // Live inheritance preview includes User -> Holding Group -> Sub A.
     const preview = getByTestId('org-inheritance-preview');
@@ -127,15 +159,23 @@ describe('OrgUnitsManagerModal', () => {
     expect(optionValues).not.toContain('d1');
     expect(optionValues).not.toContain('l6');
 
-    // Unicode code-point count & save identity + head session.
+    // Unicode code-point count & pick head session via AgentSessionPickerModal.
     const identityInput = getByTestId('org-unit-identity-input') as HTMLTextAreaElement;
     fireEvent.input(identityInput, { target: { value: 'Updated 😀' } });
     expect(getByTestId('org-identity-count').textContent).toContain('"count":9');
-    const headSelect = getByTestId('org-unit-head-select') as HTMLSelectElement;
-    headSelect.value = 'srv_1\0deck_eng_brain';
-    headSelect.dispatchEvent(new Event('change', { bubbles: true }));
+
+    fireEvent.click(getByTestId('org-unit-head-picker-trigger'));
     await waitFor(() => {
-      expect(headSelect.value).toBe('srv_1\0deck_eng_brain');
+      expect(getByTestId('org-unit-head-picker-modal')).toBeTruthy();
+      expect(getByTestId('org-unit-head-picker-option-srv_1-deck_eng_brain')).toBeTruthy();
+    });
+    // Active/self session MUST remain selectable even when /candidates omits it.
+    expect(getByTestId('org-unit-head-picker-option-srv_1-deck_chair_brain')).toBeTruthy();
+
+    fireEvent.click(getByTestId('org-unit-head-picker-option-srv_1-deck_eng_brain'));
+    await waitFor(() => {
+      expect(queryByTestId('org-unit-head-picker-modal')).toBeNull();
+      expect(getByTestId('org-unit-head-picker-trigger').textContent).toContain('Eng Lead');
     });
     fireEvent.click(getByTestId('org-save-unit-btn'));
 
@@ -144,6 +184,16 @@ describe('OrgUnitsManagerModal', () => {
         headServerId: 'srv_1',
         headSessionKey: 'deck_eng_brain',
         identityContent: 'Updated 😀',
+      }));
+    });
+
+    // Clear head session via trigger clear button and save -> sends null/null.
+    fireEvent.click(getByTestId('org-unit-head-picker-clear'));
+    fireEvent.click(getByTestId('org-save-unit-btn'));
+    await waitFor(() => {
+      expect(mockUpdate).toHaveBeenCalledWith('s1', expect.objectContaining({
+        headServerId: null,
+        headSessionKey: null,
       }));
     });
 
@@ -171,6 +221,217 @@ describe('OrgUnitsManagerModal', () => {
     fireEvent.click(getByTestId('org-confirm-delete-btn'));
     await waitFor(() => {
       expect(mockDelete).toHaveBeenCalledWith('s1', 'cascade');
+    });
+  });
+
+  it('uses AgentSessionPicker for session bindings across servers, never falls back to raw input when empty, and formats readable binding labels', async () => {
+    const units: OrgUnitRecord[] = [
+      makeUnit('g1', null, ORG_UNIT_KINDS.GROUP, 'Holding Group', '', 'old_srv', 'deck_legacy_brain'),
+      makeUnit('d1', 'g1', ORG_UNIT_KINDS.DEPARTMENT, 'Ops', '', 'srv_2', 'deck_ops_brain'),
+    ];
+    const snapshot: OrgUnitTreeSnapshot = {
+      version: 1,
+      updatedAt: 1000,
+      units,
+      bindings: [
+        { userId: 'u1', targetType: ORG_UNIT_BINDING_TARGET_TYPES.SESSION, targetKey: 'srv_2:deck_ops_brain', unitId: 'g1', updatedAt: 1000 },
+      ],
+    };
+    applyOrgUnitsSnapshot(snapshot, { accountUserId: 'u1' });
+
+    mockFetchChannelSessionOptions.mockResolvedValue({
+      servers: [
+        { id: 'srv_1', name: 'MainBox', online: true },
+        { id: 'srv_2', name: 'RemoteBox', online: true },
+      ],
+      sessions: [
+        { serverId: 'srv_1', serverName: 'MainBox', sessionName: 'deck_chair_brain', sessionLabel: 'Chairman', projectName: 'chair', online: true },
+        { serverId: 'srv_2', serverName: 'RemoteBox', sessionName: 'deck_ops_brain', sessionLabel: 'Ops Lead', projectName: 'ops', online: true },
+        { serverId: 'srv_2', serverName: 'RemoteBox', sessionName: 'deck_sub_worker1', sessionLabel: 'Ops Helper', projectName: null, online: true },
+      ],
+    });
+    mockBind.mockResolvedValueOnce({
+      binding: { userId: 'u1', targetType: ORG_UNIT_BINDING_TARGET_TYPES.SESSION, targetKey: 'srv_2:deck_ops_brain', unitId: 'g1', updatedAt: 2000 },
+      snapshot: { ...snapshot, version: 2 },
+    });
+    mockUpdate.mockResolvedValueOnce({
+      unit: { ...units[0]!, name: 'Holding Group Renamed' },
+      snapshot: { ...snapshot, version: 3 },
+    });
+
+    const { getByTestId, queryByTestId, getByText } = render(
+      <OrgUnitsManagerModal
+        accountUserId="u1"
+        activeServerId="srv_1"
+        activeSessionKey="deck_chair_brain"
+        initialUnitId="g1"
+        knownMainSessions={[]}
+        onClose={() => {}}
+      />,
+    );
+
+    // Unlisted legacy head session stays displayed cleanly and is preserved on unrelated rename.
+    expect(getByTestId('org-unit-head-picker-trigger').textContent).toContain('legacy · old_srv');
+    fireEvent.input(getByTestId('org-unit-name-input'), { target: { value: 'Holding Group Renamed' } });
+    fireEvent.click(getByTestId('org-save-unit-btn'));
+    await waitFor(() => {
+      expect(mockUpdate).toHaveBeenCalledWith('g1', expect.objectContaining({
+        name: 'Holding Group Renamed',
+        headServerId: 'old_srv',
+        headSessionKey: 'deck_legacy_brain',
+      }));
+    });
+
+    // Existing session binding displays readable label (once remote sessions hydrate) with raw key in title.
+    await waitFor(() => {
+      const bindingKeyEl = document.querySelector('.org-binding-key');
+      expect(bindingKeyEl?.getAttribute('title')).toBe('srv_2:deck_ops_brain');
+      expect(bindingKeyEl?.textContent).toContain('Ops Lead');
+    });
+
+    // Switch bindType to SESSION -> ALWAYS renders trigger (never raw text input even with knownMainSessions=[]).
+    const typeSelect = getByTestId('org-binding-type-select') as HTMLSelectElement;
+    typeSelect.value = ORG_UNIT_BINDING_TARGET_TYPES.SESSION;
+    typeSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    await waitFor(() => {
+      expect(queryByTestId('org-binding-key-input')).toBeNull();
+      expect(queryByTestId('org-binding-key-select')).toBeNull();
+      expect(getByTestId('org-binding-session-picker-trigger')).toBeTruthy();
+    });
+
+    // Open binding picker -> switch to remoteServers tab -> opt-in sub-sessions -> pick cross-server main session.
+    fireEvent.click(getByTestId('org-binding-session-picker-trigger'));
+    await waitFor(() => {
+      expect(getByTestId('org-binding-session-picker-modal')).toBeTruthy();
+      expect(getByTestId('org-binding-session-picker-tab-remoteServers')).toBeTruthy();
+    });
+    fireEvent.click(getByTestId('org-binding-session-picker-tab-remoteServers'));
+    await waitFor(() => {
+      expect(getByTestId('org-binding-session-picker-option-srv_2-deck_ops_brain')).toBeTruthy();
+    });
+    // Opt-in sub-session toggle reveals expandable remote sub-session group.
+    const showSubsToggle = getByTestId('org-binding-session-picker-show-subs-toggle') as HTMLInputElement;
+    showSubsToggle.checked = true;
+    showSubsToggle.dispatchEvent(new Event('change', { bubbles: true }));
+    await waitFor(() => {
+      expect(getByTestId('org-binding-session-picker-orphan-toggle-srv_2')).toBeTruthy();
+    });
+    fireEvent.click(getByTestId('org-binding-session-picker-orphan-toggle-srv_2'));
+    await waitFor(() => {
+      expect(getByTestId('org-binding-session-picker-option-srv_2-deck_sub_worker1')).toBeTruthy();
+    });
+    fireEvent.click(getByTestId('org-binding-session-picker-option-srv_2-deck_ops_brain'));
+    await waitFor(() => {
+      expect(queryByTestId('org-binding-session-picker-modal')).toBeNull();
+      expect(getByTestId('org-binding-session-picker-trigger').textContent).toContain('Ops Lead');
+    });
+
+    fireEvent.click(getByTestId('org-add-binding-btn'));
+    await waitFor(() => {
+      expect(mockBind).toHaveBeenCalledWith({
+        targetType: ORG_UNIT_BINDING_TARGET_TYPES.SESSION,
+        targetKey: 'srv_2:deck_ops_brain',
+        unitId: 'g1',
+      });
+    });
+
+    // Switching selected unit resets head trigger to the new unit's head session.
+    fireEvent.click(getByText('Ops'));
+    await waitFor(() => {
+      expect(getByTestId('org-unit-head-picker-trigger').textContent).toContain('Ops Lead');
+    });
+  });
+
+  it('guards nested Escape so picker closes first and keeps OrgUnitsManagerModal open, and skips fetchChannelSessionOptions on relayOrigin', async () => {
+    const units: OrgUnitRecord[] = [
+      makeUnit('g1', null, ORG_UNIT_KINDS.GROUP, 'Relay Group'),
+    ];
+    const snapshot: OrgUnitTreeSnapshot = { version: 1, updatedAt: 1000, units, bindings: [] };
+    applyOrgUnitsSnapshot(snapshot, { accountUserId: 'u1', relayOrigin: 'https://relay.example.com' });
+
+    const onClose = vi.fn();
+    const { getByTestId, queryByTestId } = render(
+      <OrgUnitsManagerModal
+        accountUserId="u1"
+        relayOrigin="https://relay.example.com"
+        activeServerId="srv_r"
+        initialUnitId="g1"
+        knownMainSessions={[{ serverId: 'srv_r', serverName: 'RelayBox', sessionKey: 'deck_r_brain', label: 'Relay Lead', online: true }]}
+        onClose={onClose}
+      />,
+    );
+
+    // Must not call local /api/server fetchChannelSessionOptions when relayOrigin is set.
+    expect(mockFetchChannelSessionOptions).not.toHaveBeenCalled();
+
+    // Open head picker.
+    fireEvent.click(getByTestId('org-unit-head-picker-trigger'));
+    await waitFor(() => {
+      expect(getByTestId('org-unit-head-picker-modal')).toBeTruthy();
+    });
+
+    // First Escape dispatched on window must NOT close OrgUnitsManagerModal while picker is open.
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Escape dispatched on document closes ONLY the picker modal via capture listener.
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    await waitFor(() => {
+      expect(queryByTestId('org-unit-head-picker-modal')).toBeNull();
+    });
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Switching bindType between project and session clears stale selection cleanly.
+    const typeSelect = getByTestId('org-binding-type-select') as HTMLSelectElement;
+    typeSelect.value = ORG_UNIT_BINDING_TARGET_TYPES.SESSION;
+    typeSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    await waitFor(() => {
+      expect(getByTestId('org-binding-session-picker-trigger')).toBeTruthy();
+    });
+    fireEvent.click(getByTestId('org-binding-session-picker-trigger'));
+    await waitFor(() => {
+      expect(getByTestId('org-binding-session-picker-option-srv_r-deck_r_brain')).toBeTruthy();
+    });
+    fireEvent.click(getByTestId('org-binding-session-picker-option-srv_r-deck_r_brain'));
+    await waitFor(() => {
+      expect((getByTestId('org-add-binding-btn') as HTMLButtonElement).disabled).toBe(false);
+    });
+    typeSelect.value = ORG_UNIT_BINDING_TARGET_TYPES.PROJECT;
+    typeSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    await waitFor(() => {
+      expect((getByTestId('org-add-binding-btn') as HTMLButtonElement).disabled).toBe(true);
+    });
+
+    // Second Escape (no picker open) closes OrgUnitsManagerModal.
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps session binding picker trigger rendered when both local and remote sessions are empty', async () => {
+    const units: OrgUnitRecord[] = [makeUnit('g1', null, ORG_UNIT_KINDS.GROUP, 'Empty Group')];
+    const snapshot: OrgUnitTreeSnapshot = { version: 1, updatedAt: 1000, units, bindings: [] };
+    applyOrgUnitsSnapshot(snapshot, { accountUserId: 'u1' });
+
+    const { getByTestId, queryByTestId } = render(
+      <OrgUnitsManagerModal
+        accountUserId="u1"
+        initialUnitId="g1"
+        knownMainSessions={[]}
+        onClose={() => {}}
+      />,
+    );
+
+    const typeSelect = getByTestId('org-binding-type-select') as HTMLSelectElement;
+    typeSelect.value = ORG_UNIT_BINDING_TARGET_TYPES.SESSION;
+    typeSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    await waitFor(() => {
+      expect(queryByTestId('org-binding-key-input')).toBeNull();
+      expect(getByTestId('org-binding-session-picker-trigger')).toBeTruthy();
+    });
+
+    fireEvent.click(getByTestId('org-binding-session-picker-trigger'));
+    await waitFor(() => {
+      expect(getByTestId('org-binding-session-picker-modal')).toBeTruthy();
     });
   });
 
@@ -215,14 +476,12 @@ describe('OrgUnitsManagerModal', () => {
 
     try {
       const modal = getByTestId('org-units-manager-modal');
-      // Portaled directly under document.body, after settingsOverlay, with child overlay class.
       expect(modal.parentElement).toBe(document.body);
       expect(modal.className).toContain('dialog-overlay');
       expect(modal.className).toContain('session-settings-child-overlay');
       const overlays = document.querySelectorAll('.dialog-overlay');
       expect(overlays[overlays.length - 1]).toBe(modal);
 
-      // Submit fails with ApiError(400, org_unit_max_depth) -> localized error key, never raw "API 400:".
       fireEvent.click(getByTestId('org-add-root-btn'));
       fireEvent.input(getByTestId('org-unit-name-input'), { target: { value: 'Too Deep' } });
       fireEvent.click(getByTestId('org-save-unit-btn'));
@@ -232,10 +491,8 @@ describe('OrgUnitsManagerModal', () => {
         expect(alertText).toContain('orgUnits.errors.org_unit_max_depth');
         expect(alertText).not.toContain('API 400');
       });
-      // Confirm zh-CN locale actually defines a localized Chinese message for it.
       expect(zhCN.orgUnits.errors.org_unit_max_depth).toContain('层级');
 
-      // Escape closes the topmost modal.
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
       expect(onClose).toHaveBeenCalledTimes(1);
     } finally {

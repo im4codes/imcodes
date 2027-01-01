@@ -9024,6 +9024,8 @@
       "bindButton": "Привязать",
       "selectProjectPlaceholder": "Выберите проект…",
       "selectSessionPlaceholder": "Выберите сессию…",
+      "pickHeadSessionTitle": "Выберите сессию руководителя",
+      "pickBindingSessionTitle": "Выберите сессию для привязки",
       "projectKeyPlaceholder": "Ключ проекта",
       "sessionKeyPlaceholder": "serverId:sessionName"
     },

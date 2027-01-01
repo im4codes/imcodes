@@ -9024,6 +9024,8 @@
       "bindButton": "紐付け",
       "selectProjectPlaceholder": "プロジェクトを選択…",
       "selectSessionPlaceholder": "メインセッションを選択…",
+      "pickHeadSessionTitle": "責任者セッションを選択",
+      "pickBindingSessionTitle": "紐づけるセッションを選択",
       "projectKeyPlaceholder": "プロジェクトキー",
       "sessionKeyPlaceholder": "serverId:sessionName"
     },

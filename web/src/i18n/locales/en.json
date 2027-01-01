@@ -9024,6 +9024,8 @@
       "bindButton": "Bind",
       "selectProjectPlaceholder": "Select project…",
       "selectSessionPlaceholder": "Select main session…",
+      "pickHeadSessionTitle": "Select Head Session",
+      "pickBindingSessionTitle": "Select Session to Bind",
       "projectKeyPlaceholder": "Project key",
       "sessionKeyPlaceholder": "serverId:sessionName"
     },

@@ -559,9 +559,9 @@
   flex-wrap: wrap;
 }
 
-/* Shared AgentSessionPicker modal & trigger (layered cleanly above Work Plan modals) */
+/* Shared AgentSessionPicker modal & trigger (layered cleanly above Org Units / Session Settings / Work Plan modals) */
 .quick-collab-modal-backdrop.agent-session-picker-backdrop {
-  z-index: 10040;
+  z-index: 2147483647;
 }
 
 .agent-session-picker-trigger-wrap {
@@ -642,6 +642,7 @@
   width: 100%;
   text-align: left;
   font: inherit;
+  color: var(--text, #f1f5f9);
   cursor: pointer;
   transition: border-color 0.14s ease, background 0.14s ease;
 }

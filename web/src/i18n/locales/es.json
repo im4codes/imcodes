@@ -9024,6 +9024,8 @@
       "bindButton": "Vincular",
       "selectProjectPlaceholder": "Seleccionar proyecto…",
       "selectSessionPlaceholder": "Seleccionar sesión principal…",
+      "pickHeadSessionTitle": "Seleccionar sesión responsable",
+      "pickBindingSessionTitle": "Seleccionar sesión para vincular",
       "projectKeyPlaceholder": "Clave de proyecto",
       "sessionKeyPlaceholder": "serverId:sessionName"
     },

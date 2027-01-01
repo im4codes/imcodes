@@ -24,6 +24,8 @@ import {
   updateOrgUnitApi,
   upsertOrgUnitBindingApi,
 } from '../org-units-api.js';
+import { fetchChannelSessionOptions } from '../api/channels.js';
+import type { WorkPlanSessionOption } from '../api/work-plans.js';
 import {
   applyOrgUnitsSnapshot,
   buildOrgUnitTreeNodes,
@@ -31,6 +33,13 @@ import {
   useOrgUnitsSnapshot,
   type OrgUnitTreeNode,
 } from '../stores/org-units-store.js';
+import { formatWorkPlanTargetReadable } from '../util/agent-session-picker.js';
+import { resolveSelectedSessionOption } from '../util/channel-plugins-ui.js';
+import {
+  AgentSessionPickerModal,
+  AgentSessionPickerTrigger,
+  hasOpenAgentSessionPicker,
+} from './AgentSessionPicker.js';
 import { resolveOrgUnitErrorMessage } from './org-unit-errors.js';
 
 export interface OrgManagerSessionOption {
@@ -39,16 +48,30 @@ export interface OrgManagerSessionOption {
   sessionKey: string;
   label: string;
   project?: string;
+  online?: boolean | null;
 }
 
 export interface OrgUnitsManagerModalProps {
   accountUserId?: string | null;
   relayOrigin?: string | null;
+  activeServerId?: string | null;
+  activeSessionKey?: string | null;
+  serverNamesById?: Record<string, string> | null;
   initialUnitId?: string | null;
   knownMainSessions?: readonly OrgManagerSessionOption[];
   knownProjects?: readonly { key: string; label: string }[];
   onClose: () => void;
   onOpenQuickInit?: () => void;
+}
+
+function parseSessionBindingKey(raw: string): { serverId: string; sessionName: string } | null {
+  const clean = raw.trim();
+  const idx = clean.indexOf(':');
+  if (idx <= 0 || idx >= clean.length - 1) return null;
+  const serverId = clean.slice(0, idx).trim();
+  const sessionName = clean.slice(idx + 1).trim();
+  if (!serverId || !sessionName) return null;
+  return { serverId, sessionName };
 }
 
 function encodeHeadValue(serverId: string | null | undefined, sessionKey: string | null | undefined): string {
@@ -69,6 +92,9 @@ function decodeHeadValue(raw: string): { headServerId: string | null; headSessio
 export function OrgUnitsManagerModal({
   accountUserId,
   relayOrigin,
+  activeServerId = null,
+  activeSessionKey = null,
+  serverNamesById = null,
   initialUnitId,
   knownMainSessions = [],
   knownProjects = [],
@@ -95,6 +121,13 @@ export function OrgUnitsManagerModal({
   // Binding form.
   const [bindType, setBindType] = useState<OrgUnitBindingTargetType>(ORG_UNIT_BINDING_TARGET_TYPES.PROJECT);
   const [bindKey, setBindKey] = useState('');
+
+  // Unified AgentSessionPicker state (`head` or `binding`).
+  const [activePicker, setActivePicker] = useState<null | 'head' | 'binding'>(null);
+  const [pickedHeadOption, setPickedHeadOption] = useState<WorkPlanSessionOption | null>(null);
+  const [pickedBindingOption, setPickedBindingOption] = useState<WorkPlanSessionOption | null>(null);
+  const [remoteSessions, setRemoteSessions] = useState<WorkPlanSessionOption[]>([]);
+  const [remoteServerNames, setRemoteServerNames] = useState<Record<string, string>>({});
 
   // Delete confirmation panel.
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
@@ -143,6 +176,10 @@ export function OrgUnitsManagerModal({
     setShowDeleteConfirm(false);
     setLocalError('');
     setNotice('');
+    setActivePicker(null);
+    setPickedHeadOption(null);
+    setPickedBindingOption(null);
+    setBindKey('');
     if (isCreating) {
       setDraftName('');
       setDraftKind(creatingParentId ? ORG_UNIT_KINDS.DEPARTMENT : ORG_UNIT_KINDS.GROUP);
@@ -160,9 +197,38 @@ export function OrgUnitsManagerModal({
     }
   }, [creatingParentId, isCreating, selectedUnit?.id, selectedUnit?.updatedAt]);
 
+  const serverNamesByIdRef = useRef(serverNamesById);
+  serverNamesByIdRef.current = serverNamesById;
+
+  useEffect(() => {
+    // fetchChannelSessionOptions queries local /api/server directly without relayOrigin;
+    // skip when viewing a relay-scoped account to prevent cross-account leakage.
+    if (relayOrigin) {
+      setRemoteSessions([]);
+      setRemoteServerNames({});
+      return;
+    }
+    const controller = new AbortController();
+    void fetchChannelSessionOptions(controller.signal, serverNamesByIdRef.current, { includeSubSessions: true })
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        const nextNames: Record<string, string> = {};
+        for (const srv of res.servers) {
+          if (srv.id && srv.name) nextNames[srv.id] = srv.name;
+        }
+        setRemoteServerNames(nextNames);
+        setRemoteSessions(res.sessions);
+      })
+      .catch(() => {
+        // Non-fatal: keep knownMainSessions and any live Quick-Collab candidates.
+      });
+    return () => controller.abort();
+  }, [accountUserId, relayOrigin]);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape' || e.defaultPrevented) return;
+      if (hasOpenAgentSessionPicker()) return;
       const overlays = document.querySelectorAll('.dialog-overlay');
       if (overlays.length > 0 && overlays[overlays.length - 1] !== overlayRef.current) return;
       e.preventDefault();
@@ -307,6 +373,7 @@ export function OrgUnitsManagerModal({
       });
       applyOrgUnitsSnapshot(res.snapshot, { accountUserId, relayOrigin });
       setBindKey('');
+      setPickedBindingOption(null);
       setNotice(t('orgUnits.notice.bindingAdded'));
     } catch (err) {
       setLocalError(resolveOrgUnitErrorMessage(t, err));
@@ -374,20 +441,111 @@ export function OrgUnitsManagerModal({
     );
   });
 
-  const headOptions = useMemo(() => {
-    const items = knownMainSessions.map((s) => ({
-      value: encodeHeadValue(s.serverId, s.sessionKey),
-      label: s.serverName ? `${s.serverName} / ${s.label}` : s.label,
-    }));
-    if (draftHead && !items.some((item) => item.value === draftHead)) {
-      const parsed = decodeHeadValue(draftHead);
-      items.unshift({
-        value: draftHead,
-        label: parsed.headSessionKey ? `${parsed.headServerId ?? ''} / ${parsed.headSessionKey}` : draftHead,
+  const effectiveServerNamesById = useMemo<Record<string, string>>(() => {
+    const map: Record<string, string> = { ...remoteServerNames };
+    if (serverNamesById) {
+      for (const [id, name] of Object.entries(serverNamesById)) {
+        if (id && name) map[id] = name;
+      }
+    }
+    for (const s of knownMainSessions) {
+      if (s.serverId && s.serverName && !map[s.serverId]) {
+        map[s.serverId] = s.serverName;
+      }
+    }
+    return map;
+  }, [knownMainSessions, remoteServerNames, serverNamesById]);
+
+  const availableSessions = useMemo<WorkPlanSessionOption[]>(() => {
+    const byKey = new Map<string, WorkPlanSessionOption>();
+    const upsert = (opt: WorkPlanSessionOption) => {
+      if (!opt.serverId || !opt.sessionName) return;
+      const key = `${opt.serverId}\0${opt.sessionName}`;
+      const existing = byKey.get(key);
+      if (!existing) {
+        byKey.set(key, {
+          ...opt,
+          serverName: opt.serverName || effectiveServerNamesById[opt.serverId] || opt.serverId,
+        });
+        return;
+      }
+      byKey.set(key, {
+        ...existing,
+        serverName: opt.serverName || existing.serverName || effectiveServerNamesById[opt.serverId] || opt.serverId,
+        sessionLabel: existing.sessionLabel || opt.sessionLabel || null,
+        projectName: existing.projectName || opt.projectName || null,
+        projectDir: existing.projectDir || opt.projectDir || null,
+        online: typeof opt.online === 'boolean' ? opt.online : existing.online,
+      });
+    };
+    for (const s of knownMainSessions) {
+      upsert({
+        serverId: s.serverId,
+        serverName: s.serverName || effectiveServerNamesById[s.serverId] || s.serverId,
+        sessionName: s.sessionKey,
+        sessionLabel: s.label || null,
+        projectName: s.project ?? null,
+        online: typeof s.online === 'boolean' ? s.online : null,
       });
     }
-    return items;
-  }, [draftHead, knownMainSessions]);
+    for (const s of remoteSessions) {
+      upsert(s);
+    }
+    return [...byKey.values()];
+  }, [effectiveServerNamesById, knownMainSessions, remoteSessions]);
+
+  const decodedHead = useMemo(() => decodeHeadValue(draftHead), [draftHead]);
+  const selectedHeadOption = useMemo<WorkPlanSessionOption | null>(() => {
+    if (!decodedHead.headServerId || !decodedHead.headSessionKey) return null;
+    if (
+      pickedHeadOption
+      && pickedHeadOption.serverId === decodedHead.headServerId
+      && pickedHeadOption.sessionName === decodedHead.headSessionKey
+    ) {
+      return pickedHeadOption;
+    }
+    return resolveSelectedSessionOption(
+      decodedHead.headServerId,
+      decodedHead.headSessionKey,
+      availableSessions,
+      effectiveServerNamesById,
+    );
+  }, [availableSessions, decodedHead.headServerId, decodedHead.headSessionKey, effectiveServerNamesById, pickedHeadOption]);
+
+  const selectedBindingOption = useMemo<WorkPlanSessionOption | null>(() => {
+    if (bindType !== ORG_UNIT_BINDING_TARGET_TYPES.SESSION || !bindKey.trim()) return null;
+    if (pickedBindingOption && sessionIdentitySessionKey(pickedBindingOption.serverId, pickedBindingOption.sessionName) === bindKey.trim()) {
+      return pickedBindingOption;
+    }
+    const parsed = parseSessionBindingKey(bindKey);
+    if (!parsed) return null;
+    return resolveSelectedSessionOption(
+      parsed.serverId,
+      parsed.sessionName,
+      availableSessions,
+      effectiveServerNamesById,
+    );
+  }, [availableSessions, bindKey, bindType, effectiveServerNamesById, pickedBindingOption]);
+
+  const formatBindingLabel = (targetType: OrgUnitBindingTargetType, targetKey: string): string => {
+    if (targetType !== ORG_UNIT_BINDING_TARGET_TYPES.SESSION) return targetKey;
+    const parsed = parseSessionBindingKey(targetKey);
+    if (!parsed) return targetKey;
+    const resolved = resolveSelectedSessionOption(
+      parsed.serverId,
+      parsed.sessionName,
+      availableSessions,
+      effectiveServerNamesById,
+    );
+    if (!resolved) return targetKey;
+    const hasRichInfo = Boolean(resolved.sessionLabel || resolved.projectName || (resolved.serverName && resolved.serverName !== resolved.serverId));
+    return hasRichInfo
+      ? formatWorkPlanTargetReadable(resolved, t('quick_collab.kind_sub'))
+      : targetKey;
+  };
+
+  const effectiveHostServerId = activeServerId?.trim() || knownMainSessions[0]?.serverId || null;
+  const effectiveHostSessionKey = activeSessionKey?.trim() || null;
 
   const activeError = localError || (storeError ? resolveOrgUnitErrorMessage(t, storeError) : '');
 
@@ -559,21 +717,22 @@ export function OrgUnitsManagerModal({
                     </select>
                   </label>
 
-                  <label class="org-form-field">
+                  <div class="org-form-field">
                     <span class="org-form-label">{t('orgUnits.manager.headSessionLabel')}</span>
-                    <select
-                      class="input"
-                      data-testid="org-unit-head-select"
-                      value={draftHead}
-                      onChange={(e) => setDraftHead((e.target as HTMLSelectElement).value)}
+                    <AgentSessionPickerTrigger
+                      selected={selectedHeadOption}
+                      placeholder={t('orgUnits.manager.noHeadSession')}
                       disabled={busy}
-                    >
-                      <option value="">{t('orgUnits.manager.noHeadSession')}</option>
-                      {headOptions.map((opt) => (
-                        <option key={opt.value} value={opt.value}>{opt.label}</option>
-                      ))}
-                    </select>
-                  </label>
+                      allowClear
+                      testId="org-unit-head-picker-trigger"
+                      clearTestId="org-unit-head-picker-clear"
+                      onOpen={() => setActivePicker('head')}
+                      onClear={() => {
+                        setDraftHead('');
+                        setPickedHeadOption(null);
+                      }}
+                    />
+                  </div>
                 </div>
 
                 <div class="org-form-field">
@@ -691,7 +850,9 @@ export function OrgUnitsManagerModal({
                         {selectedBindings.map((b) => (
                           <div key={`${b.targetType}:${b.targetKey}`} class="org-binding-item">
                             <span class="org-kind-badge">{t(`orgUnits.bindingType.${b.targetType}`)}</span>
-                            <span class="org-binding-key" title={b.targetKey}>{b.targetKey}</span>
+                            <span class="org-binding-key" title={b.targetKey}>
+                              {formatBindingLabel(b.targetType, b.targetKey)}
+                            </span>
                             <button
                               type="button"
                               class="btn btn-secondary btn-sm"
@@ -712,6 +873,8 @@ export function OrgUnitsManagerModal({
                         onChange={(e) => {
                           setBindType((e.target as HTMLSelectElement).value as OrgUnitBindingTargetType);
                           setBindKey('');
+                          setPickedBindingOption(null);
+                          setActivePicker(null);
                         }}
                         disabled={busy}
                       >
@@ -732,25 +895,22 @@ export function OrgUnitsManagerModal({
                             <option key={p.key} value={p.key}>{p.label}</option>
                           ))}
                         </select>
-                      ) : bindType === ORG_UNIT_BINDING_TARGET_TYPES.SESSION && knownMainSessions.length > 0 ? (
-                        <select
-                          class="input"
-                          style={{ flex: 1, minWidth: 160 }}
-                          data-testid="org-binding-key-select"
-                          value={bindKey}
-                          onChange={(e) => setBindKey((e.target as HTMLSelectElement).value)}
-                          disabled={busy}
-                        >
-                          <option value="">{t('orgUnits.manager.selectSessionPlaceholder')}</option>
-                          {knownMainSessions.map((s) => {
-                            const key = sessionIdentitySessionKey(s.serverId, s.sessionKey);
-                            return (
-                              <option key={key} value={key}>
-                                {s.serverName ? `${s.serverName} / ${s.label}` : s.label}
-                              </option>
-                            );
-                          })}
-                        </select>
+                      ) : bindType === ORG_UNIT_BINDING_TARGET_TYPES.SESSION ? (
+                        <div class="org-binding-session-picker-wrap">
+                          <AgentSessionPickerTrigger
+                            selected={selectedBindingOption}
+                            placeholder={t('orgUnits.manager.selectSessionPlaceholder')}
+                            disabled={busy}
+                            allowClear
+                            testId="org-binding-session-picker-trigger"
+                            clearTestId="org-binding-session-picker-clear"
+                            onOpen={() => setActivePicker('binding')}
+                            onClear={() => {
+                              setBindKey('');
+                              setPickedBindingOption(null);
+                            }}
+                          />
+                        </div>
                       ) : (
                         <input
                           class="input"
@@ -758,9 +918,7 @@ export function OrgUnitsManagerModal({
                           data-testid="org-binding-key-input"
                           value={bindKey}
                           onInput={(e) => setBindKey((e.target as HTMLInputElement).value)}
-                          placeholder={bindType === ORG_UNIT_BINDING_TARGET_TYPES.PROJECT
-                            ? t('orgUnits.manager.projectKeyPlaceholder')
-                            : t('orgUnits.manager.sessionKeyPlaceholder')}
+                          placeholder={t('orgUnits.manager.projectKeyPlaceholder')}
                           disabled={busy}
                         />
                       )}
@@ -781,6 +939,32 @@ export function OrgUnitsManagerModal({
           </section>
         </div>
       </div>
+      <AgentSessionPickerModal
+        open={activePicker !== null}
+        title={activePicker === 'head'
+          ? t('orgUnits.manager.pickHeadSessionTitle')
+          : t('orgUnits.manager.pickBindingSessionTitle')}
+        hostServerId={effectiveHostServerId}
+        hostSessionKey={effectiveHostSessionKey}
+        availableSessions={availableSessions}
+        selectedTarget={activePicker === 'head'
+          ? (selectedHeadOption ? { serverId: selectedHeadOption.serverId, sessionName: selectedHeadOption.sessionName } : null)
+          : (selectedBindingOption ? { serverId: selectedBindingOption.serverId, sessionName: selectedBindingOption.sessionName } : null)}
+        accountUserId={accountUserId}
+        relayOrigin={relayOrigin}
+        allowClear
+        testIdPrefix={activePicker === 'head' ? 'org-unit-head-picker' : 'org-binding-session-picker'}
+        onSelect={(next) => {
+          if (activePicker === 'head') {
+            setPickedHeadOption(next);
+            setDraftHead(next ? encodeHeadValue(next.serverId, next.sessionName) : '');
+          } else if (activePicker === 'binding') {
+            setPickedBindingOption(next);
+            setBindKey(next ? sessionIdentitySessionKey(next.serverId, next.sessionName) : '');
+          }
+        }}
+        onClose={() => setActivePicker(null)}
+      />
     </div>
   );
 

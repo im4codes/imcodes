@@ -9024,6 +9024,8 @@
       "bindButton": "綁定",
       "selectProjectPlaceholder": "選擇專案…",
       "selectSessionPlaceholder": "選擇主工作階段…",
+      "pickHeadSessionTitle": "選擇負責人工作階段",
+      "pickBindingSessionTitle": "選擇要綁定的工作階段",
       "projectKeyPlaceholder": "專案識別",
       "sessionKeyPlaceholder": "serverId:sessionName"
     },

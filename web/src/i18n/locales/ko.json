@@ -9024,6 +9024,8 @@
       "bindButton": "연결",
       "selectProjectPlaceholder": "프로젝트 선택…",
       "selectSessionPlaceholder": "메인 세션 선택…",
+      "pickHeadSessionTitle": "담당자 세션 선택",
+      "pickBindingSessionTitle": "연결할 세션 선택",
       "projectKeyPlaceholder": "프로젝트 키",
       "sessionKeyPlaceholder": "serverId:sessionName"
     },
