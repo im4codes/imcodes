@@ -564,8 +564,22 @@ export async function deleteSmsWebhook(
 // Core ingest + dedup + pruning + rule dispatch
 // ---------------------------------------------------------------------------
 
+const SMS_USER_WRITE_LOCK_PREFIX = 'imcodes:mobile-sms-write:';
+
 function withSmsTransaction<T>(db: Database, fn: (tx: Database) => Promise<T>): Promise<T> {
   return typeof db.transaction === 'function' ? db.transaction(fn) : fn(db);
+}
+
+/**
+ * Serialize per-user SMS inserts until COMMIT so BIGSERIAL `seq` allocation order
+ * always matches visibility order across concurrent attachment uploads, JSON batches,
+ * webhooks, and live sync backfills (prevents `afterSeq` cursor skips).
+ */
+async function acquireUserSmsWriteLock(tx: Database, userId: string): Promise<void> {
+  await tx.queryOne(
+    'SELECT pg_advisory_xact_lock(hashtextextended($1, 0))',
+    [`${SMS_USER_WRITE_LOCK_PREFIX}${userId}`],
+  );
 }
 
 async function pruneOldSmsMessages(
@@ -627,10 +641,10 @@ export async function ingestSmsItems(input: {
     deny_keyword: 0,
     whitelist_miss: 0,
   };
-  const insertedMessages: MobileAssistantSmsMessage[] = [];
   const attachedFiles = input.items.length === 1 ? (input.attachments ?? []) : [];
   const attachmentFilenames = attachedFiles.map((att) => att.filename);
   const attachmentSha256s = attachedFiles.map((att) => att.sha256);
+  const allowedItems: NormalizedSmsIngestItem[] = [];
   let attachmentsAccepted = 0;
   let deduped = 0;
   let filteredOtp = 0;
@@ -650,110 +664,100 @@ export async function ingestSmsItems(input: {
       }
       continue;
     }
+    allowedItems.push(item);
+  }
 
-    const dedupKey = computeSmsDedupKey({
-      source: input.source,
-      deviceId: input.deviceId ?? null,
-      webhookId: input.webhookId ?? null,
-      sourceMsgId: item.sourceMsgId,
-      sender: item.sender,
-      body: item.body,
-      receivedAt: item.receivedAt,
-      ...(attachmentSha256s.length > 0 ? { attachmentSha256s } : {}),
-    });
-    const dedupHash = hashSmsDedupKey(dedupKey);
-    const id = `msg_${crypto.randomBytes(12).toString('hex')}`;
-    const resolvedDeviceName = item.deviceName ?? input.deviceName ?? null;
-
-    if (attachedFiles.length === 0) {
-      const inserted = await input.db.queryOne<MobileAssistantSmsMessageRow>(
-        `INSERT INTO mobile_assistant_sms_messages (
-           id, user_id, source, device_id, device_name, webhook_id,
-           source_msg_id, dedup_hash, sender, body, received_at, created_at
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-         ON CONFLICT (user_id, dedup_hash) DO NOTHING
-         RETURNING ${MESSAGE_SELECT_COLUMNS}`,
-        [
-          id,
-          input.userId,
-          input.source,
-          input.deviceId ?? null,
-          resolvedDeviceName,
-          input.webhookId ?? null,
-          item.sourceMsgId,
-          dedupHash,
-          item.sender,
-          item.body,
-          item.receivedAt,
-          now,
-        ],
-      );
-      if (!inserted) {
-        deduped += 1;
-        continue;
-      }
-      insertedMessages.push(toSmsMessage(inserted));
-      continue;
-    }
-
-    // Keep parent message + attachment blobs/metadata inside one DB transaction so
-    // concurrent cursor reads and deletes never observe an attachment-less message.
-    const storage = input.blobStorage ?? resolveMobileAssistantSmsBlobStorage();
+  const insertedMessages: MobileAssistantSmsMessage[] = [];
+  if (allowedItems.length > 0) {
+    const storage = attachedFiles.length > 0
+      ? (input.blobStorage ?? resolveMobileAssistantSmsBlobStorage())
+      : null;
     const writtenRefs: BlobRef[] = [];
-    let committedMsg: MobileAssistantSmsMessage | null = null;
+    let txResult: { inserted: MobileAssistantSmsMessage[]; deduped: number };
+
     try {
-      committedMsg = await withSmsTransaction(input.db, async (tx) => {
-        const inserted = await tx.queryOne<MobileAssistantSmsMessageRow>(
-          `INSERT INTO mobile_assistant_sms_messages (
-             id, user_id, source, device_id, device_name, webhook_id,
-             source_msg_id, dedup_hash, sender, body, received_at, created_at
-           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-           ON CONFLICT (user_id, dedup_hash) DO NOTHING
-           RETURNING ${MESSAGE_SELECT_COLUMNS}`,
-          [
-            id,
-            input.userId,
-            input.source,
-            input.deviceId ?? null,
-            resolvedDeviceName,
-            input.webhookId ?? null,
-            item.sourceMsgId,
-            dedupHash,
-            item.sender,
-            item.body,
-            item.receivedAt,
-            now,
-          ],
-        );
-        if (!inserted) return null;
-        const msg = toSmsMessage(inserted);
-        const saved = await persistMessageAttachments({
-          db: tx,
-          blobStorage: storage,
-          userId: input.userId,
-          messageId: msg.id,
-          attachments: attachedFiles,
-          now,
-          writtenRefs,
-          cleanupOnError: false,
-        });
-        msg.attachments = saved;
-        return msg;
+      txResult = await withSmsTransaction(input.db, async (tx) => {
+        // Acquire per-user transaction-scoped lock BEFORE allocating BIGSERIAL `seq`
+        // across ALL write paths (ordinary JSON, webhook, backfill, and attachments).
+        await acquireUserSmsWriteLock(tx, input.userId);
+
+        const localInserted: MobileAssistantSmsMessage[] = [];
+        let localDeduped = 0;
+
+        for (const item of allowedItems) {
+          const dedupKey = computeSmsDedupKey({
+            source: input.source,
+            deviceId: input.deviceId ?? null,
+            webhookId: input.webhookId ?? null,
+            sourceMsgId: item.sourceMsgId,
+            sender: item.sender,
+            body: item.body,
+            receivedAt: item.receivedAt,
+            ...(attachmentSha256s.length > 0 ? { attachmentSha256s } : {}),
+          });
+          const dedupHash = hashSmsDedupKey(dedupKey);
+          const id = `msg_${crypto.randomBytes(12).toString('hex')}`;
+          const resolvedDeviceName = item.deviceName ?? input.deviceName ?? null;
+
+          const inserted = await tx.queryOne<MobileAssistantSmsMessageRow>(
+            `INSERT INTO mobile_assistant_sms_messages (
+               id, user_id, source, device_id, device_name, webhook_id,
+               source_msg_id, dedup_hash, sender, body, received_at, created_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+             ON CONFLICT (user_id, dedup_hash) DO NOTHING
+             RETURNING ${MESSAGE_SELECT_COLUMNS}`,
+            [
+              id,
+              input.userId,
+              input.source,
+              input.deviceId ?? null,
+              resolvedDeviceName,
+              input.webhookId ?? null,
+              item.sourceMsgId,
+              dedupHash,
+              item.sender,
+              item.body,
+              item.receivedAt,
+              now,
+            ],
+          );
+          if (!inserted) {
+            localDeduped += 1;
+            continue;
+          }
+
+          const msg = toSmsMessage(inserted);
+          if (attachedFiles.length > 0 && storage) {
+            const saved = await persistMessageAttachments({
+              db: tx,
+              blobStorage: storage,
+              userId: input.userId,
+              messageId: msg.id,
+              attachments: attachedFiles,
+              now,
+              writtenRefs,
+              cleanupOnError: false,
+            });
+            msg.attachments = saved;
+          }
+          localInserted.push(msg);
+        }
+
+        return { inserted: localInserted, deduped: localDeduped };
       });
     } catch (err) {
       // Clean up blobs strictly outside the transaction after rollback (including COMMIT failure).
-      if (writtenRefs.length > 0) {
+      if (storage && writtenRefs.length > 0) {
         await deleteAttachmentBlobsBestEffort(storage, writtenRefs);
       }
       throw err;
     }
 
-    if (!committedMsg) {
-      deduped += 1;
-      continue;
+    deduped += txResult.deduped;
+    for (const msg of txResult.inserted) {
+      attachmentsAccepted += msg.attachments?.length ?? 0;
+      insertedMessages.push(msg);
     }
-    attachmentsAccepted += committedMsg.attachments?.length ?? 0;
-    insertedMessages.push(committedMsg);
   }
 
   if (insertedMessages.length > 0) {

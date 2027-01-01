@@ -98,15 +98,41 @@ function createFakeSmsAttachmentDb() {
   let nextSeq = 1;
   let failNextAttachmentInsert = false;
   let failNextCommit = false;
+  const advisoryLockChains = new Map<string, Promise<void>>();
+
+  const acquireAdvisoryLock = async (lockKey: string, heldLocks: Array<() => void>): Promise<void> => {
+    const prev = advisoryLockChains.get(lockKey) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const chain = prev.then(() => next);
+    advisoryLockChains.set(lockKey, chain);
+    heldLocks.push(() => {
+      release();
+      if (advisoryLockChains.get(lockKey) === chain) {
+        advisoryLockChains.delete(lockKey);
+      }
+    });
+    await prev;
+  };
 
   const makeHandle = (
     msgStore: Map<string, MessageRow>,
     attStore: Map<string, AttachmentRow>,
     allocSeq: () => number,
     isTx: boolean,
+    heldLocks: Array<() => void> = [],
   ) => ({
     async query<T>(sql: string, params: unknown[] = []): Promise<T[]> {
       const s = sql.replace(/\s+/g, ' ').trim();
+      if (s.includes('pg_advisory_xact_lock')) {
+        if (isTx) {
+          const lockKey = String(params[0] ?? 'global');
+          await acquireAdvisoryLock(lockKey, heldLocks);
+        }
+        return { pg_advisory_xact_lock: '' } as T;
+      }
       if (s.includes('FROM users')) {
         return [{ id: String(params[0] ?? 'u-alice'), status: 'active', role: 'member' }] as T[];
       }
@@ -162,6 +188,13 @@ function createFakeSmsAttachmentDb() {
 
     async queryOne<T>(sql: string, params: unknown[] = []): Promise<T | null> {
       const s = sql.replace(/\s+/g, ' ').trim();
+      if (s.includes('pg_advisory_xact_lock')) {
+        if (isTx) {
+          const lockKey = String(params[0] ?? 'global');
+          await acquireAdvisoryLock(lockKey, heldLocks);
+        }
+        return { pg_advisory_xact_lock: '' } as T;
+      }
       if (s.includes('FROM users')) {
         return { id: String(params[0] ?? 'u-alice'), status: 'active', role: 'member' } as T;
       }
@@ -361,7 +394,8 @@ function createFakeSmsAttachmentDb() {
       const insertedAttIds: string[] = [];
       const deletedAttIds: string[] = [];
 
-      const txHandle = makeHandle(stagedMessages, stagedAttachments, () => nextSeq++, true);
+      const txHeldLocks: Array<() => void> = [];
+      const txHandle = makeHandle(stagedMessages, stagedAttachments, () => nextSeq++, true, txHeldLocks);
       const origQueryOne = txHandle.queryOne.bind(txHandle);
       const origExecute = txHandle.execute.bind(txHandle);
       txHandle.queryOne = async <R>(sql: string, params: unknown[] = []): Promise<R | null> => {
@@ -389,28 +423,32 @@ function createFakeSmsAttachmentDb() {
         }
       };
 
-      const result = await fn(txHandle as unknown as Database);
-      if (failNextCommit) {
-        failNextCommit = false;
-        throw new Error('simulated_db_commit_failure');
-      }
-
-      for (const id of deletedMsgIds) {
-        msgStore.delete(id);
-        for (const [aid, att] of attStore) {
-          if (att.message_id === id) attStore.delete(aid);
+      try {
+        const result = await fn(txHandle as unknown as Database);
+        if (failNextCommit) {
+          failNextCommit = false;
+          throw new Error('simulated_db_commit_failure');
         }
+
+        for (const id of deletedMsgIds) {
+          msgStore.delete(id);
+          for (const [aid, att] of attStore) {
+            if (att.message_id === id) attStore.delete(aid);
+          }
+        }
+        for (const id of deletedAttIds) attStore.delete(id);
+        for (const id of insertedMsgIds) {
+          const row = stagedMessages.get(id);
+          if (row) msgStore.set(id, row);
+        }
+        for (const id of insertedAttIds) {
+          const row = stagedAttachments.get(id);
+          if (row) attStore.set(id, row);
+        }
+        return result;
+      } finally {
+        for (const release of txHeldLocks) release();
       }
-      for (const id of deletedAttIds) attStore.delete(id);
-      for (const id of insertedMsgIds) {
-        const row = stagedMessages.get(id);
-        if (row) msgStore.set(id, row);
-      }
-      for (const id of insertedAttIds) {
-        const row = stagedAttachments.get(id);
-        if (row) attStore.set(id, row);
-      }
-      return result;
     },
   });
 
@@ -915,5 +953,119 @@ describe('mobile-assistant SMS attachments & multipart ingest', () => {
     expect(db.messages.size).toBe(0);
     expect(db.attachments.size).toBe(0);
     expect(dispatchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('serializes same-user writes across delayed attachment upload and concurrent JSON ingest so afterSeq never skips', async () => {
+    const db = createFakeSmsAttachmentDb();
+    const app = createTestApp(db);
+    const alice = authHeader('u-alice');
+    const bob = authHeader('u-bob');
+
+    const realStorage = createBlobStorageService({ defaultBackend: 'local', localRootDir: blobDir });
+    let markWriteStarted!: () => void;
+    const writeStarted = new Promise<void>((resolve) => { markWriteStarted = resolve; });
+    let releaseWrite!: () => void;
+    const writeGate = new Promise<void>((resolve) => { releaseWrite = resolve; });
+    let delayOnce = true;
+
+    registerMobileAssistantSmsBlobStorage({
+      defaultBackend: realStorage.defaultBackend,
+      async write(input) {
+        if (delayOnce) {
+          delayOnce = false;
+          markWriteStarted();
+          await writeGate;
+        }
+        return realStorage.write(input);
+      },
+      read: (ref) => realStorage.read(ref),
+      exists: (ref) => realStorage.exists(ref),
+      delete: (ref) => realStorage.delete(ref),
+    });
+
+    // Writer A (Alice): attachment upload acquires Alice's advisory lock, gets seq=1, pauses on blob write.
+    const formA = new FormData();
+    formA.set('source', MOBILE_ASSISTANT_SMS_SOURCE.IOS_SHORTCUT);
+    formA.set('sender', 'Finance');
+    formA.set('body', '');
+    formA.set('receivedAt', '1700400000000');
+    formA.append('file', new File([PDF_BYTES_A], 'first-attachment.pdf', { type: 'application/pdf' }));
+    const writerA = app.request(MOBILE_ASSISTANT_SMS_API_PATH.INGEST, {
+      method: 'POST',
+      headers: alice,
+      body: formA,
+    });
+    await writeStarted;
+
+    let writerBSettled = false;
+    let writerB!: Promise<Response>;
+    try {
+      // Writer B (Alice, ordinary JSON): MUST wait for Alice's lock rather than jumping ahead with seq=2.
+      writerB = app.request(MOBILE_ASSISTANT_SMS_API_PATH.INGEST, {
+        method: 'POST',
+        headers: { ...alice, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          source: MOBILE_ASSISTANT_SMS_SOURCE.IOS_SHORTCUT,
+          messages: [{ sender: 'Bank', body: 'Second JSON message', receivedAt: 1_700_400_005_000 }],
+        }),
+      }).then((res) => {
+        writerBSettled = true;
+        return res;
+      });
+
+      // Writer C (Bob, different user): MUST NOT block on Alice's per-user advisory lock.
+      const writerCRes = await app.request(MOBILE_ASSISTANT_SMS_API_PATH.INGEST, {
+        method: 'POST',
+        headers: { ...bob, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          source: MOBILE_ASSISTANT_SMS_SOURCE.IOS_SHORTCUT,
+          messages: [{ sender: 'BobBank', body: 'Independent user write', receivedAt: 1_700_400_006_000 }],
+        }),
+      });
+      expect(writerCRes.status).toBe(200);
+      expect(await writerCRes.json()).toMatchObject({ ok: true, accepted: 1 });
+
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(writerBSettled).toBe(false);
+
+      // Concurrent incremental read for Alice sees nothing yet and keeps cursor at 0.
+      const midRead = await app.request(`${MOBILE_ASSISTANT_SMS_API_PATH.MESSAGES}?afterSeq=0&limit=10`, { headers: alice });
+      expect(await midRead.json()).toMatchObject({ messages: [], nextAfterSeq: 0 });
+    } finally {
+      releaseWrite();
+    }
+
+    const [resA, resB] = await Promise.all([writerA, writerB!]);
+    expect(resA.status).toBe(200);
+    expect(resB.status).toBe(200);
+    const bodyA = await resA.json() as { maxSeq: number };
+    const bodyB = await resB.json() as { maxSeq: number };
+    expect(bodyA.maxSeq).toBeLessThan(bodyB.maxSeq);
+
+    // Sequential incremental reads using returned cursor MUST deliver both messages without skips or duplicates.
+    const page1 = await (await app.request(`${MOBILE_ASSISTANT_SMS_API_PATH.MESSAGES}?afterSeq=0&limit=1`, { headers: alice })).json() as {
+      messages: Array<{ seq: number; sender: string; attachments?: Array<{ filename: string }> }>;
+      nextAfterSeq: number;
+    };
+    expect(page1.messages).toHaveLength(1);
+    expect(page1.messages[0]!.sender).toBe('Finance');
+    expect(page1.messages[0]!.attachments?.[0]?.filename).toBe('first-attachment.pdf');
+    expect(page1.nextAfterSeq).toBe(bodyA.maxSeq);
+
+    const page2 = await (await app.request(`${MOBILE_ASSISTANT_SMS_API_PATH.MESSAGES}?afterSeq=${page1.nextAfterSeq}&limit=1`, { headers: alice })).json() as {
+      messages: Array<{ seq: number; sender: string; body: string }>;
+      nextAfterSeq: number;
+    };
+    expect(page2.messages).toHaveLength(1);
+    expect(page2.messages[0]!.sender).toBe('Bank');
+    expect(page2.messages[0]!.body).toBe('Second JSON message');
+    expect(page2.nextAfterSeq).toBe(bodyB.maxSeq);
+
+    const page3 = await (await app.request(`${MOBILE_ASSISTANT_SMS_API_PATH.MESSAGES}?afterSeq=${page2.nextAfterSeq}&limit=1`, { headers: alice })).json() as {
+      messages: unknown[];
+      nextAfterSeq: number;
+    };
+    expect(page3.messages).toHaveLength(0);
+    expect(page3.nextAfterSeq).toBe(bodyB.maxSeq);
   });
 });
