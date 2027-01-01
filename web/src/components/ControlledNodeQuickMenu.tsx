@@ -4,6 +4,7 @@ import type { MachineListItem } from '../api/machines.js';
 import { openRemoteDesktopWindow } from '../remote-desktop-window.js';
 import { ControlledNodeMachineMenu } from './ControlledNodeMachineMenu.js';
 import { liveControlSessionHub } from '../lib/live-control/session-hub.js';
+import { canUseLocalLiveControl } from '../lib/live-control/capabilities.js';
 
 interface ControlledNodeQuickMenuProps {
   onOpenRemoteDesktop?(machine: MachineListItem): void;
@@ -73,9 +74,11 @@ export function ControlledNodeQuickMenu({
           {onOpenRemoteDesktopWall && <button type="button" class="controlled-node-quick-wall" role="menuitem" aria-label={t('remote_desktop.wall_short_title')} onClick={() => { close(); onOpenRemoteDesktopWall(); }}>
             {t('remote_desktop.wall_short_title')}
           </button>}
-          <button type="button" class="controlled-node-quick-wall" role="menuitem" onClick={() => { close(); liveControlSessionHub.openDock('local'); }}>
-            {t('live_control.local_entry')}
-          </button>
+          {canUseLocalLiveControl() && (
+            <button type="button" class="controlled-node-quick-wall" role="menuitem" onClick={() => { close(); liveControlSessionHub.openDock('local', undefined, { entryContext: 'local' }); }}>
+              {t('live_control.local_entry')}
+            </button>
+          )}
         </>}
       />
     </>

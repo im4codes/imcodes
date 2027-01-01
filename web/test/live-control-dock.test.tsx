@@ -48,6 +48,19 @@ import { registerLiveControlProvider } from '../src/lib/live-control/provider-re
 import type { LiveControlProviderEvents } from '@shared/live-control.js';
 import { resolveScopedAccountUserId } from '../src/api.js';
 
+function stubDesktopMediaDevices(): () => void {
+  const prev = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices');
+  const getDisplayMedia = vi.fn().mockRejectedValue(Object.assign(new Error('not used'), { name: 'NotAllowedError' }));
+  Object.defineProperty(navigator, 'mediaDevices', {
+    configurable: true,
+    value: { getDisplayMedia },
+  });
+  return () => {
+    if (prev) Object.defineProperty(navigator, 'mediaDevices', prev);
+    else delete (navigator as { mediaDevices?: unknown }).mediaDevices;
+  };
+}
+
 describe('LiveControlDock & LiveControlSettingsModal', () => {
   beforeEach(() => {
     currentLang = 'en';
@@ -82,6 +95,7 @@ describe('LiveControlDock & LiveControlSettingsModal', () => {
   });
 
   it('renders localized zh-CN confirmation card, action log, switch_view mode, mic fallback, and install errors', async () => {
+    const restoreMedia = stubDesktopMediaDevices();
     currentLang = 'zh-CN';
     const un1 = liveControlFleetRegistry.registerWallTarget({
       hostKey: 'h1', serverId: 's1', displayName: 'Win10', online: true, canView: true, canExecute: true, slot: 1,
@@ -89,38 +103,48 @@ describe('LiveControlDock & LiveControlSettingsModal', () => {
     const un2 = liveControlFleetRegistry.registerWallTarget({
       hostKey: 'h2', serverId: 's2', displayName: 'Mac', online: true, canView: true, canExecute: true, slot: 2,
     });
-    render(<LiveControlHost />);
+    try {
+      render(<LiveControlHost />);
 
-    await act(async () => {
-      liveControlSessionHub.openDock('local');
-      liveControlFleetRegistry.patchState({
-        localNodeError: 'elevation_declined',
-        lastFallbackReason: 'microphone_denied',
+      await act(async () => {
+        liveControlSessionHub.openDock('local');
+        liveControlFleetRegistry.patchState({
+          localNodeError: 'elevation_declined',
+          lastFallbackReason: 'microphone_denied',
+        });
       });
-      await liveControlSessionHub.executor.executeTool('switch_view', { mode: 'wall_grid' });
-      await liveControlSessionHub.executor.executeTool('operate_fleet', {
-        targets: 'all',
-        action: 'press_key',
-        key: 'Enter',
+
+      expect(screen.getByText('启用本机受控节点失败：已取消管理员授权。')).toBeTruthy();
+      expect(screen.getByText('已自动降级：麦克风权限被拒绝。')).toBeTruthy();
+
+      await act(async () => {
+        await liveControlSessionHub.executor.executeTool('switch_view', { mode: 'wall_grid' });
+        await liveControlSessionHub.executor.executeTool('operate_fleet', {
+          targets: 'all',
+          action: 'press_key',
+          key: 'Enter',
+        });
       });
-    });
 
-    expect(screen.getByText('启用本机受控节点失败：已取消管理员授权。')).toBeTruthy();
-    expect(screen.getByText('已自动降级：麦克风权限被拒绝。')).toBeTruthy();
-    expect(screen.getByRole('alertdialog', { name: '确认批量操控多台电脑' })).toBeTruthy();
-    expect(screen.getByText('即将对 2 台主机执行 按键(Enter)：Win10, Mac')).toBeTruthy();
-    expect(screen.queryByText(/press_key\(/)).toBeNull();
+      // Local-node error banner must hide once view leaves local mode.
+      expect(screen.queryByText('启用本机受控节点失败：已取消管理员授权。')).toBeNull();
+      expect(screen.getByRole('alertdialog', { name: '确认批量操控多台电脑' })).toBeTruthy();
+      expect(screen.getByText('即将对 2 台主机执行 按键(Enter)：Win10, Mac')).toBeTruthy();
+      expect(screen.queryByText(/press_key\(/)).toBeNull();
 
-    await act(async () => {
-      await liveControlSessionHub.executor.stopActions();
-    });
+      await act(async () => {
+        await liveControlSessionHub.executor.stopActions();
+      });
 
-    fireEvent.click(screen.getByRole('button', { name: '流水' }));
-    expect(screen.getByText('切换视图为 桌面墙')).toBeTruthy();
-    expect(screen.queryByText(/wall_grid/)).toBeNull();
-    expect(screen.getByText('已执行全局急停')).toBeTruthy();
-    un1();
-    un2();
+      fireEvent.click(screen.getByRole('button', { name: '流水' }));
+      expect(screen.getByText('切换视图为 桌面墙')).toBeTruthy();
+      expect(screen.queryByText(/wall_grid/)).toBeNull();
+      expect(screen.getByText('已执行全局急停')).toBeTruthy();
+    } finally {
+      un1();
+      un2();
+      restoreMedia();
+    }
   });
 
   it('clears pending draft API key when changing endpoint URL or provider before saving', async () => {
@@ -208,6 +232,9 @@ describe('LiveControlDock & LiveControlSettingsModal', () => {
 
       render(<LiveControlHost />);
       act(() => { liveControlSessionHub.openDock('single'); });
+      // Echo-protection toggle moved out of the dock into Settings modal.
+      expect(screen.queryByRole('button', { name: 'Speaker' })).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: 'Live Control Settings' }));
       const btn = screen.getByRole('button', { name: 'Speaker' });
       expect(btn.getAttribute('aria-pressed')).toBe('false');
       fireEvent.click(btn);
@@ -238,7 +265,275 @@ describe('LiveControlDock & LiveControlSettingsModal', () => {
       const keys = Object.keys((bundle as { live_control: Record<string, string> }).live_control).sort();
       expect(keys).toEqual(baseKeys);
     }
-    expect(baseKeys.length).toBeGreaterThanOrEqual(135);
+    expect(baseKeys.length).toBeGreaterThanOrEqual(167);
+  });
+
+  it('locks single_remote dock to pure host badge, hides local banners/tabs/select, clears stale display errors, and updates on tab switch', () => {
+    const longName = 'VeryLongRemoteLinuxProductionHostNameExceedingSixtyCharacters012345';
+    const un1 = liveControlFleetRegistry.registerPanelTarget({
+      hostKey: 'srv-a:main', serverId: 'srv-a', displayName: 'server 211 (linux)', online: true, canView: true, canExecute: true,
+    });
+    const un2 = liveControlFleetRegistry.registerPanelTarget({
+      hostKey: 'srv-b:main', serverId: 'srv-b', displayName: longName, online: true, canView: true, canExecute: true,
+    });
+    try {
+      const { container } = render(<LiveControlHost />);
+      act(() => {
+        liveControlFleetRegistry.patchState({
+          localScreenDenied: true,
+          lastFallbackReason: 'display_media_denied',
+          localNodeError: 'elevation_declined',
+          configLoaded: true,
+          profiles: [],
+        });
+        liveControlSessionHub.openDock('single', 'srv-a:main', { entryContext: 'single_remote' });
+      });
+
+      const dock = container.querySelector('.live-control-dock')!;
+      expect(dock.getAttribute('data-entry-context')).toBe('single_remote');
+      expect(dock.getAttribute('data-view-mode')).toBe('single');
+      expect(screen.queryByRole('tablist')).toBeNull();
+      expect(screen.queryByRole('combobox')).toBeNull();
+      expect(screen.getByText('server 211 (linux)').getAttribute('title')).toBe('server 211 (linux)');
+      expect(screen.queryByText(/This computer node is not bound/i)).toBeNull();
+      expect(screen.queryByText(/Retry Screen Share/i)).toBeNull();
+      expect(screen.queryByText(/display_media_denied/i)).toBeNull();
+      expect(screen.queryByText(/elevation_declined/i)).toBeNull();
+      expect(liveControlFleetRegistry.getState().localScreenDenied).toBe(false);
+      expect(liveControlFleetRegistry.getState().lastFallbackReason).toBeNull();
+
+      // Idle dock hides Mute, Stop, Interrupt, empty Log, and Speaker toggle.
+      expect(screen.getByRole('button', { name: 'Start Live' })).toBeTruthy();
+      expect(screen.queryByRole('button', { name: 'Mute' })).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Stop' })).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Interrupt' })).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Log' })).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Speaker' })).toBeNull();
+
+      // Unconfigured banner shows with CTA opening settings modal.
+      expect(screen.getByText('No realtime voice model configured yet.')).toBeTruthy();
+      fireEvent.click(screen.getByRole('button', { name: 'Configure' }));
+      expect(liveControlFleetRegistry.getState().settingsOpen).toBe(true);
+      act(() => { liveControlSessionHub.setSettingsOpen(false); });
+
+      // AC2: switching active remote desktop updates focused host badge in single_remote dock.
+      act(() => { liveControlSessionHub.notifyActiveRemoteDesktop('srv-b:main'); });
+      expect(liveControlFleetRegistry.getState().focusedTargetId).toBe('srv-b:main');
+      const badge = container.querySelector('.live-control-host-badge')!;
+      expect(badge.textContent).toBe(longName);
+      expect(badge.getAttribute('title')).toBe(longName);
+
+      // Account reset clears entryContext, configLoaded, and all panel/wall registrations.
+      act(() => { liveControlFleetRegistry.resetAccountState(); });
+      expect(liveControlFleetRegistry.getState().entryContext).toBe('single_remote');
+      expect(liveControlFleetRegistry.getState().configLoaded).toBe(false);
+      expect(liveControlFleetRegistry.getState().targetCount).toBe(0);
+      expect(liveControlFleetRegistry.getTargetsSnapshot()).toEqual([]);
+      expect(liveControlFleetRegistry.getRegisteredTarget('srv-a:main')).toBeUndefined();
+      expect(liveControlFleetRegistry.getRegisteredTarget('srv-b:main')).toBeUndefined();
+    } finally {
+      un1();
+      un2();
+    }
+  });
+
+  it('clears panel and wall targets on resetAccountState and prevents old cleanups from removing new registrations', () => {
+    const sharedGetVideo = () => null;
+    const unPanelOld = liveControlFleetRegistry.registerPanelTarget({
+      hostKey: 'srv-shared', serverId: 'srv-old', displayName: 'Old Panel', online: true, canView: true, canExecute: true, getVideoElement: sharedGetVideo,
+    });
+    const unWallOld = liveControlFleetRegistry.registerWallTarget({
+      hostKey: 'wall-shared', serverId: 'srv-wall-old', displayName: 'Old Wall', online: true, canView: true, canExecute: true, slot: 1, getVideoElement: sharedGetVideo,
+    });
+
+    expect(liveControlFleetRegistry.getState().targetCount).toBe(2);
+    expect(liveControlFleetRegistry.getState().wallTargetCount).toBe(1);
+
+    liveControlFleetRegistry.resetAccountState();
+    expect(liveControlFleetRegistry.getState().targetCount).toBe(0);
+    expect(liveControlFleetRegistry.getState().wallTargetCount).toBe(0);
+    expect(liveControlFleetRegistry.listTargets()).toEqual([]);
+    expect(liveControlFleetRegistry.getTargetsSnapshot()).toEqual([]);
+    expect(liveControlFleetRegistry.getRegisteredTarget('srv-shared')).toBeUndefined();
+    expect(liveControlFleetRegistry.getRegisteredTarget('wall-shared')).toBeUndefined();
+
+    const unPanelNew = liveControlFleetRegistry.registerPanelTarget({
+      hostKey: 'srv-shared', serverId: 'srv-new', displayName: 'New Panel', online: true, canView: true, canExecute: true, getVideoElement: sharedGetVideo,
+    });
+    const unWallNew = liveControlFleetRegistry.registerWallTarget({
+      hostKey: 'wall-shared', serverId: 'srv-wall-new', displayName: 'New Wall', online: true, canView: true, canExecute: true, slot: 1, getVideoElement: sharedGetVideo,
+    });
+
+    unPanelOld();
+    unWallOld();
+    expect(liveControlFleetRegistry.getState().targetCount).toBe(2);
+    expect(liveControlFleetRegistry.getRegisteredTarget('srv-shared')?.serverId).toBe('srv-new');
+    expect(liveControlFleetRegistry.getRegisteredTarget('wall-shared')?.serverId).toBe('srv-wall-new');
+
+    unPanelNew();
+    unWallNew();
+  });
+
+  it('collapses and hides empty activity log button and drawer after disconnect and reopen', async () => {
+    const un1 = liveControlFleetRegistry.registerPanelTarget({
+      hostKey: 'srv-a', serverId: 'srv-a', displayName: 'Remote A', online: true, canView: true, canExecute: true,
+    });
+    try {
+      render(<LiveControlHost />);
+      act(() => {
+        liveControlSessionHub.openDock('single', 'srv-a', { entryContext: 'single_remote' });
+        liveControlFleetRegistry.patchState({ connectionState: 'connected' });
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: 'Log' }));
+      expect(screen.getByText('No voice transcript yet.')).toBeTruthy();
+      expect(screen.getByText('No actions executed yet.')).toBeTruthy();
+
+      await act(async () => {
+        await liveControlSessionHub.disconnect();
+      });
+
+      expect(liveControlFleetRegistry.getState().connectionState).toBe('idle');
+      expect(screen.queryByRole('button', { name: 'Log' })).toBeNull();
+      expect(screen.queryByText('No voice transcript yet.')).toBeNull();
+      expect(screen.queryByText('No actions executed yet.')).toBeNull();
+
+      act(() => {
+        liveControlSessionHub.closeDock();
+        liveControlSessionHub.openDock('single', 'srv-a', { entryContext: 'single_remote' });
+      });
+      expect(screen.queryByRole('button', { name: 'Log' })).toBeNull();
+      expect(screen.queryByText('No voice transcript yet.')).toBeNull();
+    } finally {
+      un1();
+    }
+  });
+
+  it('shows only 3 wall tabs, hides raw hostKey prefixes and redundant Auto-select, and toggles active call buttons cleanly', () => {
+    const unWall = liveControlFleetRegistry.registerWallTarget({
+      hostKey: 'wall-host-1', serverId: 'srv-1', displayName: 'Studio Mac', online: true, canView: true, canExecute: true, slot: 1,
+    });
+    const unPanel = liveControlFleetRegistry.registerPanelTarget({
+      hostKey: 'raw-host-key-9999', serverId: 'srv-2', displayName: 'Backup Box', online: true, canView: true, canExecute: true,
+    });
+    try {
+      render(<LiveControlHost />);
+      act(() => { liveControlSessionHub.openDock('wall_grid', undefined, { entryContext: 'wall' }); });
+
+      const tabs = screen.getAllByRole('tab');
+      expect(tabs.map((el) => el.textContent)).toEqual(['Wall', 'Single', 'Carousel']);
+      expect(screen.getByRole('option', { name: '#1 Studio Mac' })).toBeTruthy();
+      expect(screen.getByRole('option', { name: 'Backup Box' })).toBeTruthy();
+      expect(screen.queryByText(/raw-host-key-9999/)).toBeNull();
+      expect(screen.getByRole('option', { name: 'Auto target' })).toBeTruthy();
+
+      // Switch to single focused target -> redundant Auto target disappears.
+      act(() => { liveControlSessionHub.switchView('single', 'wall-host-1'); });
+      expect(screen.queryByRole('option', { name: 'Auto target' })).toBeNull();
+
+      // Connecting -> Mute disabled, Stop/Disconnect/Log visible, Interrupt hidden.
+      act(() => { liveControlFleetRegistry.patchState({ connectionState: 'connecting', assistantSpeaking: false }); });
+      expect((screen.getByRole('button', { name: 'Mute' }) as HTMLButtonElement).disabled).toBe(true);
+      expect(screen.getByRole('button', { name: 'Stop' })).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Disconnect' })).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Log' })).toBeTruthy();
+      expect(screen.queryByRole('button', { name: 'Interrupt' })).toBeNull();
+
+      // Connected + speaking -> Mute enabled and Interrupt visible.
+      act(() => { liveControlFleetRegistry.patchState({ connectionState: 'connected', assistantSpeaking: true }); });
+      expect((screen.getByRole('button', { name: 'Mute' }) as HTMLButtonElement).disabled).toBe(false);
+      expect(screen.getByRole('button', { name: 'Interrupt' })).toBeTruthy();
+    } finally {
+      unWall();
+      unPanel();
+    }
+  });
+
+  it('hard-blocks local mode when canUseLocalLiveControl() is false and collapses advanced options in settings', async () => {
+    const { canUseLocalLiveControl } = await import('../src/lib/live-control/capabilities.js');
+    expect(canUseLocalLiveControl({ userAgent: 'iPhone', navigator: { userAgent: 'iPhone' } })).toBe(false);
+    expect(canUseLocalLiveControl({
+      userAgent: 'Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X)',
+      navigator: { userAgent: 'Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X)', mediaDevices: { getDisplayMedia: vi.fn() } },
+    })).toBe(false);
+    expect(canUseLocalLiveControl({
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
+      navigator: {
+        userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
+        platform: 'MacIntel',
+        maxTouchPoints: 5,
+        mediaDevices: { getDisplayMedia: vi.fn() },
+      },
+    })).toBe(false);
+    expect(canUseLocalLiveControl({
+      userAgent: 'Mozilla/5.0 (Linux; Android 13; SM-X900) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36',
+      innerWidth: 1280,
+      navigator: {
+        userAgent: 'Mozilla/5.0 (Linux; Android 13; SM-X900) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36',
+        mediaDevices: { getDisplayMedia: vi.fn() },
+      },
+    })).toBe(false);
+    expect(canUseLocalLiveControl({
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0)',
+      navigator: { userAgent: 'Mozilla/5.0 (Windows NT 10.0)' },
+    })).toBe(false);
+    expect(canUseLocalLiveControl({
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X)',
+      navigator: { userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X)', platform: 'MacIntel', maxTouchPoints: 0, mediaDevices: { getDisplayMedia: vi.fn() } },
+    })).toBe(true);
+    expect(canUseLocalLiveControl({
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0)',
+      navigator: { userAgent: 'Mozilla/5.0 (Windows NT 10.0)', maxTouchPoints: 10, mediaDevices: { getDisplayMedia: vi.fn() } },
+    })).toBe(true);
+    expect(canUseLocalLiveControl({
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0)',
+      navigator: { userAgent: 'Mozilla/5.0 (Windows NT 10.0)' },
+      pcApp: { isElectron: true, localNode: {} } as never,
+    })).toBe(true);
+
+    const { container } = render(<LiveControlHost />);
+    const un1 = liveControlFleetRegistry.registerPanelTarget({
+      hostKey: 'srv-a', serverId: 'srv-a', displayName: 'Remote A', online: true, canView: true, canExecute: true,
+    });
+    try {
+      await act(async () => {
+        liveControlSessionHub.openDock('local');
+      });
+      expect(liveControlFleetRegistry.getState().entryContext).toBe('single_remote');
+      expect(liveControlFleetRegistry.getState().viewMode).toBe('single');
+      expect(liveControlFleetRegistry.getState().localScreenDenied).toBe(false);
+      expect(liveControlFleetRegistry.getState().lastFallbackReason).toBeNull();
+
+      act(() => { liveControlSessionHub.openDock('single', 'srv-a', { entryContext: 'single_remote' }); });
+      const toolSwitch = await liveControlSessionHub.executor.executeTool('switch_view', { mode: 'local' }) as { ok: boolean; error?: string };
+      expect(toolSwitch).toEqual({ ok: false, error: 'local_mode_unavailable' });
+      expect(liveControlFleetRegistry.getState().viewMode).toBe('single');
+      expect(liveControlFleetRegistry.getState().focusedTargetId).toBe('srv-a');
+      expect(screen.getByText('Remote A')).toBeTruthy();
+
+      const localFrame = await liveControlSessionHub.visionRouter.captureFrame('#0');
+      expect(localFrame).toBeNull();
+      expect(liveControlFleetRegistry.getState().localScreenDenied).toBe(false);
+      expect(liveControlFleetRegistry.getState().lastFallbackReason).toBeNull();
+
+      act(() => { liveControlSessionHub.switchView('local'); });
+      expect(liveControlFleetRegistry.getState().viewMode).toBe('single');
+
+      const shareOk = await liveControlSessionHub.requestLocalScreenShare();
+      expect(shareOk).toBe(false);
+      expect(liveControlFleetRegistry.getState().localScreenDenied).toBe(false);
+
+      // Settings modal collapses advanced options by default and hides local_node_binding.
+      fireEvent.click(screen.getByRole('button', { name: 'Live Control Settings' }));
+      const details = container.querySelector('details.live-control-advanced') as HTMLDetailsElement;
+      expect(details).toBeTruthy();
+      expect(details.open).toBe(false);
+      expect(screen.queryByText('Local Computer Node')).toBeNull();
+      details.open = true;
+      expect(screen.queryByText('Local Computer Node')).toBeNull();
+    } finally {
+      un1();
+    }
   });
 
   it('auto-scrolls transcript and action log on expand, append, and streaming growth while respecting manual scroll-up > 48px', () => {
@@ -626,18 +921,10 @@ describe('LiveControlDock & LiveControlSettingsModal', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Log' }));
       expect(container.querySelector('.live-control-live-strip')).toBeNull();
 
-      // Collapsing restores it; mobile overflow button toggles secondary menu and closes on Log click.
+      // Collapsing restores the compact strip directly without hiding Log behind an overflow menu.
       fireEvent.click(screen.getByRole('button', { name: 'Log' }));
       expect(container.querySelector('.live-control-live-strip')).toBeTruthy();
-      const moreBtn = screen.getByRole('button', { name: 'More controls' });
-      expect(moreBtn.getAttribute('aria-expanded')).toBe('false');
-      expect(container.querySelector('.live-control-dock')?.classList.contains('is-mobile-menu-open')).toBe(false);
-      fireEvent.click(moreBtn);
-      expect(moreBtn.getAttribute('aria-expanded')).toBe('true');
-      expect(container.querySelector('.live-control-dock')?.classList.contains('is-mobile-menu-open')).toBe(true);
-      fireEvent.click(screen.getByRole('button', { name: 'Log' }));
-      expect(container.querySelector('.live-control-dock')?.classList.contains('is-mobile-menu-open')).toBe(false);
-      fireEvent.click(screen.getByRole('button', { name: 'Log' }));
+      expect(screen.queryByRole('button', { name: 'More controls' })).toBeNull();
       act(() => {
         liveControlFleetRegistry.resetAccountState();
       });

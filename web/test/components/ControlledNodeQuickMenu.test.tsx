@@ -228,32 +228,50 @@ describe('ControlledNodeQuickMenu', () => {
   });
 
   it('centers the only wall entry in the title bar before group tabs and preserves click behavior', async () => {
+    const prevMedia = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices');
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: { getDisplayMedia: vi.fn() },
+    });
     machines = [node({ teamIds: ['team-1'], teamNames: ['Ops'] })];
     const onWall = vi.fn();
-    render(<ControlledNodeQuickMenu onOpenRemoteDesktop={() => {}} onOpenRemoteDesktopWall={onWall} />);
+    try {
+      render(<ControlledNodeQuickMenu onOpenRemoteDesktop={() => {}} onOpenRemoteDesktopWall={onWall} />);
+      fireEvent.click(screen.getByRole('button', { name: 'controlled_nodes.machines_title' }));
+
+      const menu = await screen.findByRole('menu');
+      const wall = screen.getByRole('menuitem', { name: 'remote_desktop.wall_short_title' });
+      const liveEntry = screen.getByRole('menuitem', { name: 'live_control.local_entry' });
+      const titleBar = menu.querySelector('.controlled-node-quick-menu-head')!;
+      const tabs = menu.querySelector('.controlled-node-quick-groups')!;
+      const titleActions = menu.querySelectorAll('.controlled-node-quick-wall');
+      expect(titleActions).toHaveLength(2);
+      expect(titleActions[0]).toBe(wall);
+      expect(titleActions[1]).toBe(liveEntry);
+      expect(titleBar.contains(wall)).toBe(true);
+      expect(titleBar.contains(liveEntry)).toBe(true);
+      expect(wall.parentElement?.classList.contains('controlled-node-quick-menu-title-action')).toBe(true);
+      expect(wall.parentElement?.getAttribute('role')).toBe('none');
+      expect(titleBar.compareDocumentPosition(tabs) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(wall.querySelector('[aria-hidden="true"]')).toBeNull();
+      expect(wall.textContent).toBe('remote_desktop.wall_short_title');
+      expect(menu.textContent).not.toContain('remote_desktop.workspace_wall');
+
+      fireEvent.click(wall);
+      expect(onWall).toHaveBeenCalledTimes(1);
+      await waitFor(() => expect(screen.queryByRole('menu')).toBeNull());
+    } finally {
+      if (prevMedia) Object.defineProperty(navigator, 'mediaDevices', prevMedia);
+      else delete (navigator as { mediaDevices?: unknown }).mediaDevices;
+    }
+  });
+
+  it('hides the local live control entry when local screen capture is unavailable', async () => {
+    machines = [node({})];
+    render(<ControlledNodeQuickMenu onOpenRemoteDesktop={() => {}} onOpenRemoteDesktopWall={() => {}} />);
     fireEvent.click(screen.getByRole('button', { name: 'controlled_nodes.machines_title' }));
-
-    const menu = await screen.findByRole('menu');
-    const wall = screen.getByRole('menuitem', { name: 'remote_desktop.wall_short_title' });
-    const liveEntry = screen.getByRole('menuitem', { name: 'live_control.local_entry' });
-    const titleBar = menu.querySelector('.controlled-node-quick-menu-head')!;
-    const tabs = menu.querySelector('.controlled-node-quick-groups')!;
-    const titleActions = menu.querySelectorAll('.controlled-node-quick-wall');
-    expect(titleActions).toHaveLength(2);
-    expect(titleActions[0]).toBe(wall);
-    expect(titleActions[1]).toBe(liveEntry);
-    expect(titleBar.contains(wall)).toBe(true);
-    expect(titleBar.contains(liveEntry)).toBe(true);
-    expect(wall.parentElement?.classList.contains('controlled-node-quick-menu-title-action')).toBe(true);
-    expect(wall.parentElement?.getAttribute('role')).toBe('none');
-    expect(titleBar.compareDocumentPosition(tabs) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(wall.querySelector('[aria-hidden="true"]')).toBeNull();
-    expect(wall.textContent).toBe('remote_desktop.wall_short_title');
-    expect(menu.textContent).not.toContain('remote_desktop.workspace_wall');
-
-    fireEvent.click(wall);
-    expect(onWall).toHaveBeenCalledTimes(1);
-    await waitFor(() => expect(screen.queryByRole('menu')).toBeNull());
+    expect(await screen.findByRole('menuitem', { name: 'remote_desktop.wall_short_title' })).toBeTruthy();
+    expect(screen.queryByRole('menuitem', { name: 'live_control.local_entry' })).toBeNull();
   });
 
   it('keeps the wall action permission-gated', async () => {

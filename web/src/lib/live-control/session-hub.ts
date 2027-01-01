@@ -22,10 +22,12 @@ import {
 import { getLiveControlConfig, saveLiveControlConfig, type LiveControlConfigUpdate } from '../../api/live-control.js';
 import {
   liveControlFleetRegistry,
+  type LiveControlEntryContext,
   type LiveControlUiState,
   type LiveMicLevelSnapshot,
   type LiveTargetHighlightState,
 } from './fleet-registry.js';
+import { canUseLocalLiveControl } from './capabilities.js';
 import { VisionSourceRouter } from './vision-router.js';
 import { LiveControlActionExecutor } from './control-executor.js';
 import { LiveAudioIo } from './audio-io.js';
@@ -59,6 +61,17 @@ export interface SaveLiveControlConfigOptions {
     clearApiKey?: boolean;
   }>;
 }
+
+export interface OpenLiveControlDockOptions {
+  entryContext?: LiveControlEntryContext;
+}
+
+const LOCAL_DISPLAY_FALLBACK_REASONS = new Set([
+  'display_media_denied',
+  'display_media_unsupported',
+  'display_media_needs_gesture',
+  'display_share_ended',
+]);
 
 export class LiveControlSessionHub {
   readonly visionRouter = new VisionSourceRouter();
@@ -100,18 +113,59 @@ export class LiveControlSessionHub {
     });
   }
 
-  openDock(initialMode?: LiveControlViewMode, initialTargetId?: string): void {
-    liveControlFleetRegistry.patchState({ open: true, lastError: null });
-    void liveControlFleetRegistry.ensureLocalNodeStatus();
+  openDock(
+    initialMode?: LiveControlViewMode,
+    initialTargetId?: string,
+    options?: OpenLiveControlDockOptions,
+  ): void {
+    const canLocal = canUseLocalLiveControl();
+    const rawContext: LiveControlEntryContext = options?.entryContext
+      ?? (initialMode === 'local'
+        ? 'local'
+        : (initialMode === 'wall_grid' || initialMode === 'carousel' ? 'wall' : 'single_remote'));
+    const entryContext: LiveControlEntryContext = (!canLocal && rawContext === 'local')
+      ? 'single_remote'
+      : rawContext;
+    const requestedMode: LiveControlViewMode | undefined = (!canLocal && initialMode === 'local')
+      ? (entryContext === 'wall' ? 'wall_grid' : 'single')
+      : initialMode;
+    const prevState = liveControlFleetRegistry.getState();
+    const clearFallback = entryContext !== 'local'
+      && prevState.lastFallbackReason !== null
+      && LOCAL_DISPLAY_FALLBACK_REASONS.has(prevState.lastFallbackReason);
+    liveControlFleetRegistry.patchState({
+      open: true,
+      entryContext,
+      lastError: null,
+      ...(entryContext !== 'local'
+        ? {
+            localScreenDenied: false,
+            ...(clearFallback ? { lastFallbackReason: null } : {}),
+          }
+        : {}),
+    });
+    if (canLocal) {
+      void liveControlFleetRegistry.ensureLocalNodeStatus();
+    }
     void liveControlFleetRegistry.refreshControllableMachines();
     if (!this.configLoaded) {
       void this.loadConfig();
     }
-    if (initialMode) {
-      this.visionRouter.setViewMode(initialMode, initialTargetId);
+    if (requestedMode) {
+      this.visionRouter.setViewMode(requestedMode, initialTargetId);
     } else if (initialTargetId) {
       this.visionRouter.setViewMode('single', initialTargetId);
+    } else if (!canLocal && prevState.viewMode === 'local') {
+      this.visionRouter.setViewMode('single');
     }
+  }
+
+  notifyActiveRemoteDesktop(hostKey: string): void {
+    if (!hostKey) return;
+    const state = liveControlFleetRegistry.getState();
+    if (!state.open || state.entryContext !== 'single_remote') return;
+    if (state.focusedTargetId === hostKey && state.viewMode === 'single') return;
+    this.visionRouter.setViewMode('single', hostKey);
   }
 
   closeDock(): void {
@@ -127,6 +181,9 @@ export class LiveControlSessionHub {
   }
 
   switchView(mode: LiveControlViewMode, targetId?: string): void {
+    if (mode === 'local' && !canUseLocalLiveControl()) {
+      return;
+    }
     const res = this.visionRouter.setViewMode(mode, targetId);
     if (!res.ok) {
       liveControlFleetRegistry.patchState({ lastError: res.error });
@@ -134,6 +191,7 @@ export class LiveControlSessionHub {
   }
 
   async requestLocalScreenShare(): Promise<boolean> {
+    if (!canUseLocalLiveControl()) return false;
     return this.visionRouter.requestLocalScreenShare();
   }
 
@@ -156,6 +214,7 @@ export class LiveControlSessionHub {
         liveControlFleetRegistry.patchState({
           activeProfileId: res.activeProfileId,
           profiles: res.profiles,
+          configLoaded: true,
           lastError: null,
         });
       }
@@ -195,6 +254,7 @@ export class LiveControlSessionHub {
         liveControlFleetRegistry.patchState({
           activeProfileId: res.activeProfileId,
           profiles: res.profiles,
+          configLoaded: true,
           lastError: null,
         });
         return { ok: true };

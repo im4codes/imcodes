@@ -8670,7 +8670,12 @@
     "mic_listening": "듣는 중",
     "mic_muted": "음소거",
     "mic_speaking": "말하는 중",
-    "more_actions": "더 보기"
+    "more_actions": "더 보기",
+    "no_profile_banner": "실시간 음성 모델이 아직 설정되지 않았습니다.",
+    "no_profile_cta": "설정",
+    "advanced_options": "고급 옵션",
+    "audio_mode_label": "오디오 / 에코 방지 모드",
+    "reason_local_mode_unavailable": "이 기기에서는 로컬 컴퓨터 제어를 사용할 수 없습니다."
   },
   "mobile_assistant": {
     "title": "개인 어시스턴트 (기기 기능)",

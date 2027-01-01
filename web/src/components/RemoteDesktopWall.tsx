@@ -197,7 +197,7 @@ export function RemoteDesktopWall({
           <button
             class="remote-desktop-workspace-chrome-button live-control-trigger-btn"
             type="button"
-            onClick={() => liveControlSessionHub.openDock('wall_grid')}
+            onClick={() => liveControlSessionHub.openDock('wall_grid', undefined, { entryContext: 'wall' })}
             aria-label={t('live_control.title')}
             title={t('live_control.title')}
           >{t('live_control.entry_button')}</button>

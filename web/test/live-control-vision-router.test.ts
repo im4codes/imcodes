@@ -115,22 +115,29 @@ describe('VisionSourceRouter', () => {
         notifyCaptureStarted();
       }),
     });
+    const prevPcApp = (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__;
+    (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__ = { isElectron: true, localNode: {} };
     Object.defineProperty(navigator, 'mediaDevices', {
       configurable: true,
       value: undefined,
     });
-    liveControlFleetRegistry.setManualLocalNodeId('node_a');
-    slowRouter.setViewMode('local');
-    const pA = slowRouter.captureFrame();
-    await captureStarted;
-    expect(resolveA).toBeTypeOf('function');
-    // Rebind A -> B before screenshot for A resolves.
-    liveControlFleetRegistry.setManualLocalNodeId('node_b');
-    resolveA!({
-      frame: { targetId: 'node_a', width: 960, height: 540, mimeType: 'image/jpeg', dataBase64: 'staleA', capturedAt: 1 },
-    });
-    expect(await pA).toBeNull();
-    slowRouter.dispose();
+    try {
+      liveControlFleetRegistry.setManualLocalNodeId('node_a');
+      slowRouter.setViewMode('local');
+      const pA = slowRouter.captureFrame();
+      await captureStarted;
+      expect(resolveA).toBeTypeOf('function');
+      // Rebind A -> B before screenshot for A resolves.
+      liveControlFleetRegistry.setManualLocalNodeId('node_b');
+      resolveA!({
+        frame: { targetId: 'node_a', width: 960, height: 540, mimeType: 'image/jpeg', dataBase64: 'staleA', capturedAt: 1 },
+      });
+      expect(await pA).toBeNull();
+    } finally {
+      if (prevPcApp === undefined) delete (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__;
+      else (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__ = prevPcApp;
+      slowRouter.dispose();
+    }
 
     // Verify old run's in-flight tick does not emit or poison the new run after stop() + start().
     vi.useFakeTimers();

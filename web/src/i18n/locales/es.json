@@ -8670,7 +8670,12 @@
     "mic_listening": "Escuchando",
     "mic_muted": "Silenciado",
     "mic_speaking": "Hablando",
-    "more_actions": "Más controles"
+    "more_actions": "Más controles",
+    "no_profile_banner": "Aún no hay un modelo de voz en tiempo real configurado.",
+    "no_profile_cta": "Configurar",
+    "advanced_options": "Opciones avanzadas",
+    "audio_mode_label": "Modo de audio / protección de eco",
+    "reason_local_mode_unavailable": "El control del equipo local no está disponible en este dispositivo."
   },
   "mobile_assistant": {
     "title": "Asistente personal (en el dispositivo)",

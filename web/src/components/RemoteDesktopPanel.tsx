@@ -854,6 +854,9 @@ function WebRtcRemoteDesktopPanel({
     getVideoElement: () => videoRef.current,
     getConnection: () => clientRef.current,
   }), [machine.accountUserId, machine.displayName, machine.execEnabled, machine.nodeId, machine.online, machine.os, machine.serverId, panelHostKey]);
+  useEffect(() => {
+    if (active) liveControlSessionHub.notifyActiveRemoteDesktop(panelHostKey);
+  }, [active, panelHostKey]);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const lastFrameCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -5527,7 +5530,10 @@ function WebRtcRemoteDesktopPanel({
               class="live-control-trigger-btn"
               aria-label={t('live_control.title')}
               title={t('live_control.title')}
-              onClick={() => liveControlSessionHub.openDock('single', panelHostKey)}
+              onClick={() => {
+                setToolsTrayOpen(false);
+                liveControlSessionHub.openDock('single', panelHostKey, { entryContext: 'single_remote' });
+              }}
             >{t('live_control.entry_button')}</button>
             <div class="remote-desktop-clipboard-switch" role="group" aria-label={t('remote_desktop.clipboard_label')}>
               {!isKvmCapture && (

@@ -8670,7 +8670,12 @@
     "mic_listening": "聞き取り中",
     "mic_muted": "ミュート",
     "mic_speaking": "発話中",
-    "more_actions": "その他の操作"
+    "more_actions": "その他の操作",
+    "no_profile_banner": "リアルタイム音声モデルがまだ設定されていません。",
+    "no_profile_cta": "設定する",
+    "advanced_options": "詳細オプション",
+    "audio_mode_label": "オーディオ / エコー防止モード",
+    "reason_local_mode_unavailable": "このデバイスではローカルPC制御を利用できません。"
   },
   "mobile_assistant": {
     "title": "パーソナルアシスタント（端末機能）",

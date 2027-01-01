@@ -39,6 +39,7 @@ export type LiveControlConnectionState =
   | 'error';
 
 export type LiveControlTargetKind = 'local' | 'wall' | 'panel' | 'discovered';
+export type LiveControlEntryContext = 'single_remote' | 'wall' | 'local';
 
 export interface RegisteredLiveTarget {
   hostKey: string;
@@ -103,6 +104,8 @@ export interface LiveControlUiState {
   settingsOpen: boolean;
   connectionState: LiveControlConnectionState;
   connectionDetail: string | null;
+  entryContext: LiveControlEntryContext;
+  configLoaded: boolean;
   viewMode: LiveControlViewMode;
   focusedTargetId: string | null;
   muted: boolean;
@@ -229,6 +232,8 @@ function createInitialUiState(): LiveControlUiState {
     settingsOpen: false,
     connectionState: 'idle',
     connectionDetail: null,
+    entryContext: 'single_remote',
+    configLoaded: false,
     viewMode: 'single',
     focusedTargetId: null,
     muted: false,
@@ -590,7 +595,7 @@ class LiveControlFleetRegistry {
     this.emitTargets();
     return () => {
       const current = this.wallTargets.get(entry.hostKey);
-      if (current && current.getVideoElement === entry.getVideoElement) {
+      if (current === entry) {
         this.wallTargets.delete(entry.hostKey);
         this.highlights.delete(entry.hostKey);
         this.refreshHighlightSnapshot(entry.hostKey);
@@ -606,7 +611,7 @@ class LiveControlFleetRegistry {
     this.emitTargets();
     return () => {
       const current = this.panelTargets.get(entry.hostKey);
-      if (current && current.getVideoElement === entry.getVideoElement) {
+      if (current === entry) {
         this.panelTargets.delete(entry.hostKey);
         this.refreshHighlightSnapshot(entry.hostKey);
         this.emitTargets();
@@ -885,6 +890,8 @@ class LiveControlFleetRegistry {
     }
     this.ephemeralApiKeys.clear();
     this.highlights.clear();
+    this.panelTargets.clear();
+    this.wallTargets.clear();
     this.discoveredTargets.clear();
     this.highlightSnapshots.clear();
     this.setMicLevel(0, false);
@@ -896,8 +903,8 @@ class LiveControlFleetRegistry {
     this.uiState = {
       ...base,
       manualLocalNodeId: null,
-      wallTargetCount: this.wallTargets.size,
-      targetCount: this.listTargets().length,
+      wallTargetCount: 0,
+      targetCount: 0,
       hasLocalTarget: false,
     };
     this.lastTargetsFingerprint = '';

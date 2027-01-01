@@ -7,6 +7,7 @@ import {
 } from '@shared/live-control.js';
 import type { LiveControlProfileUpdate } from '../api/live-control.js';
 import { liveControlFleetRegistry } from '../lib/live-control/fleet-registry.js';
+import { canUseLocalLiveControl } from '../lib/live-control/capabilities.js';
 import {
   liveControlSessionHub,
   useLiveControlState,
@@ -377,42 +378,64 @@ export function LiveControlSettingsModal() {
           )}
 
           <div class="live-control-section">
-            <label class="live-control-checkbox">
-              <input
-                type="checkbox"
-                checked={state.confirmFleetBroadcast}
-                onChange={(e) => liveControlFleetRegistry.setConfirmFleetBroadcast((e.currentTarget as HTMLInputElement).checked)}
-              />
-              <span>{t('live_control.confirm_fleet_broadcast')}</span>
-            </label>
+            <div class="live-control-field">
+              <span>{t('live_control.audio_mode_label')}</span>
+              <div class="live-control-inline-row">
+                <button
+                  type="button"
+                  class={`live-control-btn${state.headphoneFullDuplex ? ' is-active' : ''}`}
+                  aria-pressed={state.headphoneFullDuplex}
+                  onClick={() => liveControlFleetRegistry.setHeadphoneFullDuplex(!state.headphoneFullDuplex)}
+                >
+                  {t(state.headphoneFullDuplex ? 'live_control.headphone_mode_on' : 'live_control.headphone_mode_off')}
+                </button>
+              </div>
+              <small class="live-control-muted">{t('live_control.headphone_mode_hint')}</small>
+            </div>
 
-            <label class="live-control-field">
-              <span>{t('live_control.carousel_interval')}</span>
-              <select
-                value={String(state.carouselIntervalMs)}
-                onChange={(e) => liveControlFleetRegistry.setCarouselIntervalMs(Number((e.currentTarget as HTMLSelectElement).value))}
-              >
-                <option value="2000">2s</option>
-                <option value="3000">3s</option>
-                <option value="5000">5s</option>
-                <option value="10000">10s</option>
-              </select>
-            </label>
+            <details class="live-control-advanced">
+              <summary class="live-control-advanced-summary">{t('live_control.advanced_options')}</summary>
+              <div class="live-control-advanced-body">
+                <label class="live-control-checkbox">
+                  <input
+                    type="checkbox"
+                    checked={state.confirmFleetBroadcast}
+                    onChange={(e) => liveControlFleetRegistry.setConfirmFleetBroadcast((e.currentTarget as HTMLInputElement).checked)}
+                  />
+                  <span>{t('live_control.confirm_fleet_broadcast')}</span>
+                </label>
 
-            <label class="live-control-field">
-              <span>{t('live_control.local_node_binding')}</span>
-              <select
-                value={state.manualLocalNodeId ?? ''}
-                onChange={(e) => liveControlFleetRegistry.setManualLocalNodeId((e.currentTarget as HTMLSelectElement).value || null)}
-              >
-                <option value="">{t('live_control.local_node_auto')}</option>
-                {discoveredMachines.map((m) => (
-                  <option key={m.id} value={m.nodeId ?? m.serverId ?? m.id}>
-                    {m.selector === '#0' && m.name === '#0' ? t('live_control.this_computer') : m.name} ({m.nodeId ?? m.serverId ?? m.id})
-                  </option>
-                ))}
-              </select>
-            </label>
+                <label class="live-control-field">
+                  <span>{t('live_control.carousel_interval')}</span>
+                  <select
+                    value={String(state.carouselIntervalMs)}
+                    onChange={(e) => liveControlFleetRegistry.setCarouselIntervalMs(Number((e.currentTarget as HTMLSelectElement).value))}
+                  >
+                    <option value="2000">2s</option>
+                    <option value="3000">3s</option>
+                    <option value="5000">5s</option>
+                    <option value="10000">10s</option>
+                  </select>
+                </label>
+
+                {canUseLocalLiveControl() && (
+                  <label class="live-control-field">
+                    <span>{t('live_control.local_node_binding')}</span>
+                    <select
+                      value={state.manualLocalNodeId ?? ''}
+                      onChange={(e) => liveControlFleetRegistry.setManualLocalNodeId((e.currentTarget as HTMLSelectElement).value || null)}
+                    >
+                      <option value="">{t('live_control.local_node_auto')}</option>
+                      {discoveredMachines.map((m) => (
+                        <option key={m.id} value={m.nodeId ?? m.serverId ?? m.id}>
+                          {m.selector === '#0' && m.name === '#0' ? t('live_control.this_computer') : m.name} ({m.nodeId ?? m.serverId ?? m.id})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+              </div>
+            </details>
           </div>
 
           {error && <p class="live-control-error" role="alert">{error}</p>}

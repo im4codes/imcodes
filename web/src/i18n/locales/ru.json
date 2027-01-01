@@ -8670,7 +8670,12 @@
     "mic_listening": "Слушаю",
     "mic_muted": "Без звука",
     "mic_speaking": "Говорю",
-    "more_actions": "Ещё"
+    "more_actions": "Ещё",
+    "no_profile_banner": "Модель голоса в реальном времени ещё не настроена.",
+    "no_profile_cta": "Настроить",
+    "advanced_options": "Дополнительные параметры",
+    "audio_mode_label": "Режим звука / защита от эха",
+    "reason_local_mode_unavailable": "Управление этим компьютером недоступно на данном устройстве."
   },
   "mobile_assistant": {
     "title": "Личный ассистент (на устройстве)",

@@ -312,19 +312,26 @@ describe('LiveControlActionExecutor', () => {
     expect(noSize.ok).toBe(false);
     expect(noSize.error).toBe('unknown_physical_resolution');
 
-    // Rebinding local A -> B must immediately steer local default action to B.
-    liveControlFleetRegistry.setManualLocalNodeId('node_local_a');
-    await executor.executeTool(LIVE_CONTROL_TOOLS.SWITCH_VIEW, { mode: 'local' });
-    liveControlFleetRegistry.setManualLocalNodeId('node_local_b');
-    await executor.executeTool(LIVE_CONTROL_TOOLS.OPERATE_MACHINE, {
-      action: 'press_key',
-      key: 'Enter',
-    });
-    expect(invokeMock).toHaveBeenLastCalledWith(
-      'node_local_b',
-      { tool: 'press_key', arguments: { key: 'Enter' } },
-      expect.anything(),
-    );
+    // Rebinding local A -> B must immediately steer local default action to B (desktop PC App runtime).
+    const prevPcApp = (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__;
+    (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__ = { isElectron: true, localNode: {} };
+    try {
+      liveControlFleetRegistry.setManualLocalNodeId('node_local_a');
+      await executor.executeTool(LIVE_CONTROL_TOOLS.SWITCH_VIEW, { mode: 'local' });
+      liveControlFleetRegistry.setManualLocalNodeId('node_local_b');
+      await executor.executeTool(LIVE_CONTROL_TOOLS.OPERATE_MACHINE, {
+        action: 'press_key',
+        key: 'Enter',
+      });
+      expect(invokeMock).toHaveBeenLastCalledWith(
+        'node_local_b',
+        { tool: 'press_key', arguments: { key: 'Enter' } },
+        expect.anything(),
+      );
+    } finally {
+      if (prevPcApp === undefined) delete (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__;
+      else (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__ = prevPcApp;
+    }
   });
 
   it('blocks coordinate actions if view switches to wall_grid while awaiting confirmation or mid-batch', async () => {

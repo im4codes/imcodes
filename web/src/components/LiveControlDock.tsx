@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
-import { LIVE_CONTROL_VIEW_MODES, type LiveControlViewMode } from '@shared/live-control.js';
+import type { LiveControlTargetDescriptor, LiveControlViewMode } from '@shared/live-control.js';
 import { getPcAppBridge } from '../native-platform.js';
+import { canUseLocalLiveControl } from '../lib/live-control/capabilities.js';
 import { liveControlFleetRegistry } from '../lib/live-control/fleet-registry.js';
 import {
   liveControlSessionHub,
@@ -9,6 +10,9 @@ import {
   useLiveControlState,
   useLiveControlTargets,
 } from '../lib/live-control/session-hub.js';
+
+const WALL_VIEW_MODES: readonly LiveControlViewMode[] = ['wall_grid', 'single', 'carousel'];
+const AUTO_SCROLL_BOTTOM_THRESHOLD_PX = 48;
 
 function localizeReason(t: (key: string, params?: Record<string, string | number>) => string, raw: string): string {
   const key = `live_control.reason_${raw}`;
@@ -41,7 +45,18 @@ function formatStructuredParams(
   return next;
 }
 
-const AUTO_SCROLL_BOTTOM_THRESHOLD_PX = 48;
+function formatTargetOptionLabel(
+  target: LiveControlTargetDescriptor,
+  t: (key: string, params?: Record<string, string | number>) => string,
+): string {
+  if (target.selector === '#0') {
+    return target.name === '#0' ? t('live_control.this_computer') : target.name;
+  }
+  if (/^#\d+$/.test(target.selector)) {
+    return `${target.selector} ${target.name}`;
+  }
+  return target.name;
+}
 
 function isScrollNearBottom(el: HTMLDivElement): boolean {
   return el.scrollHeight - el.scrollTop - el.clientHeight <= AUTO_SCROLL_BOTTOM_THRESHOLD_PX;
@@ -79,14 +94,17 @@ export function LiveControlDock() {
   const state = useLiveControlState();
   const targets = useLiveControlTargets();
   const [logExpanded, setLogExpanded] = useState(false);
-  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const transcriptScrollRef = useRef<HTMLDivElement | null>(null);
   const actionScrollRef = useRef<HTMLDivElement | null>(null);
   const transcriptPinnedRef = useRef(true);
   const actionPinnedRef = useRef(true);
   const wasDrawerVisibleRef = useRef(false);
 
-  const drawerVisible = state.open && logExpanded;
+  const isActiveCall = state.connectionState === 'connected' || state.connectionState === 'connecting';
+  const hasLogs = state.transcript.length > 0 || state.actionLog.length > 0;
+  const canShowLog = isActiveCall || hasLogs;
+  const effectiveLogExpanded = logExpanded && canShowLog;
+  const drawerVisible = state.open && effectiveLogExpanded;
   const lastTranscript = state.transcript.length > 0
     ? state.transcript[state.transcript.length - 1]
     : null;
@@ -96,6 +114,12 @@ export function LiveControlDock() {
     ? state.actionLog[state.actionLog.length - 1]
     : null;
   const lastActionId = lastAction?.id ?? '';
+
+  useEffect(() => {
+    if ((!state.open || !canShowLog) && logExpanded) {
+      setLogExpanded(false);
+    }
+  }, [state.open, canShowLog, logExpanded]);
 
   useEffect(() => {
     if (drawerVisible && !wasDrawerVisibleRef.current) {
@@ -123,21 +147,36 @@ export function LiveControlDock() {
     if (el) el.scrollTop = el.scrollHeight;
   }, [drawerVisible, state.actionLog.length, lastActionId]);
 
-  useEffect(() => {
-    if (!state.open || logExpanded) {
-      setMobileMenuOpen(false);
-    }
-  }, [state.open, logExpanded]);
-
   if (!state.open) return null;
 
+  const canLocal = canUseLocalLiveControl();
   const connected = state.connectionState === 'connected';
-  const connecting = state.connectionState === 'connecting';
+  const isLocalContext = canLocal && state.entryContext === 'local' && state.viewMode === 'local';
+  const isWallContext = state.entryContext === 'wall';
+  const isSingleRemoteContext = !isLocalContext && !isWallContext;
+  const showLogToggle = canShowLog;
+  const showUnconfiguredHint = state.configLoaded && state.profiles.length === 0 && !isActiveCall;
   const canInstallLocalNode = Boolean(
-    getPcAppBridge()?.localNode?.installThisComputer
+    isLocalContext
+    && getPcAppBridge()?.localNode?.installThisComputer
     && state.localNodeStatus?.canInstallThisComputer
     && !state.hasLocalTarget,
   );
+
+  const visibleTargets = canLocal
+    ? targets
+    : targets.filter((item) => item.selector !== '#0');
+
+  const focusedTarget = state.focusedTargetId
+    ? targets.find((item) => item.id === state.focusedTargetId)
+    : undefined;
+  const focusedHostLabel = isLocalContext
+    ? t('live_control.this_computer')
+    : (focusedTarget
+        ? (focusedTarget.selector === '#0' && focusedTarget.name === '#0'
+            ? t('live_control.this_computer')
+            : focusedTarget.name)
+        : null);
 
   const statusLabel = (() => {
     switch (state.connectionState) {
@@ -162,22 +201,31 @@ export function LiveControlDock() {
 
   return (
     <aside
-      class={`live-control-dock${mobileMenuOpen ? ' is-mobile-menu-open' : ''}`}
+      class="live-control-dock"
       data-state={state.connectionState}
       data-view-mode={state.viewMode}
+      data-entry-context={state.entryContext}
       aria-label={t('live_control.title')}
     >
       <div class="live-control-dock-row">
-        <div class="live-control-brand">
-          <span class={`live-control-dot is-${state.connectionState}`} aria-hidden="true" />
-          <strong>{t('live_control.title')}</strong>
-          <span class="live-control-status-text">{statusLabel}</span>
+        <div class="live-control-main-info">
+          <div class="live-control-brand">
+            <span class={`live-control-dot is-${state.connectionState}`} aria-hidden="true" />
+            <strong>{t('live_control.title')}</strong>
+            <span class="live-control-status-text">{statusLabel}</span>
+          </div>
+
+          {(isSingleRemoteContext || isLocalContext) && focusedHostLabel && (
+            <span class="live-control-host-badge" title={focusedHostLabel}>
+              {focusedHostLabel}
+            </span>
+          )}
         </div>
 
-        <div class="live-control-actions">
-          <div class="live-control-secondary-controls" id="live-control-secondary-menu">
+        {isWallContext && (
+          <div class="live-control-wall-controls">
             <div class="live-control-view-pills" role="tablist" aria-label={t('live_control.view_mode_label')}>
-              {LIVE_CONTROL_VIEW_MODES.map((mode) => (
+              {WALL_VIEW_MODES.map((mode) => (
                 <button
                   key={mode}
                   type="button"
@@ -200,126 +248,112 @@ export function LiveControlDock() {
                 if (val) liveControlSessionHub.switchView('single', val);
               }}
             >
-              <option value="">{t('live_control.target_auto')}</option>
-              {targets.map((target) => (
+              {!(state.viewMode === 'single' && state.focusedTargetId) && (
+                <option value="">{t('live_control.target_auto')}</option>
+              )}
+              {visibleTargets.map((target) => (
                 <option key={target.id} value={target.id}>
-                  {target.selector} {target.selector === '#0' && target.name === '#0' ? t('live_control.this_computer') : target.name}
+                  {formatTargetOptionLabel(target, t)}
                 </option>
               ))}
             </select>
-
-            <button
-              type="button"
-              class={`live-control-btn${state.headphoneFullDuplex ? ' is-active' : ''}`}
-              aria-pressed={state.headphoneFullDuplex}
-              title={t('live_control.headphone_mode_hint')}
-              onClick={() => liveControlSessionHub.toggleHeadphoneFullDuplex()}
-            >
-              {t(state.headphoneFullDuplex ? 'live_control.headphone_mode_on' : 'live_control.headphone_mode_off')}
-            </button>
-
-            {state.assistantSpeaking && (
-              <button
-                type="button"
-                class="live-control-btn"
-                onClick={() => {
-                  setMobileMenuOpen(false);
-                  liveControlSessionHub.interruptSpeech();
-                }}
-              >
-                {t('live_control.interrupt')}
-              </button>
-            )}
-
-            <button
-              type="button"
-              class="live-control-btn"
-              aria-expanded={logExpanded}
-              onClick={() => {
-                setMobileMenuOpen(false);
-                setLogExpanded((prev) => !prev);
-              }}
-            >
-              {t('live_control.activity')}
-            </button>
-
-            <button
-              type="button"
-              class="live-control-btn"
-              aria-label={t('live_control.settings_title')}
-              onClick={() => {
-                setMobileMenuOpen(false);
-                liveControlSessionHub.setSettingsOpen(true);
-              }}
-            >
-              {t('live_control.settings_short')}
-            </button>
           </div>
+        )}
 
-          <div class="live-control-primary-actions">
-            {!connected && !connecting ? (
+        <div class="live-control-actions">
+          {!isActiveCall ? (
+            <button
+              type="button"
+              class="live-control-btn is-primary"
+              onClick={() => { void liveControlSessionHub.connect(); }}
+            >
+              {t('live_control.connect')}
+            </button>
+          ) : (
+            <>
               <button
                 type="button"
-                class="live-control-btn is-primary"
-                onClick={() => { void liveControlSessionHub.connect(); }}
+                class={`live-control-btn${state.muted ? ' is-active' : ''}`}
+                disabled={!connected}
+                aria-pressed={state.muted}
+                onClick={() => liveControlSessionHub.toggleMute()}
               >
-                {t('live_control.connect')}
+                {t(state.muted ? 'live_control.unmute' : 'live_control.mute')}
               </button>
-            ) : (
+
+              {state.assistantSpeaking && (
+                <button
+                  type="button"
+                  class="live-control-btn"
+                  onClick={() => liveControlSessionHub.interruptSpeech()}
+                >
+                  {t('live_control.interrupt')}
+                </button>
+              )}
+
+              <button
+                type="button"
+                class="live-control-btn is-danger"
+                onClick={() => { void liveControlSessionHub.emergencyStop(); }}
+              >
+                {t('live_control.stop')}
+              </button>
+
               <button
                 type="button"
                 class="live-control-btn"
-                onClick={() => {
-                  setMobileMenuOpen(false);
-                  void liveControlSessionHub.disconnect();
-                }}
+                onClick={() => { void liveControlSessionHub.disconnect(); }}
               >
                 {t('live_control.disconnect')}
               </button>
-            )}
+            </>
+          )}
 
+          {showLogToggle && (
             <button
               type="button"
-              class={`live-control-btn${state.muted ? ' is-active' : ''}`}
-              disabled={!connected}
-              aria-pressed={state.muted}
-              onClick={() => liveControlSessionHub.toggleMute()}
+              class="live-control-btn"
+              aria-expanded={effectiveLogExpanded}
+              onClick={() => setLogExpanded((prev) => !prev)}
             >
-              {t(state.muted ? 'live_control.unmute' : 'live_control.mute')}
+              {t('live_control.activity')}
             </button>
+          )}
 
-            <button
-              type="button"
-              class="live-control-btn is-danger"
-              onClick={() => {
-                setMobileMenuOpen(false);
-                void liveControlSessionHub.emergencyStop();
-              }}
-            >
-              {t('live_control.stop')}
-            </button>
+          <button
+            type="button"
+            class="live-control-btn"
+            aria-label={t('live_control.settings_title')}
+            onClick={() => liveControlSessionHub.setSettingsOpen(true)}
+          >
+            {t('live_control.settings_short')}
+          </button>
 
-            <button
-              type="button"
-              class={`live-control-icon-btn live-control-mobile-more-btn${mobileMenuOpen ? ' is-active' : ''}`}
-              aria-label={t('live_control.more_actions')}
-              aria-expanded={mobileMenuOpen}
-              aria-controls="live-control-secondary-menu"
-              title={t('live_control.more_actions')}
-              onClick={() => setMobileMenuOpen((prev) => !prev)}
-            >⋯</button>
-
-            <button
-              type="button"
-              class="live-control-icon-btn"
-              aria-label={t('window.close')}
-              onClick={() => liveControlSessionHub.closeDock()}
-            >×</button>
-          </div>
+          <button
+            type="button"
+            class="live-control-icon-btn"
+            aria-label={t('window.close')}
+            onClick={() => liveControlSessionHub.closeDock()}
+          >×</button>
         </div>
       </div>
 
-      {state.viewMode === 'local' && (
+      {showUnconfiguredHint && (
+        <div class="live-control-banner is-info live-control-setup-hint" role="status">
+          <span>{t('live_control.no_profile_banner')}</span>
+          <div class="live-control-banner-actions">
+            <button
+              type="button"
+              class="live-control-btn"
+              onClick={() => liveControlSessionHub.setSettingsOpen(true)}
+            >
+              {t('live_control.no_profile_cta')}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {isLocalContext && (
         <div class="live-control-banner is-info" role="status">
           <span>
             {!state.hasLocalTarget
@@ -362,7 +396,7 @@ export function LiveControlDock() {
         </div>
       )}
 
-      {state.localNodeError && (
+      {isLocalContext && state.localNodeError && (
         <div class="live-control-banner is-warning" role="alert">
           <span>{t('live_control.local_node_install_failed', { reason: localizeReason(t, state.localNodeError) })}</span>
         </div>
@@ -403,7 +437,7 @@ export function LiveControlDock() {
         </div>
       )}
 
-      {connected && !logExpanded && (
+      {connected && !effectiveLogExpanded && (
         <div class="live-control-live-strip" aria-live="polite">
           <LiveControlMicMeter muted={state.muted} speaking={state.assistantSpeaking} />
           <div class={`live-control-live-caption${lastTranscript ? ` is-${lastTranscript.role}` : ' is-empty'}`}>
@@ -432,7 +466,7 @@ export function LiveControlDock() {
         </div>
       )}
 
-      {logExpanded && (
+      {drawerVisible && (
         <div class="live-control-drawer">
           <div class="live-control-drawer-col">
             <div class="live-control-drawer-title">{t('live_control.transcript')}</div>

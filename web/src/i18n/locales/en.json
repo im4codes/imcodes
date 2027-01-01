@@ -8670,7 +8670,12 @@
     "mic_listening": "Listening",
     "mic_muted": "Muted",
     "mic_speaking": "Speaking",
-    "more_actions": "More controls"
+    "more_actions": "More controls",
+    "no_profile_banner": "No realtime voice model configured yet.",
+    "no_profile_cta": "Configure",
+    "advanced_options": "Advanced Options",
+    "audio_mode_label": "Echo Protection / Audio Mode",
+    "reason_local_mode_unavailable": "Local computer control is unavailable on this device."
   },
   "mobile_assistant": {
     "title": "Personal Assistant (On-Device)",

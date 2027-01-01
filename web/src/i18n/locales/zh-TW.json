@@ -8670,7 +8670,12 @@
     "mic_listening": "聆聽中",
     "mic_muted": "已靜音",
     "mic_speaking": "播報中",
-    "more_actions": "更多操作"
+    "more_actions": "更多操作",
+    "no_profile_banner": "尚未設定即時語音模型。",
+    "no_profile_cta": "去設定",
+    "advanced_options": "進階選項",
+    "audio_mode_label": "音訊與防回音模式",
+    "reason_local_mode_unavailable": "目前裝置不支援本機控制。"
   },
   "mobile_assistant": {
     "title": "貼身助理（本機能力）",

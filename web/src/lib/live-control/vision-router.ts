@@ -26,6 +26,7 @@ import {
   liveControlFleetRegistry,
   type RegisteredLiveTarget,
 } from './fleet-registry.js';
+import { canUseLocalLiveControl } from './capabilities.js';
 
 export interface VisionScreenshotResult {
   frame: LiveVisionFrame;
@@ -49,7 +50,7 @@ export interface VisionRouterOptions {
 
 export type SwitchViewResult =
   | { ok: true; mode: LiveControlViewMode; focusedTargetId: string | null }
-  | { ok: false; error: 'target_not_found' };
+  | { ok: false; error: 'target_not_found' | 'local_mode_unavailable' };
 
 const DEFAULT_SINGLE_MAX_WIDTH = 960;
 const DEFAULT_WALL_WIDTH = 1_024;
@@ -406,6 +407,7 @@ export class VisionSourceRouter implements LiveVisionSource {
   }
 
   private async ensureLocalDisplayStream(fromUserGesture = false): Promise<HTMLVideoElement | null> {
+    if (!canUseLocalLiveControl()) return null;
     if (this.localVideo && this.localStream && this.localStream.active !== false) {
       return this.localVideo;
     }
@@ -516,6 +518,7 @@ export class VisionSourceRouter implements LiveVisionSource {
 
   /** Direct user-gesture entry for starting or retrying local screen share. */
   async requestLocalScreenShare(): Promise<boolean> {
+    if (!canUseLocalLiveControl()) return false;
     this.localCaptureDenied = false;
     liveControlFleetRegistry.patchState({ localScreenDenied: false, lastFallbackReason: null });
     const video = await this.ensureLocalDisplayStream(true);
@@ -561,11 +564,18 @@ export class VisionSourceRouter implements LiveVisionSource {
   }
 
   setViewMode(mode: LiveControlViewMode, targetRef?: string): SwitchViewResult {
+    const canLocal = canUseLocalLiveControl();
+    if (mode === 'local' && !canLocal) {
+      return { ok: false, error: 'local_mode_unavailable' };
+    }
     let resolvedTarget: RegisteredLiveTarget | undefined;
     if (typeof targetRef === 'string' && targetRef.trim().length > 0) {
       resolvedTarget = liveControlFleetRegistry.getRegisteredTarget(targetRef);
       if (!resolvedTarget) {
         return { ok: false, error: 'target_not_found' };
+      }
+      if (resolvedTarget.kind === 'local' && !canLocal) {
+        return { ok: false, error: 'local_mode_unavailable' };
       }
     }
 
@@ -608,7 +618,7 @@ export class VisionSourceRouter implements LiveVisionSource {
         : undefined)
       ?? liveControlFleetRegistry.getWallTargets().find((t) => t.online)
       ?? liveControlFleetRegistry.getAllRegisteredTargets().find((t) => t.online)
-      ?? liveControlFleetRegistry.getLocalTarget()
+      ?? (canLocal ? liveControlFleetRegistry.getLocalTarget() : null)
       ?? undefined;
     const focusedId = fallbackTarget?.hostKey ?? null;
     liveControlFleetRegistry.patchState({ viewMode: 'single', focusedTargetId: focusedId });
@@ -795,6 +805,7 @@ export class VisionSourceRouter implements LiveVisionSource {
 
     const effectiveMode = targetId ? 'single' : state.viewMode;
     if (effectiveMode === 'local') {
+      if (!canUseLocalLiveControl()) return null;
       const localTarget = liveControlFleetRegistry.getLocalTarget();
       const expectedLocalId = targetIdentity(localTarget);
       const video = await this.ensureLocalDisplayStream(false);
@@ -828,6 +839,7 @@ export class VisionSourceRouter implements LiveVisionSource {
     if (!resolved) return null;
 
     if (resolved.kind === 'local') {
+      if (!canUseLocalLiveControl()) return null;
       const expectedLocalId = targetIdentity(resolved);
       const video = await this.ensureLocalDisplayStream(false);
       if (

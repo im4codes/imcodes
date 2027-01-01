@@ -27,6 +27,20 @@ html[data-theme="light"] .live-control-pill.is-active {
   color: #0369a1;
 }
 
+html[data-theme="light"] .live-control-host-badge {
+  background: #e0f2fe;
+  border-color: #7dd3fc;
+  color: #0369a1;
+}
+
+html[data-theme="light"] .live-control-advanced {
+  border-color: rgba(15, 23, 42, 0.12);
+}
+
+html[data-theme="light"] .live-control-advanced-summary {
+  color: #475569;
+}
+
 html[data-theme="light"] .live-control-target-select,
 html[data-theme="light"] .live-control-btn {
   background: #f8fafc;
