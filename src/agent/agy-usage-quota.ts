@@ -301,11 +301,10 @@ export function parseAgyUsageJson(raw: string | null | undefined): ProviderQuota
 
       let usedPercent: number | undefined;
       if (typeof bucket.remaining_fraction === 'number' && Number.isFinite(bucket.remaining_fraction)) {
-        let frac = bucket.remaining_fraction;
-        if (frac > 1) {
-          frac = frac / 100;
-        }
-        usedPercent = Math.max(0, Math.min(100, Math.round((1 - frac) * 10000) / 100));
+        // `remaining_fraction` is a ratio, not a percentage. Values slightly
+        // above 1 are valid upstream rounding/overage values and clamp to 0%
+        // used; only `remaining_percent` uses the 0..100 percentage semantics.
+        usedPercent = Math.max(0, Math.min(100, Math.round((1 - bucket.remaining_fraction) * 10000) / 100));
       } else if (typeof bucket.remaining_percent === 'number' && Number.isFinite(bucket.remaining_percent)) {
         usedPercent = Math.max(0, Math.min(100, Math.round((100 - bucket.remaining_percent) * 100) / 100));
       }

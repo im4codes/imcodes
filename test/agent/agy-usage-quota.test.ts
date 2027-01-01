@@ -250,6 +250,41 @@ describe('parseAgyUsageJson', () => {
     expect(meta?.groups?.[1].secondary?.usedPercent).toBe(15.75);
   });
 
+  it('keeps remaining_fraction ratio semantics for real over-1 weekly values', () => {
+    const meta = parseAgyUsageJson(JSON.stringify({
+      groups: [{
+        name: 'Gemini',
+        buckets: [
+          { window: '5h', remaining_fraction: 0.99658537, reset_time: '2027-01-02T12:00:00Z' },
+          { window: 'weekly', remaining_fraction: 1.0055424, reset_time: '2027-01-08T12:00:00Z' },
+        ],
+      }],
+    }));
+
+    expect(meta?.groups?.[0].primary?.usedPercent).toBe(0.34);
+    expect(meta?.groups?.[0].secondary?.usedPercent).toBe(0);
+    expect(meta?.groups?.[0].secondary?.resetsAt).toBe(1799409600);
+  });
+
+  it('clamps fraction boundaries and preserves percentage-field semantics', () => {
+    const meta = parseAgyUsageJson(JSON.stringify({
+      groups: [{
+        name: 'Gemini',
+        buckets: [
+          { window: '5h', remaining_fraction: 0 },
+          { window: 'weekly', remaining_fraction: 1.01 },
+        ],
+      }, {
+        name: 'Claude/GPT',
+        buckets: [{ window: '5h', remaining_percent: 100 }],
+      }],
+    }));
+
+    expect(meta?.groups?.[0].primary?.usedPercent).toBe(100);
+    expect(meta?.groups?.[0].secondary?.usedPercent).toBe(0);
+    expect(meta?.groups?.[1].primary?.usedPercent).toBe(0);
+  });
+
   it('falls back to parsed.response TSV if command.data.groups is missing', () => {
     const jsonWithOnlyResponse = JSON.stringify({
       response: SAMPLE_TSV,
