@@ -1,3 +1,6 @@
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/preact';
 import en from '../src/i18n/locales/en.json';
@@ -642,5 +645,49 @@ describe('LiveControlDock & LiveControlSettingsModal', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('guards live activity strip flex sizing so long captions cannot shrink the action pill on desktop or mobile', () => {
+    const css = readFileSync(
+      resolve(dirname(fileURLToPath(import.meta.url)), '../src/styles/28-live-control.css'),
+      'utf8',
+    );
+    const mobileIdx = css.indexOf('@media (max-width: 640px)');
+    expect(mobileIdx).toBeGreaterThan(-1);
+    const desktopCss = css.slice(0, mobileIdx);
+    const mobileCss = css.slice(mobileIdx);
+
+    const ruleBody = (src: string, selector: string): string => {
+      const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const m = src.match(new RegExp(`(?:^|\\n)\\s*${escaped}\\s*\\{([^}]*)\\}`));
+      expect(m, `missing CSS rule for ${selector}`).toBeTruthy();
+      return m![1]!;
+    };
+
+    const desktopCaption = ruleBody(desktopCss, '.live-control-live-caption');
+    expect(desktopCaption).toMatch(/flex:\s*1 1 0\s*;/);
+    expect(desktopCaption).toMatch(/min-width:\s*0\s*;/);
+
+    const desktopText = ruleBody(desktopCss, '.live-control-live-text');
+    expect(desktopText).toMatch(/flex:\s*1 1 0\s*;/);
+    expect(desktopText).toMatch(/min-width:\s*0\s*;/);
+    expect(desktopText).toMatch(/text-overflow:\s*ellipsis\s*;/);
+
+    const desktopPill = ruleBody(desktopCss, '.live-control-live-action-pill');
+    expect(desktopPill).toMatch(/flex:\s*0 0 auto\s*;/);
+    expect(desktopPill).toMatch(/max-width:\s*260px\s*;/);
+
+    const desktopSummary = ruleBody(desktopCss, '.live-control-live-action-summary');
+    expect(desktopSummary).toMatch(/flex:\s*1 1 0\s*;/);
+    expect(desktopSummary).toMatch(/min-width:\s*0\s*;/);
+    expect(desktopSummary).toMatch(/text-overflow:\s*ellipsis\s*;/);
+
+    const mobileCaption = ruleBody(mobileCss, '.live-control-live-caption');
+    expect(mobileCaption).toMatch(/flex:\s*1 1 0\s*;/);
+    expect(mobileCaption).toMatch(/min-width:\s*0\s*;/);
+
+    const mobilePill = ruleBody(mobileCss, '.live-control-live-action-pill');
+    expect(mobilePill).toMatch(/flex:\s*0 0 auto\s*;/);
+    expect(mobilePill).toMatch(/max-width:\s*112px\s*;/);
   });
 });

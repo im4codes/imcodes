@@ -547,7 +547,7 @@
   display: flex;
   align-items: center;
   gap: 5px;
-  flex: 1 1 auto;
+  flex: 1 1 0;
   min-width: 0;
   overflow: hidden;
 }
@@ -568,7 +568,7 @@
 }
 
 .live-control-live-text {
-  flex: 1 1 auto;
+  flex: 1 1 0;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -580,7 +580,7 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  flex: 0 1 260px;
+  flex: 0 0 auto;
   min-width: 0;
   max-width: 260px;
   padding: 2px 8px;
@@ -605,6 +605,7 @@
 }
 
 .live-control-live-action-summary {
+  flex: 1 1 0;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -714,12 +715,12 @@
     display: none;
   }
   .live-control-live-caption {
-    flex: 1 1 auto;
+    flex: 1 1 0;
     min-width: 0;
   }
   .live-control-live-action-pill {
-    flex: 0 1 108px;
-    max-width: 108px;
+    flex: 0 0 auto;
+    max-width: 112px;
     padding: 1px 6px;
     font-size: 10px;
   }
