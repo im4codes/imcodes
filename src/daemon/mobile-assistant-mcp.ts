@@ -403,7 +403,18 @@ async function downloadSmsAttachmentToLocal(
         }
 
         await fs.mkdir(targetDir, { recursive: true });
-        const tmpPath = `${localPath}.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
+        // Use a short independent temp filename so valid near-255-byte UTF-8 filenames never hit ENAMETOOLONG.
+        const tmpPath = path.resolve(targetDir, `.tmp-${crypto.randomBytes(8).toString('hex')}`);
+        if (!tmpPath.startsWith(targetPrefix)) {
+          return {
+            result: {
+              status: 'error',
+              reason: MCP_ERROR_REASONS.VALIDATION_FAILED,
+              message: 'invalid temp path',
+            },
+            authorityInvalidated: false,
+          };
+        }
         try {
           await fs.writeFile(tmpPath, bytes, { mode: 0o600 });
           await fs.rename(tmpPath, localPath);

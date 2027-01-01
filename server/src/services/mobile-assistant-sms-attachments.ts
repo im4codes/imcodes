@@ -251,10 +251,13 @@ export async function persistMessageAttachments(input: {
   messageId: string;
   attachments: readonly PendingSmsAttachment[];
   now: number;
+  writtenRefs?: BlobRef[];
+  cleanupOnError?: boolean;
 }): Promise<MobileAssistantSmsAttachment[]> {
   if (input.attachments.length === 0) return [];
 
-  const writtenRefs: BlobRef[] = [];
+  const writtenRefs = input.writtenRefs ?? [];
+  const shouldCleanupOnError = input.cleanupOnError !== false;
   const insertedIds: string[] = [];
   const saved: MobileAssistantSmsAttachment[] = [];
 
@@ -301,13 +304,15 @@ export async function persistMessageAttachments(input: {
     }
     return saved;
   } catch (err) {
-    for (const id of insertedIds) {
-      await input.db.execute(
-        'DELETE FROM mobile_assistant_sms_attachments WHERE id = $1 AND user_id = $2',
-        [id, input.userId],
-      ).catch(() => undefined);
+    if (shouldCleanupOnError) {
+      for (const id of insertedIds) {
+        await input.db.execute(
+          'DELETE FROM mobile_assistant_sms_attachments WHERE id = $1 AND user_id = $2',
+          [id, input.userId],
+        ).catch(() => undefined);
+      }
+      await deleteAttachmentBlobsBestEffort(input.blobStorage, writtenRefs);
     }
-    await deleteAttachmentBlobsBestEffort(input.blobStorage, writtenRefs);
     throw err;
   }
 }

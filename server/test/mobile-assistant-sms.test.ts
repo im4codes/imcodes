@@ -292,6 +292,10 @@ function createFakeSmsDb() {
         messages.set(row.id, row);
         return { ...row } as T;
       }
+      if (s.startsWith('SELECT id FROM mobile_assistant_sms_messages WHERE id = $1 AND user_id = $2')) {
+        const m = messages.get(String(params[0]));
+        return (m && m.user_id === params[1] ? { id: m.id } : null) as T | null;
+      }
       if (s.startsWith('DELETE FROM mobile_assistant_sms_messages WHERE id = $1 AND user_id = $2')) {
         const m = messages.get(String(params[0]));
         if (!m || m.user_id !== params[1]) return null;

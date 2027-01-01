@@ -97,8 +97,14 @@ function createFakeSmsAttachmentDb() {
   const settings = new Map<string, { filter_config_json: string }>();
   let nextSeq = 1;
   let failNextAttachmentInsert = false;
+  let failNextCommit = false;
 
-  const db = {
+  const makeHandle = (
+    msgStore: Map<string, MessageRow>,
+    attStore: Map<string, AttachmentRow>,
+    allocSeq: () => number,
+    isTx: boolean,
+  ) => ({
     async query<T>(sql: string, params: unknown[] = []): Promise<T[]> {
       const s = sql.replace(/\s+/g, ' ').trim();
       if (s.includes('FROM users')) {
@@ -110,14 +116,14 @@ function createFakeSmsAttachmentDb() {
       if (s.includes('FROM mobile_assistant_sms_attachments WHERE user_id = $1 AND message_id = ANY($2)')) {
         const userId = String(params[0]);
         const msgIds = new Set((params[1] as string[]) ?? []);
-        return Array.from(attachments.values())
+        return Array.from(attStore.values())
           .filter((a) => a.user_id === userId && msgIds.has(a.message_id))
           .sort((a, b) => (a.created_at - b.created_at) || a.id.localeCompare(b.id)) as T[];
       }
       if (s.startsWith('SELECT id FROM mobile_assistant_sms_messages WHERE user_id = $1 ORDER BY received_at DESC, seq DESC OFFSET $2')) {
         const userId = String(params[0]);
         const offset = Number(params[1]);
-        return Array.from(messages.values())
+        return Array.from(msgStore.values())
           .filter((m) => m.user_id === userId)
           .sort((a, b) => (b.received_at - a.received_at) || (b.seq - a.seq))
           .slice(offset)
@@ -125,7 +131,7 @@ function createFakeSmsAttachmentDb() {
       }
       if (s.startsWith('SELECT id FROM mobile_assistant_sms_messages WHERE')) {
         const userId = String(params[0]);
-        const rows = Array.from(messages.values()).filter((m) => {
+        const rows = Array.from(msgStore.values()).filter((m) => {
           if (m.user_id !== userId) return false;
           const devMatch = /device_id = \$(\d+)/.exec(s);
           if (devMatch && m.device_id !== params[Number(devMatch[1]) - 1]) return false;
@@ -138,7 +144,7 @@ function createFakeSmsAttachmentDb() {
         return rows.map((m) => ({ id: m.id })) as T[];
       }
       if (s.includes('FROM mobile_assistant_sms_messages WHERE')) {
-        let rows = Array.from(messages.values()).filter((m) => m.user_id === params[0]);
+        let rows = Array.from(msgStore.values()).filter((m) => m.user_id === params[0]);
         const seqMatch = /seq > \$(\d+)/.exec(s);
         if (seqMatch) rows = rows.filter((m) => m.seq > Number(params[Number(seqMatch[1]) - 1]));
         const descMatch = /\(received_at < \$(\d+) OR \(received_at = \$\1 AND seq < \$(\d+)\)\)/.exec(s);
@@ -184,16 +190,20 @@ function createFakeSmsAttachmentDb() {
         return (w && w.user_id === params[1] ? w : null) as T | null;
       }
       if (s.includes('FROM mobile_assistant_sms_attachments WHERE id = $1 AND user_id = $2')) {
-        const a = attachments.get(String(params[0]));
+        const a = attStore.get(String(params[0]));
         return (a && a.user_id === params[1] ? a : null) as T | null;
+      }
+      if (s.startsWith('SELECT id FROM mobile_assistant_sms_messages WHERE id = $1 AND user_id = $2')) {
+        const m = msgStore.get(String(params[0]));
+        return (m && m.user_id === params[1] ? { id: m.id } : null) as T | null;
       }
       if (s.startsWith('INSERT INTO mobile_assistant_sms_messages')) {
         const userId = String(params[1]);
         const dedupHash = String(params[7]);
-        const dup = Array.from(messages.values()).find((m) => m.user_id === userId && m.dedup_hash === dedupHash);
+        const dup = Array.from(msgStore.values()).find((m) => m.user_id === userId && m.dedup_hash === dedupHash);
         if (dup) return null;
         const row: MessageRow = {
-          seq: nextSeq++,
+          seq: allocSeq(),
           id: String(params[0]),
           user_id: userId,
           source: String(params[2]),
@@ -207,15 +217,15 @@ function createFakeSmsAttachmentDb() {
           received_at: Number(params[10]),
           created_at: Number(params[11]),
         };
-        messages.set(row.id, row);
+        msgStore.set(row.id, row);
         return { ...row } as T;
       }
       if (s.startsWith('DELETE FROM mobile_assistant_sms_messages WHERE id = $1 AND user_id = $2')) {
-        const m = messages.get(String(params[0]));
+        const m = msgStore.get(String(params[0]));
         if (!m || m.user_id !== params[1]) return null;
-        messages.delete(m.id);
-        for (const [aid, att] of attachments) {
-          if (att.message_id === m.id) attachments.delete(aid);
+        msgStore.delete(m.id);
+        for (const [aid, att] of attStore) {
+          if (att.message_id === m.id) attStore.delete(aid);
         }
         return { id: m.id } as T;
       }
@@ -260,7 +270,7 @@ function createFakeSmsAttachmentDb() {
           failNextAttachmentInsert = false;
           throw new Error('simulated_db_insert_failure');
         }
-        attachments.set(String(params[0]), {
+        attStore.set(String(params[0]), {
           id: String(params[0]),
           user_id: String(params[1]),
           message_id: String(params[2]),
@@ -275,16 +285,16 @@ function createFakeSmsAttachmentDb() {
         return;
       }
       if (s.startsWith('DELETE FROM mobile_assistant_sms_attachments WHERE id = $1 AND user_id = $2')) {
-        const att = attachments.get(String(params[0]));
-        if (att && att.user_id === params[1]) attachments.delete(att.id);
+        const att = attStore.get(String(params[0]));
+        if (att && att.user_id === params[1]) attStore.delete(att.id);
         return;
       }
       if (s.startsWith('DELETE FROM mobile_assistant_sms_messages WHERE id = $1 AND user_id = $2')) {
-        const m = messages.get(String(params[0]));
+        const m = msgStore.get(String(params[0]));
         if (m && m.user_id === params[1]) {
-          messages.delete(m.id);
-          for (const [aid, att] of attachments) {
-            if (att.message_id === m.id) attachments.delete(aid);
+          msgStore.delete(m.id);
+          for (const [aid, att] of attStore) {
+            if (att.message_id === m.id) attStore.delete(aid);
           }
         }
         return;
@@ -293,11 +303,11 @@ function createFakeSmsAttachmentDb() {
         const userId = String(params[0]);
         const ids = new Set((params[1] as string[]) ?? []);
         for (const id of ids) {
-          const m = messages.get(id);
+          const m = msgStore.get(id);
           if (m && m.user_id === userId) {
-            messages.delete(id);
-            for (const [aid, att] of attachments) {
-              if (att.message_id === id) attachments.delete(aid);
+            msgStore.delete(id);
+            for (const [aid, att] of attStore) {
+              if (att.message_id === id) attStore.delete(aid);
             }
           }
         }
@@ -340,6 +350,72 @@ function createFakeSmsAttachmentDb() {
       }
     },
 
+    async transaction<T>(fn: (tx: Database) => Promise<T>): Promise<T> {
+      if (isTx) return fn(this as unknown as Database);
+      // Snapshot-isolated staged maps emulate PostgreSQL READ COMMITTED visibility:
+      // concurrent reads and deletes never see uncommitted rows until COMMIT succeeds.
+      const stagedMessages = new Map(Array.from(msgStore.entries()).map(([k, v]) => [k, { ...v }]));
+      const stagedAttachments = new Map(Array.from(attStore.entries()).map(([k, v]) => [k, { ...v }]));
+      const insertedMsgIds: string[] = [];
+      const deletedMsgIds: string[] = [];
+      const insertedAttIds: string[] = [];
+      const deletedAttIds: string[] = [];
+
+      const txHandle = makeHandle(stagedMessages, stagedAttachments, () => nextSeq++, true);
+      const origQueryOne = txHandle.queryOne.bind(txHandle);
+      const origExecute = txHandle.execute.bind(txHandle);
+      txHandle.queryOne = async <R>(sql: string, params: unknown[] = []): Promise<R | null> => {
+        const res = await origQueryOne<R>(sql, params);
+        const s = sql.replace(/\s+/g, ' ').trim();
+        if (res && s.startsWith('INSERT INTO mobile_assistant_sms_messages')) {
+          insertedMsgIds.push(String((res as { id: string }).id));
+        }
+        if (res && s.startsWith('DELETE FROM mobile_assistant_sms_messages WHERE id = $1 AND user_id = $2')) {
+          deletedMsgIds.push(String((res as { id: string }).id));
+        }
+        return res;
+      };
+      txHandle.execute = async (sql: string, params: unknown[] = []): Promise<void> => {
+        await origExecute(sql, params);
+        const s = sql.replace(/\s+/g, ' ').trim();
+        if (s.startsWith('INSERT INTO mobile_assistant_sms_attachments')) {
+          insertedAttIds.push(String(params[0]));
+        }
+        if (s.startsWith('DELETE FROM mobile_assistant_sms_attachments WHERE id = $1 AND user_id = $2')) {
+          deletedAttIds.push(String(params[0]));
+        }
+        if (s.startsWith('DELETE FROM mobile_assistant_sms_messages WHERE user_id = $1 AND id = ANY($2)')) {
+          for (const id of (params[1] as string[]) ?? []) deletedMsgIds.push(id);
+        }
+      };
+
+      const result = await fn(txHandle as unknown as Database);
+      if (failNextCommit) {
+        failNextCommit = false;
+        throw new Error('simulated_db_commit_failure');
+      }
+
+      for (const id of deletedMsgIds) {
+        msgStore.delete(id);
+        for (const [aid, att] of attStore) {
+          if (att.message_id === id) attStore.delete(aid);
+        }
+      }
+      for (const id of deletedAttIds) attStore.delete(id);
+      for (const id of insertedMsgIds) {
+        const row = stagedMessages.get(id);
+        if (row) msgStore.set(id, row);
+      }
+      for (const id of insertedAttIds) {
+        const row = stagedAttachments.get(id);
+        if (row) attStore.set(id, row);
+      }
+      return result;
+    },
+  });
+
+  const db = {
+    ...makeHandle(messages, attachments, () => nextSeq++, false),
     servers,
     sessions,
     webhooks,
@@ -352,6 +428,9 @@ function createFakeSmsAttachmentDb() {
     },
     failNextAttachmentInsert() {
       failNextAttachmentInsert = true;
+    },
+    failNextCommit() {
+      failNextCommit = true;
     },
   };
 
@@ -717,5 +796,124 @@ describe('mobile-assistant SMS attachments & multipart ingest', () => {
     expect(await listFilesRecursive(blobDir)).toHaveLength(1);
     await app.request(MOBILE_ASSISTANT_SMS_API_PATH.MESSAGES, { method: 'DELETE', headers: alice });
     expect(await listFilesRecursive(blobDir)).toHaveLength(0);
+  });
+
+  it('keeps message and attachments atomic across delayed blob write, concurrent afterSeq read, concurrent clear, and commit failure', async () => {
+    const db = createFakeSmsAttachmentDb();
+    const app = createTestApp(db);
+    const alice = authHeader('u-alice');
+    db.servers.set('srv-1', { id: 'srv-1', user_id: 'u-alice' });
+    db.sessions.set('srv-1:deck_finance_brain', { server_id: 'srv-1', name: 'deck_finance_brain', agent_type: 'codex-sdk' });
+    const dispatchSpy = vi.spyOn(WsBridge, 'dispatchInboundRouteClusterWithAck').mockResolvedValue(true);
+
+    await app.request(MOBILE_ASSISTANT_SMS_API_PATH.RULES, {
+      method: 'POST',
+      headers: { ...alice, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Atomic Rule',
+        bodyContains: 'atomic',
+        targetServerId: 'srv-1',
+        targetSessionName: 'deck_finance_brain',
+        prompt: 'Check attachment',
+      }),
+    });
+
+    // Gate the first blob write so we can probe concurrent reads & deletes mid-transaction.
+    const realStorage = createBlobStorageService({ defaultBackend: 'local', localRootDir: blobDir });
+    let markWriteStarted!: () => void;
+    const writeStarted = new Promise<void>((resolve) => { markWriteStarted = resolve; });
+    let releaseWrite!: () => void;
+    const writeGate = new Promise<void>((resolve) => { releaseWrite = resolve; });
+    let delayOnce = true;
+
+    registerMobileAssistantSmsBlobStorage({
+      defaultBackend: realStorage.defaultBackend,
+      async write(input) {
+        if (delayOnce) {
+          delayOnce = false;
+          markWriteStarted();
+          await writeGate;
+        }
+        return realStorage.write(input);
+      },
+      read: (ref) => realStorage.read(ref),
+      exists: (ref) => realStorage.exists(ref),
+      delete: (ref) => realStorage.delete(ref),
+    });
+
+    const form = new FormData();
+    form.set('source', MOBILE_ASSISTANT_SMS_SOURCE.IOS_SHORTCUT);
+    form.set('sender', 'Finance');
+    form.set('body', '');
+    form.set('receivedAt', '1700300000000');
+    form.append('file', new File([PDF_BYTES_A], 'atomic-invoice.pdf', { type: 'application/pdf' }));
+
+    const ingestPromise = app.request(MOBILE_ASSISTANT_SMS_API_PATH.INGEST, {
+      method: 'POST',
+      headers: alice,
+      body: form,
+    });
+
+    await writeStarted;
+    try {
+      // While blob write is still paused inside db.transaction:
+      // 1. Concurrent afterSeq cursor read MUST NOT see an uncommitted attachment-less message or advance cursor.
+      const midRead = await app.request(`${MOBILE_ASSISTANT_SMS_API_PATH.MESSAGES}?afterSeq=0&limit=10`, { headers: alice });
+      expect(midRead.status).toBe(200);
+      expect(await midRead.json()).toMatchObject({ messages: [], nextAfterSeq: 0 });
+
+      // 2. Concurrent clear MUST NOT delete the uncommitted row or orphan the soon-to-be-written blob.
+      const midClear = await app.request(MOBILE_ASSISTANT_SMS_API_PATH.MESSAGES, { method: 'DELETE', headers: alice });
+      expect(midClear.status).toBe(200);
+
+      // 3. Rule dispatch MUST NOT fire before commit.
+      expect(dispatchSpy).not.toHaveBeenCalled();
+    } finally {
+      releaseWrite();
+    }
+    const ingestRes = await ingestPromise;
+    expect(ingestRes.status).toBe(200);
+    expect(await ingestRes.json()).toMatchObject({
+      ok: true,
+      accepted: 1,
+      attachmentsAccepted: 1,
+      rulesDispatched: 1,
+    });
+    expect(dispatchSpy).toHaveBeenCalledTimes(1);
+
+    // After commit, message AND its attachment are visible together on afterSeq=0.
+    const afterRead = await app.request(`${MOBILE_ASSISTANT_SMS_API_PATH.MESSAGES}?afterSeq=0&limit=10`, { headers: alice });
+    const afterBody = await afterRead.json() as {
+      messages: Array<{ body: string; attachments?: Array<{ id: string; filename: string }> }>;
+      nextAfterSeq: number | null;
+    };
+    expect(afterBody.messages).toHaveLength(1);
+    expect(afterBody.messages[0]!.attachments).toHaveLength(1);
+    expect(afterBody.messages[0]!.attachments![0]!.filename).toBe('atomic-invoice.pdf');
+    expect(typeof afterBody.nextAfterSeq).toBe('number');
+    expect(await listFilesRecursive(blobDir)).toHaveLength(1);
+
+    // Subsequent clear deletes both metadata and backing blob file.
+    await app.request(MOBILE_ASSISTANT_SMS_API_PATH.MESSAGES, { method: 'DELETE', headers: alice });
+    expect(await listFilesRecursive(blobDir)).toHaveLength(0);
+
+    // COMMIT failure cleans up written blobs outside the transaction, leaves 0 rows, and never dispatches.
+    db.failNextCommit();
+    const failForm = new FormData();
+    failForm.set('source', MOBILE_ASSISTANT_SMS_SOURCE.IOS_SHORTCUT);
+    failForm.set('sender', 'Finance');
+    failForm.set('body', '');
+    failForm.set('receivedAt', '1700300060000');
+    failForm.append('file', new File([PDF_BYTES_B], 'atomic-fail.pdf', { type: 'application/pdf' }));
+    const failRes = await app.request(MOBILE_ASSISTANT_SMS_API_PATH.INGEST, {
+      method: 'POST',
+      headers: alice,
+      body: failForm,
+    });
+    expect(failRes.status).toBe(500);
+    expect(await listFilesRecursive(blobDir)).toHaveLength(0);
+    expect(db.messages.size).toBe(0);
+    expect(db.attachments.size).toBe(0);
+    expect(dispatchSpy).toHaveBeenCalledTimes(1);
   });
 });

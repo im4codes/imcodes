@@ -353,6 +353,43 @@ describe('mobile-assistant MCP tools', () => {
       // 404 propagated as tool error.
       const missingRes = await handlers[MOBILE_ASSISTANT_MCP_TOOLS.SMS_READ]({ attachmentId: 'smsatt_missing' });
       expect(missingRes).toMatchObject({ status: 'error' });
+
+      // Legal near-255-byte UTF-8 CJK filename (83 * 3 + 4 = 253 bytes) downloads atomically without ENAMETOOLONG.
+      const longCjkFilename = `${'票'.repeat(83)}.pdf`;
+      expect(Buffer.byteLength(longCjkFilename, 'utf8')).toBe(253);
+      const longFetch = vi.fn(async () => new Response(pdfBytes, {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/pdf',
+          'Content-Disposition': `attachment; filename="fallback.pdf"; filename*=UTF-8''${encodeURIComponent(longCjkFilename)}`,
+        },
+      }));
+      const longHandlers = createMobileAssistantMcpToolHandlers(
+        { sessionName: 'deck_test_brain', serverId: 'srv-1', transport: 'stdio' },
+        {
+          mobileAssistantClientOptions: {
+            endpoint: { serverId: 'srv-1', workerUrl: 'https://example.invalid', token: 'tok-123' },
+            fetchImpl: longFetch as unknown as typeof fetch,
+            imcodesHome: tmpHome,
+          },
+        },
+      );
+      const longAttId = 'smsatt_abcdef0123456789abcdef01';
+      const longRes = await longHandlers[MOBILE_ASSISTANT_MCP_TOOLS.SMS_READ]({
+        attachmentId: longAttId,
+      }) as {
+        status: string;
+        ok: boolean;
+        attachment: { id: string; filename: string; localPath: string; sizeBytes: number };
+      };
+      expect(longRes.status).toBe('ok');
+      expect(longRes.ok).toBe(true);
+      expect(longRes.attachment.filename).toBe(longCjkFilename);
+      expect(longRes.attachment.sizeBytes).toBe(pdfBytes.byteLength);
+      const longDir = path.join(tmpHome, 'uploads', 'mobile-sms', longAttId);
+      expect(longRes.attachment.localPath).toBe(path.join(longDir, longCjkFilename));
+      expect((await fs.readFile(longRes.attachment.localPath)).equals(pdfBytes)).toBe(true);
+      expect(await fs.readdir(longDir)).toEqual([longCjkFilename]);
     } finally {
       await fs.rm(tmpHome, { recursive: true, force: true });
     }

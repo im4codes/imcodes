@@ -30,7 +30,7 @@ import {
   type NormalizedSmsIngestItem,
 } from '../../../shared/mobile-assistant-sms.js';
 import type { Database } from '../db/client.js';
-import type { BlobStorageService } from '../storage/blob-storage.js';
+import type { BlobRef, BlobStorageService } from '../storage/blob-storage.js';
 import logger from '../util/logger.js';
 import {
   deleteAttachmentBlobsBestEffort,
@@ -564,29 +564,37 @@ export async function deleteSmsWebhook(
 // Core ingest + dedup + pruning + rule dispatch
 // ---------------------------------------------------------------------------
 
+function withSmsTransaction<T>(db: Database, fn: (tx: Database) => Promise<T>): Promise<T> {
+  return typeof db.transaction === 'function' ? db.transaction(fn) : fn(db);
+}
+
 async function pruneOldSmsMessages(
   db: Database,
   userId: string,
   blobStorage?: BlobStorageService,
 ): Promise<void> {
   try {
-    const staleRows = await db.query<{ id: string }>(
-      `SELECT id
-         FROM mobile_assistant_sms_messages
-        WHERE user_id = $1
-        ORDER BY received_at DESC, seq DESC
-        OFFSET $2`,
-      [userId, MOBILE_ASSISTANT_SMS_LIMITS.MAX_STORED_MESSAGES_PER_USER],
-    );
-    const staleIds = staleRows.map((row) => row.id);
-    if (staleIds.length === 0) return;
+    const blobRefs = await withSmsTransaction(db, async (tx) => {
+      const staleRows = await tx.query<{ id: string }>(
+        `SELECT id
+           FROM mobile_assistant_sms_messages
+          WHERE user_id = $1
+          ORDER BY received_at DESC, seq DESC
+          OFFSET $2
+          FOR UPDATE`,
+        [userId, MOBILE_ASSISTANT_SMS_LIMITS.MAX_STORED_MESSAGES_PER_USER],
+      );
+      const staleIds = staleRows.map((row) => row.id);
+      if (staleIds.length === 0) return [];
 
-    const blobRefs = await listAttachmentBlobRefsByMessageIds(db, userId, staleIds);
-    await db.execute(
-      `DELETE FROM mobile_assistant_sms_messages
-        WHERE user_id = $1 AND id = ANY($2)`,
-      [userId, staleIds],
-    );
+      const refs = await listAttachmentBlobRefsByMessageIds(tx, userId, staleIds);
+      await tx.execute(
+        `DELETE FROM mobile_assistant_sms_messages
+          WHERE user_id = $1 AND id = ANY($2)`,
+        [userId, staleIds],
+      );
+      return refs;
+    });
     if (blobRefs.length > 0) {
       await deleteAttachmentBlobsBestEffort(
         blobStorage ?? resolveMobileAssistantSmsBlobStorage(),
@@ -657,58 +665,95 @@ export async function ingestSmsItems(input: {
     const id = `msg_${crypto.randomBytes(12).toString('hex')}`;
     const resolvedDeviceName = item.deviceName ?? input.deviceName ?? null;
 
-    const inserted = await input.db.queryOne<MobileAssistantSmsMessageRow>(
-      `INSERT INTO mobile_assistant_sms_messages (
-         id, user_id, source, device_id, device_name, webhook_id,
-         source_msg_id, dedup_hash, sender, body, received_at, created_at
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-       ON CONFLICT (user_id, dedup_hash) DO NOTHING
-       RETURNING ${MESSAGE_SELECT_COLUMNS}`,
-      [
-        id,
-        input.userId,
-        input.source,
-        input.deviceId ?? null,
-        resolvedDeviceName,
-        input.webhookId ?? null,
-        item.sourceMsgId,
-        dedupHash,
-        item.sender,
-        item.body,
-        item.receivedAt,
-        now,
-      ],
-    );
-
-    if (!inserted) {
-      deduped += 1;
+    if (attachedFiles.length === 0) {
+      const inserted = await input.db.queryOne<MobileAssistantSmsMessageRow>(
+        `INSERT INTO mobile_assistant_sms_messages (
+           id, user_id, source, device_id, device_name, webhook_id,
+           source_msg_id, dedup_hash, sender, body, received_at, created_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+         ON CONFLICT (user_id, dedup_hash) DO NOTHING
+         RETURNING ${MESSAGE_SELECT_COLUMNS}`,
+        [
+          id,
+          input.userId,
+          input.source,
+          input.deviceId ?? null,
+          resolvedDeviceName,
+          input.webhookId ?? null,
+          item.sourceMsgId,
+          dedupHash,
+          item.sender,
+          item.body,
+          item.receivedAt,
+          now,
+        ],
+      );
+      if (!inserted) {
+        deduped += 1;
+        continue;
+      }
+      insertedMessages.push(toSmsMessage(inserted));
       continue;
     }
-    const msg = toSmsMessage(inserted);
-    if (attachedFiles.length > 0) {
-      const storage = input.blobStorage ?? resolveMobileAssistantSmsBlobStorage();
-      try {
+
+    // Keep parent message + attachment blobs/metadata inside one DB transaction so
+    // concurrent cursor reads and deletes never observe an attachment-less message.
+    const storage = input.blobStorage ?? resolveMobileAssistantSmsBlobStorage();
+    const writtenRefs: BlobRef[] = [];
+    let committedMsg: MobileAssistantSmsMessage | null = null;
+    try {
+      committedMsg = await withSmsTransaction(input.db, async (tx) => {
+        const inserted = await tx.queryOne<MobileAssistantSmsMessageRow>(
+          `INSERT INTO mobile_assistant_sms_messages (
+             id, user_id, source, device_id, device_name, webhook_id,
+             source_msg_id, dedup_hash, sender, body, received_at, created_at
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+           ON CONFLICT (user_id, dedup_hash) DO NOTHING
+           RETURNING ${MESSAGE_SELECT_COLUMNS}`,
+          [
+            id,
+            input.userId,
+            input.source,
+            input.deviceId ?? null,
+            resolvedDeviceName,
+            input.webhookId ?? null,
+            item.sourceMsgId,
+            dedupHash,
+            item.sender,
+            item.body,
+            item.receivedAt,
+            now,
+          ],
+        );
+        if (!inserted) return null;
+        const msg = toSmsMessage(inserted);
         const saved = await persistMessageAttachments({
-          db: input.db,
+          db: tx,
           blobStorage: storage,
           userId: input.userId,
           messageId: msg.id,
           attachments: attachedFiles,
           now,
+          writtenRefs,
+          cleanupOnError: false,
         });
         msg.attachments = saved;
-        attachmentsAccepted += saved.length;
-      } catch (err) {
-        // Remove the newly inserted message row if attachment persistence fails so
-        // retries are not silently deduplicated into an attachment-less message.
-        await input.db.execute(
-          'DELETE FROM mobile_assistant_sms_messages WHERE id = $1 AND user_id = $2',
-          [msg.id, input.userId],
-        ).catch(() => undefined);
-        throw err;
+        return msg;
+      });
+    } catch (err) {
+      // Clean up blobs strictly outside the transaction after rollback (including COMMIT failure).
+      if (writtenRefs.length > 0) {
+        await deleteAttachmentBlobsBestEffort(storage, writtenRefs);
       }
+      throw err;
     }
-    insertedMessages.push(msg);
+
+    if (!committedMsg) {
+      deduped += 1;
+      continue;
+    }
+    attachmentsAccepted += committedMsg.attachments?.length ?? 0;
+    insertedMessages.push(committedMsg);
   }
 
   if (insertedMessages.length > 0) {
@@ -1098,16 +1143,24 @@ export async function deleteSmsMessage(
   messageId: string,
   blobStorage?: BlobStorageService,
 ): Promise<boolean> {
-  const blobRefs = await listAttachmentBlobRefsByMessageIds(db, userId, [messageId]);
-  const deleted = await db.queryOne<{ id: string }>(
-    'DELETE FROM mobile_assistant_sms_messages WHERE id = $1 AND user_id = $2 RETURNING id',
-    [messageId, userId],
-  );
-  if (!deleted) return false;
-  if (blobRefs.length > 0) {
+  const result = await withSmsTransaction(db, async (tx) => {
+    const locked = await tx.queryOne<{ id: string }>(
+      'SELECT id FROM mobile_assistant_sms_messages WHERE id = $1 AND user_id = $2 FOR UPDATE',
+      [messageId, userId],
+    );
+    if (!locked) return { deleted: false, blobRefs: [] as BlobRef[] };
+    const refs = await listAttachmentBlobRefsByMessageIds(tx, userId, [messageId]);
+    const deleted = await tx.queryOne<{ id: string }>(
+      'DELETE FROM mobile_assistant_sms_messages WHERE id = $1 AND user_id = $2 RETURNING id',
+      [messageId, userId],
+    );
+    return { deleted: Boolean(deleted), blobRefs: refs };
+  });
+  if (!result.deleted) return false;
+  if (result.blobRefs.length > 0) {
     await deleteAttachmentBlobsBestEffort(
       blobStorage ?? resolveMobileAssistantSmsBlobStorage(),
-      blobRefs,
+      result.blobRefs,
     );
   }
   return true;
@@ -1134,18 +1187,21 @@ export async function clearSmsMessages(
   if (typeof filter.beforeMs === 'number' && Number.isFinite(filter.beforeMs)) {
     conditions.push(`received_at <= ${pushParam(Math.trunc(filter.beforeMs))}`);
   }
-  const matched = await db.query<{ id: string }>(
-    `SELECT id FROM mobile_assistant_sms_messages WHERE ${conditions.join(' AND ')}`,
-    values,
-  );
-  const messageIds = matched.map((row) => row.id);
-  if (messageIds.length === 0) return;
+  const blobRefs = await withSmsTransaction(db, async (tx) => {
+    const matched = await tx.query<{ id: string }>(
+      `SELECT id FROM mobile_assistant_sms_messages WHERE ${conditions.join(' AND ')} FOR UPDATE`,
+      values,
+    );
+    const messageIds = matched.map((row) => row.id);
+    if (messageIds.length === 0) return [];
 
-  const blobRefs = await listAttachmentBlobRefsByMessageIds(db, userId, messageIds);
-  await db.execute(
-    `DELETE FROM mobile_assistant_sms_messages WHERE user_id = $1 AND id = ANY($2)`,
-    [userId, messageIds],
-  );
+    const refs = await listAttachmentBlobRefsByMessageIds(tx, userId, messageIds);
+    await tx.execute(
+      `DELETE FROM mobile_assistant_sms_messages WHERE user_id = $1 AND id = ANY($2)`,
+      [userId, messageIds],
+    );
+    return refs;
+  });
   if (blobRefs.length > 0) {
     await deleteAttachmentBlobsBestEffort(
       blobStorage ?? resolveMobileAssistantSmsBlobStorage(),
