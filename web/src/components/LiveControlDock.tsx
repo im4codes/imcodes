@@ -5,6 +5,7 @@ import { getPcAppBridge } from '../native-platform.js';
 import { liveControlFleetRegistry } from '../lib/live-control/fleet-registry.js';
 import {
   liveControlSessionHub,
+  useLiveControlMicLevel,
   useLiveControlState,
   useLiveControlTargets,
 } from '../lib/live-control/session-hub.js';
@@ -44,6 +45,33 @@ const AUTO_SCROLL_BOTTOM_THRESHOLD_PX = 48;
 
 function isScrollNearBottom(el: HTMLDivElement): boolean {
   return el.scrollHeight - el.scrollTop - el.clientHeight <= AUTO_SCROLL_BOTTOM_THRESHOLD_PX;
+}
+
+/**
+ * Isolated leaf subscriber for 10Hz mic input levels so level updates never
+ * trigger LiveControlDock or App() rerenders.
+ */
+function LiveControlMicMeter({ muted, speaking }: { muted: boolean; speaking: boolean }) {
+  const { t } = useTranslation();
+  const mic = useLiveControlMicLevel();
+  const active = !muted && mic.capturing;
+  const scaleX = active ? Math.max(0.06, Math.min(1, mic.level)) : 0;
+  const label = muted
+    ? t('live_control.mic_muted')
+    : (speaking ? t('live_control.mic_speaking') : t('live_control.mic_listening'));
+  const stateClass = muted ? 'is-muted' : (active ? 'is-active' : 'is-gated');
+  return (
+    <div class={`live-control-mic-meter ${stateClass}`} aria-label={label} title={label}>
+      <span class="live-control-mic-dot" aria-hidden="true" />
+      <span class="live-control-mic-track" aria-hidden="true">
+        <span
+          class="live-control-mic-fill"
+          style={{ transform: `scaleX(${scaleX.toFixed(3)}) translateZ(0)` }}
+        />
+      </span>
+      <span class="live-control-mic-label">{label}</span>
+    </div>
+  );
 }
 
 export function LiveControlDock() {
@@ -336,6 +364,35 @@ export function LiveControlDock() {
               ? t('live_control.error_banner', { reason: localizeReason(t, state.lastError) })
               : t('live_control.fallback_banner', { reason: localizeReason(t, state.lastFallbackReason!) })}
           </span>
+        </div>
+      )}
+
+      {connected && !logExpanded && (
+        <div class="live-control-live-strip" aria-live="polite">
+          <LiveControlMicMeter muted={state.muted} speaking={state.assistantSpeaking} />
+          <div class={`live-control-live-caption${lastTranscript ? ` is-${lastTranscript.role}` : ' is-empty'}`}>
+            {lastTranscript ? (
+              <>
+                <strong class="live-control-live-role">{t(`live_control.role_${lastTranscript.role}`)}</strong>
+                <span class="live-control-live-text" title={lastTranscript.text}>{lastTranscript.text}</span>
+              </>
+            ) : (
+              <span class="live-control-live-text">{t('live_control.live_strip_listening')}</span>
+            )}
+          </div>
+          {lastAction && (() => {
+            const summary = t(lastAction.summaryKey, formatStructuredParams(t, lastAction.summaryParams));
+            const toolLabel = t(`live_control.tool_${lastAction.tool}`, { defaultValue: lastAction.tool });
+            return (
+              <span
+                class={`live-control-live-action-pill${lastAction.ok ? '' : ' is-error'}`}
+                title={`${toolLabel}: ${summary}`}
+              >
+                <span class="live-control-live-action-tool">{toolLabel}</span>
+                <span class="live-control-live-action-summary">{summary}</span>
+              </span>
+            );
+          })()}
         </div>
       )}
 

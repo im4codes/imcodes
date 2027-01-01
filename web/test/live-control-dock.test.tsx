@@ -489,4 +489,149 @@ describe('LiveControlDock & LiveControlSettingsModal', () => {
     });
     expect(liveControlFleetRegistry.getState().lastError).toBe('fatal_ws_close');
   });
+
+  it('isolates throttled LiveAudioIo mic level updates into a leaf store and renders the compact Live Activity Strip when connected & collapsed', async () => {
+    vi.useFakeTimers();
+    try {
+      const { LiveAudioIo } = await import('../src/lib/live-control/audio-io.js');
+
+      // 1. LiveAudioIo RMS throttling + immediate zeroing on mute / suppression / stop.
+      let onAudioProcess: ((ev: { inputBuffer: { getChannelData: (i: number) => Float32Array } }) => void) | null = null;
+      const origMedia = navigator.mediaDevices;
+      const origAudioCtx = (window as unknown as { AudioContext?: unknown }).AudioContext;
+      const fakeTrack = { stop: vi.fn() };
+      Object.defineProperty(navigator, 'mediaDevices', {
+        configurable: true,
+        value: { getUserMedia: vi.fn().mockResolvedValue({ getTracks: () => [fakeTrack] }) },
+      });
+      let suppressed = false;
+      class FakeCaptureCtx {
+        state = 'running';
+        sampleRate = 16_000;
+        destination = {};
+        createMediaStreamSource() { return { connect: () => {}, disconnect: () => {} }; }
+        createScriptProcessor() {
+          return {
+            connect: () => {},
+            disconnect: () => {},
+            set onaudioprocess(fn: typeof onAudioProcess) { onAudioProcess = fn; },
+            get onaudioprocess() { return onAudioProcess; },
+          };
+        }
+        resume() { return Promise.resolve(); }
+        close() { return Promise.resolve(); }
+      }
+      (window as unknown as { AudioContext: unknown }).AudioContext = FakeCaptureCtx;
+      const levels: Array<[number, boolean]> = [];
+      const audio = new LiveAudioIo();
+      try {
+        const started = await audio.startCapture({
+          sampleRate: 16_000,
+          encoding: 'float32le',
+          shouldSuppressCapture: () => suppressed,
+          onChunk: () => {},
+          onInputLevel: (lvl, cap) => { levels.push([lvl, cap]); },
+        });
+        expect(started).toBe(true);
+        const loud = new Float32Array(256).fill(0.2);
+        onAudioProcess!({ inputBuffer: { getChannelData: () => loud } });
+        expect(levels).toHaveLength(1);
+        expect(levels[0]![1]).toBe(true);
+        expect(levels[0]![0]).toBeGreaterThan(0.5);
+
+        // Throttled within 100ms window.
+        vi.advanceTimersByTime(50);
+        onAudioProcess!({ inputBuffer: { getChannelData: () => loud } });
+        expect(levels).toHaveLength(1);
+
+        // Emits again after 100ms.
+        vi.advanceTimersByTime(60);
+        onAudioProcess!({ inputBuffer: { getChannelData: () => loud } });
+        expect(levels).toHaveLength(2);
+
+        // Echo suppression emits immediate zero without waiting for throttle.
+        suppressed = true;
+        onAudioProcess!({ inputBuffer: { getChannelData: () => loud } });
+        expect(levels[levels.length - 1]).toEqual([0, false]);
+
+        // Resume, then mute immediately zeroes.
+        suppressed = false;
+        vi.advanceTimersByTime(120);
+        onAudioProcess!({ inputBuffer: { getChannelData: () => loud } });
+        expect(levels[levels.length - 1]![1]).toBe(true);
+        audio.setMuted(true);
+        expect(levels[levels.length - 1]).toEqual([0, false]);
+
+        audio.stopCapture();
+        expect(fakeTrack.stop).toHaveBeenCalledTimes(1);
+      } finally {
+        audio.dispose();
+        Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: origMedia });
+        (window as unknown as { AudioContext?: unknown }).AudioContext = origAudioCtx;
+      }
+
+      // 2. Leaf store isolation: setMicLevel MUST NOT notify uiState subscribers.
+      const uiListener = vi.fn();
+      const unsubUi = liveControlFleetRegistry.subscribeState(uiListener);
+      act(() => {
+        liveControlFleetRegistry.setMicLevel(0.7, true);
+      });
+      expect(uiListener).not.toHaveBeenCalled();
+      expect(liveControlFleetRegistry.getMicLevelSnapshot()).toEqual({ level: 0.7, capturing: true });
+      unsubUi();
+
+      // 3. Dock renders compact strip when connected & collapsed, hides on expand or disconnect.
+      const { container } = render(<LiveControlHost />);
+      act(() => {
+        liveControlSessionHub.openDock('single');
+        liveControlFleetRegistry.patchState({ connectionState: 'idle' });
+      });
+      expect(container.querySelector('.live-control-live-strip')).toBeNull();
+
+      act(() => {
+        liveControlFleetRegistry.patchState({ connectionState: 'connected' });
+        liveControlFleetRegistry.setMicLevel(0.8, true);
+      });
+      expect(container.querySelector('.live-control-live-strip')).toBeTruthy();
+      expect(container.querySelector('.live-control-mic-fill')?.getAttribute('style')).toContain('scaleX(0.800)');
+      expect(container.querySelector('.live-control-live-action-pill')).toBeNull();
+
+      // Live caption + action pill (ok and error states).
+      act(() => {
+        liveControlFleetRegistry.appendTranscript('assistant', 'Opening settings now', false);
+        liveControlFleetRegistry.appendActionLog({
+          tool: 'operate_machine',
+          ok: true,
+          summaryKey: 'live_control.log_action_ok',
+          summaryParams: { actionKind: 'click', detail: '120,40', target: 'MacBook' },
+        });
+      });
+      expect(container.querySelector('.live-control-live-text')?.textContent).toBe('Opening settings now');
+      expect(container.querySelector('.live-control-live-action-pill')?.classList.contains('is-error')).toBe(false);
+
+      act(() => {
+        liveControlFleetRegistry.appendActionLog({
+          tool: 'operate_machine',
+          ok: false,
+          summaryKey: 'live_control.log_action_fail',
+          summaryParams: { actionKind: 'click', target: 'MacBook', error: 'target_offline' },
+        });
+      });
+      expect(container.querySelector('.live-control-live-action-pill')?.classList.contains('is-error')).toBe(true);
+
+      // Expanding full log drawer hides the collapsed strip.
+      fireEvent.click(screen.getByRole('button', { name: 'Log' }));
+      expect(container.querySelector('.live-control-live-strip')).toBeNull();
+
+      // Collapsing restores it; account reset zeroes mic meter cleanly.
+      fireEvent.click(screen.getByRole('button', { name: 'Log' }));
+      expect(container.querySelector('.live-control-live-strip')).toBeTruthy();
+      act(() => {
+        liveControlFleetRegistry.resetAccountState();
+      });
+      expect(liveControlFleetRegistry.getMicLevelSnapshot()).toEqual({ level: 0, capturing: false });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

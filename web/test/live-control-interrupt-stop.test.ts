@@ -641,4 +641,86 @@ describe('Live Control interrupt and emergencyStop safety', () => {
     expect(gemAudio).not.toHaveBeenCalled();
     await gem.disconnect();
   });
+
+  it('MiniCPM-o handles all 3 native listen barge-in shapes without closing WS, cuts queued audio after turn_eos, ignores idle ticks, and uses bilingual prompt', async () => {
+    vi.useFakeTimers();
+    const sockets: FakeWebSocket[] = [];
+    const onStateChange = vi.fn();
+    const onTranscript = vi.fn();
+    const onAudioChunk = vi.fn();
+
+    const provider = new MiniCpmOLiveControlProvider({
+      createWebSocket: (url, protocols) => {
+        const ws = new FakeWebSocket(url, protocols);
+        sockets.push(ws);
+        return ws as unknown as WebSocket;
+      },
+    });
+
+    const connectPromise = provider.connect({
+      config: baseConfig('minicpm-o', 'ws://127.0.0.1:8066/v1/realtime'),
+      visionSource: dummyVision,
+      executor: dummyExecutor,
+      tools: buildLiveControlToolSchemas(),
+      events: { onStateChange, onTranscript, onAudioChunk },
+    });
+    await flushMicrotasks();
+    const ws = sockets[0]!;
+
+    // Verify DEFAULT_SYSTEM_PROMPT instructs same-language concise replies and omitting raw IDs.
+    const initMsg = ws.sent[0] as { payload: { system: { segments: Array<{ text: string }> } } };
+    const sysPrompt = initMsg.payload.system.segments.map((s) => s.text).join(' ');
+    expect(sysPrompt).toContain('same language the user speaks');
+    expect(sysPrompt).toContain('Chinese for Chinese');
+    expect(sysPrompt).toContain('English for English');
+    expect(sysPrompt).toContain('never read raw internal IDs');
+
+    ws.emit('message', { data: JSON.stringify({ type: 'session.created' }) });
+    await connectPromise;
+    onStateChange.mockClear();
+
+    // 1. response.listen during active speech flushes text, emits interrupted, keeps WS open.
+    ws.emit('message', { data: JSON.stringify({ type: 'response.spoken.delta', delta: '正在打开', audio_base64: 'QUJD', sample_rate: 24000 }) });
+    ws.emit('message', { data: JSON.stringify({ type: 'response.listen' }) });
+    expect(onStateChange).toHaveBeenCalledWith('connected', 'interrupted');
+    expect(onTranscript).toHaveBeenCalledWith('assistant', '', true);
+    expect(ws.closed).toBe(false);
+    expect(sockets.length).toBe(1);
+
+    // Idle repeat listen tick must be a silent no-op.
+    onStateChange.mockClear();
+    onTranscript.mockClear();
+    ws.emit('message', { data: JSON.stringify({ type: 'response.listen' }) });
+    ws.emit('message', { data: JSON.stringify({ type: 'response.output.delta', kind: 'listen' }) });
+    ws.emit('message', { data: JSON.stringify({ type: 'response.spoken.end', reason: 'listen', full_text: '' }) });
+    expect(onStateChange).not.toHaveBeenCalled();
+    expect(onTranscript).not.toHaveBeenCalled();
+
+    // 2. response.output.delta { kind: 'listen' } during active speech cuts playback and keeps WS open.
+    ws.emit('message', { data: JSON.stringify({ type: 'response.output.delta', kind: 'text', delta: '好的，' }) });
+    ws.emit('message', { data: JSON.stringify({ type: 'response.output.delta', kind: 'listen' }) });
+    expect(onStateChange).toHaveBeenCalledWith('connected', 'interrupted');
+    expect(ws.closed).toBe(false);
+    expect(sockets.length).toBe(1);
+
+    // 3. response.spoken.end { reason: 'turn_eos' } followed by { reason: 'listen' } still cuts queued audio!
+    onStateChange.mockClear();
+    onTranscript.mockClear();
+    ws.emit('message', { data: JSON.stringify({ type: 'response.spoken.delta.audio', audio_base64: 'QVVESU8=', sample_rate: 24000 }) });
+    ws.emit('message', { data: JSON.stringify({ type: 'response.spoken.end', reason: 'turn_eos', full_text: '已完成' }) });
+    expect(onStateChange).not.toHaveBeenCalled();
+    ws.emit('message', { data: JSON.stringify({ type: 'response.spoken.end', reason: 'listen', full_text: '' }) });
+    expect(onStateChange).toHaveBeenCalledWith('connected', 'interrupted');
+    // Must not duplicate an empty final transcript after turn_eos already finalized text.
+    expect(onTranscript.mock.calls.filter(([r, t, f]) => r === 'assistant' && t === '' && f === true)).toHaveLength(0);
+    expect(ws.closed).toBe(false);
+    expect(sockets.length).toBe(1);
+
+    // Subsequent idle listen stays quiet.
+    onStateChange.mockClear();
+    ws.emit('message', { data: JSON.stringify({ type: 'response.spoken.end', reason: 'listen', full_text: '' }) });
+    expect(onStateChange).not.toHaveBeenCalled();
+
+    await provider.disconnect();
+  });
 });

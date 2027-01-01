@@ -7,6 +7,7 @@
 
 export const LIVE_MIC_SAMPLE_RATE = 16_000;
 export const LIVE_PLAYBACK_SAMPLE_RATE = 24_000;
+const MIC_LEVEL_THROTTLE_MS = 100;
 
 export type LivePcmEncoding = 'float32le' | 'int16le';
 
@@ -15,6 +16,7 @@ export interface LiveAudioCaptureOptions {
   encoding?: LivePcmEncoding;
   shouldSuppressCapture?: () => boolean;
   onChunk: (pcmBase64: string, sampleRate: number) => void;
+  onInputLevel?: (level: number, capturing: boolean) => void;
   onError?: (error: Error) => void;
 }
 
@@ -116,9 +118,28 @@ export class LiveAudioIo {
   private tailSuppressed = false;
   private muted = false;
   private disposed = false;
+  private onInputLevel: ((level: number, capturing: boolean) => void) | null = null;
+  private lastLevelEmitMs = 0;
+  private lastLevelActive = false;
+
+  private emitMicLevel(level: number, capturing: boolean, force = false): void {
+    const cb = this.onInputLevel;
+    if (!cb) return;
+    const now = Date.now();
+    if (!force && (now - this.lastLevelEmitMs) < MIC_LEVEL_THROTTLE_MS) return;
+    const clamped = capturing && Number.isFinite(level)
+      ? Math.min(1, Math.max(0, level))
+      : 0;
+    this.lastLevelEmitMs = now;
+    this.lastLevelActive = capturing;
+    cb(clamped, capturing);
+  }
 
   setMuted(muted: boolean): void {
     this.muted = muted;
+    if (muted) {
+      this.emitMicLevel(0, false, true);
+    }
   }
 
   isMuted(): boolean {
@@ -172,9 +193,27 @@ export class LiveAudioIo {
       this.captureCtx = ctx;
       const source = ctx.createMediaStreamSource(stream);
       this.micSource = source;
+      this.onInputLevel = options.onInputLevel ?? null;
+      this.lastLevelEmitMs = 0;
+      this.lastLevelActive = false;
 
       const emitSamples = (raw: Float32Array) => {
-        if (this.disposed || this.muted || options.shouldSuppressCapture?.()) return;
+        if (this.disposed) return;
+        if (this.muted || options.shouldSuppressCapture?.()) {
+          if (this.lastLevelActive) {
+            this.emitMicLevel(0, false, true);
+          }
+          return;
+        }
+        if (this.onInputLevel) {
+          let sumSq = 0;
+          for (let i = 0; i < raw.length; i += 1) {
+            const sample = raw[i]!;
+            sumSq += sample * sample;
+          }
+          const rms = Math.sqrt(sumSq / raw.length);
+          this.emitMicLevel(rms * 4.5, true, false);
+        }
         const pcm = resampleFloat32(raw, ctx.sampleRate, targetRate);
         options.onChunk(encodePcmBase64(pcm, encoding), targetRate);
       };
@@ -261,6 +300,10 @@ export class LiveAudioIo {
   }
 
   stopCapture(): void {
+    this.emitMicLevel(0, false, true);
+    this.onInputLevel = null;
+    this.lastLevelEmitMs = 0;
+    this.lastLevelActive = false;
     if (this.processorNode) {
       this.processorNode.onaudioprocess = null;
       try {

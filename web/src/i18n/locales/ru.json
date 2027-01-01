@@ -8665,7 +8665,11 @@
     "reason_task_already_finished": "Задача уже завершена.",
     "reason_invalid_fleet_action": "Недопустимое пакетное действие или шаги.",
     "reason_specify_either_action_or_batch_steps": "Укажите либо action, либо batch_steps, но не оба.",
-    "reason_live_control_handshake_timeout": "Таймаут рукопожатия голосовой сессии."
+    "reason_live_control_handshake_timeout": "Таймаут рукопожатия голосовой сессии.",
+    "live_strip_listening": "Слушаю... говорите в любой момент.",
+    "mic_listening": "Слушаю",
+    "mic_muted": "Без звука",
+    "mic_speaking": "Говорю"
   },
   "mobile_assistant": {
     "title": "Личный ассистент (на устройстве)",

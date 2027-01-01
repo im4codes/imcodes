@@ -23,6 +23,7 @@ import { getLiveControlConfig, saveLiveControlConfig, type LiveControlConfigUpda
 import {
   liveControlFleetRegistry,
   type LiveControlUiState,
+  type LiveMicLevelSnapshot,
   type LiveTargetHighlightState,
 } from './fleet-registry.js';
 import { VisionSourceRouter } from './vision-router.js';
@@ -236,6 +237,7 @@ export class LiveControlSessionHub {
         this.audioIo.dispose();
         this.audioIo = null;
       }
+      liveControlFleetRegistry.setMicLevel(0, false);
       const provider = this.provider;
       this.provider = null;
       await this.executor.stopActions(undefined, { recordLog: false });
@@ -511,6 +513,11 @@ export class LiveControlSessionHub {
           void provider.sendAudioChunk(pcmBase64, sampleRate).catch(() => {});
         }
       },
+      onInputLevel: (level, capturing) => {
+        if (isCurrentEpoch()) {
+          liveControlFleetRegistry.setMicLevel(level, capturing);
+        }
+      },
       onError: (err) => {
         if (!isCurrentEpoch()) return;
         liveControlFleetRegistry.patchState({ lastFallbackReason: err.message });
@@ -521,6 +528,9 @@ export class LiveControlSessionHub {
   toggleMute(): void {
     const next = !liveControlFleetRegistry.getState().muted;
     this.audioIo?.setMuted(next);
+    if (next) {
+      liveControlFleetRegistry.setMicLevel(0, false);
+    }
     liveControlFleetRegistry.patchState({ muted: next });
   }
 
@@ -584,5 +594,12 @@ export function useLiveControlTargets(): LiveControlTargetDescriptor[] {
   return useSyncExternalStore(
     liveControlFleetRegistry.subscribeTargets,
     () => liveControlFleetRegistry.getTargetsSnapshot(),
+  );
+}
+
+export function useLiveControlMicLevel(): LiveMicLevelSnapshot {
+  return useSyncExternalStore(
+    liveControlFleetRegistry.subscribeMicLevel,
+    liveControlFleetRegistry.getMicLevelSnapshot,
   );
 }

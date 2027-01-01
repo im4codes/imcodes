@@ -137,6 +137,16 @@ export interface LiveTargetHighlightState {
   focused: boolean;
 }
 
+export interface LiveMicLevelSnapshot {
+  level: number;
+  capturing: boolean;
+}
+
+const DEFAULT_MIC_LEVEL: LiveMicLevelSnapshot = Object.freeze({
+  level: 0,
+  capturing: false,
+});
+
 interface ScopedEphemeralKey {
   apiKey: string;
   provider: LiveControlProviderType;
@@ -255,6 +265,7 @@ class LiveControlFleetRegistry {
   private readonly highlights = new Map<string, LiveControlTargetHighlight>();
   private readonly uiListeners = new Set<Listener>();
   private readonly targetListeners = new Set<Listener>();
+  private readonly micLevelListeners = new Set<Listener>();
   private readonly highlightListeners = new Map<string, Set<Listener>>();
   private readonly highlightSnapshots = new Map<string, LiveTargetHighlightState>();
   private readonly resetHandlers = new Set<ResetHandler>();
@@ -262,6 +273,7 @@ class LiveControlFleetRegistry {
   private readonly localTargetListeners = new Set<LocalTargetChangeHandler>();
   private readonly ephemeralApiKeys = new Map<string, ScopedEphemeralKey>();
   private uiState: LiveControlUiState = createInitialUiState();
+  private micLevel: LiveMicLevelSnapshot = DEFAULT_MIC_LEVEL;
   private targetsSnapshot: LiveControlTargetDescriptor[] = [];
   private lastTargetsFingerprint = '';
   private lastLocalIdentity = '';
@@ -312,6 +324,34 @@ class LiveControlFleetRegistry {
       this.targetListeners.delete(listener);
     };
   };
+
+  getMicLevelSnapshot = (): LiveMicLevelSnapshot => this.micLevel;
+
+  subscribeMicLevel = (listener: Listener): (() => void) => {
+    this.micLevelListeners.add(listener);
+    return () => {
+      this.micLevelListeners.delete(listener);
+    };
+  };
+
+  /**
+   * Updates the isolated mic-level leaf store without mutating `LiveControlUiState`
+   * so high-frequency level meters never trigger dock-wide or root rerenders.
+   */
+  setMicLevel(level: number, capturing: boolean): void {
+    const nextLevel = capturing && Number.isFinite(level)
+      ? Math.min(1, Math.max(0, level))
+      : 0;
+    const prev = this.micLevel;
+    const clearingToZero = nextLevel === 0 && prev.level !== 0;
+    if (prev.capturing === capturing && !clearingToZero && Math.abs(prev.level - nextLevel) < 0.005) {
+      return;
+    }
+    this.micLevel = nextLevel === 0 && !capturing
+      ? DEFAULT_MIC_LEVEL
+      : { level: nextLevel, capturing };
+    for (const listener of this.micLevelListeners) listener();
+  }
 
   onTopologyChange(listener: TopologyChangeHandler): () => void {
     this.topologyListeners.add(listener);
@@ -847,6 +887,7 @@ class LiveControlFleetRegistry {
     this.highlights.clear();
     this.discoveredTargets.clear();
     this.highlightSnapshots.clear();
+    this.setMicLevel(0, false);
     if (this.localNodeBridgeUnsub) {
       this.localNodeBridgeUnsub();
       this.localNodeBridgeUnsub = null;

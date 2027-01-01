@@ -47,6 +47,8 @@ interface MiniCpmOConnectOptions {
 
 const DEFAULT_SYSTEM_PROMPT = [
   'You are a concise, helpful realtime voice assistant controlling one or more computers.',
+  'Always reply concisely in the same language the user speaks (natural Chinese for Chinese, natural English for English).',
+  'Act immediately while giving brief narration, and never read raw internal IDs, hashes, or canonical session names aloud.',
   'Always call list_machines or switch_view before claiming machine status or clicking coordinates.',
   'Never guess coordinates in wall_grid view; switch to single view first.',
   'Stop immediately when interrupted or when a human takes over a machine.',
@@ -177,6 +179,10 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
   private sessionReady = false;
   private manuallyDisconnected = false;
   private assistantSpeaking = false;
+  // Tracks whether spoken text or audio was received since the last listen/interrupt boundary,
+  // so native listen barge-in still cuts off queued audio arriving around turn_eos while idle
+  // listen heartbeats remain silent no-ops.
+  private spokenOrAudioActive = false;
   private rollingInFlight = false;
   private rollingReason: 'threshold' | 'context_full' | 'retry' | 'interrupt' | null = null;
   private rollingSeq = 0;
@@ -532,6 +538,36 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     }
   }
 
+  private handleNativeListenBargeIn(rawText = ''): void {
+    const wasActive = this.assistantSpeaking || this.spokenOrAudioActive;
+    if (!wasActive) {
+      this.maybeTriggerRollingReconnect();
+      return;
+    }
+    const wasSpeaking = this.assistantSpeaking;
+    this.assistantSpeaking = false;
+    this.spokenOrAudioActive = false;
+    if (rawText.length > 0) {
+      const cleanFinal = this.transcriptSanitizer.finish(rawText);
+      if (cleanFinal.length > 0 || wasSpeaking) {
+        this.events?.onTranscript?.('assistant', cleanFinal, true);
+      }
+    } else {
+      const tail = this.transcriptSanitizer.finish();
+      if (tail.length > 0) {
+        this.events?.onTranscript?.('assistant', tail, false);
+      }
+      if (tail.length > 0 || wasSpeaking) {
+        this.events?.onTranscript?.('assistant', '', true);
+      }
+    }
+    this.transcriptSanitizer.reset();
+    // Server already switched this full-duplex socket back to listening; cut local playback
+    // without tearing down or rolling the WebSocket.
+    this.events?.onStateChange?.('connected', 'interrupted');
+    this.maybeTriggerRollingReconnect();
+  }
+
   private handleMessage(ws: WebSocket, originGen: number, data: unknown): void {
     const msg = parseJsonSafe(data);
     if (!msg) return;
@@ -589,6 +625,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
       const delta = rawDelta.length > 0 ? this.transcriptSanitizer.pushDelta(rawDelta) : '';
       if (delta.length > 0) {
         this.assistantSpeaking = true;
+        this.spokenOrAudioActive = true;
         this.events?.onTranscript?.('assistant', delta, false);
       }
       const audio = typeof msg.audio_base64 === 'string'
@@ -596,6 +633,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
         : (typeof msg.audio === 'string' ? msg.audio : '');
       if (audio.length > 0) {
         this.assistantSpeaking = true;
+        this.spokenOrAudioActive = true;
         const sampleRate = typeof msg.sample_rate === 'number' && msg.sample_rate > 0 ? msg.sample_rate : 24_000;
         this.events?.onAudioChunk?.(audio, sampleRate);
       }
@@ -608,6 +646,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
         : (typeof msg.audio === 'string' ? msg.audio : '');
       if (audio.length > 0) {
         this.assistantSpeaking = true;
+        this.spokenOrAudioActive = true;
         const sampleRate = typeof msg.sample_rate === 'number' && msg.sample_rate > 0 ? msg.sample_rate : 24_000;
         this.events?.onAudioChunk?.(audio, sampleRate);
       }
@@ -616,11 +655,16 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
 
     if (type === 'response.output.delta') {
       const kind = typeof msg.kind === 'string' ? msg.kind : '';
+      if (kind === 'listen') {
+        this.handleNativeListenBargeIn();
+        return;
+      }
       if (kind === 'text') {
         const rawText = typeof msg.delta === 'string' ? msg.delta : (typeof msg.text === 'string' ? msg.text : '');
         const text = rawText.length > 0 ? this.transcriptSanitizer.pushDelta(rawText) : '';
         if (text.length > 0) {
           this.assistantSpeaking = true;
+          this.spokenOrAudioActive = true;
           this.events?.onTranscript?.('assistant', text, false);
         }
       } else if (kind === 'audio') {
@@ -631,6 +675,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
             : (typeof msg.delta === 'string' ? msg.delta : ''));
         if (audio.length > 0) {
           this.assistantSpeaking = true;
+          this.spokenOrAudioActive = true;
           const sampleRate = typeof msg.sample_rate === 'number' && msg.sample_rate > 0 ? msg.sample_rate : 24_000;
           this.events?.onAudioChunk?.(audio, sampleRate);
         }
@@ -638,10 +683,19 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
       return;
     }
 
+    if (type === 'response.listen') {
+      this.handleNativeListenBargeIn();
+      return;
+    }
+
     if (type === 'response.spoken.end' || type === 'response.spoken.done' || type === 'response.unit.committed' || type === 'response.done') {
       const rawText = type === 'response.spoken.end'
         ? (typeof msg.full_text === 'string' ? msg.full_text : (typeof msg.text === 'string' ? msg.text : ''))
         : (typeof msg.text === 'string' ? msg.text : '');
+      if (type === 'response.spoken.end' && msg.reason === 'listen') {
+        this.handleNativeListenBargeIn(rawText);
+        return;
+      }
       if (type === 'response.unit.committed') {
         if (rawText) {
           const cleanCommitted = sanitizeAssistantTranscriptText(rawText);
@@ -757,6 +811,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
 
     if (type === 'response.interrupted') {
       this.assistantSpeaking = false;
+      this.spokenOrAudioActive = false;
       this.transcriptSanitizer.reset();
       this.events?.onStateChange?.('connected', 'interrupted');
       this.maybeTriggerRollingReconnect();
@@ -784,6 +839,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     this.sessionReady = false;
     this.initSent = false;
     this.assistantSpeaking = false;
+    this.spokenOrAudioActive = false;
     this.transcriptSanitizer.reset();
     this.unitSeq = 0;
     this.legMetricsReceived = 0;
@@ -996,6 +1052,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
 
   async interrupt(): Promise<void> {
     this.assistantSpeaking = false;
+    this.spokenOrAudioActive = false;
     this.transcriptSanitizer.reset();
     this.stopUnitClock();
     this.bufferedAudio = [];
@@ -1050,6 +1107,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     this.connected = false;
     this.sessionReady = false;
     this.assistantSpeaking = false;
+    this.spokenOrAudioActive = false;
     this.transcriptSanitizer.reset();
     this.stopUnitClock();
     this.bufferedAudio = [];

@@ -129,3 +129,44 @@ html[data-theme="light"] .live-control-error {
   border-color: #fca5a5;
   color: #991b1b;
 }
+
+html[data-theme="light"] .live-control-live-strip {
+  background: #f1f5f9;
+  border-color: rgba(15, 23, 42, 0.12);
+}
+
+html[data-theme="light"] .live-control-mic-track {
+  background: rgba(15, 23, 42, 0.12);
+}
+
+html[data-theme="light"] .live-control-mic-label {
+  color: #334155;
+}
+
+html[data-theme="light"] .live-control-live-role {
+  color: #0369a1;
+}
+
+html[data-theme="light"] .live-control-live-caption.is-user .live-control-live-role {
+  color: #15803d;
+}
+
+html[data-theme="light"] .live-control-live-text {
+  color: #0f172a;
+}
+
+html[data-theme="light"] .live-control-live-caption.is-empty .live-control-live-text {
+  color: #475569;
+}
+
+html[data-theme="light"] .live-control-live-action-pill {
+  background: #e0f2fe;
+  border-color: #7dd3fc;
+  color: #0c4a6e;
+}
+
+html[data-theme="light"] .live-control-live-action-pill.is-error {
+  background: #fee2e2;
+  border-color: #f87171;
+  color: #991b1b;
+}

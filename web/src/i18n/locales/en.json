@@ -8665,7 +8665,11 @@
     "reason_task_already_finished": "Task has already finished.",
     "reason_invalid_fleet_action": "Invalid fleet action or batch steps.",
     "reason_specify_either_action_or_batch_steps": "Specify either action or batch_steps, not both.",
-    "reason_live_control_handshake_timeout": "Realtime session handshake timed out."
+    "reason_live_control_handshake_timeout": "Realtime session handshake timed out.",
+    "live_strip_listening": "Listening... speak naturally anytime.",
+    "mic_listening": "Listening",
+    "mic_muted": "Muted",
+    "mic_speaking": "Speaking"
   },
   "mobile_assistant": {
     "title": "Personal Assistant (On-Device)",

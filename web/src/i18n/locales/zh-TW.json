@@ -8665,7 +8665,11 @@
     "reason_task_already_finished": "該任務已結束。",
     "reason_invalid_fleet_action": "批次動作或步驟參數無效。",
     "reason_specify_either_action_or_batch_steps": "action 與 batch_steps 只能二選一。",
-    "reason_live_control_handshake_timeout": "即時工作階段握手逾時。"
+    "reason_live_control_handshake_timeout": "即時工作階段握手逾時。",
+    "live_strip_listening": "聆聽中，隨時開口即可。",
+    "mic_listening": "聆聽中",
+    "mic_muted": "已靜音",
+    "mic_speaking": "播報中"
   },
   "mobile_assistant": {
     "title": "貼身助理（本機能力）",

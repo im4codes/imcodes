@@ -8665,7 +8665,11 @@
     "reason_task_already_finished": "La tarea ya ha finalizado.",
     "reason_invalid_fleet_action": "Acción o pasos por lotes inválidos.",
     "reason_specify_either_action_or_batch_steps": "Especifica action o batch_steps, no ambos.",
-    "reason_live_control_handshake_timeout": "Se agotó el tiempo de espera del saludo de sesión."
+    "reason_live_control_handshake_timeout": "Se agotó el tiempo de espera del saludo de sesión.",
+    "live_strip_listening": "Escuchando... habla cuando quieras.",
+    "mic_listening": "Escuchando",
+    "mic_muted": "Silenciado",
+    "mic_speaking": "Hablando"
   },
   "mobile_assistant": {
     "title": "Asistente personal (en el dispositivo)",

@@ -8665,7 +8665,11 @@
     "reason_task_already_finished": "このタスクは既に終了しています。",
     "reason_invalid_fleet_action": "一括操作またはステップが無効です。",
     "reason_specify_either_action_or_batch_steps": "action と batch_steps のどちらか一方のみを指定してください。",
-    "reason_live_control_handshake_timeout": "ライブセッションのハンドシェイクがタイムアウトしました。"
+    "reason_live_control_handshake_timeout": "ライブセッションのハンドシェイクがタイムアウトしました。",
+    "live_strip_listening": "聞き取り中…いつでも話しかけてください。",
+    "mic_listening": "聞き取り中",
+    "mic_muted": "ミュート",
+    "mic_speaking": "発話中"
   },
   "mobile_assistant": {
     "title": "パーソナルアシスタント（端末機能）",
