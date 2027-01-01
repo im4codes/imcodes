@@ -13,6 +13,11 @@
  */
 import { useSyncExternalStore } from 'preact/compat';
 import {
+  LIVE_CONTROL_P2P_DEFAULT_PORT,
+  LIVE_CONTROL_P2P_DEFAULT_WS_PATH,
+  LIVE_CONTROL_P2P_ERROR,
+} from '@shared/live-control-p2p.js';
+import {
   buildLiveControlToolSchemas,
   type LiveControlProvider,
   type LiveControlTargetDescriptor,
@@ -28,6 +33,7 @@ import {
   type LiveTargetHighlightState,
 } from './fleet-registry.js';
 import { canUseLocalLiveControl } from './capabilities.js';
+import { P2pRealtimeWebSocket } from './p2p-realtime-socket.js';
 import { VisionSourceRouter } from './vision-router.js';
 import { LiveControlActionExecutor } from './control-executor.js';
 import { LiveAudioIo } from './audio-io.js';
@@ -81,6 +87,7 @@ export class LiveControlSessionHub {
   private frameUnsub: (() => void) | null = null;
   private sourceChangeUnsub: (() => void) | null = null;
   private topologyUnsub: (() => void) | null = null;
+  private resumeUnsub: (() => void) | null = null;
   private configLoaded = false;
   private lastTopologyFingerprint = '';
   private sessionEpoch = 0;
@@ -290,6 +297,10 @@ export class LiveControlSessionHub {
         this.topologyUnsub();
         this.topologyUnsub = null;
       }
+      if (this.resumeUnsub) {
+        this.resumeUnsub();
+        this.resumeUnsub = null;
+      }
       this.lastTopologyFingerprint = '';
       liveControlBrainBridge.unbindLiveSession();
       this.visionRouter.stop({ releaseLocalStream: releaseLocal });
@@ -305,12 +316,15 @@ export class LiveControlSessionHub {
         await provider.disconnect().catch(() => {});
       }
       liveControlFleetRegistry.clearAllHighlights();
+      const isBusyError = errorCode === LIVE_CONTROL_P2P_ERROR.PROVIDER_BUSY;
       liveControlFleetRegistry.patchState({
         connectionState: nextState,
         connectionDetail: detail,
         assistantSpeaking: false,
         pendingFleetConfirmation: null,
+        activeRouteKind: null,
         lastMetrics: null,
+        ...(!isBusyError ? { busyTakeoverPending: false, busyHostName: null } : {}),
         ...(clearTransient ? { transcript: [], actionLog: [], lastFallbackReason: null } : {}),
         ...(errorCode !== null ? { lastError: errorCode } : {}),
       });
@@ -319,7 +333,14 @@ export class LiveControlSessionHub {
     }
   }
 
-  async connect(profileId?: string): Promise<void> {
+  async takeoverConnect(): Promise<void> {
+    const state = liveControlFleetRegistry.getState();
+    const profileId = state.activeProfileId ?? state.profiles[0]?.id ?? undefined;
+    liveControlFleetRegistry.patchState({ busyTakeoverPending: false, busyHostName: null });
+    await this.connect(profileId, { takeover: true });
+  }
+
+  async connect(profileId?: string, options?: { takeover?: boolean }): Promise<void> {
     // Preserve an active user-initiated pre-connect local share stream across idle -> connecting.
     const preservePreConnectShare = this.provider === null
       && liveControlFleetRegistry.getState().viewMode === 'local'
@@ -362,10 +383,14 @@ export class LiveControlSessionHub {
     audioIo.setMuted(state.muted);
     this.audioIo = audioIo;
 
+    const isP2pProfile = profile.transport === 'p2p' && Boolean(profile.hostServerId);
     liveControlFleetRegistry.patchState({
       activeProfileId: profile.id,
       connectionState: 'connecting',
       connectionDetail: profile.name,
+      activeRouteKind: isP2pProfile ? 'unknown' : null,
+      busyTakeoverPending: false,
+      busyHostName: null,
       lastError: null,
       lastFallbackReason: null,
     });
@@ -378,6 +403,19 @@ export class LiveControlSessionHub {
       this.sessionEpoch === myEpoch
       && liveControlFleetRegistry.getAccountEpoch() === accountEpoch
     );
+    const p2pSocketFactory = isP2pProfile && profile.hostServerId
+      ? () => new P2pRealtimeWebSocket({
+          hostServerId: profile.hostServerId!,
+          localPort: profile.localPort ?? LIVE_CONTROL_P2P_DEFAULT_PORT,
+          wsPath: profile.wsPath ?? LIVE_CONTROL_P2P_DEFAULT_WS_PATH,
+          takeover: options?.takeover === true,
+          onRouteKind: (kind) => {
+            if (isCurrentEpoch()) {
+              liveControlFleetRegistry.patchState({ activeRouteKind: kind });
+            }
+          },
+        })
+      : undefined;
 
     try {
       await provider.connect({
@@ -386,6 +424,7 @@ export class LiveControlSessionHub {
         visionSource: this.visionRouter,
         executor: this.executor,
         tools: buildLiveControlToolSchemas(),
+        ...(p2pSocketFactory ? { createWebSocket: p2pSocketFactory, takeover: options?.takeover === true } : {}),
         getContextSummary: () => {
           const cur = liveControlFleetRegistry.getState();
           const focused = cur.focusedTargetId
@@ -402,6 +441,16 @@ export class LiveControlSessionHub {
               liveControlBrainBridge.notifyAudioIdle();
               return;
             }
+            if (detail === 'reconnecting') {
+              liveControlFleetRegistry.patchState({
+                connectionState: 'connecting',
+                connectionDetail: 'reconnecting',
+                assistantSpeaking: false,
+                lastError: null,
+              });
+              liveControlBrainBridge.notifyAudioIdle();
+              return;
+            }
             if (detail === 'rolling_reconnected') {
               liveControlFleetRegistry.patchState({
                 connectionState: 'connected',
@@ -412,9 +461,16 @@ export class LiveControlSessionHub {
               return;
             }
             if ((nextState === 'disconnected' || nextState === 'error') && this.provider === provider) {
+              const errCode = nextState === 'error' ? (detail ?? 'connection_failed') : null;
+              if (errCode === LIVE_CONTROL_P2P_ERROR.PROVIDER_BUSY) {
+                liveControlFleetRegistry.patchState({
+                  busyTakeoverPending: true,
+                  busyHostName: profile.hostDisplayName || profile.name,
+                });
+              }
               // Remote close / fatal error tears down timers, mic, vision, and queued actions.
               this.sessionEpoch += 1;
-              void this.cleanupSession(nextState, nextState === 'error' ? (detail ?? 'connection_failed') : null, detail ?? null, {
+              void this.cleanupSession(nextState, errCode, detail ?? null, {
                 releaseLocalStream: true,
                 clearTransient: true,
               });
@@ -502,8 +558,15 @@ export class LiveControlSessionHub {
       });
     } catch (err) {
       if (!isCurrentEpoch()) return;
+      const errMsg = err instanceof Error ? err.message : 'connection_failed';
+      if (errMsg === LIVE_CONTROL_P2P_ERROR.PROVIDER_BUSY) {
+        liveControlFleetRegistry.patchState({
+          busyTakeoverPending: true,
+          busyHostName: profile.hostDisplayName || profile.name,
+        });
+      }
       this.sessionEpoch += 1;
-      await this.cleanupSession('error', err instanceof Error ? err.message : 'connection_failed', null, {
+      await this.cleanupSession('error', errMsg, null, {
         releaseLocalStream: true,
         clearTransient: true,
       });
@@ -559,6 +622,31 @@ export class LiveControlSessionHub {
         void provider.sendText(`Machines updated: ${list || 'none'}`).catch(() => {});
       }
     });
+
+    if (typeof document !== 'undefined' || typeof window !== 'undefined') {
+      const handleResume = () => {
+        if (!isCurrentEpoch() || this.provider !== provider) return;
+        void this.audioIo?.resume();
+        provider.onResume?.();
+      };
+      const onVisibility = () => {
+        if (typeof document !== 'undefined' && !document.hidden) handleResume();
+      };
+      if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', onVisibility);
+      }
+      if (typeof window !== 'undefined') {
+        window.addEventListener('online', handleResume);
+      }
+      this.resumeUnsub = () => {
+        if (typeof document !== 'undefined') {
+          document.removeEventListener('visibilitychange', onVisibility);
+        }
+        if (typeof window !== 'undefined') {
+          window.removeEventListener('online', handleResume);
+        }
+      };
+    }
 
     void audioIo.startCapture({
       sampleRate: captureSampleRate,

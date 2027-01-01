@@ -12,6 +12,16 @@ import {
   type LiveControlSharedHost,
 } from '@shared/live-control-p2p.js';
 import {
+  LIVE_CONTROL_SETUP_CONTROL_PATH,
+  LIVE_CONTROL_SETUP_DEPLOY_PATH,
+  LIVE_CONTROL_SETUP_PROBE_PATH,
+  type LiveControlSetupAction,
+  type LiveControlSetupHealthInfo,
+  type LiveControlSetupMirror,
+  type LiveControlSetupProbeResult,
+  type LiveControlSetupQuant,
+} from '@shared/live-control-setup-script.js';
+import {
   LIVE_CONTROL_COMPUTER_USE_PATH,
   LIVE_CONTROL_CONFIG_PATH,
   type LiveControlProviderType,
@@ -135,6 +145,104 @@ export async function fetchLiveControlP2pTicket(
     {
       method: 'POST',
       signal,
+    },
+  );
+}
+
+export interface LiveControlSetupProbeResponse {
+  ok: boolean;
+  serverId: string;
+  probe: LiveControlSetupProbeResult;
+  oneLineCommand: string;
+}
+
+export interface LiveControlSetupDeployResponse {
+  ok: boolean;
+  serverId: string;
+  deploy: {
+    ok: boolean;
+    started: boolean;
+    alreadyRunning?: boolean;
+    pid?: number | null;
+    installDir?: string;
+    port?: number;
+  };
+  oneLineCommand: string;
+}
+
+export interface LiveControlSetupControlResponse {
+  ok: boolean;
+  serverId: string;
+  control: {
+    ok: boolean;
+    action: string;
+    port: number;
+    installDir: string;
+    health: LiveControlSetupHealthInfo;
+  };
+}
+
+export async function probeLiveControlSetup(
+  serverId: string,
+  opts: { port?: number; installDir?: string; signal?: AbortSignal } = {},
+): Promise<LiveControlSetupProbeResponse> {
+  return apiFetch<LiveControlSetupProbeResponse>(
+    withServerId(LIVE_CONTROL_SETUP_PROBE_PATH, serverId),
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        ...(opts.port !== undefined ? { port: opts.port } : {}),
+        ...(opts.installDir ? { installDir: opts.installDir } : {}),
+      }),
+      signal: opts.signal,
+    },
+  );
+}
+
+export async function deployLiveControlSetup(
+  serverId: string,
+  opts: {
+    mirror?: LiveControlSetupMirror;
+    quant?: LiveControlSetupQuant;
+    installDir?: string;
+    port?: number;
+    signal?: AbortSignal;
+  } = {},
+): Promise<LiveControlSetupDeployResponse> {
+  return apiFetch<LiveControlSetupDeployResponse>(
+    withServerId(LIVE_CONTROL_SETUP_DEPLOY_PATH, serverId),
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        ...(opts.mirror ? { mirror: opts.mirror } : {}),
+        ...(opts.quant ? { quant: opts.quant } : {}),
+        ...(opts.installDir ? { installDir: opts.installDir } : {}),
+        ...(opts.port !== undefined ? { port: opts.port } : {}),
+      }),
+      signal: opts.signal,
+    },
+  );
+}
+
+export async function controlLiveControlSetup(
+  serverId: string,
+  opts: {
+    action: LiveControlSetupAction;
+    installDir?: string;
+    port?: number;
+    signal?: AbortSignal;
+  },
+): Promise<LiveControlSetupControlResponse> {
+  return apiFetch<LiveControlSetupControlResponse>(
+    withServerId(LIVE_CONTROL_SETUP_CONTROL_PATH, serverId),
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        action: opts.action,
+        ...(opts.installDir ? { installDir: opts.installDir } : {}),
+        ...(opts.port !== undefined ? { port: opts.port } : {}),
+      }),
+      signal: opts.signal,
     },
   );
 }

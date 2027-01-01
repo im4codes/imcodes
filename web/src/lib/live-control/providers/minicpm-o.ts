@@ -43,6 +43,8 @@ interface MiniCpmOConnectOptions {
   tools: LiveControlToolSchema[];
   events?: LiveControlProviderEvents;
   getContextSummary?: () => string;
+  createWebSocket?: (url: string, protocols?: string | string[]) => WebSocket;
+  takeover?: boolean;
 }
 
 const DEFAULT_SYSTEM_PROMPT = [
@@ -64,11 +66,45 @@ const UNIT_TICK_MS = 1_000;
 const MAX_FRAME_AGE_MS = 4_000; // Stale frames revert to valid black placeholder JPEG
 const DEFAULT_ROLL_KV_THRESHOLD = 5_500;
 const DEFAULT_ROLL_UNIT_THRESHOLD = 130;
-const DEFAULT_MAX_ROLLING_RETRIES = 3;
+const DEFAULT_MAX_ROLLING_RETRIES = 8;
 const DEFAULT_ROLLING_BACKOFF_MS = 500;
+const DEFAULT_ROLLING_RELEASE_DELAY_MS = 250;
 const MAX_ROLLING_BACKOFF_MS = 10_000;
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
 const DEFAULT_ROLLING_STABLE_UNITS = 2;
+const DEFAULT_SPEAKING_STUCK_TIMEOUT_MS = 8_000;
+const DEFAULT_LIVENESS_TIMEOUT_MS = 25_000;
+
+const NON_RECOVERABLE_CLOSE_REASONS = new Set([
+  'unauthorized',
+  'forbidden',
+  'invalid_api_key',
+  'invalid_request',
+  'invalid_ticket',
+  'invalid_mode',
+  'unsupported_mode',
+  'provider_busy',
+  'host_upgrade_required',
+  'user_interrupted',
+  'user_closed',
+  'client_close',
+  'manual_disconnect',
+  'auth_failed',
+]);
+
+function isNonRecoverableCloseReason(reason: string): boolean {
+  const normalized = reason.trim().toLowerCase();
+  if (!normalized) return false;
+  if (NON_RECOVERABLE_CLOSE_REASONS.has(normalized)) return true;
+  return (
+    normalized.startsWith('auth_')
+    || normalized.includes('unauthorized')
+    || normalized.includes('forbidden')
+    || normalized.includes('invalid_api_key')
+    || normalized.includes('invalid_mode')
+    || normalized.includes('unsupported_mode')
+  );
+}
 
 // Valid 16x16 black JPEG placeholder (631 bytes, verified decodable by Pillow & ffmpeg).
 const PLACEHOLDER_BLACK_JPEG_BASE64 =
@@ -169,7 +205,8 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
   readonly id = 'minicpm-o';
   readonly providerType = 'minicpm-o' as const;
 
-  private readonly createWebSocket: (url: string, protocols?: string | string[]) => WebSocket;
+  private readonly defaultCreateWebSocket: (url: string, protocols?: string | string[]) => WebSocket;
+  private createWebSocket: (url: string, protocols?: string | string[]) => WebSocket;
   private readonly transcriptSanitizer = new AssistantTranscriptStreamSanitizer();
   private ws: WebSocket | null = null;
   private wsGeneration = 0;
@@ -185,7 +222,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
   // listen heartbeats remain silent no-ops.
   private spokenOrAudioActive = false;
   private rollingInFlight = false;
-  private rollingReason: 'threshold' | 'context_full' | 'retry' | 'interrupt' | null = null;
+  private rollingReason: 'threshold' | 'context_full' | 'retry' | 'interrupt' | 'unexpected_close' | 'liveness_timeout' | null = null;
   private rollingSeq = 0;
   private pendingInterruptDirective = false;
   private rollingRetryCount = 0;
@@ -195,8 +232,13 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
   private rollUnitThreshold = DEFAULT_ROLL_UNIT_THRESHOLD;
   private maxRollingRetries = DEFAULT_MAX_ROLLING_RETRIES;
   private rollingBackoffMs = DEFAULT_ROLLING_BACKOFF_MS;
+  private rollingReleaseDelayMs = DEFAULT_ROLLING_RELEASE_DELAY_MS;
   private rollHandshakeTimeoutMs = DEFAULT_HANDSHAKE_TIMEOUT_MS;
   private rollingStableUnits = DEFAULT_ROLLING_STABLE_UNITS;
+  private speakingStuckTimeoutMs = DEFAULT_SPEAKING_STUCK_TIMEOUT_MS;
+  private livenessTimeoutMs = DEFAULT_LIVENESS_TIMEOUT_MS;
+  private speakingStuckTimer: ReturnType<typeof setTimeout> | null = null;
+  private livenessTimer: ReturnType<typeof setTimeout> | null = null;
   private handshakeTimer: ReturnType<typeof setTimeout> | null = null;
   private legMetricsReceived = 0;
   private lastKvCacheLength = 0;
@@ -221,9 +263,10 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
   private initSent = false;
 
   constructor(options: MiniCpmOProviderOptions = {}) {
-    this.createWebSocket = options.createWebSocket ?? ((url, protocols) => (
+    this.defaultCreateWebSocket = options.createWebSocket ?? ((url, protocols) => (
       protocols ? new WebSocket(url, protocols) : new WebSocket(url)
     ));
+    this.createWebSocket = this.defaultCreateWebSocket;
   }
 
   private sendJson(payload: Record<string, unknown>): void {
@@ -256,6 +299,90 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     }
   }
 
+  private clearSpeakingStuckTimer(): void {
+    if (this.speakingStuckTimer !== null) {
+      clearTimeout(this.speakingStuckTimer);
+      this.speakingStuckTimer = null;
+    }
+  }
+
+  private armSpeakingStuckTimer(): void {
+    this.clearSpeakingStuckTimer();
+    if (this.speakingStuckTimeoutMs <= 0 || this.manuallyDisconnected) return;
+    this.speakingStuckTimer = setTimeout(() => {
+      this.speakingStuckTimer = null;
+      if (!this.assistantSpeaking || this.manuallyDisconnected) return;
+      this.assistantSpeaking = false;
+      this.spokenOrAudioActive = false;
+      const tail = this.transcriptSanitizer.finish();
+      if (tail.length > 0) {
+        this.events?.onTranscript?.('assistant', tail, false);
+      }
+      this.events?.onTranscript?.('assistant', '', true);
+      this.transcriptSanitizer.reset();
+      this.events?.onStateChange?.('connected', 'interrupted');
+      this.maybeTriggerRollingReconnect();
+    }, this.speakingStuckTimeoutMs);
+  }
+
+  private clearLivenessTimer(): void {
+    if (this.livenessTimer !== null) {
+      clearTimeout(this.livenessTimer);
+      this.livenessTimer = null;
+    }
+  }
+
+  private armLivenessTimer(): void {
+    this.clearLivenessTimer();
+    if (!this.sessionReady || this.manuallyDisconnected || this.rollingInFlight || this.livenessTimeoutMs <= 0) {
+      return;
+    }
+    this.livenessTimer = setTimeout(() => {
+      this.livenessTimer = null;
+      if (!this.sessionReady || this.manuallyDisconnected || this.rollingInFlight) return;
+      this.scheduleRollingReconnect('liveness_timeout');
+    }, this.livenessTimeoutMs);
+  }
+
+  private markAssistantSpeaking(): void {
+    this.assistantSpeaking = true;
+    this.spokenOrAudioActive = true;
+    this.armSpeakingStuckTimer();
+  }
+
+  private clearAssistantSpeaking(): void {
+    this.assistantSpeaking = false;
+    this.clearSpeakingStuckTimer();
+  }
+
+  /** Resume backoff-waiting or dropped sockets immediately on foreground/online events. */
+  onResume(): void {
+    if (this.manuallyDisconnected || !this.connectOpts) return;
+    if (this.rollingInFlight && this.rollingRetryTimer !== null) {
+      this.clearRollingTimer();
+      const myRollSeq = this.rollingSeq;
+      if (myRollSeq === this.rollingSeq && !this.manuallyDisconnected && this.connectOpts) {
+        this.openSocket(this.connectOpts, true)
+          .then(() => {
+            if (this.manuallyDisconnected || myRollSeq !== this.rollingSeq) return;
+            this.rollingInFlight = false;
+            this.rollingReason = null;
+            this.rollingReconnectCount += 1;
+            this.emitMetricsSnapshot();
+            this.events?.onStateChange?.('connected', 'rolling_reconnected');
+          })
+          .catch(() => {
+            if (this.manuallyDisconnected || myRollSeq !== this.rollingSeq) return;
+            this.scheduleRollingReconnect('retry');
+          });
+      }
+      return;
+    }
+    if (!this.rollingInFlight && (!this.ws || this.ws.readyState !== WebSocket.OPEN)) {
+      this.scheduleRollingReconnect('unexpected_close');
+    }
+  }
+
   private markLegProgress(): void {
     if (this.rollingRetryCount > 0 && (this.legMetricsReceived >= 1 || this.unitSeq >= this.rollingStableUnits)) {
       this.rollingRetryCount = 0;
@@ -285,7 +412,91 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     this.scheduleRollingReconnect('threshold');
   }
 
-  private scheduleRollingReconnect(reason: 'threshold' | 'context_full' | 'retry' | 'interrupt'): void {
+  private buildInitPayload(opts: MiniCpmOConnectOptions, isRolling: boolean): Record<string, unknown> {
+    const segments: Array<{ kind: 'text'; text: string }> = [{ kind: 'text', text: DEFAULT_SYSTEM_PROMPT }];
+    const contextSummary = isRolling ? (opts.getContextSummary?.().trim() ?? '') : '';
+    if (contextSummary) {
+      segments.push({ kind: 'text', text: contextSummary });
+    }
+    if (this.pendingInterruptDirective) {
+      segments.push({ kind: 'text', text: INTERRUPT_SILENCE_DIRECTIVE });
+    }
+    return {
+      mode: 'full_duplex',
+      input_mode: this.inputMode,
+      fc_duplex: true,
+      generate_audio: true,
+      system: {
+        segments,
+        tools: opts.tools.map((tool) => ({
+          type: 'function',
+          function: {
+            name: tool.name,
+            description: tool.description,
+            parameters: tool.parameters,
+          },
+        })),
+      },
+      ...(opts.config.voice ? { voice: opts.config.voice } : {}),
+      ...(opts.config.speed ? { speed: opts.config.speed } : {}),
+      ...(opts.apiKey ? { api_key: opts.apiKey } : {}),
+    };
+  }
+
+  private async tryInPlaceUpstreamReset(opts: MiniCpmOConnectOptions): Promise<boolean> {
+    const existingWs = this.ws as (WebSocket & { resetUpstream?: () => boolean }) | null;
+    if (!existingWs || typeof existingWs.resetUpstream !== 'function' || existingWs.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    if (!existingWs.resetUpstream()) {
+      return false;
+    }
+    this.sessionReady = false;
+    this.initSent = true;
+    this.connected = true;
+    this.assistantSpeaking = false;
+    this.spokenOrAudioActive = false;
+    this.transcriptSanitizer.reset();
+    this.unitSeq = 0;
+    this.legMetricsReceived = 0;
+    this.lastKvCacheLength = 0;
+    this.lastWallClockMs = undefined;
+    this.lastGenerateMs = undefined;
+    this.stopUnitClock();
+    this.clearHandshakeTimer();
+    this.bufferedAudio = [];
+    this.bufferedAudioLen = 0;
+    this.activeTools.clear();
+    this.pendingToolResults.clear();
+
+    const myGen = this.wsGeneration;
+    await new Promise<void>((resolve, reject) => {
+      this.initResolver = resolve;
+      this.initRejecter = reject;
+      this.handshakeTimer = setTimeout(() => {
+        this.handshakeTimer = null;
+        if (myGen !== this.wsGeneration || !this.initRejecter) return;
+        const rej = this.initRejecter;
+        this.initResolver = null;
+        this.initRejecter = null;
+        this.connected = false;
+        this.sessionReady = false;
+        this.stopUnitClock();
+        this.ws = null;
+        this.wsGeneration += 1;
+        try {
+          existingWs.close();
+        } catch {
+          // Ignore close errors.
+        }
+        rej(new Error('live_control_handshake_timeout'));
+      }, this.rollHandshakeTimeoutMs);
+      this.sendJson({ type: 'session.init', payload: this.buildInitPayload(opts, true) });
+    });
+    return true;
+  }
+
+  private scheduleRollingReconnect(reason: 'threshold' | 'context_full' | 'retry' | 'interrupt' | 'unexpected_close' | 'liveness_timeout'): void {
     if (this.manuallyDisconnected || !this.connectOpts) return;
 
     const isInterrupt = reason === 'interrupt';
@@ -300,6 +511,8 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
       this.pendingInterruptDirective = false;
       this.clearRollingTimer();
       this.clearHandshakeTimer();
+      this.clearSpeakingStuckTimer();
+      this.clearLivenessTimer();
       this.stopUnitClock();
       this.invalidateVisionFrame();
       this.activeTools.clear();
@@ -352,9 +565,11 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     const myRollSeq = this.rollingSeq;
     this.sessionReady = false;
     this.connected = false;
+    this.clearAssistantSpeaking();
     this.stopUnitClock();
     this.clearRollingTimer();
     this.clearHandshakeTimer();
+    this.clearLivenessTimer();
     this.activeTools.clear();
     // Forced or threshold rollover abandons any stale in-flight replies from older generations.
     this.pendingToolResults.clear();
@@ -364,24 +579,43 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
       this.rollingRetryCount += 1;
     }
 
+    // Notify hub/UI that a transparent reconnect is active (hub keeps session alive).
+    this.events?.onStateChange?.('connecting', 'reconnecting');
+
+    // Prefer in-place upstream reset on DataChannel-backed sockets (no ICE renegotiation).
+    const canResetInPlace = reason !== 'retry'
+      && this.ws !== null
+      && this.ws.readyState === WebSocket.OPEN
+      && typeof (this.ws as WebSocket & { resetUpstream?: () => boolean }).resetUpstream === 'function';
+
     // Bump generation before closing old WS so its close/error/message callbacks are ignored.
-    this.wsGeneration += 1;
     const oldWs = this.ws;
-    this.ws = null;
-    if (oldWs) {
-      try {
-        oldWs.close();
-      } catch {
-        // Ignore close errors.
+    if (!canResetInPlace) {
+      this.wsGeneration += 1;
+      this.ws = null;
+      if (oldWs) {
+        try {
+          oldWs.close();
+        } catch {
+          // Ignore close errors.
+        }
       }
     }
 
-    const delayMs = !isInterrupt && (reason === 'retry' || attemptIdx > 0)
+    const backoffDelayMs = !isInterrupt && (reason === 'retry' || attemptIdx > 0)
       ? Math.min(MAX_ROLLING_BACKOFF_MS, this.rollingBackoffMs * (2 ** Math.max(0, attemptIdx - (reason === 'retry' ? 0 : 1))))
       : 0;
+    // Allow single-worker direct gateways a brief release pause before re-opening.
+    const releaseDelayMs = canResetInPlace || reason === 'retry' ? 0 : this.rollingReleaseDelayMs;
+    const delayMs = Math.max(backoffDelayMs, releaseDelayMs);
     const run = () => {
       if (this.manuallyDisconnected || !this.connectOpts || myRollSeq !== this.rollingSeq) return;
-      void this.openSocket(this.connectOpts, true)
+      const attemptPromise = canResetInPlace
+        ? this.tryInPlaceUpstreamReset(this.connectOpts).then((didReset) => (
+            didReset ? undefined : this.openSocket(this.connectOpts!, true)
+          ))
+        : this.openSocket(this.connectOpts, true);
+      void attemptPromise
         .then(() => {
           if (this.manuallyDisconnected || myRollSeq !== this.rollingSeq) return;
           this.rollingInFlight = false;
@@ -546,7 +780,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
       return;
     }
     const wasSpeaking = this.assistantSpeaking;
-    this.assistantSpeaking = false;
+    this.clearAssistantSpeaking();
     this.spokenOrAudioActive = false;
     if (rawText.length > 0) {
       const cleanFinal = this.transcriptSanitizer.finish(rawText);
@@ -572,6 +806,9 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
   private handleMessage(ws: WebSocket, originGen: number, data: unknown): void {
     const msg = parseJsonSafe(data);
     if (!msg) return;
+    if (this.sessionReady) {
+      this.armLivenessTimer();
+    }
     const type = typeof msg.type === 'string' ? msg.type : '';
 
     if (type === 'session.created') {
@@ -579,6 +816,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
       this.sessionReady = true;
       this.pendingInterruptDirective = false;
       this.startUnitClock();
+      this.armLivenessTimer();
       this.events?.onStateChange?.('connected');
       const resolve = this.initResolver;
       this.initResolver = null;
@@ -591,6 +829,8 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
       const reason = typeof msg.reason === 'string' ? msg.reason : 'session_closed';
       if (this.initRejecter) {
         this.clearHandshakeTimer();
+        this.clearLivenessTimer();
+        this.clearAssistantSpeaking();
         this.sessionReady = false;
         this.connected = false;
         this.stopUnitClock();
@@ -604,10 +844,12 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
         reject(new Error(reason));
         return;
       }
-      if (reason === 'context_full' && !this.manuallyDisconnected && this.connectOpts) {
-        this.scheduleRollingReconnect('context_full');
+      if (!this.manuallyDisconnected && this.connectOpts && !isNonRecoverableCloseReason(reason)) {
+        this.scheduleRollingReconnect(reason === 'context_full' ? 'context_full' : 'unexpected_close');
         return;
       }
+      this.clearLivenessTimer();
+      this.clearAssistantSpeaking();
       this.sessionReady = false;
       this.connected = false;
       this.stopUnitClock();
@@ -625,16 +867,14 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
           : (typeof msg.text === 'string' ? msg.text : ''));
       const delta = rawDelta.length > 0 ? this.transcriptSanitizer.pushDelta(rawDelta) : '';
       if (delta.length > 0) {
-        this.assistantSpeaking = true;
-        this.spokenOrAudioActive = true;
+        this.markAssistantSpeaking();
         this.events?.onTranscript?.('assistant', delta, false);
       }
       const audio = typeof msg.audio_base64 === 'string'
         ? msg.audio_base64
         : (typeof msg.audio === 'string' ? msg.audio : '');
       if (audio.length > 0) {
-        this.assistantSpeaking = true;
-        this.spokenOrAudioActive = true;
+        this.markAssistantSpeaking();
         const sampleRate = typeof msg.sample_rate === 'number' && msg.sample_rate > 0 ? msg.sample_rate : 24_000;
         this.events?.onAudioChunk?.(audio, sampleRate);
       }
@@ -646,8 +886,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
         ? msg.audio_base64
         : (typeof msg.audio === 'string' ? msg.audio : '');
       if (audio.length > 0) {
-        this.assistantSpeaking = true;
-        this.spokenOrAudioActive = true;
+        this.markAssistantSpeaking();
         const sampleRate = typeof msg.sample_rate === 'number' && msg.sample_rate > 0 ? msg.sample_rate : 24_000;
         this.events?.onAudioChunk?.(audio, sampleRate);
       }
@@ -664,8 +903,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
         const rawText = typeof msg.delta === 'string' ? msg.delta : (typeof msg.text === 'string' ? msg.text : '');
         const text = rawText.length > 0 ? this.transcriptSanitizer.pushDelta(rawText) : '';
         if (text.length > 0) {
-          this.assistantSpeaking = true;
-          this.spokenOrAudioActive = true;
+          this.markAssistantSpeaking();
           this.events?.onTranscript?.('assistant', text, false);
         }
       } else if (kind === 'audio') {
@@ -675,8 +913,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
             ? msg.audio
             : (typeof msg.delta === 'string' ? msg.delta : ''));
         if (audio.length > 0) {
-          this.assistantSpeaking = true;
-          this.spokenOrAudioActive = true;
+          this.markAssistantSpeaking();
           const sampleRate = typeof msg.sample_rate === 'number' && msg.sample_rate > 0 ? msg.sample_rate : 24_000;
           this.events?.onAudioChunk?.(audio, sampleRate);
         }
@@ -708,7 +945,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
         return;
       }
       const wasSpeaking = this.assistantSpeaking;
-      this.assistantSpeaking = false;
+      this.clearAssistantSpeaking();
       if (rawText.length > 0) {
         const cleanFinal = this.transcriptSanitizer.finish(rawText);
         if (type === 'response.spoken.end' || type === 'response.spoken.done' || cleanFinal.length > 0 || wasSpeaking) {
@@ -811,7 +1048,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     }
 
     if (type === 'response.interrupted') {
-      this.assistantSpeaking = false;
+      this.clearAssistantSpeaking();
       this.spokenOrAudioActive = false;
       this.transcriptSanitizer.reset();
       this.events?.onStateChange?.('connected', 'interrupted');
@@ -862,6 +1099,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
 
     this.wsGeneration += 1;
     const myGen = this.wsGeneration;
+    let lastSocketErrorCode: string | null = null;
     const url = normalizeRealtimeWsUrl(opts.config.endpointUrl);
     await new Promise<void>((resolve, reject) => {
       const ws = this.createWebSocket(url, ['map.realtime']);
@@ -895,35 +1133,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
         if (myGen !== this.wsGeneration || this.initSent || this.ws !== ws) return;
         this.initSent = true;
         this.connected = true;
-        const segments: Array<{ kind: 'text'; text: string }> = [{ kind: 'text', text: DEFAULT_SYSTEM_PROMPT }];
-        const contextSummary = isRolling ? (opts.getContextSummary?.().trim() ?? '') : '';
-        if (contextSummary) {
-          segments.push({ kind: 'text', text: contextSummary });
-        }
-        if (this.pendingInterruptDirective) {
-          segments.push({ kind: 'text', text: INTERRUPT_SILENCE_DIRECTIVE });
-        }
-        const payload: Record<string, unknown> = {
-          mode: 'full_duplex',
-          input_mode: this.inputMode,
-          fc_duplex: true,
-          generate_audio: true,
-          system: {
-            segments,
-            tools: opts.tools.map((tool) => ({
-              type: 'function',
-              function: {
-                name: tool.name,
-                description: tool.description,
-                parameters: tool.parameters,
-              },
-            })),
-          },
-          ...(opts.config.voice ? { voice: opts.config.voice } : {}),
-          ...(opts.config.speed ? { speed: opts.config.speed } : {}),
-          ...(opts.apiKey ? { api_key: opts.apiKey } : {}),
-        };
-        this.sendJson({ type: 'session.init', payload });
+        this.sendJson({ type: 'session.init', payload: this.buildInitPayload(opts, isRolling) });
       });
 
       ws.addEventListener('message', (event) => {
@@ -931,9 +1141,16 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
         this.handleMessage(ws, myGen, (event as MessageEvent).data);
       });
 
-      ws.addEventListener('error', () => {
+      ws.addEventListener('error', (event) => {
         if (myGen !== this.wsGeneration || this.ws !== ws) return;
-        const err = new Error('live_control_ws_error');
+        const rawCode = event && typeof event === 'object' && 'code' in event
+          ? (event as { code?: unknown }).code
+          : undefined;
+        const errMsg = typeof rawCode === 'string' && rawCode.trim()
+          ? rawCode.trim()
+          : 'live_control_ws_error';
+        lastSocketErrorCode = errMsg;
+        const err = new Error(errMsg);
         this.events?.onError?.(err);
         if (this.initRejecter) {
           this.clearHandshakeTimer();
@@ -948,9 +1165,11 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
         }
       });
 
-      ws.addEventListener('close', () => {
+      ws.addEventListener('close', (event) => {
         if (myGen !== this.wsGeneration || this.ws !== ws) return;
         this.clearHandshakeTimer();
+        this.clearLivenessTimer();
+        this.clearAssistantSpeaking();
         const wasConnected = this.connected;
         this.connected = false;
         this.sessionReady = false;
@@ -961,7 +1180,10 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
           const rej = this.initRejecter;
           this.initResolver = null;
           this.initRejecter = null;
-          const err = new Error('live_control_ws_closed_before_ready');
+          const closeReason = event && typeof event === 'object' && 'reason' in event
+            ? String((event as { reason?: unknown }).reason ?? '').trim()
+            : '';
+          const err = new Error(lastSocketErrorCode || closeReason || 'live_control_ws_closed_before_ready');
           if (!isRolling) {
             this.events?.onStateChange?.('error', err.message);
           }
@@ -969,7 +1191,14 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
           return;
         }
         if (wasConnected && !this.rollingInFlight) {
-          this.events?.onStateChange?.('disconnected');
+          const closeReason = event && typeof event === 'object' && 'reason' in event
+            ? String((event as { reason?: unknown }).reason ?? '').trim()
+            : '';
+          if (!this.manuallyDisconnected && this.connectOpts && !isNonRecoverableCloseReason(closeReason)) {
+            this.scheduleRollingReconnect('unexpected_close');
+            return;
+          }
+          this.events?.onStateChange?.('disconnected', closeReason || undefined);
         }
       });
     });
@@ -977,6 +1206,7 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
 
   async connect(opts: MiniCpmOConnectOptions): Promise<void> {
     this.connectOpts = opts;
+    this.createWebSocket = opts.createWebSocket ?? this.defaultCreateWebSocket;
     this.events = opts.events;
     this.executor = opts.executor;
     this.manuallyDisconnected = false;
@@ -995,8 +1225,11 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     this.rollUnitThreshold = readPositiveNumber(extra, 'rollUnitThreshold', DEFAULT_ROLL_UNIT_THRESHOLD);
     this.maxRollingRetries = Math.max(1, Math.floor(readPositiveNumber(extra, 'maxRollingRetries', DEFAULT_MAX_ROLLING_RETRIES)));
     this.rollingBackoffMs = readNonNegativeNumber(extra, 'rollingBackoffMs', DEFAULT_ROLLING_BACKOFF_MS);
+    this.rollingReleaseDelayMs = readNonNegativeNumber(extra, 'rollingReleaseDelayMs', DEFAULT_ROLLING_RELEASE_DELAY_MS);
     this.rollHandshakeTimeoutMs = readPositiveNumber(extra, 'rollHandshakeTimeoutMs', DEFAULT_HANDSHAKE_TIMEOUT_MS);
     this.rollingStableUnits = Math.max(1, Math.floor(readPositiveNumber(extra, 'rollingStableUnits', DEFAULT_ROLLING_STABLE_UNITS)));
+    this.speakingStuckTimeoutMs = readNonNegativeNumber(extra, 'speakingStuckTimeoutMs', DEFAULT_SPEAKING_STUCK_TIMEOUT_MS);
+    this.livenessTimeoutMs = readNonNegativeNumber(extra, 'livenessTimeoutMs', DEFAULT_LIVENESS_TIMEOUT_MS);
     await this.openSocket(opts, false);
   }
 
@@ -1104,10 +1337,12 @@ export class MiniCpmOLiveControlProvider implements LiveControlProvider {
     this.pendingInterruptDirective = false;
     this.clearRollingTimer();
     this.clearHandshakeTimer();
+    this.clearSpeakingStuckTimer();
+    this.clearLivenessTimer();
     this.wsGeneration += 1;
     this.connected = false;
     this.sessionReady = false;
-    this.assistantSpeaking = false;
+    this.clearAssistantSpeaking();
     this.spokenOrAudioActive = false;
     this.transcriptSanitizer.reset();
     this.stopUnitClock();

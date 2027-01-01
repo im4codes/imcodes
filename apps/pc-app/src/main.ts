@@ -386,6 +386,13 @@ export async function startPcApp(): Promise<void> {
     bindDeps: {
       resourcesPath: process.resourcesPath,
     },
+    getDisplayMediaSources: async () => {
+      const sources = await desktopCapturer.getSources({
+        types: ['screen'],
+        thumbnailSize: { width: 0, height: 0 },
+      });
+      return sources.map((source) => ({ id: source.id, name: source.name }));
+    },
     screenCaptureDeps: {
       globalShortcut,
       getScreenPermissionStatus: () => {

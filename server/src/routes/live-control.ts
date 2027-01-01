@@ -74,6 +74,10 @@ import {
   type LiveControlStoredConfig,
 } from '../../../shared/live-control.js';
 import {
+  createLiveControlSetupRoutes,
+  type LiveControlSetupExecDispatcher,
+} from './live-control-setup.js';
+import {
   applyUiTreeBlocklistPreflight,
   computerUsePre as pre,
   dispatchAndSettleComputerUse,
@@ -153,6 +157,7 @@ function toPublicConfig(
 export interface LiveControlRouteDeps {
   p2pRouter?: LiveControlP2pRouter;
   hostAdapter?: LiveControlP2pHostAdapter;
+  setupExecDispatcher?: LiveControlSetupExecDispatcher;
 }
 
 const defaultHostAdapter: LiveControlP2pHostAdapter = {
@@ -526,6 +531,14 @@ export function createLiveControlRoutes(dispatcher?: ComputerUseDispatcher, deps
     });
     return c.json(settled.envelope);
   });
+
+  routes.route(
+    '/setup',
+    createLiveControlSetupRoutes({
+      requireHumanAuth: requireHumanLiveControlAuth,
+      execDispatcher: deps?.setupExecDispatcher,
+    }),
+  );
 
   return routes;
 }

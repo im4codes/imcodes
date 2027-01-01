@@ -482,12 +482,18 @@ export interface LiveControlProvider {
     tools: LiveControlToolSchema[];
     events?: LiveControlProviderEvents;
     getContextSummary?: () => string;
+    /** Optional custom WebSocket factory (e.g. WebRTC P2P DataChannel adapter). */
+    createWebSocket?: (url: string, protocols?: string | string[]) => WebSocket;
+    /** Optional takeover flag for account-shared realtime hosts. */
+    takeover?: boolean;
   }): Promise<void>;
   sendAudioChunk(pcmBase64: string, sampleRate: number): Promise<void>;
   sendVisionFrame(frame: LiveVisionFrame): Promise<void>;
   sendToolResult(callId: string, result: unknown): Promise<void>;
   sendText?(text: string): Promise<void>;
   interrupt?(): Promise<void>;
+  /** Called when the app returns to foreground or network comes back online. */
+  onResume?(): void;
   disconnect(): Promise<void>;
 }
 

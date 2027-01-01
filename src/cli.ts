@@ -2043,6 +2043,29 @@ program
     }
   });
 
+program
+  .command('live-control [args...]')
+  .description('Manage local MiniCPM-o Live Control setup (setup-minicpm | status | start | stop | restart)')
+  .helpOption(false)
+  .passThroughOptions()
+  .allowUnknownOption(true)
+  .allowExcessArguments(true)
+  .action(async (args: string[], _opts: Record<string, unknown>, cmd: Command) => {
+    const { runLiveControlCli } = await import('./cli/live-control.js');
+    const rawArgs = (cmd.parent as { rawArgs?: string[] } | undefined)?.rawArgs;
+    let forwarded = args;
+    if (Array.isArray(rawArgs)) {
+      const idx = rawArgs.indexOf('live-control');
+      if (idx >= 0) forwarded = rawArgs.slice(idx + 1);
+    }
+    const result = await runLiveControlCli(forwarded);
+    if (result.stdout) process.stdout.write(result.stdout);
+    if (result.stderr) process.stderr.write(result.stderr);
+    if (result.exitCode !== 0) {
+      process.exitCode = result.exitCode;
+    }
+  });
+
 return program;
 }
 

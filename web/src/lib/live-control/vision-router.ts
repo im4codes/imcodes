@@ -26,6 +26,7 @@ import {
   liveControlFleetRegistry,
   type RegisteredLiveTarget,
 } from './fleet-registry.js';
+import { isPcAppDesktop } from '../../native-platform.js';
 import { canUseLocalLiveControl } from './capabilities.js';
 
 export interface VisionScreenshotResult {
@@ -414,14 +415,19 @@ export class VisionSourceRouter implements LiveVisionSource {
     if (this.localSharePromise) return this.localSharePromise;
     if (this.localCaptureDenied && !fromUserGesture) return null;
 
+    const suppressFallbackNoise = () => (
+      isPcAppDesktop() && Boolean(liveControlFleetRegistry.getLocalTarget()?.online)
+    );
     const mediaDevices = typeof navigator !== 'undefined' ? navigator.mediaDevices : undefined;
     if (!mediaDevices?.getDisplayMedia) {
       this.localCaptureDenied = true;
-      liveControlFleetRegistry.patchState({
-        localScreenActive: false,
-        localScreenDenied: true,
-        lastFallbackReason: 'display_media_unsupported',
-      });
+      if (!suppressFallbackNoise()) {
+        liveControlFleetRegistry.patchState({
+          localScreenActive: false,
+          localScreenDenied: true,
+          lastFallbackReason: 'display_media_unsupported',
+        });
+      }
       return null;
     }
 
@@ -497,13 +503,20 @@ export class VisionSourceRouter implements LiveVisionSource {
           return null;
         }
         this.localCaptureDenied = true;
-        const name = err && typeof err === 'object' && 'name' in err ? String((err as { name: unknown }).name) : '';
-        const reason = name === 'InvalidStateError' ? 'display_media_needs_gesture' : 'display_media_denied';
-        liveControlFleetRegistry.patchState({
-          localScreenActive: false,
-          localScreenDenied: true,
-          lastFallbackReason: reason,
-        });
+        if (!suppressFallbackNoise()) {
+          const name = err && typeof err === 'object' && 'name' in err ? String((err as { name: unknown }).name) : '';
+          const reason = name === 'InvalidStateError' ? 'display_media_needs_gesture' : 'display_media_denied';
+          liveControlFleetRegistry.patchState({
+            localScreenActive: false,
+            localScreenDenied: true,
+            lastFallbackReason: reason,
+          });
+        } else {
+          liveControlFleetRegistry.patchState({
+            localScreenActive: false,
+            localScreenDenied: false,
+          });
+        }
         return null;
       } finally {
         if (this.localSharePromise === promise) {

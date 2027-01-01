@@ -125,6 +125,9 @@ export interface LiveControlUiState {
   profiles: LiveControlProviderConfig[];
   transcript: LiveControlTranscriptEntry[];
   actionLog: LiveControlActionLogEntry[];
+  activeRouteKind: 'direct' | 'relay' | 'unknown' | null;
+  busyTakeoverPending: boolean;
+  busyHostName: string | null;
   lastMetrics: LiveControlSessionMetrics | null;
   lastError: string | null;
   lastFallbackReason: string | null;
@@ -253,6 +256,9 @@ function createInitialUiState(): LiveControlUiState {
     profiles: [],
     transcript: [],
     actionLog: [],
+    activeRouteKind: null,
+    busyTakeoverPending: false,
+    busyHostName: null,
     lastMetrics: null,
     lastError: null,
     lastFallbackReason: null,

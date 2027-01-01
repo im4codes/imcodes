@@ -81,7 +81,7 @@ function baseConfig(
     endpointUrl,
     model: 'test-model',
     hasApiKey: false,
-    ...(extraConfig ? { extraConfig } : {}),
+    extraConfig: { rollingReleaseDelayMs: 0, ...(extraConfig ?? {}) },
   };
 }
 

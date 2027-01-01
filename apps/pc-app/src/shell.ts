@@ -48,6 +48,7 @@ import {
   isSameActiveOrigin,
   isTrustedTopLevelFrameEvent,
   MAIN_WINDOW_WEB_PREFERENCES,
+  type DisplayMediaSourceLike,
   type SecuritySessionLike,
   type SecurityWebContentsLike,
 } from './security.js';
@@ -411,6 +412,7 @@ export interface PcAppShellDeps {
     >
   >;
   screenCaptureDeps?: Partial<ScreenCaptureControllerDeps>;
+  getDisplayMediaSources?: () => Promise<DisplayMediaSourceLike[]> | DisplayMediaSourceLike[];
   webBundleDeps?: Partial<Pick<PcAppWebBundleControllerDeps, 'fetchImpl' | 'cooldownMs' | 'now'>>;
   externalDocsHosts?: readonly string[];
   getTotalMemoryBytes?: () => number;
@@ -2014,6 +2016,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         return deps.showSaveDialogSync(mainWindow, suggestedFilename) ?? null;
       },
       onTrustedMediaPermissionRequest: () => voice.ensureMediaAccessOnWebPermissionRequest(),
+      getDisplayMediaSources: deps.getDisplayMediaSources,
       onWebContentsAdded: (wc) => {
         allowedDownloadWebContents.add(wc);
         const shortcutWc = wc as TrustedShortcutWebContentsLike;

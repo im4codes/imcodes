@@ -146,6 +146,17 @@ export class LiveAudioIo {
     return this.muted;
   }
 
+  /** Resume suspended capture/playback AudioContexts when returning from background. */
+  async resume(): Promise<void> {
+    if (this.disposed) return;
+    if (this.captureCtx && this.captureCtx.state === 'suspended') {
+      await this.captureCtx.resume().catch(() => {});
+    }
+    if (this.playbackCtx && this.playbackCtx.state === 'suspended') {
+      await this.playbackCtx.resume().catch(() => {});
+    }
+  }
+
   /**
    * Returns true while audio playback buffers are actively playing OR within
    * `tailMs` after playback completion to prevent speaker echo feedback.

@@ -307,7 +307,7 @@ describe('Live Control provider registry & drivers', () => {
       await provider.connect({
         config: {
           ...baseConfig('minicpm-o', 'ws://127.0.0.1:8066/v1/realtime'),
-          extraConfig: { rollKvThreshold: 500, rollUnitThreshold: 10, maxRollingRetries: 2, rollingBackoffMs: 100 },
+          extraConfig: { rollKvThreshold: 500, rollUnitThreshold: 10, maxRollingRetries: 2, rollingBackoffMs: 100, rollingReleaseDelayMs: 0 },
         },
         visionSource: dummyVision,
         executor: dummyExecutor,
@@ -405,7 +405,7 @@ describe('Live Control provider registry & drivers', () => {
       await provider.connect({
         config: {
           ...baseConfig('minicpm-o', 'ws://127.0.0.1:8066/v1/realtime'),
-          extraConfig: { maxRollingRetries: 2, rollingBackoffMs: 50 },
+          extraConfig: { maxRollingRetries: 2, rollingBackoffMs: 50, rollingReleaseDelayMs: 0 },
         },
         visionSource: dummyVision,
         executor: dummyExecutor,
@@ -442,7 +442,7 @@ describe('Live Control provider registry & drivers', () => {
       await provider.connect({
         config: {
           ...baseConfig('minicpm-o', 'ws://127.0.0.1:8066/v1/realtime'),
-          extraConfig: { rollKvThreshold: 500, rollUnitThreshold: 100, maxRollingRetries: 3, rollingBackoffMs: 0 },
+          extraConfig: { rollKvThreshold: 500, rollUnitThreshold: 100, maxRollingRetries: 3, rollingBackoffMs: 0, rollingReleaseDelayMs: 0 },
         },
         visionSource: dummyVision,
         executor: dummyExecutor,
@@ -524,7 +524,7 @@ describe('Live Control provider registry & drivers', () => {
       await hangProvider.connect({
         config: {
           ...baseConfig('minicpm-o', 'ws://127.0.0.1:8066/v1/realtime'),
-          extraConfig: { maxRollingRetries: 2, rollingBackoffMs: 50, rollHandshakeTimeoutMs: 200 },
+          extraConfig: { maxRollingRetries: 2, rollingBackoffMs: 50, rollHandshakeTimeoutMs: 200, rollingReleaseDelayMs: 0 },
         },
         visionSource: dummyVision,
         executor: dummyExecutor,
@@ -562,7 +562,7 @@ describe('Live Control provider registry & drivers', () => {
       await loopProvider.connect({
         config: {
           ...baseConfig('minicpm-o', 'ws://127.0.0.1:8066/v1/realtime'),
-          extraConfig: { maxRollingRetries: 2, rollingBackoffMs: 20, rollingStableUnits: 2 },
+          extraConfig: { maxRollingRetries: 2, rollingBackoffMs: 20, rollingStableUnits: 2, rollingReleaseDelayMs: 0 },
         },
         visionSource: dummyVision,
         executor: dummyExecutor,
@@ -593,7 +593,7 @@ describe('Live Control provider registry & drivers', () => {
       await cancelProvider.connect({
         config: {
           ...baseConfig('minicpm-o', 'ws://127.0.0.1:8066/v1/realtime'),
-          extraConfig: { maxRollingRetries: 3, rollingBackoffMs: 500, rollHandshakeTimeoutMs: 500 },
+          extraConfig: { maxRollingRetries: 3, rollingBackoffMs: 500, rollHandshakeTimeoutMs: 500, rollingReleaseDelayMs: 0 },
         },
         visionSource: dummyVision,
         executor: dummyExecutor,
@@ -741,7 +741,7 @@ describe('Live Control provider registry & drivers', () => {
         },
       });
       await omniProvider.connect({
-        config: { ...baseConfig('minicpm-o', 'ws://127.0.0.1:8066/v1/realtime'), extraConfig: { inputMode: 'omni' } },
+        config: { ...baseConfig('minicpm-o', 'ws://127.0.0.1:8066/v1/realtime'), extraConfig: { inputMode: 'omni', rollingReleaseDelayMs: 0 } },
         visionSource: dummyVision,
         executor: dummyExecutor,
         tools: buildLiveControlToolSchemas(),
@@ -787,7 +787,7 @@ describe('Live Control provider registry & drivers', () => {
         },
       });
       await staleProvider.connect({
-        config: { ...baseConfig('minicpm-o', 'ws://127.0.0.1:8066/v1/realtime'), extraConfig: { inputMode: 'omni' } },
+        config: { ...baseConfig('minicpm-o', 'ws://127.0.0.1:8066/v1/realtime'), extraConfig: { inputMode: 'omni', rollingReleaseDelayMs: 0 } },
         visionSource: dummyVision,
         executor: dummyExecutor,
         tools: buildLiveControlToolSchemas(),
@@ -823,7 +823,7 @@ describe('Live Control provider registry & drivers', () => {
         },
       });
       await audioProvider.connect({
-        config: { ...baseConfig('minicpm-o', 'ws://127.0.0.1:8066/v1/realtime'), extraConfig: { inputMode: 'audio' } },
+        config: { ...baseConfig('minicpm-o', 'ws://127.0.0.1:8066/v1/realtime'), extraConfig: { inputMode: 'audio', rollingReleaseDelayMs: 0 } },
         visionSource: dummyVision,
         executor: dummyExecutor,
         tools: buildLiveControlToolSchemas(),
@@ -1102,7 +1102,7 @@ describe('Live Control provider registry & drivers', () => {
         },
       });
       await provider.connect({
-        config: baseConfig('minicpm-o', 'ws://127.0.0.1:8066/v1/realtime'),
+        config: { ...baseConfig('minicpm-o', 'ws://127.0.0.1:8066/v1/realtime'), extraConfig: { rollingReleaseDelayMs: 0 } },
         visionSource: dummyVision,
         executor: dummyExecutor,
         tools: buildLiveControlToolSchemas(),
@@ -1201,7 +1201,7 @@ describe('Live Control provider registry & drivers', () => {
         },
       });
       await provider.connect({
-        config: baseConfig('minicpm-o', 'ws://127.0.0.1:8066/v1/realtime'),
+        config: { ...baseConfig('minicpm-o', 'ws://127.0.0.1:8066/v1/realtime'), extraConfig: { rollingReleaseDelayMs: 0 } },
         visionSource: dummyVision,
         executor: dummyExecutor,
         tools: buildLiveControlToolSchemas(),

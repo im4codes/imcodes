@@ -198,3 +198,75 @@ html[data-theme="light"] .live-control-mobile-more-btn.is-active {
     box-shadow: 0 14px 36px rgba(15, 23, 42, 0.18);
   }
 }
+
+html[data-theme="light"] .live-control-route-pill.is-direct {
+  background: #dcfce7;
+  border-color: #4ade80;
+  color: #166534;
+}
+
+html[data-theme="light"] .live-control-route-pill.is-relay {
+  background: #fef3c7;
+  border-color: #f59e0b;
+  color: #92400e;
+}
+
+html[data-theme="light"] .live-control-setup-wizard {
+  background: #f8fafc;
+  border-color: #bae6fd;
+}
+
+html[data-theme="light"] .live-control-setup-title,
+html[data-theme="light"] .live-control-setup-hw-grid strong,
+html[data-theme="light"] .live-control-setup-progress-head {
+  color: #0f172a;
+}
+
+html[data-theme="light"] .live-control-setup-label {
+  color: #475569;
+}
+
+html[data-theme="light"] .live-control-setup-badge {
+  background: #e2e8f0;
+  border-color: rgba(15, 23, 42, 0.14);
+  color: #334155;
+}
+
+html[data-theme="light"] .live-control-setup-badge.is-ok {
+  background: #dcfce7;
+  border-color: #4ade80;
+  color: #166534;
+}
+
+html[data-theme="light"] .live-control-setup-badge.is-warn {
+  background: #fef3c7;
+  border-color: #f59e0b;
+  color: #92400e;
+}
+
+html[data-theme="light"] .live-control-setup-note.is-warn {
+  color: #92400e;
+}
+
+html[data-theme="light"] .live-control-setup-probe-card,
+html[data-theme="light"] .live-control-setup-progress {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.12);
+}
+
+html[data-theme="light"] .live-control-setup-log {
+  background: #f1f5f9;
+  color: #1e293b;
+}
+
+html[data-theme="light"] .live-control-setup-cmd {
+  background: #f1f5f9;
+  border-color: rgba(15, 23, 42, 0.14);
+  color: #0369a1;
+}
+
+html[data-theme="light"] .live-control-setup-notice {
+  background: #dcfce7;
+  border-color: #4ade80;
+  color: #166534;
+}

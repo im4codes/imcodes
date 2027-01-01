@@ -15,6 +15,7 @@ import {
 } from '../lib/live-control/session-hub.js';
 import { DEFAULT_OPENAI_REALTIME_MODEL } from '../lib/live-control/providers/openai-realtime.js';
 import { DEFAULT_GEMINI_LIVE_MODEL } from '../lib/live-control/providers/gemini-live.js';
+import { LiveControlSetupWizard } from './LiveControlSetupWizard.js';
 
 interface DraftProfile {
   id: string;
@@ -239,6 +240,8 @@ export function LiveControlSettingsModal() {
         </header>
 
         <div class="live-control-modal-body">
+          <LiveControlSetupWizard onBound={() => liveControlSessionHub.setSettingsOpen(false)} />
+
           <div class="live-control-profile-bar">
             <div class="live-control-profile-tabs" role="tablist">
               {drafts.map((draft) => (

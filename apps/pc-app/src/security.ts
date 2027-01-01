@@ -237,6 +237,30 @@ export interface SecurityWebContentsLike {
   setWindowOpenHandler(handler: (details: { url: string }) => WindowOpenHandlerResult): void;
 }
 
+export interface DisplayMediaSourceLike {
+  id: string;
+  name: string;
+}
+
+export interface DisplayMediaRequestFrameLike {
+  url?: string;
+  origin?: string;
+  top?: unknown;
+}
+
+export interface DisplayMediaRequestDetailsLike {
+  frame?: DisplayMediaRequestFrameLike | null;
+  securityOrigin?: string;
+  userGesture?: boolean;
+  videoRequested?: boolean;
+  audioRequested?: boolean;
+}
+
+export interface DisplayMediaCallbackStreams {
+  video?: DisplayMediaSourceLike;
+  audio?: 'loopback' | 'loopbackWithMute';
+}
+
 export interface SecuritySessionLike {
   setPermissionRequestHandler(
     handler: (
@@ -252,6 +276,12 @@ export interface SecuritySessionLike {
       permission: string,
       requestingOrigin: string,
     ) => boolean,
+  ): void;
+  setDisplayMediaRequestHandler?(
+    handler: (
+      request: DisplayMediaRequestDetailsLike,
+      callback: (streams: DisplayMediaCallbackStreams) => void,
+    ) => void,
   ): void;
   on(event: 'will-download', listener: (event: PreventableEventLike, item: DownloadItemLike, webContents: unknown) => void): unknown;
 }
@@ -280,6 +310,8 @@ export interface WindowSecurityGuardOptions {
    */
   promptSavePathSync: (suggestedFilename: string) => string | undefined | null;
   onTrustedMediaPermissionRequest?: (details?: PermissionRequestDetailsLike) => Promise<boolean> | boolean;
+  /** Returns screen sources (e.g. `desktopCapturer.getSources({ types: ['screen'] })`) for trusted `getDisplayMedia()` calls. */
+  getDisplayMediaSources?: () => Promise<DisplayMediaSourceLike[]> | DisplayMediaSourceLike[];
   onWebContentsAdded?: (webContents: unknown) => void;
   onWebContentsRemoved?: (webContents: unknown) => void;
   onWebContentsNavigatedAway?: (webContents: unknown) => void;
@@ -384,6 +416,7 @@ export function attachWindowSecurityGuards(options: WindowSecurityGuardOptions):
     openExternal,
     promptSavePathSync,
     onTrustedMediaPermissionRequest,
+    getDisplayMediaSources,
     onWebContentsAdded,
     onWebContentsRemoved,
     onWebContentsNavigatedAway,
@@ -470,6 +503,63 @@ export function attachWindowSecurityGuards(options: WindowSecurityGuardOptions):
       currentPageOrigin: resolveWindowPageOrigin(wc),
     });
   });
+
+  if (getDisplayMediaSources && typeof session.setDisplayMediaRequestHandler === 'function') {
+    session.setDisplayMediaRequestHandler((request, callback) => {
+      let settled = false;
+      const respond = (streams: DisplayMediaCallbackStreams) => {
+        if (settled) return;
+        settled = true;
+        callback(streams);
+      };
+      const activeOrigin = getActiveOrigin();
+      const trustedOrigins = getTrustedOrigins();
+      const currentTrusted = getCurrentTrustedOrigin();
+      if (!currentTrusted || !activeOrigin || request?.videoRequested === false) {
+        respond({});
+        return;
+      }
+      const frame = request?.frame ?? null;
+      const frameUrl = typeof frame?.url === 'string' ? frame.url : '';
+      const secOrigin = typeof request?.securityOrigin === 'string' ? request.securityOrigin : '';
+      if (!frameUrl && !secOrigin) {
+        respond({});
+        return;
+      }
+      if (frameUrl && !isSameActiveOrigin(frameUrl, activeOrigin, trustedOrigins)) {
+        respond({});
+        return;
+      }
+      if (secOrigin && !isSameActiveOrigin(secOrigin, activeOrigin, trustedOrigins)) {
+        respond({});
+        return;
+      }
+      // Verify frame belongs to an allowed WebContents when mainFrame references are exposed.
+      const allowedMainFrames = new Set<unknown>();
+      for (const wc of allowedWebContents) {
+        const mf = (wc as { mainFrame?: unknown } | null)?.mainFrame;
+        if (mf) allowedMainFrames.add(mf);
+      }
+      if (allowedMainFrames.size > 0 && frame) {
+        const topRef = frame.top ?? frame;
+        if (!allowedMainFrames.has(topRef) && !allowedMainFrames.has(frame)) {
+          respond({});
+          return;
+        }
+      }
+      Promise.resolve(getDisplayMediaSources()).then(
+        (sources) => {
+          const primary = Array.isArray(sources) ? sources[0] : undefined;
+          if (!primary || typeof primary.id !== 'string' || !primary.id) {
+            respond({});
+            return;
+          }
+          respond({ video: primary });
+        },
+        () => respond({}),
+      );
+    });
+  }
 
   session.on('will-download', (event, item, wc) => {
     if (wc && !allowedWebContents.has(wc)) {

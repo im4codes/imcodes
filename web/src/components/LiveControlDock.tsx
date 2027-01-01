@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import type { LiveControlTargetDescriptor, LiveControlViewMode } from '@shared/live-control.js';
-import { getPcAppBridge } from '../native-platform.js';
+import { LIVE_CONTROL_P2P_ERROR } from '@shared/live-control-p2p.js';
+import { getPcAppBridge, isPcAppDesktop } from '../native-platform.js';
 import { canUseLocalLiveControl } from '../lib/live-control/capabilities.js';
 import { liveControlFleetRegistry } from '../lib/live-control/fleet-registry.js';
 import {
@@ -157,6 +158,7 @@ export function LiveControlDock() {
   if (!state.open) return null;
 
   const canLocal = canUseLocalLiveControl();
+  const isPcApp = isPcAppDesktop();
   const connected = state.connectionState === 'connected';
   const isLocalContext = canLocal && state.entryContext === 'local' && state.viewMode === 'local';
   const isWallContext = state.entryContext === 'wall';
@@ -166,6 +168,12 @@ export function LiveControlDock() {
   const showSettings = true;
   const hasSecondaryControls = isWallContext || showInterrupt || showLogToggle || showSettings;
   const showUnconfiguredHint = state.configLoaded && state.profiles.length === 0 && !isActiveCall;
+  const showBusyTakeover = Boolean(
+    state.busyTakeoverPending && state.lastError === LIVE_CONTROL_P2P_ERROR.PROVIDER_BUSY,
+  );
+  const routeBadgeLabel = isActiveCall && state.activeRouteKind === 'direct'
+    ? t('live_control.route_p2p')
+    : (isActiveCall && state.activeRouteKind === 'relay' ? t('live_control.route_relay') : null);
   const canInstallLocalNode = Boolean(
     isLocalContext
     && getPcAppBridge()?.localNode?.installThisComputer
@@ -193,7 +201,9 @@ export function LiveControlDock() {
   const statusLabel = (() => {
     switch (state.connectionState) {
       case 'connecting':
-        return t('live_control.status_connecting');
+        return state.connectionDetail === 'reconnecting'
+          ? t('live_control.status_reconnecting')
+          : t('live_control.status_connecting');
       case 'connected':
         return state.assistantSpeaking
           ? t('live_control.status_speaking')
@@ -230,6 +240,15 @@ export function LiveControlDock() {
           {showHostBadge && focusedHostLabel && (
             <span class="live-control-host-badge" title={focusedHostLabel}>
               {focusedHostLabel}
+            </span>
+          )}
+
+          {routeBadgeLabel && (
+            <span
+              class={`live-control-route-pill${state.activeRouteKind === 'direct' ? ' is-direct' : ' is-relay'}`}
+              title={t(state.activeRouteKind === 'direct' ? 'live_control.route_p2p_hint' : 'live_control.route_relay_hint')}
+            >
+              {routeBadgeLabel}
             </span>
           )}
         </div>
@@ -439,45 +458,68 @@ export function LiveControlDock() {
         </div>
       )}
 
-      {isLocalContext && (
+      {isLocalContext && (isPcApp ? !state.hasLocalTarget : true) && (
         <div class="live-control-banner is-info" role="status">
           <span>
-            {!state.hasLocalTarget
-              ? t('live_control.local_node_missing')
-              : (state.localScreenActive
-                ? t('live_control.local_screen_active')
-                : t('live_control.local_screen_prompt'))}
+            {isPcApp
+              ? t('live_control.pc_local_enable_hint')
+              : (!state.hasLocalTarget
+                ? t('live_control.local_node_missing')
+                : (state.localScreenActive
+                  ? t('live_control.local_screen_active')
+                  : t('live_control.local_screen_prompt')))}
           </span>
           <div class="live-control-banner-actions">
-            {!state.localScreenActive && (
+            {isPcApp ? (
               <button
                 type="button"
                 class="live-control-btn is-primary"
-                onClick={() => { void liveControlSessionHub.requestLocalScreenShare(); }}
-              >
-                {t(state.localScreenDenied ? 'live_control.local_screen_retry' : 'live_control.local_screen_share')}
-              </button>
-            )}
-            {!state.hasLocalTarget && (canInstallLocalNode ? (
-              <button
-                type="button"
-                class="live-control-btn"
-                disabled={state.localNodeInstalling}
-                onClick={() => { void liveControlFleetRegistry.installLocalNode(); }}
+                disabled={state.localNodeInstalling || !canInstallLocalNode}
+                onClick={() => {
+                  if (canInstallLocalNode) {
+                    void liveControlFleetRegistry.installLocalNode();
+                  } else {
+                    liveControlSessionHub.setSettingsOpen(true);
+                  }
+                }}
               >
                 {state.localNodeInstalling
                   ? t('live_control.local_node_installing')
-                  : t('live_control.local_node_install')}
+                  : t('live_control.pc_local_enable_btn')}
               </button>
             ) : (
-              <button
-                type="button"
-                class="live-control-btn"
-                onClick={() => liveControlSessionHub.setSettingsOpen(true)}
-              >
-                {t('live_control.local_node_select')}
-              </button>
-            ))}
+              <>
+                {!state.localScreenActive && (
+                  <button
+                    type="button"
+                    class="live-control-btn is-primary"
+                    onClick={() => { void liveControlSessionHub.requestLocalScreenShare(); }}
+                  >
+                    {t(state.localScreenDenied ? 'live_control.local_screen_retry' : 'live_control.local_screen_share')}
+                  </button>
+                )}
+                {!state.hasLocalTarget && (canInstallLocalNode ? (
+                  <button
+                    type="button"
+                    class="live-control-btn"
+                    disabled={state.localNodeInstalling}
+                    onClick={() => { void liveControlFleetRegistry.installLocalNode(); }}
+                  >
+                    {state.localNodeInstalling
+                      ? t('live_control.local_node_installing')
+                      : t('live_control.local_node_install')}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    class="live-control-btn"
+                    onClick={() => liveControlSessionHub.setSettingsOpen(true)}
+                  >
+                    {t('live_control.local_node_select')}
+                  </button>
+                ))}
+              </>
+            )}
           </div>
         </div>
       )}
@@ -513,7 +555,22 @@ export function LiveControlDock() {
         </div>
       )}
 
-      {(state.lastError || state.lastFallbackReason) && (
+      {showBusyTakeover && (
+        <div class="live-control-banner is-warning" role="alert">
+          <span>{t('live_control.provider_busy_banner', { host: state.busyHostName || t('live_control.title') })}</span>
+          <div class="live-control-banner-actions">
+            <button
+              type="button"
+              class="live-control-btn is-primary"
+              onClick={() => { void liveControlSessionHub.takeoverConnect(); }}
+            >
+              {t('live_control.takeover_continue')}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {!showBusyTakeover && (state.lastError || state.lastFallbackReason) && (
         <div class="live-control-banner is-muted" role="status">
           <span>
             {state.lastError
