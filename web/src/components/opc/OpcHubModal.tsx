@@ -11,6 +11,7 @@ import type {
 } from '../../hooks/useOrgUnitQuickLaunch.js';
 import { OpcSetupWizard } from './OpcSetupWizard.js';
 import { OpcCompanyDashboard } from './OpcCompanyDashboard.js';
+import { openMemoryCenterPanel } from '../memory-center/memory-center-store.js';
 
 export interface OpcHubModalProps {
   accountUserId?: string | null;
@@ -99,6 +100,23 @@ export function OpcHubModal({
             <span class="opc-hub-subtitle">{t('opcHub.subtitle')}</span>
           </div>
           <div class="opc-hub-header-actions">
+            <button
+              type="button"
+              class="opc-btn opc-btn-ghost opc-btn-xs"
+              data-testid="opc-hub-memory-center-btn"
+              onClick={() => {
+                const defaultUnit = orgState.units.find((u) => !u.parentId) ?? orgState.units[0] ?? null;
+                openMemoryCenterPanel({
+                  tab: 'important',
+                  scopeType: 'org_unit',
+                  orgUnitId: defaultUnit?.id ?? null,
+                  serverId: selectedServerId ?? null,
+                  accountUserId: accountUserId ?? null,
+                });
+              }}
+            >
+              {t('memoryCenter.entryLabel')}
+            </button>
             <button
               type="button"
               class="opc-btn opc-btn-ghost opc-btn-xs"

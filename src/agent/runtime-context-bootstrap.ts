@@ -589,6 +589,10 @@ export async function buildTransportStartupMemory(
     const externalMcpExtensionsText = externalMcpExtensionsCatalog
       ? buildExternalMcpExtensionsHintText(externalMcpExtensionsCatalog)
       : '';
+    // Note: The stable `<important-memories>` prefix is now owned by
+    // `TransportSessionRuntime` at session_start / compact / model_switch / clear
+    // boundaries so it deducts the exact final rendered Identity tokens from the
+    // combined 10,000-token budget and survives remote-authority turns.
     if (items.length === 0 && managedSkills.length === 0 && !cloudSkillDocsText && !externalMcpExtensionsText) return undefined;
     const sourceKind = resolveStartupMemorySourceKind(items);
     const renderedBase = renderStartupMemoryText(selectedCandidates, memoryById);

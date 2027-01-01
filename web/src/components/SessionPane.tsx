@@ -57,7 +57,7 @@ import type { FileBrowserPreviewRequest, FileBrowserRevealRequest } from './file
 import type { AppliedSessionRestartState } from '@shared/session-restart-contract.js';
 import { doesTimelineEventMatchSessionInstance, type SessionSwitchBaseline, type SessionSwitchComparable } from '../session-state-updates.js';
 import { EXECUTION_CLONE_KIND } from '@shared/execution-clone.js';
-import { canSharedActorControlSession, isShareScopedState } from '../tab-sharing-ui.js';
+import { canSharedActorControlSession, isMultiUserSharedSession, isShareScopedState } from '../tab-sharing-ui.js';
 import { registerStarterPromptSender } from '../stores/starter-sender-store.js';
 import { focusComposerElement } from '../keyboard-shortcuts.js';
 import type { SessionSettingsOpenIntent } from '../session-settings-open-intent.js';
@@ -817,6 +817,7 @@ export function SessionPane({
           loadedTimelineRanges={loadedTimelineRanges}
           sessionId={sessionName}
           incognito={isIncognitoSession(session)}
+          sharedSession={isMultiUserSharedSession(session)}
           sessions={sessions}
           sessionState={liveSessionState ?? undefined}
           onScrollBottomFn={setChatScrollFn}

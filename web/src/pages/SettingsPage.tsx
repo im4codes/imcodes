@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'preact/hooks';
 import { openOpcHub } from '../stores/org-units-modal-store.js';
+import { openMemoryCenterPanel } from '../components/memory-center/memory-center-store.js';
 import { useTranslation } from 'react-i18next';
 import { startAuthentication } from '@simplewebauthn/browser';
 import { ApiError, apiFetch, passwordChange, passkeyVerifyBegin, passwordSetupDirect, passwordSetupWithPasskey, updateDisplayName, type MeResponse } from '../api.js';
@@ -1205,6 +1206,33 @@ export function SettingsPage({
                     onClick={() => openOpcHub()}
                   >
                     {t('opcHub.settingsEntryBtn')}
+                  </button>
+                </div>
+              </div>
+
+              <div class="settings-card opc-settings-entry-card" data-testid="settings-memory-center-entry">
+                <div class="opc-settings-entry-row">
+                  <div class="opc-settings-entry-copy">
+                    <h2 class="settings-card-heading" style={{ marginBottom: 4 }}>
+                      {t('memoryCenter.title')}
+                    </h2>
+                    <div style={{ color: 'var(--light-text-muted, #94a3b8)', fontSize: '12px', lineHeight: 1.45 }}>
+                      {t('memoryCenter.subtitle')}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    class="opc-btn opc-btn-secondary"
+                    data-testid="settings-open-memory-center-btn"
+                    onClick={() => openMemoryCenterPanel({
+                      tab: 'important',
+                      projectKey: typeof activeProjectKey === 'string'
+                        ? (activeProjectKey || null)
+                        : (activeProjectKey?.projectName || activeProjectName || null),
+                      serverId: activeServerId ?? null,
+                    })}
+                  >
+                    {t('memoryCenter.entryLabel')}
                   </button>
                 </div>
               </div>

@@ -7,7 +7,7 @@ import { TASK_PAIR_LEGACY_TOOL_HOOK_PATH } from '../../shared/task-pair.js';
 import { SEND_COMMAND_ERRORS, SEND_COMMAND_HOOK_PATH } from '../../shared/send-command-mode.js';
 import type { SessionCloseResult } from '../../shared/session-close.js';
 import { stat } from 'node:fs/promises';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { McpServer, type RegisteredTool } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { createIdempotentShutdown, installMcpStdioLifecycle,
   IMCODES_MCP_PARENT_PID_ENV, IMCODES_MEMORY_MCP_BACKEND_ENV,
@@ -52,6 +52,13 @@ import {
 } from './local-preview-bookmarks-mcp-tools.js';
 import { registerMobileAssistantMcpTools, type MobileAssistantMcpToolDeps } from './mobile-assistant-mcp.js';
 import { registerOrgUnitsMcpTool, type OrgUnitsMcpToolDeps } from './org-units-mcp.js';
+import {
+  registerImportantMemoryMcpTool,
+  IMPORTANT_MEMORY_MUTATION_HOOK_PATH,
+  type ImportantMemoryMcpToolDeps,
+} from './important-memory-mcp.js';
+import { getLocalOrgUnitsSnapshot } from './org-units-local-store.js';
+import { resolveOrgUnitAncestorChain, resolveSessionOrgUnitId } from '../../shared/org-units.js';
 import { registerSupervisionMcpTools, type SupervisionMcpToolDeps } from './supervision-mcp-tools.js';
 import { createSupervisionMcpToolDeps } from './supervision-registry-port.js';
 import { createDaemonMachineToolDeps } from './machine-mcp-deps.js';
@@ -96,6 +103,7 @@ import {
   MEMORY_MCP_SESSION_MODEL_LIST_HOOK_PATH,
   MEMORY_MCP_SESSION_MODEL_SET_HOOK_PATH,
   MEMORY_MCP_TOOL_NAMES,
+  RETIRED_MEMORY_MCP_TOOL_NAMES,
   RETIRED_SUPERVISION_MCP_TOOL_NAMES,
 } from '../../shared/memory-mcp-contracts.js';
 import { MEMORY_MCP_ENV_KEYS } from '../../shared/memory-mcp-env.js';
@@ -748,6 +756,75 @@ export function createMemoryMcpServer(
   )) {
     registered.set(name, tool);
   }
+  const rawImportantMemoryToolDeps = (toolDeps as { importantMemoryToolDeps?: ImportantMemoryMcpToolDeps }).importantMemoryToolDeps;
+  for (const [name, tool] of registerImportantMemoryMcpTool(server, caller, {
+    importantMemoryClientOptions: {
+      ...sharedAuthorityOptions,
+      ...(rawImportantMemoryToolDeps?.importantMemoryClientOptions ?? {}),
+      resolveCallContext: rawImportantMemoryToolDeps?.importantMemoryClientOptions?.resolveCallContext ?? (async () => {
+        // Evaluate participant/shared-session authority LIVE per tool invocation.
+        // Never coerce the async predicate function itself with Boolean(fn).
+        const participantTurn = toolDeps.participantTurnRequired
+          ? await toolDeps.participantTurnRequired()
+          : Boolean(caller.isParticipantTurn);
+        const { resolveEffectiveSharedSession } = await import('../../shared/important-memory.js');
+        const sharedSession = resolveEffectiveSharedSession({
+          participantTurn,
+          namespaceScope: caller.namespace?.scope,
+        });
+        let orgUnitAncestorIds: string[] = [];
+        let defaultOrgUnitId: string | null = null;
+        try {
+          const snap = getLocalOrgUnitsSnapshot();
+          const parentSession = await (async () => {
+            try {
+              if (!caller.sessionName) return null;
+              const store = await loadStore();
+              return store.sessions[caller.sessionName]?.parentSession?.trim() || null;
+            } catch {
+              return null;
+            }
+          })();
+          const boundId = snap
+            ? resolveSessionOrgUnitId(snap.bindings, {
+                serverId: caller.serverId ?? null,
+                sessionName: caller.sessionName ?? null,
+                parentSession,
+                projectKey: caller.projectName ?? null,
+                canonicalProjectKey: caller.namespace?.projectId ?? null,
+              })
+            : null;
+          if (snap && boundId) {
+            defaultOrgUnitId = boundId;
+            orgUnitAncestorIds = resolveOrgUnitAncestorChain(snap.units, boundId).map((u) => u.id);
+          }
+        } catch {
+          // Non-fatal; org units cache may be empty in unit tests.
+        }
+        return {
+          sharedSession,
+          userId: caller.userId || undefined,
+          defaultProjectKey: caller.namespace?.projectId || caller.projectName || null,
+          defaultOrgUnitId,
+          orgUnitAncestorIds,
+        };
+      }),
+      notifyDaemonMutation: rawImportantMemoryToolDeps?.importantMemoryClientOptions?.notifyDaemonMutation ?? (async (payload) => {
+        const port = await resolveLiveHookPort().catch(() => null);
+        if (!port || !caller.sessionName) return;
+        await postHookSend(
+          port,
+          payload as unknown as Record<string, unknown>,
+          IMPORTANT_MEMORY_MUTATION_HOOK_PATH,
+          caller.sessionName,
+          3_000,
+          false,
+        ).catch(() => {});
+      }),
+    },
+  })) {
+    registered.set(name, tool);
+  }
   // Supervision registry: exact server-backed operations, same separation as
   // alias/message-pin tools -- outside the fuzzy-memory contract + firewall.
   for (const [name, tool] of registerSupervisionMcpTools(server, caller, supervisionToolDeps, toolDeps.legacyToolForwarder)) {
@@ -836,24 +913,33 @@ export function createMemoryMcpServer(
     participantTurnRequired: p2pToolDeps.participantTurnRequired ?? toolDeps.participantTurnRequired,
     ...p2pToolDeps,
   })) registered.set(name, tool);
-  // Withheld tools are gone from this connection: not listed, not discoverable
-  // through mcp_tool_search and not callable.
-  // Legacy supervision is retired globally.  Keep the optional withheld list
-  // for the old pairs handshake, but never let a stale project/daemon setting
-  // re-publish one of these tools.
-  const withheld = new Set([
+  // Withheld tools are gone from public catalog and mcp_tool_search.
+  // Retired supervision tools are deleted completely; retired memory tools
+  // (`save_observation`, `save_preference`) stay off the public surface (0 schema
+  // bytes) while remaining reachable via an internal hidden compat route for
+  // legacy callers (preserving live participant/ownership checks and forwarding).
+  const explicitlyWithheld = new Set([
     ...RETIRED_SUPERVISION_MCP_TOOL_NAMES,
     ...(catalogOptions.withheldTools ?? []),
   ]);
-  for (const name of withheld) {
+  for (const name of explicitlyWithheld) {
     registered.get(name)?.remove();
     registered.delete(name);
+  }
+  const hiddenCompatMemoryTools = new Map<string, RegisteredTool>();
+  for (const name of RETIRED_MEMORY_MCP_TOOL_NAMES) {
+    const tool = registered.get(name);
+    if (!tool) continue;
+    tool.remove();
+    registered.delete(name);
+    hiddenCompatMemoryTools.set(name, tool);
   }
   registerMcpToolDiscovery(server, registered, {
     catalogMode: catalogOptions.toolCatalogMode,
     remoteExtensions: catalogOptions.remoteMcpExtensions,
     actorUserId: caller.userId,
     resolveActorUserId: catalogOptions.resolveActorUserId,
+    hiddenCompatTools: hiddenCompatMemoryTools,
   });
   return server;
 }

@@ -17,6 +17,16 @@ interface RuntimeAuthority {
   records: ReadonlyMap<string, CapabilityAuthorityRecord>;
 }
 const authorityByRuntime = new Map<string, RuntimeAuthority>();
+type CapabilityOwnerReadyListener = (ownerId: string, serverId: string) => void;
+const ownerReadyListeners = new Set<CapabilityOwnerReadyListener>();
+
+/** Subscribe to authenticated owner becoming available for a server link. */
+export function onAuthenticatedCapabilityOwnerReady(listener: CapabilityOwnerReadyListener): () => void {
+  ownerReadyListeners.add(listener);
+  return () => {
+    ownerReadyListeners.delete(listener);
+  };
+}
 
 function runtimeKey(ownerId: string, serverId: string): string {
   return `${ownerId}\0${serverId}`;
@@ -170,6 +180,13 @@ export function setCapabilityAuthority(
   }
   authorityByRuntime.set(runtime, { revision, records: next });
   clearOtherOwnersForServer(ownerId, serverId);
+  for (const listener of ownerReadyListeners) {
+    try {
+      listener(ownerId, serverId);
+    } catch {
+      // Non-fatal observer callback.
+    }
+  }
   return true;
 }
 

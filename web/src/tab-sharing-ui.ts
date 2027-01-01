@@ -1,4 +1,5 @@
 import type { EffectiveActorRole, SharedActorEnvelope } from '@shared/tab-sharing.js';
+import { isSharedMemoryNamespaceScope } from '@shared/important-memory.js';
 
 export type ShareRole = 'viewer' | 'participant';
 
@@ -34,6 +35,42 @@ export interface SharedStateSummary {
  */
 export function isShareScopedState(shared: SharedStateSummary | null | undefined): boolean {
   return !!shared && shared.outgoing !== true;
+}
+
+/**
+ * Whether a tab is currently in any multi-user shared state (incoming viewer/
+ * participant grant OR active outgoing share). Distinct from write authority
+ * (`canSharedActorControlSession`): active participants and outgoing sharers
+ * can control the session yet MUST still exclude private `user` memories.
+ */
+export function isMultiUserSharedState(shared: SharedStateSummary | null | undefined): boolean {
+  if (!shared) return false;
+  if (shared.outgoing === true) {
+    if (shared.status === 'active') return true;
+    return Array.isArray(shared.users) && shared.users.some((u) => u.status === 'active');
+  }
+  return shared.status !== 'revoked' && shared.status !== 'expired';
+}
+
+export interface SharedSessionCandidate {
+  sharedState?: SharedStateSummary | null;
+  contextNamespace?: { scope?: string | null } | null;
+}
+
+/**
+ * Authoritative multi-user shared-session predicate across a session and its
+ * optional parent session (so sub-sessions inherit parent sharing boundaries).
+ */
+export function isMultiUserSharedSession(
+  session: SharedSessionCandidate | null | undefined,
+  parentSession?: SharedSessionCandidate | null | undefined,
+): boolean {
+  return Boolean(
+    isMultiUserSharedState(session?.sharedState)
+    || isSharedMemoryNamespaceScope(session?.contextNamespace?.scope)
+    || isMultiUserSharedState(parentSession?.sharedState)
+    || isSharedMemoryNamespaceScope(parentSession?.contextNamespace?.scope),
+  );
 }
 
 /**

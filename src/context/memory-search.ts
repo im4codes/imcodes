@@ -5,6 +5,8 @@
 import type { ProjectionClass } from '../../shared/memory-scoring.js';
 import { computeRelevanceScore } from '../../shared/memory-scoring.js';
 import { getContextModelConfig } from './context-model-config.js';
+import { searchCachedImportantMemories } from './important-memory-cache.js';
+import { IMPORTANT_MEMORY_SCOPE_TYPES } from '../../shared/important-memory.js';
 import { redactSensitiveText } from '../util/redact-secrets.js';
 import { resolveMemoryConfigForNamespace } from './memory-config-resolver.js';
 import {
@@ -49,6 +51,47 @@ export type MemorySearchFormat = 'json' | 'document' | 'table';
  */
 
 export async function searchLocalMemorySemantic(query: MemorySearchQuery): Promise<MemorySearchResult> {
+  const withImportantBoost = (base: MemorySearchResult): MemorySearchResult => {
+    if (!query.query) return base;
+    const isSharedSearchScope = Boolean(
+      query.scope === 'workspace_shared'
+      || query.scope === 'org_shared'
+      || query.namespace?.scope === 'workspace_shared'
+      || query.namespace?.scope === 'org_shared',
+    );
+    const importantHits = searchCachedImportantMemories({
+      query: query.query,
+      userId: query.userId,
+      projectKey: query.namespace?.projectId ?? query.repo ?? null,
+      sharedSession: isSharedSearchScope,
+      limit: Math.max(3, query.limit ?? 5),
+    });
+    if (importantHits.length === 0) return base;
+    const mapped: MemorySearchResultItem[] = importantHits
+      .filter((hit) => !isSharedSearchScope || hit.record.scopeType !== IMPORTANT_MEMORY_SCOPE_TYPES.USER)
+      .map((hit) => ({
+        id: `imp:${hit.record.id}`,
+        type: 'observation' as const,
+        scope: hit.record.scopeType === IMPORTANT_MEMORY_SCOPE_TYPES.USER
+          ? 'personal'
+          : (query.namespace?.scope ?? 'project_shared'),
+        projectId: hit.record.scopeType === IMPORTANT_MEMORY_SCOPE_TYPES.PROJECT
+          ? hit.record.scopeId
+          : (query.namespace?.projectId ?? ''),
+        summary: `[Important · ${hit.record.tier}${hit.record.locked ? ' · locked' : ''}] ${hit.record.title}`,
+        content: hit.record.content,
+        createdAt: hit.record.createdAt,
+        updatedAt: hit.record.updatedAt,
+        relevanceScore: 100 + hit.score * 50,
+        matchKind: 'exact' as const,
+      }));
+    const limit = query.limit ?? 5;
+    return {
+      ...base,
+      items: [...mapped, ...base.items].slice(0, limit),
+    };
+  };
+
   // Skip recall entirely for trivial queries (single-word "continue", "好", etc.)
   // These pollute context with irrelevant top-match-by-default results.
   if (isTrivialRecallQuery(query.query)) {
@@ -67,12 +110,12 @@ export async function searchLocalMemorySemantic(query: MemorySearchQuery): Promi
   // First, get candidates with relaxed text match (or no query filter for broader recall)
   const broadQuery = { ...query, query: undefined, limit: Math.max((query.limit ?? 5) * 4, 40) };
   const candidates = searchLocalMemoryCandidates(broadQuery);
-  if (candidates.items.length === 0 || !query.query) return searchLocalMemory(query);
+  if (candidates.items.length === 0 || !query.query) return withImportantBoost(searchLocalMemory(query));
 
   try {
     const { generateEmbedding, cosineSimilarity, encodeEmbedding, decodeEmbedding } = await import('./embedding.js');
     const queryEmb = await generateEmbedding(query.query);
-    if (!queryEmb) return searchLocalMemory(query); // model unavailable, fallback
+    if (!queryEmb) return withImportantBoost(searchLocalMemory(query)); // model unavailable, fallback
 
     // Persistent embedding store: avoid recomputing the same Float32Array for
     // every candidate on every recall. The server already does this via
@@ -155,12 +198,51 @@ export async function searchLocalMemorySemantic(query: MemorySearchQuery): Promi
 
     // Sort by semantic similarity
     scored.sort((a, b) => b.score - a.score);
+    // Boost explicit Important Memories (especially on_demand) above background auto-history.
+    // Never include user-private Important Memories when searching a shared scope.
+    const isSharedSearchScope = Boolean(
+      query.scope === 'workspace_shared'
+      || query.scope === 'org_shared'
+      || query.namespace?.scope === 'workspace_shared'
+      || query.namespace?.scope === 'org_shared',
+    );
+    const importantHits = searchCachedImportantMemories({
+      query: query.query,
+      userId: query.userId,
+      projectKey: query.namespace?.projectId ?? query.repo ?? null,
+      sharedSession: isSharedSearchScope,
+      limit: Math.max(3, query.limit ?? 5),
+    });
+    const importantScored: Array<{ item: MemorySearchResultItem; score: number }> = importantHits
+      .filter((hit) => !isSharedSearchScope || hit.record.scopeType !== IMPORTANT_MEMORY_SCOPE_TYPES.USER)
+      .map((hit) => ({
+        item: {
+          id: `imp:${hit.record.id}`,
+          type: 'observation' as const,
+          scope: hit.record.scopeType === IMPORTANT_MEMORY_SCOPE_TYPES.USER
+            ? 'personal'
+            : (query.namespace?.scope ?? 'project_shared'),
+          projectId: hit.record.scopeType === IMPORTANT_MEMORY_SCOPE_TYPES.PROJECT
+            ? hit.record.scopeId
+            : (query.namespace?.projectId ?? ''),
+          summary: `[Important · ${hit.record.tier}${hit.record.locked ? ' · locked' : ''}] ${hit.record.title}`,
+          content: hit.record.content,
+          createdAt: hit.record.createdAt,
+          updatedAt: hit.record.updatedAt,
+          relevanceScore: 100 + hit.score * 50,
+          matchKind: 'exact' as const,
+        },
+        score: 200 + hit.score * 50,
+      }));
+    const mergedScored = importantScored.length > 0
+      ? [...importantScored, ...scored].sort((a, b) => b.score - a.score)
+      : scored;
     // Content-level dedup: stored duplicates from before writeProcessedProjection
     // started reusing rows can still surface at recall time with identical
     // summaries and near-identical similarity scores. Keep only the highest-
     // scoring item per normalized summary (within the same projection class)
     // so the user never sees three copies of the same "Key decisions" card.
-    const dedupedByContent = dedupByNormalizedSummary(scored);
+    const dedupedByContent = dedupByNormalizedSummary(mergedScored);
     const limit = query.limit ?? 5;
     const topItems = dedupedByContent.slice(0, limit).map((s) => s.item);
 

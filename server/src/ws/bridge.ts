@@ -25878,6 +25878,49 @@ export class WsBridge {
   }
 
   /**
+   * Broadcast a lightweight Important Memory invalidation notification to both
+   * owner FULL daemons (to refresh SQLite read caches) and direct owner browser
+   * sockets (never shared sockets).
+   */
+  static broadcastImportantMemoryChanged(
+    userId: string,
+    payloadJson: string,
+  ): { daemons: number; browsers: number } {
+    const cleanOwnerId = typeof userId === 'string' ? userId.trim() : '';
+    if (!cleanOwnerId) return { daemons: 0, browsers: 0 };
+    let daemons = 0;
+    let browsers = 0;
+    for (const bridge of WsBridge.instances.values()) {
+      if (bridge.daemonClaimState === SERVER_CLAIM_STATE.UNCLAIMED) continue;
+      if (
+        bridge.authenticated
+        && bridge.daemonWs
+        && bridge.db
+        && bridge.daemonNodeRole === NODE_ROLE.FULL
+        && bridge.daemonOwnerUserId === cleanOwnerId
+      ) {
+        try {
+          bridge.sendToDaemon(payloadJson);
+          daemons += 1;
+        } catch {
+          // Best-effort live push.
+        }
+      }
+      const knownOwner = bridge.daemonOwnerUserId ?? bridge.verifiedServerOwnerUserId;
+      if (knownOwner !== null && knownOwner !== cleanOwnerId) continue;
+      for (const ws of bridge.browserSockets) {
+        if (bridge.controlledTargetBrowserSockets.has(ws)) continue;
+        if (bridge.standardGroupBrowserSockets.has(ws)) continue;
+        if (bridge.browserShareStates.has(ws)) continue;
+        if (ws.readyState !== WebSocket.OPEN) continue;
+        if (bridge.browserUserIds.get(ws) !== cleanOwnerId) continue;
+        if (safeSend(ws, payloadJson)) browsers += 1;
+      }
+    }
+    return { daemons, browsers };
+  }
+
+  /**
    * Broadcast a lightweight metadata-only identity change notification to
    * authorized online browser sockets. Never leaks content and never broadcasts
    * owner-only scopes (`user`, canonical `project`, `local:*` project overrides)

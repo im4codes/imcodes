@@ -171,6 +171,11 @@ import {
 import { normalizeStrictUiLocaleTag } from '../../shared/ui-locale.js';
 import { clampUserSessionText } from '../../shared/user-session-text-caps.js';
 import { resolveRuntimeAuthoredContext, getSharedContextRuntimeCredentials } from '../context/shared-context-runtime.js';
+import { ackPendingMemoryDelta, type ImportantMemoryResetReason } from '../context/important-memory-injection.js';
+import {
+  registerResumedImportantMemorySessionForRuntime,
+  resolveImportantMemoryPrefixForSession,
+} from '../daemon/important-memory-sync.js';
 import {
   BOOTSTRAP_BACKEND_FETCH_TIMEOUT_MS,
   buildExpectedCloudSkillDocsBinding,
@@ -1244,6 +1249,9 @@ export class TransportSessionRuntime implements SessionRuntime {
   private _startupMemory: TransportMemoryRecallArtifact | null = null;
   private _startupMemoryTimelineEmitted = false;
   private _startupMemoryInjected = false;
+  private _importantMemoryRefreshReason: ImportantMemoryResetReason | null = 'session_start';
+  private _lastImportantMemoryModel: string | undefined;
+  private _importantMemoryProjectName: string | undefined;
   private _managedSkillsStartupDelivered = false;
   private _cloudSkillDocsStartupDelivered = false;
   private _deliveredCloudSkillDocsFingerprint: string | null = null;
@@ -2274,6 +2282,10 @@ export class TransportSessionRuntime implements SessionRuntime {
   }
   refreshIdentityPrompt(): void {
     this.reinjectAfterCompaction('session_text');
+  }
+  /** Mark that the next non-slash turn must emit a fresh `<important-memories>` prefix. */
+  markImportantMemoryRefresh(reason: ImportantMemoryResetReason): void {
+    this._importantMemoryRefreshReason = reason;
   }
   /**
    * Update the session-stable IM.codes identity injected into every
@@ -4791,6 +4803,38 @@ export class TransportSessionRuntime implements SessionRuntime {
     // leaves `_startupMemory` as null. This is the mechanism that prevents
     // re-injecting "related past work" into a session that already has it.
     const alreadyInjected = config.startupMemoryAlreadyInjected === true;
+    const effectiveModelKey = config.model ?? config.agentId;
+    this._importantMemoryProjectName = config.projectName;
+    if (this._lastImportantMemoryModel !== undefined && effectiveModelKey !== this._lastImportantMemoryModel) {
+      this._importantMemoryRefreshReason = 'model_switch';
+    } else if (!alreadyInjected) {
+      this._importantMemoryRefreshReason = 'session_start';
+    } else if (this._lastImportantMemoryModel === undefined) {
+      this._importantMemoryRefreshReason = null;
+      // Register resumed session baseline so future Web/MCP/cross-device mutations
+      // still emit one-shot `<memory-delta>` without re-injecting the stable prefix.
+      try {
+        const resumedParentSession = (() => {
+          try {
+            return getSession(config.sessionName ?? this.sessionKey)?.parentSession?.trim() || null;
+          } catch {
+            return null;
+          }
+        })();
+        registerResumedImportantMemorySessionForRuntime({
+          sessionName: config.sessionName ?? this.sessionKey,
+          serverId: this._serverId ?? config.serverId,
+          trustedOwnerId: this._trustedOwnerId ?? config.trustedOwnerId,
+          contextNamespace: this._contextNamespace ?? config.contextNamespace,
+          projectName: this._importantMemoryProjectName,
+          parentSession: resumedParentSession,
+          participantRestricted: this.requiresSharedMachineAuthority(),
+        });
+      } catch {
+        // Non-fatal baseline registration.
+      }
+    }
+    this._lastImportantMemoryModel = effectiveModelKey;
     this._cloudSkillDocsStartupDelivered = config.cloudSkillDocsAlreadyDelivered === true;
     if (alreadyInjected) {
       this._startupMemoryInjected = true;
@@ -4950,6 +4994,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       // the timeline replay.
       this._startupMemoryTimelineEmitted = false;
       this._startupMemoryInjected = false;
+    this._importantMemoryRefreshReason = 'clear';
       this._managedSkillsStartupDelivered = false;
     }
     // Provider session is now bound and the runtime is fully configured
@@ -8580,6 +8625,38 @@ export class TransportSessionRuntime implements SessionRuntime {
       // Provider-native slash controls stay byte-clean, like the identity above.
       const pairTurnCwd = suppressTurnContext ? undefined : this.resolvePairTurnCwd();
       const providerTakesTurnCwd = this.provider.capabilities?.turnCwd === true;
+      let pendingImportantMemoryRefresh = false;
+      let effectiveMessagePreamble = messagePreamble;
+      if (!suppressMemoryContext && this._importantMemoryRefreshReason) {
+        try {
+          const identityForBudget = this.resolveCurrentTurnIdentityPrompt() ?? '';
+          const imemSessionName = this._sessionIdentity?.sessionName ?? this.sessionKey;
+          const prefixParentSession = (() => {
+            try {
+              return getSession(imemSessionName)?.parentSession?.trim() || getSession(this.sessionKey)?.parentSession?.trim() || null;
+            } catch {
+              return null;
+            }
+          })();
+          const prefixResult = resolveImportantMemoryPrefixForSession({
+            sessionName: imemSessionName,
+            reason: this._importantMemoryRefreshReason,
+            identityText: identityForBudget,
+            serverId: this._serverId,
+            trustedOwnerId: this._trustedOwnerId,
+            contextNamespace: this._contextNamespace,
+            projectName: this._importantMemoryProjectName,
+            parentSession: prefixParentSession,
+            participantRestricted: this.requiresSharedMachineAuthority(),
+          });
+          if (prefixResult.prefixText) {
+            effectiveMessagePreamble = [prefixResult.prefixText, effectiveMessagePreamble].filter(Boolean).join('\n\n');
+          }
+          pendingImportantMemoryRefresh = true;
+        } catch {
+          // Non-fatal; never block turn dispatch.
+        }
+      }
       const dispatchResult = await dispatchSharedContextSend(this.provider, this._providerSessionId!, {
         userMessage: providerMessage,
         deliveryId: this._activeDispatchEntries.map((entry) => entry.clientMessageId).join('\n'),
@@ -8587,10 +8664,11 @@ export class TransportSessionRuntime implements SessionRuntime {
         // A provider that cannot start a turn in another directory is told the
         // workspace on one line instead; this does not change its shell cwd.
         messagePreamble: pairTurnCwd && !providerTakesTurnCwd
-          ? [`cwd: ${pairTurnCwd} (authoritative pair workspace — your shell tool still starts in the main checkout on each call; prefix every command with cd "${pairTurnCwd}" && ... or git -C "${pairTurnCwd}", and pass absolute paths under "${pairTurnCwd}" to file tools; never write in the main checkout)`, messagePreamble].filter(Boolean).join('\n')
-          : messagePreamble,
+          ? [`cwd: ${pairTurnCwd} (authoritative pair workspace — your shell tool still starts in the main checkout on each call; prefix every command with cd "${pairTurnCwd}" && ... or git -C "${pairTurnCwd}", and pass absolute paths under "${pairTurnCwd}" to file tools; never write in the main checkout)`, effectiveMessagePreamble].filter(Boolean).join('\n')
+          : effectiveMessagePreamble,
         ...(pairTurnCwd && providerTakesTurnCwd ? { turnCwd: pairTurnCwd } : {}),
         ...(this.requiresSharedMachineAuthority() ? { participantRestricted: true } : {}),
+        ...(suppressMemoryContext ? { suppressImportantMemory: true } : {}),
         ...(expectedCloudSkillDocsBinding !== undefined ? { expectedCloudSkillDocsBinding } : {}),
         ...(expectedExternalMcpExtensionsBinding !== undefined ? { expectedExternalMcpExtensionsBinding } : {}),
         // Session-level system prompt, identity, and IM.codes contracts are invariant
@@ -8743,6 +8821,15 @@ export class TransportSessionRuntime implements SessionRuntime {
       // recoverable-retry streak so a later failure starts with a full budget.
       if (this._activeDispatchId === dispatchId) {
         this._activeDispatchProviderAccepted = true;
+        if (pendingImportantMemoryRefresh) {
+          this._importantMemoryRefreshReason = null;
+        }
+        if (!suppressMemoryContext && dispatchResult.payload?.pendingMemoryDeltaUpToSeq && dispatchResult.payload.pendingMemoryDeltaUpToSeq > 0) {
+          ackPendingMemoryDelta(
+            this._sessionIdentity?.sessionName ?? this.sessionKey,
+            dispatchResult.payload.pendingMemoryDeltaUpToSeq,
+          );
+        }
         this.commitActiveDispatchHostCollabActivity();
         // A direct dispatch never passed through the durable queue, so nothing
         // else records that it arrived. Without this, "has this message been
@@ -9378,6 +9465,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     this._preferenceContextInjectionAttempt = null;
     this._supervisionContractInjectionAttempt = null;
     if (reason === 'compaction') {
+      this._importantMemoryRefreshReason = 'compact';
       this.clearCloudSkillDocsDeliveryState();
     }
     // Codex resumes the SAME thread with fresh baseInstructions; message-side
@@ -10609,6 +10697,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       this._initializingProviderSessionId = null;
     }
     this._startupMemoryInjected = false;
+    this._importantMemoryRefreshReason = 'clear';
     this._hasNonOwnerTurnInThread = markShared;
     this._deliveredPrivateCloudSkillDocsInThread = false;
     this._threadCloudSkillDocsScope = null;

@@ -28,6 +28,10 @@ import {
   hasRenderableDriftAlertPayload,
 } from '../../../shared/advisory-council-drift.js';
 import {
+  IMPORTANT_MEMORY_RECEIPT_TIMELINE_EVENT,
+  hasRenderableImportantMemoryReceiptPayload,
+} from '../../../shared/important-memory.js';
+import {
   LIVE_CONTROL_VOICE_SUMMARY_TIMELINE_EVENT,
   hasRenderableVoiceSummaryPayload,
 } from '../../../shared/live-control-voice-summary.js';
@@ -92,6 +96,7 @@ export type TimelineEventType =
   | typeof QUICK_COLLAB_ADD_APPROVAL_TIMELINE_EVENT
   | typeof ADVISORY_COUNCIL_DRIFT_TIMELINE_EVENT
   | typeof LIVE_CONTROL_VOICE_SUMMARY_TIMELINE_EVENT
+  | typeof IMPORTANT_MEMORY_RECEIPT_TIMELINE_EVENT
   // Emitted once per memory-compression call (NOT manual /compact, which is
   // forwarded to the SDK transport unchanged). Carries the backend+model that
   // did the compression plus token telemetry. Persisted to JSONL history for
@@ -167,6 +172,7 @@ export const TIMELINE_CHAT_RENDERABLE_TYPES: readonly string[] = [
   QUICK_COLLAB_ADD_APPROVAL_TIMELINE_EVENT,
   ADVISORY_COUNCIL_DRIFT_TIMELINE_EVENT,
   LIVE_CONTROL_VOICE_SUMMARY_TIMELINE_EVENT,
+  IMPORTANT_MEMORY_RECEIPT_TIMELINE_EVENT,
   'ask.question',
 ];
 
@@ -268,6 +274,9 @@ export function isGuaranteedVisibleTimelineEvent(
   }
   if (event.type === LIVE_CONTROL_VOICE_SUMMARY_TIMELINE_EVENT) {
     return hasRenderableVoiceSummaryPayload(event.payload);
+  }
+  if (event.type === IMPORTANT_MEMORY_RECEIPT_TIMELINE_EVENT) {
+    return hasRenderableImportantMemoryReceiptPayload(event.payload);
   }
   return true;
 }

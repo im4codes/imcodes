@@ -1,0 +1,210 @@
+/* Light theme overrides for the standalone Memory Center Panel & Receipt Capsule. */
+
+html[data-theme="light"] .mc-dialog {
+  background: rgba(255, 255, 255, 0.96);
+  color: #0f172a;
+  border-color: rgba(15, 23, 42, 0.12);
+  box-shadow: 0 24px 60px rgba(15, 23, 42, 0.18);
+}
+
+html[data-theme="light"] .mc-header,
+html[data-theme="light"] .mc-tabs {
+  border-bottom-color: rgba(15, 23, 42, 0.08);
+}
+
+html[data-theme="light"] .mc-title,
+html[data-theme="light"] .mc-editor-title,
+html[data-theme="light"] .mc-empty-title,
+html[data-theme="light"] .mc-item-title,
+html[data-theme="light"] .mc-scope-card-title,
+html[data-theme="light"] .mc-budget-value {
+  color: #0f172a;
+}
+
+html[data-theme="light"] .mc-subtitle,
+html[data-theme="light"] .mc-scope-card-desc,
+html[data-theme="light"] .mc-empty-desc,
+html[data-theme="light"] .mc-empty-inline,
+html[data-theme="light"] .mc-loading,
+html[data-theme="light"] .mc-budget-meta {
+  color: #475569;
+}
+
+html[data-theme="light"] .mc-close-btn {
+  background: rgba(15, 23, 42, 0.04);
+  border-color: rgba(15, 23, 42, 0.12);
+  color: #334155;
+}
+
+html[data-theme="light"] .mc-tab {
+  color: #475569;
+}
+
+html[data-theme="light"] .mc-tab.is-active {
+  color: #1d4ed8;
+  border-bottom-color: #1d4ed8;
+}
+
+html[data-theme="light"] .mc-scope-pills {
+  background: rgba(15, 23, 42, 0.05);
+  border-color: rgba(15, 23, 42, 0.08);
+}
+
+html[data-theme="light"] .mc-pill {
+  color: #334155;
+}
+
+html[data-theme="light"] .mc-pill.is-active {
+  background: #ffffff;
+  color: #1d4ed8;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.1);
+}
+
+html[data-theme="light"] .mc-budget-bar {
+  background: rgba(15, 23, 42, 0.03);
+  border-color: rgba(15, 23, 42, 0.08);
+}
+
+html[data-theme="light"] .mc-budget-track {
+  background: rgba(15, 23, 42, 0.1);
+}
+
+html[data-theme="light"] .mc-search-input,
+html[data-theme="light"] .mc-select,
+html[data-theme="light"] .mc-input,
+html[data-theme="light"] .mc-textarea {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.16);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .mc-toggle-label,
+html[data-theme="light"] .mc-field {
+  color: #334155;
+}
+
+html[data-theme="light"] .mc-btn-secondary {
+  background: #f1f5f9;
+  border-color: rgba(15, 23, 42, 0.14);
+  color: #1e293b;
+}
+
+html[data-theme="light"] .mc-btn-ghost {
+  border-color: rgba(15, 23, 42, 0.14);
+  color: #334155;
+}
+
+html[data-theme="light"] .mc-btn-ghost.is-active {
+  background: rgba(37, 99, 235, 0.1);
+  color: #1d4ed8;
+  border-color: rgba(37, 99, 235, 0.3);
+}
+
+html[data-theme="light"] .mc-btn-danger {
+  background: rgba(220, 38, 38, 0.08);
+  border-color: rgba(220, 38, 38, 0.25);
+  color: #b91c1c;
+}
+
+html[data-theme="light"] .mc-error-banner {
+  background: #fef2f2;
+  border-color: #fecaca;
+  color: #991b1b;
+}
+
+html[data-theme="light"] .mc-hint-banner {
+  background: #fffbeb;
+  border-color: #fde68a;
+  color: #92400e;
+}
+
+html[data-theme="light"] .mc-info-banner {
+  background: #eff6ff;
+  border-color: #bfdbfe;
+  color: #1e3a8a;
+}
+
+html[data-theme="light"] .mc-editor-card {
+  background: #f8fafc;
+  border-color: rgba(37, 99, 235, 0.3);
+}
+
+html[data-theme="light"] .mc-category-group {
+  background: #f8fafc;
+  border-color: rgba(15, 23, 42, 0.08);
+}
+
+html[data-theme="light"] .mc-category-header {
+  background: rgba(15, 23, 42, 0.03);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .mc-category-chevron {
+  color: #64748b;
+}
+
+html[data-theme="light"] .mc-item-card {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.09);
+}
+
+html[data-theme="light"] .mc-item-content {
+  color: #334155;
+}
+
+html[data-theme="light"] .mc-badge-scope {
+  background: rgba(37, 99, 235, 0.12);
+  color: #1d4ed8;
+}
+
+html[data-theme="light"] .mc-badge-always {
+  background: rgba(5, 150, 105, 0.12);
+  color: #047857;
+}
+
+html[data-theme="light"] .mc-badge-locked {
+  background: rgba(217, 119, 6, 0.12);
+  color: #b45309;
+}
+
+html[data-theme="light"] .mc-badge-warn {
+  background: rgba(234, 88, 12, 0.12);
+  color: #c2410c;
+}
+
+html[data-theme="light"] .mc-badge-muted {
+  background: rgba(100, 116, 139, 0.12);
+  color: #475569;
+}
+
+html[data-theme="light"] .mc-scope-card,
+html[data-theme="light"] .mc-empty-card {
+  background: #f8fafc;
+  border-color: rgba(15, 23, 42, 0.1);
+}
+
+html[data-theme="light"] .memory-receipt-capsule {
+  background: #eff6ff;
+  border-color: rgba(37, 99, 235, 0.25);
+  color: #1e293b;
+}
+
+html[data-theme="light"] .memory-receipt-prefix,
+html[data-theme="light"] .memory-receipt-tier {
+  color: #1d4ed8;
+}
+
+html[data-theme="light"] .memory-receipt-title {
+  color: #0f172a;
+}
+
+html[data-theme="light"] .memory-receipt-btn {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.16);
+  color: #1e293b;
+}
+
+html[data-theme="light"] .memory-receipt-btn.is-danger {
+  color: #b91c1c;
+  border-color: rgba(220, 38, 38, 0.3);
+}

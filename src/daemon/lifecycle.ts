@@ -1185,6 +1185,37 @@ export async function startup(): Promise<DaemonContext> {
     // the snapshot mirror. The WS-reconnect hook below keeps it fresh.
     void (async () => {
       try {
+        const [{ getAuthenticatedCapabilityOwner, onAuthenticatedCapabilityOwnerReady }, { triggerAuthenticatedAccountMemorySyncAndImport }] = await Promise.all([
+          import('../capability/capability-authorization.js'),
+          import('./important-memory-sync.js'),
+        ]);
+        onAuthenticatedCapabilityOwnerReady((ownerId, authServerId) => {
+          if (authServerId !== serverId) return;
+          void triggerAuthenticatedAccountMemorySyncAndImport({
+            workerUrl: workerUrl!,
+            serverId,
+            token,
+            userId: ownerId,
+          });
+        });
+        const ownerUserId = getAuthenticatedCapabilityOwner(serverId)?.trim();
+        if (ownerUserId) {
+          await triggerAuthenticatedAccountMemorySyncAndImport({
+            workerUrl: workerUrl!,
+            serverId,
+            token,
+            userId: ownerUserId,
+          });
+        } else {
+          const { scheduleImportantMemoryBackgroundSync } = await import('./important-memory-sync.js');
+          scheduleImportantMemoryBackgroundSync(500);
+        }
+      } catch (err) {
+        logger.debug({ err, serverId }, 'important-memory startup hook registration skipped');
+      }
+    })();
+    void (async () => {
+      try {
         const {
           refreshSupervisorDefaultsCache,
           startSupervisorDefaultsCacheRefresh,
@@ -1593,6 +1624,27 @@ export async function startup(): Promise<DaemonContext> {
         void drainPendingCollabOnReconnect(serverLink ?? null);
         void drainPendingQuickCollabMessages();
         void getActiveChannelPluginManager()?.sync();
+        void (async () => {
+          try {
+            const [{ getAuthenticatedCapabilityOwner }, { scheduleImportantMemoryBackgroundSync, triggerAuthenticatedAccountMemorySyncAndImport }] = await Promise.all([
+              import('../capability/capability-authorization.js'),
+              import('./important-memory-sync.js'),
+            ]);
+            const ownerUserId = getAuthenticatedCapabilityOwner(serverId)?.trim();
+            if (ownerUserId && workerUrl && token) {
+              void triggerAuthenticatedAccountMemorySyncAndImport({
+                workerUrl,
+                serverId,
+                token,
+                userId: ownerUserId,
+              });
+            } else {
+              scheduleImportantMemoryBackgroundSync(500);
+            }
+          } catch {
+            // Non-fatal reconnect sync.
+          }
+        })();
         // Re-sync all sub-sessions (including idle ones) so server DB and
         // frontend stay in sync. The previous `state === 'running'` filter
         // left idle sub-sessions with `state: 'unknown'` in the web sidebar

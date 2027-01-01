@@ -504,6 +504,8 @@ import {
 import type { ClientUserMeResponse } from '@shared/enterprise-contract.js';
 import { CronManager } from './pages/CronManager.js';
 import { SharedContextManagementPanel } from './components/SharedContextManagementPanel.js';
+import { MemoryCenterPanel } from './components/memory-center/MemoryCenterPanel.js';
+import { clearMemoryCenterState, closeMemoryCenterPanel, openMemoryCenterPanel } from './components/memory-center/memory-center-store.js';
 import { ControlledNodesPanel } from './components/ControlledNodesPanel.js';
 import { ControlledNodeQuickMenu } from './components/ControlledNodeQuickMenu.js';
 import type { MachineTerminalTab } from './components/MachineTerminalPanel.js';
@@ -607,7 +609,7 @@ import {
   getSubSessionAccentColorMap,
 } from './subsession-accent-colors.js';
 import { hasPinnedPanelServerProvenance, type PanelRenderContext } from './components/PinnedPanelRegistry.js';
-import { canSharedActorControlSession, isShareGrantActive, isShareScopedState, shareTargetKey, type ShareDialogTarget, type ShareGrantSummary, type ShareRole, type SharedStateSummary, type ShareTarget } from './tab-sharing-ui.js';
+import { canSharedActorControlSession, isMultiUserSharedSession, isShareGrantActive, isShareScopedState, shareTargetKey, type ShareDialogTarget, type ShareGrantSummary, type ShareRole, type SharedStateSummary, type ShareTarget } from './tab-sharing-ui.js';
 import {
   clearSharedTabRestoreMarker,
   findRememberedSharedEntry,
@@ -12103,6 +12105,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setDiscussionInitialId(null);
     setShowSharedContextManagement(false);
     setSharedContextManagementProps({});
+    clearMemoryCenterState();
     setShowSharedContextDiagnostics(false);
     setSharedContextDiagnosticsProps({});
     setShowDesktopFileBrowser(false);
@@ -29355,6 +29358,23 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 </button>
               )}
               <button
+                type="button"
+                class="btn"
+                data-testid="desktop-memory-center-btn"
+                style={{ background: 'var(--light-bg-muted, #334155)', color: 'var(--light-text, #e2e8f0)', fontSize: 12 }}
+                onClick={() => openMemoryCenterPanel({
+                  tab: 'important',
+                  projectKey: activeSessionInfo?.contextNamespace?.projectId || activeSessionInfo?.project || null,
+                  canonicalProjectKey: activeSessionInfo?.contextNamespace?.projectId || null,
+                  sessionName: activeSessionInfo?.name ?? null,
+                  serverId: selectedServerId ?? null,
+                  accountUserId: selectedServerAccountUserId ?? auth?.userId ?? null,
+                  sharedSession: isMultiUserSharedSession(activeSessionInfo),
+                })}
+              >
+                {trans('memoryCenter.entryLabel')}
+              </button>
+              <button
                 class="btn"
                 style={{ background: 'var(--light-bg-muted, #334155)', color: 'var(--light-text, #e2e8f0)', fontSize: 12 }}
                 onClick={() => {
@@ -30995,6 +31015,26 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 )}
                 {selectedServerId && (
                   <button
+                    type="button"
+                    class="mobile-sidebar-hdr-btn"
+                    data-testid="mobile-memory-center-btn"
+                    onClick={() => {
+                      openMemoryCenterPanel({
+                        tab: 'important',
+                        projectKey: activeSessionInfo?.contextNamespace?.projectId || activeSessionInfo?.project || null,
+                        canonicalProjectKey: activeSessionInfo?.contextNamespace?.projectId || null,
+                        sessionName: activeSessionInfo?.name ?? null,
+                        serverId: selectedServerId ?? null,
+                        accountUserId: selectedServerAccountUserId ?? auth?.userId ?? null,
+                        sharedSession: isMultiUserSharedSession(activeSessionInfo),
+                      });
+                      closeSidebar();
+                    }}
+                    title={trans('memoryCenter.title')}
+                  >{trans('memoryCenter.shortBtn')}</button>
+                )}
+                {selectedServerId && (
+                  <button
                     class="mobile-sidebar-hdr-btn"
                     onClick={() => {
                       setSharedContextManagementProps((prev) => ({ ...prev, serverId: selectedServerId }));
@@ -31680,6 +31720,38 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           />
         </FloatingPanel>
       )}
+      <MemoryCenterPanel
+        onOpenIdentityEditor={() => {
+          closeMemoryCenterPanel();
+          const target = activeSessionInfo ?? sessions[0] ?? null;
+          if (target) {
+            setSettingsTarget({
+              sessionName: target.name,
+              sessionInstanceId: target.sessionInstanceId,
+              runtimeEpoch: target.runtimeEpoch,
+              activeModel: target.activeModel,
+              requestedModel: target.requestedModel,
+              modelDisplay: target.modelDisplay,
+              providerId: target.providerId,
+              label: target.label || '',
+              description: target.description || '',
+              cwd: target.projectDir || '',
+              type: target.agentType || '',
+              parentSession: null,
+              transportConfig: target.transportConfig ?? null,
+              supervisionMode: target.supervisionMode ?? null,
+              canControlAutomaticSupervision: canSharedActorControlSession(target.sharedState) && canSessionRoleOwnAutomaticSupervision(target.role),
+            });
+          } else {
+            setShowSettingsPage(true);
+          }
+        }}
+        onOpenLegacyHistory={() => {
+          closeMemoryCenterPanel();
+          setSharedContextManagementProps((prev) => ({ ...prev, serverId: selectedServerId }));
+          setShowSharedContextManagement(true);
+        }}
+      />
       {showControlledNodes && !mobileRemoteSurfaceActive && (
         <FloatingPanel
           id="controlled-nodes"
@@ -32682,6 +32754,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           ? buildPaneSessionKey(selectedServerId, settingsTarget.sessionName, activeAggregateRelayUrl)
           : null;
           const orgKeys = settingsOrgProjectKeys(settingsTarget, sessions, subSessions);
+          const settingsParentInfo = settingsTarget.parentSession
+            ? sessions.find((s) => s.name === settingsTarget.parentSession)
+            : undefined;
+          const settingsSessionInfo = settingsTarget.subId
+            ? subSessions.find((s) => s.id === settingsTarget.subId)
+            : sessions.find((s) => s.name === settingsTarget.sessionName);
+          const settingsSharedSession = isMultiUserSharedSession(
+            settingsSessionInfo,
+            settingsParentInfo,
+          );
         return (
         <SessionSettingsDialog
           surface={settingsTarget.openIntent?.surface === 'supervision' ? 'supervision' : 'session'}
@@ -32705,6 +32787,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           projectKey={settingsIdentityProjectKey(settingsTarget, sessions, subSessions)}
           orgProjectKey={orgKeys.projectKey}
           orgCanonicalProjectKey={orgKeys.canonicalProjectKey}
+          accountUserId={selectedServerAccountUserId ?? auth?.userId ?? null}
+          sharedSession={settingsSharedSession}
           peerAuditSessions={peerAuditSettingsSessions}
           poolSessionDialogOpen={poolAddTarget != null}
           onAddPoolSession={canCreateSubSession ? (pool) => {

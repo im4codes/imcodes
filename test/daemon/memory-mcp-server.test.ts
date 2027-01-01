@@ -25,7 +25,8 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { MEMORY_MCP_ENV_KEYS, buildMemoryMcpServerEnv } from '../../shared/memory-mcp-env.js';
-import { MEMORY_MCP_TOOL_NAME_LIST, MEMORY_MCP_TOOL_NAMES } from '../../shared/memory-mcp-contracts.js';
+import { IMPORTANT_MEMORY_MCP_TOOL } from '../../shared/important-memory.js';
+import { MEMORY_MCP_TOOL_NAME_LIST, MEMORY_MCP_TOOL_NAMES, RETIRED_MEMORY_MCP_TOOL_NAMES } from '../../shared/memory-mcp-contracts.js';
 import { DELIVERABLE_MCP_TOOL_NAME_LIST } from '../../shared/deliverables.js';
 import { RECENT_TOPIC_MCP_TOOL_NAME_LIST } from '../../shared/recent-topics.js';
 import { WORK_REPORT_MCP_TOOL_NAME_LIST } from '../../shared/work-reports.js';
@@ -660,9 +661,11 @@ describe('memory MCP stdio server', () => {
       }
       const listed = { tools: [...collected.values()] };
       const listedNames = listed.tools.map((tool) => tool.name);
+      const retiredMemorySet = new Set<string>(RETIRED_MEMORY_MCP_TOOL_NAMES);
       const expectedFullNames = new Set([
         MCP_TOOL_DISCOVERY_NAME,
-        ...MEMORY_MCP_TOOL_NAME_LIST,
+        ...MEMORY_MCP_TOOL_NAME_LIST.filter((name) => !retiredMemorySet.has(name)),
+        IMPORTANT_MEMORY_MCP_TOOL,
         ...Object.values(ALIAS_MCP_TOOLS),
         ...Object.values(MESSAGE_PIN_MCP_TOOLS),
         ...DELIVERABLE_MCP_TOOL_NAME_LIST,
@@ -678,8 +681,14 @@ describe('memory MCP stdio server', () => {
       ]);
       expect(new Set(listedNames)).toEqual(expectedFullNames);
       expect(listedNames).toContain(MCP_TOOL_DISCOVERY_NAME);
-      // Memory tools plus the full alias CRUD tool set share the same server surface.
-      expect(listedNames).toEqual(expect.arrayContaining([...MEMORY_MCP_TOOL_NAME_LIST]));
+      expect(listedNames).toContain(IMPORTANT_MEMORY_MCP_TOOL);
+      for (const retiredName of RETIRED_MEMORY_MCP_TOOL_NAMES) {
+        expect(listedNames).not.toContain(retiredName);
+      }
+      // Active memory tools plus the full alias CRUD tool set share the same server surface.
+      expect(listedNames).toEqual(
+        expect.arrayContaining(MEMORY_MCP_TOOL_NAME_LIST.filter((name) => !retiredMemorySet.has(name))),
+      );
       expect(listedNames).toEqual(expect.arrayContaining([
         ALIAS_MCP_TOOLS.RESOLVE,
         ALIAS_MCP_TOOLS.LIST,

@@ -283,6 +283,12 @@ import {
   LIVE_CONTROL_VOICE_SUMMARY_TIMELINE_EVENT,
   hasRenderableVoiceSummaryPayload,
 } from '@shared/live-control-voice-summary.js';
+import {
+  IMPORTANT_MEMORY_RECEIPT_TIMELINE_EVENT,
+  hasRenderableImportantMemoryReceiptPayload,
+} from '@shared/important-memory.js';
+import { isMultiUserSharedSession, type SharedStateSummary } from '../tab-sharing-ui.js';
+import { MemoryReceiptCapsule } from './memory-center/MemoryReceiptCapsule.js';
 import { AdvisoryCouncilDriftAlertPill } from './AdvisoryCouncilDriftAlertPill.js';
 import { LiveChatVoiceTrigger } from './LiveChatVoiceTrigger.js';
 import { LiveVoiceSummaryCard } from './LiveVoiceSummaryCard.js';
@@ -431,13 +437,17 @@ interface Props {
   sessionId?: string | null;
   /** Explicit incognito flag from the owning session/sub-session model. */
   incognito?: boolean;
+  /** True when the session is shared so memory receipts/panel never read user-private rows. */
+  sharedSession?: boolean;
   /** Session labels used by task-pair status rows when the event omits one. */
   sessions?: readonly {
     name: string;
     label?: string | null;
     project?: string | null;
     projectName?: string | null;
-    contextNamespace?: { projectId?: string | null } | null;
+    contextNamespace?: { projectId?: string | null; scope?: string | null } | null;
+    sharedState?: SharedStateSummary | null;
+    parentSession?: string | null;
     activeModel?: string | null;
     requestedModel?: string | null;
     effort?: string | null;
@@ -1360,6 +1370,7 @@ function isVisibleChatTimelineEvent(event: TimelineEvent, showToolCalls: boolean
     (event.type !== QUICK_COLLAB_ADD_APPROVAL_TIMELINE_EVENT || hasRenderableQuickCollabAddApprovalPayload(event.payload)) &&
     (event.type !== ADVISORY_COUNCIL_DRIFT_TIMELINE_EVENT || hasRenderableDriftAlertPayload(event.payload)) &&
     (event.type !== LIVE_CONTROL_VOICE_SUMMARY_TIMELINE_EVENT || hasRenderableVoiceSummaryPayload(event.payload)) &&
+    (event.type !== IMPORTANT_MEMORY_RECEIPT_TIMELINE_EVENT || hasRenderableImportantMemoryReceiptPayload(event.payload)) &&
     (showToolCalls || !TOOL_LIKE_EVENT_TYPES.has(event.type) || isAskQuestionToolCallEvent(event))
   );
 }
@@ -4589,7 +4600,7 @@ interface DockedPendingAskEntry {
   toolUseIdOverride?: string;
 }
 
-function ChatViewImpl({ events: eventsProp, loading, refreshing = false, historyStatus, loadingOlder, hasOlderHistory = true, historyGap, onLoadOlder, sessionState, sessionId, incognito, sessions, onScrollBottomFn, preview, visible = true, preserveScrollOnReveal = false, onPreviewFile, onRevealDirectory, onCloudDocClick, onRemoteDesktopClick, onCollabJump, ws, onInsertPath, workdir, onViewRepo, serverId, externalRelayOrigin: externalRelayOriginProp, onOpenQuickCollabManager, onOpenLocalWebPreview, readOnlyFiles = false, scopeFilesToSession = false, canManageFileShares = true, scopeTaskPairs = false, taskPairPanelVisitKey, onQuote, onResendFailed, onStarterPrompt, starterDisabled = false, onForceSync, onLoadMessageContext, loadedTimelineRanges, messagePinsEnabled = false, deliverablesEnabled: deliverablesEnabledProp, hideFilePanel = false, hideTaskPairPanel = false, pendingCollapseOverlay, onPendingCollapseConsumed, onAskAnswer, agentType }: Props) {
+function ChatViewImpl({ events: eventsProp, loading, refreshing = false, historyStatus, loadingOlder, hasOlderHistory = true, historyGap, onLoadOlder, sessionState, sessionId, incognito, sharedSession: sharedSessionProp, sessions, onScrollBottomFn, preview, visible = true, preserveScrollOnReveal = false, onPreviewFile, onRevealDirectory, onCloudDocClick, onRemoteDesktopClick, onCollabJump, ws, onInsertPath, workdir, onViewRepo, serverId, externalRelayOrigin: externalRelayOriginProp, onOpenQuickCollabManager, onOpenLocalWebPreview, readOnlyFiles = false, scopeFilesToSession = false, canManageFileShares = true, scopeTaskPairs = false, taskPairPanelVisitKey, onQuote, onResendFailed, onStarterPrompt, starterDisabled = false, onForceSync, onLoadMessageContext, loadedTimelineRanges, messagePinsEnabled = false, deliverablesEnabled: deliverablesEnabledProp, hideFilePanel = false, hideTaskPairPanel = false, pendingCollapseOverlay, onPendingCollapseConsumed, onAskAnswer, agentType }: Props) {
   const normalizedPropRelayOrigin = externalRelayOriginProp !== undefined
     ? (externalRelayOriginProp ? normalizeRelayOrigin(externalRelayOriginProp) : null)
     : undefined;
@@ -4598,6 +4609,14 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     ? normalizedPropRelayOrigin
     : (matchedWs?.getExternalRelayOrigin?.() ? normalizeRelayOrigin(matchedWs.getExternalRelayOrigin()) : null);
   const accountTargetKey = buildTargetAccountKey(resolvedExternalRelayOrigin, serverId, sessionId);
+  const resolvedSharedSession = useMemo(() => {
+    if (sharedSessionProp) return true;
+    const current = sessions?.find((s) => s.name === sessionId);
+    const parent = current?.parentSession
+      ? sessions?.find((s) => s.name === current.parentSession)
+      : undefined;
+    return isMultiUserSharedSession(current, parent);
+  }, [sharedSessionProp, sessions, sessionId]);
   const lastMatchedAccountRef = useRef<StickyTargetAccountEntry | null>(null);
   const {
     accountUserId: resolvedAccountUserId,
@@ -10351,7 +10370,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               ) : undefined;
               const eventNode = (
                 <ChatDeliverableBookmarkContext.Provider value={eventBookmarkCtx}>
-                  <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} taskPairMergedEvents={item.taskPairMergedEvents} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onCollabJump={collabJumpHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} externalRelayOrigin={resolvedExternalRelayOrigin} accountUserId={resolvedAccountUserId ?? null} accountReady={resolvedAccountReady} onResendFailed={onResendFailed} isPendingAskQuestion={isInlineTimelineAskPending(item.event!)} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} embeddedDeliverables={canEmbedInEventBubble ? eventCapsuleNode : undefined} />
+                  <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} taskPairMergedEvents={item.taskPairMergedEvents} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onCollabJump={collabJumpHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} externalRelayOrigin={resolvedExternalRelayOrigin} accountUserId={resolvedAccountUserId ?? null} accountReady={resolvedAccountReady} sharedSession={resolvedSharedSession} onResendFailed={onResendFailed} isPendingAskQuestion={isInlineTimelineAskPending(item.event!)} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} embeddedDeliverables={canEmbedInEventBubble ? eventCapsuleNode : undefined} />
                 </ChatDeliverableBookmarkContext.Provider>
               );
               if (!canEmbedInEventBubble && eventCapsuleNode) {
@@ -10364,7 +10383,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               }
               return (
                 <ChatDeliverableBookmarkContext.Provider key={item.key} value={eventBookmarkCtx}>
-                  <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} taskPairMergedEvents={item.taskPairMergedEvents} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onCollabJump={collabJumpHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} externalRelayOrigin={resolvedExternalRelayOrigin} accountUserId={resolvedAccountUserId ?? null} accountReady={resolvedAccountReady} onResendFailed={onResendFailed} isPendingAskQuestion={isInlineTimelineAskPending(item.event!)} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} embeddedDeliverables={canEmbedInEventBubble ? eventCapsuleNode : undefined} />
+                  <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} taskPairMergedEvents={item.taskPairMergedEvents} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onCollabJump={collabJumpHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} externalRelayOrigin={resolvedExternalRelayOrigin} accountUserId={resolvedAccountUserId ?? null} accountReady={resolvedAccountReady} sharedSession={resolvedSharedSession} onResendFailed={onResendFailed} isPendingAskQuestion={isInlineTimelineAskPending(item.event!)} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} embeddedDeliverables={canEmbedInEventBubble ? eventCapsuleNode : undefined} />
                 </ChatDeliverableBookmarkContext.Provider>
               );
             }
@@ -10396,7 +10415,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
             return (
               <div key={item.key} class="chat-linked-event-group">
                 <ChatDeliverableBookmarkContext.Provider value={linkedBookmarkCtx}>
-                  <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onCollabJump={collabJumpHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} externalRelayOrigin={resolvedExternalRelayOrigin} accountUserId={resolvedAccountUserId ?? null} accountReady={resolvedAccountReady} onResendFailed={onResendFailed} isPendingAskQuestion={isInlineTimelineAskPending(item.event!)} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} embeddedDeliverables={canEmbedInLinkedBubble ? linkedCapsuleNode : undefined} />
+                  <ChatEvent event={item.event!} visible={visible} sessionName={sessionId ?? undefined} sessions={sessions} onPathClick={pathClickHandler} onCloudDocClick={cloudDocClickHandler} onRemoteDesktopClick={remoteDesktopClickHandler} onRemoteDesktopQuote={remoteDesktopQuoteHandler} onCollabJump={collabJumpHandler} onUrlClick={urlClickHandler} onFileChangeOpen={fileChangeOpenHandler} onDownload={downloadHandler} onHtmlPreview={htmlPreviewHandler} onImagePreview={imagePreviewHandler} onOpenLocalWebPreview={onOpenLocalWebPreview} serverId={serverId} externalRelayOrigin={resolvedExternalRelayOrigin} accountUserId={resolvedAccountUserId ?? null} accountReady={resolvedAccountReady} sharedSession={resolvedSharedSession} onResendFailed={onResendFailed} isPendingAskQuestion={isInlineTimelineAskPending(item.event!)} answeredText={askAnswerMap.get(item.event!.eventId)} onAskAnswer={handleTimelineAskAnswer} embeddedDeliverables={canEmbedInLinkedBubble ? linkedCapsuleNode : undefined} />
                 </ChatDeliverableBookmarkContext.Provider>
                 {linkedEventRows()}
               </div>
@@ -12188,6 +12207,7 @@ const ChatEvent = memo(function ChatEvent({
   externalRelayOrigin,
   accountUserId,
   accountReady = true,
+  sharedSession = false,
   onResendFailed,
   showTime,
   isPendingAskQuestion,
@@ -12215,6 +12235,7 @@ const ChatEvent = memo(function ChatEvent({
   externalRelayOrigin?: string | null;
   accountUserId?: string | null;
   accountReady?: boolean;
+  sharedSession?: boolean;
   onResendFailed?: (commandId: string, text: string) => void;
   showTime?: boolean;
   isPendingAskQuestion?: boolean;
@@ -13000,6 +13021,18 @@ const ChatEvent = memo(function ChatEvent({
         <LiveVoiceSummaryCard
           payload={event.payload}
           ts={event.ts}
+        />
+      );
+    }
+
+    case IMPORTANT_MEMORY_RECEIPT_TIMELINE_EVENT: {
+      if (!hasRenderableImportantMemoryReceiptPayload(event.payload)) return null;
+      return (
+        <MemoryReceiptCapsule
+          payload={event.payload}
+          serverId={serverId}
+          accountUserId={accountUserId ?? null}
+          sharedSession={sharedSession}
         />
       );
     }

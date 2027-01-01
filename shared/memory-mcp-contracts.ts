@@ -383,6 +383,12 @@ export type RetiredSupervisionMcpToolName = typeof RETIRED_SUPERVISION_MCP_TOOL_
 export const RETIRED_SUPERVISION_MCP_TOOL_SET: ReadonlySet<string> = new Set(RETIRED_SUPERVISION_MCP_TOOL_NAMES);
 export const RETIRED_SUPERVISION_MCP_MESSAGE = SUPERVISION_MCP_RETIRED_MESSAGE;
 
+export const RETIRED_MEMORY_MCP_TOOL_NAMES = Object.freeze([
+  MEMORY_MCP_TOOL_NAMES.SAVE_OBSERVATION,
+  MEMORY_MCP_TOOL_NAMES.SAVE_PREFERENCE,
+] as const);
+export const RETIRED_MEMORY_MCP_TOOL_SET: ReadonlySet<string> = new Set(RETIRED_MEMORY_MCP_TOOL_NAMES);
+
 export const SUPERVISION_INTEGRATION_PREFLIGHT_REQUIRED_FIELDS = [
   'assignmentId', 'revision', 'auditAttemptId', 'auditRevision', 'verdict',
   'integrationOwner', 'pushRemoteRef',

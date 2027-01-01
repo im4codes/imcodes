@@ -233,6 +233,8 @@ export interface ProviderContextPayload {
    */
   systemText?: string;
   messagePreamble?: string;
+  /** Highest `<memory-delta>` sequence number included in this payload; ack only after provider accept. */
+  pendingMemoryDeltaUpToSeq?: number;
   attachments?: TransportAttachment[];
   startupMemory?: TransportMemoryRecallArtifact;
   memoryRecall?: TransportMemoryRecallArtifact;

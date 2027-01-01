@@ -54,6 +54,7 @@ import {
   ORG_UNIT_BINDINGS_API_PATH,
 } from './org-units.js';
 import { ORG_DISPATCH_API_PATH } from './org-dispatches.js';
+import { IMPORTANT_MEMORY_API_PATH } from './important-memory.js';
 
 export const DAEMON_TOKEN_ROUTE_NOT_ALLOWED = 'daemon_token_route_not_allowed';
 export type DaemonHttpMethod = 'GET' | 'HEAD' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
@@ -100,6 +101,12 @@ export const DAEMON_TOKEN_ROUTES: readonly DaemonTokenRoute[] = [
   full('POST', ORG_DISPATCH_API_PATH),
   full('POST', `${ORG_DISPATCH_API_PATH}/:dispatchId/delivered`),
   full('PATCH', `${ORG_DISPATCH_API_PATH}/:dispatchId`),
+  full('GET', IMPORTANT_MEMORY_API_PATH),
+  full('POST', IMPORTANT_MEMORY_API_PATH),
+  full('PATCH', `${IMPORTANT_MEMORY_API_PATH}/:id`),
+  full('DELETE', `${IMPORTANT_MEMORY_API_PATH}/:id`),
+  full('POST', `${IMPORTANT_MEMORY_API_PATH}/:id/restore`),
+  full('POST', `${IMPORTANT_MEMORY_API_PATH}/import-legacy`),
   full('GET', MESSAGE_PINS_API_PATH),
   full('GET', `${MESSAGE_PINS_API_PATH}/:id`),
   full('POST', MESSAGE_PINS_API_PATH),

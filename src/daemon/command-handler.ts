@@ -366,6 +366,8 @@ import { persistExplicitSessionIdentity } from './session-identity-resolver.js';
 import { SESSION_IDENTITY_WS } from '../../shared/session-identity-ws.js';
 import { ORG_UNIT_WS } from '../../shared/org-units.js';
 import { handleOrgUnitsPush } from './org-units-sync.js';
+import { IMPORTANT_MEMORY_WS_MSG } from '../../shared/important-memory.js';
+import { handleImportantMemoryInvalidated } from './important-memory-sync.js';
 import {
   handleSessionIdentityLocalRequest,
   handleSessionIdentityMigrateResponse,
@@ -3430,6 +3432,9 @@ function dispatchWebCommand(cmd: Record<string, unknown>, serverLink: ServerLink
       break;
     case ORG_UNIT_WS.PUSH:
       void handleOrgUnitsPush(cmd);
+      break;
+    case IMPORTANT_MEMORY_WS_MSG:
+      handleImportantMemoryInvalidated(cmd as unknown as Record<string, unknown>);
       break;
     case 'shared_context.acl_invalidated': {
       void handleSharedContextAclInvalidated(cmd);

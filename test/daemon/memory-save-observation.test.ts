@@ -1,9 +1,20 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { MEMORY_MCP_TOOL_NAMES } from '../../shared/memory-mcp-contracts.js';
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
-import { createMemoryMcpServer } from '../../src/daemon/memory-mcp-server.js';
+import { createMemoryMcpToolHandlers } from '../../src/daemon/memory-mcp-tools.js';
+
+// save_observation is retired from the public MCP catalog in favor of memory_manage,
+// but its internal compat handler stays covered directly here.
+function createLegacySaveObsCompatClient(caller: McpRuntimeCaller, deps: Record<string, unknown> = {}) {
+  const handlers = createMemoryMcpToolHandlers(caller, deps as any);
+  return {
+    async callTool(req: { name: string; arguments: Record<string, unknown> }) {
+      const result = await handlers[req.name as keyof typeof handlers](req.arguments);
+      return { content: [{ type: 'text', text: JSON.stringify(result) }] };
+    },
+    async close() {},
+  };
+}
 import type { McpRuntimeCaller } from '../../src/daemon/memory-mcp-caller.js';
 import { cleanupIsolatedSharedContextDb, createIsolatedSharedContextDb } from '../util/shared-context-db.js';
 import {
@@ -61,13 +72,9 @@ describe('save_observation atomic replacesRef and active state', () => {
       return { status: 'error', error: 'Database write failed simulated' };
     });
 
-    const server = createMemoryMcpServer(caller, {
+    const client = createLegacySaveObsCompatClient(caller, {
       saveObservation: failingSaveObs as any,
-    }, {}, {}, { toolCatalogMode: 'static_full' });
-
-    const client = new Client({ name: 'test-client', version: '1.0.0' }, {});
-    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    await Promise.all([client.connect(clientTransport), server.connect(serverTransport)]);
+    });
 
     const callResult = await client.callTool({
       name: MEMORY_MCP_TOOL_NAMES.SAVE_OBSERVATION,
@@ -105,11 +112,7 @@ describe('save_observation atomic replacesRef and active state', () => {
 
     const shortRef = registerMemoryShortRef({ kind: 'observation', id: existingObs.id, namespace });
 
-    const server = createMemoryMcpServer(caller, {}, {}, {}, { toolCatalogMode: 'static_full' });
-
-    const client = new Client({ name: 'test-client', version: '1.0.0' }, {});
-    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    await Promise.all([client.connect(clientTransport), server.connect(serverTransport)]);
+    const client = createLegacySaveObsCompatClient(caller, {});
 
     const callResult = await client.callTool({
       name: MEMORY_MCP_TOOL_NAMES.SAVE_OBSERVATION,
@@ -136,11 +139,7 @@ describe('save_observation atomic replacesRef and active state', () => {
   });
 
   it('prevents self-deletion on idempotent retry with replacesRef pointing to itself', async () => {
-    const server = createMemoryMcpServer(caller, {}, {}, {}, { toolCatalogMode: 'static_full' });
-
-    const client = new Client({ name: 'test-client', version: '1.0.0' }, {});
-    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    await Promise.all([client.connect(clientTransport), server.connect(serverTransport)]);
+    const client = createLegacySaveObsCompatClient(caller, {});
 
     // 1. First save
     const firstCall = await client.callTool({
@@ -178,13 +177,9 @@ describe('save_observation atomic replacesRef and active state', () => {
 
   it('rejects unknown replacesRef before invoking saveObservation writer', async () => {
     const mockWriter = vi.fn();
-    const server = createMemoryMcpServer(caller, {
+    const client = createLegacySaveObsCompatClient(caller, {
       saveObservation: mockWriter as any,
-    }, {}, {}, { toolCatalogMode: 'static_full' });
-
-    const client = new Client({ name: 'test-client', version: '1.0.0' }, {});
-    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    await Promise.all([client.connect(clientTransport), server.connect(serverTransport)]);
+    });
 
     const callResult = await client.callTool({
       name: MEMORY_MCP_TOOL_NAMES.SAVE_OBSERVATION,
@@ -208,13 +203,9 @@ describe('save_observation atomic replacesRef and active state', () => {
     const shortRef = registerMemoryShortRef({ kind: 'observation', id: 'obs-foreign-1', namespace: otherNamespace });
 
     const mockWriter = vi.fn();
-    const server = createMemoryMcpServer(caller, {
+    const client = createLegacySaveObsCompatClient(caller, {
       saveObservation: mockWriter as any,
-    }, {}, {}, { toolCatalogMode: 'static_full' });
-
-    const client = new Client({ name: 'test-client', version: '1.0.0' }, {});
-    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    await Promise.all([client.connect(clientTransport), server.connect(serverTransport)]);
+    });
 
     const callResult = await client.callTool({
       name: MEMORY_MCP_TOOL_NAMES.SAVE_OBSERVATION,
@@ -257,10 +248,7 @@ describe('save_observation atomic replacesRef and active state', () => {
     });
 
     try {
-      const server = createMemoryMcpServer(caller, {}, {}, {}, { toolCatalogMode: 'static_full' });
-      const client = new Client({ name: 'test-client', version: '1.0.0' }, {});
-      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-      await Promise.all([client.connect(clientTransport), server.connect(serverTransport)]);
+      const client = createLegacySaveObsCompatClient(caller, {});
 
       const callResult = await client.callTool({
         name: MEMORY_MCP_TOOL_NAMES.SAVE_OBSERVATION,
@@ -310,10 +298,7 @@ describe('save_observation atomic replacesRef and active state', () => {
     });
 
     try {
-      const server = createMemoryMcpServer(caller, {}, {}, {}, { toolCatalogMode: 'static_full' });
-      const client = new Client({ name: 'test-client', version: '1.0.0' }, {});
-      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-      await Promise.all([client.connect(clientTransport), server.connect(serverTransport)]);
+      const client = createLegacySaveObsCompatClient(caller, {});
 
       const callResult = await client.callTool({
         name: MEMORY_MCP_TOOL_NAMES.SAVE_OBSERVATION,
@@ -350,10 +335,7 @@ describe('save_observation atomic replacesRef and active state', () => {
     });
     const shortRef = registerMemoryShortRef({ kind: 'projection', id: oldProj.id, namespace });
 
-    const server = createMemoryMcpServer(caller, {}, {}, {}, { toolCatalogMode: 'static_full' });
-    const client = new Client({ name: 'test-client', version: '1.0.0' }, {});
-    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    await Promise.all([client.connect(clientTransport), server.connect(serverTransport)]);
+    const client = createLegacySaveObsCompatClient(caller, {});
 
     const callResult = await client.callTool({
       name: MEMORY_MCP_TOOL_NAMES.SAVE_OBSERVATION,
@@ -400,10 +382,7 @@ describe('save_observation atomic replacesRef and active state', () => {
     });
 
     try {
-      const server = createMemoryMcpServer(caller, {}, {}, {}, { toolCatalogMode: 'static_full' });
-      const client = new Client({ name: 'test-client', version: '1.0.0' }, {});
-      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-      await Promise.all([client.connect(clientTransport), server.connect(serverTransport)]);
+      const client = createLegacySaveObsCompatClient(caller, {});
 
       const callResult = await client.callTool({
         name: MEMORY_MCP_TOOL_NAMES.SAVE_OBSERVATION,
@@ -424,10 +403,7 @@ describe('save_observation atomic replacesRef and active state', () => {
   });
 
   it('self-replacement idempotent retry when activation rejects preserves active state and startup visibility', async () => {
-    const server = createMemoryMcpServer(caller, {}, {}, {}, { toolCatalogMode: 'static_full' });
-    const client = new Client({ name: 'test-client', version: '1.0.0' }, {});
-    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    await Promise.all([client.connect(clientTransport), server.connect(serverTransport)]);
+    const client = createLegacySaveObsCompatClient(caller, {});
 
     // 1. Initial save: succeeds and becomes active
     const save1 = await client.callTool({
@@ -502,10 +478,7 @@ describe('save_observation atomic replacesRef and active state', () => {
   });
 
   it('two different IDs: existing active observation is NOT retired when activation of new observation rejects', async () => {
-    const server = createMemoryMcpServer(caller, {}, {}, {}, { toolCatalogMode: 'static_full' });
-    const client = new Client({ name: 'test-client', version: '1.0.0' }, {});
-    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    await Promise.all([client.connect(clientTransport), server.connect(serverTransport)]);
+    const client = createLegacySaveObsCompatClient(caller, {});
 
     // 1. Save old observation: active
     const saveOld = await client.callTool({
@@ -584,10 +557,7 @@ describe('save_observation atomic replacesRef and active state', () => {
     });
     const projShortRef = registerMemoryShortRef({ kind: 'projection', id: oldProj.id, namespace });
 
-    const server = createMemoryMcpServer(caller, {}, {}, {}, { toolCatalogMode: 'static_full' });
-    const client = new Client({ name: 'test-client', version: '1.0.0' }, {});
-    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    await Promise.all([client.connect(clientTransport), server.connect(serverTransport)]);
+    const client = createLegacySaveObsCompatClient(caller, {});
 
     // Mock activation failure
     const clientInstance = getContextStoreClient();

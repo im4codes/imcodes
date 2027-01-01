@@ -39,6 +39,7 @@ import {
   type P2pMcpToolName,
 } from '../../shared/p2p-mcp-tools.js';
 import { TASK_PAIR_ENGINE_HOOK_PATH, TASK_PAIR_LEGACY_TOOL_HOOK_PATH } from '../../shared/task-pair.js';
+import { IMPORTANT_MEMORY_MUTATION_HOOK_PATH, handleImportantMemoryMutationNotice, type ImportantMemoryMutationHookPayload } from './important-memory-sync.js';
 import {
   MEMORY_MCP_TOOL_NAMES,
   RETIRED_SUPERVISION_MCP_MESSAGE,
@@ -3182,6 +3183,41 @@ export async function startHookServer(
           ...(typeof body.unitId === 'string' && body.unitId.trim() ? { unitId: body.unitId.trim() } : {}),
           ...(typeof body.idempotencyKey === 'string' && body.idempotencyKey.trim() ? { idempotencyKey: body.idempotencyKey.trim() } : {}),
         }));
+      }
+      return;
+    }
+
+    if (url === IMPORTANT_MEMORY_MUTATION_HOOK_PATH) {
+      const contentType = req.headers['content-type'] ?? '';
+      if (!contentType.includes('application/json')) {
+        res.writeHead(415, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'Content-Type must be application/json' }));
+        return;
+      }
+      let body: Record<string, unknown>;
+      try {
+        body = JSON.parse(await readBody(req, 128 * 1024)) as Record<string, unknown>;
+      } catch (err) {
+        const status = (err as Error).message === 'body too large' ? 413 : 400;
+        res.writeHead(status, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: status === 413 ? 'request body too large' : 'bad request' }));
+        return;
+      }
+      const senderHeader = req.headers['x-imcodes-session'];
+      const authenticatedSender = Array.isArray(senderHeader) ? senderHeader[0] : senderHeader;
+      const bodySessionName = typeof body.sessionName === 'string' ? body.sessionName.trim() : '';
+      if (bodySessionName && authenticatedSender && authenticatedSender !== bodySessionName) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'sender mismatch' }));
+        return;
+      }
+      try {
+        const result = handleImportantMemoryMutationNotice(body as ImportantMemoryMutationHookPayload);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, ...result }));
+      } catch (err) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : 'important memory hook failed' }));
       }
       return;
     }

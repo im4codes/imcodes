@@ -56,74 +56,6 @@
       }
     },
     {
-      "name": "save_observation",
-      "description": "Save durable observation across sessions (replacesRef deletes atomically).",
-      "inputSchema": {
-        "type": "object",
-        "properties": {
-          "content": {
-            "type": "string"
-          },
-          "tags": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          },
-          "turnId": {
-            "type": "string"
-          },
-          "idempotencyKey": {
-            "type": "string"
-          },
-          "replacesRef": {
-            "description": "Atomically replaced ref.",
-            "type": "string"
-          },
-          "targetScope": {
-            "description": "Default user_private.",
-            "type": "string",
-            "enum": [
-              "user_private",
-              "personal",
-              "project_shared",
-              "workspace_shared",
-              "org_shared"
-            ]
-          }
-        },
-        "required": [
-          "content"
-        ],
-        "$schema": "http://json-schema.org/draft-07/schema#"
-      },
-      "execution": {
-        "taskSupport": "forbidden"
-      }
-    },
-    {
-      "name": "save_preference",
-      "description": "Append/dedup preference to project identity; global: session_identity_set(user).",
-      "inputSchema": {
-        "type": "object",
-        "properties": {
-          "text": {
-            "type": "string"
-          },
-          "idempotencyKey": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "text"
-        ],
-        "$schema": "http://json-schema.org/draft-07/schema#"
-      },
-      "execution": {
-        "taskSupport": "forbidden"
-      }
-    },
-    {
       "name": "session_identity_refresh",
       "description": "Refresh identity online (Brain all/targets fan-out).",
       "inputSchema": {
@@ -2415,6 +2347,100 @@
       }
     },
     {
+      "name": "memory_manage",
+      "description": "3-tier memory CRUD.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "save",
+              "update",
+              "delete",
+              "restore",
+              "list",
+              "compact"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "user",
+              "org_unit",
+              "project"
+            ]
+          },
+          "scopeId": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "content": {
+            "type": "string"
+          },
+          "category": {
+            "type": "string"
+          },
+          "topicKey": {
+            "type": "string"
+          },
+          "tier": {
+            "type": "string",
+            "enum": [
+              "always",
+              "on_demand"
+            ]
+          },
+          "locked": {
+            "type": "boolean"
+          },
+          "expiresAt": {
+            "type": [
+              "number",
+              "string",
+              "null"
+            ]
+          },
+          "sourceDocId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "replacesIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "status": {
+            "type": "string"
+          },
+          "q": {
+            "type": "string"
+          },
+          "includeInherited": {
+            "type": "boolean"
+          },
+          "limit": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
       "name": "mcp_tool_search",
       "description": "Use mcp_tool_search for one exact IM.codes tool/group. All are backend-active. After list_changed refetch every tools/list page; if the target stays absent, call again with exact fallbackCall { name, arguments }.",
       "inputSchema": {
@@ -2649,74 +2675,6 @@
         },
         "required": [
           "feedback"
-        ],
-        "$schema": "http://json-schema.org/draft-07/schema#"
-      },
-      "execution": {
-        "taskSupport": "forbidden"
-      }
-    },
-    {
-      "name": "save_observation",
-      "description": "Save durable observation across sessions (replacesRef deletes atomically).",
-      "inputSchema": {
-        "type": "object",
-        "properties": {
-          "content": {
-            "type": "string"
-          },
-          "tags": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          },
-          "turnId": {
-            "type": "string"
-          },
-          "idempotencyKey": {
-            "type": "string"
-          },
-          "replacesRef": {
-            "description": "Atomically replaced ref.",
-            "type": "string"
-          },
-          "targetScope": {
-            "description": "Default user_private.",
-            "type": "string",
-            "enum": [
-              "user_private",
-              "personal",
-              "project_shared",
-              "workspace_shared",
-              "org_shared"
-            ]
-          }
-        },
-        "required": [
-          "content"
-        ],
-        "$schema": "http://json-schema.org/draft-07/schema#"
-      },
-      "execution": {
-        "taskSupport": "forbidden"
-      }
-    },
-    {
-      "name": "save_preference",
-      "description": "Append/dedup preference to project identity; global: session_identity_set(user).",
-      "inputSchema": {
-        "type": "object",
-        "properties": {
-          "text": {
-            "type": "string"
-          },
-          "idempotencyKey": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "text"
         ],
         "$schema": "http://json-schema.org/draft-07/schema#"
       },
@@ -9913,6 +9871,100 @@
         ],
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "memory_manage",
+      "description": "3-tier memory CRUD.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "save",
+              "update",
+              "delete",
+              "restore",
+              "list",
+              "compact"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "user",
+              "org_unit",
+              "project"
+            ]
+          },
+          "scopeId": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "content": {
+            "type": "string"
+          },
+          "category": {
+            "type": "string"
+          },
+          "topicKey": {
+            "type": "string"
+          },
+          "tier": {
+            "type": "string",
+            "enum": [
+              "always",
+              "on_demand"
+            ]
+          },
+          "locked": {
+            "type": "boolean"
+          },
+          "expiresAt": {
+            "type": [
+              "number",
+              "string",
+              "null"
+            ]
+          },
+          "sourceDocId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "replacesIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "status": {
+            "type": "string"
+          },
+          "q": {
+            "type": "string"
+          },
+          "includeInherited": {
+            "type": "boolean"
+          },
+          "limit": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#"
       },
       "execution": {
         "taskSupport": "forbidden"

@@ -517,6 +517,7 @@ export function registerMcpToolDiscovery(
     remoteExtensions?: RemoteMcpExtensionsClient;
     actorUserId?: string;
     resolveActorUserId?: () => string | undefined;
+    hiddenCompatTools?: ReadonlyMap<string, RegisteredTool>;
   } = {},
 ): RegisteredTool {
   const staticFullCatalog = options.catalogMode === MCP_TOOL_CATALOG_MODES.STATIC_FULL;
@@ -1470,7 +1471,9 @@ export function registerMcpToolDiscovery(
       const toolName = request.params.name;
       await verifyPublishedRemoteActorAndAcl();
       const registeredMap = registeredToolsRecord();
-      const tool = registeredMap?.[toolName] ?? (toolName === MCP_TOOL_DISCOVERY_NAME ? discoveryTool : tools.get(toolName));
+      const tool = registeredMap?.[toolName]
+        ?? (toolName === MCP_TOOL_DISCOVERY_NAME ? discoveryTool : tools.get(toolName))
+        ?? options.hiddenCompatTools?.get(toolName);
       if (!tool) {
         throw new McpError(ErrorCode.InvalidParams, `Tool ${toolName} not found`);
       }

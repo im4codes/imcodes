@@ -236,7 +236,11 @@ describe('memory MCP Streamable HTTP endpoint (/mcp)', () => {
     expect(hijack.status).toBe(403);
     expect(JSON.parse(hijack.body)).toMatchObject({ error: 'memory_mcp_http_session_mismatch' });
 
-    // Shared participant turn: save_preference is refused and save_observation scopes to participant actor.
+    // Shared participant turn: retired save_preference/save_observation remain hidden from
+    // tools/list while direct legacy tools/call enforces live participant/ownership checks.
+    const listedTools = await clientA.listTools();
+    expect(listedTools.tools.map((t) => t.name)).not.toContain('save_preference');
+    expect(listedTools.tools.map((t) => t.name)).not.toContain('save_observation');
     readSenderParticipantTurnMock.mockImplementation((name: string) => (
       name === 'deck_alpha_w1' ? { actorUserId: 'participant-9', authority: 'auth-tok' } : null
     ));

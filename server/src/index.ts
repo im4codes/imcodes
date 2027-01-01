@@ -56,6 +56,7 @@ import {
 import { startSessionIdentityNotifyListener } from './ws/session-identity-notify.js';
 import { startOrgUnitsNotifyListener } from './ws/org-units-notify.js';
 import { startOrgDispatchesNotifyListener } from './ws/org-dispatches-notify.js';
+import { startImportantMemoriesNotifyListener } from './ws/important-memories-notify.js';
 import {
   COMPANION_REVOKED_WS_REASON,
   parseCompanionTicketClaims,
@@ -214,8 +215,10 @@ import { sessionIdentityRoutes } from './routes/session-identities.js';
 import { SESSION_IDENTITY_API_PATH } from '../../shared/session-identity.js';
 import { orgUnitsRoutes } from './routes/org-units.js';
 import { orgDispatchesRoutes } from './routes/org-dispatches.js';
+import { importantMemoriesRoutes } from './routes/important-memories.js';
 import { ORG_UNIT_API_PATH } from '../../shared/org-units.js';
 import { ORG_DISPATCH_API_PATH } from '../../shared/org-dispatches.js';
+import { IMPORTANT_MEMORY_API_PATH } from '../../shared/important-memory.js';
 import { verificationMachineRoutes } from './routes/verification-machines.js';
 import { VERIFICATION_MACHINE_API_PATH } from '../../shared/verification-machine.js';
 import { CLIENT_CAPABILITIES_HEADER, CLIENT_TIMEZONE_HEADER, DEVICE_TIMEZONE_HEADER, EXPECTED_USER_ID_HEADER, SERVER_ID_HEADER } from '../../shared/http-header-names.js';
@@ -1233,6 +1236,7 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
   app.route(SESSION_IDENTITY_API_PATH, sessionIdentityRoutes);
   app.route(ORG_UNIT_API_PATH, orgUnitsRoutes);
   app.route(ORG_DISPATCH_API_PATH, orgDispatchesRoutes);
+  app.route(IMPORTANT_MEMORY_API_PATH, importantMemoriesRoutes);
   app.route(VERIFICATION_MACHINE_API_PATH, verificationMachineRoutes);
   app.route('/api/embedding', embeddingRoutes);
   app.route('/api/auth/passkey', passkeyRoutes);
@@ -2627,6 +2631,7 @@ async function main() {
   const stopSessionIdentityNotify = startSessionIdentityNotifyListener(db, env);
   const stopOrgUnitsNotify = startOrgUnitsNotifyListener(db, env);
   const stopOrgDispatchesNotify = startOrgDispatchesNotifyListener(db, env);
+  const stopImportantMemoriesNotify = startImportantMemoriesNotifyListener(env);
   startCouncilVoteTimeoutSweeper(db);
 
   // Graceful shutdown — terminate the embedding worker so it doesn't keep
@@ -2645,6 +2650,7 @@ async function main() {
     stopSessionIdentityNotify();
     stopOrgUnitsNotify();
     stopOrgDispatchesNotify();
+    stopImportantMemoriesNotify();
     stopCouncilVoteTimeoutSweeper();
     await defaultPortForwardRouter.stopCluster();
     await WsBridge.stopRemoteDesktopIceUpdateCluster();

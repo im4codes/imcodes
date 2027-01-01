@@ -1,4 +1,6 @@
 import { SSH_TARGET_ROUTING_GUIDANCE } from '../../shared/ssh-target-guidance.js';
+import { peekPendingMemoryDelta } from '../context/important-memory-injection.js';
+import { resolveEffectiveSharedSession } from '../../shared/important-memory.js';
 import type { TransportProvider } from './transport-provider.js';
 import type { TransportAttachment } from '../../shared/transport-attachments.js';
 import { selectRuntimeAuthoredContext } from './authored-context.js';
@@ -151,6 +153,8 @@ export interface TransportRuntimeAssemblyInput {
   authoredContextFilePath?: string;
   maxRequiredAuthoredChars?: number;
   maxAdvisoryAuthoredChars?: number;
+  /** True when control/slash/incognito turns must NOT peek or consume Important Memory deltas. */
+  suppressImportantMemory?: boolean;
   sourceSurface?: ContextSendSurface;
   startupMemory?: TransportMemoryRecallArtifact;
   memoryRecall?: TransportMemoryRecallArtifact;
@@ -553,6 +557,7 @@ export function buildProviderContextPayload(
     startupMemory: sanitizedRecall.startupMemory,
     memoryRecall: sanitizedRecall.memoryRecall,
   });
+  const pendingMemoryDeltaUpToSeq = compiledContextInput.pendingMemoryDeltaUpToSeq ?? 0;
   const compiledContext = compileAgentContextArtifact(compiledContextInput);
   const diagnostics = buildContextDiagnostics({
     authority,
@@ -601,6 +606,7 @@ export function buildProviderContextPayload(
     ...(input.participantRestricted ? { participantRestricted: true } : {}),
     systemText: compiledContext.systemText,
     messagePreamble: compiledContext.messagePreamble,
+    ...(pendingMemoryDeltaUpToSeq > 0 ? { pendingMemoryDeltaUpToSeq } : {}),
     attachments: input.attachments,
     ...(startupMemory ? { startupMemory } : {}),
     ...(memoryRecall ? { memoryRecall } : {}),
@@ -1156,13 +1162,26 @@ export function compileAgentContextArtifact(input: TransportRuntimeAssemblyInput
   };
 }
 
-function composeTransportMemoryInputs(input: TransportRuntimeAssemblyInput): TransportRuntimeAssemblyInput {
+function composeTransportMemoryInputs(
+  input: TransportRuntimeAssemblyInput,
+): TransportRuntimeAssemblyInput & { pendingMemoryDeltaUpToSeq?: number } {
   const startupMemoryText = input.startupMemory?.injectedText?.trim();
   const memoryRecallText = input.memoryRecall?.injectedText?.trim();
+  const pendingMemoryDelta = (!input.suppressImportantMemory && input.sessionIdentity?.sessionName)
+    ? peekPendingMemoryDelta(input.sessionIdentity.sessionName, {
+        sharedSession: resolveEffectiveSharedSession({
+          participantRestricted: input.participantRestricted,
+          namespaceScope: input.namespace?.scope,
+        }),
+        userId: input.namespace?.userId ?? null,
+      })
+    : { text: '', upToSeq: 0 };
+  const pendingMemoryDeltaText = pendingMemoryDelta.text.trim();
   const uniqueMessagePreambleParts = dedupeTransportMemorySections([
     input.messagePreamble?.trim(),
     startupMemoryText,
     memoryRecallText,
+    pendingMemoryDeltaText || undefined,
   ]);
   const uniqueSystemPromptParts = dedupeTransportMemorySections([
     input.systemPrompt?.trim(),
@@ -1171,6 +1190,7 @@ function composeTransportMemoryInputs(input: TransportRuntimeAssemblyInput): Tra
     ...input,
     systemPrompt: uniqueSystemPromptParts.join('\n\n') || undefined,
     messagePreamble: uniqueMessagePreambleParts.join('\n\n') || undefined,
+    pendingMemoryDeltaUpToSeq: pendingMemoryDelta.upToSeq,
   };
 }
 

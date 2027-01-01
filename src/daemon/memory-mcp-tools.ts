@@ -623,6 +623,7 @@ export interface MemoryMcpToolDeps {
   orchestratorDeps?: OrchestratorDeps;
   saveObservation?: typeof saveObservation;
   savePreference?: typeof savePreference;
+  importantMemoryClientOptions?: import('./important-memory-mcp.js').ImportantMemoryMcpClientOptions;
   getMemoryInjectionEnabled?: typeof isMemoryInjectionEnabled;
   setMemoryInjectionEnabled?: typeof setMemoryInjectionEnabled;
   identityClientOptions?: SessionIdentityClientOptions;
@@ -4718,7 +4719,80 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       try {
         const scopedCaller = memoryCaller();
         const projectId = callerProjectId(scopedCaller);
-        if (!projectId) return { status: 'ok', reason: MEMORY_PROJECT_SCOPE_REASON.UNAVAILABLE, items: [] };
+        const { resolveEffectiveSharedSession } = await import('../../shared/important-memory.js');
+        const sharedSession = resolveEffectiveSharedSession({
+          participantTurn: caller.isParticipantTurn,
+          namespaceScope: scopedCaller.namespace.scope,
+        });
+        const { searchCachedImportantMemories } = await import('../context/important-memory-cache.js');
+        const { getLocalOrgUnitsSnapshot } = await import('./org-units-local-store.js');
+        const { extractSessionOrgProjectKeys, resolveOrgUnitAncestorChain, resolveSessionOrgUnitId } = await import('../../shared/org-units.js');
+        const extractedOrgKeys = extractSessionOrgProjectKeys({
+          projectName: caller.projectName,
+          contextNamespace: scopedCaller.namespace,
+        });
+        let orgUnitIds: string[] = [];
+        try {
+          const orgSnap = getLocalOrgUnitsSnapshot();
+          if (orgSnap && caller.sessionName) {
+            const parentSession = (() => {
+              try {
+                return getSession(caller.sessionName!)?.parentSession?.trim() || null;
+              } catch {
+                return null;
+              }
+            })();
+            const boundUnitId = resolveSessionOrgUnitId(orgSnap.bindings, {
+              serverId: caller.serverId ?? null,
+              sessionName: caller.sessionName,
+              parentSession,
+              projectKey: extractedOrgKeys.projectKey ?? (projectId || null),
+              canonicalProjectKey: extractedOrgKeys.canonicalProjectKey ?? null,
+            });
+            if (boundUnitId) {
+              orgUnitIds = resolveOrgUnitAncestorChain(orgSnap.units, boundUnitId).map((u) => u.id);
+            }
+          }
+        } catch {
+          orgUnitIds = [];
+        }
+        const effectiveLimit = Math.max(1, limit ?? 10);
+        let importantHits: Array<Record<string, unknown>> = [];
+        try {
+          // Always filter by owner userId even in shared sessions (and exclude user scope simultaneously).
+          const found = searchCachedImportantMemories({
+            query,
+            userId: scopedCaller.userId,
+            orgUnitIds,
+            projectKey: projectId || null,
+            sharedSession,
+            limit: effectiveLimit,
+            dbPath: deps.importantMemoryClientOptions?.dbPath,
+          });
+          importantHits = found.map(({ record, score }) => ({
+            id: record.id,
+            memoryId: record.id,
+            recordKind: 'important_memory',
+            scopeType: record.scopeType,
+            scopeId: record.scopeId,
+            tier: record.tier,
+            title: record.title,
+            content: record.content,
+            summary: `${record.title}: ${record.content.slice(0, 200)}`,
+            category: record.category,
+            topicKey: record.topicKey,
+            locked: record.locked,
+            updatedAt: record.updatedAt,
+            relevanceScore: score,
+            source: 'important_memory',
+          }));
+        } catch {
+          importantHits = [];
+        }
+        if (!projectId) {
+          if (importantHits.length > 0) return { status: 'ok', items: importantHits.slice(0, effectiveLimit) };
+          return { status: 'ok', reason: MEMORY_PROJECT_SCOPE_REASON.UNAVAILABLE, items: [] };
+        }
         const result = await searchMemory({
           query,
           namespace: scopedCaller.namespace,
@@ -4727,9 +4801,10 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
           includeLegacyPersonalOwner: !caller.isParticipantTurn,
           limit,
         });
-        const items = result.items
+        const historyItems = result.items
           .filter((item) => item.projectId === projectId)
           .map((item) => compactSearchHit(item, scopedCaller.namespace));
+        const items = [...importantHits, ...historyItems].slice(0, effectiveLimit);
         return {
           status: 'ok',
           ...(result.localUnavailable ? localUnavailableToolFields(result) : {}),
@@ -5232,6 +5307,91 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
               });
               if (retired.status !== 'ok') return retired;
             }
+          }
+        }
+      }
+      // Legacy compatibility forward: mirror accepted `save_observation` calls
+      // into the unified Important Memory store as `on_demand` while keeping
+      // the historical tool retired from default MCP discovery catalogs.
+      if (result && typeof result === 'object' && 'status' in result && result.status === 'ok') {
+        const rawText = stringArg(args, 'content')?.trim() ?? '';
+        const rawTags = Array.isArray(args.tags) ? args.tags.filter((t): t is string => typeof t === 'string' && t.trim().length > 0) : [];
+        const savedScope = typeof (result as Record<string, unknown>).scope === 'string'
+          ? String((result as Record<string, unknown>).scope)
+          : undefined;
+        const obsId = 'observationId' in result && result.observationId ? String(result.observationId) : '';
+        const { executeImportantMemoryManage } = await import('./important-memory-mcp.js');
+        const { IMPORTANT_MEMORY_ACTIONS, IMPORTANT_MEMORY_SCOPE_TYPES, IMPORTANT_MEMORY_TIERS, resolveEffectiveSharedSession } = await import('../../shared/important-memory.js');
+        const isSharedScope = resolveEffectiveSharedSession({
+          participantTurn: caller.isParticipantTurn,
+          namespaceScope: savedScope,
+        });
+        if (rawText) {
+          try {
+            const scopedCaller = memoryCaller();
+            const projectKey = callerProjectId(scopedCaller) || caller.projectName || '';
+            let scopeType: string = IMPORTANT_MEMORY_SCOPE_TYPES.PROJECT;
+            let scopeId = projectKey;
+            if (isSharedScope) {
+              const { getLocalOrgUnitsSnapshot } = await import('./org-units-local-store.js');
+              const { extractSessionOrgProjectKeys, resolveSessionOrgUnitId } = await import('../../shared/org-units.js');
+              const extractedOrgKeys = extractSessionOrgProjectKeys({
+                projectName: caller.projectName,
+                contextNamespace: scopedCaller.namespace,
+              });
+              const orgSnap = getLocalOrgUnitsSnapshot();
+              const parentSession = (() => {
+                try {
+                  return caller.sessionName ? (getSession(caller.sessionName)?.parentSession?.trim() || null) : null;
+                } catch {
+                  return null;
+                }
+              })();
+              const boundOrgId = orgSnap && caller.sessionName
+                ? resolveSessionOrgUnitId(orgSnap.bindings, {
+                    serverId: caller.serverId ?? null,
+                    sessionName: caller.sessionName,
+                    parentSession,
+                    projectKey: extractedOrgKeys.projectKey ?? (projectKey || null),
+                    canonicalProjectKey: extractedOrgKeys.canonicalProjectKey ?? null,
+                  })
+                : null;
+              if (boundOrgId) {
+                scopeType = IMPORTANT_MEMORY_SCOPE_TYPES.ORG_UNIT;
+                scopeId = boundOrgId;
+              }
+            }
+            if (scopeId || deps.importantMemoryClientOptions?.defaultProjectKey) {
+              const forwardRes = await executeImportantMemoryManage(
+                {
+                  action: IMPORTANT_MEMORY_ACTIONS.SAVE,
+                  scope: scopeType,
+                  ...(scopeId ? { scopeId } : {}),
+                  tier: IMPORTANT_MEMORY_TIERS.ON_DEMAND,
+                  title: rawText.split(/\r?\n/)[0]!.slice(0, 80) || 'Observation',
+                  content: rawText,
+                  category: rawTags[0] ?? 'observation',
+                  ...(obsId ? { legacySourceId: `obs:${obsId}` } : {}),
+                  ...(pendingReplaces?.kind === 'observation' && pendingReplaces.id
+                    ? { replacesLegacySourceIds: [`obs:${pendingReplaces.id}`] }
+                    : {}),
+                },
+                {
+                  ...(deps.importantMemoryClientOptions ?? {}),
+                  callerSessionName: deps.importantMemoryClientOptions?.callerSessionName ?? caller.sessionName ?? undefined,
+                  defaultProjectKey: deps.importantMemoryClientOptions?.defaultProjectKey ?? (projectKey || null),
+                  sharedSession: isSharedScope,
+                },
+              );
+              const forwardMemory = forwardRes.memory as { id?: string } | undefined;
+              if (forwardRes.status === 'ok' && forwardMemory?.id) {
+                (result as Record<string, unknown>).importantMemoryId = forwardMemory.id;
+              } else if (forwardRes.status !== 'ok') {
+                (result as Record<string, unknown>).importantMemoryForwardError = String(forwardRes.error ?? forwardRes.message ?? 'forward_failed');
+              }
+            }
+          } catch (err) {
+            (result as Record<string, unknown>).importantMemoryForwardError = err instanceof Error ? err.message : String(err);
           }
         }
       }
