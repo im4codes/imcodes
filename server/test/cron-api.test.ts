@@ -7,7 +7,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { Hono } from 'hono';
 import type { Env } from '../src/env.js';
 import type { Database } from '../src/db/client.js';
-import { CRON_COMPLETION_POLICY, CRON_CONTROL_CONTRACT, CRON_STATUS } from '../../shared/cron-types.js';
+import { CRON_COMPLETION_POLICY, CRON_CONTROL_CONTRACT, CRON_MANAGED_ROUTE_SEGMENT, CRON_STATUS } from '../../shared/cron-types.js';
 import { CLIENT_TIMEZONE_PREF_KEY } from '../../shared/client-timezone.js';
 
 // ── Mocks ────────────────────────────────────────────────────────────────────
@@ -281,7 +281,7 @@ function makeEnv(db: Database): Env {
 /** Build a minimal Hono app with just the cron routes and env injection. */
 async function buildTestApp(env: Env) {
   // Import after mocks are set up
-  const { cronApiRoutes } = await import('../src/routes/cron-api.js');
+  const { cronApiRoutes, cronManagedApiRoutes } = await import('../src/routes/cron-api.js');
 
   const app = new Hono<{ Bindings: Env }>();
 
@@ -294,6 +294,7 @@ async function buildTestApp(env: Env) {
 
   app.route('/api/cron', cronApiRoutes);
   app.route('/api/server/:serverId/cron', cronApiRoutes);
+  app.route(`/api/server/:serverId/${CRON_MANAGED_ROUTE_SEGMENT}`, cronManagedApiRoutes);
   return app;
 }
 
@@ -1911,6 +1912,67 @@ describe('Cron API routes', () => {
         expect(listShared.status).toBe(200);
         expect(await listShared.json()).toEqual({ jobs: [] });
       }
+    });
+
+    it('creates, lists, and updates a daemon self-managed command+preCheck job targeting a sub-session and guards expectedProjectName', async () => {
+      mockResolveServerRole.mockResolvedValue('owner');
+      const managedBase = `/api/server/srv-1/${CRON_MANAGED_ROUTE_SEGMENT}`;
+      const createRes = await app.request(managedBase, jsonReq('POST', '', {
+        name: '子会话巡检', cronExpr: '*/20 * * * *', serverId: 'srv-1', projectName: 'myapp',
+        targetRole: 'brain', targetSessionName: 'deck_sub_worker1',
+        action: { type: 'command', command: 'Check {{logFile}}', selfManaged: true, managedTargetOnly: false, onlyWhenIdle: true, preCheck: { script: 'echo ok', triggerOn: { nonZeroExit: true } } },
+      }, DAEMON_AUTH));
+      expect(createRes.status).toBe(201);
+      const created = await createRes.json() as { id: string; targetRole: string; targetSessionName: string | null; action: { type: string; selfManaged?: boolean; managedTargetOnly?: boolean; onlyWhenIdle?: boolean; preCheck?: { script: string }; cronControl?: { contractId: string; version: number; scheduleId: string } } };
+      expect(created).toMatchObject({ targetRole: 'brain', targetSessionName: 'deck_sub_worker1', action: { type: 'command', selfManaged: true, managedTargetOnly: true, onlyWhenIdle: true, preCheck: { script: 'echo ok' }, cronControl: { contractId: CRON_CONTROL_CONTRACT.contractId, version: CRON_CONTROL_CONTRACT.version, scheduleId: created.id } } });
+      expect((await app.request(managedBase, jsonReq('POST', '', { name: 'Bad', cronExpr: '*/20 * * * *', serverId: 'srv-1', projectName: 'myapp', targetRole: 'brain', action: { type: 'send', target: 'w1', message: 'hi' } }, DAEMON_AUTH))).status).toBe(400);
+      expect((await app.request(managedBase, { headers: DAEMON_AUTH })).status).toBe(404);
+
+      const listRes = await app.request('/api/server/srv-1/cron?projectName=myapp', { headers: DAEMON_AUTH });
+      expect(listRes.status).toBe(200);
+      const listBody = await listRes.json() as { jobs: Array<{ id: string; target_session_name: string | null }> };
+      expect(listBody.jobs.map((j) => ({ id: j.id, target_session_name: j.target_session_name }))).toContainEqual({ id: created.id, target_session_name: 'deck_sub_worker1' });
+
+      const updateRes = await app.request(`${managedBase}/${created.id}`, jsonReq('PUT', '', {
+        targetRole: 'w1', targetSessionName: null, expectedProjectName: 'myapp',
+        action: { type: 'command', command: 'Check w1', selfManaged: true, onlyWhenIdle: false },
+      }, DAEMON_AUTH));
+      expect(updateRes.status).toBe(200);
+      expect((await app.request(`${managedBase}/${created.id}`, jsonReq('PUT', '', { expectedProjectName: 'myapp', name: '字段更新' }, DAEMON_AUTH))).status).toBe(200);
+      expect((await app.request(`${managedBase}/${created.id}`, jsonReq('PUT', '', { name: '缺项目字段' }, DAEMON_AUTH))).status).toBe(400);
+      expect((await app.request(`${managedBase}/${created.id}`, jsonReq('PUT', '', { expectedProjectName: 'otherproj', name: '跨项目' }, DAEMON_AUTH))).status).toBe(403);
+      expect((await app.request(`${managedBase}/${created.id}`, jsonReq('PUT', '', { expectedProjectName: 'myapp', action: { type: 'p2p', topic: 't', mode: 'standard', participants: ['brain'] } }, DAEMON_AUTH))).status).toBe(400);
+      // Old server lacking /cron-managed refuses POST & PUT (incl. field-only and send) atomically before touching DB.
+      const legacyApp = new Hono<{ Bindings: Env }>();
+      legacyApp.use('*', async (c, next) => { c.env = makeEnv(mockDb.db); await next(); });
+      const { cronApiRoutes: oldCronRoutes } = await import('../src/routes/cron-api.js');
+      legacyApp.route('/api/cron', oldCronRoutes);
+      legacyApp.route('/api/server/:serverId/cron', oldCronRoutes);
+      expect((await legacyApp.request(managedBase, jsonReq('POST', '', { name: 'Old', cronExpr: '*/20 * * * *', serverId: 'srv-1', projectName: 'myapp', targetRole: 'brain', action: { type: 'command', command: 'nope', selfManaged: true, managedTargetOnly: true } }, DAEMON_AUTH))).status).toBe(404);
+      expect((await legacyApp.request(`${managedBase}/${created.id}`, jsonReq('PUT', '', { expectedProjectName: 'myapp', name: 'OldMutate' }, DAEMON_AUTH))).status).toBe(404);
+      expect((await legacyApp.request(`${managedBase}/${created.id}`, jsonReq('PUT', '', { expectedProjectName: 'myapp', action: { type: 'send', target: 'w1', message: 'nope' } }, DAEMON_AUTH))).status).toBe(404);
+      // Web-authenticated save omitting or setting managedTargetOnly: false must still keep the restriction.
+      expect((await app.request(`/api/cron/${created.id}`, jsonReq('PUT', '', { name: '网页重命名', action: { type: 'command', command: 'Check w1 web', selfManaged: true, onlyWhenIdle: false } }))).status).toBe(200);
+      expect((await app.request(`/api/cron/${created.id}`, jsonReq('PUT', '', { action: { type: 'command', command: 'Check w1 web 2', selfManaged: true, managedTargetOnly: false } }))).status).toBe(200);
+      const listAfter = await (await app.request('/api/server/srv-1/cron?projectName=myapp', { headers: DAEMON_AUTH })).json() as { jobs: Array<{ id: string; name: string; target_role: string; target_session_name: string | null; action: string }> };
+      const updatedJob = listAfter.jobs.find((j) => j.id === created.id)!;
+      expect(updatedJob.target_role).toBe('w1');
+      expect(updatedJob.target_session_name).toBeNull();
+      expect(updatedJob.name).toBe('网页重命名');
+      expect(JSON.parse(updatedJob.action)).toMatchObject({ command: 'Check w1 web 2', managedTargetOnly: true, cronControl: { contractId: CRON_CONTROL_CONTRACT.contractId, version: CRON_CONTROL_CONTRACT.version, scheduleId: created.id } });
+      expect(listAfter.jobs.some((j) => j.name === 'Old')).toBe(false);
+      // Legacy terminal job edited via Web stays without managedTargetOnly.
+      const legacyCreated = await (await app.request('/api/cron', jsonReq('POST', '', { name: '终端任务', cronExpr: '*/20 * * * *', serverId: 'srv-1', projectName: 'myapp', targetRole: 'brain', action: { type: 'command', command: 'echo ok', selfManaged: true } }))).json() as { id: string };
+      expect((await app.request(`/api/cron/${legacyCreated.id}`, jsonReq('PUT', '', { name: '终端任务2', action: { type: 'command', command: 'echo ok2', selfManaged: true } }))).status).toBe(200);
+      const legacyList = await (await app.request('/api/cron?serverId=srv-1&projectName=myapp')).json() as { jobs: Array<{ id: string; action: string }> };
+      expect(JSON.parse(legacyList.jobs.find((j) => j.id === legacyCreated.id)!.action).managedTargetOnly).toBeUndefined();
+
+      const crossProjRes = await app.request(`/api/server/srv-1/cron/${created.id}`, jsonReq('PUT', '', {
+        projectName: 'otherproj', expectedProjectName: 'otherproj', name: 'Hijacked',
+      }, DAEMON_AUTH));
+      expect(crossProjRes.status).toBe(403);
+      expect(await crossProjRes.json()).toMatchObject({ reason: 'cross_project_cron_update_denied' });
+      expect((await app.request(`/api/server/srv-1/cron/${created.id}`, jsonReq('PUT', '', { expectedProjectName: 'myapp', name: '同项目更新成功' }, DAEMON_AUTH))).status).toBe(200);
     });
   });
 });

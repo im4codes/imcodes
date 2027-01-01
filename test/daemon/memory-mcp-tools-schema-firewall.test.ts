@@ -1521,6 +1521,14 @@ describe('memory MCP tool schema firewall', () => {
             target_role: 'brain',
             target_session_name: null,
           },
+          {
+            id: 'job-cross-short',
+            name: 'Cross short',
+            cron_expr: '*/20 * * * *',
+            project_name: 'proj',
+            target_role: 'brain',
+            target_session_name: null,
+          },
         ],
       },
     }));

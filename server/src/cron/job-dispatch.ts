@@ -42,6 +42,7 @@ import {
   CRON_DELIVERY_LEDGER_CAPABILITY_V2,
   CRON_ENTERPRISE_LOCAL_DISPATCH_DISABLED_ERROR,
   CRON_EXACT_SEND_CAPABILITY_V1,
+  CRON_MANAGED_TARGET_ONLY_CAPABILITY_V1,
   CRON_MSG,
   CRON_STATUS,
   EXTERNAL_CLI_RESTRICTED_CRON_ACTION_TYPE,
@@ -793,6 +794,11 @@ async function rotateLegacyBusyExecutionForRetry(
     : { rotated: false };
 }
 
+function daemonSupportsManagedTargetOnly(bridge: ReturnType<typeof WsBridge.get>): boolean {
+  return typeof (bridge as { hasDaemonCapability?: unknown }).hasDaemonCapability === 'function'
+    && (bridge as { hasDaemonCapability: (cap: string) => boolean }).hasDaemonCapability(CRON_MANAGED_TARGET_ONLY_CAPABILITY_V1);
+}
+
 /** Immediately dispatch a single cron job (for manual "Run Now" trigger). */
 export async function dispatchJobNow(
   env: Env,
@@ -881,6 +887,10 @@ export async function dispatchJobNow(
       await logTerminalCronErrorAndIngest(env, job, 'daemon_upgrade_required_exact_cron_send', now);
       throw new Error('daemon_upgrade_required_exact_cron_send');
     }
+  }
+  if (action.type === 'command' && action.managedTargetOnly === true && !daemonSupportsManagedTargetOnly(bridge)) {
+    await logTerminalCronErrorAndIngest(env, job, 'daemon_upgrade_required_managed_target_only', now);
+    throw new Error('daemon_upgrade_required_managed_target_only');
   }
 
   if (!job.target_role) {
@@ -1362,6 +1372,11 @@ export async function jobDispatchCron(env: Env): Promise<void> {
           await recordCronErrorAndIngest(env, job, 'daemon_upgrade_required_exact_cron_send', jobNow);
           continue;
         }
+      }
+      if (action.type === 'command' && action.managedTargetOnly === true && !daemonSupportsManagedTargetOnly(bridge)) {
+        logger.error({ jobId: job.id }, 'Daemon does not support managedTargetOnly cron commands; refusing dispatch');
+        await recordCronErrorAndIngest(env, job, 'daemon_upgrade_required_managed_target_only', jobNow);
+        continue;
       }
 
       // Dispatch to daemon.  Transactional claims already advanced the

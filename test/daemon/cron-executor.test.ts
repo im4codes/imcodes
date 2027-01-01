@@ -5,6 +5,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 vi.mock('../../src/store/session-store.js', () => ({
   getSession: vi.fn(),
+  listSessions: vi.fn(() => []),
 }));
 
 vi.mock('../../src/agent/session-manager.js', () => ({
@@ -2436,6 +2437,60 @@ describe('executeCronJob', () => {
       }));
     } finally {
       __setCronSendDispatcherForTests(null);
+    }
+  });
+
+  it('rejects MCP managedTargetOnly command crons at dispatch time when target switched to shell, script, clone, or another project', async () => {
+    const cases: Array<{ label: string; session: ReturnType<typeof makeSession>; reason: string }> = [
+      {
+        label: 'shell',
+        session: makeSession({ runtimeType: 'process', agentType: 'shell' }),
+        reason: 'managed_command_raw_target_forbidden',
+      },
+      {
+        label: 'script',
+        session: makeSession({ runtimeType: 'process', agentType: 'script' }),
+        reason: 'managed_command_raw_target_forbidden',
+      },
+      {
+        label: 'clone',
+        session: makeSession({
+          runtimeType: 'transport',
+          agentType: 'codex-sdk',
+          executionCloneMetadata: {
+            kind: 'execution_clone',
+            parentSession: 'deck_myapp_brain',
+            parentRunId: 'run-1',
+            parentStage: 'generic_execution',
+            cleanupState: 'active',
+            createdAt: 1,
+          },
+        }),
+        reason: 'managed_command_clone_target_forbidden',
+      },
+      {
+        label: 'cross-project',
+        session: makeSession({ runtimeType: 'transport', agentType: 'codex-sdk', projectName: 'otherproj' }),
+        reason: 'managed_command_cross_project_target_forbidden',
+      },
+    ];
+
+    for (const tc of cases) {
+      mockServerLink.send.mockClear();
+      cronProcessSendMock.mockClear();
+      (getSession as ReturnType<typeof vi.fn>).mockReturnValueOnce(tc.session);
+      await executeCronJob(makeMsg({
+        jobId: `job-managed-${tc.label}`,
+        executionId: `exec-managed-${tc.label}`,
+        action: { ...selfManagedAction(`job-managed-${tc.label}`, 'Managed wakeup'), managedTargetOnly: true },
+      }), mockServerLink);
+      expect(cronProcessSendMock).not.toHaveBeenCalled();
+      expect(mockServerLink.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: CRON_MSG.COMMAND_RESULT,
+        executionId: `exec-managed-${tc.label}`,
+        status: 'error',
+        detail: expect.stringContaining(tc.reason),
+      }));
     }
   });
 });

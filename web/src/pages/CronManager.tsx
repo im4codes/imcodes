@@ -1786,6 +1786,9 @@ function CronForm({ serverId, projectName, sessions, subSessions = [], activeSes
             ? { selfManaged: true }
             : {}
         ),
+        ...(existingAction?.type === 'command' && existingAction.managedTargetOnly === true
+          ? { managedTargetOnly: true }
+          : {}),
         // cronControl is server-authored authority bound to this schedule.
         // Editing user-visible fields must not silently strip the v2
         // registration from an existing self-managed task.

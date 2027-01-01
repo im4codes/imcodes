@@ -2,6 +2,9 @@ import { describe, expect, it, vi, beforeEach } from 'vitest';
 import {
   CRON_CONTROL_CAPABILITY_V3,
   CRON_CONTROL_CONTRACT,
+  CRON_DELIVERY_LEDGER_CAPABILITY_V2,
+  CRON_EXACT_SEND_CAPABILITY_V1,
+  CRON_MANAGED_TARGET_ONLY_CAPABILITY_V1,
   LEGACY_CRON_CONTROL_CONTRACT_V2,
   projectCronActionForDaemon,
   type CronCommandAction,
@@ -167,6 +170,44 @@ describe('P0-7 cron control v3 -> v2 wire skew projection', () => {
       const msg = (typeof call[0] === 'string' ? JSON.parse(call[0]) : call[0]) as { action: CronCommandAction };
       expect(msg.action.cronControl?.contractId).toBe(CRON_CONTROL_CONTRACT.contractId);
       expect(msg.action.cronControl?.version).toBe(CRON_CONTROL_CONTRACT.version);
+    }
+  });
+
+  it('refuses dispatching managedTargetOnly commands to legacy daemons lacking cron_managed_target_only_v1 while keeping legacy commands working', async () => {
+    const managedAction: CronCommandAction = {
+      ...makeV3SelfManagedAction(),
+      managedTargetOnly: true,
+    };
+
+    // Old daemon supports v1/v2/v3 but NOT cron_managed_target_only_v1.
+    mockHasDaemonCapability.mockImplementation((cap) => (
+      cap === CRON_EXACT_SEND_CAPABILITY_V1
+      || cap === CRON_DELIVERY_LEDGER_CAPABILITY_V2
+      || cap === CRON_CONTROL_CAPABILITY_V3
+    ));
+    const oldEnv = makeWireSkewEnv(managedAction);
+    await expect(dispatchJobNow(oldEnv.env, oldEnv.job as never)).rejects.toThrow('daemon_upgrade_required_managed_target_only');
+    await jobDispatchCron(oldEnv.env);
+    expect(mockSendToDaemon).not.toHaveBeenCalled();
+
+    // Legacy self-managed command without managedTargetOnly still dispatches to the same old daemon.
+    const legacyEnv = makeWireSkewEnv(makeV3SelfManagedAction());
+    await dispatchJobNow(legacyEnv.env, legacyEnv.job as never);
+    await jobDispatchCron(legacyEnv.env);
+    expect(mockSendToDaemon).toHaveBeenCalledTimes(2);
+
+    // Capable daemon receives managedTargetOnly: true intact.
+    mockSendToDaemon.mockReset();
+    mockHasDaemonCapability.mockImplementation((cap) => (
+      cap === CRON_CONTROL_CAPABILITY_V3 || cap === CRON_MANAGED_TARGET_ONLY_CAPABILITY_V1
+    ));
+    const newEnv = makeWireSkewEnv(managedAction);
+    await dispatchJobNow(newEnv.env, newEnv.job as never);
+    await jobDispatchCron(newEnv.env);
+    expect(mockSendToDaemon).toHaveBeenCalledTimes(2);
+    for (const call of mockSendToDaemon.mock.calls) {
+      const msg = (typeof call[0] === 'string' ? JSON.parse(call[0]) : call[0]) as { action: CronCommandAction };
+      expect(msg.action.managedTargetOnly).toBe(true);
     }
   });
 });

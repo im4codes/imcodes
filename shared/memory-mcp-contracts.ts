@@ -1601,15 +1601,18 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.CRON_CREATE]: {
     name: MEMORY_MCP_TOOL_NAMES.CRON_CREATE,
-    description: `Cross-session send (deterministic tasks: cron_create_self + preCheck). Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES} minutes (<${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m: shortIntervalReason).`,
+    description: `Same-project command (+preCheck) or send (self: cron_create_self + preCheck; deterministic tasks). Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES} minutes (<${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m: shortIntervalReason).`,
     inputSchema: objectSchema({
       name: stringSchema(CRON_JOB_NAME_FIELD_DESC),
       cronExpr: stringSchema(`Cron expr (min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES} minutes; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason).`),
       shortIntervalReason: stringSchema(SHORT_INTERVAL_REASON_DESC),
       projectName: stringSchema('Caller project.'),
-      targetRole: stringSchema('Source role (default brain).'),
-      targetSessionName: stringSchema('Optional source session to resolve sibling target.'),
-      action: { type: 'object', description: 'Send action { type: "send", ... }; onlyWhenIdle queues without expiry until idle (default true).', additionalProperties: true },
+      targetRole: stringSchema('Target main role (default brain).'),
+      targetSessionName: {
+        type: ['string', 'null'],
+        description: 'Target or send source session (deck_<proj>_<role>, deck_sub_*, or null).',
+      },
+      action: { type: 'object', description: 'Action { type: "command", command, onlyWhenIdle?, preCheck? } (owner preCheck) or { type: "send", ... }; onlyWhenIdle queues without expiry until idle (default true).', additionalProperties: true },
       timezone: stringSchema('Optional cron timezone.'),
       expiresAt: stringSchema(`Epoch-ms or offset-ISO expiry (<=${MEMORY_MCP_CAPS.CRON_EXPIRES_AT_MAX_DAYS}d; future sends only).`),
       completionPolicy: stringSchema('Lifecycle policy (default recurring).', {
@@ -1629,16 +1632,19 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
   },
   [MEMORY_MCP_TOOL_NAMES.CRON_UPDATE]: {
     name: MEMORY_MCP_TOOL_NAMES.CRON_UPDATE,
-    description: `Update cron (min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES} minutes; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m: shortIntervalReason).`,
+    description: `Update same-project command/send cron (min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES} minutes; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m: shortIntervalReason).`,
     inputSchema: objectSchema({
       id: stringSchema('Job id.'),
       name: stringSchema(CRON_JOB_NAME_FIELD_DESC),
       cronExpr: stringSchema(`Cron expr (min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES} minutes; <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m needs shortIntervalReason).`),
       shortIntervalReason: stringSchema(SHORT_INTERVAL_REASON_DESC),
       projectName: stringSchema('Project filter.'),
-      targetRole: stringSchema('Source role.'),
-      targetSessionName: stringSchema('Source session to resolve sibling target.'),
-      action: { type: 'object', description: 'Replacement send action (onlyWhenIdle queues without expiry until idle; default true, tunable).', additionalProperties: true },
+      targetRole: stringSchema('Target main role.'),
+      targetSessionName: {
+        type: ['string', 'null'],
+        description: 'Target or send source session (deck_<proj>_<role>, deck_sub_*, or null to clear).',
+      },
+      action: { type: 'object', description: 'Replacement command or send action (onlyWhenIdle queues without expiry until idle; default true, tunable).', additionalProperties: true },
       timezone: stringSchema('Replacement cron timezone.'),
       expiresAt: stringSchema(`Epoch-ms/offset-ISO expiry (<=${MEMORY_MCP_CAPS.CRON_EXPIRES_AT_MAX_DAYS}d; future sends only).`),
       completionPolicy: stringSchema('Lifecycle policy.', {

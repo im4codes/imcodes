@@ -1014,6 +1014,49 @@ async function detectProcessTargetBusy(
   }
 }
 
+class CronPreCheckTargetError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'CronPreCheckTargetError';
+  }
+}
+
+function isRestrictedManagedCommandAction(
+  action: CronCommandAction,
+  sharedActor?: SharedActorEnvelope,
+): boolean {
+  return action.managedTargetOnly === true
+    || sharedActor?.actorUserId === IMCODES_EXTERNAL_CLI_SENDER;
+}
+
+function validateManagedCronCommandTarget(
+  session: SessionRecord,
+  projectName?: string,
+): { ok: true } | { ok: false; reason: string } {
+  if (isRawCommandSessionAgentType(session.agentType)) {
+    return { ok: false, reason: 'managed_command_raw_target_forbidden' };
+  }
+  if (isExecutionClone(session)) {
+    return { ok: false, reason: 'managed_command_clone_target_forbidden' };
+  }
+  if (projectName) {
+    if (session.parentSession) {
+      const allSessions = listSessions();
+      const parent = allSessions.find((candidate) => candidate.name === session.parentSession);
+      if (parent) {
+        if (resolveEffectiveProjectName(session, allSessions) !== projectName) {
+          return { ok: false, reason: 'managed_command_cross_project_target_forbidden' };
+        }
+      } else if (!session.parentSession.startsWith(`deck_${projectName}_`)) {
+        return { ok: false, reason: 'managed_command_cross_project_target_forbidden' };
+      }
+    } else if (session.projectName !== projectName) {
+      return { ok: false, reason: 'managed_command_cross_project_target_forbidden' };
+    }
+  }
+  return { ok: true };
+}
+
 async function deliverCronCommandAction(params: {
   msg: CronDispatchMessage;
   action: CronCommandAction;
@@ -1046,6 +1089,14 @@ async function deliverCronCommandAction(params: {
     : Date.now();
   if (serverLink) activeCronServerLink = serverLink;
   ensureCronRecoveryHooks();
+  if (isRestrictedManagedCommandAction(action, sharedActor)) {
+    const targetCheck = validateManagedCronCommandTarget(session, msg.projectName);
+    if (!targetCheck.ok) {
+      logger.warn({ jobId, sessionName: name, agentType: session.agentType, reason: targetCheck.reason }, 'Cron: managed command target rejected');
+      if (serverLink) reportCronFailure(serverLink, jobId, executionId, `Cron managed command rejected: ${targetCheck.reason}`);
+      return false;
+    }
+  }
   const managedAgent = action.selfManaged && !isRawCommandSessionAgentType(session.agentType);
   if (managedAgent) {
     const control = validateRegisteredCronControlAction(action, jobId);
@@ -1303,6 +1354,7 @@ async function runPreCheckAndDeliver(params: {
   executionId: string | undefined;
   jobName: string;
   serverLink: ServerLink;
+  sharedActor?: SharedActorEnvelope;
   ownerMachineAuthority?: string;
   occurrenceOrder: number;
 }): Promise<void> {
@@ -1310,12 +1362,12 @@ async function runPreCheckAndDeliver(params: {
     msg,
     action,
     preCheck,
-    session,
     name,
     jobId,
     executionId,
     jobName,
     serverLink,
+    sharedActor,
     ownerMachineAuthority,
     occurrenceOrder,
   } = params;
@@ -1335,6 +1387,18 @@ async function runPreCheckAndDeliver(params: {
     let callbackTimeoutMs = 0;
 
     const runResult = await withCronPreCheckSlot(maxQueueWaitMs, async () => {
+      // Re-read and re-validate the target session after acquiring the slot so a
+      // queued preCheck never registers callbacks or spawns against a stale target.
+      const slotSession = getSession(name);
+      if (!slotSession) {
+        throw new CronPreCheckTargetError(`Cron target session not found: ${name}`);
+      }
+      if (isRestrictedManagedCommandAction(action, sharedActor)) {
+        const slotTargetCheck = validateManagedCronCommandTarget(slotSession, msg.projectName);
+        if (!slotTargetCheck.ok) {
+          throw new CronPreCheckTargetError(`Cron managed command rejected: ${slotTargetCheck.reason}`);
+        }
+      }
       if (preCheck.asyncCallback) {
         // Register the callback token only after a slot is granted so queue delay does not burn TTL.
         const rawToken = randomBytes(32).toString('hex');
@@ -1363,7 +1427,7 @@ async function runPreCheckAndDeliver(params: {
       return runCronPreCheckScript(preCheck, {
         jobId,
         executionId,
-        defaultCwd: session.projectDir || undefined,
+        defaultCwd: slotSession.projectDir || undefined,
         env: scriptEnv,
       });
     });
@@ -1480,6 +1544,11 @@ async function runPreCheckAndDeliver(params: {
   } catch (err) {
     if (pendingTokenHash) {
       getTransportQueueStore().invalidateCronPreCheckCallback(pendingTokenHash);
+    }
+    if (err instanceof CronPreCheckTargetError) {
+      logger.warn({ jobId, executionId, sessionName: name, reason: err.message }, 'Cron: preCheck target invalidated before script launch');
+      reportCronFailure(serverLink, jobId, executionId, err.message);
+      return;
     }
     logger.error({ jobId, executionId, err }, 'Cron: preCheck execution failed');
     reportCronFailure(serverLink, jobId, executionId, `Cron preCheck failed: ${formatErr(err)}`);
@@ -1878,8 +1947,8 @@ export async function executeCronJob(msg: CronDispatchMessage, serverLink: Serve
       return;
     }
     if (action.type === 'command') {
-      if (action.selfManaged !== true || isRawCommandSessionAgentType(session.agentType)) {
-        logger.warn({ jobId, sessionName: name, agentType: session.agentType }, 'Cron: external_cli command rejected for raw-command target');
+      if (action.selfManaged !== true || !validateManagedCronCommandTarget(session, projectName).ok) {
+        logger.warn({ jobId, sessionName: name, agentType: session.agentType }, 'Cron: external_cli command rejected for invalid target');
         reportCronFailure(
           serverLink,
           jobId,
@@ -1894,6 +1963,15 @@ export async function executeCronJob(msg: CronDispatchMessage, serverLink: Serve
         reportCronFailure(serverLink, jobId, executionId, `Cron registered control rejected: ${control.reason}`);
         return;
       }
+    }
+  }
+
+  if (action.type === 'command' && isRestrictedManagedCommandAction(action, sharedActor)) {
+    const targetCheck = validateManagedCronCommandTarget(session, projectName);
+    if (!targetCheck.ok) {
+      logger.warn({ jobId, sessionName: name, agentType: session.agentType, reason: targetCheck.reason }, 'Cron: managed command target rejected');
+      reportCronFailure(serverLink, jobId, executionId, `Cron managed command rejected: ${targetCheck.reason}`);
+      return;
     }
   }
 
@@ -1947,6 +2025,7 @@ export async function executeCronJob(msg: CronDispatchMessage, serverLink: Serve
       executionId,
       jobName,
       serverLink,
+      sharedActor,
       ownerMachineAuthority,
       occurrenceOrder,
     });

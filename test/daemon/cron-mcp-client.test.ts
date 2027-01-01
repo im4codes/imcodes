@@ -11,7 +11,8 @@ import {
 } from '../../src/daemon/cron-mcp-client.js';
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
 import { DEVICE_TIMEZONE_HEADER } from '../../shared/http-header-names.js';
-import { CRON_COMPLETION_POLICY } from '../../shared/cron-types.js';
+import { CRON_COMPLETION_POLICY, CRON_MANAGED_ROUTE_SEGMENT, CRON_RESTRICTED_MANAGED_ROUTE_SEGMENT } from '../../shared/cron-types.js';
+import { DAEMON_TOKEN_ROUTE_NOT_ALLOWED } from '../../shared/daemon-token-routes.js';
 import {
   CRON_RESTRICTED_ACTOR_EXTERNAL_CLI,
   CRON_RESTRICTED_ACTOR_HEADER,
@@ -29,10 +30,10 @@ const boundIdentity = {
   runtimeServerId: endpoint.serverId,
 };
 
-function okJson(body: unknown): Response {
+function okJson(body: unknown, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(body), {
     status: 200,
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...headers },
   });
 }
 
@@ -190,17 +191,192 @@ describe('cron MCP client', () => {
     });
   });
 
-  it('rejects non-send create actions before HTTP', async () => {
+  it('rejects p2p and unknown create actions before HTTP', async () => {
     const fetchImpl = vi.fn();
 
-    const result = await cronMcpCreate(makeCreateInput({
-      action: { type: 'command', command: '/status' },
+    const p2pResult = await cronMcpCreate(makeCreateInput({
+      action: { type: 'p2p', topic: 'debate', mode: 'standard', participants: ['brain'] },
     }), { ...boundIdentity, fetchImpl });
-
-    expect(result).toMatchObject({
+    expect(p2pResult).toMatchObject({
       status: 'error',
       reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
     });
+
+    const unknownResult = await cronMcpCreate(makeCreateInput({
+      action: { type: 'raw', command: 'echo hi' },
+    }), { ...boundIdentity, fetchImpl });
+    expect(unknownResult).toMatchObject({
+      status: 'error',
+      reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
+    });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it('accepts managed command actions with optional preCheck/onlyWhenIdle, forces selfManaged, strips forged cronControl, and uses versioned write routes', async () => {
+    const fetchImpl = vi.fn(async () => okJson({ id: 'job-cmd-1', job: { id: 'job-cmd-1' } }));
+    const preCheck = {
+      script: 'echo ok',
+      triggerOn: { nonZeroExit: true },
+    };
+
+    const createRes = await cronMcpCreate(makeCreateInput({
+      targetRole: 'brain',
+      targetSessionName: 'deck_sub_worker1',
+      action: {
+        type: 'command',
+        command: '  Check CI status  ',
+        selfManaged: false,
+        onlyWhenIdle: false,
+        cronControl: { contractId: 'forged', version: 999 },
+        preCheck,
+      },
+    }), { ...boundIdentity, fetchImpl });
+
+    expect(createRes.status).toBe('ok');
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    const [createUrl, createInit] = fetchImpl.mock.calls[0] as [string, RequestInit];
+    expect(createUrl).toBe(`https://worker.test/api/server/srv-bound/${CRON_MANAGED_ROUTE_SEGMENT}`);
+    expect(createInit.method).toBe('POST');
+    const createBody = JSON.parse(String(createInit.body));
+    expect(createBody.targetSessionName).toBe('deck_sub_worker1');
+    expect(createBody.action).toEqual({
+      type: 'command',
+      command: 'Check CI status',
+      selfManaged: true,
+      managedTargetOnly: true,
+      onlyWhenIdle: false,
+      preCheck: expect.objectContaining({ script: 'echo ok' }),
+    });
+    expect(createBody.action).not.toHaveProperty('cronControl');
+
+    fetchImpl.mockClear();
+    const updateRes = await cronMcpUpdate({
+      id: 'job-cmd-1',
+      projectName: 'proj',
+      targetSessionName: null,
+      action: {
+        type: 'command',
+        command: 'Updated check',
+        cronControl: { contractId: 'forged', version: 999 },
+      },
+    }, { ...boundIdentity, fetchImpl });
+    expect(updateRes.status).toBe('ok');
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    const [updateUrl, updateInit] = fetchImpl.mock.calls[0] as [string, RequestInit];
+    expect(updateUrl).toBe(`https://worker.test/api/server/srv-bound/${CRON_MANAGED_ROUTE_SEGMENT}/job-cmd-1`);
+    expect(updateInit.method).toBe('PUT');
+    const updateBody = JSON.parse(String(updateInit.body));
+    expect(updateBody.targetSessionName).toBeNull();
+    expect(updateBody.action).toEqual({
+      type: 'command',
+      command: 'Updated check',
+      selfManaged: true,
+      managedTargetOnly: true,
+    });
+    expect(updateBody.action).not.toHaveProperty('cronControl');
+
+    // External-CLI restricted managed command uses dedicated restricted-managed write route.
+    fetchImpl.mockClear();
+    const restrictedRes = await cronMcpCreate(makeCreateInput({
+      action: { type: 'command', command: 'Check restricted' },
+    }), {
+      ...boundIdentity,
+      fetchImpl,
+      loadCronAuthority: async () => ({ authority: null, restrictedExternalCli: true }),
+    });
+    expect(restrictedRes.status).toBe('ok');
+    expect((fetchImpl.mock.calls[0] as [string, RequestInit])[0]).toBe(
+      `https://worker.test/api/server/srv-bound/${CRON_RESTRICTED_MANAGED_ROUTE_SEGMENT}`,
+    );
+  });
+
+  it('fails closed on old servers lacking versioned managed write routes without falling back to /cron', async () => {
+    const oldNotFoundFetch = vi.fn(async () => new Response('404 Not Found', { status: 404 }));
+    const createOld = await cronMcpCreate(makeCreateInput({
+      action: { type: 'command', command: 'Check status' },
+    }), { ...boundIdentity, fetchImpl: oldNotFoundFetch });
+    expect(createOld).toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.FEATURE_DISABLED });
+    expect(oldNotFoundFetch).toHaveBeenCalledTimes(1);
+    expect((oldNotFoundFetch.mock.calls[0] as [string, RequestInit])[0]).toBe(
+      `https://worker.test/api/server/srv-bound/${CRON_MANAGED_ROUTE_SEGMENT}`,
+    );
+
+    const oldAllowlistFetch = vi.fn(async () => new Response(JSON.stringify({ error: DAEMON_TOKEN_ROUTE_NOT_ALLOWED }), {
+      status: 403,
+      headers: { 'Content-Type': 'application/json' },
+    }));
+    const updateOld = await cronMcpUpdate({
+      id: 'job-1',
+      projectName: 'proj',
+      action: { type: 'command', command: 'Check status' },
+    }, { ...boundIdentity, fetchImpl: oldAllowlistFetch });
+    expect(updateOld).toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.FEATURE_DISABLED });
+    expect(oldAllowlistFetch).toHaveBeenCalledTimes(1);
+    expect((oldAllowlistFetch.mock.calls[0] as [string, RequestInit])[0]).toBe(
+      `https://worker.test/api/server/srv-bound/${CRON_MANAGED_ROUTE_SEGMENT}/job-1`,
+    );
+
+    // Genuine missing job on a new server still surfaces not_found (not FEATURE_DISABLED).
+    const missingJobFetch = vi.fn(async () => new Response(JSON.stringify({ error: 'not_found' }), {
+      status: 404,
+      headers: { 'Content-Type': 'application/json' },
+    }));
+    const missingJob = await cronMcpUpdate({
+      id: 'job-missing',
+      projectName: 'proj',
+      action: { type: 'command', command: 'Check status' },
+    }, { ...boundIdentity, fetchImpl: missingJobFetch });
+    expect(missingJob).toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.INTERNAL_ERROR, message: 'not_found' });
+
+    // Legacy send create continues using existing /cron route; project-scoped updates always use /cron-managed.
+    const sendFetch = vi.fn(async () => okJson({ id: 'send-1' }));
+    const sendOk = await cronMcpCreate(makeCreateInput(), { ...boundIdentity, fetchImpl: sendFetch });
+    expect(sendOk.status).toBe('ok');
+    expect((sendFetch.mock.calls[0] as [string, RequestInit])[0]).toBe('https://worker.test/api/server/srv-bound/cron');
+
+    const fieldOnlyOld = await cronMcpUpdate({
+      id: 'job-other',
+      projectName: 'proj',
+      expectedProjectName: 'proj',
+      name: 'Renamed',
+    }, { ...boundIdentity, fetchImpl: oldNotFoundFetch });
+    expect(fieldOnlyOld).toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.FEATURE_DISABLED });
+    expect((oldNotFoundFetch.mock.calls[1] as [string, RequestInit])[0]).toBe(
+      `https://worker.test/api/server/srv-bound/${CRON_MANAGED_ROUTE_SEGMENT}/job-other`,
+    );
+
+    const sendReplaceOld = await cronMcpUpdate({
+      id: 'job-other',
+      projectName: 'proj',
+      expectedProjectName: 'proj',
+      action: { type: 'send', target: 'w1', message: 'hi' },
+    }, { ...boundIdentity, fetchImpl: oldAllowlistFetch });
+    expect(sendReplaceOld).toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.FEATURE_DISABLED });
+    expect((oldAllowlistFetch.mock.calls[1] as [string, RequestInit])[0]).toBe(
+      `https://worker.test/api/server/srv-bound/${CRON_MANAGED_ROUTE_SEGMENT}/job-other`,
+    );
+  });
+
+  it('rejects empty command or invalid preCheck on command create/update before HTTP', async () => {
+    const fetchImpl = vi.fn();
+
+    const emptyCmd = await cronMcpCreate(makeCreateInput({
+      action: { type: 'command', command: '   ' },
+    }), { ...boundIdentity, fetchImpl });
+    expect(emptyCmd).toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.VALIDATION_FAILED });
+
+    const badPreCheck = await cronMcpUpdate({
+      id: 'job-1',
+      projectName: 'proj',
+      action: { type: 'command', command: 'check', preCheck: { script: '' } },
+    }, { ...boundIdentity, fetchImpl });
+    expect(badPreCheck).toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.VALIDATION_FAILED });
+
+    const badIdle = await cronMcpCreate(makeCreateInput({
+      action: { type: 'command', command: 'check', onlyWhenIdle: 'yes' },
+    }), { ...boundIdentity, fetchImpl });
+    expect(badIdle).toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.VALIDATION_FAILED });
+
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 

@@ -1260,4 +1260,138 @@ describe('daemon cron preCheck async runner, logs, callback & MCP tools', () => 
       else process.env.IMCODES_TEST_EXPECTED_EXEC_DIR = prevExpectedExecDir;
     }
   });
+
+  it('re-validates queued preCheck target and uses latest cwd after acquiring a slot', async () => {
+    const resolvers: Array<(res: { exitCode: number; timedOut: boolean; durationMs: number; stdout: string; stderr: string }) => void> = [];
+    const started: Array<{ jobId: string; defaultCwd?: string; env?: Record<string, string> }> = [];
+    __setCronPreCheckRunnerForTests((_preCheck, ctx) => {
+      started.push({ jobId: ctx.jobId, defaultCwd: ctx.defaultCwd, env: ctx.env });
+      return new Promise((resolve) => {
+        resolvers.push(resolve);
+      });
+    });
+
+    const baseSession = {
+      name: 'deck_proj_brain',
+      projectName: 'proj',
+      role: 'brain',
+      agentType: 'claude-code',
+      runtimeType: 'process' as const,
+      projectDir: '/tmp/old-proj',
+      state: 'idle' as const,
+      restarts: 0,
+      restartTimestamps: [],
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    let currentSession = { ...baseSession };
+    (getSession as ReturnType<typeof vi.fn>).mockImplementation((name: string) => (name === 'deck_proj_brain' ? currentSession : undefined));
+
+    // Fill all 8 concurrency slots.
+    for (let i = 1; i <= 8; i += 1) {
+      await executeCronJob({
+        type: CRON_MSG.DISPATCH,
+        serverId: 'srv-1',
+        jobId: `job-slot-${i}`,
+        jobName: `Slot ${i}`,
+        executionId: `exec-slot-${i}`,
+        projectName: 'proj',
+        targetRole: 'brain',
+        action: {
+          type: 'command',
+          command: 'hold',
+          preCheck: { script: 'hold', timeoutMs: 60_000, triggerOn: { nonZeroExit: true } },
+        },
+      }, mockServerLink as never);
+    }
+    expect(started).toHaveLength(8);
+
+    // Queue 9th restricted managed job (with asyncCallback) while target is still claude-code.
+    await executeCronJob({
+      type: CRON_MSG.DISPATCH,
+      serverId: 'srv-1',
+      jobId: 'job-slot-blocked',
+      jobName: 'Blocked After Wait',
+      executionId: 'exec-slot-blocked',
+      projectName: 'proj',
+      targetRole: 'brain',
+      action: {
+        type: 'command',
+        command: 'blocked',
+        managedTargetOnly: true,
+        preCheck: { script: 'must-not-run', asyncCallback: true, timeoutMs: 60_000, triggerOn: { nonZeroExit: true } },
+      },
+    }, mockServerLink as never);
+
+    // Queue 10th restricted managed job while projectDir is /tmp/old-proj.
+    await executeCronJob({
+      type: CRON_MSG.DISPATCH,
+      serverId: 'srv-1',
+      jobId: 'job-slot-cwd',
+      jobName: 'Updated Cwd',
+      executionId: 'exec-slot-cwd',
+      projectName: 'proj',
+      targetRole: 'brain',
+      action: {
+        type: 'command',
+        command: 'cwd check',
+        managedTargetOnly: true,
+        preCheck: { script: 'run-new-cwd', timeoutMs: 60_000, triggerOn: { nonZeroExit: true } },
+      },
+    }, mockServerLink as never);
+
+    // While 9th job waits for a slot, switch target to shell -> slot release MUST reject before callback/spawn.
+    currentSession = { ...baseSession, agentType: 'shell' };
+    resolvers[0]!({ exitCode: 0, timedOut: false, durationMs: 5, stdout: '', stderr: '' });
+    await waitFor(() => sentResults.find((m) => m.jobId === 'job-slot-blocked' && m.status === 'error'), 5_000);
+    expect(started.some((s) => s.jobId === 'job-slot-blocked')).toBe(false);
+    expect(sentResults.find((m) => m.jobId === 'job-slot-blocked' && m.status === 'error')?.detail)
+      .toContain('managed_command_raw_target_forbidden');
+
+    // Because job-slot-blocked threw and released the slot immediately, job-slot-cwd also saw shell and was rejected without spawning.
+    await waitFor(() => sentResults.find((m) => m.jobId === 'job-slot-cwd' && m.status === 'error'), 5_000);
+    expect(started.some((s) => s.jobId === 'job-slot-cwd')).toBe(false);
+
+    // Queue an 11th job while target is claude-code with /tmp/old-proj, switch projectDir to /tmp/new-proj before releasing slot 2.
+    currentSession = { ...baseSession, agentType: 'claude-code', projectDir: '/tmp/old-proj' };
+    // Saturate slot 1 again so the 11th job queues behind slots 1..8.
+    await executeCronJob({
+      type: CRON_MSG.DISPATCH,
+      serverId: 'srv-1',
+      jobId: 'job-slot-resat',
+      jobName: 'Re-saturate',
+      executionId: 'exec-slot-resat',
+      projectName: 'proj',
+      targetRole: 'brain',
+      action: { type: 'command', command: 'hold', preCheck: { script: 'hold', timeoutMs: 60_000, triggerOn: { nonZeroExit: true } } },
+    }, mockServerLink as never);
+    await waitFor(() => started.find((s) => s.jobId === 'job-slot-resat'), 5_000);
+
+    await executeCronJob({
+      type: CRON_MSG.DISPATCH,
+      serverId: 'srv-1',
+      jobId: 'job-slot-cwd-ok',
+      jobName: 'Updated Cwd Ok',
+      executionId: 'exec-slot-cwd-ok',
+      projectName: 'proj',
+      targetRole: 'brain',
+      action: {
+        type: 'command',
+        command: 'cwd ok',
+        managedTargetOnly: true,
+        preCheck: { script: 'run-new-cwd', timeoutMs: 60_000, triggerOn: { nonZeroExit: true } },
+      },
+    }, mockServerLink as never);
+    currentSession = { ...baseSession, agentType: 'claude-code', projectDir: '/tmp/new-proj' };
+    resolvers[1]!({ exitCode: 0, timedOut: false, durationMs: 5, stdout: '', stderr: '' });
+    await waitFor(() => started.find((s) => s.jobId === 'job-slot-cwd-ok'), 5_000);
+    expect(started.find((s) => s.jobId === 'job-slot-cwd-ok')?.defaultCwd).toBe('/tmp/new-proj');
+
+    // Drain remaining active slots cleanly.
+    await waitFor(() => resolvers.length >= 10, 5_000);
+    for (const r of resolvers.slice(2)) {
+      r({ exitCode: 0, timedOut: false, durationMs: 5, stdout: '', stderr: '' });
+    }
+    await waitFor(() => sentResults.filter((m) => m.status === CRON_EXECUTION_STATUS_SKIPPED_OK).length >= 10, 5_000);
+  });
 });

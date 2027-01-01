@@ -150,7 +150,8 @@ import { outboundRoutes } from './routes/outbound.js';
 import { botRoutes } from './routes/bot.js';
 import { teamRoutes } from './routes/team.js';
 import { sharedContextRoutes } from './routes/shared-context.js';
-import { cronApiRoutes, cronRestrictedApiRoutes } from './routes/cron-api.js';
+import { cronApiRoutes, cronManagedApiRoutes, cronManagedRestrictedApiRoutes, cronRestrictedApiRoutes } from './routes/cron-api.js';
+import { CRON_MANAGED_ROUTE_SEGMENT, CRON_RESTRICTED_MANAGED_ROUTE_SEGMENT } from '../../shared/cron-types.js';
 import { pushRoutes } from './routes/push.js';
 import { mobileAssistantRoutes } from './routes/mobile-assistant.js';
 import { startMobileAssistantCluster, stopMobileAssistantCluster } from './services/mobile-assistant-hub.js';
@@ -1159,6 +1160,8 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
   app.route('/api/cron', cronApiRoutes);
   app.route('/api/server/:serverId/cron', cronApiRoutes);
   app.route('/api/server/:serverId/cron-restricted', cronRestrictedApiRoutes);
+  app.route(`/api/server/:serverId/${CRON_MANAGED_ROUTE_SEGMENT}`, cronManagedApiRoutes);
+  app.route(`/api/server/:serverId/${CRON_RESTRICTED_MANAGED_ROUTE_SEGMENT}`, cronManagedRestrictedApiRoutes);
   app.route('/api/push', pushRoutes);
   app.route(MOBILE_ASSISTANT_API_PREFIX, mobileAssistantRoutes);
   app.route('/api/quick-data', quickDataRoutes);

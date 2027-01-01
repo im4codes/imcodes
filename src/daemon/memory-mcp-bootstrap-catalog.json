@@ -1453,7 +1453,7 @@
     },
     {
       "name": "cron_create",
-      "description": "Cross-session send (deterministic tasks: cron_create_self + preCheck). Min 5 minutes (<20m: shortIntervalReason).",
+      "description": "Same-project command (+preCheck) or send (self: cron_create_self + preCheck; deterministic tasks). Min 5 minutes (<20m: shortIntervalReason).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1466,17 +1466,17 @@
             "description": "Min 5m (<20m: shortIntervalReason)."
           },
           "shortIntervalReason": {
-            "description": "Required if <20m.",
             "type": "string"
           },
           "projectName": {
             "type": "string"
           },
           "targetRole": {
+            "description": "Main role.",
             "type": "string"
           },
           "targetSessionName": {
-            "description": "Sibling source.",
+            "description": "deck_<proj>_<role>|deck_sub_*|null.",
             "type": [
               "string",
               "null"
@@ -1488,7 +1488,7 @@
               "type": "string"
             },
             "additionalProperties": {},
-            "description": "{type:\"send\",...}; onlyWhenIdle=true default."
+            "description": "{type:\"command\",command,preCheck?}|{type:\"send\",...} (onlyWhenIdle=true)."
           },
           "timezone": {
             "type": "string"
@@ -1543,7 +1543,7 @@
     },
     {
       "name": "cron_update",
-      "description": "Update cron (min 5 minutes; <20m: shortIntervalReason).",
+      "description": "Update same-project command/send cron (min 5 minutes; <20m: shortIntervalReason).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1568,14 +1568,14 @@
             "type": "string"
           },
           "targetSessionName": {
-            "description": "Sibling source.",
+            "description": "deck_<proj>_<role>|deck_sub_*|null.",
             "type": [
               "string",
               "null"
             ]
           },
           "action": {
-            "description": "{type:\"send\",...}; onlyWhenIdle=true default.",
+            "description": "command/send action.",
             "type": "object",
             "propertyNames": {
               "type": "string"
@@ -1583,11 +1583,9 @@
             "additionalProperties": {}
           },
           "timezone": {
-            "description": "Cron timezone only.",
             "type": "string"
           },
           "expiresAt": {
-            "description": "<=90d; future sends only.",
             "type": [
               "number",
               "string",
@@ -5162,7 +5160,7 @@
     },
     {
       "name": "cron_create",
-      "description": "Cross-session send (deterministic tasks: cron_create_self + preCheck). Min 5 minutes (<20m: shortIntervalReason).",
+      "description": "Same-project command (+preCheck) or send (self: cron_create_self + preCheck; deterministic tasks). Min 5 minutes (<20m: shortIntervalReason).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -5175,17 +5173,17 @@
             "description": "Min 5m (<20m: shortIntervalReason)."
           },
           "shortIntervalReason": {
-            "description": "Required if <20m.",
             "type": "string"
           },
           "projectName": {
             "type": "string"
           },
           "targetRole": {
+            "description": "Main role.",
             "type": "string"
           },
           "targetSessionName": {
-            "description": "Sibling source.",
+            "description": "deck_<proj>_<role>|deck_sub_*|null.",
             "type": [
               "string",
               "null"
@@ -5197,7 +5195,7 @@
               "type": "string"
             },
             "additionalProperties": {},
-            "description": "{type:\"send\",...}; onlyWhenIdle=true default."
+            "description": "{type:\"command\",command,preCheck?}|{type:\"send\",...} (onlyWhenIdle=true)."
           },
           "timezone": {
             "type": "string"
@@ -5252,7 +5250,7 @@
     },
     {
       "name": "cron_update",
-      "description": "Update cron (min 5 minutes; <20m: shortIntervalReason).",
+      "description": "Update same-project command/send cron (min 5 minutes; <20m: shortIntervalReason).",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -5277,14 +5275,14 @@
             "type": "string"
           },
           "targetSessionName": {
-            "description": "Sibling source.",
+            "description": "deck_<proj>_<role>|deck_sub_*|null.",
             "type": [
               "string",
               "null"
             ]
           },
           "action": {
-            "description": "{type:\"send\",...}; onlyWhenIdle=true default.",
+            "description": "command/send action.",
             "type": "object",
             "propertyNames": {
               "type": "string"
@@ -5292,11 +5290,9 @@
             "additionalProperties": {}
           },
           "timezone": {
-            "description": "Cron timezone only.",
             "type": "string"
           },
           "expiresAt": {
-            "description": "<=90d; future sends only.",
             "type": [
               "number",
               "string",

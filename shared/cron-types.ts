@@ -143,6 +143,15 @@ export const CRON_DELIVERY_LEDGER_CAPABILITY_V2 = 'cron_delivery_ledger_v2';
 /** Static capability advertised by daemons that understand supervision_cron_control_v3. */
 export const CRON_CONTROL_CAPABILITY_V3 = 'cron_control_v3';
 
+/** Static capability advertised by daemons that preserve and enforce `managedTargetOnly` on command crons. */
+export const CRON_MANAGED_TARGET_ONLY_CAPABILITY_V1 = 'cron_managed_target_only_v1';
+
+/** Dedicated versioned daemon route segment for `managedTargetOnly` MCP command writes (old servers fail closed before DB write). */
+export const CRON_MANAGED_ROUTE_SEGMENT = 'cron-managed' as const;
+
+/** Dedicated versioned restricted route segment for external-CLI `managedTargetOnly` command writes. */
+export const CRON_RESTRICTED_MANAGED_ROUTE_SEGMENT = 'cron-restricted-managed' as const;
+
 /** Canonical non-error detail recorded when a newer occurrence supersedes an older queued occurrence. */
 export const CRON_SUPERSEDED_DETAIL = 'Superseded by a newer queued occurrence of the same job';
 
@@ -215,7 +224,7 @@ export const CRON_CONTROL_TRUSTED_SYSTEM_CLAUSE =
 
 /** Permanent script-first scheduling guidance injected into managed session system prompts. */
 export const CRON_SCRIPT_FIRST_SYSTEM_GUIDANCE =
-  'Scheduled tasks: for deterministic/structured/repeatable work (health/log/file/repo/API checks, sync/cleanup, remote cmds), prefer script-first preCheck (cron_create_self/cron_update_self: script + triggerOn). No triggerOn match skips AI (0 tokens); non-zero exit, timeout, or matched output rule wakes AI with {{exitCode}}, {{stdout}}, {{stderr}}, {{matchedRules}}, {{logFile}}; asyncCallback: true for >15m jobs. Controlled nodes (Host CLI Control/unshared owner host, exec on): CLI (`imcodes`/`$IMCODES_BIN`): `machines --json`, `exec <nodeId> [--shell <shell>] [--timeout <ms>] [--json] (--stdin | -- <cmd>)` (exit/124/125/1), `file send|fetch`, `port-forward open|list|close`, `rcu <nodeId> <tool>` (`shell_session1 -- <cmd>`). preCheck SDKs: Python `from imcodes import Imcodes` (`PYTHONPATH`/`$IMCODES_PYTHON_SDK`, `with im.port_forward(...)`, `exec_many(...)`); TS `imcodes/sdk` (`$IMCODES_TS_SDK`). No-preCheck cron: judgment/keepalive only. Visual-output or external-publishing schedules must add visual sampling and fail-closed gating (never ship on exit 0 alone), and warn the user if visual gates/tools are missing.';
+  'Scheduled tasks: for deterministic/structured/repeatable work (health/log/file/repo/API checks, sync/cleanup, remote cmds), prefer script-first preCheck (cron_create_self/cron_update_self/cron_create/cron_update, same-project: script + triggerOn). No triggerOn match skips AI (0 tokens); non-zero exit, timeout, or matched output rule wakes AI with {{exitCode}}, {{stdout}}, {{stderr}}, {{matchedRules}}, {{logFile}}; asyncCallback: true for >15m jobs. Controlled nodes (Host CLI Control/unshared owner host, exec on): CLI (`imcodes`/`$IMCODES_BIN`): `machines --json`, `exec <nodeId> [--shell <shell>] [--timeout <ms>] [--json] (--stdin | -- <cmd>)` (exit/124/125/1), `file send|fetch`, `port-forward open|list|close`, `rcu <nodeId> <tool>` (`shell_session1 -- <cmd>`). preCheck SDKs: Python `from imcodes import Imcodes` (`PYTHONPATH`/`$IMCODES_PYTHON_SDK`, `with im.port_forward(...)`, `exec_many(...)`); TS `imcodes/sdk` (`$IMCODES_TS_SDK`). No-preCheck cron: judgment/keepalive only. Visual-output or external-publishing schedules must add visual sampling and fail-closed gating (never ship on exit 0 alone), and warn the user if visual gates/tools are missing.';
 
 /** Mandatory naming-language rule injected into managed session system prompts. */
 export const CRON_JOB_NAME_LANGUAGE_RULE =
@@ -352,6 +361,8 @@ export interface CronCommandAction {
   onlyWhenIdle?: boolean;
   /** Marks a runtime-bound self cron whose prompt should include lifecycle controls. */
   selfManaged?: boolean;
+  /** Marks an MCP-managed command cron restricted to same-project non-raw, non-clone agent targets. */
+  managedTargetOnly?: boolean;
   /** Server-authored, restart-durable registration for the immutable control contract. */
   cronControl?: CronControlRegistration;
   /** Optional async pre-check script that gates dispatching `command` on abnormal results. */

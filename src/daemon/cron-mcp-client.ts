@@ -1,6 +1,8 @@
 import {
   CRON_COMPLETION_POLICY,
+  CRON_MANAGED_TARGET_ONLY_CAPABILITY_V1,
   type CronAction,
+  type CronCommandAction,
   type CronCompletionPolicy,
   type CronScriptPreCheck,
   type CronSendAction,
@@ -11,7 +13,7 @@ import type { MCPFeatureFlagValues } from '../../shared/memory-mcp-feature-flags
 import { validateMcpCronAction } from './cron-action-validator.js';
 import { DEVICE_TIMEZONE_HEADER } from '../../shared/http-header-names.js';
 import { normalizeClientTimezone } from '../../shared/client-timezone.js';
-import { daemonApiUrl, type DaemonHttpMethod } from '../../shared/daemon-token-routes.js';
+import { DAEMON_TOKEN_ROUTE_NOT_ALLOWED, daemonApiUrl, type DaemonHttpMethod } from '../../shared/daemon-token-routes.js';
 import {
   isSharedMachineAuthorityInvalidationResponse,
   resolveDaemonServerAuthHeaders,
@@ -116,6 +118,8 @@ export interface CronUpdateInput extends MemoryMcpSourceProvenance {
   cronExpr?: string;
   shortIntervalReason?: string;
   projectName?: string;
+  /** Caller project asserted against the locked DB row on MCP updates. */
+  expectedProjectName?: string;
   targetRole?: string;
   targetSessionName?: string | null;
   action?: unknown;
@@ -186,10 +190,17 @@ function cronUrl(
   suffix: string,
   method: DaemonHttpMethod,
   restrictedExternalCli = false,
+  managedCommandWrite = false,
 ): string {
-  const path = restrictedExternalCli
-    ? `/api/server/${encodeURIComponent(runtimeServerId)}/cron-restricted${suffix}`
-    : `/api/server/${encodeURIComponent(runtimeServerId)}/cron${suffix}`;
+  // Keep literal path segments here so the static daemon-route inventory guard resolves each mount exactly.
+  const encodedId = encodeURIComponent(runtimeServerId);
+  const path = managedCommandWrite
+    ? (restrictedExternalCli
+      ? `/api/server/${encodedId}/cron-restricted-managed${suffix}`
+      : `/api/server/${encodedId}/cron-managed${suffix}`)
+    : (restrictedExternalCli
+      ? `/api/server/${encodedId}/cron-restricted${suffix}`
+      : `/api/server/${encodedId}/cron${suffix}`);
   return daemonApiUrl(cleanBaseUrl(endpoint.workerUrl), method, path);
 }
 
@@ -274,6 +285,7 @@ async function requestCron(
   pathSuffix: string,
   init: Omit<RequestInit, 'headers'> & { headers?: Record<string, string> },
   options: CronMcpClientOptions,
+  managedCommandWrite = false,
 ): Promise<CronMcpResult<{ body: unknown }>> {
   const fetchImpl = options.fetchImpl ?? fetch;
   const method = ((init.method ?? 'GET').toUpperCase()) as DaemonHttpMethod;
@@ -298,7 +310,7 @@ async function requestCron(
   } catch {
     return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'shared machine authority unavailable');
   }
-  const url = cronUrl(endpoint, runtimeServerId, pathSuffix, method, useRestrictedRoute);
+  const url = cronUrl(endpoint, runtimeServerId, pathSuffix, method, useRestrictedRoute, managedCommandWrite);
   const runCronFetch = async (authority: string | null) => {
     const headers = await resolveDaemonServerAuthHeaders(
       { ...endpoint, sharedMachineAuthority: authority },
@@ -343,6 +355,20 @@ async function requestCron(
             };
           }
           if (!res.ok) {
+            const record = body && typeof body === 'object' ? body as Record<string, unknown> : null;
+            const isLegacyManagedRouteRejection = managedCommandWrite && (
+              (res.status === 404 && record?.error !== 'not_found')
+              || (res.status === 403 && record?.error === DAEMON_TOKEN_ROUTE_NOT_ALLOWED)
+            );
+            if (isLegacyManagedRouteRejection) {
+              return {
+                result: error(
+                  MCP_ERROR_REASONS.FEATURE_DISABLED,
+                  `Server upgrade required: project-scoped and managed command cron writes require ${CRON_MANAGED_TARGET_ONLY_CAPABILITY_V1}`,
+                ) as CronMcpResult<{ body: unknown }>,
+                authorityInvalidated: false,
+              };
+            }
             const failureReason = res.status === 403
               ? MCP_ERROR_REASONS.SCOPE_FORBIDDEN
               : MCP_ERROR_REASONS.INTERNAL_ERROR;
@@ -355,7 +381,10 @@ async function requestCron(
               authorityInvalidated: isSharedMachineAuthorityInvalidationResponse(res, body),
             };
           }
-          return { result: { status: 'ok', body } as CronMcpResult<{ body: unknown }>, authorityInvalidated: false };
+          return {
+            result: { status: 'ok', body } as CronMcpResult<{ body: unknown }>,
+            authorityInvalidated: false,
+          };
         },
       );
       return outcome;
@@ -421,6 +450,7 @@ function buildUpdateBody(input: CronUpdateInput, action: CronAction | undefined)
     ...(input.cronExpr !== undefined ? { cronExpr: input.cronExpr } : {}),
     ...(input.shortIntervalReason !== undefined ? { shortIntervalReason: input.shortIntervalReason } : {}),
     ...(input.projectName !== undefined ? { projectName: input.projectName } : {}),
+    ...(input.expectedProjectName !== undefined ? { expectedProjectName: input.expectedProjectName } : {}),
     ...(input.targetRole !== undefined ? { targetRole: input.targetRole } : {}),
     ...(input.targetSessionName !== undefined ? { targetSessionName: input.targetSessionName } : {}),
     ...(action !== undefined ? { action } : {}),
@@ -455,6 +485,10 @@ export async function cronMcpUpdateSelf(
   }, options);
 }
 
+function requiresManagedCommandWriteRoute(action: CronAction | undefined): boolean {
+  return action?.type === 'command' && action.managedTargetOnly === true;
+}
+
 export async function cronMcpCreate(
   input: CronCreateInput,
   options: CronMcpClientOptions = {},
@@ -472,14 +506,14 @@ export async function cronMcpCreate(
   return requestCron(identity.endpoint, identity.runtimeServerId, '', {
     method: 'POST',
     body: JSON.stringify(buildCreateBody(input, identity.runtimeServerId, actionResult.action)),
-  }, options);
+  }, options, requiresManagedCommandWriteRoute(actionResult.action));
 }
 
 export async function cronMcpUpdate(
   input: CronUpdateInput,
   options: CronMcpClientOptions = {},
 ): Promise<CronMcpResult<{ body: unknown }>> {
-  let action: CronSendAction | undefined;
+  let action: CronSendAction | CronCommandAction | undefined;
   if (input.action !== undefined) {
     const actionResult = validateMcpCronAction(input.action, buildMemoryMcpSourceProvenance({
       sourceSessionName: input.sourceSessionName,
@@ -494,10 +528,12 @@ export async function cronMcpUpdate(
   const identity = await getEndpoint(options);
   if ('status' in identity) return identity;
   const suffix = `/${encodeURIComponent(input.id)}${input.force ? '?force=true' : ''}`;
+  const useManagedRoute = requiresManagedCommandWriteRoute(action)
+    || (typeof input.expectedProjectName === 'string' && input.expectedProjectName.length > 0);
   return requestCron(identity.endpoint, identity.runtimeServerId, suffix, {
     method: 'PUT',
     body: JSON.stringify(buildUpdateBody(input, action)),
-  }, options);
+  }, options, useManagedRoute);
 }
 
 export async function cronMcpDelete(

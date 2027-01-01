@@ -36,6 +36,7 @@ import { USAGE_INGEST_ROUTE_SUFFIX } from './usage-analytics.js';
 import { PORT_FORWARD_API_PATH } from './port-forward.js';
 import { LOCAL_PREVIEW_BOOKMARKS_API_PATH } from './local-preview-bookmarks.js';
 import { VOICE_HOTWORDS_API_PATH } from './voice-hotwords.js';
+import { CRON_MANAGED_ROUTE_SEGMENT, CRON_RESTRICTED_MANAGED_ROUTE_SEGMENT } from './cron-types.js';
 import { CRON_RESTRICTED_ROUTE_SEGMENT } from './shared-machine-authority.js';
 import { CLI_CONTROL_DAEMON_SUBPATH } from './cli-control.js';
 import { MCP_EXTENSIONS_API_PATH, MCP_EXTENSIONS_INVOKE_API_PATH } from './mcp-extensions.js';
@@ -263,6 +264,12 @@ export const DAEMON_TOKEN_ROUTES: readonly DaemonTokenRoute[] = [
   full('PATCH', `${server}/${CRON_RESTRICTED_ROUTE_SEGMENT}/:id/status`),
   full('GET', `${server}/${CRON_RESTRICTED_ROUTE_SEGMENT}/executions`),
   full('GET', `${server}/${CRON_RESTRICTED_ROUTE_SEGMENT}/:id/executions`),
+  // Dedicated versioned write mounts for managedTargetOnly MCP command jobs:
+  // old servers never registered these routes, so mixed-version writes fail closed before any DB change.
+  full('POST', `${server}/${CRON_MANAGED_ROUTE_SEGMENT}`),
+  full('PUT', `${server}/${CRON_MANAGED_ROUTE_SEGMENT}/:id`),
+  full('POST', `${server}/${CRON_RESTRICTED_MANAGED_ROUTE_SEGMENT}`),
+  full('PUT', `${server}/${CRON_RESTRICTED_MANAGED_ROUTE_SEGMENT}/:id`),
   full('GET', MCP_EXTENSIONS_API_PATH),
   full('POST', MCP_EXTENSIONS_INVOKE_API_PATH),
   full('POST', '/api/shared-context/memory/:id/retire'),

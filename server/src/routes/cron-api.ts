@@ -54,7 +54,13 @@ type CronRouteEnv = { Bindings: Env; Variables: { userId: string; role: string; 
 
 export const cronApiRoutes = new Hono<CronRouteEnv>();
 export const cronRestrictedApiRoutes = new Hono<CronRouteEnv>();
+export const cronManagedApiRoutes = new Hono<CronRouteEnv>();
+export const cronManagedRestrictedApiRoutes = new Hono<CronRouteEnv>();
 cronRestrictedApiRoutes.use('*', async (c, next) => {
+  c.set('externalCliRestrictedRoute', true);
+  return next();
+});
+cronManagedRestrictedApiRoutes.use('*', async (c, next) => {
   c.set('externalCliRestrictedRoute', true);
   return next();
 });
@@ -138,6 +144,7 @@ function actionHasCronPreCheck(
 const cronActionSchemaRaw = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('command'), command: z.string().min(1), selfManaged: z.boolean().optional(),
+    managedTargetOnly: z.boolean().optional(),
     onlyWhenIdle: z.boolean().optional(),
     cronControl: cronControlRegistrationSchema.optional(),
     preCheck: cronPreCheckSchema.optional(),
@@ -193,6 +200,7 @@ const cronJobUpdateSchema = z.object({
   cronExpr: z.string().min(1).optional(),
   shortIntervalReason: z.string().optional(),
   projectName: z.string().min(1).max(64).optional(),
+  expectedProjectName: z.string().min(1).max(64).optional(),
   targetRole: z.string().regex(rolePattern).optional(),
   targetSessionName: z.string().regex(sessionNamePattern).nullable().optional(),
   action: cronActionSchema.optional(),
@@ -926,7 +934,13 @@ function validateCronExpr(cronExpr: string, timezone?: string) {
   );
 }
 
-function registerCronApiRoutes(router: Hono<CronRouteEnv>): void {
+function registerCronApiRoutes(
+  router: Hono<CronRouteEnv>,
+  opts: { managedWritesOnly?: boolean } = {},
+): void {
+const managedWritesOnly = opts.managedWritesOnly === true;
+
+if (!managedWritesOnly) {
 // GET /api/cron — list user's cron jobs, optionally filtered by server/project
 router.get('/', requireCronAuth(), async (c) => {
   const routeServerId = getPodStickyServerId(c);
@@ -1015,6 +1029,7 @@ router.get('/', requireCronAuth(), async (c) => {
   });
   return c.json({ jobs: filteredJobs });
 });
+}
 
 // POST /api/cron — create a cron job
 router.post('/', requireCronAuth(), async (c) => {
@@ -1049,7 +1064,13 @@ router.post('/', requireCronAuth(), async (c) => {
   if (await isUserEnterpriseManaged(c.env.DB, authority.actorUserId)) {
     return c.json({ error: CRON_ENTERPRISE_LOCAL_DISPATCH_DISABLED_ERROR }, 403);
   }
-  const unboundAction = normalizeCronActionForPersistence(action, isDaemonReq);
+  const rawUnboundAction = normalizeCronActionForPersistence(action, isDaemonReq);
+  if (managedWritesOnly && rawUnboundAction.type !== 'command') {
+    return c.json({ error: 'invalid_body', reason: 'managed_command_route_requires_command_action' }, 400);
+  }
+  const unboundAction = managedWritesOnly && rawUnboundAction.type === 'command'
+    ? { ...rawUnboundAction, managedTargetOnly: true }
+    : rawUnboundAction;
   if (externalCliRestricted && !isAllowedExternalCliRestrictedCronAction(unboundAction)) {
     return c.json({ error: 'forbidden', reason: 'external_cli_cron_action_not_allowed' }, 403);
   }
@@ -1204,7 +1225,9 @@ router.put('/:id', requireCronAuth(), async (c) => {
     | { kind: 'force_required'; completionPolicy: string }
     | { kind: 'invalid_expr'; error: string; minIntervalMinutes?: number; message?: string }
     | { kind: 'short_interval_reason_required'; error: 'cron_short_interval_reason_required'; thresholdMinutes: number; message: string }
-    | { kind: 'invalid_control'; reason: string };
+    | { kind: 'invalid_control'; reason: string }
+    | { kind: 'invalid_body_managed' }
+    | { kind: 'missing_expected_project_name' };
 
   const txResult: PutTxResult = await runCronWriteTx(c.env.DB, async (tx): Promise<PutTxResult> => {
     const lockedJob = await tx.queryOne<DbCronJob>(
@@ -1243,6 +1266,12 @@ router.put('/:id', requireCronAuth(), async (c) => {
     if (enterpriseBlock.blocked) return { kind: 'enterprise_disabled' };
 
     const updates = { ...parsed.data };
+    if (managedWritesOnly && updates.expectedProjectName === undefined && updates.action?.type !== 'command') {
+      return { kind: 'missing_expected_project_name' };
+    }
+    if (updates.expectedProjectName !== undefined && lockedJob.project_name !== updates.expectedProjectName) {
+      return { kind: 'forbidden', reason: 'cross_project_cron_update_denied' };
+    }
     if (access.scope.shared) updates.projectName = access.scope.projectName ?? undefined;
     const existingParsed = parsePersistedCronAction(lockedJob.action);
     const existingAction = existingParsed.action;
@@ -1334,7 +1363,17 @@ router.put('/:id', requireCronAuth(), async (c) => {
     if (updates.targetRole !== undefined) { sets.push(`target_role = $${idx++}`); vals.push(updates.targetRole); }
     if (updates.targetSessionName !== undefined) { sets.push(`target_session_name = $${idx++}`); vals.push(updates.targetSessionName); }
     if (updates.action !== undefined) {
-      const unboundAction = normalizeCronActionForPersistence(updates.action, isDaemonReq);
+      if (managedWritesOnly && updates.action.type !== 'command' && updates.action.type !== 'send') {
+        return { kind: 'invalid_body_managed' };
+      }
+      const actionToPersist = (
+        existingAction?.type === 'command'
+        && (existingAction.managedTargetOnly === true || managedWritesOnly)
+        && updates.action.type === 'command'
+      )
+        ? { ...updates.action, managedTargetOnly: true }
+        : updates.action;
+      const unboundAction = normalizeCronActionForPersistence(actionToPersist, isDaemonReq);
       const registeredAction = registerSelfManagedCronAction(
         unboundAction,
         jobId,
@@ -1427,6 +1466,12 @@ router.put('/:id', requireCronAuth(), async (c) => {
   if (txResult.kind === 'invalid_control') {
     return c.json({ error: 'invalid_cron_control', reason: txResult.reason }, 400);
   }
+  if (txResult.kind === 'invalid_body_managed') {
+    return c.json({ error: 'invalid_body', reason: 'managed_command_route_requires_command_action' }, 400);
+  }
+  if (txResult.kind === 'missing_expected_project_name') {
+    return c.json({ error: 'invalid_body', reason: 'managed_update_requires_expected_project_name' }, 400);
+  }
 
   await logAudit({
     userId,
@@ -1445,6 +1490,7 @@ router.put('/:id', requireCronAuth(), async (c) => {
   return c.json({ ok: true });
 });
 
+if (!managedWritesOnly) {
 // PATCH /api/cron/:id/status — pause/resume (only active ↔ paused)
 router.patch('/:id/status', requireCronAuth(), async (c) => {
   const preAuthority = await resolveCronDaemonContext(c, getPodStickyServerId(c));
@@ -1829,6 +1875,9 @@ router.get('/:id/executions', requireCronAuth(), async (c) => {
   return c.json({ executions: normalizeCronExecutionRows(executions as Array<Record<string, unknown>>) });
 });
 }
+}
 
 registerCronApiRoutes(cronApiRoutes);
 registerCronApiRoutes(cronRestrictedApiRoutes);
+registerCronApiRoutes(cronManagedApiRoutes, { managedWritesOnly: true });
+registerCronApiRoutes(cronManagedRestrictedApiRoutes, { managedWritesOnly: true });

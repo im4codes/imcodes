@@ -411,6 +411,7 @@ describe('CronManager', () => {
             type: 'command',
             command: 'hello',
             selfManaged: true,
+            managedTargetOnly: true,
             cronControl: {
               contractId: 'supervision_cron_control_v2',
               version: 2,
@@ -457,6 +458,7 @@ describe('CronManager', () => {
       action: {
         type: 'command',
         selfManaged: true,
+        managedTargetOnly: true,
         cronControl: {
           contractId: 'supervision_cron_control_v2',
           version: 2,

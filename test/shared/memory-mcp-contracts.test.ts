@@ -528,11 +528,13 @@ describe('memory MCP shared contracts', () => {
     expect(cronCreate.description).toContain('5 minutes');
     expect((createProps.cronExpr as { description?: string }).description).toContain('5 minutes');
     expect((createProps.targetSessionName as { description?: string }).description).toContain('source session');
+    expect((createProps.targetSessionName as { type?: unknown }).type).toEqual(['string', 'null']);
     expect((createProps.action as { description?: string }).description).toContain('type: "send"');
     expect((createProps.timezone as { description?: string }).description).toContain('cron timezone');
     expect((createProps.expiresAt as { description?: string }).description).toContain('offset-ISO');
     expect((createProps.expiresAt as { description?: string }).description).toContain('future sends only');
     expect(cronUpdate.description).toContain('5 minutes');
+    expect((updateProps.targetSessionName as { type?: unknown }).type).toEqual(['string', 'null']);
     expect((updateProps.action as { description?: string }).description).toContain('send action');
     expect((updateProps.expiresAt as { description?: string }).description).toContain('future sends only');
   });

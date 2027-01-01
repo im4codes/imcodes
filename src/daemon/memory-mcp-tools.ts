@@ -380,6 +380,7 @@ import {
 } from '../../shared/supervision-integration-finalization.js';
 import { advanceSupervisionTaskAfterFinish } from './supervision-convergence-wire.js';
 import { cronMcpCreate, cronMcpCreateSelf, cronMcpDelete, cronMcpList, cronMcpPause, cronMcpResume, cronMcpUpdate, cronMcpUpdateSelf, type CronMcpClientOptions } from './cron-mcp-client.js';
+import { resolveCronTargetForProject } from './cron-target-resolver.js';
 import {
   registerMemoryShortRef,
   resolveMemoryShortRefCandidatesWithStore,
@@ -7766,15 +7767,33 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       const scopedCaller = scopedCallerForDeps(caller, deps);
       const projectName = resolveCronProjectName(caller, deps, args, MEMORY_MCP_TOOL_NAMES.CRON_CREATE);
       if (typeof projectName !== 'string') return projectName;
-      const cronOptions = cronOptionsForCaller(caller, deps);
+      const actionRecord = args.action && typeof args.action === 'object' && !Array.isArray(args.action)
+        ? args.action as Record<string, unknown>
+        : undefined;
+      const actionType = typeof actionRecord?.type === 'string' ? actionRecord.type : undefined;
+      const hasPreCheck = actionRecord?.preCheck !== undefined && actionRecord?.preCheck !== null;
+      const sessions = deps.sendDeps?.listSessions ? deps.sendDeps.listSessions() : listStoredSessions();
+      const target = resolveCronTargetForProject({
+        projectName,
+        targetRole: stringArg(args, 'targetRole'),
+        hasTargetSessionName: Object.prototype.hasOwnProperty.call(args, 'targetSessionName') && args.targetSessionName !== undefined,
+        targetSessionName: args.targetSessionName,
+        actionType,
+        hasPreCheck,
+        isParticipantTurn: scopedCaller.isParticipantTurn,
+        sessions,
+        isCreate: true,
+      });
+      if (!target.ok) return error(target.reason, target.message);
+      const cronOptions = cronOptionsForCaller(scopedCaller, deps);
       if ('status' in cronOptions) return cronOptions;
       return cronCreate({
         name: stringArg(args, 'name') ?? '',
         cronExpr,
         ...(shortIntervalReason !== undefined ? { shortIntervalReason } : {}),
         projectName,
-        targetRole: stringArg(args, 'targetRole'),
-        targetSessionName: stringArg(args, 'targetSessionName') ?? null,
+        targetRole: target.targetRole,
+        targetSessionName: target.targetSessionName,
         action: args.action,
         sourceSessionName: scopedCaller.sourceSessionName ?? scopedCaller.sessionName ?? undefined,
         sourceProjectName: projectName,
@@ -7813,16 +7832,51 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       const scopedCaller = scopedCallerForDeps(caller, deps);
       const projectName = resolveCronProjectName(caller, deps, args, MEMORY_MCP_TOOL_NAMES.CRON_UPDATE);
       if (typeof projectName !== 'string') return projectName;
-      const cronOptions = cronOptionsForCaller(caller, deps);
+      const cronOptions = cronOptionsForCaller(scopedCaller, deps);
       if ('status' in cronOptions) return cronOptions;
+      const actionRecord = args.action && typeof args.action === 'object' && !Array.isArray(args.action)
+        ? args.action as Record<string, unknown>
+        : undefined;
+      const actionType = typeof actionRecord?.type === 'string' ? actionRecord.type : undefined;
+      const hasPreCheck = actionRecord?.preCheck !== undefined && actionRecord?.preCheck !== null;
+      if (actionType === 'command' && hasPreCheck && scopedCaller.isParticipantTurn) {
+        return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'preCheck is only allowed for host owner sessions');
+      }
+      const hasTargetSessionName = Object.prototype.hasOwnProperty.call(args, 'targetSessionName') && args.targetSessionName !== undefined;
+      const requestedTargetRole = stringArg(args, 'targetRole');
+      // Always verify the target job belongs to the caller's project before mutating,
+      // including field-only updates and explicit send replacements.
+      const listed = await cronList({ projectName, limit: MEMORY_MCP_CAPS.CRON_LIST_MAX_LIMIT }, cronOptions);
+      if (listed.status !== 'ok') return listed as unknown as ToolResult;
+      const existingJob = cronJobsFromListBody(listed.body).find((candidate) => candidate.id === id);
+      if (!existingJob) {
+        return error(MCP_ERROR_REASONS.SCOPE_FORBIDDEN, 'scheduled job is not available for the current project');
+      }
+      const existingTarget = { targetRole: existingJob.targetRole, targetSessionName: existingJob.targetSessionName };
+      const effectiveActionType = actionType ?? existingJob.action?.type;
+      const sessions = deps.sendDeps?.listSessions ? deps.sendDeps.listSessions() : listStoredSessions();
+      const target = resolveCronTargetForProject({
+        projectName,
+        targetRole: requestedTargetRole,
+        hasTargetSessionName,
+        targetSessionName: args.targetSessionName,
+        actionType: effectiveActionType,
+        hasPreCheck,
+        isParticipantTurn: scopedCaller.isParticipantTurn,
+        sessions,
+        existingTarget,
+        isCreate: false,
+      });
+      if (!target.ok) return error(target.reason, target.message);
       return cronUpdate({
         id,
         name: stringArg(args, 'name'),
         cronExpr,
         ...(shortIntervalReason !== undefined ? { shortIntervalReason } : {}),
         projectName,
-        targetRole: stringArg(args, 'targetRole'),
-        targetSessionName: stringArg(args, 'targetSessionName') ?? undefined,
+        expectedProjectName: projectName,
+        targetRole: target.targetRole,
+        targetSessionName: target.targetSessionName,
         action: args.action,
         sourceSessionName: scopedCaller.sourceSessionName ?? scopedCaller.sessionName ?? undefined,
         sourceProjectName: projectName,
@@ -10026,11 +10080,11 @@ const schemas = {
   [MEMORY_MCP_TOOL_NAMES.CRON_CREATE]: z.object({
     name: z.string().describe(CRON_JOB_NAME_FIELD_DESC),
     cronExpr: z.string().describe(`Min ${MEMORY_MCP_CAPS.CRON_MIN_INTERVAL_MINUTES}m (<${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m: shortIntervalReason).`),
-    shortIntervalReason: z.string().optional().describe(`Required if <${MEMORY_MCP_CAPS.CRON_AGENT_SHORT_INTERVAL_THRESHOLD_MINUTES}m.`),
+    shortIntervalReason: z.string().optional(),
     projectName: z.string().optional(),
-    targetRole: z.string().optional(),
-    targetSessionName: z.string().nullable().optional().describe('Sibling source.'),
-    action: z.record(z.string(), z.unknown()).describe('{type:"send",...}; onlyWhenIdle=true default.'),
+    targetRole: z.string().optional().describe('Main role.'),
+    targetSessionName: z.string().nullable().optional().describe('deck_<proj>_<role>|deck_sub_*|null.'),
+    action: z.record(z.string(), z.unknown()).describe('{type:"command",command,preCheck?}|{type:"send",...} (onlyWhenIdle=true).'),
     timezone: z.string().optional(),
     expiresAt: z.union([z.number(), z.string(), z.null()]).optional().describe('<=90d; future sends only.'),
     completionPolicy: z.enum([
@@ -10049,10 +10103,10 @@ const schemas = {
     shortIntervalReason: z.string().optional(),
     projectName: z.string().optional(),
     targetRole: z.string().optional(),
-    targetSessionName: z.string().nullable().optional().describe('Sibling source.'),
-    action: z.record(z.string(), z.unknown()).optional().describe('{type:"send",...}; onlyWhenIdle=true default.'),
-    timezone: z.string().optional().describe('Cron timezone only.'),
-    expiresAt: z.union([z.number(), z.string(), z.null()]).optional().describe('<=90d; future sends only.'),
+    targetSessionName: z.string().nullable().optional().describe('deck_<proj>_<role>|deck_sub_*|null.'),
+    action: z.record(z.string(), z.unknown()).optional().describe('command/send action.'),
+    timezone: z.string().optional(),
+    expiresAt: z.union([z.number(), z.string(), z.null()]).optional(),
     completionPolicy: z.enum([
       CRON_COMPLETION_POLICY.RECURRING,
       CRON_COMPLETION_POLICY.UNTIL_COMPLETE,
