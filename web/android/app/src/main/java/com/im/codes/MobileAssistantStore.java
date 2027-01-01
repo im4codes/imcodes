@@ -574,22 +574,183 @@ public final class MobileAssistantStore {
     // ── Account-Scoped Cached Location ───────────────────────────────────────
 
     public boolean saveCachedLocation(JSONObject location, @Nullable String expectedScope, long expectedGen) {
-        if (location == null) return false;
+        return saveAndMergeCachedLocation(location, expectedScope, expectedGen) != null;
+    }
+
+    /**
+     * Store a location fix monotonically for the active account scope. When the
+     * incoming snapshot matches the stored fix (`timestampMs`, `latitude`,
+     * `longitude`), missing or blank place fields (`address`, `locality`) inherit
+     * the previously resolved values so re-reads or partial geocodes never wipe them.
+     *
+     * @return the persisted (possibly merged) snapshot, or {@code null} if rejected
+     */
+    @Nullable
+    public JSONObject saveAndMergeCachedLocation(
+            JSONObject location,
+            @Nullable String expectedScope,
+            long expectedGen) {
+        if (location == null) return null;
         synchronized (STORE_LOCK) {
-            if (expectedGen != ACCOUNT_GENERATION.get()) return false;
+            if (expectedGen != ACCOUNT_GENERATION.get()) return null;
             String currentScope = backing.getString(KEY_ACTIVE_SCOPE, null);
-            if (expectedScope != null && !expectedScope.equals(currentScope)) return false;
-            if (currentScope == null || currentScope.isEmpty()) return false;
+            if (expectedScope != null && !expectedScope.equals(currentScope)) return null;
+            if (currentScope == null || currentScope.isEmpty()) return null;
+            JSONObject existing = readCachedLocationLocked(currentScope);
+            long incomingTs = location.optLong("timestampMs", -1L);
+            if (existing != null && incomingTs >= 0L) {
+                long existingTs = existing.optLong("timestampMs", -1L);
+                if (existingTs > incomingTs) {
+                    return null;
+                }
+            }
+            JSONObject toStore = (existing != null && isSameLocationFix(existing, location))
+                    ? mergeSameFixPlaceFields(existing, location)
+                    : location;
             try {
                 JSONObject env = new JSONObject();
                 env.put("scope", currentScope);
-                env.put("location", location);
+                env.put("location", toStore);
                 backing.putString(KEY_CACHED_LOCATION, env.toString());
-                return true;
+                return cloneJson(toStore);
             } catch (JSONException ignored) {
-                return false;
+                return null;
             }
         }
+    }
+
+    /**
+     * Write reverse-geocoded place fields only if the stored cache still holds the
+     * exact same fix (`timestampMs`, `latitude`, `longitude`) for this account scope.
+     * Returns {@code true} only when new or updated place metadata was persisted.
+     */
+    public boolean enrichCachedLocationIfSameFix(
+            JSONObject enriched,
+            @Nullable String expectedScope,
+            long expectedGen) {
+        if (enriched == null) return false;
+        boolean hasPlace = readTrimmedPlace(enriched, "address") != null
+                || readTrimmedPlace(enriched, "locality") != null;
+        if (!hasPlace) return false;
+        return mergeCachedLocationIfSameFixInternal(enriched, expectedScope, expectedGen, true) != null;
+    }
+
+    /**
+     * Merge a candidate snapshot with the cached place metadata if the cache still
+     * holds the exact same fix (`timestampMs`, `latitude`, `longitude`). Persists
+     * the merged result only when it adds or updates `address`/`locality`.
+     *
+     * @return the merged snapshot when the same fix is still cached, else {@code null}
+     */
+    @Nullable
+    public JSONObject mergeCachedLocationIfSameFix(
+            JSONObject candidate,
+            @Nullable String expectedScope,
+            long expectedGen) {
+        if (candidate == null) return null;
+        return mergeCachedLocationIfSameFixInternal(candidate, expectedScope, expectedGen, false);
+    }
+
+    @Nullable
+    private JSONObject mergeCachedLocationIfSameFixInternal(
+            JSONObject candidate,
+            @Nullable String expectedScope,
+            long expectedGen,
+            boolean requireWrite) {
+        synchronized (STORE_LOCK) {
+            if (expectedGen != ACCOUNT_GENERATION.get()) return null;
+            String currentScope = backing.getString(KEY_ACTIVE_SCOPE, null);
+            if (expectedScope != null && !expectedScope.equals(currentScope)) return null;
+            if (currentScope == null || currentScope.isEmpty()) return null;
+            JSONObject existing = readCachedLocationLocked(currentScope);
+            if (existing == null || !isSameLocationFix(existing, candidate)) {
+                return null;
+            }
+            JSONObject merged = mergeSameFixPlaceFields(existing, candidate);
+            boolean placeChanged = !equalsNullable(
+                    readTrimmedPlace(existing, "address"),
+                    readTrimmedPlace(merged, "address"))
+                    || !equalsNullable(
+                    readTrimmedPlace(existing, "locality"),
+                    readTrimmedPlace(merged, "locality"));
+            if (placeChanged) {
+                try {
+                    JSONObject env = new JSONObject();
+                    env.put("scope", currentScope);
+                    env.put("location", merged);
+                    backing.putString(KEY_CACHED_LOCATION, env.toString());
+                } catch (JSONException ignored) {
+                    return null;
+                }
+            } else if (requireWrite) {
+                return null;
+            }
+            return cloneJson(merged);
+        }
+    }
+
+    private static JSONObject mergeSameFixPlaceFields(JSONObject existing, JSONObject incoming) {
+        JSONObject merged = cloneJson(incoming);
+        mergePlaceField(merged, existing, incoming, "address");
+        mergePlaceField(merged, existing, incoming, "locality");
+        return merged;
+    }
+
+    private static void mergePlaceField(
+            JSONObject target,
+            JSONObject existing,
+            JSONObject incoming,
+            String key) {
+        String incomingVal = readTrimmedPlace(incoming, key);
+        String existingVal = readTrimmedPlace(existing, key);
+        String resolved = incomingVal != null ? incomingVal : existingVal;
+        try {
+            if (resolved != null) {
+                target.put(key, resolved);
+            } else {
+                target.remove(key);
+            }
+        } catch (JSONException ignored) {
+        }
+    }
+
+    @Nullable
+    private static String readTrimmedPlace(JSONObject obj, String key) {
+        Object raw = obj.opt(key);
+        if (!(raw instanceof String)) return null;
+        String trimmed = ((String) raw).trim();
+        return trimmed.isEmpty() ? null : trimmed;
+    }
+
+    private static boolean equalsNullable(@Nullable String a, @Nullable String b) {
+        return a == null ? b == null : a.equals(b);
+    }
+
+    private static JSONObject cloneJson(JSONObject src) {
+        try {
+            return new JSONObject(src.toString());
+        } catch (JSONException ignored) {
+            return src;
+        }
+    }
+
+    @Nullable
+    private JSONObject readCachedLocationLocked(String currentScope) {
+        String raw = backing.getString(KEY_CACHED_LOCATION, null);
+        if (raw == null || raw.isEmpty()) return null;
+        try {
+            JSONObject env = new JSONObject(raw);
+            if (!currentScope.equals(env.optString("scope", ""))) return null;
+            return env.optJSONObject("location");
+        } catch (JSONException ignored) {
+            return null;
+        }
+    }
+
+    private static boolean isSameLocationFix(JSONObject a, JSONObject b) {
+        return a.optLong("timestampMs", Long.MIN_VALUE) == b.optLong("timestampMs", Long.MAX_VALUE)
+                && Double.compare(a.optDouble("latitude", Double.NaN), b.optDouble("latitude", Double.NaN)) == 0
+                && Double.compare(a.optDouble("longitude", Double.NaN), b.optDouble("longitude", Double.NaN)) == 0;
     }
 
     @Nullable

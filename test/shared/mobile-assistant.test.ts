@@ -18,16 +18,20 @@ import {
   exceedsJsonByteLimit,
   isMobileAssistantCommand,
   isMobileAssistantCommandPendingWsMessage,
+  mergeCachedLocationSameFix,
   normalizeCachedLocation,
+  normalizeMobileAssistantPermissionKey,
   normalizeCapabilities,
   normalizeCommandId,
   normalizeDeviceId,
   normalizeMobileAssistantDeepLinkUrl,
   normalizePlatform,
+  resolveMobileAssistantPlace,
   validateMobileAssistantCommandPayload,
 } from '../../shared/mobile-assistant.js';
 import { MCP_TOOL_DISCOVERY_DEFAULT_ACTIVE, MCP_TOOL_GROUPS } from '../../shared/mcp-tool-discovery.js';
 import { DAEMON_TOKEN_ROUTES } from '../../shared/daemon-token-routes.js';
+import { formatGeofenceDistanceLabel } from '../../shared/mobile-assistant-geofences.js';
 
 describe('shared/mobile-assistant contract', () => {
   it('maps every command to a valid capability and keeps MCP tools lazy-discoverable', () => {
@@ -94,6 +98,47 @@ describe('shared/mobile-assistant contract', () => {
       longitude: 121.5,
       timestampMs: 1_000,
     });
+    expect(normalizeCachedLocation({
+      latitude: 30.2741,
+      longitude: 120.1551,
+      timestampMs: 1_000,
+      locality: '  Hangzhou  ',
+      address: '  浙江省杭州市西湖区文一西路969号  ',
+    })).toEqual({
+      latitude: 30.2741,
+      longitude: 120.1551,
+      timestampMs: 1_000,
+      locality: 'Hangzhou',
+      address: '浙江省杭州市西湖区文一西路969号',
+    });
+    // Empty, non-string, or >300-char place strings never reject valid coordinates.
+    const longAddr = 'A'.repeat(MOBILE_ASSISTANT_LIMITS.MAX_LOCATION_TEXT_CHARS + 50);
+    expect(normalizeCachedLocation({
+      latitude: 30.2,
+      longitude: 120.1,
+      timestampMs: 2_000,
+      locality: 12345,
+      address: longAddr,
+    })).toEqual({
+      latitude: 30.2,
+      longitude: 120.1,
+      timestampMs: 2_000,
+      address: 'A'.repeat(MOBILE_ASSISTANT_LIMITS.MAX_LOCATION_TEXT_CHARS),
+    });
+    expect(normalizeCachedLocation({
+      latitude: 30.2,
+      longitude: 120.1,
+      timestampMs: 2_000,
+      locality: '   ',
+      address: '',
+    })).toEqual({
+      latitude: 30.2,
+      longitude: 120.1,
+      timestampMs: 2_000,
+    });
+    expect(resolveMobileAssistantPlace({ locality: 'Hangzhou', address: '浙江省杭州市西湖区文一西路969号' })).toBe('浙江省杭州市西湖区文一西路969号');
+    expect(resolveMobileAssistantPlace({ locality: 'Hangzhou', address: '  ' })).toBe('Hangzhou');
+    expect(resolveMobileAssistantPlace({ locality: null, address: null })).toBeUndefined();
     expect(normalizeCachedLocation({ latitude: 91, longitude: 0 })).toBeNull();
     expect(normalizeCachedLocation({ latitude: 0, longitude: -181 })).toBeNull();
     expect(exceedsJsonByteLimit({ a: 'x'.repeat(100) }, 50)).toBe(true);
@@ -323,5 +368,75 @@ describe('shared/mobile-assistant contract', () => {
     expect(MOBILE_ASSISTANT_SYSTEM_GUIDANCE).toContain('mobile_calendar_manage');
     expect(MOBILE_ASSISTANT_SYSTEM_GUIDANCE).toContain('mobile_alarm_manage');
     expect(MOBILE_ASSISTANT_SYSTEM_GUIDANCE).toContain('group:mobile-assistant');
+  });
+
+  it('merges cached location place metadata only for the exact same fix', () => {
+    const existing = {
+      latitude: 30.2741,
+      longitude: 120.1551,
+      timestampMs: 1_000,
+      locality: 'Hangzhou',
+      address: '浙江省杭州市西湖区文一西路969号',
+    };
+
+    // Pure coordinates or blank/invalid address on the exact same fix keep existing place metadata.
+    expect(mergeCachedLocationSameFix(existing, {
+      latitude: 30.2741,
+      longitude: 120.1551,
+      timestampMs: 1_000,
+    })).toEqual(existing);
+
+    // City-only update on the exact same fix keeps existing full street address while updating locality.
+    expect(mergeCachedLocationSameFix(existing, {
+      latitude: 30.2741,
+      longitude: 120.1551,
+      timestampMs: 1_000,
+      locality: '杭州市',
+      address: '   ',
+    })).toEqual({
+      ...existing,
+      locality: '杭州市',
+    });
+
+    // Different coordinates at the same timestamp never inherit old place metadata.
+    expect(mergeCachedLocationSameFix(existing, {
+      latitude: 31.2304,
+      longitude: 121.4737,
+      timestampMs: 1_000,
+    })).toEqual({
+      latitude: 31.2304,
+      longitude: 121.4737,
+      timestampMs: 1_000,
+    });
+
+    // Newer timestamp never inherits old place metadata.
+    expect(mergeCachedLocationSameFix(existing, {
+      latitude: 30.2741,
+      longitude: 120.1551,
+      timestampMs: 2_000,
+      locality: 'Shanghai',
+    })).toEqual({
+      latitude: 30.2741,
+      longitude: 120.1551,
+      timestampMs: 2_000,
+      locality: 'Shanghai',
+    });
+
+    // iOS snake_case permission keys normalize to canonical camelCase locale/readiness keys.
+    expect(normalizeMobileAssistantPermissionKey('authorized_always')).toBe('authorizedAlways');
+    expect(normalizeMobileAssistantPermissionKey('authorized_when_in_use')).toBe('authorizedWhenInUse');
+    expect(normalizeMobileAssistantPermissionKey('write_only')).toBe('writeOnly');
+    expect(normalizeMobileAssistantPermissionKey('not_determined')).toBe('notDetermined');
+    expect(normalizeMobileAssistantPermissionKey('granted')).toBe('granted');
+    expect(normalizeMobileAssistantPermissionKey(undefined)).toBe('');
+
+    // Distance formatter handles meters, rounding boundary, km, and invalid inputs cleanly.
+    expect(formatGeofenceDistanceLabel(0)).toBe('0m');
+    expect(formatGeofenceDistanceLabel(300)).toBe('300m');
+    expect(formatGeofenceDistanceLabel(999.6)).toBe('1.0km');
+    expect(formatGeofenceDistanceLabel(1_240)).toBe('1.2km');
+    expect(formatGeofenceDistanceLabel(125_400)).toBe('125km');
+    expect(formatGeofenceDistanceLabel(-1)).toBe('');
+    expect(formatGeofenceDistanceLabel(Number.NaN)).toBe('');
   });
 });

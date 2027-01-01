@@ -6,13 +6,19 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { cleanup, render, fireEvent, waitFor } from '@testing-library/preact';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { MOBILE_ASSISTANT_CAPABILITY_LIST } from '@shared/mobile-assistant.js';
+import {
+  MOBILE_ASSISTANT_CAPABILITY_LIST,
+  MOBILE_ASSISTANT_LOCATION_UPDATED_EVENT,
+} from '@shared/mobile-assistant.js';
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
     t: (key: string, opts?: Record<string, unknown>) => {
       if (key === 'mobile_assistant.self_check_result' && opts) {
         return `ready:${opts.ready}/${opts.total}`;
+      }
+      if (key === 'mobile_assistant.current_address' && opts) {
+        return `addr:${opts.address}`;
       }
       return key;
     },
@@ -298,5 +304,262 @@ describe('MobileAssistantSettingsCard', () => {
     await waitFor(() => expect(getByTestId('mobile-assistant-device-name-notice').textContent).toBe('mobile_assistant.device_name_reset_done'));
     await waitFor(() => expect(queryByTestId('mobile-assistant-device-name-reset-btn')).toBeNull());
     expect(input.value).toBe('');
+  });
+
+  it('displays full address in Location row when enabled, falls back to locality, and hides when disabled', async () => {
+    let locationEnabled = true;
+    let cachedLocation: Record<string, unknown> | null = {
+      latitude: 30.2741,
+      longitude: 120.1551,
+      timestampMs: Date.now(),
+      locality: 'Hangzhou',
+      address: '浙江省杭州市西湖区文一西路969号',
+    };
+    const buildStatus = () => ({
+      supported: true,
+      deviceId: 'android-addr',
+      platform: 'android',
+      deviceName: 'Pixel 9',
+      cachedLocation,
+      permissions: {
+        location: { enabled: locationEnabled, permission: 'granted' },
+        backgroundLocation: { enabled: false, permission: 'denied' },
+        alarm: { enabled: false, permission: 'denied' },
+        calendar: { enabled: false, permission: 'denied' },
+        reminders: { enabled: false, permission: 'denied' },
+      },
+    });
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'android',
+      Plugins: {
+        MobileAssistant: {
+          getPersonalAssistantStatus: vi.fn(async () => buildStatus()),
+          setPersonalAssistantCapability: vi.fn(async ({ enabled }: { enabled: boolean }) => {
+            locationEnabled = enabled;
+            return { ok: true };
+          }),
+          syncPersonalAssistantDevice: vi.fn(async () => buildStatus()),
+        },
+      },
+    };
+
+    const { getByTestId, queryByTestId, rerender } = render(<MobileAssistantSettingsCard />);
+    await waitFor(() => expect(getByTestId('mobile-assistant-current-address').textContent).toBe('addr:浙江省杭州市西湖区文一西路969号'));
+
+    // Fallback to locality when address is missing.
+    cachedLocation = {
+      latitude: 30.2741,
+      longitude: 120.1551,
+      timestampMs: Date.now(),
+      locality: 'Hangzhou',
+    };
+    fireEvent(document, new Event('visibilitychange'));
+    await waitFor(() => expect(getByTestId('mobile-assistant-current-address').textContent).toBe('addr:Hangzhou'));
+
+    // Hidden when Location capability is turned off.
+    fireEvent.click(getByTestId('mobile-assistant-toggle-location'));
+    await waitFor(() => expect(queryByTestId('mobile-assistant-current-address')).toBeNull());
+    rerender(<MobileAssistantSettingsCard />);
+    expect(queryByTestId('mobile-assistant-current-address')).toBeNull();
+  });
+
+  it('normalizes iOS snake_case permission keys, shows coords/empty fallback + update time, and refreshes location', async () => {
+    const updatedAddress = '浙江省杭州市余杭区文一西路969号阿里巴巴西溪园区';
+    const fixedTs = 1_700_000_005_000;
+    let cachedLocation: Record<string, unknown> | null = null;
+    const syncDevice = vi.fn(async () => ({ supported: true }));
+    const executeCommand = vi.fn(async () => {
+      cachedLocation = {
+        latitude: 30.2741,
+        longitude: 120.1551,
+        timestampMs: fixedTs,
+        locality: 'Hangzhou',
+        address: updatedAddress,
+      };
+      return { ok: true, data: cachedLocation };
+    });
+
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      Plugins: {
+        MobileAssistant: {
+          getPersonalAssistantStatus: vi.fn(async () => ({
+            supported: true,
+            deviceId: 'ios-16',
+            platform: 'ios',
+            deviceName: 'iPhone 16',
+            cachedLocation,
+            permissions: {
+              location: { enabled: true, permission: 'authorized_when_in_use' },
+              backgroundLocation: { enabled: true, permission: 'authorized_always' },
+              alarm: { enabled: false, permission: 'not_determined' },
+              calendar: { enabled: true, permission: 'write_only' },
+              reminders: { enabled: true, permission: 'authorized_always' },
+            },
+          })),
+          runPermissionSelfCheck: vi.fn(async () => ({
+            supported: true,
+            deviceId: 'ios-16',
+            platform: 'ios',
+            deviceName: 'iPhone 16',
+            cachedLocation,
+            permissions: {
+              location: { enabled: true, permission: 'authorized_when_in_use' },
+              backgroundLocation: { enabled: true, permission: 'authorized_always' },
+              alarm: { enabled: false, permission: 'not_determined' },
+              calendar: { enabled: true, permission: 'write_only' },
+              reminders: { enabled: true, permission: 'authorized_always' },
+            },
+          })),
+          executePersonalAssistantCommand: executeCommand,
+          syncPersonalAssistantDevice: syncDevice,
+        },
+      },
+    };
+
+    const locationEventSpy = vi.fn();
+    window.addEventListener(MOBILE_ASSISTANT_LOCATION_UPDATED_EVENT, locationEventSpy);
+    try {
+      const { getByTestId } = render(<MobileAssistantSettingsCard />);
+      await waitFor(() => expect(getByTestId('mobile-assistant-row-backgroundLocation')).toBeTruthy());
+
+      // iOS snake_case permission badges normalize to camelCase i18n keys + ready/warn classes.
+      const locPill = getByTestId('mobile-assistant-row-location').querySelector('.la-pill');
+      const bgPill = getByTestId('mobile-assistant-row-backgroundLocation').querySelector('.la-pill');
+      const alarmPill = getByTestId('mobile-assistant-row-alarm').querySelector('.la-pill');
+      const calPill = getByTestId('mobile-assistant-row-calendar').querySelector('.la-pill');
+      expect(locPill?.textContent).toBe('mobile_assistant.perm.authorizedWhenInUse');
+      expect(locPill?.className).toContain('is-online');
+      expect(bgPill?.textContent).toBe('mobile_assistant.perm.authorizedAlways');
+      expect(bgPill?.className).toContain('is-online');
+      expect(alarmPill?.textContent).toBe('mobile_assistant.perm.notDetermined');
+      expect(alarmPill?.className).toContain('is-warn');
+      expect(calPill?.textContent).toBe('mobile_assistant.perm.writeOnly');
+      expect(calPill?.className).toContain('is-warn');
+
+      // Self-check counts normalized granted permissions accurately (location, bg, reminders = 3/5).
+      fireEvent.click(getByTestId('mobile-assistant-self-check-btn'));
+      await waitFor(() => expect(getByTestId('mobile-assistant-self-check-result').textContent).toBe('ready:3/5'));
+
+      // Empty cached location shows placeholder and Refresh button.
+      expect(getByTestId('mobile-assistant-current-address').textContent).toBe('mobile_assistant.location_not_yet_acquired');
+      fireEvent.click(getByTestId('mobile-assistant-refresh-location-btn'));
+      await waitFor(() => expect(getByTestId('mobile-assistant-current-address').textContent).toBe(`addr:${updatedAddress}`));
+      expect(getByTestId('mobile-assistant-location-time').textContent).toBe('mobile_assistant.location_updated_at');
+      expect(executeCommand).toHaveBeenCalledTimes(1);
+      await waitFor(() => expect(locationEventSpy).toHaveBeenCalledTimes(1));
+      expect(syncDevice).toHaveBeenCalled();
+
+      // Same-fix pure-coordinates refresh must keep the already resolved street address.
+      executeCommand.mockResolvedValueOnce({
+        ok: true,
+        data: { latitude: 30.2741, longitude: 120.1551, timestampMs: fixedTs },
+      });
+      fireEvent.click(getByTestId('mobile-assistant-refresh-location-btn'));
+      await waitFor(() => expect(executeCommand).toHaveBeenCalledTimes(2));
+      expect(getByTestId('mobile-assistant-current-address').textContent).toBe(`addr:${updatedAddress}`);
+
+      // Genuinely newer coordinates without place metadata fall back to formatted coords.
+      cachedLocation = { latitude: 31.23041, longitude: 121.47371, timestampMs: fixedTs + 10_000 };
+      executeCommand.mockResolvedValueOnce({ ok: true, data: cachedLocation });
+      fireEvent.click(getByTestId('mobile-assistant-refresh-location-btn'));
+      await waitFor(() => expect(getByTestId('mobile-assistant-current-address').textContent).toBe('addr:31.23041, 121.47371'));
+    } finally {
+      window.removeEventListener(MOBILE_ASSISTANT_LOCATION_UPDATED_EVENT, locationEventSpy);
+    }
+  });
+
+  it('clears retained address when OS revokes permission, ignores unauthorized events, and reports unavailable command', async () => {
+    const initialAddress = '浙江省杭州市西湖区文一西路969号';
+    let currentStatus: Record<string, unknown> = {
+      supported: true,
+      deviceId: 'android-perm-1',
+      platform: 'android',
+      deviceName: 'Pixel 9',
+      cachedLocation: {
+        latitude: 30.2741,
+        longitude: 120.1551,
+        timestampMs: 1_700_000_005_000,
+        address: initialAddress,
+      },
+      permissions: {
+        location: { enabled: true, permission: 'granted' },
+        backgroundLocation: { enabled: false, permission: 'denied' },
+        alarm: { enabled: false, permission: 'denied' },
+        calendar: { enabled: false, permission: 'denied' },
+        reminders: { enabled: false, permission: 'denied' },
+      },
+    };
+    const plugin: Record<string, unknown> = {
+      getPersonalAssistantStatus: vi.fn(async () => currentStatus),
+      syncPersonalAssistantDevice: vi.fn(async () => currentStatus),
+      // Intentionally omit executePersonalAssistantCommand to simulate older native build.
+    };
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'android',
+      Plugins: { MobileAssistant: plugin },
+    };
+
+    const { getByTestId, queryByTestId } = render(<MobileAssistantSettingsCard />);
+    await waitFor(() => expect(getByTestId('mobile-assistant-current-address').textContent).toBe(`addr:${initialAddress}`));
+
+    // 1. Unavailable native location command shows localized error and keeps valid cached address.
+    fireEvent.click(getByTestId('mobile-assistant-refresh-location-btn'));
+    await waitFor(() => expect(getByTestId('mobile-assistant-location-error').textContent).toBe('mobile_assistant.location_refresh_failed'));
+    expect(getByTestId('mobile-assistant-current-address').textContent).toBe(`addr:${initialAddress}`);
+
+    // 2. When permission is still granted but a status poll lags behind (omits cachedLocation), keep address.
+    const grantedStatus = currentStatus;
+    currentStatus = { ...grantedStatus, cachedLocation: undefined };
+    fireEvent(document, new Event('visibilitychange'));
+    await waitFor(() => expect((plugin.getPersonalAssistantStatus as ReturnType<typeof vi.fn>).mock.calls.length).toBeGreaterThanOrEqual(2));
+    expect(getByTestId('mobile-assistant-current-address').textContent).toBe(`addr:${initialAddress}`);
+
+    // 3. When OS revokes permission (enabled=true, permission='denied', cachedLocation omitted), clear address immediately.
+    currentStatus = {
+      ...grantedStatus,
+      cachedLocation: undefined,
+      permissions: {
+        ...(grantedStatus.permissions as Record<string, unknown>),
+        location: { enabled: true, permission: 'denied' },
+      },
+    };
+    fireEvent(document, new Event('visibilitychange'));
+    await waitFor(() => expect(getByTestId('mobile-assistant-current-address').textContent).toBe('mobile_assistant.location_not_yet_acquired'));
+    expect(queryByTestId('mobile-assistant-location-time')).toBeNull();
+
+    // 4. Location event received while permission is denied MUST NOT restore the address.
+    fireEvent(window, new CustomEvent(MOBILE_ASSISTANT_LOCATION_UPDATED_EVENT, {
+      detail: {
+        deviceId: 'android-perm-1',
+        location: {
+          latitude: 30.2741,
+          longitude: 120.1551,
+          timestampMs: 1_700_000_099_000,
+          address: initialAddress,
+        },
+      },
+    }));
+    await waitFor(() => expect(getByTestId('mobile-assistant-current-address').textContent).toBe('mobile_assistant.location_not_yet_acquired'));
+
+    // 5. Unattributed location event (no deviceId, e.g. browser fallback) MUST NOT overwrite native device cache even when granted.
+    currentStatus = { ...grantedStatus, cachedLocation: undefined };
+    fireEvent(document, new Event('visibilitychange'));
+    await waitFor(() => expect(getByTestId('mobile-assistant-row-location').querySelector('.la-pill')?.className).toContain('is-online'));
+    fireEvent(window, new CustomEvent(MOBILE_ASSISTANT_LOCATION_UPDATED_EVENT, {
+      detail: {
+        location: {
+          latitude: 31.2304,
+          longitude: 121.4737,
+          timestampMs: 1_700_000_199_000,
+          address: 'Unattributed Browser Address',
+        },
+      },
+    }));
+    await waitFor(() => expect((plugin.getPersonalAssistantStatus as ReturnType<typeof vi.fn>).mock.calls.length).toBeGreaterThanOrEqual(4));
+    expect(getByTestId('mobile-assistant-current-address').textContent).toBe('mobile_assistant.location_not_yet_acquired');
   });
 });

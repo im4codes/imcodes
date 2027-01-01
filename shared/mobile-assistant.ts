@@ -129,6 +129,25 @@ export const MOBILE_ASSISTANT_WS_MSG = Object.freeze({
   COMMAND_PENDING: 'mobile_assistant.command_pending',
 } as const);
 
+export const MOBILE_ASSISTANT_LOCATION_UPDATED_EVENT = 'imcodes:mobile-assistant-location-updated' as const;
+
+const SNAKE_CASE_PERMISSION_KEY_MAP: Readonly<Record<string, string>> = Object.freeze({
+  authorized_always: 'authorizedAlways',
+  authorized_when_in_use: 'authorizedWhenInUse',
+  write_only: 'writeOnly',
+  not_determined: 'notDetermined',
+});
+
+/**
+ * Normalize platform-specific snake_case permission states (e.g. iOS
+ * `authorized_always`) onto the canonical camelCase keys shared across UI
+ * checks and i18n locale files.
+ */
+export function normalizeMobileAssistantPermissionKey(permission?: string | null): string {
+  if (!permission) return '';
+  return SNAKE_CASE_PERMISSION_KEY_MAP[permission] ?? permission;
+}
+
 export const MOBILE_ASSISTANT_PUBSUB_CHANNEL = 'imcodes_mobile_assistant_result' as const;
 export const MOBILE_ASSISTANT_WAKE_PUBSUB_CHANNEL = 'imcodes_mobile_assistant_wake' as const;
 
@@ -242,6 +261,69 @@ export interface MobileAssistantCachedLocation {
   floor?: number;
   timestampMs: number;
   source?: string;
+  locality?: string;
+  address?: string;
+}
+
+export function normalizeLocationPlaceText(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  return trimmed.slice(0, MOBILE_ASSISTANT_LIMITS.MAX_LOCATION_TEXT_CHARS);
+}
+
+/**
+ * Prefer the full street address over the coarse city/locality label when
+ * presenting a resolved location to the user.
+ */
+export function resolveMobileAssistantPlace(
+  location?: { address?: string | null; locality?: string | null } | null,
+): string | undefined {
+  if (!location) return undefined;
+  return normalizeLocationPlaceText(location.address) ?? normalizeLocationPlaceText(location.locality);
+}
+
+/**
+ * Check whether two cached locations represent the exact same fix
+ * (`timestampMs`, `latitude`, and `longitude` all match).
+ */
+export function isSameCachedLocationFix(
+  a: Pick<MobileAssistantCachedLocation, 'timestampMs' | 'latitude' | 'longitude'>,
+  b: Pick<MobileAssistantCachedLocation, 'timestampMs' | 'latitude' | 'longitude'>,
+): boolean {
+  return a.timestampMs === b.timestampMs
+    && a.latitude === b.latitude
+    && a.longitude === b.longitude;
+}
+
+/**
+ * Merge cached location updates for the same fix without dropping already
+ * resolved `address` or `locality` fields when the incoming payload omits them
+ * or carries empty/invalid values. Genuinely different fixes never inherit old
+ * place metadata.
+ */
+export function mergeCachedLocationSameFix(
+  existing: MobileAssistantCachedLocation | null | undefined,
+  incoming: MobileAssistantCachedLocation,
+): MobileAssistantCachedLocation {
+  const incomingAddress = normalizeLocationPlaceText(incoming.address);
+  const incomingLocality = normalizeLocationPlaceText(incoming.locality);
+  if (!existing || !isSameCachedLocationFix(existing, incoming)) {
+    const cleaned: MobileAssistantCachedLocation = { ...incoming };
+    if (incomingAddress) cleaned.address = incomingAddress;
+    else delete cleaned.address;
+    if (incomingLocality) cleaned.locality = incomingLocality;
+    else delete cleaned.locality;
+    return cleaned;
+  }
+  const mergedAddress = incomingAddress ?? normalizeLocationPlaceText(existing.address);
+  const mergedLocality = incomingLocality ?? normalizeLocationPlaceText(existing.locality);
+  const merged: MobileAssistantCachedLocation = { ...incoming };
+  if (mergedAddress) merged.address = mergedAddress;
+  else delete merged.address;
+  if (mergedLocality) merged.locality = mergedLocality;
+  else delete merged.locality;
+  return merged;
 }
 
 export interface MobileAssistantDeviceSummary {
@@ -537,6 +619,10 @@ export function normalizeCachedLocation(
   if (typeof value.source === 'string' && value.source.trim().length > 0 && value.source.trim().length <= 64) {
     out.source = value.source.trim();
   }
+  const locality = normalizeLocationPlaceText(value.locality);
+  if (locality) out.locality = locality;
+  const address = normalizeLocationPlaceText(value.address);
+  if (address) out.address = address;
   return out;
 }
 

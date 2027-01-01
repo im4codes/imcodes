@@ -4,6 +4,8 @@ import android.Manifest;
 import android.annotation.SuppressLint;
 import android.content.Context;
 import android.content.pm.PackageManager;
+import android.location.Address;
+import android.location.Geocoder;
 import android.location.Location;
 import android.location.LocationListener;
 import android.location.LocationManager;
@@ -25,10 +27,13 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -39,6 +44,13 @@ public final class MobileAssistantLocationHelper {
     private static final String TAG = "MobileAssistantLoc";
     private static final long BG_MIN_TIME_MS = 15L * 60L * 1000L;
     private static final float BG_MIN_DISTANCE_M = 250f;
+    private static final long GEOCODE_TIMEOUT_MS = 2_500L;
+    private static final int MAX_LOCATION_TEXT_CHARS = 300;
+    private static final ExecutorService GEOCODE_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "imcodes-pa-geocode");
+        t.setDaemon(true);
+        return t;
+    });
     private static final ExecutorService UPLOAD_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "imcodes-pa-loc");
         t.setDaemon(true);
@@ -112,10 +124,14 @@ public final class MobileAssistantLocationHelper {
         }
         if (fresh != null) {
             JSONObject snapshot = toWireSnapshot(fresh);
+            enrichWithReverseGeocode(context, snapshot, fresh.getLatitude(), fresh.getLongitude());
             if (store.isAccountMatching(expectedScope, expectedGen)
                     && store.isCapabilityEnabled(MobileAssistantStore.CAP_LOCATION, expectedScope, expectedGen)
                     && hasForegroundLocationPermission(context)) {
-                store.saveCachedLocation(snapshot, expectedScope, expectedGen);
+                JSONObject merged = store.saveAndMergeCachedLocation(snapshot, expectedScope, expectedGen);
+                if (merged != null) {
+                    return MobileAssistantStore.okResult(merged);
+                }
             }
             return MobileAssistantStore.okResult(snapshot);
         }
@@ -248,6 +264,103 @@ public final class MobileAssistantLocationHelper {
         return out;
     }
 
+    private static void enrichWithReverseGeocode(Context context, JSONObject snapshot, double latitude, double longitude) {
+        try {
+            if (!Geocoder.isPresent()) return;
+            Geocoder geocoder = new Geocoder(context.getApplicationContext(), Locale.getDefault());
+            Address address = resolveAddressBounded(geocoder, latitude, longitude);
+            if (address == null) return;
+            String locality = trimToMax(firstNonEmpty(address.getLocality(), address.getAdminArea()));
+            String fullAddress = formatFullAddress(address);
+            if (locality != null) snapshot.put("locality", locality);
+            if (fullAddress != null) snapshot.put("address", fullAddress);
+        } catch (Throwable t) {
+            Log.d(TAG, "Reverse geocode skipped", t);
+        }
+    }
+
+    @Nullable
+    private static Address resolveAddressBounded(Geocoder geocoder, double latitude, double longitude) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            AtomicReference<Address> ref = new AtomicReference<>();
+            CountDownLatch latch = new CountDownLatch(1);
+            try {
+                geocoder.getFromLocation(latitude, longitude, 1, new Geocoder.GeocodeListener() {
+                    @Override
+                    public void onGeocode(@NonNull List<Address> addresses) {
+                        if (!addresses.isEmpty()) ref.set(addresses.get(0));
+                        latch.countDown();
+                    }
+
+                    @Override
+                    public void onError(@Nullable String errorMessage) {
+                        latch.countDown();
+                    }
+                });
+                latch.await(GEOCODE_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+            } catch (Throwable ignored) {
+            }
+            return ref.get();
+        }
+        Future<Address> future = GEOCODE_EXECUTOR.submit(() -> {
+            List<Address> addresses = geocoder.getFromLocation(latitude, longitude, 1);
+            return (addresses != null && !addresses.isEmpty()) ? addresses.get(0) : null;
+        });
+        try {
+            return future.get(GEOCODE_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        } catch (Throwable ignored) {
+            future.cancel(true);
+            return null;
+        }
+    }
+
+    @Nullable
+    private static String formatFullAddress(Address address) {
+        String line = trimToMax(address.getAddressLine(0));
+        if (line != null) return line;
+        List<String> parts = new ArrayList<>();
+        appendUniquePart(parts, address.getAdminArea());
+        appendUniquePart(parts, address.getLocality());
+        appendUniquePart(parts, address.getSubLocality());
+        appendUniquePart(parts, address.getThoroughfare());
+        appendUniquePart(parts, address.getSubThoroughfare());
+        appendUniquePart(parts, address.getFeatureName());
+        if (parts.isEmpty()) return null;
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < parts.size(); i++) {
+            if (i > 0) sb.append(", ");
+            sb.append(parts.get(i));
+        }
+        return trimToMax(sb.toString());
+    }
+
+    private static void appendUniquePart(List<String> parts, @Nullable String raw) {
+        if (raw == null) return;
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) return;
+        for (String existing : parts) {
+            if (existing.equalsIgnoreCase(trimmed)) return;
+        }
+        parts.add(trimmed);
+    }
+
+    @Nullable
+    private static String firstNonEmpty(@Nullable String first, @Nullable String second) {
+        if (first != null && !first.trim().isEmpty()) return first.trim();
+        if (second != null && !second.trim().isEmpty()) return second.trim();
+        return null;
+    }
+
+    @Nullable
+    private static String trimToMax(@Nullable String value) {
+        if (value == null) return null;
+        String trimmed = value.trim();
+        if (trimmed.isEmpty()) return null;
+        return trimmed.length() > MAX_LOCATION_TEXT_CHARS
+                ? trimmed.substring(0, MAX_LOCATION_TEXT_CHARS)
+                : trimmed;
+    }
+
     @SuppressLint("MissingPermission")
     public static synchronized void syncBackgroundMonitoring(Context context, MobileAssistantStore store) {
         LocationManager lm = (LocationManager) context.getSystemService(Context.LOCATION_SERVICE);
@@ -309,7 +422,23 @@ public final class MobileAssistantLocationHelper {
         if (!store.saveCachedLocation(snapshot, capturedScope, capturedGen)) {
             return;
         }
-        UPLOAD_EXECUTOR.execute(() -> postBackgroundLocation(store, auth, snapshot, capturedGen, capturedScope));
+        final Context appCtx = context.getApplicationContext();
+        UPLOAD_EXECUTOR.execute(() -> {
+            if (capturedGen != store.currentAccountGeneration()) return;
+            MobileAssistantStore.AuthCredentials live = store.loadAuth();
+            if (live == null || !capturedScope.equals(live.scopeKey())) return;
+            if (!store.isCapabilityEnabled(MobileAssistantStore.CAP_LOCATION)
+                    || !store.isCapabilityEnabled(MobileAssistantStore.CAP_BACKGROUND_LOCATION)
+                    || !hasBackgroundLocationPermission(appCtx)) {
+                return;
+            }
+            enrichWithReverseGeocode(appCtx, snapshot, location.getLatitude(), location.getLongitude());
+            // Only patch the cache if this exact fix is still stored; never revert a newer fix
+            // acquired while reverse geocoding was in flight. Reuse any already cached place
+            // fields for the same fix when uploading so offline or city-only geocodes keep them.
+            JSONObject merged = store.mergeCachedLocationIfSameFix(snapshot, capturedScope, capturedGen);
+            postBackgroundLocation(store, live, merged != null ? merged : snapshot, capturedGen, capturedScope);
+        });
     }
 
     private static void postBackgroundLocation(

@@ -10,12 +10,14 @@ import {
   MOBILE_ASSISTANT_COMMAND,
   MOBILE_ASSISTANT_COMMAND_STATUS,
   MOBILE_ASSISTANT_ERROR,
+  MOBILE_ASSISTANT_LOCATION_UPDATED_EVENT,
   MOBILE_ASSISTANT_PLUGIN_NAME,
   normalizeCachedLocation,
   normalizeCapabilities,
   normalizeCommandId,
   normalizeDeviceId,
   normalizeDeviceName,
+  normalizeLocationPlaceText,
   normalizePlatform,
   type MobileAssistantCachedLocation,
   type MobileAssistantCapabilities,
@@ -409,22 +411,39 @@ export function hasNativePersonalAssistant(): boolean {
   return Boolean(plugin && typeof plugin.getPersonalAssistantStatus === 'function');
 }
 
+export function notifyMobileAssistantLocationUpdated(
+  location?: MobileAssistantCachedLocation | null,
+  deviceId?: string | null,
+): void {
+  if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return;
+  try {
+    window.dispatchEvent(
+      new CustomEvent(MOBILE_ASSISTANT_LOCATION_UPDATED_EVENT, {
+        detail: {
+          location: location ?? null,
+          ...(deviceId ? { deviceId } : {}),
+        },
+      }),
+    );
+  } catch {
+    // Ignore environments where CustomEvent is unavailable.
+  }
+}
+
 export async function getNativePersonalAssistantStatus(): Promise<NativePersonalAssistantStatus | null> {
   const plugin = getOptionalAssistantPlugin();
   if (!plugin || typeof plugin.getPersonalAssistantStatus !== 'function') return null;
   try {
     const status = await plugin.getPersonalAssistantStatus();
     if (!status || typeof status !== 'object' || status.supported === false) return null;
+    if (status.cachedLocation && typeof status.cachedLocation === 'object') {
+      const normalized = normalizeCachedLocation(status.cachedLocation);
+      return { ...status, cachedLocation: normalized ?? null };
+    }
     return status;
   } catch {
     return null;
   }
-}
-
-function readOptionalTrimmedPlace(value: unknown): string | undefined {
-  if (typeof value !== 'string') return undefined;
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed.slice(0, 300) : undefined;
 }
 
 /**
@@ -485,8 +504,8 @@ export async function getNativePersonalAssistantCurrentLocation(): Promise<Nativ
     && Number.isFinite(dataRecord.timestampMs)
     && dataRecord.timestampMs > 0;
   const stale = !hasExplicitTimestamp || isNativeLocationStale(location);
-  const locality = dataRecord ? readOptionalTrimmedPlace(dataRecord.locality) : undefined;
-  const address = dataRecord ? readOptionalTrimmedPlace(dataRecord.address) : undefined;
+  const locality = location.locality ?? (dataRecord ? normalizeLocationPlaceText(dataRecord.locality) : undefined);
+  const address = location.address ?? (dataRecord ? normalizeLocationPlaceText(dataRecord.address) : undefined);
 
   if (!stale) {
     void syncNativePersonalAssistantDevice().catch(() => undefined);

@@ -4,14 +4,20 @@ import { useTranslation } from 'react-i18next';
 import {
   emptyMobileAssistantCapabilities,
   MOBILE_ASSISTANT_ERROR,
+  MOBILE_ASSISTANT_LOCATION_UPDATED_EVENT,
+  mergeCachedLocationSameFix,
   normalizeCachedLocation,
   normalizeCapabilities,
   normalizeDeviceId,
   normalizeDeviceName,
   normalizePlatform,
+  resolveMobileAssistantPlace,
+  type MobileAssistantCachedLocation,
   type MobileAssistantDeviceSummary,
 } from '@shared/mobile-assistant.js';
 import {
+  computeGeofenceDistanceMeters,
+  formatGeofenceDistanceLabel,
   MOBILE_ASSISTANT_GEOFENCE_EVENT,
   MOBILE_ASSISTANT_GEOFENCE_EVENT_LIST,
   MOBILE_ASSISTANT_GEOFENCE_LIMITS,
@@ -37,6 +43,8 @@ import {
   getNativePersonalAssistantStatus,
   hasNativePersonalAssistant,
   isNativeLocationStale,
+  notifyMobileAssistantLocationUpdated,
+  syncNativePersonalAssistantDevice,
   type NativePersonalAssistantStatus,
 } from '../mobile-assistant-bridge.js';
 import { extractApiErrorMessage, resolveSelectedSessionOption } from '../util/channel-plugins-ui.js';
@@ -144,12 +152,19 @@ function mergeDeviceLists(
     } else {
       const serverTs = existing.cachedLocation?.timestampMs ?? -1;
       const nativeTs = nativeDevice.cachedLocation?.timestampMs ?? -1;
-      const useNativeLoc = Boolean(nativeDevice.cachedLocation) && (!existing.cachedLocation || nativeTs > serverTs);
+      let mergedLocation = existing.cachedLocation;
+      if (nativeDevice.cachedLocation) {
+        if (!existing.cachedLocation || nativeTs > serverTs) {
+          mergedLocation = nativeDevice.cachedLocation;
+        } else if (nativeTs === serverTs) {
+          mergedLocation = mergeCachedLocationSameFix(existing.cachedLocation, nativeDevice.cachedLocation);
+        }
+      }
       byId.set(nativeDevice.deviceId, {
         ...existing,
         deviceName: existing.deviceName || nativeDevice.deviceName,
-        cachedLocation: useNativeLoc ? nativeDevice.cachedLocation : existing.cachedLocation,
-        cachedLocationAt: useNativeLoc ? nativeDevice.cachedLocationAt : existing.cachedLocationAt,
+        cachedLocation: mergedLocation,
+        cachedLocationAt: mergedLocation ? mergedLocation.timestampMs : existing.cachedLocationAt,
       });
     }
   }
@@ -158,6 +173,18 @@ function mergeDeviceLists(
 
 function hasBrowserGeolocation(): boolean {
   return typeof navigator !== 'undefined' && typeof navigator.geolocation?.getCurrentPosition === 'function';
+}
+
+function mergeMonotonicLocation(
+  prev: MobileAssistantCachedLocation | null | undefined,
+  next: MobileAssistantCachedLocation,
+): MobileAssistantCachedLocation {
+  if (!prev) return next;
+  if (next.timestampMs > prev.timestampMs) return next;
+  if (next.timestampMs === prev.timestampMs) {
+    return mergeCachedLocationSameFix(prev, next);
+  }
+  return prev;
 }
 
 export function MobileAssistantGeofencesCard({
@@ -195,6 +222,9 @@ export function MobileAssistantGeofencesCard({
   const [fillNotice, setFillNotice] = useState<string | null>(null);
   const [locateError, setLocateError] = useState<string | null>(null);
   const [locating, setLocating] = useState(false);
+  const [refreshingTopLocation, setRefreshingTopLocation] = useState(false);
+  const [topLocationError, setTopLocationError] = useState<string | null>(null);
+  const [liveFallbackLocation, setLiveFallbackLocation] = useState<MobileAssistantCachedLocation | null>(null);
 
   const tRef = useRef(t);
   tRef.current = t;
@@ -203,10 +233,20 @@ export function MobileAssistantGeofencesCard({
   const mountedRef = useRef(true);
   const locateSeqRef = useRef(0);
   const deviceRefreshSeqRef = useRef(0);
+  const rulesReadSeqRef = useRef(0);
+  const rulesMutationVersionRef = useRef(0);
   const lastAppliedServerDevicesSeqRef = useRef(0);
   const lastAppliedNativeDeviceSeqRef = useRef(0);
   const latestServerDevicesRef = useRef<MobileAssistantDeviceSummary[]>([]);
   const latestNativeDeviceRef = useRef<MobileAssistantDeviceSummary | null>(null);
+  const liveFallbackLocationRef = useRef<MobileAssistantCachedLocation | null>(null);
+
+  const updateLiveFallbackLocation = useCallback((nextLoc: MobileAssistantCachedLocation): MobileAssistantCachedLocation => {
+    const merged = mergeMonotonicLocation(liveFallbackLocationRef.current, nextLoc);
+    liveFallbackLocationRef.current = merged;
+    setLiveFallbackLocation(merged);
+    return merged;
+  }, []);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -237,9 +277,27 @@ export function MobileAssistantGeofencesCard({
       // The native bridge swallows errors and returns null, so only a valid device advances the watermark or replaces state.
       const nextNative = nativeStatusToDeviceSummary(nativeRes.value);
       if (nextNative) {
+        const prevNative = latestNativeDeviceRef.current;
+        let mergedNative = nextNative;
+        if (prevNative && prevNative.deviceId === nextNative.deviceId && prevNative.cachedLocation) {
+          if (!nextNative.cachedLocation || prevNative.cachedLocation.timestampMs > nextNative.cachedLocation.timestampMs) {
+            mergedNative = {
+              ...nextNative,
+              cachedLocation: prevNative.cachedLocation,
+              cachedLocationAt: prevNative.cachedLocation.timestampMs,
+            };
+          } else if (prevNative.cachedLocation.timestampMs === nextNative.cachedLocation.timestampMs) {
+            const mergedLoc = mergeCachedLocationSameFix(prevNative.cachedLocation, nextNative.cachedLocation);
+            mergedNative = {
+              ...nextNative,
+              cachedLocation: mergedLoc,
+              cachedLocationAt: mergedLoc.timestampMs,
+            };
+          }
+        }
         lastAppliedNativeDeviceSeqRef.current = seq;
-        latestNativeDeviceRef.current = nextNative;
-        setLocalNativeDeviceId(nextNative.deviceId);
+        latestNativeDeviceRef.current = mergedNative;
+        setLocalNativeDeviceId(mergedNative.deviceId);
         updated = true;
       }
     }
@@ -266,6 +324,8 @@ export function MobileAssistantGeofencesCard({
     setError(null);
     setDeviceLoadError(null);
     const deviceSeq = ++deviceRefreshSeqRef.current;
+    const readSeq = ++rulesReadSeqRef.current;
+    const mutationVer = rulesMutationVersionRef.current;
 
     const rulesPromise = listMobileAssistantGeofences(signal);
     const sessionsPromise = fetchChannelSessionOptions(signal, serverNamesRef.current, { includeSubSessions: true });
@@ -292,14 +352,16 @@ export function MobileAssistantGeofencesCard({
         setAvailableSessions(sessionsRes.value.sessions);
       }
 
-      if (rulesRes.status === 'fulfilled') {
-        setRules(rulesRes.value);
-      } else {
-        setError(
-          isGeofencesNotFoundError(rulesRes.reason)
-            ? tRef.current('mobile_assistant_geofences.error_server_upgrade_required')
-            : extractApiErrorMessage(rulesRes.reason, tRef.current('mobile_assistant_geofences.error_load')),
-        );
+      if (readSeq === rulesReadSeqRef.current && mutationVer === rulesMutationVersionRef.current) {
+        if (rulesRes.status === 'fulfilled') {
+          setRules(rulesRes.value);
+        } else {
+          setError(
+            isGeofencesNotFoundError(rulesRes.reason)
+              ? tRef.current('mobile_assistant_geofences.error_server_upgrade_required')
+              : extractApiErrorMessage(rulesRes.reason, tRef.current('mobile_assistant_geofences.error_load')),
+          );
+        }
       }
     } finally {
       if (!signal?.aborted) setLoading(false);
@@ -315,11 +377,74 @@ export function MobileAssistantGeofencesCard({
     applyDeviceResults(seq, devicesRes, nativeRes, false);
   }, [applyDeviceResults]);
 
+  const refreshRulesAndDevices = useCallback(async (): Promise<{ hasDeviceLocation: boolean }> => {
+    const seq = ++deviceRefreshSeqRef.current;
+    const readSeq = ++rulesReadSeqRef.current;
+    const mutationVer = rulesMutationVersionRef.current;
+    const [rulesRes, devicesRes, nativeRes] = await Promise.allSettled([
+      listMobileAssistantGeofences(),
+      listMobileAssistantDevices(),
+      getNativePersonalAssistantStatus(),
+    ]);
+    if (!mountedRef.current) return { hasDeviceLocation: false };
+    applyDeviceResults(seq, devicesRes, nativeRes, false);
+    if (rulesRes.status === 'fulfilled'
+      && readSeq === rulesReadSeqRef.current
+      && mutationVer === rulesMutationVersionRef.current) {
+      setRules(rulesRes.value);
+      setError(null);
+    }
+    const mergedDevices = mergeDeviceLists(latestServerDevicesRef.current, latestNativeDeviceRef.current);
+    return { hasDeviceLocation: mergedDevices.some((d) => d.cachedLocation !== null) };
+  }, [applyDeviceResults]);
+
   useEffect(() => {
     const controller = new AbortController();
     void loadAll(controller.signal);
     return () => controller.abort();
   }, [loadAll]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const onLocationUpdated = (evt: Event) => {
+      const detail = (evt as CustomEvent<{ location?: MobileAssistantCachedLocation | null; deviceId?: string | null }>).detail;
+      const normalizedDetail = detail?.location ? normalizeCachedLocation(detail.location) : null;
+      if (normalizedDetail) {
+        const detailDeviceId = typeof detail?.deviceId === 'string' && detail.deviceId.trim()
+          ? detail.deviceId.trim()
+          : null;
+        const currentNative = latestNativeDeviceRef.current;
+        if (detailDeviceId && currentNative && detailDeviceId === currentNative.deviceId) {
+          const nextLoc = mergeMonotonicLocation(currentNative.cachedLocation, normalizedDetail);
+          latestNativeDeviceRef.current = {
+            ...currentNative,
+            cachedLocation: nextLoc,
+            cachedLocationAt: nextLoc.timestampMs,
+          };
+          setDevices(mergeDeviceLists(latestServerDevicesRef.current, latestNativeDeviceRef.current));
+        } else if (detailDeviceId && latestServerDevicesRef.current.some((d) => d.deviceId === detailDeviceId)) {
+          const matchedServer = latestServerDevicesRef.current.find((d) => d.deviceId === detailDeviceId);
+          if (matchedServer) {
+            const nextLoc = mergeMonotonicLocation(matchedServer.cachedLocation, normalizedDetail);
+            latestServerDevicesRef.current = latestServerDevicesRef.current.map((d) =>
+              d.deviceId === matchedServer.deviceId
+                ? { ...d, cachedLocation: nextLoc, cachedLocationAt: nextLoc.timestampMs }
+                : d,
+            );
+            setDevices(mergeDeviceLists(latestServerDevicesRef.current, latestNativeDeviceRef.current));
+          }
+        } else {
+          // Unattributed coordinates (e.g. browser geolocation fallback) or events arriving
+          // before device status loads stay in liveFallbackLocation only — never write them
+          // into a confirmed device cache or display them on device-pinned rules.
+          updateLiveFallbackLocation(normalizedDetail);
+        }
+      }
+      void refreshRulesAndDevices();
+    };
+    window.addEventListener(MOBILE_ASSISTANT_LOCATION_UPDATED_EVENT, onLocationUpdated);
+    return () => window.removeEventListener(MOBILE_ASSISTANT_LOCATION_UPDATED_EVENT, onLocationUpdated);
+  }, [refreshRulesAndDevices, updateLiveFallbackLocation]);
 
   const cancelPendingLocate = useCallback(() => {
     locateSeqRef.current += 1;
@@ -354,6 +479,49 @@ export function MobileAssistantGeofencesCard({
     for (const d of devices) map.set(d.deviceId, d.deviceName);
     return map;
   }, [devices]);
+
+  const deviceById = useMemo(() => {
+    const map = new Map<string, MobileAssistantDeviceSummary>();
+    for (const d of devices) map.set(d.deviceId, d);
+    return map;
+  }, [devices]);
+
+  const currentDeviceForBar = useMemo<MobileAssistantDeviceSummary | null>(() => {
+    if (localNativeDeviceId) {
+      const local = devicesWithLocation.find((d) => d.deviceId === localNativeDeviceId);
+      if (local) return local;
+    }
+    if (devicesWithLocation.length === 0) return null;
+    let newest = devicesWithLocation[0]!;
+    for (const d of devicesWithLocation) {
+      if ((d.cachedLocation?.timestampMs ?? -1) > (newest.cachedLocation?.timestampMs ?? -1)) {
+        newest = d;
+      }
+    }
+    return newest;
+  }, [devicesWithLocation, localNativeDeviceId]);
+
+  const activeCurrentLocation = useMemo<MobileAssistantCachedLocation | null>(() => {
+    const devLoc = currentDeviceForBar?.cachedLocation ?? null;
+    if (!devLoc) return liveFallbackLocation;
+    if (!liveFallbackLocation) return devLoc;
+    return mergeMonotonicLocation(devLoc, liveFallbackLocation);
+  }, [currentDeviceForBar, liveFallbackLocation]);
+  const activeCurrentDeviceName = (
+    currentDeviceForBar?.cachedLocation
+    && activeCurrentLocation
+    && activeCurrentLocation.timestampMs === currentDeviceForBar.cachedLocation.timestampMs
+    && activeCurrentLocation.latitude === currentDeviceForBar.cachedLocation.latitude
+    && activeCurrentLocation.longitude === currentDeviceForBar.cachedLocation.longitude
+  )
+    ? currentDeviceForBar.deviceName
+    : null;
+  const activeCurrentPlace = resolveMobileAssistantPlace(activeCurrentLocation);
+  const activeCurrentDisplay = activeCurrentPlace
+    ?? (activeCurrentLocation
+      ? `${activeCurrentLocation.latitude.toFixed(5)}, ${activeCurrentLocation.longitude.toFixed(5)}`
+      : null);
+  const activeCurrentTime = formatTimestamp(activeCurrentLocation?.timestampMs ?? null);
 
   const openCreateModal = () => {
     cancelPendingLocate();
@@ -433,12 +601,24 @@ export function MobileAssistantGeofencesCard({
     return true;
   };
 
+  const formatDeviceFillNotice = (dev: MobileAssistantDeviceSummary, fallback = false): string => {
+    const place = resolveMobileAssistantPlace(dev.cachedLocation);
+    if (fallback) {
+      return place
+        ? t('mobile_assistant_geofences.filled_from_device_fallback_with_place', { name: dev.deviceName, place })
+        : t('mobile_assistant_geofences.filled_from_device_fallback', { name: dev.deviceName });
+    }
+    return place
+      ? t('mobile_assistant_geofences.filled_from_device_with_place', { name: dev.deviceName, place })
+      : t('mobile_assistant_geofences.filled_from_device', { name: dev.deviceName });
+  };
+
   const applyDeviceLocation = (dev: MobileAssistantDeviceSummary, noticeOverride?: string) => {
     if (!dev.cachedLocation) return;
     applyCoords(
       dev.cachedLocation.latitude,
       dev.cachedLocation.longitude,
-      noticeOverride ?? t('mobile_assistant_geofences.filled_from_device', { name: dev.deviceName }),
+      noticeOverride ?? formatDeviceFillNotice(dev),
     );
   };
 
@@ -520,16 +700,21 @@ export function MobileAssistantGeofencesCard({
             const fallbackTs = fallbackDev?.cachedLocation?.timestampMs ?? -1;
             const nativeTs = nativeResult.location.timestampMs ?? -1;
             if (fallbackDev?.cachedLocation && fallbackTs > nativeTs) {
-              applyDeviceLocation(
-                fallbackDev,
-                t('mobile_assistant_geofences.filled_from_device_fallback', { name: fallbackDev.deviceName }),
-              );
+              applyDeviceLocation(fallbackDev, formatDeviceFillNotice(fallbackDev, true));
               return;
             }
             const localName = localNativeDeviceId ? deviceNameById.get(localNativeDeviceId) : undefined;
+            const stalePlace = resolveMobileAssistantPlace({
+              address: nativeResult.address ?? nativeResult.location.address,
+              locality: nativeResult.locality ?? nativeResult.location.locality,
+            });
             const staleNotice = localName
-              ? t('mobile_assistant_geofences.filled_from_device_fallback', { name: localName })
-              : t('mobile_assistant_geofences.filled_from_cached_location');
+              ? (stalePlace
+                  ? t('mobile_assistant_geofences.filled_from_device_fallback_with_place', { name: localName, place: stalePlace })
+                  : t('mobile_assistant_geofences.filled_from_device_fallback', { name: localName }))
+              : (stalePlace
+                  ? t('mobile_assistant_geofences.filled_from_cached_location_with_place', { place: stalePlace })
+                  : t('mobile_assistant_geofences.filled_from_cached_location'));
             if (applyCoords(nativeResult.location.latitude, nativeResult.location.longitude, staleNotice)) {
               return;
             }
@@ -537,7 +722,10 @@ export function MobileAssistantGeofencesCard({
             return;
           }
 
-          const place = nativeResult.locality || nativeResult.address;
+          const place = resolveMobileAssistantPlace({
+            address: nativeResult.address ?? nativeResult.location.address,
+            locality: nativeResult.locality ?? nativeResult.location.locality,
+          });
           const notice = place
             ? t('mobile_assistant_geofences.filled_from_live_gps_with_place', { place })
             : nativeResult.location.accuracyMeters !== undefined
@@ -564,10 +752,7 @@ export function MobileAssistantGeofencesCard({
           }
           const fallbackDev = findFallbackCachedDevice();
           if (fallbackDev) {
-            applyDeviceLocation(
-              fallbackDev,
-              t('mobile_assistant_geofences.filled_from_device_fallback', { name: fallbackDev.deviceName }),
-            );
+            applyDeviceLocation(fallbackDev, formatDeviceFillNotice(fallbackDev, true));
             return;
           }
           const browserResult = await requestBrowserGeolocation(seq);
@@ -602,12 +787,7 @@ export function MobileAssistantGeofencesCard({
 
       const fallbackDev = findFallbackCachedDevice();
       if (fallbackDev) {
-        applyDeviceLocation(
-          fallbackDev,
-          browserResult === null
-            ? t('mobile_assistant_geofences.filled_from_device', { name: fallbackDev.deviceName })
-            : t('mobile_assistant_geofences.filled_from_device_fallback', { name: fallbackDev.deviceName }),
-        );
+        applyDeviceLocation(fallbackDev, formatDeviceFillNotice(fallbackDev, browserResult !== null));
         return;
       }
 
@@ -692,6 +872,7 @@ export function MobileAssistantGeofencesCard({
           cooldownSeconds,
           enabled,
         });
+        rulesMutationVersionRef.current += 1;
         setRules((prev) => [created, ...prev]);
       } else if (editingRule) {
         const updated = await updateMobileAssistantGeofence(editingRule.id, {
@@ -707,6 +888,7 @@ export function MobileAssistantGeofencesCard({
           cooldownSeconds,
           enabled,
         });
+        rulesMutationVersionRef.current += 1;
         setRules((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
       }
       setEditorOpen(false);
@@ -722,6 +904,7 @@ export function MobileAssistantGeofencesCard({
     setError(null);
     try {
       const updated = await updateMobileAssistantGeofence(rule.id, { enabled: !rule.enabled });
+      rulesMutationVersionRef.current += 1;
       setRules((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
     } catch (err) {
       setError(extractApiErrorMessage(err, t('mobile_assistant_geofences.error_save')));
@@ -735,6 +918,7 @@ export function MobileAssistantGeofencesCard({
     setError(null);
     try {
       await deleteMobileAssistantGeofence(ruleId);
+      rulesMutationVersionRef.current += 1;
       setRules((prev) => prev.filter((item) => item.id !== ruleId));
       setConfirmDeleteId(null);
     } catch (err) {
@@ -742,6 +926,100 @@ export function MobileAssistantGeofencesCard({
     } finally {
       setBusyId(null);
     }
+  };
+
+  const handleTopRefreshLocation = async () => {
+    if (refreshingTopLocation) return;
+    setRefreshingTopLocation(true);
+    setTopLocationError(null);
+    const seq = ++locateSeqRef.current;
+    try {
+      if (hasNativePersonalAssistant()) {
+        const nativeResult = await getNativePersonalAssistantCurrentLocation();
+        if (!mountedRef.current) return;
+        if (nativeResult?.ok === true) {
+          const nextLoc = normalizeCachedLocation({
+            ...nativeResult.location,
+            ...(nativeResult.address ? { address: nativeResult.address } : {}),
+            ...(nativeResult.locality ? { locality: nativeResult.locality } : {}),
+          });
+          let mergedForEvent: MobileAssistantCachedLocation | null = nextLoc;
+          let confirmedDeviceId: string | null = null;
+          if (nextLoc) {
+            if (latestNativeDeviceRef.current) {
+              const currentNative = latestNativeDeviceRef.current;
+              confirmedDeviceId = currentNative.deviceId;
+              const mergedLoc = mergeMonotonicLocation(currentNative.cachedLocation, nextLoc);
+              mergedForEvent = mergedLoc;
+              latestNativeDeviceRef.current = {
+                ...currentNative,
+                cachedLocation: mergedLoc,
+                cachedLocationAt: mergedLoc.timestampMs,
+              };
+              setDevices(mergeDeviceLists(latestServerDevicesRef.current, latestNativeDeviceRef.current));
+            } else {
+              // No confirmed native device identity yet: keep the live fix for the top bar
+              // and unbound rules without assigning it to any pinned device rule.
+              mergedForEvent = updateLiveFallbackLocation(nextLoc);
+            }
+          }
+          await syncNativePersonalAssistantDevice().catch(() => undefined);
+          await refreshRulesAndDevices();
+          notifyMobileAssistantLocationUpdated(mergedForEvent, confirmedDeviceId);
+          return;
+        }
+        if (nativeResult?.ok === false) {
+          setTopLocationError(
+            nativeResult.errorCode === 'permission_denied'
+              ? t('mobile_assistant_geofences.error_locate_permission')
+              : nativeResult.errorCode === MOBILE_ASSISTANT_ERROR.CAPABILITY_DISABLED
+                ? t('mobile_assistant_geofences.error_locate_disabled')
+                : t('mobile_assistant_geofences.error_locate_failed'),
+          );
+          await refreshRulesAndDevices();
+          return;
+        }
+      }
+
+      // Web fallback: reload server devices + rules first, and use browser GPS if no device location exists.
+      const { hasDeviceLocation } = await refreshRulesAndDevices();
+      if (!mountedRef.current) return;
+      if (!hasDeviceLocation) {
+        const browserResult = await requestBrowserGeolocation(seq);
+        if (!mountedRef.current) return;
+        if (browserResult?.ok === true) {
+          const browserLoc = updateLiveFallbackLocation({
+            latitude: browserResult.latitude,
+            longitude: browserResult.longitude,
+            timestampMs: Date.now(),
+          });
+          notifyMobileAssistantLocationUpdated(browserLoc, null);
+        } else if (browserResult?.ok === false) {
+          setTopLocationError(
+            browserResult.permissionDenied
+              ? t('mobile_assistant_geofences.error_locate_permission')
+              : t('mobile_assistant_geofences.error_locate_failed'),
+          );
+        }
+      }
+    } finally {
+      if (mountedRef.current) setRefreshingTopLocation(false);
+    }
+  };
+
+  const resolveRuleDistanceLabel = (rule: MobileAssistantGeofenceRule): string | null => {
+    const refLocation = rule.deviceId
+      ? (deviceById.get(rule.deviceId)?.cachedLocation ?? null)
+      : activeCurrentLocation;
+    if (!refLocation) return null;
+    const meters = computeGeofenceDistanceMeters(
+      rule.latitude,
+      rule.longitude,
+      refLocation.latitude,
+      refLocation.longitude,
+    );
+    const formatted = formatGeofenceDistanceLabel(meters);
+    return formatted || null;
   };
 
   const resolveSessionLabel = (rule: MobileAssistantGeofenceRule): string => {
@@ -771,6 +1049,42 @@ export function MobileAssistantGeofencesCard({
         </button>
       </div>
 
+      <div class="mag-location-bar" data-testid="mag-current-location-bar">
+        <div class="mag-location-bar-main">
+          <span class="mag-location-bar-label">{t('mobile_assistant_geofences.current_location_label')}</span>
+          <span
+            class="mag-location-bar-value"
+            data-testid="mag-current-location-value"
+            title={activeCurrentDisplay ?? undefined}
+          >
+            {activeCurrentDisplay ?? t('mobile_assistant_geofences.current_location_empty')}
+          </span>
+          {activeCurrentTime && (
+            <span class="mag-location-bar-time" data-testid="mag-current-location-time">
+              {activeCurrentDeviceName
+                ? `${activeCurrentDeviceName} · ${activeCurrentTime}`
+                : activeCurrentTime}
+            </span>
+          )}
+          {topLocationError && (
+            <p class="mag-location-bar-err" data-testid="mag-current-location-error">
+              {topLocationError}
+            </p>
+          )}
+        </div>
+        <button
+          type="button"
+          class="settings-btn-secondary mag-refresh-btn"
+          data-testid="mag-refresh-location-btn"
+          disabled={refreshingTopLocation}
+          onClick={() => void handleTopRefreshLocation()}
+        >
+          {refreshingTopLocation
+            ? t('mobile_assistant_geofences.refreshing_location')
+            : t('mobile_assistant_geofences.refresh_location')}
+        </button>
+      </div>
+
       {error && <div class="mag-banner is-err" role="alert" data-testid="mag-error-banner">{error}</div>}
       {deviceLoadError && (
         <div class="mag-banner is-warn" role="status" data-testid="mag-devices-error-banner">{deviceLoadError}</div>
@@ -791,6 +1105,7 @@ export function MobileAssistantGeofencesCard({
               : rule.lastStatus === MOBILE_ASSISTANT_GEOFENCE_STATUS.DAEMON_OFFLINE
                 ? t('mobile_assistant_geofences.status_daemon_offline')
                 : null;
+            const distanceLabel = resolveRuleDistanceLabel(rule);
             return (
               <div
                 key={rule.id}
@@ -807,6 +1122,11 @@ export function MobileAssistantGeofencesCard({
                     )}
                   </div>
                   <div class="mag-rule-meta">
+                    {distanceLabel && (
+                      <span class="mag-rule-distance" data-testid={`mag-distance-${rule.id}`}>
+                        {t('mobile_assistant_geofences.meta_distance', { distance: distanceLabel })}
+                      </span>
+                    )}
                     <span>{t('mobile_assistant_geofences.meta_radius', { radius: formatRadiusLabel(rule.radiusMeters) })}</span>
                     <span>{t('mobile_assistant_geofences.meta_device', { device: deviceLabel })}</span>
                     <span>{t('mobile_assistant_geofences.meta_cooldown', { minutes: Math.round(rule.cooldownSeconds / 60) })}</span>

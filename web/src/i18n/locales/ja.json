@@ -8730,7 +8730,14 @@
     "device_name_reset": "デフォルトに戻す",
     "device_name_saved": "デバイス名を保存しました。",
     "device_name_reset_done": "デフォルトのデバイス名に戻しました。",
-    "device_name_save_failed": "デバイス名の保存に失敗しました。"
+    "device_name_save_failed": "デバイス名の保存に失敗しました。",
+    "current_address": "現在の住所：{{address}}",
+    "location_not_yet_acquired": "位置情報はまだ取得されていません",
+    "location_updated_at": "更新: {{time}}",
+    "refresh_location": "位置情報を更新",
+    "refreshing_location": "更新中…",
+    "location_refresh_failed": "位置情報を更新できませんでした",
+    "location_refresh_permission_denied": "位置情報の権限がありません"
   },
   "mobile_assistant_geofences": {
     "title": "ジオフェンストリガー",
@@ -8797,7 +8804,15 @@
     "error_radius_invalid": "半径は {{min}}〜{{max}} メートルで指定してください。",
     "error_session_required": "送信先 AI セッションを選択してください。",
     "error_prompt_required": "トリガー時に送信するメッセージを入力してください。",
-    "error_cooldown_invalid": "クールダウンは {{min}}〜{{max}} 分で指定してください。"
+    "error_cooldown_invalid": "クールダウンは {{min}}〜{{max}} 分で指定してください。",
+    "filled_from_device_with_place": "{{name}}から入力しました：{{place}}。",
+    "filled_from_device_fallback_with_place": "現在地を取得できないため、{{name}}のキャッシュ位置を使用しました：{{place}}。",
+    "filled_from_cached_location_with_place": "現在地を取得できないため、最新のキャッシュ位置を使用しました：{{place}}。",
+    "current_location_label": "最新位置",
+    "current_location_empty": "位置情報がありません。「位置情報を更新」をタップしてください",
+    "refresh_location": "位置情報を更新",
+    "refreshing_location": "更新中…",
+    "meta_distance": "現在地から: {{distance}}"
   },
   "orgUnits": {
     "kind": {

@@ -65,10 +65,16 @@
 }
 
 .ma-cap-info {
+  flex: 1 1 auto;
   display: flex;
   flex-direction: column;
   gap: 4px;
   min-width: 0;
+}
+
+.ma-cap-row .la-switch-label {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .ma-cap-title-line {
@@ -86,6 +92,49 @@
 .ma-cap-desc {
   font-size: 12px;
   opacity: 0.72;
+}
+
+.ma-cap-location-block {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 2px;
+  min-width: 0;
+}
+
+.ma-cap-address {
+  font-size: 12px;
+  line-height: 1.4;
+  opacity: 0.88;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.ma-cap-location-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.ma-cap-location-time {
+  font-size: 11px;
+  opacity: 0.68;
+}
+
+.ma-cap-refresh-btn {
+  padding: 3px 9px;
+  font-size: 11px;
+  line-height: 1.3;
+  flex-shrink: 0;
+}
+
+.ma-cap-location-err {
+  margin: 0;
+  font-size: 11px;
+  color: #f87171;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .ma-self-check-result {

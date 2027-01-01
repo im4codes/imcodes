@@ -8730,7 +8730,14 @@
     "device_name_reset": "Reset",
     "device_name_saved": "Device name saved.",
     "device_name_reset_done": "Device name reset to default.",
-    "device_name_save_failed": "Failed to save device name."
+    "device_name_save_failed": "Failed to save device name.",
+    "current_address": "Current address: {{address}}",
+    "location_not_yet_acquired": "Location not yet acquired",
+    "location_updated_at": "Updated {{time}}",
+    "refresh_location": "Refresh location",
+    "refreshing_location": "Refreshing…",
+    "location_refresh_failed": "Could not refresh location",
+    "location_refresh_permission_denied": "Location permission denied"
   },
   "mobile_assistant_geofences": {
     "title": "Location Geofence Triggers",
@@ -8797,7 +8804,15 @@
     "error_radius_invalid": "Radius must be between {{min}} and {{max}} meters.",
     "error_session_required": "Select a target AI session.",
     "error_prompt_required": "Enter the message to send when triggered.",
-    "error_cooldown_invalid": "Cooldown must be between {{min}} and {{max}} minutes."
+    "error_cooldown_invalid": "Cooldown must be between {{min}} and {{max}} minutes.",
+    "filled_from_device_with_place": "Filled from {{name}}: {{place}}.",
+    "filled_from_device_fallback_with_place": "Live location unavailable — filled cached location from {{name}}: {{place}}.",
+    "filled_from_cached_location_with_place": "Live location unavailable — filled last cached location: {{place}}.",
+    "current_location_label": "Latest location",
+    "current_location_empty": "No location yet — tap Refresh location",
+    "refresh_location": "Refresh location",
+    "refreshing_location": "Refreshing…",
+    "meta_distance": "Distance: {{distance}}"
   },
   "orgUnits": {
     "kind": {

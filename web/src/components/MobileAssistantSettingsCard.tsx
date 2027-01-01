@@ -4,14 +4,22 @@ import {
   MOBILE_ASSISTANT_CAPABILITY,
   MOBILE_ASSISTANT_CAPABILITY_LIST,
   MOBILE_ASSISTANT_LIMITS,
+  MOBILE_ASSISTANT_LOCATION_UPDATED_EVENT,
+  mergeCachedLocationSameFix,
+  normalizeCachedLocation,
+  normalizeMobileAssistantPermissionKey,
+  resolveMobileAssistantPlace,
+  type MobileAssistantCachedLocation,
   type MobileAssistantCapability,
 } from '@shared/mobile-assistant.js';
 import {
+  getNativePersonalAssistantCurrentLocation,
   getNativePersonalAssistantStatus,
   hasNativePersonalAssistant,
   hasNativePersonalAssistantDeviceName,
   hasNativePersonalAssistantOpenSettings,
   hasNativePersonalAssistantSelfCheck,
+  notifyMobileAssistantLocationUpdated,
   openNativePersonalAssistantSettings,
   runNativePersonalAssistantSelfCheck,
   setNativePersonalAssistantCapability,
@@ -21,17 +29,63 @@ import {
 } from '../mobile-assistant-bridge.js';
 
 function isPermissionReady(cap: MobileAssistantCapability, perm?: string): boolean {
-  if (!perm) return false;
+  const normalized = normalizeMobileAssistantPermissionKey(perm);
+  if (!normalized) return false;
   if (cap === MOBILE_ASSISTANT_CAPABILITY.BACKGROUND_LOCATION) {
-    return perm === 'granted' || perm === 'authorizedAlways';
+    return normalized === 'granted' || normalized === 'authorizedAlways';
   }
   if (cap === MOBILE_ASSISTANT_CAPABILITY.LOCATION) {
-    return perm === 'granted'
-      || perm === 'authorized'
-      || perm === 'authorizedAlways'
-      || perm === 'authorizedWhenInUse';
+    return normalized === 'granted'
+      || normalized === 'authorized'
+      || normalized === 'authorizedAlways'
+      || normalized === 'authorizedWhenInUse';
   }
-  return perm === 'granted' || perm === 'authorized' || perm === 'authorizedAlways';
+  return normalized === 'granted' || normalized === 'authorized' || normalized === 'authorizedAlways';
+}
+
+function canDisplayNativeLocation(status: NativePersonalAssistantStatus | null | undefined): boolean {
+  if (!status) return false;
+  const loc = status.permissions?.[MOBILE_ASSISTANT_CAPABILITY.LOCATION];
+  if (!loc?.enabled) return false;
+  return isPermissionReady(MOBILE_ASSISTANT_CAPABILITY.LOCATION, loc.permission);
+}
+
+function mergeAuthorizedStatusLocation(
+  prev: NativePersonalAssistantStatus | null,
+  next: NativePersonalAssistantStatus | null,
+): NativePersonalAssistantStatus | null {
+  if (!next) return next;
+  // Never retain or restore a previously cached address when permission is revoked,
+  // disabled, or the active device changed.
+  if (!canDisplayNativeLocation(next)) {
+    return next.cachedLocation ? { ...next, cachedLocation: null } : next;
+  }
+  if (!prev || !canDisplayNativeLocation(prev) || prev.deviceId !== next.deviceId) {
+    return next;
+  }
+  const prevLoc = prev.cachedLocation ? normalizeCachedLocation(prev.cachedLocation) : null;
+  const nextLoc = next.cachedLocation ? normalizeCachedLocation(next.cachedLocation) : null;
+  if (!prevLoc) return next;
+  if (!nextLoc || prevLoc.timestampMs > nextLoc.timestampMs) {
+    return { ...next, cachedLocation: prevLoc };
+  }
+  if (prevLoc.timestampMs === nextLoc.timestampMs) {
+    return { ...next, cachedLocation: mergeCachedLocationSameFix(prevLoc, nextLoc) };
+  }
+  return next;
+}
+
+function formatLocationCoords(loc: MobileAssistantCachedLocation): string {
+  return `${loc.latitude.toFixed(5)}, ${loc.longitude.toFixed(5)}`;
+}
+
+function formatLocationUpdatedTime(ms?: number): string {
+  if (!ms || !Number.isFinite(ms) || ms <= 0) return '';
+  try {
+    return new Date(ms).toLocaleString();
+  } catch {
+    return '';
+  }
 }
 
 export function MobileAssistantSettingsCard() {
@@ -42,15 +96,18 @@ export function MobileAssistantSettingsCard() {
   const [selfCheckMsg, setSelfCheckMsg] = useState<string | null>(null);
   const [deviceNameDraft, setDeviceNameDraft] = useState<string>('');
   const [deviceNameNotice, setDeviceNameNotice] = useState<string | null>(null);
+  const [locationRefreshError, setLocationRefreshError] = useState<string | null>(null);
   const deviceNameDirtyRef = useRef(false);
   const seqRef = useRef(0);
+  const statusRef = useRef<NativePersonalAssistantStatus | null>(null);
+  statusRef.current = status;
 
   const refresh = useCallback(async () => {
     if (!available) return;
     const seq = ++seqRef.current;
     const next = await getNativePersonalAssistantStatus();
     if (seq === seqRef.current) {
-      setStatus(next);
+      setStatus((prev) => mergeAuthorizedStatusLocation(prev, next));
       if (!deviceNameDirtyRef.current && next) {
         setDeviceNameDraft(next.customDeviceName ?? '');
       }
@@ -66,7 +123,31 @@ export function MobileAssistantSettingsCard() {
       }
     };
     document.addEventListener('visibilitychange', onVisibility);
-    return () => document.removeEventListener('visibilitychange', onVisibility);
+    const onLocationUpdated = (evt: Event) => {
+      const detail = (evt as CustomEvent<{ location?: MobileAssistantCachedLocation | null; deviceId?: string | null }>).detail;
+      const normalizedDetail = detail?.location ? normalizeCachedLocation(detail.location) : null;
+      if (normalizedDetail) {
+        const detailDeviceId = typeof detail?.deviceId === 'string' && detail.deviceId.trim()
+          ? detail.deviceId.trim()
+          : null;
+        if (detailDeviceId) {
+          setStatus((prev) => {
+            if (!prev || !canDisplayNativeLocation(prev)) return prev;
+            if (detailDeviceId !== prev.deviceId) return prev;
+            const prevLoc = prev.cachedLocation ? normalizeCachedLocation(prev.cachedLocation) : null;
+            if (prevLoc && prevLoc.timestampMs > normalizedDetail.timestampMs) return prev;
+            const merged = mergeCachedLocationSameFix(prevLoc, normalizedDetail);
+            return { ...prev, cachedLocation: merged };
+          });
+        }
+      }
+      void refresh();
+    };
+    window.addEventListener(MOBILE_ASSISTANT_LOCATION_UPDATED_EVENT, onLocationUpdated);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener(MOBILE_ASSISTANT_LOCATION_UPDATED_EVENT, onLocationUpdated);
+    };
   }, [available, refresh]);
 
   if (!available) return null;
@@ -117,7 +198,7 @@ export function MobileAssistantSettingsCard() {
       const checked = await runNativePersonalAssistantSelfCheck();
       if (checked) {
         seqRef.current += 1;
-        setStatus(checked);
+        setStatus((prev) => mergeAuthorizedStatusLocation(prev, checked));
         const readyCount = MOBILE_ASSISTANT_CAPABILITY_LIST.filter(
           (cap) => isPermissionReady(cap, checked.permissions?.[cap]?.permission),
         ).length;
@@ -131,6 +212,51 @@ export function MobileAssistantSettingsCard() {
     }
   };
 
+  const handleRefreshLocation = async () => {
+    if (busyCap !== null) return;
+    setBusyCap('__refresh_location__');
+    setLocationRefreshError(null);
+    try {
+      const res = await getNativePersonalAssistantCurrentLocation();
+      if (!res) {
+        setLocationRefreshError(t('mobile_assistant.location_refresh_failed'));
+        return;
+      }
+      if (!res.ok) {
+        setLocationRefreshError(
+          res.errorCode === 'permission_denied'
+            ? t('mobile_assistant.location_refresh_permission_denied')
+            : t('mobile_assistant.location_refresh_failed'),
+        );
+        return;
+      }
+      const nextLoc = normalizeCachedLocation({
+        ...res.location,
+        ...(res.address ? { address: res.address } : {}),
+        ...(res.locality ? { locality: res.locality } : {}),
+      });
+      const currentStatus = statusRef.current;
+      const canRetainPrev = canDisplayNativeLocation(currentStatus);
+      const prevLoc = canRetainPrev && currentStatus?.cachedLocation
+        ? normalizeCachedLocation(currentStatus.cachedLocation)
+        : null;
+      const mergedForEvent = nextLoc
+        ? (prevLoc && prevLoc.timestampMs > nextLoc.timestampMs
+            ? prevLoc
+            : mergeCachedLocationSameFix(prevLoc, nextLoc))
+        : null;
+      if (mergedForEvent && canRetainPrev) {
+        seqRef.current += 1;
+        setStatus((prev) => (prev && canDisplayNativeLocation(prev) ? { ...prev, cachedLocation: mergedForEvent } : prev));
+      }
+      await syncNativePersonalAssistantDevice().catch(() => undefined);
+      await refresh();
+      notifyMobileAssistantLocationUpdated(mergedForEvent, currentStatus?.deviceId ?? null);
+    } finally {
+      setBusyCap(null);
+    }
+  };
+
   const getPermissionBadgeClass = (cap: MobileAssistantCapability, perm?: string): string => {
     if (isPermissionReady(cap, perm)) return 'is-online';
     return 'is-warn';
@@ -139,6 +265,14 @@ export function MobileAssistantSettingsCard() {
   const exactAlarmAllowed = status?.exactAlarmAllowed !== false;
   const defaultDeviceLabel = status?.defaultDeviceName || status?.deviceName || '';
   const hasCustomDeviceName = Boolean(status?.customDeviceName && status.customDeviceName.trim());
+  const cachedLocation = canDisplayNativeLocation(status) && status?.cachedLocation
+    ? normalizeCachedLocation(status.cachedLocation)
+    : null;
+  const cachedLocationPlace = resolveMobileAssistantPlace(cachedLocation);
+  const cachedLocationDisplay = cachedLocationPlace
+    ?? (cachedLocation ? formatLocationCoords(cachedLocation) : null);
+  const cachedLocationTime = formatLocationUpdatedTime(cachedLocation?.timestampMs);
+  const isRefreshingLocation = busyCap === '__refresh_location__';
 
   return (
     <div class="settings-card ma-settings-card" data-testid="mobile-assistant-settings-card">
@@ -214,8 +348,9 @@ export function MobileAssistantSettingsCard() {
         {MOBILE_ASSISTANT_CAPABILITY_LIST.map((cap) => {
           const info = status?.permissions?.[cap];
           const enabled = Boolean(info?.enabled);
-          const perm = info?.permission ?? 'denied';
+          const perm = normalizeMobileAssistantPermissionKey(info?.permission ?? 'denied');
           const isBusy = busyCap === cap;
+          const locationErrorForRow = cap === MOBILE_ASSISTANT_CAPABILITY.LOCATION ? locationRefreshError : null;
           return (
             <div key={cap} class="ma-cap-row" data-testid={`mobile-assistant-row-${cap}`}>
               <div class="ma-cap-info">
@@ -226,6 +361,42 @@ export function MobileAssistantSettingsCard() {
                   </span>
                 </div>
                 <span class="ma-cap-desc">{t(`mobile_assistant.cap.${cap}.desc`)}</span>
+                {cap === MOBILE_ASSISTANT_CAPABILITY.LOCATION && enabled && (
+                  <div class="ma-cap-location-block" data-testid="mobile-assistant-location-block">
+                    <span
+                      class="ma-cap-address"
+                      data-testid="mobile-assistant-current-address"
+                      title={cachedLocationDisplay ?? undefined}
+                    >
+                      {cachedLocationDisplay
+                        ? t('mobile_assistant.current_address', { address: cachedLocationDisplay })
+                        : t('mobile_assistant.location_not_yet_acquired')}
+                    </span>
+                    <div class="ma-cap-location-meta">
+                      {cachedLocationTime && (
+                        <span class="ma-cap-location-time" data-testid="mobile-assistant-location-time">
+                          {t('mobile_assistant.location_updated_at', { time: cachedLocationTime })}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        class="settings-btn-secondary ma-cap-refresh-btn"
+                        data-testid="mobile-assistant-refresh-location-btn"
+                        disabled={busyCap !== null}
+                        onClick={() => void handleRefreshLocation()}
+                      >
+                        {isRefreshingLocation
+                          ? t('mobile_assistant.refreshing_location')
+                          : t('mobile_assistant.refresh_location')}
+                      </button>
+                    </div>
+                    {locationErrorForRow && (
+                      <p class="ma-cap-location-err" data-testid="mobile-assistant-location-error">
+                        {locationErrorForRow}
+                      </p>
+                    )}
+                  </div>
+                )}
               </div>
               <label class="la-switch-label">
                 <input

@@ -1069,4 +1069,55 @@ describe('web/src/mobile-assistant-bridge', () => {
     expect(await pending).toBeNull();
     expect(syncMock).not.toHaveBeenCalled();
   });
+
+  it('preserves locality and full address on live and cached location results', async () => {
+    const { getNativePersonalAssistantStatus, getNativePersonalAssistantCurrentLocation } = await import('../src/mobile-assistant-bridge.js');
+    const longAddress = '浙江省杭州市西湖区文一西路969号'.padEnd(320, 'X');
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'android',
+      Plugins: {
+        MobileAssistant: {
+          getPersonalAssistantStatus: vi.fn(async () => ({
+            supported: true,
+            deviceId: 'android-addr-1',
+            platform: 'android',
+            deviceName: 'Pixel 9',
+            cachedLocation: {
+              latitude: 30.2741,
+              longitude: 120.1551,
+              timestampMs: Date.now(),
+              locality: '  Hangzhou  ',
+              address: longAddress,
+            },
+          })),
+          executePersonalAssistantCommand: vi.fn(async () => ({
+            ok: true,
+            data: {
+              latitude: 30.2741,
+              longitude: 120.1551,
+              timestampMs: Date.now(),
+              locality: 'Hangzhou',
+              address: '浙江省杭州市西湖区文一西路969号',
+            },
+          })),
+          syncPersonalAssistantDevice: vi.fn(async () => ({ supported: true })),
+        },
+      },
+    };
+    const status = await getNativePersonalAssistantStatus();
+    expect(status?.cachedLocation?.locality).toBe('Hangzhou');
+    expect(status?.cachedLocation?.address).toBe(longAddress.slice(0, 300));
+
+    const live = await getNativePersonalAssistantCurrentLocation();
+    expect(live).toMatchObject({
+      ok: true,
+      locality: 'Hangzhou',
+      address: '浙江省杭州市西湖区文一西路969号',
+      location: {
+        locality: 'Hangzhou',
+        address: '浙江省杭州市西湖区文一西路969号',
+      },
+    });
+  });
 });

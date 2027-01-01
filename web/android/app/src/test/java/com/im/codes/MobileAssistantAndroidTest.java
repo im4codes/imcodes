@@ -1246,4 +1246,127 @@ public class MobileAssistantAndroidTest {
         assertFalse(legacyLaunch.isDeepLink);
         assertNull(legacyLaunch.uri);
     }
+
+    @Test
+    public void store_preventsStaleReverseGeocodeAndOlderFixesFromOverwritingNewerCachedLocation() throws Exception {
+        MobileAssistantStore store = new MobileAssistantStore(new InMemoryBacking());
+        assertTrue(store.configureAuth("https://srv.example.com", "u-loc", "k-loc"));
+        String scope = store.getActiveScope();
+        long gen = store.currentAccountGeneration();
+
+        // 1. Background fix A saved without address.
+        JSONObject fixA = new JSONObject()
+                .put("latitude", 30.2000)
+                .put("longitude", 120.1000)
+                .put("timestampMs", 1_000L);
+        assertTrue(store.saveCachedLocation(fixA, scope, gen));
+
+        // 2. While A is reverse-geocoding, newer foreground fix B arrives and is saved.
+        JSONObject fixB = new JSONObject()
+                .put("latitude", 31.2350)
+                .put("longitude", 121.5060)
+                .put("timestampMs", 2_000L)
+                .put("locality", "Shanghai")
+                .put("address", "上海市浦东新区世纪大道100号");
+        assertTrue(store.saveCachedLocation(fixB, scope, gen));
+
+        // 3. Stale fix A finishes reverse-geocoding late -> MUST NOT overwrite B.
+        JSONObject fixAEnriched = new JSONObject()
+                .put("latitude", 30.2000)
+                .put("longitude", 120.1000)
+                .put("timestampMs", 1_000L)
+                .put("locality", "Hangzhou")
+                .put("address", "浙江省杭州市西湖区文一西路969号");
+        assertFalse(store.enrichCachedLocationIfSameFix(fixAEnriched, scope, gen));
+        assertFalse(store.saveCachedLocation(fixAEnriched, scope, gen));
+        JSONObject cached = store.loadCachedLocation(scope);
+        assertNotNull(cached);
+        assertEquals(2_000L, cached.getLong("timestampMs"));
+        assertEquals(31.2350, cached.getDouble("latitude"), 1e-6);
+        assertEquals("上海市浦东新区世纪大道100号", cached.getString("address"));
+
+        // 4. Same-fix enrichment without place metadata MUST NOT erase existing address.
+        JSONObject fixBEmpty = new JSONObject()
+                .put("latitude", 31.2350)
+                .put("longitude", 121.5060)
+                .put("timestampMs", 2_000L);
+        assertFalse(store.enrichCachedLocationIfSameFix(fixBEmpty, scope, gen));
+        assertEquals("上海市浦东新区世纪大道100号", store.loadCachedLocation(scope).getString("address"));
+
+        // 5. Same-fix enrichment succeeds when fix C is still stored without place metadata.
+        JSONObject fixC = new JSONObject()
+                .put("latitude", 32.0600)
+                .put("longitude", 118.7960)
+                .put("timestampMs", 3_000L);
+        assertTrue(store.saveCachedLocation(fixC, scope, gen));
+        JSONObject fixCEnriched = new JSONObject()
+                .put("latitude", 32.0600)
+                .put("longitude", 118.7960)
+                .put("timestampMs", 3_000L)
+                .put("locality", "Nanjing")
+                .put("address", "江苏省南京市鼓楼区中山北路1号");
+        assertTrue(store.enrichCachedLocationIfSameFix(fixCEnriched, scope, gen));
+        assertEquals("江苏省南京市鼓楼区中山北路1号", store.loadCachedLocation(scope).getString("address"));
+
+        // 6. Re-saving pure coordinates for the EXACT same fix MUST preserve cached address & locality
+        //    and return the merged snapshot for foreground callers / background uploads.
+        JSONObject fixCCoordsOnly = new JSONObject()
+                .put("latitude", 32.0600)
+                .put("longitude", 118.7960)
+                .put("timestampMs", 3_000L);
+        JSONObject savedSameCoords = store.saveAndMergeCachedLocation(fixCCoordsOnly, scope, gen);
+        assertNotNull(savedSameCoords);
+        assertEquals("江苏省南京市鼓楼区中山北路1号", savedSameCoords.getString("address"));
+        assertEquals("Nanjing", savedSameCoords.getString("locality"));
+        assertEquals("江苏省南京市鼓楼区中山北路1号", store.loadCachedLocation(scope).getString("address"));
+
+        JSONObject mergedForUpload = store.mergeCachedLocationIfSameFix(fixCCoordsOnly, scope, gen);
+        assertNotNull(mergedForUpload);
+        assertEquals("江苏省南京市鼓楼区中山北路1号", mergedForUpload.getString("address"));
+        assertEquals("Nanjing", mergedForUpload.getString("locality"));
+
+        // 7. Same-fix city-only save OR enrichment MUST preserve existing street address while updating locality.
+        JSONObject fixCCityOnly = new JSONObject()
+                .put("latitude", 32.0600)
+                .put("longitude", 118.7960)
+                .put("timestampMs", 3_000L)
+                .put("locality", "南京市");
+        assertTrue(store.enrichCachedLocationIfSameFix(fixCCityOnly, scope, gen));
+        JSONObject afterCityEnrich = store.loadCachedLocation(scope);
+        assertEquals("江苏省南京市鼓楼区中山北路1号", afterCityEnrich.getString("address"));
+        assertEquals("南京市", afterCityEnrich.getString("locality"));
+
+        JSONObject fixCCityOnlyBlankAddr = new JSONObject()
+                .put("latitude", 32.0600)
+                .put("longitude", 118.7960)
+                .put("timestampMs", 3_000L)
+                .put("locality", "Nanjing")
+                .put("address", "   ");
+        JSONObject savedCityOnly = store.saveAndMergeCachedLocation(fixCCityOnlyBlankAddr, scope, gen);
+        assertNotNull(savedCityOnly);
+        assertEquals("江苏省南京市鼓楼区中山北路1号", savedCityOnly.getString("address"));
+        assertEquals("Nanjing", savedCityOnly.getString("locality"));
+
+        // 8. Different coordinates at the same timestamp MUST NOT inherit the old street address.
+        JSONObject fixCSameTsDiffCoords = new JSONObject()
+                .put("latitude", 32.0700)
+                .put("longitude", 118.8000)
+                .put("timestampMs", 3_000L);
+        JSONObject savedDiffCoords = store.saveAndMergeCachedLocation(fixCSameTsDiffCoords, scope, gen);
+        assertNotNull(savedDiffCoords);
+        assertFalse(savedDiffCoords.has("address"));
+        assertFalse(savedDiffCoords.has("locality"));
+        assertFalse(store.loadCachedLocation(scope).has("address"));
+
+        // 9. Newer fix with coordinates only MUST NOT inherit previous location's address.
+        JSONObject fixD = new JSONObject()
+                .put("latitude", 39.9042)
+                .put("longitude", 116.4074)
+                .put("timestampMs", 4_000L)
+                .put("locality", "Beijing");
+        JSONObject savedD = store.saveAndMergeCachedLocation(fixD, scope, gen);
+        assertNotNull(savedD);
+        assertFalse(savedD.has("address"));
+        assertEquals("Beijing", savedD.getString("locality"));
+    }
 }

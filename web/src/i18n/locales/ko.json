@@ -8730,7 +8730,14 @@
     "device_name_reset": "기본값으로 재설정",
     "device_name_saved": "기기 이름이 저장되었습니다.",
     "device_name_reset_done": "기본 기기 이름으로 재설정되었습니다.",
-    "device_name_save_failed": "기기 이름을 저장하지 못했습니다."
+    "device_name_save_failed": "기기 이름을 저장하지 못했습니다.",
+    "current_address": "현재 주소: {{address}}",
+    "location_not_yet_acquired": "아직 위치 정보가 없습니다",
+    "location_updated_at": "업데이트: {{time}}",
+    "refresh_location": "위치 새로고침",
+    "refreshing_location": "새로고침 중…",
+    "location_refresh_failed": "위치를 새로고침하지 못했습니다",
+    "location_refresh_permission_denied": "위치 권한이 거부되었습니다"
   },
   "mobile_assistant_geofences": {
     "title": "위치 지오펜스 트리거",
@@ -8797,7 +8804,15 @@
     "error_radius_invalid": "반경은 {{min}}~{{max}}미터 사이여야 합니다.",
     "error_session_required": "대상 AI 세션을 선택하세요.",
     "error_prompt_required": "트리거 시 전송할 메시지를 입력하세요.",
-    "error_cooldown_invalid": "쿨다운은 {{min}}~{{max}}분 사이여야 합니다."
+    "error_cooldown_invalid": "쿨다운은 {{min}}~{{max}}분 사이여야 합니다.",
+    "filled_from_device_with_place": "{{name}}에서 위치를 입력했습니다: {{place}}.",
+    "filled_from_device_fallback_with_place": "실시간 위치를 가져올 수 없어 {{name}}의 캐시된 위치를 사용했습니다: {{place}}.",
+    "filled_from_cached_location_with_place": "실시간 위치를 가져올 수 없어 최근 캐시된 위치를 사용했습니다: {{place}}.",
+    "current_location_label": "최신 위치",
+    "current_location_empty": "위치 정보 없음 — 위치 새로고침을 탭하세요",
+    "refresh_location": "위치 새로고침",
+    "refreshing_location": "새로고침 중…",
+    "meta_distance": "현재 거리: {{distance}}"
   },
   "orgUnits": {
     "kind": {

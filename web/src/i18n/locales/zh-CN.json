@@ -8730,7 +8730,14 @@
     "device_name_reset": "恢复默认",
     "device_name_saved": "设备名称已保存。",
     "device_name_reset_done": "已恢复默认设备名称。",
-    "device_name_save_failed": "保存设备名称失败。"
+    "device_name_save_failed": "保存设备名称失败。",
+    "current_address": "当前地址：{{address}}",
+    "location_not_yet_acquired": "尚未获取位置",
+    "location_updated_at": "更新于 {{time}}",
+    "refresh_location": "刷新位置",
+    "refreshing_location": "刷新中…",
+    "location_refresh_failed": "刷新位置失败",
+    "location_refresh_permission_denied": "未授予位置权限"
   },
   "mobile_assistant_geofences": {
     "title": "地点围栏触发器",
@@ -8797,7 +8804,15 @@
     "error_radius_invalid": "半径须在 {{min}} 到 {{max}} 米之间。",
     "error_session_required": "请选择目标 AI 会话。",
     "error_prompt_required": "请输入触发时要发送的指令。",
-    "error_cooldown_invalid": "冷却时间须在 {{min}} 到 {{max}} 分钟之间。"
+    "error_cooldown_invalid": "冷却时间须在 {{min}} 到 {{max}} 分钟之间。",
+    "filled_from_device_with_place": "已从 {{name}} 填入位置：{{place}}。",
+    "filled_from_device_fallback_with_place": "实时定位暂不可用，已使用 {{name}} 的缓存位置：{{place}}。",
+    "filled_from_cached_location_with_place": "实时定位暂不可用，已使用最近一次缓存位置：{{place}}。",
+    "current_location_label": "最新位置",
+    "current_location_empty": "暂无位置，点击「刷新位置」获取",
+    "refresh_location": "刷新位置",
+    "refreshing_location": "刷新中…",
+    "meta_distance": "距当前：{{distance}}"
   },
   "orgUnits": {
     "kind": {

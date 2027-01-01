@@ -5,7 +5,10 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, fireEvent, waitFor, cleanup } from '@testing-library/preact';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { MobileAssistantDeviceSummary } from '@shared/mobile-assistant.js';
+import {
+  MOBILE_ASSISTANT_LOCATION_UPDATED_EVENT,
+  type MobileAssistantDeviceSummary,
+} from '@shared/mobile-assistant.js';
 import type { MobileAssistantGeofenceRule } from '@shared/mobile-assistant-geofences.js';
 import { ApiError } from '../../src/api.js';
 
@@ -20,6 +23,7 @@ const apiMocks = vi.hoisted(() => ({
   hasNativePersonalAssistant: vi.fn(),
   getNativeStatus: vi.fn(),
   getNativeCurrentLocation: vi.fn(),
+  syncNativeDevice: vi.fn(),
 }));
 
 vi.mock('react-i18next', () => ({
@@ -52,6 +56,7 @@ vi.mock('../../src/mobile-assistant-bridge.js', async (importOriginal) => {
     hasNativePersonalAssistant: () => apiMocks.hasNativePersonalAssistant(),
     getNativePersonalAssistantStatus: () => apiMocks.getNativeStatus(),
     getNativePersonalAssistantCurrentLocation: () => apiMocks.getNativeCurrentLocation(),
+    syncNativePersonalAssistantDevice: () => apiMocks.syncNativeDevice(),
   };
 });
 
@@ -866,6 +871,447 @@ describe('MobileAssistantGeofencesCard', () => {
         mobile_assistant_geofences?: Record<string, string>;
       };
       expect(Object.keys(json.mobile_assistant_geofences ?? {}).sort()).toEqual(expectedKeys);
+    }
+  });
+
+  it('prefers full street address over city-only locality on live GPS and cached device fill', async () => {
+    const fullAddress = '浙江省杭州市西湖区文一西路969号';
+    apiMocks.hasNativePersonalAssistant.mockReturnValue(true);
+    apiMocks.getNativeStatus.mockResolvedValue({ supported: true, deviceId: 'android-1', platform: 'android', deviceName: 'My Android' });
+    apiMocks.listGeofences.mockResolvedValue([]);
+    apiMocks.listDevices.mockResolvedValue([
+      {
+        ...SAMPLE_DEVICE,
+        deviceId: 'android-1',
+        deviceName: 'My Android',
+        cachedLocation: {
+          latitude: 30.2741,
+          longitude: 120.1551,
+          timestampMs: Date.now(),
+          locality: 'Hangzhou',
+          address: fullAddress,
+        },
+      },
+    ]);
+    apiMocks.getNativeCurrentLocation.mockResolvedValueOnce({
+      ok: true,
+      stale: false,
+      locality: 'Hangzhou',
+      address: fullAddress,
+      location: {
+        latitude: 30.2741,
+        longitude: 120.1551,
+        timestampMs: Date.now(),
+        locality: 'Hangzhou',
+        address: fullAddress,
+      },
+    });
+
+    const { getByTestId, findByTestId } = render(<MobileAssistantGeofencesCard />);
+    await findByTestId('mag-empty-state');
+    fireEvent.click(getByTestId('mag-add-btn'));
+    await findByTestId('mag-editor-modal');
+
+    // Live GPS: full address wins over city-only locality.
+    fireEvent.click(getByTestId('mag-fill-phone-location-btn'));
+    await waitFor(() => {
+      expect(getByTestId('mag-fill-notice').textContent).toContain('filled_from_live_gps_with_place');
+      expect(getByTestId('mag-fill-notice').textContent).toContain(fullAddress);
+    });
+    expect(getByTestId('mag-fill-notice').textContent).not.toContain('"place":"Hangzhou"');
+
+    // Cached device quick-fill: full address wins over city-only locality.
+    fireEvent.click(getByTestId('mag-fill-device-android-1'));
+    await waitFor(() => {
+      expect(getByTestId('mag-fill-notice').textContent).toContain('filled_from_device_with_place');
+      expect(getByTestId('mag-fill-notice').textContent).toContain(fullAddress);
+    });
+
+    // Fallback to locality when address is absent.
+    apiMocks.getNativeCurrentLocation.mockResolvedValueOnce({
+      ok: true,
+      stale: false,
+      locality: 'Hangzhou',
+      location: {
+        latitude: 30.2741,
+        longitude: 120.1551,
+        timestampMs: Date.now(),
+        locality: 'Hangzhou',
+      },
+    });
+    fireEvent.click(getByTestId('mag-fill-phone-location-btn'));
+    await waitFor(() => {
+      expect(getByTestId('mag-fill-notice').textContent).toContain('"place":"Hangzhou"');
+    });
+  });
+
+  it('keeps full street address, city fallback, and plain notice on browser geolocation unavailable/failed fallbacks', async () => {
+    const shanghaiAddress = '上海市浦东新区世纪大道100号';
+    const origGeoDescriptor = Object.getOwnPropertyDescriptor(globalThis.navigator, 'geolocation');
+    const setGeolocation = (val: unknown) => {
+      Object.defineProperty(globalThis.navigator, 'geolocation', {
+        configurable: true,
+        value: val,
+      });
+    };
+
+    try {
+      apiMocks.hasNativePersonalAssistant.mockReturnValue(false);
+      apiMocks.getNativeStatus.mockResolvedValue(null);
+      apiMocks.listGeofences.mockResolvedValue([]);
+
+      // 1. Browser geolocation unavailable + device has full address -> filled_from_device_with_place.
+      setGeolocation(undefined);
+      apiMocks.listDevices.mockResolvedValue([
+        {
+          ...SAMPLE_DEVICE,
+          deviceId: 'phone-addr',
+          deviceName: 'Shanghai Phone',
+          cachedLocation: {
+            latitude: 31.235,
+            longitude: 121.506,
+            timestampMs: Date.now(),
+            locality: 'Shanghai',
+            address: shanghaiAddress,
+          },
+        },
+      ]);
+      const view1 = render(<MobileAssistantGeofencesCard />);
+      await view1.findByTestId('mag-empty-state');
+      fireEvent.click(view1.getByTestId('mag-add-btn'));
+      await view1.findByTestId('mag-editor-modal');
+      fireEvent.click(view1.getByTestId('mag-fill-phone-location-btn'));
+      await waitFor(() => {
+        const notice = view1.getByTestId('mag-fill-notice').textContent ?? '';
+        expect(notice).toContain('filled_from_device_with_place');
+        expect(notice).toContain(shanghaiAddress);
+      });
+      view1.unmount();
+
+      // 2. Browser geolocation fails + device has full address -> filled_from_device_fallback_with_place.
+      setGeolocation({
+        getCurrentPosition: (_ok: unknown, err: (e: { code: number }) => void) => err({ code: 2 }),
+      });
+      const view2 = render(<MobileAssistantGeofencesCard />);
+      await view2.findByTestId('mag-empty-state');
+      fireEvent.click(view2.getByTestId('mag-add-btn'));
+      await view2.findByTestId('mag-editor-modal');
+      fireEvent.click(view2.getByTestId('mag-fill-phone-location-btn'));
+      await waitFor(() => {
+        const notice = view2.getByTestId('mag-fill-notice').textContent ?? '';
+        expect(notice).toContain('filled_from_device_fallback_with_place');
+        expect(notice).toContain(shanghaiAddress);
+      });
+      view2.unmount();
+
+      // 3. Browser geolocation fails + locality only -> filled_from_device_fallback_with_place with locality.
+      apiMocks.listDevices.mockResolvedValue([
+        {
+          ...SAMPLE_DEVICE,
+          deviceId: 'phone-city',
+          deviceName: 'City Phone',
+          cachedLocation: {
+            latitude: 31.235,
+            longitude: 121.506,
+            timestampMs: Date.now(),
+            locality: 'Shanghai',
+          },
+        },
+      ]);
+      const view3 = render(<MobileAssistantGeofencesCard />);
+      await view3.findByTestId('mag-empty-state');
+      fireEvent.click(view3.getByTestId('mag-add-btn'));
+      await view3.findByTestId('mag-editor-modal');
+      fireEvent.click(view3.getByTestId('mag-fill-phone-location-btn'));
+      await waitFor(() => {
+        const notice = view3.getByTestId('mag-fill-notice').textContent ?? '';
+        expect(notice).toContain('filled_from_device_fallback_with_place');
+        expect(notice).toContain('"place":"Shanghai"');
+      });
+      view3.unmount();
+
+      // 4. Browser geolocation unavailable + no place metadata -> plain filled_from_device.
+      setGeolocation(undefined);
+      apiMocks.listDevices.mockResolvedValue([
+        {
+          ...SAMPLE_DEVICE,
+          deviceId: 'phone-bare',
+          deviceName: 'Bare Phone',
+          cachedLocation: {
+            latitude: 31.235,
+            longitude: 121.506,
+            timestampMs: Date.now(),
+          },
+        },
+      ]);
+      const view4 = render(<MobileAssistantGeofencesCard />);
+      await view4.findByTestId('mag-empty-state');
+      fireEvent.click(view4.getByTestId('mag-add-btn'));
+      await view4.findByTestId('mag-editor-modal');
+      fireEvent.click(view4.getByTestId('mag-fill-phone-location-btn'));
+      await waitFor(() => {
+        const notice = view4.getByTestId('mag-fill-notice').textContent ?? '';
+        expect(notice).toContain('filled_from_device:');
+        expect(notice).toContain('"name":"Bare Phone"');
+      });
+      view4.unmount();
+    } finally {
+      if (origGeoDescriptor) {
+        Object.defineProperty(globalThis.navigator, 'geolocation', origGeoDescriptor);
+      } else {
+        delete (globalThis.navigator as Record<string, unknown>).geolocation;
+      }
+    }
+  });
+
+  it('shows top Latest Location bar, computes per-rule distances strictly per device, and syncs live on refresh/event', async () => {
+    const startAddress = '浙江省杭州市西湖区文一西路969号';
+    const refreshedAddress = '浙江省杭州市西湖区文三路100号';
+    const ruleNear: MobileAssistantGeofenceRule = {
+      ...SAMPLE_RULE,
+      id: 'rule-near',
+      name: 'Office Near',
+      deviceId: null,
+      latitude: 30.2741,
+      longitude: 120.1563, // ~115m east of 120.1551
+    };
+    const rulePinnedMissing: MobileAssistantGeofenceRule = {
+      ...SAMPLE_RULE,
+      id: 'rule-pinned-missing',
+      name: 'Tablet Rule',
+      deviceId: 'ipad-no-loc',
+      latitude: 30.2741,
+      longitude: 120.1551,
+    };
+    const ruleFar: MobileAssistantGeofenceRule = {
+      ...SAMPLE_RULE,
+      id: 'rule-far',
+      name: 'Shanghai Home',
+      deviceId: 'iphone-main',
+      latitude: 31.2304,
+      longitude: 121.4737, // ~165km away
+    };
+
+    const devWithLoc: MobileAssistantDeviceSummary = {
+      ...SAMPLE_DEVICE,
+      deviceId: 'iphone-main',
+      deviceName: 'iPhone 16',
+      cachedLocation: {
+        latitude: 30.2741,
+        longitude: 120.1551,
+        timestampMs: 1_700_000_005_000,
+        locality: 'Hangzhou',
+        address: startAddress,
+      },
+      cachedLocationAt: 1_700_000_005_000,
+    };
+    const devWithoutLoc: MobileAssistantDeviceSummary = {
+      ...SAMPLE_DEVICE,
+      deviceId: 'ipad-no-loc',
+      deviceName: 'iPad Pro',
+      cachedLocation: null,
+      cachedLocationAt: null,
+    };
+
+    apiMocks.hasNativePersonalAssistant.mockReturnValue(true);
+    apiMocks.syncNativeDevice.mockResolvedValue({ supported: true });
+    apiMocks.listGeofences.mockResolvedValue([ruleNear, rulePinnedMissing, ruleFar]);
+    apiMocks.listDevices.mockResolvedValue([devWithLoc, devWithoutLoc]);
+    apiMocks.getNativeStatus.mockResolvedValue({
+      supported: true,
+      deviceId: 'iphone-main',
+      platform: 'ios',
+      deviceName: 'iPhone 16',
+      cachedLocation: devWithLoc.cachedLocation,
+      capabilities: SAMPLE_DEVICE.capabilities,
+    });
+    apiMocks.getNativeCurrentLocation.mockResolvedValue({
+      ok: true,
+      location: {
+        latitude: 30.2741,
+        longitude: 120.1563,
+        timestampMs: 1_700_000_015_000,
+        locality: 'Hangzhou',
+        address: refreshedAddress,
+      },
+      address: refreshedAddress,
+      locality: 'Hangzhou',
+    });
+
+    const eventSpy = vi.fn();
+    window.addEventListener(MOBILE_ASSISTANT_LOCATION_UPDATED_EVENT, eventSpy);
+    try {
+      const { getByTestId, queryByTestId } = render(<MobileAssistantGeofencesCard />);
+      await waitFor(() => expect(getByTestId('mag-current-location-value').textContent).toBe(startAddress));
+
+      // Near rule shows ~115m, far pinned rule shows ~165km, pinned device without location omits distance.
+      expect(getByTestId('mag-distance-rule-near').textContent).toMatch(/11[0-9]m/);
+      expect(getByTestId('mag-distance-rule-far').textContent).toContain('km');
+      expect(queryByTestId('mag-distance-rule-pinned-missing')).toBeNull();
+
+      // Clicking top Refresh location button acquires live GPS, syncs, updates bar & distance (now ~0m), and emits event.
+      fireEvent.click(getByTestId('mag-refresh-location-btn'));
+      await waitFor(() => expect(getByTestId('mag-current-location-value').textContent).toBe(refreshedAddress));
+      await waitFor(() => expect(eventSpy).toHaveBeenCalledTimes(1));
+      expect(getByTestId('mag-distance-rule-near').textContent).toContain('"distance":"0m"');
+      expect(apiMocks.syncNativeDevice).toHaveBeenCalledTimes(1);
+
+      // Receiving the shared update event from Settings updates bar & distance immediately.
+      const eventAddr = '浙江省杭州市西湖区黄龙路1号';
+      fireEvent(window, new CustomEvent(MOBILE_ASSISTANT_LOCATION_UPDATED_EVENT, {
+        detail: {
+          location: {
+            latitude: 30.2741,
+            longitude: 120.175,
+            timestampMs: 1_700_000_025_000,
+            address: eventAddr,
+          },
+        },
+      }));
+      await waitFor(() => expect(getByTestId('mag-current-location-value').textContent).toBe(eventAddr));
+      expect(getByTestId('mag-distance-rule-near').textContent).toContain('1.8km');
+    } finally {
+      window.removeEventListener(MOBILE_ASSISTANT_LOCATION_UPDATED_EVENT, eventSpy);
+    }
+  });
+
+  it('retains live location when native status is unavailable without assigning it to pinned rules, and never resurrects deleted rules on stale refresh', async () => {
+    const liveAddr = '浙江省杭州市西湖区教工路18号';
+    const ruleUnbound: MobileAssistantGeofenceRule = {
+      ...SAMPLE_RULE,
+      id: 'rule-unbound',
+      name: 'Unbound Fence',
+      deviceId: null,
+      latitude: 30.2741,
+      longitude: 120.1563,
+    };
+    const rulePinned: MobileAssistantGeofenceRule = {
+      ...SAMPLE_RULE,
+      id: 'rule-pinned',
+      name: 'Pinned Fence',
+      deviceId: 'other-phone',
+      latitude: 30.2741,
+      longitude: 120.1563,
+    };
+
+    let resolveStaleRules: ((val: MobileAssistantGeofenceRule[]) => void) | null = null;
+    apiMocks.hasNativePersonalAssistant.mockReturnValue(true);
+    apiMocks.syncNativeDevice.mockResolvedValue({ supported: true });
+    apiMocks.getNativeStatus.mockResolvedValue(null); // Native status unavailable!
+    apiMocks.listDevices.mockResolvedValue([]);
+    apiMocks.listGeofences
+      .mockResolvedValueOnce([ruleUnbound, rulePinned])
+      .mockImplementationOnce(() => new Promise<MobileAssistantGeofenceRule[]>((resolve) => {
+        resolveStaleRules = resolve;
+      }));
+    apiMocks.deleteGeofence.mockResolvedValue(undefined);
+    apiMocks.getNativeCurrentLocation.mockResolvedValue({
+      ok: true,
+      location: {
+        latitude: 30.2741,
+        longitude: 120.1551,
+        timestampMs: 1_700_000_050_000,
+        address: liveAddr,
+      },
+      address: liveAddr,
+    });
+
+    const { getByTestId, queryByTestId } = render(<MobileAssistantGeofencesCard />);
+    await waitFor(() => expect(getByTestId('mag-rule-row-rule-unbound')).toBeTruthy());
+
+    // Start refresh whose rules fetch stays in flight carrying BOTH rules.
+    fireEvent.click(getByTestId('mag-refresh-location-btn'));
+    await waitFor(() => expect(getByTestId('mag-current-location-value').textContent).toBe(liveAddr));
+    // Unbound rule uses live fix; pinned rule MUST NOT adopt unconfirmed live fix.
+    expect(getByTestId('mag-distance-rule-unbound').textContent).toMatch(/11[0-9]m/);
+    expect(queryByTestId('mag-distance-rule-pinned')).toBeNull();
+
+    // Delete rule-unbound while the stale refresh rules request is still pending.
+    fireEvent.click(getByTestId('mag-delete-rule-unbound'));
+    fireEvent.click(getByTestId('mag-confirm-delete-rule-unbound'));
+    await waitFor(() => expect(queryByTestId('mag-rule-row-rule-unbound')).toBeNull());
+
+    // Now resolve the stale rules fetch containing rule-unbound -> MUST NOT resurrect it!
+    resolveStaleRules?.([ruleUnbound, rulePinned]);
+    await waitFor(() => expect(apiMocks.listGeofences).toHaveBeenCalledTimes(2));
+    expect(queryByTestId('mag-rule-row-rule-unbound')).toBeNull();
+    expect(getByTestId('mag-rule-row-rule-pinned')).toBeTruthy();
+
+    // Event received before native status resolves also updates top bar cleanly.
+    const eventAddr = '浙江省杭州市上城区庆春路100号';
+    fireEvent(window, new CustomEvent(MOBILE_ASSISTANT_LOCATION_UPDATED_EVENT, {
+      detail: {
+        location: {
+          latitude: 30.2741,
+          longitude: 120.1651,
+          timestampMs: 1_700_000_060_000,
+          address: eventAddr,
+        },
+      },
+    }));
+    await waitFor(() => expect(getByTestId('mag-current-location-value').textContent).toBe(eventAddr));
+    expect(queryByTestId('mag-distance-rule-pinned')).toBeNull();
+  });
+
+  it('keeps browser geolocation fallback unattributed when native device status exists without cached location or live command', async () => {
+    const origGeoDescriptor = Object.getOwnPropertyDescriptor(globalThis.navigator, 'geolocation');
+    Object.defineProperty(globalThis.navigator, 'geolocation', {
+      configurable: true,
+      value: {
+        getCurrentPosition: (ok: (pos: { coords: { latitude: number; longitude: number } }) => void) => {
+          ok({ coords: { latitude: 30.2741, longitude: 120.1551 } });
+        },
+      },
+    });
+
+    try {
+      const ruleUnbound: MobileAssistantGeofenceRule = {
+        ...SAMPLE_RULE,
+        id: 'rule-unbound-browser',
+        name: 'Unbound Browser Rule',
+        deviceId: null,
+        latitude: 30.2741,
+        longitude: 120.1563,
+      };
+      const rulePinnedNative: MobileAssistantGeofenceRule = {
+        ...SAMPLE_RULE,
+        id: 'rule-pinned-native',
+        name: 'Pinned Native Rule',
+        deviceId: 'iphone-no-loc',
+        latitude: 30.2741,
+        longitude: 120.1563,
+      };
+
+      apiMocks.hasNativePersonalAssistant.mockReturnValue(true);
+      apiMocks.getNativeCurrentLocation.mockResolvedValue(null); // Live native command unavailable.
+      apiMocks.listDevices.mockResolvedValue([]);
+      apiMocks.listGeofences.mockResolvedValue([ruleUnbound, rulePinnedNative]);
+      apiMocks.getNativeStatus.mockResolvedValue({
+        supported: true,
+        deviceId: 'iphone-no-loc',
+        platform: 'ios',
+        deviceName: 'iPhone 16',
+        cachedLocation: null,
+        capabilities: SAMPLE_DEVICE.capabilities,
+      });
+
+      const { getByTestId, queryByTestId } = render(<MobileAssistantGeofencesCard />);
+      await waitFor(() => expect(getByTestId('mag-rule-row-rule-pinned-native')).toBeTruthy());
+      expect(queryByTestId('mag-distance-rule-pinned-native')).toBeNull();
+      expect(queryByTestId('mag-distance-rule-unbound-browser')).toBeNull();
+
+      // Refresh triggers browser fallback -> unbound rule and top bar update,
+      // while the rule pinned to iphone-no-loc MUST remain without distance!
+      fireEvent.click(getByTestId('mag-refresh-location-btn'));
+      await waitFor(() => expect(getByTestId('mag-distance-rule-unbound-browser').textContent).toMatch(/11[0-9]m/));
+      expect(queryByTestId('mag-distance-rule-pinned-native')).toBeNull();
+      expect(getByTestId('mag-current-location-value').textContent).toContain('30.27410');
+    } finally {
+      if (origGeoDescriptor) {
+        Object.defineProperty(globalThis.navigator, 'geolocation', origGeoDescriptor);
+      } else {
+        delete (globalThis.navigator as Record<string, unknown>).geolocation;
+      }
     }
   });
 });

@@ -24,6 +24,8 @@ import {
   MOBILE_ASSISTANT_WAKE_PUBSUB_CHANNEL,
   MOBILE_ASSISTANT_WAKE_PUSH_TYPE,
   MOBILE_ASSISTANT_WS_MSG,
+  mergeCachedLocationSameFix,
+  normalizeCachedLocation,
 } from '../../shared/mobile-assistant.js';
 import {
   APNS_PUSH_TYPE_BACKGROUND,
@@ -144,7 +146,13 @@ function createFakeDb() {
       const rec = devices.get(deviceKey(userId, deviceId));
       if (!rec) return null;
       if (rec.cached_location_at === null || rec.cached_location_at <= locAt) {
-        rec.cached_location_json = locJson;
+        const existingParsed = rec.cached_location_json
+          ? normalizeCachedLocation(JSON.parse(rec.cached_location_json), rec.cached_location_at ?? locAt)
+          : null;
+        const incomingParsed = normalizeCachedLocation(JSON.parse(locJson), locAt);
+        rec.cached_location_json = incomingParsed
+          ? JSON.stringify(mergeCachedLocationSameFix(existingParsed, incomingParsed))
+          : locJson;
         rec.cached_location_at = locAt;
       }
       rec.last_seen_at = Math.max(rec.last_seen_at ?? 0, now);
@@ -211,8 +219,19 @@ function createFakeDb() {
         if (hasPushToken) existing.push_token = pushToken;
         if (hasPushBundleId) existing.push_bundle_id = pushBundleId;
         if (hasCachedLocation) {
-          existing.cached_location_json = cachedLocationJson;
-          existing.cached_location_at = cachedLocationAt;
+          if (cachedLocationJson === null || cachedLocationAt === null) {
+            existing.cached_location_json = null;
+            existing.cached_location_at = null;
+          } else if (existing.cached_location_at === null || existing.cached_location_at <= cachedLocationAt) {
+            const existingParsed = existing.cached_location_json
+              ? normalizeCachedLocation(JSON.parse(existing.cached_location_json), existing.cached_location_at ?? cachedLocationAt)
+              : null;
+            const incomingParsed = normalizeCachedLocation(JSON.parse(cachedLocationJson), cachedLocationAt);
+            existing.cached_location_json = incomingParsed
+              ? JSON.stringify(mergeCachedLocationSameFix(existingParsed, incomingParsed))
+              : cachedLocationJson;
+            existing.cached_location_at = cachedLocationAt;
+          }
         }
         existing.last_seen_at = now;
         existing.updated_at = now;
@@ -397,6 +416,93 @@ describe('mobile-assistant migration and routes', () => {
       body: JSON.stringify({ deviceId: 'iphone-alice', location: { latitude: 999, longitude: 0 } }),
     });
     expect(badLoc.status).toBe(400);
+
+    // Valid location with locality and full street address round-trips through upload & device list.
+    const locUpload = await app.request(MOBILE_ASSISTANT_API_PATH.DEVICES_LOCATION, {
+      method: 'POST',
+      headers: userBearer('u-alice'),
+      body: JSON.stringify({
+        deviceId: 'iphone-alice',
+        location: {
+          latitude: 30.2741,
+          longitude: 120.1551,
+          timestampMs: 1_700_000_005_000,
+          locality: 'Hangzhou',
+          address: '浙江省杭州市西湖区文一西路969号',
+        },
+      }),
+    });
+    expect(locUpload.status).toBe(200);
+    const afterUpload = await app.request(MOBILE_ASSISTANT_API_PATH.DEVICES, {
+      headers: userBearer('u-alice'),
+    });
+    const afterDevices = ((await afterUpload.json()) as { devices: Array<{ cachedLocation?: Record<string, unknown> }> }).devices;
+    expect(afterDevices[0]?.cachedLocation).toMatchObject({
+      latitude: 30.2741,
+      longitude: 120.1551,
+      locality: 'Hangzhou',
+      address: '浙江省杭州市西湖区文一西路969号',
+    });
+
+    // Re-uploading pure coordinates or city-only metadata for the exact same fix keeps full address.
+    const sameFixCoordsOnly = await app.request(MOBILE_ASSISTANT_API_PATH.DEVICES_LOCATION, {
+      method: 'POST',
+      headers: userBearer('u-alice'),
+      body: JSON.stringify({
+        deviceId: 'iphone-alice',
+        location: {
+          latitude: 30.2741,
+          longitude: 120.1551,
+          timestampMs: 1_700_000_005_000,
+        },
+      }),
+    });
+    expect(sameFixCoordsOnly.status).toBe(200);
+    expect(((await sameFixCoordsOnly.json()) as { cachedLocation: Record<string, unknown> }).cachedLocation).toMatchObject({
+      locality: 'Hangzhou',
+      address: '浙江省杭州市西湖区文一西路969号',
+    });
+
+    const sameFixCityOnly = await app.request(MOBILE_ASSISTANT_API_PATH.DEVICES_LOCATION, {
+      method: 'POST',
+      headers: userBearer('u-alice'),
+      body: JSON.stringify({
+        deviceId: 'iphone-alice',
+        location: {
+          latitude: 30.2741,
+          longitude: 120.1551,
+          timestampMs: 1_700_000_005_000,
+          locality: '杭州市',
+        },
+      }),
+    });
+    expect(sameFixCityOnly.status).toBe(200);
+    expect(((await sameFixCityOnly.json()) as { cachedLocation: Record<string, unknown> }).cachedLocation).toMatchObject({
+      locality: '杭州市',
+      address: '浙江省杭州市西湖区文一西路969号',
+    });
+
+    // Re-registering with the same fix (coords only) keeps address; clearing with null removes it.
+    const reRegSameFix = await app.request(MOBILE_ASSISTANT_API_PATH.DEVICES_REGISTER, {
+      method: 'POST',
+      headers: userBearer('u-alice'),
+      body: JSON.stringify({
+        deviceId: 'iphone-alice',
+        platform: 'ios',
+        deviceName: 'Alice iPhone',
+        capabilities: { location: true, alarm: true, calendar: true, reminders: true },
+        cachedLocation: {
+          latitude: 30.2741,
+          longitude: 120.1551,
+          timestampMs: 1_700_000_005_000,
+        },
+      }),
+    });
+    expect(reRegSameFix.status).toBe(200);
+    expect(((await reRegSameFix.json()) as { device: { cachedLocation: Record<string, unknown> } }).device.cachedLocation).toMatchObject({
+      locality: '杭州市',
+      address: '浙江省杭州市西湖区文一西路969号',
+    });
 
     const badCmd = await app.request(MOBILE_ASSISTANT_API_PATH.INVOKE, {
       method: 'POST',

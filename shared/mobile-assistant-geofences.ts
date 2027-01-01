@@ -209,6 +209,15 @@ export function computeGeofenceDistanceMeters(
   return EARTH_RADIUS_METERS * c;
 }
 
+export function formatGeofenceDistanceLabel(meters: number): string {
+  if (!Number.isFinite(meters) || meters < 0) return '';
+  const roundedMeters = Math.round(meters);
+  if (roundedMeters < 1_000) return `${roundedMeters}m`;
+  const km = meters / 1_000;
+  if (km < 100) return `${km.toFixed(1)}km`;
+  return `${Math.round(km)}km`;
+}
+
 export function computeGeofenceExitRadiusMeters(radiusMeters: number): number {
   const buffer = Math.max(
     MOBILE_ASSISTANT_GEOFENCE_LIMITS.MIN_HYSTERESIS_METERS,

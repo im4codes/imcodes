@@ -175,6 +175,55 @@ async function resolveOwnerOnlyAuthority(c: MobileAssistantRouteContext, allowOw
   return { ok: true as const, actorUserId: authority.actorUserId };
 }
 
+function buildMergedCachedLocationExpr(
+  existingJsonCol: string,
+  existingAtCol: string,
+  incomingJsonParam: string,
+  incomingAtParam: string,
+): string {
+  // Cast incoming parameters explicitly to text/bigint before converting to jsonb so
+  // PostgreSQL never infers $3 as jsonb inside the CASE expression.
+  const incomingText = `${incomingJsonParam}::text`;
+  const incomingJsonb = `(${incomingText})::jsonb`;
+  const incomingAt = `${incomingAtParam}::bigint`;
+  return `CASE
+    WHEN ${existingAtCol} IS NULL OR ${existingAtCol} < ${incomingAt} THEN ${incomingText}
+    WHEN ${existingAtCol} = ${incomingAt}
+         AND ${existingJsonCol} IS NOT NULL
+         AND ${existingJsonCol} ~ '^\\s*\\{'
+         AND (${existingJsonCol}::jsonb -> 'latitude') = (${incomingJsonb} -> 'latitude')
+         AND (${existingJsonCol}::jsonb -> 'longitude') = (${incomingJsonb} -> 'longitude')
+      THEN (
+        jsonb_strip_nulls(jsonb_build_object(
+          'address', CASE WHEN jsonb_typeof(${existingJsonCol}::jsonb -> 'address') = 'string'
+            THEN NULLIF(BTRIM(${existingJsonCol}::jsonb ->> 'address'), '') END,
+          'locality', CASE WHEN jsonb_typeof(${existingJsonCol}::jsonb -> 'locality') = 'string'
+            THEN NULLIF(BTRIM(${existingJsonCol}::jsonb ->> 'locality'), '') END
+        )) || ${incomingJsonb}
+      )::text
+    WHEN ${existingAtCol} = ${incomingAt} THEN ${incomingText}
+    ELSE ${existingJsonCol}
+  END`;
+}
+
+const REGISTER_CACHED_LOCATION_JSON_EXPR = `CASE
+         WHEN $14 AND EXCLUDED.cached_location_json IS NULL THEN NULL
+         WHEN $14 THEN ${buildMergedCachedLocationExpr(
+           'mobile_assistant_devices.cached_location_json',
+           'mobile_assistant_devices.cached_location_at',
+           'EXCLUDED.cached_location_json',
+           'EXCLUDED.cached_location_at',
+         )}
+         ELSE mobile_assistant_devices.cached_location_json
+       END`;
+
+const UPDATE_CACHED_LOCATION_JSON_EXPR = buildMergedCachedLocationExpr(
+  'cached_location_json',
+  'cached_location_at',
+  '$3',
+  '$4',
+);
+
 mobileAssistantRoutes.post(MOBILE_ASSISTANT_SUBPATH.DEVICES_REGISTER, requireAuth(), async (c) => {
   const auth = await resolveOwnerOnlyAuthority(c, false);
   if (!auth.ok) return auth.response;
@@ -259,8 +308,13 @@ mobileAssistantRoutes.post(MOBILE_ASSISTANT_SUBPATH.DEVICES_REGISTER, requireAut
        capabilities_json = EXCLUDED.capabilities_json,
        push_token = CASE WHEN $12 THEN EXCLUDED.push_token ELSE mobile_assistant_devices.push_token END,
        push_bundle_id = CASE WHEN $13 THEN EXCLUDED.push_bundle_id ELSE mobile_assistant_devices.push_bundle_id END,
-       cached_location_json = CASE WHEN $14 THEN EXCLUDED.cached_location_json ELSE mobile_assistant_devices.cached_location_json END,
-       cached_location_at = CASE WHEN $14 THEN EXCLUDED.cached_location_at ELSE mobile_assistant_devices.cached_location_at END,
+       cached_location_json = ${REGISTER_CACHED_LOCATION_JSON_EXPR},
+       cached_location_at = CASE
+         WHEN $14 AND EXCLUDED.cached_location_json IS NULL THEN NULL
+         WHEN $14 AND (mobile_assistant_devices.cached_location_at IS NULL OR mobile_assistant_devices.cached_location_at <= EXCLUDED.cached_location_at)
+           THEN EXCLUDED.cached_location_at
+         ELSE mobile_assistant_devices.cached_location_at
+       END,
        last_seen_at = EXCLUDED.last_seen_at,
        updated_at = EXCLUDED.updated_at`,
     [
@@ -339,12 +393,9 @@ mobileAssistantRoutes.post(MOBILE_ASSISTANT_SUBPATH.DEVICES_LOCATION, requireAut
     cached_location_at?: number | string | null;
   }>(
     `UPDATE mobile_assistant_devices
-        SET cached_location_json = CASE
-              WHEN cached_location_at IS NULL OR cached_location_at <= $4 THEN $3
-              ELSE cached_location_json
-            END,
+        SET cached_location_json = ${UPDATE_CACHED_LOCATION_JSON_EXPR},
             cached_location_at = CASE
-              WHEN cached_location_at IS NULL OR cached_location_at <= $4 THEN $4
+              WHEN cached_location_at IS NULL OR cached_location_at <= $4::bigint THEN $4::bigint
               ELSE cached_location_at
             END,
             last_seen_at = GREATEST(COALESCE(last_seen_at, 0), $5),
@@ -806,10 +857,7 @@ mobileAssistantRoutes.post(MOBILE_ASSISTANT_SUBPATH.COMMAND_RESULT, requireAuth(
       geofenceLocation = loc;
       await c.env.DB.execute(
         `UPDATE mobile_assistant_devices
-            SET cached_location_json = CASE
-                  WHEN cached_location_at IS NULL OR cached_location_at <= $4 THEN $3
-                  ELSE cached_location_json
-                END,
+            SET cached_location_json = ${UPDATE_CACHED_LOCATION_JSON_EXPR},
                 cached_location_at = CASE
                   WHEN cached_location_at IS NULL OR cached_location_at <= $4 THEN $4
                   ELSE cached_location_at

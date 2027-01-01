@@ -8730,7 +8730,14 @@
     "device_name_reset": "Restablecer",
     "device_name_saved": "Nombre del dispositivo guardado.",
     "device_name_reset_done": "Nombre restablecido al valor predeterminado.",
-    "device_name_save_failed": "No se pudo guardar el nombre del dispositivo."
+    "device_name_save_failed": "No se pudo guardar el nombre del dispositivo.",
+    "current_address": "Dirección actual: {{address}}",
+    "location_not_yet_acquired": "Ubicación aún no obtenida",
+    "location_updated_at": "Actualizado {{time}}",
+    "refresh_location": "Actualizar ubicación",
+    "refreshing_location": "Actualizando…",
+    "location_refresh_failed": "No se pudo actualizar la ubicación",
+    "location_refresh_permission_denied": "Permiso de ubicación denegado"
   },
   "mobile_assistant_geofences": {
     "title": "Activadores por geocerca",
@@ -8797,7 +8804,15 @@
     "error_radius_invalid": "El radio debe estar entre {{min}} y {{max}} metros.",
     "error_session_required": "Selecciona una sesión de IA destino.",
     "error_prompt_required": "Introduce el mensaje a enviar al activarse.",
-    "error_cooldown_invalid": "El enfriamiento debe estar entre {{min}} y {{max}} minutos."
+    "error_cooldown_invalid": "El enfriamiento debe estar entre {{min}} y {{max}} minutos.",
+    "filled_from_device_with_place": "Completado desde {{name}}: {{place}}.",
+    "filled_from_device_fallback_with_place": "Ubicación en vivo no disponible — se usó la ubicación guardada de {{name}}: {{place}}.",
+    "filled_from_cached_location_with_place": "Ubicación en vivo no disponible — se usó la última ubicación guardada: {{place}}.",
+    "current_location_label": "Última ubicación",
+    "current_location_empty": "Sin ubicación aún: pulsa Actualizar ubicación",
+    "refresh_location": "Actualizar ubicación",
+    "refreshing_location": "Actualizando…",
+    "meta_distance": "Distancia: {{distance}}"
   },
   "orgUnits": {
     "kind": {
