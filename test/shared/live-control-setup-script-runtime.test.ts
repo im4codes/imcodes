@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,6 +9,7 @@ import {
   LIVE_CONTROL_SETUP_CONFIG_FILE,
   LIVE_CONTROL_SETUP_MANAGED_BY,
   LIVE_CONTROL_SETUP_MANAGED_MARKER,
+  LIVE_CONTROL_SETUP_WORKER_PORT,
   buildMiniCpmControlScript,
   buildMiniCpmDeployScript,
   getMiniCpmRequiredModelFiles,
@@ -16,6 +17,7 @@ import {
   parseMiniCpmDeployOutput,
   type LiveControlSetupQuant,
 } from '../../shared/live-control-setup-script.js';
+import { buildPosixHelpers } from '../../shared/live-control-setup-templates.js';
 
 function runBash(script: string): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
@@ -74,7 +76,7 @@ function writeManagedFixture(
   port: number,
   healthBody: string,
   opts: {
-    backendMode?: 'healthy' | 'down' | 'init_fail' | 'slow';
+    backendMode?: 'healthy' | 'down' | 'init_fail' | 'init_flag' | 'slow';
   } = {},
 ) {
   const backendMode = opts.backendMode ?? 'healthy';
@@ -106,10 +108,11 @@ function writeManagedFixture(
     omniBin,
     [
       '#!/usr/bin/env python3',
-      'import http.server, json, signal, sys, time',
+      'import http.server, json, os, signal, sys, time',
       `ARGS_LOG = ${JSON.stringify(argsLog)}`,
       `EVENTS_LOG = ${JSON.stringify(eventsLog)}`,
       `INIT_LOG = ${JSON.stringify(initBodyLog)}`,
+      `INIT_FLAG = ${JSON.stringify(join(dir, 'init-enabled.flag'))}`,
       `MODE = ${JSON.stringify(backendMode)}`,
       'args = sys.argv[1:]',
       'open(ARGS_LOG, "a").write(" ".join(args) + "\\n")',
@@ -132,7 +135,7 @@ function writeManagedFixture(
       '            body = self.rfile.read(ln).decode("utf-8")',
       '            open(INIT_LOG, "a").write(body + "\\n")',
       '            open(EVENTS_LOG, "a").write("omni_init\\n")',
-      '            ok = MODE != "init_fail"',
+      '            ok = (MODE == "init_flag" and os.path.isfile(INIT_FLAG)) or (MODE not in ("init_fail", "init_flag"))',
       '            self.send_response(200 if ok else 500); self.send_header("Content-Type", "application/json"); self.end_headers()',
       '            self.wfile.write(b\'{"success":true}\' if ok else b\'{"success":false,"error":"init_boom"}\')',
       '        else:',
@@ -415,4 +418,116 @@ describe.skipIf(process.platform === 'win32')('shared/live-control-setup-script 
     const stop = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'stop', installDir: dir, port }));
     expect(stop.code).toBe(0);
   }, 30_000);
+
+  it('retries omni_init after failure even when llama stays alive, then records bound omni-init.json and skips re-init', async () => {
+    const dir = mkTemp();
+    const port = await getUnusedPort();
+    writeManagedFixture(dir, 'Q4_K_M', port, '{"status":"healthy","workers":1,"available_workers":1}', { backendMode: 'init_flag' });
+
+    // 1. First start without flag -> fails omni_init_failed, leaves llama alive, no omni-init.json.
+    const s1 = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'start', installDir: dir, port, waitSeconds: 15 }));
+    expect(s1.code).toBe(1);
+    expect(parseMiniCpmControlOutput(s1.stdout)).toMatchObject({ ok: false, error: 'omni_init_failed' });
+    expect(existsSync(join(dir, 'pids', 'omni-init.json'))).toBe(false);
+    const llamaPid1 = (JSON.parse(readFileSync(join(dir, 'pids', 'llama.json'), 'utf8')) as { pid: number }).pid;
+    expect(readFileSync(join(dir, 'omni-init.json'), 'utf8').trim().split('\n')).toHaveLength(1);
+
+    // 2. Second start with same alive llama and flag still missing -> MUST retry omni_init and fail (NOT ready!).
+    const s2 = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'start', installDir: dir, port, waitSeconds: 15 }));
+    expect(s2.code).toBe(1);
+    expect(parseMiniCpmControlOutput(s2.stdout)).toMatchObject({ ok: false, error: 'omni_init_failed' });
+    expect(existsSync(join(dir, 'pids', 'omni-init.json'))).toBe(false);
+    const llamaPid2 = (JSON.parse(readFileSync(join(dir, 'pids', 'llama.json'), 'utf8')) as { pid: number }).pid;
+    expect(llamaPid2).toBe(llamaPid1);
+    expect(readFileSync(join(dir, 'omni-init.json'), 'utf8').trim().split('\n')).toHaveLength(2);
+
+    // 3. Enable init flag and start -> succeeds and writes bound pids/omni-init.json.
+    writeFileSync(join(dir, 'init-enabled.flag'), '1');
+    const s3 = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'start', installDir: dir, port, waitSeconds: 15 }));
+    expect(s3.code).toBe(0);
+    expect(parseMiniCpmControlOutput(s3.stdout)).toMatchObject({ ok: true, action: 'start', quant: 'Q4_K_M' });
+    expect(readFileSync(join(dir, 'omni-init.json'), 'utf8').trim().split('\n')).toHaveLength(3);
+    const rec = JSON.parse(readFileSync(join(dir, 'pids', 'omni-init.json'), 'utf8')) as {
+      llamaPid: number;
+      llamaStartTime: string;
+      quant: string;
+      backendPort: number;
+    };
+    expect(rec.llamaPid).toBe(llamaPid1);
+    expect(rec.quant).toBe('Q4_K_M');
+    expect(rec.backendPort).toBe(LIVE_CONTROL_SETUP_BACKEND_PORT);
+
+    // 4. Fourth start -> reuses healthy initialized backend without calling omni_init again.
+    const s4 = await runBash(buildMiniCpmControlScript({ os: 'linux', action: 'start', installDir: dir, port, waitSeconds: 15 }));
+    expect(s4.code).toBe(0);
+    expect(readFileSync(join(dir, 'omni-init.json'), 'utf8').trim().split('\n')).toHaveLength(3);
+  }, 30_000);
+
+  it('respects fresh empty lock grace window, reclaims aged empty lock, and serializes concurrent stale-lock reclaimers', async () => {
+    const dir = mkTemp();
+    const helpers = buildPosixHelpers({
+      os: 'linux',
+      port: 18066,
+      installDir: dir,
+      mirror: 'modelscope',
+      quant: 'Q4_K_M',
+      dirExpr: `'${dir}'`,
+      probeMarker: 'P',
+      deployMarker: 'D',
+      controlMarker: 'C',
+      managedBy: LIVE_CONTROL_SETUP_MANAGED_BY,
+      managedMarker: LIVE_CONTROL_SETUP_MANAGED_MARKER,
+      configFile: LIVE_CONTROL_SETUP_CONFIG_FILE,
+      internalGatewayPort: 18067,
+      workerPort: LIVE_CONTROL_SETUP_WORKER_PORT,
+      backendPort: LIVE_CONTROL_SETUP_BACKEND_PORT,
+      quantFiles: { Q4_K_M: 'a.gguf', Q8_0: 'b.gguf' },
+      requiredAssets: [],
+      requiredFiles: [],
+      repoId: 'r',
+      llamaRepoUrl: 'u1',
+      demoRepoUrl: 'u2',
+    }).join('\n');
+
+    const preamble = [
+      'set -eu',
+      `LC_DIR='${dir}'`,
+      'LC_PORT=18066',
+      'LC_QUANT=Q4_K_M',
+      'LC_MIRROR=modelscope',
+      helpers,
+    ].join('\n');
+
+    // 1. Fresh empty .lock dir (no owner.json, age < 2s) -> owner alive prints initializing and acquire fails without deleting .lock.
+    mkdirSync(join(dir, '.lock'), { recursive: true });
+    const aliveRes = await runBash(`${preamble}\nlc_lock_owner_alive`);
+    expect(aliveRes.code).toBe(0);
+    expect(aliveRes.stdout.trim()).toBe('initializing');
+
+    const acqFresh = await runBash(`${preamble}\nif lc_acquire_lock control ""; then echo ACQ_OK; else echo ACQ_BUSY; fi`);
+    expect(acqFresh.stdout.trim()).toBe('ACQ_BUSY');
+    expect(existsSync(join(dir, '.lock'))).toBe(true);
+
+    // 2. Aged empty .lock dir (> 2s old) -> reclaimed and acquired cleanly.
+    const oldTime = new Date(Date.now() - 10_000);
+    utimesSync(join(dir, '.lock'), oldTime, oldTime);
+    const acqAged = await runBash(`${preamble}\nif lc_acquire_lock control ""; then echo ACQ_OK; lc_release_lock_if_owned; else echo ACQ_BUSY; fi`);
+    expect(acqAged.stdout.trim()).toBe('ACQ_OK');
+    expect(existsSync(join(dir, '.lock'))).toBe(false);
+
+    // 3. Six concurrent reclaimers racing on a stale lock -> EXACTLY 1 succeeds and 5 fail.
+    mkdirSync(join(dir, '.lock'), { recursive: true });
+    writeFileSync(
+      join(dir, '.lock', 'owner.json'),
+      JSON.stringify({ role: 'deploy', pid: 999999, startTime: 'Mon Jan  1 00:00:00 1990', command: 'deploy.sh', needle: 'deploy.sh' }),
+    );
+    const racers = await Promise.all(
+      Array.from({ length: 6 }, () => runBash(`${preamble}\nif lc_acquire_lock control ""; then echo WIN; sleep 0.6; lc_release_lock_if_owned; else echo LOSE; fi`)),
+    );
+    const wins = racers.filter((r) => r.stdout.trim() === 'WIN').length;
+    const losses = racers.filter((r) => r.stdout.trim() === 'LOSE').length;
+    expect(wins).toBe(1);
+    expect(losses).toBe(5);
+    expect(existsSync(join(dir, '.lock'))).toBe(false);
+  }, 20_000);
 });

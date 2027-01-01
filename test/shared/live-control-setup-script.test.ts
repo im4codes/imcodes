@@ -79,7 +79,9 @@ describe('shared/live-control-setup-script', () => {
     const winDeploy = buildMiniCpmDeployScript({ os: 'win32', mirror: 'modelscope', quant: 'Q4_K_M' });
     expect(winDeploy).toContain('Start-Process');
     expect(winDeploy).toContain('FromBase64String');
-    expect(winDeploy).toContain('Enter-LcLock');
+    expect(winDeploy).toContain('EL $ld');
+    expect(winDeploy).toContain("LO $ld 'deploy'");
+    expect(winDeploy).toContain('(Q $sp)');
     const decodedWinDeploy = decodeScriptB64(winDeploy, 'param([Parameter(Mandatory=$true)][string]$InstallDir)');
     expect(decodedWinDeploy).not.toBeNull();
     expect(decodedWinDeploy!).not.toContain('%USERPROFILE%');
@@ -89,6 +91,9 @@ describe('shared/live-control-setup-script', () => {
     expect(decodedWinDeploy!).toContain('worker.py');
     expect(decodedWinDeploy!).toContain('Test-LcHealthReady');
     expect(decodedWinDeploy!).toContain('Invoke-LcOmniInit');
+    expect(decodedWinDeploy!).toContain('Enter-LcLock');
+    expect(decodedWinDeploy!).toContain('Join-LcWinArgs');
+    expect(decodedWinDeploy!).toContain('Format-LcWinArg');
     expect(decodedWinDeploy!).not.toMatch(/Start-Process[^\n]*-ArgumentList\s+@\(/);
 
     const winRestart = buildMiniCpmControlScript({ os: 'win32', action: 'restart', port: 8066, installDir: 'C:\\Users\\Alice Smith\\Mini CPM o' });
@@ -101,23 +106,27 @@ describe('shared/live-control-setup-script', () => {
     expect(winRestart).not.toMatch(/Start-Process[^\n]*-ArgumentList\s+@\(/);
 
     const winDetachedRestart = buildMiniCpmControlScript({ os: 'win32', action: 'restart', port: 8066, detached: true, installDir: 'C:\\Users\\Alice Smith\\Mini CPM o' });
-    expect(winDetachedRestart).toContain('Join-LcWinArgs');
-    expect(winDetachedRestart).toContain("Enter-LcLock $lockDir 'launcher'");
+    expect(winDetachedRestart).toContain('EL $ld');
+    expect(winDetachedRestart).toContain("LO $ld 'control'");
+    expect(winDetachedRestart).toContain('(Q $sp)');
     expect(winDetachedRestart).not.toMatch(/Start-Process[^\n]*-ArgumentList\s+@\(/);
     const decodedWinCtrl = decodeScriptB64(winDetachedRestart, 'param([Parameter(Mandatory=$true)][string]$InstallDir)');
     expect(decodedWinCtrl).not.toBeNull();
+    expect(decodedWinCtrl!).toContain('Join-LcWinArgs');
     expect(decodedWinCtrl!).toContain('Invoke-LcStartAndVerify');
     expect(decodedWinCtrl!).toContain('Enter-LcInheritedOrAcquireLock');
     expect(decodedWinCtrl!).not.toMatch(/Start-Process[^\n]*-ArgumentList\s+@\(/);
 
     const winDeploySpace = buildMiniCpmDeployScript({ os: 'win32', mirror: 'modelscope', quant: 'Q4_K_M', installDir: 'C:\\Users\\Alice Smith\\Mini CPM o' });
-    expect(winDeploySpace).toContain('Join-LcWinArgs');
-    expect(winDeploySpace).toContain('Format-LcWinArg');
-    expect(winDeploySpace).toContain("Set-LcLockOwner $lockDir 'deploy'");
+    expect(winDeploySpace).toContain('EL $ld');
+    expect(winDeploySpace).toContain("LO $ld 'deploy'");
+    expect(winDeploySpace).toContain('(Q $sp)');
     expect(winDeploySpace).not.toMatch(/Start-Process[^\n]*-ArgumentList\s+@\(/);
     const decodedWinDeploySpace = decodeScriptB64(winDeploySpace, 'param([Parameter(Mandatory=$true)][string]$InstallDir)');
     expect(decodedWinDeploySpace).not.toBeNull();
     expect(decodedWinDeploySpace!).not.toMatch(/Start-Process[^\n]*-ArgumentList\s+@\(/);
+    expect(decodedWinDeploySpace!).toContain('Join-LcWinArgs');
+    expect(decodedWinDeploySpace!).toContain('Format-LcWinArg');
     expect(decodedWinDeploySpace!).toContain('Invoke-LcStartAndVerify');
     expect(decodedWinDeploySpace!).toContain('Enter-LcInheritedOrAcquireLock');
     expect(decodedWinDeploySpace!).not.toContain('.deploy.lock');
@@ -128,6 +137,56 @@ describe('shared/live-control-setup-script', () => {
 
     const cmd = buildMiniCpmOneLineCommand({ os: 'darwin', mirror: 'modelscope', quant: 'Q4_K_M', port: 8066 });
     expect(cmd).toBe("imcodes live-control setup-minicpm --mirror modelscope --quant Q4_K_M --port 8066 --dir '~/.imcodes/minicpm-o'");
+  });
+
+  it('keeps complete Windows CreateProcessW commands strictly below 32,767 UTF-16 code units and binds omni-init/lock-reclaim', () => {
+    const edgeWrap = (command: string): string => {
+      const script = '[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false); '
+        + '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); '
+        + '$OutputEncoding = [Console]::OutputEncoding; '
+        + 'try { chcp.com 65001 > $null } catch {}; $global:LASTEXITCODE = 0;\n'
+        + command;
+      const quoteArg = (a: string) => `"${a.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/g, '$1$1')}"`;
+      return [
+        'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+        '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command',
+        quoteArg(script),
+      ].join(' ');
+    };
+
+    const maxSpaceDir = ('C:\\Users\\Alice Smith\\' + 'My AI Tools '.repeat(18) + 'MiniCPM-o').slice(0, 240);
+    expect(maxSpaceDir.length).toBe(240);
+
+    const decodeScriptB64 = (script: string, marker: string) => {
+      const matches = [...script.matchAll(/FromBase64String\('([A-Za-z0-9+/=]+)'\)/g)];
+      const decoded = matches.map((m) => Buffer.from(m[1]!, 'base64').toString('utf8'));
+      return decoded.find((s) => s.includes(marker)) ?? null;
+    };
+
+    for (const mirror of ['modelscope', 'huggingface'] as const) {
+      for (const dir of [undefined, maxSpaceDir] as const) {
+        const probe = buildMiniCpmProbeScript({ os: 'win32', port: 65535, installDir: dir });
+        const deploy = buildMiniCpmDeployScript({ os: 'win32', port: 65535, installDir: dir, mirror, quant: 'Q8_0', waitSeconds: 1800 });
+        const ctrlSync = buildMiniCpmControlScript({ os: 'win32', action: 'restart', port: 65535, installDir: dir, waitSeconds: 1800 });
+        const ctrlDetStart = buildMiniCpmControlScript({ os: 'win32', action: 'start', port: 65535, installDir: dir, detached: true, waitSeconds: 1800 });
+        const ctrlDetRestart = buildMiniCpmControlScript({ os: 'win32', action: 'restart', port: 65535, installDir: dir, detached: true, waitSeconds: 1800 });
+
+        for (const script of [probe, deploy, ctrlSync, ctrlDetStart, ctrlDetRestart]) {
+          expect(edgeWrap(script).length).toBeLessThan(32_767);
+        }
+
+        expect(deploy).toContain('.reclaim');
+        expect(ctrlDetRestart).toContain('.reclaim');
+        const innerDeploy = decodeScriptB64(deploy, 'param([Parameter(Mandatory=$true)][string]$InstallDir)');
+        const innerCtrl = decodeScriptB64(ctrlDetRestart, 'param([Parameter(Mandatory=$true)][string]$InstallDir)');
+        for (const body of [innerDeploy!, innerCtrl!, ctrlSync]) {
+          expect(body).toContain('Test-LcOmniInitValid');
+          expect(body).toContain('Save-LcOmniInitRecord');
+          expect(body).toContain('omni-init.json');
+          expect(body).toContain('.reclaim');
+        }
+      }
+    }
   });
 
   it('parses probe, deploy, and control marker output accurately', () => {

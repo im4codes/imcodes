@@ -32,6 +32,7 @@ import {
 import { liveControlFleetRegistry } from '../lib/live-control/fleet-registry.js';
 import { liveControlSessionHub, useLiveControlState } from '../lib/live-control/session-hub.js';
 import {
+  getInFlightDeploy,
   hasAutoBoundDeployKey,
   launchTrackedMiniCpmDeploy,
   markAutoBoundDeployKey,
@@ -328,14 +329,16 @@ export function LiveControlSetupWizard({ onBound }: LiveControlSetupWizardProps 
       hostsRef.current = list;
       setHosts(list);
       const pending = readPendingDeploy();
+      const tracked = pending ?? getInFlightDeploy();
       const currentBound = state.profiles.find((p) => p.id === state.activeProfileId && p.transport === 'p2p')?.hostServerId;
       let nextSelected = selectedHostId;
       if (!nextSelected || !list.some((h) => h.serverId === nextSelected)) {
-        if (pending && list.some((h) => h.serverId === pending.serverId)) {
-          nextSelected = pending.serverId;
-          setPortInput(String(pending.port));
-          setInstallDir(pending.installDir);
+        if (tracked && list.some((h) => h.serverId === tracked.serverId)) {
+          nextSelected = tracked.serverId;
+          setPortInput(String(tracked.port));
+          setInstallDir(tracked.installDir);
           setDeployOpen(true);
+          activeTargetKeyRef.current = makeTargetKey(tracked.serverId, tracked.port, tracked.installDir);
         } else if (currentBound && list.some((h) => h.serverId === currentBound)) {
           nextSelected = currentBound;
         } else {

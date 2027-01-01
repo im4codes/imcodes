@@ -321,4 +321,74 @@ describe('Live Control Round 3 counterexamples (Findings #1, #6)', () => {
       expect(readPendingDeploy()).toBeNull();
     });
   });
+
+  it('#6 restores in-flight target host and custom port on immediate reopen before deploy receipt arrives', async () => {
+    const hostA = { serverId: 'srv-a', displayName: 'Host A', os: 'linux', online: true, p2pSupported: true, execEnabled: true };
+    const hostB = { serverId: 'srv-b', displayName: 'Host B', os: 'darwin', online: true, p2pSupported: true, execEnabled: true };
+
+    liveControlFleetRegistry.patchState({ configLoaded: true, activeProfileId: null, profiles: [] });
+    mockListHosts.mockResolvedValueOnce([hostA, hostB]);
+
+    const first = render(<LiveControlSetupWizard />);
+    await screen.findByText('Host A (linux) ●');
+
+    // Select Host B and custom port 9000.
+    const hostSelect = screen.getAllByRole('combobox')[0] as HTMLSelectElement;
+    await act(async () => {
+      hostSelect.value = 'srv-b';
+      hostSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const portInput = screen.getByDisplayValue('8066') as HTMLInputElement;
+    await act(async () => {
+      fireEvent.input(portInput, { target: { value: '9000' } });
+    });
+
+    // Click Deploy and unmount BEFORE the HTTP receipt arrives.
+    let resolveDeploy: (v: unknown) => void = () => {};
+    mockDeploy.mockImplementationOnce(() => new Promise((r) => { resolveDeploy = r; }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: en.live_control.setup_deploy_btn }));
+    });
+    first.unmount();
+    expect(readPendingDeploy()).toBeNull();
+
+    // Immediately reopen while deploy is STILL in flight.
+    mockListHosts.mockResolvedValueOnce([hostA, hostB]);
+    render(<LiveControlSetupWizard />);
+    await screen.findByText('Host B (darwin) ●');
+    expect((screen.getAllByRole('combobox')[0] as HTMLSelectElement).value).toBe('srv-b');
+    expect((screen.getByDisplayValue('9000') as HTMLInputElement).value).toBe('9000');
+
+    // Now resolve the receipt -> wizard automatically polls srv-b:9000 and auto-binds EXACTLY ONCE.
+    mockProbe.mockResolvedValueOnce({
+      ok: true,
+      serverId: 'srv-b',
+      probe: {
+        ok: true,
+        port: 9000,
+        installDir: '~/.imcodes/minicpm-o',
+        hardware: { os: 'Darwin', arch: 'arm64', cpu: 'M3', gpu: 'Metal-B', memoryBytes: 128 * 1024 ** 3, diskFreeBytes: 200 * 1024 ** 3, accelerator: 'metal' },
+        health: { ok: true, status: 'healthy', workers: 1, availableWorkers: 1 },
+        processes: [],
+        setupState: { phase: 'ready', percent: 100, message: 'Ready', updatedAt: new Date().toISOString() },
+        logTail: [],
+      },
+    });
+    mockSaveConfig.mockResolvedValueOnce({ ok: true, activeProfileId: 'lc_p2p_srv-b', profiles: [] });
+
+    await act(async () => {
+      resolveDeploy({ ok: true, deploy: { ok: true, started: true, pid: 7777, port: 9000 } });
+    });
+
+    await vi.waitFor(() => {
+      expect(mockProbe).toHaveBeenCalledWith('srv-b', { port: 9000, installDir: '~/.imcodes/minicpm-o' });
+      expect(mockSaveConfig).toHaveBeenCalledTimes(1);
+      expect(mockSaveConfig.mock.calls[0]?.[0]?.profiles?.[0]).toMatchObject({
+        hostServerId: 'srv-b',
+        localPort: 9000,
+        transport: 'p2p',
+      });
+      expect(readPendingDeploy()).toBeNull();
+    });
+  });
 });
