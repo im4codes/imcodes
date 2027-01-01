@@ -74,24 +74,52 @@ function parseSessionBindingKey(raw: string): { serverId: string; sessionName: s
   return { serverId, sessionName };
 }
 
-function mergeSelectedOptionWithLive(
+/**
+ * Resolve the displayed trigger option with strict online-status precedence:
+ *   1. explicit live local boolean (`knownMainSessions`)
+ *   2. explicit picked option boolean (authoritative Quick-Collab candidate on selection)
+ *   3. explicit channel snapshot boolean (`remoteSessions`)
+ *   4. null (unknown)
+ */
+function resolveTriggerSessionOption(
+  serverId: string,
+  sessionName: string,
   picked: WorkPlanSessionOption | null,
-  live: WorkPlanSessionOption | null,
+  liveLocalByKey: ReadonlyMap<string, WorkPlanSessionOption>,
+  remoteSnapshotByKey: ReadonlyMap<string, WorkPlanSessionOption>,
+  serverNamesById: Record<string, string>,
 ): WorkPlanSessionOption | null {
-  if (!live) return picked;
-  if (!picked || picked.serverId !== live.serverId || picked.sessionName !== live.sessionName) {
-    return live;
-  }
+  const key = `${serverId}\0${sessionName}`;
+  const liveLocal = liveLocalByKey.get(key) ?? null;
+  const snapshot = remoteSnapshotByKey.get(key) ?? null;
+  const samePicked = picked && picked.serverId === serverId && picked.sessionName === sessionName ? picked : null;
+  const base = resolveSelectedSessionOption(serverId, sessionName, [], serverNamesById);
+  if (!base) return null;
+
+  const pickRichServerName = (...candidates: Array<string | null | undefined>) => {
+    for (const name of candidates) {
+      const clean = name?.trim();
+      if (clean && clean !== serverId) return clean;
+    }
+    return base.serverName || serverId;
+  };
+
+  const online: boolean | null = typeof liveLocal?.online === 'boolean'
+    ? liveLocal.online
+    : typeof samePicked?.online === 'boolean'
+      ? samePicked.online
+      : typeof snapshot?.online === 'boolean'
+        ? snapshot.online
+        : null;
+
   return {
-    ...picked,
-    ...live,
-    serverName: live.serverName && live.serverName !== live.serverId
-      ? live.serverName
-      : (picked.serverName || live.serverName || live.serverId),
-    sessionLabel: live.sessionLabel || picked.sessionLabel || null,
-    projectName: live.projectName || picked.projectName || null,
-    projectDir: live.projectDir || picked.projectDir || null,
-    online: typeof live.online === 'boolean' ? live.online : picked.online,
+    serverId,
+    serverName: pickRichServerName(liveLocal?.serverName, samePicked?.serverName, snapshot?.serverName, serverNamesById[serverId]),
+    sessionName,
+    sessionLabel: liveLocal?.sessionLabel || samePicked?.sessionLabel || snapshot?.sessionLabel || null,
+    projectName: liveLocal?.projectName || samePicked?.projectName || snapshot?.projectName || null,
+    projectDir: liveLocal?.projectDir || samePicked?.projectDir || snapshot?.projectDir || null,
+    online,
   };
 }
 
@@ -534,30 +562,60 @@ export function OrgUnitsManagerModal({
     return [...byKey.values()];
   }, [cleanActiveServer, cleanActiveSession, effectiveServerNamesById, knownMainSessions, remoteSessions]);
 
+  const liveLocalByKey = useMemo(() => {
+    const map = new Map<string, WorkPlanSessionOption>();
+    for (const s of knownMainSessions) {
+      if (!s.serverId || !s.sessionKey) continue;
+      map.set(`${s.serverId}\0${s.sessionKey}`, {
+        serverId: s.serverId,
+        serverName: s.serverName || effectiveServerNamesById[s.serverId] || s.serverId,
+        sessionName: s.sessionKey,
+        sessionLabel: s.label || null,
+        projectName: s.project ?? null,
+        online: typeof s.online === 'boolean' ? s.online : null,
+      });
+    }
+    return map;
+  }, [effectiveServerNamesById, knownMainSessions]);
+
+  const remoteSnapshotByKey = useMemo(() => {
+    const map = new Map<string, WorkPlanSessionOption>();
+    for (const s of remoteSessions) {
+      if (!s.serverId || !s.sessionName) continue;
+      map.set(`${s.serverId}\0${s.sessionName}`, {
+        ...s,
+        serverName: s.serverName || effectiveServerNamesById[s.serverId] || s.serverId,
+      });
+    }
+    return map;
+  }, [effectiveServerNamesById, remoteSessions]);
+
   const decodedHead = useMemo(() => decodeHeadValue(draftHead), [draftHead]);
   const selectedHeadOption = useMemo<WorkPlanSessionOption | null>(() => {
     if (!decodedHead.headServerId || !decodedHead.headSessionKey) return null;
-    const live = resolveSelectedSessionOption(
+    return resolveTriggerSessionOption(
       decodedHead.headServerId,
       decodedHead.headSessionKey,
-      availableSessions,
+      pickedHeadOption,
+      liveLocalByKey,
+      remoteSnapshotByKey,
       effectiveServerNamesById,
     );
-    return mergeSelectedOptionWithLive(pickedHeadOption, live);
-  }, [availableSessions, decodedHead.headServerId, decodedHead.headSessionKey, effectiveServerNamesById, pickedHeadOption]);
+  }, [decodedHead.headServerId, decodedHead.headSessionKey, effectiveServerNamesById, liveLocalByKey, pickedHeadOption, remoteSnapshotByKey]);
 
   const selectedBindingOption = useMemo<WorkPlanSessionOption | null>(() => {
     if (bindType !== ORG_UNIT_BINDING_TARGET_TYPES.SESSION || !bindKey.trim()) return null;
     const parsed = parseSessionBindingKey(bindKey);
     if (!parsed) return null;
-    const live = resolveSelectedSessionOption(
+    return resolveTriggerSessionOption(
       parsed.serverId,
       parsed.sessionName,
-      availableSessions,
+      pickedBindingOption,
+      liveLocalByKey,
+      remoteSnapshotByKey,
       effectiveServerNamesById,
     );
-    return mergeSelectedOptionWithLive(pickedBindingOption, live);
-  }, [availableSessions, bindKey, bindType, effectiveServerNamesById, pickedBindingOption]);
+  }, [bindKey, bindType, effectiveServerNamesById, liveLocalByKey, pickedBindingOption, remoteSnapshotByKey]);
 
   const formatBindingLabel = (targetType: OrgUnitBindingTargetType, targetKey: string): string => {
     if (targetType !== ORG_UNIT_BINDING_TARGET_TYPES.SESSION) return targetKey;

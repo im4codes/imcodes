@@ -745,4 +745,118 @@ describe('OrgUnitsManagerModal', () => {
       }));
     });
   });
+
+  it('preserves authoritative remote candidate online/offline status over stale channel snapshot on both head and binding triggers', async () => {
+    const units: OrgUnitRecord[] = [makeUnit('g1', null, ORG_UNIT_KINDS.GROUP, 'Remote Group')];
+    const snapshot: OrgUnitTreeSnapshot = { version: 1, updatedAt: 1000, units, bindings: [] };
+    applyOrgUnitsSnapshot(snapshot, { accountUserId: 'u1' });
+
+    // Stale channel snapshot reports s2/deck_r_off as ONLINE and s2/deck_r_on as OFFLINE.
+    mockFetchChannelSessionOptions.mockResolvedValue({
+      servers: [
+        { id: 's1', name: 'LocalOne', online: true },
+        { id: 's2', name: 'RemoteTwo', online: true },
+      ],
+      sessions: [
+        { serverId: 's2', serverName: 'RemoteTwo', sessionName: 'deck_r_off', sessionLabel: 'Remote Off', projectName: 'off', online: true },
+        { serverId: 's2', serverName: 'RemoteTwo', sessionName: 'deck_r_on', sessionLabel: 'Remote On', projectName: 'on', online: false },
+      ],
+    });
+    // Authoritative Quick-Collab candidates report the OPPOSITE statuses.
+    mockListQuickCollabCandidates.mockResolvedValue({
+      currentSubs: [],
+      sameServer: [],
+      remoteServers: [
+        {
+          serverId: 's2',
+          serverName: 'RemoteTwo',
+          online: true,
+          sessions: [
+            { serverId: 's2', serverName: 'RemoteTwo', sessionKey: 'deck_r_off', sessionId: null, kind: 'main', defaultName: 'RemoteTwo:Remote Off', online: false, alreadyAdded: false, projectName: 'off', sessionLabel: 'Remote Off', subLabel: null, parentSession: null, state: 'stopped', agentType: 'codex-sdk' },
+            { serverId: 's2', serverName: 'RemoteTwo', sessionKey: 'deck_r_on', sessionId: null, kind: 'main', defaultName: 'RemoteTwo:Remote On', online: true, alreadyAdded: false, projectName: 'on', sessionLabel: 'Remote On', subLabel: null, parentSession: null, state: 'idle', agentType: 'codex-sdk' },
+          ],
+        },
+      ],
+    });
+
+    const view = render(
+      <OrgUnitsManagerModal
+        accountUserId="u1"
+        activeServerId="s1"
+        activeSessionKey="deck_chair_brain"
+        serverNamesById={{ s1: 'LocalOne', s2: 'RemoteTwo' }}
+        initialUnitId="g1"
+        knownMainSessions={[
+          { serverId: 's1', serverName: 'LocalOne', sessionKey: 'deck_chair_brain', label: 'Chairman', project: 'chair', online: true },
+        ]}
+        onClose={() => {}}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(mockFetchChannelSessionOptions).toHaveBeenCalledTimes(1);
+    });
+
+    // Switch binding type to SESSION.
+    const typeSelect = view.getByTestId('org-binding-type-select') as HTMLSelectElement;
+    typeSelect.value = ORG_UNIT_BINDING_TARGET_TYPES.SESSION;
+    typeSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    await waitFor(() => {
+      expect(view.getByTestId('org-binding-session-picker-trigger')).toBeTruthy();
+    });
+
+    // 1. snapshot=online, candidate=offline -> BOTH head & binding triggers stay offline after selection.
+    fireEvent.click(view.getByTestId('org-unit-head-picker-trigger'));
+    await waitFor(() => {
+      expect(view.getByTestId('org-unit-head-picker-tab-remoteServers')).toBeTruthy();
+    });
+    fireEvent.click(view.getByTestId('org-unit-head-picker-tab-remoteServers'));
+    await waitFor(() => {
+      expect(view.getByTestId('org-unit-head-picker-option-s2-deck_r_off').querySelector('.quick-collab-dot')?.getAttribute('title')).toBe('quick_collab.offline');
+    });
+    fireEvent.click(view.getByTestId('org-unit-head-picker-option-s2-deck_r_off'));
+    await waitFor(() => {
+      expect(view.getByTestId('org-unit-head-picker-trigger').querySelector('.quick-collab-dot')?.getAttribute('title')).toBe('quick_collab.offline');
+    });
+
+    fireEvent.click(view.getByTestId('org-binding-session-picker-trigger'));
+    await waitFor(() => {
+      expect(view.getByTestId('org-binding-session-picker-tab-remoteServers')).toBeTruthy();
+    });
+    fireEvent.click(view.getByTestId('org-binding-session-picker-tab-remoteServers'));
+    await waitFor(() => {
+      expect(view.getByTestId('org-binding-session-picker-option-s2-deck_r_off').querySelector('.quick-collab-dot')?.getAttribute('title')).toBe('quick_collab.offline');
+    });
+    fireEvent.click(view.getByTestId('org-binding-session-picker-option-s2-deck_r_off'));
+    await waitFor(() => {
+      expect(view.getByTestId('org-binding-session-picker-trigger').querySelector('.quick-collab-dot')?.getAttribute('title')).toBe('quick_collab.offline');
+    });
+
+    // 2. snapshot=offline, candidate=online -> BOTH head & binding triggers stay online after selection.
+    fireEvent.click(view.getByTestId('org-unit-head-picker-trigger'));
+    await waitFor(() => {
+      expect(view.getByTestId('org-unit-head-picker-tab-remoteServers')).toBeTruthy();
+    });
+    fireEvent.click(view.getByTestId('org-unit-head-picker-tab-remoteServers'));
+    await waitFor(() => {
+      expect(view.getByTestId('org-unit-head-picker-option-s2-deck_r_on').querySelector('.quick-collab-dot')?.getAttribute('title')).toBe('quick_collab.online');
+    });
+    fireEvent.click(view.getByTestId('org-unit-head-picker-option-s2-deck_r_on'));
+    await waitFor(() => {
+      expect(view.getByTestId('org-unit-head-picker-trigger').querySelector('.quick-collab-dot')?.getAttribute('title')).toBe('quick_collab.online');
+    });
+
+    fireEvent.click(view.getByTestId('org-binding-session-picker-trigger'));
+    await waitFor(() => {
+      expect(view.getByTestId('org-binding-session-picker-tab-remoteServers')).toBeTruthy();
+    });
+    fireEvent.click(view.getByTestId('org-binding-session-picker-tab-remoteServers'));
+    await waitFor(() => {
+      expect(view.getByTestId('org-binding-session-picker-option-s2-deck_r_on').querySelector('.quick-collab-dot')?.getAttribute('title')).toBe('quick_collab.online');
+    });
+    fireEvent.click(view.getByTestId('org-binding-session-picker-option-s2-deck_r_on'));
+    await waitFor(() => {
+      expect(view.getByTestId('org-binding-session-picker-trigger').querySelector('.quick-collab-dot')?.getAttribute('title')).toBe('quick_collab.online');
+    });
+  });
 });
