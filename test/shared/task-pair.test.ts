@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { IMPORTANT_MEMORY_MCP_TOOL } from '../../shared/important-memory.js';
 import {
   TASK_PAIR_ASK_DONT_JUST_REPLY_RULE,
   TASK_PAIR_BRAIN_MCP_ONLY_RULE,
@@ -1224,7 +1225,7 @@ describe('multi-machine 7d quota, identity guidance contracts, and collab topolo
     expect(contract).toMatch(/call `session_identity_get` once first when editing the hidden synced `project` profile/);
     expect(contract).toMatch(/deduplicate semantically overlapping items, drop\/replace outdated or conflicting old rules/i);
     expect(contract).toMatch(/IMCODES_COLLAB_TOPOLOGY_START/);
-    expect(contract).toContain('save_observation');
+    expect(contract).toContain(IMPORTANT_MEMORY_MCP_TOOL);
     expect(contract).toContain('search_memory');
     expect(contract).toContain('identityScope="pair"');
     expect(contract).toContain('per-step progress log');

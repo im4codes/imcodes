@@ -17,6 +17,7 @@ import {
 import { SESSION_IDENTITY_SCOPES } from '@shared/session-identity.js';
 import { resolveOrgUnitAncestorChain, resolveSessionOrgUnitId } from '@shared/org-units.js';
 import { fetchSessionIdentityProfile } from '../../api.js';
+import { saveBlobViaDownloadAnchor } from '../../browser-download.js';
 import { useOrgUnitsSnapshot } from '../../stores/org-units-store.js';
 import {
   createImportantMemory,
@@ -65,15 +66,7 @@ function editorSnapshot(e: Omit<EditorState, 'snapshot'>): string {
 }
 
 function downloadMarkdown(filename: string, text: string): void {
-  const blob = new Blob([text], { type: 'text/markdown;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement('a');
-  anchor.href = url;
-  anchor.download = filename;
-  document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  saveBlobViaDownloadAnchor(new Blob([text], { type: 'text/markdown;charset=utf-8' }), filename);
 }
 
 export function ImportantMemoryTab({

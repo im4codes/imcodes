@@ -216,7 +216,7 @@ describe('supervision prompt custom-instructions merge', () => {
           tool: 'session_identity_set',
           appendSupport: false,
           updatePolicy: 'no_append_dedup_drop_conflicts_overwrite_preserving_core_semantics_no_over_compression_from_visible_target_pass_localOverride_true_for_local_read_once_via_session_identity_get_if_localOverride_hides_synced_project_or_target_hidden_preserve_unrelated_rules_and_marked_blocks',
-          complementaryMemoryLoop: 'keep_historical_events_debug_facts_and_decision_rationale_in_save_observation_search_memory_on_demand_keep_active_rules_always_injected_in_session_identity_promote_stable_rules_via_dedup_conflict_pruned_overwrite',
+          complementaryMemoryLoop: 'keep_historical_events_debug_facts_and_decision_rationale_in_memory_manage_search_memory_on_demand_keep_active_rules_always_injected_in_session_identity_promote_stable_rules_via_dedup_conflict_pruned_overwrite',
           autoCollabTopologySync: 'pair_create_idempotent_marked_block_preserves_user_rules',
           pairSharedWhiteboard: 'session_identity_set_identityScope_pair_dedup_conflict_pruned_overwrite_syncs_shared_constraints_env_handoffs_to_executor_auditor_and_reassigned_replacements',
           multiMachineQuotaPolicy: 'single_machine_authorized_by_default_confirm_cross_machine_or_account_scope_once_and_record_in_project_identity_then_auto_balance_7d_quota_via_collab_send_or_send_im_message',
@@ -230,9 +230,9 @@ describe('supervision prompt custom-instructions merge', () => {
           appendSupport: false,
         },
         observationLifecycle: {
-          storage: 'save_observation_automatically_activates_for_startup_load',
-          prune: 'delete_memory_by_observation_ref_or_id',
-          replace: 'save_observation_with_replacesRef',
+          storage: 'memory_manage_save_unified_important_memory_store',
+          prune: 'memory_manage_delete_or_delete_memory',
+          replace: 'memory_manage_save_with_topicKey_or_replacesIds',
           sync: 'immediate_runtime_cache_invalidation',
         },
       });

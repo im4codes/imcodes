@@ -3,6 +3,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { IMPORTANT_MEMORY_MCP_TOOL } from '../../shared/important-memory.js';
 import { MEMORY_MCP_TOOL_NAMES } from '../../shared/memory-mcp-contracts.js';
 import { SHARED_MACHINE_AUTHORITY_HEADER } from '../../shared/shared-machine-authority.js';
 import {
@@ -116,12 +117,12 @@ describe('pair_create peer scan, 7d quota sorting, project identity sync, and su
     expect(BRAIN_PAIRS_SUPERVISED_WORK.multiMachineQuotaBalance).toContain('collab_send');
     expect(BRAIN_PAIRS_SUPERVISED_WORK.multiMachineQuotaBalance).toContain('send_im_message');
     expect(BRAIN_PAIRS_SUPERVISED_WORK.multiMachineQuotaBalance).toContain('require_user_authorization_for_cross_machine');
-    expect(BRAIN_PAIRS_SUPERVISED_WORK.identityGuidance).toContain('historical_events_debug_facts_decision_rationale_in_save_observation_search_memory_on_demand');
+    expect(BRAIN_PAIRS_SUPERVISED_WORK.identityGuidance).toContain(`historical_events_debug_facts_decision_rationale_in_${IMPORTANT_MEMORY_MCP_TOOL}_search_memory_on_demand`);
     expect(BRAIN_PAIRS_SUPERVISED_WORK.identityGuidance).toContain('active_rules_always_injected_in_session_identity');
     expect(BRAIN_PAIRS_SUPERVISED_WORK.identityGuidance).toContain('proactively_explain_on_repeated_prefs_or_cross_machine_collab');
     expect(BRAIN_PAIRS_SUPERVISED_WORK.identityGuidance).toContain('no_append');
     expect(BRAIN_PAIRS_SUPERVISED_WORK.identityGuidance).not.toContain('append_true');
-    expect(BRAIN_PAIRS_SUPERVISED_WORK.identityGuidance).toContain('save_observation');
+    expect(BRAIN_PAIRS_SUPERVISED_WORK.identityGuidance).toContain(IMPORTANT_MEMORY_MCP_TOOL);
 
     const contract = JSON.parse(buildBrainSupervisedWorkDelegationContract()) as {
       projectIdentityGovernance: Record<string, unknown>;
@@ -133,7 +134,7 @@ describe('pair_create peer scan, 7d quota sorting, project identity sync, and su
     expect(String(contract.projectIdentityGovernance.pairSharedWhiteboard)).toContain('identityScope_pair');
     expect(String(contract.projectIdentityGovernance.complementaryMemoryLoop)).toContain('historical_events_debug_facts_and_decision_rationale');
     expect(String(contract.projectIdentityGovernance.complementaryMemoryLoop)).toContain('active_rules_always_injected');
-    expect(String(contract.projectIdentityGovernance.complementaryMemoryLoop)).toContain('save_observation');
+    expect(String(contract.projectIdentityGovernance.complementaryMemoryLoop)).toContain(IMPORTANT_MEMORY_MCP_TOOL);
     expect(String(contract.projectIdentityGovernance.multiMachineQuotaPolicy)).toContain('7d');
     expect(String(contract.projectIdentityGovernance.multiMachineQuotaPolicy)).toContain('single_machine_authorized_by_default');
     expect(String(contract.projectIdentityGovernance.userGuidance)).toContain('auto_save_rules');
