@@ -17,6 +17,7 @@ mod fast_input_parity;
 mod macos_ax_and_blocklist_1;
 mod macos_ax_and_blocklist_2;
 mod screen_coords_without_app;
+mod macos_transparent_overlay_occlusion;
 
 #[allow(unused_imports)]
 use self::ui_tree_and_basics::*;
@@ -48,6 +49,8 @@ use self::macos_ax_and_blocklist_1::*;
 use self::macos_ax_and_blocklist_2::*;
 #[allow(unused_imports)]
 use self::screen_coords_without_app::*;
+#[allow(unused_imports)]
+use self::macos_transparent_overlay_occlusion::*;
 
 
 pub(crate) static TEST_OCU_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

@@ -43,6 +43,7 @@ mod browser_wait_batch;
 mod macos_helper_install;
 mod ocu_binary_process;
 mod macos_cg_core;
+mod macos_window_hit_test;
 mod macos_native_ax_1;
 mod macos_native_ax_2;
 mod macos_aidesk_cgevent;
@@ -89,6 +90,8 @@ use self::macos_helper_install::*;
 use self::ocu_binary_process::*;
 #[allow(unused_imports)]
 use self::macos_cg_core::*;
+#[allow(unused_imports)]
+use self::macos_window_hit_test::*;
 #[allow(unused_imports)]
 use self::macos_native_ax_1::*;
 #[allow(unused_imports)]

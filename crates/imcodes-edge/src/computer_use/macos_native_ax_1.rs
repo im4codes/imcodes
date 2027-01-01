@@ -752,26 +752,7 @@ pub(super) fn macos_point_hits_expected_pid(
     cy: f64,
     expected_pid: i64,
 ) -> bool {
-    if expected_pid <= 0 {
-        return false;
-    }
-    for d in details {
-        if d.bounds.layer < 0
-            || d.bounds.alpha <= 0.01
-            || d.bounds.width <= 0.0
-            || d.bounds.height <= 0.0
-        {
-            continue;
-        }
-        let in_bounds = cx >= d.bounds.x
-            && cx <= d.bounds.x + d.bounds.width
-            && cy >= d.bounds.y
-            && cy <= d.bounds.y + d.bounds.height;
-        if in_bounds {
-            return d.bounds.pid == expected_pid;
-        }
-    }
-    false
+    macos_point_hits_expected_pid_with_hit_test(details, cx, cy, expected_pid, None)
 }
 
 #[cfg(target_os = "macos")]

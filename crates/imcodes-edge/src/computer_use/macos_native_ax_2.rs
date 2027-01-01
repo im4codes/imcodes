@@ -678,7 +678,13 @@ pub(super) fn macos_native_element_action_blocking(
                 // and system-wide AX hit-test hits the same element.
                 let details = query_macos_on_screen_window_details()
                     .map_err(|e| (e, false))?;
-                if !macos_point_hits_expected_pid(&details, cx, cy, expected_pid) {
+                if !macos_point_hits_expected_pid_with_hit_test(
+                    &details,
+                    cx,
+                    cy,
+                    expected_pid,
+                    query_macos_hit_test_window(cx, cy),
+                ) {
                     return Err(("element_occluded".to_string(), false));
                 }
                 let sys_ax = CfOwned::from_retained(macos_cgevent::AXUIElementCreateSystemWide())

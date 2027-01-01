@@ -636,15 +636,27 @@ pub(super) fn macos_cgevent_click_cancellable(
         return classify_macos_cgevent_precheck_error("invalid_coordinates");
     }
     let (screen_x, screen_y) = if let Some(app_name) = args.app.as_deref() {
-        let windows = match query_macos_on_screen_windows() {
+        let details = match query_macos_on_screen_window_details() {
             Ok(w) => w,
             Err(e) => return DirectInputOutcome::Fallback(e),
         };
-        match resolve_macos_cgevent_click_point(args, &windows, None) {
+        let resolve = |bundle_pid: Option<i64>| {
+            resolve_macos_target_window_screen_point_with_hit_test(
+                &details,
+                app_name,
+                args.x,
+                args.y,
+                args.coords_are_screen,
+                bundle_pid,
+                query_macos_hit_test_window,
+            )
+            .map_err(classify_macos_cgevent_precheck_error)
+        };
+        match resolve(None) {
             Ok(pt) => pt,
             Err(DirectInputOutcome::Fatal { error, .. }) if error == "window_not_found" => {
                 let pid = resolve_macos_bundle_pid(app_name);
-                match resolve_macos_cgevent_click_point(args, &windows, pid) {
+                match resolve(pid) {
                     Ok(pt) => pt,
                     Err(outcome) => return outcome,
                 }

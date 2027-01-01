@@ -31,6 +31,7 @@
 #include <string>
 #include <vector>
 
+#include "aidesk_cu_occlusion.h"
 #include "aidesk_cu_server.h"
 #include "macos_permission_onboarding.h"
 
@@ -409,24 +410,7 @@ bool PointHitsExpectedPidWindow(CGPoint pt, pid_t expectedPid) {
       kCGNullWindowID);
   if (!list) return false;
   NSArray* arr = CFBridgingRelease(list);
-  for (NSDictionary* entry in arr) {
-    NSNumber* layer = entry[(id)kCGWindowLayer];
-    if (!layer || layer.intValue < 0) continue;
-    NSNumber* alpha = entry[(id)kCGWindowAlpha];
-    if (alpha && alpha.doubleValue <= 0.01) continue;
-    NSDictionary* boundsDict = entry[(id)kCGWindowBounds];
-    CGRect bounds = CGRectZero;
-    if (!boundsDict ||
-        !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &bounds)) {
-      continue;
-    }
-    if (bounds.size.width <= 0 || bounds.size.height <= 0) continue;
-    if (CGRectContainsPoint(bounds, pt)) {
-      NSNumber* pidNum = entry[(id)kCGWindowOwnerPID];
-      return pidNum && pidNum.intValue == expectedPid;
-    }
-  }
-  return false;
+  return CheckPointHitsExpectedPid(arr, pt, expectedPid, QueryMacosHitTestWindow);
 }
 
 NSString* SanitizeInlineText(NSString* raw, NSUInteger maxLen) {
@@ -1809,7 +1793,7 @@ bool CollectTargetWindowCandidates(
   return !outCandidates->empty();
 }
 
-template <typename CopyListFn, typename QueryAxFn>
+template <typename CopyListFn, typename QueryAxFn, typename HitTestFn>
 bool ResolveWindowPointWithProviders(
     NSDictionary* req,
     NSString* xKey,
@@ -1819,6 +1803,7 @@ bool ResolveWindowPointWithProviders(
     pid_t bundlePid,
     CopyListFn&& copyWindowList,
     QueryAxFn&& queryAxHint,
+    HitTestFn&& queryHitTest,
     CGPoint* outPt,
     NSString** outErrCode) {
   double x = 0.0;
@@ -1929,24 +1914,11 @@ bool ResolveWindowPointWithProviders(
     sy = bounds.origin.y + y;
   }
   if (checkOcclusion) {
-    for (NSUInteger i = 0; i < matchedIdx; ++i) {
-      NSDictionary* front = arr[i];
-      NSNumber* layer = front[(id)kCGWindowLayer];
-      if (!layer || layer.intValue < 0) continue;
-      NSNumber* alpha = front[(id)kCGWindowAlpha];
-      if (alpha && alpha.doubleValue <= 0.01) continue;
-      NSDictionary* fBoundsDict = front[(id)kCGWindowBounds];
-      CGRect fb = CGRectZero;
-      if (!fBoundsDict ||
-          !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)fBoundsDict, &fb)) {
-        continue;
-      }
-      if (fb.size.width <= 0 || fb.size.height <= 0) continue;
-      if (sx >= fb.origin.x && sx <= fb.origin.x + fb.size.width &&
-          sy >= fb.origin.y && sy <= fb.origin.y + fb.size.height) {
-        if (outErrCode) *outErrCode = @"window_occluded";
-        return false;
-      }
+    uint32_t matchedWindowId = candidates[selectedIdx].window_id;
+    if (IsTargetWindowPointOccluded(
+            arr, matchedIdx, matchedWindowId, CGPointMake(sx, sy), queryHitTest)) {
+      if (outErrCode) *outErrCode = @"window_occluded";
+      return false;
     }
   }
   *outPt = CGPointMake(sx, sy);
@@ -1994,6 +1966,7 @@ bool ResolveScreenPointForRequest(
          bool* outTimedOut) -> bool {
         return QueryAxFocusedWindowHint(pid, dl, outFrame, outTitle, outTimedOut);
       },
+      QueryMacosHitTestWindow,
       outPt,
       outErrCode);
 }
@@ -2872,6 +2845,11 @@ extern "C" int AideskCuTestResolveWindowPointWithSnapshots(
           }
           return true;
         },
+        [](CGPoint, uint32_t* outWid, pid_t* outPid) -> bool {
+          if (outWid) *outWid = 0;
+          if (outPid) *outPid = 0;
+          return false;
+        },
         &pt,
         &err);
     if (outWindowListCalls) *outWindowListCalls = listCalls;
@@ -2883,6 +2861,93 @@ extern "C" int AideskCuTestResolveWindowPointWithSnapshots(
       outErrBuf[outErrLen - 1] = '\0';
     }
     return ok ? 1 : 0;
+  }
+}
+
+extern "C" int AideskCuTestResolveWindowPointWithHitTest(
+    const char* reqJson,
+    const char* listJson,
+    int bundlePid,
+    bool hitTestAvailable,
+    uint32_t hitWid,
+    int hitPid,
+    double* outX,
+    double* outY,
+    char* outErrBuf,
+    size_t outErrLen) {
+  @autoreleasepool {
+    if (outErrBuf && outErrLen > 0) outErrBuf[0] = '\0';
+    auto parseJson = [](const char* raw) -> id {
+      if (!raw) return nil;
+      NSData* d = [NSData dataWithBytes:raw length:std::strlen(raw)];
+      return [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+    };
+    id reqObj = parseJson(reqJson);
+    id listObj = parseJson(listJson);
+    if (![reqObj isKindOfClass:[NSDictionary class]] ||
+        ![listObj isKindOfClass:[NSArray class]]) {
+      return -1;
+    }
+    CGPoint pt = CGPointZero;
+    NSString* err = nil;
+    auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    bool ok = ResolveWindowPointWithProviders(
+        (NSDictionary*)reqObj,
+        @"x",
+        @"y",
+        true,
+        dl,
+        static_cast<pid_t>(bundlePid),
+        [&]() -> NSArray* { return (NSArray*)listObj; },
+        [](pid_t, std::chrono::steady_clock::time_point, CGRect*, NSString**, bool*) -> bool {
+          return false;
+        },
+        [&](CGPoint, uint32_t* outWid, pid_t* outPid) -> bool {
+          if (outWid) *outWid = 0;
+          if (outPid) *outPid = 0;
+          if (!hitTestAvailable) return false;
+          if (outWid) *outWid = hitWid;
+          if (outPid) *outPid = static_cast<pid_t>(hitPid);
+          return true;
+        },
+        &pt,
+        &err);
+    if (outX) *outX = pt.x;
+    if (outY) *outY = pt.y;
+    if (!ok && err && outErrBuf && outErrLen > 0 && err.UTF8String) {
+      std::strncpy(outErrBuf, err.UTF8String, outErrLen - 1);
+      outErrBuf[outErrLen - 1] = '\0';
+    }
+    return ok ? 1 : 0;
+  }
+}
+
+extern "C" int AideskCuTestPointHitsExpectedPid(
+    const char* listJson,
+    double x,
+    double y,
+    int expectedPid,
+    bool hitTestAvailable,
+    uint32_t hitWid,
+    int hitPid) {
+  @autoreleasepool {
+    if (!listJson) return -1;
+    NSData* d = [NSData dataWithBytes:listJson length:std::strlen(listJson)];
+    id listObj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+    if (![listObj isKindOfClass:[NSArray class]]) return -1;
+    bool hit = CheckPointHitsExpectedPid(
+        (NSArray*)listObj,
+        CGPointMake(x, y),
+        static_cast<pid_t>(expectedPid),
+        [&](CGPoint, uint32_t* outWid, pid_t* outPid) -> bool {
+          if (outWid) *outWid = 0;
+          if (outPid) *outPid = 0;
+          if (!hitTestAvailable) return false;
+          if (outWid) *outWid = hitWid;
+          if (outPid) *outPid = static_cast<pid_t>(hitPid);
+          return true;
+        });
+    return hit ? 1 : 0;
   }
 }
 
@@ -4353,6 +4418,27 @@ extern "C" int AideskCuTestResolveWindowPointWithSnapshots(
     size_t outErrLen,
     int* outWindowListCalls,
     int* outAxCalls);
+
+extern "C" int AideskCuTestResolveWindowPointWithHitTest(
+    const char* reqJson,
+    const char* listJson,
+    int bundlePid,
+    bool hitTestAvailable,
+    uint32_t hitWid,
+    int hitPid,
+    double* outX,
+    double* outY,
+    char* outErrBuf,
+    size_t outErrLen);
+
+extern "C" int AideskCuTestPointHitsExpectedPid(
+    const char* listJson,
+    double x,
+    double y,
+    int expectedPid,
+    bool hitTestAvailable,
+    uint32_t hitWid,
+    int hitPid);
 
 extern "C" int AideskCuTestSelectTargetWindow(
     const char* candidatesJson,
