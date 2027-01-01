@@ -9730,6 +9730,18 @@
     },
     "errors": {
       "saveFailed": "Failed to save changes."
+    },
+    "inboundCard": {
+      "badge": "Task Dispatch",
+      "fromLabel": "From {{sender}}",
+      "showProtocol": "Protocol details",
+      "hideProtocol": "Hide protocol details",
+      "dispatchId": "Dispatch ID",
+      "fromUnit": "From unit",
+      "toUnit": "Target unit",
+      "replyTo": "Reply to",
+      "senderSession": "Sender session",
+      "rawPayload": "Raw protocol message"
     }
   }
 }

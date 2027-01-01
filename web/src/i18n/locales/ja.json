@@ -9730,6 +9730,18 @@
     },
     "errors": {
       "saveFailed": "保存に失敗しました。"
+    },
+    "inboundCard": {
+      "badge": "タスク依頼",
+      "fromLabel": "{{sender}} より",
+      "showProtocol": "プロトコル詳細",
+      "hideProtocol": "詳細を閉じる",
+      "dispatchId": "依頼 ID",
+      "fromUnit": "依頼元部門",
+      "toUnit": "対象部門",
+      "replyTo": "報告先",
+      "senderSession": "送信元セッション",
+      "rawPayload": "元のプロトコル本文"
     }
   }
 }

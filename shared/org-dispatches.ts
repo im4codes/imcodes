@@ -107,6 +107,123 @@ export interface OrgDispatchEnvelope {
   reportAction?: string | null;
 }
 
+export interface ParsedOrgDispatchDeliveryMessage {
+  envelope: OrgDispatchEnvelope;
+  title: string;
+  details: string;
+  receiptProtocol?: string;
+  raw: string;
+}
+
+function isReceiptInstructionTail(tail: string): boolean {
+  const lines = tail.split('\n');
+  let sawInstruction = false;
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line.startsWith('- ') || line.startsWith('Never mark blockers')) {
+      sawInstruction = true;
+      continue;
+    }
+    return false;
+  }
+  return sawInstruction;
+}
+
+function splitTrailingReceiptProtocol(body: string): { body: string; receiptProtocol?: string } {
+  const header = `Receipt (${ORG_DISPATCH_REPORT_ACTION}):`;
+  let searchFrom = body.length;
+  while (searchFrom >= 0) {
+    const idx = body.lastIndexOf(header, searchFrom);
+    if (idx < 0) break;
+    const atLineStart = idx === 0 || body[idx - 1] === '\n';
+    if (atLineStart) {
+      const candidate = body.slice(idx);
+      const afterHeader = candidate.slice(header.length);
+      if (afterHeader === '' || (afterHeader.startsWith('\n') && isReceiptInstructionTail(afterHeader.slice(1)))) {
+        const before = body.slice(0, idx).replace(/\s+$/u, '');
+        return {
+          body: before,
+          receiptProtocol: candidate.trim(),
+        };
+      }
+    }
+    searchFrom = idx - 1;
+  }
+  return { body };
+}
+
+/**
+ * Strictly parse an inbound org-dispatch delivery message anchored at the
+ * trimmed start of `text`. Returns `null` for ordinary prose, mid-message
+ * marker mentions, or malformed/incomplete envelopes.
+ */
+export function parseOrgDispatchDeliveryMessage(
+  text: string | null | undefined,
+): ParsedOrgDispatchDeliveryMessage | null {
+  if (typeof text !== 'string') return null;
+  const envelope = parseOrgDispatchEnvelope(text);
+  if (!envelope) return null;
+
+  const trimmed = text.trimStart();
+  const endIdx = trimmed.indexOf(ORG_DISPATCH_ENVELOPE_END);
+  if (endIdx < 0) return null;
+
+  const afterRaw = trimmed.slice(endIdx + ORG_DISPATCH_ENVELOPE_END.length);
+  const afterNormalized = afterRaw.includes('\n')
+    ? afterRaw.replace(/\r\n/gu, '\n')
+    : afterRaw.replace(/\\r\\n|\\n/gu, '\n');
+  const strippedLeadingBreak = afterNormalized.replace(/^\n+/u, '');
+  const { body: bodyWithoutReceipt, receiptProtocol } = splitTrailingReceiptProtocol(strippedLeadingBreak);
+
+  let title = envelope.title;
+  let details = '';
+  const trimmedBody = bodyWithoutReceipt.trim();
+
+  if (trimmedBody) {
+    const taskMatch = /^Task:[ \t]*(.*)$/u.exec(trimmedBody.split('\n', 1)[0] ?? '');
+    if (taskMatch) {
+      const taskTitle = (taskMatch[1] ?? '').trim();
+      if (taskTitle) title = taskTitle;
+      const firstNewline = trimmedBody.indexOf('\n');
+      const rest = firstNewline >= 0 ? trimmedBody.slice(firstNewline + 1) : '';
+      const restTrimmedStart = rest.replace(/^\n+/u, '');
+      const detailsMatch = /^Details:[ \t]?([\s\S]*)$/u.exec(restTrimmedStart);
+      details = (detailsMatch ? (detailsMatch[1] ?? '') : restTrimmedStart).trim();
+    } else {
+      const detailsMatch = /^Details:[ \t]?([\s\S]*)$/u.exec(trimmedBody);
+      details = (detailsMatch ? (detailsMatch[1] ?? '') : trimmedBody).trim();
+    }
+  }
+
+  return {
+    envelope,
+    title,
+    details,
+    ...(receiptProtocol ? { receiptProtocol } : {}),
+    raw: trimmed,
+  };
+}
+
+/**
+ * Format a parsed org-dispatch message as a concise single-line plain-text
+ * summary suitable for pinned previews, quotes, and notifications.
+ */
+export function formatOrgDispatchPreviewText(
+  parsed: ParsedOrgDispatchDeliveryMessage,
+  maxDetailsChars = 120,
+): string {
+  const cleanTitle = parsed.title.replace(/\s+/gu, ' ').trim();
+  if (!parsed.details) return cleanTitle;
+  const compactDetails = parsed.details.replace(/\s+/gu, ' ').trim();
+  if (!compactDetails) return cleanTitle;
+  const chars = [...compactDetails];
+  const clipped = chars.length > maxDetailsChars
+    ? `${chars.slice(0, Math.max(1, maxDetailsChars - 1)).join('')}…`
+    : compactDetails;
+  return `${cleanTitle} — ${clipped}`;
+}
+
 export function isOrgDispatchStatus(raw: unknown): raw is OrgDispatchStatus {
   return raw === ORG_DISPATCH_STATUS.DISPATCHED
     || raw === ORG_DISPATCH_STATUS.COMPLETED

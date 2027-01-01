@@ -9730,6 +9730,18 @@
     },
     "errors": {
       "saveFailed": "保存失败。"
+    },
+    "inboundCard": {
+      "badge": "任务交办",
+      "fromLabel": "来自 {{sender}}",
+      "showProtocol": "协议详情",
+      "hideProtocol": "收起协议详情",
+      "dispatchId": "派单编号",
+      "fromUnit": "发起部门",
+      "toUnit": "接收部门",
+      "replyTo": "回报目标",
+      "senderSession": "发起会话",
+      "rawPayload": "原始协议内容"
     }
   }
 }

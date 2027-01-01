@@ -9730,6 +9730,18 @@
     },
     "errors": {
       "saveFailed": "Не удалось сохранить."
+    },
+    "inboundCard": {
+      "badge": "Поручение",
+      "fromLabel": "От: {{sender}}",
+      "showProtocol": "Детали протокола",
+      "hideProtocol": "Скрыть детали",
+      "dispatchId": "ID поручения",
+      "fromUnit": "Отдел-отправитель",
+      "toUnit": "Целевой отдел",
+      "replyTo": "Ответ в",
+      "senderSession": "Сессия отправителя",
+      "rawPayload": "Исходное сообщение протокола"
     }
   }
 }

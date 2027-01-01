@@ -1,0 +1,88 @@
+/* Inbound cross-department org-dispatch task card — Light Theme Overrides */
+
+html[data-theme="light"] .chat-user.chat-user-org-dispatch,
+html[data-theme="light"] .chat-user.chat-user-org-dispatch.chat-user-origin-agent,
+html[data-theme="light"] .chat-user.chat-user-org-dispatch.chat-user-origin-system,
+html[data-theme="light"] .chat-user.chat-user-org-dispatch.chat-user-origin-user {
+  background: transparent;
+  background-image: none;
+  border: 0;
+  border-radius: 0;
+  overflow: visible;
+  box-shadow: none;
+}
+
+html[data-theme="light"] .opc-inbound-card {
+  border-color: rgba(2, 132, 199, 0.28);
+  border-left-color: #0284c7;
+  background:
+    radial-gradient(circle at 100% 0, rgba(14, 165, 233, 0.08), transparent 48%),
+    linear-gradient(135deg, #f0f9ff 0%, #f8fafc 70%, #ffffff 100%);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .opc-inbound-card.is-needs_decision {
+  border-color: rgba(217, 119, 6, 0.38);
+  border-left-color: #d97706;
+  background: linear-gradient(135deg, #fffbeb 0%, #ffffff 100%);
+}
+
+html[data-theme="light"] .opc-inbound-card.is-completed {
+  border-color: rgba(22, 163, 74, 0.32);
+  border-left-color: #16a34a;
+  background: linear-gradient(135deg, #f0fdf4 0%, #ffffff 100%);
+}
+
+html[data-theme="light"] .opc-inbound-card-header {
+  border-bottom-color: rgba(15, 23, 42, 0.1);
+}
+
+html[data-theme="light"] .opc-inbound-badge {
+  background: #e0f2fe;
+  border-color: #7dd3fc;
+  color: #0369a1;
+}
+
+html[data-theme="light"] .opc-inbound-sender {
+  color: #475569;
+}
+
+html[data-theme="light"] .opc-inbound-title {
+  color: #0f172a;
+}
+
+html[data-theme="light"] .opc-inbound-details {
+  color: #334155;
+}
+
+html[data-theme="light"] .opc-inbound-protocol-toggle {
+  color: #64748b;
+}
+
+html[data-theme="light"] .opc-inbound-protocol-toggle:hover {
+  background: rgba(15, 23, 42, 0.06);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .opc-inbound-protocol-panel {
+  border-color: rgba(15, 23, 42, 0.12);
+  background: #f1f5f9;
+}
+
+html[data-theme="light"] .opc-inbound-protocol-label {
+  color: #64748b;
+}
+
+html[data-theme="light"] .opc-inbound-protocol-row code {
+  color: #1e293b;
+}
+
+html[data-theme="light"] .opc-inbound-protocol-raw-label {
+  color: #64748b;
+}
+
+html[data-theme="light"] .opc-inbound-protocol-raw {
+  border-color: rgba(15, 23, 42, 0.1);
+  background: #ffffff;
+  color: #475569;
+}

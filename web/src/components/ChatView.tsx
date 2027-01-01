@@ -161,10 +161,13 @@ import {
 import { isInteractiveNonBlockingAskEvent, resolveAskQuestionAnswerMap } from '../find-pending-question.js';
 import { parseDelegationProtocolMessage } from '@shared/agent-delegation-markers.js';
 import { parseCollabInboundMessage, type CollabJumpTarget } from '@shared/cross-server-collab-markers.js';
+import { parseOrgDispatchDeliveryMessage } from '@shared/org-dispatches.js';
 import { parseQuickCollabInboundMessage } from '@shared/quick-collab-agents.js';
 import { CHAT_MESSAGE_ORIGINS, classifyUserMessageOrigin } from '@shared/chat-message-origin.js';
 import { CollabMessageCard } from './CollabMessageCard.js';
 import { QuickCollabInboundCard } from './QuickCollabInboundCard.js';
+import { OrgDispatchInboundCard } from './opc/OrgDispatchInboundCard.js';
+import { extractOrgDispatchPreviewFromMessage } from './opc/org-dispatch-display.js';
 import { formatChatDateTime, formatChatMediumDateTime, formatChatMonthDayTime, resolveI18nLocale } from '../util/chat-datetime.js';
 import { ChatVisibilityContext, createMessageImagePathMatcher } from '../util/chat-visibility-context.js';
 import { isConstrainedMobileRuntime } from '../native-platform.js';
@@ -4985,6 +4988,8 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   const lastSentDisplayText = useMemo(() => {
     const raw = lastSentUserMessage?.text ?? '';
     if (!raw) return '';
+    const dispatchPreview = extractOrgDispatchPreviewFromMessage(raw);
+    if (dispatchPreview) return dispatchPreview;
     const { prose } = parseDelegationProtocolMessage(raw);
     const split = splitLeadingUserQuotes(prose);
     if (split.quotes.length > 0) {
@@ -12353,11 +12358,15 @@ const ChatEvent = memo(function ChatEvent({
           {!isPending && !isFailed && hasTime && <ChatTime ts={event.ts} />}
         </>
       ) : null;
+      const delegationParsed = userText ? parseDelegationProtocolMessage(userText) : null;
+      const orgDispatchInbound = delegationParsed
+        ? parseOrgDispatchDeliveryMessage(parseTimelineDisplayText(delegationParsed.prose))
+        : null;
       return (
         // data-event-id lets the pinned-last-message banner target this bubble
         // with an IntersectionObserver so the banner only shows when the real
         // bubble has scrolled off the top of the viewport.
-        <div class={`chat-event chat-user${originClass}${stateClass}`} data-event-id={event.eventId} data-message-origin={origin}>
+        <div class={`chat-event chat-user${originClass}${stateClass}${orgDispatchInbound ? ' chat-user-org-dispatch' : ''}`} data-event-id={event.eventId} data-message-origin={origin}>
           {sharedActorLabel && (
             <div class="chat-shared-actor-label" title={sharedActorLabel}>
               {sharedActorLabel}
@@ -12370,7 +12379,29 @@ const ChatEvent = memo(function ChatEvent({
               ))}
             </div>
           )}
-          {userText && (
+          {orgDispatchInbound && delegationParsed ? (
+            <>
+              <OrgDispatchInboundCard
+                parsed={orgDispatchInbound}
+                leadingSender={delegationParsed.leadingSender}
+                eventId={event.eventId}
+                visible={visible}
+                beforeFooter={embeddedDeliverables}
+                footerRight={timeAndStatus}
+                onPathClick={onPathClick}
+                onCloudDocClick={onCloudDocClick}
+                onRemoteDesktopClick={onRemoteDesktopClick}
+                onRemoteDesktopQuote={onRemoteDesktopQuote}
+                onCollabJump={onCollabJump}
+                onUrlClick={onUrlClick}
+                onDownload={onDownload}
+                onHtmlPreview={onHtmlPreview}
+                onImagePreview={onImagePreview}
+                onOpenLocalWebPreview={onOpenLocalWebPreview}
+              />
+              {delegationParsed.trailingReply && <DelegationReplyInstructionCardView card={delegationParsed.trailingReply} />}
+            </>
+          ) : userText && (
             <UserMessageText
               text={userText}
               visible={visible}

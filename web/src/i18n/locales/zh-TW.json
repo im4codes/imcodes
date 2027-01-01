@@ -9730,6 +9730,18 @@
     },
     "errors": {
       "saveFailed": "儲存失敗。"
+    },
+    "inboundCard": {
+      "badge": "任務交辦",
+      "fromLabel": "來自 {{sender}}",
+      "showProtocol": "協議詳情",
+      "hideProtocol": "收起協議詳情",
+      "dispatchId": "派單編號",
+      "fromUnit": "發起部門",
+      "toUnit": "接收部門",
+      "replyTo": "回報目標",
+      "senderSession": "發起會話",
+      "rawPayload": "原始協議內容"
     }
   }
 }

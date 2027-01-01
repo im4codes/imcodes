@@ -2,12 +2,15 @@ import { describe, expect, it } from 'vitest';
 import {
   ORG_DISPATCH_DERIVED_BADGE,
   ORG_DISPATCH_MAX_ID_CHARS,
+  ORG_DISPATCH_REPORT_ACTION,
   ORG_DISPATCH_STATUS,
   buildOrgDispatchDeliveryKey,
   deriveOrgDispatchDisplayState,
   formatOrgDispatchEnvelope,
+  formatOrgDispatchPreviewText,
   isOrgDispatchStatus,
   isOrgDispatchTerminalStatus,
+  parseOrgDispatchDeliveryMessage,
   parseOrgDispatchEnvelope,
 } from '../../shared/org-dispatches.js';
 
@@ -135,5 +138,83 @@ describe('shared/org-dispatches', () => {
     expect(parseOrgDispatchEnvelope(arrow)?.fromUnitId).toBe('u-->from');
     expect(parseOrgDispatchEnvelope(plain)?.orgDispatchId).toBe('devstage');
     expect(parseOrgDispatchEnvelope(arrow)?.orgDispatchId).not.toBe(parseOrgDispatchEnvelope(plain)?.orgDispatchId);
+  });
+
+  it('parses full daemon-built dispatch delivery messages and strips receipt boilerplate strictly', () => {
+    const envelope = formatOrgDispatchEnvelope({
+      orgDispatchId: 'od_full_1',
+      fromUnitId: 'ou_ceo',
+      toUnitId: 'ou_sales',
+      title: '整理欧洲询盘报价',
+      replyTo: 'deck_ceo_brain',
+      reportAction: ORG_DISPATCH_REPORT_ACTION,
+    });
+    const receipt = [
+      `Receipt (${ORG_DISPATCH_REPORT_ACTION}):`,
+      '- Completed: dispatch={ dispatchId: "od_full_1", targetUnitId: "ou_sales", status: "completed", resultSummary: "..." }',
+      '- Blocked (keep open): dispatch={ dispatchId: "od_full_1", targetUnitId: "ou_sales", resultSummary: "Blocked: ..." }',
+      '- Escalation / decision needed (keep open): dispatch={ dispatchId: "od_full_1", targetUnitId: "ou_sales", needsDecision: true, resultSummary: "Decision needed: ..." }',
+      'Never mark blockers or escalations as completed, and never re-dispatch on receipts.',
+    ].join('\n');
+    const raw = [
+      envelope,
+      'Task: 整理欧洲询盘报价（最新）',
+      'Details: 1. 核对三家客户报价单\n2. 补充运费与毛利率\n3. 完成后回传总经理室',
+      receipt,
+    ].join('\n');
+
+    const parsed = parseOrgDispatchDeliveryMessage(raw);
+    expect(parsed).not.toBeNull();
+    expect(parsed?.envelope.orgDispatchId).toBe('od_full_1');
+    expect(parsed?.title).toBe('整理欧洲询盘报价（最新）');
+    expect(parsed?.details).toBe('1. 核对三家客户报价单\n2. 补充运费与毛利率\n3. 完成后回传总经理室');
+    expect(parsed?.receiptProtocol).toBe(receipt);
+    expect(parsed?.raw).toBe(raw);
+    expect(formatOrgDispatchPreviewText(parsed!)).toBe('整理欧洲询盘报价（最新） — 1. 核对三家客户报价单 2. 补充运费与毛利率 3. 完成后回传总经理室');
+  });
+
+  it('handles title-only dispatches, custom prose, escaped newlines, escaped arrows, and rejects mid-message/malformed markers', () => {
+    const envelope = formatOrgDispatchEnvelope({
+      orgDispatchId: 'dev-->stage',
+      fromUnitId: 'u-->ceo',
+      toUnitId: 'ou_eng',
+      title: 'Check prod logs',
+    });
+
+    // Title-only dispatch (no Details line)
+    const titleOnly = parseOrgDispatchDeliveryMessage(`${envelope}\nTask: Check prod logs\nReceipt (${ORG_DISPATCH_REPORT_ACTION}):\n- Completed: dispatch={}\nNever mark blockers or escalations as completed, and never re-dispatch on receipts.`);
+    expect(titleOnly?.title).toBe('Check prod logs');
+    expect(titleOnly?.details).toBe('');
+    expect(titleOnly?.envelope.orgDispatchId).toBe('dev-->stage');
+    expect(formatOrgDispatchPreviewText(titleOnly!)).toBe('Check prod logs');
+
+    // Custom freeform prose without Task:/Details: prefixes
+    const customProse = parseOrgDispatchDeliveryMessage(`${envelope}\nPlease inspect the alert before 18:00.`);
+    expect(customProse?.title).toBe('Check prod logs');
+    expect(customProse?.details).toBe('Please inspect the alert before 18:00.');
+
+    // Escaped \n separators on a single line (timeline serialized form)
+    const escaped = parseOrgDispatchDeliveryMessage(`${envelope}\\nTask: Escaped Task\\nDetails: Line A\\nLine B\\nReceipt (${ORG_DISPATCH_REPORT_ACTION}):\\n- Completed: dispatch={}`);
+    expect(escaped?.title).toBe('Escaped Task');
+    expect(escaped?.details).toBe('Line A\nLine B');
+
+    // Mentioning Receipt header followed by regular prose inside Details must NOT truncate user details
+    const trickyDetails = [
+      envelope,
+      'Task: Document receipt format',
+      `Details: Quote example:\nReceipt (${ORG_DISPATCH_REPORT_ACTION}):\nThis explanatory line is user prose and must remain visible.`,
+    ].join('\n');
+    const trickyParsed = parseOrgDispatchDeliveryMessage(trickyDetails);
+    expect(trickyParsed?.details).toContain('This explanatory line is user prose and must remain visible.');
+    expect(trickyParsed?.receiptProtocol).toBeUndefined();
+
+    // Mid-message mention must NEVER match
+    expect(parseOrgDispatchDeliveryMessage(`FYI here is the marker:\n${envelope}\nTask: Fake`)).toBeNull();
+    // Malformed / missing required fields must NEVER match
+    expect(parseOrgDispatchDeliveryMessage('<!-- IMCODES_ORG_DISPATCH_START {"title":"Missing ids"} IMCODES_ORG_DISPATCH_END -->\nTask: Bad')).toBeNull();
+    expect(parseOrgDispatchDeliveryMessage('<!-- IMCODES_ORG_DISPATCH_START {bad IMCODES_ORG_DISPATCH_END -->')).toBeNull();
+    expect(parseOrgDispatchDeliveryMessage('<!-- IMCODES_ORG_DISPATCH_START {"orgDispatchId":"1","toUnitId":"2","title":"Unclosed"}')).toBeNull();
+    expect(parseOrgDispatchDeliveryMessage('')).toBeNull();
+    expect(parseOrgDispatchDeliveryMessage(null)).toBeNull();
   });
 });

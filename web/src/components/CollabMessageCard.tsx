@@ -5,6 +5,7 @@ import {
   type CollabJumpTarget,
   type ParsedCollabInboundMessage,
 } from '@shared/cross-server-collab-markers.js';
+import { parseOrgDispatchDeliveryMessage } from '@shared/org-dispatches.js';
 import type { ChatLocalImagePreviewLoader } from './ChatLocalImagePreview.js';
 import type { ChatPathDownloadHandler } from '../chat-path-actions.js';
 import { parseTimelineDisplayText } from '../timeline-display-text.js';
@@ -12,6 +13,7 @@ import { formatChatDateTime, resolveI18nLocale } from '../util/chat-datetime.js'
 import { useMessageLineFold } from '../util/message-fold.js';
 import { ChatMarkdown } from './ChatMarkdown.js';
 import type { ChatLocalWebPreviewOpenHandler } from './ChatLoopbackLink.js';
+import { OrgDispatchInboundBody } from './opc/OrgDispatchInboundCard.js';
 
 const COLLAB_MESSAGE_COLLAPSE_LINE_LIMIT = 10;
 
@@ -62,13 +64,20 @@ export function CollabMessageCard({
   const canJump = Boolean(onCollabJump && jumpTarget.serverId);
 
   const displayBody = parseTimelineDisplayText(message.body);
+  const dispatchMessage = parseOrgDispatchDeliveryMessage(displayBody);
   const {
     shouldFold,
     measuring,
     folded,
     expanded,
     toggleExpanded,
-  } = useMessageLineFold(bodyRef, displayBody, COLLAB_MESSAGE_COLLAPSE_LINE_LIMIT, visible);
+  } = useMessageLineFold(
+    bodyRef,
+    dispatchMessage ? '' : displayBody,
+    COLLAB_MESSAGE_COLLAPSE_LINE_LIMIT,
+    visible,
+    Boolean(dispatchMessage),
+  );
 
   const safeIdSuffix = (eventId || message.messageId || 'msg').replace(/[^a-zA-Z0-9_-]/gu, '-');
   const detailsId = `collab-msg-details-${safeIdSuffix}`;
@@ -127,7 +136,24 @@ export function CollabMessageCard({
         </button>
       </header>
 
-      {displayBody && (
+      {dispatchMessage ? (
+        <OrgDispatchInboundBody
+          parsed={dispatchMessage}
+          eventId={eventId}
+          visible={visible}
+          showFoldToggle
+          onPathClick={onPathClick}
+          onCloudDocClick={onCloudDocClick}
+          onRemoteDesktopClick={onRemoteDesktopClick}
+          onRemoteDesktopQuote={onRemoteDesktopQuote}
+          onCollabJump={onCollabJump}
+          onUrlClick={onUrlClick}
+          onDownload={onDownload}
+          onHtmlPreview={onHtmlPreview}
+          onImagePreview={onImagePreview}
+          onOpenLocalWebPreview={onOpenLocalWebPreview}
+        />
+      ) : displayBody && (
         <div
           class={`chat-collab-card-body-wrap${shouldFold ? ' is-foldable' : ''}${folded ? ' is-folded' : ''}${measuring ? ' is-measuring' : ''}`}
         >
@@ -155,7 +181,7 @@ export function CollabMessageCard({
 
       <footer class="chat-collab-card-footer" data-copy-ignore="true">
         <div class="chat-collab-card-footer-actions">
-          {shouldFold && (
+          {!dispatchMessage && shouldFold && (
             <button
               type="button"
               class="chat-user-message-fold-toggle"
@@ -219,6 +245,12 @@ export function CollabMessageCard({
               <span class="chat-collab-card-detail-label">{t('collab.card.detail_correlation_id')}</span>
               <code>{message.correlationId}</code>
             </div>
+            {dispatchMessage && (
+              <div class="chat-collab-card-detail-row">
+                <span class="chat-collab-card-detail-label">{t('opcHub.inboundCard.dispatchId')}</span>
+                <code>{dispatchMessage.envelope.orgDispatchId}</code>
+              </div>
+            )}
             {message.replyTargetSession && (
               <div class="chat-collab-card-detail-row">
                 <span class="chat-collab-card-detail-label">{t('collab.card.detail_reply_session')}</span>

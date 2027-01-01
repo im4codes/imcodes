@@ -9730,6 +9730,18 @@
     },
     "errors": {
       "saveFailed": "Error al guardar."
+    },
+    "inboundCard": {
+      "badge": "Asignación",
+      "fromLabel": "De {{sender}}",
+      "showProtocol": "Detalles del protocolo",
+      "hideProtocol": "Ocultar detalles",
+      "dispatchId": "ID de envío",
+      "fromUnit": "Unidad origen",
+      "toUnit": "Unidad destino",
+      "replyTo": "Responder a",
+      "senderSession": "Sesión origen",
+      "rawPayload": "Mensaje de protocolo original"
     }
   }
 }

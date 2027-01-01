@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import type { ComponentChildren } from 'preact';
 import { stripHiddenPromptDirectives } from '@shared/hidden-prompt-directives.js';
 import { MESSAGE_PIN_EVENT_TYPES, type MessagePin, type MessagePinEventType } from '@shared/message-pins.js';
+import { extractOrgDispatchPreviewFromMessage } from './opc/org-dispatch-display.js';
 import { ZoomedTextDialog } from './ZoomedTextDialog.js';
 
 export type MessagePinPreviewMode = 'rendered' | 'text';
@@ -60,15 +61,18 @@ export function MessagePinsBar({
     () => pins.filter((pin) => pin.sessionName === currentSessionName),
     [currentSessionName, pins],
   );
-  const pinDisplayText = (pin: MessagePin) =>
-    stripHiddenPromptDirectives(resolvePinText?.(pin) || pin.text);
+  const pinDisplayText = (pin: MessagePin) => {
+    const raw = resolvePinText?.(pin) || pin.text;
+    return extractOrgDispatchPreviewFromMessage(raw) ?? stripHiddenPromptDirectives(raw);
+  };
   const scopePins = tab === 'current' ? currentPins : pins;
   const visiblePins = useMemo(() => {
     const needle = query.trim().toLocaleLowerCase();
     return scopePins.filter((pin) => (
       (eventType === 'all' || pin.eventType === eventType)
       && (!needle
-        || stripHiddenPromptDirectives(resolvePinText?.(pin) || pin.text).toLocaleLowerCase().includes(needle)
+        || (extractOrgDispatchPreviewFromMessage(resolvePinText?.(pin) || pin.text)
+          ?? stripHiddenPromptDirectives(resolvePinText?.(pin) || pin.text)).toLocaleLowerCase().includes(needle)
         || pin.sessionName.toLocaleLowerCase().includes(needle))
     ));
   }, [eventType, query, resolvePinText, scopePins]);

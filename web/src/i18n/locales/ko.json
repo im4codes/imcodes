@@ -9730,6 +9730,18 @@
     },
     "errors": {
       "saveFailed": "저장에 실패했습니다."
+    },
+    "inboundCard": {
+      "badge": "업무 전달",
+      "fromLabel": "{{sender}} 발신",
+      "showProtocol": "프로토콜 상세",
+      "hideProtocol": "상세 숨기기",
+      "dispatchId": "전달 ID",
+      "fromUnit": "요청 부서",
+      "toUnit": "대상 부서",
+      "replyTo": "회신 대상",
+      "senderSession": "발신 세션",
+      "rawPayload": "원본 프로토콜 메시지"
     }
   }
 }
