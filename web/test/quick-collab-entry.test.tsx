@@ -258,8 +258,9 @@ describe('Quick-Collab Phase 2 entry-level causal tests', () => {
     expect(JSON.stringify(sendCall)).toContain('deck_api_brain');
   });
 
-  it('preserves newer draft on delayed group send response and blocks unsupported quotes without dropping content', async () => {
+  it('preserves newer draft on delayed group send response and forwards quotes cleanly in quick-collab sends', async () => {
     const agent = makeAgent();
+    const sentBodies: string[] = [];
     const sendDef = deferred<{
       correlationId: string;
       results: Array<{
@@ -272,11 +273,15 @@ describe('Quick-Collab Phase 2 entry-level causal tests', () => {
       }>;
     }>();
 
-    relayApiFetchMock.mockImplementation(async (_origin: unknown, path: string) => {
+    relayApiFetchMock.mockImplementation(async (_origin: unknown, path: string, init?: RequestInit) => {
       if (path.startsWith(`${QUICK_COLLAB_API_PATH}/agents?`)) {
         return { agents: [agent] };
       }
       if (path.startsWith(`${QUICK_COLLAB_API_PATH}/send?`)) {
+        if (init?.body) {
+          const parsed = JSON.parse(String(init.body)) as { body?: string };
+          if (typeof parsed.body === 'string') sentBodies.push(parsed.body);
+        }
         return sendDef.promise;
       }
       return {};
@@ -300,15 +305,50 @@ describe('Quick-Collab Phase 2 entry-level causal tests', () => {
 
     const input = view.container.querySelector('.controls-input[contenteditable="true"]') as HTMLDivElement;
 
-    // 1. Quotes block quick-collab group send and preserve composer content
+    // 1. Quotes are unblocked and formatted into the quick-collab group send body
     input.textContent = '@ApiBot with quote';
     fireEvent.input(input);
     fireEvent.keyDown(input, { key: 'Enter' });
     await waitFor(() => {
-      expect(view.getByText('quick_collab.error_unsupported_attachments')).toBeTruthy();
+      expect(sentBodies).toEqual(['> quoted snippet\n\nwith quote']);
     });
-    expect(relayApiFetchMock.mock.calls.some((c) => String(c[1]).includes('/send?'))).toBe(false);
-    expect(readComposerElementText(input).trim()).toBe('@ApiBot with quote');
+
+    // Resolve the first send, then test delayed response draft preservation without quotes.
+    await act(async () => {
+      sendDef.resolve({
+        correlationId: 'corr-quote',
+        results: [{
+          serverId: agent.targetServerId,
+          sessionKey: agent.targetSessionKey,
+          kind: 'main',
+          alias: agent.effectiveAlias,
+          messageId: 'msg-quote',
+          status: 'delivered',
+        }],
+      });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    const sendDef2 = deferred<{
+      correlationId: string;
+      results: Array<{
+        serverId: string;
+        sessionKey: string;
+        kind: 'main';
+        alias: string;
+        messageId: string;
+        status: 'delivered';
+      }>;
+    }>();
+    relayApiFetchMock.mockImplementation(async (_origin: unknown, path: string) => {
+      if (path.startsWith(`${QUICK_COLLAB_API_PATH}/agents?`)) {
+        return { agents: [agent] };
+      }
+      if (path.startsWith(`${QUICK_COLLAB_API_PATH}/send?`)) {
+        return sendDef2.promise;
+      }
+      return {};
+    });
 
     // 2. Without quotes, delayed response does NOT overwrite newer draft typed in-flight
     view.rerender(
@@ -326,7 +366,7 @@ describe('Quick-Collab Phase 2 entry-level causal tests', () => {
     fireEvent.input(input);
     fireEvent.keyDown(input, { key: 'Enter' });
     await waitFor(() => {
-      expect(relayApiFetchMock.mock.calls.some((c) => String(c[1]).includes('/send?'))).toBe(true);
+      expect(relayApiFetchMock.mock.calls.filter((c) => String(c[1]).includes('/send?')).length).toBeGreaterThanOrEqual(2);
     });
 
     // User edits composer while HTTP send is still in flight
@@ -334,7 +374,7 @@ describe('Quick-Collab Phase 2 entry-level causal tests', () => {
     fireEvent.input(input);
 
     await act(async () => {
-      sendDef.resolve({
+      sendDef2.resolve({
         correlationId: 'corr-late',
         results: [{
           serverId: agent.targetServerId,
@@ -365,7 +405,7 @@ describe('Quick-Collab Phase 2 entry-level causal tests', () => {
     fireEvent.input(input);
     fireEvent.keyDown(input, { key: 'Enter' });
     await waitFor(() => {
-      expect(relayApiFetchMock.mock.calls.filter((c) => String(c[1]).includes('/send?')).length).toBe(2);
+      expect(relayApiFetchMock.mock.calls.filter((c) => String(c[1]).includes('/send?')).length).toBe(3);
     });
 
     view.rerender(

@@ -308,6 +308,8 @@ export interface PendingTransportMessage {
   quickCollabMirror?: QuickCollabMirrorContext;
   /** Durable self-host wakeup coverage committed only when the provider accepts the wakeup. */
   quickCollabWakeupCoverage?: QuickCollabWakeupCoverage;
+  /** @internal: drop cleanly if the active turn ends before native steering admission (never start an idle turn). */
+  busyOnlySteering?: true;
   attachments?: TransportAttachment[];
   /** Server-authored share actor for attribution only; never injected into provider prompts. */
   sharedActor?: SharedActorEnvelope;
@@ -463,6 +465,7 @@ function publicPendingEntry(entry: PendingTransportMessage): PendingTransportMes
   delete publicEntry.delegationReply;
   delete publicEntry.originSource;
   delete publicEntry.quickCollabWakeupCoverage;
+  delete publicEntry.busyOnlySteering;
   delete publicEntry.commandMode;
   delete publicEntry.emergency;
   delete publicEntry.askAnswer;
@@ -508,6 +511,8 @@ export interface TransportSendMetadata {
   quickCollabMirror?: QuickCollabMirrorContext;
   /** Durable self-host wakeup coverage committed only when the provider accepts the wakeup. */
   quickCollabWakeupCoverage?: QuickCollabWakeupCoverage;
+  /** @internal: drop cleanly if the active turn ends before native steering admission (never start an idle turn). */
+  busyOnlySteering?: true;
   /** @internal: opaque server-signed device authority for this exact shared turn. */
   sharedMachineAuthority?: string;
   /** @internal: opaque server-signed owner-turn device authority for this exact owner turn. */
@@ -3756,6 +3761,7 @@ export class TransportSessionRuntime implements SessionRuntime {
       || entry.delegationReply
       || entry.commandMode === true
       || entry.askQuestionAutoNudge === true
+      || entry.busyOnlySteering === true
     ) {
       return false;
     }
@@ -4976,6 +4982,7 @@ export class TransportSessionRuntime implements SessionRuntime {
             return parsed ? { quickCollabWakeupCoverage: parsed } : {};
           })()
         : {}),
+      ...(metadata?.busyOnlySteering ? { busyOnlySteering: true as const } : {}),
       ...(metadata?.registeredSystemContract
         ? { registeredSystemContract: { ...metadata.registeredSystemContract } }
         : {}),
@@ -5203,6 +5210,36 @@ export class TransportSessionRuntime implements SessionRuntime {
     // This is durable daemon admission, not proof that the provider accepted
     // the append. The delivery fact settles that separate irreversible edge.
     return staged;
+  }
+
+  /**
+   * Strictly busy-only native active-turn steering (e.g. live Quick-Collab
+   * outbound updates). NEVER starts a new turn on an idle session, skips when
+   * blocked by an interactive ask_question, and discards cleanly if the active
+   * turn finishes before provider append admission.
+   */
+  steerActiveTurnIfBusy(
+    message: string,
+    clientMessageId: string,
+    privateMetadata?: TransportSendMetadata,
+  ): 'staged' | 'idle' | 'blocked_by_ask' | 'unsupported' {
+    if (!this._providerSessionId || !this.hasActiveTurnWork()) return 'idle';
+    if (this.hasPendingAskQuestion()) return 'blocked_by_ask';
+    if (this.provider.capabilities.activeDelegationNotification
+        !== AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE
+      || !this.provider.notifyActiveDelegation) {
+      return 'unsupported';
+    }
+    this.send(message, clientMessageId, undefined, undefined, {
+      ...privateMetadata,
+      timelineCommitted: true,
+      historyCommitted: true,
+      busyOnlySteering: true,
+      deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+      activeTurnDeliveryKind: privateMetadata?.activeTurnDeliveryKind
+        ?? PROVIDER_ACTIVE_TURN_DELIVERY_KINDS.MCP_MESSAGE,
+    });
+    return 'staged';
   }
 
   private persistAskQuestionDeferral(entry: PendingTransportMessage): void {
@@ -8922,6 +8959,18 @@ export class TransportSessionRuntime implements SessionRuntime {
         continue;
       }
       if (result.status !== 'delivered') {
+        if (entry.busyOnlySteering === true) {
+          this.removePendingMessage(entry.clientMessageId);
+          logger.debug(
+            {
+              sessionKey: this.sessionKey,
+              clientMessageId: entry.clientMessageId,
+              status: result.status,
+            },
+            'transport busy-only steering dropped because active turn ended before admission',
+          );
+          continue;
+        }
         this.recordActiveAppendFallback([entry], result.status);
         logger.info(
           {
@@ -9177,6 +9226,10 @@ export class TransportSessionRuntime implements SessionRuntime {
 
   private _drainPending(selectedIds?: ReadonlySet<string>): boolean {
     if (this._stopQueueBarrier || this._unconfirmedProviderStop) return false;
+    if (this._pendingMessages.some((entry) => entry.busyOnlySteering === true)) {
+      const staleBusyOnly = this._pendingMessages.filter((entry) => entry.busyOnlySteering === true);
+      for (const entry of staleBusyOnly) this.removePendingMessage(entry.clientMessageId);
+    }
     if (this._pendingMessages.length === 0 || (!this._providerSessionId && !this._pendingThreadRotation)) return false;
     // Durable rows can outlive the scheduler decision that created them. Re-run
     // the daemon authority predicate at the final delivery edge; rejected rows

@@ -1090,6 +1090,43 @@ async function executeLocalSessionHistoryRpc(
   return pending;
 }
 
+/**
+ * Best-effort host/session text-history RPC usable by same-pod and cross-pod
+ * server routes (e.g. Quick-Collab host context attachment). Never throws on
+ * offline daemons or timeouts.
+ */
+export async function fetchCollabSessionHistoryRpc(
+  db: Database,
+  targetServerId: string,
+  params: {
+    sessionName: string;
+    kind: 'text' | 'summary' | 'tool';
+    limit: number;
+    userId: string;
+    includeSubSessions?: boolean;
+  },
+  timeoutMs: number,
+): Promise<CrossPodHistoryRpcPayload> {
+  const safeTimeout = Math.max(100, timeoutMs);
+  const bridge = getBridgeForPod(targetServerId);
+  if (bridge.isDaemonConnected()) {
+    return executeLocalSessionHistoryRpc(targetServerId, params, safeTimeout);
+  }
+  const forwarded = await executeCrossPodCollabRpc<CrossPodHistoryRpcPayload>(db, targetServerId, {
+    kind: 'session_history',
+    sessionName: params.sessionName,
+    historyKind: params.kind,
+    limit: params.limit,
+    userId: params.userId,
+    ...(params.includeSubSessions ? { includeSubSessions: true } : {}),
+    timeoutMs: safeTimeout,
+  });
+  if (!forwarded.available) {
+    return { ok: false, reason: 'offline' };
+  }
+  return forwarded.completed ? forwarded.payload : { ok: false, reason: 'timeout' };
+}
+
 const COLLAB_RPC_COMMITTING_GRACE_MS = 60_000;
 const COLLAB_RPC_COMMIT_DRAIN_WAIT_MS = SESSION_RENAME_COMMIT_DRAIN_MS;
 

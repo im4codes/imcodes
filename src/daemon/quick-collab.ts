@@ -72,12 +72,20 @@ import {
   recordQuickCollabHostOutbound,
   recordQuickCollabHostReply,
 } from './quick-collab-host-context.js';
+import {
+  invalidateQuickCollabTargetHostContext,
+  prepareQuickCollabTargetHostContext,
+  trySteerBusyHostForQuickCollabOutbound,
+  type QuickCollabHostSteeringRuntime,
+} from './quick-collab-target-context.js';
+import { getTransportRuntime as defaultGetTransportRuntime } from '../agent/session-manager.js';
 
 const DEFAULT_HTTP_TIMEOUT_MS = 10_000;
 const MAX_SEEN_DELIVERIES = 2_000;
 
 export interface QuickCollabDaemonDeps {
   getSession?: (name: string) => SessionRecord | null | undefined;
+  getTransportRuntime?: (name: string) => QuickCollabHostSteeringRuntime | undefined;
   dispatchMessage?: (
     target: SessionRecord,
     text: string,
@@ -253,8 +261,9 @@ function clearFingerprintsForSession(map: Map<string, string>, sessionKey: strin
   }
 }
 
-/** Invalidate cached change-only roster fingerprints (e.g. after session restart/compaction). */
+/** Invalidate cached change-only roster fingerprints and target host-context dedup state (e.g. after session restart/compaction). */
 export function invalidateQuickCollabRosterFingerprints(sessionKey?: string): void {
+  invalidateQuickCollabTargetHostContext(sessionKey);
   if (!sessionKey) {
     lastSentHostRosterFingerprint.clear();
     lastSentTargetRosterFingerprint.clear();
@@ -1233,7 +1242,13 @@ export async function deliverQuickCollabPayload(
       );
     }
   }
-  const inboundText = buildQuickCollabInboundText(effectivePayload, { includeRoster });
+  const preparedHostContext = isSelfHostWakeup
+    ? undefined
+    : prepareQuickCollabTargetHostContext(target, effectivePayload, now);
+  const inboundText = buildQuickCollabInboundText(effectivePayload, {
+    includeRoster,
+    hostContextOverride: isSelfHostWakeup ? [] : (preparedHostContext?.effectiveHostContext ?? []),
+  });
   const wakeupCoverage = (() => {
     if (!isSelfHostWakeup) return undefined;
     const hasExplicitCoverage = Array.isArray(payload.coveredReplyMessageIds)
@@ -1312,6 +1327,7 @@ export async function deliverQuickCollabPayload(
   }
 
   seenDeliveries.set(payload.messageId, payload.expiresAt);
+  preparedHostContext?.commit();
   // Self-host wakeup coverage is committed strictly at actual model acceptance
   // (`onProcessDelivered` for process sessions, or provider acceptance / accepted
   // active append inside TransportSessionRuntime for SDK sessions) — never here.
@@ -1338,8 +1354,9 @@ export async function handleQuickCollabDeliverFrame(
 }
 
 /**
- * Append a display-only outbound group echo card to the host session timeline.
- * NEVER dispatches to the host AI.
+ * Append a display-only outbound group echo card to the host session timeline,
+ * record it in the host passive buffer, and best-effort live-steer an actively
+ * running host turn (NEVER wakes an idle host).
  */
 export function handleQuickCollabOutboundFrame(
   msg: unknown,
@@ -1387,6 +1404,10 @@ export function handleQuickCollabOutboundFrame(
       ts: payload.createdAt || now,
     },
     now,
+  );
+  trySteerBusyHostForQuickCollabOutbound(
+    payload,
+    deps?.getTransportRuntime ?? defaultGetTransportRuntime,
   );
   emitFn(
     payload.originSessionKey,

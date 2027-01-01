@@ -579,6 +579,7 @@ quickCollabVoteRoutes.post('/create', async (c) => {
     all: !isCouncilVote,
     council: isCouncilVote,
     wakeHostOnReply: false,
+    skipHostContext: true,
     requestedThreadId: threadRes.thread.thread_id,
     now,
     beforeInsertMessages: async (tx, { threadId, originAlias, targets }) => {

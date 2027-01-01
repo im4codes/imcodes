@@ -64,6 +64,7 @@ import {
 } from '../ws/daemon-pod-rebalance.js';
 import {
   QUICK_COLLAB_ERRORS,
+  QUICK_COLLAB_HOST_CONTEXT_LIMITS,
   QUICK_COLLAB_LIMITS,
   QUICK_COLLAB_MESSAGE_STATUS,
   QUICK_COLLAB_NOTIFY_KINDS,
@@ -75,10 +76,13 @@ import {
   buildQuickCollabCouncilComposerReference,
   buildQuickCollabDefaultName,
   clampUtf8Chars,
+  dedupeConsecutiveRecentContextItems,
   extractQuickCollabSubSessionId,
   isQuickCollabSubSessionKey,
   parseQuickCollabWakeupMentions,
+  parseStoredHostContextJson,
   quickCollabUtf8ByteLength,
+  sanitizeHostContextSourceItems,
   sanitizeQuickCollabAlias,
   type QuickCollabAgentDto,
   type QuickCollabCandidateServerGroup,
@@ -86,6 +90,7 @@ import {
   type QuickCollabCandidatesResponse,
   type QuickCollabDeliverFrame,
   type QuickCollabDeliverPayload,
+  type QuickCollabHostContextItem,
   type QuickCollabMirrorReplyFrame,
   type QuickCollabMirrorReplyPayload,
   type QuickCollabOriginAttachment,
@@ -97,7 +102,9 @@ import {
   type QuickCollabSendTargetResult,
   type QuickCollabTargetKind,
   type QuickCollabThreadClosedFrame,
+  type RawQuickCollabHostHistoryItem,
 } from '../../../shared/quick-collab-agents.js';
+import { fetchCollabSessionHistoryRpc } from './collab.js';
 import { COLLAB_ATTACHMENT_RELAY_LIMITS } from '../../../shared/cross-server-collab.js';
 import { FILE_TRANSFER_PATH_MAX_BYTES } from '../../../shared/transport/file-transfer.js';
 
@@ -141,6 +148,7 @@ interface QuickCollabMessageRow {
   origin_body?: string | null;
   origin_display_text?: string | null;
   origin_attachments?: QuickCollabOriginAttachment[] | string | null;
+  host_context_json?: string | null;
   reply_text: string | null;
   status: string;
   hop_count: number;
@@ -649,12 +657,14 @@ async function resolveQuickCollabSubSessionAccess(
 interface QuickCollabRuntimeDeps {
   getBridge: (serverId: string) => ReturnType<typeof WsBridge.get>;
   publishNotify: typeof daemonPodRebalancer.publishQuickCollabNotify;
+  fetchHostSessionHistory: typeof fetchCollabSessionHistoryRpc;
   now: () => number;
 }
 
 let runtimeDeps: QuickCollabRuntimeDeps = {
   getBridge: (serverId) => WsBridge.get(serverId),
   publishNotify: (db, input) => daemonPodRebalancer.publishQuickCollabNotify(db, input),
+  fetchHostSessionHistory: (db, targetServerId, params, timeoutMs) => fetchCollabSessionHistoryRpc(db, targetServerId, params, timeoutMs),
   now: () => Date.now(),
 };
 
@@ -663,13 +673,58 @@ export function __setQuickCollabRuntimeDepsForTests(overrides: Partial<QuickColl
     ? {
         getBridge: overrides.getBridge ?? ((serverId) => WsBridge.get(serverId)),
         publishNotify: overrides.publishNotify ?? ((db, input) => daemonPodRebalancer.publishQuickCollabNotify(db, input)),
+        fetchHostSessionHistory: overrides.fetchHostSessionHistory ?? ((db, targetServerId, params, timeoutMs) => fetchCollabSessionHistoryRpc(db, targetServerId, params, timeoutMs)),
         now: overrides.now ?? (() => Date.now()),
       }
     : {
         getBridge: (serverId) => WsBridge.get(serverId),
         publishNotify: (db, input) => daemonPodRebalancer.publishQuickCollabNotify(db, input),
+        fetchHostSessionHistory: (db, targetServerId, params, timeoutMs) => fetchCollabSessionHistoryRpc(db, targetServerId, params, timeoutMs),
         now: () => Date.now(),
       };
+}
+
+async function fetchSanitizedHostContextForSend(
+  db: Database,
+  userId: string,
+  hostServerId: string,
+  hostSessionKey: string,
+  hostAlias: string,
+): Promise<QuickCollabHostContextItem[]> {
+  try {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const rpcPromise = runtimeDeps.fetchHostSessionHistory(
+      db,
+      hostServerId,
+      {
+        sessionName: hostSessionKey,
+        kind: 'text',
+        limit: QUICK_COLLAB_HOST_CONTEXT_LIMITS.FETCH_LIMIT,
+        userId,
+        ...(isQuickCollabSubSessionKey(hostSessionKey) ? { includeSubSessions: true } : {}),
+      },
+      QUICK_COLLAB_HOST_CONTEXT_LIMITS.RPC_TIMEOUT_MS,
+    );
+    const timeoutPromise = new Promise<{ ok: false; reason: string }>((resolve) => {
+      timer = setTimeout(() => resolve({ ok: false, reason: 'timeout' }), QUICK_COLLAB_HOST_CONTEXT_LIMITS.RPC_TIMEOUT_MS);
+      timer.unref?.();
+    });
+    const res = await Promise.race([rpcPromise, timeoutPromise]).finally(() => {
+      if (timer) clearTimeout(timer);
+    });
+    if (!res.ok) return [];
+    const reply = (res as { ok: true; reply?: { ok?: boolean; items?: unknown } }).reply;
+    const rawItems = reply && reply.ok === true && Array.isArray(reply.items)
+      ? (reply.items as RawQuickCollabHostHistoryItem[])
+      : [];
+    return sanitizeHostContextSourceItems(rawItems, {
+      hostAlias,
+      maxItems: QUICK_COLLAB_HOST_CONTEXT_LIMITS.MAX_ITEMS,
+    });
+  } catch (err) {
+    logger.debug({ err, hostServerId, hostSessionKey }, 'Quick-collab host context fetch failed; proceeding without host context');
+    return [];
+  }
 }
 
 function toNum(v: number | string | null | undefined): number {
@@ -1269,6 +1324,7 @@ function buildDeliverPayloadFromRow(
     hostSessionKey?: string;
     hostLabel?: string;
     roster?: QuickCollabRosterMember[];
+    hostContext?: QuickCollabHostContextItem[];
     recentContext?: QuickCollabRecentContextItem[];
     isAll?: boolean;
     isCouncil?: boolean;
@@ -1303,6 +1359,7 @@ function buildDeliverPayloadFromRow(
     body: row.body,
     ...(originAttachments ? { originAttachments } : {}),
     ...(extras?.roster && extras.roster.length > 0 ? { roster: extras.roster } : {}),
+    ...(extras?.hostContext && extras.hostContext.length > 0 ? { hostContext: extras.hostContext } : {}),
     ...(extras?.recentContext && extras.recentContext.length > 0 ? { recentContext: extras.recentContext } : {}),
     ...(extras?.coveredReplyMessageIds && extras.coveredReplyMessageIds.length > 0
       ? { coveredReplyMessageIds: extras.coveredReplyMessageIds }
@@ -1505,7 +1562,8 @@ async function loadThreadContext(
       }
     }
   }
-  return { thread, hostLabel, roster, recentContext: recentContext.slice(-QUICK_COLLAB_LIMITS.RECENT_CONTEXT_LIMIT) };
+  const dedupedRecent = dedupeConsecutiveRecentContextItems(recentContext);
+  return { thread, hostLabel, roster, recentContext: dedupedRecent.slice(-QUICK_COLLAB_LIMITS.RECENT_CONTEXT_LIMIT) };
 }
 
 export async function deliverQuickCollabMessageOnPod(
@@ -1570,6 +1628,7 @@ export async function deliverQuickCollabMessageOnPod(
     && row.origin_server_id === row.target_server_id
     && row.origin_session_key === row.target_session_key;
   const coverage = isSelfHostWakeup ? resolveWakeupCoverage(row) : {};
+  const hostContext = !isSelfHostWakeup ? parseStoredHostContextJson(row.host_context_json) : undefined;
   const frame: QuickCollabDeliverFrame = {
     type: QUICK_COLLAB_WS_MSG.DELIVER,
     message: buildDeliverPayloadFromRow(row, {
@@ -1579,6 +1638,7 @@ export async function deliverQuickCollabMessageOnPod(
         hostLabel: threadCtx.hostLabel,
       } : {}),
       roster: threadCtx.roster,
+      ...(hostContext ? { hostContext } : {}),
       recentContext: threadCtx.recentContext,
       isAll: isCouncilDelivery ? false : options?.isAll,
       isCouncil: isCouncilDelivery || undefined,
@@ -2789,6 +2849,7 @@ export async function executeQuickCollabSendBatch(
     council?: boolean;
     wakeHostOnReply?: boolean;
     requestedThreadId?: string;
+    skipHostContext?: boolean;
     now: number;
     /** Optional hook invoked inside Phase A's transaction after the thread is locked active and targets are resolved. */
     beforeInsertMessages?: (
@@ -2817,6 +2878,7 @@ export async function executeQuickCollabSendBatch(
     council,
     wakeHostOnReply,
     requestedThreadId,
+    skipHostContext,
     now,
     beforeInsertMessages,
   } = input;
@@ -3007,6 +3069,11 @@ export async function executeQuickCollabSendBatch(
   const expiresAt = now + QUICK_COLLAB_LIMITS.OFFLINE_TTL_MS;
   const originServerName = hostAuth.info.access.server.name;
   const originAlias = hostAuth.info.defaultName;
+  // Fetch the host session's recent SQLite text history ONCE per send (bounded, best-effort).
+  const hostContextItems = skipHostContext
+    ? []
+    : await fetchSanitizedHostContextForSend(db, userId, hostServerId, hostSessionKey, originAlias);
+  const hostContextJson = hostContextItems.length > 0 ? JSON.stringify(hostContextItems) : null;
   const results = new Array<QuickCollabSendTargetResult>(resolvedTargets.length);
   const outboundTargets = new Array<QuickCollabOutboundFrame['payload']['targets'][number]>(resolvedTargets.length);
 
@@ -3040,41 +3107,61 @@ export async function executeQuickCollabSendBatch(
     for (const { info, alias } of resolvedTargets) {
       const messageId = `qcm_${randomUUID()}`;
       const targetBody = bodyByServerMap?.get(info.access.server.id) ?? messageBody;
-      const inserted = await tx.queryOne<QuickCollabMessageRow>(
-        `INSERT INTO quick_collab_messages (
-           id, correlation_id, thread_id, batch_id, wake_host_on_reply, turn_seq,
-           fan_in_deadline_at, user_id,
-           origin_server_id, origin_server_name, origin_session_key, origin_alias,
-           target_server_id, target_session_key, target_kind, target_alias,
-           body, status, hop_count, expires_at, created_at, updated_at,
-           origin_body, origin_display_text, origin_attachments
-         ) VALUES ($1, $2, $3, $4, $5, 1, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, 1, $18, $19, $19, $20, $21, $22)
-         RETURNING *`,
-        [
-          messageId,
-          correlationId,
-          thread.thread_id,
-          batchId ?? null,
-          shouldFanIn,
-          fanInDeadlineAt,
-          userId,
-          hostServerId,
-          originServerName,
-          hostSessionKey,
-          originAlias,
-          info.access.server.id,
-          info.sessionKey,
-          info.kind,
-          alias,
-          targetBody,
-          QUICK_COLLAB_MESSAGE_STATUS.PENDING,
-          expiresAt,
-          now,
-          messageBody,
-          canonicalDisplayText,
-          originAttachments && originAttachments.length > 0 ? JSON.stringify(originAttachments) : null,
-        ],
-      );
+      let inserted: QuickCollabMessageRow | null = null;
+      const baseValues = [
+        messageId,
+        correlationId,
+        thread.thread_id,
+        batchId ?? null,
+        shouldFanIn,
+        fanInDeadlineAt,
+        userId,
+        hostServerId,
+        originServerName,
+        hostSessionKey,
+        originAlias,
+        info.access.server.id,
+        info.sessionKey,
+        info.kind,
+        alias,
+        targetBody,
+        QUICK_COLLAB_MESSAGE_STATUS.PENDING,
+        expiresAt,
+        now,
+        messageBody,
+        canonicalDisplayText,
+        originAttachments && originAttachments.length > 0 ? JSON.stringify(originAttachments) : null,
+      ];
+      try {
+        inserted = await tx.queryOne<QuickCollabMessageRow>(
+          `INSERT INTO quick_collab_messages (
+             id, correlation_id, thread_id, batch_id, wake_host_on_reply, turn_seq,
+             fan_in_deadline_at, user_id,
+             origin_server_id, origin_server_name, origin_session_key, origin_alias,
+             target_server_id, target_session_key, target_kind, target_alias,
+             body, status, hop_count, expires_at, created_at, updated_at,
+             origin_body, origin_display_text, origin_attachments, host_context_json
+           ) VALUES ($1, $2, $3, $4, $5, 1, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, 1, $18, $19, $19, $20, $21, $22, $23)
+           RETURNING *`,
+          [...baseValues, hostContextJson],
+        );
+      } catch (err) {
+        const pgCode = (err as { code?: unknown } | null)?.code;
+        if (pgCode !== '42703') throw err;
+        // Rolling-migration compatibility: retry without host_context_json if column is not yet present.
+        inserted = await tx.queryOne<QuickCollabMessageRow>(
+          `INSERT INTO quick_collab_messages (
+             id, correlation_id, thread_id, batch_id, wake_host_on_reply, turn_seq,
+             fan_in_deadline_at, user_id,
+             origin_server_id, origin_server_name, origin_session_key, origin_alias,
+             target_server_id, target_session_key, target_kind, target_alias,
+             body, status, hop_count, expires_at, created_at, updated_at,
+             origin_body, origin_display_text, origin_attachments
+           ) VALUES ($1, $2, $3, $4, $5, 1, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, 1, $18, $19, $19, $20, $21, $22)
+           RETURNING *`,
+          baseValues,
+        );
+      }
       if (inserted) {
         rows.push({ messageId, info, alias });
       }
@@ -3453,7 +3540,11 @@ quickCollabRoutes.get('/pending', async (c) => {
         && row.origin_server_id === row.target_server_id
         && row.origin_session_key === row.target_session_key;
       const coverage = isSelfHostWakeup ? resolveWakeupCoverage(row) : {};
-      messages.push(buildDeliverPayloadFromRow(row, coverage));
+      const hostContext = !isSelfHostWakeup ? parseStoredHostContextJson(row.host_context_json) : undefined;
+      messages.push(buildDeliverPayloadFromRow(row, {
+        ...coverage,
+        ...(hostContext ? { hostContext } : {}),
+      }));
     }
     if (hasMore && pageRows.length > 0) {
       const last = pageRows[pageRows.length - 1]!;

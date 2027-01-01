@@ -84,3 +84,64 @@ export function buildQuickCollabSendExtra(
 
   return out.length > 0 ? { [QUICK_COLLAB_SEND_FIELD]: out } : {};
 }
+
+/**
+ * Deduplicate trimmed non-empty quote strings while preserving order.
+ */
+export function dedupeAndNormalizeQuotes(
+  quotes?: readonly string[],
+  taskQuote?: string | null,
+): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const push = (raw: string | null | undefined): void => {
+    if (typeof raw !== 'string') return;
+    const trimmed = raw.trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    out.push(trimmed);
+  };
+  if (quotes) {
+    for (const q of quotes) push(q);
+  }
+  push(taskQuote);
+  return out;
+}
+
+/**
+ * Format deduplicated quotes as Markdown blockquote prefix (`> ...`) for
+ * Quick-Collab sends.
+ */
+export function formatQuickCollabQuotesPrefix(
+  quotes?: readonly string[],
+  taskQuote?: string | null,
+): { quotes: string[]; block: string } {
+  const deduped = dedupeAndNormalizeQuotes(quotes, taskQuote);
+  if (deduped.length === 0) return { quotes: [], block: '' };
+  return {
+    quotes: deduped,
+    block: deduped.map((q) => `> ${q.replace(/\r\n/g, '\n').replace(/\n/g, '\n> ')}`).join('\n\n'),
+  };
+}
+
+/**
+ * Inject a quote block right after leading `@(...)` mention capsules in
+ * `displayText` while keeping the capsules anchored at index 0.
+ */
+export function injectQuoteBlockIntoDisplayText(
+  displayText: string,
+  body: string,
+  quoteBlock: string,
+): string {
+  if (!quoteBlock) return displayText;
+  if (!body) {
+    return displayText ? `${displayText} ${quoteBlock}` : quoteBlock;
+  }
+  if (displayText.endsWith(body)) {
+    const prefix = displayText.slice(0, displayText.length - body.length);
+    if (prefix.length > 0) {
+      return `${prefix}${quoteBlock}\n\n${body}`;
+    }
+  }
+  return displayText ? `${quoteBlock}\n\n${displayText}` : quoteBlock;
+}

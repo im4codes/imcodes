@@ -18,6 +18,13 @@ import { neutralizeUnbalancedParens } from './machine-reference.js';
 import { SERVER_MARKER_PREFIX } from './server-reference.js';
 
 import { QUICK_COLLAB_VOTE_MCP_TOOL } from './quick-collab-votes.js';
+import {
+  QUICK_COLLAB_HOST_CONTEXT_CLOSE_TAG,
+  QUICK_COLLAB_HOST_CONTEXT_OPEN_TAG_NAME,
+  buildQuickCollabHostContextBlock,
+  type QuickCollabHostContextItem,
+} from './quick-collab-host-context.js';
+export * from './quick-collab-host-context.js';
 
 export const QUICK_COLLAB_API_PATH = '/api/quick-collab' as const;
 export const QUICK_COLLAB_MARKER_PREFIX = '@(' as const;
@@ -330,6 +337,7 @@ export interface QuickCollabDeliverPayload {
   body: string;
   originAttachments?: QuickCollabOriginAttachment[];
   roster?: QuickCollabRosterMember[];
+  hostContext?: QuickCollabHostContextItem[];
   recentContext?: QuickCollabRecentContextItem[];
   hopCount: 1;
   expiresAt: number;
@@ -1352,6 +1360,7 @@ export interface ParsedQuickCollabInboundMessage {
   hostServerId?: string;
   hostSessionKey?: string;
   rosterLines?: string[];
+  hostContextLines?: string[];
   recentContextLines?: string[];
   rawEnvelope: string;
   body: string;
@@ -1362,7 +1371,7 @@ const QC_TO_LINE_RE = /^To:\s+@(.+?)\s+\(([^)]+)\)$/;
 const QC_HOST_LINE_RE = /^Host:\s+@?(.+?)\s+\(serverId=([^,\s)]+),\s*session=([^)\s]+)\)$/;
 const QC_LEGACY_MIRROR_LINE = 'Your final reply for this turn will be mirrored back to the origin window automatically. Answer directly and concisely; do not manually echo the same reply back unless explicitly asked.';
 const QC_CONTRACT_HEADER_PREFIX = `[Contract: ${QUICK_COLLAB_GROUP_CONTRACT_ID}]`;
-const QC_RESERVED_TAG_PREFIX_RE = /^(?:<\/?imcodes-(?:quick-collab-inbound|group-roster|group-recent-context)(?=[\s>]|$)|<\/imcodes-)/;
+const QC_RESERVED_TAG_PREFIX_RE = /^(?:<\/?imcodes-(?:quick-collab-inbound|group-roster|group-recent-context|host-recent-context)(?=[\s>]|$)|<\/imcodes-)/;
 
 function parseQuickCollabToMeta(metaRaw: string): {
   correlationId: string;
@@ -1454,10 +1463,11 @@ export function parseQuickCollabInboundMessage(text: string): ParsedQuickCollabI
 
   let cursor = afterClose;
   let rosterLines: string[] | undefined;
+  let hostContextLines: string[] | undefined;
   let recentContextLines: string[] | undefined;
 
   const consumeOptionalBlock = (
-    tagName: 'imcodes-group-roster' | 'imcodes-group-recent-context',
+    tagName: 'imcodes-group-roster' | 'imcodes-host-recent-context' | 'imcodes-group-recent-context',
     closeTag: string,
   ): { matched: false } | { matched: true; invalid: true } | { matched: true; invalid: false; lines: string[] } => {
     const probe = trimmedStart.slice(cursor);
@@ -1507,6 +1517,16 @@ export function parseQuickCollabInboundMessage(text: string): ParsedQuickCollabI
     rosterLines = rosterBlock.lines;
   }
 
+  // Optional <imcodes-host-recent-context ...>...</imcodes-host-recent-context>
+  const hostContextBlock = consumeOptionalBlock(
+    QUICK_COLLAB_HOST_CONTEXT_OPEN_TAG_NAME,
+    QUICK_COLLAB_HOST_CONTEXT_CLOSE_TAG,
+  );
+  if (hostContextBlock.matched) {
+    if (hostContextBlock.invalid) return null;
+    hostContextLines = hostContextBlock.lines;
+  }
+
   // Optional legacy [Contract: quick_collab_group_v1] block (ends before blank line or next XML block).
   {
     const probe = trimmedStart.slice(cursor);
@@ -1525,13 +1545,28 @@ export function parseQuickCollabInboundMessage(text: string): ParsedQuickCollabI
           break;
         }
         const nextLine = probe.slice(nl + 1);
-        if (nextLine.startsWith('\n') || nextLine.startsWith('<imcodes-group-recent-context')) {
+        if (
+          nextLine.startsWith('\n')
+          || nextLine.startsWith('<imcodes-group-recent-context')
+          || nextLine.startsWith(`<${QUICK_COLLAB_HOST_CONTEXT_OPEN_TAG_NAME}`)
+        ) {
           pos = nl;
           break;
         }
         pos = nl + 1;
       }
       cursor += pos;
+    }
+  }
+
+  if (!hostContextLines) {
+    const trailingHostBlock = consumeOptionalBlock(
+      QUICK_COLLAB_HOST_CONTEXT_OPEN_TAG_NAME,
+      QUICK_COLLAB_HOST_CONTEXT_CLOSE_TAG,
+    );
+    if (trailingHostBlock.matched) {
+      if (trailingHostBlock.invalid) return null;
+      hostContextLines = trailingHostBlock.lines;
     }
   }
 
@@ -1572,6 +1607,7 @@ export function parseQuickCollabInboundMessage(text: string): ParsedQuickCollabI
     ...(hostServerId ? { hostServerId } : {}),
     ...(hostSessionKey ? { hostSessionKey } : {}),
     ...(rosterLines && rosterLines.length > 0 ? { rosterLines } : {}),
+    ...(hostContextLines && hostContextLines.length > 0 ? { hostContextLines } : {}),
     ...(recentContextLines && recentContextLines.length > 0 ? { recentContextLines } : {}),
     rawEnvelope,
     body,
@@ -1585,7 +1621,7 @@ export function parseQuickCollabInboundMessage(text: string): ParsedQuickCollabI
  */
 export function buildQuickCollabInboundText(
   payload: QuickCollabDeliverPayload,
-  options?: { includeRoster?: boolean },
+  options?: { includeRoster?: boolean; hostContextOverride?: readonly QuickCollabHostContextItem[] },
 ): string {
   const fromServer = sanitizeBannerText(payload.originServerName, payload.originServerId);
   const fromSession = sanitizeBannerText(
@@ -1639,6 +1675,11 @@ export function buildQuickCollabInboundText(
       ),
     );
   }
+  const hostContextItems = options?.hostContextOverride !== undefined
+    ? options.hostContextOverride
+    : payload.hostContext;
+  const hostContextBlock = buildQuickCollabHostContextBlock(hostContextItems);
+  if (hostContextBlock) parts.push(hostContextBlock);
   const recentBlock = buildQuickCollabRecentContextBlock(payload.recentContext);
   if (recentBlock) parts.push(recentBlock);
   parts.push('', payload.body);

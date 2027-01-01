@@ -253,6 +253,12 @@ export function QuickCollabInboundCard({
                 <span class="chat-collab-card-detail-text">{message.rosterLines.join('\n')}</span>
               </div>
             )}
+            {message.hostContextLines && message.hostContextLines.length > 0 && (
+              <div class="chat-collab-card-detail-row">
+                <span class="chat-collab-card-detail-label">{t('quick_collab.detail_host_context')}</span>
+                <span class="chat-collab-card-detail-text">{message.hostContextLines.join('\n')}</span>
+              </div>
+            )}
             {message.recentContextLines && message.recentContextLines.length > 0 && (
               <div class="chat-collab-card-detail-row">
                 <span class="chat-collab-card-detail-label">{t('quick_collab.detail_recent_context')}</span>

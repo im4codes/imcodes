@@ -177,7 +177,11 @@ import {
   injectAttachmentRefsIntoDisplayText,
   prependAttachmentRefsToBody,
 } from '../util/quick-collab-attachment-fanout.js';
-import { buildQuickCollabSendExtra } from '../util/quick-collab-send.js';
+import {
+  buildQuickCollabSendExtra,
+  formatQuickCollabQuotesPrefix,
+  injectQuoteBlockIntoDisplayText,
+} from '../util/quick-collab-send.js';
 import { QuickCollabAgentsModal } from './QuickCollabAgentsModal.js';
 import {
   formatOtherGroupBadge,
@@ -11711,6 +11715,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     return nextText;
   }, [applyButtonPickerInsertion, focusComposerForTyping, publishComposerText, replaceComposerRange, resolveTriggerReplaceRange]);
 
+  const quotesRef = useRef(quotes);
+  quotesRef.current = quotes;
+  const taskQuoteRef = useRef(taskQuote);
+  taskQuoteRef.current = taskQuote;
+
   const handleSend = useCallback(() => {
     inlineVoicePolishTokenRef.current += 1;
     suppressAutoDictateUntilBlurRef.current = false;
@@ -11749,11 +11758,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           showSendWarning(t('quick_collab.error_empty_roster'));
           return;
         }
-        if (parsedLead.targets.length > 0 && (parsedLead.body.length > 0 || attachments.length > 0 || uploading)) {
+        const sentQuotesSnapshot = quotes ? quotes.slice() : [];
+        const sentTaskQuoteSnapshot = taskQuote ?? null;
+        const quotePrefix = formatQuickCollabQuotesPrefix(sentQuotesSnapshot, sentTaskQuoteSnapshot);
+        if (parsedLead.targets.length > 0 && (parsedLead.body.length > 0 || quotePrefix.quotes.length > 0 || attachments.length > 0 || uploading)) {
           if (
             uploading
-            || (quotes?.length ?? 0) > 0
-            || Boolean(taskQuote)
             || mountedSkills.length > 0
           ) {
             showSendWarning(t('quick_collab.error_unsupported_attachments'));
@@ -11774,12 +11784,18 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           const sentWakeHost = quickCollabWakeHost;
           const sentAttachments = attachments.slice();
           const hasAttachments = sentAttachments.length > 0;
-          const hostBody = hasAttachments
-            ? prependAttachmentRefsToBody(parsedLead.body, sentAttachments)
+          const bodyWithQuotes = quotePrefix.block
+            ? (parsedLead.body ? `${quotePrefix.block}\n\n${parsedLead.body}` : quotePrefix.block)
             : parsedLead.body;
-          const hostDisplayText = hasAttachments
-            ? injectAttachmentRefsIntoDisplayText(parsedLead.displayText, parsedLead.body, sentAttachments)
+          const displayWithQuotes = quotePrefix.block
+            ? injectQuoteBlockIntoDisplayText(parsedLead.displayText, parsedLead.body, quotePrefix.block)
             : parsedLead.displayText;
+          const hostBody = hasAttachments
+            ? prependAttachmentRefsToBody(bodyWithQuotes, sentAttachments)
+            : bodyWithQuotes;
+          const hostDisplayText = hasAttachments
+            ? injectAttachmentRefsIntoDisplayText(displayWithQuotes, bodyWithQuotes, sentAttachments)
+            : displayWithQuotes;
           const originAttachments = hasAttachments
             ? buildQuickCollabOriginAttachments(sentAttachments)
             : undefined;
@@ -11825,6 +11841,19 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               attachmentDraftRef.current = [];
               if (sentAttachmentDraftKey) safeSessionStorageRemoveItem(sentAttachmentDraftKey);
             }
+            if (sameWindow && sentQuotesSnapshot.length > 0) {
+              const liveQuotes = quotesRef.current ?? [];
+              const prefixMatches = liveQuotes.length >= sentQuotesSnapshot.length
+                && sentQuotesSnapshot.every((q, i) => liveQuotes[i] === q);
+              if (prefixMatches) {
+                for (let i = sentQuotesSnapshot.length - 1; i >= 0; i -= 1) {
+                  onRemoveQuote?.(i);
+                }
+              }
+            }
+            if (sameWindow && sentTaskQuoteSnapshot && taskQuoteRef.current === sentTaskQuoteSnapshot) {
+              onRemoveTaskQuote?.();
+            }
             if (!sameWindow) return;
             clearSendWarning();
             const failed = res.results.filter((r) => r.status === QUICK_COLLAB_SEND_STATUS.FAILED);
@@ -11857,7 +11886,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         focusComposerForTyping({ moveCursorToEnd: true });
       }
     }
-  }, [activeSession?.name, attachmentDraftKey, attachments, buildSendPayload, clearSendWarning, councilMentions.councilMembers, draftKey, editingQueuedMessageId, focusComposerForTyping, mountedSkills.length, nonAdvisorQuickCollabAgents, onSuccessToast, pendingDelegateTarget, publishComposerText, quickCollabAvailable, quickCollabExplicitAccountUserId, quickCollabExternalRelayOrigin, quickCollabWakeHost, quotes?.length, requestSend, serverId, showSendWarning, t, taskQuote, uploading]);
+  }, [activeSession?.name, attachmentDraftKey, attachments, buildSendPayload, clearSendWarning, councilMentions.councilMembers, draftKey, editingQueuedMessageId, focusComposerForTyping, mountedSkills.length, nonAdvisorQuickCollabAgents, onRemoveQuote, onRemoveTaskQuote, onSuccessToast, pendingDelegateTarget, publishComposerText, quickCollabAvailable, quickCollabExplicitAccountUserId, quickCollabExternalRelayOrigin, quickCollabWakeHost, quotes, requestSend, serverId, showSendWarning, t, taskQuote, uploading]);
 
   const handleQuickAgentDelegationDispatch = useCallback((input: {
     sessionName: string;
